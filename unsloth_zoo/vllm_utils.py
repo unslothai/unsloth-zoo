@@ -4978,7 +4978,7 @@ def determine_max_lora_rank(lora_rank = 16):
             return max_lora_rank
     raise RuntimeError(
         f"Unsloth: vLLM does not support LoRA ranks of {lora_rank}.\n"\
-        "Only `{possible_max_ranks}` is supported."
+        f"Only `{possible_max_ranks}` is supported."
     )
 pass
 
