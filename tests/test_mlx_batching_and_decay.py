@@ -584,6 +584,22 @@ def test_per_row_audio_spans_stay_plannable():
         assert plannable(family(batch))
 
 
+def test_clips_of_different_lengths_keep_their_own_patch_positions():
+    """Gemma 4 returns ragged clips as lists; the vision tower reads positions per clip, so they must stay paired."""
+    _skip_if_mlx_core_was_replaced()
+    from unsloth_zoo.mlx.utils import _to_mx_vlm_batch
+
+    frames = (6, 4)
+    batch = _to_mx_vlm_batch({
+        "input_ids": np.zeros((2, 8), dtype=np.int32),
+        "pixel_values_videos": [np.zeros((t, 5, 3), np.float32) for t in frames],
+        "video_position_ids": [np.full((t, 5, 2), i, np.int32) for i, t in enumerate(frames)],
+    })
+    for key in ("pixel_values_videos", "video_position_ids"):
+        assert [entry.shape[0] for entry in batch[key]] == list(frames), key
+    assert [int(entry[0, 0, 0]) for entry in batch["video_position_ids"]] == [0, 1]
+
+
 class _VarWidthProcessor(_CountingProcessor):
     """Batch width and structure follow content, so batches produce distinct families even after the text axis is symbolic; odd widths add a sidecar."""
 

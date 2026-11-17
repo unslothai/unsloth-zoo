@@ -8475,11 +8475,14 @@ _AUDIO_FEATURE_PAYLOAD_KEYS = (
 )
 
 # Some image processors keep one tensor per image when aspect-ratio preprocessing gives different shapes; the vision
-# tower consumes that ragged list, so collapsing to value[0] silently drops later images.
+# tower consumes that ragged list, so collapsing to value[0] silently drops later images. Gemma 4's per-patch positions
+# pair with its pixels entry by entry (clips of different lengths), so they stay ragged alongside.
 _VLM_RAGGED_MEDIA_PAYLOAD_KEYS = (
     *_AUDIO_FEATURE_PAYLOAD_KEYS,
     "pixel_values",
     "pixel_values_videos",
+    "image_position_ids",
+    "video_position_ids",
 )
 
 
