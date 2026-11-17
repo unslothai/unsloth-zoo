@@ -45,6 +45,8 @@ from typing import Any, Callable, Iterable, Mapping
 
 _PATCHES_INSTALLED = False
 _PATCHED_ARCHES: set[str] = set()
+# Families whose installed embedder encodes images and videos of one batch (`_encode_media_streams`).
+_MIXED_MEDIA_ARCHES: set[str] = set()
 _PATCHED_PATTERN_BUNDLES: set[str] = set()
 _PATCH_BINDINGS: set[tuple[str, str, str, str]] = set()
 
@@ -2068,6 +2070,57 @@ def _merge_sequence_mask_features(
     return flat_out.reshape(inputs_embeds.shape), mx.expand_dims(sequence_mask, axis=-1)
 
 
+def _interleave_media_features(input_ids, image_token_id, video_token_id, image_features, video_features):
+    """Image and video feature rows in placeholder order, the single stream the Qwen merges expect."""
+
+    import mlx.core as mx
+
+    hidden_dim = image_features.shape[-1]
+    image_features = _flatten_feature_rows(image_features, hidden_dim)
+    video_features = _flatten_feature_rows(video_features, hidden_dim)
+    flat_ids = input_ids.reshape((-1,))
+    is_image = flat_ids == image_token_id
+    is_video = flat_ids == video_token_id
+    image_rows = mx.cumsum(is_image.astype(mx.int32)) - 1
+    video_rows = mx.cumsum(is_video.astype(mx.int32)) - 1
+    image_rows = mx.clip(image_rows, 0, max(image_features.shape[0] - 1, 0))
+    video_rows = mx.clip(video_rows, 0, max(video_features.shape[0] - 1, 0))
+    per_token = mx.where(
+        mx.expand_dims(is_image, -1), image_features[image_rows], video_features[video_rows]
+    )
+    visual = mx.logical_or(is_image, is_video)
+    total = image_features.shape[0] + video_features.shape[0]
+    # Non-placeholder positions all land in one spare row, dropped below; a scatter keeps it traceable.
+    slots = mx.where(visual, mx.cumsum(visual.astype(mx.int32)) - 1, total)
+    rows = mx.zeros((total + 1, hidden_dim), dtype=per_token.dtype)
+    rows = rows.at[slots].add(per_token * mx.expand_dims(visual, -1).astype(per_token.dtype))
+    return rows[:total]
+
+
+def _encode_media_streams(encode, pixel_values, kwargs, input_ids, image_token_id, video_token_id):
+    """For a batch holding both images and videos, one tower pass per stream (as HF does), rows interleaved in
+    placeholder order; None otherwise. `encode(pixels, grid)` returns features, or (features, per-layer list)."""
+
+    # Grids, not pixels: a video-only batch arrives with its clips copied into `pixel_values`.
+    if not _holds_both_media(kwargs) or kwargs.get("cached_image_features") is not None:
+        return None
+    image = encode(pixel_values, kwargs["image_grid_thw"])
+    video = encode(kwargs["pixel_values_videos"].astype(pixel_values.dtype), kwargs["video_grid_thw"])
+
+    def interleave(image_part, video_part):
+        return _interleave_media_features(
+            input_ids, image_token_id, video_token_id, image_part, video_part
+        )
+
+    if not isinstance(image, tuple):
+        return interleave(image, video)
+    features = interleave(image[0], video[0])
+    layers = image[1]
+    if layers is not None:
+        layers = [interleave(a, b) for a, b in zip(layers, video[1])]
+    return features, layers
+
+
 def _merge_exclusive_special_token_features(
     image_token_id,
     video_token_id,
@@ -2263,12 +2316,24 @@ def _attach_position_ids(features, position_ids):
     return features
 
 
+def _holds_both_media(kwargs):
+    return kwargs.get("image_grid_thw") is not None and kwargs.get("video_grid_thw") is not None
+
+
+def _collated_mixed_media(kwargs):
+    """A collated batch with images and videos, which upstream Qwen embedders encode as one stream."""
+    return _holds_both_media(kwargs) and kwargs.get("position_ids") is not None
+
+
 def _explicit_position_embedding_adapter(original, replacement):
-    """Use Zoo's explicit-position path only while training."""
+    """Use Zoo's explicit-position path while training, and for collated mixed-media batches."""
 
     @wraps(original)
     def patched(self, input_ids=None, pixel_values=None, **kwargs):
-        if not getattr(self, "training", False) or kwargs.get("position_ids") is None:
+        use_replacement = (
+            getattr(self, "training", False) and kwargs.get("position_ids") is not None
+        ) or _collated_mixed_media(kwargs)
+        if not use_replacement:
             return original(self, input_ids, pixel_values, **kwargs)
         return replacement(self, input_ids, pixel_values, **kwargs)
 
@@ -2901,8 +2966,9 @@ def _qwen3_batch_embedding_adapter(original, replacement=None):
     @wraps(original)
     def patched(self, input_ids=None, pixel_values=None, **kwargs):
         training = getattr(self, "training", False)
-        use_replacement = (
-            replacement is not None and training and kwargs.get("position_ids") is not None
+        use_replacement = replacement is not None and (
+            (training and kwargs.get("position_ids") is not None)
+            or _collated_mixed_media(kwargs)
         )
         embedding_call = replacement if use_replacement else original
         features = embedding_call(self, input_ids, pixel_values, **kwargs)
@@ -3218,11 +3284,16 @@ def _install_qwen2_5_compile_patches():
         pixel_values = pixel_values.astype(dtype)
         inputs_embeds = self.language_model.model.embed_tokens(input_ids)
         cached = kwargs.get("cached_image_features", None)
-        hidden_states = (
-            cached
-            if cached is not None
-            else self.vision_tower(pixel_values, grid_thw, output_hidden_states=False)
+        hidden_states = _encode_media_streams(
+            lambda pixels, grid: self.vision_tower(pixels, grid, output_hidden_states=False),
+            pixel_values, kwargs, input_ids, self.config.image_token_id, self.config.video_token_id,
         )
+        if hidden_states is None:
+            hidden_states = (
+                cached
+                if cached is not None
+                else self.vision_tower(pixel_values, grid_thw, output_hidden_states=False)
+            )
         final_inputs_embeds = self.merge_input_ids_with_image_features(
             self.config.image_token_id,
             self.config.video_token_id,
@@ -3245,6 +3316,7 @@ def _install_qwen2_5_compile_patches():
     _patch_method(vision_module.VisionModel, "__call__", patched_qwen2_vision_call)
     _patch_explicit_position_embeddings(module.Model, patched_qwen2_get_input_embeddings)
     _PATCHED_ARCHES.add("qwen2_5_vl")
+    _MIXED_MEDIA_ARCHES.add("qwen2_5_vl")
 
 
 def _install_qwen2_compile_patches():
@@ -3372,11 +3444,16 @@ def _install_qwen2_compile_patches():
         pixel_values = pixel_values.astype(dtype)
         inputs_embeds = self.language_model.model.embed_tokens(input_ids)
         cached = kwargs.get("cached_image_features", None)
-        hidden_states = (
-            cached
-            if cached is not None
-            else self.vision_tower(pixel_values, grid_thw, output_hidden_states=False)
+        hidden_states = _encode_media_streams(
+            lambda pixels, grid: self.vision_tower(pixels, grid, output_hidden_states=False),
+            pixel_values, kwargs, input_ids, self.config.image_token_id, self.config.video_token_id,
         )
+        if hidden_states is None:
+            hidden_states = (
+                cached
+                if cached is not None
+                else self.vision_tower(pixel_values, grid_thw, output_hidden_states=False)
+            )
         final_inputs_embeds = self.merge_input_ids_with_image_features(
             self.config.image_token_id,
             self.config.video_token_id,
@@ -3398,6 +3475,7 @@ def _install_qwen2_compile_patches():
     _patch_method(vision_module.VisionModel, "__call__", patched_qwen2_vision_call)
     _patch_explicit_position_embeddings(module.Model, patched_qwen2_get_input_embeddings)
     _PATCHED_ARCHES.add("qwen2_vl")
+    _MIXED_MEDIA_ARCHES.add("qwen2_vl")
 
 
 def _install_qwen3_family_compile_patches():
@@ -3725,7 +3803,13 @@ def _install_qwen3_family_compile_patches():
         inputs_embeds = self.language_model.model.embed_tokens(input_ids)
 
         cached = kwargs.get("cached_image_features", None)
-        if cached is not None:
+        streams = _encode_media_streams(
+            self.vision_tower, pixel_values, kwargs, input_ids,
+            self.config.image_token_index, self.config.video_token_index,
+        )
+        if streams is not None:
+            hidden_states, deepstack_image_embeds = streams
+        elif cached is not None:
             hidden_states = cached
             deepstack_image_embeds = None
         else:
@@ -3775,7 +3859,12 @@ def _install_qwen3_family_compile_patches():
         inputs_embeds = self.language_model.model.embed_tokens(input_ids)
 
         cached = kwargs.get("cached_image_features", None)
-        hidden_states = cached if cached is not None else self.vision_tower(pixel_values, grid_thw)[0]
+        hidden_states = _encode_media_streams(
+            lambda pixels, grid: self.vision_tower(pixels, grid)[0], pixel_values, kwargs, input_ids,
+            self.config.image_token_index, self.config.video_token_index,
+        )
+        if hidden_states is None:
+            hidden_states = cached if cached is not None else self.vision_tower(pixel_values, grid_thw)[0]
         inputs_embeds, _ = self.merge_input_ids_with_image_features(
             hidden_states,
             inputs_embeds,
@@ -3844,6 +3933,7 @@ def _install_qwen3_family_compile_patches():
             ),
         )
         _PATCHED_ARCHES.add("qwen3_vl_moe")
+        _MIXED_MEDIA_ARCHES.add("qwen3_vl_moe")
     if None not in (omni_module, omni_thinker_module, omni_vision_module, omni_language_module):
         _install_qwen3_omni_compile_patches(
             omni_module,
@@ -3859,6 +3949,7 @@ def _install_qwen3_family_compile_patches():
             ),
         )
     _PATCHED_ARCHES.update({"qwen3_vl", "qwen3_5", "qwen3_5_moe", "prism_hadamard_qwen35"})
+    _MIXED_MEDIA_ARCHES.update({"qwen3_vl", "qwen3_5", "qwen3_5_moe"})
 
 
 def _install_qwen3_omni_compile_patches(

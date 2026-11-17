@@ -3939,6 +3939,16 @@ _VLM_TEXT_ONLY_EMBEDDER_MODEL_TYPES = {
     "paddleocr_vl",
 }
 
+# Upstream embedders that encode images and videos in one forward.
+_VLM_MIXED_MEDIA_MODEL_TYPES = {"gemma4"}
+
+
+def _vlm_encodes_both_media(model_type):
+    # Zoo's Qwen replacements do too, but only once installed (patch_mode="unpatched" keeps upstream's one stream).
+    from unsloth_zoo.mlx.compile import _MIXED_MEDIA_ARCHES
+
+    return model_type in _VLM_MIXED_MEDIA_MODEL_TYPES or model_type in _MIXED_MEDIA_ARCHES
+
 
 # Towers that read these keys on the host (a tracer under mx.compile) get the processor's Python values, set per family
 # since a tuple raises in the towers above.
@@ -9542,8 +9552,8 @@ def _processor_vlm_inputs(
         )
         # mlx-vlm treats each element of `videos` as one clip.
         videos = [video for row in videos for video in row]
-        if any(all_images):
-            # The Qwen-VL embedders encode one stream per forward; the other's tokens would train as text.
+        if any(all_images) and not _vlm_encodes_both_media(model_type):
+            # Other embedders encode one stream per forward; the other's tokens would train as text.
             raise ValueError(
                 "Unsloth MLX VLM: a batch cannot mix images and videos yet. Keep image and video rows "
                 "in separate datasets or batches."

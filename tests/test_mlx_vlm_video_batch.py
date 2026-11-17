@@ -426,13 +426,30 @@ def test_video_accepted_for_qwen_vl_stamp():
     assert processor.seen["videos"] == ["clip-a"]
 
 
-def test_mixed_image_and_video_batch_is_refused():
+@pytest.mark.parametrize("model_type", [None, "lfm3_vl", "qwen2_5_vl"])
+def test_mixed_image_and_video_batch_is_refused_for_single_stream_embedders(model_type, monkeypatch):
+    import unsloth_zoo.mlx.compile as mc
+
+    # An uninstalled Qwen replacement (patch_mode="unpatched") leaves upstream's one-stream embedder.
+    monkeypatch.setattr(mc, "_MIXED_MEDIA_ARCHES", set())
     processor = _FakeVideoProcessor()
+    processor._unsloth_model_type = model_type
     with pytest.raises(ValueError, match = "cannot mix images and videos"):
         _processor_vlm_inputs(
             processor, ["t1", "t2"], [["img"], []], 32,
             all_videos = [[], ["clip-a"]],
         )
+
+
+@pytest.mark.parametrize("model_type", ["qwen2_5_vl", "qwen3_5", "gemma4"])
+def test_mixed_image_and_video_batch_reaches_two_stream_embedders(model_type, monkeypatch):
+    import unsloth_zoo.mlx.compile as mc
+
+    monkeypatch.setattr(mc, "_MIXED_MEDIA_ARCHES", {"qwen2_5_vl", "qwen3_5"})
+    processor = _FakeVideoProcessor()
+    processor._unsloth_model_type = model_type
+    _processor_vlm_inputs(processor, ["t1", "t2"], [["img"], []], 32, all_videos = [[], ["clip-a"]])
+    assert processor.seen["videos"] == ["clip-a"] and processor.seen["images"] is not None
 
 
 def test_pc_video_decode_failure_is_raised_not_trained_as_text(monkeypatch):
