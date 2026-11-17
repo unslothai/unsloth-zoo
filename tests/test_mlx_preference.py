@@ -4937,7 +4937,7 @@ def test_grpo_image_prompts_roll_out_and_score_with_their_pixels(monkeypatch):
                   trainer_state=types.SimpleNamespace(num_input_tokens_seen=0))
     negative.materialize(0)
     assert negative.completions["prompt"][0] == phi3.tokenizer.decode(i for i in negative._prompt_ids[0] if i >= 0)
-    with pytest.raises(ValueError, match="row 1 carries images, but the first row has no"):
+    with pytest.raises(ValueError, match="row 1 carries images or clips, but the first row has neither"):
         build([{"prompt": user("yo")}, {"prompt": user("hi"), "image": image(4)}, {"prompt": user("ok")}])
 
     def left_padded(self, *args, **kwargs):  # falcon / deepseek_vl_v2 left-pad whatever side is asked for
@@ -4961,6 +4961,22 @@ def test_grpo_image_prompts_roll_out_and_score_with_their_pixels(monkeypatch):
     shifted[1] += 1  # only the second row
     with pytest.raises(ValueError, match="differently beside others"):
         _grpo_vision_batch(processor, {}, shifted, np.array(micros[index][1]), media[2 * index:2 * index + 2])
+
+
+def test_grpo_video_prompts_score_with_their_clips(monkeypatch, video_prompt):
+    from unsloth_zoo.mlx import generate as generate_module
+    from unsloth_zoo.mlx.grpo import GRPOSampling, _encode_grpo_prompt, create_grpo_batch_plan
+    monkeypatch.setattr(generate_module, "generate_batch", lambda m, p, batch, defaults=None: [types.SimpleNamespace(token_ids=[1], finish_reason="stop")] * len(batch))
+    plan = create_grpo_batch_plan(  # no images column: the first row's video part makes the dataset vision
+        [{"prompt": video_prompt(f"{n}.mp4", "a" * n)} for n in (1, 2)], None, num_generations=2, batch_size=2,
+        steps_per_generation=2, num_iterations=1, grad_accum=1, sampling=GRPOSampling(max_tokens=3), max_seq_length=64,
+        shuffle=False, num_batches=2, processor=_grpo_vision_processor(), model_config={})
+    model, shade = _VisionLanguageModel(), {ids: float(n) for n, ids in enumerate(plan._prompt_ids, 1)}
+    plan.bind(model, [lambda completions, **_: [0.0] * len(completions)], trainer_state=types.SimpleNamespace(num_input_tokens_seen=0))
+    for batch, lengths, *_ in (plan.materialize(index) for index in range(2)):  # each scored row holds its own clip
+        assert batch["pixel_values_videos"].tolist() == [[shade[tuple(r[:s])]] for r, (s, _) in zip(batch["input_ids"].tolist(), lengths.tolist())]
+    with pytest.raises(ValueError, match="both images and clips"):  # rollouts would embed only the images
+        _encode_grpo_prompt(None, {"prompt": video_prompt("1.mp4"), "images": ["image"]}, _grpo_vision_processor(), vision=True)
 
 
 def test_grpo_trains_and_evaluates_image_prompts_on_a_vision_language_model(tmp_path, monkeypatch):
