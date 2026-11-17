@@ -276,6 +276,28 @@ def test_collate_vlm_batch_reaches_the_processor_with_videos(monkeypatch):
     assert batch.inputs["input_ids"].shape[0] == 2
 
 
+@pytest.mark.parametrize(
+    "patch, factor",
+    [(16, 32), (14, 28), ((16, 16), 32), ([16, 32], 64), ({"height": 14, "width": 14}, 28), (None, None)],
+)
+def test_collate_resizes_frames_with_the_cuda_factor(monkeypatch, patch, factor):
+    import types
+
+    import unsloth_zoo.vision_utils as vu
+    from unsloth_zoo.mlx.utils import _collate_vlm_batch
+
+    factors = []
+    monkeypatch.setattr(
+        vu, "fetch_video",
+        lambda info, **k: (factors.append(k.get("image_factor")), (np.zeros((2, 4, 4, 3), np.uint8), 1.0))[1],
+    )
+    processor = _FakeVideoProcessor()
+    processor.video_processor = types.SimpleNamespace(patch_size = patch)
+    _collate_vlm_batch([_collate_row("clips/a.mp4")], processor, 64, None)
+    # CUDA's collator resizes with the vision patch size * 2; without one, fetch_video's default applies.
+    assert factors == [factor]
+
+
 def test_collate_vlm_batch_mixed_video_and_text_rows(monkeypatch):
     import unsloth_zoo.vision_utils as vu
     from unsloth_zoo.mlx.utils import _collate_vlm_batch

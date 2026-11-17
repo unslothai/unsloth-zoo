@@ -7520,14 +7520,30 @@ def _video_element_dict(video):
     return {"video": video}
 
 
+def _vlm_size_factor(processor):
+    """CUDA's frame resize factor, patch_size * 2; None keeps fetch_video's default."""
+    for name in ("video_processor", "image_processor"):
+        patch = getattr(getattr(processor, name, None), "patch_size", None)
+        if isinstance(patch, dict):
+            patch = (patch.get("height"), patch.get("width"))
+        if isinstance(patch, (tuple, list)) and patch and all(isinstance(p, int) and p > 0 for p in patch):
+            # As CUDA: a non-square patch resizes on the least common multiple.
+            patch = math.lcm(*patch)
+        if isinstance(patch, int) and patch > 0:
+            return patch * 2
+    return None
+
+
 def _extract_vlm_media(
     item,
     messages,
     image_size,
     *,
     suppress_process_errors=False,
+    size_factor=None,
 ):
     """Returns (images, videos, video_kwargs); videos are decoded frame arrays, never paths."""
+    factor_kwargs = {} if size_factor is None else {"size_factor": size_factor}
     images = []
     videos = []
     video_kwargs = {}
@@ -7625,7 +7641,7 @@ def _extract_vlm_media(
         try:
             from unsloth_zoo.vision_utils import process_vision_info
 
-            extracted = process_vision_info(messages, return_video_kwargs=True)
+            extracted = process_vision_info(messages, return_video_kwargs=True, **factor_kwargs)
         except Exception:
             if not suppress_process_errors:
                 raise
@@ -7654,7 +7670,10 @@ def _extract_vlm_media(
                 if video.fps is not None:
                     sampled_fps.append(float(video.fps))
             elif isinstance(video, (str, bytes, dict)):
-                frames, fps = fetch_video(_video_element_dict(video), return_video_sample_fps=True)
+                frames, fps = fetch_video(
+                    _video_element_dict(video), return_video_sample_fps=True,
+                    **({"image_factor": size_factor} if size_factor is not None else {}),
+                )
                 decoded.append(frames)
                 sampled_fps.append(fps)
             else:
@@ -7685,7 +7704,7 @@ def _extract_vlm_images(
     return images
 
 
-def _extract_vlm_pc_media(item, prompt_messages, completion_messages, image_size):
+def _extract_vlm_pc_media(item, prompt_messages, completion_messages, image_size, size_factor=None):
     """Extract VLM PC media with CUDA's embedded-then-top-level preference."""
     messages = (prompt_messages or []) + (completion_messages or [])
     if messages:
@@ -7696,7 +7715,7 @@ def _extract_vlm_pc_media(item, prompt_messages, completion_messages, image_size
                 if key in ("video", "videos")
             }
         images, videos, video_kwargs = _extract_vlm_media(
-            item, messages, image_size, suppress_process_errors=True,
+            item, messages, image_size, suppress_process_errors=True, size_factor=size_factor,
         )
         if images or videos:
             return images, videos, video_kwargs
@@ -7723,7 +7742,9 @@ def _extract_vlm_pc_media(item, prompt_messages, completion_messages, image_size
     # No messages means no placeholder, so the weak `video` key counts as `videos`.
     clips = item.get("videos") if item.get("videos") is not None else item.get("video")
     if clips is not None:
-        _, videos, video_kwargs = _extract_vlm_media({"videos": clips}, [], image_size)
+        _, videos, video_kwargs = _extract_vlm_media(
+            {"videos": clips}, [], image_size, size_factor=size_factor,
+        )
     return _resize_vlm_images(images, image_size), videos, video_kwargs
 
 
@@ -10010,6 +10031,7 @@ def _collate_vlm_prompt_completion_batch(
             prompt_completion_text = _render_vlm_messages(processor, combined)
             images, videos, video_kwargs = _extract_vlm_pc_media(
                 item, prompt_messages, completion_messages, image_size,
+                size_factor=_vlm_size_factor(processor),
             )
             prompt_text = _common_text_prefix(
                 prompt_text, prompt_completion_text,
@@ -10018,6 +10040,7 @@ def _collate_vlm_prompt_completion_batch(
         else:
             images, videos, video_kwargs = _extract_vlm_pc_media(
                 item, prompt_messages, completion_messages, image_size,
+                size_factor=_vlm_size_factor(processor),
             )
             completion_text = str(completion)
 
@@ -10272,7 +10295,9 @@ def _collate_vlm_batch(items, processor, max_seq_length, image_size,
                 "Unsloth MLX VLM: no text could be rendered for this dataset row. "
                 "Provide messages/conversations, a text field, or a formatting_func."
             )
-        images, videos, video_kwargs = _extract_vlm_media(item, messages, image_size)
+        images, videos, video_kwargs = _extract_vlm_media(
+            item, messages, image_size, size_factor=_vlm_size_factor(processor),
+        )
         audio = _extract_vlm_audio(item, messages, processor)
         if raw is not item or isinstance(item, list):
             split, audio = _split_audio_past_the_window(messages, audio, processor)
