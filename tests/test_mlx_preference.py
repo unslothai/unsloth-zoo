@@ -3381,28 +3381,28 @@ class VisionProcessor:
             if isinstance(content, str):
                 return content
             return "".join(
-                "<img>" if part.get("type") == "image" else part.get("text", "")
+                {"image": "<img>", "video": "<vid>"}.get(part.get("type"), part.get("text", ""))
                 for part in content)
         rendered = "".join(f"<{m['role']}>{text(m['content'])}" for m in messages)
         return rendered + ("<assistant>" if add_generation_prompt else "")
 
-    def __call__(self, text=None, images=None, **kwargs):
+    def __call__(self, text=None, images=None, videos=None, **kwargs):  # a clip: three tokens; its pixels, its shade
         import re
         import numpy as np
         rows = []
         for sample in text:
             ids, types = [], []
-            for piece in re.split("(<img>)", sample):
-                encoded = [60, 61] if piece == "<img>" else self.tokenizer.encode(
+            for piece in re.split("(<img>|<vid>)", sample):
+                encoded = {"<img>": [60, 61], "<vid>": [62] * 3}.get(piece) or self.tokenizer.encode(
                     piece, add_special_tokens=False)
                 ids += encoded
                 types += [int(piece == "<img>")] * len(encoded)
             rows.append((ids, types))
         width = max(len(ids) for ids, _ in rows)
         pad = lambda values: values + [0] * (width - len(values))
-        flat = [image for group in images for image in (
+        flat = [image for group in images or [] for image in (
             group if isinstance(group, list) else [group])]
-        return {
+        return {**({"pixel_values_videos": np.array([[float(np.asarray(v).flat[0])] for v in videos])} if videos else {}),
             "input_ids": np.array([pad(ids) for ids, _ in rows]),
             "attention_mask": np.array([pad([1] * len(ids)) for ids, _ in rows]),
             "token_type_ids": np.array([pad(types) for _, types in rows]),
@@ -3656,10 +3656,10 @@ def test_a_vision_plan_reads_its_images_back_instead_of_holding_them(tmp_path):
     ("dpo", vision_row(chosen=[{"role": "assistant", "content": [
         {"type": "image"}, {"type": "text", "text": "yes"}]}]), "belong to the prompt"),
     ("dpo", vision_row(audio=__import__("numpy").zeros(4)), "audio rows"),
-    ("dpo", vision_row(video_url="clip.mp4"), "video rows"),
-    ("dpo", vision_row(prompt=[{"role": "user", "content": [{"type": "video"}]}]), "video rows"),
-    ("dpo", vision_row(prompt=[{"role": "user", "content": [
-        {"type": "input_video", "input_video": "clip.mp4"}]}]), "video rows"),
+    ("dpo", vision_row(video_url="clip.mp4"), "does not place"),
+    ("dpo", vision_row(images=None, image=__import__("PIL.Image").Image.new("RGB", (4, 4)), prompt=[{"role": "user", "content": [{"type": "video", "video": __import__("numpy").zeros((2, 3, 8, 8), "uint8")}]}]), "does not place"),  # noqa: E501
+    ("dpo", vision_row(prompt=[{"role": "user", "content": [{"type": "video"}]}]), "or video should in content"),
+    ("dpo", vision_row(chosen=[{"role": "assistant", "content": [{"type": "input_video", "input_video": "c.mp4"}]}]), "belong to the prompt"),
     ("dpo", vision_row(rejected=[{"role": "assistant", "content": [{"type": "image"}]}]),
      "belong to the prompt"),
     ("dpo", {**rows(1)[0], "image_url": "cat.png"}, "does not place"),
@@ -3673,6 +3673,23 @@ def test_vision_rows_refuse_media_the_cuda_path_does_not_condition_on(kind, row,
     with pytest.raises(ValueError, match=message):
         tokenize_vision_preference_row(
             VisionProcessor(), row, length_policy=policy(kind))
+
+
+@pytest.fixture
+def video_prompt(monkeypatch):  # a prompt builder; "<n>.mp4" decodes to 4 frames of shade n, sampled at 2 fps
+    import numpy as np
+    import unsloth_zoo.vision_utils as vision_utils
+    monkeypatch.setattr(vision_utils, "fetch_video", lambda info, **_: (np.full((4, 3, 8, 8), int(info["video"][0]), np.uint8), 2.0))
+    return lambda clip, text="hi": [{"role": "user", "content": [{"type": "video", "video": clip}, {"type": "text", "text": text}]}]
+
+
+def test_dpo_rows_carry_their_own_clips(video_prompt):
+    from unsloth_zoo.mlx.preference import create_preference_batch_plan
+    pairs = [{"prompt": video_prompt(f"{n}.mp4"), **{k: [{"role": "assistant", "content": k}] for k in ("chosen", "rejected")}} for n in (1, 2)]
+    dpo = create_preference_batch_plan(pairs, None, batch_size=2, length_policy=policy(), dataset_order="sequential",
+                                       grad_accum=1, processor=VisionProcessor(), model_config={})
+    assert dpo._rows[1].chosen_prompt_ids.count(62) == 3 and dpo._rows[1].images.load()[0].fps == 2.0
+    assert dpo[0][0]["pixel_values_videos"].tolist() == [[1.0], [2.0]] * 2  # each branch scores its row's clip
 
 
 def test_dpo_trains_and_evaluates_image_rows_on_a_vision_language_model(monkeypatch, tmp_path):
