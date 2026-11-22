@@ -4546,7 +4546,8 @@ def _grouped_projection_source(gate):
         "typename D::Proj p[P];\n"
         + proj(0, "wg", "sg", "bg") + (proj(1, "wu", "su", "bu") if gate else "")
         + "thread float result[TILE][P * OUT] = {};\n"
-        "grouped_dot<T, GS, BITS, OUT, FAST, TILE, P>(p, x, rr, count, K, TOP, lane, result);\n"
+        "static_assert(TILE == 2, \"a tile that is not a singleton is full\");\n"
+        "if (count == 1) grouped_dot<T, GS, BITS, OUT, FAST, TILE, P>(p, x, rr, 1, K, TOP, lane, result); else grouped_dot<T, GS, BITS, OUT, FAST, TILE, P>(p, x, rr, TILE, K, TOP, lane, result);\n"
         "UNROLL for (int r = 0; r < TILE; ++r) if (r < count) UNROLL for (int o = 0; o < OUT; ++o) if (lane == o) {\n"
         + store + "}\n"
     )
