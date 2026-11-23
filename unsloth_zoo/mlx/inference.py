@@ -3091,6 +3091,138 @@ def _epsilon(eps):
     return mx.array(eps, mx.float32)
 
 
+_DENSE_SIMD_HIDDEN, _DENSE_SIMD_FFN = 5120, 17408
+
+_DENSE_SIMD_NORM = """
+    #pragma clang fp contract(off) reassociate(off)
+    const uint row = threadgroup_position_in_grid.x, lid = thread_position_in_threadgroup.x;
+    const uint lane = thread_index_in_simdgroup, simd = simdgroup_index_in_threadgroup;
+    threadgroup float parts[32];
+    threadgroup bfloat values[K];
+    float squares = 0;
+    for (uint base = lid * 4; base < K; base += 4096) {
+        for (uint j = 0; j < 4; ++j) {
+            const uint col = base + j, index = row * K + col;
+            const bfloat value = MERGE;
+            STORE
+            values[col] = value;
+            squares = metal::fma(float(value), float(value), squares);
+        }
+    }
+    squares = simd_sum(squares);
+    if (lane == 0) parts[simd] = squares;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv = metal::precise::rsqrt(simd_sum(parts[lane]) / K + eps);
+    for (uint col = lid; col < K; col += 1024) {
+        const bfloat value = w[col] * bfloat(float(values[col]) * inv);
+        values[col] = value;
+        out[row * K + col] = value;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint group = lid >> 3, inner = lid & 7;
+    if (group >= K / 64) return;
+    const uint offset = group * 64 + 16 * (inner >> 1) + 4 * (inner & 1);
+    float sum = 0;
+    for (uint j = 0; j < 8; ++j) sum += float(values[offset + j + (j & 4)]);
+    // Contiguous lane bits 0, 1, 2 are paired reader bits 1, 2, 4.
+    sum += simd_shuffle_xor(sum, 1);
+    sum += simd_shuffle_xor(sum, 2);
+    sum += simd_shuffle_xor(sum, 4);
+    // The last real row fills the padding of the eight-row tile.
+    for (uint r = row; r < 8; r += (row + 1 == M ? 1 : 8)) {
+        const uint l = ((inner & 4) << 2) | ((inner & 3) << 1) | ((r & 4) << 1) | ((r & 2) >> 1);
+        for (uint j = 0; j < 8; ++j)
+            table[(group * 32 + l) * 16 + 2 * j + (r & 1)] = values[offset + j + (j & 4)];
+        if (inner == 0) sums[group * 8 + r] = sum;
+    }
+"""
+
+_DENSE_SIMD_SWIGLU = """
+    #pragma clang fp contract(off) reassociate(off)
+    const uint group = threadgroup_position_in_grid.x * 4 + simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint inner = ((lane >> 2) & 4) | ((lane >> 1) & 3);
+    const uint row = ((lane >> 1) & 4) | ((lane & 1) << 1);
+    const uint col = group * 64 + 16 * (inner >> 1) + 4 * (inner & 1);
+    const uint2 rows = min(uint2(row, row + 1), uint(M - 1));
+    float2 sum = 0;
+    for (uint j = 0; j < 8; ++j) {
+        const uint2 index = rows * K + col + j + (j & 4);
+        const bfloat a = silu[as_type<ushort>(gate[index.x])] * up[index.x];
+        const bfloat b = silu[as_type<ushort>(gate[index.y])] * up[index.y];
+        *(device bfloat2*)(table + (group * 32 + lane) * 16 + 2 * j) = bfloat2(a, b);
+        sum += float2(float(a), float(b));
+    }
+    sum += float2(simd_shuffle_xor(sum.x, 2), simd_shuffle_xor(sum.y, 2));
+    sum += float2(simd_shuffle_xor(sum.x, 4), simd_shuffle_xor(sum.y, 4));
+    sum += float2(simd_shuffle_xor(sum.x, 16), simd_shuffle_xor(sum.y, 16));
+    if (inner == 0) *(device float2*)(sums + group * 8 + row) = sum;
+"""
+
+
+@functools.cache
+def _dense_simd_norm_launch(rows, residual):
+    width = _DENSE_SIMD_HIDDEN
+    shape = (1, rows, width)
+    source = _DENSE_SIMD_NORM.replace("MERGE", "bfloat(x[index] + residual[index])" if residual else "x[index]")
+    source = source.replace("STORE", "merged[index] = value;" if residual else "")
+    call = mx.fast.metal_kernel(
+        name = "unsloth_dense_simd_norm" + "_residual" * residual,
+        input_names = ["x", "w", "eps", *(["residual"] if residual else [])],
+        output_names = ["out", "table", "sums", *(["merged"] if residual else [])],
+        source = source, compile_options = {"math_mode": "safe"},
+    )
+    return functools.partial(
+        call, template = [("M", rows), ("K", width)], grid = (1024 * rows, 1, 1), threadgroup = (1024, 1, 1),
+        output_shapes = [shape, (width // 64, 32, 16), (width // 64, 8), *([shape] if residual else [])],
+        output_dtypes = [mx.bfloat16, mx.bfloat16, mx.float32, *([mx.bfloat16] if residual else [])],
+    )
+
+
+@functools.cache
+def _dense_simd_swiglu_launch(rows):
+    width = _DENSE_SIMD_FFN
+    call = mx.fast.metal_kernel(name = "unsloth_dense_simd_swiglu", input_names = ["gate", "up", "silu"],
+                                output_names = ["table", "sums"], source = _DENSE_SIMD_SWIGLU)
+    return functools.partial(
+        call, template = [("M", rows), ("K", width)], grid = (32 * (width // 64), 1, 1), threadgroup = (128, 1, 1),
+        output_shapes = [(width // 64, 32, 16), (width // 64, 8)], output_dtypes = [mx.bfloat16, mx.float32],
+    )
+
+
+@contextmanager
+def _dense_simd_normalized(norm, x, residual = None):
+    weight = norm.get("weight") if type(norm) is nn.RMSNorm else None
+    if (type(weight) is not mx.array or weight.shape != (_DENSE_SIMD_HIDDEN,)
+            or x.dtype != mx.bfloat16 or weight.dtype != mx.bfloat16
+            or (residual is not None and (residual.dtype != mx.bfloat16 or residual.shape != x.shape))):
+        merged = x if residual is None else x + residual
+        yield merged, norm(merged)
+        return
+    out, table, sums, *merged = _dense_simd_norm_launch(x.shape[1], residual is not None)(
+        inputs = [x, weight, _epsilon(norm.eps), *([residual] if residual is not None else [])])
+    outer = getattr(_VERIFY_STATE, "dense_simd_norm", None)
+    _VERIFY_STATE.dense_simd_norm = out, (table, sums)
+    try:
+        yield merged[0] if merged else x, out
+    finally:
+        _VERIFY_STATE.dense_simd_norm = outer
+
+
+def _dense_simd_down(gate, up, residual, weights):
+    rows = residual.shape[1]
+    shape = (1, rows, _DENSE_SIMD_FFN)
+    if (gate.shape != shape or up.shape != shape or gate.dtype != mx.bfloat16 or up.dtype != mx.bfloat16
+            or residual.dtype != mx.bfloat16):
+        return None
+    table = _qwen4_table(nn.silu, mx.bfloat16)
+    if table.dtype != mx.bfloat16:
+        return None
+    operands = _dense_simd_swiglu_launch(rows)(inputs = [gate, up, table])
+    result = matmul._lane_simd_dense(gate.reshape(rows, -1), [weights], operands = operands, residual = residual)
+    return result[0].reshape(residual.shape) if result is not None else None
+
+
 @functools.lru_cache(maxsize = 64)
 def _add_rms_plan(shape, dtype):
     axis = shape[-1]
@@ -8628,6 +8760,40 @@ def _fit_threadgroup(error, dtype, gqa):
     return True
 
 
+def _dense_simd_weights(p, shape, dtype):
+    native = vars(type(p)).get("_unsloth_lane_native")
+    if (native is None or type(p) is not _lane_module_class(native)
+            or (native is not nn.QuantizedLinear and native.__call__ not in _ONE_ROW_STOCK_CALLS)
+            or p.training or "bias" in p
+            or not vars(p).get("_unsloth_lane_qmm") or _lane_low(p, shape[1])
+            or (p.group_size, p.bits, p.mode) != (64, 4, "affine")):
+        return None
+    ready = vars(p).get("_unsloth_lane_qmm_ready", {}).get(shape)
+    w, scales, biases = p.get("weight"), p.get("scales"), p.get("biases")
+    if (ready is not None and type(w) is type(scales) is type(biases) is mx.array
+            and ready[1] == (dtype, w.dtype, w.shape, scales.dtype, scales.shape, biases.dtype, biases.shape, 64, 4, "affine")):
+        return w, scales, biases
+    return None
+
+
+def _dense_simd_fits(layer, x):
+    if (x.ndim != 3 or x.shape[0] != 1 or x.shape[-1] != _DENSE_SIMD_HIDDEN or x.dtype != mx.bfloat16
+            or not max(4, _LANE_LOW_ROWS) < x.shape[1] <= 8 or not getattr(_VERIFY_STATE, "serving", False)
+            or not getattr(_VERIFY_STATE, "lane", False) or getattr(_VERIFY_STATE, "lane_low", False)
+            or getattr(_VERIFY_STATE, "plain_decode", False) or getattr(_LANE_STATE, "native", False)
+            or nax.nax_available()):
+        return False
+    language = sys.modules.get("mlx_vlm.models.qwen3_5.language")
+    kind = getattr(language, "Qwen3_5DecoderLayer", None)
+    if (type(layer) is not kind and type(layer) is not _prenorm_class(kind)) or layer.training:
+        return False
+    block = layer.mlp
+    if type(block) is not getattr(language, "Qwen3_5MLP", None) or block.training:
+        return False
+    weights = _dense_simd_weights(block.down_proj, (1, x.shape[1], _DENSE_SIMD_FFN), x.dtype)
+    return weights is not None and weights[0].shape == (_DENSE_SIMD_HIDDEN, _DENSE_SIMD_FFN // 8)
+
+
 def _exact_attention_faster(per_row, fused, clock = time.perf_counter):
     """Whether `fused()` beats `per_row()` by 5% on the median of three alternating runs, after one warm run of each."""
     mx.eval(per_row(), fused())
@@ -8653,6 +8819,18 @@ def _exact_verify_class(base, name, *cache_key):
     tape_bindings = _resolved_bindings(_VERIFY_TAPE_CONTRACT if entry == "verify" else _CACHE_TAPE_CONTRACT)
     # A family's forward may inherit the pinned Qwen3.5 body.
     forward = getattr(sys.modules.get("mlx_vlm.models.qwen3_5.speculative_verifier"), "Qwen3_5BatchInvariantForward", None)
+    norm_bindings = _resolved_bindings({
+        "mlx.nn.layers.normalization": {"RMSNorm.__call__": "db2a29e3c13e7ef9"},
+        "mlx.core": {"fast": None},
+        "mlx.core.fast": {"rms_norm": None},
+    }) if name == "qwen3_5" else None
+    forward = getattr(sys.modules.get("mlx_vlm.models.qwen3_5.speculative_verifier"), "Qwen3_5BatchInvariantForward", None)
+    native_layer = getattr(forward, "_layer", None)
+    dense_simd_bindings = _resolved_bindings({
+        "mlx_vlm.models.activations": {"swiglu": _MOE_ROUTED_FUNCTIONS["swiglu"]},
+        "mlx_vlm.models.qwen3_5.speculative_verifier": {"swiglu": _MOE_ROUTED_FUNCTIONS["swiglu"]},
+        **_CONV_SILU_CONTRACT, **_NAX_QMM_CONTRACT,
+    }) if name == "qwen3_5" and native_layer is not None and not nax.nax_available() else None
     gated_delta, kernels = getattr(base, "_gated_delta", None), sys.modules.get("mlx_vlm.models.qwen3_5.gated_delta")
     taped = None
     if (tape_bindings is not None and gated_delta is not None and kernels is not None
@@ -8808,7 +8986,26 @@ def _exact_verify_class(base, name, *cache_key):
         return _verify_projection_rows(lambda: _verify_sliced(project, linears, x, eligible), linears, x)
 
     def submitted_layer(self, layer, hidden, mask, cache, *args):
-        hidden = base._layer(self, layer, _tree_head_rows(hidden, cache), mask, cache, *args)
+        hidden = _tree_head_rows(hidden, cache)
+        if (dense_simd_bindings and norm_bindings and base._layer is native_layer
+              and _dense_simd_fits(layer, hidden)
+              and _bindings_intact(norm_bindings) and _bindings_intact(dense_simd_bindings)):
+            with _dense_simd_normalized(layer.input_layernorm, hidden) as (_, normed):
+                residual = (self._gated_delta(layer.linear_attn, normed, mask, cache) if layer.is_linear else
+                            self._attention(layer.self_attn, normed, mask, cache, *args))
+            with _dense_simd_normalized(layer.post_attention_layernorm, hidden, residual) as (merged, normed):
+                mlp = layer.mlp
+                gate, up = self._linears((mlp.gate_proj, mlp.up_proj), normed)
+                down = mlp.down_proj
+                weights = _dense_simd_weights(down, (1, merged.shape[1], _DENSE_SIMD_FFN), gate.dtype)
+                answer = None
+                if (weights is not None and weights[0].shape == (_DENSE_SIMD_HIDDEN, _DENSE_SIMD_FFN // 8)
+                        and not getattr(_LANE_STATE, "native", False) and _bindings_intact(dense_simd_bindings)):
+                    answer = _dense_simd_down(gate, up, merged, weights)
+                hidden = (merged + self._linear(down, forward._feed_forward.__globals__["swiglu"](gate, up))
+                          if answer is None else answer)
+        else:
+            hidden = base._layer(self, layer, hidden, mask, cache, *args)
         if getattr(_VERIFY_STATE, "serving", False):
             try:
                 mx.async_eval(hidden)
@@ -9652,7 +9849,17 @@ def _lane_rows(module, x, bindings):
 
 
 def _verify_lane(p, x, bindings):
-    return _lane_rows(p, x, bindings) if getattr(_VERIFY_STATE, "lane", False) and x.ndim == 3 else None
+    if getattr(_VERIFY_STATE, "lane", False) and x.ndim == 3:
+        if (getattr(_VERIFY_STATE, "dense_simd_norm", None) is not None and x.shape[0] == 1
+                and x.dtype == mx.bfloat16 and 5 <= x.shape[1] <= 8 and x.shape[-1] in (4096, 6144)
+                and not getattr(_LANE_STATE, "native", False) and _bindings_intact(bindings)):
+            weights = _dense_simd_weights(p, x.shape, x.dtype)
+            if weights is not None and weights[0].shape[0] in (2048, 5120):
+                ys = matmul._lane_simd_dense(x.reshape(x.shape[1:]), [weights])
+                if ys is not None:
+                    return ys[0].reshape(1, x.shape[1], -1)
+        return _lane_rows(p, x, bindings)
+    return None
 
 
 def _verify_lanes(ps, x, bindings):
@@ -9668,6 +9875,8 @@ def _lane_projections(ps, x, bindings):
     K = x.shape[-1]
     M = x.size // K
     groups = {}
+    dense = getattr(_VERIFY_STATE, "dense_simd_norm", None)
+    operands = dense[1] if dense is not None and dense[0] is x else None
     for i, p in enumerate(ps):
         ready = p.__dict__.get("_unsloth_lane_qmm_ready", {}).get(x.shape) if p.__dict__.get("_unsloth_lane_qmm") else None
         if ready is None or p.training or "bias" in p:
@@ -9677,12 +9886,20 @@ def _lane_projections(ps, x, bindings):
                 x.dtype, w.dtype, w.shape, scales.dtype, scales.shape, biases.dtype, biases.shape, p.group_size, p.bits, p.mode):
             reader = matmul.lane_qmms_reader(w.shape[0], K, p.group_size, p.bits, x.dtype)
             if reader is not None:
+                if (operands is not None and isinstance(reader, tuple) and p.group_size == 64
+                        and p.bits == 4 and w.shape[0] % 16 == 0):
+                    reader = "simd_table"
                 groups.setdefault((p.group_size, p.bits, reader), []).append((i, (w, scales, biases)))
     served = {}
-    for (group_size, bits, _), group in groups.items():
-        if len(group) > 1:
-            ys = matmul.lane_qmms(x.reshape(M, K), [weight for _, weight in group], group_size, bits)
-            served.update({i: y.reshape(*x.shape[:-1], -1) for (i, _), y in zip(group, ys)})
+    for (group_size, bits, reader), group in groups.items():
+        if len(group) < 2:
+            continue
+        indices, weights = zip(*group)
+        flat = x.reshape(M, K)
+        ys = (matmul._lane_simd_dense(flat, weights, operands = operands) if reader == "simd_table"
+              else matmul.lane_qmms(flat, weights, group_size, bits))
+        if ys is not None:
+            served.update({i: y.reshape(*x.shape[:-1], -1) for i, y in zip(indices, ys)})
     return served
 
 
