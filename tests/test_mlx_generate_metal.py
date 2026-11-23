@@ -2079,6 +2079,32 @@ def test_lane_norm_operands_match_stock_and_feed_verify_readers(monkeypatch, spl
             assert inference._lane_norm_operands(y) is None
 
 
+@nax_only
+@pytest.mark.parametrize("width", [640, 2048, 4096])
+def test_lane_residual_norm_matches_rounded_sum(width):
+    from unittest.mock import patch
+    from unsloth_zoo.mlx import inference, matmul
+    norm = nn.RMSNorm(width)
+    norm.weight = mx.random.uniform(0.5, 1.5, (width,), key = mx.random.key(7)).astype(mx.bfloat16)
+    x, res = mx.random.normal((2, 1, 7, width), key = mx.random.key(width)).astype(mx.bfloat16)
+    for skip in (res, res.astype(mx.float32)):
+        rounded = x + skip
+        expected, reference = norm(rounded), ()
+        if rounded.dtype == mx.bfloat16:
+            flat = expected.reshape(-1, width)
+            sums = matmul._lane_sums_launch(flat.shape[0], width, 64, flat.dtype, True)(inputs = [flat])
+            reference = (*sums, matmul._lane_tensor_x(flat, 8))
+        with (patch.object(inference, "_lane_norm_launch", wraps = inference._lane_norm_launch) as launch,
+              inference._lane_residual_normalized(norm, x, skip) as (merged, result)):
+            operands = inference._lane_norm_operands(result) or ()
+            assert len(operands) == len(reference) and _same_bits(operands, reference)
+            assert _same_bits([merged, result], [rounded, expected])
+        if skip is res:
+            launch.assert_called_once_with(x.shape[1], width, True, True)
+        else:
+            launch.assert_not_called()
+
+
 @real_mlx_only
 @metal_only
 def test_dense_prefill_linear_matches_native_and_restores(monkeypatch):

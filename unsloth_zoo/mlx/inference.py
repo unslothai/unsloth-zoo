@@ -3096,8 +3096,7 @@ def _epsilon(eps):
     return mx.array(eps, mx.float32)
 
 
-_LANE_NORM_THREADS = 512
-_LANE_NORM_WIDTH = 4 * _LANE_NORM_THREADS
+_LANE_NORM_MAX_THREADS = 1024
 
 _LANE_NORM = """
     const uint row = threadgroup_position_in_grid.x, lid = thread_position_in_threadgroup.x;
@@ -3107,7 +3106,8 @@ _LANE_NORM = """
     threadgroup T values[G * 66];
     float v[4], acc = 0;
     for (uint j = 0; j < 4; ++j) {
-        v[j] = float(x[row * K + lid * 4 + j]);
+        const uint i = row * K + lid * 4 + j;
+        LOAD_NORM_VALUE
         acc += v[j] * v[j];
     }
     const float inv = inv_rms(acc, K, eps, thread_index_in_simdgroup, simdgroup_index_in_threadgroup,
@@ -3142,30 +3142,42 @@ _LANE_NORM_SPLIT = """
 
 
 @functools.cache
-def _lane_norm_kernel(split):
+def _lane_norm_kernel(split, residual):
+    load = "v[j] = float(x[i]);"
+    if residual:
+        load = """const T sum = T(float(x[i]) + float(skip[i]));
+        merged[i] = sum;
+        v[j] = float(sum);"""
     return mx.fast.metal_kernel(
-        name = "unsloth_lane_norm" + "_split" * split, header = _NORM,
-        input_names = ["x", "w", "eps"],
-        output_names = ["out", "sums", *(("sums_hi", "sums_lo", "xt") if split else ())],
-        source = _LANE_NORM + _LANE_NORM_TRANSPOSE * split + _LANE_NORM_SUMS + _LANE_NORM_SPLIT * split,
+        name = "unsloth_lane_norm" + "_split" * split + "_residual" * residual, header = _NORM,
+        input_names = ["x", "w", "eps", *(("skip",) if residual else ())],
+        output_names = ["out", "sums", *(("sums_hi", "sums_lo", "xt") if split else ()), *(("merged",) if residual else ())],
+        source = (_LANE_NORM.replace("LOAD_NORM_VALUE", load)
+                  + _LANE_NORM_TRANSPOSE * split + _LANE_NORM_SUMS + _LANE_NORM_SPLIT * split),
     )
 
 
 @functools.cache
-def _lane_norm_launch(rows, split):
-    dtype = mx.bfloat16
-    shape = (rows, _LANE_NORM_WIDTH // 64)
+def _lane_norm_launch(rows, width, split, residual = False):
+    dtype, threads = mx.bfloat16, width // 4
+    shape, sums = (1, rows, width), (rows, width // 64)
     return functools.partial(
-        _lane_norm_kernel(split), template = [("T", dtype), ("ROWS", rows), ("K", _LANE_NORM_WIDTH)],
-        grid = (_LANE_NORM_THREADS * rows, 1, 1), threadgroup = (_LANE_NORM_THREADS, 1, 1),
-        output_shapes = [(1, rows, _LANE_NORM_WIDTH), shape, *([shape, shape, (_LANE_NORM_WIDTH, rows)] if split else ())],
-        output_dtypes = [dtype, mx.float32, *([dtype] * 3 if split else ())],
+        _lane_norm_kernel(split, residual), template = [("T", dtype), ("ROWS", rows), ("K", width)],
+        grid = (threads * rows, 1, 1), threadgroup = (threads, 1, 1),
+        output_shapes = [shape, sums, *([sums, sums, (width, rows)] if split else ()), *([shape] if residual else ())],
+        output_dtypes = [dtype, mx.float32, *([dtype] * 3 if split else ()), *([dtype] if residual else ())],
     )
 
 
+def _lane_norm_input(x):
+    # Match MLX's single-row RMS reduction with four inputs per thread and whole SIMD groups.
+    return (x.ndim == 3 and x.shape[0] == 1 and x.shape[1] > 0 and x.dtype == mx.bfloat16
+            and 0 < x.shape[-1] <= 4 * _LANE_NORM_MAX_THREADS and x.shape[-1] % (4 * 32) == 0
+            and x.size < 1 << 32)
+
+
 def _lane_norm_fits(layer, x):
-    if (x.ndim != 3 or x.shape[0] != 1 or x.shape[-1] != _LANE_NORM_WIDTH or x.dtype != mx.bfloat16
-            or not max(4, _LANE_LOW_ROWS) < x.shape[1] <= 8 or not getattr(_VERIFY_STATE, "serving", False)
+    if (not _lane_norm_input(x) or not max(4, _LANE_LOW_ROWS) < x.shape[1] <= 8 or not getattr(_VERIFY_STATE, "serving", False)
             or not getattr(_VERIFY_STATE, "lane", False) or getattr(_VERIFY_STATE, "lane_low", False)
             or getattr(_LANE_STATE, "native", False) or not nax.nax_available()):
         return False
@@ -3175,20 +3187,47 @@ def _lane_norm_fits(layer, x):
             and gate.group_size == 64 and gate.mode == "affine")
 
 
-@contextmanager
-def _lane_normalized(norm, x, *, split = False):
+def _lane_norm_weight(norm, x):
     weight = norm.get("weight") if type(norm) is nn.RMSNorm else None
-    if (x.ndim != 3 or x.shape[0] != 1 or x.shape[-1] != _LANE_NORM_WIDTH or x.shape[1] < 1
-            or type(weight) is not mx.array or not weight.dtype == x.dtype == mx.bfloat16 or weight.shape != (x.shape[-1],)):
-        yield norm(x)
-        return
-    out, *prepared = _lane_norm_launch(x.shape[1], split)(inputs = [x, weight, _epsilon(norm.eps)])
+    if (_lane_norm_input(x) and type(weight) is mx.array and weight.dtype == x.dtype
+            and weight.shape == (x.shape[-1],)):
+        return weight
+    return None
+
+
+@contextmanager
+def _lane_norm_scope(out, prepared):
     outer = getattr(_VERIFY_STATE, "lane_norm", None)
     _VERIFY_STATE.lane_norm = out, prepared
     try:
-        yield out
+        yield
     finally:
         _VERIFY_STATE.lane_norm = outer
+
+
+@contextmanager
+def _lane_normalized(norm, x, *, split = False):
+    weight = _lane_norm_weight(norm, x)
+    if weight is None:
+        yield norm(x)
+        return
+    out, *prepared = _lane_norm_launch(x.shape[1], x.shape[-1], split)(inputs = [x, weight, _epsilon(norm.eps)])
+    with _lane_norm_scope(out, prepared):
+        yield out
+
+
+@contextmanager
+def _lane_residual_normalized(norm, x, residual):
+    weight = _lane_norm_weight(norm, x)
+    if weight is None or residual.dtype != x.dtype or residual.shape != x.shape:
+        merged = x + residual
+        with _lane_normalized(norm, merged, split = True) as out:
+            yield merged, out
+        return
+    out, *prepared, merged = _lane_norm_launch(x.shape[1], x.shape[-1], True, True)(
+        inputs = [x, weight, _epsilon(norm.eps), residual])
+    with _lane_norm_scope(out, prepared):
+        yield merged, out
 
 
 def _lane_norm_operands(x):
@@ -9103,9 +9142,8 @@ def _exact_verify_class(base, name, *cache_key):
             with _lane_normalized(layer.input_layernorm, hidden) as normed:
                 residual = (self._gated_delta(layer.linear_attn, normed, mask, cache) if layer.is_linear else
                             self._attention(layer.self_attn, normed, mask, cache, *args))
-            hidden = hidden + residual
-            with _lane_normalized(layer.post_attention_layernorm, hidden, split = True) as normed:
-                hidden = hidden + self._feed_forward(layer.mlp, normed)
+            with _lane_residual_normalized(layer.post_attention_layernorm, hidden, residual) as (merged, normed):
+                hidden = merged + self._feed_forward(layer.mlp, normed)
         elif (ffn := (_scoped_moe_ffn(self, layer, hidden)
                       if scoped_moe_ffn and base._layer is native_layer else None)) is not None:
             normed = layer.input_layernorm(hidden)
