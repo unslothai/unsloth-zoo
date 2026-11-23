@@ -5,6 +5,7 @@ import gc
 import inspect
 import sys
 import threading
+import weakref
 from types import FunctionType, SimpleNamespace
 
 import numpy as np
@@ -1026,6 +1027,81 @@ def _expert_block(native, quantization, dtype, widths = (512, 512), experts = 32
     return block
 
 
+def test_scoped_moe_ffn_matches_eager_and_expires(monkeypatch):
+    from mlx_vlm.models.qwen3_5.speculative_verifier import Qwen3_5BatchInvariantForward as native
+    block = _expert_block(vlm_qwen, (4, "affine", 64), mx.bfloat16, (1536, 1024), 48)
+    layer = vlm_qwen.Qwen3_5MoeDecoderLayer.__new__(vlm_qwen.Qwen3_5MoeDecoderLayer)
+    nn.Module.__init__(layer)
+    layer.mlp, layer.input_layernorm, layer.post_attention_layernorm = block, nn.RMSNorm(1536), nn.RMSNorm(1536)
+    layer.is_linear, layer.linear_attn = True, nn.Identity()
+    layer.post_attention_layernorm.set_dtype(mx.bfloat16)
+    layer.eval().freeze()
+    monkeypatch.setattr(fusion.nax, "_nax_gpu", lambda: False)
+    exact = fusion._exact_verify_class(native, "qwen3_5", "scoped_moe_ffn_test")
+    verifier = fusion._lane_verify_class(exact)()
+    verifier._unsloth_lane_bindings = fusion._resolved_bindings(fusion._NAX_QMM_CONTRACT)
+    hidden, residual = [mx.random.normal((1, 7, 1536)).astype(mx.bfloat16) for _ in range(2)]
+    verifier._gated_delta = lambda *args: residual
+    select = lambda x: fusion._scoped_moe_ffn(verifier, layer, x)
+    monkeypatch.setattr(fusion._VERIFY_STATE, "lane", True, raising = False)
+    monkeypatch.setattr(fusion._VERIFY_STATE, "serving", True, raising = False)
+    monkeypatch.setenv("UNSLOTH_MLX_VERIFY_QMV_ROWS", "1")
+    with fusion.fused_residual_norm_handoff(layer), _routed_speculative(block), fused_moe_gate_up(block):
+        args = (layer, hidden, None, None, None, None)
+        _equal(verifier._layer(*args), native._layer(verifier, *args))
+        plan = select(hidden)
+        assert select(hidden) is plan and plan.graphs and all(type(graph) is not FunctionType for graph in plan.graphs.values())
+        assert all(select(rows) is None for rows in (hidden[:, :4], hidden[:, :5], mx.concatenate((hidden, hidden[:, :1]), axis = 1)))
+        modified = hidden * 0.5 + 0.25
+        _equal(plan(modified, residual), plan.finish(modified, residual))
+        layer.post_attention_layernorm.weight[1:3] = 0
+        block.switch_mlp.down_proj.scales[3:7] = 0
+        _equal(plan(modified, residual), plan.finish(modified, residual))
+        with monkeypatch.context() as switches:
+            switches.setenv("UNSLOTH_MLX_VERIFY_MOE", "0")
+            assert select(hidden) is plan
+            switches.setenv("UNSLOTH_MLX_VERIFY_QMV_ROWS", "0")
+            assert select(hidden) is None
+            switches.setenv("UNSLOTH_MLX_VERIFY_QMV_ROWS", "1")
+            switches.setattr(nn.QuantizedEmbedding, "as_linear", lambda self, x: x)
+            assert select(hidden) is None
+        layer.post_attention_layernorm.weight = layer.post_attention_layernorm.weight * 2
+        assert select(hidden) is None
+    expired, plan = weakref.ref(plan), None
+    assert select(hidden) is None and expired() is None
+    with _routed_speculative(block), fused_moe_gate_up(block):
+        common, block.shared_expert = block.shared_expert, nn.Identity()
+        assert select(hidden) is None and select(hidden[:, :5]) is None
+        block.shared_expert = common
+        common.gate_proj.__class__ = fusion._lane_module_class(nn.QuantizedLinear)
+        assert select(hidden[:, :5]) is not None
+
+
+def test_short_moe_fixed_dimensions_match_scalar_readers(monkeypatch):
+    block = _expert_block(vlm_qwen, (4, "affine", 64), mx.bfloat16, (1536, 1024), 48)
+    mlp = block.switch_mlp
+    gate, up, down = map(fusion._projection_tensors, (mlp.gate_proj, mlp.up_proj, mlp.down_proj))
+    for factory in ("_gate_up_plan", "_down_plan"):
+        monkeypatch.setattr(fusion, factory, getattr(fusion, factory).__wrapped__)
+    kernel, fixed = fusion._kernel, []
+    monkeypatch.setattr(fusion, "_kernel", lambda name, affine, dims = False: fixed.append(dims) or kernel(name, affine, dims))
+    quant = (64, 4, "affine")
+    for rows in range(4, 10):
+        x = mx.random.normal((rows, 1, 1536)).astype(mx.bfloat16)
+        inds = mx.random.randint(0, 48, (rows, 1, 6)).astype(mx.uint32)
+        scores, shared = (mx.random.uniform(shape = shape).astype(x.dtype) for shape in (inds.shape, (rows, 1, 1)))
+        results = []
+        for specialize in (False, True):
+            fixed.clear()
+            monkeypatch.setattr(fusion.nax, "_nax_gpu", lambda: not specialize)
+            y = fusion._routed_gate_up(x, inds, gate, up, *quant)
+            z = fusion._routed_down(y, inds, scores, shared, x, down, *quant)
+            results.append((y, z))
+            assert fixed == [specialize and 5 <= rows <= 8] * 2
+        for old, new in zip(*results):
+            _equal(old, new)
+
+
 @pytest.mark.parametrize("native", [vlm_qwen, lm_qwen])
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
 # Widths where MLX runs qmv for a K its bit width's qmv_fast step does not divide (512 at 4 bits, 256 at 8); here down, gate/up, both or neither at 8 bits.
@@ -1095,6 +1171,7 @@ def test_grouped_routed_experts_serve_bitwise(quantization, widths, experts, mon
     (False, 8, 2, []), (False, 8, 8, []), (False, 8, 9, [True]), (True, 8, 2, []), (True, 8, 3, [False]), (True, 4, 4, []),
     (True, 4, 5, [False]), (True, 4, 8, [False]), (True, 4, 9, [True])])
 def test_grouped_tiles_are_raced_only_where_they_can_win(monkeypatch, tensor_units, bits, rows, raced):
+    monkeypatch.setenv("UNSLOTH_MLX_NAX", "0")
     monkeypatch.setattr(fusion.nax, "_nax_gpu", lambda: tensor_units)
     block = _expert_block(vlm_qwen, (bits, "affine", 64), mx.bfloat16)
     mlp = block.switch_mlp

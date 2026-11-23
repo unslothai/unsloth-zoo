@@ -3096,9 +3096,12 @@ def _epsilon(eps):
     return mx.array(eps, mx.float32)
 
 
+_LANE_NORM_THREADS = 512
+_LANE_NORM_WIDTH = 4 * _LANE_NORM_THREADS
+
 _LANE_NORM = """
     const uint row = threadgroup_position_in_grid.x, lid = thread_position_in_threadgroup.x;
-    constexpr uint K = 2048, G = K / 64;
+    constexpr uint G = K / 64;
     threadgroup float local_sums[32], local_inv[1];
     // Pad the affine groups to spread the half-sum readers across banks.
     threadgroup T values[G * 66];
@@ -3108,7 +3111,7 @@ _LANE_NORM = """
         acc += v[j] * v[j];
     }
     const float inv = inv_rms(acc, K, eps, thread_index_in_simdgroup, simdgroup_index_in_threadgroup,
-                              16, local_sums, local_inv);
+                              K / (4 * 32), local_sums, local_inv);
     for (uint j = 0; j < 4; ++j) {
         const uint col = lid * 4 + j;
         const T value = w[col] * T(v[j] * inv);
@@ -3119,7 +3122,7 @@ _LANE_NORM_TRANSPOSE = "        xt[col * ROWS + row] = value;\n"
 _LANE_NORM_SUMS = """
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (lid >= 64) return;
+    if (lid >= 2 * G) return;
     const uint group = lid / 2;
     float half_sum = 0;
     {
@@ -3151,17 +3154,17 @@ def _lane_norm_kernel(split):
 @functools.cache
 def _lane_norm_launch(rows, split):
     dtype = mx.bfloat16
-    shape = (rows, 32)
+    shape = (rows, _LANE_NORM_WIDTH // 64)
     return functools.partial(
-        _lane_norm_kernel(split), template = [("T", dtype), ("ROWS", rows)],
-        grid = (512 * rows, 1, 1), threadgroup = (512, 1, 1),
-        output_shapes = [(1, rows, 2048), shape, *([shape, shape, (2048, rows)] if split else ())],
+        _lane_norm_kernel(split), template = [("T", dtype), ("ROWS", rows), ("K", _LANE_NORM_WIDTH)],
+        grid = (_LANE_NORM_THREADS * rows, 1, 1), threadgroup = (_LANE_NORM_THREADS, 1, 1),
+        output_shapes = [(1, rows, _LANE_NORM_WIDTH), shape, *([shape, shape, (_LANE_NORM_WIDTH, rows)] if split else ())],
         output_dtypes = [dtype, mx.float32, *([dtype] * 3 if split else ())],
     )
 
 
 def _lane_norm_fits(layer, x):
-    if (x.ndim != 3 or x.shape[0] != 1 or x.shape[-1] != 2048 or x.dtype != mx.bfloat16
+    if (x.ndim != 3 or x.shape[0] != 1 or x.shape[-1] != _LANE_NORM_WIDTH or x.dtype != mx.bfloat16
             or not max(4, _LANE_LOW_ROWS) < x.shape[1] <= 8 or not getattr(_VERIFY_STATE, "serving", False)
             or not getattr(_VERIFY_STATE, "lane", False) or getattr(_VERIFY_STATE, "lane_low", False)
             or getattr(_LANE_STATE, "native", False) or not nax.nax_available()):
@@ -3175,7 +3178,8 @@ def _lane_norm_fits(layer, x):
 @contextmanager
 def _lane_normalized(norm, x, *, split = False):
     weight = norm.get("weight") if type(norm) is nn.RMSNorm else None
-    if type(weight) is not mx.array or not weight.dtype == x.dtype == mx.bfloat16 or weight.shape != (2048,):
+    if (x.ndim != 3 or x.shape[0] != 1 or x.shape[-1] != _LANE_NORM_WIDTH or x.shape[1] < 1
+            or type(weight) is not mx.array or not weight.dtype == x.dtype == mx.bfloat16 or weight.shape != (x.shape[-1],)):
         yield norm(x)
         return
     out, *prepared = _lane_norm_launch(x.shape[1], split)(inputs = [x, weight, _epsilon(norm.eps)])
@@ -4277,15 +4281,19 @@ def _mlx_headers(affine):
     )
 
 
+_EXPERT_DIMENSIONS = ("k", "n", "top_k")
+_SHORT_MOE_QUANT = (64, 4, "affine")
+
+
 @functools.cache
-def _kernel(name, affine):
+def _kernel(name, affine, fixed_dimensions = False):
     try:
         if not mx.metal.is_available():
             return None
         header = _mlx_headers(affine) + ("#define UNSLOTH_AFFINE 1\n" if affine else "")
         return mx.fast.metal_kernel(
-            name = f"unsloth_moe_{name}_{'affine' if affine else 'fp'}",
-            input_names = list(_INPUTS[name]),
+            name = f"unsloth_moe_{name}_{'affine' if affine else 'fp'}" + ("_fixed" if fixed_dimensions else ""),
+            input_names = [arg for arg in _INPUTS[name] if not fixed_dimensions or arg not in _EXPERT_DIMENSIONS],
             output_names = ["y"],
             source = _BODIES[name],
             header = header + _QDOT + _SLOTS + _ROUTED,
@@ -4362,10 +4370,15 @@ def _projection(t, mode, group_size, bits, dtype, k):
 
 
 def _launch(name, affine, dtype, quant, out_rows, per, projections, experts, shape, grid, threadgroup, k, n, top_k, routes):
-    call = _kernel(name, affine)
+    fixed_dimensions = (
+        affine and dtype == mx.bfloat16 and quant == (64, 4, 1)
+        and 5 <= routes // top_k <= 8 and not _prefer_grouped_experts(routes // top_k, quant[1])
+    )
+    call = _kernel(name, affine, fixed_dimensions)
     if call is None:
         return None
-    scalars = [_scalar(k), _scalar(n), _scalar(top_k)]
+    dimensions = (k, n, top_k)
+    scalars = [] if fixed_dimensions else list(map(_scalar, dimensions))
     args = dict(
         template = [("T", dtype), ("group_size", quant[0]), ("bits", quant[1]), ("out", out_rows), ("fast", quant[2])],
         grid = grid,
@@ -4373,6 +4386,8 @@ def _launch(name, affine, dtype, quant, out_rows, per, projections, experts, sha
         output_shapes = [shape],
         output_dtypes = [dtype],
     )
+    if fixed_dimensions:
+        args["template"].extend(zip(_EXPERT_DIMENSIONS, dimensions))
 
     def run(*arrays):
         weights, activations = arrays[: projections * per], arrays[projections * per :]
@@ -4720,6 +4735,10 @@ _GROUPED_RACE_CALLS = 9
 _ROUTED_ROWS_WITHOUT_NAX = 8
 # There the race picks by chance on tensor units: whole verifies ran faster on grouped tiles from 5 4-bit rows or 3 8-bit ones.
 _GROUPED_ROW_BITS_WITH_NAX = 20
+
+
+def _prefer_grouped_experts(rows, bits):
+    return rows * bits >= _GROUPED_ROW_BITS_WITH_NAX and nax._nax_gpu()
 
 
 def _grouped_routed_faster(routed, grouped, clock = time.perf_counter, race = True):
@@ -5569,7 +5588,7 @@ class _RoutedExperts:
 
         rows = inds.size // inds.shape[-1]
         raced = rows > _ROUTED_ROWS_WITHOUT_NAX
-        if (select and gate.mode == "affine" and (raced or rows * gate.bits >= _GROUPED_ROW_BITS_WITH_NAX and nax._nax_gpu())
+        if (select and gate.mode == "affine" and (raced or _prefer_grouped_experts(rows, gate.bits))
                 and len({(p.group_size, p.bits, p.mode) for p in (gate, up, down)}) == 1):
             key = (self.base, *map(_key, (x, inds, scores, shared, s)),
                    tuple(tuple(map(_key, t)) for t in tensors), gate.group_size, gate.bits)
@@ -8744,6 +8763,154 @@ def _fit_threadgroup(error, dtype, gqa):
     return True
 
 
+class _ScopedMoEFFN:
+    def __init__(self, verifier, layer, block, norm, projections):
+        self.verifier, self.layer = verifier, layer
+        self.block, self.norm = block, norm
+        self.graphs = {}
+        modules = (layer, norm, block, block.shared_expert, block.switch_mlp, *projections)
+        self.modules = tuple((m, type(m), type(m).__call__, len(m)) for m in modules)
+        self.bindings = tuple((m, key, value) for m in modules if m is not layer for key, value in m.items())
+        self.arrays = tuple(value for _, _, value in self.bindings if type(value) is mx.array)
+        self.expert_bindings = block._unsloth_moe_routed.bindings
+        self.lane_bindings = getattr(verifier, "_unsloth_lane_bindings", ())
+        self.frozen = tuple((p, frozenset(p._no_grad)) for p in projections)
+        self.qmv = os.environ.get("UNSLOTH_MLX_VERIFY_QMV_ROWS") != "0"
+        self.settings = tuple(
+            (vars(m), key, vars(m).get(key))
+            for m in modules for key in ("_training", "_unsloth_lane_qmm")
+        ) + tuple(
+            (vars(m), key, vars(m).get(key)) for m, keys in (
+                (norm, ("eps",)), (block, ("top_k", "_unsloth_moe_routed", "_unsloth_speculative_call")),
+                *((p, ("bits", "group_size", "mode")) for p in projections),
+            ) for key in keys
+        )
+        self.methods = tuple((key, getattr(type(verifier), key))
+                             for key in ("_feed_forward", "_linear", "_linears", "_switch_glu"))
+
+        def finish(hidden, residual):
+            hidden = hidden + residual
+            return hidden + verifier._feed_forward(block, norm(hidden))
+
+        self.finish = finish
+
+    def matches(self, verifier, layer):
+        return (
+            verifier is self.verifier and layer is self.layer
+            and all(getattr(type(verifier), key) is method and key not in vars(verifier)
+                    for key, method in self.methods)
+            and all(type(m) is cls and cls.__call__ is call and len(m) == length
+                    for m, cls, call, length in self.modules)
+            and layer.get("mlp") is self.block and layer.get("post_attention_layernorm") is self.norm
+            and _bindings_intact(self.bindings) and _bindings_intact(self.settings)
+            and all(p._no_grad == frozen for p, frozen in self.frozen)
+            and _bindings_intact(self.expert_bindings)
+            and self.lane_bindings is getattr(verifier, "_unsloth_lane_bindings", ())
+            and _bindings_intact(self.lane_bindings)
+            and (os.environ.get("UNSLOTH_MLX_VERIFY_QMV_ROWS") != "0") == self.qmv
+        )
+
+    def _compile(self):
+        # Trace against private modules so the live model never holds tracers.
+        copies = {id(m): copy.copy(m) for m, _, _, _ in self.modules if m is not self.layer}
+        for m, key, value in self.bindings:
+            copies[id(m)][key] = copies.get(id(value), value)
+        norm, block = copies[id(self.norm)], copies[id(self.block)]
+        experts = self.block._unsloth_moe_routed
+        traced_experts = copy.copy(experts)
+        traced_experts.mlp = block.switch_mlp
+        vars(traced_experts.mlp).pop("_unsloth_moe_gate_up", None)
+        block._unsloth_moe_routed = traced_experts
+        projections = (traced_experts.mlp.gate_proj, traced_experts.mlp.up_proj, traced_experts.mlp.down_proj)
+        slots = tuple((copies[id(m)], key) for m, key, value in self.bindings if type(value) is mx.array)
+        verifier = self.verifier
+
+        def finish(hidden, residual, arrays):
+            for (module, key), value in zip(slots, arrays):
+                module[key] = value
+            # Use the eager reader's layout verdict for tracer inputs.
+            traced_experts.layout = (tuple(id(t) for p in projections for t in _projection_tensors(p)), experts.layout[1])
+            hidden = hidden + residual
+            return hidden + verifier._feed_forward(block, norm(hidden))
+
+        return mx.compile(finish)
+
+    def __call__(self, hidden, residual):
+        if residual.dtype != hidden.dtype:
+            return self.finish(hidden, residual)
+        key = hidden.shape
+        graph = self.graphs.get(key)
+        if graph is not None:
+            return graph(hidden, residual, self.arrays)
+        output = self.finish(hidden, residual)
+        self.graphs[key] = self._compile()
+        return output
+
+
+def _scoped_moe_ffn(verifier, layer, hidden):
+    if (hidden.ndim != 3 or hidden.shape[0] != 1
+            or not 5 <= hidden.shape[1] < 8 or hidden.dtype != mx.bfloat16
+            or _prefer_grouped_experts(hidden.shape[1], _SHORT_MOE_QUANT[1])
+            or not getattr(_VERIFY_STATE, "serving", False) or not getattr(_VERIFY_STATE, "lane", False)
+            or getattr(_VERIFY_STATE, "lane_low", False) or getattr(_LANE_STATE, "native", False)):
+        return None
+    layer_type = getattr(sys.modules.get("mlx_vlm.models.qwen3_5_moe.language"), "Qwen3_5MoeDecoderLayer", None)
+    if (type(layer) is not layer_type and type(layer) is not _prenorm_class(layer_type)) or layer.training:
+        return None
+    block, norm = layer.mlp, layer.post_attention_layernorm
+    experts = vars(block).get("_unsloth_moe_routed")
+    if type(experts) is not _RoutedExperts:
+        return None
+    switch = getattr(block, "switch_mlp", None)
+    owner = getattr(switch, "_unsloth_moe_gate_up", None)
+    if type(owner) is not _PackedMoEGateUp or owner.active_scopes <= 0 or owner.metadata != _SHORT_MOE_QUANT:
+        return None
+    rows, top_k = hidden.shape[1], block.top_k
+    if not 0 < rows * top_k < _MOE_UNSORTED_ROUTES:
+        return None
+    plan = getattr(owner, "verify_ffn", None)
+    if plan is not None and not plan.matches(verifier, layer):
+        return None
+    names = ("gate_proj", "up_proj", "down_proj")
+    if plan is None or rows == _FOLD_ROWS:
+        common = getattr(block, "shared_expert", None)
+        if not isinstance(common, nn.Module):
+            return None
+        shared = tuple(getattr(common, name, None) for name in names)
+        if any(not isinstance(p, nn.QuantizedLinear) or p.training for p in shared):
+            return None
+        # The folded reader checks the shared weights' buffers, which tracers cannot expose.
+        if rows == _FOLD_ROWS and not any(hasattr(type(p), "_unsloth_lane_native") and not _lane_low(p, rows)
+                                         for p in shared):
+            return None
+    if plan is not None:
+        return plan
+    if type(norm) is not nn.RMSNorm or block.training or switch.training or switch is not experts.mlp:
+        return None
+    routed = tuple(getattr(switch, name, None) for name in names)
+    if any(_native_type(p) is not experts.projection_type or p.training
+           or (p.group_size, p.bits, p.mode) != _SHORT_MOE_QUANT for p in routed):
+        return None
+    if routed[0].weight.ndim != 3:
+        return None
+    e, width, _ = routed[0].weight.shape
+    k = hidden.shape[-1]
+    if (e != block.num_experts or top_k > min(e, _MAX_SLOTS)
+            or width % (2 * _GATE_UP_ROWS) or k % _DOWN_ROWS
+            or any(p.weight.shape[0] != e or _projection(_projection_tensors(p), "affine", 64, 4, hidden.dtype, i) != (o, 1)
+                   for p, i, o in zip(routed, (k, k, width), (width, width, k)))):
+        return None
+    router = (block.gate, block.shared_expert_gate)
+    if any(not isinstance(p, nn.QuantizedLinear) or p.training for p in router):
+        return None
+    plan = _ScopedMoEFFN(verifier, layer, block, norm, (*routed, *router, *shared))
+    if plan.matches(verifier, layer):
+        # The plan's expert views expire with their pack.
+        owner.verify_ffn = plan
+        return plan
+    return None
+
+
 def _exact_attention_faster(per_row, fused, clock = time.perf_counter):
     """Whether `fused()` beats `per_row()` by 5% on the median of three alternating runs, after one warm run of each."""
     mx.eval(per_row(), fused())
@@ -8774,6 +8941,8 @@ def _exact_verify_class(base, name, *cache_key):
     tape_bindings = _resolved_bindings(_VERIFY_TAPE_CONTRACT if entry == "verify" else _CACHE_TAPE_CONTRACT)
     # A family's forward may inherit the pinned Qwen3.5 body.
     forward = getattr(sys.modules.get("mlx_vlm.models.qwen3_5.speculative_verifier"), "Qwen3_5BatchInvariantForward", None)
+    native_layer = getattr(forward, "_layer", None)
+    scoped_moe_ffn = name == "qwen3_5" and native_layer is not None
     gated_delta, kernels = getattr(base, "_gated_delta", None), sys.modules.get("mlx_vlm.models.qwen3_5.gated_delta")
     taped = None
     if (tape_bindings is not None and gated_delta is not None and kernels is not None
@@ -8937,6 +9106,12 @@ def _exact_verify_class(base, name, *cache_key):
             hidden = hidden + residual
             with _lane_normalized(layer.post_attention_layernorm, hidden, split = True) as normed:
                 hidden = hidden + self._feed_forward(layer.mlp, normed)
+        elif (ffn := (_scoped_moe_ffn(self, layer, hidden)
+                      if scoped_moe_ffn and base._layer is native_layer else None)) is not None:
+            normed = layer.input_layernorm(hidden)
+            residual = (self._gated_delta(layer.linear_attn, normed, mask, cache) if layer.is_linear else
+                        self._attention(layer.self_attn, normed, mask, cache, *args))
+            hidden = ffn(hidden, residual)
         else:
             hidden = base._layer(self, layer, hidden, mask, cache, *args)
         if getattr(_VERIFY_STATE, "serving", False):
