@@ -27,6 +27,7 @@ import platform
 import re
 import subprocess
 import sys
+from contextvars import ContextVar
 from threading import Lock
 from typing import NamedTuple
 
@@ -34,6 +35,37 @@ import mlx.core as mx
 
 
 logger = logging.getLogger(__name__)
+
+
+_SCOPED_MOE_TRACE = ContextVar("scoped_moe_trace", default = False)
+
+
+def _first_use(probe, *args):
+    if not _SCOPED_MOE_TRACE.get():
+        return probe(*args)
+
+
+class _DeferredFirstUse(Exception):
+    pass
+
+
+def _cache_first_use(probe):
+    @functools.cache
+    def cached(*args):
+        verdict = _first_use(probe, *args)
+        if verdict is None:
+            raise _DeferredFirstUse
+        return verdict
+
+    @functools.wraps(probe)
+    def verified(*args):
+        try:
+            return cached(*args)
+        except _DeferredFirstUse:
+            return False
+
+    verified.cache_clear, verified.cache_info = cached.cache_clear, cached.cache_info
+    return verified
 
 
 # Mirrors MLX's `is_nax_available`, which Python cannot call: needs macOS 26.2 and GPU generation 17, or 18 for the `p` class.

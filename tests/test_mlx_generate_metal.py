@@ -1788,8 +1788,8 @@ def test_fast_verify_stages_deep_code_lanes(monkeypatch, bits):
     weights = tuple(_quantized(n, k, 64, dtype, bits, seed = seed) for seed in (bits, bits + 1))
     x = mx.random.normal((16, k), key = mx.random.key(126)).astype(dtype)
     params = dict(zip(("weight", "scales", "biases"), weights[0]))
-    module = types.SimpleNamespace(training = False, bits = bits, mode = "affine", group_size = 64,
-                                   scales = params["scales"], get = params.get)
+    module = type("Arrays", (dict,), {})(params)   # read as a module's parameter dict
+    vars(module).update(training = False, bits = bits, mode = "affine", group_size = 64, scales = params["scales"])
     monkeypatch.setattr(inference, "_lane_coverage", lambda *_: (None, None, [], [module]))
     monkeypatch.setattr(inference, "_nax_qmm_shape", lambda *_: (columns, inner))
     for opt_in, columns, inner, cutoff, vote in (("0", 4 * n, k, 4, 8), ("1", n, k - 64, 4, 8),
@@ -1816,7 +1816,7 @@ def test_fast_verify_stages_deep_code_lanes(monkeypatch, bits):
     checked = matmul.lane_qmm(cancel, codes, coeff, mx.full_like(params["biases"], 0.5), 64, bits)
     assert checked[5, 7].item() == 2.0 ** (bits - 1)
     assert checked[4, 7].item() == 2.0 ** (bits - 27)
-    module.get = {name: array[:-16] for name, array in params.items()}.get
+    module.update({name: array[:-16] for name, array in params.items()})
     assert inference._lane_ready_key(module, x) == x.shape
     monkeypatch.setenv("UNSLOTH_MLX_NAX", "0")
     assert geometry(16) == "simd" and inference.lane_tile_rows(module) == 8
