@@ -1735,7 +1735,8 @@ def test_lane_qmm_rows_do_not_depend_on_the_call_and_stay_within_fp32_reordering
     assert any("tensor" in name for name in built) == tensor
     assert any("paired" in name for name in built) == (bits in (2, 4))   # 136 wide is never on the tensor units
     column_tiles = 192 // 8 // matmul._lane_launch(1, 192, K, group_size, bits, dtype).keywords["grid"][1]
-    assert tensor or column_tiles == (4 if bits in (2, 4) else 2)
+    assert tensor or column_tiles == (1 if not nax.nax_available() and bits >= 6 else 4 if bits in (2, 4) else 2)
+    assert [matmul._lane_launch(16, n, K, group_size, bits, dtype).keywords["grid"][2] for n in (160, 192)] == [1, 2 if bits == 2 else 1]
     folded = tensor and bits == 8 and dtype == mx.bfloat16   # the bias reader splits K four ways
     assert matmul._lane_launch(1, 160, K, group_size, bits, dtype).keywords["threadgroup"][0] == 32 * (4 if folded else 8)
 
@@ -1898,6 +1899,78 @@ def test_sibling_lane_projections_share_one_launch_per_reader_with_each_ones_bit
 
 
 @apple_gpu_only
+def test_non_nax_deep_simd_preserves_rows_when_column_tiles_change():
+    from unsloth_zoo.mlx import matmul, nax
+
+    if nax.nax_available():
+        pytest.skip("non-NAX SIMD geometry")
+    n, k = 48, 17408
+    weights = [_quantized(n, k, 64, mx.bfloat16, 8, seed=seed) for seed in (1, 2)]
+    x = mx.random.normal((9, k), key=mx.random.key(3)).astype(mx.bfloat16)
+    # These groups straddle the 16-way split and share one 8-way slice.
+    groups = mx.array([0, 17, 18])
+    w, scales, biases = weights[0]
+    w[0], scales[0], biases[0] = 0, 0, 0
+    biases[0, groups] = mx.array([2**24, -(2**24), -1], mx.bfloat16)
+    x[1] = 0
+    x[1, 64 * groups] = 1
+    assert [matmul.lane_qmms_reader(n, k, 64, 8, x.dtype, rows=m) for m in (8, 9)] == [
+        ("simd", 1, 16), ("simd", 2, 16),
+    ]
+    inline = [matmul.lane_qmm(x, *arrays, 64, 8)[1:] for arrays in weights]
+    assert _same_bits(matmul.lane_qmms(x[1:], weights, 64, 8), inline)
+    # 6-bit weights take two tiles only when deep enough per simdgroup, with the bits of one.
+    assert [matmul.lane_qmms_reader(n, depth, 64, 6, x.dtype, rows=8) for depth in (k, 4096)] == [("simd", 2, 16), ("simd", 1)]
+    assert [matmul._lane_column_tiles(n, depth, 64, 6, rows=8) for depth in (4608, 5120)] == [1, 2]   # 9, 10 groups per simdgroup
+    six = _quantized(n, k, 64, mx.bfloat16, 6, seed=4)
+    one = matmul._lane_simd_launch(8, (n,), k, 64, 6, mx.bfloat16, mx.bfloat16, k // 64, None, columns=1)
+    assert _same_bits([matmul.lane_qmm(x[1:], *six, 64, 6)], one(inputs=[x[1:], *six]))
+
+
+@apple_gpu_only
+def test_non_nax_paired_half_2g32_preserves_rows_and_wide_columns(monkeypatch):
+    from unsloth_zoo.mlx import matmul
+
+    monkeypatch.setattr(matmul.nax, "nax_available", lambda: False)
+    n, k = 8192, 512
+    assert matmul.lane_qmms_reader(n, k, 32, 2, mx.bfloat16, rows=8) == ("simd", 4)
+    ws = [_quantized(n, k, 32, mx.bfloat16, 2, seed=seed) for seed in (11, 12)]
+    x = mx.random.normal((17, k), key=mx.random.key(13)).astype(mx.bfloat16)
+    full = matmul.lane_qmms(x, ws, 32, 2)
+    for start, m in ((0, 1), (3, 5), (9, 8)):
+        assert _same_bits(matmul.lane_qmms(x[start:start + m], ws, 32, 2), [y[start:start + m] for y in full])
+        assert _same_bits([matmul.lane_qmm(x[start:start + m], *w, 32, 2) for w in ws], [y[start:start + m] for y in full])
+    launch = lambda m: matmul._lane_simd_launch(m, (n,), k, 32, 2, mx.bfloat16, mx.bfloat16, k // 32, None)(inputs = [x[:m], *ws[0]])[0]
+    paired = [launch(m) for m in (8, 17)]
+    monkeypatch.setattr(matmul, "_lane_paired_half", lambda *a: False)   # the generic lane loop, every row bit for bit
+    assert _same_bits(paired, [launch(m) for m in (8, 17)])
+
+
+@apple_gpu_only
+def test_non_nax_dense_simd_keeps_eight_column_tails_without_a_table(monkeypatch):
+    from unsloth_zoo.mlx import matmul
+
+    monkeypatch.setattr(matmul.nax, "nax_available", lambda: False)
+    weights = [_quantized(n, 512, 64, mx.bfloat16, 4, seed=n) for n in (24, 16)]
+    x = mx.random.normal((5, 512), key=mx.random.key(23)).astype(mx.bfloat16)
+    expected = [matmul.lane_qmm(x, *arrays, 64, 4) for arrays in weights]
+    assert _same_bits(matmul._lane_simd_dense(x, weights), expected)
+
+
+@apple_gpu_only
+def test_non_nax_dense_simd_table_takes_two_tiles_only_on_deep_weights(monkeypatch):
+    from unsloth_zoo.mlx import inference, matmul
+
+    monkeypatch.setattr(inference.nax, "nax_available", lambda: False)
+    launch, columns = matmul._lane_simd_dense_launch, []
+    monkeypatch.setattr(matmul, "_lane_simd_dense_launch", lambda *a, **k: columns.append(k["columns"]) or launch(*a, **k))
+    for bits, width in ((5, 5120), (5, 2048), (8, 5120)):
+        gate, up, skip, arrays, expected = _dense_swiglu_case(8, width, 48, 64, bits)
+        assert _same_bits([inference._dense_simd_down(gate, up, skip, arrays, bits=bits)], [expected])
+    assert columns == [2, 1, 1]
+
+
+@apple_gpu_only
 def test_lane_qmms_keeps_each_weights_bits_on_every_reader():
     from unsloth_zoo.mlx import matmul
 
@@ -1910,7 +1983,7 @@ def test_lane_qmms_keeps_each_weights_bits_on_every_reader():
         for rows in (1, 5, 20):   # one row of four groups: split sums under 8 elements
             x = mx.random.normal((rows, K), key = mx.random.key(rows)).astype(dtype)
             assert _same_bits(matmul.lane_qmms(x, ws, 64, bits), [matmul.lane_qmm(x, *w, 64, bits) for w in ws]), (bits, K, rows)
-    assert readers == ({"staged", "slices", "bias"} if tensor else {("simd", 2), ("simd", 4)})
+    assert readers == ({"staged", "slices", "bias"} if tensor else {("simd", 1), ("simd", 2), ("simd", 4)})
 
 
 @apple_gpu_only
@@ -1970,26 +2043,31 @@ def _dense_swiglu_case(rows, width, n, group_size, bits):
 
 
 @apple_gpu_only
+@pytest.mark.parametrize("bits", [3, 4, 5, 6, 8])
 @pytest.mark.parametrize("width, n", [(11072, 544), (17408, 5120)])
-def test_dense_simd_swiglu_down_rounds_before_adding_residual(monkeypatch, width, n):
+def test_dense_simd_swiglu_down_rounds_before_adding_residual(monkeypatch, width, n, bits):
     from unsloth_zoo.mlx import inference
 
     monkeypatch.setattr(inference.nax, "nax_available", lambda: False)
-    gate, up, skip, arrays, expected = _dense_swiglu_case(7, width, n, 64, 4)
-    output = inference._dense_simd_down(gate, up, skip, arrays)
+    gate, up, skip, arrays, expected = _dense_swiglu_case(7, width, n, 64, bits)
+    output = inference._dense_simd_down(gate, up, skip, arrays, bits = bits)
     assert _same_bits([output], [expected])
     with monkeypatch.context() as m:
         m.setattr(inference, "_dense_simd_swiglu_launch", lambda *a: pytest.fail("invalid operands reached SwiGLU"))
         for changed in range(3):
             operands = [gate, up, skip]
             operands[changed] = operands[changed].astype(mx.float32)
-            assert inference._dense_simd_down(*operands, arrays) is None
+            assert inference._dense_simd_down(*operands, arrays, bits = bits) is None
         m.setattr(inference, "_qwen4_table", lambda *a: mx.zeros((1 << 16,), mx.float32))
-        assert inference._dense_simd_down(gate, up, skip, arrays) is None
+        assert inference._dense_simd_down(gate, up, skip, arrays, bits = bits) is None
     w, scales, biases = arrays
     for layout in ((w.astype(mx.int32), scales, biases), (w, scales.astype(mx.float32), biases),
                    (w, scales, biases.astype(mx.float32))):
-        assert inference._dense_simd_down(gate, up, skip, layout) is None
+        assert inference._dense_simd_down(gate, up, skip, layout, bits = bits) is None
+    inference.probe_dense_simd_tables()
+    down = inference._dense_simd_down
+    monkeypatch.setattr(inference, "_dense_simd_down", lambda *a, **kw: down(*a, **kw) + (kw["bits"] == bits))
+    pytest.raises(AssertionError, inference.probe_dense_simd_tables)
 
 
 @apple_gpu_only
@@ -2034,6 +2112,8 @@ def test_dense_simd_verify_admission_uses_live_lane_layout(monkeypatch, low_cuto
         rejected(lambda m: m.delattr(inf._VERIFY_STATE, mark))
     rejected(lambda m: m.setattr(inf.nax, "nax_available", lambda: True))
     p.scales = p.scales.astype(mx.float32)
+    assert not inf._dense_simd_fits(layer, x)
+    mlp.down_proj = nn.Linear(8, x.shape[-1], bias=False).eval()
     assert not inf._dense_simd_fits(layer, x)
 
 
