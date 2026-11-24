@@ -1,4 +1,5 @@
 import contextlib
+from contextvars import ContextVar
 import re
 import types
 
@@ -1740,40 +1741,127 @@ def test_lane_qmm_rows_do_not_depend_on_the_call_and_stay_within_fp32_reordering
     assert matmul._lane_launch(1, 160, K, group_size, bits, dtype).keywords["threadgroup"][0] == 32 * (4 if folded else 8)
 
 
-@pytest.mark.parametrize("bits", [2, 3, 5, 6])
+@pytest.mark.parametrize("bits,N,K,group_size", [(2, 8192, 4160, 64), (3, 8192, 2112, 64), (5, 8192, 2112, 64), (6, 8192, 8256, 64),
+                                                 (2, 8192, 4160, 32), (2, 8192, 4096, 32)])
 @nax_only
-def test_staged_affine_lane_keeps_each_rows_bits(monkeypatch, bits):
+def test_staged_affine_lane_keeps_each_rows_bits(monkeypatch, bits, N, K, group_size, dtype = mx.bfloat16):
     from unsloth_zoo.mlx import matmul
 
-    N, K, dtype = 8192, (2048 if bits == 3 else 4096) + 64, mx.bfloat16
-    w = _quantized(N, K, 64, dtype, bits, seed = bits)
+    w = _quantized(N, K, group_size, dtype, bits, seed = bits)
     x = mx.random.normal((32, K), key = mx.random.key(bits + 1)).astype(dtype)
-    lane = lambda a, weight = w: matmul.lane_qmm(a, *weight, 64, bits, output_dtype = mx.float32)
+    lane = lambda a, weight = w: matmul.lane_qmm(a, *weight, group_size, bits, output_dtype = mx.float32)
     order = [(7 * i + 5) % 32 for i in range(32)]
     full = lane(x)
     for m in range(1, 33):
-        assert matmul.lane_qmm_geometry(m, N, K, 64, bits = bits, dtype = dtype)[1] == "codes"
+        assert matmul.lane_qmm_geometry(m, N, K, group_size, bits = bits, dtype = dtype)[1] == "codes"
         part = lane(mx.contiguous(x[order[:m]]))
         assert mx.array_equal(part.view(mx.uint32), full[order[:m]].view(mx.uint32)).item(), m
     other = tuple(mx.contiguous(mx.concatenate((a, a[:32]))[::-1]) for a in w)
     z = x[9:21]
-    a, b = matmul.lane_qmms(z, (w, other), 64, bits)
+    a, b = matmul.lane_qmms(z, (w, other), group_size, bits)
     assert _same_bits((a, b), (full[9:21].astype(dtype), lane(z, other).astype(dtype)))
     with mx.stream(mx.cpu):
-        w32 = mx.dequantize(w[0], w[1].astype(mx.float32), w[2].astype(mx.float32), group_size = 64, bits = bits)
+        w32 = mx.dequantize(w[0], w[1].astype(mx.float32), w[2].astype(mx.float32), group_size = group_size, bits = bits)
         z32 = z.astype(mx.float32)
         exact = z32 @ w32.T
         bound = mx.finfo(dtype).eps * mx.abs(exact) + K * 2.0 ** -23 * (mx.abs(z32) @ mx.abs(w32).T)
         mx.eval(exact, bound)
     assert mx.all(mx.abs(a.astype(mx.float32) - exact) <= bound).item()
 
-    simd = matmul._lane_simd_launch(12, (N,), K, 64, bits, dtype, mx.float32, K // 64, None)
+    simd = matmul._lane_simd_launch(12, (N,), K, group_size, bits, dtype, mx.float32, K // group_size, None)
     expected = simd(inputs = [z, *w])[0].view(mx.uint32)
     with monkeypatch.context() as env:
         env.setenv("UNSLOTH_MLX_NAX", "0")
         assert mx.array_equal(lane(z).view(mx.uint32), expected).item()
     monkeypatch.setattr(matmul, "_lane_codes_probe_passed", lambda: False)
     assert mx.array_equal(lane(z).view(mx.uint32), expected).item()
+
+
+@pytest.mark.parametrize("bits", (2, 3, 5, 6))
+@nax_only
+def test_fast_verify_stages_deep_code_lanes(monkeypatch, bits):
+    from unsloth_zoo.mlx import inference, matmul
+    n, k, dtype = 2048, 4096, mx.bfloat16
+    geometry = lambda m, columns = n, inner = k: matmul.lane_qmm_geometry(
+        m, columns, inner, 64, bits = bits, dtype = dtype)[1]
+    assert geometry(16) == "simd"
+    weights = tuple(_quantized(n, k, 64, dtype, bits, seed = seed) for seed in (bits, bits + 1))
+    x = mx.random.normal((16, k), key = mx.random.key(126)).astype(dtype)
+    params = dict(zip(("weight", "scales", "biases"), weights[0]))
+    module = types.SimpleNamespace(training = False, bits = bits, mode = "affine", group_size = 64,
+                                   scales = params["scales"], get = params.get)
+    monkeypatch.setattr(inference, "_lane_coverage", lambda *_: (None, None, [], [module]))
+    monkeypatch.setattr(inference, "_nax_qmm_shape", lambda *_: (columns, inner))
+    for opt_in, columns, inner, cutoff, vote in (("0", 4 * n, k, 4, 8), ("1", n, k - 64, 4, 8),
+                                                ("1", n, k, 16, 8), ("1", n, k, 4, 16)):
+        monkeypatch.setenv("UNSLOTH_MLX_FAST_VERIFY", opt_in)
+        monkeypatch.setattr(inference, "_LANE_LOW_ROWS", cutoff)
+        assert inference.lane_tile_rows(module) == vote
+    check = lambda: inference._nax_small_m_qmm(module, x, (), inference._LANE_QMM_ROUTE, (1, 32))
+    monkeypatch.setattr(inference, "_NAX_QMM_VERIFIED", {})
+    monkeypatch.setattr(inference, "_nax_qmm_matches_native", lambda *_: not matmul.fast_lane_verify.get())
+    assert check() is not None
+    monkeypatch.setattr(matmul, "fast_lane_verify", ContextVar("test_fast_lane_verify", default = True))
+    assert all(geometry(*shape) == "simd" for shape in ((8, 3 * n // 2), (9, n - 16), (16, n, k - 64)))
+    assert geometry(9, 32) == geometry(16) == "codes_guarded"
+    for result, weight in zip(matmul.lane_qmms(x, weights, 64, bits), weights, strict = True):
+        assert mx.array_equal(result, matmul.lane_qmm(x, *weight, 64, bits)).item()
+        assert mx.allclose(result, mx.quantized_matmul(x, *weight, group_size = 64, bits = bits), atol = 0.125, rtol = 0.01).item()
+    assert check() is None and inference._lane_ready_key(module, x) == (x.shape, "codes_guarded")
+    cancel = mx.zeros_like(x)
+    # Groups 0, 1 and 3 lose the residual in both FP32 reductions without compensation.
+    cancel[4, [0, 64 + 32 // bits, 3 * 64]], cancel[5, 0] = mx.array([1, 2.0 ** -26, -1], dtype), 1
+    codes, coeff = mx.full_like(params["weight"], 0xFFFFFFFF), mx.full_like(module.scales, 0.25)
+    coeff[7, :4] = 0.5
+    checked = matmul.lane_qmm(cancel, codes, coeff, mx.full_like(params["biases"], 0.5), 64, bits)
+    assert checked[5, 7].item() == 2.0 ** (bits - 1)
+    assert checked[4, 7].item() == 2.0 ** (bits - 27)
+    module.get = {name: array[:-16] for name, array in params.items()}.get
+    assert inference._lane_ready_key(module, x) == x.shape
+    monkeypatch.setenv("UNSLOTH_MLX_NAX", "0")
+    assert geometry(16) == "simd" and inference.lane_tile_rows(module) == 8
+
+
+@apple_gpu_only
+def test_fast_lane_reader_is_scoped_to_speculative_verify():
+    from unsloth_zoo.mlx import matmul, speculative
+
+    def verify_block(inputs):
+        assert matmul.fast_lane_verify.get() is expected
+        raise RuntimeError("verify stopped")
+
+    engine = types.SimpleNamespace(lm = types.SimpleNamespace(training = False), _verify_block = verify_block)
+    for scopes, shape, expected in ((0, (1, 16), False), (1, (1, 8), False), (1, (3, 3), True), (1, (1, 16), True)):
+        engine.lm._unsloth_lane_verify_scopes = scopes
+        with pytest.raises(RuntimeError, match = "verify stopped"):
+            speculative.SpeculativeEngine._verify(engine, mx.zeros(shape, mx.int32))
+        assert not matmul.fast_lane_verify.get()
+
+
+@apple_gpu_only
+def test_tree_probe_rejects_corrupted_logits():
+    from unsloth_zoo.mlx import inference
+    pending, width = 42, 16
+    split = width // 2 + 1
+
+    def verify(tokens):
+        tree = getattr(inference._VERIFY_STATE, "tree", None)
+        call = ("fork" if tree.back[split].item() == 0 else "chain") if tree is not None else (
+            "straight" if tokens[0, 1].item() == pending + 1 else "branch")
+        offset = mx.where(tokens == pending + split - 1, 0, tokens - pending)  # Match the anchor in the shifted tail.
+        logits = mx.stack((mx.where(offset == split + 1, 100, 1 + offset / 128), mx.full(tokens.shape, 0.5)), axis = -1)
+        if call == damaged:
+            if kind == "swap":
+                logits[0, row] = logits[0, row, ::-1]
+            else:
+                logits = logits.view(mx.int32)
+        return logits, None, types.SimpleNamespace(abort = lambda: None)
+
+    engine = types.SimpleNamespace(_rows = [types.SimpleNamespace(pending = pending)], _stream = mx.default_stream(mx.gpu), _verify = verify)
+    for damaged, row in (("", 0), ("straight", 1), ("chain", 1), ("fork", 0), ("fork", split - 1),
+                         ("fork", split), ("branch", 1), ("fork", width - 1), ("branch", width - split)):
+        for kind in ("swap", "dtype"):
+            assert inference.tree_verify_matches(engine, width) == (not damaged), (damaged, row, kind)
 
 
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
