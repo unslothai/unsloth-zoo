@@ -1926,7 +1926,7 @@ def test_pathsum_admission_requires_both_variant_probes(monkeypatch):
     passed, affine = {gdn}, nn.QuantizedLinear(64, 64, bits = 4)
     for extra in ([], [nn.Linear(64, 64)], [nn.QuantizedLinear(64, 64, bits = 8)], [nn.QuantizedLinear(64, 64, mode = "mxfp4")]):
         language.model.layers = [affine, *extra]
-        assert I._pathsum_verify_supported(language) == (not extra)
+        assert I._pathsum_verify_supported(language) == (not extra or getattr(extra[0], "mode", None) == "affine")
 
 
 def test_pathsum_tree_matches_query_per_group(monkeypatch):

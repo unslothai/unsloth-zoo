@@ -7899,9 +7899,9 @@ def _pathsum_verify_supported(language_model):
         return False
     tensor_units = nax.nax_available()
     if not tensor_units:
-        formats = {(getattr(p, "bits", None), getattr(p, "mode", None)) for p in language_model.model.modules()
-                   if isinstance(p, nn.Linear) or hasattr(p, "bits") and not isinstance(p, nn.QuantizedEmbedding)}
-        if formats != {(4, "affine")}:
+        modes = {getattr(p, "mode", None) for p in language_model.model.modules()
+                 if isinstance(p, nn.Linear) or hasattr(p, "bits") and not isinstance(p, nn.QuantizedEmbedding)}
+        if modes != {"affine"}:
             return False
     return (nax.kernel_probe_passed(_PATHSUM_PROBE_KEY, __name__, "probe_gdn_pathsum", attention.invariant_attention_available)
             and (not tensor_units or nax.kernel_probe_passed(
