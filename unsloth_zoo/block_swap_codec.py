@@ -150,8 +150,10 @@ def max_aux_nbytes(raw_nbytes, max_escape_fraction = MAX_ESCAPE_FRACTION):
 
 
 def encode_region(raw_u8, chunk = CHUNK, max_ratio = MAX_RATIO, device = None, out = None,
-                  max_escape_fraction = MAX_ESCAPE_FRACTION):
+                  max_escape_fraction = MAX_ESCAPE_FRACTION, fixed_width = False):
     """Encode a host region (1-D uint8, length a multiple of 512) of 16 bit words.
+
+    fixed_width: only the fixed-width format, the one decode_resident reads (this format is the only one here).
 
     Returns (parts, codec): parts are (blob offset, CPU uint8 tensor) to write at the region's base, or None
     when the encoding would not be at least 1 - max_ratio smaller or escapes pass max_escape_fraction. With

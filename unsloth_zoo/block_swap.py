@@ -928,7 +928,8 @@ class _Block:
                 raw[off:off + p.data.nbytes].view(p.dtype).view(p.shape).copy_(p.data)
             try:
                 # Each chunk is read before its shorter encoding is written over it.
-                enc = codec.encode_region(raw, device = d, out = raw)
+                # Fixed width: the format decode_resident reads straight from the card.
+                enc = codec.encode_region(raw, device = d, out = raw, fixed_width = True)
             except torch.cuda.OutOfMemoryError:
                 enc = None
             if enc is None:
