@@ -725,6 +725,14 @@ class LoraStats:
     lora_B_bias : object = None     # PEFT lora_bias=True: lora_B's bias, merged into the base bias
     is_vocab : bool = False         # base layer of the input / output embeddings
     fan_in_fan_out : bool = False   # checkpoint stores the weight (in, out): Conv1D, incl. bnb-quantized Conv1D
+    experts_module : object = None  # ParamWrapper: the experts module holding the stack (below every wrapper)
+pass
+
+
+def _innermost_base_layer(module):
+    while hasattr(module, "base_layer"):
+        module = module.base_layer
+    return module
 pass
 
 
@@ -857,6 +865,9 @@ def create_lora_statistics(model, merge_into_original = False, return_state_dict
             lora_weights[name].alpha = _get_lora_scaling(module)
             lora_weights[name].parameter_name = getattr(module, "parameter_name", None)
             lora_weights[name].fan_in_fan_out = bool(getattr(module, "fan_in_fan_out", False))
+            if lora_weights[name].parameter_name is not None:
+                # A wrapper over another wrapper gets no `.module` of its own: keep the experts module for the merge.
+                lora_weights[name].experts_module = _innermost_base_layer(module)
             scaling_count += 1
             expand_module_keys(name, module, remove_keys)
             if not _has_active_adapter(module): _untargeted_keys.add(name)
@@ -869,6 +880,8 @@ def create_lora_statistics(model, merge_into_original = False, return_state_dict
             (hasattr(module, "active_adapters") or hasattr(module, "active_adapter")):
             lora_weights[name].alpha = _get_lora_scaling(module)
             lora_weights[name].parameter_name = getattr(module, "parameter_name", None)
+            if lora_weights[name].parameter_name is not None:
+                lora_weights[name].experts_module = _innermost_base_layer(module)
             scaling_count += 1
             expand_module_keys(name, module, remove_keys)
             if not _has_active_adapter(module): _untargeted_keys.add(name)
@@ -1829,11 +1842,44 @@ def _refuse_dora_on_moe(lora_stats):
 pass
 
 
+MERGE_BASE_HOOK = "_unsloth_merge_base"
+
+
+def _trained_merge_base(lora_stats, W, role, expert_idx = None):
+    """The expert weight the adapter trained against, in the layout of `W` (the checkpoint tensor about to take
+    the LoRA delta: a fused (E, d1, d2) stack, or one expert's 2D (out, in) gate / up / down weight).
+
+    The checkpoint holds the downloaded weight, but a live experts module may have changed its frozen stack on
+    purpose (Unsloth QAT rounds it onto the quantization grid once, so the adapter trains on Q(W)). Such a module
+    sets MERGE_BASE_HOOK in its __dict__: hook(parameter_name, W, role, expert_idx) returns the trained base in W's
+    layout, or None to keep W. It raises when it cannot map its stack onto W: merging onto the downloaded weight
+    would export a model that was never trained. Without a hook (every other model), W is returned unchanged."""
+    module = getattr(lora_stats, "experts_module", None)
+    if module is None:
+        module = getattr(lora_stats, "module", None)
+        module = None if module is None else _innermost_base_layer(module)
+    hook = getattr(module, "__dict__", {}).get(MERGE_BASE_HOOK) if module is not None else None
+    if hook is None:
+        return W
+    base = hook(getattr(lora_stats, "parameter_name", None), W, role, expert_idx)
+    if base is None:
+        return W
+    if tuple(base.shape) != tuple(W.shape):
+        raise RuntimeError(
+            f"Unsloth: the trained base for the {role} expert weight has shape {tuple(base.shape)}, but the "
+            f"checkpoint tensor it replaces has shape {tuple(W.shape)}. The merge was stopped rather than "
+            "export weights the adapter was not trained on."
+        )
+    return base
+pass
+
+
 def _merge_moe_gate_or_up_expert(W, lora_stats, expert_idx, num_experts, output_dtype, *, role):
     """Per-expert merge for gate_proj/up_proj (role='gate' -> first I, 'up' -> last I)."""
     if lora_stats is None or lora_stats.lora_A is None or lora_stats.lora_B is None:
         return W
     _refuse_dora_on_moe(lora_stats)
+    W = _trained_merge_base(lora_stats, W, role, expert_idx)
     _MOE_MERGE_STATE["attempted"] += 1
     try:
         num_experts = _resolve_num_experts_from_lora_stats(lora_stats, num_experts)
@@ -1936,6 +1982,7 @@ def _merge_moe_down_proj_expert(down_W, lora_stats, expert_idx, num_experts, out
     if lora_stats is None or lora_stats.lora_A is None or lora_stats.lora_B is None:
         return down_W
     _refuse_dora_on_moe(lora_stats)
+    down_W = _trained_merge_base(lora_stats, down_W, "down", expert_idx)
     _MOE_MERGE_STATE["attempted"] += 1
     try:
         num_experts = _resolve_num_experts_from_lora_stats(lora_stats, num_experts)
@@ -2435,6 +2482,8 @@ def _merge_moe_fused_gate_up_expert(gate_up_W, lora_stats, output_dtype, is_tran
     is_transposed: if provided, overrides dimension-based heuristic (needed when dims are equal).
     """
     _refuse_dora_on_moe(lora_stats)
+    if lora_stats.lora_A is not None and lora_stats.lora_B is not None:
+        gate_up_W = _trained_merge_base(lora_stats, gate_up_W, "gate_up")
     _MOE_MERGE_STATE["attempted"] += 1
     try:
         if lora_stats.lora_A is None or lora_stats.lora_B is None:
@@ -2517,6 +2566,8 @@ def _merge_moe_fused_down_proj_expert(down_W, lora_stats, output_dtype, is_trans
     is_transposed: if provided, overrides dimension-based heuristic (needed when H==I).
     """
     _refuse_dora_on_moe(lora_stats)
+    if lora_stats.lora_A is not None and lora_stats.lora_B is not None:
+        down_W = _trained_merge_base(lora_stats, down_W, "down")
     _MOE_MERGE_STATE["attempted"] += 1
     try:
         if lora_stats.lora_A is None or lora_stats.lora_B is None:
