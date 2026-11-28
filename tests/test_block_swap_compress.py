@@ -707,3 +707,32 @@ def test_auto_stays_raw_under_layer_major_accumulation(monkeypatch):
     _, stats = _train_steps(layers, sw, 6, x)
     assert not stats[-1]["enabled"] and not stats[-1]["auto_pending"], stats[-1]
     sw.remove()
+
+
+def test_auto_goes_back_to_raw_when_layer_major_accumulation_starts(monkeypatch):
+    """Encoded by auto, then layer-major accumulation starts (its own probe runs plain steps first): the host
+    layers are decoded back to raw in place and fetched raw; every step stays bitwise the no-swap step."""
+    _require_compression()
+    layers = _layers()
+    want = [b.w.weight.detach().clone() for b in layers]
+    torch.manual_seed(0)
+    x = torch.randn(4, 64, layers[0].w.in_features, device = "cuda", dtype = torch.bfloat16)
+    ref, _ = _train_steps(layers, None, 8, x.clone())
+    monkeypatch.delenv("UNSLOTH_BLOCK_SWAP_COMPRESS", raising = False)
+    monkeypatch.setenv("UNSLOTH_BLOCK_SWAP_COMPRESS_AUTO_STALL", "0")
+    sw = _bs.BlockSwap(layers, [1, 3, 5], prefetch_depth = 1, device = "cuda")
+    got, stats = _train_steps(layers, sw, 6, x.clone())
+    assert stats[-1]["enabled"] and stats[-1]["layers"] == 3, stats[-1]
+    sw.hold(1)
+    sw.unhold(1)
+    after = sw.stats(reset = False)["compression"]
+    assert not after["enabled"] and after["layers"] == 0, after
+    for b in sw.blocks:
+        assert all(h is not None for h in b.host)
+    more, _ = _train_steps(layers, sw, 2, x.clone())
+    # The two extra steps start from x again: compare with the reference's first two.
+    for step, (a, b) in enumerate(zip(ref[:6] + ref[:2], got + more)):
+        assert all(torch.equal(u, v) for u, v in zip(a, b)), step
+    sw.remove()
+    for b, w in zip(layers, want):
+        assert torch.equal(b.w.weight, w)

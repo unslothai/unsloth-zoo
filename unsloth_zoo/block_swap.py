@@ -627,7 +627,7 @@ class _Block:
                  "pending", "layout", "sizes", "src", "empties", "host_buf", "home",
                  "t_copy", "copy_open", "copy_pending", "marks", "mark_open", "codec", "decoders",
                  "disk", "disk_store", "disk_runs", "disk_state", "disk_ready", "disk_futs", "stage", "tier",
-                 "fences")
+                 "fences", "auto_region")
 
     def __init__(self, layer, streams, device, shared = ()):
         self.params, self.host, self.devices = [], [], []
@@ -666,6 +666,7 @@ class _Block:
         self.home = self.devices[0] if self.devices else None
         self.sig = tuple((tuple(p.shape), p.dtype, d, off) for p, d, off in zip(self.params, self.devices, self.layout))
         self.disk, self.disk_store, self.disk_runs, self.disk_state = None, None, (), 0
+        self.auto_region = None
         self.disk_ready, self.disk_futs, self.stage, self.tier = {}, None, None, None
         self.fences = None
         if any(r is not None for r in refs):
@@ -1129,6 +1130,7 @@ class BlockSwap:
     _codec_seen = None
     _codec_from = 0
     _codec_share = None
+    _auto_switched = False
     _seen = None
     _adapt_seen = None
     _step_peak = None
@@ -1808,6 +1810,8 @@ class BlockSwap:
         i = self.pos.get(idx, -1)
         if 0 <= i < len(self.blocks):
             self._layer_major_seen = True
+            if self._auto_switched:
+                self._unencode_host_blocks()
             self.__dict__.setdefault("_held", {}).setdefault(id(self.blocks[i]), False)
 
     def unhold(self, idx):
@@ -2045,6 +2049,8 @@ class BlockSwap:
         when the caller calls _end_step after the window, not at each graph's end."""
         self._layer_major_active = True
         self._layer_major_seen = True
+        if self._auto_switched:
+            self._unencode_host_blocks()
         try:
             yield
         finally:
@@ -2416,14 +2422,61 @@ class BlockSwap:
                 b.codec[d] = c
                 b.host_buf = {d: stored}
                 b.host = [None] * len(b.params)
+                # The whole raw-size region stays this block's: _unencode_host_blocks decodes back into it.
+                b.auto_region = region
                 done += 1
                 del scratch
         if not done:
             return 0
         self._compress, self._decoders = True, decs
         self._compress_note = "triton, auto"
+        self._auto_switched = True
         self._build_decoders()
         return done
+
+    def _unencode_host_blocks(self):
+        """Layer-major gradient accumulation started after auto encoded the host layers: one fetch now serves
+        every micro-batch, so the copy hides behind compute and the decode would only add GPU time. Decode every
+        auto-encoded block back to raw in its region and fetch raw again."""
+        self._auto_switched = False
+        codec = _codec()
+        self._sync_copies()
+        for dec in (self._decoders or {}).values():
+            torch.cuda.synchronize(dec.stream.device)
+        n = 0
+        with _no_inference_mode(), torch.no_grad():
+            for b in self.blocks:
+                region = getattr(b, "auto_region", None)
+                if region is None:
+                    continue
+                d = next(iter(b.sizes))
+                c, dec = b.codec[d], (self._decoders or {}).get(torch.device(d))
+                try:
+                    # On the card (a raw layer of scratch there), else on the host.
+                    if dec is None:
+                        raise torch.cuda.OutOfMemoryError("no decoder")
+                    tmp = torch.empty(c.raw_nbytes, dtype = torch.uint8, device = d)
+                    stream, done = torch.cuda.Stream(d), torch.cuda.Event()
+                    stream.wait_stream(torch.cuda.current_stream(d))
+                    dec.fetch(c, b.host_buf[d], tmp, stream, done)
+                    done.synchronize()
+                    region[:c.raw_nbytes].copy_(tmp)
+                    del tmp
+                except torch.cuda.OutOfMemoryError:
+                    region[:c.raw_nbytes].copy_(codec.decode_region_cpu(c, b.host_buf[d]))
+                b.codec[d] = None
+                b.host_buf = {d: region}
+                # From the block's signature: an evicted weight's .data is an empty placeholder.
+                b.host = [region[off:off + torch.Size(shape).numel() * torch.empty(0, dtype = dt).element_size()]
+                          .view(dt).view(shape) for shape, dt, _, off in b.sig]
+                b.auto_region = None
+                n += 1
+        self._decoders = {}
+        self._compress = False
+        self._compress_note = "auto, back to raw under layer-major accumulation"
+        if n:
+            print(f"Unsloth: offload_layers fetches the {n} host RAM layers raw again: layer-major gradient "
+                  "accumulation fetches each once per step, so the copy hides behind compute.")
 
     def _adapt_depth(self):
         # Between steps only: the "keep the last depth blocks" rule in _post must not change mid-sweep.
