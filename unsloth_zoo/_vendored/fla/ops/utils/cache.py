@@ -163,10 +163,10 @@ def _drop_stage_only_twins(autotuner, configs, kwargs):
 
 # Unsloth: configs that never win, dropped before autotune compiles and benchmarks them. A cold
 # key compiles and times every config (about 0.1 s of timing each, plus its compile), which is
-# most of a cold first GDN / KDA training step. Each rule names a sibling config that beat the
-# dropped one on every measured GPU and shape (L4, A100, B200 with Triton 3.8; usually by 15% to
-# 30x); the config is dropped only while that sibling is offered too, so no list can empty and
-# no measured autotune pick is ever dropped.
+# most of a cold first GDN / KDA training step. Each rule drops a class of configs that ran at
+# least 14% (up to 30x) slower than the best config on every measured GPU and shape (L4, A100,
+# B200, Triton 3.8), and only while the sibling it names is offered too, so no list can empty and
+# no measured autotune pick is dropped.
 # UNSLOTH_FLA_AUTOTUNE_PRUNE=0 (or UNSLOTH_FLA_FULL_AUTOTUNE=1) keeps every config.
 def _never_win_sibling(name, c):
     """For a config c (its kwargs, the call's int arguments, num_warps, num_stages) return the
@@ -194,8 +194,8 @@ def _never_win_sibling(name, c):
         if c.get("BK") == 64:
             return dict(c, BK = 32)
     elif name == "chunk_kda_bwd_kernel_intra":
-        if w >= 4:
-            return dict(c, num_warps = w // 2)
+        if w == 8:
+            return dict(c, num_warps = 4)
     elif name == "chunk_kda_fwd_kernel_intra_token_parallel":
         # More warps than heads per program.
         if isinstance(c.get("BH"), int) and w > c["BH"]:
