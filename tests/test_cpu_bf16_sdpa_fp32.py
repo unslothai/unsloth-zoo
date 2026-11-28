@@ -15,8 +15,9 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 """bf16 CPU training on Arm: attention calls whose query needs a gradient, and full-sequence no-grad calls (reference
 forwards), run through the fp32 SDPA kernel (exact upcast in, output rounded to bf16, gradients back in bf16),
-matching an fp32 SDPA on the same bf16 values; cached decode steps, fp32 queries, other CPUs and
-UNSLOTH_CPU_SDPA_FP32=0 keep transformers' own function."""
+matching an fp32 SDPA on the same bf16 values; cached decode steps take it too unless UNSLOTH_CPU_SDPA_FP32_DECODE=0;
+fp32 queries, other CPUs and UNSLOTH_CPU_SDPA_FP32=0 keep transformers' own function."""
+import os
 import platform
 
 import pytest
@@ -39,6 +40,7 @@ def mapping(monkeypatch):
     monkeypatch.setattr(ops, "SDPA_FP32_ENGAGED", [0])
     monkeypatch.setattr(platform, "machine", lambda: "aarch64")
     monkeypatch.delenv("UNSLOTH_CPU_SDPA_FP32", raising = False)
+    monkeypatch.delenv("UNSLOTH_CPU_SDPA_FP32_DECODE", raising = False)
     return ALL_ATTENTION_FUNCTIONS, original
 
 
@@ -236,10 +238,8 @@ def test_tiny_t5_position_bias_trains(mapping):
         assert torch.equal(model(input_ids = ids, decoder_input_ids = target).logits, policy.detach())
 
 
-def test_cached_decode_and_fp32_calls_keep_the_stock_function_cross_attention_does_not(mapping, monkeypatch):
+def _spy_on_inner(table, original, monkeypatch):
     from transformers.integrations import sdpa_attention
-    from unsloth_zoo.cpu import ops
-    table, original = mapping
     seen = []
 
     def spy(module, query, *args, **kwargs):
@@ -248,18 +248,52 @@ def test_cached_decode_and_fp32_calls_keep_the_stock_function_cross_attention_do
 
     table["sdpa"] = spy
     monkeypatch.setattr(sdpa_attention, "sdpa_attention_forward", spy)
+    return seen
+
+
+def test_cached_decode_takes_fp32_unless_switched_off_fp32_calls_keep_the_stock_function(mapping, monkeypatch):
+    from unsloth_zoo.cpu import ops
+    table, original = mapping
+    seen = _spy_on_inner(table, original, monkeypatch)
     ops.patch_cpu_bf16_sdpa_fp32()
     q, k, v = _qkv(grad = False)
-    with torch.no_grad():
-        table["sdpa"](_Attn(), q[:, :, -1:], k, v, None)    # one decoded token against a 24-token cache
-        table["sdpa"](_Attn(), q[:, :, -3:], k, v, None)    # a few tokens against the cache
-        table["sdpa"](_Cross(), q[:, :, -3:], k, v, None, is_causal = True)  # the call's own flag wins
+
+    def decode_calls():
+        with torch.no_grad():
+            table["sdpa"](_Attn(), q[:, :, -1:], k, v, None)    # one decoded token against a 24-token cache
+            table["sdpa"](_Attn(), q[:, :, -3:], k, v, None)    # a few tokens against the cache
+            table["sdpa"](_Cross(), q[:, :, -3:], k, v, None, is_causal = True)  # the call's own flag wins
+
+    decode_calls()
     table["sdpa"](_Attn(), *_qkv(torch.float32), None)      # fp32 training
-    assert seen == [torch.bfloat16] * 3 + [torch.float32] and ops.SDPA_FP32_ENGAGED[0] == 0
+    assert seen == [torch.float32] * 4 and ops.SDPA_FP32_ENGAGED[0] == 3
+    seen.clear()
+    monkeypatch.setenv("UNSLOTH_CPU_SDPA_FP32_DECODE", "0")
+    decode_calls()
+    assert seen == [torch.bfloat16] * 3 and ops.SDPA_FP32_ENGAGED[0] == 3
     with torch.no_grad():  # cross-attention (non-causal), target shorter than source: a reference forward's call
         table["sdpa"](_Cross(), q[:, :, -7:], k, v, None)
         table["sdpa"](_Attn(), q[:, :, -7:], k, v, None, is_causal = False)
-    assert seen[4:] == [torch.float32, torch.float32] and ops.SDPA_FP32_ENGAGED[0] == 2
+    assert seen[3:] == [torch.float32, torch.float32] and ops.SDPA_FP32_ENGAGED[0] == 5
+
+
+@pytest.mark.parametrize("strided_cache", [False, True])
+def test_cached_decode_matches_fp32_sdpa(mapping, strided_cache):
+    """A decode call equals transformers' own function in fp32 on the same bf16 values, also for a cache handed in
+    as a [:, :, :n] view of a larger buffer (zoo's growable KV cache)."""
+    from unsloth_zoo.cpu import ops
+    table, original = mapping
+    ops.patch_cpu_bf16_sdpa_fp32()
+    q, k, v = _qkv(grad = False)
+    if strided_cache:
+        k = torch.cat([k, torch.zeros_like(k)], dim = 2)[:, :, :24]
+        v = torch.cat([v, torch.zeros_like(v)], dim = 2)[:, :, :24]
+        assert not k.is_contiguous()
+    with torch.no_grad():
+        out, _ = table["sdpa"](_Attn(), q[:, :, -1:], k, v, None)
+        ref, _ = original(_Attn(), q[:, :, -1:].float(), k.float(), v.float(), None)
+    assert out.dtype == torch.bfloat16 and ops.SDPA_FP32_ENGAGED[0] == 1
+    assert torch.equal(out.float(), ref.bfloat16().float())
 
 
 def test_no_grad_full_sequence_matches_the_training_call(mapping):
@@ -297,4 +331,10 @@ def test_tiny_model_training_step_engages(mapping):
         assert torch.equal(model(input_ids = ids).logits, policy.detach())
     assert ops.SDPA_FP32_ENGAGED[0] == 6
     model.generate(input_ids = ids[:, :8], max_new_tokens = 4, do_sample = False, pad_token_id = 0)
-    assert ops.SDPA_FP32_ENGAGED[0] == 8  # the prefill only; the cached decode steps keep the bf16 kernel
+    assert ops.SDPA_FP32_ENGAGED[0] == 14  # the prefill and the 3 cached decode steps, one call per layer each
+    os.environ["UNSLOTH_CPU_SDPA_FP32_DECODE"] = "0"
+    try:
+        model.generate(input_ids = ids[:, :8], max_new_tokens = 4, do_sample = False, pad_token_id = 0)
+    finally:
+        del os.environ["UNSLOTH_CPU_SDPA_FP32_DECODE"]
+    assert ops.SDPA_FP32_ENGAGED[0] == 16  # the prefill only
