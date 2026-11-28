@@ -145,3 +145,18 @@ def test_e2m1_magnitude_equals_the_code_round_trip():
         torch.tensor([6.0001, 7.0, 1e30, float("inf"), 0.0, 1e-45]),
     ])
     assert torch.equal(_e2m1_magnitude(pts), _values(_round_e2m1(pts)))
+
+
+def test_default_quantizer_never_leaves_a_clipped_block_worse_than_one_exponent_up(monkeypatch):
+    """Behaviour, through the pre-existing entry point only: the default MXFP4 expert quantizer gives every
+    32-value block an error no larger than the same block quantized one shared exponent higher."""
+    monkeypatch.delenv("UNSLOTH_MXFP4_WEIGHT_QUANT", raising = False)
+    w = _weights(seed = 5).to(torch.float32)
+    q = quantize_experts_mxfp4(w, torch.bfloat16)
+    b = w.view(*w.shape[:2], -1, MX_GROUP)
+    got = ((_mx_dense(q).view_as(b) - b) ** 2).sum(-1)
+    e = q.mxfp4_scales.to(torch.float32) - 127
+    up = torch.exp2((e + 1).clamp(max = 127))[..., None]
+    alt = ((_values(_round_e2m1(b / up)) * up - b) ** 2).sum(-1)
+    assert (got <= alt).all()
+    assert (got < alt).any()
