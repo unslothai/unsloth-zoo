@@ -36,6 +36,26 @@ import sys
 import warnings
 
 
+# sysconfig.get_platform() on Windows -> the architecture this interpreter was built for.
+_WINDOWS_BUILD_MACHINE = {"win-amd64": "amd64", "win-arm64": "arm64", "win32": "x86"}
+
+
+@functools.cache
+def cpu_machine():
+    """Lower-cased CPU architecture this interpreter (and so torch's kernels) runs as. On Windows platform.machine()
+    names the physical CPU (CPython asks WMI), so an x64 Python under emulation on Windows on ARM reads "arm64" while
+    torch runs its x86-64 (AVX2) kernels; sysconfig names the build ("win-amd64"). Elsewhere platform.machine()."""
+    if sys.platform == "win32":
+        import sysconfig
+        try:
+            build = _WINDOWS_BUILD_MACHINE.get(sysconfig.get_platform().strip().lower())
+        except Exception:
+            build = None
+        if build is not None:
+            return build
+    return platform.machine().strip().lower()
+
+
 @functools.cache
 def cpu_flags():
     """Lower-cased ISA feature flags of the host CPU (empty when unreadable)."""

@@ -278,9 +278,11 @@ def _fp32_frozen_storage_pays():
     8573C), and float32 storage made GRPO 9-21% faster on Windows. On a Linux AVX-512 Xeon, decoding through float32
     weights was also faster than the per-call upcast (59 vs 101 ms per Qwen3-0.6B token pass). On AVX2-only Linux x86
     (EPYC 7763) decoding through float32 reads twice the bytes and GRPO was 1-6% slower, so bf16 storage stays there;
-    Apple Silicon has its fp32 rollout instead."""
-    import platform
-    if platform.machine().lower() not in ("amd64", "x86_64"):
+    Apple Silicon has its fp32 rollout instead. Windows on ARM counts by the interpreter's build: an x64 Python under
+    emulation (the only way TRL installs there, pyarrow has no win_arm64 wheel) runs x86 kernels without native bf16,
+    and the per-call upcast was 15.7% of its GRPO step (Cobalt 100); float32 storage made that step 11% faster."""
+    from .runtime import cpu_machine
+    if cpu_machine() not in ("amd64", "x86_64"):
         return False
     if sys.platform == "win32":
         return True
