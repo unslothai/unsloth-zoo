@@ -253,3 +253,26 @@ def test_vram_tier_adds_no_graph_breaks(monkeypatch):
         breaks[vram] = sum(counters["graph_break"].values())
         sw.remove()
     assert breaks[True] == breaks[False], breaks
+
+
+@_codec_gpu
+@pytest.mark.parametrize("direct", ["1", "0"])
+def test_vram_tier_decodes_straight_from_the_card(monkeypatch, direct):
+    """Fetches decode the card-resident encoding in place (no staging copy); UNSLOTH_OFFLOAD_VRAM_DIRECT=0 routes
+    them through the staged decoder instead. Both train bitwise like no swap."""
+    monkeypatch.setenv("UNSLOTH_OFFLOAD_VRAM_DIRECT", direct)
+    base = _stack()
+    ref, _ = _train(copy.deepcopy(base), _NoSwap())
+    calls = []
+    real = _codec.decode_resident
+
+    def counted(*args, **kwargs):
+        calls.append(1)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(_codec, "decode_resident", counted)
+    layers, sw = _install(base, 11, monkeypatch)
+    got, _ = _train(layers, sw)
+    _equal(ref, got)
+    assert (len(calls) > 0) == (direct == "1"), len(calls)
+    sw.remove()

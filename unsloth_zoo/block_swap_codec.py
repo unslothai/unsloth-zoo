@@ -41,6 +41,7 @@ __all__ = [
     "encode_region",
     "decode_region_cpu",
     "DeviceDecoder",
+    "decode_resident",
     "triton_decode_available",
     "self_check",
 ]
@@ -381,6 +382,25 @@ def _patch(pos, vals, out_u8, use_triton):
         patch[(-(-m // _PATCH_BLOCK),)](pos, vals, out_u8.view(torch.int16), m, BLOCK = _PATCH_BLOCK, num_warps = 4, enable_fp_fusion = True)
     else:
         _patch_torch(pos, vals, out_u8)
+
+
+def decode_resident(codec, blob, out_u8, stream, done, use_triton = True):
+    """Decode a region whose encoding already sits on the card (`blob`, same device as `out_u8`) straight into
+    `out_u8` on `stream`, chunk by chunk, with no staging copy; `done` is recorded when it is complete. The caller
+    ordered `stream` after the slot's previous user."""
+    if blob.numel() < codec.nbytes or out_u8.numel() < codec.raw_nbytes or blob.device != out_u8.device:
+        raise ValueError("decode_resident needs a device blob and output of the region's sizes on one card")
+    use_triton = bool(use_triton) and triton_decode_available()
+    with torch.cuda.device(out_u8.device), torch.cuda.stream(stream):
+        # Both buffers are used on `stream`: the allocator must not reuse them before it is done.
+        out_u8.record_stream(stream)
+        blob.record_stream(stream)
+        tables, pos, vals = _aux_views(codec, blob[codec.aux_off:codec.nbytes])
+        for j in range(codec.n_chunks):
+            s, k, off = codec.chunk_span(j)
+            _decode_chunk(blob[off:off + k * 3 // 2], tables, s, k, out_u8[2 * s:2 * (s + k)], use_triton)
+        _patch(pos, vals, out_u8, use_triton)
+        done.record(stream)
 
 
 class DeviceDecoder:

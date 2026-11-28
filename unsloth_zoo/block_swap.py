@@ -112,6 +112,11 @@ def _vram_codec_requested():
     return os.environ.get(_VRAM_CODEC_ENV, "0").strip().lower() in ("1", "true", "yes", "on")
 
 
+def _vram_direct_decode():
+    # 0 routes card-resident encodings through the staged decoder path (a D2D copy per chunk first), for A/B.
+    return os.environ.get("UNSLOTH_OFFLOAD_VRAM_DIRECT", "1").strip().lower() not in ("0", "false", "no", "off")
+
+
 _CODEC = []
 
 
@@ -1022,8 +1027,23 @@ class _Block:
                     bufs[d].copy_(self.host_buf[d], non_blocking = True)
                     event.record(stream)
             if c is not None:
-                # Compressed bytes over the bus, decoded into the slot on the card's decode stream.
-                self.decoders[d].fetch(c, self.host_buf[d], bufs[d], stream, event)
+                dec = self.decoders[d]
+                blob = self.host_buf[d]
+                if (blob.device == bufs[d].device and getattr(c, "kind", "v1") == "v1" and dec.use_triton
+                        and _vram_direct_decode()):
+                    # Compressed VRAM tier: decode straight from the card-resident encoding on the decode stream.
+                    dec.stream.wait_stream(stream)
+                    try:
+                        _codec().decode_resident(c, blob, bufs[d], dec.stream, event)
+                        dec.fetches += 1
+                    except Exception as e:
+                        if type(e).__module__.startswith("torch._dynamo") or isinstance(e, torch.cuda.OutOfMemoryError):
+                            raise
+                        dec.use_triton, dec.failed = False, repr(e)[:300]
+                        dec.fetch(c, blob, bufs[d], stream, event)
+                else:
+                    # Compressed bytes over the bus, decoded into the slot on the card's decode stream.
+                    dec.fetch(c, blob, bufs[d], stream, event)
                 _set_fence(self, bufs[d], event)
         self.copy_open = self.t_copy is not None
         for p, v in zip(self.params, views):
