@@ -325,7 +325,36 @@ if tl is not None:
                     res = res | (w.to(tl.int64) << (16 * i))
                 tl.store(out64 + q, res, mask = mask)
 
-        _TRITON = (_bswap_decode_kernel, _bswap_patch_kernel, _bswap_decode4_kernel)
+        @triton.jit(do_not_specialize = ["words", "chunk", "n_tiles"])
+        def _bswap_decode_region_kernel(b32, b16, tab, out64, words, chunk, n_tiles, BLOCK: tl.constexpr):
+            # Every chunk of a card-resident region in one launch (the 4-word lanes of _bswap_decode4_kernel).
+            # b32 / b16 view the whole blob; chunk j's sign + mantissa bytes start at byte 1.5 * j * chunk and its
+            # codes k bytes later. A tile (4 * BLOCK words) sits inside one chunk and one 64K-word table group.
+            for b in range(tl.program_id(0), n_tiles, tl.num_programs(0)):
+                w0 = b.to(tl.int64) * (BLOCK * 4)
+                s = (w0 // chunk) * chunk
+                k = tl.minimum(words - s, chunk)
+                off = s + (s >> 1)
+                q = (w0 - s) // 4 + tl.arange(0, BLOCK).to(tl.int64)
+                mask = q < k // 4
+                smw = tl.load(b32 + (off >> 2) + q, mask = mask, other = 0)
+                nw = tl.load(b16 + ((off + k) >> 1) + q, mask = mask, other = 0).to(tl.int32)
+                gb = tab + (w0 >> 16) * 16
+                t0 = tl.load(gb + 0).to(tl.int32) | (tl.load(gb + 1).to(tl.int32) << 8) | (tl.load(gb + 2).to(tl.int32) << 16) | (tl.load(gb + 3).to(tl.int32) << 24)
+                t1 = tl.load(gb + 4).to(tl.int32) | (tl.load(gb + 5).to(tl.int32) << 8) | (tl.load(gb + 6).to(tl.int32) << 16) | (tl.load(gb + 7).to(tl.int32) << 24)
+                t2 = tl.load(gb + 8).to(tl.int32) | (tl.load(gb + 9).to(tl.int32) << 8) | (tl.load(gb + 10).to(tl.int32) << 16) | (tl.load(gb + 11).to(tl.int32) << 24)
+                t3 = tl.load(gb + 12).to(tl.int32) | (tl.load(gb + 13).to(tl.int32) << 8) | (tl.load(gb + 14).to(tl.int32) << 16) | (tl.load(gb + 15).to(tl.int32) << 24)
+                res = tl.zeros([BLOCK], dtype = tl.int64)
+                for i in tl.static_range(4):
+                    sb = (smw >> (8 * i)) & 0xFF
+                    c = (nw >> (4 * i)) & 15
+                    sel = tl.where(c < 8, tl.where(c < 4, t0, t1), tl.where(c < 12, t2, t3))
+                    e = (sel >> ((c & 3) * 8)) & 0xFF
+                    w = ((sb & 0x80) << 8) | (e << 7) | (sb & 0x7F)
+                    res = res | (w.to(tl.int64) << (16 * i))
+                tl.store(out64 + w0 // 4 + tl.arange(0, BLOCK).to(tl.int64), res, mask = mask)
+
+        _TRITON = (_bswap_decode_kernel, _bswap_patch_kernel, _bswap_decode4_kernel, _bswap_decode_region_kernel)
     except Exception:
         _TRITON = None
 
@@ -361,6 +390,8 @@ _RING = max(2, _env_int("UNSLOTH_BLOCK_SWAP_DECODE_RING", 4))
 # Four words per lane (wide loads and stores); 0 = one word per lane.
 _VEC = _env_int("UNSLOTH_BLOCK_SWAP_DECODE_VEC", 1)
 _BLOCK4 = 1024
+# Card-resident regions: decode every chunk in one launch (0 = one launch per chunk).
+_ONE_LAUNCH = _env_int("UNSLOTH_OFFLOAD_VRAM_ONE_LAUNCH", 1)
 
 
 def _decode_chunk(src, tables, first_word, k, out_u8, use_triton):
@@ -403,9 +434,19 @@ def decode_resident(codec, blob, out_u8, stream, done, use_triton = True):
         out_u8.record_stream(stream)
         blob.record_stream(stream)
         tables, pos, vals = _aux_views(codec, blob[codec.aux_off:codec.nbytes])
-        for j in range(codec.n_chunks):
-            s, k, off = codec.chunk_span(j)
-            _decode_chunk(blob[off:off + k * 3 // 2], tables, s, k, out_u8[2 * s:2 * (s + k)], use_triton)
+        n4 = codec.aux_off & ~3
+        if (use_triton and _VEC and _ONE_LAUNCH and codec.chunk % (4 * _BLOCK4) == 0 and codec.words % 4 == 0
+                and blob.data_ptr() % 8 == 0 and out_u8.data_ptr() % 8 == 0 and n4 > 0):
+            # One launch for every chunk instead of one per chunk.
+            n_tiles = -(-codec.words // (4 * _BLOCK4))
+            grid = min(n_tiles, _MAX_CTAS) if _MAX_CTAS > 0 else n_tiles
+            _triton_kernels()[3][(grid,)](blob[:n4].view(torch.int32), blob[:n4 & ~1].view(torch.int16), tables,
+                                          out_u8[:codec.raw_nbytes].view(torch.int64), codec.words, codec.chunk,
+                                          n_tiles, BLOCK = _BLOCK4, num_warps = 4, enable_fp_fusion = True)
+        else:
+            for j in range(codec.n_chunks):
+                s, k, off = codec.chunk_span(j)
+                _decode_chunk(blob[off:off + k * 3 // 2], tables, s, k, out_u8[2 * s:2 * (s + k)], use_triton)
         _patch(pos, vals, out_u8, use_triton)
         done.record(stream)
 

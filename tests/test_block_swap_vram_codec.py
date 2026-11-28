@@ -276,3 +276,41 @@ def test_vram_tier_decodes_straight_from_the_card(monkeypatch, direct):
     _equal(ref, got)
     assert (len(calls) > 0) == (direct == "1"), len(calls)
     sw.remove()
+
+
+@_codec_gpu
+@pytest.mark.parametrize("one_launch", [1, 0])
+def test_resident_decode_is_bitwise_in_one_launch_or_per_chunk(monkeypatch, one_launch):
+    """decode_resident over a multi-chunk region (every 16 bit word, a short last chunk) matches the raw bytes
+    whether all chunks go in one launch or one launch per chunk, and the one-launch kernel is what ran."""
+    monkeypatch.setattr(_codec, "_ONE_LAUNCH", one_launch)
+    d = torch.device("cuda", torch.cuda.current_device())
+    g = torch.Generator().manual_seed(3)
+    every = torch.arange(-32768, 32768, dtype = torch.int32).to(torch.int16).view(torch.bfloat16)
+    w = (torch.randn(5 * _codec.GROUP + 3 * 1024 + 256, generator = g) * 0.02).to(torch.bfloat16)
+    raw = torch.cat((every, w)).view(torch.uint8).to(d)
+    enc = _codec.encode_region(raw.cpu(), chunk = 2 * _codec.GROUP, max_ratio = 10.0, max_escape_fraction = 1.0)
+    parts, c = enc
+    blob = torch.zeros(c.nbytes, dtype = torch.uint8)
+    _codec.write_parts(blob, parts)
+    blob = blob.to(d)
+    assert c.n_chunks > 1 and c.words % c.chunk
+    kernels = list(_codec._TRITON)
+    launches = []
+    real = kernels[3]
+
+    class _Counted:
+        def __getitem__(self, grid):
+            launches.append(grid)
+            return real[grid]
+
+    kernels[3] = _Counted()
+    monkeypatch.setattr(_codec, "_TRITON", tuple(kernels))
+    out = torch.full((c.raw_nbytes,), 0xCD, dtype = torch.uint8, device = d)
+    s = torch.cuda.Stream(d)
+    s.wait_stream(torch.cuda.current_stream(d))
+    done = torch.cuda.Event()
+    _codec.decode_resident(c, blob, out, s, done)
+    torch.cuda.current_stream(d).wait_event(done)
+    assert torch.equal(out, raw)
+    assert len(launches) == one_launch, launches
