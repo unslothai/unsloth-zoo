@@ -70,8 +70,15 @@ _PIN_RESERVE_FRACTION = 0.15
 _TIMING = os.environ.get("UNSLOTH_OFFLOAD_STATS", "1") != "0"
 # Backward leaves the first prefetch_depth swapped blocks on the card for the next forward (0 = release them).
 _KEEP_BOTTOM = os.environ.get("UNSLOTH_OFFLOAD_KEEP_FIRST", "1") != "0"
-# Lossless bf16 compression of the host copies (fewer PCIe bytes per fetch, decoded on the card); opt in with 1.
+# Lossless bf16 compression of the host copies (fewer PCIe bytes per fetch, decoded on the card): 1 on from the
+# install, 0 off, unset / auto switched on between steps once measured copy stalls bound the step (below).
 _COMPRESS_ENV = "UNSLOTH_BLOCK_SWAP_COMPRESS"
+# auto: encode the host RAM layers in place when copies stall at least this share of the swapped layers' time,
+# measured over _AUTO_CODEC_STEPS steps once the prefetch depth settled. Below it the copy mostly hides behind
+# compute and the decode's own GPU time would cost more than the quarter of the copy it saves. Layer-major
+# gradient accumulation (one fetch serves every micro-batch) stays raw.
+_AUTO_CODEC_STALL = 0.5
+_AUTO_CODEC_STEPS = 2
 # prefetch_depth = "auto": deepest pool it grows to, and the steps it watches before settling.
 _AUTO_MAX_DEPTH = 4
 _AUTO_STEPS = 12
@@ -83,8 +90,26 @@ _WORKSPACE_MIN_BYTES = 512 << 20
 _WORKSPACE_FRACTION = 0.05
 
 
+def _compress_mode():
+    """"on" (1), "off" (0) or "auto" (unset or anything else)."""
+    v = os.environ.get(_COMPRESS_ENV, "auto").strip().lower()
+    if v in ("1", "true", "yes", "on"):
+        return "on"
+    if v in ("0", "false", "no", "off"):
+        return "off"
+    return "auto"
+
+
 def _compress_requested():
-    return os.environ.get(_COMPRESS_ENV, "0").strip().lower() in ("1", "true", "yes", "on")
+    """Compression from the install on (UNSLOTH_BLOCK_SWAP_COMPRESS=1)."""
+    return _compress_mode() == "on"
+
+
+def _auto_codec_stall():
+    try:
+        return float(os.environ.get("UNSLOTH_BLOCK_SWAP_COMPRESS_AUTO_STALL", _AUTO_CODEC_STALL))
+    except ValueError:
+        return _AUTO_CODEC_STALL
 
 
 # Disk-tier blocks are stored with the lossless bf16 codec unless this is 0: the disk is ~17x slower than the bus,
@@ -1099,6 +1124,11 @@ class BlockSwap:
     _last_stall = None
     _sampled = 0
     _tot = None
+    _auto_codec = False
+    _layer_major_seen = False
+    _codec_seen = None
+    _codec_from = 0
+    _codec_share = None
     _seen = None
     _adapt_seen = None
     _step_peak = None
@@ -1328,6 +1358,11 @@ class BlockSwap:
                 self._disk_decoders = {}
             if self._compress:
                 self._build_decoders()
+            # auto: raw for now; _auto_codec_step encodes the host RAM layers once copies prove to bound the step.
+            self._auto_codec = (_compress_mode() == "auto" and not self._compress and self._tot is not None
+                                and _can_register() and _codec() is not None
+                                and any(b.disk is None and b.compressible() and len(b.sizes) == 1
+                                        and torch.device(next(iter(b.sizes))).type == "cuda" for b in self.blocks))
             # A slot can be reused while the last decode into it is still running (an interrupted step steals or
             # resets a prefetched block): each decode submitted into a slot leaves its event there, and the next
             # fetch into that slot waits for it, whichever block or codec stream it came from.
@@ -1772,6 +1807,7 @@ class BlockSwap:
         accumulation: one fetch serves every micro-batch). A no-op for a layer that is not swapped."""
         i = self.pos.get(idx, -1)
         if 0 <= i < len(self.blocks):
+            self._layer_major_seen = True
             self.__dict__.setdefault("_held", {}).setdefault(id(self.blocks[i]), False)
 
     def unhold(self, idx):
@@ -2008,6 +2044,7 @@ class BlockSwap:
         """A layer-major window splits one step's backward into several autograd graphs: the step ends once,
         when the caller calls _end_step after the window, not at each graph's end."""
         self._layer_major_active = True
+        self._layer_major_seen = True
         try:
             yield
         finally:
@@ -2043,6 +2080,8 @@ class BlockSwap:
             self._seen, self._adapt_seen = dict(self._tot), dict(self._tot)
         elif not self._settled:
             self._adapt_depth()
+        if self._auto_codec:
+            self._auto_codec_step()
         self._arm(forward = True)
 
     def _plain_peak(self, module, args, kwargs):
@@ -2231,6 +2270,9 @@ class BlockSwap:
             "triton": all(d.use_triton for d in decs.values()) if decs else None,
             "fallback": next((d.failed for d in decs.values() if d.failed), None),
             "decoder_bytes": sum(d.nbytes() for d in decs.values()),
+            # auto: still measuring, and the copy stall share it decided on (None before the decision).
+            "auto_pending": bool(getattr(self, "_auto_codec", False)),
+            "auto_stall_share": getattr(self, "_codec_share", None),
         }
 
     def pool_bytes(self):
@@ -2289,6 +2331,99 @@ class BlockSwap:
 
     def _since(self, seen):
         return {k: self._tot[k] - seen[k] for k in _STAT_KEYS}
+
+    def _auto_codec_step(self):
+        """UNSLOTH_BLOCK_SWAP_COMPRESS auto, between steps: once the prefetch depth settled, measure the copy
+        stall share over _AUTO_CODEC_STEPS steps and, when copies bound the step, store the host RAM layers
+        encoded from then on. Decided once."""
+        if self._steps < 2 or not self._settled:
+            return
+        if self._layer_major_seen:
+            self._auto_codec = False
+            return
+        if self._codec_seen is None:
+            self._sync_copies()
+            self._codec_seen, self._codec_from = dict(self._tot), self._steps
+            return
+        if self._steps < self._codec_from + _AUTO_CODEC_STEPS:
+            return
+        self._auto_codec = False
+        self._sync_copies()
+        d = self._since(self._codec_seen)
+        busy = d["stall_ms"] + d["compute_ms"]
+        share = d["stall_ms"] / busy if busy > 0 and d["copies"] > 0 else 0.0
+        self._codec_share = share
+        if share < _auto_codec_stall():
+            return
+        n = self._encode_host_blocks()
+        if n:
+            print(f"Unsloth: offload_layers copies stalled {100 * share:.0f}% of the swapped layers' time, so the "
+                  f"{n} host RAM layers are now stored compressed (lossless) and fetches copy fewer bytes "
+                  f"({_COMPRESS_ENV}=0 keeps them raw).")
+
+    def _sync_copies(self):
+        for dv in {d for d in self.streams if isinstance(d, torch.device) and d.type == "cuda"} | set(self._peak_devs):
+            torch.cuda.synchronize(dv)
+        self._harvest()
+
+    def _encode_host_blocks(self):
+        """Encode every raw single-card host RAM block in place in its pinned region (each encoding is shorter)
+        and decode its fetches from now on. Returns how many were encoded (0: unchanged)."""
+        codec = _codec()
+        host = [b for b in self.blocks if b.disk is None and b.compressible() and not b.compressed()
+                and len(b.sizes) == 1 and torch.device(next(iter(b.sizes))).type == "cuda" and b.host_buf]
+        if codec is None or not host:
+            return 0
+        largest = {}
+        for b in host:
+            d, n = next(iter(b.sizes.items()))
+            largest[torch.device(d)] = max(largest.get(torch.device(d), 0), n)
+        try:
+            # One raw region of host scratch at a time (the copy put back if the codec refuses a region).
+            if _host_free()[1] < max(largest.values()):
+                return 0
+        except Exception:
+            return 0
+        decs = {}
+        try:
+            with _no_inference_mode():
+                for d, n in largest.items():
+                    ok, triton_on, _ = codec.self_check(d)
+                    if not (ok and triton_on):
+                        return 0
+                    decs[d] = codec.DeviceDecoder(d, min(codec.CHUNK, n // 2) * 3 // 2, codec.max_aux_nbytes(n),
+                                                  use_triton = True)
+        except torch.cuda.OutOfMemoryError:
+            return 0
+        # No copy may still read a host region that is about to be rewritten.
+        self._sync_copies()
+        done = 0
+        with _no_inference_mode(), torch.no_grad():
+            for b in host:
+                d = next(iter(b.sizes))
+                region = b.host_buf[d]
+                scratch = region.clone()
+                try:
+                    enc = codec.encode_region(scratch, device = torch.device(d), out = region)
+                except torch.cuda.OutOfMemoryError:
+                    enc = None
+                if enc is None:
+                    region.copy_(scratch)
+                    continue
+                parts, c = enc
+                stored = region[:c.nbytes]
+                codec.write_parts(stored, parts)
+                b.codec[d] = c
+                b.host_buf = {d: stored}
+                b.host = [None] * len(b.params)
+                done += 1
+                del scratch
+        if not done:
+            return 0
+        self._compress, self._decoders = True, decs
+        self._compress_note = "triton, auto"
+        self._build_decoders()
+        return done
 
     def _adapt_depth(self):
         # Between steps only: the "keep the last depth blocks" rule in _post must not change mid-sweep.
