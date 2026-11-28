@@ -919,35 +919,50 @@ class _Block:
 
     def pack_vram(self, decoders):
         """Store the weights on their card, encoded (raw if the codec does not take the region); fetches decode
-        them into the slot."""
+        them into the slot. With no room on the card for a raw copy of the layer beside the loaded weights, the
+        layer is assembled and encoded on the host, and the originals go before the encoding is uploaded."""
         codec = _codec()
         d, need = next(iter(self.sizes.items()))
+        meta = [(p.dtype, p.shape, p.data.nbytes) for p in self.params]
         with _no_inference_mode():
-            raw = torch.zeros(need, dtype = torch.uint8, device = d)
+            try:
+                c, blob = self._pack_vram_on(codec, d, need, d)
+            except torch.cuda.OutOfMemoryError:
+                c = blob = None
+            if blob is None:
+                torch.cuda.empty_cache()
+                c, host = self._pack_vram_on(codec, d, need, torch.device("cpu"))
+                try:
+                    blob = host.to(d)
+                except torch.cuda.OutOfMemoryError:
+                    # Room only once the originals are gone (the encoding is never larger than they are).
+                    for p, e in zip(self.params, self.empties):
+                        p.data = e
+                    torch.cuda.empty_cache()
+                    blob = host.to(d)
+                del host
+        self.codec[d] = c
+        self.host_buf = {d: blob}
+        self.host = [None if c is not None else blob[off:off + n].view(dt).view(shape)
+                     for (dt, shape, n), off in zip(meta, self.layout)]
+        self.decoders = decoders
+
+    def _pack_vram_on(self, codec, d, need, where):
+        """(codec or None, blob on `where`): the layer assembled on `where` and encoded there in place."""
+        raw = torch.zeros(need, dtype = torch.uint8, device = where)
+        for p, off in zip(self.params, self.layout):
+            raw[off:off + p.data.nbytes].view(p.dtype).view(p.shape).copy_(p.data)
+        # Each chunk is read before its shorter encoding is written over it. Fixed width: the format
+        # decode_resident reads straight from the card.
+        enc = codec.encode_region(raw, device = where, out = raw, fixed_width = True)
+        if enc is None:
+            # `raw` may be partly overwritten by a refused encoding: assemble it again.
             for p, off in zip(self.params, self.layout):
                 raw[off:off + p.data.nbytes].view(p.dtype).view(p.shape).copy_(p.data)
-            try:
-                # Each chunk is read before its shorter encoding is written over it.
-                # Fixed width: the format decode_resident reads straight from the card.
-                enc = codec.encode_region(raw, device = d, out = raw, fixed_width = True)
-            except torch.cuda.OutOfMemoryError:
-                enc = None
-            if enc is None:
-                # `raw` may be partly overwritten by a refused encoding: assemble it again.
-                for p, off in zip(self.params, self.layout):
-                    raw[off:off + p.data.nbytes].view(p.dtype).view(p.shape).copy_(p.data)
-                self.codec[d], blob = None, raw
-            else:
-                parts, c = enc
-                codec.write_parts(raw, parts)
-                blob = raw[:c.nbytes].clone()
-                self.codec[d] = c
-                del raw
-        self.host_buf = {d: blob}
-        self.host = [None if self.codec[d] is not None else
-                     blob[off:off + p.data.nbytes].view(p.dtype).view(p.shape)
-                     for p, off in zip(self.params, self.layout)]
-        self.decoders = decoders
+            return None, raw
+        parts, c = enc
+        codec.write_parts(raw, parts)
+        return c, raw[:c.nbytes].clone()
 
     def wire_bytes(self):
         return sum(t.numel() for t in self.host_buf.values())

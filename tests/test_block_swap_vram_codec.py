@@ -340,3 +340,48 @@ def test_remove_drops_each_encoding_once_its_layer_is_restored(monkeypatch):
     sd = layers.state_dict()
     for k, v in want.items():
         assert torch.equal(sd[k].to(v.device), v), k
+
+
+@_codec_gpu
+@pytest.mark.parametrize("upload_oom", [False, True])
+def test_vram_tier_packs_on_the_host_when_the_card_has_no_room_for_a_raw_layer(monkeypatch, upload_oom):
+    """No room on the card for a raw copy of the layer: the layer is assembled and encoded on the host and the
+    encoding uploaded (after the originals go, when even that does not fit); it still trains bitwise."""
+    base = _stack()
+    ref, _ = _train(copy.deepcopy(base), _NoSwap())
+    real_encode = _codec.encode_region
+    calls = {"card": 0, "host": 0, "upload_ooms": 0}
+
+    def encode(raw, *args, **kwargs):
+        if raw.device.type == "cuda":
+            calls["card"] += 1
+            raise torch.cuda.OutOfMemoryError("simulated: no room for a raw layer")
+        calls["host"] += bool(kwargs.get("fixed_width"))     # the codec self-check encodes on the host too
+        return real_encode(raw, *args, **kwargs)
+
+    monkeypatch.setattr(_codec, "encode_region", encode)
+    if upload_oom:
+        real_to = torch.Tensor.to
+        fail_next = [True]
+
+        def to(t, *args, **kwargs):
+            # Every block's first upload of its encoding fails, the retry (after the originals go) succeeds.
+            dev = args[0] if args else kwargs.get("device")
+            if t.device.type == "cpu" and isinstance(dev, torch.device) and dev.type == "cuda" and t.dtype == torch.uint8:
+                fail, fail_next[0] = fail_next[0], not fail_next[0]
+                if fail:
+                    calls["upload_ooms"] += 1
+                    raise torch.cuda.OutOfMemoryError("simulated: no room until the originals go")
+            return real_to(t, *args, **kwargs)
+
+        monkeypatch.setattr(torch.Tensor, "to", to)
+    layers, sw = _install(base, 11, monkeypatch)
+    if upload_oom:
+        monkeypatch.setattr(torch.Tensor, "to", real_to)
+    v = sw.stats()["vram_codec"]
+    assert v["layers"] == 11 and v["stored_bytes"] < 0.8 * v["raw_bytes"], v
+    assert calls["card"] == 11 and calls["host"] == 11, calls
+    assert calls["upload_ooms"] == (11 if upload_oom else 0), calls
+    got, _ = _train(layers, sw)
+    _equal(ref, got)
+    sw.remove()
