@@ -381,6 +381,72 @@ def _mirror_settle():
             var.__dict__[k] = v
 
 
+_MODULE_INTERNALS = frozenset(vars(torch.nn.Module())) | {"forward"}
+_CALL_STATE = [None]   # the running window's _CallState (one window per process)
+
+
+def _tensor_bearing(value, depth = 0):
+    if isinstance(value, torch.Tensor):
+        return True
+    if depth < 2 and isinstance(value, (tuple, list)):
+        return any(_tensor_bearing(v, depth + 1) for v in value)
+    if depth < 2 and isinstance(value, dict):
+        return any(_tensor_bearing(v, depth + 1) for v in value.values())
+    return False
+
+
+class _CallState:
+    """Per-call caches decoder modules keep as plain instance attributes (Unsloth's `_unsloth_varlen`: a model
+    call's packed-sequence boundaries, set on every linear-attention mixer at the call's start and left in place
+    for its checkpoint recompute). In standard accumulation each micro-batch's layers and recompute read that
+    micro-batch's values; in a window the micro-batches' model calls interleave. So such an attribute (one that a
+    micro-batch writes with tensors in it) is per-micro-batch state: written values are kept per micro-batch and
+    swapped in with its turn, loaded before its decoder backward, the last micro-batch's left after a window (as
+    standard accumulation leaves them), the window-start values put back on any rollback. Plain counters and flags
+    (no tensors) stay shared, as they are in standard accumulation."""
+    def __init__(self, layers):
+        seen, self.modules = set(), []
+        for layer in layers:
+            for mod in layer.modules():
+                if id(mod) not in seen:
+                    seen.add(id(mod))
+                    self.modules.append(mod)
+        self.start = [{k: v for k, v in mod.__dict__.items() if k not in _MODULE_INTERNALS} for mod in self.modules]
+        self.views, self.keys = {}, set()
+
+    def _value(self, m, k):
+        view = self.views.get(m)
+        if view is not None and k in view:
+            return view[k]
+        return self.start[k[0]].get(k[1], _MISSING)
+
+    def record(self, m):
+        """What micro-batch m wrote during its turn (its view was live)."""
+        for i, mod in enumerate(self.modules):
+            d = mod.__dict__
+            for key, value in d.items():
+                if key in _MODULE_INTERNALS:
+                    continue
+                k = (i, key)
+                expect = self._value(m, k)
+                if value is not expect and (k in self.keys or _tensor_bearing(value) or _tensor_bearing(expect)):
+                    self.keys.add(k)
+                    self.views.setdefault(m, {})[k] = value
+        for i, key in [k for k in self.keys if k[1] not in self.modules[k[0]].__dict__]:
+            if self._value(m, (i, key)) is not _MISSING:
+                self.views.setdefault(m, {})[(i, key)] = _MISSING
+
+    def load(self, m):
+        """Micro-batch m's view (None: the window-start values)."""
+        for i, key in self.keys:
+            value = self.start[i].get(key, _MISSING) if m is None else self._value(m, (i, key))
+            d = self.modules[i].__dict__
+            if value is _MISSING:
+                d.pop(key, None)
+            else:
+                d[key] = value
+
+
 def _unwrapped_forward(mod):
     """A module's instance forward without transformers 4.x capture wrappers (None for none, or for the bound
     class forward check_model_inputs assigns back after a call)."""
@@ -1146,6 +1212,7 @@ class _Window:
         # transformers 4.x capture: the recorded modules whose instance `forward` each micro-batch's model call swaps;
         # the window swaps them per turn (exactly one worker runs at a time), see _swap_forwards.
         self.swap_modules, self.swap_ids, self.swap_state = [], set(), [None] * n
+        self.call_state = None   # _CallState: per-call caches the micro-batches keep on decoder modules
         # Every layer's output as the model sees it: a leaf, so a loss on intermediate hidden states (and the
         # loss part on the last one) leaves its gradient there for the backward.
         self.outs = [[None] * n for _ in range(self.L)]
@@ -1203,6 +1270,10 @@ class _Window:
     def _swap_forwards(self, out_m, in_m):
         """Keep the outgoing micro-batch's instance forwards of the recorded modules (its capture wrappers) and put
         the incoming one's back: each micro-batch's model call sees only its own, as in standard training."""
+        if self.call_state is not None:
+            self.call_state.record(out_m)
+            if in_m is not None and in_m != out_m:
+                self.call_state.load(in_m)
         if not self.swap_modules or in_m is None or in_m == out_m:
             return
         self.swap_state[out_m] = [mod.__dict__.get("forward", _MISSING) for mod in self.swap_modules]
@@ -1589,6 +1660,8 @@ class _Window:
                     if extra is not None:
                         g[m] = extra if g[m] is None else g[m] + extra
                     del extra
+                    if self.call_state is not None and self.call_state.keys:
+                        self.call_state.load(m)   # its per-call caches, which the recompute reads
                     # Auxiliary outputs the loss part reached (router logits in a load-balancing loss).
                     wanted = _aux_wanted(aux, self.check_values[l])
                     if saved is None or (g[m] is None and not any(a.grad is not None for *_, a in wanted)):
@@ -1840,6 +1913,7 @@ def run_layer_major(layers, micro_fns, swapper = None, model = None, agree = Non
             agreement.close()
         return results, why
     finally:
+        _CALL_STATE[0] = None
         _WINDOW_LOCK.release()
 
 
@@ -1945,6 +2019,8 @@ def _run_layer_major(layers, micro_fns, swapper, model, agreement, rng_plan = No
     watched = [(p, p.grad, None if p.grad is None else p.grad._version) for p in decoder]
 
     def restore():
+        if _CALL_STATE[0] is not None:
+            _CALL_STATE[0].load(None)   # a stale per-call cache would reach the standard retry
         for p, g in outside:
             p.grad = g
         with torch.no_grad():
@@ -2028,6 +2104,7 @@ def _execute_window_body(layers, micro_fns, swapper, model, n, watched, roll_bac
         w.rng_start.append(rng_advance(w.rng_start[-1], planned if planned is not None else ZERO_CONSUMPTION))
     w.rng_cursor, w.rng_end = list(w.rng_start), [None] * n
     w.swap_modules, w.swap_ids = forwards, {id(m) for m in forwards}
+    w.call_state = _CALL_STATE[0] = _CallState(layers)
     w.swap_originals = [m.__dict__.get("forward", _MISSING) for m in forwards]
     w.signatures = [w._call_signature(l) for l in range(w.L)]
     # Decoder buffers (an expert bias or token counter updated in the forward): standard accumulation writes them
@@ -2139,4 +2216,6 @@ def _execute_window_body(layers, micro_fns, swapper, model, n, watched, roll_bac
     if not agreement.vote(True):
         w.saved = w.outs = w.h0 = w.graphs = None
         return roll_back(_DISAGREE)
+    if w.call_state.keys:
+        w.call_state.load(n - 1)   # standard accumulation ends with the last micro-batch's per-call caches
     return w.results, None
