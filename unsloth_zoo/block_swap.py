@@ -103,6 +103,15 @@ def _host_codec_with_disk():
     return os.environ.get(_COMPRESS_ENV, "auto").strip().lower() not in ("0", "false", "no", "off")
 
 
+# Swapped bf16 blocks stay on the card, stored with the lossless codec (about 0.75 of their size), and are decoded
+# into the slot pool ahead of use instead of being copied from host RAM; opt in with 1.
+_VRAM_CODEC_ENV = "UNSLOTH_OFFLOAD_VRAM_CODEC"
+
+
+def _vram_codec_requested():
+    return os.environ.get(_VRAM_CODEC_ENV, "0").strip().lower() in ("1", "true", "yes", "on")
+
+
 _CODEC = []
 
 
@@ -899,6 +908,41 @@ class _Block:
         self.disk, self.disk_store, self.disk_runs, self.disk_state = None, None, (), 0
         self.disk_ready, self.disk_futs, self.stage, self.tier = {}, None, None, None
 
+    def in_vram(self):
+        """Stored on its card (the compressed VRAM tier) rather than in host RAM or on disk."""
+        return any(t.device.type == "cuda" for t in self.host_buf.values())
+
+    def pack_vram(self, decoders):
+        """Store the weights on their card, encoded (raw if the codec does not take the region); fetches decode
+        them into the slot."""
+        codec = _codec()
+        d, need = next(iter(self.sizes.items()))
+        with _no_inference_mode():
+            raw = torch.zeros(need, dtype = torch.uint8, device = d)
+            for p, off in zip(self.params, self.layout):
+                raw[off:off + p.data.nbytes].view(p.dtype).view(p.shape).copy_(p.data)
+            try:
+                # Each chunk is read before its shorter encoding is written over it.
+                enc = codec.encode_region(raw, device = d, out = raw)
+            except torch.cuda.OutOfMemoryError:
+                enc = None
+            if enc is None:
+                # `raw` may be partly overwritten by a refused encoding: assemble it again.
+                for p, off in zip(self.params, self.layout):
+                    raw[off:off + p.data.nbytes].view(p.dtype).view(p.shape).copy_(p.data)
+                self.codec[d], blob = None, raw
+            else:
+                parts, c = enc
+                codec.write_parts(raw, parts)
+                blob = raw[:c.nbytes].clone()
+                self.codec[d] = c
+                del raw
+        self.host_buf = {d: blob}
+        self.host = [None if self.codec[d] is not None else
+                     blob[off:off + p.data.nbytes].view(p.dtype).view(p.shape)
+                     for p, off in zip(self.params, self.layout)]
+        self.decoders = decoders
+
     def wire_bytes(self):
         return sum(t.numel() for t in self.host_buf.values())
 
@@ -926,7 +970,7 @@ class _Block:
             except torch.cuda.OutOfMemoryError:
                 if not to_cpu:
                     raise
-        out = _codec().decode_region_cpu(c, self.host_buf[d])
+        out = _codec().decode_region_cpu(c, self.host_buf[d].cpu())
         return out if to_cpu else out.to(target)
 
     def host_views(self, target = "cpu"):
@@ -1110,6 +1154,8 @@ class BlockSwap:
     _hwm_base = {}
     _peak_devs = ()
     _to_spill = frozenset()
+    _vram = frozenset()
+    _vram_decoders = {}
     _spill_hold = None
     _disk_tier = None
     _disk_seen = {}
@@ -1220,8 +1266,12 @@ class BlockSwap:
                 self._host_credit[next(iter(users[ptr]))] += n
         # Peak is the largest committed through block k minus released before k, not total less
         # credits.
+        # Blocks kept on the card, encoded (UNSLOTH_OFFLOAD_VRAM_CODEC=1): they take no host RAM.
+        self._vram_decoders = {}
+        self._vram = self._vram_plan()
+
         def host_walk():
-            on_disk = [b.disk is not None or k in self._to_spill for k, b in enumerate(self.blocks)]
+            on_disk = [b.disk is not None or k in self._to_spill or k in self._vram for k, b in enumerate(self.blocks)]
             sizes = [0 if d else b.nbytes() for b, d in zip(self.blocks, on_disk)]
             if not _can_register():
                 # The chunked fallback commits whole chunks, rounded up to powers of two (padding included).
@@ -1247,7 +1297,8 @@ class BlockSwap:
             self._decoders = {}
         self._encode_scratch = 0
         if self._compress:
-            self._encode_scratch = max((b.nbytes() for b in self.blocks if b.compressible()), default = 0)
+            self._encode_scratch = max((b.nbytes() for k, b in enumerate(self.blocks)
+                                        if b.compressible() and k not in self._vram), default = 0)
         staging = self._staging_bytes()
         try:
             try:
@@ -1335,7 +1386,8 @@ class BlockSwap:
             for b in self.blocks:
                 b.fences = fences
             # What sits in host RAM: compressed regions are smaller than host_bytes() (the raw size).
-            total = sum(b.wire_bytes() for b in self.blocks) if self._compress else self.ram_bytes()
+            total = (sum(b.wire_bytes() for b in self.blocks if not b.in_vram()) if self._compress
+                     else self.ram_bytes())
             if self._disk_tier is not None:
                 self._report_disk()
             if self.pinned_bytes < total:
@@ -1374,6 +1426,40 @@ class BlockSwap:
     def _on_disk(self, k):
         return getattr(self.blocks[k], "disk", None) is not None or k in self._to_spill
 
+    def _off_host(self, k):
+        """Block k takes no host RAM: on disk, or kept encoded on its card."""
+        return self._on_disk(k) or k in self._vram
+
+    def _vram_plan(self):
+        """Positions of the swapped bf16 blocks to keep encoded on their card (UNSLOTH_OFFLOAD_VRAM_CODEC=1), with
+        a Triton decoder per card that round trips exactly; empty otherwise (they go to host RAM as before)."""
+        if not _vram_codec_requested():
+            return set()
+        codec = _codec()
+        if codec is None:
+            return set()
+        pick = {k for k, b in enumerate(self.blocks) if b.disk is None and b.compressible() and len(b.sizes) == 1
+                and torch.device(next(iter(b.sizes))).type == "cuda"}
+        largest = {}
+        for k in pick:
+            d, n = next(iter(self.blocks[k].sizes.items()))
+            largest[torch.device(d)] = max(largest.get(torch.device(d), 0), n)
+        try:
+            with _no_inference_mode():
+                for d, n in largest.items():
+                    ok, triton_on, why = codec.self_check(d)
+                    if not (ok and triton_on):
+                        print(f"Unsloth: offload_layers keeps swapped layers in host RAM ({_VRAM_CODEC_ENV}: "
+                              f"{why or 'no Triton decode'} on {d}).")
+                        self._vram_decoders = {}
+                        return set()
+                    self._vram_decoders[d] = codec.DeviceDecoder(d, min(codec.CHUNK, n // 2) * 3 // 2,
+                                                                 codec.max_aux_nbytes(n), use_triton = True)
+        except torch.cuda.OutOfMemoryError:
+            self._vram_decoders = {}
+            return set()
+        return pick
+
     def _staging_bytes(self):
         """Pinned staging the disk tier needs: two slots of its largest block (a read lands while one copies out)."""
         largest = max((b.nbytes() for k, b in enumerate(self.blocks) if self._on_disk(k)), default = 0)
@@ -1385,7 +1471,9 @@ class BlockSwap:
         reason = mod.disk_tier_reason()
         if reason is not None:
             return False
-        movable = [k for k, b in enumerate(self.blocks) if b.disk is None and len(b.sizes) == 1 and b.params]
+        vram = getattr(self, "_vram", ())
+        movable = [k for k, b in enumerate(self.blocks)
+                   if b.disk is None and len(b.sizes) == 1 and b.params and k not in vram]
         if not movable:
             return False
         try:
@@ -1406,7 +1494,7 @@ class BlockSwap:
         budget -= ring + largest
         used, spill = 0, set()
         for k, b in enumerate(self.blocks):
-            if b.disk is not None:
+            if b.disk is not None or k in vram:
                 continue
             if k in movable and used + b.nbytes() > budget:
                 spill.add(k)
@@ -1416,7 +1504,8 @@ class BlockSwap:
             return False
         spread = _disk_placement(movable, len(spill), self.depth)
         if spread is not None and sum(self.blocks[k].nbytes() for k in movable if k not in spread) \
-                + sum(b.nbytes() for k, b in enumerate(self.blocks) if b.disk is None and k not in movable) <= budget:
+                + sum(b.nbytes() for k, b in enumerate(self.blocks)
+                      if b.disk is None and k not in movable and k not in vram) <= budget:
             spill = spread
         index_of = getattr(mod, "checkpoint_index", None)
         owner = getattr(self, "_owner", None)
@@ -1570,7 +1659,7 @@ class BlockSwap:
         (no new card memory), when those decoders' buffers fit them and host RAM has room for the encoder's scratch.
         _pack_registered then moves disk blocks into the RAM this frees."""
         codec = _codec()
-        host = [b for k, b in enumerate(self.blocks) if not self._on_disk(k) and b.compressible()]
+        host = [b for k, b in enumerate(self.blocks) if not self._off_host(k) and b.compressible()]
         if codec is None or not host or not _can_register():
             return
         for b in host:
@@ -1627,7 +1716,7 @@ class BlockSwap:
 
     def _build_decoders(self):
         # Host-tier blocks only: disk-tier blocks keep the decoders sized for them (_disk_decoders).
-        host = [b for b in self.blocks if b.disk is None]
+        host = [b for b in self.blocks if b.disk is None and not b.in_vram()]
         used = {d for b in host for d, c in b.codec.items() if c is not None}
         self._decoders = {d: dec for d, dec in self._decoders.items() if d in used}
         if not self._decoders:
@@ -1642,17 +1731,22 @@ class BlockSwap:
                   f"{stored / 2**30:.2f} of {raw / 2**30:.2f} GiB ({100 * stored / raw:.0f}%), so fetches copy fewer bytes.")
 
     def _pack(self):
+        for k in sorted(self._vram):
+            b = self.blocks[k]
+            b.pack_vram(self._vram_decoders)
+            self._release(b)
+            self._publish_packed(k)
         # Block by block, releasing each original as soon as it is packed: never two host copies of the tail.
         if self._pack_registered():
             return
-        left = sum(b.nbytes() for k, b in enumerate(self.blocks) if not self._on_disk(k))
+        left = sum(b.nbytes() for k, b in enumerate(self.blocks) if not self._off_host(k))
         chunk = max(_CHUNK_BYTES, _pow2_ceil(max((max(b.sizes.values(), default = 0)
-                                                  for k, b in enumerate(self.blocks) if not self._on_disk(k)),
+                                                  for k, b in enumerate(self.blocks) if not self._off_host(k)),
                                                  default = 0)))
         budget = _pin_budget()
         buf, used = None, 0
         for k, b in enumerate(self.blocks):
-            if self._to_disk(k, b):
+            if k in self._vram or self._to_disk(k, b):
                 continue
             regions = {}
             for d, need in b.sizes.items():
@@ -1689,11 +1783,13 @@ class BlockSwap:
         global _PINNED_MEMORY_AVAILABLE
         if not _can_register():
             return False
-        total = sum(b.nbytes() for k, b in enumerate(self.blocks) if not self._on_disk(k))
+        total = sum(b.nbytes() for k, b in enumerate(self.blocks) if not self._off_host(k))
         arena = _lazy_host_empty(total)
         used, ends, held = 0, [], []
         credit = getattr(self, "_host_credit", None) or [0] * len(self.blocks)
         for k, b in enumerate(self.blocks):
+            if k in self._vram:
+                continue
             if (self._compress and b.disk is None and k in self._to_spill and not credit[k]
                     and b.disk_compressible()):
                 # Planned for disk at raw size: kept in host RAM below instead when the encoded host blocks leave
@@ -2126,7 +2222,9 @@ class BlockSwap:
         if tier is not None:
             tier.drain()
         # Drain every copy / decode stream before any slot, staging buffer or host arena can be freed.
-        decs = list((getattr(self, "_decoders", {}) or {}).values()) + list((getattr(self, "_disk_decoders", {}) or {}).values())
+        decs = (list((getattr(self, "_decoders", {}) or {}).values())
+                + list((getattr(self, "_disk_decoders", {}) or {}).values())
+                + list((getattr(self, "_vram_decoders", {}) or {}).values()))
         for dev in list(self.streams) + [dec.stream.device for dec in decs]:
             try:
                 torch.cuda.synchronize(dev)
@@ -2170,7 +2268,8 @@ class BlockSwap:
                                 self._release_decoders()
                                 torch.cuda.empty_cache()
                                 c = b.codec.get(d)
-                                restore(_codec().decode_region_cpu(c, b.host_buf[d]) if c is not None else b.host_buf[d])
+                                restore(_codec().decode_region_cpu(c, b.host_buf[d].cpu()) if c is not None
+                                        else b.host_buf[d])
                     else:
                         for p, h, d in zip(b.params, b.host, b.devices):
                             p.data = h.to(d, copy = True)
@@ -2179,6 +2278,7 @@ class BlockSwap:
         self.blocks = []
         self._decoders = {}
         self._disk_decoders = {}
+        self._vram_decoders = {}
         self._chunks = []
         if tier is not None:
             tier.close()
@@ -2212,7 +2312,14 @@ class BlockSwap:
         return sum(b.nbytes() for b in self.blocks)
 
     def ram_bytes(self):
-        return sum(b.nbytes() for b in self.blocks if getattr(b, "disk", None) is None)
+        return sum(b.nbytes() for b in self.blocks if getattr(b, "disk", None) is None and not b.in_vram())
+
+    def vram_codec_stats(self):
+        """The compressed VRAM tier: layers kept encoded on their card, stored vs raw bytes, decoded fetches."""
+        blocks = [b for b in self.blocks if b.in_vram()]
+        decs = getattr(self, "_vram_decoders", {}) or {}
+        return {"layers": len(blocks), "raw_bytes": sum(b.nbytes() for b in blocks),
+                "stored_bytes": sum(b.wire_bytes() for b in blocks), "fetches": sum(d.fetches for d in decs.values())}
 
     def disk_bytes(self):
         return sum(b.nbytes() for b in self.blocks if getattr(b, "disk", None) is not None)
@@ -2467,6 +2574,7 @@ class BlockSwap:
             "pool_bytes": self.pool_bytes(),
             "timing": _TIMING,
             "compression": self.compression_stats(),
+            "vram_codec": self.vram_codec_stats(),
             **window,
             **self._disk_stats(reset),
         }

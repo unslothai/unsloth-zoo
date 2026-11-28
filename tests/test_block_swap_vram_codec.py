@@ -1,0 +1,255 @@
+# Unsloth Zoo - Utilities for Unsloth
+# Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as published
+# by the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+"""Compressed VRAM tier (UNSLOTH_OFFLOAD_VRAM_CODEC=1): swapped bf16 blocks stay on their card stored with the
+lossless codec, and each fetch decodes into the slot pool instead of copying from host RAM. GPU tests compare
+training, state_dict and remove() bitwise with no swap and with the host RAM tier, and count what engaged."""
+
+import copy
+import importlib.util
+import os
+import sys
+
+import pytest
+import torch
+import torch.nn as nn
+from torch.utils.checkpoint import checkpoint
+
+_HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# The sibling modules are registered only while this copy of block_swap latches them, so test files loaded later
+# register (and patch) their own copies.
+_added = []
+for _name, _file in (("unsloth_zoo.block_swap_codec", "block_swap_codec.py"),
+                     ("unsloth_zoo.block_swap_disk", "block_swap_disk.py")):
+    if _name not in sys.modules:
+        _s = importlib.util.spec_from_file_location(_name, os.path.join(_HERE, "unsloth_zoo", _file))
+        _m = importlib.util.module_from_spec(_s)
+        _s.loader.exec_module(_m)
+        sys.modules[_name] = _m
+        _added.append(_name)
+_spec = importlib.util.spec_from_file_location(
+    "block_swap_vram_codec_under_test", os.path.join(_HERE, "unsloth_zoo", "block_swap.py"))
+_mod = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_mod)
+_disk = _mod._disk()
+_codec = _mod._codec()
+for _name in _added:
+    sys.modules.pop(_name, None)
+BlockSwap = _mod.BlockSwap
+
+
+def _triton_decode():
+    return (torch.cuda.is_available() and sys.platform.startswith("linux") and _codec.triton_decode_available()
+            and _codec.self_check(torch.device("cuda", torch.cuda.current_device()))[1])
+
+
+_codec_gpu = pytest.mark.skipif(not _triton_decode(), reason = "needs a Linux GPU with the Triton decode")
+
+
+@pytest.fixture(autouse = True)
+def _spill_dir(tmp_path, monkeypatch):
+    monkeypatch.setenv("UNSLOTH_OFFLOAD_DISK_DIR", str(tmp_path))
+    for k in ("UNSLOTH_OFFLOAD_DISK", "UNSLOTH_OFFLOAD_HOST_LIMIT", "UNSLOTH_OFFLOAD_DISK_COMPRESS",
+              "UNSLOTH_BLOCK_SWAP_COMPRESS", "UNSLOTH_OFFLOAD_DISK_PLACEMENT", "UNSLOTH_OFFLOAD_VRAM_CODEC"):
+        monkeypatch.delenv(k, raising = False)
+    _disk._SPILL[:] = []
+    yield
+    _disk._SPILL[:] = []
+
+
+class _Layer(nn.Module):
+    def __init__(self, w):
+        super().__init__()
+        self.base = nn.Linear(w, w, bias = False, dtype = torch.bfloat16)
+        nn.init.normal_(self.base.weight, std = 0.02)
+        self.norm = nn.Parameter(torch.rand(w, dtype = torch.bfloat16) + 0.5, requires_grad = False)
+        self.lora_A = nn.Linear(w, 8, bias = False, dtype = torch.float32)
+        self.lora_B = nn.Linear(8, w, bias = False, dtype = torch.float32)
+        nn.init.normal_(self.lora_B.weight, std = 0.02)
+
+    def forward(self, x):
+        h = (x * self.norm).to(torch.bfloat16)
+        lora = self.lora_B(self.lora_A(x.float())).to(torch.bfloat16)
+        return x + torch.tanh(self.base(h) + lora)
+
+
+def _stack(n = 12, w = 512, seed = 0):
+    torch.manual_seed(seed)
+    layers = nn.ModuleList([_Layer(w) for _ in range(n)])
+    for name, p in layers.named_parameters():
+        p.requires_grad_("lora_" in name)
+    return layers.to("cuda")
+
+
+class _NoSwap:
+    def stats(self):
+        return {"disk_reads": 0}
+
+
+def _train(layers, sw, steps = 3, ga = 2, reentrant = False, seed = 1):
+    g = torch.Generator(device = "cuda").manual_seed(seed)
+    w = layers[0].norm.numel()
+    xs = [torch.randn(4, 32, w, device = "cuda", generator = g, dtype = torch.bfloat16) for _ in range(steps * ga + 1)]
+    params = [p for n, p in layers.named_parameters() if "lora_" in n]
+    opt = torch.optim.SGD(params, lr = 0.5)
+    losses, grads, reads = [], [], []
+    sw.stats()
+    for s in range(steps):
+        for m in range(ga):
+            h = xs[s * ga + m].detach().requires_grad_(True)
+            for layer in layers:
+                h = checkpoint(layer, h, use_reentrant = reentrant)
+            loss = h.float().pow(2).mean() / ga
+            loss.backward()
+            losses.append(loss.detach().clone())
+        grads.append([p.grad.detach().clone() for p in params])
+        opt.step()
+        opt.zero_grad(set_to_none = True)
+        torch.cuda.synchronize()
+        reads.append(sw.stats()["disk_reads"])
+    with torch.no_grad():
+        h = xs[-1]
+        for layer in layers:
+            h = layer(h)
+    torch.cuda.synchronize()
+    return (losses, grads, h.clone()), reads
+
+
+def _equal(a, b):
+    la, ga, ha = a
+    lb, gb, hb = b
+    assert all(torch.equal(x, y) for x, y in zip(la, lb)), (la, lb)
+    for s, (x, y) in enumerate(zip(ga, gb)):
+        assert all(torch.equal(p, q) for p, q in zip(x, y)), f"grads differ at step {s}"
+    assert torch.equal(ha, hb), "logits differ"
+
+
+def _per(layers):
+    return _mod._Block(layers[0], {}, torch.device("cuda", torch.cuda.current_device())).nbytes()
+
+
+def _limit_for(layers, ram_layers):
+    # BlockSwap keeps the staging ring (two layers) and a layer of release lag out of the host budget.
+    per = _per(layers)
+    return 2 * _disk._round_up(per) + per + ram_layers * per + 1024
+
+
+def _frozen(layers):
+    return {k: v.clone() for k, v in layers.state_dict().items() if "lora_" not in k}
+
+
+def _check_readback(base, layers, sw, want):
+    sd = layers.state_dict()
+    for k, v in want.items():
+        assert torch.equal(sd[k].to(v.device), v), k
+    sw.remove()
+    for a, b in zip(base.parameters(), layers.parameters()):
+        if not a.requires_grad:
+            assert torch.equal(a, b)
+
+
+
+
+def _install(base, n, monkeypatch, vram = True, **kw):
+    if vram:
+        monkeypatch.setenv("UNSLOTH_OFFLOAD_VRAM_CODEC", "1")
+    else:
+        monkeypatch.delenv("UNSLOTH_OFFLOAD_VRAM_CODEC", raising = False)
+    layers = copy.deepcopy(base)
+    return layers, BlockSwap(layers, n, prefetch_depth = kw.get("depth", 2), placement = "tail")
+
+
+@_codec_gpu
+@pytest.mark.parametrize("reentrant", [False, True])
+def test_vram_tier_trains_bitwise_and_takes_no_host_ram(monkeypatch, reentrant):
+    base = _stack()
+    want = _frozen(base)
+    ref, _ = _train(copy.deepcopy(base), _NoSwap(), reentrant = reentrant)
+    seen = {}
+    for vram in (False, True):
+        layers, sw = _install(base, 11, monkeypatch, vram)
+        got, _ = _train(layers, sw, reentrant = reentrant)
+        _equal(ref, got)
+        st = sw.stats()
+        seen[vram] = (st["vram_codec"]["layers"], st["ram_bytes"], st["pinned_bytes"], st["vram_codec"]["fetches"],
+                      st["vram_codec"]["stored_bytes"], st["vram_codec"]["raw_bytes"])
+        _check_readback(base, layers, sw, want)
+    # Kill switch N vs 0: host RAM tier without the env; with it every swapped layer is encoded on the card.
+    assert seen[False][0] == 0 and seen[False][1] > 0, seen
+    layers_n, ram, pinned, fetches, stored, raw = seen[True]
+    assert layers_n == 11 and ram == 0 and pinned == 0 and fetches > 0, seen
+    assert stored < 0.8 * raw, seen
+
+
+@_codec_gpu
+def test_vram_tier_frees_the_raw_weights(monkeypatch):
+    # 39 layers of 2 MiB: a quarter of them saved outweighs the 3-slot pool and the decoder's 4-chunk ring.
+    base = _stack(n = 40, w = 1024)
+    layers = copy.deepcopy(base)
+    torch.cuda.synchronize()
+    before = torch.cuda.memory_allocated()
+    monkeypatch.setenv("UNSLOTH_OFFLOAD_VRAM_CODEC", "1")
+    sw = BlockSwap(layers, 39, prefetch_depth = 2, placement = "tail")
+    torch.cuda.synchronize()
+    after = torch.cuda.memory_allocated()
+    v = sw.stats()["vram_codec"]
+    decoders = sum(d.nbytes() for d in sw._vram_decoders.values())
+    # The originals are gone; only the encodings, the slot pool and the decoder buffers are new.
+    assert after - before <= v["stored_bytes"] - v["raw_bytes"] + sw.pool_bytes() + decoders + (1 << 20), \
+        (after - before, v, sw.pool_bytes(), decoders)
+    assert after < before, (after, before)
+    sw.remove()
+
+
+@_codec_gpu
+def test_vram_tier_installs_under_inference_mode(monkeypatch):
+    base = _stack()
+    with torch.no_grad():
+        h = torch.randn(4, 32, base[0].norm.numel(), device = "cuda", dtype = torch.bfloat16)
+        want = h
+        for layer in base:
+            want = layer(want)
+    monkeypatch.setenv("UNSLOTH_OFFLOAD_VRAM_CODEC", "1")
+    layers = copy.deepcopy(base)
+    with torch.inference_mode():
+        sw = BlockSwap(layers, 11, prefetch_depth = 2, placement = "tail")
+    assert sw.stats()["vram_codec"]["layers"] == 11
+    with torch.no_grad():
+        got = h
+        for layer in layers:
+            got = layer(got)
+    assert torch.equal(got, want)
+    sw.remove()
+
+
+@_codec_gpu
+def test_vram_tier_adds_no_graph_breaks(monkeypatch):
+    from torch._dynamo.utils import counters
+    base = _stack(n = 6)
+    breaks = {}
+    for vram in (False, True):
+        torch._dynamo.reset()
+        counters.clear()
+        layers, sw = _install(base, 5, monkeypatch, vram)
+        compiled = [torch.compile(layer, backend = "eager") for layer in layers]
+        h = torch.randn(4, 32, base[0].norm.numel(), device = "cuda", dtype = torch.bfloat16, requires_grad = True)
+        out = h
+        for layer in compiled:
+            out = layer(out)
+        out.float().pow(2).mean().backward()
+        breaks[vram] = sum(counters["graph_break"].values())
+        sw.remove()
+    assert breaks[True] == breaks[False], breaks
