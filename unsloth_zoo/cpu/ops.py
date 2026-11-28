@@ -664,7 +664,7 @@ def patch_cpu_sdpa_gqa():
     return True
 
 
-# Training attention calls that ran in float32 (tests and benchmarks read it).
+# bf16 attention calls that ran in float32 (tests and benchmarks read it).
 SDPA_FP32_ENGAGED = [0]
 
 
@@ -688,10 +688,25 @@ def _bf16_to_fp32(value):
     return value.float() if isinstance(value, torch.Tensor) and value.dtype == torch.bfloat16 else value
 
 
+def _fp32_decode_pays():
+    """Linux aarch64: the bf16 flash kernel is also the slow one for cached decode. On a Neoverse N2 (Cobalt 100,
+    4 threads) one Qwen3-0.6B decode call (16 query heads, 8 KV heads) took 1.0 ms in bf16 against 0.21 ms with the
+    cache upcast to fp32 at 2 x 16 cached tokens, 2.8 against 0.53 ms at 8 x 256 and 8.1 against 2.1 ms at 8 x 1024.
+    Not on macOS (an M1 runs bf16 decode faster from 8 x 256 cached tokens: 3.0 against 4.0 ms) or x86 (slower from
+    8 x 1024: 17.5 against 25.5 ms on an EPYC 7763). UNSLOTH_CPU_SDPA_FP32_DECODE=0 / 1 turns it off / on anywhere."""
+    setting = os.environ.get("UNSLOTH_CPU_SDPA_FP32_DECODE", "").strip().lower()
+    if setting in ("0", "false", "no", "off"):
+        return False
+    if setting in ("1", "true", "yes", "on"):
+        return True
+    import platform
+    return platform.system() == "Linux" and platform.machine().lower() == "aarch64"
+
+
 def _fp32_attention_call(module, query, key, kwargs):
     """A call that needs a gradient, or one a no-grad reference forward makes the same way: full-sequence
-    attention, or non-causal attention (encoder self-attention, cross-attention). Left out: causal self-attention
-    with fewer queries than keys, i.e. a decode step against a KV cache."""
+    attention, or non-causal attention (encoder self-attention, cross-attention). Causal self-attention with fewer
+    queries than keys (a decode step against a KV cache) takes it on Linux aarch64 (_fp32_decode_pays)."""
     if query.requires_grad and torch.is_grad_enabled():
         return True
     if query.shape[-2] == key.shape[-2]:
@@ -699,7 +714,7 @@ def _fp32_attention_call(module, query, key, kwargs):
     causal = kwargs.get("is_causal", None)
     if causal is None:
         causal = getattr(module, "is_causal", True)
-    return not causal
+    return not causal or _fp32_decode_pays()
 
 
 def patch_cpu_bf16_sdpa_fp32():
@@ -707,8 +722,8 @@ def patch_cpu_bf16_sdpa_fp32():
     upcast exactly, the output is rounded back to bf16 and gradients flow back through the casts in bf16. Taken by
     every call whose query needs a gradient and by the no-grad calls a reference forward makes (full-sequence and
     non-causal attention), so no-grad reference / old-policy forwards of DPO and GRPO see the same attention as the
-    policy forward they are compared with. Decode steps against a KV cache keep the bf16 kernel: the cache would
-    need an upcast per token."""
+    policy forward they are compared with. Decode steps against a KV cache take it too on Linux aarch64, where the
+    upcast of the cache per call is still faster than the bf16 kernel; elsewhere they keep the bf16 kernel."""
     if not _bf16_sdpa_in_fp32_pays():
         return False
     try:
