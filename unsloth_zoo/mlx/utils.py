@@ -618,7 +618,9 @@ def _as_array_mask(q, k, mask):
     return mx.arange(S)[None] <= mx.arange(S - T, S)[:, None]
 
 
-# mlx 0.32.5 fused SDPA VJP keeps its P and dS tiles in input dtype; fp32 wins only at 2047+ queries and D64/128.
+# mlx 0.32.5 fused SDPA VJP keeps its P and dS tiles in input dtype. In fp16 that still stalls or diverges training at
+# 2047+ queries (ml-explore/mlx#5011), so D64/D128 fp16 trains through fp32 attention there. bf16 (score tile in
+# fp32, ml-explore/mlx#4910) trains to the same loss on the stock kernels and skips the route's 10-26% step cost.
 _FP32_CAUSAL_HEAD_DIMS = frozenset((64, 128))
 _FP32_CAUSAL_MIN_QUERIES = 2047
 
@@ -677,9 +679,9 @@ def _wrap_training_sdpa(original):
                 block = max(_TRAINING_ATTENTION_BLOCK, window)
                 if _windowing_pays(q, k, block):
                     return _windowed_attention(original, q, k, v, scale, window, block)
-        # Disjoint by head dim, so each call takes at most one: D64/D128 fp32 route, D > 256 query chunks, else stock.
+        # Disjoint by head dim, so each call takes at most one: D64/D128 fp16 in fp32, D > 256 query chunks, else stock.
         if (all(value is None for value in kwargs.values()) and isinstance(mask, str) and mask == "causal"
-                and T >= _FP32_CAUSAL_MIN_QUERIES and mlx_training_patches_active()
+                and T >= _FP32_CAUSAL_MIN_QUERIES and q.dtype == mx.float16 and mlx_training_patches_active()
                 and _fp32_attention_routes(q, k, v, mask, _FP32_CAUSAL_HEAD_DIMS) and _fp32_runs_stock_kernels()):
             return _fp32_attention(original, q, k, v, scale, mask)
         if (all(value is None for value in kwargs.values()) and mlx_training_patches_active()
