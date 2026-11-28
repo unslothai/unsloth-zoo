@@ -141,7 +141,6 @@ def test_other_hosts_keep_bf16_storage(monkeypatch, checkpoint):
 
 
 def _host(monkeypatch, plat, machine, build, flags = frozenset()):
-    """Pretend to be `plat` with physical CPU `machine` and an interpreter built for `build` (sysconfig)."""
     import platform
     import sys
     import sysconfig
@@ -168,8 +167,7 @@ def test_fp32_frozen_storage_pays_on_windows_x86_and_avx512_linux(monkeypatch):
     try:
         for plat, machine, build, flags, expected in (
             ("win32", "AMD64", "win-amd64", avx2, True), ("win32", "x86_64", "win-amd64", avx512, True),
-            # Windows on ARM: platform.machine() names the physical CPU. An x64 Python under emulation runs x86
-            # kernels without native bf16 (the per-call upcast was 15.7% of a GRPO step), a native one does not.
+            # Windows on ARM: an emulated x64 Python runs x86 kernels, a native arm64 one does not.
             ("win32", "ARM64", "win-amd64", frozenset(), True),
             ("win32", "ARM64", "win-arm64", frozenset(), False),
             ("linux", "x86_64", "linux-x86_64", avx512, True),   # Xeon 8370C / 8573C without bf16: fp32 decode faster
@@ -190,11 +188,11 @@ def test_cpu_machine_names_the_interpreter_build_on_windows(monkeypatch):
     from unsloth_zoo.cpu import runtime
     try:
         for plat, machine, build, expected in (
-            ("win32", "ARM64", "win-amd64", "amd64"),   # x64 Python emulated on Windows on ARM
+            ("win32", "ARM64", "win-amd64", "amd64"),
             ("win32", "ARM64", "win-arm64", "arm64"),
-            ("win32", "AMD64", "win32", "x86"),         # 32-bit Python on x64 Windows
-            ("win32", "AMD64", "mingw_x86_64", "amd64"),  # unknown build tag: platform.machine()
-            ("linux", "aarch64", "linux-x86_64", "aarch64"),  # off Windows: platform.machine() as before
+            ("win32", "AMD64", "win32", "x86"),
+            ("win32", "AMD64", "mingw_x86_64", "amd64"),  # unknown tag: platform.machine()
+            ("linux", "aarch64", "linux-x86_64", "aarch64"),
             ("darwin", "arm64", "macosx-11.0-universal2", "arm64"),
         ):
             _host(monkeypatch, plat, machine, build)
@@ -205,9 +203,7 @@ def test_cpu_machine_names_the_interpreter_build_on_windows(monkeypatch):
 
 
 def test_windows_on_arm_x64_python_loads_frozen_weights_in_float32(monkeypatch, capsys, checkpoint):
-    """End to end through the real gate: an x64 Python on Windows on ARM keeps the frozen projections float32 when they
-    fit (no upcast per call); UNSLOTH_CPU_FROZEN_BF16=training keeps the previous bf16 storage; a native arm64 build
-    keeps bf16 storage as before."""
+    """Real gate: emulated x64 on Windows on ARM stores frozen weights in float32; the kill switch and arm64 keep bf16."""
     monkeypatch.undo()  # the real gate, not the autouse stand-in
     try:
         for build, env, stored in (("win-amd64", None, 0), ("win-amd64", "training", 14), ("win-arm64", None, 14)):

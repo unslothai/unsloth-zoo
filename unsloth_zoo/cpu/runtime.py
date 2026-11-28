@@ -36,15 +36,13 @@ import sys
 import warnings
 
 
-# sysconfig.get_platform() on Windows -> the architecture this interpreter was built for.
 _WINDOWS_BUILD_MACHINE = {"win-amd64": "amd64", "win-arm64": "arm64", "win32": "x86"}
 
 
 @functools.cache
 def cpu_machine():
-    """Lower-cased CPU architecture this interpreter (and so torch's kernels) runs as. On Windows platform.machine()
-    names the physical CPU (CPython asks WMI), so an x64 Python under emulation on Windows on ARM reads "arm64" while
-    torch runs its x86-64 (AVX2) kernels; sysconfig names the build ("win-amd64"). Elsewhere platform.machine()."""
+    """CPU architecture this interpreter runs as. Windows' platform.machine() names the physical CPU (an emulated x64
+    Python on Windows on ARM reads arm64), so there sysconfig's build tag decides."""
     if sys.platform == "win32":
         import sysconfig
         try:
