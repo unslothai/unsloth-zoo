@@ -220,6 +220,14 @@ def test_scopes_nest_and_settings_change_only_at_the_outermost(monkeypatch):
     with runtime.cpu_heap_reuse() as state:
         pass
     assert state == (True, "glibc heap reuse") and calls == []
+    # fit_cpu_allocator() while a scope is open (another thread, or the training code itself): the scope's end
+    # sees the permanent opt-in and does not restore glibc's defaults under it.
+    monkeypatch.setattr(runtime, "_ALLOCATOR_FITTED", None)
+    calls.clear()
+    with runtime.cpu_heap_reuse():
+        assert runtime.fit_cpu_allocator() == (True, "glibc heap reuse")
+    assert ("mallopt", runtime._M_MMAP_MAX, 65536) not in calls and ("trim", 0) not in calls, calls
+    assert runtime._HEAP_REUSE_DEPTH == 0
 
 
 def test_other_platforms_and_preloaded_allocators_are_left_alone(monkeypatch):

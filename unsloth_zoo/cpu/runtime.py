@@ -705,9 +705,12 @@ def fit_cpu_allocator():
     if libc is None:
         _ALLOCATOR_FITTED = (False, reason)
         return _ALLOCATOR_FITTED
+    # Published under the lock: a scope ending in another thread then either restores before this engages, or
+    # sees the permanent opt-in and leaves it alone.
     with _HEAP_REUSE_LOCK:
-        ok = _engage_heap_reuse(libc)
-    _ALLOCATOR_FITTED = (ok, "glibc heap reuse" if ok else "mallopt refused")
+        if _ALLOCATOR_FITTED is None:
+            ok = _engage_heap_reuse(libc)
+            _ALLOCATOR_FITTED = (ok, "glibc heap reuse" if ok else "mallopt refused")
     return _ALLOCATOR_FITTED
 
 
@@ -724,15 +727,17 @@ def cpu_heap_reuse():
     if libc is None:
         yield (False, reason)
         return
-    if _ALLOCATOR_FITTED is not None and _ALLOCATOR_FITTED[0]:
+    with _HEAP_REUSE_LOCK:
+        permanent = _ALLOCATOR_FITTED is not None and _ALLOCATOR_FITTED[0]
+        engaged = permanent or _HEAP_REUSE_DEPTH > 0 or _engage_heap_reuse(libc)
+        if not permanent:
+            if engaged:
+                _HEAP_REUSE_DEPTH += 1
+            else:
+                _restore_glibc_defaults(libc)
+    if permanent:
         yield _ALLOCATOR_FITTED
         return
-    with _HEAP_REUSE_LOCK:
-        engaged = _HEAP_REUSE_DEPTH > 0 or _engage_heap_reuse(libc)
-        if engaged:
-            _HEAP_REUSE_DEPTH += 1
-        else:
-            _restore_glibc_defaults(libc)
     if not engaged:
         yield (False, "mallopt refused")
         return
