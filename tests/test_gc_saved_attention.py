@@ -9,10 +9,24 @@ import types
 import pytest
 import torch
 import torch.nn.functional as F
+from torch.torch_version import TorchVersion
 from torch.utils._python_dispatch import TorchDispatchMode
 
 G = pytest.importorskip("unsloth_zoo.gradient_checkpointing")
 from unsloth_zoo import saved_attention as SA  # noqa: E402
+
+_TORCH_RELEASE = str(torch.__version__).split("+", 1)[0]
+
+
+def _set_build(monkeypatch, hip):
+    """Fake a ROCm (hip set) or a CUDA / CPU (hip None) torch build. is_rocm_torch also reads a +rocm tag in
+    torch.__version__, so on a real ROCm wheel clearing torch.version.hip alone still reads as ROCm."""
+    version = f"{_TORCH_RELEASE}+rocm{hip}" if hip else f"{_TORCH_RELEASE}+cu130"
+    monkeypatch.setattr(torch.version, "hip", hip, raising = False)
+    # torch.__version__ stays a TorchVersion (version comparisons keep working); is_rocm_torch then reads the
+    # plain-str torch.version.__version__.
+    monkeypatch.setattr(torch, "__version__", TorchVersion(version))
+    monkeypatch.setattr(torch.version, "__version__", version, raising = False)
 
 B, S, H, KV, D = 2, 64, 4, 4, 16
 DM = H * D
@@ -291,7 +305,7 @@ def _simulated_rocm(monkeypatch, verdicts = None, current = 0):
         index = seen[-2][1].index if seen[-2][0] == "alloc" else None
         return (verdicts or {}).get(index, choice)
 
-    monkeypatch.setattr(torch.version, "hip", "7.13.0", raising = False)
+    _set_build(monkeypatch, "7.13.0")
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: current)
     monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
@@ -312,13 +326,13 @@ _FLASH, _MATH = 1, 0  # SDPBackend.FLASH_ATTENTION, SDPBackend.MATH
 
 def test_rocm_keeps_the_mode_off_where_sdpa_is_not_intercepted(monkeypatch):
     monkeypatch.setenv("UNSLOTH_GC_SAVE_ATTENTION", "1")
-    monkeypatch.setattr(torch.version, "hip", "6.4", raising = False)
+    _set_build(monkeypatch, "6.4")
     monkeypatch.setattr(SA, "_rocm_sdpa_is_kept", lambda device = None: False)
     assert SA.save_attention_enabled() is False
     assert SA.new_saved_attention_frame([torch.zeros(1, requires_grad = True)]) is None
     monkeypatch.setattr(SA, "_rocm_sdpa_is_kept", lambda device = None: True)
     assert SA.save_attention_enabled() is True
-    monkeypatch.setattr(torch.version, "hip", None, raising = False)
+    _set_build(monkeypatch, None)
     monkeypatch.setattr(SA, "_rocm_sdpa_is_kept", lambda device = None: False)
     assert SA.save_attention_enabled() is True
 
@@ -350,7 +364,7 @@ def test_rocm_cpu_checkpoint_keeps_attention_when_the_gpu_does_not(monkeypatch):
 
 def test_rocm_frame_asks_the_checkpoint_operand_device(monkeypatch):
     monkeypatch.setenv("UNSLOTH_GC_SAVE_ATTENTION", "1")
-    monkeypatch.setattr(torch.version, "hip", "7.13.0", raising = False)
+    _set_build(monkeypatch, "7.13.0")
     asked = []
     monkeypatch.setattr(SA, "_rocm_sdpa_is_kept", lambda device = None: asked.append(device) or True)
     t = torch.zeros(2, requires_grad = True)
@@ -452,7 +466,7 @@ def test_rocm_probe_dtype(monkeypatch, arch, bf16, dtype):
 @pytest.fixture(params = ["7.13.0", None], ids = ["rocm", "not_rocm"])
 def hip_build(request, monkeypatch):
     """The transformers wrappers route the same on every build: run their tests as ROCm and as CUDA / CPU."""
-    monkeypatch.setattr(torch.version, "hip", request.param, raising = False)
+    _set_build(monkeypatch, request.param)
     return request.param
 
 
@@ -1054,7 +1068,7 @@ def test_auto_a_longer_call_than_measured_keeps_nothing(monkeypatch, auto):
 
 def test_auto_frames_need_a_routing_caller_and_respect_the_kill_switch(monkeypatch):
     # Automatic routing, which runs on measured non-ROCm GPUs only.
-    monkeypatch.setattr(torch.version, "hip", None, raising = False)
+    _set_build(monkeypatch, None)
     t = [torch.zeros(1, requires_grad = True)]
     monkeypatch.setattr(SA, "_AUTO_ACTIVE", [False])
     assert SA.new_saved_attention_frame(t) is None
@@ -1081,7 +1095,7 @@ def test_auto_kill_switch_runs_like_main(monkeypatch, auto):
 
 def _fake_gpu(monkeypatch, capability, hip = None, cuda = True, arch = "gfx1100"):
     monkeypatch.setattr(SA, "_AUTO_ACTIVE", [False])
-    monkeypatch.setattr(torch.version, "hip", hip, raising = False)
+    _set_build(monkeypatch, hip)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: cuda)
     monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
@@ -1350,7 +1364,7 @@ def test_auto_host_fallback_default_table(monkeypatch, auto):
     monkeypatch.setattr(SA, "_offloadable", lambda t: True)
     monkeypatch.setattr(G, "_pinned_memory_disabled", lambda: False)
     monkeypatch.setattr(G, "_keep_on_device_indices", lambda: frozenset())
-    monkeypatch.setattr(torch.version, "hip", None, raising = False)
+    _set_build(monkeypatch, None)
     monkeypatch.delenv("UNSLOTH_GC_SAVE_ATTENTION_AUTO_OFFLOAD", raising = False)
     long, short = torch.empty(1, 1, 65536, 1), torch.empty(1, 1, 32768, 1)
     # Measured: sm80 (A100) from 64K. Not measured faster: L4 (sm89), T4 (sm75), sm120; shorter calls.
@@ -1363,7 +1377,7 @@ def test_auto_host_fallback_default_table(monkeypatch, auto):
     for capability in ((8, 9), (7, 5), (12, 0), (9, 0), (10, 0)):
         monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, c = capability: c)
         assert not SA._auto_host_allowed(long), capability
-    monkeypatch.setattr(torch.version, "hip", "7.13.0", raising = False)
+    _set_build(monkeypatch, "7.13.0")
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a: (8, 0))
     assert not SA._auto_host_allowed(long)
 
@@ -1373,7 +1387,7 @@ def test_auto_host_fallback_is_opt_in_until_a_gpu_is_measured(monkeypatch, auto)
     monkeypatch.setattr(SA, "_offloadable", lambda t: True)
     monkeypatch.setattr(G, "_pinned_memory_disabled", lambda: False)
     monkeypatch.setattr(G, "_keep_on_device_indices", lambda: frozenset())
-    monkeypatch.setattr(torch.version, "hip", None, raising = False)
+    _set_build(monkeypatch, None)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a: (8, 0))
     monkeypatch.delenv("UNSLOTH_GC_SAVE_ATTENTION_AUTO_OFFLOAD", raising = False)
     monkeypatch.setattr(SA, "_AUTO_HOST_MIN_SEQ", {})
