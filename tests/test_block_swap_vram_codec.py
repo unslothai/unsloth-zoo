@@ -314,3 +314,29 @@ def test_resident_decode_is_bitwise_in_one_launch_or_per_chunk(monkeypatch, one_
     torch.cuda.current_stream(d).wait_event(done)
     assert torch.equal(out, raw)
     assert len(launches) == one_launch, launches
+
+
+@_codec_gpu
+def test_remove_drops_each_encoding_once_its_layer_is_restored(monkeypatch):
+    """remove() releases a block's card-resident encoding right after restoring it, so the restore never holds
+    the whole raw stack beside every encoding; the restored weights equal the originals."""
+    base = _stack()
+    want = _frozen(base)
+    layers, sw = _install(base, 11, monkeypatch)
+    assert sw.stats()["vram_codec"]["layers"] == 11
+    held = []
+    real = _mod._Block._region_on
+
+    def watched(b, d, target):
+        k = next(i for i, x in enumerate(sw.blocks) if x is b)
+        held.append((sum(x.in_vram() for x in sw.blocks), len(sw.blocks) - k))
+        return real(b, d, target)
+
+    monkeypatch.setattr(_mod._Block, "_region_on", watched)
+    sw.remove()
+    # When block k restores, only it and the blocks after it still hold an encoding.
+    assert held and all(a == b for a, b in held), held
+    assert len(sw.blocks) == 0
+    sd = layers.state_dict()
+    for k, v in want.items():
+        assert torch.equal(sd[k].to(v.device), v), k

@@ -2287,14 +2287,21 @@ class BlockSwap:
                                 # go now (the rest of the restore decodes on the host); empty_cache can then hand
                                 # their memory to the uploads.
                                 self._release_decoders()
+                                if b.host_buf[d].device.type == "cuda":
+                                    # A card-resident encoding moves to the host first: its VRAM goes back too.
+                                    b.host_buf[d] = b.host_buf[d].cpu()
                                 torch.cuda.empty_cache()
                                 c = b.codec.get(d)
-                                restore(_codec().decode_region_cpu(c, b.host_buf[d].cpu()) if c is not None
+                                restore(_codec().decode_region_cpu(c, b.host_buf[d]) if c is not None
                                         else b.host_buf[d])
                     else:
                         for p, h, d in zip(b.params, b.host, b.devices):
                             p.data = h.to(d, copy = True)
                     b.resident = True
+                if getattr(b, "in_vram", None) is not None and b.in_vram():
+                    # Restored (or still resident): drop its card-resident encoding now, so the restore never
+                    # needs the whole raw model beside every encoding.
+                    b.host_buf, b.host = {}, [None] * len(b.params)
         # Callers holding this object (the fast decode loop) must see a no-op, not an empty pool.
         self.blocks = []
         self._decoders = {}
