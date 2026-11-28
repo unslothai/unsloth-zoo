@@ -2454,3 +2454,48 @@ def test_a_rolled_back_window_puts_the_per_call_caches_back(fail):
                 _toy_run(layers, fns)
     assert all(layer.mix._cache is start for layer in layers)
     assert lm._CALL_STATE[0] is None
+
+
+class _VarlenMixer(_Mixer):
+    """Reads a per-position cache sized to its micro-batch (packed boundaries): another micro-batch's is the wrong
+    length."""
+    def forward(self, x):
+        return self.lin(x) + self._cache[:, :, None]
+
+
+@pytest.mark.parametrize("reentrant", [True, False, "none"])
+def test_per_call_caches_of_different_lengths_bitwise(reentrant):
+    """Two micro-batches of different lengths each read their own length-sized cache in the layer call and in its
+    recompute."""
+    layers = _cached_stack(reentrant)
+    for layer in layers:
+        mix = _VarlenMixer()
+        mix.load_state_dict(layer.mix.state_dict())
+        layer.mix = mix
+
+    def fn(m):
+        length = 5 + 3 * m
+        cache = torch.linspace(-1, 1, length)[None] * (1 + m)
+        for layer in layers:
+            layer.mix._cache = cache
+        x = torch.randn(2, length, 16, generator = torch.Generator().manual_seed(m)).requires_grad_(True)
+        for layer in layers:
+            x = layer(x)
+        loss = x.square().sum()
+        loss.backward()
+        return loss.detach()
+
+    fns = [functools.partial(fn, m) for m in range(2)]
+    for p in layers.parameters():
+        p.grad = None
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        base = [f() for f in fns]
+        base_grads = [p.grad.clone() for p in layers.parameters()]
+        for layer in layers:
+            layer.mix._cache = None
+        losses, why = _toy_run(layers, fns)
+    assert why is None, why
+    assert all(torch.equal(a, b) for a, b in zip(base, losses))
+    assert all(torch.equal(a, p.grad) for a, p in zip(base_grads, layers.parameters()))
+    assert all(layer.mix._cache.shape[-1] == 8 for layer in layers)
