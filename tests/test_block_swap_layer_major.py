@@ -2190,7 +2190,7 @@ def test_random_draws_follow_standard_order_with_a_plan(reentrant, where):
     batches, items = _batches()
     base_losses, base_grads, plan, base_end = _standard_with_plan(model, batches, items, 11, head_dropout = head)
     assert all(c is not None and c != lm.ZERO_CONSUMPTION for c in plan)
-    assert len(set(plan)) == len(plan)   # unequal shapes: each micro-batch draws a different amount
+    # Unequal shapes usually draw different amounts (torch < 2.7's MKL CPU bernoulli draws one seed per call).
     model.zero_grad(set_to_none = True)
     torch.manual_seed(11)
     before = dict(lm.layer_major_stats())
@@ -2238,7 +2238,7 @@ def test_a_wrong_plan_rolls_back():
     _, _, plan, _ = _standard_with_plan(model, batches, items, 3)
     model.zero_grad(set_to_none = True)
     torch.manual_seed(3)
-    wrong = [plan[1], plan[0]]
+    wrong = [(plan[0][0] + 1, plan[0][1]), plan[1]]   # one CPU draw too many for micro-batch 0
     fns = [lambda b = b: _random_step(model, b, items) for b in batches]
     losses, why = lm.run_layer_major(_layers(model), fns, model = model, rng_plan = wrong)
     assert losses is None and why.startswith("random draws"), why
