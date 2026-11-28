@@ -437,3 +437,75 @@ def test_a_router_output_both_recorded_and_returned_is_backpropagated_once():
     assert all(torch.equal(a, b) for a, b in zip(base_losses, results))
     for n, p in layers.named_parameters():
         assert torch.equal(base[n], p.grad), n
+
+
+def _unsloth_collector_mirror(monkeypatch):
+    """Unsloth's mirror of transformers 5.x's output collector for compiled code (temporary_patches/misc.py
+    patch_output_collector_for_compiled_submodules), applied from its source; undone after the test."""
+    oc = pytest.importorskip("transformers.utils.output_capturing")
+    cls = getattr(oc, "CompileableContextVar", None)
+    if cls is None:
+        pytest.skip("no CompileableContextVar")
+    import ast
+    src = open(os.path.join(_HERE, "unsloth_zoo", "temporary_patches", "misc.py")).read()
+    node = next(n for n in ast.parse(src).body
+                if isinstance(n, ast.FunctionDef) and n.name == "patch_output_collector_for_compiled_submodules")
+    scope = {"torch": torch, "functools": functools}
+    exec(compile(ast.Module([node], []), "misc.py", "exec"), scope)
+    for name in ("get", "set", "reset"):
+        monkeypatch.setattr(cls, name, getattr(cls, name))
+    monkeypatch.setattr(cls, "_unsloth_eager_mirror", False, raising = False)
+    var = oc._active_collector
+    for k in [k for k in var.__dict__ if k.startswith("_unsloth_eager")]:
+        monkeypatch.delitem(var.__dict__, k)
+    scope["patch_output_collector_for_compiled_submodules"]()
+    assert cls._unsloth_eager_mirror
+    return var
+
+
+def _mirror_state(var):
+    d = {k: v for k, v in var.__dict__.items() if k.startswith("_unsloth_eager") and k != "_unsloth_eager_tls"}
+    d["_unsloth_eager_active"] = len(d.get("_unsloth_eager_active", ()))
+    return d
+
+
+def test_a_window_leaves_the_collector_mirror_as_it_found_it(monkeypatch):
+    """Several micro-batches' model calls set and reset transformers' collector interleaved (resets out of order):
+    Unsloth's mirror would read as unordered / multi-threaded from then on, and compiled code would take another
+    path than standard training's in every later step. A window (here one that aborts after its loss parts) puts
+    the mirror state back."""
+    if lm._forward_swapping_capture():
+        pytest.skip("transformers 4.x has no output collector")
+    var = _unsloth_collector_mirror(monkeypatch)
+    model = _model("qwen3_moe", "non_reentrant")
+    batches, items = _batches()
+    for b in batches:   # a standard step first: the mirror state standard training leaves
+        _step(model, b, items)
+    before = _mirror_state(var)
+    weight = _layers(model)[0].self_attn.q_proj.lora_A.default.weight
+
+    def step(b):
+        out = _step(model, b, items)
+        weight.grad = torch.zeros_like(weight)   # a loss part writing a decoder weight's gradient: the window aborts
+        return out
+
+    model.zero_grad(set_to_none = True)
+    results, why = lm.run_layer_major(_layers(model), [functools.partial(step, b) for b in batches], model = model)
+    assert results is None and "decoder layer weight" in why, why
+    assert _mirror_state(var) == before
+
+
+def test_a_window_with_the_mirror_pinned_leaves_it_ordered(monkeypatch):
+    """With the mirror following each turn (single-threaded, as in standard training) the micro-batches' resets come
+    out of order and Unsloth's patch marks the mirror unordered for good: the window clears what it caused."""
+    if lm._forward_swapping_capture():
+        pytest.skip("transformers 4.x has no output collector")
+    var = _unsloth_collector_mirror(monkeypatch)
+    model = _model("qwen3_moe", "non_reentrant")
+    batches, items = _batches()
+    for b in batches:
+        _step(model, b, items)
+    before = _mirror_state(var)
+    _compare(model)
+    assert _mirror_state(var) == before
+    assert not var.__dict__.get("_unsloth_eager_unordered") and var.__dict__.get("_unsloth_eager_single", True)

@@ -2349,3 +2349,108 @@ def test_a_window_that_compiles_rolls_back_and_the_next_one_runs():
     assert all(torch.equal(a, b) for a, b in zip(base_losses, losses))
     assert all(torch.equal(p.grad, g) for p, g in zip(layers.parameters(), base_grads))
     torch._dynamo.reset()
+
+
+class _Mixer(torch.nn.Module):
+    """A sequence mixer reading a per-call cache a model call sets on it (Unsloth's packed `_unsloth_varlen`)."""
+    def __init__(self, w = 16):
+        super().__init__()
+        self.lin = torch.nn.Linear(w, w)
+        self._cache = None
+        self.hits = 0   # a plain counter: shared, as in standard accumulation
+
+    def forward(self, x):
+        self.hits += 1
+        scale, shift = self._cache if self._cache is not None else (1.0, 0.0)
+        return self.lin(x) * scale + shift
+
+
+class _CachedLayer(torch.nn.Module):
+    def __init__(self, reentrant = None):
+        super().__init__()
+        self.mix = _Mixer()
+        self.gradient_checkpointing = reentrant != "none"
+        kw = {} if reentrant in (None, "none") else {"use_reentrant": reentrant}
+        self._gradient_checkpointing_func = functools.partial(torch.utils.checkpoint.checkpoint, **kw)
+
+    def _inner(self, x):
+        return torch.tanh(self.mix(x))
+
+    def forward(self, x, **kwargs):
+        if self.gradient_checkpointing and self.training:
+            return self._gradient_checkpointing_func(self._inner, x)
+        return self._inner(x)
+
+
+def _cached_stack(reentrant):
+    torch.manual_seed(0)
+    return torch.nn.ModuleList([_CachedLayer(reentrant) for _ in range(3)])
+
+
+def _cached_fn(layers, m, weight = None):
+    # The model call's prologue: every mixer gets this micro-batch's cache, left set for the recompute.
+    cache = (torch.full((1,), 1.0 + 0.5 * m), torch.full((16,), 0.1 * m))
+    for layer in layers:
+        layer.mix._cache = cache
+    x = _toy_x(m).requires_grad_(True)
+    for layer in layers:
+        x = layer(x)
+    loss = x.square().sum()
+    if weight is not None:
+        loss = loss + 1e-3 * weight.square().sum()   # a loss part writing a decoder weight gradient: abort
+    loss.backward()
+    return loss.detach()
+
+
+@pytest.mark.parametrize("reentrant", [True, False, "none"])
+def test_per_call_caches_on_layer_modules_bitwise(reentrant):
+    """Each micro-batch's layers and recompute read its own per-call cache; the window ends with the last
+    micro-batch's, as standard accumulation does."""
+    layers = _cached_stack(reentrant)
+    fns = [functools.partial(_cached_fn, layers, m) for m in range(3)]
+    for p in layers.parameters():
+        p.grad = None
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        base = [fn() for fn in fns]
+        base_grads = [p.grad.clone() for p in layers.parameters()]
+        base_cache = [layer.mix._cache for layer in layers]
+        base_hits = [layer.mix.hits for layer in layers]
+        for layer in layers:
+            layer.mix._cache, layer.mix.hits = None, 0
+        losses, why = _toy_run(layers, fns)
+    assert why is None, why
+    assert all(torch.equal(a, b) for a, b in zip(base, losses))
+    assert all(torch.equal(a, p.grad) for a, p in zip(base_grads, layers.parameters()))
+    for layer, cache in zip(layers, base_cache):
+        assert all(torch.equal(a, b) for a, b in zip(layer.mix._cache, cache))
+    # The counter is shared (counts every micro-batch's calls), not swapped per micro-batch.
+    assert all(layer.mix.hits >= hits for layer, hits in zip(layers, base_hits))
+
+
+@pytest.mark.parametrize("fail", ["abort", "error"])
+def test_a_rolled_back_window_puts_the_per_call_caches_back(fail):
+    """An aborted or raising window leaves each mixer's cache as the window found it: a stale micro-batch cache
+    would reach the standard retry (or the next call that reads it before setting it)."""
+    layers = _cached_stack(False)
+    start = (torch.ones(1), torch.zeros(16))
+    for layer in layers:
+        layer.mix._cache = start
+
+    def fn(m):
+        if fail == "error" and m == 1:
+            _cached_fn(layers, m)
+            raise ValueError("loss part failed")
+        return _cached_fn(layers, m, weight = layers[1].mix.lin.weight if fail == "abort" else None)
+
+    fns = [functools.partial(fn, m) for m in range(2)]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        if fail == "abort":
+            losses, why = _toy_run(layers, fns)
+            assert losses is None and "decoder layer weight" in why, why
+        else:
+            with pytest.raises(ValueError, match = "loss part failed"):
+                _toy_run(layers, fns)
+    assert all(layer.mix._cache is start for layer in layers)
+    assert lm._CALL_STATE[0] is None
