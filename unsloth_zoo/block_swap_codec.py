@@ -308,12 +308,19 @@ if tl is not None:
                 mask = q < q_n
                 smw = tl.load(sm32 + q, mask = mask, other = 0)
                 nw = tl.load(nib16 + q, mask = mask, other = 0).to(tl.int32)
-                base = tab + ((first_word + q * 4) >> 16) * 16
+                # The tile's 16 entry table, read once as four 32 bit words held in registers (scalar loads), so
+                # each word picks its exponent with selects and a shift instead of a per-lane gather.
+                gb = tab + ((first_word + b.to(tl.int64) * (BLOCK * 4)) >> 16) * 16
+                t0 = tl.load(gb + 0).to(tl.int32) | (tl.load(gb + 1).to(tl.int32) << 8) | (tl.load(gb + 2).to(tl.int32) << 16) | (tl.load(gb + 3).to(tl.int32) << 24)
+                t1 = tl.load(gb + 4).to(tl.int32) | (tl.load(gb + 5).to(tl.int32) << 8) | (tl.load(gb + 6).to(tl.int32) << 16) | (tl.load(gb + 7).to(tl.int32) << 24)
+                t2 = tl.load(gb + 8).to(tl.int32) | (tl.load(gb + 9).to(tl.int32) << 8) | (tl.load(gb + 10).to(tl.int32) << 16) | (tl.load(gb + 11).to(tl.int32) << 24)
+                t3 = tl.load(gb + 12).to(tl.int32) | (tl.load(gb + 13).to(tl.int32) << 8) | (tl.load(gb + 14).to(tl.int32) << 16) | (tl.load(gb + 15).to(tl.int32) << 24)
                 res = tl.zeros([BLOCK], dtype = tl.int64)
                 for i in tl.static_range(4):
                     sb = (smw >> (8 * i)) & 0xFF
                     c = (nw >> (4 * i)) & 15
-                    e = tl.load(base + c, mask = mask, other = 0).to(tl.int32)
+                    sel = tl.where(c < 8, tl.where(c < 4, t0, t1), tl.where(c < 12, t2, t3))
+                    e = (sel >> ((c & 3) * 8)) & 0xFF
                     w = ((sb & 0x80) << 8) | (e << 7) | (sb & 0x7F)
                     res = res | (w.to(tl.int64) << (16 * i))
                 tl.store(out64 + q, res, mask = mask)
