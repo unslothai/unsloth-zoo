@@ -216,8 +216,9 @@ _NEVER_WIN_KERNELS = frozenset((
 
 # Kernels whose num_stages does not change the compiled kernel: configs that differ only in
 # num_stages gave identical SASS on sm75 / sm80 / sm86 / sm89 / sm120 with Triton 3.3 to 3.9, so
-# only the first is kept there. Not on sm90 / sm100, where the pipeliner differs (sm100 SASS
-# differs for some of them).
+# only the first is compiled there. It is then timed once per twin and keeps its best time, as
+# each twin was before, so the pick is made from the same measurements. Not on sm90 / sm100,
+# where the pipeliner differs (sm100 SASS differs for some of them).
 _STAGE_FREE_KERNELS = frozenset((
     "chunk_gla_fwd_kernel_o",
     "chunk_kda_bwd_kernel_wy_dqkg_fused",
@@ -233,7 +234,9 @@ def _config_ident(view):
     return tuple(sorted((k, repr(v)) for k, v in view.items()))
 
 
-def _drop_never_win(autotuner, configs, kwargs, capability = None):
+def _drop_never_win(autotuner, configs, kwargs, capability = None, repeats = None):
+    """Return the configs worth timing; repeats (a dict) receives id(config) -> how many stage
+    twins (itself included) each kept config stands for, when more than one."""
     name = getattr(autotuner, "kernel_name", None)
     stage_free = name in _STAGE_FREE_KERNELS
     if len(configs) < 2 or not (stage_free or name in _NEVER_WIN_KERNELS) or not _autotune_prune_enabled() \
@@ -253,18 +256,26 @@ def _drop_never_win(autotuner, configs, kwargs, capability = None):
         view["num_warps"], view["num_stages"] = config.num_warps, config.num_stages
         views.append(view)
     offered = {_config_ident(view) for view in views}
-    kept, seen = [], set()
+    kept, first_twin = [], {}
     for config, view in zip(configs, views):
         if stage_free and config.pre_hook is None:
             twin = _config_ident({k: v for k, v in view.items() if k != "num_stages"})
-            if twin in seen:
+            if twin in first_twin:
+                if repeats is not None and first_twin[twin] is not None:
+                    repeats[id(first_twin[twin])] = repeats.get(id(first_twin[twin]), 1) + 1
                 continue
-            seen.add(twin)
+            first_twin[twin] = None
         sibling = _never_win_sibling(name, view)
         if sibling is not None and _config_ident(sibling) in offered:
             continue
+        if stage_free and config.pre_hook is None:
+            first_twin[twin] = config
         kept.append(config)
-    return kept or configs
+    if not kept:
+        if repeats is not None:
+            repeats.clear()
+        return configs
+    return kept
 
 
 def sanitize_gpu_name(gpu_name: str) -> str:
@@ -586,7 +597,8 @@ class CachedAutotuner(Autotuner):
     def prune_configs(self, kwargs, *args, **kw):
         # Unsloth: Autotuner.run prunes once per cold key, right before benchmarking the result.
         configs = _drop_stage_only_twins(self, super().prune_configs(kwargs, *args, **kw), kwargs)
-        configs = _drop_never_win(self, configs, kwargs)
+        self._unsloth_bench_repeats = {}
+        configs = _drop_never_win(self, configs, kwargs, repeats = self._unsloth_bench_repeats)
         self._unsloth_to_compile = configs
         return configs
 
@@ -595,7 +607,10 @@ class CachedAutotuner(Autotuner):
         configs = self.__dict__.pop("_unsloth_to_compile", None)
         if configs is not None:
             _precompile_configs(self, args, meta, configs)
-        return super()._bench(*args, config=config, **meta)
+        # A config standing for n identical stage twins is timed n times and keeps its best result.
+        n = (getattr(self, "_unsloth_bench_repeats", None) or {}).get(id(config), 1)
+        timings = [super(CachedAutotuner, self)._bench(*args, config=config, **meta) for _ in range(n)]
+        return min(timings)
 
     def maybe_load_cached_config(self, key: AutotuneKey):
         best_config = load_cached_config(self.kernel_name, key)

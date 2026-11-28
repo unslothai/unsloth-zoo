@@ -114,9 +114,24 @@ def test_kill_switches(m, monkeypatch, env):
 
 def test_prune_configs_runs_the_hook(m, monkeypatch):
     seen = []
-    monkeypatch.setattr(m, "_drop_never_win", lambda at, configs, kwargs: seen.append(len(configs)) or configs[:1])
+    monkeypatch.setattr(m, "_drop_never_win", lambda at, configs, kwargs, repeats = None: seen.append(len(configs)) or configs[:1])
     monkeypatch.setattr(m.Autotuner, "prune_configs", lambda self, kwargs, *a, **k: self.configs)
     at = object.__new__(m.CachedAutotuner)
     at.configs, at.nargs, at.kernel_name = _grid({}, [2, 4], [2]), {}, "chunk_bwd_kernel_dqkwg"
     out = m.CachedAutotuner.prune_configs(at, {})
     assert seen == [2] and len(out) == 1 and at._unsloth_to_compile == out
+
+
+def test_stage_twin_is_timed_once_per_twin(m, monkeypatch):
+    # gla_fwd_o: 12 (BK, BV, warps) groups x 3 stages; each kept config stands for its 3 twins.
+    configs = _grid({"BK": [32, 64], "BV": [64, 128]}, [2, 4, 8], [2, 3, 4])
+    repeats = {}
+    kept = m._drop_never_win(_at("chunk_gla_fwd_kernel_o"), configs, {}, capability = (8, 9), repeats = repeats)
+    assert len(kept) == 12 and {c.num_stages for c in kept} == {2}
+    assert {repeats[id(c)] for c in kept} == {3}
+    # The benchmark keeps the best of the repeats, exactly as min over the twins did before.
+    times = iter([[3.0, 3.0, 3.0], [1.0, 1.5, 2.0], [2.0, 2.0, 2.0]])
+    monkeypatch.setattr(m.Autotuner, "_bench", lambda self, *a, config, **k: next(times))
+    at = object.__new__(m.CachedAutotuner)
+    at._unsloth_bench_repeats = {id(kept[0]): 3}
+    assert m.CachedAutotuner._bench(at, config = kept[0]) == [1.0, 1.5, 2.0]
