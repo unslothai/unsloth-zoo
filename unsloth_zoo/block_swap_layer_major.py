@@ -319,22 +319,30 @@ def _collector_mirror_scope():
     once (and their collectors reset out of order) the mirror would otherwise read as multi-threaded / unordered
     from then on, and compiled code would take another path than in standard training."""
     var = _collector_var()
-    _MIRROR[0] = None if var is None else (var, {k: var.__dict__.get(k, _MISSING) for k in _MIRROR_KEYS})
+    if var is None:
+        _MIRROR[0] = None
+    else:
+        # Every mirror attribute (the active-set list by its contents), the thread-local depth object aside.
+        keys = set(_MIRROR_KEYS) | {k for k in var.__dict__ if k.startswith("_unsloth_eager") and k != "_unsloth_eager_tls"}
+        saved = {k: var.__dict__.get(k, _MISSING) for k in keys}
+        if isinstance(saved.get("_unsloth_eager_active"), list):
+            saved["_unsloth_eager_active"] = (saved["_unsloth_eager_active"], list(saved["_unsloth_eager_active"]))
+        _MIRROR[0] = (var, saved)
     if var is not None:
         # A micro-batch's model call sets / resets its collector during its turn: the mirror follows that one
         # (single-threaded, in order), as it does in standard training, instead of seeing every worker's at once.
         cls = type(var)
 
-        def set(value, _cls = cls, _var = var):
+        def _set(value, _cls = cls, _var = var):
             token = _cls.set(_var, value)
             _mirror_pin()
             return token
 
-        def reset(token, _cls = cls, _var = var):
+        def _reset(token, _cls = cls, _var = var):
             result = _cls.reset(_var, token)
             _mirror_pin()
             return result
-        var.__dict__["set"], var.__dict__["reset"] = set, reset
+        var.__dict__["set"], var.__dict__["reset"] = _set, _reset
     try:
         yield
     finally:
@@ -366,6 +374,9 @@ def _mirror_settle():
     for k, v in saved.items():
         if v is _MISSING:
             var.__dict__.pop(k, None)
+        elif k == "_unsloth_eager_active" and isinstance(v, tuple):
+            v[0][:] = v[1]
+            var.__dict__[k] = v[0]
         else:
             var.__dict__[k] = v
 
