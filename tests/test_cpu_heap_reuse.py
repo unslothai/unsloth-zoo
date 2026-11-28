@@ -118,6 +118,9 @@ def test_test_workers_keep_glibc_defaults():
     with trimming and mmap off it keeps every freed size resident (11.9 GB against 3.5 GB over this suite). The
     tests above engage it in their own subprocesses, which strip the variable."""
     from unsloth_zoo.cpu import runtime
-    assert os.environ.get("UNSLOTH_CPU_HEAP_REUSE") == "0", "tests/conftest.py must default UNSLOTH_CPU_HEAP_REUSE=0"
+    value = os.environ.get("UNSLOTH_CPU_HEAP_REUSE")
+    assert value is not None, "tests/conftest.py must default UNSLOTH_CPU_HEAP_REUSE=0"
+    if value.strip() != "0":
+        pytest.skip(f"UNSLOTH_CPU_HEAP_REUSE={value} set explicitly for this run")
     fitted = runtime._ALLOCATOR_FITTED
     assert not (fitted and fitted[0]), f"glibc heap reuse engaged in the test process: {fitted}"
