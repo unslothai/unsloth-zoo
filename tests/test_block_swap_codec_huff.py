@@ -131,6 +131,15 @@ def test_small_regions_keep_the_fixed_width_format():
     assert C.encode_region(raw, kind = "bytes") is None
 
 
+def test_fixed_width_keeps_the_fixed_width_format():
+    # Callers that decode in place on the card ask for the fixed-width format even where Huffman is smaller.
+    raw = _weights(8 * C.GROUP)
+    assert C.encode_region(raw, max_escape_fraction = 1.0)[1].kind == "huff"
+    parts, codec = C.encode_region(raw, max_escape_fraction = 1.0, fixed_width = True)
+    assert codec.kind == "v1"
+    assert torch.equal(C.decode_region_cpu(codec, _blob(parts, codec)), raw)
+
+
 def test_random_bytes_and_single_symbol_chunks_round_trip():
     g = torch.Generator().manual_seed(2)
     noise = torch.randint(0, 256, (3 * C.GROUP,), dtype = torch.uint8, generator = g)

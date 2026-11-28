@@ -169,7 +169,7 @@ def max_aux_nbytes(raw_nbytes, max_escape_fraction = MAX_ESCAPE_FRACTION):
 
 
 def encode_region(raw_u8, chunk = CHUNK, max_ratio = MAX_RATIO, device = None, out = None,
-                  max_escape_fraction = MAX_ESCAPE_FRACTION, kind = "bf16"):
+                  max_escape_fraction = MAX_ESCAPE_FRACTION, kind = "bf16", fixed_width = False):
     """Encode a host region (1-D uint8, length a multiple of 512).
 
     kind "bf16": 16 bit words, stored in whichever of the fixed-width and the Huffman format is smaller.
@@ -179,7 +179,8 @@ def encode_region(raw_u8, chunk = CHUNK, max_ratio = MAX_RATIO, device = None, o
     `out` (a CPU uint8 view at least as long as the region) chunks are written there as they are made and
     parts holds only the aux pieces; after None, `out` holds partial bytes the caller overwrites. `out` may be
     `raw_u8` itself: a chunk is always read before its (shorter) encoding is written. `device` runs the
-    encode there."""
+    encode there. fixed_width (kind "bf16" only): the fixed-width format even when the Huffman one is smaller,
+    for callers that decode it in place on the card."""
     if (not _LITTLE or raw_u8.dtype != torch.uint8 or raw_u8.dim() != 1 or raw_u8.numel() == 0
             or raw_u8.numel() % 512):
         return None
@@ -194,7 +195,7 @@ def encode_region(raw_u8, chunk = CHUNK, max_ratio = MAX_RATIO, device = None, o
         if not huff_enabled():
             return None
         return _encode_huff(raw_u8, "bytes", chunk, max_ratio, dev, out)
-    if huff_enabled():
+    if huff_enabled() and not fixed_width:
         plan = _plan_bf16(raw_u8, chunk, max_ratio, dev, max_escape_fraction)
         if plan is not None:
             return _encode_huff(raw_u8, "bf16", chunk, max_ratio, dev, out, plan = plan)
