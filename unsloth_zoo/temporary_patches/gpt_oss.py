@@ -22,6 +22,7 @@ import hashlib
 import inspect
 import os
 import stat
+import sys
 import threading
 import types
 import weakref
@@ -4309,11 +4310,14 @@ def patch_GptOssModel():
             router_hooks = []
             if kwargs.get("output_router_logits", getattr(self.config, "output_router_logits", False)):
                 all_router_logits = []
-                _recording_thread = threading.get_ident()
+                # Only this call's thread inside a layer-major window, which runs several micro-batches' model
+                # calls on their own threads at once (block_swap_layer_major reads the sink below). Outside one the
+                # hook stays a plain append (no thread query to trace under torch.compile).
+                _lm = sys.modules.get("unsloth_zoo.block_swap_layer_major")
+                _in_window = getattr(getattr(_lm, "_TLS", None), "window", None) is not None
+                _recording_thread = threading.get_ident() if _in_window else None
                 def _record_router_logits(module, args, output):
-                    # Only this call's thread: a layer-major window runs several micro-batches' model calls on
-                    # their own threads at once (block_swap_layer_major reads the sink below).
-                    if threading.get_ident() == _recording_thread:
+                    if _recording_thread is None or threading.get_ident() == _recording_thread:
                         all_router_logits.append(output[0] if isinstance(output, tuple) else output)
                 _record_router_logits._unsloth_router_recorder = (_recording_thread, all_router_logits)
                 for decoder_layer in self.layers:

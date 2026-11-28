@@ -399,14 +399,11 @@ def _recompile_limit(error):
 
 
 def _first_line(error):
-    """The function a no-compile error names (file:line) and the first guard that failed, if any."""
-    text = str(error).strip()
-    if not text:
-        return type(error).__name__
-    lines = text.splitlines()
-    out = lines[0].split("stance is 'fail_on_recompile'. ")[-1][:300]
-    guards = [l.strip().lstrip("- ") for l in lines[1:] if l.strip().startswith("- ")]
-    return out + (f"; guard: {guards[0][:300]}" if guards else "")
+    """Which function would have compiled: its name only (no source paths, guard values or tensor data in the
+    trainer's log)."""
+    import re
+    found = re.search(r"function name: '([A-Za-z_][A-Za-z0-9_.<>]*)'", str(error))
+    return f"cache miss in {found.group(1)}" if found else "cache miss"
 
 
 def _no_compiles():
@@ -418,10 +415,23 @@ def _no_compiles():
     set_stance = getattr(compiler, "set_stance", None)
     if set_stance is None or "torch._dynamo" not in sys.modules:
         return nullcontext()
+    # A stance the caller set stays: under force_eager standard accumulation runs eager (a warm compiled graph must
+    # not run in the window), and fail_on_recompile is already this.
+    active = getattr(getattr(sys.modules.get("torch._dynamo.eval_frame"), "_stance", None), "stance", "default")
+    if active != "default":
+        return nullcontext()
     try:
         return set_stance("fail_on_recompile")
     except Exception:
         return nullcontext()
+
+
+def _compiles_unguarded():
+    """torch without set_stance (< 2.6) once anything has been compiled: a window could compile in its own order."""
+    if getattr(getattr(torch, "compiler", None), "set_stance", None) is not None:
+        return False
+    epoch = compile_epoch()
+    return epoch is not None and any(v for _, v in epoch)
 
 
 def _all_rng_state():
@@ -488,7 +498,6 @@ def _cpu_parse(state):
 
 
 def _cpu_build(head, nxt, words, tail):
-    import numpy as np
     import struct
     seed, seeded = head
     return (struct.pack("<QiiQ", seed, _MT_N + 1 - nxt, seeded, nxt) + words.astype("<u8").tobytes() + tail)
@@ -534,11 +543,8 @@ def rng_same(a, b):
     """Whether two snapshots are the same generator positions (a freshly seeded CPU state equals one 624 draws on)."""
     if not _cpu_same(a[0], b[0]):
         return False
-    other = dict(b[1])
-    for d, state in a[1]:
-        if d in other and state != other[d]:
-            return False
-    return True
+    # The same CUDA devices, each at the same position: a device only one snapshot has is not "the same".
+    return dict(a[1]) == dict(b[1])
 
 
 def rng_consumption(before, after):
@@ -561,9 +567,9 @@ def rng_consumption(before, after):
         if count < 0:
             return None
     deltas, other = [], dict(after[1])
+    if set(other) != {d for d, _ in before[1]}:
+        return None   # a CUDA generator only one snapshot has (initialised in between): no countable delta
     for d, state in before[1]:
-        if d not in other:
-            return None
         (s0, o0), (s1, o1) = _cuda_split(state), _cuda_split(other[d])
         if s0 != s1 or o1 < o0 or len(state) != len(other[d]):
             return None
@@ -728,13 +734,14 @@ def _with_hidden(args, kwargs, where, x):
     return tuple(args), kwargs
 
 
-def _needs_grad(obj, depth = 0):
+def _needs_grad(obj, depth = 0, skip = ()):
+    """Whether `obj` holds a tensor that needs gradients (other than those whose ids are in `skip`)."""
     if isinstance(obj, torch.Tensor):
-        return obj.requires_grad
+        return obj.requires_grad and id(obj) not in skip
     if depth < 3 and isinstance(obj, (tuple, list)):
-        return any(_needs_grad(o, depth + 1) for o in obj)
+        return any(_needs_grad(o, depth + 1, skip) for o in obj)
     if depth < 3 and isinstance(obj, Mapping):
-        return any(_needs_grad(o, depth + 1) for o in obj.values())
+        return any(_needs_grad(o, depth + 1, skip) for o in obj.values())
     return False
 
 
@@ -795,6 +802,30 @@ class _RecordingDict(dict):
         self._read_all()
         return super().items()
 
+    def setdefault(self, key, default = None):
+        self._read(key)
+        return super().setdefault(key, default)
+
+    def pop(self, key, *default):
+        self._read(key)
+        return super().pop(key, *default)
+
+    def popitem(self):
+        self._read_all()
+        return super().popitem()
+
+    def copy(self):
+        self._read_all()
+        return dict(super().items())
+
+    def __or__(self, other):
+        self._read_all()
+        return dict(super().items()) | other
+
+    def __reduce__(self):
+        self._read_all()
+        return dict, (dict(super().items()),)
+
 
 class _SharedMappings:
     """Mappings passed directly to every decoder layer (Gemma 4's KV-sharing mapping, which a layer writes even when
@@ -802,7 +833,10 @@ class _SharedMappings:
     after it. A layer reading a key another layer of the window wrote would get the no-grad forward's tensors where
     standard training passes ones with gradients: that aborts (KV consumers are also refused up front)."""
     def __init__(self):
-        self.written = {}   # id(real mapping) -> keys written during the window
+        self.written = {}     # id(real mapping) -> keys written during the window
+        self.originals = {}   # id(real mapping) -> (mapping, its contents before the window's first write)
+        self.published = []   # leaves standing for values written under grad mode (see commit)
+        self.published_ids = set()
 
     @staticmethod
     def accepted(obj):
@@ -821,20 +855,44 @@ class _SharedMappings:
         proxy = _RecordingDict(obj, written, bad)
         return proxy, obj, proxy, written
 
-    @staticmethod
-    def commit(real, copy, written):
-        """Copy the call's writes into the real store; False when the call deleted a key."""
-        keys = set(dict.keys(copy))
-        if any(k not in keys for k in list(real.keys())):
+    def commit(self, real, copy, written):
+        """Copy the call's writes into the real store, in the order the call made them; False when the call deleted
+        a key. A value written under grad mode (graph-carrying) is published as a fresh leaf: in standard training
+        it carries that graph, so a later reader (a loss, or a layer reading it past the recording copy) would get
+        gradients the window cannot give it in standard order. Such a leaf receiving a gradient rolls the window
+        back (used_published)."""
+        if any(not dict.__contains__(copy, k) for k in list(dict.keys(real))):
             return False
-        for k in keys:
+        for k in list(dict.keys(copy)):
             v = dict.__getitem__(copy, k)
             if k not in real or real[k] is not v:
-                # A layer whose forward runs under grad mode writes graph-carrying tensors; no other layer may read
-                # them in a window (that aborts), so they are kept detached like every other window output.
-                real[k] = _detach_tensors(v)
+                if id(real) not in self.originals:
+                    self.originals[id(real)] = (real, dict(dict.items(real)))
+                real[k] = self._publish(v)
                 written.add(k)
         return True
+
+    def _publish(self, value, depth = 0):
+        if isinstance(value, torch.Tensor):
+            if not value.requires_grad:
+                return value
+            leaf = value.detach().requires_grad_(True)
+            self.published.append(leaf)
+            self.published_ids.add(id(leaf))
+            return leaf
+        if depth < 3 and type(value) in (tuple, list):
+            return type(value)(self._publish(v, depth + 1) for v in value)
+        return value
+
+    def used_published(self):
+        return any(leaf.grad is not None for leaf in self.published)
+
+    def restore(self):
+        """Put every real mapping the window wrote back to its contents before the window."""
+        for real, before in self.originals.values():
+            dict.clear(real)
+            dict.update(real, before)
+        self.originals.clear()
 
 
 def _grad_observable(obj, allowed, limit = 4096):
@@ -843,7 +901,7 @@ def _grad_observable(obj, allowed, limit = 4096):
     Gemma 4's per-layer inputs under LoRA are computed from frozen weights and the input embeddings, so they reach
     only the micro-batch's first decoder input (the leaf enable_input_require_grads marks), which the window
     backpropagates itself. Too large a graph to walk counts as observable."""
-    pending, nodes, seen = [obj], [], set()
+    pending, nodes, seen = [obj], [], {}
     while pending:
         o = pending.pop()
         if isinstance(o, torch.Tensor):
@@ -861,7 +919,7 @@ def _grad_observable(obj, allowed, limit = 4096):
         node = nodes.pop()
         if node is None or id(node) in seen:
             continue
-        seen.add(id(node))
+        seen[id(node)] = node   # holds the wrapper: a freed one's id could be reused by an unvisited node
         if len(seen) > limit:
             return True
         variable = getattr(node, "variable", None)
@@ -1238,9 +1296,12 @@ class _Window:
             others = (args[1:], kwargs)
         else:
             others = (args, {k: v for k, v in kwargs.items() if k != where})
-        if _needs_grad(others):
+        # Leaves the window published into a shared mapping (see _SharedMappings.commit) are its own: a gradient
+        # reaching one rolls the window back.
+        if _needs_grad(others, skip = self.mappings.published_ids):
             first = h if l == 0 else self.h0[m]
-            if first is None or not first.is_leaf or _grad_observable(others, {id(first)}):
+            if first is None or not first.is_leaf or isinstance(first, torch.nn.Parameter) or \
+                    _grad_observable(others, {id(first)} | self.mappings.published_ids):
                 self._abort("a decoder layer input other than the hidden states needs gradients that reach a "
                             "trained weight (such as Gemma 4's per-layer inputs with a trainable projection)")
             # Their gradient reaches nothing but this micro-batch's first decoder input, a leaf (frozen per-layer
@@ -1303,32 +1364,32 @@ class _Window:
             self.held.add(l)
         collectors = self._collectors(layer)
         before = [_record_counts(c) for c, _ in collectors]
-        if no_grad_forward:
-            # Standard training runs this forward without gradients (reentrant checkpoint): so does the window.
-            forward = ExitStack()
-            forward.enter_context(torch.no_grad())
-            forward.enter_context(_checkpointing_off(layer))
-            frames = forward.enter_context(_unsloth_frames(layer, x, self.swapper))
-        else:
-            # Standard training runs it under grad mode (non-reentrant checkpoint, or none): the window runs the very
-            # same call, through the layer's own checkpoint, so compiled blocks run the same training graph; only the
-            # outputs are kept, detached (the checkpoint keeps no activations, its recompute never runs).
-            forward = ExitStack()
-            forward.enter_context(torch.enable_grad())
-            frames = [None, None, None, False]
-            self.through_checkpoint[l] = bool(getattr(layer, "gradient_checkpointing", False) and layer.training)
-        with forward:
+        with ExitStack() as forward:
+            # Entered inside the stack: a context that fails to enter leaves none of the earlier ones behind.
+            if no_grad_forward:
+                # Standard training runs this forward without gradients (reentrant checkpoint): so does the window.
+                forward.enter_context(torch.no_grad())
+                forward.enter_context(_checkpointing_off(layer))
+                frames = forward.enter_context(_unsloth_frames(layer, x, self.swapper))
+            else:
+                # Standard training runs it under grad mode (non-reentrant checkpoint, or none): the window runs the
+                # very same call, through the layer's own checkpoint, so compiled blocks run the same training graph.
+                forward.enter_context(torch.enable_grad())
+                frames = [None, None, None, False]
+                self.through_checkpoint[l] = bool(getattr(layer, "gradient_checkpointing", False) and layer.training)
             if frames[0] is not None:
                 self._abort(frames[0])
             _mirror_pin()
             with _no_compiles():
                 out = orig_call(layer, *args2, **kwargs2)
         if any(len(c) for c in empties):
+            for c in empties:
+                c.clear()   # they were empty: the standard retry must find them so
             self._abort("a decoder layer wrote into a mapping or list passed to every layer (shared KV states)")
         if bad:
             self._abort("a decoder layer read a mapping entry another decoder layer wrote (shared KV states)")
         for _, real, copy, written in shared:
-            if not _SharedMappings.commit(real, copy, written):
+            if not self.mappings.commit(real, copy, written):
                 self._abort("a decoder layer removed entries from a mapping passed to every layer")
         if frames[1] is not None and frames[1].entries:
             # Standard training's Unsloth checkpoint replays this routing in its recompute; so does the window's.
@@ -1338,9 +1399,11 @@ class _Window:
         if out_h is None:
             self._abort("a decoder layer output that is not the hidden states (or a tuple led by them)")
         self.saved[l][m] += (_output_metadata(out),)
+        keep_graph = self.through_checkpoint[l] and out_h.grad_fn is not None
         replace = self._aux_leaves(l, m, collectors, before, out, extras, x,
-                                   grads = not no_grad_forward, shim = frames[3])
-        if self.through_checkpoint[l] and out_h.grad_fn is not None:
+                                   grads = not no_grad_forward, shim = frames[3], keep_graph = keep_graph,
+                                   layer = layer, args = (args2, kwargs2))
+        if keep_graph:
             aux = self.aux[l][m]
             self.graphs[l][m] = (out_h, dict(aux["originals"]) if aux is not None else {})
         if l in self.held and m == self.n - 1:
@@ -1402,13 +1465,28 @@ class _Window:
             out.extend(found.values())
         return out
 
-    def _aux_leaves(self, l, m, collectors, before, out, extras, x, grads, shim):
+    def _aux_leaves(self, l, m, collectors, before, out, extras, x, grads, shim, keep_graph = False, layer = None,
+                    args = None):
         """Turn this call's auxiliary outputs into leaves (in place, so every holder sees the leaf) where standard
         accumulation differentiates them, and remember them for the recompute. Recorded outputs (router logits,
         attentions) are differentiable in standard training only when its forward runs under grad mode (`grads`):
         a reentrant checkpoint records them without gradients. Tensors the layer returns after the hidden states
         get gradients through any checkpoint. Returns {position: leaf} for the rebuilt output."""
         records, recorders, replace, made, originals = [], [], {}, {}, {}
+        # Tensors that existed before the call (weights, buffers, inputs): turning one into a leaf in place would
+        # change it outside the window (a frozen weight would start to require gradients).
+        existing = {id(x)}
+        if layer is not None:
+            existing.update(id(t) for t in (*layer.parameters(), *layer.buffers()))
+        pending = [args] if args is not None else []
+        while pending:
+            o = pending.pop()
+            if isinstance(o, torch.Tensor):
+                existing.add(id(o))
+            elif isinstance(o, (tuple, list)):
+                pending.extend(o)
+            elif isinstance(o, Mapping):
+                pending.extend(o.values())
 
         def leafify(t):
             if id(t) in made:
@@ -1416,9 +1494,11 @@ class _Window:
             if t is x or (t.requires_grad and t.is_leaf):
                 self._abort("a decoder layer recorded an auxiliary output that already needs gradients (it aliases "
                             "an input)")
-            # A grad-mode forward's output has a graph: a detached leaf replaces it where it was recorded.
-            made[id(t)] = t.requires_grad_(True) if t.is_leaf else t.detach().requires_grad_(True)
-            if made[id(t)] is not t:
+            # A grad-mode forward's output has a graph, and a tensor from before the call must stay as it is: a
+            # detached leaf replaces it where it was recorded. Fresh no-grad outputs become the leaf in place.
+            fresh = t.is_leaf and id(t) not in existing
+            made[id(t)] = t.requires_grad_(True) if fresh else t.detach().requires_grad_(True)
+            if keep_graph and made[id(t)] is not t and t.grad_fn is not None:
                 originals[id(made[id(t)])] = t
             return made[id(t)]
 
@@ -1427,7 +1507,9 @@ class _Window:
             for key, now in _record_counts(sink).items():
                 start = counts.get(key, 0)
                 for j, t in enumerate(tuple(sink[key])[start:now]):
-                    if grads and isinstance(t, torch.Tensor) and t.is_floating_point():
+                    # Under grad mode a recorded tensor without gradients (computed from frozen inputs) has none in
+                    # standard training either: it stays as recorded.
+                    if grads and isinstance(t, torch.Tensor) and t.is_floating_point() and t.requires_grad:
                         leaf = leafify(t)
                         if leaf is not t:
                             if isinstance(sink[key], list):
@@ -1441,12 +1523,18 @@ class _Window:
                             "shim, whose backward differentiates only the hidden states")
             for i in extras:
                 t = out[i]
-                if t.is_floating_point():
-                    replace[i] = made[id(t)] if id(t) in made else (
-                        t.requires_grad_(True) if t.is_leaf and not t.requires_grad and t is not x
-                        else t.detach().requires_grad_(True))
-                    if replace[i] is not t and t.grad_fn is not None:
-                        originals[id(replace[i])] = t
+                if not isinstance(t, torch.Tensor) or not t.is_floating_point():
+                    continue
+                if grads and not t.requires_grad:
+                    continue   # frozen under grad mode: no gradient in standard training either
+                if id(t) in made:
+                    replace[i] = made[id(t)]
+                    continue
+                fresh = t.is_leaf and not t.requires_grad and id(t) not in existing
+                replace[i] = t.requires_grad_(True) if fresh else t.detach().requires_grad_(True)
+                made[id(t)] = replace[i]
+                if keep_graph and replace[i] is not t and t.grad_fn is not None:
+                    originals[id(replace[i])] = t
         if records or replace:
             self.aux[l][m] = {"records": records, "recorders": recorders,
                               "extras": list(replace.items()), "originals": originals}
@@ -1478,10 +1566,12 @@ class _Window:
                     if key not in sinks[ci]:
                         continue
                     if index == "hook":
-                        sink = sinks[ci][key]
-                        handle = mod.register_forward_hook(
-                            lambda module, args, output, sink = sink: sink.append(
-                                output[0] if isinstance(output, tuple) else output))
+                        sink, owner = sinks[ci][key], threading.get_ident()
+
+                        def record(module, args, output, sink = sink, owner = owner):
+                            if threading.get_ident() == owner:
+                                sink.append(output[0] if isinstance(output, tuple) else output)
+                        handle = mod.register_forward_hook(record)
                         installed.append((None, handle))
                         continue
                     # The decoder backward runs alone: the recompute's own capture wrapper on the instance.
@@ -1544,8 +1634,15 @@ class _Window:
                     self.abort_reason = f"micro-batch {m} raised {type(e).__name__}: {e}"
         finally:
             _TLS.window = None
-            if self.rng_cursor is not None and self.turn == m:
-                self.rng_end[m] = rng_snapshot(self.rng_devices)
+            try:
+                if self.rng_cursor is not None and self.turn == m:
+                    self.rng_end[m] = rng_snapshot(self.rng_devices)
+            except BaseException as e:
+                with self.cv:
+                    if self.error is None:
+                        self.error = e
+                    if self.abort_reason is None:
+                        self.abort_reason = f"micro-batch {m} could not save its generator state ({type(e).__name__})"
             with self.cv:
                 self.alive[m] = False
                 nxt = self._next_alive(m)
@@ -1579,7 +1676,7 @@ class _Window:
                         g[m] = extra if g[m] is None else g[m] + extra
                     del extra
                     # Auxiliary outputs the loss part reached (router logits in a load-balancing loss).
-                    wanted = _aux_wanted(aux, self.check_values[l])
+                    wanted = _aux_wanted(aux, self.check_values[l], hidden = leaf)
                     if saved is None or (g[m] is None and not any(a.grad is not None for *_, a in wanted)):
                         del leaf, aux, wanted
                         continue
@@ -1671,7 +1768,7 @@ def _capture_wrapper(fn, sink, index):
     return forward
 
 
-def _aux_wanted(aux, check):
+def _aux_wanted(aux, check, hidden = None):
     """[(where, leaf)] of a call's auxiliary leaves to recompute: those the loss part reached (all of them where the
     recompute's values are checked), each leaf once (a recorded router output the layer also returns is one leaf,
     whose .grad already holds both uses)."""
@@ -1681,7 +1778,7 @@ def _aux_wanted(aux, check):
     out += [(("out", i), a) for i, a in aux["extras"]]
     seen, unique = set(), []
     for w, a in out:
-        if id(a) not in seen and (check or a.grad is not None):
+        if a is not hidden and id(a) not in seen and (check or a.grad is not None):
             seen.add(id(a))
             unique.append((w, a))
     return unique
@@ -1869,6 +1966,56 @@ def _tied_trainable_io(model):
 # Most decoder buffer bytes a window copies for a rollback (rotary tables and expert biases are KBs).
 _BUFFER_SNAPSHOT_MAX = 256 * 2**20
 
+
+class _BufferGuard:
+    """The decoder layers' buffers as a window found them: which tensor each module registers under each name, and
+    each unique buffer's version and value. A forward or backward that writes one (in place, or by rebinding the
+    name to a new tensor: an expert bias or token counter updated from the routed load) makes the window roll back,
+    and every rollback puts bindings and values back. Inference tensors have no version counter and cannot be written
+    in place outside inference mode: only their binding is watched."""
+    def __init__(self, layers):
+        self.bindings, seen, self.values = [], set(), []
+        for layer in layers:
+            for module in layer.modules():
+                if id(module) in seen:
+                    continue
+                seen.add(id(module))
+                self.bindings.append((module, dict(module._buffers),
+                                      set(getattr(module, "_non_persistent_buffers_set", ()))))
+        unique = {}
+        for _, slots, _ in self.bindings:
+            for b in slots.values():
+                if b is not None:
+                    unique.setdefault(id(b), b)
+        self.unique = list(unique.values())
+
+    def too_large(self):
+        return sum(b.numel() * b.element_size() for b in self.unique) > _BUFFER_SNAPSHOT_MAX
+
+    def snapshot(self):
+        self.values = [(b, b._version, b.detach().clone()) for b in self.unique if not b.is_inference()]
+
+    def changed(self):
+        for module, slots, persistent in self.bindings:
+            now = module._buffers
+            if now.keys() != slots.keys() or any(now[k] is not v for k, v in slots.items()) or \
+                    set(getattr(module, "_non_persistent_buffers_set", ())) != persistent:
+                return True
+        return any(b._version != version for b, version, _ in self.values)
+
+    def restore(self):
+        for module, slots, persistent in self.bindings:
+            if module._buffers.keys() != slots.keys() or any(module._buffers[k] is not v for k, v in slots.items()):
+                module._buffers.clear()
+                module._buffers.update(slots)
+            if hasattr(module, "_non_persistent_buffers_set"):
+                module._non_persistent_buffers_set.clear()
+                module._non_persistent_buffers_set.update(persistent)
+        with torch.no_grad():
+            for b, version, copy in self.values:
+                if b._version != version:
+                    b.copy_(copy)
+
 def _run_layer_major(layers, micro_fns, swapper, model, agreement, rng_plan = None, rng_trace = None):
     n = len(micro_fns)
     if n < 1 or not len(layers):
@@ -1916,18 +2063,15 @@ def _run_layer_major(layers, micro_fns, swapper, model, agreement, rng_plan = No
         outside = [(p, None if p.grad is None else p.grad.clone()) for p in params]
     except torch.OutOfMemoryError:
         return None, "out of memory while saving the gradients a window would have to restore"
+    if _compiles_unguarded():
+        return None, "this torch has no torch.compiler.set_stance (2.6+) to keep a window from compiling"
     # Decoder buffers: a forward that writes one (an expert bias or counter updated from the routed load) refuses
-    # the window, and the standard retry must start from the values it found.
-    decoder_buffers, seen_buf = [], set()
-    for layer in layers:
-        for b in layer.buffers():
-            if id(b) not in seen_buf:
-                seen_buf.add(id(b))
-                decoder_buffers.append(b)
-    if sum(b.numel() * b.element_size() for b in decoder_buffers) > _BUFFER_SNAPSHOT_MAX:
+    # the window, and the standard retry must start from the values (and bindings) it found.
+    buffers = _BufferGuard(layers)
+    if buffers.too_large():
         return None, f"over {_BUFFER_SNAPSHOT_MAX >> 20} MiB of decoder buffers to keep for a rollback"
     try:
-        buffer_copies = [(b, b._version, b.detach().clone()) for b in decoder_buffers]
+        buffers.snapshot()
     except torch.OutOfMemoryError:
         return None, "out of memory while saving the decoder buffers a window would have to restore"
     rng = _all_rng_state()
@@ -1936,10 +2080,7 @@ def _run_layer_major(layers, micro_fns, swapper, model, agreement, rng_plan = No
     def restore():
         for p, g in outside:
             p.grad = g
-        with torch.no_grad():
-            for b, version, copy in buffer_copies:
-                if b._version != version:
-                    b.copy_(copy)
+        buffers.restore()
         _set_all_rng_state(rng)   # draws made by the abandoned window (NEFTune noise, dropout) are not consumed
 
     def roll_back(reason):
@@ -1952,7 +2093,7 @@ def _run_layer_major(layers, micro_fns, swapper, model, agreement, rng_plan = No
     try:
         with scope() if scope is not None else nullcontext():
             results, why = _execute_window(layers, micro_fns, swapper, model, n, watched, roll_back, agreement,
-                                           rng_plan, rng_trace)
+                                           rng_plan, rng_trace, buffer_guard = buffers)
         if results is not None:
             if scope is not None:
                 try:
@@ -1973,7 +2114,7 @@ def _run_layer_major(layers, micro_fns, swapper, model, agreement, rng_plan = No
 
 
 def _execute_window(layers, micro_fns, swapper, model, n, watched, roll_back, agreement, rng_plan = None,
-                    rng_trace = None):
+                    rng_trace = None, buffer_guard = None):
     classes = _recorder_targets(model, layers) if _forward_swapping_capture() else set()
     # transformers 4.x assigns capture wrappers to `module.forward` and puts the original back only when the model
     # call returns: a micro-batch the window unwinds would leave them installed for good.
@@ -1982,9 +2123,16 @@ def _execute_window(layers, micro_fns, swapper, model, n, watched, roll_back, ag
     try:
         swapped = [m for o in owners for m in o.modules() if type(m) in classes]
         forwards = list({id(m): m for m in swapped}.values())
-        with _collector_mirror_scope():
-            return _execute_window_body(layers, micro_fns, swapper, model, n, watched, roll_back, agreement, forwards,
-                                        rng_plan, rng_trace)
+        holder = []
+        try:
+            with _collector_mirror_scope():
+                return _execute_window_body(layers, micro_fns, swapper, model, n, watched, roll_back, agreement,
+                                            forwards, rng_plan, rng_trace, buffer_guard = buffer_guard,
+                                            holder = holder)
+        except BaseException:
+            if holder:
+                holder[0].mappings.restore()   # writes the window published into the callers' mappings
+            raise
     finally:
         for m, before in forwards_before.values():
             now = m.__dict__.get("forward", _MISSING)
@@ -1999,7 +2147,7 @@ _MISSING = object()
 
 
 def _execute_window_body(layers, micro_fns, swapper, model, n, watched, roll_back, agreement, forwards,
-                         rng_plan = None, rng_trace = None):
+                         rng_plan = None, rng_trace = None, buffer_guard = None, holder = None):
     device, streams = None, ()
     if torch.cuda.is_available() and torch.cuda.is_initialized():
         device = torch.device("cuda", torch.cuda.current_device())
@@ -2008,6 +2156,14 @@ def _execute_window_body(layers, micro_fns, swapper, model, n, watched, roll_bac
             devices.update(t.device for t in (*owner.parameters(), *owner.buffers()) if t.is_cuda)
         streams = tuple(torch.cuda.current_stream(d) for d in sorted(devices, key = lambda d: d.index or 0))
     w = _Window(layers, n, swapper, device, streams)
+    if holder is not None:
+        holder.append(w)
+    outer_roll_back = roll_back
+
+    def roll_back(reason):
+        w.mappings.restore()   # a rolled-back window's writes into the callers' mappings are undone too
+        return outer_roll_back(reason)
+
     w.agreement = agreement
     w.rng_devices = _rng_devices()
     start = rng_snapshot(w.rng_devices)
@@ -2021,7 +2177,9 @@ def _execute_window_body(layers, micro_fns, swapper, model, n, watched, roll_bac
     w.signatures = [w._call_signature(l) for l in range(w.L)]
     # Decoder buffers (an expert bias or token counter updated in the forward): standard accumulation writes them
     # micro-batch after micro-batch (its recompute again), the window layer by layer.
-    buffers = [(b, b._version) for layer in layers for b in layer.buffers()]
+    buffers = buffer_guard if buffer_guard is not None else _BufferGuard(layers)
+    if buffer_guard is None:
+        buffers.snapshot()
     w.caller_grad, w.caller_autocast = torch.is_grad_enabled(), _autocast_state()
     epoch = compile_epoch()
     try:
@@ -2063,7 +2221,7 @@ def _execute_window_body(layers, micro_fns, swapper, model, n, watched, roll_bac
             if w.abort_reason is None and any(w.input_used):
                 w.abort_reason = ("a loss part backpropagated into the first decoder layer's input directly "
                                   "(a loss on the embedding output)")
-            if w.abort_reason is None and any(b._version != v for b, v in buffers):
+            if w.abort_reason is None and buffers.changed():
                 w.abort_reason = ("a decoder layer wrote one of its buffers in the forward (an expert bias or token "
                                   "counter update), which standard accumulation does between micro-batches")
             if w.abort_reason is None and any(
@@ -2073,6 +2231,9 @@ def _execute_window_body(layers, micro_fns, swapper, model, n, watched, roll_bac
             if w.abort_reason is None and any(p.grad is not g or (g is not None and g._version != v)
                                               for p, g, v in watched):
                 w.abort_reason = "a loss part wrote a decoder layer weight's gradient (a regulariser on it)"
+            if w.abort_reason is None and w.mappings.used_published():
+                w.abort_reason = ("a loss or another decoder layer used a tensor a decoder layer wrote into a mapping "
+                                  "passed to every layer")
             if w.abort_reason is None and compile_epoch() != epoch:
                 w.abort_reason = f"{COMPILED_IN_WINDOW} (forward: {_epoch_change(epoch, compile_epoch())})"
     finally:
@@ -2125,6 +2286,13 @@ def _execute_window_body(layers, micro_fns, swapper, model, n, watched, roll_bac
         # The decoder recompute compiled a graph standard accumulation would have compiled at another point.
         w.saved = w.outs = w.h0 = w.graphs = None
         return roll_back(f"{COMPILED_IN_WINDOW} (decoder backward: {_epoch_change(epoch, compile_epoch())})")
+    if buffers.changed():
+        # A recompute wrote a buffer: standard accumulation does that between micro-batches.
+        w.saved = w.outs = w.h0 = w.graphs = None
+        return roll_back("a decoder layer wrote one of its buffers in the decoder backward (recompute)")
+    if w.mappings.used_published():
+        w.saved = w.outs = w.h0 = w.graphs = None
+        return roll_back("a decoder layer's backward used a tensor another decoder layer wrote into a shared mapping")
     if not agreement.vote(True):
         w.saved = w.outs = w.h0 = w.graphs = None
         return roll_back(_DISAGREE)

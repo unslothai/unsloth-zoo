@@ -571,6 +571,10 @@ jobs:
               tests/test_cpu_loader_prequantized_checkpoint.py \
               tests/test_cpu_full_finetuning_precision.py \
               tests/test_fp8_partial_block_dequant.py \
+              tests/test_block_swap_layer_major.py \
+              tests/test_block_swap_layer_major_moe.py \
+              tests/test_block_swap_layer_major_structure.py \
+              tests/test_block_swap_layer_major_review.py \
               -v
           }
           other_gates() {
