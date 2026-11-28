@@ -15,8 +15,8 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 """bf16 CPU training on Arm: attention calls whose query needs a gradient, and full-sequence no-grad calls (reference
 forwards), run through the fp32 SDPA kernel (exact upcast in, output rounded to bf16, gradients back in bf16),
-matching an fp32 SDPA on the same bf16 values; cached decode steps take it too unless UNSLOTH_CPU_SDPA_FP32_DECODE=0;
-fp32 queries, other CPUs and UNSLOTH_CPU_SDPA_FP32=0 keep transformers' own function."""
+matching an fp32 SDPA on the same bf16 values; cached decode steps take it too on Linux aarch64 (not macOS, or with
+UNSLOTH_CPU_SDPA_FP32_DECODE=0); fp32 queries, other CPUs and UNSLOTH_CPU_SDPA_FP32=0 keep transformers' own function."""
 import os
 import platform
 
@@ -39,6 +39,7 @@ def mapping(monkeypatch):
     monkeypatch.setattr(sdpa_attention, "sdpa_attention_forward", original)
     monkeypatch.setattr(ops, "SDPA_FP32_ENGAGED", [0])
     monkeypatch.setattr(platform, "machine", lambda: "aarch64")
+    monkeypatch.setattr(platform, "system", lambda: "Linux")
     monkeypatch.delenv("UNSLOTH_CPU_SDPA_FP32", raising = False)
     monkeypatch.delenv("UNSLOTH_CPU_SDPA_FP32_DECODE", raising = False)
     return ALL_ATTENTION_FUNCTIONS, original
@@ -87,6 +88,22 @@ def test_gate(monkeypatch):
     monkeypatch.setattr(platform, "machine", lambda: "aarch64")
     monkeypatch.setenv("UNSLOTH_CPU_SDPA_FP32", "0")
     assert ops._bf16_sdpa_in_fp32_pays() is False
+
+
+def test_decode_gate(monkeypatch):
+    from unsloth_zoo.cpu import ops
+    monkeypatch.delenv("UNSLOTH_CPU_SDPA_FP32_DECODE", raising = False)
+    for system, machine, expected in (("Linux", "aarch64", True), ("Darwin", "arm64", False),
+                                      ("Windows", "ARM64", False), ("Linux", "x86_64", False)):
+        monkeypatch.setattr(platform, "system", lambda s = system: s)
+        monkeypatch.setattr(platform, "machine", lambda m = machine: m)
+        assert ops._fp32_decode_pays() is expected, (system, machine)
+    monkeypatch.setenv("UNSLOTH_CPU_SDPA_FP32_DECODE", "1")
+    assert ops._fp32_decode_pays() is True
+    monkeypatch.setattr(platform, "system", lambda: "Linux")
+    monkeypatch.setattr(platform, "machine", lambda: "aarch64")
+    monkeypatch.setenv("UNSLOTH_CPU_SDPA_FP32_DECODE", "0")
+    assert ops._fp32_decode_pays() is False
 
 
 def test_install_is_idempotent_and_registered(mapping):
@@ -271,6 +288,11 @@ def test_cached_decode_takes_fp32_unless_switched_off_fp32_calls_keep_the_stock_
     monkeypatch.setenv("UNSLOTH_CPU_SDPA_FP32_DECODE", "0")
     decode_calls()
     assert seen == [torch.bfloat16] * 3 and ops.SDPA_FP32_ENGAGED[0] == 3
+    monkeypatch.delenv("UNSLOTH_CPU_SDPA_FP32_DECODE")
+    monkeypatch.setattr(platform, "system", lambda: "Darwin")  # macOS arm64: training calls only
+    decode_calls()
+    assert seen == [torch.bfloat16] * 6 and ops.SDPA_FP32_ENGAGED[0] == 3
+    seen[:] = seen[:3]
     with torch.no_grad():  # cross-attention (non-causal), target shorter than source: a reference forward's call
         table["sdpa"](_Cross(), q[:, :, -7:], k, v, None)
         table["sdpa"](_Attn(), q[:, :, -7:], k, v, None, is_causal = False)
