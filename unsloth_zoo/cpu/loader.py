@@ -33,7 +33,7 @@ from unsloth_zoo.utils import is_activation_checkpointing as _is_activation_chec
 from unsloth_zoo.utils import _is_out_of_memory
 
 from unsloth_zoo.private_staging import keep_mode, precreate_private_temp
-from .runtime import available_ram, cpu_bf16_supported, cpu_bnb_4bit_supported
+from .runtime import available_ram, cpu_bf16_supported, cpu_bnb_4bit_supported, patch_bnb_cpu_dequant_4bit
 from .fp16_decode import fp16_decode, fp16_decode_wanted, release_fp16_decode
 from .ops import (
     Bf16StoredLinear, _plain_lm_head, patch_causal_conv1d_fallback, patch_chunked_causal_lm_loss, set_bf16_stored_dtype,
@@ -278,11 +278,12 @@ def _fp32_frozen_storage_pays():
     8573C), and float32 storage made GRPO 9-21% faster on Windows. On a Linux AVX-512 Xeon, decoding through float32
     weights was also faster than the per-call upcast (59 vs 101 ms per Qwen3-0.6B token pass). On AVX2-only Linux x86
     (EPYC 7763) decoding through float32 reads twice the bytes and GRPO was 1-6% slower, so bf16 storage stays there.
-    Apple Silicon: float32 storage made Qwen3-0.6B LoRA steps faster on an M5 Max (6 threads, A/A spread 0.3-1.1%):
-    SFT 0.300 -> 0.288 s (-4.2%), DPO 0.722 -> 0.660 s (-8.7%), GRPO 2 x 16 1.527 -> 1.411 s (-7.6%; the rollouts no
-    longer make their fp32 copy and store bf16 back)."""
-    import platform
-    machine = platform.machine().lower()
+    An emulated x64 Python on Windows on ARM counts as x86 Windows: the upcast was 15.7% of its GRPO step and float32
+    storage 11% faster. Apple Silicon: float32 storage made Qwen3-0.6B LoRA steps faster on an M5 Max (6 threads, A/A
+    spread 0.3-1.1%): SFT 0.300 -> 0.288 s (-4.2%), DPO 0.722 -> 0.660 s (-8.7%), GRPO 2 x 16 1.527 -> 1.411 s (-7.6%;
+    the rollouts no longer make their fp32 copy and store bf16 back)."""
+    from .runtime import cpu_machine
+    machine = cpu_machine()
     if sys.platform == "darwin" and machine in ("arm64", "aarch64"):
         return True
     if machine not in ("amd64", "x86_64"):
@@ -1028,6 +1029,9 @@ class FastCPUModel:
                 _print(f"{model_name} is already quantized with {quant_method}; loading it with that "
                        f"quantization config instead of bitsandbytes 4-bit.")
                 use_4bit = False
+        if user_quantization and not use_4bit:
+            # A caller's BitsAndBytesConfig skips the probe below; still fix the CPU dequant it will use.
+            patch_bnb_cpu_dequant_4bit()
         if use_4bit and not cpu_bnb_4bit_supported():
             _print("bitsandbytes 4-bit does not work on this CPU, loading 16-bit weights instead.")
             use_4bit = False

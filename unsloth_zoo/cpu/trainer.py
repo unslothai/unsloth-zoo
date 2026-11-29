@@ -412,6 +412,25 @@ def _patch_cpu_autocast_cache(trainer_cls):
     trainer_cls.autocast_smart_context_manager = autocast_smart_context_manager
 
 
+def _patch_cpu_heap_reuse(trainer_cls):
+    """glibc heap reuse (runtime.cpu_heap_reuse) while Trainer.train runs, so a step reuses the previous step's
+    freed buffers instead of faulting in fresh pages. Scoped, not process-wide: after train() glibc's defaults
+    return and the freed heap goes back to the OS, so evaluation, export or the next job in the process does not
+    keep the training peak resident. TRL trainers inherit Trainer.train; a nested train() keeps the outer scope."""
+    original = getattr(trainer_cls, "train", None)
+    if original is None or getattr(original, "_unsloth_cpu", False):
+        return
+
+    @functools.wraps(original)
+    def train(self, *args, **kwargs):
+        from .runtime import cpu_heap_reuse
+        with cpu_heap_reuse():
+            return original(self, *args, **kwargs)
+
+    train._unsloth_cpu = True
+    trainer_cls.train = train
+
+
 def _patch_cpu_num_items(trainer_cls):
     """Count num_items_in_batch with zoo's counter (the one the GPU route installs), not transformers' own.
 
@@ -426,14 +445,16 @@ def _patch_cpu_num_items(trainer_cls):
     if original is None or getattr(original, "_unsloth_cpu", False) \
             or getattr(original, "__name__", "") == "_unsloth_get_batch_samples":
         return False
-    from ..loss_utils import (
-        NON_CAUSAL_HEADS, _loss_shifts_labels, _unsloth_get_batch_samples, _unwrap_training_wrappers,
-        counts_unshifted_labels, num_items_labels_convention,
-    )
 
+    # loss_utils imports fused_losses: imported at the first batch, not while `import unsloth` patches the Trainer.
     def causal_head(trainer, model):
         """A positive causal-loss signal (the head shifts labels, or Unsloth recorded its count convention);
         masked LM, classification, QA and encoder-decoder heads have none and keep transformers' count."""
+        from unsloth_zoo.loss_utils import (
+            NON_CAUSAL_HEADS, _loss_shifts_labels, _unwrap_training_wrappers, counts_unshifted_labels,
+            num_items_labels_convention,
+        )
+
         m = _unwrap_training_wrappers(model)
         if hasattr(m, "get_base_model"):
             m = m.get_base_model()
@@ -447,6 +468,8 @@ def _patch_cpu_num_items(trainer_cls):
     def get_batch_samples(self, *args, **kwargs):
         if not causal_head(self, getattr(self, "model", None)):
             return original(self, *args, **kwargs)
+        from unsloth_zoo.loss_utils import _unsloth_get_batch_samples
+
         return _unsloth_get_batch_samples(self, *args, **kwargs)
 
     get_batch_samples._unsloth_cpu = True
@@ -979,6 +1002,7 @@ def install_cpu_training_defaults():
         _patch_cpu_fp16_accelerator(Trainer)
         _patch_cpu_preference_trainers(Trainer)
     _patch_cpu_autocast_cache(Trainer)
+    _patch_cpu_heap_reuse(Trainer)
     if os.environ.get("UNSLOTH_CPU_NUM_ITEMS", "1") != "0":
         _patch_cpu_num_items(Trainer)
     try:
