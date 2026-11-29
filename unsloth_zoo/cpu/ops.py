@@ -763,6 +763,81 @@ def patch_cpu_bf16_sdpa_fp32():
     return True
 
 
+# Full-sequence attention calls whose padded-batch mask ran as is_causal instead (tests and benchmarks read it).
+SDPA_CAUSAL_PAD_ENGAGED = [0]
+# torch's CPU flash attention splits keys in blocks of 512 and skips the blocks above the diagonal only with
+# is_causal; with an explicit mask it computes and masks every block. Shorter calls gain nothing (0.98-1.02x on a
+# Xeon 6975P, Cobalt 100 and Apple M1, bf16 and fp32), so they keep the mask.
+_CAUSAL_PAD_MIN_KEYS = 513
+_CAUSAL_PAD_LAST = [None, None]  # [weakref to the last mask checked, verdict]: one check per forward, not per layer
+
+
+def _causal_pad_wanted():
+    return os.environ.get("UNSLOTH_CPU_SDPA_CAUSAL_PAD", "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+def _is_causal_right_pad_mask(mask, q_len, k_len):
+    """True when `mask` is the boolean [batch, 1, q, k] mask transformers builds for a right-padded causal batch:
+    exactly key <= query AND key is not padding, with every row's padding after its last real token. is_causal
+    computes the same attention for every real query row (a real query never sees a later key, so never a right
+    pad), and padded query rows carry no loss, so no gradient reaches anything through them."""
+    if not (isinstance(mask, torch.Tensor) and mask.dtype == torch.bool and mask.dim() == 4 and mask.device.type == "cpu"
+            and q_len == k_len and k_len >= _CAUSAL_PAD_MIN_KEYS and mask.shape[1] == 1
+            and mask.shape[-2] == q_len and mask.shape[-1] == k_len) or isinstance(mask, torch.fx.Proxy):
+        return False
+    if torch.compiler.is_compiling():
+        return False
+    last, verdict = _CAUSAL_PAD_LAST
+    if last is not None and last() is mask and mask._version == verdict[1]:
+        return verdict[0]
+    valid = mask[:, 0, -1, :]  # the last query row sees every key that is not padding
+    lengths = valid.sum(-1)
+    ok = bool((lengths > 0).all()) and torch.equal(valid, torch.arange(k_len) < lengths[:, None])
+    if ok:
+        causal = torch.ones(q_len, k_len, dtype = torch.bool).tril_()
+        ok = torch.equal(mask[:, 0], causal[None] & valid[:, None, :])
+    import weakref
+    _CAUSAL_PAD_LAST[0], _CAUSAL_PAD_LAST[1] = weakref.ref(mask), (ok, mask._version)
+    return ok
+
+
+def patch_cpu_sdpa_causal_right_pad():
+    """Full-sequence CPU attention over a right-padded batch (SFT / DPO / reward / full fine-tuning rows of
+    different lengths, and their no-grad reference forwards) runs as is_causal instead of with the explicit
+    causal-and-padding mask: the same outputs for every real token (bitwise in fp32 / bf16 micros on x86, Arm and
+    Apple M1; key / value gradients to rounding, as the kernel sums the same terms in another order), and from 513
+    keys up torch's kernel skips the key blocks above the diagonal. Forward + backward at
+    2 x 1024 tokens (Qwen3-0.6B attention): 1.31-1.42x faster on a Xeon 6975P (bf16 / fp32), Cobalt 100 (fp32,
+    the Arm path) and an Apple M1. Left padding, packed rows and any other mask keep the mask.
+    UNSLOTH_CPU_SDPA_CAUSAL_PAD=0 turns it off."""
+    if not _causal_pad_wanted():
+        return False
+    try:
+        from transformers.integrations import sdpa_attention
+        from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+        original = ALL_ATTENTION_FUNCTIONS["sdpa"]
+    except Exception:
+        return False
+    if getattr(original, "_unsloth_cpu_causal_pad", False):
+        return True
+
+    @functools.wraps(original)
+    def sdpa_attention_forward(module, query, key, value, attention_mask, *args, **kwargs):
+        if (isinstance(query, torch.Tensor) and isinstance(key, torch.Tensor) and query.device.type == "cpu"
+                and not args and kwargs.get("is_causal", None) in (None, True) and getattr(module, "is_causal", True)
+                and kwargs.get("position_bias", None) is None and not kwargs.get("dropout", 0.0)
+                and _is_causal_right_pad_mask(attention_mask, query.shape[-2], key.shape[-2])):
+            SDPA_CAUSAL_PAD_ENGAGED[0] += 1
+            attention_mask = None  # transformers then passes is_causal = True (q_length > 1, module.is_causal)
+        return original(module, query, key, value, attention_mask, *args, **kwargs)
+
+    sdpa_attention_forward._unsloth_cpu_causal_pad = True
+    ALL_ATTENTION_FUNCTIONS["sdpa"] = sdpa_attention_forward
+    if getattr(sdpa_attention, "sdpa_attention_forward", None) is original:
+        sdpa_attention.sdpa_attention_forward = sdpa_attention_forward
+    return True
+
+
 # torch's CPU 2-norm of one float32 tensor sums every square into float32 partials: on a 151936 x 1024 embedding
 # gradient it is 2% off the float64 norm (6e-5 at 3072 x 1024) and runs at ~10 GB/s. One float32 norm per row (a
 # row is at most a few thousand elements) combined in float64 is accurate to 1e-9 and reads the gradient faster.
