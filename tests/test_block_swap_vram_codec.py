@@ -522,3 +522,62 @@ def test_remove_drops_the_vram_decoders_before_the_host_decode_retry(monkeypatch
     sd = layers.state_dict()
     for k, v in want.items():
         assert torch.equal(sd[k].to(v.device), v), k
+
+
+
+@_codec_gpu
+def test_vram_install_refuses_host_packing_without_host_room(monkeypatch):
+    """No VRAM to encode a layer on the card and no host RAM for the raw layer plus its encoding: the install
+    fails before any original is released, and every weight is intact."""
+    base = _stack()
+    want = _frozen(base)
+    real_encode = _codec.encode_region
+    host_encodes = []
+
+    def encode(raw, *args, **kwargs):
+        if raw.device.type == "cuda":
+            raise torch.cuda.OutOfMemoryError("simulated: no room for a raw layer")
+        if kwargs.get("fixed_width"):     # a pack, not the codec's own self-check
+            host_encodes.append(raw.numel())
+        return real_encode(raw, *args, **kwargs)
+
+    monkeypatch.setattr(_codec, "encode_region", encode)
+    real_free = _mod._host_free
+    packing = [False]
+    real_pack = _mod._Block.pack_vram
+
+    def pack_vram(b, *args, **kwargs):
+        packing[0] = True
+        try:
+            return real_pack(b, *args, **kwargs)
+        finally:
+            packing[0] = False
+
+    def host_free():
+        total, avail = real_free()
+        return (total, 1 << 20) if packing[0] else (total, avail)
+
+    monkeypatch.setattr(_mod._Block, "pack_vram", pack_vram)
+    monkeypatch.setattr(_mod, "_host_free", host_free)
+    layers = copy.deepcopy(base)
+    monkeypatch.setenv("UNSLOTH_OFFLOAD_VRAM_CODEC", "1")
+    with pytest.raises(torch.cuda.OutOfMemoryError, match = "no host RAM"):
+        BlockSwap(layers, 11, prefetch_depth = 2, placement = "tail")
+    assert host_encodes == []
+    sd = layers.state_dict()
+    for k, v in want.items():
+        assert sd[k].device.type == "cuda" and torch.equal(sd[k].to(v.device), v), k
+
+
+@_codec_gpu
+def test_vram_blocks_publish_no_host_reservation(monkeypatch):
+    """VRAM-tier blocks take no host RAM: packing them publishes nothing, so another rank never reads a host
+    block before them as already packed."""
+    base = _stack()
+    published = []
+    real = BlockSwap._publish_packed
+    monkeypatch.setattr(BlockSwap, "_publish_packed", lambda self, k: (published.append(k), real(self, k))[1])
+    layers, sw = _install(base, 11, monkeypatch)
+    assert sw.stats()["vram_codec"]["layers"] == 11
+    assert published == [], published
+    sw.remove()

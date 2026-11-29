@@ -932,6 +932,17 @@ class _Block:
                 c = blob = None
             if blob is None:
                 torch.cuda.empty_cache()
+                # The host packing holds the raw layer and its encoding at once, outside the host plan (VRAM-tier
+                # blocks take no host RAM in it): only with that much free, else the install fails while the
+                # originals are still in place.
+                try:
+                    room = _host_free()[1]
+                except Exception:
+                    room = 0
+                if room < 2 * need:
+                    raise torch.cuda.OutOfMemoryError(
+                        f"Unsloth: offload_layers {_VRAM_CODEC_ENV}: no VRAM to encode a layer and no host RAM to "
+                        f"encode it there ({room / 2**30:.2f} GiB free, {2 * need / 2**30:.2f} GiB needed).")
                 c, host = self._pack_vram_on(codec, d, need, torch.device("cpu"))
                 try:
                     blob = host.to(d)
@@ -1782,7 +1793,8 @@ class BlockSwap:
             b = self.blocks[k]
             b.pack_vram(self._vram_decoders)
             self._release(b)
-            self._publish_packed(k)
+            # Not published: the host walk counts VRAM-tier blocks as zero bytes and assumes every block through
+            # the published index is packed, which host blocks before it are not yet.
         # Block by block, releasing each original as soon as it is packed: never two host copies of the tail.
         if self._pack_registered():
             return
