@@ -14,11 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""PrefixGrouper engages only once a batch's completions are short enough to be worth it, often mid-run, and its
-first forward compiled the flex attention kernels there (a 10-30 s stall). The first batch whose prompts would save
-enough tokens but whose completions are too long now runs one no-grad PrefixGrouper forward, so the kernels compile
-with the first step's graphs. The real PrefixGrouper block of grpo_accumulated_loss runs on CPU with a stub layout
-builder and model."""
+"""Early PrefixGrouper compile in grpo_accumulated_loss, on CPU with CUDA-like ids and stub layout builder and model."""
 
 import contextlib
 import inspect
@@ -41,7 +37,6 @@ PAD_ID, G, P, R, KEEP = 0, 4, 6, 3, 3
 
 
 class _CudaLike(torch.Tensor):
-    # The early compile is for the CUDA flex kernels; a CPU tensor that reports CUDA reaches it.
     @property
     def is_cuda(self):
         return True
@@ -71,7 +66,7 @@ def _builder(calls):
               max_segment_cap = None):
         calls.append(apply_tokr_gate)
         if apply_tokr_gate:
-            return None   # completions too long to be worth it
+            return None
         T = P + int((input_ids[:, -logits_to_keep:] != pad_id).sum())
         return SimpleNamespace(
             flat_ids = torch.ones(1, T, dtype = torch.long), position_ids = torch.arange(T)[None],
@@ -128,7 +123,6 @@ def test_first_not_worth_it_batch_runs_one_no_grad_prefix_grouper_forward():
     assert ns["_pg_layout"] is None, "this batch still takes the packed path"
     assert model.pg_calls == [("SEG", False, (1, P + G * R))]
     assert calls == [True, False]
-    # Once per model: later batches do not pay it again.
     _run(model, calls)
     assert len(model.pg_calls) == 1
     assert calls == [True, False, True]
@@ -138,7 +132,7 @@ def test_no_early_forward_when_prefixes_save_too_little_or_it_is_off(monkeypatch
     model, calls = _Model(), []
     _run(model, calls, min_saved = 10 ** 9)
     assert model.pg_calls == []
-    # Not marked done: a later batch whose prompts save enough still compiles the kernels early.
+    # Not marked done when skipped, so a later batch still compiles early.
     _run(model, calls)
     assert len(model.pg_calls) == 1
     model, calls = _Model(), []
@@ -154,7 +148,7 @@ def test_early_forward_keeps_the_rng_stream():
     torch.manual_seed(0)
 
     def forward(input_ids = None, prefix_seg_info = None, **kwargs):
-        torch.rand(5)   # a dropout in the forward
+        torch.rand(5)
         return SimpleNamespace(logits = torch.zeros(1, input_ids.shape[-1], 2))
     model.forward = forward
     _run(model, calls, unwrapped_model = model)

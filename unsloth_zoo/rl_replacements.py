@@ -4847,10 +4847,9 @@ def grpo_accumulated_loss(
         if _rollout_logps_as_old:
             old_logps, sampling_per_token_logps = grpo_rollout_logps_as_old(sampling_per_token_logps, old_logps)
 
-        # The whole micro-batch, before the zero-advantage skip drops rows: PrefixGrouper's early compile below
-        # judges it, not the rows a mostly zero-advantage step keeps.
+        # Taken before the zero-advantage row skip: the early compile below judges the whole micro-batch.
         _pg_warm_src = None
-        if pixel_values is None:   # PrefixGrouper is text only (vision paths have no left-pad counts here)
+        if pixel_values is None:   # text only: vision paths have no left-pad counts here
             _pg_warm_src = (input_ids, left_pad_tokens_per_prompt, -(-total_rows // max(B, 1)) * input_ids.shape[1])
         # Skip zero-advantage rows (beta = 0, no entropy). Off for vision, rollout-logps pi_old, DeepSpeed /
         # FSDP (collective forwards), random forwards (masks shift) and MoE (None grads change AdamW).
@@ -5185,12 +5184,7 @@ def grpo_accumulated_loss(
                 os.environ["UNSLOTH_RETURN_HIDDEN_STATES"] = "1"
                 if UNSLOTH_ENABLE_LOGGING:
                     print(f"[Unsloth] GRPO PrefixGrouper (grad) disabled (fell back to packed): {_pg_err!r}", flush = True)
-        # PrefixGrouper first engages once completions get short enough to be worth it, often mid-run, and its
-        # first call compiles the flex attention kernels (block mask, no-grad forward, grad forward + backward):
-        # a 10-30 s stall at that step. The first time this batch's prompts would save enough tokens but its
-        # completions are too long, run one no-grad PG forward of it (output dropped, RNG kept) so those kernels
-        # compile now, with the other first-step graphs (once per model; a batch whose prompts save too little
-        # leaves the next one to try). UNSLOTH_GRPO_PREFIX_GROUPER_WARMUP=0 turns it off.
+        # Early compile of PG's flex kernels (no-grad forward, RNG kept) to avoid a 10-30 s mid-run stall.
         if (
             _pg_engage
             and _pg_layout is None
@@ -5221,14 +5215,12 @@ def grpo_accumulated_loss(
                             prefix_seg_info = _pg_warm.prefix_seg_info,
                             use_cache = False,
                         )
-                    # Only once it ran: a batch whose prompts save too little leaves the next batch to try.
                     unwrapped_model._unsloth_prefix_grouper_warmed = True
                     if UNSLOTH_ENABLE_LOGGING:
                         print(f"[Unsloth] GRPO PrefixGrouper (grad) first-use kernels compiled early (T={_pg_warm_T})", flush = True)
             except Exception as _pg_err:
-                # Not retried every step.
                 unwrapped_model._unsloth_prefix_grouper_warmed = True
-                # A compile failure already turned PG off in its kernel module; anything else leaves PG as it was.
+                # A compile failure already turned PG off in its kernel module.
                 if isinstance(_pg_err, torch.cuda.OutOfMemoryError):
                     torch.cuda.empty_cache()
                 if UNSLOTH_ENABLE_LOGGING:
