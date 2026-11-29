@@ -38,6 +38,9 @@ _CACHE_PATH = pathlib.Path(__file__).resolve().parents[1] / "unsloth_zoo/_vendor
 def m(monkeypatch):
     monkeypatch.delenv("UNSLOTH_FLA_AUTOTUNE_PRUNE", raising = False)
     monkeypatch.delenv("UNSLOTH_FLA_FULL_AUTOTUNE", raising = False)
+    # The rules are CUDA ones and the module skips them on a ROCm build: run them as a CUDA build, so a ROCm
+    # wheel (torch.version.hip set even on CPU) tests the same thing. test_rocm_keeps_every_config covers ROCm.
+    monkeypatch.setattr(torch.version, "hip", None, raising = False)
     spec = importlib.util.spec_from_file_location("fla_cache_prune_under_test", _CACHE_PATH)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -97,6 +100,14 @@ def test_intra_token_parallel_more_warps_than_heads(m):
     configs = _grid({"BH": [1, 2, 4, 8]}, [1, 2, 4, 8], [3])
     kept = m._drop_never_win(_at("chunk_kda_fwd_kernel_intra_token_parallel"), configs, {})
     assert all(c.num_warps <= c.kwargs["BH"] for c in kept) and len(kept) == 10
+
+
+def test_rocm_keeps_every_config(m, monkeypatch):
+    monkeypatch.setattr(torch.version, "hip", "7.2.0", raising = False)
+    configs = _grid({}, [2, 4, 8], [2, 3, 4])
+    assert m._drop_never_win(_at("chunk_bwd_kernel_dqkwg"), configs, {"BK": 128, "BV": 128}, capability = (8, 0)) == configs
+    configs = _grid({"BH": [1, 2, 4, 8]}, [1, 2, 4, 8], [3])
+    assert m._drop_never_win(_at("chunk_kda_fwd_kernel_intra_token_parallel"), configs, {}) == configs
 
 
 def test_other_kernels_untouched(m):
