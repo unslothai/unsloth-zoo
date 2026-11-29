@@ -659,8 +659,9 @@ def _train_steps(layers, sw, steps, x):
     return outs, stats
 
 
-@pytest.mark.parametrize("env,stall,want", [(None, "0", True), (None, "2", False), ("0", "0", False)])
-def test_auto_encodes_the_host_layers_once_copies_bound_the_step(monkeypatch, env, stall, want):
+@pytest.mark.parametrize("env,stall,want,inference", [(None, "0", True, False), (None, "0", True, True),
+                                                      (None, "2", False, False), ("0", "0", False, False)])
+def test_auto_encodes_the_host_layers_once_copies_bound_the_step(monkeypatch, env, stall, want, inference):
     """Unset (auto): raw at install; after the measured copy stall share passes the threshold (here forced by
     UNSLOTH_BLOCK_SWAP_COMPRESS_AUTO_STALL) the host RAM layers are encoded in place and fetches decode. Every
     step, before and after the switch, is bitwise the no-swap step; 0 never switches."""
@@ -674,7 +675,9 @@ def test_auto_encodes_the_host_layers_once_copies_bound_the_step(monkeypatch, en
     else:
         monkeypatch.setenv("UNSLOTH_BLOCK_SWAP_COMPRESS", env)
     monkeypatch.setenv("UNSLOTH_BLOCK_SWAP_COMPRESS_AUTO_STALL", stall)
-    sw = _bs.BlockSwap(layers, [1, 3, 5], prefetch_depth = 1, device = "cuda")
+    # Installed under inference mode (a load inside an inference context): the arena holds inference tensors.
+    with torch.inference_mode(inference):
+        sw = _bs.BlockSwap(layers, [1, 3, 5], prefetch_depth = 1, device = "cuda")
     first = sw.stats(reset = False)["compression"]
     assert not first["enabled"] and first["layers"] == 0 and first["auto_pending"] is (env is None), first
     got, stats = _train_steps(layers, sw, 6, x.clone())
@@ -709,7 +712,8 @@ def test_auto_stays_raw_under_layer_major_accumulation(monkeypatch):
     sw.remove()
 
 
-def test_auto_goes_back_to_raw_when_layer_major_accumulation_starts(monkeypatch):
+@pytest.mark.parametrize("inference", [False, True])
+def test_auto_goes_back_to_raw_when_layer_major_accumulation_starts(monkeypatch, inference):
     """Encoded by auto, then layer-major accumulation starts (its own probe runs plain steps first): the host
     layers are decoded back to raw in place and fetched raw; every step stays bitwise the no-swap step."""
     _require_compression()
@@ -720,7 +724,8 @@ def test_auto_goes_back_to_raw_when_layer_major_accumulation_starts(monkeypatch)
     ref, _ = _train_steps(layers, None, 8, x.clone())
     monkeypatch.delenv("UNSLOTH_BLOCK_SWAP_COMPRESS", raising = False)
     monkeypatch.setenv("UNSLOTH_BLOCK_SWAP_COMPRESS_AUTO_STALL", "0")
-    sw = _bs.BlockSwap(layers, [1, 3, 5], prefetch_depth = 1, device = "cuda")
+    with torch.inference_mode(inference):
+        sw = _bs.BlockSwap(layers, [1, 3, 5], prefetch_depth = 1, device = "cuda")
     got, stats = _train_steps(layers, sw, 6, x.clone())
     assert stats[-1]["enabled"] and stats[-1]["layers"] == 3, stats[-1]
     sw.hold(1)
@@ -736,3 +741,21 @@ def test_auto_goes_back_to_raw_when_layer_major_accumulation_starts(monkeypatch)
     sw.remove()
     for b, w in zip(layers, want):
         assert torch.equal(b.w.weight, w)
+
+
+
+def test_auto_stays_raw_without_room_for_the_decoders_beside_the_step_peak(monkeypatch):
+    """The decoder buffers it would keep must fit beside the next step's peak (measured between steps, after
+    the activations are gone): with no such room auto leaves the host layers raw."""
+    _require_compression()
+    layers = _layers()
+    monkeypatch.delenv("UNSLOTH_BLOCK_SWAP_COMPRESS", raising = False)
+    monkeypatch.setenv("UNSLOTH_BLOCK_SWAP_COMPRESS_AUTO_STALL", "0")
+    sw = _bs.BlockSwap(layers, [1, 3, 5], prefetch_depth = 1, device = "cuda")
+    monkeypatch.setattr(_bs, "_free_device_bytes", lambda d: 0)
+    torch.manual_seed(0)
+    x = torch.randn(4, 64, layers[0].w.in_features, device = "cuda", dtype = torch.bfloat16)
+    _, stats = _train_steps(layers, sw, 6, x)
+    assert not stats[-1]["enabled"] and stats[-1]["layers"] == 0 and not stats[-1]["auto_pending"], stats[-1]
+    assert stats[-1]["auto_stall_share"] is not None
+    sw.remove()

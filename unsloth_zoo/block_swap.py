@@ -2390,6 +2390,8 @@ class BlockSwap:
                 return 0
         except Exception:
             return 0
+        if not all(self._auto_codec_fits(codec, d, n) for d, n in largest.items()):
+            return 0
         decs = {}
         try:
             with _no_inference_mode():
@@ -2404,21 +2406,23 @@ class BlockSwap:
         # No copy may still read a host region that is about to be rewritten.
         self._sync_copies()
         done = 0
-        with _no_inference_mode(), torch.no_grad():
+        with torch.no_grad():
             for b in host:
                 d = next(iter(b.sizes))
                 region = b.host_buf[d]
-                scratch = region.clone()
-                try:
-                    enc = codec.encode_region(scratch, device = torch.device(d), out = region)
-                except torch.cuda.OutOfMemoryError:
-                    enc = None
-                if enc is None:
-                    region.copy_(scratch)
-                    continue
-                parts, c = enc
-                stored = region[:c.nbytes]
-                codec.write_parts(stored, parts)
+                # An arena packed under inference mode holds inference tensors: write it in that mode.
+                with torch.inference_mode(region.is_inference()):
+                    scratch = region.clone()
+                    try:
+                        enc = codec.encode_region(scratch, device = torch.device(d), out = region)
+                    except torch.cuda.OutOfMemoryError:
+                        enc = None
+                    if enc is None:
+                        region.copy_(scratch)
+                        continue
+                    parts, c = enc
+                    stored = region[:c.nbytes]
+                    codec.write_parts(stored, parts)
                 b.codec[d] = c
                 b.host_buf = {d: stored}
                 b.host = [None] * len(b.params)
@@ -2433,6 +2437,24 @@ class BlockSwap:
         self._auto_switched = True
         self._build_decoders()
         return done
+
+    def _auto_codec_fits(self, codec, d, n):
+        """Room on card d for the decoder buffers kept from now on, beside the next step's peak: measured
+        between steps, when the activations are gone, so the step's peak, a workspace margin and the optimizer
+        reserve are kept free as _grow_pool keeps them."""
+        try:
+            dec_bytes = codec._RING * (min(codec.CHUNK, n // 2) * 3 // 2) + 2 * codec.max_aux_nbytes(n)
+            k = _cuda_index(d)
+            # The allocator's high-water mark (since install, or the load's when no window reset it) bounds the
+            # step's peak from above: never less room than the step needs.
+            peak = max((self._last_peak or {}).get(torch.device(d).index, 0), torch.cuda.max_memory_allocated(d))
+            transient = max(0, peak - torch.cuda.memory_allocated(d))
+            transient += max(_WORKSPACE_MIN_BYTES, int(torch.cuda.get_device_properties(d).total_memory * _WORKSPACE_FRACTION))
+            fresh = self._optimizer_bytes() if (self._reserve_owner is not None or self._reserve_layers) else {}
+            transient += max(fresh.get(k, 0), (self._optimizer_reserve or {}).get(k, 0))
+            return _free_device_bytes(d) - transient >= dec_bytes
+        except Exception:
+            return False
 
     def _unencode_host_blocks(self):
         """Layer-major gradient accumulation started after auto encoded the host layers: one fetch now serves
@@ -2460,10 +2482,13 @@ class BlockSwap:
                     stream.wait_stream(torch.cuda.current_stream(d))
                     dec.fetch(c, b.host_buf[d], tmp, stream, done)
                     done.synchronize()
-                    region[:c.raw_nbytes].copy_(tmp)
-                    del tmp
+                    raw = tmp
                 except torch.cuda.OutOfMemoryError:
-                    region[:c.raw_nbytes].copy_(codec.decode_region_cpu(c, b.host_buf[d]))
+                    raw = codec.decode_region_cpu(c, b.host_buf[d])
+                # The region keeps the inference mode it was packed in.
+                with torch.inference_mode(region.is_inference()):
+                    region[:c.raw_nbytes].copy_(raw)
+                del raw
                 b.codec[d] = None
                 b.host_buf = {d: region}
                 # From the block's signature: an evicted weight's .data is an empty placeholder.
