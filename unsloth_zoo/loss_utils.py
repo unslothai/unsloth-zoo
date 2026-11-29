@@ -183,6 +183,10 @@ def patch_loss_functions(_fast_cross_entropy_loss, torch_compile = True):
                 # just in case users pass an int for num_items_in_batch, which could be the case for custom trainer
                 if torch.is_tensor(num_items_in_batch):
                     num_items_in_batch = num_items_in_batch.to(loss.device)
+                    # An all-ignored window sums to 0 over 0 items: 0, not NaN (as the -100 path guards it).
+                    num_items_in_batch = torch.where(num_items_in_batch == 0, 1, num_items_in_batch)
+                elif num_items_in_batch == 0:
+                    num_items_in_batch = 1
                 loss = loss / num_items_in_batch
         return loss
     pass
