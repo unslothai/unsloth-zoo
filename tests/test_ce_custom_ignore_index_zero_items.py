@@ -14,8 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""A custom ignore_index window whose labels are all ignored gives loss 0 (not NaN), like the -100 path."""
-
 import os
 
 import pytest
