@@ -406,7 +406,6 @@ def test_load_vllm_wiring():
     depth = src.find("_resolve_speculative_depth(engine_args, AsyncEngineArgs if use_async else EngineArgs)", max(assign, 0))
     fit = src.find("_fit_max_num_seqs_to_speculation(", max(depth, 0))
     banner = src.find("_redact_speculative_config(user_speculative_config)", max(fit, 0))
-    # Training engines say up front that min_p (the GRPO notebooks' 0.1) cannot be combined with speculation.
     min_p_note = src.find("print('Unsloth: speculative decoding does not support min_p or logit_bias", max(banner, 0))
     assert src.rfind("if training:", banner, min_p_note) > banner
     arg_filter = src.find("good_keys = inspect.signature(AsyncEngineArgs", max(min_p_note, 0))

@@ -7179,8 +7179,7 @@ def load_vllm(
                 f"{_redact_speculative_config(user_speculative_config)}."
             )
             if training:
-                # The GRPO notebooks pass SamplingParams(min_p = 0.1): vLLM 0.34 refuses that request with
-                # speculation on, older V1 engines decode it without speculation.
+                # GRPO notebooks pass min_p = 0.1, which vLLM 0.34 refuses with speculation on.
                 print(
                     "Unsloth: speculative decoding does not support min_p or logit_bias, so set min_p = 0.0 in "
                     "GRPOConfig(vllm_sampling_params = SamplingParams(...)). The rollouts stay exact: draft tokens "
