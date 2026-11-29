@@ -947,13 +947,17 @@ def _is_cmake_only_llama_cpp(llama_cpp_folder):
 # With it and LLAMA_BUILD_UI (npm, default OFF) both OFF, scripts/ui-assets.cmake builds without an embedded UI.
 # Trees predating these options only warn about an unused -D variable, so passing them is harmless.
 LLAMA_CPP_NO_UI_CMAKE_FLAGS = ("-DLLAMA_USE_PREBUILT_UI=OFF", "-DLLAMA_BUILD_UI=OFF")
+# Trees from the first HF bucket download (ggml-org/llama.cpp#22937) until the UI rename (#23064) spell them WEBUI.
+LLAMA_CPP_NO_WEBUI_CMAKE_FLAGS = ("-DLLAMA_USE_PREBUILT_WEBUI=OFF", "-DLLAMA_BUILD_WEBUI=OFF")
 LLAMA_CPP_NO_UI_ENV = "UNSLOTH_LLAMA_CPP_NO_UI"
 # Errors raised by the UI asset step itself (CMake script error, Make / Ninja / MSBuild target failure), not the
 # "UI: download ... failed" status, which also prints on builds that fall back to no UI and fail elsewhere.
 _LLAMA_CPP_UI_FAILURE_RE = re.compile(
     r"CMake Error at [^\n]*ui-assets\.cmake"
     r"|llama-ui-assets[^\n]*(?:error|failed)"
-    r"|(?:FAILED|error)[^\n]*llama-ui-assets",
+    r"|(?:FAILED|error)[^\n]*llama-ui-assets"
+    r"|CMake Error at [^\n]*webui-download\.cmake"
+    r"|WebUI asset not found",
     re.IGNORECASE,
 )
 
@@ -962,13 +966,23 @@ def _llama_cpp_no_ui_requested():
     return os.environ.get(LLAMA_CPP_NO_UI_ENV, "").strip().lower() in ("1", "true", "yes", "on")
 
 
+def _llama_cpp_no_ui_flags(llama_cpp_folder):
+    """The flags that turn the UI off in this tree: the WEBUI spelling only where the top CMakeLists.txt still declares it."""
+    try:
+        with open(os.path.join(llama_cpp_folder, "CMakeLists.txt"), "r", encoding = "utf-8", errors = "ignore") as f:
+            if "option(LLAMA_USE_PREBUILT_WEBUI" in f.read():
+                return list(LLAMA_CPP_NO_WEBUI_CMAKE_FLAGS)
+    except OSError:
+        pass
+    return list(LLAMA_CPP_NO_UI_CMAKE_FLAGS)
+
+
 def _is_llama_cpp_ui_failure(output):
     return bool(_LLAMA_CPP_UI_FAILURE_RE.search(output or ""))
 
 
-def _llama_cpp_no_ui_notice(reason):
-    print(f"Unsloth: {reason}, so llama-server is built without its web UI "
-          f"(-DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_BUILD_UI=OFF).")
+def _llama_cpp_no_ui_notice(reason, flags = LLAMA_CPP_NO_UI_CMAKE_FLAGS):
+    print(f"Unsloth: {reason}, so llama-server is built without its web UI ({' '.join(flags)}).")
 
 
 def check_llama_cpp(llama_cpp_folder = LLAMA_CPP_DEFAULT_DIR):
@@ -2694,10 +2708,11 @@ def install_llama_cpp(
                 f"-j{cpu_count}", "--target",
             ] + list(llama_cpp_targets)
 
+            no_ui_flags = _llama_cpp_no_ui_flags(llama_cpp_folder)
             no_ui = _llama_cpp_no_ui_requested()
-            if no_ui: _llama_cpp_no_ui_notice(f"{LLAMA_CPP_NO_UI_ENV}=1 is set")
+            if no_ui: _llama_cpp_no_ui_notice(f"{LLAMA_CPP_NO_UI_ENV}=1 is set", no_ui_flags)
             while True:
-                configure_args = cmake_args + (list(LLAMA_CPP_NO_UI_CMAKE_FLAGS) if no_ui else [])
+                configure_args = cmake_args + (no_ui_flags if no_ui else [])
                 try:
                     # Clean up any partial build
                     if os.path.exists(build_dir):
@@ -2727,7 +2742,7 @@ def install_llama_cpp(
                     if no_ui or not _is_llama_cpp_ui_failure(str(e)): raise
                     build_errors.append(f"Windows cmake build with web UI failed: {str(e)}")
                     no_ui = True
-                    _llama_cpp_no_ui_notice("llama.cpp web UI asset download failed; retrying the build once without it")
+                    _llama_cpp_no_ui_notice("llama.cpp web UI asset download failed; retrying the build once without it", no_ui_flags)
 
             # On Windows, binaries stay in build/bin/Release/ — no copy needed
             build_success = True
@@ -2790,8 +2805,9 @@ def install_llama_cpp(
                         f" -DOPENSSL_CRYPTO_LIBRARY={crypto_path}"
                     )
 
+                no_ui_flags = _llama_cpp_no_ui_flags(llama_cpp_folder)
                 no_ui = _llama_cpp_no_ui_requested()
-                if no_ui: _llama_cpp_no_ui_notice(f"{LLAMA_CPP_NO_UI_ENV}=1 is set")
+                if no_ui: _llama_cpp_no_ui_notice(f"{LLAMA_CPP_NO_UI_ENV}=1 is set", no_ui_flags)
                 while True:
                     try:
                         if no_ui:
@@ -2799,7 +2815,7 @@ def install_llama_cpp(
                         # LLAMA_CURL is deprecated upstream (ggml-org/llama.cpp#18791),
                         # so we pass ignore_deprecation=True to handle any deprecation warnings.
                         try_execute(
-                            cmake_configure + ("".join(" " + flag for flag in LLAMA_CPP_NO_UI_CMAKE_FLAGS) if no_ui else ""),
+                            cmake_configure + ("".join(" " + flag for flag in no_ui_flags) if no_ui else ""),
                             cwd = llama_cpp_folder,
                             ignore_deprecation = True,
                             **kwargs
@@ -2818,7 +2834,7 @@ def install_llama_cpp(
                         if no_ui or not _is_llama_cpp_ui_failure(str(e)): raise
                         build_errors.append(f"CMake build with web UI failed: {str(e)}")
                         no_ui = True
-                        _llama_cpp_no_ui_notice("llama.cpp web UI asset download failed; retrying the build once without it")
+                        _llama_cpp_no_ui_notice("llama.cpp web UI asset download failed; retrying the build once without it", no_ui_flags)
                 # Move compiled objects to main folder.
                 # Remove only the target binaries first to avoid
                 # "same file" errors when symlinks point into build/bin/.

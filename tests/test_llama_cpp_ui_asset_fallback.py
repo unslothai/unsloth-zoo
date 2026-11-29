@@ -233,3 +233,33 @@ def test_macos_mlx_build_retries_without_ui(monkeypatch, tmp_path, failures, ok,
     assert not any(flag in configures[0] for flag in NO_UI)
     if ok:
         assert _has_no_ui(configures[1]) and "-DGGML_METAL=ON" in configures[1]
+
+
+def test_webui_era_tree_gets_webui_flags(monkeypatch, tmp_path):
+    """Trees between the HF bucket download (#22937) and the UI rename (#23064) name the options LLAMA_*_WEBUI."""
+    folder = _prepare(monkeypatch, tmp_path, False)
+    (folder / "CMakeLists.txt").write_text(
+        'option(LLAMA_BUILD_WEBUI "llama: build the embedded Web UI for server" ON)\n'
+        'option(LLAMA_USE_PREBUILT_WEBUI "llama: use prebuilt WebUI from HF Bucket when available" ON)\n'
+    )
+    failure = "CMake Error at /x/llama.cpp/scripts/webui-download.cmake:40 (message):\n"
+    commands, failures = [], [failure]
+
+    def fake_try_execute(command, *a, **k):
+        commands.append(command)
+        if _is_build(command) and failures:
+            raise RuntimeError(failures.pop(0))
+        return ""
+
+    monkeypatch.setattr(llama_cpp, "try_execute", fake_try_execute)
+    llama_cpp.install_llama_cpp(llama_cpp_folder = str(folder), gpu_support = False)
+    configures = [c for c in commands if _is_configure(c)]
+    assert len(configures) == 2
+    assert "-DLLAMA_USE_PREBUILT_WEBUI=OFF" in configures[1] and "-DLLAMA_BUILD_WEBUI=OFF" in configures[1]
+    assert "-DLLAMA_USE_PREBUILT_UI=OFF" not in configures[1]
+
+
+def test_current_tree_gets_ui_flags(tmp_path):
+    (tmp_path / "CMakeLists.txt").write_text('option(LLAMA_USE_PREBUILT_UI "llama: use prebuilt UI" ON)\n')
+    assert llama_cpp._llama_cpp_no_ui_flags(str(tmp_path)) == list(NO_UI)
+    assert llama_cpp._llama_cpp_no_ui_flags(str(tmp_path / "missing")) == list(NO_UI)

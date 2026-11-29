@@ -19822,11 +19822,12 @@ def _install_llama_cpp_macos(llama_cpp_folder=None):
 
     # A failed web UI asset download (offline, firewall, HF outage) retries once without the UI; see llama_cpp.py.
     from unsloth_zoo.llama_cpp import (
-        LLAMA_CPP_NO_UI_CMAKE_FLAGS, LLAMA_CPP_NO_UI_ENV,
+        LLAMA_CPP_NO_UI_ENV, _llama_cpp_no_ui_flags,
         _llama_cpp_no_ui_requested, _is_llama_cpp_ui_failure, _llama_cpp_no_ui_notice,
     )
+    no_ui_flags = _llama_cpp_no_ui_flags(llama_cpp_folder)
     no_ui = _llama_cpp_no_ui_requested()
-    if no_ui: _llama_cpp_no_ui_notice(f"{LLAMA_CPP_NO_UI_ENV}=1 is set")
+    if no_ui: _llama_cpp_no_ui_notice(f"{LLAMA_CPP_NO_UI_ENV}=1 is set", no_ui_flags)
     while True:
         try:
             if no_ui and os.path.exists(build_dir):
@@ -19837,7 +19838,7 @@ def _install_llama_cpp_macos(llama_cpp_folder=None):
                  # build time is ignored, leaving slow unoptimized binaries.
                  "-DCMAKE_BUILD_TYPE=Release",
                  "-DBUILD_SHARED_LIBS=OFF", "-DGGML_METAL=ON",
-                 *(LLAMA_CPP_NO_UI_CMAKE_FLAGS if no_ui else ())],
+                 *(no_ui_flags if no_ui else ())],
                 "llama.cpp cmake configure",
             )
             _run_build_step(
@@ -19849,7 +19850,7 @@ def _install_llama_cpp_macos(llama_cpp_folder=None):
         except RuntimeError as e:
             if no_ui or not _is_llama_cpp_ui_failure(str(e)): raise
             no_ui = True
-            _llama_cpp_no_ui_notice("llama.cpp web UI asset download failed; retrying the build once without it")
+            _llama_cpp_no_ui_notice("llama.cpp web UI asset download failed; retrying the build once without it", no_ui_flags)
 
     bin_dir = os.path.join(build_dir, "bin")
     if os.path.exists(bin_dir):
