@@ -895,6 +895,79 @@ def patch_peft_lora_autocast_input():
     return True
 
 
+# No-grad LoRA forwards answered without PEFT's per-call module dispatch (tests and benchmarks read it).
+LORA_NOGRAD_ENGAGED = [0]
+
+
+def _lora_nograd_fast_wanted():
+    return os.environ.get("UNSLOTH_CPU_LORA_NOGRAD_FAST", "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+def _lora_nograd_adapter(layer, x, args, kwargs):
+    """The single vanilla adapter of a no-grad CPU call that PEFT's forward would compute as
+    base(x) + lora_B(lora_A(x)) * scaling, or None when anything else could apply (gradients, extra arguments,
+    disabled / merged / mixed adapters, DoRA or another variant, dropout, module or global forward hooks)."""
+    if torch.is_grad_enabled() or args or kwargs or not isinstance(x, torch.Tensor) or x.device.type != "cpu":
+        return None
+    if getattr(layer, "disable_adapters", False) or getattr(layer, "merged", False):
+        return None
+    lora_A = getattr(layer, "lora_A", None)
+    active = getattr(layer, "active_adapters", None)
+    if lora_A is None or not active:
+        return None
+    active = [adapter for adapter in active if adapter in lora_A]
+    if len(active) != 1:
+        return None
+    name = active[0]
+    if name in (getattr(layer, "lora_variant", None) or {}) or (getattr(layer, "use_dora", None) or {}).get(name):
+        return None
+    A, B, dropout = lora_A[name], layer.lora_B[name], layer.lora_dropout[name]
+    if type(A) is not torch.nn.Linear or type(B) is not torch.nn.Linear or type(dropout) is not torch.nn.Identity:
+        return None
+    from torch.nn.modules import module as _module
+    if (A._forward_hooks or A._forward_pre_hooks or B._forward_hooks or B._forward_pre_hooks or dropout._forward_hooks
+            or dropout._forward_pre_hooks or _module._global_forward_hooks or _module._global_forward_pre_hooks):
+        return None
+    return name, A, B
+
+
+def patch_peft_lora_nograd_forward():
+    """No-grad CPU calls of a PEFT LoRA Linear (rollout decode, reference / old-policy forwards) compute PEFT's own
+    base(x) + lora_B(lora_A(dropout(x))) * scaling with the same ops in the same order, but without the per-call
+    module dispatch of lora_A / lora_B / dropout and the adapter bookkeeping: logits and sampled tokens are bitwise
+    equal. A decoded Qwen3-0.6B token runs 196 of these, and unmerged LoRA decoded 16-31% slower than the base model
+    alone (2 x 64 and 2 x 256 new tokens on a Xeon 6975P, Cobalt 100 and EPYC 9V74 Windows), mostly that dispatch.
+    Calls with gradients, extra arguments, several adapters, variants (DoRA), dropout or hooks keep PEFT's forward.
+    UNSLOTH_CPU_LORA_NOGRAD_FAST=0 turns it off."""
+    if not _lora_nograd_fast_wanted():
+        return False
+    try:
+        from peft.tuners.lora.layer import Linear as LoraLinear
+    except Exception:
+        return False
+    original = LoraLinear.forward
+    if getattr(original, "_unsloth_cpu_nograd", False):
+        return True
+
+    @functools.wraps(original)
+    def forward(self, x, *args, **kwargs):
+        picked = _lora_nograd_adapter(self, x, args, kwargs)
+        if picked is None:
+            return original(self, x, *args, **kwargs)
+        name, A, B = picked
+        result = self.base_layer(x)
+        result_dtype = result.dtype
+        x = self._cast_input_dtype(x, A.weight.dtype)
+        result = result + F.linear(F.linear(x, A.weight, A.bias), B.weight, B.bias) * self.scaling[name]
+        if not torch.compiler.is_compiling():
+            LORA_NOGRAD_ENGAGED[0] += 1
+        return result.to(result_dtype)
+
+    forward._unsloth_cpu_nograd = True
+    LoraLinear.forward = forward
+    return True
+
+
 class _Bf16StoredLinearFunction(torch.autograd.Function):
     """F.linear with a frozen bf16 weight upcast per call; saves the bf16 weight, backward is dX = dY @ W."""
 
