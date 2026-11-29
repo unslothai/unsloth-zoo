@@ -325,6 +325,19 @@ def test_native_step_keeps_the_grad_scaler_contract(monkeypatch):
     assert torch.equal(oa.state[a]["exp_avg_sq"], ob.state[b]["exp_avg_sq"])
 
 
+def test_native_step_under_torch_compile(monkeypatch):
+    _native()
+    monkeypatch.setenv("UNSLOTH_CPU_SR_NATIVE", "1")
+    a = torch.nn.Parameter(torch.ones(1 << 12, dtype = torch.bfloat16))
+    b = torch.nn.Parameter(torch.ones(1 << 12, dtype = torch.bfloat16))
+    oa, ob = _adamw([a], 1e-3), _adamw([b], 1e-3)
+    a.grad, b.grad = torch.full_like(a, -1.0), torch.full_like(b, -1.0)
+    torch.compile(oa.step, backend = "eager")()
+    ob.step()
+    assert oa._unsloth_cpu_sr_native_calls == 1
+    assert torch.equal(a.detach(), b.detach()) and bool((a.detach() > 1).any())
+
+
 def test_native_build_failure_falls_back_to_the_eager_step(monkeypatch, tmp_path):
     from unsloth_zoo.cpu import stochastic_rounding_native as native
     monkeypatch.setenv("TORCH_EXTENSIONS_DIR", str(tmp_path))

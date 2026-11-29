@@ -227,11 +227,11 @@ void adamw_step(at::TensorList weights, at::TensorList grads, at::TensorList exp
 }  // namespace
 
 TORCH_LIBRARY(unsloth_cpu_sr, lib) {
-  lib.def("adamw_step(Tensor[] weights, Tensor[] grads, Tensor[] exp_avgs, Tensor[] exp_avg_sqs, "
-          "Tensor[] max_exp_avg_sqs, Tensor[] steps, int[] indices, float lr, float beta1, float beta2, float eps, "
-          "float weight_decay, bool amsgrad, bool maximize, Tensor? grad_scale, int seed, int chunk, int period, "
-          "int slice) -> ()");
-  lib.impl("adamw_step", c10::DispatchKey::CompositeExplicitAutograd, TORCH_FN(adamw_step));
+  lib.def("adamw_step(Tensor(a!)[] weights, Tensor[] grads, Tensor(b!)[] exp_avgs, Tensor(c!)[] exp_avg_sqs, "
+          "Tensor(d!)[] max_exp_avg_sqs, Tensor[] steps, int[] indices, float lr, float beta1, float beta2, "
+          "float eps, float weight_decay, bool amsgrad, bool maximize, Tensor? grad_scale, int seed, int chunk, "
+          "int period, int slice) -> ()");
+  lib.impl("adamw_step", c10::DispatchKey::CPU, TORCH_FN(adamw_step));
 }
 """
 
@@ -329,6 +329,12 @@ def native_sr_available():
     return _enabled() and _load() is not None
 
 
+def _compiler_disable(fn):
+    disable = getattr(getattr(torch, "compiler", None), "disable", None)
+    return disable(fn) if disable is not None else fn
+
+
+@_compiler_disable  # a graph break under torch.compile: the op works on raw CPU memory, never on fake tensors
 def native_sr_step(weights, grads, exp_avgs, exp_avg_sqs, max_exp_avg_sqs, steps, indices, group, grad_scale,
                    seed, chunk, period, slice_size):
     """One stochastically rounded AdamW step over a parameter group's tracked weights. Returns False (nothing done)
