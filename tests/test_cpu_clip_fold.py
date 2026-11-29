@@ -342,3 +342,28 @@ def test_norm_and_parameters_are_the_accelerators_own():
     assert all(torch.equal(p.grad, gr) for p, gr in zip(ps, grads))  # the multiply moved into the step
     opt.step()
     assert opt._unsloth_cpu_clip_fold_steps == 1
+
+
+def test_concurrent_clips_restore_torch_functions():
+    """Two trainers clipping at once in two threads: torch's clip functions are torch's again afterwards."""
+    import threading
+    import torch.nn.utils as nn_utils
+    real, public = _clip_grad._clip_grads_with_norm_, nn_utils.clip_grads_with_norm_
+    stubs = [_stub() for _ in range(2)]
+
+    def run(trainer, p):
+        for _ in range(200):
+            p.grad = torch.full((64,), 2.0, dtype = torch.bfloat16)
+            _inner_training_loop(trainer, p)
+            trainer.optimizer.step()
+
+    threads = [threading.Thread(target = run, args = stub) for stub in stubs]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert _clip_grad._clip_grads_with_norm_ is real and nn_utils.clip_grads_with_norm_ is public
+    q = torch.nn.Parameter(torch.ones(2))
+    q.grad = torch.ones(2)
+    torch.nn.utils.clip_grad_norm_([q], 0.1)
+    assert float(q.grad.norm()) == pytest.approx(0.1, rel = 1e-3)

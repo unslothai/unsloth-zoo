@@ -183,8 +183,7 @@ def install_cpu_clip_fold(trainer):
         # accelerate >= 1.16 calls the public torch.nn.utils.clip_grads_with_norm_, older ones clip_grad_norm_ (which
         # calls clip_grad._clip_grads_with_norm_): both are taken over for this call.
         import torch.nn.utils as nn_utils
-        real = clip_grad._clip_grads_with_norm_
-        public = getattr(nn_utils, "clip_grads_with_norm_", None)
+        real = public = None  # read under the lock: another thread's swap is never taken for torch's own
         thread = threading.get_ident()
 
         def _clip_grads_with_norm_(parameters, max_norm, total_norm, foreach = None):
@@ -210,6 +209,8 @@ def install_cpu_clip_fold(trainer):
                 optimizer.__dict__.get("_unsloth_cpu_clip_fold_clips", 0) + 1
 
         with _SWAP_LOCK:
+            real = clip_grad._clip_grads_with_norm_
+            public = getattr(nn_utils, "clip_grads_with_norm_", None)
             clip_grad._clip_grads_with_norm_ = _clip_grads_with_norm_
             if public is not None:
                 nn_utils.clip_grads_with_norm_ = _clip_grads_with_norm_
