@@ -122,7 +122,7 @@ _AUTO = {
     (12, 1): {"lora": -1, "many": 2048, "few": 256, "dw": 64, "dw_few": 64},
     (8, 9): {"lora": -1, "many": 1024, "few": 32, "dw": 0, "dw_few": 0},
     (8, 6): {"lora": -1, "many": 32, "few": 32, "dw": 0, "dw_few": 0},
-    (7, 5): {"lora": 64, "many": 0, "few": 0, "dw": 0, "dw_few": 0},
+    (7, 5): {"lora": 128, "many": 0, "few": 0, "dw": 0, "dw_few": 0},
 }
 
 
@@ -240,13 +240,13 @@ def test_gate_rows_threshold_and_operands(monkeypatch):
     assert at(100000 * E, weight = lora)
     _mock_cap((7, 5), index)                                      # T4: LoRA only, rows counted at rank 16
     assert not at(1) and not at(1, weight = many)
-    assert at(64 * E, weight = lora) and not at(64 * E + 1, weight = lora)
+    assert at(128 * E, weight = lora) and not at(128 * E + 1, weight = lora)
     lora8 = torch.empty(E, 40, 8, device = "cuda", dtype = torch.bfloat16)
-    assert at(64 * E, weight = lora8) and not at(64 * E + 1, weight = lora8)
+    assert at(128 * E, weight = lora8) and not at(128 * E + 1, weight = lora8)
     lora32 = torch.empty(E, 40, 32, device = "cuda", dtype = torch.bfloat16)
-    assert at(32 * E, weight = lora32) and not at(32 * E + 1, weight = lora32)
+    assert at(64 * E, weight = lora32) and not at(64 * E + 1, weight = lora32)
     lora32_b = torch.empty(E, 32, 48, device = "cuda", dtype = torch.bfloat16)   # LoRA B: K is the rank
-    assert at(32 * E, weight = lora32_b) and not at(32 * E + 1, weight = lora32_b)
+    assert at(64 * E, weight = lora32_b) and not at(64 * E + 1, weight = lora32_b)
     _mock_cap((9, 0), index)
     assert not at(1)
     _mock_cap((8, 0), index)
@@ -265,6 +265,37 @@ def test_gate_rows_threshold_and_operands(monkeypatch):
     assert at(16 * E, weight = lora) and not at(16 * E + 1, weight = lora)
     monkeypatch.setenv("UNSLOTH_MOE_GROUPED_TRITON", "0")
     assert not at(1)
+
+
+
+@needs_kernel
+def test_t4_lora_on_triton_at_training_rows(monkeypatch):
+    if MU._GROUPED_MM_TRITON_OP is None or MG.triton is None:
+        pytest.skip("no custom_op / Triton")
+    index = torch.cuda.current_device()
+    E, rows = 64, 1024 * 8
+    lora_a = torch.empty(E, 2048, 16, device = "cuda", dtype = torch.float16)
+    lora_b = torch.empty(E, 16, 2048, device = "cuda", dtype = torch.float16)
+    base = torch.empty(E, 2048, 1024, device = "cuda", dtype = torch.float16)
+    at = lambda m, weight: MU._triton_grouped_mm_wanted(
+        torch.empty(m, weight.shape[1], device = "cuda", dtype = torch.float16), weight)
+    _mock_cap((7, 5), index)
+    assert at(rows, lora_a) and at(rows, lora_b) and not at(rows, base)
+    assert not at(2 * rows, lora_a) and not at(2 * rows, lora_b)
+    monkeypatch.setenv("UNSLOTH_MOE_GROUPED_TRITON", "0")
+    assert not at(rows, lora_a) and not at(rows, lora_b)
+    monkeypatch.delenv("UNSLOTH_MOE_GROUPED_TRITON")
+    for cap, base_rows in (((8, 0), 2048), ((8, 9), 1024)):
+        _mock_cap(cap, index)
+        assert at(rows, lora_a) and at(rows, lora_b)
+        assert at(base_rows * E, base) and not at(base_rows * E + 1, base)
+
+
+def test_t4_policy_table_raises_only_lora():
+    table = MU._TRITON_GROUPED_MM_AUTO_ROWS
+    assert table[(7, 5)] == {"lora": 128, "many": 0, "few": 0, "dw": 0, "dw_few": 0}
+    assert table[(8, 0)] == {"lora": -1, "many": 2048, "few": 512, "dw": 128, "dw_few": 128}
+    assert table[(8, 9)] == {"lora": -1, "many": 1024, "few": 32, "dw": 0, "dw_few": 0}
 
 
 
