@@ -185,7 +185,6 @@ def test_keep_rows_helper():
     assert rr.grpo_zero_advantage_keep(adv, 6).tolist() == [1, 3]
     # Whole groups only (PrefixGrouper layout): group [0, 1] has a nonzero row, [4, 5] is all zero.
     assert rr.grpo_zero_advantage_keep(adv, 6, group_size = 2).tolist() == [0, 1, 2, 3]
-    # Every row zero: two rows are still scored, so the forward / backward run on a multi-row batch.
     assert rr.grpo_zero_advantage_keep(torch.zeros(4), 4).tolist() == [0, 1]
     # Nothing to drop, NaN is not zero, a near zero is not zero, token-level advantages need all zeros.
     assert rr.grpo_zero_advantage_keep(torch.ones(3), 3) is None
@@ -368,7 +367,7 @@ def test_accumulated_loss_keeps_whole_groups_for_the_prefix_grouper(monkeypatch)
     adv = torch.tensor([0.0, 1.0, 0.0, 0.0, 0.0, 0.0])   # row 0 is zero inside a non-degenerate group
     _, _, calls, _ = _run(monkeypatch, adv, use_vllm = False, correction = False, prefix_grouper = "1")
     assert calls == [2]
-    # One scored row keeps a zero-advantage partner: two rows, the graphs a multi-row step uses.
+    # One scored row keeps a zero-advantage partner.
     _, _, calls, _ = _run(monkeypatch, adv, use_vllm = False, correction = False, prefix_grouper = "0")
     assert calls == [2]
 

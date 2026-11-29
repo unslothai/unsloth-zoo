@@ -14,11 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""A GRPO run whose first steps have every advantage zero compiled its graphs twice: the zero-advantage skip kept
-row 0 alone (a size-1 specialisation of the compiled decoder layers and loss), and only a step that dropped rows
-passed the full-batch normaliser kwargs the loss closes over. The first step with two or more scored rows then
-recompiled mid-run (15-25 s). The real skip block of grpo_accumulated_loss feeds the real loss on CPU, compiled
-by Dynamo with the eager backend, over a zero / nonzero / partly zero / nonzero sequence: one loss graph."""
+"""Zero-advantage skip steps must share one compiled loss graph; a mid-run recompile costs 15-25 s."""
 
 import inspect
 import sys
@@ -129,13 +125,11 @@ def test_zero_then_nonzero_steps_share_one_loss_graph(monkeypatch, loss_type):
             _loss(_skip(_advantages(kind, step), loss_type, step), loss_type)
     finally:
         callback_handler.remove_start_callback(on_start)
-    # The first zero step compiles the loss once; nothing compiles again for the later row counts and steps.
     assert len(compiles) == 1, f"loss compiled {len(compiles)} times: {compiles}"
 
 
 @pytest.mark.parametrize("loss_type", ["grpo", "bnpo", "dr_grpo", "dapo"])
 def test_normaliser_kwargs_on_a_step_that_drops_nothing_match_their_absence(loss_type):
-    # A nonzero step now carries the full-batch counts too: the same loss and gradient as without them.
     ns = _skip(_advantages("nonzero", 3), loss_type, 3)
     assert "full_batch_rows" in ns["kwargs"] and ns["_row_keep"] is None
     with_counts = _loss(ns, loss_type)
@@ -148,17 +142,15 @@ def test_normaliser_kwargs_on_a_step_that_drops_nothing_match_their_absence(loss
 
 def test_keep_at_least_two_rows():
     assert rr.grpo_zero_advantage_keep(torch.zeros(4), 4).tolist() == [0, 1]
-    # One scored row gets a zero-advantage partner; with groups, the first rows of the first group.
+    # Partners are the first zero rows, which can split a group.
     assert rr.grpo_zero_advantage_keep(torch.tensor([0.0, 0.0, 1.5, 0.0]), 4).tolist() == [0, 2]
     assert rr.grpo_zero_advantage_keep(torch.zeros(6), 6, group_size = 3).tolist() == [0, 1]
-    # Two rows of two (or one of one): nothing to drop.
     assert rr.grpo_zero_advantage_keep(torch.zeros(2), 2) is None
     assert rr.grpo_zero_advantage_keep(torch.zeros(1), 1) is None
 
 
 def test_sliced_logps_offset_does_not_recompile_the_loss(monkeypatch):
-    # The packed path scatters log-probs into [rows, L] and slices the last W columns: a storage offset that
-    # Dynamo duck-sized with the row count when they were equal, recompiling the loss when they were not.
+    # An offset equal to ROWS is duck-sized with the row count; the later offsets must not recompile the loss.
     def eager_compile(fullgraph = False, **kw):
         kw.pop("options", None)
         return lambda f: torch.compile(f, fullgraph = fullgraph, backend = "eager", **kw)
@@ -169,7 +161,7 @@ def test_sliced_logps_offset_does_not_recompile_the_loss(monkeypatch):
     torch._dynamo.reset()
     callback_handler.register_start_callback(on_start)
     try:
-        for step, lead in enumerate([ROWS, ROWS + 3, ROWS + 5]):   # offset == rows first, then not
+        for step, lead in enumerate([ROWS, ROWS + 3, ROWS + 5]):
             ns = _skip(_advantages("nonzero", step), "dapo", step)
             wide = torch.zeros(ROWS, lead + COLS)
             wide[:, lead:] = ns["old_logps"]

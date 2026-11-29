@@ -2054,9 +2054,7 @@ class UnslothEfficientGRPO(torch.autograd.Function):
             options = torch_compile_options,
         )(accumulate_chunk if _sc_correction is None else accumulate_chunk_sc)
 
-        # Column slices of a wider buffer (the packed scatter, completion ids) carry a storage offset; Dynamo
-        # duck-sizes it with an equal dimension (offset == rows) and recompiles the loss when a later step's
-        # offset differs. Contiguous inputs have offset 0 on every step (a copy only for a sliced input).
+        # Dynamo recompiles the loss when a column slice's storage offset changes; contiguous() resets it to 0.
         _new_logps, _input_ids, _mask, _advantages = (
             x.contiguous() for x in (_new_logps, _input_ids, _mask, _advantages)
         )
@@ -3962,10 +3960,8 @@ RL_REPLACEMENTS["grpo_policy_has_experts"] = grpo_policy_has_experts
 
 def grpo_zero_advantage_keep(advantages, total_rows, group_size = None):
     """Rows with a nonzero advantage (exact zeros only), or None to score all. group_size drops whole
-    groups (PrefixGrouper). At least two rows are kept (one if there is only one): every rank still joins
-    DDP's reduction, and a lone row would be a size-1 specialisation of every compiled graph (decoder
-    layers, the loss), so the first later batch with two or more scored rows compiled them all again
-    mid-run. An added row has a zero advantage: the loss and its gradients do not change."""
+    groups (PrefixGrouper). Two rows are kept where possible: every rank still joins DDP's reduction, and a lone row
+    compiles graphs at size 1, then recompiles mid-run. Added zero-advantage rows leave loss and gradients unchanged."""
     if not torch.is_tensor(advantages) or total_rows <= 0 or advantages.shape[0] != total_rows:
         return None
     zero = (advantages.detach().reshape(total_rows, -1) == 0).all(dim = 1)
@@ -4902,9 +4898,8 @@ def grpo_accumulated_loss(
                     0.0 if _row_keep is None else 1.0 - _row_keep.numel() / max(total_rows, 1)
                 )
         if _row_policy_ok:
-            # The full micro-batch's counts on every step the skip can run, also when it drops nothing: the loss
-            # closes over these kwargs, so a step that drops rows and one that does not would otherwise be two
-            # compiled loss graphs, the second compiled mid-run. Same values the loss computes without them.
+            # Pass the full-batch counts on every step the skip can run, even one that drops nothing: a step
+            # without them would compile a second loss graph mid-run. Same values the loss computes without them.
             _full_mask = completion_mask
             if kept_completion_rows is not None:
                 _full_mask = _full_mask * kept_completion_rows.to(device = _full_mask.device, dtype = _full_mask.dtype)
