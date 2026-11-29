@@ -5783,7 +5783,7 @@ def _looks_like_mlx_chat_messages(value):
     )
 
 
-def _render_mlx_messages(target, messages, *, is_vlm=False):
+def _render_mlx_messages(target, messages, *, is_vlm=False, row=None):
     if is_vlm:
         return _render_vlm_messages(target, _normalize_mlx_messages(messages, is_vlm=True))
 
@@ -5792,12 +5792,18 @@ def _render_mlx_messages(target, messages, *, is_vlm=False):
     messages = _normalize_mlx_messages(messages, is_vlm=False)
     if isinstance(messages, str):
         return messages
+    template_kwargs = {}
+    if isinstance(row, Mapping):
+        template_kwargs.update(row.get("chat_template_kwargs") or {})
+        if row.get("tools") is not None:
+            template_kwargs["tools"] = row["tools"]
 
     try:
         return tokenizer.apply_chat_template(
             messages,
             tokenize=False,
             add_generation_prompt=False,
+            **template_kwargs,
         )
     except Exception as exc:
         raise RuntimeError(
@@ -5831,7 +5837,7 @@ def render_mlx_chat_example(
         if isinstance(value, str):
             return value
         if _looks_like_mlx_chat_messages(value):
-            return _render_mlx_messages(target, value, is_vlm=is_vlm)
+            return _render_mlx_messages(target, value, is_vlm=is_vlm, row=item)
 
     for key in ("text", "content", "instruction"):
         value = item.get(key)
@@ -5840,7 +5846,7 @@ def render_mlx_chat_example(
 
     messages = _select_mlx_messages_or_raw(item)
     if messages is not item:
-        return _render_mlx_messages(target, messages, is_vlm=is_vlm)
+        return _render_mlx_messages(target, messages, is_vlm=is_vlm, row=item)
 
     if "prompt" in item and "completion" in item:
         prompt = render_mlx_chat_example(
