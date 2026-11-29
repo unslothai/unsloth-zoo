@@ -25,9 +25,7 @@ dropped, which rounds up with probability equal to the fractional part. The nois
 16-bit value equally often, read at an offset hashed from (seed, step, weight index, chunk index): deterministic per
 seed, alike on replicas and after a resume, and never torch's single-threaded CPU RNG.
 
-DTensor weights (native FSDP2 / tensor parallel on a CPU mesh) step their local shard, which is elementwise the same
-update. Their noise index also mixes in where the shard starts in the full weight (0 for plain weights, so those
-draw as before): replicas of one shard round identically and different shards draw different noise.
+DTensor weights step their local shard; their noise index mixes in the shard's start, so replicas round alike and shards draw different noise.
 
 UNSLOTH_BF16_STOCHASTIC_ROUNDING=0 keeps round to nearest (the switch the GPU route reads).
 """
@@ -104,13 +102,11 @@ def _is_dtensor(t):
 
 
 def _local(t):
-    """A DTensor's local shard (same storage), else the tensor itself."""
     local = getattr(t, "_local_tensor", None) if t is not None else None
     return t if local is None else local
 
 
 def _same_layout(p, g):
-    """A DTensor gradient laid out like its weight (FSDP2's reduce-scattered shard, TP's matching placement)."""
     try:
         same = tuple(g.placements) == tuple(p.placements) and g.device_mesh == p.device_mesh
     except Exception:
@@ -119,8 +115,6 @@ def _same_layout(p, g):
 
 
 def _tracked(p, state):
-    """A CPU bfloat16 weight the fused step can take: contiguous, its gradient and moments bfloat16 and alike. A
-    DTensor counts when its local shard does and its gradient and moments are DTensors laid out like it."""
     g = p.grad
     if g is None or p.dtype != torch.bfloat16:
         return False
@@ -142,8 +136,6 @@ def _tracked(p, state):
 
 
 def _shard_offset(optimizer, p):
-    """Flat index in the full weight where a DTensor's local shard starts: 0 for a plain weight, and the same on
-    every replica of one shard."""
     if not _is_dtensor(p):
         return 0
     offsets = optimizer.__dict__.setdefault("_unsloth_cpu_sr_shard_offsets", {})
@@ -151,12 +143,12 @@ def _shard_offset(optimizer, p):
         try:
             try:
                 from torch.distributed.tensor._utils import compute_local_shape_and_global_offset
-            except ImportError:  # torch < 2.5
+            except ImportError:
                 from torch.distributed._tensor._utils import compute_local_shape_and_global_offset
             _, offset = compute_local_shape_and_global_offset(p.shape, p.device_mesh, p.placements)
             offsets[id(p)] = sum(int(o) * int(s) for o, s in zip(offset, p.stride()))
         except Exception:
-            # Fallback: the coordinate along the sharded mesh dims only, so replicas still agree.
+            # Fallback: mesh coordinate over sharded dims only, so replicas still agree.
             coordinate = p.device_mesh.get_coordinate() or ()
             offsets[id(p)] = 1 + sum(int(c) * 7919 ** i for i, (c, placement)
                                      in enumerate(zip(coordinate, p.placements)) if placement.is_shard())
@@ -164,15 +156,13 @@ def _shard_offset(optimizer, p):
 
 
 def _noise_index(optimizer, indices, p):
-    """The weight's index (parameter order), with a DTensor shard's start mixed in."""
     index = indices.setdefault(id(p), len(indices))
     offset = _shard_offset(optimizer, p)
     return index if offset == 0 else (index + offset * 0x9E3779B97F4A7C15) & 0x7FFFFFFFFFFFFFFF
 
 
 def _written(p):
-    """A DTensor's local shard was written in place: bump the DTensor's own version too, so a graph saved before
-    the step refuses to backpropagate, as for a plain weight."""
+    """Bump the DTensor's own version too, so a graph saved before the step refuses backward, as for a plain weight."""
     if _is_dtensor(p):
         increment = getattr(torch.autograd.graph, "increment_version", None)
         if increment is not None:

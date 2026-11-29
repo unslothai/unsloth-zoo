@@ -14,11 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""CPU bfloat16 stochastic rounding on DTensor weights (native FSDP2 / tensor parallel on a CPU mesh), world 2 on
-gloo. Before, DTensor shards were skipped and took torch's round-to-nearest step, so a CPU-mesh FSDP2 bfloat16 full
-finetune lost every update below half a bfloat16 spacing. Each rank now steps its local shard; the noise index mixes
-in where the shard starts, so replicas round identically and different shards draw different noise."""
-
 import os
 import socket
 import traceback
@@ -35,7 +30,7 @@ if not torch.distributed.is_available() or not torch.distributed.is_gloo_availab
 
 SEED = 3407
 STEPS = 3
-LR = 1e-3  # below half the bfloat16 spacing at 1.0: round to nearest never moves a 1.0 weight
+LR = 1e-3  # below half a bf16 spacing at 1.0: round-to-nearest never moves a 1.0 weight
 
 
 def _port():
@@ -73,14 +68,14 @@ def _dtensor_worker(rank, world, port, out, native):
 
         try:
             from torch.distributed.tensor import Replicate, Shard, distribute_tensor
-        except ImportError:  # torch < 2.5
+        except ImportError:
             from torch.distributed._tensor import Replicate, Shard, distribute_tensor
         from unsloth_zoo.cpu import stochastic_rounding as sr
 
         mesh = init_device_mesh("cpu", (world,))
         g = torch.Generator().manual_seed(1)
         half = torch.randn(512, 600, generator = g) * 0.05
-        full = {  # same values on every rank; both row shards hold the same values and gradients
+        full = {
             "row": (torch.cat([half, half]), [Shard(0)]),
             "rep": (torch.randn(300, generator = g) * 0.05, [Replicate()]),
             "ones": (torch.ones(64, 128), [Shard(0)]),
@@ -92,14 +87,13 @@ def _dtensor_worker(rank, world, port, out, native):
         }
         opt = torch.optim.AdamW(list(params.values()), lr = LR, weight_decay = 0.01, fused = True)
         assert sr.enable_cpu_bf16_stochastic_rounding(opt, seed = SEED)
-        # Reference: zoo's eager step on plain copies of this rank's shards, keyed as a shard is keyed.
+        # Reference: zoo's eager step on plain copies of each local shard, with production's noise index.
         ref = {}
         for i, (k, p) in enumerate(params.items()):
             q = torch.nn.Parameter(p._local_tensor.detach().clone())
             offset = rank * q.shape[0] * q.shape[1] if full[k][1][0].is_shard() else 0
             index = i if offset == 0 else (i + offset * 0x9E3779B97F4A7C15) & 0x7FFFFFFFFFFFFFFF
             ref[k] = (q, torch.optim.AdamW([q], lr = LR, weight_decay = 0.01, fused = True), index)
-        # Round to nearest (torch's own step) on the same shards.
         nearest = {k: torch.nn.Parameter(p._local_tensor.detach().clone()) for k, p in params.items()}
         nearest_opt = torch.optim.AdamW(list(nearest.values()), lr = LR, weight_decay = 0.01, fused = True)
         stale = (params["row"] * params["row"]).sum()
@@ -146,7 +140,6 @@ def _dtensor_worker(rank, world, port, out, native):
 
 
 def _fsdp2_worker(rank, world, port, out, native):
-    """Real fully_shard on a CPU mesh: every bfloat16 weight is a DTensor whose shard steps stochastically."""
     try:
         _env(native)
         dist = _init(rank, world, port)
@@ -175,7 +168,7 @@ def _fsdp2_worker(rank, world, port, out, native):
             x = torch.randn(8, 128, generator = g).to(torch.bfloat16)
             try:
                 model(x).float().pow(2).mean().backward()
-            except AttributeError as exc:  # older torch's FSDP2 needs accelerator streams
+            except AttributeError as exc:
                 if step == 0 and "record_event" in str(exc):
                     if rank == 0:
                         out.put({"skip": f"FSDP2 on CPU unsupported by torch {torch.__version__}"})
@@ -224,13 +217,13 @@ def _run(worker, native):
 def test_dtensor_shards_round_stochastically(native):
     r0, r1 = _run(_dtensor_worker, native)
     for r in (r0, r1):
-        assert r["weights"] == 3, r  # every DTensor weight steps here, none in torch's round to nearest
+        assert r["weights"] == 3, r  # all 3 DTensor weights take the SR step, not torch's round-to-nearest
         if native == "1":
             assert r["native_calls"] == STEPS, r
         assert all(r["equal_zoo"].values()), r["equal_zoo"]
         assert all(r["moments_equal_zoo"].values()), r["moments_equal_zoo"]
         assert r["state_dtensor"] and r["dtype_kept"] and r["stale_refused"], r
-        # Round to nearest leaves every 1.0 weight in place; stochastic rounding moves about LR / 2**-8 of them.
+        # Round-to-nearest leaves 1.0 weights in place; SR moves about LR / 2**-8 of them.
         assert r["ones_moved_nearest"] == 0.0, r
         assert 0.1 < r["ones_moved"] < 0.6, r
     # Replicas of one weight round alike; the two row shards (same inputs, different starts) draw different noise.
@@ -242,4 +235,4 @@ def test_dtensor_shards_round_stochastically(native):
 def test_fsdp2_cpu_mesh_keeps_small_updates(native):
     for r in _run(_fsdp2_worker, native):
         assert r["dtensor"] and r["weights"] == r["n"], r
-        assert all(m > 0 for m in r["moved"]), r  # every weight started at 1.0: only stochastic rounding moves it
+        assert all(m > 0 for m in r["moved"]), r
