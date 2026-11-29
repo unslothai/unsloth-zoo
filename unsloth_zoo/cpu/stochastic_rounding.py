@@ -14,22 +14,18 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Stochastically rounded torch AdamW updates for bfloat16 weights on CPU, with no RNG call.
+"""Stochastically rounded torch AdamW updates for CPU bfloat16 weights, with no RNG call.
 
-bfloat16 keeps 8 mantissa bits, so torch's fused bf16 AdamW, which rounds every weight update to nearest, drops
-updates below half a weight's spacing: Qwen3-0.6B full finetuning at lr 2e-5 kept 22% of the probed weight updates
-and never moved the norm weights (20-step loss 1.216, against 0.346 with float32 master weights).
+torch's fused bf16 AdamW rounds each update to nearest, so updates below half a weight's bfloat16 spacing are lost
+(Qwen3-0.6B at lr 2e-5: 22% of weights ever move, norm weights never do).
 
-Each bfloat16 weight is stepped in chunks that stay in cache: torch's fused AdamW writes the update into a bfloat16
-scratch chunk of zeros (moments exactly as before), the decayed weight plus that update is formed in float32, a
-16-bit noise value is added to its bits and the low 16 bits are dropped, which rounds up with probability equal to
-the fractional part (16 random bits per element). The noise is a counter-based hash of (seed, step,
-weight, element): a fixed table holding every 16-bit value equally often, read at an offset hashed from (seed,
-optimizer step, weight index, chunk index) in Python. torch's CPU RNG (single-threaded, about 4 ns per element)
-is never called, the draws are the same on every run with one seed and replicas, and a resumed run draws what an
-uninterrupted one would.
+Each weight is stepped in cache-sized chunks: the fused kernel writes the update into a zero bf16 chunk (moments as
+before), weight * (1 - lr * wd) + update is formed in float32, 16 noise bits are added to its bits and the low half
+dropped, which rounds up with probability equal to the fractional part. The noise is a fixed table holding every
+16-bit value equally often, read at an offset hashed from (seed, step, weight index, chunk index): deterministic per
+seed, alike on replicas and after a resume, and never torch's single-threaded CPU RNG.
 
-UNSLOTH_BF16_STOCHASTIC_ROUNDING=0 keeps torch's round-to-nearest step (the switch the GPU route reads).
+UNSLOTH_BF16_STOCHASTIC_ROUNDING=0 keeps round to nearest (the switch the GPU route reads).
 """
 
 __all__ = ["enable_cpu_bf16_stochastic_rounding", "cpu_bf16_stochastic_rounding_enabled"]
@@ -85,11 +81,10 @@ def _period():
 
 @functools.cache
 def _noise_table():
-    """int32 noise in [0, 65535], _period() + _CHUNK long (periodic, so any offset below _period() reads a whole
-    chunk). Block b of 65536 entries holds a bijective 16-bit mix of the element index: every value equally often
-    per period, so an offset drawn uniformly gives every element exactly uniform noise. Non-negative: added to the
-    bits of a zero (or float32 subnormal) value, negative noise would wrap into the sign and exponent (a NaN).
-    Integer arithmetic only: the same table on every platform and torch version."""
+    """int32 noise in [0, 65535], periodic with one extra chunk so any offset below _period() reads a whole chunk.
+    Each 65536-entry block is a bijective mix of the index, so every value occurs equally often and a uniform offset
+    gives each element uniform noise. Non-negative: negative noise on the bits of a zero would wrap into a NaN.
+    Integer ops only, so the table is the same on every platform."""
     i = torch.arange(_period() + _CHUNK, dtype = torch.int64)
     block = (i >> 16) & ((_period() >> 16) - 1)
     x = (i + block * 0x3C6F) & 0xFFFF
