@@ -447,3 +447,43 @@ def test_resident_decode_replays_bitwise_in_a_cuda_graph():
         g.replay()
         torch.cuda.synchronize(d)
         assert torch.equal(out, raw)
+
+
+
+@_codec_gpu
+def test_vram_tier_keeps_a_layer_in_host_ram_when_even_its_encoding_does_not_fit(monkeypatch):
+    """Both uploads of one layer's encoding fail (after its originals went): the layer stays recoverable,
+    served from its host copy; training is bitwise and remove() restores the exact weights."""
+    base = _stack()
+    want = _frozen(base)
+    ref, _ = _train(copy.deepcopy(base), _NoSwap())
+    real_encode = _codec.encode_region
+
+    def encode(raw, *args, **kwargs):
+        if raw.device.type == "cuda":
+            raise torch.cuda.OutOfMemoryError("simulated: no room for a raw layer")
+        return real_encode(raw, *args, **kwargs)
+
+    monkeypatch.setattr(_codec, "encode_region", encode)
+    real_to = torch.Tensor.to
+    fails = [0]
+
+    def to(t, *args, **kwargs):
+        dev = args[0] if args else kwargs.get("device")
+        if (t.device.type == "cpu" and isinstance(dev, torch.device) and dev.type == "cuda" and t.dtype == torch.uint8
+                and fails[0] < 2):
+            fails[0] += 1     # the first layer: both uploads of its encoding fail
+            raise torch.cuda.OutOfMemoryError("simulated: no room even for the encoding")
+        return real_to(t, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "to", to)
+    layers, sw = _install(base, 11, monkeypatch)
+    monkeypatch.setattr(torch.Tensor, "to", real_to)
+    assert fails[0] == 2
+    v = sw.stats()["vram_codec"]
+    assert v["layers"] == 10, v
+    on_host = [b for b in sw.blocks if not b.in_vram()]
+    assert len(on_host) == 1 and all(t.device.type == "cpu" for t in on_host[0].host_buf.values())
+    got, _ = _train(layers, sw)
+    _equal(ref, got)
+    _check_readback(base, layers, sw, want)

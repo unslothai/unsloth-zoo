@@ -920,7 +920,8 @@ class _Block:
     def pack_vram(self, decoders):
         """Store the weights on their card, encoded (raw if the codec does not take the region); fetches decode
         them into the slot. With no room on the card for a raw copy of the layer beside the loaded weights, the
-        layer is assembled and encoded on the host, and the originals go before the encoding is uploaded."""
+        layer is assembled and encoded on the host, and the originals go before the encoding is uploaded; if even
+        that does not fit, the block keeps its host copy and is served from host RAM."""
         codec = _codec()
         d, need = next(iter(self.sizes.items()))
         meta = [(p.dtype, p.shape, p.data.nbytes) for p in self.params]
@@ -939,7 +940,12 @@ class _Block:
                     for p, e in zip(self.params, self.empties):
                         p.data = e
                     torch.cuda.empty_cache()
-                    blob = host.to(d)
+                    try:
+                        blob = host.to(d)
+                    except torch.cuda.OutOfMemoryError:
+                        # Still no room: the originals are gone, so the weights live on in `host` and the block is
+                        # served from host RAM (copied, not pinned) instead of being lost.
+                        blob = host
                 del host
         self.codec[d] = c
         self.host_buf = {d: blob}
