@@ -14,9 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""TRL logs the policy entropy as `entropy`. grpo_accumulated_loss leaves its masked mean on the trainer
-whenever the loss already scored the entropies (entropy bonus / top_entropy_quantile), and only then:
-the default path scores no entropies, so logging it there would cost another vocab pass."""
+"""TRL's `entropy` metric is set only when the loss already scored entropies (entropy bonus / top_entropy_quantile)."""
 import types
 
 import pytest
@@ -26,7 +24,6 @@ from torch.utils._python_dispatch import TorchDispatchMode
 import unsloth_zoo.rl_replacements as rr
 
 HIDDEN, VOCAB = 4, 16
-# Uneven completion lengths: pad id 0 after the last real completion token.
 IDS = torch.tensor([[1, 2, 3, 4, 0], [1, 2, 6, 0, 0]])
 MASK = torch.tensor([[1, 1, 0], [1, 0, 0]])
 
@@ -50,8 +47,6 @@ class _RawLogitsModel(torch.nn.Module):
 
 
 class _VocabOps(TorchDispatchMode):
-    """Counts the ops that read or write a tensor with a vocab-sized last dim."""
-
     def __init__(self):
         super().__init__()
         self.count = 0
@@ -111,14 +106,12 @@ def test_entropy_mean_is_handed_to_compute_loss_when_already_scored(monkeypatch,
     got = getattr(trainer, "_unsloth_grpo_entropy_mean", None)
     assert got is not None, "the loss scored entropies but left no entropy metric"
     assert got.requires_grad is False
-    # TRL: masked mean over the completion tokens, the fully masked tail columns left out.
     torch.testing.assert_close(got.double(), want.double(), rtol = 1e-6, atol = 1e-6)
 
 
 def test_default_path_scores_no_entropy_and_logs_none(monkeypatch):
     trainer, _, default_vocab_ops = _run(monkeypatch, quantile = 1.0, coef = 0.0)
     assert getattr(trainer, "_unsloth_grpo_entropy_mean", None) is None
-    # The metric rides on the entropy pass, never adds one: the mask path's extra vocab ops are its own
-    # entropy scoring, the same count with or without the metric.
+    # Guards against a blind counter: the mask path scores entropies, so it must count more vocab ops.
     _, _, mask_vocab_ops = _run(monkeypatch, quantile = 0.5, coef = 0.0)
     assert mask_vocab_ops > default_vocab_ops

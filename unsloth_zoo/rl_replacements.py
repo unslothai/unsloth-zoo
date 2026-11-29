@@ -6039,8 +6039,7 @@ def grpo_accumulated_loss(
                     torch.cuda.empty_cache()
                 new_logprobs, new_entropies = _score_deferred(_fused_items, _entropy_bonus_on)
             _fused_items = _fused_ent_w = None
-        # TRL's `entropy` metric, only when the loss already scored the entropies (entropy bonus / mask):
-        # a masked mean over [B, T], never another vocab pass. compute_loss pops and logs it.
+        # TRL's `entropy` metric: masked mean of already-scored entropies, never another vocab pass; compute_loss pops it.
         trainer._unsloth_grpo_entropy_mean = None
         if new_entropies is not None and new_entropies.shape == completion_mask.shape:
             with torch.no_grad():
