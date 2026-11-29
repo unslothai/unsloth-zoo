@@ -1695,6 +1695,18 @@ def test_text_messages_row_renders_with_its_tools_and_chat_template_kwargs(field
     assert tokens == [9, 30, 5, 10, 1, 2, 20, 3, 4]
 
 
+def test_text_conversational_prompt_completion_renders_one_conversation():
+    row = {
+        "prompt": [{"role": "user", "content": "1 2"}],
+        "completion": [{"role": "assistant", "content": "3 4"}],
+        "tools": [{"type": "function"}],
+    }
+
+    tokens = _trained_text_tokens(row, completion_only_loss=False)
+
+    assert tokens == [9, 30, 10, 1, 2, 20, 3, 4]
+
+
 class _AssistantMaskTokenizer:
     chat_template = "{{ messages }}"
     eos_token_id = None
