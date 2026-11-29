@@ -632,40 +632,44 @@ _GLIBC_TRIM_THRESHOLD, _GLIBC_MMAP_MAX = 128 * 1024, 65536
 _PRELOADED_ALLOCATORS = ("jemalloc", "tcmalloc", "mimalloc", "hoard", "snmalloc")
 _GLIBC_MALLOC_ENV = ("MALLOC_MMAP_MAX_", "MALLOC_MMAP_THRESHOLD_", "MALLOC_TRIM_THRESHOLD_", "MALLOC_TOP_PAD_")
 _HEAP_REUSE_LOCK = threading.Lock()
+_ELIGIBLE_LOCK = threading.Lock()
 _HEAP_REUSE_DEPTH = 0
 
 
 def _heap_reuse_eligible():
-    """(libc handle or None, reason): whether glibc heap reuse may be applied in this process. Cached."""
+    """(libc handle or None, reason): whether glibc heap reuse may be applied in this process. Cached; computed
+    once under a lock and published only when complete, so a thread entering its first scope while another is
+    still probing never reads a provisional answer."""
     global _ALLOCATOR_ELIGIBLE
-    if _ALLOCATOR_ELIGIBLE is not None:
+    cached = _ALLOCATOR_ELIGIBLE
+    if cached is not None:
+        return cached
+    with _ELIGIBLE_LOCK:
+        if _ALLOCATOR_ELIGIBLE is None:
+            _ALLOCATOR_ELIGIBLE = _probe_heap_reuse()
         return _ALLOCATOR_ELIGIBLE
-    _ALLOCATOR_ELIGIBLE = (None, "not Linux")
+
+
+def _probe_heap_reuse():
     if not sys.platform.startswith("linux"):
-        return _ALLOCATOR_ELIGIBLE
+        return (None, "not Linux")
     if os.environ.get("UNSLOTH_CPU_HEAP_REUSE", "1").strip() == "0":
-        _ALLOCATOR_ELIGIBLE = (None, "UNSLOTH_CPU_HEAP_REUSE=0")
-        return _ALLOCATOR_ELIGIBLE
+        return (None, "UNSLOTH_CPU_HEAP_REUSE=0")
     if any(os.environ.get(k, "").strip() for k in _GLIBC_MALLOC_ENV) or "glibc.malloc." in os.environ.get("GLIBC_TUNABLES", ""):
-        _ALLOCATOR_ELIGIBLE = (None, "glibc malloc tuned by the environment")
-        return _ALLOCATOR_ELIGIBLE
+        return (None, "glibc malloc tuned by the environment")
     preload = os.environ.get("LD_PRELOAD", "").lower()
     if any(name in preload for name in _PRELOADED_ALLOCATORS):
-        _ALLOCATOR_ELIGIBLE = (None, "another allocator is preloaded")
-        return _ALLOCATOR_ELIGIBLE
+        return (None, "another allocator is preloaded")
     try:
         if platform.libc_ver()[0] != "glibc":
-            _ALLOCATOR_ELIGIBLE = (None, "not glibc")
-            return _ALLOCATOR_ELIGIBLE
+            return (None, "not glibc")
         import ctypes
         libc = ctypes.CDLL("libc.so.6")
         libc.mallopt.argtypes, libc.mallopt.restype = (ctypes.c_int, ctypes.c_int), ctypes.c_int
         libc.malloc_trim.argtypes, libc.malloc_trim.restype = (ctypes.c_size_t,), ctypes.c_int
     except Exception as e:
-        _ALLOCATOR_ELIGIBLE = (None, f"mallopt unavailable: {type(e).__name__}")
-        return _ALLOCATOR_ELIGIBLE
-    _ALLOCATOR_ELIGIBLE = (libc, "glibc heap reuse")
-    return _ALLOCATOR_ELIGIBLE
+        return (None, f"mallopt unavailable: {type(e).__name__}")
+    return (libc, "glibc heap reuse")
 
 
 def _engage_heap_reuse(libc):

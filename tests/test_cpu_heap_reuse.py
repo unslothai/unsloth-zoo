@@ -183,6 +183,32 @@ def test_scope_end_returns_freed_heap_to_the_os():
     assert after - base < 100, (base, peak, inside, after)
 
 
+def test_eligibility_is_published_only_when_complete(monkeypatch):
+    # Two threads entering their first scope at once: the second waits for the first's probe instead of reading
+    # a provisional "not eligible" and running its training outside the reference count.
+    import threading
+    import time
+    from unsloth_zoo.cpu import runtime
+    started, results = threading.Event(), []
+    probes = []
+
+    def slow_probe():
+        probes.append(1)
+        started.set()
+        time.sleep(0.3)
+        return ("libc", "glibc heap reuse")
+
+    monkeypatch.setattr(runtime, "_ALLOCATOR_ELIGIBLE", None)
+    monkeypatch.setattr(runtime, "_probe_heap_reuse", slow_probe)
+    first = threading.Thread(target = lambda: results.append(runtime._heap_reuse_eligible()))
+    first.start()
+    started.wait(5)
+    results.append(runtime._heap_reuse_eligible())
+    first.join(5)
+    assert results == [("libc", "glibc heap reuse")] * 2, results
+    assert probes == [1]
+
+
 def test_scopes_nest_and_settings_change_only_at_the_outermost(monkeypatch):
     from unsloth_zoo.cpu import runtime
     calls = []
