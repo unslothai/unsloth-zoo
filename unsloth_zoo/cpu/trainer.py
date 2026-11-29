@@ -412,6 +412,32 @@ def _patch_cpu_autocast_cache(trainer_cls):
     trainer_cls.autocast_smart_context_manager = autocast_smart_context_manager
 
 
+def _patch_cpu_bf16_stochastic_rounding(trainer_cls):
+    """bfloat16 weights (full finetuning when float32 master weights do not fit, or a bfloat16 dtype asked for) take
+    stochastically rounded AdamW updates instead of round to nearest, which drops updates below half a weight's
+    spacing. UNSLOTH_BF16_STOCHASTIC_ROUNDING=0 keeps round to nearest."""
+    original = trainer_cls.create_optimizer
+    if getattr(original, "_unsloth_cpu", False):
+        return
+
+    @functools.wraps(original)
+    def create_optimizer(self, *args, **kwargs):
+        optimizer = original(self, *args, **kwargs)
+        from .stochastic_rounding import cpu_bf16_stochastic_rounding_enabled, enable_cpu_bf16_stochastic_rounding
+        inner = getattr(optimizer, "optimizer", optimizer)  # accelerate's wrapper, when already prepared
+        if cpu_bf16_stochastic_rounding_enabled() and enable_cpu_bf16_stochastic_rounding(
+                inner, seed = getattr(self.args, "seed", 3407)):
+            if not getattr(type(self), "_unsloth_cpu_sr_printed", False):
+                type(self)._unsloth_cpu_sr_printed = True
+                print("Unsloth (CPU): bfloat16 weights take stochastically rounded AdamW updates, so updates "
+                      "below a weight's bfloat16 spacing are kept on average. "
+                      "UNSLOTH_BF16_STOCHASTIC_ROUNDING=0 rounds to nearest.")
+        return optimizer
+
+    create_optimizer._unsloth_cpu = True
+    trainer_cls.create_optimizer = create_optimizer
+
+
 def _patch_cpu_num_items(trainer_cls):
     """Count num_items_in_batch with zoo's counter (the one the GPU route installs), not transformers' own.
 
@@ -985,6 +1011,7 @@ def install_cpu_training_defaults():
         _patch_cpu_fp16_accelerator(Trainer)
         _patch_cpu_preference_trainers(Trainer)
     _patch_cpu_autocast_cache(Trainer)
+    _patch_cpu_bf16_stochastic_rounding(Trainer)
     if os.environ.get("UNSLOTH_CPU_NUM_ITEMS", "1") != "0":
         _patch_cpu_num_items(Trainer)
     try:
