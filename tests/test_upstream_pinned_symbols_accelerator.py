@@ -528,6 +528,9 @@ def test_the_dequant_sees_the_real_wheel_not_the_stub(monkeypatch, tmp_path):
 
     monkeypatch.setattr(transformers, "AutoModelForCausalLM", _FakeModelLoader)
     monkeypatch.setattr(transformers, "AutoTokenizer", _FakeTokenizerLoader)
+    # The dequant saves its tokenizer through _load_mlx_tokenizer, which reads tokenizer_config.json with
+    # get_tokenizer_config before AutoTokenizer: unstubbed, "some/repo" goes to the Hub and fails online.
+    monkeypatch.setattr(loader, "_load_mlx_tokenizer", lambda *a, **k: _FakeTokenizerLoader.from_pretrained(*a, **k))
     monkeypatch.setattr(loader.tempfile, "mkdtemp", lambda **k: str(tmp_path))
 
     with _bnb_modules({"bitsandbytes": stub}):
@@ -538,6 +541,7 @@ def test_the_dequant_sees_the_real_wheel_not_the_stub(monkeypatch, tmp_path):
         assert seen["model_load"] is real, (
             "the dequant ran against the stub, so it never entered the lift"
         )
+        assert "tokenizer_load" in seen, "the dequant never saved a tokenizer"
         assert sys.modules["bitsandbytes"] is stub, "the stub was not put back"
 
 
