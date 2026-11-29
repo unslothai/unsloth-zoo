@@ -18,12 +18,29 @@
 spacing still moves it on average (stochastic rounding), where torch's fused AdamW rounds it away. Norm weights at
 1.0 under lr 2e-5 are the extreme case: round to nearest never moves one."""
 
+import subprocess
+import sys
+
 import pytest
 import torch
 
 pytest.importorskip("transformers")
 if not hasattr(torch, "_fused_adamw_"):
     pytest.skip("torch without fused AdamW", allow_module_level = True)
+
+
+def _bf16_matmul_runs():
+    """bfloat16 matmuls die with an illegal instruction on some CPUs (Windows x64 torch on AVX2 AMD): probe in a
+    child, as the CPU loader does before it picks bfloat16."""
+    code = "import torch; a = torch.ones(16, 16, dtype = torch.bfloat16); print(float((a @ a).sum()))"
+    try:
+        return subprocess.run([sys.executable, "-c", code], capture_output = True, timeout = 300).returncode == 0
+    except Exception:
+        return False
+
+
+if not _bf16_matmul_runs():
+    pytest.skip("bfloat16 matmul does not run on this CPU", allow_module_level = True)
 
 
 def _train(tmp_path, monkeypatch, steps = 20):
