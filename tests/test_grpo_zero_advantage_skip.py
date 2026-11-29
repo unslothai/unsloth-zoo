@@ -185,13 +185,14 @@ def test_keep_rows_helper():
     assert rr.grpo_zero_advantage_keep(adv, 6).tolist() == [1, 3]
     # Whole groups only (PrefixGrouper layout): group [0, 1] has a nonzero row, [4, 5] is all zero.
     assert rr.grpo_zero_advantage_keep(adv, 6, group_size = 2).tolist() == [0, 1, 2, 3]
-    # Every row zero: one row is still scored, so the forward / backward run.
-    assert rr.grpo_zero_advantage_keep(torch.zeros(4), 4).tolist() == [0]
+    assert rr.grpo_zero_advantage_keep(torch.zeros(4), 4).tolist() == [0, 1]
     # Nothing to drop, NaN is not zero, a near zero is not zero, token-level advantages need all zeros.
     assert rr.grpo_zero_advantage_keep(torch.ones(3), 3) is None
-    assert rr.grpo_zero_advantage_keep(torch.tensor([float("nan"), 0.0]), 2).tolist() == [0]
-    assert rr.grpo_zero_advantage_keep(torch.tensor([1e-30, 0.0]), 2).tolist() == [0]
-    assert rr.grpo_zero_advantage_keep(torch.tensor([[0.0, 0.0], [0.0, 1.0]]), 2).tolist() == [1]
+    assert rr.grpo_zero_advantage_keep(torch.tensor([float("nan"), 0.0, 0.0]), 3).tolist() == [0, 1]
+    assert rr.grpo_zero_advantage_keep(torch.tensor([1e-30, 0.0, 0.0]), 3).tolist() == [0, 1]
+    assert rr.grpo_zero_advantage_keep(torch.tensor([[0.0, 0.0], [0.0, 1.0], [0.0, 0.0]]), 3).tolist() == [0, 1]
+    # Two rows: a second row is always kept, so nothing is dropped.
+    assert rr.grpo_zero_advantage_keep(torch.tensor([1e-30, 0.0]), 2) is None
     assert rr.grpo_zero_advantage_keep(torch.zeros(3), 4) is None
     assert rr.grpo_zero_advantage_keep(None, 4) is None
 
@@ -366,13 +367,14 @@ def test_accumulated_loss_keeps_whole_groups_for_the_prefix_grouper(monkeypatch)
     adv = torch.tensor([0.0, 1.0, 0.0, 0.0, 0.0, 0.0])   # row 0 is zero inside a non-degenerate group
     _, _, calls, _ = _run(monkeypatch, adv, use_vllm = False, correction = False, prefix_grouper = "1")
     assert calls == [2]
+    # One scored row keeps a zero-advantage partner.
     _, _, calls, _ = _run(monkeypatch, adv, use_vllm = False, correction = False, prefix_grouper = "0")
-    assert calls == [1]
+    assert calls == [2]
 
 
-def test_all_rows_zero_still_runs_one_row(monkeypatch):
+def test_all_rows_zero_still_runs_two_rows(monkeypatch):
     out, grads, calls, _ = _run(monkeypatch, torch.zeros(6), old = _score_old(_Model()))
-    assert calls == [1]
+    assert calls == [2]
     assert float(out[0]) == 0.0 and all(float(g.abs().sum()) == 0.0 for g in grads.values())
 
 
