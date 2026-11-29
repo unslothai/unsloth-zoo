@@ -438,6 +438,26 @@ def _patch_cpu_bf16_stochastic_rounding(trainer_cls):
     trainer_cls.create_optimizer = create_optimizer
 
 
+def _patch_cpu_clip_fold(trainer_cls):
+    """max_grad_norm clipping folded into the fused AdamW step's grad_scale (clip_fold.py): no separate multiply
+    pass over every gradient. UNSLOTH_CPU_CLIP_FOLD=0 keeps torch's clip."""
+    original = trainer_cls.create_optimizer
+    if getattr(original, "_unsloth_cpu_clip_fold", False):
+        return
+
+    @functools.wraps(original)
+    def create_optimizer(self, *args, **kwargs):
+        optimizer = original(self, *args, **kwargs)
+        from .clip_fold import cpu_clip_fold_enabled, enable_cpu_clip_fold_step, install_cpu_clip_fold
+        if cpu_clip_fold_enabled() and enable_cpu_clip_fold_step(getattr(optimizer, "optimizer", optimizer)):
+            install_cpu_clip_fold(self)
+        return optimizer
+
+    create_optimizer._unsloth_cpu = True
+    create_optimizer._unsloth_cpu_clip_fold = True
+    trainer_cls.create_optimizer = create_optimizer
+
+
 def _patch_cpu_heap_reuse(trainer_cls):
     """glibc heap reuse (runtime.cpu_heap_reuse) while Trainer.train runs, so a step reuses the previous step's
     freed buffers instead of faulting in fresh pages. Scoped, not process-wide: after train() glibc's defaults
@@ -1029,6 +1049,7 @@ def install_cpu_training_defaults():
         _patch_cpu_preference_trainers(Trainer)
     _patch_cpu_autocast_cache(Trainer)
     _patch_cpu_bf16_stochastic_rounding(Trainer)
+    _patch_cpu_clip_fold(Trainer)
     _patch_cpu_heap_reuse(Trainer)
     if os.environ.get("UNSLOTH_CPU_NUM_ITEMS", "1") != "0":
         _patch_cpu_num_items(Trainer)
