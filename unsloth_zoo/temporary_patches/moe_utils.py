@@ -2774,8 +2774,7 @@ _ROCM_UNSLOTH_TRITON_ARCHS = ("gfx1151",)
 
 
 def _moe_home_index():
-    """CUDA index of the card the process-wide MoE flags describe (_grouped_mm_home), so a later current-device
-    switch on a mixed host does not move the backend choice; None (the current card) when there is no home."""
+    """CUDA index of the home card, not the current device (which can move on a mixed host); None if no CUDA home."""
     try:
         home = _grouped_mm_home()
     except Exception:

@@ -14,8 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Auto MoE backend gates read the card the process-wide MoE flags were probed on, not the current one."""
-
 import os
 import types
 
@@ -30,7 +28,6 @@ def test_imports_this_tree():
 
 
 def _mixed_host(monkeypatch, home):
-    # Home card 1 is an A100 (sm80, gfx1151 under ROCm); the current card 0 a T4 (sm75, gfx1100).
     monkeypatch.setattr(M, "_grouped_mm_home", lambda: home)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
@@ -52,7 +49,7 @@ def test_triton_beats_loop_on_the_home_card(monkeypatch):
     monkeypatch.setattr(M, "is_rocm_torch", lambda t: False)
     _mixed_host(monkeypatch, torch.device("cuda", 1))
     assert M._unsloth_triton_beats_loop() is True
-    # No home yet: the current card, as before.
+    # No home yet: falls back to the current card.
     _mixed_host(monkeypatch, None)
     assert M._unsloth_triton_beats_loop() is False
 
