@@ -4849,7 +4849,9 @@ def grpo_accumulated_loss(
 
         # The whole micro-batch, before the zero-advantage skip drops rows: PrefixGrouper's early compile below
         # judges it, not the rows a mostly zero-advantage step keeps.
-        _pg_warm_src = (input_ids, left_pad_tokens_per_prompt, -(-total_rows // max(B, 1)) * input_ids.shape[1])
+        _pg_warm_src = None
+        if pixel_values is None:   # PrefixGrouper is text only (vision paths have no left-pad counts here)
+            _pg_warm_src = (input_ids, left_pad_tokens_per_prompt, -(-total_rows // max(B, 1)) * input_ids.shape[1])
         # Skip zero-advantage rows (beta = 0, no entropy). Off for vision, rollout-logps pi_old, DeepSpeed /
         # FSDP (collective forwards), random forwards (masks shift) and MoE (None grads change AdamW).
         _row_keep = None
@@ -5191,6 +5193,7 @@ def grpo_accumulated_loss(
         if (
             _pg_engage
             and _pg_layout is None
+            and _pg_warm_src is not None
             and input_ids.is_cuda
             and not getattr(unwrapped_model, "_unsloth_prefix_grouper_warmed", False)
             and os.environ.get("UNSLOTH_GRPO_PREFIX_GROUPER_WARMUP", "1").lower() not in ("0", "false", "no", "off")
