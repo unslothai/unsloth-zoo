@@ -50,6 +50,8 @@ def spoof(monkeypatch):
         monkeypatch.setattr(torch.cuda, "device", lambda *a, **k: contextlib.nullcontext())
         monkeypatch.setattr(gguf_ops, "is_rocm_torch", lambda *a, **k: False)
         monkeypatch.setattr(gguf_ops, "_triton_ok", lambda t: True)
+        # Triton >= 3.3 (lowers tl.dot on sm100 / sm120), whatever is installed: the routing under test is per arch
+        monkeypatch.setattr(gguf_ops, "_OLD_TRITON", False)
         monkeypatch.setattr(gguf_ops, "_mm_launch", mm)
         monkeypatch.setattr(gguf_ops, "_gemv_launch", gemv)
         monkeypatch.setattr(gguf_ops, "_dequantize_impl", deq)
