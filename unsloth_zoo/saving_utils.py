@@ -1912,7 +1912,9 @@ def _trained_merge_base(lora_stats, W, role, expert_idx = None):
             f"checkpoint tensor it replaces has shape {tuple(W.shape)}. The merge was stopped rather than "
             "export weights the adapter was not trained on."
         )
-    return base
+    # A private float32 copy: the hook may hand back the live stack (or a view of it), and the fused helpers add the
+    # delta in place, which would otherwise write into the model and accumulate on every later merge.
+    return base.detach().to(torch.float32, copy = True)
 pass
 
 

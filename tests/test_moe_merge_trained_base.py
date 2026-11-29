@@ -136,3 +136,23 @@ def test_chained_expert_wrappers_keep_their_experts_module():
     assert {s.parameter_name for s in stats} == {"gate_up_proj", "down_proj"}
     assert all(s.experts_module is experts for s in stats)
     assert any(s.module is None for s in stats)  # the outer wrapper: why experts_module is needed
+
+
+def test_the_hooks_live_tensor_is_never_modified_by_the_merge(monkeypatch):
+    """The hook may return the live float32 stack itself; the in-place fused merge must not write into it (a merge
+    on the stack's own device in its own dtype makes no copy of its own)."""
+    monkeypatch.setattr(SU, "_active_merge_device", lambda: "cpu")
+    torch.manual_seed(4)
+    live = torch.randn(E, 2 * I, H)
+    keep = live.clone()
+    A, B = torch.randn(E * r, H), torch.randn(2 * I, E * r)
+    stats = _stats(A, B, lambda *a, **k: live)
+    first = _merge_moe_fused_gate_up_expert(live.clone(), stats, torch.float32)
+    second = _merge_moe_fused_gate_up_expert(live.clone(), stats, torch.float32)
+    assert torch.equal(live, keep)
+    assert torch.equal(first, second)
+    Ws = torch.randn(I, H)
+    live2 = Ws * 0.5
+    keep2 = live2.clone()
+    _merge_moe_gate_expert(Ws, _stats(A, B, lambda *a, **k: live2), 0, E, torch.float32)
+    assert torch.equal(live2, keep2)
