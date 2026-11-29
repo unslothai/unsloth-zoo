@@ -164,8 +164,6 @@ def test_complex_gradient_keeps_torch_path(patched):
 
 
 def test_public_get_total_norm_is_patched(patched):
-    """torch.nn.utils.get_total_norm is torch's _get_total_norm bound at import: it gets the same patch, so callers
-    of the public function (accelerate >= 1.16) get the accurate norm."""
     import torch.nn.utils as nn_utils
     if not hasattr(nn_utils, "get_total_norm"):
         pytest.skip("torch without the public get_total_norm")
@@ -175,7 +173,6 @@ def test_public_get_total_norm_is_patched(patched):
 
 
 def test_public_get_total_norm_left_alone_when_wrapped(monkeypatch):
-    """Another wrapper already on torch.nn.utils.get_total_norm is not replaced."""
     import torch.nn.utils as nn_utils
     if not hasattr(nn_utils, "get_total_norm"):
         pytest.skip("torch without the public get_total_norm")
@@ -191,8 +188,6 @@ def test_public_get_total_norm_left_alone_when_wrapped(monkeypatch):
 
 
 def test_accelerator_clip_gets_the_accurate_norm(patched):
-    """Trainer clips through accelerate: whether it calls clip_grad_norm_ (accelerate < 1.16) or the public
-    get_total_norm / clip_grads_with_norm_ (>= 1.16), the norm is the patched one and the gradients are clipped."""
     accelerate = pytest.importorskip("accelerate")
     accelerator = accelerate.Accelerator(cpu = True)
     params = [torch.nn.Parameter(torch.zeros_like(t)) for t in _grads()]
