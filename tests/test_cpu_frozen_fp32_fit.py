@@ -1,4 +1,4 @@
-"""x86 without native bf16 (Windows, and Linux with AVX-512): a bf16 checkpoint's frozen projections stay float32 when
+"""Apple Silicon and x86 without native bf16 (Windows, and Linux with AVX-512): a bf16 checkpoint's frozen projections stay float32 when
 the float32 model fits in a quarter of the free RAM (no per-call upcast), bf16-stored otherwise and on other hosts;
 UNSLOTH_CPU_FROZEN_BF16 still decides."""
 import pytest
@@ -159,7 +159,7 @@ def _clear_machine_cache():
         cached.cache_clear()
 
 
-def test_fp32_frozen_storage_pays_on_windows_x86_and_avx512_linux(monkeypatch):
+def test_fp32_frozen_storage_pays_on_windows_x86_avx512_linux_and_apple_silicon(monkeypatch):
     from unsloth_zoo.cpu import loader
     monkeypatch.undo()  # the real check, not the autouse stand-in
     avx512 = frozenset({"avx2", "avx512f", "avx512bw"})
@@ -175,7 +175,8 @@ def test_fp32_frozen_storage_pays_on_windows_x86_and_avx512_linux(monkeypatch):
             ("linux", "x86_64", "linux-x86_64", frozenset(), False),
             ("linux", "aarch64", "linux-aarch64", frozenset({"asimd", "avx512f"}), False),
             ("darwin", "x86_64", "macosx-10.9-x86_64", avx512, False),
-            ("darwin", "arm64", "macosx-11.0-arm64", frozenset(), False),
+            ("darwin", "arm64", "macosx-11.0-arm64", frozenset(), True),    # Apple Silicon: no per-call upcast
+            ("darwin", "aarch64", "macosx-11.0-arm64", frozenset(), True),
         ):
             _host(monkeypatch, plat, machine, build, flags)
             assert loader._fp32_frozen_storage_pays() is expected, (plat, machine, build, sorted(flags))
