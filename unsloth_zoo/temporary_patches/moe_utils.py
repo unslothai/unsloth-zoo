@@ -2774,13 +2774,24 @@ def _select_moe_backend():
 _ROCM_UNSLOTH_TRITON_ARCHS = ("gfx1151",)
 
 
+def _moe_home_index():
+    """CUDA index of the home card, not the current device (which can move on a mixed host); None if no CUDA home."""
+    try:
+        home = _grouped_mm_home()
+    except Exception:
+        home = None
+    if home is not None and home.type == "cuda" and home.index is not None:
+        return home.index
+    return None
+
+
 def _rocm_arch_prefers_unsloth_triton():
     if not is_rocm_torch(torch):
         return False
     try:
         if not torch.cuda.is_available():
             return False
-        arch = str(getattr(torch.cuda.get_device_properties(torch.cuda.current_device()), "gcnArchName", "") or "")
+        arch = str(getattr(torch.cuda.get_device_properties(_moe_home_index()), "gcnArchName", "") or "")
     except Exception:
         return False
     return arch.split(":", 1)[0] in _ROCM_UNSLOTH_TRITON_ARCHS
@@ -2791,7 +2802,7 @@ def _unsloth_triton_beats_loop():
     if is_rocm_torch(torch):
         return True
     try:
-        return torch.cuda.get_device_capability()[0] >= 8
+        return torch.cuda.get_device_capability(_moe_home_index())[0] >= 8
     except Exception:
         return True
 
