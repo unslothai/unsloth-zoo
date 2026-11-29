@@ -435,3 +435,45 @@ def test_a_head_holding_a_raw_parameter_is_still_refused():
     peft_model = get_peft_model(model, LoraConfig(r=4, target_modules=["query"], task_type="SEQ_CLS"))
     with pytest.raises(RuntimeError, match="do not match"):
         create_lora_statistics(peft_model)
+
+
+@pytest.mark.parametrize("labels", [
+    {0: "spam", 1: "ham"},                 # relabelled: exported the base's names
+    {0: "spam", 1: "ham", 2: "other"},     # resized: the export did not load
+], ids=["relabelled", "resized"])
+@pytest.mark.parametrize("family, head, target", [
+    ("Roberta", "classifier", "query"),
+    ("Bart", "classification_head", "q_proj"),
+])
+def test_a_composite_head_the_base_holds_exports_the_trained_labels(tmp_path, family, head, target, labels):
+    import transformers
+    from transformers import AutoModelForSequenceClassification
+    from peft import LoraConfig, get_peft_model
+
+    H.set_offline_cpu_env()
+    base, out = str(tmp_path / "base"), str(tmp_path / "out")
+    if family == "Bart":
+        config = transformers.BartConfig(
+            vocab_size=64, d_model=32, encoder_layers=1, decoder_layers=1, encoder_ffn_dim=64,
+            decoder_ffn_dim=64, encoder_attention_heads=4, decoder_attention_heads=4)
+    else:
+        config = _composite_head_config(family)
+    config.id2label, config.label2id = {0: "neg", 1: "pos"}, {"neg": 0, "pos": 1}
+    torch.manual_seed(H.SEED)
+    getattr(transformers, family + "ForSequenceClassification")(config).save_pretrained(base)
+    model = AutoModelForSequenceClassification.from_pretrained(
+        base, id2label=labels, label2id={v: k for k, v in labels.items()}, ignore_mismatched_sizes=True)
+    model.config._name_or_path = base
+    peft_model = get_peft_model(model, LoraConfig(
+        r=4, target_modules=[target], modules_to_save=[head], task_type="SEQ_CLS"))
+    H.seed_lora(peft_model)
+
+    H.run_merge(peft_model, base, out, save_dtype=torch.float32)
+
+    data = _exported_config(out)
+    assert data["id2label"] == {str(k): v for k, v in labels.items()}
+    assert data["label2id"] == {v: k for k, v in labels.items()}
+    reloaded = AutoModelForSequenceClassification.from_pretrained(out, local_files_only=True)
+    trained = getattr(peft_model.base_model.model, head).modules_to_save["default"].state_dict()
+    for key, tensor in trained.items():
+        assert torch.equal(getattr(reloaded, head).state_dict()[key], tensor), key
