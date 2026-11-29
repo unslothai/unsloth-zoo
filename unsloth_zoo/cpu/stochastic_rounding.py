@@ -36,6 +36,7 @@ __all__ = ["enable_cpu_bf16_stochastic_rounding", "cpu_bf16_stochastic_rounding_
 
 import functools
 import os
+import types
 
 import torch
 
@@ -86,6 +87,8 @@ def _tracked(p, state):
     """A CPU bfloat16 weight the fused step can take: contiguous, its gradient and moments bfloat16 and alike."""
     g = p.grad
     if g is None or p.dtype != torch.bfloat16 or p.device.type != "cpu" or not p.is_contiguous():
+        return False
+    if hasattr(p, "_local_tensor") or hasattr(g, "_local_tensor"):  # DTensor shards keep the optimizer's step
         return False
     if g.dtype != torch.bfloat16 or g.is_sparse or g.shape != p.shape or not g.is_contiguous():
         return False
@@ -174,21 +177,22 @@ def enable_cpu_bf16_stochastic_rounding(optimizer, seed = 3407):
     original = optimizer.step
 
     @functools.wraps(original)
-    def step(closure = None):
+    def step(self, closure = None):
         loss = None
         if closure is not None:
             with torch.enable_grad():
                 loss = closure()
         if not cpu_bf16_stochastic_rounding_enabled():
-            return original()  # closure already ran
+            original()  # the closure already ran
+            return loss
         taken = []
-        for group in optimizer.param_groups:
-            for p in group["params"]:
-                if _tracked(p, optimizer.state.get(p, {})):
-                    _step_bf16_weight(optimizer, p, indices.setdefault(id(p), len(indices)), group, seed)
-                    taken.append((p, p.grad))
-                    p.grad = None  # torch's step skips weights without a gradient
         try:
+            for group in optimizer.param_groups:
+                for p in group["params"]:
+                    if _tracked(p, optimizer.state.get(p, {})):
+                        _step_bf16_weight(optimizer, p, indices.setdefault(id(p), len(indices)), group, seed)
+                        taken.append((p, p.grad))
+                        p.grad = None  # torch's step skips weights without a gradient
             original()  # the rest, and the step hooks / scheduler bookkeeping torch's step runs
         finally:
             for p, grad in taken:
@@ -197,6 +201,7 @@ def enable_cpu_bf16_stochastic_rounding(optimizer, seed = 3407):
         optimizer.__dict__["_unsloth_cpu_sr_weights"] = len(taken)
         return loss
 
-    optimizer.step = step
+    # A bound method, as torch's LR schedulers re-wrap `optimizer.step.__func__`.
+    optimizer.step = types.MethodType(step, optimizer)
     setattr(optimizer, _MARK, True)
     return True

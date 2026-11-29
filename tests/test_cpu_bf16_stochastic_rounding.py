@@ -208,3 +208,15 @@ def test_not_installed_without_cpu_bfloat16_weights():
     assert sr.enable_cpu_bf16_stochastic_rounding(opt) is False
     opt = torch.optim.SGD([torch.nn.Parameter(torch.randn(8, dtype = torch.bfloat16))], lr = 0.1)
     assert sr.enable_cpu_bf16_stochastic_rounding(opt) is False
+
+
+def test_lr_scheduler_wraps_the_step():
+    # torch's LR schedulers re-wrap optimizer.step.__func__: the installed step must be a bound method.
+    p = torch.nn.Parameter(torch.ones(1 << 12, dtype = torch.bfloat16))
+    opt = _adamw([p], 1e-3)
+    scheduler = torch.optim.lr_scheduler.LambdaLR(opt, lambda epoch: 0.5)
+    p.grad = torch.full_like(p, -1.0)
+    opt.step()
+    scheduler.step()
+    assert getattr(opt, "_opt_called", False) and opt._unsloth_cpu_sr_steps == 1
+    assert sr.enable_cpu_bf16_stochastic_rounding(opt) is True  # idempotent on the re-wrapped step
