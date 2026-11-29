@@ -763,6 +763,71 @@ def patch_cpu_bf16_sdpa_fp32():
     return True
 
 
+SDPA_CAUSAL_PAD_ENGAGED = [0]
+# Key blocks (512) above the diagonal are skipped only under is_causal: from 513 keys there is one to skip.
+_CAUSAL_PAD_MIN_KEYS = 513
+_CAUSAL_PAD_LAST = [None, None]  # [weakref to last mask checked, verdict]: one check per forward, not per layer
+
+
+def _causal_pad_wanted():
+    return os.environ.get("UNSLOTH_CPU_SDPA_CAUSAL_PAD", "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+def _is_causal_right_pad_mask(mask, q_len, k_len):
+    """Right-padded causal mask? is_causal matches on real rows; padded rows differ, so they must carry no loss."""
+    if not (isinstance(mask, torch.Tensor) and mask.dtype == torch.bool and mask.dim() == 4 and mask.device.type == "cpu"
+            and q_len == k_len and k_len >= _CAUSAL_PAD_MIN_KEYS and mask.shape[1] == 1
+            and mask.shape[-2] == q_len and mask.shape[-1] == k_len) or isinstance(mask, torch.fx.Proxy):
+        return False
+    if torch.compiler.is_compiling():
+        return False
+    # Inference tensors have no version counter, so their verdict is never cached.
+    version = None if mask.is_inference() else mask._version
+    last, verdict = _CAUSAL_PAD_LAST
+    if version is not None and last is not None and last() is mask and verdict[1] == version:
+        return verdict[0]
+    valid = mask[:, 0, -1, :]  # last query row sees every non-padding key
+    lengths = valid.sum(-1)
+    ok = bool((lengths > 0).all()) and torch.equal(valid, torch.arange(k_len) < lengths[:, None])
+    if ok:
+        causal = torch.ones(q_len, k_len, dtype = torch.bool).tril_()
+        ok = torch.equal(mask[:, 0], causal[None] & valid[:, None, :])
+    if version is not None:
+        import weakref
+        _CAUSAL_PAD_LAST[0], _CAUSAL_PAD_LAST[1] = weakref.ref(mask), (ok, version)
+    return ok
+
+
+def patch_cpu_sdpa_causal_right_pad():
+    """Run right-padded full-sequence CPU attention as is_causal; UNSLOTH_CPU_SDPA_CAUSAL_PAD=0 disables it."""
+    if not _causal_pad_wanted():
+        return False
+    try:
+        from transformers.integrations import sdpa_attention
+        from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+        original = ALL_ATTENTION_FUNCTIONS["sdpa"]
+    except Exception:
+        return False
+    if getattr(original, "_unsloth_cpu_causal_pad", False):
+        return True
+
+    @functools.wraps(original)
+    def sdpa_attention_forward(module, query, key, value, attention_mask, *args, **kwargs):
+        if (isinstance(query, torch.Tensor) and isinstance(key, torch.Tensor) and query.device.type == "cpu"
+                and not args and kwargs.get("is_causal", None) in (None, True) and getattr(module, "is_causal", True)
+                and kwargs.get("position_bias", None) is None and not kwargs.get("dropout", 0.0)
+                and _is_causal_right_pad_mask(attention_mask, query.shape[-2], key.shape[-2])):
+            SDPA_CAUSAL_PAD_ENGAGED[0] += 1
+            attention_mask = None  # transformers then passes is_causal = True (q_length > 1, module.is_causal)
+        return original(module, query, key, value, attention_mask, *args, **kwargs)
+
+    sdpa_attention_forward._unsloth_cpu_causal_pad = True
+    ALL_ATTENTION_FUNCTIONS["sdpa"] = sdpa_attention_forward
+    if getattr(sdpa_attention, "sdpa_attention_forward", None) is original:
+        sdpa_attention.sdpa_attention_forward = sdpa_attention_forward
+    return True
+
+
 # torch's CPU 2-norm of one float32 tensor sums every square into float32 partials: on a 151936 x 1024 embedding
 # gradient it is 2% off the float64 norm (6e-5 at 3072 x 1024) and runs at ~10 GB/s. One float32 norm per row (a
 # row is at most a few thousand elements) combined in float64 is accurate to 1e-9 and reads the gradient faster.
