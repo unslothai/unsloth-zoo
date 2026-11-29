@@ -46,6 +46,11 @@ import types
 
 # fp32 bounds assume IEEE fp32 matmuls; mlx reads this once, and its own test suite disables TF32 the same way.
 os.environ["MLX_ENABLE_TF32"] = "0"
+# A test worker runs thousands of unrelated workloads in one process. glibc heap reuse (fit_cpu_allocator, set by
+# install_cpu_training_defaults and on `import unsloth` on CPU) never trims or mmaps, so every size a test ever
+# freed stays resident and the worker grows far past any one test's peak: 11.9 GB against 3.5 GB over this suite,
+# which runs a 16 GB CI runner out of memory. tests/test_cpu_heap_reuse.py checks the allocator in subprocesses.
+os.environ.setdefault("UNSLOTH_CPU_HEAP_REUSE", "0")
 
 
 def _has_real_accelerator() -> bool:
