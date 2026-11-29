@@ -272,6 +272,8 @@ def test_deepseek_v4_clef_defaults_adapt_attention_without_stacked_experts(targe
 
     with pytest.raises(ValueError, match = "stacked experts"):
         _decoder_for_training(pipeline, False, 4, 4, ["all-linear", "switch_mlp"])
+    with pytest.raises(ValueError, match = "No MLX LoRA target modules"):
+        _decoder_for_training(pipeline, False, 4, 4, targets, finetune_attention_modules = False)
     _decoder_for_training(pipeline, False, 4, 4, targets)
 
     adapted = {path for path, module in model.named_modules() if "lora_a" in module}
