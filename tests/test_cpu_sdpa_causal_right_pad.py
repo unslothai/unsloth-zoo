@@ -13,10 +13,6 @@
 #
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""CPU full-sequence attention over a right-padded batch runs as is_causal (torch's kernel then skips the key blocks
-above the diagonal) instead of with transformers' explicit causal-and-padding mask: identical outputs on every real
-token, the same loss and gradients (to rounding) in a padded training step; left padding, packed rows, other masks, calls below
-513 keys and UNSLOTH_CPU_SDPA_CAUSAL_PAD=0 keep the mask."""
 import pytest
 import torch
 import torch.nn.functional as F
@@ -24,7 +20,6 @@ import torch.nn.functional as F
 
 @pytest.fixture
 def mapping(monkeypatch):
-    """The attention registry as models read it, starting from transformers' own function, restored after each test."""
     from transformers.integrations import sdpa_attention
     from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS, AttentionInterface
     from unsloth_zoo.cpu import ops
@@ -65,16 +60,16 @@ def test_mask_detection():
     seq = 600
     mask, _ = _mask([600, 571], seq)
     assert _is_causal_right_pad_mask(mask, seq, seq)
-    assert _is_causal_right_pad_mask(_mask([600, 600], seq)[0], seq, seq)  # no padding at all
-    assert not _is_causal_right_pad_mask(_mask([600, 571], seq, left = True)[0], seq, seq)  # left padding
-    assert not _is_causal_right_pad_mask(_mask([400, 371], 400)[0], 400, 400)  # below 513 keys: no gain
-    packed = mask.clone(); packed[:, :, 300:, :300] = False  # two packed documents in one row
+    assert _is_causal_right_pad_mask(_mask([600, 600], seq)[0], seq, seq)
+    assert not _is_causal_right_pad_mask(_mask([600, 571], seq, left = True)[0], seq, seq)
+    assert not _is_causal_right_pad_mask(_mask([400, 371], 400)[0], 400, 400)
+    packed = mask.clone(); packed[:, :, 300:, :300] = False
     assert not _is_causal_right_pad_mask(packed, seq, seq)
-    hole = mask.clone(); hole[1, 0, :, 10] = False  # interior padding
+    hole = mask.clone(); hole[1, 0, :, 10] = False
     assert not _is_causal_right_pad_mask(hole, seq, seq)
     assert not _is_causal_right_pad_mask(mask.float(), seq, seq)
-    assert not _is_causal_right_pad_mask(mask[:, :, -1:], 1, seq)  # decode step
-    # A cached verdict follows in-place edits of the same mask tensor.
+    assert not _is_causal_right_pad_mask(mask[:, :, -1:], 1, seq)
+    # A cached verdict must not outlive an in-place edit of the mask.
     assert _is_causal_right_pad_mask(mask, seq, seq)
     mask[0, 0, 5, 3] = False
     assert not _is_causal_right_pad_mask(mask, seq, seq)
@@ -107,12 +102,12 @@ def test_same_attention_on_real_tokens(mapping, dtype):
             torch.nn.functional.scaled_dot_product_attention = spy.real
         o.transpose(1, 2).backward(go)
         outs.append((o.transpose(1, 2) * real, q.grad, k.grad, v.grad))
-    assert calls == [(False, False), (True, True)]  # the patched call reached SDPA as is_causal, without the mask
+    assert calls == [(False, False), (True, True)]
     assert ops.SDPA_CAUSAL_PAD_ENGAGED[0] == 1
     (o0, dq0, dk0, dv0), (o1, dq1, dk1, dv1) = outs
     assert torch.equal(o0, o1) and torch.equal(dq0 * valid[:, None, :, None], dq1 * valid[:, None, :, None])
-    # dK / dV sum the same terms (padded query rows add exact zeros) in a kernel-dependent order: rounding only.
-    tol = 1e-6 if dtype == torch.float32 else 1e-2  # max |diff| / max |grad|: fp32 / bf16 rounding
+    # dK/dV sum the same terms in another order: compare relative error at rounding level.
+    tol = 1e-6 if dtype == torch.float32 else 1e-2
     for a, b in ((dk0, dk1), (dv0, dv1)):
         assert float((a.float() - b.float()).abs().max() / a.float().abs().max()) < tol
 
@@ -136,7 +131,6 @@ def test_kill_switch_and_other_masks(mapping, monkeypatch):
 
 
 def test_padded_training_step_identical(mapping):
-    """A tiny Qwen3 on a right-padded batch of 2 x 700 tokens: same loss and same gradients with the patch."""
     pytest.importorskip("transformers")
     from transformers import Qwen3Config, Qwen3ForCausalLM
     from unsloth_zoo.cpu import ops
@@ -163,7 +157,6 @@ def test_padded_training_step_identical(mapping):
 
 
 def test_inference_mode_mask(mapping):
-    """A padded forward under torch.inference_mode: its mask is an inference tensor without a version counter."""
     from unsloth_zoo.cpu import ops
     table, original = mapping
     assert ops.patch_cpu_sdpa_causal_right_pad() is True

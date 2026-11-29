@@ -763,13 +763,10 @@ def patch_cpu_bf16_sdpa_fp32():
     return True
 
 
-# Full-sequence attention calls whose padded-batch mask ran as is_causal instead (tests and benchmarks read it).
 SDPA_CAUSAL_PAD_ENGAGED = [0]
-# torch's CPU flash attention splits keys in blocks of 512 and skips the blocks above the diagonal only with
-# is_causal; with an explicit mask it computes and masks every block. Shorter calls gain nothing (0.98-1.02x on a
-# Xeon 6975P, Cobalt 100 and Apple M1, bf16 and fp32), so they keep the mask.
+# Key blocks (512) above the diagonal are skipped only under is_causal: from 513 keys there is one to skip.
 _CAUSAL_PAD_MIN_KEYS = 513
-_CAUSAL_PAD_LAST = [None, None]  # [weakref to the last mask checked, verdict]: one check per forward, not per layer
+_CAUSAL_PAD_LAST = [None, None]  # [weakref to last mask checked, verdict]: one check per forward, not per layer
 
 
 def _causal_pad_wanted():
@@ -777,22 +774,19 @@ def _causal_pad_wanted():
 
 
 def _is_causal_right_pad_mask(mask, q_len, k_len):
-    """True when `mask` is the boolean [batch, 1, q, k] mask transformers builds for a right-padded causal batch:
-    exactly key <= query AND key is not padding, with every row's padding after its last real token. is_causal
-    computes the same attention for every real query row (a real query never sees a later key, so never a right
-    pad), and padded query rows carry no loss, so no gradient reaches anything through them."""
+    """Right-padded causal mask? is_causal matches on real rows; padded rows differ, so they must carry no loss."""
     if not (isinstance(mask, torch.Tensor) and mask.dtype == torch.bool and mask.dim() == 4 and mask.device.type == "cpu"
             and q_len == k_len and k_len >= _CAUSAL_PAD_MIN_KEYS and mask.shape[1] == 1
             and mask.shape[-2] == q_len and mask.shape[-1] == k_len) or isinstance(mask, torch.fx.Proxy):
         return False
     if torch.compiler.is_compiling():
         return False
-    # Inference tensors (torch.inference_mode) track no version counter, so their verdict is never cached.
+    # Inference tensors have no version counter, so their verdict is never cached.
     version = None if mask.is_inference() else mask._version
     last, verdict = _CAUSAL_PAD_LAST
     if version is not None and last is not None and last() is mask and verdict[1] == version:
         return verdict[0]
-    valid = mask[:, 0, -1, :]  # the last query row sees every key that is not padding
+    valid = mask[:, 0, -1, :]  # last query row sees every non-padding key
     lengths = valid.sum(-1)
     ok = bool((lengths > 0).all()) and torch.equal(valid, torch.arange(k_len) < lengths[:, None])
     if ok:
@@ -805,14 +799,7 @@ def _is_causal_right_pad_mask(mask, q_len, k_len):
 
 
 def patch_cpu_sdpa_causal_right_pad():
-    """Full-sequence CPU attention over a right-padded batch (SFT / DPO / reward / full fine-tuning rows of
-    different lengths, and their no-grad reference forwards) runs as is_causal instead of with the explicit
-    causal-and-padding mask: the same outputs for every real token (bitwise in fp32 / bf16 micros on x86, Arm and
-    Apple M1; key / value gradients to rounding, as the kernel sums the same terms in another order), and from 513
-    keys up torch's kernel skips the key blocks above the diagonal. Forward + backward at
-    2 x 1024 tokens (Qwen3-0.6B attention): 1.31-1.42x faster on a Xeon 6975P (bf16 / fp32), Cobalt 100 (fp32,
-    the Arm path) and an Apple M1. Left padding, packed rows and any other mask keep the mask.
-    UNSLOTH_CPU_SDPA_CAUSAL_PAD=0 turns it off."""
+    """Run right-padded full-sequence CPU attention as is_causal; UNSLOTH_CPU_SDPA_CAUSAL_PAD=0 disables it."""
     if not _causal_pad_wanted():
         return False
     try:
