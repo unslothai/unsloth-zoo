@@ -1902,12 +1902,11 @@ class _Window:
             finally:
                 if self.swapper is not None:
                     self.swapper.unhold(l)
-        if any(bool(flag) for flag in differs.values()):
-            error = _ReplayAbort("a decoder recompute changed the hidden states its forward produced")
-            error.after_collectives = True   # every layer's backward ran: all ranks reach the commit vote
-            raise error
+        mismatch = any(bool(flag) for flag in differs.values())
         differs.clear()
-        # Input-side modules (a trainable embedding): their graph ends at layer 0's input, in micro-batch order.
+        # Input-side modules (a trainable embedding): their graph ends at layer 0's input, in micro-batch order. Run
+        # also when a recompute mismatched on this rank only: the other ranks run them (and any collectives their
+        # layout issues there) before the commit vote, where this rank then votes no.
         for m in range(self.n):
             if self.h0[m] is not None and g[m] is not None:
                 torch.autograd.backward(self.h0[m], g[m])
@@ -1915,6 +1914,10 @@ class _Window:
                 # micro-batch's backward there).
                 _provider_call(self.provider, "input_backward_end", m)
         self.h0 = [None] * self.n
+        if mismatch:
+            error = _ReplayAbort("a decoder recompute changed the hidden states its forward produced")
+            error.after_collectives = True   # every backward of the window ran: all ranks reach the commit vote
+            raise error
 
 
 def _record_counts(sink):

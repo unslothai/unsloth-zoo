@@ -214,6 +214,28 @@ def test_strict_backward_raises_an_error_inside_the_decoder_backward(strict):
     assert _grads(model) == {}
 
 
+def test_a_local_recompute_mismatch_runs_the_input_backward_before_rolling_back():
+    """A recompute that differs from its forward on one rank only is found after the decoder backward: that rank still
+    runs the input-side backward and its provider hooks (where the other ranks may issue collectives), then votes no
+    at commit and rolls back. (No checkpointing: the window's recompute is checked against its forward.)"""
+    model = _model()
+    model.get_base_model().gradient_checkpointing_disable()
+    batches, items = _batches(2)
+    _standard(model, batches, items)   # graphs a compiled helper builds on first use, outside the window
+    events = []
+    votes = _Votes(events)
+    real = lm._differs
+    lm._differs = lambda a, b: torch.ones((), dtype = torch.bool, device = a.device)
+    try:
+        losses, why = _run(model, batches, items, _Log(events, backward_vote = True, strict = True), agree = votes)
+    finally:
+        lm._differs = real
+    assert losses is None and "changed the hidden states" in why
+    inputs = [i for i, e in enumerate(events) if e[0] == "input_backward_end"]
+    assert len(inputs) == 2 and max(inputs) < events.index(("rollback",)) < events.index(("vote", "commit"))
+    assert [ok for ok, s in votes.calls] == [True, True, False] and _grads(model) == {}
+
+
 def test_provider_owned_decoder_hooks_are_accepted():
     model = _model()
     batches, items = _batches(2)
