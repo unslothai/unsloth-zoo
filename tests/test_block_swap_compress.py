@@ -759,3 +759,37 @@ def test_auto_stays_raw_without_room_for_the_decoders_beside_the_step_peak(monke
     assert not stats[-1]["enabled"] and stats[-1]["layers"] == 0 and not stats[-1]["auto_pending"], stats[-1]
     assert stats[-1]["auto_stall_share"] is not None
     sw.remove()
+
+
+def test_auto_frees_a_refused_scratch_and_every_decoder_reference(monkeypatch):
+    """A region the codec refuses stays raw and its host scratch is gone before the next block's is made;
+    going back to raw then drops the decoders from every host block, the refused raw one included."""
+    _require_compression()
+    import weakref
+    layers = _layers()
+    torch.manual_seed(0)
+    x = torch.randn(4, 64, layers[0].w.in_features, device = "cuda", dtype = torch.bfloat16)
+    ref, _ = _train_steps(layers, None, 8, x.clone())
+    monkeypatch.delenv("UNSLOTH_BLOCK_SWAP_COMPRESS", raising = False)
+    monkeypatch.setenv("UNSLOTH_BLOCK_SWAP_COMPRESS_AUTO_STALL", "0")
+    sw = _bs.BlockSwap(layers, [1, 3, 5], prefetch_depth = 1, device = "cuda")
+    real = C.encode_region
+    seen = []
+
+    def encode(raw, *args, **kwargs):
+        if kwargs.get("out") is None or raw.device.type != "cpu":
+            return real(raw, *args, **kwargs)
+        assert all(r() is None for r in seen), "an earlier block's scratch is still alive"
+        seen.append(weakref.ref(raw))
+        return None if len(seen) == 1 else real(raw, *args, **kwargs)
+
+    monkeypatch.setattr(C, "encode_region", encode)
+    got, stats = _train_steps(layers, sw, 6, x.clone())
+    assert len(seen) == 3 and stats[-1]["enabled"] and stats[-1]["layers"] == 2, (len(seen), stats[-1])
+    sw.hold(1)
+    sw.unhold(1)
+    assert all(b.decoders is None for b in sw.blocks), [type(b.decoders) for b in sw.blocks]
+    more, _ = _train_steps(layers, sw, 2, x.clone())
+    for step, (a, b) in enumerate(zip(ref[:6] + ref[:2], got + more)):
+        assert all(torch.equal(u, v) for u, v in zip(a, b)), step
+    sw.remove()

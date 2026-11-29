@@ -2419,6 +2419,8 @@ class BlockSwap:
                         enc = None
                     if enc is None:
                         region.copy_(scratch)
+                        # Released before the next block's copy: one raw region of host scratch at a time.
+                        del scratch
                         continue
                     parts, c = enc
                     stored = region[:c.nbytes]
@@ -2498,6 +2500,12 @@ class BlockSwap:
                 # Its decoder's staging ring and aux buffers go too.
                 b.decoders = None
                 n += 1
+        # Every host block was handed the auto decoders (raw ones too, when the codec refused their region):
+        # drop each reference so their GPU buffers go.
+        auto_decs = self._decoders
+        for b in self.blocks:
+            if getattr(b, "decoders", None) is auto_decs:
+                b.decoders = None
         self._decoders = {}
         self._compress = False
         self._compress_note = "auto, back to raw under layer-major accumulation"
