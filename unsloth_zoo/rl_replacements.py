@@ -4847,6 +4847,9 @@ def grpo_accumulated_loss(
         if _rollout_logps_as_old:
             old_logps, sampling_per_token_logps = grpo_rollout_logps_as_old(sampling_per_token_logps, old_logps)
 
+        # The whole micro-batch, before the zero-advantage skip drops rows: PrefixGrouper's early compile below
+        # judges it, not the rows a mostly zero-advantage step keeps.
+        _pg_warm_src = (input_ids, left_pad_tokens_per_prompt, -(-total_rows // max(B, 1)) * input_ids.shape[1])
         # Skip zero-advantage rows (beta = 0, no entropy). Off for vision, rollout-logps pi_old, DeepSpeed /
         # FSDP (collective forwards), random forwards (masks shift) and MoE (None grads change AdamW).
         _row_keep = None
@@ -5180,6 +5183,51 @@ def grpo_accumulated_loss(
                 os.environ["UNSLOTH_RETURN_HIDDEN_STATES"] = "1"
                 if UNSLOTH_ENABLE_LOGGING:
                     print(f"[Unsloth] GRPO PrefixGrouper (grad) disabled (fell back to packed): {_pg_err!r}", flush = True)
+        # PrefixGrouper first engages once completions get short enough to be worth it, often mid-run, and its
+        # first call compiles the flex attention kernels (block mask, no-grad forward, grad forward + backward):
+        # a 10-30 s stall at that step. The first time this batch's prompts would save enough tokens but its
+        # completions are too long, run one no-grad PG forward of it (output dropped, RNG kept) so those kernels
+        # compile now, with the other first-step graphs. UNSLOTH_GRPO_PREFIX_GROUPER_WARMUP=0 turns it off.
+        if (
+            _pg_engage
+            and _pg_layout is None
+            and input_ids.is_cuda
+            and not getattr(unwrapped_model, "_unsloth_prefix_grouper_warmed", False)
+            and os.environ.get("UNSLOTH_GRPO_PREFIX_GROUPER_WARMUP", "1").lower() not in ("0", "false", "no", "off")
+        ):
+            unwrapped_model._unsloth_prefix_grouper_warmed = True
+            _pg_warm = None
+            try:
+                from unsloth.utils.prefix_grouper import min_saved as _pg_min_saved
+                _pg_warm_ids, _pg_warm_lp, _pg_warm_cap = _pg_warm_src
+                _pg_warm = _pg_build_layout(
+                    _pg_warm_ids, logits_to_keep, _pg_pad_id, _pg_num_gen, _pg_warm_lp,
+                    apply_tokr_gate = False, max_segment_cap = _pg_sw,
+                )
+                _pg_warm_T = None if _pg_warm is None else int(_pg_warm.flat_ids.shape[1])
+                if (
+                    _pg_warm_T is not None
+                    and _pg_warm_T <= _pg_warm_cap
+                    and int((_pg_warm_ids != _pg_pad_id).sum()) - _pg_warm_T >= _pg_min_saved()
+                ):
+                    _pg_warm_dev = [_pg_warm_ids.device] if _pg_warm_ids.device.type == "cuda" else []
+                    with torch.no_grad(), torch.random.fork_rng(devices = _pg_warm_dev), autocaster:
+                        unwrapped_model(
+                            input_ids = _pg_warm.flat_ids,
+                            position_ids = _pg_warm.position_ids,
+                            prefix_seg_info = _pg_warm.prefix_seg_info,
+                            use_cache = False,
+                        )
+                    if UNSLOTH_ENABLE_LOGGING:
+                        print(f"[Unsloth] GRPO PrefixGrouper (grad) first-use kernels compiled early (T={_pg_warm_T})", flush = True)
+            except Exception as _pg_err:
+                # A compile failure already turned PG off in its kernel module; anything else leaves PG as it was.
+                if isinstance(_pg_err, torch.cuda.OutOfMemoryError):
+                    torch.cuda.empty_cache()
+                if UNSLOTH_ENABLE_LOGGING:
+                    print(f"[Unsloth] GRPO PrefixGrouper (grad) early compile skipped: {_pg_err!r}", flush = True)
+            _pg_warm = None
+        _pg_warm_src = None
 
         # ---- Sequence packing (default-on; disable with UNSLOTH_GRPO_SEQ_PACKING=0) ----
         # One varlen [1, sum L] block-diagonal forward replaces the padded [B, Lmax] loop: the exact per-row
