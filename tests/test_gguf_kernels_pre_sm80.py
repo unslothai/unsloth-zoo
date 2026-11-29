@@ -87,12 +87,12 @@ def _grouped_case(E = 6, N = 16, K = 256, counts = (5, 0, 3, 0, 0, 7)):
 
 def test_sm75_dense_leaves_the_fma_tile_kernel(spoof):
     calls = spoof((7, 5))
-    for M, want in ((1, "gemv"), (2, "mm"), (4, "mm"), (5, "deq"), (16, "deq"), (128, "deq")):
+    for M, want in ((1, "gemv"), (2, "deq"), (4, "deq"), (16, "deq"), (128, "deq"), (300, "deq")):
         x, packed, shape = _dense(M)
         got = _route(calls, lambda: gguf_linear(x, packed, T.Q4_K, shape))
         assert got[want] == 1 and sum(got.values()) == 1, (M, got)
-    # dX (x @ W, no GEMV): the tile kernel up to the same cap
-    for M, want in ((1, "mm"), (4, "mm"), (16, "deq")):
+    # dX (x @ W, no GEMV): dequantize + matmul from one row
+    for M, want in ((1, "deq"), (4, "deq"), (16, "deq")):
         gy = torch.randn(M, 32, dtype = torch.float16)
         got = _route(calls, lambda: gguf_linear_backward_input(gy, packed, T.Q4_K, shape))
         assert got[want] == 1 and sum(got.values()) == 1, (M, got)
@@ -104,6 +104,13 @@ def test_sm75_grouped_takes_chunked_dequantize(spoof, monkeypatch):
     E, N, K = shape
     got = _route(calls, lambda: gguf_grouped_mm(x, packed, T.Q4_K, shape, counts))
     assert got["mm"] == 0 and got["deq"] == 1
+    gy = torch.randn(x.shape[0], N, dtype = torch.float16)
+    got = _route(calls, lambda: gguf_grouped_mm(gy, packed, T.Q4_K, shape, counts, transpose_b = False))
+    assert got["mm"] == 0 and got["deq"] == 1
+    # inside a CUDA graph capture (no host row counts) the tile kernel stays: the fallback would decode every expert
+    monkeypatch.setattr(gguf_ops, "_no_host_sync", lambda device: True)
+    assert _route(calls, lambda: gguf_grouped_mm(x, packed, T.Q4_K, shape, counts))["mm"] == 1
+    monkeypatch.setattr(gguf_ops, "_no_host_sync", lambda device: False)
     # one expert per chunk: one dequantize per expert that has rows (3 of 6), never the whole stack
     monkeypatch.setattr(gguf_ops, "_GROUPED_CHUNK_ELEMS", N * K)
     got = _route(calls, lambda: gguf_grouped_mm(x, packed, T.Q4_K, shape, counts))

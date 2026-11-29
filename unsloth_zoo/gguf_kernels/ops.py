@@ -87,12 +87,14 @@ def _row_cap(index, big_blocks):
 
 
 # Below sm80 (T4, V100, GTX 16xx) Triton lowers tl.dot to CUDA-core FMA: the tile GEMM's PTX has no mma.sync on sm75
-# (32-64 on sm80 / sm89), so dequantize + cuBLAS (tensor cores) wins from a few rows on. There dense calls keep the
-# fused tile kernel up to _PRE_SM80_MAX_ROWS rows (one row stays on the fused GEMV, which has no tl.dot) and grouped
-# calls with host row counts dequantize experts in bounded chunks for per-expert cuBLAS GEMMs.
+# (32-64 on sm80 / sm89). On a T4 (fp16, 4096 x 4096 and 2048 x 6144, Q4_K / Q6_K / Q8_0) the tile kernel ran 10-11x
+# slower than Triton dequantize + cuBLAS from 2 rows, about 100x at 128, and its dX 1.3-3x slower even for one row;
+# the one-row GEMV (no tl.dot) stays 1.2-1.9x faster. Grouped expert stacks (Qwen3-30B-A3B, Qwen3.5-35B-A3B shapes)
+# ran 5-190x slower than per-expert cuBLAS from 32 rows. So below sm80 dense calls keep only the GEMV and grouped
+# calls dequantize their experts in bounded chunks for per-expert cuBLAS GEMMs, except inside a CUDA graph capture
+# (no host row counts: the fallback would dequantize every expert on each call).
 # UNSLOTH_GGUF_PRE_SM80_FUSED=1 keeps the fused tile kernel there as on sm80+ (128-row cap, every grouped call).
-_PRE_SM80_MAX_ROWS = 4
-_PRE_SM80_GROUPED_MAX_ROWS = 0
+_PRE_SM80_MAX_ROWS = 0
 _TENSOR_CORE_DOT = {}
 # Values per dequantized chunk of an expert stack on the grouped fallback (128 MB in 16-bit).
 _GROUPED_CHUNK_ELEMS = 1 << 26
@@ -614,11 +616,11 @@ def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b):
     out = torch.empty((M, outer), dtype = x.dtype, device = x.device)
     if M == 0:
         return out
-    # Below sm80 the FMA tile kernel stays only for a few rows (decode) and where the fallback cannot read host row
-    # counts (a CUDA graph capture), so it would dequantize every expert on each call.
+    # Below sm80 the FMA tile kernel stays only where the fallback cannot read host row counts (a CUDA graph
+    # capture), so it would dequantize every expert on each call.
     fused = _fused_ok(x, ggml_type) and x.dtype != torch.float32
     if fused and _fma_dot(x.device):
-        fused = M <= _PRE_SM80_GROUPED_MAX_ROWS or _no_host_sync(x.device)
+        fused = _no_host_sync(x.device)
     if fused:
         try:
             with torch.cuda.device(x.device):
