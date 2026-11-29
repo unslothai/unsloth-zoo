@@ -522,8 +522,6 @@ def test_kill_switch_is_read_at_call_time(monkeypatch):
 @pytest.mark.parametrize("transpose_b", [True, False])
 @pytest.mark.parametrize("chunk_experts", [16, 2])
 def test_cpu_fallback_dequantizes_only_experts_with_rows(monkeypatch, transpose_b, chunk_experts):
-    # Off CUDA the host offsets are free: only experts that got rows are decoded (windows of consecutive active
-    # experts, at most one chunk each), forward and dX equal to the whole-stack GEMM bit for bit.
     E, N, K = 16, 32, 64
     param = _toy(E = E, N = N, K = K)
     monkeypatch.setattr(mse, "_chunk_bytes", lambda: chunk_experts * N * K * 4)
@@ -548,4 +546,4 @@ def test_cpu_fallback_dequantizes_only_experts_with_rows(monkeypatch, transpose_
     want.backward(g)
     assert torch.equal(x.grad, x2.grad)
     assert sorted(set(decoded)) == [1, 2, 3, 9, 15]
-    assert len(decoded) == 2 * 5   # forward and dX, each active expert once
+    assert len(decoded) == 2 * 5

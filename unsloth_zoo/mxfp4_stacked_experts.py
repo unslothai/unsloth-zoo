@@ -125,8 +125,7 @@ def _chunked_grouped_mm(inputs, param, counts, ends, dtype, transpose):
     ends_device = None
     active = None
     if not adaptive and inputs.shape[0] and not _no_host_sync(device):
-        # Off CUDA the offsets cost no device sync: dequantize only the experts that got rows, in windows of
-        # consecutive active experts (at most `step` each), instead of the whole stack every call.
+        # Off CUDA the offsets cost no device sync: skip experts that got no rows.
         if ends is None:
             ends = torch.cumsum(counts, 0).tolist()
         active = [end > (ends[e - 1] if e else 0) for e, end in enumerate(ends)]
