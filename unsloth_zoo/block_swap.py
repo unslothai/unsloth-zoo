@@ -70,8 +70,15 @@ _PIN_RESERVE_FRACTION = 0.15
 _TIMING = os.environ.get("UNSLOTH_OFFLOAD_STATS", "1") != "0"
 # Backward leaves the first prefetch_depth swapped blocks on the card for the next forward (0 = release them).
 _KEEP_BOTTOM = os.environ.get("UNSLOTH_OFFLOAD_KEEP_FIRST", "1") != "0"
-# Lossless bf16 compression of the host copies (fewer PCIe bytes per fetch, decoded on the card); opt in with 1.
+# Lossless bf16 compression of the host copies (fewer PCIe bytes per fetch, decoded on the card): 1 on from the
+# install, 0 off, unset / auto switched on between steps once measured copy stalls bound the step (below).
 _COMPRESS_ENV = "UNSLOTH_BLOCK_SWAP_COMPRESS"
+# auto: encode the host RAM layers in place when copies stall at least this share of the swapped layers' time,
+# measured over _AUTO_CODEC_STEPS steps once the prefetch depth settled. Below it the copy mostly hides behind
+# compute and the decode's own GPU time would cost more than the quarter of the copy it saves. Layer-major
+# gradient accumulation (one fetch serves every micro-batch) stays raw.
+_AUTO_CODEC_STALL = 0.5
+_AUTO_CODEC_STEPS = 2
 # prefetch_depth = "auto": deepest pool it grows to, and the steps it watches before settling.
 _AUTO_MAX_DEPTH = 4
 _AUTO_STEPS = 12
@@ -83,8 +90,26 @@ _WORKSPACE_MIN_BYTES = 512 << 20
 _WORKSPACE_FRACTION = 0.05
 
 
+def _compress_mode():
+    """"on" (1), "off" (0) or "auto" (unset or anything else)."""
+    v = os.environ.get(_COMPRESS_ENV, "auto").strip().lower()
+    if v in ("1", "true", "yes", "on"):
+        return "on"
+    if v in ("0", "false", "no", "off"):
+        return "off"
+    return "auto"
+
+
 def _compress_requested():
-    return os.environ.get(_COMPRESS_ENV, "0").strip().lower() in ("1", "true", "yes", "on")
+    """Compression from the install on (UNSLOTH_BLOCK_SWAP_COMPRESS=1)."""
+    return _compress_mode() == "on"
+
+
+def _auto_codec_stall():
+    try:
+        return float(os.environ.get("UNSLOTH_BLOCK_SWAP_COMPRESS_AUTO_STALL", _AUTO_CODEC_STALL))
+    except ValueError:
+        return _AUTO_CODEC_STALL
 
 
 # Disk-tier blocks are stored with the lossless bf16 codec unless this is 0: the disk is ~17x slower than the bus,
@@ -101,6 +126,29 @@ def _host_codec_with_disk():
     1; 0 keeps them raw). Steps are then disk bound, so the decode is free, and the RAM it saves takes disk blocks
     back into RAM: each one moved saves two disk reads per micro-batch."""
     return os.environ.get(_COMPRESS_ENV, "auto").strip().lower() not in ("0", "false", "no", "off")
+
+
+# Swapped bf16 blocks stay on the card, stored with the lossless codec (about 0.75 of their size), and are decoded
+# into the slot pool ahead of use instead of being copied from host RAM; opt in with 1.
+_VRAM_CODEC_ENV = "UNSLOTH_OFFLOAD_VRAM_CODEC"
+
+
+def _vram_codec_requested():
+    return os.environ.get(_VRAM_CODEC_ENV, "0").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _vram_direct_decode():
+    # 0 routes card-resident encodings through the staged decoder path (a D2D copy per chunk first), for A/B.
+    return os.environ.get("UNSLOTH_OFFLOAD_VRAM_DIRECT", "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+# fp8 disk-tier blocks (weights plus their scales) are entropy coded byte by byte (about 0.83x raw) unless this is 0
+# (or UNSLOTH_BLOCK_SWAP_CODEC=v1, which keeps only the fixed-width bf16 format).
+_FP8_COMPRESS_ENV = "UNSLOTH_OFFLOAD_DISK_COMPRESS_FP8"
+
+
+def _fp8_compress_requested():
+    return os.environ.get(_FP8_COMPRESS_ENV, "1").strip().lower() not in ("0", "false", "no", "off")
 
 
 _CODEC = []
@@ -597,12 +645,20 @@ def _swappable(module):
     return out
 
 
+def _restore_raw_weights(b):
+    """Each of block b's weights back in its own storage on its card from the raw copy: all copies first, then
+    rebind, so an OOM midway leaves every weight as it was."""
+    out = [h.to(d, copy = True) for h, d in zip(b.host, b.devices)]
+    for p, t in zip(b.params, out):
+        p.data = t
+
+
 class _Block:
     __slots__ = ("params", "host", "devices", "index", "streams", "events", "resident", "slot", "sig",
                  "pending", "layout", "sizes", "src", "empties", "host_buf", "home",
                  "t_copy", "copy_open", "copy_pending", "marks", "mark_open", "codec", "decoders",
                  "disk", "disk_store", "disk_runs", "disk_state", "disk_ready", "disk_futs", "stage", "tier",
-                 "fences")
+                 "fences", "auto_region")
 
     def __init__(self, layer, streams, device, shared = ()):
         self.params, self.host, self.devices = [], [], []
@@ -641,6 +697,7 @@ class _Block:
         self.home = self.devices[0] if self.devices else None
         self.sig = tuple((tuple(p.shape), p.dtype, d, off) for p, d, off in zip(self.params, self.devices, self.layout))
         self.disk, self.disk_store, self.disk_runs, self.disk_state = None, None, (), 0
+        self.auto_region = None
         self.disk_ready, self.disk_futs, self.stage, self.tier = {}, None, None, None
         self.fences = None
         if any(r is not None for r in refs):
@@ -733,7 +790,7 @@ class _Block:
         out = raw if at is None else None
         try:
             with _no_inference_mode():
-                enc = codec.encode_region(raw, device = encode_device, out = out)
+                enc = codec.encode_region(raw, device = encode_device, out = out, kind = self.codec_kind())
         except torch.cuda.OutOfMemoryError:
             enc = None
         if enc is None:
@@ -741,7 +798,7 @@ class _Block:
         parts, c = enc
         pieces = [(t, off) for off, t in parts]
         if out is not None:
-            pieces.insert(0, (out[:c.words * 3 // 2], 0))
+            pieces.insert(0, (out[:c.body_nbytes], 0))
         try:
             base = store.write_region(pieces, c.nbytes, at = at)
         except BaseException:
@@ -814,7 +871,22 @@ class _Block:
                        for p, off in zip(self.params, self.layout)])
 
     def disk_compressible(self):
-        return len(self.sizes) == 1 and bool(self.params) and all(p.dtype == torch.bfloat16 for p in self.params)
+        return len(self.sizes) == 1 and bool(self.params) and self.codec_kind() is not None
+
+    def codec_kind(self):
+        """How the lossless codec reads this block's region: "bf16" (all bf16), "bytes" (fp8 weights with their
+        scales, UNSLOTH_OFFLOAD_DISK_COMPRESS_FP8=0 keeps them raw), or None (raw)."""
+        dtypes = {p.dtype for p in self.params}
+        if dtypes == {torch.bfloat16}:
+            return "bf16"
+        fp8 = {getattr(torch, n) for n in ("float8_e4m3fn", "float8_e5m2") if hasattr(torch, n)}
+        if dtypes & fp8 and dtypes <= fp8 | {torch.bfloat16, torch.float16, torch.float32} and _fp8_compress_requested():
+            # Bytes are only ever Huffman coded: with that format off (UNSLOTH_BLOCK_SWAP_CODEC=v1, or a failed
+            # self-check) fp8 blocks are plain raw blocks again, with no decoders or encode attempts.
+            codec = _codec()
+            if codec is not None and getattr(codec, "huff_enabled", lambda: False)():
+                return "bytes"
+        return None
 
     def disk_views(self, target = "cpu"):
         """The block's weights read back from disk, on `target`."""
@@ -899,6 +971,79 @@ class _Block:
         self.disk, self.disk_store, self.disk_runs, self.disk_state = None, None, (), 0
         self.disk_ready, self.disk_futs, self.stage, self.tier = {}, None, None, None
 
+    def in_vram(self):
+        """Stored on its card (the compressed VRAM tier) rather than in host RAM or on disk."""
+        return any(t.device.type == "cuda" for t in self.host_buf.values())
+
+    def pack_vram(self, decoders):
+        """Store the weights on their card, encoded (raw if the codec does not take the region); fetches decode
+        them into the slot. With no room on the card for a raw copy of the layer beside the loaded weights, the
+        layer is assembled and encoded on the host, and the originals go before the encoding is uploaded; if even
+        that does not fit, the install fails and its rollback restores the weights from the host copy."""
+        codec = _codec()
+        d, need = next(iter(self.sizes.items()))
+        meta = [(p.dtype, p.shape, p.data.nbytes) for p in self.params]
+        with _no_inference_mode():
+            try:
+                c, blob = self._pack_vram_on(codec, d, need, d)
+            except torch.cuda.OutOfMemoryError:
+                c = blob = None
+            if blob is None:
+                torch.cuda.empty_cache()
+                # The host packing holds the raw layer and its encoding at once, outside the host plan (VRAM-tier
+                # blocks take no host RAM in it): only with that much free, else the install fails while the
+                # originals are still in place.
+                try:
+                    room = _host_free()[1]
+                except Exception:
+                    room = 0
+                if room < 2 * need:
+                    raise torch.cuda.OutOfMemoryError(
+                        f"Unsloth: offload_layers {_VRAM_CODEC_ENV}: no VRAM to encode a layer and no host RAM to "
+                        f"encode it there ({room / 2**30:.2f} GiB free, {2 * need / 2**30:.2f} GiB needed).")
+                c, host = self._pack_vram_on(codec, d, need, torch.device("cpu"))
+                try:
+                    blob = host.to(d)
+                except torch.cuda.OutOfMemoryError:
+                    # Room only once the originals are gone (the encoding is never larger than they are).
+                    for p, e in zip(self.params, self.empties):
+                        p.data = e
+                    torch.cuda.empty_cache()
+                    try:
+                        blob = host.to(d)
+                    except torch.cuda.OutOfMemoryError:
+                        # Still no room, and the originals are gone: leave the host copy where the install's
+                        # rollback (remove) restores the weights from, then fail the install. Serving it from host
+                        # RAM instead would pass the host budget this plan was checked against.
+                        self.codec[d], self.host_buf = c, {d: host}
+                        self.host = [None if c is not None else host[off:off + n].view(dt).view(shape)
+                                     for (dt, shape, n), off in zip(meta, self.layout)]
+                        self.decoders, self.resident = decoders, False
+                        raise
+                del host
+        self.codec[d] = c
+        self.host_buf = {d: blob}
+        self.host = [None if c is not None else blob[off:off + n].view(dt).view(shape)
+                     for (dt, shape, n), off in zip(meta, self.layout)]
+        self.decoders = decoders
+
+    def _pack_vram_on(self, codec, d, need, where):
+        """(codec or None, blob on `where`): the layer assembled on `where` and encoded there in place."""
+        raw = torch.zeros(need, dtype = torch.uint8, device = where)
+        for p, off in zip(self.params, self.layout):
+            raw[off:off + p.data.nbytes].view(p.dtype).view(p.shape).copy_(p.data)
+        # Each chunk is read before its shorter encoding is written over it. Fixed width: the format
+        # decode_resident reads straight from the card.
+        enc = codec.encode_region(raw, device = where, out = raw, fixed_width = True)
+        if enc is None:
+            # `raw` may be partly overwritten by a refused encoding: assemble it again.
+            for p, off in zip(self.params, self.layout):
+                raw[off:off + p.data.nbytes].view(p.dtype).view(p.shape).copy_(p.data)
+            return None, raw
+        parts, c = enc
+        codec.write_parts(raw, parts)
+        return c, raw[:c.nbytes].clone()
+
     def wire_bytes(self):
         return sum(t.numel() for t in self.host_buf.values())
 
@@ -926,7 +1071,7 @@ class _Block:
             except torch.cuda.OutOfMemoryError:
                 if not to_cpu:
                     raise
-        out = _codec().decode_region_cpu(c, self.host_buf[d])
+        out = _codec().decode_region_cpu(c, self.host_buf[d].cpu())
         return out if to_cpu else out.to(target)
 
     def host_views(self, target = "cpu"):
@@ -978,8 +1123,23 @@ class _Block:
                     bufs[d].copy_(self.host_buf[d], non_blocking = True)
                     event.record(stream)
             if c is not None:
-                # Compressed bytes over the bus, decoded into the slot on the card's decode stream.
-                self.decoders[d].fetch(c, self.host_buf[d], bufs[d], stream, event)
+                dec = self.decoders[d]
+                blob = self.host_buf[d]
+                if (blob.device == bufs[d].device and getattr(c, "kind", "v1") == "v1" and dec.use_triton
+                        and _vram_direct_decode()):
+                    # Compressed VRAM tier: decode straight from the card-resident encoding on the decode stream.
+                    dec.stream.wait_stream(stream)
+                    try:
+                        _codec().decode_resident(c, blob, bufs[d], dec.stream, event)
+                        dec.fetches += 1
+                    except Exception as e:
+                        if type(e).__module__.startswith("torch._dynamo") or isinstance(e, torch.cuda.OutOfMemoryError):
+                            raise
+                        dec.use_triton, dec.failed = False, repr(e)[:300]
+                        dec.fetch(c, blob, bufs[d], stream, event)
+                else:
+                    # Compressed bytes over the bus, decoded into the slot on the card's decode stream.
+                    dec.fetch(c, blob, bufs[d], stream, event)
                 _set_fence(self, bufs[d], event)
         self.copy_open = self.t_copy is not None
         for p, v in zip(self.params, views):
@@ -1099,6 +1259,12 @@ class BlockSwap:
     _last_stall = None
     _sampled = 0
     _tot = None
+    _auto_codec = False
+    _layer_major_seen = False
+    _codec_seen = None
+    _codec_from = 0
+    _codec_share = None
+    _auto_switched = False
     _seen = None
     _adapt_seen = None
     _step_peak = None
@@ -1110,6 +1276,8 @@ class BlockSwap:
     _hwm_base = {}
     _peak_devs = ()
     _to_spill = frozenset()
+    _vram = frozenset()
+    _vram_decoders = {}
     _spill_hold = None
     _disk_tier = None
     _disk_seen = {}
@@ -1220,8 +1388,12 @@ class BlockSwap:
                 self._host_credit[next(iter(users[ptr]))] += n
         # Peak is the largest committed through block k minus released before k, not total less
         # credits.
+        # Blocks kept on the card, encoded (UNSLOTH_OFFLOAD_VRAM_CODEC=1): they take no host RAM.
+        self._vram_decoders = {}
+        self._vram = self._vram_plan()
+
         def host_walk():
-            on_disk = [b.disk is not None or k in self._to_spill for k, b in enumerate(self.blocks)]
+            on_disk = [b.disk is not None or k in self._to_spill or k in self._vram for k, b in enumerate(self.blocks)]
             sizes = [0 if d else b.nbytes() for b, d in zip(self.blocks, on_disk)]
             if not _can_register():
                 # The chunked fallback commits whole chunks, rounded up to powers of two (padding included).
@@ -1247,7 +1419,8 @@ class BlockSwap:
             self._decoders = {}
         self._encode_scratch = 0
         if self._compress:
-            self._encode_scratch = max((b.nbytes() for b in self.blocks if b.compressible()), default = 0)
+            self._encode_scratch = max((b.nbytes() for k, b in enumerate(self.blocks)
+                                        if b.compressible() and k not in self._vram), default = 0)
         staging = self._staging_bytes()
         try:
             try:
@@ -1328,6 +1501,11 @@ class BlockSwap:
                 self._disk_decoders = {}
             if self._compress:
                 self._build_decoders()
+            # auto: raw for now; _auto_codec_step encodes the host RAM layers once copies prove to bound the step.
+            self._auto_codec = (_compress_mode() == "auto" and not self._compress and self._tot is not None
+                                and _can_register() and _codec() is not None
+                                and any(b.disk is None and b.compressible() and len(b.sizes) == 1
+                                        and torch.device(next(iter(b.sizes))).type == "cuda" for b in self.blocks))
             # A slot can be reused while the last decode into it is still running (an interrupted step steals or
             # resets a prefetched block): each decode submitted into a slot leaves its event there, and the next
             # fetch into that slot waits for it, whichever block or codec stream it came from.
@@ -1335,7 +1513,8 @@ class BlockSwap:
             for b in self.blocks:
                 b.fences = fences
             # What sits in host RAM: compressed regions are smaller than host_bytes() (the raw size).
-            total = sum(b.wire_bytes() for b in self.blocks) if self._compress else self.ram_bytes()
+            total = (sum(b.wire_bytes() for b in self.blocks if not b.in_vram()) if self._compress
+                     else self.ram_bytes())
             if self._disk_tier is not None:
                 self._report_disk()
             if self.pinned_bytes < total:
@@ -1374,6 +1553,40 @@ class BlockSwap:
     def _on_disk(self, k):
         return getattr(self.blocks[k], "disk", None) is not None or k in self._to_spill
 
+    def _off_host(self, k):
+        """Block k takes no host RAM: on disk, or kept encoded on its card."""
+        return self._on_disk(k) or k in self._vram
+
+    def _vram_plan(self):
+        """Positions of the swapped bf16 blocks to keep encoded on their card (UNSLOTH_OFFLOAD_VRAM_CODEC=1), with
+        a Triton decoder per card that round trips exactly; empty otherwise (they go to host RAM as before)."""
+        if not _vram_codec_requested():
+            return set()
+        codec = _codec()
+        if codec is None:
+            return set()
+        pick = {k for k, b in enumerate(self.blocks) if b.disk is None and b.compressible() and len(b.sizes) == 1
+                and torch.device(next(iter(b.sizes))).type == "cuda"}
+        largest = {}
+        for k in pick:
+            d, n = next(iter(self.blocks[k].sizes.items()))
+            largest[torch.device(d)] = max(largest.get(torch.device(d), 0), n)
+        try:
+            with _no_inference_mode():
+                for d, n in largest.items():
+                    ok, triton_on, why = codec.self_check(d)
+                    if not (ok and triton_on):
+                        print(f"Unsloth: offload_layers keeps swapped layers in host RAM ({_VRAM_CODEC_ENV}: "
+                              f"{why or 'no Triton decode'} on {d}).")
+                        self._vram_decoders = {}
+                        return set()
+                    self._vram_decoders[d] = codec.DeviceDecoder(d, min(codec.CHUNK, n // 2) * 3 // 2,
+                                                                 codec.max_aux_nbytes(n), use_triton = True)
+        except torch.cuda.OutOfMemoryError:
+            self._vram_decoders = {}
+            return set()
+        return pick
+
     def _staging_bytes(self):
         """Pinned staging the disk tier needs: two slots of its largest block (a read lands while one copies out)."""
         largest = max((b.nbytes() for k, b in enumerate(self.blocks) if self._on_disk(k)), default = 0)
@@ -1385,7 +1598,9 @@ class BlockSwap:
         reason = mod.disk_tier_reason()
         if reason is not None:
             return False
-        movable = [k for k, b in enumerate(self.blocks) if b.disk is None and len(b.sizes) == 1 and b.params]
+        vram = getattr(self, "_vram", ())
+        movable = [k for k, b in enumerate(self.blocks)
+                   if b.disk is None and len(b.sizes) == 1 and b.params and k not in vram]
         if not movable:
             return False
         try:
@@ -1406,7 +1621,7 @@ class BlockSwap:
         budget -= ring + largest
         used, spill = 0, set()
         for k, b in enumerate(self.blocks):
-            if b.disk is not None:
+            if b.disk is not None or k in vram:
                 continue
             if k in movable and used + b.nbytes() > budget:
                 spill.add(k)
@@ -1416,7 +1631,8 @@ class BlockSwap:
             return False
         spread = _disk_placement(movable, len(spill), self.depth)
         if spread is not None and sum(self.blocks[k].nbytes() for k in movable if k not in spread) \
-                + sum(b.nbytes() for k, b in enumerate(self.blocks) if b.disk is None and k not in movable) <= budget:
+                + sum(b.nbytes() for k, b in enumerate(self.blocks)
+                      if b.disk is None and k not in movable and k not in vram) <= budget:
             spill = spread
         index_of = getattr(mod, "checkpoint_index", None)
         owner = getattr(self, "_owner", None)
@@ -1570,7 +1786,7 @@ class BlockSwap:
         (no new card memory), when those decoders' buffers fit them and host RAM has room for the encoder's scratch.
         _pack_registered then moves disk blocks into the RAM this frees."""
         codec = _codec()
-        host = [b for k, b in enumerate(self.blocks) if not self._on_disk(k) and b.compressible()]
+        host = [b for k, b in enumerate(self.blocks) if not self._off_host(k) and b.compressible()]
         if codec is None or not host or not _can_register():
             return
         for b in host:
@@ -1627,7 +1843,7 @@ class BlockSwap:
 
     def _build_decoders(self):
         # Host-tier blocks only: disk-tier blocks keep the decoders sized for them (_disk_decoders).
-        host = [b for b in self.blocks if b.disk is None]
+        host = [b for b in self.blocks if b.disk is None and not b.in_vram()]
         used = {d for b in host for d, c in b.codec.items() if c is not None}
         self._decoders = {d: dec for d, dec in self._decoders.items() if d in used}
         if not self._decoders:
@@ -1642,17 +1858,23 @@ class BlockSwap:
                   f"{stored / 2**30:.2f} of {raw / 2**30:.2f} GiB ({100 * stored / raw:.0f}%), so fetches copy fewer bytes.")
 
     def _pack(self):
+        for k in sorted(self._vram):
+            b = self.blocks[k]
+            b.pack_vram(self._vram_decoders)
+            self._release(b)
+            # Not published: the host walk counts VRAM-tier blocks as zero bytes and assumes every block through
+            # the published index is packed, which host blocks before it are not yet.
         # Block by block, releasing each original as soon as it is packed: never two host copies of the tail.
         if self._pack_registered():
             return
-        left = sum(b.nbytes() for k, b in enumerate(self.blocks) if not self._on_disk(k))
+        left = sum(b.nbytes() for k, b in enumerate(self.blocks) if not self._off_host(k))
         chunk = max(_CHUNK_BYTES, _pow2_ceil(max((max(b.sizes.values(), default = 0)
-                                                  for k, b in enumerate(self.blocks) if not self._on_disk(k)),
+                                                  for k, b in enumerate(self.blocks) if not self._off_host(k)),
                                                  default = 0)))
         budget = _pin_budget()
         buf, used = None, 0
         for k, b in enumerate(self.blocks):
-            if self._to_disk(k, b):
+            if k in self._vram or self._to_disk(k, b):
                 continue
             regions = {}
             for d, need in b.sizes.items():
@@ -1689,13 +1911,15 @@ class BlockSwap:
         global _PINNED_MEMORY_AVAILABLE
         if not _can_register():
             return False
-        total = sum(b.nbytes() for k, b in enumerate(self.blocks) if not self._on_disk(k))
+        total = sum(b.nbytes() for k, b in enumerate(self.blocks) if not self._off_host(k))
         arena = _lazy_host_empty(total)
         used, ends, held = 0, [], []
         credit = getattr(self, "_host_credit", None) or [0] * len(self.blocks)
         for k, b in enumerate(self.blocks):
+            if k in self._vram:
+                continue
             if (self._compress and b.disk is None and k in self._to_spill and not credit[k]
-                    and b.disk_compressible()):
+                    and b.codec_kind() == "bf16"):
                 # Planned for disk at raw size: kept in host RAM below instead when the encoded host blocks leave
                 # room for it (its weights are on the card, so holding them a little longer costs no host RAM).
                 held.append(k)
@@ -1772,6 +1996,9 @@ class BlockSwap:
         accumulation: one fetch serves every micro-batch). A no-op for a layer that is not swapped."""
         i = self.pos.get(idx, -1)
         if 0 <= i < len(self.blocks):
+            self._layer_major_seen = True
+            if self._auto_switched:
+                self._unencode_host_blocks()
             self.__dict__.setdefault("_held", {}).setdefault(id(self.blocks[i]), False)
 
     def unhold(self, idx):
@@ -2008,6 +2235,9 @@ class BlockSwap:
         """A layer-major window splits one step's backward into several autograd graphs: the step ends once,
         when the caller calls _end_step after the window, not at each graph's end."""
         self._layer_major_active = True
+        self._layer_major_seen = True
+        if self._auto_switched:
+            self._unencode_host_blocks()
         try:
             yield
         finally:
@@ -2043,6 +2273,8 @@ class BlockSwap:
             self._seen, self._adapt_seen = dict(self._tot), dict(self._tot)
         elif not self._settled:
             self._adapt_depth()
+        if self._auto_codec:
+            self._auto_codec_step()
         self._arm(forward = True)
 
     def _plain_peak(self, module, args, kwargs):
@@ -2126,12 +2358,16 @@ class BlockSwap:
         if tier is not None:
             tier.drain()
         # Drain every copy / decode stream before any slot, staging buffer or host arena can be freed.
-        decs = list((getattr(self, "_decoders", {}) or {}).values()) + list((getattr(self, "_disk_decoders", {}) or {}).values())
+        decs = (list((getattr(self, "_decoders", {}) or {}).values())
+                + list((getattr(self, "_disk_decoders", {}) or {}).values())
+                + list((getattr(self, "_vram_decoders", {}) or {}).values()))
         for dev in list(self.streams) + [dec.stream.device for dec in decs]:
             try:
                 torch.cuda.synchronize(dev)
             except Exception:
                 pass
+        # Drained: this list must not keep a decoder alive past _release_decoders below.
+        del decs
         # Free the pool first, else the restore can OOM.
         self.free = {}
         with _no_inference_mode():
@@ -2168,17 +2404,39 @@ class BlockSwap:
                                 # go now (the rest of the restore decodes on the host); empty_cache can then hand
                                 # their memory to the uploads.
                                 self._release_decoders()
+                                self._vram_decoders = {}
+                                if b.host_buf[d].device.type == "cuda":
+                                    # A card-resident encoding moves to the host first: its VRAM goes back too.
+                                    b.host_buf[d] = b.host_buf[d].cpu()
                                 torch.cuda.empty_cache()
                                 c = b.codec.get(d)
-                                restore(_codec().decode_region_cpu(c, b.host_buf[d]) if c is not None else b.host_buf[d])
+                                restore(_codec().decode_region_cpu(c, b.host_buf[d]) if c is not None
+                                        else b.host_buf[d])
                     else:
-                        for p, h, d in zip(b.params, b.host, b.devices):
-                            p.data = h.to(d, copy = True)
+                        oom = False
+                        try:
+                            _restore_raw_weights(b)
+                        except torch.cuda.OutOfMemoryError:
+                            if getattr(b, "in_vram", None) is None or not b.in_vram():
+                                raise
+                            oom = True
+                        if oom:
+                            # A region the codec refused stays raw on its card, and a second raw copy beside it
+                            # may not fit: the region moves to the host and its VRAM goes back before the uploads.
+                            b.host = [h.cpu() for h in b.host]
+                            b.host_buf = {}
+                            torch.cuda.empty_cache()
+                            _restore_raw_weights(b)
                     b.resident = True
+                if getattr(b, "in_vram", None) is not None and b.in_vram():
+                    # Restored (or still resident): drop its card-resident encoding now, so the restore never
+                    # needs the whole raw model beside every encoding.
+                    b.host_buf, b.host = {}, [None] * len(b.params)
         # Callers holding this object (the fast decode loop) must see a no-op, not an empty pool.
         self.blocks = []
         self._decoders = {}
         self._disk_decoders = {}
+        self._vram_decoders = {}
         self._chunks = []
         if tier is not None:
             tier.close()
@@ -2212,7 +2470,14 @@ class BlockSwap:
         return sum(b.nbytes() for b in self.blocks)
 
     def ram_bytes(self):
-        return sum(b.nbytes() for b in self.blocks if getattr(b, "disk", None) is None)
+        return sum(b.nbytes() for b in self.blocks if getattr(b, "disk", None) is None and not b.in_vram())
+
+    def vram_codec_stats(self):
+        """The compressed VRAM tier: layers kept encoded on their card, stored vs raw bytes, decoded fetches."""
+        blocks = [b for b in self.blocks if b.in_vram()]
+        decs = getattr(self, "_vram_decoders", {}) or {}
+        return {"layers": len(blocks), "raw_bytes": sum(b.nbytes() for b in blocks),
+                "stored_bytes": sum(b.wire_bytes() for b in blocks), "fetches": sum(d.fetches for d in decs.values())}
 
     def disk_bytes(self):
         return sum(b.nbytes() for b in self.blocks if getattr(b, "disk", None) is not None)
@@ -2231,6 +2496,9 @@ class BlockSwap:
             "triton": all(d.use_triton for d in decs.values()) if decs else None,
             "fallback": next((d.failed for d in decs.values() if d.failed), None),
             "decoder_bytes": sum(d.nbytes() for d in decs.values()),
+            # auto: still measuring, and the copy stall share it decided on (None before the decision).
+            "auto_pending": bool(getattr(self, "_auto_codec", False)),
+            "auto_stall_share": getattr(self, "_codec_share", None),
         }
 
     def pool_bytes(self):
@@ -2289,6 +2557,181 @@ class BlockSwap:
 
     def _since(self, seen):
         return {k: self._tot[k] - seen[k] for k in _STAT_KEYS}
+
+    def _auto_codec_step(self):
+        """UNSLOTH_BLOCK_SWAP_COMPRESS auto, between steps: once the prefetch depth settled, measure the copy
+        stall share over _AUTO_CODEC_STEPS steps and, when copies bound the step, store the host RAM layers
+        encoded from then on. Decided once."""
+        if self._steps < 2 or not self._settled:
+            return
+        if self._layer_major_seen:
+            self._auto_codec = False
+            return
+        if self._codec_seen is None:
+            self._sync_copies()
+            self._codec_seen, self._codec_from = dict(self._tot), self._steps
+            return
+        if self._steps < self._codec_from + _AUTO_CODEC_STEPS:
+            return
+        self._auto_codec = False
+        self._sync_copies()
+        d = self._since(self._codec_seen)
+        busy = d["stall_ms"] + d["compute_ms"]
+        share = d["stall_ms"] / busy if busy > 0 and d["copies"] > 0 else 0.0
+        self._codec_share = share
+        if share < _auto_codec_stall():
+            return
+        n = self._encode_host_blocks()
+        if n:
+            print(f"Unsloth: offload_layers copies stalled {100 * share:.0f}% of the swapped layers' time, so the "
+                  f"{n} host RAM layers are now stored compressed (lossless) and fetches copy fewer bytes "
+                  f"({_COMPRESS_ENV}=0 keeps them raw).")
+
+    def _sync_copies(self):
+        for dv in {d for d in self.streams if isinstance(d, torch.device) and d.type == "cuda"} | set(self._peak_devs):
+            torch.cuda.synchronize(dv)
+        self._harvest()
+
+    def _encode_host_blocks(self):
+        """Encode every raw single-card host RAM block in place in its pinned region (each encoding is shorter)
+        and decode its fetches from now on. Returns how many were encoded (0: unchanged)."""
+        codec = _codec()
+        host = [b for b in self.blocks if b.disk is None and b.compressible() and not b.compressed()
+                and len(b.sizes) == 1 and torch.device(next(iter(b.sizes))).type == "cuda" and b.host_buf]
+        if codec is None or not host:
+            return 0
+        largest = {}
+        for b in host:
+            d, n = next(iter(b.sizes.items()))
+            largest[torch.device(d)] = max(largest.get(torch.device(d), 0), n)
+        try:
+            # One raw region of host scratch at a time (the copy put back if the codec refuses a region).
+            if _host_free()[1] < max(largest.values()):
+                return 0
+        except Exception:
+            return 0
+        if not all(self._auto_codec_fits(codec, d, n) for d, n in largest.items()):
+            return 0
+        decs = {}
+        try:
+            with _no_inference_mode():
+                for d, n in largest.items():
+                    ok, triton_on, _ = codec.self_check(d)
+                    if not (ok and triton_on):
+                        return 0
+                    decs[d] = codec.DeviceDecoder(d, min(codec.CHUNK, n // 2) * 3 // 2, codec.max_aux_nbytes(n),
+                                                  use_triton = True)
+        except torch.cuda.OutOfMemoryError:
+            return 0
+        # No copy may still read a host region that is about to be rewritten.
+        self._sync_copies()
+        done = 0
+        with torch.no_grad():
+            for b in host:
+                d = next(iter(b.sizes))
+                region = b.host_buf[d]
+                # An arena packed under inference mode holds inference tensors: write it in that mode.
+                with torch.inference_mode(region.is_inference()):
+                    scratch = region.clone()
+                    try:
+                        enc = codec.encode_region(scratch, device = torch.device(d), out = region)
+                    except torch.cuda.OutOfMemoryError:
+                        enc = None
+                    if enc is None:
+                        region.copy_(scratch)
+                        # Released before the next block's copy: one raw region of host scratch at a time.
+                        del scratch
+                        continue
+                    parts, c = enc
+                    stored = region[:c.nbytes]
+                    codec.write_parts(stored, parts)
+                b.codec[d] = c
+                b.host_buf = {d: stored}
+                b.host = [None] * len(b.params)
+                # The whole raw-size region stays this block's: _unencode_host_blocks decodes back into it.
+                b.auto_region = region
+                done += 1
+                del scratch
+        if not done:
+            return 0
+        self._compress, self._decoders = True, decs
+        self._compress_note = "triton, auto"
+        self._auto_switched = True
+        self._build_decoders()
+        return done
+
+    def _auto_codec_fits(self, codec, d, n):
+        """Room on card d for the decoder buffers kept from now on, beside the next step's peak: measured
+        between steps, when the activations are gone, so the step's peak, a workspace margin and the optimizer
+        reserve are kept free as _grow_pool keeps them."""
+        try:
+            dec_bytes = codec._RING * (min(codec.CHUNK, n // 2) * 3 // 2) + 2 * codec.max_aux_nbytes(n)
+            k = _cuda_index(d)
+            # The allocator's high-water mark (since install, or the load's when no window reset it) bounds the
+            # step's peak from above: never less room than the step needs.
+            peak = max((self._last_peak or {}).get(torch.device(d).index, 0), torch.cuda.max_memory_allocated(d))
+            transient = max(0, peak - torch.cuda.memory_allocated(d))
+            transient += max(_WORKSPACE_MIN_BYTES, int(torch.cuda.get_device_properties(d).total_memory * _WORKSPACE_FRACTION))
+            fresh = self._optimizer_bytes() if (self._reserve_owner is not None or self._reserve_layers) else {}
+            transient += max(fresh.get(k, 0), (self._optimizer_reserve or {}).get(k, 0))
+            return _free_device_bytes(d) - transient >= dec_bytes
+        except Exception:
+            return False
+
+    def _unencode_host_blocks(self):
+        """Layer-major gradient accumulation started after auto encoded the host layers: one fetch now serves
+        every micro-batch, so the copy hides behind compute and the decode would only add GPU time. Decode every
+        auto-encoded block back to raw in its region and fetch raw again."""
+        self._auto_switched = False
+        codec = _codec()
+        self._sync_copies()
+        for dec in (self._decoders or {}).values():
+            torch.cuda.synchronize(dec.stream.device)
+        n = 0
+        with _no_inference_mode(), torch.no_grad():
+            for b in self.blocks:
+                region = getattr(b, "auto_region", None)
+                if region is None:
+                    continue
+                d = next(iter(b.sizes))
+                c, dec = b.codec[d], (self._decoders or {}).get(torch.device(d))
+                try:
+                    # On the card (a raw layer of scratch there), else on the host.
+                    if dec is None:
+                        raise torch.cuda.OutOfMemoryError("no decoder")
+                    tmp = torch.empty(c.raw_nbytes, dtype = torch.uint8, device = d)
+                    stream, done = torch.cuda.Stream(d), torch.cuda.Event()
+                    stream.wait_stream(torch.cuda.current_stream(d))
+                    dec.fetch(c, b.host_buf[d], tmp, stream, done)
+                    done.synchronize()
+                    raw = tmp
+                except torch.cuda.OutOfMemoryError:
+                    raw = codec.decode_region_cpu(c, b.host_buf[d])
+                # The region keeps the inference mode it was packed in.
+                with torch.inference_mode(region.is_inference()):
+                    region[:c.raw_nbytes].copy_(raw)
+                del raw
+                b.codec[d] = None
+                b.host_buf = {d: region}
+                # From the block's signature: an evicted weight's .data is an empty placeholder.
+                b.host = [region[off:off + torch.Size(shape).numel() * torch.empty(0, dtype = dt).element_size()]
+                          .view(dt).view(shape) for shape, dt, _, off in b.sig]
+                b.auto_region = None
+                # Its decoder's staging ring and aux buffers go too.
+                b.decoders = None
+                n += 1
+        # Every host block was handed the auto decoders (raw ones too, when the codec refused their region):
+        # drop each reference so their GPU buffers go.
+        auto_decs = self._decoders
+        for b in self.blocks:
+            if getattr(b, "decoders", None) is auto_decs:
+                b.decoders = None
+        self._decoders = {}
+        self._compress = False
+        self._compress_note = "auto, back to raw under layer-major accumulation"
+        if n:
+            print(f"Unsloth: offload_layers fetches the {n} host RAM layers raw again: layer-major gradient "
+                  "accumulation fetches each once per step, so the copy hides behind compute.")
 
     def _adapt_depth(self):
         # Between steps only: the "keep the last depth blocks" rule in _post must not change mid-sweep.
@@ -2467,6 +2910,7 @@ class BlockSwap:
             "pool_bytes": self.pool_bytes(),
             "timing": _TIMING,
             "compression": self.compression_stats(),
+            "vram_codec": self.vram_codec_stats(),
             **window,
             **self._disk_stats(reset),
         }

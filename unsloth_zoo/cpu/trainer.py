@@ -438,6 +438,25 @@ def _patch_cpu_bf16_stochastic_rounding(trainer_cls):
     trainer_cls.create_optimizer = create_optimizer
 
 
+def _patch_cpu_heap_reuse(trainer_cls):
+    """glibc heap reuse (runtime.cpu_heap_reuse) while Trainer.train runs, so a step reuses the previous step's
+    freed buffers instead of faulting in fresh pages. Scoped, not process-wide: after train() glibc's defaults
+    return and the freed heap goes back to the OS, so evaluation, export or the next job in the process does not
+    keep the training peak resident. TRL trainers inherit Trainer.train; a nested train() keeps the outer scope."""
+    original = getattr(trainer_cls, "train", None)
+    if original is None or getattr(original, "_unsloth_cpu", False):
+        return
+
+    @functools.wraps(original)
+    def train(self, *args, **kwargs):
+        from .runtime import cpu_heap_reuse
+        with cpu_heap_reuse():
+            return original(self, *args, **kwargs)
+
+    train._unsloth_cpu = True
+    trainer_cls.train = train
+
+
 def _patch_cpu_num_items(trainer_cls):
     """Count num_items_in_batch with zoo's counter (the one the GPU route installs), not transformers' own.
 
@@ -989,11 +1008,9 @@ def __getattr__(name):
 def install_cpu_training_defaults():
     """Idempotent. Only ever called from a CPU-backend process."""
     import sys
-    from .runtime import fit_cpu_allocator, fit_cpu_threads
+    from .runtime import fit_cpu_threads
     # Before any kernel runs: the pool size is read on first use by every op.
     fit_cpu_threads()
-    # Before the model loads, so its buffers and every step's come from the same reusable heap.
-    fit_cpu_allocator()
     if os.environ.get("UNSLOTH_CPU_SDPA_GQA", "1") != "0":
         from .ops import patch_cpu_sdpa_gqa
         patch_cpu_sdpa_gqa()
@@ -1012,6 +1029,7 @@ def install_cpu_training_defaults():
         _patch_cpu_preference_trainers(Trainer)
     _patch_cpu_autocast_cache(Trainer)
     _patch_cpu_bf16_stochastic_rounding(Trainer)
+    _patch_cpu_heap_reuse(Trainer)
     if os.environ.get("UNSLOTH_CPU_NUM_ITEMS", "1") != "0":
         _patch_cpu_num_items(Trainer)
     try:
