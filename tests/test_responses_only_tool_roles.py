@@ -97,6 +97,16 @@ def test_deepseek_answer_after_tool_results_is_trained(results, last_response_on
     ) == expected
 
 
+@pytest.mark.parametrize("last_response_only", [False, True])
+def test_deepseek_r1_row_cut_inside_the_tool_results_trains_no_result_text(last_response_only):
+    user, assistant, eos = DEEPSEEK[:3]
+    text = (f"{user}Q{assistant}CALL{eos}<｜tool▁outputs▁begin｜><｜tool▁output▁begin｜>R1<｜tool▁output▁end｜>\n"
+        "<｜tool▁output▁begin｜>R")
+    assert _trained(
+        DEEPSEEK, text, user, assistant, eos = eos, last_response_only = last_response_only,
+    ) == f"CALL{eos}"
+
+
 TOOLS = [{"type": "function", "function": {
     "name": "multiply", "description": "Multiply.",
     "parameters": {"type": "object", "properties": {"a": {"type": "integer"}, "b": {"type": "integer"}}},

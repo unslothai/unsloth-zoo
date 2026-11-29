@@ -1271,6 +1271,9 @@ def train_on_responses_only(
             pass
 
             resume_id = next((i for i in resume_ids if i in input_ids), None)
+            # R1 wraps all results once: a row cut inside that wrapper has no answer to resume.
+            if "<｜tool▁outputs▁begin｜>" in token_ids and token_ids["<｜tool▁outputs▁begin｜>"] in input_ids:
+                resume_id = token_ids.get("<｜tool▁outputs▁end｜>")
             if resume_id is not None:
                 for c in [i for i, t in enumerate(input_ids) if t == resume_id]:
                     j = c + 1
