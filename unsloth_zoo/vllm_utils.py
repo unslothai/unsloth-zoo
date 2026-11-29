@@ -586,6 +586,13 @@ if importlib.util.find_spec("vllm") is not None:
         else:
             # Newer vLLM versions have _apply_bnb_4bit
             apply_bnb_4bit = _vllm_bnb.apply_bnb_4bit
+            # Same per-shard loop, with Unsloth's NF4 kernels where they beat bitsandbytes' (vllm_nf4.py;
+            # UNSLOTH_VLLM_NF4_KERNELS=0 runs the plugin's loop inside it).
+            try:
+                from .vllm_nf4 import apply_nf4 as _unsloth_apply_nf4
+                apply_bnb_4bit = _unsloth_apply_nf4() or apply_bnb_4bit
+            except Exception:
+                pass
             def _apply_4bit_weight(
                 self,
                 layer: torch.nn.Module,
