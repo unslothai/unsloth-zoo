@@ -616,9 +616,6 @@ def test_tensor_parallel_modules_are_skipped(monkeypatch, tmp_path):
 
 @needs_registry
 def test_unsloth_tensor_parallel_regions_are_tiled(monkeypatch, tmp_path):
-    """An Unsloth apply_tensor_parallel MLP region keeps copy_to_tp / reduce_from_tp in its own forward hooks, around
-    the tiled forward: tiled by default, planned on the rank-local width, untiled under UNSLOTH_TILED_MLP_TP=0 and
-    when a submodule carries a foreign hook (torch parallelize_module's per-projection all-reduce)."""
     import torch.distributed as dist
     if not dist.is_available() or not dist.is_gloo_available():
         pytest.skip("needs gloo")
@@ -649,7 +646,6 @@ def test_unsloth_tensor_parallel_regions_are_tiled(monkeypatch, tmp_path):
         assert R.install(model, "rows:2", verbose = False).tiled
         mlp = model.layers[0].mlp
         assert R.is_tiled(mlp) and mlp._unsloth_tiling.intermediate == 4
-        # The region's hooks stay on the module's __call__, outside the tiled instance forward.
         assert mlp.__dict__["forward"].__func__._unsloth_tiled_forward and len(mlp._forward_pre_hooks) == 1
         report = R.install(region(foreign = True), "rows:2", verbose = False)
         assert not report.tiled and report.skipped[0][2].startswith("tensor parallel")

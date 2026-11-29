@@ -327,7 +327,7 @@ def _infer_hidden(module):
 
 
 def _infer_intermediate(module, hidden):
-    # An Unsloth tensor parallel region holds intermediate / tp columns per rank: plan the tiles on that width.
+    # TP MLP regions hold intermediate / tp columns per rank.
     v = module.__dict__.get("_unsloth_tp_local_width")
     if isinstance(v, int) and not isinstance(v, bool) and v > 0 and module.__dict__.get("_unsloth_tp_kind") == "mlp":
         return v
@@ -1284,10 +1284,7 @@ def _foreign_hook(hooks):
 
 
 def _tp_region(module):
-    """An Unsloth apply_tensor_parallel MLP region (unsloth models/tp_native.py): its copy_to_tp / reduce_from_tp run
-    in its own forward hooks, around the tiled forward, and its projections compute on local shards with no hook of
-    their own; so tiles share one all-reduce per call. Hooks on a submodule (torch parallelize_module's row-parallel
-    output all-reduce) would run once per tile: not a region."""
+    """Unsloth TP MLP region (copy/reduce hooks wrap the tile loop); a foreign submodule hook would run per tile."""
     d = module.__dict__
     if d.get("_unsloth_tp_kind") != "mlp" or d.get("_unsloth_tp_group") is None:
         return False
