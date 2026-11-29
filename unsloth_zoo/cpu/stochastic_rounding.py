@@ -25,6 +25,8 @@ dropped, which rounds up with probability equal to the fractional part. The nois
 16-bit value equally often, read at an offset hashed from (seed, step, weight index, chunk index): deterministic per
 seed, alike on replicas and after a resume, and never torch's single-threaded CPU RNG.
 
+DTensor weights step their local shard; their noise index mixes in the shard's start, so replicas round alike and shards draw different noise.
+
 UNSLOTH_BF16_STOCHASTIC_ROUNDING=0 keeps round to nearest (the switch the GPU route reads).
 """
 
@@ -95,21 +97,76 @@ def _noise_table():
     return x.to(torch.int32)
 
 
+def _is_dtensor(t):
+    return t is not None and (type(t).__name__ == "DTensor" or hasattr(t, "_local_tensor"))
+
+
+def _local(t):
+    local = getattr(t, "_local_tensor", None) if t is not None else None
+    return t if local is None else local
+
+
+def _same_layout(p, g):
+    try:
+        same = tuple(g.placements) == tuple(p.placements) and g.device_mesh == p.device_mesh
+    except Exception:
+        return False
+    return same and _local(g).shape == _local(p).shape
+
+
 def _tracked(p, state):
-    """A CPU bfloat16 weight the fused step can take: contiguous, its gradient and moments bfloat16 and alike."""
     g = p.grad
-    if g is None or p.dtype != torch.bfloat16 or p.device.type != "cpu" or not p.is_contiguous():
+    if g is None or p.dtype != torch.bfloat16:
         return False
-    if hasattr(p, "_local_tensor") or hasattr(g, "_local_tensor"):  # DTensor shards keep the optimizer's step
+    dtensor = _is_dtensor(p)
+    if dtensor != _is_dtensor(g) or (dtensor and not _same_layout(p, g)):
         return False
-    if g.dtype != torch.bfloat16 or g.is_sparse or g.shape != p.shape or not g.is_contiguous():
+    w, g = _local(p), _local(g)
+    if w.dtype != torch.bfloat16 or w.device.type != "cpu" or not w.is_contiguous():
+        return False
+    if g.dtype != torch.bfloat16 or g.is_sparse or g.shape != w.shape or not g.is_contiguous():
         return False
     for key in ("exp_avg", "exp_avg_sq", "max_exp_avg_sq"):
         value = state.get(key)
-        if value is not None and (not torch.is_tensor(value) or value.dtype != torch.bfloat16
-                                  or value.shape != p.shape or not value.is_contiguous()):
+        if value is not None and (not torch.is_tensor(value) or _is_dtensor(value) != dtensor
+                                  or value.dtype != torch.bfloat16 or _local(value).shape != w.shape
+                                  or not _local(value).is_contiguous()):
             return False
     return True
+
+
+def _shard_offset(optimizer, p):
+    if not _is_dtensor(p):
+        return 0
+    offsets = optimizer.__dict__.setdefault("_unsloth_cpu_sr_shard_offsets", {})
+    if id(p) not in offsets:
+        try:
+            try:
+                from torch.distributed.tensor._utils import compute_local_shape_and_global_offset
+            except ImportError:
+                from torch.distributed._tensor._utils import compute_local_shape_and_global_offset
+            _, offset = compute_local_shape_and_global_offset(p.shape, p.device_mesh, p.placements)
+            offsets[id(p)] = sum(int(o) * int(s) for o, s in zip(offset, p.stride()))
+        except Exception:
+            # Fallback: mesh coordinate over sharded dims only, so replicas still agree.
+            coordinate = p.device_mesh.get_coordinate() or ()
+            offsets[id(p)] = 1 + sum(int(c) * 7919 ** i for i, (c, placement)
+                                     in enumerate(zip(coordinate, p.placements)) if placement.is_shard())
+    return offsets[id(p)]
+
+
+def _noise_index(optimizer, indices, p):
+    index = indices.setdefault(id(p), len(indices))
+    offset = _shard_offset(optimizer, p)
+    return index if offset == 0 else (index + offset * 0x9E3779B97F4A7C15) & 0x7FFFFFFFFFFFFFFF
+
+
+def _written(p):
+    """Bump the DTensor's own version too, so a graph saved before the step refuses backward, as for a plain weight."""
+    if _is_dtensor(p):
+        increment = getattr(torch.autograd.graph, "increment_version", None)
+        if increment is not None:
+            increment(p)
 
 
 def _scratch(optimizer):
@@ -153,11 +210,14 @@ def _step_group_native(optimizer, params, indices, group, seed):
     steps = [state["step"] for state in states]
     torch._foreach_add_(steps, 1)
     native_sr_step(
-        [p.detach() for p in params], [p.grad for p in params], [state["exp_avg"] for state in states],
-        [state["exp_avg_sq"] for state in states], [state["max_exp_avg_sq"] for state in states] if amsgrad else [],
-        steps, [indices.setdefault(id(p), len(indices)) for p in params], group,
+        [_local(p).detach() for p in params], [_local(p.grad) for p in params],
+        [_local(state["exp_avg"]) for state in states], [_local(state["exp_avg_sq"]) for state in states],
+        [_local(state["max_exp_avg_sq"]) for state in states] if amsgrad else [],
+        steps, [_noise_index(optimizer, indices, p) for p in params], group,
         getattr(optimizer, "grad_scale", None), seed, _CHUNK, _period(), _slice_size(),
     )
+    for p in params:
+        _written(p)
     optimizer.__dict__["_unsloth_cpu_sr_native_calls"] = optimizer.__dict__.get("_unsloth_cpu_sr_native_calls", 0) + 1
     return True
 
@@ -174,9 +234,9 @@ def _step_bf16_weight(optimizer, p, index, group, seed):
     beta1, beta2 = (float(b) for b in group["betas"])
     eps, weight_decay = float(group["eps"]), float(group["weight_decay"])
     maximize = bool(group.get("maximize", False))
-    weight, grad = p.detach().view(-1), p.grad.view(-1)
-    exp_avg, exp_avg_sq = state["exp_avg"].view(-1), state["exp_avg_sq"].view(-1)
-    max_sq = state["max_exp_avg_sq"].view(-1) if amsgrad else None
+    weight, grad = _local(p.detach()).view(-1), _local(p.grad).view(-1)
+    exp_avg, exp_avg_sq = _local(state["exp_avg"]).view(-1), _local(state["exp_avg_sq"]).view(-1)
+    max_sq = _local(state["max_exp_avg_sq"]).view(-1) if amsgrad else None
     update, total = _scratch(optimizer)
     bits = total.view(torch.int32)
     table = _noise_table()
@@ -202,6 +262,7 @@ def _step_bf16_weight(optimizer, p, index, group, seed):
         b.add_(table[offset : offset + size])
         b.bitwise_and_(-65536)  # truncate: the float32 to bfloat16 copy below is then exact
         weight[start:end].copy_(f)
+    _written(p)
 
 
 def enable_cpu_bf16_stochastic_rounding(optimizer, seed = 3407):
@@ -213,7 +274,7 @@ def enable_cpu_bf16_stochastic_rounding(optimizer, seed = 3407):
         return False
     if any(group.get("differentiable", False) for group in optimizer.param_groups):
         return False
-    if not any(p.dtype == torch.bfloat16 and p.device.type == "cpu" and p.requires_grad
+    if not any(p.dtype == torch.bfloat16 and _local(p).device.type == "cpu" and p.requires_grad
                for group in optimizer.param_groups for p in group["params"]):
         return False
     # Weight index in parameter order: stable across a resume, as the optimizer's state_dict keys are.
@@ -246,7 +307,7 @@ def enable_cpu_bf16_stochastic_rounding(optimizer, seed = 3407):
                     continue
                 if not _step_group_native(optimizer, params, indices, group, seed):
                     for p in params:
-                        _step_bf16_weight(optimizer, p, indices.setdefault(id(p), len(indices)), group, seed)
+                        _step_bf16_weight(optimizer, p, _noise_index(optimizer, indices, p), group, seed)
                 for p in params:
                     taken.append((p, p.grad))
                     p.grad = None  # torch's step skips weights without a gradient
