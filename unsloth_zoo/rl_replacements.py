@@ -5189,7 +5189,8 @@ def grpo_accumulated_loss(
         # first call compiles the flex attention kernels (block mask, no-grad forward, grad forward + backward):
         # a 10-30 s stall at that step. The first time this batch's prompts would save enough tokens but its
         # completions are too long, run one no-grad PG forward of it (output dropped, RNG kept) so those kernels
-        # compile now, with the other first-step graphs. UNSLOTH_GRPO_PREFIX_GROUPER_WARMUP=0 turns it off.
+        # compile now, with the other first-step graphs (once per model; a batch whose prompts save too little
+        # leaves the next one to try). UNSLOTH_GRPO_PREFIX_GROUPER_WARMUP=0 turns it off.
         if (
             _pg_engage
             and _pg_layout is None
@@ -5198,7 +5199,6 @@ def grpo_accumulated_loss(
             and not getattr(unwrapped_model, "_unsloth_prefix_grouper_warmed", False)
             and os.environ.get("UNSLOTH_GRPO_PREFIX_GROUPER_WARMUP", "1").lower() not in ("0", "false", "no", "off")
         ):
-            unwrapped_model._unsloth_prefix_grouper_warmed = True
             _pg_warm = None
             try:
                 from unsloth.utils.prefix_grouper import min_saved as _pg_min_saved
@@ -5221,9 +5221,13 @@ def grpo_accumulated_loss(
                             prefix_seg_info = _pg_warm.prefix_seg_info,
                             use_cache = False,
                         )
+                    # Only once it ran: a batch whose prompts save too little leaves the next batch to try.
+                    unwrapped_model._unsloth_prefix_grouper_warmed = True
                     if UNSLOTH_ENABLE_LOGGING:
                         print(f"[Unsloth] GRPO PrefixGrouper (grad) first-use kernels compiled early (T={_pg_warm_T})", flush = True)
             except Exception as _pg_err:
+                # Not retried every step.
+                unwrapped_model._unsloth_prefix_grouper_warmed = True
                 # A compile failure already turned PG off in its kernel module; anything else leaves PG as it was.
                 if isinstance(_pg_err, torch.cuda.OutOfMemoryError):
                     torch.cuda.empty_cache()

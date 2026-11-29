@@ -138,6 +138,9 @@ def test_no_early_forward_when_prefixes_save_too_little_or_it_is_off(monkeypatch
     model, calls = _Model(), []
     _run(model, calls, min_saved = 10 ** 9)
     assert model.pg_calls == []
+    # Not marked done: a later batch whose prompts save enough still compiles the kernels early.
+    _run(model, calls)
+    assert len(model.pg_calls) == 1
     model, calls = _Model(), []
     monkeypatch.setenv("UNSLOTH_GRPO_PREFIX_GROUPER_WARMUP", "0")
     _run(model, calls)
