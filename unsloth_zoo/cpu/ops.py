@@ -787,8 +787,10 @@ def _is_causal_right_pad_mask(mask, q_len, k_len):
         return False
     if torch.compiler.is_compiling():
         return False
+    # Inference tensors (torch.inference_mode) track no version counter, so their verdict is never cached.
+    version = None if mask.is_inference() else mask._version
     last, verdict = _CAUSAL_PAD_LAST
-    if last is not None and last() is mask and mask._version == verdict[1]:
+    if version is not None and last is not None and last() is mask and verdict[1] == version:
         return verdict[0]
     valid = mask[:, 0, -1, :]  # the last query row sees every key that is not padding
     lengths = valid.sum(-1)
@@ -796,8 +798,9 @@ def _is_causal_right_pad_mask(mask, q_len, k_len):
     if ok:
         causal = torch.ones(q_len, k_len, dtype = torch.bool).tril_()
         ok = torch.equal(mask[:, 0], causal[None] & valid[:, None, :])
-    import weakref
-    _CAUSAL_PAD_LAST[0], _CAUSAL_PAD_LAST[1] = weakref.ref(mask), (ok, mask._version)
+    if version is not None:
+        import weakref
+        _CAUSAL_PAD_LAST[0], _CAUSAL_PAD_LAST[1] = weakref.ref(mask), (ok, version)
     return ok
 
 

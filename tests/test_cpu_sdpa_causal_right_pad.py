@@ -160,3 +160,20 @@ def test_padded_training_step_identical(mapping):
     assert torch.allclose(res[0][0], res[1][0], rtol = 1e-6, atol = 0)
     for n in res[0][1]:
         assert torch.allclose(res[0][1][n], res[1][1][n], rtol = 1e-4, atol = 1e-7), n
+
+
+def test_inference_mode_mask(mapping):
+    """A padded forward under torch.inference_mode: its mask is an inference tensor without a version counter."""
+    from unsloth_zoo.cpu import ops
+    table, original = mapping
+    assert ops.patch_cpu_sdpa_causal_right_pad() is True
+    seq = 600
+    with torch.inference_mode():
+        mask, valid = _mask([600, 577], seq)
+        q, k, v = (x.detach() for x in _qkv(seq))
+        fast, _ = table["sdpa"](_Attn(), q, k, v, mask, dropout = 0.0, scaling = None)
+        fast_again, _ = table["sdpa"](_Attn(), q, k, v, mask, dropout = 0.0, scaling = None)
+        reference, _ = original(_Attn(), q, k, v, mask, dropout = 0.0, scaling = None)
+    real = valid[:, :, None, None]
+    assert ops.SDPA_CAUSAL_PAD_ENGAGED[0] == 2
+    assert torch.equal(fast * real, reference * real) and torch.equal(fast, fast_again)
