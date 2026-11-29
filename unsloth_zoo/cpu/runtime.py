@@ -26,14 +26,35 @@ __all__ = [
     "cpu_compute_cores",
     "fit_cpu_threads",
     "fit_cpu_allocator",
+    "cpu_heap_reuse",
     "available_ram",
 ]
 
+import contextlib
 import functools
 import os
 import platform
 import sys
+import threading
 import warnings
+
+
+_WINDOWS_BUILD_MACHINE = {"win-amd64": "amd64", "win-arm64": "arm64", "win32": "x86"}
+
+
+@functools.cache
+def cpu_machine():
+    """CPU architecture this interpreter runs as. Windows' platform.machine() names the physical CPU (an emulated x64
+    Python on Windows on ARM reads arm64), so there sysconfig's build tag decides."""
+    if sys.platform == "win32":
+        import sysconfig
+        try:
+            build = _WINDOWS_BUILD_MACHINE.get(sysconfig.get_platform().strip().lower())
+        except Exception:
+            build = None
+        if build is not None:
+            return build
+    return platform.machine().strip().lower()
 
 
 @functools.cache
@@ -621,14 +642,69 @@ def fit_cpu_threads():
 
 
 _ALLOCATOR_FITTED = None
+_ALLOCATOR_ELIGIBLE = None
 _M_TRIM_THRESHOLD, _M_MMAP_MAX = -1, -4  # glibc mallopt parameter numbers (malloc.h)
+# glibc's own values (malloc.h: DEFAULT_TRIM_THRESHOLD, DEFAULT_MMAP_MAX), restored when a scope ends.
+_GLIBC_TRIM_THRESHOLD, _GLIBC_MMAP_MAX = 128 * 1024, 65536
 # Another allocator preloaded: glibc's mallopt would tune a heap nothing allocates from.
 _PRELOADED_ALLOCATORS = ("jemalloc", "tcmalloc", "mimalloc", "hoard", "snmalloc")
 _GLIBC_MALLOC_ENV = ("MALLOC_MMAP_MAX_", "MALLOC_MMAP_THRESHOLD_", "MALLOC_TRIM_THRESHOLD_", "MALLOC_TOP_PAD_")
+_HEAP_REUSE_LOCK = threading.Lock()
+_ELIGIBLE_LOCK = threading.Lock()
+_HEAP_REUSE_DEPTH = 0
+
+
+def _heap_reuse_eligible():
+    """(libc handle or None, reason): whether glibc heap reuse may be applied in this process. Cached; computed
+    once under a lock and published only when complete, so a thread entering its first scope while another is
+    still probing never reads a provisional answer."""
+    global _ALLOCATOR_ELIGIBLE
+    cached = _ALLOCATOR_ELIGIBLE
+    if cached is not None:
+        return cached
+    with _ELIGIBLE_LOCK:
+        if _ALLOCATOR_ELIGIBLE is None:
+            _ALLOCATOR_ELIGIBLE = _probe_heap_reuse()
+        return _ALLOCATOR_ELIGIBLE
+
+
+def _probe_heap_reuse():
+    if not sys.platform.startswith("linux"):
+        return (None, "not Linux")
+    if os.environ.get("UNSLOTH_CPU_HEAP_REUSE", "1").strip() == "0":
+        return (None, "UNSLOTH_CPU_HEAP_REUSE=0")
+    if any(os.environ.get(k, "").strip() for k in _GLIBC_MALLOC_ENV) or "glibc.malloc." in os.environ.get("GLIBC_TUNABLES", ""):
+        return (None, "glibc malloc tuned by the environment")
+    preload = os.environ.get("LD_PRELOAD", "").lower()
+    if any(name in preload for name in _PRELOADED_ALLOCATORS):
+        return (None, "another allocator is preloaded")
+    try:
+        if platform.libc_ver()[0] != "glibc":
+            return (None, "not glibc")
+        import ctypes
+        libc = ctypes.CDLL("libc.so.6")
+        libc.mallopt.argtypes, libc.mallopt.restype = (ctypes.c_int, ctypes.c_int), ctypes.c_int
+        libc.malloc_trim.argtypes, libc.malloc_trim.restype = (ctypes.c_size_t,), ctypes.c_int
+    except Exception as e:
+        return (None, f"mallopt unavailable: {type(e).__name__}")
+    return (libc, "glibc heap reuse")
+
+
+def _engage_heap_reuse(libc):
+    # Trim threshold first: if M_MMAP_MAX were refused, glibc's defaults would only be left without trimming.
+    # -1 disables trimming (glibc reads it as the largest size); INT_MAX would still trim a top above 2 GiB.
+    return libc.mallopt(_M_TRIM_THRESHOLD, -1) == 1 and libc.mallopt(_M_MMAP_MAX, 0) == 1
+
+
+def _restore_glibc_defaults(libc):
+    # The mmap threshold stays where it was (glibc stops adjusting it once any of these is set), so large blocks
+    # are mmapped and unmapped on free again, and a freed heap top above 128 KB is trimmed.
+    libc.mallopt(_M_MMAP_MAX, _GLIBC_MMAP_MAX)
+    libc.mallopt(_M_TRIM_THRESHOLD, _GLIBC_TRIM_THRESHOLD)
 
 
 def fit_cpu_allocator():
-    """Linux glibc: keep freed CPU tensor memory in the heap, so the next step reuses it. Idempotent; returns
+    """Linux glibc: keep freed CPU tensor memory in the heap for the rest of the process. Idempotent; returns
     (engaged, reason).
 
     glibc serves every allocation above its mmap threshold (at most 32 MB) with a fresh mmap and unmaps it on free.
@@ -636,40 +712,65 @@ def fit_cpu_allocator():
     gradient, its bf16 cast, logit chunks, autocast weight casts), so each one comes back as fresh pages that the
     kernel faults in and zero fills on first touch: hundreds of thousands of page faults per step. M_MMAP_MAX = 0
     serves them from the heap instead, and M_TRIM_THRESHOLD = -1 (no trimming) keeps the freed top of the heap
-    mapped whatever its size, so a buffer freed in one step is the next step's buffer. Peak memory is the same; memory freed after the peak stays
-    with the process for reuse instead of going back to the OS. UNSLOTH_CPU_HEAP_REUSE=0 keeps glibc's defaults.
-    Skipped when the user tuned glibc malloc (MALLOC_*_ / GLIBC_TUNABLES) or preloaded another allocator."""
+    mapped whatever its size, so a buffer freed in one step is the next step's buffer.
+
+    Process-wide and permanent: memory freed after the peak never goes back to the OS, so everything the process
+    does afterwards (evaluation, export, another model, the next test in a pytest worker) keeps the training peak
+    resident. The CPU trainer does not call this; it scopes the same settings to Trainer.train with
+    cpu_heap_reuse(). Call it only for a process that does nothing but train. UNSLOTH_CPU_HEAP_REUSE=0 keeps
+    glibc's defaults. Skipped when the user tuned glibc malloc (MALLOC_*_ / GLIBC_TUNABLES) or preloaded another
+    allocator."""
     global _ALLOCATOR_FITTED
     if _ALLOCATOR_FITTED is not None:
         return _ALLOCATOR_FITTED
-    _ALLOCATOR_FITTED = (False, "not Linux")
-    if not sys.platform.startswith("linux"):
+    libc, reason = _heap_reuse_eligible()
+    if libc is None:
+        _ALLOCATOR_FITTED = (False, reason)
         return _ALLOCATOR_FITTED
-    if os.environ.get("UNSLOTH_CPU_HEAP_REUSE", "1").strip() == "0":
-        _ALLOCATOR_FITTED = (False, "UNSLOTH_CPU_HEAP_REUSE=0")
-        return _ALLOCATOR_FITTED
-    if any(os.environ.get(k, "").strip() for k in _GLIBC_MALLOC_ENV) or "glibc.malloc." in os.environ.get("GLIBC_TUNABLES", ""):
-        _ALLOCATOR_FITTED = (False, "glibc malloc tuned by the environment")
-        return _ALLOCATOR_FITTED
-    preload = os.environ.get("LD_PRELOAD", "").lower()
-    if any(name in preload for name in _PRELOADED_ALLOCATORS):
-        _ALLOCATOR_FITTED = (False, "another allocator is preloaded")
-        return _ALLOCATOR_FITTED
-    try:
-        if platform.libc_ver()[0] != "glibc":
-            _ALLOCATOR_FITTED = (False, "not glibc")
-            return _ALLOCATOR_FITTED
-        import ctypes
-        mallopt = ctypes.CDLL("libc.so.6").mallopt
-        mallopt.argtypes, mallopt.restype = (ctypes.c_int, ctypes.c_int), ctypes.c_int
-        # Trim threshold first: if M_MMAP_MAX were refused, glibc's defaults would only be left without trimming.
-        # -1 disables trimming (glibc reads it as the largest size); INT_MAX would still trim a top above 2 GiB.
-        ok = mallopt(_M_TRIM_THRESHOLD, -1) == 1 and mallopt(_M_MMAP_MAX, 0) == 1
-    except Exception as e:
-        _ALLOCATOR_FITTED = (False, f"mallopt unavailable: {type(e).__name__}")
-        return _ALLOCATOR_FITTED
-    _ALLOCATOR_FITTED = (ok, "glibc heap reuse" if ok else "mallopt refused")
+    # Published under the lock: a scope ending in another thread then either restores before this engages, or
+    # sees the permanent opt-in and leaves it alone.
+    with _HEAP_REUSE_LOCK:
+        if _ALLOCATOR_FITTED is None:
+            ok = _engage_heap_reuse(libc)
+            _ALLOCATOR_FITTED = (ok, "glibc heap reuse" if ok else "mallopt refused")
     return _ALLOCATOR_FITTED
+
+
+@contextlib.contextmanager
+def cpu_heap_reuse():
+    """Linux glibc heap reuse (see fit_cpu_allocator) for the duration of the block only. Yields (engaged, reason).
+
+    On exit of the outermost block glibc's default mmap count and trim threshold come back and malloc_trim(0)
+    returns the heap's free pages to the OS, so the training peak does not stay resident for whatever the process
+    does next. Blocks nest and may be entered from several threads: settings change only at the outermost entry
+    and exit. A no-op when fit_cpu_allocator() made reuse permanent, or reuse is not eligible."""
+    global _HEAP_REUSE_DEPTH
+    libc, reason = _heap_reuse_eligible()
+    if libc is None:
+        yield (False, reason)
+        return
+    with _HEAP_REUSE_LOCK:
+        permanent = _ALLOCATOR_FITTED is not None and _ALLOCATOR_FITTED[0]
+        engaged = permanent or _HEAP_REUSE_DEPTH > 0 or _engage_heap_reuse(libc)
+        if not permanent:
+            if engaged:
+                _HEAP_REUSE_DEPTH += 1
+            else:
+                _restore_glibc_defaults(libc)
+    if permanent:
+        yield _ALLOCATOR_FITTED
+        return
+    if not engaged:
+        yield (False, "mallopt refused")
+        return
+    try:
+        yield (True, reason)
+    finally:
+        with _HEAP_REUSE_LOCK:
+            _HEAP_REUSE_DEPTH -= 1
+            if _HEAP_REUSE_DEPTH == 0 and not (_ALLOCATOR_FITTED is not None and _ALLOCATOR_FITTED[0]):
+                _restore_glibc_defaults(libc)
+                libc.malloc_trim(0)
 
 
 def _pin_omp_env(threads):
