@@ -44,11 +44,12 @@ import torch
 
 def _chunk_log2():
     """Elements per chunk (log2). Measured per optimizer step on Qwen3-0.6B: x86 is fastest at 2**19 (the scratch
-    stays in L2), Arm at 2**20 (its per-call overhead dominates smaller chunks). UNSLOTH_CPU_SR_CHUNK_LOG2 overrides."""
+    stays in L2), Arm (Cobalt 100) at 2**21 (its per-call overhead dominates smaller chunks). UNSLOTH_CPU_SR_CHUNK_LOG2
+    overrides."""
     try:
         return min(24, max(12, int(os.environ["UNSLOTH_CPU_SR_CHUNK_LOG2"])))
     except (KeyError, ValueError):
-        return 20 if platform.machine().lower() in ("arm64", "aarch64") else 19
+        return 21 if platform.machine().lower() in ("arm64", "aarch64") else 19
 
 
 _CHUNK = 1 << _chunk_log2()
