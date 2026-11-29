@@ -946,6 +946,26 @@ def _disable_bnb_cpu_weight_packing(model):
     return count
 
 
+def _cpu_lora_dtype(lora_dtype):
+    """None / float32 keep float32 adapters. bfloat16 is refused: the CPU trainers lack the GPU route's
+    stochastic rounding, so small updates would round away."""
+    if lora_dtype is None:
+        return None
+    value = lora_dtype
+    if isinstance(value, str):
+        names = {"bfloat16": torch.bfloat16, "bf16": torch.bfloat16, "float32": torch.float32, "fp32": torch.float32}
+        value = names.get(value.strip().lower().removeprefix("torch."), value)
+    if value == torch.float32:
+        return None
+    if value == torch.bfloat16:
+        raise ValueError(
+            "Unsloth: lora_dtype = torch.bfloat16 is not supported on the CPU backend: bfloat16 adapters need the GPU "
+            "trainer's stochastic rounding, without which small updates are lost. Leave lora_dtype unset (float32 "
+            "adapters) on CPU."
+        )
+    raise ValueError(f"Unsloth: lora_dtype must be None, torch.float32 or torch.bfloat16, not {lora_dtype!r}.")
+
+
 class FastCPUModel:
     """FastLanguageModel for hosts with no accelerator: stock transformers + PEFT on CPU."""
 
@@ -1277,6 +1297,8 @@ class FastCPUModel:
     ):
         from peft import LoraConfig, PeftModel, get_peft_model
 
+        # Raises before PEFT touches the model.
+        _cpu_lora_dtype(kwargs.pop("lora_dtype", None))
         if isinstance(model, PeftModel):
             # Reloaded LoRA checkpoint: a second get_peft_model would reset the saved adapter weights.
             _print("this model already has LoRA adapters, keeping them.")
