@@ -158,7 +158,7 @@ def _step_bf16_weight(optimizer, p, index, group, seed):
             [u], [grad[start:end]], [exp_avg[start:end]], [exp_avg_sq[start:end]],
             [max_sq[start:end]] if amsgrad else [], [step],
             lr = lr, beta1 = beta1, beta2 = beta2, weight_decay = 0.0, eps = eps, amsgrad = amsgrad,
-            maximize = maximize,
+            maximize = maximize, grad_scale = getattr(optimizer, "grad_scale", None),
         )
         f.copy_(u)
         f.add_(weight[start:end], alpha = decay)
@@ -194,8 +194,9 @@ def enable_cpu_bf16_stochastic_rounding(optimizer, seed = 3407):
         if closure is not None:
             with torch.enable_grad():
                 loss = closure()
-        if not cpu_bf16_stochastic_rounding_enabled():
-            original()  # the closure already ran
+        found_inf = getattr(self, "found_inf", None)  # set by GradScaler, which steps fused optimizers this way
+        if not cpu_bf16_stochastic_rounding_enabled() or (found_inf is not None and bool(found_inf.item())):
+            original()  # the closure already ran; an overflowing step is torch's to skip
             return loss
         taken = []
         try:

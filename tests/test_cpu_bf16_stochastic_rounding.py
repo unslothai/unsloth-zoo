@@ -222,3 +222,21 @@ def test_lr_scheduler_wraps_the_step():
     scheduler.step()
     assert getattr(opt, "_opt_called", False) and opt._unsloth_cpu_sr_steps == 1
     assert sr.enable_cpu_bf16_stochastic_rounding(opt) is True  # idempotent on the re-wrapped step
+
+
+def test_grad_scaler_unscales_and_skips_overflowing_steps():
+    # GradScaler steps a fused optimizer through its grad_scale / found_inf attributes.
+    w0 = torch.ones(1 << 12, dtype = torch.bfloat16)
+    a, b = torch.nn.Parameter(w0.clone()), torch.nn.Parameter(w0.clone())
+    oa, ob = _adamw([a], 1e-3), _adamw([b], 1e-3, install = False)
+    oa.grad_scale, oa.found_inf = torch.tensor(128.0), torch.tensor(0.0)
+    a.grad, b.grad = torch.full_like(a, 0.125 * 128), torch.full_like(b, 0.125)
+    oa.step(), ob.step()
+    assert torch.equal(oa.state[a]["exp_avg"], ob.state[b]["exp_avg"])
+    assert torch.equal(oa.state[a]["exp_avg_sq"], ob.state[b]["exp_avg_sq"])
+    before = a.detach().clone(), oa.state[a]["exp_avg"].clone(), oa.state[a]["step"].clone()
+    oa.found_inf = torch.tensor(1.0)
+    a.grad = torch.full_like(a, float("inf"))
+    oa.step()
+    assert torch.equal(a.detach(), before[0]) and torch.equal(oa.state[a]["exp_avg"], before[1])
+    assert torch.equal(oa.state[a]["step"], before[2])
