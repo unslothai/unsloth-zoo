@@ -19813,15 +19813,6 @@ def _install_llama_cpp_macos(llama_cpp_folder=None):
                 f"Unsloth: {description} failed (exit {exc.returncode}).{details}"
             ) from exc
 
-    _run_build_step(
-        ["cmake", llama_cpp_folder, "-B", build_dir,
-         # macOS uses a single-config generator, so the build type must be set at configure time; --config Release at
-         # build time is ignored, leaving slow unoptimized binaries.
-         "-DCMAKE_BUILD_TYPE=Release",
-         "-DBUILD_SHARED_LIBS=OFF", "-DGGML_METAL=ON"],
-        "llama.cpp cmake configure",
-    )
-
     import psutil
     n_jobs = psutil.cpu_count() or 4
     targets = ["llama-quantize", "llama-cli", "llama-gguf-split"]
@@ -19829,11 +19820,37 @@ def _install_llama_cpp_macos(llama_cpp_folder=None):
     for t in targets:
         target_args += ["--target", t]
 
-    _run_build_step(
-        ["cmake", "--build", build_dir, "--config", "Release",
-         f"-j{n_jobs}", "--clean-first"] + target_args,
-        "llama.cpp cmake build",
+    # A failed web UI asset download (offline, firewall, HF outage) retries once without the UI; see llama_cpp.py.
+    from unsloth_zoo.llama_cpp import (
+        LLAMA_CPP_NO_UI_ENV, _llama_cpp_no_ui_flags,
+        _llama_cpp_no_ui_requested, _is_llama_cpp_ui_failure, _llama_cpp_no_ui_notice,
     )
+    no_ui_flags = _llama_cpp_no_ui_flags(llama_cpp_folder)
+    no_ui = _llama_cpp_no_ui_requested()
+    if no_ui: _llama_cpp_no_ui_notice(f"{LLAMA_CPP_NO_UI_ENV}=1 is set", no_ui_flags)
+    while True:
+        try:
+            if no_ui and os.path.exists(build_dir):
+                shutil.rmtree(build_dir)
+            _run_build_step(
+                ["cmake", llama_cpp_folder, "-B", build_dir,
+                 # macOS uses a single-config generator, so the build type must be set at configure time; --config Release at
+                 # build time is ignored, leaving slow unoptimized binaries.
+                 "-DCMAKE_BUILD_TYPE=Release",
+                 "-DBUILD_SHARED_LIBS=OFF", "-DGGML_METAL=ON",
+                 *(no_ui_flags if no_ui else ())],
+                "llama.cpp cmake configure",
+            )
+            _run_build_step(
+                ["cmake", "--build", build_dir, "--config", "Release",
+                 f"-j{n_jobs}", "--clean-first"] + target_args,
+                "llama.cpp cmake build",
+            )
+            break
+        except RuntimeError as e:
+            if no_ui or not _is_llama_cpp_ui_failure(str(e)): raise
+            no_ui = True
+            _llama_cpp_no_ui_notice("llama.cpp web UI asset download failed; retrying the build once without it", no_ui_flags)
 
     bin_dir = os.path.join(build_dir, "bin")
     if os.path.exists(bin_dir):
