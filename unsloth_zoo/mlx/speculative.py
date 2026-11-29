@@ -3418,6 +3418,7 @@ def _warm_batched_verify(model, batch_size: int, max_width: int | None, fast_ver
 
 
 _WARM_ROUNDS_PROMPT = 64
+_WARM_DRAFT_CONTEXT_MAX = 4096
 _MIN_SIZED_TREE = 3   # two rows cannot fork, and the fused verify block starts at three
 
 
@@ -3521,6 +3522,23 @@ def _warm_trees(engine: SpeculativeEngine, drafter: ContextDrafter, work: Callab
         drafter.tree_budget = TreeBudget({n: work(n) for n in widths}, {trained + 1: work(trained + 1)}, trained + 1)
 
 
+def _warm_draft_depths(drafter: ContextDrafter, prompt: list[int], hidden: mx.array, pending: int,
+                       widest: int, tensor_units: bool) -> None:
+    context = hidden[:, -1:]
+    scratch, _ = drafter.start(prompt, context, pending)
+    for depth in range(1, widest + 1):
+        mx.eval(drafter._block(scratch, depth))
+    # The sliding-cache stall was seen off NAX. Bound synthetic history to 4096 rows at load.
+    if tensor_units or not drafter.context_rows:
+        return
+    held = min(drafter.context_rows, _WARM_DRAFT_CONTEXT_MAX)
+    scratch, _ = drafter.start(prompt, mx.broadcast_to(context, (1, held, context.shape[-1])), pending)
+    for depth in range(1, widest + 1):
+        scratch.features.append(hidden[0, -depth:])
+        mx.eval(drafter._block(scratch, depth))
+        mx.eval(drafter._block(scratch, depth))
+
+
 def warm_speculative_rounds(model) -> None:
     """Warm the singleton draft and verify widths available to the speculative controller."""
     from .inference import _LANE_LOW_ROWS, fast_verify_enabled, lane_tile_rows, nax
@@ -3551,9 +3569,7 @@ def warm_speculative_rounds(model) -> None:
         engine.add(EngineRow(cache, pending, prompt, hidden = hidden))
         # The normal warm rounds can slice a prefetched trained block and skip building the tail's shorter drafts.
         with mx.stream(engine._stream):
-            scratch, _ = drafter.start(prompt, hidden[:, -1:], pending)
-            for depth in range(1, widest + 1):
-                mx.eval(drafter._block(scratch, depth))
+            _warm_draft_depths(drafter, prompt, hidden, pending, widest, tensor_units)
         for depth in range(1, widest + 1):
             plan = RoundPlan("round", rows = (RowPlan("draft", depth),), controller_depth = trained if depth > trained else 0)
             if engine._round(plan, engine._states()) is None:

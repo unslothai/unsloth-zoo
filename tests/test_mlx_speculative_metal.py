@@ -1521,6 +1521,14 @@ def test_a_tree_round_verifies_the_width_its_budget_sizes_from_its_lattice_and_k
     assert all(sorted(nodes[rank - 1][1] for rank in ranks) == list(range(1, len(ranks) + 1)) for nodes, (_, ranks) in zip(seen, observed))
 
 
+def test_load_warms_pending_and_empty_sliding_history():
+    from unsloth_zoo.mlx.speculative import _warm_draft_depths
+    seen, row = [], SimpleNamespace(features = [])
+    block = lambda r, n: seen.append((n, bool(r.features))) or r.features.clear() or mx.array(n)
+    _warm_draft_depths(Mock(context_rows = 12, start = lambda *a: (row, []), _block = block), [1], mx.zeros((1, 3, 8)), 2, 3, False)
+    assert seen[-6:] == [(n, pending) for n in range(1, 4) for pending in (True, False)]
+
+
 def test_load_warms_the_tree_widths_of_a_target_whose_rows_match_their_paths(qwen_4bit, monkeypatch):
     from unsloth_zoo.mlx import inference, speculative as S
     model, _, _ = qwen_4bit
