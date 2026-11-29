@@ -103,7 +103,9 @@ def test_freed_buffers_are_reused_without_page_faults(mode):
     if mode == "fit":
         assert fitted == [True, "glibc heap reuse"], fitted
     # Without reuse every round faults in the whole buffer again (~16K pages); with it only a few stray pages.
-    assert max(faults) < pages // 8, (faults, pages)
+    # Median, not max: on a multi-node host automatic NUMA balancing unmaps sampled pages, and its hinting faults
+    # count as minor faults, so one round can see a burst that has nothing to do with the allocator.
+    assert sorted(faults)[len(faults) // 2] < pages // 8, (faults, pages)
     # A 3 GiB block came from the heap (not mmap: the break moved by more than 2 GiB) and freeing it did not trim.
     assert grew > 2 and kept >= grew, (grew, kept)
 
