@@ -23,11 +23,8 @@
                                expert with ``counts`` (E,) like the other unsloth_zoo grouped MoE kernels.
 
 CUDA (and ROCm) run Triton kernels: a fused GEMV for one row, a fused dequant-in-GEMM tile kernel for few rows
-(and every grouped call), and Triton dequantize + cuBLAS for many rows. Below sm80 (no tensor-core tl.dot) the tile
-kernel keeps only a few dense rows and grouped calls dequantize their experts in chunks for cuBLAS. CPU, or a failed
-launch, falls back to the torch reference. Kill switches: ``UNSLOTH_GGUF_TRITON=0`` (torch reference everywhere),
-``UNSLOTH_GGUF_FUSED=0`` (dequantize + matmul, no fused GEMV / GEMM), ``UNSLOTH_GGUF_PRE_SM80_FUSED=1`` (the sm80
-routing below sm80 too)."""
+(and every grouped call). Below sm80 dense calls skip the tile kernel; grouped calls dequantize in chunks outside
+CUDA graph capture. Kill switches: ``UNSLOTH_GGUF_TRITON=0``, ``UNSLOTH_GGUF_FUSED=0``, ``UNSLOTH_GGUF_PRE_SM80_FUSED=1``."""
 
 import os
 from typing import List, Optional
@@ -86,17 +83,11 @@ def _row_cap(index, big_blocks):
     return cap
 
 
-# Below sm80 (T4, V100, GTX 16xx) Triton lowers tl.dot to CUDA-core FMA: the tile GEMM's PTX has no mma.sync on sm75
-# (32-64 on sm80 / sm89). On a T4 (fp16, 4096 x 4096 and 2048 x 6144, Q4_K / Q6_K / Q8_0) the tile kernel ran 10-11x
-# slower than Triton dequantize + cuBLAS from 2 rows, about 100x at 128, and its dX 1.3-3x slower even for one row;
-# the one-row GEMV (no tl.dot) stays 1.2-1.9x faster. Grouped expert stacks (Qwen3-30B-A3B, Qwen3.5-35B-A3B shapes)
-# ran 5-190x slower than per-expert cuBLAS from 32 rows. So below sm80 dense calls keep only the GEMV and grouped
-# calls dequantize their experts in bounded chunks for per-expert cuBLAS GEMMs, except inside a CUDA graph capture
-# (no host row counts: the fallback would dequantize every expert on each call).
-# UNSLOTH_GGUF_PRE_SM80_FUSED=1 keeps the fused tile kernel there as on sm80+ (128-row cap, every grouped call).
+# Below sm80 tl.dot is CUDA-core FMA: the tile GEMM ran ~10x slower than dequantize + cuBLAS on a T4 from 2 rows,
+# so dense calls keep only the one-row GEMV (tile cap 0).
 _PRE_SM80_MAX_ROWS = 0
 _TENSOR_CORE_DOT = {}
-# Values per dequantized chunk of an expert stack on the grouped fallback (128 MB in 16-bit).
+# Grouped-fallback chunk budget in values (128 MB in 16-bit).
 _GROUPED_CHUNK_ELEMS = 1 << 26
 
 
@@ -109,7 +100,6 @@ def _tensor_core_dot(index):
 
 
 def _fma_dot(device):
-    """Whether tl.dot runs as CUDA-core FMA on this device and the pre-sm80 routing applies."""
     return not _tensor_core_dot(device.index or 0) and not _env_on("UNSLOTH_GGUF_PRE_SM80_FUSED", "0")
 
 
@@ -616,8 +606,7 @@ def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b):
     out = torch.empty((M, outer), dtype = x.dtype, device = x.device)
     if M == 0:
         return out
-    # Below sm80 the FMA tile kernel stays only where the fallback cannot read host row counts (a CUDA graph
-    # capture), so it would dequantize every expert on each call.
+    # FMA tile kernel only under CUDA graph capture (no host counts): the fallback would decode every expert.
     fused = _fused_ok(x, ggml_type) and x.dtype != torch.float32
     if fused and _fma_dot(x.device):
         fused = _no_host_sync(x.device)
@@ -630,8 +619,6 @@ def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b):
             if not _launch_ok(err):
                 raise
             _warn_fallback("grouped GEMM", err)
-    # Dequantize + per-expert matmul, a bounded number of experts at a time: the whole stack in 16-bit is E x N x K
-    # (about 0.5 GB for 256 experts of 512 x 2048), the chunk at most _GROUPED_CHUNK_ELEMS values.
     per = max(1, _GROUPED_CHUNK_ELEMS // max(N * K, 1))
     packed = packed.reshape(E, N, -1)
     if _no_host_sync(x.device):
@@ -647,13 +634,11 @@ def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b):
                 out = torch.where(keep, x @ (we.t() if trans_b else we), out)
         return out
     ends = torch.cumsum(counts.to(torch.int64), 0).tolist()
-    # (expert, first row, end row) of the experts that have rows, in expert order.
     spans = [(e, ends[e - 1] if e else 0, end) for e, end in enumerate(ends) if end > (ends[e - 1] if e else 0)]
     for c in range(0, len(spans), per):
         chunk = spans[c:c + per]
         e0, e1 = chunk[0][0], chunk[-1][0] + 1
         if e1 - e0 == len(chunk):
-            # Consecutive experts: a view of their blocks.
             blocks = packed[e0:e1]
         else:
             blocks = packed.index_select(0, torch.tensor([e for e, _, _ in chunk], device = packed.device))

@@ -14,10 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""GGUF kernel routing below sm80 (tl.dot on CUDA-core FMA) on a spoofed compute capability, CPU only: dense calls
-leave the fused tile kernel past a few rows, grouped calls take the chunked dequantize + per-expert matmul, sm80+
-keeps its routing, the kill switch restores the fused tile kernel; the chunked fallback is bitwise the whole-stack one."""
-
 import contextlib
 
 import pytest
@@ -30,7 +26,6 @@ from unsloth_zoo.gguf_kernels.testing import random_packed
 
 @pytest.fixture
 def spoof(monkeypatch):
-    """Route as a CUDA device of the given capability would, with launches recorded instead of run (CPU tensors)."""
     calls = {"mm": 0, "gemv": 0, "deq": 0}
 
     def mm(x2, packed, ggml_type, out, *a, **k):
@@ -50,7 +45,6 @@ def spoof(monkeypatch):
         monkeypatch.setattr(torch.cuda, "device", lambda *a, **k: contextlib.nullcontext())
         monkeypatch.setattr(gguf_ops, "is_rocm_torch", lambda *a, **k: False)
         monkeypatch.setattr(gguf_ops, "_triton_ok", lambda t: True)
-        # Triton >= 3.3 (lowers tl.dot on sm100 / sm120), whatever is installed: the routing under test is per arch
         monkeypatch.setattr(gguf_ops, "_OLD_TRITON", False)
         monkeypatch.setattr(gguf_ops, "_mm_launch", mm)
         monkeypatch.setattr(gguf_ops, "_gemv_launch", gemv)
@@ -93,7 +87,7 @@ def test_sm75_dense_leaves_the_fma_tile_kernel(spoof):
         x, packed, shape = _dense(M)
         got = _route(calls, lambda: gguf_linear(x, packed, T.Q4_K, shape))
         assert got[want] == 1 and sum(got.values()) == 1, (M, got)
-    # dX (x @ W, no GEMV): dequantize + matmul from one row
+    # dX has no GEMV: dequantize + matmul even from one row.
     for M, want in ((1, "deq"), (4, "deq"), (16, "deq")):
         gy = torch.randn(M, 32, dtype = torch.float16)
         got = _route(calls, lambda: gguf_linear_backward_input(gy, packed, T.Q4_K, shape))
@@ -109,11 +103,9 @@ def test_sm75_grouped_takes_chunked_dequantize(spoof, monkeypatch):
     gy = torch.randn(x.shape[0], N, dtype = torch.float16)
     got = _route(calls, lambda: gguf_grouped_mm(gy, packed, T.Q4_K, shape, counts, transpose_b = False))
     assert got["mm"] == 0 and got["deq"] == 1
-    # inside a CUDA graph capture (no host row counts) the tile kernel stays: the fallback would decode every expert
     monkeypatch.setattr(gguf_ops, "_no_host_sync", lambda device: True)
     assert _route(calls, lambda: gguf_grouped_mm(x, packed, T.Q4_K, shape, counts))["mm"] == 1
     monkeypatch.setattr(gguf_ops, "_no_host_sync", lambda device: False)
-    # one expert per chunk: one dequantize per expert that has rows (3 of 6), never the whole stack
     monkeypatch.setattr(gguf_ops, "_GROUPED_CHUNK_ELEMS", N * K)
     got = _route(calls, lambda: gguf_grouped_mm(x, packed, T.Q4_K, shape, counts))
     assert got["mm"] == 0 and got["deq"] == 3
@@ -162,7 +154,6 @@ def _whole_stack(x, packed, shape, counts, transpose_b):
 @pytest.mark.parametrize("experts_per_chunk", [1, 2, 4, 64])
 @pytest.mark.parametrize("transpose_b", [True, False])
 def test_chunked_fallback_is_bitwise_the_whole_stack(monkeypatch, experts_per_chunk, transpose_b):
-    # CPU: the torch reference decode, per-expert matmuls, any chunking of the experts
     E, N, K = 9, 16, 256
     counts = torch.tensor([4, 0, 0, 3, 1, 0, 6, 2, 0], dtype = torch.int32)
     packed = random_packed(T.Q4_K, E * N, K, seed = 3, special = False).reshape(E, N, -1)
@@ -174,8 +165,7 @@ def test_chunked_fallback_is_bitwise_the_whole_stack(monkeypatch, experts_per_ch
 
 @pytest.mark.parametrize("experts_per_chunk", [1, 4])
 def test_chunked_fallback_without_host_counts(monkeypatch, experts_per_chunk):
-    # the device-side bounds path (CUDA graph capture) chunks the same way: bitwise its one-chunk result, and the
-    # whole-stack rows within fp32 rounding (it multiplies every row by every expert)
+    # Device-bounds path: chunking is bitwise; vs whole-stack only fp32-close (it multiplies every row by every expert).
     E, N, K = 9, 16, 256
     counts = torch.tensor([4, 0, 0, 3, 1, 0, 6, 2, 0], dtype = torch.int32)
     packed = random_packed(T.Q4_K, E * N, K, seed = 3, special = False).reshape(E, N, -1)
@@ -195,8 +185,7 @@ cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason = "needs CUDA")
 @pytest.mark.parametrize("ggml_type", [T.Q4_K, T.Q6_K, T.Q8_0, T.IQ2_XXS, T.MXFP4, T.NVFP4], ids = lambda t: GGML_TYPE_NAMES[t])
 @pytest.mark.parametrize("experts_per_chunk", [1, 2, 64])
 def test_chunked_fallback_vs_fp64_cuda(monkeypatch, ggml_type, experts_per_chunk):
-    """The chunked dequantize + per-expert matmul (forward and dX) against fp64, with the bound the fused grouped GEMM
-    meets (mean error <= 1.5x a 16-bit dequantized bmm's); bitwise the one-chunk result; the fused kernel within it."""
+    """Chunked fallback and fused kernel vs fp64: mean error <= 1.5x, max error <= that of a 16-bit dequantized bmm."""
     from unsloth_zoo.gguf_kernels import GGML_BLOCK
     dtype = torch.bfloat16 if torch.cuda.get_device_capability()[0] >= 8 else torch.float16
     E, N = 5, 40
