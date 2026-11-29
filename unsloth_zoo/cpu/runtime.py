@@ -36,6 +36,24 @@ import sys
 import warnings
 
 
+_WINDOWS_BUILD_MACHINE = {"win-amd64": "amd64", "win-arm64": "arm64", "win32": "x86"}
+
+
+@functools.cache
+def cpu_machine():
+    """CPU architecture this interpreter runs as. Windows' platform.machine() names the physical CPU (an emulated x64
+    Python on Windows on ARM reads arm64), so there sysconfig's build tag decides."""
+    if sys.platform == "win32":
+        import sysconfig
+        try:
+            build = _WINDOWS_BUILD_MACHINE.get(sysconfig.get_platform().strip().lower())
+        except Exception:
+            build = None
+        if build is not None:
+            return build
+    return platform.machine().strip().lower()
+
+
 @functools.cache
 def cpu_flags():
     """Lower-cased ISA feature flags of the host CPU (empty when unreadable)."""

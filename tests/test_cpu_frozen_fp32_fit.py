@@ -140,22 +140,78 @@ def test_other_hosts_keep_bf16_storage(monkeypatch, checkpoint):
     assert _stored(model) == 14 and model._unsloth_cpu_frozen_bf16 == "training"
 
 
-def test_fp32_frozen_storage_pays_on_windows_x86_and_avx512_linux(monkeypatch):
+def _host(monkeypatch, plat, machine, build, flags = frozenset()):
     import platform
     import sys
-    from unsloth_zoo.cpu import loader, runtime
+    import sysconfig
+    from unsloth_zoo.cpu import runtime
+    monkeypatch.setattr(sys, "platform", plat)
+    monkeypatch.setattr(platform, "machine", lambda m = machine: m)
+    monkeypatch.setattr(sysconfig, "get_platform", lambda b = build: b)
+    monkeypatch.setattr(runtime, "cpu_flags", lambda f = flags: f)
+    _clear_machine_cache()
+
+
+def _clear_machine_cache():
+    from unsloth_zoo.cpu import runtime
+    cached = getattr(runtime, "cpu_machine", None)
+    if cached is not None:
+        cached.cache_clear()
+
+
+def test_fp32_frozen_storage_pays_on_windows_x86_and_avx512_linux(monkeypatch):
+    from unsloth_zoo.cpu import loader
     monkeypatch.undo()  # the real check, not the autouse stand-in
     avx512 = frozenset({"avx2", "avx512f", "avx512bw"})
     avx2 = frozenset({"avx2", "fma"})
-    for plat, machine, flags, expected in (
-        ("win32", "AMD64", avx2, True), ("win32", "x86_64", avx512, True), ("win32", "ARM64", frozenset(), False),
-        ("linux", "x86_64", avx512, True),   # Xeon 8370C / 8573C without bf16: decode through fp32 is faster
-        ("linux", "x86_64", avx2, False),    # EPYC 7763: fp32 decode reads 2x the bytes, GRPO was slower
-        ("linux", "x86_64", frozenset(), False),
-        ("linux", "aarch64", frozenset({"asimd", "avx512f"}), False),
-        ("darwin", "x86_64", avx512, False), ("darwin", "arm64", frozenset(), False),
-    ):
-        monkeypatch.setattr(sys, "platform", plat)
-        monkeypatch.setattr(platform, "machine", lambda m = machine: m)
-        monkeypatch.setattr(runtime, "cpu_flags", lambda f = flags: f)
-        assert loader._fp32_frozen_storage_pays() is expected, (plat, machine, sorted(flags))
+    try:
+        for plat, machine, build, flags, expected in (
+            ("win32", "AMD64", "win-amd64", avx2, True), ("win32", "x86_64", "win-amd64", avx512, True),
+            # Windows on ARM: an emulated x64 Python runs x86 kernels, a native arm64 one does not.
+            ("win32", "ARM64", "win-amd64", frozenset(), True),
+            ("win32", "ARM64", "win-arm64", frozenset(), False),
+            ("linux", "x86_64", "linux-x86_64", avx512, True),   # Xeon 8370C / 8573C without bf16: fp32 decode faster
+            ("linux", "x86_64", "linux-x86_64", avx2, False),    # EPYC 7763: fp32 decode reads 2x the bytes
+            ("linux", "x86_64", "linux-x86_64", frozenset(), False),
+            ("linux", "aarch64", "linux-aarch64", frozenset({"asimd", "avx512f"}), False),
+            ("darwin", "x86_64", "macosx-10.9-x86_64", avx512, False),
+            ("darwin", "arm64", "macosx-11.0-arm64", frozenset(), False),
+        ):
+            _host(monkeypatch, plat, machine, build, flags)
+            assert loader._fp32_frozen_storage_pays() is expected, (plat, machine, build, sorted(flags))
+    finally:
+        monkeypatch.undo()
+        _clear_machine_cache()
+
+
+def test_cpu_machine_names_the_interpreter_build_on_windows(monkeypatch):
+    from unsloth_zoo.cpu import runtime
+    try:
+        for plat, machine, build, expected in (
+            ("win32", "ARM64", "win-amd64", "amd64"),
+            ("win32", "ARM64", "win-arm64", "arm64"),
+            ("win32", "AMD64", "win32", "x86"),
+            ("win32", "AMD64", "mingw_x86_64", "amd64"),  # unknown tag: platform.machine()
+            ("linux", "aarch64", "linux-x86_64", "aarch64"),
+            ("darwin", "arm64", "macosx-11.0-universal2", "arm64"),
+        ):
+            _host(monkeypatch, plat, machine, build)
+            assert runtime.cpu_machine() == expected, (plat, machine, build)
+    finally:
+        monkeypatch.undo()
+        _clear_machine_cache()
+
+
+def test_windows_on_arm_x64_python_loads_frozen_weights_in_float32(monkeypatch, capsys, checkpoint):
+    """Real gate: emulated x64 on Windows on ARM stores frozen weights in float32; the kill switch and arm64 keep bf16."""
+    monkeypatch.undo()  # the real gate, not the autouse stand-in
+    try:
+        for build, env, stored in (("win-amd64", None, 0), ("win-amd64", "training", 14), ("win-arm64", None, 14)):
+            _host(monkeypatch, "win32", "ARM64", build)
+            model = _load(monkeypatch, checkpoint, env, 4 * _fp32_bytes())
+            assert _stored(model) == stored, (build, env)
+            assert ("frozen weights kept in float32" in capsys.readouterr().out) == (stored == 0), (build, env)
+            monkeypatch.undo()
+    finally:
+        monkeypatch.undo()
+        _clear_machine_cache()
