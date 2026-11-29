@@ -8128,7 +8128,8 @@ _TRAINED_HEAD_CONFIG_FIELDS = ("id2label", "label2id", "problem_type")
 
 
 def _has_trained_classifier(model):
-    return any(name.rsplit(".", 1)[-1] in ("score", "classifier") and hasattr(module, "modules_to_save")
+    heads = ("score", "classifier", "classification_head")
+    return any(name.rsplit(".", 1)[-1] in heads and hasattr(module, "modules_to_save")
                for name, module in model.named_modules())
 pass
 

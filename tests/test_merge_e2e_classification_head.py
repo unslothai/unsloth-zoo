@@ -178,6 +178,17 @@ def test_a_head_the_base_already_holds_exports_the_trained_labels(tmp_path, labe
     assert torch.equal(reloaded.score.weight.detach().float(), head)
 
 
+@pytest.mark.parametrize("head", ["score", "classifier", "classification_head"])
+def test_every_trained_classifier_name_carries_its_labels(head):
+    """BART and MBart name the head `classification_head`."""
+    from unsloth_zoo.saving_utils import _has_trained_classifier
+
+    model = torch.nn.Module()
+    setattr(model, head, torch.nn.Module())
+    getattr(model, head).modules_to_save = torch.nn.ModuleDict()
+    assert _has_trained_classifier(model)
+
+
 def test_the_backbone_merge_is_unchanged_by_the_seeding(tmp_path):
     """Rewriting a shard to add the head must not disturb the tensors already in it."""
     base, out, _ = _build_seqcls_case(tmp_path)
