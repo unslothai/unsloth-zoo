@@ -259,3 +259,98 @@ def test_step_hooks_run_once_and_before_the_update():
     p.grad = torch.full_like(p, -1.0)
     opt.step()
     assert seen == [("pre", True), ("post", True)]  # zeroed gradient: nothing moved
+
+
+def _native():
+    from unsloth_zoo.cpu import stochastic_rounding_native as native
+    if not native.native_sr_available():
+        pytest.skip("native step not built here (no C++ compiler, or Windows)")
+    return native
+
+
+def _two_groups(kwargs, steps, native_on, monkeypatch, threads):
+    monkeypatch.setenv("UNSLOTH_CPU_SR_NATIVE", "1" if native_on else "0")
+    torch.set_num_threads(threads)
+    g = torch.Generator().manual_seed(3)
+    shapes = [(1,), (31,), (4099,), (64, 129), (sr._CHUNK + 37,), (2, sr._CHUNK // 2 + 5)]
+    params = [torch.nn.Parameter((torch.randn(s, generator = g) * 0.02).to(torch.bfloat16)) for s in shapes]
+    params[1].data[:4] = torch.tensor([0.0, -0.0, 1.0, -1.0])
+    groups = [{"params": params[:3]}, {"params": params[3:], "lr": kwargs["lr"] / 2, "weight_decay": 0.0}]
+    opt = torch.optim.AdamW(groups, fused = True, **kwargs)
+    assert sr.enable_cpu_bf16_stochastic_rounding(opt, seed = 1234)
+    for t in range(steps):
+        gg = torch.Generator().manual_seed(100 + t)
+        for p in params:
+            p.grad = (torch.randn(p.shape, generator = gg) * 1e-3).to(torch.bfloat16)
+        opt.step()
+    assert opt._unsloth_cpu_sr_weights == len(params)
+    assert opt.__dict__.get("_unsloth_cpu_sr_native_calls", 0) == (2 * steps if native_on else 0)
+    return params, opt
+
+
+@pytest.mark.parametrize("kwargs", [
+    dict(lr = 2e-5, weight_decay = 0.0), dict(lr = 1e-3, weight_decay = 0.01),
+    dict(lr = 3e-4, weight_decay = 0.1, amsgrad = True), dict(lr = 1e-4, weight_decay = 0.05, maximize = True),
+])
+@pytest.mark.parametrize("threads", [1, 3])
+def test_native_step_is_bit_identical_to_the_eager_step(kwargs, threads, monkeypatch):
+    _native()
+    before = torch.get_num_threads()
+    try:
+        a, oa = _two_groups(kwargs, 3, False, monkeypatch, threads)
+        b, ob = _two_groups(kwargs, 3, True, monkeypatch, threads)
+    finally:
+        torch.set_num_threads(before)
+    for p, q in zip(a, b):
+        assert torch.equal(p.detach().view(torch.int16), q.detach().view(torch.int16))
+        assert q._version >= 3 and ob.state[q]["exp_avg"]._version >= 3  # in-place updates are visible to autograd
+        for key, value in oa.state[p].items():
+            other = ob.state[q][key]
+            assert value.dtype == other.dtype
+            assert torch.equal(value.reshape(-1).view(torch.int16) if value.dtype == torch.bfloat16 else value,
+                               other.reshape(-1).view(torch.int16) if other.dtype == torch.bfloat16 else other)
+
+
+def test_native_step_keeps_the_grad_scaler_contract(monkeypatch):
+    _native()
+    monkeypatch.setenv("UNSLOTH_CPU_SR_NATIVE", "1")
+    a = torch.nn.Parameter(torch.ones(1 << 12, dtype = torch.bfloat16))
+    b = torch.nn.Parameter(torch.ones(1 << 12, dtype = torch.bfloat16))
+    oa, ob = _adamw([a], 1e-3), _adamw([b], 1e-3, install = False)
+    oa.grad_scale, oa.found_inf = torch.tensor(128.0), torch.tensor(0.0)
+    a.grad, b.grad = torch.full_like(a, 0.125 * 128), torch.full_like(b, 0.125)
+    oa.step(), ob.step()
+    assert oa._unsloth_cpu_sr_native_calls == 1
+    assert torch.equal(oa.state[a]["exp_avg"], ob.state[b]["exp_avg"])
+    assert torch.equal(oa.state[a]["exp_avg_sq"], ob.state[b]["exp_avg_sq"])
+
+
+def test_native_step_under_torch_compile(monkeypatch):
+    _native()
+    monkeypatch.setenv("UNSLOTH_CPU_SR_NATIVE", "1")
+    a = torch.nn.Parameter(torch.ones(1 << 12, dtype = torch.bfloat16))
+    b = torch.nn.Parameter(torch.ones(1 << 12, dtype = torch.bfloat16))
+    oa, ob = _adamw([a], 1e-3), _adamw([b], 1e-3)
+    a.grad, b.grad = torch.full_like(a, -1.0), torch.full_like(b, -1.0)
+    torch.compile(oa.step, backend = "eager")()
+    ob.step()
+    assert oa._unsloth_cpu_sr_native_calls == 1
+    assert torch.equal(a.detach(), b.detach()) and bool((a.detach() > 1).any())
+
+
+def test_native_build_failure_falls_back_to_the_eager_step(monkeypatch, tmp_path):
+    from unsloth_zoo.cpu import stochastic_rounding_native as native
+    monkeypatch.setenv("TORCH_EXTENSIONS_DIR", str(tmp_path))
+    monkeypatch.setenv("CXX", str(tmp_path / "no-such-compiler"))
+    monkeypatch.setenv("UNSLOTH_CPU_SR_NATIVE", "1")
+    native._load.cache_clear()
+    try:
+        p = torch.nn.Parameter(torch.ones(1 << 12, dtype = torch.bfloat16))
+        opt = _adamw([p], 1e-3)
+        p.grad = torch.full_like(p, -1.0)
+        opt.step()
+        assert opt._unsloth_cpu_sr_weights == 1 and opt.__dict__.get("_unsloth_cpu_sr_native_calls", 0) == 0
+        assert bool((p.detach() > 1).any())
+    finally:
+        monkeypatch.undo()
+        native._load.cache_clear()
