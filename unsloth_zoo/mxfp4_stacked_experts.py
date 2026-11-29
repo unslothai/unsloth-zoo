@@ -123,9 +123,25 @@ def _chunked_grouped_mm(inputs, param, counts, ends, dtype, transpose):
         return mxfp4_grouped_matmul(inputs, param.data, _scales(param), counts, trans = not transpose)
     step = _experts_per_chunk(param, dtype, budget)
     ends_device = None
+    active = None
+    if not adaptive and inputs.shape[0] and not _no_host_sync(device):
+        # Off CUDA the offsets cost no device sync: dequantize only the experts that got rows, in windows of
+        # consecutive active experts (at most `step` each), instead of the whole stack every call.
+        if ends is None:
+            ends = torch.cumsum(counts, 0).tolist()
+        active = [end > (ends[e - 1] if e else 0) for e, end in enumerate(ends)]
     first = 0
     while first < E:
-        last = min(E, first + step)
+        if active is not None:
+            while first < E and not active[first]:
+                first += 1
+            if first == E:
+                break
+            last = first + 1
+            while last < E and last - first < step and active[last]:
+                last += 1
+        else:
+            last = min(E, first + step)
         if ends is None and (first > 0 or last < E):
             if _no_host_sync(device):
                 # A CUDA graph capture (or a decode step planned for one) cannot read the offsets on the host.

@@ -517,3 +517,35 @@ def test_kill_switch_is_read_at_call_time(monkeypatch):
     assert torch.equal(pe.packed_expert_grouped_linear(x, param, counts, True), ref) and seen == [1]
     monkeypatch.setenv("UNSLOTH_PACKED_EXPERT_OWN_OP", "1")
     assert torch.equal(pe.packed_expert_grouped_linear(x, param, counts, True), ref) and seen == [1]
+
+
+@pytest.mark.parametrize("transpose_b", [True, False])
+@pytest.mark.parametrize("chunk_experts", [16, 2])
+def test_cpu_fallback_dequantizes_only_experts_with_rows(monkeypatch, transpose_b, chunk_experts):
+    # Off CUDA the host offsets are free: only experts that got rows are decoded (windows of consecutive active
+    # experts, at most one chunk each), forward and dX equal to the whole-stack GEMM bit for bit.
+    E, N, K = 16, 32, 64
+    param = _toy(E = E, N = N, K = K)
+    monkeypatch.setattr(mse, "_chunk_bytes", lambda: chunk_experts * N * K * 4)
+    counts = torch.zeros(E, dtype = torch.int64)
+    counts[[1, 2, 3, 9, 15]] = torch.tensor([2, 1, 3, 4, 2])
+    rows = int(counts.sum())
+    x = torch.randn(rows, K if transpose_b else N, requires_grad = True)
+    x2 = x.detach().clone().requires_grad_(True)
+    decoded = []
+    real = mse._dequantize_chunk
+
+    def dequantize(param, start, end, *args):
+        decoded.extend(range(start, end))
+        return real(param, start, end, *args)
+
+    monkeypatch.setattr(mse, "_dequantize_chunk", dequantize)
+    out = pe.packed_expert_grouped_linear(x, param, counts, transpose_b)
+    want = _reference(x2, param, counts, transpose_b)
+    assert torch.equal(out, want)
+    g = torch.randn_like(out)
+    out.backward(g)
+    want.backward(g)
+    assert torch.equal(x.grad, x2.grad)
+    assert sorted(set(decoded)) == [1, 2, 3, 9, 15]
+    assert len(decoded) == 2 * 5   # forward and dX, each active expert once
