@@ -36,12 +36,23 @@ __all__ = ["enable_cpu_bf16_stochastic_rounding", "cpu_bf16_stochastic_rounding_
 
 import functools
 import os
+import platform
 import types
 
 import torch
 
-_CHUNK = 1 << 18  # elements per chunk: 1.5 MB of scratch, in L2 on every runner measured
-_PERIOD = 1 << 20  # noise table period: 16 blocks, each a permutation of the 16-bit values
+
+def _chunk_log2():
+    """Elements per chunk (log2). Measured per optimizer step on Qwen3-0.6B: x86 is fastest at 2**19 (the scratch
+    stays in L2), Arm at 2**20 (its per-call overhead dominates smaller chunks). UNSLOTH_CPU_SR_CHUNK_LOG2 overrides."""
+    try:
+        return min(24, max(12, int(os.environ["UNSLOTH_CPU_SR_CHUNK_LOG2"])))
+    except (KeyError, ValueError):
+        return 20 if platform.machine().lower() in ("arm64", "aarch64") else 19
+
+
+_CHUNK = 1 << _chunk_log2()
+_PERIOD = 1 << 20  # least noise table period: blocks of 65536 entries, each a permutation of the 16-bit values
 _MASK64 = (1 << 64) - 1
 _MARK = "_unsloth_cpu_bf16_stochastic_rounding"
 
@@ -63,18 +74,23 @@ def _chunk_offset(seed, step, index, chunk):
     x = _mix64((int(seed) * 0x9E3779B97F4A7C15 + int(step)) & _MASK64)
     x = _mix64((x + int(index) * 0xD1B54A32D192ED03) & _MASK64)
     x = _mix64((x + int(chunk) * 0x8CB92BA72F3D8DD7) & _MASK64)
-    return x % _PERIOD
+    return x % _period()
+
+
+def _period():
+    """Noise table period: at least one chunk, so no two elements of a chunk read the same entry."""
+    return max(_PERIOD, _CHUNK)
 
 
 @functools.cache
 def _noise_table():
-    """int32 noise in [0, 65535], _PERIOD + _CHUNK long (periodic, so any offset below _PERIOD reads a whole
+    """int32 noise in [0, 65535], _period() + _CHUNK long (periodic, so any offset below _period() reads a whole
     chunk). Block b of 65536 entries holds a bijective 16-bit mix of the element index: every value equally often
     per period, so an offset drawn uniformly gives every element exactly uniform noise. Non-negative: added to the
     bits of a zero (or float32 subnormal) value, negative noise would wrap into the sign and exponent (a NaN).
     Integer arithmetic only: the same table on every platform and torch version."""
-    i = torch.arange(_PERIOD + _CHUNK, dtype = torch.int64)
-    block = (i >> 16) & 15
+    i = torch.arange(_period() + _CHUNK, dtype = torch.int64)
+    block = (i >> 16) & ((_period() >> 16) - 1)
     x = (i + block * 0x3C6F) & 0xFFFF
     for multiplier, shift in ((0x2B4F, 7), (0x9E35, 9), (0x6A0B, 8), (0xC2B3, 7)):
         x = (x * multiplier) & 0xFFFF

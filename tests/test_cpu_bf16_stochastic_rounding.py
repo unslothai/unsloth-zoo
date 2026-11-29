@@ -49,14 +49,16 @@ def _sign_step(value, grad_sign, n, lr, steps = 1, seed = 0):
 
 def test_noise_table_is_uniform_and_periodic():
     table = sr._noise_table()
-    assert table.dtype == torch.int32 and table.numel() == sr._PERIOD + sr._CHUNK
+    period = sr._period()
+    assert period >= sr._CHUNK and table.dtype == torch.int32 and table.numel() == period + sr._CHUNK
     assert int(table.min()) == 0 and int(table.max()) == 65535
-    for block in range(16):
+    for block in range(period >> 16):
         counts = torch.bincount(table[block << 16 : (block + 1) << 16].long(), minlength = 65536)
         assert bool((counts == 1).all())
-    assert torch.equal(table[sr._PERIOD :], table[: sr._CHUNK])
-    # neighbouring elements are not correlated
-    x = table[: sr._PERIOD].double()
+    assert torch.equal(table[period :], table[: sr._CHUNK])
+    # neighbouring elements are not correlated, nor are blocks copies of each other
+    assert not torch.equal(table[: 1 << 16], table[1 << 16 : 2 << 16])
+    x = table[: period].double()
     lag1 = torch.corrcoef(torch.stack([x[:-1], x[1:]]))[0, 1].item()
     assert abs(lag1) < 0.01
 
@@ -117,7 +119,7 @@ def test_keeps_the_exact_update_on_average_with_weight_decay():
 def test_chunk_boundaries_and_shapes():
     # A 2-D weight longer than one chunk: every chunk is stepped, moments equal torch's.
     g = torch.Generator().manual_seed(1)
-    shape = (sr._CHUNK // 512 * 2 + 3, 1024)  # two and a bit chunks
+    shape = (sr._CHUNK // 1024 * 2 + 3, 1024)  # two and a bit chunks
     w0 = (torch.randn(shape, generator = g) * 0.02).to(torch.bfloat16)
     grad = (torch.randn(shape, generator = g) * 1e-3).to(torch.bfloat16)
     a, b = torch.nn.Parameter(w0.clone()), torch.nn.Parameter(w0.clone())
