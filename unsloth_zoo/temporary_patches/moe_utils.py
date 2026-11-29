@@ -691,12 +691,10 @@ _GROUPED_MM_FP16_OP = _register_grouped_mm_fp16_op()
 # Max avg rows per expert for Triton grouped-MM, per arch; off sm90/sm100 torch._grouped_mm is a per-expert cuBLAS loop
 # that Triton beats for small experts; sm121 follows sm120 (unsloth-zoo issue 1661) except for dw. sm89 (L4, E 64-256,
 # rows 8-1024 per expert) wins on every base GEMM with its retuned tiles. sm86 is unmeasured: it shares sm89's tile
-# table (moe_grouped_fp16._generic_family) but keeps sm89's former 32-row limits until it is timed. sm75 has no Triton MMA, so only LoRA
+# table (moe_grouped_fp16._generic_family) but keeps 32-row limits until it is timed. sm75 has no Triton MMA, so only LoRA
 # GEMMs go there (one launch instead of one per expert); a LoRA limit counts rows at rank 16, a wider rank r as r / 16.
-# sm75 LoRA goes up to 128 rows per expert (was 64): torch._grouped_mm is a per-expert loop there (one mm, select and
-# item per expert, about 90k launches per OLMoE step), which left a T4 idle 46% of the step. OLMoE-1B-7B QLoRA r16 on a
-# Kaggle T4: 128 rows per expert (1 x 1024 tokens, top-8 of 64) -17% per step, 256 rows a tie (+1.5%), so the CUDA-core
-# Triton LoRA GEMMs replace the loop only while their GPU time stays under its host time.
+# sm75 LoRA up to 128 rows per expert: -17% per step on OLMoE-1B-7B QLoRA r16 (1024 tokens, Kaggle T4),
+# 256 a tie (+1.5%), so Triton LoRA GEMMs replace the loop only while their GPU time stays under its host time.
 _TRITON_GROUPED_MM_AUTO_ROWS = {
     (8, 0):  {"lora": -1, "many": 2048, "few": 512, "dw": 128, "dw_few": 128},
     (12, 0): {"lora": -1, "many": 2048, "few": 256, "dw": 256, "dw_few": 64},

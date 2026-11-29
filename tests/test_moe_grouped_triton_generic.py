@@ -270,15 +270,12 @@ def test_gate_rows_threshold_and_operands(monkeypatch):
 
 @needs_kernel
 def test_t4_lora_on_triton_at_training_rows(monkeypatch):
-    """sm75: OLMoE's LoRA GEMMs at 128 routed rows per expert (1024 tokens, top-8, 64 experts) take Triton, 256 rows
-    and base GEMMs keep torch._grouped_mm, and UNSLOTH_MOE_GROUPED_TRITON=0 sends the LoRA GEMMs back to it. Under the
-    former 64-row limit the 128-row LoRA GEMMs ran torch._grouped_mm's per-expert loop."""
     if MU._GROUPED_MM_TRITON_OP is None or MG.triton is None:
         pytest.skip("no custom_op / Triton")
     index = torch.cuda.current_device()
     E, rows = 64, 1024 * 8
-    lora_a = torch.empty(E, 2048, 16, device = "cuda", dtype = torch.float16)    # X @ A: N is the rank
-    lora_b = torch.empty(E, 16, 2048, device = "cuda", dtype = torch.float16)    # T @ B: K is the rank
+    lora_a = torch.empty(E, 2048, 16, device = "cuda", dtype = torch.float16)
+    lora_b = torch.empty(E, 16, 2048, device = "cuda", dtype = torch.float16)
     base = torch.empty(E, 2048, 1024, device = "cuda", dtype = torch.float16)
     at = lambda m, weight: MU._triton_grouped_mm_wanted(
         torch.empty(m, weight.shape[1], device = "cuda", dtype = torch.float16), weight)
@@ -288,14 +285,13 @@ def test_t4_lora_on_triton_at_training_rows(monkeypatch):
     monkeypatch.setenv("UNSLOTH_MOE_GROUPED_TRITON", "0")
     assert not at(rows, lora_a) and not at(rows, lora_b)
     monkeypatch.delenv("UNSLOTH_MOE_GROUPED_TRITON")
-    for cap, base_rows in (((8, 0), 2048), ((8, 9), 1024)):        # A100 / L4 limits unchanged
+    for cap, base_rows in (((8, 0), 2048), ((8, 9), 1024)):
         _mock_cap(cap, index)
         assert at(rows, lora_a) and at(rows, lora_b)
         assert at(base_rows * E, base) and not at(base_rows * E + 1, base)
 
 
 def test_t4_policy_table_raises_only_lora():
-    """sm75 raises only the LoRA limit; base / dW classes stay off Triton (no MMA below sm80); other archs unchanged."""
     table = MU._TRITON_GROUPED_MM_AUTO_ROWS
     assert table[(7, 5)] == {"lora": 128, "many": 0, "few": 0, "dw": 0, "dw_few": 0}
     assert table[(8, 0)] == {"lora": -1, "many": 2048, "few": 512, "dw": 128, "dw_few": 128}
