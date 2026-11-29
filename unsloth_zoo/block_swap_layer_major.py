@@ -71,6 +71,7 @@ import torch.utils.checkpoint
 
 __all__ = [
     "LayerMajorAbort",
+    "LayerMajorProvider",
     "layer_major_mode",
     "layer_major_stats",
     "rng_advance",
@@ -157,23 +158,77 @@ _DISAGREE = "another rank stopped its layer-major window"
 
 class _Agreement:
     """Data-parallel votes on one window; `agree(ok, stage)` is a MIN all-reduce. Every rank votes "forward" (before
-    any loss part's collectives) then "commit" (after the decoder backward); a rank stopping early votes False."""
-    def __init__(self, agree):
+    any loss part's collectives); "backward" (if vote_before_backward) before the decoder backward, "commit" after it."""
+    def __init__(self, agree, backward = False):
         self.agree = agree
-        self.stage = 0 if agree is not None else 2   # 0: forward vote due, 1: commit vote due, 2: done
+        self.stages = ("forward", "backward", "commit") if backward else ("forward", "commit")
+        self.next = 0
+        self.stage = 0 if agree is not None else 2   # 0: forward vote due, 1: a later vote due, 2: done
+
+    def due(self, name):
+        return self.stage != 2 and self.stages[self.next] == name
 
     def vote(self, ok):
         if self.stage == 2:
             return ok and self.agree is None
-        stage = "forward" if self.stage == 0 else "commit"
+        stage = self.stages[self.next]
         result = bool(self.agree(bool(ok), stage))
-        self.stage = 2 if (stage == "commit" or not result) else 1
+        self.next += 1
+        self.stage = 2 if (self.next == len(self.stages) or not result) else 1
         return result
 
     def close(self):
         """A window that stops early: False for every vote still due."""
         while self.stage != 2:
             self.vote(False)
+
+
+class LayerMajorProvider:
+    """Hooks a weight-residency layout gives run_layer_major (all optional; this class is the no-op default).
+
+    * begin() / finish(): before the first micro-batch / after the commit vote kept the window.
+    * forward_end(l) / backward_end(l): after the last micro-batch's forward / backward of decoder layer l.
+    * input_backward_end(m): after micro-batch m's backward into the input side (a trainable embedding).
+    * rollback(): when the window is abandoned: put the layout back as begin() found it.
+    * drain(): before the forward vote, on a rank that stops early (also when refused before begin()).
+    * owns_hook(hook): whether a decoder forward (pre-)hook belongs to the layout (FSDP2's unshard / reshard hooks).
+    """
+    vote_before_backward = False
+    strict_backward = False
+
+    def begin(self):
+        pass
+
+    def forward_end(self, l):
+        pass
+
+    def backward_start(self):
+        pass
+
+    def backward_end(self, l):
+        pass
+
+    def input_backward_end(self, m):
+        pass
+
+    def finish(self):
+        pass
+
+    def rollback(self):
+        pass
+
+    def drain(self):
+        pass
+
+    def owns_hook(self, hook):
+        return False
+
+
+def _provider_call(provider, name, *args):
+    if provider is None:
+        return None
+    fn = getattr(provider, name, None)
+    return fn(*args) if fn is not None else None
 
 
 def _saved_tensor_hooks_active():
@@ -1241,8 +1296,9 @@ def _split_output(out):
 
 
 class _Window:
-    def __init__(self, layers, n, swapper, device, streams):
+    def __init__(self, layers, n, swapper, device, streams, provider = None):
         self.layers = list(layers)
+        self.provider = provider
         self.L = len(self.layers)
         self.n = n
         self.index = {id(m): i for i, m in enumerate(self.layers)}
@@ -1491,6 +1547,8 @@ class _Window:
         if l in self.held and m == self.n - 1:
             self.held.discard(l)
             self.swapper.unhold(l)
+        if m == self.n - 1 and self.provider is not None:
+            self.provider.forward_end(l)
         if l == self.L - 1 and m == self.n - 1 and self.agreement.stage == 0:
             # Vote before any loss part issues its own collectives.
             if not self.agreement.vote(self.abort_reason is None):
@@ -1735,6 +1793,7 @@ class _Window:
     # ---- backward, layer by layer, on the calling thread ----
     def backward(self, orig_calls):
         self.in_backward = True
+        _provider_call(self.provider, "backward_start")
         g = [None] * self.n
         # One flag per device, read once after the decoder backward: where standard training's forward runs under
         # grad mode, a recompute whose hidden states differ in any bit from the window's no-grad forward (a layer
@@ -1822,17 +1881,22 @@ class _Window:
                     _STATS["recomputes"] += 1
                     g[m] = x.grad
                     del out, out_h, x, args2, kwargs2, saved
+                _provider_call(self.provider, "backward_end", l)
             finally:
                 if self.swapper is not None:
                     self.swapper.unhold(l)
-        if any(bool(flag) for flag in differs.values()):
-            raise _ReplayAbort("a decoder recompute changed the hidden states its forward produced")
+        mismatch = any(bool(flag) for flag in differs.values())
         differs.clear()
-        # Input-side modules (a trainable embedding): their graph ends at layer 0's input, in micro-batch order.
+        # Runs even after a local mismatch: other ranks run these backwards (and their collectives) before the commit vote.
         for m in range(self.n):
             if self.h0[m] is not None and g[m] is not None:
                 torch.autograd.backward(self.h0[m], g[m])
+                _provider_call(self.provider, "input_backward_end", m)
         self.h0 = [None] * self.n
+        if mismatch:
+            error = _ReplayAbort("a decoder recompute changed the hidden states its forward produced")
+            error.after_collectives = True   # every backward ran: all ranks reach the commit vote
+            raise error
 
 
 def _record_counts(sink):
@@ -1969,7 +2033,8 @@ _WINDOW_LOCK = threading.Lock()
 _WINDOW_PID = os.getpid()
 
 
-def run_layer_major(layers, micro_fns, swapper = None, model = None, agree = None, rng_plan = None, rng_trace = None):
+def run_layer_major(layers, micro_fns, swapper = None, model = None, agree = None, rng_plan = None, rng_trace = None,
+                    provider = None):
     """Run `micro_fns` (one full training step per micro-batch: forward, loss, its scaling and backward) layer-major
     over `layers`. Returns (results, None) with every gradient accumulated, or (None, reason) after a safe abort or
     refusal: every trainable gradient of `model` (and of `layers`) and the RNG state are as they were, so the caller
@@ -1983,22 +2048,28 @@ def run_layer_major(layers, micro_fns, swapper = None, model = None, agree = Non
     `rng_plan[0] + ... + rng_plan[m - 1]` (rng_consumption of each micro-batch's standard training step; None: no
     draws). A micro-batch that ends anywhere else rolls the window back ("random draws of micro-batch ..."), so a
     wrong or missing plan costs a standard retry, never different numerics. `rng_trace`, a list, receives each
-    micro-batch's (start, end) snapshots for the caller to learn from (rng_consumption)."""
-    agreement = _Agreement(agree)
-    if os.getpid() != _WINDOW_PID:
+    micro-batch's (start, end) snapshots (see rng_consumption)."""
+    agreement = _Agreement(agree, backward = bool(getattr(provider, "vote_before_backward", False)))
+
+    def refuse(why):
+        if agreement.stage == 0:
+            # The other ranks' forwards still issue their layout's collectives before the forward vote.
+            _provider_call(provider, "drain")
         agreement.close()
-        return None, "layer-major workers cannot be reused after fork"
+        return None, why
+
+    if os.getpid() != _WINDOW_PID:
+        return refuse("layer-major workers cannot be reused after fork")
     if model is None:
         # Every trainable gradient the micro-batches can write must be snapshotted for a rollback.
-        agreement.close()
-        return None, "layer-major accumulation needs the full model (gradient rollback)"
+        return refuse("layer-major accumulation needs the full model (gradient rollback)")
     if not _WINDOW_LOCK.acquire(blocking = False):
-        agreement.close()
-        return None, "another layer-major window is running in this process"
+        return refuse("another layer-major window is running in this process")
     try:
         reset = getattr(swapper, "reset", None)
         try:
-            results, why = _run_layer_major(layers, micro_fns, swapper, model, agreement, rng_plan, rng_trace)
+            results, why = _run_layer_major(layers, micro_fns, swapper, model, agreement, rng_plan, rng_trace,
+                                            provider = provider)
         except BaseException:
             # The gradients and RNG are already put back; blocks a raising window left pending are released.
             if reset is not None:
@@ -2007,27 +2078,31 @@ def run_layer_major(layers, micro_fns, swapper = None, model = None, agree = Non
         if results is None:
             if reset is not None:
                 reset()       # an interrupted window leaves blocks pending: release them all
-            agreement.close()
+            return refuse(why)
         return results, why
     finally:
         _CALL_STATE[0] = None
         _WINDOW_LOCK.release()
 
 
-def _decoder_forward_hooks(layers, swapper):
-    """Forward (pre-)hooks in the decoder layers other than the block swap's own, or global module forward hooks."""
+def _decoder_forward_hooks(layers, swapper, provider = None):
     from torch.nn.modules import module as nn_module
 
     if getattr(nn_module, "_global_forward_pre_hooks", None) or getattr(nn_module, "_global_forward_hooks", None):
         return True
     own = {handle.id for handle in getattr(swapper, "handles", ()) if hasattr(handle, "id")}
+    owns = getattr(provider, "owns_hook", None)
+
+    def owned(i, h):
+        return i in own or (owns is not None and owns(h))
+
     for layer in layers:
         for module in layer.modules():
-            if set(module._forward_pre_hooks) - own:
+            if any(not owned(i, h) for i, h in module._forward_pre_hooks.items()):
                 return True
             # transformers 5.x output capture records into the calling thread's collector only: the window gives
             # each micro-batch's forward its own and the recompute a private one.
-            if any(i not in own and not _is_capture_hook(h) for i, h in module._forward_hooks.items()):
+            if any(not owned(i, h) and not _is_capture_hook(h) for i, h in module._forward_hooks.items()):
                 return True
     return False
 
@@ -2101,7 +2176,7 @@ class _BufferGuard:
                 if b._version != version:
                     b.copy_(copy)
 
-def _run_layer_major(layers, micro_fns, swapper, model, agreement, rng_plan = None, rng_trace = None):
+def _run_layer_major(layers, micro_fns, swapper, model, agreement, rng_plan = None, rng_trace = None, provider = None):
     n = len(micro_fns)
     if n < 1 or not len(layers):
         return None, "nothing to run"
@@ -2117,7 +2192,7 @@ def _run_layer_major(layers, micro_fns, swapper, model, agreement, rng_plan = No
     if _operator_modes_active():
         return None, "a TorchFunctionMode / TorchDispatchMode is active (the workers would run without it)"
     # As the micro-batches will run them (the trainer switches to train mode inside each training step).
-    if _decoder_forward_hooks(layers, swapper):
+    if _decoder_forward_hooks(layers, swapper, provider):
         # Standard training runs them once around a checkpointed forward; the window calls the layer twice (no-grad
         # forward and grad-mode recompute).
         return None, "a decoder layer has forward hooks the window cannot reproduce"
@@ -2163,6 +2238,8 @@ def _run_layer_major(layers, micro_fns, swapper, model, agreement, rng_plan = No
     watched = [(p, p.grad, None if p.grad is None else p.grad._version) for p in decoder]
 
     def restore():
+        # The layout first (its pending collectives settle and it frees what it gathered), then the gradients.
+        _provider_call(provider, "rollback")
         if _CALL_STATE[0] is not None:
             _CALL_STATE[0].load(None)   # a stale per-call cache would reach the standard retry
         for p, g in outside:
@@ -2180,8 +2257,9 @@ def _run_layer_major(layers, micro_fns, swapper, model, agreement, rng_plan = No
     try:
         with scope() if scope is not None else nullcontext():
             results, why = _execute_window(layers, micro_fns, swapper, model, n, watched, roll_back, agreement,
-                                           rng_plan, rng_trace, buffer_guard = buffers)
+                                           rng_plan, rng_trace, buffer_guard = buffers, provider = provider)
         if results is not None:
+            _provider_call(provider, "finish")
             if scope is not None:
                 try:
                     swapper._end_step()   # the step's single end, once its whole backward is done
@@ -2201,7 +2279,7 @@ def _run_layer_major(layers, micro_fns, swapper, model, agreement, rng_plan = No
 
 
 def _execute_window(layers, micro_fns, swapper, model, n, watched, roll_back, agreement, rng_plan = None,
-                    rng_trace = None, buffer_guard = None):
+                    rng_trace = None, buffer_guard = None, provider = None):
     classes = _recorder_targets(model, layers) if _forward_swapping_capture() else set()
     # transformers 4.x assigns capture wrappers to `module.forward` and puts the original back only when the model
     # call returns: a micro-batch the window unwinds would leave them installed for good.
@@ -2215,7 +2293,7 @@ def _execute_window(layers, micro_fns, swapper, model, n, watched, roll_back, ag
             with _collector_mirror_scope():
                 return _execute_window_body(layers, micro_fns, swapper, model, n, watched, roll_back, agreement,
                                             forwards, rng_plan, rng_trace, buffer_guard = buffer_guard,
-                                            holder = holder)
+                                            holder = holder, provider = provider)
         except BaseException:
             if holder:
                 holder[0].mappings.restore()   # writes the window published into the callers' mappings
@@ -2234,7 +2312,7 @@ _MISSING = object()
 
 
 def _execute_window_body(layers, micro_fns, swapper, model, n, watched, roll_back, agreement, forwards,
-                         rng_plan = None, rng_trace = None, buffer_guard = None, holder = None):
+                         rng_plan = None, rng_trace = None, buffer_guard = None, holder = None, provider = None):
     device, streams = None, ()
     if torch.cuda.is_available() and torch.cuda.is_initialized():
         device = torch.device("cuda", torch.cuda.current_device())
@@ -2242,7 +2320,7 @@ def _execute_window_body(layers, micro_fns, swapper, model, n, watched, roll_bac
         for owner in ([model] if model is not None else []) + list(layers):
             devices.update(t.device for t in (*owner.parameters(), *owner.buffers()) if t.is_cuda)
         streams = tuple(torch.cuda.current_stream(d) for d in sorted(devices, key = lambda d: d.index or 0))
-    w = _Window(layers, n, swapper, device, streams)
+    w = _Window(layers, n, swapper, device, streams, provider = provider)
     if holder is not None:
         holder.append(w)
     outer_roll_back = roll_back
@@ -2270,6 +2348,7 @@ def _execute_window_body(layers, micro_fns, swapper, model, n, watched, roll_bac
         buffers.snapshot()
     w.caller_grad, w.caller_autocast = torch.is_grad_enabled(), _autocast_state()
     epoch = compile_epoch()
+    _provider_call(provider, "begin")
     try:
         with _intercept(w, layers) as orig_calls:
             events = []
@@ -2324,6 +2403,10 @@ def _execute_window_body(layers, micro_fns, swapper, model, n, watched, roll_bac
                                   "passed to every layer")
             if w.abort_reason is None and compile_epoch() != epoch:
                 w.abort_reason = f"{COMPILED_IN_WINDOW} (forward: {_epoch_change(epoch, compile_epoch())})"
+            if w.abort_reason is None and agreement.due("backward"):
+                # The decoder backward issues the layout's collectives: every rank enters it or none does.
+                if not agreement.vote(True):
+                    w.abort_reason = _DISAGREE
     finally:
         # The first-input hooks only watch the loss parts; a reused input tensor must not keep the window alive.
         for handle in w.input_hooks:
@@ -2358,8 +2441,9 @@ def _execute_window_body(layers, micro_fns, swapper, model, n, watched, roll_bac
             w.backward(orig_calls)
     except (torch.OutOfMemoryError, _ReplayAbort, Exception) as error:
         # The recompute builds a graph the no-grad forward did not: it can run out where the forward fit, or hit
-        # a compiled block's recompile limit. Anything else is a real error.
-        if not isinstance(error, (torch.OutOfMemoryError, _ReplayAbort)) and not _recompile_limit(error):
+        # a compiled block's recompile limit. strict_backward raises them unless after_collectives: other ranks are inside.
+        if (not isinstance(error, (torch.OutOfMemoryError, _ReplayAbort)) and not _recompile_limit(error)) or \
+                (getattr(provider, "strict_backward", False) and not getattr(error, "after_collectives", False)):
             raise
         reason = ("out of memory in the decoder backward" if isinstance(error, torch.OutOfMemoryError)
                   else str(error) if isinstance(error, _ReplayAbort)
