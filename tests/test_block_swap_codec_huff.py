@@ -519,3 +519,35 @@ def test_fp8_disk_blocks_get_no_decoders_under_the_v1_kill_switch(monkeypatch):
     _equal(ref, got)
     assert n == 7 and kinds == [] and made == [], (n, kinds, made)
 
+
+
+@_e2e
+def test_huffman_disk_layers_add_no_graph_breaks(monkeypatch):
+    """Layers compiled one by one (backend eager), swapped from disk: the Huffman format adds no graph break
+    over today's fixed-width one, and both decode the same bits."""
+    from torch._dynamo.utils import counters
+    base = _stack(n = 6)
+    breaks, outs = {}, {}
+    for codec_env in ("v1", "huff"):
+        monkeypatch.setenv("UNSLOTH_BLOCK_SWAP_CODEC", codec_env)
+        monkeypatch.setenv("UNSLOTH_OFFLOAD_HOST_LIMIT", str(_limit_for(base, 1)))
+        _disk._SPILL[:] = []
+        torch._dynamo.reset()
+        counters.clear()
+        layers = copy.deepcopy(base)
+        sw = _bs.BlockSwap(layers, 5, prefetch_depth = 2, placement = "tail")
+        kinds = {c.kind for b in sw.blocks if b.disk is not None for c in b.codec.values() if c is not None}
+        assert kinds == ({"huff"} if codec_env == "huff" else {"v1"}), kinds
+        compiled = [torch.compile(layer, backend = "eager") for layer in layers]
+        h = torch.randn(4, 32, base[0].norm.numel(), device = "cuda", dtype = torch.bfloat16,
+                        generator = torch.Generator(device = "cuda").manual_seed(3)).requires_grad_(True)
+        out = h
+        for layer in compiled:
+            out = layer(out)
+        out.float().pow(2).mean().backward()
+        breaks[codec_env] = sum(counters["graph_break"].values())
+        outs[codec_env] = (out.detach().clone(), h.grad.clone())
+        sw.remove()
+        monkeypatch.delenv("UNSLOTH_OFFLOAD_HOST_LIMIT")
+    assert breaks["huff"] == breaks["v1"], breaks
+    assert all(torch.equal(a, b) for a, b in zip(outs["huff"], outs["v1"]))
