@@ -23,9 +23,8 @@
                                expert with ``counts`` (E,) like the other unsloth_zoo grouped MoE kernels.
 
 CUDA (and ROCm) run Triton kernels: a fused GEMV for one row, a fused dequant-in-GEMM tile kernel for few rows
-(and every grouped call), and Triton dequantize + cuBLAS for many rows. CPU, or a failed launch, falls back to the
-torch reference. Kill switches: ``UNSLOTH_GGUF_TRITON=0`` (torch reference everywhere),
-``UNSLOTH_GGUF_FUSED=0`` (dequantize + matmul, no fused GEMV / GEMM)."""
+(and every grouped call). Below sm80 dense calls skip the tile kernel; grouped calls dequantize in chunks outside
+CUDA graph capture. Kill switches: ``UNSLOTH_GGUF_TRITON=0``, ``UNSLOTH_GGUF_FUSED=0``, ``UNSLOTH_GGUF_PRE_SM80_FUSED=1``."""
 
 import os
 from typing import List, Optional
@@ -84,15 +83,37 @@ def _row_cap(index, big_blocks):
     return cap
 
 
+# Below sm80 tl.dot is CUDA-core FMA: the tile GEMM ran ~10x slower than dequantize + cuBLAS on a T4 from 2 rows,
+# so dense calls keep only the one-row GEMV (tile cap 0).
+_PRE_SM80_MAX_ROWS = 0
+_TENSOR_CORE_DOT = {}
+# Grouped-fallback chunk budget in values (128 MB in 16-bit).
+_GROUPED_CHUNK_ELEMS = 1 << 26
+
+
+@torch.compiler.assume_constant_result
+def _tensor_core_dot(index):
+    ok = _TENSOR_CORE_DOT.get(index)
+    if ok is None:
+        ok = _TENSOR_CORE_DOT[index] = is_rocm_torch() or torch.cuda.get_device_capability(index)[0] >= 8
+    return ok
+
+
+def _fma_dot(device):
+    return not _tensor_core_dot(device.index or 0) and not _env_on("UNSLOTH_GGUF_PRE_SM80_FUSED", "0")
+
+
 def _fused_max_rows(device, ggml_type):
     if _FUSED_MAX_ROWS is not None:
         return _FUSED_MAX_ROWS
+    if _fma_dot(device):
+        return _PRE_SM80_MAX_ROWS
     cap = _row_cap(device.index or 0, GGML_BLOCK[ggml_type][0] >= 256)
     return min(cap, 16) if ggml_type == T.NVFP4 else cap
 
 
-def _env_on(name):
-    return os.environ.get(name, "1").strip().lower() not in ("0", "false", "no", "off")
+def _env_on(name, default = "1"):
+    return os.environ.get(name, default).strip().lower() not in ("0", "false", "no", "off")
 
 
 def _triton_ok(t):
@@ -585,7 +606,11 @@ def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b):
     out = torch.empty((M, outer), dtype = x.dtype, device = x.device)
     if M == 0:
         return out
-    if _fused_ok(x, ggml_type) and x.dtype != torch.float32:
+    # FMA tile kernel only under CUDA graph capture (no host counts): the fallback would decode every expert.
+    fused = _fused_ok(x, ggml_type) and x.dtype != torch.float32
+    if fused and _fma_dot(x.device):
+        fused = _no_host_sync(x.device)
+    if fused:
         try:
             with torch.cuda.device(x.device):
                 return _mm_launch(x.contiguous(), packed, ggml_type, out, None, counts.to(torch.int32).contiguous(),
@@ -594,23 +619,33 @@ def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b):
             if not _launch_ok(err):
                 raise
             _warn_fallback("grouped GEMM", err)
-    w = _dequantize_impl(packed, ggml_type, (E, N, K), x.dtype)
+    per = max(1, _GROUPED_CHUNK_ELEMS // max(N * K, 1))
+    packed = packed.reshape(E, N, -1)
     if _no_host_sync(x.device):
         # Inside a CUDA graph capture (or a decode step planned for one) the expert bounds stay on the device.
         ends = torch.cumsum(counts.to(torch.int64), 0)
         row = torch.arange(M, device = x.device)[:, None]
-        for e in range(E):
-            we = w[e]
-            keep = (row >= ends[e] - counts[e]) & (row < ends[e])
-            out = torch.where(keep, x @ (we.t() if trans_b else we), out)
+        for e0 in range(0, E, per):
+            e1 = min(E, e0 + per)
+            w = _dequantize_impl(packed[e0:e1], ggml_type, (e1 - e0, N, K), x.dtype)
+            for e in range(e0, e1):
+                we = w[e - e0]
+                keep = (row >= ends[e] - counts[e]) & (row < ends[e])
+                out = torch.where(keep, x @ (we.t() if trans_b else we), out)
         return out
     ends = torch.cumsum(counts.to(torch.int64), 0).tolist()
-    start = 0
-    for e, end in enumerate(ends):
-        if end > start:
-            we = w[e]
+    spans = [(e, ends[e - 1] if e else 0, end) for e, end in enumerate(ends) if end > (ends[e - 1] if e else 0)]
+    for c in range(0, len(spans), per):
+        chunk = spans[c:c + per]
+        e0, e1 = chunk[0][0], chunk[-1][0] + 1
+        if e1 - e0 == len(chunk):
+            blocks = packed[e0:e1]
+        else:
+            blocks = packed.index_select(0, torch.tensor([e for e, _, _ in chunk], device = packed.device))
+        w = _dequantize_impl(blocks, ggml_type, (len(chunk), N, K), x.dtype)
+        for i, (_, start, end) in enumerate(chunk):
+            we = w[i]
             out[start:end] = x[start:end] @ (we.t() if trans_b else we)
-        start = end
     return out
 
 
