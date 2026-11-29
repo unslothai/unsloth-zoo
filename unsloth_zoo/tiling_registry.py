@@ -60,8 +60,11 @@ PARALLEL_RULE = (
     "sees the local sequence shard, so tiles are planned on the shard length. DDP and FSDP2 need nothing extra: "
     "parameters are used normally inside each tile, so their gradients are summed by autograd before any hook fires, "
     "and the tile function is the inner forward, so module hooks (FSDP2 all-gathers) run once per call, not per "
-    "tile. Tensor parallel is skipped by default: a row-parallel all-reduce would run once per tile, so modules whose "
-    "parameters are TP DTensors stay untiled (coverage reason \"tensor parallel\") unless UNSLOTH_TILED_MLP_TP=1."
+    "tile. Tensor parallel: Unsloth's apply_tensor_parallel regions (unsloth models/tp_native.py) hold their "
+    "copy_to_tp / reduce_from_tp in the region's own forward hooks, which wrap the whole tile loop, so a tiled region "
+    "still runs one all-reduce forward and one backward per call; they are tiled (UNSLOTH_TILED_MLP_TP=0 keeps them "
+    "untiled). Other TP DTensor modules (torch parallelize_module, whose row-parallel all-reduce sits on a submodule "
+    "and would run once per tile) stay untiled (coverage reason \"tensor parallel\") unless UNSLOTH_TILED_MLP_TP=1."
 )
 
 DEFAULT_MODE = "auto"
@@ -324,6 +327,10 @@ def _infer_hidden(module):
 
 
 def _infer_intermediate(module, hidden):
+    # An Unsloth tensor parallel region holds intermediate / tp columns per rank: plan the tiles on that width.
+    v = module.__dict__.get("_unsloth_tp_local_width")
+    if isinstance(v, int) and not isinstance(v, bool) and v > 0 and module.__dict__.get("_unsloth_tp_kind") == "mlp":
+        return v
     v = _int_attr(module, ("intermediate_size", "moe_intermediate_size", "ffn_dim", "d_ff"))
     if v is None:
         cfg = getattr(module, "config", None)
@@ -1268,6 +1275,33 @@ def _tensor_parallel(module):
     return False
 
 
+def _foreign_hook(hooks):
+    for hook in hooks.values():
+        fn = getattr(hook, "func", hook)
+        if not str(getattr(fn, "__module__", "") or "").startswith("unsloth"):
+            return True
+    return False
+
+
+def _tp_region(module):
+    """An Unsloth apply_tensor_parallel MLP region (unsloth models/tp_native.py): its copy_to_tp / reduce_from_tp run
+    in its own forward hooks, around the tiled forward, and its projections compute on local shards with no hook of
+    their own; so tiles share one all-reduce per call. Hooks on a submodule (torch parallelize_module's row-parallel
+    output all-reduce) would run once per tile: not a region."""
+    d = module.__dict__
+    if d.get("_unsloth_tp_kind") != "mlp" or d.get("_unsloth_tp_group") is None:
+        return False
+    names = {getattr(getattr(h, "func", h), "__name__", "") for h in module._forward_pre_hooks.values()}
+    if "_region_pre_hook" not in names:
+        return False
+    for sub in module.modules():
+        if sub is module:
+            continue
+        if _foreign_hook(sub._forward_pre_hooks) or _foreign_hook(sub._forward_hooks):
+            return False
+    return True
+
+
 _EP_ATTR = "_unsloth_ep"  # set by unsloth models/ep_native.py
 
 
@@ -1305,9 +1339,14 @@ def _select(model, plan, extra, force):
         if spec is not None and spec.refuse:
             out.append((name, module, None, spec.refuse))
             continue
-        if os.environ.get(_ENV_TP, "0") != "1" and _tensor_parallel(module):
-            out.append((name, module, None, f"tensor parallel (set {_ENV_TP}=1 to tile anyway)"))
-            continue
+        tp_env = os.environ.get(_ENV_TP, "").strip()
+        if tp_env != "1" and _tensor_parallel(module):
+            if tp_env == "0" and _tp_region(module):
+                out.append((name, module, None, f"tensor parallel ({_ENV_TP}=0)"))
+                continue
+            if not _tp_region(module):
+                out.append((name, module, None, f"tensor parallel (set {_ENV_TP}=1 to tile anyway)"))
+                continue
         if spec is None:
             mixer = _sequence_mixer(module)
             if mixer is not None:
