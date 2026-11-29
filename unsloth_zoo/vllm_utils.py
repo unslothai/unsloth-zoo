@@ -7178,6 +7178,14 @@ def load_vllm(
                 f"Unsloth: vLLM uses {spec_what} for generation with speculative_config = "
                 f"{_redact_speculative_config(user_speculative_config)}."
             )
+            if training:
+                # The GRPO notebooks pass SamplingParams(min_p = 0.1): vLLM 0.34 refuses that request with
+                # speculation on, older V1 engines decode it without speculation.
+                print(
+                    "Unsloth: speculative decoding does not support min_p or logit_bias, so set min_p = 0.0 in "
+                    "GRPOConfig(vllm_sampling_params = SamplingParams(...)). The rollouts stay exact: draft tokens "
+                    "are accepted by rejection sampling."
+                )
         # Same str() problem for return_args: vLLM json-parses --hf-overrides, and a `vllm serve`
         # has no trainer whose logprobs the fp32 head would have to match.
         fp32_head_overrides = {} if return_args else _vllm_fp32_lm_head_overrides(training)
