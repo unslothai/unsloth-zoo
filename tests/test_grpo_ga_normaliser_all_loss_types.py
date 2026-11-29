@@ -162,7 +162,8 @@ def _trl_supported():
     return [t for t in ("grpo", "bnpo", "dr_grpo", "dapo", "cispo", "sapo", "luspo") if f'"{t}"' in src]
 
 
-def _trl_loss(w, rows, loss_type, accumulation, steps_per_generation, beta = 0.04):
+def _trl_loss(w, rows, loss_type, accumulation, steps_per_generation, beta = 0.04,
+              importance_sampling_level = "token", old_pad_shift = 0.0):
     src = inspect.getsource(_GRPOTrainer._compute_loss)
     three = "aux_loss = self._get_per_token_logps_and_entropies" in src
     new = _new_logps(w, rows)
@@ -178,7 +179,7 @@ def _trl_loss(w, rows, loss_type, accumulation, steps_per_generation, beta = 0.0
     me = SimpleNamespace(
         _get_per_token_logps_and_entropies = logps, args = args, aux_loss_enabled = False, beta = beta,
         current_gradient_accumulation_steps = accumulation, epsilon_low = 0.2,
-        epsilon_high = 5.0 if loss_type == "cispo" else 0.2, importance_sampling_level = "token",
+        epsilon_high = 5.0 if loss_type == "cispo" else 0.2, importance_sampling_level = importance_sampling_level,
         loss_type = loss_type, max_completion_length = L_MAX, model = SimpleNamespace(training = True),
         off_policy_mask_threshold = None, top_entropy_quantile = 1.0, use_vllm = False,
         vllm_importance_sampling_correction = False, _entropy_bonus_enabled = False,
@@ -191,10 +192,25 @@ def _trl_loss(w, rows, loss_type, accumulation, steps_per_generation, beta = 0.0
     inputs = dict(
         prompt_ids = torch.zeros(len(rows), 1, dtype = torch.long), prompt_mask = torch.ones(len(rows), 1),
         completion_ids = IDS[rows], completion_mask = MASK[rows], advantages = ADV[rows],
-        old_per_token_logps = new.detach() + OLD[rows], ref_per_token_logps = new.detach() + REF[rows],
+        old_per_token_logps = new.detach() + OLD[rows] + old_pad_shift * (1.0 - MASK[rows]), ref_per_token_logps = new.detach() + REF[rows],
         num_items_in_batch = MASK.sum(),
     )
     return _GRPOTrainer._compute_loss(me, None, inputs)
+
+
+def _trl_luspo_masks_elementwise():
+    """Behaviour probe: does the installed TRL's luspo ignore the per-token loss on padded columns?
+
+    TRL 0.29 - 1.9 aggregate luspo as (per_token_loss * mask.sum(1, keepdim=True)).mean(), which is the masked
+    length-weighted sum only when per_token_loss is (B, 1) (sequence level, beta 0). trl#6654 (TRL 1.10) masks
+    elementwise, (per_token_loss * mask).sum(-1).mean(), which is what grpo_compute_loss does. Changing pi_old on the
+    padded columns only moves the loss on the older form.
+    """
+    rows = list(range(N))
+    with torch.no_grad():
+        a = _trl_loss(W0.clone(), rows, "luspo", 1, 1)
+        b = _trl_loss(W0.clone(), rows, "luspo", 1, 1, old_pad_shift = 0.5)
+    return bool(torch.equal(a, b))
 
 
 @pytest.mark.parametrize("loss_type", ["grpo", "bnpo", "dr_grpo", "dapo", "cispo", "sapo", "luspo"])
@@ -202,10 +218,23 @@ def test_matches_installed_trl_per_micro_batch(loss_type):
     if loss_type not in _trl_supported():
         pytest.skip(f"installed TRL has no loss_type={loss_type}")
     eps_high = 5.0 if loss_type == "cispo" else 0.2
+    extra, trl_kw, beta = {"epsilon_high": eps_high}, {}, 0.04
+    if loss_type == "luspo" and not _trl_luspo_masks_elementwise():
+        # Pre-trl#6654 luspo: compare in the paper's setup (sequence level, no KL), where both forms agree.
+        extra["importance_sampling_level"] = trl_kw["importance_sampling_level"] = "sequence"
+        beta = 0.0
     for rows, accumulation in [(list(range(N)), 1)] + [(_micro(m), MICRO) for m in range(MICRO)]:
         w_ours, w_trl = torch.nn.Parameter(W0.clone()), torch.nn.Parameter(W0.clone())
-        ours = _loss(w_ours, rows, loss_type, {"epsilon_high": eps_high}, accumulation, accumulation)
-        trl = _trl_loss(w_trl, rows, loss_type, accumulation, accumulation)
+        ours = _loss(w_ours, rows, loss_type, extra, accumulation, accumulation, beta = beta)
+        trl = _trl_loss(w_trl, rows, loss_type, accumulation, accumulation, beta = beta, **trl_kw)
         ours.backward(); trl.backward()
         torch.testing.assert_close(ours, trl, rtol = 1e-12, atol = 1e-15)
         torch.testing.assert_close(w_ours.grad, w_trl.grad, rtol = 1e-12, atol = 1e-15)
+
+
+def test_luspo_probe_tracks_the_installed_trl_formula():
+    """The probe above must flip exactly where TRL's luspo aggregation does, so the gate cannot hide a regression."""
+    if "luspo" not in _trl_supported():
+        pytest.skip("installed TRL has no loss_type=luspo")
+    src = inspect.getsource(_GRPOTrainer._compute_loss)
+    assert _trl_luspo_masks_elementwise() == ("mask.sum(1, keepdim=True)).mean()" not in src)
