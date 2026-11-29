@@ -185,6 +185,29 @@ def _gemma3_rms_norm(x, weight, eps, out_dtype):
     return output_fp32.to(out_dtype)
 
 
+def _gemma3_prepare_compile(prepare):
+    """Compile Gemma 3's attention prepare() so a no-grad call rounds like a grad call.
+
+    Inductor fuses q_norm / k_norm and RoPE into one kernel, and by default it skips the
+    intermediate bf16 / fp16 rounding of the norm output. The grad-mode graph saves that output
+    for backward, so it keeps the rounding; the no-grad graph does not. The reference / old logps
+    (no grad) and the policy logps (grad) then differ by about 1 ulp in q and k, which comes to a
+    step-1 GRPO KL of ~7e-4 with a fresh adapter when prepare() runs as its own compiled region
+    (UNSLOTH_BLOCK_COMPILE=0). emulate_precision_casts keeps the eager rounding in both graphs."""
+    from packaging.version import Version
+    from .common import UNSLOTH_COMPILE_DISABLE, _compile_or_fall_back, torch_compile_options
+    try:
+        import torch._inductor.config as inductor_config
+        # torch 2.6's value range analysis rejects it (to_dtype() got an unexpected keyword 'use_compute_types').
+        exact = hasattr(inductor_config, "emulate_precision_casts") and Version(Version(torch.__version__).base_version) >= Version("2.7.0")
+    except Exception:
+        exact = False
+    if UNSLOTH_COMPILE_DISABLE or not exact or os.environ.get("UNSLOTH_GEMMA3_PREPARE_EXACT_CASTS", "1") == "0":
+        return torch_compile(prepare, fullgraph = True, dynamic = True)
+    options = {**torch_compile_options, "emulate_precision_casts": True}
+    return _compile_or_fall_back(prepare, fullgraph = True, dynamic = True, options = options)
+
+
 def _make_gemma3_attn_forwards(forward_function, has_cache_position):
     """Build the past_key_value / past_key_values forward variants."""
     functions = []
@@ -786,7 +809,7 @@ def patch_Gemma3Attention():
             attn_mask_for_sdpa,
         )
     pass
-    prepare = torch_compile(prepare, fullgraph = True, dynamic = True)
+    prepare = _gemma3_prepare_compile(prepare)
 
     def forward_function(
         self,
@@ -1040,7 +1063,7 @@ def patch_Gemma3Attention_generic():
         )
     pass
     # We must patch RMSNorm as well since q_norm, k_norm can't be traced correctly!
-    prepare = torch_compile(prepare, fullgraph = True, dynamic = True)
+    prepare = _gemma3_prepare_compile(prepare)
 
     def forward_function(
         self,
