@@ -450,13 +450,13 @@ def test_resident_decode_replays_bitwise_in_a_cuda_graph():
 
 
 
+
 @_codec_gpu
-def test_vram_tier_keeps_a_layer_in_host_ram_when_even_its_encoding_does_not_fit(monkeypatch):
-    """Both uploads of one layer's encoding fail (after its originals went): the layer stays recoverable,
-    served from its host copy; training is bitwise and remove() restores the exact weights."""
+def test_vram_install_fails_cleanly_when_even_an_encoding_does_not_fit(monkeypatch):
+    """Both uploads of one layer's encoding fail after its originals went: the install raises and its rollback
+    restores every weight exactly from the host copy (nothing lost, no unbudgeted host RAM tier)."""
     base = _stack()
     want = _frozen(base)
-    ref, _ = _train(copy.deepcopy(base), _NoSwap())
     real_encode = _codec.encode_region
 
     def encode(raw, *args, **kwargs):
@@ -477,13 +477,48 @@ def test_vram_tier_keeps_a_layer_in_host_ram_when_even_its_encoding_does_not_fit
         return real_to(t, *args, **kwargs)
 
     monkeypatch.setattr(torch.Tensor, "to", to)
-    layers, sw = _install(base, 11, monkeypatch)
+    layers = copy.deepcopy(base)
+    monkeypatch.setenv("UNSLOTH_OFFLOAD_VRAM_CODEC", "1")
+    with pytest.raises(torch.cuda.OutOfMemoryError):
+        BlockSwap(layers, 11, prefetch_depth = 2, placement = "tail")
     monkeypatch.setattr(torch.Tensor, "to", real_to)
     assert fails[0] == 2
-    v = sw.stats()["vram_codec"]
-    assert v["layers"] == 10, v
-    on_host = [b for b in sw.blocks if not b.in_vram()]
-    assert len(on_host) == 1 and all(t.device.type == "cpu" for t in on_host[0].host_buf.values())
-    got, _ = _train(layers, sw)
-    _equal(ref, got)
-    _check_readback(base, layers, sw, want)
+    sd = layers.state_dict()
+    for k, v in want.items():
+        assert sd[k].device.type == "cuda" and torch.equal(sd[k].to(v.device), v), k
+
+
+@_codec_gpu
+def test_remove_drops_the_vram_decoders_before_the_host_decode_retry(monkeypatch):
+    """remove() near capacity: once a card decode of a region fails it decodes on the host, and by then no
+    reference (the VRAM tier's own included) keeps the decoder buffers alive."""
+    import gc
+    import weakref
+    base = _stack()
+    want = _frozen(base)
+    layers, sw = _install(base, 11, monkeypatch)
+    dec_refs = [weakref.ref(d) for d in sw._vram_decoders.values()]
+    assert dec_refs
+    real = _mod._Block._region_on
+    seen = []
+
+    def region_on(b, d, target):
+        if not seen:
+            seen.append("card decode refused")
+            raise torch.cuda.OutOfMemoryError("simulated: no room for a decoded region")
+        return real(b, d, target)
+
+    real_cpu = _codec.decode_region_cpu
+
+    def decode_cpu(*args, **kwargs):
+        gc.collect()
+        seen.append([r() is not None for r in dec_refs])
+        return real_cpu(*args, **kwargs)
+
+    monkeypatch.setattr(_mod._Block, "_region_on", region_on)
+    monkeypatch.setattr(_codec, "decode_region_cpu", decode_cpu)
+    sw.remove()
+    assert len(seen) > 1 and not any(any(x) for x in seen[1:]), seen
+    sd = layers.state_dict()
+    for k, v in want.items():
+        assert torch.equal(sd[k].to(v.device), v), k

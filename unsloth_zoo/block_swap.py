@@ -921,7 +921,7 @@ class _Block:
         """Store the weights on their card, encoded (raw if the codec does not take the region); fetches decode
         them into the slot. With no room on the card for a raw copy of the layer beside the loaded weights, the
         layer is assembled and encoded on the host, and the originals go before the encoding is uploaded; if even
-        that does not fit, the block keeps its host copy and is served from host RAM."""
+        that does not fit, the install fails and its rollback restores the weights from the host copy."""
         codec = _codec()
         d, need = next(iter(self.sizes.items()))
         meta = [(p.dtype, p.shape, p.data.nbytes) for p in self.params]
@@ -943,9 +943,14 @@ class _Block:
                     try:
                         blob = host.to(d)
                     except torch.cuda.OutOfMemoryError:
-                        # Still no room: the originals are gone, so the weights live on in `host` and the block is
-                        # served from host RAM (copied, not pinned) instead of being lost.
-                        blob = host
+                        # Still no room, and the originals are gone: leave the host copy where the install's
+                        # rollback (remove) restores the weights from, then fail the install. Serving it from host
+                        # RAM instead would pass the host budget this plan was checked against.
+                        self.codec[d], self.host_buf = c, {d: host}
+                        self.host = [None if c is not None else host[off:off + n].view(dt).view(shape)
+                                     for (dt, shape, n), off in zip(meta, self.layout)]
+                        self.decoders, self.resident = decoders, False
+                        raise
                 del host
         self.codec[d] = c
         self.host_buf = {d: blob}
@@ -2272,6 +2277,8 @@ class BlockSwap:
                 torch.cuda.synchronize(dev)
             except Exception:
                 pass
+        # Drained: this list must not keep a decoder alive past _release_decoders below.
+        del decs
         # Free the pool first, else the restore can OOM.
         self.free = {}
         with _no_inference_mode():
@@ -2308,6 +2315,7 @@ class BlockSwap:
                                 # go now (the rest of the restore decodes on the host); empty_cache can then hand
                                 # their memory to the uploads.
                                 self._release_decoders()
+                                self._vram_decoders = {}
                                 if b.host_buf[d].device.type == "cuda":
                                     # A card-resident encoding moves to the host first: its VRAM goes back too.
                                     b.host_buf[d] = b.host_buf[d].cpu()
