@@ -3953,7 +3953,10 @@ RL_REPLACEMENTS["grpo_policy_has_experts"] = grpo_policy_has_experts
 
 def grpo_zero_advantage_keep(advantages, total_rows, group_size = None):
     """Rows with a nonzero advantage (exact zeros only), or None to score all. group_size drops whole
-    groups (PrefixGrouper). At least one row is kept so every rank still joins DDP's reduction."""
+    groups (PrefixGrouper). At least two rows are kept (one if there is only one): every rank still joins
+    DDP's reduction, and a lone row would be a size-1 specialisation of every compiled graph (decoder
+    layers, the loss), so the first later batch with two or more scored rows compiled them all again
+    mid-run. An added row has a zero advantage: the loss and its gradients do not change."""
     if not torch.is_tensor(advantages) or total_rows <= 0 or advantages.shape[0] != total_rows:
         return None
     zero = (advantages.detach().reshape(total_rows, -1) == 0).all(dim = 1)
@@ -3961,11 +3964,12 @@ def grpo_zero_advantage_keep(advantages, total_rows, group_size = None):
         zero = zero.view(-1, group_size).all(dim = 1, keepdim = True).expand(-1, group_size).reshape(-1)
     keep = ~zero
     n_keep = int(keep.sum().item())
+    if n_keep < min(2, total_rows):
+        keep = keep.clone()
+        keep[zero.nonzero().squeeze(1)[: min(2, total_rows) - n_keep]] = True
+        n_keep = min(2, total_rows)
     if n_keep == total_rows:
         return None
-    if n_keep == 0:
-        keep = torch.zeros_like(keep)
-        keep[0] = True
     return keep.nonzero().squeeze(1)
 pass
 RL_REPLACEMENTS["grpo_zero_advantage_keep"] = grpo_zero_advantage_keep
@@ -4888,17 +4892,21 @@ def grpo_accumulated_loss(
                 _row_metrics.setdefault("unsloth/zero_advantage_rows_skipped", []).append(
                     0.0 if _row_keep is None else 1.0 - _row_keep.numel() / max(total_rows, 1)
                 )
-        if _row_keep is not None:
-            _row_keep = _row_keep.to(input_ids.device)
+        if _row_policy_ok:
+            # The full micro-batch's counts on every step the skip can run, also when it drops nothing: the loss
+            # closes over these kwargs, so a step that drops rows and one that does not would otherwise be two
+            # compiled loss graphs, the second compiled mid-run. Same values the loss computes without them.
             _full_mask = completion_mask
             if kept_completion_rows is not None:
                 _full_mask = _full_mask * kept_completion_rows.to(device = _full_mask.device, dtype = _full_mask.dtype)
+            kwargs["full_batch_rows"] = torch.tensor(float(total_rows), dtype = torch.float32, device = completion_mask.device)
+            kwargs["full_batch_tokens"] = _full_mask.to(torch.float32).sum()
+        if _row_keep is not None:
+            _row_keep = _row_keep.to(input_ids.device)
             _full = dict(
                 mask = _full_mask, old = old_logps, sampling = sampling_per_token_logps,
                 ids = completion_input_ids, advantages = advantages,
             )
-            kwargs["full_batch_rows"] = torch.tensor(float(total_rows), dtype = torch.float32, device = completion_mask.device)
-            kwargs["full_batch_tokens"] = _full_mask.to(torch.float32).sum()
 
             def _rows(x):
                 if torch.is_tensor(x) and x.dim() > 0 and x.shape[0] == _full_rows:
