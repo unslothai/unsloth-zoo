@@ -444,6 +444,7 @@ jobs:
         # test_cpu_fp16_decode: on x86 without native bf16, train-mode rollouts decode the frozen projections and the LM head through FBGEMM fp16 packs (fp32 math), same greedy tokens, packs rebuilt when a weight changes, forwards restored; autograd, long prefills, eval generate and other CPUs keep the stock path.
         # test_cpu_bf16_sdpa_fp32: bf16 CPU training on Arm runs attention calls that need a gradient through the fp32 SDPA kernel (same result as fp32 SDPA on the bf16 values); no-grad and fp32 calls, other CPUs and UNSLOTH_CPU_SDPA_FP32=0 keep the stock function.
         # test_cpu_growable_kv: CPU generate appends KV in place (no per-token torch.cat of the whole cache), same greedy / sampled tokens; sliding, hybrid and beam keep the stock cache.
+        # test_cpu_merged_checkpoint_dtype: CPU merged_16bit saves of float32 weights keep a bf16 / fp16 checkpoint's dtype (bf16 values past 65504 survive on CPUs without native bf16); fp32 checkpoints keep the host's 16-bit dtype.
         # test_xpu_empty_cache_arms: gradient checkpointing buffers and patch_model_and_tokenizer release cached memory through torch.xpu on XPU.
         # One pytest process per group: MLX export shims replace sys.modules globally,
         # and the security network blocker would break the advisory PyPI test.
@@ -574,6 +575,7 @@ jobs:
               tests/test_output_collector_compile.py \
               tests/test_cpu_loader_prequantized_checkpoint.py \
               tests/test_cpu_full_finetuning_precision.py \
+              tests/test_cpu_merged_checkpoint_dtype.py \
               tests/test_fp8_partial_block_dequant.py \
               tests/test_block_swap_layer_major.py \
               tests/test_block_swap_layer_major_moe.py \
