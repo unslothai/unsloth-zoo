@@ -120,19 +120,54 @@ def _scratch(optimizer):
     return scratch
 
 
-@torch.no_grad()
-def _step_bf16_weight(optimizer, p, index, group, seed):
-    """One AdamW update of bfloat16 weight p, rounded stochastically; moments stay bfloat16, rounded to nearest by
-    torch's fused kernel as before."""
+def _init_state(optimizer, p, group):
     state = optimizer.state[p]
-    amsgrad = bool(group.get("amsgrad", False))
     if len(state) == 0:
         # torch AdamW's own state layout: a checkpoint saved here resumes under torch's step and vice versa.
         state["step"] = torch.zeros((), dtype = torch.float32)
         state["exp_avg"] = torch.zeros_like(p, memory_format = torch.preserve_format)
         state["exp_avg_sq"] = torch.zeros_like(p, memory_format = torch.preserve_format)
-        if amsgrad:
+        if group.get("amsgrad", False):
             state["max_exp_avg_sq"] = torch.zeros_like(p, memory_format = torch.preserve_format)
+    return state
+
+
+def _slice_size():
+    """Elements per native worker slice (log2 env override UNSLOTH_CPU_SR_SLICE_LOG2), at most one chunk."""
+    try:
+        log2 = min(24, max(10, int(os.environ["UNSLOTH_CPU_SR_SLICE_LOG2"])))
+    except (KeyError, ValueError):
+        log2 = 17
+    return min(_CHUNK, 1 << log2)
+
+
+@torch.no_grad()
+def _step_group_native(optimizer, params, indices, group, seed):
+    """The same update as _step_bf16_weight for every weight in params, in one native call. False when the native
+    step is unavailable (nothing changed then)."""
+    from .stochastic_rounding_native import native_sr_available, native_sr_step
+    if not native_sr_available():
+        return False
+    amsgrad = bool(group.get("amsgrad", False))
+    states = [_init_state(optimizer, p, group) for p in params]
+    steps = [state["step"] for state in states]
+    torch._foreach_add_(steps, 1)
+    native_sr_step(
+        [p.detach() for p in params], [p.grad for p in params], [state["exp_avg"] for state in states],
+        [state["exp_avg_sq"] for state in states], [state["max_exp_avg_sq"] for state in states] if amsgrad else [],
+        steps, [indices.setdefault(id(p), len(indices)) for p in params], group,
+        getattr(optimizer, "grad_scale", None), seed, _CHUNK, _period(), _slice_size(),
+    )
+    optimizer.__dict__["_unsloth_cpu_sr_native_calls"] = optimizer.__dict__.get("_unsloth_cpu_sr_native_calls", 0) + 1
+    return True
+
+
+@torch.no_grad()
+def _step_bf16_weight(optimizer, p, index, group, seed):
+    """One AdamW update of bfloat16 weight p, rounded stochastically; moments stay bfloat16, rounded to nearest by
+    torch's fused kernel as before."""
+    state = _init_state(optimizer, p, group)
+    amsgrad = bool(group.get("amsgrad", False))
     step = state["step"]
     step += 1
     lr = float(group["lr"])
@@ -206,11 +241,15 @@ def enable_cpu_bf16_stochastic_rounding(optimizer, seed = 3407):
         taken = []
         try:
             for group in optimizer.param_groups:
-                for p in group["params"]:
-                    if _tracked(p, optimizer.state.get(p, {})):
+                params = [p for p in group["params"] if _tracked(p, optimizer.state.get(p, {}))]
+                if not params:
+                    continue
+                if not _step_group_native(optimizer, params, indices, group, seed):
+                    for p in params:
                         _step_bf16_weight(optimizer, p, indices.setdefault(id(p), len(indices)), group, seed)
-                        taken.append((p, p.grad))
-                        p.grad = None  # torch's step skips weights without a gradient
+                for p in params:
+                    taken.append((p, p.grad))
+                    p.grad = None  # torch's step skips weights without a gradient
             body()  # the other weights
         finally:
             for p, grad in taken:
