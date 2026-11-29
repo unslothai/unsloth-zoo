@@ -19,8 +19,9 @@
 Trainer's max_grad_norm clip ends in one mul_ per gradient (312 for Qwen3-0.6B), a full extra pass over every
 bfloat16 gradient: 14% of a CPU bfloat16 full finetuning step on x86. torch's fused AdamW (and the native stochastic
 rounding step, which calls it) already divides every gradient by its grad_scale argument inside its one pass, and
-writes the divided gradient back. So the training loop's clip computes the total norm and the clip coefficient
-exactly as torch does, and hands 1 / coefficient to the next optimizer step as grad_scale instead of multiplying.
+writes the divided gradient back. So the training loop's clip runs as before (the
+accelerator, torch's clip_grad_norm_ and its total norm) up to torch's final multiply, which hands 1 / coefficient to
+the next optimizer step as grad_scale instead.
 
 What changes: each gradient is grad / (1 / coef) in float32 inside the kernel instead of bfloat16(grad * coef) before
 it (rounding only; bit-identical when the norm is below max_grad_norm, coef 1). The returned (logged) norm is the
@@ -35,6 +36,7 @@ UNSLOTH_CPU_CLIP_FOLD=0 turns it off.
 import functools
 import os
 import sys
+import threading
 import types
 import weakref
 
@@ -45,6 +47,7 @@ __all__ = ["cpu_clip_fold_enabled", "enable_cpu_clip_fold_step", "install_cpu_cl
 _STEP_MARK = "_unsloth_cpu_clip_fold_step"
 _PENDING = "_unsloth_cpu_clip_pending"
 _LOOPS = frozenset(("_inner_training_loop", "_fast_inner_training_loop", "_run_epoch"))
+_SWAP_LOCK = threading.Lock()
 _DELEGATE = "_clip_grad_norm"  # transformers 5.x: the loop calls Trainer._clip_grad_norm, which calls the accelerator
 
 
@@ -158,7 +161,7 @@ def install_cpu_clip_fold(trainer):
         from torch.nn.utils import clip_grad
     except Exception:
         return False
-    if not hasattr(clip_grad, "_get_total_norm"):  # torch < 2.6
+    if not hasattr(clip_grad, "_clip_grads_with_norm_"):  # torch < 2.6
         return False
     trainer_ref = weakref.ref(trainer)
 
@@ -170,27 +173,52 @@ def install_cpu_clip_fold(trainer):
         stale = optimizer.__dict__.pop(_PENDING, None) if optimizer is not None else None
         if stale is not None and _untouched(stale[2]):
             _explicit(stale[2], stale[1])  # a fold no step took: those gradients are still due their clip
-        parameters = list(parameters) if not isinstance(parameters, torch.Tensor) else [parameters]
         if args or kwargs or optimizer is None or not cpu_clip_fold_enabled() \
                 or not _called_from_training_loop() \
                 or not _accelerator_plain(accelerator) or not _foldable_optimizer(optimizer) \
                 or _callbacks_read_before_step(trainer):
             return original(parameters, max_norm, norm_type, *args, **kwargs)
-        stepped = {id(p) for group in optimizer.param_groups for p in group["params"] if p.grad is not None}
-        clipped = [p for p in parameters if p.grad is not None]
-        if not clipped or {id(p) for p in clipped} != stepped or any(
-                p.grad.device.type != "cpu" or p.grad.layout != torch.strided or p.grad.is_complex()
-                or type(p.grad) is not torch.Tensor for p in clipped):
-            return original(parameters, max_norm, norm_type)
-        with torch.no_grad():
-            # torch.nn.utils.clip_grad_norm_ up to the multiply: the same norm, the same coefficient.
-            grads = [p.grad for p in clipped]
-            total_norm = clip_grad._get_total_norm(grads, norm_type, False, None)
-            coef = torch.clamp(float(max_norm) / (total_norm + 1e-6), max = 1.0)
-            scale = torch.reciprocal(coef.double()).float().reshape(())
-        optimizer.__dict__[_PENDING] = (scale, coef, [(p, p.grad, p.grad._version) for p in clipped])
-        optimizer.__dict__["_unsloth_cpu_clip_fold_clips"] = optimizer.__dict__.get("_unsloth_cpu_clip_fold_clips", 0) + 1
-        return total_norm
+        # The accelerator's own clip (and whatever wraps it) runs as before up to torch's multiply, which is taken
+        # over: the norm, the parameter list and the coefficient are torch's by construction.
+        # accelerate >= 1.16 calls the public torch.nn.utils.clip_grads_with_norm_, older ones clip_grad_norm_ (which
+        # calls clip_grad._clip_grads_with_norm_): both are taken over for this call.
+        import torch.nn.utils as nn_utils
+        real = clip_grad._clip_grads_with_norm_
+        public = getattr(nn_utils, "clip_grads_with_norm_", None)
+        thread = threading.get_ident()
+
+        def _clip_grads_with_norm_(parameters, max_norm, total_norm, foreach = None):
+            if threading.get_ident() != thread:
+                return real(parameters, max_norm, total_norm, foreach)
+            earlier = optimizer.__dict__.pop(_PENDING, None)
+            if earlier is not None:  # a second parameter group in one clip: no fold for any of them
+                _explicit(earlier[2], earlier[1])
+                return real(parameters, max_norm, total_norm, foreach)
+            parameters = [parameters] if isinstance(parameters, torch.Tensor) else list(parameters)
+            clipped = [p for p in parameters if p.grad is not None]
+            stepped = {id(p) for group in optimizer.param_groups for p in group["params"] if p.grad is not None}
+            if not clipped or {id(p) for p in clipped} != stepped or not isinstance(total_norm, torch.Tensor) \
+                    or total_norm.device.type != "cpu" or any(
+                    p.grad.device.type != "cpu" or p.grad.layout != torch.strided or p.grad.is_complex()
+                    or type(p.grad) is not torch.Tensor for p in clipped):
+                return real(parameters, max_norm, total_norm, foreach)
+            with torch.no_grad():
+                coef = torch.clamp(max_norm / (total_norm + 1e-6), max = 1.0)  # as torch's _clip_grads_with_norm_
+                scale = torch.reciprocal(coef.double()).float().reshape(())
+            optimizer.__dict__[_PENDING] = (scale, coef, [(p, p.grad, p.grad._version) for p in clipped])
+            optimizer.__dict__["_unsloth_cpu_clip_fold_clips"] = \
+                optimizer.__dict__.get("_unsloth_cpu_clip_fold_clips", 0) + 1
+
+        with _SWAP_LOCK:
+            clip_grad._clip_grads_with_norm_ = _clip_grads_with_norm_
+            if public is not None:
+                nn_utils.clip_grads_with_norm_ = _clip_grads_with_norm_
+            try:
+                return original(parameters, max_norm, norm_type)
+            finally:
+                clip_grad._clip_grads_with_norm_ = real
+                if public is not None:
+                    nn_utils.clip_grads_with_norm_ = public
 
     clip_grad_norm_._unsloth_cpu_clip_fold = True
     accelerator.clip_grad_norm_ = clip_grad_norm_

@@ -241,16 +241,17 @@ def _stub(scaler = None, fused = True):
 
 
 def _inner_training_loop(trainer, p, max_norm = 1.0):
-    return trainer.accelerator.clip_grad_norm_([p], max_norm)
+    return trainer.accelerator.clip_grad_norm_(p if isinstance(p, list) else [p], max_norm)
 
 
 def test_only_the_training_loop_folds_and_the_norm_is_torch_norm(monkeypatch):
     trainer, p = _stub()
     norm = trainer.accelerator.clip_grad_norm_([p], 1.0)  # a user's own call: torch's clip
-    assert trainer.accelerator.calls == 1 and float(p.grad.float().norm()) == pytest.approx(1.0, rel = 1e-2)
+    assert float(p.grad.float().norm()) == pytest.approx(1.0, rel = 1e-2)
+    assert getattr(trainer.optimizer, "_unsloth_cpu_clip_fold_clips", 0) == 0
     p.grad = torch.full((64,), 2.0, dtype = torch.bfloat16)
     folded = _inner_training_loop(trainer, p)
-    assert trainer.accelerator.calls == 1 and torch.equal(folded, norm)  # same norm, no multiply yet
+    assert trainer.optimizer._unsloth_cpu_clip_fold_clips == 1 and torch.equal(folded, norm)  # no multiply yet
     assert torch.equal(p.grad, torch.full((64,), 2.0, dtype = torch.bfloat16))
     # A fold no step took is applied by the next clip, so those gradients are not left unclipped.
     _inner_training_loop(trainer, p)
@@ -258,7 +259,8 @@ def test_only_the_training_loop_folds_and_the_norm_is_torch_norm(monkeypatch):
     monkeypatch.setenv("UNSLOTH_CPU_CLIP_FOLD", "0")
     p.grad = torch.full((64,), 2.0, dtype = torch.bfloat16)
     _inner_training_loop(trainer, p)
-    assert trainer.accelerator.calls == 2
+    assert trainer.optimizer._unsloth_cpu_clip_fold_clips == 2
+    assert float(p.grad.float().norm()) == pytest.approx(1.0, rel = 1e-2)
 
 
 def _clip_grad_norm(trainer, p):
@@ -274,18 +276,20 @@ def test_transformers_5_delegated_clip_folds_and_an_override_does_not():
     anywhere else (a subclass override wrapping the base one) keeps torch's clip."""
     trainer, p = _stub()
     _run_epoch(trainer, p)
-    assert trainer.accelerator.calls == 0
+    assert trainer.optimizer._unsloth_cpu_clip_fold_clips == 1
     trainer.optimizer.step()
     assert trainer.optimizer._unsloth_cpu_clip_fold_steps == 1
     p.grad = torch.full((64,), 2.0, dtype = torch.bfloat16)
     _clip_grad_norm(trainer, p)
-    assert trainer.accelerator.calls == 1
+    assert trainer.optimizer._unsloth_cpu_clip_fold_clips == 1
+    assert float(p.grad.float().norm()) == pytest.approx(1.0, rel = 1e-2)
 
 
 def test_grad_scaler_keeps_torch_clip():
     trainer, p = _stub(scaler = torch.amp.GradScaler("cpu"))
     _inner_training_loop(trainer, p)
-    assert trainer.accelerator.calls == 1 and float(p.grad.float().norm()) == pytest.approx(1.0, rel = 1e-2)
+    assert getattr(trainer.optimizer, "_unsloth_cpu_clip_fold_clips", 0) == 0
+    assert float(p.grad.float().norm()) == pytest.approx(1.0, rel = 1e-2)
     trainer.optimizer.step()
     assert getattr(trainer.optimizer, "_unsloth_cpu_clip_fold_steps", 0) == 0
 
@@ -297,11 +301,44 @@ def test_optimizer_pre_hook_keeps_torch_clip():
         _inner_training_loop(trainer, p)
     finally:
         handle.remove()
-    assert trainer.accelerator.calls == 1
+    assert getattr(trainer.optimizer, "_unsloth_cpu_clip_fold_clips", 0) == 0
 
 
 def test_non_fused_optimizer_keeps_torch_clip():
     """foreach / single-tensor AdamW ignores grad_scale: torch's clip."""
     trainer, p = _stub(fused = False)
     _inner_training_loop(trainer, p)
-    assert trainer.accelerator.calls == 1 and float(p.grad.float().norm()) == pytest.approx(1.0, rel = 1e-2)
+    assert getattr(trainer.optimizer, "_unsloth_cpu_clip_fold_clips", 0) == 0
+    assert float(p.grad.float().norm()) == pytest.approx(1.0, rel = 1e-2)
+
+
+class _ReorderingAccelerator(_Accelerator):
+    """Resolves the parameters itself (as zoo's fast_grad_params does with a cached list) before torch's clip."""
+
+    def clip_grad_norm_(self, parameters, max_norm, norm_type = 2):
+        self.calls += 1
+        return torch.nn.utils.clip_grad_norm_(list(parameters)[::-1], max_norm, norm_type)
+
+
+def test_norm_and_parameters_are_the_accelerators_own():
+    """The fold takes over only torch's final multiply, so the logged norm is bit-identical to the explicit clip's
+    even when the accelerator chain resolves the parameter list itself."""
+    from unsloth_zoo.cpu.clip_fold import enable_cpu_clip_fold_step, install_cpu_clip_fold
+    g = torch.Generator().manual_seed(0)
+    ps = [torch.nn.Parameter(torch.randn(s, generator = g)) for s in ((4096, 64), (64,), (300, 7))]
+    opt = torch.optim.AdamW(ps, lr = 1e-3, fused = True)
+    assert enable_cpu_clip_fold_step(opt)
+    trainer = _Trainer(opt)
+    trainer.accelerator = _ReorderingAccelerator()
+    assert install_cpu_clip_fold(trainer)
+    grads = [torch.randn(p.shape, generator = g) for p in ps]
+    for p, gr in zip(ps, grads):
+        p.grad = gr.clone()
+    reference = torch.nn.utils.clip_grad_norm_([p for p in ps][::-1], 1.0)
+    for p, gr in zip(ps, grads):
+        p.grad = gr.clone()
+    folded = _inner_training_loop(trainer, list(ps))
+    assert trainer.accelerator.calls == 1 and torch.equal(folded, reference)
+    assert all(torch.equal(p.grad, gr) for p, gr in zip(ps, grads))  # the multiply moved into the step
+    opt.step()
+    assert opt._unsloth_cpu_clip_fold_steps == 1
