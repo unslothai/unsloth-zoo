@@ -1845,6 +1845,52 @@ pass
 MERGE_BASE_HOOK = "_unsloth_merge_base"
 
 
+MERGED_WEIGHT_HOOK = "_unsloth_merged_weight"
+
+
+class _MoEMergeRefused(RuntimeError):
+    """A merge hook refused this expert tensor: re-raised, never recorded as a skipped expert (which would write the
+    checkpoint weight unmerged and report it only after every shard was written)."""
+pass
+
+
+def _experts_module_hook(lora_stats, name):
+    module = getattr(lora_stats, "experts_module", None)
+    if module is None:
+        module = getattr(lora_stats, "module", None)
+        module = None if module is None else _innermost_base_layer(module)
+    return getattr(module, "__dict__", {}).get(name) if module is not None else None
+pass
+
+
+def _trained_merged_weight(lora_stats, merged, role, expert_idx = None):
+    """The expert weight the model trained with, in place of the merged one (`merged`: the checkpoint tensor plus
+    the LoRA delta, float32, in the checkpoint's layout).
+
+    Unsloth's merged QAT-LoRA trains an expert stack as Q(W + delta), the quantized merge, so writing the plain
+    merge W + delta would export weights the model never computed with. Such an experts module sets
+    MERGED_WEIGHT_HOOK in its __dict__: hook(parameter_name, merged, role, expert_idx) returns the trained weight
+    in merged's layout, or None to keep the merge; it raises when it cannot map its stack onto merged. Without a
+    hook (every other model), merged is returned unchanged."""
+    hook = _experts_module_hook(lora_stats, MERGED_WEIGHT_HOOK)
+    if hook is None:
+        return merged
+    try:
+        trained = hook(getattr(lora_stats, "parameter_name", None), merged, role, expert_idx)
+    except Exception as exc:
+        raise _MoEMergeRefused(str(exc)) from exc
+    if trained is None:
+        return merged
+    if tuple(trained.shape) != tuple(merged.shape):
+        raise _MoEMergeRefused(
+            f"Unsloth: the trained {role} expert weight has shape {tuple(trained.shape)}, but the merged "
+            f"checkpoint tensor it replaces has shape {tuple(merged.shape)}. The merge was stopped rather than "
+            "export weights the model was not trained with."
+        )
+    return trained.to(merged.device)
+pass
+
+
 def _trained_merge_base(lora_stats, W, role, expert_idx = None):
     """The expert weight the adapter trained against, in the layout of `W` (the checkpoint tensor about to take
     the LoRA delta: a fused (E, d1, d2) stack, or one expert's 2D (out, in) gate / up / down weight).
@@ -1854,11 +1900,7 @@ def _trained_merge_base(lora_stats, W, role, expert_idx = None):
     sets MERGE_BASE_HOOK in its __dict__: hook(parameter_name, W, role, expert_idx) returns the trained base in W's
     layout, or None to keep W. It raises when it cannot map its stack onto W: merging onto the downloaded weight
     would export a model that was never trained. Without a hook (every other model), W is returned unchanged."""
-    module = getattr(lora_stats, "experts_module", None)
-    if module is None:
-        module = getattr(lora_stats, "module", None)
-        module = None if module is None else _innermost_base_layer(module)
-    hook = getattr(module, "__dict__", {}).get(MERGE_BASE_HOOK) if module is not None else None
+    hook = _experts_module_hook(lora_stats, MERGE_BASE_HOOK)
     if hook is None:
         return W
     base = hook(getattr(lora_stats, "parameter_name", None), W, role, expert_idx)
@@ -1952,9 +1994,10 @@ def _merge_moe_gate_or_up_expert(W, lora_stats, expert_idx, num_experts, output_
                 delta, alpha = lora_stats.alpha,
             )
 
+        merged = _trained_merged_weight(lora_stats, merged, role, expert_idx)
         _MOE_MERGE_STATE["applied"] += 1
         return merged.to(output_dtype)
-    except _MoELoRABLayoutError:
+    except (_MoELoRABLayoutError, _MoEMergeRefused):
         # A misspelled UNSLOTH_MOE_LORA_B_LAYOUT is a configuration mistake, not an expert
         # this merge can skip. Recording it as a fallback returns the base weight unmerged,
         # and merge_and_overwrite_lora writes, and can upload, every shard before it looks
@@ -2035,9 +2078,10 @@ def _merge_moe_down_proj_expert(down_W, lora_stats, expert_idx, num_experts, out
                 delta, alpha = lora_stats.alpha,
             )
 
+        merged = _trained_merged_weight(lora_stats, merged, "down", expert_idx)
         _MOE_MERGE_STATE["applied"] += 1
         return merged.to(output_dtype)
-    except _MoELoRABLayoutError:
+    except (_MoELoRABLayoutError, _MoEMergeRefused):
         # Same as the gate/up merge: a misspelled layout must re-raise, not be recorded as an expert that merged unchanged and was written out.
         raise
     except Exception as exc:
@@ -2545,9 +2589,10 @@ def _merge_moe_fused_gate_up_expert(gate_up_W, lora_stats, output_dtype, is_tran
             dim_A, dim_B, lora_stats.alpha, use_transpose,
         )
 
+        gate_up_merged = _trained_merged_weight(lora_stats, gate_up_merged, "gate_up")
         _MOE_MERGE_STATE["applied"] += 1
         return gate_up_merged.to(output_dtype)
-    except _MoELoRABLayoutError:
+    except (_MoELoRABLayoutError, _MoEMergeRefused):
         # Same reasoning as the per-expert helpers: a misspelled layout is a configuration
         # mistake, and _merge_moe_experts_file writes whatever this returns.
         raise
@@ -2629,9 +2674,10 @@ def _merge_moe_fused_down_proj_expert(down_W, lora_stats, output_dtype, is_trans
             dim_A, dim_B, lora_stats.alpha, use_transpose,
         )
 
+        down_merged = _trained_merged_weight(lora_stats, down_merged, "down")
         _MOE_MERGE_STATE["applied"] += 1
         return down_merged.to(output_dtype)
-    except _MoELoRABLayoutError:
+    except (_MoELoRABLayoutError, _MoEMergeRefused):
         # Same reasoning as the per-expert helpers: a misspelled layout is a configuration
         # mistake, and _merge_moe_experts_file writes whatever this returns.
         raise
