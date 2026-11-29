@@ -261,6 +261,27 @@ def test_only_the_training_loop_folds_and_the_norm_is_torch_norm(monkeypatch):
     assert trainer.accelerator.calls == 2
 
 
+def _clip_grad_norm(trainer, p):
+    return trainer.accelerator.clip_grad_norm_([p], 1.0)
+
+
+def _run_epoch(trainer, p):
+    return _clip_grad_norm(trainer, p)
+
+
+def test_transformers_5_delegated_clip_folds_and_an_override_does_not():
+    """transformers 5.x: _run_epoch -> Trainer._clip_grad_norm -> accelerator. A _clip_grad_norm called from
+    anywhere else (a subclass override wrapping the base one) keeps torch's clip."""
+    trainer, p = _stub()
+    _run_epoch(trainer, p)
+    assert trainer.accelerator.calls == 0
+    trainer.optimizer.step()
+    assert trainer.optimizer._unsloth_cpu_clip_fold_steps == 1
+    p.grad = torch.full((64,), 2.0, dtype = torch.bfloat16)
+    _clip_grad_norm(trainer, p)
+    assert trainer.accelerator.calls == 1
+
+
 def test_grad_scaler_keeps_torch_clip():
     trainer, p = _stub(scaler = torch.amp.GradScaler("cpu"))
     _inner_training_loop(trainer, p)

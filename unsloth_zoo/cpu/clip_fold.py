@@ -25,7 +25,7 @@ exactly as torch does, and hands 1 / coefficient to the next optimizer step as g
 What changes: each gradient is grad / (1 / coef) in float32 inside the kernel instead of bfloat16(grad * coef) before
 it (rounding only; bit-identical when the norm is below max_grad_norm, coef 1). The returned (logged) norm is the
 same tensor. Between the clip and the step gradients are still unclipped, so the fold only applies when nothing can
-read them there: the call comes from Trainer's training loop, no callback overrides on_pre_optimizer_step, the
+read them there: the call comes from Trainer's training loop (directly or through Trainer._clip_grad_norm), no callback overrides on_pre_optimizer_step, the
 optimizer is a plain torch Adam / AdamW with fused = True in every group and no step pre-hooks, there is no
 GradScaler (it owns grad_scale) and no distributed run, and every gradient is a dense CPU one of a parameter the
 optimizer steps. After the step the gradients are the clipped ones, as before. Anything else keeps torch's clip.
@@ -44,7 +44,17 @@ __all__ = ["cpu_clip_fold_enabled", "enable_cpu_clip_fold_step", "install_cpu_cl
 
 _STEP_MARK = "_unsloth_cpu_clip_fold_step"
 _PENDING = "_unsloth_cpu_clip_pending"
-_LOOPS = frozenset(("_inner_training_loop", "_fast_inner_training_loop"))
+_LOOPS = frozenset(("_inner_training_loop", "_fast_inner_training_loop", "_run_epoch"))
+_DELEGATE = "_clip_grad_norm"  # transformers 5.x: the loop calls Trainer._clip_grad_norm, which calls the accelerator
+
+
+def _called_from_training_loop(depth = 2):
+    """The clip is the training loop's own: called by it directly, or through Trainer._clip_grad_norm called by it
+    (an overriding _clip_grad_norm in between is not the loop's)."""
+    frame = sys._getframe(depth)
+    if frame is not None and frame.f_code.co_name == _DELEGATE:
+        frame = frame.f_back
+    return frame is not None and frame.f_code.co_name in _LOOPS
 
 
 def cpu_clip_fold_enabled():
@@ -162,7 +172,7 @@ def install_cpu_clip_fold(trainer):
             _explicit(stale[2], stale[1])  # a fold no step took: those gradients are still due their clip
         parameters = list(parameters) if not isinstance(parameters, torch.Tensor) else [parameters]
         if args or kwargs or optimizer is None or not cpu_clip_fold_enabled() \
-                or sys._getframe(1).f_code.co_name not in _LOOPS \
+                or not _called_from_training_loop() \
                 or not _accelerator_plain(accelerator) or not _foldable_optimizer(optimizer) \
                 or _callbacks_read_before_step(trainer):
             return original(parameters, max_norm, norm_type, *args, **kwargs)
