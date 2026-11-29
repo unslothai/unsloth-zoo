@@ -947,9 +947,8 @@ def _disable_bnb_cpu_weight_packing(model):
 
 
 def _cpu_lora_dtype(lora_dtype):
-    """get_peft_model(lora_dtype = ...) on CPU. None or float32 keeps float32 adapters (the GPU default). bfloat16
-    adapters on GPU rely on Unsloth's stochastic-rounding optimizer step, which the CPU trainers do not have, so
-    small updates would round away: refused rather than silently trained differently."""
+    """None / float32 keep float32 adapters. bfloat16 is refused: the CPU trainers lack the GPU route's
+    stochastic rounding, so small updates would round away."""
     if lora_dtype is None:
         return None
     value = lora_dtype
@@ -1298,7 +1297,7 @@ class FastCPUModel:
     ):
         from peft import LoraConfig, PeftModel, get_peft_model
 
-        # A bad or unsupported value raises before PEFT touches the model, as on GPU.
+        # Raises before PEFT touches the model.
         _cpu_lora_dtype(kwargs.pop("lora_dtype", None))
         if isinstance(model, PeftModel):
             # Reloaded LoRA checkpoint: a second get_peft_model would reset the saved adapter weights.
