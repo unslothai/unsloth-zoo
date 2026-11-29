@@ -159,3 +159,12 @@ def test_a_shard_name_with_a_trailing_newline_is_not_collected(llama_cpp, tmp_pa
         "model.BF16-00001-of-00002.gguf",
         "model.BF16-00002-of-00002.gguf",
     ]
+
+
+def test_a_stale_shard_set_with_another_total_is_not_merged_with_the_new_export(llama_cpp, tmp_path):
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    _touch_shards(out_dir, "model.BF16", 3)
+
+    with pytest.raises(RuntimeError, match = "mismatched total counts"):
+        _convert(llama_cpp, tmp_path, own_shards = 2)
