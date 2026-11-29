@@ -14,13 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Layer-major window providers (LayerMajorProvider): the hooks a weight layout with collectives (FSDP2 sharded
-units) gets, in order, on a tiny Llama with LoRA (CPU): begin, forward_end per layer after its last micro-batch,
-backward_start, backward_end per layer in reverse, finish after the commit vote; rollback on every abandoned window
-and drain before a rank's forward vote when it stops early (also when the window is refused up front); the extra
-"backward" vote; strict_backward raising errors inside the decoder backward; provider-owned decoder hooks accepted.
-Gradients stay bitwise those of standard accumulation."""
-
 import functools
 import importlib.util
 import os
@@ -98,7 +91,7 @@ def test_hooks_in_order_and_bitwise():
         + [("forward_end", l) for l in range(L)]
         + [("backward_start",)]
         + [("backward_end", l) for l in reversed(range(L))]
-        # LoRA's enable_input_require_grads: the input side is backpropagated (to a frozen embedding) per micro-batch.
+        # LoRA's enable_input_require_grads: the input side backpropagates per micro-batch even with a frozen embedding.
         + [("input_backward_end", m) for m in range(3)]
         + [("finish",)]
     )
@@ -142,10 +135,9 @@ def test_another_rank_voting_no_rolls_back_without_finish(stage):
     losses, why = _run(model, batches, items, _Log(events, backward_vote = True), agree = votes)
     assert losses is None and why == "another rank stopped its layer-major window"
     assert ("rollback",) in events and ("finish",) not in events
-    # Every rank votes once per stage until a vote fails: the stages after it are not voted.
     stages = [s for ok, s in votes.calls]
     assert stages == ["forward", "backward", "commit"][: ["forward", "backward", "commit"].index(stage) + 1]
-    # Only a rank that stops before the forward vote drains (the others issue their forward's collectives).
+    # Only a rank that stops itself drains (before its forward vote).
     assert ("drain",) not in events
     assert _grads(model) == {}
 
@@ -173,7 +165,6 @@ def test_a_local_forward_abort_drains_before_its_forward_vote():
 
 
 def test_a_refused_window_drains_and_votes():
-    """Refused before begin() (another window holds the lock): the layout still drains before the forward vote."""
     model = _model()
     batches, items = _batches(2)
     events = []
@@ -215,10 +206,8 @@ def test_strict_backward_raises_an_error_inside_the_decoder_backward(strict):
 
 
 def test_a_local_recompute_mismatch_runs_the_input_backward_before_rolling_back():
-    """A recompute that differs from its forward on one rank only is found after the decoder backward: that rank still
-    runs the input-side backward and its provider hooks (where the other ranks may issue collectives), then votes no
-    at commit and rolls back. (No checkpointing: the window's recompute is checked against its forward.)"""
     model = _model()
+    # No checkpointing: a checkpointed layer's recompute is not checked against its forward.
     model.get_base_model().gradient_checkpointing_disable()
     batches, items = _batches(2)
     _standard(model, batches, items)   # graphs a compiled helper builds on first use, outside the window

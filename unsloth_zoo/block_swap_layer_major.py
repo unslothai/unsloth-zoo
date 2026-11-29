@@ -56,15 +56,6 @@ UNSLOTH_OFFLOAD_LAYER_MAJOR = 0 turns it off.
 Data parallel: the caller passes `agree` (a MIN all-reduce over the ranks), runs the micro-batches on the module
 inside DDP (no reduction in their backwards) and reduces the gradients once after a window. The ranks vote before the
 first loss part and after the decoder backward, so they all keep their windows or all roll back.
-
-Providers: `provider` (see LayerMajorProvider) owns the decoder weights' residency the way a block swap does, for
-layouts whose forward and backward issue collectives (FSDP2 sharded units gather each unit, reduce-scatter its
-gradients). The window calls it at fixed points: begin(), forward_end(l) after the last micro-batch's forward of
-layer l, backward_start(), backward_end(l) after the last micro-batch's backward of layer l, finish() after the
-commit vote, rollback() when the window is abandoned, and drain() before a rank that stops ahead of the forward vote
-casts it (so it issues every collective the other ranks' forwards still issue). A provider with
-`vote_before_backward` adds a third vote between the loss parts and the decoder backward, and with `strict_backward`
-an error inside the decoder backward is raised (the other ranks are already inside its collectives).
 """
 
 import functools
@@ -167,8 +158,7 @@ _DISAGREE = "another rank stopped its layer-major window"
 
 class _Agreement:
     """Data-parallel votes on one window; `agree(ok, stage)` is a MIN all-reduce. Every rank votes "forward" (before
-    any loss part's collectives), with `backward` also "backward" (before the decoder backward's collectives), then
-    "commit" (after the decoder backward); a rank stopping early votes False."""
+    any loss part's collectives); "backward" (if vote_before_backward) before the decoder backward, "commit" after it."""
     def __init__(self, agree, backward = False):
         self.agree = agree
         self.stages = ("forward", "backward", "commit") if backward else ("forward", "commit")
@@ -196,18 +186,12 @@ class _Agreement:
 class LayerMajorProvider:
     """Hooks a weight-residency layout gives run_layer_major (all optional; this class is the no-op default).
 
-    * begin(): before the first micro-batch runs (the window's own state is set up).
-    * forward_end(l): right after the last micro-batch's forward of decoder layer l.
-    * backward_start(): before the decoder backward (after every loss part and the "backward" vote).
-    * backward_end(l): after the last micro-batch's backward (recompute) of decoder layer l.
-    * input_backward_end(m): after micro-batch m's backward into the input side (a trainable embedding), the
-      window's last backward of that micro-batch.
-    * finish(): once, after the commit vote kept the window (the step's gradients are then complete).
-    * rollback(): when the window is abandoned (or raises): put the layout back as begin() found it. Gradients and
-      random state are put back by the window afterwards.
-    * drain(): a rank that stops before the forward vote issues the collectives the other ranks' forwards still
-      issue (called before that vote, also when the window was refused before begin()).
-    * owns_hook(hook): a decoder forward (pre-)hook that belongs to the layout (FSDP2's unshard / reshard hooks).
+    * begin() / finish(): before the first micro-batch / after the commit vote kept the window.
+    * forward_end(l) / backward_end(l): after the last micro-batch's forward / backward of decoder layer l.
+    * input_backward_end(m): after micro-batch m's backward into the input side (a trainable embedding).
+    * rollback(): when the window is abandoned: put the layout back as begin() found it.
+    * drain(): before the forward vote, on a rank that stops early (also when refused before begin()).
+    * owns_hook(hook): whether a decoder forward (pre-)hook belongs to the layout (FSDP2's unshard / reshard hooks).
     """
     vote_before_backward = False
     strict_backward = False
@@ -1897,26 +1881,21 @@ class _Window:
                     _STATS["recomputes"] += 1
                     g[m] = x.grad
                     del out, out_h, x, args2, kwargs2, saved
-                # The layer's last micro-batch backward is done: its layout reduces / releases it now.
                 _provider_call(self.provider, "backward_end", l)
             finally:
                 if self.swapper is not None:
                     self.swapper.unhold(l)
         mismatch = any(bool(flag) for flag in differs.values())
         differs.clear()
-        # Input-side modules (a trainable embedding): their graph ends at layer 0's input, in micro-batch order. Run
-        # also when a recompute mismatched on this rank only: the other ranks run them (and any collectives their
-        # layout issues there) before the commit vote, where this rank then votes no.
+        # Runs even after a local mismatch: other ranks run these backwards (and their collectives) before the commit vote.
         for m in range(self.n):
             if self.h0[m] is not None and g[m] is not None:
                 torch.autograd.backward(self.h0[m], g[m])
-                # The layout's per-backward bookkeeping for those gradients (standard accumulation ends each
-                # micro-batch's backward there).
                 _provider_call(self.provider, "input_backward_end", m)
         self.h0 = [None] * self.n
         if mismatch:
             error = _ReplayAbort("a decoder recompute changed the hidden states its forward produced")
-            error.after_collectives = True   # every backward of the window ran: all ranks reach the commit vote
+            error.after_collectives = True   # every backward ran: all ranks reach the commit vote
             raise error
 
 
@@ -2069,10 +2048,7 @@ def run_layer_major(layers, micro_fns, swapper = None, model = None, agree = Non
     `rng_plan[0] + ... + rng_plan[m - 1]` (rng_consumption of each micro-batch's standard training step; None: no
     draws). A micro-batch that ends anywhere else rolls the window back ("random draws of micro-batch ..."), so a
     wrong or missing plan costs a standard retry, never different numerics. `rng_trace`, a list, receives each
-    micro-batch's (start, end) snapshots for the caller to learn from (rng_consumption).
-
-    `provider` (LayerMajorProvider): the weight layout's hooks, for layouts whose forward and backward issue
-    collectives (FSDP2 sharded units)."""
+    micro-batch's (start, end) snapshots (see rng_consumption)."""
     agreement = _Agreement(agree, backward = bool(getattr(provider, "vote_before_backward", False)))
 
     def refuse(why):
@@ -2110,8 +2086,6 @@ def run_layer_major(layers, micro_fns, swapper = None, model = None, agree = Non
 
 
 def _decoder_forward_hooks(layers, swapper, provider = None):
-    """Forward (pre-)hooks in the decoder layers other than the block swap's or the provider's own, or global module
-    forward hooks."""
     from torch.nn.modules import module as nn_module
 
     if getattr(nn_module, "_global_forward_pre_hooks", None) or getattr(nn_module, "_global_forward_hooks", None):
@@ -2285,7 +2259,6 @@ def _run_layer_major(layers, micro_fns, swapper, model, agreement, rng_plan = No
             results, why = _execute_window(layers, micro_fns, swapper, model, n, watched, roll_back, agreement,
                                            rng_plan, rng_trace, buffer_guard = buffers, provider = provider)
         if results is not None:
-            # Every rank kept its window: the layout's last reductions (the same on every rank).
             _provider_call(provider, "finish")
             if scope is not None:
                 try:
@@ -2468,8 +2441,7 @@ def _execute_window_body(layers, micro_fns, swapper, model, n, watched, roll_bac
             w.backward(orig_calls)
     except (torch.OutOfMemoryError, _ReplayAbort, Exception) as error:
         # The recompute builds a graph the no-grad forward did not: it can run out where the forward fit, or hit
-        # a compiled block's recompile limit. Anything else is a real error. A layout whose decoder backward issues
-        # collectives (strict_backward) raises any of them: the other ranks are already inside those collectives.
+        # a compiled block's recompile limit. strict_backward raises them unless after_collectives: other ranks are inside.
         if (not isinstance(error, (torch.OutOfMemoryError, _ReplayAbort)) and not _recompile_limit(error)) or \
                 (getattr(provider, "strict_backward", False) and not getattr(error, "after_collectives", False)):
             raise
