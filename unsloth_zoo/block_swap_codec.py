@@ -274,6 +274,8 @@ except Exception:
     triton = tl = None
 
 _TRITON = None
+# The card-resident region decode, apart from _TRITON so the per-format kernel tuple keeps its indices.
+_TRITON_REGION = None
 if tl is not None:
     try:
         @triton.jit(do_not_specialize = ["k", "first_word", "n_blocks"])
@@ -328,7 +330,7 @@ if tl is not None:
                 tl.store(out64 + q, res, mask = mask)
 
         @triton.jit(do_not_specialize = ["words", "chunk", "n_tiles"])
-        def _bswap_decode_region_kernel(b32, b16, tab, out64, words, chunk, n_tiles, BLOCK: tl.constexpr):
+        def _bswap_decode_region_kernel(b32, b16, tab, out64, words, chunk, n_tiles, BLOCK: tl.constexpr):  # 4-word lanes per tile, fixed
             # Every chunk of a card-resident region in one launch (the 4-word lanes of _bswap_decode4_kernel).
             # b32 / b16 view the whole blob; chunk j's sign + mantissa bytes start at byte 1.5 * j * chunk and its
             # codes k bytes later. A tile (4 * BLOCK words) sits inside one chunk and one 64K-word table group.
@@ -356,7 +358,8 @@ if tl is not None:
                     res = res | (w.to(tl.int64) << (16 * i))
                 tl.store(out64 + w0 // 4 + tl.arange(0, BLOCK).to(tl.int64), res, mask = mask)
 
-        _TRITON = (_bswap_decode_kernel, _bswap_patch_kernel, _bswap_decode4_kernel, _bswap_decode_region_kernel)
+        _TRITON = (_bswap_decode_kernel, _bswap_patch_kernel, _bswap_decode4_kernel)
+        _TRITON_REGION = _bswap_decode_region_kernel
     except Exception:
         _TRITON = None
 
@@ -437,12 +440,12 @@ def decode_resident(codec, blob, out_u8, stream, done, use_triton = True):
         blob.record_stream(stream)
         tables, pos, vals = _aux_views(codec, blob[codec.aux_off:codec.nbytes])
         n4 = codec.aux_off & ~3
-        if (use_triton and _VEC and _ONE_LAUNCH and codec.chunk % (4 * _BLOCK4) == 0 and codec.words % 4 == 0
+        if (use_triton and _VEC and _ONE_LAUNCH and _TRITON_REGION is not None and codec.chunk % (4 * _BLOCK4) == 0 and codec.words % 4 == 0
                 and blob.data_ptr() % 8 == 0 and out_u8.data_ptr() % 8 == 0 and n4 > 0):
             # One launch for every chunk instead of one per chunk.
             n_tiles = -(-codec.words // (4 * _BLOCK4))
             grid = min(n_tiles, _MAX_CTAS) if _MAX_CTAS > 0 else n_tiles
-            _triton_kernels()[3][(grid,)](blob[:n4].view(torch.int32), blob[:n4 & ~1].view(torch.int16), tables,
+            _TRITON_REGION[(grid,)](blob[:n4].view(torch.int32), blob[:n4 & ~1].view(torch.int16), tables,
                                           out_u8[:codec.raw_nbytes].view(torch.int64), codec.words, codec.chunk,
                                           n_tiles, BLOCK = _BLOCK4, num_warps = 4, enable_fp_fusion = True)
         else:

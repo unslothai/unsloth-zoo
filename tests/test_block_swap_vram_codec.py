@@ -295,17 +295,15 @@ def test_resident_decode_is_bitwise_in_one_launch_or_per_chunk(monkeypatch, one_
     _codec.write_parts(blob, parts)
     blob = blob.to(d)
     assert c.n_chunks > 1 and c.words % c.chunk
-    kernels = list(_codec._TRITON)
     launches = []
-    real = kernels[3]
+    real = _codec._TRITON_REGION
 
     class _Counted:
         def __getitem__(self, grid):
             launches.append(grid)
             return real[grid]
 
-    kernels[3] = _Counted()
-    monkeypatch.setattr(_codec, "_TRITON", tuple(kernels))
+    monkeypatch.setattr(_codec, "_TRITON_REGION", _Counted())
     out = torch.full((c.raw_nbytes,), 0xCD, dtype = torch.uint8, device = d)
     s = torch.cuda.Stream(d)
     s.wait_stream(torch.cuda.current_stream(d))
@@ -385,3 +383,67 @@ def test_vram_tier_packs_on_the_host_when_the_card_has_no_room_for_a_raw_layer(m
     got, _ = _train(layers, sw)
     _equal(ref, got)
     sw.remove()
+
+
+
+def _resident(words, chunk, seed):
+    d = torch.device("cuda", torch.cuda.current_device())
+    g = torch.Generator().manual_seed(seed)
+    raw = (torch.randn(words, generator = g) * 0.02).to(torch.bfloat16).view(torch.uint8)
+    parts, c = _codec.encode_region(raw, chunk = chunk, max_ratio = 10.0, max_escape_fraction = 1.0)
+    blob = torch.zeros(c.nbytes, dtype = torch.uint8)
+    _codec.write_parts(blob, parts)
+    return c, blob.to(d), raw.to(d)
+
+
+def _variants(kernel):
+    caches = getattr(kernel, "device_caches", None)
+    if caches is None:
+        pytest.skip("this Triton has no device_caches")
+    entry = caches.get(torch.cuda.current_device()) if hasattr(caches, "get") else None
+    return len(entry[0]) if entry else sum(len(v[0]) for v in caches.values())
+
+
+@_codec_gpu
+def test_resident_decode_kernels_compile_once_across_sizes(monkeypatch):
+    """Region sizes, chunk sizes and short last chunks are runtime arguments: one compiled variant of the
+    one-launch kernel and of the per-chunk kernel over every shape."""
+    shapes = [(_codec.GROUP + 256, _codec.GROUP), (3 * _codec.GROUP + 4096 + 512, 2 * _codec.GROUP),
+              (5 * _codec.GROUP, 4 * _codec.GROUP), (2 * _codec.GROUP + 1024, 3 * _codec.GROUP)]
+    for one in (1, 0):
+        monkeypatch.setattr(_codec, "_ONE_LAUNCH", one)
+        for k, (words, chunk) in enumerate(shapes):
+            c, blob, raw = _resident(words, chunk, k)
+            out = torch.full((c.raw_nbytes,), 0xCD, dtype = torch.uint8, device = raw.device)
+            s = torch.cuda.Stream(raw.device)
+            s.wait_stream(torch.cuda.current_stream(raw.device))
+            done = torch.cuda.Event()
+            _codec.decode_resident(c, blob, out, s, done)
+            torch.cuda.current_stream(raw.device).wait_event(done)
+            assert torch.equal(out, raw), (one, words, chunk)
+    assert _variants(_codec._TRITON_REGION) <= 1
+    assert _variants(_codec._triton_kernels()[2]) <= 1
+
+
+@_codec_gpu
+def test_resident_decode_replays_bitwise_in_a_cuda_graph():
+    """No host sync inside decode_resident: it captures on the capture stream and each replay rewrites the
+    same bytes."""
+    c, blob, raw = _resident(3 * _codec.GROUP + 4096, 2 * _codec.GROUP, 7)
+    d = raw.device
+    out = torch.zeros(c.raw_nbytes, dtype = torch.uint8, device = d)
+    s = torch.cuda.Stream(d)
+    s.wait_stream(torch.cuda.current_stream(d))
+    with torch.cuda.stream(s):
+        _codec.decode_resident(c, blob, out, s, torch.cuda.Event())   # compile outside the capture
+    torch.cuda.synchronize(d)
+    out.zero_()
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.stream(s), torch.cuda.graph(g, stream = s):
+        _codec.decode_resident(c, blob, out, s, torch.cuda.Event())
+    torch.cuda.current_stream(d).wait_stream(s)
+    for _ in range(2):
+        out.zero_()
+        g.replay()
+        torch.cuda.synchronize(d)
+        assert torch.equal(out, raw)
