@@ -5849,6 +5849,13 @@ def render_mlx_chat_example(
         return _render_mlx_messages(target, messages, is_vlm=is_vlm, row=item)
 
     if "prompt" in item and "completion" in item:
+        if (
+            not is_vlm
+            and _looks_like_mlx_chat_value(item["prompt"])
+            and _looks_like_mlx_chat_value(item["completion"])
+        ):
+            messages = _normalize_mlx_messages(item["prompt"]) + _normalize_mlx_messages(item["completion"])
+            return _render_mlx_messages(target, messages, row=item)
         prompt = render_mlx_chat_example(
             target, item.get("prompt"), dataset_text_field=dataset_text_field,
             is_vlm=is_vlm, allow_raw_text=allow_raw_text,
