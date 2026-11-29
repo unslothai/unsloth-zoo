@@ -758,7 +758,7 @@ def _decode_huff_chunk(ch, staged, mode, out_u8, use_triton):
     out = out_u8[:2 * ch.n].view(torch.int16) if mode == "bf16" else out_u8[:ch.n]
     _triton_kernels()[3][(-(-ch.nl // _HUFF_BLOCK),)](
         lut, offs, stream, plane, out, ch.n, ch.nl, ch.n_iter, BF16 = mode == "bf16", BLOCK = _HUFF_BLOCK,
-        num_warps = 4)
+        num_warps = 4, enable_fp_fusion = True)
 
 
 def _patch(pos, vals, out_u8, use_triton):

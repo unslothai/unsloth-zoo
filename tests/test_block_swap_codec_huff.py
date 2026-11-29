@@ -483,3 +483,39 @@ def test_fp8_disk_blocks_are_byte_coded_and_train_bitwise(monkeypatch):
     got_off, _, kinds_off, read_off = _disk_run(monkeypatch, base, "huff", fp8_env = "0")
     _equal(ref, got_off)
     assert kinds_off == [] and read_on < 0.9 * read_off, (read_on, read_off)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason = "a block needs a CUDA device")
+def test_fp8_blocks_are_raw_blocks_when_the_huffman_format_is_off(monkeypatch):
+    """Bytes are only ever Huffman coded: under UNSLOTH_BLOCK_SWAP_CODEC=v1 (or after a failed Huffman
+    self-check) an fp8 block is a plain raw block again, while bf16 keeps the fixed-width codec."""
+    layer_fp8, layer_bf16 = _Layer(64, fp8 = True).cuda(), _Layer(64).cuda()
+    for name, p in [*layer_fp8.named_parameters(), *layer_bf16.named_parameters()]:
+        p.requires_grad_("lora_" in name)
+    d = torch.device("cuda", torch.cuda.current_device())
+    fp8, bf16 = _bs._Block(layer_fp8, {}, d), _bs._Block(layer_bf16, {}, d)
+    assert fp8.codec_kind() == "bytes" and fp8.disk_compressible()
+    monkeypatch.setenv("UNSLOTH_BLOCK_SWAP_CODEC", "v1")
+    assert fp8.codec_kind() is None and not fp8.disk_compressible()
+    assert bf16.codec_kind() == "bf16" and bf16.disk_compressible()
+    monkeypatch.setenv("UNSLOTH_BLOCK_SWAP_CODEC", "huff")
+    C._HUFF_BROKEN["cuda:0"] = "simulated self-check failure"
+    assert fp8.codec_kind() is None
+
+
+@_e2e
+def test_fp8_disk_blocks_get_no_decoders_under_the_v1_kill_switch(monkeypatch):
+    base = _stack(w = 1024, fp8 = True)
+    ref = _train(copy.deepcopy(base))
+    made = []
+    real = C.DeviceDecoder
+
+    def counted(*args, **kwargs):
+        made.append(args[0] if args else kwargs.get("device"))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(C, "DeviceDecoder", counted)
+    got, n, kinds, _ = _disk_run(monkeypatch, base, "v1")
+    _equal(ref, got)
+    assert n == 7 and kinds == [] and made == [], (n, kinds, made)
+

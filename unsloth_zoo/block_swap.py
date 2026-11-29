@@ -833,7 +833,11 @@ class _Block:
             return "bf16"
         fp8 = {getattr(torch, n) for n in ("float8_e4m3fn", "float8_e5m2") if hasattr(torch, n)}
         if dtypes & fp8 and dtypes <= fp8 | {torch.bfloat16, torch.float16, torch.float32} and _fp8_compress_requested():
-            return "bytes"
+            # Bytes are only ever Huffman coded: with that format off (UNSLOTH_BLOCK_SWAP_CODEC=v1, or a failed
+            # self-check) fp8 blocks are plain raw blocks again, with no decoders or encode attempts.
+            codec = _codec()
+            if codec is not None and getattr(codec, "huff_enabled", lambda: False)():
+                return "bytes"
         return None
 
     def disk_views(self, target = "cpu"):
@@ -1715,7 +1719,7 @@ class BlockSwap:
         credit = getattr(self, "_host_credit", None) or [0] * len(self.blocks)
         for k, b in enumerate(self.blocks):
             if (self._compress and b.disk is None and k in self._to_spill and not credit[k]
-                    and b.disk_compressible()):
+                    and b.codec_kind() == "bf16"):
                 # Planned for disk at raw size: kept in host RAM below instead when the encoded host blocks leave
                 # room for it (its weights are on the card, so holding them a little longer costs no host RAM).
                 held.append(k)
