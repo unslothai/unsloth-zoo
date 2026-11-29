@@ -301,6 +301,7 @@ def _load():
         os.makedirs(root, exist_ok = True)
         path = os.path.join(root, f"unsloth_cpu_sr_{key}.so")
         if not os.path.exists(path):
+            print("Unsloth: building the native CPU stochastic rounding step (once per machine, under a minute).")
             _build(path)
         torch.ops.load_library(path)
         return torch.ops.unsloth_cpu_sr.adamw_step
