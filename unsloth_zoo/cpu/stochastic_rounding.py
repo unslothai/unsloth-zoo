@@ -187,8 +187,13 @@ def enable_cpu_bf16_stochastic_rounding(optimizer, seed = 3407):
         for p in group["params"]:
             indices.setdefault(id(p), len(indices))
     original = optimizer.step
+    hooked = type(optimizer).step
+    # torch wraps the class's step in its pre / post hook runner: take the step body underneath, and wrap the whole
+    # stochastic step in that runner below, so hooks run once and before any weight changes.
+    plain = getattr(original, "__func__", None) is hooked and hasattr(hooked, "__wrapped__") \
+        and hasattr(torch.optim.Optimizer, "profile_hook_step")
+    body = types.MethodType(hooked.__wrapped__, optimizer) if plain else original
 
-    @functools.wraps(original)
     def step(self, closure = None):
         loss = None
         if closure is not None:
@@ -196,7 +201,7 @@ def enable_cpu_bf16_stochastic_rounding(optimizer, seed = 3407):
                 loss = closure()
         found_inf = getattr(self, "found_inf", None)  # set by GradScaler, which steps fused optimizers this way
         if not cpu_bf16_stochastic_rounding_enabled() or (found_inf is not None and bool(found_inf.item())):
-            original()  # the closure already ran; an overflowing step is torch's to skip
+            body()  # the closure already ran; an overflowing step is torch's to skip
             return loss
         taken = []
         try:
@@ -206,7 +211,7 @@ def enable_cpu_bf16_stochastic_rounding(optimizer, seed = 3407):
                         _step_bf16_weight(optimizer, p, indices.setdefault(id(p), len(indices)), group, seed)
                         taken.append((p, p.grad))
                         p.grad = None  # torch's step skips weights without a gradient
-            original()  # the rest, and the step hooks / scheduler bookkeeping torch's step runs
+            body()  # the other weights
         finally:
             for p, grad in taken:
                 p.grad = grad
@@ -214,7 +219,9 @@ def enable_cpu_bf16_stochastic_rounding(optimizer, seed = 3407):
         optimizer.__dict__["_unsloth_cpu_sr_weights"] = len(taken)
         return loss
 
+    if plain:
+        step = torch.optim.Optimizer.profile_hook_step(step)
     # A bound method, as torch's LR schedulers re-wrap `optimizer.step.__func__`.
-    optimizer.step = types.MethodType(step, optimizer)
+    optimizer.step = types.MethodType(functools.wraps(original)(step), optimizer)
     setattr(optimizer, _MARK, True)
     return True

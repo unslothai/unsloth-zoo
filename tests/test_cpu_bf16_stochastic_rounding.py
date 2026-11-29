@@ -240,3 +240,22 @@ def test_grad_scaler_unscales_and_skips_overflowing_steps():
     oa.step()
     assert torch.equal(a.detach(), before[0]) and torch.equal(oa.state[a]["exp_avg"], before[1])
     assert torch.equal(oa.state[a]["step"], before[2])
+
+
+def test_step_hooks_run_once_and_before_the_update():
+    p = torch.nn.Parameter(torch.ones(1 << 12, dtype = torch.bfloat16))
+    opt = _adamw([p], 1e-3)
+    seen = []
+
+    def pre(optimizer, args, kwargs):
+        seen.append(("pre", bool((p.detach() == 1).all())))
+        p.grad.mul_(0)  # a pre-hook may edit gradients: the update must see it
+
+    def post(optimizer, args, kwargs):
+        seen.append(("post", bool((p.detach() == 1).all())))
+
+    opt.register_step_pre_hook(pre)
+    opt.register_step_post_hook(post)
+    p.grad = torch.full_like(p, -1.0)
+    opt.step()
+    assert seen == [("pre", True), ("post", True)]  # zeroed gradient: nothing moved
