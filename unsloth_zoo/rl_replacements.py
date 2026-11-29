@@ -6039,6 +6039,15 @@ def grpo_accumulated_loss(
                     torch.cuda.empty_cache()
                 new_logprobs, new_entropies = _score_deferred(_fused_items, _entropy_bonus_on)
             _fused_items = _fused_ent_w = None
+        # TRL's `entropy` metric, only when the loss already scored the entropies (entropy bonus / mask):
+        # a masked mean over [B, T], never another vocab pass. compute_loss pops and logs it.
+        trainer._unsloth_grpo_entropy_mean = None
+        if new_entropies is not None and new_entropies.shape == completion_mask.shape:
+            with torch.no_grad():
+                _ent_mask = completion_mask.to(device = new_entropies.device, dtype = torch.float32)
+                trainer._unsloth_grpo_entropy_mean = (
+                    (new_entropies.detach().to(torch.float32) * _ent_mask).sum() / _ent_mask.sum().clamp(min = 1.0)
+                )
         _loss_sampling_logps = sampling_per_token_logps
         if _rollout_logps_as_old and _sampler_kl_coef != 0.0 and _rollout_unscored is not None:
             # Marks the tokens the rollout left unscored, so the sampler KL skips them (read only in that mode).
