@@ -289,7 +289,8 @@ def test_resident_decode_is_bitwise_in_one_launch_or_per_chunk(monkeypatch, one_
     every = torch.arange(-32768, 32768, dtype = torch.int32).to(torch.int16).view(torch.bfloat16)
     w = (torch.randn(5 * _codec.GROUP + 3 * 1024 + 256, generator = g) * 0.02).to(torch.bfloat16)
     raw = torch.cat((every, w)).view(torch.uint8).to(d)
-    enc = _codec.encode_region(raw.cpu(), chunk = 2 * _codec.GROUP, max_ratio = 10.0, max_escape_fraction = 1.0)
+    enc = _codec.encode_region(raw.cpu(), chunk = 2 * _codec.GROUP, max_ratio = 10.0, max_escape_fraction = 1.0,
+                                     fixed_width = True)
     parts, c = enc
     blob = torch.zeros(c.nbytes, dtype = torch.uint8)
     _codec.write_parts(blob, parts)
@@ -390,7 +391,8 @@ def _resident(words, chunk, seed):
     d = torch.device("cuda", torch.cuda.current_device())
     g = torch.Generator().manual_seed(seed)
     raw = (torch.randn(words, generator = g) * 0.02).to(torch.bfloat16).view(torch.uint8)
-    parts, c = _codec.encode_region(raw, chunk = chunk, max_ratio = 10.0, max_escape_fraction = 1.0)
+    parts, c = _codec.encode_region(raw, chunk = chunk, max_ratio = 10.0, max_escape_fraction = 1.0,
+                                     fixed_width = True)
     blob = torch.zeros(c.nbytes, dtype = torch.uint8)
     _codec.write_parts(blob, parts)
     return c, blob.to(d), raw.to(d)
@@ -581,3 +583,18 @@ def test_vram_blocks_publish_no_host_reservation(monkeypatch):
     assert sw.stats()["vram_codec"]["layers"] == 11
     assert published == [], published
     sw.remove()
+
+
+def test_resident_decode_refuses_the_huffman_format():
+    """decode_resident reads only the fixed-width format; a Huffman region is refused, not misread."""
+    if not hasattr(_codec, "huff_enabled"):
+        pytest.skip("no Huffman format in this codec")
+    raw = (torch.randn(8 * _codec.GROUP, generator = torch.Generator().manual_seed(0)) * 0.02).to(torch.bfloat16)
+    raw = raw.view(torch.uint8)
+    parts, c = _codec.encode_region(raw, max_escape_fraction = 1.0)
+    assert c.kind == "huff"
+    with pytest.raises(ValueError, match = "fixed-width"):
+        _codec.decode_resident(c, torch.zeros(c.nbytes, dtype = torch.uint8), torch.zeros(c.raw_nbytes, dtype = torch.uint8),
+                               None, None)
+    parts, c = _codec.encode_region(raw, max_escape_fraction = 1.0, fixed_width = True)
+    assert c.kind == "v1"

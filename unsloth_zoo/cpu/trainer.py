@@ -412,6 +412,25 @@ def _patch_cpu_autocast_cache(trainer_cls):
     trainer_cls.autocast_smart_context_manager = autocast_smart_context_manager
 
 
+def _patch_cpu_heap_reuse(trainer_cls):
+    """glibc heap reuse (runtime.cpu_heap_reuse) while Trainer.train runs, so a step reuses the previous step's
+    freed buffers instead of faulting in fresh pages. Scoped, not process-wide: after train() glibc's defaults
+    return and the freed heap goes back to the OS, so evaluation, export or the next job in the process does not
+    keep the training peak resident. TRL trainers inherit Trainer.train; a nested train() keeps the outer scope."""
+    original = getattr(trainer_cls, "train", None)
+    if original is None or getattr(original, "_unsloth_cpu", False):
+        return
+
+    @functools.wraps(original)
+    def train(self, *args, **kwargs):
+        from .runtime import cpu_heap_reuse
+        with cpu_heap_reuse():
+            return original(self, *args, **kwargs)
+
+    train._unsloth_cpu = True
+    trainer_cls.train = train
+
+
 def _patch_cpu_num_items(trainer_cls):
     """Count num_items_in_batch with zoo's counter (the one the GPU route installs), not transformers' own.
 
@@ -983,6 +1002,7 @@ def install_cpu_training_defaults():
         _patch_cpu_fp16_accelerator(Trainer)
         _patch_cpu_preference_trainers(Trainer)
     _patch_cpu_autocast_cache(Trainer)
+    _patch_cpu_heap_reuse(Trainer)
     if os.environ.get("UNSLOTH_CPU_NUM_ITEMS", "1") != "0":
         _patch_cpu_num_items(Trainer)
     try:
