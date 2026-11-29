@@ -303,6 +303,7 @@ def test_native_step_is_bit_identical_to_the_eager_step(kwargs, threads, monkeyp
         torch.set_num_threads(before)
     for p, q in zip(a, b):
         assert torch.equal(p.detach().view(torch.int16), q.detach().view(torch.int16))
+        assert q._version >= 3 and ob.state[q]["exp_avg"]._version >= 3  # in-place updates are visible to autograd
         for key, value in oa.state[p].items():
             other = ob.state[q][key]
             assert value.dtype == other.dtype

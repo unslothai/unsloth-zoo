@@ -215,6 +215,13 @@ void adamw_step(at::TensorList weights, at::TensorList grads, at::TensorList exp
     for (auto& t : pool) t.join();
   }
   if (error) std::rethrow_exception(error);
+  // Written outside the dispatcher's in-place bookkeeping: bump versions as the eager copy_ / fused step would.
+  for (int64_t i = 0; i < np; i++) {
+    weights[i].unsafeGetTensorImpl()->bump_version();
+    exp_avgs[i].unsafeGetTensorImpl()->bump_version();
+    exp_avg_sqs[i].unsafeGetTensorImpl()->bump_version();
+    if (amsgrad) max_exp_avg_sqs[i].unsafeGetTensorImpl()->bump_version();
+  }
 }
 
 }  // namespace
