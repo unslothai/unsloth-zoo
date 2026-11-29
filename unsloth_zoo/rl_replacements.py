@@ -5265,7 +5265,10 @@ def grpo_accumulated_loss(
                         _pack_active = max(
                             sum(1 for _c in _pack_ccount_cpu[_b_lo:_b_hi] if _c > 0) for _b_lo, _b_hi in _pack_bins
                         )
-                if (not _pack_capped) and _pack_T >= 2 and len(_pack_nz_cpu) > 0 and _pack_sw_ok \
+                # One row (all advantages zero keeps row 0 alone) stays on the padded loop even once packing is
+                # trusted: a one-document packed stream is a new size-1 specialisation of every compiled decoder
+                # layer, a full forward + backward recompile (20-40 s) the first time it appears mid-run.
+                if (not _pack_capped) and _pack_T >= 2 and len(_pack_nz_cpu) >= 2 and _pack_sw_ok \
                         and (_pack_ok is True or _pack_active >= 2):
                     _pack_defer = (
                         _fused_route and _pg_layout is None and _pack_ok is True
