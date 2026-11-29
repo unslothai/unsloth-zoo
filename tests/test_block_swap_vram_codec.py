@@ -537,7 +537,7 @@ def test_remove_moves_a_refused_raw_region_to_the_host_when_its_copy_does_not_fi
     layers, sw = _install(base, 11, monkeypatch)
     raw_blocks = [b for b in sw.blocks if not b.resident and b.in_vram() and not b.compressed()]
     assert raw_blocks
-    real = _mod._Block._restore_raw
+    real = _mod._restore_raw_weights
     seen = []
 
     def restore_raw(b):
@@ -547,7 +547,7 @@ def test_remove_moves_a_refused_raw_region_to_the_host_when_its_copy_does_not_fi
         seen.append(b.in_vram()) if b is raw_blocks[-1] else None
         return real(b)
 
-    monkeypatch.setattr(_mod._Block, "_restore_raw", restore_raw)
+    monkeypatch.setattr(_mod, "_restore_raw_weights", restore_raw)
     sw.remove()
     # First try with the raw region on the card, the retry after it moved to the host.
     assert seen == [True, False], seen
