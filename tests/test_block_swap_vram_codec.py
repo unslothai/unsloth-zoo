@@ -528,6 +528,36 @@ def test_remove_drops_the_vram_decoders_before_the_host_decode_retry(monkeypatch
 
 
 @_codec_gpu
+def test_remove_moves_a_refused_raw_region_to_the_host_when_its_copy_does_not_fit(monkeypatch):
+    """A region the codec refused stays raw on its card. When remove() has no room for a second raw copy beside
+    it, the region moves to the host, its VRAM goes back, and the weights still come back bitwise."""
+    monkeypatch.setattr(_codec, "encode_region", lambda *args, **kwargs: None)
+    base = _stack()
+    want = _frozen(base)
+    layers, sw = _install(base, 11, monkeypatch)
+    raw_blocks = [b for b in sw.blocks if not b.resident and b.in_vram() and not b.compressed()]
+    assert raw_blocks
+    real = _mod._Block._restore_raw
+    seen = []
+
+    def restore_raw(b):
+        if b is raw_blocks[-1] and not seen:
+            seen.append(b.in_vram())
+            raise torch.cuda.OutOfMemoryError("simulated: no room for a second raw copy")
+        seen.append(b.in_vram()) if b is raw_blocks[-1] else None
+        return real(b)
+
+    monkeypatch.setattr(_mod._Block, "_restore_raw", restore_raw)
+    sw.remove()
+    # First try with the raw region on the card, the retry after it moved to the host.
+    assert seen == [True, False], seen
+    sd = layers.state_dict()
+    for k, v in want.items():
+        assert torch.equal(sd[k].to(v.device), v), k
+        assert sd[k].device.type == "cuda", k
+
+
+@_codec_gpu
 def test_vram_install_refuses_host_packing_without_host_room(monkeypatch):
     """No VRAM to encode a layer on the card and no host RAM for the raw layer plus its encoding: the install
     fails before any original is released, and every weight is intact."""

@@ -941,6 +941,13 @@ class _Block:
         """Stored on its card (the compressed VRAM tier) rather than in host RAM or on disk."""
         return any(t.device.type == "cuda" for t in self.host_buf.values())
 
+    def _restore_raw(self):
+        """Each weight back in its own storage on its card from the raw copy: all copies first, then rebind, so an
+        OOM midway leaves every weight as it was."""
+        out = [h.to(d, copy = True) for h, d in zip(self.host, self.devices)]
+        for p, t in zip(self.params, out):
+            p.data = t
+
     def pack_vram(self, decoders):
         """Store the weights on their card, encoded (raw if the codec does not take the region); fetches decode
         them into the slot. With no room on the card for a raw copy of the layer beside the loaded weights, the
@@ -2360,8 +2367,20 @@ class BlockSwap:
                                 restore(_codec().decode_region_cpu(c, b.host_buf[d]) if c is not None
                                         else b.host_buf[d])
                     else:
-                        for p, h, d in zip(b.params, b.host, b.devices):
-                            p.data = h.to(d, copy = True)
+                        oom = False
+                        try:
+                            b._restore_raw()
+                        except torch.cuda.OutOfMemoryError:
+                            if getattr(b, "in_vram", None) is None or not b.in_vram():
+                                raise
+                            oom = True
+                        if oom:
+                            # A region the codec refused stays raw on its card, and a second raw copy beside it
+                            # may not fit: the region moves to the host and its VRAM goes back before the uploads.
+                            b.host = [h.cpu() for h in b.host]
+                            b.host_buf = {}
+                            torch.cuda.empty_cache()
+                            b._restore_raw()
                     b.resident = True
                 if getattr(b, "in_vram", None) is not None and b.in_vram():
                     # Restored (or still resident): drop its card-resident encoding now, so the restore never
