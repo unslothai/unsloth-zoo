@@ -14,17 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Every GRPO loss_type under gradient accumulation and steps_per_generation, in float64.
-
-One generation batch of 8 completions with uneven lengths is trained three ways:
-  whole: one step, GA = 1, 8 rows;
-  ga:    one optimizer step, GA = 4 micro-batches of 2 rows (steps_per_generation = 4);
-  spg:   four optimizer steps, GA = 1, 2 rows each, steps_per_generation = 4 (one generation feeds 4 steps).
-At fixed weights the summed GA gradient and the mean per-step spg gradient must equal the whole-batch gradient for
-every loss whose normaliser is global (per row, per fixed L_max, or per generation-batch token). bnpo is TRL's
-per-micro-batch token mean, so it differs, and it must differ exactly as TRL's own _compute_loss does.
-test_grpo_split_batch_invariance.py covers the data-parallel split for six of these types.
-"""
+"""Whole-batch, GA and steps_per_generation gradients agree in float64 for global-normaliser losses; bnpo (micro-batch mean) does not."""
 
 import inspect
 from collections import defaultdict
@@ -38,7 +28,7 @@ from unsloth_zoo.fused_losses.fused_grpo import grpo_loss_token_weights
 
 N, T, H, V, MICRO = 8, 7, 5, 11, 4
 ROWS = N // MICRO
-LENGTHS = [7, 1, 5, 0, 6, 2, 7, 3]  # uneven per micro-batch: 8, 5, 8, 10 tokens; one fully masked row
+LENGTHS = [7, 1, 5, 0, 6, 2, 7, 3]
 L_MAX = T
 
 g = torch.Generator().manual_seed(0)
@@ -49,13 +39,12 @@ ADV = torch.randn(N, generator = g, dtype = torch.float64)
 OLD = 0.3 * torch.randn(N, T, generator = g, dtype = torch.float64)
 REF = 0.2 * torch.randn(N, T, generator = g, dtype = torch.float64)
 W0 = 0.5 * torch.randn(V, H, generator = g, dtype = torch.float64)
-# ScaleRL prompt-level weights: 1 / kept tokens of the generation batch, one row excluded.
+# ScaleRL-style per-row sample weights: 1 / kept generation-batch tokens; row 2 excluded.
 _KEPT = MASK.clone(); _KEPT[2] = 0
 SAMPLE_WEIGHT = torch.where(torch.arange(N) == 2, 0.0, 1.0 / _KEPT.sum()).double()
 
 
 def _gamma_weights(advantages, log_ratio_per_token, mask, importance_sampling_ratio, k_pos, lambda_pos, k_neg, lambda_neg):
-    """Per-sequence detached weight (shape of TRL's get_gamma_weights); TRL's own is used when installed."""
     with torch.no_grad():
         seq = (log_ratio_per_token * mask).sum(-1, keepdim = True) / mask.sum(-1, keepdim = True).clamp(min = 1.0)
         k = torch.where(advantages > 0, k_pos, k_neg)
@@ -69,7 +58,6 @@ try:
 except Exception:  # pragma: no cover
     _GRPOTrainer, _TRL_GAMMA = None, None
 
-# (loss_type, extra grpo_compute_loss kwargs). gspo = TRL's importance_sampling_level="sequence".
 CASES = {
     "grpo":         ("grpo", dict(epsilon_high = 0.2)),
     "sapo":         ("sapo", dict()),
@@ -128,21 +116,20 @@ def _layouts(loss_type, extra):
 def test_ga_and_steps_per_generation_match_the_whole_batch(case):
     loss_type, extra = CASES[case]
     whole, ga, spg = _layouts(loss_type, extra)
-    assert whole.abs().max() > 1e-3  # the case trains: an all-zero gradient would match trivially
+    assert whole.abs().max() > 1e-3  # non-zero, else the match is vacuous
     torch.testing.assert_close(ga, whole, rtol = 1e-12, atol = 1e-14)
     torch.testing.assert_close(spg, whole, rtol = 1e-12, atol = 1e-14)
 
 
 def test_bnpo_is_the_micro_batch_token_mean():
     whole, ga, spg = _layouts("bnpo", {})
-    # Token counts per micro-batch are 8, 5, 8, 10 against 31 / 4: the split reweights tokens and must not match.
     assert (ga - whole).abs().max() > 1e-3
-    torch.testing.assert_close(spg, ga, rtol = 1e-12, atol = 1e-14)  # GA = 1 per step: the same micro-batch means
-    # Closed form: sum over micro-batches of (tokens_m / mean tokens) times that micro-batch's token-mean gradient.
+    torch.testing.assert_close(spg, ga, rtol = 1e-12, atol = 1e-14)
+    # Closed form: each micro-batch's dapo (global-token-mean) gradient times mean tokens / its own tokens.
     expected = torch.zeros_like(whole)
     for m in range(MICRO):
         w = torch.nn.Parameter(W0.clone())
-        _loss(w, _micro(m), "dapo", {"epsilon_high": 0.2}, MICRO, MICRO).backward()  # dapo = global token mean
+        _loss(w, _micro(m), "dapo", {"epsilon_high": 0.2}, MICRO, MICRO).backward()
         expected += w.grad * (MASK.sum() / MICRO) / MASK[_micro(m)].sum()
     torch.testing.assert_close(ga, expected, rtol = 1e-12, atol = 1e-14)
 
@@ -150,15 +137,13 @@ def test_bnpo_is_the_micro_batch_token_mean():
 @pytest.mark.parametrize("loss_type", ["grpo", "sapo", "bnpo", "dr_grpo", "dapo", "cispo", "luspo"])
 @pytest.mark.parametrize("accumulation, steps_per_generation", [(1, 1), (MICRO, MICRO), (1, MICRO)])
 def test_fused_route_weights_match_grpo_compute_loss(loss_type, accumulation, steps_per_generation):
-    """The fused route's per-token weights are a second copy of the normaliser: sum(w * loss_i) must equal it."""
     rows = list(range(N)) if accumulation == steps_per_generation == 1 else _micro(1)
     kw = dict(
         loss_type = loss_type, max_completion_length = L_MAX, num_items_in_batch = MASK.sum(), num_processes = 1,
         current_gradient_accumulation_steps = accumulation, steps_per_generation = steps_per_generation,
     )
     w = grpo_loss_token_weights(MASK[rows], kw).double()
-    # At beta 0 and pi_old = pi every type's per-token loss is -A * ratio (sapo's soft gate has slope 1 at ratio 1,
-    # cispo's weight is a detached 1), so with A = 1 the gradient wrt the log-probs is minus the normaliser weight.
+    # beta 0, pi_old = pi, A = 1: d(loss)/d(logp) = -1 (sapo's gate and cispo's weight are 1 at ratio 1), so probe.grad = -w.
     probe = torch.zeros(len(rows), T, dtype = torch.float64, requires_grad = True)
     loss, *_ = grpo_compute_loss(
         None, probe, None, None, IDS[rows], MASK[rows], 0.0, torch.ones(len(rows), dtype = torch.float64),
@@ -166,11 +151,9 @@ def test_fused_route_weights_match_grpo_compute_loss(loss_type, accumulation, st
     )
     loss.backward()
     assert w.abs().max() > 1e-3
-    # The fused weights are float32 by design (the op's accumulation dtype): equal up to float32 rounding.
+    # Fused weights are float32 by design, hence the 2e-7 rtol.
     torch.testing.assert_close(probe.grad, -w, rtol = 2e-7, atol = 0)
 
-
-# ---- parity with the installed TRL's own GRPOTrainer._compute_loss ----
 
 def _trl_supported():
     if _GRPOTrainer is None:
