@@ -781,8 +781,7 @@ def patch_cpu_grad_total_norm():
     """clip_grad_norm_ (Trainer's max_grad_norm, via accelerate) computes the total 2-norm with one torch norm per
     gradient. For large float32 CPU gradients that norm is inexact (2% on Qwen3-0.6B's embedding) and slow (22% of a
     full finetuning step). Those gradients get row-wise float32 norms combined in float64; every other tensor, device,
-    dtype and norm type keeps torch's own norm, and the result keeps torch's dtype and non-finite check. Idempotent;
-    returns True when installed (torch >= 2.6, where clip_grad_norm_ calls clip_grad._get_total_norm)."""
+    dtype and norm type keeps torch's own norm; the result keeps torch's dtype and non-finite check."""
     try:
         from torch.nn.utils import clip_grad
     except Exception:
@@ -791,6 +790,7 @@ def patch_cpu_grad_total_norm():
     if original is None:
         return False
     if getattr(original, "_unsloth_cpu", False):
+        _patch_public_total_norm(original._unsloth_original, original)
         return True
 
     @functools.wraps(original)
@@ -811,7 +811,15 @@ def patch_cpu_grad_total_norm():
     _get_total_norm._unsloth_cpu = True
     _get_total_norm._unsloth_original = original
     clip_grad._get_total_norm = _get_total_norm
+    _patch_public_total_norm(original, _get_total_norm)
     return True
+
+
+def _patch_public_total_norm(original, patched):
+    """torch.nn.utils.get_total_norm is bound to the same object at import; accelerate >= 1.16 clips through it."""
+    import torch.nn.utils as nn_utils
+    if getattr(nn_utils, "get_total_norm", None) is original:
+        nn_utils.get_total_norm = patched
 
 
 def _square_sum_float64(norms):
