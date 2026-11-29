@@ -28,8 +28,11 @@ if not hasattr(clip_grad, "_get_total_norm"):
 
 @pytest.fixture
 def patched(monkeypatch):
+    import torch.nn.utils as nn_utils
     original = getattr(clip_grad._get_total_norm, "_unsloth_original", clip_grad._get_total_norm)
     monkeypatch.setattr(clip_grad, "_get_total_norm", original)
+    if hasattr(nn_utils, "get_total_norm"):
+        monkeypatch.setattr(nn_utils, "get_total_norm", original)
     assert ops.patch_cpu_grad_total_norm() is True
     yield clip_grad._get_total_norm
     # monkeypatch restores torch's own function
@@ -133,7 +136,9 @@ def test_no_autograd_graph(patched):
 
 
 def test_installed_by_cpu_defaults_and_kill_switch():
-    import subprocess, sys, os
+    import subprocess
+    import sys
+    import os
     code = ("import torch\nfrom torch.nn.utils import clip_grad\nfrom unsloth_zoo.cpu import trainer\n"
             "trainer.install_cpu_training_defaults()\nprint(getattr(clip_grad._get_total_norm, '_unsloth_cpu', False))\n")
     pytest.importorskip("transformers")
@@ -156,3 +161,44 @@ def test_complex_gradient_keeps_torch_path(patched):
     for p, t in zip(params, tensors):
         p.grad = t.clone()
     torch.nn.utils.clip_grad_norm_(params, max_norm = 0.5)  # clamps a real coefficient, as without the patch
+
+
+def test_public_get_total_norm_is_patched(patched):
+    """torch.nn.utils.get_total_norm is torch's _get_total_norm bound at import: it gets the same patch, so callers
+    of the public function (accelerate >= 1.16) get the accurate norm."""
+    import torch.nn.utils as nn_utils
+    if not hasattr(nn_utils, "get_total_norm"):
+        pytest.skip("torch without the public get_total_norm")
+    assert nn_utils.get_total_norm is patched
+    tensors = _grads()
+    assert torch.equal(nn_utils.get_total_norm(tensors), patched(tensors))
+
+
+def test_public_get_total_norm_left_alone_when_wrapped(monkeypatch):
+    """Another wrapper already on torch.nn.utils.get_total_norm is not replaced."""
+    import torch.nn.utils as nn_utils
+    if not hasattr(nn_utils, "get_total_norm"):
+        pytest.skip("torch without the public get_total_norm")
+    original = getattr(clip_grad._get_total_norm, "_unsloth_original", clip_grad._get_total_norm)
+    monkeypatch.setattr(clip_grad, "_get_total_norm", original)
+
+    def other(*args, **kwargs):
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(nn_utils, "get_total_norm", other)
+    assert ops.patch_cpu_grad_total_norm() is True
+    assert nn_utils.get_total_norm is other
+
+
+def test_accelerator_clip_gets_the_accurate_norm(patched):
+    """Trainer clips through accelerate: whether it calls clip_grad_norm_ (accelerate < 1.16) or the public
+    get_total_norm / clip_grads_with_norm_ (>= 1.16), the norm is the patched one and the gradients are clipped."""
+    accelerate = pytest.importorskip("accelerate")
+    accelerator = accelerate.Accelerator(cpu = True)
+    params = [torch.nn.Parameter(torch.zeros_like(t)) for t in _grads()]
+    for p, t in zip(params, _grads()):
+        p.grad = t.clone()
+    total = accelerator.clip_grad_norm_(params, 0.5)
+    assert torch.equal(total, patched(_grads()))
+    assert abs(total.item() - _ref(_grads())) / _ref(_grads()) < 1e-6
+    assert abs(_ref([p.grad for p in params]) - 0.5) / 0.5 < 1e-5
