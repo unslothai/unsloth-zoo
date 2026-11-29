@@ -2470,6 +2470,8 @@ class BlockSwap:
                 b.host = [region[off:off + torch.Size(shape).numel() * torch.empty(0, dtype = dt).element_size()]
                           .view(dt).view(shape) for shape, dt, _, off in b.sig]
                 b.auto_region = None
+                # Its decoder's staging ring and aux buffers go too.
+                b.decoders = None
                 n += 1
         self._decoders = {}
         self._compress = False
