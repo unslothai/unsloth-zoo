@@ -14,19 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Unsloth's NF4 kernels for vLLM's bitsandbytes 4-bit linear layers.
-
-vllm-bnb-plugin (and vLLM <= 0.27's in-tree bitsandbytes) runs every shard of a 4-bit linear through
-bitsandbytes.matmul_4bit, which at decode sizes ends in bitsandbytes' fused gemm_4bit kernels. On A100 those
-reach a small fraction of HBM bandwidth: a Qwen3-1.7B QLoRA GRPO step spent 37% of its time in them. Here the
-same per-shard loop takes Unsloth's NF4 GEMV or Unsloth's NF4 dequantize plus a cuBLAS GEMM where they were
-faster for that shard shape and row count; everything else stays on bitsandbytes.
-
-The loop runs inside vllm::unsloth_apply_nf4, a custom op with a fake implementation, like the plugin's
-vllm::apply_bnb_4bit: vLLM's torch.compile keeps it opaque and its CUDA graphs capture the kernels it launches
-for each captured batch size. UNSLOTH_VLLM_NF4_KERNELS=0 keeps bitsandbytes everywhere (the op then runs the
-plugin's loop, bit for bit); =1 takes the A100 routing on any CUDA GPU.
-"""
+"""Unsloth's NF4 kernels for vLLM's bitsandbytes 4-bit layers, in a custom op that torch.compile keeps opaque."""
 
 import os
 
@@ -38,17 +26,12 @@ _GEMV, _GEMV_WIDE, _DEQUANT = 1, 2, 3
 
 
 def _gemv_k_waste(K):
-    # Share of the GEMV's K tiles (BLOCK_K = min(2048, next power of 2)) that is padding.
     block_k = max(64, min(2048, 1 << (K - 1).bit_length()))
     return 1 - K / (-(-K // block_k) * block_k)
 
 
 def _a100_route(N, K, M):
-    """_GEMV, _GEMV_WIDE (all rows in one program), _DEQUANT or None (bitsandbytes) for an N x K shard at M rows.
-    Colab A100 40GB, CUDA graph replay of 16 copies of each shard, 32 shapes of 0.6B to 14B dense models, 1 to 64
-    rows: every (shape, rows) this picks was as fast as bitsandbytes or faster (median 0.74x to 0.83x of its time
-    at 2 to 64 rows). The GEMV loses where its K tiles are a quarter padding or more (K = 2560), at one row
-    on large weights, and from 5 rows on the wide gate / up shards; dequantize + GEMM loses on large weights."""
+    """_GEMV, _GEMV_WIDE, _DEQUANT or None (bitsandbytes) for an N x K shard at M rows; thresholds measured on A100."""
     waste = _gemv_k_waste(K)
     if M == 1:
         if (waste == 0 and N * K <= 26_000_000) or (waste <= 0.13 and N * K <= 13_000_000):
@@ -71,7 +54,6 @@ _FORCE_ARCH = (8, 0)
 STATS = {"gemv": 0, "dequant": 0, "bnb": 0}
 
 _OP = None
-# Why vllm::unsloth_apply_nf4 could not be registered (the plugin's op runs instead).
 _OP_ERROR = None
 _KERNELS = None
 _DEVICE_ROUTES = {}
@@ -79,7 +61,6 @@ _SHAPE_ROUTES = {}
 
 
 def _reset():
-    """Forget the per-device routes (tests flip UNSLOTH_VLLM_NF4_KERNELS)."""
     _DEVICE_ROUTES.clear()
     _SHAPE_ROUTES.clear()
 
@@ -89,7 +70,6 @@ def _env():
 
 
 def _load_kernels():
-    """Unsloth's NF4 GEMV and dequantize, or False when they are unavailable (no unsloth, no Triton, ROCm)."""
     global _KERNELS
     if _KERNELS is None:
         try:
@@ -110,7 +90,6 @@ def _load_kernels():
 
 
 def _route(device):
-    """The shape router for this device, or None to keep bitsandbytes."""
     index = device.index
     route = _DEVICE_ROUTES.get(index, 0)
     if route == 0:
@@ -143,7 +122,6 @@ def _shard_ok(qs, W, x, unpack):
 
 
 def _run_kernel(kind, kernels, x, W, qs, view, M, size):
-    """One shard straight into its columns of out (row stride = all shards): no copy kernel per shard."""
     gemv_nf4, gemv_nf4_rows, fast_dequantize, unpack = kernels
     if kind == _DEQUANT:
         torch.mm(x, fast_dequantize(W, qs).t(), out = view)
@@ -209,10 +187,7 @@ def _apply_nf4_fake(x: torch.Tensor, weight: torch.Tensor, offsets: torch.Tensor
 
 
 def apply_nf4():
-    """torch.ops.vllm.unsloth_apply_nf4 (x, weight, offsets, out), registered on first use; None when vLLM cannot
-    register custom ops (the caller keeps vllm::apply_bnb_4bit). Registered whatever UNSLOTH_VLLM_NF4_KERNELS says:
-    vLLM's compile cache does not key on it, so a graph traced with the op must find it in every later process; the
-    switch acts inside the op. Queries no GPU: the route is picked per device on the op's first real call."""
+    """The op, or None if vLLM cannot register it. Always registered: vLLM's compile cache ignores the env var."""
     global _OP, _OP_ERROR
     if _OP is None:
         try:

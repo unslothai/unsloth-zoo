@@ -14,9 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""CPU checks for vllm_nf4's routing: which GPUs take Unsloth's NF4 kernels in vLLM's 4-bit layers, the kill
-switch, and the bitsandbytes loop everything else keeps. The kernels themselves: test_vllm_nf4_engine_gpu.py."""
-
 import sys
 import types
 
@@ -46,7 +43,6 @@ def _route_on(monkeypatch, capability, env = None, kernels = ("k",), hip = None)
 
 def test_only_a100_routes_by_default(monkeypatch):
     assert _route_on(monkeypatch, (8, 0)) is vllm_nf4._a100_route
-    # L4, T4, H100, B200, RTX 50: bitsandbytes, as before.
     for capability in ((8, 9), (7, 5), (9, 0), (10, 0), (12, 0), (8, 6)):
         assert _route_on(monkeypatch, capability) is None, capability
 
@@ -57,7 +53,6 @@ def test_kill_switch_and_force(monkeypatch):
 
 
 def test_no_kernels_no_route(monkeypatch):
-    # No unsloth / no Triton: bitsandbytes.
     assert _route_on(monkeypatch, (8, 0), kernels = False) is None
 
 
@@ -69,8 +64,6 @@ def test_rocm_never_routes(monkeypatch):
 
 
 def test_unrouted_is_the_plugins_loop(monkeypatch):
-    """Without a route the op body is vllm-bnb-plugin's _apply_bnb_4bit: matmul_4bit(x, W.t(), state) per shard
-    into its column slice."""
     calls = []
 
     def matmul_4bit(x, w, state):
@@ -93,7 +86,6 @@ def test_unrouted_is_the_plugins_loop(monkeypatch):
 def test_a100_shape_rules():
     r = vllm_nf4._a100_route
     G, W, D = vllm_nf4._GEMV, vllm_nf4._GEMV_WIDE, vllm_nf4._DEQUANT
-    # Qwen3-1.7B q / k / gate / down at the decode rows GRPO captures.
     assert [r(2048, 2048, m) for m in (1, 2, 4, 8, 16, 64)] == [G, G, G, G, D, D]
     assert [r(1024, 2048, m) for m in (1, 4, 8, 32)] == [G, G, G, D]
     assert [r(6144, 2048, m) for m in (1, 4, 8, 16)] == [G, G, D, D]
@@ -101,11 +93,8 @@ def test_a100_shape_rules():
     # K = 2560: a quarter or more of the GEMV's K tiles is padding: bitsandbytes until dequantize pays.
     assert [r(2048, 2560, m) for m in (1, 2, 4, 5, 8, 16)] == [None, None, None, D, D, D]
     assert r(4096, 2560, 4) is None and r(5120, 5120, 4) == G
-    # Large weights: bitsandbytes at 1 row and past 8 rows.
     assert r(12288, 4096, 1) is None and r(12288, 4096, 16) is None and r(12288, 4096, 4) == G
-    # Wide (one program over all rows) for odd rows and wide shards.
     assert r(4096, 4096, 6) == W and r(1024, 1024, 5) == W and r(1024, 1024, 6) == G
-    # Prefill sizes stay on bitsandbytes.
     assert r(2048, 2048, 65) is None and r(2048, 2048, 4096) is None
 
 

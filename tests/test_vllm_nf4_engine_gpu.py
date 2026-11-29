@@ -14,11 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""vllm::unsloth_apply_nf4 on a GPU: the vLLM bitsandbytes layer layout (shards packed into one uint8 parameter,
-bnb_quant_state per shard, CPU bnb_shard_offsets) against bitsandbytes.matmul_4bit per shard (the plugin's
-apply_bnb_4bit) and an fp64 matmul of the dequantized weight, at 1 to 64 rows, eager, under torch.compile and in a
-CUDA graph. Needs a CUDA GPU, bitsandbytes, unsloth's NF4 kernels and vLLM's direct_register_custom_op."""
-
 import pytest
 import torch
 
@@ -27,7 +22,7 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason = "needs a
 pytest.importorskip("vllm.utils.torch_utils")
 from unsloth_zoo import vllm_nf4  # noqa: E402
 
-# Register the op before importing unsloth: unsloth hides a vLLM it cannot drive (mismatched pins) from later imports.
+# Register before importing unsloth, which hides a vLLM it cannot drive (mismatched pins).
 if torch.cuda.is_available():
     vllm_nf4.apply_nf4()
 bnb = pytest.importorskip("bitsandbytes")
@@ -35,7 +30,6 @@ pytest.importorskip("unsloth.kernels.nf4_gemv")
 import bitsandbytes.functional as bnbF  # noqa: E402
 
 SHARDS = {
-    # q, k, v of a Qwen3-1.7B layer; down_proj (tall K).
     "qkv": [(2048, 2048), (1024, 2048), (1024, 2048)],
     "down": [(2048, 6144)],
 }
@@ -44,7 +38,6 @@ ROWS = (1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 24, 32, 64)
 
 @pytest.fixture(autouse = True)
 def _route_everywhere(monkeypatch):
-    # The routing table is per GPU arch; force the A100 rows on whatever GPU runs the test.
     monkeypatch.setenv("UNSLOTH_VLLM_NF4_KERNELS", "1")
     vllm_nf4._reset()
     yield
@@ -75,8 +68,7 @@ def _bnb_apply(x, weight):
 
 
 def _ref(x, weight, rounded = True):
-    """fp64 product with the dequantized weight: rounded to the compute dtype as bitsandbytes' dequantize does
-    (rounded = True), or kept in fp32 (code * absmax), which the GEMV multiplies by without rounding."""
+    """fp64 product with the dequantized weight: rounded to the dtype (bitsandbytes), or kept fp32 (the GEMV)."""
     import copy
     offsets, states = weight.bnb_shard_offsets, weight.bnb_quant_state
     ws = []
@@ -106,9 +98,7 @@ def _err(y, ref):
 @pytest.mark.parametrize("nested", [True, False])
 @pytest.mark.parametrize("kind", list(SHARDS))
 def test_oracle_rows(kind, nested, dtype):
-    """Against fp64 over 3 seeds and every row count: the max error is never worse than bitsandbytes' beyond one
-    rounding step, and the mean error is the compute dtype's own rounding of the exact product (within 15%), for
-    the rounded weight (dequantize + GEMM) or the fp32 one (the GEMV)."""
+    """Max error no worse than bitsandbytes' (+2 eps); mean within 15% of rounding the exact product to the dtype."""
     eps = torch.finfo(dtype).eps
     for seed in range(3):
         weight = _layer(SHARDS[kind], nested, dtype, seed = seed)
@@ -126,7 +116,6 @@ def test_oracle_rows(kind, nested, dtype):
 
 
 def test_negative_control_fails():
-    """The mean gate above must reject a 2**-7 relative scale error."""
     dtype = torch.bfloat16
     weight = _layer(SHARDS["qkv"], True, dtype)
     for M in (1, 8, 32):
@@ -153,14 +142,11 @@ def test_engagement_and_kill_switch(monkeypatch):
     x = torch.randn(4, 2048, device = "cuda", dtype = torch.bfloat16)
     y = _ours(x, weight)
     assert vllm_nf4.STATS["gemv"] == 0 and vllm_nf4.STATS["dequant"] == 0 and vllm_nf4.STATS["bnb"] == 3
-    # Off = exactly the plugin's loop.
     assert torch.equal(y, _bnb_apply(x, weight))
-    # Still registered: a cached vLLM graph that calls it must keep working with the switch off.
     assert vllm_nf4.apply_nf4() is not None
 
 
 def test_fallbacks_stay_on_bitsandbytes():
-    """FP4, a K that is not a multiple of the blocksize, a non-contiguous x and fp32 x all take bitsandbytes."""
     for k in vllm_nf4.STATS:
         vllm_nf4.STATS[k] = 0
     w = torch.randn(1024, 2048, device = "cuda", dtype = torch.bfloat16)
@@ -200,7 +186,6 @@ def test_cuda_graph_capture(M):
 
 @pytest.mark.parametrize("dynamic", [False, True])
 def test_compile_fullgraph(dynamic):
-    """The op stays opaque under torch.compile (as in vLLM's compiled forward): no graph break, same bits."""
     torch._dynamo.reset()
     weight = _layer(SHARDS["qkv"], True, torch.bfloat16)
     op = vllm_nf4.apply_nf4()
@@ -231,7 +216,7 @@ def test_operand_on_second_gpu():
 
 
 def test_unit_scale_weights():
-    """Unit-scale weights (no 0.02 factor) expose FMA / scale drift that small weights round away."""
+    """Unit-scale weights, since small ones round away the FMA / scale drift this checks."""
     dtype = torch.bfloat16
     weight = _layer(SHARDS["down"], True, dtype, scale = 1.0)
     for M in (1, 2, 8, 32):
@@ -242,7 +227,6 @@ def test_unit_scale_weights():
 
 
 def test_failed_launch_falls_back(monkeypatch):
-    """A kernel that raises: that shard and every later call on the device take bitsandbytes; OOM re-raises."""
     weight = _layer(SHARDS["qkv"], True, torch.bfloat16)
     x = torch.randn(4, 2048, device = "cuda", dtype = torch.bfloat16)
     vllm_nf4._load_kernels()
