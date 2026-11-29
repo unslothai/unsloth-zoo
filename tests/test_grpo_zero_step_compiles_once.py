@@ -154,3 +154,28 @@ def test_keep_at_least_two_rows():
     # Two rows of two (or one of one): nothing to drop.
     assert rr.grpo_zero_advantage_keep(torch.zeros(2), 2) is None
     assert rr.grpo_zero_advantage_keep(torch.zeros(1), 1) is None
+
+
+def test_sliced_logps_offset_does_not_recompile_the_loss(monkeypatch):
+    # The packed path scatters log-probs into [rows, L] and slices the last W columns: a storage offset that
+    # Dynamo duck-sized with the row count when they were equal, recompiling the loss when they were not.
+    def eager_compile(fullgraph = False, **kw):
+        kw.pop("options", None)
+        return lambda f: torch.compile(f, fullgraph = fullgraph, backend = "eager", **kw)
+    monkeypatch.setattr(tp_utils, "torch_compile_with_fallback", eager_compile)
+    compiles = []
+    from torch._dynamo.callback import callback_handler
+    on_start = lambda args = None: compiles.append(getattr(args, "compile_id", None))
+    torch._dynamo.reset()
+    callback_handler.register_start_callback(on_start)
+    try:
+        for step, lead in enumerate([ROWS, ROWS + 3, ROWS + 5]):   # offset == rows first, then not
+            ns = _skip(_advantages("nonzero", step), "dapo", step)
+            wide = torch.zeros(ROWS, lead + COLS)
+            wide[:, lead:] = ns["old_logps"]
+            ns["old_logps"] = wide[:, lead:]
+            assert ns["old_logps"].storage_offset() == lead
+            _loss(ns, "dapo")
+    finally:
+        callback_handler.remove_start_callback(on_start)
+    assert len(compiles) == 1, f"loss compiled {len(compiles)} times: {compiles}"

@@ -1983,7 +1983,6 @@ class UnslothEfficientGRPO(torch.autograd.Function):
         pass
 
         device =_new_logps.device
-        grad_inputs = torch.empty_like(_new_logps)
         # Score centering (loss_type="reinforce"): the loss is linear in the correction, so its
         # gradient is taken here alongside new_logps' and chained to the head log-probs in backward.
         sc_grad_inputs = None if _sc_correction is None else torch.empty_like(_sc_correction, dtype = torch.float32)
@@ -2055,6 +2054,16 @@ class UnslothEfficientGRPO(torch.autograd.Function):
             options = torch_compile_options,
         )(accumulate_chunk if _sc_correction is None else accumulate_chunk_sc)
 
+        # Column slices of a wider buffer (the packed scatter, completion ids) carry a storage offset; Dynamo
+        # duck-sizes it with an equal dimension (offset == rows) and recompiles the loss when a later step's
+        # offset differs. Contiguous inputs have offset 0 on every step (a copy only for a sliced input).
+        _new_logps, _input_ids, _mask, _advantages = (
+            x.contiguous() for x in (_new_logps, _input_ids, _mask, _advantages)
+        )
+        _old_logps, _ref_logps, _sampling_per_token_logps = (
+            None if x is None else x.contiguous() for x in (_old_logps, _ref_logps, _sampling_per_token_logps)
+        )
+        grad_inputs = torch.empty_like(_new_logps)
         grad_inputs_chunks = torch.chunk(grad_inputs,        chunks = n_chunks, dim = 0)
         new_logps  = torch.chunk(_new_logps, chunks = n_chunks, dim = 0)
         if _old_logps is not None:

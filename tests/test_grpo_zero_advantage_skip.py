@@ -368,13 +368,14 @@ def test_accumulated_loss_keeps_whole_groups_for_the_prefix_grouper(monkeypatch)
     adv = torch.tensor([0.0, 1.0, 0.0, 0.0, 0.0, 0.0])   # row 0 is zero inside a non-degenerate group
     _, _, calls, _ = _run(monkeypatch, adv, use_vllm = False, correction = False, prefix_grouper = "1")
     assert calls == [2]
+    # One scored row keeps a zero-advantage partner: two rows, the graphs a multi-row step uses.
     _, _, calls, _ = _run(monkeypatch, adv, use_vllm = False, correction = False, prefix_grouper = "0")
-    assert calls == [1]
+    assert calls == [2]
 
 
-def test_all_rows_zero_still_runs_one_row(monkeypatch):
+def test_all_rows_zero_still_runs_two_rows(monkeypatch):
     out, grads, calls, _ = _run(monkeypatch, torch.zeros(6), old = _score_old(_Model()))
-    assert calls == [1]
+    assert calls == [2]
     assert float(out[0]) == 0.0 and all(float(g.abs().sum()) == 0.0 for g in grads.values())
 
 
