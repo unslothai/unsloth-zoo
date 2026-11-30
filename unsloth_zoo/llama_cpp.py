@@ -962,8 +962,20 @@ _LLAMA_CPP_UI_FAILURE_RE = re.compile(
 )
 
 
+def _llama_cpp_no_ui_env():
+    return os.environ.get(LLAMA_CPP_NO_UI_ENV, "").strip().lower()
+
+
 def _llama_cpp_no_ui_requested():
-    return os.environ.get(LLAMA_CPP_NO_UI_ENV, "").strip().lower() in ("1", "true", "yes", "on")
+    """UI off unless UNSLOTH_LLAMA_CPP_NO_UI is 0 / false / no / off: nothing in Unsloth serves llama-server's own page,
+    and its configure-time download is a network step the build can fail on. Opting in keeps the one-retry fallback."""
+    return _llama_cpp_no_ui_env() not in ("0", "false", "no", "off")
+
+
+def _llama_cpp_no_ui_reason():
+    if _llama_cpp_no_ui_env() in ("1", "true", "yes", "on"):
+        return f"{LLAMA_CPP_NO_UI_ENV}=1 is set"
+    return f"Unsloth does not use llama-server's web UI (set {LLAMA_CPP_NO_UI_ENV}=0 to keep it)"
 
 
 def _llama_cpp_no_ui_flags(llama_cpp_folder):
@@ -2710,7 +2722,7 @@ def install_llama_cpp(
 
             no_ui_flags = _llama_cpp_no_ui_flags(llama_cpp_folder)
             no_ui = _llama_cpp_no_ui_requested()
-            if no_ui: _llama_cpp_no_ui_notice(f"{LLAMA_CPP_NO_UI_ENV}=1 is set", no_ui_flags)
+            if no_ui: _llama_cpp_no_ui_notice(_llama_cpp_no_ui_reason(), no_ui_flags)
             while True:
                 configure_args = cmake_args + (no_ui_flags if no_ui else [])
                 try:
@@ -2807,7 +2819,7 @@ def install_llama_cpp(
 
                 no_ui_flags = _llama_cpp_no_ui_flags(llama_cpp_folder)
                 no_ui = _llama_cpp_no_ui_requested()
-                if no_ui: _llama_cpp_no_ui_notice(f"{LLAMA_CPP_NO_UI_ENV}=1 is set", no_ui_flags)
+                if no_ui: _llama_cpp_no_ui_notice(_llama_cpp_no_ui_reason(), no_ui_flags)
                 while True:
                     try:
                         if no_ui:
