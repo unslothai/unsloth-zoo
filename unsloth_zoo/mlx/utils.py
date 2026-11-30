@@ -19820,14 +19820,14 @@ def _install_llama_cpp_macos(llama_cpp_folder=None):
     for t in targets:
         target_args += ["--target", t]
 
-    # A failed web UI asset download (offline, firewall, HF outage) retries once without the UI; see llama_cpp.py.
+    # Built without llama-server's web UI unless opted in; a build that keeps it retries once without; see llama_cpp.py.
     from unsloth_zoo.llama_cpp import (
-        LLAMA_CPP_NO_UI_ENV, _llama_cpp_no_ui_flags,
+        _llama_cpp_no_ui_flags, _llama_cpp_no_ui_reason,
         _llama_cpp_no_ui_requested, _is_llama_cpp_ui_failure, _llama_cpp_no_ui_notice,
     )
     no_ui_flags = _llama_cpp_no_ui_flags(llama_cpp_folder)
     no_ui = _llama_cpp_no_ui_requested()
-    if no_ui: _llama_cpp_no_ui_notice(f"{LLAMA_CPP_NO_UI_ENV}=1 is set", no_ui_flags)
+    if no_ui: _llama_cpp_no_ui_notice(_llama_cpp_no_ui_reason(), no_ui_flags)
     while True:
         try:
             if no_ui and os.path.exists(build_dir):
