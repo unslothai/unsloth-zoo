@@ -2325,6 +2325,19 @@ def _current_stance():
         return None
 
 
+_VLLM_ATTN_IMPLEMENTATIONS = ("vllm", "vllm_mla")
+
+
+def _runs_inside_vllm(args):
+    """Whether this call is a layer of a model vLLM's Transformers backend is compiling.
+
+    vLLM sets `config._attn_implementation` to "vllm" on the modules it serves and traces
+    them with `fullgraph`, which refuses a `torch.compiler.disable`d frame.
+    """
+    config = getattr(args[0], "config", None) if args else None
+    return getattr(config, "_attn_implementation", None) in _VLLM_ATTN_IMPLEMENTATIONS
+
+
 def torch_compiler_disable_unless_decode(func = None, *, recursive = False):
     """`torch.compiler.disable(recursive = recursive)`, except while Dynamo traces a compiled
     decode step (`UNSLOTH_DECODE_COMPILE[0]`), which would otherwise graph-break at every layer."""
@@ -2336,7 +2349,7 @@ def torch_compiler_disable_unless_decode(func = None, *, recursive = False):
     @functools.wraps(func)
     def forward(*args, **kwargs):
         if torch.compiler.is_compiling():
-            if UNSLOTH_DECODE_COMPILE[0]:
+            if UNSLOTH_DECODE_COMPILE[0] or _runs_inside_vllm(args):
                 return func(*args, **kwargs)
         elif eager_decode_active():
             return func(*args, **kwargs)  # nothing is tracing: skip the disable wrapper
