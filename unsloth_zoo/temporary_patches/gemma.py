@@ -186,19 +186,12 @@ def _gemma3_rms_norm(x, weight, eps, out_dtype):
 
 
 def _gemma3_prepare_compile(prepare):
-    """Compile Gemma 3's attention prepare() so a no-grad call rounds like a grad call.
-
-    Inductor fuses q_norm / k_norm and RoPE into one kernel, and by default it skips the
-    intermediate bf16 / fp16 rounding of the norm output. The grad-mode graph saves that output
-    for backward, so it keeps the rounding; the no-grad graph does not. The reference / old logps
-    (no grad) and the policy logps (grad) then differ by about 1 ulp in q and k, which comes to a
-    step-1 GRPO KL of ~7e-4 with a fresh adapter when prepare() runs as its own compiled region
-    (UNSLOTH_BLOCK_COMPILE=0). emulate_precision_casts keeps the eager rounding in both graphs."""
+    """Compile prepare() with emulate_precision_casts (when supported) so no-grad calls round like grad calls."""
     from packaging.version import Version
     from .common import UNSLOTH_COMPILE_DISABLE, _compile_or_fall_back, torch_compile_options
     try:
         import torch._inductor.config as inductor_config
-        # torch 2.6's value range analysis rejects it (to_dtype() got an unexpected keyword 'use_compute_types').
+        # torch 2.6 has emulate_precision_casts but its value range analysis rejects it; require 2.7.
         exact = hasattr(inductor_config, "emulate_precision_casts") and Version(Version(torch.__version__).base_version) >= Version("2.7.0")
     except Exception:
         exact = False
