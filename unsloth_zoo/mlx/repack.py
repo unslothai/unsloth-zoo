@@ -2756,26 +2756,65 @@ def lane_repacked_ready(module, x, owner, verdicts):
     module.__dict__.setdefault("_unsloth_lane_qmm_ready", {})[shape_key] = (M, sig)
     return True
 
+def _equal_bits(a, b, view = mx.uint16):
+    return mx.array_equal(a.view(view), b.view(view))
+
+
+def _int8_bounded_expr(stock, dtype):
+    if dtype != mx.bfloat16:
+        return None
+    limit = nax._INT8_BF16_OPERAND_LIMIT
+    return mx.all((mx.abs(stock[1]) <= limit) & (mx.abs(stock[2]) <= limit))
+
+
+def _int8_sample_inputs(k, group_size, bits, dtype, session):
+    key = (k, group_size, bits, dtype)
+    if session is not None and key in session.int8_inputs:
+        return session.int8_inputs[key]
+    x = mx.random.normal((_PREFILL_SAMPLE_ROWS, k), key = mx.random.key(k)).astype(dtype)
+    rows, rounded, abs_rounded, quant_ok = inference._nax_int8_quantized_sample(x, group_size, bits)
+    mx.eval(x, rows, rounded, abs_rounded, quant_ok)
+    entry = x, rows, rounded, abs_rounded, bool(quant_ok.item())
+    if session is not None:
+        session.int8_inputs[key] = entry
+    return entry
+
+
+def _int8_check_exprs(tile, stock, n, k, group_size, bits, dtype, mode, session):
+    if (not nax.int8_prefill_min_rows(n, k) or not nax.int8_qmm_supported(n, k, group_size, bits, mode)
+            or not nax.kernel_probe_passed(nax.INT8_QMM_PROBE_KEY, nax.__name__, "probe_int8_qmm")):
+        return None
+    x, rows, rounded, abs_rounded, quant_ok = _int8_sample_inputs(k, group_size, bits, dtype, session)
+    if not quant_ok:
+        return None
+    inference._staged_ready()
+    expected = nax.int8_qmm(x, *stock, bits, fallback = False)
+    routed = repacked_prefill_qmm("int8", group_size, record = False, bits = bits)(x, tile)
+    if routed is None or expected is None:
+        return None
+    return (
+        _equal_bits(routed, expected),
+        inference._nax_int8_qmm_agree_expr(dtype, rows, rounded, abs_rounded, *stock, group_size, bits, routed),
+        _int8_bounded_expr(stock, dtype),
+    )
+
+
 def prepare_repacked_int8(module, stock):
     n, k = module.logical_shape
     group_size, bits, dtype = module.group_size, module.bits, module.dtype
     state = vars(module)
     state["_unsloth_repacked_int8_ready"] = None
-    if (not nax.int8_prefill_min_rows(n, k) or not nax.int8_qmm_supported(n, k, group_size, bits, module.mode)
-            or not nax.kernel_probe_passed(nax.INT8_QMM_PROBE_KEY, nax.__name__, "probe_int8_qmm")):
-        return
-    x = mx.random.normal((_PREFILL_SAMPLE_ROWS, k), key = mx.random.key(k)).astype(dtype)
     tile = module.repacked
-    inference._staged_ready()
     try:
-        expected = nax.int8_qmm(x, *stock, bits, fallback = False)
-        routed = repacked_prefill_qmm("int8", group_size, record = False, bits = bits)(x, tile)
-        if routed is None or expected is None or not matmul._settled_equal(routed, expected):
+        exprs = _int8_check_exprs(tile, stock, n, k, group_size, bits, dtype, module.mode, _REPACK_SESSION.get())
+        if exprs is None:
             return
-        if inference._settled(inference._nax_int8_qmm_matches_native(x, *stock, group_size, bits, routed, None)):
-            limit = nax._INT8_BF16_OPERAND_LIMIT
-            bounded = dtype == mx.bfloat16 and mx.all((mx.abs(stock[1]) <= limit) & (mx.abs(stock[2]) <= limit)).item()
-            state["_unsloth_repacked_int8_ready"] = ref(tile), bounded
+        eq_expr, agree_expr, bounded_expr = exprs
+        mx.eval(*(e for e in exprs if e is not None))
+        if eq_expr.item() and agree_expr.item():
+            state["_unsloth_repacked_int8_ready"] = ref(tile), False if bounded_expr is None else bool(bounded_expr.item())
+        else:
+            mx.synchronize()
     except (RuntimeError, ValueError) as error:
         matmul._unless_failed_buffer(error)
 
@@ -3142,9 +3181,28 @@ def _repack_draft_group(parent, names, covered, owners, covers, *, context = Non
         dict.update(parent, replacements)
 
 
+class _RepackSession:
+    __slots__ = ("stock", "int8_inputs", "tile_exact", "record_exact")
+
+    def __init__(self):
+        self.stock = {}
+        self.int8_inputs = {}
+        self.tile_exact = set()
+        self.record_exact = set()
+
+
+_REPACK_SESSION: ContextVar[_RepackSession | None] = ContextVar("repack_session", default = None)
+
+
+def _bias_signature(p):
+    bias = dict.get(p, "bias")
+    return (bias.dtype, bias.shape) if isinstance(bias, mx.array) else None
+
+
 @contextmanager
 def _optional_repack():
     token = inference._PACKING_VERDICTS.set({})
+    session = _REPACK_SESSION.set(_RepackSession())
     try:
         yield
     except (MemoryError, RuntimeError) as error:
@@ -3156,6 +3214,7 @@ def _optional_repack():
             raise
         inference.logger.warning("Fast Verify packing stopped at the device memory limit.")
     finally:
+        _REPACK_SESSION.reset(session)
         inference._PACKING_VERDICTS.reset(token)
 
 
@@ -3595,59 +3654,77 @@ class RepackedLinear(RepackedAffineProjection, nn.QuantizedLinear):
             return None
         n, k, staged_start = layout
         _, scales, _ = arrays
+        gs, bits = p.group_size, p.bits
+        session = _REPACK_SESSION.get()
+        stock_key = (cls, n, k, gs, bits, p.mode, scales.dtype, _bias_signature(p), bool(require_prefill), verifier)
+        if session is not None and stock_key in session.stock:
+            if not session.stock[stock_key] or inference.ane.prepared_source(p):
+                return None
+            tile = matmul.lane_pack(*arrays, gs, bits = bits)
+            q = cls(tile, scales.dtype, p.get("bias"), group_size = gs, bits = bits)
+            if require_prefill:
+                q._unsloth_repacked_prefill_covered = True
+            return q
         if not nax.kernel_probe_passed(_REPACK_PROBE_KEY, matmul.__name__, "probe_lane_packed"):
             return None
-        gs, bits = p.group_size, p.bits
-        tile = matmul.lane_pack(*arrays, gs, bits = bits)
-        same = lambda a, b: a is not None and b is not None and mx.array_equal(a.view(mx.uint32), b.view(mx.uint32)).item()
-        if not _blocks_match(n, k, lambda rows: matmul.lane_unpack(tile[rows], gs, scales.dtype, bits = bits),
+        if inference.ane.prepared_source(p):
+            return None
+        admitted = False
+        try:
+            tile = matmul.lane_pack(*arrays, gs, bits = bits)
+            same = lambda a, b: a is not None and b is not None and mx.array_equal(a.view(mx.uint32), b.view(mx.uint32)).item()
+            if not _blocks_match(n, k, lambda rows: matmul.lane_unpack(tile[rows], gs, scales.dtype, bits = bits),
                              lambda rows: tuple(a[rows] for a in arrays)):
-            return None
-        most = matmul.LANE_QMM_MAX_ROWS if require_prefill else 9
-        x = mx.random.normal((most, k), key = mx.random.key(k)).astype(scales.dtype)
-        if not require_prefill and (
-                not same(matmul.lane_packed_qmms(x[:8], [tile], gs, bits = bits, record = False)[0],
-                         matmul.lane_packed_reference(x[:8], *arrays, gs, bits))
-                or not matmul.qmv_rows_matches(x[:4], *arrays, gs, bits, tile)
-                or not same(matmul.packed_native_qmv(x[:1], tile, scales.dtype, bits = bits, group_size = gs), mx.quantized_matmul(
-                    x[:1], *arrays, transpose = True, group_size = gs, bits = bits))):
-            return None
-        sample_rows = max(_PREFILL_SAMPLE_ROWS, (staged_start or 1) - 1)
-        wide = mx.random.normal((sample_rows, k), key = mx.random.key(n)).astype(scales.dtype)
-        if not _blocks_match(n, k, lambda rows: (matmul.packed_dequantize(tile[rows], gs, scales.dtype, bits = bits),),
-                             lambda rows: (mx.dequantize(*(a[rows] for a in arrays), group_size = gs, bits = bits),)):
-            return None
-        if n % 64 == 0:
-            if nax.nax_available():
-                check_rows = staged_start or (_repacked_qmm_staged_start(n, k, gs) if repacked_staged_supported(n, k, gs, bits)
-                                              else (sample_rows if k % 64 == 0 and _native_qmm_splits(sample_rows, n, k, gs) == 1 else None))
-                if check_rows is not None:
-                    check_x = wide if check_rows <= sample_rows else mx.tile(wide, (-(-check_rows // sample_rows), 1))[:check_rows]
-                    if not same(repacked_prefill_qmm("staged", gs, record = False, bits = bits)(check_x, tile),
-                                mx.quantized_matmul(check_x, *arrays, transpose = True, group_size = gs, bits = bits)):
-                        return None
-            int8 = same(repacked_prefill_qmm("int8", gs, record = False, bits = bits)(wide, tile),
-                        nax.int8_qmm(wide, *arrays, bits))
-            if not int8:
                 return None
-        if not install_verify() or inference.ane.prepared_source(p):
-            return None
-        q = cls(tile, scales.dtype, p.get("bias"), group_size = gs, bits = bits)
-        if not require_prefill and not verify_matches(p, q, x):
-            return None
-        probe = wide
-        if staged_start is not None and staged_start > sample_rows:
-            probe = mx.tile(wide, (-(-staged_start // sample_rows), 1))[:staged_start]
-        staged = repacked_qmm_ready(q, probe, arrays)
-        if require_prefill and not staged:
-            return None
-        prefill_prepare(q, wide, arrays)
-        if require_prefill:
-            q._unsloth_repacked_prefill_covered = True
-        q._publish_serving()
-        if require_prefill and (not _verify_projection(p, q, wide, staged_start) or not _verify_verifier(p, q, x, verifier)):
-            return None
-        return q
+            most = matmul.LANE_QMM_MAX_ROWS if require_prefill else 9
+            x = mx.random.normal((most, k), key = mx.random.key(k)).astype(scales.dtype)
+            if not require_prefill and (
+                    not same(matmul.lane_packed_qmms(x[:8], [tile], gs, bits = bits, record = False)[0],
+                             matmul.lane_packed_reference(x[:8], *arrays, gs, bits))
+                    or not matmul.qmv_rows_matches(x[:4], *arrays, gs, bits, tile)
+                    or not same(matmul.packed_native_qmv(x[:1], tile, scales.dtype, bits = bits, group_size = gs), mx.quantized_matmul(
+                        x[:1], *arrays, transpose = True, group_size = gs, bits = bits))):
+                return None
+            sample_rows = max(_PREFILL_SAMPLE_ROWS, (staged_start or 1) - 1)
+            wide = mx.random.normal((sample_rows, k), key = mx.random.key(n)).astype(scales.dtype)
+            if not _blocks_match(n, k, lambda rows: (matmul.packed_dequantize(tile[rows], gs, scales.dtype, bits = bits),),
+                                 lambda rows: (mx.dequantize(*(a[rows] for a in arrays), group_size = gs, bits = bits),)):
+                return None
+            if n % 64 == 0:
+                if nax.nax_available():
+                    check_rows = staged_start or (_repacked_qmm_staged_start(n, k, gs) if repacked_staged_supported(n, k, gs, bits)
+                                                  else (sample_rows if k % 64 == 0 and _native_qmm_splits(sample_rows, n, k, gs) == 1 else None))
+                    if check_rows is not None:
+                        check_x = wide if check_rows <= sample_rows else mx.tile(wide, (-(-check_rows // sample_rows), 1))[:check_rows]
+                        if not same(repacked_prefill_qmm("staged", gs, record = False, bits = bits)(check_x, tile),
+                                    mx.quantized_matmul(check_x, *arrays, transpose = True, group_size = gs, bits = bits)):
+                            return None
+                int8 = same(repacked_prefill_qmm("int8", gs, record = False, bits = bits)(wide, tile),
+                            nax.int8_qmm(wide, *arrays, bits))
+                if not int8:
+                    return None
+            if not install_verify():
+                return None
+            q = cls(tile, scales.dtype, p.get("bias"), group_size = gs, bits = bits)
+            if not require_prefill and not verify_matches(p, q, x):
+                return None
+            probe = wide
+            if staged_start is not None and staged_start > sample_rows:
+                probe = mx.tile(wide, (-(-staged_start // sample_rows), 1))[:staged_start]
+            staged = repacked_qmm_ready(q, probe, arrays)
+            if require_prefill and not staged:
+                return None
+            prefill_prepare(q, wide, arrays)
+            if require_prefill:
+                q._unsloth_repacked_prefill_covered = True
+            q._publish_serving()
+            if require_prefill and (not _verify_projection(p, q, wide, staged_start) or not _verify_verifier(p, q, x, verifier)):
+                return None
+            admitted = True
+            return q
+        finally:
+            if session is not None:
+                session.stock[stock_key] = admitted
 
     def _publish_serving(self):
         state = vars(self)
@@ -4268,10 +4345,10 @@ def _exact_route(x, sample_stock, checked, n_sample, n, bits, group_size=64):
 def _calibrate(source, record, n, groups, bits, *, grouped=False, verifier=None, group_size=64):
     with _stock_baselines(source, bits, verifier) as (stock, sample_stock):
         if stock is not None:
-            return _calibrate_routes(source, record, n, groups, bits, grouped, sample_stock, group_size)
+            return _calibrate_routes(source, record, n, groups, bits, grouped, sample_stock, group_size, verifier=verifier)
 
 
-def _calibrate_routes(source, record, n, groups, bits, grouped, sample_stock, group_size=64):
+def _calibrate_routes(source, record, n, groups, bits, grouped, sample_stock, group_size=64, *, verifier=None):
     sample = _sample(source)
     packed_sample = record if sample is source else record_pack(sample, bits, group_size=group_size)
     n_sample = sample[0].shape[0]
@@ -4313,6 +4390,9 @@ def _calibrate_routes(source, record, n, groups, bits, grouped, sample_stock, gr
     if one is None:
         return None
     profile = profile._replace(one=one, extra=tuple(extra.get(m, 0) for m in range(17, len(x) + 1)))
+    session = _REPACK_SESSION.get()
+    if session is not None:
+        session.record_exact.add((group_size, bits, n, groups, x.dtype, profile.one, profile.exact, verifier))
     half = _half_candidate(source, profile, bits, group_size)
     if half is not None:
         token = matmul.fast_lane_verify.set(True)
@@ -4365,20 +4445,69 @@ def _check_profiles(x, record, bits, group_size, stock_at, reference, profile, w
     return True, half_ok
 
 
+def _sample_stock_equivalent(sample, n, k, group_size, bits, dtype, verifier, widths):
+    if n <= 128:
+        return True
+    if (n % 32 or not widths or not matmul.lane_qmm_supported(n, k, group_size, bits, "affine")
+            or not matmul.lane_qmm_supported(128, k, group_size, bits, "affine")):
+        return False
+    verdicts = inference._packing_cache(inference._NAX_QMM_VERIFIED)
+    token = matmul.fast_lane_verify.set(True)
+    try:
+        unprimed = []
+        for m in widths:
+            if (matmul.lane_qmm_geometry(m, n, k, group_size, bits=bits, dtype=dtype, packed=False)
+                    != matmul.lane_qmm_geometry(m, 128, k, group_size, bits=bits, dtype=dtype, packed=False)):
+                return False
+            if verdicts.get(inference._small_m_runtime_key(inference._LANE_QMM_ROUTE, m, n, k, group_size, bits, dtype, False)) is not True:
+                return False
+            rkey_s = inference._small_m_runtime_key(inference._LANE_QMM_ROUTE, m, 128, k, group_size, bits, dtype, False)
+            v_samp = verdicts.get(rkey_s)
+            if v_samp is False:
+                return False
+            if v_samp is None:
+                unprimed.append((m, rkey_s))
+        if unprimed:
+            x = _inputs(k, dtype)
+            with _stock_baselines(sample, bits, verifier) as (_, sample_stock):
+                if sample_stock is None:
+                    return False
+                for m, rkey_s in unprimed:
+                    if verdicts.get(rkey_s) is None:
+                        sample_stock(x[:m])
+            for _, rkey_s in unprimed:
+                if verdicts.get(rkey_s) is not True:
+                    return False
+        return True
+    finally:
+        matmul.fast_lane_verify.reset(token)
+
+
 def _validate_profile(source, record, profile, bits, verifier, group_size):
     sample = _sample(source)
     checked = record if sample is source else record_pack(sample, bits, group_size=group_size)
-    _, groups = sample[1].shape
-    x = _inputs(groups * group_size, sample[1].dtype)
+    n, groups = source[1].shape
+    dtype = source[1].dtype
+    k = groups * group_size
+    x = _inputs(k, dtype)
     reference = _fp64(x, sample, bits)
     half = _half_candidate(source, profile, bits, group_size)
+    session = _REPACK_SESSION.get()
+    ekey = (group_size, bits, n, groups, dtype, profile.one, profile.exact, verifier)
+    exact_ok = session is not None and ekey in session.record_exact
+    approx_widths = range(len(profile.exact) + 2, len(x) + 1)
+    widths = approx_widths if exact_ok else range(1, len(x) + 1)
+    use_sample = exact_ok and _sample_stock_equivalent(sample, n, k, group_size, bits, dtype, verifier, approx_widths)
+    baseline_src = sample if use_sample else source
     token = matmul.fast_lane_verify.set(True)
     try:
-        with _stock_baselines(source, bits, verifier) as (_, stock):
+        with _stock_baselines(baseline_src, bits, verifier) as (_, stock):
             if stock is not None:
                 accurate, half_ok = _check_profiles(x, checked, bits, group_size, lambda m: stock(x[:m]),
-                                                    reference, profile, range(1, len(x) + 1), half)
+                                                    reference, profile, widths, half)
                 if accurate:
+                    if session is not None:
+                        session.record_exact.add(ekey)
                     return half if half_ok else profile
     finally:
         matmul.fast_lane_verify.reset(token)
@@ -4752,13 +4881,14 @@ def _install_record(projection, source, n, groups, dtype, head, *, grouped=False
 def _calibrate_tile(projection, tile, source, head, *, verifier=None):
     with _stock_baselines(source, tile.bits, verifier) as (_, sample_stock):
         if sample_stock is not None:
-            return _calibrate_tile_routes(projection, tile, source, head, sample_stock)
+            return _calibrate_tile_routes(projection, tile, source, head, sample_stock, verifier=verifier)
 
 
-def _calibrate_tile_routes(projection, tile, source, head, sample_stock):
+def _calibrate_tile_routes(projection, tile, source, head, sample_stock, *, verifier=None):
     n, k = tile.logical_shape
     dtype, bits = tile.dtype, tile.bits
     x, reference, small = _tile_accuracy_operands(source, k, dtype, bits, tile, tile.group_size)
+    session = _REPACK_SESSION.get()
     token = matmul.fast_lane_verify.set(True)
     small_mask = 0
     try:
@@ -4768,14 +4898,15 @@ def _calibrate_tile_routes(projection, tile, source, head, sample_stock):
             small_rows = (not head and inference._LANE_LOW_ROWS < m <= 8 if m > 1
                           else qmv_fast_supported(k, bits))
             # The tile reader first, which shares its launch with other projections; else the small-row reader.
-            use_small = next((use for use in ((False, True) if small_rows else (False,))
-                              if _tile_accuracy(m, _tile_sample(m, small, x[:m], use), expected, reference[:m], base)),
-                             None)
-            if use_small is None:
+            chosen = next((use for use in ((False, True) if small_rows else (False,))
+                           if _tile_accuracy(m, _tile_sample(m, small, x[:m], use), expected, reference[:m], base)), None)
+            if chosen is None:
                 _refuse((bits, n, k, dtype), f"W{m} accuracy")
                 return None
-            small_mask |= int(use_small) << m
+            small_mask |= int(chosen) << m
         if not head or _calibrate_head(projection, _lane_shadow(tile, target=True), x):
+            if session is not None and not head:
+                session.tile_exact.add((tile.group_size, bits, n, source[1].shape[1], dtype, small_mask, verifier))
             return small_mask
     finally:
         matmul.fast_lane_verify.reset(token)
@@ -4799,17 +4930,28 @@ def _tile_accuracy(m, selected, stock, reference, base):
 
 def _tile_mask_accurate(source, k, dtype, bits, mask, verifier, group_size=64):
     x, reference, tile = _tile_accuracy_operands(source, k, dtype, bits, group_size=group_size)
+    n, groups = source[1].shape
+    session = _REPACK_SESSION.get()
+    ekey = (group_size, bits, n, groups, dtype, mask, verifier)
+    exact_ok = session is not None and ekey in session.tile_exact
+    approx_widths = [m for m in range(1, len(x) + 1) if m > 1 and not inference._lane_exact_width(m)]
+    sample = _sample(source)
+    use_sample = exact_ok and _sample_stock_equivalent(sample, n, k, group_size, bits, dtype, verifier, approx_widths)
+    baseline_src = sample if use_sample else source
     token = matmul.fast_lane_verify.set(True)
     try:
-        with _stock_baselines(source, bits, verifier) as (_, sample_stock):
+        with _stock_baselines(baseline_src, bits, verifier) as (_, sample_stock):
             if sample_stock is None:
                 return False
-            for m in range(1, len(x) + 1):
+            for m in (approx_widths if exact_ok else range(1, len(x) + 1)):
+                use_small = bool(mask & (1 << m))
                 stock = sample_stock(x[:m])
-                selected = _tile_sample(m, tile, x[:m], bool(mask & (1 << m)))
+                selected = _tile_sample(m, tile, x[:m], use_small)
                 base = _ulps(stock, reference[:m])
                 if not _tile_accuracy(m, selected, stock, reference[:m], base):
                     return False
+            if session is not None:
+                session.tile_exact.add(ekey)
     finally:
         matmul.fast_lane_verify.reset(token)
     return True

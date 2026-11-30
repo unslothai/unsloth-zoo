@@ -6941,9 +6941,7 @@ def _nax_qmm_eligible(supported, K, dtype, w, scales, biases, group_size, bits, 
             and scales.shape == (*w.shape[:-1], K // group_size) and biases.shape == scales.shape)
 
 
-def _nax_int8_qmm_matches_native(x, w, scales, biases, group_size, bits, routed, indices):
-    """Whether rows spread over the call quantize to x within half a code step and the kernel matches
-    stock's fp32 product of those rounded rows."""
+def _nax_int8_quantized_sample(x, group_size, bits):
     M, K = x.shape
     rows = mx.array(sorted({round(i * (M - 1) / 31) for i in range(32)}))
     codes, step, *_ = nax._int8_quantize_activations(x[rows], group_size, bits)
@@ -6954,8 +6952,12 @@ def _nax_int8_qmm_matches_native(x, w, scales, biases, group_size, bits, routed,
     rounded = (codes.reshape(-1, K // span, span) * step.T[..., None]).reshape(-1, K)
     finite = mx.isfinite(step.T)[..., None]
     error = mx.abs(rounded - x32).reshape(-1, K // span, span)
-    if not mx.all(~finite | (error <= step.T[..., None] * (0.5 + 2.0 ** -12))).item():
-        return False
+    quant_ok = mx.all(~finite | (error <= step.T[..., None] * (0.5 + 2.0 ** -12)))
+    return rows, rounded, mx.abs(rounded), quant_ok
+
+
+def _nax_int8_qmm_agree_expr(x_dtype, rows, rounded, abs_rounded, w, scales, biases, group_size, bits, routed, indices = None):
+    K = rounded.shape[-1]
     if indices is None:
         product = lambda a, s, b: mx.quantized_matmul(a, w, s, b, transpose = True, group_size = group_size,
                                                       bits = bits)
@@ -6965,13 +6967,22 @@ def _nax_int8_qmm_matches_native(x, w, scales, biases, group_size, bits, routed,
                                                 group_size = group_size, bits = bits)[:, 0]
     scales32, biases32 = scales.astype(mx.float32), biases.astype(mx.float32)
     reference = product(rounded, scales32, biases32)
-    magnitude = product(mx.abs(rounded), mx.abs(scales32), mx.abs(biases32))
+    magnitude = product(abs_rounded, mx.abs(scales32), mx.abs(biases32))
     got = routed[rows].astype(mx.float32)
-    bound = mx.finfo(x.dtype).eps * mx.abs(reference) + K * 2.0 ** -22 * magnitude
+    bound = mx.finfo(x_dtype).eps * mx.abs(reference) + K * 2.0 ** -22 * magnitude
     if bits == 8:   # centred codes against b + 128 * s cancel only to rounding, even where stock gives exactly 0
-        bound += 2.0 ** -15 * product(mx.abs(rounded), mx.abs(scales32), mx.abs(biases32) + 256 * mx.abs(scales32))
-    agree = (mx.abs(got - reference) <= bound) | (mx.isnan(got) & mx.isnan(reference))
-    return bool(mx.all(agree).item())
+        bound += 2.0 ** -15 * product(abs_rounded, mx.abs(scales32), mx.abs(biases32) + 256 * mx.abs(scales32))
+    return mx.all((mx.abs(got - reference) <= bound) | (mx.isnan(got) & mx.isnan(reference)))
+
+
+def _nax_int8_qmm_matches_native(x, w, scales, biases, group_size, bits, routed, indices):
+    """Whether rows spread over the call quantize to x within half a code step and the kernel matches
+    stock's fp32 product of those rounded rows."""
+    rows, rounded, abs_rounded, quant_ok = _nax_int8_quantized_sample(x, group_size, bits)
+    if not quant_ok.item():
+        return False
+    return bool(_nax_int8_qmm_agree_expr(x.dtype, rows, rounded, abs_rounded, w, scales, biases,
+                                         group_size, bits, routed, indices).item())
 
 
 def _checked_int8_result(result, *, checks = None):
