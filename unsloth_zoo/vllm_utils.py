@@ -57,6 +57,8 @@ import itertools
 import threading
 import weakref
 import inspect
+import textwrap
+import types
 from functools import partial
 from .utils import _get_dtype, get_quant_type, Version
 from ._gc_passes import collect_garbage
@@ -936,6 +938,163 @@ def patch_vllm_untiled_moe_experts():
         return False
     _unquantized._trtllm_bf16_lora_supported = lambda moe_config: False
     logger.info("Unsloth: Forcing an untiled MoE backend so expert weights stay shareable.")
+    return True
+pass
+
+
+def _unsloth_compiled_forward_target(forward):
+    """The module-level `X_forward` a compiled `X.forward` delegates to, or None."""
+    try:
+        func = inspect.unwrap(forward)
+        if not str(getattr(func, "__module__", "")).startswith("unsloth_compiled_module"):
+            return None
+        tree = ast.parse(textwrap.dedent(inspect.getsource(func)))
+    except (AttributeError, OSError, SyntaxError, TypeError, ValueError):
+        return None
+    node = tree.body[0] if len(tree.body) == 1 else None
+    if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return None
+    body = [x for x in node.body if not (isinstance(x, ast.Expr) and isinstance(x.value, ast.Constant))]
+    if len(body) != 1 or not isinstance(body[0], ast.Return):
+        return None
+    call = body[0].value
+    if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Name)):
+        return None
+    if not (call.args and isinstance(call.args[0], ast.Name) and call.args[0].id == "self"):
+        return None
+    target = getattr(func, "__globals__", {}).get(call.func.id)
+    return target if callable(target) and target is not func else None
+pass
+
+
+def patch_vllm_transformers_attention_interface():
+    """Let vLLM's source-based attention lookup follow a compiled forward to its delegated `X_forward`."""
+    try:
+        from vllm.model_executor.models.transformers.fusers import attention as _attention
+    except Exception:
+        return False
+    original = getattr(_attention, "interface_call", None)
+    if original is None:
+        return False
+    if getattr(original, "__unsloth_follows_compiled_forward__", False):
+        return True
+
+    @functools.cache
+    def interface_call(forward):
+        call = original(forward)
+        if call is not None:
+            return call
+        target = _unsloth_compiled_forward_target(forward)
+        return original(target) if target is not None else None
+
+    interface_call.__unsloth_follows_compiled_forward__ = True
+    interface_call.__unsloth_original__ = original
+    _attention.interface_call = interface_call
+    return True
+pass
+
+
+_VLLM_DECORATED_HF_CLASSES = []
+_CLASS_DICT_SKIP = frozenset(("__dict__", "__weakref__", "__doc__"))
+
+
+def _copy_function(func):
+    if not isinstance(func, types.FunctionType):
+        return func
+    copy = types.FunctionType(func.__code__, func.__globals__, func.__name__, func.__defaults__, func.__closure__)
+    copy.__kwdefaults__ = func.__kwdefaults__
+    copy.__dict__.update(func.__dict__)
+    copy.__qualname__ = func.__qualname__
+    copy.__module__ = func.__module__
+    return copy
+pass
+
+
+def _isolate_vllm_decorated_class(owner, cls, before, bases, wrapper_cls):
+    """Move vLLM's in-place `support_torch_compile` edits of `cls` onto a private subclass, so `cls` stays trainable."""
+    mutated = {
+        key: value for key, value in cls.__dict__.items()
+        if key not in _CLASS_DICT_SKIP and (key not in before or before[key] is not value)
+    }
+    added_base = cls.__bases__ != bases
+    if not mutated and not added_base:
+        return None
+    namespace = dict(mutated)
+    namespace["__module__"] = cls.__module__
+    namespace["__qualname__"] = cls.__qualname__
+    # Private copy: vLLM swaps `forward.__code__` while it compiles.
+    namespace["forward"] = _copy_function(namespace.get("forward", getattr(cls, "forward", None)))
+    extra = tuple(base for base in cls.__bases__ if base not in bases)
+    if wrapper_cls is not None and wrapper_cls in cls.__bases__ and wrapper_cls not in extra:
+        extra = extra + (wrapper_cls,)
+    private = type(cls)(cls.__name__, (cls,) + extra, namespace)
+    moved = 0
+    modules = owner.modules() if isinstance(owner, torch.nn.Module) else ()
+    for module in modules:
+        if type(module) is cls:
+            module.__class__ = private
+            moved += 1
+    for key in mutated:
+        if key in before:
+            setattr(cls, key, before[key])
+        else:
+            delattr(cls, key)
+    if added_base:
+        cls.__bases__ = bases
+    return private, moved
+pass
+
+
+def patch_vllm_transformers_backend_class_isolation():
+    try:
+        from vllm.model_executor.models.transformers import base as _base
+    except Exception:
+        return False
+    Base = getattr(_base, "Base", None)
+    original_decorator = getattr(_base, "support_torch_compile", None)
+    if Base is None or original_decorator is None:
+        return False
+    if getattr(Base.__init__, "__unsloth_isolates_classes__", False):
+        return True
+    try:
+        from vllm.compilation.wrapper import TorchCompileWithNoGuardsWrapper as wrapper_cls
+    except Exception:
+        wrapper_cls = None
+
+    def _recording(decorate):
+        def apply(cls):
+            if not isinstance(cls, type):
+                return decorate(cls)
+            before = dict(cls.__dict__)
+            bases = cls.__bases__
+            result = decorate(cls)
+            _VLLM_DECORATED_HF_CLASSES.append((cls, before, bases))
+            return result
+        return apply
+
+    @functools.wraps(original_decorator)
+    def support_torch_compile(*args, **kwargs):
+        if len(args) == 1 and not kwargs and isinstance(args[0], type):
+            return _recording(original_decorator)(args[0])
+        return _recording(original_decorator(*args, **kwargs))
+
+    original_init = Base.__init__
+
+    @functools.wraps(original_init)
+    def __init__(self, *args, **kwargs):
+        mark = len(_VLLM_DECORATED_HF_CLASSES)
+        try:
+            original_init(self, *args, **kwargs)
+        finally:
+            records = _VLLM_DECORATED_HF_CLASSES[mark:]
+            del _VLLM_DECORATED_HF_CLASSES[mark:]
+            # Reverse order: a class decorated twice must end on its first snapshot.
+            for cls, before, bases in reversed(records):
+                _isolate_vllm_decorated_class(self, cls, before, bases, wrapper_cls)
+
+    __init__.__unsloth_isolates_classes__ = True
+    _base.support_torch_compile = support_torch_compile
+    Base.__init__ = __init__
     return True
 pass
 
@@ -2110,6 +2269,8 @@ def patch_vllm(debug = True):
     patch_vllm_lora_tokenizer()
     patch_vllm_lora_load_tensors()
     patch_vllm_untiled_moe_experts()
+    patch_vllm_transformers_attention_interface()
+    patch_vllm_transformers_backend_class_isolation()
     # Match load_vllm's standby check (UNSLOTH_VLLM_STANDBY != "0") so any truthy value installs the sleep and cache-reset patches, not just "1".
     if os.getenv("UNSLOTH_VLLM_STANDBY", "0") != "0":
         if Version("0.10.0") <= Version(vllm_version) < Version("0.11.0"):
@@ -2577,6 +2738,11 @@ def _get_vllm_state_dict(llm, return_state_dict = False, config = None, is_visio
             use_fused_qkv = _is_fused_module("qkv_proj")
             if qkv_proj is None:
                 get_state_dict(f"{prefix}.q_proj", 0, state_dict, layer.self_attn.q_proj)
+                # Separate q / k / v linears (vLLM Transformers backend); Gemma-4 KV-shared layers have q_proj only.
+                for kv_name in ("k_proj", "v_proj"):
+                    kv_proj = getattr(layer.self_attn, kv_name, None)
+                    if kv_proj is not None and kk not in gemma4_kv_shared_layers:
+                        get_state_dict(f"{prefix}.{kv_name}", 0, state_dict, kv_proj)
             elif use_fused_qkv:
                 # phi3 family keeps qkv fused; splitting causes a size mismatch
                 # when activating the adapter.
