@@ -2703,6 +2703,25 @@ def _bmm_fp32(a, b):
     return torch.bmm(a.float(), b.float()) if a.dtype != torch.float64 else torch.bmm(a, b)
 
 
+def _cand_logprobs(w, h, rid, bias, scale, cap, inv_t, sd):
+    """log_softmax over the K gathered head rows rid [rows, K] of transform(h @ w[rid].T + bias) * inv_t, in sd;
+    also tanh of the capped logit (None without softcapping) and the gathered rows [rows, K, hidden]."""
+    rows, k = rid.shape
+    ws = w.index_select(0, rid.reshape(-1)).view(rows, k, w.shape[1])
+    x = _bmm_fp32(ws, h.unsqueeze(-1)).squeeze(-1).to(sd)
+    if bias is not None:
+        x.add_(bias.to(sd)[rid])
+    if scale != 1.0:
+        x.mul_(scale)
+    u = None
+    if cap != 0.0:
+        u = x.div_(cap).tanh_()
+        x = u * cap
+    if inv_t != 1.0:
+        x.mul_(inv_t)
+    return x.sub_(torch.logsumexp(x, dim = -1, keepdim = True)), u, ws
+
+
 def _jsd_cand_impl(hidden, weight, bias, t_hidden, t_weight, t_bias, mask, divisor, scaling, beta, temperature,
                    s_scale, s_cap, t_scale, t_cap, compute_dtype, t_dtype, need_h, need_w, need_b, rows, k):
     device = weight.device
@@ -2727,7 +2746,7 @@ def _jsd_cand_impl(hidden, weight, bias, t_hidden, t_weight, t_bias, mask, divis
     if n_keep > 0:
         # Teacher chunk: one [rows, vocab] logits buffer and its top-K.
         R = min(max(_jsd_rows(rows, n_keep, V, 2 * sd.itemsize), 1), n_keep)
-        G = max(min(_JSD_CAND_GATHER_BYTES // max(k * H * compute_dtype.itemsize, 1), R), 1)
+        G = max(min(_JSD_CAND_GATHER_BYTES // max(k * max(H, t_weight.shape[1]) * compute_dtype.itemsize, 1), R), 1)
         w = weight.to(compute_dtype)
         t_device = t_weight.device
         wt = t_weight.to(t_dtype)
@@ -2735,36 +2754,28 @@ def _jsd_cand_impl(hidden, weight, bias, t_hidden, t_weight, t_bias, mask, divis
         with torch.autocast(device.type, enabled = False):
             for a in range(0, n_keep, R):
                 b = min(a + R, n_keep)
-                ht = t_hidden[a:b] if n_keep == N else t_hidden.index_select(0, t_idx[a:b])
+                ht = (t_hidden[a:b] if n_keep == N else t_hidden.index_select(0, t_idx[a:b])).to(
+                    device = t_device, dtype = t_dtype)
                 with torch.no_grad():
-                    t = _jsd_logits(ht.to(device = t_device, dtype = t_dtype), wt, t_bias, sd)
+                    # The full teacher logits only pick the candidates; their log-probs are rescored below.
+                    t = _jsd_logits(ht, wt, t_bias, sd)
                     if t_scale != 1.0:
                         t.mul_(t_scale)
                     if t_cap != 0.0:
                         t.div_(t_cap).tanh_().mul_(t_cap)
-                    if inv_t != 1.0:
-                        t.mul_(inv_t)
-                    t_top, ids = t.to(device).topk(k, dim = -1, sorted = False)
+                    ids = t.topk(k, dim = -1, sorted = False).indices.to(device)
                     del t
-                    lt_all = t_top.sub_(torch.logsumexp(t_top, dim = -1, keepdim = True))
                 for c in range(a, b, G):
                     d = min(c + G, b)
                     rid = ids[c - a:d - a]
-                    lt = lt_all[c - a:d - a].clone()
+                    with torch.no_grad():
+                        # Same gathered product as the student: identical heads give bitwise equal log-probs, so
+                        # loss and gradient are exactly 0 there (as the full path guarantees).
+                        lt, _, _ = _cand_logprobs(wt, ht[c - a:d - a], rid.to(t_device), t_bias, t_scale, t_cap,
+                                                  inv_t, sd)
+                        lt = lt.to(device)
                     h = (hidden[c:d] if n_keep == N else hidden.index_select(0, idx[c:d])).to(compute_dtype)
-                    ws = w.index_select(0, rid.reshape(-1)).view(d - c, k, H)
-                    s = _bmm_fp32(ws, h.unsqueeze(-1)).squeeze(-1).to(sd)
-                    if bias is not None:
-                        s.add_(bias.to(sd)[rid])
-                    if s_scale != 1.0:
-                        s.mul_(s_scale)
-                    u = None
-                    if s_cap != 0.0:
-                        u = s.div_(s_cap).tanh_()
-                        s = u * s_cap
-                    if inv_t != 1.0:
-                        s.mul_(inv_t)
-                    ls = s.sub_(torch.logsumexp(s, dim = -1, keepdim = True))
+                    ls, u, ws = _cand_logprobs(w, h, rid, bias, s_scale, s_cap, inv_t, sd)
                     row, dz = _jsd_chunk(ls, lt, beta, grad)
                     total += row.sum(dtype = acc)
                     if not grad:
@@ -2784,7 +2795,7 @@ def _jsd_cand_impl(hidden, weight, bias, t_hidden, t_weight, t_bias, mask, divis
                     if need_w:
                         acc_w.index_add_(0, rid.reshape(-1),
                                          (dz.to(acc_w.dtype).unsqueeze(-1) * h.to(acc_w.dtype).unsqueeze(1)).reshape(-1, H))
-                    del ws, s, ls, lt, dz, dzc, row
+                    del ws, ls, lt, dz, dzc, row
     loss = (total / divisor.to(acc)).float()
     grad_w = acc_w.to(weight.dtype) if need_w else hidden.new_empty(0)
     grad_b = acc_b.to(bias.dtype) if need_b else hidden.new_empty(0)

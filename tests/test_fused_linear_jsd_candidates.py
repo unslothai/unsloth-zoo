@@ -164,3 +164,17 @@ def test_compiles_without_graph_break():
     loss = torch.compile(f, fullgraph = True, backend = "aot_eager")(h, w)
     loss.backward()
     _close((loss.detach(), h.grad, w.grad), [x.double() for x in eager[:3]], 1e-6)
+
+
+@pytest.mark.parametrize("beta", [0.0, 0.1, 0.5, 0.9, 1.0])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_identical_student_and_teacher_give_exactly_zero(beta, dtype):
+    """Student == teacher (a fresh LoRA against its adapter-off base): exactly 0, as the full-vocabulary op."""
+    g = torch.Generator().manual_seed(7)
+    h = torch.randn(3, 127, generator = g).to(dtype)
+    w = (torch.randn(128, 127, generator = g) * 0.5).to(dtype)
+    hs = h.clone().requires_grad_(True)
+    loss = fl.fused_linear_jsd(hs, w, h, w, beta = beta, candidate_k = 64)
+    loss.backward()
+    assert loss.item() == 0.0, loss.item()
+    assert torch.count_nonzero(hs.grad) == 0, hs.grad.abs().max().item()
