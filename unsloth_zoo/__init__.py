@@ -513,45 +513,41 @@ if not _SKIP_GPU_INIT:
         # CCE also fails in HIP / AMD
         os.environ["UNSLOTH_ENABLE_CCE"] = "0"
 
-    # RDNA2-4: rocBLAS over hipBLASLt (may lack Tensile kernels); DISABLE_ADDMM_HIP_LT set early
-    # (addmm reads it at dispatch; Windows setter no-op); UNSLOTH_ROCM_PREFER_ROCBLAS=0 disables.
-    if IS_HIP_RUNTIME and os.environ.get(
-        "UNSLOTH_ROCM_PREFER_ROCBLAS", "1"
-    ).strip().lower() not in ("0", "off", "false", "no"):
+    # RDNA2-4: rocBLAS over hipBLASLt at import (hipBLASLt may lack Tensile kernels); rules in rocm_blas.py.
+    # UNSLOTH_ROCM_PREFER_ROCBLAS=1 rocBLAS, =0 hipBLASLt; a TORCH_BLAS_PREFER_* pin wins. DISABLE_ADDMM_HIP_LT is
+    # read at addmm dispatch, so it is set here (the Windows setter was observed as a no-op).
+    if IS_HIP_RUNTIME:
         import sys as _sys  # the MLX-alias _sys was del'd above; re-import locally
-        # Did the user pin a BLAS backend? If so, do not override it at runtime.
-        _user_blas = "TORCH_BLAS_PREFER_HIPBLASLT" in os.environ or "TORCH_BLAS_PREFER_CUBLASLT" in os.environ
-        # Did they pin it to the LT backend specifically? Then leave addmm on it too.
-        _user_wants_lt = any(
-            os.environ.get(_k, "").strip().lower() in ("1", "on", "true", "yes")
-            for _k in ("TORCH_BLAS_PREFER_HIPBLASLT", "TORCH_BLAS_PREFER_CUBLASLT")
-        )
+        from . import rocm_blas as _rocm_blas
         try:
             import torch as _torch
-            _rocm_arch = str(getattr(
-                _torch.cuda.get_device_properties(0), "gcnArchName", "") or ""
-            ).split(":")[0].strip()
         except Exception:
-            _torch, _rocm_arch = None, ""
-        # is_rdna set (RDNA2/3/3.5/4); CDNA (MI, gfx9xx) excluded on purpose.
-        if _rocm_arch in (
-            "gfx1030", "gfx1031", "gfx1032", "gfx1033", "gfx1034", "gfx1035", "gfx1036",
-            "gfx1100", "gfx1101", "gfx1102", "gfx1103",
-            "gfx1150", "gfx1151", "gfx1152", "gfx1200", "gfx1201",
+            _torch = None
+        _rocm_arch = _rocm_blas.rocm_arch(_torch) if _torch is not None else ""
+        _rocm_blas.ROCM_BLAS_STATE["arch"] = _rocm_arch
+        # Before the setdefaults below, which training must not read as a user pin.
+        _rocm_blas.ROCM_BLAS_STATE["user_pinned"] = _rocm_blas.user_pinned()
+        _backend = _rocm_blas.import_backend(_rocm_arch)
+        _rocm_blas.ROCM_BLAS_STATE["import"] = _backend
+        _user_wants_lt = any(
+            os.environ.get(_k, "").strip().lower() in ("1", "on", "true", "yes")
+            for _k in _rocm_blas.USER_PINS
+        )
+        if _backend == "rocblas" or (
+            _backend is None and _rocm_arch in _rocm_blas.RDNA_ARCHES and not _user_wants_lt
+            and _rocm_blas.prefer_rocblas_flag() is not False
         ):
             os.environ.setdefault("TORCH_BLAS_PREFER_HIPBLASLT", "0")
             os.environ.setdefault("TORCH_BLAS_PREFER_CUBLASLT", "0")
-            if not _user_wants_lt:
-                os.environ.setdefault("DISABLE_ADDMM_HIP_LT", "1")
-            # Non-Windows also flips the backend at runtime (a no-op on Windows); skipped when the user pinned a backend
-            # so an explicit hipBLASLt choice is honored.
-            if not _user_blas and _sys.platform != "win32" and _torch is not None:
-                _pref = getattr(getattr(_torch.backends, "cuda", None), "preferred_blas_library", None)
-                if callable(_pref):
-                    try: _pref("cublas")  # prefer rocBLAS on ROCm
-                    except Exception: pass  # best-effort; some builds lack the setter
-                del _pref
-        del _torch, _rocm_arch, _sys, _user_blas, _user_wants_lt
+            os.environ.setdefault("DISABLE_ADDMM_HIP_LT", "1")
+        # The runtime setter is skipped on Windows for rocBLAS (no-op there) and when the user pinned a backend.
+        if _backend == "rocblas" and _sys.platform != "win32" and _torch is not None:
+            _rocm_blas.set_blas_backend(_torch, "rocblas")
+        elif _backend == "hipblaslt" and _torch is not None:
+            _rocm_blas.ROCM_BLAS_STATE["applied"] = _rocm_blas.set_blas_backend(_torch, "hipblaslt")
+            if not _rocm_blas.ROCM_BLAS_STATE["applied"]:
+                _rocm_blas._warn_not_applied("hipblaslt")
+        del _torch, _rocm_arch, _sys, _rocm_blas, _backend, _user_wants_lt
     del remove_expandable_segments, delete_key, IS_HIP_RUNTIME, IS_TORCH_2_10_OR_NEWER, IS_WSL_OR_WINDOWS, IS_TORCH_ROCM_BUILD, major_torch, minor_torch, torch_version, torch_version_raw, importlib_version, find_spec
     del clean_expandable_segments_value
     del expandable_segments_unsupported, EXPANDABLE_SEGMENTS_UNSUPPORTED
