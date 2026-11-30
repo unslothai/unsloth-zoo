@@ -185,6 +185,22 @@ def _gemma3_rms_norm(x, weight, eps, out_dtype):
     return output_fp32.to(out_dtype)
 
 
+def _gemma3_prepare_compile(prepare):
+    """Compile prepare() with emulate_precision_casts (when supported) so no-grad calls round like grad calls."""
+    from packaging.version import Version
+    from .common import UNSLOTH_COMPILE_DISABLE, _compile_or_fall_back, torch_compile_options
+    try:
+        import torch._inductor.config as inductor_config
+        # torch 2.6 has emulate_precision_casts but its value range analysis rejects it; require 2.7.
+        exact = hasattr(inductor_config, "emulate_precision_casts") and Version(Version(torch.__version__).base_version) >= Version("2.7.0")
+    except Exception:
+        exact = False
+    if UNSLOTH_COMPILE_DISABLE or not exact or os.environ.get("UNSLOTH_GEMMA3_PREPARE_EXACT_CASTS", "1") == "0":
+        return torch_compile(prepare, fullgraph = True, dynamic = True)
+    options = {**torch_compile_options, "emulate_precision_casts": True}
+    return _compile_or_fall_back(prepare, fullgraph = True, dynamic = True, options = options)
+
+
 def _make_gemma3_attn_forwards(forward_function, has_cache_position):
     """Build the past_key_value / past_key_values forward variants."""
     functions = []
@@ -786,7 +802,7 @@ def patch_Gemma3Attention():
             attn_mask_for_sdpa,
         )
     pass
-    prepare = torch_compile(prepare, fullgraph = True, dynamic = True)
+    prepare = _gemma3_prepare_compile(prepare)
 
     def forward_function(
         self,
@@ -1040,7 +1056,7 @@ def patch_Gemma3Attention_generic():
         )
     pass
     # We must patch RMSNorm as well since q_norm, k_norm can't be traced correctly!
-    prepare = torch_compile(prepare, fullgraph = True, dynamic = True)
+    prepare = _gemma3_prepare_compile(prepare)
 
     def forward_function(
         self,
