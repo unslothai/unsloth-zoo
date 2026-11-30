@@ -192,9 +192,8 @@ def _check_cpu_packing(model, training_args):
     return False
 
 
-# Compiling the decoder layers cost 7 s (warm Inductor cache) to 138 s (cold, Qwen3-0.6B on a loaded 2-core slot) and
-# saved 24% of a SmolLM2-135M step. Auto mode times eager steps first and compiles only when the steps left would repay a
-# cold compile at a conservative saving: UNSLOTH_CPU_COMPILE_COST_S / UNSLOTH_CPU_COMPILE_SAVING override the estimates.
+# Auto mode times eager steps, then compiles only if steps left repay a conservative cold compile at
+# a conservative saving; UNSLOTH_CPU_COMPILE_COST_S / UNSLOTH_CPU_COMPILE_SAVING override.
 _COMPILE_COLD_SECONDS = 150.0
 
 
@@ -261,10 +260,9 @@ def _install_compile_gate(trainer):
 
 
 def _activation_bytes_without_checkpointing(model, batch, length):
-    """Upper estimate of the activations autograd keeps for a ``batch`` x ``length`` micro-batch with no checkpointing:
-    per layer about 9 hidden + 3 kv + 4 intermediate values per token (norms, q/k/v, attention out, MLP gate / up /
-    act), doubled for fp32 norm upcasts and LoRA / autograd extras. Eager (and any non SDPA / flash) attention also
-    keeps heads x length x length scores per sequence: the fp32 softmax plus its cast, doubled the same way."""
+    """Upper estimate of activations autograd keeps per batch x length micro-batch without
+    checkpointing: 9 hidden + 3 kv + 4 intermediate per token per layer, doubled for fp32 upcasts
+    and LoRA; eager or non-SDPA/flash attention adds heads x length^2 fp32 softmax, also doubled."""
     config = getattr(model, "config", None)
     text = getattr(config, "get_text_config", lambda: config)()
     hidden = getattr(text, "hidden_size", None)
@@ -350,8 +348,7 @@ def _patch_post_init(cls):
 
     @functools.wraps(original)
     def __post_init__(self, *args, **kwargs):
-        # TRL resolves bf16=None to not-fp16 before the base class validates it, so normalize fp16/optim before the
-        # original runs and TRL's resolved bf16 after it.
+        # TRL resolves bf16=None to not-fp16 first, so normalize fp16/optim before, bf16 after.
         normalize_cpu_training_arguments(self)
         result = original(self, *args, **kwargs)
         if getattr(self, "bf16", False) and not cpu_bf16_supported():
@@ -363,9 +360,8 @@ def _patch_post_init(cls):
 
 
 def _patch_cpu_fp16_accelerator(trainer_cls):
-    """accelerate turns fp16 into a silent fp32 run on CPU (no autocast, no scaler); when
-    normalize_cpu_training_arguments kept fp16 (no native bf16), enable CPU autocast and a CPU GradScaler before the
-    model and optimizer are prepared."""
+    """accelerate turns fp16 into a silent fp32 CPU run (no autocast, no scaler); when fp16 is kept
+    (no native bf16), enable CPU autocast and CPU GradScaler before prepare()."""
     original = trainer_cls.create_accelerator_and_postprocess
     if getattr(original, "_unsloth_cpu", False):
         return
@@ -393,10 +389,9 @@ def _patch_cpu_fp16_accelerator(trainer_cls):
 
 
 def _disable_cpu_autocast_cache(accelerator):
-    """torch.autocast caches the low-precision copy of a fp32 leaf weight (PEFT keeps LoRA adapters in fp32) for the
-    whole outermost autocast region, and caches it even under no_grad. KTO's no_grad KL pass then hands the policy pass
-    a detached copy: the adapters get no gradient, and with gradient checkpointing the recompute fails on mismatched
-    metadata. The model's own bf16 weights are never cast, so turning the cache off only re-casts the small adapters."""
+    """autocast caches a low-precision copy of fp32 LoRA adapters per outermost region, even under
+    no_grad; KTO's KL pass hands the policy pass a detached copy: no adapter gradient, and
+    checkpoint recompute fails on metadata; disabling the cache only recasts the small adapters."""
     from accelerate.utils import AutocastKwargs
     handler = accelerator.autocast_handler
     accelerator.autocast_handler = AutocastKwargs(enabled = handler.enabled if handler is not None else True,
@@ -404,8 +399,7 @@ def _disable_cpu_autocast_cache(accelerator):
 
 
 def _patch_cpu_autocast_cache(trainer_cls):
-    """transformers 4.x enters its own CPU autocast around compute_loss (cache on by default); 5.x leaves autocast to
-    accelerate, whose handler _disable_cpu_autocast_cache already covers."""
+    """4.x: own CPU autocast in compute_loss (cache on); 5.x: accelerate's, covered by handler."""
     original = getattr(trainer_cls, "autocast_smart_context_manager", None)
     if original is None or getattr(original, "_unsloth_cpu", False):
         return
@@ -416,6 +410,104 @@ def _patch_cpu_autocast_cache(trainer_cls):
 
     autocast_smart_context_manager._unsloth_cpu = True
     trainer_cls.autocast_smart_context_manager = autocast_smart_context_manager
+
+
+def _patch_cpu_bf16_stochastic_rounding(trainer_cls):
+    """bfloat16 weights (full finetuning when float32 master weights do not fit, or a bfloat16 dtype asked for) take
+    stochastically rounded AdamW updates instead of round to nearest, which drops updates below half a weight's
+    spacing. UNSLOTH_BF16_STOCHASTIC_ROUNDING=0 keeps round to nearest."""
+    original = trainer_cls.create_optimizer
+    if getattr(original, "_unsloth_cpu", False):
+        return
+
+    @functools.wraps(original)
+    def create_optimizer(self, *args, **kwargs):
+        optimizer = original(self, *args, **kwargs)
+        from .stochastic_rounding import cpu_bf16_stochastic_rounding_enabled, enable_cpu_bf16_stochastic_rounding
+        inner = getattr(optimizer, "optimizer", optimizer)  # accelerate's wrapper, when already prepared
+        if cpu_bf16_stochastic_rounding_enabled() and enable_cpu_bf16_stochastic_rounding(
+                inner, seed = getattr(self.args, "seed", 3407)):
+            if not getattr(type(self), "_unsloth_cpu_sr_printed", False):
+                type(self)._unsloth_cpu_sr_printed = True
+                print("Unsloth (CPU): bfloat16 weights take stochastically rounded AdamW updates, so updates "
+                      "below a weight's bfloat16 spacing are kept on average. "
+                      "UNSLOTH_BF16_STOCHASTIC_ROUNDING=0 rounds to nearest.")
+        return optimizer
+
+    create_optimizer._unsloth_cpu = True
+    trainer_cls.create_optimizer = create_optimizer
+
+
+def _patch_cpu_heap_reuse(trainer_cls):
+    """glibc heap reuse (runtime.cpu_heap_reuse) while Trainer.train runs, so a step reuses the previous step's
+    freed buffers instead of faulting in fresh pages. Scoped, not process-wide: after train() glibc's defaults
+    return and the freed heap goes back to the OS, so evaluation, export or the next job in the process does not
+    keep the training peak resident. TRL trainers inherit Trainer.train; a nested train() keeps the outer scope."""
+    original = getattr(trainer_cls, "train", None)
+    if original is None or getattr(original, "_unsloth_cpu", False):
+        return
+
+    @functools.wraps(original)
+    def train(self, *args, **kwargs):
+        from .runtime import cpu_heap_reuse, trim_heap_when_freed
+        with cpu_heap_reuse() as (engaged, _):
+            try:
+                return original(self, *args, **kwargs)
+            finally:
+                # The trainer keeps the optimizer state it allocated in the heap; trim once it is freed.
+                if engaged:
+                    optimizer = getattr(self, "optimizer", None)
+                    for obj in (self, optimizer, getattr(optimizer, "optimizer", None)):
+                        trim_heap_when_freed(obj)
+
+    train._unsloth_cpu = True
+    trainer_cls.train = train
+
+
+def _patch_cpu_num_items(trainer_cls):
+    """Count num_items_in_batch with zoo's counter (the one the GPU route installs), not transformers' own.
+
+    transformers 4.x counts it over the unshifted labels: one target per supervised row start more than a causal
+    LM's shifted loss sees (5.x counts labels[..., 1:]). The CPU route keeps stock transformers, so a padded
+    single process, DDP or accelerate FSDP2 run divided by that larger count while padding-free, native FSDP2,
+    tensor / pipeline / context parallel (which install Unsloth's counter) did not: the same rows gave another
+    loss and gradient. Only heads with a positive causal-loss signal: masked LM, classification / QA and
+    encoder-decoder heads (whose labels are not shifted targets, and which zoo's counter declines) keep
+    transformers' count."""
+    original = getattr(trainer_cls, "get_batch_samples", None)
+    if original is None or getattr(original, "_unsloth_cpu", False) \
+            or getattr(original, "__name__", "") == "_unsloth_get_batch_samples":
+        return False
+
+    # loss_utils imports fused_losses: imported at the first batch, not while `import unsloth` patches the Trainer.
+    def causal_head(trainer, model):
+        """A positive causal-loss signal (the head shifts labels, or Unsloth recorded its count convention);
+        masked LM, classification, QA and encoder-decoder heads have none and keep transformers' count."""
+        from unsloth_zoo.loss_utils import (
+            NON_CAUSAL_HEADS, _loss_shifts_labels, _unwrap_training_wrappers, counts_unshifted_labels,
+            num_items_labels_convention,
+        )
+
+        m = _unwrap_training_wrappers(model)
+        if hasattr(m, "get_base_model"):
+            m = m.get_base_model()
+        if m is None or any(head in type(m).__name__ for head in NON_CAUSAL_HEADS):
+            return False
+        if num_items_labels_convention(model) is not None or counts_unshifted_labels(m):
+            return True
+        return _loss_shifts_labels(trainer, m, bool(getattr(getattr(m, "config", None), "is_encoder_decoder", False)))
+
+    @functools.wraps(original)
+    def get_batch_samples(self, *args, **kwargs):
+        if not causal_head(self, getattr(self, "model", None)):
+            return original(self, *args, **kwargs)
+        from unsloth_zoo.loss_utils import _unsloth_get_batch_samples
+
+        return _unsloth_get_batch_samples(self, *args, **kwargs)
+
+    get_batch_samples._unsloth_cpu = True
+    trainer_cls.get_batch_samples = get_batch_samples
+    return True
 
 
 def _chunked_ce_model(trainer, model):
@@ -491,6 +583,48 @@ def _orpo_chunked_forward(trainer, original):
         # TRL only ever takes .mean() of the logits it returns: per-token vocabulary means average to the same value.
         return (all_logps[:len_chosen], all_logps[len_chosen:], mean_logits[:len_chosen], mean_logits[len_chosen:],
                 chosen_nll_loss)
+
+    concatenated_forward._unsloth_cpu = True
+    return concatenated_forward
+
+
+def _cpo_chunked_forward(trainer, original):
+    """TRL's CPO / SimPO concatenated_forward without the [2B, L, V] logits, as for ORPO. Plain decoder only."""
+
+    def concatenated_forward(model, batch):
+        target = _chunked_head_target(trainer, model)
+        if target is None or getattr(trainer, "label_pad_token_id", -100) != -100 \
+                or any(key in batch for key in ("pixel_values", "pixel_attention_mask", "image_sizes")):
+            return original(model, batch)
+        padding_value = getattr(trainer, "padding_value", None)
+        if padding_value is None:
+            padding_value = trainer.pad_token_id
+        concatenated = trainer.concatenated_inputs(
+            batch, is_encoder_decoder = False, padding_value = padding_value, device = trainer.accelerator.device,
+        )
+        input_ids = concatenated["concatenated_input_ids"]
+        attention_mask = concatenated["concatenated_attention_mask"]
+        labels = concatenated["concatenated_labels"][:, 1:]
+        label_mask = labels != -100
+        if labels.shape != input_ids[:, 1:].shape or not torch.equal(labels[label_mask], input_ids[:, 1:][label_mask]):
+            return original(model, batch)
+        # Dummy last target so mean_logits covers every position of TRL's logits.
+        targets = torch.cat([input_ids[:, 1:], torch.zeros_like(input_ids[:, :1])], dim = 1)
+        len_chosen = batch["chosen_labels"].shape[0]
+        outputs = _chunked_token_logps(target, model, input_ids, attention_mask, targets)
+        if outputs is None:
+            return original(model, batch)
+        log_probs, mean_logits = outputs["log_probs"][:, :-1], outputs["mean_logits"]
+        if trainer.cpo_alpha == 0:
+            nll_loss = torch.tensor(0.0).to(trainer.accelerator.device)
+        else:
+            nll_loss = -log_probs[:len_chosen][label_mask[:len_chosen]].sum() / label_mask[:len_chosen].sum()
+        all_logps = (log_probs * label_mask).sum(-1)
+        if trainer.loss_type in ["ipo", "simpo"]:
+            all_logps = all_logps / label_mask.sum(-1)
+        # TRL only takes .mean() of these logits, so per-position means suffice.
+        return (all_logps[:len_chosen], all_logps[len_chosen:], mean_logits[:len_chosen], mean_logits[len_chosen:],
+                nll_loss)
 
     concatenated_forward._unsloth_cpu = True
     return concatenated_forward
@@ -654,6 +788,8 @@ def _kto_chunked_forward(trainer, original):
 _CHUNKED_PREFERENCE_FORWARDS = {
     "orpo_trainer": ("concatenated_forward", ("concatenated_inputs", "get_batch_logps", "get_batch_loss_metrics"),
                      _orpo_chunked_forward),
+    "cpo_trainer": ("concatenated_forward", ("concatenated_inputs", "get_batch_logps", "get_batch_loss_metrics"),
+                    _cpo_chunked_forward),
     "dpo_trainer": ("concatenated_forward", ("concatenated_inputs", "get_batch_loss_metrics", "compute_ref_log_probs"),
                     _dpo_chunked_forward),
     "kto_trainer": ("forward", ("get_batch_logps", "get_batch_loss_metrics", "_compute_kl_logps"),
@@ -662,9 +798,8 @@ _CHUNKED_PREFERENCE_FORWARDS = {
 
 
 def _install_chunked_preference_forward(trainer):
-    """Per trainer instance: TRL's own ORPOTrainer (trl.trainer.orpo_trainer up to 0.2x, trl.experimental.orpo in 1.x)
-    and TRL 0.2x's DPOTrainer / KTOTrainer (1.x has neither method: its fused LM head is already chunked on CPU), not
-    a subclass that overrides the replaced method or what it relies on / feeds (its scoring and logits consumer)."""
+    """TRL's own ORPO / CPO trainers and TRL 0.2x DPO / KTO (1.x's fused LM head is already chunked), not a
+    subclass overriding the replaced method or what it relies on / feeds."""
     if os.environ.get("UNSLOTH_CPU_CHUNKED_PREFERENCE", "1").strip().lower() in ("0", "false", "no", "off"):
         return False
     module = getattr(getattr(type(trainer), "get_batch_loss_metrics", None), "__module__", "") or ""
@@ -758,8 +893,7 @@ def _patch_sft_compute_loss(sft_trainer_cls):
     sft_trainer_cls.compute_loss = compute_loss
 
 
-# Arguments notebooks still pass to SFTTrainer itself. On GPU, unsloth's TRL rewrite accepts them;
-# stock TRL (what the CPU backend uses) moved them onto SFTConfig.
+# Notebooks still pass these to SFTTrainer; stock TRL (CPU backend) moved them to SFTConfig.
 _LEGACY_SFT_KWARGS = {
     "dataset_text_field": "dataset_text_field",
     "max_seq_length": "max_length",
@@ -887,6 +1021,12 @@ def install_cpu_training_defaults():
     if os.environ.get("UNSLOTH_CPU_SDPA_GQA", "1") != "0":
         from .ops import patch_cpu_sdpa_gqa
         patch_cpu_sdpa_gqa()
+    from .ops import patch_cpu_bf16_sdpa_fp32, patch_cpu_sdpa_causal_right_pad
+    patch_cpu_bf16_sdpa_fp32()
+    patch_cpu_sdpa_causal_right_pad()  # outermost: drops the mask before the fp32 wrapper upcasts the call
+    if os.environ.get("UNSLOTH_CPU_GRAD_NORM", "1") != "0":
+        from .ops import patch_cpu_grad_total_norm
+        patch_cpu_grad_total_norm()
     if os.environ.get("UNSLOTH_CPU_LORA_INPUT_CAST", "0") != "1":
         from .ops import patch_peft_lora_autocast_input
         patch_peft_lora_autocast_input()
@@ -896,6 +1036,10 @@ def install_cpu_training_defaults():
         _patch_cpu_fp16_accelerator(Trainer)
         _patch_cpu_preference_trainers(Trainer)
     _patch_cpu_autocast_cache(Trainer)
+    _patch_cpu_bf16_stochastic_rounding(Trainer)
+    _patch_cpu_heap_reuse(Trainer)
+    if os.environ.get("UNSLOTH_CPU_NUM_ITEMS", "1") != "0":
+        _patch_cpu_num_items(Trainer)
     try:
         import trl
         from trl.trainer import sft_trainer

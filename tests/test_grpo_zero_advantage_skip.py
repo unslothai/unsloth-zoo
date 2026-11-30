@@ -25,6 +25,9 @@ def _log_prob_route(monkeypatch):
     monkeypatch.delenv("UNSLOTH_GRPO_SKIP_ZERO_ADVANTAGE", raising = False)
 
 
+_IS_LOG_RATIO_BOUND = 20.0
+
+
 def _trl_loss(new, old, sampling, adv, mask, loss_type, level, is_mode, ga = 1, max_len = 16, num_items = None,
               clip_min = None, clip_max = 3.0, beta = 0.0, ref = None, spg = 4):
     """TRL 1.18 _compute_loss (+ the IS ratio _generate_and_score_completions builds), float64, written out."""
@@ -42,7 +45,9 @@ def _trl_loss(new, old, sampling, adv, mask, loss_type, level, is_mode, ga = 1, 
         diff = torch.nan_to_num((old - sampling) * mask, nan = 0.0)
         if is_mode.startswith("sequence"):
             diff = diff.sum(-1, keepdim = True)
-        ratio = torch.exp(diff)
+        # grpo_compute_loss bounds the IS log ratio to +-20 like verl's SAFETY_BOUND (#2818); TRL does not. Only the lower
+        # bound changes a result here (d = +20 / +88): above +20 the clip_max = 3 truncation or mask already decides.
+        ratio = torch.exp(torch.clamp(diff, min = -_IS_LOG_RATIO_BOUND, max = _IS_LOG_RATIO_BOUND))
         if is_mode.endswith("truncate"):
             ratio = torch.clamp(ratio, min = clip_min, max = clip_max)
         else:
@@ -180,13 +185,14 @@ def test_keep_rows_helper():
     assert rr.grpo_zero_advantage_keep(adv, 6).tolist() == [1, 3]
     # Whole groups only (PrefixGrouper layout): group [0, 1] has a nonzero row, [4, 5] is all zero.
     assert rr.grpo_zero_advantage_keep(adv, 6, group_size = 2).tolist() == [0, 1, 2, 3]
-    # Every row zero: one row is still scored, so the forward / backward run.
-    assert rr.grpo_zero_advantage_keep(torch.zeros(4), 4).tolist() == [0]
+    assert rr.grpo_zero_advantage_keep(torch.zeros(4), 4).tolist() == [0, 1]
     # Nothing to drop, NaN is not zero, a near zero is not zero, token-level advantages need all zeros.
     assert rr.grpo_zero_advantage_keep(torch.ones(3), 3) is None
-    assert rr.grpo_zero_advantage_keep(torch.tensor([float("nan"), 0.0]), 2).tolist() == [0]
-    assert rr.grpo_zero_advantage_keep(torch.tensor([1e-30, 0.0]), 2).tolist() == [0]
-    assert rr.grpo_zero_advantage_keep(torch.tensor([[0.0, 0.0], [0.0, 1.0]]), 2).tolist() == [1]
+    assert rr.grpo_zero_advantage_keep(torch.tensor([float("nan"), 0.0, 0.0]), 3).tolist() == [0, 1]
+    assert rr.grpo_zero_advantage_keep(torch.tensor([1e-30, 0.0, 0.0]), 3).tolist() == [0, 1]
+    assert rr.grpo_zero_advantage_keep(torch.tensor([[0.0, 0.0], [0.0, 1.0], [0.0, 0.0]]), 3).tolist() == [0, 1]
+    # Two rows: a second row is always kept, so nothing is dropped.
+    assert rr.grpo_zero_advantage_keep(torch.tensor([1e-30, 0.0]), 2) is None
     assert rr.grpo_zero_advantage_keep(torch.zeros(3), 4) is None
     assert rr.grpo_zero_advantage_keep(None, 4) is None
 
@@ -361,13 +367,14 @@ def test_accumulated_loss_keeps_whole_groups_for_the_prefix_grouper(monkeypatch)
     adv = torch.tensor([0.0, 1.0, 0.0, 0.0, 0.0, 0.0])   # row 0 is zero inside a non-degenerate group
     _, _, calls, _ = _run(monkeypatch, adv, use_vllm = False, correction = False, prefix_grouper = "1")
     assert calls == [2]
+    # One scored row keeps a zero-advantage partner.
     _, _, calls, _ = _run(monkeypatch, adv, use_vllm = False, correction = False, prefix_grouper = "0")
-    assert calls == [1]
+    assert calls == [2]
 
 
-def test_all_rows_zero_still_runs_one_row(monkeypatch):
+def test_all_rows_zero_still_runs_two_rows(monkeypatch):
     out, grads, calls, _ = _run(monkeypatch, torch.zeros(6), old = _score_old(_Model()))
-    assert calls == [1]
+    assert calls == [2]
     assert float(out[0]) == 0.0 and all(float(g.abs().sum()) == 0.0 for g in grads.values())
 
 

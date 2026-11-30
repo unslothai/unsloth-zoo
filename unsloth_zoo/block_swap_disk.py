@@ -21,28 +21,45 @@ exactly like its slot on the card, in the weights' own storage format (4-bit, pa
 A fetch reads the layer with O_DIRECT, so no page cache competes with the pinned host tier, into a small pinned
 staging ring on worker threads, then copies it to the card's slot on the swap's copy stream.
 Only used where host RAM would otherwise refuse the offload; UNSLOTH_OFFLOAD_DISK=0 restores that refusal.
+
+When the spill directory has no room, weights whose bytes are already in a safetensors file of the model's
+checkpoint (as loaded, not transformed) are not copied: CheckpointRegion serves them from the shard files in place,
+matched and verified byte for byte once when the layer goes to disk. Only weights the loader changed (a quantization,
+a fused or transposed tensor) are then spilled. The spill stays the default where it fits: its aligned reads were
+0.5% faster per step on a disk-bound run. UNSLOTH_OFFLOAD_DISK_INPLACE=1 reads in place whenever possible,
+=buffered the same without O_DIRECT, =0 never.
 """
 
 import os
 import sys
 import threading
 import time
+import weakref
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 
 import torch
+from unsloth_zoo.rocm_build import is_rocm_torch
 
 __all__ = [
     "disk_tier_enabled",
     "disk_tier_reason",
     "host_limit_bytes",
     "SpillFile",
+    "StripedSpill",
     "DiskTier",
     "DiskRef",
     "spill_params",
+    "live_spill",
     "placeholder_like",
     "disk_ref",
     "read_bytes",
+    "consume_cuda_error",
+    "inplace_reason",
+    "CheckpointIndex",
+    "CheckpointRegion",
+    "checkpoint_index",
+    "inplace_region",
 ]
 
 ALIGN = 4096
@@ -51,6 +68,7 @@ _DIR_ENV = "UNSLOTH_OFFLOAD_DISK_DIR"
 _LIMIT_ENV = "UNSLOTH_OFFLOAD_HOST_LIMIT"
 _QD_ENV = "UNSLOTH_OFFLOAD_DISK_QD"
 _CHUNK_ENV = "UNSLOTH_OFFLOAD_DISK_CHUNK_MB"
+_INPLACE_ENV = "UNSLOTH_OFFLOAD_DISK_INPLACE"
 _WRITE_CHUNK = 64 << 20
 _MARGIN_BYTES = 2 << 30
 # Filesystems that live in RAM: spilling there costs the RAM it is meant to save.
@@ -59,6 +77,65 @@ _RAM_FS = {"tmpfs", "ramfs", "devtmpfs", "hugetlbfs", "squashfs", "proc", "sysfs
 
 def _round_up(n, a = ALIGN):
     return -(-int(n) // a) * a
+
+
+_GET_LAST_ERROR = []
+
+
+def _resolve_get_last_error():
+    """cudaGetLastError (hipGetLastError on ROCm) of the runtime torch already loaded; torch does not expose it."""
+    import ctypes
+    hip = is_rocm_torch(torch)
+    sym = "hipGetLastError" if hip else "cudaGetLastError"
+    if sys.platform == "win32":
+        import glob
+        # torch's wheels ship the runtime DLL next to torch's own; loading it again returns the mapped module.
+        pattern = "amdhip64*.dll" if hip else "cudart64_*.dll"
+        for path in sorted(glob.glob(os.path.join(os.path.dirname(torch.__file__), "lib", pattern))):
+            fn = getattr(ctypes.CDLL(path), sym, None)
+            if fn is not None:
+                return fn
+        return None
+    # Through torch's own extension first (its dependency tree only): a global lookup could reach a second
+    # libcudart that another package or LD_PRELOAD mapped.
+    fn = getattr(ctypes.CDLL(torch._C.__file__), sym, None)
+    if fn is not None:
+        return fn
+    lib = "libamdhip64.so" if hip else "libcudart.so"
+    major = (getattr(torch.version, "hip" if hip else "cuda", None) or "").split(".")[0]
+    mapped = []
+    try:
+        with open("/proc/self/maps", encoding = "utf-8") as maps:
+            for ln in maps:
+                path = ln.split()[-1]
+                if lib in os.path.basename(path) and path not in mapped:
+                    mapped.append(path)
+    except OSError:
+        pass
+    own = [p for p in mapped if os.path.basename(p).startswith(f"{lib}.{major}")] if major else []
+    for path in own or mapped:
+        fn = getattr(ctypes.CDLL(path), sym, None)
+        if fn is not None:
+            return fn
+    # No /proc (or a static runtime): torch usually loads the runtime globally.
+    return getattr(ctypes.CDLL(None), sym, None)
+
+
+def consume_cuda_error():
+    """Clear this thread's pending CUDA / HIP error after a handled failure (a refused cudaHostRegister or
+    cudaHostUnregister): left pending, the thread's next kernel launch raises it. Never raises."""
+    try:
+        if not _GET_LAST_ERROR:
+            import ctypes
+            fn = _resolve_get_last_error()
+            if fn is None:
+                return
+            fn.argtypes = []
+            fn.restype = ctypes.c_int
+            _GET_LAST_ERROR.append(fn)
+        _GET_LAST_ERROR[0]()
+    except Exception:  # no runtime symbol (CPU build): nothing is pending
+        pass
 
 
 def disk_tier_reason():
@@ -190,8 +267,12 @@ class _HostBuf:
         if pin and nbytes and torch.cuda.is_available() and os.environ.get("UNSLOTH_DISABLE_PINNED_MEMORY", "0") != "1":
             try:
                 cudart = torch.cuda.cudart()
-                if hasattr(cudart, "cudaHostRegister") and int(cudart.cudaHostRegister(self.view.data_ptr(), nbytes, 1)) == 0:
-                    self.ptr = self.view.data_ptr()
+                if hasattr(cudart, "cudaHostRegister"):
+                    if int(cudart.cudaHostRegister(self.view.data_ptr(), nbytes, 1)) == 0:
+                        self.ptr = self.view.data_ptr()
+                    else:
+                        # The refusal stays this thread's pending error; the next kernel launch would raise it.
+                        consume_cuda_error()
             except Exception:
                 self.ptr = None
 
@@ -202,7 +283,9 @@ class _HostBuf:
     def __del__(self):
         if self.ptr is not None:
             try:
-                torch.cuda.cudart().cudaHostUnregister(self.ptr)
+                if int(torch.cuda.cudart().cudaHostUnregister(self.ptr)) != 0:
+                    # As a refused register: pending on whichever thread dropped the last reference.
+                    consume_cuda_error()
             except Exception:
                 pass
             self.ptr = None
@@ -217,11 +300,13 @@ def _aligned_empty(nbytes, pin):
 class DiskRef:
     """Where one spilled weight lives: (file, byte offset, bytes) plus the shape and dtype it had, and the
     placeholder its parameter holds until BlockSwap takes it over (one element, expanded to the shape)."""
-    __slots__ = ("store", "offset", "nbytes", "shape", "dtype", "placeholder")
+    __slots__ = ("store", "offset", "nbytes", "shape", "dtype", "placeholder", "region")
 
-    def __init__(self, store, offset, nbytes, shape, dtype, placeholder = None):
+    def __init__(self, store, offset, nbytes, shape, dtype, placeholder = None, region = None):
         self.store, self.offset, self.nbytes = store, int(offset), int(nbytes)
         self.shape, self.dtype, self.placeholder = tuple(shape), dtype, placeholder
+        # Bytes of the region this weight was spilled in (a load-time spill), else None.
+        self.region = region
 
 
 def placeholder_like(t):
@@ -277,13 +362,19 @@ class SpillFile:
             self._bounce = _aligned_empty(_WRITE_CHUNK, pin = torch.cuda.is_available())
         return self._bounce[1]
 
-    def write_region(self, pieces, region_bytes):
+    def write_region(self, pieces, region_bytes, at = None):
         """Append one region of `region_bytes`: `pieces` [(tensor, offset in region)] laid back to back, the gaps
-        zeroed. Returns the region's file offset (ALIGN aligned)."""
+        zeroed. Returns the region's file offset (ALIGN aligned). `at` rewrites a region already in the file
+        there instead (the caller keeps it no longer than the region it replaces)."""
+        total = _round_up(region_bytes)
         with self.lock:
-            base = self.size
-            total = _round_up(region_bytes)
-            self.size = base + total
+            if at is None:
+                base = self.size
+                self.size = base + total
+            else:
+                base = int(at)
+                if base % ALIGN or base + total > self.size:
+                    raise ValueError("Unsloth: a spill file rewrite must stay inside an aligned region already written.")
         flat = []
         for t, off in pieces:
             src = t.detach()
@@ -307,7 +398,8 @@ class SpillFile:
             while done < n:
                 done += os.pwrite(self.fd, mv[done:], base + pos + done)
             pos += n
-        self.written += total
+        if at is None:
+            self.written += total
         return base
 
     def read(self, offset, dst):
@@ -325,37 +417,390 @@ class SpillFile:
             except (AttributeError, OSError):
                 pass
 
-    def close(self):
+    def close(self, _close = os.close):
+        # `_close` is bound at definition: __del__ can run at interpreter exit, after `os` is torn down.
         fd, self.fd = getattr(self, "fd", None), None
+        self._bounce = None
         if fd is not None:
             try:
-                os.close(fd)
+                _close(fd)
             except OSError:
                 pass
 
     def __del__(self):
-        self.close()
+        try:
+            self.close()
+        except Exception:
+            pass
 
 
+# [weakref to the shared SpillFile]. Weak: the file (unlinked, so its blocks) and its bounce buffer go with the last
+# DiskRef / block / BlockSwap that uses it, not at process exit.
 _SPILL = []
 
 
+def live_spill():
+    """The process's shared spill file while some model still uses it, else None."""
+    store = _SPILL[0]() if _SPILL else None
+    if store is None or store.fd is None:
+        _SPILL[:] = []
+        return None
+    return store
+
+
+def _has_room(directory, need_bytes):
+    try:
+        st = os.statvfs(directory)
+    except (OSError, AttributeError):  # no statvfs off POSIX: as before, trust the first check
+        return True
+    return st.f_bavail * st.f_frsize >= need_bytes + _MARGIN_BYTES
+
+
+# Striping ---------------------------------------------------------------------------------------------------------
+# Every spilled region can be split over several local disks, each read on its own threads, so a block arrives at
+# their summed bandwidth (Colab A100 High-RAM: local NVMe 0.74 GB/s + boot persistent disk 0.38 GB/s, 1.12 together).
+# Auto: only beside a primary spill directory on a real block device, only other real block devices (a different
+# disk, rw, room for their share), split by each one's measured O_DIRECT read speed. 0 = one file; a list of
+# directories (os.pathsep separated) stripes over exactly those.
+_STRIPE_ENV = "UNSLOTH_OFFLOAD_DISK_STRIPE"
+# A disk slower than this share of the summed speed is left out: its part would finish last.
+_STRIPE_MIN_SHARE = 0.15
+_PROBE_BYTES = 512 << 20
+_PROBE_SPEEDS = {}
+# A disk added beside the primary is often the boot disk, which also holds the user's files (checkpoints, the
+# Hugging Face cache): its share is taken only while this much of it stays free after.
+_STRIPE_KEEP_FREE_BYTES = 20 << 30
+_STRIPE_KEEP_FREE_FRACTION = 0.10
+
+
+def _keeps_free(directory, need_bytes):
+    """True when `directory` holds `need_bytes` and still keeps the larger of 20 GiB or 10% of its disk free."""
+    try:
+        st = os.statvfs(directory)
+    except (OSError, AttributeError):
+        return False
+    keep = max(_STRIPE_KEEP_FREE_BYTES, int(_STRIPE_KEEP_FREE_FRACTION * st.f_blocks * st.f_frsize))
+    return st.f_bavail * st.f_frsize >= need_bytes + keep
+
+
+def _block_disk(source):
+    """The whole disk behind a /dev block source (a partition maps to its parent), or None if not a block device."""
+    if not source or not source.startswith("/dev/") or source.startswith("/dev/loop"):
+        return None
+    name = os.path.basename(os.path.realpath(source))
+    sysdir = os.path.realpath(os.path.join("/sys/class/block", name))
+    if os.path.exists(os.path.join(sysdir, "partition")):
+        return os.path.basename(os.path.dirname(sysdir))
+    return name
+
+
+def _mounts():
+    """[(mount point, fs type, source, options)] from /proc/mounts."""
+    out = []
+    try:
+        with open("/proc/mounts", "r", encoding = "utf-8", errors = "replace") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) >= 4:
+                    out.append((parts[1].replace("\\040", " "), parts[2], parts[0], parts[3].split(",")))
+    except OSError:
+        pass
+    return out
+
+
+def _dev(path):
+    return os.stat(path).st_dev
+
+
+def _real_disk_dir(directory):
+    """The disk name when `directory` sits on a real local block device (no overlay, loop, network or RAM fs)."""
+    kind, source = _fs_source(directory)
+    if kind is None or kind in _LAYERED_FS or kind in _RAM_FS:
+        return None
+    return _block_disk(source)
+
+
+def _stripe_candidates(primary):
+    """Directories on other real local disks than the primary's, one per disk (directory mounts only)."""
+    disk = _real_disk_dir(primary)
+    if disk is None:
+        return []
+    try:
+        seen_dev = {_dev(primary)}
+    except OSError:
+        return []
+    seen_disk, out = {disk}, []
+    for mnt, kind, source, opts in _mounts():
+        if "rw" not in opts or kind in _LAYERED_FS or kind in _RAM_FS:
+            continue
+        d = _block_disk(source)
+        if d is None or d in seen_disk:
+            continue
+        try:
+            dev = _dev(mnt)
+            if not os.path.isdir(mnt) or dev in seen_dev or not os.access(mnt, os.W_OK):
+                continue
+        except OSError:
+            continue
+        seen_disk.add(d)
+        seen_dev.add(dev)
+        out.append(mnt)
+    return out
+
+
+def _read_speed(directory):
+    """O_DIRECT read GB/s of a fresh file in `directory` (64 MiB reads, 4 in flight, as the disk tier reads), or
+    None where O_DIRECT is refused. Measured once per directory per process."""
+    if directory in _PROBE_SPEEDS:
+        return _PROBE_SPEEDS[directory]
+    speed = None
+    try:
+        f = SpillFile(_PROBE_BYTES, directory = directory)
+        try:
+            if f.direct:
+                chunk = 64 << 20
+                owner, buf = _aligned_empty(chunk * 4, pin = False)
+                buf.fill_(0x5A)
+                for off in range(0, _PROBE_BYTES, chunk * 4):
+                    f.write_region([(buf, 0)], chunk * 4)
+                t0 = time.perf_counter()
+                with ThreadPoolExecutor(max_workers = 4) as ex:
+                    list(ex.map(lambda k: f.read(k * chunk, buf[(k % 4) * chunk:(k % 4 + 1) * chunk]),
+                                range(_PROBE_BYTES // chunk)))
+                speed = _PROBE_BYTES / 1e9 / max(time.perf_counter() - t0, 1e-6)
+                del owner, buf
+        finally:
+            f.close()
+    except OSError:
+        speed = None
+    _PROBE_SPEEDS[directory] = speed
+    return speed
+
+
+def _stripe_dirs(need_bytes):
+    """[(directory, weight)] to spill `need_bytes` over; one entry = no striping (today's single file)."""
+    value = os.environ.get(_STRIPE_ENV, "auto").strip()
+    low = value.lower()
+    if low in ("0", "false", "no", "off", "never"):
+        return [(pick_spill_dir(need_bytes), 1.0)]
+    if low in ("", "1", "auto", "true", "yes", "on"):
+        primary = pick_spill_dir(need_bytes)
+        if os.environ.get(_DIR_ENV, "").strip():
+            return [(primary, 1.0)]
+        dirs = [primary] + _stripe_candidates(primary)
+    else:
+        dirs = [d for d in value.split(os.pathsep) if d]
+        primary = dirs[0]
+    if len(dirs) == 1:
+        return [(primary, 1.0)]
+    speeds = [(d, _read_speed(d)) for d in dirs]
+    speeds = [(d, v) for d, v in speeds if v]
+    if not speeds or speeds[0][0] != primary:
+        return [(primary, 1.0)]
+    total = sum(v for _, v in speeds)
+    speeds = [(d, v) for d, v in speeds if d == primary or v >= _STRIPE_MIN_SHARE * total]
+    # Each added disk needs room for its share of the spill plus its free floor. Dropping one raises the others'
+    # shares, so check again until every disk left holds its final share (the primary holds the whole spill).
+    while True:
+        total = sum(v for _, v in speeds)
+        keep = [(d, v) for d, v in speeds if d == primary or _keeps_free(d, int(need_bytes * v / total))]
+        if len(keep) == len(speeds):
+            return [(d, v / total) for d, v in speeds]
+        speeds = keep
+
+
+class StripedSpill:
+    """A spill file split over several disks: each region is cut into per-file parts sized by the disks' read
+    speeds (ALIGN aligned), so its parts finish reading at about the same time. Same interface as SpillFile;
+    `extents` tells the disk tier which file serves which bytes, so each file is read on its own threads."""
+
+    direct = True
+
+    def __init__(self, dirs_weights, need_bytes):
+        self.files = []
+        try:
+            for d, w in dirs_weights:
+                self.files.append(SpillFile(int(need_bytes * w) + ALIGN, directory = d))
+        except BaseException:
+            for f in self.files:
+                f.close()
+            raise
+        self.weights = [w for _, w in dirs_weights]
+        self.direct = all(f.direct for f in self.files)
+        self.directory = " + ".join(f.directory for f in self.files)
+        self.size = 0
+        self.lock = threading.Lock()
+        # Region base -> [(file, file offset, region offset, bytes)]; regions are disjoint virtual ranges.
+        self.regions = {}
+        self.bases = []
+
+    @property
+    def fd(self):
+        return None if any(f.fd is None for f in self.files) else self.files[0].fd
+
+    @property
+    def written(self):
+        return sum(f.written for f in self.files)
+
+    def has_room(self, need_bytes):
+        return all((_has_room if k == 0 else _keeps_free)(f.directory, int(need_bytes * w))
+                   for k, (f, w) in enumerate(zip(self.files, self.weights)))
+
+    def _split(self, total, caps = None):
+        """Bytes per file for `total` (ALIGN multiples summing to it), by weight, each at most caps[i]."""
+        k = len(self.files)
+        caps = caps or [None] * k
+        parts = [0] * k
+        left = total
+        for i in range(k - 1):
+            n = min(left, int(total * self.weights[i]) // ALIGN * ALIGN)
+            if caps[i] is not None:
+                n = min(n, caps[i])
+            parts[i] = n
+            left -= n
+        parts[-1] = left
+        # Over a cap (a rewrite into shorter old parts): move the excess to files with room left.
+        for i in range(k):
+            if caps[i] is not None and parts[i] > caps[i]:
+                extra, parts[i] = parts[i] - caps[i], caps[i]
+                for j in range(k):
+                    room = (caps[j] - parts[j]) if caps[j] is not None else extra
+                    m = min(extra, max(0, room))
+                    parts[j] += m
+                    extra -= m
+                if extra:
+                    raise ValueError("Unsloth: a striped spill rewrite is longer than the region it replaces.")
+        return parts
+
+    @staticmethod
+    def _shift(pieces, delta):
+        return [(t, off - delta) for t, off in pieces]
+
+    def write_region(self, pieces, region_bytes, at = None):
+        total = _round_up(region_bytes)
+        if at is not None and int(at) in self.regions:
+            # A whole region rewritten shorter (an encoding over the raw bytes): re-split it by weight inside
+            # its old parts, so the files stay balanced.
+            base = int(at)
+            old = self.regions[base]
+            caps = [sum(n for f, _, _, n in old if f is g) for g in self.files]
+            first = {}
+            for f, foff, _, n in old:
+                first.setdefault(id(f), foff)
+            parts = self._split(total, caps)
+            ext, voff = [], 0
+            for f, n in zip(self.files, parts):
+                if n:
+                    foff = first[id(f)]
+                    f.write_region(self._shift(pieces, voff), n, at = foff)
+                    ext.append((f, foff, voff, n))
+                    voff += n
+            with self.lock:
+                self.regions[base] = ext
+            return base
+        if at is not None:
+            # A sub-range of a region (a tail the load-time spill reserved): written through its current extents.
+            at = int(at)
+            for f, foff, lo, n in self.extents(at, total):
+                f.write_region(self._shift(pieces, lo), n, at = foff)
+            return at
+        with self.lock:
+            base = self.size
+            self.size += total
+            self.bases.append(base)
+        ext, voff = [], 0
+        for f, n in zip(self.files, self._split(total)):
+            if n:
+                foff = f.write_region(self._shift(pieces, voff), n)
+                ext.append((f, foff, voff, n))
+                voff += n
+        with self.lock:
+            self.regions[base] = ext
+        return base
+
+    def extents(self, offset, nbytes):
+        """[(file, file offset, offset relative to `offset`, bytes)] covering [offset, offset + nbytes); bytes no
+        part maps (past a shortened rewrite) are absent and read as zeros."""
+        import bisect
+        end, out = offset + nbytes, []
+        k = max(0, bisect.bisect_right(self.bases, offset) - 1)
+        for base in self.bases[k:]:
+            if base >= end:
+                break
+            for f, foff, v, n in self.regions.get(base, ()):
+                lo, hi = max(base + v, offset), min(base + v + n, end)
+                if lo < hi:
+                    out.append((f, foff + lo - base - v, lo - offset, hi - lo))
+        return out
+
+    def read(self, offset, dst):
+        n = dst.numel()
+        covered = []
+        for f, foff, rel, m in self.extents(offset, n):
+            f.read(foff, dst[rel:rel + m])
+            covered.append((rel, rel + m))
+        pos = 0
+        for lo, hi in sorted(covered):
+            if lo > pos:
+                dst[pos:lo].zero_()
+            pos = max(pos, hi)
+        if pos < n:
+            dst[pos:].zero_()
+
+    def close(self):
+        for f in self.files:
+            f.close()
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+def _new_spill(need_bytes):
+    dirs = _stripe_dirs(need_bytes)
+    if len(dirs) == 1:
+        return SpillFile(need_bytes, directory = dirs[0][0])
+    return StripedSpill(dirs, need_bytes)
+
+
 def _shared_spill(need_bytes):
-    """One spill file per process: layers spilled at load and at install share it."""
-    if not _SPILL or _SPILL[0].fd is None:
-        _SPILL[:] = [SpillFile(need_bytes)]
-    return _SPILL[0]
+    """One spill file per process: layers spilled at load and at install share it. Reused only while its directory
+    still holds `need_bytes` plus the margin; else a fresh pick (another directory, or the refusal)."""
+    store = live_spill()
+    room = (store.has_room(need_bytes) if isinstance(store, StripedSpill) else _has_room(store.directory, need_bytes)) \
+        if store is not None else False
+    if not room:
+        store = _new_spill(need_bytes)
+        _SPILL[:] = [weakref.ref(store)]
+    return store
 
 
-def spill_params(params, layout, region_bytes, need_bytes = None, store = None):
+def spill_params(params, layout, region_bytes, need_bytes = None, store = None, index = None):
     """Write `params` (at their `layout` offsets in one region) to the spill file and turn each into a one-element
-    placeholder tagged with its DiskRef. The originals' storages go once nothing else holds them."""
-    store = store or _shared_spill(need_bytes if need_bytes is not None else region_bytes)
-    base = store.write_region([(p.data, off) for p, off in zip(params, layout)], region_bytes)
+    placeholder tagged with its DiskRef. The originals' storages go once nothing else holds them. With a checkpoint
+    `index`, weights found in its files byte for byte are served from there instead (only the rest is written)."""
+    base = 0
+    if store is None and index is not None and not inplace_always():
+        # The spill where it fits (its aligned reads are a little faster); in place only when it does not.
+        try:
+            store = _shared_spill(need_bytes if need_bytes is not None else region_bytes)
+        except ValueError:
+            store = None
+        else:
+            index = None
+    if store is None and index is not None:
+        store = inplace_region(index, params, layout, region_bytes)
+    if store is None:
+        store = _shared_spill(need_bytes if need_bytes is not None else region_bytes)
+        base = store.write_region([(p.data, off) for p, off in zip(params, layout)], region_bytes)
+    elif not isinstance(store, CheckpointRegion):
+        base = store.write_region([(p.data, off) for p, off in zip(params, layout)], region_bytes)
     with torch.no_grad():
         for p, off in zip(params, layout):
             hold = placeholder_like(p.data)
-            ref = DiskRef(store, base + off, p.data.nbytes, p.data.shape, p.data.dtype, hold)
+            ref = DiskRef(store, base + off, p.data.nbytes, p.data.shape, p.data.dtype, hold, region = region_bytes)
             p.data = hold
             p._unsloth_disk = ref
     return store, base
@@ -392,6 +837,9 @@ class DiskTier:
         self.inflight = deque()                    # blocks being read (or read, card copy not enqueued yet)
         self.orphans = []                          # (staging slot, futures) of reads whose block was evicted
         self.pool = ThreadPoolExecutor(max_workers = _qd(), thread_name_prefix = "unsloth_disk")
+        # A striped spill's files each get their own readers, so every disk works on every block.
+        self.pools = {}
+        self.file_bytes = {}
         self.chunk = _chunk()
         self.reads = 0
         self.read_bytes = 0
@@ -402,23 +850,48 @@ class DiskTier:
     def host_bytes(self):
         return sum(r[1].numel() for r in self.ring)
 
-    def _read_run(self, store, offset, dst):
+    def _read_run(self, store, offset, dst, key = None):
         t0 = time.perf_counter()
         store.read(offset, dst)
         dt = (time.perf_counter() - t0) * 1000.0
         with self._lock:
             self.read_ms += dt
             self.read_bytes += dst.numel()
+            if key is not None:
+                self.file_bytes[key] = self.file_bytes.get(key, 0) + dst.numel()
+
+    def _pool_for(self, f):
+        pool = self.pools.get(id(f))
+        if pool is None:
+            pool = self.pools[id(f)] = (ThreadPoolExecutor(max_workers = _qd(), thread_name_prefix = "unsloth_disk"), f)
+        return pool[0]
 
     def _start(self, block, sid):
         block.stage = sid
         stage = self.ring[sid][1]
         futs = []
+        store = block.disk_store
         for file_off, length, stage_off in block.disk_runs:
+            if isinstance(store, StripedSpill):
+                # Each file's part in chunks on that file's readers, submitted round robin across the files.
+                queues = []
+                for f, foff, rel, m in store.extents(file_off, length):
+                    q, pos = [], 0
+                    while pos < m:
+                        n = min(self.chunk, m - pos)
+                        q.append((f, foff + pos, stage[stage_off + rel + pos:stage_off + rel + pos + n]))
+                        pos += n
+                    queues.append(q)
+                for k in range(max((len(q) for q in queues), default = 0)):
+                    for q in queues:
+                        if k < len(q):
+                            f, off, dst = q[k]
+                            futs.append(self._pool_for(f).submit(self._read_run, f, off, dst, f.directory))
+                continue
             pos = 0
             while pos < length:
                 n = min(self.chunk, length - pos)
-                futs.append(self.pool.submit(self._read_run, block.disk_store, file_off + pos,
+                futs.append(self.pool.submit(self._read_run, store, file_off + pos,
                                              stage[stage_off + pos:stage_off + pos + n]))
                 pos += n
         block.disk_futs = futs
@@ -459,15 +932,29 @@ class DiskTier:
         """Enqueue the staging -> slot copy of a block whose read finished; frees its staging slot after it."""
         stage = self.ring[block.stage][1]
         bufs, _ = block.slot
+        codecs = getattr(block, "codec", None) or {}
         for d, event in block.events.items():
             stream = block.streams[d]
             stream.wait_event(block.disk_ready[d])
+            # The slot may still be written by a decode into it from a block stolen or reset mid-step.
+            fences = getattr(block, "fences", None)
+            ev = fences.pop(bufs[d].data_ptr(), None) if fences else None
+            if ev is not None:
+                stream.wait_event(ev)
+            c = codecs.get(d)
             with torch.cuda.stream(stream):
                 if block.t_copy is not None:
                     block.t_copy[d].record(stream)
-                n = block.sizes[d]
-                bufs[d][:n].copy_(stage[:n], non_blocking = True)
-                event.record(stream)
+                if c is None:
+                    n = block.sizes[d]
+                    bufs[d][:n].copy_(stage[:n], non_blocking = True)
+                    event.record(stream)
+            if c is not None:
+                # Stored encoded (lossless): the encoded bytes go over the bus and decode into the slot on the card.
+                block.decoders[d].fetch(c, stage[:c.nbytes], bufs[d], stream, event)
+                fences = getattr(block, "fences", None)
+                if fences is not None:
+                    fences[bufs[d].data_ptr()] = event
         done = torch.cuda.Event()
         done.record(block.streams[next(iter(block.events))])
         self.slot_done[block.stage] = done
@@ -550,6 +1037,9 @@ class DiskTier:
         except Exception:
             pass
         self.pool.shutdown(wait = True)
+        for pool, _ in self.pools.values():
+            pool.shutdown(wait = True)
+        self.pools = {}
         self.ring = []
 
 
@@ -561,3 +1051,364 @@ def read_bytes(store, offset, nbytes):
     owner, buf = _aligned_empty(max(hi - lo, ALIGN), pin = False)
     store.read(lo, buf[:hi - lo] if hi > lo else buf)
     return buf[offset - lo:offset - lo + nbytes], owner
+
+
+# In-place reads from the checkpoint --------------------------------------------------------------------------------
+
+_FP_BYTES = 16                 # prefix of each checkpoint tensor used to find candidates
+_VERIFY_CHUNK = 64 << 20
+_MAX_CANDIDATES = 8            # tensors with the same prefix tried per position (repeated content)
+
+
+def inplace_always():
+    """UNSLOTH_OFFLOAD_DISK_INPLACE=1 / buffered: read in place even when the spill directory has room."""
+    return os.environ.get(_INPLACE_ENV, "auto").strip().lower() in ("1", "true", "yes", "on", "always", "buffered")
+
+
+def inplace_reason():
+    """Why disk-tier weights cannot be read in place from the checkpoint here, or None."""
+    value = os.environ.get(_INPLACE_ENV, "auto").strip().lower()
+    if value in ("0", "false", "no", "off", "never"):
+        return f"{_INPLACE_ENV}=0"
+    return disk_tier_reason()
+
+
+def _safetensors_entries(path):
+    """[(absolute data offset, nbytes)] of a safetensors file's tensors, from its header (u64 length + JSON)."""
+    import json
+    import struct
+    with open(path, "rb") as f:
+        head = f.read(8)
+        if len(head) != 8:
+            return []
+        (n,) = struct.unpack("<Q", head)
+        if n <= 0 or n > (256 << 20):
+            return []
+        meta = json.loads(f.read(n))
+    out = []
+    for name, info in meta.items():
+        if name == "__metadata__" or not isinstance(info, dict):
+            continue
+        lo, hi = (int(x) for x in info.get("data_offsets", (0, 0)))
+        if hi > lo:
+            out.append((8 + n + lo, hi - lo))
+    return out
+
+
+_BOUNCE_BYTES = 16 << 20
+_BOUNCE = threading.local()
+
+
+def _bounce():
+    """This reader thread's aligned host buffer for O_DIRECT reads of unaligned file ranges."""
+    buf = getattr(_BOUNCE, "buf", None)
+    if buf is None:
+        buf = _BOUNCE.buf = _aligned_empty(_BOUNCE_BYTES, pin = False)
+    return buf[1]
+
+
+class _CkptFile:
+    """One checkpoint shard, opened read only. Training reads go through O_DIRECT (aligned superset into a bounce
+    buffer, then the wanted bytes copied out), as the spill file does, so no page cache competes with the host
+    tier; buffered with the pages dropped behind each read where O_DIRECT is refused or only page cache anyway."""
+    __slots__ = ("path", "fd", "dfd", "size", "__weakref__")
+
+    def __init__(self, path):
+        self.path = path
+        self.fd = os.open(path, os.O_RDONLY)
+        self.size = os.fstat(self.fd).st_size
+        self.dfd = None
+        if os.environ.get(_INPLACE_ENV, "auto").strip().lower() != "buffered" and not _layered(path):
+            try:
+                self.dfd = os.open(path, os.O_RDONLY | os.O_DIRECT)
+            except (OSError, AttributeError):
+                self.dfd = None
+
+    def _pread_full(self, fd, offset, mv, need):
+        """Read until `need` bytes are in `mv` (fewer only at end of file). Returns the count."""
+        done = 0
+        while done < need:
+            got = os.preadv(fd, [mv[done:]], offset + done)
+            if got <= 0:
+                break
+            done += got
+        return done
+
+    def _read_direct(self, offset, dst):
+        n = dst.numel()
+        bounce = _bounce()
+        end = offset + n
+        pos = offset - offset % ALIGN
+        while pos < end:
+            span = min(bounce.numel(), _round_up(end) - pos)
+            got = self._pread_full(self.dfd, pos, memoryview(bounce.numpy())[:span], span)
+            lo, hi = max(pos, offset), min(pos + got, end)
+            if hi <= lo:
+                raise OSError(f"Unsloth: short read from the checkpoint file {self.path} at {pos}")
+            dst[lo - offset:hi - offset].copy_(bounce[lo - pos:hi - pos])
+            pos += span
+
+    def read_into(self, offset, dst, drop = False):
+        """Fill uint8 `dst` from `offset`. `drop` (training reads): O_DIRECT, or the read pages dropped after."""
+        n = dst.numel()
+        if drop and self.dfd is not None:
+            try:
+                return self._read_direct(offset, dst)
+            except OSError as e:
+                if getattr(e, "errno", None) != 22:  # EINVAL: O_DIRECT accepted at open, refused per read
+                    raise
+                fd, self.dfd = self.dfd, None
+                os.close(fd)
+        if self._pread_full(self.fd, offset, memoryview(dst.numpy()), n) < n:
+            raise OSError(f"Unsloth: short read from the checkpoint file {self.path} at {offset}")
+        if drop:
+            # Training reads every disk layer twice a step: keep the page cache for the host tier.
+            try:
+                os.posix_fadvise(self.fd, offset, n, os.POSIX_FADV_DONTNEED)
+            except (AttributeError, OSError):
+                pass
+
+    def close(self, _close = os.close):
+        for attr in ("fd", "dfd"):
+            fd = getattr(self, attr, None)
+            setattr(self, attr, None)
+            if fd is not None:
+                try:
+                    _close(fd)
+                except OSError:
+                    pass
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+class CheckpointIndex:
+    """The tensors of a model's safetensors files: where each one's bytes start, found by their first bytes."""
+
+    def __init__(self, paths):
+        self.files, self.entries = [], []
+        self.directory = os.path.dirname(os.path.abspath(paths[0])) if paths else None
+        for path in paths:
+            try:
+                entries = _safetensors_entries(path)
+                f = _CkptFile(path) if entries else None
+            except (OSError, ValueError):
+                continue
+            if f is None:
+                continue
+            self.files.append(f)
+            self.entries += [(f, off, n) for off, n in entries if n >= _FP_BYTES and off + n <= f.size]
+        self._fp = None
+        self._scratch = None
+        self.verified_bytes = 0
+
+    def _fingerprints(self):
+        if self._fp is None:
+            fp, key = {}, torch.empty(_FP_BYTES, dtype = torch.uint8)
+            for f, off, n in self.entries:
+                f.read_into(off, key)
+                fp.setdefault(key.numpy().tobytes(), []).append((f, off, n))
+            self._fp = fp
+        return self._fp
+
+    def _equal(self, f, offset, flat):
+        """File bytes at `offset` equal uint8 `flat` (any device), compared in chunks."""
+        if self._scratch is None:
+            self._scratch = (torch.empty(_VERIFY_CHUNK, dtype = torch.uint8),
+                             torch.empty(_VERIFY_CHUNK, dtype = torch.uint8))
+        disk, host = self._scratch
+        done, total = 0, flat.numel()
+        while done < total:
+            k = min(_VERIFY_CHUNK, total - done)
+            f.read_into(offset + done, disk[:k])
+            piece = flat[done:done + k]
+            if piece.device.type != "cpu":
+                host[:k].copy_(piece)
+                piece = host[:k]
+            self.verified_bytes += k
+            if not torch.equal(disk[:k], piece):
+                return False
+            done += k
+        return True
+
+    def match(self, flat):
+        """[(file, file offset, nbytes, offset in flat)] whose bytes are uint8 `flat` exactly, or None. `flat` may
+        be one tensor of the file, the first part of one, or several back to back (stacked experts)."""
+        fp = self._fingerprints()
+        key = torch.empty(_FP_BYTES, dtype = torch.uint8)
+        n, pos, out = flat.numel(), 0, []
+        while pos < n:
+            if n - pos < _FP_BYTES:
+                return None
+            key.copy_(flat[pos:pos + _FP_BYTES])
+            cands = fp.get(key.numpy().tobytes())
+            if not cands:
+                return None
+            if out:
+                # The next tensor of the same file first: a stacked weight is usually laid out like the file.
+                f0, o0, n0, _ = out[-1]
+                cands = sorted(cands, key = lambda c: not (c[0] is f0 and c[1] == o0 + n0))
+            for f, off, m in cands[:_MAX_CANDIDATES]:
+                take = min(m, n - pos)
+                if self._equal(f, off, flat[pos:pos + take]):
+                    if out and out[-1][0] is f and out[-1][1] + out[-1][2] == off and out[-1][3] + out[-1][2] == pos:
+                        f0, o0, n0, p0 = out.pop()
+                        out.append((f0, o0, n0 + take, p0))
+                    else:
+                        out.append((f, off, take, pos))
+                    pos += take
+                    break
+            else:
+                return None
+        return out
+
+    def release_scratch(self):
+        self._scratch = None
+
+
+class CheckpointRegion:
+    """A swapped layer's region read in place: extents (region offset, bytes, source, source offset) over the
+    checkpoint files, unmapped bytes read as zeros. Writes (weights kept in RAM at load, an encoding) never touch
+    the checkpoint: they go to the spill file and are mapped over the region."""
+
+    direct = False
+
+    def __init__(self, index, size):
+        self.index = index
+        self.size = _round_up(size)
+        self.directory = index.directory
+        self.starts, self.ext = [], []
+        self.written = 0
+        self.ckpt_bytes = 0
+        self.lock = threading.Lock()
+
+    def _carve(self, lo, hi):
+        keep = []
+        for v, n, src, off in self.ext:
+            if v + n <= lo or v >= hi:
+                keep.append((v, n, src, off))
+                continue
+            if v < lo:
+                keep.append((v, lo - v, src, off))
+            if v + n > hi:
+                keep.append((hi, v + n - hi, src, off + hi - v))
+        self.ext = keep
+
+    def map(self, voff, nbytes, src, offset):
+        with self.lock:
+            self._carve(voff, voff + nbytes)
+            self.ext.append((int(voff), int(nbytes), src, int(offset)))
+            self.ext.sort(key = lambda e: e[0])
+            self.starts = [e[0] for e in self.ext]
+            self.ckpt_bytes = sum(n for _, n, s, _ in self.ext if isinstance(s, _CkptFile))
+
+    def write_region(self, pieces, region_bytes, at = None):
+        """Like SpillFile.write_region, through the spill file: the region's bytes there now come from the spill."""
+        spill = _shared_spill(region_bytes)
+        base = spill.write_region(pieces, region_bytes)
+        with self.lock:
+            if at is None:
+                at = self.size
+                self.size += _round_up(region_bytes)
+        self.map(at, region_bytes, spill, base)
+        self.written += _round_up(region_bytes)
+        return int(at)
+
+    def read(self, offset, dst):
+        """Fill uint8 `dst` from region `offset` (any offset and length)."""
+        import bisect
+        n = dst.numel()
+        end, covered = offset + n, offset
+        k = max(0, bisect.bisect_right(self.starts, offset) - 1)
+        for v, m, src, off in self.ext[k:]:
+            if v >= end:
+                break
+            if v + m <= offset:
+                continue
+            lo, hi = max(v, offset), min(v + m, end)
+            if lo > covered:
+                dst[covered - offset:lo - offset].zero_()
+            piece = dst[lo - offset:hi - offset]
+            if isinstance(src, _CkptFile):
+                src.read_into(off + lo - v, piece, drop = True)
+            else:
+                buf, owner = read_bytes(src, off + lo - v, hi - lo)
+                piece.copy_(buf)
+                del owner
+            covered = hi
+        if covered < end:
+            dst[covered - offset:].zero_()
+
+    def close(self):
+        pass
+
+
+def inplace_region(index, params, layout, region_bytes):
+    """A CheckpointRegion holding `params` at their `layout` offsets, or None when none is in the checkpoint.
+    Weights not found are written to the spill file and mapped in."""
+    region = CheckpointRegion(index, region_bytes)
+    missing = []
+    for p, off in zip(params, layout):
+        data = p.data
+        ext = None
+        if data.numel() and data.is_contiguous() and data.device.type != "meta":
+            ext = index.match(data.detach().reshape(-1).view(torch.uint8))
+        if ext is None:
+            missing.append((p, off))
+            continue
+        for f, foff, n, poff in ext:
+            region.map(off + poff, n, f, foff)
+    index.release_scratch()
+    if not region.ckpt_bytes:
+        return None
+    for p, off in missing:
+        region.write_region([(p.data, 0)], p.data.nbytes, at = off)
+    return region
+
+
+# Checkpoint files -> their index; weak, so the shard file descriptors close with the last region using them.
+_INDEXES = weakref.WeakValueDictionary()
+
+
+def _checkpoint_files(model):
+    """The .safetensors files `model` was loaded from (a local directory, or the Hugging Face cache), else []."""
+    import glob
+    config = getattr(model, "config", None)
+    name = getattr(model, "name_or_path", None) or getattr(config, "_name_or_path", None)
+    if not isinstance(name, str) or not name:
+        return []
+    folder = name if os.path.isdir(name) else None
+    if folder is None:
+        try:
+            from huggingface_hub import try_to_load_from_cache
+            revision = getattr(config, "_commit_hash", None)
+            for fname in ("model.safetensors.index.json", "model.safetensors"):
+                hit = try_to_load_from_cache(name, fname, revision = revision)
+                if isinstance(hit, str):
+                    folder = os.path.dirname(hit)
+                    break
+        except Exception:
+            return []
+    if folder is None:
+        return []
+    return sorted(glob.glob(os.path.join(folder, "*.safetensors")))
+
+
+def checkpoint_index(model):
+    """The CheckpointIndex of `model`'s safetensors files, or None (in-place reads off, or none found)."""
+    if model is None or inplace_reason() is not None:
+        return None
+    files = _checkpoint_files(model)
+    if not files:
+        return None
+    key = tuple(files)
+    index = _INDEXES.get(key)
+    if index is None:
+        index = CheckpointIndex(files)
+        if not index.files:
+            return None
+        _INDEXES[key] = index
+    return index

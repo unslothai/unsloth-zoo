@@ -6,9 +6,8 @@
 # the Free Software Foundation, either version 3 of the License, or
 # (at your option) any later version.
 
-"""CPU numerics for distillation_chunked_jsd: chunked matches an inline dense reference in value and gradient
-(objectives differ across implementations); also checks beta endpoints, lm_head bias, logit_scale,
-final_logit_softcapping, frozen heads, no teacher gradient, one reduction."""
+"""CPU: distillation_chunked_jsd matches an inline dense reference in value and gradient (objectives
+differ across implementations); also lm_head bias, logit_scale, final_logit_softcapping."""
 
 from __future__ import annotations
 
@@ -201,7 +200,6 @@ def test_bias_and_softcapping_are_honoured(beta):
     )
     assert abs(plain.item() - scaled.item()) > 1e-6, "logit_scale was ignored"
 
-    # Whatever the post-processing, the chunk boundaries must not change the answer.
     for chunk_size in (2, 5):
         again, _, _ = rr.distillation_chunked_jsd(
             sh, th, swt, twt, mask, beta = beta, chunk_size = chunk_size,
@@ -302,8 +300,7 @@ def test_registered_in_rl_replacements():
     assert rr.RL_REPLACEMENTS["distillation_chunked_jsd"] is rr.distillation_chunked_jsd
 
 
-# The loss differentiates in forward with torch.func.grad_and_value and compiles that transform rather than per-chunk
-# gradient checkpointing; these tests pin the paths that introduces.
+# Compiles torch.func.grad_and_value in forward, not per-chunk checkpointing; tests pin it.
 
 
 def test_trainable_bias_receives_a_gradient():
@@ -321,8 +318,7 @@ def test_trainable_bias_receives_a_gradient():
 
 
 def test_frozen_bias_with_trained_head():
-    """Covers the (0, 1) argnums branch with a bias that exists but is frozen; _make already sets requires_grad False,
-    so assert that precondition or the test passes for a reason it does not name."""
+    """(0, 1) argnums branch, frozen bias; _make already freezes it, so the test asserts it."""
     sh, th, swt, twt, mask, sb, tb = _make(bias = True)
     sb.requires_grad_(False)
     assert not sb.requires_grad
@@ -437,14 +433,12 @@ def test_low_precision_inputs_are_scored_in_float32(dtype, beta):
 
     got, _, _ = rr.distillation_chunked_jsd(sh, th, swt, twt, mask, beta = beta, chunk_size = 16)
 
-    # Same inputs, every operation in float64.
     reference, _, _ = _dense_reference(
         sh.double(), th.double(), swt.double(), twt.double(), mask, beta = beta,
     )
     relative_error = (got.double() - reference).abs().item() / reference.abs().item()
-    # Threshold separates measured populations: dropping the float32 upcast gives ~0.45 (bfloat16) or up to 0.29
-    # (float16) relative error at interior betas, vs 1e-05 or better with it; an old 1e-4 bound, tuned on this box,
-    # failed on CPU-only runners.
+    # 1e-3 separates dropping the float32 upcast (~0.45 bfloat16, up to 0.29 float16 error) at
+    # interior betas from 1e-05 or better with it; old 1e-4 failed on CPU-only runners.
     assert relative_error < 1e-3, (
         f"{dtype} beta={beta} relative error {relative_error:.3e}; the divergence "
         "is no longer being computed in float32"
@@ -509,8 +503,7 @@ def test_trained_bias_with_frozen_head():
     assert sb.grad is not None and torch.isfinite(sb.grad).all()
     assert sh.grad is not None and torch.isfinite(sh.grad).all()
 
-    # The bias gradient must be the real one, not whatever sits at that tuple position; it must match a run with the
-    # head trainable, since it does not depend on that.
+    # Bias grad must be real, not the tuple slot's; a run with the head trainable must agree.
     sh2, th2, swt2, twt2, mask2, sb2, tb2 = _make(bias = True)
     sb2.requires_grad_(True)
     loss2, _, _ = rr.distillation_chunked_jsd(
@@ -581,3 +574,34 @@ def test_grad_scaler_is_applied_before_the_fp16_gradient_is_saved():
     assert error(unscaled) > 0.5, "negative control: an unscaled fp16 gradient should underflow here"
     assert error(got) < 1e-2, f"scaled fp16 gradient relative error {error(got):.3e}"
     torch.testing.assert_close(got_loss, want_loss, rtol = 1e-2, atol = 0)
+
+
+@pytest.mark.parametrize("beta", [0.0, 0.1, 0.5, 0.9, 1.0])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_identical_student_and_teacher_give_exactly_zero(beta, dtype):
+    """Student == teacher (a fresh LoRA against its adapter-off base): loss and every gradient exactly 0.
+
+    log_softmax backward leaves p * (sum q - 1), ~1e-8, at p = q; Adam turns that into full-size steps."""
+    g = torch.Generator().manual_seed(11)
+    h = torch.randn(2, 7, 32, generator = g).to(dtype)
+    w = (torch.randn(5000, 32, generator = g) * 0.5).to(dtype)
+    hs, ws = h.clone().requires_grad_(True), w.clone().requires_grad_(True)
+    mask = torch.ones(2, 7)
+    loss = rr.distillation_chunked_jsd(hs, h, ws, w, mask, beta = beta, chunk_size = 8)[0]
+    loss.backward()
+    assert loss.item() == 0.0, loss.item()
+    assert torch.count_nonzero(hs.grad) == 0 and torch.count_nonzero(ws.grad) == 0
+
+
+def test_fp16_student_large_divisor_keeps_gradient():
+    """An fp16 student with num_items_in_batch = 2**25: the 1 / divisor weight must not underflow to zero."""
+    g = torch.Generator().manual_seed(2)
+    h = torch.randn(1, 4, 16, generator = g).to(torch.float16)
+    th = torch.randn(1, 4, 16, generator = g).to(torch.float16)
+    w = (torch.randn(300, 16, generator = g) * 0.5).to(torch.float16)
+    hs = h.clone().requires_grad_(True)
+    grads, (_, (loss, _)) = rr._distillation_jsd_grad_fn((0,))(
+        hs.reshape(4, 16), w, None, th.reshape(4, 16), w, None, torch.ones(4, dtype = torch.float16),
+        torch.tensor(float(2 ** 25)), 1.0, 0.0, 1.0, 0.0, 0.5, 1.0, torch.tensor(65536.0),
+    )
+    assert loss.item() > 0.0 and torch.count_nonzero(grads[0]) > 0

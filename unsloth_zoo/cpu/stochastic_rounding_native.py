@@ -1,0 +1,349 @@
+# Unsloth Zoo - Utilities for Unsloth
+# Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as published
+# by the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+"""Native single-pass step for stochastic_rounding.py, built at first use where a C++ compiler exists.
+
+The eager step makes about five passes over every weight chunk around torch's fused AdamW (zero, copy, add, add
+noise, and, copy back). This step runs the same chunks in one C++ call per parameter group: worker threads each
+take a cache-sized slice, call torch's own fused AdamW kernel on it (so moments and the update are torch's, bit for
+bit) and then form weight * (1 - lr * wd) + update, add the same table noise (computed in registers rather than read)
+and truncate in a single pass. The result is bit-identical to the eager step.
+
+Never needed: Windows, a missing or failing compiler, or UNSLOTH_CPU_SR_NATIVE=0 keep the eager step. The build is
+cached under torch's extension directory (TORCH_EXTENSIONS_DIR), keyed by source, torch version and CPU.
+"""
+
+__all__ = ["native_sr_step", "native_sr_available"]
+
+import functools
+import hashlib
+import os
+import platform
+import subprocess
+import sys
+import tempfile
+
+import torch
+
+_SOURCE = r"""
+#include <ATen/core/Tensor.h>
+#include <ATen/Functions.h>
+#include <ATen/Parallel.h>
+#include <c10/core/impl/LocalDispatchKeySet.h>
+#include <torch/library.h>
+
+#include <dlfcn.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cstdint>
+#include <cstring>
+#include <exception>
+#include <mutex>
+#include <thread>
+#include <vector>
+
+namespace {
+
+inline uint64_t mix64(uint64_t x) {
+  x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+  x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+  return x ^ (x >> 31);
+}
+
+// stochastic_rounding._chunk_offset
+inline uint64_t chunk_offset(uint64_t seed, uint64_t step, uint64_t index, uint64_t chunk, uint64_t period) {
+  uint64_t x = mix64(seed * 0x9E3779B97F4A7C15ULL + step);
+  x = mix64(x + index * 0xD1B54A32D192ED03ULL);
+  x = mix64(x + chunk * 0x8CB92BA72F3D8DD7ULL);
+  return x % period;
+}
+
+// stochastic_rounding._noise_table entry j, in block b = (j >> 16) & block_mask, is
+//   mix((j + b * 0x3C6F) & 0xFFFF) ^ ((b * 0x1F3D) & 0xFFFF),
+// so one 65536-entry table of mix() serves every block, and a run of consecutive j reads it contiguously.
+const uint16_t* mix_table() {
+  static const std::vector<uint16_t> table = [] {
+    std::vector<uint16_t> t(65536);
+    for (uint32_t y = 0; y < 65536; y++) {
+      uint32_t x = y;
+      x = (x * 0x2B4Fu) & 0xFFFFu; x ^= x >> 7;
+      x = (x * 0x9E35u) & 0xFFFFu; x ^= x >> 9;
+      x = (x * 0x6A0Bu) & 0xFFFFu; x ^= x >> 8;
+      x = (x * 0xC2B3u) & 0xFFFFu; x ^= x >> 7;
+      t[y] = uint16_t(x);
+    }
+    return t;
+  }();
+  return table.data();
+}
+
+// w = truncate(bits(fma(w, decay, u)) + (mix[k] ^ last)) to bfloat16; u is zeroed for the next slice.
+inline void round_run(uint16_t* __restrict w, uint16_t* __restrict u, const uint16_t* __restrict mix, uint16_t last,
+                      int64_t n, float decay) {
+  for (int64_t k = 0; k < n; k++) {
+    uint32_t ub = uint32_t(u[k]) << 16, wb = uint32_t(w[k]) << 16;
+    float uf, wf;
+    std::memcpy(&uf, &ub, 4);
+    std::memcpy(&wf, &wb, 4);
+    float f = __builtin_fmaf(wf, decay, uf);  // torch's add_(other, alpha) is fmadd(other, alpha, self)
+    uint32_t b;
+    std::memcpy(&b, &f, 4);
+    w[k] = uint16_t((b + uint16_t(mix[k] ^ last)) >> 16);
+    u[k] = 0;
+  }
+}
+
+void round_pass(uint16_t* w, uint16_t* u, int64_t n, float decay, uint32_t j0, uint32_t block_mask) {
+  const uint16_t* mix = mix_table();
+  for (int64_t k = 0; k < n;) {
+    const uint32_t j = j0 + uint32_t(k), block = (j >> 16) & block_mask;
+    const uint32_t y = (j + block * 0x3C6Fu) & 0xFFFFu;
+    // up to the end of j's block and of the mix table, whichever is first
+    const int64_t run = std::min<int64_t>({n - k, int64_t(65536 - (j & 0xFFFFu)), int64_t(65536 - y)});
+    round_run(w + k, u + k, mix + y, uint16_t(block * 0x1F3Du), run, decay);
+    k += run;
+  }
+}
+
+// torch's intra-op kernels open an OpenMP team unless omp_in_parallel() or their thread's OpenMP thread count is 1.
+// These workers are not OpenMP threads, so each sets its own count to 1, through the OpenMP runtime torch loaded.
+using SetThreads = void (*)(int);
+SetThreads omp_set_threads() {
+  static SetThreads fn = []() -> SetThreads {
+    if (void* f = dlsym(RTLD_DEFAULT, "omp_set_num_threads")) return reinterpret_cast<SetThreads>(f);
+    Dl_info info;
+    if (dladdr(reinterpret_cast<void*>(&at::in_parallel_region), &info) && info.dli_fname) {
+      if (void* lib = dlopen(info.dli_fname, RTLD_LAZY | RTLD_NOLOAD)) {
+        void* f = dlsym(lib, "omp_set_num_threads");
+        dlclose(lib);
+        return reinterpret_cast<SetThreads>(f);
+      }
+    }
+    return nullptr;
+  }();
+  return fn;
+}
+
+struct Slice {
+  int64_t param, start, size;
+  uint32_t j0;
+};
+
+void adamw_step(at::TensorList weights, at::TensorList grads, at::TensorList exp_avgs, at::TensorList exp_avg_sqs,
+                at::TensorList max_exp_avg_sqs, at::TensorList steps, at::IntArrayRef indices, double lr,
+                double beta1, double beta2, double eps, double weight_decay, bool amsgrad, bool maximize,
+                const std::optional<at::Tensor>& grad_scale, int64_t seed, int64_t chunk, int64_t period,
+                int64_t slice) {
+  const int64_t np = int64_t(weights.size());
+  TORCH_CHECK(int64_t(grads.size()) == np && int64_t(exp_avgs.size()) == np && int64_t(exp_avg_sqs.size()) == np
+              && int64_t(steps.size()) == np && int64_t(indices.size()) == np, "length mismatch");
+  TORCH_CHECK(!amsgrad || int64_t(max_exp_avg_sqs.size()) == np, "max_exp_avg_sqs length mismatch");
+  TORCH_CHECK(chunk > 0 && slice > 0 && chunk % slice == 0 && period > 0, "bad chunk / slice / period");
+  std::vector<at::Tensor> w(np), g(np), m(np), v(np), ms(amsgrad ? np : 0);
+  std::vector<Slice> work;
+  for (int64_t i = 0; i < np; i++) {
+    for (const at::Tensor* t : {&weights[i], &grads[i], &exp_avgs[i], &exp_avg_sqs[i]})
+      TORCH_CHECK(t->scalar_type() == at::kBFloat16 && t->is_contiguous() && t->device().is_cpu()
+                  && t->numel() == weights[i].numel(), "expected contiguous CPU bfloat16 tensors of one size");
+    w[i] = weights[i].view({-1}); g[i] = grads[i].view({-1});
+    m[i] = exp_avgs[i].view({-1}); v[i] = exp_avg_sqs[i].view({-1});
+    if (amsgrad) ms[i] = max_exp_avg_sqs[i].view({-1});
+    const uint64_t t = uint64_t(steps[i].item<double>());
+    const int64_t n = w[i].numel();
+    for (int64_t c = 0, s0 = 0; s0 < n; c++, s0 += chunk) {
+      const uint64_t off = chunk_offset(uint64_t(seed), t, uint64_t(indices[i]), uint64_t(c), uint64_t(period));
+      for (int64_t s = s0; s < std::min(n, s0 + chunk); s += slice)
+        work.push_back({i, s, std::min(slice, n - s), uint32_t(off + uint64_t(s - s0))});
+    }
+  }
+  if (work.empty()) return;
+  const float decay = float(1.0 - lr * weight_decay);
+  const uint32_t block_mask = uint32_t((period >> 16) - 1);
+  const SetThreads set_threads = omp_set_threads();
+  // Without a reachable OpenMP runtime, one worker (this thread) lets torch's kernel parallelize itself.
+  const int64_t nthreads = set_threads == nullptr ? 1
+      : std::max<int64_t>(1, std::min<int64_t>(at::get_num_threads(), int64_t(work.size())));
+  std::vector<at::Tensor> scratch(nthreads);
+  for (auto& s : scratch) s = at::zeros({slice}, at::TensorOptions().dtype(at::kBFloat16));
+  std::atomic<size_t> next{0};
+  std::exception_ptr error;
+  std::mutex error_lock;
+  auto worker = [&](int64_t tid) {
+    try {
+      if (set_threads != nullptr) {
+        at::get_num_threads();  // torch's per-thread lazy init first, which would reset the count below
+        set_threads(1);
+      }
+      c10::impl::ExcludeDispatchKeyGuard no_autograd(c10::autograd_dispatch_keyset_with_ADInplaceOrView);
+      at::Tensor& buf = scratch[tid];
+      for (size_t k = next++; k < work.size(); k = next++) {
+        const Slice& s = work[k];
+        at::Tensor u = buf.narrow(0, 0, s.size);
+        std::vector<at::Tensor> mx;
+        if (amsgrad) mx.push_back(ms[s.param].narrow(0, s.start, s.size));
+        at::_fused_adamw_({u}, {g[s.param].narrow(0, s.start, s.size)}, {m[s.param].narrow(0, s.start, s.size)},
+                          {v[s.param].narrow(0, s.start, s.size)}, mx, {steps[s.param]}, lr, beta1, beta2, 0.0,
+                          eps, amsgrad, maximize, grad_scale, std::nullopt);
+        round_pass(reinterpret_cast<uint16_t*>(w[s.param].data_ptr<at::BFloat16>()) + s.start,
+                   reinterpret_cast<uint16_t*>(u.data_ptr<at::BFloat16>()), s.size, decay, s.j0, block_mask);
+      }
+    } catch (...) {
+      std::lock_guard<std::mutex> lock(error_lock);
+      if (!error) error = std::current_exception();
+      next = work.size();
+    }
+  };
+  if (set_threads == nullptr) {
+    worker(0);
+  } else {  // all on fresh threads: this one's OpenMP thread count stays as it was
+    std::vector<std::thread> pool;
+    for (int64_t tid = 0; tid < nthreads; tid++) pool.emplace_back(worker, tid);
+    for (auto& t : pool) t.join();
+  }
+  if (error) std::rethrow_exception(error);
+  // Written outside the dispatcher's in-place bookkeeping: bump versions as the eager copy_ / fused step would.
+  for (int64_t i = 0; i < np; i++) {
+    weights[i].unsafeGetTensorImpl()->bump_version();
+    exp_avgs[i].unsafeGetTensorImpl()->bump_version();
+    exp_avg_sqs[i].unsafeGetTensorImpl()->bump_version();
+    if (amsgrad) max_exp_avg_sqs[i].unsafeGetTensorImpl()->bump_version();
+  }
+}
+
+}  // namespace
+
+TORCH_LIBRARY(unsloth_cpu_sr, lib) {
+  lib.def("adamw_step(Tensor(a!)[] weights, Tensor[] grads, Tensor(b!)[] exp_avgs, Tensor(c!)[] exp_avg_sqs, "
+          "Tensor(d!)[] max_exp_avg_sqs, Tensor[] steps, int[] indices, float lr, float beta1, float beta2, "
+          "float eps, float weight_decay, bool amsgrad, bool maximize, Tensor? grad_scale, int seed, int chunk, "
+          "int period, int slice) -> ()");
+  lib.impl("adamw_step", c10::DispatchKey::CPU, TORCH_FN(adamw_step));
+}
+"""
+
+
+def _enabled():
+    value = os.environ.get("UNSLOTH_CPU_SR_NATIVE", "1").strip().lower()
+    return value not in ("0", "false", "no", "off")
+
+
+def _arch_flags():
+    machine = platform.machine().lower()
+    return ["-mcpu=native"] if machine in ("arm64", "aarch64") else ["-march=native", "-mprefer-vector-width=512"]
+
+
+def _cpu_key():
+    """Identifies the CPU the -march=native build is for (a shared cache must not hand it to another CPU)."""
+    text = platform.machine() + platform.processor()
+    try:
+        with open("/proc/cpuinfo") as fh:
+            for line in fh:
+                if line.lower().startswith(("flags", "features", "model name", "cpu part", "cpu implementer")):
+                    text += line
+    except OSError:
+        try:
+            text += subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output = True,
+                                   text = True, timeout = 10).stdout
+        except Exception:  # noqa: BLE001
+            pass
+    return text
+
+
+def _build(path):
+    from torch.utils import cpp_extension
+    compiler = os.environ.get("CXX", "c++")
+    lib_dir = os.path.join(os.path.dirname(torch.__file__), "lib")
+    flags = ["-O3", "-shared", "-fPIC", "-DNDEBUG", f"-D_GLIBCXX_USE_CXX11_ABI={int(torch._C._GLIBCXX_USE_CXX11_ABI)}"]
+    flags += [f"-I{p}" for p in cpp_extension.include_paths()]
+    links = [f"-L{lib_dir}", "-lc10", "-ltorch_cpu", f"-Wl,-rpath,{lib_dir}"]
+    if sys.platform == "darwin":
+        links += ["-undefined", "dynamic_lookup"]
+    else:
+        links += ["-pthread", "-ldl"]
+    with tempfile.TemporaryDirectory(dir = os.path.dirname(path)) as tmp:
+        src = os.path.join(tmp, "sr.cpp")
+        with open(src, "w") as fh:
+            fh.write(_SOURCE)
+        out = os.path.join(tmp, "sr.so")
+        error = None
+        for std in ("-std=c++17", "-std=c++20"):
+            for arch in (_arch_flags(), []):
+                cmd = [compiler, std, *arch, *flags, src, "-o", out, *links]
+                try:
+                    run = subprocess.run(cmd, capture_output = True, text = True, timeout = 600)
+                except (OSError, subprocess.SubprocessError) as exc:
+                    raise RuntimeError(f"cannot run {compiler}: {exc}") from exc
+                if run.returncode == 0:
+                    os.replace(out, path)  # atomic: concurrent builders each finish their own temporary
+                    return
+                error = run.stderr[-2000:]
+        raise RuntimeError(f"build failed: {error}")
+
+
+@functools.cache
+def _load():
+    """The op, or None (and why, once) when it cannot be built here."""
+    if os.name == "nt":
+        return None
+    try:
+        from torch.utils import cpp_extension
+        key = hashlib.sha256("\n".join([_SOURCE, torch.__version__, sys.version, _cpu_key(),
+                                        os.environ.get("CXX", "")]).encode()).hexdigest()[:16]
+        root = os.path.join(os.environ.get("TORCH_EXTENSIONS_DIR") or cpp_extension.get_default_build_root(),
+                            "unsloth_cpu_sr")
+        os.makedirs(root, exist_ok = True)
+        path = os.path.join(root, f"unsloth_cpu_sr_{key}.so")
+        if not os.path.exists(path):
+            print("Unsloth: building the native CPU stochastic rounding step (once per machine, under a minute).")
+            _build(path)
+        torch.ops.load_library(path)
+        return torch.ops.unsloth_cpu_sr.adamw_step
+    except Exception as exc:  # noqa: BLE001
+        print(f"Unsloth: CPU stochastic rounding uses the eager step (native step unavailable: "
+              f"{str(exc).strip().splitlines()[-1] if str(exc).strip() else type(exc).__name__}).")
+        return None
+
+
+def _as_int64(seed):
+    """The seed modulo 2**64 as a signed 64-bit value: the C++ side's unsigned arithmetic then matches _chunk_offset."""
+    seed = int(seed) & ((1 << 64) - 1)
+    return seed - (1 << 64) if seed >= (1 << 63) else seed
+
+
+def native_sr_available():
+    """Read per step, so UNSLOTH_CPU_SR_NATIVE=0 switches back to the eager step at once."""
+    return _enabled() and _load() is not None
+
+
+def _compiler_disable(fn):
+    disable = getattr(getattr(torch, "compiler", None), "disable", None)
+    return disable(fn) if disable is not None else fn
+
+
+@_compiler_disable  # a graph break under torch.compile: the op works on raw CPU memory, never on fake tensors
+def native_sr_step(weights, grads, exp_avgs, exp_avg_sqs, max_exp_avg_sqs, steps, indices, group, grad_scale,
+                   seed, chunk, period, slice_size):
+    """One stochastically rounded AdamW step over a parameter group's tracked weights. Returns False (nothing done)
+    when the native op is unavailable."""
+    op = _load() if _enabled() else None
+    if op is None:
+        return False
+    beta1, beta2 = (float(b) for b in group["betas"])
+    op(weights, grads, exp_avgs, exp_avg_sqs, max_exp_avg_sqs, steps, indices, float(group["lr"]), beta1, beta2,
+       float(group["eps"]), float(group["weight_decay"]), bool(group.get("amsgrad", False)),
+       bool(group.get("maximize", False)), grad_scale, _as_int64(seed), int(chunk), int(period), int(slice_size))
+    return True

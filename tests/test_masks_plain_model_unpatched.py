@@ -14,10 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""patch_transformers_masks replaces masking_utils.create_causal_mask for the whole process. With a cache
-(every eval forward and generate) it materialised a boolean mask where transformers returns None, so a model
-loaded with plain transformers lost maskless causal SDPA (flash) and its logits moved by a bf16 rounding step.
-Once require_model_marker() is on, a model Unsloth neither loaded nor trains gets transformers' own mask."""
+"""Models Unsloth neither loads nor trains keep transformers' mask when require_model_marker() is on."""
 
 import json
 import os
@@ -92,8 +89,13 @@ SCRIPT = textwrap.dedent(
 )
 
 
-def _run(arm):
+def _run(arm, compile_disable = None):
     env = dict(os.environ, PYTHONPATH = ROOT + os.pathsep + os.environ.get("PYTHONPATH", ""), CUDA_VISIBLE_DEVICES = "")
+    # CI sets UNSLOTH_COMPILE_DISABLE=1, under which the patch keeps transformers' own builder and never
+    # reaches the compiled one stubbed above: state it per test instead of inheriting it.
+    env.pop("UNSLOTH_COMPILE_DISABLE", None)
+    if compile_disable is not None:
+        env["UNSLOTH_COMPILE_DISABLE"] = compile_disable
     proc = subprocess.run(
         [sys.executable, "-c", SCRIPT, arm], capture_output = True, text = True, env = env, cwd = ROOT, timeout = 600,
     )
@@ -105,10 +107,8 @@ def _run(arm):
 def test_plain_model_keeps_transformers_mask():
     out = _run("marker")
     assert out["ref_maskless"]
-    # The plain model runs exactly as without the patch.
     assert out["plain"]["maskless"]
     assert out["plain"]["equal"], out
-    # A marked model keeps the patched mask, as every model did before.
     assert not out["marked"]["maskless"]
 
 
@@ -116,3 +116,10 @@ def test_without_marker_requirement_every_model_gets_the_patched_mask():
     out = _run("legacy")
     assert not out["plain"]["maskless"]
     assert not out["marked"]["maskless"]
+
+
+def test_compile_disabled_keeps_transformers_mask_for_every_model():
+    out = _run("legacy", compile_disable = "1")
+    for name in ("plain", "marked"):
+        assert out[name]["maskless"], out
+        assert out[name]["equal"], out

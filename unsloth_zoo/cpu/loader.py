@@ -19,25 +19,80 @@ __all__ = ["FastCPUModel"]
 import contextlib
 import gc
 import functools
+import inspect
+import itertools
 import os
 import re
+import sys
 import types
 import warnings
 import weakref
 
 import torch
 from unsloth_zoo.utils import is_activation_checkpointing as _is_activation_checkpointing
+from unsloth_zoo.utils import _is_out_of_memory
 
 from unsloth_zoo.private_staging import keep_mode, precreate_private_temp
-from .runtime import available_ram, cpu_bf16_supported, cpu_bnb_4bit_supported
+from .runtime import available_ram, cpu_bf16_supported, cpu_bnb_4bit_supported, patch_bnb_cpu_dequant_4bit
+from .fp16_decode import fp16_decode, fp16_decode_wanted, release_fp16_decode
 from .ops import (
     Bf16StoredLinear, _plain_lm_head, patch_causal_conv1d_fallback, patch_chunked_causal_lm_loss, set_bf16_stored_dtype,
+    patch_cpu_router_aux_ga,
     store_frozen_linears_in_bf16,
 )
 
 _DEFAULT_TARGET_MODULES = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
 # unsloth/Qwen3-0.6B-unsloth-bnb-4bit -> unsloth/Qwen3-0.6B
 _PREQUANTIZED_SUFFIX = re.compile(r"(-unsloth)?-bnb-4bit$", re.IGNORECASE)
+
+
+def _gguf_dequantize_config():
+    """`GgufConfig(dequantize = True)` where transformers has a GGUF quantizer (5.17+), else None.
+
+    Left at its default that quantizer keeps Qwen3.5 / LFM2 weights packed where the ggml kernel resolves, and for
+    every other architecture stays attached with `is_trainable = False`, so Trainer refuses LoRA and full
+    finetuning. Dequantizing drops it: the dense model a GGUF load gave before 5.17."""
+    try:
+        from transformers import GgufConfig
+    except ImportError:
+        return None
+    if "dequantize" not in inspect.signature(GgufConfig.__init__).parameters:
+        return None
+    return GgufConfig(dequantize = True)
+
+
+# Files a tokenizer builds its vocabulary from (tokenizer_config.json alone gives transformers 5 an empty one).
+_TOKENIZER_VOCAB_FILES = (
+    "tokenizer.json", "tokenizer.model", "vocab.json", "vocab.txt", "spiece.model", "sentencepiece.bpe.model",
+    "tekken.json",
+)
+
+
+def _has_tokenizer_files(model_name, revision = None, token = None, cache_dir = None, subfolder = None,
+                         local_files_only = False):
+    """Whether a folder or Hub repo ships a tokenizer vocabulary. GGUF repos often ship only config.json next to
+    the .gguf files, whose metadata holds the tokenizer."""
+    names = [os.path.join(subfolder, f) if subfolder else f for f in _TOKENIZER_VOCAB_FILES]
+    if os.path.isdir(model_name):
+        return any(os.path.isfile(os.path.join(model_name, n)) for n in names)
+    if not local_files_only and os.environ.get("HF_HUB_OFFLINE", "0") in ("0", "", "false", "False"):
+        try:
+            from huggingface_hub import HfApi
+            files = set(HfApi().list_repo_files(model_name, revision = revision, token = token))
+            return any(n.replace(os.sep, "/") in files for n in names)
+        except Exception:
+            pass
+    # Offline or the Hub is unreachable: what the cache holds.
+    from huggingface_hub import try_to_load_from_cache
+    for name in names:
+        try:
+            if isinstance(try_to_load_from_cache(model_name, name, cache_dir = cache_dir, revision = revision), str):
+                return True
+        except Exception:
+            continue
+    return False
+
+
 # GPU-only kwargs never reach AutoModelForCausalLM.from_pretrained, whose __init__ rejects them.
 _GPU_LOADER_KWARGS_IGNORED = (
     "load_in_4bit", "load_in_8bit", "quantization_config", "use_exact_model_name",
@@ -211,6 +266,58 @@ def _prefer_16bit_weights(model_name, dtype, token, revision, trust_remote_code,
         return None
     size = count * torch.empty((), dtype = dtype).element_size()
     return size if size * 4 <= available else None
+
+
+# float32 frozen weights may take at most this share of the free RAM (the rest: activations, LoRA, optimizer).
+_FP32_FROZEN_RAM_SHARE = 0.25
+
+
+def _fp32_frozen_storage_pays():
+    """Apple Silicon, and x86 without native bf16 on Windows and on Linux CPUs with AVX-512. On x86 a bf16-stored weight's upcast on every
+    forward, backward and decoded token was 30-34% of a 2-thread Qwen3-0.6B GRPO step (aten::copy_, Xeon 8370C /
+    8573C), and float32 storage made GRPO 9-21% faster on Windows. On a Linux AVX-512 Xeon, decoding through float32
+    weights was also faster than the per-call upcast (59 vs 101 ms per Qwen3-0.6B token pass). On AVX2-only Linux x86
+    (EPYC 7763) decoding through float32 reads twice the bytes and GRPO was 1-6% slower, so bf16 storage stays there.
+    An emulated x64 Python on Windows on ARM counts as x86 Windows: the upcast was 15.7% of its GRPO step and float32
+    storage 11% faster. Apple Silicon: float32 storage made Qwen3-0.6B LoRA steps faster on an M5 Max (6 threads, A/A
+    spread 0.3-1.1%): SFT 0.300 -> 0.288 s (-4.2%), DPO 0.722 -> 0.660 s (-8.7%), GRPO 2 x 16 1.527 -> 1.411 s (-7.6%;
+    the rollouts no longer make their fp32 copy and store bf16 back)."""
+    from .runtime import cpu_machine
+    machine = cpu_machine()
+    if sys.platform == "darwin" and machine in ("arm64", "aarch64"):
+        return True
+    if machine not in ("amd64", "x86_64"):
+        return False
+    if sys.platform == "win32":
+        return True
+    if sys.platform.startswith("linux"):
+        from .runtime import cpu_flags
+        return "avx512f" in cpu_flags()
+    return False
+
+
+def _fp32_weights_fit(model_name, token, revision, trust_remote_code, **kwargs):
+    """(bytes, free RAM) when float32 frozen storage pays on this host (``_fp32_frozen_storage_pays``) and the whole
+    model in float32 takes at most a quarter of the free RAM, else None (also when either is unknown). Then the frozen
+    projections are kept in float32 instead of bfloat16, at 2 more bytes per frozen weight. None under several training
+    processes: each would read the same free RAM for its own copy."""
+    if not _fp32_frozen_storage_pays() or _multi_process():
+        return None
+    try:
+        from transformers import AutoConfig
+        config = kwargs.get("config")
+        if config is None:
+            config = AutoConfig.from_pretrained(model_name, token = token, revision = revision,
+                                                trust_remote_code = trust_remote_code,
+                                                **{k: v for k, v in kwargs.items() if k != "config"})
+    except Exception:
+        return None
+    count = _dense_parameter_count(config)
+    available = available_ram()
+    if count is None or available is None:
+        return None
+    size = 4 * count
+    return (size, available) if size <= _FP32_FROZEN_RAM_SHARE * available else None
 
 
 def _checkpoint_dtype(model_name, **kwargs):
@@ -412,8 +519,7 @@ def _compile_layers(model):
 
 
 def _is_control_flow(error):
-    """Exceptions torch raises on purpose through a layer call: non-reentrant checkpointing stops a recomputation
-    early with _StopRecomputationError once it has every saved tensor."""
+    """Deliberate torch exception: _StopRecomputationError ends non-reentrant recompute early."""
     import torch.utils.checkpoint as checkpoint
     stop = getattr(checkpoint, "_StopRecomputationError", None)
     return stop is not None and isinstance(error, stop)
@@ -518,6 +624,10 @@ def _restartable(layer):
     layer.__class__ = sub
 
 
+class _GraphToken:
+    """Pinned on an autograd node's metadata: its weak reference dies with that graph."""
+
+
 def _fall_back_to_eager_on_compile_error(layers):
     """The toolchain probe compiles one small kernel; a decoder layer can still fail to trace or build (an op or a
     patched module Dynamo / Inductor cannot handle; Dynamo can raise plain AssertionErrors). The first failure of a
@@ -532,25 +642,45 @@ def _fall_back_to_eager_on_compile_error(layers):
     # its first tensor input: two checkpoints of one layer can be outstanding, and only the compiled one replays
     # compiled (an eagerly retried one must recompute eagerly).
     pending = {}
+    # id(layer) -> weak references to tokens pinned on the autograd graph (grad_fn.metadata) of forwards rerun eagerly
+    # after an out-of-memory compiled call: a token lives exactly as long as that forward's graph, so as long as its
+    # checkpoint can still recompute (retain_graph included). While any lives the layer runs eagerly, as after a
+    # compile failure, and a recomputation that matches no queued compiled forward replays eagerly too, so checkpoints
+    # never mix modes; once every such graph is freed the layer compiles again.
+    eager_window = {}
 
-    def first_tensor(args):
-        for value in args:
-            if isinstance(value, torch.Tensor):
-                return value
-        return None
+    def tensor_leaves(value):
+        # Tensors inside lists / tuples / dicts (and model outputs pytree knows), in order.
+        try:
+            from torch.utils._pytree import tree_leaves
+            values = tree_leaves(value)
+        except Exception:
+            values = value if isinstance(value, (list, tuple)) else [value]
+        return [v for v in values if isinstance(v, torch.Tensor)]
 
-    def remember(key, args):
-        x = first_tensor(args)
+    def first_tensor(args, kwargs = None):
+        # Positional first, then keyword inputs (checkpoint(layer, hidden_states = x)).
+        values = tensor_leaves((args, kwargs or {}))
+        return values[0] if values else None
+
+    def remember(key, args, kwargs = None):
+        x = first_tensor(args, kwargs)
         entry = (None, None, None) if x is None else (weakref.ref(x), x.data_ptr(), tuple(x.shape))
         entries = pending.setdefault(key, [])
         entries.append(entry)
         del entries[:-64]  # forwards never backpropagated (grad-enabled eval) must not pile up
 
-    def take(key, args):
+    def window_open(key):
+        entries = eager_window.get(key)
+        if entries:
+            entries[:] = [ref for ref in entries if ref() is not None]
+        return bool(entries)
+
+    def take(key, args, kwargs = None):
         entries = pending.get(key)
         if not entries:
             return False
-        x = first_tensor(args)
+        x = first_tensor(args, kwargs)
         for index in range(len(entries) - 1, -1, -1):
             ref, ptr, shape = entries[index]
             alive = None if ref is None else ref()
@@ -577,6 +707,21 @@ def _fall_back_to_eager_on_compile_error(layers):
         for layer in layers:
             drop(layer)
 
+    def eager_once(key, layer, args, kwargs):
+        out = layer._call_impl(*args, **kwargs)
+        if not _in_backward() and checkpointed(layer):
+            # One token on every output's graph: it lives while any output can still be backpropagated.
+            token, pinned = _GraphToken(), False
+            for value in tensor_leaves(out):
+                metadata = getattr(getattr(value, "grad_fn", None), "metadata", None)
+                if isinstance(metadata, dict):
+                    metadata.setdefault("_unsloth_eager_retry", []).append(token)
+                    pinned = True
+            if pinned:
+                window_open(key)  # prune freed graphs
+                eager_window.setdefault(key, []).append(weakref.ref(token))
+        return out
+
     def checkpointed(layer):
         # Only a checkpoint opened around the layer call recomputes through it. transformers >= 5.23 checkpoints
         # inside forward instead, so the recomputation never comes back here and there is nothing to replay.
@@ -592,11 +737,17 @@ def _fall_back_to_eager_on_compile_error(layers):
         def guarded(*args, _compiled = compiled, _layer = layer, **kwargs):
             key = id(_layer)
             backward = _in_backward()
-            if backward and take(key, args):
+            if backward and take(key, args, kwargs = kwargs):
                 # Checkpoint recomputation of a compiled forward: replay it compiled, as the forward saved it.
                 if state["eager"]:
                     drop(_layer)
                 return _compiled(*args, **kwargs)
+            if backward and window_open(key):
+                # Not a queued compiled forward while eager retries are outstanding: every forward since ran eagerly,
+                # so this recomputation does too.
+                return _layer._call_impl(*args, **kwargs)
+            if _layer.__dict__.pop("_unsloth_eager_once", False) or (not backward and window_open(key)):
+                return eager_once(key, _layer, args, kwargs)  # the restart after an out-of-memory compiled call
             if state["eager"] or _carries_cache(args, kwargs):
                 # A KV cache is mutated in place (update() appends): a compiled segment that ran before a later one
                 # failed could not be undone by a retry, so cached forwards (inference) always run eagerly.
@@ -610,6 +761,12 @@ def _fall_back_to_eager_on_compile_error(layers):
             except Exception as error:
                 if _is_control_flow(error) or isinstance(error, _RestartEagerly):
                     raise
+                if _is_out_of_memory(error):
+                    # Not a compile failure: this call reruns eagerly (restarted like below), the next one compiles.
+                    if not backward and _layer.__dict__.get("_unsloth_restart_depth", 0) > 0:
+                        _layer.__dict__["_unsloth_eager_once"] = True
+                        raise _RestartEagerly() from error
+                    return eager_once(key, _layer, args, kwargs)
                 disable(error)
                 if not backward and _layer.__dict__.get("_unsloth_restart_depth", 0) > 0:
                     # A compiled segment before a graph break may already have saved tensors into this call's
@@ -617,7 +774,7 @@ def _fall_back_to_eager_on_compile_error(layers):
                     raise _RestartEagerly() from error
                 return _layer._call_impl(*args, **kwargs)
             if not backward and checkpointed(_layer):
-                remember(key, args)
+                remember(key, args, kwargs = kwargs)
             return out
 
         layer._compiled_call_impl = guarded
@@ -701,6 +858,30 @@ def _cpu_compile_unavailable():
 _CPU_COMPILE_MODEL_TYPES = frozenset(("llama", "mistral", "qwen2", "qwen3", "phi3", "gemma", "olmo2"))
 
 
+def _parallel_kernel_builds():
+    """Windows: build a compile's C++ kernels in parallel. torch sets compile_threads = 1 on win32 for its Triton
+    worker pool, so MSVC builds ran one at a time (cold Qwen3 layer: 45 s first step on 4 vCPU, 21 s parallel). CPU
+    kernels build on Inductor's in-process thread pool; the Triton pool stays off (TORCH_WARM_POOL=0). A user's
+    TORCHINDUCTOR_COMPILE_THREADS, a raised compile_threads or UNSLOTH_FORCE_SINGLE_COMPILE_WORKER=1 is kept."""
+    if sys.platform != "win32" or "TORCHINDUCTOR_COMPILE_THREADS" in os.environ:
+        return None
+    if os.environ.get("UNSLOTH_FORCE_SINGLE_COMPILE_WORKER", "0") == "1":
+        return None
+    try:
+        import torch._inductor.config as inductor_config
+    except Exception:
+        return None
+    if getattr(inductor_config, "compile_threads", 1) not in (None, 1):
+        return None
+    count = getattr(os, "process_cpu_count", os.cpu_count)() or 1
+    threads = min(32, count)
+    if threads <= 1:
+        return None
+    os.environ.setdefault("TORCH_WARM_POOL", "0")
+    inductor_config.compile_threads = threads
+    return threads
+
+
 def compile_cpu_layers(model, explicit = False):
     """Compiles the decoder layers when Inductor can build CPU kernels here. Returns the layer count (0 = eager)."""
     if getattr(model, "_unsloth_cpu_compiled", False):
@@ -712,6 +893,10 @@ def compile_cpu_layers(model, explicit = False):
         else:
             _print(f"torch.compile cannot build CPU kernels here ({reason}), training eagerly.")
         return 0
+    _parallel_kernel_builds()
+    # CPU Inductor has the torch < 2.16 cat in-place bug too, and this path never imports temporary_patches.
+    from unsloth_zoo.inductor_nonowning_inplace import patch_inductor_nonowning_inplace
+    patch_inductor_nonowning_inplace()
     count = _compile_layers(model)
     model._unsloth_cpu_compiled = True
     _print(f"torch.compile (Inductor C++) on {count} decoder layers." + ("" if explicit else " UNSLOTH_CPU_COMPILE=0 trains eagerly."))
@@ -759,6 +944,26 @@ def _disable_bnb_cpu_weight_packing(model):
             module.support_avx512bf16_for_cpu = False
             count += 1
     return count
+
+
+def _cpu_lora_dtype(lora_dtype):
+    """None / float32 keep float32 adapters. bfloat16 is refused: the CPU trainers lack the GPU route's
+    stochastic rounding, so small updates would round away."""
+    if lora_dtype is None:
+        return None
+    value = lora_dtype
+    if isinstance(value, str):
+        names = {"bfloat16": torch.bfloat16, "bf16": torch.bfloat16, "float32": torch.float32, "fp32": torch.float32}
+        value = names.get(value.strip().lower().removeprefix("torch."), value)
+    if value == torch.float32:
+        return None
+    if value == torch.bfloat16:
+        raise ValueError(
+            "Unsloth: lora_dtype = torch.bfloat16 is not supported on the CPU backend: bfloat16 adapters need the GPU "
+            "trainer's stochastic rounding, without which small updates are lost. Leave lora_dtype unset (float32 "
+            "adapters) on CPU."
+        )
+    raise ValueError(f"Unsloth: lora_dtype must be None, torch.float32 or torch.bfloat16, not {lora_dtype!r}.")
 
 
 class FastCPUModel:
@@ -815,6 +1020,10 @@ class FastCPUModel:
 
         # 4-bit only where bitsandbytes' CPU backend really runs; full finetuning never quantizes.
         use_4bit = bool(load_in_4bit) and not load_in_8bit and not load_in_16bit and not full_finetuning
+        if use_4bit and kwargs.get("gguf_file"):
+            # transformers refuses a BitsAndBytesConfig beside a GGUF, whose weights are unpacked at load anyway.
+            _print("`gguf_file` weights are dequantized at load, so load_in_4bit is ignored.")
+            use_4bit = False
         # A saved LoRA checkpoint (notebooks reload "lora_model"): load its base, then the adapter on top,
         # trainable, so training resumes and merged exports see a PeftModel.
         adapter_name = adapter_revision = None
@@ -840,6 +1049,9 @@ class FastCPUModel:
                 _print(f"{model_name} is already quantized with {quant_method}; loading it with that "
                        f"quantization config instead of bitsandbytes 4-bit.")
                 use_4bit = False
+        if user_quantization and not use_4bit:
+            # A caller's BitsAndBytesConfig skips the probe below; still fix the CPU dequant it will use.
+            patch_bnb_cpu_dequant_4bit()
         if use_4bit and not cpu_bnb_4bit_supported():
             _print("bitsandbytes 4-bit does not work on this CPU, loading 16-bit weights instead.")
             use_4bit = False
@@ -877,6 +1089,24 @@ class FastCPUModel:
                 if master_fit is not None and master_fit[2]:
                     master_fp32, master_choice, dtype = True, "fits", torch.float32
 
+        # dtype = "auto" loads the checkpoint's dtype (float16 moves to bfloat16 / float32 after loading, as below).
+        loaded_dtype = dtype
+        if auto_dtype and full_finetuning:
+            loaded_dtype = _checkpoint_dtype(model_name, token = token, revision = revision,
+                                             trust_remote_code = trust_remote_code, **probe_kwargs)
+            if loaded_dtype == torch.float16:
+                loaded_dtype = torch.bfloat16 if cpu_bf16_supported() else torch.float32
+        if full_finetuning and loaded_dtype == torch.float32 and not (master_fit is not None and master_fit[2]) \
+                and not _multi_process():
+            # float32 weights, grads and AdamW states (every CPU without native bf16: Apple Silicon, AVX2 x86) that do not
+            # fit in RAM swap: Qwen3-0.6B on a 7 GB Apple M1 took 266 s per step instead of about 3 s.
+            fp32_fit = master_fit or _fp32_master_fit(model_name, token, revision, trust_remote_code,
+                                                      resize_model_vocab, **kwargs)
+            if fp32_fit is not None and fp32_fit[0] > fp32_fit[1]:
+                _print(f"float32 full finetuning needs about {fp32_fit[0] / 1024 ** 3:.1f} GB for weights, grads and "
+                       f"AdamW states, but only {fp32_fit[1] / 1024 ** 3:.1f} GB of RAM is free: training will swap "
+                       "and can be 100x slower. LoRA (get_peft_model) or a smaller model fits.")
+
         quantization_config = None
         if use_4bit and not _PREQUANTIZED_SUFFIX.search(model_name):
             from unsloth_zoo.peft_utils import SKIP_QUANTIZATION_MODULES
@@ -889,17 +1119,20 @@ class FastCPUModel:
                 llm_int8_skip_modules = list(SKIP_QUANTIZATION_MODULES),
             )
 
+        if quantization_config is None and kwargs.get("gguf_file"):
+            quantization_config = _gguf_dequantize_config()
         if quantization_config is not None:
             # Only when set: an explicit None also discards a pre-quantized checkpoint's own config.
             kwargs["quantization_config"] = quantization_config
         # Left to transformers when unset: SDPA where the class supports it, eager otherwise (Bloom, MPT, ...).
         if attn_implementation is not None:
             kwargs["attn_implementation"] = attn_implementation
-        # fp32 training of a bf16 checkpoint keeps the frozen projections in bf16 (lossless, half their RAM, no
-        # measurable step-time cost). Default where fp32 is the default (no native bf16); UNSLOTH_CPU_FROZEN_BF16=1 / 0
-        # forces it on / off.
+        # fp32 training of a bf16 checkpoint can keep the frozen projections in bf16 (lossless, half their RAM), at the
+        # cost of an upcast per call. Default where fp32 is the default (no native bf16), except on Windows x86,
+        # AVX-512 Linux x86 and Apple Silicon when the fp32 weights fit in a quarter of the free RAM; UNSLOTH_CPU_FROZEN_BF16=1 / 0 forces
+        # it on / off, =training keeps it whatever the RAM and OS (bf16 for training, fp32 for generation where that pays).
         frozen_env = os.environ.get("UNSLOTH_CPU_FROZEN_BF16", "").strip().lower()
-        frozen_wanted = frozen_env in ("1", "true", "yes", "on") or (
+        frozen_wanted = frozen_env in ("1", "true", "yes", "on", "training") or (
             frozen_env not in ("0", "false", "no", "off") and not cpu_bf16_supported()
         )
         frozen_bf16 = (
@@ -908,8 +1141,19 @@ class FastCPUModel:
             and _checkpoint_dtype(model_name, token = token, revision = revision,
                                   trust_remote_code = trust_remote_code, **probe_kwargs) == torch.bfloat16
         )
+        frozen_fp32 = False
+        if frozen_bf16 and frozen_env not in ("1", "true", "yes", "on", "training"):
+            fp32_fit = _fp32_weights_fit(model_name, token, revision, trust_remote_code,
+                                         **probe_kwargs, **({"config": kwargs["config"]} if "config" in kwargs else {}))
+            if fp32_fit is not None:
+                # Still loaded in bf16, then upcast one tensor at a time: a float32 load of a bf16 checkpoint peaked at
+                # 4.7 GB RSS on Qwen3-0.6B, against 1.9 GB for the bf16 load.
+                frozen_bf16, frozen_fp32 = False, True
+                _print(f"frozen weights kept in float32: they fit in RAM ({fp32_fit[0] / 1024 ** 3:.2f} GB of "
+                       f"{fp32_fit[1] / 1024 ** 3:.0f} GB free), and bfloat16 storage would upcast them on every "
+                       "call on this CPU. UNSLOTH_CPU_FROZEN_BF16=training keeps bfloat16 storage.")
         load_kwargs = dict(
-            **{_DTYPE_KWARG: "auto" if auto_dtype else (torch.bfloat16 if frozen_bf16 else dtype)},
+            **{_DTYPE_KWARG: "auto" if auto_dtype else (torch.bfloat16 if frozen_bf16 or frozen_fp32 else dtype)},
             device_map = "cpu",
             token = token,
             revision = revision,
@@ -922,7 +1166,7 @@ class FastCPUModel:
                 model = AutoModelForCausalLM.from_pretrained(model_name, **load_kwargs, **kwargs)
             except RuntimeError as error:
                 # bitsandbytes' CPU packing rejects very narrow layers (hidden size < 64).
-                if quantization_config is None:
+                if quantization_config is None or not use_4bit:
                     raise
                 _print(f"bitsandbytes 4-bit failed on CPU ({error}), loading 16-bit weights instead.")
             if model is None:
@@ -950,6 +1194,11 @@ class FastCPUModel:
             model_max_length = max_seq_length, padding_side = "right",
             **{k: kwargs[k] for k in ("cache_dir", "local_files_only", "subfolder") if k in kwargs},
         )
+        if kwargs.get("gguf_file") and adapter_name is None and tokenizer_name == model_name \
+                and not _has_tokenizer_files(model_name, revision, token, **probe_kwargs):
+            # Without gguf_file transformers 5 builds an empty tokenizer (vocab 1) and 4.57 raises.
+            _print(f"{model_name} has no tokenizer files, so the tokenizer is read from {kwargs['gguf_file']}.")
+            tokenizer_kwargs["gguf_file"] = kwargs["gguf_file"]
         try:
             if adapter_name is not None and tokenizer_name == adapter_name:
                 tokenizer = AutoTokenizer.from_pretrained(tokenizer_name, **{**tokenizer_kwargs, **adapter_kwargs, "revision": adapter_revision})
@@ -970,6 +1219,10 @@ class FastCPUModel:
         if getattr(model.config, "pad_token_id", None) is None:
             model.config.pad_token_id = tokenizer.pad_token_id
 
+        if frozen_fp32:
+            for tensor in itertools.chain(model.parameters(), model.buffers()):
+                if tensor.dtype == torch.bfloat16:
+                    tensor.data = tensor.data.float()
         if frozen_bf16:
             _print(f"{store_frozen_linears_in_bf16(model)} frozen Linear weights kept in bfloat16, computing in float32.")
             # Generation upcasts them back to fp32 unless UNSLOTH_CPU_FROZEN_BF16=1 forced the storage: the per-call
@@ -985,6 +1238,7 @@ class FastCPUModel:
                 param.requires_grad_(True)
             FastCPUModel._prepare(model, use_gradient_checkpointing)
         chunked = False if return_logits else patch_chunked_causal_lm_loss(model)
+        patch_cpu_router_aux_ga(model)
         _print(
             f"{type(model).__name__} on {torch.get_num_threads()} CPU threads. "
             f"dtype = {dtype}, 4-bit = {use_4bit}, chunked CE = {chunked}."
@@ -1011,8 +1265,7 @@ class FastCPUModel:
     @staticmethod
     def _prepare(model, use_gradient_checkpointing):
         if use_gradient_checkpointing in (True, "unsloth") and not _non_reentrant_checkpointing_on(model):
-            # "unsloth" offloads activations to host RAM on GPUs; on CPU they already live there,
-            # so it is plain recomputation.
+            # unsloth" offloads activations to RAM on GPU; on CPU it is plain recomputation.
             model.gradient_checkpointing_enable(gradient_checkpointing_kwargs = {"use_reentrant": False})
         # Training forwards never reuse a KV cache; generate() turns it back on via for_inference.
         model.config.use_cache = False
@@ -1044,6 +1297,8 @@ class FastCPUModel:
     ):
         from peft import LoraConfig, PeftModel, get_peft_model
 
+        # Raises before PEFT touches the model.
+        _cpu_lora_dtype(kwargs.pop("lora_dtype", None))
         if isinstance(model, PeftModel):
             # Reloaded LoRA checkpoint: a second get_peft_model would reset the saved adapter weights.
             _print("this model already has LoRA adapters, keeping them.")
@@ -1144,6 +1399,7 @@ class FastCPUModel:
     @staticmethod
     def for_inference(model):
         model.eval()
+        release_fp16_decode(model)  # rollout packs: eval-mode generate decodes through the model's own weights
         _frozen_bf16_for(model, training = False)
         _set_inference_mode(model, True)
         return model
@@ -1155,6 +1411,12 @@ class FastCPUModel:
         if func is not None and generate.__self__ is model and not getattr(func, "_unsloth_cpu", False):
             # Bound per instance (MethodType), so deepcopy rebinds it to the copy.
             model.generate = types.MethodType(_unpack_encoding_generate(func), model)
+        # CPU / MPS decode (GRPO rollouts too): KV written in place, not torch.cat of the whole cache per token.
+        from .kv_cache import install as _install_growable_kv
+        _install_growable_kv(model)
+        # do_sample on CPU: torch.multinomial's one draw without the serial exponential_ fill (same samples).
+        from .sampling import install as _install_fast_multinomial
+        _install_fast_multinomial()
         model.for_training = types.MethodType(lambda self, *a, **k: FastCPUModel.for_training(self, *a, **k), model)
         model.for_inference = types.MethodType(lambda self: FastCPUModel.for_inference(self), model)
         model.save_pretrained_merged = types.MethodType(save_pretrained_merged, model)
@@ -1168,8 +1430,7 @@ _FUSED_PROJECTIONS = {"q_proj": "qkv_proj", "k_proj": "qkv_proj", "v_proj": "qkv
 
 
 def _with_fused_projections(target_modules, leaf_names):
-    """Add the fused projection a split name maps to when the model has it, so a Llama-style target list does not
-    silently leave Phi-3's Q/K/V and MLP input projections frozen."""
+    """Add fused projections for split names, else Llama-style targets freeze Phi-3's Q/K/V."""
     out = list(target_modules)
     for name in target_modules:
         fused = _FUSED_PROJECTIONS.get(name)
@@ -1234,16 +1495,85 @@ def _set_inference_mode(model, inference):
             break
 
 
-def _frozen_bf16_for(model, training):
-    """Default frozen bf16 storage is for training only: generation upcasts the weights to fp32 (decode speed), and
-    training stores them in bf16 again (half their RAM). UNSLOTH_CPU_FROZEN_BF16=1 keeps bf16 throughout."""
+def _frozen_bf16_mode(model):
     inner, mode = model, None
     for _ in range(4):
         mode = mode or getattr(inner, "_unsloth_cpu_frozen_bf16", None)
         inner = getattr(inner, "base_model", None) or getattr(inner, "model", None)
         if inner is None:
             break
-    if mode == "training" and isinstance(model, torch.nn.Module):
+    return mode
+
+
+# A rollout's fp32 copy of the frozen weights may use at most this share of the RAM still available.
+_FP32_ROLLOUT_RAM_SHARE = 0.5
+
+
+def _slow_bf16_upcast():
+    """Apple Silicon: upcasting the bf16-stored projections on every decoded token made a Qwen3-0.6B GRPO step 1.6x
+    slower (M1), so every train-mode rollout there decodes through an fp32 copy."""
+    import platform
+    return sys.platform == "darwin" and platform.machine().lower() in ("arm64", "aarch64")
+
+
+# AVX2-only x86 without native bf16 (EPYC 7763): the fp32 copy costs a fixed upcast and store-back per rollout and
+# pays back per decoded token only for wide batches. Qwen3-0.6B GRPO step: 8 rollouts x 64 tokens 9.0-9.6% faster,
+# 2 rollouts x 16 tokens 5.6-7.7% slower (two Linux EPYC 7763 runners).
+_FP32_ROLLOUT_MIN_ROWS = 8
+_FP32_ROLLOUT_MIN_NEW_TOKENS = 32
+
+
+def _avx2_fp32_rollout(rows, new_tokens):
+    """True on x86 without AVX-512 or native bf16 when the rollout decodes at least _FP32_ROLLOUT_MIN_ROWS rows for at
+    least _FP32_ROLLOUT_MIN_NEW_TOKENS tokens. One decoded token through all Qwen3-0.6B projections took 200-231 ms
+    with the per-call upcast and 159-197 ms through fp32 weights at 8 rows, but 96-113 vs 90-143 ms at 2 rows."""
+    import platform
+    if rows is None or new_tokens is None or rows < _FP32_ROLLOUT_MIN_ROWS or new_tokens < _FP32_ROLLOUT_MIN_NEW_TOKENS:
+        return False
+    if platform.machine().lower() not in ("x86_64", "amd64") or cpu_bf16_supported():
+        return False
+    from .runtime import cpu_flags
+    flags = cpu_flags()
+    return "avx2" in flags and "avx512f" not in flags
+
+
+def _rollout_shape(model, args, kwargs):
+    """(rows, new tokens) a generate call will decode, or (None, None) when they cannot be read."""
+    ids = kwargs.get("input_ids", args[0] if args and isinstance(args[0], torch.Tensor) else None)
+    if not isinstance(ids, torch.Tensor):
+        ids = kwargs.get("inputs_embeds", None)
+    if not isinstance(ids, torch.Tensor) or ids.dim() < 2:
+        return None, None
+    config = kwargs.get("generation_config", None) or getattr(model, "generation_config", None)
+    def setting(name):
+        value = kwargs.get(name, None)
+        return getattr(config, name, None) if value is None else value
+    rows = ids.shape[0] * max(1, int(setting("num_return_sequences") or 1))
+    new_tokens = setting("max_new_tokens")
+    if new_tokens is None and setting("max_length") is not None:
+        new_tokens = int(setting("max_length")) - ids.shape[1]
+    return rows, (int(new_tokens) if new_tokens is not None else None)
+
+
+def _fp32_rollout_fits(model, rows = None, new_tokens = None):
+    """True when a train-mode rollout should decode through an fp32 copy of the frozen bf16 projections (Apple
+    Silicon always, AVX2-only x86 for wide, long rollouts) and that copy (2 more bytes per weight) fits in RAM."""
+    if not (_slow_bf16_upcast() or _avx2_fp32_rollout(rows, new_tokens)):
+        return False
+    extra = 2 * sum(m.weight.numel() for m in model.modules()
+                    if isinstance(m, Bf16StoredLinear) and m.weight.dtype == torch.bfloat16 and not m.weight.requires_grad)
+    if extra == 0:
+        return False
+    available = available_ram()
+    # Every training process on this host reads the same free RAM and makes its own copy.
+    from .runtime import _local_world_size
+    return available is not None and extra * _local_world_size() <= _FP32_ROLLOUT_RAM_SHARE * available
+
+
+def _frozen_bf16_for(model, training):
+    """Default frozen bf16 storage is for training only: generation upcasts the weights to fp32 (decode speed), and
+    training stores them in bf16 again (half their RAM). UNSLOTH_CPU_FROZEN_BF16=1 keeps bf16 throughout."""
+    if _frozen_bf16_mode(model) == "training" and isinstance(model, torch.nn.Module):
         set_bf16_stored_dtype(model, torch.bfloat16 if training else torch.float32)
 
 
@@ -1256,16 +1586,56 @@ def _unpack_encoding_generate(generate):
         if encoding is not None and not isinstance(encoding, torch.Tensor) and hasattr(encoding, "items"):
             for key, value in kwargs.pop("input_ids").items():
                 kwargs.setdefault(key, value)
+        restore = False
+        decode16 = None
         if isinstance(self, torch.nn.Module) and not self.training:
             # Inference-only loads and for_inference: fp32 frozen weights (a training-time callback keeps bf16).
             _frozen_bf16_for(self, training = False)
-        set_stance = getattr(torch.compiler, "set_stance", None)
-        modules = self.modules() if isinstance(self, torch.nn.Module) else ()
-        if set_stance is not None and any(getattr(m, "_compiled_call_impl", None) is not None for m in modules):
-            # Layers compiled for training would recompile per layer against the KV cache, up to the limit.
-            with set_stance("force_eager"):
-                return generate(self, *args, **kwargs)
-        return generate(self, *args, **kwargs)
+        # Decode only: SMT siblings where they speed up the per-token GEMVs (runtime.rollout_threads), then back.
+        training_threads, threads = torch.get_num_threads(), None
+        try:
+            from .runtime import rollout_threads
+            threads = rollout_threads()
+            if threads:
+                torch.set_num_threads(threads)
+        except Exception:
+            threads = None
+        try:
+            rows, new_tokens = _rollout_shape(self, args, kwargs) if isinstance(self, torch.nn.Module) else (None, None)
+            if isinstance(self, torch.nn.Module) and self.training and fp16_decode_wanted(self, rows):
+                # Train-mode rollouts on x86 without native bf16: frozen projections and the LM head decode through
+                # fp16 packs (2 bytes per weight read, fp32 math), built on the rollout threads, instead of the
+                # per-call bf16 upcast or the fp32 copy below.
+                decode16 = fp16_decode(self).__enter__()
+                if not decode16.active:
+                    decode16 = None
+            if decode16 is None and isinstance(self, torch.nn.Module) and self.training and \
+                    _frozen_bf16_mode(self) == "training" and _fp32_rollout_fits(self, rows, new_tokens):
+                # Generating mid-training (GRPO / online DPO rollouts, train mode) without packs: decode with fp32
+                # frozen weights too, as upcasting every projection per token made a CPU GRPO step 1.6x slower on
+                # Apple Silicon (and wide AVX2 rollouts slower), then store bf16.
+                # inference_mode(False): converted under a caller's inference_mode, the weights would stay inference
+                # tensors, and the next training forward could not save them for backward.
+                with torch.inference_mode(False):
+                    # Frozen projections only (the ones counted in _fp32_rollout_fits): a trainable one
+                    # (modules_to_save) keeps bf16, as the restore below skips trainable weights and its optimizer
+                    # state is bf16.
+                    restore = set_bf16_stored_dtype(self, torch.float32, frozen_only = True) > 0
+            set_stance = getattr(torch.compiler, "set_stance", None)
+            modules = self.modules() if isinstance(self, torch.nn.Module) else ()
+            if set_stance is not None and any(getattr(m, "_compiled_call_impl", None) is not None for m in modules):
+                # Layers compiled for training would recompile per layer against the KV cache, up to the limit.
+                with set_stance("force_eager"):
+                    return generate(self, *args, **kwargs)
+            return generate(self, *args, **kwargs)
+        finally:
+            if decode16 is not None:
+                decode16.__exit__(None, None, None)
+            if threads:
+                torch.set_num_threads(training_threads)
+            if restore:
+                with torch.inference_mode(False):
+                    set_bf16_stored_dtype(self, torch.bfloat16)
     wrapper._unsloth_cpu = True
     return wrapper
 
@@ -1389,8 +1759,7 @@ _SAFETENSORS_DTYPES = {
 
 
 def _safetensors_dtype_rank():
-    """safetensors' save_file lays tensors out by dtype (its own order, widest first) then name: read that order from
-    the installed safetensors so the streamed file is byte-identical to save_file's."""
+    """Reads save_file's dtype-then-name order live, so streamed output is byte-identical."""
     import json
     import struct
     try:
@@ -1405,9 +1774,8 @@ def _safetensors_dtype_rank():
 
 
 def _write_safetensors(path, entries, rank = None):
-    """A safetensors file written one tensor at a time: the header comes from shapes / dtypes, then each tensor is
-    made, written and dropped, so at most one merged tensor is alive (safetensors' save_file holds the whole file as
-    bytes). Same layout as save_file (metadata first, dtype then name order). Returns the payload size in bytes."""
+    """Streams safetensors one tensor at a time, header from shapes/dtypes, unlike save_file's
+    whole-file buffer; same layout (dtype, then name); returns payload bytes."""
     import json
     import struct
     rank = rank or _safetensors_dtype_rank()
@@ -1678,8 +2046,7 @@ def save_pretrained_gguf(self, save_directory, tokenizer = None, quantization_me
         )
     os.makedirs(save_directory, exist_ok = True)
     merged_directory = os.path.join(save_directory, "merged_16bit")
-    # Stage merged weights unrounded: the converter casts once per requested type instead of rounding through fp16/bf16
-    # first; fp16 without native bf16 would also clip bf16's range.
+    # Merged weights stay fp32 so converter casts once; fp16 (no native bf16) clips bf16 range.
     unrounded = [m for m in methods if m in ("f32", "f16")]
     _save_merged(self, merged_directory, "merged_32bit")
     if tokenizer is not None:

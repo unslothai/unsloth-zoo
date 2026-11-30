@@ -16,7 +16,6 @@
 
 import torch
 import torch.nn.functional as F
-from torch.utils.checkpoint import checkpoint
 
 __all__ = [
     "fastmtp_step_weights",
@@ -72,6 +71,17 @@ def _chunk_loss(hidden, labels, teacher_hidden, weight, teacher_weight, loss_typ
 LOGITS_BUDGET_BYTES = 256 << 20
 
 
+def _checkpoint():
+    """torch's own checkpoint (gradient_checkpointing._torch_checkpoint); this module is also loaded on its own,
+    without the package, by tests/test_speculative_losses.py when unsloth is not installed."""
+    try:
+        from unsloth_zoo.gradient_checkpointing import _torch_checkpoint
+    except ImportError:
+        import torch.utils.checkpoint as ck
+        return getattr(ck, "_unsloth_pristine_checkpoint", None) or ck.checkpoint
+    return _torch_checkpoint()
+
+
 def chunked_lm_loss(
     hidden,
     lm_head_weight,
@@ -84,9 +94,8 @@ def chunked_lm_loss(
     lk_eta = 3.0,
     logit_softcap = None,
 ):
-    """Draft-head loss over the vocabulary in row chunks; returns (loss_sum, n_tokens, n_correct) over rows whose label
-    is not ignore_index, so callers can normalize across microbatches; chunk logits are recomputed in backward, so
-    peak memory follows chunk_size."""
+    """Returns (loss_sum, n_tokens, n_correct) over rows with label != ignore_index so callers
+    normalize across microbatches; logits recomputed in backward, so memory follows chunk_size."""
     if loss_type not in LOSS_TYPES:
         raise ValueError(f"Unsloth: loss_type must be one of {LOSS_TYPES}, got {loss_type!r}.")
     if loss_type != "ce" and teacher_hidden is None:
@@ -133,7 +142,7 @@ def chunked_lm_loss(
             logit_softcap,
         )
         if needs_grad:
-            chunk_sum, chunk_correct = checkpoint(_chunk_loss, *args, use_reentrant = False)
+            chunk_sum, chunk_correct = _checkpoint()(_chunk_loss, *args, use_reentrant = False)
         else:
             chunk_sum, chunk_correct = _chunk_loss(*args)
         loss_sum = loss_sum + chunk_sum.to(loss_sum.dtype)

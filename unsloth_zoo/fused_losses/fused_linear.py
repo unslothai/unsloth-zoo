@@ -37,6 +37,8 @@ import warnings
 import torch
 from typing import Optional
 
+from unsloth_zoo.rocm_build import is_rocm_torch
+
 try:
     import triton
     import triton.language as tl
@@ -79,7 +81,7 @@ _SPLIT_COLS = max(int(_env_float("UNSLOTH_FUSED_LINEAR_SPLIT_COLS", 16384)), 0)
 _SPLIT_COLS = -(-_SPLIT_COLS // 16) * 16
 _SPLIT_BLOCK = max(int(_env_float("UNSLOTH_FUSED_LINEAR_SPLIT_BLOCK", 2048)), 16)
 # ROCm: small tiles are ~2x faster on gfx1151.
-_HIP_TILES = torch.version.hip is not None
+_HIP_TILES = is_rocm_torch(torch)
 _BWD_ROWS = max(int(_env_float("UNSLOTH_FUSED_LINEAR_BWD_ROWS", 1024 if _HIP_TILES else 4096)), 1)
 _BWD_TILE_BYTES = max(int(_env_float("UNSLOTH_FUSED_LINEAR_BWD_TILE_MB", 8 if _HIP_TILES else 256) * 1024**2), 1)
 _HALF = (torch.float16, torch.bfloat16)
@@ -109,9 +111,9 @@ def _flash_min_rows_auto(device):
     return 0 if total <= _SMALL_CARD_BYTES else 4096
 _FWD_TILE_COLS = (max(int(_env_float("UNSLOTH_FUSED_LINEAR_FWD_TILE_COLS", 0)), 0)
                   if os.environ.get("UNSLOTH_FUSED_LINEAR_FWD_TILE_COLS") is not None else None)
-_IS_HIP = torch.version.hip is not None
+_IS_HIP = is_rocm_torch(torch)
 # Bump the suffix on any schema / backward change: Inductor / AOTAutograd caches key on neither.
-_LP_OP = "fused_linear_logprobs_v6"
+_LP_OP = "fused_linear_logprobs_v7"
 _LP_BWD_OP = "fused_linear_logprobs_bwd_v4"
 _CE_OP = "fused_linear_ce_v2"
 
@@ -367,6 +369,16 @@ if _HAS_TRITON:
         return s
 
     @triton.jit
+    def _fl_top1_logits(x, z, ok, TOP1_ROUND: tl.constexpr):  # argmax logits: 0 fp32 / 1 bf16 / 2 fp16
+        # TRL's argmax reads the model's half logits: fp32 GEMM output rounded once, ties to the first column.
+        if TOP1_ROUND == 1:
+            return tl.where(ok, x.to(tl.bfloat16).to(tl.float32), -float("inf"))
+        elif TOP1_ROUND == 2:
+            return tl.where(ok, x.to(tl.float16).to(tl.float32), -float("inf"))
+        else:
+            return z
+
+    @triton.jit
     def _fl_forward_kernel(
         x_ptr, x_stride, n_cols,
         tgt_ptr, exact_ptr, bias_ptr,
@@ -374,7 +386,7 @@ if _HAS_TRITON:
         inv_t, scale, cap,
         HAS_BIAS: tl.constexpr, HAS_SCALE: tl.constexpr, HAS_CAP: tl.constexpr, HAS_EXACT: tl.constexpr,  # bias / scale / softcap / exact target logit
         WANT_ENT: tl.constexpr, WANT_SUM: tl.constexpr, WANT_LSSP: tl.constexpr, WANT_TOP1: tl.constexpr,  # outputs: entropy / logit sum / log sum p^2 / argmax
-        BLOCK: tl.constexpr,  # vocab cols per loop step
+        TOP1_ROUND: tl.constexpr, BLOCK: tl.constexpr,  # argmax reads logits as 0 fp32 / 1 bf16 / 2 fp16, vocab cols per loop step
     ):
         row = tl.program_id(0).to(tl.int64)
         x_row = x_ptr + row * x_stride
@@ -403,10 +415,12 @@ if _HAS_TRITON:
             z = tl.where(ok, x * inv_t, -float("inf"))
             bm = tl.max(z, axis = 0)
             if WANT_TOP1:
-                bi = tl.argmax(z, axis = 0).to(tl.int64) + start
-                take = bm > best
+                zr = _fl_top1_logits(x, z, ok, TOP1_ROUND)
+                br = tl.max(zr, axis = 0)
+                bi = tl.argmax(zr, axis = 0).to(tl.int64) + start
+                take = br > best
                 best_i = tl.where(take, bi, best_i)
-                best = tl.where(take, bm, best)
+                best = tl.where(take, br, best)
             m_new = tl.maximum(m, bm)
             r = tl.exp(m - m_new)
             e = tl.exp(z - m_new)
@@ -447,6 +461,7 @@ if _HAS_TRITON:
         HAS_BIAS: tl.constexpr, HAS_SCALE: tl.constexpr, HAS_CAP: tl.constexpr,  # bias / logit scale / tanh softcap
         WANT_ENT: tl.constexpr, WANT_SUM: tl.constexpr, WANT_LSSP: tl.constexpr, WANT_TOP1: tl.constexpr,  # outputs: entropy / logit sum / log sum p^2 / argmax
         WANT_TGT: tl.constexpr, WANT_BLOCK_TOP: tl.constexpr, SUB: tl.constexpr, BLOCK: tl.constexpr,  # target logit / per-group top2 / top2 group width / cols per step
+        TOP1_ROUND: tl.constexpr,  # argmax on logits rounded to 0 fp32 / 1 bf16 / 2 fp16
     ):
         # Split width depends only on the vocabulary, so row statistics do not depend on chunk size; WANT_BLOCK_TOP
         # writes the two largest z of each SUB-aligned column group k to top_ptr[row, 2k + {0, 1}].
@@ -489,10 +504,12 @@ if _HAS_TRITON:
                 tl.store(tp, t1, mask = kok)
                 tl.store(tp + 1, t2, mask = kok)
             if WANT_TOP1:
-                bi = tl.argmax(z, axis = 0).to(tl.int64) + start + col0
-                take = bm > best
+                zr = _fl_top1_logits(x, z, ok, TOP1_ROUND)
+                br = tl.max(zr, axis = 0)
+                bi = tl.argmax(zr, axis = 0).to(tl.int64) + start + col0
+                take = br > best
                 best_i = tl.where(take, bi, best_i)
-                best = tl.where(take, bm, best)
+                best = tl.where(take, br, best)
             m_new = tl.maximum(m, bm)
             r = tl.exp(m - m_new)
             e = tl.exp(z - m_new)
@@ -792,12 +809,59 @@ if _HAS_TRITON:
         return 2.0 * z * (poly * z2 + 1.0)
 
     @triton.jit
-    def _fl_logaddexp(a, b):
-        mx = tl.maximum(a, b)
-        return mx + tl.log(tl.exp(a - mx) + tl.exp(b - mx))
+    def _fl_log1p_sel(y, arg):
+        # log1p(y): 2 atanh series on [-1/2, 1], else log(arg) (arg = 1 + y, or an exact sum when 1 + y < 1/2).
+        return tl.where((y >= -0.5) & (y <= 1.0), _fl_log1p_neg(-tl.minimum(tl.maximum(y, -0.5), 1.0)), tl.log(arg))
 
     @triton.jit
-    def _fl_jsd_pre_kernel(s_ptr, t_ptr, stride, stat_ptr, NB, aux_ptr, beta, log1mb, logb,
+    def _fl_log_mix_pair(delta, beta, onemb):
+        # For delta = lt - ls: (m - ls, lt - m) of the mixture log-prob m = log((1 - beta) p + beta q), from one
+        # exp: m - ls = log1p(beta expm1(delta)), lt - m = -log1p((1 - beta) expm1(-delta)). Both are exactly 0 at
+        # delta = 0, where logaddexp(ls + log(1 - beta), lt + log(beta)) is an ulp of |ls| off ls (a spurious
+        # gradient at p = q). onemb = 1 - beta from the host in fp64 (fp32 1 - beta is 0 within 6e-8 of 1);
+        # where 1 + y < 1/2 the small share is kept by summing (1 - c) + c exp(+-delta) directly.
+        x = tl.minimum(tl.maximum(delta, -80.0), 80.0)
+        r = tl.exp(x)
+        em1 = x * (1.0 + x * (1.0 / 2.0 + x * (1.0 / 6.0 + x * (1.0 / 24.0 + x * (1.0 / 120.0 + x * (
+            1.0 / 720.0 + x * (1.0 / 5040.0 + x * (1.0 / 40320.0))))))))
+        em1 = tl.where(tl.abs(x) < 0.25, em1, r - 1.0)
+        y = beta * em1
+        mix = _fl_log1p_sel(y, tl.where(y < -0.5, onemb + beta * r, 1.0 + y))
+        mix = tl.where(delta > 80.0, delta + tl.log(beta), mix)
+        rinv = 1.0 / r
+        y2 = -onemb * em1 * rinv
+        tmix = -_fl_log1p_sel(y2, tl.where(y2 < -0.5, beta + onemb * rinv, 1.0 + y2))
+        tmix = tl.where(delta < -80.0, delta - tl.log(onemb), tmix)
+        return mix, tmix
+
+    @triton.jit
+    def _fl_log1p_small(y, arg):
+        # log1p(y) as y - y^2 / 2 + y^3 / 3 below |y| 1e-3 (where 1 + y rounds it away), else log(arg).
+        return tl.where(tl.abs(y) < 1e-3, y * (1.0 + y * (-0.5 + y * (1.0 / 3.0))), tl.log(arg))
+
+    @triton.jit
+    def _fl_log_mix_fast(delta, beta, onemb, MIRROR: tl.constexpr):  # 1 - beta small: teacher share from its own log-mix
+        # _fl_log_mix_pair for the per-element passes: no divisions or series logs (one exp and one log per
+        # term), still exactly 0 at delta = 0 and keeping the small share near beta 0 / 1.
+        x = tl.minimum(tl.maximum(delta, -80.0), 80.0)
+        r = tl.exp(x)
+        em1 = tl.where(tl.abs(x) < 0.0625, x * (1.0 + x * (0.5 + x * (1.0 / 6.0 + x * (1.0 / 24.0 + x * (1.0 / 120.0))))),
+                       r - 1.0)
+        y = beta * em1
+        mix = _fl_log1p_small(y, tl.where(y < -0.5, onemb + beta * r, 1.0 + y))
+        mix = tl.where(delta > 80.0, delta + tl.log(beta), mix)
+        if MIRROR:
+            # 1 - beta below 1e-2: delta - mix would cancel the small lt - m, so take it from its own log-mix.
+            rinv = tl.exp(-x)
+            y2 = -onemb * em1 * rinv
+            tmix = -_fl_log1p_small(y2, tl.where(y2 < -0.5, beta + onemb * rinv, 1.0 + y2))
+            tmix = tl.where(delta < -80.0, delta - tl.log(onemb), tmix)
+        else:
+            tmix = delta - mix
+        return mix, tmix
+
+    @triton.jit
+    def _fl_jsd_pre_kernel(s_ptr, t_ptr, stride, stat_ptr, NB, aux_ptr, beta, onemb,
                            s_scale, s_cap, t_scale, t_cap, inv_t, MODE: tl.constexpr, S_SCALE: tl.constexpr,  # JSD beta 0 / 1 / general, student scale
                            S_CAP: tl.constexpr, T_SCALE: tl.constexpr, T_CAP: tl.constexpr, BLOCK_NB: tl.constexpr):  # student cap, teacher scale / cap, vocab blocks pow2
         # Per row: confident x_j - lse rounds to 0 in fp32, so j's terms use log1p(-mass of the others).
@@ -851,18 +915,19 @@ if _HAS_TRITON:
             tl.store(a + 3, sj - tj)
             tl.store(a + 4, ls_j - lt_j)
         else:
-            tl.store(a + 3, sj - _fl_logaddexp(sj + log1mb, tj + logb))
-            mix_o = (1.0 - beta) * p_o + beta * q_o
-            m_j = tl.where(mix_o < 0.5, _fl_log1p_neg(tl.minimum(mix_o, 0.5)),
-                           _fl_logaddexp(ls_j + log1mb, lt_j + logb))
-            tl.store(a + 4, tl.exp(lt_j) * (lt_j - m_j))
-            tl.store(a + 5, ls_j - m_j)
+            c_mix, _ = _fl_log_mix_pair(tj - sj, beta, onemb)
+            tl.store(a + 3, -c_mix)
+            # ls_j - m_j and lt_j - m_j from the peak log-probs, each its own log-mix (exact at p = q).
+            mix_j, tmix_j = _fl_log_mix_pair(lt_j - ls_j, beta, onemb)
+            tl.store(a + 4, tl.exp(lt_j) * tmix_j)
+            tl.store(a + 5, -mix_j)
 
     @triton.jit
     def _fl_jsd_row_kernel(s_ptr, t_ptr, stride, V, aux_ptr, part_ptr, NB, dz_ptr, dz_stride, coef_ptr,
-                           beta, log1mb, logb, s_scale, s_cap, t_scale, t_cap, inv_t,
+                           beta, onemb, s_scale, s_cap, t_scale, t_cap, inv_t,
                            MODE: tl.constexpr, WRITE_DZ: tl.constexpr, S_SCALE: tl.constexpr,  # JSD beta 0 / 1 / general, write dz, student scale
-                           S_CAP: tl.constexpr, T_SCALE: tl.constexpr, T_CAP: tl.constexpr, BLOCK: tl.constexpr):  # student cap, teacher scale / cap, vocab cols
+                           S_CAP: tl.constexpr, T_SCALE: tl.constexpr, T_CAP: tl.constexpr, BLOCK: tl.constexpr,  # student cap, teacher scale / cap, vocab cols
+                           MIRROR: tl.constexpr):  # 1 - beta < 1e-2: lt - m from its own log-mix
         # Sums without j (aux has j's terms). MODE 0: beta 0, sum q (lt - ls), dz = p - q. MODE 1: beta 1,
         # sum p (d - c), d = ls - lt. MODE 2: interior, sum q (lt - m), sum p (d - c), d = ls - m.
         row = tl.program_id(0)
@@ -886,13 +951,14 @@ if _HAS_TRITON:
         elif MODE == 1:
             tl.store(o, tl.sum(tl.where(off, p * (ls - lt - tl.load(a + 3)), 0.0), 0))
         else:
-            m = _fl_logaddexp(ls + log1mb, lt + logb)
-            tl.store(o, tl.sum(tl.where(off, q * (lt - m), 0.0), 0))
-            tl.store(o + 1, tl.sum(tl.where(off, p * (ls - m - tl.load(a + 3)), 0.0), 0))
+            # lt - m = -log((1 - (1 - b)) + (1 - b) exp(ls - lt)): the mirrored log-mix, not (lt - ls) - (m - ls).
+            mix, tmix = _fl_log_mix_fast(lt - ls, beta, onemb, MIRROR)
+            tl.store(o, tl.sum(tl.where(off, q * tmix, 0.0), 0))
+            tl.store(o + 1, tl.sum(tl.where(off, p * (-mix - tl.load(a + 3)), 0.0), 0))
 
     @triton.jit
     def _fl_jsd_dz_kernel(s_ptr, t_ptr, stride, V, aux_ptr, rs_ptr, dz_ptr, dz_stride, coef_ptr, scale_g,
-                          log1mb, logb, s_scale, s_cap, t_scale, t_cap, inv_t,
+                          beta, onemb, s_scale, s_cap, t_scale, t_cap, inv_t,
                           MODE: tl.constexpr, S_SCALE: tl.constexpr, S_CAP: tl.constexpr, T_SCALE: tl.constexpr,  # JSD beta 0 / 1 / general, student / teacher scale, cap
                           T_CAP: tl.constexpr, BLOCK: tl.constexpr):  # teacher cap / vocab cols per block
         # dz = scale_g * p * (d - sum p d); MODE 1: d = ls - lt, MODE 2: d = ls - m, scale_g = 1 - beta.
@@ -909,7 +975,8 @@ if _HAS_TRITON:
         if MODE == 1:
             d = ls - lt
         else:
-            d = ls - _fl_logaddexp(ls + log1mb, lt + logb)
+            mix, _ = _fl_log_mix_fast(lt - ls, beta, onemb, False)
+            d = -mix
         # d shifted by c = d_j (collapse-safe d - sum p d); j's term is exactly 0, not this d_j - c (an ulp off).
         g = p * (tl.where(cols == tl.load(a + 2).to(tl.int32), 0.0, d - tl.load(a + 3)) - tl.load(rs_ptr + row))
         dz = g * (tl.load(coef_ptr) * (scale_g * inv_t)) * ds
@@ -994,7 +1061,14 @@ def _torch_transform(x, scale, cap):
     return x, d
 
 
-def _torch_forward(x, bias, tgt, inv_t, scale, cap, exact, want):
+def _top1_round(x_dtype, compute_dtype):
+    """TOP1_ROUND for fp32 logits of a half GEMM (TRL <= 1.14 argmaxes the model's half logits)."""
+    if x_dtype != torch.float32 or compute_dtype not in _HALF:
+        return 0
+    return 1 if compute_dtype == torch.bfloat16 else 2
+
+
+def _torch_forward(x, bias, tgt, inv_t, scale, cap, exact, want, top1_dtype = None):
     """Row statistics of raw logits x [R, V] (any dtype). want = (ent, sum, lssp, top1)."""
     sd = _stat_dtype(x.dtype)
     x = x.to(sd)
@@ -1028,7 +1102,8 @@ def _torch_forward(x, bias, tgt, inv_t, scale, cap, exact, want):
     if want_lssp:
         out["lssp"] = torch.logsumexp(2 * logp_all, dim = -1).float()
     if want_top1:
-        out["top1"] = (z.argmax(-1) == tgt) & valid
+        zr = z if top1_dtype is None else xt.to(top1_dtype).float()
+        out["top1"] = (zr.argmax(-1) == tgt) & valid
     return out, z, lse, valid
 
 
@@ -1161,8 +1236,10 @@ def _u_dtype(hidden_dtype):
     return hidden_dtype
 
 
-def _row_forward(device, x, dz_out, tgt, bias, exact, coef, scalars, want, write_grad, outs = None):
+def _row_forward(device, x, dz_out, tgt, bias, exact, coef, scalars, want, write_grad, outs = None,
+                 compute_dtype = None):
     """Statistics of raw logits x [n, V]; with write_grad also writes dz into dz_out (may alias x)."""
+    top1_round = _top1_round(x.dtype, compute_dtype) if want[3] else 0
     inv_t, scale, cap, smooth_keep, smooth_each = scalars
     n, V = x.shape
     want_ent, want_sum, want_lssp, want_top1 = want
@@ -1197,7 +1274,7 @@ def _row_forward(device, x, dz_out, tgt, bias, exact, coef, scalars, want, write
                     x[:, c:], x.stride(0), n_c, n, _SPLIT_COLS, splits * n, c, c // _SPLIT_COLS,
                     bias[c:] if bias is not None else part, tgt, part,
                     *scal, part, 0, WANT_TGT = True, WANT_BLOCK_TOP = False, SUB = _top_cols(), BLOCK = _split_block(),
-                    num_warps = 4, enable_fp_fusion = True, **flags,
+                    TOP1_ROUND = top1_round, num_warps = 4, enable_fp_fusion = True, **flags,
                 )
             _fl_combine_kernel[(n,)](
                 part, 0, V, n, splits, splits * n, _SPLIT_COLS, part,
@@ -1219,7 +1296,7 @@ def _row_forward(device, x, dz_out, tgt, bias, exact, coef, scalars, want, write
                 HAS_BIAS = bias is not None, HAS_SCALE = scale != 1.0, HAS_CAP = cap != 0.0,
                 HAS_EXACT = exact is not None,
                 WANT_ENT = want_ent, WANT_SUM = want_sum, WANT_LSSP = want_lssp, WANT_TOP1 = want_top1,
-                BLOCK = block, num_warps = 8, enable_fp_fusion = True,
+                TOP1_ROUND = top1_round, BLOCK = block, num_warps = 8, enable_fp_fusion = True,
             )
         _launch(device, run)
         CALLS["triton"] += 1
@@ -1238,7 +1315,8 @@ def _row_forward(device, x, dz_out, tgt, bias, exact, coef, scalars, want, write
                                (inv_t, scale, cap), 0, V, (smooth_keep, smooth_each))
         return out, dz
     CALLS["torch"] += 1
-    out, z, lse, valid = _torch_forward(x, bias, tgt, inv_t, scale, cap, exact, want)
+    top1_dtype = (None, torch.bfloat16, torch.float16)[top1_round]
+    out, z, lse, valid = _torch_forward(x, bias, tgt, inv_t, scale, cap, exact, want, top1_dtype)
     for key, dst in outs.items():
         if dst is not None and key in out:
             dst.copy_(out[key])
@@ -1264,7 +1342,7 @@ def _tiled_layout(n_keep, V, cap_rows, bpl, device):
 
 
 def _tiled_forward(device, hidden, idx, n_keep, w, bias, targets, exact_mode, scalars, want, fp32_logits,
-                   compute_dtype, outs, cap_rows, block_top = None, u = None, gscale = 1.0, g = None):
+                   compute_dtype, outs, cap_rows, block_top = None, u = None, gscale = 1.0, g = None, top1_half = False):
     """Recompute-path statistics from TRL-shaped tiles; u [N, H] (fp32 logits only) gets d logp / d hidden
     flash-style over vocab tiles. g (0-dim fp32) scales u before rounding."""
     inv_t, scale, cap = scalars
@@ -1273,6 +1351,8 @@ def _tiled_forward(device, hidden, idx, n_keep, w, bias, targets, exact_mode, sc
     V = w.shape[0]
     f32 = dict(device = device, dtype = torch.float32)
     bpl = _bytes_per_logit(fp32_logits, compute_dtype)
+    top1_round = _top1_round(torch.float32 if fp32_logits else compute_dtype, compute_dtype) if want_top1 and top1_half \
+        else 0
     R, tile = _tiled_layout(n_keep, V, cap_rows, bpl, device)
     splits = -(-V // _SPLIT_COLS)
     buf = _Buffers(R, tile, device, fp32_logits, compute_dtype, _FWD_PAD)
@@ -1306,7 +1386,8 @@ def _tiled_forward(device, hidden, idx, n_keep, w, bias, targets, exact_mode, sc
                         bias_t[c:] if bias_t is not None else part, t, part, *scal,
                         top, top.stride(0) if block_top is not None else 0,
                         WANT_TGT = True, WANT_BLOCK_TOP = block_top is not None, SUB = _top_cols(),
-                        BLOCK = _split_block(), num_warps = 4, enable_fp_fusion = True, **flags,
+                        BLOCK = _split_block(), TOP1_ROUND = top1_round, num_warps = 4, enable_fp_fusion = True,
+                        **flags,
                     )
                 if u is None:
                     return
@@ -1557,7 +1638,8 @@ def _ce_impl(hidden, weight, bias, targets, divisor, scaling, ignore_index, mul,
 
 @_guarded
 def _logprobs_impl(hidden, weight, bias, targets, mask, temperature, mul, div, cap, compute_dtype,
-                   want_ent, want_mean, want_lssp, want_top1, want_u, rows, tiled = False, head_grad = False):
+                   want_ent, want_mean, want_lssp, want_top1, want_u, rows, tiled = False, head_grad = False,
+                   top1_half = False):
     device = weight.device
     N, H = hidden.shape
     V = weight.shape[0]
@@ -1611,7 +1693,7 @@ def _logprobs_impl(hidden, weight, bias, targets, mask, temperature, mul, div, c
             with torch.autocast(device.type, enabled = False):
                 _tiled_forward(device, hidden, idx, n_keep, w, bias, targets, exact_mode, (inv_t, scale, cap),
                                (want_ent, want_mean, want_lssp, want_top1), fp32_logits, compute_dtype, dst, -rows,
-                               top, u if want_u else None, u_scale)
+                               top, u if want_u else None, u_scale, top1_half = top1_half)
             if want_mean:
                 dst["sum"].div_(V)
             if not full:
@@ -1646,6 +1728,7 @@ def _logprobs_impl(hidden, weight, bias, targets, mask, temperature, mul, div, c
                 st, dz = _row_forward(
                     device, x, dz_out, t, bias, exact, coef, (inv_t, scale, cap, 1.0, 0.0),
                     (want_ent, want_mean, want_lssp, want_top1), want_u, direct,
+                    compute_dtype = compute_dtype if top1_half else None,
                 )
                 put = (lambda dst, src: dst[a:b].copy_(src)) if n_keep == N \
                     else (lambda dst, src: dst.index_copy_(0, idx[a:b], src.to(dst.dtype)))
@@ -1897,17 +1980,18 @@ if _OPS is None:
         hidden: torch.Tensor, weight: torch.Tensor, bias: Optional[torch.Tensor], targets: torch.Tensor,
         mask: Optional[torch.Tensor], temperature: float, mul: float, div: float, cap: float,
         compute_dtype: torch.dtype, want_ent: bool, want_mean: bool, want_lssp: bool, want_top1: bool,
-        want_u: bool, need_h: bool, need_w: bool, need_b: bool, rows: int, ent_lazy: bool,
+        want_u: bool, need_h: bool, need_w: bool, need_b: bool, rows: int, ent_lazy: bool, top1_half: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
                torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         CALLS["logprobs"] += 1
         return _OPS["lp_impl"](hidden, weight, bias, targets, mask, temperature, mul, div, cap, compute_dtype,
                                want_ent, want_mean, want_lssp, want_top1, want_u, rows,
-                               (need_h or need_w or need_b) and not want_u, need_w)
+                               (need_h or need_w or need_b) and not want_u, need_w, top1_half)
 
     @_lp_op.register_fake
     def _lp_fake(hidden, weight, bias, targets, mask, temperature, mul, div, cap, compute_dtype,
-                 want_ent, want_mean, want_lssp, want_top1, want_u, need_h, need_w, need_b, rows, ent_lazy):
+                 want_ent, want_mean, want_lssp, want_top1, want_u, need_h, need_w, need_b, rows, ent_lazy,
+                 top1_half = False):
         N = hidden.shape[0]
         f32 = dict(device = weight.device, dtype = torch.float32)
         e = lambda: torch.empty(0, **f32)  # noqa: E731
@@ -1933,7 +2017,7 @@ if _OPS is None:
         ctx.mark_non_differentiable(mean, lssp, top1, u, lse, block_top, idx, n_keep, lpt)
         ctx.set_materialize_grads(False)
         (hidden, weight, bias, targets, mask, temperature, mul, div, cap, compute_dtype,
-         want_ent, want_mean, want_lssp, want_top1, want_u, need_h, need_w, need_b, rows, ent_lazy) = inputs
+         want_ent, want_mean, want_lssp, want_top1, want_u, need_h, need_w, need_b, rows, ent_lazy, *_) = inputs
         ctx.want_u = want_u
         # Lazy entropy: its gradient is recomputed only when one arrives (a logged entropy costs nothing).
         ctx.ent_lazy = bool(want_u and ent_lazy and want_ent)
@@ -1952,7 +2036,7 @@ if _OPS is None:
 
     def _lp_backward(ctx, g_logps, g_ent, *_):
         need_h, need_w, need_b = ctx.need
-        none = (None,) * 19
+        none = (None,) * 20
         if ctx.want_u:
             if not need_h:
                 return (None,) + none
@@ -1978,7 +2062,7 @@ if _OPS is None:
             hidden, weight, bias, targets, idx, n_keep, lse, ent, g, ge, block_top, lpt, temperature, mul, div, cap,
             compute_dtype, need_h, need_w, need_b, rows,
         )
-        return (gh if need_h else None, gw if need_w else None, gb if need_b else None) + (None,) * 17
+        return (gh if need_h else None, gw if need_w else None, gb if need_b else None) + (None,) * 18
 
     _lp_op.register_autograd(_lp_backward, setup_context = _lp_setup)
 
@@ -2195,11 +2279,27 @@ def _jsd_peak(l_j, others):
     return torch.where(others < 0.5, torch.log1p(-others), l_j)
 
 
+def _jsd_log_mix(delta, beta, onemb = None):
+    """log((1 - b) + b exp(delta)) = m - ls of the mixture log-prob m for delta = lt - ls; onemb = 1 - b.
+
+    The mirrored lt - m passes both weights swapped: 1 - (1 - b) is not b once 1 - b rounds to 1 (b = 1e-18).
+
+    Exactly 0 at delta = 0: logaddexp(ls + log(1 - b), lt + log(b)) - ls is an ulp of |ls| off there, a spurious
+    gradient at p = q that Adam turns into full-size steps (a LoRA student identical to its adapter-off teacher)."""
+    onemb = 1.0 - beta if onemb is None else onemb
+    u = torch.expm1(delta.clamp_max(80.0)) * beta
+    # log1p(b expm1(delta)) keeps a small (1 - b) share exactly; the log-space sum where 1 + u would lose it
+    # (u < -1/2, b near 1) or exp overflows (delta > 80).
+    lse = torch.logaddexp(delta + math.log(beta), torch.full_like(delta, math.log(onemb)))
+    return torch.where((delta <= 80.0) & (u >= -0.5), torch.log1p(u), lse)
+
+
 def _jsd_peak_mix(ls_j, lt_j, p_o, q_o, beta):
-    """log((1 - b) p_j + b q_j) of the top token, = log1p(-((1 - b) p_o + b q_o)) on a confident row."""
-    mix_o = (1.0 - beta) * p_o + beta * q_o
-    return torch.where(mix_o < 0.5, torch.log1p(-mix_o),
-                       torch.logaddexp(ls_j + math.log1p(-beta), lt_j + math.log(beta)))
+    """(ls_j - m_j, lt_j - m_j) for the top token's m_j = log((1 - b) p_j + b q_j).
+
+    From the _jsd_peak log-probs (log1p of the others' mass on a confident row), each difference its own log-mix:
+    exact at p = q, and no cancellation of the small (1 - b) or b share. p_o / q_o are kept for the call sites."""
+    return -_jsd_log_mix(lt_j - ls_j, beta), -_jsd_log_mix(ls_j - lt_j, 1.0 - beta, beta)
 
 
 def _jsd_peak_dz(ls_j, lt_j, p_o, q_o):
@@ -2248,26 +2348,28 @@ def _jsd_chunk(ls, lt, beta, want_grad):
         p.mul_(rs)
         return row, g.sub_(p)
     ls_j, lt_j = ls.gather(1, j), lt.gather(1, j)
-    m = torch.add(ls, math.log1p(-beta))
-    q = torch.add(lt, math.log(beta))
-    torch.logaddexp(m, q, out = m)
-    torch.exp(lt, out = q)
-    q_o = q.scatter_(1, j, 0.0).sum(-1, keepdim = True)
-    lt.sub_(m).mul_(q)
-    row_t = lt.sum(-1, keepdim = True)
-    m.neg_().add_(ls)
-    c = m.gather(1, j)
-    m.sub_(c)
+    # m = lt - ls, q = m_mix - ls (_jsd_log_mix, exactly 0 where p = q); its transients are in _jsd_impl's n_buf.
+    m = torch.sub(lt, ls)
+    q = _jsd_log_mix(m, beta)
+    # lt - m_mix from the mirrored log-mix, not m - q (which cancels against a large |lt - ls|).
+    m = _jsd_log_mix(m.neg_(), 1.0 - beta, beta).neg_()
+    q.neg_()
+    lt.exp_()
+    q_o = lt.scatter_(1, j, 0.0).sum(-1, keepdim = True)
+    m.mul_(lt)
+    row_t = m.sum(-1, keepdim = True)
+    c = q.gather(1, j)
+    q.sub_(c)
     p = torch.exp(ls, out = lt)
     p_j = p.gather(1, j)
     p_o = p.scatter_(1, j, 0.0).sum(-1, keepdim = True)
     p.scatter_(1, j, p_j)
-    g = torch.mul(p, m, out = q)
+    g = torch.mul(p, q, out = m)
     rs = g.sum(-1, keepdim = True)
     ls_j, lt_j = _jsd_peak(ls_j, p_o), _jsd_peak(lt_j, q_o)
-    m_j = _jsd_peak_mix(ls_j, lt_j, p_o, q_o, beta)
-    row_t = row_t + lt_j.exp() * (lt_j - m_j)
-    row = (beta * row_t + (1.0 - beta) * (rs + (ls_j - m_j))).squeeze(-1)
+    sm_j, tm_j = _jsd_peak_mix(ls_j, lt_j, p_o, q_o, beta)
+    row_t = row_t + lt_j.exp() * tm_j
+    row = (beta * row_t + (1.0 - beta) * (rs + sm_j)).squeeze(-1)
     if not want_grad:
         return row, None
     p.mul_(rs)
@@ -2307,13 +2409,14 @@ def _jsd_body(s, t, factor, beta: float, inv_t: float, s_scale: float, s_cap: fl
         row = (rs + (ls_j - lt_j)).squeeze(-1)
         dz = g - p * rs
     else:
-        m = torch.logaddexp(ls + math.log1p(-beta), lt + math.log(beta))
-        m_j = _jsd_peak_mix(ls_j, lt_j, p_o, q_o, beta)
-        row_t = torch.where(top, 0.0, q * (lt - m)).sum(-1, keepdim = True) + lt_j.exp() * (lt_j - m_j)
-        d = ls - m
+        delta = lt - ls
+        sm_j, tm_j = _jsd_peak_mix(ls_j, lt_j, p_o, q_o, beta)
+        row_t = (torch.where(top, 0.0, q * -_jsd_log_mix(-delta, 1.0 - beta, beta)).sum(-1, keepdim = True)
+                 + lt_j.exp() * tm_j)
+        d = -_jsd_log_mix(delta, beta)
         g = p * torch.where(top, 0.0, d - d.gather(1, j))
         rs = g.sum(-1, keepdim = True)
-        row = (beta * row_t + (1.0 - beta) * (rs + (ls_j - m_j))).squeeze(-1)
+        row = (beta * row_t + (1.0 - beta) * (rs + sm_j)).squeeze(-1)
         dz = (1.0 - beta) * (g - p * rs)
     if not want_grad:
         return row, None
@@ -2342,19 +2445,18 @@ def _jsd_triton_launch(s, t, factor, beta, inv_t, s_scale, s_cap, t_scale, t_cap
                  num_warps = 8, enable_fp_fusion = True)
     sc = (float(s_scale), float(s_cap) or 1.0, float(t_scale), float(t_cap) or 1.0, float(inv_t))
     mode = 0 if beta == 0.0 else (1 if beta == 1.0 else 2)
-    log1mb = math.log1p(-beta) if mode == 2 else 0.0
-    logb = math.log(beta) if mode == 2 else 0.0
     stats = torch.empty((R, NB, 7), device = s.device, dtype = torch.float32)
     aux = torch.empty((R, 8), device = s.device, dtype = torch.float32)
     part = torch.empty((R, NB, 2), device = s.device, dtype = torch.float32)
     grid = (R, NB)
     _fl_jsd_stats_kernel[grid](s, t, s.stride(0), V, stats, NB, *sc, BLOCK = _JSD_BLOCK, **flags)
-    _fl_jsd_pre_kernel[(R,)](s, t, s.stride(0), stats, NB, aux, float(beta), log1mb, logb, *sc, MODE = mode,
+    _fl_jsd_pre_kernel[(R,)](s, t, s.stride(0), stats, NB, aux, float(beta), 1.0 - float(beta), *sc, MODE = mode,
                              BLOCK_NB = triton.next_power_of_2(NB), **flags)
     dz = torch.empty((R, V), device = s.device, dtype = grad_dtype) if want_grad else s.new_empty((1, 1))
     factor = factor.reshape(1).to(torch.float32)
-    _fl_jsd_row_kernel[grid](s, t, s.stride(0), V, aux, part, NB, dz, dz.stride(0), factor, float(beta), log1mb, logb,
-                             *sc, MODE = mode, WRITE_DZ = want_grad and mode == 0, BLOCK = _JSD_BLOCK, **flags)
+    _fl_jsd_row_kernel[grid](s, t, s.stride(0), V, aux, part, NB, dz, dz.stride(0), factor, float(beta), 1.0 - float(beta),
+                             *sc, MODE = mode, WRITE_DZ = want_grad and mode == 0, BLOCK = _JSD_BLOCK,
+                             MIRROR = mode == 2 and 1.0 - float(beta) < 1e-2, **flags)
     if mode == 0:
         row = part[..., 0].sum(1) + aux[:, 4]
     elif mode == 1:
@@ -2367,7 +2469,8 @@ def _jsd_triton_launch(s, t, factor, beta, inv_t, s_scale, s_cap, t_scale, t_cap
         return row, None
     if mode != 0:
         _fl_jsd_dz_kernel[grid](s, t, s.stride(0), V, aux, rs.contiguous(), dz, dz.stride(0), factor,
-                                1.0 if mode == 1 else 1.0 - beta, log1mb, logb, *sc, MODE = mode,
+                                1.0 if mode == 1 else 1.0 - beta, float(beta), 1.0 - float(beta), *sc,
+                                MODE = mode,
                                 BLOCK = _JSD_BLOCK, **flags)
     return row, dz
 
@@ -2422,7 +2525,7 @@ def _jsd_impl(hidden, weight, bias, t_hidden, t_weight, t_bias, mask, divisor, s
         if sd == torch.float32:
             fused = _jsd_triton if _use_triton(device) else _jsd_compiled(device)
         # Compiled body: both logits + about 1.5 buffers (measured); eager four, five with softcapping.
-        n_buf = 4 if fused is not None else _JSD_BUFFERS + (s_cap != 0.0)
+        n_buf = 4 if fused is not None else _JSD_BUFFERS + (s_cap != 0.0) + 4 * (0.0 < beta < 1.0)
         R = max(_jsd_rows(rows, n_keep, V, n_buf * sd.itemsize), 1)
         if fused is _jsd_triton and rows <= 0 and _JSD_TRITON_ROWS:
             # Triton keeps 2.5 [rows, vocab] fp32 buffers; rows as in the torch.func chunked JSD (2**26 logits, [64, 1024]).
@@ -2566,6 +2669,179 @@ if not _OPS.get("jsd_registered", False):
     _OPS["jsd_registered"] = True
 
 
+CALLS.setdefault("jsd_candidates", 0)
+_JSD_CAND_OP = "fused_linear_jsd_candidates_v1"
+_JSD_CAND_GATHER_BYTES = max(int(_env_float("UNSLOTH_FUSED_LINEAR_JSD_GATHER_MB", 256) * 1024**2), 1)
+
+
+_BMM_FP32_OK = {}
+
+
+def _bmm_fp32(a, b):
+    """fp32-output bmm; CUDA half inputs use out_dtype=fp32 when supported, avoiding fp32 input copies."""
+    if a.is_cuda and a.dtype in _HALF and not _IS_HIP:
+        key = (a.device, a.dtype)
+        ok = _BMM_FP32_OK.get(key)
+        if ok is None:
+            try:
+                t = torch.ones((1, 8, 8), device = a.device, dtype = a.dtype)
+                ok = torch.bmm(t, t, out_dtype = torch.float32).dtype == torch.float32
+            except torch.OutOfMemoryError:
+                raise
+            except Exception:
+                ok = False
+            _BMM_FP32_OK[key] = ok
+        if ok:
+            return torch.bmm(a, b, out_dtype = torch.float32)
+        if a.dtype == torch.bfloat16:
+            return torch.bmm(a, b).float()
+    return torch.bmm(a.float(), b.float()) if a.dtype != torch.float64 else torch.bmm(a, b)
+
+
+def _cand_logprobs(w, h, rid, bias, scale, cap, inv_t, sd):
+    rows, k = rid.shape
+    ws = w.index_select(0, rid.reshape(-1)).view(rows, k, w.shape[1])
+    x = _bmm_fp32(ws, h.unsqueeze(-1)).squeeze(-1).to(sd)
+    if bias is not None:
+        x.add_(bias.to(sd)[rid])
+    if scale != 1.0:
+        x.mul_(scale)
+    u = None
+    if cap != 0.0:
+        u = x.div_(cap).tanh_()
+        x = u * cap
+    if inv_t != 1.0:
+        x.mul_(inv_t)
+    return x.sub_(torch.logsumexp(x, dim = -1, keepdim = True)), u, ws
+
+
+def _jsd_cand_impl(hidden, weight, bias, t_hidden, t_weight, t_bias, mask, divisor, scaling, beta, temperature,
+                   s_scale, s_cap, t_scale, t_cap, compute_dtype, t_dtype, need_h, need_w, need_b, rows, k):
+    device = weight.device
+    N, H = hidden.shape
+    V = weight.shape[0]
+    sd = _stat_dtype(compute_dtype)
+    acc = torch.float64 if device.type in ("cuda", "cpu") else torch.float32
+    keep = mask.to(device = device, dtype = torch.bool).reshape(-1)
+    idx = keep.nonzero().squeeze(-1)
+    n_keep = int(idx.numel())
+    grad = need_h or need_w or need_b
+    grad_h = torch.zeros((N, H), device = device, dtype = hidden.dtype) if need_h else hidden.new_empty(0)
+    acc_w = None
+    if need_w:
+        acc_w = torch.zeros(weight.shape, device = device,
+                            dtype = torch.float32 if weight.dtype in _HALF else weight.dtype)
+    acc_b = torch.zeros(V, device = device, dtype = sd) if need_b else None
+    total = torch.zeros((), device = device, dtype = acc)
+    inv_t = 1.0 / temperature
+    divisor = divisor.to(device = device, dtype = torch.float32)
+    factor = (scaling.to(device = device, dtype = torch.float32) / divisor).to(sd) * (inv_t * s_scale)
+    if n_keep > 0:
+        R = min(max(_jsd_rows(rows, n_keep, V, 2 * sd.itemsize), 1), n_keep)
+        G = max(min(_JSD_CAND_GATHER_BYTES // max(k * max(H, t_weight.shape[1]) * compute_dtype.itemsize, 1), R), 1)
+        w = weight.to(compute_dtype)
+        t_device = t_weight.device
+        wt = t_weight.to(t_dtype)
+        t_idx = idx.to(t_hidden.device)
+        with torch.autocast(device.type, enabled = False):
+            for a in range(0, n_keep, R):
+                b = min(a + R, n_keep)
+                ht = (t_hidden[a:b] if n_keep == N else t_hidden.index_select(0, t_idx[a:b])).to(
+                    device = t_device, dtype = t_dtype)
+                with torch.no_grad():
+                    t = _jsd_logits(ht, wt, t_bias, sd)
+                    if t_scale != 1.0:
+                        t.mul_(t_scale)
+                    if t_cap != 0.0:
+                        t.div_(t_cap).tanh_().mul_(t_cap)
+                    ids = t.topk(k, dim = -1, sorted = False).indices.to(device)
+                    del t
+                for c in range(a, b, G):
+                    d = min(c + G, b)
+                    rid = ids[c - a:d - a]
+                    with torch.no_grad():
+                        # Same gathered product as the student, so identical heads give exactly 0 loss and grad.
+                        lt, _, _ = _cand_logprobs(wt, ht[c - a:d - a], rid.to(t_device), t_bias, t_scale, t_cap,
+                                                  inv_t, sd)
+                        lt = lt.to(device)
+                    h = (hidden[c:d] if n_keep == N else hidden.index_select(0, idx[c:d])).to(compute_dtype)
+                    ls, u, ws = _cand_logprobs(w, h, rid, bias, s_scale, s_cap, inv_t, sd)
+                    row, dz = _jsd_chunk(ls, lt, beta, grad)
+                    total += row.sum(dtype = acc)
+                    if not grad:
+                        continue
+                    dz.mul_(factor)
+                    if u is not None:
+                        dz.mul_(u.square_().neg_().add_(1.0))
+                    if need_b:
+                        acc_b.index_add_(0, rid.reshape(-1), dz.reshape(-1))
+                    dzc = dz.to(compute_dtype)
+                    if need_h:
+                        gh = _bmm_fp32(dzc.unsqueeze(1), ws).squeeze(1)
+                        if n_keep == N:
+                            grad_h[c:d].copy_(gh)
+                        else:
+                            grad_h.index_copy_(0, idx[c:d], gh.to(grad_h.dtype))
+                    if need_w:
+                        acc_w.index_add_(0, rid.reshape(-1),
+                                         (dz.to(acc_w.dtype).unsqueeze(-1) * h.to(acc_w.dtype).unsqueeze(1)).reshape(-1, H))
+                    del ws, ls, lt, dz, dzc, row
+    loss = (total / divisor.to(acc)).float()
+    grad_w = acc_w.to(weight.dtype) if need_w else hidden.new_empty(0)
+    grad_b = acc_b.to(bias.dtype) if need_b else hidden.new_empty(0)
+    return loss, grad_h, grad_w, grad_b
+
+
+_OPS["jsd_cand_impl"] = _jsd_cand_impl
+if not _OPS.get("jsd_cand_registered", False):
+    from torch.library import custom_op as _custom_op
+
+    @_custom_op(f"unsloth_zoo::{_JSD_CAND_OP}", mutates_args = ())
+    def _jsd_cand_op(
+        hidden: torch.Tensor, weight: torch.Tensor, bias: Optional[torch.Tensor],
+        t_hidden: torch.Tensor, t_weight: torch.Tensor, t_bias: Optional[torch.Tensor],
+        mask: torch.Tensor, divisor: torch.Tensor, scaling: torch.Tensor, beta: float, temperature: float,
+        s_scale: float, s_cap: float, t_scale: float, t_cap: float, compute_dtype: torch.dtype,
+        t_dtype: torch.dtype, need_h: bool, need_w: bool, need_b: bool, rows: int, k: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        _OPS["calls"]["jsd_candidates"] = _OPS["calls"].get("jsd_candidates", 0) + 1
+        return _OPS["jsd_cand_impl"](hidden, weight, bias, t_hidden, t_weight, t_bias, mask, divisor, scaling, beta,
+                                     temperature, s_scale, s_cap, t_scale, t_cap, compute_dtype, t_dtype, need_h,
+                                     need_w, need_b, rows, k)
+
+    @_jsd_cand_op.register_fake
+    def _jsd_cand_fake(hidden, weight, bias, t_hidden, t_weight, t_bias, mask, divisor, scaling, beta, temperature,
+                       s_scale, s_cap, t_scale, t_cap, compute_dtype, t_dtype, need_h, need_w, need_b, rows, k):
+        return (
+            torch.empty((), device = weight.device, dtype = torch.float32),
+            hidden.new_empty(hidden.shape) if need_h else hidden.new_empty(0),
+            weight.new_empty(weight.shape) if need_w else hidden.new_empty(0),
+            bias.new_empty(bias.shape) if need_b else hidden.new_empty(0),
+        )
+
+    def _jsd_cand_setup(ctx, inputs, output):
+        loss, grad_h, grad_w, grad_b = output
+        ctx.mark_non_differentiable(grad_h, grad_w, grad_b)
+        ctx.set_materialize_grads(False)
+        ctx.need = inputs[17:20]
+        ctx.save_for_backward(grad_h, grad_w, grad_b, inputs[8])
+        ctx.owned = _owned_ptrs((grad_h, grad_w, grad_b))
+
+    def _jsd_cand_backward(ctx, grad_loss, *_):
+        if grad_loss is None:
+            return (None,) * 22
+        grad_h, grad_w, grad_b, scaling = ctx.saved_tensors
+        acc = torch.float64 if grad_loss.device.type in ("cuda", "cpu") else torch.float32
+        s = grad_loss.to(acc) / scaling.to(acc)
+        need_h, need_w, need_b = ctx.need
+        scale = _stored_grad_scaler(s, (grad_h, grad_w, grad_b), ctx)
+        return ((scale(grad_h) if need_h else None, scale(grad_w) if need_w else None,
+                 scale(grad_b) if need_b else None) + (None,) * 19)
+
+    _jsd_cand_op.register_autograd(_jsd_cand_backward, setup_context = _jsd_cand_setup)
+    _OPS["jsd_cand_registered"] = True
+
+
 def _compute_dtype(hidden, weight):
     device_type = weight.device.type
     if torch.is_autocast_enabled(device_type):
@@ -2646,11 +2922,13 @@ def fused_linear_logprobs(
     rows_per_chunk = None,
     entropy_requires_grad = True,
     max_rows_per_chunk = None,
+    is_top1_half_logits = False,
 ):
     """Per-token log_softmax(transform(hidden @ weight.T + bias) / temperature)[targets], float32 [...].
 
     Rows outside `mask` (or with an out-of-range target) return 0. Extras: entropy (None: gradient recomputed only
-    if one arrives), vocab mean of transformed logits, log sum p^2, argmax == target."""
+    if one arrives), vocab mean of transformed logits, log sum p^2, argmax == target (on half-rounded logits if
+    is_top1_half_logits, as TRL <= 1.14; else fp32 as TRL 1.15)."""
     device = weight.device
     lead = targets.shape
     hidden2 = hidden.reshape(-1, hidden.shape[-1]).to(device)
@@ -2671,6 +2949,7 @@ def fused_linear_logprobs(
         _compute_dtype(hidden, weight), bool(return_entropy), bool(return_mean_logits),
         bool(return_log_sum_sq_probs), bool(return_is_top1), want_u, need_h, need_w, need_b,
         int(rows_per_chunk or 0) or -int(max_rows_per_chunk or 0), bool(lazy and ent_grad),
+        bool(return_is_top1 and is_top1_half_logits),
     )
     out_device = hidden.device
     result = [logps.reshape(lead).to(out_device)]
@@ -2700,6 +2979,7 @@ def fused_linear_jsd(
     num_items_in_batch = None,
     scaling = None,
     rows_per_chunk = None,
+    candidate_k = None,
 ):
     """TRL ``GKDTrainer.generalized_jsd_loss`` over ``transform(hidden @ weight.T + bias) / temperature`` of a student
     and a frozen teacher, one row chunk of both logits at a time; float32 scalar.
@@ -2711,7 +2991,10 @@ def fused_linear_jsd(
     divides 3D logits by batch * sequence (as here), 1.x by batch: pass ``num_items_in_batch`` to pin one. The
     transform is ``* logit_scale`` then softcapping, as each model's forward. The student gradient (hidden, and head / bias when they require grad) is
     taken in forward; teacher inputs are never differentiated and may have their own hidden size and device.
-    ``scaling`` (fp16 GradScaler) multiplies stored gradients; backward divides it out."""
+    ``scaling`` (fp16 GradScaler) multiplies stored gradients; backward divides it out.
+
+    ``candidate_k`` (opt-in; changes the objective): JSD of both distributions renormalized over each row's teacher
+    top-``candidate_k`` ids; the student scores only those K head rows. ``candidate_k`` = vocab size: full JSD."""
     beta = float(beta)
     temperature = float(temperature)
     if not 0.0 <= beta <= 1.0:
@@ -2750,11 +3033,17 @@ def fused_linear_jsd(
     else:
         scaling = torch.as_tensor(scaling).to(**f32).reshape(())
         scaling = torch.where(scaling == 0, torch.ones_like(scaling), scaling)
-    loss = getattr(torch.ops.unsloth_zoo, _JSD_OP)(
+    args = (
         hidden2, student_weight, student_bias, t_hidden2, teacher_weight, teacher_bias, keep, divisor, scaling,
         beta, temperature, float(student_logit_scale or 1.0), float(student_logit_softcapping or 0.0),
         float(teacher_logit_scale or 1.0), float(teacher_logit_softcapping or 0.0),
         _compute_dtype(student_hidden, student_weight), _compute_dtype(teacher_hidden, teacher_weight),
         need_h, need_w, need_b, int(rows_per_chunk or 0),
-    )[0]
-    return loss
+    )
+    if candidate_k is None:
+        return getattr(torch.ops.unsloth_zoo, _JSD_OP)(*args)[0]
+    if isinstance(candidate_k, bool) or int(candidate_k) != candidate_k \
+            or not 1 <= int(candidate_k) <= student_weight.shape[0]:
+        raise ValueError(f"Unsloth: GKD candidate_k must be an integer in [1, {student_weight.shape[0]}], "
+                         f"got {candidate_k!r}.")
+    return getattr(torch.ops.unsloth_zoo, _JSD_CAND_OP)(*args, int(candidate_k))[0]

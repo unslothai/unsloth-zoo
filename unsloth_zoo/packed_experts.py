@@ -34,9 +34,14 @@ __all__ = [
     "mxfp8_experts_dequantize_torch",
     "packed_expert_grouped_linear",
     "quantize_experts_nvfp4",
+    "nvfp4_weight_quant_method",
+    "mxfp4_weight_quant_method",
     "quantize_experts_mxfp4",
     "quantize_experts_mxfp8",
     "PACKED_EXPERT_STATS",
+    "PACKED_EXPERT_OWN_GROUPED_LINEAR",
+    "PACKED_EXPERT_OWN_GROUPED_MM",
+    "PACKED_EXPERT_OWN_GROUPED_OP",
 ]
 
 try:
@@ -54,7 +59,7 @@ _E2M1_MAX = 6.0
 _E4M3_MAX = 448.0
 
 # Engagement counters; tests read them.
-PACKED_EXPERT_STATS = {"calls": 0, "chunks": 0}
+PACKED_EXPERT_STATS = {"calls": 0, "chunks": 0, "fused": 0}
 
 _TORCH_CHUNK_ELEMS = 1 << 24
 
@@ -291,10 +296,31 @@ def mxfp8_experts_dequantize(codes, scales, dtype = torch.bfloat16, transpose = 
     return buf
 
 
+# Every stack class by a name a traced graph can carry as a constant, so the op below can rebuild a stack of a format
+# this module does not know (Unsloth's GGUF stacks) from its bytes and plain arguments.
+_OWN_CLASSES = {}
+
+
+def _register_own_class(cls):
+    key = f"{cls.__module__}.{cls.__qualname__}"
+    if _OWN_CLASSES.get(key, cls) is not cls:
+        # Two classes of one name (a factory, a reloaded module): the later one gets its own key.
+        n = 2
+        while f"{key}#{n}" in _OWN_CLASSES:
+            n += 1
+        key = f"{key}#{n}"
+    cls._unsloth_own_key = key
+    _OWN_CLASSES[key] = cls
+
+
 class _PackedExpertParam(torch.nn.Parameter):
     """Frozen packed expert stack; rebuildable as ``cls(data, requires_grad, **__dict__)`` (accelerate)."""
 
     packed_format = None
+
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+        _register_own_class(cls)
 
     def __new__(
         cls, data, requires_grad = False, packed_scales = None, packed_global = None, packed_transposed = False,
@@ -558,7 +584,25 @@ def _out_dim(codes, fmt, transpose_b):
     return N if transpose_b else K
 
 
+def _fused_grouped_ok(inputs, codes, fmt):
+    """Decode-in-GEMM for this call (mxfp4_gemm.packed_grouped_mm): auto below the per-expert row cutoff, where the
+    chunked dequantize writes and re-reads a whole bf16 stack for few rows; past it cuBLAS on the dense chunk wins."""
+    if not inputs.is_cuda or inputs.dtype not in (torch.bfloat16, torch.float16):
+        return False
+    from unsloth_zoo import mxfp4_gemm
+    mode = mxfp4_gemm.packed_grouped_mm_mode()
+    if mode == "0":
+        return False
+    if mode == "auto" and inputs.shape[0] >= mxfp4_gemm.packed_grouped_mm_max_rows(inputs.device) * codes.shape[0]:
+        return False
+    return mxfp4_gemm.packed_grouped_mm_available(inputs.device, fmt, inputs.dtype)
+
+
 def _grouped_impl(inputs, codes, scales, glob, counts, fmt, transpose_b, multiply):
+    if _fused_grouped_ok(inputs, codes, fmt):
+        from unsloth_zoo.mxfp4_gemm import packed_grouped_mm
+        PACKED_EXPERT_STATS["fused"] += 1
+        return packed_grouped_mm(inputs.contiguous(), codes, scales, glob, counts, fmt, transpose_b, multiply)
     from unsloth_zoo.mxfp4_stacked_experts import _chunked_grouped_mm
     param = _rebuild(fmt, codes, scales, glob, False, multiply)
     # Contiguous like the fake: an unaligned N comes back as a column slice of a padded GEMM output.
@@ -651,12 +695,264 @@ class _PackedGroupedLinear(torch.autograd.Function):
         return dx, None, None, None, None, None, None, None
 
 
+# Packed stacks of any other format (a ``_PackedExpertParam`` subclass with its own ``_decode``, e.g. Unsloth's GGUF
+# expert stacks) run their own ``packed_grouped_mm`` if they bring one, else the chunked dequantize + grouped GEMM
+# below; callers check these flags before relying on them. PACKED_EXPERT_OWN_GROUPED_OP: those calls run as one
+# custom op (``unsloth_zoo::packed_experts_own_mm_v1``), so torch.compile traces through them without a graph break, and
+# they never sync to host inside a CUDA graph capture. UNSLOTH_PACKED_EXPERT_OWN_OP=0 restores the eager path.
+PACKED_EXPERT_OWN_GROUPED_LINEAR = True
+PACKED_EXPERT_OWN_GROUPED_MM = True
+PACKED_EXPERT_OWN_GROUPED_OP = True
+_BUILTIN_FORMATS = ("nvfp4", "mxfp8")
+
+
+def _own_grouped_impl(inputs, param, counts, transpose_b):
+    # A stack class may bring a grouped GEMM over its own blocks (`packed_grouped_mm(param, x, counts,
+    # transpose_b)`, frozen weight, returns None to decline); else the chunked dequantize + grouped GEMM.
+    own = getattr(type(param), "packed_grouped_mm", None)
+    if own is not None:
+        out = own(param, inputs.contiguous(), counts, transpose_b)
+        if out is not None:
+            return out.contiguous()
+    from unsloth_zoo.mxfp4_stacked_experts import _chunked_grouped_mm
+    return _chunked_grouped_mm(inputs.contiguous(), param, counts, None, inputs.dtype, transpose_b).contiguous()
+
+
+class _OwnPackedGroupedLinear(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, inputs, param, counts, transpose_b):
+        ctx.save_for_backward(counts)
+        ctx.param, ctx.transpose_b = param, transpose_b
+        with torch.no_grad():
+            return _own_grouped_impl(inputs, param, counts, transpose_b)
+
+    @staticmethod
+    def backward(ctx, grad):
+        (counts,) = ctx.saved_tensors
+        dx = None
+        if ctx.needs_input_grad[0]:
+            with torch.no_grad():
+                dx = _own_grouped_impl(grad.contiguous(), ctx.param, counts, not ctx.transpose_b)
+        return dx, None, None, None
+
+
+# The op carries a stack as its bytes, its two companion tensors and its other constructor arguments
+# (`_init_kwargs()`) encoded in one string: a graph constant, so a compiled region specializes on it as on the
+# ggml type of a packed Linear.
+_COMPANIONS = ("packed_scales", "packed_global")
+
+
+def _own_op_meta(param):
+    """`name=<tag><value>` pairs of the non-tensor constructor arguments, or None when one cannot be encoded."""
+    kwargs = param._init_kwargs()
+    parts = []
+    for name in sorted(kwargs):
+        if name in _COMPANIONS:
+            continue
+        value = kwargs[name]
+        if isinstance(value, bool):
+            parts.append(f"{name}=b{int(value)}")
+        elif isinstance(value, int):
+            parts.append(f"{name}=i{value}")
+        elif isinstance(value, torch.dtype):
+            parts.append(f"{name}=d{str(value)[6:]}")
+        elif isinstance(value, str) and ";" not in value:
+            parts.append(f"{name}=s{value}")
+        elif value is None:
+            parts.append(f"{name}=n")
+        else:
+            return None
+    scales = kwargs.get("packed_scales")
+    glob = kwargs.get("packed_global")
+    if not isinstance(scales, torch.Tensor) or not (glob is None or isinstance(glob, torch.Tensor)):
+        return None
+    parts.append(f"~glob=b{int(glob is not None)}")
+    return ";".join(parts)
+
+
+_PARSED_META = {}
+
+
+def _parse_own_meta(meta):
+    parsed = _PARSED_META.get(meta)
+    if parsed is None:
+        kwargs, has_glob = {}, False
+        for part in meta.split(";") if meta else ():
+            name, value = part.split("=", 1)
+            tag, body = value[:1], value[1:]
+            if tag == "b":
+                value = body == "1"
+            elif tag == "i":
+                value = int(body)
+            elif tag == "d":
+                value = getattr(torch, body)
+            elif tag == "s":
+                value = body
+            else:
+                value = None
+            if name == "~glob":
+                has_glob = value
+            else:
+                kwargs[name] = value
+        parsed = _PARSED_META[meta] = (kwargs, has_glob)
+    return parsed
+
+
+def _own_rebuild(key, codes, scales, glob, meta):
+    cls = _OWN_CLASSES[key]
+    kwargs, has_glob = _parse_own_meta(meta)
+    return cls(codes, packed_scales = scales, packed_global = glob if has_glob else None, **kwargs)
+
+
+def _autocast_dtype(inputs):
+    """The dtype autocast would run this call's matmuls in, when it differs from the inputs', else None."""
+    if inputs.dtype not in (torch.float32, torch.float16, torch.bfloat16):
+        return None
+    device_type = inputs.device.type
+    try:
+        if not torch.is_autocast_enabled(device_type):
+            return None
+        dtype = torch.get_autocast_dtype(device_type)
+    except Exception:
+        return None
+    return dtype if dtype != inputs.dtype and dtype != torch.float32 else None
+
+
+def _autocast_off(device_type):
+    try:
+        return torch.autocast(device_type, enabled = False)
+    except Exception:
+        import contextlib
+        return contextlib.nullcontext()
+
+
+def _own_op_impl(inputs, codes, scales, glob, counts, key, meta, rows, cols, transpose_b):
+    if type(codes) is not torch.Tensor:
+        codes = codes.as_subclass(torch.Tensor)  # an eager call passes the stack itself
+    # Inputs arrive already in the autocast dtype (_own_grouped_linear): an eager call still runs under the caller's
+    # autocast and a compiled one does not, so keep it off here for both to compute the same products.
+    with torch.no_grad(), _autocast_off(inputs.device.type):
+        param = _own_rebuild(key, codes, scales, glob, meta)
+        return _own_grouped_impl(inputs, param, counts, transpose_b)
+
+
+_OWN_OP = None
+
+
+def _register_own_op():
+    global _OWN_OP
+    if _OWN_OP is not None:
+        return _OWN_OP or None
+    _OWN_OP = False
+    custom_op = getattr(getattr(torch, "library", None), "custom_op", None)
+    if custom_op is None or not hasattr(torch.library, "register_autograd"):
+        return None
+    try:
+        op = torch.ops.unsloth_zoo.packed_experts_own_mm_v1.default
+    except (AttributeError, RuntimeError):
+        op = None
+    if op is None:
+        try:
+            # Not cudagraph_unsafe: under a capture every route is free of host syncs (single chunk, fused kernel,
+            # or device-side chunk offsets), so Inductor's CUDA graphs keep the whole MoE block.
+            @custom_op("unsloth_zoo::packed_experts_own_mm_v1", mutates_args = ())
+            def packed_experts_own_mm_v1(
+                inputs: torch.Tensor, codes: torch.Tensor, scales: torch.Tensor, glob: torch.Tensor,
+                counts: torch.Tensor, key: str, meta: str, rows: int, cols: int, transpose_b: bool,
+            ) -> torch.Tensor:
+                return _own_op_impl(inputs, codes, scales, glob, counts, key, meta, rows, cols, transpose_b)
+
+            @packed_experts_own_mm_v1.register_fake
+            def _(inputs, codes, scales, glob, counts, key, meta, rows, cols, transpose_b):
+                # (E, rows, cols) packed rows: x @ W_e^T has `rows` features, x @ W_e has `cols`.
+                return inputs.new_empty((inputs.shape[0], rows if transpose_b else cols))
+
+            def _setup(ctx, inputs, output):
+                _, codes, scales, glob, counts, key, meta, rows, cols, transpose_b = inputs
+                ctx.save_for_backward(codes, scales, glob, counts)
+                ctx.key, ctx.meta, ctx.rows, ctx.cols, ctx.transpose_b = key, meta, rows, cols, transpose_b
+
+            def _backward(ctx, grad):
+                codes, scales, glob, counts = ctx.saved_tensors
+                dx = None
+                if ctx.needs_input_grad[0]:
+                    dx = torch.ops.unsloth_zoo.packed_experts_own_mm_v1(
+                        grad.contiguous(), codes, scales, glob, counts, ctx.key, ctx.meta, ctx.rows, ctx.cols,
+                        not ctx.transpose_b,
+                    )
+                return dx, None, None, None, None, None, None, None, None, None
+
+            packed_experts_own_mm_v1.register_autograd(_backward, setup_context = _setup)
+            op = torch.ops.unsloth_zoo.packed_experts_own_mm_v1.default
+        except Exception:
+            return None
+    _OWN_OP = op
+    return op
+
+
+try:
+    _register_own_op()
+except Exception:  # pragma: no cover
+    _OWN_OP = False
+
+
+@torch.compiler.disable
+def _companions_eagerly(param):
+    return param._companions()
+
+
+# Kill switch, read at every eager call; a compiled region keeps the value its trace saw.
+_OWN_OP_ENABLED = [True]
+
+
+def _own_op_enabled():
+    if not torch.compiler.is_compiling():
+        _OWN_OP_ENABLED[0] = os.environ.get("UNSLOTH_PACKED_EXPERT_OWN_OP", "1").strip().lower() not in ("0", "false", "no", "off")
+    return _OWN_OP_ENABLED[0]
+
+
+def _own_grouped_linear(inputs, param, counts, transpose_b):
+    if not torch.compiler.is_compiling():
+        PACKED_EXPERT_STATS["calls"] += 1
+    counts = counts.to(device = inputs.device)
+    op = _register_own_op() if _own_op_enabled() else None
+    key = getattr(type(param), "_unsloth_own_key", None)
+    autocast_dtype = None if op is None else _autocast_dtype(inputs)
+    if autocast_dtype is not None:
+        # What autocast does to the grouped GEMM's operands, done before the op so eager and compiled calls agree
+        # (a custom op's fake output keeps its input dtype; its backward casts dX back to the input dtype).
+        inputs = inputs.to(autocast_dtype)
+    meta = None if op is None or key is None else _own_op_meta(param)
+    if meta is None:
+        return torch.compiler.disable(_OwnPackedGroupedLinear.apply)(inputs, param, counts, bool(transpose_b))
+    if torch.compiler.is_compiling():
+        # Dynamo before torch 2.7 cannot trace `.data` / `.device` of a param subclass (`_companions()`,
+        # `packed_dims()`): pass the param itself and read its plain attributes. The op rebuilds the stack, whose
+        # own `_companions()` moves the companions where its blocks are.
+        scales, glob = param.packed_scales, param.packed_global
+        if scales.device != inputs.device or (glob is not None and glob.device != inputs.device):
+            # Accelerate rebuilt the stack on another device and left its companions behind, and no eager call has
+            # moved them yet: move them on the stack itself (one graph break, in this trace only), so later calls
+            # and captures never copy them again.
+            scales, glob = _companions_eagerly(param)
+    else:
+        scales, glob = param._companions()
+    if glob is None:
+        glob = scales.new_empty((0,))
+    # Logical (E, N, K) rows, or (E, K, N) for a transposed stack; the packed rows are (E, N, *).
+    shape = param._original_shape
+    rows, cols = (shape[2], shape[1]) if param.packed_transposed else (shape[1], shape[2])
+    return op(inputs, param, scales, glob, counts, key, meta, int(rows), int(cols), bool(transpose_b))
+
+
 def packed_expert_grouped_linear(inputs, param, counts, transpose_b):
     """``inputs`` (expert-sorted rows) @ W_e for a frozen NVFP4 / MXFP8 / block-FP8 stack; ``transpose_b``: the grouped
     GEMM's (E, K, N) operand is the transpose of the packed (E, N, K) rows. Forward and dX only (frozen base)."""
     if param.packed_format == "fp8_block":
         from unsloth_zoo.temporary_patches.moe_fp8_grouped import fp8_block_grouped_linear
         return fp8_block_grouped_linear(inputs, param, counts, transpose_b)
+    if param.packed_format not in _BUILTIN_FORMATS:
+        return _own_grouped_linear(inputs, param, counts, transpose_b)
     if not torch.compiler.is_compiling():
         PACKED_EXPERT_STATS["calls"] += 1
     scales, glob = param._companions()
@@ -692,9 +988,87 @@ def _pack_nibbles(codes):
     return (codes[..., 0::2] | (codes[..., 1::2] << 4)).contiguous()
 
 
-def quantize_experts_nvfp4(rows, dtype = torch.bfloat16, transposed = False, chunk_experts = 8):
-    """RTN NVFP4 of an (E, N, K) stack, one global scale per expert, compressed-tensors convention
-    (``global = 448 * 6 / amax``, ``scale = e4m3(amax_block / 6 * global)``, decode ``e2m1 * scale / global``)."""
+NVFP4_WEIGHT_QUANT_ENV = "UNSLOTH_NVFP4_WEIGHT_QUANT"   # same name and values as Studio's NVFP4 quantiser
+_E4M3_MAX_4OVER6 = 256.0   # 4over6 E4M3 top: the largest max/4 block scale (256 * 6 / 4 = 384) still fits 448
+_NVFP4_METHODS = {
+    "max6": "max6", "max/6": "max6", "rtn": "max6", "torchao": "max6", "off": "max6", "0": "max6",
+    "4over6": "4over6", "4/6": "4over6", "four_over_six": "4over6", "fouroversix": "4over6", "on": "4over6",
+    "1": "4over6",
+}
+
+
+def nvfp4_weight_quant_method(method = None):
+    """NVFP4 block-scale rule: ``max6`` (round to nearest, block max mapped to 6) or ``4over6`` (per 16-value block,
+    the lower-MSE of max mapped to 6 and max mapped to 4, arXiv 2512.02010). ``method`` beats
+    UNSLOTH_NVFP4_WEIGHT_QUANT; unset is ``4over6``, like Studio (Qwen3-0.6B: weight MSE -16%, wikitext-2
+    perplexity 26.14 -> 25.65 vs 23.19 in bf16)."""
+    raw = method if method is not None else os.environ.get(NVFP4_WEIGHT_QUANT_ENV, "")
+    value = str(raw).strip().lower().replace("-", "_").replace(" ", "")
+    if value == "":
+        return "4over6"
+    if value not in _NVFP4_METHODS:
+        raise ValueError(f"Unsloth: {NVFP4_WEIGHT_QUANT_ENV}={raw!r} is not one of max6, 4over6")
+    return _NVFP4_METHODS[value]
+
+
+def _nvfp4_block_candidate(blocks, bmax, g, top):
+    """codes, e4m3 scales and fp32 decode of blocks with the block max mapped to ``top`` (6 or 4); ``g`` broadcasts
+    to ``bmax``."""
+    s = (bmax / top * g).clamp(max = _E4M3_MAX).to(torch.float8_e4m3fn)
+    decode = s.to(torch.float32) / g
+    y = torch.where(decode[..., None] > 0, blocks / decode[..., None], torch.zeros_like(blocks))
+    return _round_e2m1(y), s, decode
+
+
+def _e2m1_codes_to_float(codes):
+    lut = torch.tensor(_E2M1, dtype = torch.float32, device = codes.device)
+    values = lut[(codes & 7).long()]
+    return torch.where((codes & 8).bool(), -values, values)
+
+
+def _e2m1_magnitude(a):
+    """Nearest E2M1 magnitude of a >= 0 as a value, equal to ``_e2m1_codes_to_float(_round_e2m1(a))``: the grid steps
+    are 0.5 below 2, 1 below 4 and 2 up to the saturation at 6, and round-half-even of a / step lands on the even code
+    at every midpoint."""
+    a = a.clamp(max = _E2M1_MAX)
+    step = torch.where(a < 2.0, 0.5, torch.where(a < 4.0, 1.0, 2.0)).to(a.dtype)
+    return torch.round(a / step) * step
+
+
+def _block_error(ax, decode):
+    """Squared error per block of ``|x|`` (``ax``) under ``decode``; the sign drops out, so this is bit-equal to the
+    error of the signed codes."""
+    d = decode[..., None]
+    y = torch.where(d > 0, ax / d, torch.zeros_like(ax))
+    return ((_e2m1_magnitude(y) * d - ax) ** 2).sum(dim = -1)
+
+
+def _nvfp4_pick_scales(blocks, bmax, g, method):
+    """Per-block codes and e4m3 scales under global scale ``g`` (broadcast to ``bmax``). ``max6``: max -> 6.
+    ``4over6``: the lower squared error of max -> 6 and max -> 4 (ties keep /6); the errors come from the magnitudes,
+    so only the winning scale is rounded to codes."""
+    if method == "max6":
+        q, s, _ = _nvfp4_block_candidate(blocks, bmax, g, _E2M1_MAX)
+        return q, s
+    codes6 = (bmax / _E2M1_MAX * g).clamp(max = _E4M3_MAX).to(torch.float8_e4m3fn).view(torch.uint8)
+    codes4 = (bmax / 4.0 * g).clamp(max = _E4M3_MAX).to(torch.float8_e4m3fn).view(torch.uint8)
+    ax = blocks.abs()
+    err6 = _block_error(ax, codes6.view(torch.float8_e4m3fn).to(torch.float32) / g)
+    err4 = _block_error(ax, codes4.view(torch.float8_e4m3fn).to(torch.float32) / g)
+    s = torch.where(err4 < err6, codes4, codes6).view(torch.float8_e4m3fn)
+    del ax, err6, err4
+    d = (s.to(torch.float32) / g)[..., None]
+    return _round_e2m1(torch.where(d > 0, blocks / d, torch.zeros_like(blocks))), s
+
+
+def quantize_experts_nvfp4(rows, dtype = torch.bfloat16, transposed = False, chunk_experts = 8, method = None):
+    """NVFP4 of an (E, N, K) stack, one global scale per expert, compressed-tensors convention
+    (``global = top * 6 / amax``, ``scale = e4m3(amax_block / 6 * global)``, decode ``e2m1 * scale / global``).
+    ``max6``: top = 448, round to nearest. ``4over6`` (the default; ``method`` or UNSLOTH_NVFP4_WEIGHT_QUANT): top = 256
+    and each block also tries ``scale = e4m3(amax_block / 4 * global)``, keeping the lower squared error (ties keep /6). The
+    stored format is unchanged, so any compressed-tensors NVFP4 reader decodes either."""
+    method = nvfp4_weight_quant_method(method)
+    top = _E4M3_MAX_4OVER6 if method == "4over6" else _E4M3_MAX
     E, N, K = rows.shape
     if K % NVFP4_GROUP:
         raise ValueError(f"Unsloth: NVFP4 needs K divisible by {NVFP4_GROUP}, got {K}")
@@ -705,14 +1079,13 @@ def quantize_experts_nvfp4(rows, dtype = torch.bfloat16, transposed = False, chu
         e1 = min(E, e0 + chunk_experts)
         w = rows[e0:e1].to(torch.float32)
         amax = w.abs().amax(dim = (1, 2))
-        g = torch.where(amax > 0, (_E4M3_MAX * _E2M1_MAX) / amax, torch.ones_like(amax))
+        g = torch.where(amax > 0, (top * _E2M1_MAX) / amax, torch.ones_like(amax))
+        # A tiny amax (below about 1e-35) overflows the global scale to inf, and zero blocks then decode 0 * inf = NaN.
+        g = g.clamp(max = 2.0 ** 127)
         blocks = w.view(e1 - e0, N, K // NVFP4_GROUP, NVFP4_GROUP)
         bmax = blocks.abs().amax(dim = -1)
-        s = (bmax / _E2M1_MAX * g[:, None, None]).clamp(max = _E4M3_MAX).to(torch.float8_e4m3fn)
-        decode = s.to(torch.float32) / g[:, None, None]
-        y = torch.where(decode[..., None] > 0, blocks / decode[..., None], torch.zeros_like(blocks))
-        q = _round_e2m1(y).reshape(e1 - e0, N, K)
-        codes[e0:e1] = _pack_nibbles(q)
+        q, s = _nvfp4_pick_scales(blocks, bmax, g[:, None, None], method)
+        codes[e0:e1] = _pack_nibbles(q.reshape(e1 - e0, N, K))
         scales[e0:e1] = s
         glob[e0:e1, 0] = g
     return Nvfp4ExpertParam(codes, packed_scales = scales, packed_global = glob, packed_transposed = transposed,
@@ -726,9 +1099,46 @@ def _mx_exponent(bmax, emax_elem):
     return e.clamp(-127, 127)
 
 
-def quantize_experts_mxfp4(rows, dtype = torch.bfloat16, transposed = False, chunk_experts = 8):
-    """RTN MXFP4 (OCP: e2m1 + e8m0 per 32) of an (E, N, K) stack as an ``Mxfp4ExpertParam``."""
+MXFP4_WEIGHT_QUANT_ENV = "UNSLOTH_MXFP4_WEIGHT_QUANT"   # same name and values as unsloth's MXFP4 quantiser
+_MXFP4_METHODS = {
+    "rtn": "rtn", "ocp": "rtn", "off": "rtn", "0": "rtn",
+    "mse": "mse", "search": "mse", "on": "mse", "1": "mse",
+}
+_MXFP4_DEFAULT_METHOD = "mse"
+
+
+def mxfp4_weight_quant_method(method = None):
+    """MXFP4 shared-exponent rule: ``mse`` (the default: per 32-value block the lower squared error of the OCP exponent
+    and the next one up, which never clips the block max; ties keep the OCP exponent) or ``rtn`` (OCP floor(log2(amax))
+    - 2 only, the block max may clip at 6). ``method`` beats UNSLOTH_MXFP4_WEIGHT_QUANT. Either is valid OCP MXFP4."""
+    raw = method if method is not None else os.environ.get(MXFP4_WEIGHT_QUANT_ENV, "")
+    value = str(raw).strip().lower().replace("-", "_").replace(" ", "")
+    if value == "":
+        return _MXFP4_DEFAULT_METHOD
+    if value not in _MXFP4_METHODS:
+        raise ValueError(f"Unsloth: {MXFP4_WEIGHT_QUANT_ENV}={raw!r} is not one of rtn, mse")
+    return _MXFP4_METHODS[value]
+
+
+def _mxfp4_pick_exponents(w, method):
+    """Codes and e8m0 exponents of (..., 32) blocks ``w`` (fp32) by ``mxfp4_weight_quant_method``."""
+    bmax = w.abs().amax(dim = -1)
+    e = _mx_exponent(bmax, 2)
+    if method == "mse":
+        # Only a block whose max clips at e (bmax > 6 * 2^e) can gain from e + 1: below that the e + 1 grid inside
+        # [0, 6 * 2^e] is a subset of the e grid, so no element gets closer.
+        idx = ((bmax > _E2M1_MAX * torch.exp2(e)) & (e < 127)).nonzero(as_tuple = True)
+        if idx[0].numel():
+            ax, ec = w[idx].abs(), e[idx]
+            e[idx] = torch.where(_block_error(ax, torch.exp2(ec + 1)) < _block_error(ax, torch.exp2(ec)), ec + 1, ec)
+    return _round_e2m1(w / torch.exp2(e)[..., None]), e
+
+
+def quantize_experts_mxfp4(rows, dtype = torch.bfloat16, transposed = False, chunk_experts = 8, method = None):
+    """MXFP4 (OCP: e2m1 + e8m0 per 32) of an (E, N, K) stack as an ``Mxfp4ExpertParam``; ``method`` picks the shared
+    exponent rule (``mxfp4_weight_quant_method``)."""
     from unsloth_zoo.mxfp4_dequant import Mxfp4ExpertParam
+    method = mxfp4_weight_quant_method(method)
     E, N, K = rows.shape
     if K % MX_GROUP:
         raise ValueError(f"Unsloth: MXFP4 needs K divisible by {MX_GROUP}, got {K}")
@@ -738,8 +1148,7 @@ def quantize_experts_mxfp4(rows, dtype = torch.bfloat16, transposed = False, chu
     for e0 in range(0, E, chunk_experts):
         e1 = min(E, e0 + chunk_experts)
         w = rows[e0:e1].to(torch.float32).view(e1 - e0, N, G, MX_GROUP)
-        e = _mx_exponent(w.abs().amax(dim = -1), 2)
-        q = _round_e2m1(w / torch.exp2(e)[..., None])
+        q, e = _mxfp4_pick_exponents(w, method)
         blocks[e0:e1] = _pack_nibbles(q)
         scales[e0:e1] = (e + 127).to(torch.uint8)
     return Mxfp4ExpertParam(blocks, mxfp4_scales = scales, mxfp4_transposed = transposed, mxfp4_dtype = dtype)

@@ -161,6 +161,123 @@ def _drop_stage_only_twins(autotuner, configs, kwargs):
     return kept
 
 
+# Unsloth: configs that never win, dropped before autotune compiles and benchmarks them. A cold
+# key compiles and times every config (about 0.1 s of timing each, plus its compile), which is
+# most of a cold first GDN / KDA training step. Each rule drops a class of configs that ran at
+# least 14% (up to 30x) slower than the best config on every measured GPU and shape (L4, A100,
+# B200, Triton 3.8), and only while the sibling it names is offered too, so no list can empty and
+# no measured autotune pick is dropped.
+# UNSLOTH_FLA_AUTOTUNE_PRUNE=0 (or UNSLOTH_FLA_FULL_AUTOTUNE=1) keeps every config.
+def _never_win_sibling(name, c):
+    """For a config c (its kwargs, the call's int arguments, num_warps, num_stages) return the
+    sibling config that beats it, or None to keep it."""
+    w, s = c["num_warps"], c["num_stages"]
+    if name == "chunk_bwd_kernel_dqkwg":
+        # 2 warps on a 128x128 tile hold 256 fp32 accumulators per thread: 20+ KB of spills, 16x+ slower.
+        if w == 2 and (c.get("BK") or 0) * (c.get("BV") or 0) >= 128 * 128:
+            return dict(c, num_warps = 4)
+    elif name == "chunk_kda_bwd_kernel_wy_dqkg_fused":
+        if w == 2:
+            return dict(c, num_warps = 4)
+        if c.get("BK") == 64:
+            return dict(c, BK = 32)
+    elif name == "chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64":
+        if w == 2 and s >= 2:
+            return dict(c, num_warps = 4)
+    elif name == "chunk_gated_delta_rule_fwd_kernel_h_blockdim64":
+        if w == 2 and s >= 3:
+            return dict(c, num_warps = 4)
+    elif name == "chunk_gated_delta_rule_fwd_kkt_solve_kernel":
+        if w == 4:
+            return dict(c, num_warps = 2)
+    elif name == "chunk_kda_fwd_kernel_inter_solve_fused":
+        if c.get("BK") == 64:
+            return dict(c, BK = 32)
+    elif name == "chunk_kda_bwd_kernel_intra":
+        if w == 8:
+            return dict(c, num_warps = 4)
+    elif name == "chunk_kda_fwd_kernel_intra_token_parallel":
+        # More warps than heads per program.
+        if isinstance(c.get("BH"), int) and w > c["BH"]:
+            return dict(c, num_warps = w // 2)
+    return None
+
+
+_NEVER_WIN_KERNELS = frozenset((
+    "chunk_bwd_kernel_dqkwg",
+    "chunk_kda_bwd_kernel_wy_dqkg_fused",
+    "chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64",
+    "chunk_gated_delta_rule_fwd_kernel_h_blockdim64",
+    "chunk_gated_delta_rule_fwd_kkt_solve_kernel",
+    "chunk_kda_fwd_kernel_inter_solve_fused",
+    "chunk_kda_bwd_kernel_intra",
+    "chunk_kda_fwd_kernel_intra_token_parallel",
+))
+
+# Kernels whose num_stages does not change the compiled kernel: configs that differ only in
+# num_stages gave identical SASS on sm75 / sm80 / sm86 / sm89 / sm120 with Triton 3.3 to 3.9, so
+# only the first is compiled there. It is then timed once per twin and keeps its best time, as
+# each twin was before, so the pick is made from the same measurements. Not on sm90 / sm100,
+# where the pipeliner differs (sm100 SASS differs for some of them).
+_STAGE_FREE_KERNELS = frozenset((
+    "chunk_gla_fwd_kernel_o",
+    "chunk_kda_bwd_kernel_wy_dqkg_fused",
+))
+_STAGE_FREE_ARCHS = (7, 8, 12)
+
+
+def _autotune_prune_enabled() -> bool:
+    return os.environ.get("UNSLOTH_FLA_AUTOTUNE_PRUNE", "1") != "0" and not _full_autotune()
+
+
+def _config_ident(view):
+    return tuple(sorted((k, repr(v)) for k, v in view.items()))
+
+
+def _drop_never_win(autotuner, configs, kwargs, capability = None, repeats = None):
+    """Return the configs worth timing; repeats (a dict) receives id(config) -> how many stage
+    twins (itself included) each kept config stands for, when more than one."""
+    name = getattr(autotuner, "kernel_name", None)
+    stage_free = name in _STAGE_FREE_KERNELS
+    if len(configs) < 2 or not (stage_free or name in _NEVER_WIN_KERNELS) or not _autotune_prune_enabled() \
+            or getattr(torch.version, "hip", None):
+        return configs
+    if stage_free:
+        if capability is None:
+            device = _operand_device(autotuner, kwargs)
+            capability = torch.cuda.get_device_capability() if device is not None and device.type == "cuda" else (0, 0)
+        stage_free = capability[0] in _STAGE_FREE_ARCHS
+    call = {k: v for k, v in {**(getattr(autotuner, "nargs", None) or {}), **kwargs}.items()
+            if v is None or isinstance(v, (int, bool))}
+    views = []
+    for config in configs:
+        view = dict(call)
+        view.update(config.kwargs)
+        view["num_warps"], view["num_stages"] = config.num_warps, config.num_stages
+        views.append(view)
+    offered = {_config_ident(view) for view in views}
+    kept, first_twin = [], {}
+    for config, view in zip(configs, views):
+        if stage_free and config.pre_hook is None:
+            twin = _config_ident({k: v for k, v in view.items() if k != "num_stages"})
+            if twin in first_twin:
+                if repeats is not None and first_twin[twin] is not None:
+                    repeats[id(first_twin[twin])] = repeats.get(id(first_twin[twin]), 1) + 1
+                continue
+            first_twin[twin] = None
+        sibling = _never_win_sibling(name, view)
+        if sibling is not None and _config_ident(sibling) in offered:
+            continue
+        if stage_free and config.pre_hook is None:
+            first_twin[twin] = config
+        kept.append(config)
+    if not kept:
+        if repeats is not None:
+            repeats.clear()
+        return configs
+    return kept
+
+
 def sanitize_gpu_name(gpu_name: str) -> str:
     sanitized = re.sub(r"[^0-9A-Za-z]+", "_", gpu_name)
     sanitized = sanitized.strip("_")
@@ -480,6 +597,8 @@ class CachedAutotuner(Autotuner):
     def prune_configs(self, kwargs, *args, **kw):
         # Unsloth: Autotuner.run prunes once per cold key, right before benchmarking the result.
         configs = _drop_stage_only_twins(self, super().prune_configs(kwargs, *args, **kw), kwargs)
+        self._unsloth_bench_repeats = {}
+        configs = _drop_never_win(self, configs, kwargs, repeats = self._unsloth_bench_repeats)
         self._unsloth_to_compile = configs
         return configs
 
@@ -488,7 +607,10 @@ class CachedAutotuner(Autotuner):
         configs = self.__dict__.pop("_unsloth_to_compile", None)
         if configs is not None:
             _precompile_configs(self, args, meta, configs)
-        return super()._bench(*args, config=config, **meta)
+        # A config standing for n identical stage twins is timed n times and keeps its best result.
+        n = (getattr(self, "_unsloth_bench_repeats", None) or {}).get(id(config), 1)
+        timings = [super(CachedAutotuner, self)._bench(*args, config=config, **meta) for _ in range(n)]
+        return min(timings)
 
     def maybe_load_cached_config(self, key: AutotuneKey):
         best_config = load_cached_config(self.kernel_name, key)

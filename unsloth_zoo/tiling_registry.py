@@ -60,8 +60,11 @@ PARALLEL_RULE = (
     "sees the local sequence shard, so tiles are planned on the shard length. DDP and FSDP2 need nothing extra: "
     "parameters are used normally inside each tile, so their gradients are summed by autograd before any hook fires, "
     "and the tile function is the inner forward, so module hooks (FSDP2 all-gathers) run once per call, not per "
-    "tile. Tensor parallel is skipped by default: a row-parallel all-reduce would run once per tile, so modules whose "
-    "parameters are TP DTensors stay untiled (coverage reason \"tensor parallel\") unless UNSLOTH_TILED_MLP_TP=1."
+    "tile. Tensor parallel: Unsloth's apply_tensor_parallel regions (unsloth models/tp_native.py) hold their "
+    "copy_to_tp / reduce_from_tp in the region's own forward hooks, which wrap the whole tile loop, so a tiled region "
+    "still runs one all-reduce forward and one backward per call; they are tiled (UNSLOTH_TILED_MLP_TP=0 keeps them "
+    "untiled). Other TP DTensor modules (torch parallelize_module, whose row-parallel all-reduce sits on a submodule "
+    "and would run once per tile) stay untiled (coverage reason \"tensor parallel\") unless UNSLOTH_TILED_MLP_TP=1."
 )
 
 DEFAULT_MODE = "auto"
@@ -324,6 +327,10 @@ def _infer_hidden(module):
 
 
 def _infer_intermediate(module, hidden):
+    # TP MLP regions hold intermediate / tp columns per rank.
+    v = module.__dict__.get("_unsloth_tp_local_width")
+    if isinstance(v, int) and not isinstance(v, bool) and v > 0 and module.__dict__.get("_unsloth_tp_kind") == "mlp":
+        return v
     v = _int_attr(module, ("intermediate_size", "moe_intermediate_size", "ffn_dim", "d_ff"))
     if v is None:
         cfg = getattr(module, "config", None)
@@ -584,6 +591,8 @@ def _tiled_forward(self, *args, **kwargs):
     state = self.__dict__.get("_unsloth_tiling")
     if state is None or kwargs or len(args) != 1 or not torch.is_tensor(args[0]) or args[0].dim() < 2:
         return inner(*args, **kwargs)
+    if _expert_parallel(self):  # tiles would mismatch across ranks' all_to_all
+        return inner(*args)
     x = args[0]
     lead = x.shape[:-1]
     if state.in_widths is not None and x.shape[-1] not in state.in_widths:
@@ -1266,6 +1275,38 @@ def _tensor_parallel(module):
     return False
 
 
+def _foreign_hook(hooks):
+    for hook in hooks.values():
+        fn = getattr(hook, "func", hook)
+        if not str(getattr(fn, "__module__", "") or "").startswith("unsloth"):
+            return True
+    return False
+
+
+def _tp_region(module):
+    """Unsloth TP MLP region (copy/reduce hooks wrap the tile loop); a foreign submodule hook would run per tile."""
+    d = module.__dict__
+    if d.get("_unsloth_tp_kind") != "mlp" or d.get("_unsloth_tp_group") is None:
+        return False
+    names = {getattr(getattr(h, "func", h), "__name__", "") for h in module._forward_pre_hooks.values()}
+    if "_region_pre_hook" not in names:
+        return False
+    for sub in module.modules():
+        if sub is module:
+            continue
+        if _foreign_hook(sub._forward_pre_hooks) or _foreign_hook(sub._forward_hooks):
+            return False
+    return True
+
+
+_EP_ATTR = "_unsloth_ep"  # set by unsloth models/ep_native.py
+
+
+def _expert_parallel(module):
+    """Ranks' row counts differ, so per-tile all_to_all calls would not line up."""
+    return any(getattr(p, _EP_ATTR, None) is not None for p in module.parameters())
+
+
 def _select(model, plan, extra, force):
     out = []
     claimed = []
@@ -1278,6 +1319,10 @@ def _select(model, plan, extra, force):
         forced = bool(force) and _matches(name, cls_name, force)
         spec = lookup(module)
         opted = bool(plan.modules) or (bool(extra) and _matches(name, cls_name, extra))
+        if (spec is not None or opted or forced) and _expert_parallel(module):
+            out.append((name, module, None, "expert parallel (each tile would be its own all_to_all)"))
+            claimed.append(name + "." if name else "")
+            continue
         if spec is None and not (opted or forced):
             if name.lower().endswith(_OLD_SUFFIXES) and _sequence_mixer(module) is None:
                 out.append((name, module, None, f"unknown class, opt in with {_ENV_MODULES}"))
@@ -1291,9 +1336,14 @@ def _select(model, plan, extra, force):
         if spec is not None and spec.refuse:
             out.append((name, module, None, spec.refuse))
             continue
-        if os.environ.get(_ENV_TP, "0") != "1" and _tensor_parallel(module):
-            out.append((name, module, None, f"tensor parallel (set {_ENV_TP}=1 to tile anyway)"))
-            continue
+        tp_env = os.environ.get(_ENV_TP, "").strip()
+        if tp_env != "1" and _tensor_parallel(module):
+            if tp_env == "0" and _tp_region(module):
+                out.append((name, module, None, f"tensor parallel ({_ENV_TP}=0)"))
+                continue
+            if not _tp_region(module):
+                out.append((name, module, None, f"tensor parallel (set {_ENV_TP}=1 to tile anyway)"))
+                continue
         if spec is None:
             mixer = _sequence_mixer(module)
             if mixer is not None:
@@ -1337,6 +1387,9 @@ def install(model, mode = DEFAULT_MODE, modules = None, *, force = None, verbose
     for _, module in model.named_modules():
         # "_unsloth_tiling" too: a wrapper installed after tiling (accelerate) hides the tiled forward from is_tiled.
         if id(module) not in keep and (is_tiled(module) or "_unsloth_tiling" in module.__dict__):
+            if _expert_parallel(module) and not is_tiled(module):
+                # EP wrapped the tiled forward; detaching would drop it from the chain.
+                continue
             _detach(module)
     previous = model.__dict__.get("_unsloth_tiling_report")
     model.__dict__["_unsloth_tiling_plan"] = (plan, force)
