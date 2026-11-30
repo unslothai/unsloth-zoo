@@ -1483,15 +1483,22 @@ def lane_qmms(x, weights, group_size, bits):
 _lane_simd_dense_launch = functools.cache(_lane_simd_launch)
 
 
+def _dense_simd_reader(n, k, dtype):
+    return (dtype == mx.bfloat16 and 0 < k < 1 << 31 and k % 64 == 0 and 0 < n < 1 << 31 and n % 16 == 0
+            and not _lane_tensor_units(n, 4))
+
+
 def _lane_simd_dense(x, weights, *, operands = None, residual = None):
     M, K = x.shape
     Ns = tuple(w.shape[0] for w, _, _ in weights)
-    if (x.dtype != mx.bfloat16 or nax.nax_available()
-            or any(w.dtype != mx.uint32 or s.dtype != mx.bfloat16 or b.dtype != mx.bfloat16 for w, s, b in weights)
+    if (not 1 <= M <= 8 or not all(_dense_simd_reader(n, K, x.dtype) for n in Ns)
+            or any(w.dtype != mx.uint32 or w.shape != (n, K // 8)
+                   or s.dtype != mx.bfloat16 or b.dtype != mx.bfloat16 or s.shape != (n, K // 64) or b.shape != s.shape
+                   for n, (w, s, b) in zip(Ns, weights))
             or (operands is not None and (operands[0].dtype != mx.bfloat16 or operands[1].dtype != mx.float32))
             or (residual is not None and residual.dtype != mx.bfloat16)):
         return None
-    columns = 4 if K != 17408 and max(Ns) > 512 and all(N % 32 == 0 for N in Ns) else 2
+    columns = 4 if residual is None and max(Ns) > 512 and all(N % 32 == 0 for N in Ns) else 2
     launch = _lane_simd_dense_launch(M, Ns, K, 64, 4, x.dtype, x.dtype, K // 64, None, columns = columns,
                                      table = operands is not None, residual = residual is not None)
     return launch(inputs = [*(operands or (x,)), *(a for weight in weights for a in weight),

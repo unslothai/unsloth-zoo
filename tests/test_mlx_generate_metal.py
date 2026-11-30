@@ -1914,15 +1914,15 @@ def test_lane_qmms_keeps_each_weights_bits_on_every_reader():
 
 
 @apple_gpu_only
-@pytest.mark.parametrize("rows", [5, 8])
-def test_dense_simd_normalization_publishes_lane_operands_for_its_output(monkeypatch, rows):
+@pytest.mark.parametrize("rows, width", [(4, 2048), (5, 4160), (8, 5120), (8, 8192)])
+def test_dense_simd_normalization_publishes_lane_operands_for_its_output(monkeypatch, rows, width):
     from unsloth_zoo.mlx import inference, matmul
 
     monkeypatch.setattr(inference.nax, "nax_available", lambda: False)
-    norm = nn.RMSNorm(5120)
-    norm.weight = mx.random.normal((5120,), key = mx.random.key(11)).astype(mx.bfloat16)
-    x, residual = [mx.random.normal((1, rows, 5120), key = mx.random.key(k)).astype(mx.bfloat16) for k in (12, 13)]
-    ps = [nn.QuantizedLinear(5120, n, False, 64, 4).eval() for n in (8192, 48)]
+    norm = nn.RMSNorm(width)
+    norm.weight = mx.random.normal((width,), key = mx.random.key(11)).astype(mx.bfloat16)
+    x, residual = [mx.random.normal((1, rows, width), key = mx.random.key(k)).astype(mx.bfloat16) for k in (12, 13)]
+    ps = [nn.QuantizedLinear(width, n, False, 64, 4).eval() for n in (8192, 48)]
     bindings = inference._resolved_bindings(inference._NAX_QMM_CONTRACT)
     for p in ps:
         p.set_dtype(mx.bfloat16)
@@ -1942,7 +1942,7 @@ def test_dense_simd_normalization_publishes_lane_operands_for_its_output(monkeyp
         p = ps[0]
         p.weight, p.scales, p.biases = p.weight[:2048, :512], p.scales[:2048, :64], p.biases[:2048, :64]
         p.__class__ = inference._lane_module_class(nn.QuantizedLinear)
-        raw = x[..., :4096]
+        raw = mx.random.normal((1, max(rows, 5), min(width, 4096)), key = mx.random.key(14)).astype(x.dtype)
         previous = inference._lane_rows(p, raw, bindings)
         monkeypatch.setattr(inference._VERIFY_STATE, "lane", True, raising = False)
         assert _same_bits([inference._verify_lane(p, raw, bindings)], [previous]) and len(calls) == 2 and not calls[-1]
@@ -1970,11 +1970,12 @@ def _dense_swiglu_case(rows, width, n, group_size, bits):
 
 
 @apple_gpu_only
-def test_dense_simd_swiglu_down_rounds_before_adding_residual(monkeypatch):
+@pytest.mark.parametrize("width, n", [(11072, 544), (17408, 5120)])
+def test_dense_simd_swiglu_down_rounds_before_adding_residual(monkeypatch, width, n):
     from unsloth_zoo.mlx import inference
 
     monkeypatch.setattr(inference.nax, "nax_available", lambda: False)
-    gate, up, skip, arrays, expected = _dense_swiglu_case(7, 17408, 5120, 64, 4)
+    gate, up, skip, arrays, expected = _dense_swiglu_case(7, width, n, 64, 4)
     output = inference._dense_simd_down(gate, up, skip, arrays)
     assert _same_bits([output], [expected])
     with monkeypatch.context() as m:
@@ -2026,6 +2027,7 @@ def test_dense_simd_verify_admission_uses_live_lane_layout(monkeypatch, low_cuto
     layer.__class__ = inf._prenorm_class(Qwen3_5DecoderLayer)
     assert inf._dense_simd_fits(layer, x)
     assert not inf._dense_simd_fits(layer, x[:, :4])
+    assert not inf._dense_simd_fits(layer, mx.zeros((1, 9, x.shape[-1]), x.dtype))
     for module in (layer, mlp, p):
         rejected(lambda m: m.setattr(module, "_training", True))
     for mark in ("serving", "lane"):
