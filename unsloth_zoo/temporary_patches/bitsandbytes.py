@@ -422,3 +422,69 @@ def patch_bitsandbytes_linear4bit_forward():
         pass
 pass
 TEMPORARY_PATCHES.append(patch_bitsandbytes_linear4bit_forward)
+
+
+def _in_checkpoint_saved_tensors_hooks():
+    """True while torch's non-reentrant checkpoint packs saved tensors: its forward hook (_checkpoint_hook) or its
+    backward recompute (_recomputation_hook). Both pack hooks carry `_checkpoint_internal`."""
+    top = getattr(torch._C._autograd, "_top_saved_tensors_default_hooks", None)
+    if top is None:
+        return False
+    try:
+        hooks = top(False)
+    except Exception:
+        return False
+    if not hooks:
+        return False
+    pack = hooks[0]
+    if getattr(pack, "_checkpoint_internal", False):
+        return True
+    return getattr(pack, "__qualname__", "").startswith(("_checkpoint_hook.", "_recomputation_hook."))
+
+
+_MATMUL4BIT_SAVED_B = object()
+
+
+def patch_bitsandbytes_matmul4bit_checkpoint_weight():
+    """bitsandbytes' MatMul4Bit keeps the packed weight it multiplied by as a ctx attribute (ctx.tensors = (None, B)),
+    not with save_for_backward. torch's non-reentrant checkpoint replaces saved tensors with the recompute's but never
+    touches ctx attributes, so backward's dX read the forward-time view of the weight's storage. Anything that moves a
+    frozen 4-bit weight between forward and backward then gave wrong gradients: offload_layers' block swap rebinds a
+    layer into another slot and the old slot holds a different layer by backward (Inkling-2 QLoRA under DDP on T4,
+    where Linear4bit runs through bitsandbytes.matmul_4bit). Inside a checkpoint, B now goes through
+    save_for_backward, so backward multiplies by the weight the recompute read. Outside one nothing changes."""
+    try:
+        from bitsandbytes.autograd import _functions as bnb_functions
+        MatMul4Bit = bnb_functions.MatMul4Bit
+    except Exception as e:
+        return raise_error("bitsandbytes.autograd._functions.MatMul4Bit", e)
+    if getattr(MatMul4Bit, "_unsloth_checkpoint_weight", False):
+        return
+    original_forward = MatMul4Bit.forward
+    original_backward = MatMul4Bit.backward
+
+    def forward(ctx, *args, **kwargs):
+        output = original_forward(ctx, *args, **kwargs)
+        tensors = getattr(ctx, "tensors", None)
+        if (
+            not torch.compiler.is_compiling()
+            and isinstance(tensors, tuple) and len(tensors) == 2
+            and tensors[0] is None and isinstance(tensors[1], torch.Tensor)
+            and _in_checkpoint_saved_tensors_hooks()
+        ):
+            ctx.save_for_backward(tensors[1])
+            ctx.tensors = (None, _MATMUL4BIT_SAVED_B)
+        return output
+
+    def backward(ctx, *grad_outputs):
+        tensors = getattr(ctx, "tensors", None)
+        if isinstance(tensors, tuple) and len(tensors) == 2 and tensors[1] is _MATMUL4BIT_SAVED_B:
+            (B,) = ctx.saved_tensors
+            ctx.tensors = (None, B)
+        return original_backward(ctx, *grad_outputs)
+
+    MatMul4Bit.forward = staticmethod(forward)
+    MatMul4Bit.backward = staticmethod(backward)
+    MatMul4Bit._unsloth_checkpoint_weight = True
+pass
+TEMPORARY_PATCHES.append(patch_bitsandbytes_matmul4bit_checkpoint_weight)
