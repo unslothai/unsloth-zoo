@@ -943,11 +943,7 @@ pass
 
 
 def _unsloth_compiled_forward_target(forward):
-    """The module-level `X_forward` a compiled `X.forward` delegates to, or None.
-
-    The compiler rewrites `X.forward` into one statement, `return X_forward(self, ...)`,
-    in a module named `unsloth_compiled_module_*`. Anything else returns None.
-    """
+    """The module-level `X_forward` a compiled `X.forward` delegates to, or None."""
     try:
         func = inspect.unwrap(forward)
         if not str(getattr(func, "__module__", "")).startswith("unsloth_compiled_module"):
@@ -972,15 +968,7 @@ pass
 
 
 def patch_vllm_transformers_attention_interface():
-    """Let vLLM's Transformers backend see the attention dispatch behind a compiled forward.
-
-    vLLM (Transformers modeling backend with fusers, e.g. OLMoE, OLMo 2/3, Phi) finds
-    each layer's attention by reading the source of `type(module).forward` for one
-    `ALL_ATTENTION_FUNCTIONS` call. Unsloth's compiler moves that body into a
-    module-level `X_forward` and leaves `return X_forward(self, ...)`, so the read
-    found nothing and the load failed with "Layer 0 does not dispatch through the
-    Transformers attention interface". Read the delegated function instead.
-    """
+    """Let vLLM's source-based attention lookup follow a compiled forward to its delegated `X_forward`."""
     try:
         from vllm.model_executor.models.transformers.fusers import attention as _attention
     except Exception:
@@ -1011,7 +999,6 @@ _CLASS_DICT_SKIP = frozenset(("__dict__", "__weakref__", "__doc__"))
 
 
 def _copy_function(func):
-    """A distinct function object with the same code, so a `__code__` swap on it stays local."""
     if not isinstance(func, types.FunctionType):
         return func
     copy = types.FunctionType(func.__code__, func.__globals__, func.__name__, func.__defaults__, func.__closure__)
@@ -1024,13 +1011,7 @@ pass
 
 
 def _isolate_vllm_decorated_class(owner, cls, before, bases, wrapper_cls):
-    """Move vLLM's in-place `support_torch_compile` edits of `cls` onto a private subclass.
-
-    vLLM's Transformers backend decorates the Transformers decoder class itself (new base,
-    `__init__`, `__call__`), so every later `OlmoeModel(config)` in this process asked for a
-    vLLM config and the training model built after the engine failed to load. The engine's
-    own instances move to the subclass, which keeps every edit; the original class is put back.
-    """
+    """Move vLLM's in-place `support_torch_compile` edits of `cls` onto a private subclass, so `cls` stays trainable."""
     mutated = {
         key: value for key, value in cls.__dict__.items()
         if key not in _CLASS_DICT_SKIP and (key not in before or before[key] is not value)
@@ -1041,7 +1022,7 @@ def _isolate_vllm_decorated_class(owner, cls, before, bases, wrapper_cls):
     namespace = dict(mutated)
     namespace["__module__"] = cls.__module__
     namespace["__qualname__"] = cls.__qualname__
-    # vLLM swaps `type(self).forward.__code__` while it compiles and dispatches.
+    # Private copy: vLLM swaps `forward.__code__` while it compiles.
     namespace["forward"] = _copy_function(namespace.get("forward", getattr(cls, "forward", None)))
     extra = tuple(base for base in cls.__bases__ if base not in bases)
     if wrapper_cls is not None and wrapper_cls in cls.__bases__ and wrapper_cls not in extra:
@@ -1065,7 +1046,6 @@ pass
 
 
 def patch_vllm_transformers_backend_class_isolation():
-    """Keep vLLM's Transformers backend from rewriting Transformers' own model classes."""
     try:
         from vllm.model_executor.models.transformers import base as _base
     except Exception:
@@ -1108,7 +1088,7 @@ def patch_vllm_transformers_backend_class_isolation():
         finally:
             records = _VLLM_DECORATED_HF_CLASSES[mark:]
             del _VLLM_DECORATED_HF_CLASSES[mark:]
-            # Last decoration first, so a class decorated twice ends on its first snapshot.
+            # Reverse order: a class decorated twice must end on its first snapshot.
             for cls, before, bases in reversed(records):
                 _isolate_vllm_decorated_class(self, cls, before, bases, wrapper_cls)
 
@@ -2758,8 +2738,7 @@ def _get_vllm_state_dict(llm, return_state_dict = False, config = None, is_visio
             use_fused_qkv = _is_fused_module("qkv_proj")
             if qkv_proj is None:
                 get_state_dict(f"{prefix}.q_proj", 0, state_dict, layer.self_attn.q_proj)
-                # vLLM's Transformers modeling backend (OLMoE, OLMo 2 / 3, ...) can keep
-                # q / k / v as three linears; Gemma-4 KV-shared layers have q_proj only.
+                # Separate q / k / v linears (vLLM Transformers backend); Gemma-4 KV-shared layers have q_proj only.
                 for kv_name in ("k_proj", "v_proj"):
                     kv_proj = getattr(layer.self_attn, kv_name, None)
                     if kv_proj is not None and kk not in gemma4_kv_shared_layers:

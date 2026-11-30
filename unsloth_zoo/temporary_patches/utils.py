@@ -2329,11 +2329,7 @@ _VLLM_ATTN_IMPLEMENTATIONS = ("vllm", "vllm_mla")
 
 
 def _runs_inside_vllm(args):
-    """Whether this call is a layer of a model vLLM's Transformers backend is compiling.
-
-    vLLM sets `config._attn_implementation` to "vllm" on the modules it serves and traces
-    them with `fullgraph`, which refuses a `torch.compiler.disable`d frame.
-    """
+    """vLLM traces the modules it serves with fullgraph, which refuses a torch.compiler.disable'd frame."""
     config = getattr(args[0], "config", None) if args else None
     return getattr(config, "_attn_implementation", None) in _VLLM_ATTN_IMPLEMENTATIONS
 

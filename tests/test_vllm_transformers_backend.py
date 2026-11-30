@@ -14,10 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""CPU checks for fast_inference on vLLM's Transformers modeling backend (OLMoE, OLMo 2 / 3, Phi, ...):
-the attention dispatch is found behind a compiled forward, vLLM's class decoration does not leak
-into Transformers' own classes, and separate q / k / v linears are all handed to training."""
-
 import os
 import sys
 import types
@@ -71,7 +67,6 @@ def test_compiled_forward_target_resolves_delegate(tmp_path):
     vllm_utils = _vllm_utils()
     mod = _compiled_module(tmp_path)
     assert vllm_utils._unsloth_compiled_forward_target(mod.ToyAttention.forward) is mod.ToyAttention_forward
-    # Not a single `return X_forward(self, ...)`: nothing to follow.
     assert vllm_utils._unsloth_compiled_forward_target(mod.PlainAttention.forward) is None
 
 
@@ -86,14 +81,13 @@ def test_vllm_attention_fuser_sees_compiled_forward(tmp_path):
     attention = pytest.importorskip("vllm.model_executor.models.transformers.fusers.attention")
     mod = _compiled_module(tmp_path, name = "unsloth_compiled_module_toy_fuser")
     original = getattr(attention.interface_call, "__unsloth_original__", attention.interface_call)
-    # vLLM alone finds no dispatch in the one-line compiled forward: the reported load failure.
+    # Unpatched vLLM misses the dispatch here: the reported load failure.
     assert original(mod.ToyAttention.forward) is None
     assert vllm_utils.patch_vllm_transformers_attention_interface()
     call = attention.interface_call(mod.ToyAttention.forward)
     assert call is not None
     fuser = attention.AttentionFuser.match(None, mod.ToyAttention())
     assert fuser is not None and fuser.scale(mod.ToyAttention()) == 0.125
-    # Idempotent: a second patch_vllm() keeps one wrapper.
     patched = attention.interface_call
     assert vllm_utils.patch_vllm_transformers_attention_interface()
     assert attention.interface_call is patched
@@ -104,7 +98,7 @@ class _Wrapper:
 
 
 def _fake_support_torch_compile(cls):
-    """What vLLM's support_torch_compile does to the class it is handed (vllm/compilation/decorators.py)."""
+    """Mimics vLLM's support_torch_compile (vllm/compilation/decorators.py)."""
     cls.__bases__ = cls.__bases__ + (_Wrapper,)
     old_init = cls.__init__
 
@@ -145,12 +139,10 @@ def test_isolate_vllm_decorated_class_restores_transformers_class():
         ToyModel()
     private, moved = vllm_utils._isolate_vllm_decorated_class(owner, ToyModel, before, bases, _Wrapper)
     assert moved == 1
-    # Transformers' class is back: builds without a vLLM config, runs its own forward.
     assert ToyModel.__bases__ == bases and _Wrapper not in ToyModel.__mro__
     assert "_ignore_compile" not in ToyModel.__dict__
     fresh = ToyModel(4.0)
     assert torch.equal(fresh(torch.ones(2)), torch.full((2,), 4.0))
-    # The engine's instance keeps every vLLM edit through the private subclass.
     assert type(owner.model) is private and isinstance(owner.model, ToyModel) and isinstance(owner.model, _Wrapper)
     tag, out = owner.model(torch.ones(2))
     assert tag == "vllm" and torch.equal(out, torch.full((2,), 3.0))
@@ -178,7 +170,7 @@ def _linear(weight, output_sizes = None):
 
 
 def _vllm_transformers_backend_llama(hf):
-    """vLLM Transformers backend layout when the QKV fuser does not fire: q / k / v stay three linears."""
+    """vLLM's layout when the QKV fuser does not fire: q / k / v stay separate linears."""
     sd = hf.state_dict()
     root, model, layers = torch.nn.Module(), torch.nn.Module(), torch.nn.ModuleList()
     model.embed_tokens = _linear(sd["model.embed_tokens.weight"])
@@ -249,6 +241,6 @@ def test_disable_unless_decode_inlines_for_vllm_served_modules(attn_implementati
     if inlined:
         assert torch.equal(compiled(torch.ones(3)), torch.full((3,), 3.0))
     else:
-        # Training keeps the disable: fullgraph still refuses it outside vLLM.
+        # Training keeps the disable, so fullgraph refuses it.
         with pytest.raises(Exception):
             compiled(torch.ones(3))
