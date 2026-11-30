@@ -2669,6 +2669,178 @@ if not _OPS.get("jsd_registered", False):
     _OPS["jsd_registered"] = True
 
 
+# Candidate-set GKD (opt-in, changes the objective): both distributions renormalized over the teacher's top-K token
+# ids per row. The teacher head still scores the full vocabulary (its top-K needs it), but the student scores only
+# its K gathered head rows, so the student's [rows, vocab] logits, softmax and dz (and their GEMMs) are never built.
+# K = V is the full generalized JSD (the same sum over a permutation of the vocabulary).
+CALLS.setdefault("jsd_candidates", 0)
+_JSD_CAND_OP = "fused_linear_jsd_candidates_v1"
+# Gathered [rows, K, hidden] student head rows per inner chunk, in the compute dtype.
+_JSD_CAND_GATHER_BYTES = max(int(_env_float("UNSLOTH_FUSED_LINEAR_JSD_GATHER_MB", 256) * 1024**2), 1)
+
+
+_BMM_FP32_OK = {}
+
+
+def _bmm_fp32(a, b):
+    """bmm with an fp32 result: CUDA half inputs accumulate in fp32 and round once (as _mm_fp32), no fp32 copies."""
+    if a.is_cuda and a.dtype in _HALF and not _IS_HIP:
+        key = (a.device, a.dtype)
+        ok = _BMM_FP32_OK.get(key)
+        if ok is None:
+            try:
+                t = torch.ones((1, 8, 8), device = a.device, dtype = a.dtype)
+                ok = torch.bmm(t, t, out_dtype = torch.float32).dtype == torch.float32
+            except torch.OutOfMemoryError:
+                raise
+            except Exception:
+                ok = False
+            _BMM_FP32_OK[key] = ok
+        if ok:
+            return torch.bmm(a, b, out_dtype = torch.float32)
+        if a.dtype == torch.bfloat16:
+            return torch.bmm(a, b).float()
+    return torch.bmm(a.float(), b.float()) if a.dtype != torch.float64 else torch.bmm(a, b)
+
+
+def _jsd_cand_impl(hidden, weight, bias, t_hidden, t_weight, t_bias, mask, divisor, scaling, beta, temperature,
+                   s_scale, s_cap, t_scale, t_cap, compute_dtype, t_dtype, need_h, need_w, need_b, rows, k):
+    device = weight.device
+    N, H = hidden.shape
+    V = weight.shape[0]
+    sd = _stat_dtype(compute_dtype)
+    acc = torch.float64 if device.type in ("cuda", "cpu") else torch.float32
+    keep = mask.to(device = device, dtype = torch.bool).reshape(-1)
+    idx = keep.nonzero().squeeze(-1)
+    n_keep = int(idx.numel())
+    grad = need_h or need_w or need_b
+    grad_h = torch.zeros((N, H), device = device, dtype = hidden.dtype) if need_h else hidden.new_empty(0)
+    acc_w = None
+    if need_w:
+        acc_w = torch.zeros(weight.shape, device = device,
+                            dtype = torch.float32 if weight.dtype in _HALF else weight.dtype)
+    acc_b = torch.zeros(V, device = device, dtype = sd) if need_b else None
+    total = torch.zeros((), device = device, dtype = acc)
+    inv_t = 1.0 / temperature
+    divisor = divisor.to(device = device, dtype = torch.float32)
+    factor = (scaling.to(device = device, dtype = torch.float32) / divisor).to(sd) * (inv_t * s_scale)
+    if n_keep > 0:
+        # Teacher chunk: one [rows, vocab] logits buffer and its top-K.
+        R = min(max(_jsd_rows(rows, n_keep, V, 2 * sd.itemsize), 1), n_keep)
+        G = max(min(_JSD_CAND_GATHER_BYTES // max(k * H * compute_dtype.itemsize, 1), R), 1)
+        w = weight.to(compute_dtype)
+        t_device = t_weight.device
+        wt = t_weight.to(t_dtype)
+        t_idx = idx.to(t_hidden.device)
+        with torch.autocast(device.type, enabled = False):
+            for a in range(0, n_keep, R):
+                b = min(a + R, n_keep)
+                ht = t_hidden[a:b] if n_keep == N else t_hidden.index_select(0, t_idx[a:b])
+                with torch.no_grad():
+                    t = _jsd_logits(ht.to(device = t_device, dtype = t_dtype), wt, t_bias, sd)
+                    if t_scale != 1.0:
+                        t.mul_(t_scale)
+                    if t_cap != 0.0:
+                        t.div_(t_cap).tanh_().mul_(t_cap)
+                    if inv_t != 1.0:
+                        t.mul_(inv_t)
+                    t_top, ids = t.to(device).topk(k, dim = -1, sorted = False)
+                    del t
+                    lt_all = t_top.sub_(torch.logsumexp(t_top, dim = -1, keepdim = True))
+                for c in range(a, b, G):
+                    d = min(c + G, b)
+                    rid = ids[c - a:d - a]
+                    lt = lt_all[c - a:d - a].clone()
+                    h = (hidden[c:d] if n_keep == N else hidden.index_select(0, idx[c:d])).to(compute_dtype)
+                    ws = w.index_select(0, rid.reshape(-1)).view(d - c, k, H)
+                    s = _bmm_fp32(ws, h.unsqueeze(-1)).squeeze(-1).to(sd)
+                    if bias is not None:
+                        s.add_(bias.to(sd)[rid])
+                    if s_scale != 1.0:
+                        s.mul_(s_scale)
+                    u = None
+                    if s_cap != 0.0:
+                        u = s.div_(s_cap).tanh_()
+                        s = u * s_cap
+                    if inv_t != 1.0:
+                        s.mul_(inv_t)
+                    ls = s.sub_(torch.logsumexp(s, dim = -1, keepdim = True))
+                    row, dz = _jsd_chunk(ls, lt, beta, grad)
+                    total += row.sum(dtype = acc)
+                    if not grad:
+                        continue
+                    dz.mul_(factor)
+                    if u is not None:
+                        dz.mul_(u.square_().neg_().add_(1.0))
+                    if need_b:
+                        acc_b.index_add_(0, rid.reshape(-1), dz.reshape(-1))
+                    dzc = dz.to(compute_dtype)
+                    if need_h:
+                        gh = _bmm_fp32(dzc.unsqueeze(1), ws).squeeze(1)
+                        if n_keep == N:
+                            grad_h[c:d].copy_(gh)
+                        else:
+                            grad_h.index_copy_(0, idx[c:d], gh.to(grad_h.dtype))
+                    if need_w:
+                        acc_w.index_add_(0, rid.reshape(-1),
+                                         (dz.to(acc_w.dtype).unsqueeze(-1) * h.to(acc_w.dtype).unsqueeze(1)).reshape(-1, H))
+                    del ws, s, ls, lt, dz, dzc, row
+    loss = (total / divisor.to(acc)).float()
+    grad_w = acc_w.to(weight.dtype) if need_w else hidden.new_empty(0)
+    grad_b = acc_b.to(bias.dtype) if need_b else hidden.new_empty(0)
+    return loss, grad_h, grad_w, grad_b
+
+
+_OPS["jsd_cand_impl"] = _jsd_cand_impl
+if not _OPS.get("jsd_cand_registered", False):
+    from torch.library import custom_op as _custom_op
+
+    @_custom_op(f"unsloth_zoo::{_JSD_CAND_OP}", mutates_args = ())
+    def _jsd_cand_op(
+        hidden: torch.Tensor, weight: torch.Tensor, bias: Optional[torch.Tensor],
+        t_hidden: torch.Tensor, t_weight: torch.Tensor, t_bias: Optional[torch.Tensor],
+        mask: torch.Tensor, divisor: torch.Tensor, scaling: torch.Tensor, beta: float, temperature: float,
+        s_scale: float, s_cap: float, t_scale: float, t_cap: float, compute_dtype: torch.dtype,
+        t_dtype: torch.dtype, need_h: bool, need_w: bool, need_b: bool, rows: int, k: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        _OPS["calls"]["jsd_candidates"] = _OPS["calls"].get("jsd_candidates", 0) + 1
+        return _OPS["jsd_cand_impl"](hidden, weight, bias, t_hidden, t_weight, t_bias, mask, divisor, scaling, beta,
+                                     temperature, s_scale, s_cap, t_scale, t_cap, compute_dtype, t_dtype, need_h,
+                                     need_w, need_b, rows, k)
+
+    @_jsd_cand_op.register_fake
+    def _jsd_cand_fake(hidden, weight, bias, t_hidden, t_weight, t_bias, mask, divisor, scaling, beta, temperature,
+                       s_scale, s_cap, t_scale, t_cap, compute_dtype, t_dtype, need_h, need_w, need_b, rows, k):
+        return (
+            torch.empty((), device = weight.device, dtype = torch.float32),
+            hidden.new_empty(hidden.shape) if need_h else hidden.new_empty(0),
+            weight.new_empty(weight.shape) if need_w else hidden.new_empty(0),
+            bias.new_empty(bias.shape) if need_b else hidden.new_empty(0),
+        )
+
+    def _jsd_cand_setup(ctx, inputs, output):
+        loss, grad_h, grad_w, grad_b = output
+        ctx.mark_non_differentiable(grad_h, grad_w, grad_b)
+        ctx.set_materialize_grads(False)
+        ctx.need = inputs[17:20]
+        ctx.save_for_backward(grad_h, grad_w, grad_b, inputs[8])
+        ctx.owned = _owned_ptrs((grad_h, grad_w, grad_b))
+
+    def _jsd_cand_backward(ctx, grad_loss, *_):
+        if grad_loss is None:
+            return (None,) * 22
+        grad_h, grad_w, grad_b, scaling = ctx.saved_tensors
+        acc = torch.float64 if grad_loss.device.type in ("cuda", "cpu") else torch.float32
+        s = grad_loss.to(acc) / scaling.to(acc)
+        need_h, need_w, need_b = ctx.need
+        scale = _stored_grad_scaler(s, (grad_h, grad_w, grad_b), ctx)
+        return ((scale(grad_h) if need_h else None, scale(grad_w) if need_w else None,
+                 scale(grad_b) if need_b else None) + (None,) * 19)
+
+    _jsd_cand_op.register_autograd(_jsd_cand_backward, setup_context = _jsd_cand_setup)
+    _OPS["jsd_cand_registered"] = True
+
+
 def _compute_dtype(hidden, weight):
     device_type = weight.device.type
     if torch.is_autocast_enabled(device_type):
@@ -2806,6 +2978,7 @@ def fused_linear_jsd(
     num_items_in_batch = None,
     scaling = None,
     rows_per_chunk = None,
+    candidate_k = None,
 ):
     """TRL ``GKDTrainer.generalized_jsd_loss`` over ``transform(hidden @ weight.T + bias) / temperature`` of a student
     and a frozen teacher, one row chunk of both logits at a time; float32 scalar.
@@ -2817,7 +2990,11 @@ def fused_linear_jsd(
     divides 3D logits by batch * sequence (as here), 1.x by batch: pass ``num_items_in_batch`` to pin one. The
     transform is ``* logit_scale`` then softcapping, as each model's forward. The student gradient (hidden, and head / bias when they require grad) is
     taken in forward; teacher inputs are never differentiated and may have their own hidden size and device.
-    ``scaling`` (fp16 GradScaler) multiplies stored gradients; backward divides it out."""
+    ``scaling`` (fp16 GradScaler) multiplies stored gradients; backward divides it out.
+
+    ``candidate_k`` (opt-in; it changes the objective): the JSD of both distributions renormalized over each row's
+    teacher top-``candidate_k`` token ids. The student then scores only those K head rows, not the vocabulary;
+    ``candidate_k`` equal to the vocabulary size is the full JSD. None (the default) is the full-vocabulary loss."""
     beta = float(beta)
     temperature = float(temperature)
     if not 0.0 <= beta <= 1.0:
@@ -2856,11 +3033,17 @@ def fused_linear_jsd(
     else:
         scaling = torch.as_tensor(scaling).to(**f32).reshape(())
         scaling = torch.where(scaling == 0, torch.ones_like(scaling), scaling)
-    loss = getattr(torch.ops.unsloth_zoo, _JSD_OP)(
+    args = (
         hidden2, student_weight, student_bias, t_hidden2, teacher_weight, teacher_bias, keep, divisor, scaling,
         beta, temperature, float(student_logit_scale or 1.0), float(student_logit_softcapping or 0.0),
         float(teacher_logit_scale or 1.0), float(teacher_logit_softcapping or 0.0),
         _compute_dtype(student_hidden, student_weight), _compute_dtype(teacher_hidden, teacher_weight),
         need_h, need_w, need_b, int(rows_per_chunk or 0),
-    )[0]
-    return loss
+    )
+    if candidate_k is None:
+        return getattr(torch.ops.unsloth_zoo, _JSD_OP)(*args)[0]
+    if isinstance(candidate_k, bool) or int(candidate_k) != candidate_k \
+            or not 1 <= int(candidate_k) <= student_weight.shape[0]:
+        raise ValueError(f"Unsloth: GKD candidate_k must be an integer in [1, {student_weight.shape[0]}], "
+                         f"got {candidate_k!r}.")
+    return getattr(torch.ops.unsloth_zoo, _JSD_CAND_OP)(*args, int(candidate_k))[0]
