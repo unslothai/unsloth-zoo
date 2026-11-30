@@ -1223,3 +1223,102 @@ def test_share_drafter_vocabulary_runs_under_disk_offload(bits):
     x = mx.random.normal((1, 6, 512), key=mx.random.key(101)).astype(mx.bfloat16)
     expected = head(x) if bits == 3 else matmul.lane_packed_qmms(x[0], [head.repacked], 64, bits=bits, record=False)[0][None]
     assert mx.array_equal(companion._logits(x).view(mx.uint16), expected.view(mx.uint16)).item()
+
+
+@nax_only
+def test_repack_session_reuses_shape_checks_and_keeps_per_weight_tile_checks(monkeypatch, tmp_path):
+    from mlx.utils import tree_flatten
+    monkeypatch.setattr(repack, "_CACHE_PATH", tmp_path)
+    monkeypatch.setattr(repack, "_READY", {})
+    monkeypatch.setenv("UNSLOTH_MLX_FAST_VERIFY", "1")
+    monkeypatch.setattr(repack, "worth_repacking", lambda *_: True)
+    monkeypatch.setattr(nax, "int8_prefill_min_rows", lambda n, k: 17)
+    counts, baseline_ns = Counter(), []
+    for obj, attr in ((repack, "_calibrate_tile"), (repack, "_tile_mask_accurate"),
+                      (repack, "verify_matches"), (inference, "_nax_int8_quantized_sample")):
+        orig = getattr(obj, attr)
+        monkeypatch.setattr(obj, attr, lambda *a, _o=orig, _k=attr, **k: (counts.__setitem__(_k, counts[_k] + 1), _o(*a, **k))[1])
+    orig_agree, orig_within, orig_base = inference._nax_int8_qmm_agree_expr, repack._verify_error_within, repack._stock_baselines
+    monkeypatch.setattr(inference, "_nax_int8_qmm_agree_expr",
+                        lambda *a, **k: (counts.__setitem__("agree", counts["agree"] + 1),
+                                         mx.array(False) if counts["agree"] in (1, 4) else orig_agree(*a, **k))[1])
+    monkeypatch.setattr(repack, "_verify_error_within",
+                        lambda *a, **k: False if counts["_tile_mask_accurate"] == 3 else orig_within(*a, **k))
+    monkeypatch.setattr(repack, "_stock_baselines", lambda src, *a, **k: (baseline_ns.append(src[1].shape[0]), orig_base(src, *a, **k))[1])
+
+    root = nn.Module()
+    for i, bias in enumerate((False, False, False, False, True)):
+        p = nn.QuantizedLinear(1024, 2048, bias=bias, bits=4)
+        p.set_dtype(mx.bfloat16)
+        root[f"p{i}"] = p
+    root.p2.scales = mx.full(root.p2.scales.shape, nax._INT8_BF16_OPERAND_LIMIT * 2, mx.bfloat16)
+    root.eval().freeze()
+    projs = tuple(root[f"p{i}"] for i in range(5))
+    x = mx.random.normal((1, 4, 1024), key=mx.random.key(41)).astype(mx.bfloat16)
+    expected = [p(x) for p in projs]
+    mx.eval(*expected)
+    assert repack.install_verify()
+    owners = Counter(id(v) for _, v in tree_flatten(root.parameters()))
+    with repack._optional_repack():
+        for p in reversed(projs):
+            repack._repack_one(p, owners, head=False)
+    assert [type(p) is repack.RepackedLinear for p in projs] == [False, True, True, True, True]
+    assert counts["_calibrate_tile"] == 2 and counts["_tile_mask_accurate"] == 3 and counts["verify_matches"] == 2
+    assert counts["_nax_int8_quantized_sample"] == 1 and counts["agree"] == 4 and 128 in baseline_ns
+    int8_states = [None if vars(p).get("_unsloth_repacked_int8_ready") is None else vars(p)["_unsloth_repacked_int8_ready"][1] for p in projs[1:]]
+    assert int8_states == [None, False, True, None]
+    assert all(repack._same_bits(p(x), want) for p, want in zip(projs, expected, strict=True))
+    assert repack._REPACK_SESSION.get() is None
+
+
+@nax_only
+def test_repack_session_keeps_per_weight_record_accuracy_and_half_codebooks(monkeypatch, tmp_path):
+    from mlx.utils import tree_flatten
+    monkeypatch.setattr(repack, "_CACHE_PATH", tmp_path)
+    monkeypatch.setattr(repack, "_READY", {})
+    monkeypatch.setenv("UNSLOTH_MLX_FAST_VERIFY", "1")
+    monkeypatch.setattr(repack, "worth_repacking", lambda *_: True)
+    counts, checked_widths, wide_ns = Counter(), [], []
+    for attr in ("_calibrate", "_validate_profile"):
+        orig = getattr(repack, attr)
+        monkeypatch.setattr(repack, attr, lambda *a, _o=orig, _k=attr, **k: (counts.__setitem__(_k, counts[_k] + 1), _o(*a, **k))[1])
+    orig_check, orig_base = repack._check_profiles, repack._stock_baselines
+    def wrapped_check(*a, **k):
+        if len(a) == 9:
+            checked_widths.append(tuple(a[7]))
+            if len(checked_widths) in (2, 3):
+                return (False, False) if len(checked_widths) == 2 else (True, False)
+        return orig_check(*a, **k)
+    monkeypatch.setattr(repack, "_check_profiles", wrapped_check)
+
+    def qbf16(n):
+        p = nn.QuantizedLinear(512, n, bias=False, bits=3)
+        p.set_dtype(mx.bfloat16)
+        return p
+
+    root, projs = nn.Module(), []
+    for i, exact_half in enumerate((True, True, True, False)):
+        p = qbf16(96)
+        p.scales, p.biases = mx.full((96, 8), 0.125 if exact_half else 2**-12, mx.bfloat16), mx.full((96, 8), -0.5, mx.bfloat16)
+        root[f"r{i}"] = p.eval().freeze()
+        projs.append(p)
+    assert repack.install_verify()
+    owners = Counter(id(v) for _, v in tree_flatten(root.eval().freeze().parameters()))
+    with repack._optional_repack():
+        for p in reversed(projs):
+            repack._repack_one(p, owners, head=False)
+    assert all(type(p) is repack.RepackedRecordLinear for p in projs) and counts["_calibrate"] == 2 and counts["_validate_profile"] == 3
+    assert all(1 not in w for w in checked_widths) and [vars(p)["_repack_profile"].wide[2] for p in projs] == ["spread", "half", "half", "spread"]
+
+    # N=8192 3-bit uses the codes reader while N=128 does not; weight 2 must keep the full-N baseline.
+    monkeypatch.setattr(repack, "_check_profiles", orig_check)
+    monkeypatch.setattr(repack, "_stock_baselines", lambda src, *a, **k: (wide_ns.append(src[1].shape[0]), orig_base(src, *a, **k))[1])
+    wide_root, wide_projs = nn.Module(), [qbf16(8192).eval().freeze() for _ in range(2)]
+    for i, p in enumerate(wide_projs):
+        wide_root[f"w{i}"] = p
+    wide_owners = Counter(id(v) for _, v in tree_flatten(wide_root.eval().freeze().parameters()))
+    with repack._optional_repack():
+        for p in reversed(wide_projs):
+            repack._repack_one(p, wide_owners, head=False)
+    assert all(type(p) is repack.RepackedRecordLinear for p in wide_projs) and wide_ns == [8192, 8192]
+    assert repack._REPACK_SESSION.get() is None
