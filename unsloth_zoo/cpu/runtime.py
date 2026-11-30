@@ -798,9 +798,7 @@ def _trim_if_idle():
 
 
 def _schedule_heap_trim():
-    # Runs as a weakref callback, i.e. inside the dealloc of the watched object, before its attributes (the
-    # optimizer state) are freed, and possibly from a gc pass in a thread that holds _HEAP_REUSE_LOCK. So it takes
-    # no lock and trims from a short timer thread, once the dealloc has finished.
+    # Weakref callback, run mid-dealloc, maybe from gc under _HEAP_REUSE_LOCK: take no lock, trim later on a timer.
     global _TRIM_PENDING
     if _TRIM_PENDING:
         return
@@ -809,7 +807,7 @@ def _schedule_heap_trim():
         timer = threading.Timer(_TRIM_DELAY_S, _trim_if_idle)
         timer.daemon = True
         timer.start()
-    except Exception:  # interpreter shutting down, no threads left
+    except Exception:
         _TRIM_PENDING = False
 
 
@@ -818,9 +816,6 @@ def _trim_enabled():
 
 
 def _gc_trim(phase, info):
-    # After a full collection (what `del model; gc.collect()` runs) outside any scope: the heap a finished scope
-    # grew keeps serving later large allocations from its free chunks (before glibc would mmap), and those pages
-    # stay resident once freed. At most once a second; the trim itself runs on the timer thread.
     global _GC_TRIM_LAST
     if phase != "stop" or info.get("generation") != 2 or _HEAP_REUSE_DEPTH > 0:
         return
@@ -841,19 +836,14 @@ def _install_gc_trim():
 
 
 def trim_heap_when_freed(obj):
-    """After a heap reuse scope: when obj (a trainer, its optimizer) is freed, return the freed heap to the OS.
-
-    Memory allocated inside the scope that outlives it (the optimizer state a trainer keeps after train()) sits in
-    the heap; freed later, glibc only trims the heap top, so it would stay resident until the next scope.
-    The first scope end also adds a gc callback that trims after full collections outside any scope.
-    UNSLOTH_CPU_HEAP_TRIM=0 turns both off. A no-op where heap reuse is not eligible."""
+    """Return memory freed after a reuse scope to the OS once obj is freed; free() alone only trims the heap top."""
     if obj is None or not _trim_enabled():
         return
     if _heap_reuse_eligible()[0] is None or getattr(obj, "_unsloth_heap_trim", False):
         return
     try:
         weakref.finalize(obj, _schedule_heap_trim).atexit = False
-    except TypeError:  # no weak references to obj
+    except TypeError:
         return
     try:
         obj._unsloth_heap_trim = True

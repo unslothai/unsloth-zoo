@@ -185,9 +185,7 @@ def test_scope_end_returns_freed_heap_to_the_os():
     assert after - base < 100, (base, peak, inside, after)
 
 
-# A trainer's optimizer state in miniature: train() allocates 1 GiB in 8 MB buffers inside the patched scope (with a
-# live 1 MB block above each, as a step leaves; 1 MB so it comes from the heap top, not a free small chunk) and keeps it on self.optimizer, as transformers' Trainer does.
-# The trainer is freed after train() returned. Prints [base, after train, after del, train-time RSS] in MB.
+# Each 8 MB buffer is followed by a live 1 MB pin: sized so it is carved from the heap top, not a free small chunk.
 _FREED_AFTER_PROBE = """
 import ctypes, gc, json, time
 from unsloth_zoo.cpu.trainer import _patch_cpu_heap_reuse
@@ -229,8 +227,7 @@ print(json.dumps([base, after_train, rss()]))
 """
 
 
-# After a scope ended: a later model load reuses the free chunks the scope grew (glibc serves large requests from
-# them before it would mmap), touches them again and frees them. Prints [base, after load, after del + gc] in MB.
+# Loads after a scope reuse the free chunks it grew (glibc serves them before mmap); the gc callback returns them.
 _LATER_ALLOC_PROBE = """
 import ctypes, gc, json, time
 from unsloth_zoo.cpu import runtime
@@ -295,8 +292,6 @@ def _run_freed_after(extra):
 
 @_glibc_linux
 def test_state_kept_after_train_is_returned_when_the_trainer_is_freed():
-    # Allocated inside train() (heap, no mmap), freed after it returned: glibc only trims the heap top, and live
-    # blocks sit above every buffer, so without a trim the 1 GiB stays resident for the rest of the process.
     base, after_train, after_del = _run_freed_after({})
     assert after_train - base > 1100, (base, after_train)
     assert after_del - base < 300, (base, after_train, after_del)
@@ -309,7 +304,6 @@ def test_trim_after_free_opt_out():
 
 
 def test_trim_waits_for_open_scopes_and_skips_permanent_reuse(monkeypatch):
-    # The deferred trim never runs under an open scope (its steps reuse that memory) or after fit_cpu_allocator().
     from unsloth_zoo.cpu import runtime
     calls = []
 
@@ -324,7 +318,7 @@ def test_trim_waits_for_open_scopes_and_skips_permanent_reuse(monkeypatch):
     monkeypatch.setattr(runtime, "_ALLOCATOR_FITTED", None)
     monkeypatch.setattr(runtime, "_HEAP_REUSE_DEPTH", 0)
     monkeypatch.setattr(runtime, "_heap_reuse_eligible", lambda: (FakeLibc(), "glibc heap reuse"))
-    monkeypatch.setattr(runtime, "_GC_TRIM_INSTALLED", True)  # no real gc hook in the test process
+    monkeypatch.setattr(runtime, "_GC_TRIM_INSTALLED", True)
     with runtime.cpu_heap_reuse():
         calls.clear()
         runtime._trim_if_idle()
@@ -380,7 +374,7 @@ def test_scopes_nest_and_settings_change_only_at_the_outermost(monkeypatch):
     monkeypatch.setattr(runtime, "_ALLOCATOR_FITTED", None)
     monkeypatch.setattr(runtime, "_HEAP_REUSE_DEPTH", 0)
     monkeypatch.setattr(runtime, "_heap_reuse_eligible", lambda: (FakeLibc(), "glibc heap reuse"))
-    monkeypatch.setattr(runtime, "_GC_TRIM_INSTALLED", True)  # no real gc hook in the test process
+    monkeypatch.setattr(runtime, "_GC_TRIM_INSTALLED", True)
     with runtime.cpu_heap_reuse() as outer:
         with runtime.cpu_heap_reuse() as inner:
             assert runtime._HEAP_REUSE_DEPTH == 2
