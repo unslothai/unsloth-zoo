@@ -14,9 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""bitsandbytes.matmul_4bit under non-reentrant checkpoint takes dX from the recomputed weight, not the forward-time
-view that block swap / FSDP2 later refills with another layer (the test moves the weight the same way)."""
-
 import pytest
 import torch
 
@@ -64,7 +61,6 @@ def test_moved_weight_after_checkpointed_forward(dtype):
 
     x = x0.clone().requires_grad_(True)
     y = checkpoint(layer, x, use_reentrant = False)
-    # Block swap between forward and backward: new slot, old slot refilled with another layer.
     old = holder["w"]
     holder["w"] = old.clone()
     old.fill_(0x77)

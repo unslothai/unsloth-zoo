@@ -425,7 +425,6 @@ TEMPORARY_PATCHES.append(patch_bitsandbytes_linear4bit_forward)
 
 
 def _in_checkpoint_saved_tensors_hooks():
-    """True while torch's non-reentrant checkpoint (forward or recompute) packs saved tensors."""
     top = getattr(torch._C._autograd, "_top_saved_tensors_default_hooks", None)
     if top is None:
         return False
@@ -445,8 +444,7 @@ _MATMUL4BIT_SAVED_B = object()
 
 
 def patch_bitsandbytes_matmul4bit_checkpoint_weight():
-    """MatMul4Bit keeps its packed weight as a ctx attribute, which non-reentrant checkpoint never recomputes, so dX used
-    a stale view once block swap / FSDP moved the weight. Inside a checkpoint, save it with save_for_backward instead."""
+    """Inside checkpoint, save the weight with save_for_backward: ctx attrs are never recomputed, so block swap/FSDP leaves dX stale."""
     try:
         from bitsandbytes.autograd import _functions as bnb_functions
         MatMul4Bit = bnb_functions.MatMul4Bit
