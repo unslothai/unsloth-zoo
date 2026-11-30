@@ -1665,6 +1665,18 @@ def _lane_sums_launch(M, K, group_size, dtype, split = False):
                              output_dtypes = [mx.float32, *(dtype,) * (2 * split)])
 
 
+def _lane_tensor_inputs(x, group_size, bits, reader, prepared):
+    split = reader == "bias"
+    if prepared and group_size == 64:
+        if bits == 4 and not split:
+            return x, prepared[:1]
+        if len(prepared) == 4:
+            return (prepared[3] if bits == 8 else x), prepared[:3 if split else 1]
+    M, K = x.shape
+    sums = _lane_sums_launch(M, K, group_size, x.dtype, split)(inputs = [x])
+    return _lane_tensor_x(x, bits), sums
+
+
 def lane_qmm_available():
     """Whether this is an Apple GPU (not a paravirtual one), whose simdgroup matrices the kernel's layout assumes."""
     return mx.metal.is_available() and nax._gpu_generation() is not None
@@ -1679,7 +1691,7 @@ def lane_qmm_supported(N, K, group_size, bits, mode):
 def _lane_qmm_probe_key():
     generators = (
         lane_qmm, _lane_launch.__wrapped__, _lane_parts, _lane_tensor_launch.__wrapped__, _lane_simd_launch,
-        _lane_sums_launch.__wrapped__, _lane_tensor_x,
+        _lane_sums_launch.__wrapped__, _lane_tensor_inputs, _lane_tensor_x,
         _lane_staged_codes, _lane_code_reader, _lane_code_launch.__wrapped__, _lane_code_recheck.__wrapped__,
         _lane_tensor_short_rows, probe_lane_qmm,
         _lane_operand, _lane_column_tiles, _lane_paired, _lane_tensor_units, _lane_tensor_reader, _lane_tensor_simdgroups,
@@ -1710,22 +1722,21 @@ def lane_qmm_geometry(M, N, K, group_size, *, bits, dtype):
     return tile, reader, M if _lane_tensor_short_rows(M, reader) else None
 
 
-def lane_qmm(x, w, scales, biases, group_size, bits, *, output_dtype = None, groups = None, reader = None):
+def lane_qmm(x, w, scales, biases, group_size, bits, *, output_dtype = None, groups = None, reader = None, prepared = None):
     """x @ W^T for 1 to LANE_QMM_MAX_ROWS rows. Fast Verify can change readers with width."""
     (M, K), N = x.shape, w.shape[0]
-    inputs = [x, w, scales, biases]
+    operand, sums = x, ()
     codes = _lane_code_reader(M, N, K, group_size, bits, x.dtype)
     if codes == "codes_guarded" and (output_dtype not in (None, mx.bfloat16) or groups not in (None, K // group_size)):
         codes = None
     if codes:
         reader = codes
-        inputs += _lane_sums_launch(M, K, group_size, x.dtype, False)(inputs = [x])
+        operand, sums = _lane_tensor_inputs(x, group_size, bits, reader, prepared)
     elif _lane_tensor_units(N, bits):
         reader = reader or _lane_tensor_reader(N, K, group_size, bits, x.dtype)
-        inputs += _lane_sums_launch(M, K, group_size, x.dtype, reader == "bias")(inputs = [x])
-        inputs[0] = _lane_tensor_x(x, bits)
+        operand, sums = _lane_tensor_inputs(x, group_size, bits, reader, prepared)
     return _lane_launch(M, N, K, group_size, bits, x.dtype, output_dtype = output_dtype, groups = groups,
-                        reader = reader)(inputs = inputs)[0]
+                        reader = reader)(inputs = [operand, w, scales, biases, *sums])[0]
 
 
 @functools.cache
@@ -1742,7 +1753,7 @@ def lane_qmms_reader(N, K, group_size, bits, dtype, *, rows = 0):
     return "simd", _lane_column_tiles(N, group_size, bits)
 
 
-def lane_qmms(x, weights, group_size, bits):
+def lane_qmms(x, weights, group_size, bits, *, prepared = None):
     """`lane_qmm` of x by each `(w, scales, biases)` of `weights` in one launch, each output's bits those of its own
     call; None unless every weight takes one `lane_qmms_reader`."""
     (M, K), Ns = x.shape, tuple(w.shape[0] for w, _, _ in weights)
@@ -1752,8 +1763,7 @@ def lane_qmms(x, weights, group_size, bits):
     reader = readers.pop()
     if isinstance(reader, tuple):
         return _lane_shared_launch(M, Ns, K, group_size, bits, x.dtype)(inputs = [x, *(a for weight in weights for a in weight)])
-    sums = _lane_sums_launch(M, K, group_size, x.dtype, reader == "bias")(inputs = [x])
-    operand = x if reader in ("codes", "codes_guarded") else _lane_tensor_x(x, bits)
+    operand, sums = _lane_tensor_inputs(x, group_size, bits, reader, prepared)
     launch = (_lane_code_launch(M, Ns, K, bits, x.dtype, x.dtype, K // group_size, guarded = reader == "codes_guarded",
                                 group_size = group_size)
               if reader in ("codes", "codes_guarded") else

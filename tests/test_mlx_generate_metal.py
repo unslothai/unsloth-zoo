@@ -2037,6 +2037,48 @@ def test_lane_qmms_keeps_each_weights_bits_on_every_reader():
     assert readers == ({"staged", "slices", "bias"} if tensor else {("simd", 2), ("simd", 4)})
 
 
+@nax_only
+@pytest.mark.parametrize("split", [False, True])
+def test_lane_norm_operands_match_stock_and_feed_verify_readers(monkeypatch, split):
+    from unsloth_zoo.mlx import inference, matmul
+    norm = nn.RMSNorm(2048, eps = 1e-6)
+    norm.weight = mx.random.uniform(0.5, 1.5, (2048,), key = mx.random.key(13)).astype(mx.bfloat16)
+    for rows in (5, 6, 7, 8):
+        x = mx.random.normal((1, rows, 2048), key = mx.random.key(rows)).astype(mx.bfloat16) * norm.weight
+        expected = norm(x)
+        flat = expected.reshape(rows, 2048)
+        sums = matmul._lane_sums_launch(rows, 2048, 64, x.dtype, split)(inputs = [flat])
+        with inference._lane_normalized(norm, x, **({"split": True} if split else {})) as y:
+            operands = inference._lane_norm_operands(y)
+            assert len(operands) == (4 if split else 1)
+            assert _same_bits([y, *operands], [expected, *sums, *([matmul._lane_tensor_x(flat, 8)] if split else [])])
+            assert inference._lane_norm_operands(y + 0) is None
+        assert inference._lane_norm_operands(y) is None
+    ps = tuple(nn.QuantizedLinear(2048, n, bias = False, group_size = 64, bits = b).eval() for n, b in ((64, 4), (96, 8)))
+    for projection in ps:
+        projection.set_dtype(mx.bfloat16)
+        projection._unsloth_lane_qmm = True
+    bindings = inference._resolved_bindings(inference._NAX_QMM_CONTRACT)
+    monkeypatch.setattr(inference._VERIFY_STATE, "lane", True, raising = False)
+    rx = mx.random.normal((1, 7, 2048), key = mx.random.key(21)).astype(mx.bfloat16)
+    ref = [inference._verify_lane(projection, norm(rx), bindings) for projection in ps]
+    with inference._lane_normalized(norm, rx, split = split) as y, monkeypatch.context() as m:
+        if not split:
+            assert _same_bits([inference._verify_lane(ps[1], y, bindings)], ref[-1:])
+            ps, ref = ps[:-1], ref[:-1]
+        m.setattr(matmul, "_lane_sums_launch", lambda *a: pytest.fail("recomputed activation sums"))
+        m.setattr(matmul, "_lane_tensor_x", lambda *a: pytest.fail("recomputed the activation transpose"))
+        assert _same_bits([inference._verify_lane(projection, y, bindings) for projection in ps], ref)
+        mixed = tuple(projection for projection in ps for _ in range(2))
+        got = inference._verify_lanes(mixed, y, bindings)
+        assert _same_bits([got[i] for i in range(len(mixed))], [value for value in ref for _ in range(2)])
+    norm.set_dtype(mx.float32)
+    for activation in (x, x + mx.ones(x.shape, mx.float32)):
+        with inference._lane_normalized(norm, activation, split = split) as y:
+            assert y.dtype == mx.float32 and _same_bits([y], [norm(activation)])
+            assert inference._lane_norm_operands(y) is None
+
+
 @real_mlx_only
 @metal_only
 def test_dense_prefill_linear_matches_native_and_restores(monkeypatch):

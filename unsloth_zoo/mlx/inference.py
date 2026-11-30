@@ -3096,6 +3096,102 @@ def _epsilon(eps):
     return mx.array(eps, mx.float32)
 
 
+_LANE_NORM = """
+    const uint row = threadgroup_position_in_grid.x, lid = thread_position_in_threadgroup.x;
+    constexpr uint K = 2048, G = K / 64;
+    threadgroup float local_sums[32], local_inv[1];
+    // Pad the affine groups to spread the half-sum readers across banks.
+    threadgroup T values[G * 66];
+    float v[4], acc = 0;
+    for (uint j = 0; j < 4; ++j) {
+        v[j] = float(x[row * K + lid * 4 + j]);
+        acc += v[j] * v[j];
+    }
+    const float inv = inv_rms(acc, K, eps, thread_index_in_simdgroup, simdgroup_index_in_threadgroup,
+                              16, local_sums, local_inv);
+    for (uint j = 0; j < 4; ++j) {
+        const uint col = lid * 4 + j;
+        const T value = w[col] * T(v[j] * inv);
+        out[row * K + col] = value;
+        values[(lid / 16) * 66 + (lid % 16) * 4 + j] = value;
+"""
+_LANE_NORM_TRANSPOSE = "        xt[col * ROWS + row] = value;\n"
+_LANE_NORM_SUMS = """
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lid >= 64) return;
+    const uint group = lid / 2;
+    float half_sum = 0;
+    {
+        #pragma clang fp reassociate(off)
+        for (uint j = 0; j < 32; ++j)
+            half_sum += float(values[group * 66 + (lid % 2) * 32 + j]);
+    }
+    const float total = half_sum + simd_shuffle_xor(half_sum, 1);
+    if (lid % 2) return;
+    const uint offset = row * G + group;
+    sums[offset] = total;
+"""
+_LANE_NORM_SPLIT = """
+    sums_hi[offset] = T(total);
+    sums_lo[offset] = T(total - float(T(total)));
+"""
+
+
+@functools.cache
+def _lane_norm_kernel(split):
+    return mx.fast.metal_kernel(
+        name = "unsloth_lane_norm" + "_split" * split, header = _NORM,
+        input_names = ["x", "w", "eps"],
+        output_names = ["out", "sums", *(("sums_hi", "sums_lo", "xt") if split else ())],
+        source = _LANE_NORM + _LANE_NORM_TRANSPOSE * split + _LANE_NORM_SUMS + _LANE_NORM_SPLIT * split,
+    )
+
+
+@functools.cache
+def _lane_norm_launch(rows, split):
+    dtype = mx.bfloat16
+    shape = (rows, 32)
+    return functools.partial(
+        _lane_norm_kernel(split), template = [("T", dtype), ("ROWS", rows)],
+        grid = (512 * rows, 1, 1), threadgroup = (512, 1, 1),
+        output_shapes = [(1, rows, 2048), shape, *([shape, shape, (2048, rows)] if split else ())],
+        output_dtypes = [dtype, mx.float32, *([dtype] * 3 if split else ())],
+    )
+
+
+def _lane_norm_fits(layer, x):
+    if (x.ndim != 3 or x.shape[0] != 1 or x.shape[-1] != 2048 or x.dtype != mx.bfloat16
+            or not max(4, _LANE_LOW_ROWS) < x.shape[1] <= 8 or not getattr(_VERIFY_STATE, "serving", False)
+            or not getattr(_VERIFY_STATE, "lane", False) or getattr(_VERIFY_STATE, "lane_low", False)
+            or getattr(_LANE_STATE, "native", False) or not nax.nax_available()):
+        return False
+    switch = getattr(getattr(layer, "mlp", None), "switch_mlp", None)
+    gate = getattr(switch, "gate_proj", None)
+    return (getattr(switch, "_unsloth_moe_gate_up", None) is not None and getattr(gate, "bits", None) == 4
+            and gate.group_size == 64 and gate.mode == "affine")
+
+
+@contextmanager
+def _lane_normalized(norm, x, *, split = False):
+    weight = norm.get("weight") if type(norm) is nn.RMSNorm else None
+    if type(weight) is not mx.array or not weight.dtype == x.dtype == mx.bfloat16 or weight.shape != (2048,):
+        yield norm(x)
+        return
+    out, *prepared = _lane_norm_launch(x.shape[1], split)(inputs = [x, weight, _epsilon(norm.eps)])
+    outer = getattr(_VERIFY_STATE, "lane_norm", None)
+    _VERIFY_STATE.lane_norm = out, prepared
+    try:
+        yield out
+    finally:
+        _VERIFY_STATE.lane_norm = outer
+
+
+def _lane_norm_operands(x):
+    entry = getattr(_VERIFY_STATE, "lane_norm", None)
+    return entry[1] if entry is not None and entry[0] is x else None
+
+
 @functools.lru_cache(maxsize = 64)
 def _add_rms_plan(shape, dtype):
     axis = shape[-1]
@@ -5944,7 +6040,7 @@ def _lane_ready_key(module, x):
     return (x.shape, reader) if reader == "codes_guarded" else x.shape
 
 
-def _nax_small_m_qmm(module, x, bindings, route = None, rows = None):
+def _nax_small_m_qmm(module, x, bindings, route = None, rows = None, *, prepared = None):
     """The small-row kernel's result for this call, or None when it takes the native call."""
     route = route or module._unsloth_nax_qmm_route
     # A verified shape for this weight layout skips the checks (they cost more host time than a few rows save).
@@ -5955,8 +6051,10 @@ def _nax_small_m_qmm(module, x, bindings, route = None, rows = None):
         if (type(w) is type(scales) is type(biases) is mx.array and ready[1] == (
                 x.dtype, w.dtype, w.shape, scales.dtype, scales.shape, biases.dtype, biases.shape,
                 module.group_size, module.bits, module.mode)):
-            return route.call("", x.reshape(ready[0], -1), w, scales, biases,
-                              module.group_size, module.bits).reshape(*x.shape[:-1], -1)
+            flat = x.reshape(ready[0], -1)
+            product = (route.call("", flat, w, scales, biases, module.group_size, module.bits) if prepared is None else
+                       matmul.lane_qmm(flat, w, scales, biases, module.group_size, module.bits, prepared = prepared))
+            return product.reshape(*x.shape[:-1], -1)
     low, high = rows or module._unsloth_nax_qmm_rows
     if not isinstance(x, mx.array) or x.ndim < 2 or not x.shape[-1] or not low <= x.size // x.shape[-1] <= high:
         return None
@@ -8667,6 +8765,11 @@ def _exact_verify_class(base, name, *cache_key):
     eligible = getattr(sys.modules.get("mlx_vlm.models.quantized_verifier"), "_can_optimized_affine_linear", None)
     if bindings is None or eligible is None:
         return None
+    norm_bindings = _resolved_bindings({
+        "mlx.nn.layers.normalization": {"RMSNorm.__call__": "db2a29e3c13e7ef9"},
+        "mlx.core": {"fast": None},
+        "mlx.core.fast": {"rms_norm": None},
+    }) if name == "qwen3_5" else None
     native_entry = getattr(base, entry)
     tape_bindings = _resolved_bindings(_VERIFY_TAPE_CONTRACT if entry == "verify" else _CACHE_TAPE_CONTRACT)
     # A family's forward may inherit the pinned Qwen3.5 body.
@@ -8826,7 +8929,16 @@ def _exact_verify_class(base, name, *cache_key):
         return _verify_projection_rows(lambda: _verify_sliced(project, linears, x, eligible), linears, x)
 
     def submitted_layer(self, layer, hidden, mask, cache, *args):
-        hidden = base._layer(self, layer, _tree_head_rows(hidden, cache), mask, cache, *args)
+        hidden = _tree_head_rows(hidden, cache)
+        if norm_bindings and _lane_norm_fits(layer, hidden) and _bindings_intact(norm_bindings):
+            with _lane_normalized(layer.input_layernorm, hidden) as normed:
+                residual = (self._gated_delta(layer.linear_attn, normed, mask, cache) if layer.is_linear else
+                            self._attention(layer.self_attn, normed, mask, cache, *args))
+            hidden = hidden + residual
+            with _lane_normalized(layer.post_attention_layernorm, hidden, split = True) as normed:
+                hidden = hidden + self._feed_forward(layer.mlp, normed)
+        else:
+            hidden = base._layer(self, layer, hidden, mask, cache, *args)
         if getattr(_VERIFY_STATE, "serving", False):
             try:
                 mx.async_eval(hidden)
@@ -9654,7 +9766,7 @@ def _stock_call(p, rows):
     return native.__call__ if native is not None and _lane_low(p, rows) else type(p).__call__
 
 
-def _lane_rows(module, x, bindings):
+def _lane_rows(module, x, bindings, *, prepared = None):
     """`module`'s projection of x on the lane kernel where `row_invariant_lane_projections` covers it, or None."""
     if (not module.__dict__.get("_unsloth_lane_qmm") or getattr(_LANE_STATE, "native", False)
             or (isinstance(x, mx.array) and x.ndim and x.shape[-1] and _lane_low(module, x.size // x.shape[-1]))):
@@ -9665,12 +9777,15 @@ def _lane_rows(module, x, bindings):
         flat = x.reshape(-1, x.shape[-1])
         parts = [_lane_rows(module, flat[i:i + most], bindings) for i in range(0, flat.shape[0], most)]
         return None if any(part is None for part in parts) else mx.concatenate(parts).reshape(*x.shape[:-1], -1)
-    y = _nax_small_m_qmm(module, x, bindings, _LANE_QMM_ROUTE, (1, most))
+    y = (_nax_small_m_qmm(module, x, bindings, _LANE_QMM_ROUTE, (1, most)) if prepared is None else
+         _nax_small_m_qmm(module, x, bindings, _LANE_QMM_ROUTE, (1, most), prepared = prepared))
     return y if y is None or "bias" not in module else y + module["bias"]
 
 
 def _verify_lane(p, x, bindings):
-    return _lane_rows(p, x, bindings) if getattr(_VERIFY_STATE, "lane", False) and x.ndim == 3 else None
+    if getattr(_VERIFY_STATE, "lane", False) and x.ndim == 3:
+        return _lane_rows(p, x, bindings, prepared = _lane_norm_operands(x))
+    return None
 
 
 def _verify_lanes(ps, x, bindings):
@@ -9697,9 +9812,11 @@ def _lane_projections(ps, x, bindings):
             if reader is not None:
                 groups.setdefault((p.group_size, p.bits, reader), []).append((i, (w, scales, biases)))
     served = {}
+    prepared = _lane_norm_operands(x)
+    options = {} if prepared is None else {"prepared": prepared}
     for (group_size, bits, _), group in groups.items():
         if len(group) > 1:
-            ys = matmul.lane_qmms(x.reshape(M, K), [weight for _, weight in group], group_size, bits)
+            ys = matmul.lane_qmms(x.reshape(M, K), [weight for _, weight in group], group_size, bits, **options)
             served.update({i: y.reshape(*x.shape[:-1], -1) for (i, _), y in zip(group, ys)})
     return served
 
