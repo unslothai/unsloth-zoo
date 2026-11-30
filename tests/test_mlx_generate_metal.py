@@ -1740,6 +1740,42 @@ def test_lane_qmm_rows_do_not_depend_on_the_call_and_stay_within_fp32_reordering
     assert matmul._lane_launch(1, 160, K, group_size, bits, dtype).keywords["threadgroup"][0] == 32 * (4 if folded else 8)
 
 
+@pytest.mark.parametrize("bits", [2, 3, 5, 6])
+@nax_only
+def test_staged_affine_lane_keeps_each_rows_bits(monkeypatch, bits):
+    from unsloth_zoo.mlx import matmul
+
+    N, K, dtype = 8192, (2048 if bits == 3 else 4096) + 64, mx.bfloat16
+    w = _quantized(N, K, 64, dtype, bits, seed = bits)
+    x = mx.random.normal((32, K), key = mx.random.key(bits + 1)).astype(dtype)
+    lane = lambda a, weight = w: matmul.lane_qmm(a, *weight, 64, bits, output_dtype = mx.float32)
+    order = [(7 * i + 5) % 32 for i in range(32)]
+    full = lane(x)
+    for m in range(1, 33):
+        assert matmul.lane_qmm_geometry(m, N, K, 64, bits = bits, dtype = dtype)[1] == "codes"
+        part = lane(mx.contiguous(x[order[:m]]))
+        assert mx.array_equal(part.view(mx.uint32), full[order[:m]].view(mx.uint32)).item(), m
+    other = tuple(mx.contiguous(mx.concatenate((a, a[:32]))[::-1]) for a in w)
+    z = x[9:21]
+    a, b = matmul.lane_qmms(z, (w, other), 64, bits)
+    assert _same_bits((a, b), (full[9:21].astype(dtype), lane(z, other).astype(dtype)))
+    with mx.stream(mx.cpu):
+        w32 = mx.dequantize(w[0], w[1].astype(mx.float32), w[2].astype(mx.float32), group_size = 64, bits = bits)
+        z32 = z.astype(mx.float32)
+        exact = z32 @ w32.T
+        bound = mx.finfo(dtype).eps * mx.abs(exact) + K * 2.0 ** -23 * (mx.abs(z32) @ mx.abs(w32).T)
+        mx.eval(exact, bound)
+    assert mx.all(mx.abs(a.astype(mx.float32) - exact) <= bound).item()
+
+    simd = matmul._lane_simd_launch(12, (N,), K, 64, bits, dtype, mx.float32, K // 64, None)
+    expected = simd(inputs = [z, *w])[0].view(mx.uint32)
+    with monkeypatch.context() as env:
+        env.setenv("UNSLOTH_MLX_NAX", "0")
+        assert mx.array_equal(lane(z).view(mx.uint32), expected).item()
+    monkeypatch.setattr(matmul, "_lane_codes_probe_passed", lambda: False)
+    assert mx.array_equal(lane(z).view(mx.uint32), expected).item()
+
+
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
 @pytest.mark.parametrize("bits", [4, 8])
 @nax_only
@@ -3018,7 +3054,7 @@ def test_nax_sorted_gather_routes_sorted_expert_calls_in_its_row_range(monkeypat
     monkeypatch.setattr(nax, "sorted_gather_qmm", lambda *a: calls.append(
         (a[0].shape[0], a[1].shape[1], len(a) > 6 and a[6] is not None)) or kernel(*a))
     monkeypatch.setattr(nax, "kernel_probe_passed", lambda *args: True)
-    monkeypatch.setattr(nax, "_SORTED_GATHER_ROWS_BY_GPU", {nax._gpu_generation(): {8: (16, 100)}})
+    monkeypatch.setattr(nax, "_SORTED_GATHER_ROWS", {8: (16, 100)})
     monkeypatch.setattr(nax, "_INT8_PREFILL_EXPERT_ROWS", {8: (20, 30)})
     monkeypatch.setattr(inference, "_NAX_SORTED_GATHER_VERIFIED", {})
     monkeypatch.setattr(inference, "_NAX_INT8_QMM_VERIFIED", {})
@@ -3074,22 +3110,22 @@ def test_nax_sorted_gather_first_use_check_rejects_a_wrong_kernel(monkeypatch):
 
 
 @metal_only
-def test_nax_sorted_gather_stays_off_unmeasured_gpu_generations(monkeypatch):
+def test_nax_sorted_gather_stays_off_unmeasured_widths(monkeypatch):
     from unsloth_zoo.mlx import inference, nax
 
     model = _QuantizedMoE()
     monkeypatch.setattr(nax, "nax_available", lambda: True)
     monkeypatch.setattr(nax, "kernel_probe_passed", lambda *args: True)
-    monkeypatch.setattr(nax, "_gpu_generation", lambda: 17)
-    assert nax.sorted_gather_row_range(256, 8) == (1024, 32768) and nax.sorted_gather_row_range(2, 4) == (16, 256)
+    for generation in (17, 18):   # the row table belongs to the tensor units, not to a GPU generation
+        monkeypatch.setattr(nax, "_gpu_generation", lambda: generation)
+        assert nax.sorted_gather_row_range(256, 8) == (1024, 32768) and nax.sorted_gather_row_range(2, 4) == (16, 256)
     assert nax.sorted_gather_row_range(256, 5) == (1024, -256)
     assert nax.sorted_gather_row_range(512, 8) == (2048, 32768)
     assert nax.sorted_gather_qmm_supported(1024, 2048, 64, 8, "affine")
     for shape in ((1024, 2080, 32, 8, "affine"), (1056, 2048, 64, 8, "affine"), (1024, 2048, 64, 6, "affine"),
                   (1024, 2048, 32, 4, "mxfp4")):
         assert not nax.sorted_gather_qmm_supported(*shape)
-    monkeypatch.setattr(nax, "_gpu_generation", lambda: 18)
-    assert nax.sorted_gather_row_range(256, 8) == (1024, -256)
+    monkeypatch.setattr(nax, "_SORTED_GATHER_ROWS", {4: (4, 128)})
     with inference.nax_quantized_linear(model):
         assert type(model.moe.down_proj).__name__ == "QuantizedSwitchLinear"
 
@@ -3275,3 +3311,40 @@ def test_qmv_rows_gives_each_row_its_one_row_stock_bits(bits, group_size, dtype)
     for args in ((516, 768, 64, 6, "affine"), (520, 640, 64, 6, "affine"), (520, 768, 64, 4, "affine"),
                  (520, 768, 16, 6, "affine"), (520, 1024, 64, 3, "affine"), (520, 768, 64, 8, "mxfp8")):
         assert not matmul.qmv_rows_supported(*args)
+
+
+@metal_only
+def test_lane_qmm_probe_key_tracks_generated_source(monkeypatch):
+    from unsloth_zoo.mlx import matmul
+    monkeypatch.setattr(matmul._lane_tensor_launch, "__wrapped__", matmul._lane_parts)
+    assert matmul._lane_qmm_probe_key() != matmul.LANE_QMM_PROBE_KEY
+
+
+@apple_gpu_only
+def test_lane_qmm_probe_covers_and_specializes_short_tensor_rows():
+    from unittest.mock import patch
+    from unsloth_zoo.mlx import matmul
+    with patch.object(matmul, "lane_qmm", wraps = matmul.lane_qmm) as stock:
+        matmul.probe_lane_qmm()
+    assert {5, 6, 7, 8}.issubset(call.args[0].shape[0] for call in stock.call_args_list)
+    with patch.object(mx.fast, "metal_kernel", side_effect = lambda **kernel: lambda **_: kernel["source"]):
+        for reader, bits in (("scales", 4), ("bias", 8)):
+            for rows in (3, 4, 5, 7, 8, 9):
+                source = matmul._lane_tensor_launch.__wrapped__(
+                    rows, (64,), 1024, 64, bits, mx.bfloat16, mx.bfloat16, 16, reader)()
+                assert (f"constexpr int M = {rows};" in source) == (5 <= rows <= 8)
+
+
+@nax_only
+def test_short_tensor_rows_verify_per_row_on_first_use(monkeypatch):
+    from unsloth_zoo.mlx import inference
+    p = nn.QuantizedLinear(512, 64, group_size = 64, bits = 4, bias = False).eval()
+    p.set_dtype(mx.bfloat16)
+    bindings = inference._resolved_bindings(inference._NAX_QMM_CONTRACT)
+    monkeypatch.setattr(inference, "_NAX_QMM_VERIFIED", {})
+    monkeypatch.setattr(inference, "_nax_qmm_matches_native", lambda x, *args: x.shape[0] != 6)
+    for rows in (5, 6, 7, 8):
+        x = mx.random.normal((1, rows, 512), key = mx.random.key(rows)).astype(mx.bfloat16)
+        got = inference._nax_small_m_qmm(p, x, bindings, inference._LANE_QMM_ROUTE, (1, 32))
+        assert (got is not None) == (rows != 6)
+    assert len(inference._NAX_QMM_VERIFIED) == 4

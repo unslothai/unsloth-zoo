@@ -1703,6 +1703,14 @@ def test_the_fused_decode_step_declines_a_qwen3_5_layer_missing_a_pinned_method(
     assert inference._decode_step_contract(Layer) is None
 
 
+def test_plain_decode_fusions_follow_the_tensor_units_not_a_chip(monkeypatch):
+    inference = pytest.importorskip("unsloth_zoo.mlx.inference")
+    for generation, nax_gpu, expected in ((13, False, True), (15, False, True), (17, True, False), (None, False, False)):
+        monkeypatch.setattr(inference.nax, "_gpu_generation", lambda: generation)
+        monkeypatch.setattr(inference.nax, "_nax_gpu", lambda: nax_gpu)
+        assert inference._simd_matrix_gpu() is expected
+
+
 def test_a_qwen4_moe_block_without_norm_topk_prob_reaches_the_plan(monkeypatch):
     from mlx_simulation import mlx_is_simulated
 

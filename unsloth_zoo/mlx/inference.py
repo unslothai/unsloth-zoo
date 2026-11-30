@@ -204,13 +204,18 @@ def _staged_forward_rows(inputs):
     return rows
 
 
+def _simd_matrix_gpu():
+    """An Apple GPU without tensor units, which the plain-decode fusions are tuned for."""
+    return nax._gpu_generation() is not None and not nax._nax_gpu()
+
+
 @functools.cache
 def _staged_submit_window():
     if mx.__version__ != "0.32.5":
         return 0
     if not mx.metal.is_available():
         return 0
-    if mx.device_info().get("architecture") != "applegpu_g15s":
+    if not _simd_matrix_gpu():
         return 0
     return _STAGED_SUBMIT_ROOTS
 
@@ -2012,7 +2017,7 @@ def _qwen4_stream_down_source(reuse = 1):
 @functools.cache
 def _qwen4_stream_kernels():
     if (mx.__version__ != "0.32.5" or not mx.metal.is_available()
-            or mx.device_info().get("architecture") != "applegpu_g15s"):
+            or not _simd_matrix_gpu()):
         return None
     try:
         header = _qwen4_stream_header()
@@ -4758,7 +4763,7 @@ METAL_FUNC void plain_qmv(const device T* x, const device uint* w, const device 
 @functools.cache
 def _plain_moe_kernels(rows = False):
     if (mx.__version__ != "0.32.5" or not mx.metal.is_available()
-            or mx.device_info().get("architecture") != "applegpu_g15s"):
+            or not _simd_matrix_gpu()):
         return None
     try:
         seen = set()
@@ -5958,7 +5963,8 @@ def _nax_small_m_qmm(module, x, bindings, route = None, rows = None):
         return None
     # Every kernel variant a call can select is checked on its own first use; a ragged row count
     # selects the bounds-checked one.
-    geometry = route.call("_geometry", M, N, K, group_size)
+    geometry = (matmul.lane_qmm_geometry(M, N, K, group_size, bits = bits, dtype = x.dtype)
+                if route is _LANE_QMM_ROUTE else route.call("_geometry", M, N, K, group_size))
     key = (route.tag, N, K, bits, group_size, x.dtype, geometry, M % geometry[0] == 0)
     verified = _NAX_QMM_VERIFIED.get(key)
     if verified is False:
