@@ -449,9 +449,16 @@ def _patch_cpu_heap_reuse(trainer_cls):
 
     @functools.wraps(original)
     def train(self, *args, **kwargs):
-        from .runtime import cpu_heap_reuse
-        with cpu_heap_reuse():
-            return original(self, *args, **kwargs)
+        from .runtime import cpu_heap_reuse, trim_heap_when_freed
+        with cpu_heap_reuse() as (engaged, _):
+            try:
+                return original(self, *args, **kwargs)
+            finally:
+                # The trainer keeps the optimizer state it allocated in the heap; trim once it is freed.
+                if engaged:
+                    optimizer = getattr(self, "optimizer", None)
+                    for obj in (self, optimizer, getattr(optimizer, "optimizer", None)):
+                        trim_heap_when_freed(obj)
 
     train._unsloth_cpu = True
     trainer_cls.train = train
