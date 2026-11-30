@@ -24,6 +24,7 @@ from .runtime import (
     cpu_bnb_4bit_supported,
     cpu_compute_cores,
     cpu_heap_reuse,
+    trim_heap_when_freed,
     fit_cpu_allocator,
     fit_cpu_threads,
 )

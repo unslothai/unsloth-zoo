@@ -185,6 +185,153 @@ def test_scope_end_returns_freed_heap_to_the_os():
     assert after - base < 100, (base, peak, inside, after)
 
 
+# Each 8 MB buffer is followed by a live 1 MB pin: sized so it is carved from the heap top, not a free small chunk.
+_FREED_AFTER_PROBE = """
+import ctypes, gc, json, time
+from unsloth_zoo.cpu.trainer import _patch_cpu_heap_reuse
+libc = ctypes.CDLL("libc.so.6")
+libc.malloc.restype, libc.malloc.argtypes = ctypes.c_void_p, [ctypes.c_size_t]
+libc.free.argtypes = [ctypes.c_void_p]
+libc.memset.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_size_t]
+def rss():
+    with open("/proc/self/status") as f:
+        return next(int(l.split()[1]) // 1024 for l in f if l.startswith("VmRSS"))
+class State:
+    def __init__(self):
+        self.blocks, self.pins = [], []
+        for _ in range(128):
+            b = libc.malloc(8 * 2**20)
+            libc.memset(b, 1, 8 * 2**20)
+            self.blocks.append(b)
+            p = libc.malloc(2**20)
+            libc.memset(p, 1, 2**20)
+            self.pins.append(p)
+    def __del__(self):
+        for b in self.blocks:
+            libc.free(b)
+class Optimizer:
+    pass
+class Trainer:
+    def train(self):
+        self.optimizer = Optimizer()
+        self.optimizer.state = State()
+_patch_cpu_heap_reuse(Trainer)
+base = rss()
+trainer = Trainer()
+trainer.train()
+after_train = rss()
+del trainer
+gc.collect()
+time.sleep(1.0)
+print(json.dumps([base, after_train, rss()]))
+"""
+
+
+# Loads after a scope reuse the free chunks it grew (glibc serves them before mmap); the gc callback returns them.
+_LATER_ALLOC_PROBE = """
+import ctypes, gc, json, time
+from unsloth_zoo.cpu import runtime
+libc = ctypes.CDLL("libc.so.6")
+libc.malloc.restype, libc.malloc.argtypes = ctypes.c_void_p, [ctypes.c_size_t]
+libc.free.argtypes = [ctypes.c_void_p]
+libc.memset.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_size_t]
+def rss():
+    with open("/proc/self/status") as f:
+        return next(int(l.split()[1]) // 1024 for l in f if l.startswith("VmRSS"))
+def touch(n):
+    out = []
+    for _ in range(n):
+        b = libc.malloc(8 * 2**20)
+        libc.memset(b, 1, 8 * 2**20)
+        out.append(b)
+    return out
+pins = []
+with runtime.cpu_heap_reuse():
+    blocks = touch(128)
+    for b in blocks:
+        p = libc.malloc(2**20)
+        libc.memset(p, 1, 2**20)
+        pins.append(p)
+    for b in blocks:
+        libc.free(b)
+time.sleep(1.2)
+base = rss()
+blocks = touch(120)
+loaded = rss()
+for b in blocks:
+    libc.free(b)
+gc.collect()
+time.sleep(1.0)
+print(json.dumps([base, loaded, rss()]))
+"""
+
+
+def _run_probe(code, extra):
+    env = {k: v for k, v in os.environ.items() if k not in _MALLOC_ENV and k != "UNSLOTH_CPU_HEAP_TRIM"}
+    env.update(extra)
+    env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(_ROOT), env.get("PYTHONPATH")]))
+    out = subprocess.run([sys.executable, "-c", code], env = env, capture_output = True, text = True, timeout = 600)
+    assert out.returncode == 0, out.stderr[-3000:]
+    return json.loads(out.stdout.strip().splitlines()[-1])
+
+
+@_glibc_linux
+@pytest.mark.parametrize("extra", [{}, {"UNSLOTH_CPU_HEAP_TRIM": "0"}])
+def test_later_allocations_in_the_grown_heap_are_returned_after_gc(extra):
+    base, loaded, after = _run_probe(_LATER_ALLOC_PROBE, extra)
+    assert loaded - base > 800, (base, loaded)
+    if extra:
+        assert after - base > 800, (base, loaded, after)
+    else:
+        assert after - base < 150, (base, loaded, after)
+
+
+def _run_freed_after(extra):
+    return _run_probe(_FREED_AFTER_PROBE, extra)
+
+
+@_glibc_linux
+def test_state_kept_after_train_is_returned_when_the_trainer_is_freed():
+    base, after_train, after_del = _run_freed_after({})
+    assert after_train - base > 1100, (base, after_train)
+    assert after_del - base < 300, (base, after_train, after_del)
+
+
+@_glibc_linux
+def test_trim_after_free_opt_out():
+    base, after_train, after_del = _run_freed_after({"UNSLOTH_CPU_HEAP_TRIM": "0"})
+    assert after_del - base > 1000, (base, after_train, after_del)
+
+
+def test_trim_waits_for_open_scopes_and_skips_permanent_reuse(monkeypatch):
+    from unsloth_zoo.cpu import runtime
+    calls = []
+
+    class FakeLibc:
+        def mallopt(self, param, value):
+            return 1
+
+        def malloc_trim(self, pad):
+            calls.append(pad)
+            return 1
+
+    monkeypatch.setattr(runtime, "_ALLOCATOR_FITTED", None)
+    monkeypatch.setattr(runtime, "_HEAP_REUSE_DEPTH", 0)
+    monkeypatch.setattr(runtime, "_heap_reuse_eligible", lambda: (FakeLibc(), "glibc heap reuse"))
+    monkeypatch.setattr(runtime, "_GC_TRIM_INSTALLED", True)
+    with runtime.cpu_heap_reuse():
+        calls.clear()
+        runtime._trim_if_idle()
+        assert calls == []
+    calls.clear()
+    runtime._trim_if_idle()
+    assert calls == [0]
+    monkeypatch.setattr(runtime, "_ALLOCATOR_FITTED", (True, "glibc heap reuse"))
+    calls.clear()
+    runtime._trim_if_idle()
+    assert calls == []
+
+
 def test_eligibility_is_published_only_when_complete(monkeypatch):
     # Two threads entering their first scope at once: the second waits for the first's probe instead of reading
     # a provisional "not eligible" and running its training outside the reference count.
@@ -227,6 +374,7 @@ def test_scopes_nest_and_settings_change_only_at_the_outermost(monkeypatch):
     monkeypatch.setattr(runtime, "_ALLOCATOR_FITTED", None)
     monkeypatch.setattr(runtime, "_HEAP_REUSE_DEPTH", 0)
     monkeypatch.setattr(runtime, "_heap_reuse_eligible", lambda: (FakeLibc(), "glibc heap reuse"))
+    monkeypatch.setattr(runtime, "_GC_TRIM_INSTALLED", True)
     with runtime.cpu_heap_reuse() as outer:
         with runtime.cpu_heap_reuse() as inner:
             assert runtime._HEAP_REUSE_DEPTH == 2

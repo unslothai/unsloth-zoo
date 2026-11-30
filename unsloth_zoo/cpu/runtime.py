@@ -27,6 +27,7 @@ __all__ = [
     "fit_cpu_threads",
     "fit_cpu_allocator",
     "cpu_heap_reuse",
+    "trim_heap_when_freed",
     "available_ram",
 ]
 
@@ -36,7 +37,9 @@ import os
 import platform
 import sys
 import threading
+import time
 import warnings
+import weakref
 
 
 _WINDOWS_BUILD_MACHINE = {"win-amd64": "amd64", "win-arm64": "arm64", "win32": "x86"}
@@ -771,6 +774,81 @@ def cpu_heap_reuse():
             if _HEAP_REUSE_DEPTH == 0 and not (_ALLOCATOR_FITTED is not None and _ALLOCATOR_FITTED[0]):
                 _restore_glibc_defaults(libc)
                 libc.malloc_trim(0)
+                _install_gc_trim()
+
+
+_TRIM_DELAY_S = 0.2
+_TRIM_PENDING = False
+_GC_TRIM_INTERVAL_S = 1.0
+_GC_TRIM_INSTALLED = False
+_GC_TRIM_LAST = 0.0
+
+
+def _trim_if_idle():
+    """malloc_trim(0), unless a heap reuse scope is open (its steps reuse that memory) or reuse is permanent."""
+    global _TRIM_PENDING
+    _TRIM_PENDING = False
+    libc, _ = _heap_reuse_eligible()
+    if libc is None:
+        return
+    with _HEAP_REUSE_LOCK:
+        if _HEAP_REUSE_DEPTH > 0 or (_ALLOCATOR_FITTED is not None and _ALLOCATOR_FITTED[0]):
+            return
+        libc.malloc_trim(0)
+
+
+def _schedule_heap_trim():
+    # Weakref callback, run mid-dealloc, maybe from gc under _HEAP_REUSE_LOCK: take no lock, trim later on a timer.
+    global _TRIM_PENDING
+    if _TRIM_PENDING:
+        return
+    _TRIM_PENDING = True
+    try:
+        timer = threading.Timer(_TRIM_DELAY_S, _trim_if_idle)
+        timer.daemon = True
+        timer.start()
+    except Exception:
+        _TRIM_PENDING = False
+
+
+def _trim_enabled():
+    return os.environ.get("UNSLOTH_CPU_HEAP_TRIM", "1").strip() != "0"
+
+
+def _gc_trim(phase, info):
+    global _GC_TRIM_LAST
+    if phase != "stop" or info.get("generation") != 2 or _HEAP_REUSE_DEPTH > 0:
+        return
+    now = time.monotonic()
+    if now - _GC_TRIM_LAST < _GC_TRIM_INTERVAL_S:
+        return
+    _GC_TRIM_LAST = now
+    _schedule_heap_trim()
+
+
+def _install_gc_trim():
+    global _GC_TRIM_INSTALLED
+    if _GC_TRIM_INSTALLED or not _trim_enabled():
+        return
+    _GC_TRIM_INSTALLED = True
+    import gc
+    gc.callbacks.append(_gc_trim)
+
+
+def trim_heap_when_freed(obj):
+    """Return memory freed after a reuse scope to the OS once obj is freed; free() alone only trims the heap top."""
+    if obj is None or not _trim_enabled():
+        return
+    if _heap_reuse_eligible()[0] is None or getattr(obj, "_unsloth_heap_trim", False):
+        return
+    try:
+        weakref.finalize(obj, _schedule_heap_trim).atexit = False
+    except TypeError:
+        return
+    try:
+        obj._unsloth_heap_trim = True
+    except Exception:
+        pass
 
 
 def _pin_omp_env(threads):
