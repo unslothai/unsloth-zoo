@@ -14,10 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""CPU: fused_linear_jsd(candidate_k = K), the opt-in candidate-set GKD loss. K = V equals the full-vocabulary JSD
-(fp64 oracle and the default op); K < V matches an fp64 oracle renormalized over the teacher's top-K ids, in value
-and in every student gradient (hidden, head, bias), with scale, softcapping, temperature and masked rows."""
-
 import math
 
 import pytest
@@ -29,7 +25,7 @@ BETAS = [0.0, 0.3, 0.5, 1.0]
 
 
 def _oracle(hs, ws, bs, ht, wt, bt, keep, beta, temperature, scale, cap, k, divisor):
-    """Naive fp64 generalized JSD (TRL GKD) over the teacher's top-k ids; k = V is the full JSD."""
+    """Naive fp64 generalized JSD (TRL GKD) over the teacher's top-k ids."""
     def project(h, w, b):
         x = h.double() @ w.double().t()
         if b is not None:
@@ -177,7 +173,6 @@ def test_compiles_without_graph_break():
 @pytest.mark.parametrize("beta", [0.0, 0.1, 0.5, 0.9, 1.0])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_identical_student_and_teacher_give_exactly_zero(beta, dtype):
-    """Student == teacher (a fresh LoRA against its adapter-off base): exactly 0, as the full-vocabulary op."""
     g = torch.Generator().manual_seed(7)
     h = torch.randn(3, 127, generator = g).to(dtype)
     w = (torch.randn(128, 127, generator = g) * 0.5).to(dtype)

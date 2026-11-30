@@ -2669,13 +2669,8 @@ if not _OPS.get("jsd_registered", False):
     _OPS["jsd_registered"] = True
 
 
-# Candidate-set GKD (opt-in, changes the objective): both distributions renormalized over the teacher's top-K token
-# ids per row. The teacher head still scores the full vocabulary (its top-K needs it), but the student scores only
-# its K gathered head rows, so the student's [rows, vocab] logits, softmax and dz (and their GEMMs) are never built.
-# K = V is the full generalized JSD (the same sum over a permutation of the vocabulary).
 CALLS.setdefault("jsd_candidates", 0)
 _JSD_CAND_OP = "fused_linear_jsd_candidates_v1"
-# Gathered [rows, K, hidden] student head rows per inner chunk, in the compute dtype.
 _JSD_CAND_GATHER_BYTES = max(int(_env_float("UNSLOTH_FUSED_LINEAR_JSD_GATHER_MB", 256) * 1024**2), 1)
 
 
@@ -2683,7 +2678,7 @@ _BMM_FP32_OK = {}
 
 
 def _bmm_fp32(a, b):
-    """bmm with an fp32 result: CUDA half inputs accumulate in fp32 and round once (as _mm_fp32), no fp32 copies."""
+    """fp32-output bmm; CUDA half inputs use out_dtype=fp32 when supported, avoiding fp32 input copies."""
     if a.is_cuda and a.dtype in _HALF and not _IS_HIP:
         key = (a.device, a.dtype)
         ok = _BMM_FP32_OK.get(key)
@@ -2704,8 +2699,6 @@ def _bmm_fp32(a, b):
 
 
 def _cand_logprobs(w, h, rid, bias, scale, cap, inv_t, sd):
-    """log_softmax over the K gathered head rows rid [rows, K] of transform(h @ w[rid].T + bias) * inv_t, in sd;
-    also tanh of the capped logit (None without softcapping) and the gathered rows [rows, K, hidden]."""
     rows, k = rid.shape
     ws = w.index_select(0, rid.reshape(-1)).view(rows, k, w.shape[1])
     x = _bmm_fp32(ws, h.unsqueeze(-1)).squeeze(-1).to(sd)
@@ -2744,7 +2737,6 @@ def _jsd_cand_impl(hidden, weight, bias, t_hidden, t_weight, t_bias, mask, divis
     divisor = divisor.to(device = device, dtype = torch.float32)
     factor = (scaling.to(device = device, dtype = torch.float32) / divisor).to(sd) * (inv_t * s_scale)
     if n_keep > 0:
-        # Teacher chunk: one [rows, vocab] logits buffer and its top-K.
         R = min(max(_jsd_rows(rows, n_keep, V, 2 * sd.itemsize), 1), n_keep)
         G = max(min(_JSD_CAND_GATHER_BYTES // max(k * max(H, t_weight.shape[1]) * compute_dtype.itemsize, 1), R), 1)
         w = weight.to(compute_dtype)
@@ -2757,7 +2749,6 @@ def _jsd_cand_impl(hidden, weight, bias, t_hidden, t_weight, t_bias, mask, divis
                 ht = (t_hidden[a:b] if n_keep == N else t_hidden.index_select(0, t_idx[a:b])).to(
                     device = t_device, dtype = t_dtype)
                 with torch.no_grad():
-                    # The full teacher logits only pick the candidates; their log-probs are rescored below.
                     t = _jsd_logits(ht, wt, t_bias, sd)
                     if t_scale != 1.0:
                         t.mul_(t_scale)
@@ -2769,8 +2760,7 @@ def _jsd_cand_impl(hidden, weight, bias, t_hidden, t_weight, t_bias, mask, divis
                     d = min(c + G, b)
                     rid = ids[c - a:d - a]
                     with torch.no_grad():
-                        # Same gathered product as the student: identical heads give bitwise equal log-probs, so
-                        # loss and gradient are exactly 0 there (as the full path guarantees).
+                        # Same gathered product as the student, so identical heads give exactly 0 loss and grad.
                         lt, _, _ = _cand_logprobs(wt, ht[c - a:d - a], rid.to(t_device), t_bias, t_scale, t_cap,
                                                   inv_t, sd)
                         lt = lt.to(device)
@@ -3003,9 +2993,8 @@ def fused_linear_jsd(
     taken in forward; teacher inputs are never differentiated and may have their own hidden size and device.
     ``scaling`` (fp16 GradScaler) multiplies stored gradients; backward divides it out.
 
-    ``candidate_k`` (opt-in; it changes the objective): the JSD of both distributions renormalized over each row's
-    teacher top-``candidate_k`` token ids. The student then scores only those K head rows, not the vocabulary;
-    ``candidate_k`` equal to the vocabulary size is the full JSD. None (the default) is the full-vocabulary loss."""
+    ``candidate_k`` (opt-in; changes the objective): JSD of both distributions renormalized over each row's teacher
+    top-``candidate_k`` ids; the student scores only those K head rows. ``candidate_k`` = vocab size: full JSD."""
     beta = float(beta)
     temperature = float(temperature)
     if not 0.0 <= beta <= 1.0:
