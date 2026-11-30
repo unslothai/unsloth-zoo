@@ -14,12 +14,8 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""bitsandbytes.matmul_4bit under torch's non-reentrant checkpoint must take dX from the weight the recompute read.
-
-MatMul4Bit keeps its packed weight as a ctx attribute, which the checkpoint never recomputes, so backward multiplied by
-the forward-time view. offload_layers' block swap moves a frozen layer to another slot between forward and backward
-(and FSDP2 frees and re-gathers it): the old storage then holds another layer. The test moves the weight the same way
-(rebinds it to a copy and overwrites the old bytes) and compares dX with a run that never moved it."""
+"""bitsandbytes.matmul_4bit under non-reentrant checkpoint takes dX from the recomputed weight, not the forward-time
+view that block swap / FSDP2 later refills with another layer (the test moves the weight the same way)."""
 
 import pytest
 import torch
@@ -68,8 +64,7 @@ def test_moved_weight_after_checkpointed_forward(dtype):
 
     x = x0.clone().requires_grad_(True)
     y = checkpoint(layer, x, use_reentrant = False)
-    # What block swap does between this layer's forward and its backward: the layer comes back in another slot and
-    # its old slot is refilled with another layer's bytes.
+    # Block swap between forward and backward: new slot, old slot refilled with another layer.
     old = holder["w"]
     holder["w"] = old.clone()
     old.fill_(0x77)
