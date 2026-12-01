@@ -15,6 +15,7 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import os
+import sys
 import torch
 import torch.nn as nn
 import inspect
@@ -424,20 +425,30 @@ pass
 TEMPORARY_PATCHES.append(patch_bitsandbytes_linear4bit_forward)
 
 
+_CHECKPOINT_FILE = os.path.join("torch", "utils", "checkpoint.py")
+
+
 def _in_checkpoint_saved_tensors_hooks():
     top = getattr(torch._C._autograd, "_top_saved_tensors_default_hooks", None)
-    if top is None:
-        return False
-    try:
-        hooks = top(False)
-    except Exception:
-        return False
-    if not hooks:
-        return False
-    pack = hooks[0]
-    if getattr(pack, "_checkpoint_internal", False):
-        return True
-    return getattr(pack, "__qualname__", "").startswith(("_checkpoint_hook.", "_recomputation_hook."))
+    if top is not None:
+        try:
+            hooks = top(False)
+        except Exception:
+            return False
+        if not hooks:
+            return False
+        pack = hooks[0]
+        if getattr(pack, "_checkpoint_internal", False):
+            return True
+        return getattr(pack, "__qualname__", "").startswith(("_checkpoint_hook.", "_recomputation_hook."))
+    # Older torch (2.4, 2.6) has no hook getter: match the checkpoint's forward or recompute frame.
+    f = sys._getframe(1)
+    while f is not None:
+        code = f.f_code
+        if code.co_name in ("checkpoint", "recompute_fn") and code.co_filename.endswith(_CHECKPOINT_FILE):
+            return True
+        f = f.f_back
+    return False
 
 
 _MATMUL4BIT_SAVED_B = object()
@@ -470,10 +481,15 @@ def patch_bitsandbytes_matmul4bit_checkpoint_weight():
 
     def backward(ctx, *grad_outputs):
         tensors = getattr(ctx, "tensors", None)
-        if isinstance(tensors, tuple) and len(tensors) == 2 and tensors[1] is _MATMUL4BIT_SAVED_B:
-            (B,) = ctx.saved_tensors
-            ctx.tensors = (None, B)
-        return original_backward(ctx, *grad_outputs)
+        if not (isinstance(tensors, tuple) and len(tensors) == 2 and tensors[1] is _MATMUL4BIT_SAVED_B):
+            return original_backward(ctx, *grad_outputs)
+        # A retained graph backpropagates again with its own recomputed weight: put the sentinel back each time.
+        (B,) = ctx.saved_tensors
+        ctx.tensors = (None, B)
+        try:
+            return original_backward(ctx, *grad_outputs)
+        finally:
+            ctx.tensors = tensors
 
     MatMul4Bit.forward = staticmethod(forward)
     MatMul4Bit.backward = staticmethod(backward)
