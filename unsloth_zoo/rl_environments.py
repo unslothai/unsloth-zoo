@@ -1156,12 +1156,12 @@ def _run_in_subprocess(func, seconds, args, kwargs, *, start_method="spawn", kil
     try:
         if parent_conn.poll(seconds):
             data = parent_conn.recv_bytes()
-            # A child still alive after replying is past its deadline (e.g. an exit finalizer): kill it.
+            # Alive after replying means stuck past the deadline (e.g. an exit finalizer): kill it.
             proc.join(kill_grace)
             if proc.is_alive():
                 proc.kill()
                 proc.join()
-            # Generated-code replies skip full unpickling: a type()-built __reduce__ would run here with no deadline.
+            # Generated replies use the restricted unpickler: a generated __reduce__ would run here past the deadline.
             kind, payload = (_result_loads if generated else pickle.loads)(data)
             if kind == "ok":
                 return payload
@@ -1364,7 +1364,7 @@ pass
 _RESULT_GLOBALS = frozenset(
     [("builtins", name) for name in _INERT_GLOBALS | {"bool", "bytes", "dict", "float", "int", "list", "str", "tuple"}]
     + [(module, name) for module in ("numpy.core.multiarray", "numpy._core.multiarray") for name in ("_reconstruct", "scalar")]
-    # Protocol 5 (default from Python 3.14) rebuilds contiguous arrays with _frombuffer.
+    # Protocol 5 (Python 3.14 default) rebuilds contiguous arrays with _frombuffer.
     + [(module, "_frombuffer") for module in ("numpy.core.numeric", "numpy._core.numeric")]
     + [("numpy", "ndarray"), ("numpy", "dtype")]
     + [("collections", name) for name in ("Counter", "OrderedDict", "defaultdict", "deque")]

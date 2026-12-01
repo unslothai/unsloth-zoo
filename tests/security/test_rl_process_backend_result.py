@@ -14,8 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""The process backend must not run a callable that generated code names in its reply."""
-
 import collections
 import random
 import sys
