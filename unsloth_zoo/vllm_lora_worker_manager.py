@@ -104,13 +104,14 @@ pass
 def _tensors_vllm_may_scale(tensors, lora_dtype):
     """vLLM's from_lora_tensors keeps a tensor's storage when `.to(device = None, dtype = lora_dtype)` is a no-op,
     then optimize() does `lora_b *= alpha / r` in place: a live 16-bit adapter would be rescaled on every load.
-    Copy exactly those tensors; a cast (fp32 adapter, 16-bit engine) already copies."""
+    Copy exactly those lora_B tensors (lora_A is only read); a cast (fp32 adapter, 16-bit engine) already copies."""
     if os.environ.get("UNSLOTH_VLLM_LORA_TENSORS_COPY", "1") == "0": return tensors
     if isinstance(lora_dtype, str): lora_dtype = getattr(torch, lora_dtype, None)
-    def aliased(tensor):
+    def aliased(name, tensor):
+        if ".lora_A." in name or name.endswith("lora_embedding_A"): return False
         return isinstance(tensor, torch.Tensor) and (not isinstance(lora_dtype, torch.dtype) or tensor.dtype == lora_dtype)
-    if not any(aliased(tensor) for tensor in tensors.values()): return tensors
-    return {name: tensor.clone() if aliased(tensor) else tensor for name, tensor in tensors.items()}
+    if not any(aliased(name, tensor) for name, tensor in tensors.items()): return tensors
+    return {name: tensor.clone() if aliased(name, tensor) else tensor for name, tensor in tensors.items()}
 pass
 
 def _call_create_lora_manager(model, vllm_config, **kwargs):

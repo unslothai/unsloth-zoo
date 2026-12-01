@@ -69,7 +69,7 @@ def test_real_vllm_load_and_optimize_leave_live_lora_b_alone(adapter_dtype):
     except ImportError:
         from vllm.lora.models import LoRAModel
     if getattr(wm, "PEFTHelper", None) is None:
-        pytest.skip("unsloth_zoo.vllm_lora_worker_manager could not import vLLM's PEFTHelper")
+        pytest.skip(reason = "unsloth_zoo.vllm_lora_worker_manager could not import vLLM's PEFTHelper, so _load_adapter cannot run")
 
     live = _live_adapter(adapter_dtype)
     before = {k: v.clone() for k, v in live.items()}
@@ -122,7 +122,10 @@ def test_same_dtype_tensors_are_copied(fake_vllm, lora_dtype):
     out = _manager(lora_dtype, _AliasingLoRAModel)._load_adapter(_request(dict(live)))
     for k in live:
         assert torch.equal(live[k], before[k])
-        assert out.received[k].data_ptr() != live[k].data_ptr()
+        if ".lora_B." in k:
+            assert out.received[k].data_ptr() != live[k].data_ptr()
+        else:
+            assert out.received[k] is live[k]  # vLLM only reads lora_A
 
 
 def test_cast_tensors_are_not_copied_twice(fake_vllm):
