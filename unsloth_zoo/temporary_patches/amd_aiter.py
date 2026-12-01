@@ -27,8 +27,7 @@ __all__ = ["patch_amd_aiter_attention", "aiter_attention_forward"]
 
 _DISABLE_ENV = "UNSLOTH_DISABLE_AITER"
 
-# aiter selected but not run (kernel missing on the device, raised, returned None): a silent SDPA fallback was 20%
-# slower (#18924), so each failure kind is reported once. The routine gates (masks, dropout, training) stay silent.
+# Reported once per failure kind: a silent SDPA fallback was 20% slower (#18924).
 _REPORTED = set()
 
 

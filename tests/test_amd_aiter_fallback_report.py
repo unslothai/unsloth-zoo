@@ -14,8 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""A selected aiter backend that cannot run reports its SDPA fallback once per failure kind (#18924)."""
-
 import logging
 import types
 
@@ -90,7 +88,7 @@ def test_routine_gates_and_the_kill_switch_stay_silent(selected, monkeypatch):
     monkeypatch.delenv("UNSLOTH_DISABLE_AITER")
     module = types.SimpleNamespace(is_causal = True, num_key_value_groups = 1)
     q = _tensor()
-    q.requires_grad = True  # training: inference-only fast path, by design
+    q.requires_grad = True
     assert amd_aiter.aiter_attention_forward(module, q, _tensor(), _tensor(), None) == "sdpa"
     assert seen == [] and calls == []
 
