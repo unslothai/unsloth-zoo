@@ -718,7 +718,7 @@ def fla_cache_autotune(configs, key=None, prune_configs_by=None, reset_to_zero=N
         key = []
 
     if getattr(do_bench, "_unsloth_restores_cuda_stack", False):
-        do_bench = None  # CachedAutotuner._bench already restores the stack
+        do_bench = None
     def decorator(fn):
         kwargs = {}
         if TRITON_ABOVE_3_4_0:
