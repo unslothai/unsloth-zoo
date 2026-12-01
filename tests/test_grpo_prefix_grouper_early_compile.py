@@ -128,17 +128,37 @@ def test_first_not_worth_it_batch_runs_one_no_grad_prefix_grouper_forward():
     assert calls == [True, False, True]
 
 
-def test_no_early_forward_when_prefixes_save_too_little_or_it_is_off(monkeypatch):
+def test_early_forward_runs_even_when_this_batch_saves_too_little(monkeypatch):
+    # Short early prompts never meet min_saved; a later long-prompt batch would then compile PG mid-run.
     model, calls = _Model(), []
     _run(model, calls, min_saved = 10 ** 9)
-    assert model.pg_calls == []
-    # Not marked done when skipped, so a later batch still compiles early.
+    assert model.pg_calls == [("SEG", False, (1, P + G * R))]
     _run(model, calls)
     assert len(model.pg_calls) == 1
     model, calls = _Model(), []
     monkeypatch.setenv("UNSLOTH_GRPO_PREFIX_GROUPER_WARMUP", "0")
     _run(model, calls)
     assert model.pg_calls == [] and calls == [True]
+
+
+def test_no_early_forward_after_prefix_grouper_already_ran():
+    model, calls = _Model(), []
+
+    def build_engaged(input_ids, logits_to_keep, pad_id, num_generations, left_pad, *, apply_tokr_gate = True,
+                      max_segment_cap = None):
+        calls.append(apply_tokr_gate)
+        T = P + int((input_ids[:, -logits_to_keep:] != pad_id).sum())
+        return SimpleNamespace(
+            flat_ids = torch.ones(1, T, dtype = torch.long), position_ids = torch.arange(T)[None],
+            prefix_seg_info = "SEG", signature = ("pg", False, False),
+        )
+    funcs = (build_engaged, lambda model = None: True, lambda: True, lambda: 0.7, 5.0)
+    ns = _run(model, calls, _pg_funcs = funcs)
+    assert ns["_pg_layout"] is not None and calls == [True]
+    assert model._unsloth_prefix_grouper_warmed is True
+    # A later batch that does not engage PG must not pay a redundant early forward.
+    _run(model, calls)
+    assert model.pg_calls == [] and calls == [True, True]
 
 
 def test_early_forward_keeps_the_rng_stream():

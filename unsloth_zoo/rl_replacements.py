@@ -5196,7 +5196,11 @@ def grpo_accumulated_loss(
                 os.environ["UNSLOTH_RETURN_HIDDEN_STATES"] = "1"
                 if UNSLOTH_ENABLE_LOGGING:
                     print(f"[Unsloth] GRPO PrefixGrouper (grad) disabled (fell back to packed): {_pg_err!r}", flush = True)
+        # PG ran this step, so its kernels are compiled: no early forward needed later.
+        if _pg_engage and _pg_layout is not None:
+            unwrapped_model._unsloth_prefix_grouper_warmed = True
         # Early compile of PG's flex kernels (no-grad forward, RNG kept) to avoid a 10-30 s mid-run stall.
+        # Not gated on min_saved: a later batch with longer prompts can engage PG after every early one fell short.
         if (
             _pg_engage
             and _pg_layout is None
@@ -5207,18 +5211,13 @@ def grpo_accumulated_loss(
         ):
             _pg_warm = None
             try:
-                from unsloth.utils.prefix_grouper import min_saved as _pg_min_saved
                 _pg_warm_ids, _pg_warm_lp, _pg_warm_cap = _pg_warm_src
                 _pg_warm = _pg_build_layout(
                     _pg_warm_ids, logits_to_keep, _pg_pad_id, _pg_num_gen, _pg_warm_lp,
                     apply_tokr_gate = False, max_segment_cap = _pg_sw,
                 )
                 _pg_warm_T = None if _pg_warm is None else int(_pg_warm.flat_ids.shape[1])
-                if (
-                    _pg_warm_T is not None
-                    and _pg_warm_T <= _pg_warm_cap
-                    and int((_pg_warm_ids != _pg_pad_id).sum()) - _pg_warm_T >= _pg_min_saved()
-                ):
+                if _pg_warm_T is not None and _pg_warm_T <= _pg_warm_cap:
                     _pg_warm_dev = [_pg_warm_ids.device] if _pg_warm_ids.device.type == "cuda" else []
                     with torch.no_grad(), torch.random.fork_rng(devices = _pg_warm_dev), autocaster:
                         unwrapped_model(
