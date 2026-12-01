@@ -1156,13 +1156,12 @@ def _run_in_subprocess(func, seconds, args, kwargs, *, start_method="spawn", kil
     try:
         if parent_conn.poll(seconds):
             data = parent_conn.recv_bytes()
-            # The reply is in, so a child still running (a finalizer at exit) is past its deadline: kill it.
+            # A child still alive after replying is past its deadline (e.g. an exit finalizer): kill it.
             proc.join(kill_grace)
             if proc.is_alive():
                 proc.kill()
                 proc.join()
-            # Generated code reached the child, so its reply is rebuilt from plain data only: a full unpickle would call
-            # whatever __reduce__ a class built with type() names, in this process and with no deadline.
+            # Generated-code replies skip full unpickling: a type()-built __reduce__ would run here with no deadline.
             kind, payload = (_result_loads if generated else pickle.loads)(data)
             if kind == "ok":
                 return payload
@@ -1362,12 +1361,10 @@ def _is_generated_code(value):
     return isinstance(value, types.FunctionType) and value.__code__.co_filename == "<user_code>"
 pass
 
-# A process-backend reply from a run that was handed generated code: plain data, numpy arrays and the collections
-# containers RL rewards return. Every other global is refused, so the reply cannot name a callable to run here.
 _RESULT_GLOBALS = frozenset(
     [("builtins", name) for name in _INERT_GLOBALS | {"bool", "bytes", "dict", "float", "int", "list", "str", "tuple"}]
     + [(module, name) for module in ("numpy.core.multiarray", "numpy._core.multiarray") for name in ("_reconstruct", "scalar")]
-    # Pickle protocol 5 (the default from Python 3.14) rebuilds contiguous arrays with _frombuffer.
+    # Protocol 5 (default from Python 3.14) rebuilds contiguous arrays with _frombuffer.
     + [(module, "_frombuffer") for module in ("numpy.core.numeric", "numpy._core.numeric")]
     + [("numpy", "ndarray"), ("numpy", "dtype")]
     + [("collections", name) for name in ("Counter", "OrderedDict", "defaultdict", "deque")]

@@ -14,12 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""The process backend must not run a callable that generated code names in its reply.
-
-A strategy can build a class with type() and a __reduce__ key. The forked child pickles the
-returned instance, and a full unpickle in the parent would then call the named callable here,
-after the child was reaped and outside any deadline.
-"""
+"""The process backend must not run a callable that generated code names in its reply."""
 
 import collections
 import random
@@ -41,7 +36,6 @@ def _play(strategy):
 
 
 def _play_with_grid(strategy):
-    # The notebook's own wrapper may add numpy arrays to what the strategy returned.
     return dict(strategy(None), grid = np.arange(4))
 
 
@@ -92,7 +86,6 @@ def test_plain_results_still_returned():
 
 @pytest.mark.parametrize("protocol", [4, 5])
 def test_numpy_arrays_load_under_each_default_protocol(protocol):
-    # Python 3.14 defaults to protocol 5, which rebuilds contiguous arrays through _frombuffer.
     arr = np.arange(12, dtype = np.float32).reshape(3, 4)
     out = _result_loads(pickle.dumps(("ok", {"a": arr, "t": arr.T, "s": np.float64(2.5)}), protocol = protocol))
     assert np.array_equal(out[1]["a"], arr) and np.array_equal(out[1]["t"], arr.T) and out[1]["s"] == 2.5
