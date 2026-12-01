@@ -504,8 +504,6 @@ def test_no_skip_for_random_expert_or_sharded_policies(monkeypatch, case):
     assert not hasattr(trainer, "_unsloth_zero_advantage_rows_skipped")
 
 
-# ---- cispo / sapo / vespo: per-token loss and gradient are 0 at A = 0, normaliser kept ----
-
 SKIP_NEW_LOSS_TYPES = ("cispo", "sapo", "vespo")
 CISPO_EPS_HIGH = 1.2
 
@@ -540,7 +538,6 @@ def _trl_is_ratio(old, sampling, mask, is_mode, clip_min = None, clip_max = 3.0)
 
 
 def _trl_loss_new(new, old, sampling, adv, mask, loss_type, is_mode, ga = 1, num_items = None, spg = 4):
-    """TRL 1.18 _compute_loss for cispo / sapo / vespo (token level), float64, written out."""
     a = adv.unsqueeze(1)
     log_ratio = new - old
     coef_1 = torch.exp(log_ratio)
@@ -573,8 +570,6 @@ def _zoo_kwargs_new(loss_type, is_mode, ga, num_items, **extra):
 @pytest.mark.parametrize("is_mode", [None, "token_truncate", "token_mask"])
 @pytest.mark.parametrize("d", [0.0, 1e-8, -1e-8, 1e-4, -1e-4, 1.0, -1.0, 20.0, -20.0, 88.0, -88.0])
 def test_new_loss_types_scored_rows_match_the_whole_batch(loss_type, is_mode, d):
-    """cispo / sapo / vespo: kept rows with the full-batch normaliser == TRL on every row (float64), and
-    TRL's own gradient on a zero-advantage row is exactly zero."""
     new, old, sampling, adv, mask, ids = _batch(d = 0.0)
     old = new.detach() - d if d != 0.0 else old.detach()
     num_items = mask.sum()
@@ -584,7 +579,6 @@ def test_new_loss_types_scored_rows_match_the_whole_batch(loss_type, is_mode, d)
     (want_grad,) = torch.autograd.grad(want, leaf)
     assert torch.isfinite(want)
 
-    # Whole batch through the zoo (what runs without the skip) == TRL.
     leaf_f = new.clone().requires_grad_(True)
     full = _zoo_loss(leaf_f, old, sampling, adv, mask, ids, _zoo_kwargs_new(loss_type, is_mode, ga, num_items))
     (full_grad_zoo,) = torch.autograd.grad(full, leaf_f)
@@ -612,7 +606,6 @@ def test_new_loss_types_scored_rows_match_the_whole_batch(loss_type, is_mode, d)
 @pytest.mark.parametrize("loss_type", SKIP_NEW_LOSS_TYPES)
 @pytest.mark.parametrize("is_mode", ["token_truncate", "token_mask"])
 def test_accumulated_loss_skips_new_loss_types_with_identical_loss_and_grads(monkeypatch, loss_type, is_mode):
-    """Fails before: cispo / sapo / vespo scored all 6 rows. Skip on: 2 rows, same loss, grads and metrics."""
     old = _score_old(_Model())
     attrs = dict(get_gamma_weights = _trl_gamma_weights) if loss_type == "vespo" else None
     base, base_grads, base_calls, _ = _run(monkeypatch, _ADV, loss_type, skip = False, old = old, is_mode = is_mode,
@@ -629,16 +622,12 @@ def test_accumulated_loss_skips_new_loss_types_with_identical_loss_and_grads(mon
         torch.testing.assert_close(head[i], base[i], rtol = 1e-5, atol = 1e-6)
 
 
-# ---- mixture of experts: stacked expert parameters skip, per-expert modules stay refused ----
-
 E_EXPERTS = 4
-# Tokens 8, 11 and 12 appear only in rows 0, 1, 4, 5 (all zero advantage, dropped): expert 3 is reached only by
-# dropped rows. Every other token goes to experts 0-2, which the kept rows 2, 3 reach.
+# Expert 3 is reached only by tokens 8, 11 and 12, which occur only in dropped rows 1, 4 and 5.
 _EXPERT_OF = torch.tensor([3 if t in (8, 11, 12) else t % 3 for t in range(V)])
 
 
 class _StackedExperts(torch.nn.Module):
-    """One [E, H, H] Parameter for every expert (transformers 5 Qwen3MoeExperts, PEFT target_parameters LoRA)."""
     def __init__(self):
         super().__init__()
         self.weight = torch.nn.Parameter(torch.randn(E_EXPERTS, H, H) * 0.3)
@@ -652,7 +641,6 @@ class _StackedExperts(torch.nn.Module):
 
 
 class _ListExperts(torch.nn.ModuleList):
-    """Per-expert modules (transformers 4.x Qwen3-MoE / Mixtral): only experts with tokens run, as there."""
     def __init__(self):
         super().__init__([torch.nn.Linear(H, H, bias = False) for _ in range(E_EXPERTS)])
 
@@ -705,8 +693,6 @@ def _adamw_after(model):
 
 @pytest.mark.parametrize("loss_type", ("grpo", "dapo", "cispo", "sapo"))
 def test_stacked_experts_skip_with_identical_grads_and_adamw_step(monkeypatch, loss_type):
-    """Fails before (every MoE refused). Stacked experts: the skip runs, the expert reached only by dropped rows gets
-    a zero gradient (a tensor, not None) in both arms, and one AdamW step leaves the same weights and state."""
     old = _score_old(_MoEModel())
     base, base_grads, base_calls, base_trainer = _run(monkeypatch, _ADV, loss_type, skip = False, old = old,
                                                       model_fn = _MoEModel)
@@ -730,12 +716,10 @@ def test_stacked_experts_skip_with_identical_grads_and_adamw_step(monkeypatch, l
         assert torch.equal(s_head["step"], s_base["step"]), name
         torch.testing.assert_close(s_head["exp_avg"], s_base["exp_avg"], rtol = 1e-5, atol = 1e-12)
         torch.testing.assert_close(s_head["exp_avg_sq"], s_base["exp_avg_sq"], rtol = 1e-5, atol = 1e-15)
-    # The dropped-rows-only expert: decayed identically, bit for bit.
     assert torch.equal(head_params[w][3], base_params[w][3])
 
 
 def test_per_expert_modules_stay_refused(monkeypatch):
-    """Per-expert modules: the gate refuses, and the skip would change the step (None vs zero grad under AdamW)."""
     old = _score_old(_ListMoEModel())
     base, base_grads, base_calls, base_trainer = _run(monkeypatch, _ADV, "dapo", skip = False, old = old,
                                                       model_fn = _ListMoEModel)
@@ -743,7 +727,7 @@ def test_per_expert_modules_stay_refused(monkeypatch):
     assert base_calls == [6] and calls == [6]
     assert not hasattr(trainer, "_unsloth_zero_advantage_rows_skipped")
 
-    # Forced past the gate: expert 3 (only dropped rows reach it) gets a None grad instead of a zero one.
+    # Force past the gate: expert 3 (reached only by dropped rows) gets None instead of a zero grad.
     monkeypatch.setattr(rr, "grpo_policy_rows_change_experts", lambda model, trainer = None: False)
     _, forced_grads, forced_calls, forced_trainer = _run(monkeypatch, _ADV, "dapo", skip = True, old = old,
                                                          model_fn = _ListMoEModel)
@@ -761,31 +745,25 @@ def test_rows_change_experts_detector():
     assert not rr.grpo_policy_rows_change_experts(dense)
     assert not rr.grpo_policy_rows_change_experts(_MoEModel())
     assert rr.grpo_policy_rows_change_experts(_ListMoEModel())
-    # Frozen per-expert modules still refuse: only stacked layouts are vouched for.
     frozen = _ListMoEModel()
     frozen.experts.requires_grad_(False)
     assert rr.grpo_policy_rows_change_experts(frozen)
-    # An MoE config with no experts module found refuses.
     unknown = torch.nn.Sequential(torch.nn.Linear(2, 2))
     unknown.config = types.SimpleNamespace(num_local_experts = 8)
     assert rr.grpo_policy_rows_change_experts(unknown)
-    # A shared expert alone does not vouch for the routed layout.
     shared = torch.nn.Module()
     shared.shared_expert = torch.nn.Linear(2, 2)
     shared.config = types.SimpleNamespace(num_experts = 8)
     assert rr.grpo_policy_rows_change_experts(shared)
-    # Per-expert ModuleDict, and a ModuleList of per-expert Linears under an experts module (gpt-oss bnb-4bit).
     switch = _MoEModel()
     switch.experts = torch.nn.ModuleDict({f"expert_{i}": torch.nn.Linear(2, 2) for i in range(4)})
     assert rr.grpo_policy_rows_change_experts(switch)
     gpt_oss = _MoEModel()
     gpt_oss.experts.gate_up_projs = torch.nn.ModuleList([torch.nn.Linear(2, 2) for _ in range(4)])
     assert rr.grpo_policy_rows_change_experts(gpt_oss)
-    # PEFT adapter dicts (lora_A / lora_B keyed by adapter name) under a stacked experts module are fine.
     peft_like = _MoEModel()
     peft_like.experts.lora_A = torch.nn.ModuleDict({"default": torch.nn.Linear(2, 8), "other": torch.nn.Linear(2, 8)})
     assert not rr.grpo_policy_rows_change_experts(peft_like)
-    # Router aux loss and expert capacity read every row.
     for config in (
         types.SimpleNamespace(num_experts = 4, output_router_logits = True),
         types.SimpleNamespace(num_experts = 4, expert_capacity = 64),
