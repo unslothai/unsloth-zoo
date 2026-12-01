@@ -1570,24 +1570,22 @@ def _fp32_rollout_fits(model, rows = None, new_tokens = None):
     return available is not None and extra * _local_world_size() <= _FP32_ROLLOUT_RAM_SHARE * available
 
 
-# Rollouts (GRPO / online DPO generate in train mode) of a full finetune with float32 weights under bf16 CPU autocast:
-# accelerate wraps each forward in its own autocast region, and _disable_cpu_autocast_cache turns its cast cache off,
-# so every decoded token cast every float32 projection to bf16 again (copy_ was 37-41% of a Qwen3-0.6B / Gemma-3-270m
-# GRPO step with float32 masters on x86). The rollout now casts each one once and reuses that bf16 copy: autocast
-# casts the same weight to the same bf16 values, so the tokens are the same. UNSLOTH_CPU_ROLLOUT_BF16_CACHE=0 turns it off.
+# Train-mode rollouts of float32 weights under bf16 CPU autocast with the cast cache off (_disable_cpu_autocast_cache)
+# cast every projection to bf16 per decoded token; cast each once per rollout instead (same rounding, same tokens).
 ROLLOUT_BF16_CACHE_ENGAGED = [0]
-_ROLLOUT_BF16_CACHE_MIN_NUMEL = 1 << 16  # LoRA A / B and other small float32 layers keep autocast's per-call cast
+_ROLLOUT_BF16_CACHE_MIN_NUMEL = 1 << 16  # LoRA adapters keep the per-call cast
 
 
 def _rollout_bf16_cache_linears(model):
-    """The float32 nn.Linear layers a bf16-autocast rollout would cast per token, or [] when the bf16 copies are off,
-    not needed, or do not fit in RAM."""
     if os.environ.get("UNSLOTH_CPU_ROLLOUT_BF16_CACHE", "1") == "0" or not isinstance(model, torch.nn.Module):
         return []
-    if not cpu_bf16_supported():  # CPU bf16 autocast only runs on native bf16 hardware
+    if not cpu_bf16_supported():
         return []
+    # Stock nn.Linear.forward only: subclasses (Falcon's matmul + bias, Llama4 / PhiMoE routers returning tuples)
+    # and instance-patched forwards would change output.
     linears = [m for m in model.modules()
-               if isinstance(m, torch.nn.Linear) and not isinstance(m, Bf16StoredLinear)
+               if isinstance(m, torch.nn.Linear) and type(m).forward is torch.nn.Linear.forward
+               and "forward" not in m.__dict__
                and isinstance(getattr(m, "weight", None), torch.Tensor) and m.weight.dtype == torch.float32
                and m.weight.device.type == "cpu" and m.weight.numel() >= _ROLLOUT_BF16_CACHE_MIN_NUMEL]
     if not linears:
@@ -1600,15 +1598,14 @@ def _rollout_bf16_cache_linears(model):
     return linears
 
 
-def _bf16_cached_linear_forward(module, original, cache, input):
+def _bf16_cached_linear_forward(module, cache, input):
     if not torch.is_grad_enabled() and torch.is_autocast_enabled("cpu") and \
             torch.get_autocast_dtype("cpu") == torch.bfloat16 and module.weight.dtype == torch.float32:
         weight = cache.get(module)
         if weight is None:
-            # The cast autocast would do (round to nearest), done once for the whole rollout.
             weight = cache[module] = module.weight.detach().to(torch.bfloat16)
         return torch.nn.functional.linear(input, weight, module.bias)
-    return original(input)
+    return torch.nn.Linear.forward(module, input)
 
 
 @contextlib.contextmanager
@@ -1621,17 +1618,12 @@ def _rollout_bf16_weight_cache(model):
     patched = []
     try:
         for m in linears:
-            had = "forward" in m.__dict__
-            original = m.forward
-            m.forward = functools.partial(_bf16_cached_linear_forward, m, original, cache)
-            patched.append((m, had, original))
+            m.forward = functools.partial(_bf16_cached_linear_forward, m, cache)
+            patched.append(m)
         yield len(patched)
     finally:
-        for m, had, original in patched:
-            if had:
-                m.forward = original
-            else:
-                m.__dict__.pop("forward", None)
+        for m in patched:
+            m.__dict__.pop("forward", None)
         if cache:
             ROLLOUT_BF16_CACHE_ENGAGED[0] += 1
         cache.clear()

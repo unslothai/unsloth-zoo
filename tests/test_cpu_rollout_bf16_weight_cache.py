@@ -13,10 +13,7 @@
 #
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""CPU rollouts of a full finetune with float32 weights under bf16 autocast (GRPO with float32 masters): accelerate
-runs each forward in its own autocast region with the cast cache off, so every decoded token cast every float32
-projection to bf16 again. A train-mode generate now casts each projection once: same tokens and scores, far fewer
-casts, forwards restored afterwards; UNSLOTH_CPU_ROLLOUT_BF16_CACHE=0 keeps the per-token cast."""
+"""Train-mode CPU rollouts of float32 weights under bf16 autocast cast each projection to bf16 once, not per token."""
 
 import pytest
 import torch
@@ -35,18 +32,16 @@ def _tiny_fp32_llama():
     from transformers import LlamaConfig, LlamaForCausalLM
     from unsloth_zoo.cpu import loader
     torch.manual_seed(0)
-    # Every projection at least 256 x 256: above the size floor that leaves LoRA adapters alone
     config = LlamaConfig(vocab_size = 512, hidden_size = 256, intermediate_size = 512, num_hidden_layers = 2,
                          num_attention_heads = 4, num_key_value_heads = 4, max_position_embeddings = 128)
     model = LlamaForCausalLM(config).float()
     loader.FastCPUModel._attach(model)
-    # As accelerate's prepare_model: every forward in its own bf16 autocast region, cache off (zoo's CPU handler).
+    # As accelerate's prepare_model with zoo's CPU handler
     model.forward = torch.autocast("cpu", dtype = torch.bfloat16, cache_enabled = False)(model.forward)
     return model.train()
 
 
 class _WeightCasts(TorchDispatchMode):
-    """fp32 -> bf16 casts of tensors shaped like one of the model's projection weights."""
     def __init__(self, shapes):
         super().__init__()
         self.shapes, self.n = shapes, 0
@@ -99,7 +94,7 @@ def test_training_forward_after_a_rollout_still_trains_the_float32_weights(bf16_
 def test_no_cache_without_native_bf16_in_eval_mode_or_for_small_layers(bf16_host, monkeypatch):
     model = _tiny_fp32_llama()
     before = bf16_host.ROLLOUT_BF16_CACHE_ENGAGED[0]
-    model.eval()  # inference generate: not a training rollout
+    model.eval()
     _rollout(model, new_tokens = 2)
     assert bf16_host.ROLLOUT_BF16_CACHE_ENGAGED[0] == before
     model.train()
@@ -113,7 +108,6 @@ def test_no_cache_without_native_bf16_in_eval_mode_or_for_small_layers(bf16_host
 
 
 def test_rollout_without_autocast_is_untouched(bf16_host):
-    """fp32 training without autocast (bf16 off): the wrapped forwards pass straight through, nothing is cast."""
     from transformers import LlamaConfig, LlamaForCausalLM
     from unsloth_zoo.cpu import loader
     torch.manual_seed(0)
@@ -125,3 +119,22 @@ def test_rollout_without_autocast_is_untouched(bf16_host):
     before = bf16_host.ROLLOUT_BF16_CACHE_ENGAGED[0]
     _, _, casts = _rollout(model, new_tokens = 3)
     assert casts == 0 and bf16_host.ROLLOUT_BF16_CACHE_ENGAGED[0] == before
+
+
+def test_linear_subclasses_keep_their_own_forward(bf16_host):
+    class Router(torch.nn.Linear):  # Llama4 / PhiMoE routers return a tuple
+        def forward(self, x):
+            logits = super().forward(x)
+            return logits.softmax(-1), logits
+
+    class FalconLinear(torch.nn.Linear):  # matmul, then an fp32 bias add
+        def forward(self, x):
+            return x @ self.weight.T + self.bias
+
+    m = torch.nn.ModuleDict(dict(r = Router(4096, 16, bias = False), f = FalconLinear(256, 256))).float()
+    x, y = torch.randn(2, 4096), torch.randn(2, 256)
+    with torch.no_grad(), torch.autocast("cpu", dtype = torch.bfloat16, cache_enabled = False):
+        ref_f = m.f(y)
+        with bf16_host._rollout_bf16_weight_cache(m) as n:
+            assert n == 0
+            assert isinstance(m.r(x), tuple) and torch.equal(m.f(y), ref_f)
