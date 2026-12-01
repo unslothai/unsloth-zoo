@@ -196,3 +196,27 @@ def test_setter_ignored_is_not_applied_and_warns(monkeypatch):
     with pytest.warns(UserWarning, match = "TORCH_BLAS_PREFER_HIPBLASLT=1"):
         assert rb.apply_training_blas_backend(torch) is None
     assert calls == ["cublaslt"] and rb.ROCM_BLAS_STATE["applied"] is False
+
+
+def test_out_of_scope_training_restores_rocblas_after_default_switch(monkeypatch):
+    monkeypatch.setattr(rb.sys, "platform", "linux")
+    for k in ("UNSLOTH_ROCM_PREFER_ROCBLAS", "TORCH_BLAS_PREFER_HIPBLASLT", "TORCH_BLAS_PREFER_CUBLASLT"):
+        monkeypatch.delenv(k, raising = False)
+    monkeypatch.setattr(rb, "ROCM_BLAS_STATE", {"arch": "gfx1151", "user_pinned": False, "import": "rocblas"})
+    torch, calls = _fake_torch("gfx1151")
+    pref = torch.backends.cuda.preferred_blas_library
+    assert rb.apply_training_blas_backend(torch) == "hipblaslt"
+    assert rb.apply_training_blas_backend(torch, full_finetuning = True) is None
+    assert calls == ["cublaslt", "cublas"] and pref().endswith("Cublas")
+    # Nothing left to undo: a second out-of-scope call does not touch the backend.
+    assert rb.apply_training_blas_backend(torch, full_finetuning = True) is None and len(calls) == 2
+
+
+def test_explicit_hipblaslt_is_not_undone_by_out_of_scope_training(monkeypatch):
+    monkeypatch.setattr(rb.sys, "platform", "linux")
+    monkeypatch.setenv("UNSLOTH_ROCM_PREFER_ROCBLAS", "0")
+    monkeypatch.setattr(rb, "ROCM_BLAS_STATE", {"arch": "gfx1151", "user_pinned": False, "import": "hipblaslt"})
+    torch, calls = _fake_torch("gfx1151")
+    assert rb.apply_training_blas_backend(torch) == "hipblaslt"
+    assert rb.apply_training_blas_backend(torch, full_finetuning = True) == "hipblaslt"
+    assert "cublas" not in calls

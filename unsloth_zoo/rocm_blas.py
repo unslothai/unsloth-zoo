@@ -50,7 +50,7 @@ RDNA_ARCHES = frozenset({
 # Measured archs only; widen with evidence.
 HIPBLASLT_TRAINING_ARCHES = frozenset({"gfx1151"})
 HIPBLASLT_TRAINING_MIN_HIP = (7, 13)
-# What was decided, for logs and tests: {"arch", "user_pinned", "import", "training", "applied"}. user_pinned is read
+# What was decided, for logs and tests: {"arch", "user_pinned", "import", "training", "applied", "auto_switched"}. user_pinned is read
 # before the import block sets TORCH_BLAS_PREFER_* itself, so training does not mistake that for a user pin.
 ROCM_BLAS_STATE = {}
 
@@ -169,9 +169,14 @@ def apply_training_blas_backend(torch_module = None, model = None, full_finetuni
                                full_finetuning = full_finetuning, quantized = _is_quantized(model))
     ROCM_BLAS_STATE["training"] = backend
     if backend is None:
+        # An earlier default switch is process-wide: out-of-scope training (full finetune, quantized) gets rocBLAS back.
+        if ROCM_BLAS_STATE.pop("auto_switched", False):
+            set_blas_backend(torch_module, "rocblas")
         return None
     applied = set_blas_backend(torch_module, backend)
     ROCM_BLAS_STATE["applied"] = applied
+    if applied and prefer_rocblas_flag() is None:
+        ROCM_BLAS_STATE["auto_switched"] = True
     if not applied and prefer_rocblas_flag() is False:
         _warn_not_applied(backend)
     if applied and os.environ.get("UNSLOTH_ENABLE_LOGGING", "0") == "1":
