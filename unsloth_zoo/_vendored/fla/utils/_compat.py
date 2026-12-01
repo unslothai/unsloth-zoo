@@ -30,7 +30,7 @@ autotune_cache_kwargs = {"cache_results": FLA_CACHE_RESULTS} if SUPPORTS_AUTOTUN
 
 # Unsloth: fla PR #1868. Imported lazily to avoid an import cycle.
 def _restore_cuda_stack_bench(kernel_call, quantiles):
-    from ..ops.utils.cache import restore_cuda_stack_bench
+    from fla.ops.utils.cache import restore_cuda_stack_bench
     return restore_cuda_stack_bench(kernel_call, quantiles)
 
 
