@@ -111,8 +111,20 @@ def _ampere_tier_cuda():
 @pytest.mark.skipif(not _ampere_tier_cuda(), reason="needs an A100-class GPU (the only tier this changes)")
 @pytest.mark.parametrize("K", [192, 256])
 def test_fp32_wide_key_backward_runs(K):
+    import importlib.machinery
+    import importlib.util
+    import sys
+    import types
+
     import torch
     import torch.nn.functional as F
+
+    # unsloth_zoo's import needs find_spec("unsloth") on GPU hosts.
+    if "unsloth" not in sys.modules and importlib.util.find_spec("unsloth") is None:
+        stub = types.ModuleType("unsloth")
+        stub.__spec__ = importlib.machinery.ModuleSpec("unsloth", loader=None)
+        stub.__path__ = []
+        sys.modules["unsloth"] = stub
     from unsloth_zoo.temporary_patches.fla_vendor import _inject_vendored_fla, _vendored_injection_supported
 
     if not _vendored_injection_supported():
