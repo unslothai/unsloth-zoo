@@ -583,7 +583,7 @@ def qmv_rows(x, w, scales, biases, group_size, bits, inputs = None, staged = Fal
     M, N = math.prod(leading), w.shape[0]
     groups = -(-M // QMV_ROWS_MAX)
     kind = "prepared" if inputs is not None else "staged" if staged else "inline"
-    simdgroups = next(g for g in ((4, 2) if staged else (8, 4, 2)) if N % (4 * g) == 0)
+    simdgroups = (4 if N % 16 == 0 else 2) if staged else (8 if N % 32 == 0 else 4 if N % 16 == 0 else 2)
     if scales is None and record and not _packed_qmv_allowed(kind, x, N, group_size, bits):
         return None
     return _qmv_rows_kernel(kind, scales is None)(
@@ -1733,8 +1733,8 @@ def _lane_operand(bits, dtype):
     return mx.float16, "uint16_t", 10 - bits, struct.unpack("<H", struct.pack("<e", 2.0 ** bits))[0] * 0x10001, 2 ** bits
 
 
-def _lane_tensor_units(N, bits):
-    return bits in _LANE_TENSOR_BITS and N % _LANE_TENSOR_COLUMNS == 0 and nax.nax_available()
+def _lane_tensor_units(N, bits, nax_on = None):
+    return bits in _LANE_TENSOR_BITS and N % _LANE_TENSOR_COLUMNS == 0 and (nax.nax_available() if nax_on is None else nax_on)
 
 
 def _lane_tensor_simdgroups(K, group_size, bits):
@@ -1863,21 +1863,22 @@ def _lane_guarded_probe_passed():
     return nax.kernel_probe_passed(_LANE_GUARDED_CODES_PROBE_KEY, __name__, "probe_lane_guarded_codes")
 
 
-def _lane_staged_codes(N, K, group_size, bits, dtype):
+def _lane_staged_codes(N, K, group_size, bits, dtype, *, nax_on = None):
     # 2-bit groups of 32 are whole code words per column too, so they stage like groups of 64.
     if (bits not in (2, 3, 5, 6) or group_size != 64 and (group_size, bits) != (32, 2)
             or dtype != mx.bfloat16 or N % 32):
         return False
-    return N >= _LANE_STAGED_COLUMNS and nax.nax_available() and _lane_codes_probe_passed()
+    return N >= _LANE_STAGED_COLUMNS and (nax.nax_available() if nax_on is None else nax_on) and _lane_codes_probe_passed()
 
 
-def _lane_code_reader(M, N, K, group_size, bits, dtype):
-    if not nax.nax_available():
+def _lane_code_reader(M, N, K, group_size, bits, dtype, *, nax_on = None):
+    if bits not in (2, 3, 5, 6) or dtype != mx.bfloat16 or N % 32:
         return None
-    if _lane_staged_codes(N, K, group_size, bits, dtype):
+    if not (nax.nax_available() if nax_on is None else nax_on):
+        return None
+    if _lane_staged_codes(N, K, group_size, bits, dtype, nax_on = True):
         return "codes"
-    if (not fast_lane_verify.get() or not 8 < M <= 16 or bits not in (2, 3, 5, 6) or group_size != 64
-            or dtype != mx.bfloat16 or N % 32):
+    if not 8 < M <= 16 or group_size != 64 or not fast_lane_verify.get():
         return None
     if K // 64 >= 8 * _LANE_SIMDGROUPS and _lane_guarded_probe_passed():
         return "codes_guarded"
@@ -2115,13 +2116,14 @@ def lane_qmm_supported(N, K, group_size, bits, mode):
             and K > 0 and K % group_size == 0)
 
 
-def lane_qmm_geometry(M, N, K, group_size, *, bits, dtype, packed, reader = None, codes = True):
+def lane_qmm_geometry(M, N, K, group_size, *, bits, dtype, packed, reader = None, codes = True, nax_on = None):
     """Row coverage, reader, and its specialization for the first-use verdict."""
     tile = 8 if M <= 8 else 16 if M <= 16 else 32
-    if not packed and codes and (code_reader := _lane_code_reader(M, N, K, group_size, bits, dtype)):
+    nax_on = bool(nax.nax_available()) if nax_on is None else bool(nax_on)
+    if (nax_on and codes and not packed and bits in (2, 3, 5, 6)
+            and (code_reader := _lane_code_reader(M, N, K, group_size, bits, dtype, nax_on = True))):
         return 8 if M <= 8 else 16, code_reader, None
-    nax_on = bool(nax.nax_available())
-    if not (nax_on and (packed or _lane_tensor_units(N, bits))):
+    if not (nax_on and (packed or _lane_tensor_units(N, bits, True))):
         return tile, "simd", _lane_simd_layout(M, N, K, group_size, bits, nax_on, packed = packed)
     reader = "packed" if packed else reader or _lane_tensor_reader(N, K, group_size, bits, dtype)
     tiles, halves, variant = _lane_tensor_geometry(M, reader)
@@ -2140,9 +2142,9 @@ def lane_qmm(x, w, scales, biases, group_size, bits, *, output_dtype = None, gro
                         reader = reader, geometry = geometry)(inputs = [operand, w, scales, biases, *sums])[0]
 
 
-def lane_qmms_reader(N, K, group_size, bits, dtype, *, rows = 0):
+def lane_qmms_reader(N, K, group_size, bits, dtype, *, rows = 0, nax_on = None):
     """The reader an `[N, K]` weight's calls take, which must match for a shared launch."""
-    _, reader, layout = lane_qmm_geometry(rows, N, K, group_size, bits = bits, dtype = dtype, packed = False)
+    _, reader, layout = lane_qmm_geometry(rows, N, K, group_size, bits = bits, dtype = dtype, packed = False, nax_on = nax_on)
     return layout if reader == "simd" else reader
 
 
@@ -2150,7 +2152,8 @@ def lane_qmms(x, weights, group_size, bits, *, prepared = None):
     """`lane_qmm` of x by each `(w, scales, biases)` of `weights` in one launch, each output's bits those of its own
     call; None unless every weight takes one `lane_qmms_reader`."""
     (M, K), Ns = x.shape, tuple(w.shape[0] for w, _, _ in weights)
-    readers = {lane_qmms_reader(N, K, group_size, bits, x.dtype, rows = M) for N in Ns}
+    nax_on = bool(nax.nax_available())
+    readers = {lane_qmms_reader(N, K, group_size, bits, x.dtype, rows = M, nax_on = nax_on) for N in Ns}
     if len(readers) > 1 or None in readers:
         return None
     reader = readers.pop()
