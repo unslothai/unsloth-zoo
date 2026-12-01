@@ -1231,6 +1231,7 @@ def test_scoped_moe_graph_key_isolates_codes_guarded_ready_entries(monkeypatch):
         monkeypatch.setattr(fusion, name, always)
     shape = (1, 12, 4096)
     hidden = mx.zeros(shape, dtype = mx.bfloat16)
+    key = fusion._lane_ready_shape(shape)   # tagged with tensor-unit availability
     @contextlib.contextmanager
     def _fast_verify(flag):
         token = fusion.matmul.fast_lane_verify.set(flag)
@@ -1247,21 +1248,21 @@ def test_scoped_moe_graph_key_isolates_codes_guarded_ready_entries(monkeypatch):
             plain_vkey = fusion._small_m_runtime_key(fusion._LANE_QMM_ROUTE, 12, 64, 4096, 64, 6, mx.bfloat16)
             verdicts[plain_vkey] = True
             assert plan._graph_key(hidden) is not None
-            assert set(p.__dict__["_unsloth_lane_qmm_ready"]) == {shape}
+            assert set(p.__dict__["_unsloth_lane_qmm_ready"]) == {key}
         with _fast_verify(True):
             assert plan._graph_key(hidden) is None
             guarded_vkey = fusion._small_m_runtime_key(fusion._LANE_QMM_ROUTE, 12, 64, 4096, 64, 6, mx.bfloat16)
             assert guarded_vkey != plain_vkey
             verdicts[guarded_vkey] = True
             assert plan._graph_key(hidden) is not None
-            assert set(p.__dict__["_unsloth_lane_qmm_ready"]) == {shape, (shape, "codes_guarded")}
+            assert set(p.__dict__["_unsloth_lane_qmm_ready"]) == {key, (key, "codes_guarded")}
         # Direction 2: codes_guarded entry recorded with fast_lane_verify=True must not be reused for plain (False).
         p.__dict__.pop("_unsloth_lane_qmm_ready", None)
         verdicts.clear()
         with _fast_verify(True):
             verdicts[guarded_vkey] = True
             assert plan._graph_key(hidden) is not None
-            assert set(p.__dict__["_unsloth_lane_qmm_ready"]) == {(shape, "codes_guarded")}
+            assert set(p.__dict__["_unsloth_lane_qmm_ready"]) == {(key, "codes_guarded")}
         with _fast_verify(False):
             assert plan._graph_key(hidden) is None
 
