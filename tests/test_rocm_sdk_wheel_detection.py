@@ -195,6 +195,7 @@ _GUARDED = (
     "unsloth_zoo/temporary_patches/moe_utils_sonic.py",
     "unsloth_zoo/triton_ptxas.py",
     "unsloth_zoo/vllm_deepseek_v41.py",
+    "unsloth_zoo/vllm_nf4.py",
 )
 
 
