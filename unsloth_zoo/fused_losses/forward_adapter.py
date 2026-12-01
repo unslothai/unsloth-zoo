@@ -32,6 +32,7 @@ __all__ = [
 ]
 
 import inspect
+import sys
 
 import torch
 
@@ -69,6 +70,29 @@ def lm_head_fake_quantize(lm_head, hidden_states):
     if weight_fake_quantizer is not None:
         weight = weight_fake_quantizer(weight)
     return hidden_states, weight
+
+
+def _vocab_parallel_loss(lm_head, hidden_states, target, n_items, do_shift, kwargs):
+    """Vocab-parallel lm_head uses its own CE: the fused kernel would read a DTensor shard as the whole head."""
+    if not getattr(lm_head, "_unsloth_vocab_parallel", False):
+        return None
+    tp_native = sys.modules.get("unsloth.models.tp_native")
+    active = getattr(tp_native, "vocab_parallel_active", None)
+    if active is None or not active(lm_head):
+        return None
+    if kwargs.get("logits_bias", None) is not None:
+        raise NotImplementedError("Unsloth: a vocab-parallel lm_head cannot add logits_bias; leave it replicated.")
+    loss = tp_native.vocab_parallel_cross_entropy(
+        lm_head,
+        hidden_states,
+        target,
+        n_items = n_items,
+        logit_softcapping = kwargs.get("logit_softcapping", None) or 0,
+        logit_scale_multiply = kwargs.get("logit_scale_multiply", None) or 0,
+        logit_scale_divide = kwargs.get("logit_scale_divide", None) or 0,
+        shift = do_shift,
+    )
+    return loss.clone() if isinstance(loss, torch.Tensor) else loss
 
 
 def unsloth_fused_lm_head_loss(
@@ -114,6 +138,10 @@ def unsloth_fused_lm_head_loss(
     else:
         target = labels
         do_shift = True
+
+    vocab_parallel = _vocab_parallel_loss(lm_head, hidden_states, target, n_items, do_shift, kwargs)
+    if vocab_parallel is not None:
+        return vocab_parallel
 
     # fp16: grads are computed in the forward and underflow without the loss scale (#3529).
     accelerator_scaler = kwargs.pop("accelerator_scaler", None)
