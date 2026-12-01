@@ -5215,6 +5215,19 @@ def _grouped_routed_matches(routed, grouped):
 
 
 _MOE_UNSORTED_ROUTES = 64
+
+
+def _moe_unsorted_routes(routes, num_experts):
+    if routes < _MOE_UNSORTED_ROUTES:
+        return True
+    if routes > _MOE_UNSORTED_ROUTES:
+        return False
+    return routes < 4 * num_experts
+
+
+def _moe_unsorted_max_rows(num_experts, top_k):
+    limit = _MOE_UNSORTED_ROUTES if _moe_unsorted_routes(_MOE_UNSORTED_ROUTES, num_experts) else _MOE_UNSORTED_ROUTES - 1
+    return limit // top_k
 # The switch layer bodies the routed-expert kernels reimplement besides the gate/up contract's.
 _MOE_ROUTED_FUNCTIONS = {"SwiGLU.__call__": "b6e81906a2a7d4c9", "swiglu": "bc9e3d24f39fe8b1"}
 _VERIFY_NORM_CONTRACT = {
@@ -6167,7 +6180,7 @@ class _RoutedExperts:
         tensors = tuple(map(_projection_tensors, (mlp.gate_proj, mlp.up_proj, mlp.down_proj)))
         experts, hidden = mlp.gate_proj.weight.shape[0], mlp.down_proj.weight.shape[1]
         width = mlp.gate_proj.scales.shape[-1] * mlp.gate_proj.group_size
-        most = (_MOE_UNSORTED_ROUTES - 1) // top_k
+        most = _moe_unsorted_max_rows(experts, top_k)
         # At most eight rows also reach the fixed-dimension kernels, which `most` rows miss below top-8.
         for rows in dict.fromkeys((1, max(2, most), max(1, min(8, most)))):
             kx, ki, kw, kg, ks = mx.random.split(mx.random.key(rows), 5)
@@ -6321,7 +6334,8 @@ def _qwen3_5_moe_call(native, scaled_shared, top_k_norm):
         experts = getattr(self, "_unsloth_moe_routed", None)
         # Fold the shared-gate sigmoid into the routing launch only where the routed kernel consumes it.
         gate = None
-        if (experts is not None and x.size // x.shape[-1] * self.top_k < _MOE_UNSORTED_ROUTES
+        num_experts = getattr(self, "num_experts", 0)
+        if (experts is not None and _moe_unsorted_routes(x.size // x.shape[-1] * self.top_k, num_experts)
                 and (not scaled_shared or ("_shared_expert_scale" not in self.__dict__
                                            and _stock_shared_expert_scale(type(self)._shared_expert_scale)))):
             gate = self.shared_expert_gate(x)
@@ -6332,7 +6346,7 @@ def _qwen3_5_moe_call(native, scaled_shared, top_k_norm):
                 return native(self, x)
             routed += (None,)
         inds, scores, shared_scale = routed
-        if shared_scale is not None and experts is not None and inds.size < _MOE_UNSORTED_ROUTES:
+        if shared_scale is not None and experts is not None and _moe_unsorted_routes(inds.size, num_experts):
             out = experts.folded(self, x, inds, scores, shared_scale)
             if out is not None:
                 return out
@@ -6341,7 +6355,7 @@ def _qwen3_5_moe_call(native, scaled_shared, top_k_norm):
             shared_scale = mx.sigmoid(gate)
         elif shared_scale is None:
             shared_scale = self._shared_expert_scale(x) if scaled_shared else mx.sigmoid(self.shared_expert_gate(x))
-        if experts is not None and inds.size < _MOE_UNSORTED_ROUTES:
+        if experts is not None and _moe_unsorted_routes(inds.size, num_experts):
             out = experts(self, x, inds, scores, shared_scale, shared_y)
             if out is not None:
                 return out
@@ -9976,7 +9990,7 @@ def _scoped_moe_ffn(verifier, layer, hidden, *, tensor_norm = False):
     if type(owner) is not _PackedMoEGateUp or owner.active_scopes <= 0 or owner.metadata[2] != "affine":
         return None
     rows, top_k = hidden.shape[1], block.top_k
-    if top_k <= 0 or not nax_gpu and rows * top_k > _MOE_UNSORTED_ROUTES:
+    if top_k <= 0 or not nax_gpu and not _moe_unsorted_routes(rows * top_k, getattr(block, "num_experts", 0)):
         return None
     slot = "verify_ffn_tensor" if tensor_norm else "verify_ffn"
     plan = vars(owner).get(slot)

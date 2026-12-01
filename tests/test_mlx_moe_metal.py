@@ -1195,6 +1195,7 @@ def test_scoped_moe_ffn_matches_eager_and_expires(monkeypatch, tensor, rows, bit
         block.shared_expert = common
         common.gate_proj.__class__ = fusion._lane_module_class(nn.QuantizedLinear)
         assert select(hidden[:, :5]) is not None
+        assert not (not tensor and not toggle and rows == 7) or ((x8 := mx.concatenate([hidden, hidden[:, :1]], axis = 1)) is not None and all((vars(block.switch_mlp)["_unsloth_moe_gate_up"].__dict__.pop("verify_ffn", None), monkeypatch.setattr(block, "top_k", tk), (select(bx) is not None) is ok)[-1] for bx, tk, ok in ((hidden, 9, True), (x8, 8, True), (hidden[:, :5], 13, False))) and (lambda s16: (with_s := contextlib.ExitStack(), with_s.enter_context(_routed_speculative(s16.mlp)), with_s.enter_context(fused_moe_gate_up(s16.mlp)), ok16 := (fusion._scoped_moe_ffn(verifier, s16, hidden) is not None and fusion._scoped_moe_ffn(verifier, s16, x8) is None and s16.mlp._unsloth_moe_routed._probe(mx.bfloat16, 8) is True), with_s.close(), ok16)[-1])(_moe_layer(16, (bits, "affine", group_size), decoder = True)))
 
 
 @pytest.mark.parametrize("scoped", [False, True])
@@ -1424,8 +1425,8 @@ def test_short_moe_fixed_dimensions_match_scalar_readers(monkeypatch, bits):
                                                   ((8, "affine", 64), (768, 768))])
 def test_routed_experts_run_on_the_decode_kernels_bitwise(native, dtype, quantization, widths, monkeypatch):
     block = _expert_block(native, quantization, dtype, widths)
-    # decode rows, the last row alone, and the first sorted width, whose 64 routes stay native
-    xs = [mx.random.normal((rows, 1, widths[0])).astype(dtype) for rows in (1, 7, 8)]
+    # decode rows, the last row alone, 64 routes admitted unsorted (E=32), and 72 routes staying native
+    xs = [mx.random.normal((rows, 1, widths[0])).astype(dtype) for rows in (1, 7, 8, 9)]
     xs.insert(2, xs[1][6:])
     expected = [block(x) for x in xs]
     gathers = _counting_gather_qmm(monkeypatch)
@@ -1439,7 +1440,8 @@ def test_routed_experts_run_on_the_decode_kernels_bitwise(native, dtype, quantiz
             for x, out in zip(xs, expected):
                 gathers.clear()
                 _identical(block(x), out)
-                assert bool(gathers) is (routed not in scopes or x.shape[0] == 8)
+                assert bool(gathers) is (routed not in scopes or x.shape[0] > 8)
+            assert not (scopes == (router, routed) and quantization == (4, "affine", 32) and dtype == mx.bfloat16) or xs[3].shape[0] == 8 and all((monkeypatch.setattr(block, "top_k", tk), monkeypatch.setattr(block, "num_experts", ne), mx.eval(block(bx)), gathers.clear(), mx.eval(block(bx)), (not gathers) is ok)[-1] for bx, tk, ne, ok in ((xs[1], 9, 32, True), (xs[3], 8, 16, False), (xs[1][:5], 13, 32, False))) and (monkeypatch.setattr(block, "top_k", 8) is None) and (monkeypatch.setattr(block, "num_experts", 32) is None)
         assert "_unsloth_moe_routed" not in block.__dict__
 
 
@@ -1805,8 +1807,8 @@ def test_shared_expert_gate_sigmoid_rides_on_the_routing_launch(case, monkeypatc
     block = _expert_block(lm_qwen if case == "lm" else vlm_qwen, (8, "affine", 64), mx.bfloat16)
     if case == "vlm_override":
         block.__class__ = _ScaledShared
-    # decode rows, and the first sorted width, which the routed-experts kernel leaves native
-    xs = [mx.random.normal((rows, 1, 512)).astype(mx.bfloat16) for rows in (1, 7, 8)]
+    # decode rows, 64 routes admitted unsorted (E=32), and 72 routes staying native
+    xs = [mx.random.normal((rows, 1, 512)).astype(mx.bfloat16) for rows in (1, 7, 8, 9)]
     expected = [block(x) for x in xs]
     launches, run, skewed = [], fusion._run_moe_router, [case == "sigmoid_disagrees"]
 
@@ -1823,7 +1825,7 @@ def test_shared_expert_gate_sigmoid_rides_on_the_routing_launch(case, monkeypatc
             for x, out in zip(xs, expected):
                 launches.clear()
                 _identical(block(x), out)
-                assert launches == [case in ("lm", "vlm") and x.shape[0] < 8]
+                assert launches == [case in ("lm", "vlm") and x.shape[0] <= 8]
             skewed[0] = True  # past the probe, the folded scale is what scales the shared expert
             assert mx.array_equal(block(xs[0]), expected[0]).item() is (case not in ("lm", "vlm"))
     finally:
