@@ -172,11 +172,16 @@ def _chunked_grouped_mm(inputs, param, counts, ends, dtype, transpose):
         if ends_device is None:
             ends_device = torch.cumsum(counts, 0, dtype = torch.int32)
         offsets = ends_device[first:last] - row_start
-        if out is None:
+        if out is None and (row_start > 0 or row_end < inputs.shape[0]):
             out = inputs.new_empty((inputs.shape[0], out_dim))
         try:
             weight = _dequantize_chunk(param, first, last, dtype, transpose, counts)
-            out[row_start:row_end] = _grouped_mm(inputs[row_start:row_end], weight, offsets)
+            result = _grouped_mm(inputs[row_start:row_end], weight, offsets)
+            if out is None:
+                # One window holds every row: its GEMM output is the result, as on the single-chunk path.
+                return result
+            out[row_start:row_end] = result
+            del result
         except torch.cuda.OutOfMemoryError:
             if not adaptive:
                 raise
