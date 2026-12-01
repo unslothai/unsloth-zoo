@@ -1691,7 +1691,8 @@ def _qwen4_decode_kernels():
                 if (sg != 0) return;
                 constexpr int pack_factor = get_pack_factor<IBITS, 32>();
                 constexpr int bytes_per_pack = get_bytes_per_pack<IBITS, 32>();
-                constexpr int values_per_thread = pack_factor * 2;
+                constexpr int packs = IBITS == 2 ? 1 : 2;
+                constexpr int values_per_thread = pack_factor * packs;
                 constexpr int block_size = values_per_thread * 32;
                 constexpr int scale_step_per_thread = IGS / values_per_thread;
                 constexpr int in_vec_size = STREAMS * G;
@@ -1699,7 +1700,7 @@ def _qwen4_decode_kernels():
                 constexpr int in_vec_size_g = in_vec_size / IGS;
                 thread float x_thread[values_per_thread];
                 thread float result[STREAMS] = {0};
-                const device uint8_t* ws = (const device uint8_t*)w_inject + lane * 2 * bytes_per_pack;
+                const device uint8_t* ws = (const device uint8_t*)w_inject + lane * packs * bytes_per_pack;
                 const device T* sc = s_inject + lane / scale_step_per_thread;
                 const device T* bs = b_inject + lane / scale_step_per_thread;
                 const threadgroup T* xp = normed_tg + lane * values_per_thread;
@@ -1725,7 +1726,8 @@ def _qwen4_decode_kernels():
             constexpr int results = 4;
             constexpr int pack_factor = get_pack_factor<BITS, 32>();
             constexpr int bytes_per_pack = get_bytes_per_pack<BITS, 32>();
-            constexpr int values_per_thread = pack_factor * 2;
+            constexpr int packs = BITS == 2 ? 1 : 2;
+            constexpr int values_per_thread = pack_factor * packs;
             constexpr int block_size = values_per_thread * 32;
             constexpr int scale_step_per_thread = GS / values_per_thread;
             constexpr int in_vec_size = STREAMS * G;
@@ -1734,7 +1736,7 @@ def _qwen4_decode_kernels():
             thread float x_thread[values_per_thread];
             thread float result[results] = {0};
             const int out_row = tile * (NSG * results) + sg * results;
-            const device uint8_t* ws = (const device uint8_t*)wd + out_row * in_vec_size_w + lane * 2 * bytes_per_pack;
+            const device uint8_t* ws = (const device uint8_t*)wd + out_row * in_vec_size_w + lane * packs * bytes_per_pack;
             const device T* sc = sd + out_row * in_vec_size_g + lane / scale_step_per_thread;
             const device T* bi = bd + out_row * in_vec_size_g + lane / scale_step_per_thread;
             const threadgroup T* xp = normed_tg + lane * values_per_thread;
@@ -1830,11 +1832,13 @@ def _qwen4_qmv(linear, fast):
     call = type(linear).__call__
     if call is not nn.QuantizedLinear.__call__ and call not in _ONE_ROW_STOCK_CALLS:
         return False
-    if (linear.mode != "affine" or linear.bits not in (4, 8) or "bias" in linear
-            or linear.scales.dtype not in _HALF or linear.biases.dtype != linear.scales.dtype):
+    if (linear.mode != "affine" or linear.bits not in (2, 3, 4, 5, 6, 8) or linear.group_size not in (32, 64, 128)
+            or "bias" in linear or linear.scales.dtype not in _HALF or linear.biases.dtype != linear.scales.dtype):
         return False
     N, K = linear.weight.shape[0], linear.weight.shape[1] * 32 // linear.bits
-    aligned = K % ((32 // linear.bits) * 64) == 0
+    if linear.weight.shape[1] * 32 != K * linear.bits or K % linear.group_size:
+        return False
+    aligned = K % (_values_per_thread("affine", linear.bits) * 32) == 0
     # MLX takes qmv_fast for aligned K, qmv_quad for K of 64 or 128; this route also needs whole 8-row tiles.
     return N % 8 == 0 and (aligned if fast else not aligned and K not in (64, 128))
 
@@ -1855,10 +1859,11 @@ def _qwen4_inject_qmv(linear, streams, width, dtype):
     if call is not nn.QuantizedLinear.__call__ and call not in _ONE_ROW_STOCK_CALLS:
         return False
     # MLX 0.32.5 takes qmv_fast for K in whole fast blocks whatever N is.
-    return (linear.mode == "affine" and linear.bits in (4, 8) and "bias" not in linear
+    return (linear.mode == "affine" and linear.bits in (2, 3, 4, 5, 6, 8) and "bias" not in linear
             and linear.scales.dtype == dtype and linear.biases.dtype == dtype
-            and linear.weight.shape == (streams, width * linear.bits // 32) and streams < 8
-            and linear.group_size in (32, 64, 128) and width % (32 // linear.bits * 64) == 0
+            and width * linear.bits % 32 == 0 and linear.weight.shape == (streams, width * linear.bits // 32)
+            and streams < 8 and linear.group_size in (32, 64, 128) and width % linear.group_size == 0
+            and width % (_values_per_thread("affine", linear.bits) * 32) == 0
             and mx.__version__ == "0.32.5")
 
 
@@ -1884,7 +1889,8 @@ def _qwen4_ordered_down_kernel():
                 threadgroup float* parts) {
                 constexpr int PF = get_pack_factor<BITS, 32>();
                 constexpr int BP = get_bytes_per_pack<BITS, 32>();
-                constexpr int VPT = PF * 2;
+                constexpr int PACKS = BITS == 2 ? 1 : 2;
+                constexpr int VPT = PF * PACKS;
                 constexpr int BLOCK = VPT * 32;
                 constexpr int BLOCKS = K / BLOCK;
                 constexpr int KW = K * BP / PF;
@@ -1896,7 +1902,7 @@ def _qwen4_ordered_down_kernel():
                     for (int r = 0; r < 4; ++r) {
                         if (row0 + r < N) {
                             const device uint8_t* wp = (const device uint8_t*)w + (row0 + r) * KW
-                                + block * BLOCK * BP / PF + lane * 2 * BP;
+                                + block * BLOCK * BP / PF + lane * PACKS * BP;
                             const int qi = (row0 + r) * KG + block * BLOCK / GS + lane / STEP;
                             parts[(block * 4 + r) * 32 + lane] = qdot<float, VPT, BITS>(
                                 wp, xt, float(s[qi]), float(b[qi]), sum);
@@ -1923,8 +1929,8 @@ def _qwen4_ordered_down_kernel():
             const uint lane = thread_index_in_simdgroup;
             const uint sg = simdgroup_index_in_threadgroup;
             constexpr int K = STREAMS * G;
-            constexpr int DB = K / ((32 / BITS) * 64);
-            constexpr int IB = K / ((32 / IBITS) * 64);
+            constexpr int DB = K / (get_pack_factor<BITS, 32>() * (BITS == 2 ? 1 : 2) * 32);
+            constexpr int IB = K / (get_pack_factor<IBITS, 32>() * (IBITS == 2 ? 1 : 2) * 32);
             constexpr int MB = DB > IB ? DB : IB;
             threadgroup float parts[MB * 4 * 32];
             x += token * K;
@@ -1994,7 +2000,7 @@ def _qwen4_stream_down_source(reuse = 1):
     if (tile < LR / 8) {
         constexpr int PF = get_pack_factor<BITS, 32>();
         constexpr int BP = get_bytes_per_pack<BITS, 32>();
-        constexpr int VPT = PF * 2, BLOCK = VPT * 32;
+        constexpr int VPT = PF * (BITS == 2 ? 1 : 2), BLOCK = VPT * 32;
         const int n = tile * 8 + sg;
         float result = 0.0f;
         thread float xt[VPT];
@@ -2010,7 +2016,7 @@ def _qwen4_stream_down_source(reuse = 1):
     } else if (INJECT && sg < STREAMS) {
         constexpr int PF = get_pack_factor<IBITS, 32>();
         constexpr int BP = get_bytes_per_pack<IBITS, 32>();
-        constexpr int VPT = PF * 2, BLOCK = VPT * 32;
+        constexpr int VPT = PF * (IBITS == 2 ? 1 : 2), BLOCK = VPT * 32;
         float result = 0.0f;
         thread float xt[VPT];
         for (int base = 0; base < G; base += BLOCK) {
@@ -2488,8 +2494,8 @@ def _qwen4_fast_hc_kernel():
     const uint token = threadgroup_position_in_grid.y;
     const uint tile = threadgroup_position_in_grid.x;
     const uint worker = thread_position_in_threadgroup.x;
-    constexpr int PACK = 32 / BITS;
-    constexpr int STEP = PACK * 2;
+    constexpr int PF = get_pack_factor<BITS, 32>();
+    constexpr int BP = get_bytes_per_pack<BITS, 32>();
     constexpr int PIECES = LR / STEP;
     constexpr int FEATURES = OUT / STREAMS;
     constexpr int STRIDE = OUT + 1;
@@ -2521,7 +2527,7 @@ def _qwen4_fast_hc_kernel():
         const int k = piece * STEP;
         float values[STEP];
         const float total = load_vector_tg<T, float, STEP, BITS>(activated + k, values);
-        const device uint8_t* codes = (const device uint8_t*)w + row * LR * BITS / 8 + k * BITS / 8;
+        const device uint8_t* codes = (const device uint8_t*)w + row * (LR * BP / PF) + (k / PF) * BP;
         const int group = row * (LR / GS) + k / GS;
         sums[piece * STRIDE + local] = qdot<float, STEP, BITS>(codes, values, float(s[group]), float(b[group]), total);
     }
@@ -2550,25 +2556,50 @@ def _qwen4_fast_hc_plan(module):
     down, up = module.input_mix_weight_down, module.input_mix_weight_up
     inject = "block_inject_weight" in module
     projection = module.block_inject_weight if inject else None
+    g, streams, lr = module.hidden_size, module.hc_count, down.weight.shape[0]
+    affine_bits, affine_groups = (2, 3, 4, 5, 6, 8), (32, 64, 128)
     if (exact is None or exact.bounded is None or module.training or exact.dtype != mx.bfloat16
-            or (module.hidden_size, module.hc_count, down.weight.shape[0]) != (2560, 4, 320)
-            or (down.bits, down.group_size, up.bits, up.group_size) != (4, 32, 4, 32)
-            or inject and not _qwen4_inject_qmv(projection, 4, 10240, mx.bfloat16)
+            or streams != 4 or g % 512 or exact.width != streams * g
+            or down.mode != "affine" or up.mode != "affine"
+            or down.bits not in affine_bits or down.group_size not in affine_groups
+            or up.bits not in affine_bits or up.group_size not in affine_groups
+            or streams * g * down.bits % 32 or down.weight.shape != (lr, streams * g * down.bits // 32)
+            or down.scales.shape != (lr, streams * g // down.group_size)
+            or down.biases.shape != down.scales.shape
+            or lr * up.bits % 32 or up.weight.shape != (streams * g, lr * up.bits // 32)
+            or lr % up.group_size or up.scales.shape != (streams * g, lr // up.group_size)
+            or up.biases.shape != up.scales.shape
+            or inject and (not _qwen4_inject_qmv(projection, streams, streams * g, mx.bfloat16)
+                           or projection.scales.shape != (streams, streams * g // projection.group_size)
+                           or projection.biases.shape != projection.scales.shape)
             or _qwen4_fast_hc_kernel() is None):
         return None
+    pf = _values_per_thread("affine", up.bits, False)
+    step = pf * 2 if lr % (pf * 2) == 0 and up.group_size % (pf * 2) == 0 else pf
+    out, threads = 64, 320
+    if lr % step or up.group_size % step or (g * streams) % out:
+        return None
+    pieces = lr // step
+    if pieces * (out + 1) * 4 + lr * 2 + out * 4 > 32768:
+        return None
     unused = mx.zeros((8,), mx.bfloat16)
-    constants = [_qwen4_scalar(1.0 / 2560, mx.float32), _qwen4_scalar(module.hc_norm.eps, mx.float32)]
-    template = [("T", mx.bfloat16), ("G", 2560), ("STREAMS", 4), ("LR", 320), ("BITS", 4),
-                ("GS", 32), ("INJECT", inject)]
-    key = (inject, projection.bits if inject else 4, projection.group_size if inject else 32)
+    constants = [_qwen4_scalar(1.0 / g, mx.float32), _qwen4_scalar(module.hc_norm.eps, mx.float32)]
+    base_template = [("T", mx.bfloat16), ("G", g), ("STREAMS", streams), ("LR", lr), ("INJECT", inject)]
+    down_quant = (down.bits, down.group_size)
+    up_quant = (up.bits, up.group_size)
+    inj_quant = (projection.bits, projection.group_size) if inject else None
+    key = (g, streams, lr, down_quant, up_quant, inj_quant)
 
     kernels = _qwen4_stream_kernels()
     mix = _qwen4_fast_hc_kernel()
     norm_down = {1: kernels[0], 2: _qwen4_fast_hc_down(2), 4: _qwen4_fast_hc_down(4)}
     if any(kernel is None for kernel in norm_down.values()):
         return None
-    down_template = [*template, ("IBITS", key[1]), ("IGS", key[2])]
-    up_template = [*template, ("OUT", 64), ("THREADS", 320)]
+    down_template = [*base_template, ("BITS", down.bits), ("GS", down.group_size),
+                     ("IBITS", inj_quant[0] if inject else 4), ("IGS", inj_quant[1] if inject else 32)]
+    up_template = [*base_template, ("BITS", up.bits), ("GS", up.group_size),
+                   ("STEP", step), ("OUT", out), ("THREADS", threads)]
+    tiles = (g * streams) // out
 
     def launch(x, folded):
         rows = x.size // x.shape[-1]
@@ -2577,27 +2608,30 @@ def _qwen4_fast_hc_plan(module):
             return None
         n, d, u = module.hc_norm, module.input_mix_weight_down, module.input_mix_weight_up
         branch, weights, hidden = folded or (unused, unused, x)
-        reuse = 1 if rows < 3 else 2 if rows <= 4 else 4
+        reuse = 4 if rows > 4 else 2 if rows >= 3 else 1
         row_template = [] if reuse == 1 else [("NSG", 8), ("THREADS", 256), ("ROWS", reuse)]
         normed, parts, h = norm_down[reuse](
             inputs = [hidden, branch, weights, n.weight, *constants, d.weight, d.scales, d.biases,
                       *((projection.weight, projection.scales, projection.biases) if inject else (unused,) * 3)],
             template = [*down_template, *row_template, ("FOLD", folded is not None)],
-            grid = (256, 4 * (320 // (8 * reuse) + inject), rows), threadgroup = (256, 1, 1),
-            output_shapes = [x.shape, (rows, 4, 324), x.shape if folded else (1,)],
+            grid = (256, streams * (lr // (8 * reuse) + inject), rows), threadgroup = (256, 1, 1),
+            output_shapes = [x.shape, (rows, streams, lr + streams), x.shape if folded else (1,)],
             output_dtypes = [x.dtype, mx.float32, x.dtype])
         mixed, injection = mix(
             inputs = [parts, normed, u.weight, u.scales, u.biases],
-            template = up_template, grid = (320 * 160, rows, 1),
-            threadgroup = (320, 1, 1), output_shapes = [(*x.shape[:-1], 2560),
-                                                       (*x.shape[:-1], 4) if inject else (1,)],
+            template = up_template, grid = (threads * tiles, rows, 1),
+            threadgroup = (threads, 1, 1), output_shapes = [(*x.shape[:-1], g),
+                                                             (*x.shape[:-1], streams) if inject else (1,)],
             output_dtypes = [x.dtype] * 2)
         output = (mixed, h if folded else x, injection) if inject else mixed
         if verdict_key not in _QWEN4_FAST_HC_VERDICTS:
             _staged_ready()
             try:
                 leaves = output if inject else (output,)
-                good = _settled(all(bool(mx.all(mx.isfinite(value)).item()) for value in leaves))
+                good = _settled(
+                    all(bool(mx.all(mx.isfinite(value)).item()) for value in leaves)
+                    and (not inject or bool(mx.all((injection >= 0) & (injection <= 2)).item()))
+                )
             except (RuntimeError, ValueError) as error:
                 _unless_failed_buffer(error)
                 return None
@@ -2612,12 +2646,12 @@ def _qwen4_fast_hc_plan(module):
 def _qwen4_fast_hc_read(forward, module, x):
     fallback = forward._unsloth_qwen4_fast_hc_native
     plan = vars(module).get("_unsloth_qwen4_fast_hc_plan")
-    rows = x.size // x.shape[-1] if x.ndim == 3 and x.shape[-1] == 10240 else 0
+    exact = vars(module).get("_unsloth_qwen4_decode_plan")
+    rows = x.size // x.shape[-1] if exact is not None and x.ndim == 3 and x.shape[-1] == exact.width else 0
     if (plan is None or not getattr(_VERIFY_STATE, "lane", False) or module.training
             or not module.input_mix_weight_down.__dict__.get("_unsloth_lane_verify_scopes")
             or not 0 < rows <= 9 or x.dtype != mx.bfloat16):
         return fallback(module, x)
-    exact = module._unsloth_qwen4_decode_plan
     pending = _qwen4_pending_inject(x) if exact.fold else None
     folded = ((pending[0], pending[2], pending[1])
               if pending is not None and pending[2].shape[-1] == exact.streams else None)
