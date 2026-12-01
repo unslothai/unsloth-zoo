@@ -79,6 +79,7 @@ def test_peer_writable_extension_cache_is_not_loaded(tmp_path, monkeypatch):
 
 def test_private_cache_is_reused_without_rebuild(tmp_path, monkeypatch):
     base = tmp_path / "ext"
+    (base / "unsloth_cpu_sr").mkdir(parents = True, mode = 0o755)  # a cache made before this check
     monkeypatch.setenv("TORCH_EXTENSIONS_DIR", str(base))
     loaded, built = [], []
     monkeypatch.setattr(native, "_build", lambda path: (built.append(path), open(path, "wb").close()))
@@ -89,3 +90,4 @@ def test_private_cache_is_reused_without_rebuild(tmp_path, monkeypatch):
     native._load.cache_clear()
     assert len(built) == 1 and len(loaded) == 2 and loaded[0] == loaded[1]
     assert loaded[0].startswith(str(base / "unsloth_cpu_sr") + os.sep)
+    assert (os.stat(base / "unsloth_cpu_sr").st_mode & 0o777) == 0o700

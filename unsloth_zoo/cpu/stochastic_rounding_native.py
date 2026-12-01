@@ -297,7 +297,8 @@ def _build(path):
 
 def _trusted_dir(path):
     """Ours, not a symlink, and no non-sticky ancestor another account owns and others can write (such an
-    ancestor lets them swap the folder, or plant the .so we load); the leaf is clamped to 0700."""
+    ancestor lets them swap the folder, or plant the .so we load); the leaf is clamped to 0700.
+    A same-owner group-writable ancestor is accepted: umask 002 (user private groups) makes ~/.cache 0775."""
     import stat
     try:
         st = os.lstat(path)
@@ -311,8 +312,8 @@ def _trusted_dir(path):
             if os.path.dirname(current) == current:
                 break
             current = os.path.dirname(current)
-        if stat.S_IMODE(st.st_mode) & 0o022:
-            os.chmod(path, 0o700)
+        if stat.S_IMODE(st.st_mode) & 0o077:
+            os.chmod(path, 0o700)  # no traversal either: a peer-writable .so inside cannot be reached
         return True
     except OSError:
         return False
