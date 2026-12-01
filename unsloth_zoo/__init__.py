@@ -188,8 +188,9 @@ if os.environ.get("UNSLOTH_ENABLE_LOGGING", "0") == "1":
     os.environ["HF_HUB_VERBOSITY"] = "info"
 
 # More logging for Triton
-os.environ["TRITON_DISABLE_LINE_INFO"] = "1" # Reduces Triton binary size
-os.environ["TRITON_FRONT_END_DEBUGGING"] = "0" # Disables debugging
+# setdefault: a user's value wins.
+os.environ.setdefault("TRITON_DISABLE_LINE_INFO", "1") # Reduces Triton binary size
+os.environ.setdefault("TRITON_FRONT_END_DEBUGGING", "0") # Disables debugging
 
 if (os.environ.get("UNSLOTH_ENABLE_LOGGING", "0") == "1") or \
     (os.environ.get("UNSLOTH_COMPILE_DEBUG", "0") == "1"):

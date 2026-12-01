@@ -30,7 +30,7 @@ def mapping(monkeypatch):
     monkeypatch.setitem(AttentionInterface._global_mapping, "sdpa", original)
     monkeypatch.setattr(sdpa_attention, "sdpa_attention_forward", original)
     monkeypatch.setattr(ops, "SDPA_CAUSAL_PAD_ENGAGED", [0])
-    monkeypatch.setattr(ops, "_CAUSAL_PAD_LAST", [None, None])
+    monkeypatch.setattr(ops, "_CAUSAL_PAD_EPOCH", [0], raising = False)
     monkeypatch.delenv("UNSLOTH_CPU_SDPA_CAUSAL_PAD", raising = False)
     return ALL_ATTENTION_FUNCTIONS, original
 
@@ -70,10 +70,36 @@ def test_mask_detection():
     assert not _is_causal_right_pad_mask(hole, seq, seq)
     assert not _is_causal_right_pad_mask(mask.float(), seq, seq)
     assert not _is_causal_right_pad_mask(mask[:, :, -1:], 1, seq)
-    # A cached verdict must not outlive an in-place edit of the mask.
+    # A stamped verdict does not outlive an explicit invalidation or an optimizer step.
+    from unsloth_zoo.cpu import ops
     assert _is_causal_right_pad_mask(mask, seq, seq)
     mask[0, 0, 5, 3] = False
+    ops.invalidate_causal_pad_verdicts()
     assert not _is_causal_right_pad_mask(mask, seq, seq)
+
+
+def test_mask_verdict_is_not_keyed_on_version_or_identity(mapping, monkeypatch):
+    # R: no per-forward cache keyed on _version / identity. One check per mask per epoch.
+    from unsloth_zoo.cpu import ops
+    seq = 600
+    mask, _ = _mask([600, 571], seq)
+    checks = []
+    real_equal = torch.equal
+    monkeypatch.setattr(torch, "equal", lambda a, b: checks.append(1) or real_equal(a, b))
+    assert ops._is_causal_right_pad_mask(mask, seq, seq)
+    n = len(checks)
+    mask.mul_(True)  # bumps _version, same contents: a later layer of the same forward
+    for _ in range(3):
+        assert ops._is_causal_right_pad_mask(mask, seq, seq)
+    assert len(checks) == n
+    ops.invalidate_causal_pad_verdicts()
+    assert ops._is_causal_right_pad_mask(mask, seq, seq)
+    assert len(checks) == 2 * n
+    # An optimizer step (the next batch) also rechecks.
+    assert ops.patch_cpu_sdpa_causal_right_pad() is True
+    torch.optim.SGD([torch.nn.Parameter(torch.zeros(1))], lr = 0.0).step()
+    assert ops._is_causal_right_pad_mask(mask, seq, seq)
+    assert len(checks) == 3 * n
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
