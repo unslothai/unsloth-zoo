@@ -352,6 +352,16 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
             tl.store(p_ht, b_h4.to(p_ht.dtype.element_ty), mask=m_ht)
 
 
+# Unsloth: backported from fla PR #1873. Multi-stage configs with fp32 K > 128 need more shared
+# memory than an A100 has; offer single-stage configs only there.
+def _prune_bwd_dhu_configs(configs, named_args, **kwargs):
+    args = {**named_args, **kwargs}
+    single_stage = not check_shared_mem('ampere') or (
+        args['K'] > 128 and args['q'].dtype == torch.float32 and not check_shared_mem('hopper')
+    )
+    return [config for config in configs if (config.num_stages == 1) == single_stage]
+
+
 @triton.heuristics({
     'USE_G': lambda args: args['g'] is not None,
     'USE_GK': lambda args: args['gk'] is not None,
@@ -363,10 +373,11 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     configs=[
         triton.Config({'BV': BV}, num_warps=num_warps, num_stages=num_stages)
         for num_warps in [2, 4]
-        for num_stages in ([2, 3, 4] if check_shared_mem('ampere') else [1])
+        for num_stages in ([2, 3, 4, 1] if check_shared_mem('ampere') else [1])
         for BV in ([32, 64] if check_shared_mem('ada') else [32])
     ],
     key=['H', 'HV', 'K', 'V', 'BT', 'BV', 'USE_G', 'STATE_V_FIRST'],
+    prune_configs_by={'early_config_prune': _prune_bwd_dhu_configs},
     use_cuda_graph=USE_CUDA_GRAPH,
     **autotune_cache_kwargs,
 )
