@@ -14,8 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""vLLM keeps a same-dtype tensor's storage, then optimize() does lora_b *= alpha / r in place on the live adapter."""
-
 import types
 
 import pytest

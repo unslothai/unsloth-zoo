@@ -102,9 +102,7 @@ def _drop_stacked_weight_maps(mapper):
 pass
 
 def _tensors_vllm_may_scale(tensors, lora_dtype):
-    """vLLM's from_lora_tensors keeps a tensor's storage when `.to(device = None, dtype = lora_dtype)` is a no-op,
-    then optimize() does `lora_b *= alpha / r` in place: a live 16-bit adapter would be rescaled on every load.
-    Copy exactly those lora_B tensors (lora_A is only read); a cast (fp32 adapter, 16-bit engine) already copies."""
+    """Copy tensors vLLM would alias, except A matrices: its optimize() scales lora_B in place on the live adapter."""
     if os.environ.get("UNSLOTH_VLLM_LORA_TENSORS_COPY", "1") == "0": return tensors
     if isinstance(lora_dtype, str): lora_dtype = getattr(torch, lora_dtype, None)
     def aliased(name, tensor):
