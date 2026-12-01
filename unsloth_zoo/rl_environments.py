@@ -1147,6 +1147,7 @@ def _run_in_subprocess(func, seconds, args, kwargs, *, start_method="spawn", kil
             except Exception:
                 pass
 
+    generated = any(_is_generated_code(v) for v in (*args, *(kwargs or {}).values()))
     proc = ctx.Process(target=_child, args=(child_conn, func, args, kwargs))
     proc.daemon = False
     proc.start()
@@ -1154,8 +1155,14 @@ def _run_in_subprocess(func, seconds, args, kwargs, *, start_method="spawn", kil
 
     try:
         if parent_conn.poll(seconds):
-            kind, payload = parent_conn.recv()
-            proc.join()
+            data = parent_conn.recv_bytes()
+            # Alive after replying means stuck past the deadline (e.g. an exit finalizer): kill it.
+            proc.join(kill_grace)
+            if proc.is_alive():
+                proc.kill()
+                proc.join()
+            # Generated replies use the restricted unpickler: a generated __reduce__ would run here past the deadline.
+            kind, payload = (_result_loads if generated else pickle.loads)(data)
             if kind == "ok":
                 return payload
             else:
@@ -1348,6 +1355,33 @@ def _call_in_catch_all_helper(fn, deadline, seconds, args, kwargs):
     if not ok:
         raise value
     return value
+pass
+
+def _is_generated_code(value):
+    return isinstance(value, types.FunctionType) and value.__code__.co_filename == "<user_code>"
+pass
+
+_RESULT_GLOBALS = frozenset(
+    [("builtins", name) for name in _INERT_GLOBALS | {"bool", "bytes", "dict", "float", "int", "list", "str", "tuple"}]
+    + [(module, name) for module in ("numpy.core.multiarray", "numpy._core.multiarray") for name in ("_reconstruct", "scalar")]
+    # Protocol 5 (Python 3.14 default) rebuilds contiguous arrays with _frombuffer.
+    + [(module, "_frombuffer") for module in ("numpy.core.numeric", "numpy._core.numeric")]
+    + [("numpy", "ndarray"), ("numpy", "dtype")]
+    + [("collections", name) for name in ("Counter", "OrderedDict", "defaultdict", "deque")]
+)
+
+class _ResultUnpickler(pickle.Unpickler):
+    def find_class(self, module, name):
+        if (module, name) in _RESULT_GLOBALS:
+            return super().find_class(module, name)
+        raise pickle.UnpicklingError(
+            f"Unsloth: a function given generated code may only return plain data, numpy arrays and "
+            f"builtin exceptions from the process backend, not {module}.{name}"
+        )
+pass
+
+def _result_loads(data):
+    return _ResultUnpickler(io.BytesIO(data)).load()
 pass
 
 def _stop_generated_code_at_deadline(value, deadline, seconds):
