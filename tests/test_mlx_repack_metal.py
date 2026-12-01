@@ -822,8 +822,23 @@ def test_repack_setup_uses_one_head_and_repacked_boundaries(monkeypatch, caplog)
         assert all(np.array_equal(clone[name].view(mx.uint8), value)
                    for name, value in zip(repack.STOCK_FIELDS, original_bytes, strict=True))
         assert repack.read_record(head).weight is snapshot.weight
+    mlp = nn.Module()
+    mlp.gate_proj = mlp.up_proj = mlp.down_proj = head
+    captured = ane._sources(mlp)
+    sources = tuple(ane._weak_source(*source) for source in captured)
+    bank = SimpleNamespace(sources=[sources], users=0, program=SimpleNamespace(request=lambda *_: None))
+    split = ane._Split(mlp, 32, 64, SimpleNamespace(input=None, output=None), bank)
+    assert split.hidden == snapshot.shape[0]
+    assert ane._rerouted(ane._route(mlp, 64), "stock/stock/stock")
+    remainder = split.rest[0]
+    inputs = mx.broadcast_to(x[0, :1], (33, 512))
+    remainder_before_cast = remainder(inputs, snapshot.weight)
+    assert mx.allclose(remainder_before_cast, stock(inputs)[:, 32:], rtol=0.01, atol=0.002).item()
     model.set_dtype(mx.float16, predicate=lambda dtype: dtype == mx.bfloat16)
     assert head.scales.dtype == mx.float16 and head.weight.dtype == mx.uint32
+    expected = mx.dequantize(*original, group_size=64, bits=3).astype(mx.float32)
+    assert mx.array_equal(ane._dequantized(captured[0]), expected).item()
+    assert mx.array_equal(remainder(inputs, snapshot.weight), remainder_before_cast).item()
     head.set_dtype(mx.bfloat16)
     repack.repack_target(model)
     assert head is draft.lm_head and type(head) is nn.QuantizedLinear
