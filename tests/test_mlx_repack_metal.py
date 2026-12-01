@@ -233,6 +233,16 @@ def test_repack_rank_sees_only_accurate_routes(monkeypatch):
 
 
 @nax_only
+@pytest.mark.parametrize("n,deep", [(64, True), (512, True), (1024, False)])
+def test_repack_calibration_orders_readers_by_input_depth(monkeypatch, n, deep):
+    stock = mx.quantize(mx.random.normal((n, 512), key=mx.random.key(3)).astype(mx.bfloat16), group_size=64, bits=3)
+    seen = []
+    monkeypatch.setattr(repack, "_choose_route", lambda *args, deep, **kwargs: seen.append(deep))
+    assert repack._calibrate(stock, repack.record_pack(stock, 3), n, 8, 3) is None
+    assert seen and set(seen) == {deep}
+
+
+@nax_only
 def test_repack_calibration_reuses_only_the_route(monkeypatch, tmp_path):
     calls = []
     route = (4, "interleave", "spread", "inline", 32)
@@ -270,6 +280,32 @@ def test_repack_calibration_reuses_only_the_route(monkeypatch, tmp_path):
             assert repack.cached("shape", lambda: 2) == 2
             repack._READY.clear()
             assert repack.cached("shape", lambda: 0) == 2
+
+
+@nax_only
+@pytest.mark.parametrize("bad_width", [1, 3])
+def test_cached_six_bit_route_rechecks_exact_widths(monkeypatch, bad_width):
+    x = mx.ones((4, 768), mx.bfloat16)
+    biases = mx.zeros((64, 12), x.dtype)
+    biases[:, mx.array([0, 2, 4])] = mx.array([2**25, 1, -(2**25)], x.dtype)
+    source = mx.zeros((64, 144), mx.uint32), mx.zeros_like(biases), biases
+    route = ("row_qmv_inline",)
+    profile = repack.RepackProfile(route, route, route, route, one=1, exact=(route,) * 3)
+    monkeypatch.setattr(repack, "_inputs", lambda *_: x)
+    monkeypatch.setattr(repack, "cached", lambda *_: profile)
+    record = repack._convert(source, 6)
+    # MLX 0.32.4 aligns 6-bit fast QMV at 256. Drop the zero tail to exercise its four-value reduction.
+    cancelled = repack._stock_one(x[:1, :640], (source[0][:, :120], source[1][:, :10], biases[:, :10]), 6)
+    project = repack.record_project_rows
+    monkeypatch.setattr(repack, "record_project_rows", lambda x, *args, **kw: (
+        mx.broadcast_to(cancelled, (len(x), 64)) if len(x) == bad_width else project(x, *args, **kw)))
+    monkeypatch.setattr(inference, "_exact_verify_class", inference._exact_verify_class.__wrapped__)
+    with repack._stock_baselines(source, 6) as (_, expected):
+        for m in range(1, 5):
+            assert repack._same_bits(repack.record_project_rows(x[:m], record, 64, 6, profile), expected(x[:m])) == (m != bad_width)
+    for chosen in (None, repack.RepackProfile(*[repack._ROW_QMV] * 4)):   # these weights choose their own reader
+        monkeypatch.setattr(repack, "_calibrate", lambda *a, **k: chosen)
+        assert (repack.prepare_record(source, 6) or (None, None))[1] is chosen
 
 
 @pytest.mark.parametrize("bits", [2, 3, 4, 5, 6, 8])
@@ -1020,6 +1056,35 @@ def test_head_tile_checks_shortlist_outputs_past_the_verify_widths(monkeypatch, 
 
 
 @nax_only
+@pytest.mark.parametrize("case", ["lane", "small", "error", "exact"])
+def test_tile_calibration_offers_small_rows_through_width_eight(monkeypatch, case):
+    stock = nn.QuantizedLinear(512, 64, bias=False, bits=4).eval()
+    source = mx.quantize(mx.ones((64, 512), mx.bfloat16), group_size=64, bits=4)
+    stock.update(dict(zip(repack.STOCK_FIELDS, source)))
+    tile = repack.RepackedLinear(matmul.lane_pack(*source, 64), mx.bfloat16)
+    monkeypatch.setattr(inference, "_LANE_LOW_ROWS", 32 if case == "exact" else 4)
+    monkeypatch.setattr(repack, "_inputs", lambda k, dtype: mx.full((32, k), case != "exact", dtype))
+    seen = []
+    def observe(p, x, m):
+        seen.append(m)
+        return mx.full((m, p.repacked.shape[0]), x.shape[1], x.dtype)
+    def sample(m, tile, x, use_small):
+        if (case == "error" and m == 16) or (case == "small" and m in (6, 8) and not use_small):
+            return mx.zeros((m, 64), x.dtype)
+        if case == "exact" and m == 24:
+            return mx.full((m, 64), 0x8000, mx.uint16).view(x.dtype)
+        return tile._small_row_product(x, m) if use_small else stock(x)
+    monkeypatch.setattr(repack, "_tile_sample", sample)
+    monkeypatch.setattr(repack.RepackedLinear, "_small_row_product", observe)
+    mask = (1 << 6) | (1 << 8) if case == "small" else 0
+    assert repack._calibrate_tile(stock, tile, source, False) == (None if case in ("error", "exact") else mask)
+    assert seen == ([6, 8] if case == "small" else [])
+    monkeypatch.setattr(repack, "cached", lambda *_: mask)
+    monkeypatch.setattr(repack.RepackedLinear, "from_stock", classmethod(lambda *_: tile))
+    assert (repack._prepare_tile(stock, source, 64, 8, mx.bfloat16, False) is None) is (case in ("error", "exact"))
+
+
+@nax_only
 @pytest.mark.parametrize("failure", [None, "owner", "narrow", "mixed"])
 def test_grouped_publication_admits_by_launch_outputs_and_rolls_back_as_a_unit(monkeypatch, failure):
     class Verifier:
@@ -1322,3 +1387,105 @@ def test_repack_session_keeps_per_weight_record_accuracy_and_half_codebooks(monk
             repack._repack_one(p, wide_owners, head=False)
     assert all(type(p) is repack.RepackedRecordLinear for p in wide_projs) and wide_ns == [8192, 8192]
     assert repack._REPACK_SESSION.get() is None
+
+
+@nax_only
+def test_batched_probes_and_stock_prefix_row_cache(monkeypatch):
+    # _settled_batch synchronizes only on mismatch.
+    syncs = [0]
+    orig_sync = mx.synchronize
+    monkeypatch.setattr(mx, "synchronize", lambda: (syncs.__setitem__(0, syncs[0] + 1), orig_sync())[1])
+    a = mx.array([1, 2], mx.uint16)
+    assert repack._settled_batch([mx.array_equal(a, a)]) == [True] and syncs[0] == 0
+    assert repack._settled_batch([mx.array_equal(a, a), mx.array_equal(a, a + 1)]) == [True, False] and syncs[0] == 1
+
+    # _stock_prefix_cache reuses verified lane_qmm prefixes and incremental fp32 reference rows.
+    p = nn.QuantizedLinear(512, 128, bias=False, bits=4).eval().freeze()
+    p.set_dtype(mx.bfloat16)
+    source = (p.weight, p.scales, p.biases)
+    x = repack._inputs(512, mx.bfloat16)
+    mx.eval(*source, x)
+    with repack._optional_repack():
+        token = matmul.fast_lane_verify.set(True)
+        try:
+            with repack._stock_baselines(source, 4) as (_, sample_stock):
+                direct = [sample_stock(x[:m]) for m in range(1, 33)]
+                mx.eval(*direct)
+            inference._PACKING_VERDICTS.get().clear()
+            with repack._stock_baselines(source, 4) as (_, sample_stock):
+                stock_calls = [0]
+                def counted(v):
+                    stock_calls[0] += 1
+                    return sample_stock(v)
+                row_qmm = [0]
+                orig_qmm = mx.quantized_matmul
+                def counted_qmm(a, *args, **kwargs):
+                    if a.dtype == mx.float32 and a.shape[0] == 1:
+                        row_qmm[0] += 1
+                    return orig_qmm(a, *args, **kwargs)
+                monkeypatch.setattr(mx, "quantized_matmul", counted_qmm)
+                stock_at = repack._stock_prefix_cache(counted, x, source, 128, 512, 4, 64)
+                got = [stock_at(m) for m in range(1, 33)]
+                mx.eval(*got)
+        finally:
+            matmul.fast_lane_verify.reset(token)
+    assert stock_calls[0] < 16
+    assert row_qmm[0] == 64
+    assert inference._NATIVE_ROW_CACHE.get() is None
+    for m, (g, d) in enumerate(zip(got, direct, strict=True), 1):
+        assert repack._same_bits(g, d), f"mismatch at m={m}"
+
+    # Batched prefill_prepare drops a row whose packed product differs while keeping valid rows.
+    tile = repack.RepackedLinear.from_stock(p)
+    assert tile is not None
+    key = repack.prefill_key(tile, mx.bfloat16)
+    monkeypatch.setattr(repack, "_verified", {})
+    monkeypatch.setattr(repack, "_checked_until", {})
+    wide = mx.random.normal((16, 512), key=mx.random.key(7)).astype(mx.bfloat16)
+    repack.prefill_prepare(tile, wide, source)
+    clean = repack._verified[key]
+    assert clean
+    bad_row = next(iter(sorted(clean)))
+    orig_prod = repack._prefill_product
+    monkeypatch.setattr(repack, "_prefill_product", lambda v, *a, **kw: (
+        orig_prod(v, *a, **kw) + 1 if v.shape[0] == bad_row else orig_prod(v, *a, **kw)))
+    monkeypatch.setattr(repack, "_verified", {})
+    monkeypatch.setattr(repack, "_checked_until", {})
+    repack.prefill_prepare(tile, wide, source)
+    assert bad_row not in repack._verified[key] and repack._verified[key] == clean - {bad_row}
+
+    # _tile_packed_buckets cuts 28 packed launches to geometry buckets with bit-identical slices.
+    buckets = repack._tile_packed_buckets(range(5, 33), x, tile, 0)
+    assert len(buckets) <= 8 and sum(len(ms) for ms, _ in buckets) == 28
+    for ms, full in buckets:
+        for m in ms:
+            assert repack._same_bits(full[:m], matmul.lane_packed_qmms(x[:m], [tile.repacked], 64, bits=4, record=False)[0])
+
+    # _calibrate_routes resolves _stock_prefix_cache verdict keys under fast_lane_verify=True (codes_guarded).
+    gp = nn.QuantizedLinear(4096, 128, bias=False, bits=3).eval().freeze()
+    gp.set_dtype(mx.bfloat16)
+    g_src = (gp.weight, gp.scales, gp.biases)
+    g_rec = repack.record_pack(g_src, 3, group_size=64)
+    mx.eval(*g_src, g_rec)
+    with repack._optional_repack():
+        verdicts = inference._packing_cache(inference._NAX_QMM_VERIFIED)
+        rkey_plain = inference._small_m_runtime_key(inference._LANE_QMM_ROUTE, 15, 128, 4096, 64, 3, mx.bfloat16, False)
+        tok = matmul.fast_lane_verify.set(True)
+        try:
+            rkey_guarded = inference._small_m_runtime_key(inference._LANE_QMM_ROUTE, 15, 128, 4096, 64, 3, mx.bfloat16, False)
+        finally:
+            matmul.fast_lane_verify.reset(tok)
+        assert rkey_guarded != rkey_plain and rkey_guarded[6][1] == "codes_guarded"
+        for expected_seen, plain_v, guarded_v in ((set(range(9, 16)), True, False), ({15}, None, True)):
+            verdicts.clear()
+            if plain_v is not None:
+                verdicts[rkey_plain] = plain_v
+            verdicts[rkey_guarded] = guarded_v
+            seen_9_15 = set()
+            with repack._stock_baselines(g_src, 3) as (_, g_stock):
+                def tracked(v):
+                    if 9 <= len(v) <= 15:
+                        seen_9_15.add(len(v))
+                    return g_stock(v)
+                assert repack._calibrate_routes(g_src, g_rec, 128, 64, 3, False, tracked, 64) is not None
+            assert seen_9_15 == expected_seen
