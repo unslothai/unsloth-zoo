@@ -142,6 +142,21 @@ def _vram_direct_decode():
     return os.environ.get("UNSLOTH_OFFLOAD_VRAM_DIRECT", "1").strip().lower() not in ("0", "false", "no", "off")
 
 
+_SHARED_SLOTS_ENV = "UNSLOTH_OFFLOAD_SHARED_SLOTS"
+
+
+def _shared_slots_enabled():
+    return os.environ.get(_SHARED_SLOTS_ENV, "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+class _Slab(dict):
+    __slots__ = ()
+
+
+class _SlabSlot(tuple):
+    """(bufs, views) of one layout over a _Slab, which is kept as `raw`."""
+
+
 # fp8 disk-tier blocks (weights plus their scales) are entropy coded byte by byte (about 0.83x raw) unless this is 0
 # (or UNSLOTH_BLOCK_SWAP_CODEC=v1, which keeps only the fixed-width bf16 format).
 _FP8_COMPRESS_ENV = "UNSLOTH_OFFLOAD_DISK_COMPRESS_FP8"
@@ -658,7 +673,7 @@ class _Block:
                  "pending", "layout", "sizes", "src", "empties", "host_buf", "home",
                  "t_copy", "copy_open", "copy_pending", "marks", "mark_open", "codec", "decoders",
                  "disk", "disk_store", "disk_runs", "disk_state", "disk_ready", "disk_futs", "stage", "tier",
-                 "fences", "auto_region")
+                 "fences", "auto_region", "pkey")
 
     def __init__(self, layer, streams, device, shared = ()):
         self.params, self.host, self.devices = [], [], []
@@ -696,6 +711,7 @@ class _Block:
         self.codec, self.decoders = {}, None
         self.home = self.devices[0] if self.devices else None
         self.sig = tuple((tuple(p.shape), p.dtype, d, off) for p, d, off in zip(self.params, self.devices, self.layout))
+        self.pkey = self.sig
         self.disk, self.disk_store, self.disk_runs, self.disk_state = None, None, (), 0
         self.auto_region = None
         self.disk_ready, self.disk_futs, self.stage, self.tier = {}, None, None, None
@@ -1354,6 +1370,7 @@ class BlockSwap:
             # One canonical key: params report cuda:N, so a bare "cuda" would split peaks and homes in two.
             self.device = torch.device("cuda", torch.cuda.current_device())
         self.blocks = [_Block(layer, self.streams, self.device, shared) for layer in swapped]
+        self._plan_pools()
         self._disk_tier, self._to_spill, self._disk_seen, self._disk_decoders = None, set(), {}, {}
         # Every card a block's frozen weights land on gets slots, not only its home card.
         self._peak_devs = sorted({torch.device(dv) for b in self.blocks for dv in (*b.sizes, b.home) if dv is not None
@@ -1523,9 +1540,9 @@ class BlockSwap:
                       "memory; the rest is copied from pageable memory, several times slower. Free host RAM "
                       "or lower offload_layers for full speed.")
 
-            sigs = [b.sig for b in self.blocks]
-            for sig in set(sigs):
-                self.free[sig] = [self._new_slot(sig) for _ in range(min(self.depth + 1, sigs.count(sig)))]
+            keys = [_pool_key(b) for b in self.blocks]
+            for key in set(keys):
+                self.free[key] = [self._new_slot(key) for _ in range(min(self.depth + 1, keys.count(key)))]
 
             self._arm(forward = True)
             if self._auto:
@@ -1705,7 +1722,7 @@ class BlockSwap:
             # mandatory slot pool would not fit together (counting what packing frees on that card), stay raw.
             per_sig = {}
             for b in self.blocks:
-                per_sig.setdefault(b.sig, [0, b.sizes])[0] += 1
+                per_sig.setdefault(_pool_key(b), [0, self._slot_sizes(_pool_key(b))])[0] += 1
             for d in devs:
                 words = largest[d] // 2
                 dec_bytes = (codec._RING * (min(codec.CHUNK, words) * 3 // 2)
@@ -1750,7 +1767,7 @@ class BlockSwap:
         # the disk tier stays raw rather than failing the pool allocation later.
         per_sig = {}
         for b in self.blocks:
-            per_sig.setdefault(b.sig, [0, b.sizes])[0] += 1
+            per_sig.setdefault(_pool_key(b), [0, self._slot_sizes(_pool_key(b))])[0] += 1
         for d, n in largest.items():
             words = n // 2
             dec_bytes = codec._RING * (min(codec.CHUNK, words) * 3 // 2) + 2 * codec.max_aux_nbytes(n)
@@ -1989,7 +2006,7 @@ class BlockSwap:
             return
         freed = block.evict()
         if freed is not None:
-            self.free[block.sig].append(freed)
+            self.free[_pool_key(block)].append(getattr(freed, "raw", freed))
 
     def hold(self, idx):
         """Keep decoder layer `idx` on the card across its calls until `unhold(idx)` (layer-major gradient
@@ -2016,7 +2033,8 @@ class BlockSwap:
         block.pending = False
 
     def _acquire(self, block, steal):
-        free = self.free[block.sig]
+        key = _pool_key(block)
+        free = self.free[key]
         held = self.__dict__.get("_held") or ()
         if not free and steal:
             # Only after an interrupted step, since prefetches never steal (could evict the running block); a pending
@@ -2024,7 +2042,7 @@ class BlockSwap:
             for b in self.blocks:
                 if id(b) in held:
                     continue
-                if b is not block and b.sig == block.sig and b.resident and b.slot is not None and not b.pending:
+                if b is not block and _pool_key(b) == key and b.resident and b.slot is not None and not b.pending:
                     self._release(b)
                     break
             else:
@@ -2033,14 +2051,69 @@ class BlockSwap:
                     print("Unsloth: block_swap needs per-layer gradient checkpointing to save memory; "
                           "growing the slot pool instead so gradients stay correct.")
                     self._grew = True
-                return self._new_slot(block.sig)
-        return free.pop() if free else None
+                return self._bind(self._new_slot(key), block)
+        return self._bind(free.pop(), block) if free else None
 
-    def _new_slot(self, sig):
+    def _plan_pools(self):
+        self._slabs, self._slab_views = {}, {}
+        groups = {}
+        for b in self.blocks:
+            b.pkey = b.sig
+            groups.setdefault(tuple(sorted(b.sizes, key = str)), []).append(b)
+        if not _shared_slots_enabled():
+            return
+        for devs, group in groups.items():
+            layouts = {}
+            for b in group:
+                layouts.setdefault(b.sig, [0, b.sizes])[0] += 1
+            if len(layouts) < 2:
+                continue
+            per_layout = {d: sum(min(self.depth + 1, n) * sizes[d] for n, sizes in layouts.values()) for d in devs}
+            top = {d: max(b.sizes[d] for b in group) for d in devs}
+            shared = {d: min(self.depth + 1, len(group)) * top[d] for d in devs}
+            # No card may need more than its per-layout pools did, else a fitting split layer could OOM there.
+            if all(shared[d] <= per_layout[d] for d in devs) and sum(shared.values()) < sum(per_layout.values()):
+                key = ("shared",) + devs
+                self._slabs[key] = top
+                for b in group:
+                    b.pkey = key
+
+    def _slot_sizes(self, key):
+        slabs = getattr(self, "_slabs", None)
+        if slabs and key in slabs:
+            return dict(slabs[key])
         sizes = {}
-        for shape, dt, dv, off in sig:
+        for shape, dt, dv, off in key:
             n = torch.Size(shape).numel() * torch.empty(0, dtype = dt).element_size()
             sizes[dv] = max(sizes.get(dv, 0), off + -(-n // _ALIGN) * _ALIGN)
+        return sizes
+
+    def _bind(self, slot, block):
+        if not isinstance(slot, _Slab):
+            return slot
+        cache = self._slab_views
+        ck = (id(slot), block.sig)
+        out = cache.get(ck)
+        if out is None:
+            with _no_inference_mode():
+                bufs = {dv: slot[dv][:n] for dv, n in block.sizes.items()}
+                views = [bufs[dv][off:off + torch.Size(shape).numel() * torch.empty(0, dtype = dt).element_size()]
+                         .view(dt).view(shape) for shape, dt, dv, off in block.sig]
+            out = _SlabSlot((bufs, views))
+            out.raw = slot
+            cache[ck] = out
+        return out
+
+    def _drop_slab(self, slab):
+        if isinstance(slab, _Slab):
+            for ck in [ck for ck in self._slab_views if ck[0] == id(slab)]:
+                del self._slab_views[ck]
+
+    def _new_slot(self, sig):
+        sizes = self._slot_sizes(sig)
+        if isinstance(sig, tuple) and sig[:1] == ("shared",):
+            with _no_inference_mode():
+                return _Slab({dv: torch.empty(n, dtype = torch.uint8, device = dv) for dv, n in sizes.items()})
         with _no_inference_mode():
             bufs = {dv: torch.empty(n, dtype = torch.uint8, device = dv) for dv, n in sizes.items()}
             views = [bufs[dv][off:off + torch.Size(shape).numel() * torch.empty(0, dtype = dt).element_size()]
@@ -2370,6 +2443,7 @@ class BlockSwap:
         del decs
         # Free the pool first, else the restore can OOM.
         self.free = {}
+        self._slab_views = {}
         with _no_inference_mode():
             for b in self.blocks:
                 if not b.resident:
@@ -2502,9 +2576,9 @@ class BlockSwap:
         }
 
     def pool_bytes(self):
-        held = [b.slot for b in self.blocks if b.slot is not None]
+        held = [getattr(b.slot, "raw", b.slot) for b in self.blocks if b.slot is not None]
         free = [slot for slots in self.free.values() for slot in slots]
-        return sum(t.numel() for bufs, _ in held + free for t in bufs.values())
+        return sum(t.numel() for s in held + free for t in (s if isinstance(s, _Slab) else s[0]).values())
 
     def signatures(self):
         return len(self.free)
@@ -2828,7 +2902,7 @@ class BlockSwap:
 
     def _grow_pool(self):
         """One more slot for every pool that can use one, if each card still has room for it."""
-        sigs = [b.sig for b in self.blocks]
+        sigs = [_pool_key(b) for b in self.blocks]
         want = [s for s in self.free if sigs.count(s) > self.depth + 1]
         if not want:
             # Every block already has a slot of its own (signatures alternating A/B/A/B): a deeper lookahead
@@ -2836,11 +2910,7 @@ class BlockSwap:
             return self.depth + 1 < len(self.blocks)
         need = {}
         for s in want:
-            size = {}
-            for shape, dt, dv, off in s:
-                n = torch.Size(shape).numel() * torch.empty(0, dtype = dt).element_size()
-                size[dv] = max(size.get(dv, 0), off + -(-n // _ALIGN) * _ALIGN)
-            for dv, n in size.items():
+            for dv, n in self._slot_sizes(s).items():
                 need[dv] = need.get(dv, 0) + n
         fresh = self._optimizer_bytes() if (self._reserve_owner is not None or self._reserve_layers) else {}
         reserve = {k: max(fresh.get(k, 0), self._optimizer_reserve.get(k, 0)) for k in {*fresh, *self._optimizer_reserve}}
@@ -2871,11 +2941,11 @@ class BlockSwap:
         return True
 
     def _shrink_pool(self):
-        sigs = [b.sig for b in self.blocks]
+        sigs = [_pool_key(b) for b in self.blocks]
         for s, free in self.free.items():
-            held = sum(b.sig == s and b.slot is not None for b in self.blocks)
+            held = sum(_pool_key(b) == s and b.slot is not None for b in self.blocks)
             if free and held + len(free) > min(self.depth, sigs.count(s)):
-                free.pop()
+                self._drop_slab(free.pop())
 
     def stats(self, reset = True):
         """Where each swapped layer is, plus copy / stall / compute totals since the last call."""
@@ -3013,6 +3083,10 @@ def _free_device_bytes(device):
     return max(0, int(usable))
 
 
+def _pool_key(block):
+    return getattr(block, "pkey", None) or block.sig
+
+
 def _layer_signature(params):
     return tuple((tuple(p.shape), p.dtype) for _, p in params)
 
@@ -3053,14 +3127,16 @@ def _resolved_depth(prefetch_depth):
 
 
 def _pool_bytes(sizes, depth, sigs = None):
-    # One pool per shape signature (as BlockSwap keys them), depth + 1 slots each, fewer if fewer blocks share it.
     depth = _resolved_depth(depth)  # as BlockSwap
     counts = {}
     for i, b in enumerate(sizes):
         key = sigs[i] if sigs is not None else b
         size, count = counts.get(key, (b, 0))
         counts[key] = (max(size, b), count + 1)
-    return sum(b * min(depth + 1, c) for b, c in counts.values())
+    per_layout = sum(b * min(depth + 1, c) for b, c in counts.values())
+    if sigs is not None and len(counts) > 1 and _shared_slots_enabled():
+        return min(per_layout, max(sizes) * min(depth + 1, len(sizes)))
+    return per_layout
 
 
 def auto_swap_indices(layers, reserve_bytes, prefetch_depth = 2, free_bytes = None, tiers = False,

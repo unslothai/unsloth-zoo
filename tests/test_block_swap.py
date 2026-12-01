@@ -771,13 +771,17 @@ def test_reserve_estimate_scales_with_tokens():
     assert estimate_training_reserve_bytes(cfg, 2048, safety_bytes = 0) == one + one // 16
 
 
-def test_pool_bytes_gives_equal_size_blocks_of_different_shapes_a_pool_each():
+def test_pool_bytes_shares_one_pool_across_layouts_unless_disabled(monkeypatch):
     a = [((64, 64), torch.bfloat16)]
     b = [((32, 128), torch.bfloat16)]
     sigs = [_mod._layer_signature([("w", torch.empty(s, dtype = d, device = "meta"))]) for (s, d), in (a, b, a, b)]
     assert sigs[0] != sigs[1]
-    assert _mod._pool_bytes([10] * 4, 2, sigs) == 4 * 10
+    assert _mod._pool_bytes([10] * 4, 2, sigs) == 3 * 10
     assert _mod._pool_bytes([10] * 4, 2, [sigs[0]] * 4) == 3 * 10
+    # A lone large layer keeps its own pool: sharing would size every slab for it.
+    assert _mod._pool_bytes([100, 10, 10, 10], 2, [sigs[1], sigs[0], sigs[0], sigs[0]]) == 100 + 3 * 10
+    monkeypatch.setenv("UNSLOTH_OFFLOAD_SHARED_SLOTS", "0")
+    assert _mod._pool_bytes([10] * 4, 2, sigs) == 4 * 10
 
 
 def test_auto_swap_indices_takes_only_the_shortfall():
@@ -2708,3 +2712,22 @@ def test_remove_unwraps_a_swap_wrapper_under_routing_replay():
     sw.remove()
     assert layers[0]._gradient_checkpointing_func is outer and outer._unsloth_replay_checkpoint is orig
     layers[0](torch.ones(2, 4, requires_grad = True)).sum().backward()   # no stale swap controller runs
+
+
+def test_shared_pool_never_grows_one_card_of_a_split_layer():
+    # depth 2: sharing would grow GPU 0 from 106 to 300 bytes, so no sharing.
+    class _B:
+        def __init__(self, sig, sizes):
+            self.sig, self.sizes = sig, sizes
+
+    d0, d1 = torch.device("cuda", 0), torch.device("cuda", 1)
+    blocks = [_B("a", {d0: 100, d1: 1})] + [_B("b", {d0: 1, d1: 1000})] * 3 + [_B("c", {d0: 1, d1: 1000})] * 3
+    sw = _mod.BlockSwap.__new__(_mod.BlockSwap)
+    sw.blocks, sw.depth = blocks, 2
+    sw._plan_pools()
+    assert not sw._slabs and all(b.pkey == b.sig for b in blocks)
+    for b in blocks[1:]:
+        b.sizes = {d0: 100, d1: 1000}
+    blocks[0].sizes = {d0: 100, d1: 1000}
+    sw._plan_pools()
+    assert len(sw._slabs) == 1 and len({b.pkey for b in blocks}) == 1
