@@ -945,6 +945,7 @@ def test_grouped_half_mixed_bits_preserves_output_mapping(monkeypatch, refused):
         member = folded if i == refused else profile
         snapshots.append(repack._RecordSnapshot(repack.record_pack(source, bits), (n, 512, x.dtype), bits, member))
         expected.append(repack._fp64(x[0], source, bits))
+    monkeypatch.setattr(repack, "_live", {0: True})
     monkeypatch.setattr(repack, "read_record", snapshots.__getitem__)
     with patch.object(repack, "record_lane_many", wraps=repack.record_lane_many) as launch:
         actual = inference._lane_projections(tuple(range(4)), x, ())
@@ -955,6 +956,16 @@ def test_grouped_half_mixed_bits_preserves_output_mapping(monkeypatch, refused):
     for i, reference in enumerate(expected):
         assert actual[i][0].shape == reference.shape
         assert _ulps(actual[i][0], reference).max() <= 0.5
+
+
+def _unwrap_verify():
+    from mlx_vlm.models import quantized_verifier as verifier
+    from mlx_vlm.speculative.ops import linear as ops
+    for mod, names in ((verifier, ("_can_optimized_affine_linear", "optimized_affine_linear", "optimized_affine_linears")),
+                       (ops, ("_target_verify_optimized_affine_linear", "_target_verify_quantized_linears", "_decode_quantized_linears_fused"))):
+        for n in names: setattr(mod, n, getattr(getattr(mod, n), "_unsloth_exact_route_of", getattr(mod, n)))
+    repack._install_verify.cache_clear()
+    return verifier, ops
 
 
 @nax_only
@@ -981,11 +992,37 @@ def test_target_repack_walk_uses_lane_coverage_for_both_layouts(monkeypatch):
     root.layer = nn.Module()
     root.layer.switch_mlp = None
     assert repack._served_widths(root) == tuple(range(3, 9))
-    repack.repack_target(root)
+    try:
+        verifier, ops = _unwrap_verify()
+        hooks = lambda: (verifier._can_optimized_affine_linear, verifier.optimized_affine_linear, verifier.optimized_affine_linears, ops._decode_quantized_linears_fused)
+        for worth, bits, want in ((False, 4, False), (True, 4, True), (True, 3, True)):
+            m = nn.Module().eval(); m.p = _qlinear(1024, 2048, bits=bits, freeze=True)
+            _unwrap_verify()
+            with monkeypatch.context() as mp:
+                mp.setattr(inference, "_lane_coverage", lambda *a, _m=m: (None, None, [_m], [_m.p]))
+                mp.setattr(repack, "worth_repacking", lambda *_, _w=worth: _w)
+                repack.repack_target(m)
+            assert all(hasattr(fn, "_unsloth_exact_route_of") is want for fn in hooks())
+        m = nn.Module().eval(); m.p = _qlinear(1024, 2048, bits=3, freeze=True); _unwrap_verify()
+        with monkeypatch.context() as mp:
+            mp.setattr(inference, "_lane_coverage", lambda *a, _m=m: (None, None, [_m], [_m.p]))
+            mp.setattr(repack, "_NATIVE_DIGESTS", set()); mp.setattr(repack, "_stock_operand", lambda *a: pytest.fail("prepared"))
+            assert not repack.verify_compatible() and repack.repack_target(m) is None and not any(hasattr(fn, "_unsloth_exact_route_of") for fn in hooks())
+        served.clear(); _unwrap_verify()
+        repack.repack_target(root)
+        assert all(hasattr(fn, "_unsloth_exact_route_of") for fn in hooks()) and mx.array_equal(verifier.optimized_affine_linear(k, x[:, :2]), exact).item()
+        assert all(fn.__code__.co_varnames[:2] == fn._unsloth_exact_route_of.__code__.co_varnames[:2] for fn in hooks())
+    finally:
+        if not hasattr(verifier.optimized_affine_linear, "_unsloth_exact_route_of"): repack.install_verify()
     assert served == {tuple(range(3, 9))}
     assert root.k_proj is k and type(k) is repack.RepackedLinear
     assert root.v_proj is v and type(v) is repack.RepackedRecordLinear
     assert type(stock) is nn.QuantizedLinear
+    mid = []
+    def _fail_tile(*a): mid.append(repack._live_epoch[0]); raise RuntimeError("boom")
+    with monkeypatch.context() as mp, pytest.raises(RuntimeError):
+        mp.setattr(repack, "track_tile", _fail_tile); k._adopt_target(stock)
+    assert repack._live_epoch[0] > mid[0] and type(stock) is nn.QuantizedLinear
     with (patch.object(repack, "small_rows", wraps=repack.small_rows) as reads,
           patch.object(repack.RepackedLinear, "_small_row_product", autospec=True,
                        side_effect=repack.RepackedLinear._small_row_product) as tile_reads):
@@ -1016,6 +1053,47 @@ def test_target_repack_walk_uses_lane_coverage_for_both_layouts(monkeypatch):
     assert serve.called and serve.call_args.args[1] == (k,)
     root.set_dtype(mx.float16)
     assert type(k) is nn.QuantizedLinear and k.scales.dtype == mx.float16
+
+
+def test_unrepacked_hot_paths_and_nax_forwarding(monkeypatch):
+    p1, p2 = (_qlinear(1024, 1024, bits=4, group_size=64, freeze=True) for _ in range(2))
+    p1._unsloth_lane_verify_scopes = p2._unsloth_lane_verify_scopes = 1
+    x = mx.random.normal((1, 3, 1024), key=mx.random.key(91)).astype(mx.bfloat16)
+    expected = tuple(mx.concatenate([p(x[:, i:i + 1]) for i in range(3)], axis=1) for p in (p1, p2))
+    live, captures, locks, orig_capture, orig_lock, orig_stock = {}, [], [], repack.capture_source, repack.publication_lock, inference._stock_source
+    monkeypatch.setattr(repack, "_live", live)
+    for k, v in (("serving", True), ("verify_checks", {}), ("lane", True)): monkeypatch.setattr(inference._VERIFY_STATE, k, v, raising=False)
+    for p in (p1, p2): inference._qmv_rows_kernel(p)
+    inference._batched_weights(p1)
+    monkeypatch.setattr(repack, "publication_lock", type("_L", (), {"__enter__": lambda s: (locks.append(1), orig_lock.__enter__())[1], "__exit__": lambda s, *a: orig_lock.__exit__(*a)})())
+    monkeypatch.setattr(repack, "capture_source", lambda m: captures.append(m) or orig_capture(m))
+    assert repack.read_repacked(p1) is repack._NO_REPACKED and inference._code_shape(p1) == p1.weight.shape and inference._batched_weights(p1)[0].shape == (1, *p1.weight.shape)
+    out_fast = inference._verify_qmv_rows(lambda: pytest.fail("qmv_rows"), (p1, p2), x)
+    assert inference._lane_projections((p1, p2), x, ()) == {} and inference._verify_lane(p1, x, ()) is None and locks == [] and captures == []
+    monkeypatch.setattr(inference, "_stock_source", lambda p: (live.__setitem__(0, True), orig_stock(p))[1])
+    out_race = inference._verify_qmv_rows(lambda: pytest.fail("qmv_rows"), (p1, p2), x)
+    assert len(locks) == 1 and len(captures) == 2
+    live.clear(); locks.clear(); captures.clear()
+    monkeypatch.setattr(inference, "_stock_source", lambda p: (repack._live_epoch.__setitem__(0, repack._live_epoch[0] + 1), orig_stock(p))[1])
+    out_aba = inference._verify_qmv_rows(lambda: pytest.fail("qmv_rows"), (p1, p2), x)
+    mx.eval(*expected, *out_fast, *out_race, *out_aba)
+    assert len(locks) == 1 and len(captures) == 2 and all(mx.array_equal(a.view(mx.uint16), b.view(mx.uint16)).item() and mx.array_equal(a.view(mx.uint16), c.view(mx.uint16)).item() and mx.array_equal(a.view(mx.uint16), d.view(mx.uint16)).item() for a, b, c, d in zip(out_fast, expected, out_race, out_aba))
+    monkeypatch.setenv("UNSLOTH_MLX_VERIFY_QMV_ROWS", "0")
+    assert not inference._verify_qmv_rows_off() and (inference._VERIFY_STATE.verify_checks.clear() or inference._verify_qmv_rows_off())
+    from mlx_vlm.speculative.drafters.dflash2.dflash2 import DFlash2DraftModel
+    drafter, target = DFlash2DraftModel.__new__(DFlash2DraftModel), nn.Module()
+    nn.Module.__init__(drafter); target.lm_head = drafter.lm_head = p1
+    monkeypatch.setattr(nax, "nax_available", lambda: True); monkeypatch.setattr(inference, "fast_verify_requested", lambda _: True)
+    monkeypatch.setattr(repack, "install_verify_argmax", lambda: pytest.fail("verify wrappers installed for a stock head"))
+    assert not inference.share_drafter_vocabulary(drafter, target)
+    monkeypatch.setattr(matmul, "_lane_codes_probe_passed", lambda: True)
+    for nax_on in (True, False):
+        calls = []
+        monkeypatch.setattr(nax, "nax_available", lambda _v=nax_on, _c=calls: _c.append(1) or _v)
+        for bits in (3, 4, 8):
+            calls.clear(); g = matmul.lane_qmm_geometry(6, 8192, 2560, 64, bits=bits, dtype=mx.bfloat16, packed=False)
+            assert len(calls) == 1; calls.clear()
+            assert matmul.lane_qmm_geometry(6, 8192, 2560, 64, bits=bits, dtype=mx.bfloat16, packed=False, nax_on=nax_on) == g and matmul._lane_code_reader(6, 8192, 2560, 64, bits, mx.bfloat16, nax_on=nax_on) == ("codes" if nax_on and bits == 3 else None) and matmul.lane_qmms_reader(8192, 2560, 64, bits, mx.bfloat16, rows=6, nax_on=nax_on) == (g[2] if g[1] == "simd" else g[1]) and (bits == 3 or matmul._lane_code_reader(6, 8192, 2560, 64, bits, mx.bfloat16) is None) and calls == []
 
 
 @nax_only

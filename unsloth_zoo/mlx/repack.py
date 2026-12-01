@@ -2466,14 +2466,37 @@ def _adapt_verify(native, variants):
     return adapted
 
 
-def install_verify():
+def _verify_modules():
     try:
         from mlx_vlm.models import quantized_verifier as verifier
         from mlx_vlm.speculative.ops import linear as ops
     except ModuleNotFoundError as error:
         return error.name == "mlx_vlm"
+    return verifier, ops
+
+
+def _verify_compatible(verifier, ops):
+    return (ops._target_verify_optimized_affine_linear is verifier.optimized_affine_linear
+            and ops._target_verify_quantized_linears is verifier.optimized_affine_linears
+            and inference._resolved_bindings(inference._EXACT_VERIFY_CONTRACT, report = False) is not None
+            and _verify_source_digest(verifier) in _NATIVE_DIGESTS
+            and inference._resolved_bindings(_ONE_ROW_CONTRACT, report = False) is not None)
+
+
+def verify_compatible():
+    modules = _verify_modules()
+    if isinstance(modules, bool):
+        return modules
     with _VERIFY_INSTALL_LOCK:
-        return _install_verify(verifier, ops)
+        return _verify_compatible(*modules)
+
+
+def install_verify():
+    modules = _verify_modules()
+    if isinstance(modules, bool):
+        return modules
+    with _VERIFY_INSTALL_LOCK:
+        return _install_verify(*modules)
 
 
 _ARGMAX_SOURCE_DIGEST = "189c20360aa98634"
@@ -2534,36 +2557,32 @@ def _install_argmax(verifier, ops):
 
 @functools.cache
 def _install_verify(verifier, ops):
+    if not _verify_compatible(verifier, ops):
+        return False
     single, group = verifier.optimized_affine_linear, verifier.optimized_affine_linears
     eligible = verifier._can_optimized_affine_linear
-    if (ops._target_verify_optimized_affine_linear is not single or ops._target_verify_quantized_linears is not group
-            or inference._resolved_bindings(inference._EXACT_VERIFY_CONTRACT, report = False) is None):
-        return False
     variants = {}
     for kind in ("", "_streamed", "_token_tiled"):
         source = getattr(verifier, "_TARGET_VERIFY_QMV" + kind.upper() + "_SOURCE")
         variants[f"_target_verify_qmv{kind}_kernel"] = _verify_factory(source, verifier, kind == "_streamed")
         if kind != "_token_tiled":
             variants[f"_target_verify_fused_qmv{kind}_kernel"] = variants[f"_target_verify_qmv{kind}_kernel"]
-    if (_verify_source_digest(verifier) not in _NATIVE_DIGESTS
-            or inference._resolved_bindings(_ONE_ROW_CONTRACT, report = False) is None):
-        return False
+    # Wrappers keep the native parameter names: callers may pass them by keyword.
     def project(native, many):
         adapted = _adapt_verify(native, variants)
-        def dispatch(p, x):
-            if many:
-                if any(isinstance(v, RepackedLinear) for v in p):
-                    operands = tuple(_verify_operand(v) for v in p)
-                    if any(a is b for a, b in zip(operands, p)):
-                        return None
-                    return adapted(operands, x)
-            elif isinstance(p, RepackedLinear):
-                return adapted(_verify_operand(p), x)
-            return native(p, x)
-        return dispatch
+        def project_many(linears, x):
+            if any(isinstance(v, RepackedLinear) for v in linears):
+                operands = tuple(_verify_operand(v) for v in linears)
+                if any(a is b for a, b in zip(operands, linears)):
+                    return None
+                return adapted(operands, x)
+            return native(linears, x)
+        def project_one(linear, x):
+            return adapted(_verify_operand(linear), x) if isinstance(linear, RepackedLinear) else native(linear, x)
+        return project_many if many else project_one
 
-    def can_project(p, x):
-        return eligible(_verify_operand(p), x)
+    def can_project(linear, x):
+        return eligible(_verify_operand(linear), x)
     _install_verify_route(eligible, can_project, (verifier, "_can_optimized_affine_linear"))
     _install_verify_route(single, project(single, False), (verifier, "optimized_affine_linear"),
                           (ops, "_target_verify_optimized_affine_linear"))
@@ -2970,6 +2989,7 @@ ONE_ROW_CACHE = "_fused_decode_linears"
 _DECODE_SUBMIT_BYTES = 1 << 30  # Queue a prefix while the host builds the rest of a bandwidth-bound decode step.
 _HALF = (mx.float16, mx.bfloat16)
 _live = WeakValueDictionary()
+_live_epoch = [0]
 publication_lock = RLock()
 _active_dtype_casts = 0
 _no_stock = ContextVar("repack_admission", default = False)
@@ -2979,13 +2999,39 @@ class _NeedsStock(Exception):
     pass
 
 
-@contextmanager
+class _NullContext:
+    __slots__ = ()
+
+    def __enter__(self):
+        return None
+
+    def __exit__(self, *args):
+        return False
+
+
+class _RepackedReader:
+    __slots__ = ("_p", "_lock")
+
+    def __init__(self, p):
+        self._p = p
+        self._lock = p._storage_lock
+
+    def __enter__(self):
+        self._lock.__enter__()
+        p = self._p
+        return p if isinstance(p, RepackedLinear) else None
+
+    def __exit__(self, *args):
+        return self._lock.__exit__(*args)
+
+
+_NO_REPACKED = _NullContext()
+
+
 def read_repacked(p):
-    if isinstance(p, RepackedLinear):
-        with p._storage_lock:
-            yield p if isinstance(p, RepackedLinear) else None
-    else:
-        yield None
+    if _live and isinstance(p, RepackedLinear):
+        return _RepackedReader(p)
+    return _NO_REPACKED
 
 
 def source_arrays(p):
@@ -3247,6 +3293,7 @@ def _bias_signature(p):
 
 @contextmanager
 def _optional_repack():
+    inference._PACKING_VERDICTS_ACTIVE[0] += 1
     token = inference._PACKING_VERDICTS.set({})
     session = _REPACK_SESSION.set(_RepackSession())
     try:
@@ -3262,6 +3309,7 @@ def _optional_repack():
     finally:
         _REPACK_SESSION.reset(session)
         inference._PACKING_VERDICTS.reset(token)
+        inference._PACKING_VERDICTS_ACTIVE[0] -= 1
 
 
 def _target_repackable(model):
@@ -3371,6 +3419,7 @@ def _verify_calls(call, reference, samples, *, reference_first = False):
     launches, verified = set(), set()
     token = matmul.packed_launches.set(launches)
     guard = _no_stock.set(True)
+    inference._PACKING_VERDICTS_ACTIVE[0] += 1
     verdicts = inference._PACKING_VERDICTS.set({})
 
     try:
@@ -3390,6 +3439,7 @@ def _verify_calls(call, reference, samples, *, reference_first = False):
         return None
     finally:
         inference._PACKING_VERDICTS.reset(verdicts)
+        inference._PACKING_VERDICTS_ACTIVE[0] -= 1
         _no_stock.reset(guard)
         matmul.packed_launches.reset(token)
     return frozenset(verified)
@@ -3634,9 +3684,11 @@ class RepackedLinear(RepackedAffineProjection, nn.QuantizedLinear):
         self.eval().freeze()
         self._no_grad = FrozenFields(self, self._repacked_key)
         self._publish_serving()
+        _live_epoch[0] += 1
         _live[id(self)] = self
 
     def _adopt_scoped(self, projection):
+        _live_epoch[0] += 1
         # The open scopes hold the projection itself and must unwind it after conversion.
         _remember_stock_scopes(projection)
         state = vars(projection)
@@ -3657,6 +3709,7 @@ class RepackedLinear(RepackedAffineProjection, nn.QuantizedLinear):
         return projection
 
     def _adopt_target(self, projection):
+        _live_epoch[0] += 1
         native, state, fields = type(projection), vars(projection).copy(), dict(projection)
         try:
             if native is not nn.QuantizedLinear:
@@ -3676,6 +3729,7 @@ class RepackedLinear(RepackedAffineProjection, nn.QuantizedLinear):
             dict.clear(projection)
             dict.update(projection, fields)
             _live.pop(id(projection), None)
+            _live_epoch[0] += 1
             raise
 
     def __copy__(self, memo = None):
@@ -3684,6 +3738,7 @@ class RepackedLinear(RepackedAffineProjection, nn.QuantizedLinear):
         clone = copy_projection(self, memo, omit)
         vars(clone).update({k: vars(self)[k] for k in bindings}, _dtype_lock = RLock(), _storage_lock = RLock())
         clone._publish_serving()
+        _live_epoch[0] += 1
         _live[id(clone)] = clone
         return clone
 
@@ -3862,6 +3917,7 @@ class RepackedLinear(RepackedAffineProjection, nn.QuantizedLinear):
 
     def _publish_cast(self, changes):
         with self._storage_lock, publication_lock:
+            _live_epoch[0] += 1
             if "weight" in changes or ("repacked" in changes and
                                       _tile_format(changes["repacked"].shape, self.group_size, self.bits)[3] != self.dtype):
                 vars(self).pop("_repack_small_rows", None)
@@ -3880,6 +3936,7 @@ class RepackedLinear(RepackedAffineProjection, nn.QuantizedLinear):
                 self._no_grad.discard("repacked")
                 self.freeze(keys = list(_FIELDS))
                 _live.pop(id(self), None)
+                _live_epoch[0] += 1
             else:
                 self._publish_serving()
 
@@ -4819,7 +4876,7 @@ class _RecordSnapshot(NamedTuple):
 
 
 def read_record(module):
-    if not isinstance(module, RepackedRecordLinear):
+    if not _live or not isinstance(module, RepackedRecordLinear):
         return None
     with publication_lock:
         if isinstance(module, RepackedRecordLinear):
@@ -5093,10 +5150,10 @@ def repack_target(model):
         state["_unsloth_repack_done"] = True
         _, verifier, languages, covered = inference._lane_coverage(model, None)
         bindings = inference._resolved_bindings(inference._NAX_QMM_CONTRACT)
-        # Calibration runs the lane kernels in this process; the verify wrappers keep one-row GDN fusion off records.
+        # Calibration runs the lane kernels in this process; verify wrappers install lazily on the first _install_one (a rolled-back group leaves them installed).
         if (not covered or bindings is None or not nax.kernel_probe_passed(
                 matmul.LANE_QMM_PROBE_KEY, matmul.__name__, "probe_lane_qmm", matmul.lane_qmm_available)
-                or not install_verify()):
+                or not verify_compatible()):
             return
         owners = Counter(id(value) for _, value in tree_flatten(model.parameters()))
         eligible = {id(projection) for projection in covered}
@@ -5203,6 +5260,8 @@ def _prepare_one(projection, owners, *, head, grouped=False, verifier=None):
 
 
 def _install_one(projection, source, record):
+    if not install_verify():
+        return False
     with inference._NAX_QMM_LOCK, inference._DENSE_QMM_LOCK, publication_lock:
         if (_active_dtype_casts or not _stock_linear(projection)
                 or not same_source(projection, source) or not _exclusive(source)):

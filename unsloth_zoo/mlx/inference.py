@@ -210,6 +210,8 @@ _FAILED_BUFFER = matmul._FAILED_BUFFER
 _FAILED_BUILD = "[metal::Device] Unable to build metal library"
 _FIRST_USE_WORK = [0]
 _PACKING_VERDICTS = ContextVar("packing_verdicts", default = None)
+_PACKING_VERDICTS_ACTIVE = [0]
+_MISSING = object()
 
 
 def first_use_work():
@@ -6645,6 +6647,8 @@ _NAX_QMM_LOCK = RLock()
 
 
 def _packing_cache(cache):
+    if not _PACKING_VERDICTS_ACTIVE[0]:
+        return cache
     local = _PACKING_VERDICTS.get()
     if local is None:
         return cache
@@ -6766,15 +6770,18 @@ def _small_m_runtime_key(route, M, N, K, group_size, bits, dtype, tiled):
 
 
 def _lane_ready_shape(shape, module = None, dtype = None):
-    tagged = (shape, "nax") if _verify_nax_available() else shape
-    if module is None or isinstance(module, repack.RepackedLinear) or not matmul.fast_lane_verify.get() or len(shape) < 2 or not (K := shape[-1]):
-        return tagged
-    w = dict.get(module, "weight")
-    if isinstance(w, mx.array) and w.ndim == 2:
-        reader = matmul._lane_code_reader(math.prod(shape[:-1]), w.shape[0], K, module.group_size, module.bits, dtype)
-        if reader == "codes_guarded":
-            return tagged, reader
-    return tagged
+    if not _verify_nax_available():
+        return shape
+    if (module is not None and len(shape) >= 2 and dtype == mx.bfloat16 and getattr(module, "bits", None) in (2, 3, 5, 6)
+            and getattr(module, "group_size", None) == 64 and (K := shape[-1]) and matmul.fast_lane_verify.get()
+            and (not repack._live or not isinstance(module, repack.RepackedLinear))):
+        w = dict.get(module, "weight")
+        if isinstance(w, mx.array) and w.ndim == 2:
+            reader = matmul._lane_code_reader(math.prod(shape[:-1]), w.shape[0], K, module.group_size, module.bits,
+                                               dtype, nax_on = True)
+            if reader == "codes_guarded":
+                return (shape, "nax"), reader
+    return shape, "nax"
 
 
 def _lane_ready_key(module, x):
@@ -8315,17 +8322,33 @@ def _verify_admitted(key, native, fused):
 def _verify_gathers(linear, x, eligible):
     """Whether verification would gather a frozen projection with different rounding from one-row decode."""
     return (getattr(_VERIFY_STATE, "serving", False) and not getattr(_VERIFY_STATE, "plain_decode", False)
-            and isinstance(linear, nn.QuantizedLinear) and not isinstance(linear, repack.RepackedRecordLinear)
+            and isinstance(linear, nn.QuantizedLinear)
+            and (not repack._live or not isinstance(linear, repack.RepackedRecordLinear))
             and x.ndim == 3 and x.shape[0] * x.shape[1] > 1 and not eligible(linear, x) and not linear.trainable_parameters())
+
+
+def _stock_source(p):
+    return ((_DICT_GET(p, "weight"), _DICT_GET(p, "scales"), _DICT_GET(p, "biases")),
+            getattr(p, "group_size", 0), getattr(p, "bits", 0), getattr(p, "mode", ""), None, None)
+
+
+def _read_unrepacked(unlocked, locked):
+    # Relies on every writer that mutates a projection's stock operands bumping repack._live_epoch before the change (and after leaving repack._live) or mutating while a RepackedLinear is in repack._live.
+    if not repack._live:
+        epoch = repack._live_epoch[0]
+        result = unlocked()
+        if result is not _MISSING and not repack._live and repack._live_epoch[0] == epoch:
+            return result
+    with repack.publication_lock:
+        return locked()
 
 
 def _batched_weights(linear):
     """A projection's tensors under a batch axis, contiguous once: stock copies such a view at every call."""
-    with repack.publication_lock:
-        source = repack.capture_source(linear)
-    if source.encoding is not None:
+    source = _read_unrepacked(lambda: _stock_source(linear), lambda: repack.capture_source(linear))
+    if source[4] is not None:
         return tuple(mx.contiguous(a[None]) for a in source.borrow())
-    arrays = source.arrays
+    arrays = source[0]
     held = linear.__dict__.get("_unsloth_batched_weights")
     if held is None or any(a is not b for a, b in zip(held[0], arrays)):
         held = (arrays, tuple(None if a is None else mx.contiguous(a[None]) for a in arrays))
@@ -8336,11 +8359,11 @@ def _batched_weights(linear):
 
 
 def _code_shape(p):
-    with repack.read_repacked(p) as owner:
-        if owner is not None:
-            n, k = owner.logical_shape
-            return n, k * owner.bits // 32
-    return p.weight.shape
+    return _read_unrepacked(
+        lambda: w.shape if isinstance(p, dict) and (w := _DICT_GET(p, "weight")) is not None else _MISSING,
+        lambda: (p.logical_shape[0], p.logical_shape[1] * p.bits // 32)
+        if isinstance(p, repack.RepackedLinear) else p.weight.shape,
+    )
 
 
 def _verify_rows_alone(linear, x):
@@ -9612,8 +9635,7 @@ def _stock_linear_pinned(linear):
 def _qmv_rows_kernel(p, source = None):
     """The verified QMV kernel for the sampled weights, or None."""
     if source is None:
-        with repack.publication_lock:
-            source = repack.capture_source(p)
+        source = _read_unrepacked(lambda: _stock_source(p), lambda: repack.capture_source(p))
     arrays, group_size, bits, mode, encoding, dtype = source
     tiled = encoding is not None
     settled = p.__dict__.get("_unsloth_qmv_rows")
@@ -9681,15 +9703,27 @@ def _qmv_rows_kernel(p, source = None):
     return kernel
 
 
+def _verify_qmv_rows_off():
+    checks = getattr(_VERIFY_STATE, "verify_checks", None)
+    if checks is None:
+        return os.environ.get("UNSLOTH_MLX_VERIFY_QMV_ROWS") == "0"
+    cached = checks.get("qmv_rows_off")
+    if cached is None:
+        cached = checks["qmv_rows_off"] = os.environ.get("UNSLOTH_MLX_VERIFY_QMV_ROWS") == "0"
+    return cached
+
+
 def _verify_qmv_rows(native, linears, x):
     """`native()`, with affine projections that `_qmv_rows_kernel` settled run by `matmul.qmv_rows`."""
-    if (not getattr(_VERIFY_STATE, "serving", False) or x.ndim != 3 or x.shape[0] * x.shape[1] < 2
-            or os.environ.get("UNSLOTH_MLX_VERIFY_QMV_ROWS") == "0"):
+    if not getattr(_VERIFY_STATE, "serving", False) or x.ndim != 3 or x.shape[0] * x.shape[1] < 2 or _verify_qmv_rows_off():
         return native()
-    if any(isinstance(p, repack.RepackedRecordLinear) for p in linears):
+    operands = _read_unrepacked(
+        lambda: [(_stock_source(p), _DICT_GET(p, "bias")) for p in linears],
+        lambda: None if any(isinstance(p, repack.RepackedRecordLinear) for p in linears)
+        else [(repack.capture_source(p), p.get("bias")) for p in linears],
+    )
+    if operands is None:
         return native()
-    with repack.publication_lock:
-        operands = [(repack.capture_source(p), p.get("bias")) for p in linears]
     kernels = [_qmv_rows_kernel(p, weight) for p, (weight, _) in zip(linears, operands)]
     if not all(kernel is not None and kernel[0] == x.dtype and not p.trainable_parameters()
                for p, kernel in zip(linears, kernels)):
@@ -9697,7 +9731,7 @@ def _verify_qmv_rows(native, linears, x):
     rows, launches, outs = x.reshape(-1, x.shape[-1]), {}, []
     for kernel, (source, bias) in zip(kernels, operands):
         _, group_size, bits = kernel
-        weight = source.arrays
+        weight = source[0]
         if kernel not in launches:
             most, kind = matmul.qmv_rows_plan(rows.shape[0], bits, _verify_nax_gpu())
             stops = list(itertools.accumulate(matmul.qmv_rows_sizes(rows.shape[0], most)))
@@ -9754,13 +9788,15 @@ def _verify_fp_qmv_rows(linears, x):
         return None
     if (not getattr(_VERIFY_STATE, "serving", False) or getattr(_VERIFY_STATE, "plain_decode", False)
             or x.dtype != mx.bfloat16 or x.ndim != 3 or not 2 <= x.shape[0] * x.shape[1] <= 8
-            or os.environ.get("UNSLOTH_MLX_VERIFY_QMV_ROWS") == "0" or mx.quantized_matmul is not repack._native_qmm):
+            or _verify_qmv_rows_off() or mx.quantized_matmul is not repack._native_qmm):
         return None
     linear = nn.QuantizedLinear.__call__
     if not _stock_linear_pinned(linear) or (header := _fp_qmv_header()) is None:
         return None
-    with repack.publication_lock:
-        operands = [_fp_qmv_operand(p, x.shape[-1], linear) for p in linears]
+    operands = _read_unrepacked(
+        lambda: [_fp_qmv_operand(p, x.shape[-1], linear) for p in linears],
+        lambda: [_fp_qmv_operand(p, x.shape[-1], linear) for p in linears],
+    )
     if any(operand is None for operand in operands):
         return None
     weights, formats, biases = zip(*operands)
@@ -11539,7 +11575,7 @@ def _lane_chunked(x):
 def _stock_call(p, rows):
     """`type(p).__call__`, or the stock call Fast Verify's lane wrapper keeps for calls of `rows` rows."""
     native = vars(type(p)).get("_unsloth_lane_native")
-    if type(p) is repack.RepackedLinear and (not vars(p).get("_unsloth_lane_qmm") or _lane_low(p, rows)):
+    if repack._live and type(p) is repack.RepackedLinear and (not vars(p).get("_unsloth_lane_qmm") or _lane_low(p, rows)):
         return nn.QuantizedLinear.__call__
     return native.__call__ if native is not None and _lane_low(p, rows) else type(p).__call__
 
@@ -11592,7 +11628,8 @@ def _lane_linear(module, x, bindings, native, *, packed = False):
 
 def _verify_lane(p, x, bindings):
     if getattr(_VERIFY_STATE, "lane", False) and x.ndim == 3:
-        if (record := repack.read_record(p)) is not None:
+        has_repacked = bool(repack._live)
+        if has_repacked and (record := repack.read_record(p)) is not None:
             prepared = _lane_norm_operands(x) if record.group_size == 64 else None
             return record.project(x, verify = not getattr(_LANE_STATE, "native", False),
                                   prepared = None if prepared is None else prepared[0])
@@ -11604,7 +11641,7 @@ def _verify_lane(p, x, bindings):
                 ys = matmul._lane_simd_dense(x.reshape(x.shape[1:]), [weights])
                 if ys is not None:
                     return ys[0].reshape(1, x.shape[1], -1)
-        if isinstance(p, repack.RepackedLinear):
+        if has_repacked and isinstance(p, repack.RepackedLinear):
             with repack.read_repacked(p) as owner:
                 return _lane_rows(p, x, bindings, packed = owner is not None and owner._lane_direct(x),
                                   prepared = _lane_norm_operands(x))
@@ -11652,11 +11689,16 @@ def _lane_projections(ps, x, bindings):
     M = x.size // K
     groups, compact = {}, {}
     verdicts = _packing_cache(_NAX_QMM_VERIFIED)
+    has_repacked = bool(repack._live)
+    if not has_repacked and M <= _LANE_LOW_ROWS and all(p.__dict__.get("_unsloth_lane_verify_scopes") for p in ps):
+        return {}
+    checks = getattr(_VERIFY_STATE, "verify_checks", None)
+    nax_on = _verify_nax_available()
     x_shape, x_dtype = x.shape, x.dtype
     dense = getattr(_VERIFY_STATE, "dense_simd_norm", None)
     operands = dense[1] if dense is not None and dense[0] is x else None
     for i, p in enumerate(ps):
-        if (record := repack.read_record(p)) is not None:
+        if has_repacked and (record := repack.read_record(p)) is not None:
             if 2 <= M <= 16 and record.bias is None and record.accepts(K, x_dtype):
                 route = record.profile.route(M)
                 if len(route) >= 4 or repack.record_exact_rows_route(record.shape[0], K, record.bits, route, M, record.group_size):
@@ -11669,7 +11711,7 @@ def _lane_projections(ps, x, bindings):
         md = p.__dict__
         if not md.get("_unsloth_lane_qmm") or p.training or "bias" in p:
             continue
-        if isinstance(p, repack.RepackedLinear):
+        if has_repacked and isinstance(p, repack.RepackedLinear):
             with repack.read_repacked(p) as owner:
                 if owner is not None and owner._lane_direct(x):
                     if owner._uses_small_rows(M) or vars(owner).get("_unsloth_repacked_target") and _lane_low(owner, M):
@@ -11683,12 +11725,21 @@ def _lane_projections(ps, x, bindings):
         gs, bits = md.get("group_size"), md.get("bits")
         if gs is None or bits is None:
             gs, bits = p.group_size, p.bits
-        reader = matmul.lane_qmms_reader(weights[0].shape[0], K, gs, bits, x_dtype, rows = M)
+        n_out = weights[0].shape[0]
+        if checks is not None:
+            rkey = ("lane_reader", M, n_out, K, gs, bits, x_dtype)
+            reader = checks.get(rkey, _MISSING)
+            if reader is _MISSING:
+                reader = checks[rkey] = matmul.lane_qmms_reader(n_out, K, gs, bits, x_dtype, rows = M, nax_on = nax_on)
+        else:
+            reader = matmul.lane_qmms_reader(n_out, K, gs, bits, x_dtype, rows = M, nax_on = nax_on)
         if reader is not None:
             if (operands is not None and isinstance(reader, tuple) and operands[0].shape[0] * gs == K
                     and bits == 4 and matmul._dense_simd_reader(weights[0].shape[0], K, x_dtype)):
                 reader = ("simd_table", reader.simdgroups)
             groups.setdefault((gs, bits, reader), []).append((i, weights))
+    if not groups and not compact:
+        return {}
 
     def admission(indices):
         if matmul.packed_launches.get() is not None:
@@ -11717,7 +11768,7 @@ def _lane_projections(ps, x, bindings):
             served.update({i: attach(x, y.reshape(*x.shape[:-1], -1), weight)
                            for i, y, weight in zip(indices, out, weights)})
     # The mixed launch was faster for a full tensor tile; short tiles keep the separate readers.
-    if M == matmul._LANE_TENSOR_ROWS and len(ps) == 4 and len(groups) == 2 and x.dtype == mx.bfloat16:
+    if has_repacked and M == matmul._LANE_TENSOR_ROWS and len(ps) == 4 and len(groups) == 2 and x.dtype == mx.bfloat16:
         members = {i: a for key, group in groups.items() if key[:2] == (64, 4) for i, a in group}
         if len(members) == 4:
             qkv, z, b, a = (members[i] for i in range(4))
@@ -11729,6 +11780,8 @@ def _lane_projections(ps, x, bindings):
                     return {i: y.reshape(*x.shape[:-1], -1) for i, y in enumerate(out)}
     for (group_size, bits, reader), group in groups.items():
         if len(group) < 2:
+            if not has_repacked:
+                continue
             tiled = reader == "packed"
             if not any(g == group_size and b == bits and (r == "packed") != tiled for g, b, r in groups):
                 continue
@@ -11809,7 +11862,7 @@ def _lane_verify_class(base):
 
     # mlx-vlm's fused heads read a covered head's codes themselves; declining them leaves its call to the module.
     def lane_head(linear):
-        return isinstance(linear, repack.RepackedRecordLinear) or (
+        return (repack._live and isinstance(linear, repack.RepackedRecordLinear)) or (
             linear.__dict__.get("_unsloth_lane_qmm") and not getattr(_VERIFY_STATE, "lane_low", False))
 
     def quantized_linear(self, linear, x):
@@ -12419,7 +12472,7 @@ def share_drafter_vocabulary(model, target):
             or getattr(target, "_unsloth_mlx_distributed_parallel_mode", None)
             or getattr(type(model), "_logits") is not getattr(model._logits, "__func__", None)):
         return False
-    if not repack.install_verify_argmax():
+    if not isinstance(head, (repack.RepackedLinear, repack.RepackedRecordLinear)) or not repack.install_verify_argmax():
         return False
     with repack.conversion_lock:
         if not isinstance(head, (repack.RepackedLinear, repack.RepackedRecordLinear)) or _sparse_head_shape(head) is None:
