@@ -6698,6 +6698,9 @@ def _small_row_route():
     return _SIMD_QMM_ROUTE if matmul.simd_qmm_available() else None
 
 
+_NATIVE_ROW_CACHE: ContextVar[dict | None] = ContextVar("nax_qmm_native_row_cache", default = None)
+
+
 def _nax_qmm_matches_native(x, w, scales, biases, group_size, bits, routed, code_offset = False, tile = None):
     """Compare the kernel with stock's fp32 qmv of each row, within fp32 reordering of K products, and with
     `code_offset` of the kernel's offset terms too.
@@ -6710,15 +6713,34 @@ def _nax_qmm_matches_native(x, w, scales, biases, group_size, bits, routed, code
         magnitude = matmul.packed_native_qmv(mx.abs(x32), tile, x.dtype, 2 ** (bits + 1) if code_offset else 0, bits = bits,
                                            group_size = group_size)
     else:
-        scales32, biases32 = scales.astype(mx.float32), biases.astype(mx.float32)
         row = lambda i, a, s, b: mx.quantized_matmul(a[i:i + 1], w, s, b, transpose = True,
                                                      group_size = group_size, bits = bits)
-        rows = range(x.shape[0])
-        reference = mx.concatenate([row(i, x32, scales32, biases32) for i in rows])
-        # |s q + b| <= |s| q + |b|, so this is a bound on sum_k |x_k w_k|; a folded offset adds |s| 2^(bits + 1) |x_k|,
-        # which a column of zero codes under a nonzero scale leaves as the whole error.
-        spread = mx.abs(biases32) + (2.0 ** (bits + 1) if code_offset else 0.0) * mx.abs(scales32)
-        magnitude = mx.concatenate([row(i, mx.abs(x32), mx.abs(scales32), spread) for i in rows])
+        rc = _NATIVE_ROW_CACHE.get()
+        if (rc is not None and rc["source"][0] is w and rc["source"][1] is scales and rc["source"][2] is biases
+                and rc["group_size"] == group_size and rc["bits"] == bits and x.shape[0] <= rc["x"].shape[0]):
+            entry = rc["rows"].get(bool(code_offset))
+            if entry is None:
+                scales32, biases32 = scales.astype(mx.float32), biases.astype(mx.float32)
+                abs_scales32 = mx.abs(scales32)
+                spread = mx.abs(biases32) + (2.0 ** (bits + 1) if code_offset else 0.0) * abs_scales32
+                entry = ([], [], scales32, biases32, abs_scales32, spread)
+                rc["rows"][bool(code_offset)] = entry
+            ref_rows, mag_rows, scales32, biases32, abs_scales32, spread = entry
+            if x.shape[0] > len(ref_rows):
+                ax32 = mx.abs(x32)
+                for i in range(len(ref_rows), x.shape[0]):
+                    ref_rows.append(row(i, x32, scales32, biases32))
+                    mag_rows.append(row(i, ax32, abs_scales32, spread))
+            reference = mx.concatenate(ref_rows[:x.shape[0]])
+            magnitude = mx.concatenate(mag_rows[:x.shape[0]])
+        else:
+            scales32, biases32 = scales.astype(mx.float32), biases.astype(mx.float32)
+            rows = range(x.shape[0])
+            reference = mx.concatenate([row(i, x32, scales32, biases32) for i in rows])
+            # |s q + b| <= |s| q + |b|, so this is a bound on sum_k |x_k w_k|; a folded offset adds |s| 2^(bits + 1) |x_k|,
+            # which a column of zero codes under a nonzero scale leaves as the whole error.
+            spread = mx.abs(biases32) + (2.0 ** (bits + 1) if code_offset else 0.0) * mx.abs(scales32)
+            magnitude = mx.concatenate([row(i, mx.abs(x32), mx.abs(scales32), spread) for i in rows])
     got = routed.astype(mx.float32)
     bound = mx.finfo(x.dtype).eps * mx.abs(reference) + x.shape[-1] * 2.0 ** -23 * magnitude
     agree = (mx.abs(got - reference) <= bound) | (got == reference) | (mx.isnan(got) & mx.isnan(reference))
