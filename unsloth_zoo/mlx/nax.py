@@ -199,7 +199,7 @@ def _probe_build():
 
 
 def kernel_probe_passed(key: str, module: str, function: str, available = None) -> bool:
-    """Run the probe in a subprocess to isolate Metal build aborts; cache by build, probe identity and GPU reader."""
+    """Run the probe in a subprocess to isolate Metal build aborts."""
     try:
         if not (available or nax_available)():
             return False
@@ -840,7 +840,6 @@ def _sorted_gather_qmm(x, w, scales, biases, group_size, bits, indices, token_ro
         output_shapes = [(indices.shape[0], N)], output_dtypes = [x.dtype])[0]
 
 
-# Rows per expert (fewest, most) by bits measured faster than MLX 0.32.3 on tensor units, real MoE routing.
 _SORTED_GATHER_ROWS = {4: (4, 128), 8: (4, 128)}
 # Below these rows per expert and per call MLX runs per-row kernels, which round differently.
 _SORTED_GATHER_STOCK_MIN_ROWS, _SORTED_GATHER_STOCK_MIN_CALL = 4, 16
