@@ -9661,7 +9661,7 @@ def _shared_linear_types():
     # The dense prefill, lane and singleton wrappers only reroute calls; the plan watches the flags they add.
     stock = nn.QuantizedLinear
     bases = (stock, _dense_qmm_class(stock.__call__))
-    return {*(cls for base in bases if base is not None for cls in (
+    return {nn.Linear, *(cls for base in bases if base is not None for cls in (
         base, _lane_module_class(base),
         _singleton_quantized_class(base, "__call__", base.__call__, stock.__call__, nn.QuantizedEmbedding.as_linear)))}
 
@@ -9709,9 +9709,10 @@ class _ScopedMoEFFN:
                 watch_dicts.append(ns)
                 watch_keys.append(key)
                 watch_vals.append(ns.get(key))
+        quantized = tuple(p for p in projections if not isinstance(p, nn.Linear))
         for m, keys in (
             (norm, ("eps",)), (block, ("top_k", "norm_topk_prob", "_unsloth_moe_routed", "_unsloth_speculative_call")),
-            *((p, ("bits", "group_size", "mode", "_unsloth_tiled_qmm")) for p in projections),
+            *((p, ("bits", "group_size", "mode", "_unsloth_tiled_qmm")) for p in quantized),
         ):
             ns = vars(m)
             for key in keys:
@@ -9720,10 +9721,11 @@ class _ScopedMoEFFN:
                 watch_vals.append(ns.get(key))
         if nax_gpu:
             for p in projections[3:]:
-                ns = vars(p)
-                watch_dicts.append(ns)
-                watch_keys.append("_unsloth_lane_verify_scopes")
-                watch_vals.append(ns.get("_unsloth_lane_verify_scopes"))
+                if not isinstance(p, nn.Linear):
+                    ns = vars(p)
+                    watch_dicts.append(ns)
+                    watch_keys.append("_unsloth_lane_verify_scopes")
+                    watch_vals.append(ns.get("_unsloth_lane_verify_scopes"))
         self._watch_dicts = tuple(watch_dicts)
         self._watch_keys = tuple(watch_keys)
         self._watch_vals = tuple(watch_vals)
@@ -9860,10 +9862,15 @@ class _ScopedMoEFFN:
             quants = _projection_quants(routed)
             proj_info = []
             for p in self.projections[3:]:
-                scales = dict.get(p, "scales")
-                gs, bits, mode = p.group_size, p.bits, p.mode
-                k_in = scales.shape[-1] * gs if type(scales) is mx.array else None
-                proj_info.append((p, gs, bits, mode, k_in))
+                if isinstance(p, nn.Linear):
+                    weight = dict.get(p, "weight")
+                    proj_info.append((p, None, None, None,
+                                      (weight.shape, weight.dtype) if type(weight) is mx.array else None))
+                else:
+                    scales = dict.get(p, "scales")
+                    gs, bits, mode = p.group_size, p.bits, p.mode
+                    k_in = scales.shape[-1] * gs if type(scales) is mx.array else None
+                    proj_info.append((p, gs, bits, mode, k_in))
             info = self._routed_info = (tensors, layout_key, routed_tail, tensors_key, quants, tuple(proj_info))
         tensors, layout_key, routed_tail, tensors_key, quants, proj_info = info
         if experts.layout[0] != layout_key:
@@ -9887,14 +9894,19 @@ class _ScopedMoEFFN:
                 return None
         verdicts = _NAX_QMM_VERIFIED
         proj_meta = []
-        for p, gs, bits, mode, k_in in proj_info:
+        for p, gs, bits, mode, meta in proj_info:
+            if gs is None:
+                if meta is None:
+                    return None
+                proj_meta.append(("linear", *meta))
+                continue
             low = _lane_low(p, rows)
             lane = not low and p.__dict__.get("_unsloth_lane_qmm")
             lane_options = dispatch[:2] if lane else None
             if lane:
-                if k_in is None:
+                if meta is None:
                     return None
-                if _lane_plain_ready(p, (1, rows, k_in), rows, k_in, dtype, verdicts) is None:
+                if _lane_plain_ready(p, (1, rows, meta), rows, meta, dtype, verdicts) is None:
                     return None
             proj_meta.append(("plain", low, gs, bits, mode, lane_options))
         static = self._static_key
@@ -9976,6 +9988,15 @@ def _reads_stored(module, names):
     return all(getattr(module, name, None) is dict.get(module, name) for name in names)
 
 
+def _scoped_router_supported(p, k):
+    if isinstance(p, nn.QuantizedLinear):
+        return not p.training
+    if isinstance(p, nn.Linear):
+        weight = dict.get(p, "weight")
+        return not p.training and "bias" not in p and type(weight) is mx.array and weight.ndim == 2 and weight.shape[1] == k
+    return False
+
+
 def _scoped_moe_ffn(verifier, layer, hidden, *, tensor_norm = False):
     nax_gpu = _verify_nax_gpu()
     max_rows = _VERIFY_GDN_MAX_ROWS if nax_gpu else _VERIFY_FUSED_ROWS
@@ -10046,7 +10067,7 @@ def _scoped_moe_ffn(verifier, layer, hidden, *, tensor_norm = False):
                 or p.scales.dtype != hidden.dtype):
             return None
     router = (dict.get(block, "gate"), dict.get(block, "shared_expert_gate"))
-    if any(not isinstance(p, nn.QuantizedLinear) or p.training for p in router):
+    if any(not _scoped_router_supported(p, k) for p in router):
         return None
     plan = _ScopedMoEFFN(verifier, layer, block, norm, (*routed, *router, *shared), tensor_norm = tensor_norm, nax_gpu = nax_gpu)
     if plan._verifier_ok(verifier):
