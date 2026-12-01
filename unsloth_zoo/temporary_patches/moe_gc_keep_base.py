@@ -232,6 +232,6 @@ def kept_base_mm(inputs, offsets, weight_provider, recompute, lora, source, slot
     if prepared is not None:
         return lora_fold_onto_base(inputs, offsets, weight_provider, prepared, base, keep_base = True), None
     if grad_forward:
-        # A new tensor object over the kept storage: the kept one stays without autograd history.
+        # New tensor over the kept storage, so the kept one keeps no autograd history.
         return GroupedMMKeptBase.apply(inputs, offsets, weight_provider, [base.detach()]), lora
     return base, lora

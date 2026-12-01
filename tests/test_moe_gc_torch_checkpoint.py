@@ -52,7 +52,7 @@ def _clean(monkeypatch):
 
 def _setup(monkeypatch, device):
     if device == "cpu":
-        # Unsloth probes torch._grouped_mm and sets the keep-base cap on CUDA only, so CPU forces both.
+        # Unsloth sets these on CUDA only; CPU forces them.
         monkeypatch.setattr(MU, "_TORCH_GROUPED_MM_SUPPORTED", True)
         monkeypatch.setenv("UNSLOTH_MOE_GC_KEEP_BASE_MB", "64")
         return torch.float32
@@ -85,7 +85,7 @@ class Experts(nn.Module):
 
 @torch.compiler.disable
 def _reroute(idx, E, how):
-    # Recompute only, before the gather: like a real top-k, the recompute's saved indices change too.
+    # Reroute only in backward: graph task id is -1 outside it.
     if how is None or torch._C._current_graph_task_id() == -1:
         return idx
     return idx.flip(-1) if how == "flip" else (idx + 1) % E
@@ -179,9 +179,7 @@ def test_routing_and_kept_base_engage_bitwise(monkeypatch, device):
 @pytest.mark.parametrize("keep", ["0", "1"])
 @pytest.mark.parametrize("how", ["flip", "shift"])
 def test_recompute_takes_the_forward_routing(monkeypatch, device, keep, how):
-    """Reordered experts in the recompute: every gradient is the forward's. Other experts: the experts and LoRA
-    take the forward's routing, and the rerouted tokens take no router gradient (their recomputed top-k saves
-    other experts' indices)."""
+    """Recompute reroutes: flip keeps all grads; shift keeps loss and LoRA, router grad is zero (top-k saves other experts)."""
     dtype = _setup(monkeypatch, device)
     monkeypatch.setenv("UNSLOTH_MOE_GC_KEEP_BASE", keep)
     layers, x0 = _layers(device, dtype, n = 1 if how == "shift" else 2), _x(device, dtype)
@@ -193,8 +191,8 @@ def test_recompute_takes_the_forward_routing(monkeypatch, device, keep, how):
     if how == "flip":
         _assert_equal(got, want)
         return
-    _assert_equal(got[:1] + got[3:], want[:1] + want[3:])   # loss, LoRA
-    assert not got[2].any()                                 # router
+    _assert_equal(got[:1] + got[3:], want[:1] + want[3:])
+    assert not got[2].any()
 
 
 @needs_hook_query
@@ -334,7 +332,6 @@ def test_with_lora_fold(monkeypatch, nf4):
 @needs_hook_query
 @pytest.mark.parametrize("backend", ["eager", "aot_eager"])
 def test_compiled_recompute_takes_the_forward_routing(backend):
-    """Compiled routing under torch's checkpoint, recompute reordering every token's experts: bitwise eager."""
     E, H, k, T = 8, 16, 2, 32
     g = torch.Generator().manual_seed(0)
     router = nn.Linear(H, E, bias = False).train()

@@ -1019,7 +1019,6 @@ def suspended_checkpoint_routing():
 
 
 def _torch_checkpoint_frame():
-    """(frame, gid) of the torch non-reentrant checkpoint, from the top saved-tensors hook; gid is None in forward."""
     top = getattr(torch._C._autograd, "_top_saved_tensors_default_hooks", None)
     if top is None:
         return None
@@ -1088,7 +1087,7 @@ def _checkpoint_route_found(top_k_index, top_k_weights, grad_mode):
         return None, None
     frame.current = None
     if not frame.replaying:
-        # Only the loss's forward is stored: grad mode must equal grad_forward (no grad-on probes in Unsloth's pass).
+        # Store only the loss's forward: no grad-on probes in Unsloth's pass.
         if bool(grad_mode) == frame.grad_forward:
             frame.entries.append((top_k_index.detach().clone(), top_k_weights.detach().clone()))
             frame.current = len(frame.entries) - 1
