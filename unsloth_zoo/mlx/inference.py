@@ -165,12 +165,10 @@ def _bindings_intact(bindings):
 
 _FAILED_BUFFER = "[METAL] Command buffer execution failed"
 _FAILED_BUILD = "[metal::Device] Unable to build metal library"
-# One-off work run so far: each first-use check settles through `_settled`, and each timing counts one.
 _FIRST_USE_WORK = [0]
 
 
 def first_use_work():
-    """How much one-off first-use work (bitwise checks, timings) this process has run; a call that changed it paid for some."""
     return _FIRST_USE_WORK[0]
 
 
@@ -7363,26 +7361,166 @@ def _committed_lengths(lengths):
     return [int(value) for value in (lengths.reshape(-1).tolist() if isinstance(lengths, mx.array) else lengths)]
 
 
+@contextmanager
+def _defer_gdn_replay(store):
+    outer = getattr(_VERIFY_STATE, "deferred", None)
+    _VERIFY_STATE.deferred = store
+    try:
+        yield
+    finally:
+        _VERIFY_STATE.deferred = outer
+
+
+def _materialize_deferred(cache, store = None):
+    store = getattr(_VERIFY_STATE, "deferred", None) if store is None else store
+    deferred = None if store is None else store.pop(id(cache), None)
+    if deferred is None:
+        return None
+    _, index, replay, retained, mask, rows, path_info = deferred
+    if path_info is not None:
+        k, v, a, b, path_rows = path_info
+        q, _, _, _, _, A_log, dt_bias, entry = replay.args
+        gather = lambda x: mx.take(x, path_rows, axis = 1)
+        actual_replay = functools.partial(replay.func, gather(q), gather(k), gather(v), gather(a), gather(b),
+                                          A_log, dt_bias, entry, **replay.keywords)
+        state = actual_replay(mask = mask)[1]
+        cache.__dict__["_unsloth_pending_path"] = path_info
+    else:
+        length = replay.args[0].shape[1]
+        actual_replay = replay
+        state = replay(mask = _retained_mask(rows, length, mask))[1]
+        cache.__dict__.pop("_unsloth_pending_path", None)
+    cache.cache[index] = state
+    cache.__dict__["_unsloth_pending"] = (state, actual_replay, retained)
+    spec = getattr(cache, "_speculation", None)
+    if spec is not None:
+        spec["initial_state"][index] = state
+    return state
+
+
+def _materialize_all_deferred(store):
+    for entry in [item[0] for item in list(store.values())]:
+        _materialize_deferred(entry, store)
+
+
+def _install_deferred_replay(cache, index, replay, retained, mask, rows, path_info = None):
+    store = getattr(_VERIFY_STATE, "deferred", None)
+    arrays_cls = getattr(sys.modules.get("mlx_vlm.models.cache"), "ArraysCache", None)
+    if store is not None and arrays_cls is not None and type(cache) is arrays_cls and type(replay.args[-1]) is mx.array:
+        cache.cache[index] = replay.args[-1]
+        store[id(cache)] = (cache, index, replay, retained, mask, rows, path_info)
+        cache.__dict__["_unsloth_pending"] = None
+        cache.__dict__.pop("_unsloth_pending_path", None)
+        return True
+    if store is not None:
+        store.pop(id(cache), None)
+    return False
+
+
 def _replay_tapes(tapes, lengths):
     counts = {lengths} if isinstance(lengths, int) else set(lengths)
+    store = getattr(_VERIFY_STATE, "deferred", None)
     retained = None
     for cache, index, replay, mask, folds, has_final in tapes:
         length = replay.args[0].shape[1]  # its own block's: a sized tree's first layers verify more rows than the rest
         # Path-sum leaves the entry state in the final slot, so even a fully accepted block needs replay.
-        if counts == {0} or has_final and counts == {length}:
+        if counts == {0}:
+            continue
+        if has_final and counts == {length}:
+            if store is not None:
+                store.pop(id(cache), None)
             continue
         rows = [lengths] * replay.args[0].shape[0] if isinstance(lengths, int) else lengths
-        cache[index] = replay(mask = _retained_mask(rows, length, mask))[1]
-        if folds:  # the next fused block can advance from the replay's own entry instead
+        if folds:
             if retained is None:
                 retained = mx.array(rows, mx.uint32)
+            if _install_deferred_replay(cache, index, replay, retained, mask, rows):
+                continue
+        elif store is not None:
+            store.pop(id(cache), None)
+        cache[index] = replay(mask = _retained_mask(rows, length, mask))[1]
+        if folds:  # the next fused block can advance from the replay's own entry instead
             cache._unsloth_pending = (cache[index], replay, retained)
+
+
+def _fast_commit_taped_single(transaction, tapes, keep):
+    if (not transaction._active or transaction._rotating or not tapes
+            or keep < 0 or keep > transaction.length or len(tapes) != len(transaction._entries)):
+        return False
+    arrays_cls = getattr(sys.modules.get("mlx_vlm.models.cache"), "ArraysCache", None)
+    if arrays_cls is None:
+        return False
+    positions = transaction._positions
+    if len(positions) + len(transaction._entries) != len(transaction.caches):
+        return False
+    plans = []
+    for (entry, gen), tape in zip(transaction._entries, tapes):
+        if tape[0] is not entry or tape[1] != 1 or type(entry) is not arrays_cls or entry.batch_size != 1:
+            return False
+        spec = entry._speculation
+        if spec is None or spec["generation"] != gen or len(entry.cache) != 2 or len(spec["initial_state"]) != 2:
+            return False
+        total = spec["length"]
+        if keep > total:
+            return False
+        records = spec["records"]
+        if len(records) != 2 or 0 not in records or 1 not in records:
+            return False
+        win, st = records[0], records[1]
+        if win[0] != "window" or st[0] != "states":
+            return False
+        if win[1].shape[1] - win[2] != total or (1 if st[1] is None else st[1].shape[1] + 1) != total:
+            return False
+        plans.append((entry, spec, total, win, st, tape))
+    for cache, read_pos, initial in positions.values():
+        adv = read_pos() - initial
+        if adv > keep:
+            cache.trim(adv - keep)
+    store = getattr(_VERIFY_STATE, "deferred", None)
+    retained = mx.array([keep], mx.uint32) if keep > 0 else None
+    rows = [keep]
+    for entry, spec, total, (_, source, width), (_, _, final), (_, index, replay, mask, folds, has_final) in plans:
+        initial_state = spec["initial_state"]
+        lp, lpa, vl, vla = spec["initial_metadata"]
+        if keep == 0:
+            entry.cache[0] = mx.contiguous(source[:, : width])
+            entry.cache[1] = initial_state[1]
+        else:
+            if keep < total or vl is not None:
+                entry.cache[0] = mx.contiguous(source[:, keep : keep + width])
+            if has_final and keep == total:
+                entry.cache[1] = final
+                if store is not None:
+                    store.pop(id(entry), None)
+                entry.__dict__.pop("_unsloth_pending", None)
+                entry.__dict__.pop("_unsloth_pending_path", None)
+            elif folds and _install_deferred_replay(entry, index, replay, retained, mask, rows):
+                pass
+            else:
+                if store is not None:
+                    store.pop(id(entry), None)
+                entry.cache[1] = replay(mask = _retained_mask(rows, replay.args[0].shape[1], mask))[1]
+                if folds:
+                    entry.__dict__["_unsloth_pending"] = (entry.cache[1], replay, retained)
+        entry._left_padding = lp
+        entry._left_padding_advance = lpa + (keep if lp is not None else 0)
+        entry._lengths = vl
+        entry._lengths_advance = vla + (keep if vl is not None else 0)
+        entry.metadata_revision += 1
+        entry._speculation = None
+    transaction._active = False
+    return True
 
 
 @functools.cache
 def _taped_transaction_class(base):
     def commit(self, lengths):
         lengths = _committed_lengths(lengths)
+        tapes = self.__dict__.get("_unsloth_tapes")
+        if (tapes and isinstance(lengths, list) and len(lengths) == 1
+                and _fast_commit_taped_single(self, tapes, lengths[0])):
+            self.__dict__.pop("_unsloth_tapes", None)
+            return
         base.commit(self, lengths)
         _replay_tapes(self.__dict__.pop("_unsloth_tapes", ()), lengths)
 
@@ -7899,9 +8037,9 @@ def _pathsum_verify_supported(language_model):
         return False
     tensor_units = nax.nax_available()
     if not tensor_units:
-        formats = {(getattr(p, "bits", None), getattr(p, "mode", None)) for p in language_model.model.modules()
-                   if isinstance(p, nn.Linear) or hasattr(p, "bits") and not isinstance(p, nn.QuantizedEmbedding)}
-        if formats != {(4, "affine")}:
+        modes = {getattr(p, "mode", None) for p in language_model.model.modules()
+                 if isinstance(p, nn.Linear) or hasattr(p, "bits") and not isinstance(p, nn.QuantizedEmbedding)}
+        if modes != {"affine"}:
             return False
     return (nax.kernel_probe_passed(_PATHSUM_PROBE_KEY, __name__, "probe_gdn_pathsum", attention.invariant_attention_available)
             and (not tensor_units or nax.kernel_probe_passed(
@@ -8017,21 +8155,61 @@ def _verify_gdn(self, layer, inputs, cache, route, with_states, qk_eps, l2 = Fal
         conv_state = mx.zeros((batch, K - 1, layer.conv_dim), dtype = inputs.dtype)
     conv_input = mx.concatenate([conv_state, mixed_qkv], axis = 1)
     cache.update_window(0, conv_input, K - 1, lengths = cache.lengths)
-    initial, dtype = cache[1], conv_input.dtype
-    pending = cache.__dict__.pop("_unsloth_pending", None)
-    retained_path = cache.__dict__.pop("_unsloth_pending_path", None)
+    dtype = conv_input.dtype
     tree = getattr(_VERIFY_STATE, "tree", None)
     sigmoid = getattr(layer.norm, "activation", None) == "sigmoid"
+    fits = all(t.dtype == dtype for t in (z, a, b)) and a.shape == b.shape == (batch, length, layer.num_v_heads)
+    pathsum = (_pathsum_rows(length) and K == 4 and _pathsum_head_layout(Hk, layer.num_v_heads)
+               and layer.A_log.dtype == layer.dt_bias.dtype == dtype == inputs.dtype and not l2 and not sigmoid)
+    deferred_store = getattr(_VERIFY_STATE, "deferred", None)
+    deferred = None if deferred_store is None else deferred_store.get(id(cache))
+    if deferred is not None:
+        _, _, d_replay, d_rows, _, _, d_path = deferred
+        initial = cache.cache[1]
+        key = (length, Hk, layer.num_v_heads, K, dtype, a.dtype, b.dtype, layer.A_log.dtype, layer.dt_bias.dtype,
+               getattr(initial, "dtype", None), qk_eps, layer.norm.eps, l2, sigmoid)
+        verdict = _VERIFY_GDN_VERDICTS.get(key)
+        _, pending_k, pending_v, pending_a, pending_b, A_log, dt_bias, pending_entry = d_replay.args
+        can_defer = (fits and verdict and _TAPE_VERDICTS.get(verdict)
+                     and (d_path is None or tree is not None or pathsum)
+                     and A_log is layer.A_log and dt_bias is layer.dt_bias and pending_k.dtype == dtype
+                     and (pending_a.dtype, pending_b.dtype) == (a.dtype, b.dtype))
+        if can_defer:
+            retained = (pending_k, pending_v, pending_a, pending_b, d_rows)
+            if tree is not None or pathsum:
+                retained = ((*retained[:4], d_rows, attention._invariant_depths(pending_k.shape[1]))
+                            if d_path is None else (*d_path[:4], d_rows, d_path[4]))
+            fold_key = (*key, *(("pathsum",) if pathsum else ()), retained[0].shape[1], tree is not None)
+            if _VERIFY_GDN_FOLDS.get(fold_key) is True:
+                cache.__dict__.pop("_unsloth_pending", None)
+                cache.__dict__.pop("_unsloth_pending_path", None)
+                block = lambda state: (
+                    conv_input, layer.conv1d.weight.reshape(layer.conv_dim, K), a, b, layer.A_log, layer.dt_bias, z,
+                    layer.norm.weight, qk_eps, layer.norm.eps, state, Hk)
+
+                def update(entry, steps):
+                    y, final, q, k, v, advanced = _verify_gdn_folded_block(
+                        *block(pending_entry), pending = retained, l2 = l2, sigmoid = sigmoid, tree = tree, pathsum = pathsum)
+                    replay = functools.partial(with_states, q, k, v, a, b, layer.A_log, layer.dt_bias, advanced,
+                                               use_kernel = True, state_steps = 0)
+                    _VERIFY_STATE.tapes.append(_VerifyTape(cache, 1, replay, None, folds = True, has_final = not pathsum))
+                    return y, final, mx.broadcast_to(final[:, None], (batch, steps, *final.shape[1:]))
+                output, _ = cache.update_recurrent(1, length, update)
+                if hasattr(cache, "advance"):
+                    cache.advance(length)
+                    self._helpers()._qwen3_5_advance_lengths_info(cache, length)
+                return self._linear(layer.out_proj, output.reshape(batch, length, -1))
+        _materialize_deferred(cache, deferred_store)
+    initial = cache[1]
+    pending = cache.__dict__.pop("_unsloth_pending", None)
+    retained_path = cache.__dict__.pop("_unsloth_pending_path", None)
     key = (length, Hk, layer.num_v_heads, K, dtype, a.dtype, b.dtype, layer.A_log.dtype, layer.dt_bias.dtype,
            getattr(initial, "dtype", None), qk_eps, layer.norm.eps, l2, sigmoid)
     verdict = _VERIFY_GDN_VERDICTS.get(key)
-    fits = all(t.dtype == dtype for t in (z, a, b)) and a.shape == b.shape == (batch, length, layer.num_v_heads)
     block = lambda state: (
         conv_input, layer.conv1d.weight.reshape(layer.conv_dim, K), a, b, layer.A_log, layer.dt_bias, z,
         layer.norm.weight, qk_eps, layer.norm.eps,
         mx.zeros((batch, layer.num_v_heads, Dv, layer.head_k_dim), mx.float32) if state is None else state, Hk)
-    pathsum = (_pathsum_rows(length) and K == 4 and _pathsum_head_layout(Hk, layer.num_v_heads)
-               and layer.A_log.dtype == layer.dt_bias.dtype == dtype == inputs.dtype and not l2 and not sigmoid)
     fused = lambda state: _verify_gdn_block(*block(state), l2 = l2, sigmoid = sigmoid, tree = tree, pathsum = pathsum)
     # A passed check holds the key of the replay its commit relies on.
     if fits and verdict and _TAPE_VERDICTS.get(verdict):
@@ -8774,6 +8952,8 @@ def _exact_verify_class(base, name, *cache_key):
 
     def taped_gated_delta(self, layer, inputs, mask, cache):
         if getattr(_VERIFY_STATE, "tapes", None) is None:
+            if (store := getattr(_VERIFY_STATE, "deferred", None)) is not None and id(cache) in store:
+                _materialize_deferred(cache, store)
             if (decode_bindings is not None and getattr(_VERIFY_STATE, "serving", False)
                     and _decode_gdn_fits(layer, inputs, mask, cache) and _bindings_intact(fused_bindings)
                     and _bindings_intact(decode_bindings) and _bindings_intact(tape_bindings)
@@ -8784,6 +8964,8 @@ def _exact_verify_class(base, name, *cache_key):
             qk_eps = qk_eps_of(layer)
             if qk_eps is not None:
                 return _verify_gdn(self, layer, inputs, cache, route, kernels.gated_delta_update_with_states, qk_eps, l2)
+        if (store := getattr(_VERIFY_STATE, "deferred", None)) is not None and id(cache) in store:
+            _materialize_deferred(cache, store)
         if getattr(_VERIFY_STATE, "tree", None) is not None:
             raise RuntimeError("a draft tree's gated delta layers need the fused verify block")
         return taped(self, layer, inputs, mask, cache)
@@ -11152,15 +11334,20 @@ def tree_commit(transaction, caches, path):
     rows, tapes = mx.array(path, mx.int32), transaction.__dict__.pop("_unsloth_tapes", ())
     windows = [cache._speculation["records"][0] for cache, *_ in tapes]
     transaction.abort()
-    gather = lambda x: mx.take(x, rows, axis = 1)
+    store = getattr(_VERIFY_STATE, "deferred", None)
     retained, taps = mx.array([len(path)], mx.uint32), {}
-    for (cache, index, replay, mask, _, _), (_, source, width) in zip(tapes, windows):
+    for (cache, index, replay, mask, folds, _), (_, source, width) in zip(tapes, windows):
         q, k, v, a, b, A_log, dt_bias, entry = replay.args
-        path_replay = functools.partial(replay.func, gather(q), gather(k), gather(v), gather(a), gather(b), A_log, dt_bias, entry,
-                                        **replay.keywords)
-        cache[index] = path_replay(mask = mask)[1]
-        cache._unsloth_pending = (cache[index], path_replay, retained)
-        cache._unsloth_pending_path = (k, v, a, b, rows)
+        path_info = (k, v, a, b, rows)
+        if not (folds and _install_deferred_replay(cache, index, replay, retained, mask, None, path_info)):
+            if store is not None:
+                store.pop(id(cache), None)
+            gather = lambda x: mx.take(x, rows, axis = 1)
+            path_replay = functools.partial(replay.func, gather(q), gather(k), gather(v), gather(a), gather(b), A_log, dt_bias, entry,
+                                            **replay.keywords)
+            cache[index] = path_replay(mask = mask)[1]
+            cache._unsloth_pending = (cache[index], path_replay, retained)
+            cache._unsloth_pending_path = path_info
         if width not in taps:   # built on the host, once: as arrays per layer they were most of the commit's GPU ops
             taps[width] = mx.array([*range(width), *(row + width for row in path)][-width:], mx.int32)
         cache[0] = mx.take(source, taps[width], axis = 1)
@@ -12158,9 +12345,10 @@ def _warm_verify_moe(model):
             _VERIFY_STATE.serving, _VERIFY_STATE.plain_decode = outer
 
 
-def warm_inference(model, int8_prefill = None, ane_prefill = None, fast_verify = None):
+def warm_inference(model, int8_prefill = None, ane_prefill = None, fast_verify = None, *,
+                   verify_batch_size = 1, verify_max_width = None):
     """Generate two greedy tokens from a short prompt, so the first request skips the scopes' kernel builds and
-    first-use checks; checks keyed by a request's row count still run then."""
+    first-use checks."""
     speculates = getattr(model, "_unsloth_speculates", False)   # set by building a drafter for it
     with (inference_scopes(model, ("speculative",), int8_prefill = int8_prefill, ane_prefill = ane_prefill, fast_verify = fast_verify)
           if speculates else nullcontext()):
@@ -12173,6 +12361,10 @@ def warm_inference(model, int8_prefill = None, ane_prefill = None, fast_verify =
         from .speculative import warm_speculative_rounds
 
         warm_speculative_rounds(model)
+    if verify_batch_size > 1 and (speculates or verify_max_width is not None):
+        from .speculative import _warm_batched_verify
+
+        _warm_batched_verify(model, verify_batch_size, verify_max_width, fast_verify)
 
 
 def _warm_verify_gdn(model):

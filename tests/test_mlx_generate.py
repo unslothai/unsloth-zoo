@@ -1621,6 +1621,18 @@ def test_prefill_consumers_forward_the_loaded_model(monkeypatch, consumer):
     with pytest.raises(Reached): globals()[consumer]() if consumer else session.add(GenerationRequest(prompt="p"))
 
 
+@pytest.mark.parametrize("requests", [1, 2, "cancelled"])
+def test_speculative_batch_primes_a_lone_row_before_its_first_token(monkeypatch, requests):
+    from unsloth_zoo.mlx import generate, speculative
+    joined, retired, engine = [], [], types.SimpleNamespace(rows=[], retiring={}, round_refusal=None, lm=None, controller=None, drafter=None, _materialize_deferred=lambda: None, step=lambda waiting: iter(()), add=lambda row, initial_tree_rows=0: (engine.rows.append(row.uid), joined.append(initial_tree_rows)))
+    adapter = _vlm_adapter(); adapter._prompt_inputs = lambda rows: {"input_ids": __import__("numpy").array([[1, 2]])}; monkeypatch.setattr(speculative, "_initial_tree_rows", lambda *_: 8)
+    session = object.__new__(generate._SpeculativeBatchSession); session.__dict__.update(adapter=adapter, engine=engine, speculative=types.SimpleNamespace(admit=lambda m, row, *a, **k: (__import__("dataclasses").replace(row, pending=3, cache=[row.uid]), 0.0)), tokenizer=adapter.processor.tokenizer, stop_tokens=frozenset(), _next_row=0, _held=None, _layout=None, _pending={}, _drawn={}, usable=True, _resume=lambda *a: 0, _embedded=lambda n: contextlib.nullcontext([n]))
+    if requests == "cancelled": assert session.cancel(session.add(GenerationRequest(prompt="p", prompt_cache_state=types.SimpleNamespace(open=print, checkpoint=print, retire=lambda entries: retired.append(entries()))))) and retired == [[0]] and not engine.rows
+    [session.add(GenerationRequest(prompt="p")) for _ in range(2 if requests == 2 else 1)]
+    events, before = session.step(), list(joined)
+    assert next(events) and session.usable and (before, joined) == (([0, 0], [0, 0]) if requests == 2 else ([], [8]))
+
+
 @pytest.mark.parametrize("vlm", [False, True])
 def test_public_generate_caps_prefill_to_the_auto_offload_plan(monkeypatch, vlm):
     import unsloth_zoo.mlx.loader as loader
