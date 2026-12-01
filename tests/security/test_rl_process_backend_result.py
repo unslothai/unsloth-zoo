@@ -29,7 +29,9 @@ import time
 import numpy as np
 import pytest
 
-from unsloth_zoo.rl_environments import _run_in_subprocess, create_locked_down_function
+import pickle
+
+from unsloth_zoo.rl_environments import _result_loads, _run_in_subprocess, create_locked_down_function
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason = "fork start method")
 
@@ -86,6 +88,14 @@ def test_plain_results_still_returned():
     assert out["move"] == "W" and out["steps"] == 3 and out["pair"] == (1.5, None)
     assert np.array_equal(out["grid"], np.arange(4))
     assert out["seen"] == collections.Counter("aab")
+
+
+@pytest.mark.parametrize("protocol", [4, 5])
+def test_numpy_arrays_load_under_each_default_protocol(protocol):
+    # Python 3.14 defaults to protocol 5, which rebuilds contiguous arrays through _frombuffer.
+    arr = np.arange(12, dtype = np.float32).reshape(3, 4)
+    out = _result_loads(pickle.dumps(("ok", {"a": arr, "t": arr.T, "s": np.float64(2.5)}), protocol = protocol))
+    assert np.array_equal(out[1]["a"], arr) and np.array_equal(out[1]["t"], arr.T) and out[1]["s"] == 2.5
 
 
 class _Custom:

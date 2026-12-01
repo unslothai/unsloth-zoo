@@ -1367,6 +1367,8 @@ pass
 _RESULT_GLOBALS = frozenset(
     [("builtins", name) for name in _INERT_GLOBALS | {"bool", "bytes", "dict", "float", "int", "list", "str", "tuple"}]
     + [(module, name) for module in ("numpy.core.multiarray", "numpy._core.multiarray") for name in ("_reconstruct", "scalar")]
+    # Pickle protocol 5 (the default from Python 3.14) rebuilds contiguous arrays with _frombuffer.
+    + [(module, "_frombuffer") for module in ("numpy.core.numeric", "numpy._core.numeric")]
     + [("numpy", "ndarray"), ("numpy", "dtype")]
     + [("collections", name) for name in ("Counter", "OrderedDict", "defaultdict", "deque")]
 )
