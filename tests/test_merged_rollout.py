@@ -1106,7 +1106,9 @@ def test_load_vllm_only_wraps_when_enabled():
     ]
     assert any(
         isinstance(n.test, ast.BoolOp) and isinstance(n.test.op, ast.And) and
-        [getattr(v.func, "id", None) for v in n.test.values] == ["_merged_rollout_enabled", "_merged_rollout_auto_engine_ok"] and
+        # Expert parallel never takes merged rollout (#3072); unparse, since `not expert_parallel` is not a Call.
+        [ast.unparse(v).split("(")[0] for v in n.test.values]
+        == ["not expert_parallel", "_merged_rollout_enabled", "_merged_rollout_auto_engine_ok"] and
         getattr(n.body[-1].value.func, "id", None) == "install_merged_rollout_engine_wrapper"
         for n in guards
     )
@@ -1118,7 +1120,7 @@ def test_load_vllm_only_wraps_when_enabled():
     ]
     assert len(mode_guards) == 1 and ast.unparse(mode_guards[0].test) == (
         "enable_lora and (not use_async) and (not use_engine) and (not use_bitsandbytes) and (not is_fp8) and "
-        "(_merged_rollout_mode() == 'attention')"
+        "(not expert_parallel) and (_merged_rollout_mode() == 'attention')"
     )
     assert [ast.unparse(t) for t in mode_guards[0].body] == ["engine_args['lora_target_modules'] = list(_MERGED_ROLLOUT_PUNICA_MODULES)"]
     assert source.count("_merged_rollout") == 4
