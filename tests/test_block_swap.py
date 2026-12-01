@@ -771,13 +771,18 @@ def test_reserve_estimate_scales_with_tokens():
     assert estimate_training_reserve_bytes(cfg, 2048, safety_bytes = 0) == one + one // 16
 
 
-def test_pool_bytes_gives_equal_size_blocks_of_different_shapes_a_pool_each():
+def test_pool_bytes_shares_one_pool_across_layouts_unless_disabled(monkeypatch):
     a = [((64, 64), torch.bfloat16)]
     b = [((32, 128), torch.bfloat16)]
     sigs = [_mod._layer_signature([("w", torch.empty(s, dtype = d, device = "meta"))]) for (s, d), in (a, b, a, b)]
     assert sigs[0] != sigs[1]
-    assert _mod._pool_bytes([10] * 4, 2, sigs) == 4 * 10
+    # Two layouts: one shared pool of depth + 1 slabs beats a pool per layout (2 + 2 slots).
+    assert _mod._pool_bytes([10] * 4, 2, sigs) == 3 * 10
     assert _mod._pool_bytes([10] * 4, 2, [sigs[0]] * 4) == 3 * 10
+    # A lone large layer keeps its own pool: sharing would size every slab for it.
+    assert _mod._pool_bytes([100, 10, 10, 10], 2, [sigs[1], sigs[0], sigs[0], sigs[0]]) == 100 + 3 * 10
+    monkeypatch.setenv("UNSLOTH_OFFLOAD_SHARED_SLOTS", "0")
+    assert _mod._pool_bytes([10] * 4, 2, sigs) == 4 * 10
 
 
 def test_auto_swap_indices_takes_only_the_shortfall():
