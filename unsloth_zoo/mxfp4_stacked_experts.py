@@ -97,17 +97,14 @@ def _dequantize_chunk(param, start, end, dtype, transpose, counts):
 
 
 def _active_dequant_enabled():
-    # UNSLOTH_MOE_SELECTIVE_DEQUANT=0 keeps the whole stack (the same switch as the 4-bit stacks' capped plan).
     return os.environ.get("UNSLOTH_MOE_SELECTIVE_DEQUANT", "auto").strip() != "0"
 
 
-# Calls that decoded only the routed experts, and the experts they decoded vs the full stacks they replaced.
 ACTIVE_DEQUANT_STATS = {"calls": 0, "experts_dequantized": 0, "experts_total": 0}
 
 
 def _active_experts(counts, rows):
-    """Sync-free: ``rows`` expert ids, the routed ones ascending, then unrouted padding (no row reaches it). At most
-    ``rows`` experts can be routed, so a (rows, N, K) stack holds every one; offsets stay on the device."""
+    """Sync-free: routed ids first, then unrouted padding; at most ``rows`` experts are routed, so ``[:rows]`` holds all."""
     E = counts.shape[0]
     unrouted_last = (counts == 0).to(torch.int64) * E + torch.arange(E, device = counts.device)
     experts = torch.argsort(unrouted_last)[:rows]
@@ -116,8 +113,7 @@ def _active_experts(counts, rows):
 
 
 def _dequantize_experts_by_id(param, experts, dtype, transpose, sub_counts):
-    """``_dequantize_chunk`` for the experts ``experts`` (device ids) of the stack, in that order."""
-    if hasattr(param, "dequantize_experts"):  # NVFP4 / MXFP8 / own-format stacks (packed_experts.py)
+    if hasattr(param, "dequantize_experts"):
         from unsloth_zoo.packed_experts import PACKED_EXPERT_STATS
         if not torch.compiler.is_compiling():
             PACKED_EXPERT_STATS["chunks"] += 1
@@ -131,8 +127,7 @@ def _dequantize_experts_by_id(param, experts, dtype, transpose, sub_counts):
 
 
 def _packed_expert_bytes(param):
-    """Packed bytes of one expert (codes and per-expert companions), which the routed-expert decode gathers."""
-    E = param._original_shape[0]
+    E =param._original_shape[0]
     nbytes = getattr(param, "nbytes_packed", None)
     if nbytes is not None:
         return nbytes() / E
@@ -141,10 +136,7 @@ def _packed_expert_bytes(param):
 
 
 def _active_grouped_mm(inputs, param, counts, dtype, transpose, out_dim, budget = None):
-    """Few rows: decode only as many experts as there are rows (every routed one), not the dense (E, N, K) stack.
-    Taken only when those experts' dense rows plus their gathered packed bytes stay within 7/8 of the dense stack
-    and within the chunk budget (``budget`` = the learned one). None when it does not apply or does not fit; a
-    failed allocation lowers the learned budget so later calls (and a graph capture after warm-up) skip it."""
+    """Decode only the M routed experts, or None; an OOM lowers the learned budget so later calls skip it."""
     M = inputs.shape[0]
     E = param._original_shape[0]
     if not (0 < M < E and _active_dequant_enabled()):
@@ -202,7 +194,6 @@ def _chunked_grouped_mm(inputs, param, counts, ends, dtype, transpose):
         del out
         return mxfp4_grouped_matmul(inputs, param.data, _scales(param), counts, trans = not transpose)
     if adaptive and ends is None:
-        # Host offsets are not read yet, so only sync-free routed-expert selection applies.
         result = _active_grouped_mm(inputs, param, counts, dtype, transpose, out_dim, budget)
         if result is not None:
             return result
@@ -439,7 +430,6 @@ def _scales(param):
 def _grouped(inputs, param, counts, ends, transpose):
     if _fused(inputs, param, transpose):
         return mxfp4_grouped_matmul(inputs, param.data, _scales(param), counts, trans = not transpose)
-    # ``ends`` stays None on CUDA: _chunked_grouped_mm reads the offsets on the host only when several chunks need them.
     return _chunked_grouped_mm(inputs, param, counts, ends, inputs.dtype, transpose)
 
 
@@ -578,8 +568,7 @@ class Mxfp4StackedExperts(nn.Module):
         counts = torch.zeros(self.num_experts, dtype = torch.int64, device = flat_idx.device)
         counts.scatter_add_(0, flat_idx, torch.ones_like(flat_idx))
         ends_device = torch.cumsum(counts, 0, dtype = torch.int32)
-        # No host offsets here: the fused GEMM schedules on device, and the chunked fallback reads them only when its
-        # experts take more than one chunk (UNSLOTH_MXFP4_EAGER_HOST_ENDS=1 restores the eager read).
+        # No host offsets: fused GEMM schedules on device; chunked reads them only when experts need several chunks.
         ends = None
         if (
             os.environ.get("UNSLOTH_MXFP4_EAGER_HOST_ENDS", "0") == "1"

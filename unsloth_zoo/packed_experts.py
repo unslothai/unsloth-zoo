@@ -384,13 +384,11 @@ class _PackedExpertParam(torch.nn.Parameter):
         return self._decode(self.data[start:end], scales[start:end], g, dtype or self.packed_dtype, transpose, counts)
 
     def dequantize_experts_by_id(self, experts, dtype = None, transpose = None, token_counts = None):
-        """``dequantize_experts`` for the expert ids ``experts`` (an int64 device tensor), in that order: the packed
-        bytes of those experts are gathered, so only ``len(experts)`` dense experts are allocated."""
+        """``dequantize_experts`` for the ids ``experts`` (in that order), decoding only their gathered packed bytes."""
         scales, glob = self._companions()
         transpose = self.packed_transposed if transpose is None else bool(transpose)
         E = self.data.shape[0]
         experts = experts.to(self.device)
-        # Per-expert companions are gathered with the codes; an empty or per-tensor one is passed through.
         if scales is not None and scales.dim() > 0 and scales.shape[0] == E:
             scales = scales.index_select(0, experts)
         if glob is not None and glob.numel() and glob.numel() % E == 0:

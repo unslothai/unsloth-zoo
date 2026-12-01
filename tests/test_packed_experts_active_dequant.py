@@ -1,10 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Unsloth Zoo - Utilities for Unsloth
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-"""CUDA packed expert stacks (NVFP4 / MXFP8 / MXFP4) on the dequantize + grouped GEMM path: with fewer rows than
-7/8 of the experts only as many experts as rows are decoded (every routed one), never the dense (E, N, K) stack;
-outputs and dX stay bitwise those of the whole-stack decode. The MXFP4 stacked-experts forward reads no host offsets
-when one chunk holds every expert."""
 
 import pytest
 import torch
@@ -23,7 +19,6 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason = "needs a
 
 @pytest.fixture(autouse = True)
 def _dequantize_path(monkeypatch):
-    # The path this covers: no decode-in-GEMM kernel (sm_75, ROCm, or switched off).
     monkeypatch.setenv("UNSLOTH_PACKED_EXPERTS_FUSED", "0")
     monkeypatch.setenv("UNSLOTH_MXFP4_FUSED_GEMM", "0")
     monkeypatch.delenv("UNSLOTH_MOE_SELECTIVE_DEQUANT", raising = False)
@@ -69,13 +64,12 @@ def test_routed_only_decode_is_bitwise_the_whole_stack(monkeypatch, fmt, transpo
     in_dim = K if transpose_b else N
     before = dict(mse.ACTIVE_DEQUANT_STATS)
     out, dx = _run(fmt, param, counts, rows, in_dim, transpose_b)
-    # Forward and dX each decoded `rows` experts instead of E.
     assert mse.ACTIVE_DEQUANT_STATS["calls"] - before["calls"] == 2
     assert mse.ACTIVE_DEQUANT_STATS["experts_dequantized"] - before["experts_dequantized"] == 2 * rows
     monkeypatch.setenv("UNSLOTH_MOE_SELECTIVE_DEQUANT", "0")
     before = dict(mse.ACTIVE_DEQUANT_STATS)
     want, want_dx = _run(fmt, param, counts, rows, in_dim, transpose_b)
-    assert mse.ACTIVE_DEQUANT_STATS == before   # the kill switch decodes the whole stack
+    assert mse.ACTIVE_DEQUANT_STATS == before
     assert torch.equal(out, want)
     assert torch.equal(dx, want_dx)
 
@@ -101,15 +95,14 @@ def test_peak_holds_the_routed_experts_not_the_stack(monkeypatch):
     monkeypatch.setenv("UNSLOTH_MOE_SELECTIVE_DEQUANT", "0")
     whole = peak()
     assert whole >= E * expert_bytes
-    # The routed experts' dense rows plus their gathered packed bytes (a quarter of that for NVFP4).
+    # Dense routed rows plus their gathered packed bytes (~0.28x dense for NVFP4) stay under the 1.5x bound.
     assert active < 1.5 * rows * expert_bytes
     assert active * 4 < whole
 
 
 @pytest.mark.parametrize("fmt", ["nvfp4", "mxfp8", "mxfp4"])
 def test_routed_decode_only_where_it_allocates_less(fmt):
-    # Dense rows plus gathered packed bytes must stay within 7/8 of the dense stack: NVFP4 / MXFP4 (0.28 packed
-    # bytes per dense byte) up to 0.68 E rows, MXFP8 (0.52) up to 0.57 E.
+    # Limits: the most rows where dense rows plus packed bytes stay within 7/8 of the dense stack.
     E, N, K = 64, 64, 128
     param = _stack(fmt, E, N, K)
     limit = {"nvfp4": 43, "mxfp8": 36, "mxfp4": 44}[fmt]
@@ -165,12 +158,11 @@ def test_mxfp4_stacked_forward_reads_no_host_offsets(monkeypatch):
     assert reads == []
     monkeypatch.setenv("UNSLOTH_MXFP4_EAGER_HOST_ENDS", "1")
     module(x, idx, weight)
-    assert reads == [(E,)]   # the kill switch restores the eager read
+    assert reads == [(E,)]
 
 
 @pytest.mark.parametrize("fmt", ["nvfp4", "mxfp4"])
 def test_routed_decode_captures_in_a_cuda_graph(fmt):
-    # Sync-free: the routed-expert selection and its offsets stay on the device, so a decode step can be captured.
     E, N, K = 32, 128, 256
     param = _stack(fmt, E, N, K)
     counts, rows = _routing(E, 2, 4)
@@ -209,7 +201,6 @@ def test_routed_decode_honours_the_learned_chunk_budget(monkeypatch):
     before = mse.ACTIVE_DEQUANT_STATS["calls"]
     with torch.no_grad():
         out = mse._chunked_grouped_mm(x, param, counts, None, torch.bfloat16, True)
-    # The failed routed decode lowers the budget below its size; the chunked path answers, and later calls skip it.
     budget = mse._CHUNK_BUDGET[x.device.index][0]
     assert budget < rows * N * K * 2
     monkeypatch.setattr(mse, "_dequantize_experts_by_id", real)
