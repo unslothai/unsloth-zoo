@@ -16,8 +16,7 @@
 """bf16 CPU training on Arm: attention calls whose query needs a gradient, and full-sequence no-grad calls (reference
 forwards), run through the fp32 SDPA kernel (exact upcast in, output rounded to bf16, gradients back in bf16),
 matching an fp32 SDPA on the same bf16 values; cached decode steps take it too on Linux aarch64 (not macOS, or with
-UNSLOTH_CPU_SDPA_FP32_DECODE=0); fp32 queries under bf16 autocast take it too, returning bf16; other fp32 queries, other
-CPUs and UNSLOTH_CPU_SDPA_FP32=0 keep transformers' own function."""
+UNSLOTH_CPU_SDPA_FP32_DECODE=0)."""
 import os
 import platform
 
@@ -371,7 +370,6 @@ def _autocast_call(table, q, k, v, mask = None):
 
 @pytest.mark.parametrize("value_dtype", [torch.float32, torch.bfloat16])
 def test_float32_call_under_bf16_autocast_runs_in_fp32(mapping, monkeypatch, value_dtype):
-    """float32 masters under bf16 autocast: RoPE makes query / key float32, the value may be bf16."""
     from unsloth_zoo.cpu import ops
     table, original = mapping
     monkeypatch.setattr(ops, "SDPA_FP32_AUTOCAST_ENGAGED", [0])
@@ -387,7 +385,6 @@ def test_float32_call_under_bf16_autocast_runs_in_fp32(mapping, monkeypatch, val
     assert q.grad.dtype == torch.float32 and v.grad.dtype == value_dtype and torch.isfinite(q.grad).all()
     assert not _cpu_autocast_on()
 
-    # Kill switch: autocast's bf16 kernel, as before.
     monkeypatch.setenv("UNSLOTH_CPU_SDPA_FP32_AUTOCAST", "0")
     q2, k2, v2 = (t.detach().clone().requires_grad_(True) for t in (q, k, v))
     out2 = _autocast_call(table, q2, k2, v2)
@@ -406,7 +403,6 @@ def test_float32_call_without_autocast_is_untouched(mapping, monkeypatch):
     ref, _ = original(_Attn(), q, k, v, None)
     assert out.dtype == torch.float32 and torch.equal(out, ref)
     assert ops.SDPA_FP32_ENGAGED[0] == 0 and ops.SDPA_FP32_AUTOCAST_ENGAGED[0] == 0
-    # fp16 autocast is not bf16 attention: left alone.
     with torch.autocast("cpu", dtype = torch.float16):
         table["sdpa"](_Attn(), q, k, v, None)
     assert ops.SDPA_FP32_AUTOCAST_ENGAGED[0] == 0
