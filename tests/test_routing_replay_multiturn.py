@@ -14,11 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Multi-turn R3: a later turn's prompt re-prefills the earlier turns, and vLLM returns those
-prefill routes for the whole prompt (prompt_start 0, the default; a slept engine or an evicted /
-partial prefix-cache block always re-prefills). The earlier turn's tokens were sampled with that
-turn's own routes, so replay must keep them. CPU only, no model."""
-
 from types import SimpleNamespace
 
 import numpy as np
@@ -43,7 +38,6 @@ def replay(monkeypatch):
 
 
 def _routes(n, value):
-    # Distinct top-k ids per row: (value + row + [0, 1]) mod EXPERTS, the same on every layer.
     base = (np.arange(n)[:, None] + value + np.arange(TOP_K)[None, :]) % EXPERTS
     return np.repeat(base[:, None, :], LAYERS, axis = 1).astype(np.uint8)
 
@@ -61,9 +55,7 @@ FULL = PROMPT2 + C2
 
 
 def _two_turns(llm_calls = None):
-    # Turn 1 forwards P1 + C1[:-1] (prefill for P1, decode for C1): 5 rows.
     turn1 = _routes(len(P1 + C1) - 1, 0)
-    # Turn 2 re-prefills P1 + C1 + T1 with other routes, then decodes C2[:-1]: 9 rows.
     turn2 = _routes(len(FULL) - 1, 4)
     rr.record_routed_experts([_request(P1, C1, turn1)])
     rr.record_routed_experts([_request(PROMPT2, C2, turn2)])
@@ -73,9 +65,8 @@ def _two_turns(llm_calls = None):
 def test_later_turn_keeps_the_earlier_turn_routes(replay):
     turn1, turn2 = _two_turns()
     rows = rr._lookup(tuple(FULL)).long()
-    # Rows turn 1 forwarded (its prompt and decoded tokens) are turn 1's, not turn 2's re-prefill.
     assert torch.equal(rows[:5], torch.as_tensor(turn1).long())
-    # Turn 1 never forwarded its last sampled token: turn 2's prefill row is the only one.
+    # Turn 1 never forwarded its last sampled token (row 5), so turn 2's prefill is its only route.
     assert torch.equal(rows[5:9], torch.as_tensor(turn2[5:9]).long())
     assert torch.equal(rows[9], torch.full((LAYERS, TOP_K), -1))
     assert rr.routing_replay_stats()["earlier_turn_rows"] == 5
@@ -103,8 +94,6 @@ def test_three_turns_chain(replay):
 
 
 def test_sibling_generate_calls_keep_their_own_prompt_rows(replay):
-    # One rollout split over two generate calls: same prompt, other completions. Neither call's
-    # sequence is a prefix of the other's prompt, so each keeps its own rows.
     a, b = _routes(5, 0), _routes(5, 3)
     rr.record_routed_experts([_request(P1, [6, 7, 8], a)])
     rr.record_routed_experts([_request(P1, [16, 17, 18], b)])
@@ -115,7 +104,7 @@ def test_sibling_generate_calls_keep_their_own_prompt_rows(replay):
 
 def test_a_new_rollout_never_takes_routes_from_the_previous_one(replay):
     rr.record_routed_experts([_request(P1, C1, _routes(5, 0))])
-    rr._STATE.forwarded_since_record = True  # a training forward changed the policy
+    rr._STATE.forwarded_since_record = True
     turn2 = _routes(len(FULL) - 1, 4)
     rr.record_routed_experts([_request(PROMPT2, C2, turn2)])
     assert torch.equal(rr._lookup(tuple(FULL)).long()[:9], torch.as_tensor(turn2).long())
@@ -148,7 +137,7 @@ def test_weights_follow_the_kept_routes(replay, monkeypatch):
     assert out == 1
     store2 = rr._STATE.generations[rr._STATE.generation_id][-1][0]
     weights = store2.weights.get(key2, None)
-    # This capture has no weights of its own, so only the rows taken from turn 1 carry any.
+    # This capture has no weights of its own, so only turn 1's rows carry any.
     assert weights is not None
     assert torch.equal(weights[:5], w1[:5])
     assert torch.isnan(weights[5:]).all()
