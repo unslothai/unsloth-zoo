@@ -2878,7 +2878,9 @@ def _head_bias(bias, weight):
 
 # Writes the head gradient into lm_head.weight.grad in the loss forward (eager only): no second [V, H] gradient lives
 # through the activation peak. The backward factor is pre-applied from the last backward and repaired if it differs.
-_HEAD_INPLACE = os.environ.get("UNSLOTH_FUSED_CE_HEAD_GRAD_INPLACE", "1") != "0"
+# Opt-in (UNSLOTH_FUSED_CE_HEAD_GRAD_INPLACE=1): the peak cut is one [V, H] buffer (4 to 9% on 0.6B-2B models) and it
+# adds host syncs per forward and backward.
+_HEAD_INPLACE = os.environ.get("UNSLOTH_FUSED_CE_HEAD_GRAD_INPLACE", "0") == "1"
 _HEAD_DEVICES = ("cuda",)
 _HEAD_S = {"last": None}
 CALLS.setdefault("ce_head_inplace", 0)
