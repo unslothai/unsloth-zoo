@@ -50,10 +50,9 @@ class _Experts(nn.Module):
         return x + x[:, :d.shape[0]] @ d * 0.01 + self.lora
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason = "BlockSwap eviction needs a CUDA device")
 @pytest.mark.parametrize("quantize", _QUANTIZE)
 def test_offloaded_stack_survives_model_to_bare_cuda(quantize):
-    if not torch.cuda.is_available():
-        pytest.skip("needs CUDA")
     from unsloth_zoo.block_swap import BlockSwap
     torch.manual_seed(0)
     layers = nn.ModuleList([_Experts(quantize) for _ in range(4)])
