@@ -22,10 +22,7 @@ import pytest
 @pytest.fixture
 def G(monkeypatch):
     monkeypatch.setenv("UNSLOTH_ALLOW_CPU", "1")
-    try:
-        from unsloth_zoo import gradient_checkpointing as G
-    except ImportError as e:
-        pytest.skip(f"unsloth_zoo import unavailable: {e}")
+    from unsloth_zoo import gradient_checkpointing as G
     return G
 
 
