@@ -2712,3 +2712,22 @@ def test_remove_unwraps_a_swap_wrapper_under_routing_replay():
     sw.remove()
     assert layers[0]._gradient_checkpointing_func is outer and outer._unsloth_replay_checkpoint is orig
     layers[0](torch.ones(2, 4, requires_grad = True)).sum().backward()   # no stale swap controller runs
+
+
+def test_shared_pool_never_grows_one_card_of_a_split_layer():
+    # depth 2: per-layout pools need (106, 6001) bytes, shared slabs (300, 3000): GPU 0 would triple, so no sharing.
+    class _B:
+        def __init__(self, sig, sizes):
+            self.sig, self.sizes = sig, sizes
+
+    d0, d1 = torch.device("cuda", 0), torch.device("cuda", 1)
+    blocks = [_B("a", {d0: 100, d1: 1})] + [_B("b", {d0: 1, d1: 1000})] * 3 + [_B("c", {d0: 1, d1: 1000})] * 3
+    sw = _mod.BlockSwap.__new__(_mod.BlockSwap)
+    sw.blocks, sw.depth = blocks, 2
+    sw._plan_pools()
+    assert not sw._slabs and all(b.pkey == b.sig for b in blocks)
+    for b in blocks[1:]:
+        b.sizes = {d0: 100, d1: 1000}
+    blocks[0].sizes = {d0: 100, d1: 1000}
+    sw._plan_pools()
+    assert len(sw._slabs) == 1 and len({b.pkey for b in blocks}) == 1

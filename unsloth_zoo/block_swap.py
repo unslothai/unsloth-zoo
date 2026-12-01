@@ -2066,12 +2066,14 @@ class BlockSwap:
         for devs, group in groups.items():
             layouts = {}
             for b in group:
-                layouts.setdefault(b.sig, [0, sum(b.sizes.values())])[0] += 1
+                layouts.setdefault(b.sig, [0, b.sizes])[0] += 1
             if len(layouts) < 2:
                 continue
-            per_layout = sum(min(self.depth + 1, n) * size for n, size in layouts.values())
+            per_layout = {d: sum(min(self.depth + 1, n) * sizes[d] for n, sizes in layouts.values()) for d in devs}
             top = {d: max(b.sizes[d] for b in group) for d in devs}
-            if min(self.depth + 1, len(group)) * sum(top.values()) < per_layout:
+            shared = {d: min(self.depth + 1, len(group)) * top[d] for d in devs}
+            # No card may need more than its per-layout pools did, else a fitting split layer could OOM there.
+            if all(shared[d] <= per_layout[d] for d in devs) and sum(shared.values()) < sum(per_layout.values()):
                 key = ("shared",) + devs
                 self._slabs[key] = top
                 for b in group:
