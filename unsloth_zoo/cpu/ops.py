@@ -664,8 +664,13 @@ def patch_cpu_sdpa_gqa():
     return True
 
 
-# bf16 attention calls that ran in float32 (tests and benchmarks read it).
 SDPA_FP32_ENGAGED = [0]
+SDPA_FP32_AUTOCAST_ENGAGED = [0]
+
+
+def _sdpa_fp32_under_autocast():
+    setting = os.environ.get("UNSLOTH_CPU_SDPA_FP32_AUTOCAST", "1").strip().lower()
+    return setting not in ("0", "false", "no", "off")
 
 
 def _bf16_sdpa_in_fp32_pays():
@@ -723,7 +728,8 @@ def patch_cpu_bf16_sdpa_fp32():
     every call whose query needs a gradient and by the no-grad calls a reference forward makes (full-sequence and
     non-causal attention), so no-grad reference / old-policy forwards of DPO and GRPO see the same attention as the
     policy forward they are compared with. Decode steps against a KV cache take it too on Linux aarch64, where the
-    upcast of the cache per call is still faster than the bf16 kernel; elsewhere they keep the bf16 kernel."""
+    upcast of the cache per call is still faster than the bf16 kernel. float32 calls under bf16 autocast take it too,
+    returning bf16 (UNSLOTH_CPU_SDPA_FP32_AUTOCAST=0 turns that off)."""
     if not _bf16_sdpa_in_fp32_pays():
         return False
     try:
@@ -737,13 +743,19 @@ def patch_cpu_bf16_sdpa_fp32():
 
     @functools.wraps(original)
     def sdpa_attention_forward(module, query, key, value, attention_mask, *args, **kwargs):
-        if not (isinstance(query, torch.Tensor) and isinstance(key, torch.Tensor) and query.device.type == "cpu"
-                and query.dtype == torch.bfloat16 and _fp32_attention_call(module, query, key, kwargs)):
+        if not (isinstance(query, torch.Tensor) and isinstance(key, torch.Tensor) and query.device.type == "cpu"):
+            return original(module, query, key, value, attention_mask, *args, **kwargs)
+        # Under bf16 autocast, RoPE's float32 cos / sin leave q / k in float32, where autocast would use the bf16 kernel.
+        autocast_bf16 = (query.dtype == torch.float32 and isinstance(value, torch.Tensor)
+                         and value.dtype in (torch.float32, torch.bfloat16) and _sdpa_fp32_under_autocast()
+                         and _cpu_autocast_state() == (True, torch.bfloat16))
+        if not ((query.dtype == torch.bfloat16 or autocast_bf16) and _fp32_attention_call(module, query, key, kwargs)):
             return original(module, query, key, value, attention_mask, *args, **kwargs)
         if kwargs.get("cache", None) is not None:  # a paged cache would be written with fp32 keys / values
             return original(module, query, key, value, attention_mask, *args, **kwargs)
         if not torch.compiler.is_compiling():
             SDPA_FP32_ENGAGED[0] += 1
+            SDPA_FP32_AUTOCAST_ENGAGED[0] += autocast_bf16
         if isinstance(attention_mask, torch.Tensor) and attention_mask.is_floating_point():
             attention_mask = attention_mask.float()
         # Other bf16 tensors (T5's position_bias) join the mask or the scores, so they are upcast too.
@@ -752,7 +764,7 @@ def patch_cpu_bf16_sdpa_fp32():
         with torch.autocast("cpu", enabled = False):
             output, weights = original(module, query.float(), key.float(), value.float(), attention_mask,
                                        *args, **kwargs)
-        return output.to(query.dtype), weights
+        return output.to(torch.bfloat16 if autocast_bf16 else query.dtype), weights
 
     sdpa_attention_forward._unsloth_cpu_fp32 = True
     # The registry's local entry wins over its global one (patch_sdpa_bool_causal_mask writes it too); a patch
@@ -766,7 +778,15 @@ def patch_cpu_bf16_sdpa_fp32():
 SDPA_CAUSAL_PAD_ENGAGED = [0]
 # Key blocks (512) above the diagonal are skipped only under is_causal: from 513 keys there is one to skip.
 _CAUSAL_PAD_MIN_KEYS = 513
-_CAUSAL_PAD_LAST = [None, None]  # [weakref to last mask checked, verdict]: one check per forward, not per layer
+# Verdict stamped on the mask (one per forward, shared by its layers); stale after an optimizer step or
+# invalidate_causal_pad_verdicts(), never keyed on _version / identity.
+_CAUSAL_PAD_EPOCH = [0]
+_CAUSAL_PAD_STEP_HOOK = []
+
+
+def invalidate_causal_pad_verdicts(*args, **kwargs):
+    """Recheck every stamped mask on its next use (after editing a mask in place)."""
+    _CAUSAL_PAD_EPOCH[0] += 1
 
 
 def _causal_pad_wanted():
@@ -775,26 +795,29 @@ def _causal_pad_wanted():
 
 def _is_causal_right_pad_mask(mask, q_len, k_len):
     """Right-padded causal mask? is_causal matches on real rows; padded rows differ, so they must carry no loss."""
+    # Keep above the length checks: under torch.compile they would guard (and specialize) dynamic lengths.
+    if torch.compiler.is_compiling():
+        return False
     if not (isinstance(mask, torch.Tensor) and mask.dtype == torch.bool and mask.dim() == 4 and mask.device.type == "cpu"
             and q_len == k_len and k_len >= _CAUSAL_PAD_MIN_KEYS and mask.shape[1] == 1
             and mask.shape[-2] == q_len and mask.shape[-1] == k_len) or isinstance(mask, torch.fx.Proxy):
         return False
-    if torch.compiler.is_compiling():
-        return False
-    # Inference tensors have no version counter, so their verdict is never cached.
-    version = None if mask.is_inference() else mask._version
-    last, verdict = _CAUSAL_PAD_LAST
-    if version is not None and last is not None and last() is mask and verdict[1] == version:
-        return verdict[0]
+    # Inference tensors are always rechecked.
+    cache = not mask.is_inference()
+    stamp = getattr(mask, "_unsloth_causal_pad", None) if cache else None
+    if stamp is not None and stamp[0] == _CAUSAL_PAD_EPOCH[0]:
+        return stamp[1]
     valid = mask[:, 0, -1, :]  # last query row sees every non-padding key
     lengths = valid.sum(-1)
     ok = bool((lengths > 0).all()) and torch.equal(valid, torch.arange(k_len) < lengths[:, None])
     if ok:
         causal = torch.ones(q_len, k_len, dtype = torch.bool).tril_()
         ok = torch.equal(mask[:, 0], causal[None] & valid[:, None, :])
-    if version is not None:
-        import weakref
-        _CAUSAL_PAD_LAST[0], _CAUSAL_PAD_LAST[1] = weakref.ref(mask), (ok, version)
+    if cache:
+        try:
+            mask._unsloth_causal_pad = (_CAUSAL_PAD_EPOCH[0], ok)
+        except Exception:
+            pass
     return ok
 
 
@@ -822,6 +845,12 @@ def patch_cpu_sdpa_causal_right_pad():
         return original(module, query, key, value, attention_mask, *args, **kwargs)
 
     sdpa_attention_forward._unsloth_cpu_causal_pad = True
+    if not _CAUSAL_PAD_STEP_HOOK:
+        try:
+            from torch.optim.optimizer import register_optimizer_step_post_hook
+            _CAUSAL_PAD_STEP_HOOK.append(register_optimizer_step_post_hook(invalidate_causal_pad_verdicts))
+        except Exception:
+            pass
     ALL_ATTENTION_FUNCTIONS["sdpa"] = sdpa_attention_forward
     if getattr(sdpa_attention, "sdpa_attention_forward", None) is original:
         sdpa_attention.sdpa_attention_forward = sdpa_attention_forward

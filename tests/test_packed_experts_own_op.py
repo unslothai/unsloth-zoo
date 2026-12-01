@@ -547,3 +547,25 @@ def test_cpu_fallback_dequantizes_only_experts_with_rows(monkeypatch, transpose_
     assert torch.equal(x.grad, x2.grad)
     assert sorted(set(decoded)) == [1, 2, 3, 9, 15]
     assert len(decoded) == 2 * 5
+
+
+@pytest.mark.parametrize("transpose_b", [True, False])
+@pytest.mark.parametrize("rows_per_expert", [[2, 1, 3, 4], [0, 2, 3, 0]])
+def test_cpu_fallback_one_window_returns_the_gemm_output(monkeypatch, transpose_b, rows_per_expert):
+    # Every row in one window of active experts: no output buffer and copy, as before the active-expert scan.
+    E, N, K = 4, 32, 64
+    param = _toy(E = E, N = N, K = K)
+    counts = torch.tensor(rows_per_expert, dtype = torch.int64)
+    x = torch.randn(int(counts.sum()), K if transpose_b else N)
+    made = []
+    real = mse._grouped_mm
+
+    def grouped_mm(*args):
+        made.append(real(*args))
+        return made[-1]
+
+    monkeypatch.setattr(mse, "_grouped_mm", grouped_mm)
+    out = mse._chunked_grouped_mm(x, param, counts, None, x.dtype, transpose_b)
+    assert len(made) == 1 and out is made[0]
+    monkeypatch.setattr(mse, "_grouped_mm", real)
+    assert torch.equal(out, _reference(x, param, counts, transpose_b))

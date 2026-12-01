@@ -15,6 +15,7 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import os
+import threading
 import torch
 import torch.nn as nn
 import inspect
@@ -424,10 +425,45 @@ pass
 TEMPORARY_PATCHES.append(patch_bitsandbytes_linear4bit_forward)
 
 
+_entered_checkpoint_hooks = threading.local()
+
+
+def _track_checkpoint_hooks():
+    """torch < 2.8 has no hook getter: record which checkpoint saved-tensor hooks each thread has entered."""
+    try:
+        import torch.utils.checkpoint as checkpoint_module
+    except Exception:
+        return
+    for name in ("_checkpoint_hook", "_recomputation_hook"):
+        cls = getattr(checkpoint_module, name, None)
+        if cls is None or cls.__dict__.get("_unsloth_tracked", False):
+            continue
+
+        def __enter__(self, _enter = cls.__enter__):
+            result = _enter(self)
+            # Exit may run on another thread (generator closed by gc): remember this thread's list.
+            self._unsloth_entered = _entered_checkpoint_hooks.__dict__.setdefault("hooks", [])
+            self._unsloth_entered.append(self)
+            return result
+
+        def __exit__(self, *args, _exit = cls.__exit__):
+            entered = self.__dict__.pop("_unsloth_entered", None)
+            if entered is not None:
+                for i in range(len(entered) - 1, -1, -1):
+                    if entered[i] is self:
+                        del entered[i]
+                        break
+            return _exit(self, *args)
+
+        cls.__enter__ = __enter__
+        cls.__exit__ = __exit__
+        cls._unsloth_tracked = True
+
+
 def _in_checkpoint_saved_tensors_hooks():
     top = getattr(torch._C._autograd, "_top_saved_tensors_default_hooks", None)
     if top is None:
-        return False
+        return bool(getattr(_entered_checkpoint_hooks, "hooks", None))
     try:
         hooks = top(False)
     except Exception:
@@ -470,13 +506,20 @@ def patch_bitsandbytes_matmul4bit_checkpoint_weight():
 
     def backward(ctx, *grad_outputs):
         tensors = getattr(ctx, "tensors", None)
-        if isinstance(tensors, tuple) and len(tensors) == 2 and tensors[1] is _MATMUL4BIT_SAVED_B:
-            (B,) = ctx.saved_tensors
-            ctx.tensors = (None, B)
-        return original_backward(ctx, *grad_outputs)
+        if not (isinstance(tensors, tuple) and len(tensors) == 2 and tensors[1] is _MATMUL4BIT_SAVED_B):
+            return original_backward(ctx, *grad_outputs)
+        # A retained graph backpropagates again with its own recomputed weight: put the sentinel back each time.
+        (B,) = ctx.saved_tensors
+        ctx.tensors = (None, B)
+        try:
+            return original_backward(ctx, *grad_outputs)
+        finally:
+            ctx.tensors = tensors
 
     MatMul4Bit.forward = staticmethod(forward)
     MatMul4Bit.backward = staticmethod(backward)
     MatMul4Bit._unsloth_checkpoint_weight = True
+    if not hasattr(torch._C._autograd, "_top_saved_tensors_default_hooks"):
+        _track_checkpoint_hooks()
 pass
 TEMPORARY_PATCHES.append(patch_bitsandbytes_matmul4bit_checkpoint_weight)

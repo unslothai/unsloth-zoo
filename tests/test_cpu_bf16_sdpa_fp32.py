@@ -16,7 +16,7 @@
 """bf16 CPU training on Arm: attention calls whose query needs a gradient, and full-sequence no-grad calls (reference
 forwards), run through the fp32 SDPA kernel (exact upcast in, output rounded to bf16, gradients back in bf16),
 matching an fp32 SDPA on the same bf16 values; cached decode steps take it too on Linux aarch64 (not macOS, or with
-UNSLOTH_CPU_SDPA_FP32_DECODE=0); fp32 queries, other CPUs and UNSLOTH_CPU_SDPA_FP32=0 keep transformers' own function."""
+UNSLOTH_CPU_SDPA_FP32_DECODE=0)."""
 import os
 import platform
 
@@ -360,3 +360,49 @@ def test_tiny_model_training_step_engages(mapping):
     finally:
         del os.environ["UNSLOTH_CPU_SDPA_FP32_DECODE"]
     assert ops.SDPA_FP32_ENGAGED[0] == 16  # the prefill only
+
+
+def _autocast_call(table, q, k, v, mask = None):
+    with torch.autocast("cpu", dtype = torch.bfloat16):
+        out, _ = table["sdpa"](_Attn(), q, k, v, mask)
+    return out
+
+
+@pytest.mark.parametrize("value_dtype", [torch.float32, torch.bfloat16])
+def test_float32_call_under_bf16_autocast_runs_in_fp32(mapping, monkeypatch, value_dtype):
+    from unsloth_zoo.cpu import ops
+    table, original = mapping
+    monkeypatch.setattr(ops, "SDPA_FP32_AUTOCAST_ENGAGED", [0])
+    monkeypatch.delenv("UNSLOTH_CPU_SDPA_FP32_AUTOCAST", raising = False)
+    assert ops.patch_cpu_bf16_sdpa_fp32() is True
+    q, k, v = _qkv(torch.float32)
+    v = v.detach().to(value_dtype).requires_grad_(True)
+    out = _autocast_call(table, q, k, v)
+    assert out.dtype == torch.bfloat16 and ops.SDPA_FP32_ENGAGED[0] == 1 and ops.SDPA_FP32_AUTOCAST_ENGAGED[0] == 1
+    ref, _ = original(_Attn(), q.detach(), k.detach(), v.detach().float(), None)
+    assert torch.equal(out, ref.to(torch.bfloat16))
+    out.float().sum().backward()
+    assert q.grad.dtype == torch.float32 and v.grad.dtype == value_dtype and torch.isfinite(q.grad).all()
+    assert not _cpu_autocast_on()
+
+    monkeypatch.setenv("UNSLOTH_CPU_SDPA_FP32_AUTOCAST", "0")
+    q2, k2, v2 = (t.detach().clone().requires_grad_(True) for t in (q, k, v))
+    out2 = _autocast_call(table, q2, k2, v2)
+    with torch.autocast("cpu", dtype = torch.bfloat16):
+        base, _ = original(_Attn(), q2, k2, v2, None)
+    assert torch.equal(out2, base) and ops.SDPA_FP32_AUTOCAST_ENGAGED[0] == 1
+
+
+def test_float32_call_without_autocast_is_untouched(mapping, monkeypatch):
+    from unsloth_zoo.cpu import ops
+    table, original = mapping
+    monkeypatch.setattr(ops, "SDPA_FP32_AUTOCAST_ENGAGED", [0])
+    ops.patch_cpu_bf16_sdpa_fp32()
+    q, k, v = _qkv(torch.float32)
+    out, _ = table["sdpa"](_Attn(), q, k, v, None)
+    ref, _ = original(_Attn(), q, k, v, None)
+    assert out.dtype == torch.float32 and torch.equal(out, ref)
+    assert ops.SDPA_FP32_ENGAGED[0] == 0 and ops.SDPA_FP32_AUTOCAST_ENGAGED[0] == 0
+    with torch.autocast("cpu", dtype = torch.float16):
+        table["sdpa"](_Attn(), q, k, v, None)
+    assert ops.SDPA_FP32_AUTOCAST_ENGAGED[0] == 0
