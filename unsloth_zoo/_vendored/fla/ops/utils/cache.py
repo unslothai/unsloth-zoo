@@ -127,6 +127,53 @@ def _precompile_configs(autotuner, args, kwargs, configs) -> None:
         logger.debug("Parallel autotune compile skipped: %r", exc)
 
 
+# Unsloth: backported from fla PR #1868 (utils/env.py restore_cuda_stack). The CUDA driver sizes the
+# per-thread stack of every thread the device can hold for the largest stack frame it has launched, and
+# keeps it. One autotune candidate that spills registers (chunk_bwd_kernel_dqkwg needs 22.7 KB per thread
+# on a B200) leaves that reserved for the rest of the process although the config that wins does not
+# need it: about 6 GB on a B200 after a cold Qwen3.5 GDN backward. Each benchmark now gives the stack
+# back when it grew. UNSLOTH_FLA_RESTORE_CUDA_STACK=0 turns it off.
+_CU_LIMIT_STACK_SIZE = 0
+_STACK_RESTORES = 0  # how many benchmarks gave stack back (tests)
+
+
+@cache
+def _cuda_driver():
+    if os.environ.get("UNSLOTH_FLA_RESTORE_CUDA_STACK", "1") == "0" or getattr(torch.version, "hip", None):
+        return None
+    try:
+        import ctypes
+        import sys
+        driver = ctypes.CDLL("nvcuda.dll" if sys.platform == "win32" else "libcuda.so.1")
+        driver.cuCtxGetLimit, driver.cuCtxSetLimit  # noqa: B018 (both symbols must exist)
+        return driver
+    except Exception:
+        return None
+
+
+def _cuda_stack_limit(driver):
+    """Per-thread stack size of the current CUDA context in bytes, or None without one."""
+    import ctypes
+    size = ctypes.c_size_t()
+    if driver.cuCtxGetLimit(ctypes.byref(size), _CU_LIMIT_STACK_SIZE) != 0:
+        return None
+    return size.value
+
+
+def _restore_cuda_stack(driver, limit) -> None:
+    global _STACK_RESTORES
+    import ctypes
+    if limit is None or (_cuda_stack_limit(driver) or 0) <= limit:
+        return
+    try:
+        if torch.cuda.is_current_stream_capturing():
+            return
+    except Exception:
+        pass
+    if driver.cuCtxSetLimit(_CU_LIMIT_STACK_SIZE, ctypes.c_size_t(limit)) == 0:
+        _STACK_RESTORES += 1
+
+
 def _full_autotune() -> bool:
     return os.environ.get("UNSLOTH_FLA_FULL_AUTOTUNE", "0") == "1"
 
@@ -609,7 +656,13 @@ class CachedAutotuner(Autotuner):
             _precompile_configs(self, args, meta, configs)
         # A config standing for n identical stage twins is timed n times and keeps its best result.
         n = (getattr(self, "_unsloth_bench_repeats", None) or {}).get(id(config), 1)
-        timings = [super(CachedAutotuner, self)._bench(*args, config=config, **meta) for _ in range(n)]
+        driver = _cuda_driver()
+        limit = _cuda_stack_limit(driver) if driver is not None else None
+        try:
+            timings = [super(CachedAutotuner, self)._bench(*args, config=config, **meta) for _ in range(n)]
+        finally:
+            if limit is not None:
+                _restore_cuda_stack(driver, limit)
         return min(timings)
 
     def maybe_load_cached_config(self, key: AutotuneKey):
