@@ -252,8 +252,7 @@ class TestBackendIsolation:
 
 
 class TestWslPromotionWithFallbackOptOut:
-    # UNSLOTH_DISABLE_ALLOC_FALLBACK=1 skips the roundup block (and its strip), so the >= 2.10
-    # promotion of a legacy value must itself drop expandable_segments on WSL.
+    # The opt-out skips the roundup block's strip, so promotion itself must drop expandable_segments.
     @pytest.mark.parametrize("legacy,expected", [
         ("expandable_segments:True,max_split_size_mb:128", "max_split_size_mb:128"),
         ("expandable_segments:True", None),
