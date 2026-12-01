@@ -1,0 +1,1183 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Fast Verify weight repacking on real MLX: packed tiles and records, their calibration and routes, and restore to stock."""
+
+from collections import Counter
+from contextvars import copy_context
+from copy import copy, deepcopy
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import numpy as np
+import pytest
+
+mx = pytest.importorskip("mlx.core")
+
+from mlx_simulation import mlx_is_simulated
+
+if mlx_is_simulated():
+    pytest.skip("requires real MLX", allow_module_level=True)
+
+from mlx import nn
+from unsloth_zoo.mlx import ane, generate, inference, loader, matmul, nax, offload, repack, speculative, utils
+
+nax_only = pytest.mark.skipif(not nax.nax_available(), reason="requires NAX")
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _reset_exact_verify_cache():
+    yield
+    inference._exact_verify_class.cache_clear()
+
+
+def _served(widths, run):
+    return copy_context().run(lambda: repack.served_widths.set(widths) and run())
+
+
+def _reference(x, stock, bits):
+    n, k = stock[0].shape[0], x.shape[-1]
+    words = np.array(stock[0]).reshape(n, -1, 2 * bits)
+    offsets = np.arange(64, dtype=np.uint32) * bits
+    index, shift = offsets // 32, offsets % 32
+    crossing = shift + bits > 32
+    codes = words[:, :, index] >> shift
+    codes[:, :, crossing] |= words[:, :, index[crossing] + 1] << (32 - shift[crossing])
+    scales, biases = (np.array(a.astype(mx.float32), dtype=np.float64) for a in stock[1:])
+    weights = (codes & ((1 << bits) - 1)) * scales[:, :, None] + biases[:, :, None]
+    return np.array(x.astype(mx.float32), dtype=np.float64) @ weights.reshape(n, k).T
+
+
+def _ulps(actual, expected):
+    ulp = np.ldexp(1.0, np.maximum(np.frexp(abs(expected))[1] - 1, -126) - 7)
+    return abs(np.asarray(actual.astype(mx.float32)) - expected) / ulp
+
+def _stub_warm(monkeypatch, model):
+    model.generate = lambda *a, **kw: None
+    for name in ("_warm_qmv_rows", "_warm_verify_moe", "_warm_verify_gdn"):
+        monkeypatch.setattr(inference, name, lambda m: None)
+
+
+def _qlinear(k, n, *, bits=4, group_size=64, bias=False, dtype=mx.bfloat16, freeze=False):
+    p = nn.QuantizedLinear(k, n, bias=bias, group_size=group_size, bits=bits)
+    p.set_dtype(dtype)
+    return p.eval().freeze() if freeze else p.eval()
+
+
+@nax_only
+@pytest.mark.parametrize("bits", [3, 5, 6])
+@pytest.mark.parametrize("n,k", [(3776, 1536), (6688, 3584), (16672, 5632), (2048, 4096)])
+def test_held_out_repack_record_operands(monkeypatch, tmp_path, bits, n, k):
+    monkeypatch.setattr(repack, "_CACHE_PATH", tmp_path)
+    monkeypatch.setattr(repack, "_READY", {})
+    assert repack.record_supported(n, k // 64, bits)
+    w = mx.random.normal((n, k), key=mx.random.key(19)).astype(mx.bfloat16)
+    stock = mx.quantize(w, group_size=64, bits=bits)
+    selection = repack.prepare_record(stock, bits)
+    assert selection is not None
+    record, profile = selection
+    x = mx.random.normal((33, k), key=mx.random.key(29)).astype(mx.bfloat16)
+    token = matmul.fast_lane_verify.set(True)
+    try:
+        refs = [_reference(x, tuple(a[i : i + 256] for a in stock), bits) for i in range(0, n, 256)]
+        ref = np.concatenate(refs, axis=1)
+        assert _ulps(repack.record_low(x[:2], record, n, bits), ref[:2]).max() <= 2
+        for m in (1, 2, 3, 4, 5, 8, 9, 16, 17, 24, 32):
+            if m <= 4:
+                base = mx.quantized_matmul(x[:m, None], *(a[None] for a in stock),
+                                           transpose=True, group_size=64, bits=bits).reshape(m, n)
+            else:
+                base = matmul.lane_qmm(x[:m], *stock, 64, bits)
+            out = repack.record_project_rows(x[:m], record, n, bits, profile)
+            if m <= 4:
+                assert mx.array_equal(out.view(mx.uint16), base.view(mx.uint16)).item(), m
+            errors, stock_errors = _ulps(out, ref[:m]), _ulps(base, ref[:m])
+            assert errors.max() <= (stock_errors.max() if m <= 4 else 2)
+            assert errors.mean() <= (1 if m == 1 else 1.01) * stock_errors.mean()
+        assert mx.array_equal(repack.record_project_rows(x, record, n, bits, profile),
+                              repack.record_prefill(x, record, n, bits)).item()
+    finally:
+        matmul.fast_lane_verify.reset(token)
+
+
+def test_verify_error_gate_floors_spacing_per_row_and_bounds_mean(monkeypatch):
+    ref = np.array([[128, 2**-9], [2**-3, 2**-9]])
+    stock = np.full_like(ref, 3.0)
+    near_zero = 131 * 2**-16
+    output = mx.array([[128, near_zero], [2**-3, 2**-9]], mx.bfloat16)
+    assert repack._accurate(output, ref, stock)
+    output = mx.array([[128, 2**-9], [2**-3, near_zero]], mx.bfloat16)
+    assert not repack._accurate(output, ref, stock)
+    assert repack._verify_error_within(2, 1.0043, 1)
+    assert not repack._verify_error_within(2, 1.0051, 1)
+    x = mx.arange(32)[:, None]
+    profile = repack.RepackProfile((2,), (4,), (8,), (16,), extra=(8,) + (0,) * 15)
+    monkeypatch.setattr(repack, "record_project", lambda x, record, n, bits, route, prepared=None, **kw: x + route[0])
+    assert repack.record_project_rows(x, None, 1, 3, profile)[-1, 0].item() == 47
+    y = repack.record_project_rows(x[:17], None, 1, 3, profile)
+    assert mx.array_equal(y[:, 0], mx.array([*range(8, 16), *range(24, 33)])).item()
+    monkeypatch.setattr(repack, "_CHECK_BLOCK_BYTES", 4 * 64 * 32)   # 32-row blocks
+    a = mx.zeros((96, 64), mx.bfloat16)
+    rows = lambda v: lambda r: (v[r],)
+    assert repack._blocks_match(96, 64, rows(a), rows(a)) and not repack._blocks_match(96, 64, rows(a), rows(a.at[95, 0].add(1)))
+
+
+@nax_only
+def test_half_profile_checks_each_operands_codebooks_and_accuracy(monkeypatch):
+    route = (4, "contiguous", "spread", "inline", 32)
+    profile = repack.RepackProfile(("row_qmv",), ("row_qmv",), route, route)
+    scales = mx.full((2, 3), 0.125, mx.bfloat16)
+    biases = mx.full((2, 3), 2, mx.bfloat16)
+    source = (None, scales, biases)
+    chosen = repack._half_candidate(source, profile, 3, 64)
+    assert chosen.short[2] == chosen.wide[2] == "half"
+    assert [chosen.route(m) for m in (2, 3, 4)] == [profile.route(m) for m in (2, 3, 4)]
+    assert repack._half_candidate(source, profile, 3, 128) == chosen
+    assert repack._half_candidate(source, profile, 3, 32) is None
+    scales[1, 2] = 2**-12
+    assert repack._half_candidate(source, profile, 3, 64) is None
+    scales[1, 2] = 0.125
+    biases[1, 2] = 2**-14
+    assert repack._half_candidate(source, profile, 3, 64) is None
+    x = mx.zeros((17, 64), mx.bfloat16)
+    monkeypatch.setattr(repack, "record_project", lambda v, _, n, b, route, *args, **kw:
+                        mx.full((len(v), n), int(route[2:3] == ("half",)), v.dtype))
+    for split in (0, 8, 9):
+        folded = profile._replace(extra=(split,))
+        half = folded._replace(wide=chosen.wide)
+        dispatched = tuple(m for m in range(5, 18) if repack.record_project_rows(x[:m], None, 2, 3, half).any().item())
+        assert repack._half_widths(folded, half, len(x)) == dispatched == tuple(range(9, 18))
+        assert repack._check_profiles(x, None, 3, 64, lambda m: x[:m, :2], np.zeros((17, 2)),
+                                      folded, (17,), half) == (True, False)
+
+
+@nax_only
+def test_calibration_samples_the_stock_serving_route(monkeypatch):
+    x = mx.random.normal((3, 512), key=mx.random.key(9)).astype(mx.bfloat16)
+    weights = mx.random.normal((256, 512), key=mx.random.key(11)).astype(x.dtype)
+    source = mx.quantize(weights, group_size=64, bits=3)
+    indices = mx.array([*range(32), *range(64, 96), *range(128, 160), *range(224, 256)])
+    for cutoff in (4, 0):
+        monkeypatch.setattr(inference, "_LANE_LOW_ROWS", cutoff)
+        expected = (mx.quantized_matmul(x[:, None], *(a[None] for a in source), transpose=True,
+                                        group_size=64, bits=3)[:, 0]
+                    if cutoff else matmul.lane_qmm(x, *source, 64, 3))
+        with (patch.object(inference, "_lane_rows", wraps=inference._lane_rows) as lane,
+              repack._stock_baselines(source, 3) as (full, sample)):
+            assert mx.array_equal(full(x), expected).item()
+            assert mx.array_equal(sample(x), mx.take(expected, indices, axis=-1)).item()
+            assert lane.call_count >= 2
+
+
+@nax_only
+def test_repack_record_cutoff_covers_wide_widths(monkeypatch):
+    monkeypatch.setattr(inference, "_LANE_LOW_ROWS", 32)
+    monkeypatch.setattr(repack, "_inputs", lambda k, dtype: mx.zeros((32, k), dtype))
+    stock = mx.quantize(mx.ones((64, 512), mx.bfloat16), group_size=64, bits=3)
+    record = repack.record_pack(stock, 3)
+    profile = repack._calibrate(stock, record, 64, 8, 3)
+    assert profile is not None and profile.route(24) == repack._ROW_QMV
+    x = mx.random.normal((24, 512), key=mx.random.key(31)).astype(mx.bfloat16)
+    expected = mx.quantized_matmul(x[:, None], *(a[None] for a in stock), transpose=True, group_size=64, bits=3)[:, 0]
+    assert mx.array_equal(repack.record_project_rows(x, record, 64, 3, profile), expected).item()
+    project = repack.record_project
+    monkeypatch.setattr(repack, "record_project", lambda v, *a, **k:
+                        mx.full((24, 64), 0x8000, mx.uint16).view(v.dtype) if len(v) == 24 else project(v, *a, **k))
+    assert repack._calibrate(stock, record, 64, 8, 3) is None
+
+
+@nax_only
+@pytest.mark.parametrize("bad,expected", [((), ("row_qmv_inline",)), ((("row_qmv_inline",),), 2),
+                                          ((("row_qmv_inline",), 2), 4), (repack._ONE_ROW_ORDER, None)])
+def test_one_row_takes_the_first_bitwise_reader_in_order(monkeypatch, bad, expected):
+    x = mx.random.normal((1, 512), key=mx.random.key(29)).astype(mx.bfloat16)
+    source = mx.quantize(mx.random.normal((96, 512), key=mx.random.key(31)).astype(x.dtype), group_size=64, bits=3)
+    project = repack._project_one
+    monkeypatch.setattr(repack, "_project_one", lambda v, r, n, b, route, *args:
+                        mx.zeros((len(v), n), v.dtype) if route in bad else project(v, r, n, b, route, *args))
+    assert repack._one_row(x, _reference(x, source, 3), source, repack.record_pack(source, 3), 96, 3) == expected
+
+
+@pytest.mark.parametrize("bits", [3, 5, 6])
+@pytest.mark.parametrize("kind", ["prepared", "inline"])
+def test_one_row_calibration_can_select_exact_qmv(bits, kind):
+    x = mx.random.normal((1, 512), key=mx.random.key(29)).astype(mx.bfloat16)
+    w = mx.random.normal((96, 512), key=mx.random.key(31)).astype(x.dtype)
+    source = mx.quantize(w, group_size=64, bits=bits)
+    record = repack.record_pack(source, bits)
+    route = (f"row_qmv_{kind}",)
+    expected = repack._stock_one(x, source, bits, 64)
+    with patch.object(matmul, "qmv_rows_inputs", wraps=matmul.qmv_rows_inputs) as inputs:
+        actual = repack._project_one(x, record, w.shape[0], bits, route)
+    assert inputs.call_count == (kind == "prepared")
+    assert mx.array_equal(actual.view(mx.uint16), expected.view(mx.uint16)).item()
+
+
+@nax_only
+def test_repack_rank_sees_only_accurate_routes(monkeypatch):
+    x = mx.ones((4, 512), mx.bfloat16)
+    source = mx.quantize(mx.ones((64, 512), mx.bfloat16), group_size=64, bits=3)
+    packed = repack.record_pack(source, 3)
+    reference = np.zeros((4, 64))
+    assert [repack._SMALL_ROWS in repack._routes(8, 3, rows) for rows in (8, 9)] == [True, False]
+    lanes = [(4, "contiguous", "spread", "inline", 32), (8, "interleave", "spread", "inline", 32)]
+    monkeypatch.setattr(repack, "_routes", lambda *args: (repack._SMALL_ROWS, *lanes))
+    choose = lambda grouped, deep=False: repack._choose_route(x, reference, lambda v: v[:, :64], packed, 3, (2, 3), grouped, deep=deep)
+    for accurate, alone, grouped in ((lanes + [repack._SMALL_ROWS], repack._SMALL_ROWS, lanes[0]),
+                                     (lanes[1:], lanes[1], lanes[1]), ([], None, None)):
+        monkeypatch.setattr(repack, "record_project", lambda v, p, n, b, route, **kw: (route, len(v)))
+        monkeypatch.setattr(repack, "_accurate", lambda out, *_: out[0] in accurate and out[1] in (2, 3))
+        assert (choose(False), choose(True), choose(False, True)) == (alone, grouped, grouped and lanes[1])
+    # A reader accurate at one served width but not the other is not chosen.
+    for width in (2, 3):
+        monkeypatch.setattr(repack, "_accurate", lambda out, *_: out[0] == lanes[1] or out == (lanes[0], width))
+        assert (choose(False), choose(True)) == (lanes[1], lanes[1])
+
+
+@nax_only
+def test_repack_calibration_reuses_only_the_route(monkeypatch, tmp_path):
+    calls = []
+    route = (4, "interleave", "spread", "inline", 32)
+    profile = repack.RepackProfile(route, route, repack._SMALL_ROWS, route)
+    half = profile._replace(wide=(4, "interleave", "half", "inline", 32))
+    def calibrate(*args, **kwargs):
+        calls.append(args[-1])
+        return half
+    def refuse_half(x, record, bits, group_size, stock_at, reference, cached, widths, candidate):
+        assert cached == profile and candidate == half
+        return True, False
+    monkeypatch.setattr(repack, "_CACHE_PATH", tmp_path)
+    monkeypatch.setattr(repack, "_READY", {})
+    monkeypatch.setattr(repack, "_calibrate", calibrate)
+    monkeypatch.setattr(repack, "_check_profiles", refuse_half)
+    records = []
+    # Each case changes one key field of the first: value, bits, n, k, dtype, grouped.
+    base = (1, 3, 96, 512, mx.bfloat16, False)
+    cases = [base] + [base[:i] + (v,) + base[i + 1:] for i, v in enumerate((2, 5, 128, 1024, mx.float16, True))]
+    for value, bits, n, k, dtype, grouped in cases:
+        repack._READY.clear()
+        source = mx.quantize(mx.full((n, k), value, dtype=dtype), group_size=64, bits=bits)
+        source[1][:] = 0.125
+        record, chosen = repack.prepare_record(source, bits, grouped=grouped)
+        assert chosen == (profile if value == 2 else half)
+        records.append(record)
+    assert calls == [3, 5, 3, 3, 3, 3]
+    assert not mx.array_equal(*records[:2]).item()
+    assert repack.cached("shape", lambda: 1) == 1 and _served((9, 16), lambda: repack.cached("shape", lambda: 3)) == 1
+    monkeypatch.setenv("UNSLOTH_MLX_FAST_VERIFY_LOW_ROWS", str(inference._LANE_LOW_ROWS + 1))
+    assert repack.cached("shape", lambda: 0) == 1
+    for module, name in ((inference, "_LANE_LOW_ROWS"), (matmul, "LANE_QMM_MAX_ROWS")):
+        with monkeypatch.context() as runtime:
+            runtime.setattr(module, name, getattr(module, name) + 1)
+            assert repack.cached("shape", lambda: 2) == 2
+            repack._READY.clear()
+            assert repack.cached("shape", lambda: 0) == 2
+
+
+@pytest.mark.parametrize("bits", [2, 3, 4, 5, 6, 8])
+@pytest.mark.parametrize("group_size", [32, 64, 128])
+def test_repack_record_layout_places_split_tails_after_the_codes(bits, group_size):
+    weight = mx.random.normal((96, 512), key=mx.random.key(81)).astype(mx.bfloat16)
+    codes, scales, biases = stock = mx.quantize(weight, group_size=group_size, bits=bits)
+    record = repack.record_pack(stock, bits, group_size=group_size)
+    groups, words_per_group = 512 // group_size, group_size * bits // 32
+    blocks = record.reshape(3, groups, -1)
+    for t, g in ((0, 1), (2, groups - 1)):
+        rows = slice(32 * t, 32 * (t + 1))
+        words = codes[rows, words_per_group * g:words_per_group * (g + 1)].reshape(-1)
+        coeffs = mx.concatenate((scales[rows, g], biases[rows, g])).view(mx.uint32)
+        assert mx.array_equal(blocks[t, g], mx.concatenate((words, coeffs))).item()
+    borrowed = matmul.lane_unpack(record, group_size, scales.dtype, ("biases", "weight"), bits=bits)
+    assert all(mx.array_equal(a, b).item() for a, b in zip(borrowed, (biases, codes), strict=True))
+
+
+@nax_only
+def test_inline_guard_refines_cancelling_rows_but_not_all_zero_rows(monkeypatch):
+    # A refined output reads as a marker; renaming keeps the marked kernels apart from the real ones.
+    # Only the first simdgroup's share reads nonzero, so the threadgroup's shares add to the marker exactly.
+    kernel = mx.fast.metal_kernel
+    monkeypatch.setattr(repack, "_REFINE_PART", repack._REFINE_PART.replace(
+        "return float2(simd_shuffle(hi, 0), simd_shuffle(lo, 0));", "return float2(t < 32 ? 4096.0f : 0.0f, 0.0f);"))
+    monkeypatch.setattr(mx.fast, "metal_kernel", lambda **kw: kernel(**{**kw, "name": kw["name"] + "_marked"}))
+    repack._wide_kernel.cache_clear()
+    try:
+        w = mx.random.normal((64, 512), key=mx.random.key(5)).astype(mx.bfloat16)
+        w[:8] = 0
+        stock, x = mx.quantize(w, group_size=64, bits=3), mx.ones((8, 512), mx.bfloat16)
+        # Rows 8 to 16 read 0.5 in the first half and -0.5 in the second: nonzero partials summing to exactly zero.
+        stock[1][8:16], stock[2][8:16] = 0, mx.where(mx.arange(8) < 4, 0.5, -0.5)
+        y = repack.record_lane_many(x, (repack.record_pack(stock, 3),), (64,), 3, 4, "contiguous", "spread", "inline")[0]
+        expected = _reference(x, stock, 3)
+        assert (expected[:, :16] == 0).all() and mx.all(y[:, :8] == 0).item() and mx.all(y[:, 8:16] == 4096).item()
+        assert _ulps(y[:, 16:], expected[:, 16:]).max() <= 2
+    finally:
+        repack._wide_kernel.cache_clear()
+
+
+@nax_only
+@pytest.mark.parametrize("bits", [3, 5])
+@pytest.mark.parametrize("route", [(4, "contiguous"), (8, "interleave")])
+@pytest.mark.parametrize("rows,columns", [(16, 32), (12, 32), (8, 16)])
+def test_inline_guard_refines_every_cancelled_output_exactly(bits, route, rows, columns):
+    # The second half repeats the weights against the negated input, except for a tiny last input group, so every
+    # output cancels to a distinct small value that reads all of that group's codes. An odd half of 65 groups keeps
+    # mirrored groups on different simdgroups, and 130 groups give every simdgroup a share of the refinement.
+    half, n = 65 * 64, 64
+    w = mx.random.normal((n, half), key=mx.random.key(bits)).astype(mx.bfloat16)
+    stock = tuple(mx.concatenate([a, a], 1) for a in mx.quantize(w, group_size=64, bits=bits))
+    v = mx.random.normal((16, half), key=mx.random.key(7)).astype(mx.bfloat16)
+    v[:, -64:] = 0
+    x = mx.concatenate([v, -v], 1)
+    x[:, -64:] = mx.random.normal((16, 64), key=mx.random.key(8)).astype(mx.bfloat16) / 65536
+    expected = _reference(x[:rows], stock, bits)
+    assert (abs(expected) > 0).all()
+    record = (repack.record_pack(stock, bits),)
+    y = repack.record_lane_many(x[:rows], record, (n,), bits, *route, "spread", "inline", columns)[0]
+    assert _ulps(y, expected).max() <= 0.5
+
+
+@nax_only
+@pytest.mark.parametrize("sg,split", [(4, "contiguous"), (8, "interleave")])
+@pytest.mark.parametrize("bits,group_size", [(2, 32), (3, 64), (5, 64), (6, 128)])
+def test_repack_full_rows_match_dynamic_grouped_reader(bits, group_size, sg, split):
+    widths = (64, 32)
+    weights = [mx.random.normal((n, 512), key=mx.random.key(n)).astype(mx.bfloat16) for n in widths]
+    tiles = tuple(repack.record_pack(mx.quantize(w, group_size=group_size, bits=bits), bits, group_size=group_size)
+                  for w in weights)
+    x = mx.random.normal((32, 512), key=mx.random.key(29)).astype(mx.bfloat16)
+    for rows in (8, 16, 32):
+        v = x[:rows]
+        mr = min(rows, 16)
+        with patch.object(repack, "_wide_kernel", wraps=repack._wide_kernel) as reader:
+            actual = repack.record_lane_many(v, tiles, widths, bits, sg, split, "spread", "inline",
+                                               group_size=group_size)
+            assert reader.call_args.kwargs["full"] == (rows == 8 or rows == 16 and (bits <= 3 or split == "interleave"))
+        dynamic = repack._wide_kernel(mr, widths, x.dtype, bits, sg, split, "spread", "inline", None,
+                                               32, 512, group_size)
+        prepared = matmul._lane_sums_launch(rows, 512, group_size, x.dtype)(inputs=[v])[0]
+        expected = dynamic(inputs=[v, *tiles, prepared], grid=(32 * sg, 3, rows // mr), threadgroup=(32 * sg, 1, 1),
+                           output_shapes=[(rows, n) for n in widths], output_dtypes=[x.dtype] * len(widths))
+        assert all(mx.array_equal(a.view(mx.uint16), b.view(mx.uint16)).item() for a, b in zip(actual, expected, strict=True))
+
+
+@nax_only
+@pytest.mark.parametrize("bits", [2, 3, 5, 6])
+@pytest.mark.parametrize("group_size", [32, 64, 128])
+def test_guarded_half_reader_matches_fp64(bits, group_size):
+    k, n = 512, 64
+    groups = k // group_size
+    words = mx.random.randint(0, 1 << 31, (n, k * bits // 32), key=mx.random.key(bits)).astype(mx.uint32)
+    coeff = mx.random.randint(1, 8, (n, groups), key=mx.random.key(17)).astype(mx.bfloat16)
+    stock = words, coeff / 512, (coeff[:, ::-1] - 8) / 32
+    x = mx.random.randint(-127, 128, (32, k), key=mx.random.key(84)).astype(mx.bfloat16) / 128
+    record = repack.record_pack(stock, bits, group_size=group_size)
+    for rows in (5, 16, 17, 32):
+        expected = repack._fp64(x[:rows], stock, bits)
+        actual, = repack.record_lane_many(x[:rows], (record,), (n,), bits, 8, "interleave", "half", "inline",
+                                           group_size=group_size)
+        assert _ulps(actual, expected).max() <= 0.5
+
+
+@nax_only
+@pytest.mark.parametrize("bits,group_size", [(2, 32), (3, 64), (3, 128), (5, 32), (5, 64), (5, 128), (6, 32), (6, 64), (6, 128)])
+def test_lane_loaded_codes_repeat_the_staged_reader(bits, group_size):
+    # The buffered reader still stages its codes, and folds the contiguous reader's groups in the same order.
+    widths = (64, 32)
+    keys = mx.random.split(mx.random.key(bits * group_size), 3)
+    tiles = tuple(repack.record_pack(mx.quantize(mx.random.normal((n, 1024), key=key).astype(mx.bfloat16),
+                                                  group_size=group_size, bits=bits), bits, group_size=group_size)
+                  for n, key in zip(widths, keys))
+    x = mx.random.normal((17, 1024), key=keys[2]).astype(mx.bfloat16)
+    if group_size == 128:
+        with patch.object(mx.fast, "metal_kernel", new=dict):
+            for mr in (8, 16):
+                kernel = repack._wide_kernel.__wrapped__(mr, widths, x.dtype, bits, 4, "contiguous",
+                                                                "spread", "inline", None, 32, x.shape[-1], group_size)
+                assert "matmul2d_descriptor(MR, NC, FK," in kernel["source"]
+    # Sixteen columns a tile only where a column's group is whole words a lane pair, as the routes offer them.
+    readers = [(32, "spread", "inline"), *[(16, "spread", False)] * (group_size * bits % 64 == 0),
+               *[(32, "compensated", "inline")] * (bits > 4)]
+    for m in (5, 16, 17):
+        for columns, expand, guard in readers:
+            lane, staged = (repack.record_lane_many(x[:m], tiles, widths, bits, 4, split, expand, guard, columns,
+                                                     group_size=group_size) for split in ("contiguous", "buffered"))
+            assert all(mx.array_equal(a.view(mx.uint16), b.view(mx.uint16)).item() for a, b in zip(lane, staged, strict=True))
+
+
+@nax_only
+@pytest.mark.parametrize("bits", [3, 5, 6])
+def test_repack_grid_reader_combines_both_input_partitions(bits):
+    k = 1024
+    widths = (64, 32)
+    stocks = [
+        (mx.full((n, k * bits // 32), word, mx.uint32), mx.ones((n, k // 64), mx.bfloat16),
+         mx.broadcast_to(mx.arange(n).astype(mx.bfloat16)[:, None], (n, k // 64)))
+        for n, word in zip(widths, (0x13579BDF, 0x02468ACE), strict=True)
+    ]
+    tiles = tuple(repack.record_pack(source, bits) for source in stocks)
+    cols = mx.arange(k)[None, :]
+    rows = mx.arange(32)[:, None]
+    # Partials need more bits than BF16 keeps, so rounding either before the sum changes the output.
+    x = ((cols == rows) * 1.0078125 + (cols == 512 + 2 * rows) * 2.015625).astype(mx.bfloat16)
+    route = (8, "grid", "spread", False, 32)
+    assert route in repack._routes(k // 64, bits, 16)
+    assert route not in repack._routes(k // 64, bits, 8)
+    assert route not in repack._routes(k // 128, bits, 16)
+    assert route in repack._routes(k // 32, bits, 16, 32) and route in repack._routes(k // 128, bits, 16, 128)
+    assert route not in repack._routes(k // 64, bits, 16, 32) and route not in repack._routes(k // 256, bits, 16, 128)
+    for m in (9, 15, 16, 17, 32):
+        output = repack.record_lane_many(x[:m], tiles, widths, bits, *route)
+        for y, source in zip(output, stocks, strict=True):
+            expect = mx.array(repack._fp64(x[:m], source, bits), dtype=x.dtype)
+            assert mx.array_equal(y.view(mx.uint16), expect.view(mx.uint16)).item()
+
+
+@nax_only
+@pytest.mark.parametrize("bits", [2, 3, 5, 6])
+@pytest.mark.parametrize("group_size", [32, 64, 128])
+def test_repack_record_codec_and_readers(bits, group_size):
+    w = mx.random.normal((96, 512), key=mx.random.key(71)).astype(mx.bfloat16)
+    x = mx.random.normal((37, 512), key=mx.random.key(29)).astype(w.dtype)
+    stock = mx.quantize(w, group_size=group_size, bits=bits)
+    record = repack.record_pack(stock, bits, group_size=group_size)
+    assert record.nbytes == sum(a.nbytes for a in stock)
+    restored = repack.record_unpack(record, *w.shape, w.dtype, bits, group_size=group_size)
+    for original, copy in zip(stock, restored):
+        assert mx.array_equal(original.view(mx.uint8), copy.view(mx.uint8)).item()
+    def reference(inputs):
+        return mx.quantized_matmul(inputs, *stock, transpose=True, group_size=group_size, bits=bits)
+    assert mx.array_equal(repack.record_qmv(x[:1], record, w.shape[0], bits, group_size=group_size), reference(x[:1])).item()
+    # Enough output tiles that stock takes its unsplit NAX matmul, with a half-filled last tile.
+    wide = mx.quantize(mx.random.normal((544, 512), key=mx.random.key(83)).astype(w.dtype), group_size=group_size, bits=bits)
+    wide_record = repack.record_pack(wide, bits, group_size=group_size)
+    rows = mx.random.normal((1025, 512), key=mx.random.key(31)).astype(w.dtype)
+    prefill = repack.record_prefill(rows, wide_record, 544, bits, group_size=group_size)
+    assert mx.array_equal(prefill, mx.quantized_matmul(rows, *wide, transpose=True, group_size=group_size, bits=bits)).item()
+    staged = repack.repacked_staged_qmm(rows, wide_record[:512], group_size, bits, record=False)
+    fields = tuple(field[:512] for field in wide)
+    native = mx.quantized_matmul(rows, *fields, transpose=True, group_size=group_size, bits=bits)
+    assert mx.array_equal(staged, native).item()
+    routed = repack.repacked_batched_qmm(mx.concatenate((rows, -rows)), wide_record[:512], len(rows),
+                                         record=False, group_size=group_size, bits=bits)
+    assert mx.array_equal(routed[:len(rows)], native).item()
+    assert mx.array_equal(routed[len(rows):], mx.quantized_matmul(-rows, *fields, transpose=True, group_size=group_size, bits=bits)).item()
+    assert mx.array_equal(repack.record_prefill(rows[:20], wide_record, 544, bits, group_size=group_size), prefill[:20]).item()
+    other = mx.quantize(-w[32:], group_size=group_size, bits=bits)
+    other_record = repack.record_pack(other, bits, group_size=group_size)
+    refs = [repack._fp64(x[:16], source, bits) for source in (stock, other)]
+    for width, split, guard in ((3, "interleave", "strict"), (16, "contiguous", "inline"), (16, "buffered", "inline")):
+        inputs, reader = x[:width], ("compensated" if bits == 5 else "spread")
+        outputs = repack.record_lane_many(inputs, (record, other_record), (96, 64), bits, 4, split, reader, guard,
+                                          group_size=group_size)
+        expected = refs
+        if width == 3:
+            outputs.append(repack.record_low(inputs, record, 96, bits, group_size=group_size))
+            expected = [*refs, refs[0]]
+        for output, ref in zip(outputs, expected, strict=True):
+            assert _ulps(output, ref[:width]).max() <= 2
+
+
+@nax_only
+@pytest.mark.parametrize("bits", [3, 5, 6])
+def test_repack_shortlist_scans_spans_and_refines_full_width(bits):
+    if bits == 6:
+        with patch.object(repack, "record_lane_many", wraps=repack.record_lane_many) as launch:
+            repack.record_shortlist(mx.zeros((8, 128), mx.bfloat16), mx.zeros((8192, 26), mx.uint32), 8192, 6, None)
+        assert launch.call_args.args[4:9] == (4, "interleave", "spread", False, 16)
+    spans = [(64, 384), (512, 832)]
+    scanned = np.concatenate([np.arange(lo, hi) for lo, hi in spans])
+    wanted = [scanned[128:], scanned[:512]]
+    weights = np.zeros((896, 512), dtype=np.float32)
+    for row, ids in enumerate(wanted):
+        weights[ids, row * 64 : (row + 1) * 64] = 1
+    weights[384:512, :128] = 2
+    weights[:, 256:] = -(weights[:, :64] + weights[:, 64:128]).mean(axis=1)[:, None]
+    x = mx.array([[1] * 64 + [0] * 192 + [1] * 256, [0] * 64 + [1] * 64 + [0] * 128 + [1] * 256], mx.bfloat16)
+    stock = mx.quantize(mx.array(weights, mx.bfloat16), group_size=64, bits=bits)
+    ids, values = repack.record_shortlist(x, repack.record_pack(stock, bits), len(weights), bits, (spans, mx.array(scanned, mx.uint32)))
+    expected = mx.quantized_matmul(x, *stock, transpose=True, group_size=64, bits=bits)
+    np.testing.assert_array_equal(np.sort(np.array(ids), axis=1), wanted)
+    assert mx.array_equal(values, mx.take_along_axis(expected, ids, axis=1)).item()
+
+
+@pytest.mark.parametrize("bits", [2, 3, 4, 5, 6])
+@pytest.mark.parametrize("group_size", [32, 64, 128])
+def test_small_row_reader_matches_stock_qmv(bits, group_size):
+    w = mx.random.normal((96, 1024), key=mx.random.key(87)).astype(mx.bfloat16)
+    stock = mx.quantize(w, group_size=group_size, bits=bits)
+    packed = matmul.lane_pack(*stock, group_size, bits=bits)
+    x = mx.random.normal((8, 1024), key=mx.random.key(89)).astype(w.dtype)
+    # Stock routes two or more rows to qmv_wide only from GPU generation 15.
+    cases = [(1, 8, None), (1, 2, None)]
+    if (nax._gpu_generation() or 0) >= 15:
+        cases += [(3, 8, None), (7, 8, None), (8, 2, 3)]
+    for m, nsg, ch in cases:
+        ref = mx.quantized_matmul(x[:m], *stock, transpose=True, group_size=group_size, bits=bits)
+        assert mx.array_equal(repack.small_rows(x[:m], packed, bits, nsg, ch, group_size=group_size), ref).item(), (m, nsg, ch)
+
+
+def test_repacked_one_row_keeps_stock_cancellation_order(monkeypatch):
+    x = mx.ones((1, 512), mx.bfloat16)
+    codes, scales, biases = mx.zeros((64, 32), mx.uint32), mx.zeros((64, 8), x.dtype), mx.zeros((64, 8), x.dtype)
+    biases[:32, mx.array([0, 2, 4])] = mx.array([2**25, 1, -(2**25)], x.dtype)
+    biases[32:, mx.array([0, 4, 2])] = mx.array([2**25, 1, -(2**25)], x.dtype)
+    tile = matmul.lane_pack(codes, scales, biases, 64, bits=2)
+    expected = mx.quantized_matmul(x, codes, scales, biases, transpose=True, group_size=64, bits=2)
+    assert mx.array_equal(repack.small_rows(x, tile, 2), expected).item()
+    with pytest.raises(ValueError, match="input alignment"):
+        repack.small_rows(x[:, :480], tile, 2)
+    for bits, k, can_use in ((3, 256, False), (3, 512, True), (6, 256, True)):
+        z = mx.zeros((1, k), dtype=mx.bfloat16)
+        monkeypatch.setattr(repack, "_stock_one", lambda *_, z=z: z)
+        monkeypatch.setattr(repack, "_project_one", lambda v, r, n, b, route, *a, z=z: z if route == repack._SMALL_ROWS else z + 1)
+        assert repack._one_row(z, np.zeros(z.shape), (z,), None, 1, bits) == (repack._SMALL_ROWS if can_use else None)
+
+
+@pytest.mark.parametrize("bits,k", [(2, 1536), (3, 1536), (5, 1536), (6, 768)])
+@pytest.mark.parametrize("m", [2, 3, 4])
+def test_repack_exact_rows_match_stock_row_qmv(monkeypatch, bits, k, m):
+    ps = [_qlinear(k, 96, bits=bits, freeze=True) for _ in range(4)]
+    x = mx.random.normal((1, m, k), key=mx.random.key(93)).astype(mx.bfloat16)
+    sources = [tuple(p[name] for name in repack.STOCK_FIELDS) for p in ps[:2]]
+    monkeypatch.setattr(inference, "_exact_verify_class", inference._exact_verify_class.__wrapped__)
+    with repack._serving_verifier(None, ()) as verifier:
+        expected = [verifier._linear(p, x) for p in ps]
+        for winner, route in enumerate((("row_qmv_prepared",), ("row_qmv_inline",), repack._ROW_QMV), 1):
+            for p, source in zip(ps[:2], sources, strict=True):
+                w = repack.record_pack(source, bits)
+                tile = repack.RepackedRecordLinear(w, x.dtype, bits=bits)
+                vars(tile)["_repack_profile"] = repack.RepackProfile(route, route, route, route, exact=(route,) * 3)
+                tile._adopt_target(p)
+            with (patch.object(matmul, "qmv_rows", wraps=matmul.qmv_rows) as launched,
+                  patch.object(inference, "_verify_projection_rows", wraps=inference._verify_projection_rows) as stock_group):
+                assert all(repack._same_bits(y, ref) for y, ref in zip(verifier._linears(ps, x), expected, strict=True))
+            inputs = [call.args[6] for call in launched.call_args_list if call.args[2] is None]
+            assert (not inputs if route == repack._ROW_QMV else len(inputs) == 2 and inputs[0] is inputs[1]
+                    and (inputs[0] is not None) == (winner == 1))
+            stock_group.assert_called_once()
+    w, stock, offered = repack.record_pack(sources[0], bits), lambda v: matmul.qmv_rows(v, *sources[0], 64, bits), repack.record_exact_rows_route
+    for refused, route in enumerate((("row_qmv_prepared",), ("row_qmv_inline",), repack._ROW_QMV)):
+        monkeypatch.setattr(repack, "record_exact_rows_route", lambda *a, r=refused: a[3] not in list(repack._EXACT_KINDS)[:r] and offered(*a))
+        assert repack._exact_route(x[0], stock, w, 96, 96, bits) == route
+
+
+def _setup_compact_head(monkeypatch, *, fast_verify=None, env=None, hold=None, capture=None, bits=3, k=512, via="pin"):
+    if not nax.nax_available():
+        pytest.skip("requires NAX")
+    language, model = nn.Module(), nn.Module()
+    model.language_model = language
+    language.model = nn.Module()
+    language.model.layers = []
+    head = language.lm_head = _qlinear(k, 1024, bits=bits)
+    model.eval()
+    if capture is not None:
+        capture.extend(np.array(head[name].view(mx.uint8)) for name in repack.STOCK_FIELDS)
+    held = head.get(hold)
+    route = (4, "contiguous", "spread", "inline", 32)
+    profile = repack.RepackProfile((4, 1), (4, 1), route, route)
+    if env is None:
+        monkeypatch.delenv("UNSLOTH_MLX_FAST_VERIFY", raising=False)
+    else:
+        monkeypatch.setenv("UNSLOTH_MLX_FAST_VERIFY", env)
+    monkeypatch.setenv("UNSLOTH_MLX_INT8_PREFILL", "0")
+    monkeypatch.setattr(inference, "_lane_coverage", lambda *_: (None, None, [language], [head]))
+    monkeypatch.setattr(repack, "_calibrate", lambda *_, **__: profile)
+    monkeypatch.setattr(repack, "_calibrate_head", lambda *_, **__: True)
+    monkeypatch.setattr(repack, "cached", lambda key, run, *args: run())
+    monkeypatch.setattr(repack, "worth_repacking", lambda *_: True)
+    if via == "pin" and fast_verify is not None:
+        inference.pin_fast_verify(model, fast_verify)
+        vars(language).pop(inference._FAST_VERIFY_PIN, None)
+    elif via == "warm":
+        _stub_warm(monkeypatch, model)
+        inference.warm_inference(model, fast_verify=fast_verify)
+    return model, head, held
+
+
+@pytest.mark.parametrize("bits,n,k,head,low,worth", [(3, 2048, 4096, False, 3, True), (3, 2048, 4095, False, 3, False),
+    (5, 2048, 4096, False, 3, False), (6, 4096, 4096, False, 3, True), (4, 8192, 4095, False, 9, False),
+    (8, 4096, 4096, False, 9, True), (8, 4095, 8192, False, 9, False), (4, 1 << 17, 4096, True, 9, True),
+    (4, 1 << 17, 4096, True, 5, True), (4, 1 << 17, 4096, True, 3, False), (3, 1 << 17, 2048, True, 3, True)])
+def test_lone_projections_pack_by_launch_width_input_depth_and_head_rows(bits, n, k, head, low, worth):
+    widths = repack.served_widths.set(tuple(range(low, low + 6)))
+    assert repack._worth_alone(bits, n, k, head, bits in (4, 8)) is worth
+    repack.served_widths.reset(widths)
+
+
+def test_repack_prefill_preparation_samples_past_the_batched_heights(monkeypatch):
+    for bias in (True, False):
+        p = _qlinear(1536, 512, bits=3, bias=bias, freeze=True)
+        assert (repack._stock_operand(p) is None) == bias
+    source = tuple(p[name] for name in repack.STOCK_FIELDS)
+    profile = repack.RepackProfile(*[repack._ROW_QMV] * 4)
+    monkeypatch.setattr(repack, "prepare_record", lambda source, bits, **_: (repack._convert(source, bits), profile))
+    heights = []
+    monkeypatch.setattr(repack, "prefill_prepare", lambda module, x, stock: heights.append(x.shape[0]))
+    assert repack._install_record(p, source, 512, 24, mx.bfloat16, False) is not None
+    assert heights and heights[0] > max(repack._BATCH_QMM_ROWS)
+
+
+@pytest.mark.parametrize("enabled,env,expected,via", [
+    (True, "0", True, "pin"), (None, "1", True, "pin"), (False, "1", False, "pin"), (None, "0", False, "pin"),
+    (None, None, False, "pin"), (True, "0", True, "warm"), (None, "1", True, "warm"), (False, "1", False, "warm"),
+])
+def test_repack_setup_decision(monkeypatch, enabled, env, expected, via):
+    original_bytes = []
+    model, head, _ = _setup_compact_head(monkeypatch, fast_verify=None, env=env, capture=original_bytes, via="none")
+    assert repack.read_record(head) is None
+    monkeypatch.setattr(inference, "INFERENCE_SCOPES", [])
+    if env is None:
+        assert not inference.fast_verify_requested(model)
+        monkeypatch.setenv("UNSLOTH_MLX_FAST_VERIFY", "1")
+        assert inference.fast_verify_requested(model)
+        monkeypatch.delenv("UNSLOTH_MLX_FAST_VERIFY")
+    if via == "warm":
+        _stub_warm(monkeypatch, model)
+        inference.warm_inference(model, fast_verify=enabled)
+    else:
+        assert inference.pin_fast_verify(model, enabled) is expected
+        if not expected:
+            vars(model.language_model).pop(inference._FAST_VERIFY_PIN)
+    original = repack.read_record(head)
+    assert (original is not None) is expected
+    for traits in ((), ("speculative",)):
+        with inference.inference_scopes(model, traits, fast_verify=True):
+            assert repack.read_record(head) == original
+        assert repack.read_record(head) == original
+    if not expected:
+        assert set(head.parameters()) == set(repack.STOCK_FIELDS)
+        for name, value in zip(repack.STOCK_FIELDS, original_bytes, strict=True):
+            assert np.array_equal(head[name].view(mx.uint8), value)
+
+
+def test_false_pin_outlives_release_under_fast_verify_env(monkeypatch):
+    import inspect
+    params = inspect.signature(loader.FastMLXModel.from_pretrained).parameters
+    assert "fast_verify" not in params and "int8_prefill" not in params
+    assert not hasattr(loader, "_pack_fast_verify_load")
+    monkeypatch.delenv("UNSLOTH_MLX_FAST_VERIFY", raising=False)
+    passive = nn.Module().eval()
+    assert not inference.pin_fast_verify(passive)
+    inference._fast_verify_state(passive).pop(inference._FAST_VERIFY_PIN)
+    monkeypatch.setenv("UNSLOTH_MLX_FAST_VERIFY", "1")
+    assert inference._fast_verify_decision(passive)
+    true_pinned = nn.Module().eval()
+    assert inference.pin_fast_verify(true_pinned, True)
+    inference._fast_verify_state(true_pinned).pop(inference._FAST_VERIFY_PIN)
+    assert not repack.holds_repacked(true_pinned)
+    assert inference._fast_verify_decision(true_pinned)
+    model = nn.Module().eval()
+    model.generate = lambda *a, **kw: None
+    assert inference._fast_verify_decision(model)
+    assert not inference.pin_fast_verify(model, False)
+    inference._fast_verify_state(model).pop(inference._FAST_VERIFY_PIN)
+    assert not inference._fast_verify_decision(model)
+    assert not inference.fast_verify_requested(model)
+    repacked = []
+    monkeypatch.setattr(repack, "repack_target", lambda target: repacked.append(target))
+    _stub_warm(monkeypatch, model)
+    monkeypatch.setattr(inference, "INFERENCE_SCOPES", [])
+    with inference.inference_scopes(model, (), fast_verify=True):
+        assert inference._fast_verify_held(model)
+    inference.warm_inference(model)
+    assert repacked == []
+    inference.warm_inference(model, fast_verify=True)
+    assert repacked == [model]
+    repacked.clear()
+    assert not inference.pin_fast_verify(model)
+    assert repacked == []
+    monkeypatch.setattr(speculative, "_build_pinned", lambda *a: type("D", (), {})()); held, owned = nn.Module().eval(), nn.Module().eval()
+    inference.pin_fast_verify(held, True); speculative._built(None, None, held); speculative._built(None, None, owned, fast_verify=True)
+    late = speculative._built(None, None, (later := nn.Module().eval()), fast_verify=True); inference.pin_fast_verify(later, True); del late
+    assert inference._fast_verify_state(held)[inference._FAST_VERIFY_PIN] and inference._fast_verify_state(later)[inference._FAST_VERIFY_PIN] and inference._FAST_VERIFY_PIN not in inference._fast_verify_state(owned)
+    with patch.object(repack, "restore_model", side_effect=KeyError("restored")), pytest.raises(KeyError, match="restored"): utils.save_merged_model(model, None, "unused")
+
+
+def test_pin_repack_preserves_open_dense_scope(monkeypatch):
+    model, head, _ = _setup_compact_head(monkeypatch, fast_verify=None, env=None, via="none")
+    x = mx.random.normal((2, 1, 512), key=mx.random.key(17)).astype(mx.bfloat16)
+    with inference.dense_prefill_linear(model), inference.singleton_quantized_decode(model):
+        assert type(head) is not nn.QuantizedLinear
+        assert inference.pin_fast_verify(model, True)
+        assert model.language_model.lm_head is head and repack.read_record(head) is not None
+        assert vars(head)["_unsloth_dense_qmm_scopes"] == 1
+        assert vars(head)["_unsloth_singleton_scopes"] == 1
+        expected = mx.concatenate([head(x[i:i + 1]) for i in range(len(x))], axis=0)
+        with patch.object(repack, "record_project_rows", wraps=repack.record_project_rows) as project:
+            assert repack._same_bits(head(x), expected)
+        assert [call.args[0].shape for call in project.call_args_list] == [(1, 512)] * len(x)
+    assert model.language_model.lm_head is head and repack.read_record(head) is not None
+    assert "_unsloth_dense_qmm_scopes" not in vars(head)
+    assert "_unsloth_singleton_scopes" not in vars(head)
+
+
+@pytest.mark.parametrize("via", ["warm", "pin"])
+def test_pinning_off_retires_repacked_target_without_repacking(monkeypatch, via):
+    original = []
+    model, head, _ = _setup_compact_head(monkeypatch, fast_verify=None, env="0", capture=original, via="none")
+    state = vars(model.language_model)
+    if via == "pin":
+        for refuse in (True, False):  # a pack that installs nothing keeps no decision
+            state.pop("_unsloth_repack_done", None)
+            with monkeypatch.context() as m:
+                if refuse:
+                    m.setattr(repack, "_repack_one", lambda *_, **__: None)
+                assert inference.pin_fast_verify(model, True)
+            state.pop(inference._FAST_VERIFY_PIN)
+            assert inference.fast_verify_requested(model) is not refuse
+    else:
+        _stub_warm(monkeypatch, model)
+        inference.warm_inference(model, fast_verify=True)
+    assert repack.read_record(head) is not None and inference.fast_verify_requested(model)
+    monkeypatch.setattr(inference, "INFERENCE_SCOPES", [])
+    with pytest.raises(ValueError, match="pin_fast_verify"), inference.inference_scopes(model, (), fast_verify=False):
+        pass
+    if via == "pin":  # any restore drops a decision only the packed layouts held
+        repack.restore_model(model)
+        assert type(head) is nn.QuantizedLinear and not inference.fast_verify_requested(model)
+    assert not inference.pin_fast_verify(model, False)
+    assert type(head) is nn.QuantizedLinear and repack.read_record(head) is None
+    assert all(np.array_equal(head[name].view(mx.uint8), data) for name, data in zip(repack.STOCK_FIELDS, original, strict=True))
+    vars(model.language_model).pop(inference._FAST_VERIFY_PIN)
+    assert not inference.fast_verify_requested(model)   # retired packing keeps no decision
+    with inference.inference_scopes(model, (), fast_verify=False):
+        assert not inference._fast_verify_held(model)
+    assert inference.pin_fast_verify(model, True) and repack.read_record(head) is None
+
+
+@pytest.mark.parametrize("changed,width,spans", [(0, 1, True), (1, matmul.LANE_QMM_MAX_ROWS, False)])
+def test_cached_head_checks_candidate_ids_and_scores_on_new_weights(monkeypatch, changed, width, spans):
+    monkeypatch.setattr(repack, "prepare_record", lambda source, bits, **_: (repack.record_pack(source, bits), None))
+    monkeypatch.setattr(inference, "_sparse_head_shape", lambda _: (1024, 512, mx.bfloat16))
+    def shortlist(head, x, shape, scan):
+        value = [mx.zeros((len(x), 2), mx.uint32), mx.zeros((len(x), 2), mx.float32)]
+        if (len(x) == width and (scan is not None) == spans and isinstance(head, repack.RepackedRecordLinear)
+                and head.borrow(("biases",))[0][0, 0].item() < 0):
+            value[changed] += 1
+        return tuple(value)
+    monkeypatch.setattr(inference, "_sparse_head_candidates", shortlist)
+    for shift in (1, -1):
+        source = mx.quantize(mx.full((1024, 512), shift, mx.bfloat16), group_size=64, bits=3)
+        (head := nn.QuantizedLinear(512, 1024, bias=False, bits=3)).update(dict(zip(repack.STOCK_FIELDS, source)))
+        assert (repack._install_record(head, source, 1024, 8, mx.bfloat16, True) is not None) == (shift == 1)
+
+
+def test_repack_setup_uses_one_head_and_repacked_boundaries(monkeypatch, caplog):
+    for field in repack.STOCK_FIELDS:
+        _, refused, held = _setup_compact_head(monkeypatch, fast_verify=True, env="0", hold=field)
+        assert repack.read_record(refused) is None and refused[field] is held
+    original_bytes = []
+    model, head, _ = _setup_compact_head(monkeypatch, fast_verify=True, env="0", capture=original_bytes)
+    draft = nn.Module()
+    draft.lm_head = head
+    snapshot = repack.read_record(head)
+    monkeypatch.setattr(nax, "_INT8_PREFILL_MIN_K", 512)
+    for _ in range(2):
+        with inference.nax_quantized_linear(model, int8_prefill=True):
+            assert repack.read_record(head) == snapshot
+    assert "Int8 Prefill skips compact affine weights" not in caplog.text
+    x = mx.random.normal((3, 8, 512), key=mx.random.key(5)).astype(mx.bfloat16)
+    original = tuple(mx.array(value).view(dtype) for value, dtype in
+                     zip(original_bytes, (mx.uint32, mx.bfloat16, mx.bfloat16), strict=True))
+    assert _ulps(draft.lm_head(x), _reference(x.reshape(-1, 512), original, 3).reshape(3, 8, -1)).max() <= 2
+    shortlist = speculative._ShortlistHead.of(model.language_model)
+    shortlist.prepare()
+    stock = nn.QuantizedLinear(512, 1024, bias=False, bits=3)
+    stock.update(dict(zip(repack.STOCK_FIELDS, original)))
+    stock.eval()
+    ids, scores = inference._sparse_head_candidates(stock, x, snapshot.shape)
+    expected = mx.take_along_axis(ids, mx.argmax(scores, axis=-1, keepdims=True), axis=-1)
+    assert shortlist._scan is None and mx.array_equal(shortlist(x), expected.reshape(3, 8)).item()
+    model.set_dtype(mx.float16, predicate=lambda _: False)
+    assert repack.read_record(head).weight is snapshot.weight
+    for duplicate in (copy, deepcopy):
+        clone = duplicate(head)
+        assert type(clone) is nn.QuantizedLinear
+        assert set(clone.parameters()) == set(repack.STOCK_FIELDS)
+        assert all(np.array_equal(clone[name].view(mx.uint8), value)
+                   for name, value in zip(repack.STOCK_FIELDS, original_bytes, strict=True))
+        assert repack.read_record(head).weight is snapshot.weight
+    model.set_dtype(mx.float16, predicate=lambda dtype: dtype == mx.bfloat16)
+    assert head.scales.dtype == mx.float16 and head.weight.dtype == mx.uint32
+    head.set_dtype(mx.bfloat16)
+    repack.repack_target(model)
+    assert head is draft.lm_head and type(head) is nn.QuantizedLinear
+    assert all(mx.array_equal(head[name], value.astype(head[name].dtype)).item()
+               for name, value in zip(repack.STOCK_FIELDS, original))
+
+
+@nax_only
+@pytest.mark.parametrize("bits", [3, 4])
+def test_repacked_batched_verify_uses_sequence_width(monkeypatch, bits):
+    if bits == 3:
+        _, projection, _ = _setup_compact_head(monkeypatch, fast_verify=True, env="0")
+    else:
+        fields = mx.quantize(mx.random.normal((128, 512), key=mx.random.key(13)).astype(mx.bfloat16),
+                             group_size=64, bits=4)
+        projection = repack.RepackedLinear(matmul.lane_pack(*fields, 64), mx.bfloat16)
+        projection._unsloth_lane_qmm = True
+        vars(projection)["_unsloth_lane_qmm_ready"] = {
+            shape: (32, projection._lane_signature(mx.bfloat16)) for shape in ((32, 512), (1, 32, 512))
+        }
+    x = mx.random.normal((8, 8, 512), key=mx.random.key(19)).astype(mx.bfloat16)
+    monkeypatch.setattr(inference._VERIFY_STATE, "lane", True, raising=False)
+    chunks = [x.reshape(2, 32, 512)[i:i + 1] for i in range(2)]
+    expected = mx.concatenate([inference._verify_lane(projection, part, ()) for part in chunks], axis=1)
+    got = inference._verify_lane(projection, x, ())
+    assert mx.array_equal(got, expected.reshape(*x.shape[:-1], -1)).item()
+    long = x.reshape(1, 64, 512)
+    prefill = inference._verify_lane(projection, long, ())
+    if bits == 3:
+        record = repack.read_record(projection)
+        expected = repack.record_prefill(long[0], record.weight, record.shape[0], bits)
+        assert mx.array_equal(prefill[0], expected).item()
+    else:
+        assert prefill is None
+
+
+def test_frozen_repacked_record_input_vjp(monkeypatch):
+    _, head, _ = _setup_compact_head(monkeypatch, fast_verify=True, env="0")
+    assert not head.trainable_parameters()
+    stock = copy(head)
+    x = mx.random.normal((1, 33, 512), key=mx.random.key(67)).astype(mx.bfloat16)
+    dy = mx.random.normal((1, 33, 1024), key=mx.random.key(82)).astype(x.dtype)
+    for m in (1, 2, 8, 16, 24, 32, 33):
+        ref = mx.grad(lambda v: (stock(v) * dy[:, :m]).sum())(x[:, :m])
+        got = mx.grad(lambda v: (head(v) * dy[:, :m]).sum())(x[:, :m])
+        assert mx.allclose(got, ref, rtol=0.01, atol=0.01).item(), m
+    def loss(v):
+        ys = inference._lane_projections((head, head), v, ())
+        return ((ys[0] + ys[1]) * dy[:, :8]).sum()
+    ref = mx.grad(lambda v: (2 * stock(v) * dy[:, :8]).sum())(x[:, :8])
+    assert mx.allclose(mx.grad(loss)(x[:, :8]), ref, rtol=0.01, atol=0.01).item()
+
+
+@nax_only
+@pytest.mark.parametrize("refused", [None, 0, 2])
+def test_grouped_half_mixed_bits_preserves_output_mapping(monkeypatch, refused):
+    route = (4, "contiguous", "half", "inline", 32)
+    profile = repack.RepackProfile(route, route, route, route)
+    folded = profile._replace(wide=(4, "contiguous", "spread", "inline", 32))
+    x = mx.random.normal((1, 16, 512), key=mx.random.key(61)).astype(mx.bfloat16)
+    snapshots, expected = [], []
+    for i, bits in enumerate((3, 5, 3, 5)):
+        n = (1 + i % 3) * 32
+        rng = np.random.default_rng(i)
+        source = list(mx.quantize(mx.zeros((n, 512), dtype=x.dtype), group_size=64, bits=bits))
+        source[0] = mx.array(rng.integers(0, 2**32, source[0].shape, dtype=np.uint32))
+        source[1:] = mx.full((n, 8), 0.125, x.dtype), mx.full((n, 8), -0.5, x.dtype)
+        member = folded if i == refused else profile
+        snapshots.append(repack._RecordSnapshot(repack.record_pack(source, bits), (n, 512, x.dtype), bits, member))
+        expected.append(repack._fp64(x[0], source, bits))
+    monkeypatch.setattr(repack, "read_record", snapshots.__getitem__)
+    with patch.object(repack, "record_lane_many", wraps=repack.record_lane_many) as launch:
+        actual = inference._lane_projections(tuple(range(4)), x, ())
+        mx.eval(actual)
+    expected_three_bit = "half" if refused is None else "spread"
+    assert {call.args[3]: call.args[6] for call in launch.call_args_list} == {3: expected_three_bit, 5: "half"}
+    assert set(actual) == set(range(4))
+    for i, reference in enumerate(expected):
+        assert actual[i][0].shape == reference.shape
+        assert _ulps(actual[i][0], reference).max() <= 0.5
+
+
+@nax_only
+def test_target_repack_walk_uses_lane_coverage_for_both_layouts(monkeypatch):
+    root = nn.Module().eval()
+    for name, bits in (("k_proj", 4), ("v_proj", 3), ("outside", 4)):
+        root[name] = _qlinear(1024, 2048, bits=bits, freeze=True)
+    k, v, stock = root.k_proj, root.v_proj, root.outside
+    x = mx.random.normal((1, 3, 1024), key=mx.random.key(137)).astype(mx.bfloat16)
+    expected = [k(x), v(x), v(x[:, :1])]
+    exact = mx.concatenate([k(x[:, i:i+1]) for i in range(2)], axis=1)
+    mx.eval(*expected, exact)
+    profile = repack.RepackProfile((4, 1), repack._SMALL_ROWS, *[(4, "contiguous", "spread", "inline", 32)] * 2, one=repack._SMALL_ROWS)
+    monkeypatch.setattr(inference, "_lane_coverage", lambda *a: (None, None, [root], [k, v]))
+    served = set()
+    monkeypatch.setattr(repack, "cached", lambda key, run, *args: served.add(repack.served_widths.get()) or run())
+    monkeypatch.setattr(repack, "_calibrate", lambda *a, **kw: profile)
+    monkeypatch.setattr(repack, "_calibrate_tile", lambda *a, **kw: (1 << 1) | (1 << 3))
+    monkeypatch.setattr(repack, "worth_repacking", lambda *_: True)
+    monkeypatch.setenv("UNSLOTH_MLX_FAST_VERIFY", "1")
+    for tile, widths in ((8, range(5, 9)), (16, range(9, 17))):
+        monkeypatch.setattr(inference, "lane_tile_rows", lambda model: tile)
+        assert repack._served_widths(root) == tuple(widths)
+    root.layer = nn.Module()
+    root.layer.switch_mlp = None
+    assert repack._served_widths(root) == tuple(range(3, 9))
+    repack.repack_target(root)
+    assert served == {tuple(range(3, 9))}
+    assert root.k_proj is k and type(k) is repack.RepackedLinear
+    assert root.v_proj is v and type(v) is repack.RepackedRecordLinear
+    assert type(stock) is nn.QuantizedLinear
+    with (patch.object(repack, "small_rows", wraps=repack.small_rows) as reads,
+          patch.object(repack.RepackedLinear, "_small_row_product", autospec=True,
+                       side_effect=repack.RepackedLinear._small_row_product) as tile_reads):
+        batched = x.reshape(3, 1, -1)
+        pairs = [(k._one_row(x[:, :1]), k(x[:, :1])), (k._one_row(batched), k._qmv(batched)),
+                 (inference._lane_rows(k, x, {}, packed=True), expected[0]), (k(x), expected[0]), (v(x), expected[1]), (v(x[:, :1]), expected[2])]
+        assert [i for i, (got, want) in enumerate(pairs) if not mx.array_equal(got, want).item()] == []
+    assert [call.args[2] for call in tile_reads.call_args_list] == [1, 1, 3, 3]
+    assert [call.args[0].shape[0] for call in reads.call_args_list if call.args[2] == 3] == [3, 1]
+    peers = [repack.RepackedLinear(k.repacked, k.dtype) for _ in range(2)]
+    for p in (k, *peers):
+        p._unsloth_lane_qmm = True
+        vars(p)["_unsloth_lane_qmm_ready"] = {inference._lane_ready_key(p, x): (None, p._lane_signature(x.dtype))}
+    launches = []
+    launch = lambda x, weights, *_a, **_k: (launches.append(len(weights)), [x] * len(weights))[1]
+    monkeypatch.setattr(matmul, "lane_packed_qmms", launch)
+    monkeypatch.setattr(matmul, "lane_qmms", launch)
+    stock._unsloth_lane_qmm = True
+    vars(stock)["_unsloth_lane_qmm_ready"] = {inference._lane_ready_key(stock, x): (None, k._lane_signature(x.dtype))}
+    with patch.object(matmul, "lane_qmms_reader", return_value="scales") as reader:
+        assert set(inference._lane_projections([k, v, peers[0], stock, peers[1], v], x, ())) == {2, 3, 4}
+    assert launches == [2, 1]
+    assert reader.call_count == 1 and reader.call_args.args[0] == 2048
+    k._unsloth_lane_verify_scopes, k._repack_small_rows = 1, 0
+    assert inference._lane_projections([k, k], x, ()) == {}
+    with patch.object(inference, "_verify_projection_rows", wraps=inference._verify_projection_rows) as serve:
+        assert mx.array_equal(repack._tile_exact_product(k, x[0, :2]), exact[0]).item()
+    assert serve.called and serve.call_args.args[1] == (k,)
+    root.set_dtype(mx.float16)
+    assert type(k) is nn.QuantizedLinear and k.scales.dtype == mx.float16
+
+
+@nax_only
+@pytest.mark.parametrize("grouped", (False, True))
+def test_wide_repack_vote_follows_verifier_input_and_weight_bits(monkeypatch, grouped):
+    from mlx_vlm.models.qwen3_5.speculative_verifier import Qwen3_5BatchInvariantForward
+    class Forward(Qwen3_5BatchInvariantForward):
+        def __call__(self, model, ids, *, cache):
+            x = model.norm(model.embedding(ids))
+            return self._linears(covered, x) if grouped else self._linear(model.projection, x)
+    model, size = nn.Module(), 3072
+    model.layers = []
+    model.embedding, model.norm = nn.Embedding(32, size), nn.RMSNorm(size)
+    model.projection = p = nn.QuantizedLinear(size, size, group_size=128, bits=3, bias=False)
+    model.eval().freeze().set_dtype(mx.bfloat16)
+    covered = [p, *(nn.QuantizedLinear(size, 2048, group_size=128, bits=2).eval() for _ in range(2))]
+    monkeypatch.setattr(inference, "_lane_coverage", lambda *_: (None, Forward, [model], covered))
+    assert repack._repack_one(p, Counter(id(p[key]) for key in repack.STOCK_FIELDS), head=False)
+    for dtype, nax_on, vote in ((mx.bfloat16, "1", 16), (mx.float32, "1", 8), (mx.bfloat16, "0", 8)):
+        model.norm.set_dtype(dtype)
+        monkeypatch.setenv("UNSLOTH_MLX_NAX", nax_on)
+        assert inference.lane_tile_rows(model) == vote
+
+
+@nax_only
+@pytest.mark.parametrize("bits", [4, 8])
+@pytest.mark.parametrize("shortlist_differs", [False, True])
+def test_head_tile_checks_shortlist_outputs_past_the_verify_widths(monkeypatch, shortlist_differs, bits):
+    stock = nn.QuantizedLinear(512, 1024, bias=False, bits=bits).eval().freeze()
+    source = mx.quantize(mx.ones((1024, 512), mx.bfloat16), group_size=64, bits=bits)
+    stock.update(dict(zip(repack.STOCK_FIELDS, source)))
+    tile = repack.RepackedLinear(matmul.lane_pack(*source, 64, bits=bits), mx.bfloat16, bits=bits)
+    monkeypatch.setattr(repack, "_inputs", lambda k, dtype: mx.ones((matmul.LANE_QMM_MAX_ROWS, k), dtype))
+    monkeypatch.setattr(repack, "install_verify_argmax", lambda: True)
+    monkeypatch.setattr(inference, "_sparse_head_candidates", lambda head, x, *_: (
+        mx.full((len(x), 2), shortlist_differs and head is not stock and len(x) == 15, mx.uint32), mx.zeros((len(x), 2))))
+    assert (repack._calibrate_tile(stock, tile, source, True) is None) == shortlist_differs
+
+
+@nax_only
+@pytest.mark.parametrize("failure", [None, "owner", "narrow", "mixed"])
+def test_grouped_publication_admits_by_launch_outputs_and_rolls_back_as_a_unit(monkeypatch, failure):
+    class Verifier:
+        def _attention(self, layer, x):
+            return self._linears((layer.first, layer.second), x)
+        def _feed_forward(self, layer, x):
+            return self._linears((layer.second, layer.third), x)
+    root = nn.Module()
+    root.first, root.second, root.third = [_qlinear(512, 64, bits=3, freeze=True) for _ in range(3)]
+    if failure == "mixed":  # another group size runs its own launch, so its outputs do not count toward this one's
+        root.second = _qlinear(512, 64, group_size=128, bits=3, freeze=True)
+    linears = (root.first, root.second, root.third)
+    ids = tuple(map(id, linears))
+    groups, = repack._publication_groups(root, Verifier, set(ids))
+    assert [tuple(map(id, call)) for call in groups] == [ids[:2], ids[1:]]
+    owners = Counter(id(p[field]) for p in linears for field in repack.STOCK_FIELDS)
+    mx.eval(*(original := [p.scales.astype(mx.float32) for p in linears]))
+    held = root.second.scales if failure == "owner" else None
+    profile = repack.RepackProfile((4, 1), (4, 1), *[(4, "contiguous", "spread", "inline", 32)] * 2)
+    def prepare(p, source, n, groups, dtype, head, *, grouped, verifier):
+        assert grouped
+        tile = repack.RepackedRecordLinear(repack._convert(source, p.bits, p.group_size), dtype, group_size=p.group_size,
+                                 bits=p.bits)
+        vars(tile)["_repack_profile"] = profile
+        return tile
+    monkeypatch.setattr(repack, "_install_record", prepare)
+    monkeypatch.setattr(repack, "_REPACK_MIN_ELEMENTS", 128 * 512 + (failure == "narrow"))
+    repack._repack_group(groups, linears, owners, None, Verifier, set(ids))
+    assert [repack.read_record(p) is not None for p in linears] == [failure is None] * 3
+    assert all(mx.array_equal(p.scales.astype(mx.float32), s).item() for p, s in zip(linears, original))
+    if held is not None:
+        assert root.second.scales is held
+
+
+def test_repacked_decode_submit_waits_for_staged_ple_fills(monkeypatch):
+    stock = nn.QuantizedLinear(512, 64, bias=False, bits=4).eval().freeze()
+    stock.set_dtype(mx.bfloat16)
+    fields = tuple(stock[k] for k in repack.STOCK_FIELDS)
+    tile = repack.RepackedLinear(matmul.lane_pack(*fields, 64, bits=4), mx.bfloat16, group_size=64, bits=4)
+    src = mx.random.normal((1, 1, 512), key=mx.random.key(73)).astype(mx.bfloat16)
+    expected = stock(src)
+    mx.eval(src, expected)
+    buf = mx.zeros((1, 1, 512), mx.bfloat16)
+    mx.eval(buf)
+    src_bits = np.array(src.view(mx.uint16))
+    buf_view = np.asarray(buf.view(mx.uint16))
+
+    def fill():
+        buf_view[:] = src_bits
+
+    fill.abandon = lambda: None
+    monkeypatch.setattr(repack, "_DECODE_SUBMIT_BYTES", 1)
+    token = generate._PACKED_DECODE_BYTES.set(0)
+    offload.STAGED_FILLS.fills, offload.STAGED_FILLS.held, offload.STAGED_FILLS.submit_after = [fill], [], 0
+    try:
+        y = tile(buf)
+        assert offload.STAGED_FILLS.held == [(y,)]
+        mx.synchronize()
+        offload.read_staged()
+        assert mx.array_equal(y.view(mx.uint16), expected.view(mx.uint16)).item()
+        with patch.object(mx, "async_eval", wraps=mx.async_eval) as submit:
+            z = tile(src)
+            assert submit.called
+            assert mx.array_equal(z.view(mx.uint16), expected.view(mx.uint16)).item()
+    finally:
+        offload.STAGED_FILLS.fills = offload.STAGED_FILLS.held = None
+        offload.STAGED_FILLS.submit_after = 0
+        generate._PACKED_DECODE_BYTES.reset(token)
+
+
+@nax_only
+def test_target_repack_runs_under_disk_offload_and_leaves_offloaded_modules_intact(monkeypatch, tmp_path):
+    from mlx.utils import tree_flatten
+    from mlx_lm.models.switch_layers import SwitchGLU
+    from mlx_vlm.models.qwen3_5.language import LanguageModel
+    import mlx_vlm.models.qwen3_5.speculative_verifier  # noqa: F401
+
+    root = LanguageModel.__new__(LanguageModel)
+    nn.Module.__init__(root)
+    root.proj = nn.QuantizedLinear(512, 64, bias=False, bits=4)
+    root.lm_head = nn.QuantizedLinear(512, 1024, bias=False, bits=3)
+    root.embed_tokens_per_layer = nn.QuantizedEmbedding(32, 64, group_size=64, bits=4)
+    root.mlp = nn.Module()
+    root.mlp.top_k = 2
+    root.mlp.switch_mlp = SwitchGLU(512, 64, 16)
+    nn.quantize(root.mlp.switch_mlp, group_size=64, bits=4)
+    root.set_dtype(mx.bfloat16)
+    root.eval().freeze()
+    mx.eval(root.parameters())
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), dict(tree_flatten(root.parameters())))
+
+    ple_rep = offload.offload_ple(root, str(tmp_path), 1.0)
+    exp_rep = offload.offload_experts(root, str(tmp_path), 0.5)
+    root._unsloth_offload = {"ple": ple_rep, "experts": exp_rep}
+    disk_ple, disk_exp = root.embed_tokens_per_layer, root.mlp.switch_mlp
+    assert isinstance(disk_ple, offload.DiskEmbedding) and isinstance(disk_exp, offload.OffloadSwitchGLU)
+
+    x = mx.random.normal((1, 5, 512), key=mx.random.key(89)).astype(mx.bfloat16)
+    ids = mx.array([[1, 7, 15, 23, 31]], mx.int32)
+    routes = mx.array([[[0, 9], [3, 14], [1, 11], [6, 15], [2, 8]]], mx.int32)
+    ref_proj, ref_head, ref_ple, ref_exp = root.proj(x), root.lm_head(x), disk_ple(ids), disk_exp(x, routes)
+    mx.eval(ref_proj, ref_head, ref_ple, ref_exp)
+
+    seen_before = [table.seen.copy() for table in disk_ple._tables]
+    slots_before = (disk_exp._slots.calls, disk_exp._slots.hits, disk_exp._slots.misses, disk_exp._slots.slot_of.copy())
+
+    _, _, languages, covered = inference._lane_coverage(root, None)
+    assert languages == [root]
+    assert set(map(id, covered)) == {id(root.proj), id(root.lm_head)}
+
+    profile = repack.RepackProfile((4, 1), repack._SMALL_ROWS, *[(4, "contiguous", "spread", "inline", 32)] * 2, one=repack._SMALL_ROWS)
+    monkeypatch.setattr(repack, "cached", lambda key, run, *args: run())
+    monkeypatch.setattr(repack, "_calibrate", lambda *a, **kw: profile)
+    monkeypatch.setattr(repack, "_calibrate_tile", lambda *a, **kw: 0)
+    monkeypatch.setattr(repack, "worth_repacking", lambda *_: True)
+    monkeypatch.setattr(repack, "_check_head", lambda *_: True)
+    monkeypatch.setenv("UNSLOTH_MLX_FAST_VERIFY", "1")
+    repack.repack_target(root)
+
+    assert type(root.proj) is repack.RepackedLinear
+    assert type(root.lm_head) is repack.RepackedRecordLinear
+    assert root.embed_tokens_per_layer is disk_ple and root.mlp.switch_mlp is disk_exp
+    assert all(np.array_equal(table.seen, before) for table, before in zip(disk_ple._tables, seen_before))
+    assert (disk_exp._slots.calls, disk_exp._slots.hits, disk_exp._slots.misses) == slots_before[:3]
+    assert np.array_equal(disk_exp._slots.slot_of, slots_before[3])
+    assert mx.array_equal(root.proj(x).view(mx.uint16), ref_proj.view(mx.uint16)).item()
+    assert mx.allclose(root.lm_head(x), ref_head, rtol=0.02, atol=0.02).item()
+    assert mx.array_equal(disk_ple(ids).view(mx.uint16), ref_ple.view(mx.uint16)).item()
+    assert mx.array_equal(disk_exp(x, routes).view(mx.uint16), ref_exp.view(mx.uint16)).item()
+
+
+@nax_only
+def test_draft_repack_runs_under_disk_offload_with_bitwise_outputs():
+    from mlx_vlm.speculative.drafters.dflash2.dflash2 import DFlash2DraftModel
+
+    class Attn(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.q_proj = nn.QuantizedLinear(512, 64, bias=False, bits=4)
+            self.o_proj = nn.QuantizedLinear(512, 64, bias=False, bits=4)
+            self.k_proj = nn.Linear(512, 64, bias=False)
+
+        def _project_kv(self, x):
+            return self.k_proj(x)
+
+    draft = DFlash2DraftModel.__new__(DFlash2DraftModel)
+    nn.Module.__init__(draft)
+    layer = nn.Module()
+    layer.self_attn = Attn()
+    layer.mlp = nn.Module()
+    for name in ("gate_proj", "up_proj", "down_proj"):
+        layer.mlp[name] = nn.QuantizedLinear(512, 64, bias=False, bits=4)
+    draft.layers = [layer]
+    draft.set_dtype(mx.bfloat16)
+    draft.eval().freeze()
+
+    x = mx.random.normal((1, 6, 512), key=mx.random.key(97)).astype(mx.bfloat16)
+    projs = (layer.self_attn.q_proj, layer.self_attn.o_proj, layer.mlp.gate_proj, layer.mlp.up_proj, layer.mlp.down_proj)
+    expected = [p(x) for p in projs]
+    mx.eval(*expected)
+
+    target = nn.Module().eval()
+    target._unsloth_offload = {"experts": {"layers": 1}}
+    vars(target)[inference._FAST_VERIFY_PIN] = True
+    repack.repack_draft(draft, target)
+
+    after = (layer.self_attn.q_proj, layer.self_attn.o_proj, layer.mlp.gate_proj, layer.mlp.up_proj, layer.mlp.down_proj)
+    assert all(type(p) is repack.RepackedLinear for p in after)
+    assert all(mx.array_equal(p(x).view(mx.uint16), ref.view(mx.uint16)).item() for p, ref in zip(after, expected))
+
+
+@nax_only
+@pytest.mark.parametrize("bits", [3, 4])
+def test_share_drafter_vocabulary_runs_under_disk_offload(bits):
+    from mlx_vlm.speculative.drafters.dflash2.dflash2 import DFlash2DraftModel
+
+    stock = nn.QuantizedLinear(512, 1024, bias=False, bits=bits).eval().freeze()
+    stock.set_dtype(mx.bfloat16)
+    source = tuple(stock[k] for k in repack.STOCK_FIELDS)
+    if bits == 3:
+        head = repack.RepackedRecordLinear(repack.record_pack(source, bits), mx.bfloat16, group_size=64, bits=bits)
+        route = (4, "contiguous", "spread", "inline", 32)
+        vars(head)["_repack_profile"] = repack.RepackProfile((4, 1), repack._SMALL_ROWS, route, route, one=repack._SMALL_ROWS)
+    else:
+        head = repack.RepackedLinear(matmul.lane_pack(*source, 64, bits=bits), mx.bfloat16, group_size=64, bits=bits)
+
+    target = nn.Module().eval()
+    target.lm_head = head
+    target._unsloth_offload = {"experts": {"layers": 1}}
+    vars(target)[inference._FAST_VERIFY_PIN] = True
+
+    companion = DFlash2DraftModel.__new__(DFlash2DraftModel)
+    nn.Module.__init__(companion)
+    companion.config = SimpleNamespace(output_multiplier=1.0, final_logit_softcapping=None, mask_token_id=0)
+    companion.lm_head = head
+    companion.eval()
+
+    assert inference.share_drafter_vocabulary(companion, target)
+    assert companion.lm_head is target.lm_head is head
+    assert "_unsloth_vocabulary_native" in vars(type(companion))
+    x = mx.random.normal((1, 6, 512), key=mx.random.key(101)).astype(mx.bfloat16)
+    expected = head(x) if bits == 3 else matmul.lane_packed_qmms(x[0], [head.repacked], 64, bits=bits, record=False)[0][None]
+    assert mx.array_equal(companion._logits(x).view(mx.uint16), expected.view(mx.uint16)).item()

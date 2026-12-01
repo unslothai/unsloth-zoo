@@ -6,6 +6,7 @@ import inspect
 import sys
 import threading
 import weakref
+from copy import copy
 from types import FunctionType, SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -105,7 +106,7 @@ def test_plain_moe_qwen4_matches_stock_without_gather_graph(hidden, width, packe
     other_expected = mx.concatenate([block(other[:, i:i + 1]) for i in range(rows + 1)], axis = 1)
     mx.eval(inputs, expected, other, other_expected); assert memoryview(inputs[-2]).strides[-1] == 2 * inputs[-2].itemsize
     with fusion.inference_scopes(block):
-        if not packed: block.switch_mlp.__class__ = block.switch_mlp._unsloth_moe_gate_up.original_class
+        if not packed: block.switch_mlp.__class__ = fusion._moe_gate_up_pack(block.switch_mlp).original_class
         experts = block._unsloth_moe_routed
         built, factory = [], fusion._plain_moe_plan
         monkeypatch.setattr(fusion, "_plain_moe_plan", lambda *a, **k: built.append(1) or factory(*a, **k))
@@ -138,12 +139,14 @@ def test_verify_moe_qwen4_refuses_strided_native_router():
 
 
 @pytest.mark.parametrize("method,where", [(m, w) for m in ("_linear", "_linears", "_switch_glu") for w in ("instance", "class")]
-                         + [("swiglu", "global"), ("_linear", "mro"), ("_linear", "before_instance"), ("_linear", "before_class"), ("_linear", "cached_instance"), ("_linear", "code"), ("_linear", "closure"), ("_linear", "namespace"), ("_linear", "body")])
+                         + [("swiglu", "global"), ("_linear", "mro"), ("_linear", "before_instance"), ("_linear", "before_class"), ("_linear", "cached_instance"), ("_linear", "code"), ("_linear", "closure"), ("_linear", "namespace"), ("_linear", "body"), ("_linear", "repack")])
 def test_verify_moe_qwen4_guards_native_verifier_dispatch(method, where, monkeypatch):
     from mlx_vlm.models.qwen4_exp.language import Qwen4ExpBatchInvariantForward as Native
     block, x, shift = _plain_qwen4(256), mx.ones((1, 3, 512), mx.bfloat16), [0]
     before = where.startswith("before") or where in ("namespace", "body")
     if where == "closure": monkeypatch.setenv("UNSLOTH_MLX_VERIFY_QMV_ROWS", "0")
+    if where == "repack" and not fusion.repack.install_verify():
+        pytest.skip("the repack verifier contract does not resolve for this package")
     with fusion.inference_scopes(block), contextlib.ExitStack() as restore:
         if where == "namespace":
             fn = Native._linear.__globals__["_target_verify_linear"]
@@ -165,6 +168,13 @@ def test_verify_moe_qwen4_guards_native_verifier_dispatch(method, where, monkeyp
             return tuple(v + shift[0] for v in result) if isinstance(result, tuple) else result + shift[0]
         def replace():
             if where == "global": monkeypatch.setitem(Native._feed_forward.__globals__, method, changed)
+            elif where == "repack":
+                from mlx_vlm.speculative.ops import linear as ops
+                installed = ops._target_verify_optimized_affine_linear
+                foreign = FunctionType(installed.__code__, installed.__globals__, closure = installed.__closure__)
+                foreign._unsloth_exact_route_of = installed._unsloth_exact_route_of
+                monkeypatch.setattr(ops, "_target_verify_optimized_affine_linear", foreign)
+                assert fusion._exact_verify_class(Native, "qwen4_exp", object()) is None
             elif where == "closure":
                 fn = verifier._linear.__func__
                 cell = dict(zip(fn.__code__.co_freevars, fn.__closure__))["projected"]
@@ -245,8 +255,9 @@ def test_plain_moe_qwen4_refuses_changed_plan(change, rows, monkeypatch):
         elif change == "pack_global": monkeypatch.setattr(fusion, "_nax_sorted_gather", lambda *a, **kw: None)
         elif change == "bases": type(block.switch_mlp).__bases__ = (type("ChangedMRO", type(block.switch_mlp).__bases__, {}),)
         elif change == "pack_call":
-            project = type(block.switch_mlp._unsloth_moe_gate_up).project
-            monkeypatch.setattr(type(block.switch_mlp._unsloth_moe_gate_up), "project", lambda self, *a, **kw: tuple(y + 16 for y in project(self, *a, **kw)))
+            pack = type(fusion._moe_gate_up_pack(block.switch_mlp))
+            project = pack.project
+            monkeypatch.setattr(pack, "project", lambda self, *a, **kw: tuple(y + 16 for y in project(self, *a, **kw)))
         elif change == "scale_shadow": monkeypatch.setattr(type(block), "_shared_expert_scale", lambda self, a: mx.ones((1, 1, 1)), raising = False)
         elif change == "router_global": monkeypatch.setitem(nn.QuantizedLinear.__call__.__globals__, "mx", SimpleNamespace(**vars(mx)))
         elif change in ("scale_global", "scale_namespace"):
@@ -385,7 +396,7 @@ def test_plain_moe_qwen4_keeps_custom_shared_projections_native(shared_gate, mon
 
 
 @pytest.mark.parametrize("target,name", [("shared_expert.__class__", "__call__"), ("_unsloth_router_native", "_shared_expert_scale"), ("QuantizedLinear", "__call__"), ("_unsloth_router_native", "__call__"),
-    ("switch_mlp._unsloth_moe_gate_up.original_class", "__call__"), ("switch_mlp.activation.__class__", "__call__"), ("switch_mlp._unsloth_moe_gate_up.original_class", "_combine"), ("__class__", "__call__"), ("switch_mlp.__class__", "__call__"), ("switch_mlp._unsloth_moe_gate_up.__class__", "project")])
+    ("pack.original_class", "__call__"), ("switch_mlp.activation.__class__", "__call__"), ("pack.original_class", "_combine"), ("__class__", "__call__"), ("switch_mlp.__class__", "__call__"), ("pack.__class__", "project")])
 def test_plain_moe_qwen4_refuses_cached_contract_drift(target, name, monkeypatch):
     block = _plain_qwen4(256)
     with fusion.inference_scopes(block):
@@ -393,7 +404,10 @@ def test_plain_moe_qwen4_refuses_cached_contract_drift(target, name, monkeypatch
         assert (initial := fusion._plain_moe_plan(block, experts)) is not None
         resolve, contract = fusion._resolved_bindings, {**fusion._PLAIN_MOE_CONTRACT, **fusion._DENSE_QMM_CONTRACT}
         monkeypatch.setattr(fusion, "_resolved_bindings", lambda query, snapshot = resolve(contract): snapshot if query == contract else resolve(query))
-        holder = fusion._resolve_dotted(nn if target == "QuantizedLinear" else block, target)
+        if target.startswith("pack."):
+            holder = fusion._resolve_dotted(fusion._moe_gate_up_pack(block.switch_mlp), target.removeprefix("pack."))
+        else:
+            holder = fusion._resolve_dotted(nn if target == "QuantizedLinear" else block, target)
         original, raw, shift = getattr(holder, name), inspect.getattr_static(holder, name), [0]
         def changed(*args, **kwargs):
             output = original(*args, **kwargs)
@@ -675,7 +689,7 @@ def test_overlapping_scopes_keep_shared_modules_patched(native, first_exit):
         for index, module in enumerate(modules):
             still_active = first_exit == 1 or index == 1
             assert (type(module) is not native.SwitchGLU) == still_active
-            assert hasattr(module, "_unsloth_moe_gate_up") == still_active
+            assert (fusion._moe_gate_up_pack(module) is not None) == still_active
             _equal(module(x, indices), expected[index])
         _equal(bound_call(x, indices), expected[1])
     finally:
@@ -683,7 +697,7 @@ def test_overlapping_scopes_keep_shared_modules_patched(native, first_exit):
             scope.__exit__(None, None, None)
     for module, answer in zip(modules, expected):
         assert type(module) is native.SwitchGLU
-        assert not hasattr(module, "_unsloth_moe_gate_up")
+        assert fusion._moe_gate_up_pack(module) is None
         _equal(module(x, indices), answer)
 
 
@@ -1183,7 +1197,7 @@ def test_scoped_moe_ffn_matches_eager_and_expires(monkeypatch, tensor, rows, bit
         assert select(hidden) is not None
         for module, name in ((layer, "post_attention_layernorm"), (block, "shared_expert")):   # a class part shadows the stored one
             with monkeypatch.context() as shadow:
-                shadow.delitem(vars(vars(block.switch_mlp)["_unsloth_moe_gate_up"]), "verify_ffn_tensor" if tensor else "verify_ffn")   # admit afresh, not by the cached plan
+                shadow.delitem(vars(fusion._moe_gate_up_pack(block.switch_mlp)), "verify_ffn_tensor" if tensor else "verify_ffn")   # admit afresh, not by the cached plan
                 shadow.setattr(module, "__class__", type("Shadowing", (type(module),), {name: property(lambda self: nn.Identity())}))
                 assert select(hidden) is None
         layer.post_attention_layernorm.weight = layer.post_attention_layernorm.weight * 2
@@ -1251,9 +1265,9 @@ def test_scoped_moe_ffn_shares_compiled_graph_and_promotes_lane_ready(monkeypatc
         for p in (p1, p2):
             p._unsloth_lane_qmm = True
             p.__dict__.pop("_unsloth_lane_qmm_ready", None)
-        vkey = fusion._small_m_runtime_key(fusion._LANE_QMM_ROUTE, hidden.shape[1], p1.weight.shape[0], 1536, p1.group_size, p1.bits, hidden.dtype)
+        vkey = fusion._small_m_runtime_key(fusion._LANE_QMM_ROUTE, hidden.shape[1], p1.weight.shape[0], 1536, p1.group_size, p1.bits, hidden.dtype, False)
         with monkeypatch.context() as ctx:
-            ctx.setitem(verdicts := fusion._NAX_QMM_VERIFIED, vkey, False)
+            ctx.setitem(verdicts := fusion._packing_cache(fusion._NAX_QMM_VERIFIED), vkey, False)
             assert fusion._lane_projections((p1, p2), hidden, verifier._unsloth_lane_bindings) == {}
             ctx.setitem(verdicts, vkey, True)
             served = fusion._lane_projections((p1, p2), hidden, verifier._unsloth_lane_bindings)
@@ -1296,13 +1310,13 @@ def test_scoped_moe_graph_key_isolates_codes_guarded_ready_entries(monkeypatch):
         monkeypatch.setattr(fusion, "_NAX_QMM_VERIFIED", verdicts)
         # Direction 1: plain entry recorded with fast_lane_verify=False must not be reused for codes_guarded (True).
         with _fast_verify(False):
-            plain_vkey = fusion._small_m_runtime_key(fusion._LANE_QMM_ROUTE, 12, 64, 4096, 64, 6, mx.bfloat16)
+            plain_vkey = fusion._small_m_runtime_key(fusion._LANE_QMM_ROUTE, 12, 64, 4096, 64, 6, mx.bfloat16, False)
             verdicts[plain_vkey] = True
             assert plan._graph_key(hidden) is not None
             assert set(p.__dict__["_unsloth_lane_qmm_ready"]) == {key}
         with _fast_verify(True):
             assert plan._graph_key(hidden) is None
-            guarded_vkey = fusion._small_m_runtime_key(fusion._LANE_QMM_ROUTE, 12, 64, 4096, 64, 6, mx.bfloat16)
+            guarded_vkey = fusion._small_m_runtime_key(fusion._LANE_QMM_ROUTE, 12, 64, 4096, 64, 6, mx.bfloat16, False)
             assert guarded_vkey != plain_vkey
             verdicts[guarded_vkey] = True
             assert plan._graph_key(hidden) is not None
@@ -1342,8 +1356,8 @@ def test_scoped_moe_ffn_host_fast_paths_respect_invalidation_hazards(monkeypatch
         p = layer_a.mlp.shared_expert.gate_proj
         p._unsloth_lane_qmm = True
         p.__dict__.pop("_unsloth_lane_qmm_ready", None)
-        verdicts = fusion._NAX_QMM_VERIFIED
-        keys = [fusion._small_m_runtime_key(fusion._LANE_QMM_ROUTE, r, p.weight.shape[0], 1536, p.group_size, p.bits, mx.bfloat16)
+        verdicts = fusion._packing_cache(fusion._NAX_QMM_VERIFIED)
+        keys = [fusion._small_m_runtime_key(fusion._LANE_QMM_ROUTE, r, p.weight.shape[0], 1536, p.group_size, p.bits, mx.bfloat16, False)
                 for r in (6, 7, 8)]
         with monkeypatch.context() as ctx:
             for k in keys[::2]:
@@ -2054,3 +2068,121 @@ def test_contended_scopes_leave_no_module_patched():
             assert "_unsloth_router_scopes" not in block.__dict__
     finally:
         sys.setswitchinterval(previous)
+
+
+@pytest.mark.parametrize("native", [lm, vlm])
+def test_pack_is_reused_until_a_projection_is_reassigned(native):
+    model = _model(native)
+    x, indices = _sample()
+    with fused_moe_gate_up(model):
+        previous = fusion._moe_gate_up_pack(model)
+        mx.eval(expected := model(x, indices))
+    for projection in (model.up_proj, model.gate_proj):
+        with patch.object(previous, "project", wraps=previous.project) as project, fused_moe_gate_up(model):
+            assert fusion._moe_gate_up_pack(model) is previous
+            _equal(model(x, indices), expected)
+        project.assert_called_once()
+        old_scales = projection.scales
+        projection.scales = old_scales * 2
+        mx.eval(expected := model(x, indices))
+        with fused_moe_gate_up(model):
+            pack = fusion._moe_gate_up_pack(model)
+            assert pack is not previous
+            previous = pack
+            _equal(model(x, indices), expected)
+    key = id(model)
+    del model
+    assert key not in fusion._MOE_GATE_UP_PACKS
+
+
+@pytest.mark.parametrize("native", [lm, vlm])
+@pytest.mark.parametrize("fields", [("weight",), fusion._MOE_PROJECTION_FIELDS])
+@pytest.mark.parametrize("scoped", [False, True])
+def test_reloading_projection_arrays_releases_the_old_packed_buffers(native, fields, scoped):
+    model = _model(native)
+    with fused_moe_gate_up(model):
+        pack = fusion._moe_gate_up_pack(model)
+    with fused_moe_gate_up(model) if scoped else contextlib.nullcontext():
+        weights = [(f"{proj}.{name}", getattr(getattr(model, proj), name) + 1)
+                   for proj in ("gate_proj", "up_proj") for name in fields]
+        mx.eval([arr for _, arr in weights])
+        mx.synchronize()
+        before_reload = mx.get_active_memory()
+        model.load_weights(weights, strict=False)
+    assert not pack.arrays
+    assert before_reload - mx.get_active_memory() >= sum(arr.nbytes for _, arr in weights)
+
+
+@pytest.mark.parametrize("native", [lm, vlm])
+@pytest.mark.parametrize("copy_first", [False, True])
+def test_a_copy_of_a_fused_switch_has_independent_scopes(native, copy_first):
+    model = _model(native)
+    x, indices = _sample()
+    mx.eval(expected := model(x, indices))
+    with fused_moe_gate_up(model):
+        clone = copy(model)
+        assert vars(clone) == vars(model) and fusion._moe_gate_up_pack(clone, active=False) is None
+        _equal(clone(x, indices), expected)
+    outer, inner = (clone, model) if copy_first else (model, clone)
+    with fused_moe_gate_up(outer):
+        pack = fusion._moe_gate_up_pack(outer)
+        with fused_moe_gate_up(inner):
+            inner_pack = fusion._moe_gate_up_pack(inner)
+            assert inner_pack is not None and inner_pack is not pack
+            _equal(inner(x, indices), expected)
+        assert type(inner) is native.SwitchGLU and fusion._moe_gate_up_pack(inner) is None
+        assert fusion._moe_gate_up_pack(outer) is pack
+        _equal(outer(x, indices), expected)
+    for switch in (model, clone):
+        assert type(switch) is native.SwitchGLU and fusion._moe_gate_up_pack(switch) is None
+
+
+def test_fused_moe_scope_skips_slotted_stand_ins():
+    class StandIn:
+        __slots__ = ()
+
+        def __getattr__(self, name):
+            raise AssertionError(name)
+
+    stand_in, switch = StandIn(), _model(lm, dims=(64, 64))
+    model = SimpleNamespace(named_modules=lambda: [("stand_in", stand_in), ("switch", switch)])
+    with fused_moe_gate_up(model):
+        assert type(stand_in) is StandIn and fusion._moe_gate_up_pack(stand_in, active=False) is None
+        assert fusion._moe_gate_up_pack(switch) is not None
+
+
+@_requires_tensor
+@pytest.mark.parametrize("bits", [3, 4])
+def test_scoped_moe_ffn_rejects_a_restored_packed_projection(monkeypatch, bits):
+    from mlx_vlm.models.qwen3_5.speculative_verifier import Qwen3_5BatchInvariantForward as native
+    from unsloth_zoo.mlx import repack
+    block = (layer := _moe_layer(32)).mlp
+    block.shared_expert.gate_proj = owner = stock = nn.QuantizedLinear(1536, 512, bits=bits, bias=False)
+    stock.set_dtype(mx.bfloat16)
+    layer.eval().freeze()
+    weight = fusion.matmul.lane_pack(*(stock[f] for f in repack.STOCK_FIELDS), 64, bits=bits)
+    if bits == 3:
+        record = repack.RepackedRecordLinear(weight, mx.bfloat16, bits=bits)
+        vars(record)["_repack_profile"] = repack.RepackProfile(*[repack._ROW_QMV] * 4)
+        record._adopt_target(owner)
+    else:
+        block.shared_expert.gate_proj = owner = repack.RepackedLinear(weight, mx.bfloat16)
+        owner._unsloth_lane_qmm, owner._unsloth_lane_verify_scopes = True, 1   # as Fast Verify's lane scope leaves it
+    verifier = fusion._lane_verify_class(fusion._exact_verify_class(native, "qwen3_5", "scoped_layout"))()
+    verifier._unsloth_lane_bindings = fusion._resolved_bindings(fusion._NAX_QMM_CONTRACT)
+    x = mx.random.normal((1, 8, 1536)).astype(mx.bfloat16)
+    monkeypatch.setattr(fusion, "_VERIFY_STATE", SimpleNamespace(lane = True, serving = True))
+    monkeypatch.setattr(fusion, "_SCOPED_MOE_FFN_GRAPHS", {})
+    with _routed_speculative(block), fused_moe_gate_up(block):
+        select = lambda: fusion._scoped_moe_ffn(verifier, layer, x, tensor_norm=True)
+        plan = select()
+        for _ in range(2):
+            _equal(plan(x, x), plan.finish(x, x))
+        plan.graphs.clear()   # verdicts settled: the next call takes the module's graph
+        _equal(plan(x, x), plan.finish(x, x))
+        assert list(plan.graphs.values()) == [fusion._SCOPED_MOE_FFN_GRAPHS[plan._graph_key(x)]]
+        owner._to_stock()
+        assert select() is None
+        restored = select()
+        _equal(restored(x, x), restored.finish(x, x))
+        assert next(iter(restored.graphs.values())) is not next(iter(plan.graphs.values()))
