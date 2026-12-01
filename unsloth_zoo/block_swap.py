@@ -142,9 +142,8 @@ def _vram_direct_decode():
     return os.environ.get("UNSLOTH_OFFLOAD_VRAM_DIRECT", "1").strip().lower() not in ("0", "false", "no", "off")
 
 
-# Swapped layers of several layouts on the same cards (mixed quant GGUFs: Unsloth Dynamic quants give 40 DeepSeek
-# layers 12 layouts) share one slot pool of uint8 slabs sized for the largest layer, each layer viewing a slab in its
-# own layout, whenever that takes fewer bytes than a pool per layout; 0 keeps a pool per layout.
+# Mixed-layout swapped layers (Unsloth Dynamic GGUFs) share one pool of uint8 slabs sized for the largest layer when
+# that is smaller than a pool per layout; 0 keeps a pool per layout.
 _SHARED_SLOTS_ENV = "UNSLOTH_OFFLOAD_SHARED_SLOTS"
 
 
@@ -715,7 +714,6 @@ class _Block:
         self.codec, self.decoders = {}, None
         self.home = self.devices[0] if self.devices else None
         self.sig = tuple((tuple(p.shape), p.dtype, d, off) for p, d, off in zip(self.params, self.devices, self.layout))
-        # The slot pool it draws from: its own layout's, unless BlockSwap._plan_pools puts it in a shared one.
         self.pkey = self.sig
         self.disk, self.disk_store, self.disk_runs, self.disk_state = None, None, (), 0
         self.auto_region = None
@@ -3136,8 +3134,7 @@ def _resolved_depth(prefetch_depth):
 
 
 def _pool_bytes(sizes, depth, sigs = None):
-    # One pool per shape signature, depth + 1 slots each, fewer if fewer blocks share it; as BlockSwap does, one
-    # shared pool for several signatures when that is smaller.
+    # As BlockSwap: depth + 1 slots per signature, or one shared pool of the largest layer when that is smaller.
     depth = _resolved_depth(depth)  # as BlockSwap
     counts = {}
     for i, b in enumerate(sizes):
@@ -3146,7 +3143,6 @@ def _pool_bytes(sizes, depth, sigs = None):
         counts[key] = (max(size, b), count + 1)
     per_layout = sum(b * min(depth + 1, c) for b, c in counts.values())
     if sigs is not None and len(counts) > 1 and _shared_slots_enabled():
-        # Several layouts share one pool of slabs as large as the largest layer when that is smaller.
         return min(per_layout, max(sizes) * min(depth + 1, len(sizes)))
     return per_layout
 
