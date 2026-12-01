@@ -3958,6 +3958,48 @@ pass
 RL_REPLACEMENTS["grpo_policy_has_experts"] = grpo_policy_has_experts
 
 
+def grpo_policy_rows_change_experts(model, trainer = None):
+    """MoE policy where dropping zero-advantage rows can change the update.
+
+    A trainable parameter owned by one expert (a per-expert ModuleList / ModuleDict, as transformers 4.x Qwen3-MoE /
+    Mixtral or gpt-oss bnb-4bit) gets a None grad when only dropped rows route to that expert, and AdamW skips a None
+    grad but steps, decays and weight-decays a zero one. Stacked experts (one [E, ...] Parameter, or PEFT
+    target_parameters LoRA: one lora_A / lora_B pair for every expert) are always in the graph, so their grad is a full
+    tensor whose rows for an expert only dropped rows reached are exactly zero, as without the skip. So only stacked
+    layouts pass: any per-expert container refuses (frozen too), as does an MoE config with no experts module found.
+    The router aux loss and expert capacity read every row, so they refuse as well."""
+    if not grpo_policy_has_experts(model):
+        return False
+    if getattr(trainer, "aux_loss_enabled", False):
+        return True
+    config = getattr(model, "config", None)
+    for cfg in (config, getattr(config, "text_config", None)):
+        if cfg is None:
+            continue
+        if getattr(cfg, "output_router_logits", False):
+            return True
+        values = cfg.to_dict() if hasattr(cfg, "to_dict") else dict(vars(cfg))
+        for key, value in values.items():
+            if "capacity" in key and _grpo_positive_rate(value):
+                return True
+    stacked = False
+    for name, module in model.named_modules():
+        parts = name.lower().split(".")
+        leaf = parts[-1]
+        parent = parts[-2] if len(parts) >= 2 else ""
+        if not isinstance(module, (torch.nn.ModuleList, torch.nn.ModuleDict)):
+            # A shared expert runs on every token: only a routed experts module vouches for the layout.
+            stacked = stacked or ("expert" in leaf and "shared" not in leaf)
+            continue
+        # ModuleDict children keyed by adapter (PEFT lora_A / lora_B) are not per-expert: only an "experts" dict is.
+        # Any per-expert container refuses, frozen too: only stacked layouts are vouched for.
+        if "expert" in leaf or (isinstance(module, torch.nn.ModuleList) and "expert" in parent):
+            return True
+    return not stacked
+pass
+RL_REPLACEMENTS["grpo_policy_rows_change_experts"] = grpo_policy_rows_change_experts
+
+
 def grpo_zero_advantage_keep(advantages, total_rows, group_size = None):
     """Rows with a nonzero advantage (exact zeros only), or None to score all. group_size drops whole
     groups (PrefixGrouper). Two rows are kept where possible: every rank still joins DDP's reduction, and a lone row
@@ -4861,7 +4903,10 @@ def grpo_accumulated_loss(
         if pixel_values is None:   # text only: vision paths have no left-pad counts here
             _pg_warm_src = (input_ids, left_pad_tokens_per_prompt, -(-total_rows // max(B, 1)) * input_ids.shape[1])
         # Skip zero-advantage rows (beta = 0, no entropy). Off for vision, rollout-logps pi_old, DeepSpeed /
-        # FSDP (collective forwards), random forwards (masks shift) and MoE (None grads change AdamW).
+        # FSDP (collective forwards), random forwards (masks shift) and per-expert MoE layouts (None grads change
+        # AdamW). cispo / sapo / vespo: the per-token loss is a multiple of A with a finite, detached or A-free
+        # weight, so it and its gradient are 0 at A = 0; sapo normalises like grpo (full_batch_rows), cispo / vespo
+        # by num_items_in_batch like dapo.
         _row_keep = None
         _full_rows = total_rows
         if (
@@ -4872,7 +4917,7 @@ def grpo_accumulated_loss(
             and float(getattr(trainer, "beta", 0.0) or 0.0) == 0.0
             # The sampler KL, like the reference KL, gives zero-advantage rows a gradient.
             and _sampler_kl_coef == 0.0
-            and kwargs.get("loss_type", "grpo") in ("grpo", "bnpo", "dr_grpo", "dapo")
+            and kwargs.get("loss_type", "grpo") in ("grpo", "bnpo", "dr_grpo", "dapo", "cispo", "sapo", "vespo")
             and not _need_entropy
             and not _rollout_logps_as_old
             and not _rollout_metrics_on
@@ -4882,8 +4927,10 @@ def grpo_accumulated_loss(
         ):
             _row_policy_ok = getattr(trainer, "_unsloth_zero_advantage_policy_ok", None)
             if _row_policy_ok is None:
-                from unsloth_zoo.rl_replacements import grpo_policy_is_stochastic, grpo_policy_has_experts
-                _row_policy_ok = not (grpo_policy_is_stochastic(trainer.model) or grpo_policy_has_experts(trainer.model))
+                from unsloth_zoo.rl_replacements import grpo_policy_is_stochastic, grpo_policy_rows_change_experts
+                _row_policy_ok = not (
+                    grpo_policy_is_stochastic(trainer.model) or grpo_policy_rows_change_experts(trainer.model, trainer)
+                )
                 trainer._unsloth_zero_advantage_policy_ok = _row_policy_ok
         else:
             _row_policy_ok = False
