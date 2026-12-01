@@ -105,9 +105,17 @@ def has_429_exact_full_read(log_dir: str | Path) -> bool:
     marker = b"429 Too Many Requests"
     keep = len(marker) - 1
     manifest_path = log_dir / ".unsloth_429_scan.json"
-    import json
+    import json, os, stat
+    # Shared HF cache: another account can plant a FIFO or device link here, and open() / read() would hang every import.
+    def open_regular(path):
+        f = open(path, "rb", opener = lambda p, fl: os.open(p, fl | getattr(os, "O_NONBLOCK", 0)))
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            f.close()
+            raise OSError(f"{path} is not a regular file")
+        return f
     try:
-        previous = json.loads(manifest_path.read_text(encoding = "utf-8"))
+        with open_regular(manifest_path) as f:
+            previous = json.loads(f.read().decode("utf-8"))
         if not isinstance(previous, dict):
             previous = {}
     except Exception:
@@ -123,12 +131,7 @@ def has_429_exact_full_read(log_dir: str | Path) -> bool:
                 hit = bool(cached[3])
             else:
                 hit, dirty = False, True
-                # In a shared HF cache another account can name a FIFO or a device link *.log: a plain open() or
-                # read would then hang (or never end) every import, so only a regular file is read.
-                import os as _os, stat as _stat
-                with open(log_file, "rb", opener = lambda p, fl: _os.open(p, fl | getattr(_os, "O_NONBLOCK", 0))) as f:
-                    if not _stat.S_ISREG(_os.fstat(f.fileno()).st_mode):
-                        continue
+                with open_regular(log_file) as f:
                     tail = b""
                     while block := f.read(1 << 20):
                         if marker in block or marker in tail + block[:keep]:

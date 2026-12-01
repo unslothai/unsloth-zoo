@@ -45,10 +45,11 @@ def _scan(log_dir):
                           capture_output = True, text = True, timeout = 20)
 
 
+@pytest.mark.parametrize("name", ["b.log", ".unsloth_429_scan.json"])
 @pytest.mark.parametrize("kind", ["fifo", "dev_zero"])
-def test_scan_does_not_hang(tmp_path, kind):
+def test_scan_does_not_hang(tmp_path, kind, name):
     (tmp_path / "a.log").write_bytes(b"ok\n")
-    planted = tmp_path / "b.log"
+    planted = tmp_path / name
     if kind == "fifo":
         os.mkfifo(planted)
     else:
@@ -57,7 +58,7 @@ def test_scan_does_not_hang(tmp_path, kind):
     try:
         run = _scan(tmp_path)
     except subprocess.TimeoutExpired:
-        pytest.fail(f"scan hung on a planted {kind} named *.log")
+        pytest.fail(f"scan hung on a planted {kind} named {name}")
     assert run.returncode == 0, run.stderr
     # The real log after the planted entry is still found (glob order varies; either way True).
     assert run.stdout.strip() == "True"
