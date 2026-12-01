@@ -37,6 +37,7 @@ import warnings
 import weakref
 from collections.abc import Mapping
 from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from numbers import Integral, Real
 from typing import Any, Callable, Iterator, Literal, Sequence
@@ -3684,7 +3685,8 @@ class _VLMBatchAdapter:
         ]
         row_processors = self._row_logits_processors([requests[index] for index in indices])
         progress = [_PromptProgress.of(requests[index]) for index in indices]
-        if any(progress):
+        from .inference import _INT8_PREFILL_CHECKS
+        if any(progress) or _INT8_PREFILL_CHECKS.get() is True:
             try:
                 _install_row_prefill_batch(self.batch_module)
             except BatchRowRefused:
@@ -3806,7 +3808,7 @@ class _VLMBatchAdapter:
             # Told a step late, as a BatchStream row is, so no step's tokens wait on the chunk it queued.
             _report_row_prefill(progress, prefilling)
             prompting = getattr(generator, "_prompt_batch", None) if progress else None
-            _, events = generator.next()
+            _, events = _next_vlm_batch(generator)
             prefilling = (prompting, getattr(generator, "_prompt_batch", None)) if progress else ()
             prompting = None
             if not events:
@@ -3891,6 +3893,19 @@ def generate_batch(
 
 # mlx-vlm flushes cache states every 50 steps and each flush idles the GPU for about a step; mlx-lm uses 256.
 _VLM_CACHE_EVAL_INTERVAL = 256
+_PACKED_DECODE_BYTES = ContextVar("packed_decode_bytes", default = None)
+
+
+def _next_vlm_batch(generator):
+    batch = getattr(generator, "_generation_batch", None)
+    resident = (1 <= len(getattr(batch, "uids", ())) <= 4 and not getattr(batch, "is_speculative", False)
+                and getattr(generator, "_prompt_batch", None) is None
+                and not getattr(generator, "_unprocessed_sequences", ()))
+    token = _PACKED_DECODE_BYTES.set(0 if resident else None)
+    try:
+        return generator.next()
+    finally:
+        _PACKED_DECODE_BYTES.reset(token)
 
 
 class _VLMCacheMaterializer:
@@ -3907,13 +3922,13 @@ class _VLMCacheMaterializer:
 
     def next(self):
         if not self.interval:
-            return self.generator.next()
+            return _next_vlm_batch(self.generator)
         import mlx.core as mx
         from mlx.utils import tree_flatten
 
         self.drain()
         before = self.generator._steps_counter
-        result = self.generator.next()
+        result = _next_vlm_batch(self.generator)
         with mx.stream(self.stream):
             step = self.generator._steps_counter
             if step != before and step % self.interval == 0:
@@ -4005,7 +4020,8 @@ class _VLMBatchSession:
         if prefill is not None:
             row_kwargs[0] = {**row_kwargs[0], _ROW_PREFILL_KEY: prefill}
         progress = request.prompt_progress
-        if progress is not None:
+        from .inference import _INT8_PREFILL_CHECKS
+        if progress is not None or _INT8_PREFILL_CHECKS.get() is True:
             try:
                 _install_row_prefill_batch(adapter.batch_module)
             except BatchRowRefused:
