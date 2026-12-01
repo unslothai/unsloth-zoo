@@ -1158,6 +1158,29 @@ def _register_moe_checkpoint_route_op():
 _moe_checkpoint_route_op = _register_moe_checkpoint_route_op()
 
 
+def _moe_checkpoint_grad_forward_impl(top_k_index: torch.Tensor) -> torch.Tensor:
+    frame = sys.modules[__name__]._current_routing_frame()
+    flag = frame is not None and frame.grad_forward
+    return torch.full((), flag, dtype = torch.bool, device = top_k_index.device)
+
+
+def _register_moe_checkpoint_grad_forward_op():
+    name = "unsloth_zoo::moe_checkpoint_grad_forward"
+    existing = getattr(getattr(torch.ops, "unsloth_zoo", None), "moe_checkpoint_grad_forward", None)
+    if existing is not None:
+        return existing.default
+    kwargs = {}
+    tag = getattr(getattr(torch, "Tag", None), "cudagraph_unsafe", None)
+    if tag is not None and "tags" in inspect.signature(torch.library.custom_op).parameters:
+        kwargs["tags"] = (tag,)
+    op = torch.library.custom_op(name, mutates_args = (), **kwargs)(_moe_checkpoint_grad_forward_impl)
+    op.register_fake(lambda top_k_index: torch.empty((), dtype = torch.bool, device = top_k_index.device))
+    return op
+
+
+_moe_checkpoint_grad_forward_op = _register_moe_checkpoint_grad_forward_op()
+
+
 def _blend_checkpoint_routing(top_k_index, top_k_weights, index, weights):
     """Routing weights with the first pass's values and, where it is exact, the replay's gradient.
 
@@ -1202,6 +1225,12 @@ def moe_checkpoint_routing(module, top_k_index, top_k_weights):
             return index, weights
     else:
         index, weights = _moe_checkpoint_route_op(top_k_index, top_k_weights.detach(), grad_mode)
+        if grad_mode:
+            # torch's checkpoint refills saved tensors from its recompute: the blend's `same_set` would then zero
+            # the router gradient of a rerouted token, so take the eager formula there (`where` saves only the flag).
+            blended = _blend_checkpoint_routing(top_k_index, top_k_weights, index, weights)
+            torch_frame = _moe_checkpoint_grad_forward_op(top_k_index)
+            return index, torch.where(torch_frame, weights + (top_k_weights - top_k_weights.detach()), blended)
     if not grad_mode:
         return index, weights
     return index, _blend_checkpoint_routing(top_k_index, top_k_weights, index, weights)

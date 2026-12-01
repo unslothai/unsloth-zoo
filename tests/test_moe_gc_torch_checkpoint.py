@@ -313,3 +313,38 @@ def test_with_lora_fold(monkeypatch, nf4):
         cos = torch.nn.functional.cosine_similarity(a.double().flatten(), b.double().flatten(), dim = 0)
         assert cos > 0.9999, cos
         assert ((a.double() - b.double()).norm() / b.double().norm()) < 2e-2
+
+
+@torch.compiler.disable
+def _shift_in_recompute(idx, E):
+    return (idx + 1) % E if torch._C._current_graph_task_id() != -1 else idx
+
+
+@needs_hook_query
+@pytest.mark.parametrize("backend", ["eager", "aot_eager"])
+def test_compiled_recompute_takes_the_forward_routing(backend):
+    """Compiled routing under torch's checkpoint: a rerouted recompute keeps the forward's router gradient (the
+    reentrant blend's saved `same_set` would zero it)."""
+    E, H, k, T = 8, 16, 2, 32
+    g = torch.Generator().manual_seed(0)
+    router = nn.Linear(H, E, bias = False).train()
+    experts = nn.Parameter(torch.randn(E, H, H, generator = g) * 0.2)
+
+    def body(x, shift):
+        w, idx = torch.topk(torch.softmax(router(x), -1), k, -1)
+        w = w / w.sum(-1, keepdim = True)
+        if shift:
+            idx = _shift_in_recompute(idx, E)
+        idx, w = GC.moe_checkpoint_routing(router, idx, w)
+        return x + (torch.einsum("th,tkhj->tkj", x, experts[idx]) * w.unsqueeze(-1)).sum(1)
+
+    def run(fn, shift):
+        router.weight.grad = experts.grad = None
+        x = torch.randn(T, H, generator = torch.Generator().manual_seed(1)).requires_grad_(True)
+        (checkpoint(fn, x, shift, use_reentrant = False) ** 2).mean().backward()
+        return [router.weight.grad.clone(), experts.grad.clone(), x.grad.clone()]
+
+    torch._dynamo.reset()
+    want = run(body, False)
+    _assert_equal(run(torch.compile(body, backend = backend), True), want)
+    assert GC.MOE_GC_ROUTING_STATS["reused"] >= 1
