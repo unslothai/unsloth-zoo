@@ -33,6 +33,9 @@ BlockSwap = _mod.BlockSwap
 
 _D = 128
 
+pytestmark = pytest.mark.skipif(
+    not torch.cuda.is_available(), reason = "BlockSwap moves layers between host and a CUDA card: no CPU path to test")
+
 
 class _QLayer(nn.Module):
     """A GGUF-like layer: packed uint8 / int8 codes with fp16 scales, or plain bf16, dequantized in forward; a
@@ -127,8 +130,6 @@ _MIXED = ["bf16", "q4", "q2", "q8", "q4", "q4", "q2", "bf16", "q8", "q4", "q2", 
 @pytest.mark.parametrize("depth", [1, 2])
 @pytest.mark.parametrize("mode", ["reentrant", "non_reentrant", "infer"])
 def test_mixed_layouts_share_slabs_bitwise(monkeypatch, mode, depth):
-    if not torch.cuda.is_available():
-        pytest.skip("needs CUDA")
     layers = _model(_MIXED)
     ref, _ = _run(layers, mode, None, depth)
     monkeypatch.setenv("UNSLOTH_OFFLOAD_SHARED_SLOTS", "0")
@@ -151,8 +152,6 @@ def test_mixed_layouts_share_slabs_bitwise(monkeypatch, mode, depth):
 
 
 def test_uniform_model_keeps_the_per_layout_pool(monkeypatch):
-    if not torch.cuda.is_available():
-        pytest.skip("needs CUDA")
     layers = _model(["q4"] * 6)
     sw = BlockSwap(layers, 6, prefetch_depth = 2, device = "cuda")
     try:
@@ -165,8 +164,6 @@ def test_uniform_model_keeps_the_per_layout_pool(monkeypatch):
 
 def test_one_large_layer_keeps_pools_per_layout():
     # Sharing would size every slab for the one bf16 layer: the per-layout pools are smaller, so they stay.
-    if not torch.cuda.is_available():
-        pytest.skip("needs CUDA")
     layers = _model(["bf16"] + ["q2"] * 7)
     sw = BlockSwap(layers, 8, prefetch_depth = 2, device = "cuda")
     try:
@@ -176,8 +173,6 @@ def test_one_large_layer_keeps_pools_per_layout():
 
 
 def test_shared_slabs_survive_auto_depth_grow_and_shrink(monkeypatch):
-    if not torch.cuda.is_available():
-        pytest.skip("needs CUDA")
     # The room check is not under test here: a shared card (or a capped allocator) may have less free.
     monkeypatch.setattr(_mod, "_free_device_bytes", lambda dv: 1 << 40)
     layers = _model(_MIXED)
