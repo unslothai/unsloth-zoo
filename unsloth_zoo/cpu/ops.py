@@ -105,7 +105,7 @@ def _bf16_head_grad(weight, hidden, exact, bf16_autocast = False):
     to H rows, whose bf16 logit gradients [rows, V] take no more memory than the fp32 path's buffer; more rows keep
     the fp32 path. Decided on the call's rows before ignored ones are dropped, so the fake op agrees.
 
-    float32 masters under bf16 autocast take the same bf16 GEMM, as autocast forms every other layer's weight gradient.
+    float32 masters under bf16 autocast take the same bf16 GEMM, as autocast does for other layers.
     Kill switches: UNSLOTH_CPU_HEAD_GRAD_FP32=1 (both cases), UNSLOTH_CPU_HEAD_GRAD_BF16_AUTOCAST=0 (float32 weights)."""
     if exact or hidden.shape[0] > weight.shape[1] or os.environ.get("UNSLOTH_CPU_HEAD_GRAD_FP32", "0") == "1":
         return False
@@ -162,7 +162,7 @@ def _chunked_ce_forward_loop(hidden, weight, labels, chunk_rows, ignore_index, n
                 del slope
             if logit_scale != 1.0:
                 logits.mul_(logit_scale)
-            # bf16_grad: round the logits to bf16 as autocast does for the hidden-gradient GEMM below, so dh is unchanged.
+            # bf16_grad: round logits to bf16 as autocast does, so dh is unchanged.
             low = logits.to(torch.bfloat16 if bf16_grad else h.dtype) if not exact and (need_hidden_grad or bf16_grad) \
                 else None
             if need_hidden_grad:
