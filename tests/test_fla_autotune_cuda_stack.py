@@ -34,8 +34,10 @@ torch = pytest.importorskip("torch")
 triton = pytest.importorskip("triton")
 if version.parse(triton.__version__.split("+")[0]) < version.parse("3.3"):
     pytest.skip("vendored fla needs triton>=3.3", allow_module_level = True)
-if not torch.cuda.is_available() or getattr(torch.version, "hip", None):
-    pytest.skip("needs an NVIDIA GPU", allow_module_level = True)
+needs_nvidia = pytest.mark.skipif(
+    not torch.cuda.is_available() or bool(getattr(torch.version, "hip", None)),
+    reason = "the stack limit belongs to a CUDA context",
+)
 
 _CACHE_PATH = pathlib.Path(__file__).resolve().parents[1] / "unsloth_zoo/_vendored/fla/ops/utils/cache.py"
 
@@ -67,7 +69,10 @@ _CHILD = textwrap.dedent(
                 tl.store(Y + offs, tl.load(X + offs, mask = offs < N) - row_max, mask = offs < N)
 
     configs = [triton.Config({"BLOCK": 32768}, num_warps = 1), triton.Config({"BLOCK": 1024}, num_warps = 4)]
-    tuned = mod.fla_cache_autotune(configs = configs, key = ["N"])(row_shift)
+    if sys.argv[2] == "plain":  # a plain triton.autotune kernel given autotune_cache_kwargs' do_bench
+        tuned = triton.autotune(configs = configs, key = ["N"], do_bench = mod.restore_cuda_stack_bench)(row_shift)
+    else:
+        tuned = mod.fla_cache_autotune(configs = configs, key = ["N"])(row_shift)
 
     lib = ctypes.CDLL("libcuda.so.1")
     def limit():
@@ -93,12 +98,12 @@ _CHILD = textwrap.dedent(
 )
 
 
-def _run(tmp_path, **env):
+def _run(tmp_path, autotuner = "fla", **env):
     script = tmp_path / "child.py"
     script.write_text(_CHILD)
     cache_dir = tmp_path / "triton_cache"
     out = subprocess.run(
-        [sys.executable, str(script), str(_CACHE_PATH)],
+        [sys.executable, str(script), str(_CACHE_PATH), autotuner],
         capture_output = True,
         text = True,
         env = dict(os.environ, TRITON_CACHE_DIR = str(cache_dir), **env),
@@ -109,8 +114,10 @@ def _run(tmp_path, **env):
     return json.loads(line[len("RESULT ") :])
 
 
-def test_spilling_candidate_gives_the_stack_back(tmp_path):
-    result = _run(tmp_path, UNSLOTH_FLA_RESTORE_CUDA_STACK = "1")
+@needs_nvidia
+@pytest.mark.parametrize("autotuner", ["fla", "plain"])
+def test_spilling_candidate_gives_the_stack_back(tmp_path, autotuner):
+    result = _run(tmp_path, autotuner, UNSLOTH_FLA_RESTORE_CUDA_STACK = "1")
     assert result["spills"] > 0, result  # the candidate really spills
     if result["best"] != 1024:
         pytest.skip(f"the spilling config won the benchmark here, so its launch needs the stack: {result}")
@@ -118,8 +125,31 @@ def test_spilling_candidate_gives_the_stack_back(tmp_path):
     assert result["after"] == result["before"], result
 
 
+@needs_nvidia
 def test_kill_switch_keeps_the_grown_stack(tmp_path):
     result = _run(tmp_path, UNSLOTH_FLA_RESTORE_CUDA_STACK = "0")
     assert result["spills"] > 0, result
     assert result["restores"] == 0, result
     assert result["after"] > result["before"], result
+
+
+def test_plain_autotune_kernels_get_the_restoring_bench():
+    """Plain triton.autotune kernels get the restoring do_bench; fla_cache_autotune ones restore in _bench."""
+    code = textwrap.dedent(
+        """
+        import sys
+        sys.path.insert(0, sys.argv[1])
+        import inspect, triton
+        from fla.modules.l2norm import l2norm_fwd_kernel, l2norm_fwd_kernel1
+        from fla.utils import autotune_cache_kwargs
+        if "do_bench" in inspect.signature(triton.runtime.autotuner.autotune).parameters:
+            assert l2norm_fwd_kernel1._do_bench is autotune_cache_kwargs["do_bench"]
+            assert l2norm_fwd_kernel1._do_bench._unsloth_restores_cuda_stack
+        assert type(l2norm_fwd_kernel).__name__ == "CachedAutotuner" and l2norm_fwd_kernel._do_bench is None
+        print("OK")
+        """
+    )
+    out = subprocess.run(
+        [sys.executable, "-c", code, str(_CACHE_PATH.parents[3])], capture_output = True, text = True, timeout = 300,
+    )
+    assert out.returncode == 0 and "OK" in out.stdout, out.stdout + out.stderr

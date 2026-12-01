@@ -132,7 +132,8 @@ def _precompile_configs(autotuner, args, kwargs, configs) -> None:
 # keeps it. One autotune candidate that spills registers (chunk_bwd_kernel_dqkwg needs 22.7 KB per thread
 # on a B200) leaves that reserved for the rest of the process although the config that wins does not
 # need it: about 6 GB on a B200 after a cold Qwen3.5 GDN backward. Each benchmark now gives the stack
-# back when it grew. UNSLOTH_FLA_RESTORE_CUDA_STACK=0 turns it off.
+# back when it grew: CachedAutotuner._bench here, plain triton.autotune kernels via the do_bench that
+# utils/_compat.py adds to autotune_cache_kwargs. UNSLOTH_FLA_RESTORE_CUDA_STACK=0 turns it off.
 _CU_LIMIT_STACK_SIZE = 0
 _STACK_RESTORES = 0  # how many benchmarks gave stack back (tests)
 
@@ -172,6 +173,22 @@ def _restore_cuda_stack(driver, limit) -> None:
         pass
     if driver.cuCtxSetLimit(_CU_LIMIT_STACK_SIZE, ctypes.c_size_t(limit)) == 0:
         _STACK_RESTORES += 1
+
+
+def _with_cuda_stack_restored(bench):
+    driver = _cuda_driver()
+    limit = _cuda_stack_limit(driver) if driver is not None else None
+    try:
+        return bench()
+    finally:
+        if limit is not None:
+            _restore_cuda_stack(driver, limit)
+
+
+def restore_cuda_stack_bench(kernel_call, quantiles):
+    """Triton autotune do_bench that gives back the stack the benchmarked candidate grew."""
+    return _with_cuda_stack_restored(
+        lambda: triton.runtime.driver.active.get_benchmarker()(kernel_call, quantiles = quantiles))
 
 
 def _full_autotune() -> bool:
@@ -656,14 +673,8 @@ class CachedAutotuner(Autotuner):
             _precompile_configs(self, args, meta, configs)
         # A config standing for n identical stage twins is timed n times and keeps its best result.
         n = (getattr(self, "_unsloth_bench_repeats", None) or {}).get(id(config), 1)
-        driver = _cuda_driver()
-        limit = _cuda_stack_limit(driver) if driver is not None else None
-        try:
-            timings = [super(CachedAutotuner, self)._bench(*args, config=config, **meta) for _ in range(n)]
-        finally:
-            if limit is not None:
-                _restore_cuda_stack(driver, limit)
-        return min(timings)
+        return min(_with_cuda_stack_restored(
+            lambda: [super(CachedAutotuner, self)._bench(*args, config=config, **meta) for _ in range(n)]))
 
     def maybe_load_cached_config(self, key: AutotuneKey):
         best_config = load_cached_config(self.kernel_name, key)
@@ -714,6 +725,8 @@ def fla_cache_autotune(configs, key=None, prune_configs_by=None, reset_to_zero=N
     if key is None:
         key = []
 
+    if getattr(do_bench, "_unsloth_restores_cuda_stack", False):
+        do_bench = None  # CachedAutotuner._bench already restores the stack
     def decorator(fn):
         kwargs = {}
         if TRITON_ABOVE_3_4_0:

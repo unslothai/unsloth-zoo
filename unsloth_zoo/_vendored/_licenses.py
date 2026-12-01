@@ -408,8 +408,10 @@ modifications =
       every resident thread for the rest of the process: on a B200 a cold Qwen3.5
       style GDN forward + backward left 22,720 B per thread (about 6.1 GB) held
       by chunk_bwd_kernel_dqkwg / l2norm_bwd_kernel candidates the autotuner did
-      not pick. No change on ROCm, without libcuda, or with
-      UNSLOTH_FLA_RESTORE_CUDA_STACK=0.
+      not pick. utils/_compat.py adds the same restore to autotune_cache_kwargs
+      as do_bench for the plain triton.autotune kernels (fla_cache_autotune
+      drops it; CachedAutotuner._bench already restores). No change on ROCm,
+      without libcuda, or with UNSLOTH_FLA_RESTORE_CUDA_STACK=0.
     - Dropped fla/ops/gated_delta_rule/naive.py (the only einops dependency; the
       reference implementation is unused on the fast path).
     - Dropped the three heavy tilelang kernel files
