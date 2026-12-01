@@ -466,7 +466,8 @@ class Mxfp4ExpertParam(torch.nn.Parameter):
     def to(self, *args, **kwargs):
         # Only a device move applies to the packed bytes; a dtype cast would destroy them.
         device, _, non_blocking, _ = torch._C._nn._parse_to(*args, **kwargs)
-        if device is None or torch.device(device) == self.device:
+        if device is None or torch.device(device) == self.device or self.data.dim() < 3:
+            # dim < 3: evicted by offload_layers (an empty placeholder the swapper refills); a rebuild would refuse it.
             return self
         kwargs = self._init_kwargs()
         kwargs["mxfp4_scales"] = self.mxfp4_scales.to(device, non_blocking = non_blocking)
