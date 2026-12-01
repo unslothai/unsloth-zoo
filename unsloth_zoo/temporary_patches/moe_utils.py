@@ -2619,6 +2619,25 @@ def _unsloth_importing():
 
 
 _SELECTED_MOE_BACKEND = None
+# Opt-in UNSLOTH_MOE_CUBLASLT_GROUPED_GEMM=1: "applied" = this process set the torch flag.
+CUBLASLT_GROUPED_GEMM_STATE = {"applied": False}
+
+
+def apply_cublaslt_grouped_gemm_preference():
+    """UNSLOTH_MOE_CUBLASLT_GROUPED_GEMM=1 sets torch.backends.cuda.matmul.prefer_cublaslt_grouped_gemm (torch 2.14+), so
+    bf16 torch._grouped_mm runs cuBLASLt grouped GEMM instead of CUTLASS. torch reads it only in builds with CUDA 13.3+ on
+    sm90 - sm110; elsewhere it is a no-op. Off by default (speed unmeasured). True when the flag is on after the call."""
+    # This Unsloth Zoo code section is licensed under AGPL3
+    if os.environ.get("UNSLOTH_MOE_CUBLASLT_GROUPED_GEMM", "0").strip().lower() not in ("1", "true", "on", "yes"):
+        return False
+    matmul = getattr(getattr(torch.backends, "cuda", None), "matmul", None)
+    try:
+        if not matmul.prefer_cublaslt_grouped_gemm:
+            matmul.prefer_cublaslt_grouped_gemm = True
+            CUBLASLT_GROUPED_GEMM_STATE["applied"] = True
+        return bool(matmul.prefer_cublaslt_grouped_gemm)
+    except Exception:
+        return False  # torch < 2.14 has no such flag
 
 
 def select_moe_backend():
@@ -2632,6 +2651,7 @@ def select_moe_backend():
     # None guard and recompiles the caller once.
     if not _unsloth_importing() and not torch.compiler.is_compiling():
         _SELECTED_MOE_BACKEND = backend
+        apply_cublaslt_grouped_gemm_preference()
     return backend
 
 
