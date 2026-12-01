@@ -124,8 +124,7 @@ pass
 
 
 def patch_combo_kernel_benchmark_for_deterministic():
-    """Deterministic mode bans the combo-kernel benchmark our options request (the region then runs eagerly),
-    so leave that group uncombined. Checked per group: determinism is usually enabled after import."""
+    """Deterministic mode bans the combo-kernel benchmark our options request, so skip grouping. Checked per group: determinism is often enabled after import."""
     try:
         from torch._inductor.scheduler import Scheduler
     except Exception:
