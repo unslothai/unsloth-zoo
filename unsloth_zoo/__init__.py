@@ -188,7 +188,7 @@ if os.environ.get("UNSLOTH_ENABLE_LOGGING", "0") == "1":
     os.environ["HF_HUB_VERBOSITY"] = "info"
 
 # More logging for Triton
-# setdefault: a user's own value wins (the logging / debug branch below still overrides on request).
+# setdefault: a user's value wins.
 os.environ.setdefault("TRITON_DISABLE_LINE_INFO", "1") # Reduces Triton binary size
 os.environ.setdefault("TRITON_FRONT_END_DEBUGGING", "0") # Disables debugging
 

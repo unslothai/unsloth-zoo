@@ -766,9 +766,8 @@ def patch_cpu_bf16_sdpa_fp32():
 SDPA_CAUSAL_PAD_ENGAGED = [0]
 # Key blocks (512) above the diagonal are skipped only under is_causal: from 513 keys there is one to skip.
 _CAUSAL_PAD_MIN_KEYS = 513
-# The verdict is stamped on the mask (transformers builds one per forward, shared by its layers): one check per
-# forward, not per layer. Stamps go stale on an optimizer step or invalidate_causal_pad_verdicts(), never by
-# _version / identity.
+# Verdict stamped on the mask (one per forward, shared by its layers); stale after an optimizer step or
+# invalidate_causal_pad_verdicts(), never keyed on _version / identity.
 _CAUSAL_PAD_EPOCH = [0]
 _CAUSAL_PAD_STEP_HOOK = []
 
@@ -790,7 +789,7 @@ def _is_causal_right_pad_mask(mask, q_len, k_len):
         return False
     if torch.compiler.is_compiling():
         return False
-    # Inference tensors (generation prefill) are checked on every call, as before.
+    # Inference tensors are always rechecked.
     cache = not mask.is_inference()
     stamp = getattr(mask, "_unsloth_causal_pad", None) if cache else None
     if stamp is not None and stamp[0] == _CAUSAL_PAD_EPOCH[0]:
