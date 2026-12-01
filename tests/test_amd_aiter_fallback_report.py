@@ -100,3 +100,25 @@ def test_a_working_kernel_says_nothing(selected):
     out = torch.zeros(1, 8, 4, 64)
     got = use(lambda *a, **k: out)
     assert all(g[0].shape == out.shape for g in got) and seen == []
+
+
+def test_reporting_inside_fullgraph_compile_falls_back(selected):
+    _, seen = selected
+
+    def kernel(q):
+        raise RuntimeError("no kernel")
+
+    def forward(q):
+        amd_aiter._report_fallback("unavailable", q.device)
+        try:
+            return kernel(q)
+        except Exception as e:
+            amd_aiter._report_fallback("raised", e)
+        amd_aiter._report_fallback("none")
+        return q + 1
+
+    q = torch.ones(2)
+    assert torch.equal(torch.compile(forward, fullgraph = True, backend = "eager")(q), q + 1)
+    assert seen == []
+    forward(q)
+    assert len(seen) == 3, seen

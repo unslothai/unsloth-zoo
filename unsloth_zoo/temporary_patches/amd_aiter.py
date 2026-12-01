@@ -32,8 +32,16 @@ _DISABLE_ENV = "UNSLOTH_DISABLE_AITER"
 _REPORTED = set()
 
 
-@torch.compiler.disable
-def _report_fallback(key, what):
+def _report_fallback(kind, detail = None):
+    # Eager only: a compiler-disabled reporter would raise under fullgraph = True instead of falling back.
+    if torch.compiler.is_compiling():
+        return
+    if kind == "raised":
+        key, what = (kind, type(detail).__name__), f"failed ({type(detail).__name__}: {str(detail)[:200]})"
+    elif kind == "unavailable":
+        key, what = (kind, str(detail)), f"is not available on {detail}"
+    else:
+        key, what = (kind,), "returned no output"
     if key in _REPORTED:
         return
     _REPORTED.add(key)
@@ -109,7 +117,7 @@ def aiter_attention_forward(
         else device_type.get_amd_flash_attn_func()
     )
     if flash_attn_func is None:
-        _report_fallback(("unavailable", str(query.device)), f"is not available on {query.device}")
+        _report_fallback("unavailable", query.device)
         return _fallback()
 
     # aiter aligns causal masks bottom-right while SDPA aligns top-left, so they agree only with no explicit mask and equal q/k lengths.
@@ -146,10 +154,10 @@ def aiter_attention_forward(
         )
     except Exception as e:
         # Unsupported head dim, arch mismatch or a JIT build failure degrades to SDPA instead of killing the forward pass.
-        _report_fallback(("raised", type(e).__name__), f"failed ({type(e).__name__}: {str(e)[:200]})")
+        _report_fallback("raised", e)
         return _fallback()
     if attn_output is None:
-        _report_fallback(("none",), "returned no output")
+        _report_fallback("none")
         return _fallback()
     return attn_output.contiguous(), None
 
