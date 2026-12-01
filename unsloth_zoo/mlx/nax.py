@@ -167,10 +167,7 @@ def _probe_build():
 
 
 def kernel_probe_passed(key: str, module: str, function: str, available = None) -> bool:
-    """Isolate Metal build aborts in a subprocess. Cache its verdict by build, probe identity and active GPU reader.
-
-    `available` (default nax_available) determines whether the route can run on this GPU.
-    """
+    """Run the probe in a subprocess to isolate Metal build aborts; cache by build, probe identity and GPU reader."""
     try:
         if not (available or nax_available)():
             return False
