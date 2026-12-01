@@ -14,10 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""MoE same-routing replay and kept base under torch's non-reentrant checkpoint (what Unsloth uses under DDP, #3713,
-and with the router aux loss): the recompute takes the forward's routing and its frozen base expert outputs, so it
-saves the forward's tensors and skips one base GEMM / dequant per projection. CPU (fp32 grouped_mm) and CUDA."""
-
 import pytest
 import torch
 import torch.nn as nn
@@ -56,7 +52,7 @@ def _clean(monkeypatch):
 
 def _setup(monkeypatch, device):
     if device == "cpu":
-        # torch._grouped_mm runs fp32 on CPU; Unsloth only probes CUDA for it. The automatic cap is CUDA only.
+        # Unsloth probes torch._grouped_mm and sets the keep-base cap on CUDA only, so CPU forces both.
         monkeypatch.setattr(MU, "_TORCH_GROUPED_MM_SUPPORTED", True)
         monkeypatch.setenv("UNSLOTH_MOE_GC_KEEP_BASE_MB", "64")
         return torch.float32
@@ -88,10 +84,6 @@ class Experts(nn.Module):
 
 
 class Layer(nn.Module):
-    """Router + experts through forward_moe_backend, LoRA r on gate_up and down. `shift_in_recompute` routes every
-    token of a recompute to the next experts: a replay that does not take the forward's routing then computes other
-    experts than the loss used."""
-
     shift_in_recompute = False
 
     def __init__(self, device, dtype, E = 8, H = 64, I = 48, k = 2, r = 8, nf4 = False, seed = 0):
@@ -150,8 +142,6 @@ def _assert_equal(got, want):
 @needs_hook_query
 @pytest.mark.parametrize("device", DEVICES)
 def test_routing_and_kept_base_engage_bitwise(monkeypatch, device):
-    """The forward keeps 2 layers x 2 base outputs and both routings; the recompute takes them all back; every
-    gradient is bitwise the keep-off one, and the base GEMM runs in the forward only."""
     dtype = _setup(monkeypatch, device)
     layers, x0 = _layers(device, dtype), _x(device, dtype)
     calls = []
@@ -159,19 +149,18 @@ def test_routing_and_kept_base_engage_bitwise(monkeypatch, device):
     monkeypatch.setattr(MU, "_base_grouped_mm", lambda *a, **k: calls.append(torch.is_grad_enabled()) or real(*a, **k))
     monkeypatch.setenv("UNSLOTH_MOE_GC_KEEP_BASE", "0")
     off = _step(layers, x0)
-    assert calls.count(True) == 8 and KB.KEEP_BASE_STATS["stored"] == 0   # forward + recompute, with grad
+    assert calls.count(True) == 8 and KB.KEEP_BASE_STATS["stored"] == 0
     calls.clear()
     GC.MOE_GC_ROUTING_STATS.clear()
     monkeypatch.setenv("UNSLOTH_MOE_GC_KEEP_BASE", "1")
     on = _step(layers, x0)
     _assert_equal(on, off)
     assert len(on) == 2 + 2 * 5
-    # The forward runs each base GEMM once without grad and keeps it; the recompute runs none.
     assert calls == [False] * 4, calls
     assert KB.KEEP_BASE_STATS["stored"] == 4 and KB.KEEP_BASE_STATS["reused"] == 4, dict(KB.KEEP_BASE_STATS)
     assert GC.MOE_GC_ROUTING_STATS["stored"] == 2 and GC.MOE_GC_ROUTING_STATS["reused"] == 2
     assert KB.kept_base_bytes() == 0
-    # And against no checkpoint at all (eager rounding may differ only in the base GEMM's autograd path).
+    # No checkpoint: not bitwise, since the eager base-GEMM autograd path may round differently.
     ref = _step(layers, x0, use_checkpoint = False)
     for a, b in zip(on, ref):
         torch.testing.assert_close(a, b, rtol = 2e-2 if dtype != torch.float32 else 1e-5, atol = 1e-5)
@@ -181,8 +170,6 @@ def test_routing_and_kept_base_engage_bitwise(monkeypatch, device):
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("keep", ["0", "1"])
 def test_recompute_takes_the_forward_routing(monkeypatch, device, keep):
-    """A recompute that routes differently (here: every token to the next experts) must still give the gradient
-    of the forward that made the loss: the replay takes the forward's ids and weights."""
     dtype = _setup(monkeypatch, device)
     monkeypatch.setenv("UNSLOTH_MOE_GC_KEEP_BASE", keep)
     layers, x0 = _layers(device, dtype), _x(device, dtype)
@@ -197,8 +184,7 @@ def test_recompute_takes_the_forward_routing(monkeypatch, device, keep):
 @needs_hook_query
 @pytest.mark.parametrize("device", DEVICES)
 def test_retain_graph_and_in_flight_microbatches(monkeypatch, device):
-    """A second backward (retain_graph) recomputes the base its first one took; two micro-batches in flight each
-    replay their own forward."""
+    """A retain_graph second backward recomputes the base its first backward took (the "missing" stat)."""
     dtype = _setup(monkeypatch, device)
     layers, x0 = _layers(device, dtype), _x(device, dtype)
     monkeypatch.setenv("UNSLOTH_MOE_GC_KEEP_BASE", "0")
@@ -241,8 +227,6 @@ def test_kill_switches(monkeypatch, device):
 
 
 class AuxLayer(Layer):
-    """output_router_logits = True: the checkpointed layer also returns its router logits for the aux loss."""
-
     def forward(self, x):
         return super().forward(x), self.router(x)
 
@@ -266,9 +250,6 @@ def _aux_step(layers, x0, use_checkpoint = True):
 @needs_hook_query
 @pytest.mark.parametrize("device", DEVICES)
 def test_router_aux_loss(monkeypatch, device):
-    """Router aux loss path (Unsloth's non-reentrant checkpoint when output_router_logits is on): the router logits
-    leave the checkpoint and take the aux loss gradient. Keep-base on equals off bitwise, a rerouting recompute still
-    gives the forward's gradients (router weight included), and both match no checkpoint."""
     dtype = _setup(monkeypatch, device)
     layers = nn.ModuleList([AuxLayer(device, dtype, seed = s) for s in range(2)]).train()
     x0 = _x(device, dtype)
@@ -292,8 +273,7 @@ def test_router_aux_loss(monkeypatch, device):
 @needs_hook_query
 @pytest.mark.skipif(not _CUDA, reason = "needs CUDA with torch._grouped_mm")
 def test_nf4_dequant_passes(monkeypatch):
-    """QLoRA under torch's checkpoint: 3 full-stack dequants per projection per step (forward, recompute, dX) become
-    2, with bitwise equal gradients."""
+    """NF4 full-stack dequants per projection per step drop from 3 (forward, recompute, dX) to 2 with keep-base."""
     pytest.importorskip("bitsandbytes")
     monkeypatch.setenv("UNSLOTH_MOE_NF4_FUSED", "0")
     layers, x0 = _layers("cuda", torch.bfloat16, n = 1, nf4 = True), _x("cuda", torch.bfloat16)
@@ -313,9 +293,7 @@ def test_nf4_dequant_passes(monkeypatch):
 @pytest.mark.skipif(not _CUDA, reason = "needs CUDA with torch._grouped_mm")
 @pytest.mark.parametrize("nf4", [False, True])
 def test_with_lora_fold(monkeypatch, nf4):
-    """Fold on (Triton forced): the forward and the recompute both add the folded LoRA onto the kept base, so the
-    recompute saves the forward's tensors (torch's metadata check passes) and gradients match keep off to bf16
-    rounding (keep off folds inside the GEMM instead)."""
+    """Fold onto the kept base in both passes (torch checks saves match); grads match keep-off to bf16 rounding."""
     if nf4:
         pytest.importorskip("bitsandbytes")
     monkeypatch.setenv("UNSLOTH_MOE_GROUPED_TRITON", "1")
@@ -329,7 +307,7 @@ def test_with_lora_fold(monkeypatch, nf4):
     LF.LORA_FOLD_STATS["accumulate"] = 0
     monkeypatch.setenv("UNSLOTH_MOE_GC_KEEP_BASE", "1")
     on = _step(layers, x0)
-    assert LF.LORA_FOLD_STATS["accumulate"] == 4   # 2 projections x (forward + recompute)
+    assert LF.LORA_FOLD_STATS["accumulate"] == 4
     assert KB.KEEP_BASE_STATS["reused"] == 2
     for a, b in zip(on, off):
         cos = torch.nn.functional.cosine_similarity(a.double().flatten(), b.double().flatten(), dim = 0)

@@ -103,8 +103,6 @@ class KeepSlot:
         return (self.call, proj, self.module)
 
     def store(self, proj, tensor):
-        """First pass (no grad; torch's non-reentrant forward: grad on): keep `tensor` for the replay if the cap allows
-        (evicting the oldest)."""
         if (
             self.replaying or torch.is_grad_enabled() != _grad_forward(self.frame)
             or not isinstance(tensor, torch.Tensor)
@@ -156,7 +154,6 @@ class KeepSlot:
 
 
 def _grad_forward(frame):
-    """Whether the frame is torch's non-reentrant checkpoint's (forward with grad on), not Unsloth's (no-grad)."""
     return bool(getattr(frame, "grad_forward", False))
 
 
@@ -208,9 +205,7 @@ def kept_base_mm(inputs, offsets, weight_provider, recompute, lora, source, slot
     was dropped, the base recomputed without grad) stands in for the base GEMM. Both passes add a foldable LoRA
     onto the base the same way (moe_lora_fold), so the replay reproduces the first pass's values.
 
-    Under torch's non-reentrant checkpoint the forward runs with grad on and backward runs its graph; the recompute
-    only refills the tensors that forward saved, in order. So that forward takes the replay's form (the base
-    without grad, kept, then GroupedMMKeptBase or the fold onto it), and both save the same tensors."""
+    Under torch's non-reentrant checkpoint the forward takes the replay's form too, so both save the same tensors."""
     from unsloth_zoo.temporary_patches import moe_utils as mu
     if not mu._base_is_recomputable(source):
         return None   # a trainable base needs its dW from the GEMM itself

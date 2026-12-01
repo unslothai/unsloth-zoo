@@ -944,10 +944,9 @@ class CheckpointRoutingFrame:
         self.dequant_chunks = {}   # first-pass expert dequant chunk decisions the replay reuses (moe_utils)
         self.selections = []       # first-pass (key, value) of no-grad selection ops (checkpoint_replayed_selection)
         self.selection_cursor = 0
-        # False: Unsloth's reentrant checkpoint (no-grad first pass). True: torch's non-reentrant checkpoint, whose
-        # forward runs with grad on and whose recompute only refills the tensors that forward saved.
+        # True: torch's non-reentrant checkpoint (grad-on forward). False: Unsloth's (no-grad first pass).
         self.grad_forward = False
-        self.pass_key = None  # torch checkpoint: graph task of the recompute running now
+        self.pass_key = None
 
 
 def _new_checkpoint_routing_frame(tensors):
@@ -1020,9 +1019,7 @@ def suspended_checkpoint_routing():
 
 
 def _torch_checkpoint_frame():
-    """(frame, graph task id) of the torch non-reentrant checkpoint whose forward (id None) or recompute runs now,
-    read off the innermost saved-tensors hook: the forward's pack hook holds `frame`, the recompute's holds
-    `target_frame_ref` and `gid`. None on older torch, another hook on top, or outside such a checkpoint."""
+    """(frame, gid) of the torch non-reentrant checkpoint, from the top saved-tensors hook; gid is None in forward."""
     top = getattr(torch._C._autograd, "_top_saved_tensors_default_hooks", None)
     if top is None:
         return None
@@ -1046,10 +1043,7 @@ def _torch_checkpoint_frame():
 
 
 def _torch_checkpoint_routing_frame(create):
-    """The routing frame of the torch non-reentrant checkpoint running now (DDP's gradient checkpointing, #3713, and
-    the router aux loss use it), kept on torch's own frame so each in-flight checkpoint and each backward of it
-    matches its own forward. Made by the forward's first routed call (`create`); each recompute (a new graph task)
-    restarts the cursors."""
+    """Routing frame for torch's non-reentrant checkpoint (DDP, #3713), kept on torch's frame: one per checkpoint."""
     if os.environ.get("UNSLOTH_MOE_GC_SAME_ROUTING", "1") == "0":
         return None
     found = _torch_checkpoint_frame()
@@ -1077,7 +1071,6 @@ def _torch_checkpoint_routing_frame(create):
 
 
 def _current_routing_frame(create = False):
-    """Unsloth's checkpoint routing frame (thread-local), else torch's non-reentrant checkpoint's, else None."""
     frame = getattr(_GC_ROUTING_TLS, "frame", None)
     if frame is not None or getattr(_GC_ROUTING_TLS, "suspended", False):
         return frame
@@ -1090,14 +1083,12 @@ def _checkpoint_route_eager(top_k_index, top_k_weights, grad_mode):
 
 
 def _checkpoint_route_found(top_k_index, top_k_weights, grad_mode):
-    """(routing frame, the first pass's (ids, weights) in a replay or None)."""
     frame = _current_routing_frame(create = bool(grad_mode))
     if frame is None:
         return None, None
     frame.current = None
     if not frame.replaying:
-        # Only the calls of the forward that makes the loss are stored: Unsloth's first pass runs without grad (a
-        # grad-mode trial inside it is not one of them), torch's non-reentrant forward with grad.
+        # Only the loss's forward is stored: grad mode must equal grad_forward (no grad-on probes in Unsloth's pass).
         if bool(grad_mode) == frame.grad_forward:
             frame.entries.append((top_k_index.detach().clone(), top_k_weights.detach().clone()))
             frame.current = len(frame.entries) - 1
@@ -1205,8 +1196,7 @@ def moe_checkpoint_routing(module, top_k_index, top_k_weights):
             return top_k_index, top_k_weights
         index, weights = found
         if frame.grad_forward and grad_mode:
-            # torch's recompute refills the tensors its forward saved, and backward runs that forward's graph: the
-            # forward's values through ops that save nothing, so the recompute saves the same tensors.
+            # Zero term: the forward's values through ops that save nothing, so the recompute saves the same tensors.
             if top_k_weights.requires_grad:
                 weights = weights + (top_k_weights - top_k_weights.detach())
             return index, weights
