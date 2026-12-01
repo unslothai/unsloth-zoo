@@ -2819,6 +2819,44 @@ def _queued_tokens_left(sequence) -> int:
     return len(sequence[1]) if embeds is None else int(embeds.shape[1])
 
 
+def _checked_int8_prefill(model, *args, cache, **kwargs):
+    import mlx.core as mx
+    from mlx.utils import tree_map
+    from mlx_vlm.models.cache import ArraysCache, BatchKVCache, KVCache
+    from .inference import _INT8_PREFILL_CHECKS, _int8_checks_pass
+
+    if type(cache) is not list or any(type(entry) not in (ArraysCache, BatchKVCache, KVCache)
+                                      or getattr(entry, "is_speculating", False) for entry in cache):
+        return model(*args, cache=cache, **kwargs)
+    original = tuple(cache)
+    # KV writes append past the cursor. Only recurrent caches replace the committed state.
+    state = [tree_map(lambda value: mx.array(value) if isinstance(value, mx.array) else value,
+                      vars(entry) if type(entry) is ArraysCache else
+                      {key: value for key, value in vars(entry).items() if key not in ("keys", "values")})
+             for entry in original]
+    checks = []
+    accepted = False
+    token = _INT8_PREFILL_CHECKS.set(checks)
+    try:
+        output = model(*args, cache=cache, **kwargs)
+        accepted = not checks or _int8_checks_pass(checks)
+        if accepted:
+            return output
+    finally:
+        _INT8_PREFILL_CHECKS.reset(token)
+        if not accepted:
+            cache[:] = original
+            for entry, fields in zip(original, state):
+                entry.__dict__.update(fields)
+
+    del output, checks
+    token = _INT8_PREFILL_CHECKS.set(False)
+    try:
+        return model(*args, cache=cache, **kwargs)
+    finally:
+        _INT8_PREFILL_CHECKS.reset(token)
+
+
 def _row_prefill_batch_class(base):
     """Subclass of base that prefills a row carrying _ROW_PREFILL_KEY into its own cache; mlx-vlm
     builds every cold prompt batch through its PromptProcessingBatch override seam, so this class
@@ -2847,6 +2885,8 @@ def _row_prefill_batch_class(base):
             self._unsloth_prefilled = self._unsloth_reported = 0
 
         def prompt_step(self):
+            from .inference import _INT8_PREFILL_CHECKS
+
             row = self._unsloth_row
             given = step = getattr(self, "prefill_step_size", None)
             if row is not None and step:
@@ -2859,14 +2899,17 @@ def _row_prefill_batch_class(base):
                 # Split only a chunk ending on no checkpoint: dense policies stay whole.
                 if end not in row.lengths:
                     step = min([length - done for length in row.lengths if done < length < end], default=step)
-            if step == given:
+            guarded = _INT8_PREFILL_CHECKS.get() is True
+            if guarded:
+                model = self.model
+                self.model = functools.partial(_checked_int8_prefill, model)
+            self.prefill_step_size = step
+            try:
                 processed = super().prompt_step()
-            else:
-                self.prefill_step_size = step
-                try:
-                    processed = super().prompt_step()
-                finally:
-                    self.prefill_step_size = given
+            finally:
+                self.prefill_step_size = given
+                if guarded:
+                    self.model = model
             self._unsloth_prefilled += processed
             if processed and row is not None:
                 if row.quantize is not None:

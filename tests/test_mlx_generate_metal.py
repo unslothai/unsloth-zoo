@@ -3236,8 +3236,8 @@ def test_nax_int8_prefill_routes_dense_and_expert_calls_from_their_row_minimum(m
     calls = []
     for name in ("int8_qmm", "int8_gather_qmm"):
         kernel = getattr(nax, name)
-        monkeypatch.setattr(nax, name, lambda *a, kernel = kernel, name = name: calls.append(
-            ("gather" if "gather" in name else "dense", a[0].shape[0], a[1].shape[-2])) or kernel(*a))
+        monkeypatch.setattr(nax, name, lambda *a, kernel = kernel, name = name, **kw: calls.append(
+            ("gather" if "gather" in name else "dense", a[0].shape[0], a[1].shape[-2])) or kernel(*a, **kw))
     monkeypatch.setattr(nax, "nax_available", lambda: True)
     monkeypatch.setattr(nax, "kernel_probe_passed", lambda *args: True)
     _int8_prefill_dense_from_64_rows(monkeypatch)
@@ -3295,7 +3295,7 @@ def test_nax_int8_prefill_packs_moe_gate_and_up_in_either_scope_order(monkeypatc
     model = _QuantizedMoE()
     calls = []
     kernel = nax.int8_gather_qmm
-    monkeypatch.setattr(nax, "int8_gather_qmm", lambda *a: calls.append(a[0].shape[0]) or kernel(*a))
+    monkeypatch.setattr(nax, "int8_gather_qmm", lambda *a, **kw: calls.append(a[0].shape[0]) or kernel(*a, **kw))
     monkeypatch.setattr(nax, "nax_available", lambda: True)
     monkeypatch.setattr(nax, "kernel_probe_passed", lambda *args: True)
     # Per-token rows only: the gate and up projections route once packed.
@@ -3363,7 +3363,7 @@ def test_nax_int8_prefill_first_use_check_rejects_a_wrong_kernel(monkeypatch):
 
     model = _QuantizedMoE()
     kernel = nax.int8_qmm
-    monkeypatch.setattr(nax, "int8_qmm", lambda *args: kernel(*args) * 1.05)
+    monkeypatch.setattr(nax, "int8_qmm", lambda *args, **kw: kernel(*args, **kw) * 1.05)
     monkeypatch.setattr(nax, "nax_available", lambda: True)
     monkeypatch.setattr(nax, "kernel_probe_passed", lambda *args: True)
     _int8_prefill_dense_from_64_rows(monkeypatch)
@@ -3541,6 +3541,13 @@ def test_nax_sorted_gather_stays_off_unmeasured_widths(monkeypatch):
 @metal_only
 def test_nax_int8_prefill_probes_gate_their_own_route(monkeypatch):
     from unsloth_zoo.mlx import inference, nax
+
+    def probe_kernel(group_size, bits, _gather):
+        return lambda x, w, scales, biases, *indices: (
+            nax._stock_qmm(x, w, scales, biases, group_size, bits, *indices), (mx.array(len(indices) != rejected),))
+    for rejected in range(3):
+        with patch.object(nax, "_differentiable_qmm", probe_kernel), pytest.raises(AssertionError, match="launch declined"):
+            nax.probe_int8_qmm()
 
     model = _QuantizedMoE()
     monkeypatch.setattr(nax, "nax_available", lambda: True)
@@ -3869,6 +3876,69 @@ def test_warm_inference_packs_inside_prefill_scopes(monkeypatch, int8_prefill):
     assert "_unsloth_nax_int8_prefill_rows" not in vars(p) and "_unsloth_nax_qmm_rows" not in p and type(layer.mlp.gate_proj) is nn.QuantizedLinear
 
 
+@pytest.mark.parametrize("dtype,tiny,bounded", [
+    (mx.float16, False, False), (mx.bfloat16, False, True), (mx.bfloat16, True, True), (mx.bfloat16, True, False),
+])
+@nax_only
+def test_repacked_int8_prefill_retries_with_original_cache(dtype, tiny, bounded, monkeypatch):
+    from mlx_vlm.generate.ar import PromptProcessingBatch
+    from mlx_vlm.models.cache import ArraysCache, BatchKVCache
+    k = 1024
+    shape = (k, k // 64)
+    bias = 2.0 ** 33 if tiny and not bounded else 1
+    stock = (mx.zeros((k, k // 8), mx.uint32), mx.full(shape, 0.0625, dtype), mx.full(shape, bias, dtype))
+    model = nn.Module()
+    model.head = head = repack.RepackedLinear(matmul.lane_pack(*stock, 64), dtype)
+    model.eval()
+    monkeypatch.setattr(inference, "_NAX_INT8_QMM_VERIFIED", {})
+    repack.prepare_repacked_int8(head, stock)
+    assert vars(head)["_unsloth_repacked_int8_ready"][1] is bounded
+    band = mx.where(mx.arange(k) % 64 == 0, 64, 63.9375) if dtype == mx.float16 else mx.full((k,), 2.0 ** 33)
+    x = mx.broadcast_to(band.astype(dtype), (37, k))
+    if tiny:
+        x = mx.zeros_like(x)
+        x[-3, -128:-64], x[-2, -64:], x[-1, -64:] = 2.0 ** -129, 2.0 ** -120, 2.0 ** -121
+        _, _, _, _, valid = nax._int8_quantize_activations(x, 64, 4, bounded=bounded)
+        assert mx.all(valid, axis=1).tolist() == [True] * 34 + [False] * 3
+    recurrent, kv = ArraysCache(1), BatchKVCache([0])
+    recurrent[0] = mx.array([7], dtype)
+    kv.update_and_fetch(mx.ones((1, 1, 1, 1), dtype), mx.ones((1, 1, 1, 1), dtype))
+    calls = []
+    def forward(_, *, cache, inputs_embeds, **kwargs):
+        calls.append(cache[0][0][0].item())
+        with patch.object(mx, "eval", wraps=mx.eval) as wait, patch.object(mx, "synchronize", wraps=mx.synchronize) as sync:
+            result = head(inputs_embeds[0])
+            key = head(inputs_embeds[0])[-1, -1].reshape(1, 1, 1, 1)
+        if len(calls) == 1:
+            assert not wait.called and not sync.called
+        cache[0][0][0] = result[-1, -1]
+        cache[1].update_and_fetch(key, key)
+        return result[None]
+    expected = mx.quantized_matmul(x, *stock, transpose=True, group_size=64, bits=4)
+    batch = generate._row_prefill_batch_class(PromptProcessingBatch)(
+        forward, uids=[0], input_ids=[[0] * 38], max_tokens=[1],
+        inputs_embeds=mx.concatenate([x, x[:1]])[None], prompt_kwargs={}, warm_cache=[recurrent, kv],
+        right_pad_per_row=[0], suffix_lens=[37])
+    with inference.nax_quantized_linear(model, int8_prefill=True), patch.object(
+            inference, "_int8_checks_pass", wraps=inference._int8_checks_pass) as check:
+        assert batch.prompt_step() == len(x)
+        assert check.call_count == 1 and len(check.call_args.args[0]) == 2
+    with inference.nax_quantized_linear(model, int8_prefill=True):
+        assert mx.array_equal(head(x), expected).item()
+    assert calls == [7, 7] and mx.array_equal(batch._finished_prompt_logits[0], expected[-1]).item()
+    assert kv._idx == 2 and kv.keys[0, 0, 0, 0].item() == 1
+    assert recurrent[0][0].item() == kv.keys[0, 0, 1, 0].item() == expected[-1, -1].item()
+    with inference.nax_quantized_linear(model, int8_prefill=True):
+        traced = mx.compile(lambda value: head(value))
+        for _ in range(2):
+            y = generate._checked_int8_prefill(lambda *, cache: traced(x), cache=[])
+            assert mx.array_equal(y, expected).item()
+        runs = []
+        with patch.object(inference, "_int8_checks_pass", wraps=inference._int8_checks_pass) as check:
+            mx.eval(generate._checked_int8_prefill(lambda *, cache: runs.append(1) or head(mx.ones_like(x)), cache=[]))
+        assert runs == [1] and check.call_count == 1
+
+
 def _packed_pair(n = 64, dtype = mx.bfloat16, bias = False, k = 512, bits = 4, group_size = 64):
     p = nn.QuantizedLinear(k, n, bias = bias, group_size = group_size, bits = bits)
     p.set_dtype(dtype)
@@ -4039,7 +4109,7 @@ def test_repacked_lane_uses_stock_first_use_verdict(monkeypatch):
 
 
 @metal_only
-@pytest.mark.parametrize("reader", ["staged", "batched", "lane", "joint", "qmv", "one-row", "dense"])
+@pytest.mark.parametrize("reader", ["staged", "batched", "lane", "joint", "qmv", "one-row", "dense", "int8"])
 def test_repacked_launches_honor_stock_refusal(monkeypatch, reader):
     n, k, dtype = 2048, 2048, mx.bfloat16
     p, q = _packed_pair(n, dtype, True, k)
@@ -4101,6 +4171,10 @@ def test_repacked_launches_honor_stock_refusal(monkeypatch, reader):
         monkeypatch.setattr(inference, "_DENSE_QMM_VERIFIED", {family: False})
         monkeypatch.setattr(matmul, "_packed_dequantize_kernel", fail)
         assert matmul.packed_dequantize(tile, 64, dtype, dense_key = (inference._dense_qmm_rows(m, n, k), *family)) is None
+    else:
+        monkeypatch.setattr(inference, "_NAX_INT8_QMM_VERIFIED", {("dense", n, k, 64, 4, dtype): False})
+        monkeypatch.setattr(nax, "_int8_qmm", fail)
+        assert repack.repacked_prefill_qmm("int8", 64)(x, tile) is None
 
 
 @metal_only
@@ -4134,7 +4208,7 @@ def test_repacked_split_bias_gradient(monkeypatch):
 @nax_only
 @pytest.mark.parametrize("scope, rows, reader", [("plain", 184, "repacked_staged_qmm"), ("plain", 128, "repacked_staged_qmm"),
                                                  ("plain", 64, None), ("prefill", 1024, "repacked_staged_qmm"),
-                                                 ("plain_batched", 184, "repacked_staged_qmm")])
+                                                 ("int8", 184, "_int8_qmm"), ("plain_batched", 184, "repacked_staged_qmm")])
 @pytest.mark.parametrize("dtype, bits", [(mx.float16, 4), (mx.bfloat16, 4), (mx.bfloat16, 8)])
 def test_repacked_wide_readers_and_derivatives(monkeypatch, scope, rows, reader, dtype, bits):
     monkeypatch.setattr(repack, "_REPACKED_QMM_VERIFIED", {})
@@ -4385,7 +4459,7 @@ def test_repacked_conversion_warms_and_covers_staged_prefill(monkeypatch):
 @nax_only
 @pytest.mark.parametrize("bits", [4, 8])
 @pytest.mark.parametrize("corrupt", ["lane_unpack", "lane_packed_qmms", "qmv_rows", "packed_native_qmv", "verifier",
-                                     "packed_dequantize", "staged"])
+                                     "packed_dequantize", "staged", "int8"])
 def test_repacked_per_weight_verification(monkeypatch, corrupt, bits):
     from mlx.utils import tree_map
     p, _ = _packed_pair(2048, k = 2048, bits = bits) if corrupt == "staged" else _packed_pair(bits = bits)

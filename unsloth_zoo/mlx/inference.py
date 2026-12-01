@@ -6657,6 +6657,7 @@ def _packing_cache(cache):
 _NAX_QMM_VERIFIED = {}
 _NAX_INT8_QMM_VERIFIED = {}
 _NAX_SORTED_GATHER_VERIFIED = {}
+_INT8_PREFILL_CHECKS = ContextVar("int8_prefill_checks", default = None)
 
 
 class _SmallRowRoute(NamedTuple):
@@ -6973,17 +6974,57 @@ def _nax_int8_qmm_matches_native(x, w, scales, biases, group_size, bits, routed,
     return bool(mx.all(agree).item())
 
 
-def _nax_verified_int8_qmm(key, flat, w, scales, biases, group_size, bits, indices = None, token_rows = None):
+def _checked_int8_result(result, *, checks = None):
+    if result is not None:
+        value, valid = result
+        if checks is not None:
+            checks.append(valid)
+            return value
+        pending = _INT8_PREFILL_CHECKS.get()
+        try:
+            if isinstance(pending, list):
+                mx.async_eval(valid)
+                pending.append(valid)
+                return value
+            if pending is not False and _int8_checks_pass((valid,)):
+                return value
+        except (RuntimeError, ValueError) as error:
+            _unless_failed_buffer(error)
+
+
+def _int8_checks_pass(checks):
+    mx.eval(checks)
+    return all(np.asarray(valid).all() for status in checks for valid in status)
+
+
+def _nax_verified_int8_qmm(key, flat, w, scales, biases, group_size, bits, indices = None, token_rows = None,
+                           owner = None):
+    """With a packed `owner`, its tile, which conversion verified gives the stock kernel's bits, replaces the weight."""
+    if _INT8_PREFILL_CHECKS.get() is False:
+        return None
     verdicts = _packing_cache(_NAX_INT8_QMM_VERIFIED)
     verified = verdicts.get(key)
-    if verified is False:
+    if owner is None and verified is False:
         return None
-    if indices is None:
-        routed = nax.int8_qmm(flat, w, scales, biases, bits)
+    if owner is not None:
+        if not repack.repacked_int8_ready(owner):
+            return None
+        ready = vars(owner).get("_unsloth_repacked_int8_ready")
+        bounded = ready is not None and ready[1]
+        routed = repack.repacked_prefill_qmm("int8", group_size, bits = bits, check_finite = ready is not None and not bounded,
+                                          bounded = bounded)(flat, owner.repacked)
+        if ready is not None:
+            return routed
+    elif indices is None:
+        routed = nax.int8_qmm(flat, w, scales, biases, bits, fallback = False)
     else:
-        routed = nax.int8_gather_qmm(flat, w, scales, biases, indices, bits, token_rows)
+        routed = nax.int8_gather_qmm(flat, w, scales, biases, indices, bits, token_rows, fallback = False)
+    if routed is None:
+        return None
     if verified is None:
         rows = flat if token_rows is None else flat[token_rows]
+        if owner is not None:
+            w, scales, biases = owner.borrow()
         _staged_ready()
         try:
             verified = _settled(_nax_int8_qmm_matches_native(rows, w, scales, biases, group_size, bits, routed,
@@ -7007,14 +7048,23 @@ def _nax_int8_prefill_dense(module, x, bindings):
         return None
     if module.training or not _bindings_intact(bindings):
         return None
-    w, scales, biases = module.get("weight"), module.get("scales"), module.get("biases")
-    if (not _nax_qmm_eligible(nax.int8_qmm_supported, x.shape[-1], x.dtype, w, scales, biases, module.group_size,
-                              module.bits, module.mode)
-            or w.ndim != 2):
-        return None
-    N, K = w.shape[0], x.shape[-1]
+    owner = module if isinstance(module, repack.RepackedLinear) else None
+    if owner is not None:
+        N, K = module.logical_shape
+        if (not repack.repacked_int8_ready(owner)
+                or not nax.int8_qmm_supported(N, K, module.group_size, module.bits, module.mode) or K != x.shape[-1]
+                or x.dtype not in _HALF or x.dtype != module.dtype):
+            return None
+        w = scales = biases = None
+    else:
+        w, scales, biases = module.get("weight"), module.get("scales"), module.get("biases")
+        if (not _nax_qmm_eligible(nax.int8_qmm_supported, x.shape[-1], x.dtype, w, scales, biases, module.group_size,
+                                  module.bits, module.mode)
+                or w.ndim != 2):
+            return None
+        N, K = w.shape[0], x.shape[-1]
     routed = _nax_verified_int8_qmm(("dense", N, K, module.group_size, module.bits, x.dtype), x.reshape(-1, K),
-                                    w, scales, biases, module.group_size, module.bits)
+                                    w, scales, biases, module.group_size, module.bits, owner = owner)
     return None if routed is None else routed.reshape(*x.shape[:-1], N)
 
 
@@ -7273,7 +7323,7 @@ def _nax_int8_prefill_route(module, classes, switches, packed_experts):
     with repack.read_repacked(module) as owner:
         if owner is not None:
             N, K = owner.logical_shape
-            if (owner.dtype in _HALF and nn.QuantizedLinear in classes
+            if (owner.dtype in _HALF and nn.QuantizedLinear in classes and repack.repacked_int8_ready(owner)
                     and nax.int8_qmm_supported(N, K, owner.group_size, owner.bits, owner.mode)):
                 return nax.int8_prefill_min_rows(N, K)
             return 0
@@ -7393,6 +7443,7 @@ def nax_quantized_linear(model, int8_prefill = None, *, _modules = None):
     bit for bit where it is measured faster; `UNSLOTH_MLX_NAX_SORTED_GATHER=0` turns it off.
     """
     changed, held, owners, released, tracked = [], {}, [], set(), hasattr(model, "__dict__")
+    checks_token = None
     try:
         with _NAX_QMM_LOCK:
             depth, outer = getattr(model, "__dict__", {}).get("_unsloth_nax_int8_prefill_scope", (0, None))
@@ -7497,8 +7548,14 @@ def nax_quantized_linear(model, int8_prefill = None, *, _modules = None):
                         continue
                     module._unsloth_nax_qmm_scopes = getattr(module, "_unsloth_nax_qmm_scopes", 0) + 1
                     changed.append(module)
+        if (_INT8_PREFILL_CHECKS.get() is None and int8_prefill
+                and (any(getattr(module, "_unsloth_nax_int8_prefill_rows", 0) for module in changed)
+                     or any(vars(module).get("_unsloth_nax_int8_prefill") for modules in held.values() for module in modules))):
+            checks_token = _INT8_PREFILL_CHECKS.set(True)
         yield model
     finally:
+        if checks_token is not None:
+            _INT8_PREFILL_CHECKS.reset(checks_token)
         with _NAX_QMM_LOCK:
             if tracked:
                 depth, decision = model.__dict__.pop("_unsloth_nax_int8_prefill_scope")
@@ -7780,6 +7837,7 @@ def prefill_route(module, rows):
     "staged" (repacked tiles only), "tiled", "compact" (repacked records) or "stock". An unchecked route counts as taken."""
     d = vars(module)
     with repack.read_repacked(module) as owner:
+        int8_ready = owner is None or repack.repacked_int8_ready(owner)
         if owner is not None:
             (N, K), dtype = owner.logical_shape, owner.dtype
             codes, bias = mx.uint32, dtype
@@ -7788,7 +7846,7 @@ def prefill_route(module, rows):
             N, K, dtype = w.shape[0], scales.shape[-1] * module.group_size, scales.dtype
             codes, bias = w.dtype, getattr(module.get("biases"), "dtype", None)
     low = getattr(module, "_unsloth_nax_int8_prefill_rows", 0)
-    if low and rows >= low and _NAX_INT8_QMM_VERIFIED.get(
+    if _INT8_PREFILL_CHECKS.get() is not False and low and rows >= low and int8_ready and _NAX_INT8_QMM_VERIFIED.get(
             ("dense", N, K, module.group_size, module.bits, dtype)) is not False:
         return "int8"
     if not d.get("_unsloth_dense_qmm_scopes"):
