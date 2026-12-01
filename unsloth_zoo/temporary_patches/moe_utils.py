@@ -3912,11 +3912,23 @@ def _lora_rank_pad_needed(inputs, first_weight, second_weight = None) -> bool:
         if not _triton_grouped_mm_rows_ok(inputs.device, inputs.shape[0], E, K, N):
             return True
     # A failed self-check falls back to torch._grouped_mm, which needs the pad.
-    from unsloth_zoo.temporary_patches import moe_grouped_fp16 as mg
     if torch.compiler.is_compiling():
-        # Never run the self-check while tracing; skip the pad only if it already passed.
-        return not (mg._GENERIC_DISABLED_REASON is None and mg._GENERIC_SELF_CHECKED.get(inputs.device.index) is True)
+        return not _triton_grouped_self_check_passed(inputs.device.type, inputs.device.index)
+    from unsloth_zoo.temporary_patches import moe_grouped_fp16 as mg
     return not mg.triton_grouped_available(inputs.device)
+
+
+@_assume_constant_result
+def _triton_grouped_self_check_passed(device_type, device_index):
+    """Runs triton_grouped_available at trace time so the rank pad never depends on whether the self-check already ran."""
+    from unsloth_zoo.temporary_patches import moe_grouped_fp16 as mg
+    device = torch.device(device_type, device_index) if device_index is not None else torch.device(device_type)
+    try:
+        from torch._subclasses.fake_tensor import unset_fake_temporarily
+    except ImportError:
+        return bool(mg.triton_grouped_available(device))
+    with unset_fake_temporarily():
+        return bool(mg.triton_grouped_available(device))
 
 
 def _pad_lora_rank_for_grouped_mm(first_weight, second_weight, inputs = None):
