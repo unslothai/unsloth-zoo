@@ -82,8 +82,6 @@ def _vllm_utils():
 
 def test_expert_parallel_engine_args_refuse_what_is_not_proven():
     vu = _vllm_utils()
-    if not hasattr(vu, "_vllm_expert_parallel_engine_args"):
-        pytest.skip("vLLM not installed")
     pytest.importorskip("vllm")
     with pytest.raises(NotImplementedError, match = "torchrun"):
         vu._vllm_expert_parallel_engine_args(None, False, False)
@@ -98,6 +96,36 @@ def test_expert_parallel_engine_args_refuse_what_is_not_proven():
     args = vu._vllm_expert_parallel_engine_args((1, 1, 2), False, False)
     assert args["data_parallel_size"] == 2 and args["enable_expert_parallel"] is True
     assert args["expert_placement_strategy"] == "linear" and args["tensor_parallel_size"] == 1
+
+
+def test_expert_parallel_save_lora_refuses_rank_local_adapter():
+    vu = _vllm_utils()
+    model = torch.nn.Linear(2, 2)
+    model.__dict__["_unsloth_ep"] = object()
+    with pytest.raises(NotImplementedError, match = "save_pretrained"):
+        vu.save_lora(model, "/nonexistent")
+
+
+def test_expert_parallel_generate_batches_joins_every_peer_call(monkeypatch):
+    vu = _vllm_utils()
+    calls = []
+
+    class LLM:
+        _unsloth_batches = 2
+        _unsloth_expert_parallel = 2
+
+        def generate(self, batch, *args, **kwargs):
+            calls.append(list(batch))
+            return list(batch)
+
+    monkeypatch.setattr(vu, "_all_reduce_int", lambda value, op, group = None: 3)  # a peer has 3 batches
+    assert vu.generate_batches(LLM(), ["a", "b", "c"]) == ["a", "b", "c"]
+    assert calls == [["a", "b"], ["c"], []]
+    calls.clear()
+    del LLM._unsloth_expert_parallel  # not expert parallel: no collective, no padding
+    monkeypatch.setattr(vu, "_all_reduce_int", None)
+    vu.generate_batches(LLM(), ["a", "b", "c"])
+    assert calls == [["a", "b"], ["c"]]
 
 
 def test_expert_parallel_lora_sync_refuses_an_engine_holding_every_expert():

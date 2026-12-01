@@ -7865,6 +7865,12 @@ pass
 @torch.inference_mode
 def save_lora(model, save_directory, *args, **kwargs):
     # All Unsloth Zoo code licensed under LGPLv3
+    if isinstance(model, torch.nn.Module) and model.__dict__.get("_unsloth_ep", None) is not None:
+        # Each rank holds only its experts' LoRA; save_pretrained on every rank gathers them.
+        raise NotImplementedError(
+            "Unsloth: save_lora would write only this rank's experts under expert parallel. "
+            "Call model.save_pretrained(directory) on every rank instead."
+        )
     dtype = model.get_input_embeddings().weight.dtype
     # Cast LoRA to float16 / bfloat16
     state_dict = {k:v.to(dtype) for k, v in _lora_state_dict(model).items()}
@@ -9287,7 +9293,7 @@ def _lora_state_dict(model, reuse_gathered = False):
     def lora_items(state_dict):
         return {k: v for k, v in state_dict.items() if ".lora_A." in k or ".lora_B." in k}
     if not _lora_is_sharded(model):
-        return _expert_parallel_full_lora(model, lora_items(_lora_modules_state_dict(model)))
+        return lora_items(_lora_modules_state_dict(model))
     from torch.distributed.tensor import DTensor
     _merged_rollout_log_once(
         "Unsloth: native FSDP2 gathers the LoRA adapters across ranks for save_lora / load_lora, "
@@ -10067,7 +10073,7 @@ def _lora_tensors_for_vllm(model, reuse_gathered = False):
     except Exception:
         packed_stacked_state_dict = contextlib.nullcontext
     with packed_stacked_state_dict():
-        return _lora_state_dict(model, reuse_gathered)
+        return _expert_parallel_full_lora(model, _lora_state_dict(model, reuse_gathered))
 pass
 
 
@@ -10153,6 +10159,10 @@ def generate_batches(llm, inputs, n_batches = None, lora_request = None, *args, 
     # Fallback to llm.vllm_lora_request is disabled for now: it might interfere with the reference model in RL.
 
     batches = create_batches(inputs, n_batches)
+    if getattr(llm, "_unsloth_expert_parallel", None) is not None:
+        # Expert parallel engines step together: a rank out of batches still joins (empty) generate calls.
+        import torch.distributed as dist
+        batches += [[]] * (_all_reduce_int(len(batches), dist.ReduceOp.MAX) - len(batches))
     kwargs["lora_request"] = lora_request
     output_list = []
     for batch in batches:
