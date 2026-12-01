@@ -142,8 +142,6 @@ def _vram_direct_decode():
     return os.environ.get("UNSLOTH_OFFLOAD_VRAM_DIRECT", "1").strip().lower() not in ("0", "false", "no", "off")
 
 
-# Mixed-layout swapped layers (Unsloth Dynamic GGUFs) share one pool of uint8 slabs sized for the largest layer when
-# that is smaller than a pool per layout; 0 keeps a pool per layout.
 _SHARED_SLOTS_ENV = "UNSLOTH_OFFLOAD_SHARED_SLOTS"
 
 
@@ -152,12 +150,11 @@ def _shared_slots_enabled():
 
 
 class _Slab(dict):
-    """A slot of a shared pool: {device: uint8 buffer} as large as the pool's largest layer on that device."""
     __slots__ = ()
 
 
 class _SlabSlot(tuple):
-    """(bufs, views) of one layout over a _Slab (`raw`): the buffers cut to that layout's size, typed views in it."""
+    """(bufs, views) of one layout over a _Slab, stored as `raw`."""
 
 
 # fp8 disk-tier blocks (weights plus their scales) are entropy coded byte by byte (about 0.83x raw) unless this is 0
@@ -2058,9 +2055,7 @@ class BlockSwap:
         return self._bind(free.pop(), block) if free else None
 
     def _plan_pools(self):
-        """Give the blocks on each set of cards one shared pool of slabs sized for the largest of them when they have
-        several layouts and that takes fewer bytes than a pool per layout (depth + 1 slots each); else every
-        layout keeps its own pool, as before. A uniform model always keeps the per-layout pool."""
+        """Share one slab pool per device set when several layouts take fewer bytes than a pool per layout."""
         self._slabs, self._slab_views = {}, {}
         groups = {}
         for b in self.blocks:
@@ -2083,7 +2078,6 @@ class BlockSwap:
                     b.pkey = key
 
     def _slot_sizes(self, key):
-        """{device: bytes} of one slot of pool `key`."""
         slabs = getattr(self, "_slabs", None)
         if slabs and key in slabs:
             return dict(slabs[key])
@@ -2094,7 +2088,6 @@ class BlockSwap:
         return sizes
 
     def _bind(self, slot, block):
-        """A slot as `block` uses it: a shared pool's slab is cut to its size and viewed in its layout (cached)."""
         if not isinstance(slot, _Slab):
             return slot
         cache = self._slab_views
@@ -3090,7 +3083,6 @@ def _free_device_bytes(device):
 
 
 def _pool_key(block):
-    """The slot pool a block draws from (its layout's own unless BlockSwap shares one across layouts)."""
     return getattr(block, "pkey", None) or block.sig
 
 
@@ -3134,7 +3126,6 @@ def _resolved_depth(prefetch_depth):
 
 
 def _pool_bytes(sizes, depth, sigs = None):
-    # As BlockSwap: depth + 1 slots per signature, or one shared pool of the largest layer when that is smaller.
     depth = _resolved_depth(depth)  # as BlockSwap
     counts = {}
     for i, b in enumerate(sizes):

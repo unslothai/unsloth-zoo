@@ -776,7 +776,6 @@ def test_pool_bytes_shares_one_pool_across_layouts_unless_disabled(monkeypatch):
     b = [((32, 128), torch.bfloat16)]
     sigs = [_mod._layer_signature([("w", torch.empty(s, dtype = d, device = "meta"))]) for (s, d), in (a, b, a, b)]
     assert sigs[0] != sigs[1]
-    # Two layouts: one shared pool of depth + 1 slabs beats a pool per layout (2 + 2 slots).
     assert _mod._pool_bytes([10] * 4, 2, sigs) == 3 * 10
     assert _mod._pool_bytes([10] * 4, 2, [sigs[0]] * 4) == 3 * 10
     # A lone large layer keeps its own pool: sharing would size every slab for it.

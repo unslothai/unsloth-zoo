@@ -14,8 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Layers of several layouts (mixed quant GGUFs) share one slot pool of slabs sized for the largest layer.
-Loaded from file like test_block_swap.py."""
+"""Loaded from file like test_block_swap.py, since importing unsloth_zoo needs unsloth."""
 
 import importlib.util
 import os
@@ -38,18 +37,15 @@ pytestmark = pytest.mark.skipif(
 
 
 class _QLayer(nn.Module):
-    """A GGUF-like layer: packed uint8 / int8 codes with fp16 scales, or plain bf16, dequantized in forward; a
-    trainable LoRA on the card. Odd sized tensors check the per-layout offsets and alignment inside a slab."""
-
     def __init__(self, kind):
         super().__init__()
         self.kind = kind
         d = _D
         g = torch.Generator().manual_seed(hash(kind) % 1000)
-        if kind == "q4":     # two 4-bit codes per byte, a scale per 32 weights
+        if kind == "q4":
             self.codes = nn.Parameter(torch.randint(0, 256, (d, d // 2), dtype = torch.uint8, generator = g), False)
             self.scale = nn.Parameter((torch.rand(d, d // 32, generator = g) * 0.02).half(), False)
-        elif kind == "q2":   # four 2-bit codes per byte, a scale per 16 weights
+        elif kind == "q2":
             self.codes = nn.Parameter(torch.randint(0, 256, (d, d // 4), dtype = torch.uint8, generator = g), False)
             self.scale = nn.Parameter((torch.rand(d, d // 16, generator = g) * 0.04).half(), False)
         elif kind == "q8":
@@ -57,7 +53,7 @@ class _QLayer(nn.Module):
             self.scale = nn.Parameter((torch.rand(d, d // 32, generator = g) * 0.001).half(), False)
         else:
             self.w = nn.Parameter((torch.randn(d, d, generator = g) * 0.02).bfloat16(), False)
-        # Odd byte counts between the big tensors: 7 bytes, then fp32 after it.
+        # 7 odd bytes: the fp32 tensors after it must still land aligned.
         self.tag = nn.Parameter(torch.randint(0, 256, (7,), dtype = torch.uint8, generator = g), False)
         self.bias = nn.Parameter(torch.randn(d, generator = g).float() * 0.01, False)
         self.norm = nn.Parameter(torch.rand(d, generator = g) + 0.5, False)
@@ -123,7 +119,6 @@ def _run(layers, mode, swap, depth, steps = 2):
     return outs, info
 
 
-# 12 layers, 4 layouts interleaved like a Unsloth Dynamic quant.
 _MIXED = ["bf16", "q4", "q2", "q8", "q4", "q4", "q2", "bf16", "q8", "q4", "q2", "q4"]
 
 
@@ -139,13 +134,11 @@ def test_mixed_layouts_share_slabs_bitwise(monkeypatch, mode, depth):
     assert len(ref) == len(old) == len(new)
     assert all(torch.equal(a, b) for a, b in zip(ref, old)), "per-layout pools differ from no offload"
     assert all(torch.equal(a, b) for a, b in zip(ref, new)), "shared slabs differ from no offload"
-    # Old: a pool per layout (4), depth + 1 slots each. New: one pool, depth + 1 slabs of the largest layer.
     assert not old_info["shared"] and old_info["pools"] == 4
     assert new_info["shared"] and new_info["pools"] == 1
     per_layout = sum(min(depth + 1, _MIXED.count(k)) for k in set(_MIXED))
     assert new_info["slots"] == depth + 1 and old_info["slots"] == per_layout
     assert new_info["pool_bytes"] < old_info["pool_bytes"]
-    # Every weight is back on the card as it was, with its dtype and shape.
     for b in layers:
         for p in b.parameters():
             assert p.device.type == "cuda" and p.numel() > 0
@@ -163,7 +156,7 @@ def test_uniform_model_keeps_the_per_layout_pool(monkeypatch):
 
 
 def test_one_large_layer_keeps_pools_per_layout():
-    # Sharing would size every slab for the one bf16 layer: the per-layout pools are smaller, so they stay.
+    # Sharing would size every slab for the bf16 layer: per-layout pools are smaller.
     layers = _model(["bf16"] + ["q2"] * 7)
     sw = BlockSwap(layers, 8, prefetch_depth = 2, device = "cuda")
     try:
@@ -173,7 +166,7 @@ def test_one_large_layer_keeps_pools_per_layout():
 
 
 def test_shared_slabs_survive_auto_depth_grow_and_shrink(monkeypatch):
-    # The room check is not under test here: a shared card (or a capped allocator) may have less free.
+    # Room check is stubbed: a shared card or capped allocator may not have the room.
     monkeypatch.setattr(_mod, "_free_device_bytes", lambda dv: 1 << 40)
     layers = _model(_MIXED)
     sw = BlockSwap(layers, len(layers), prefetch_depth = 1, device = "cuda")
