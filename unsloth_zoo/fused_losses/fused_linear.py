@@ -3062,7 +3062,12 @@ class _HeadInplaceCE(torch.autograd.Function):
             elif not intact or s_val != box.s0:
                 CALLS["ce_head_repair"] += 1
                 gw = _head_grad_recompute(box)
-                if intact:
+                if intact and box.fresh_v is not None and g._version == box.fresh_v:
+                    # .grad holds only this forward's part, which may have overflowed under the old factor (fp16
+                    # GradScaler right after it lowered its scale): rewrite it, as the stock op would produce it.
+                    g.copy_(_stored_grad_scaler(s, (gw,))(gw))
+                    g._unsloth_head_v = g._version
+                elif intact:
                     g.add_(gw, alpha = s_val - box.s0)
                     g._unsloth_head_v = g._version
                 else:

@@ -79,3 +79,21 @@ def test_hooks_removed_after_backward(monkeypatch):
     loss = fl.fused_linear_cross_entropy(x, w, None, t, divisor = N)
     del loss  # graph freed without backward: undo also drops the hooks
     assert not w._backward_hooks and not w._post_accumulate_grad_hooks
+
+
+def test_overflow_under_old_factor_recovers_on_fresh_grad(monkeypatch):
+    # fp16 GradScaler: the pre-applied write overflows under the old (larger) scale, backward sees the lowered one.
+    monkeypatch.setattr(fl, "_HEAD_DEVICES", ("cuda", "cpu"))
+    dt = torch.float16
+    g = torch.Generator().manual_seed(0)
+    w0 = (torch.randn(V, H, generator = g) * 0.1).to(DEV, dt)
+    x, t = torch.randn(N, H, generator = g).to(DEV, dt), torch.randint(0, V, (N,), generator = g).to(DEV)
+    out = {}
+    for inplace in (False, True):
+        monkeypatch.setattr(fl, "_HEAD_INPLACE", inplace)
+        fl._HEAD_S["last"] = torch.tensor(4e6, dtype = torch.float64)
+        w = torch.nn.Parameter(w0.clone())
+        (fl.fused_linear_cross_entropy(x, w, None, t, divisor = 1) * 2.0).backward()
+        out[inplace] = w.grad.clone()
+    assert torch.isfinite(out[False]).all()
+    torch.testing.assert_close(out[True], out[False], rtol = 0, atol = 0)
