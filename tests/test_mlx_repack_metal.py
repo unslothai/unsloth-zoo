@@ -452,6 +452,7 @@ def test_repack_record_codec_and_readers(bits, group_size):
     prefill = repack.record_prefill(rows, wide_record, 544, bits, group_size=group_size)
     assert mx.array_equal(prefill, mx.quantized_matmul(rows, *wide, transpose=True, group_size=group_size, bits=bits)).item()
     staged = repack.repacked_staged_qmm(rows, wide_record[:512], group_size, bits, record=False)
+    int8 = repack.repacked_prefill_qmm("int8", group_size, bits=bits, record=False)(rows, wide_record[:512])
     fields = tuple(field[:512] for field in wide)
     native = mx.quantized_matmul(rows, *fields, transpose=True, group_size=group_size, bits=bits)
     assert mx.array_equal(staged, native).item()
@@ -459,6 +460,7 @@ def test_repack_record_codec_and_readers(bits, group_size):
                                          record=False, group_size=group_size, bits=bits)
     assert mx.array_equal(routed[:len(rows)], native).item()
     assert mx.array_equal(routed[len(rows):], mx.quantized_matmul(-rows, *fields, transpose=True, group_size=group_size, bits=bits)).item()
+    assert mx.array_equal(int8, nax.int8_qmm(rows, *fields, bits)).item()
     assert mx.array_equal(repack.record_prefill(rows[:20], wide_record, 544, bits, group_size=group_size), prefill[:20]).item()
     other = mx.quantize(-w[32:], group_size=group_size, bits=bits)
     other_record = repack.record_pack(other, bits, group_size=group_size)
@@ -613,6 +615,31 @@ def test_repack_prefill_preparation_samples_past_the_batched_heights(monkeypatch
     monkeypatch.setattr(repack, "prefill_prepare", lambda module, x, stock: heights.append(x.shape[0]))
     assert repack._install_record(p, source, 512, 24, mx.bfloat16, False) is not None
     assert heights and heights[0] > max(repack._BATCH_QMM_ROWS)
+
+
+@pytest.mark.parametrize("via,bits,corrupt", [
+    ("warm", 2, None), ("pin", 3, None), ("pin", 3, "layout"), ("pin", 3, "arithmetic"),
+])
+def test_repack_setup_repacks_with_int8_prefill(monkeypatch, via, bits, corrupt):
+    monkeypatch.setattr(inference, "_NAX_INT8_QMM_VERIFIED", {})
+    if corrupt == "layout":
+        kernel = nax.int8_qmm
+        monkeypatch.setattr(nax, "int8_qmm", lambda *args, **kwargs: kernel(*args, **kwargs) + 1)
+    elif corrupt == "arithmetic":
+        kernel = nax._int8_qmm
+        def bad_result(*args, **kwargs):
+            y, flags = kernel(*args, **kwargs)
+            return y + 1, flags
+        monkeypatch.setattr(nax, "_int8_qmm", bad_result)
+    model, head, _ = _setup_compact_head(monkeypatch, fast_verify=True, env=None, bits=bits, k=1024, via=via)
+    assert repack.read_record(head) is not None and set(head.parameters()) == {"repacked"}
+    with inference.nax_quantized_linear(model, int8_prefill=True):
+        assert (inference.prefill_route(head, 37) == "int8") == (corrupt is None)
+        if not corrupt:
+            x = mx.random.normal((37, 1024), key=mx.random.key(12)).astype(mx.bfloat16)
+            expected = repack.repacked_prefill_qmm("int8", 64, record=False, bits=bits)(x, head.repacked)
+            with patch.object(matmul, "lane_unpack", side_effect=AssertionError("borrowed a stock weight")):
+                assert repack._same_bits(head(x), expected)
 
 
 @pytest.mark.parametrize("enabled,env,expected,via", [

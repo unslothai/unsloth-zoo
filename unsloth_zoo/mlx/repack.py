@@ -2496,12 +2496,27 @@ def _repacked_qmm_staged_start(N, K, group_size):
     return None
 
 
+def _repacked_int8_qmm(flat, tile, group_size, bits, *, record = True, check_finite = False, bounded = False):
+    weight = tile.reshape(tile.shape[0], -1)
+    key = ("dense", weight.shape[0], flat.shape[-1], group_size, bits, flat.dtype)
+    if record and not matmul.record_packed_launch(nax._int8_qmm, flat.dtype, group_size, *((bits,) if bits != 4 else ()),
+                                           verdicts = inference._packing_cache(inference._NAX_INT8_QMM_VERIFIED),
+                                           keys = (key,)):
+        return None
+    return nax._int8_qmm(flat, weight, None, None, group_size, bits, nax._INT8_QMM_SIMDGROUPS[bits],
+                         check_finite = check_finite, bounded = bounded)
+
+
 @functools.cache
-def repacked_prefill_qmm(reader, group_size, *, record = True, bits = 4):
+def repacked_prefill_qmm(reader, group_size, *, record = True, bits = 4, check_finite = False, bounded = False):
     """A packed prefill product, or None if its stock runtime verdict declined it."""
     def project(x, tile):
         flat = mx.stop_gradient(x).reshape(-1, x.shape[-1])
-        y = repacked_staged_qmm(flat, tile.reshape(tile.shape[0], -1), group_size, bits, record = record)
+        if reader == "int8":
+            y = inference._checked_int8_result(_repacked_int8_qmm(flat, tile, group_size, bits, record = record,
+                                                      check_finite = check_finite, bounded = bounded))
+        else:
+            y = repacked_staged_qmm(flat, tile.reshape(tile.shape[0], -1), group_size, bits, record = record)
         if y is None:
             return None
         return repacked_input_derivative(group_size, vjp_only = reader != "qmm", bits = bits)(
@@ -2531,6 +2546,37 @@ def lane_repacked_ready(module, x, owner, verdicts):
         return False
     module.__dict__.setdefault("_unsloth_lane_qmm_ready", {})[shape_key] = (M, sig)
     return True
+
+def prepare_repacked_int8(module, stock):
+    n, k = module.logical_shape
+    group_size, bits, dtype = module.group_size, module.bits, module.dtype
+    state = vars(module)
+    state["_unsloth_repacked_int8_ready"] = None
+    if (not nax.int8_prefill_min_rows(n, k) or not nax.int8_qmm_supported(n, k, group_size, bits, module.mode)
+            or not nax.kernel_probe_passed(nax.INT8_QMM_PROBE_KEY, nax.__name__, "probe_int8_qmm")):
+        return
+    x = mx.random.normal((_PREFILL_SAMPLE_ROWS, k), key = mx.random.key(k)).astype(dtype)
+    tile = module.repacked
+    inference._staged_ready()
+    try:
+        expected = nax.int8_qmm(x, *stock, bits, fallback = False)
+        routed = repacked_prefill_qmm("int8", group_size, record = False, bits = bits)(x, tile)
+        if routed is None or expected is None or not matmul._settled_equal(routed, expected):
+            return
+        if inference._settled(inference._nax_int8_qmm_matches_native(x, *stock, group_size, bits, routed, None)):
+            limit = nax._INT8_BF16_OPERAND_LIMIT
+            bounded = dtype == mx.bfloat16 and mx.all((mx.abs(stock[1]) <= limit) & (mx.abs(stock[2]) <= limit)).item()
+            state["_unsloth_repacked_int8_ready"] = ref(tile), bounded
+    except (RuntimeError, ValueError) as error:
+        matmul._unless_failed_buffer(error)
+
+
+def repacked_int8_ready(owner):
+    state = vars(owner)
+    if "_unsloth_repacked_int8_ready" not in state:
+        return True
+    ready = state["_unsloth_repacked_int8_ready"]
+    return ready is not None and ready[0]() is owner.repacked
 
 def verified_repacked_prefill(module, M, N, K, dtype):
     return (getattr(module, "_unsloth_repacked_prefill_covered", False) and M >= inference._DENSE_QMM_MIN_ROWS
@@ -3370,6 +3416,10 @@ class RepackedLinear(RepackedAffineProjection, nn.QuantizedLinear):
                     if not same(repacked_prefill_qmm("staged", gs, record = False, bits = bits)(check_x, tile),
                                 mx.quantized_matmul(check_x, *arrays, transpose = True, group_size = gs, bits = bits)):
                         return None
+            int8 = same(repacked_prefill_qmm("int8", gs, record = False, bits = bits)(wide, tile),
+                        nax.int8_qmm(wide, *arrays, bits))
+            if not int8:
+                return None
         if not install_verify():
             return None
         q = cls(tile, scales.dtype, p.get("bias"), group_size = gs, bits = bits)
@@ -4353,6 +4403,7 @@ def _prepare_one(projection, owners, *, head, grouped=False, verifier=None):
     else:
         record = _install_record(projection, source, n, groups, dtype, head, grouped=grouped, verifier=verifier)
     if record is not None:
+        prepare_repacked_int8(record, source)
         return source, record
 
 
