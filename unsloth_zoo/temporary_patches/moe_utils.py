@@ -2619,14 +2619,12 @@ def _unsloth_importing():
 
 
 _SELECTED_MOE_BACKEND = None
-# Opt-in UNSLOTH_MOE_CUBLASLT_GROUPED_GEMM=1: "applied" = this process set the torch flag.
-CUBLASLT_GROUPED_GEMM_STATE = {"applied": False}
+CUBLASLT_GROUPED_GEMM_STATE = {"applied": False}  # True once this process set the torch flag
 
 
 def apply_cublaslt_grouped_gemm_preference():
-    """UNSLOTH_MOE_CUBLASLT_GROUPED_GEMM=1 sets torch.backends.cuda.matmul.prefer_cublaslt_grouped_gemm (torch 2.14+), so
-    bf16 torch._grouped_mm runs cuBLASLt grouped GEMM instead of CUTLASS. torch reads it only in builds with CUDA 13.3+ on
-    sm90 - sm110; elsewhere it is a no-op. Off by default (speed unmeasured). True when the flag is on after the call."""
+    """UNSLOTH_MOE_CUBLASLT_GROUPED_GEMM=1: bf16 torch._grouped_mm uses cuBLASLt instead of CUTLASS (torch 2.14+, read
+    only by CUDA 13.3+ builds on sm90 - sm110). Returns whether the flag is on."""
     # This Unsloth Zoo code section is licensed under AGPL3
     if os.environ.get("UNSLOTH_MOE_CUBLASLT_GROUPED_GEMM", "0").strip().lower() not in ("1", "true", "on", "yes"):
         return False

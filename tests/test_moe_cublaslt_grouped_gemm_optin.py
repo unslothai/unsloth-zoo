@@ -14,8 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""UNSLOTH_MOE_CUBLASLT_GROUPED_GEMM=1 turns on torch's prefer_cublaslt_grouped_gemm when the MoE backend is
-selected; unset leaves torch's default (off) alone."""
+"""UNSLOTH_MOE_CUBLASLT_GROUPED_GEMM=1 sets prefer_cublaslt_grouped_gemm on MoE backend selection; unset leaves it off."""
 
 import pytest
 import torch
