@@ -664,8 +664,16 @@ def patch_cpu_sdpa_gqa():
     return True
 
 
-# bf16 attention calls that ran in float32 (tests and benchmarks read it).
+# bf16 attention calls that ran in float32 (tests and benchmarks read it); the second counts the float32 calls
+# that bf16 autocast would have run in bf16.
 SDPA_FP32_ENGAGED = [0]
+SDPA_FP32_AUTOCAST_ENGAGED = [0]
+
+
+def _sdpa_fp32_under_autocast():
+    """UNSLOTH_CPU_SDPA_FP32_AUTOCAST=0 leaves float32 attention under bf16 autocast to autocast's bf16 kernel."""
+    setting = os.environ.get("UNSLOTH_CPU_SDPA_FP32_AUTOCAST", "1").strip().lower()
+    return setting not in ("0", "false", "no", "off")
 
 
 def _bf16_sdpa_in_fp32_pays():
@@ -723,7 +731,9 @@ def patch_cpu_bf16_sdpa_fp32():
     every call whose query needs a gradient and by the no-grad calls a reference forward makes (full-sequence and
     non-causal attention), so no-grad reference / old-policy forwards of DPO and GRPO see the same attention as the
     policy forward they are compared with. Decode steps against a KV cache take it too on Linux aarch64, where the
-    upcast of the cache per call is still faster than the bf16 kernel; elsewhere they keep the bf16 kernel."""
+    upcast of the cache per call is still faster than the bf16 kernel; elsewhere they keep the bf16 kernel.
+    float32 calls under bf16 CPU autocast (float32 master weights) are bf16 attention too and take the same route,
+    returning bf16 as autocast would (UNSLOTH_CPU_SDPA_FP32_AUTOCAST=0 leaves them to autocast)."""
     if not _bf16_sdpa_in_fp32_pays():
         return False
     try:
@@ -737,13 +747,20 @@ def patch_cpu_bf16_sdpa_fp32():
 
     @functools.wraps(original)
     def sdpa_attention_forward(module, query, key, value, attention_mask, *args, **kwargs):
-        if not (isinstance(query, torch.Tensor) and isinstance(key, torch.Tensor) and query.device.type == "cpu"
-                and query.dtype == torch.bfloat16 and _fp32_attention_call(module, query, key, kwargs)):
+        if not (isinstance(query, torch.Tensor) and isinstance(key, torch.Tensor) and query.device.type == "cpu"):
+            return original(module, query, key, value, attention_mask, *args, **kwargs)
+        # float32 master weights under bf16 autocast (full finetuning): RoPE's float32 cos / sin promote the query
+        # and key back to float32, so the call arrives in float32 and autocast would run the bf16 kernel.
+        autocast_bf16 = (query.dtype == torch.float32 and isinstance(value, torch.Tensor)
+                         and value.dtype in (torch.float32, torch.bfloat16) and _sdpa_fp32_under_autocast()
+                         and _cpu_autocast_state() == (True, torch.bfloat16))
+        if not ((query.dtype == torch.bfloat16 or autocast_bf16) and _fp32_attention_call(module, query, key, kwargs)):
             return original(module, query, key, value, attention_mask, *args, **kwargs)
         if kwargs.get("cache", None) is not None:  # a paged cache would be written with fp32 keys / values
             return original(module, query, key, value, attention_mask, *args, **kwargs)
         if not torch.compiler.is_compiling():
             SDPA_FP32_ENGAGED[0] += 1
+            SDPA_FP32_AUTOCAST_ENGAGED[0] += autocast_bf16
         if isinstance(attention_mask, torch.Tensor) and attention_mask.is_floating_point():
             attention_mask = attention_mask.float()
         # Other bf16 tensors (T5's position_bias) join the mask or the scores, so they are upcast too.
@@ -752,7 +769,8 @@ def patch_cpu_bf16_sdpa_fp32():
         with torch.autocast("cpu", enabled = False):
             output, weights = original(module, query.float(), key.float(), value.float(), attention_mask,
                                        *args, **kwargs)
-        return output.to(query.dtype), weights
+        # Under autocast the bf16 kernel's output was bf16: keep that dtype.
+        return output.to(torch.bfloat16 if autocast_bf16 else query.dtype), weights
 
     sdpa_attention_forward._unsloth_cpu_fp32 = True
     # The registry's local entry wins over its global one (patch_sdpa_bool_causal_mask writes it too); a patch
