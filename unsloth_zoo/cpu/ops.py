@@ -664,8 +664,7 @@ def patch_cpu_sdpa_gqa():
     return True
 
 
-# bf16 attention calls that ran in float32 (tests and benchmarks read it); the second counts the float32 calls
-# that bf16 autocast would have run in bf16.
+# bf16 attention calls that ran in float32; the second counts the float32 ones under bf16 autocast.
 SDPA_FP32_ENGAGED = [0]
 SDPA_FP32_AUTOCAST_ENGAGED = [0]
 
@@ -769,7 +768,6 @@ def patch_cpu_bf16_sdpa_fp32():
         with torch.autocast("cpu", enabled = False):
             output, weights = original(module, query.float(), key.float(), value.float(), attention_mask,
                                        *args, **kwargs)
-        # Under autocast the bf16 kernel's output was bf16: keep that dtype.
         return output.to(torch.bfloat16 if autocast_bf16 else query.dtype), weights
 
     sdpa_attention_forward._unsloth_cpu_fp32 = True

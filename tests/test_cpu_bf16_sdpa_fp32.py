@@ -16,7 +16,8 @@
 """bf16 CPU training on Arm: attention calls whose query needs a gradient, and full-sequence no-grad calls (reference
 forwards), run through the fp32 SDPA kernel (exact upcast in, output rounded to bf16, gradients back in bf16),
 matching an fp32 SDPA on the same bf16 values; cached decode steps take it too on Linux aarch64 (not macOS, or with
-UNSLOTH_CPU_SDPA_FP32_DECODE=0); fp32 queries, other CPUs and UNSLOTH_CPU_SDPA_FP32=0 keep transformers' own function."""
+UNSLOTH_CPU_SDPA_FP32_DECODE=0); fp32 queries under bf16 autocast take it too, returning bf16; other fp32 queries, other
+CPUs and UNSLOTH_CPU_SDPA_FP32=0 keep transformers' own function."""
 import os
 import platform
 
@@ -370,9 +371,7 @@ def _autocast_call(table, q, k, v, mask = None):
 
 @pytest.mark.parametrize("value_dtype", [torch.float32, torch.bfloat16])
 def test_float32_call_under_bf16_autocast_runs_in_fp32(mapping, monkeypatch, value_dtype):
-    """float32 master weights under bf16 autocast: RoPE's float32 cos / sin make the query and key float32 while the
-    value projection is bf16, so the call is float32 and autocast would run the bf16 kernel. It takes the fp32
-    kernel instead, returns bf16 as autocast does, and gradients reach the float32 inputs."""
+    """float32 masters under bf16 autocast: RoPE makes query / key float32, the value may be bf16."""
     from unsloth_zoo.cpu import ops
     table, original = mapping
     monkeypatch.setattr(ops, "SDPA_FP32_AUTOCAST_ENGAGED", [0])
