@@ -725,6 +725,23 @@ def _offload_store_dtype(tensor):
     return dtype
 
 
+def _offload_rounding(arg, call_index):
+    """(store dtype, problem) for `arg`, the positional input that needs gradients of the `call_index`-th (1-based)
+    UnslothCheckpointFunction call of a forward after the first pass: the dtype its forward offloads `arg` in when
+    that rounds it (the recompute then sees arg.to(store).to(arg.dtype)), else None (kept exactly). `problem` names
+    what makes the answer unknowable here (callers refuse instead of guessing)."""
+    store = _offload_store_dtype(arg)
+    if store == arg.dtype: return None, None
+    state = globals()
+    minimum, last = state.get("MINIMUM_SIZE"), state.get("LAST_GC_INDEX")
+    if minimum is None or last is None: return None, "Unsloth's checkpoint is not initialized"
+    if state.get("FIRST_PASS", True): return None, "Unsloth's checkpoint has not finished its first pass"
+    if state.get("CURRENT_GC_INDEX", 0) != 0: return None, "another Unsloth checkpoint call ran inside the micro-batch"
+    if _keep_on_device_indices(): return None, "Unsloth's checkpoint may keep layer inputs on the device"
+    if arg.numel() * store.itemsize <= minimum or call_index == last: return None, None
+    return store, None
+
+
 @contextmanager
 def _no_inference_mode():
     # Create GC buffers outside inference_mode, or a later offload copy_ fails (unsloth#3828).
