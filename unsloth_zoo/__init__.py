@@ -105,7 +105,9 @@ def has_429_exact_full_read(log_dir: str | Path) -> bool:
     marker = b"429 Too Many Requests"
     keep = len(marker) - 1
     manifest_path = log_dir / ".unsloth_429_scan.json"
-    import json, os, stat
+    import json
+    import os
+    import stat
     # Shared HF cache: another account can plant a FIFO or device link here, and open() / read() would hang every import.
     def open_regular(path):
         f = open(path, "rb", opener = lambda p, fl: os.open(p, fl | getattr(os, "O_NONBLOCK", 0)))

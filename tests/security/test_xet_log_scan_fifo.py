@@ -15,8 +15,6 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """The import-time 429 log scan must not hang on a FIFO or device another account names *.log in a shared cache."""
-import __future__
-import ast
 import os
 import pathlib
 import subprocess
