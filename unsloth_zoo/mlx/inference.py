@@ -5271,9 +5271,9 @@ METAL_FUNC uint plain_routes(const device T* logits, uint lane, int stop, bool w
 """
 
 _PLAIN_MOE_DOT = r"""
-template <typename T, int BITS, int GS, int K, int N, bool FAST, int ROWS>
-METAL_FUNC void plain_qmv(const device T* x, const device uint* w, const device T* scales,
-                         const device T* biases, int row, uint lane, thread float* result) {
+template <typename T, int BITS, int GS, int K, int N, bool FAST, int ROWS, typename Scales, typename Biases>
+METAL_FUNC void plain_qmv(const device T* x, const device uint* w, Scales scales,
+                         Biases biases, int row, uint lane, thread float* result) {
     constexpr int PF = get_pack_factor<BITS, 32>();
     constexpr int BP = get_bytes_per_pack<BITS, 32>();
     constexpr int VPT = PF * ((FAST && BITS != 2) ? 2 : 1);
@@ -5338,18 +5338,20 @@ def _plain_moe_kernels(rows = False):
             if (!common) {
                 expert = plain_routes<T, E, TOP>(logits, lane, slot, row == 0 && slot == 0, indices, scores);
             }
-            const device uint* gate_w = common ? cg : wg + expert * wg_strides[0];
-            const device T* gate_s = common ? csg : sg + expert * sg_strides[0];
-            const device T* gate_b = common ? cbg : bg + expert * bg_strides[0];
-            const device uint* up_w = common ? cu : wu + expert * wu_strides[0];
-            const device T* up_s = common ? csu : su + expert * su_strides[0];
-            const device T* up_b = common ? cbu : bu + expert * bu_strides[0];
-            typedef Dots<T, GS, BITS, 4, true> dots;
             thread float values[8] = {};
-            thread typename dots::Proj projections[2] = {
-                dots::proj((const device uint8_t*)gate_w, (const device uint8_t*)gate_s, (const device uint8_t*)gate_b, H, row, lane),
-                dots::proj((const device uint8_t*)up_w, (const device uint8_t*)up_s, (const device uint8_t*)up_b, H, row, lane)};
-            dots::template run<2>(projections, x, H, lane, values);
+            if (common) {
+                typedef Dots<T, CGS, CBITS, 4, CFAST> dots;
+                thread typename dots::Proj projections[2] = {
+                    dots::proj((const device uint8_t*)cg, (const device uint8_t*)csg, (const device uint8_t*)cbg, H, row, lane),
+                    dots::proj((const device uint8_t*)cu, (const device uint8_t*)csu, (const device uint8_t*)cbu, H, row, lane)};
+                dots::template run<2>(projections, x, H, lane, values);
+            } else {
+                typedef Dots<T, GS, BITS, 4, FAST> dots;
+                thread typename dots::Proj projections[2] = {
+                    dots::proj((const device uint8_t*)(wg + expert * wg_strides[0]), (const device uint8_t*)(sg + expert * sg_strides[0]), (const device uint8_t*)(bg + expert * bg_strides[0]), H, row, lane),
+                    dots::proj((const device uint8_t*)(wu + expert * wu_strides[0]), (const device uint8_t*)(su + expert * su_strides[0]), (const device uint8_t*)(bu + expert * bu_strides[0]), H, row, lane)};
+                dots::template run<2>(projections, x, H, lane, values);
+            }
             if (lane == 0) {
                 for (int r = 0; r < 4; ++r) {
                     T g = T(values[r]), u = T(values[4 + r]);
@@ -5359,7 +5361,7 @@ def _plain_moe_kernels(rows = False):
             }
             if (common && row == 0) {
                 thread float value[1] = {};
-                plain_qmv<T, GBITS, GGS, H, 1, true, 1>(x, gw, gs, gb, 0, lane, value);
+                plain_qmv<T, GBITS, GGS, H, 1, GFAST, 1>(x, gw, gs, gb, 0, lane, value);
                 if (lane == 0) shared_scale[0] = Sigmoid{}(T(value[0]));
             }
             """)
@@ -5372,18 +5374,25 @@ def _plain_moe_kernels(rows = False):
             uint row = threadgroup_position_in_grid.x * 4;
             threadgroup T products[(TOP + 1) * 4];
             uint slot = simd;
-                bool common = slot == TOP;
-                uint expert = common ? 0 : indices[slot];
-                thread float value[4] = {};
-                typedef Dots<T, GS, BITS, 4, DFAST> dots;
+            bool common = slot == TOP;
+            uint expert = common ? 0 : indices[slot];
+            thread float value[4] = {};
+            if (common) {
+                typedef Dots<T, CDGS, CDBITS, 4, CDFAST> dots;
                 thread typename dots::Proj projection = dots::proj(
-                    (const device uint8_t*)(common ? cw : w + expert * w_strides[0]),
-                    (const device uint8_t*)(common ? cs : s + expert * s_strides[0]),
-                    (const device uint8_t*)(common ? cb : b + expert * b_strides[0]), I, row, lane);
+                    (const device uint8_t*)cw, (const device uint8_t*)cs, (const device uint8_t*)cb, I, row, lane);
                 dots::template run<1>(&projection, h + slot * I, I, lane, value);
-                if (lane == 0) {
-                    for (int r = 0; r < 4; ++r) products[slot * 4 + r] = common ? T(value[r]) : T(value[r]) * scores[slot];
-                }
+            } else {
+                typedef Dots<T, DGS, DBITS, 4, DFAST> dots;
+                thread typename dots::Proj projection = dots::proj(
+                    (const device uint8_t*)(w + expert * w_strides[0]),
+                    (const device uint8_t*)(s + expert * s_strides[0]),
+                    (const device uint8_t*)(b + expert * b_strides[0]), I, row, lane);
+                dots::template run<1>(&projection, h + slot * I, I, lane, value);
+            }
+            if (lane == 0) {
+                for (int r = 0; r < 4; ++r) products[slot * 4 + r] = common ? T(value[r]) : T(value[r]) * scores[slot];
+            }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (simd == 0 && lane < 4) {
                 y[row + lane] = shared_add(slot_sum<T>(products + lane, 4, TOP), shared_scale[0], products[TOP * 4 + lane]);
@@ -5398,6 +5407,12 @@ _PLAIN_MOE_CONTRACT = {
     "mlx_vlm.models.qwen4_exp.language": {
         "Qwen4ExpSparseMoeBlock._shared_expert_scale": "ebaed577eec4a7ae",
         "_row_invariant_quantized_projection": "75dc4975ef847716",
+    },
+    "mlx.nn.layers.linear": {
+        "Linear.__call__": "370500b0748add3e",
+    },
+    "mlx_vlm.models.exact_speculative_verify": {
+        "exact_speculative_verify_weight": "2652d6d874255898",
     },
 }
 
@@ -5662,6 +5677,7 @@ class _PlainMoE:
         self.parents = tuple(parent for parent in self.parents if parent is not None)
         self.classes = tuple((type(p), type(p).__mro__) for p in (*self.projections, *self.parents))
         self.router = block.gate
+        self.router_quantized = isinstance(self.router, nn.QuantizedLinear)
         self.weights_router = _projection_tensors(self.router)
         self.router_class = (type(self.router), type(self.router).__mro__)
         self.objects = (*self.projections, *self.parents, self.router)
@@ -5676,9 +5692,18 @@ class _PlainMoE:
         self.bindings += ((self.mlp if "activation" in self.mlp else vars(self.mlp), "activation", self.mlp.activation),)
         self.bindings += tuple((vars(block), name, vars(block).get(name)) for name in ("top_k", "num_experts", "norm_topk_prob"))
         self.bindings += tuple((p, "bias", None) for p in (*self.projections, self.router))
-        for projection in (*self.projections, self.router):
+        quantized = (*self.projections, self.router) if self.router_quantized else self.projections
+        for projection in quantized:
             self.bindings += tuple((vars(projection), name, getattr(projection, name)) for name in ("bits", "group_size", "mode"))
-        self.bindings += tuple((self.router, name, tensor) for name, tensor in zip(("weight", "scales", "biases"), _projection_tensors(self.router)))
+        router_names = ("weight", "scales", "biases") if self.router_quantized else ("weight",)
+        self.bindings += tuple((self.router, name, tensor) for name, tensor in zip(router_names, self.weights_router))
+        self._router_verify = None
+        if not self.router_quantized:
+            self.bindings += ((vars(self.router), "_training", False),)
+            esv = sys.modules.get("mlx_vlm.models.exact_speculative_verify")
+            if esv is not None:
+                self._router_verify = getattr(esv, "exact_speculative_verify_weight", None)
+                self.bindings += ((vars(esv), "_EXACT_SPECULATIVE_VERIFY_GEMV", getattr(esv, "_EXACT_SPECULATIVE_VERIFY_GEMV", None)),)
         self.bindings += tuple((parent, name, projection) for parent, names in ((self.mlp, ("gate_proj", "up_proj", "down_proj")),
                                                                               (common, ("gate_proj", "up_proj", "down_proj")))
                                for name in names for projection in (parent[name],))
@@ -5706,16 +5731,19 @@ class _PlainMoE:
         self.hidden = self.mlp.down_proj.weight.shape[1]
         self.width = self.mlp.gate_proj.weight.shape[1]
         self.top_k = block.top_k
-        gate = self.projections[0]
-        shared_gate = self.projections[-1]
-        self.template = [("T", self.dtype), ("BITS", gate.bits), ("GS", gate.group_size),
-                         ("GBITS", shared_gate.bits), ("GGS", shared_gate.group_size), ("H", self.hidden),
-                         ("I", self.width), ("E", block.num_experts), ("TOP", self.top_k), ("DFAST", self.width % 512 == 0)]
         slots = self.top_k + 1   # the routed experts, then the shared one
-        self.first = dict(template = self.template, grid = (32 * (self.width // 16), 4 * slots, 1), threadgroup = (32, 4, 1),
+        r_gate, _, r_down, c_gate, _, c_down, shared_gate = self.projections
+        is_fast = lambda p, k: k % (_values_per_thread("affine", p.bits) * 32) == 0
+        common_template = [("T", self.dtype), ("H", self.hidden), ("I", self.width), ("E", block.num_experts), ("TOP", self.top_k)]
+        first_template = [*common_template, ("BITS", r_gate.bits), ("GS", r_gate.group_size), ("FAST", is_fast(r_gate, self.hidden)),
+                          ("CBITS", c_gate.bits), ("CGS", c_gate.group_size), ("CFAST", is_fast(c_gate, self.hidden)),
+                          ("GBITS", shared_gate.bits), ("GGS", shared_gate.group_size), ("GFAST", is_fast(shared_gate, self.hidden))]
+        last_template = [*common_template, ("DBITS", r_down.bits), ("DGS", r_down.group_size), ("DFAST", is_fast(r_down, self.width)),
+                         ("CDBITS", c_down.bits), ("CDGS", c_down.group_size), ("CDFAST", is_fast(c_down, self.width))]
+        self.first = dict(template = first_template, grid = (32 * (self.width // 16), 4 * slots, 1), threadgroup = (32, 4, 1),
                           output_shapes = [(slots, self.width), (1, 1, self.top_k), (1, 1, self.top_k), (1, 1, 1)],
                           output_dtypes = [self.dtype, mx.uint32, self.dtype, self.dtype])
-        self.last = dict(template = self.template, grid = (32 * (self.hidden // 4), slots, 1), threadgroup = (32, slots, 1),
+        self.last = dict(template = last_template, grid = (32 * (self.hidden // 4), slots, 1), threadgroup = (32, slots, 1),
                          output_shapes = [(1, 1, self.hidden)], output_dtypes = [self.dtype])
         routed = tuple(tuple(t[:self.top_k] for t in group) for group in self.weights[:3])
         mx.eval(routed)
@@ -5734,13 +5762,16 @@ class _PlainMoE:
     def configure_rows(self, rows):
         self.shape = (1, rows, self.hidden)
         self.gate_up, self.down = _plain_moe_kernels(rows > 1)
-        self.router_kernel = mx.quantized_matmul if rows > 1 else None
+        self.router_kernel = (mx.quantized_matmul if self.router_quantized else None) if rows > 1 else None
+        self.router_verify = (None if self.router_quantized else self._router_verify) if rows > 1 else None
         self.router_shape = (rows, 1, self.hidden)
         self.router_output_shape = (1, rows, self.block.num_experts)
-        self.router_args = dict(transpose = True, group_size = self.router.group_size,
-                                bits = self.router.bits, mode = self.router.mode)
+        self.router_args = (dict(transpose = True, group_size = self.router.group_size,
+                                 bits = self.router.bits, mode = self.router.mode)
+                            if self.router_quantized else None)
+        slots = self.top_k + 1
         self.first.update(grid = (*self.first["grid"][:2], rows),
-                          output_shapes = [(self.top_k + 1, self.width) if rows == 1 else (rows, self.top_k + 1, self.width),
+                          output_shapes = [(slots, self.width) if rows == 1 else (rows, slots, self.width),
                                            (1, rows, self.top_k), (1, rows, self.top_k), (1, rows, 1)])
         self.last.update(grid = (*self.last["grid"][:2], rows), output_shapes = [self.shape])
 
@@ -5750,10 +5781,15 @@ class _PlainMoE:
 
     def run(self, x):
         x = mx.contiguous(x)
-        # Fresh weight batches avoid qmv_wide and stale views after parameter writes.
-        logits = (self.router_kernel(x.reshape(self.router_shape), *(w[None] for w in self.weights_router), **self.router_args)
-                  .reshape(self.router_output_shape)
-                  if self.router_kernel is not None else self.router(x))
+        if self.router_kernel is not None:
+            # Fresh weight batches avoid qmv_wide and stale views after parameter writes.
+            logits = self.router_kernel(x.reshape(self.router_shape), *(w[None] for w in self.weights_router), **self.router_args).reshape(self.router_output_shape)
+        elif self.router_verify is not None:
+            logits = self.router_verify(self.weights_router[0], x)
+            if logits is None:
+                logits = mx.concatenate([self.router(x[:, i : i + 1]) for i in range(x.shape[1])], axis = 1)
+        else:
+            logits = self.router(x)
         h, inds, scores, scale = self.gate_up(inputs = [x, logits, *self.first_weights], **self.first)
         return self.down(inputs = [h, inds, scores, scale, *self.last_weights], **self.last)[0]
 
@@ -5786,7 +5822,9 @@ class _PlainMoE:
 def _plain_moe_routes(experts, top_k):
     """Whether the routing kernel covers these: a lane holds experts / 32 logits in runs of four under a 32-bit mask,
     and a threadgroup of 32 threads per slot holds the top_k routed slots and the shared one."""
-    return isinstance(experts, int) and isinstance(top_k, int) and experts % 128 == 0 and 0 < top_k < min(32, experts) and experts <= 1024
+    return (isinstance(experts, int) and isinstance(top_k, int)
+            and not isinstance(experts, bool) and not isinstance(top_k, bool)
+            and experts % 128 == 0 and 0 < top_k < min(32, experts) and experts <= 1024)
 
 
 def _plain_moe_plan(block, experts, rows = 1):
@@ -5798,12 +5836,12 @@ def _plain_moe_plan(block, experts, rows = 1):
     language = sys.modules["mlx_vlm.models.qwen4_exp.language"]
     native = getattr(type(block), "_unsloth_router_native", type(block))
     common = getattr(block, "shared_expert", None)
-    router = _moe_router_class(native)
-    if common is None or router is None:
+    router_cls = _moe_router_class(native)
+    if common is None or router_cls is None:
         return None
     contracts = [_resolved_bindings({**_PLAIN_MOE_CONTRACT, **_DENSE_QMM_CONTRACT}),
                  _shared_expert_bindings(type(common)), experts.bindings, _MOE_PACK_BINDINGS,
-                 _moe_generated_bindings(router[0])]
+                 _moe_generated_bindings(router_cls[0])]
     for obj, base in ((block, native), (experts.mlp, experts.base)):
         if type(obj) is not base:
             contracts.append(_moe_generated_bindings(type(obj)))
@@ -5822,44 +5860,67 @@ def _plain_moe_plan(block, experts, rows = 1):
         return None
     projections = (experts.mlp.gate_proj, experts.mlp.up_proj, experts.mlp.down_proj,
                    common.gate_proj, common.up_proj, common.down_proj)
-    dense = (*projections[3:], block.shared_expert_gate, block.gate)
+    dense_quant = (*projections[3:], block.shared_expert_gate)
+    router = block.gate
+    router_quant = isinstance(router, nn.QuantizedLinear)
+    router_linear = isinstance(router, nn.Linear) and not router_quant
     if (any(type(p) is not experts.projection_type for p in projections[:3])
             or any(not isinstance(p, nn.QuantizedLinear) or (_stock_call(p, rows) is not nn.QuantizedLinear.__call__
-                   and _stock_call(p, rows) not in _ONE_ROW_STOCK_CALLS) for p in dense)):
+                   and _stock_call(p, rows) not in _ONE_ROW_STOCK_CALLS) for p in dense_quant)
+            or not (router_quant or router_linear)
+            or (router_quant and _stock_call(router, rows) is not nn.QuantizedLinear.__call__
+                and _stock_call(router, rows) not in _ONE_ROW_STOCK_CALLS)
+            or (router_linear and _stock_call(router, rows) is not nn.Linear.__call__)):
         return None
-    if any(p.training or getattr(p, "bits", None) != 4 or p.group_size != 32 or p.mode != "affine" or "bias" in p
-           or len(_projection_tensors(p)) != 3 or p.scales.dtype != mx.bfloat16 or p.biases.dtype != mx.bfloat16 for p in projections):
-        return None
-    if (projections[0].scales.dtype != mx.bfloat16 or projections[0].weight.shape[1] % 16
-            or projections[2].weight.shape[1] % 512 or any(not _expert_rows_packed(t) for p in projections[:3] for t in _projection_tensors(p))
-            or any(not _rows_packed(t) for p in projections[3:] for t in _projection_tensors(p))):
+    affine_bits = (2, 3, 4, 5, 6, 8)
+    affine_groups = (32, 64, 128)
+    if (any(p.training or getattr(p, "bits", None) not in affine_bits or p.group_size not in affine_groups
+            or p.mode != "affine" or "bias" in p or len(_projection_tensors(p)) != 3
+            or p.scales.dtype != mx.bfloat16 or p.biases.dtype != mx.bfloat16 for p in projections)
+            or (projections[0].bits, projections[0].group_size) != (projections[1].bits, projections[1].group_size)
+            or (projections[3].bits, projections[3].group_size) != (projections[4].bits, projections[4].group_size)):
         return None
     hidden, width = projections[2].weight.shape[1], projections[0].weight.shape[1]
-    # The shared linear uses native qmv_quad at these widths; routed gathers use ordinary qmv.
-    if width in (64, 128):
+    # Refuse K in (64, 128) for every bit width (shared linears take native qmv_quad there for power-of-two bits).
+    if (width % 16 or hidden % 4 or hidden in (64, 128) or width in (64, 128)
+            or any(not _expert_rows_packed(t) for p in projections[:3] for t in _projection_tensors(p))
+            or any(not _rows_packed(t) for p in projections[3:] for t in _projection_tensors(p))):
         return None
     dimensions = ((hidden, width), (hidden, width), (width, hidden))
     for p, (k, n) in zip(projections[:3], dimensions):
-        if p.weight.shape[0] != block.num_experts or _projection(_projection_tensors(p), "affine", 32, 4, mx.bfloat16, k) != (n, int(k % 512 == 0)):
+        if (k % p.group_size or p.weight.shape[0] != block.num_experts
+                or _projection(_projection_tensors(p), "affine", p.group_size, p.bits, mx.bfloat16, k)[0] != n):
             return None
     for p, (k, n) in zip(projections[3:], dimensions):
-        if _one_row_kernel("affine", 32, 4, mx.bfloat16, k, n, *_projection_tensors(p)) != int(k % 512 == 0):
+        if k % p.group_size or _one_row_kernel("affine", p.group_size, p.bits, mx.bfloat16, k, n, *_projection_tensors(p)) < 0:
             return None
     gate = block.shared_expert_gate
-    if (gate.training or gate.bits != 8 or gate.group_size != 64 or gate.mode != "affine" or "bias" in gate
-            or len(_projection_tensors(gate)) != 3 or not all(_rows_packed(t) for t in _projection_tensors(gate))
-            or not _qwen4_inject_qmv(gate, 1, hidden, mx.bfloat16) or "_shared_expert_scale" in block.__dict__
-            or not isinstance(block.gate, nn.QuantizedLinear) or block.gate.weight.shape[0] != block.num_experts
-            or block.gate.training or "bias" in block.gate or len(_projection_tensors(block.gate)) != 3
-            or block.gate.scales.dtype != mx.bfloat16 or block.gate.biases.dtype != mx.bfloat16):
+    if (gate.training or gate.bits not in affine_bits or gate.group_size not in affine_groups
+            or gate.mode != "affine" or "bias" in gate or len(_projection_tensors(gate)) != 3
+            or not all(_rows_packed(t) for t in _projection_tensors(gate))
+            or hidden % gate.group_size or gate.weight.ndim != 2
+            or not _trailing(gate.weight, mx.uint32, 1, hidden * gate.bits // 32)
+            or not _trailing(gate.scales, mx.bfloat16, 1, hidden // gate.group_size)
+            or not _trailing(gate.biases, mx.bfloat16, 1, hidden // gate.group_size)
+            or "_shared_expert_scale" in block.__dict__
+            or router.training or "bias" in router):
         return None
-    router = block.gate
-    if rows > 1 and (router.bits != 8 or router.group_size != 64 or router.mode != "affine"
-                     or not all(_rows_packed(t) for t in _projection_tensors(router))
-                     or router.weight.dtype != mx.uint32 or router.weight.shape != (block.num_experts, hidden // 4)
-                     or router.scales.shape != (block.num_experts, hidden // 64)
-                     or router.biases.shape != router.scales.shape):
-        return None
+    if router_quant:
+        if (router.bits not in affine_bits or router.group_size not in affine_groups or router.mode != "affine"
+                or len(_projection_tensors(router)) != 3 or hidden % router.group_size
+                or router.weight.dtype != mx.uint32 or router.scales.dtype != mx.bfloat16 or router.biases.dtype != mx.bfloat16
+                or router.weight.shape != (block.num_experts, hidden * router.bits // 32)
+                or router.scales.shape != (block.num_experts, hidden // router.group_size)
+                or router.biases.shape != router.scales.shape
+                or (rows > 1 and not all(_rows_packed(t) for t in _projection_tensors(router)))):
+            return None
+    else:
+        esv = sys.modules.get("mlx_vlm.models.exact_speculative_verify")
+        if (len(_projection_tensors(router)) != 1 or router.weight.dtype != mx.bfloat16
+                or router.weight.shape != (block.num_experts, hidden)
+                or (rows > 1 and (not _rows_packed(router.weight)
+                                  or esv is None or getattr(esv, "exact_speculative_verify_weight", None) is None))):
+            return None
     return _PlainMoE(block, experts, bindings, rows)
 
 
@@ -5906,7 +5967,7 @@ class _RoutedExperts:
             try:
                 existing = next((plan for plan in self.verify_plans.values() if plan is not None), None)
                 if existing is not None and any(_stock_call(p, rows) is not _stock_call(p, existing.shape[1])
-                                                for p in existing.projections):
+                                                for p in (*existing.projections, existing.router)):
                     existing = None   # Fast Verify's lane kernel holds this width's projections
                 self.verify_plans[rows] = (existing.for_rows(rows) if existing is not None else
                                            _plain_moe_plan(block, self, rows))
