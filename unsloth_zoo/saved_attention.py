@@ -165,8 +165,6 @@ def save_attention_offload():
 # than the A/A noise (Qwen3-4B LoRA): T4, A100 and sm120 from 8K, L4 from 16K (noisy and +1.6% at 8K).
 _AUTO_MIN_SEQ = {(7, 5): 8192, (8, 0): 8192, (8, 9): 16384, (12, 0): 8192}
 # ROCm gcnArchName -> same; gfx1151 measured on AMD CI (-5.6% to -14.2%/step). Others off until measured.
-# Unmeasured GPUs (H100, B200, ...) opt in by setting UNSLOTH_GC_SAVE_ATTENTION_MIN_SEQ: the same
-# budgeted mode from that length (=1 keeps every output with no budget).
 _AUTO_MIN_SEQ_ROCM = {"gfx1151": 8192}
 _AUTO_ACTIVE = [False]
 
@@ -181,8 +179,7 @@ def _explicit_min_seq():
 
 
 def _auto_device_min_seq(index):
-    """The measured automatic-mode query length for one GPU, else the explicit
-    UNSLOTH_GC_SAVE_ATTENTION_MIN_SEQ, else None (unmeasured, unreadable)."""
+    """Measured auto-mode query length for one GPU, else UNSLOTH_GC_SAVE_ATTENTION_MIN_SEQ, else None."""
     try:
         if is_rocm_torch(torch):
             arch = str(getattr(torch.cuda.get_device_properties(index), "gcnArchName", "") or "")
