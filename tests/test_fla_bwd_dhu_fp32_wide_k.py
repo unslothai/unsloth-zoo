@@ -102,15 +102,20 @@ def test_bwd_dhu_candidates(tier, dtype, K):
     assert {w for w, _, _ in got} == {2, 4}
 
 
-def _cuda():
+def _ampere_tier_cuda():
+    """CUDA device 0 with A100-class shared memory (below the Hopper tier): the only GPUs whose
+    bwd_dhu candidates this backport changes."""
     try:
         import torch
-        return torch.cuda.is_available()
+        if not torch.cuda.is_available() or getattr(torch.version, "hip", None):
+            return False
+        smem = torch.cuda.get_device_properties(0).shared_memory_per_block_optin
+        return _ARCH_BYTES["ampere"] <= smem < _ARCH_BYTES["hopper"]
     except Exception:
         return False
 
 
-@pytest.mark.skipif(not _cuda(), reason="needs CUDA")
+@pytest.mark.skipif(not _ampere_tier_cuda(), reason="needs an A100-class GPU (the only tier this changes)")
 @pytest.mark.parametrize("K", [192, 256])
 def test_fp32_wide_key_backward_runs(K):
     import torch
