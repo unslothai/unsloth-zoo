@@ -465,11 +465,12 @@ if not _SKIP_GPU_INIT:
             promoted = _ORIGINAL_PYTORCH_CUDA_ALLOC_CONF
             if promoted is None:
                 promoted = _ORIGINAL_PYTORCH_HIP_ALLOC_CONF
-            # Keep standby + ROCm + Tegra protections when promoting legacy values.
+            # WSL/Windows included: UNSLOTH_DISABLE_ALLOC_FALLBACK=1 skips the strip below.
             if (
                 os.environ.get("UNSLOTH_VLLM_STANDBY", "0") == "1"
                 or IS_TORCH_ROCM_BUILD
                 or EXPANDABLE_SEGMENTS_UNSUPPORTED
+                or IS_WSL_OR_WINDOWS
             ):
                 promoted = clean_expandable_segments_value(promoted)
             if promoted is not None:
@@ -510,7 +511,6 @@ if not _SKIP_GPU_INIT:
     ):
         # torch <= 2.9.x reads the legacy var; >= 2.10 reads the unified one.
         _alloc_key = "PYTORCH_ALLOC_CONF" if IS_TORCH_2_10_OR_NEWER else "PYTORCH_CUDA_ALLOC_CONF"
-        # Promotion above can re-add expandable_segments (only cleaned for standby/ROCm); strip it.
         remove_expandable_segments(_alloc_key)
         # Only set when absent; an explicit empty value opts out, as gradient_checkpointing.py advises with PYTORCH_CUDA_ALLOC_CONF set to empty.
         if _alloc_key not in os.environ:

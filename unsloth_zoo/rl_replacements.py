@@ -3958,6 +3958,42 @@ pass
 RL_REPLACEMENTS["grpo_policy_has_experts"] = grpo_policy_has_experts
 
 
+def grpo_policy_rows_change_experts(model, trainer = None):
+    """True when dropping zero-advantage rows could change an MoE update.
+
+    Per-expert containers (frozen too) refuse: an expert only dropped rows reach gets None grads, which AdamW skips
+    where zero grads still decay. Stacked experts pass; unknown layouts, aux loss and expert capacity refuse too."""
+    if not grpo_policy_has_experts(model):
+        return False
+    if getattr(trainer, "aux_loss_enabled", False):
+        return True
+    config = getattr(model, "config", None)
+    for cfg in (config, getattr(config, "text_config", None)):
+        if cfg is None:
+            continue
+        if getattr(cfg, "output_router_logits", False):
+            return True
+        values = cfg.to_dict() if hasattr(cfg, "to_dict") else dict(vars(cfg))
+        for key, value in values.items():
+            if "capacity" in key and _grpo_positive_rate(value):
+                return True
+    stacked = False
+    for name, module in model.named_modules():
+        parts = name.lower().split(".")
+        leaf = parts[-1]
+        parent = parts[-2] if len(parts) >= 2 else ""
+        if not isinstance(module, (torch.nn.ModuleList, torch.nn.ModuleDict)):
+            # Shared experts run on every token; only routed experts vouch for the layout.
+            stacked = stacked or ("expert" in leaf and "shared" not in leaf)
+            continue
+        # PEFT lora_A / lora_B dicts under a stacked experts module are not per-expert.
+        if "expert" in leaf or (isinstance(module, torch.nn.ModuleList) and "expert" in parent):
+            return True
+    return not stacked
+pass
+RL_REPLACEMENTS["grpo_policy_rows_change_experts"] = grpo_policy_rows_change_experts
+
+
 def grpo_zero_advantage_keep(advantages, total_rows, group_size = None):
     """Rows with a nonzero advantage (exact zeros only), or None to score all. group_size drops whole
     groups (PrefixGrouper). Two rows are kept where possible: every rank still joins DDP's reduction, and a lone row
@@ -4861,7 +4897,8 @@ def grpo_accumulated_loss(
         if pixel_values is None:   # text only: vision paths have no left-pad counts here
             _pg_warm_src = (input_ids, left_pad_tokens_per_prompt, -(-total_rows // max(B, 1)) * input_ids.shape[1])
         # Skip zero-advantage rows (beta = 0, no entropy). Off for vision, rollout-logps pi_old, DeepSpeed /
-        # FSDP (collective forwards), random forwards (masks shift) and MoE (None grads change AdamW).
+        # FSDP (collective forwards), random forwards (masks shift), per-expert MoE layouts (None grads change AdamW).
+        # cispo / sapo / vespo: per-token loss is A times a finite weight, so loss and grad are 0 at A = 0.
         _row_keep = None
         _full_rows = total_rows
         if (
@@ -4872,7 +4909,7 @@ def grpo_accumulated_loss(
             and float(getattr(trainer, "beta", 0.0) or 0.0) == 0.0
             # The sampler KL, like the reference KL, gives zero-advantage rows a gradient.
             and _sampler_kl_coef == 0.0
-            and kwargs.get("loss_type", "grpo") in ("grpo", "bnpo", "dr_grpo", "dapo")
+            and kwargs.get("loss_type", "grpo") in ("grpo", "bnpo", "dr_grpo", "dapo", "cispo", "sapo", "vespo")
             and not _need_entropy
             and not _rollout_logps_as_old
             and not _rollout_metrics_on
@@ -4882,8 +4919,10 @@ def grpo_accumulated_loss(
         ):
             _row_policy_ok = getattr(trainer, "_unsloth_zero_advantage_policy_ok", None)
             if _row_policy_ok is None:
-                from unsloth_zoo.rl_replacements import grpo_policy_is_stochastic, grpo_policy_has_experts
-                _row_policy_ok = not (grpo_policy_is_stochastic(trainer.model) or grpo_policy_has_experts(trainer.model))
+                from unsloth_zoo.rl_replacements import grpo_policy_is_stochastic, grpo_policy_rows_change_experts
+                _row_policy_ok = not (
+                    grpo_policy_is_stochastic(trainer.model) or grpo_policy_rows_change_experts(trainer.model, trainer)
+                )
                 trainer._unsloth_zero_advantage_policy_ok = _row_policy_ok
         else:
             _row_policy_ok = False
@@ -5197,6 +5236,7 @@ def grpo_accumulated_loss(
                 if UNSLOTH_ENABLE_LOGGING:
                     print(f"[Unsloth] GRPO PrefixGrouper (grad) disabled (fell back to packed): {_pg_err!r}", flush = True)
         # Early compile of PG's flex kernels (no-grad forward, RNG kept) to avoid a 10-30 s mid-run stall.
+        # Not gated on min_saved: a later batch with longer prompts can engage PG after every early one fell short.
         if (
             _pg_engage
             and _pg_layout is None
@@ -5207,18 +5247,13 @@ def grpo_accumulated_loss(
         ):
             _pg_warm = None
             try:
-                from unsloth.utils.prefix_grouper import min_saved as _pg_min_saved
                 _pg_warm_ids, _pg_warm_lp, _pg_warm_cap = _pg_warm_src
                 _pg_warm = _pg_build_layout(
                     _pg_warm_ids, logits_to_keep, _pg_pad_id, _pg_num_gen, _pg_warm_lp,
                     apply_tokr_gate = False, max_segment_cap = _pg_sw,
                 )
                 _pg_warm_T = None if _pg_warm is None else int(_pg_warm.flat_ids.shape[1])
-                if (
-                    _pg_warm_T is not None
-                    and _pg_warm_T <= _pg_warm_cap
-                    and int((_pg_warm_ids != _pg_pad_id).sum()) - _pg_warm_T >= _pg_min_saved()
-                ):
+                if _pg_warm_T is not None and _pg_warm_T <= _pg_warm_cap:
                     _pg_warm_dev = [_pg_warm_ids.device] if _pg_warm_ids.device.type == "cuda" else []
                     with torch.no_grad(), torch.random.fork_rng(devices = _pg_warm_dev), autocaster:
                         unwrapped_model(
@@ -5570,6 +5605,8 @@ def grpo_accumulated_loss(
                     prefix_seg_info = _pg_layout.prefix_seg_info,
                     use_cache = False,
                 ).logits
+                # PG's kernels are compiled now, so no early warm-up forward later.
+                unwrapped_model._unsloth_prefix_grouper_warmed = True
                 _refresh_lm_head()
                 # Same width dispatch as the packed path and compute_logprobs_chunk.
                 # `.logits` carries hidden states only when the forward is the Unsloth

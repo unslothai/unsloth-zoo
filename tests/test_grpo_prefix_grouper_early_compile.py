@@ -128,17 +128,57 @@ def test_first_not_worth_it_batch_runs_one_no_grad_prefix_grouper_forward():
     assert calls == [True, False, True]
 
 
-def test_no_early_forward_when_prefixes_save_too_little_or_it_is_off(monkeypatch):
+def test_early_forward_runs_even_when_this_batch_saves_too_little(monkeypatch):
+    # Short early prompts never meet min_saved; a later long-prompt batch would then compile PG mid-run.
     model, calls = _Model(), []
     _run(model, calls, min_saved = 10 ** 9)
-    assert model.pg_calls == []
-    # Not marked done when skipped, so a later batch still compiles early.
+    assert model.pg_calls == [("SEG", False, (1, P + G * R))]
     _run(model, calls)
     assert len(model.pg_calls) == 1
     model, calls = _Model(), []
     monkeypatch.setenv("UNSLOTH_GRPO_PREFIX_GROUPER_WARMUP", "0")
     _run(model, calls)
     assert model.pg_calls == [] and calls == [True]
+
+
+def _grad_forward_source():
+    src = inspect.getsource(rr.grpo_accumulated_loss)
+    start = src.rindex("\n", 0, src.index("        def _pg_grad_forward(")) + 1
+    end = src.rindex("\n", 0, src.index("        if _pg_layout is not None:\n            # A verify-phase")) + 1
+    return textwrap.dedent(src[start:end])
+
+
+def _engaged_builder(calls):
+    def build(input_ids, logits_to_keep, pad_id, num_generations, left_pad, *, apply_tokr_gate = True,
+              max_segment_cap = None):
+        calls.append(apply_tokr_gate)
+        T = P + int((input_ids[:, -logits_to_keep:] != pad_id).sum())
+        return SimpleNamespace(
+            flat_ids = torch.ones(1, T, dtype = torch.long), position_ids = torch.arange(T)[None],
+            prefix_seg_info = "SEG", signature = ("pg", False, False),
+            extract_logps = lambda *a: torch.zeros(G, KEEP),
+        )
+    return build
+
+
+def test_warmed_only_once_a_prefix_grouper_forward_ran():
+    model, calls = _Model(), []
+    funcs = (_engaged_builder(calls), lambda model = None: True, lambda: True, lambda: 0.7, 5.0)
+    ns = _run(model, calls, _pg_funcs = funcs)
+    # An engaged layout alone may never run (no packed reference to verify against): not warmed yet.
+    assert ns["_pg_layout"] is not None and model.pg_calls == []
+    assert not getattr(model, "_unsloth_prefix_grouper_warmed", False)
+    ns.update(
+        total_rows = G, multiplier = 1, lm_head = torch.zeros(5, 3), _refresh_lm_head = lambda: None,
+        device_synchronize = lambda: None, chunked_selective_log_softmax = None,
+        logit_scale_multiply = None, logit_scale_divide = None, logit_softcapping = None, temperature = 1.0,
+    )
+    exec(_grad_forward_source(), ns)
+    ns["_pg_grad_forward"]()
+    assert model._unsloth_prefix_grouper_warmed is True
+    # A later batch that does not engage PG must not pay a redundant early forward.
+    _run(model, calls)
+    assert len(model.pg_calls) == 1 and model.pg_calls[0][1] is True
 
 
 def test_early_forward_keeps_the_rng_stream():

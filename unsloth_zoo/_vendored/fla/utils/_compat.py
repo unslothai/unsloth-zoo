@@ -28,6 +28,17 @@ SUPPORTS_AUTOTUNE_CACHE = "cache_results" in inspect.signature(triton.autotune).
 autotune_cache_kwargs = {"cache_results": FLA_CACHE_RESULTS} if SUPPORTS_AUTOTUNE_CACHE else {}
 
 
+# Unsloth: fla PR #1868. Imported lazily to avoid an import cycle.
+def _restore_cuda_stack_bench(kernel_call, quantiles):
+    from fla.ops.utils.cache import restore_cuda_stack_bench
+    return restore_cuda_stack_bench(kernel_call, quantiles)
+
+
+_restore_cuda_stack_bench._unsloth_restores_cuda_stack = True
+if "do_bench" in inspect.signature(triton.autotune).parameters:
+    autotune_cache_kwargs["do_bench"] = _restore_cuda_stack_bench
+
+
 # Unsloth: backported from fla PR #996. BaseBackend.is_available() runs on every dispatched
 # call (the dispatch loop bypasses the cached can_use() to stay traceable), and an uncached
 # find_spec of a missing package (flash_kda for every chunk_kda forward and backward) costs

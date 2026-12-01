@@ -18,17 +18,20 @@
 multi-row qmv whose rows match one-row stock calls bit for bit, row-invariant lane qmm, and the dense training route
 for frozen projections."""
 
+from contextvars import ContextVar
 import functools
 import hashlib
+import inspect
 import itertools
 import os
 import struct
-import time
 from typing import NamedTuple
 
 import mlx.core as mx
 
 from . import nax
+
+fast_lane_verify = ContextVar("fast_lane_verify", default = False)
 
 
 # From 6 rows, simdgroup matrices run on exact `offset + q` operands; each group folds `s * (P - offset * sum(x)) + b * sum(x)` in fp32, as stock qmv does.
@@ -664,13 +667,13 @@ def compile_qmv_rows(dtype, group_size, bits):
              for kind in QMV_ROWS_KINDS for M in range(1, qmv_rows_most(kind) + 1)])
 
 
-def qmv_rows_matches(x, w, scales, biases, group_size, bits):
-    """Whether every kind of `qmv_rows` that takes x's rows gives each row bit for bit its one-row stock call."""
+def qmv_rows_matches(x, w, scales, biases, group_size, bits, *, kinds = QMV_ROWS_KINDS):
+    """Check eligible readers in `kinds` bitwise against stock one-row calls."""
     native = mx.concatenate([mx.quantized_matmul(x[i:i + 1], w, scales, biases, transpose = True,
                                                  group_size = group_size, bits = bits) for i in range(x.shape[0])])
     return all(mx.array_equal(qmv_rows(x, w, scales, biases, group_size, bits, *qmv_rows_args(x, bits, kind))
                               .view(mx.uint16), native.view(mx.uint16)).item()
-               for kind in QMV_ROWS_KINDS if x.shape[0] <= qmv_rows_most(kind))
+               for kind in kinds if x.shape[0] <= qmv_rows_most(kind))
 
 
 _QMV_ROWS_DTYPES = {"bfloat16": mx.bfloat16, "float16": mx.float16}
@@ -712,24 +715,6 @@ def __getattr__(name):  # `probe_qmv_rows_<dtype>_<group size>_<bits>`, the name
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-def qmv_rows_launch_costs(dtype, group_size, bits, clock = time.perf_counter):
-    # A weight of 64-128 MB and four launches per timed run, so each run is well above timer and launch noise.
-    w = mx.quantize(mx.zeros((16384, 8192), dtype = dtype), group_size = group_size, bits = bits)
-    x = mx.zeros((QMV_ROWS_STAGED_MAX, 8192), dtype = dtype)
-    launch = lambda m, kind: [qmv_rows(x[:m], *w, group_size, bits, *qmv_rows_args(x[:m], bits, kind))
-                              for _ in range(4)]
-    launches = [(m, kind) for kind in QMV_ROWS_KINDS for m in range(1, qmv_rows_most(kind) + 1)]
-    mx.eval(w, [launch(*plan) for plan in launches])
-    seconds = {plan: [] for plan in launches}
-    for _ in range(3):
-        for plan in launches:
-            mx.synchronize()
-            start = clock()
-            mx.eval(launch(*plan))
-            seconds[plan].append((clock() - start) / 4)
-    return {plan: sorted(spent)[1] for plan, spent in seconds.items()}
-
-
 def qmv_rows_sizes(rows, most):
     count = -(-rows // most)
     size, extra = divmod(rows, count)
@@ -737,10 +722,16 @@ def qmv_rows_sizes(rows, most):
 
 
 @functools.cache
-def qmv_rows_plan(costs, rows):
-    """The (rows per launch at most, launch kind) whose balanced launches of `rows` rows cost least by `costs`."""
-    costs = dict(costs)
-    return min(sorted(costs), key = lambda plan: sum(costs[(m, plan[1])] for m in qmv_rows_sizes(rows, plan[0])))
+def qmv_rows_plan(rows, bits, tensor_units):
+    _, products = _qmv_rows_values(bits)
+    if tensor_units:
+        # Staging amortizes its setup on a split of at least twelve low-bit rows.
+        staged = bits <= 3 and min(qmv_rows_sizes(rows, QMV_ROWS_STAGED_MAX)) >= 12
+    else:
+        # Inline prescaling spills beyond 96 products per lane. Four-bit inputs need no prescaling.
+        staged = bits != 4 and min(qmv_rows_sizes(rows, QMV_ROWS_MAX)) * products > 96
+    kind = "staged" if staged else "inline"
+    return qmv_rows_most(kind), kind
 
 
 # Row-invariant small-row x @ W^T for 2- to 8-bit codes, on simdgroup matrices or on M5 tensor units
@@ -1343,8 +1334,200 @@ _LANE_SCALES_LOOP = """
         if (simd != 0) return;
     }
 """
+_LANE_CODE_TILE = """
+    const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+    const uint m0 = threadgroup_position_in_grid.z * MR;
+    const uint rows = min(uint(MR), uint(x_shape[0]) - m0);
+    const uint r0 = ((lane >> 1) & 3) + 4 * ((lane >> 4) & 1);
+    const uint c0 = 4 * (lane & 1) + 8 * ((lane >> 3) & 1);
+    constexpr int G = K / GS, ST = BITS <= 3 ? 4 : 8;
+    constexpr int COLUMNS_PER_LANE = NC / 4, EL = MR * NC / 32, RH = MR / 8;
+    constexpr int TG_WORDS = NC * GS * ST / 32, PART_WORDS = (NSG - 1) * NC * MR;
+    threadgroup uint storage[TG_WORDS * NSG > PART_WORDS ? TG_WORDS * NSG : PART_WORDS];
+    auto staged = storage + sg * TG_WORDS;
+    using SW = metal::conditional_t<ST == 4, uint4b_format, uchar>;
+    tensor<threadgroup SW, dextents<int, 2>, tensor_inline> b(
+        (threadgroup uchar*)staged, dextents<int, 2>{GS, NC}, array<int, 2>{1, GS});
+    auto a = tensor((device T*)x + ulong(m0) * K, dextents<int, 2>{K, int(rows)}, array<int, 2>{1, K});
+    constexpr auto desc = matmul2d_descriptor(MR, NC, GS, false, true, false);
+    matmul2d<desc, execution_simdgroup> op;
+    auto bs = b.template slice<GS, NC>(0, 0);
+    auto as = a.slice(0, 0);
+    auto p = op.template get_destination_cooperative_tensor<decltype(as), decltype(bs), float>();
+    float accum[EL] = {};
+    constexpr uint LANES_PER_COL = 32 / NC, PER_LANE = GS / LANES_PER_COL;
+    constexpr uint WORDS = PER_LANE * BITS / 32;
+    const uint col = lane / LANES_PER_COL, offset = lane % LANES_PER_COL;
+    for (uint g = sg; g < RG; g += NSG) {
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        const device uint* src = w + (ulong(n0 + col) * G + g) * (GS * BITS / 32) + offset * WORDS;
+        uint pack[WORDS];
+        _Pragma("unroll") for (uint j = 0; j < WORDS; ++j) pack[j] = src[j];
+        _Pragma("unroll") for (uint j = 0; j < PER_LANE; j += 8) {
+            const uint word = j * BITS / 32, shift = j * BITS % 32, index = col * GS + offset * PER_LANE + j;
+            ulong code = pack[word];
+            if (shift + 8 * BITS > 32) code |= ulong(pack[word + 1]) << 32;
+            code >>= shift;
+            if constexpr (BITS == 2) {
+                uint v = uint(code) & 0xffffu;
+                v = (v | (v << 8)) & 0x00ff00ffu;
+                v = (v | (v << 4)) & 0x0f0f0f0fu;
+                staged[index / 8] = (v | (v << 2)) & 0x33333333u;
+            } else {
+                uint lo = 0, hi = 0;
+                _Pragma("unroll") for (uint t = 0; t < 4; ++t) {
+                    lo |= uint((code >> (t * BITS)) & ((1 << BITS) - 1)) << (t * ST);
+                    hi |= uint((code >> ((t + 4) * BITS)) & ((1 << BITS) - 1)) << (t * ST);
+                }
+                if constexpr (ST == 4) staged[index / 8] = lo | (hi << 16);
+                else ((threadgroup uint2*)staged)[index / 8] = uint2(lo, hi);
+            }
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        auto aa = a.slice(int(g * GS), 0);
+        op.run(aa, bs, p);
+        // Fold in FP32 to avoid rounding the expanded weights to the fragment type.
+        float sc[COLUMNS_PER_LANE], bi[COLUMNS_PER_LANE], sum[RH];
+        _Pragma("unroll") for (int j = 0; j < COLUMNS_PER_LANE; ++j) {
+            const ulong md = ulong(n0 + c0 + (j & 3) + 16 * (j >> 2)) * G + g;
+            sc[j] = float(scales[md]);
+            bi[j] = float(biases[md]);
+        }
+        _Pragma("unroll") for (int h = 0; h < RH; ++h)
+            sum[h] = sums[ulong(m0 + min(r0 + 8 * h, rows - 1)) * G + g];
+        _Pragma("unroll") for (int j = 0; j < EL; ++j) {
+            const int c = (j & 3) + 4 * (j / (4 * RH)), h = j / 4 % RH;
+            // The cooperative tensor pads the first column block to 16 rows even for MR = 8.
+            const int e = (j & 3) + 4 * h + 8 * (j / (4 * RH));
+            accum[j] = fma(sc[c], p[e], fma(bi[c], sum[h], accum[j]));
+        }
+    }
+    if constexpr (NSG > 1) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto partial = (threadgroup float*)storage;
+        if (sg) for (int j = 0; j < EL; ++j) partial[((sg - 1) * EL + j) * 32 + lane] = accum[j];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg) return;
+        _Pragma("unroll") for (int q = 0; q < NSG - 1; ++q)
+            for (int j = 0; j < EL; ++j) accum[j] += partial[(q * EL + j) * 32 + lane];
+    }
+    _Pragma("unroll") for (int j = 0; j < EL; ++j) {
+        const uint row = r0 + 8 * (j / 4 % RH);
+        const uint col = c0 + (j & 3) + 16 * (j / (4 * RH));
+        if (row < rows) y[ulong(m0 + row) * N + n0 + col] = Y(accum[j]);
+    }
+"""
+
 _LANE_TENSOR_LOOPS = {"slices": _LANE_SLICES_LOOP, "interleaved": _LANE_SLICES_LOOP, "staged": _LANE_STAGED_LOOP,
                       "bias": _LANE_BIAS_LOOP, "scales": _LANE_SCALES_LOOP}
+def _lane_guarded_code_source():
+    source = _LANE_CODE_TILE.replace("    if constexpr (NSG > 1) {", """
+    float magnitudes[EL];
+    for (int j = 0; j < EL; ++j) magnitudes[j] = abs(accum[j]);
+    if constexpr (NSG > 1) {""")
+    source = source.replace("for (int j = 0; j < EL; ++j) accum[j] += partial[(q * EL + j) * 32 + lane];", """
+            for (int j = 0; j < EL; ++j) {
+                const float part = partial[(q * EL + j) * 32 + lane];
+                accum[j] += part;
+                magnitudes[j] += abs(part);
+            }""")
+    return source.replace("if (row < rows) y[ulong(m0 + row) * N + n0 + col] = Y(accum[j]);", """
+        if (row < rows)
+            y[ulong(m0 + row) * N + n0 + col] = Y(abs(accum[j]) <= 0x1p-14f * magnitudes[j] ? NAN : accum[j]);""")
+
+
+_LANE_GUARDED_CODE_TILE = _lane_guarded_code_source()
+
+_LANE_ADJACENT_GROUPS = 4
+
+
+def _lane_adjacent_code_source(n = _LANE_ADJACENT_GROUPS):
+    def sub(text, *pairs):
+        for old, new in pairs:
+            assert old in text, old
+            text = text.replace(old, new)
+        return text
+
+    source = _LANE_CODE_TILE
+    start = source.index("        // Fold in FP32")
+    end = source.index("    }\n    if constexpr (NSG > 1) {")
+    fold = source[start:end]
+    folds = "".join("        {\n" + sub(fold, ("* G + g;", f"* G + g + {t};"), ("* G + g];", f"* G + g + {t}];"),
+                                           ("p[e]", f"p{t}[e]")) + "        }\n" for t in range(n))
+    runs = "".join(f"        auto a{t} = a.slice(int((g + {t}) * GS), 0);\n        op.run(a{t}, b{t}, p{t});\n"
+                   for t in range(n))
+    return sub(source[:start] + folds + source[end:],
+               ("ST = BITS <= 3 ? 4 : 8;", f"ST = BITS <= 3 ? 4 : 8, SPAN = {n} * GS;"),
+               ("TG_WORDS = NC * GS * ST / 32", "TG_WORDS = NC * SPAN * ST / 32"),
+               ("dextents<int, 2>{GS, NC}, array<int, 2>{1, GS});", "dextents<int, 2>{SPAN, NC}, array<int, 2>{1, SPAN});"),
+               ("    auto bs = b.template slice<GS, NC>(0, 0);\n", "    auto bs = b.template slice<GS, NC>(0, 0);\n"
+                + "".join(f"    auto b{t} = b.template slice<GS, NC>({t} * GS, 0);\n" for t in range(n))),
+               ("    float accum[EL] = {};", "".join(
+                   f"    auto p{t} = op.template get_destination_cooperative_tensor<decltype(as), decltype(bs), float>();\n"
+                   for t in range(n)) + "    float accum[EL] = {};"),
+               ("PER_LANE = GS / LANES_PER_COL", "PER_LANE = SPAN / LANES_PER_COL"),
+               ("index = col * GS + offset * PER_LANE + j", "index = col * SPAN + offset * PER_LANE + j"),
+               ("for (uint g = sg; g < RG; g += NSG) {", f"for (uint g = {n} * sg; g < RG; g += {n} * NSG) {{"),
+               ("        auto aa = a.slice(int(g * GS), 0);\n        op.run(aa, bs, p);\n", runs))
+
+
+_LANE_ADJACENT_CODE_TILE = _lane_adjacent_code_source()
+
+_LANE_CODE_RECHECK = """
+    const uint tid = thread_index_in_threadgroup, lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup, first = threadgroup_position_in_grid.x * 512;
+    const uint N = estimate_shape[1], M = estimate_shape[0];
+    threadgroup atomic_uint size;
+    threadgroup uint flagged[512];
+    if (tid == 0) atomic_store_explicit(&size, 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint j = tid; j < 512 && first + j < M * N; j += 128) {
+        const uint index = first + j;
+        const float value = float(estimate[index]);
+        if (isnan(value)) {
+            const uint slot = atomic_fetch_add_explicit(&size, 1u, memory_order_relaxed);
+            flagged[slot] = index;
+        } else {
+            y[index] = T(value);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint count = atomic_load_explicit(&size, memory_order_relaxed);
+    constexpr int G = K / 64;
+    for (uint slot = sg; slot < count; slot += 4) {
+        const uint index = flagged[slot];
+        const device T* input = x + ulong(index / N) * K;
+        const ulong n = ulong(index % N) * G;
+        float high = 0.0f, low = 0.0f;
+        for (uint g = lane; g < G; g += 32) {
+            const device uint* codes = w + (n + g) * (2 * BITS);
+            const float sc = float(scales[n + g]), bi = float(biases[n + g]);
+            _Pragma("unroll 4") for (uint i = 0; i < 64; ++i) {
+                const uint bit = i * BITS, shift = bit & 31u;
+                uint code = codes[bit >> 5] >> shift;
+                if (shift + BITS > 32) code |= codes[(bit >> 5) + 1] << (32 - shift);
+                const float a = float(input[g * 64 + i]);
+                const float q = sc * float(code & ((1u << BITS) - 1));
+                const float weight = q + bi, weight_change = weight - q;
+                const float weight_low = (q - (weight - weight_change)) + (bi - weight_change);
+                const float p = a * weight, next = high + p, change = next - high;
+                low += ((high - (next - change)) + (p - change)) + fma(a, weight, -p) + a * weight_low;
+                high = next;
+            }
+        }
+        for (ushort delta = 16; delta > 0; delta /= 2) {
+            const float a = simd_shuffle_down(high, delta), b = simd_shuffle_down(low, delta);
+            if (lane + delta < 32) {
+                const float next = high + a, change = next - high;
+                low += ((high - (next - change)) + (a - change)) + b;
+                high = next;
+            }
+        }
+        if (lane == 0) y[index] = T(high + low);
+    }
+"""
+
+
 # Each row's sum over each group, which every tensor-unit threadgroup would otherwise read again: two halves, each in
 # order, then added.
 _LANE_SUMS_SOURCE = """
@@ -1376,11 +1559,13 @@ _LANE_PARTS = """
     const uint n0 = (tile - TILES[part]) * COLUMNS;
 """
 _LANE_TENSOR_BITS = (4, 8)
-_LANE_SIMD_ROWS, _LANE_TENSOR_COLUMNS = 8, 32
+_LANE_SIMD_ROWS, _LANE_TENSOR_ROWS, _LANE_TENSOR_COLUMNS = 8, 16, 32
+_LANE_TENSOR_SHORT_ROWS = range(5, _LANE_TENSOR_ROWS // 2 + 1)
 _LANE_TENSOR_WIDE = 16384   # outputs from which 8-bit fp16 weights read K slices, and 4-bit bf16 ones outside `scales` fold the bias term
 _LANE_STAGED_GROUPS = 16
 _LANE_DEEP_GROUPS = 256
 _LANE_WIDE_COLUMNS = 8192   # from here four column tiles per threadgroup read paired codes faster than two
+_LANE_STAGED_COLUMNS = 8192
 _LANE_TILED_DEPTH = 640   # columns per simdgroup, whatever the group size
 
 # Contraction off, so every variant rounds a row the same way; MLX inlines the source, so the pragma opens the body.
@@ -1392,12 +1577,6 @@ _LANE_GROUP_HEADER = "    for (uint g = g0; g < g1; ++g) {"
 _LANE_TWO_GROUP_HEADER = '    _Pragma("clang loop unroll_count(2)")\n' + _LANE_GROUP_HEADER
 assert (_LANE_GENERIC_LOOP.count(_LANE_GROUP_HEADER) == _LANE_PAIRED_LOOP.count(_LANE_GROUP_HEADER)
         == _LANE_PAIRED_HALF_LOOP.count(_LANE_GROUP_HEADER) == _LANE_GENERIC_TABLE_LOOP.count(_LANE_GROUP_HEADER) == 1)
-
-LANE_QMM_PROBE_KEY = "lane_qmm:" + hashlib.sha256((
-    _LANE_PREAMBLE + _LANE_TYPE + _LANE_CONSTANT + _LANE_SIMD_PROLOGUE + _LANE_GENERIC_LOOP + _LANE_PAIRED_LOOP + _LANE_PAIRED_HALF_LOOP + _LANE_TABLE_LOOP + _LANE_GENERIC_TABLE_LOOP + _LANE_G32_CODE_PAIRS + _LANE_G32_PAIR + _LANE_TWO_GROUP_HEADER + _LANE_SIMD_EPILOGUE + nax._QMM_HEADER
-    + _LANE_TENSOR_ONE + _LANE_PARTS + _LANE_TENSOR_HEAD + _LANE_TENSOR_FOLD + _LANE_SLICES_LOOP + _LANE_STAGED_LOOP + _LANE_BIAS_LOOP + _LANE_SCALES_LOOP
-    + _LANE_TENSOR_REDUCE + _LANE_TENSOR_TAIL
-    + _LANE_SUMS_SOURCE + _LANE_SUMS_SPLIT).encode()).hexdigest()[:12]
 
 
 def _lane_operand(bits, dtype):
@@ -1465,6 +1644,10 @@ def _lane_parts(Ns, columns = _LANE_TENSOR_COLUMNS):
     return header, prelude, [f"{name}{i}" for i in range(len(Ns)) for name in names], [f"y{i}" for i in range(len(Ns))]
 
 
+def _lane_tensor_short_rows(M, reader):
+    return M in _LANE_TENSOR_SHORT_ROWS and reader in ("scales", "bias")
+
+
 @functools.cache
 def _lane_tensor_launch(M, Ns, K, group_size, bits, dtype, output_dtype, groups, reader):
     """The tensor-unit kernel of `x @ W^T` for weights of `Ns` outputs each, one launch, every output's bits those of
@@ -1482,14 +1665,91 @@ def _lane_tensor_launch(M, Ns, K, group_size, bits, dtype, output_dtype, groups,
               + "".join(_LANE_CONSTANT.format(key, value, "constant int") for key, value in constants.items()))
     parts, prelude, weights, outputs = _lane_parts(Ns)
     header += parts
-    kernel = mx.fast.metal_kernel(name = "_".join(map(str, ("unsloth_lane_tensor_qmm", reader, _LANE_METAL_TYPES[dtype],
+    head, name = _LANE_TENSOR_HEAD, reader
+    if _lane_tensor_short_rows(M, reader):
+        head = head.replace("const int M = x_shape[XT];", f"constexpr int M = {M};")
+        name += f"_rows{M}"
+    kernel = mx.fast.metal_kernel(name = "_".join(map(str, ("unsloth_lane_tensor_qmm", name, _LANE_METAL_TYPES[dtype],
                                                             _LANE_METAL_TYPES[output_dtype], *constants.values(), *Ns[1:]))),
                                   input_names = ["x", *weights, *(("sums", "sums_hi", "sums_lo") if reader == "bias" else ("sums",))],
                                   output_names = outputs, header = header,
-                                  source = _LANE_PREAMBLE + (prelude or _LANE_TENSOR_ONE) + _LANE_TENSOR_HEAD + _LANE_TENSOR_LOOPS[reader]
+                                  source = _LANE_PREAMBLE + (prelude or _LANE_TENSOR_ONE) + head + _LANE_TENSOR_LOOPS[reader]
                                   + ("" if reader == "scales" else _LANE_TENSOR_REDUCE) + _LANE_TENSOR_TAIL)
     return functools.partial(kernel, grid = (32 * simdgroups, sum(Ns) // _LANE_TENSOR_COLUMNS, 1), threadgroup = (32 * simdgroups, 1, 1),
                              output_shapes = [(M, N) for N in Ns], output_dtypes = [output_dtype] * len(Ns))
+
+
+@nax._cache_first_use
+def _lane_codes_probe_passed():
+    return nax.kernel_probe_passed(_LANE_CODES_PROBE_KEY, __name__, "probe_lane_codes")
+
+
+@nax._cache_first_use
+def _lane_guarded_probe_passed():
+    return nax.kernel_probe_passed(_LANE_GUARDED_CODES_PROBE_KEY, __name__, "probe_lane_guarded_codes")
+
+
+def _lane_staged_codes(N, K, group_size, bits, dtype):
+    # 2-bit groups of 32 are whole code words per column too, so they stage like groups of 64.
+    if (bits not in (2, 3, 5, 6) or group_size != 64 and (group_size, bits) != (32, 2)
+            or dtype != mx.bfloat16 or N % 32):
+        return False
+    return N >= _LANE_STAGED_COLUMNS and nax.nax_available() and _lane_codes_probe_passed()
+
+
+def _lane_code_reader(M, N, K, group_size, bits, dtype):
+    if not nax.nax_available():
+        return None
+    if _lane_staged_codes(N, K, group_size, bits, dtype):
+        return "codes"
+    if (not fast_lane_verify.get() or not 8 < M <= 16 or bits not in (2, 3, 5, 6) or group_size != 64
+            or dtype != mx.bfloat16 or N % 32):
+        return None
+    if K // 64 >= 8 * _LANE_SIMDGROUPS and _lane_guarded_probe_passed():
+        return "codes_guarded"
+    return None
+
+
+@functools.cache
+def _lane_code_recheck(M, N, K, bits):
+    kernel = mx.fast.metal_kernel(
+        name = f"unsloth_lane_code_recheck_{K}_{bits}", input_names = ["x", "w", "scales", "biases", "estimate"],
+        output_names = ["y"], header = f"using T = bfloat16_t; constexpr constant int K = {K}, BITS = {bits};",
+        source = _LANE_PREAMBLE + _LANE_CODE_RECHECK)
+    return functools.partial(kernel, grid = (128 * (-(-M * N // 512)), 1, 1), threadgroup = (128, 1, 1),
+                             output_shapes = [(M, N)], output_dtypes = [mx.bfloat16])
+
+
+@functools.cache
+def _lane_code_launch(M, Ns, K, bits, dtype, output_dtype, groups, *, guarded = False, group_size = 64):
+    rows = 8 if M <= 8 else 16
+    columns = 16 if bits > 3 and rows == 8 else 32
+    simdgroups = 8 if bits == 3 or guarded else 4
+    constants = dict(K = K, BITS = bits, MR = rows, NC = columns, NSG = simdgroups, RG = groups, GS = group_size)
+    header = (nax._QMM_HEADER + _LANE_TYPE.format("T", _LANE_METAL_TYPES[dtype])
+              + _LANE_TYPE.format("Y", _LANE_METAL_TYPES[output_dtype])
+              + "".join(_LANE_CONSTANT.format(key, value, "constant int") for key, value in constants.items()))
+    parts, prelude, weights, outputs = _lane_parts(Ns, columns)
+    if prelude is None:
+        prelude = _LANE_TENSOR_ONE.replace("* 32;", "* NC;")
+    adjacent = group_size == 32 and not guarded and groups % _LANE_ADJACENT_GROUPS == 0
+    name = ("unsloth_lane_tensor_codes" + "_guarded" * guarded + "_adjacent" * adjacent, _LANE_METAL_TYPES[output_dtype],
+            *constants.values(), *(Ns if parts else ()))
+    tile = _LANE_GUARDED_CODE_TILE if guarded else _LANE_ADJACENT_CODE_TILE if adjacent else _LANE_CODE_TILE
+    kernel = mx.fast.metal_kernel(name = "_".join(map(str, name)),
+                                  input_names = ["x", *weights, "sums"], output_names = outputs, header = header + parts,
+                                  source = _LANE_PREAMBLE + prelude + tile)
+    launch = functools.partial(kernel, grid = (32 * simdgroups, sum(Ns) // columns, (M + rows - 1) // rows),
+                               threadgroup = (32 * simdgroups, 1, 1), output_shapes = [(M, N) for N in Ns],
+                               output_dtypes = [output_dtype] * len(Ns))
+    if not guarded:
+        return launch
+    rechecks = tuple(_lane_code_recheck(M, N, K, bits) for N in Ns)
+
+    def recover(*, inputs):
+        return [recheck(inputs = [inputs[0], *inputs[1 + 3 * i:4 + 3 * i], estimate])[0]
+                for i, (recheck, estimate) in enumerate(zip(rechecks, launch(inputs = inputs)))]
+    return recover
 
 
 def _lane_launch(M, N, K, group_size, bits, dtype, *, output_dtype = None, groups = None, reader = None, geometry = None):
@@ -1498,6 +1758,9 @@ def _lane_launch(M, N, K, group_size, bits, dtype, *, output_dtype = None, group
     if geometry is None:
         geometry = lane_qmm_geometry(M, N, K, group_size, bits = bits, dtype = dtype, reader = reader)
     _, selected, layout = geometry
+    if selected in ("codes", "codes_guarded"):
+        return _lane_code_launch(M, (N,), K, bits, dtype, output_dtype, groups, guarded = selected == "codes_guarded",
+                                 group_size = group_size)
     if selected != "simd":
         return _lane_tensor_launch(M, (N,), K, group_size, bits, dtype, output_dtype, groups, selected)
     return _lane_simd_launch(M, (N,), K, group_size, bits, dtype, output_dtype, groups, reader, layout = layout)
@@ -1610,6 +1873,18 @@ def _lane_sums_launch(M, K, group_size, dtype, split = False):
                              output_dtypes = [mx.float32, *(dtype,) * (2 * split)])
 
 
+def _lane_tensor_inputs(x, group_size, bits, reader, prepared):
+    split = reader == "bias"
+    if prepared and group_size == 64:
+        if bits == 4 and not split:
+            return x, prepared[:1]
+        if len(prepared) == 4:
+            return (prepared[3] if bits == 8 else x), prepared[:3 if split else 1]
+    M, K = x.shape
+    sums = _lane_sums_launch(M, K, group_size, x.dtype, split)(inputs = [x])
+    return _lane_tensor_x(x, bits), sums
+
+
 def lane_qmm_available():
     """Whether this is an Apple GPU (not a paravirtual one), whose simdgroup matrices the kernel's layout assumes."""
     return mx.metal.is_available() and nax._gpu_generation() is not None
@@ -1621,25 +1896,53 @@ def lane_qmm_supported(N, K, group_size, bits, mode):
             and K > 0 and K % group_size == 0)
 
 
-def lane_qmm_geometry(M, N, K, group_size, *, bits, dtype, reader = None):
+def _lane_qmm_probe_key():
+    generators = (
+        lane_qmm, lane_qmm_geometry, _lane_launch, _lane_parts, _lane_tensor_launch.__wrapped__, _lane_simd_launch,
+        _lane_simd_kernel.__wrapped__, _lane_simd_layout, _lane_simdgroups, _lane_paired_half,
+        _lane_sums_launch.__wrapped__, _lane_tensor_inputs, _lane_tensor_x,
+        _lane_staged_codes, _lane_code_reader, _lane_code_launch.__wrapped__, _lane_code_recheck.__wrapped__,
+        _lane_tensor_short_rows, probe_lane_qmm,
+        _lane_operand, _lane_column_tiles, _lane_paired, _lane_tensor_units, _lane_tensor_reader, _lane_tensor_simdgroups,
+    )
+    sources = tuple(map(inspect.getsource, generators))
+    templates = (
+        _LANE_PREAMBLE, _LANE_TYPE, _LANE_CONSTANT, repr(_LANE_METAL_TYPES),
+        _LANE_SIMD_ONE, _LANE_SIMD_PROLOGUE, _LANE_GENERIC_LOOP, _LANE_PAIRED_LOOP, _LANE_PAIRED_HALF_LOOP,
+        _LANE_TABLE_LOOP, _LANE_GENERIC_TABLE_LOOP, _LANE_G32_CODE_PAIRS, _LANE_G32_PAIR,
+        _LANE_GROUP_HEADER, _LANE_TWO_GROUP_HEADER, _LANE_SIMD_EPILOGUE, nax._QMM_HEADER,
+        _LANE_TENSOR_ONE, _LANE_PARTS, _LANE_TENSOR_HEAD, _LANE_TENSOR_REDUCE, _LANE_TENSOR_TAIL,
+        *_LANE_TENSOR_LOOPS.values(),
+        (LANE_QMM_MAX_ROWS, _LANE_BITS, _LANE_GROUP_SIZES, _LANE_SIMDGROUPS, _LANE_SIMD_ROWS, _LANE_TILED_DEPTH, _LANE_TENSOR_ROWS,
+         _LANE_TENSOR_BITS, _LANE_TENSOR_COLUMNS, _LANE_TENSOR_WIDE,
+         _LANE_STAGED_GROUPS, _LANE_DEEP_GROUPS, _LANE_WIDE_COLUMNS, _LANE_STAGED_COLUMNS, _LANE_TENSOR_SHORT_ROWS),
+        _LANE_SUMS_SOURCE, _LANE_SUMS_SPLIT, _LANE_CODE_TILE, _LANE_ADJACENT_CODE_TILE, _LANE_GUARDED_CODE_TILE, _LANE_CODE_RECHECK,
+    )
+    return "lane_qmm:" + hashlib.sha256(repr((sources, templates)).encode()).hexdigest()[:12]
+
+
+def lane_qmm_geometry(M, N, K, group_size, *, bits, dtype, reader = None, codes = True):
     """Row coverage, reader, and its specialization for the first-use verdict."""
     tile = 8 if M <= 8 else 16 if M <= 16 else 32
+    if codes and (code_reader := _lane_code_reader(M, N, K, group_size, bits, dtype)):
+        return 8 if M <= 8 else 16, code_reader, None
     nax_on = bool(nax.nax_available())
     if not (nax_on and _lane_tensor_units(N, bits)):
         return tile, "simd", _lane_simd_layout(M, N, K, group_size, bits, nax_on)
-    return tile, reader or _lane_tensor_reader(N, K, group_size, bits, dtype), None
+    reader = reader or _lane_tensor_reader(N, K, group_size, bits, dtype)
+    return tile, reader, M if _lane_tensor_short_rows(M, reader) else None
 
 
-def lane_qmm(x, w, scales, biases, group_size, bits, *, output_dtype = None, groups = None, reader = None):
-    """x @ W^T for 1 to LANE_QMM_MAX_ROWS rows, each row's bits independent of the others."""
+def lane_qmm(x, w, scales, biases, group_size, bits, *, output_dtype = None, groups = None, reader = None, prepared = None):
     (M, K), N = x.shape, w.shape[0]
     geometry = lane_qmm_geometry(M, N, K, group_size, bits = bits, dtype = x.dtype, reader = reader)
-    inputs = [x, w, scales, biases]
+    if geometry[1] == "codes_guarded" and (output_dtype not in (None, mx.bfloat16) or groups not in (None, K // group_size)):
+        geometry = lane_qmm_geometry(M, N, K, group_size, bits = bits, dtype = x.dtype, reader = reader, codes = False)
+    operand, sums = x, ()
     if geometry[1] != "simd":
-        inputs += _lane_sums_launch(M, K, group_size, x.dtype, geometry[1] == "bias")(inputs = [x])
-        inputs[0] = _lane_tensor_x(x, bits)
+        operand, sums = _lane_tensor_inputs(x, group_size, bits, geometry[1], prepared)
     return _lane_launch(M, N, K, group_size, bits, x.dtype, output_dtype = output_dtype, groups = groups,
-                        reader = reader, geometry = geometry)(inputs = inputs)[0]
+                        reader = reader, geometry = geometry)(inputs = [operand, w, scales, biases, *sums])[0]
 
 
 def lane_qmms_reader(N, K, group_size, bits, dtype, *, rows = 0):
@@ -1648,7 +1951,7 @@ def lane_qmms_reader(N, K, group_size, bits, dtype, *, rows = 0):
     return layout if reader == "simd" else reader
 
 
-def lane_qmms(x, weights, group_size, bits):
+def lane_qmms(x, weights, group_size, bits, *, prepared = None):
     """`lane_qmm` of x by each `(w, scales, biases)` of `weights` in one launch, each output's bits those of its own
     call; None unless every weight takes one `lane_qmms_reader`."""
     (M, K), Ns = x.shape, tuple(w.shape[0] for w, _, _ in weights)
@@ -1659,9 +1962,12 @@ def lane_qmms(x, weights, group_size, bits):
     if isinstance(reader, tuple):
         launch = _lane_simd_launch(M, Ns, K, group_size, bits, x.dtype, x.dtype, K // group_size, None, layout = reader)
         return launch(inputs = [x, *(a for weight in weights for a in weight)])
-    sums = _lane_sums_launch(M, K, group_size, x.dtype, reader == "bias")(inputs = [x])
-    return _lane_tensor_launch(M, Ns, K, group_size, bits, x.dtype, x.dtype, K // group_size, reader)(
-        inputs = [_lane_tensor_x(x, bits), *(a for weight in weights for a in weight), *sums])
+    operand, sums = _lane_tensor_inputs(x, group_size, bits, reader, prepared)
+    launch = (_lane_code_launch(M, Ns, K, bits, x.dtype, x.dtype, K // group_size, guarded = reader == "codes_guarded",
+                                group_size = group_size)
+              if reader in ("codes", "codes_guarded") else
+              _lane_tensor_launch(M, Ns, K, group_size, bits, x.dtype, x.dtype, K // group_size, reader))
+    return launch(inputs = [operand, *(a for weight in weights for a in weight), *sums])
 
 
 _lane_simd_dense_launch = _lane_simd_launch
@@ -1723,12 +2029,22 @@ _LANE_INDEXED_SOURCE = """
 """
 
 
+_LANE_SPANNING_INDEXED = _LANE_INDEXED_SOURCE.replace(
+    "uint word = w[ulong(n) * (K * BITS / 32) + j / (32 / BITS)];",
+    """uint bit = j * BITS, shift = bit % 32;
+        const device uint* addr = w + ulong(n) * (K * BITS / 32) + bit / 32;
+        uint word = *addr >> shift;
+        if (shift + BITS > 32) word |= addr[1] << (32 - shift);""",
+).replace("(word >> ((j % (32 / BITS)) * BITS))", "word")
+
+
 @functools.cache
 def _lane_indexed_kernel(K, group_size, bits, dtype):
     header = _LANE_TYPE.format("T", _LANE_METAL_TYPES[dtype]) + f"constant int K={K}, GS={group_size}, BITS={bits}, G=K/GS;\n"
+    source = _LANE_SPANNING_INDEXED if 32 % bits else _LANE_INDEXED_SOURCE
     return mx.fast.metal_kernel(name = f"unsloth_lane_indexed_{K}_{group_size}_{bits}_{_LANE_METAL_TYPES[dtype]}",
                                 input_names = ["x", "w", "scales", "biases", "ids"], output_names = ["out"],
-                                header = header, source = _LANE_INDEXED_SOURCE)
+                                header = header, source = source)
 
 
 def _lane_indexed(x, w, scales, biases, ids, group_size, bits):
@@ -1771,14 +2087,13 @@ _SHORTLIST_HISTOGRAM = """
 """
 
 _SHORTLIST_HIGH_COUNT = """
-        while (true) {
-            uint first = simd_min(valid ? lane : 32u);
-            if (first == 32) break;
-            uint bucket = simd_shuffle(key >> 8, first);
-            bool match = valid && (key >> 8) == bucket;
-            uint count = simd_sum(uint(match));
-            if (lane == first) atomic_fetch_add_explicit(bins + bucket, count, memory_order_relaxed);
-            valid = valid && !match;
+        const uint bucket = key >> 8;
+        const uint first = simd_shuffle(bucket, 0);
+        if (simd_all(!valid || bucket == first)) {
+            const uint count = simd_sum(uint(valid));
+            if (lane == 0 && count) atomic_fetch_add_explicit(bins + first, count, memory_order_relaxed);
+        } else if (valid) {
+            atomic_fetch_add_explicit(bins + bucket, 1u, memory_order_relaxed);
         }
 """
 
@@ -1904,9 +2219,57 @@ def probe_lane_qmm():
                           - native[:2].astype(mx.float32)).max().item() <= 0.02 * mx.abs(native).max().item(), reader
         error = mx.abs(got.astype(mx.float32) - native.astype(mx.float32)).max().item()
         assert error <= 0.02 * mx.abs(native).max().item(), (bits, group_size, dtype, error)
-        for start, M in ((0, 1), (0, 5), (0, 17), (LANE_QMM_MAX_ROWS - 1, 1), (LANE_QMM_MAX_ROWS - 5, 5), (3, 17)):
+        windows = ((0, 1), (0, 17), (LANE_QMM_MAX_ROWS - 1, 1), (LANE_QMM_MAX_ROWS - 5, 5), (3, 17))
+        for start, M in (*windows, *((0, rows) for rows in _LANE_TENSOR_SHORT_ROWS)):
             part = lane_qmm(x[start:start + M], w, scales, biases, group_size, bits)
             assert mx.array_equal(mx.view(part, mx.uint16), mx.view(got[start:start + M], mx.uint16)).item(), (bits, start, M)
+
+
+LANE_QMM_PROBE_KEY = _lane_qmm_probe_key()
+
+
+def probe_lane_codes():
+    for bits, group_size in ((2, 64), (3, 64), (5, 64), (6, 64), (2, 32)):
+        n, k = 8192, 2048 if bits == 3 else 4096
+        dtype = mx.bfloat16
+        dense = mx.random.normal((n, k), key = mx.random.key(bits)).astype(dtype)
+        weights = mx.quantize(dense, group_size = group_size, bits = bits)
+        x = mx.random.normal((32, k), key = mx.random.key(k)).astype(dtype)
+
+        def run(z, ns):
+            sums = _lane_sums_launch(z.shape[0], k, group_size, dtype)(inputs = [z])
+            return _lane_code_launch(z.shape[0], ns, k, bits, dtype, dtype, k // group_size, group_size = group_size)(
+                inputs = [z, *weights * len(ns), *sums])
+
+        full, = run(x, (n,))
+        native = mx.quantized_matmul(x, *weights, transpose = True, group_size = group_size, bits = bits)
+        assert mx.abs(full.astype(mx.float32) - native.astype(mx.float32)).max().item() <= 0.02 * mx.abs(native).max().item()
+        for y in (*run(x[5:13], (n,)), *run(x[5:13], (n, n)), *run(x[5:21], (n, n))):
+            want = full[5:5 + y.shape[0]]
+            assert mx.array_equal(y.view(mx.uint16), want.view(mx.uint16)).item(), bits
+
+
+_LANE_CODES_PROBE_KEY = "lane_codes:" + hashlib.sha256(
+    (LANE_QMM_PROBE_KEY + inspect.getsource(probe_lane_codes)).encode()).hexdigest()[:12]
+
+
+def probe_lane_guarded_codes():
+    dtype = mx.bfloat16
+    n, k = 512, 2048
+    x = mx.random.normal((16, k), key = mx.random.key(k)).astype(dtype)
+    sums = _lane_sums_launch(16, k, 64, dtype)(inputs = [x])
+    for bits in (2, 3, 5, 6):
+        dense = mx.random.normal((n, k), key = mx.random.key(bits)).astype(dtype)
+        weights = mx.quantize(dense, group_size = 64, bits = bits)
+        y, = _lane_code_launch(16, (n,), k, bits, dtype, dtype, k // 64, guarded = True)(
+            inputs = [x, *weights, *sums])
+        native = mx.quantized_matmul(x, *weights, transpose = True, group_size = 64, bits = bits)
+        assert mx.abs(y.astype(mx.float32) - native.astype(mx.float32)).max().item() <= 0.02 * mx.abs(native).max().item()
+
+
+_LANE_GUARDED_CODES_PROBE_KEY = "lane_guarded_codes:" + hashlib.sha256(
+    (LANE_QMM_PROBE_KEY + inspect.getsource(probe_lane_guarded_codes)).encode()).hexdigest()[:12]
+
 
 
 # Dense training route: the kernel writes stock qmm's fp32-rounded `s * q + b` tile; the vjp re-dequantizes for dx.

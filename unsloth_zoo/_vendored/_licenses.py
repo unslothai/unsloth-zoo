@@ -400,6 +400,18 @@ modifications =
         * ops/utils/index.py: prepare_sequence_ids counts segment ends with
           searchsorted, so zero-length segments in cu_seqlens no longer shift the
           ids of every later sequence (also fixes prepare_token_indices).
+    - Backported fla PR #1868 (utils/env.py restore_cuda_stack) in
+      ops/utils/cache.py (+ inline "Unsloth: backported from fla PR #1868"
+      comment): CachedAutotuner._bench reads the CUDA per-thread stack limit
+      (cuCtxGetLimit) before each benchmark and sets it back (cuCtxSetLimit) when
+      a spilling candidate grew it. The driver otherwise keeps the stack sized for
+      every resident thread for the rest of the process: on a B200 a cold Qwen3.5
+      style GDN forward + backward left 22,720 B per thread (about 6.1 GB) held
+      by chunk_bwd_kernel_dqkwg / l2norm_bwd_kernel candidates the autotuner did
+      not pick. utils/_compat.py adds the same restore to autotune_cache_kwargs
+      as do_bench for the plain triton.autotune kernels (fla_cache_autotune
+      drops it; CachedAutotuner._bench already restores). No change on ROCm,
+      without libcuda, or with UNSLOTH_FLA_RESTORE_CUDA_STACK=0.
     - Backported fla PR #1873 in ops/common/chunk_delta_h.py (+ inline "Unsloth:
       backported from fla PR #1873" comment): every multi-stage config of
       chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64 (the GDN / KDA state
