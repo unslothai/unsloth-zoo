@@ -124,13 +124,8 @@ pass
 
 
 def patch_combo_kernel_benchmark_for_deterministic():
-    """Skip combo-kernel grouping instead of benchmarking it when Inductor's deterministic mode is on.
-
-    Our compile options ask for benchmark_combo_kernel, and torch.use_deterministic_algorithms(True) sets
-    torch._inductor.config.deterministic, which bans that benchmark: Inductor raises and the whole region
-    falls back to eager. The options are built at import, before a user turns determinism on, so the
-    check runs per group at compile time. Not combining is what combo_kernels = False would do.
-    """
+    """Deterministic mode bans the combo-kernel benchmark our options request (the region then runs eagerly),
+    so leave that group uncombined. Checked per group: determinism is usually enabled after import."""
     try:
         from torch._inductor.scheduler import Scheduler
     except Exception:
@@ -143,10 +138,10 @@ def patch_combo_kernel_benchmark_for_deterministic():
     import torch._inductor.config as inductor_config
 
     @functools.wraps(original)
-    def speedup_by_combo_kernel(self, nodes):
+    def speedup_by_combo_kernel(self, *args, **kwargs):
         if getattr(inductor_config, "deterministic", False) and getattr(inductor_config, "benchmark_combo_kernel", False):
             return False
-        return original(self, nodes)
+        return original(self, *args, **kwargs)
     speedup_by_combo_kernel._unsloth_deterministic_skip = True
     Scheduler.speedup_by_combo_kernel = speedup_by_combo_kernel
     return True

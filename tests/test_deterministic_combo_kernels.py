@@ -14,12 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Deterministic mode must not ban the combo-kernel benchmark Unsloth's compile options ask for.
-
-torch.use_deterministic_algorithms(True) sets torch._inductor.config.deterministic, and Inductor then
-refuses to benchmark combo kernels (`may_ban_benchmarking`), so a compiled region such as
-apply_rotary_pos_emb fell back to eager on CUDA.
-"""
+"""Deterministic mode bans Inductor's combo-kernel benchmark; compiled regions must not fall back to eager."""
 
 import os
 import subprocess
@@ -45,13 +40,11 @@ def test_combo_kernel_grouping_skipped_only_under_determinism():
     import torch._inductor.config as config
     from torch._inductor.scheduler import Scheduler
     if not combo_kernels_supported():
-        pytest.skip("combo kernels are off on this torch")
+        pytest.skip(reason = "combo kernels are off on this torch (combo_kernels_supported() is False)")
     assert getattr(Scheduler.speedup_by_combo_kernel, "_unsloth_deterministic_skip", False)
     nodes = [_node(), _node()]
-    # Determinism on and a benchmark requested: skip the group, never benchmark.
     with config.patch({"deterministic": True, "benchmark_combo_kernel": True}):
         assert Scheduler.speedup_by_combo_kernel(object(), nodes) is False
-    # Determinism off: torch's own answer (no benchmark requested means combine).
     with config.patch({"deterministic": False, "benchmark_combo_kernel": False}):
         assert Scheduler.speedup_by_combo_kernel(object(), nodes) is True
     with config.patch({"deterministic": True, "benchmark_combo_kernel": False}):
@@ -95,7 +88,7 @@ _ROPE = textwrap.dedent('''
 @pytest.mark.skipif(not torch.cuda.is_available(), reason = "Inductor only benchmarks combo kernels on GPU")
 def test_rope_compiles_under_deterministic_algorithms(tmp_path):
     if _minor() < (2, 10):
-        pytest.skip("combo kernels are off before torch 2.10")
+        pytest.skip(reason = "Unsloth enables combo kernels only from torch 2.10 (combo_kernels_supported)")
     env = dict(os.environ, TORCHINDUCTOR_CACHE_DIR = str(tmp_path / "inductor"),
                TRITON_CACHE_DIR = str(tmp_path / "triton"))
     result = subprocess.run([sys.executable, "-c", _ROPE], env = env, capture_output = True, text = True,
