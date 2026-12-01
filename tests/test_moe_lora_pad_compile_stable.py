@@ -14,12 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""The MoE LoRA rank pad must not depend on whether the Triton grouped GEMM self-check had run when a graph was traced.
-
-A trace before the self-check padded the rank and every retrace after it did not, so a gradient checkpoint recompute
-replaying the later graph saved rank-4 tensors where the forward saved rank-8 ones (CheckpointError). CPU stand-in: the
-Triton route is forced on and the self-check is a flag flip, run by an eager call inside the layer as the real
-kernel's runtime does."""
+"""Rank pad must not depend on whether the grouped GEMM self-check ran before tracing (else CheckpointError on recompute)."""
 
 import pytest
 import torch
@@ -51,7 +46,7 @@ def lazy_self_check(monkeypatch):
 
 @torch.compiler.disable
 def _kernel_runtime(h):
-    # The Triton grouped GEMM custom op checks availability when it first runs, after the graph was traced.
+    # Stands in for the Triton op, which checks availability on first run, after tracing.
     MG.triton_grouped_available(h.device)
     return h
 

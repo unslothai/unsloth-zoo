@@ -3902,15 +3902,13 @@ def _lora_rank_pad_needed(inputs, first_weight, second_weight = None) -> bool:
 
 @_assume_constant_result
 def _triton_grouped_self_check_passed(device_type, device_index):
-    """triton_grouped_available, run eagerly at trace time and baked into the graph: reading the self-check cache while
-    tracing padded the rank only in graphs traced before the check, so a checkpoint recompute saw other shapes."""
+    """Runs triton_grouped_available at trace time so the rank pad never depends on whether the self-check already ran."""
     from unsloth_zoo.temporary_patches import moe_grouped_fp16 as mg
     device = torch.device(device_type, device_index) if device_index is not None else torch.device(device_type)
     try:
         from torch._subclasses.fake_tensor import unset_fake_temporarily
     except ImportError:
         return bool(mg.triton_grouped_available(device))
-    # The self-check runs real kernels on real tensors, never on the tracer's fake ones.
     with unset_fake_temporarily():
         return bool(mg.triton_grouped_available(device))
 
