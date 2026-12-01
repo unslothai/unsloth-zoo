@@ -522,6 +522,7 @@ jobs:
               tests/test_cpu_fp16_decode.py \
               tests/test_cpu_bf16_sdpa_fp32.py \
               tests/test_cpu_rollout_bf16_weight_cache.py \
+              tests/test_cpu_ce_bf16_head_grad.py \
               tests/test_deepseek_v41_compile_entries.py \
               tests/test_moe_weight_preprocessor_registry_shared.py \
               tests/test_moe_triton_down_lora_roworder.py \

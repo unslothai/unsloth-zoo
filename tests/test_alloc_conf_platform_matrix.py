@@ -249,3 +249,27 @@ class TestBackendIsolation:
         # Control: the same fake-device harness on cuda must fire, proving the hip/xpu isolation above is real and not a harness artefact.
         conf = _conf(torch_version="2.10.0", wsl=True, device="cuda")
         assert conf["PYTORCH_ALLOC_CONF"] == ROUNDUP, conf
+
+
+class TestWslPromotionWithFallbackOptOut:
+    # The opt-out skips the roundup block's strip, so promotion itself must drop expandable_segments.
+    @pytest.mark.parametrize("legacy,expected", [
+        ("expandable_segments:True,max_split_size_mb:128", "max_split_size_mb:128"),
+        ("expandable_segments:True", None),
+    ])
+    def test_opt_out_promotion_strips_expandable(self, legacy, expected):
+        conf = _conf(torch_version="2.10.0", wsl=True, opt_out=True,
+                     preset={"PYTORCH_CUDA_ALLOC_CONF": legacy})
+        assert conf["PYTORCH_ALLOC_CONF"] == expected, conf
+        assert all("expandable_segments" not in (v or "") for v in conf.values()), conf
+
+    def test_opt_out_docker_wsl_kernel_promotion(self):
+        conf = _conf(torch_version="2.10.0", opt_out=True,
+                     kernel_release="6.6.87.2-microsoft-standard-WSL2",
+                     preset={"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True,max_split_size_mb:64"})
+        assert conf["PYTORCH_ALLOC_CONF"] == "max_split_size_mb:64", conf
+
+    def test_linux_opt_out_promotion_keeps_expandable(self):
+        conf = _conf(torch_version="2.10.0", opt_out=True,
+                     preset={"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True,max_split_size_mb:128"})
+        assert conf["PYTORCH_ALLOC_CONF"] == "expandable_segments:True,max_split_size_mb:128", conf
