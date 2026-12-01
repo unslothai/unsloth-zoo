@@ -1151,12 +1151,16 @@ def test_verify_blocks_run_their_routed_experts_on_the_decode_kernels_bitwise(mo
         for serving in (False, True):
             monkeypatch.setattr(fusion._VERIFY_STATE, "serving", serving, raising = False)
             for x, out in zip(xs, expected):
-                mx.eval(verifier._feed_forward(block, x))  # a served shape's first block is compared and returned native
+                mx.eval(verifier._feed_forward(block, x))
+                work = fusion.first_use_work()
                 gathers.clear()
                 partitions.clear()
                 _identical(verifier._feed_forward(block, x), out)
                 assert len(gathers) == (0 if serving else 4)  # mlx-vlm gathers per expert and for the shared gate
                 assert bool(partitions) is not serving  # served blocks route in the fused router's launch
+                assert fusion.first_use_work() == work
+                if serving:
+                    assert any(key[0] == x.shape[:2] for key in fusion._VERIFY_VERDICTS)
         assert len(fusion._VERIFY_VERDICTS) >= 2 and all(fusion._VERIFY_VERDICTS.values())
         block.switch_mlp.down_proj.unfreeze()
         gathers.clear()

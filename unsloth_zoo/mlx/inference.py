@@ -165,12 +165,10 @@ def _bindings_intact(bindings):
 
 _FAILED_BUFFER = "[METAL] Command buffer execution failed"
 _FAILED_BUILD = "[metal::Device] Unable to build metal library"
-# One-off work run so far: each first-use check settles through `_settled`, and each timing counts one.
 _FIRST_USE_WORK = [0]
 
 
 def first_use_work():
-    """How much one-off first-use work (bitwise checks, timings) this process has run; a call that changed it paid for some."""
     return _FIRST_USE_WORK[0]
 
 
@@ -3095,6 +3093,209 @@ def _epsilon(eps):
     return mx.array(eps, mx.float32)
 
 
+
+_DENSE_SIMD_NORM = """
+    #pragma clang fp contract(off) reassociate(off)
+    const uint row = threadgroup_position_in_grid.x, lid = thread_position_in_threadgroup.x;
+    const uint lane = thread_index_in_simdgroup, simd = simdgroup_index_in_threadgroup;
+    threadgroup float parts[32];
+    threadgroup bfloat values[K];
+    float squares = 0;
+    for (uint base = lid * 4; base < K; base += 4096) {
+        for (uint j = 0; j < 4; ++j) {
+            const uint col = base + j, index = row * K + col;
+            const bfloat value = MERGE;
+            STORE
+            values[col] = value;
+            squares = metal::fma(float(value), float(value), squares);
+        }
+    }
+    squares = simd_sum(squares);
+    if (lane == 0) parts[simd] = squares;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv = metal::precise::rsqrt(simd_sum(parts[lane]) / K + eps);
+    for (uint col = lid; col < K; col += 1024) {
+        const bfloat value = w[col] * bfloat(float(values[col]) * inv);
+        values[col] = value;
+        out[row * K + col] = value;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint inner = lid & 7;
+    // A lane's run of GS / 8 values: words of eight codes, the low or high four of each, as the paired 4-bit reader holds them.
+    for (uint group = lid >> 3; group < K / GS; group += 128) {
+        const uint offset = group * GS + GS / 4 * (inner >> 1) + 4 * (inner & 1);
+        float sum = 0;
+        for (uint j = 0; j < GS / 8; ++j) sum += float(values[offset + 8 * (j >> 2) + (j & 3)]);
+        // Contiguous lane bits 0, 1, 2 are paired reader bits 1, 2, 4.
+        sum += simd_shuffle_xor(sum, 1);
+        sum += simd_shuffle_xor(sum, 2);
+        sum += simd_shuffle_xor(sum, 4);
+        // The last real row fills the padding of the eight-row tile.
+        for (uint r = row; r < 8; r += (row + 1 == M ? 1 : 8)) {
+            const uint l = ((inner & 4) << 2) | ((inner & 3) << 1) | ((r & 4) << 1) | ((r & 2) >> 1);
+            for (uint j = 0; j < GS / 8; ++j)
+                table[(group * 32 + l) * (GS / 4) + 2 * j + (r & 1)] = values[offset + 8 * (j >> 2) + (j & 3)];
+            if (inner == 0) sums[group * 8 + r] = sum;
+        }
+    }
+"""
+
+_DENSE_SIMD_SWIGLU = """
+    #pragma clang fp contract(off) reassociate(off)
+    const uint group = threadgroup_position_in_grid.x * 4 + simdgroup_index_in_threadgroup;
+    if (group >= K / GS) return;
+    const uint lane = thread_index_in_simdgroup;
+    const uint inner = ((lane >> 2) & 4) | ((lane >> 1) & 3);
+    const uint row = ((lane >> 1) & 4) | ((lane & 1) << 1);
+    const uint col = group * GS + GS / 4 * (inner >> 1) + 4 * (inner & 1);
+    const uint2 rows = min(uint2(row, row + 1), uint(M - 1));
+    float2 sum = 0;
+    for (uint j = 0; j < GS / 8; ++j) {
+        const uint2 index = rows * K + col + 8 * (j >> 2) + (j & 3);
+        const bfloat a = silu[as_type<ushort>(gate[index.x])] * up[index.x];
+        const bfloat b = silu[as_type<ushort>(gate[index.y])] * up[index.y];
+        *(device bfloat2*)(table + (group * 32 + lane) * (GS / 4) + 2 * j) = bfloat2(a, b);
+        sum += float2(float(a), float(b));
+    }
+    sum += float2(simd_shuffle_xor(sum.x, 2), simd_shuffle_xor(sum.y, 2));
+    sum += float2(simd_shuffle_xor(sum.x, 4), simd_shuffle_xor(sum.y, 4));
+    sum += float2(simd_shuffle_xor(sum.x, 16), simd_shuffle_xor(sum.y, 16));
+    if (inner == 0) *(device float2*)(sums + group * 8 + row) = sum;
+"""
+
+
+@functools.cache
+def _dense_simd_norm_launch(rows, width, residual, group_size = 64):
+    shape = (1, rows, width)
+    source = _DENSE_SIMD_NORM.replace("MERGE", "bfloat(x[index] + residual[index])" if residual else "x[index]")
+    source = source.replace("STORE", "merged[index] = value;" if residual else "")
+    call = mx.fast.metal_kernel(
+        name = "unsloth_dense_simd_norm" + "_residual" * residual,
+        input_names = ["x", "w", "eps", *(["residual"] if residual else [])],
+        output_names = ["out", "table", "sums", *(["merged"] if residual else [])],
+        source = source, compile_options = {"math_mode": "safe"},
+    )
+    return functools.partial(
+        call, template = [("M", rows), ("K", width), ("GS", group_size)], grid = (1024 * rows, 1, 1), threadgroup = (1024, 1, 1),
+        output_shapes = [shape, (width // group_size, 32, group_size // 4), (width // group_size, 8), *([shape] if residual else [])],
+        output_dtypes = [mx.bfloat16, mx.bfloat16, mx.float32, *([mx.bfloat16] if residual else [])],
+    )
+
+
+@functools.cache
+def _dense_simd_swiglu_launch(rows, width, paired = True, group_size = 64):
+    source = (_DENSE_SIMD_SWIGLU if paired else
+              _DENSE_SIMD_SWIGLU.replace("GS / 4 * (inner >> 1) + 4 * (inner & 1)", "inner * (GS / 8)")
+              .replace("8 * (j >> 2) + (j & 3)", "j"))
+    call = mx.fast.metal_kernel(name = "unsloth_dense_simd_swiglu" + ("" if paired else "_generic"),
+                                input_names = ["gate", "up", "silu"], output_names = ["table", "sums"], source = source)
+    groups = width // group_size
+    return functools.partial(
+        call, template = [("M", rows), ("K", width), ("GS", group_size)], grid = (128 * (-(-groups // 4)), 1, 1),
+        threadgroup = (128, 1, 1), output_shapes = [(groups, 32, group_size // 4), (groups, 8)],
+        output_dtypes = [mx.bfloat16, mx.float32],
+    )
+
+
+def _dense_simd_norm_width(width, group_size = 64):
+    # One group of 1024 threads per row stages the row in threadgroup memory.
+    return 0 < width <= 8192 and width % group_size == 0
+
+
+@contextmanager
+def _dense_simd_normalized(norm, x, residual = None, group_size = 64):
+    weight = norm.get("weight") if type(norm) is nn.RMSNorm else None
+    width = x.shape[-1]
+    if (x.ndim != 3 or x.shape[0] != 1 or not 1 <= x.shape[1] <= 8 or not _dense_simd_norm_width(width, group_size)
+            or type(weight) is not mx.array or weight.shape != (width,)
+            or x.dtype != mx.bfloat16 or weight.dtype != mx.bfloat16
+            or (residual is not None and (residual.dtype != mx.bfloat16 or residual.shape != x.shape))):
+        merged = x if residual is None else x + residual
+        yield merged, norm(merged)
+        return
+    out, table, sums, *merged = _dense_simd_norm_launch(x.shape[1], width, residual is not None, group_size)(
+        inputs = [x, weight, _epsilon(norm.eps), *([residual] if residual is not None else [])])
+    outer = getattr(_VERIFY_STATE, "dense_simd_norm", None)
+    _VERIFY_STATE.dense_simd_norm = out, (table, sums)
+    try:
+        yield merged[0] if merged else x, out
+    finally:
+        _VERIFY_STATE.dense_simd_norm = outer
+
+
+def _dense_simd_down(gate, up, residual, weights, *, bits = 4):
+    if gate.ndim != 3 or gate.shape != up.shape or residual.ndim != 3:
+        return None
+    batch, rows, width = gate.shape
+    n, scales = residual.shape[-1], weights[1]
+    group_size = width // scales.shape[-1] if scales.ndim == 2 and scales.shape[-1] else 0
+    if (batch != 1 or not 1 <= rows <= 8 or residual.shape != (1, rows, n)
+            or not gate.dtype == up.dtype == residual.dtype == mx.bfloat16
+            or not matmul._dense_simd_reader(n, width, gate.dtype, bits)
+            or weights[0].shape != (n, width * bits // 32) or group_size not in matmul._LANE_GROUP_SIZES
+            or width % group_size or width * 8 >= 1 << 32):
+        return None
+    table = _qwen4_table(nn.silu, mx.bfloat16)
+    if table.dtype != mx.bfloat16:
+        return None
+    operands = _dense_simd_swiglu_launch(rows, width, bits == 4, group_size)(inputs = [gate, up, table])
+    result = matmul._lane_simd_dense(gate.reshape(rows, -1), [weights], bits = bits, operands = operands, residual = residual)
+    return result[0].reshape(residual.shape) if result is not None else None
+
+
+_DENSE_SIMD_PROBE = (5, 8192, 16)   # rows, width, outputs
+
+
+def _dense_simd_down_bits():
+    _, width, n = _DENSE_SIMD_PROBE
+    return tuple(bits for bits in _DENSE_SIMD_BITS if matmul._dense_simd_reader(n, width, mx.bfloat16, bits))
+
+
+def probe_dense_simd_tables(group_sizes = None):
+    rows, width, n = _DENSE_SIMD_PROBE
+    x = mx.random.normal((1, rows, width), key = mx.random.key(13)).astype(mx.bfloat16)
+    norm = nn.RMSNorm(width)
+    norm.set_dtype(mx.bfloat16)
+    w = mx.random.normal((n, width), key = mx.random.key(17)).astype(x.dtype)
+    expected = norm(x)
+    skip = mx.random.normal((1, rows, n), key = mx.random.key(19)).astype(mx.bfloat16)
+    act = (nn.silu(x) * expected).reshape(rows, width)
+    for group_size in group_sizes or matmul._LANE_GROUP_SIZES:
+        weights = mx.quantize(w, group_size = group_size, bits = 4)
+        reference = matmul.lane_qmm(expected.reshape(rows, width), *weights, group_size, 4)
+        with _dense_simd_normalized(norm, x, group_size = group_size) as (_, out):
+            operands = _VERIFY_STATE.dense_simd_norm[1]
+            got, = matmul._lane_simd_dense(out.reshape(rows, width), [weights], operands = operands)
+            assert mx.array_equal(out.view(mx.uint16), expected.view(mx.uint16)).item()
+            assert mx.array_equal(got.view(mx.uint16), reference.view(mx.uint16)).item()
+        for bits in _dense_simd_down_bits():
+            arrays = mx.quantize(w, group_size = group_size, bits = bits)
+            reference = skip + matmul.lane_qmm(act, *arrays, group_size, bits).reshape(skip.shape)
+            got = _dense_simd_down(x, expected, skip, arrays, bits = bits)
+            assert got is not None and mx.array_equal(got.view(mx.uint16), reference.view(mx.uint16)).item()
+
+
+# One probe per group size, so a failure at one size leaves the others in use.
+def probe_dense_simd_tables_g32():
+    probe_dense_simd_tables((32,))
+
+
+def probe_dense_simd_tables_g64():
+    probe_dense_simd_tables((64,))
+
+
+def probe_dense_simd_tables_g128():
+    probe_dense_simd_tables((128,))
+
+
+@functools.cache
+def _dense_simd_tables_available(group_size):
+    source = _DENSE_SIMD_NORM + _DENSE_SIMD_SWIGLU + matmul.LANE_QMM_PROBE_KEY
+    key = ("dense_simd_norm_v2:" + hashlib.sha256(source.encode()).hexdigest()[:12] + ":" + nax._gpu_architecture()
+           + ":" + "".join(map(str, _dense_simd_down_bits())) + f":g{group_size}")
+    return nax.kernel_probe_passed(key, __name__, f"probe_dense_simd_tables_g{group_size}", matmul.lane_qmm_available)
+
+
 @functools.lru_cache(maxsize = 64)
 def _add_rms_plan(shape, dtype):
     axis = shape[-1]
@@ -4649,6 +4850,15 @@ def _grouped_routed_faster(routed, grouped, clock = time.perf_counter, race = Tr
 _MOE_UNSORTED_ROUTES = 64
 # The switch layer bodies the routed-expert kernels reimplement besides the gate/up contract's.
 _MOE_ROUTED_FUNCTIONS = {"SwiGLU.__call__": "b6e81906a2a7d4c9", "swiglu": "bc9e3d24f39fe8b1"}
+_VERIFY_NORM_CONTRACT = {
+    "mlx.nn.layers.normalization": {"RMSNorm.__call__": "db2a29e3c13e7ef9"},
+    "mlx.core": {"fast": None},
+    "mlx.core.fast": {"rms_norm": None},
+}
+_VERIFY_FFN_CONTRACT = {
+    "mlx_vlm.models.activations": {"swiglu": _MOE_ROUTED_FUNCTIONS["swiglu"]},
+    "mlx_vlm.models.qwen3_5.speculative_verifier": {"swiglu": _MOE_ROUTED_FUNCTIONS["swiglu"]},
+}
 _MOE_ROUTED_VERDICTS = {}
 
 
@@ -5932,14 +6142,19 @@ def _nax_qmm_matches_native(x, w, scales, biases, group_size, bits, routed, code
     return bool(mx.all(agree).item())
 
 
+def _lane_ready_shape(shape):
+    return (shape, "nax") if nax.nax_available() else shape
+
+
 def _lane_ready_key(module, x):
+    shape = _lane_ready_shape(x.shape)
     if not matmul.fast_lane_verify.get() or x.ndim < 2 or not (K := x.shape[-1]):
-        return x.shape
+        return shape
     w = module.get("weight")
     if not isinstance(w, mx.array) or w.ndim != 2:
-        return x.shape
+        return shape
     reader = matmul._lane_code_reader(x.size // K, w.shape[0], K, module.group_size, module.bits, x.dtype)
-    return (x.shape, reader) if reader == "codes_guarded" else x.shape
+    return (shape, reader) if reader == "codes_guarded" else shape
 
 
 def _nax_small_m_qmm(module, x, bindings, route = None, rows = None):
@@ -7161,9 +7376,9 @@ class SpeculativeFamily(NamedTuple):
     """`language`'s forward object `target`, a `module.forward` entered at `entry` ("verify", or "__call__" when it also
     decodes), served once `contract` holds. The fused gated-delta block takes `gdn_layer`s with a `gdn_norm` once
     `gdn_contract` holds and `gdn_qk_eps(normalize)` gives each layer's q/k epsilon from the forward's normalization.
-    `capabilities` maps the further optimizations its arithmetic admits, "attention", "lanes" and
-    "invariant_attention" (its one-token decode attention body), to the bodies each pins apart (the lanes' own
-    contract is the kernel's); `causal_mask(attention, cache, length)` tells when a verify
+    `capabilities` maps the further optimizations its arithmetic admits, "attention", "lanes",
+    "invariant_attention" (its one-token decode attention body), "verify_norm" and "verify_ffn" (the fused norm and
+    feed-forward of its pinned layer body), to the bodies each pins apart (the lanes' own contract is the kernel's); `causal_mask(attention, cache, length)` tells when a verify
     block's mask array is its causal mask."""
     language: str
     target: str
@@ -7379,26 +7594,166 @@ def _committed_lengths(lengths):
     return [int(value) for value in (lengths.reshape(-1).tolist() if isinstance(lengths, mx.array) else lengths)]
 
 
+@contextmanager
+def _defer_gdn_replay(store):
+    outer = getattr(_VERIFY_STATE, "deferred", None)
+    _VERIFY_STATE.deferred = store
+    try:
+        yield
+    finally:
+        _VERIFY_STATE.deferred = outer
+
+
+def _materialize_deferred(cache, store = None):
+    store = getattr(_VERIFY_STATE, "deferred", None) if store is None else store
+    deferred = None if store is None else store.pop(id(cache), None)
+    if deferred is None:
+        return None
+    _, index, replay, retained, mask, rows, path_info = deferred
+    if path_info is not None:
+        k, v, a, b, path_rows = path_info
+        q, _, _, _, _, A_log, dt_bias, entry = replay.args
+        gather = lambda x: mx.take(x, path_rows, axis = 1)
+        actual_replay = functools.partial(replay.func, gather(q), gather(k), gather(v), gather(a), gather(b),
+                                          A_log, dt_bias, entry, **replay.keywords)
+        state = actual_replay(mask = mask)[1]
+        cache.__dict__["_unsloth_pending_path"] = path_info
+    else:
+        length = replay.args[0].shape[1]
+        actual_replay = replay
+        state = replay(mask = _retained_mask(rows, length, mask))[1]
+        cache.__dict__.pop("_unsloth_pending_path", None)
+    cache.cache[index] = state
+    cache.__dict__["_unsloth_pending"] = (state, actual_replay, retained)
+    spec = getattr(cache, "_speculation", None)
+    if spec is not None:
+        spec["initial_state"][index] = state
+    return state
+
+
+def _materialize_all_deferred(store):
+    for entry in [item[0] for item in list(store.values())]:
+        _materialize_deferred(entry, store)
+
+
+def _install_deferred_replay(cache, index, replay, retained, mask, rows, path_info = None):
+    store = getattr(_VERIFY_STATE, "deferred", None)
+    arrays_cls = getattr(sys.modules.get("mlx_vlm.models.cache"), "ArraysCache", None)
+    if store is not None and arrays_cls is not None and type(cache) is arrays_cls and type(replay.args[-1]) is mx.array:
+        cache.cache[index] = replay.args[-1]
+        store[id(cache)] = (cache, index, replay, retained, mask, rows, path_info)
+        cache.__dict__["_unsloth_pending"] = None
+        cache.__dict__.pop("_unsloth_pending_path", None)
+        return True
+    if store is not None:
+        store.pop(id(cache), None)
+    return False
+
+
 def _replay_tapes(tapes, lengths):
     counts = {lengths} if isinstance(lengths, int) else set(lengths)
+    store = getattr(_VERIFY_STATE, "deferred", None)
     retained = None
     for cache, index, replay, mask, folds, has_final in tapes:
         length = replay.args[0].shape[1]  # its own block's: a sized tree's first layers verify more rows than the rest
         # Path-sum leaves the entry state in the final slot, so even a fully accepted block needs replay.
-        if counts == {0} or has_final and counts == {length}:
+        if counts == {0}:
+            continue
+        if has_final and counts == {length}:
+            if store is not None:
+                store.pop(id(cache), None)
             continue
         rows = [lengths] * replay.args[0].shape[0] if isinstance(lengths, int) else lengths
-        cache[index] = replay(mask = _retained_mask(rows, length, mask))[1]
-        if folds:  # the next fused block can advance from the replay's own entry instead
+        if folds:
             if retained is None:
                 retained = mx.array(rows, mx.uint32)
+            if _install_deferred_replay(cache, index, replay, retained, mask, rows):
+                continue
+        elif store is not None:
+            store.pop(id(cache), None)
+        cache[index] = replay(mask = _retained_mask(rows, length, mask))[1]
+        if folds:  # the next fused block can advance from the replay's own entry instead
             cache._unsloth_pending = (cache[index], replay, retained)
+
+
+def _fast_commit_taped_single(transaction, tapes, keep):
+    if (not transaction._active or transaction._rotating or not tapes
+            or keep < 0 or keep > transaction.length or len(tapes) != len(transaction._entries)):
+        return False
+    arrays_cls = getattr(sys.modules.get("mlx_vlm.models.cache"), "ArraysCache", None)
+    if arrays_cls is None:
+        return False
+    positions = transaction._positions
+    if len(positions) + len(transaction._entries) != len(transaction.caches):
+        return False
+    plans = []
+    for (entry, gen), tape in zip(transaction._entries, tapes):
+        if tape[0] is not entry or tape[1] != 1 or type(entry) is not arrays_cls or entry.batch_size != 1:
+            return False
+        spec = entry._speculation
+        if spec is None or spec["generation"] != gen or len(entry.cache) != 2 or len(spec["initial_state"]) != 2:
+            return False
+        total = spec["length"]
+        if keep > total:
+            return False
+        records = spec["records"]
+        if len(records) != 2 or 0 not in records or 1 not in records:
+            return False
+        win, st = records[0], records[1]
+        if win[0] != "window" or st[0] != "states":
+            return False
+        if win[1].shape[1] - win[2] != total or (1 if st[1] is None else st[1].shape[1] + 1) != total:
+            return False
+        plans.append((entry, spec, total, win, st, tape))
+    for cache, read_pos, initial in positions.values():
+        adv = read_pos() - initial
+        if adv > keep:
+            cache.trim(adv - keep)
+    store = getattr(_VERIFY_STATE, "deferred", None)
+    retained = mx.array([keep], mx.uint32) if keep > 0 else None
+    rows = [keep]
+    for entry, spec, total, (_, source, width), (_, _, final), (_, index, replay, mask, folds, has_final) in plans:
+        initial_state = spec["initial_state"]
+        lp, lpa, vl, vla = spec["initial_metadata"]
+        if keep == 0:
+            entry.cache[0] = mx.contiguous(source[:, : width])
+            entry.cache[1] = initial_state[1]
+        else:
+            if keep < total or vl is not None:
+                entry.cache[0] = mx.contiguous(source[:, keep : keep + width])
+            if has_final and keep == total:
+                entry.cache[1] = final
+                if store is not None:
+                    store.pop(id(entry), None)
+                entry.__dict__.pop("_unsloth_pending", None)
+                entry.__dict__.pop("_unsloth_pending_path", None)
+            elif folds and _install_deferred_replay(entry, index, replay, retained, mask, rows):
+                pass
+            else:
+                if store is not None:
+                    store.pop(id(entry), None)
+                entry.cache[1] = replay(mask = _retained_mask(rows, replay.args[0].shape[1], mask))[1]
+                if folds:
+                    entry.__dict__["_unsloth_pending"] = (entry.cache[1], replay, retained)
+        entry._left_padding = lp
+        entry._left_padding_advance = lpa + (keep if lp is not None else 0)
+        entry._lengths = vl
+        entry._lengths_advance = vla + (keep if vl is not None else 0)
+        entry.metadata_revision += 1
+        entry._speculation = None
+    transaction._active = False
+    return True
 
 
 @functools.cache
 def _taped_transaction_class(base):
     def commit(self, lengths):
         lengths = _committed_lengths(lengths)
+        tapes = self.__dict__.get("_unsloth_tapes")
+        if (tapes and isinstance(lengths, list) and len(lengths) == 1
+                and _fast_commit_taped_single(self, tapes, lengths[0])):
+            self.__dict__.pop("_unsloth_tapes", None)
+            return
         base.commit(self, lengths)
         _replay_tapes(self.__dict__.pop("_unsloth_tapes", ()), lengths)
 
@@ -7915,9 +8270,9 @@ def _pathsum_verify_supported(language_model):
         return False
     tensor_units = nax.nax_available()
     if not tensor_units:
-        formats = {(getattr(p, "bits", None), getattr(p, "mode", None)) for p in language_model.model.modules()
-                   if isinstance(p, nn.Linear) or hasattr(p, "bits") and not isinstance(p, nn.QuantizedEmbedding)}
-        if formats != {(4, "affine")}:
+        modes = {getattr(p, "mode", None) for p in language_model.model.modules()
+                 if isinstance(p, nn.Linear) or hasattr(p, "bits") and not isinstance(p, nn.QuantizedEmbedding)}
+        if modes != {"affine"}:
             return False
     return (nax.kernel_probe_passed(_PATHSUM_PROBE_KEY, __name__, "probe_gdn_pathsum", attention.invariant_attention_available)
             and (not tensor_units or nax.kernel_probe_passed(
@@ -8033,21 +8388,61 @@ def _verify_gdn(self, layer, inputs, cache, route, with_states, qk_eps, l2 = Fal
         conv_state = mx.zeros((batch, K - 1, layer.conv_dim), dtype = inputs.dtype)
     conv_input = mx.concatenate([conv_state, mixed_qkv], axis = 1)
     cache.update_window(0, conv_input, K - 1, lengths = cache.lengths)
-    initial, dtype = cache[1], conv_input.dtype
-    pending = cache.__dict__.pop("_unsloth_pending", None)
-    retained_path = cache.__dict__.pop("_unsloth_pending_path", None)
+    dtype = conv_input.dtype
     tree = getattr(_VERIFY_STATE, "tree", None)
     sigmoid = getattr(layer.norm, "activation", None) == "sigmoid"
+    fits = all(t.dtype == dtype for t in (z, a, b)) and a.shape == b.shape == (batch, length, layer.num_v_heads)
+    pathsum = (_pathsum_rows(length) and K == 4 and _pathsum_head_layout(Hk, layer.num_v_heads)
+               and layer.A_log.dtype == layer.dt_bias.dtype == dtype == inputs.dtype and not l2 and not sigmoid)
+    deferred_store = getattr(_VERIFY_STATE, "deferred", None)
+    deferred = None if deferred_store is None else deferred_store.get(id(cache))
+    if deferred is not None:
+        _, _, d_replay, d_rows, _, _, d_path = deferred
+        initial = cache.cache[1]
+        key = (length, Hk, layer.num_v_heads, K, dtype, a.dtype, b.dtype, layer.A_log.dtype, layer.dt_bias.dtype,
+               getattr(initial, "dtype", None), qk_eps, layer.norm.eps, l2, sigmoid)
+        verdict = _VERIFY_GDN_VERDICTS.get(key)
+        _, pending_k, pending_v, pending_a, pending_b, A_log, dt_bias, pending_entry = d_replay.args
+        can_defer = (fits and verdict and _TAPE_VERDICTS.get(verdict)
+                     and (d_path is None or tree is not None or pathsum)
+                     and A_log is layer.A_log and dt_bias is layer.dt_bias and pending_k.dtype == dtype
+                     and (pending_a.dtype, pending_b.dtype) == (a.dtype, b.dtype))
+        if can_defer:
+            retained = (pending_k, pending_v, pending_a, pending_b, d_rows)
+            if tree is not None or pathsum:
+                retained = ((*retained[:4], d_rows, attention._invariant_depths(pending_k.shape[1]))
+                            if d_path is None else (*d_path[:4], d_rows, d_path[4]))
+            fold_key = (*key, *(("pathsum",) if pathsum else ()), retained[0].shape[1], tree is not None)
+            if _VERIFY_GDN_FOLDS.get(fold_key) is True:
+                cache.__dict__.pop("_unsloth_pending", None)
+                cache.__dict__.pop("_unsloth_pending_path", None)
+                block = lambda state: (
+                    conv_input, layer.conv1d.weight.reshape(layer.conv_dim, K), a, b, layer.A_log, layer.dt_bias, z,
+                    layer.norm.weight, qk_eps, layer.norm.eps, state, Hk)
+
+                def update(entry, steps):
+                    y, final, q, k, v, advanced = _verify_gdn_folded_block(
+                        *block(pending_entry), pending = retained, l2 = l2, sigmoid = sigmoid, tree = tree, pathsum = pathsum)
+                    replay = functools.partial(with_states, q, k, v, a, b, layer.A_log, layer.dt_bias, advanced,
+                                               use_kernel = True, state_steps = 0)
+                    _VERIFY_STATE.tapes.append(_VerifyTape(cache, 1, replay, None, folds = True, has_final = not pathsum))
+                    return y, final, mx.broadcast_to(final[:, None], (batch, steps, *final.shape[1:]))
+                output, _ = cache.update_recurrent(1, length, update)
+                if hasattr(cache, "advance"):
+                    cache.advance(length)
+                    self._helpers()._qwen3_5_advance_lengths_info(cache, length)
+                return self._linear(layer.out_proj, output.reshape(batch, length, -1))
+        _materialize_deferred(cache, deferred_store)
+    initial = cache[1]
+    pending = cache.__dict__.pop("_unsloth_pending", None)
+    retained_path = cache.__dict__.pop("_unsloth_pending_path", None)
     key = (length, Hk, layer.num_v_heads, K, dtype, a.dtype, b.dtype, layer.A_log.dtype, layer.dt_bias.dtype,
            getattr(initial, "dtype", None), qk_eps, layer.norm.eps, l2, sigmoid)
     verdict = _VERIFY_GDN_VERDICTS.get(key)
-    fits = all(t.dtype == dtype for t in (z, a, b)) and a.shape == b.shape == (batch, length, layer.num_v_heads)
     block = lambda state: (
         conv_input, layer.conv1d.weight.reshape(layer.conv_dim, K), a, b, layer.A_log, layer.dt_bias, z,
         layer.norm.weight, qk_eps, layer.norm.eps,
         mx.zeros((batch, layer.num_v_heads, Dv, layer.head_k_dim), mx.float32) if state is None else state, Hk)
-    pathsum = (_pathsum_rows(length) and K == 4 and _pathsum_head_layout(Hk, layer.num_v_heads)
-               and layer.A_log.dtype == layer.dt_bias.dtype == dtype == inputs.dtype and not l2 and not sigmoid)
     fused = lambda state: _verify_gdn_block(*block(state), l2 = l2, sigmoid = sigmoid, tree = tree, pathsum = pathsum)
     # A passed check holds the key of the replay its commit relies on.
     if fits and verdict and _TAPE_VERDICTS.get(verdict):
@@ -8644,6 +9039,56 @@ def _fit_threadgroup(error, dtype, gqa):
     return True
 
 
+_DENSE_SIMD_BITS = (3, 4, 5, 6, 8)
+
+
+def _dense_simd_weights(p, shape, dtype, *, bits = (4,)):
+    native = vars(type(p)).get("_unsloth_lane_native")
+    if (native is None or type(p) is not _lane_module_class(native)
+            or (native is not nn.QuantizedLinear and native.__call__ not in _ONE_ROW_STOCK_CALLS)
+            or p.training or "bias" in p
+            or not vars(p).get("_unsloth_lane_qmm") or _lane_low(p, shape[1])
+            or p.group_size not in matmul._LANE_GROUP_SIZES or p.bits not in bits or p.mode != "affine"):
+        return None
+    ready = vars(p).get("_unsloth_lane_qmm_ready", {}).get(_lane_ready_shape(shape))
+    w, scales, biases = p.get("weight"), p.get("scales"), p.get("biases")
+    if (ready is not None and type(w) is type(scales) is type(biases) is mx.array
+            and matmul._dense_simd_reader(w.shape[0], shape[-1], dtype, p.bits)
+            and ready[1] == (dtype, w.dtype, w.shape, scales.dtype, scales.shape, biases.dtype, biases.shape, p.group_size, p.bits, "affine")):
+        return w, scales, biases
+    return None
+
+
+_DENSE_BLOCK_PARTS = ("switch_mlp", "gate_proj", "up_proj", "down_proj")
+
+
+def _reads_stored(module, names):
+    """Whether attribute reads of these parts give the stored entries the gate and plan read, however the class resolves them."""
+    return all(getattr(module, name, None) is dict.get(module, name) for name in names)
+
+
+def _dense_simd_fits(layer, x):
+    if (x.ndim != 3 or x.shape[0] != 1 or x.dtype != mx.bfloat16
+            or not max(4, _LANE_LOW_ROWS) < x.shape[1] <= 8 or not getattr(_VERIFY_STATE, "serving", False)
+            or not getattr(_VERIFY_STATE, "lane", False) or getattr(_VERIFY_STATE, "lane_low", False)
+            or getattr(_VERIFY_STATE, "plain_decode", False) or getattr(_LANE_STATE, "native", False)):
+        return False
+    # The pinned verifier forward runs a block of these projections and no experts as SwiGLU, whatever its class.
+    block = dict.get(layer, "mlp")
+    if (layer.training or not _reads_stored(layer, ("mlp",)) or not isinstance(block, nn.Module) or block.training
+            or not _reads_stored(block, _DENSE_BLOCK_PARTS) or "switch_mlp" in block
+            or any(not isinstance(dict.get(block, name), nn.Module) for name in ("gate_proj", "up_proj", "down_proj"))):
+        return False
+    down = block.down_proj
+    w, bits = dict.get(down, "weight"), getattr(down, "bits", None)
+    if (type(w) is not mx.array or w.ndim != 2 or w.shape[0] != x.shape[-1]
+            or bits not in _DENSE_SIMD_BITS or (bits == 4 and not _dense_simd_norm_width(x.shape[-1], down.group_size))
+            or (bits != 4 and nax.nax_available()) or (w.shape[1] * 32) % bits != 0):
+        return False
+    return (_dense_simd_weights(down, (1, x.shape[1], w.shape[1] * 32 // bits), x.dtype, bits = _DENSE_SIMD_BITS) is not None
+            and _dense_simd_tables_available(down.group_size))
+
+
 def _exact_attention_faster(per_row, fused, clock = time.perf_counter):
     """Whether `fused()` beats `per_row()` by 5% on the median of three alternating runs, after one warm run of each."""
     mx.eval(per_row(), fused())
@@ -8665,10 +9110,15 @@ def _exact_verify_class(base, name, *cache_key):
     eligible = getattr(sys.modules.get("mlx_vlm.models.quantized_verifier"), "_can_optimized_affine_linear", None)
     if bindings is None or eligible is None:
         return None
+    norm_pins, ffn_pins = family.capabilities.get("verify_norm"), family.capabilities.get("verify_ffn")
+    norm_bindings = None if norm_pins is None else _resolved_bindings(norm_pins)
     native_entry = getattr(base, entry)
     tape_bindings = _resolved_bindings(_VERIFY_TAPE_CONTRACT if entry == "verify" else _CACHE_TAPE_CONTRACT)
     # A family's forward may inherit the pinned Qwen3.5 body.
     forward = getattr(sys.modules.get("mlx_vlm.models.qwen3_5.speculative_verifier"), "Qwen3_5BatchInvariantForward", None)
+    native_layer = getattr(forward, "_layer", None)
+    dense_simd_bindings = (_resolved_bindings({**ffn_pins, **_CONV_SILU_CONTRACT, **_NAX_QMM_CONTRACT})
+                           if ffn_pins is not None and native_layer is not None else None)
     gated_delta, kernels = getattr(base, "_gated_delta", None), sys.modules.get("mlx_vlm.models.qwen3_5.gated_delta")
     taped = None
     if (tape_bindings is not None and gated_delta is not None and kernels is not None
@@ -8790,6 +9240,8 @@ def _exact_verify_class(base, name, *cache_key):
 
     def taped_gated_delta(self, layer, inputs, mask, cache):
         if getattr(_VERIFY_STATE, "tapes", None) is None:
+            if (store := getattr(_VERIFY_STATE, "deferred", None)) is not None and id(cache) in store:
+                _materialize_deferred(cache, store)
             if (decode_bindings is not None and getattr(_VERIFY_STATE, "serving", False)
                     and _decode_gdn_fits(layer, inputs, mask, cache) and _bindings_intact(fused_bindings)
                     and _bindings_intact(decode_bindings) and _bindings_intact(tape_bindings)
@@ -8800,6 +9252,8 @@ def _exact_verify_class(base, name, *cache_key):
             qk_eps = qk_eps_of(layer)
             if qk_eps is not None:
                 return _verify_gdn(self, layer, inputs, cache, route, kernels.gated_delta_update_with_states, qk_eps, l2)
+        if (store := getattr(_VERIFY_STATE, "deferred", None)) is not None and id(cache) in store:
+            _materialize_deferred(cache, store)
         if getattr(_VERIFY_STATE, "tree", None) is not None:
             raise RuntimeError("a draft tree's gated delta layers need the fused verify block")
         return taped(self, layer, inputs, mask, cache)
@@ -8824,7 +9278,48 @@ def _exact_verify_class(base, name, *cache_key):
         return _verify_projection_rows(lambda: _verify_sliced(project, linears, x, eligible), linears, x)
 
     def submitted_layer(self, layer, hidden, mask, cache, *args):
-        hidden = base._layer(self, layer, _tree_head_rows(hidden, cache), mask, cache, *args)
+        hidden = _tree_head_rows(hidden, cache)
+        if (dense_simd_bindings and norm_bindings and base._layer is native_layer
+              and _dense_simd_fits(layer, hidden)
+              and _bindings_intact(norm_bindings) and _bindings_intact(dense_simd_bindings)):
+            mlp = layer.mlp
+            down = mlp.down_proj
+            if down.bits == 4:
+                # The tables follow the layer's down projection; a projection of another group size reads `normed`.
+                with _dense_simd_normalized(layer.input_layernorm, hidden, group_size = down.group_size) as (_, normed):
+                    residual = (self._gated_delta(layer.linear_attn, normed, mask, cache) if layer.is_linear else
+                                self._attention(layer.self_attn, normed, mask, cache, *args))
+                with _dense_simd_normalized(layer.post_attention_layernorm, hidden, residual,
+                                            group_size = down.group_size) as (merged, normed):
+                    gate, up = self._linears((mlp.gate_proj, mlp.up_proj), normed)
+                    weights = _dense_simd_weights(down, gate.shape, gate.dtype)
+                    answer = (_dense_simd_down(gate, up, merged, weights)
+                              if weights is not None and not getattr(_LANE_STATE, "native", False)
+                              and _bindings_intact(dense_simd_bindings) else None)
+                    hidden = (merged + self._linear(down, forward._feed_forward.__globals__["swiglu"](gate, up))
+                              if answer is None else answer)
+            else:
+                normed = layer.input_layernorm(hidden)
+                residual = (self._gated_delta(layer.linear_attn, normed, mask, cache) if layer.is_linear else
+                            self._attention(layer.self_attn, normed, mask, cache, *args))
+                post = layer.post_attention_layernorm
+                weight = post.get("weight") if type(post) is nn.RMSNorm else None
+                pair = (_fused_add_rms_norm(hidden, residual, weight, post.eps)
+                        if type(weight) is mx.array and _add_norm_verified(hidden.dtype, hidden.shape[-1]) else None)
+                if pair is None:
+                    merged = hidden + residual
+                    normed = post(merged)
+                else:
+                    merged, normed = pair
+                gate, up = self._linears((mlp.gate_proj, mlp.up_proj), normed)
+                weights = _dense_simd_weights(down, gate.shape, gate.dtype, bits = _DENSE_SIMD_BITS)
+                answer = (_dense_simd_down(gate, up, merged, weights, bits = down.bits)
+                          if weights is not None and not getattr(_LANE_STATE, "native", False)
+                          and _bindings_intact(dense_simd_bindings) else None)
+                hidden = (merged + self._linear(down, forward._feed_forward.__globals__["swiglu"](gate, up))
+                          if answer is None else answer)
+        else:
+            hidden = base._layer(self, layer, hidden, mask, cache, *args)
         if getattr(_VERIFY_STATE, "serving", False):
             try:
                 mx.async_eval(hidden)
@@ -8878,7 +9373,7 @@ def _exact_verify_class(base, name, *cache_key):
         methods["_layer"] = submitted_layer
     if held_model is not None:
         methods["_model"] = held_model
-        if name == "qwen4_exp":
+        if getattr(base, "_ple", None) is not None:
             methods["_ple"] = staged_ple
     if taped is not None:
         methods["_gated_delta"] = taped_gated_delta
@@ -9668,7 +10163,17 @@ def _lane_rows(module, x, bindings):
 
 
 def _verify_lane(p, x, bindings):
-    return _lane_rows(p, x, bindings) if getattr(_VERIFY_STATE, "lane", False) and x.ndim == 3 else None
+    if getattr(_VERIFY_STATE, "lane", False) and x.ndim == 3:
+        if (getattr(_VERIFY_STATE, "dense_simd_norm", None) is not None and x.shape[0] == 1
+                and x.dtype == mx.bfloat16 and 5 <= x.shape[1] <= 8
+                and not getattr(_LANE_STATE, "native", False) and _bindings_intact(bindings)):
+            weights = _dense_simd_weights(p, x.shape, x.dtype)
+            if weights is not None:
+                ys = matmul._lane_simd_dense(x.reshape(x.shape[1:]), [weights])
+                if ys is not None:
+                    return ys[0].reshape(1, x.shape[1], -1)
+        return _lane_rows(p, x, bindings)
+    return None
 
 
 def _verify_lanes(ps, x, bindings):
@@ -9684,6 +10189,8 @@ def _lane_projections(ps, x, bindings):
     K = x.shape[-1]
     M = x.size // K
     groups = {}
+    dense = getattr(_VERIFY_STATE, "dense_simd_norm", None)
+    operands = dense[1] if dense is not None and dense[0] is x else None
     for i, p in enumerate(ps):
         ready = (p.__dict__.get("_unsloth_lane_qmm_ready", {}).get(_lane_ready_key(p, x)) if p.__dict__.get("_unsloth_lane_qmm") else None)
         if ready is None or p.training or "bias" in p:
@@ -9693,12 +10200,21 @@ def _lane_projections(ps, x, bindings):
                 x.dtype, w.dtype, w.shape, scales.dtype, scales.shape, biases.dtype, biases.shape, p.group_size, p.bits, p.mode):
             reader = matmul.lane_qmms_reader(w.shape[0], K, p.group_size, p.bits, x.dtype, rows = M)
             if reader is not None:
+                if (operands is not None and isinstance(reader, tuple) and operands[0].shape[0] * p.group_size == K
+                        and p.bits == 4 and matmul._dense_simd_reader(w.shape[0], K, x.dtype)):
+                    reader = ("simd_table", reader.simdgroups)
                 groups.setdefault((p.group_size, p.bits, reader), []).append((i, (w, scales, biases)))
     served = {}
-    for (group_size, bits, _), group in groups.items():
-        if len(group) > 1:
-            ys = matmul.lane_qmms(x.reshape(M, K), [weight for _, weight in group], group_size, bits)
-            served.update({i: y.reshape(*x.shape[:-1], -1) for (i, _), y in zip(group, ys)})
+    for (group_size, bits, reader), group in groups.items():
+        if len(group) < 2:
+            continue
+        indices, weights = zip(*group)
+        flat = x.reshape(M, K)
+        ys = (matmul._lane_simd_dense(flat, weights, operands = operands)
+              if isinstance(reader, tuple) and reader[0] == "simd_table"
+              else matmul.lane_qmms(flat, weights, group_size, bits))
+        if ys is not None:
+            served.update({i: y.reshape(*x.shape[:-1], -1) for i, y in zip(indices, ys)})
     return served
 
 
@@ -10186,10 +10702,11 @@ class _TargetHeadFP32(nn.Module):
 
     def _served(self, p, x):
         """(output, whether the lane kernel produced it): the stock head's until x's shape is admitted."""
-        ready = p.__dict__.get("_unsloth_lane_qmm_ready", {}).get(x.shape)
+        shape = _lane_ready_shape(x.shape)
+        ready = p.__dict__.get("_unsloth_lane_qmm_ready", {}).get(shape)
         if ready is None:
             original = p(x)
-            ready = p.__dict__.get("_unsloth_lane_qmm_ready", {}).get(x.shape)
+            ready = p.__dict__.get("_unsloth_lane_qmm_ready", {}).get(shape)
             if ready is None:
                 return original, False
         w, scales, biases = p.get("weight"), p.get("scales"), p.get("biases")
@@ -11175,15 +11692,20 @@ def tree_commit(transaction, caches, path):
     rows, tapes = mx.array(path, mx.int32), transaction.__dict__.pop("_unsloth_tapes", ())
     windows = [cache._speculation["records"][0] for cache, *_ in tapes]
     transaction.abort()
-    gather = lambda x: mx.take(x, rows, axis = 1)
+    store = getattr(_VERIFY_STATE, "deferred", None)
     retained, taps = mx.array([len(path)], mx.uint32), {}
-    for (cache, index, replay, mask, _, _), (_, source, width) in zip(tapes, windows):
+    for (cache, index, replay, mask, folds, _), (_, source, width) in zip(tapes, windows):
         q, k, v, a, b, A_log, dt_bias, entry = replay.args
-        path_replay = functools.partial(replay.func, gather(q), gather(k), gather(v), gather(a), gather(b), A_log, dt_bias, entry,
-                                        **replay.keywords)
-        cache[index] = path_replay(mask = mask)[1]
-        cache._unsloth_pending = (cache[index], path_replay, retained)
-        cache._unsloth_pending_path = (k, v, a, b, rows)
+        path_info = (k, v, a, b, rows)
+        if not (folds and _install_deferred_replay(cache, index, replay, retained, mask, None, path_info)):
+            if store is not None:
+                store.pop(id(cache), None)
+            gather = lambda x: mx.take(x, rows, axis = 1)
+            path_replay = functools.partial(replay.func, gather(q), gather(k), gather(v), gather(a), gather(b), A_log, dt_bias, entry,
+                                            **replay.keywords)
+            cache[index] = path_replay(mask = mask)[1]
+            cache._unsloth_pending = (cache[index], path_replay, retained)
+            cache._unsloth_pending_path = path_info
         if width not in taps:   # built on the host, once: as arrays per layer they were most of the commit's GPU ops
             taps[width] = mx.array([*range(width), *(row + width for row in path)][-width:], mx.int32)
         cache[0] = mx.take(source, taps[width], axis = 1)
@@ -12054,7 +12576,8 @@ SPECULATIVE_FAMILIES = {
         gdn_layer = "Qwen3_5GatedDeltaNet", gdn_norm = "Qwen3_5RMSNormGated", gdn_contract = _VERIFY_GDN_CONTRACT,
         gdn_qk_eps = _qwen3_5_qk_eps, capabilities = {"attention": _EXACT_ATTENTION_CONTRACT, "lanes": {},
                                                        "invariant_attention": _INVARIANT_ATTENTION_CONTRACT,
-                                                       "tree_verify": _TREE_VERIFY_CONTRACT}),
+                                                       "tree_verify": _TREE_VERIFY_CONTRACT,
+                                                       "verify_norm": _VERIFY_NORM_CONTRACT, "verify_ffn": _VERIFY_FFN_CONTRACT}),
     "qwen4_exp": SpeculativeFamily(
         language = "mlx_vlm.models.qwen4_exp.language", target = "_QWEN4_BATCH_INVARIANT_FORWARD",
         module = "mlx_vlm.models.qwen4_exp.language", forward = "Qwen4ExpBatchInvariantForward",
@@ -12184,9 +12707,10 @@ def _warm_verify_moe(model):
             _VERIFY_STATE.serving, _VERIFY_STATE.plain_decode = outer
 
 
-def warm_inference(model, int8_prefill = None, ane_prefill = None, fast_verify = None):
+def warm_inference(model, int8_prefill = None, ane_prefill = None, fast_verify = None, *,
+                   verify_batch_size = 1, verify_max_width = None):
     """Generate two greedy tokens from a short prompt, so the first request skips the scopes' kernel builds and
-    first-use checks; checks keyed by a request's row count still run then."""
+    first-use checks."""
     speculates = getattr(model, "_unsloth_speculates", False)   # set by building a drafter for it
     with (inference_scopes(model, ("speculative",), int8_prefill = int8_prefill, ane_prefill = ane_prefill, fast_verify = fast_verify)
           if speculates else nullcontext()):
@@ -12199,6 +12723,10 @@ def warm_inference(model, int8_prefill = None, ane_prefill = None, fast_verify =
         from .speculative import warm_speculative_rounds
 
         warm_speculative_rounds(model)
+    if verify_batch_size > 1 and (speculates or verify_max_width is not None):
+        from .speculative import _warm_batched_verify
+
+        _warm_batched_verify(model, verify_batch_size, verify_max_width, fast_verify)
 
 
 def _warm_verify_gdn(model):

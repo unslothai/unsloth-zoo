@@ -217,7 +217,7 @@ def test_deeper_rounds_follow_fully_accepted_blocks_within_the_controllers_limit
     assert not engine._extension_streak
 
 
-def test_copy_candidates_keep_their_load_profile():
+def test_copy_candidates_scale_their_width_prior_to_served_steps():
     controller = DraftController(max_depth = 7)
     controller.copy_profile = {8: 0.01, 12: 1.0}
     controller.plain_cost[1] = _Ema(0.01, 2)
@@ -228,6 +228,10 @@ def test_copy_candidates_keep_their_load_profile():
     state.can_draft = False
     assert controller._round_at(12, [state]).rows == (RowPlan("copy", 11),)
     assert controller.round_seconds(controller._round_at(12, [state]), [state]) == 1.0
+    controller.verify_cost[1][8] = _Ema(0.02, 2)
+    assert controller._copy_seconds(1, 12) == 2.0
+    controller.verify_cost[1][12] = _Ema(0.03, 2)
+    assert controller._copy_seconds(1, 12) == 0.03
 
 
 def test_controller_prefers_plain_decoding_over_width_one_rounds():
@@ -1314,7 +1318,7 @@ def test_tree_budget_runs_the_widest_tree_until_measured_then_the_best_rate_and_
     for _ in range(near.MIN_SAMPLES):
         near.choose(), near.observe(16, [1, 2, 3, 4, 5, 6, 9], 3)
     assert near._rate(near.trees[8], 1.0, 8) > near._rate(near.chains[8], 0.58, 8) > near._rate(near.trees[16], 1.15, 16)
-    assert {near.choose() for _ in range(2 * near.PROBE_EVERY)} == {16}
+    assert {near.choose() for _ in range(16)} == {16}
     # Deep paths past rank 8 pay for the rows.
     for _ in range(4 * budget.MIN_SAMPLES):
         budget.observe(16, [1, 2, 9, 10, 11, 12, 13, 14], 2)
@@ -1324,8 +1328,28 @@ def test_tree_budget_runs_the_widest_tree_until_measured_then_the_best_rate_and_
     for _ in range(budget.MIN_SAMPLES):
         budget.observe(8, list(range(1, 15)), 14)
     assert budget.chains[8].value == 8
-    picks = [budget.choose() for _ in range(budget.PROBE_EVERY)]
-    assert picks.count(0) == budget.PROBE_EVERY - 1 and picks.count(8) == 1
+    assert 1 <= [budget.choose() for _ in range(budget.PROBE_SETTLED_EVERY)].count(8) <= 3
+    dip, shallow, deep = TreeBudget({8: 1.0, 16: 1.1}, {8: 2.0}, trained_rows = 8), [1, 2, 3], [1, 2, 3, 9, 10, 11]
+    for path in [deep] * 2 + [shallow] * (dip.MIN_SAMPLES - 2):
+        dip.choose(), dip.observe(16, path, 3)
+    assert [dip.choose() for _ in range(4)] == [8, 8, 8, 16]
+    dip.observe(16, deep, 3)
+    assert {dip.choose() for _ in range(8)} == {16}
+
+
+@pytest.mark.parametrize("settle_each_reply", [False, True])
+def test_sized_budget_retries_probes_before_pricing_their_first_use(settle_each_reply):
+    budget = SizedTreeBudget({3: 0.014, 5: 0.016}, settle_each_reply = settle_each_reply)
+    nodes = [(0.9, 1)] * 4
+    budget.reply_round(object())
+    for _ in range(1, budget.PROBE_EVERY):
+        assert budget.size(nodes) == 5
+        budget.observe(5, (), 0.016)
+    assert budget.size(nodes) == 3
+    budget.observe(3, (), 0.25, first_use = not settle_each_reply)
+    assert budget.samples[3] == 0 and budget.size(nodes) == 3
+    budget.observe(3, (), 0.014)
+    assert budget.samples[3] == 1 and list(budget._durations[3]) == pytest.approx([0.014])
 
 
 def test_a_sized_tree_budget_verifies_the_rows_its_lattice_pays_for():
@@ -1334,7 +1358,7 @@ def test_a_sized_tree_budget_verifies_the_rows_its_lattice_pays_for():
     # Confident nodes pay for every row; hopeless ones for none past the narrowest.
     assert budget.size([(0.9, 1), (0.9, 2), (0.9, 3), (0.9, 4)]) == 5
     assert budget.size([(0.1, 1), (0.01, 2), (0.01, 3), (0.01, 4)]) == 3
-    budget.pinned = 4   # while the load times a width, whatever the lattice
+    budget.pinned = 4
     assert budget.size([(0.9, 1), (0.9, 2), (0.9, 3), (0.9, 4)]) == 4 and budget.size([(0.9, 1)]) == 2
     budget.pinned = 0
     # At the rate rounds ran at, a poor lattice stops paying for the rows its own best ratio would take.
@@ -1342,39 +1366,51 @@ def test_a_sized_tree_budget_verifies_the_rows_its_lattice_pays_for():
     budget = SizedTreeBudget({3: 1.0, 5: 1.2})
     for cycle in range(budget.RATE_ROUNDS):
         assert budget.size(poor) == (5 if (cycle + 1) % budget.PROBE_EVERY else 3)   # every few rounds measure the other width
-        budget.observe(5, {1, 2, 3}, 1.2 * cycle)
+        budget.observe(5, {1, 2, 3}, 1.2)
     assert budget.size(poor) == 3 and budget.size(nodes) == 5
     assert budget.size([(0.5, 1), (0.5, 2), (0.37, 3), (0.37, 4)]) == 5   # pays at the wide rounds' rate, not at the narrow cycle's
     budget = SizedTreeBudget({3: 2.0, 5: 4.0})
     for cycle in range(budget.RATE_ROUNDS):
         assert budget.size(nodes) == (3 if (cycle + 1) % budget.PROBE_EVERY else 5)
-        budget.observe(3, set(), 2.0 * cycle)
+        budget.observe(3, set(), 2.0)
     assert budget.size(nodes) == 5
-    # Live cycles replace the load's price, a long gap is no cycle, and the rest scale with what replies measure.
     budget = SizedTreeBudget({3: 1.0, 4: 2.0, 5: 3.0})
-    budget.size(nodes)
-    for end in (0.0, 2.0, 100.0):
-        budget.observe(3, set(), end)
+    budget.observe(3, (), 2.0)
     assert budget.live[3].value == 2.0 and budget._cost(3) == 2.0 and budget._cost(5) == 6.0
     # Trees of the narrowest width are the floor, even when no wider one is on offer.
     assert SizedTreeBudget({3: 1.0}).size([(0.0, 1), (0.0, 2)]) == 3
     assert SizedTreeBudget({3: 1.0, 4: 1.0}).size([(0.9, 1)]) == 3
-    # Cycles that stay far above the load's price are cycles after all.
-    budget = SizedTreeBudget({3: 1.0})
-    for end in (4.0, 8.0, 12.0, 16.0):
-        budget.observe(3, set(), end)
-    assert budget.live[3].value is None
-    budget.observe(3, set(), 20.0)
-    assert budget.live[3].value == 4.0
-    budget.observe(3, set(), 40.0)
-    assert budget.live[3].value == 4.0 and budget.samples[3] == 1
     # Every width gets measured, often until each has its samples and rarely after; the rest stay the budget's choice.
     budget, picks = SizedTreeBudget({3: 1.0, 4: 1.0, 5: 1.0}), []
     for cycle in range(128):
         picks.append(budget.size([(0.9, 1), (0.9, 2), (0.9, 3), (0.9, 4)]))
-        budget.observe(picks[-1], {1, 2, 3, 4}, float(cycle))
+        budget.observe(picks[-1], {1, 2, 3, 4}, 1.0)
     assert [picks[round - 1] for round in range(8, 65, 8)] == [3, 4] * 4 and picks[127] == 3
     assert {pick for round, pick in enumerate(picks, 1) if round % 8 or round > 64 and round % 64} == {5}
+
+
+@pytest.mark.parametrize("frontier", [False, True])
+def test_sized_tree_budget_reprices_slow_short_replies(frontier):
+    budget = SizedTreeBudget({5: 1.0}, frontier = frontier, settle_each_reply = frontier)
+    for seconds in (0.010, 0.065):
+        for _ in range(16):
+            budget.reply_round(object())
+            for _ in range(4):
+                budget.size([(0.9, 1)] * 4)
+                budget.observe(5, (), seconds)
+        assert budget._cost(5) == pytest.approx(seconds)
+
+
+def test_deepened_cycle_prices_each_served_width():
+    controller = DraftController(max_depth = 4)
+    controller.trims, controller.deepened_profile = True, (1.0, {1: 0.9, 5: 1.1})
+    controller._deepened_baseline = (4, 0.02)
+    for width, seconds in ((5, 0.025), (1, 0.009), (5, 0.025), (5, 0.030)):
+        controller._deepened_pending = (1, 1)
+        plan = RoundPlan("round", rows = (RowPlan("draft", width - 1),), trim = True, controller_depth = 1)
+        controller.observe_cycle(plan, (), seconds)
+    assert controller._deepened_seconds(None, 1) == pytest.approx(0.009)
+    assert 0.025 < controller._deepened_seconds(None, 5) < 0.030
 
 
 def test_tree_calibration_refits_each_depth_from_the_children_of_accepted_rows():
@@ -1418,27 +1454,6 @@ def test_tree_calibration_refits_each_depth_from_the_children_of_accepted_rows()
             assert promised < 0.5 and (round_ < calibration.REFIT_EVERY or abs(promised - 0.25) < 0.03), (round_, promised)
 
 
-def test_a_sized_budget_times_no_cycle_across_replies_of_one_round():
-    budget = SizedTreeBudget({3: 1.0})
-    for at in range(6):
-        reply = object()
-        budget.reply_round(reply)
-        budget.observe(3, set(), 60.0 * at)
-    assert budget.live[3].value is None
-    budget.reply_round(reply)
-    budget.observe(3, set(), 300.5)
-    assert budget.live[3].value == 0.5
-    # A reply's long gaps do not count toward the next reply's.
-    budget, first, second = SizedTreeBudget({3: 1.0}), object(), object()
-    budget.reply_round(first)
-    for at in range(4):
-        budget.observe(3, set(), 60.0 * at)
-    budget.reply_round(second)
-    budget.observe(3, set(), 240.0)
-    budget.observe(3, set(), 300.0)
-    assert budget.live[3].value is None
-
-
 def test_a_sized_budget_hands_the_controller_poor_drafts():
     controller = DraftController(max_depth = 7)
     controller.trims = True
@@ -1454,23 +1469,34 @@ def test_a_sized_budget_hands_the_controller_poor_drafts():
         plan = RoundPlan("round", rows = (RowPlan("draft", 7),), split = True, trim = True)
         return engine._tree_plan(plan, [RowState(stats)]).tree, draft.tree_rows
 
-    def reply(rate):
-        stats = controller.new_reply()
+    def reply(rate, stats = None):
+        stats = controller.new_reply() if stats is None else stats
         for position in range(7):
             stats.draft[position].value = rate
             stats.draft_seen[position] = True
         return stats
 
-    sized, good, poor = SizedTreeBudget({3: 1.0, 8: 1.0}), reply(0.8), reply(0.3)
+    sized, dense, good, poor = SizedTreeBudget({3: 1.0, 8: 1.0}), TreeBudget({8: 1.0}, {8: 1.0}), reply(0.8), reply(0.3)
     assert good.expected(RowPlan("draft", 7)) > 2 > poor.expected(RowPlan("draft", 7))
     assert planned(sized, good) == (8, 8) and planned(sized, poor) == (0, 0)
-    # Only a sized budget, whose rounds would otherwise never reach the controller.
-    assert planned(TreeBudget({8: 1.0}, {8: 1.0}), poor) == (8, 8)
+    assert planned(dense, good) == (8, 8) and planned(dense, poor) == (0, 0)
     # Drafts recovering in a later round win the row back.
     for position in range(7):
         poor.draft[position].value = 0.8
-    assert planned(sized, poor) == (8, 8)
-
+    assert planned(sized, poor) == (8, 8) and planned(dense, poor) == (8, 8)
+    from unsloth_zoo.mlx import speculative
+    for remaining, expected in ((64, (8, 8)), (2, (0, 2))):
+        fresh = DraftController(max_depth = 7)
+        row = speculative._Row(speculative.EngineRow(None, 1, [1, 2], max_tokens=remaining + 1), fresh)
+        reply(0.8, row.state.stats)
+        row.draft = SimpleNamespace(ready=True, tree_rows=0, prefetched_tree=None)
+        engine = _bare_engine(SpeculativeEngine, controller=fresh, cache=[], _rows=[row],
+                              lm=SimpleNamespace(_unsloth_tree_verify=True),
+                              drafter=SimpleNamespace(trained_depth=7, tree_budget=TreeBudget({8: 1.0}, {8: 1.0})))
+        seen, calls = [], []
+        row.proposer.propose = lambda toks, n, c=calls: c.append(1) or [7, 8]
+        engine._round = lambda plan, states: seen.append((plan.tree, plan.tree or plan.width, row.draft.tree_rows, states[0].copy_available)) or [row.take([2, 3])]
+        assert next(engine.step()).tokens == [2, 3] and seen == [(*expected, expected[0], 0 if expected[0] else 2)] and bool(calls) == (not expected[0])
 
 
 def test_a_controller_capped_below_the_drafters_trained_depth_keeps_its_chain():
@@ -1492,3 +1518,30 @@ def test_a_controller_capped_below_the_drafters_trained_depth_keeps_its_chain():
         assert not plan.tree and draft.tree_rows == 0
     plan, draft = plan_for(DraftController(max_depth = 7))
     assert plan.tree == 8 and draft.tree_rows == 8
+
+
+@pytest.mark.parametrize("mode", ["prime", "long", "no_budget", "sampled", "custom", "short"])
+def test_initial_tree_finishes_before_first_token_only_when_eligible(monkeypatch, mode):
+    from unsloth_zoo.mlx import speculative as s
+    mx, budget, evaluated, drafter = s.mx, TreeBudget({8: 1.0, 16: 2.5}, {8: 2.0}), [], object.__new__(s.ContextDrafter)
+    [budget.observe(16, [1, 2], 2) for _ in range(TreeBudget.MIN_SAMPLES)]
+    drafter.__dict__.update(model=SimpleNamespace(make_cache=lambda: []), _draft=SimpleNamespace(), max_lag=4,
+                            trained_depth=7, extended_depth=7, _selector=None, tree_budget=None if mode == "no_budget" else budget)
+    def tree(anchor, context, cache, rows, scan):
+        assert context.shape[1] <= 1 or drafter.start([1], context[:, :1], anchor)[0].prefetched_tree is None
+        return SimpleNamespace(tokens=mx.arange(rows) + context.sum())
+    drafter._tree, evaluate, controller = tree, mx.eval, DraftController(max_depth=7)
+    monkeypatch.setattr(mx, "eval", lambda x, *xs: (evaluate(x, *xs), evaluated.append(x.tolist())))
+    if mode == "custom": controller.plan = controller.plan
+    (draft := s.SpeculativeDraft(controller, drafter)).prepare([1, 1], s.SamplingParams(temperature=0.5 if mode == "sampled" else 0))
+    primed = {"prime": [list(range(8, 16))], "long": [list(range(16, 24))]}.get(mode)
+    if not primed: drafter.features = lambda _: (_ for _ in ()).throw(RuntimeError("late features"))
+    rounds = draft.rounds(SimpleNamespace(_unsloth_tree_verify=True), [], mx.array([1, 1]), mx.array(9), None,
+                          SimpleNamespace(hidden_states=[mx.ones((1, 4 if mode == "long" else 2, 4))]), max_tokens=2 if mode == "short" else 32)
+    monkeypatch.setattr(s.SpeculativeEngine, "step", lambda e, waiting=None: iter([SimpleNamespace(tokens=[(row := e._rows[0].draft).prefetched_tree is e.drafter.tree(row, 8)], draft_n=0, draft_n_accepted=0)]))
+    assert next(rounds) == (9, None) and evaluated == (primed or []) and budget._since_wide == 0
+    assert next(rounds) == (True, None) if primed else pytest.raises(RuntimeError, next, rounds).match("late features")
+    if mode == "prime":
+        from unsloth_zoo.mlx import inference as I; evals, pushed, prepped, c_arr = [], [], [], mx.zeros((1,))
+        [monkeypatch.setattr(*p, raising=False) for p in ((s.ContextDrafter, "push", lambda self, d, t, h: pushed.append(h)), (I, "draft_tree_accept", lambda tr, tgt: (mx.array([0, 1], mx.int32), mx.array([1, 1], mx.int32))), (I, "tree_commit", lambda tx, c, r: None), (mx, "async_eval", lambda *a: evals.append(a)), (drafter, "tree_budget", None), (drafter, "tree_calibration", None), (drafter, "tree", lambda d, n: SimpleNamespace(tokens=mx.array([5, 6]), rank=mx.array([0, 1]), block=None)), (drafter, "predraft", lambda *a: None), (drafter, "prefetch", lambda *a: None))]
+        assert [(evals.clear(), pushed.clear(), prepped.clear(), (ctrl := DraftController(max_depth=7)), ov and setattr(ctrl, "plan", ctrl.plan), _bare_engine(SpeculativeEngine, _rows=[SimpleNamespace(pending=5, emitted=0, finished=done, draft_n=0, draft_n_accepted=0, draft=SimpleNamespace(predrafted=pre), logprobs=lambda l: l, draw=lambda l, e: (mx.array([6, 7], mx.int32), None), take=lambda t, sc: t)], controller=ctrl, drafter=drafter, _stream=mx.default_stream(mx.default_device()), cache=[SimpleNamespace(state=[c_arr])], draft_cache=[SimpleNamespace(state=[c_arr])] if dc else None, _exact=ex, _verify=lambda x: (mx.zeros((1, 2, 8)), mx.ones((1, 2, 4)), SimpleNamespace(abort=lambda: None)), _prepare_next_plan=lambda: prepped.append(1))._tree_round(RoundPlan("round", rows=(RowPlan("draft", 7),), tree=2), [RowState(ctrl._reply_stats())]), (None if pushed[0] is None else pushed[0].shape, any(isinstance(a[0], list) and a[0][0][0] is c_arr for a in evals), len(evals), len(prepped)))[-1] for done, ex, dc, pre, ov in ((False, True, False, object(), False), (True, True, False, object(), False), (False, False, False, None, False), (False, True, True, object(), True))] == [(None, False, 2, 0), (None, True, 3, 0), ((2, 4), True, 3, 0), (None, True, 3, 1)]
