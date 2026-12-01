@@ -190,3 +190,30 @@ def test_routed_decode_captures_in_a_cuda_graph(fmt):
         graph.replay()
         torch.cuda.synchronize()
     torch.testing.assert_close(out, want, atol = 2e-2, rtol = 2e-2)
+
+
+def test_routed_decode_honours_the_learned_chunk_budget(monkeypatch):
+    E, N, K = 32, 128, 256
+    param = _stack("nvfp4", E, N, K)
+    counts, rows = _routing(E, 2, 4)
+    x = torch.randn((rows, K), device = "cuda", dtype = torch.bfloat16)
+    monkeypatch.setattr(mse, "_CHUNK_BUDGET", {})
+    with torch.no_grad():
+        want = mse._chunked_grouped_mm(x, param, counts, None, torch.bfloat16, True)
+    real = mse._dequantize_experts_by_id
+
+    def oom(*args, **kwargs):
+        raise torch.cuda.OutOfMemoryError("routed experts do not fit")
+
+    monkeypatch.setattr(mse, "_dequantize_experts_by_id", oom)
+    before = mse.ACTIVE_DEQUANT_STATS["calls"]
+    with torch.no_grad():
+        out = mse._chunked_grouped_mm(x, param, counts, None, torch.bfloat16, True)
+    # The failed routed decode lowers the budget below its size; the chunked path answers, and later calls skip it.
+    budget = mse._CHUNK_BUDGET[x.device.index][0]
+    assert budget < rows * N * K * 2
+    monkeypatch.setattr(mse, "_dequantize_experts_by_id", real)
+    with torch.no_grad():
+        again = mse._chunked_grouped_mm(x, param, counts, None, torch.bfloat16, True)
+    assert mse.ACTIVE_DEQUANT_STATS["calls"] == before
+    assert torch.equal(out, want) and torch.equal(again, want)

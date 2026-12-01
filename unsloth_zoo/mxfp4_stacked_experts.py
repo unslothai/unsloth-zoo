@@ -140,10 +140,11 @@ def _packed_expert_bytes(param):
     return (param.data.numel() * param.data.element_size() + scales.numel() * scales.element_size()) / E
 
 
-def _active_grouped_mm(inputs, param, counts, dtype, transpose, out_dim):
+def _active_grouped_mm(inputs, param, counts, dtype, transpose, out_dim, budget = None):
     """Few rows: decode only as many experts as there are rows (every routed one), not the dense (E, N, K) stack.
-    Taken only when those experts' dense rows plus their gathered packed bytes stay within 7/8 of the dense stack.
-    None when it does not apply or the smaller stack still does not fit."""
+    Taken only when those experts' dense rows plus their gathered packed bytes stay within 7/8 of the dense stack
+    and within the chunk budget (``budget`` = the learned one). None when it does not apply or does not fit; a
+    failed allocation lowers the learned budget so later calls (and a graph capture after warm-up) skip it."""
     M = inputs.shape[0]
     E = param._original_shape[0]
     if not (0 < M < E and _active_dequant_enabled()):
@@ -153,7 +154,7 @@ def _active_grouped_mm(inputs, param, counts, dtype, transpose, out_dim):
     dense = _expert_bytes(param, dtype)
     if 8 * M * (dense + _packed_expert_bytes(param)) > 7 * E * dense:
         return None
-    if M * dense > _chunk_bytes():
+    if M * dense > (_chunk_bytes() if budget is None else budget):
         return None
     try:
         experts, sub_counts = _active_experts(counts, M)
@@ -166,6 +167,7 @@ def _active_grouped_mm(inputs, param, counts, dtype, transpose, out_dim):
     except torch.cuda.OutOfMemoryError:
         if _tracing_or_capturing(inputs.device):
             raise
+        _CHUNK_BUDGET[inputs.device.index] = [max(1, M // 2) * dense, _CHUNK_RETRY_CALLS, M * dense]
         return None
     if not torch.compiler.is_compiling():
         ACTIVE_DEQUANT_STATS["calls"] += 1
@@ -201,9 +203,11 @@ def _chunked_grouped_mm(inputs, param, counts, ends, dtype, transpose):
         return mxfp4_grouped_matmul(inputs, param.data, _scales(param), counts, trans = not transpose)
     if adaptive and ends is None:
         # Host offsets are not read yet, so only sync-free routed-expert selection applies.
-        result = _active_grouped_mm(inputs, param, counts, dtype, transpose, out_dim)
+        result = _active_grouped_mm(inputs, param, counts, dtype, transpose, out_dim, budget)
         if result is not None:
             return result
+        state = _CHUNK_BUDGET.get(device.index)
+        budget = None if state is None else state[0]
     step = _experts_per_chunk(param, dtype, budget)
     ends_device = None
     active = None
