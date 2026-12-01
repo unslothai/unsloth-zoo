@@ -1924,6 +1924,38 @@ def _vllm_fp8_moe_contract(routed, w13, w2, where):
 pass
 
 
+def _vllm_moe_local_expert_count(routed, n_experts, where):
+    """Experts this vLLM engine holds: all of them, or under expert parallel (enable_expert_parallel) this
+    rank's contiguous block [ep_rank * E / ep, (ep_rank + 1) * E / ep), the only placement Unsloth's expert
+    parallel shares (it shards experts the same way). Any other expert map is refused."""
+    manager = getattr(routed, "expert_map_manager", None)
+    use_ep = bool(getattr(manager, "use_ep", False)) or bool(getattr(routed, "use_ep", False))
+    if not use_ep:
+        return n_experts
+    ep_size, ep_rank = getattr(manager, "ep_size", None), getattr(manager, "ep_rank", None)
+    local = getattr(routed, "local_num_experts", None)
+    expert_map = getattr(routed, "_expert_map", None)
+    ok = (
+        isinstance(ep_size, int) and isinstance(ep_rank, int) and isinstance(local, int)
+        and ep_size > 1 and n_experts % ep_size == 0 and local == n_experts // ep_size
+        and getattr(routed, "global_num_experts", n_experts) == n_experts
+        and str(getattr(routed, "expert_placement_strategy", "linear")) == "linear"
+        and isinstance(expert_map, torch.Tensor) and expert_map.numel() == n_experts
+    )
+    if ok:
+        want = torch.full((n_experts,), -1, dtype = torch.int64)
+        want[ep_rank * local : (ep_rank + 1) * local] = torch.arange(local)
+        ok = torch.equal(expert_map.detach().to("cpu", torch.int64), want)
+    if not ok:
+        raise NotImplementedError(
+            f"Unsloth: vLLM's expert parallel layout of {where} (ep size {ep_size}, rank {ep_rank}, {local} of "
+            f"{n_experts} experts, placement {getattr(routed, 'expert_placement_strategy', None)}) is not the "
+            "contiguous split Unsloth's expert parallel uses; set fast_inference = False."
+        )
+    return local
+pass
+
+
 def _vllm_moe_routed_weights(experts, where, config = None, gated = True):
     """Shape / backend checks shared by every scheme. Only TRITON / BATCHED_TRITON keep HF's layout for
     16-bit experts; some rewrites keep the shape (TRT-LLM padding, AITER)."""
@@ -1958,6 +1990,7 @@ def _vllm_moe_routed_weights(experts, where, config = None, gated = True):
         # Latent MoE (Nemotron-3 Super / Ultra) runs the experts at moe_latent_size
         hidden = getattr(config, "moe_latent_size", None) or getattr(config, "hidden_size", None)
         if isinstance(n_experts, int) and isinstance(inter, int) and isinstance(hidden, int):
+            n_experts = _vllm_moe_local_expert_count(routed, n_experts, where)
             expected = (n_experts, (2 if gated else 1) * inter, hidden)
     if backend not in (None, "TRITON", "BATCHED_TRITON") or w13.dim() != 3 or w2.dim() != 3 \
         or w13.shape[0] != w2.shape[0] \
