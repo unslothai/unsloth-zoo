@@ -202,13 +202,17 @@ def _staged_forward_rows(inputs):
     return rows
 
 
+def _simd_matrix_gpu():
+    return nax._gpu_generation() is not None and not nax._nax_gpu()
+
+
 @functools.cache
 def _staged_submit_window():
     if mx.__version__ != "0.32.5":
         return 0
     if not mx.metal.is_available():
         return 0
-    if mx.device_info().get("architecture") != "applegpu_g15s":
+    if not _simd_matrix_gpu():
         return 0
     return _STAGED_SUBMIT_ROOTS
 
@@ -2010,7 +2014,7 @@ def _qwen4_stream_down_source(reuse = 1):
 @functools.cache
 def _qwen4_stream_kernels():
     if (mx.__version__ != "0.32.5" or not mx.metal.is_available()
-            or mx.device_info().get("architecture") != "applegpu_g15s"):
+            or not _simd_matrix_gpu()):
         return None
     try:
         header = _qwen4_stream_header()
@@ -4968,7 +4972,7 @@ METAL_FUNC void plain_qmv(const device T* x, const device uint* w, const device 
 @functools.cache
 def _plain_moe_kernels(rows = False):
     if (mx.__version__ != "0.32.5" or not mx.metal.is_available()
-            or mx.device_info().get("architecture") != "applegpu_g15s"):
+            or not _simd_matrix_gpu()):
         return None
     try:
         seen = set()
@@ -6142,11 +6146,23 @@ def _lane_ready_shape(shape):
     return (shape, "nax") if nax.nax_available() else shape
 
 
+def _lane_ready_key(module, x):
+    shape = _lane_ready_shape(x.shape)
+    if not matmul.fast_lane_verify.get() or x.ndim < 2 or not (K := x.shape[-1]):
+        return shape
+    w = module.get("weight")
+    if not isinstance(w, mx.array) or w.ndim != 2:
+        return shape
+    reader = matmul._lane_code_reader(x.size // K, w.shape[0], K, module.group_size, module.bits, x.dtype)
+    return (shape, reader) if reader == "codes_guarded" else shape
+
+
 def _nax_small_m_qmm(module, x, bindings, route = None, rows = None):
     """The small-row kernel's result for this call, or None when it takes the native call."""
     route = route or module._unsloth_nax_qmm_route
     # A verified shape for this weight layout skips the checks (they cost more host time than a few rows save).
-    ready = module.__dict__.get(f"_unsloth_{route.state}_ready", {}).get(_lane_ready_shape(x.shape) if route is _LANE_QMM_ROUTE else x.shape) if type(x) is mx.array else None
+    shape = (_lane_ready_key(module, x) if route is _LANE_QMM_ROUTE else x.shape) if type(x) is mx.array else None
+    ready = module.__dict__.get(f"_unsloth_{route.state}_ready", {}).get(shape)
     if ready is not None and not module.training and _bindings_intact(bindings):
         w, scales, biases = module.get("weight"), module.get("scales"), module.get("biases")
         if (type(w) is type(scales) is type(biases) is mx.array and ready[1] == (
@@ -6172,7 +6188,8 @@ def _nax_small_m_qmm(module, x, bindings, route = None, rows = None):
         return None
     # Every kernel variant a call can select is checked on its own first use; a ragged row count
     # selects the bounds-checked one.
-    geometry = (matmul.lane_qmm_geometry(M, N, K, group_size, bits = bits, dtype = x.dtype) if route is _LANE_QMM_ROUTE else route.call("_geometry", M, N, K, group_size))
+    geometry = (matmul.lane_qmm_geometry(M, N, K, group_size, bits = bits, dtype = x.dtype)
+                if route is _LANE_QMM_ROUTE else route.call("_geometry", M, N, K, group_size))
     key = (route.tag, N, K, bits, group_size, x.dtype, geometry, M % geometry[0] == 0)
     verified = _NAX_QMM_VERIFIED.get(key)
     if verified is False:
@@ -6209,8 +6226,7 @@ def _nax_small_m_qmm(module, x, bindings, route = None, rows = None):
                            group_size, x.dtype)
     if not verified:
         return None
-    ready_key = _lane_ready_shape(x.shape) if route is _LANE_QMM_ROUTE else x.shape
-    module.__dict__.setdefault(f"_unsloth_{route.state}_ready", {})[ready_key] = (
+    module.__dict__.setdefault(f"_unsloth_{route.state}_ready", {})[_lane_ready_key(module, x) if route is _LANE_QMM_ROUTE else x.shape] = (
         M, (x.dtype, w.dtype, w.shape, scales.dtype, scales.shape, biases.dtype, biases.shape, group_size, bits,
             module.mode))
     return routed.reshape(*x.shape[:-1], N)
@@ -10176,7 +10192,7 @@ def _lane_projections(ps, x, bindings):
     dense = getattr(_VERIFY_STATE, "dense_simd_norm", None)
     operands = dense[1] if dense is not None and dense[0] is x else None
     for i, p in enumerate(ps):
-        ready = p.__dict__.get("_unsloth_lane_qmm_ready", {}).get(_lane_ready_shape(x.shape)) if p.__dict__.get("_unsloth_lane_qmm") else None
+        ready = (p.__dict__.get("_unsloth_lane_qmm_ready", {}).get(_lane_ready_key(p, x)) if p.__dict__.get("_unsloth_lane_qmm") else None)
         if ready is None or p.training or "bias" in p:
             continue
         w, scales, biases = p.get("weight"), p.get("scales"), p.get("biases")
@@ -10413,11 +10429,20 @@ def fast_verify_checkpoint_available(model_dir):
 def lane_tile_rows(model) -> int:
     """The row tile (8 or 16) of the covered quantized weights that hold most of the weight bits; 0 if none."""
     weight_bits = {8: 0, 16: 0}
-    for module in _lane_coverage(model, None)[3]:
-        if isinstance(module, nn.QuantizedEmbedding):  # a lookup table; a tied head is one matrix, not the bulk
-            continue
-        N, K = _nax_qmm_shape(module, _LANE_QMM_ROUTE)
-        weight_bits[16 if matmul._lane_tensor_units(N, module.bits) else 8] += N * K * module.bits
+    fast = _fast_verify_decision(model) and _LANE_LOW_ROWS < matmul._LANE_TENSOR_ROWS
+    scope = matmul.fast_lane_verify.set(fast)
+    try:
+        for module in _lane_coverage(model, None)[3]:
+            if isinstance(module, nn.QuantizedEmbedding):
+                continue
+            N, K = _nax_qmm_shape(module, _LANE_QMM_ROUTE)
+            wide = matmul._lane_tensor_units(N, module.bits) or (
+                fast
+                and matmul._lane_code_reader(16, N, K, module.group_size, module.bits, module.scales.dtype) is not None
+            )
+            weight_bits[16 if wide else 8] += N * K * module.bits
+    finally:
+        matmul.fast_lane_verify.reset(scope)
     return 0 if not any(weight_bits.values()) else 16 if weight_bits[16] > weight_bits[8] else 8
 
 
@@ -10447,9 +10472,7 @@ def _lane_coverage(model, modules):
 @contextmanager
 def row_invariant_lane_projections(model, *, _modules = None):
     """Fast Verify, in speculative calls: every affine 2- to 8-bit projection called with more than `_LANE_LOW_ROWS`
-    and up to 32 rows, in decode steps, heads and verify blocks alike, runs on the `matmul.lane_qmm` kernel, whose rows
-    do not depend on the call; fewer rows keep stock's arithmetic on the exact verifier's routes. Output is not default
-    decoding's and may depend on row counts. Each shape is checked against stock on first use and a subprocess probe
+    and up to 32 rows runs on `matmul.lane_qmm`; larger verify blocks may pick another reader. Each shape is checked against stock on first use and a subprocess probe
     gates the kernel; `UNSLOTH_MLX_LANE_QMM=0` turns the mode off with it, `UNSLOTH_MLX_FAST_VERIFY_LOW_ROWS=0` puts
     every row count on the kernel, and other, training and distributed models keep their methods.
     """
@@ -10768,7 +10791,7 @@ _SPARSE_DFLASH2_CONTRACT = {_DFLASH2: {
 
 def _sparse_head_shape(head):
     if (type(head) not in (nn.QuantizedLinear, _lane_module_class(nn.QuantizedLinear))
-            or head.training or "bias" in head or head.bits not in (4, 8) or head.mode != "affine"
+            or head.training or "bias" in head or head.bits not in matmul._LANE_BITS or head.mode != "affine"
             or head.group_size not in matmul._LANE_GROUP_SIZES):
         return None
     w, scales, biases = (head.get(name) for name in ("weight", "scales", "biases"))
@@ -11709,7 +11732,8 @@ def tree_verify_matches(engine, width = 4) -> bool:
             transaction.abort()
         return logits[0]
 
-    same = lambda x, y: x.dtype == y.dtype and mx.array_equal(x.view(mx.uint8), y.view(mx.uint8)).item()
+    def same(x, y):
+        return x.shape == y.shape and x.dtype == y.dtype and mx.array_equal(x.view(mx.uint8), y.view(mx.uint8)).item()
     rows, path = _gdn_chain_path(width)
     none = mx.full((width,), -1, mx.int32)
     chain = TreeBlock(rows, path, none, none)
@@ -11725,10 +11749,12 @@ def tree_verify_matches(engine, width = 4) -> bool:
         if not same(straight, verify(tokens, chain)):
             return False
         tree = verify(tokens, forked)
+        if not same(tree[:split], straight[:split]):
+            return False
         branch = [pending, *tokens[split:], *tokens[1:split]]
         if width == 4 and width <= _LANE_LOW_ROWS:
             branch.pop()  # Preserve the short fork's three-row reference.
-        return same(tree[:split], straight[:split]) and same(tree[split:], verify(branch)[1:1 + width - split])
+        return same(tree[split:], verify(branch)[1:1 + width - split])
     except (RuntimeError, ValueError) as error:
         _unless_failed_buffer(error)
         return False

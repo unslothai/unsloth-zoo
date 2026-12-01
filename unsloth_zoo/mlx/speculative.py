@@ -1957,6 +1957,17 @@ class SpeculativeEngine:
         return mx.concatenate([token for token, _ in drawn]), scores, self._hidden(out)
 
     def _verify(self, inputs: mx.array):
+        if getattr(self.lm, "_unsloth_lane_verify_scopes", 0) and inputs.size > 8 and not self.lm.training:
+            from .matmul import fast_lane_verify
+
+            scope = fast_lane_verify.set(True)
+            try:
+                return self._verify_block(inputs)
+            finally:
+                fast_lane_verify.reset(scope)
+        return self._verify_block(inputs)
+
+    def _verify_block(self, inputs: mx.array):
         if self._exact:
             out = self.lm(inputs, cache = self._cache, speculative_verify = True, **{"capture_layer_ids": [], **self._kwargs()})
             return out.logits, self._hidden(out), out.gdn_states

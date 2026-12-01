@@ -3347,23 +3347,27 @@ def test_a_dflash2_drafter_convolves_and_selects_its_drafts_bit_for_bit_in_fewer
     assert conv.prepare(hidden)[0] == "native" and selector.select(hidden, logits, anchors, greedy) == "native"
 
 
-@pytest.mark.parametrize("bits,dtype", [(4, mx.bfloat16), (8, mx.bfloat16), (4, mx.float16), (8, mx.float16)])
+@pytest.mark.parametrize("bits,dtype", [(4, mx.bfloat16), (8, mx.bfloat16), (4, mx.float16), (8, mx.float16),
+                                        (2, mx.bfloat16), (3, mx.float16), (5, mx.bfloat16), (6, mx.float16)])
 def test_sparse_draft_head_refines_each_shortlisted_row(monkeypatch, bits, dtype):
     import mlx.nn as nn
     from unsloth_zoo.mlx import inference, matmul
     readers, lane_qmm = [], matmul.lane_qmm
     monkeypatch.setattr(matmul, "lane_qmm", lambda *args, **kwargs: readers.append(kwargs["reader"]) or lane_qmm(*args, **kwargs))
-    for group_size, N in itertools.product((64, 128), (8200, 8224, 16416)):
+    for group_size, N in itertools.product((32, 64, 128), (8200, 8224, 16416)):
         K = 256
         head = nn.QuantizedLinear(K, N, bias = False, group_size = group_size, bits = bits).eval()
         head.set_dtype(dtype)
         weight = mx.dequantize(head.weight, head.scales.astype(mx.float32), head.biases.astype(mx.float32), group_size = group_size, bits = bits)
         shape = inference._sparse_head_shape(head)
         hidden = mx.random.normal((2, 3, K), key = mx.random.key(17)).astype(dtype)
+        fixed_ids = mx.broadcast_to(mx.array([0, N - 1, 7, 7], dtype = mx.uint32), (6, 4))
         for sign in (-1, 1):
             changed = mx.concatenate([hidden[:1], hidden[1:] * sign], axis = 0)
             ids, values = inference._sparse_head_candidates(head, changed, shape)
             flat = changed.reshape(-1, K)
+            fixed_values = matmul._lane_indexed(flat, head.weight, head.scales, head.biases, fixed_ids, group_size, bits)
+            ids, values = mx.concatenate([ids, fixed_ids], axis = 1), mx.concatenate([values, fixed_values], axis = 1)
             expected = mx.sum(flat[:, None].astype(mx.float32) * weight[ids].astype(mx.float32), axis = -1)
             magnitude = mx.sum(mx.abs(flat[:, None].astype(mx.float32) * weight[ids].astype(mx.float32)), axis = -1)
             assert values.dtype == dtype and mx.all(ids < N)
@@ -3390,8 +3394,14 @@ def test_radix_shortlist_keeps_the_top_columns_and_the_lowest_tied_ones(dtype):
                 mx.where(mx.arange(N)[None] % 5 == 0, mx.array(float("nan"), dtype = dtype), base),
                 mx.where(mx.arange(N)[None] % 7 == 0, mx.array(float("nan"), dtype = dtype),
                          mx.where(mx.arange(N)[None] % 3 == 0, -float("inf"), base)),
-                mx.where(mx.arange(N)[None] % 10 == 0, base, mx.array(float("nan"), dtype = dtype))]
+                mx.where(mx.arange(N)[None] % 10 == 0, base, mx.array(float("nan"), dtype = dtype)),
+                mx.where(mx.arange(N)[None] // 32 % 2 == 0, mx.array(1.0, dtype = dtype), base)]
         for values in rows:
+            shards = -(-N // matmul._SHORTLIST_CHUNK)
+            histogram = matmul._shortlist_histogram(False)(
+                inputs = [values], template = [("T", dtype), ("CHUNK", matmul._SHORTLIST_CHUNK), ("K_SELECT", 512)],
+                grid = (256 * shards, 7, 1), threadgroup = (256, 1, 1), output_shapes = [(7, shards, 256)], output_dtypes = [mx.uint32])[0]
+            assert (histogram.sum(axis = (1, 2)) == N).all()
             got = matmul.radix_shortlist(values)
             by_value = mx.argsort(-mx.where(mx.isnan(values), -float("inf"), values).astype(mx.float32), axis = -1)
             nan_last = mx.argsort(mx.take_along_axis(mx.isnan(values), by_value, axis = -1).astype(mx.int32), axis = -1)

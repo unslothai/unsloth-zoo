@@ -163,17 +163,16 @@ def _run_probe(module, function):
 
 @functools.cache  # read per call, a verify block of a sparse model spends more time here than on the GPU
 def _probe_build():
-    return f"{platform.mac_ver()[0]}|{_os_build()}|{mx.__version__}"
+    return f"{platform.mac_ver()[0]}|{_os_build()}|{mx.__version__}|{_gpu_architecture()}"
 
 
 def kernel_probe_passed(key: str, module: str, function: str, available = None) -> bool:
-    """Run `module.function()` in a subprocess, cached per (macOS build, MLX version, key), since a Metal build abort
-    must only disable the kernel; `available` (default nax_available) says whether the kernel's route exists on this
-    GPU."""
+    """Run the probe in a subprocess to isolate Metal build aborts; cache by build, probe identity and GPU reader."""
     try:
         if not (available or nax_available)():
             return False
-        entry = f"{_probe_build()}|{key}"
+        reader = "tensor" if nax_available() else "simd"
+        entry = f"{_probe_build()}|{reader}|{module}.{function}|{key}"
         with _PROBE_LOCK:
             if entry not in _PROBES:
                 passed = _stored_probes().get(entry)
@@ -809,8 +808,8 @@ def _sorted_gather_qmm(x, w, scales, biases, group_size, bits, indices, token_ro
         output_shapes = [(indices.shape[0], N)], output_dtypes = [x.dtype])[0]
 
 
-# Rows per expert (fewest, most) by bits measured faster than MLX 0.32.3 on an M5 Pro, real MoE routing.
-_SORTED_GATHER_ROWS_BY_GPU = {17: {4: (4, 128), 8: (4, 128)}}
+# Rows per expert (fewest, most) by bits measured faster than MLX 0.32.3 on tensor units, real MoE routing.
+_SORTED_GATHER_ROWS = {4: (4, 128), 8: (4, 128)}
 # Below these rows per expert and per call MLX runs per-row kernels, which round differently.
 _SORTED_GATHER_STOCK_MIN_ROWS, _SORTED_GATHER_STOCK_MIN_CALL = 4, 16
 # Stock sorted gather_qmm was wrong past this before mlx 0.32.3 (ml-explore/mlx#3856); unmeasured beyond it.
@@ -818,7 +817,7 @@ _SORTED_GATHER_MAX_CALL = 32768
 
 
 def sorted_gather_row_range(E, bits):
-    low, high = _SORTED_GATHER_ROWS_BY_GPU.get(_gpu_generation(), {}).get(bits, (0, -1))
+    low, high = _SORTED_GATHER_ROWS.get(bits, (0, -1))
     return (max(max(low, _SORTED_GATHER_STOCK_MIN_ROWS) * E, _SORTED_GATHER_STOCK_MIN_CALL),
             min(high * E, _SORTED_GATHER_MAX_CALL))
 
