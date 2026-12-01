@@ -17,7 +17,7 @@
 """fla PR 1873: the GDN / KDA state backward (chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64) offers single-stage
 configs for fp32 keys wider than 128 on A100-class shared memory, where every multi-stage config raised
 OutOfResources; every other tier / dtype / K keeps the same candidates. The tier table is simulated on CPU from the
-vendored source; the GPU test runs fp32 K = 192 / 256 forward + backward against the fused recurrent kernel."""
+vendored source; the GPU test runs fp32 K = 192 / 256 forward + backward against an fp64 recurrence."""
 
 import ast
 import os
@@ -122,7 +122,20 @@ def test_fp32_wide_key_backward_runs(K):
     injected, _ = _inject_vendored_fla()
     if not injected:
         pytest.skip("vendored fla injection failed on this host")
-    from fla.ops.gated_delta_rule import chunk_gated_delta_rule, fused_recurrent_gated_delta_rule
+    from fla.ops.gated_delta_rule import chunk_gated_delta_rule
+
+    def recurrence(q, k, v, g, beta):
+        # fp64 gated delta rule: S = exp(g) S; S += k (beta (v - S^T k))^T; o = scale S^T q
+        q, k, v, g, beta = (t.double() for t in (q, k, v, g, beta))
+        B, T, H, K = q.shape
+        S = q.new_zeros(B, H, K, v.shape[-1])
+        out = []
+        for t in range(T):
+            S = S * g[:, t].exp()[..., None, None]
+            u = beta[:, t, :, None] * (v[:, t] - torch.einsum("bhkv,bhk->bhv", S, k[:, t]))
+            S = S + k[:, t, :, :, None] * u[:, :, None, :]
+            out.append(torch.einsum("bhkv,bhk->bhv", S, q[:, t]) * K ** -0.5)
+        return (torch.stack(out, 1),)
 
     torch.manual_seed(0)
     B, T, H = 1, 192, 2
@@ -135,12 +148,12 @@ def test_fp32_wide_key_backward_runs(K):
     def run(fn):
         ins = [t.clone().requires_grad_() for t in (q, k, v, g, beta)]
         o = fn(*ins)[0]
-        o.backward(do)
+        o.backward(do.to(o.dtype))
         return [o.detach()] + [t.grad for t in ins]
 
     got = run(chunk_gated_delta_rule)
-    ref = run(fused_recurrent_gated_delta_rule)
+    ref = run(recurrence)
     for name, a, b in zip(("o", "dq", "dk", "dv", "dg", "dbeta"), got, ref):
         assert torch.isfinite(a).all(), name
-        err = (a - b).abs().max().item() / max(b.abs().max().item(), 1e-6)
+        err = (a.double() - b).abs().max().item() / max(b.abs().max().item(), 1e-6)
         assert err < 2e-3, (name, err)
