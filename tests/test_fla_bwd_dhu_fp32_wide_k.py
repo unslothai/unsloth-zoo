@@ -110,8 +110,10 @@ def _ampere_tier_cuda():
 
 @pytest.mark.skipif(not _ampere_tier_cuda(), reason="needs an A100-class GPU (the only tier this changes)")
 # K = 128 is the control: its configs are unchanged.
+# ieee = the dots Unsloth's patched fp32 gated delta takes.
+@pytest.mark.parametrize("f32", ["tf32", "ieee"])
 @pytest.mark.parametrize("K", [128, 192, 256])
-def test_fp32_wide_key_backward_runs(K):
+def test_fp32_wide_key_backward_runs(K, f32, monkeypatch):
     import importlib.machinery
     import importlib.util
     import sys
@@ -147,6 +149,7 @@ def test_fp32_wide_key_backward_runs(K):
             out.append(torch.einsum("bhkv,bhk->bhv", S, q[:, t]) * K ** -0.5)
         return (torch.stack(out, 1),)
 
+    monkeypatch.setenv("TRITON_F32_DEFAULT", f32)
     torch.manual_seed(0)
     B, T, H = 1, 192, 2
     q, k = (F.normalize(torch.randn(B, T, H, K, device="cuda"), dim=-1) for _ in range(2))
@@ -166,6 +169,6 @@ def test_fp32_wide_key_backward_runs(K):
     for name, a, b in zip(("o", "dq", "dk", "dv", "dg", "dbeta"), got, ref):
         assert torch.isfinite(a).all(), name
         err = (a.double() - b).abs().max().item() / max(b.abs().max().item(), 1e-6)
-        print(f"K={K} {name} rel_max_err={err:.3e}")
-        # fp32 tl.dot runs in TF32 (eps 2**-10).
+        print(f"K={K} {f32} {name} rel_max_err={err:.3e}")
+        # TF32 eps is 2**-10; solve_tril pins TF32 dots in both modes.
         assert err < 1e-2, (name, err)
