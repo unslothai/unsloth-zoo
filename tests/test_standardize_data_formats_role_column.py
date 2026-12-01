@@ -325,3 +325,10 @@ def test_an_ordinary_dataset_is_unaffected_by_the_tie_break():
     out = standardize_data_formats(Dataset.from_list(rows))
     assert [m["role"] for m in out[0]["conversations"]] == ["user", "assistant"]
     assert out[0]["conversations"][0]["content"] == "what is 2 + 2"
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_empty_dataset_is_returned_untouched(streaming):
+    dataset = Dataset.from_list(CASES["one_row_tie"])
+    dataset = dataset.to_iterable_dataset().take(0) if streaming else dataset.select([])
+    assert standardize_data_formats(dataset) is dataset
