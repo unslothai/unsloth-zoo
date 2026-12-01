@@ -728,7 +728,8 @@ def patch_cpu_bf16_sdpa_fp32():
     every call whose query needs a gradient and by the no-grad calls a reference forward makes (full-sequence and
     non-causal attention), so no-grad reference / old-policy forwards of DPO and GRPO see the same attention as the
     policy forward they are compared with. Decode steps against a KV cache take it too on Linux aarch64, where the
-    upcast of the cache per call is still faster than the bf16 kernel."""
+    upcast of the cache per call is still faster than the bf16 kernel. float32 calls under bf16 autocast take it too,
+    returning bf16 (UNSLOTH_CPU_SDPA_FP32_AUTOCAST=0 turns that off)."""
     if not _bf16_sdpa_in_fp32_pays():
         return False
     try:
