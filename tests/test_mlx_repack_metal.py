@@ -1489,3 +1489,122 @@ def test_batched_probes_and_stock_prefix_row_cache(monkeypatch):
                     return g_stock(v)
                 assert repack._calibrate_routes(g_src, g_rec, 128, 64, 3, False, tracked, 64) is not None
             assert seen_9_15 == expected_seen
+
+
+@nax_only
+def test_repack_batch_cuts_evals_and_handles_partial_record_groups_and_rollback(monkeypatch, tmp_path):
+    monkeypatch.setattr(repack, "_CACHE_PATH", tmp_path)
+    monkeypatch.setattr(repack, "_READY", {})
+    monkeypatch.setenv("UNSLOTH_MLX_FAST_VERIFY", "1")
+    monkeypatch.setattr(repack, "worth_repacking", lambda *_: True)
+    monkeypatch.setattr(nax, "int8_prefill_min_rows", lambda n, k: 17)
+
+    def qproj(k, n, bits=4, scale=None, bias=None):
+        p = nn.QuantizedLinear(k, n, bias=False, bits=bits)
+        p.set_dtype(mx.bfloat16)
+        for attr, val in (("scales", scale), ("biases", bias)):
+            if val is not None:
+                setattr(p, attr, mx.full(p[attr].shape, val, mx.bfloat16))
+        return p.eval().freeze()
+
+    def build_groups(spec):
+        root, items = nn.Module(), []
+        for i, members in enumerate(spec):
+            layer = nn.Module()
+            for name, p in members:
+                layer[name] = p
+                items.append(p)
+            root[f"g{i}"] = layer
+        return root.eval().freeze(), items
+    counts, orig_flush, orig_eval = [0, 0], repack._RepackBatch.flush, mx.eval
+    def tracked_flush(self):
+        if not self.units:
+            return orig_flush(self)
+        counts[0] += 1
+        monkeypatch.setattr(mx, "eval", lambda *a, **k: (counts.__setitem__(1, counts[1] + 1), orig_eval(*a, **k))[1])
+        try:
+            return orig_flush(self)
+        finally:
+            monkeypatch.setattr(mx, "eval", orig_eval)
+    monkeypatch.setattr(repack._RepackBatch, "flush", tracked_flush)
+    sample_ref = lambda p, b: repack._fp64(repack._inputs(p["scales"].shape[1] * 64, mx.bfloat16), repack._sample((p["weight"], p["scales"], p["biases"])), b)
+
+    root, projs = build_groups([[("p", qproj(1024, 2048, scale=nax._INT8_BF16_OPERAND_LIMIT * 2 if i == 2 else None))] for i in range(5)])
+    fail_ws, orig_agree = {id(projs[0]["weight"]), id(projs[4]["weight"])}, inference._nax_int8_qmm_agree_expr
+    with monkeypatch.context() as mp:
+        mp.setattr(inference, "_nax_int8_qmm_agree_expr", lambda *a, **k: mx.array(False) if id(a[4]) in fail_ws else orig_agree(*a, **k))
+        mp.setattr(inference, "_lane_coverage", lambda *_: (None, None, [root], projs))
+        repack.repack_target(root)
+    assert all(type(p) is repack.RepackedLinear for p in projs) and counts == [1, 1]
+    assert [None if vars(p).get("_unsloth_repacked_int8_ready") is None else vars(p)["_unsloth_repacked_int8_ready"][1] for p in projs] == [None, True, False, True, None]
+
+    # Batched tiles reject a projection that misses _verify_error_within regardless of module walk order.
+    ce_root, ce_projs = build_groups([[("p", qproj(1024, 2048))] for _ in range(3)])
+    ref_mid, orig_buckets = sample_ref(ce_projs[1], 4), repack._accurate_bucket_widths
+    with monkeypatch.context() as mp:
+        mp.setattr(inference, "_lane_coverage", lambda *_: (None, None, [ce_root], ce_projs))
+        mp.setattr(repack, "_accurate_bucket_widths",
+                   lambda buckets, stocks, ref_arr, dtype: False if np.array_equal(ref_arr, ref_mid) else orig_buckets(buckets, stocks, ref_arr, dtype))
+        repack.repack_target(ce_root)
+    assert [type(p) is repack.RepackedLinear for p in ce_projs] == [True, False, True]
+
+    rec_half = (False, True, True, True, False, True)
+    rec_root, all_rec = build_groups([[(n, qproj(512, o, bits=3, scale=0.125 if rec_half[2 * g + j] else 2**-12, bias=-0.5))
+                                       for j, (n, o) in enumerate((("a", 96), ("b", 64)))] for g in range(3)])
+    rec_expected = [repack.record_pack((p["weight"], p["scales"], p["biases"]), 3, group_size=64) for p in all_rec]
+    mx.eval(*rec_expected)
+    rec_refs = [sample_ref(p, 3) for p in all_rec]
+    orig_approx, orig_cal, cal_hits, batched, drop_half, cal_fb = repack._record_approx_accurate, repack._calibrate, [0], set(), [], []
+    def tracked_approx(*a, **k):
+        i = next(idx for idx, r in enumerate(rec_refs) if np.array_equal(a[4], r))
+        if counts[0] and i not in cal_fb:
+            batched.add(i)
+            if a[6] and i % 2 == 1 and not drop_half:
+                return drop_half.append(i) or (True, False)
+            if i % 2 == 0 and not cal_fb:
+                return cal_fb.append(i) or (False, False)
+        return orig_approx(*a, **k)
+    counts[0] = 0
+    with monkeypatch.context() as mp:
+        mp.setattr(inference, "_lane_group_fields", lambda _: (("a", "b"),))
+        mp.setattr(repack, "_calibrate", lambda *a, **k: (cal_hits.__setitem__(0, cal_hits[0] + 1), orig_cal(*a, **k))[1])
+        mp.setattr(repack, "_record_approx_accurate", tracked_approx)
+        mp.setattr(inference, "_lane_coverage", lambda *_: (None, None, [rec_root], all_rec))
+        repack.repack_target(rec_root)
+    assert all(type(p) is repack.RepackedRecordLinear for p in all_rec) and counts[0] == 1 and cal_hits[0] == 3
+    assert len(batched) == 4 and {i % 2 for i in set(range(6)) - batched} == {0, 1} and len(drop_half) == 1 and len(cal_fb) == 1
+    assert all(mx.array_equal(p.repacked, exp).item() for p, exp in zip(all_rec, rec_expected))
+    assert all(vars(p)["_repack_profile"].wide[2] == ("spread" if i in drop_half or not rec_half[i] else "half") for i, p in enumerate(all_rec))
+
+    # _stock_baselines releases source refs on exit; mid-enqueue flush with baseline_src is source works alone and grouped.
+    w_root, w_projs = build_groups([[("p", qproj(512, 8192, bits=3))] for _ in range(3)])
+    w_src = (w_projs[0]["weight"], w_projs[0]["scales"], w_projs[0]["biases"])
+    with repack._stock_baselines(w_src, 3) as (_, keep_fn):
+        pass
+    assert repack._exclusive(w_src) and keep_fn is not None
+    del w_src, keep_fn
+    w_ref_fail, w_ns, orig_base, counts[0] = sample_ref(w_projs[1], 3), [], repack._stock_baselines, 0
+    with monkeypatch.context() as mp:
+        mp.setattr(repack, "_REPACK_BATCH_BYTES", 1)
+        mp.setattr(repack, "_stock_baselines", lambda src, *a, **k: (w_ns.append(src[1].shape[0]), orig_base(src, *a, **k))[1])
+        mp.setattr(repack, "_record_approx_accurate", lambda *a, **k: (False, False) if np.array_equal(a[4], w_ref_fail) else orig_approx(*a, **k))
+        mp.setattr(repack, "_calibrate", lambda src, *a, **k: None if src[0] is w_projs[1]["weight"] else orig_cal(src, *a, **k))
+        mp.setattr(inference, "_lane_coverage", lambda *_: (None, None, [w_root], w_projs))
+        repack.repack_target(w_root)
+    assert counts[0] == 2 and [type(p) is repack.RepackedRecordLinear for p in w_projs] == [True, False, True] and w_ns == [8192, 8192, 8192]
+    mg_root, mg_rec = build_groups([[("a", qproj(512, 96, bits=3)), ("b", qproj(512, 64, bits=3))] for _ in range(2)])
+    counts[0] = 0
+    with monkeypatch.context() as mp:
+        mp.setattr(repack, "_REPACK_BATCH_BYTES", 1)
+        mp.setattr(inference, "_lane_group_fields", lambda _: (("a", "b"),))
+        mp.setattr(inference, "_lane_coverage", lambda *_: (None, None, [mg_root], mg_rec))
+        repack.repack_target(mg_root)
+    assert counts[0] == 1 and all(type(p) is repack.RepackedRecordLinear for p in mg_rec)
+    rb_root, rb_all = build_groups([[("a", qproj(1024, 2048)), ("b", qproj(1024, 2048))] for _ in range(2)])
+    orig_install, counts[0] = repack._install_one, 0
+    with monkeypatch.context() as mp:
+        mp.setattr(inference, "_lane_group_fields", lambda _: (("a", "b"),))
+        mp.setattr(inference, "_lane_coverage", lambda *_: (None, None, [rb_root], rb_all))
+        mp.setattr(repack, "_install_one", lambda proj, *a: False if proj is rb_all[1] else orig_install(proj, *a))
+        repack.repack_target(rb_root)
+    assert counts[0] == 1 and [type(p) is repack.RepackedLinear for p in rb_all] == [False, False, True, True]

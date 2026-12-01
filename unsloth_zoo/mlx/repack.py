@@ -614,7 +614,7 @@ def _half_codebooks(bits):
     )
 
 
-def half_codebooks_exact(scales, biases, bits):
+def _half_codebooks_expr(scales, biases, bits):
     exact, = _half_codebooks(bits)(
         inputs=[scales, biases],
         grid=(scales.size, 1, 1),
@@ -622,7 +622,11 @@ def half_codebooks_exact(scales, biases, bits):
         output_shapes=[scales.shape],
         output_dtypes=[mx.bool_],
     )
-    return mx.all(exact).item()
+    return mx.all(exact)
+
+
+def half_codebooks_exact(scales, biases, bits):
+    return _half_codebooks_expr(scales, biases, bits).item()
 
 
 def _half_accumulation(source):
@@ -3614,12 +3618,13 @@ class RepackedAffineProjection(RepackedProjection):
 class RepackedLinear(RepackedAffineProjection, nn.QuantizedLinear):
     _repacked_key = "repacked"
 
-    def __init__(self, tile, dtype, bias = None, *, group_size = 64, bits = 4):
+    def __init__(self, tile, dtype, bias = None, *, group_size = 64, bits = 4, _evaluated = False):
         nn.Module.__init__(self)
         self.group_size, self.bits, self.mode = group_size, bits, "affine"
         self._dtype_lock, self._storage_lock = RLock(), RLock()
         tile = _tile_view(tile, dtype, dtype, group_size, bits)
-        mx.eval(tile)
+        if not _evaluated:
+            mx.eval(tile)
         dict.__setitem__(self, "repacked", tile)
         track_tile(tile)
         if bias is not None:
@@ -3757,7 +3762,7 @@ class RepackedLinear(RepackedAffineProjection, nn.QuantizedLinear):
                     return None
             if not install_verify():
                 return None
-            q = cls(tile, scales.dtype, p.get("bias"), group_size = gs, bits = bits)
+            q = cls(tile, scales.dtype, p.get("bias"), group_size = gs, bits = bits, _evaluated = True)
             if not require_prefill and not verify_matches(p, q, x):
                 return None
             probe = wide
@@ -4162,7 +4167,12 @@ def _stock_baselines(source, bits, verifier=None):
         def columns(y):
             return y if indices is None else mx.take(y, indices, axis=-1)
 
-        yield full, lambda x: columns(full(x))
+        try:
+            yield full, lambda x: columns(full(x))
+        finally:
+            dict.clear(stock)
+            vars(stock).clear()
+            source = None
 
 
 def _verify_error_within(peak, mean, stock_mean):
@@ -4849,6 +4859,232 @@ class RepackedRecordLinear(RepackedLinear):
         return clone
 
 
+_REPACK_BATCH_BYTES = 256 << 20
+
+
+def _plan_batched_member(projection, owners, session, *, grouped, verifier):
+    operand = _stock_operand(projection)
+    if operand is None or projection.training or projection.trainable_parameters():
+        return None
+    source, n, groups, dtype, is_tile = operand
+    gs, bits = projection.group_size, projection.bits
+    k = groups * gs
+    if (any(owners[id(value)] != 1 for value in source)
+            or not _exclusive(source) or inference.ane.prepared_source(projection)
+            or not grouped and not _worth_alone(bits, n, k, False, is_tile)):
+        return None
+    if is_tile:
+        bias_sig = _bias_signature(projection)
+        ckey = (_route_config(), (gs, bits, n, groups, dtype, "bias" in projection, False, getattr(verifier, "__name__", None)))
+        skey = (RepackedLinear, n, k, gs, bits, projection.mode, dtype, bias_sig, False, None)
+        if ckey not in _READY or skey not in session.stock:
+            return None
+        small_rows = _READY[ckey]
+        if small_rows is None or not session.stock[skey]:
+            return None
+        ekey = (gs, bits, n, groups, dtype, small_rows, verifier)
+        if ekey not in session.tile_exact:
+            return None
+        route_info = small_rows
+    else:
+        ckey = (_route_config(), (gs, bits, n, groups, dtype, grouped, getattr(verifier, "__name__", None)))
+        if ckey not in _READY or _READY[ckey] is None:
+            return None
+        profile = _decode_profile(_READY[ckey])
+        ekey = (gs, bits, n, groups, dtype, profile.one, profile.exact, verifier)
+        if ekey not in session.record_exact:
+            return None
+        pkey = (n, k, dtype, bits, gs)
+        if pkey not in _verified or _checked_until.get(pkey, 1) < _PREFILL_SAMPLE_ROWS:
+            if _probe_available() and _vector_limit(n, k) is not None and _stock_split_budget() is not None:
+                return None
+        route_info = profile
+    return projection, source, n, groups, dtype, is_tile, gs, bits, route_info, verifier
+
+
+def _plan_batched_group(members, owners, session, verifier):
+    planned = []
+    for p in members:
+        entry = _plan_batched_member(p, owners, session, grouped = True, verifier = verifier)
+        if entry is None:
+            return None
+        planned.append(entry)
+    return planned
+
+
+def _install_group(prepared):
+    accepted = False
+    try:
+        accepted = all(_install_one(p, source, record) for p, source, record in prepared)
+    finally:
+        if not accepted:
+            error = None
+            for projection, _, _ in reversed(prepared):
+                try:
+                    if isinstance(projection, RepackedAffineProjection):
+                        projection._to_stock()
+                except BaseException as exc:
+                    error = exc
+            if error is not None:
+                raise RuntimeError("Could not roll back the repacked projection group") from error
+
+
+def _prepare_batch_unit(grouped, items):
+    prepared = []
+    for projection, source, n, groups, dtype, is_tile, gs, bits, route_info, tile, int8_exprs, check_data in items:
+        x = check_data[0]
+        sample_w, sample_s32, sample_b32 = check_data[1]
+        reference = _fp64(x, (source[0] if sample_w is None else sample_w, sample_s32, sample_b32), bits)
+        if is_tile:
+            f32_buckets, stock_f32 = check_data[2], check_data[3]
+            if stock_f32 is None or not _accurate_bucket_widths(
+                    [(ms, np.asarray(arr)) for ms, arr in f32_buckets], stock_f32, reference, dtype):
+                return None
+            record = RepackedLinear(tile, dtype, projection.get("bias"), group_size = gs, bits = bits, _evaluated = True)
+            if route_info:
+                record._repack_small_rows = route_info
+        else:
+            approx_widths, stock_f32, prof_by_m, half_profile, half_expr, half_by_m, verifier = check_data[2:]
+            selected = None
+            if stock_f32 is not None:
+                check_half = half_profile is not None and half_expr is not None and half_expr.item()
+                accurate, half_ok = _record_approx_accurate(
+                    approx_widths, stock_f32, prof_by_m, half_by_m, reference, dtype, check_half)
+                if accurate:
+                    selected = half_profile if half_ok else route_info
+            if selected is None:
+                selected = _calibrate(source, tile, n, groups, bits, grouped = grouped, verifier = verifier, group_size = gs)
+            if selected is None:
+                return None
+            record = RepackedRecordLinear(tile, dtype, projection.get("bias"), group_size = gs, bits = bits, _evaluated = True)
+            vars(record)["_repack_profile"] = selected
+        if int8_exprs is not None:
+            eq_expr, agree_expr, bounded_expr = int8_exprs
+            if eq_expr.item() and agree_expr.item():
+                vars(record)["_unsloth_repacked_int8_ready"] = (
+                    ref(record.repacked), False if bounded_expr is None else bool(bounded_expr.item())
+                )
+            else:
+                mx.synchronize()
+                vars(record)["_unsloth_repacked_int8_ready"] = None
+        else:
+            vars(record)["_unsloth_repacked_int8_ready"] = None
+        prepared.append((projection, source, record))
+    return prepared
+
+
+class _RepackBatch:
+    __slots__ = ("units", "arrays", "nbytes")
+
+    def __init__(self):
+        self.units = []
+        self.arrays = []
+        self.nbytes = 0
+
+    def _build_item(self, entry, session):
+        projection, source, n, groups, dtype, is_tile, gs, bits, route_info, verifier = entry
+        k = groups * gs
+        x = _inputs(k, dtype)
+        sample = _sample(source)
+        sample_w = None if sample is source else sample[0]
+        sample_s32, sample_b32 = sample[1].astype(mx.float32), sample[2].astype(mx.float32)
+        sample_f32 = (sample_w, sample_s32, sample_b32)
+        if sample_w is not None:
+            self.arrays.append(sample_w)
+        self.arrays.extend((sample_s32, sample_b32))
+        if is_tile:
+            tile = _tile_view(matmul.lane_pack(*source, gs, bits = bits), dtype, dtype, gs, bits)
+            self.arrays.append(tile)
+            self.nbytes += tile.nbytes
+            sample_tile = tile if sample is source else _tile_view(matmul.lane_pack(*sample, gs, bits = bits), dtype, dtype, gs, bits)
+            approx_widths = [m for m in range(1, len(x) + 1) if m > 1 and not inference._lane_exact_width(m)]
+            baseline_src = sample if _sample_stock_equivalent(sample, n, k, gs, bits, dtype, verifier, approx_widths) else source
+            baseline_n = baseline_src[1].shape[0]
+            stub = SimpleNamespace(logical_shape = (sample[1].shape[0], k), group_size = gs, bits = bits, dtype = dtype,
+                                   repacked = sample_tile, _small_row_product = lambda v, r, _t=sample_tile, _b=bits, _g=gs: _repacked_small_rows(r, _b, _g)(v, _t))
+            token = matmul.fast_lane_verify.set(True)
+            try:
+                with _stock_baselines(baseline_src, bits, verifier) as (_, sample_stock):
+                    if sample_stock is None:
+                        f32_buckets, stock_f32 = None, None
+                    else:
+                        stock_at = _stock_prefix_cache(sample_stock, x, baseline_src, baseline_n, k, bits, gs)
+                        stock_f32 = {m: stock_at(m).astype(mx.float32) for m in approx_widths}
+                        self.arrays.extend(stock_f32.values())
+                        raw_buckets = _tile_packed_buckets(approx_widths, x, stub, route_info)
+                        f32_buckets = [(ms, full.astype(mx.float32)) for ms, full in raw_buckets]
+                        self.arrays.extend(arr for _, arr in f32_buckets)
+            finally:
+                matmul.fast_lane_verify.reset(token)
+            check_data = (x, sample_f32, f32_buckets, stock_f32)
+        else:
+            tile = record_pack(source, bits, group_size = gs)
+            self.arrays.append(tile)
+            self.nbytes += tile.nbytes
+            checked = tile if sample is source else record_pack(sample, bits, group_size = gs)
+            n_sample = sample[1].shape[0]
+            profile = route_info
+            approx_widths = list(range(len(profile.exact) + 2, len(x) + 1))
+            half_profile = (profile._replace(short = _half_route(profile.short), wide = _half_route(profile.wide))
+                            if gs >= 64 else profile)
+            has_half = half_profile != profile
+            half_expr = _half_codebooks_expr(source[1], source[2], bits) if has_half else None
+            if half_expr is not None:
+                self.arrays.append(half_expr)
+            baseline_src = sample if _sample_stock_equivalent(sample, n, k, gs, bits, dtype, verifier, approx_widths) else source
+            baseline_n = baseline_src[1].shape[0]
+            token = matmul.fast_lane_verify.set(True)
+            try:
+                with _stock_baselines(baseline_src, bits, verifier) as (_, sample_stock):
+                    if sample_stock is None:
+                        stock_f32, prof_by_m, half_by_m = None, None, None
+                    else:
+                        stock_at = _stock_prefix_cache(sample_stock, x, baseline_src, baseline_n, k, bits, gs)
+                        stock_f32 = {m: stock_at(m).astype(mx.float32) for m in approx_widths}
+                        self.arrays.extend(stock_f32.values())
+                        prof_by_m, prof_u = _record_prefix_outputs(approx_widths, x, checked, n_sample, bits, profile, gs)
+                        self.arrays.extend(prof_u)
+                        half_approx = [m for m in approx_widths if m in _half_widths(profile, half_profile, len(x))] if has_half else []
+                        half_by_m, half_u = (
+                            _record_prefix_outputs(half_approx, x, checked, n_sample, bits, half_profile, gs)
+                            if half_approx else ({}, [])
+                        )
+                        self.arrays.extend(half_u)
+            finally:
+                matmul.fast_lane_verify.reset(token)
+            check_data = (x, sample_f32, approx_widths, stock_f32, prof_by_m, half_profile if has_half else None, half_expr, half_by_m, verifier)
+        try:
+            int8_exprs = _int8_check_exprs(tile, source, n, k, gs, bits, dtype, projection.mode, session)
+        except (RuntimeError, ValueError) as error:
+            matmul._unless_failed_buffer(error)
+            int8_exprs = None
+        if int8_exprs is not None:
+            self.arrays.extend(e for e in int8_exprs if e is not None)
+        return (projection, source, n, groups, dtype, is_tile, gs, bits, route_info, tile, int8_exprs, check_data)
+
+    def enqueue(self, planned, *, grouped, session):
+        self.units.append((grouped, [self._build_item(entry, session) for entry in planned]))
+        if self.nbytes >= _REPACK_BATCH_BYTES:
+            self.flush()
+
+    def flush(self):
+        if not self.units:
+            return
+        mx.eval(*self.arrays)
+        units = self.units
+        self.units, self.arrays, self.nbytes = [], [], 0
+        while units:
+            grouped, items = units.pop(0)
+            prepared = _prepare_batch_unit(grouped, items)
+            items = None
+            if prepared is None:
+                continue
+            if not grouped:
+                _install_one(*prepared[0])
+            else:
+                _install_group(prepared)
+
+
 def repack_target(model):
     with conversion_lock:
         state = inference._fast_verify_state(model)
@@ -4867,19 +5103,43 @@ def repack_target(model):
         served = served_widths.set(_served_widths(model))
         try:
             with _optional_repack():
+                session = _REPACK_SESSION.get()
+                batch = _RepackBatch()
                 seen = set()
                 for language in languages:
                     head = getattr(language, "lm_head", None)
                     for calls in _publication_groups(language, verifier, eligible):
                         projections = {id(p): p for call in calls for p in call if id(p) in eligible}
                         if not seen.intersection(projections):
-                            _repack_group(calls, projections.values(), owners, head, verifier, eligible)
+                            group = tuple(projections.values())
+                            members = [p for p in group if _stock_operand(p) is not None]
+                            if (members and not any(isinstance(p, RepackedAffineProjection) for p in group)
+                                    and not any(p is head for p in members) and _group_worth(calls, eligible)):
+                                planned = _plan_batched_group(members, owners, session, verifier)
+                                if planned is not None:
+                                    batch.enqueue(planned, grouped = True, session = session)
+                                    del planned
+                                else:
+                                    batch.flush()
+                                    _repack_group(calls, group, owners, head, verifier, eligible)
+                            else:
+                                batch.flush()
+                                _repack_group(calls, group, owners, head, verifier, eligible)
                         seen.update(projections)
                     for _, projection in language.named_modules():
                         key = id(projection)
                         if key in eligible and key not in seen:
                             seen.add(key)
-                            _repack_one(projection, owners, head=projection is head, verifier=verifier)
+                            is_head = projection is head
+                            planned = (None if is_head else
+                                       _plan_batched_member(projection, owners, session, grouped = False, verifier = verifier))
+                            if planned is not None:
+                                batch.enqueue((planned,), grouped = False, session = session)
+                                del planned
+                            else:
+                                batch.flush()
+                                _repack_one(projection, owners, head = is_head, verifier = verifier)
+                batch.flush()
         finally:
             served_widths.reset(served)
             # mlx-vlm's one-row decode caches its projections' stock arrays concatenated on the first.
@@ -5001,26 +5261,13 @@ def _repack_group(calls, projections, owners, head, verifier, eligible):
     members = [p for p in projections if _stock_operand(p) is not None]
     if not members or not _group_worth(calls, eligible):
         return
-    prepared = {}
-    accepted = False
-    try:
-        for projection in members:
-            entry = _prepare_one(projection, owners, head=projection is head, grouped=True, verifier=verifier)
-            if entry is None:
-                return
-            prepared[id(projection)] = entry
-        accepted = all(_install_one(p, *prepared[id(p)]) for p in members)
-    finally:
-        if not accepted:
-            error = None
-            for projection in reversed(members):
-                try:
-                    if isinstance(projection, RepackedAffineProjection):
-                        projection._to_stock()
-                except BaseException as exc:
-                    error = exc
-            if error is not None:
-                raise RuntimeError("Could not roll back the repacked projection group") from error
+    prepared = []
+    for projection in members:
+        entry = _prepare_one(projection, owners, head=projection is head, grouped=True, verifier=verifier)
+        if entry is None:
+            return
+        prepared.append((projection, *entry))
+    _install_group(prepared)
 
 
 def _prepare_tile(projection, source, n, groups, dtype, head, *, verifier=None):
@@ -5065,10 +5312,11 @@ def _install_record(projection, source, n, groups, dtype, head, *, grouped=False
     selection = prepare_record(source, bits, grouped=grouped, verifier=verifier, group_size=gs)
     if selection is None:
         return None
-    record = RepackedRecordLinear(selection[0], dtype, projection.get("bias"), group_size=gs, bits=bits)
+    record = RepackedRecordLinear(selection[0], dtype, projection.get("bias"), group_size=gs, bits=bits, _evaluated=True)
     vars(record)["_repack_profile"] = selection[1]
-    sample = mx.random.normal((_PREFILL_SAMPLE_ROWS, groups * gs), key=mx.random.key(n)).astype(dtype)
-    prefill_prepare(record, sample, source)
+    if prefill_key(record, dtype) not in _verified or _checked_until.get(prefill_key(record, dtype), 1) < _PREFILL_SAMPLE_ROWS:
+        sample = mx.random.normal((_PREFILL_SAMPLE_ROWS, groups * gs), key=mx.random.key(n)).astype(dtype)
+        prefill_prepare(record, sample, source)
     if head and not _check_head(projection, record, groups, dtype):
         return None
     return record
