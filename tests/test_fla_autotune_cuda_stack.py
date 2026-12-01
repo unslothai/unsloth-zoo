@@ -137,8 +137,13 @@ def test_plain_autotune_kernels_get_the_restoring_bench():
     """Plain triton.autotune kernels get the restoring do_bench; fla_cache_autotune ones restore in _bench."""
     code = textwrap.dedent(
         """
-        import sys
-        sys.path.insert(0, sys.argv[1])
+        import pathlib, sys, types
+        vendored = pathlib.Path(sys.argv[1]).resolve()
+        # Stub the parents so fla's `unsloth_zoo._vendored.fla` import skips unsloth_zoo/__init__.
+        for name, path in (("unsloth_zoo", vendored.parent), ("unsloth_zoo._vendored", vendored)):
+            sys.modules[name] = types.ModuleType(name)
+            sys.modules[name].__path__ = [str(path)]
+        sys.path.insert(0, str(vendored))
         import inspect, triton
         from fla.modules.l2norm import l2norm_fwd_kernel, l2norm_fwd_kernel1
         from fla.utils import autotune_cache_kwargs
@@ -148,6 +153,7 @@ def test_plain_autotune_kernels_get_the_restoring_bench():
             assert bench_of(l2norm_fwd_kernel1) is autotune_cache_kwargs["do_bench"]
         assert type(l2norm_fwd_kernel).__name__ == "CachedAutotuner"
         assert not getattr(bench_of(l2norm_fwd_kernel), "_unsloth_restores_cuda_stack", False)
+        assert sys.modules["unsloth_zoo._vendored.fla"].__file__.startswith(str(vendored))
         print("OK")
         """
     )
