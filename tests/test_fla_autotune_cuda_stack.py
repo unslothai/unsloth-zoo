@@ -110,7 +110,7 @@ def _run(tmp_path, autotuner = "fla", **env):
         timeout = 600,
     )
     assert out.returncode == 0, out.stdout + out.stderr
-    line = [l for l in out.stdout.splitlines() if l.startswith("RESULT ")][-1]
+    line = [ln for ln in out.stdout.splitlines() if ln.startswith("RESULT ")][-1]
     return json.loads(line[len("RESULT ") :])
 
 
