@@ -2886,6 +2886,7 @@ def _head_bias(bias, weight):
 # .grad, or a graph freed without backward is repaired by recomputing the head gradient. UNSLOTH_FUSED_CE_HEAD_GRAD_INPLACE=0
 # keeps the stock op.
 _HEAD_INPLACE = os.environ.get("UNSLOTH_FUSED_CE_HEAD_GRAD_INPLACE", "1") != "0"
+_HEAD_DEVICES = ("cuda",)
 _HEAD_S = {"last": None}
 CALLS.setdefault("ce_head_inplace", 0)
 CALLS.setdefault("ce_head_repair", 0)
@@ -2897,11 +2898,14 @@ def _head_inplace_s0(weight, need_w, fp32_head_grad, bias, logits_bias):
     if not (_HEAD_INPLACE and need_w) or fp32_head_grad:
         return None
     last = _HEAD_S["last"]
-    if last is None or torch.compiler.is_compiling() or not weight.is_cuda:
+    if last is None or torch.compiler.is_compiling() or weight.device.type not in _HEAD_DEVICES:
         return None
     if type(weight) not in (torch.nn.Parameter, torch.Tensor) or not weight.is_leaf:
         return None
-    # Hooks on the head (DDP / FSDP / ZeRO reducers, optimizer-in-backward, user hooks) expect a gradient to arrive.
+    # Hooks on the head (DDP / FSDP / ZeRO reducers, optimizer-in-backward, user hooks, a pending forward of this
+    # path) expect a gradient to arrive.
+    if not hasattr(weight, "register_post_accumulate_grad_hook"):
+        return None
     if weight._backward_hooks or getattr(weight, "_post_accumulate_grad_hooks", None):
         return None
     if torch.distributed.is_available() and torch.distributed.is_initialized():
@@ -2922,7 +2926,7 @@ def _head_inplace_s0(weight, need_w, fp32_head_grad, bias, logits_bias):
 
 
 class _HeadInplaceBox:
-    __slots__ = ("applied", "weight", "grad", "s0", "args", "fresh_v")
+    __slots__ = ("applied", "weight", "grad", "s0", "args", "fresh_v", "hooks", "pre_ok")
 
 
 class _HeadInplaceToken:
@@ -2969,8 +2973,31 @@ def _head_accumulates(weight):
         return False
 
 
+def _head_track(box, weight):
+    """Another backward accumulating into .grad before this one keeps the pre-applied part: re-mark .grad as intact
+    instead of reading the version bump as a zeroed .grad."""
+    def pre(grad):
+        box.pre_ok = box.applied and _head_inplace_intact(box)[0]
+
+    def post(p):
+        g = p.grad
+        if box.pre_ok and g is not None and g is box.grad():
+            g._unsloth_head_v = g._version
+        box.pre_ok = False
+
+    box.pre_ok = False
+    box.hooks = (weight.register_hook(pre), weight.register_post_accumulate_grad_hook(post))
+
+
+def _head_untrack(box):
+    hooks, box.hooks = box.hooks, ()
+    for h in hooks:
+        h.remove()
+
+
 def _head_inplace_undo(box):
     # Graph freed with no backward (a forward whose loss was dropped): take the pre-applied gradient back out.
+    _head_untrack(box)
     if not box.applied:
         box.args = None
         return
@@ -3002,6 +3029,7 @@ class _HeadInplaceCE(torch.autograd.Function):
         box.applied, box.weight, box.grad, box.s0 = True, weakref.ref(weight), weakref.ref(g), s0
         box.args = (hidden.detach(), weight.detach(), None if bias is None else bias.detach(), targets, divisor,
                     scaling, rest)
+        _head_track(box, weight)
         ctx.box = box
         # Runs when the graph (ctx and this token) is freed, after backward or without one; holds the box, not ctx.
         ctx.token = _HeadInplaceToken()
@@ -3043,6 +3071,7 @@ class _HeadInplaceCE(torch.autograd.Function):
                     out_w = _stored_grad_scaler(s, (gw,))(gw)
         finally:
             box.applied = False
+            _head_untrack(box)
             if not keep:
                 box.args = None
         scale = _stored_grad_scaler(s, (grad_h, grad_b))
