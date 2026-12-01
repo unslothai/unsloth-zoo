@@ -2,27 +2,23 @@
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 #
 # This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Lesser General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
+# it under the terms of the GNU Affero General Public License as published
+# by the Free Software Foundation, either version 3 of the License, or
 # (at your option) any later version.
 #
 # This program is distributed in the hope that it will be useful,
 # but WITHOUT ANY WARRANTY; without even the implied warranty of
 # MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
+# GNU Affero General Public License for more details.
 #
-# You should have received a copy of the GNU Lesser General Public License
+# You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """ROCm RDNA GEMM backend choice (rocBLAS vs hipBLASLt).
 
-UNSLOTH_ROCM_PREFER_ROCBLAS: ``1`` rocBLAS, ``0`` hipBLASLt, unset = per-arch default. A user pin of
-TORCH_BLAS_PREFER_HIPBLASLT / TORCH_BLAS_PREFER_CUBLASLT always wins. At import every RDNA arch gets rocBLAS
-(unless ``0``). With the variable unset, ``prepare_model_for_training`` switches to hipBLASLt only where it was
-measured faster (torch's own gfx1151 default is rocBLAS): HIPBLASLT_TRAINING_ARCHES, Linux, HIP >= 7.13, 16-bit
-LoRA. Measured on gfx1151, bf16 LoRA r=16, batch 4: +5.3% to +15.1% per step on ROCm 7.13 (A/A <= 0.4%), none on
-ROCm 7.12; full finetuning was 3.8% slower on Linux, and on Windows the runtime setter has no effect and hipBLASLt
-was slower at several shapes, so those keep rocBLAS. An explicit ``0`` selects hipBLASLt everywhere the setter works."""
+UNSLOTH_ROCM_PREFER_ROCBLAS: ``1`` rocBLAS, ``0`` hipBLASLt, unset = rocBLAS at import, then hipBLASLt for training
+only where measured faster (gfx1151, Linux, HIP >= 7.13, 16-bit LoRA; not full finetuning, ROCm 7.12 or Windows).
+A TORCH_BLAS_PREFER_HIPBLASLT / TORCH_BLAS_PREFER_CUBLASLT pin always wins."""
 
 import os
 import sys
@@ -50,8 +46,7 @@ RDNA_ARCHES = frozenset({
 # Measured archs only; widen with evidence.
 HIPBLASLT_TRAINING_ARCHES = frozenset({"gfx1151"})
 HIPBLASLT_TRAINING_MIN_HIP = (7, 13)
-# What was decided, for logs and tests: {"arch", "user_pinned", "import", "training", "applied", "auto_switched"}. user_pinned is read
-# before the import block sets TORCH_BLAS_PREFER_* itself, so training does not mistake that for a user pin.
+# user_pinned is read before the import block's own TORCH_BLAS_PREFER_* setdefaults.
 ROCM_BLAS_STATE = {}
 
 
@@ -113,9 +108,7 @@ def training_backend(arch, environ = None, user_pinned = None, hip_version = Non
 
 
 def set_blas_backend(torch_module, backend):
-    """Runtime switch (torch reads TORCH_BLAS_PREFER_* only at import, so only the setter acts now). True only if
-    preferred_blas_library() reads back the requested backend: on Windows ROCm torch the setter was observed to
-    change nothing."""
+    """True only if preferred_blas_library() reads the backend back: Windows ROCm torch ignores the setter."""
     setter = getattr(getattr(torch_module, "backends", None), "cuda", None)
     setter = getattr(setter, "preferred_blas_library", None)
     if not callable(setter):
@@ -169,7 +162,7 @@ def apply_training_blas_backend(torch_module = None, model = None, full_finetuni
                                full_finetuning = full_finetuning, quantized = _is_quantized(model))
     ROCM_BLAS_STATE["training"] = backend
     if backend is None:
-        # An earlier default switch is process-wide: out-of-scope training (full finetune, quantized) gets rocBLAS back.
+        # The default switch is process-wide: undo it for out-of-scope training.
         if ROCM_BLAS_STATE.pop("auto_switched", False):
             set_blas_backend(torch_module, "rocblas")
         return None

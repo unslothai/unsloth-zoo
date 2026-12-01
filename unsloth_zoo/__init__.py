@@ -513,9 +513,8 @@ if not _SKIP_GPU_INIT:
         # CCE also fails in HIP / AMD
         os.environ["UNSLOTH_ENABLE_CCE"] = "0"
 
-    # RDNA2-4: rocBLAS over hipBLASLt at import (hipBLASLt may lack Tensile kernels); rules in rocm_blas.py.
-    # UNSLOTH_ROCM_PREFER_ROCBLAS=1 rocBLAS, =0 hipBLASLt; a TORCH_BLAS_PREFER_* pin wins. DISABLE_ADDMM_HIP_LT is
-    # read at addmm dispatch, so it is set here (the Windows setter was observed as a no-op).
+    # RDNA2-4: rocBLAS at import (hipBLASLt may lack Tensile kernels); rules in rocm_blas.py.
+    # DISABLE_ADDMM_HIP_LT is read at addmm dispatch, so it still acts where the setter is a no-op (Windows).
     if IS_HIP_RUNTIME:
         import sys as _sys  # the MLX-alias _sys was del'd above; re-import locally
         from . import rocm_blas as _rocm_blas
@@ -540,7 +539,6 @@ if not _SKIP_GPU_INIT:
             os.environ.setdefault("TORCH_BLAS_PREFER_HIPBLASLT", "0")
             os.environ.setdefault("TORCH_BLAS_PREFER_CUBLASLT", "0")
             os.environ.setdefault("DISABLE_ADDMM_HIP_LT", "1")
-        # The runtime setter is skipped on Windows for rocBLAS (no-op there) and when the user pinned a backend.
         if _backend == "rocblas" and _sys.platform != "win32" and _torch is not None:
             _rocm_blas.set_blas_backend(_torch, "rocblas")
         elif _backend == "hipblaslt" and _torch is not None:
