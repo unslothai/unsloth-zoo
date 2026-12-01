@@ -15,6 +15,7 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 import pytest
 import torch
+import torch._dynamo.testing
 import torch.nn.functional as F
 
 
@@ -127,6 +128,39 @@ def test_kill_switch_and_other_masks(mapping, monkeypatch):
         table["sdpa"](_Attn(), q, k, v, _mask([600, 590], seq, left = True)[0], dropout = 0.0, scaling = None)
         q, k, v = _qkv(300)
         table["sdpa"](_Attn(), q, k, v, _mask([300, 290], 300)[0], dropout = 0.0, scaling = None)
+    assert ops.SDPA_CAUSAL_PAD_ENGAGED[0] == 0
+
+
+def test_compiled_dynamic_lengths_do_not_guard(mapping):
+    # The length tests (q_len == k_len, k_len >= 513) ran before the compile bypass: a dynamic length marked from 256
+    # failed with a constraint violation, and every other length recompiled.
+    from unsloth_zoo.cpu import ops
+    table, original = mapping
+    assert ops.patch_cpu_sdpa_causal_right_pad() is True
+    wrapped = table["sdpa"]
+    counter = torch._dynamo.testing.CompileCounter()
+
+    def attention(q, k, v, mask):
+        return wrapped(_Attn(), q, k, v, mask, dropout = 0.0, scaling = None)[0]
+
+    compiled = torch.compile(attention, backend = counter, fullgraph = True, dynamic = True)
+    torch._dynamo.reset()
+    try:
+        for seq in (600, 400, 700):
+            mask, _ = _mask([seq, seq - 13], seq)
+            q, k, v = (t.detach() for t in _qkv(seq))
+            if seq == 600:
+                for t in (q, k, v):
+                    torch._dynamo.mark_dynamic(t, 2, min = 256, max = 800)
+                for d in (2, 3):
+                    torch._dynamo.mark_dynamic(mask, d, min = 256, max = 800)
+            with torch.no_grad():
+                out = compiled(q, k, v, mask)
+                ref = original(_Attn(), q, k, v, mask, dropout = 0.0, scaling = None)[0]
+            assert torch.allclose(out, ref, atol = 1e-5, rtol = 1e-5)
+    finally:
+        torch._dynamo.reset()
+    assert counter.frame_count == 1
     assert ops.SDPA_CAUSAL_PAD_ENGAGED[0] == 0
 
 

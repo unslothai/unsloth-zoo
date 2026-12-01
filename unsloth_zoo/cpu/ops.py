@@ -775,11 +775,12 @@ def _causal_pad_wanted():
 
 def _is_causal_right_pad_mask(mask, q_len, k_len):
     """Right-padded causal mask? is_causal matches on real rows; padded rows differ, so they must carry no loss."""
+    # Compiled: off, and decided before any length test, which would guard (and specialize) a dynamic length.
+    if torch.compiler.is_compiling():
+        return False
     if not (isinstance(mask, torch.Tensor) and mask.dtype == torch.bool and mask.dim() == 4 and mask.device.type == "cpu"
             and q_len == k_len and k_len >= _CAUSAL_PAD_MIN_KEYS and mask.shape[1] == 1
             and mask.shape[-2] == q_len and mask.shape[-1] == k_len) or isinstance(mask, torch.fx.Proxy):
-        return False
-    if torch.compiler.is_compiling():
         return False
     # Inference tensors have no version counter, so their verdict is never cached.
     version = None if mask.is_inference() else mask._version
