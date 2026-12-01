@@ -14,11 +14,8 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Standby sleep passes mode="keep" only when routed-expert capture (R3) is on and sleep takes a mode.
-
-vLLM 0.31.0's reset_prefix_cache refuses a sleep-time reset under the AuxOutput connector unless the scheduler
-was paused with mode="keep"; LLM.sleep defaults to mode="abort". The fake LLM below mirrors that guard.
-"""
+"""Standby sleep passes mode="keep" only on vLLM 0.31 with routed-expert capture (R3) on and a sleep taking a mode.
+The fake LLM mirrors 0.31's reset_prefix_cache guard (removed in 0.32 by vllm#59060)."""
 
 from __future__ import annotations
 
@@ -31,8 +28,8 @@ import pytest
 def vllm_utils():
     try:
         import unsloth_zoo.vllm_utils as m
-    except Exception as e:  # no GPU / accelerator on this host
-        pytest.skip(f"unsloth_zoo.vllm_utils unavailable: {e}")
+    except Exception as e:
+        pytest.skip(reason = f"unsloth_zoo.vllm_utils needs an accelerator to import: {e}")
     return m
 
 
@@ -62,7 +59,9 @@ def _make_fake_vllm(calls, *, aux_enabled, has_aux_config = True, takes_mode = T
     return types.SimpleNamespace(LLM = LLM)
 
 
-def _install(vllm_utils, monkeypatch, fake):
+def _install(vllm_utils, monkeypatch, fake, vllm_version = (0, 31)):
+    import unsloth_zoo.routing_replay as rr
+    monkeypatch.setattr(rr, "_vllm_at_least", lambda major, minor: vllm_version >= (major, minor))
     monkeypatch.setattr(vllm_utils, "vllm", fake, raising = False)
     monkeypatch.setattr(vllm_utils.gc, "collect", lambda *a, **k: None)
     vllm_utils.patch_vllm_reset_caches_on_sleep()
@@ -110,3 +109,13 @@ def test_no_mode_injected_otherwise(vllm_utils, monkeypatch, kw):
     _install(vllm_utils, monkeypatch, fake)
     fake.LLM().sleep(1)
     assert calls == [("sleep", 1, "abort" if kw.get("takes_mode", True) else None)]
+
+
+def test_vllm_0_32_keeps_default(vllm_utils, monkeypatch):
+    calls = []
+    fake = _make_fake_vllm(calls, aux_enabled = False)
+    _install(vllm_utils, monkeypatch, fake, vllm_version = (0, 32))
+    llm = fake.LLM()
+    llm.llm_engine.vllm_config.aux_output_config.enabled = True
+    llm.sleep(1)
+    assert calls == [("sleep", 1, "abort")]
