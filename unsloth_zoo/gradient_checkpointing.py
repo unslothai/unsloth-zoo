@@ -1825,6 +1825,7 @@ def _ensure_device_buffers(device_index):
             if "out of memory" not in str(e).lower():
                 raise
             _free_gpu_buffers_b()
+            print("Unsloth: Disabled double buffering due to insufficient VRAM.")
 pass
 
 
