@@ -28,8 +28,7 @@ SUPPORTS_AUTOTUNE_CACHE = "cache_results" in inspect.signature(triton.autotune).
 autotune_cache_kwargs = {"cache_results": FLA_CACHE_RESULTS} if SUPPORTS_AUTOTUNE_CACHE else {}
 
 
-# Unsloth: fla PR #1868 for plain triton.autotune kernels (see ops/utils/cache.py). Imported at bench
-# time: fla.ops imports fla.utils.
+# Unsloth: fla PR #1868 for plain triton.autotune kernels. Imported lazily to avoid an import cycle.
 def _restore_cuda_stack_bench(kernel_call, quantiles):
     from ..ops.utils.cache import restore_cuda_stack_bench
     return restore_cuda_stack_bench(kernel_call, quantiles)

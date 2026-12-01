@@ -127,15 +127,9 @@ def _precompile_configs(autotuner, args, kwargs, configs) -> None:
         logger.debug("Parallel autotune compile skipped: %r", exc)
 
 
-# Unsloth: backported from fla PR #1868 (utils/env.py restore_cuda_stack). The CUDA driver sizes the
-# per-thread stack of every thread the device can hold for the largest stack frame it has launched, and
-# keeps it. One autotune candidate that spills registers (chunk_bwd_kernel_dqkwg needs 22.7 KB per thread
-# on a B200) leaves that reserved for the rest of the process although the config that wins does not
-# need it: about 6 GB on a B200 after a cold Qwen3.5 GDN backward. Each benchmark now gives the stack
-# back when it grew: CachedAutotuner._bench here, plain triton.autotune kernels via the do_bench that
-# utils/_compat.py adds to autotune_cache_kwargs. UNSLOTH_FLA_RESTORE_CUDA_STACK=0 turns it off.
+# Unsloth: backported from fla PR #1868. The driver never shrinks the CUDA stack a spilling benchmark grows.
 _CU_LIMIT_STACK_SIZE = 0
-_STACK_RESTORES = 0  # how many benchmarks gave stack back (tests)
+_STACK_RESTORES = 0
 
 
 @cache
@@ -153,7 +147,6 @@ def _cuda_driver():
 
 
 def _cuda_stack_limit(driver):
-    """Per-thread stack size of the current CUDA context in bytes, or None without one."""
     import ctypes
     size = ctypes.c_size_t()
     if driver.cuCtxGetLimit(ctypes.byref(size), _CU_LIMIT_STACK_SIZE) != 0:
@@ -186,7 +179,6 @@ def _with_cuda_stack_restored(bench):
 
 
 def restore_cuda_stack_bench(kernel_call, quantiles):
-    """Triton autotune do_bench that gives back the stack the benchmarked candidate grew."""
     return _with_cuda_stack_restored(
         lambda: triton.runtime.driver.active.get_benchmarker()(kernel_call, quantiles = quantiles))
 
