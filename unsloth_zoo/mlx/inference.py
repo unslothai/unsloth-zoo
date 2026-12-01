@@ -244,7 +244,6 @@ def _staged_forward_rows(inputs):
 
 
 def _simd_matrix_gpu():
-    """An Apple GPU without tensor units, which the plain-decode fusions are tuned for."""
     return nax._gpu_generation() is not None and not nax._nax_gpu()
 
 
@@ -10840,7 +10839,7 @@ def lane_tile_rows(model) -> int:
     scope = matmul.fast_lane_verify.set(fast)
     try:
         for module in _lane_coverage(model, None)[3]:
-            if isinstance(module, nn.QuantizedEmbedding):  # a lookup table; a tied head is one matrix, not the bulk
+            if isinstance(module, nn.QuantizedEmbedding):
                 continue
             N, K = _nax_qmm_shape(module, _LANE_QMM_ROUTE)
             wide = matmul._lane_tensor_units(N, module.bits) or (
@@ -10879,9 +10878,7 @@ def _lane_coverage(model, modules):
 @contextmanager
 def row_invariant_lane_projections(model, *, _modules = None):
     """Fast Verify, in speculative calls: every affine 2- to 8-bit projection called with more than `_LANE_LOW_ROWS`
-    and up to 32 rows, in decode steps, heads and verify blocks alike, runs on `matmul.lane_qmm`. Larger verify blocks
-    may choose a different reader. Fewer rows keep stock's arithmetic on the exact routes. Each shape is checked against
-    stock on first use and a subprocess probe
+    and up to 32 rows runs on `matmul.lane_qmm`; larger verify blocks may pick another reader. Each shape is checked against stock on first use and a subprocess probe
     gates the kernel; `UNSLOTH_MLX_LANE_QMM=0` turns the mode off with it, `UNSLOTH_MLX_FAST_VERIFY_LOW_ROWS=0` puts
     every row count on the kernel, and other, training and distributed models keep their methods.
     """

@@ -1281,8 +1281,6 @@ def _lane_guarded_code_source():
 
 _LANE_GUARDED_CODE_TILE = _lane_guarded_code_source()
 
-# Groups of 32 make the tile read scales and biases twice as often, so a simdgroup takes this many adjacent groups per
-# step: one span of codes and of scales per column, still one matmul and one fold per group.
 _LANE_ADJACENT_GROUPS = 4
 
 
@@ -1318,7 +1316,6 @@ def _lane_adjacent_code_source(n = _LANE_ADJACENT_GROUPS):
 
 _LANE_ADJACENT_CODE_TILE = _lane_adjacent_code_source()
 
-# Recheck a marked dot product across a simdgroup so it cannot stall the tensor tile on one lane.
 _LANE_CODE_RECHECK = """
     const uint tid = thread_index_in_threadgroup, lane = thread_index_in_simdgroup;
     const uint sg = simdgroup_index_in_threadgroup, first = threadgroup_position_in_grid.x * 512;
@@ -1411,7 +1408,7 @@ _LANE_TENSOR_WIDE = 16384   # outputs from which 8-bit fp16 weights read K slice
 _LANE_STAGED_GROUPS = 16
 _LANE_DEEP_GROUPS = 256
 _LANE_WIDE_COLUMNS = 8192   # from here four column tiles per threadgroup read paired codes faster than two
-_LANE_STAGED_COLUMNS = 8192   # outputs from which the code tile stages
+_LANE_STAGED_COLUMNS = 8192
 
 # Contraction off, so every variant rounds a row the same way; MLX inlines the source, so the pragma opens the body.
 _LANE_PREAMBLE = "#pragma clang fp contract(off)\n"
@@ -1530,7 +1527,7 @@ def _lane_guarded_probe_passed():
 
 
 def _lane_staged_codes(N, K, group_size, bits, dtype):
-    # 2-bit groups of 32 are whole words of codes per column too, so the tile stages them as it does groups of 64.
+    # 2-bit groups of 32 are whole code words per column too, so they stage like groups of 64.
     if (bits not in (2, 3, 5, 6) or group_size != 64 and (group_size, bits) != (32, 2)
             or dtype != mx.bfloat16 or N % 32):
         return False
@@ -1701,7 +1698,6 @@ def _lane_qmm_probe_key():
 
 
 def lane_qmm_geometry(M, N, K, group_size, *, bits, dtype):
-    """Row tile, reader, and embedded row count for the first-use verdict."""
     tile = 8 if M <= 8 else 16 if M <= 16 else 32
     if (codes := _lane_code_reader(M, N, K, group_size, bits, dtype)):
         return 8 if M <= 8 else 16, codes, None
@@ -1712,7 +1708,6 @@ def lane_qmm_geometry(M, N, K, group_size, *, bits, dtype):
 
 
 def lane_qmm(x, w, scales, biases, group_size, bits, *, output_dtype = None, groups = None, reader = None, prepared = None):
-    """x @ W^T for 1 to LANE_QMM_MAX_ROWS rows. Fast Verify can change readers with width."""
     (M, K), N = x.shape, w.shape[0]
     operand, sums = x, ()
     if nax.nax_available():

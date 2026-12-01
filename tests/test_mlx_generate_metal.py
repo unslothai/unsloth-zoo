@@ -1809,7 +1809,6 @@ def test_fast_verify_stages_deep_code_lanes(monkeypatch, bits):
         assert mx.allclose(result, mx.quantized_matmul(x, *weight, group_size = 64, bits = bits), atol = 0.125, rtol = 0.01).item()
     assert check() is None and inference._lane_ready_key(module, x) == (x.shape, "codes_guarded")
     cancel = mx.zeros_like(x)
-    # Groups 0, 1 and 3 lose the residual in both FP32 reductions without compensation.
     cancel[4, [0, 64 + 32 // bits, 3 * 64]], cancel[5, 0] = mx.array([1, 2.0 ** -26, -1], dtype), 1
     codes, coeff = mx.full_like(params["weight"], 0xFFFFFFFF), mx.full_like(module.scales, 0.25)
     coeff[7, :4] = 0.5
@@ -1848,7 +1847,7 @@ def test_tree_probe_rejects_corrupted_logits():
         tree = getattr(inference._VERIFY_STATE, "tree", None)
         call = ("fork" if tree.back[split].item() == 0 else "chain") if tree is not None else (
             "straight" if tokens[0, 1].item() == pending + 1 else "branch")
-        offset = mx.where(tokens == pending + split - 1, 0, tokens - pending)  # Match the anchor in the shifted tail.
+        offset = mx.where(tokens == pending + split - 1, 0, tokens - pending)
         logits = mx.stack((mx.where(offset == split + 1, 100, 1 + offset / 128), mx.full(tokens.shape, 0.5)), axis = -1)
         if call == damaged:
             if kind == "swap":
@@ -3272,7 +3271,7 @@ def test_nax_sorted_gather_stays_off_unmeasured_widths(monkeypatch):
     model = _QuantizedMoE()
     monkeypatch.setattr(nax, "nax_available", lambda: True)
     monkeypatch.setattr(nax, "kernel_probe_passed", lambda *args: True)
-    for generation in (17, 18):   # the row table belongs to the tensor units, not to a GPU generation
+    for generation in (17, 18):
         monkeypatch.setattr(nax, "_gpu_generation", lambda: generation)
         assert nax.sorted_gather_row_range(256, 8) == (1024, 32768) and nax.sorted_gather_row_range(2, 4) == (16, 256)
     assert nax.sorted_gather_row_range(256, 5) == (1024, -256)
