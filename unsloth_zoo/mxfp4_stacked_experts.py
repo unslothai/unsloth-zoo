@@ -96,6 +96,84 @@ def _dequantize_chunk(param, start, end, dtype, transpose, counts):
     )
 
 
+def _active_dequant_enabled():
+    # UNSLOTH_MOE_SELECTIVE_DEQUANT=0 keeps the whole stack (the same switch as the 4-bit stacks' capped plan).
+    return os.environ.get("UNSLOTH_MOE_SELECTIVE_DEQUANT", "auto").strip() != "0"
+
+
+# Calls that decoded only the routed experts, and the experts they decoded vs the full stacks they replaced.
+ACTIVE_DEQUANT_STATS = {"calls": 0, "experts_dequantized": 0, "experts_total": 0}
+
+
+def _active_experts(counts, rows):
+    """Sync-free: ``rows`` expert ids, the routed ones ascending, then unrouted padding (no row reaches it). At most
+    ``rows`` experts can be routed, so a (rows, N, K) stack holds every one; offsets stay on the device."""
+    E = counts.shape[0]
+    unrouted_last = (counts == 0).to(torch.int64) * E + torch.arange(E, device = counts.device)
+    experts = torch.argsort(unrouted_last)[:rows]
+    sub_counts = counts.index_select(0, experts)
+    return experts, sub_counts
+
+
+def _dequantize_experts_by_id(param, experts, dtype, transpose, sub_counts):
+    """``_dequantize_chunk`` for the experts ``experts`` (device ids) of the stack, in that order."""
+    if hasattr(param, "dequantize_experts"):  # NVFP4 / MXFP8 / own-format stacks (packed_experts.py)
+        from unsloth_zoo.packed_experts import PACKED_EXPERT_STATS
+        if not torch.compiler.is_compiling():
+            PACKED_EXPERT_STATS["chunks"] += 1
+        rows = param.dequantize_experts_by_id(experts, dtype, False, sub_counts)
+        return rows.transpose(-2, -1) if transpose else rows
+    scales = _scales(param)
+    return mxfp4_dequantize(
+        param.data.index_select(0, experts), scales.index_select(0, experts), dtype = dtype, transpose = transpose,
+        token_counts = sub_counts,
+    )
+
+
+def _packed_expert_bytes(param):
+    """Packed bytes of one expert (codes and per-expert companions), which the routed-expert decode gathers."""
+    E = param._original_shape[0]
+    nbytes = getattr(param, "nbytes_packed", None)
+    if nbytes is not None:
+        return nbytes() / E
+    scales = param.mxfp4_scales
+    return (param.data.numel() * param.data.element_size() + scales.numel() * scales.element_size()) / E
+
+
+def _active_grouped_mm(inputs, param, counts, dtype, transpose, out_dim):
+    """Few rows: decode only as many experts as there are rows (every routed one), not the dense (E, N, K) stack.
+    Taken only when those experts' dense rows plus their gathered packed bytes stay within 7/8 of the dense stack.
+    None when it does not apply or the smaller stack still does not fit."""
+    M = inputs.shape[0]
+    E = param._original_shape[0]
+    if not (0 < M < E and _active_dequant_enabled()):
+        return None
+    if hasattr(param, "dequantize_experts") and not hasattr(param, "dequantize_experts_by_id"):
+        return None
+    dense = _expert_bytes(param, dtype)
+    if 8 * M * (dense + _packed_expert_bytes(param)) > 7 * E * dense:
+        return None
+    if M * dense > _chunk_bytes():
+        return None
+    try:
+        experts, sub_counts = _active_experts(counts, M)
+        ends = torch.cumsum(sub_counts, 0, dtype = torch.int32)
+        weight = _dequantize_experts_by_id(param, experts, dtype, transpose, sub_counts)
+        if _no_host_sync(inputs.device) and not _grouped_mm_capture_safe(inputs, weight):
+            out = _masked_grouped_mm(inputs, weight, ends, 0, inputs.new_zeros((M, out_dim)))
+        else:
+            out = _grouped_mm(inputs, weight, ends)
+    except torch.cuda.OutOfMemoryError:
+        if _tracing_or_capturing(inputs.device):
+            raise
+        return None
+    if not torch.compiler.is_compiling():
+        ACTIVE_DEQUANT_STATS["calls"] += 1
+        ACTIVE_DEQUANT_STATS["experts_dequantized"] += M
+        ACTIVE_DEQUANT_STATS["experts_total"] += E
+    return out
+
+
 def _chunk_budget(device):
     state = _CHUNK_BUDGET.get(device.index)
     if state is None:
@@ -121,6 +199,11 @@ def _chunked_grouped_mm(inputs, param, counts, ends, dtype, transpose):
         # One expert of this size (or less) already failed to allocate: skip straight to the fused kernel.
         del out
         return mxfp4_grouped_matmul(inputs, param.data, _scales(param), counts, trans = not transpose)
+    if adaptive and ends is None:
+        # Host offsets are not read yet, so only sync-free routed-expert selection applies.
+        result = _active_grouped_mm(inputs, param, counts, dtype, transpose, out_dim)
+        if result is not None:
+            return result
     step = _experts_per_chunk(param, dtype, budget)
     ends_device = None
     active = None
@@ -352,8 +435,7 @@ def _scales(param):
 def _grouped(inputs, param, counts, ends, transpose):
     if _fused(inputs, param, transpose):
         return mxfp4_grouped_matmul(inputs, param.data, _scales(param), counts, trans = not transpose)
-    if ends is None:
-        ends = torch.cumsum(counts, 0).tolist()
+    # ``ends`` stays None on CUDA: _chunked_grouped_mm reads the offsets on the host only when several chunks need them.
     return _chunked_grouped_mm(inputs, param, counts, ends, inputs.dtype, transpose)
 
 
@@ -492,8 +574,14 @@ class Mxfp4StackedExperts(nn.Module):
         counts = torch.zeros(self.num_experts, dtype = torch.int64, device = flat_idx.device)
         counts.scatter_add_(0, flat_idx, torch.ones_like(flat_idx))
         ends_device = torch.cumsum(counts, 0, dtype = torch.int32)
-        # The fused GEMM schedules on device; only the chunked fallback needs host offsets (one sync).
-        ends = None if _fused(rows, self.gate_up_proj) or not is_mxfp4_expert_param(self.gate_up_proj) else ends_device.tolist()
+        # No host offsets here: the fused GEMM schedules on device, and the chunked fallback reads them only when its
+        # experts take more than one chunk (UNSLOTH_MXFP4_EAGER_HOST_ENDS=1 restores the eager read).
+        ends = None
+        if (
+            os.environ.get("UNSLOTH_MXFP4_EAGER_HOST_ENDS", "0") == "1"
+            and is_mxfp4_expert_param(self.gate_up_proj) and not _fused(rows, self.gate_up_proj)
+        ):
+            ends = ends_device.tolist()
 
         gate_up = mxfp4_grouped_linear(rows, self.gate_up_proj, counts, ends)
         delta = _lora_delta(self, "gate_up_proj", rows, ends_device)
