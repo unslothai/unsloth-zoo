@@ -109,7 +109,8 @@ def _ampere_tier_cuda():
 
 
 @pytest.mark.skipif(not _ampere_tier_cuda(), reason="needs an A100-class GPU (the only tier this changes)")
-@pytest.mark.parametrize("K", [192, 256])
+# K = 128 is the control: its configs are unchanged.
+@pytest.mark.parametrize("K", [128, 192, 256])
 def test_fp32_wide_key_backward_runs(K):
     import importlib.machinery
     import importlib.util
@@ -165,4 +166,6 @@ def test_fp32_wide_key_backward_runs(K):
     for name, a, b in zip(("o", "dq", "dk", "dv", "dg", "dbeta"), got, ref):
         assert torch.isfinite(a).all(), name
         err = (a.double() - b).abs().max().item() / max(b.abs().max().item(), 1e-6)
-        assert err < 2e-3, (name, err)
+        print(f"K={K} {name} rel_max_err={err:.3e}")
+        # fp32 tl.dot runs in TF32 (eps 2**-10).
+        assert err < 1e-2, (name, err)
