@@ -282,6 +282,15 @@ modifications =
         * ops/utils/index.py: prepare_sequence_ids counts segment ends with
           searchsorted, so zero-length segments in cu_seqlens no longer shift the
           ids of every later sequence (also fixes prepare_token_indices).
+    - Backported fla PR #1873 in ops/common/chunk_delta_h.py (+ inline "Unsloth:
+      backported from fla PR #1873" comment): every multi-stage config of
+      chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64 (the GDN / KDA state
+      backward) needs 176 KB (K <= 192) or 225 KB (K <= 256) of shared memory
+      with fp32 inputs and keys wider than 128, above an A100's 163 KB, so the
+      backward raised OutOfResources there. Its config list also offers
+      num_stages=1 and an early_config_prune keeps only the single-stage configs
+      in that case and only the multi-stage ones everywhere else, so every other
+      GPU / dtype / K autotunes over the same candidates as before.
     - Dropped fla/ops/gated_delta_rule/naive.py (the only einops dependency; the
       reference implementation is unused on the fast path).
     - Dropped the three heavy tilelang kernel files
