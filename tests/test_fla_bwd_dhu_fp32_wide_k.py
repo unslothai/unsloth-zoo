@@ -14,10 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""fla PR 1873: the GDN / KDA state backward (chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64) offers single-stage
-configs for fp32 keys wider than 128 on A100-class shared memory, where every multi-stage config raised
-OutOfResources; every other tier / dtype / K keeps the same candidates. The tier table is simulated on CPU from the
-vendored source; the GPU test runs fp32 K = 192 / 256 forward + backward against an fp64 recurrence."""
+"""fla PR 1873: single-stage GDN / KDA state backward configs for fp32 K > 128 on A100-class shared memory."""
 
 import ast
 import os
@@ -30,7 +27,6 @@ os.environ.setdefault("UNSLOTH_VENDORED_FLA_NO_AUTORUN", "1")
 
 _SRC = pathlib.Path(__file__).resolve().parents[1] / "unsloth_zoo" / "_vendored" / "fla" / "ops" / "common" / "chunk_delta_h.py"
 _KERNEL = "chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64"
-# Shared memory per block as fla's Backend enum defines it (bytes).
 _ARCH_BYTES = {"hopper": 232448, "ampere": 166912, "ada": 101376}
 _TIERS = {"B200 / H100": 232448, "A100": 166912, "L4": 101376, "T4": 65536}
 
@@ -55,9 +51,10 @@ class _Tensor:
 
 
 def _decorator_and_prune(smem):
-    """The kernel's autotune config list and its early_config_prune, evaluated for one shared-memory tier."""
     tree = ast.parse(_SRC.read_text())
-    check = lambda arch="none", tensor_idx=0: smem >= _ARCH_BYTES[arch]
+    def check(arch="none", tensor_idx=0):
+        return smem >= _ARCH_BYTES[arch]
+
     env = {"check_shared_mem": check, "torch": _Torch, "triton": type("T", (), {"Config": _Config})}
     kernel = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == _KERNEL)
     autotune = next(
@@ -92,10 +89,8 @@ def test_bwd_dhu_candidates(tier, dtype, K):
     assert got, "every bwd_dhu config pruned"
     stages = {s for _, s, _ in got}
     if tier == "A100" and dtype == "float32" and K > 128:
-        # 176 KB (K <= 192) / 225 KB (K <= 256) for two or more stages; an A100 block gets 163 KB.
         assert stages == {1}, got
     elif smem >= _ARCH_BYTES["ampere"]:
-        # Unchanged from fla 0.5.1 + Unsloth: the multi-stage list only.
         assert stages == {2, 3, 4}, got
     else:
         assert stages == {1}, got
@@ -103,8 +98,6 @@ def test_bwd_dhu_candidates(tier, dtype, K):
 
 
 def _ampere_tier_cuda():
-    """CUDA device 0 with A100-class shared memory (below the Hopper tier): the only GPUs whose
-    bwd_dhu candidates this backport changes."""
     try:
         import torch
         if not torch.cuda.is_available() or getattr(torch.version, "hip", None):
@@ -123,14 +116,13 @@ def test_fp32_wide_key_backward_runs(K):
     from unsloth_zoo.temporary_patches.fla_vendor import _inject_vendored_fla, _vendored_injection_supported
 
     if not _vendored_injection_supported():
-        pytest.skip("vendored fla kernels need CUDA + torch>=2.7 + triton>=3.3")
+        pytest.skip(reason="vendored fla kernels need CUDA + torch>=2.7 + triton>=3.3")
     injected, _ = _inject_vendored_fla()
     if not injected:
-        pytest.skip("vendored fla injection failed on this host")
+        pytest.skip(reason="vendored fla injection failed on this host")
     from fla.ops.gated_delta_rule import chunk_gated_delta_rule
 
     def recurrence(q, k, v, g, beta):
-        # fp64 gated delta rule: S = exp(g) S; S += k (beta (v - S^T k))^T; o = scale S^T q
         q, k, v, g, beta = (t.double() for t in (q, k, v, g, beta))
         B, T, H, K = q.shape
         S = q.new_zeros(B, H, K, v.shape[-1])
