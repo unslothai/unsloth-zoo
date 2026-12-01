@@ -106,8 +106,18 @@ def has_429_exact_full_read(log_dir: str | Path) -> bool:
     keep = len(marker) - 1
     manifest_path = log_dir / ".unsloth_429_scan.json"
     import json
+    import os
+    import stat
+    # Shared HF cache: another account can plant a FIFO or device link here, and open() / read() would hang every import.
+    def open_regular(path):
+        f = open(path, "rb", opener = lambda p, fl: os.open(p, fl | getattr(os, "O_NONBLOCK", 0)))
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            f.close()
+            raise OSError(f"{path} is not a regular file")
+        return f
     try:
-        previous = json.loads(manifest_path.read_text(encoding = "utf-8"))
+        with open_regular(manifest_path) as f:
+            previous = json.loads(f.read().decode("utf-8"))
         if not isinstance(previous, dict):
             previous = {}
     except Exception:
@@ -123,7 +133,7 @@ def has_429_exact_full_read(log_dir: str | Path) -> bool:
                 hit = bool(cached[3])
             else:
                 hit, dirty = False, True
-                with open(log_file, "rb") as f:
+                with open_regular(log_file) as f:
                     tail = b""
                     while block := f.read(1 << 20):
                         if marker in block or marker in tail + block[:keep]:
