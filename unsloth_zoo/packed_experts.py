@@ -383,6 +383,19 @@ class _PackedExpertParam(torch.nn.Parameter):
         counts = None if token_counts is None else token_counts
         return self._decode(self.data[start:end], scales[start:end], g, dtype or self.packed_dtype, transpose, counts)
 
+    def dequantize_experts_by_id(self, experts, dtype = None, transpose = None, token_counts = None):
+        """``dequantize_experts`` for the ids ``experts`` (in that order), decoding only their gathered packed bytes."""
+        scales, glob = self._companions()
+        transpose = self.packed_transposed if transpose is None else bool(transpose)
+        E = self.data.shape[0]
+        experts = experts.to(self.device)
+        if scales is not None and scales.dim() > 0 and scales.shape[0] == E:
+            scales = scales.index_select(0, experts)
+        if glob is not None and glob.numel() and glob.numel() % E == 0:
+            glob = glob.reshape(E, -1).index_select(0, experts)
+        return self._decode(self.data.index_select(0, experts), scales, glob, dtype or self.packed_dtype, transpose,
+                            token_counts)
+
     def nbytes_packed(self):
         total = self.data.numel() * self.data.element_size() + self.packed_scales.numel() * self.packed_scales.element_size()
         if self.packed_global is not None:
