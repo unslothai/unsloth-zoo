@@ -25,7 +25,6 @@ import inspect
 import itertools
 import os
 import struct
-import time
 from typing import NamedTuple
 
 import mlx.core as mx
@@ -668,13 +667,13 @@ def compile_qmv_rows(dtype, group_size, bits):
              for kind in QMV_ROWS_KINDS for M in range(1, qmv_rows_most(kind) + 1)])
 
 
-def qmv_rows_matches(x, w, scales, biases, group_size, bits):
-    """Whether every kind of `qmv_rows` that takes x's rows gives each row bit for bit its one-row stock call."""
+def qmv_rows_matches(x, w, scales, biases, group_size, bits, *, kinds = QMV_ROWS_KINDS):
+    """Check eligible readers in `kinds` bitwise against stock one-row calls."""
     native = mx.concatenate([mx.quantized_matmul(x[i:i + 1], w, scales, biases, transpose = True,
                                                  group_size = group_size, bits = bits) for i in range(x.shape[0])])
     return all(mx.array_equal(qmv_rows(x, w, scales, biases, group_size, bits, *qmv_rows_args(x, bits, kind))
                               .view(mx.uint16), native.view(mx.uint16)).item()
-               for kind in QMV_ROWS_KINDS if x.shape[0] <= qmv_rows_most(kind))
+               for kind in kinds if x.shape[0] <= qmv_rows_most(kind))
 
 
 _QMV_ROWS_DTYPES = {"bfloat16": mx.bfloat16, "float16": mx.float16}
@@ -716,24 +715,6 @@ def __getattr__(name):  # `probe_qmv_rows_<dtype>_<group size>_<bits>`, the name
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-def qmv_rows_launch_costs(dtype, group_size, bits, clock = time.perf_counter):
-    # A weight of 64-128 MB and four launches per timed run, so each run is well above timer and launch noise.
-    w = mx.quantize(mx.zeros((16384, 8192), dtype = dtype), group_size = group_size, bits = bits)
-    x = mx.zeros((QMV_ROWS_STAGED_MAX, 8192), dtype = dtype)
-    launch = lambda m, kind: [qmv_rows(x[:m], *w, group_size, bits, *qmv_rows_args(x[:m], bits, kind))
-                              for _ in range(4)]
-    launches = [(m, kind) for kind in QMV_ROWS_KINDS for m in range(1, qmv_rows_most(kind) + 1)]
-    mx.eval(w, [launch(*plan) for plan in launches])
-    seconds = {plan: [] for plan in launches}
-    for _ in range(3):
-        for plan in launches:
-            mx.synchronize()
-            start = clock()
-            mx.eval(launch(*plan))
-            seconds[plan].append((clock() - start) / 4)
-    return {plan: sorted(spent)[1] for plan, spent in seconds.items()}
-
-
 def qmv_rows_sizes(rows, most):
     count = -(-rows // most)
     size, extra = divmod(rows, count)
@@ -741,10 +722,16 @@ def qmv_rows_sizes(rows, most):
 
 
 @functools.cache
-def qmv_rows_plan(costs, rows):
-    """The (rows per launch at most, launch kind) whose balanced launches of `rows` rows cost least by `costs`."""
-    costs = dict(costs)
-    return min(sorted(costs), key = lambda plan: sum(costs[(m, plan[1])] for m in qmv_rows_sizes(rows, plan[0])))
+def qmv_rows_plan(rows, bits, tensor_units):
+    _, products = _qmv_rows_values(bits)
+    if tensor_units:
+        # Staging amortizes its setup on a split of at least twelve low-bit rows.
+        staged = bits <= 3 and min(qmv_rows_sizes(rows, QMV_ROWS_STAGED_MAX)) >= 12
+    else:
+        # Inline prescaling spills beyond 96 products per lane. Four-bit inputs need no prescaling.
+        staged = bits != 4 and min(qmv_rows_sizes(rows, QMV_ROWS_MAX)) * products > 96
+    kind = "staged" if staged else "inline"
+    return qmv_rows_most(kind), kind
 
 
 # Row-invariant small-row x @ W^T for 2- to 8-bit codes, on simdgroup matrices or on M5 tensor units
@@ -1692,12 +1679,12 @@ def _lane_tensor_launch(M, Ns, K, group_size, bits, dtype, output_dtype, groups,
                              output_shapes = [(M, N) for N in Ns], output_dtypes = [output_dtype] * len(Ns))
 
 
-@functools.cache
+@nax._cache_first_use
 def _lane_codes_probe_passed():
     return nax.kernel_probe_passed(_LANE_CODES_PROBE_KEY, __name__, "probe_lane_codes")
 
 
-@functools.cache
+@nax._cache_first_use
 def _lane_guarded_probe_passed():
     return nax.kernel_probe_passed(_LANE_GUARDED_CODES_PROBE_KEY, __name__, "probe_lane_guarded_codes")
 
@@ -1711,10 +1698,12 @@ def _lane_staged_codes(N, K, group_size, bits, dtype):
 
 
 def _lane_code_reader(M, N, K, group_size, bits, dtype):
+    if not nax.nax_available():
+        return None
     if _lane_staged_codes(N, K, group_size, bits, dtype):
         return "codes"
     if (not fast_lane_verify.get() or not 8 < M <= 16 or bits not in (2, 3, 5, 6) or group_size != 64
-            or dtype != mx.bfloat16 or N % 32 or not nax.nax_available()):
+            or dtype != mx.bfloat16 or N % 32):
         return None
     if K // 64 >= 8 * _LANE_SIMDGROUPS and _lane_guarded_probe_passed():
         return "codes_guarded"
@@ -1884,6 +1873,18 @@ def _lane_sums_launch(M, K, group_size, dtype, split = False):
                              output_dtypes = [mx.float32, *(dtype,) * (2 * split)])
 
 
+def _lane_tensor_inputs(x, group_size, bits, reader, prepared):
+    split = reader == "bias"
+    if prepared and group_size == 64:
+        if bits == 4 and not split:
+            return x, prepared[:1]
+        if len(prepared) == 4:
+            return (prepared[3] if bits == 8 else x), prepared[:3 if split else 1]
+    M, K = x.shape
+    sums = _lane_sums_launch(M, K, group_size, x.dtype, split)(inputs = [x])
+    return _lane_tensor_x(x, bits), sums
+
+
 def lane_qmm_available():
     """Whether this is an Apple GPU (not a paravirtual one), whose simdgroup matrices the kernel's layout assumes."""
     return mx.metal.is_available() and nax._gpu_generation() is not None
@@ -1899,7 +1900,7 @@ def _lane_qmm_probe_key():
     generators = (
         lane_qmm, lane_qmm_geometry, _lane_launch, _lane_parts, _lane_tensor_launch.__wrapped__, _lane_simd_launch,
         _lane_simd_kernel.__wrapped__, _lane_simd_layout, _lane_simdgroups, _lane_paired_half,
-        _lane_sums_launch.__wrapped__, _lane_tensor_x,
+        _lane_sums_launch.__wrapped__, _lane_tensor_inputs, _lane_tensor_x,
         _lane_staged_codes, _lane_code_reader, _lane_code_launch.__wrapped__, _lane_code_recheck.__wrapped__,
         _lane_tensor_short_rows, probe_lane_qmm,
         _lane_operand, _lane_column_tiles, _lane_paired, _lane_tensor_units, _lane_tensor_reader, _lane_tensor_simdgroups,
@@ -1932,19 +1933,16 @@ def lane_qmm_geometry(M, N, K, group_size, *, bits, dtype, reader = None, codes 
     return tile, reader, M if _lane_tensor_short_rows(M, reader) else None
 
 
-def lane_qmm(x, w, scales, biases, group_size, bits, *, output_dtype = None, groups = None, reader = None):
+def lane_qmm(x, w, scales, biases, group_size, bits, *, output_dtype = None, groups = None, reader = None, prepared = None):
     (M, K), N = x.shape, w.shape[0]
     geometry = lane_qmm_geometry(M, N, K, group_size, bits = bits, dtype = x.dtype, reader = reader)
     if geometry[1] == "codes_guarded" and (output_dtype not in (None, mx.bfloat16) or groups not in (None, K // group_size)):
         geometry = lane_qmm_geometry(M, N, K, group_size, bits = bits, dtype = x.dtype, reader = reader, codes = False)
-    inputs = [x, w, scales, biases]
-    if geometry[1] in ("codes", "codes_guarded"):
-        inputs += _lane_sums_launch(M, K, group_size, x.dtype, False)(inputs = [x])
-    elif geometry[1] != "simd":
-        inputs += _lane_sums_launch(M, K, group_size, x.dtype, geometry[1] == "bias")(inputs = [x])
-        inputs[0] = _lane_tensor_x(x, bits)
+    operand, sums = x, ()
+    if geometry[1] != "simd":
+        operand, sums = _lane_tensor_inputs(x, group_size, bits, geometry[1], prepared)
     return _lane_launch(M, N, K, group_size, bits, x.dtype, output_dtype = output_dtype, groups = groups,
-                        reader = reader, geometry = geometry)(inputs = inputs)[0]
+                        reader = reader, geometry = geometry)(inputs = [operand, w, scales, biases, *sums])[0]
 
 
 def lane_qmms_reader(N, K, group_size, bits, dtype, *, rows = 0):
@@ -1953,7 +1951,7 @@ def lane_qmms_reader(N, K, group_size, bits, dtype, *, rows = 0):
     return layout if reader == "simd" else reader
 
 
-def lane_qmms(x, weights, group_size, bits):
+def lane_qmms(x, weights, group_size, bits, *, prepared = None):
     """`lane_qmm` of x by each `(w, scales, biases)` of `weights` in one launch, each output's bits those of its own
     call; None unless every weight takes one `lane_qmms_reader`."""
     (M, K), Ns = x.shape, tuple(w.shape[0] for w, _, _ in weights)
@@ -1964,8 +1962,7 @@ def lane_qmms(x, weights, group_size, bits):
     if isinstance(reader, tuple):
         launch = _lane_simd_launch(M, Ns, K, group_size, bits, x.dtype, x.dtype, K // group_size, None, layout = reader)
         return launch(inputs = [x, *(a for weight in weights for a in weight)])
-    sums = _lane_sums_launch(M, K, group_size, x.dtype, reader == "bias")(inputs = [x])
-    operand = x if reader in ("codes", "codes_guarded") else _lane_tensor_x(x, bits)
+    operand, sums = _lane_tensor_inputs(x, group_size, bits, reader, prepared)
     launch = (_lane_code_launch(M, Ns, K, bits, x.dtype, x.dtype, K // group_size, guarded = reader == "codes_guarded",
                                 group_size = group_size)
               if reader in ("codes", "codes_guarded") else

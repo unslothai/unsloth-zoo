@@ -1810,8 +1810,8 @@ def test_fast_verify_stages_deep_code_lanes(monkeypatch, bits):
     weights = tuple(_quantized(n, k, 64, dtype, bits, seed = seed) for seed in (bits, bits + 1))
     x = mx.random.normal((16, k), key = mx.random.key(126)).astype(dtype)
     params = dict(zip(("weight", "scales", "biases"), weights[0]))
-    module = types.SimpleNamespace(training = False, bits = bits, mode = "affine", group_size = 64,
-                                   scales = params["scales"], get = params.get)
+    module = type("Arrays", (dict,), {})(params)   # read as a module's parameter dict
+    vars(module).update(training = False, bits = bits, mode = "affine", group_size = 64, scales = params["scales"])
     monkeypatch.setattr(inference, "_lane_coverage", lambda *_: (None, None, [], [module]))
     monkeypatch.setattr(inference, "_nax_qmm_shape", lambda *_: (columns, inner))
     for opt_in, columns, inner, cutoff, vote in (("0", 4 * n, k, 4, 8), ("1", n, k - 64, 4, 8),
@@ -1837,7 +1837,7 @@ def test_fast_verify_stages_deep_code_lanes(monkeypatch, bits):
     checked = matmul.lane_qmm(cancel, codes, coeff, mx.full_like(params["biases"], 0.5), 64, bits)
     assert checked[5, 7].item() == 2.0 ** (bits - 1)
     assert checked[4, 7].item() == 2.0 ** (bits - 27)
-    module.get = {name: array[:-16] for name, array in params.items()}.get
+    module.update({name: array[:-16] for name, array in params.items()})
     assert inference._lane_ready_key(module, x) == inference._lane_ready_shape(x.shape)
     monkeypatch.setenv("UNSLOTH_MLX_NAX", "0")
     assert geometry(16) == "simd" and inference.lane_tile_rows(module) == 8
@@ -2285,6 +2285,74 @@ def test_dense_simd_verify_admission_uses_live_lane_layout(monkeypatch, low_cuto
     assert not inf._dense_simd_fits(layer, x)
     mlp.down_proj = nn.Linear(8, x.shape[-1], bias=False).eval()
     assert not inf._dense_simd_fits(layer, x)
+
+
+@nax_only
+@pytest.mark.parametrize("split", [False, True])
+def test_lane_norm_operands_match_stock_and_feed_verify_readers(monkeypatch, split):
+    from unsloth_zoo.mlx import inference, matmul
+    norm = nn.RMSNorm(2048, eps = 1e-6)
+    norm.weight = mx.random.uniform(0.5, 1.5, (2048,), key = mx.random.key(13)).astype(mx.bfloat16)
+    for rows in (5, 6, 7, 8):
+        x = mx.random.normal((1, rows, 2048), key = mx.random.key(rows)).astype(mx.bfloat16) * norm.weight
+        expected = norm(x)
+        flat = expected.reshape(rows, 2048)
+        sums = matmul._lane_sums_launch(rows, 2048, 64, x.dtype, split)(inputs = [flat])
+        with inference._lane_normalized(norm, x, **({"split": True} if split else {})) as y:
+            operands = inference._lane_norm_operands(y)
+            assert len(operands) == (4 if split else 1)
+            assert _same_bits([y, *operands], [expected, *sums, *([matmul._lane_tensor_x(flat, 8)] if split else [])])
+            assert inference._lane_norm_operands(y + 0) is None
+        assert inference._lane_norm_operands(y) is None
+    ps = tuple(nn.QuantizedLinear(2048, n, bias = False, group_size = 64, bits = b).eval() for n, b in ((64, 4), (96, 8)))
+    for projection in ps:
+        projection.set_dtype(mx.bfloat16)
+        projection._unsloth_lane_qmm = True
+    bindings = inference._resolved_bindings(inference._NAX_QMM_CONTRACT)
+    monkeypatch.setattr(inference._VERIFY_STATE, "lane", True, raising = False)
+    rx = mx.random.normal((1, 7, 2048), key = mx.random.key(21)).astype(mx.bfloat16)
+    ref = [inference._verify_lane(projection, norm(rx), bindings) for projection in ps]
+    with inference._lane_normalized(norm, rx, split = split) as y, monkeypatch.context() as m:
+        if not split:
+            assert _same_bits([inference._verify_lane(ps[1], y, bindings)], ref[-1:])
+            ps, ref = ps[:-1], ref[:-1]
+        m.setattr(matmul, "_lane_sums_launch", lambda *a: pytest.fail("recomputed activation sums"))
+        m.setattr(matmul, "_lane_tensor_x", lambda *a: pytest.fail("recomputed the activation transpose"))
+        assert _same_bits([inference._verify_lane(projection, y, bindings) for projection in ps], ref)
+        mixed = tuple(projection for projection in ps for _ in range(2))
+        got = inference._verify_lanes(mixed, y, bindings)
+        assert _same_bits([got[i] for i in range(len(mixed))], [value for value in ref for _ in range(2)])
+    norm.set_dtype(mx.float32)
+    for activation in (x, x + mx.ones(x.shape, mx.float32)):
+        with inference._lane_normalized(norm, activation, split = split) as y:
+            assert y.dtype == mx.float32 and _same_bits([y], [norm(activation)])
+            assert inference._lane_norm_operands(y) is None
+
+
+@nax_only
+@pytest.mark.parametrize("width", [640, 2048, 4096])
+def test_lane_residual_norm_matches_rounded_sum(width):
+    from unittest.mock import patch
+    from unsloth_zoo.mlx import inference, matmul
+    norm = nn.RMSNorm(width)
+    norm.weight = mx.random.uniform(0.5, 1.5, (width,), key = mx.random.key(7)).astype(mx.bfloat16)
+    x, res = mx.random.normal((2, 1, 7, width), key = mx.random.key(width)).astype(mx.bfloat16)
+    for skip in (res, res.astype(mx.float32)):
+        rounded = x + skip
+        expected, reference = norm(rounded), ()
+        if rounded.dtype == mx.bfloat16:
+            flat = expected.reshape(-1, width)
+            sums = matmul._lane_sums_launch(flat.shape[0], width, 64, flat.dtype, True)(inputs = [flat])
+            reference = (*sums, matmul._lane_tensor_x(flat, 8))
+        with (patch.object(inference, "_lane_norm_launch", wraps = inference._lane_norm_launch) as launch,
+              inference._lane_residual_normalized(norm, x, skip) as (merged, result)):
+            operands = inference._lane_norm_operands(result) or ()
+            assert len(operands) == len(reference) and _same_bits(operands, reference)
+            assert _same_bits([merged, result], [rounded, expected])
+        if skip is res:
+            launch.assert_called_once_with(x.shape[1], width, True, True)
+        else:
+            launch.assert_not_called()
 
 
 @real_mlx_only

@@ -567,12 +567,7 @@ def test_a_verify_block_runs_its_rows_together_and_matches_one_token_decode_step
     kind = lambda inputs, staged: "prepared" if inputs is not None else "staged" if staged else "inline"
     monkeypatch.setattr(matmul, "qmv_rows", lambda x, *args: calls.append((*x.shape, kind(*args[5:]))) or kernel(x, *args))
     matmul.compile_qmv_rows.cache_clear()
-    # Launches are timed once per kernel; here staged launches are cheapest up to 16 rows, or prepared ones up to 4.
-    timed, cheaper = [], "staged" if bits in (4, 6) else "prepared"
-    costs = _spilling_costs(16, staged = 0.8) if cheaper == "staged" else _spilling_costs(4)
-    monkeypatch.setattr(inference, "_QMV_ROWS_COSTS", {})
     monkeypatch.setattr(inference, "_QMV_ROWS_LAYOUTS", {})
-    monkeypatch.setattr(matmul, "qmv_rows_launch_costs", lambda *kernel: timed.append(kernel) or costs)
     steps, snapshots, decoded = _clone(cache), {0: cache}, []
     for t in range(block.shape[1]):
         decoded.append(lm(block[:, t : t + 1], cache = steps, **_captured(lm)))
@@ -581,19 +576,18 @@ def test_a_verify_block_runs_its_rows_together_and_matches_one_token_decode_step
     stepped = SimpleNamespace(logits = mx.concatenate([out.logits for out in decoded], axis = 1), hidden_states = [mx.concatenate(parts, axis = 1) for parts in zip(*(out.hidden_states for out in decoded))])
     projections = [p for _, p in lm.named_modules() if isinstance(p, nn.QuantizedLinear)]
     model.generate, model._unsloth_speculates = lambda *args, **kwargs: None, True  # marked as building a drafter does
-    # Settled at load, outside any verify scope: every row count built, launches timed once, each layout checked.
     inference.warm_inference(model)
     with inference.exact_speculative_verify(model):
         step = 512 if bits in (4, 5) else 256
-        assert {M for M, K, _ in calls if K == step} == set(range(1, 17)) and timed == [(mx.bfloat16, 64, bits)]
+        assert {M for M, K, _ in calls if K == step} == set(range(1, 17))
         supported, support = [], matmul.qmv_rows_supported
         monkeypatch.setattr(matmul, "qmv_rows_supported", lambda *args: supported.append(args) or support(*args))
         calls.clear()
         assert all(_same(_state(stepped, entries), _verified(lm, cache, block, keep)) for keep, entries in snapshots.items())
-        assert {(M, launched) for M, K, launched in calls} == {(M, cheaper) for M in ({11} if cheaper == "staged" else {4, 3})}  # 11 or 4 + 4 + 3
+        staged = bits == 5 and not inference._verify_nax_gpu()
+        assert {(M, launched) for M, K, launched in calls} == ({(11, "staged")} if staged else {(5, "inline"), (6, "inline")})
         _verified(lm, cache, block[:, :5], 0)
-        assert (5 if cheaper == "staged" else 2, lm.args.hidden_size, cheaper) in calls and not supported
-        assert timed == [(mx.bfloat16, 64, bits)]
+        assert (5, lm.args.hidden_size, "staged" if staged else "inline") in calls and not supported
         probe, recorded = nax.kernel_probe_passed, matmul.qmv_rows  # replaced scales settle again, natively if these fail
         fresh = lambda: [setattr(p, "scales", mx.array(p.scales)) for p in projections]
         for failed in ((nax, "kernel_probe_passed", lambda key, *args: not key.startswith(matmul.QMV_ROWS_PROBE_KEY) and probe(key, *args)),
@@ -706,12 +700,6 @@ def test_nvfp4_verify_rows_do_not_contract():
     assert mx.array_equal(y.view(mx.uint16), ref.view(mx.uint16)).item()
 
 
-def _spilling_costs(most, prepared = 0.9, staged = 1):  # one unit per launch and per row; launches over `most` rows spill
-    per_row = {"inline": 1, "prepared": prepared, "staged": staged}
-    return {(m, kind): 1 + m * per_row[kind] if m <= most else 100 for kind in per_row
-            for m in range(1, 17 if kind == "staged" else 9)}
-
-
 def test_each_verify_rows_kernel_has_its_own_probe_building_only_that_kernel(monkeypatch):
     import itertools
     from unsloth_zoo.mlx import matmul
@@ -733,9 +721,9 @@ def test_each_verify_rows_kernel_has_its_own_probe_building_only_that_kernel(mon
 def test_verify_rows_serve_only_projections_whose_one_row_call_is_stock(monkeypatch):
     import mlx.nn as nn
     from unsloth_zoo.mlx import inference, matmul
-    monkeypatch.setattr(inference, "_QMV_ROWS_COSTS", {})
     monkeypatch.setattr(inference, "_QMV_ROWS_LAYOUTS", {})
-    monkeypatch.setattr(matmul, "qmv_rows_launch_costs", lambda *kernel: _spilling_costs(8))
+    assert [matmul.qmv_rows_plan(n, 2, True)[1] for n in (11, 12)] == ["inline", "staged"]
+    assert matmul.qmv_rows_plan(8, 4, False) == (8, "inline")
     supported, support = [], matmul.qmv_rows_supported
     monkeypatch.setattr(matmul, "qmv_rows_supported", lambda *args: supported.append(args) or support(*args))
     linear = nn.Linear(512, 64, bias = False)
@@ -758,38 +746,6 @@ def test_verify_rows_serve_only_projections_whose_one_row_call_is_stock(monkeypa
     assert inference._qmv_rows_kernel(p) is None
     monkeypatch.setattr(nn.QuantizedLinear, "__call__", linear_call)
     assert inference._qmv_rows_kernel(p) == (mx.bfloat16, 64, 4)
-
-
-def test_verify_rows_launch_the_plan_their_launch_costs_make_cheapest():
-    from unsloth_zoo.mlx import matmul
-    plan = lambda costs, rows: matmul.qmv_rows_plan(tuple(costs.items()), rows)
-    # As few launches as fit under the spill, balanced, with the cheaper inputs.
-    assert plan(_spilling_costs(6), 16) == (6, "prepared") and matmul.qmv_rows_sizes(16, 6) == [6, 5, 5]
-    assert plan(_spilling_costs(8, prepared = 1.1), 16) == (8, "inline")
-    assert plan(_spilling_costs(8, staged = 0.8), 16) == (8, "staged")
-    assert plan(_spilling_costs(16, staged = 0.8), 16) == (16, "staged")
-    assert plan(_spilling_costs(4), 3) in {(3, "prepared"), (4, "prepared")}
-
-
-def test_verify_row_launches_are_costed_by_the_median_of_three_timed_runs(monkeypatch):
-    from unsloth_zoo.mlx import matmul
-    now, spent, runs = [0.0], [0.0], {}
-
-    def clock():
-        now[0], spent[0] = now[0] + spent[0], 0.0
-        return now[0]
-
-    def launch(x, w, scales, biases, group_size, bits, inputs, staged):
-        rows, prepared = x.shape[0], inputs is not None
-        durations = (0, rows, 50, rows + 0.5 * prepared + 0.25 * staged)
-        spent[0] += next(runs.setdefault((rows, prepared, staged), iter([d for d in durations for _ in range(4)])))
-        return x
-    monkeypatch.setattr(matmul, "qmv_rows", launch)
-    monkeypatch.setattr(matmul, "qmv_rows_inputs", lambda x, bits: x)
-    # A warm run, then three timed runs of four launches each, every launch advancing the clock by its own time.
-    costs = matmul.qmv_rows_launch_costs(mx.bfloat16, 64, 4, clock)
-    extra = {"inline": 0, "prepared": 0.5, "staged": 0.25}
-    assert costs == {(m, kind): m + extra[kind] for kind in extra for m in range(1, 17 if kind == "staged" else 9)}
 
 
 @pytest.mark.parametrize("mixed", [False, True])
@@ -2571,8 +2527,6 @@ def test_a_block_read_in_one_pass_over_the_kv_prefix_matches_one_row_sdpa_calls_
     # Rows on both sides of a block-count step stay one-row calls, as do array masks, quantized caches and float32 rows.
     monkeypatch.setattr(inference, "_EXACT_ATTENTION_MIN_KEYS", 0)
     monkeypatch.setattr(inference, "_VERIFY_VERDICTS", {})
-    monkeypatch.setattr(inference, "_exact_attention_faster", lambda per_row, fused: True)
-    monkeypatch.setattr(inference, "_EXACT_ATTENTION_TIMED", {})
     blocks = lambda n: inference._sdpa_vector_blocks(gqa, n)
     q, k = mx.zeros((1, heads[0], 4, 256), mx.bfloat16), mx.zeros((1, heads[1], 70000, 256), mx.bfloat16)
     for n in (1024, 4096, 8192, 16384, 32768, 65536):
@@ -2584,57 +2538,22 @@ def test_a_block_read_in_one_pass_over_the_kv_prefix_matches_one_row_sdpa_calls_
     assert isinstance(inference._exact_attention(q, k, k, 0.0625, None, None, lambda: q), mx.array) and inference._VERIFY_VERDICTS
 
 
-def test_exact_attention_engages_where_timed_faster_and_caches_each_bucket_verdict(monkeypatch):
-    from unsloth_zoo.mlx import inference
-    timings, timed = [], inference._exact_attention_faster
-    faster = lambda per_row, fused: timings.append(per_row()) or timings[-1] in wins
-    monkeypatch.setattr(inference, "_exact_attention_faster", faster)
-    monkeypatch.setattr(inference, "_verify_admitted", lambda key, native, fused: "kernel")
-    monkeypatch.setattr(inference, "_EXACT_ATTENTION_TIMED", {})
-    q, k, wins = mx.zeros((1, 24, 4, 256), mx.bfloat16), mx.zeros((1, 4, 40000, 256), mx.bfloat16), {20000, 9500}
-    attend = lambda keys, rows = q: inference._exact_attention(rows, k[:, :, :keys], k[:, :, :keys], 0.0625, None, None, lambda: keys)
-    work = inference.first_use_work()
-    # Below the bottom limit nothing is timed; above it each power-of-two bucket is timed once, and its verdict holds for it alone.
-    assert [attend(n) for n in (5000, 9000, 12000, 20000, 30000, 40000, 10000)] == [5000, 9000, 12000, "kernel", "kernel", 40000, 10000]
-    assert timings == [9000, 20000, 40000] and inference.first_use_work() == work + 3
-    # Each width is timed apart, and a loss in a larger bucket leaves a smaller one to its own timing.
-    assert attend(40000, q[:, :, :3]) == 40000 and attend(9500, q[:, :, :3]) == "kernel" and timings == [9000, 20000, 40000, 40000, 9500]
-    monkeypatch.setattr(inference, "_EXACT_ATTENTION_RETRY", 1)
-    q5 = mx.zeros((1, 24, 5, 256), mx.bfloat16)
-    del timings[:]
-    seen = [(attend(9800, q5), len(timings)) for _ in range(20)]
-    assert {out for out, _ in seen} == {9800} and [n for _, n in seen] == [1, 1, 2, 2, 2, 2] + [3] * 14
-    first = attend(17000, q5)
-    wins.add(17000)
-    assert [first] + [attend(17000, q5) for _ in range(4)] == [17000, 17000, "kernel", "kernel", "kernel"] and timings == [9800] * 3 + [17000] * 2
-    # A kernel that cannot build is a loss, while a failed command buffer still raises.
-    for message, raised in (("Unable to build metal library from source", False), (inference._FAILED_BUFFER, True)):
-        monkeypatch.setattr(inference, "_EXACT_ATTENTION_TIMED", {})
-        monkeypatch.setattr(inference, "_exact_attention_faster", lambda per_row, fused: (_ for _ in ()).throw(RuntimeError(message)))
-        with pytest.raises(RuntimeError) if raised else contextlib.nullcontext():
-            assert attend(17000, q5) == 17000 and list(inference._EXACT_ATTENTION_TIMED.values()) == [[1, 2]]
-    # A threadgroup over the device's limit is retimed at the limit MLX quotes; a limit below one row pair's is a loss.
-    refusal = "Thread group size (1024) is greater than  the maximum allowed threads per threadgroup (%d)."
-    for limit, kernel in ((640, True), (96, False)):
-        monkeypatch.setattr(inference, "_EXACT_ATTENTION_TIMED", {})
-        monkeypatch.setattr(inference, "_EXACT_ATTENTION_THREADS", {})
-        refused = []
-        def faster(per_row, fused):
-            if not refused:
-                refused.append(1)
-                raise ValueError(refusal % limit)
-            return True
-        monkeypatch.setattr(inference, "_exact_attention_faster", faster)
-        assert (attend(17000, q5) == "kernel") is kernel
-        assert inference._EXACT_ATTENTION_THREADS == ({(mx.bfloat16, 6): 640} if kernel else {})
-    # The kernel must beat the one-row calls by 5% on the medians of three alternating runs; each run advances the clock by its own time.
-    for rows, kernel, verdict in (((10, 30, 10), (9.4, 9.4, 30), True), ((10, 10, 40), (9.4, 9.6, 9.6), False)):
-        now, spent, order = [0.0], [0.0], []
-        def clock():
-            now[0], spent[0] = now[0] + spent[0], 0.0
-            return now[0]
-        run = lambda durations, value: (lambda it: lambda: order.append(value.item()) or spent.__setitem__(0, next(it)) or value)(iter((0,) + durations))
-        assert timed(run(rows, mx.zeros(())), run(kernel, mx.ones(())), clock) is verdict and order == [0, 1] * 4
+def test_exact_attention_refits_threadgroup_and_remembers_refusals(monkeypatch):
+    from unsloth_zoo.mlx import inference as I
+    q, k = mx.zeros((1, 24, 4, 256), mx.bfloat16), mx.zeros((1, 4, 4, 256), mx.bfloat16)
+    monkeypatch.setattr(I, "_EXACT_ATTENTION_THREADS", limits := {})
+    launch = Mock(side_effect = [ValueError("maximum allowed threads per threadgroup (640)"), q])
+    monkeypatch.setattr(I, "_exact_attention_rows", launch)
+    assert I._launched_rows(q, k, k, 1, 32) is q and launch.call_count == 2 and limits == {(q.dtype, 6): 640}
+    k_long = mx.zeros((1, 4, 9000, 256), mx.bfloat16)
+    monkeypatch.setattr(I, "_verify_nax_gpu", lambda: True)
+    monkeypatch.setattr(I, "_VERIFY_VERDICTS", {})
+    monkeypatch.setattr(I, "_native_causal_attention", lambda *args: None)
+    launch = Mock(side_effect = [RuntimeError("allocation refused"), ValueError("maximum allowed threads per threadgroup (96)")])
+    monkeypatch.setattr(I, "_exact_attention_rows", launch)
+    for width in (2, 3, 4, 4, 4):
+        assert I._exact_attention(q[:, :, :width], k_long, k_long, 1, None, None, lambda: "native") == "native"
+    assert [args.args[0].shape[2] for args in launch.call_args_list] == [4, 4]
 
 
 def test_long_verify_blocks_read_attention_in_one_pass_and_match_the_native_verifier(qwen_4bit, monkeypatch):
