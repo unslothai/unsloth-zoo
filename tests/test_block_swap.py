@@ -2715,7 +2715,7 @@ def test_remove_unwraps_a_swap_wrapper_under_routing_replay():
 
 
 def test_shared_pool_never_grows_one_card_of_a_split_layer():
-    # depth 2: per-layout pools need (106, 6001) bytes, shared slabs (300, 3000): GPU 0 would triple, so no sharing.
+    # depth 2: sharing would grow GPU 0 from 106 to 300 bytes, so no sharing.
     class _B:
         def __init__(self, sig, sizes):
             self.sig, self.sizes = sig, sizes

@@ -154,7 +154,7 @@ class _Slab(dict):
 
 
 class _SlabSlot(tuple):
-    """(bufs, views) of one layout over a _Slab, stored as `raw`."""
+    """(bufs, views) of one layout over a _Slab, which is kept as `raw`."""
 
 
 # fp8 disk-tier blocks (weights plus their scales) are entropy coded byte by byte (about 0.83x raw) unless this is 0
@@ -2055,7 +2055,6 @@ class BlockSwap:
         return self._bind(free.pop(), block) if free else None
 
     def _plan_pools(self):
-        """Share one slab pool per device set when several layouts take fewer bytes than a pool per layout."""
         self._slabs, self._slab_views = {}, {}
         groups = {}
         for b in self.blocks:

@@ -156,7 +156,6 @@ def test_uniform_model_keeps_the_per_layout_pool(monkeypatch):
 
 
 def test_one_large_layer_keeps_pools_per_layout():
-    # Sharing would size every slab for the bf16 layer: per-layout pools are smaller.
     layers = _model(["bf16"] + ["q2"] * 7)
     sw = BlockSwap(layers, 8, prefetch_depth = 2, device = "cuda")
     try:
@@ -166,7 +165,6 @@ def test_one_large_layer_keeps_pools_per_layout():
 
 
 def test_shared_slabs_survive_auto_depth_grow_and_shrink(monkeypatch):
-    # Room check is stubbed: a shared card or capped allocator may not have the room.
     monkeypatch.setattr(_mod, "_free_device_bytes", lambda dv: 1 << 40)
     layers = _model(_MIXED)
     sw = BlockSwap(layers, len(layers), prefetch_depth = 1, device = "cuda")
