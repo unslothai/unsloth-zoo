@@ -73,8 +73,7 @@ class _Without:
 
 
 def _hide_hook_getter(monkeypatch):
-    # torch < 2.8 has no torch._C._autograd._top_saved_tensors_default_hooks. torch's own checkpoint needs it on
-    # newer versions, so hide it only from the patch module, then install the old-torch hook tracking.
+    # Emulate torch < 2.8: hide the getter from the patch module only (torch's own checkpoint still needs it).
     import torch.utils.checkpoint as checkpoint_module
     autograd = _Without(torch._C._autograd, _top_saved_tensors_default_hooks = None)
     monkeypatch.setattr(bnb_patches, "torch", _Without(torch, _C = _Without(torch._C, _autograd = autograd)))
