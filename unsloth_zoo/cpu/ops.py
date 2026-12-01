@@ -775,7 +775,7 @@ def _causal_pad_wanted():
 
 def _is_causal_right_pad_mask(mask, q_len, k_len):
     """Right-padded causal mask? is_causal matches on real rows; padded rows differ, so they must carry no loss."""
-    # Compiled: off, and decided before any length test, which would guard (and specialize) a dynamic length.
+    # Keep above the length checks: under torch.compile they would guard (and specialize) dynamic lengths.
     if torch.compiler.is_compiling():
         return False
     if not (isinstance(mask, torch.Tensor) and mask.dtype == torch.bool and mask.dim() == 4 and mask.device.type == "cpu"

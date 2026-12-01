@@ -132,8 +132,6 @@ def test_kill_switch_and_other_masks(mapping, monkeypatch):
 
 
 def test_compiled_dynamic_lengths_do_not_guard(mapping):
-    # The length tests (q_len == k_len, k_len >= 513) ran before the compile bypass: a dynamic length marked from 256
-    # failed with a constraint violation, and every other length recompiled.
     from unsloth_zoo.cpu import ops
     table, original = mapping
     assert ops.patch_cpu_sdpa_causal_right_pad() is True
