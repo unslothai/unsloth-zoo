@@ -409,7 +409,11 @@ class _ChunkedLinearCrossEntropy(torch.autograd.Function):
         if ctx.has_weight:
             # A bf16 head gradient formed already divided by the divisor: only grad_output is left to apply.
             wscale = grad_output if ctx.weight_prescaled else scale
-            if _scale_in_place_ok(ctx.owned_weight_grad, grad_weight):
+            # Scale at the wider dtype: a bf16 buffer for float32 weights is cast first, so no extra bf16 rounding.
+            owned = _scale_in_place_ok(ctx.owned_weight_grad, grad_weight)
+            if grad_weight.dtype.itemsize < ctx.weight_dtype.itemsize:
+                grad_weight = grad_weight.to(ctx.weight_dtype)
+            if owned:
                 # Scale the op's own [V, H] buffer in place (bitwise equal to the product) and hand it on, so it is
                 # adopted as .grad instead of a fresh 622 MB copy; a unit scale (plain backward()) skips the pass.
                 if not bool(wscale == 1):

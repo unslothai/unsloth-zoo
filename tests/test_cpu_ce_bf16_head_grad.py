@@ -190,3 +190,17 @@ def test_float32_masters_more_rows_or_no_native_bf16_keep_the_fp32_gemm(monkeypa
     hidden, weight, labels = _inputs(64)
     monkeypatch.setattr(ops, "_native_bf16_gemm", lambda: False)
     assert _forward_head_grad_dtype(hidden.float(), weight.float(), labels, 128) == torch.float32
+
+
+def test_float32_masters_scale_the_head_grad_in_float32():
+    # A non-unit grad_output (loss / GA without num_items_in_batch) scales the float32 cast, not the bf16 buffer.
+    hidden, weight, labels = _inputs(64)
+    grads = []
+    for factor in (1.0, 1 / 3):
+        h, w = hidden.clone().requires_grad_(), weight.float().requires_grad_()
+        with torch.autocast("cpu", dtype = torch.bfloat16):
+            loss = ops.chunked_linear_cross_entropy(h, w, labels, chunk_rows = 128)
+        (loss * factor).backward()
+        grads.append(w.grad)
+    assert grads[1].dtype == torch.float32
+    assert torch.equal(grads[1], grads[0] * torch.tensor(1 / 3))
