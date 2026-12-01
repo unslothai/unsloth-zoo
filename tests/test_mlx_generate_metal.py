@@ -1720,13 +1720,12 @@ def test_lane_qmm_rows_do_not_depend_on_the_call_and_stay_within_fp32_reordering
     monkeypatch.setattr(mx.fast, "metal_kernel", lambda **kwargs: built.append(kwargs["name"]) or metal_kernel(**kwargs))
     monkeypatch.setattr(matmul, "_LANE_WIDE_COLUMNS", 192)
     matmul._lane_simd_kernel.cache_clear()
-    K = 64 * group_size   # split across eight simdgroups
-    for N in (136, 160, 192):   # one, two and four column tiles, or (4- and 8-bit on M5) the tensor units
+    K = 64 * group_size
+    for N in (136, 160, 192):
         w, scales, biases = _quantized(N, K, group_size, dtype, bits, seed = bits)
         x = (mx.random.normal((32, K), key = mx.random.key(group_size)) * (1 + mx.arange(32)[:, None])).astype(dtype)
         full = matmul.lane_qmm(x, w, scales, biases, group_size, bits)
         if not matmul._lane_tensor_units(N, bits):
-            # "slices" keeps the one-group loop, the same bits; 5 groups a simdgroup leave the unrolled loop a remainder.
             for M, groups in ((32, None), (8, None), (8, 40)):
                 matmul._lane_simd_kernel.cache_clear()
                 seen = len(built)
@@ -1752,13 +1751,10 @@ def test_lane_qmm_rows_do_not_depend_on_the_call_and_stay_within_fp32_reordering
             mx.eval(exact, bound)
         assert mx.all(mx.abs(full.astype(mx.float32) - exact) <= bound).item(), N
     matmul._lane_simd_kernel.cache_clear()
-    # On M5, 4- and 8-bit weights 160 wide run on the tensor units; everything else on simdgroup matrices, whose
-    # 2- and 4-bit weights pair their codes and, 192 wide, take four column tiles.
     tensor = nax.nax_available() and bits in (4, 8)
     assert any("tensor" in name for name in built) == tensor
-    assert any("paired" in name for name in built) == (bits in (2, 4))   # 136 wide is never on the tensor units
+    assert any("paired" in name for name in built) == (bits in (2, 4))
     column_tiles = 192 // 8 // matmul._lane_launch(1, 192, K, group_size, bits, dtype).keywords["grid"][1]
-    # 6-bit weights take one tile below 640 columns per simdgroup: K = 64 groups splits eight ways.
     shallow = bits >= 8 or bits >= 6 and K // 8 < 640
     assert tensor or column_tiles == (1 if not nax.nax_available() and shallow else 4 if bits in (2, 4) else 2)
     assert [matmul._lane_launch(16, n, K, group_size, bits, dtype).keywords["grid"][2] for n in (160, 192)] == [1, 2 if bits == 2 else 1]
@@ -1783,12 +1779,9 @@ def test_tensor_lane_readers_keep_each_rows_bits_within_fp32_reordering(monkeypa
     matmul._lane_simd_kernel.cache_clear()
     matmul._lane_sums_launch.cache_clear()
     wide = "bias" if dtype == mx.bfloat16 else "slices" if bits == 8 else "staged"
-    # 20 groups: a whole 16 of them and four past it; 19 groups cannot be staged four at a time. 24 groups: slices
-    # starting inside a run of eight; 256: deep enough for the partials to reuse the scale stages.
     narrow, runs = "slices" if bits == 4 else "staged", "scales" if bits == 4 else "staged"
     if bits == 8 and dtype == mx.bfloat16:
         narrow = runs = "bias"
-    # 256 deep: four groups, so one row's split sums are under 8 elements.
     for (N, K), reader in (((matmul._LANE_TENSOR_WIDE, 1280), wide), ((matmul._LANE_TENSOR_WIDE, 256), wide),
                            ((96, 1280), narrow), ((96, 1216), "slices"),
                            ((96, 1536), runs), ((32, 16384), runs)):
@@ -1804,7 +1797,7 @@ def test_tensor_lane_readers_keep_each_rows_bits_within_fp32_reordering(monkeypa
             wide_part = matmul.lane_qmm(x[start:start + M], w, scales, biases, 64, bits, output_dtype = mx.float32)
             assert _same_bits([part, wide_part], [full[start:start + M], widened[start:start + M]]), (N, K, start, M)
         assert {name.split("_")[4] for name in built if "tensor" in name} == {reader}, (N, K, built)
-        if reader == "scales":   # also over K's first half, as the shortlist reads it
+        if reader == "scales":
             for groups in (None, K // 128):
                 got, want = (matmul.lane_qmm(x, w, scales, biases, 64, bits, groups = groups, reader = r) for r in ("scales", "slices"))
                 assert _same_bits([got], [want]), groups
@@ -1814,7 +1807,7 @@ def test_tensor_lane_readers_keep_each_rows_bits_within_fp32_reordering(monkeypa
             bound = mx.finfo(dtype).eps * mx.abs(exact) + K * 2.0 ** -23 * (mx.abs(x.astype(mx.float32)) @ mx.abs(weight).T)
             mx.eval(exact, bound)
         assert mx.all(mx.abs(full.astype(mx.float32) - exact) <= bound).item(), (N, K)
-        if N == matmul._LANE_TENSOR_WIDE:   # the shortlist's reader, which only selects candidates
+        if N == matmul._LANE_TENSOR_WIDE:
             for rows in (1, 2):
                 few = matmul.lane_qmm(x[:rows], w, scales, biases, 64, bits, reader = "interleaved")
                 assert mx.all(mx.abs(few.astype(mx.float32) - exact[:rows]) <= bound[:rows]).item(), rows
@@ -1890,7 +1883,6 @@ def test_sibling_lane_projections_share_one_launch_per_reader_with_each_ones_bit
     import mlx.nn as nn
     from unsloth_zoo.mlx import inference, matmul
 
-    # 64 and 96 columns read on the tensor units where there are some; a biased one stays alone.
     tensor = matmul._lane_tensor_units(64, 4)
     ps = [nn.QuantizedLinear(512, n, bias = n == 32, group_size = 64, bits = 4) for n in (64, 48, 96, 16, 32)]
     for p in ps:
@@ -1900,14 +1892,13 @@ def test_sibling_lane_projections_share_one_launch_per_reader_with_each_ones_bit
     monkeypatch.setattr(inference, "_NAX_QMM_VERIFIED", {})
     monkeypatch.setattr(inference._VERIFY_STATE, "lane", True, raising = False)
     x = (mx.random.normal((1, 8, 512), key = mx.random.key(3)) * (1 + mx.arange(8)[:, None] % 3)).astype(mx.bfloat16)
-    assert inference._lane_projections(ps, x, bindings) == {}   # no call of this shape is verified yet
+    assert inference._lane_projections(ps, x, bindings) == {}
     alone = [inference._verify_lane(p, x, bindings) for p in ps]
     launches, qmms = [], matmul.lane_qmms
     monkeypatch.setattr(matmul, "lane_qmms", lambda x, ws, *args: launches.append([w.shape[0] for w, _, _ in ws]) or qmms(x, ws, *args))
     shared = inference._verify_lanes(ps, x, bindings)
     assert launches == ([[64, 96], [48, 16]] if tensor else [[64, 48, 96, 16]]) and sorted(shared) == [0, 1, 2, 3]
     assert _same_bits([shared[i] for i in sorted(shared)], [alone[i] for i in sorted(shared)])
-    # Each row of a shared launch has its bits alone too; weights of different column tiles share none.
     rows = qmms(x[0, 2:5], [(p.weight, p.scales, p.biases) for p in ps[1:4:2]], 64, 4)
     assert _same_bits(rows, [alone[i][0, 2:5] for i in (1, 3)])
     other = nn.QuantizedLinear(512, 24, bias = False, group_size = 64, bits = 4)
@@ -1919,7 +1910,7 @@ def test_sibling_lane_projections_share_one_launch_per_reader_with_each_ones_bit
     launches.clear()
     with inference.native_lane_projections():
         assert inference._verify_lanes(ps, x, bindings) == {}
-    assert inference._verify_lanes(ps, x[:, :3], bindings) == {} and not launches   # a shape not verified
+    assert inference._verify_lanes(ps, x[:, :3], bindings) == {} and not launches
     monkeypatch.setattr(inference._VERIFY_STATE, "lane", False)
     assert inference._verify_lanes(ps, x, bindings) == {} and not launches
     monkeypatch.setattr(matmul.nax, "nax_available", lambda: False)
@@ -1946,7 +1937,6 @@ def test_non_nax_deep_simd_preserves_rows_when_column_tiles_change():
     n, k = 48, 17408
     weights = [_quantized(n, k, 64, mx.bfloat16, 8, seed=seed) for seed in (1, 2)]
     x = mx.random.normal((9, k), key=mx.random.key(3)).astype(mx.bfloat16)
-    # These groups straddle the 16-way split and share one 8-way slice.
     groups = mx.array([0, 17, 18])
     w, scales, biases = weights[0]
     w[0], scales[0], biases[0] = 0, 0, 0
@@ -1957,13 +1947,10 @@ def test_non_nax_deep_simd_preserves_rows_when_column_tiles_change():
     assert [(r.columns, r.simdgroups) for r in layouts] == [(1, 16), (2, 16)]
     inline = [matmul.lane_qmm(x, *arrays, 64, 8)[1:] for arrays in weights]
     assert _same_bits(matmul.lane_qmms(x[1:], weights, 64, 8), inline)
-    # 6-bit weights take two tiles only when deep enough per simdgroup, with the bits of one.
     layouts = [matmul.lane_qmms_reader(n, depth, 64, 6, x.dtype, rows=8) for depth in (k, 4096)]
     assert [(r.columns, r.simdgroups) for r in layouts] == [(2, 16), (1, 8)]
-    assert [matmul._lane_column_tiles(n, depth, 64, 6, rows=8) for depth in (4608, 5120)] == [1, 2]   # 9, 10 groups per simdgroup
-    # Depth counts columns, so groups of 32 and 128 tile a shape as groups of 64 do.
+    assert [matmul._lane_column_tiles(n, depth, 64, 6, rows=8) for depth in (4608, 5120)] == [1, 2]
     assert [matmul._lane_column_tiles(n, depth, gs, 6, rows=8) for gs in (32, 128) for depth in (4608, 5120)] == [1, 2, 1, 2]
-    # A narrow deep projection splits K 16 ways, so it needs twice the columns before it tiles.
     assert matmul._lane_simdgroups(512, 8192, 32) == 16
     assert [matmul._lane_column_tiles(512, depth, 32, 6, rows=8) for depth in (8192, 10240)] == [1, 2]
     six = _quantized(n, k, 64, mx.bfloat16, 6, seed=4)
@@ -1986,7 +1973,7 @@ def test_non_nax_paired_half_2g32_preserves_rows_and_wide_columns(monkeypatch):
         assert _same_bits([matmul.lane_qmm(x[start:start + m], *w, 32, 2) for w in ws], [y[start:start + m] for y in full])
     launch = lambda m: matmul._lane_simd_launch(m, (n,), k, 32, 2, mx.bfloat16, mx.bfloat16, k // 32, None)(inputs = [x[:m], *ws[0]])[0]
     paired = [launch(m) for m in (8, 17)]
-    monkeypatch.setattr(matmul, "_lane_paired_half", lambda *a: False)   # the generic lane loop, every row bit for bit
+    monkeypatch.setattr(matmul, "_lane_paired_half", lambda *a: False)
     assert _same_bits(paired, [launch(m) for m in (8, 17)])
 
 
@@ -2025,7 +2012,7 @@ def test_lane_qmms_keeps_each_weights_bits_on_every_reader():
               for i, N in enumerate(Ns)]
         reader = matmul.lane_qmms_reader(Ns[0], K, 64, bits, dtype)
         readers.add(reader.columns if isinstance(reader, tuple) else reader)
-        for rows in (1, 5, 20):   # one row of four groups: split sums under 8 elements
+        for rows in (1, 5, 20):
             x = mx.random.normal((rows, K), key = mx.random.key(rows)).astype(dtype)
             assert _same_bits(matmul.lane_qmms(x, ws, 64, bits), [matmul.lane_qmm(x, *w, 64, bits) for w in ws]), (bits, K, rows)
     assert readers == ({"staged", "slices", "bias"} if tensor else {1, 2, 4})
@@ -2052,7 +2039,7 @@ def test_dense_simd_normalization_publishes_lane_operands_for_its_output(monkeyp
     calls = []
     simd = matmul._lane_simd_dense
     monkeypatch.setattr(matmul, "_lane_simd_dense", lambda *a, **kw: calls.append(kw) or simd(*a, **kw))
-    other = 128 if group_size == 64 else 64   # tables of another group size: the projections read the normalized rows
+    other = 128 if group_size == 64 else 64
     with inference._dense_simd_normalized(norm, x, residual, group_size = other) as (_, normalized):
         if width % other == 0:
             got = inference._lane_projections(ps, normalized, bindings)
@@ -2060,7 +2047,7 @@ def test_dense_simd_normalization_publishes_lane_operands_for_its_output(monkeyp
     with inference._dense_simd_normalized(norm, x, residual, group_size = group_size) as (skip, normalized):
         assert _same_bits((skip, normalized), (merged, expected))
         got = inference._lane_projections(ps, normalized, bindings)
-        # Only weights with one K split share a table launch: the split orders each output's sums.
+        # Only one K split shares a table launch: the split orders each output's sums.
         shared = len({matmul._lane_simdgroups(p.weight.shape[0], width, group_size) for p in ps}) == 1
         assert sorted(got) == ([0, 1] if shared else []) and _same_bits([got[i] for i in got], [reference[i] for i in got])
         assert not inference._lane_projections(ps, normalized + 0, bindings)
@@ -2121,7 +2108,7 @@ def test_dense_simd_swiglu_down_rounds_before_adding_residual(monkeypatch, width
         assert inference._dense_simd_down(gate, up, skip, layout, bits = bits) is None
     inference.probe_dense_simd_tables()
     down = inference._dense_simd_down
-    probed = inference._DENSE_SIMD_PROBE[1] // group_size   # the probe's groups of this case's size
+    probed = inference._DENSE_SIMD_PROBE[1] // group_size
     monkeypatch.setattr(inference, "_dense_simd_down",
                         lambda *a, **kw: down(*a, **kw) + (kw["bits"] == bits and a[3][1].shape[-1] == probed))
     pytest.raises(AssertionError, inference.probe_dense_simd_tables)
@@ -2132,7 +2119,7 @@ def test_dense_simd_swiglu_down_rounds_before_adding_residual(monkeypatch, width
 def test_dense_simd_verify_admission_uses_live_lane_layout(monkeypatch, low_cutoff, group_size):
     from unsloth_zoo.mlx import inference as inf
 
-    layer, mlp = nn.Module(), nn.Module()  # any family whose block has the three projections
+    layer, mlp = nn.Module(), nn.Module()
     layer.mlp = mlp
     native = inf._dense_qmm_class(nn.QuantizedLinear.__call__)
     p = dict.__new__(inf._lane_module_class(native))
@@ -2158,11 +2145,11 @@ def test_dense_simd_verify_admission_uses_live_lane_layout(monkeypatch, low_cuto
     assert inf._dense_simd_fits(layer, x)
     for name in ("gate_proj", "switch_mlp"):
         rejected(lambda m: m.setitem(mlp, name, None if name == "gate_proj" else p))
-    for module, name in ((layer, "mlp"), (mlp, "down_proj")):   # a class part shadows the stored one the gate reads
+    for module, name in ((layer, "mlp"), (mlp, "down_proj")):
         shadow = type("Shadowing", (nn.Module,), {name: property(lambda self: nn.Identity())})
         rejected(lambda m: m.setattr(module, "__class__", shadow))
     assert inf._dense_simd_fits(layer, x)
-    for name in ("down_proj", "switch_mlp"):   # an instance attribute outside the stored parts, after an admission
+    for name in ("down_proj", "switch_mlp"):
         rejected(lambda m: m.setitem(vars(mlp), name, nn.Identity()))
     assert not inf._dense_simd_fits(layer, x[:, :4])
     assert not inf._dense_simd_fits(layer, mx.zeros((1, 9, x.shape[-1]), x.dtype))
