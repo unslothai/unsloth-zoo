@@ -114,7 +114,6 @@ def test_kill_switch_more_rows_and_fp32_weights_keep_the_fp32_gemm(monkeypatch):
     _, _, dw32 = _grads(hidden, weight, labels, 64)
     assert torch.equal(dw, dw32)  # more rows than the hidden size: bitwise the fp32 path
     monkeypatch.delenv("UNSLOTH_CPU_HEAD_GRAD_FP32")
-    # float32 master weights without autocast (plain fp32 training): the fp32 path.
     hidden, weight, labels = _inputs(64)
     _, _, dw = _grads(hidden.float(), weight.float(), labels, 128, autocast = False)
     _, _, dw_kill = _grads(hidden.float(), weight.float(), labels, 128, autocast = False)
@@ -164,12 +163,10 @@ def test_cpus_without_native_bf16_and_windows_keep_the_fp32_gemm(monkeypatch):
     (64, 64, 128, torch.float32), (300, 512, 64, torch.float32), (300, 512, 64, torch.bfloat16),
 ])
 def test_float32_masters_under_bf16_autocast_take_the_bf16_gemm(rows, hd, chunk_rows, hidden_dtype, monkeypatch):
-    """float32 weights under bf16 autocast (full finetuning with float32 masters): the head gradient comes from one
-    bf16 GEMM, as autocast forms every other layer's, and lands in float32; loss and hidden gradient are unchanged."""
     hidden, weight, labels = _inputs(rows, hd = hd)
     hidden, weight = hidden.to(hidden_dtype), weight.float()
     assert _forward_head_grad_dtype(hidden, weight, labels, chunk_rows) == torch.bfloat16
-    if hidden_dtype == torch.float32:  # no autocast: plain fp32 training keeps the fp32 GEMM
+    if hidden_dtype == torch.float32:
         assert _forward_head_grad_dtype(hidden, weight, labels, chunk_rows, amp = False) == torch.float32
     _, _, ref_dw = _oracle(hidden, weight, labels)
     loss, dh, dw = _grads(hidden, weight, labels, chunk_rows)
@@ -178,22 +175,20 @@ def test_float32_masters_under_bf16_autocast_take_the_bf16_gemm(rows, hd, chunk_
     loss32, dh32, dw32 = _grads(hidden, weight, labels, chunk_rows)
     assert dw.dtype == dw32.dtype == torch.float32
     assert torch.equal(loss, loss32) and torch.equal(dh, dh32)
-    # Same distance from fp64 as stock autograd's bf16 nn.Linear under autocast on the same float32 weight.
     err, stock = _rel(dw, ref_dw), _rel(_stock_autograd(hidden, weight, labels), ref_dw)
     assert err <= 1.02 * stock + 1e-5, (err, stock)
-    assert _rel(dw32, ref_dw) <= err  # the float32 GEMM the kill switch keeps
+    assert _rel(dw32, ref_dw) <= err
 
 
 def test_float32_masters_more_rows_or_no_native_bf16_keep_the_fp32_gemm(monkeypatch):
     hidden, weight, labels = _inputs(300, hd = 64)
-    assert _forward_head_grad_dtype(hidden.float(), weight.float(), labels, 64) == torch.float32  # rows > H
+    assert _forward_head_grad_dtype(hidden.float(), weight.float(), labels, 64) == torch.float32
     hidden, weight, labels = _inputs(64)
     monkeypatch.setattr(ops, "_native_bf16_gemm", lambda: False)
     assert _forward_head_grad_dtype(hidden.float(), weight.float(), labels, 128) == torch.float32
 
 
 def test_float32_masters_scale_the_head_grad_in_float32():
-    # A non-unit grad_output (loss / GA without num_items_in_batch) scales the float32 cast, not the bf16 buffer.
     hidden, weight, labels = _inputs(64)
     grads = []
     for factor in (1.0, 1 / 3):

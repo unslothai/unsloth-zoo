@@ -104,12 +104,9 @@ def _bf16_head_grad(weight, hidden, exact, bf16_autocast = False):
     2-4x slower than bf16 ones on CPUs with native bf16 (only there: see _native_bf16_gemm). One GEMM over all rows, so the gradient is rounded once: up
     to H rows, whose bf16 logit gradients [rows, V] take no more memory than the fp32 path's buffer; more rows keep
     the fp32 path. Decided on the call's rows before ignored ones are dropped, so the fake op agrees.
-    UNSLOTH_CPU_HEAD_GRAD_FP32=1 keeps the fp32 path.
 
-    float32 master weights under bf16 autocast (bf16_autocast) take the same bf16 GEMM: autocast forms every other
-    layer's weight gradient from bf16 operands and adds it to the float32 .grad, and the head is now formed the same
-    way, not as a float32 GEMM (13-15% of a Gemma-3-270m step with its 262k vocabulary, x86 and Arm).
-    UNSLOTH_CPU_HEAD_GRAD_BF16_AUTOCAST=0 keeps the float32 GEMM for float32 weights."""
+    float32 masters under bf16 autocast take the same bf16 GEMM, as autocast forms every other layer's weight gradient.
+    Kill switches: UNSLOTH_CPU_HEAD_GRAD_FP32=1 (both cases), UNSLOTH_CPU_HEAD_GRAD_BF16_AUTOCAST=0 (float32 weights)."""
     if exact or hidden.shape[0] > weight.shape[1] or os.environ.get("UNSLOTH_CPU_HEAD_GRAD_FP32", "0") == "1":
         return False
     if weight.dtype == torch.bfloat16 and hidden.dtype == torch.bfloat16:
@@ -165,8 +162,7 @@ def _chunked_ce_forward_loop(hidden, weight, labels, chunk_rows, ignore_index, n
                 del slope
             if logit_scale != 1.0:
                 logits.mul_(logit_scale)
-            # bf16_grad with float32 hidden states (float32 masters under bf16 autocast): the logit gradient is rounded
-            # to bf16 as autocast rounds it for the hidden-gradient GEMM below, so that product is unchanged.
+            # bf16_grad: round the logits to bf16 as autocast does for the hidden-gradient GEMM below, so dh is unchanged.
             low = logits.to(torch.bfloat16 if bf16_grad else h.dtype) if not exact and (need_hidden_grad or bf16_grad) \
                 else None
             if need_hidden_grad:
@@ -409,7 +405,7 @@ class _ChunkedLinearCrossEntropy(torch.autograd.Function):
         if ctx.has_weight:
             # A bf16 head gradient formed already divided by the divisor: only grad_output is left to apply.
             wscale = grad_output if ctx.weight_prescaled else scale
-            # Scale at the wider dtype: a bf16 buffer for float32 weights is cast first, so no extra bf16 rounding.
+            # Widen before scaling: scaling the bf16 buffer would round a second time.
             owned = _scale_in_place_ok(ctx.owned_weight_grad, grad_weight)
             if grad_weight.dtype.itemsize < ctx.weight_dtype.itemsize:
                 grad_weight = grad_weight.to(ctx.weight_dtype)
