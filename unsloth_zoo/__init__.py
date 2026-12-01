@@ -123,7 +123,12 @@ def has_429_exact_full_read(log_dir: str | Path) -> bool:
                 hit = bool(cached[3])
             else:
                 hit, dirty = False, True
-                with open(log_file, "rb") as f:
+                # In a shared HF cache another account can name a FIFO or a device link *.log: a plain open() or
+                # read would then hang (or never end) every import, so only a regular file is read.
+                import os as _os, stat as _stat
+                with open(log_file, "rb", opener = lambda p, fl: _os.open(p, fl | getattr(_os, "O_NONBLOCK", 0))) as f:
+                    if not _stat.S_ISREG(_os.fstat(f.fileno()).st_mode):
+                        continue
                     tail = b""
                     while block := f.read(1 << 20):
                         if marker in block or marker in tail + block[:keep]:
