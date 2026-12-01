@@ -203,8 +203,7 @@ def encode_region(raw_u8, chunk = CHUNK, max_ratio = MAX_RATIO, device = None, o
             if plan is not None:
                 return _encode_huff(raw_u8, "bf16", chunk, max_ratio, dev, out, plan = plan, written = written)
         except torch.cuda.OutOfMemoryError:
-            # The Huffman encode needs about 3x the fixed-width one's scratch: retry fixed-width, unless chunks
-            # already went over raw_u8 itself (an in-place encode).
+            # Retry fixed-width on OOM, unless an in-place encode already overwrote raw_u8 and its input is gone.
             if written and out.untyped_storage().data_ptr() == raw_u8.untyped_storage().data_ptr():
                 raise
     return _encode_v1(raw_u8, chunk, max_ratio, dev, out, max_escape_fraction)

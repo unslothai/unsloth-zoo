@@ -249,8 +249,6 @@ def _oom_on_chunk(monkeypatch, failing):
 
 @pytest.mark.parametrize("target", ["parts", "out", "in_place"])
 def test_huffman_out_of_memory_keeps_the_fixed_width_format(monkeypatch, target):
-    # A card with room for the fixed-width encode but not the Huffman one's larger scratch: the region was stored
-    # raw (pack_compressed, spill) instead of fixed-width.
     raw = _weights(5 * C.GROUP + 512)
     assert C.encode_region(raw, chunk = 2 * C.GROUP)[1].kind == "huff"
 
@@ -272,7 +270,6 @@ def test_huffman_out_of_memory_keeps_the_fixed_width_format(monkeypatch, target)
 
 
 def test_huffman_out_of_memory_after_an_in_place_write_still_raises(monkeypatch):
-    # The first chunk already went over the region: it cannot be encoded again, the caller keeps it raw.
     raw = _weights(5 * C.GROUP + 512)
     _oom_on_chunk(monkeypatch, 2)
     with pytest.raises(torch.cuda.OutOfMemoryError):
