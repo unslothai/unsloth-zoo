@@ -23,7 +23,7 @@ bit) and then form weight * (1 - lr * wd) + update, add the same table noise (co
 and truncate in a single pass. The result is bit-identical to the eager step.
 
 Never needed: Windows, a missing or failing compiler, or UNSLOTH_CPU_SR_NATIVE=0 keep the eager step. The build is
-cached under torch's extension directory (TORCH_EXTENSIONS_DIR), keyed by source, torch version and CPU.
+cached under TORCH_EXTENSIONS_DIR, never from a folder another account can write.
 """
 
 __all__ = ["native_sr_step", "native_sr_available"]
@@ -294,6 +294,58 @@ def _build(path):
         raise RuntimeError(f"build failed: {error}")
 
 
+def _trusted_dir(path):
+    """No foreign-owned, group/other-writable, non-sticky ancestor: another account could swap this folder or plant the .so."""
+    import stat
+    try:
+        st = os.lstat(path)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid():
+            return False
+        current = os.path.dirname(os.path.abspath(path))
+        while True:
+            parent = os.stat(current)
+            # a same-owner group-writable ancestor is fine: umask 002 makes ~/.cache 0775
+            if parent.st_mode & 0o022 and not parent.st_mode & stat.S_ISVTX and parent.st_uid != os.geteuid():
+                return False
+            if os.path.dirname(current) == current:
+                break
+            current = os.path.dirname(current)
+        if stat.S_IMODE(st.st_mode) & 0o077:
+            os.chmod(path, 0o700)
+        return True
+    except OSError:
+        return False
+
+
+def _private_root(configured, default):
+    for base in dict.fromkeys(b for b in (configured, default) if b):
+        root = os.path.join(base, "unsloth_cpu_sr")
+        try:
+            os.makedirs(base, exist_ok = True)
+            os.makedirs(root, mode = 0o700, exist_ok = True)
+        except OSError:
+            continue
+        if _trusted_dir(root):
+            return root
+    raise RuntimeError("the extension cache folder can be written by another account")
+
+
+def _owned_regular_file(path):
+    import stat
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    # Folder is ours and 0700, so file mode bits don't matter (umask 002 builds stay reused).
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid():
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        return False
+    return True
+
+
 @functools.cache
 def _load():
     """The op, or None (and why, once) when it cannot be built here."""
@@ -303,11 +355,9 @@ def _load():
         from torch.utils import cpp_extension
         key = hashlib.sha256("\n".join([_SOURCE, torch.__version__, sys.version, _cpu_key(),
                                         os.environ.get("CXX", "")]).encode()).hexdigest()[:16]
-        root = os.path.join(os.environ.get("TORCH_EXTENSIONS_DIR") or cpp_extension.get_default_build_root(),
-                            "unsloth_cpu_sr")
-        os.makedirs(root, exist_ok = True)
+        root = _private_root(os.environ.get("TORCH_EXTENSIONS_DIR"), cpp_extension.get_default_build_root())
         path = os.path.join(root, f"unsloth_cpu_sr_{key}.so")
-        if not os.path.exists(path):
+        if not _owned_regular_file(path):
             print("Unsloth: building the native CPU stochastic rounding step (once per machine, under a minute).")
             _build(path)
         torch.ops.load_library(path)
