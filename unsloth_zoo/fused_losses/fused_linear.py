@@ -263,7 +263,6 @@ def _mm_fp32(a, b, out = None):
 
 
 def _addmm_fp32(acc, a, b, alpha = 1.0):
-    """acc += alpha * (a @ b); alpha (a host float) is applied in the GEMM epilogue where the GEMM allows it."""
     if acc.dtype == torch.float32 and a.is_cuda and a.dtype in _HALF:
         if not _IS_HIP and _fp32_out_ok(a.device, a.dtype):
             if alpha == 1.0:
@@ -1509,7 +1508,7 @@ def _guarded(fn):
     @functools.wraps(fn)
     def wrapper(hidden, *args, **kwargs):
         device = args[0].device
-        # A retry would add a second time into a caller-owned gradient (ext_w), so that call gets one try.
+        # No retry with ext_w: a retry would add into the caller's gradient a second time.
         if not _use_triton(device) or kwargs.get("ext_w") is not None:
             return fn(hidden, *args, **kwargs)
         err = None
@@ -1540,8 +1539,6 @@ def _guarded(fn):
 @_guarded
 def _ce_impl(hidden, weight, bias, targets, divisor, scaling, ignore_index, mul, div, cap, label_smoothing,
              logits_bias, compute_dtype, need_h, need_w, need_b, fp32_head_grad, rows, ext_w = None, ext_alpha = 1.0):
-    """ext_w: accumulate ext_alpha * (head gradient) straight into this buffer (the head's .grad) instead of
-    returning a new [V, H] gradient; grad_w then comes back empty."""
     device = weight.device
     N, H = hidden.shape
     V = weight.shape[0]
@@ -1600,7 +1597,7 @@ def _ce_impl(hidden, weight, bias, targets, divisor, scaling, ignore_index, mul,
             ratio, coef = coef / pow2, pow2
         w_alpha = float(ext_alpha)
         if ext_w is not None and need_w and ratio is not None:
-            # The buffer already holds other gradients: the fp32 remainder goes into the GEMM epilogue instead.
+            # Buffer already holds other gradients: fold the fp32 remainder into the accumulate's alpha.
             w_alpha = w_alpha * float(ratio)
         # Off CUDA _mm_fp32 upcasts both operands: copy the head once, not per chunk (same bits).
         w_dh = w.float() if need_h and not w.is_cuda and compute_dtype in _HALF and n_chunked > R else w
@@ -2879,12 +2876,8 @@ def _head_bias(bias, weight):
     return bias.reshape(-1).to(weight.device)
 
 
-# Head gradient straight into lm_head.weight.grad during the loss forward (eager only). The stock op returns a
-# second [V, H] gradient that lives from the loss forward, through the activation peak, until AccumulateGrad adds it
-# to .grad. The backward factor s = grad_output / scaling (1 / GA, DDP, ...) is unknown in forward, so the write uses
-# the factor the previous fused CE backward saw and backward checks it: a different factor, a replaced or zeroed
-# .grad, or a graph freed without backward is repaired by recomputing the head gradient. UNSLOTH_FUSED_CE_HEAD_GRAD_INPLACE=0
-# keeps the stock op.
+# Writes the head gradient into lm_head.weight.grad in the loss forward (eager only): no second [V, H] gradient lives
+# through the activation peak. The backward factor is pre-applied from the last backward and repaired if it differs.
 _HEAD_INPLACE = os.environ.get("UNSLOTH_FUSED_CE_HEAD_GRAD_INPLACE", "1") != "0"
 _HEAD_DEVICES = ("cuda",)
 _HEAD_S = {"last": None}
@@ -2894,7 +2887,6 @@ CALLS.setdefault("ce_head_undo", 0)
 
 
 def _head_inplace_s0(weight, need_w, fp32_head_grad, bias, logits_bias):
-    """Backward factor to pre-apply, or None when the head gradient must take the stock path."""
     if not (_HEAD_INPLACE and need_w) or fp32_head_grad:
         return None
     last = _HEAD_S["last"]
@@ -2902,16 +2894,14 @@ def _head_inplace_s0(weight, need_w, fp32_head_grad, bias, logits_bias):
         return None
     if type(weight) not in (torch.nn.Parameter, torch.Tensor) or not weight.is_leaf:
         return None
-    # Hooks on the head (DDP / FSDP / ZeRO reducers, optimizer-in-backward, user hooks, a pending forward of this
-    # path) expect a gradient to arrive.
+    # Hooks on the head (reducers, user hooks, a pending forward of this path) expect a gradient to arrive.
     if not hasattr(weight, "register_post_accumulate_grad_hook"):
         return None
     if weight._backward_hooks or getattr(weight, "_post_accumulate_grad_hooks", None):
         return None
     if torch.distributed.is_available() and torch.distributed.is_initialized():
         return None
-    # Saved-tensor hooks (non-reentrant checkpoint, offload): a recomputation must save what the forward saved.
-    # Older torch cannot tell, so it keeps the stock op.
+    # Saved-tensor hooks (checkpoint, offload) break the recompute; old torch can't detect them, so stock.
     if _TOP_SAVED_HOOKS is None or _TOP_SAVED_HOOKS(True) is not None:
         return None
     g = weight.grad
@@ -2938,7 +2928,6 @@ class _HeadInplaceToken:
 
 
 def _head_grad_recompute(box):
-    """The stock op's stored head gradient (grad_w before the backward factor) for this forward."""
     hidden, weight, bias, targets, divisor, scaling, rest = box.args
     with torch.no_grad():
         return _OPS["ce_impl"](hidden, weight, bias, targets, divisor, scaling, *rest[:7], False, True, False,
@@ -2951,12 +2940,11 @@ def _head_inplace_intact(box):
 
 
 def _head_take_back(box, gw = None):
-    """Remove this forward's pre-applied part from .grad; returns the recomputed stored gradient."""
     intact, g = _head_inplace_intact(box)
     if not intact:
         return gw
     if box.fresh_v is not None and g._version == box.fresh_v:
-        # .grad was created by this forward and nothing else wrote it: restore None exactly.
+        # .grad was created by this forward and not written since: restore None.
         box.weight().grad = None
         return gw
     gw = _head_grad_recompute(box) if gw is None else gw
@@ -2966,8 +2954,7 @@ def _head_take_back(box, gw = None):
 
 
 def _head_accumulates(weight):
-    """True when this backward runs the head's AccumulateGrad (loss.backward()); False under torch.autograd.grad or
-    backward(inputs=...) without the head, where the gradient must be returned and .grad left alone."""
+    """True when this backward runs the head's AccumulateGrad; False under autograd.grad or backward(inputs=...)."""
     will_run = getattr(torch._C, "_will_engine_execute_node", None)
     if will_run is None or weight is None:
         return False
@@ -2978,8 +2965,7 @@ def _head_accumulates(weight):
 
 
 def _head_track(box, weight):
-    """Another backward accumulating into .grad before this one keeps the pre-applied part: re-mark .grad as intact
-    instead of reading the version bump as a zeroed .grad."""
+    """Another backward's accumulation keeps the pre-applied part: its version bump is not a zeroed .grad."""
     def pre(grad):
         box.pre_ok = box.applied and _head_inplace_intact(box)[0]
 
@@ -3000,7 +2986,6 @@ def _head_untrack(box):
 
 
 def _head_inplace_undo(box):
-    # Graph freed with no backward (a forward whose loss was dropped): take the pre-applied gradient back out.
     _head_untrack(box)
     if not box.applied:
         box.args = None
@@ -3035,7 +3020,7 @@ class _HeadInplaceCE(torch.autograd.Function):
                     scaling, rest)
         _head_track(box, weight)
         ctx.box = box
-        # Runs when the graph (ctx and this token) is freed, after backward or without one; holds the box, not ctx.
+        # Fires when the graph is freed (after backward or not); hold the box, not ctx, or it never fires.
         ctx.token = _HeadInplaceToken()
         weakref.finalize(ctx.token, _head_inplace_undo, box)
         ctx.need = (need_h, need_b)
@@ -3059,7 +3044,6 @@ class _HeadInplaceCE(torch.autograd.Function):
             _HEAD_S["last"] = s.detach()
             intact, g = _head_inplace_intact(box) if box.applied else (False, None)
             if box.applied and not _head_accumulates(box.weight()):
-                # torch.autograd.grad / backward(inputs=...): the head gradient is returned, never accumulated.
                 CALLS["ce_head_repair"] += 1
                 gw = _head_take_back(box, _head_grad_recompute(box))
                 out_w = _stored_grad_scaler(s, (gw,))(gw)
@@ -3067,16 +3051,14 @@ class _HeadInplaceCE(torch.autograd.Function):
                 CALLS["ce_head_repair"] += 1
                 gw = _head_grad_recompute(box)
                 if intact and box.fresh_v is not None and g._version == box.fresh_v:
-                    # .grad holds only this forward's part, which may have overflowed under the old factor (fp16
-                    # GradScaler right after it lowered its scale): rewrite it, as the stock op would produce it.
+                    # .grad holds only this forward's part (maybe overflowed under the old factor): overwrite, not add.
                     g.copy_(_stored_grad_scaler(s, (gw,))(gw))
                     g._unsloth_head_v = g._version
                 elif intact:
                     g.add_(gw, alpha = s_val - box.s0)
                     g._unsloth_head_v = g._version
                 else:
-                    # .grad was replaced or zeroed after the forward (or this is a retain_graph re-run): the
-                    # pre-applied part is gone, so the gradient goes back through autograd.
+                    # Pre-applied part is gone (.grad replaced or zeroed, or retain_graph): return the grad to autograd.
                     out_w = _stored_grad_scaler(s, (gw,))(gw)
         finally:
             box.applied = False

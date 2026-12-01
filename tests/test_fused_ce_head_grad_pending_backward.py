@@ -14,8 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Head gradient written into .grad in the loss forward: another backward accumulating into the same .grad while
-that forward is pending must not count the head gradient twice (CPU with the device gate lifted, CUDA if present)."""
+"""Another backward accumulating into .grad while a head-gradient forward is pending must not count the head gradient twice."""
 
 import pytest
 import torch
@@ -77,12 +76,12 @@ def test_hooks_removed_after_backward(monkeypatch):
     loss.backward()
     assert not w._backward_hooks and not w._post_accumulate_grad_hooks
     loss = fl.fused_linear_cross_entropy(x, w, None, t, divisor = N)
-    del loss  # graph freed without backward: undo also drops the hooks
+    del loss  # freed without backward: undo must drop the hooks too
     assert not w._backward_hooks and not w._post_accumulate_grad_hooks
 
 
 def test_overflow_under_old_factor_recovers_on_fresh_grad(monkeypatch):
-    # fp16 GradScaler: the pre-applied write overflows under the old (larger) scale, backward sees the lowered one.
+    # fp16 GradScaler: a pre-applied write under the old, larger scale overflows.
     monkeypatch.setattr(fl, "_HEAD_DEVICES", ("cuda", "cpu"))
     dt = torch.float16
     g = torch.Generator().manual_seed(0)

@@ -14,11 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Fused CE writes the head gradient into lm_head.weight.grad during the loss forward (CUDA, eager).
-
-Grads over 2 optimizer steps of GA 4 match the stock op (UNSLOTH_FUSED_CE_HEAD_GRAD_INPLACE=0), and the repair paths
-(changed backward factor, .grad replaced or zeroed, forward without backward, retain_graph) keep them equal."""
-
 import pytest
 import torch
 import torch.nn.functional as F
@@ -109,18 +104,16 @@ def test_matches_stock_op(monkeypatch, name):
     ref = _run(monkeypatch, False, **kw)
     got = _run(monkeypatch, True, **kw)
     assert ref[3]["ce_head_inplace"] == 0
-    assert got[3]["ce_head_inplace"] >= 2 * GA - 1  # the first call learns the backward factor
+    assert got[3]["ce_head_inplace"] >= 2 * GA - 1  # the first call only learns the factor
     if name in EXPECT:
         assert got[3][EXPECT[name]] >= 1, got[3]
     else:
         assert got[3]["ce_head_repair"] == 0 and got[3]["ce_head_undo"] == 0, got[3]
-    # hidden-state gradients do not change at all
     assert torch.equal(ref[2], got[2])
     half = kw["wdtype"] != torch.float32
     tol = 2e-2 if half else 1e-5
     assert _rel(got[0], ref[0]) < tol and _rel(got[1], ref[1]) < tol
     if half and "event" not in kw:
-        # reordered half accumulation: no further from an fp32 oracle than the stock op
         orc = _run(monkeypatch, False, oracle = True, **kw)[0]
         assert _rel(got[0], orc) <= 1.5 * _rel(ref[0], orc) + 1e-6
 
@@ -186,7 +179,7 @@ def test_captured_backward_returns_grad_and_leaves_param_grad(monkeypatch, mode,
     if ref[1] is not None:
         assert torch.equal(ref[1], got[1])
     if ref[3] is None:
-        assert got[3] is None  # .grad created by the forward is restored to None exactly
+        assert got[3] is None
     else:
-        # taken back out of an existing bf16 .grad: (G + x) - x, equal up to an ulp or two of G + x
+        # (G + x) - x rounds in bf16, so the check is loose
         assert _rel(got[3].float(), ref[3].float()) < 2e-2
