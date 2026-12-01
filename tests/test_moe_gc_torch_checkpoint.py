@@ -240,6 +240,55 @@ def test_kill_switches(monkeypatch, device):
     assert sum(GC.MOE_GC_ROUTING_STATS.values()) == 0 and sum(KB.KEEP_BASE_STATS.values()) == 0
 
 
+class AuxLayer(Layer):
+    """output_router_logits = True: the checkpointed layer also returns its router logits for the aux loss."""
+
+    def forward(self, x):
+        return super().forward(x), self.router(x)
+
+
+def _aux_step(layers, x0, use_checkpoint = True):
+    lb = pytest.importorskip("transformers.models.qwen3_moe.modeling_qwen3_moe").load_balancing_loss_func
+    for p in layers.parameters():
+        p.grad = None
+    x = x0.detach().clone().requires_grad_(True)
+    h, logits = x, []
+    for layer in layers:
+        h, r = checkpoint(layer, h, use_reentrant = False) if use_checkpoint else layer(h)
+        logits.append(r)
+    aux = lb(tuple(logits), layers[0].E, layers[0].k)
+    loss = (h.float() ** 2).mean() + 0.01 * aux
+    loss.backward()
+    assert layers[0].router.weight.grad is not None
+    return [loss.detach(), aux.detach(), x.grad.clone(), *[p.grad.clone() for p in layers.parameters() if p.grad is not None]]
+
+
+@needs_hook_query
+@pytest.mark.parametrize("device", DEVICES)
+def test_router_aux_loss(monkeypatch, device):
+    """Router aux loss path (Unsloth's non-reentrant checkpoint when output_router_logits is on): the router logits
+    leave the checkpoint and take the aux loss gradient. Keep-base on equals off bitwise, a rerouting recompute still
+    gives the forward's gradients (router weight included), and both match no checkpoint."""
+    dtype = _setup(monkeypatch, device)
+    layers = nn.ModuleList([AuxLayer(device, dtype, seed = s) for s in range(2)]).train()
+    x0 = _x(device, dtype)
+    monkeypatch.setenv("UNSLOTH_MOE_GC_KEEP_BASE", "0")
+    off = _aux_step(layers, x0)
+    monkeypatch.setenv("UNSLOTH_MOE_GC_KEEP_BASE", "1")
+    KB.KEEP_BASE_STATS.clear()
+    GC.MOE_GC_ROUTING_STATS.clear()
+    on = _aux_step(layers, x0)
+    _assert_equal(on, off)
+    assert KB.KEEP_BASE_STATS["stored"] == 4 and KB.KEEP_BASE_STATS["reused"] == 4, dict(KB.KEEP_BASE_STATS)
+    assert GC.MOE_GC_ROUTING_STATS["stored"] == 2 and GC.MOE_GC_ROUTING_STATS["reused"] == 2
+    monkeypatch.setattr(Layer, "shift_in_recompute", True)
+    _assert_equal(_aux_step(layers, x0), on)
+    monkeypatch.setattr(Layer, "shift_in_recompute", False)
+    ref = _aux_step(layers, x0, use_checkpoint = False)
+    for a, b in zip(on, ref):
+        torch.testing.assert_close(a, b, rtol = 2e-2 if dtype != torch.float32 else 1e-5, atol = 1e-5)
+
+
 @needs_hook_query
 @pytest.mark.skipif(not _CUDA, reason = "needs CUDA with torch._grouped_mm")
 def test_nf4_dequant_passes(monkeypatch):
