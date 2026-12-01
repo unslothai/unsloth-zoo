@@ -1245,13 +1245,11 @@ def offload_active():
         return False
 
 
-# Set (a set of placeholder ids) only inside a PEFT adapter selection that keeps no frozen weight; per thread.
+# Per thread. `left` holds placeholder ids inside a LoRA adapter selection; None otherwise.
 _ADAPTER_SAVE = threading.local()
 
 
 def _adapter_save_keeps_no_frozen_weight(model, state_dict, adapter_name):
-    """A LoRA selection over model.state_dict() that keeps only lora_ tensors: bias "none", no modules_to_save,
-    no trainable tokens. Anything else (other tuners, a caller's own state_dict) materialises as before."""
     if state_dict is not None:
         return False
     try:
@@ -1533,7 +1531,6 @@ class BlockSwap:
             if self._auto and owner is not None:
                 # Logits and loss run after the last layer, so only the model's output sees the step's peak.
                 self.handles.append(owner.register_forward_hook(_opaque(self._output_peak)))
-            # PEFT's LoRA adapter save then skips reading swapped weights it never keeps.
             _patch_peft_adapter_save()
             for i, layer in enumerate(swapped):
                 self.handles.append(layer.register_forward_pre_hook(self._pre(i), with_kwargs = True))
@@ -2362,16 +2359,13 @@ class BlockSwap:
             b = self.blocks[i]
             left = getattr(_ADAPTER_SAVE, "left", None)
             if left is not None:
-                # A LoRA adapter save that keeps no frozen weight: no disk read or decode, a placeholder it rechecks.
                 for name, p in module.named_parameters(remove_duplicate = False):
                     idx = b.index.get(id(p))
                     if idx is not None and prefix + name in state_dict:
                         state_dict[prefix + name] = b.empties[idx]
                         left.add(id(b.empties[idx]))
                 return
-            # Every other caller gets real values: peft's adapter save selects keys after this (biases,
-            # modules_to_save, embeddings), so nothing may be left as an evicted placeholder. A compressed block
-            # decodes once per call, which costs its raw size in host RAM for as long as the caller keeps the dict.
+            # Other callers get real values: PEFT picks biases, modules_to_save and embeddings from this dict.
             host = None if (b.compressed() or b.disk is not None) else b.host
             for name, p in module.named_parameters(remove_duplicate = False):
                 idx = b.index.get(id(p))

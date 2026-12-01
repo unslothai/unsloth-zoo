@@ -14,10 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""PEFT's LoRA adapter save under block swap: with bias "none" and nothing else to keep, the state_dict hook
-leaves swapped weights unread (no disk read, no decode); every other caller still gets the real weights.
-CPU tests drive the real hook and real PEFT over a stand-in block; the GPU test uses the disk and codec tiers."""
-
 import hashlib
 import importlib.util
 import os
@@ -47,7 +43,6 @@ _bs = _load("block_swap_adapter_save_under_test", "block_swap.py")
 
 @pytest.fixture(autouse = True)
 def _patched_peft():
-    """The wrapper as BlockSwap installs it, undone after each test."""
     saved = [(m, m.get_peft_model_state_dict) for n, m in list(sys.modules.items())
              if (n == "peft" or n.startswith("peft.")) and hasattr(m, "get_peft_model_state_dict")]
     _bs._patch_peft_adapter_save()
@@ -80,8 +75,6 @@ class _Net(nn.Module):
 
 
 class _StandIn:
-    """What the hook reads from a disk / compressed block: index, empties, and host_views (counted)."""
-
     def __init__(self, layer):
         self.params = list(_bs._swappable(layer))
         self.index = {id(p): k for k, (_, p) in enumerate(self.params)}
@@ -89,7 +82,7 @@ class _StandIn:
         self.empties = [torch.empty(0, dtype = p.dtype) for _, p in self.params]
         self.host, self.disk, self.reads = None, object(), 0
         for (_, p), e in zip(self.params, self.empties):
-            p.data = e  # evicted, as on a real swap
+            p.data = e
 
     def compressed(self):
         return True
@@ -113,7 +106,6 @@ def _model(bias = "none", modules_to_save = None, seed = 0):
 
 
 def _swap(model, idx = (1, 2)):
-    """The real BlockSwap state_dict hook on stand-in blocks for layers `idx`."""
     sw = _bs.BlockSwap.__new__(_bs.BlockSwap)
     layers = model.base_model.model.layers
     sw.blocks = [_StandIn(layers[i]) for i in idx]
@@ -158,7 +150,7 @@ def test_other_configs_still_read_the_swapped_weights(tmp_path, kw):
     model.save_pretrained(str(tmp_path / "ref"))
     sw, _ = _swap(model)
     got = peft.get_peft_model_state_dict(model)
-    assert _reads(sw) == 2  # once per swapped layer, as before
+    assert _reads(sw) == 2
     _same(ref, got)
     model.save_pretrained(str(tmp_path / "swap"))
     assert _sha(tmp_path / "ref") == _sha(tmp_path / "swap")
@@ -171,7 +163,7 @@ def test_plain_state_dict_and_explicit_state_dict_still_read_the_weights():
     sd = model.state_dict()
     assert _reads(sw) == 2
     _same(ref, sd)
-    # A caller's own state_dict is used as given (it was built outside the selection).
+    # A caller's own state_dict is used as given, so this call reads nothing.
     got = peft.get_peft_model_state_dict(model, state_dict = sd)
     assert _reads(sw) == 2 and all(torch.equal(got[k], v) for k, v in
                                    peft.get_peft_model_state_dict(model).items())
@@ -215,8 +207,6 @@ def test_patch_is_idempotent():
     assert first._unsloth_block_swap and first.__wrapped__ is not None
 
 
-# GPU -------------------------------------------------------------------------------------------------------------
-
 _cuda = pytest.mark.skipif(not torch.cuda.is_available() or not sys.platform.startswith("linux"),
                            reason = "needs a CUDA / ROCm GPU on Linux")
 
@@ -225,8 +215,6 @@ _cuda = pytest.mark.skipif(not torch.cuda.is_available() or not sys.platform.sta
 @pytest.mark.parametrize("tier", ["disk", "compress"])
 @pytest.mark.parametrize("bias", ["none", "all"])
 def test_real_tiers_adapter_save(monkeypatch, tmp_path, tier, bias):
-    """GPU only: a real BlockSwap with disk (or compressed host) layers saves the same adapter bytes; with bias
-    "none" no disk read or decode runs, with bias "all" they still do."""
     bs = _bs
     disk = bs._disk()
     monkeypatch.setenv("UNSLOTH_OFFLOAD_DISK_DIR", str(tmp_path))
