@@ -40,7 +40,7 @@ def _packed(out_features = 96, in_features = 128):
     try:
         return bnb.functional.quantize_4bit(w, quant_type = "nf4")
     except Exception as e:
-        pytest.skip(f"bitsandbytes cannot quantize NF4 on {DEVICE}: {e}")
+        pytest.skip(reason = f"bitsandbytes build has no NF4 quantize kernel for {DEVICE}: {e}")
 
 
 def _setup():
@@ -73,11 +73,17 @@ class _Without:
 
 
 def _hide_hook_getter(monkeypatch):
-    # torch 2.4 to 2.7 have no torch._C._autograd._top_saved_tensors_default_hooks. torch's own checkpoint needs it
-    # on newer versions, so hide it only from the patch module.
+    # torch < 2.8 has no torch._C._autograd._top_saved_tensors_default_hooks. torch's own checkpoint needs it on
+    # newer versions, so hide it only from the patch module, then install the old-torch hook tracking.
+    import torch.utils.checkpoint as checkpoint_module
     autograd = _Without(torch._C._autograd, _top_saved_tensors_default_hooks = None)
     monkeypatch.setattr(bnb_patches, "torch", _Without(torch, _C = _Without(torch._C, _autograd = autograd)))
     assert getattr(bnb_patches.torch._C._autograd, "_top_saved_tensors_default_hooks", None) is None
+    for name in ("_checkpoint_hook", "_recomputation_hook"):
+        cls = getattr(checkpoint_module, name)
+        for attr in ("__enter__", "__exit__", "_unsloth_tracked"):
+            monkeypatch.setattr(cls, attr, getattr(cls, attr, False), raising = False)
+    bnb_patches._track_checkpoint_hooks()
 
 
 def _move(holder):
@@ -122,6 +128,22 @@ def test_checkpoint_found_without_the_hook_getter(monkeypatch):
     (dx,) = torch.autograd.grad(y, x, torch.ones_like(y))
     assert torch.equal(dx, ref), "without the hook getter dX used the weight's forward-time storage"
     assert holder["calls"] == 2
+    assert not bnb_patches._in_checkpoint_saved_tensors_hooks()
+
+
+def test_failed_checkpoint_forward_does_not_leave_the_hook_entered(monkeypatch):
+    _hide_hook_getter(monkeypatch)
+    holder, layer, x0, ref = _setup()
+
+    def boom(x):
+        layer(x)
+        raise RuntimeError("boom")
+
+    with pytest.raises(RuntimeError, match = "boom"):
+        checkpoint(boom, x0.clone().requires_grad_(True), use_reentrant = False)
+    import gc
+    gc.collect()
+    assert not bnb_patches._in_checkpoint_saved_tensors_hooks()
 
 
 def test_no_checkpoint_keeps_the_attribute_path_without_the_hook_getter(monkeypatch):

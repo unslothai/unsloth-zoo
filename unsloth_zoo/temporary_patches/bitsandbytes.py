@@ -15,7 +15,7 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import os
-import sys
+import threading
 import torch
 import torch.nn as nn
 import inspect
@@ -425,30 +425,55 @@ pass
 TEMPORARY_PATCHES.append(patch_bitsandbytes_linear4bit_forward)
 
 
-_CHECKPOINT_FILE = os.path.join("torch", "utils", "checkpoint.py")
+_entered_checkpoint_hooks = threading.local()
+
+
+def _track_checkpoint_hooks():
+    """torch < 2.8 has no hook getter: record which checkpoint saved-tensor hooks each thread has entered."""
+    try:
+        import torch.utils.checkpoint as checkpoint_module
+    except Exception:
+        return
+    for name in ("_checkpoint_hook", "_recomputation_hook"):
+        cls = getattr(checkpoint_module, name, None)
+        if cls is None or cls.__dict__.get("_unsloth_tracked", False):
+            continue
+
+        def __enter__(self, _enter = cls.__enter__):
+            result = _enter(self)
+            # Exit may run on another thread (generator closed by gc): remember this thread's list.
+            self._unsloth_entered = _entered_checkpoint_hooks.__dict__.setdefault("hooks", [])
+            self._unsloth_entered.append(self)
+            return result
+
+        def __exit__(self, *args, _exit = cls.__exit__):
+            entered = self.__dict__.pop("_unsloth_entered", None)
+            if entered is not None:
+                for i in range(len(entered) - 1, -1, -1):
+                    if entered[i] is self:
+                        del entered[i]
+                        break
+            return _exit(self, *args)
+
+        cls.__enter__ = __enter__
+        cls.__exit__ = __exit__
+        cls._unsloth_tracked = True
 
 
 def _in_checkpoint_saved_tensors_hooks():
     top = getattr(torch._C._autograd, "_top_saved_tensors_default_hooks", None)
-    if top is not None:
-        try:
-            hooks = top(False)
-        except Exception:
-            return False
-        if not hooks:
-            return False
-        pack = hooks[0]
-        if getattr(pack, "_checkpoint_internal", False):
-            return True
-        return getattr(pack, "__qualname__", "").startswith(("_checkpoint_hook.", "_recomputation_hook."))
-    # Older torch (2.4, 2.6) has no hook getter: match the checkpoint's forward or recompute frame.
-    f = sys._getframe(1)
-    while f is not None:
-        code = f.f_code
-        if code.co_name in ("checkpoint", "recompute_fn") and code.co_filename.endswith(_CHECKPOINT_FILE):
-            return True
-        f = f.f_back
-    return False
+    if top is None:
+        return bool(getattr(_entered_checkpoint_hooks, "hooks", None))
+    try:
+        hooks = top(False)
+    except Exception:
+        return False
+    if not hooks:
+        return False
+    pack = hooks[0]
+    if getattr(pack, "_checkpoint_internal", False):
+        return True
+    return getattr(pack, "__qualname__", "").startswith(("_checkpoint_hook.", "_recomputation_hook."))
 
 
 _MATMUL4BIT_SAVED_B = object()
@@ -494,5 +519,7 @@ def patch_bitsandbytes_matmul4bit_checkpoint_weight():
     MatMul4Bit.forward = staticmethod(forward)
     MatMul4Bit.backward = staticmethod(backward)
     MatMul4Bit._unsloth_checkpoint_weight = True
+    if not hasattr(torch._C._autograd, "_top_saved_tensors_default_hooks"):
+        _track_checkpoint_hooks()
 pass
 TEMPORARY_PATCHES.append(patch_bitsandbytes_matmul4bit_checkpoint_weight)
