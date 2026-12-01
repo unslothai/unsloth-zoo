@@ -1245,6 +1245,28 @@ def test_cuda_auto_mode_with_the_real_allocator(monkeypatch, auto):
     assert torch.cuda.max_memory_allocated() >= peak
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason = "needs CUDA (the real device read and allocator)")
+def test_cuda_unmeasured_gpu_opts_in_with_min_seq(monkeypatch, auto):
+    # This card as unmeasured: off without the length, the budgeted mode with it.
+    monkeypatch.setattr(SA, "_AUTO_MIN_SEQ", {})
+    monkeypatch.setattr(SA, "_AUTO_MIN_SEQ_ROCM", {})
+    monkeypatch.setattr(SA, "_rocm_sdpa_is_kept", lambda device = None: True)
+    params, x = _make()
+    params = [[p.detach().to("cuda", torch.bfloat16).requires_grad_() for p in w] for w in params]
+    x = x.to("cuda", torch.bfloat16)
+    full = _main(monkeypatch, params, x, 3)
+    _run(params, x, ckpt = True, steps = 3)
+    assert SA.save_attention_auto_min_seq() is None and sum(SA.SAVED_ATTENTION_STATS.values()) == 0
+    monkeypatch.setenv("UNSLOTH_GC_SAVE_ATTENTION_MIN_SEQ", "1")
+    assert SA.save_attention_auto_min_seq() == 1
+    saved = _run(params, x, ckpt = True, steps = 3)
+    torch.testing.assert_close(saved[0], full[0])
+    for a, b in zip(saved[1], full[1]):
+        torch.testing.assert_close(a, b)
+    stats = SA.SAVED_ATTENTION_STATS
+    assert stats["stored"] == 6 and stats["reused"] == 6, dict(stats)
+
+
 def test_auto_measures_each_device_separately(monkeypatch, auto):
     # A replay with a long call on one device and a short one on another measures each device at its own size.
     _fake_memory(monkeypatch, base_peak = 0, capacity = 1 << 40)
