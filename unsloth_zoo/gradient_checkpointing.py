@@ -932,7 +932,7 @@ class CheckpointRoutingFrame:
     at each replay, so a second backward (retain_graph) replays the same routing."""
     __slots__ = (
         "entries", "cursor", "replaying", "current", "kept", "dequant_chunks", "selections", "selection_cursor",
-        "__weakref__",
+        "grad_forward", "pass_key", "__weakref__",
     )
 
     def __init__(self):
@@ -944,6 +944,9 @@ class CheckpointRoutingFrame:
         self.dequant_chunks = {}   # first-pass expert dequant chunk decisions the replay reuses (moe_utils)
         self.selections = []       # first-pass (key, value) of no-grad selection ops (checkpoint_replayed_selection)
         self.selection_cursor = 0
+        # True: torch's non-reentrant checkpoint (grad-on forward). False: Unsloth's (no-grad first pass).
+        self.grad_forward = False
+        self.pass_key = None
 
 
 def _new_checkpoint_routing_frame(tensors):
@@ -1005,28 +1008,93 @@ def checkpoint_replayed_selection(key, compute):
 def suspended_checkpoint_routing():
     """No routing frame inside: for throwaway probe forwards that are not the call making the loss."""
     previous = getattr(_GC_ROUTING_TLS, "frame", None)
+    previous_suspended = getattr(_GC_ROUTING_TLS, "suspended", False)
     _GC_ROUTING_TLS.frame = None
+    _GC_ROUTING_TLS.suspended = True
     try:
         yield
     finally:
         _GC_ROUTING_TLS.frame = previous
+        _GC_ROUTING_TLS.suspended = previous_suspended
+
+
+def _torch_checkpoint_frame():
+    top = getattr(torch._C._autograd, "_top_saved_tensors_default_hooks", None)
+    if top is None:
+        return None
+    try:
+        hooks = top(True)
+        if not hooks:
+            return None
+        pack = inspect.unwrap(hooks[0])
+        cells = dict(zip(pack.__code__.co_freevars, pack.__closure__ or ()))
+        if "frame" in cells:
+            frame, gid = cells["frame"].cell_contents, None
+        elif "target_frame_ref" in cells and "gid" in cells:
+            frame, gid = cells["target_frame_ref"].cell_contents(), cells["gid"].cell_contents
+        else:
+            return None
+    except (AttributeError, TypeError, ValueError):
+        return None
+    if frame is None or not hasattr(frame, "weak_holders"):
+        return None
+    return frame, gid
+
+
+def _torch_checkpoint_routing_frame(create):
+    """Routing frame for torch's non-reentrant checkpoint (DDP, #3713), kept on torch's frame: one per checkpoint."""
+    if os.environ.get("UNSLOTH_MOE_GC_SAME_ROUTING", "1") == "0":
+        return None
+    found = _torch_checkpoint_frame()
+    if found is None:
+        return None
+    torch_frame, gid = found
+    frame = getattr(torch_frame, "_unsloth_routing_frame", None)
+    if frame is None:
+        if gid is not None or not create:
+            return None
+        frame = CheckpointRoutingFrame()
+        frame.grad_forward = True
+        try:
+            torch_frame._unsloth_routing_frame = frame
+        except AttributeError:
+            return None
+        return frame
+    if gid is not None and frame.pass_key is not gid:
+        frame.pass_key = gid
+        frame.replaying = True
+        frame.cursor = 0
+        frame.current = None
+        frame.selection_cursor = 0
+    return frame
+
+
+def _current_routing_frame(create = False):
+    frame = getattr(_GC_ROUTING_TLS, "frame", None)
+    if frame is not None or getattr(_GC_ROUTING_TLS, "suspended", False):
+        return frame
+    return _torch_checkpoint_routing_frame(create)
 
 
 def _checkpoint_route_eager(top_k_index, top_k_weights, grad_mode):
     """(ids, weights) the experts must use: the first pass's in a replay, else the given ones."""
-    frame = getattr(_GC_ROUTING_TLS, "frame", None)
+    return _checkpoint_route_found(top_k_index, top_k_weights, grad_mode)[1]
+
+
+def _checkpoint_route_found(top_k_index, top_k_weights, grad_mode):
+    frame = _current_routing_frame(create = bool(grad_mode))
     if frame is None:
-        return None
+        return None, None
     frame.current = None
     if not frame.replaying:
-        # Only no-grad calls make the loss's forward; a grad-mode trial inside it does not.
-        if not grad_mode:
+        # Store only the loss's forward: no grad-on probes in Unsloth's pass.
+        if bool(grad_mode) == frame.grad_forward:
             frame.entries.append((top_k_index.detach().clone(), top_k_weights.detach().clone()))
             frame.current = len(frame.entries) - 1
             MOE_GC_ROUTING_STATS["stored"] += 1
-        return None
+        return frame, None
     if not grad_mode or frame.cursor >= len(frame.entries):
-        return None
+        return frame, None
     index, weights = frame.entries[frame.cursor]
     frame.cursor += 1
     if (
@@ -1037,16 +1105,16 @@ def _checkpoint_route_eager(top_k_index, top_k_weights, grad_mode):
         # Not the same call (a layer that routes differently in its replay): keep the replay's routing.
         MOE_GC_ROUTING_STATS["mismatch"] += 1
         frame.cursor = len(frame.entries)
-        return None
+        return frame, None
     frame.current = frame.cursor - 1
     MOE_GC_ROUTING_STATS["reused"] += 1
-    return index, weights
+    return frame, (index, weights)
 
 
 def moe_checkpoint_call():
     """(frame, entry index, replaying) for the MoE experts call whose routing was just stored (first pass) or
     reused (replay), else None; consumed by the read, so a later call without routing gets None. Eager only."""
-    frame = getattr(_GC_ROUTING_TLS, "frame", None)
+    frame = _current_routing_frame()
     if frame is None:
         return None
     current = frame.current
@@ -1122,9 +1190,12 @@ def moe_checkpoint_routing(module, top_k_index, top_k_weights):
         return top_k_index, top_k_weights
     grad_mode = torch.is_grad_enabled()
     if not torch.compiler.is_compiling():
-        found = _checkpoint_route_eager(top_k_index, top_k_weights, grad_mode)
+        frame, found = _checkpoint_route_found(top_k_index, top_k_weights, grad_mode)
         if found is None:
-            return top_k_index, top_k_weights
+            if frame is None or not (frame.grad_forward and grad_mode):
+                return top_k_index, top_k_weights
+            # torch's checkpoint: its recompute must save what this forward saves, so blend here too.
+            found = (top_k_index, top_k_weights.detach())
         index, weights = found
     else:
         index, weights = _moe_checkpoint_route_op(top_k_index, top_k_weights.detach(), grad_mode)
