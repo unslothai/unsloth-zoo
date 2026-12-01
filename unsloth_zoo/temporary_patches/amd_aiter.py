@@ -21,11 +21,26 @@ import os
 import torch
 
 from .common import TEMPORARY_PATCHES
-from .utils import raise_error
+from .utils import logger, raise_error
 
 __all__ = ["patch_amd_aiter_attention", "aiter_attention_forward"]
 
 _DISABLE_ENV = "UNSLOTH_DISABLE_AITER"
+
+# aiter selected but not run (kernel missing on the device, raised, returned None): a silent SDPA fallback was 20%
+# slower (#18924), so each failure kind is reported once. The routine gates (masks, dropout, training) stay silent.
+_REPORTED = set()
+
+
+@torch.compiler.disable
+def _report_fallback(key, what):
+    if key in _REPORTED:
+        return
+    _REPORTED.add(key)
+    logger.warning(
+        f"Unsloth: aiter flash attention {what}; using SDPA instead (reported once). "
+        f"Set {_DISABLE_ENV}=1 to skip aiter."
+    )
 
 # flash_attn_func applies 1/sqrt(head_dim) itself and takes no softmax_scale, so a model with a different scale must not take this path.
 _SCALE_RTOL = 1e-6
@@ -94,6 +109,7 @@ def aiter_attention_forward(
         else device_type.get_amd_flash_attn_func()
     )
     if flash_attn_func is None:
+        _report_fallback(("unavailable", str(query.device)), f"is not available on {query.device}")
         return _fallback()
 
     # aiter aligns causal masks bottom-right while SDPA aligns top-left, so they agree only with no explicit mask and equal q/k lengths.
@@ -128,10 +144,12 @@ def aiter_attention_forward(
             value.transpose(1, 2),
             causal = True,
         )
-    except Exception:
+    except Exception as e:
         # Unsupported head dim, arch mismatch or a JIT build failure degrades to SDPA instead of killing the forward pass.
+        _report_fallback(("raised", type(e).__name__), f"failed ({type(e).__name__}: {str(e)[:200]})")
         return _fallback()
     if attn_output is None:
+        _report_fallback(("none",), "returned no output")
         return _fallback()
     return attn_output.contiguous(), None
 
