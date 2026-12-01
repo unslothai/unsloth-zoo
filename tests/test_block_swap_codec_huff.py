@@ -235,6 +235,50 @@ def test_streaming_and_in_place_encodes_write_the_same_blob(mode):
     assert torch.equal(same[:c3.nbytes], blob)
 
 
+def _oom_on_chunk(monkeypatch, failing):
+    real, seen = C._encode_huff_chunk, []
+
+    def encode_chunk(*args, **kwargs):
+        seen.append(1)
+        if len(seen) == failing:
+            raise torch.cuda.OutOfMemoryError("CUDA out of memory (injected)")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(C, "_encode_huff_chunk", encode_chunk)
+
+
+@pytest.mark.parametrize("target", ["parts", "out", "in_place"])
+def test_huffman_out_of_memory_keeps_the_fixed_width_format(monkeypatch, target):
+    # A card with room for the fixed-width encode but not the Huffman one's larger scratch: the region was stored
+    # raw (pack_compressed, spill) instead of fixed-width.
+    raw = _weights(5 * C.GROUP + 512)
+    assert C.encode_region(raw, chunk = 2 * C.GROUP)[1].kind == "huff"
+
+    def encode(**kwargs):
+        src = raw.clone()
+        out = {"parts": None, "out": torch.full((raw.numel(),), 0xEE, dtype = torch.uint8), "in_place": src}[target]
+        parts, codec = C.encode_region(src, chunk = 2 * C.GROUP, out = out, **kwargs)
+        if out is None:
+            return _blob(parts, codec), codec
+        C.write_parts(out, parts)
+        return out[:codec.nbytes], codec
+
+    want, v1 = encode(fixed_width = True)
+    _oom_on_chunk(monkeypatch, 1)
+    blob, codec = encode()
+    assert codec.kind == "v1" and codec.nbytes == v1.nbytes
+    assert torch.equal(blob, want)
+    assert torch.equal(C.decode_region_cpu(codec, blob), raw)
+
+
+def test_huffman_out_of_memory_after_an_in_place_write_still_raises(monkeypatch):
+    # The first chunk already went over the region: it cannot be encoded again, the caller keeps it raw.
+    raw = _weights(5 * C.GROUP + 512)
+    _oom_on_chunk(monkeypatch, 2)
+    with pytest.raises(torch.cuda.OutOfMemoryError):
+        C.encode_region(raw, chunk = 2 * C.GROUP, out = raw)
+
+
 def test_a_corrupt_decode_table_is_detected():
     raw = _weights(C.GROUP)
     codec, blob = _huff(raw, "bf16")

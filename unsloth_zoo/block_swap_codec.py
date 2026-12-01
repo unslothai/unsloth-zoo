@@ -197,9 +197,16 @@ def encode_region(raw_u8, chunk = CHUNK, max_ratio = MAX_RATIO, device = None, o
             return None
         return _encode_huff(raw_u8, "bytes", chunk, max_ratio, dev, out)
     if huff_enabled() and not fixed_width:
-        plan = _plan_bf16(raw_u8, chunk, max_ratio, dev, max_escape_fraction)
-        if plan is not None:
-            return _encode_huff(raw_u8, "bf16", chunk, max_ratio, dev, out, plan = plan)
+        written = []
+        try:
+            plan = _plan_bf16(raw_u8, chunk, max_ratio, dev, max_escape_fraction)
+            if plan is not None:
+                return _encode_huff(raw_u8, "bf16", chunk, max_ratio, dev, out, plan = plan, written = written)
+        except torch.cuda.OutOfMemoryError:
+            # The Huffman encode needs about 3x the fixed-width one's scratch: retry fixed-width, unless chunks
+            # already went over raw_u8 itself (an in-place encode).
+            if written and out.untyped_storage().data_ptr() == raw_u8.untyped_storage().data_ptr():
+                raise
     return _encode_v1(raw_u8, chunk, max_ratio, dev, out, max_escape_fraction)
 
 
@@ -453,7 +460,7 @@ def _encode_huff_chunk(src, mode, lengths = None):
     return body, _HChunk(0, n, 0, body.numel(), nl, offs_off, plane_off, stream_off, total_words)
 
 
-def _encode_huff(raw_u8, mode, chunk, max_ratio, dev, out, plan = None):
+def _encode_huff(raw_u8, mode, chunk, max_ratio, dev, out, plan = None, written = None):
     n_raw = raw_u8.numel()
     words = n_raw // 2
     stage = min(chunk, words) * 3 // 2
@@ -472,6 +479,8 @@ def _encode_huff(raw_u8, mode, chunk, max_ratio, dev, out, plan = None):
             return None
         ch.raw_off, ch.host_off = a, host
         if out is not None:
+            if written is not None and not written:
+                written.append(True)
             out[host:host + ch.nbytes].copy_(body)
         else:
             parts.append((host, body.cpu()))
