@@ -1570,6 +1570,65 @@ def _fp32_rollout_fits(model, rows = None, new_tokens = None):
     return available is not None and extra * _local_world_size() <= _FP32_ROLLOUT_RAM_SHARE * available
 
 
+# Train-mode rollouts of float32 weights under bf16 CPU autocast with the cast cache off (_disable_cpu_autocast_cache)
+# cast every projection to bf16 per decoded token; cast each once per rollout instead (same rounding, same tokens).
+ROLLOUT_BF16_CACHE_ENGAGED = [0]
+_ROLLOUT_BF16_CACHE_MIN_NUMEL = 1 << 16  # LoRA adapters keep the per-call cast
+
+
+def _rollout_bf16_cache_linears(model):
+    if os.environ.get("UNSLOTH_CPU_ROLLOUT_BF16_CACHE", "1") == "0" or not isinstance(model, torch.nn.Module):
+        return []
+    if not cpu_bf16_supported():
+        return []
+    # Stock nn.Linear.forward only: subclasses (Falcon's matmul + bias, Llama4 / PhiMoE routers returning tuples)
+    # and instance-patched forwards would change output.
+    linears = [m for m in model.modules()
+               if isinstance(m, torch.nn.Linear) and type(m).forward is torch.nn.Linear.forward
+               and "forward" not in m.__dict__
+               and isinstance(getattr(m, "weight", None), torch.Tensor) and m.weight.dtype == torch.float32
+               and m.weight.device.type == "cpu" and m.weight.numel() >= _ROLLOUT_BF16_CACHE_MIN_NUMEL]
+    if not linears:
+        return []
+    extra = 2 * sum(m.weight.numel() for m in {id(m.weight): m for m in linears}.values())
+    available = available_ram()
+    from .runtime import _local_world_size
+    if available is None or extra * _local_world_size() > _FP32_ROLLOUT_RAM_SHARE * available:
+        return []
+    return linears
+
+
+def _bf16_cached_linear_forward(module, cache, input):
+    if not torch.is_grad_enabled() and torch.is_autocast_enabled("cpu") and \
+            torch.get_autocast_dtype("cpu") == torch.bfloat16 and module.weight.dtype == torch.float32:
+        weight = cache.get(module)
+        if weight is None:
+            weight = cache[module] = module.weight.detach().to(torch.bfloat16)
+        return torch.nn.functional.linear(input, weight, module.bias)
+    return torch.nn.Linear.forward(module, input)
+
+
+@contextlib.contextmanager
+def _rollout_bf16_weight_cache(model):
+    linears = _rollout_bf16_cache_linears(model)
+    if not linears:
+        yield 0
+        return
+    cache = {}
+    patched = []
+    try:
+        for m in linears:
+            m.forward = functools.partial(_bf16_cached_linear_forward, m, cache)
+            patched.append(m)
+        yield len(patched)
+    finally:
+        for m in patched:
+            m.__dict__.pop("forward", None)
+        if cache:
+            ROLLOUT_BF16_CACHE_ENGAGED[0] += 1
+        cache.clear()
+
+
 def _frozen_bf16_for(model, training):
     """Default frozen bf16 storage is for training only: generation upcasts the weights to fp32 (decode speed), and
     training stores them in bf16 again (half their RAM). UNSLOTH_CPU_FROZEN_BF16=1 keeps bf16 throughout."""
@@ -1623,11 +1682,15 @@ def _unpack_encoding_generate(generate):
                     restore = set_bf16_stored_dtype(self, torch.float32, frozen_only = True) > 0
             set_stance = getattr(torch.compiler, "set_stance", None)
             modules = self.modules() if isinstance(self, torch.nn.Module) else ()
-            if set_stance is not None and any(getattr(m, "_compiled_call_impl", None) is not None for m in modules):
-                # Layers compiled for training would recompile per layer against the KV cache, up to the limit.
-                with set_stance("force_eager"):
-                    return generate(self, *args, **kwargs)
-            return generate(self, *args, **kwargs)
+            # Train-mode rollouts of float32 weights: cast each projection to bf16 once, not per decoded token.
+            weight_cache = _rollout_bf16_weight_cache(self) if isinstance(self, torch.nn.Module) and self.training \
+                else contextlib.nullcontext()
+            with weight_cache:
+                if set_stance is not None and any(getattr(m, "_compiled_call_impl", None) is not None for m in modules):
+                    # Layers compiled for training would recompile per layer against the KV cache, up to the limit.
+                    with set_stance("force_eager"):
+                        return generate(self, *args, **kwargs)
+                return generate(self, *args, **kwargs)
         finally:
             if decode16 is not None:
                 decode16.__exit__(None, None, None)
