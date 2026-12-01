@@ -83,8 +83,16 @@ class Experts(nn.Module):
         self.act_fn = nn.SiLU()
 
 
+@torch.compiler.disable
+def _reroute(idx, E, how):
+    # Recompute only, before the gather: like a real top-k, the recompute's saved indices change too.
+    if how is None or torch._C._current_graph_task_id() == -1:
+        return idx
+    return idx.flip(-1) if how == "flip" else (idx + 1) % E
+
+
 class Layer(nn.Module):
-    shift_in_recompute = False
+    reroute = None
 
     def __init__(self, device, dtype, E = 8, H = 64, I = 48, k = 2, r = 8, nf4 = False, seed = 0):
         super().__init__()
@@ -99,10 +107,10 @@ class Layer(nn.Module):
         self.dn = nn.ParameterList([mk(E, I, r), mk(E, r, H)])
 
     def forward(self, x):
-        w, idx = torch.topk(torch.softmax(self.router(x).float(), -1), self.k, -1)
+        probs = torch.softmax(self.router(x).float(), -1)
+        idx = _reroute(torch.topk(probs.detach(), self.k, -1).indices, self.E, self.reroute)
+        w = probs.gather(-1, idx)
         w = (w / w.sum(-1, keepdim = True)).to(x.dtype)
-        if self.shift_in_recompute and torch._C._current_graph_task_id() != -1:
-            idx = (idx + 1) % self.E
         for name, lora in (("gate_up_proj", self.gu), ("down_proj", self.dn)):
             setattr(self.experts, MU.moe_lora_stash_name(name), (lora[0], lora[1], 2.0))
         return x + MU.forward_moe_backend(self.experts, x, idx, w)
@@ -169,16 +177,24 @@ def test_routing_and_kept_base_engage_bitwise(monkeypatch, device):
 @needs_hook_query
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("keep", ["0", "1"])
-def test_recompute_takes_the_forward_routing(monkeypatch, device, keep):
+@pytest.mark.parametrize("how", ["flip", "shift"])
+def test_recompute_takes_the_forward_routing(monkeypatch, device, keep, how):
+    """Reordered experts in the recompute: every gradient is the forward's. Other experts: the experts and LoRA
+    take the forward's routing, and the rerouted tokens take no router gradient (their recomputed top-k saves
+    other experts' indices)."""
     dtype = _setup(monkeypatch, device)
     monkeypatch.setenv("UNSLOTH_MOE_GC_KEEP_BASE", keep)
-    layers, x0 = _layers(device, dtype), _x(device, dtype)
+    layers, x0 = _layers(device, dtype, n = 1 if how == "shift" else 2), _x(device, dtype)
     want = _step(layers, x0)
     GC.MOE_GC_ROUTING_STATS.clear()
-    monkeypatch.setattr(Layer, "shift_in_recompute", True)
+    monkeypatch.setattr(Layer, "reroute", how)
     got = _step(layers, x0)
-    _assert_equal(got, want)
-    assert GC.MOE_GC_ROUTING_STATS["reused"] == 2 and GC.MOE_GC_ROUTING_STATS["mismatch"] == 0
+    assert GC.MOE_GC_ROUTING_STATS["reused"] == len(layers) and GC.MOE_GC_ROUTING_STATS["mismatch"] == 0
+    if how == "flip":
+        _assert_equal(got, want)
+        return
+    _assert_equal(got[:1] + got[3:], want[:1] + want[3:])   # loss, LoRA
+    assert not got[2].any()                                 # router
 
 
 @needs_hook_query
@@ -262,9 +278,9 @@ def test_router_aux_loss(monkeypatch, device):
     _assert_equal(on, off)
     assert KB.KEEP_BASE_STATS["stored"] == 4 and KB.KEEP_BASE_STATS["reused"] == 4, dict(KB.KEEP_BASE_STATS)
     assert GC.MOE_GC_ROUTING_STATS["stored"] == 2 and GC.MOE_GC_ROUTING_STATS["reused"] == 2
-    monkeypatch.setattr(Layer, "shift_in_recompute", True)
+    monkeypatch.setattr(Layer, "reroute", "flip")
     _assert_equal(_aux_step(layers, x0), on)
-    monkeypatch.setattr(Layer, "shift_in_recompute", False)
+    monkeypatch.setattr(Layer, "reroute", None)
     ref = _aux_step(layers, x0, use_checkpoint = False)
     for a, b in zip(on, ref):
         torch.testing.assert_close(a, b, rtol = 2e-2 if dtype != torch.float32 else 1e-5, atol = 1e-5)
@@ -315,36 +331,29 @@ def test_with_lora_fold(monkeypatch, nf4):
         assert ((a.double() - b.double()).norm() / b.double().norm()) < 2e-2
 
 
-@torch.compiler.disable
-def _shift_in_recompute(idx, E):
-    return (idx + 1) % E if torch._C._current_graph_task_id() != -1 else idx
-
-
 @needs_hook_query
 @pytest.mark.parametrize("backend", ["eager", "aot_eager"])
 def test_compiled_recompute_takes_the_forward_routing(backend):
-    """Compiled routing under torch's checkpoint: a rerouted recompute keeps the forward's router gradient (the
-    reentrant blend's saved `same_set` would zero it)."""
+    """Compiled routing under torch's checkpoint, recompute reordering every token's experts: bitwise eager."""
     E, H, k, T = 8, 16, 2, 32
     g = torch.Generator().manual_seed(0)
     router = nn.Linear(H, E, bias = False).train()
     experts = nn.Parameter(torch.randn(E, H, H, generator = g) * 0.2)
 
-    def body(x, shift):
-        w, idx = torch.topk(torch.softmax(router(x), -1), k, -1)
-        w = w / w.sum(-1, keepdim = True)
-        if shift:
-            idx = _shift_in_recompute(idx, E)
-        idx, w = GC.moe_checkpoint_routing(router, idx, w)
+    def body(x, how):
+        probs = torch.softmax(router(x), -1)
+        idx = _reroute(torch.topk(probs.detach(), k, -1).indices, E, how)
+        w = probs.gather(-1, idx)
+        idx, w = GC.moe_checkpoint_routing(router, idx, w / w.sum(-1, keepdim = True))
         return x + (torch.einsum("th,tkhj->tkj", x, experts[idx]) * w.unsqueeze(-1)).sum(1)
 
-    def run(fn, shift):
+    def run(fn, how):
         router.weight.grad = experts.grad = None
         x = torch.randn(T, H, generator = torch.Generator().manual_seed(1)).requires_grad_(True)
-        (checkpoint(fn, x, shift, use_reentrant = False) ** 2).mean().backward()
+        (checkpoint(fn, x, how, use_reentrant = False) ** 2).mean().backward()
         return [router.weight.grad.clone(), experts.grad.clone(), x.grad.clone()]
 
     torch._dynamo.reset()
-    want = run(body, False)
-    _assert_equal(run(torch.compile(body, backend = backend), True), want)
+    want = run(body, None)
+    _assert_equal(run(torch.compile(body, backend = backend), "flip"), want)
     assert GC.MOE_GC_ROUTING_STATS["reused"] >= 1
