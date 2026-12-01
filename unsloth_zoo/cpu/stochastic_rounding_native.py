@@ -23,8 +23,7 @@ bit) and then form weight * (1 - lr * wd) + update, add the same table noise (co
 and truncate in a single pass. The result is bit-identical to the eager step.
 
 Never needed: Windows, a missing or failing compiler, or UNSLOTH_CPU_SR_NATIVE=0 keep the eager step. The build is
-cached under torch's extension directory (TORCH_EXTENSIONS_DIR), keyed by source, torch version and CPU; a cache
-folder or file another account can write is not used (the per-user default, or the eager step, is used instead).
+cached under TORCH_EXTENSIONS_DIR, never from a folder another account can write.
 """
 
 __all__ = ["native_sr_step", "native_sr_available"]
@@ -296,9 +295,7 @@ def _build(path):
 
 
 def _trusted_dir(path):
-    """Ours, not a symlink, and no non-sticky ancestor another account owns and others can write (such an
-    ancestor lets them swap the folder, or plant the .so we load); the leaf is clamped to 0700.
-    A same-owner group-writable ancestor is accepted: umask 002 (user private groups) makes ~/.cache 0775."""
+    """No foreign-owned, group/other-writable, non-sticky ancestor: another account could swap this folder or plant the .so."""
     import stat
     try:
         st = os.lstat(path)
@@ -307,21 +304,20 @@ def _trusted_dir(path):
         current = os.path.dirname(os.path.abspath(path))
         while True:
             parent = os.stat(current)
+            # a same-owner group-writable ancestor is fine: umask 002 makes ~/.cache 0775
             if parent.st_mode & 0o022 and not parent.st_mode & stat.S_ISVTX and parent.st_uid != os.geteuid():
                 return False
             if os.path.dirname(current) == current:
                 break
             current = os.path.dirname(current)
         if stat.S_IMODE(st.st_mode) & 0o077:
-            os.chmod(path, 0o700)  # no traversal either: a peer-writable .so inside cannot be reached
+            os.chmod(path, 0o700)
         return True
     except OSError:
         return False
 
 
 def _private_root(configured, default):
-    """The extension cache folder to build and load from: TORCH_EXTENSIONS_DIR (or torch's per-user default) when
-    only we can write it, else the per-user default; a cache another account can write is never loaded from."""
     for base in dict.fromkeys(b for b in (configured, default) if b):
         root = os.path.join(base, "unsloth_cpu_sr")
         try:
@@ -340,10 +336,10 @@ def _owned_regular_file(path):
         st = os.lstat(path)
     except OSError:
         return False
-    # The folder is already ours and 0700, so the file's own mode bits do not matter (a umask 002 build stays reused).
+    # Folder is ours and 0700, so file mode bits don't matter (umask 002 builds stay reused).
     if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid():
         try:
-            os.unlink(path)  # rebuilt below through a private temp + atomic replace
+            os.unlink(path)
         except OSError:
             pass
         return False

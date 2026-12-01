@@ -14,7 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""The native CPU stochastic rounding step must not load a .so from an extension cache other accounts can write."""
 import hashlib
 import os
 import sys
@@ -33,14 +32,14 @@ def _key():
 
 
 def _run(tmp_path, monkeypatch):
-    shared = tmp_path / "shared"  # e.g. TORCH_EXTENSIONS_DIR=/scratch/torch_extensions, writable by everyone
+    shared = tmp_path / "shared"
     planted_root = shared / "unsloth_cpu_sr"
     planted_root.mkdir(parents = True)
     planted = planted_root / f"unsloth_cpu_sr_{_key()}.so"
     planted.write_bytes(b"planted by another account")
     os.chmod(shared, 0o777)
     os.chmod(planted_root, 0o777)
-    # Stand in for the root-owned shared base / foreign-owned folder (tests cannot chown): another uid owns them.
+    # Tests cannot chown, so these two paths report a foreign uid.
     real_lstat, real_stat = os.lstat, os.stat
 
     def foreign(fn):
@@ -48,7 +47,7 @@ def _run(tmp_path, monkeypatch):
             st = fn(path, *a, **k)
             if os.path.abspath(os.fspath(path)) in (str(shared), str(planted_root)):
                 values = list(st)
-                values[4] = os.geteuid() + 1  # st_uid
+                values[4] = os.geteuid() + 1
                 return os.stat_result(values)
             return st
         return wrapper
@@ -79,7 +78,7 @@ def test_peer_writable_extension_cache_is_not_loaded(tmp_path, monkeypatch):
 
 def test_private_cache_is_reused_without_rebuild(tmp_path, monkeypatch):
     base = tmp_path / "ext"
-    (base / "unsloth_cpu_sr").mkdir(parents = True, mode = 0o755)  # a cache made before this check
+    (base / "unsloth_cpu_sr").mkdir(parents = True, mode = 0o755)  # legacy 0755 cache: must be clamped, not rejected
     monkeypatch.setenv("TORCH_EXTENSIONS_DIR", str(base))
     loaded, built = [], []
     monkeypatch.setattr(native, "_build", lambda path: (built.append(path), open(path, "wb").close()))
