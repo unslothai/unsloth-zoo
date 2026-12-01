@@ -2158,6 +2158,179 @@ def prefill_project(module, x):
     return _prefill_project(x, tile, bits, group_size)
 
 
+_SLICE_LOADER = """
+template <typename T, typename E, int BN, int BK, int LD, int THREADS, int GS, int BITS>
+struct SlicedAffineLoader {
+    MLX_MTL_CONST int PACK = get_pack_factor<BITS, 8>();
+    MLX_MTL_CONST int BYTES = get_bytes_per_pack<BITS>();
+    MLX_MTL_CONST int CB = GS * BITS / 8, BLOCK = 32 * CB + 64 * sizeof(E);
+    MLX_MTL_CONST int PACKS = BK / PACK, READS = BN * PACKS < THREADS ? 1 : BN * PACKS / THREADS;
+    const int row, col;
+    const device uchar* src;
+    threadgroup T* dst;
+    int k = 0;
+
+    SlicedAffineLoader(const device uchar* src, const device T*, const device T*, int weight_k,
+                       threadgroup T* dst, uint simd, uint lane) thread
+        : row((simd * 32 + lane) * READS / PACKS), col((simd * 32 + lane) * READS % PACKS),
+          src(src + ulong(row / 32) * (weight_k / GS) * BLOCK), dst(dst) {}
+
+    void load_safe(short2 bounds) const thread {
+        if (row >= BN) return;
+        auto dst_row = dst + row * LD + col * PACK;
+        if (row >= bounds.y) {
+            for (int i = 0; i < READS * PACK; ++i) dst_row[i] = T(0);
+            return;
+        }
+        #pragma unroll
+        for (int i = 0; i < READS; ++i) {
+            int j = k + (col + i) * PACK;
+            auto block = src + ulong(j / GS) * BLOCK;
+            auto meta = (const device E*)(block + 32 * CB) + row % 32;
+            auto codes = block + row % 32 * CB + (j % GS) / PACK * BYTES;
+            dequantize<T, PACK, BITS>(codes, T(meta[0]), T(meta[32]), dst_row + i * PACK);
+        }
+    }
+
+    void load_unsafe() const thread { load_safe(short2(BK, BN)); }
+    void next() thread { k += BK; }
+};
+"""
+
+
+def _kernel_function(header, name):
+    start = header.index(f"METAL_FUNC void {name}(")
+    body = header.index(") {", start)
+    end = header.index("\n}", body) + 2
+    return header[header.rindex("\ntemplate <", 0, start):start] + header[start:body].replace(
+        "const constant int&", "const int").replace("constant int&", "const int").replace(name, "sliced_qmm").replace(
+        "uint3 tid", "int weight_k, uint3 tid") + header[body:end]
+
+
+@functools.cache
+def _sliced_qmm_kernel(kind):
+    staged = kind == "staged"
+    if staged:
+        headers = _STAGED_QMM_HEADERS
+        body = _REPACKED_STAGED_HEADER
+        entry = "unsloth_qmm_t_nax_staged_impl"
+        code = body[:body.index("\ntemplate <", body.index("struct UnslothQuantizedBlockLoaderStaged"))]
+        body = _kernel_function(body, entry).replace("* K_g *", "* (weight_k / group_size) *").replace(
+            "      K,\n      simd_gid,", "      weight_k,\n      simd_gid,")
+    else:
+        header, entry = (("quantized_nax.h", "qmm_t_nax_tgp_impl") if kind == "nax"
+                         else ("quantized.h", "qmm_t_impl"))
+        headers = (("steel/utils.h", "steel/gemm/nax.h", "quantized_utils.h", header) if kind == "nax"
+                   else ("steel/gemm/loader.h", "steel/gemm/mma.h", header))
+        body = _kernel_function(nax._mlx_kernel_header(header), entry)
+        start = body.index("using loader_w_t")
+        end = body.index(";", start)
+        body = (body[:start] + "using loader_w_t = SlicedAffineLoader<T, E, BN, BK, BK_padded, WM * WN * SIMD_SIZE, "
+                "group_size, bits>" + body[end:])
+        body = body.replace("template <", "template <typename E, ", 1)
+        body = body.replace("wl += y_col * K_w;", "wl += ulong(y_col / 32) * (weight_k / group_size) * "
+                             "(32 * group_size * bits / 8 + 64 * sizeof(E));").replace(
+            "loader_w(wl, scales, biases, K,", "loader_w(wl, scales, biases, weight_k,")
+        code = _SLICE_LOADER
+    prefix = "".join(nax._mlx_kernel_header(name) for name in headers)
+    args = ("<T, GS, BITS, U, 64, 64, 64, 16>" if staged else
+            "<E, T, GS, BITS, ALIGNED, U, BM, BK, BN>")
+    sources = "xs, ws" if kind == "simd" else "ws"
+    threads = "" if staged else "thread_index_in_threadgroup, "
+    input_scratch = "threadgroup T xs[BM * (BK + 16 / sizeof(T))];" if kind == "simd" else ""
+    source = f"""
+    {input_scratch}
+    threadgroup T ws[{2 if staged else 1} * BN * (BK + 16 / sizeof(T))];
+    uint3 pos = threadgroup_position_in_grid;
+    constexpr int SPAN = K / PARTS, BLOCK = 32 * GS * BITS / 8 + 64 * sizeof(E);
+    const auto codes = (const device uint*)((const device uchar*)w + ulong((WK - K + pos.z * SPAN) / GS) * BLOCK);
+    sliced_qmm{args}(codes, (const device T*)codes, (const device T*)codes, x + pos.z * SPAN,
+        y + ulong(pos.z) * M * N, {sources}, K, N, M, SPAN, WK, pos, {threads}
+        simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
+"""
+    return mx.fast.metal_kernel(name = f"unsloth_packed_qmm_slice_{kind}", input_names = ["x", "w"],
+                                output_names = ["y"], header = prefix + code + body, source = source)
+
+
+@functools.cache
+def _sliced_qmv_kernel(quad):
+    prefix = _prefill_header(True)
+    if quad:
+        body = _kernel_function(prefix, "qmv_quad_impl")
+        start, end = body.index("  w += out_row"), body.index("  x += tid.x")
+        body = body[:start] + body[end:]
+        start, end = body.index("    auto wl ="), body.index("      result[row]", body.index("    auto wl ="))
+        body = body[:start] + """
+    const int n = row * quads_per_simd + out_row;
+    if (n < out_vec_size) {
+      constexpr int CB = group_size * bits / 8, BLOCK = 32 * CB + 64 * sizeof(E);
+      const int k = quad_lid * values_per_thread;
+      auto block = (const device uchar*)w + (ulong(n / 32) * (weight_k / group_size) + k / group_size) * BLOCK;
+      auto meta = (const device E*)(block + 32 * CB) + n % 32;
+      auto wl = block + n % 32 * CB + k % group_size * bits / 8;
+      U s = meta[0], b = meta[32];
+""" + body[end:]
+        call = ("<E, T, GS, BITS, K>(codes, (const device T*)codes, (const device T*)codes, x, y, K, N, WK, "
+                "threadgroup_position_in_grid, quadgroup_index_in_threadgroup, thread_index_in_quadgroup);")
+    else:
+        body = _kernel_function(prefix, "qmv_wide_impl").replace(
+            "* in_vec_size_g * (32 * group_size", "* (weight_k / group_size) * (32 * group_size").replace(
+            "64 * int(sizeof(T))", "64 * int(sizeof(E))").replace("const device T* meta", "const device E* meta").replace(
+            "(const device T*)(tile +", "(const device E*)(tile +")
+        call = ("<E, T, GS, BITS, VECS, 8>(codes, (const device T*)codes, (const device T*)codes, x, y, K, N, M, WK, "
+                "threadgroup_position_in_grid, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);")
+    body = body.replace("template <", "template <typename E, ", 1)
+    source = """
+    constexpr int BLOCK = 32 * GS * BITS / 8 + 64 * sizeof(E);
+    const auto codes = (const device uint*)((const device uchar*)w + ulong((WK - K) / GS) * BLOCK);
+    sliced_qmm""" + call
+    return mx.fast.metal_kernel(name = "unsloth_packed_qmv_slice_" + ("quad" if quad else "wide"),
+                                input_names = ["x", "w"], output_names = ["y"], header = prefix + body, source = source)
+
+
+def _sliced_qmv(x, tile, weight_k, group_size, bits, encoding):
+    m, k = x.shape
+    n = tile.shape[0]
+    quad = k in (64, 128) and bits in (2, 4, 8)
+    vecs = _vectors(m)
+    y, = _sliced_qmv_kernel(quad)(inputs = [x, tile], template = [
+        ("T", x.dtype), ("E", encoding), ("GS", group_size), ("BITS", bits), ("WK", weight_k),
+        ("K", k), ("N", n), ("M", m), ("VECS", vecs)],
+        grid = (32 * m, -(-n // 64), 1) if quad else (32 * -(-m // vecs), n // 4, 1),
+        threadgroup = (32, 1 if quad else 2, 1), output_shapes = [(m, n)], output_dtypes = [x.dtype])
+    return y
+
+
+def sliced_qmm(x, tile, weight_k, group_size, bits, encoding):
+    from .attention import _stock_runs_nax, _tf32_enabled
+
+    m, k = x.shape
+    n = tile.shape[0]
+    nax_device = _stock_runs_nax()
+    tensor = nax_device and k % 64 == 0 and (x.dtype != mx.float32 or _tf32_enabled())
+    if m == 32 and nax_device:
+        limit = _vector_limit(n, k)
+        if limit is None:
+            return None
+        early = (tensor and m * n >= 16384 and n % 64 == 0 and k % (2 * max(64, group_size)) == 0)
+        if m < limit and not early:
+            return _sliced_qmv(x, tile, weight_k, group_size, bits, encoding)
+    parts = _native_qmm_splits(m, n, k, group_size) if tensor else _native_simd_qmm_splits(m, n, k, group_size)
+    if tensor and parts == -1:
+        return None
+    if tensor and (parts < 0 or parts == 1):
+        kind = "staged" if n % 64 == 0 and x.dtype == encoding else "nax"
+        bm, bk, bn, parts = (64 if kind == "staged" or m > 32 else 32), 64, 64, abs(parts)
+    else:
+        kind, bm, bk, bn = "simd", 32, 32, 32
+    out = x.dtype if parts == 1 else mx.float32
+    threads = (128, 1, 1) if kind == "staged" else (32, 2, 2)
+    y, = _sliced_qmm_kernel(kind)(inputs = [x, tile], template = [
+        ("T", x.dtype), ("E", encoding), ("U", out), ("GS", group_size), ("BITS", bits), ("WK", weight_k),
+        ("K", k), ("N", n), ("M", m), ("PARTS", parts), ("BM", bm), ("BK", bk), ("BN", bn), ("ALIGNED", n % bn == 0)],
+        grid = (threads[0] * -(-n // bn), threads[1] * -(-m // bm), threads[2] * parts),
+        threadgroup = threads, output_shapes = [(m, n) if parts == 1 else (parts, m, n)], output_dtypes = [out])
+    return y if parts == 1 else _sum_parts(y, x)
 
 def _verify_operand(projection):
     # Let the installed verifier perform its own eligibility, launch, split and bias operations.
@@ -2423,7 +2596,43 @@ def _verify_source_digest(v):
 _NATIVE_DIGESTS = {"bde809f33b0c80205b7198ed21f6bd31027814c8d4ccbb88e39dda3157a33963",
                    "5bcca55312f78645f476aba5b892e7be6af7f4dcc5b4cf768cb382ea546fbbc7"}
 
+@functools.cache
+def _repacked_dequantize_slice_kernel():
+    source = """
+    constexpr uint STEP = 8 % BITS ? 8 : 8 / BITS;
+    constexpr uint CB = GS * BITS / 8, BLOCK = 32 * CB + 64 * sizeof(E);
+    const uint n = thread_position_in_grid.y + ROW;
+    const uint col = COL / STEP * STEP + thread_position_in_grid.x * STEP;
+    const auto block = (const device uchar*)w + (ulong(n / 32) * WG + col / GS) * BLOCK;
+    const auto meta = (const device E*)(block + 32 * CB) + n % 32;
+    T scale = meta[0], bias = meta[32];
+    const auto codes = block + n % 32 * CB + col % GS * BITS / 8;
+    for (uint i = 0; i < STEP; ++i) {
+        const uint j = col + i - COL;
+        if (j >= K) continue;
+        const uint byte = i * BITS / 8, shift = i * BITS % 8;
+        uint q = uint(codes[byte]) >> shift;
+        if (shift + BITS > 8) q |= uint(codes[byte + 1]) << (8 - shift);
+        uchar d = q & ((1u << BITS) - 1);
+        out[ulong(n - ROW) * K + j] = scale * d + bias;
+    }
+"""
+    return mx.fast.metal_kernel(name = "unsloth_packed_dequantize_slice", input_names = ["w"],
+                                output_names = ["out"], source = source)
 
+
+def repacked_dequantize_slice(tile, group_size, bits, encoding, dtype, rows, columns):
+    n, k = rows.stop - rows.start, columns.stop - columns.start
+    groups = tile.size * tile.itemsize // (tile.shape[0] * (group_size * bits // 8 + 4))
+    step = 8 if 8 % bits else 8 // bits
+    packs = -(-(k + columns.start % step) // step)
+    return _repacked_dequantize_slice_kernel()(
+        inputs = [tile], template = [("E", encoding), ("T", dtype), ("GS", group_size), ("BITS", bits),
+                                     ("WG", groups), ("ROW", rows.start), ("COL", columns.start), ("K", k)],
+        grid = (packs, n, 1), threadgroup = (min(256, packs), 1, 1),
+        output_shapes = [(n, k)], output_dtypes = [dtype])[0]
+
+@functools.cache
 def repacked_input_derivative(group_size, split = False, *, vjp_only = False, bits = 4):
     @mx.custom_function
     def attach(x, output, tile):
@@ -2894,6 +3103,7 @@ def _repack_draft_group(parent, names, covered, owners, covers, *, context = Non
         arrays = source_arrays(projection)
         if (any(owners[id(value)] != 1 for value in arrays)
                 or projection.training or projection.trainable_parameters()
+                or inference.ane.prepared_source(projection)
                 or _stock_pack_layout(projection, arrays, False) is None):
             return
         pending[name] = projection, arrays, projection.get("bias")
@@ -3420,7 +3630,7 @@ class RepackedLinear(RepackedAffineProjection, nn.QuantizedLinear):
                         nax.int8_qmm(wide, *arrays, bits))
             if not int8:
                 return None
-        if not install_verify():
+        if not install_verify() or inference.ane.prepared_source(p):
             return None
         q = cls(tile, scales.dtype, p.get("bias"), group_size = gs, bits = bits)
         if not require_prefill and not verify_matches(p, q, x):
@@ -4395,7 +4605,7 @@ def _prepare_one(projection, owners, *, head, grouped=False, verifier=None):
         return None
     source, n, groups, dtype, tile = operand
     if (any(owners[id(value)] != 1 for value in source)
-            or not _exclusive(source)
+            or not _exclusive(source) or inference.ane.prepared_source(projection)
             or not grouped and not _worth_alone(projection.bits, n, groups * projection.group_size, head, tile)):
         return None
     if tile:
