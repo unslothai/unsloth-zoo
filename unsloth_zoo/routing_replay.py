@@ -28,6 +28,11 @@ packing or sequence packing of the batch still finds its rollout. Every `llm.gen
 between two training forwards belongs to one rollout, so a rollout split into sub-batches is
 kept whole. A row or token with no match keeps its natural routing.
 
+Multi-turn rollouts (tool calls): a later turn's prompt holds the earlier turns, which vLLM re-prefills
+(its prefix cache only keeps full blocks, and a slept engine keeps none) and returns prefill routes
+for. The earlier turn's tokens were sampled with that turn's own routes, so those are kept for them
+(UNSLOTH_GRPO_ROUTING_REPLAY_TURNS=0 turns this off).
+
 Routing weights (UNSLOTH_GRPO_ROUTING_REPLAY_WEIGHTS, on by default with R3, vLLM >= 0.28): the
 colocated engine is patched to return the router's fp32 top-k weights next to the ids, and the
 trainer forward uses those values. The gradient still goes through the trainer's own weights over
@@ -46,6 +51,7 @@ __all__ = [
     "ROUTING_REPLAY_ENV",
     "ROUTING_REPLAY_WEIGHTS_ENV",
     "ROUTING_REPLAY_R2_ENV",
+    "ROUTING_REPLAY_TURNS_ENV",
     "routing_replay_requested",
     "routing_weights_requested",
     "old_policy_replay_requested",
@@ -74,6 +80,8 @@ import torch.nn.functional as F
 ROUTING_REPLAY_ENV = "UNSLOTH_GRPO_ROUTING_REPLAY"
 ROUTING_REPLAY_WEIGHTS_ENV = "UNSLOTH_GRPO_ROUTING_REPLAY_WEIGHTS"
 ROUTING_REPLAY_R2_ENV = "UNSLOTH_GRPO_ROUTING_REPLAY_R2"
+# Multi-turn: keep an earlier turn's routes for its tokens inside a later turn's prompt (0 = off).
+ROUTING_REPLAY_TURNS_ENV = "UNSLOTH_GRPO_ROUTING_REPLAY_TURNS"
 _LAYER_INDEX_RE = re.compile(r"\.layers\.(\d+)\.")
 _MAX_ROLLOUTS = 2
 _MAX_CALLS_PER_ROLLOUT = 64
@@ -430,6 +438,53 @@ def _fill_prefix(rows, full, start, store, weights = None):
         weights[:start] = torch.where(keep.unsqueeze(-1), merged_weights, weights[:start])
 
 
+def _earlier_turns(prompt_ids, width):
+    """(expert id rows, fp32 weight rows or None) of this rollout's earlier generate calls whose whole
+    sequence starts `prompt_ids` (a multi-turn continuation), longest first; (None, None) when none."""
+    if os.environ.get(ROUTING_REPLAY_TURNS_ENV, "1") == "0":
+        return None, None
+    if _STATE.forwarded_since_record or not _STATE.generations:
+        # Earlier rollouts ran on older weights: their routes are not this policy's.
+        return None, None
+    prompt = tuple(prompt_ids)
+    best = best_weights = None
+    length = 0
+    for store, _, _ in next(reversed(_STATE.generations.values())):
+        for key, earlier in store.items():
+            # Strictly shorter: a sibling of the same prompt (an empty completion) is no earlier turn.
+            n = len(key)
+            if n < length or n >= len(prompt) or n == 0 or earlier.shape[1:] != width or prompt[:n] != key:
+                continue
+            weights = getattr(store, "weights", {}).get(key, None)
+            if n > length or best is None:
+                best, best_weights, length = earlier, weights, n
+            else:
+                # The same turn captured twice: disagreeing rows stay disputed (natural).
+                best = _agreed(best, earlier)
+    return best, best_weights
+
+
+def _keep_earlier_turns(rows, wrows, prompt_ids):
+    """A later turn re-prefills the earlier turns: vLLM returns those prefill routes (prompt_start 0,
+    a slept engine, an evicted or partial prefix-cache block), but the earlier turn's tokens were
+    sampled with that turn's own (decode) routes, as were its logprobs. Keep those. Returns wrows."""
+    earlier, earlier_weights = _earlier_turns(prompt_ids, tuple(rows.shape[1:]))
+    if earlier is None:
+        return wrows
+    n = earlier.shape[0]
+    # Rows the earlier turn never forwarded (its last sampled token) keep this capture's.
+    known = ~(earlier < 0).all(dim = -1) | (earlier == _DISPUTED).all(dim = -1)
+    rows[:n] = torch.where(known.unsqueeze(-1), earlier, rows[:n])
+    if earlier_weights is not None and earlier_weights.shape == earlier.shape and wrows is None:
+        wrows = torch.full(rows.shape, float("nan"), dtype = torch.float32)
+    if wrows is not None:
+        taken = torch.full(earlier.shape, float("nan"), dtype = torch.float32) \
+            if earlier_weights is None or earlier_weights.shape != earlier.shape else earlier_weights.float()
+        wrows[:n] = torch.where(known.unsqueeze(-1), taken, wrows[:n])
+    _STATE.stats["earlier_turn_rows"] = _STATE.stats.get("earlier_turn_rows", 0) + int(known.reshape(n, -1).any(-1).sum())
+    return wrows
+
+
 class _Store(dict):
     """token ids -> expert id rows of one generate call; `weights` holds their fp32 routing weights
     (NaN where vLLM returned none) for the keys it has them for."""
@@ -506,6 +561,7 @@ def record_routed_experts(request_outputs, pad_token_id = None, prompt_starts = 
                     wrows[offset : offset + n] = part_weights[:n]
             if start > 0 and not split:
                 _fill_prefix(rows, full, start, store, wrows)
+            wrows = _keep_earlier_turns(rows, wrows, prompt_ids)
             if rows.shape[-1] > 1:
                 # A real top-k picks distinct experts; repeats (an all-zero capture) are not routing.
                 ordered = rows.sort(dim = -1).values
