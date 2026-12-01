@@ -97,3 +97,25 @@ def test_overflow_under_old_factor_recovers_on_fresh_grad(monkeypatch):
         out[inplace] = w.grad.clone()
     assert torch.isfinite(out[False]).all()
     torch.testing.assert_close(out[True], out[False], rtol = 0, atol = 0)
+
+
+@pytest.mark.skipif(fl._TOP_SAVED_HOOKS is None, reason = "needs torch >= 2.8")
+def test_non_reentrant_checkpoint_keeps_stock_path(monkeypatch):
+    from torch.utils.checkpoint import checkpoint
+    monkeypatch.setattr(fl, "_HEAD_DEVICES", ("cuda", "cpu"))
+    g = torch.Generator().manual_seed(0)
+    w0 = (torch.randn(V, H, generator = g) * 0.1).to(DEV)
+    h0, t = torch.randn(N, H, generator = g).to(DEV), torch.randint(0, V, (N,), generator = g).to(DEV)
+    out = {}
+    for inplace in (False, True):
+        monkeypatch.setattr(fl, "_HEAD_INPLACE", inplace)
+        fl._HEAD_S["last"] = None
+        w = torch.nn.Parameter(w0.clone())
+        h = h0.clone().requires_grad_(True)
+        lf = lambda x: fl.fused_linear_cross_entropy(x, w, None, t, divisor = N)  # noqa: E731
+        lf(h).backward()
+        for _ in range(2):
+            checkpoint(lf, h, use_reentrant = False).backward()
+        out[inplace] = (w.grad, h.grad)
+    torch.testing.assert_close(out[True][0], out[False][0])
+    torch.testing.assert_close(out[True][1], out[False][1])

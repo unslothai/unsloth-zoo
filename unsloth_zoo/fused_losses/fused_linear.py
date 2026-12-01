@@ -2910,6 +2910,10 @@ def _head_inplace_s0(weight, need_w, fp32_head_grad, bias, logits_bias):
         return None
     if torch.distributed.is_available() and torch.distributed.is_initialized():
         return None
+    # Saved-tensor hooks (non-reentrant checkpoint, offload): a recomputation must save what the forward saved.
+    # Older torch cannot tell, so it keeps the stock op.
+    if _TOP_SAVED_HOOKS is None or _TOP_SAVED_HOOKS(True) is not None:
+        return None
     g = weight.grad
     if g is not None and (
         type(g) is not torch.Tensor or g.dtype != weight.dtype or g.shape != weight.shape
