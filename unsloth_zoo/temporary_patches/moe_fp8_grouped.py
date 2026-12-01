@@ -391,7 +391,8 @@ def fp8_block_grouped_linear(inputs, param, counts, transpose_b, keep_slot = Non
         s = param.packed_scales = s.to(w.device)
     counts = counts.to(device = inputs.device, dtype = torch.int32)
     block = tuple(param.packed_block)
-    if keep_slot is not None and not torch.compiler.is_compiling():
+    # Not under torch's non-reentrant checkpoint (grad_forward): its recompute must save what its forward saved.
+    if keep_slot is not None and not torch.compiler.is_compiling() and not getattr(keep_slot.frame, "grad_forward", False):
         if keep_slot.replaying and torch.is_grad_enabled():
             base = keep_slot.take(proj, inputs.shape[0], inputs.dtype, inputs.device)
             if base is not None:
