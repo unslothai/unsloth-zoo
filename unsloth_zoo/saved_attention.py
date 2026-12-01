@@ -22,8 +22,8 @@ backward replay of the same checkpointed call reuses them instead of recomputing
 the dispatcher cannot see, mismatched replays and random (dropout) calls are recomputed as before.
 
 Unset (or =auto): Unsloth's attention dispatch routes long training calls here on measured GPUs only
-(save_attention_auto_min_seq), and each output is kept only while the device memory budget allows
-it. =0 turns everything off."""
+(save_attention_auto_min_seq; other GPUs opt in with UNSLOTH_GC_SAVE_ATTENTION_MIN_SEQ), and each
+output is kept only while the device memory budget allows it. =0 turns everything off."""
 
 import collections
 import os
@@ -165,19 +165,33 @@ def save_attention_offload():
 # than the A/A noise (Qwen3-4B LoRA): T4, A100 and sm120 from 8K, L4 from 16K (noisy and +1.6% at 8K).
 _AUTO_MIN_SEQ = {(7, 5): 8192, (8, 0): 8192, (8, 9): 16384, (12, 0): 8192}
 # ROCm gcnArchName -> same; gfx1151 measured on AMD CI (-5.6% to -14.2%/step). Others off until measured.
+# Unmeasured GPUs (H100, B200, ...) opt in by setting UNSLOTH_GC_SAVE_ATTENTION_MIN_SEQ: the same
+# budgeted mode from that length (=1 keeps every output with no budget).
 _AUTO_MIN_SEQ_ROCM = {"gfx1151": 8192}
 _AUTO_ACTIVE = [False]
 
 
+def _explicit_min_seq():
+    """UNSLOTH_GC_SAVE_ATTENTION_MIN_SEQ as a length, or None (unset or not an integer)."""
+    value = os.environ.get("UNSLOTH_GC_SAVE_ATTENTION_MIN_SEQ", "").strip()
+    try:
+        return max(int(value), 1) if value else None
+    except ValueError:
+        return None
+
+
 def _auto_device_min_seq(index):
-    """The measured automatic-mode query length for one GPU, or None (unmeasured, unreadable)."""
+    """The measured automatic-mode query length for one GPU, else the explicit
+    UNSLOTH_GC_SAVE_ATTENTION_MIN_SEQ, else None (unmeasured, unreadable)."""
     try:
         if is_rocm_torch(torch):
             arch = str(getattr(torch.cuda.get_device_properties(index), "gcnArchName", "") or "")
-            return _AUTO_MIN_SEQ_ROCM.get(arch.split(":", 1)[0].strip().lower())
-        return _AUTO_MIN_SEQ.get(tuple(torch.cuda.get_device_capability(index)))
+            measured = _AUTO_MIN_SEQ_ROCM.get(arch.split(":", 1)[0].strip().lower())
+        else:
+            measured = _AUTO_MIN_SEQ.get(tuple(torch.cuda.get_device_capability(index)))
     except Exception:
         return None
+    return measured if measured is not None else _explicit_min_seq()
 
 
 def _auto_min_seq_override(min_seq):
