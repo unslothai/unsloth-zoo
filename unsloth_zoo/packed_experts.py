@@ -407,6 +407,10 @@ class _PackedExpertParam(torch.nn.Parameter):
         # copy = (compressed-tensors' offload passes it on the first forward of a compressed checkpoint).
         copy = bool(kwargs.pop("copy", False))
         device, _, non_blocking, _ = torch._C._nn._parse_to(*args, **kwargs)
+        if self.data.dim() != 3:
+            # Evicted by offload_layers: an empty placeholder whose bytes the swapper's host copy holds and places.
+            # A rebuild would refuse it (Trainer's model.to("cuda") compares unequal to a cuda:0 stack).
+            return self
         same = device is None or torch.device(device) == self.device
         if same and not copy:
             return self
