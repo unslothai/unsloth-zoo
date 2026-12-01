@@ -73,8 +73,7 @@ def lm_head_fake_quantize(lm_head, hidden_states):
 
 
 def _vocab_parallel_loss(lm_head, hidden_states, target, n_items, do_shift, kwargs):
-    """Unsloth tensor parallel lm_head sharded by vocab rows: its vocab-parallel CE (the fused kernel would read one
-    DTensor shard as the whole head). None for any other head."""
+    """Vocab-parallel lm_head uses its own CE: the fused kernel would read a DTensor shard as the whole head."""
     if not getattr(lm_head, "_unsloth_vocab_parallel", False):
         return None
     tp_native = sys.modules.get("unsloth.models.tp_native")

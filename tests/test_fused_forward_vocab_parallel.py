@@ -1,10 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""The fused lm_head + CE forward hands a tensor parallel lm_head sharded by vocab rows (unsloth tp_native,
-UNSLOTH_TP_VOCAB_PARALLEL=1) to its vocab-parallel CE: the fused kernel would read one DTensor shard as the whole
-head and fail with "mixed torch.Tensor and DTensor"."""
-
 import sys
 import types
 
@@ -67,7 +63,7 @@ def test_vocab_parallel_head_takes_the_vocab_parallel_loss(monkeypatch):
     assert c["head"] is head and c["hidden"] is hidden and c["labels"] is labels and c["n_items"] is n
     assert (c["softcap"], c["multiply"], c["divide"], c["shift"]) == (30.0, 0.5, 0, True)
     assert float(loss) == 1.5
-    loss.backward()  # a non-view tensor connected to the hidden states
+    loss.backward()
 
 
 def test_vocab_parallel_head_with_pre_shifted_labels(monkeypatch):
