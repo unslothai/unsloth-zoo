@@ -1608,10 +1608,7 @@ def _vllm_sleep_takes_mode(fn):
 
 
 def _vllm_sleep_pause_kwargs(obj, takes_mode, args, kwargs):
-    # vLLM 0.31's sleep-time prefix cache reset raises under routed-expert capture (R3) unless paused with
-    # mode="keep" ("AuxOutput Connector only supports resetting running requests after pause(mode='keep')");
-    # sleep defaults to "abort". 0.32 dropped the guard (vllm#59060). Unsloth / TRL sleep after a finished
-    # rollout, so "keep" drops nothing. UNSLOTH_VLLM_SLEEP_KEEP_MODE=0 passes the caller's arguments unchanged.
+    # vLLM 0.31 raises in sleep under R3 unless mode="keep" (guard dropped in 0.32, vllm#59060); Unsloth/TRL sleep after a finished rollout, so keep drops nothing.
     if not takes_mode or "mode" in kwargs or len(args) >= 2 or os.environ.get("UNSLOTH_VLLM_SLEEP_KEEP_MODE", "1") == "0":
         return kwargs
     engine = getattr(obj, "llm_engine", obj)

@@ -14,8 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Standby sleep passes mode="keep" only on vLLM 0.31 with routed-expert capture (R3) on and a sleep taking a mode.
-The fake LLM mirrors 0.31's reset_prefix_cache guard (removed in 0.32 by vllm#59060)."""
+"""The fake LLM mirrors vLLM 0.31's keep-mode guard, removed in 0.32 (vllm#59060)."""
 
 from __future__ import annotations
 
@@ -98,9 +97,9 @@ def test_explicit_mode_is_kept(vllm_utils, monkeypatch):
 @pytest.mark.parametrize(
     "kw",
     [
-        dict(aux_enabled = False),                           # R3 off: vLLM's default stays
-        dict(aux_enabled = False, has_aux_config = False),   # vLLM < 0.31: no aux_output_config
-        dict(aux_enabled = True, takes_mode = False),        # sleep without a mode argument (vLLM < 0.20)
+        dict(aux_enabled = False),
+        dict(aux_enabled = False, has_aux_config = False),
+        dict(aux_enabled = True, takes_mode = False),
     ],
 )
 def test_no_mode_injected_otherwise(vllm_utils, monkeypatch, kw):
