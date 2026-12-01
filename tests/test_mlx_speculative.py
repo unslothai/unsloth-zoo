@@ -1523,6 +1523,9 @@ def test_a_controller_capped_below_the_drafters_trained_depth_keeps_its_chain():
 @pytest.mark.parametrize("mode", ["prime", "long", "no_budget", "sampled", "custom", "short"])
 def test_initial_tree_finishes_before_first_token_only_when_eligible(monkeypatch, mode):
     from unsloth_zoo.mlx import speculative as s
+    # rounds and the prime path need real mlx arrays and mlx-vlm's generate_step; tests/mlx_simulation stubs neither.
+    if not isinstance(s.mx.array([1]).size, int) or not hasattr(pytest.importorskip("mlx_vlm.generate.ar"), "generate_step"):
+        pytest.skip("needs real mlx and mlx-vlm; tests/mlx_simulation only stubs them")
     mx, budget, evaluated, drafter = s.mx, TreeBudget({8: 1.0, 16: 2.5}, {8: 2.0}), [], object.__new__(s.ContextDrafter)
     [budget.observe(16, [1, 2], 2) for _ in range(TreeBudget.MIN_SAMPLES)]
     drafter.__dict__.update(model=SimpleNamespace(make_cache=lambda: []), _draft=SimpleNamespace(), max_lag=4,
