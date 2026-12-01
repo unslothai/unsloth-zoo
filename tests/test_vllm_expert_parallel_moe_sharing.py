@@ -119,8 +119,13 @@ def test_expert_parallel_generate_batches_joins_every_peer_call(monkeypatch):
             return list(batch)
 
     monkeypatch.setattr(vu, "_all_reduce_int", lambda value, op, group = None: 3)  # a peer has 3 batches
-    assert vu.generate_batches(LLM(), ["a", "b", "c"]) == ["a", "b", "c"]
-    assert calls == [["a", "b"], ["c"], []]
+    selected = []
+    LLM._unsloth_ep_select_lora = staticmethod(selected.append)
+    assert vu.generate_batches(LLM(), ["a", "b", "c"], lora_request = "adapter") == ["a", "b", "c"]
+    assert calls == [["a", "b"], ["c"], []] and selected == ["adapter"]
+    calls.clear()
+    assert vu.generate_batches(LLM(), []) == []  # no prompts here: still joins the peer's 3 calls
+    assert calls == [[], [], []] and selected == ["adapter", None]
     calls.clear()
     del LLM._unsloth_expert_parallel  # not expert parallel: no collective, no padding
     monkeypatch.setattr(vu, "_all_reduce_int", None)
@@ -209,6 +214,12 @@ def test_expert_parallel_dummy_batch_keeps_resident_adapters():
     worker.execute_dummy_batch()
     assert calls == [("select", 0), "forward"], calls  # adapter 7 resident but unused: dummy tokens get none
     assert vu.EP_DUMMY_BATCHES_KEEPING_LORA == [before[0] + 2, before[1] + 1]
+    added = []
+    llm.llm_engine.add_lora = added.append
+    llm._unsloth_ep_select_lora(types.SimpleNamespace(lora_int_id = 7))  # empty rank: the call's adapter
+    calls.clear()
+    worker.execute_dummy_batch()
+    assert len(added) == 1 and calls == [("active", (7, 7), (7, 7, 7), set()), "forward"], calls
     calls.clear()
     worker.model_runner.lora_manager._adapter_manager.lora_index_to_id = [None]  # no adapter resident
     worker.execute_dummy_batch()

@@ -496,6 +496,13 @@ def _keep_loras_in_ep_dummy_batches(llm):
         return result
     execute_dummy_batch._unsloth_keeps_loras = True
     worker.execute_dummy_batch = execute_dummy_batch
+
+    def select_lora(lora_request):
+        # A rank with no prompts in this call never runs a real batch: load and select the call's adapter here.
+        if lora_request is not None:
+            llm.llm_engine.add_lora(lora_request)
+        state["last"] = () if lora_request is None else (int(lora_request.lora_int_id),)
+    llm._unsloth_ep_select_lora = select_lora
 pass
 
 def _setup_vllm_external_launcher(engine_args, launch_info):
@@ -7327,7 +7334,7 @@ def load_vllm(
             engine_args["moe_backend"] = "triton"
             replay_moe_pin = False
         if (enable_lora and not use_async and not use_engine and not use_bitsandbytes and not is_fp8
-                and _merged_rollout_mode() == "attention"):
+                and not expert_parallel and _merged_rollout_mode() == "attention"):
             # Attention is folded, so vLLM wraps only the rest: no punica kernels on attention.
             # vLLM < 0.20 lacks the arg and the filter below drops it (still exact, just no gain).
             engine_args["lora_target_modules"] = list(_MERGED_ROLLOUT_PUNICA_MODULES)
@@ -10163,6 +10170,8 @@ def generate_batches(llm, inputs, n_batches = None, lora_request = None, *args, 
         # Expert parallel engines step together: a rank out of batches still joins (empty) generate calls.
         import torch.distributed as dist
         batches += [[]] * (_all_reduce_int(len(batches), dist.ReduceOp.MAX) - len(batches))
+        select_lora = getattr(llm, "_unsloth_ep_select_lora", None)
+        if select_lora is not None: select_lora(lora_request)
     kwargs["lora_request"] = lora_request
     output_list = []
     for batch in batches:
