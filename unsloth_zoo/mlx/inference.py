@@ -9106,7 +9106,7 @@ def _exact_verify_class(base, name, *cache_key):
                             self._attention(layer.self_attn, normed, mask, cache, *args))
                 post = layer.post_attention_layernorm
                 weight = post.get("weight") if type(post) is nn.RMSNorm else None
-                pair = (_fused_add_rms_norm(hidden, residual, weight, _epsilon(post.eps))
+                pair = (_fused_add_rms_norm(hidden, residual, weight, post.eps)
                         if type(weight) is mx.array and _add_norm_verified(hidden.dtype, hidden.shape[-1]) else None)
                 if pair is None:
                     merged = hidden + residual
