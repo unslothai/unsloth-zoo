@@ -766,7 +766,15 @@ def patch_cpu_bf16_sdpa_fp32():
 SDPA_CAUSAL_PAD_ENGAGED = [0]
 # Key blocks (512) above the diagonal are skipped only under is_causal: from 513 keys there is one to skip.
 _CAUSAL_PAD_MIN_KEYS = 513
-_CAUSAL_PAD_LAST = [None, None]  # [weakref to last mask checked, verdict]: one check per forward, not per layer
+# Verdict stamped on the mask (one per forward, shared by its layers); stale after an optimizer step or
+# invalidate_causal_pad_verdicts(), never keyed on _version / identity.
+_CAUSAL_PAD_EPOCH = [0]
+_CAUSAL_PAD_STEP_HOOK = []
+
+
+def invalidate_causal_pad_verdicts(*args, **kwargs):
+    """Recheck every stamped mask on its next use (after editing a mask in place)."""
+    _CAUSAL_PAD_EPOCH[0] += 1
 
 
 def _causal_pad_wanted():
@@ -781,20 +789,22 @@ def _is_causal_right_pad_mask(mask, q_len, k_len):
         return False
     if torch.compiler.is_compiling():
         return False
-    # Inference tensors have no version counter, so their verdict is never cached.
-    version = None if mask.is_inference() else mask._version
-    last, verdict = _CAUSAL_PAD_LAST
-    if version is not None and last is not None and last() is mask and verdict[1] == version:
-        return verdict[0]
+    # Inference tensors are always rechecked.
+    cache = not mask.is_inference()
+    stamp = getattr(mask, "_unsloth_causal_pad", None) if cache else None
+    if stamp is not None and stamp[0] == _CAUSAL_PAD_EPOCH[0]:
+        return stamp[1]
     valid = mask[:, 0, -1, :]  # last query row sees every non-padding key
     lengths = valid.sum(-1)
     ok = bool((lengths > 0).all()) and torch.equal(valid, torch.arange(k_len) < lengths[:, None])
     if ok:
         causal = torch.ones(q_len, k_len, dtype = torch.bool).tril_()
         ok = torch.equal(mask[:, 0], causal[None] & valid[:, None, :])
-    if version is not None:
-        import weakref
-        _CAUSAL_PAD_LAST[0], _CAUSAL_PAD_LAST[1] = weakref.ref(mask), (ok, version)
+    if cache:
+        try:
+            mask._unsloth_causal_pad = (_CAUSAL_PAD_EPOCH[0], ok)
+        except Exception:
+            pass
     return ok
 
 
@@ -822,6 +832,12 @@ def patch_cpu_sdpa_causal_right_pad():
         return original(module, query, key, value, attention_mask, *args, **kwargs)
 
     sdpa_attention_forward._unsloth_cpu_causal_pad = True
+    if not _CAUSAL_PAD_STEP_HOOK:
+        try:
+            from torch.optim.optimizer import register_optimizer_step_post_hook
+            _CAUSAL_PAD_STEP_HOOK.append(register_optimizer_step_post_hook(invalidate_causal_pad_verdicts))
+        except Exception:
+            pass
     ALL_ATTENTION_FUNCTIONS["sdpa"] = sdpa_attention_forward
     if getattr(sdpa_attention, "sdpa_attention_forward", None) is original:
         sdpa_attention.sdpa_attention_forward = sdpa_attention_forward

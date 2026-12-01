@@ -20,6 +20,8 @@ import os
 
 import torch
 
+from unsloth_zoo.rocm_build import is_rocm_torch
+
 __all__ = ["apply_nf4", "STATS"]
 
 _GEMV, _GEMV_WIDE, _DEQUANT = 1, 2, 3
@@ -73,7 +75,7 @@ def _load_kernels():
     global _KERNELS
     if _KERNELS is None:
         try:
-            if torch.version.hip is not None:
+            if is_rocm_torch(torch):
                 raise ImportError("ROCm")
             import inspect
             from unsloth.kernels.nf4_gemv import gemv_nf4, gemv_nf4_rows
