@@ -21,7 +21,7 @@ import torch
 
 M = pytest.importorskip("transformers.models.qwen2_moe.modeling_qwen2_moe")
 if not hasattr(M, "Qwen2MoeTopKRouter"):
-    pytest.skip("transformers < 5 routes inside the Qwen2-MoE block", allow_module_level = True)
+    pytest.skip(reason = "transformers < 5 has no Qwen2MoeTopKRouter: the patch is a no-op there", allow_module_level = True)
 
 
 def _block():
@@ -31,6 +31,7 @@ def _block():
         moe_intermediate_size = 32, shared_expert_intermediate_size = 96, intermediate_size = 96,
         num_experts = 60, num_experts_per_tok = 4, norm_topk_prob = False, vocab_size = 100,
     )
+    cfg._experts_implementation = "eager"  # transformers 5.0 leaves it None outside from_pretrained
     torch.manual_seed(0)
     block = M.Qwen2MoeSparseMoeBlock(cfg).float()
     for p in block.parameters():
@@ -44,7 +45,6 @@ def test_qwen2_moe_block_forward_is_patched_and_matches_stock():
     try:
         patch_qwen2_moe()
         forward = M.Qwen2MoeSparseMoeBlock.forward
-        # Engaged: the routing replay hooks of the router then stay out of a compiled MoE block.
         assert forward.__module__ == "unsloth_zoo.temporary_patches.qwen2_moe"
         assert getattr(forward, "_unsloth_undisabled", None) is not None
         block = _block()

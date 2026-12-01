@@ -27,18 +27,12 @@ from .qwen3_moe import _make_qwen_moe_sparse_moe_block_forward
 
 
 def patch_qwen2_moe():
-    """Qwen2-MoE (Qwen1.5-MoE) SparseMoeBlock: the shared Qwen MoE block forward, eager in training.
-
-    The block is otherwise compiled as its own region, so Dynamo traces the routing replay hooks of
-    every router: their per-layer state (`layer_inputs[i]`, `len(record)`) becomes a guard, and each of
-    the 24 layers recompiles the block and the decoder layer until the recompile limit. On Colab
-    A100-80 the first GRPO step of Qwen1.5-MoE-A2.7B with routing replay did not finish in 40 minutes.
-    Qwen3-MoE / Qwen3-Next / Qwen3.5-MoE already run this forward.
-    """
+    # Compiled, the block traces the routing replay router hooks and guards on their per-layer
+    # state, recompiling per layer until the limit. Qwen3-MoE / Qwen3-Next / Qwen3.5-MoE share this forward.
     try:
         import transformers.models.qwen2_moe.modeling_qwen2_moe as modeling
         block = modeling.Qwen2MoeSparseMoeBlock
-        modeling.Qwen2MoeTopKRouter  # transformers >= 5: the router returns (logits, weights, ids)
+        modeling.Qwen2MoeTopKRouter  # transformers >= 5
     except Exception:
         return
     try:
