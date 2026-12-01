@@ -17,7 +17,8 @@
 """Disk-backed frozen embedding tables (Qwen4Exp n-gram PLE table, DeepSeek-V4.1 engram).
 
 The table is never concatenated or copied into anonymous memory. Each checkpoint tensor that
-holds a row range of the table is memory mapped read-only straight from its safetensors file,
+holds a row range of the table is memory mapped read-only straight from its safetensors file
+(or from a GGUF file: quantized rows are dequantized per gathered row, ``FrozenTableStore.from_gguf``),
 advised ``MADV_RANDOM`` (a 320 B row must not fault a 128 KiB readahead window), and gathered
 per step with ``torch.index_select`` on the mapped view (ATen faults pages from many threads,
 which gives NVMe queue depth without per-row Python). Only the unique rows of a batch are read,
@@ -45,6 +46,10 @@ __all__ = [
     "FROZEN_TABLE_STATS",
     "read_safetensors_header",
     "resolve_tensor_locations",
+    "read_gguf_header",
+    "resolve_gguf_tensor_locations",
+    "gguf_row_range",
+    "make_gguf_decode",
     "resolve_frozen_table_mode",
     "frozen_table_next_step",
     "decode_bf16_rows",
@@ -277,6 +282,179 @@ def resolve_tensor_locations(
         if missing:
             raise KeyError(f"Unsloth: frozen table tensors not found in checkpoint: {sorted(missing)[:4]}")
     return out
+
+
+# ----------------------------------------------------------------------------------------------
+# GGUF tables: a quantized tensor of a GGUF file read row by row (blocks never span rows)
+# ----------------------------------------------------------------------------------------------
+_GGUF_MAGIC = b"GGUF"
+_GGUF_PREFIX = "GGUF_"  # TensorLocation.dtype of a GGUF tensor: "GGUF_" + ggml type name
+# value type -> struct format of a scalar; 8 = string, 9 = array
+_GGUF_SCALARS = {0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i", 6: "<f", 7: "<?", 10: "<Q", 11: "<q", 12: "<d"}
+_GGUF_MAX_STRING = 1 << 30
+
+
+class _GgufCursor:
+    def __init__(self, f):
+        self.f = f
+        self.pos = 0
+
+    def read(self, n: int) -> bytes:
+        raw = self.f.read(n)
+        if len(raw) != n:
+            raise ValueError("Unsloth: truncated GGUF header.")
+        self.pos += n
+        return raw
+
+    def unpack(self, fmt: str):
+        return struct.unpack(fmt, self.read(struct.calcsize(fmt)))[0]
+
+    def string(self) -> str:
+        n = self.unpack("<Q")
+        if n > _GGUF_MAX_STRING:
+            raise ValueError(f"Unsloth: implausible GGUF string length {n}.")
+        return self.read(n).decode("utf-8", errors="replace")
+
+    def skip_value(self, vtype: int, keep: bool):
+        if vtype in _GGUF_SCALARS:
+            return self.unpack(_GGUF_SCALARS[vtype])
+        if vtype == 8:
+            return self.string()
+        if vtype != 9:
+            raise ValueError(f"Unsloth: unknown GGUF value type {vtype}.")
+        item, n = self.unpack("<I"), self.unpack("<Q")
+        if item in _GGUF_SCALARS and not keep:
+            self.read(n * struct.calcsize(_GGUF_SCALARS[item]))
+            return None
+        values = [self.skip_value(item, keep) for _ in range(n)]
+        return values if keep else None
+
+
+def read_gguf_header(path: str, keep_keys: Optional[Iterable[str]] = None) -> Tuple[dict, List[dict], int]:
+    """(metadata, tensor infos, absolute data offset) of one GGUF file, reading only its header. Metadata holds
+    the scalar keys and the array keys named in ``keep_keys`` (vocabularies are skipped). Each tensor info is
+    {"name", "ggml_type", "shape" (torch order, rows first), "offset" (absolute)}."""
+    keep = set(keep_keys or ())
+    with open(path, "rb") as f:
+        cur = _GgufCursor(f)
+        if cur.read(4) != _GGUF_MAGIC:
+            raise ValueError(f"Unsloth: {path} is not a GGUF file.")
+        version = cur.unpack("<I")
+        if version < 2:
+            raise ValueError(f"Unsloth: {path} is GGUF version {version}; only version 2 and later are read.")
+        n_tensors, n_kv = cur.unpack("<Q"), cur.unpack("<Q")
+        metadata = {}
+        for _ in range(n_kv):
+            key = cur.string()
+            vtype = cur.unpack("<I")
+            value = cur.skip_value(vtype, keep=key in keep)
+            if vtype != 9 or key in keep:
+                metadata[key] = value
+        infos = []
+        for _ in range(n_tensors):
+            name = cur.string()
+            n_dims = cur.unpack("<I")
+            if n_dims > 8:
+                raise ValueError(f"Unsloth: {path}: tensor {name} has {n_dims} dimensions.")
+            dims = [cur.unpack("<Q") for _ in range(n_dims)]
+            ggml_type, offset = cur.unpack("<I"), cur.unpack("<Q")
+            infos.append({"name": name, "ggml_type": int(ggml_type), "shape": tuple(int(d) for d in reversed(dims)),
+                          "offset": int(offset)})
+        align = int(metadata.get("general.alignment", 32) or 32)
+        data_start = (cur.pos + align - 1) // align * align
+    for info in infos:
+        info["offset"] += data_start
+    return metadata, infos, data_start
+
+
+def resolve_gguf_tensor_locations(
+    source: Union[str, Sequence[str]],
+    names: Iterable[str],
+) -> Dict[str, TensorLocation]:
+    """GGUF tensors by name across one file or every shard of a split file, reading headers only. A location's
+    dtype is ``"GGUF_<type>"`` (``GGUF_IQ4_NL``) and its shape is (rows, columns) in torch order."""
+    from unsloth_zoo.gguf_kernels.formats import GGML_TYPE_NAMES, ggml_packed_bytes
+    files = [str(x) for x in source] if isinstance(source, (list, tuple)) else [str(source)]
+    wanted = set(names)
+    out = {}
+    for path in files:
+        _, infos, _ = read_gguf_header(path)
+        size = os.path.getsize(path)
+        for info in infos:
+            if info["name"] not in wanted:
+                continue
+            ggml_type, shape = info["ggml_type"], info["shape"]
+            if ggml_type not in GGML_TYPE_NAMES:
+                raise NotImplementedError(f"Unsloth: GGUF tensor {info['name']} has ggml type {ggml_type}, which "
+                                          "the GGUF kernels cannot decode.")
+            rows = 1
+            for x in shape[:-1]:
+                rows *= x
+            nbytes = ggml_packed_bytes(ggml_type, shape)
+            if info["offset"] + nbytes > size:
+                raise ValueError(f"Unsloth: GGUF tensor {info['name']} extends past the end of {path}.")
+            out[info["name"]] = TensorLocation(
+                path=os.path.realpath(path),
+                name=info["name"],
+                dtype=_GGUF_PREFIX + GGML_TYPE_NAMES[ggml_type],
+                shape=(rows, int(shape[-1])),
+                offset=info["offset"],
+                nbytes=nbytes,
+                source_path=os.path.abspath(path),
+            )
+    missing = wanted - set(out)
+    if missing:
+        raise KeyError(f"Unsloth: GGUF tensors not found: {sorted(missing)[:4]}")
+    return out
+
+
+def gguf_row_range(loc: TensorLocation, start: int, count: int) -> TensorLocation:
+    """Rows [start, start + count) of a GGUF (or any row-major) tensor location, as a location of its own."""
+    rows = loc.shape[0]
+    if not 0 <= start <= start + count <= rows:
+        raise ValueError(f"Unsloth: rows [{start}, {start + count}) are outside {loc.name} ({rows} rows).")
+    row_bytes = loc.nbytes // rows if rows else 0
+    return TensorLocation(
+        path=loc.path,
+        name=f"{loc.name}[{start}:{start + count}]",
+        dtype=loc.dtype,
+        shape=(count, *loc.shape[1:]),
+        offset=loc.offset + start * row_bytes,
+        nbytes=count * row_bytes,
+        source_path=loc.source_path,
+    )
+
+
+def _gguf_type_of(st_dtype: str) -> Optional[int]:
+    if not isinstance(st_dtype, str) or not st_dtype.startswith(_GGUF_PREFIX):
+        return None
+    from unsloth_zoo.gguf_kernels.formats import ggml_type_id
+    return ggml_type_id(st_dtype[len(_GGUF_PREFIX):])
+
+
+def make_gguf_decode(ggml_type, columns: int):
+    """Single plane of GGUF rows (any ggml type the GGUF kernels decode), dequantized per gathered row on the rows'
+    device: the Triton dequantize kernel on GPU, the torch reference elsewhere. float32 unless ``dtype`` is given."""
+    from unsloth_zoo.gguf_kernels import dequantize_gguf
+    from unsloth_zoo.gguf_kernels.formats import GGML_TYPE_NAMES, ggml_row_bytes, ggml_type_id
+    ggml_type = ggml_type_id(ggml_type)
+    columns = int(columns)
+    row_bytes = ggml_row_bytes(ggml_type, columns)
+
+    def decode(planes: Dict[str, torch.Tensor], dtype: Optional[torch.dtype] = None) -> torch.Tensor:
+        (raw,) = planes.values()
+        if raw.dim() != 2 or raw.shape[-1] != row_bytes:
+            raise ValueError(f"Unsloth: {GGML_TYPE_NAMES[ggml_type]} rows of {columns} columns take {row_bytes} "
+                             f"bytes, got {tuple(raw.shape)}.")
+        target = dtype or torch.float32
+        if raw.shape[0] == 0:
+            return torch.empty((0, columns), dtype=target, device=raw.device)
+        return dequantize_gguf(raw.contiguous(), ggml_type, (raw.shape[0], columns), target)
+
+    decode.ggml_type = ggml_type
+    decode.columns = columns
+    decode.st_dtype = _GGUF_PREFIX + GGML_TYPE_NAMES[ggml_type]
+    return decode
 
 
 # ----------------------------------------------------------------------------------------------
@@ -594,9 +772,12 @@ class FrozenTableStore:
             if len(self.planes) != 1:
                 raise ValueError(f"Unsloth: frozen table {name} has {len(self.planes)} planes and needs a decoder.")
             (only,) = self.planes.values()
-            if only.st_dtype not in _ST_DTYPES:
+            if _gguf_type_of(only.st_dtype) is not None:
+                decode = make_gguf_decode(_gguf_type_of(only.st_dtype), only.cols[-1])
+            elif only.st_dtype not in _ST_DTYPES:
                 raise ValueError(f"Unsloth: frozen table {name} has unsupported dtype {only.st_dtype}.")
-            decode = make_view_decode(only.st_dtype)
+            else:
+                decode = make_view_decode(only.st_dtype)
         self.decode = decode
         self.mode = resolve_frozen_table_mode(self.nbytes, device, mode)
         self.reader = (reader or os.environ.get("UNSLOTH_FROZEN_TABLE_READER", "mmap")).strip().lower()
@@ -653,6 +834,25 @@ class FrozenTableStore:
         names = [n for v in plane_tensor_names.values() for n in v]
         locs = resolve_tensor_locations(source, names=names)
         return cls({p: [locs[n] for n in v] for p, v in plane_tensor_names.items()}, **kwargs)
+
+    @classmethod
+    def from_gguf(
+        cls,
+        source: Union[str, Sequence[str]],
+        tensor_name: str,
+        row_start: int = 0,
+        num_rows: Optional[int] = None,
+        **kwargs,
+    ) -> "FrozenTableStore":
+        """Rows [row_start, row_start + num_rows) of the GGUF tensor ``tensor_name`` (one file, or every shard of a
+        split file), left packed on disk and dequantized per gathered row (``make_gguf_decode``)."""
+        loc = resolve_gguf_tensor_locations(source, [tensor_name])[tensor_name]
+        if num_rows is None:
+            num_rows = loc.shape[0] - row_start
+        loc = gguf_row_range(loc, int(row_start), int(num_rows))
+        kwargs.setdefault("decode", make_gguf_decode(_gguf_type_of(loc.dtype), loc.shape[-1]))
+        kwargs.setdefault("name", tensor_name)
+        return cls({"weight": [loc]}, **kwargs)
 
     def close(self):
         for p in self.planes.values():
@@ -954,6 +1154,9 @@ class UnslothFrozenTableEmbedding(nn.Module):
         if store is None:
             return
         decoded = getattr(self, "export_decoded", None)
+        if not decoded and any(p.st_dtype not in _ST_DTYPES for p in store.planes.values()):
+            # GGUF blocks have no safetensors dtype: a full save writes the decoded rows.
+            decoded = "weight"
         if decoded:
             # Decoded rows: stored planes would reload unscaled, so a full save writes the decoded table; anything
             # else (adapter save) exports nothing rather than 2x the table in RAM.
@@ -1117,7 +1320,12 @@ def _mapped_bytes(f: "_MappedFile", start: int, n: int) -> bytes:
     return mm[start:start + n]
 
 
-def _header_sha256(f: "_MappedFile") -> str:
+def _header_sha256(f: "_MappedFile", data_start: Optional[int] = None) -> str:
+    if _mapped_bytes(f, 0, 4) == _GGUF_MAGIC:
+        # GGUF: metadata and tensor infos, up to the data section.
+        if data_start is None:
+            data_start = read_gguf_header(f.path)[2]
+        return hashlib.sha256(_mapped_bytes(f, 0, min(int(data_start), f.size))).hexdigest()
     (n,) = struct.unpack("<Q", _mapped_bytes(f, 0, 8))
     if n > _MAX_HEADER_BYTES:
         raise ValueError(f"Unsloth: {f.path} has an implausible safetensors header length {n}.")
