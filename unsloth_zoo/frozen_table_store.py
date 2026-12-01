@@ -1153,10 +1153,7 @@ class UnslothFrozenTableEmbedding(nn.Module):
         store = self.frozen_table_store
         if store is None:
             return
-        decoded = getattr(self, "export_decoded", None)
-        if not decoded and any(p.st_dtype not in _ST_DTYPES for p in store.planes.values()):
-            # GGUF blocks have no safetensors dtype: a full save writes the decoded rows.
-            decoded = "weight"
+        decoded = _decoded_export_name(self)
         if decoded:
             # Decoded rows: stored planes would reload unscaled, so a full save writes the decoded table; anything
             # else (adapter save) exports nothing rather than 2x the table in RAM.
@@ -1705,10 +1702,20 @@ def _check_save_target(model, save_directory):
         )
 
 
+def _decoded_export_name(module) -> Optional[str]:
+    """State dict name a full save writes decoded rows under, or None to stream the stored planes."""
+    decoded = getattr(module, "export_decoded", None)
+    store = getattr(module, "frozen_table_store", None)
+    if not decoded and store is not None and any(p.st_dtype not in _ST_DTYPES for p in store.planes.values()):
+        # GGUF blocks have no safetensors dtype.
+        decoded = "weight"
+    return decoded
+
+
 def _prepare_full_table_save(model, args, kwargs) -> bool:
     """Whether a full-model save must export decoded tables; a pre-collected ``state_dict`` (Trainer / FSDP)
     gets the missing decoded tables added here."""
-    decoded = [(n, m) for n, m in iter_frozen_table_modules(model) if getattr(m, "export_decoded", None)]
+    decoded = [(n, m, k) for n, m in iter_frozen_table_modules(model) if (k := _decoded_export_name(m))]
     # An adapter-only save filters state_dict() to the adapters: decoding tables would only allocate them.
     if not decoded or getattr(model, "_hf_peft_config_loaded", False):
         return False
@@ -1716,8 +1723,8 @@ def _prepare_full_table_save(model, args, kwargs) -> bool:
     if supplied is None and len(args) >= 2 and isinstance(args[1], dict):
         supplied = args[1]
     if supplied is not None:
-        for name, module in decoded:
-            key = f"{name}.{module.export_decoded}" if name else module.export_decoded
+        for name, module, suffix in decoded:
+            key = f"{name}.{suffix}" if name else suffix
             if key not in supplied and module.frozen_table_store is not None:
                 supplied[key] = module._decode_all()
     return True

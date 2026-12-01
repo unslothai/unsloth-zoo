@@ -32,7 +32,7 @@ from unsloth_zoo.frozen_table_store import (
     reset_frozen_table_stats,
     resolve_gguf_tensor_locations,
 )
-from unsloth_zoo.gguf_kernels import GGML_BLOCK, GGMLType as T
+from unsloth_zoo.gguf_kernels import GGMLType as T
 from unsloth_zoo.gguf_kernels.testing import random_packed
 
 gguf = pytest.importorskip("gguf")
@@ -82,8 +82,7 @@ def table_file(tmp_path_factory):
     path = tmp_path_factory.mktemp("gguf") / "tables.gguf"
     rows = 97
     tensors = {
-        f"tbl_{GGML_TYPE}.weight": (t, random_packed(t, rows, COLS, seed = int(t)))
-        for GGML_TYPE, t in ((int(t), t) for t in TYPES)
+        f"tbl_{int(t)}.weight": (t, random_packed(t, rows, COLS, seed = int(t))) for t in TYPES
     }
     # A small leading tensor so no table starts at the data section's first byte.
     tensors = {"lead.weight": (T.F32, random_packed(T.F32, 3, 32, seed = 99)), **tensors}
@@ -245,4 +244,19 @@ def test_cuda_rows_decode_on_device_bitwise(table_file, ggml_type):
     got = store.gather(ids)
     assert got.device.type == "cuda" and got.dtype == torch.float32
     assert _bits_equal(got.reshape(-1, COLS), want[ids.reshape(-1).cpu()]) == 0
+    store.close()
+
+
+def test_full_save_preparation_includes_gguf_table(table_file):
+    """save_pretrained enters the decoded export for a GGUF-bound table and fills a pre-collected state_dict."""
+    path, rows, _ = table_file
+    name = f"tbl_{int(T.IQ4_NL)}.weight"
+    want = _gguf_py_rows(path, name, rows, COLS)
+    store = FrozenTableStore.from_gguf(str(path), name, mode = "disk")
+    model = torch.nn.Module()
+    model.engram = UnslothFrozenTableEmbedding(rows, COLS, dtype = torch.float32, table_name = "engram")
+    model.engram.bind(store)
+    supplied = {}
+    assert fts._prepare_full_table_save(model, (), {"state_dict": supplied})
+    assert list(supplied) == ["engram.weight"] and _bits_equal(supplied["engram.weight"], want) == 0
     store.close()
