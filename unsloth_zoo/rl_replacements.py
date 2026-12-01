@@ -5196,9 +5196,6 @@ def grpo_accumulated_loss(
                 os.environ["UNSLOTH_RETURN_HIDDEN_STATES"] = "1"
                 if UNSLOTH_ENABLE_LOGGING:
                     print(f"[Unsloth] GRPO PrefixGrouper (grad) disabled (fell back to packed): {_pg_err!r}", flush = True)
-        # PG ran this step, so its kernels are compiled: no early forward needed later.
-        if _pg_engage and _pg_layout is not None:
-            unwrapped_model._unsloth_prefix_grouper_warmed = True
         # Early compile of PG's flex kernels (no-grad forward, RNG kept) to avoid a 10-30 s mid-run stall.
         # Not gated on min_saved: a later batch with longer prompts can engage PG after every early one fell short.
         if (
@@ -5569,6 +5566,8 @@ def grpo_accumulated_loss(
                     prefix_seg_info = _pg_layout.prefix_seg_info,
                     use_cache = False,
                 ).logits
+                # PG's kernels are compiled now, so no early warm-up forward later.
+                unwrapped_model._unsloth_prefix_grouper_warmed = True
                 _refresh_lm_head()
                 # Same width dispatch as the packed path and compute_logprobs_chunk.
                 # `.logits` carries hidden states only when the forward is the Unsloth
