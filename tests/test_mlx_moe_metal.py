@@ -1132,6 +1132,7 @@ def test_scoped_moe_ffn_matches_eager_and_expires(monkeypatch, tensor, rows, bit
                 assert select(hidden) is None and not fusion._lane_norm_fits(layer, hidden)
                 assert fusion._scoped_moe_ffn(verifier, layer, hidden) is None
         plan = select(hidden)
+        assert not any(hasattr(plan, name) for name in ("modules", "bindings", "settings", "frozen"))
         assert select(hidden) is plan and plan.graphs and all(type(graph) is not FunctionType for graph in plan.graphs.values())
         assert select(hidden[:, :4]) is None and (tensor or toggle or rows == 5 or select(hidden[:, :5]) is None)
         modified = hidden * 0.5 + 0.25

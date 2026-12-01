@@ -23,6 +23,7 @@ QSA indexer blocks kept across cache trims, dilated depthwise convolutions, and 
 import ast
 import functools
 import copy
+import gc
 import hashlib
 import inspect
 import itertools
@@ -9686,36 +9687,46 @@ class _ScopedMoEFFN:
         self._mod_types = tuple(map(type, modules))
         self._mod_lens = tuple(map(len, modules))
         self._mod_calls = tuple(dict.fromkeys((cls, cls.__call__) for cls in self._mod_types))
-        self.modules = tuple((m, cls, cls.__call__, length)
-                             for m, cls, length in zip(modules, self._mod_types, self._mod_lens))
-        self.bindings = tuple((m, key, value) for m in modules[1:] for key, value in m.items())
-        self.arrays = tuple(value for _, _, value in self.bindings if type(value) is mx.array)
+        watch_dicts, watch_keys, watch_vals, arrays = [], [], [], []
+        for m in modules[1:]:
+            for key, value in m.items():
+                watch_dicts.append(m)
+                watch_keys.append(key)
+                watch_vals.append(value)
+                if type(value) is mx.array:
+                    arrays.append(value)
+        self._bind_count = len(watch_dicts)
+        self.arrays = tuple(arrays)
         self.expert_bindings = block._unsloth_moe_routed.bindings
         self.lane_bindings = getattr(verifier, "_unsloth_lane_bindings", ())
-        self.frozen = tuple((p, frozenset(p._no_grad)) for p in projections)
         self._frozen_dicts = tuple(vars(p) for p in projections)
         self._frozen_keys = ("_no_grad",) * len(projections)
-        self._frozen_sets = tuple(frozen for _, frozen in self.frozen)
+        self._frozen_sets = tuple(frozenset(p._no_grad) for p in projections)
         self.qmv = os.environ.get("UNSLOTH_MLX_VERIFY_QMV_ROWS") != "0"
-        self.settings = tuple(
-            (vars(m), key, vars(m).get(key))
-            for m in modules for key in ("_training", "_unsloth_lane_qmm")
-        ) + tuple(
-            (vars(m), key, vars(m).get(key)) for m, keys in (
-                (norm, ("eps",)), (block, ("top_k", "norm_topk_prob", "_unsloth_moe_routed", "_unsloth_speculative_call")),
-                *((p, ("bits", "group_size", "mode", "_unsloth_tiled_qmm"))
-                  for p in projections),
-            ) for key in keys
-        )
+        for m in modules:
+            ns = vars(m)
+            for key in ("_training", "_unsloth_lane_qmm"):
+                watch_dicts.append(ns)
+                watch_keys.append(key)
+                watch_vals.append(ns.get(key))
+        for m, keys in (
+            (norm, ("eps",)), (block, ("top_k", "norm_topk_prob", "_unsloth_moe_routed", "_unsloth_speculative_call")),
+            *((p, ("bits", "group_size", "mode", "_unsloth_tiled_qmm")) for p in projections),
+        ):
+            ns = vars(m)
+            for key in keys:
+                watch_dicts.append(ns)
+                watch_keys.append(key)
+                watch_vals.append(ns.get(key))
         if nax_gpu:
-            self.settings += tuple(
-                (vars(p), key, vars(p).get(key)) for p in projections[3:]
-                for key in ("_unsloth_lane_verify_scopes",)
-            )
-        watched = self.bindings + self.settings
-        self._watch_dicts = tuple(ns for ns, _, _ in watched)
-        self._watch_keys = tuple(key for _, key, _ in watched)
-        self._watch_vals = tuple(val for _, _, val in watched)
+            for p in projections[3:]:
+                ns = vars(p)
+                watch_dicts.append(ns)
+                watch_keys.append("_unsloth_lane_verify_scopes")
+                watch_vals.append(ns.get("_unsloth_lane_verify_scopes"))
+        self._watch_dicts = tuple(watch_dicts)
+        self._watch_keys = tuple(watch_keys)
+        self._watch_vals = tuple(watch_vals)
         vtype = type(verifier)
         self.methods = tuple((key, getattr(vtype, key))
                              for key in ("_feed_forward", "_linear", "_linears", "_switch_glu"))
@@ -9764,7 +9775,7 @@ class _ScopedMoEFFN:
                 or not all(map(_OP_EQ, map(len, self._mods), self._mod_lens))):
             return False
         if (not all(map(_OP_IS, map(_DICT_GET, self._watch_dicts, self._watch_keys), self._watch_vals))
-                and not (_bindings_intact(self.bindings) and _bindings_intact(self.settings))):
+                and not _bindings_intact(zip(self._watch_dicts, self._watch_keys, self._watch_vals))):
             return False
         return all(map(_OP_EQ, map(_DICT_GET, self._frozen_dicts, self._frozen_keys), self._frozen_sets))
 
@@ -9785,7 +9796,8 @@ class _ScopedMoEFFN:
 
         copies = {id(m): clone(m) for m in self._mods[1:]}
         slots = []
-        for m, key, value in self.bindings:
+        for m, key, value in zip(self._watch_dicts[:self._bind_count], self._watch_keys[:self._bind_count],
+                                 self._watch_vals[:self._bind_count]):
             module = copies[id(m)]
             if type(value) is mx.array:
                 slots.append((module, key))
@@ -9890,7 +9902,8 @@ class _ScopedMoEFFN:
             static = self._static_key = (
                 self.tensor_norm, type(self.verifier), self.methods,
                 tuple((cls, cls.__call__, tuple(m.keys())) for m, cls in zip(self._mods[1:], self._mod_types[1:])),
-                tuple((key, val) for _, key, val in self.settings if key != "_unsloth_moe_routed"),
+                tuple((key, val) for key, val in zip(self._watch_keys[self._bind_count:], self._watch_vals[self._bind_count:])
+                      if key != "_unsloth_moe_routed"),
                 tuple((a.shape, a.dtype) for a in self.arrays),
                 tuple(self._frozen_sets),
                 self.qmv,
@@ -13734,6 +13747,7 @@ def warm_inference(model, int8_prefill = None, ane_prefill = None, fast_verify =
         from .speculative import _warm_batched_verify
 
         _warm_batched_verify(model, verify_batch_size, verify_max_width, fast_verify)
+    gc.collect()
 
 
 def _warm_verify_gdn(model):
