@@ -31,6 +31,7 @@ import importlib.util
 import itertools
 import tempfile
 import stat
+import threading
 import time
 import weakref
 
@@ -1244,6 +1245,66 @@ def offload_active():
         return False
 
 
+# Set (a set of placeholder ids) only inside a PEFT adapter selection that keeps no frozen weight; per thread.
+_ADAPTER_SAVE = threading.local()
+
+
+def _adapter_save_keeps_no_frozen_weight(model, state_dict, adapter_name):
+    """A LoRA selection over model.state_dict() that keeps only lora_ tensors: bias "none", no modules_to_save,
+    no trainable tokens. Anything else (other tuners, a caller's own state_dict) materialises as before."""
+    if state_dict is not None:
+        return False
+    try:
+        config = model.peft_config[adapter_name]
+        from peft.utils import PeftType
+    except Exception:
+        return False
+    return (config.peft_type == PeftType.LORA and getattr(config, "bias", None) == "none"
+            and not getattr(config, "modules_to_save", None) and getattr(config, "trainable_token_indices", None) is None)
+
+
+def _wrap_adapter_state_dict(original):
+    @functools.wraps(original)
+    def get_peft_model_state_dict(model, state_dict = None, adapter_name = "default", *args, **kwargs):
+        prev = getattr(_ADAPTER_SAVE, "left", None)
+        if not _adapter_save_keeps_no_frozen_weight(model, state_dict, adapter_name):
+            _ADAPTER_SAVE.left = None
+            try:
+                return original(model, state_dict, adapter_name, *args, **kwargs)
+            finally:
+                _ADAPTER_SAVE.left = prev
+        left = _ADAPTER_SAVE.left = set()
+        try:
+            out = original(model, state_dict, adapter_name, *args, **kwargs)
+        finally:
+            _ADAPTER_SAVE.left = prev
+        # Any placeholder PEFT kept after all (a base key it selected): select again from real weights.
+        if left and any(id(v) in left for v in out.values()):
+            _ADAPTER_SAVE.left = None
+            try:
+                return original(model, state_dict, adapter_name, *args, **kwargs)
+            finally:
+                _ADAPTER_SAVE.left = prev
+        return out
+    get_peft_model_state_dict._unsloth_block_swap = True
+    return get_peft_model_state_dict
+
+
+def _patch_peft_adapter_save():
+    """Wrap peft's get_peft_model_state_dict (and the names peft re-exports it under) once."""
+    try:
+        sl = importlib.import_module("peft.utils.save_and_load")
+    except Exception:
+        return
+    original = sl.get_peft_model_state_dict
+    if getattr(original, "_unsloth_block_swap", False):
+        return
+    wrapped = _wrap_adapter_state_dict(original)
+    for name, mod in list(sys.modules.items()):
+        if (name == "peft" or name.startswith("peft.")) and getattr(mod, "get_peft_model_state_dict", None) is original:
+            setattr(mod, "get_peft_model_state_dict", wrapped)
+
+
 class BlockSwap:
     """Install on a layer list; layers at `n` (a count or explicit indices) live on the host.
     `prefetch_depth = "auto"` starts at 1 and deepens while copies stall a step that could hide them; `model`
@@ -1472,6 +1533,8 @@ class BlockSwap:
             if self._auto and owner is not None:
                 # Logits and loss run after the last layer, so only the model's output sees the step's peak.
                 self.handles.append(owner.register_forward_hook(_opaque(self._output_peak)))
+            # PEFT's LoRA adapter save then skips reading swapped weights it never keeps.
+            _patch_peft_adapter_save()
             for i, layer in enumerate(swapped):
                 self.handles.append(layer.register_forward_pre_hook(self._pre(i), with_kwargs = True))
                 self.handles.append(layer.register_forward_hook(self._post(i)))
@@ -2297,9 +2360,18 @@ class BlockSwap:
         def hook(module, state_dict, prefix, local_metadata):
             # Per call: PEFT renames weights after install, and every alias must get the host copy.
             b = self.blocks[i]
-            # Every caller gets real values: peft's adapter save selects keys after this (biases, modules_to_save,
-            # embeddings), so nothing may be left as an evicted placeholder. A compressed block decodes once per
-            # call, which costs its raw size in host RAM for as long as the caller keeps the dict.
+            left = getattr(_ADAPTER_SAVE, "left", None)
+            if left is not None:
+                # A LoRA adapter save that keeps no frozen weight: no disk read or decode, a placeholder it rechecks.
+                for name, p in module.named_parameters(remove_duplicate = False):
+                    idx = b.index.get(id(p))
+                    if idx is not None and prefix + name in state_dict:
+                        state_dict[prefix + name] = b.empties[idx]
+                        left.add(id(b.empties[idx]))
+                return
+            # Every other caller gets real values: peft's adapter save selects keys after this (biases,
+            # modules_to_save, embeddings), so nothing may be left as an evicted placeholder. A compressed block
+            # decodes once per call, which costs its raw size in host RAM for as long as the caller keeps the dict.
             host = None if (b.compressed() or b.disk is not None) else b.host
             for name, p in module.named_parameters(remove_duplicate = False):
                 idx = b.index.get(id(p))
