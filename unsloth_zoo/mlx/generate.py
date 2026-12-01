@@ -4423,7 +4423,7 @@ class _SpeculativeBatchSession:
         self._pending: dict[int, _PendingResult] = {}
         # Rows whose prefill drew tokens the next step reports.
         self._drawn: dict[int, tuple[list[int], list[float], bool]] = {}
-        # A lone row joins at the next step, priming its first tree there unless another row joins first.
+        # A lone row waits for the next step, which may prime its first tree unless another row joins first.
         self._held = None
         self._next_row = 0
         self.usable = True

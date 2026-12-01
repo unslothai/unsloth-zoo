@@ -438,9 +438,7 @@ class DraftController:
         self._deepened_pending: tuple[int, int] | None = None
         # While deepening loses: the load's token count at which to retry it, and the gap to that.
         self._deepened_retry: tuple[float, int] | None = None
-        # Relative verify work for the regular cycle and for deepened cycles by width.
         self.deepened_profile: tuple[float, dict[int, float]] | None = None
-        # Relative verify work by copy width.
         self.copy_profile: dict[int, float] | None = None
         self.calibrated_depth = self.max_depth
         self._deepened_cycles: dict[int, _Ema] = {}
@@ -480,7 +478,6 @@ class DraftController:
 
     def new_reply(self) -> ReplyStats:
         if self.trims:
-            # Their sample windows let a past reply's evidence age out.
             if len(self.calibration.alpha) != self.calibrated_depth:
                 self.calibration = _Calibration(self.calibrated_depth, self.max_depth)
             self._deepened_pending = None
@@ -1096,7 +1093,6 @@ class TreeBudget:
         self.reset_samples()
 
     def yields_to_controller(self, state: RowState, trained: int) -> bool:
-        """Whether this round goes to the controller, which weighs plain windows and copies."""
         return state.stats.expected(RowPlan("draft", trained)) < self.MIN_ROUND_TOKENS
 
     def reset_samples(self) -> None:
@@ -1157,7 +1153,6 @@ class TreeBudget:
         return self._select(False)
 
     def choose(self) -> int:
-        """The rows of the next tree; 0 for a chain."""
         return self._select(True)
 
 
@@ -1230,7 +1225,7 @@ class TreeCalibration:
 class SizedTreeBudget:
     """Each round's rows on a sparse target, where each row brings its own experts: as many of the round's lattice's best
     nodes as add more tokens than their seconds yield at the rate rounds run at, from each node's calibrated path
-    probability and each width's served duration. Structural priors, scaled to measured rounds, price the rest."""
+    probability and each width's served duration."""
 
     COST_ALPHA = 1 / 8
     PRICE_SAMPLES, PRICE_CHANGE = 32, 0.05
@@ -1238,7 +1233,7 @@ class SizedTreeBudget:
     PROBE_EVERY, PROBE_SETTLED_EVERY, PROBE_SAMPLES = 8, 64, 4
     # A round costs about two plain steps.
     MIN_ROUND_TOKENS = 2.0
-    pinned = 0  # Load can exercise a width irrespective of the lattice.
+    pinned = 0
 
     def __init__(self, tree_work: dict[int, float], *, frontier: bool = False, settle_each_reply: bool = False):
         self.prior_work = dict(tree_work)
@@ -1888,11 +1883,9 @@ class SpeculativeEngine:
                 or (trims and not self.controller._cycle_ready(states))
                 or not self.controller.deepening_pays(plan, states, retry = self.drafter.fast_verify)):
             return plan
-        # Without the deepened width work estimates a deep block verifies whole: the gate then compares it with the planned depth.
         return replace(plan, rows = (RowPlan("draft", depth),), controller_depth = trained, trim = trims)
 
     def _direct_tree_plan(self, states: list[RowState]) -> RoundPlan | None:
-        """Dispatch a healthy warmed tree directly, bypassing controller warmup, plain windows, and chain probes."""
         budget = getattr(self.drafter, "tree_budget", None)
         if (budget is None or len(states) != 1 or not states[0].can_draft
                 or (states[0].remaining is not None and states[0].remaining <= 1)):
@@ -3145,9 +3138,7 @@ class ContextDrafter:
             self._selector.__dict__["_unsloth_wants_confidence"] = True
         self.confidences = self._selector is not None
         self.confidence: list[mx.array | None] = []
-        # Relative work for the regular full-width cycle and each deepened width.
         self.deepened_work: tuple[float, dict[int, float]] | None = None
-        # Relative work by copy width.
         self.copy_work: dict[int, float] | None = None
         # Set by `warm_speculative_rounds` where this load's rounds may verify draft trees.
         self.tree_budget: TreeBudget | SizedTreeBudget | None = None
@@ -3479,7 +3470,6 @@ def _warm_tree_transitions(engine: SpeculativeEngine, widths: tuple[int, ...], s
 
 
 def _warm_trees(engine: SpeculativeEngine, drafter: ContextDrafter, work: Callable[[int], float], tensor_units: bool) -> None:
-    """Admit matching draft trees and run the widths each reply can verify."""
     from .inference import _LANE_LOW_ROWS, _unless_failed_buffer, tree_verify_matches
 
     drafter.tree_budget = None
@@ -3540,7 +3530,6 @@ def _warm_draft_depths(drafter: ContextDrafter, prompt: list[int], hidden: mx.ar
 
 
 def warm_speculative_rounds(model) -> None:
-    """Warm the singleton draft and verify widths available to the speculative controller."""
     from .inference import _LANE_LOW_ROWS, fast_verify_enabled, lane_tile_rows, nax
 
     reference = vars(getattr(model, "language_model", model)).get("_unsloth_warm_drafter")

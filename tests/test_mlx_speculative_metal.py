@@ -4122,7 +4122,6 @@ def test_deferred_gdn_replay_skips_eager_graph_and_preserves_abort_and_zero_comm
         ):
             e, c, st = _def_eng(); trigger(e)
             assert not st and type(c[0]) is ArraysCache and _bits(c[0][1], ref_state1)
-        # Forked commits fold into pathsum chains without materializing, and materialize before non-pathsum chains.
         for low_rows, seq, want_mat in ((0, tokens2, 0), (4, tokens2[:3], 1)):
             monkeypatch.setattr(I, "_LANE_LOW_ROWS", low_rows)
             if low_rows == 4:
@@ -4139,7 +4138,6 @@ def test_deferred_gdn_replay_skips_eager_graph_and_preserves_abort_and_zero_comm
                 ref_c, tr = _tree_verified(lm, c_ref, seq, None)
                 tc.abort(); tr.abort()
                 assert len(mat_calls) == want_mat * gdn_layers and _bits(got_c, ref_c)
-        # Single-row fast commit refuses batched caches, unrecorded slots, and rotating caches.
         _, t_ok = _tree_verified(lm, c_b := _clone(base_cache), tokens, None)
         c_b[0].cache[0] = mx.concatenate([c_b[0].cache[0]] * 2, axis = 0); fast_res.clear()
         with pytest.raises(ValueError): t_ok.commit([1])

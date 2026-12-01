@@ -1358,7 +1358,7 @@ def test_a_sized_tree_budget_verifies_the_rows_its_lattice_pays_for():
     # Confident nodes pay for every row; hopeless ones for none past the narrowest.
     assert budget.size([(0.9, 1), (0.9, 2), (0.9, 3), (0.9, 4)]) == 5
     assert budget.size([(0.1, 1), (0.01, 2), (0.01, 3), (0.01, 4)]) == 3
-    budget.pinned = 4   # while the load warms a width, whatever the lattice
+    budget.pinned = 4
     assert budget.size([(0.9, 1), (0.9, 2), (0.9, 3), (0.9, 4)]) == 4 and budget.size([(0.9, 1)]) == 2
     budget.pinned = 0
     # At the rate rounds ran at, a poor lattice stops paying for the rows its own best ratio would take.
@@ -1374,7 +1374,6 @@ def test_a_sized_tree_budget_verifies_the_rows_its_lattice_pays_for():
         assert budget.size(nodes) == (3 if (cycle + 1) % budget.PROBE_EVERY else 5)
         budget.observe(3, set(), 2.0)
     assert budget.size(nodes) == 5
-    # Measured widths scale the priors for the rest.
     budget = SizedTreeBudget({3: 1.0, 4: 2.0, 5: 3.0})
     budget.observe(3, (), 2.0)
     assert budget.live[3].value == 2.0 and budget._cost(3) == 2.0 and budget._cost(5) == 6.0
@@ -1541,7 +1540,7 @@ def test_initial_tree_finishes_before_first_token_only_when_eligible(monkeypatch
                           SimpleNamespace(hidden_states=[mx.ones((1, 4 if mode == "long" else 2, 4))]), max_tokens=2 if mode == "short" else 32)
     monkeypatch.setattr(s.SpeculativeEngine, "step", lambda e, waiting=None: iter([SimpleNamespace(tokens=[(row := e._rows[0].draft).prefetched_tree is e.drafter.tree(row, 8)], draft_n=0, draft_n_accepted=0)]))
     assert next(rounds) == (9, None) and evaluated == (primed or []) and budget._since_wide == 0
-    assert next(rounds) == (True, None) if primed else pytest.raises(RuntimeError, next, rounds).match("late features")   # round 1 takes the primed tree
+    assert next(rounds) == (True, None) if primed else pytest.raises(RuntimeError, next, rounds).match("late features")
     if mode == "prime":
         from unsloth_zoo.mlx import inference as I; evals, pushed, prepped, c_arr = [], [], [], mx.zeros((1,))
         [monkeypatch.setattr(*p, raising=False) for p in ((s.ContextDrafter, "push", lambda self, d, t, h: pushed.append(h)), (I, "draft_tree_accept", lambda tr, tgt: (mx.array([0, 1], mx.int32), mx.array([1, 1], mx.int32))), (I, "tree_commit", lambda tx, c, r: None), (mx, "async_eval", lambda *a: evals.append(a)), (drafter, "tree_budget", None), (drafter, "tree_calibration", None), (drafter, "tree", lambda d, n: SimpleNamespace(tokens=mx.array([5, 6]), rank=mx.array([0, 1]), block=None)), (drafter, "predraft", lambda *a: None), (drafter, "prefetch", lambda *a: None))]

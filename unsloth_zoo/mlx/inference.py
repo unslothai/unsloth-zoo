@@ -165,12 +165,10 @@ def _bindings_intact(bindings):
 
 _FAILED_BUFFER = "[METAL] Command buffer execution failed"
 _FAILED_BUILD = "[metal::Device] Unable to build metal library"
-# One-off checks and failed compiles.
 _FIRST_USE_WORK = [0]
 
 
 def first_use_work():
-    """How much one-off inference work this process has run."""
     return _FIRST_USE_WORK[0]
 
 
@@ -12350,7 +12348,7 @@ def _warm_verify_moe(model):
 def warm_inference(model, int8_prefill = None, ane_prefill = None, fast_verify = None, *,
                    verify_batch_size = 1, verify_max_width = None):
     """Generate two greedy tokens from a short prompt, so the first request skips the scopes' kernel builds and
-    first-use checks. Warm supported batched verify at the configured batch size."""
+    first-use checks."""
     speculates = getattr(model, "_unsloth_speculates", False)   # set by building a drafter for it
     with (inference_scopes(model, ("speculative",), int8_prefill = int8_prefill, ane_prefill = ane_prefill, fast_verify = fast_verify)
           if speculates else nullcontext()):
