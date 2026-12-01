@@ -1925,9 +1925,7 @@ pass
 
 
 def _vllm_moe_local_expert_count(routed, n_experts, where):
-    """Experts this vLLM engine holds: all of them, or under expert parallel (enable_expert_parallel) this
-    rank's contiguous block [ep_rank * E / ep, (ep_rank + 1) * E / ep), the only placement Unsloth's expert
-    parallel shares (it shards experts the same way). Any other expert map is refused."""
+    """Experts this engine holds: all, or under expert parallel this rank's contiguous block (the split Unsloth shares)."""
     manager = getattr(routed, "expert_map_manager", None)
     use_ep = bool(getattr(manager, "use_ep", False)) or bool(getattr(routed, "use_ep", False))
     if not use_ep:

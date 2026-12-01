@@ -13,9 +13,6 @@
 #
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""fast_inference under Unsloth's expert parallel: each rank's vLLM engine (data parallel x expert parallel) holds
-only its contiguous block of experts, which HF aliases as that rank's local stack; any other expert map is refused.
-The engine arguments and the LoRA sync refuse what is not proven."""
 import sys, os, types
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
@@ -57,7 +54,7 @@ def test_linear_expert_parallel_block_is_shared(rank):
 
 def test_round_robin_expert_map_is_refused():
     expert_map = torch.full((E,), -1, dtype = torch.int32)
-    expert_map[0::EP] = torch.arange(E // EP, dtype = torch.int32)  # experts 0, 2, 4, 6 on rank 0
+    expert_map[0::EP] = torch.arange(E // EP, dtype = torch.int32)
     with pytest.raises(NotImplementedError, match = "contiguous split"):
         vllm_moe_expert_descriptor(_routed(expert_map = expert_map, placement = "round_robin"), "layer 0", _cfg())
     with pytest.raises(NotImplementedError, match = "contiguous split"):  # the map is checked, not only the name
@@ -72,7 +69,7 @@ def test_uneven_expert_parallel_split_is_refused():
 def test_full_stack_without_expert_parallel_unchanged():
     routed = _routed(use_ep = False, local = E, ep_size = 1)
     assert vllm_moe_expert_descriptor(routed, "layer 0", _cfg())["w13"] is routed.w13_weight
-    with pytest.raises(NotImplementedError, match = "cannot rebuild MoE experts"):  # a local stack without EP
+    with pytest.raises(NotImplementedError, match = "cannot rebuild MoE experts"):
         vllm_moe_expert_descriptor(_routed(use_ep = False), "layer 0", _cfg())
 
 
@@ -118,13 +115,13 @@ def test_expert_parallel_generate_batches_joins_every_peer_call(monkeypatch):
             calls.append(list(batch))
             return list(batch)
 
-    monkeypatch.setattr(vu, "_all_reduce_int", lambda value, op, group = None: 3)  # a peer has 3 batches
+    monkeypatch.setattr(vu, "_all_reduce_int", lambda value, op, group = None: 3)
     selected = []
     LLM._unsloth_ep_select_lora = staticmethod(selected.append)
     assert vu.generate_batches(LLM(), ["a", "b", "c"], lora_request = "adapter") == ["a", "b", "c"]
     assert calls == [["a", "b"], ["c"], []] and selected == ["adapter"]
     calls.clear()
-    assert vu.generate_batches(LLM(), []) == []  # no prompts here: still joins the peer's 3 calls
+    assert vu.generate_batches(LLM(), []) == []
     assert calls == [[], [], []] and selected == ["adapter", None]
     calls.clear()
     del LLM._unsloth_expert_parallel  # not expert parallel: no collective, no padding
@@ -137,14 +134,14 @@ def test_expert_parallel_lora_sync_refuses_an_engine_holding_every_expert():
     vu = _vllm_utils()
     model = torch.nn.Linear(2, 2)
     state = {"x.lora_A.weight": torch.ones(1)}
-    assert vu._expert_parallel_full_lora(model, state) is state  # not expert parallel: unchanged
+    assert vu._expert_parallel_full_lora(model, state) is state
     model.__dict__["_unsloth_ep"] = object()
     ep_native = types.ModuleType("unsloth.models.ep_native")
     ep_native.ep_rank_local_full_lora = lambda m, s: {"padded": True}
     saved = sys.modules.get("unsloth.models.ep_native")
     sys.modules["unsloth.models.ep_native"] = ep_native
     try:
-        model.vllm_engine = types.SimpleNamespace()  # an engine with every expert (no expert parallel stamp)
+        model.vllm_engine = types.SimpleNamespace()
         with pytest.raises(RuntimeError, match = "holds every expert"):
             vu._expert_parallel_full_lora(model, state)
         model.vllm_engine._unsloth_expert_parallel = 2
@@ -157,8 +154,7 @@ def test_expert_parallel_lora_sync_refuses_an_engine_holding_every_expert():
 
 
 def test_expert_parallel_dummy_batch_keeps_resident_adapters():
-    """A dummy batch (a peer still decodes) must not load warmup LoRAs or remove the resident adapters, and must map
-    its tokens to the resident adapter so this rank's MoE LoRA kernels run that slot for the peer's tokens."""
+    """Dummy batches keep the resident LoRA adapter and map their tokens to it, not vLLM's warmup LoRAs."""
     import contextlib
     vu = _vllm_utils()
     calls = []
@@ -196,36 +192,35 @@ def test_expert_parallel_dummy_batch_keeps_resident_adapters():
     llm = types.SimpleNamespace(llm_engine = types.SimpleNamespace(
         model_executor = types.SimpleNamespace(driver_worker = types.SimpleNamespace(worker = worker))))
     worker.execute_dummy_batch()
-    assert calls == ["warmup_and_remove_all", "forward"]  # vLLM's own dummy run
+    assert calls == ["warmup_and_remove_all", "forward"]
     calls.clear()
     before = list(vu.EP_DUMMY_BATCHES_KEEPING_LORA)
     vu._keep_loras_in_ep_dummy_batches(llm)
     vu._keep_loras_in_ep_dummy_batches(llm)  # idempotent
-    worker.model_runner._set_active_loras((7, 7), (7, 7, 7), {"req"})  # a real batch on adapter 7
+    worker.model_runner._set_active_loras((7, 7), (7, 7, 7), {"req"})
     calls.clear()
     worker.execute_dummy_batch()
-    # every dummy token on the resident adapter 7, nothing requested (nothing loaded or evicted)
     assert calls == [("active", (7, 7), (7, 7, 7), set()), "forward"], calls
     assert vu.EP_DUMMY_BATCHES_KEEPING_LORA == [before[0] + 1, before[1] + 1]
-    assert "maybe_dummy_run_with_lora" not in worker.model_runner.__dict__  # restored after the batch
+    assert "maybe_dummy_run_with_lora" not in worker.model_runner.__dict__
     calls.clear()
-    worker.model_runner._set_active_loras((0,), (0,), set())  # the last real batch ran without LoRA
+    worker.model_runner._set_active_loras((0,), (0,), set())
     calls.clear()
     worker.execute_dummy_batch()
-    assert calls == [("select", 0), "forward"], calls  # adapter 7 resident but unused: dummy tokens get none
+    assert calls == [("select", 0), "forward"], calls  # adapter 7 is resident, but the last real batch used none
     assert vu.EP_DUMMY_BATCHES_KEEPING_LORA == [before[0] + 2, before[1] + 1]
     added = []
     llm.llm_engine.add_lora = added.append
-    llm._unsloth_ep_select_lora(types.SimpleNamespace(lora_int_id = 7))  # empty rank: the call's adapter
+    llm._unsloth_ep_select_lora(types.SimpleNamespace(lora_int_id = 7))
     calls.clear()
     worker.execute_dummy_batch()
     assert len(added) == 1 and calls == [("active", (7, 7), (7, 7, 7), set()), "forward"], calls
     calls.clear()
-    worker.model_runner.lora_manager._adapter_manager.lora_index_to_id = [None]  # no adapter resident
+    worker.model_runner.lora_manager._adapter_manager.lora_index_to_id = [None]
     worker.execute_dummy_batch()
     assert calls == [("select", 0), "forward"], calls
     calls.clear()
-    os.environ["UNSLOTH_EP_VLLM_KEEP_DUMMY_LORA"] = "0"  # the diagnostic switch: vLLM's own dummy run
+    os.environ["UNSLOTH_EP_VLLM_KEEP_DUMMY_LORA"] = "0"
     try:
         worker.execute_dummy_batch()
     finally:

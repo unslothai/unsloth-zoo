@@ -360,17 +360,11 @@ def _external_launcher_retry_agreed(retrying, error = None):
     raise RuntimeError(message)
 pass
 
-# vLLM data parallel + expert parallel per torchrun rank, as Unsloth's expert parallel shards the experts:
-# rank r holds experts [r * E / world, (r + 1) * E / world) in both (linear placement).
 _VLLM_EXPERT_PARALLEL_KEYS = (
     "data_parallel_size", "enable_expert_parallel", "expert_placement_strategy", "all2all_backend",
 )
 
 def _vllm_expert_parallel_engine_args(launch_info, standby, other_engine, max_loras = 1):
-    """Engine args for one data parallel x expert parallel vLLM engine per torchrun rank (external_launcher).
-
-    Every rank's engine joins one expert parallel group, so the engines step together: vLLM runs dummy
-    batches on a rank with nothing left to generate (LLMEngine.has_unfinished_requests_dp)."""
     # All Unsloth Zoo code licensed under LGPLv3
     if launch_info is None or launch_info[2] < 2:
         raise NotImplementedError(
@@ -382,8 +376,7 @@ def _vllm_expert_parallel_engine_args(launch_info, standby, other_engine, max_lo
             "LLMEngine or `vllm serve` arguments)."
         )
     if max_loras != 1:
-        # A rank with no work maps its dummy batch to its one resident adapter, which every rank loads in the
-        # same order (load_lora on every rank), so a peer's tokens get the same adapter on this rank's experts.
+        # Every rank loads the one adapter in the same order, so an idle rank's dummy batch maps to the same one.
         raise NotImplementedError(
             f"Unsloth: an expert parallel vLLM engine serves one LoRA adapter at a time (max_loras = 1), got "
             f"max_loras = {max_loras}."
@@ -410,15 +403,11 @@ def _vllm_expert_parallel_engine_args(launch_info, standby, other_engine, max_lo
     )
 pass
 
-# Dummy batches an expert parallel engine ran with its adapters kept resident (proof the path runs).
 EP_DUMMY_BATCHES_KEEPING_LORA = [0, 0]  # [dummy batches kept, of them mapped to a resident adapter]
 
 def _keep_loras_in_ep_dummy_batches(llm):
-    """A data parallel x expert parallel engine with nothing left to generate still steps (a dummy batch) while a
-    peer decodes, and its experts serve the peer's tokens, each with its LoRA slot sent along (vLLM naive_dp_ep
-    dispatch). vLLM's dummy run fills every slot with warmup LoRAs and then removes all adapters, and the MoE LoRA
-    kernels only run the slots this rank's own batch maps to, so the peer's tokens lost this rank's expert LoRA
-    (or got the warmup weights). Keep the resident adapters and map the dummy tokens to them."""
+    """Idle engines still step (LLMEngine.has_unfinished_requests_dp) to serve peers' tokens, so keep the resident LoRA
+    rather than vLLM's dummy-run warmup LoRAs, which are loaded and then all removed."""
     # All Unsloth Zoo code licensed under LGPLv3
     try:
         worker = llm.llm_engine.model_executor.driver_worker.worker
@@ -442,8 +431,7 @@ def _keep_loras_in_ep_dummy_batches(llm):
     if getattr(original, "_unsloth_keeps_loras", False):
         return
     import numpy as np
-    # The adapter ids this rank's last real batch used: every rank generates with the same request (Unsloth's
-    # generate is collective under expert parallel), so the peers' tokens use them too.
+    # The last real batch's adapter ids: every rank generates the same request, so peers' tokens use them too.
     state = {"dummy": False, "last": ()}
     set_active = runner._set_active_loras
 
@@ -462,9 +450,8 @@ def _keep_loras_in_ep_dummy_batches(llm):
                 f"Unsloth: an expert parallel vLLM engine holds {len(resident)} LoRA adapters; its dummy batches "
                 "can keep only one (max_loras = 1)."
             )
-        # The peers run what this rank last ran: its adapter if still resident, else no LoRA.
         resident = [i for i in resident if i in state["last"]]
-        if not resident:  # nothing to keep: every dummy token maps to no LoRA, nothing loaded or removed
+        if not resident:
             kwargs = {} if mapping_type is None else {"mapping_type": mapping_type}
             with runner.maybe_select_dummy_loras(
                 lora_config, num_scheduled_tokens, num_sampled_tokens = num_sampled_tokens,
@@ -483,7 +470,7 @@ def _keep_loras_in_ep_dummy_batches(llm):
 
     @functools.wraps(original)
     def execute_dummy_batch(*args, **kwargs):
-        if os.environ.get("UNSLOTH_EP_VLLM_KEEP_DUMMY_LORA", "1") == "0":  # diagnostic: vLLM's own dummy run
+        if os.environ.get("UNSLOTH_EP_VLLM_KEEP_DUMMY_LORA", "1") == "0":
             return original(*args, **kwargs)
         runner.maybe_dummy_run_with_lora = keep_loras
         state["dummy"] = True
@@ -498,7 +485,7 @@ def _keep_loras_in_ep_dummy_batches(llm):
     worker.execute_dummy_batch = execute_dummy_batch
 
     def select_lora(lora_request):
-        # A rank with no prompts in this call never runs a real batch: load and select the call's adapter here.
+        # No real batch runs on a rank with no prompts, so load and select the call's adapter here.
         if lora_request is not None:
             llm.llm_engine.add_lora(lora_request)
         state["last"] = () if lora_request is None else (int(lora_request.lora_int_id),)
@@ -6606,7 +6593,7 @@ def load_vllm(
     max_num_batched_tokens : Optional[int] = None, # chunked prefill budget. None = pick from free memory
     rope_scaling           : Optional[dict] = None, # caller's RoPE scaling, e.g. YaRN past the native window
     speculative_config     : Optional[dict] = None, # vLLM speculative_config, e.g. {"method": "ngram", "num_speculative_tokens": 4}
-    expert_parallel        : bool = False, # torchrun: one data parallel + expert parallel vLLM engine per rank
+    expert_parallel        : bool = False,
 ):
     # All Unsloth Zoo code licensed under LGPLv3
     # Create vLLM instance
@@ -7814,7 +7801,6 @@ def load_vllm(
                 llm, padded_ids, speculative = engine_args.get("speculative_config", None) is not None,
             )
         if expert_parallel:
-            # Each rank's engine holds only its own experts: Unsloth's expert parallel syncs the LoRA per rank.
             llm._unsloth_expert_parallel = int(engine_args["data_parallel_size"])
             _keep_loras_in_ep_dummy_batches(llm)
         if not expert_parallel and _merged_rollout_enabled() and _merged_rollout_auto_engine_ok(
@@ -7873,7 +7859,6 @@ pass
 def save_lora(model, save_directory, *args, **kwargs):
     # All Unsloth Zoo code licensed under LGPLv3
     if isinstance(model, torch.nn.Module) and model.__dict__.get("_unsloth_ep", None) is not None:
-        # Each rank holds only its experts' LoRA; save_pretrained on every rank gathers them.
         raise NotImplementedError(
             "Unsloth: save_lora would write only this rank's experts under expert parallel. "
             "Call model.save_pretrained(directory) on every rank instead."
@@ -9227,9 +9212,7 @@ pass
 
 
 def _expert_parallel_full_lora(model, state_dict):
-    """Unsloth's expert parallel keeps each rank's experts' LoRA as local parameters: hand vLLM the
-    1-GPU shape with this rank's rows and zeros elsewhere (no collective). An expert parallel vLLM
-    engine reads only its own experts' rows (vLLM narrows the adapter to its local experts)."""
+    """This rank's expert LoRA, zero-padded to the 1-GPU shape (no collective); vLLM reads only its own experts' rows."""
     # All Unsloth Zoo code licensed under LGPLv3
     if not isinstance(model, torch.nn.Module) or model.__dict__.get("_unsloth_ep", None) is None:
         return state_dict
