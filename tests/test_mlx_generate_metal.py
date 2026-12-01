@@ -1829,7 +1829,7 @@ def test_fast_verify_stages_deep_code_lanes(monkeypatch, bits):
     for result, weight in zip(matmul.lane_qmms(x, weights, 64, bits), weights, strict = True):
         assert mx.array_equal(result, matmul.lane_qmm(x, *weight, 64, bits)).item()
         assert mx.allclose(result, mx.quantized_matmul(x, *weight, group_size = 64, bits = bits), atol = 0.125, rtol = 0.01).item()
-    assert check() is None and inference._lane_ready_key(module, x) == (x.shape, "codes_guarded")
+    assert check() is None and inference._lane_ready_key(module, x) == (inference._lane_ready_shape(x.shape), "codes_guarded")
     cancel = mx.zeros_like(x)
     cancel[4, [0, 64 + 32 // bits, 3 * 64]], cancel[5, 0] = mx.array([1, 2.0 ** -26, -1], dtype), 1
     codes, coeff = mx.full_like(params["weight"], 0xFFFFFFFF), mx.full_like(module.scales, 0.25)
@@ -1838,7 +1838,7 @@ def test_fast_verify_stages_deep_code_lanes(monkeypatch, bits):
     assert checked[5, 7].item() == 2.0 ** (bits - 1)
     assert checked[4, 7].item() == 2.0 ** (bits - 27)
     module.get = {name: array[:-16] for name, array in params.items()}.get
-    assert inference._lane_ready_key(module, x) == x.shape
+    assert inference._lane_ready_key(module, x) == inference._lane_ready_shape(x.shape)
     monkeypatch.setenv("UNSLOTH_MLX_NAX", "0")
     assert geometry(16) == "simd" and inference.lane_tile_rows(module) == 8
 
