@@ -1,10 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Unsloth Zoo - Utilities for Unsloth
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-"""Auto mode keeps a frozen table in "ram" (its whole file range prefetched into the page cache) only if it fits
-beside what host RAM is already promised to: other "ram" tables (page cache that free RAM does not subtract) and
-the layers an offload_layers load still has to move to host RAM. Each table used to be checked alone, so
-DeepSeek-V4.1's two 51.5 GiB engram tables were both prefetched next to a 103 GiB offloaded model."""
+"""Auto mode keeps a frozen table in "ram" only if it fits beside other "ram" tables and offload layers still to come."""
 
 import gc
 
@@ -38,7 +35,7 @@ def host(monkeypatch):
 
 def test_two_tables_that_fit_alone_but_not_together(tmp_path, host):
     nbytes, free = host
-    free(3)   # each table is under half of free RAM, both together are not
+    free(3)
     first, second = _table(tmp_path, "a"), _table(tmp_path, "b")
     assert first.mode == "ram"
     assert second.mode == "disk"
