@@ -23,8 +23,7 @@ as ``bf16(fp32(code) * scale)``, the value the whole-stack dequant writes, so th
 no bf16 stack is ever allocated. Forward is ``x @ W[e]^T``, backward the input gradient ``g @ W[e]`` only (LoRA /
 QLoRA: the base experts are frozen).
 
-UNSLOTH_MOE_FP8_FUSED=0 forces the dequant path (default auto: CUDA sm80+, not ROCm); UNSLOTH_MOE_FP8_FUSED_SM80=0
-keeps it on sm80 / sm86, which decode e4m3 in software. Build / launch failures fall back per shape and tile config.
+UNSLOTH_MOE_FP8_FUSED=0 forces the dequant path (default: CUDA sm80+, not ROCm); UNSLOTH_MOE_FP8_FUSED_SM80=0 raises the floor to sm89.
 """
 
 __all__ = [
