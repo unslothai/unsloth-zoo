@@ -874,7 +874,8 @@ def _build_replay(input_ids, position_ids, attention_mask = None, use_r2 = False
         return None
     if out_weights is not None:
         _STATE.current_weights = out_weights.to(input_ids.device, non_blocking = True)
-    return out.to(input_ids.device, non_blocking = True).long()
+    # Kept int16: each router widens only its own layer (_router_hook).
+    return out.to(input_ids.device, non_blocking = True)
 
 
 def _r2_store_forward():
@@ -1317,6 +1318,11 @@ def _count(name, amount = 1):
         _STATE.stats[name] += amount
 
 
+def _compact_ids(forced):
+    # A fresh tensor, never a view of the router's output.
+    return forced.to(torch.int16) if forced.dtype != torch.int16 else forced.clone()
+
+
 def _router_hook(layer_index, compact = None):
     # compact: (MoE index, MoE layer count) for mixed dense/MoE; vLLM 0.21 skips dense layers.
     def hook(module, args, output):
@@ -1438,7 +1444,7 @@ def _router_hook(layer_index, compact = None):
                 _STATE.has_pending = True
                 # A copy: the output ids may alias forced, and MoE blocks can reuse them in place.
                 _STATE.record[layer_index] = (
-                    _fingerprint(ids2), forced.clone(), valid, signature, layer_input, rollout_weights,
+                    _fingerprint(ids2), _compact_ids(forced), valid, signature, layer_input, rollout_weights,
                 )
         else:
             forced, valid = recomputed[0], recomputed[1]
@@ -1447,7 +1453,7 @@ def _router_hook(layer_index, compact = None):
             if mirror:
                 # Recorded too, else an identical replayed forward would donate its forced experts.
                 _STATE.record[layer_index] = (
-                    _fingerprint(ids2), forced.clone(), valid, signature, layer_input, None,
+                    _fingerprint(ids2), _compact_ids(forced), valid, signature, layer_input, None,
                 )
         new_weights = _reweight(formula, module, logits2, forced)
         scale = _replay_scale(module)
