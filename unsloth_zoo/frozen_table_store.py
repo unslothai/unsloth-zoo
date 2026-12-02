@@ -721,8 +721,6 @@ def resolve_frozen_table_mode(table_bytes: int, device: Optional[torch.device] =
                 return "gpu"
     except Exception:
         pass
-    # Each table alone used to be compared with free RAM: two engram tables of half of it each, or one beside an
-    # offloaded model's host copy, were all prefetched into the page cache.
     claimed = _host_claims()
     if claimed is not None and table_bytes + claimed < 0.5 * _available_host_bytes():
         return "ram"
@@ -880,6 +878,7 @@ class FrozenTableStore:
         return cls({"weight": [loc]}, **kwargs)
 
     def close(self):
+        _RAM_STORES.discard(self)
         for p in self.planes.values():
             for s in p.shards:
                 s.view = None

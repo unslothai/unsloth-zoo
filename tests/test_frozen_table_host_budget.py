@@ -42,9 +42,7 @@ def test_two_tables_that_fit_alone_but_not_together(tmp_path, host):
     first, second = _table(tmp_path, "a"), _table(tmp_path, "b")
     assert first.mode == "ram"
     assert second.mode == "disk"
-    first.close(), second.close()
-    del first, second
-    gc.collect()
+    first.close(), second.close()   # closed stores release their claim even while still referenced
     free(5)   # both fit
     a, b = _table(tmp_path, "c"), _table(tmp_path, "d")
     assert (a.mode, b.mode) == ("ram", "ram")
@@ -72,9 +70,9 @@ def test_offload_load_still_to_come_is_counted(tmp_path, host, monkeypatch):
     assert t.mode == "ram"
     t.close()
     # A load that has not seen its model yet cannot size itself: stay on disk.
-    loads.add(_Load(None, []))
-    loads.add(_Load(None, [1]))
+    pending = [_Load(None, []), _Load(None, [1])]   # strong refs: the set is weak
+    loads.update(pending)
     t = _table(tmp_path, "c")
     assert t.mode == "disk"
     t.close()
-    del state
+    del state, pending
