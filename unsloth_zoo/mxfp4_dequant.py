@@ -484,7 +484,11 @@ class Mxfp4ExpertParam(torch.nn.Parameter):
         if src.mxfp4_transposed != self.mxfp4_transposed or src.mxfp4_scales.shape != self.mxfp4_scales.shape:
             raise RuntimeError("Unsloth: MXFP4 expert stacks with different layouts cannot be copied")
         torch.Tensor.copy_(self, src, non_blocking = non_blocking)
-        self.mxfp4_scales = src.mxfp4_scales.to(self.device, non_blocking = non_blocking, copy = True)
+        # In place: a detached view (a state_dict snapshot) shares the scales with the codes it shares.
+        if self.mxfp4_scales.dtype == src.mxfp4_scales.dtype and self.mxfp4_scales.device == self.device:
+            self.mxfp4_scales.copy_(src.mxfp4_scales, non_blocking = non_blocking)
+        else:
+            self.mxfp4_scales = src.mxfp4_scales.to(self.device, non_blocking = non_blocking, copy = True)
         self.mxfp4_dtype = src.mxfp4_dtype
         return self
 

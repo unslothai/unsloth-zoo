@@ -429,15 +429,25 @@ class _PackedExpertParam(torch.nn.Parameter):
                 f"Unsloth: cannot copy {type(src).__name__} into a packed {self.packed_format} expert stack: its "
                 "scales would be left stale. Load a state_dict taken from a packed model."
             )
-        if src.packed_transposed != self.packed_transposed or src.packed_scales.shape != self.packed_scales.shape:
+        if src.packed_transposed != self.packed_transposed or src.packed_scales.shape != self.packed_scales.shape \
+                or src._layout() != self._layout():
+            # _layout: a subclass's own encoding (GGUF ggml_type: IQ4_NL and Q4_0 blocks have the same bytes).
             raise RuntimeError(f"Unsloth: {self.packed_format} expert stacks with different layouts cannot be copied")
         torch.Tensor.copy_(self, src, non_blocking = non_blocking)
-        self.packed_scales = src.packed_scales.to(self.device, non_blocking = non_blocking, copy = True)
+        # In place where the layout allows: a detached view (a state_dict snapshot) shares these tensors with the
+        # codes it shares, so rebinding them would leave it decoding the new codes with the old scales.
+        self.packed_scales = _copy_companion(self.packed_scales, src.packed_scales, self.device, non_blocking)
         if src.packed_global is not None:
-            self.packed_global = src.packed_global.to(self.device, non_blocking = non_blocking, copy = True)
+            self.packed_global = _copy_companion(self.packed_global, src.packed_global, self.device, non_blocking)
         self.packed_dtype = src.packed_dtype
         self.packed_global_mode = src.packed_global_mode
         return self
+
+    def _layout(self):
+        """Non-tensor constructor arguments that define how the bytes decode (all but the compute dtype and the
+        global scale mode, which copy_ takes from the source)."""
+        return {k: v for k, v in self._init_kwargs().items()
+                if k not in ("packed_dtype", "packed_global_mode") and not isinstance(v, torch.Tensor) and v is not None}
 
     def _evicted(self):
         return self.data.dim() != 3
@@ -464,6 +474,12 @@ class _PackedExpertParam(torch.nn.Parameter):
 
     def __repr__(self):
         return f"{type(self).__name__}(logical_shape={tuple(self._original_shape)}, device={self.device})"
+
+
+def _copy_companion(dst, src, device, non_blocking):
+    if dst is not None and dst.shape == src.shape and dst.dtype == src.dtype and dst.device == device:
+        return dst.copy_(src, non_blocking = non_blocking)
+    return src.to(device, non_blocking = non_blocking, copy = True)
 
 
 def _rebuild_packed_expert_param(cls, data, kwargs):
