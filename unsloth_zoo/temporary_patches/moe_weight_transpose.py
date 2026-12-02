@@ -13,16 +13,10 @@
 #
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""Tiled Triton transpose for input-major MoE expert banks on the unsloth_triton backend.
+"""Tiled Triton transpose for input-major MoE expert banks ([E, K, N]) on the unsloth_triton backend.
 
-The Triton grouped GEMM reads expert weights as [E, N, K]. Input-major banks ([E, K, N]: Qwen3-VL-MoE, Llama4, the
-grouped_mm layout) are copied with transpose(-2, -1).contiguous() on every forward and every checkpoint replay. ATen's
-strided copy reaches about a tenth of memory bandwidth on gfx1151 (2 x 1.21 GB per Qwen3-VL-30B-A3B layer in 87 ms),
-about half of the block's fwd + bwd. A tiled transpose reads and writes whole coalesced tiles.
-
-transpose_expert_bank(w) returns exactly w.transpose(-2, -1).contiguous(): a pure data move, so values are bit identical
-and the backward is the same view transpose as ATen's. On by default on ROCm; on CUDA only with
-UNSLOTH_MOE_TRITON_TRANSPOSE=1. UNSLOTH_MOE_TRITON_TRANSPOSE=0 keeps the ATen copy everywhere.
+ATen's strided transpose(-2, -1).contiguous() reaches ~27 GB/s on gfx1151, about half the MoE block's fwd + bwd.
+Bit identical to it. Default on ROCm only; UNSLOTH_MOE_TRITON_TRANSPOSE=1 / 0 forces it on / off.
 """
 
 __all__ = [
@@ -41,13 +35,12 @@ try:
 except Exception:
     triton = None
 
-# Engagement counter (eager calls only): "triton" = tiled kernel, "torch" = ATen copy.
 MOE_WEIGHT_TRANSPOSE_STATS = {"triton": 0, "torch": 0}
 
 _BLOCK = 64
 _NUM_WARPS = 4
 _DTYPES = (torch.bfloat16, torch.float16, torch.float32)
-# CUDA caps grid dim z (the expert axis) at 65535.
+# grid dim z (experts) cap
 _MAX_EXPERTS = 65535
 
 
@@ -55,7 +48,7 @@ if triton is not None:
 
     @triton.jit
     def _transpose_last2_kernel(src, dst, R, C, stride_se, stride_sr, BLOCK_R: tl.constexpr, BLOCK_C: tl.constexpr):
-        # src [E, R, C] with unit stride on C; dst [E, C, R] contiguous. int64 offsets: a bank passes 2**31 elements.
+        # int64 offsets: a bank can pass 2**31 elements.
         pid_r = tl.program_id(0)
         pid_c = tl.program_id(1)
         e = tl.program_id(2).to(tl.int64)
@@ -81,13 +74,11 @@ def _triton_transpose_applies(w) -> bool:
         return False
     if w.device.type != "cuda" or w.dim() != 3 or w.dtype not in _DTYPES or w.numel() == 0:
         return False
-    # Contiguous banks only (a parameter as stored): Triton 3.0's interpreter mis-read strided sources, so a sliced
-    # bank keeps the ATen copy.
+    # Triton 3.0's interpreter mis-read strided sources.
     if not w.is_contiguous() or w.shape[-1] == 1 or w.shape[0] > _MAX_EXPERTS:
         return False
     choice = _env_choice()
     if choice is None:
-        # NVIDIA keeps the ATen copy unless opted in (its default MoE backend, grouped_mm, takes the view).
         choice = is_rocm_torch(torch)
     return choice
 
@@ -111,7 +102,6 @@ class _TransposeExpertBank(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad):
-        # ATen's contiguous() backward passes the gradient through, then TransposeBackward views it back.
         return grad.transpose(-2, -1)
 
 
@@ -126,7 +116,6 @@ _TRITON_TRANSPOSE_FAILED = set()
 
 
 def transpose_expert_bank(w):
-    """Same result as w.transpose(-2, -1).contiguous(); a tiled Triton copy where it applies."""
     # This Unsloth Zoo code section is licensed under AGPL3
     if torch.compiler.is_compiling():
         return w.transpose(-2, -1).contiguous()
@@ -142,7 +131,6 @@ def transpose_expert_bank(w):
     except Exception as exc:
         if _reraise(exc):
             raise
-        # A launch that fails once (no Triton backend for this card, compiler error) keeps the ATen copy on that card.
         _TRITON_TRANSPOSE_FAILED.add(w.device)
         print(f"Unsloth: Triton expert weight transpose failed ({type(exc).__name__}: {exc}); using the torch copy.")
         MOE_WEIGHT_TRANSPOSE_STATS["torch"] += 1
