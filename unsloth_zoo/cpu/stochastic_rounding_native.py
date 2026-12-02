@@ -103,14 +103,21 @@ const uint16_t* mix_table() {
   return table.data();
 }
 
-// w = truncate(bits(fma(w, decay, u)) + (mix[k] ^ last)) to bfloat16; u is zeroed for the next slice.
-inline void round_run(uint16_t* __restrict w, uint16_t* __restrict u, const uint16_t* __restrict mix, uint16_t last,
+inline float as_float(uint16_t x) {
+  uint32_t b = uint32_t(x) << 16;
+  float f;
+  std::memcpy(&f, &b, 4);
+  return f;
+}
+inline float as_float(float x) { return x; }
+
+// w = truncate(bits(fma(w, decay, u)) + (mix[k] ^ last)) to bfloat16; u (bfloat16 bits, or float32 when the moments
+// are float32) is zeroed for the next slice.
+template <typename U>
+inline void round_run(uint16_t* __restrict w, U* __restrict u, const uint16_t* __restrict mix, uint16_t last,
                       int64_t n, float decay) {
   for (int64_t k = 0; k < n; k++) {
-    uint32_t ub = uint32_t(u[k]) << 16, wb = uint32_t(w[k]) << 16;
-    float uf, wf;
-    std::memcpy(&uf, &ub, 4);
-    std::memcpy(&wf, &wb, 4);
+    float uf = as_float(u[k]), wf = as_float(w[k]);
 #ifdef _MSC_VER
     float f = std::fmaf(wf, decay, uf);  // a true fused multiply-add, as __builtin_fmaf (built with /fp:precise)
 #else
@@ -119,11 +126,12 @@ inline void round_run(uint16_t* __restrict w, uint16_t* __restrict u, const uint
     uint32_t b;
     std::memcpy(&b, &f, 4);
     w[k] = uint16_t((b + uint16_t(mix[k] ^ last)) >> 16);
-    u[k] = 0;
+    u[k] = U(0);
   }
 }
 
-void round_pass(uint16_t* w, uint16_t* u, int64_t n, float decay, uint32_t j0, uint32_t block_mask) {
+template <typename U>
+void round_pass(uint16_t* w, U* u, int64_t n, float decay, uint32_t j0, uint32_t block_mask) {
   const uint16_t* mix = mix_table();
   for (int64_t k = 0; k < n;) {
     const uint32_t j = j0 + uint32_t(k), block = (j >> 16) & block_mask;
@@ -179,10 +187,18 @@ void adamw_step(at::TensorList weights, at::TensorList grads, at::TensorList exp
   TORCH_CHECK(chunk > 0 && slice > 0 && chunk % slice == 0 && period > 0, "bad chunk / slice / period");
   std::vector<at::Tensor> w(np), g(np), m(np), v(np), ms(amsgrad ? np : 0);
   std::vector<Slice> work;
+  // bfloat16 weights and gradients; the moments are all bfloat16 or all float32 (then the gradient slice is upcast
+  // and the update stays float32 until the weight is rounded).
+  const bool f32 = np > 0 && exp_avgs[0].scalar_type() == at::kFloat;
+  const auto moment_type = f32 ? at::kFloat : at::kBFloat16;
   for (int64_t i = 0; i < np; i++) {
     for (const at::Tensor* t : {&weights[i], &grads[i], &exp_avgs[i], &exp_avg_sqs[i]})
-      TORCH_CHECK(t->scalar_type() == at::kBFloat16 && t->is_contiguous() && t->device().is_cpu()
-                  && t->numel() == weights[i].numel(), "expected contiguous CPU bfloat16 tensors of one size");
+      TORCH_CHECK(t->scalar_type() == ((t == &exp_avgs[i] || t == &exp_avg_sqs[i]) ? moment_type : at::kBFloat16)
+                  && t->is_contiguous() && t->device().is_cpu() && t->numel() == weights[i].numel(),
+                  "expected contiguous CPU bfloat16 tensors (moments all bfloat16 or all float32) of one size");
+    if (amsgrad)
+      TORCH_CHECK(max_exp_avg_sqs[i].scalar_type() == moment_type && max_exp_avg_sqs[i].is_contiguous()
+                  && max_exp_avg_sqs[i].numel() == weights[i].numel(), "max_exp_avg_sqs must match the moments");
     w[i] = weights[i].view({-1}); g[i] = grads[i].view({-1});
     m[i] = exp_avgs[i].view({-1}); v[i] = exp_avg_sqs[i].view({-1});
     if (amsgrad) ms[i] = max_exp_avg_sqs[i].view({-1});
@@ -201,8 +217,9 @@ void adamw_step(at::TensorList weights, at::TensorList grads, at::TensorList exp
   // Without a reachable OpenMP runtime, one worker (this thread) lets torch's kernel parallelize itself.
   const int64_t nthreads = set_threads == nullptr ? 1
       : std::max<int64_t>(1, std::min<int64_t>(at::get_num_threads(), int64_t(work.size())));
-  std::vector<at::Tensor> scratch(nthreads);
-  for (auto& s : scratch) s = at::zeros({slice}, at::TensorOptions().dtype(at::kBFloat16));
+  std::vector<at::Tensor> scratch(nthreads), scratch_grad(f32 ? nthreads : 0);
+  for (auto& s : scratch) s = at::zeros({slice}, at::TensorOptions().dtype(moment_type));
+  for (auto& s : scratch_grad) s = at::empty({slice}, at::TensorOptions().dtype(at::kFloat));
   std::atomic<size_t> next{0};
   std::exception_ptr error;
   std::mutex error_lock;
@@ -219,11 +236,16 @@ void adamw_step(at::TensorList weights, at::TensorList grads, at::TensorList exp
         at::Tensor u = buf.narrow(0, 0, s.size);
         std::vector<at::Tensor> mx;
         if (amsgrad) mx.push_back(ms[s.param].narrow(0, s.start, s.size));
-        at::_fused_adamw_({u}, {g[s.param].narrow(0, s.start, s.size)}, {m[s.param].narrow(0, s.start, s.size)},
+        at::Tensor gs = g[s.param].narrow(0, s.start, s.size);
+        if (f32) gs = scratch_grad[tid].narrow(0, 0, s.size).copy_(gs);
+        at::_fused_adamw_({u}, {gs}, {m[s.param].narrow(0, s.start, s.size)},
                           {v[s.param].narrow(0, s.start, s.size)}, mx, {steps[s.param]}, lr, beta1, beta2, 0.0,
                           eps, amsgrad, maximize, grad_scale, std::nullopt);
-        round_pass(reinterpret_cast<uint16_t*>(w[s.param].data_ptr<at::BFloat16>()) + s.start,
-                   reinterpret_cast<uint16_t*>(u.data_ptr<at::BFloat16>()), s.size, decay, s.j0, block_mask);
+        uint16_t* wp = reinterpret_cast<uint16_t*>(w[s.param].data_ptr<at::BFloat16>()) + s.start;
+        if (f32)
+          round_pass(wp, u.data_ptr<float>(), s.size, decay, s.j0, block_mask);
+        else
+          round_pass(wp, reinterpret_cast<uint16_t*>(u.data_ptr<at::BFloat16>()), s.size, decay, s.j0, block_mask);
       }
     } catch (...) {
       std::lock_guard<std::mutex> lock(error_lock);
