@@ -42,8 +42,7 @@ _GPU = pytest.mark.skipif(not _gpu_ok(), reason = "safe_gate needs the vendored 
 def test_fla_1242_and_1554_are_backported():
     code = (VENDORED / "ops" / "kda" / "chunk_intra.py").read_text()
     # 1242: the diagonal anchor is the block's first gate minus a fixed shift, never a later token.
-    # Forward sub-chunk kernel + the backward safe_gate kernel (one diagonal shared by the query and key sides
-    # since fla #1869, synced from fla 717820a), both shifted by the same lower_bound-derived GATE_SHIFT.
+    # Forward sub-chunk kernel + the backward safe_gate kernel (one shared diagonal since fla #1869).
     assert code.count("b_gn = b_gn - 0.5 * (BC - 1) * GATE_SHIFT") == 2
     assert "min(BC//2, T - i_ti - 1)" not in code and "min(BC // 2, T - i_ti - 1)" not in code
     assert code.count("GATE_SHIFT=(-lower_bound if lower_bound is not None else 2.) * RCP_LN2") == 1

@@ -127,9 +127,7 @@ def chunk_kda_bwd_kernel_dAv(
     tl.store(p_dA, b_dA.to(p_dA.dtype.element_ty), mask=m_dA)
 
 
-# Unsloth: synced from fla 717820a (PRs #1870 implicit adjoint WY, #1913 dvb reuse with the dead dv
-# buffer, #1815 fp32 state product, BK=128 on A100-class shared memory) minus the CUDA graph
-# (USE_GRAPH) path, which the vendored tree does not ship.
+# Unsloth: synced from fla 717820a without USE_GRAPH (see MANIFEST).
 @triton.heuristics({
     'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
 })

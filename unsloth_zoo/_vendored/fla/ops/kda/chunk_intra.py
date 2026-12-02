@@ -394,10 +394,7 @@ def chunk_kda_fwd_kernel_inter_solve_fused(
         tl.store(p_Akk33, b_Ai33.to(Akk.dtype.element_ty), mask=m_A3)
 
 
-# Unsloth: chunk_kda_bwd_intra and its kernels synced from fla 717820a (PRs #1869 BK=64 and one
-# safe_gate diagonal, #1912 in-place dq / dk / dg, #1924 merged non-safe diagonal loop and fused
-# dq / dk cast, #1937 separate safe_gate kernel) minus the CUDA graph (USE_GRAPH) path. The
-# #1242 / #1554 safe_gate anchor and bf16x3 dots are upstream there; GATE_SHIFT keeps the forward's.
+# Unsloth: synced from fla 717820a without USE_GRAPH (see MANIFEST).
 @triton.heuristics({
     'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
 })
