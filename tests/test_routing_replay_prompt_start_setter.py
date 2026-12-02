@@ -76,7 +76,7 @@ PROMPT3 = PROMPT2 + C2 + T2
 @pytest.fixture
 def replay(monkeypatch):
     monkeypatch.setenv(rr.ROUTING_REPLAY_ENV, "1")
-    monkeypatch.delenv(START_ENV, raising = False)
+    monkeypatch.setenv(START_ENV, "1")
     rr.reset_routing_replay()
     yield rr
     rr.reset_routing_replay()
@@ -107,6 +107,11 @@ def test_later_turns_skip_the_recorded_prefix_with_identical_routes(replay, monk
     assert full_llm.starts == [0, 0, 0]
     assert llm.rows_returned + 14 == full_llm.rows_returned
     assert torch.equal(rows, full_rows)
+    # Off by default.
+    rr.reset_routing_replay()
+    monkeypatch.delenv(START_ENV)
+    default_llm, _ = _rollout(params_list)
+    assert default_llm.starts == [0, 0, 0]
 
 
 def test_no_start_after_a_training_forward(replay):
