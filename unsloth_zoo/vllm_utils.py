@@ -3536,18 +3536,16 @@ pass
 
 
 def _normal_tensors_after_rebuild(new_model, quant_state_dict):
-    """Replace inference tensors the rebuild created with normal ones. convert_vllm_to_huggingface runs under
-    inference_mode, so any tensor it makes there (a dtype cast such as vLLM's float32 GDN A_log to bfloat16,
-    re-initialized rotary buffers) is an inference tensor, and autograd refuses to save one for backward: a
-    compiled decoder block that saves A_log fails with "Inference tensors cannot be saved for backward".
-    Tensors that alias vLLM's storage are left alone, so nothing shared is copied."""
+    """convert_vllm_to_huggingface runs under inference_mode, so tensors it creates (casts like the float32 GDN
+    A_log, rotary buffers) are inference tensors autograd cannot save for backward. Clone them; vLLM-shared
+    storage is left alone."""
     shared = set()
     for value in quant_state_dict.values():
         value = getattr(value, "data", value)
         if isinstance(value, torch.Tensor):
             try: shared.add(value.untyped_storage().data_ptr())
             except Exception: pass
-    replaced = {}  # id -> clone, so a tied parameter stays tied
+    replaced = {}  # id -> (original, clone): tied tensors stay tied; holding the original keeps ids unique
     with torch.inference_mode(False):
         for module in new_model.modules():
             for name, param in list(module._parameters.items()):
@@ -3555,12 +3553,16 @@ def _normal_tensors_after_rebuild(new_model, quant_state_dict):
                 if type(param) is not torch.nn.Parameter or not param.is_inference(): continue
                 if param.untyped_storage().data_ptr() in shared: continue
                 if id(param) not in replaced:
-                    replaced[id(param)] = torch.nn.Parameter(param.data.clone(), requires_grad = param.requires_grad)
-                module._parameters[name] = replaced[id(param)]
+                    new = torch.nn.Parameter(param.data.clone(), requires_grad = param.requires_grad)
+                    # Keep attributes set on the Parameter itself (FP8 weight.input_scale_ub).
+                    new.__dict__.update(param.__dict__)
+                    replaced[id(param)] = (param, new)
+                module._parameters[name] = replaced[id(param)][1]
             for name, buffer in list(module._buffers.items()):
                 if buffer is None or not buffer.is_inference(): continue
                 if buffer.untyped_storage().data_ptr() in shared: continue
-                module._buffers[name] = buffer.clone()
+                if id(buffer) not in replaced: replaced[id(buffer)] = (buffer, buffer.clone())
+                module._buffers[name] = replaced[id(buffer)][1]
     return new_model
 pass
 

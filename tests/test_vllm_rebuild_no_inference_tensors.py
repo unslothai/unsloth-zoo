@@ -68,3 +68,16 @@ def test_rebuilt_model_has_no_inference_tensors_and_keeps_sharing(monkeypatch):
     # Same-dtype tensors are still vLLM's own storage, not copies.
     for name in ("model.layers.0.linear_attn.dt_bias", "model.layers.0.linear_attn.out_proj.weight", "model.embed_tokens.weight"):
         assert model.get_parameter(name).data_ptr() == quant_state_dict[name].data_ptr(), name
+
+
+def test_clone_keeps_ties_and_parameter_attributes():
+    from unsloth_zoo.vllm_utils import _normal_tensors_after_rebuild
+
+    with torch.inference_mode():
+        a, b = torch.nn.Linear(4, 4), torch.nn.Linear(4, 4)
+        b.weight = a.weight
+        a.weight.input_scale_ub = 7
+    model = torch.nn.Sequential(a, b)
+    _normal_tensors_after_rebuild(model, {})
+    assert not a.weight.is_inference() and a.weight is b.weight
+    assert a.weight.input_scale_ub == 7
