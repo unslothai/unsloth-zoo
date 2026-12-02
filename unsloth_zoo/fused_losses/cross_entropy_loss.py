@@ -1033,7 +1033,7 @@ class _ChunkDropout:
 
     def _forward(self, mask, p):
         def forward(x):
-            rows = mask[self.start:self.start + x.shape[0]]
+            rows = mask[self.start:self.start + x.shape[0]].to(x.device)  # an Accelerate hook may move x
             if x.dim() != 2 or rows.shape != x.shape:
                 raise RuntimeError(f"Unsloth: the LM head's lora_dropout saw a {tuple(x.shape)} input, not the "
                                    f"{tuple(rows.shape)} chunk rows. Set UNSLOTH_CHUNKED_DROPOUT_HEAD=0.")

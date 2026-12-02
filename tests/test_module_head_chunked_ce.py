@@ -168,9 +168,7 @@ def _all_rows_with_masks(head, hidden, labels, call, monkeypatch, **kw):
     full = torch.zeros(call["n"], H, dtype = torch.bool)
     full[call["keep"]] = call["masks"][0]
     p = dropouts[0].p
-    monkeypatch.setattr(dropouts[0], "forward",
-                        lambda x: torch.where(full.reshape(x.shape), x * (1.0 / (1.0 - p)), x.new_zeros(())),
-                        raising = False)
+    dropouts[0].forward = lambda x: torch.where(full.reshape(x.shape), x * (1.0 / (1.0 - p)), x.new_zeros(()))
     try:
         return _run(head, hidden, labels, False, monkeypatch = monkeypatch, **kw)
     finally:
