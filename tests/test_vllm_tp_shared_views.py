@@ -14,10 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""A tensor parallel vLLM engine (tensor_parallel_size > 1): _get_vllm_state_dict hands out per-rank views of the
-fused qkv_proj / gate_up_proj (Shard(0)) and o_proj / down_proj (Shard(1)) shards at the rank's offsets, and a
-gathered whole embedding. Two gloo ranks hold fake vLLM layers in vLLM's per-rank layout; the views must alias
-them and, gathered along their placement, equal the whole HF weights bitwise."""
+"""Per-rank tensor parallel views of vLLM's shards alias them and gather back to the whole HF weights."""
 
 import json
 import os
@@ -85,7 +82,6 @@ def test_tp_check_accepts_16bit_and_refuses_the_rest():
 
 
 def test_tp_seed_is_shared_within_a_tp_group(tmp_path):
-    """seed + rank // tp: the two ranks of one tp = 2 engine sample with the same seed (TRL colocate)."""
     r = _torchrun(tmp_path, """
         import json, os, sys
         import torch.distributed as dist
@@ -250,7 +246,6 @@ def test_tp_state_dict_views_alias_the_shards_at_their_offsets(tmp_path):
         assert out["views"]["model.layers.0.self_attn.o_proj.weight"]["layout"][1] == [16, 16]
         assert out["views"]["model.layers.1.mlp.up_proj.weight"]["layout"][1] == [24, 16]
         assert out["views"]["model.layers.1.self_attn.v_proj.bias"]["layout"][1] == [8]
-        # Embedding / lm_head: a whole gathered copy (vocab padding dropped), not a view.
         assert out["embed"] == {"bitwise": True, "layout": None, "copy": True}
         assert out["lm_head_is_embed"]
 
@@ -267,7 +262,6 @@ def test_tp_state_dict_refuses_layers_outside_phase_one():
 
 
 def test_tp_group_generate_concatenates_different_prompts_and_slices_back(monkeypatch):
-    """TRL colocate style: rank 1 of 2 brings 1 prompt, rank 0 brings 2; one generate over all 3, rank 1 keeps its."""
     calls = []
 
     class Group:
@@ -295,8 +289,7 @@ def test_tp_group_generate_concatenates_different_prompts_and_slices_back(monkey
     monkeypatch.setattr(vu, "_tp_group_equal_inputs", lambda group, payload: ([payload, payload], True))
     assert llm.generate(["c"], None) == ["out:c"]
     assert calls[-1] == ["c"]
-    # Every call starts the tp ranks' sampling from one RNG state and checks the ranks' tokens agree (on the
-    # whole concatenated output, 3 requests, then 1).
+    # Each generate syncs the RNG, then checks the outputs (3 requests, then 1).
     assert synced == [synced[0], 3, synced[0], 1]
 
 
@@ -324,8 +317,7 @@ _RNG_WORKER = """
 
 
 def test_tp_rng_sync_and_divergence_check(tmp_path):
-    """Per-rank seeds (TRL set_seed(device_specific = True)) are replaced by the tp group's first rank's; tokens
-    that still differ across the tp ranks raise."""
+    """Per-rank seeds (TRL set_seed(device_specific = True)) are replaced by the tp group's first rank's; differing tokens raise."""
     r = _torchrun(tmp_path, _RNG_WORKER)
     assert r.returncode == 0, r.stdout[-3000:] + r.stderr[-3000:]
     outs = [json.load(open(tmp_path / f"r{i}.json")) for i in range(2)]
@@ -362,7 +354,6 @@ def test_tp_group_generate_concatenates_per_prompt_lora_requests(monkeypatch):
 
 
 def test_generate_batches_pads_tp_ranks_to_equal_calls(monkeypatch):
-    """Ranks of one tp engine with 3 vs 1 prompts at n_batches = 1 both make 3 generate calls (each a collective)."""
     group = types.SimpleNamespace(cpu_group = "tp")
     monkeypatch.setattr(vu, "_vllm_tp_group", lambda: group)
     reduced = []
@@ -393,7 +384,6 @@ def test_tp_engine_keeps_attention_lora_targets():
 
 
 def test_memory_estimate_is_per_tp_rank(monkeypatch):
-    """A model too big for one GPU but fitting over 2 tp ranks keeps a long context (not clamped to 256)."""
     gib = 1024 ** 3
     monkeypatch.setattr(vu, "get_mem_info", lambda: (15 * gib, 15 * gib))
     config = types.SimpleNamespace(

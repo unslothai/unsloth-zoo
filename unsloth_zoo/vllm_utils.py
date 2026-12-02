@@ -540,8 +540,7 @@ def _check_vllm_tensor_parallel(
     use_async = False, use_engine = False, return_args = False, expert_parallel = False,
     is_vision_model = False, launch_info = None,
 ):
-    """tensor_parallel_size for a colocated engine whose shards the training model aliases (16-bit only).
-    Returns the size; raises for what the per-rank views cannot cover."""
+    """Return tensor_parallel_size if the training model can alias its per-rank shards, else raise."""
     # All Unsloth Zoo code licensed under LGPLv3
     tp = int(tensor_parallel_size or 1)
     if tp < 1:
@@ -583,7 +582,6 @@ pass
 
 
 def _vllm_tp_group():
-    """vLLM's tensor parallel GroupCoordinator of this process, or None (tp = 1 or no vLLM group)."""
     # All Unsloth Zoo code licensed under LGPLv3
     try:
         from vllm.distributed.parallel_state import get_tp_group
@@ -596,7 +594,6 @@ pass
 
 
 def _tag_vllm_tp_view(view, dim, full_shape, group):
-    """Mark a per-rank view of a vLLM tensor parallel shard: Shard(dim) of full_shape over group.ranks."""
     # All Unsloth Zoo code licensed under LGPLv3
     view._unsloth_vllm_tp = (int(dim), tuple(int(x) for x in full_shape), int(group.world_size), list(group.ranks))
     return view
@@ -611,9 +608,7 @@ pass
 
 
 def _vllm_tp_proj_split(proj):
-    """How a vLLM layer splits over its tensor parallel ranks: "col" (output rows: Column / MergedColumn / QKV
-    ParallelLinear), "row" (input columns: RowParallelLinear), "vocab" (VocabParallelEmbedding / ParallelLMHead)
-    or None (whole on every rank)."""
+    """tp split of a vLLM layer: "col" (output rows), "row" (input columns), "vocab", or None (whole on every rank)."""
     # All Unsloth Zoo code licensed under LGPLv3
     if int(getattr(proj, "tp_size", 1) or 1) <= 1: return None
     names = {cls.__name__ for cls in type(proj).__mro__}
@@ -627,7 +622,6 @@ pass
 
 
 def _gather_vllm_vocab_parallel(proj, tensor, group):
-    """The whole (padded) vocab rows of a VocabParallelEmbedding / ParallelLMHead shard: a new tensor."""
     # All Unsloth Zoo code licensed under LGPLv3
     if int(getattr(proj, "num_added_embeddings", 0) or 0) != 0:
         raise NotImplementedError(
@@ -638,7 +632,6 @@ pass
 
 
 def _check_vllm_tp_state_dict_model(vllm_internals, config, is_vision_model):
-    """Phase 1 scope of tensor parallel weight sharing: dense decoders with fused qkv_proj / gate_up_proj."""
     # All Unsloth Zoo code licensed under LGPLv3
     text_config = getattr(config, "text_config", config)
     model_type = getattr(text_config, "model_type", "")
@@ -673,8 +666,7 @@ pass
 
 
 def _tp_group_equal_inputs(group, payload):
-    """Every rank's payload over the group's CPU group, and whether their first 3 fields (prompts, sampling
-    params, adapter ids) are all equal. The rest is carried, not compared: equal tensors pickle unequally."""
+    """Gather every rank's payload; compare only the first 3 fields, since equal tensors pickle unequally."""
     # All Unsloth Zoo code licensed under LGPLv3
     import pickle
     import torch.distributed as dist
@@ -685,15 +677,10 @@ def _tp_group_equal_inputs(group, payload):
 pass
 
 
-# Calls where the tp ranks brought different prompts and were concatenated, where they matched, and where the
-# sampling RNG was synced.
 TP_GROUP_GENERATE_CALLS = {"concatenated": 0, "same": 0, "rng_synced": 0, "diverged": 0}
 
 def _sync_tp_sampling_rng(group):
-    """vLLM draws unseeded sampling noise (and, on newer runners, per-request seeds) from the process RNGs on every
-    tp rank, so the ranks must start each generate from one state, else they pick different tokens and the shards
-    compute on different sequences. Trainers seed per process (TRL set_seed(device_specific = True)): take the tp
-    group's first rank's Python / NumPy / torch CPU / CUDA states. Other tp groups (dp replicas) keep their own."""
+    """Every tp rank samples from the group's first rank's RNG states, else the ranks pick different tokens."""
     # All Unsloth Zoo code licensed under LGPLv3
     if os.environ.get("UNSLOTH_VLLM_TP_SYNC_RNG", "1") == "0": return
     import random
@@ -714,7 +701,6 @@ pass
 
 
 def _check_tp_outputs_agree(group, outputs):
-    """The tp ranks of one engine must have generated the same tokens (else their shards diverged)."""
     # All Unsloth Zoo code licensed under LGPLv3
     if os.environ.get("UNSLOTH_VLLM_TP_CHECK", "1") == "0": return
     import hashlib
@@ -735,9 +721,7 @@ def _check_tp_outputs_agree(group, outputs):
 pass
 
 def _install_tp_group_generate(llm):
-    """The ranks of a tensor parallel engine must step on the same requests. A tensor parallel training model
-    feeds its tp ranks the same rows, so their prompts already match (one generate); otherwise (TRL colocate with
-    vllm_tensor_parallel_size) the prompts are gathered within the tp group, generated once and sliced back."""
+    """Make the tp ranks step on the same requests: one generate over the gathered prompts, sliced back per rank."""
     # All Unsloth Zoo code licensed under LGPLv3
     group = _vllm_tp_group()
     if group is None or getattr(llm.generate, "_unsloth_tp_group", False): return
@@ -2920,7 +2904,6 @@ def _get_vllm_state_dict(llm, return_state_dict = False, config = None, is_visio
 
     assert(config is not None)
 
-    # Tensor parallel engine: per-rank views of its shards, tagged with their placement (see _vllm_tp_proj_split).
     tp_group = _vllm_tp_group()
     if tp_group is not None:
         _check_vllm_tp_state_dict_model(vllm_internals, config, is_vision_model)
@@ -3095,9 +3078,9 @@ def _get_vllm_state_dict(llm, return_state_dict = False, config = None, is_visio
             else:
                 weight = qweight
             if tp_split in ("col", "row") and os.environ.get("UNSLOTH_VLLM_TP_ALIAS", "1") == "0":
-                weight = weight.clone()  # diagnostic: training holds its own shard copy, not vLLM's
+                weight = weight.clone()
             if tp_split == "vocab":
-                # Vocab parallel rows: training keeps its own whole copy (gathered here), not a view.
+                # Vocab parallel: a gathered whole copy, not a view.
                 weight = _gather_vllm_vocab_parallel(proj, qweight, tp_group)
             elif tp_split == "col":
                 rows = full_sizes[kk] if (slice_weights and getattr(proj, "output_sizes", None) is not None) \
@@ -4379,7 +4362,7 @@ def approximate_vllm_memory_usage(
     weight_bytes = None,
     extra_weight_bytes = 0, # e.g. a speculative draft model's weights, inside the same gpu_memory_utilization
     max_num_batched_tokens = 8192, # chunked prefill budget; sliding-window layers keep window + 2x this
-    tensor_parallel_size = 1, # per-rank estimate: each rank holds 1 / tp of the weights, LoRA and KV heads
+    tensor_parallel_size = 1, # per rank: 1 / tp of the weights, LoRA and KV heads
 ):
     # All Unsloth Zoo code licensed under LGPLv3
     # Gets approximate max model length and max num sequences
