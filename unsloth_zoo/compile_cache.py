@@ -50,6 +50,7 @@ _STATE = {
     "loaded_key": None,
     "hit": False,
     "model_keys": [],
+    "loaded_model_keys": [],
     "atexit_registered": False,
 }
 
@@ -537,10 +538,16 @@ def megacache_load(model_type, compile_kwargs = None, torch_compile_options = No
         _log("unavailable (needs torch >= 2.7); skipping")
         return False
 
+    previous_key = _STATE["loaded_key"] if _STATE["armed"] else None
     _register_model_key(
         _model_key(model_type, compile_kwargs or {}, torch_compile_options or {})
     )
     key = _bundle_key()
+    # A second model extends the key set: publish what already ran under the old key first, else a restart that runs the
+    # first model before registering the second looks up the old key, finds nothing and recompiles it.
+    if previous_key is not None and previous_key != key and _recorded_identities():
+        _save_key(previous_key, _STATE["loaded_model_keys"])
+    _STATE["loaded_model_keys"] = list(_STATE["model_keys"])
     directory, manifest_path = _bundle_paths(key)
     if manifest_path is None:
         _log("no trusted cache root; skipping")
@@ -586,11 +593,26 @@ def megacache_save():
     """Save at exit/on demand: union with the on-disk bundle, skip if unchanged; never raises."""
     if not (_STATE["armed"] and megacache_is_enabled() and _mega_cache_supported()):
         return False
-    # Only LOCAL_RANK (else RANK) 0 saves: one per node; shared roots rely on atomic replace.
-    if os.environ.get("LOCAL_RANK", os.environ.get("RANK", "0")) != "0":
-        return False
     key = _STATE["loaded_key"]
     if key is None:
+        return False
+    return _save_key(key, _STATE["model_keys"])
+pass
+
+
+def _rank_may_save():
+    # Every rank saves: a pipeline stage or any rank that compiled graphs rank 0 never did would otherwise recompile them
+    # on each restart. The per-key lock serialises savers and a rank that adds nothing new skips the write, so symmetric
+    # DDP / TP ranks cost one bundle read each. UNSLOTH_MEGA_CACHE_RANK0_ONLY=1 restores the LOCAL_RANK (else RANK) 0 gate.
+    if os.environ.get("UNSLOTH_MEGA_CACHE_RANK0_ONLY", "0") == "1":
+        return os.environ.get("LOCAL_RANK", os.environ.get("RANK", "0")) == "0"
+    return True
+pass
+
+
+def _save_key(key, model_keys):
+    """Save this process's recorded artifacts under ``key``; never raises."""
+    if not _rank_may_save():
         return False
     try:
         import torch
@@ -605,14 +627,14 @@ def megacache_save():
         with _key_lock(directory) as may_save:
             if not may_save:
                 return False
-            return _save_locked(torch, key, directory, manifest_path)
+            return _save_locked(torch, key, directory, manifest_path, model_keys)
     except Exception as error:
         _log(f"save failed ({error})")
         return False
 pass
 
 
-def _save_locked(torch, key, directory, manifest_path):
+def _save_locked(torch, key, directory, manifest_path, model_keys):
     """Body of ``megacache_save`` run under the per-key lock."""
     # Fold the on-disk bundle into the manager before serializing so a partial run cannot narrow it (union semantics; see _merge_recorded_artifacts).
     _, existing = _read_disk_bundle(directory, manifest_path)
@@ -655,7 +677,7 @@ def _save_locked(torch, key, directory, manifest_path):
         "sha256": new_sha,
         "bundle": bundle_name,
         "env": _environment_fingerprint(),
-        "models": _STATE["model_keys"],
+        "models": model_keys,
     }
     temporary_manifest = f"{manifest_path}.tmp.{os.getpid()}"
     with open(temporary_manifest, "w") as file:
