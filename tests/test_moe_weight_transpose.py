@@ -134,3 +134,65 @@ def test_gpu_gradient_matches_torch(monkeypatch):
         (fn(w).float() * g.float()).sum().backward()
         grads.append(w.grad)
     assert torch.equal(grads[0], grads[1]) and grads[0].stride() == grads[1].stride()
+
+
+def _spy_launch(monkeypatch):
+    # The raw launch fills a fresh empty tensor outside dispatch: a tracer records only the empty.
+    calls = []
+
+    def launch(w):
+        calls.append(w.shape)
+        return torch.empty(w.shape[0], w.shape[2], w.shape[1], dtype = w.dtype, device = w.device)
+
+    monkeypatch.setattr(mwt, "_triton_transpose_applies", lambda w: True)
+    monkeypatch.setattr(mwt, "_launch", launch)
+    _reset()
+    return calls
+
+
+def test_make_fx_records_the_torch_copy(monkeypatch):
+    from torch.fx.experimental.proxy_tensor import make_fx
+    calls = _spy_launch(monkeypatch)
+    gm = make_fx(mwt.transpose_expert_bank)(torch.randn(2, 3, 5))
+    assert calls == []
+    w = torch.randn(2, 3, 5)
+    assert torch.equal(gm(w), w.transpose(-2, -1).contiguous())
+    _reset()
+
+
+def test_jit_trace_records_the_torch_copy(monkeypatch):
+    calls = _spy_launch(monkeypatch)
+    traced = torch.jit.trace(mwt.transpose_expert_bank, (torch.randn(2, 3, 5),), check_trace = False)
+    assert calls == [] and not mwt._TRITON_TRANSPOSE_FAILED
+    w = torch.randn(2, 3, 5)
+    assert torch.equal(traced(w), w.transpose(-2, -1).contiguous())
+    _reset()
+
+
+def test_functorch_transform_takes_the_torch_copy(monkeypatch):
+    calls = _spy_launch(monkeypatch)
+    w = torch.randn(4, 2, 3, 5)
+    out = torch.vmap(mwt.transpose_expert_bank)(w)
+    assert calls == [] and torch.equal(out, w.transpose(-2, -1).contiguous())
+    _reset()
+
+
+def test_device_context_still_launches(monkeypatch):
+    calls = _spy_launch(monkeypatch)
+    with torch.device("cpu"):
+        mwt.transpose_expert_bank(torch.randn(2, 3, 5))
+    assert calls == [(2, 3, 5)]
+    _reset()
+
+
+@pytest.mark.skipif(not _GPU, reason = "needs a CUDA / HIP GPU and Triton")
+def test_negative_view_takes_the_torch_copy(monkeypatch):
+    monkeypatch.setenv("UNSLOTH_MOE_TRITON_TRANSPOSE", "1")
+    _reset()
+    src = torch.randn(2, 32, 48, device = "cuda")
+    w = torch._neg_view(src)
+    assert w.is_neg() and not mwt._triton_transpose_applies(w)
+    out = mwt.transpose_expert_bank(w)
+    assert torch.equal(out, (-src).transpose(-2, -1).contiguous())
+    assert mwt.MOE_WEIGHT_TRANSPOSE_STATS == {"triton": 0, "torch": 1}
+    _reset()
