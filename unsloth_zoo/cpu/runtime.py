@@ -102,8 +102,7 @@ ratio = best(torch.bfloat16) / max(best(None), 1e-9)
 print("UNSLOTH_BF16_RATIO=%.4f" % ratio)
 print("UNSLOTH_BF16_FAST=" + str(int(ratio < 1.5)))
 """
-# Only a clear answer is kept on disk: native bf16 measures 0.25-0.5x fp32, the reference fallback 30-200x, so a ratio
-# between these bounds is a noisy run (a loaded host) that decides this process only.
+# Native bf16 measures 0.25-0.5x fp32, the fallback 30-200x: a ratio between these bounds is noise and is not cached.
 _PROBE_CACHE_RATIO_BOUNDS = (1.0, 3.0)
 _BF16_PROBE_TIMEOUT = 180
 _ILLEGAL_INSTRUCTION_CODES = (132, -4, 0xC000001D, -1073741795)
@@ -115,8 +114,6 @@ _PROBE_CACHE_MAX = 64
 
 
 def _probe_cache_path():
-    """~/.cache/unsloth/cpu_bf16_probe.json (UNSLOTH_CPU_PROBE_CACHE_DIR moves it), or None when disabled
-    (UNSLOTH_CPU_PROBE_CACHE=0) or there is no usable home directory."""
     if os.environ.get("UNSLOTH_CPU_PROBE_CACHE", "").strip().lower() in ("0", "false", "no", "off"):
         return None
     root = os.path.expanduser(os.environ.get("UNSLOTH_CPU_PROBE_CACHE_DIR", "").strip())
@@ -130,7 +127,6 @@ def _probe_cache_path():
 
 
 def _probe_cache_key():
-    """What the verdict depends on: the interpreter and torch the child runs, the CPU, and the probe itself."""
     import hashlib
     import json
     import sys
@@ -145,7 +141,7 @@ def _probe_cache_key():
     system = platform.system()
     cpu = ""
     if system == "Windows":
-        cpu = os.environ.get("PROCESSOR_IDENTIFIER", "").strip() or platform.processor()  # family, model, stepping
+        cpu = os.environ.get("PROCESSOR_IDENTIFIER", "").strip() or platform.processor()
     elif system == "Darwin":
         try:
             import subprocess
@@ -182,7 +178,7 @@ def _probe_cache_read(path):
     try:
         with open(path, "r", encoding = "utf-8") as f:
             data = json.load(f)
-    except Exception:  # missing, unreadable or corrupt: probe as if there were no cache
+    except Exception:
         return {}
     return data if isinstance(data, dict) else {}
 
@@ -195,8 +191,7 @@ def _probe_cache_lookup(path, key):
 
 
 def _probe_cache_store(path, key, fast, illegal_instruction):
-    """Atomic (temporary file + os.replace), so concurrent first runs never leave a torn file; two writers at once can
-    drop each other's new entry, which only costs a later probe. Any failure (read-only dir, full disk) is ignored."""
+    """Atomic via os.replace; concurrent writers may drop each other's entry, which only costs a later probe."""
     import json
     import tempfile
     tmp = None
@@ -227,12 +222,8 @@ def _bf16_autocast_is_fast():
     """Probes bf16 autocast matmul vs fp32: native bf16 (AVX512-BF16, AMX, Arm BF16 via oneDNN or ACL) runs 2-3x faster,
     the reference fallback 30-200x slower; a 1.5x threshold separates them. Only reached where /proc/cpuinfo is
     unreadable (Windows, macOS). The probe runs in a short child process (once: cpu_bf16_supported is cached), so a
-    crash, a timeout or any failure means bf16 is not fast and training stays fp32.
-
-    Every import of unsloth on such a CPU-only host asks, and each new process (Studio workers) would pay a second
-    torch import plus the benchmark, so settled answers (a verdict with a clear speed ratio, or an illegal-instruction
-    crash) are kept on disk, keyed by interpreter, torch, CPU and probe. Timeouts, spawn errors, other failures and
-    ratios too close to the threshold to trust are not. UNSLOTH_CPU_PROBE_CACHE=0 turns the disk cache off."""
+    crash, a timeout or any failure means bf16 is not fast and training stays fp32. Settled answers are kept on disk
+    across processes (UNSLOTH_CPU_PROBE_CACHE=0 disables, UNSLOTH_CPU_PROBE_CACHE_DIR moves it)."""
     try:
         path = _probe_cache_path()
         key = _probe_cache_key() if path is not None else None
@@ -255,8 +246,7 @@ def _bf16_autocast_is_fast():
 
 
 def _run_bf16_probe():
-    """(fast, illegal_instruction, settled) when the child answered, None when it did not (timeout, spawn error, other
-    failures), which reads as not fast. Only settled answers (a clear ratio, an illegal instruction) are cached."""
+    """(fast, illegal_instruction, settled), or None when the child gave no verdict."""
     import subprocess
     import sys
     import tempfile
