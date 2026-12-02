@@ -279,7 +279,8 @@ def _frozen_bf16_wanted(frozen_env):
 def _unquantized_load_dtype(model_name, dtype, auto_dtype, frozen_env, config = None, **kwargs):
     if auto_dtype:
         stored = _config_dtype(config) if config is not None else _checkpoint_dtype(model_name, **kwargs)
-        return (stored if stored is not None and stored != torch.float16 else dtype), False
+        # Unknown: transformers reads it off the weights, so None (size unknown, no refusal).
+        return (None if stored is None else dtype if stored == torch.float16 else stored), False
     if dtype == torch.float32 and _frozen_bf16_wanted(frozen_env) \
             and _checkpoint_dtype(model_name, **kwargs) == torch.bfloat16:
         return torch.bfloat16, True
@@ -324,7 +325,7 @@ def _no_cpu_4bit_message(model_name, dtype, frozen_mixed, token, revision, trust
             installed = False
         why = ("bitsandbytes is not installed (pip install bitsandbytes for 4-bit on CPU)" if not installed
                else "bitsandbytes 4-bit does not work on this CPU")
-    size, available = (None, None) if not refuse else \
+    size, available = (None, None) if not refuse or dtype is None else \
         _fallback_weight_bytes(model_name, dtype, frozen_mixed, token, revision, trust_remote_code, **kwargs)
     if size is not None and available is not None and size > available:
         label = "bfloat16 / float32" if frozen_mixed else str(dtype).replace("torch.", "")

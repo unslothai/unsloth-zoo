@@ -403,3 +403,11 @@ def test_auto_dtype_reads_an_explicit_configs_dtype(tmp_path, monkeypatch):
     monkeypatch.setattr(loader, "cpu_bf16_supported", lambda: True)
     with pytest.raises(_Captured):
         loader.FastCPUModel.from_pretrained(path, load_in_4bit = True, dtype = "auto", config = config)
+
+
+def test_auto_dtype_without_a_config_dtype_never_refuses(tmp_path, monkeypatch):
+    # No dtype in the config: transformers reads the weights' dtype, which the config cannot tell.
+    loader = _refusal_setup(monkeypatch, 1)
+    monkeypatch.setattr(loader, "cpu_bf16_supported", lambda: False)
+    with pytest.raises(_Captured):
+        loader.FastCPUModel.from_pretrained(_write(tmp_path), load_in_4bit = True, dtype = "auto")
