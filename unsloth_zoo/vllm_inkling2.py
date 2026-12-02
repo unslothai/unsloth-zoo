@@ -132,20 +132,14 @@ def inkling2_engine_args(config, is_vision_model = False):
 pass
 
 
-# vLLM 0.35 caps torch's allocator splitting at 21 MB while it loads the weights and runs profile_run, so a freed
-# multi-GiB MoE workspace stays releasable. On Inkling 2 that cap makes each temporary above 21 MB take its own
-# segment: reserved memory grows by several MB per batched token and the startup peak can pass the requested
-# budget several times over. 512 MB still keeps the multi-GiB blocks unsplit, so they stay releasable.
+# vLLM 0.35 caps allocator splitting at 21 MB during load_model / profile_run; on Inkling 2 each larger temporary
+# then takes its own segment and the startup peak overshoots the budget. 512 MB still keeps multi-GiB blocks unsplit.
 INKLING2_PROFILE_MAX_SPLIT_MB = 512
 
 
 @contextlib.contextmanager
 def inkling2_profile_split_scope(config):
-    """Raise vLLM's startup allocator split cap to INKLING2_PROFILE_MAX_SPLIT_MB for an Inkling 2 engine.
-
-    Only touches vLLM's module default while the engine starts (in-process engines read it in load_model and
-    profile_run), never a smaller user value, and restores it on exit. UNSLOTH_INKLING2_PROFILE_SPLIT=0 skips it.
-    """
+    """In-process engines only; restores vLLM's module default on exit. UNSLOTH_INKLING2_PROFILE_SPLIT=0 skips it."""
     gpu_worker = None
     old = None
     if is_inkling2_config(config) and os.environ.get("UNSLOTH_INKLING2_PROFILE_SPLIT", "1") != "0":

@@ -8145,7 +8145,6 @@ def load_vllm(
             reduces_before = _EXTERNAL_LAUNCHER_MEMORY_REDUCES
             loaded = False
             try:
-                # Inkling 2: a larger allocator split cap while vLLM profiles (unsloth_zoo/vllm_inkling2.py).
                 with inkling2_profile_split_scope(config):
                     if use_async:
                         llm = AsyncLLMEngine.from_engine_args(AsyncEngineArgs(**engine_args))

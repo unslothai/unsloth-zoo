@@ -288,7 +288,7 @@ def test_profile_split_scope_leaves_other_models_kill_switch_and_larger_caps(mon
     worker._MAX_SPLIT_SIZE_MB = 1024
     with ink.inkling2_profile_split_scope(_config()):
         assert worker._MAX_SPLIT_SIZE_MB == 1024
-    worker._MAX_SPLIT_SIZE_MB = None  # a vLLM without the module default: nothing to raise
+    worker._MAX_SPLIT_SIZE_MB = None
     with ink.inkling2_profile_split_scope(_config()):
         assert worker._MAX_SPLIT_SIZE_MB is None
 
