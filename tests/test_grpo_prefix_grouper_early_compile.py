@@ -87,6 +87,7 @@ def _run(model, build_calls, min_saved = 0, **overrides):
     ns = {
         "os": rr.os, "torch": torch,
         "_pg_engage": True,
+        "_pg_real_mask": None,
         "_pg_funcs": (_builder(build_calls), lambda model = None: True, lambda: True, lambda: 0.7, 5.0),
         "trainer": SimpleNamespace(num_generations = G, processing_class = SimpleNamespace(pad_token_id = PAD_ID)),
         "unwrapped_model": model,
