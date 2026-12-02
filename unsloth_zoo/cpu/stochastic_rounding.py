@@ -27,9 +27,8 @@ seed, alike on replicas and after a resume, and never torch's single-threaded CP
 
 DTensor weights step their local shard; their noise index mixes in the shard's start, so replicas round alike and shards draw different noise.
 
-Moments are float32: bfloat16 ones round 0.999 * v back to v, so the variance never decays. torch's load_state_dict
-casts a bfloat16 weight's moments to bfloat16; the float32 ones a checkpoint holds are put back after the load, so a
-resume steps exactly as uninterrupted training. bfloat16 moments (older checkpoints) are upcast at the next step.
+Moments are float32: bfloat16 ones round 0.999 * v back to v, so the variance never decays. A checkpoint's float32
+moments survive load_state_dict's bfloat16 cast; bfloat16 ones (older checkpoints) are upcast at the next step.
 UNSLOTH_CPU_SR_BF16_MOMENTS=1 keeps bfloat16.
 
 UNSLOTH_BF16_STOCHASTIC_ROUNDING=0 keeps round to nearest (the switch the GPU route reads).
@@ -223,9 +222,8 @@ def _upcast_moments(state):
 
 
 def _keep_float32_moments(optimizer, state_dict):
-    """load_state_dict pre-hook: torch casts every moment to its weight's dtype, so a CPU bfloat16 weight's float32
-    moments would come back rounded to bfloat16 (upcasting them later is too late). Note the float32 ones, mapped to
-    their weights the way torch maps them, for the post-hook to put back."""
+    """load_state_dict pre-hook: torch rounds a CPU bfloat16 weight's float32 moments to bfloat16 (too late to upcast
+    later); note them, mapped to weights as torch maps them, for the post-hook."""
     optimizer.__dict__.pop("_unsloth_cpu_sr_loaded_moments", None)
     if not _float32_moments():
         return None

@@ -132,8 +132,6 @@ def test_overflowing_step_skips_float32_moments():
 @pytest.mark.parametrize("native_on", [False, True])
 @pytest.mark.parametrize("amsgrad", [False, True])
 def test_resume_keeps_the_checkpoints_float32_moments(native_on, amsgrad, monkeypatch):
-    """torch's load_state_dict casts a bfloat16 weight's moments to bfloat16: a resume must step exactly as
-    uninterrupted training, moments and weights alike."""
     _native_or_skip(native_on, monkeypatch)
     import copy
 
