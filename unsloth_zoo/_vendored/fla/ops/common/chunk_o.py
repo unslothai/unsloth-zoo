@@ -19,6 +19,7 @@ from fla.utils import (
     IS_NVIDIA,
     IS_NVIDIA_BLACKWELL,
     IS_NVIDIA_HOPPER,
+    IS_TF32_SUPPORTED,
     TRITON_ABOVE_3_4_0,
     TRITON_ABOVE_3_7_1,
     TRITON_ABOVE_3_8_0,
@@ -42,6 +43,9 @@ def _any_visible_blackwell():
 
 BLACKWELL_8_WARP_RACE = (IS_NVIDIA_BLACKWELL or _any_visible_blackwell()) and not TRITON_ABOVE_3_8_0
 CHUNK_BWD_DV_LOCAL_NUM_WARPS = [2, 4] if BLACKWELL_8_WARP_RACE else NUM_WARPS
+
+# Unsloth: from fla 6486267, for the gated dq / dk dots in chunk_bwd_kernel_dqkwg.
+DOT_PRECISION = tl.constexpr('tf32x3' if IS_TF32_SUPPORTED else 'ieee')
 
 
 # Unsloth: per-device Hopper probe for the fla #640 tile workaround below.
@@ -378,9 +382,9 @@ def chunk_bwd_kernel_dqkwg(
 
         b_ds = tl.where(m_A, b_ds * exp2(b_g[:, None] - b_g[None, :]), 0) * scale
         b_ds = b_ds.to(b_k.dtype)
-        # [BT, BK]
-        b_dq += tl.dot(b_ds, b_k)
-        b_dk += tl.dot(tl.trans(b_ds), b_q)
+        # Unsloth: tf32 rounding breaks the diagonal QK cancellation in dg under strong fp32 decay.
+        b_dq += tl.dot(b_ds, b_k, input_precision=DOT_PRECISION)
+        b_dk += tl.dot(tl.trans(b_ds), b_q, input_precision=DOT_PRECISION)
 
         b_dg = tl.sum(b_dq * b_q, axis=1) - tl.sum(b_dk * b_k, axis=1)
 

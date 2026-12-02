@@ -433,6 +433,11 @@ modifications =
       458896 B), so the GDN backward raised OutOfResources. A call whose
       operands are all 16-bit, or whose V fits one block, autotunes over the
       same candidates as before.
+    - Modified by Unsloth in ops/common/chunk_o.py (inline "Unsloth:" comment,
+      from fla 6486267): the gated (USE_G) dq / dk dots of chunk_bwd_kernel_dqkwg
+      use input_precision tf32x3 (ieee without TF32), so fp32 q / k keep the
+      diagonal QK cancellation in dg under strong decay. 16-bit operands are
+      unaffected.
     - Modified by Unsloth in ops/utils/cache.py (inline "Unsloth:" comment):
       fla_cache_autotune passes warmup / rep / do_bench to Triton's Autotuner
       only where its signature takes them (Triton 3.0, the torch 2.4 floor, has
