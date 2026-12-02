@@ -454,10 +454,12 @@ def test_the_default_4bit_config_is_still_nf4(tmp_path, monkeypatch):
     assert passed.bnb_4bit_quant_type == "nf4" and passed.bnb_4bit_use_double_quant is True
 
 
-def test_a_caller_8bit_config_says_it_loads_16bit(tmp_path, monkeypatch):
+@pytest.mark.parametrize("load_in_4bit", [True, False])
+def test_a_caller_8bit_config_says_it_loads_16bit(tmp_path, monkeypatch, load_in_4bit):
     import transformers
 
-    passed, printed = _captured_quantization(monkeypatch, _write(tmp_path), load_in_4bit = False,
+    monkeypatch.setenv("UNSLOTH_CPU_LOAD_IN_4BIT", "1")
+    passed, printed = _captured_quantization(monkeypatch, _write(tmp_path), load_in_4bit = load_in_4bit,
                                              quantization_config = transformers.BitsAndBytesConfig(load_in_8bit = True))
     assert passed is None
     assert any("8-bit loading is not supported on CPU" in line for line in printed), printed

@@ -1131,10 +1131,14 @@ class FastCPUModel:
         # Read before _pop_gpu_loader_kwargs: a gguf_file GgufConfig is not GPU-only.
         caller_gguf_config = kwargs.get("quantization_config") if kwargs.get("gguf_file") and \
             type(kwargs.get("quantization_config")).__name__ == "GgufConfig" else None
-        # A caller's bitsandbytes 4-bit config (FP4, its own double quant / skip list) is the 4-bit load, as on GPU:
-        # never replaced by the default NF4 one, nor dropped when load_in_4bit = False.
+        # As on GPU, a caller's bitsandbytes config overrides load_in_4bit / load_in_8bit: its 4-bit one (FP4, own
+        # double quant / skip list) is the load, never the default NF4; 8-bit loads 16-bit on CPU.
         caller_quantization = kwargs.get("quantization_config")
         caller_bnb_4bit = _bnb_4bit_config(caller_quantization)
+        if caller_bnb_4bit is not None:
+            load_in_4bit, load_in_8bit = True, False
+        elif _bnb_8bit_config(caller_quantization):
+            load_in_4bit, load_in_8bit = False, True
         # Full finetuning on a native-bf16 CPU: True keeps float32 master weights, False bfloat16 weights; unset (and no
         # dtype) picks float32 when its training state fits in RAM.
         float32_mixed_precision = kwargs.get("float32_mixed_precision", None)
@@ -1144,7 +1148,7 @@ class FastCPUModel:
         return_logits = kwargs.pop("return_logits", False)
         # A separate tokenizer repo, as FastLanguageModel accepts on GPU; never a model kwarg.
         tokenizer_name = kwargs.pop("tokenizer_name", None) or model_name
-        if load_in_8bit or _bnb_8bit_config(caller_quantization):
+        if load_in_8bit:
             _print("8-bit loading is not supported on CPU, loading 16-bit weights instead.")
         if token is None:
             token = os.environ.get("HF_TOKEN")
@@ -1161,8 +1165,7 @@ class FastCPUModel:
         dtype = torch.float32 if master_fp32 else _resolve_dtype(None if auto_dtype else dtype)
 
         # 4-bit only where bitsandbytes' CPU backend really runs; full finetuning never quantizes.
-        use_4bit = (bool(load_in_4bit) or caller_bnb_4bit is not None) and not load_in_8bit and not load_in_16bit \
-            and not full_finetuning
+        use_4bit = bool(load_in_4bit) and not load_in_8bit and not load_in_16bit and not full_finetuning
         if use_4bit and kwargs.get("gguf_file"):
             # transformers refuses a BitsAndBytesConfig beside a GGUF, whose weights are unpacked at load anyway.
             _print("`gguf_file` weights are dequantized at load, so load_in_4bit is ignored.")
