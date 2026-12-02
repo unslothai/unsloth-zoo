@@ -94,7 +94,7 @@ def _launch(w):
     with torch.cuda.device(w.device):
         _transpose_last2_kernel[grid](
             w, out, R, C, w.stride(0), w.stride(1),
-            BLOCK_R = _BLOCK, BLOCK_C = _BLOCK, num_warps = _NUM_WARPS,
+            BLOCK_R = _BLOCK, BLOCK_C = _BLOCK, num_warps = _NUM_WARPS, enable_fp_fusion = True,
         )
     return out
 
