@@ -235,6 +235,12 @@ def test_compile_probe_reports_dynamo_disabled(monkeypatch):
         loader._cpu_compile_unavailable.cache_clear()
 
 
+def _host(monkeypatch, apple):
+    import platform
+    monkeypatch.setattr(sys, "platform", "darwin" if apple else "linux")
+    monkeypatch.setattr(platform, "machine", lambda: "arm64" if apple else "x86_64")
+
+
 @pytest.mark.parametrize("step_s, steps_left, expected", [
     (8.0, 58, False),     # Qwen3-0.6B notebook (60 steps): under the 100-step floor, whatever the saving
     (30.0, 98, False),    # slow steps still stay eager under the floor (84 s "saved" > 45 s)
@@ -245,6 +251,7 @@ def test_compile_probe_reports_dynamo_disabled(monkeypatch):
 ])
 def test_compile_gate_arithmetic(monkeypatch, step_s, steps_left, expected):
     from unsloth_zoo.cpu import trainer
+    _host(monkeypatch, apple = False)
     monkeypatch.delenv("UNSLOTH_CPU_COMPILE_COST_S", raising = False)
     monkeypatch.delenv("UNSLOTH_CPU_COMPILE_SAVING", raising = False)
     worth, saved, cost = trainer._compile_worth_it(step_s, steps_left)
@@ -253,9 +260,29 @@ def test_compile_gate_arithmetic(monkeypatch, step_s, steps_left, expected):
     assert trainer._compile_worth_it(step_s, steps_left)[0] is (steps_left >= 100 and 0.07 * step_s * steps_left > 10)
 
 
+@pytest.mark.parametrize("step_s, steps_left, apple, expected", [
+    (0.76, 298, True, True),      # Qwen3-0.6B, M5 Max: compile measured faster
+    (0.38, 298, True, True),      # Gemma 3 270M: 7.9 s saved > 7 s
+    (0.76, 58, True, False),      # under the 100-step floor
+    (0.38, 58, True, False),
+    (0.38, 200, True, False),     # 5.3 s saved < 7 s
+    (0.76, 298, False, False),    # off Apple Silicon: 45 s
+])
+def test_compile_gate_apple_silicon_cost(monkeypatch, step_s, steps_left, apple, expected):
+    from unsloth_zoo.cpu import trainer
+    monkeypatch.delenv("UNSLOTH_CPU_COMPILE_COST_S", raising = False)
+    monkeypatch.delenv("UNSLOTH_CPU_COMPILE_SAVING", raising = False)
+    _host(monkeypatch, apple)
+    worth, saved, cost = trainer._compile_worth_it(step_s, steps_left)
+    assert worth is expected and cost == (7.0 if apple else 45.0)
+    monkeypatch.setenv("UNSLOTH_CPU_COMPILE_COST_S", "100")
+    assert trainer._compile_worth_it(step_s, steps_left)[0] is False
+
+
 def test_compile_gate_saving_shrinks_with_width(monkeypatch):
     from types import SimpleNamespace
     from unsloth_zoo.cpu import trainer
+    _host(monkeypatch, apple = False)
     monkeypatch.delenv("UNSLOTH_CPU_COMPILE_SAVING", raising = False)
     monkeypatch.delenv("UNSLOTH_CPU_COMPILE_COST_S", raising = False)
     model = lambda hidden: SimpleNamespace(config = SimpleNamespace(hidden_size = hidden))  # noqa: E731
