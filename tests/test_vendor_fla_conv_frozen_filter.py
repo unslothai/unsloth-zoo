@@ -147,7 +147,7 @@ def test_frozen_filter_backward_matches_subprocess():
 
 
 def _need_filter_grad_from_source():
-    # The helper's own source, run outside fla (the module imports need CUDA + the vendored injection).
+    # Exec the helper alone: importing ops.py needs CUDA + the vendored injection.
     src = (CONV / "triton" / "ops.py").read_text(encoding = "utf-8")
     fn = next(n for n in ast.parse(src).body if isinstance(n, ast.FunctionDef) and n.name == "_need_filter_grad")
     import torch
@@ -181,7 +181,6 @@ def test_frozen_filter_backward_compiles_fullgraph():
     w = torch.randn(8)  # frozen filter
     compiled(x, w).backward()
     assert torch.equal(x.grad, w.expand(4, 8))
-    # Eager still counts the frozen-filter backward.
     x.grad = None
     step(x, w).backward()
     assert ns["FROZEN_FILTER_BWD_CALLS"] == 1
