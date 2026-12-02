@@ -99,6 +99,7 @@ def test_compile_layers_finds_gemma3_text_decoder(monkeypatch):
 def test_cpu_compile_auto_compiles_and_matches_eager(monkeypatch):
     """Default (unset) marks a dense model for compile; compiled fp32 loss / grads equal eager."""
     from unsloth_zoo.cpu import loader
+    monkeypatch.setattr(loader, "_windows_host", lambda: False)
     if loader._cpu_compile_unavailable() is not None:
         pytest.skip("no C++ toolchain for Inductor here")
     from peft import LoraConfig, get_peft_model
@@ -248,6 +249,7 @@ def _gate_run(monkeypatch, tmp_path, max_steps, cost):
     from transformers import TrainingArguments
     from unsloth_zoo.cpu import loader, trainer
     monkeypatch.delenv("UNSLOTH_CPU_COMPILE", raising = False)
+    monkeypatch.setattr(loader, "_windows_host", lambda: False)  # the gate itself is what is tested
     monkeypatch.setenv("UNSLOTH_CPU_COMPILE_COST_S", str(cost))
     compiled = []
     monkeypatch.setattr(loader, "compile_cpu_layers", lambda model, explicit = False: compiled.append(model) or 1)
