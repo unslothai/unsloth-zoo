@@ -293,7 +293,7 @@ def _two_groups(kwargs, steps, native_on, monkeypatch, threads, moments = "bf16"
             p.grad = (torch.randn(p.shape, generator = gg) * 1e-3).to(torch.bfloat16)
         opt.step()
     assert opt._unsloth_cpu_sr_weights == len(params)
-    calls = (4 if moments == "mixed" else 2) * steps  # one native call per group and moment dtype
+    calls = (4 if moments == "mixed" else 2) * steps
     assert opt.__dict__.get("_unsloth_cpu_sr_native_calls", 0) == (calls if native_on else 0)
     return params, opt
 
@@ -324,14 +324,12 @@ def test_native_step_is_bit_identical_to_the_eager_step(kwargs, threads, moments
 
 @pytest.mark.parametrize("native_on", [False, True], ids = ["eager", "native"])
 def test_float32_moments_decay_and_match_float32_adamw(native_on, monkeypatch):
-    """bfloat16 moments round to nearest: at beta2 = 0.999, 0.999 v is within half a spacing of v and v never decays.
-    float32 moments step as float32 AdamW does (the bfloat16 gradient upcasts exactly)."""
     if native_on:
         _native()
     monkeypatch.setenv("UNSLOTH_CPU_SR_NATIVE", "1" if native_on else "0")
     n, steps = sr._CHUNK + 4099, 1000
     p = torch.nn.Parameter((torch.randn(n) * 0.02).to(torch.bfloat16))
-    q = torch.nn.Parameter(p.detach().float().clone())  # float32 AdamW reference for the moments
+    q = torch.nn.Parameter(p.detach().float().clone())
     kwargs = dict(lr = 1e-6, betas = (0.9, 0.999), eps = 1e-8, weight_decay = 0.0)
     opt, ref = torch.optim.AdamW([p], fused = True, **kwargs), torch.optim.AdamW([q], **kwargs)
     _float32_state(opt, p, False)
@@ -353,7 +351,6 @@ def test_float32_moments_decay_and_match_float32_adamw(native_on, monkeypatch):
     assert v.dtype == torch.float32
     assert abs(v.mean().item() - 0.999 ** (steps + 1)) < 1e-3
     assert torch.equal(v, ref.state[q]["exp_avg_sq"]) and torch.equal(opt.state[p]["exp_avg"], ref.state[q]["exp_avg"])
-    # the weight is float32 AdamW's to within one bfloat16 spacing
     assert ((p.detach().float() - q.detach()).abs() <= q.detach().abs() * ULP_ONE).all()
 
 

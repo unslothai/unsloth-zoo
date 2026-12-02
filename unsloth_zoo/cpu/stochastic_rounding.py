@@ -27,9 +27,7 @@ seed, alike on replicas and after a resume, and never torch's single-threaded CP
 
 DTensor weights step their local shard; their noise index mixes in the shard's start, so replicas round alike and shards draw different noise.
 
-float32 moments (all of a weight's moments float32, as Unsloth's CPU optimizer step keeps them) take the same step with
-the gradient upcast per chunk and a float32 update: bfloat16 moments round to nearest, so at beta2 = 0.999 the variance
-never decays (0.999 v is within half a bfloat16 spacing of v).
+all-float32 moments step in float32: bfloat16 moments round to nearest, so at beta2 = 0.999 the variance never decays.
 
 UNSLOTH_BF16_STOCHASTIC_ROUNDING=0 keeps round to nearest (the switch the GPU route reads).
 """
@@ -118,12 +116,11 @@ def _same_layout(p, g):
     return same and _local(g).shape == _local(p).shape
 
 
-# Moments may be float32 (both _step_group_native and _step_bf16_weight); callers check this before keeping them so.
+# Both step paths take float32 moments; callers check this before keeping them.
 FLOAT32_MOMENTS = True
 
 
 def _moment_dtype(state):
-    """The dtype every moment present in state shares (bfloat16 when none exists yet), else None."""
     dtypes = {value.dtype for key in ("exp_avg", "exp_avg_sq", "max_exp_avg_sq")
               if torch.is_tensor(value := state.get(key))}
     if not dtypes:
@@ -244,8 +241,6 @@ def _step_group_native(optimizer, params, indices, group, seed):
 
 @torch.no_grad()
 def _step_bf16_weight(optimizer, p, index, group, seed):
-    """One AdamW update of bfloat16 weight p, rounded stochastically; bfloat16 moments are rounded to nearest by
-    torch's fused kernel as before, float32 moments are stepped in float32 from the upcast gradient."""
     state = _init_state(optimizer, p, group)
     amsgrad = bool(group.get("amsgrad", False))
     step = state["step"]
@@ -331,7 +326,7 @@ def enable_cpu_bf16_stochastic_rounding(optimizer, seed = 3407):
                 params = [p for p in group["params"] if _tracked(p, optimizer.state.get(p, {}))]
                 if not params:
                     continue
-                # One native call per moment dtype (it takes all bfloat16 or all float32 moments).
+                # The native step takes one moment dtype per call.
                 for dtype in (torch.bfloat16, torch.float32):
                     same = [p for p in params if _moment_dtype(optimizer.state.get(p, {})) == dtype]
                     if same and not _step_group_native(optimizer, same, indices, group, seed):
