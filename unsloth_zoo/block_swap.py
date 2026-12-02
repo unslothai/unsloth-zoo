@@ -659,6 +659,22 @@ def _graph_task_id():
     return get() if get is not None else -1
 
 
+# Plain tensor attributes of a packed expert stack (scales the stack decodes with), not parameters of their own.
+_STACK_COMPANIONS = ("packed_scales", "packed_global", "mxfp4_scales")
+
+
+def _place_companions(p, device):
+    """Swaps move a stack's `.data` only: put its companions on the card it runs on now. Left on the host, the
+    first call moves them (a graph break in a compiled forward), so the checkpoint recompute runs another graph
+    and saves its tensors in another order (CheckpointError)."""
+    if device is None or device.type in ("cpu", "meta"):
+        return
+    for name in _STACK_COMPANIONS:
+        t = p.__dict__.get(name)
+        if isinstance(t, torch.Tensor) and t.device != device and t.device.type != "meta":
+            setattr(p, name, t.to(device))
+
+
 def _swappable(module):
     kept = {id(p) for m in module.modules() if getattr(m, "_unsloth_host_kept", False) for p in m.parameters()}
     out = []
@@ -693,6 +709,7 @@ class _Block:
             index[id(p)] = len(self.params)
             self.params.append(p)
             self.devices.append(device if p.data.device.type in ("cpu", "meta") else p.data.device)
+            _place_companions(p, torch.device(self.devices[-1]))
         self.index = index
         refs = [_disk().disk_ref(p) if getattr(p, "_unsloth_disk", None) is not None else None for p in self.params]
         # Small 1-D weights (norms, biases) go last, in every block alike so identical layers share one slot
