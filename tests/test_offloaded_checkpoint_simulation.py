@@ -289,12 +289,30 @@ def test_offloaded_shim_now_agrees_with_unsloth_checkpoint(gc_module):
             torch.testing.assert_close(got, want)
 
 
-def test_plain_shim_still_ignores_the_flag_as_documented(gc_module):
-    """Unsloth_Gradient_Checkpointer has no such slot, so it redraws the mask; deliberate per _TORCH_CHECKPOINT_KEYWORDS_LITERAL and now the only shim like that."""
+def test_plain_shim_preserves_rng_state_like_torch(gc_module):
+    """unsloth_gradient_checkpoint replays the forward's dropout mask, as torch's checkpoint does by default."""
     reference = _rng_run(pristine())
-    actual    = _rng_run(gc_module.unsloth_gradient_checkpoint)
-    assert not torch.allclose(actual[1], reference[1]), \
-        "unsloth_gradient_checkpoint now preserves RNG - update the deliberate-drop comment"
+    for got, want in zip(_rng_run(gc_module.unsloth_gradient_checkpoint), reference):
+        torch.testing.assert_close(got, want)
+    # The surrounding RNG stream continues as if the recompute never drew.
+    torch.manual_seed(5)
+    h = torch.randn(4, 16, requires_grad = True)
+    out = gc_module.unsloth_gradient_checkpoint(
+        lambda a: torch.nn.functional.dropout(a, p = 0.3, training = True), h, use_reentrant = True,
+    )
+    after_forward = torch.get_rng_state()
+    out.sum().backward()
+    assert torch.equal(torch.get_rng_state(), after_forward)
+
+
+def test_plain_shim_preserve_rng_state_false_redraws(gc_module):
+    """preserve_rng_state=False keeps the old cheaper behaviour: no stash, the recompute redraws."""
+    torch.manual_seed(808)
+    h = torch.randn(4, 16, requires_grad = True)
+    block = lambda a: torch.nn.functional.dropout(a * 1.5, p = 0.3, training = True)
+    out = gc_module.unsloth_gradient_checkpoint(block, h, use_reentrant = True, preserve_rng_state = False)
+    out.sum().backward()
+    assert not torch.equal((out != 0), (h.grad != 0))
 
 
 def test_tuple_output_with_a_non_tensor_member(gc_module):

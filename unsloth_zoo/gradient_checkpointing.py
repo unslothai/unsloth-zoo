@@ -1305,7 +1305,14 @@ class Unsloth_Gradient_Checkpointer(torch.autograd.Function):
     @staticmethod
     @torch_amp_custom_fwd
     def forward(ctx, forward_function, hidden_states, *args):
+        # torch's checkpoint defaults preserve_rng_state=True: replay the forward's dropout masks.
+        return Unsloth_Gradient_Checkpointer._forward(ctx, True, forward_function, hidden_states, *args)
+    pass
+
+    @staticmethod
+    def _forward(ctx, preserve_rng_state, forward_function, hidden_states, *args):
         ctx._routing_frame = _new_checkpoint_routing_frame((hidden_states, *args))
+        ctx._rng = _stash_checkpoint_rng((hidden_states, *args)) if preserve_rng_state else None
         with torch.no_grad(), _checkpoint_routing_scope(ctx._routing_frame, False):
             output = forward_function(hidden_states, *args)
         ctx.save_for_backward(hidden_states)
@@ -1321,7 +1328,8 @@ class Unsloth_Gradient_Checkpointer(torch.autograd.Function):
         hidden_states = hidden_states.detach()
         hidden_states.requires_grad_(True)
         recompute_args, grad_holders = _detach_checkpoint_args(ctx.args)
-        with torch.enable_grad(), _gradient_checkpoint_recompute_marker(ctx.forward_function), \
+        with _replay_checkpoint_rng(getattr(ctx, "_rng", None)), torch.enable_grad(), \
+                _gradient_checkpoint_recompute_marker(ctx.forward_function), \
                 _checkpoint_routing_scope(getattr(ctx, "_routing_frame", None), True):
             output = ctx.forward_function(hidden_states, *recompute_args)
         outputs = output if isinstance(output, tuple) else (output,)
@@ -1338,6 +1346,45 @@ class Unsloth_Gradient_Checkpointer(torch.autograd.Function):
 pass
 
 
+class _Unsloth_Gradient_Checkpointer_No_RNG(Unsloth_Gradient_Checkpointer):
+    """unsloth_gradient_checkpoint(..., preserve_rng_state = False): skip the RNG stash, as torch does."""
+    @staticmethod
+    @torch_amp_custom_fwd
+    def forward(ctx, forward_function, hidden_states, *args):
+        return Unsloth_Gradient_Checkpointer._forward(ctx, False, forward_function, hidden_states, *args)
+    pass
+pass
+
+
+def _stash_checkpoint_rng(args):
+    """CPU + device RNG states at forward time, as UnslothCheckpointFunction / torch's checkpoint stash them."""
+    cuda_devices = _cuda_tensor_arg_devices(args)
+    device_type = "cuda" if cuda_devices is not None else _infer_device_type(*args)
+    devices, states = [], []
+    # Do not initialise a device context the forward never touched.
+    if getattr(_get_device_module(device_type), "_initialized", False):
+        if cuda_devices is not None:
+            devices = cuda_devices
+            states = [torch.cuda.get_rng_state(device) for device in cuda_devices]
+        else:
+            devices, states = get_device_states(*args)
+    return (torch.get_rng_state(), device_type, devices, states)
+pass
+
+
+@contextmanager
+def _replay_checkpoint_rng(stash):
+    """Run the recompute on the forward's RNG, then restore the surrounding state."""
+    if stash is None:
+        yield
+        return
+    cpu_state, device_type, devices, states = stash
+    with torch.random.fork_rng(devices = devices, enabled = True, device_type = device_type):
+        torch.set_rng_state(cpu_state)
+        if devices:
+            set_device_states(devices, states, device_type = device_type)
+        yield
+pass
 
 
 # Checkpoint-only keywords the reentrant shims ignore to keep behaviour; binding one to the wrapped
@@ -1487,10 +1534,12 @@ def unsloth_gradient_checkpoint(function, *args, use_reentrant = None, **kwargs)
     pristine = _pristine_for_compiled_checkpoint(use_reentrant, kwargs)
     if pristine is not None:
         return pristine(function, *args, use_reentrant = False, **kwargs)
+    preserve = kwargs.pop("preserve_rng_state", True)
     function, tensor_args = _bind_checkpoint_kwargs(function, kwargs)
     if not torch.is_grad_enabled():
         return _call_without_checkpoint(function, *args, *tensor_args)
-    return Unsloth_Gradient_Checkpointer.apply(function, *args, *tensor_args)
+    checkpointer = Unsloth_Gradient_Checkpointer if preserve else _Unsloth_Gradient_Checkpointer_No_RNG
+    return checkpointer.apply(function, *args, *tensor_args)
 pass
 
 
