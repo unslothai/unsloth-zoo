@@ -6177,6 +6177,14 @@ def disable_hub_mamba_ssm_kernels(modeling_file, UNSLOTH_ENABLE_LOGGING = False)
     return wrapped
 
 
+def _try_disable_hub_mamba_ssm_kernels(module, UNSLOTH_ENABLE_LOGGING = False):
+    try:
+        disable_hub_mamba_ssm_kernels(module, UNSLOTH_ENABLE_LOGGING)
+    except Exception as e:
+        if UNSLOTH_ENABLE_LOGGING:
+            print(f"Unsloth: Could not disable compiling hub mamba_ssm kernels: {e}")
+
+
 pass
 
 
@@ -6965,11 +6973,7 @@ def unsloth_compile_transformers(
     # Disable compiling mamba type models
     has_causal_conv1d = compile_causal_conv1d(UNSLOTH_ENABLE_LOGGING)
     has_mamba_ssm = compile_mamba_ssm(UNSLOTH_ENABLE_LOGGING)
-    try:
-        disable_hub_mamba_ssm_kernels(modeling_file, UNSLOTH_ENABLE_LOGGING)
-    except Exception as e:
-        if UNSLOTH_ENABLE_LOGGING:
-            print(f"Unsloth: Could not disable compiling hub mamba_ssm kernels: {e}")
+    _try_disable_hub_mamba_ssm_kernels(modeling_file, UNSLOTH_ENABLE_LOGGING)
     has_fla_no_autotune = compile_fla_no_autotune(UNSLOTH_ENABLE_LOGGING)
 
     # Return logits
@@ -8247,6 +8251,10 @@ def unsloth_compile_transformers(
         disable,
         combined_module,
     )
+    # The regenerated source re-applies the hub decorator, so its mamba_ssm globals start undisabled again.
+    # Rebind them before they are copied back into the modeling file below.
+    if combined_module is not None:
+        _try_disable_hub_mamba_ssm_kernels(combined_module, UNSLOTH_ENABLE_LOGGING)
     # Quick exit
     if combined_module is None or full_disable:
         print(

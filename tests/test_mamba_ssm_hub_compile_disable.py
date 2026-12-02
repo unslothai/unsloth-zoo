@@ -29,7 +29,7 @@ from unsloth_zoo import compiler  # noqa: E402
 
 hub_kernels = pytest.importorskip("transformers.integrations.hub_kernels")
 if not hasattr(hub_kernels, "use_kernel_func_from_hub_with_fallback"):
-    pytest.skip("transformers < 5.15 has no hub fallback decorator", allow_module_level = True)
+    pytest.skip(reason = "transformers < 5.15 has no hub fallback decorator", allow_module_level = True)
 
 
 def _original_decorator():
@@ -101,7 +101,7 @@ def test_torch_reference_stays_compiled(monkeypatch):
     decorated = _original_decorator()("mamba_chunk_scan_combined", "mamba_ssm")(_torch_reference)
     module = _modeling_module(decorated)
     if isinstance(decorated, torch.nn.Module):
-        pytest.skip("kernels installed: the Func layer is routed at call time instead")
+        pytest.skip(reason = "kernels installed: the Func layer is routed at call time instead")
     assert compiler.disable_hub_mamba_ssm_kernels(module) == 0
     assert module.mamba2_chunk_scan is decorated
 
@@ -111,7 +111,7 @@ def test_kernels_layer_only_disabled_when_kernelized(monkeypatch):
     monkeypatch.setitem(sys.modules, "mamba_ssm", None)
     decorated = _original_decorator()("mamba_chunk_scan_combined", "mamba_ssm")(_torch_reference)
     if not isinstance(decorated, torch.nn.Module):
-        pytest.skip("kernels not enabled in transformers")
+        pytest.skip(reason = "kernels not enabled in transformers")
     module = _modeling_module(decorated)
     assert compiler.disable_hub_mamba_ssm_kernels(module) == 1
     assert not compiler._kernelized_now(decorated)
@@ -127,3 +127,43 @@ def test_kernels_layer_only_disabled_when_kernelized(monkeypatch):
         assert compiler._kernelized_now(decorated)
     finally:
         kernels_layer._ACTIVE_KERNEL_FUNCS.reset(token)
+
+
+_REGEN_SCRIPT = r"""
+import os, sys, types, torch
+os.environ["UNSLOTH_IS_PRESENT"] = "1"
+pkg = types.ModuleType("mamba_ssm")
+for name in ("mamba_chunk_scan_combined", "selective_state_update", "mamba_split_conv1d_scan_combined"):
+    setattr(pkg, name, lambda *args, **kwargs: args[0])
+sys.modules["mamba_ssm"] = pkg
+from transformers.integrations import hub_kernels
+devices = getattr(hub_kernels, "_PACKAGE_SUPPORTED_DEVICES", None)
+if devices is not None:
+    devices["mamba_ssm"] = ("cpu", "cuda")
+from unsloth_zoo import compiler
+compiler.unsloth_compile_transformers("bamba")
+import inspect
+fn = sys.modules["transformers.models.bamba.modeling_bamba"].mamba2_scan_forward
+if isinstance(fn, torch.nn.Module):  # kernels' Func layer closes over the function
+    fn = inspect.getclosurevars(vars(type(fn))["forward"]).nonlocals["func"]
+while True:
+    fn = getattr(fn, "_torchdynamo_orig_callable", fn)
+    if not hasattr(fn, "__wrapped__"):
+        break
+    fn = fn.__wrapped__
+callee = fn.__globals__["mamba2_chunk_scan"]
+print("REGEN_DISABLED", getattr(callee, "_unsloth_mamba_ssm_disabled", False))
+"""
+
+
+def test_disable_survives_source_regeneration(tmp_path):
+    # unsloth_compile_transformers re-emits the hub-decorated functions into the compiled module;
+    # its callers must still reach the disabled wrapper, not a fresh undisabled copy.
+    pytest.importorskip("transformers.models.bamba.modeling_bamba")
+    import subprocess
+
+    env = dict(os.environ, UNSLOTH_COMPILE_LOCATION = str(tmp_path / "cache"), USE_HUB_KERNELS = "0")
+    result = subprocess.run(
+        [sys.executable, "-c", _REGEN_SCRIPT], env = env, capture_output = True, text = True, timeout = 600,
+    )
+    assert "REGEN_DISABLED True" in result.stdout, result.stdout[-2000:] + result.stderr[-4000:]
