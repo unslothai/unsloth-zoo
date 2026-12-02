@@ -36,7 +36,7 @@ from unsloth_zoo.private_staging import keep_mode, precreate_private_temp
 from .runtime import available_ram, cpu_bf16_supported, cpu_bnb_4bit_supported, patch_bnb_cpu_dequant_4bit
 from .fp16_decode import fp16_decode, fp16_decode_wanted, release_fp16_decode
 from .ops import (
-    Bf16StoredLinear, _plain_lm_head, patch_causal_conv1d_fallback, patch_chunked_causal_lm_loss, set_bf16_stored_dtype,
+    Bf16StoredLinear, _inner_model_name, patch_causal_conv1d_fallback, patch_chunked_causal_lm_loss, set_bf16_stored_dtype,
     patch_cpu_router_aux_ga,
     store_frozen_linears_in_bf16,
 )
@@ -507,8 +507,9 @@ def _resolve_dtype(dtype):
 
 def _compile_layers(model):
     """torch.compile (Inductor C++) per decoder layer: one graph reused by every layer."""
-    inner = getattr(model, getattr(model, "base_model_prefix", "model"), None)
-    layers = getattr(inner, "layers", None)
+    # transformers 4.x Gemma 3 text declares base_model_prefix "language_model" but keeps its decoder in `model`.
+    name = _inner_model_name(model)
+    layers = getattr(getattr(model, name, None), "layers", None) if name is not None else None
     if layers is None:
         return 0
     dynamic = os.environ.get("UNSLOTH_CPU_COMPILE_DYNAMIC", "1") == "1"
@@ -854,8 +855,12 @@ def _cpu_compile_unavailable():
             pass
 
 
-# Checked compiled vs eager in fp32 (tiny Llama / Mistral / Qwen2 / Qwen3 / Phi-3 / Gemma / OLMo-2, SmolLM2-135M).
-_CPU_COMPILE_MODEL_TYPES = frozenset(("llama", "mistral", "qwen2", "qwen3", "phi3", "gemma", "olmo2"))
+# Checked compiled vs eager in fp32 (tiny Llama / Mistral / Qwen2 / Qwen3 / Phi-3 / Gemma / OLMo-2, SmolLM2-135M;
+# Gemma 3 text on transformers 4.57 and 5.24). Other dense families matched eager too (Gemma 2, SmolLM3, Granite,
+# OLMo-3, GLM, GLM-4, Cohere, Cohere 2, Phi, Starcoder2, EXAONE-4, ERNIE-4.5, Arcee, LFM2) but compiled layers saved
+# under 7% of a LoRA step at their real widths on x86 / Arm runners (Qwen3-0.6B 8-9%, Gemma-3-270m 7%), so they stay
+# eager unless UNSLOTH_CPU_COMPILE=1. OLMo, Helium, Apertus (4.57) and Seed-OSS did not match eager.
+_CPU_COMPILE_MODEL_TYPES = frozenset(("llama", "mistral", "qwen2", "qwen3", "phi3", "gemma", "olmo2", "gemma3_text"))
 
 
 def _parallel_kernel_builds():
@@ -905,8 +910,9 @@ def compile_cpu_layers(model, explicit = False):
 
 def _cpu_compile_wanted(model):
     """"explicit" for UNSLOTH_CPU_COMPILE=1, "auto" for the dense architectures whose compiled layers were checked
-    against eager (fp32 loss equal, gradients within 1e-6 relative; ~24% less CPU time per step after a one-off
-    compile), None otherwise or for UNSLOTH_CPU_COMPILE=0. Quantized models stay eager (bitsandbytes ops)."""
+    against eager (fp32 loss equal, gradients within 1e-6 relative; 7-9% less time per LoRA step on x86 / Arm
+    runners, 24% on SmolLM2-135M with 1 thread, after a one-off compile), None otherwise, on Windows or for
+    UNSLOTH_CPU_COMPILE=0. Quantized models stay eager (bitsandbytes ops)."""
     value = os.environ.get("UNSLOTH_CPU_COMPILE", "").strip().lower()
     if value in ("1", "true", "yes", "on"):
         return "explicit"
@@ -916,13 +922,39 @@ def _cpu_compile_wanted(model):
     if getattr(config, "quantization_config", None) is not None or getattr(model, "is_loaded_in_4bit", False) \
             or getattr(model, "is_loaded_in_8bit", False):
         return None
+    if _windows_host():
+        return None
     text = getattr(config, "get_text_config", lambda: config)()
     if getattr(text, "model_type", None) not in _CPU_COMPILE_MODEL_TYPES:
         return None
     try:
-        return "auto" if _plain_lm_head(model) else None
+        return "auto" if _dense_decoder(model, text) else None
     except Exception:
         return None
+
+
+def _windows_host():
+    """Windows: compiled (MSVC-built) layers made a LoRA step slower, not faster (EPYC 9V74 under bf16 autocast:
+    Qwen3-0.6B +29%, Gemma-3-270m +18%, three cut-depth models +16 to +27%), so auto mode stays eager there."""
+    return sys.platform == "win32"
+
+
+def _dense_decoder(model, text):
+    """Dense decoder layers reachable at <inner>.layers: no MoE router (a load-balancing loss, data dependent expert
+    shapes) and no dropout (compiled and eager would draw different masks). The LM head is not compiled, so a
+    softcapped or scaled head (Gemma 2, Granite, Cohere) does not matter here."""
+    if getattr(text, "output_router_logits", False) or any(getattr(text, name, None) for name in (
+            "num_experts", "num_local_experts", "n_routed_experts", "moe_num_experts")):
+        return False
+    for name in ("attention_dropout", "hidden_dropout", "residual_dropout", "embedding_dropout", "resid_pdrop",
+                 "attn_pdrop", "embd_pdrop", "dropout"):
+        try:
+            if float(getattr(text, name, 0.0) or 0.0) > 0:
+                return False
+        except (TypeError, ValueError):
+            pass
+    name = _inner_model_name(model)
+    return name is not None and getattr(getattr(model, name), "layers", None) is not None
 
 
 def _non_reentrant_checkpointing_on(model):

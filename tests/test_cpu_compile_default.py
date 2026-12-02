@@ -41,6 +41,7 @@ def test_cpu_compile_auto_selection(monkeypatch):
     from unsloth_zoo.cpu import loader
     import transformers
     monkeypatch.delenv("UNSLOTH_CPU_COMPILE", raising = False)
+    monkeypatch.setattr(loader, "_windows_host", lambda: False)
     dense = transformers.LlamaForCausalLM(transformers.LlamaConfig(
         hidden_size = 32, intermediate_size = 64, num_hidden_layers = 2, num_attention_heads = 4, vocab_size = 64))
     assert loader._cpu_compile_wanted(dense) == "auto"
@@ -55,6 +56,44 @@ def test_cpu_compile_auto_selection(monkeypatch):
         hidden_size = 32, intermediate_size = 64, num_hidden_layers = 1, num_attention_heads = 4, vocab_size = 64,
         num_local_experts = 2, num_key_value_heads = 2))
     assert loader._cpu_compile_wanted(moe) is None  # not on the allowlist
+
+
+def _tiny(cls, config_cls, **extra):
+    return cls(config_cls(hidden_size = 32, intermediate_size = 64, num_hidden_layers = 2, num_attention_heads = 4,
+                          num_key_value_heads = 2, vocab_size = 64, head_dim = 8, **extra))
+
+
+def test_cpu_compile_auto_admits_gemma3_text_only_where_it_pays(monkeypatch):
+    """Gemma 3 text (7% less per LoRA step on x86 / Arm) is auto; families that matched eager but saved less stay
+    eager; a dropout config stays eager (compiled and eager draw different masks); Windows stays eager."""
+    from unsloth_zoo.cpu import loader
+    import transformers
+    monkeypatch.delenv("UNSLOTH_CPU_COMPILE", raising = False)
+    monkeypatch.setattr(loader, "_windows_host", lambda: False)
+    gemma3 = _tiny(transformers.Gemma3ForCausalLM, transformers.Gemma3TextConfig)
+    assert loader._cpu_compile_wanted(gemma3) == "auto"
+    for cls, config_cls in ((transformers.Gemma2ForCausalLM, transformers.Gemma2Config),
+                            (transformers.GraniteForCausalLM, transformers.GraniteConfig)):
+        assert loader._cpu_compile_wanted(_tiny(cls, config_cls)) is None
+    dropout = _tiny(transformers.LlamaForCausalLM, transformers.LlamaConfig, attention_dropout = 0.1)
+    assert loader._cpu_compile_wanted(dropout) is None
+    monkeypatch.setattr(loader, "_windows_host", lambda: True)
+    assert loader._cpu_compile_wanted(gemma3) is None
+    monkeypatch.setenv("UNSLOTH_CPU_COMPILE", "1")
+    assert loader._cpu_compile_wanted(gemma3) == "explicit"
+
+
+def test_compile_layers_finds_gemma3_text_decoder(monkeypatch):
+    """transformers 4.x Gemma3ForCausalLM declares base_model_prefix "language_model" but keeps its decoder in
+    `model`: compile_cpu_layers compiled 0 layers there, even under UNSLOTH_CPU_COMPILE=1."""
+    from unsloth_zoo.cpu import loader
+    import transformers
+    model = _tiny(transformers.Gemma3ForCausalLM, transformers.Gemma3TextConfig)
+    compiled = []
+    monkeypatch.setattr(torch.nn.Module, "compile", lambda self, *a, **k: compiled.append(self))
+    monkeypatch.setattr(loader, "_fall_back_to_eager_on_compile_error", lambda layers: None)
+    assert loader._compile_layers(model) == len(model.model.layers) == 2
+    assert compiled == list(model.model.layers)
 
 
 def test_cpu_compile_auto_compiles_and_matches_eager(monkeypatch):
