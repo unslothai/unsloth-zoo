@@ -273,6 +273,20 @@ def _prefer_16bit_weights(model_name, dtype, token, revision, trust_remote_code,
     return size if size * 4 <= available else None
 
 
+def _frozen_bf16_wanted(frozen_env):
+    return frozen_env in ("1", "true", "yes", "on", "training") or (
+        frozen_env not in ("0", "false", "no", "off") and not cpu_bf16_supported()
+    )
+
+
+def _unquantized_load_dtype(model_name, dtype, auto_dtype, frozen_env, **kwargs):
+    """The dtype a 16-bit fallback stores its weights in: a bfloat16 checkpoint stays bfloat16 under dtype = "auto" or
+    frozen bfloat16 storage (CPUs without native bfloat16), else ``dtype``."""
+    if not (auto_dtype or (dtype == torch.float32 and _frozen_bf16_wanted(frozen_env))):
+        return dtype
+    return torch.bfloat16 if _checkpoint_dtype(model_name, **kwargs) == torch.bfloat16 else dtype
+
+
 def _no_cpu_4bit_message(model_name, dtype, token, revision, trust_remote_code, **kwargs):
     """The fallback line naming why 4-bit is off; raises when the unquantized weights alone exceed the free RAM (the
     load would swap or be killed)."""
@@ -1123,7 +1137,11 @@ class FastCPUModel:
             # A caller's BitsAndBytesConfig skips the probe below; still fix the CPU dequant it will use.
             patch_bnb_cpu_dequant_4bit()
         if use_4bit and not cpu_bnb_4bit_supported():
-            _print(_no_cpu_4bit_message(model_name, dtype, token, revision, trust_remote_code, **probe_kwargs))
+            load_dtype = _unquantized_load_dtype(
+                model_name, dtype, auto_dtype, os.environ.get("UNSLOTH_CPU_FROZEN_BF16", "").strip().lower(),
+                token = token, revision = revision, trust_remote_code = trust_remote_code, **probe_kwargs,
+            )
+            _print(_no_cpu_4bit_message(model_name, load_dtype, token, revision, trust_remote_code, **probe_kwargs))
             use_4bit = False
         if use_4bit and not user_quantization and kwargs.get("config") is None \
                 and not _PREQUANTIZED_SUFFIX.search(model_name) and quant_method is None:
@@ -1203,9 +1221,7 @@ class FastCPUModel:
         # AVX-512 Linux x86 and Apple Silicon when the fp32 weights fit in a quarter of the free RAM; UNSLOTH_CPU_FROZEN_BF16=1 / 0 forces
         # it on / off, =training keeps it whatever the RAM and OS (bf16 for training, fp32 for generation where that pays).
         frozen_env = os.environ.get("UNSLOTH_CPU_FROZEN_BF16", "").strip().lower()
-        frozen_wanted = frozen_env in ("1", "true", "yes", "on", "training") or (
-            frozen_env not in ("0", "false", "no", "off") and not cpu_bf16_supported()
-        )
+        frozen_wanted = _frozen_bf16_wanted(frozen_env)
         frozen_bf16 = (
             frozen_wanted and dtype == torch.float32 and not auto_dtype
             and not use_4bit and not full_finetuning
