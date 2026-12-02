@@ -14,9 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""GKD hidden-state route: the same loss, token count and gradients as the full-logits route, without the [B, L, V]
-buffers (real MLX; the mlx-cpu lane runs it on Linux)."""
-
 import types
 
 import pytest
@@ -80,13 +77,13 @@ def test_hidden_route_matches_logits_route(monkeypatch, tied, frozen_head, beta,
     student, teacher = _model(256, tied, 0), _model(256, tied, 1)
     teacher.freeze()
     if frozen_head:
-        # A LoRA-style run: the head (and tied embedding) takes no gradient.
+        # A tied head is the embedding, so freezing the embedding freezes both.
         student.model.embed_tokens.freeze()
         if not tied:
             student.lm_head.freeze()
     mx.random.seed(3)
     batch = mx.random.randint(0, 256, (3, 40))
-    lengths = mx.array([[5, 40], [12, 27], [1, 9]])  # unequal response windows
+    lengths = mx.array([[5, 40], [12, 27], [1, 9]])
     base = _step(_loss_fn(monkeypatch, False, student, teacher, beta, chunk, temperature, 40), student, batch, lengths)
     head = _step(_loss_fn(monkeypatch, True, student, teacher, beta, chunk, temperature, 40), student, batch, lengths)
     assert head[1] == base[1]
@@ -107,7 +104,7 @@ def test_hidden_route_lowers_the_peak(monkeypatch):
     base = _step(_loss_fn(monkeypatch, False, student, teacher, 0.5, 128, 1.0, 513), student, batch, lengths)
     head = _step(_loss_fn(monkeypatch, True, student, teacher, 0.5, 128, 1.0, 513), student, batch, lengths)
     assert head[0] == pytest.approx(base[0], rel = 1e-5)
-    # Two full [B, L, V] float32 logits buffers (2 x 125 MB here) and their gradient are gone.
+    # The two [B, L, V] float32 logits buffers and their gradient are gone.
     assert head[3] < 0.8 * base[3], (head[3], base[3])
 
 

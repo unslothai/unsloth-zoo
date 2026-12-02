@@ -950,7 +950,6 @@ jobs:
         run: .lanes/venv-suites/bin/python -m pytest tests/test_mlx_shape_guard.py -v -rs
 
       - name: tests/test_mlx_gkd_hidden_route.py (HARD GATE)
-        # The GKD hidden-state route against the full-logits route on a tiny mlx-lm model; needs mlx-lm, so suites.
         run: >-
           .lanes/venv-suites/bin/python -m pytest tests/test_mlx_gkd_hidden_route.py -v -rs
           --junitxml="$RUNNER_TEMP/mlx-reports/gkd_hidden_route.xml"
