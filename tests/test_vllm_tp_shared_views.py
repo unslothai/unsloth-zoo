@@ -1,0 +1,294 @@
+# Unsloth Zoo - Utilities for Unsloth
+# Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as published
+# by the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+"""A tensor parallel vLLM engine (tensor_parallel_size > 1): _get_vllm_state_dict hands out per-rank views of the
+fused qkv_proj / gate_up_proj (Shard(0)) and o_proj / down_proj (Shard(1)) shards at the rank's offsets, and a
+gathered whole embedding. Two gloo ranks hold fake vLLM layers in vLLM's per-rank layout; the views must alias
+them and, gathered along their placement, equal the whole HF weights bitwise."""
+
+import json
+import os
+import pathlib
+import socket
+import subprocess
+import sys
+import textwrap
+import types
+
+import pytest
+
+import unsloth_zoo.vllm_utils as vu
+
+_ROOT = pathlib.Path(__file__).resolve().parents[1]
+
+
+def _free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def _torchrun(tmp_path, code, nproc = 2, timeout = 240):
+    script = tmp_path / "worker.py"
+    script.write_text(textwrap.dedent(code))
+    env = dict(os.environ, CUDA_VISIBLE_DEVICES = "", UNSLOTH_ALLOW_CPU = "1",
+               PYTHONPATH = os.pathsep.join([str(_ROOT), os.environ.get("PYTHONPATH", "")]))
+    cmd = [sys.executable, "-m", "torch.distributed.run", "--nnodes", "1", "--nproc-per-node", str(nproc),
+           "--master-addr", "127.0.0.1", "--master-port", str(_free_port()), str(script), str(tmp_path)]
+    return subprocess.run(cmd, env = env, capture_output = True, text = True, timeout = timeout, cwd = tmp_path)
+
+
+def _config(**overrides):
+    values = dict(num_attention_heads = 4, num_key_value_heads = 2, vocab_size = 60, model_type = "llama")
+    values.update(overrides)
+    return types.SimpleNamespace(**values)
+
+
+def test_tp_check_accepts_16bit_and_refuses_the_rest():
+    info = (0, 0, 2)
+    assert vu._check_vllm_tensor_parallel(1, _config()) == 1
+    assert vu._check_vllm_tensor_parallel(2, _config(), launch_info = info) == 2
+    refusals = [
+        (dict(use_bitsandbytes = True), "16-bit weights only"),
+        (dict(is_fp8 = True), "16-bit weights only"),
+        (dict(fp8_mode = "row"), "16-bit weights only"),
+        (dict(use_async = True), "synchronous colocated LLM"),
+        (dict(expert_parallel = True), "synchronous colocated LLM"),
+        (dict(is_vision_model = True), "text models only"),
+        (dict(launch_info = None), "needs torchrun"),
+        (dict(launch_info = (0, 0, 3)), "divide the torchrun world size"),
+    ]
+    for kwargs, text in refusals:
+        args = dict(launch_info = info)
+        args.update(kwargs)
+        with pytest.raises(NotImplementedError, match = text):
+            vu._check_vllm_tensor_parallel(2, _config(), **args)
+    with pytest.raises(NotImplementedError, match = "16-bit weights only"):
+        vu._check_vllm_tensor_parallel(2, _config(quantization_config = {"quant_method": "fp8"}), launch_info = info)
+    # kv_heads % tp != 0 (vLLM would replicate key / value heads) and kv_heads < tp both refuse.
+    for kv in (3, 1):
+        with pytest.raises(NotImplementedError, match = "divisible by tp"):
+            vu._check_vllm_tensor_parallel(2, _config(num_key_value_heads = kv), launch_info = info)
+
+
+def test_tp_seed_is_shared_within_a_tp_group(tmp_path):
+    """seed + rank // tp: the two ranks of one tp = 2 engine sample with the same seed (TRL colocate)."""
+    r = _torchrun(tmp_path, """
+        import json, os, sys
+        import torch.distributed as dist
+        import unsloth_zoo.vllm_utils as vu
+        info = vu._torchrun_launch_info()
+        engine_args = {"seed": 3, "tensor_parallel_size": 2}
+        vu._setup_vllm_external_launcher(engine_args, info)
+        json.dump(engine_args, open(os.path.join(sys.argv[1], "r%d.json" % dist.get_rank()), "w"))
+        dist.destroy_process_group()
+    """)
+    assert r.returncode == 0, r.stdout[-3000:] + r.stderr[-3000:]
+    for i in range(2):
+        args = json.load(open(tmp_path / f"r{i}.json"))
+        assert args["seed"] == 3 and args["distributed_executor_backend"] == "external_launcher", args
+
+
+_VIEWS_WORKER = """
+    import json, os, sys, types
+    import torch, torch.nn as nn
+    import torch.distributed as dist
+    import unsloth_zoo.vllm_utils as vu
+
+    dist.init_process_group("gloo")
+    rank, tp = dist.get_rank(), dist.get_world_size()
+    H, NQ, NKV, D, I, V, VPAD, L = 16, 4, 2, 4, 24, 60, 64, 2
+    g = torch.Generator().manual_seed(0)
+    full = {}
+    def rand(*shape):
+        return torch.randn(*shape, generator = g, dtype = torch.float32).to(torch.bfloat16)
+    for kk in range(L):
+        p = f"model.layers.{kk}."
+        for name, shape in (("self_attn.q_proj", (NQ * D, H)), ("self_attn.k_proj", (NKV * D, H)),
+                            ("self_attn.v_proj", (NKV * D, H)), ("self_attn.o_proj", (H, NQ * D)),
+                            ("mlp.gate_proj", (I, H)), ("mlp.up_proj", (I, H)), ("mlp.down_proj", (H, I))):
+            full[p + name + ".weight"] = rand(*shape)
+        full[p + "self_attn.q_proj.bias"] = rand(NQ * D)
+        full[p + "self_attn.k_proj.bias"] = rand(NKV * D)
+        full[p + "self_attn.v_proj.bias"] = rand(NKV * D)
+        full[p + "input_layernorm.weight"] = rand(H)
+        full[p + "post_attention_layernorm.weight"] = rand(H)
+    full["model.embed_tokens.weight"] = rand(V, H)
+    full["model.norm.weight"] = rand(H)
+
+    # vLLM's per-rank layout (vllm/model_executor/layers/linear.py, vocab_parallel_embedding.py).
+    class ColumnParallelLinear(nn.Module):
+        def __init__(self, parts, output_sizes = None):
+            super().__init__()
+            local = [x.chunk(tp, 0)[rank] for x in parts]
+            self.weight = nn.Parameter(torch.cat(local, 0).contiguous(), requires_grad = False)
+            self.tp_size, self.input_size = tp, parts[0].shape[1]
+            self.output_size = sum(x.shape[0] for x in parts)
+            if output_sizes is not None:
+                self.output_sizes = output_sizes
+                self.output_partition_sizes = [s // tp for s in output_sizes]
+            self.bias = None
+    class QKVParallelLinear(ColumnParallelLinear): pass
+    class MergedColumnParallelLinear(ColumnParallelLinear): pass
+    class RowParallelLinear(nn.Module):
+        def __init__(self, w):
+            super().__init__()
+            self.weight = nn.Parameter(w.chunk(tp, 1)[rank].contiguous(), requires_grad = False)
+            self.tp_size, self.input_size, self.output_size, self.bias = tp, w.shape[1], w.shape[0], None
+    class VocabParallelEmbedding(nn.Module):
+        def __init__(self, w):
+            super().__init__()
+            padded = torch.cat([w, torch.zeros(VPAD - V, H, dtype = w.dtype)], 0)
+            self.weight = nn.Parameter(padded.chunk(tp, 0)[rank].contiguous(), requires_grad = False)
+            self.tp_size, self.org_vocab_size, self.num_added_embeddings = tp, V, 0
+    class Norm(nn.Module):
+        def __init__(self, w):
+            super().__init__()
+            self.weight = nn.Parameter(w.clone(), requires_grad = False)
+
+    layers = nn.ModuleList()
+    for kk in range(L):
+        p = f"model.layers.{kk}."
+        layer = nn.Module()
+        layer.self_attn = nn.Module()
+        qkv = [full[p + f"self_attn.{x}_proj.weight"] for x in "qkv"]
+        layer.self_attn.qkv_proj = QKVParallelLinear(qkv, [NQ * D, NKV * D, NKV * D])
+        bias = [full[p + f"self_attn.{x}_proj.bias"] for x in "qkv"]
+        layer.self_attn.qkv_proj.bias = nn.Parameter(
+            torch.cat([b.chunk(tp, 0)[rank] for b in bias], 0), requires_grad = False)
+        layer.self_attn.o_proj = RowParallelLinear(full[p + "self_attn.o_proj.weight"])
+        layer.mlp = nn.Module()
+        layer.mlp.gate_up_proj = MergedColumnParallelLinear(
+            [full[p + "mlp.gate_proj.weight"], full[p + "mlp.up_proj.weight"]], [I, I])
+        layer.mlp.down_proj = RowParallelLinear(full[p + "mlp.down_proj.weight"])
+        layer.input_layernorm = Norm(full[p + "input_layernorm.weight"])
+        layer.post_attention_layernorm = Norm(full[p + "post_attention_layernorm.weight"])
+        layers.append(layer)
+    inner = nn.Module()
+    inner.model = nn.Module()
+    inner.model.layers = layers
+    inner.model.embed_tokens = VocabParallelEmbedding(full["model.embed_tokens.weight"])
+    inner.model.norm = Norm(full["model.norm.weight"])
+    runner = types.SimpleNamespace(model = inner)
+    llm = types.SimpleNamespace(llm_engine = types.SimpleNamespace(
+        model_executor = types.SimpleNamespace(driver_worker = types.SimpleNamespace(model_runner = runner))))
+
+    class Group:  # vLLM GroupCoordinator stand-in over the gloo world
+        world_size, ranks, rank_in_group, cpu_group = tp, list(range(tp)), rank, None
+        def all_gather(self, t, dim = 0):
+            out = [torch.empty_like(t) for _ in range(tp)]
+            dist.all_gather(out, t.contiguous())
+            return torch.cat(out, dim)
+    vu._vllm_tp_group = lambda: Group()
+    torch.cuda.get_device_capability = lambda *a, **k: (8, 0)
+    config = types.SimpleNamespace(
+        model_type = "llama", vocab_size = V, tie_word_embeddings = True, num_attention_heads = NQ,
+        num_key_value_heads = NKV, hidden_size = H)
+    _, sd = vu.get_vllm_state_dict(llm, config = config)
+
+    storages = {}
+    for kk in range(L):
+        a, m = inner.model.layers[kk].self_attn, inner.model.layers[kk].mlp
+        p = f"model.layers.{kk}."
+        for name, owner in (("self_attn.q_proj", a.qkv_proj), ("self_attn.k_proj", a.qkv_proj),
+                            ("self_attn.v_proj", a.qkv_proj), ("self_attn.o_proj", a.o_proj),
+                            ("mlp.gate_proj", m.gate_up_proj), ("mlp.up_proj", m.gate_up_proj),
+                            ("mlp.down_proj", m.down_proj)):
+            storages[p + name + ".weight"] = owner.weight.untyped_storage().data_ptr()
+        for x in "qkv":
+            storages[p + f"self_attn.{x}_proj.bias"] = a.qkv_proj.bias.untyped_storage().data_ptr()
+
+    result = {"keys": sorted(sd), "views": {}}
+    for key, ptr in storages.items():
+        view = sd[key]
+        layout = vu.vllm_tp_layout(view)
+        dim = layout[0] if layout is not None else 0
+        parts = [torch.empty_like(view) for _ in range(tp)]
+        dist.all_gather(parts, view.contiguous())
+        whole = torch.cat(parts, dim)
+        result["views"][key] = dict(
+            layout = layout, alias = view.untyped_storage().data_ptr() == ptr,
+            bitwise = whole.shape == full[key].shape and bool(torch.equal(whole, full[key])),
+        )
+    emb = sd["model.embed_tokens.weight"]
+    result["embed"] = dict(
+        bitwise = bool(torch.equal(emb, full["model.embed_tokens.weight"])), layout = vu.vllm_tp_layout(emb),
+        copy = emb.untyped_storage().data_ptr() != inner.model.embed_tokens.weight.untyped_storage().data_ptr(),
+    )
+    result["lm_head_is_embed"] = sd["lm_head.weight"] is emb
+    json.dump(result, open(os.path.join(sys.argv[1], "r%d.json" % rank), "w"))
+    dist.destroy_process_group()
+"""
+
+
+def test_tp_state_dict_views_alias_the_shards_at_their_offsets(tmp_path):
+    r = _torchrun(tmp_path, _VIEWS_WORKER)
+    assert r.returncode == 0, r.stdout[-3000:] + r.stderr[-3000:]
+    for rank in range(2):
+        out = json.load(open(tmp_path / f"r{rank}.json"))
+        assert len(out["views"]) == 2 * 10
+        for key, v in out["views"].items():
+            assert v["alias"], (rank, key)
+            assert v["bitwise"], (rank, key)
+            row = key.endswith(("o_proj.weight", "down_proj.weight"))
+            dim, full_shape, tp, ranks = v["layout"]
+            assert (dim, tp, ranks) == ((1 if row else 0), 2, [0, 1]), (key, v["layout"])
+        assert out["views"]["model.layers.0.self_attn.k_proj.weight"]["layout"][1] == [8, 16]
+        assert out["views"]["model.layers.0.self_attn.o_proj.weight"]["layout"][1] == [16, 16]
+        assert out["views"]["model.layers.1.mlp.up_proj.weight"]["layout"][1] == [24, 16]
+        assert out["views"]["model.layers.1.self_attn.v_proj.bias"]["layout"][1] == [8]
+        # Embedding / lm_head: a whole gathered copy (vocab padding dropped), not a view.
+        assert out["embed"] == {"bitwise": True, "layout": None, "copy": True}
+        assert out["lm_head_is_embed"]
+
+
+def test_tp_state_dict_refuses_layers_outside_phase_one():
+    class Attn(types.SimpleNamespace): pass
+    layer = types.SimpleNamespace(self_attn = Attn(qkv_proj = object(), o_proj = object()),
+                                  mlp = types.SimpleNamespace(experts = object()))
+    inner = types.SimpleNamespace(model = types.SimpleNamespace(layers = [layer]), packed_modules_mapping = {})
+    with pytest.raises(NotImplementedError, match = "dense text decoders only"):
+        vu._check_vllm_tp_state_dict_model(inner, types.SimpleNamespace(model_type = "llama"), False)
+    with pytest.raises(NotImplementedError, match = "vision models"):
+        vu._check_vllm_tp_state_dict_model(inner, types.SimpleNamespace(model_type = "llama"), True)
+
+
+def test_tp_group_generate_concatenates_different_prompts_and_slices_back(monkeypatch):
+    """TRL colocate style: rank 1 of 2 brings 1 prompt, rank 0 brings 2; one generate over all 3, rank 1 keeps its."""
+    calls = []
+
+    class Group:
+        world_size, rank_in_group, cpu_group = 2, 1, None
+
+    def gather(group, payload):
+        other = (["a", "b"], payload[1], payload[2])
+        return [other, payload], False
+
+    monkeypatch.setattr(vu, "_vllm_tp_group", lambda: Group())
+    monkeypatch.setattr(vu, "_tp_group_equal_inputs", gather)
+
+    def generate(prompts, sampling_params = None, **kwargs):
+        calls.append(list(prompts))
+        return [f"out:{p}" for p in prompts]
+
+    llm = types.SimpleNamespace(generate = generate)
+    vu._install_tp_group_generate(llm)
+    assert llm.generate(["c"], None) == ["out:c"]
+    assert calls == [["a", "b", "c"]]
+
+    monkeypatch.setattr(vu, "_tp_group_equal_inputs", lambda group, payload: ([payload, payload], True))
+    assert llm.generate(["c"], None) == ["out:c"]
+    assert calls[-1] == ["c"]
