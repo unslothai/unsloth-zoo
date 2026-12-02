@@ -114,11 +114,10 @@ def test_matches_oracle_and_k_pass(K, dtype, tf, bias):
     n0 = dict(fl.CALLS)
     got = _fused(*args, rows = 8)
     assert fl.CALLS["score_logprobs"] == n0["score_logprobs"] + 1
-    # Plain log-prob op is not used: one vocabulary pass serves all K ids.
     assert fl.CALLS["logprobs"] == n0["logprobs"]
     ref = _kpass(*args)
     names = ("logps", "score", "grad_h", "grad_w", "grad_b")
-    # Row statistics are float32 for every dtype, so float64 inputs are only float32 accurate.
+    # Row stats are float32 for every dtype: float64 is only float32 accurate.
     tol_v = {torch.float64: 1e-6, torch.float32: 1e-5, torch.bfloat16: 3e-2}[dtype]
     tol_g = {torch.float64: 1e-5, torch.float32: 1e-5, torch.bfloat16: 3e-2}[dtype]
     for name, a, r, o in zip(names, got, ref, orc):
@@ -188,13 +187,13 @@ def test_gradcheck_float64():
                                         logit_softcapping = 3.0)
         return m, s
 
-    # Float32 row statistics: finite differences at eps 1e-3 resolve gradients to about 1e-4.
+    # Float32 row stats: eps 1e-3 finite differences resolve gradients only to ~1e-4.
     assert torch.autograd.gradcheck(f, (h, w, b), eps = 1e-3, atol = 2e-3, rtol = 2e-3)
     assert not math.isnan(float(f(h, w, b)[1].sum()))
 
 
 def test_fp16_large_summed_grad_stays_finite():
-    # The single-target dz overflows fp16 at the reference column; the score columns replace it without x - x.
+    # Regression: the single-target dz overflows fp16 at the reference column; overwrite it, don't subtract.
     g = torch.Generator().manual_seed(11)
     h = torch.zeros(2, 4, dtype = torch.float16, device = DEV, requires_grad = True)
     w = torch.randn(V, 4, generator = g).to(DEV, torch.float16).requires_grad_()
@@ -225,7 +224,7 @@ def test_frozen_fp16_head_keeps_small_hidden_grad():
 
 
 def test_scores_share_the_vocabulary_pass_rounding():
-    # bf16 logits 1001 and 1000 round to one value: the scores must be normalized with the same rounding.
+    # bf16 logits 1001 and 1000 round to one value; scores must normalize with the same rounding.
     h = torch.ones(2, 2, dtype = torch.bfloat16, device = DEV)
     w = torch.tensor([[1000.0, 1.0], [1000.0, 0.0]], dtype = torch.bfloat16, device = DEV)
     ids = torch.tensor([[0, 1], [0, 1]], device = DEV)

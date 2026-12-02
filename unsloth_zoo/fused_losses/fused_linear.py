@@ -2139,7 +2139,7 @@ _OPS["lp_impl"] = _logprobs_impl
 _OPS["lp_bwd_impl"] = _logprobs_bwd_impl
 
 
-# Multi-target log-probs in one vocabulary pass: the top-logit id is the exact target, others shift by their logit gaps.
+# One vocabulary pass for all ids: the top-logit id gets the exact log-prob, others shift by logit gaps.
 _SCORE_OP = "fused_linear_score_logprobs_v1"
 _SCORE_BWD_OP = "fused_linear_score_logprobs_bwd_v1"
 CALLS.setdefault("score_logprobs", 0)
@@ -2164,7 +2164,7 @@ def _score_logits(hidden, weight, bias, ids, compute_dtype, half_logits):
             b = min(a + step, N)
             rows = weight.index_select(0, ids[a:b].reshape(-1)).view(b - a, K, H).to(compute_dtype)
             dots = _bmm_fp32(rows, hidden[a:b].to(compute_dtype).unsqueeze(-1)).squeeze(-1)
-            # Rounded as the vocabulary pass rounds its logits, so the ids share its normalization.
+            # Round as the vocabulary pass does, so ids share its normalization.
             out[a:b] = (dots.to(compute_dtype) if half_logits else dots).to(out.dtype)
     if bias is not None:
         out += bias.to(out.dtype)[ids]
@@ -2172,8 +2172,7 @@ def _score_logits(hidden, weight, bias, ids, compute_dtype, half_logits):
 
 
 def _score_overwrite(dz, ids, vals, write, first, last):
-    # amin to -inf, then amax to the value: order independent where out-of-tile entries clamp onto real columns, and
-    # no arithmetic on the old value (a half dz overflowed to inf would turn x - x into NaN).
+    # amin/amax overwrite, not x - x: a half dz can overflow to inf, and inf - inf is NaN. Out-of-tile writes no-op.
     loc = ids - first
     ok = write & (loc >= 0) & (loc < last - first)
     loc = loc.clamp(0, last - first - 1)
@@ -2201,7 +2200,7 @@ def _score_impl(hidden, weight, bias, targets, mask, score_ids, temperature, mul
         False, False, False, False, False, rows, need_any, need_w,
     )
     lp = torch.where(valid, logps.to(z.dtype).unsqueeze(1) + (z - z.gather(1, pick)), torch.zeros_like(z)).float()
-    # clone: with one row both slices are contiguous views of lp, which a custom op may not return.
+    # clone: one-row slices are contiguous views of lp, which a custom op may not return.
     return lp[:, 0].clone(), lp[:, 1:].clone(), lse, block_top, idx, n_keep, lpt, ref, x
 
 
@@ -2224,7 +2223,6 @@ def _score_bwd_impl(hidden, weight, bias, targets, mask, score_ids, ref, x, idx,
     earlier = torch.ones((K, K), device = device, dtype = torch.bool).tril(-1)
     g_id = torch.empty_like(gall)
     write = torch.empty_like(valid)
-    # [rows, K, K] pairwise match, chunked over rows so its memory stays bounded at large K.
     step = max(1, (1 << 22) // (K * K))
     for a in range(0, N, step):
         b = min(a + step, N)
@@ -3343,8 +3341,7 @@ def fused_linear_logprobs(
     if one arrives), vocab mean of transformed logits, log sum p^2, argmax == target (on half-rounded logits if
     is_top1_half_logits, as TRL <= 1.14; else fp32 as TRL 1.15).
 
-    ``score_ids`` [..., K] (-1 pads): also returns ``score_logps`` [..., K], each id's log-prob under the same
-    normalization as logps (0 at pads, out-of-range ids and masked rows)."""
+    ``score_ids`` [..., K] (-1 pads): also returns ``score_logps`` [..., K], normalized as logps (0 where invalid)."""
     device = weight.device
     lead = targets.shape
     hidden2 = hidden.reshape(-1, hidden.shape[-1]).to(device)
@@ -3366,8 +3363,7 @@ def fused_linear_logprobs(
         if tuple(score_ids.shape[:-1]) != tuple(lead):
             raise ValueError(f"Unsloth: score_ids {tuple(score_ids.shape)} must be targets {tuple(lead)} + [K].")
         if _FORWARD_GRAD and need_h and not head_grad and _compute_dtype(hidden, weight) == torch.float16:
-            # Frozen fp16 head: the per-id path's forward gradient is scaled against fp16 underflow; the shared
-            # backward's dz is not, so score per id.
+            # Frozen fp16 head: the shared backward does not scale dz against fp16 underflow, so score per id.
             kw = dict(bias = bias, mask = mask, temperature = temperature, logit_scale_multiply = logit_scale_multiply,
                       logit_scale_divide = logit_scale_divide, logit_softcapping = logit_softcapping,
                       rows_per_chunk = rows_per_chunk, max_rows_per_chunk = max_rows_per_chunk)
