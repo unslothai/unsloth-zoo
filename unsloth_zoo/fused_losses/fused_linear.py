@@ -2154,7 +2154,7 @@ def _score_ids(targets, mask, score_ids, V, device):
     return torch.where(valid, ids, torch.zeros_like(ids)), valid
 
 
-def _score_logits(hidden, weight, bias, ids, compute_dtype):
+def _score_logits(hidden, weight, bias, ids, compute_dtype, half_logits):
     N, K = ids.shape
     H = hidden.shape[1]
     out = torch.empty((N, K), device = weight.device, dtype = _stat_dtype(compute_dtype))
@@ -2163,7 +2163,9 @@ def _score_logits(hidden, weight, bias, ids, compute_dtype):
         for a in range(0, N, step):
             b = min(a + step, N)
             rows = weight.index_select(0, ids[a:b].reshape(-1)).view(b - a, K, H).to(compute_dtype)
-            out[a:b] = _bmm_fp32(rows, hidden[a:b].to(compute_dtype).unsqueeze(-1)).squeeze(-1).to(out.dtype)
+            dots = _bmm_fp32(rows, hidden[a:b].to(compute_dtype).unsqueeze(-1)).squeeze(-1)
+            # Rounded as the vocabulary pass rounds its logits, so the ids share its normalization.
+            out[a:b] = (dots.to(compute_dtype) if half_logits else dots).to(out.dtype)
     if bias is not None:
         out += bias.to(out.dtype)[ids]
     return out
@@ -2186,7 +2188,11 @@ def _score_impl(hidden, weight, bias, targets, mask, score_ids, temperature, mul
     V = weight.shape[0]
     ids, valid = _score_ids(targets, mask, score_ids, V, device)
     inv_t, scale, cap_ = _scalars(temperature, mul, div, cap)
-    x = _score_logits(hidden, weight, bias, ids, compute_dtype)
+    fp32_logits, exact_mode = _logits_mode(device, compute_dtype)
+    if need_any and not _RECOMPUTE_FP32:
+        fp32_logits = False
+    x = _score_logits(hidden, weight, bias, ids, compute_dtype,
+                      compute_dtype in _HALF and not fp32_logits and not exact_mode)
     z = _torch_transform(x, scale, cap_)[0] * inv_t
     pick = torch.where(valid, z, torch.full_like(z, -math.inf)).argmax(-1, keepdim = True)
     ref = torch.where(valid.any(-1), ids.gather(1, pick).squeeze(1), torch.full_like(ids[:, 0], -1))

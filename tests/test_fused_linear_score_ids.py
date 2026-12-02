@@ -222,3 +222,13 @@ def test_frozen_fp16_head_keeps_small_hidden_grad():
     fl.fused_linear_logprobs(ref, w, zero).sum().backward()
     assert ref.grad.abs().max() > 0
     torch.testing.assert_close(h.grad, ref.grad, rtol = 1e-3, atol = 0.0)
+
+
+def test_scores_share_the_vocabulary_pass_rounding():
+    # bf16 logits 1001 and 1000 round to one value: the scores must be normalized with the same rounding.
+    h = torch.ones(2, 2, dtype = torch.bfloat16, device = DEV)
+    w = torch.tensor([[1000.0, 1.0], [1000.0, 0.0]], dtype = torch.bfloat16, device = DEV)
+    ids = torch.tensor([[0, 1], [0, 1]], device = DEV)
+    _, s = fl.fused_linear_logprobs(h, w, torch.zeros(2, dtype = torch.long, device = DEV), score_ids = ids)
+    per = torch.stack([fl.fused_linear_logprobs(h, w, ids[:, k]) for k in range(2)], -1)
+    torch.testing.assert_close(s, per, rtol = 0.0, atol = 1e-6)
