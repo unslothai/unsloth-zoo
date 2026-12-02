@@ -752,7 +752,9 @@ def _install_tp_group_generate(llm):
         local = [prompts] if single else list(prompts)
         local_params = list(sampling_params) if isinstance(sampling_params, (list, tuple)) else sampling_params
         lora = kwargs.get("lora_request")
-        payload = (local, local_params, getattr(lora, "lora_int_id", None))
+        lora_ids = [getattr(x, "lora_int_id", None) for x in lora] if isinstance(lora, (list, tuple)) \
+            else getattr(lora, "lora_int_id", None)
+        payload = (local, local_params, lora_ids, lora if isinstance(lora, (list, tuple)) else None)
         gathered, same = _tp_group_equal_inputs(group, payload)
         _sync_tp_sampling_rng(group)
         if same:
@@ -762,7 +764,14 @@ def _install_tp_group_generate(llm):
             return outputs
         TP_GROUP_GENERATE_CALLS["concatenated"] += 1
         import pickle
-        if len({x[2] for x in gathered}) != 1:
+        if isinstance(lora, (list, tuple)):
+            if not all(isinstance(x[3], (list, tuple)) for x in gathered):
+                raise RuntimeError(
+                    "Unsloth: the ranks of a tensor parallel vLLM engine must all pass per-prompt lora_request lists, "
+                    "or all one adapter."
+                )
+            kwargs["lora_request"] = [r for x in gathered for r in x[3]]
+        elif any(isinstance(x[3], (list, tuple)) or x[2] != gathered[0][2] for x in gathered):
             raise RuntimeError(
                 "Unsloth: the ranks of a tensor parallel vLLM engine passed different LoRA adapters to one generate."
             )
@@ -10651,6 +10660,11 @@ def generate_batches(llm, inputs, n_batches = None, lora_request = None, *args, 
     # Fallback to llm.vllm_lora_request is disabled for now: it might interfere with the reference model in RL.
 
     batches = create_batches(inputs, n_batches)
+    tp_group = _vllm_tp_group() if getattr(llm, "_unsloth_tensor_parallel", None) is not None else None
+    if tp_group is not None:
+        # Every generate on a tensor parallel engine is a tp-group collective: equal call counts per rank.
+        import torch.distributed as dist
+        batches += [[]] * (_all_reduce_int(len(batches), dist.ReduceOp.MAX, group = tp_group.cpu_group) - len(batches))
     if getattr(llm, "_unsloth_expert_parallel", None) is not None:
         # Expert parallel engines step together: a rank out of batches still joins (empty) generate calls.
         import torch.distributed as dist

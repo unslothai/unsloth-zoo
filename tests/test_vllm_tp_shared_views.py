@@ -274,7 +274,7 @@ def test_tp_group_generate_concatenates_different_prompts_and_slices_back(monkey
         world_size, rank_in_group, cpu_group = 2, 1, None
 
     def gather(group, payload):
-        other = (["a", "b"], payload[1], payload[2])
+        other = (["a", "b"], *payload[1:])
         return [other, payload], False
 
     synced = []
@@ -332,3 +332,49 @@ def test_tp_rng_sync_and_divergence_check(tmp_path):
     assert outs[0]["draws"] == outs[1]["draws"]
     for out in outs:
         assert "generated different tokens" in out["diverged"]
+
+
+def test_tp_group_generate_concatenates_per_prompt_lora_requests(monkeypatch):
+    class Group:
+        world_size, rank_in_group, cpu_group = 2, 1, None
+
+    seen = {}
+    monkeypatch.setattr(vu, "_vllm_tp_group", lambda: Group())
+    monkeypatch.setattr(vu, "_sync_tp_sampling_rng", lambda group: None)
+    monkeypatch.setattr(vu, "_check_tp_outputs_agree", lambda group, outputs: None)
+    lora = lambda i: types.SimpleNamespace(lora_int_id = i)
+
+    def generate(prompts, sampling_params = None, **kwargs):
+        seen["lora"] = [r.lora_int_id for r in kwargs["lora_request"]]
+        return [f"out:{p}" for p in prompts]
+
+    llm = types.SimpleNamespace(generate = generate)
+    vu._install_tp_group_generate(llm)
+    other = (["a"], None, [1], [lora(1)])
+    monkeypatch.setattr(vu, "_tp_group_equal_inputs", lambda group, payload: ([other, payload], False))
+    assert llm.generate(["b"], None, lora_request = [lora(2)]) == ["out:b"]
+    assert seen["lora"] == [1, 2]
+
+    single = (["a"], None, 1, None)
+    monkeypatch.setattr(vu, "_tp_group_equal_inputs", lambda group, payload: ([single, payload], False))
+    with pytest.raises(RuntimeError, match = "per-prompt lora_request lists"):
+        llm.generate(["b"], None, lora_request = [lora(2)])
+
+
+def test_generate_batches_pads_tp_ranks_to_equal_calls(monkeypatch):
+    """Ranks of one tp engine with 3 vs 1 prompts at n_batches = 1 both make 3 generate calls (each a collective)."""
+    group = types.SimpleNamespace(cpu_group = "tp")
+    monkeypatch.setattr(vu, "_vllm_tp_group", lambda: group)
+    reduced = []
+
+    def all_reduce(value, op, group = None):
+        reduced.append(group)
+        return 3
+
+    monkeypatch.setattr(vu, "_all_reduce_int", all_reduce)
+    calls = []
+    llm = types.SimpleNamespace(_unsloth_tensor_parallel = 2,
+                                generate = lambda batch, **kw: calls.append(list(batch)) or list(batch))
+    assert vu.generate_batches(llm, ["a"], n_batches = 1) == ["a"]
+    assert calls == [["a"], [], []]
+    assert reduced == ["tp"]
