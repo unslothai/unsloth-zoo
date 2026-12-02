@@ -1773,21 +1773,24 @@ def grpo_compute_loss(
     elif loss_type == "vespo":
         if get_gamma_weights is None:
             raise Exception("vespo is only available in TRL 1.0.0+")
-        # rollout_rs rejected tokens leave the sequence weight (verl response_mask *= keep): neutral IS factor.
+        # TRL >= 1.18 vespo_mask = mask * (ratio > 0); the neutral IS factor keeps TRL < 1.18 (unmasked log IS sum) equal.
+        vespo_mask = ratio_mask
         vespo_is_ratio = importance_sampling_ratio
-        if rs_keep is not None and importance_sampling_ratio is not None and importance_sampling_ratio.shape == rs_keep.shape:
-            vespo_is_ratio = torch.where(rs_keep, importance_sampling_ratio, 1.0)
+        if importance_sampling_ratio is not None:
+            vespo_keep = importance_sampling_ratio > 0
+            vespo_mask = ratio_mask * vespo_keep.to(ratio_mask.dtype)
+            vespo_is_ratio = torch.where(vespo_keep, importance_sampling_ratio, 1.0)
         phi_seq = get_gamma_weights(
             advantages=advantages,
             log_ratio_per_token=ratio_log_ratio,
-            mask=ratio_mask,
+            mask=vespo_mask,
             importance_sampling_ratio=vespo_is_ratio,
             k_pos=vespo_k_pos,
             lambda_pos=vespo_lambda_pos,
             k_neg=vespo_k_neg,
             lambda_neg=vespo_lambda_neg,
         )
-        loss_i = -phi_seq * advantages * new
+        loss_i = -phi_seq * advantages * new * vespo_mask
     elif loss_type == "reinforce":
         # verl compute_policy_loss_reinforce: -sg[w] * A * log pi, no PPO clip. In bypass mode
         # (rollout logps as pi_old) w is built here from pi_theta / pi_rollout with the configured
@@ -1796,12 +1799,12 @@ def grpo_compute_loss(
         with torch.no_grad():
             if kwargs.get("rollout_logps_as_old", False) and old is not None:
                 reinforce_log_w = torch.nan_to_num((new.detach() - old) * mask, nan = 0.0)
-                reinforce_log_w = torch.clamp(reinforce_log_w, min = -20.0, max = 20.0)
+                # Aggregate first, then bound (verl: exp(clamp(masked_sum(log_ratio)))), like the vLLM IS ratio above.
                 if vllm_importance_sampling_mode in ["sequence_mask", "sequence_truncate"]:
-                    reinforce_log_w = torch.clamp(reinforce_log_w.sum(dim = -1, keepdim = True), min = -20.0, max = 20.0)
+                    reinforce_log_w = reinforce_log_w.sum(dim = -1, keepdim = True)
                 elif vllm_importance_sampling_mode in ["geometric_mask", "geometric_truncate"]:
                     reinforce_log_w = reinforce_log_w.sum(dim = -1, keepdim = True) / mask.sum(dim = -1, keepdim = True).clamp(min = 1.0)
-                reinforce_w = torch.exp(reinforce_log_w)
+                reinforce_w = torch.exp(torch.clamp(reinforce_log_w, min = -20.0, max = 20.0))
                 if vllm_importance_sampling_mode in ["token_truncate", "sequence_truncate", "geometric_truncate"]:
                     reinforce_w = torch.clamp(reinforce_w, min = vllm_importance_sampling_clip_min, max = vllm_importance_sampling_clip_max)
                 else:

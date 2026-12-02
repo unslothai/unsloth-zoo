@@ -511,7 +511,7 @@ CISPO_EPS_HIGH = 1.2
 @torch.no_grad()
 def _trl_gamma_weights(advantages, log_ratio_per_token, mask, importance_sampling_ratio,
                        k_pos = 2.0, lambda_pos = 3.0, k_neg = 3.0, lambda_neg = 2.0):
-    """TRL 1.18 GRPOTrainer.get_gamma_weights, verbatim."""
+    """TRL 1.0-1.17 GRPOTrainer.get_gamma_weights, verbatim (1.18 also masks the log IS ratios)."""
     lower_clamp = math.log(1e-8)
     log_ratio_clamped = torch.clamp(log_ratio_per_token, -20.0, 20.0)
     seq_log_ratio = torch.sum(log_ratio_clamped * mask, dim = -1, keepdim = True)
@@ -548,8 +548,11 @@ def _trl_loss_new(new, old, sampling, adv, mask, loss_type, is_mode, ga = 1, num
         t = torch.where(a > 0, 1.0, 1.05)
         per_token = -torch.sigmoid(t * (coef_1 - 1)) * 4 / t * a
     else:
-        phi = _trl_gamma_weights(a, log_ratio, mask, ratio)
-        per_token = -phi * a * new
+        # TRL >= 1.18 vespo_mask = mask * (ratio > 0); a dropped token's IS factor is neutral for this gamma.
+        vm = mask if ratio is None else mask * (ratio > 0)
+        isr = None if ratio is None else torch.where(ratio > 0, ratio, 1.0)
+        phi = _trl_gamma_weights(a, log_ratio, vm, isr)
+        per_token = -phi * a * new * vm
     if ratio is not None and loss_type != "vespo":
         per_token = per_token * ratio
     if loss_type == "sapo":
