@@ -3879,8 +3879,7 @@ def load_layers_to_host(n, placement = "spread", embeddings = False):
     if warmup is not None:
         mu.caching_allocator_warmup = lambda *args, **kwargs: None
         patched.append((mu, "caching_allocator_warmup", warmup))
-    # Transformers 4 dispatches after the load; a one-device map is `model.to(card)`, which would pull every layer
-    # and table already moved to host RAM back onto the card. Those modules sit out that move.
+    # Transformers 4 dispatches after the load; a one-device map is model.to(card), which would pull held layers back.
     dispatch = getattr(mu, "dispatch_model", None)
     if dispatch is not None:
         @functools.wraps(dispatch)

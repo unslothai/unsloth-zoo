@@ -2734,13 +2734,11 @@ def test_shared_pool_never_grows_one_card_of_a_split_layer():
 
 
 def test_load_layers_to_host_keeps_moved_layers_out_of_a_one_device_dispatch(monkeypatch):
-    # Transformers 4 ends from_pretrained with dispatch_model; a one-device map is model.to(card), which would
-    # pull the layers and tables already in host RAM back. A split map (hooks, no .to) is left alone.
     mu = importlib.import_module("transformers.modeling_utils")
     seen = []
 
     def dispatch(model, device_map = None, **kwargs):
-        model.to(torch.float64)   # stands in for the move to the card
+        model.to(torch.float64)
         seen.append({n: p.dtype for n, p in model.named_parameters()})
         model.to(torch.float32)
     monkeypatch.setattr(mu, "dispatch_model", dispatch, raising = False)
