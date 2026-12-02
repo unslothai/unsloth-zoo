@@ -249,7 +249,6 @@ def _dense_parameter_count(config, vocab_size = None):
 
 
 def _16bit_weight_bytes(model_name, dtype, token, revision, trust_remote_code, **kwargs):
-    """(bytes of the 16-bit weights, free RAM), either None when unknown."""
     available = available_ram()
     try:
         from transformers import AutoConfig
@@ -262,9 +261,7 @@ def _16bit_weight_bytes(model_name, dtype, token, revision, trust_remote_code, *
 
 
 def _prefer_16bit_weights(model_name, dtype, token, revision, trust_remote_code, **kwargs):
-    """4-bit on CPU dequantizes every weight in forward, backward and the checkpointed recompute (~12% more CPU time
-    per step on SmolLM2-135M, no lower peak RSS at that size). When the 16-bit weights take at most a quarter of the
-    free RAM, train on them instead. UNSLOTH_CPU_LOAD_IN_4BIT=1 keeps 4-bit. Returns the 16-bit size or None."""
+    """4-bit dequantizes every weight (~12% slower on SmolLM2-135M); prefer 16-bit when it fits in 1/4 of free RAM."""
     if os.environ.get("UNSLOTH_CPU_LOAD_IN_4BIT", "").strip().lower() in ("1", "true", "yes", "on"):
         return None
     size, available = _16bit_weight_bytes(model_name, dtype, token, revision, trust_remote_code, **kwargs)
@@ -280,16 +277,13 @@ def _frozen_bf16_wanted(frozen_env):
 
 
 def _unquantized_load_dtype(model_name, dtype, auto_dtype, frozen_env, **kwargs):
-    """The dtype a 16-bit fallback stores its weights in: a bfloat16 checkpoint stays bfloat16 under dtype = "auto" or
-    frozen bfloat16 storage (CPUs without native bfloat16), else ``dtype``."""
     if not (auto_dtype or (dtype == torch.float32 and _frozen_bf16_wanted(frozen_env))):
         return dtype
     return torch.bfloat16 if _checkpoint_dtype(model_name, **kwargs) == torch.bfloat16 else dtype
 
 
 def _no_cpu_4bit_message(model_name, dtype, token, revision, trust_remote_code, **kwargs):
-    """The fallback line naming why 4-bit is off; raises when the unquantized weights alone exceed the free RAM (the
-    load would swap or be killed)."""
+    """Return the message for why 4-bit is off; raise if the 16-bit weights exceed free RAM."""
     import importlib.util
     if os.environ.get("UNSLOTH_CPU_LOAD_IN_4BIT", "").strip().lower() in ("0", "false", "no", "off"):
         why = "UNSLOTH_CPU_LOAD_IN_4BIT=0 turns 4-bit off"

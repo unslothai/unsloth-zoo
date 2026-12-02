@@ -245,8 +245,6 @@ def _no_bnb(monkeypatch):
 
 
 def test_missing_bitsandbytes_is_named_with_the_fix(tmp_path, monkeypatch):
-    # load_in_4bit = True without bitsandbytes: the line says bitsandbytes is missing and how to get it, not that
-    # 4-bit "does not work on this CPU", and 16-bit weights load when they fit.
     from unsloth_zoo.cpu import loader
 
     _no_bnb(monkeypatch)
@@ -271,8 +269,6 @@ def test_broken_bitsandbytes_keeps_the_cpu_message(tmp_path, monkeypatch):
 
 
 def test_no_4bit_and_16bit_too_big_for_ram_refuses(tmp_path, monkeypatch):
-    # No working 4-bit and 16-bit weights larger than the free RAM: refuse with the reason, instead of a load
-    # that swaps or is killed. load_in_4bit = False still loads 16-bit.
     import transformers
     from unsloth_zoo.cpu import loader
 
@@ -303,8 +299,7 @@ def test_16bit_weight_bytes_reads_the_config(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("frozen_env, loads", [("", True), ("0", False)])
 def test_no_bf16_cpu_sizes_a_bf16_checkpoint_as_the_bf16_it_loads(tmp_path, monkeypatch, frozen_env, loads):
-    # No native bf16: dtype resolves to float32, but frozen bf16 storage loads a bf16 checkpoint in bf16. Free RAM
-    # between the two sizes loads; UNSLOTH_CPU_FROZEN_BF16=0 loads float32, which does not fit.
+    # Free RAM is 3 bytes per parameter: bf16 (2 bytes) fits, float32 (4 bytes) does not.
     import transformers
     from unsloth_zoo.cpu import loader
 
