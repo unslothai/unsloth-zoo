@@ -3503,12 +3503,19 @@ _EXTRA_EMBED_KEYS = ("model.embeddings.weight",)
 def _shared_weight_dtype(quant_state_dict, dtype):
     """The dtype to build the Hugging Face side in. On XPU the loader and vLLM can judge bf16 on different
     devices (vLLM refuses bf16 on an Arc A770; a released unsloth judges an unused emulating XPU), so
-    follow the fp16 / bf16 embedding vLLM shares in either direction, never a guess."""
-    if DEVICE_TYPE != "xpu" or dtype not in (torch.float16, torch.bfloat16):
+    follow the fp16 / bf16 embedding vLLM shares in either direction, never a guess.
+    On CUDA only the fp16 fallback is followed: a FORCE_FLOAT32 family (glm4_moe, qwen3_moe, qwen3_5, gemma3)
+    asks for bf16, load_vllm runs fp16 on a GPU without bf16 (T4, V100), and a bf16 rebuild would copy every
+    shared weight (the forced float32 pass then casts the copy back to fp16)."""
+    if dtype not in (torch.float16, torch.bfloat16):
+        return dtype
+    if DEVICE_TYPE != "xpu" and dtype != torch.bfloat16:
         return dtype
     for key in TIED_EMBED_KEYS + _EXTRA_EMBED_KEYS:
         weight = getattr(quant_state_dict.get(key, None), "data", quant_state_dict.get(key, None))
         if isinstance(weight, torch.Tensor):
+            if DEVICE_TYPE != "xpu":
+                return torch.float16 if weight.dtype == torch.float16 else dtype
             return weight.dtype if weight.dtype in (torch.float16, torch.bfloat16) else dtype
     return dtype
 pass
