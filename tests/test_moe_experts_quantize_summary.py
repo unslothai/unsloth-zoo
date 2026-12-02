@@ -79,15 +79,12 @@ def test_nf4_stack_whose_routing_raises_stays_16_bit(monkeypatch, device):
 
 
 def _fake_nf4(value, dtype, module):
-    # bitsandbytes also leaves its quant_state on the module it packs for.
     module.quant_state = object()
     return nn.Parameter(torch.zeros(value.numel() // 2, 1, dtype = torch.uint8, device = value.device),
                         requires_grad = False)
 
 
 class _CustomForwardExperts(_Experts):
-    """A dense forward of its own: neither an Unsloth forward nor the generic transformers one, so the router declines."""
-
     def forward(self, hidden_states, top_k_index, top_k_weights):
         return hidden_states @ self.down_proj[0] @ self.gate_up_proj[0][: self.intermediate_dim]
 
@@ -100,7 +97,6 @@ def test_nf4_stack_whose_routing_declines_stays_16_bit(monkeypatch):
     gate_up, down = experts.gate_up_proj, experts.down_proj
     x = torch.randn(3, 128, dtype = torch.bfloat16)
     want = experts(x, None, None)
-    # The real router declines this forward by returning False, not by raising.
     assert mb._route_generic_bnb4bit_experts_class(experts) is False
     summary = {}
     assert pe.quantize_moe_expert_stacks(model, "nf4", summary = summary) == 0

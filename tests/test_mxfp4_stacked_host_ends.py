@@ -71,7 +71,6 @@ def test_multi_chunk_layer_reads_the_expert_ends_once(monkeypatch):
 
 @pytest.mark.parametrize("hooks", ["none", "detach", "offload"])
 def test_saved_tensor_hooks_keep_one_read_per_layer(monkeypatch, hooks):
-    # Offload-style hooks hand backward a new tensor object for the saved counts; the GEMM is stubbed.
     reads = []
     real_tolist = torch.Tensor.tolist
 
@@ -98,13 +97,11 @@ def test_saved_tensor_hooks_keep_one_read_per_layer(monkeypatch, hooks):
         gate_up = mse.mxfp4_grouped_linear(x, None, counts, None, host_ends)
         out = mse.mxfp4_grouped_linear(gate_up, None, counts, None, host_ends)
     out.sum().backward()
-    # gate_up and down, forward and backward, share one read.
     assert len(reads) == 1
     assert torch.equal(x.grad, torch.full_like(x, 4))
 
 
 def test_host_ends_do_not_keep_the_counts_alive():
-    # The autograd context owns the cache: a strong reference would pin counts that an offload hook let go.
     import gc
     import weakref
     counts = torch.tensor([2, 0, 3, 1])

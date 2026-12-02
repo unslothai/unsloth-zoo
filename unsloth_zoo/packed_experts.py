@@ -1296,7 +1296,7 @@ def quantize_moe_expert_stacks(model, fmt, dtype = None, summary = None):
     """RTN-quantize every frozen 16-bit routed-expert stack in place; returns the count (unknown layouts skipped).
 
     ``summary`` (a dict) receives ``converted`` (stacks), ``dense`` ({reason: [stacks, bytes]} for the ones left 16 bit)
-    and ``unrouted`` (experts modules whose NF4 routing raised or declined: put back to 16 bit, not counted)."""
+    and ``unrouted`` (modules whose NF4 routing raised or declined; restored to 16 bit, not counted)."""
     if fmt not in EXPERTS_QUANTIZE_FORMATS:
         raise ValueError(f"Unsloth: unknown expert quantization {fmt!r}")
     replaced = 0
@@ -1345,8 +1345,7 @@ def quantize_moe_expert_stacks(model, fmt, dtype = None, summary = None):
         if fmt == "nf4":
             try:
                 from unsloth_zoo.temporary_patches.moe_utils_bnb4bit import _expert_forward_is_handled
-                # Same predicate as the 4-bit loader: an Unsloth forward, or a generic one the router took.
-                # The router returns False (it does not raise) for a forward it declines.
+                # The router returns False, not an exception, for a declined forward.
                 failure = None if _expert_forward_is_handled(experts) else "forward not routed for 4-bit stacks"
             except Exception as error:
                 failure = f"{type(error).__name__}: {error}"
@@ -1355,7 +1354,7 @@ def quantize_moe_expert_stacks(model, fmt, dtype = None, summary = None):
                 for name, param, _ in plan:
                     experts._parameters[name] = param
                 if not had_quant_state:
-                    experts.__dict__.pop("quant_state", None)   # bitsandbytes sets it on the module it packs for
+                    experts.__dict__.pop("quant_state", None)
                 keep_dense("NF4 routing failed", experts)
                 unrouted.append(f"{module_name or type(experts).__name__}: {failure}")
                 continue

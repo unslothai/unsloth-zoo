@@ -182,9 +182,7 @@ def _chunk_budget(device):
 
 
 class _HostEnds:
-    """One layer's host expert ends: read at most once, and reused only for the identical ``counts`` tensor.
-
-    Held weakly, so saved-tensor hooks that offload ``counts`` can still free it before backward."""
+    """One layer's host expert ends, reused only for identical ``counts``; held weakly so offload hooks can free it."""
 
     __slots__ = ("counts", "ends")
 
@@ -193,7 +191,6 @@ class _HostEnds:
         self.ends = None
 
     def adopt(self, counts):
-        """Backward's saved ``counts``: the same values as forward's, but a new object under saved-tensor hooks."""
         self.counts = weakref.ref(counts)
         return self
 
