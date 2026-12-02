@@ -93,11 +93,14 @@ _GROUPED_CHUNK_ELEMS = 1 << 26
 # chunk of experts once, then 16-bit GEMMs): the tile kernel decodes every weight tile again per BLOCK_M rows. From
 # op sweeps at Qwen3-30B-A3B expert shapes (E=128, 1536 x 2048 and 2048 x 768, fwd + dX summed): on L4 and RTX PRO
 # 6000 the fused kernel wins up to 128 rows for 256-value formats (Q2_K / Q4_K / Q6_K) and up to 64 for Q5_1, and
-# loses 1.4-3x above; a Qwen3-30B-A3B UD-Q2_K_XL LoRA step (256 rows per expert) on L4 is 26% faster. ROCm keeps the
+# loses 1.4-3x above; a Qwen3-30B-A3B UD-Q2_K_XL LoRA step (256 rows per expert) on L4 is 29% faster. ROCm keeps the
 # fused kernel (not measured). UNSLOTH_GGUF_GROUPED_MAX_ROWS overrides (0: the fallback outside graph capture).
 _GROUPED_MAX_ROWS_ENV = os.environ.get("UNSLOTH_GGUF_GROUPED_MAX_ROWS")
 _GROUPED_ROW_CAPS = {}
-_GROUPED_CAP_HBM = (32, 32)  # (256-value blocks, smaller blocks) on sm80 / sm90 / sm100: not swept yet
+# HBM parts (sm80 / sm90 / sm100) were not swept: fused only up to 32 rows per expert there, since dequantize +
+# cuBLAS is cheap on HBM (the dense cap there is 8 / 16) and a Gemma 4 A100 profile at ~64 rows per expert spent
+# ~10 ms per fused grouped call.
+_GROUPED_CAP_HBM = (32, 32)  # (256-value blocks, smaller blocks)
 _GROUPED_CAP_OTHER = (128, 64)
 _NATIVE_GROUPED_GEMM = {}
 
@@ -123,11 +126,13 @@ def _default_grouped_row_cap(index, ggml_type):
 
 
 def _native_grouped_gemm(index):
-    """sm90+ CUDA: torch._grouped_mm has its own kernels there (one launch per chunk beat one matmul per expert by
-    1.4-2x on RTX PRO 6000); below, one cuBLAS matmul per expert was as fast or faster (L4)."""
+    """One grouped GEMM per decoded chunk on HBM parts (sm80 / sm90 / sm100) and sm120: 1.4-2x faster than one matmul
+    per expert on RTX PRO 6000, and a Qwen3-30B-A3B Q4_K_M LoRA step 5% faster than main on A100-80GB. On sm86 / sm89
+    one cuBLAS matmul per expert was as fast or up to 10% faster (L4), so those keep the loop."""
     ok = _NATIVE_GROUPED_GEMM.get(index)
     if ok is None:
-        ok = _NATIVE_GROUPED_GEMM[index] = not is_rocm_torch() and torch.cuda.get_device_capability(index)[0] >= 9
+        cap = torch.cuda.get_device_capability(index)
+        ok = _NATIVE_GROUPED_GEMM[index] = not is_rocm_torch() and (cap in _HBM_ARCHS or cap[0] >= 9)
     return ok
 
 
@@ -698,7 +703,7 @@ _GROUPED_TORCH_MM_FAILED = set()
 
 def _chunk_grouped_mm(x, w, chunk, trans_b, out):
     """One grouped GEMM over a decoded chunk (its experts' rows are contiguous in x): one launch instead of one
-    matmul per expert. False when it is not used here (off CUDA, below sm90, killed by UNSLOTH_GGUF_GROUPED_TORCH_MM=0,
+    matmul per expert. False when it is not used here (off CUDA, sm86 / sm89 / sm75, killed by UNSLOTH_GGUF_GROUPED_TORCH_MM=0,
     or the grouped GEMM refused once on this device): the caller loops over the experts."""
     if not x.is_cuda or x.dtype not in (torch.bfloat16, torch.float16) or not _env_on("UNSLOTH_GGUF_GROUPED_TORCH_MM"):
         return False

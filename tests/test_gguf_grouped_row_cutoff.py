@@ -15,7 +15,7 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """Grouped GGUF GEMM rows-per-expert cutoff: above the per-device cap a grouped call leaves the fused tile kernel for
-the chunked dequantize + 16-bit GEMMs (one grouped GEMM per chunk on sm90+), except under CUDA graph capture."""
+the chunked dequantize + 16-bit GEMMs (one grouped GEMM per chunk on HBM parts and sm90+), except under CUDA graph capture."""
 
 import pytest
 import torch
@@ -43,7 +43,7 @@ def test_default_caps_by_device_and_block_size(cap, hbm, fresh_caps, monkeypatch
     assert gguf_ops._default_grouped_row_cap(0, T.Q2_K) == big
     assert gguf_ops._default_grouped_row_cap(0, T.Q5_1) == small
     assert gguf_ops._default_grouped_row_cap(0, T.Q8_0) == small
-    assert gguf_ops._native_grouped_gemm(0) == (cap[0] >= 9)
+    assert gguf_ops._native_grouped_gemm(0) == (hbm or cap[0] >= 9)
 
 
 def test_rocm_keeps_the_fused_kernel(fresh_caps, monkeypatch):
