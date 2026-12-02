@@ -659,6 +659,19 @@ def _graph_task_id():
     return get() if get is not None else -1
 
 
+_STACK_COMPANIONS = ("packed_scales", "packed_global", "mxfp4_scales")
+
+
+def _place_companions(p, device):
+    """Swaps move only `.data`; companions left on the host trigger a graph break and CheckpointError on recompute."""
+    if device is None or device.type in ("cpu", "meta"):
+        return
+    for name in _STACK_COMPANIONS:
+        t = p.__dict__.get(name)
+        if isinstance(t, torch.Tensor) and t.device != device and t.device.type != "meta":
+            setattr(p, name, t.to(device))
+
+
 def _swappable(module):
     kept = {id(p) for m in module.modules() if getattr(m, "_unsloth_host_kept", False) for p in m.parameters()}
     out = []
@@ -1519,6 +1532,10 @@ class BlockSwap:
                     self._compress_beside_disk(fit_with)
                 self._disk_tier = _disk().DiskTier(self._staging_bytes() // 2, slots = 2)
             self._pack()
+            # After packing freed the originals, so setup never holds both on the card.
+            for b in self.blocks:
+                for p, d in zip(b.params, b.devices):
+                    _place_companions(p, torch.device(d))
             if self._disk_tier is not None and not any(b.disk is not None for b in self.blocks):
                 # Every disk block moved into the host RAM the encoded blocks freed: no reads, no staging ring.
                 self._disk_tier.close()
