@@ -34,7 +34,6 @@ if not hasattr(hub_kernels, "use_kernel_func_from_hub_with_fallback"):
 
 def _original_decorator():
     fn = hub_kernels.use_kernel_func_from_hub_with_fallback
-    # Unsloth's causal-conv patch wraps the decorator; the mamba_ssm path is the same underneath.
     return getattr(fn, "__wrapped__", fn)
 
 
@@ -56,7 +55,6 @@ def fake_mamba_ssm(monkeypatch):
     monkeypatch.setitem(sys.modules, "mamba_ssm", pkg)
     devices = getattr(hub_kernels, "_PACKAGE_SUPPORTED_DEVICES", None)
     if devices is not None:
-        # The real package is CUDA only; let the CPU inputs here reach the fake kernel.
         monkeypatch.setitem(devices, "mamba_ssm", ("cpu", "cuda"))
     return traced
 
@@ -87,7 +85,7 @@ def test_package_root_kernel_is_not_traced(fake_mamba_ssm):
 
 
 def test_unpatched_kernel_is_traced_control(fake_mamba_ssm):
-    # Control: without the patch Dynamo walks into the kernel, which is what the patch prevents.
+    # Control: unpatched, Dynamo traces the kernel.
     decorated = _original_decorator()("mamba_chunk_scan_combined", "mamba_ssm")(_torch_reference)
     module = _modeling_module(decorated)
     torch._dynamo.reset()
@@ -151,8 +149,7 @@ print("REGEN_DISABLED", bool(found) and all(flag for _, _, flag in found))
 
 
 def test_disable_survives_source_regeneration(tmp_path):
-    # unsloth_compile_transformers re-emits the hub-decorated functions into the compiled module;
-    # its callers must still reach the disabled wrapper, not a fresh undisabled copy.
+    # The compiled module re-emits the hub-decorated functions; they must stay disabled.
     pytest.importorskip("transformers.models.bamba.modeling_bamba")
     import subprocess
 

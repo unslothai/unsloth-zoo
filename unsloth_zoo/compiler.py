@@ -6097,8 +6097,7 @@ _MAMBA_SSM_KERNELS = frozenset((
 
 
 def _hub_wrapper_nonlocals(obj):
-    """Closure of transformers' `use_kernel_func_from_hub_with_fallback` wrapper behind `obj`
-    (a plain function, or the `kernels` Func module whose class forward closes over it); {} if none."""
+    """Closure of transformers' `use_kernel_func_from_hub_with_fallback` wrapper behind a function or kernels Func."""
     fn = obj
     if isinstance(obj, torch.nn.Module):
         forward = vars(type(obj)).get("forward")
@@ -6120,8 +6119,7 @@ def _hub_wrapper_nonlocals(obj):
 
 
 def _kernelized_now(func):
-    """True if `kernels` routes this global Func to a hub kernel for the active model
-    (the same test kernels' Func.forward makes while compiling)."""
+    """Same test kernels' Func.forward makes: is this Func routed to a hub kernel for the active model?"""
     try:
         from kernels._internals.layer import layer as kernels_layer
         active = kernels_layer._ACTIVE_KERNEL_FUNCS.get()
@@ -6135,8 +6133,7 @@ def _disabled_kernel_call(obj, package_kernel):
     def run_kernel(*args, **kwargs):
         return obj(*args, **kwargs)
 
-    # Plain disable, as compile_mamba_ssm uses: these kernels fail to trace in decode compile as well.
-    # recursive: the kernel's own frames (autograd.Function, Triton launch) must not be compiled either.
+    # Plain disable, not _unless_decode: these kernels fail to trace in decode compile too.
     disabled = torch.compiler.disable(run_kernel, recursive = True)
 
     def call(*args, **kwargs):
@@ -6151,12 +6148,9 @@ def _disabled_kernel_call(obj, package_kernel):
 
 
 def disable_hub_mamba_ssm_kernels(modeling_file, UNSLOTH_ENABLE_LOGGING = False):
-    """transformers 5.x reaches mamba_ssm through `use_kernel_func_from_hub_with_fallback`, which takes
-    `mamba_ssm.<name>` from the package root or, after kernelize, the kernels-community hub module.
-    Neither is the `mamba_ssm.ops.triton.ssd_combined` attribute `compile_mamba_ssm` disables, so a
-    compiled block (Bamba, FalconH1) has Dynamo trace the Triton autograd.Function, fail on its
-    backward, and graph-break only after that attempt. Route those globals through a disabled call
-    while a real kernel runs; the torch reference path stays traceable."""
+    """transformers 5.x takes mamba_ssm kernels from the package root or the kernels hub, not the
+    ssd_combined attributes compile_mamba_ssm disables, so Dynamo traced them and failed on the backward.
+    Route those globals through a disabled call while a real kernel runs; the torch path stays compiled."""
     if modeling_file is None:
         return 0
     wrapped = 0
@@ -8251,8 +8245,7 @@ def unsloth_compile_transformers(
         disable,
         combined_module,
     )
-    # The regenerated source re-applies the hub decorator, so its mamba_ssm globals start undisabled again.
-    # Rebind them before they are copied back into the modeling file below.
+    # Regenerated source re-applies the hub decorator: rebind before copying back into the modeling file.
     if combined_module is not None:
         _try_disable_hub_mamba_ssm_kernels(combined_module, UNSLOTH_ENABLE_LOGGING)
     # Quick exit
