@@ -359,7 +359,7 @@ def _windows_commands():
 
 
 def _windows_rocm_torch():
-    """On ROCm torch the MSVC link fails (LNK1120): c10.lib lacks c10::ValueError(SourceLocation, std::string) that ATen headers reference."""
+    """MSVC link fails on ROCm torch (LNK1120): c10.lib lacks a symbol ATen headers use."""
     from unsloth_zoo.rocm_build import is_rocm_torch
     return is_rocm_torch(torch)
 

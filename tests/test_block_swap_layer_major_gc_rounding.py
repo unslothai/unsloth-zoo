@@ -31,7 +31,6 @@ def offload(monkeypatch):
     monkeypatch.setenv("UNSLOTH_ALLOW_CPU", "1")
     monkeypatch.setenv("UNSLOTH_DISABLE_PINNED_MEMORY", "1")
     monkeypatch.setenv("UNSLOTH_DISABLE_DOUBLE_BUFFER", "1")
-    # The host GPU's unified-memory keep decision (AMD gfx1151, GB10) must not apply to this CPU run.
     monkeypatch.setattr(G, "_keep_on_device_indices", lambda: frozenset())
     G._double_buffer_disabled.cache_clear()
     saved = {n: getattr(G, n, None) for n in _SAVED}
