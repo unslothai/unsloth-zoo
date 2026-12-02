@@ -482,18 +482,13 @@ def test_installed_with_standby():
 
 
 def _rollout_outputs(rows):
-    # vLLM RequestOutputs: one prompt with its completions per (prompt length, [completion lengths])
     return [types.SimpleNamespace(prompt_token_ids = [0] * p,
                                   outputs = [types.SimpleNamespace(token_ids = [0] * c) for c in cs])
             for p, cs in rows]
 
 
 def test_standby_rollout_tokens_counts_separately_padded_prompt_and_completion():
-    # The trainer pads prompts to the longest prompt and completions to the longest completion, then concatenates
-    # them: a long prompt with a short completion next to a short prompt with a long completion is 2 x (2048 + 2048)
-    # tokens, not 2 x the longest single row (2080).
     assert vu._standby_rollout_tokens(_rollout_outputs([(2048, [32]), (32, [2048])])) == 2 * 4096
-    # Uniform lengths are unchanged.
     assert vu._standby_rollout_tokens(_rollout_outputs([(100, [50, 50]), (100, [50])])) == 3 * 150
     assert vu._standby_rollout_tokens(_rollout_outputs([(100, [10, 70]), (40, [70])])) == 3 * 170
     assert vu._standby_rollout_tokens([]) == 0
@@ -501,7 +496,6 @@ def test_standby_rollout_tokens_counts_separately_padded_prompt_and_completion()
 
 
 def test_standby_rollout_shape_spans_the_rollouts_generate_calls():
-    # One rollout over two generate calls is padded as a whole: 2 x (2048 + 2048), not 2048 + 32 + 32 + 2048.
     shape = vu._standby_rollout_shape(_rollout_outputs([(2048, [32])]))
     shape = vu._standby_rollout_shape(_rollout_outputs([(32, [2048])]), shape)
     assert vu._standby_rollout_tokens((), shape) == 2 * 4096

@@ -1781,9 +1781,7 @@ pass
 
 
 def _standby_rollout_shape(outputs, shape = (0, 0, 0)):
-    # (rows, longest prompt, longest completion), folded across the rollout's generate calls: trainers pad prompts and
-    # completions separately over the whole rollout and concatenate them, so a single row's prompt + completion
-    # undercounts (up to 2x).
+    # Trainers pad prompts and completions separately per rollout: use the maxima across its generate calls, not per row.
     rows, prompt_max, completion_max = shape
     for out in outputs if isinstance(outputs, (list, tuple)) else ():
         prompt = len(getattr(out, "prompt_token_ids", None) or ())
