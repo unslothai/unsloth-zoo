@@ -14,10 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""GRPO's gradient PrefixGrouper stays on when entropy is needed (top_entropy_quantile < 1 or an entropy bonus):
-its grad forward scores each target's entropy from the same head row as its log-prob, scattered into the packed
-[rows, W] layout, so the entropy mask / bonus see the values a per-row forward gives."""
-
 import contextlib
 import inspect
 import sys
@@ -37,7 +33,7 @@ import unsloth_zoo.rl_replacements as rr
 
 VOCAB, HIDDEN = 23, 6
 L = W = 4
-ROWS = [[3, 5, 7, 9], [3, 5, 11, 13]]   # both rows share the [3, 5] prefix
+ROWS = [[3, 5, 7, 9], [3, 5, 11, 13]]
 FLAT = [3, 5, 7, 9, 11, 13]
 POS = [0, 1, 2, 3, 2, 3]
 TGT_ROWS = [0, 0, 0, 1, 1, 1]
@@ -48,7 +44,7 @@ TEMPERATURE = 0.7
 
 
 class _Model(torch.nn.Module):
-    """Position-local, so grouped and per-row forwards agree exactly. hidden_states=True is the Unsloth forward."""
+    """Position-local, so grouped and per-row forwards agree exactly."""
     def __init__(self, hidden_states):
         super().__init__()
         torch.manual_seed(0)
@@ -107,7 +103,6 @@ def _run(hidden_states, entropy_bonus_on):
 
 
 def _reference():
-    """Per-row log-probs and entropies straight from the model, no grouping."""
     model = _Model(hidden_states = False)
     lp = torch.zeros(len(ROWS), L)
     en = torch.zeros(len(ROWS), L)
@@ -138,7 +133,7 @@ def test_prefix_grouper_forward_scores_entropies(hidden_states, entropy_bonus_on
     assert lp.shape == en.shape == (len(ROWS), W)
     assert torch.allclose(lp.float(), ref_lp, atol = 1e-5), (lp, ref_lp)
     assert torch.allclose(en.float(), ref_en, atol = 1e-5), (en, ref_en)
-    # log-probs always carry the policy gradient; entropies only for the bonus (the mask needs none)
+    # entropies need grad only for the bonus; the mask needs none
     assert lp.requires_grad
     if hidden_states:
         assert en.requires_grad is entropy_bonus_on

@@ -5130,9 +5130,7 @@ def grpo_accumulated_loss(
                     _pg_funcs = ()
             grpo_accumulated_loss._pg_funcs = _pg_funcs
         # Skip PG under vLLM (fast_inference=True): rollout dominates the step, so the
-        # saving is small and the first-use self-verify is net overhead. Entropy (top_entropy_quantile < 1 or an
-        # entropy bonus) keeps PG: each scored token's entropy reads only its own head row, which the shared-prefix
-        # forward produces as the packed one does, so _pg_grad_forward scores both.
+        # saving is small, first-use self-verify is net overhead. Entropy stays on PG: target head rows match packed.
         _pg_engage = bool(_pg_funcs) and not getattr(trainer, "use_vllm", False)
         # Collective forwards (sharded FSDP2): PG's layout and verify forward are rank-local, so ranks would
         # run different forward counts. Its own line: unsloth rewrites the one above.
@@ -5609,7 +5607,6 @@ def grpo_accumulated_loss(
         # Verify runs under no_grad, then a separate grad forward builds new_logprobs,
         # so no inference tensors are saved for backward.
         def _pg_grad_forward(defer = False, entropy = False):
-            # entropy: also score each target's entropy; returns (log-probs, entropies), both [rows, W] as packed
             _pg_chunks = max(1, total_rows * multiplier)
             _pg_raw = False
             with autocaster:
@@ -5653,7 +5650,6 @@ def grpo_accumulated_loss(
                         from functools import partial
                         _pg_fn = partial(_pg_fn, lm_head_bias = lm_head_bias)
                 if entropy:
-                    # The packed path's scorers on the layout's target rows, scattered as extract_logps does
                     _pg_lay = _pg_layout
                     _pg_dev = _h.device
                     _pg_ph = _h[0, _pg_lay.tgt_pred.to(_pg_dev), :].unsqueeze(0)
@@ -5676,7 +5672,7 @@ def grpo_accumulated_loss(
                         _h, lm_head, _pg_fn,
                         _pg_chunks, logit_scale_multiply, logit_scale_divide,
                         logit_softcapping, temperature,
-                    )  # [total_rows, W] with grad
+                    )
                 # GPT-OSS offload race guard
                 device_synchronize()
                 return _pg_lp
@@ -5736,8 +5732,7 @@ def grpo_accumulated_loss(
                     _pg_phase_verify = False   # packed freed: an OOM below is PG-alone
                     _pg_result = _pg_grad_forward(defer = _fused_route, entropy = _need_entropy)
                     if isinstance(_pg_result, tuple):
-                        # (log-probs, entropies), or (placeholder log-probs, deferred lm_head inputs): the fused
-                        # loss op then scores the entropy bonus, as for packing
+                        # 2nd item: entropies, or (fused route) deferred lm_head inputs; the 1st is then a placeholder.
                         _pg_result, _pg_second = _pg_result
                         if torch.is_tensor(_pg_second):
                             _pg_entropies = _pg_second
