@@ -1,8 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 
-"""Mega-cache restarts with real CPU torch.compile: a non-zero rank's own graphs (a pipeline stage) and the first model of
-a two-model process must hit the bundle after the local Inductor cache is wiped."""
-
 import importlib.util
 import json
 import os
@@ -112,7 +109,6 @@ def child(tmp_path):
 
 def test_non_zero_rank_graph_hits_after_restart(tmp_path, child):
     assert _run_pp(tmp_path, child, 1) == [0, 0]
-    # Rank 1 compiled a graph rank 0 never did; it must come back from the bundle.
     assert _run_pp(tmp_path, child, 2) == [1, 1]
 
 
@@ -132,5 +128,4 @@ def test_first_model_hits_before_the_second_registers(tmp_path, child):
         )
         hits.append(json.loads(out.read_text()))
     assert hits[0] == {"a_hits": 0, "b_hits": 0}
-    # Model A runs before B registers, so it looks up the A-only key: it must find A's artifacts there.
     assert hits[1] == {"a_hits": 1, "b_hits": 1}

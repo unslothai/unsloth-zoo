@@ -543,8 +543,7 @@ def megacache_load(model_type, compile_kwargs = None, torch_compile_options = No
         _model_key(model_type, compile_kwargs or {}, torch_compile_options or {})
     )
     key = _bundle_key()
-    # A second model extends the key set: publish what already ran under the old key first, else a restart that runs the
-    # first model before registering the second looks up the old key, finds nothing and recompiles it.
+    # Publish under the pre-extension key first: a restart running model A before B registers looks up that key.
     if previous_key is not None and previous_key != key and _recorded_identities():
         _save_key(previous_key, _STATE["loaded_model_keys"])
     _STATE["loaded_model_keys"] = list(_STATE["model_keys"])
@@ -601,8 +600,7 @@ pass
 
 
 def _rank_may_save():
-    # Every rank saves, else ranks != 0 recompile on each restart: Inductor keys include the device index, so even
-    # symmetric DDP ranks add their own entries. UNSLOTH_MEGA_CACHE_RANK0_ONLY=1 restores the LOCAL_RANK (else RANK) 0 gate.
+    # Every rank saves: Inductor keys include the device index, so ranks != 0 would recompile on each restart.
     if os.environ.get("UNSLOTH_MEGA_CACHE_RANK0_ONLY", "0") == "1":
         return os.environ.get("LOCAL_RANK", os.environ.get("RANK", "0")) == "0"
     return True
@@ -610,7 +608,6 @@ pass
 
 
 def _save_key(key, model_keys):
-    """Save this process's recorded artifacts under ``key``; never raises."""
     if not _rank_may_save():
         return False
     try:
