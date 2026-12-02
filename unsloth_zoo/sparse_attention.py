@@ -60,6 +60,8 @@ import torch
 SPARSE_ATTN_STATS = {"gather": 0, "triton": 0, "flex": 0, "torch": 0, "hd512": 0, "fallback": 0}
 # QSA selection: query chunks scanned for top-k boundary ties, and rows recomputed the reference's way.
 QSA_TIE_STATS = {"chunks": 0, "tied_rows": 0}
+# QSA selection: calls answered from the mask geometry alone (every document short) vs calls that ran the indexer.
+QSA_SHORT_DOC_STATS = {"short": 0, "scored": 0}
 
 
 @torch.compiler.assume_constant_result
@@ -74,6 +76,13 @@ def _exact_ties():
     default (host sync per query chunk, one topk per tied row: L4 medium Qwen 4k 756 vs 641 ms
     per step); without it a tied row may keep another equally-scored block"""
     return _env("UNSLOTH_QWEN4_EXP_EXACT_TIES", "0") == "1"
+
+
+def _short_doc_qsa_enabled():
+    """UNSLOTH_QWEN4_EXP_SHORT_DOC_QSA=0 always runs the indexer, even when every document is shorter than the
+    token budget (a packed row of short documents) and the selection is every visible key."""
+    return _env("UNSLOTH_QWEN4_EXP_SHORT_DOC_QSA", "1") != "0"
+
 
 _BACKENDS = ("gather", "triton", "flex", "torch")
 _FAILED = {}
@@ -852,6 +861,22 @@ def qsa_select_tokens(indexer, hidden_states, position_embeddings, attention_mas
     if geometry is None:
         return None
     lo, hi, row_starts = geometry
+    arange_r = torch.arange(ratio, device = hidden_states.device)
+    width = top_blocks * ratio + ratio - 1
+    if past_key_values is None and _short_doc_qsa_enabled():
+        # Every query sees at most top_blocks complete blocks (each document is shorter than
+        # token_budget + compress_ratio, the reference's own short-sequence bound): top-k keeps them all and the
+        # tail covers the rest, so the selection is the visible interval [lo, hi]. Same slot layout as below:
+        # complete blocks in ascending order (the scored path orders them by score), then the tail.
+        full = ((hi - lo + 1) // ratio) * ratio                                               # [b, s]
+        if int(full.max()) <= top_blocks * ratio:
+            QSA_SHORT_DOC_STATS["short"] += 1
+            slots = torch.arange(top_blocks * ratio, device = hidden_states.device)
+            blocks = torch.where(slots < full[..., None], lo[..., None] + slots, -1)
+            tail = (lo + full)[..., None] + arange_r[: ratio - 1]
+            tail = torch.where(tail <= hi[..., None], tail, -1)
+            return torch.cat([blocks, tail], dim = -1).to(torch.int32)
+    QSA_SHORT_DOC_STATS["scored"] += 1
     full_cos, full_sin = position_embeddings
     cos, sin = full_cos[:, -seq:, :], full_sin[:, -seq:, :]
     qk = indexer.index_qk_proj(hidden_states)
@@ -862,8 +887,6 @@ def qsa_select_tokens(indexer, hidden_states, position_embeddings, attention_mas
     if past_key_values is not None:
         raw_keys = past_key_values.update_indexer(raw_keys, indexer.layer_idx)
 
-    arange_r = torch.arange(ratio, device = hidden_states.device)
-    width = top_blocks * ratio + ratio - 1
     out = torch.full((batch, seq, width), -1, dtype = torch.int32, device = hidden_states.device)
     for b in range(batch):
         # Block starts: every ratio-th key from its row's first visible key, whole block inside the sequence.
