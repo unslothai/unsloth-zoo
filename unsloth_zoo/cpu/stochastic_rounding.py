@@ -27,7 +27,10 @@ seed, alike on replicas and after a resume, and never torch's single-threaded CP
 
 DTensor weights step their local shard; their noise index mixes in the shard's start, so replicas round alike and shards draw different noise.
 
-all-float32 moments step in float32: bfloat16 moments round to nearest, so at beta2 = 0.999 the variance never decays.
+Moments are float32 (torch's AdamW would make them bfloat16): the fused kernel rounds bfloat16 moments to nearest, so at
+beta2 = 0.999 the variance never decays (0.999 * v rounds back to v). bfloat16 moments from an older checkpoint, or the
+bfloat16 copies torch's load_state_dict casts them to, are upcast at the next step. This costs 4 more bytes per weight;
+UNSLOTH_CPU_SR_BF16_MOMENTS=1 keeps bfloat16 moments.
 
 UNSLOTH_BF16_STOCHASTIC_ROUNDING=0 keeps round to nearest (the switch the GPU route reads).
 """
@@ -118,13 +121,19 @@ def _same_layout(p, g):
 
 # Both step paths take float32 moments; callers check this before keeping them.
 FLOAT32_MOMENTS = True
+_MOMENT_KEYS = ("exp_avg", "exp_avg_sq", "max_exp_avg_sq")
+
+
+def _float32_moments():
+    """New and resumed moments are float32 unless UNSLOTH_CPU_SR_BF16_MOMENTS=1."""
+    value = os.environ.get("UNSLOTH_CPU_SR_BF16_MOMENTS", "0").strip().lower()
+    return value in ("", "0", "false", "no", "off")
 
 
 def _moment_dtype(state):
-    dtypes = {value.dtype for key in ("exp_avg", "exp_avg_sq", "max_exp_avg_sq")
-              if torch.is_tensor(value := state.get(key))}
+    dtypes = {value.dtype for key in _MOMENT_KEYS if torch.is_tensor(value := state.get(key))}
     if not dtypes:
-        return torch.bfloat16
+        return torch.float32 if _float32_moments() else torch.bfloat16
     return dtypes.pop() if len(dtypes) == 1 and dtypes <= {torch.bfloat16, torch.float32} else None
 
 
@@ -197,13 +206,46 @@ def _scratch(optimizer):
 def _init_state(optimizer, p, group):
     state = optimizer.state[p]
     if len(state) == 0:
-        # torch AdamW's own state layout: a checkpoint saved here resumes under torch's step and vice versa.
+        # torch AdamW's own state keys: a checkpoint saved here loads into torch's AdamW (which casts the moments to
+        # the weight's dtype) and vice versa.
+        dtype = torch.float32 if _float32_moments() else p.dtype
         state["step"] = torch.zeros((), dtype = torch.float32)
-        state["exp_avg"] = torch.zeros_like(p, memory_format = torch.preserve_format)
-        state["exp_avg_sq"] = torch.zeros_like(p, memory_format = torch.preserve_format)
+        state["exp_avg"] = torch.zeros_like(p, dtype = dtype, memory_format = torch.preserve_format)
+        state["exp_avg_sq"] = torch.zeros_like(p, dtype = dtype, memory_format = torch.preserve_format)
         if group.get("amsgrad", False):
-            state["max_exp_avg_sq"] = torch.zeros_like(p, memory_format = torch.preserve_format)
+            state["max_exp_avg_sq"] = torch.zeros_like(p, dtype = dtype, memory_format = torch.preserve_format)
     return state
+
+
+def _upcast_moments(state):
+    """bfloat16 moments (an older checkpoint, or torch's load_state_dict cast) to float32, so the variance decays."""
+    for key in _MOMENT_KEYS:
+        value = state.get(key)
+        if torch.is_tensor(value) and value.dtype == torch.bfloat16:
+            state[key] = value.float()
+
+
+def _leave_to_torch(optimizer, overflow):
+    """torch's AdamW steps a bfloat16 weight only with bfloat16 moments. A weight it steps here that holds float32
+    moments: on an overflowing step torch skips it anyway, so its gradient is hidden (returned, to hand back); else
+    its moments go back to the weight's dtype, as torch's load_state_dict would cast them."""
+    hidden = []
+    for group in optimizer.param_groups:
+        for p in group["params"]:
+            state = optimizer.state.get(p)
+            if p.grad is None or not state or p.dtype != torch.bfloat16:
+                continue
+            moments = [key for key in _MOMENT_KEYS if torch.is_tensor(state.get(key))
+                       and state[key].dtype == torch.float32]
+            if not moments:
+                continue
+            if overflow:
+                hidden.append((p, p.grad))
+                p.grad = None
+            else:
+                for key in moments:
+                    state[key] = state[key].to(p.dtype)
+    return hidden
 
 
 def _slice_size():
@@ -317,8 +359,14 @@ def enable_cpu_bf16_stochastic_rounding(optimizer, seed = 3407):
             with torch.enable_grad():
                 loss = closure()
         found_inf = getattr(self, "found_inf", None)  # set by GradScaler, which steps fused optimizers this way
-        if not cpu_bf16_stochastic_rounding_enabled() or (found_inf is not None and bool(found_inf.item())):
-            body()  # the closure already ran; an overflowing step is torch's to skip
+        overflow = found_inf is not None and bool(found_inf.item())
+        if not cpu_bf16_stochastic_rounding_enabled() or overflow:
+            hidden = _leave_to_torch(optimizer, overflow)
+            try:
+                body()  # the closure already ran; an overflowing step is torch's to skip
+            finally:
+                for p, grad in hidden:
+                    p.grad = grad
             return loss
         taken = []
         try:
@@ -326,6 +374,9 @@ def enable_cpu_bf16_stochastic_rounding(optimizer, seed = 3407):
                 params = [p for p in group["params"] if _tracked(p, optimizer.state.get(p, {}))]
                 if not params:
                     continue
+                if _float32_moments():
+                    for p in params:
+                        _upcast_moments(optimizer.state.get(p, {}))
                 # The native step takes one moment dtype per call.
                 for dtype in (torch.bfloat16, torch.float32):
                     same = [p for p in params if _moment_dtype(optimizer.state.get(p, {})) == dtype]
@@ -335,6 +386,7 @@ def enable_cpu_bf16_stochastic_rounding(optimizer, seed = 3407):
                 for p in params:
                     taken.append((p, p.grad))
                     p.grad = None  # torch's step skips weights without a gradient
+            _leave_to_torch(optimizer, False)
             body()  # the other weights
         finally:
             for p, grad in taken:
