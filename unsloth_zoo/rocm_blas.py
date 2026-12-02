@@ -25,7 +25,7 @@ import sys
 
 try:
     from .rocm_build import is_rocm_torch, rocm_version
-except ImportError:  # loaded by file path (tests): rocm_build.py has no imports of its own
+except ImportError:  # loaded by file path (tests)
     import importlib.util as _importlib_util
 
     _spec = _importlib_util.spec_from_file_location(
@@ -148,10 +148,8 @@ def _arch_name(props):
 
 
 def rocm_arch(torch_module):
-    """The gfx arch the process-wide BLAS choice is made for. The choice applies to every visible device, so with
-    mixed archs (an APU iGPU beside a dGPU) it is "" (leave torch alone) when any device is not RDNA, else an arch
-    outside HIPBLASLT_TRAINING_ARCHES when there is one: RDNA keeps rocBLAS, and the measured hipBLASLt training
-    default applies only when every device was measured."""
+    """Arch for the process-wide BLAS choice over every visible device: "" if any is not RDNA, else an unmeasured
+    arch if any, so the hipBLASLt training default needs every device measured."""
     try:
         if not is_rocm_torch(torch_module):
             return ""

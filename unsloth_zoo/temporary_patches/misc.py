@@ -3983,9 +3983,7 @@ def _list_main_input_numel(value):
 
 
 def _trainer_flops_delegate():
-    # transformers 4.x's Trainer.floating_point_ops returns model.floating_point_ops (ModuleUtilsMixin's); 5.x counts
-    # 6 * tokens * num_parameters itself and ModuleUtilsMixin has no floating_point_ops. Decided from the class, not
-    # from Trainer's source text.
+    # 4.x Trainer delegates to ModuleUtilsMixin.floating_point_ops; 5.0+ has neither (checked 5.0.0-5.25.0).
     try:
         from transformers.modeling_utils import ModuleUtilsMixin
     except Exception:
