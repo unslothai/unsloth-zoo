@@ -1203,14 +1203,10 @@ def _data_uri_head(source: str) -> bytes:
     if params and params[-1] == "":
         params.pop()  # a trailing ';' ends the loop before an empty parameter
     if any("base64".startswith(p.lower()) for p in params):
-        # Decoding stops at the first padding; drop other non-alphabet bytes ourselves, since
-        # Python 3.13 non-strict b64decode raises on data after padding instead of ignoring it.
+        # Trim ourselves: newer CPython (3.13.17, 3.15) non-strict b64decode raises on data after padding.
         chunk = re.sub(r"[^A-Za-z0-9+/=]", "", payload[:256]).split("=", 1)[0]
         chunk = chunk[: len(chunk) - (len(chunk) % 4 == 1)]
-        try:
-            return base64.b64decode(chunk + "=" * (-len(chunk) % 4), validate = False)
-        except ValueError:
-            return b""  # malformed: the decoder rejects it on its own
+        return base64.b64decode(chunk + "=" * (-len(chunk) % 4), validate = False)
     return unquote_to_bytes(payload[:256])
 
 

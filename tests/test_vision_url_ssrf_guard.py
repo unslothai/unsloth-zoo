@@ -746,6 +746,11 @@ def test_data_uri_head_stops_at_padding_on_every_python(suffix):
     assert head.startswith(b"#EXTM3U")
 
 
+@pytest.mark.parametrize("payload", ["", "Q", "=", "Q===", "QQ=QQ", "-_-_", "%3D%3D", "A" * 300])
+def test_data_uri_head_never_raises_on_malformed_base64(payload):
+    assert isinstance(vision_utils._data_uri_head("data:video/mp4;base64," + payload), bytes)
+
+
 @pytest.mark.parametrize(
     "header",
     ["data:video/mp4;charset=base64x", "data:video/mp4;", "data:video/base64"],
