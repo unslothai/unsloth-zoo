@@ -25,7 +25,7 @@ qwen2 = pytest.importorskip("mlx_lm.models.qwen2", reason="needs mlx-lm")
 from mlx_simulation import mlx_is_simulated  # noqa: E402
 
 if mlx_is_simulated():
-    pytest.skip("needs real MLX, the torch shim is installed", allow_module_level = True)
+    pytest.skip(reason = "needs real MLX, the torch shim is installed", allow_module_level = True)
 
 from mlx.utils import tree_flatten  # noqa: E402
 
@@ -58,7 +58,7 @@ def _loss_fn(monkeypatch, route, student, teacher, beta, chunk, temperature, seq
 
 
 def _step(fn, student, batch, lengths):
-    value_and_grad = nn.value_and_grad(student, lambda m, b, l: fn(m, b, l)[0])
+    value_and_grad = nn.value_and_grad(student, lambda m, b, n: fn(m, b, n)[0])
     mx.eval(student.parameters())
     mx.synchronize()
     mx.clear_cache()
@@ -136,3 +136,45 @@ def test_without_student_model_keeps_the_logits_route(monkeypatch):
     fn = distill.build_gkd_loss_fn(teacher, args, vocab_size = 1, batch_size = 1, resident_bytes = 0,
                                    system_bytes = 1 << 50)
     assert fn._unsloth_gkd_hidden_route is False
+
+
+def _variant(kind, seed):
+    if kind == "softcap":
+        from mlx_lm.models import gemma2 as m
+        args = dict(model_type = "gemma2", head_dim = 16, final_logit_softcapping = 3.0, attn_logit_softcapping = 50.0,
+                    query_pre_attn_scalar = 16, rms_norm_eps = 1e-6)
+    elif kind == "logit_scale":
+        from mlx_lm.models import cohere as m
+        args = dict(model_type = "cohere", layer_norm_eps = 1e-5, logit_scale = 0.0625)
+    else:
+        m, args = qwen2, dict(model_type = "qwen2", rms_norm_eps = 1e-6, tie_word_embeddings = kind == "quantized_tied")
+    mx.random.seed(seed)
+    model = m.Model(m.ModelArgs(
+        hidden_size = 64, num_hidden_layers = 2, intermediate_size = 128, num_attention_heads = 4,
+        num_key_value_heads = 2, vocab_size = 256, **args,
+    ))
+    mx.eval(model.parameters())
+    if kind.startswith("quantized"):
+        nn.quantize(model, group_size = 32, bits = 4 + 4 * seed)
+    return model
+
+
+@pytest.mark.parametrize("kind", ["softcap", "logit_scale", "quantized_untied", "quantized_tied"])
+def test_hidden_route_head_transforms(monkeypatch, kind):
+    student, teacher = _variant(kind, 0), _variant(kind, 1)
+    teacher.freeze()
+    if kind.startswith("quantized"):
+        from mlx_lm.tuner.utils import linear_to_lora_layers
+
+        student.freeze()
+        linear_to_lora_layers(student, 2, {"rank": 4, "scale": 2.0, "dropout": 0.0, "keys": ["self_attn.q_proj"]})
+    mx.random.seed(3)
+    batch = mx.random.randint(0, 256, (3, 40))
+    lengths = mx.array([[5, 40], [12, 27], [1, 9]])
+    base = _step(_loss_fn(monkeypatch, False, student, teacher, 0.5, 8, 2.0, 40), student, batch, lengths)
+    head = _step(_loss_fn(monkeypatch, True, student, teacher, 0.5, 8, 2.0, 40), student, batch, lengths)
+    assert head[0] == pytest.approx(base[0], rel = 1e-5, abs = 1e-7)
+    assert set(head[2]) == set(base[2])
+    for name, grad in base[2].items():
+        scale = float(mx.abs(grad).max().item()) + 1e-12
+        assert float(mx.abs(head[2][name] - grad).max().item()) / scale < 1e-4, name
