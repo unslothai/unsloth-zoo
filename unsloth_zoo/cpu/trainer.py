@@ -224,7 +224,12 @@ def _check_cpu_packing(model, training_args):
 # Auto mode compiles only if the steps left repay the cold compile. Calibrated on 2-4 vCPU GitHub runners
 # (SFT LoRA): cost over twice the worst measured cold compile, saving at the low end of the measured range.
 # UNSLOTH_CPU_COMPILE_COST_S / UNSLOTH_CPU_COMPILE_SAVING override.
-_COMPILE_COLD_SECONDS = 45.0
+_COMPILE_COLD_SECONDS = 45.0  # Linux: cold 7-14 s (x86) / 10-20 s (Arm), plus 6-10 s when shapes go dynamic
+
+
+# Apple Silicon (M5 Max, 6 threads): cold compile 4.7-5.4 s with no dynamic-shape step after it, break-even
+# 60-70 eager-s. 45 s kept 300-step runs eager although compile was 5% faster end to end.
+_COMPILE_COLD_SECONDS_APPLE = 7.0
 
 
 _COMPILE_SAVING = 0.07  # scaled by _COMPILE_SAVING_HIDDEN / hidden above it
@@ -258,9 +263,19 @@ def _compile_saving(model = None):
     return _COMPILE_SAVING * _COMPILE_SAVING_HIDDEN / hidden
 
 
+def _apple_silicon():
+    import platform
+    import sys
+    return sys.platform == "darwin" and platform.machine() == "arm64"
+
+
+def _compile_cold_seconds():
+    return _COMPILE_COLD_SECONDS_APPLE if _apple_silicon() else _COMPILE_COLD_SECONDS
+
+
 def _compile_worth_it(eager_step_seconds, steps_left, model = None):
     """(compile?, seconds saved, cold compile estimate)."""
-    cost = _env_float("UNSLOTH_CPU_COMPILE_COST_S", _COMPILE_COLD_SECONDS)
+    cost = _env_float("UNSLOTH_CPU_COMPILE_COST_S", _compile_cold_seconds())
     saved = max(0, steps_left) * eager_step_seconds * _compile_saving(model)
     return steps_left >= _COMPILE_MIN_STEPS and saved > cost, saved, cost
 
