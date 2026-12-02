@@ -396,7 +396,7 @@ def gemv_kernel(
 # so prompt lengths / packed batches do not compile one variant per M % 16 / M == 1 class.
 @triton.jit(do_not_specialize = ["M"])
 def mm_kernel(
-    X, P, OUT, BIAS, COUNTS, SCHED, tab,
+    X, P, OUT, BIAS, COUNTS, SCHED, SCALES, tab,
     M, N, K, E, R, row_bytes, stride_xm, stride_om,
     TYPE: tl.constexpr,  # ggml type id (GGMLType), selects the block decoder
     QK: tl.constexpr,  # values per ggml block
@@ -405,6 +405,7 @@ def mm_kernel(
     GROUPED: tl.constexpr,  # rows of x sorted by expert, COUNTS[e] rows each
     E_POW2: tl.constexpr,  # E rounded up to a power of two, for the per-expert aranges
     HAS_BIAS: tl.constexpr,  # add BIAS to the output
+    HAS_SCALE: tl.constexpr,  # GROUPED: multiply expert e's float32 accumulator by SCALES[e] before the store
     HOST_SCHED: tl.constexpr,  # tile / row prefix sums come precomputed in SCHED (Triton < 3.3)
     BLOCK_M: tl.constexpr,  # rows of x per program
     BLOCK_N: tl.constexpr,  # output columns per program
@@ -413,7 +414,8 @@ def mm_kernel(
 ):
     """Packed weight ``W[e]`` is (R, C) with C values per packed row (R rows per expert).
     TRANS_B: out (M, N = R) = x (M, K = C) @ W[e]^T.  Else: out (M, N = C) = x (M, K = R) @ W[e].
-    GROUPED: rows of x sorted by expert, ``COUNTS[e]`` rows each. HOST_SCHED: the tile / row prefix sums come
+    GROUPED: rows of x sorted by expert, ``COUNTS[e]`` rows each; HAS_SCALE: out = SCALES[e] * (x @ W[e]), scaled in
+    float32 before the one narrowing store (a 16-bit unscaled product can overflow). HOST_SCHED: the tile / row prefix sums come
     precomputed in ``SCHED`` (2, E) instead of a tl.cumsum (Triton < 3.3 scans a replicated layout wrongly). The packed-row axis of a tile is
     BLOCK_N (TRANS_B) or BLOCK_K wide; the value axis is the other one, a whole number of blocks."""
     pid_m = tl.program_id(0)
@@ -466,6 +468,8 @@ def mm_kernel(
             w = _tile3(Pe, offs_k, (pid_n * BLOCK_N) // QK, mask_k, row_bytes, nblk, tab, TYPE, QK, BS, NBN, SPLIT)
             w = tl.reshape(w, (BLOCK_K, BLOCK_N))
             acc = tl.dot(a, w.to(a.dtype), acc)
+    if HAS_SCALE:
+        acc = acc * tl.load(SCALES + e).to(tl.float32)
     if HAS_BIAS:
         acc += tl.load(BIAS + offs_n, mask = mask_n, other = 0.0).to(tl.float32)[None, :]
     out = OUT + offs_m.to(tl.int64)[:, None] * stride_om + offs_n[None, :]

@@ -42,6 +42,7 @@ __all__ = [
     "gguf_linear",
     "gguf_linear_backward_input",
     "gguf_grouped_mm",
+    "GROUPED_MM_EXPERT_SCALES",
     "gguf_kernels_available",
 ]
 
@@ -53,6 +54,8 @@ except Exception:
     _tk = None
     _HAS_TRITON = False
 
+# Feature flag for callers: gguf_grouped_mm takes per-expert `scales` and applies them before the 16-bit store.
+GROUPED_MM_EXPERT_SCALES = True
 _PASSTHROUGH = {T.F32: torch.float32, T.F16: torch.float16, T.BF16: torch.bfloat16}
 # Formats whose 8-value group fields (u32 aux words, sign bytes, sub-block scales) dominate the decode: the tile GEMM
 # indexes those per group (4-D tile); for the rest the cheaper reshape into a dot operand wins (L4 / A100 timings).
@@ -357,14 +360,15 @@ def _out_of_resources(err):
     return type(err).__name__ == "OutOfResources"
 
 
-def _mm_launch(x2, packed, ggml_type, out, bias, counts, M, N, K, E, R, trans_b, grouped):
+def _mm_launch(x2, packed, ggml_type, out, bias, counts, M, N, K, E, R, trans_b, grouped, scales = None):
     rows_per_tile = M / E if grouped else M
     BLOCK_M = 16 if rows_per_tile <= 16 else (32 if rows_per_tile <= 32 else (64 if rows_per_tile <= 64 else 128))
     key = (x2.device.index, ggml_type, trans_b)
     BLOCK_M = min(BLOCK_M, _MM_BLOCK_M_CAP.get(key, BLOCK_M))
     while True:
         try:
-            return _mm_launch_tile(x2, packed, ggml_type, out, bias, counts, M, N, K, E, R, trans_b, grouped, BLOCK_M)
+            return _mm_launch_tile(x2, packed, ggml_type, out, bias, counts, M, N, K, E, R, trans_b, grouped, BLOCK_M,
+                                   scales)
         except Exception as err:
             if BLOCK_M <= 16 or not _out_of_resources(err):
                 raise
@@ -373,7 +377,7 @@ def _mm_launch(x2, packed, ggml_type, out, bias, counts, M, N, K, E, R, trans_b,
             _MM_BLOCK_M_CAP[key] = BLOCK_M
 
 
-def _mm_launch_tile(x2, packed, ggml_type, out, bias, counts, M, N, K, E, R, trans_b, grouped, BLOCK_M):
+def _mm_launch_tile(x2, packed, ggml_type, out, bias, counts, M, N, K, E, R, trans_b, grouped, BLOCK_M, scales = None):
     qk, bs = GGML_BLOCK[ggml_type]
     row_bytes = ggml_row_bytes(ggml_type, K if trans_b else N)
     # Two tile configs from an L4 sweep (17408 x 5120, M = 16 / 64 / 128); the value axis holds whole blocks.
@@ -392,10 +396,11 @@ def _mm_launch_tile(x2, packed, ggml_type, out, bias, counts, M, N, K, E, R, tra
         sched = torch.stack((torch.cumsum((counts + BLOCK_M - 1) // BLOCK_M, 0), torch.cumsum(counts, 0))).to(torch.int32)
     _tk.mm_kernel[grid](
         x2, packed, out, x2 if bias is None else bias, x2 if counts is None else counts,
-        x2 if sched is None else sched, _table(x2.device),
+        x2 if sched is None else sched, x2 if scales is None else scales, _table(x2.device),
         M, N, K, E, R, row_bytes, x2.stride(0), out.stride(0),
         TYPE = ggml_type, QK = qk, BS = bs, TRANS_B = trans_b, GROUPED = grouped,
-        E_POW2 = 1 << max(E - 1, 0).bit_length(), HAS_BIAS = bias is not None, HOST_SCHED = host_sched,
+        E_POW2 = 1 << max(E - 1, 0).bit_length(), HAS_BIAS = bias is not None, HAS_SCALE = scales is not None,
+        HOST_SCHED = host_sched,
         BLOCK_M = BLOCK_M, BLOCK_N = BLOCK_N, BLOCK_K = BLOCK_K, SPLIT = ggml_type in _SPLIT_MM,
         num_warps = warps, num_stages = stages, enable_fp_fusion = True,
     )
@@ -599,7 +604,17 @@ def _no_host_sync(device):
     return False
 
 
-def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b):
+def _decode_chunk(blocks, ggml_type, shape, dtype, scales):
+    """Decoded expert chunk in ``dtype``; with per-expert ``scales`` it decodes in float32, scales, and rounds once
+    (the scaled weight, as the dense model holds it), so a 16-bit product never sees the unscaled weight."""
+    if scales is None:
+        return _dequantize_impl(blocks, ggml_type, shape, dtype)
+    w = _dequantize_impl(blocks, ggml_type, shape, torch.float32)
+    w.mul_(scales.to(w.device, torch.float32).view(-1, 1, 1))
+    return w.to(dtype)
+
+
+def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b, scales = None):
     E, N, K = shape
     inner, outer = (K, N) if trans_b else (N, K)
     M = x.shape[0]
@@ -614,12 +629,14 @@ def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b):
         try:
             with torch.cuda.device(x.device):
                 return _mm_launch(x.contiguous(), packed, ggml_type, out, None, counts.to(torch.int32).contiguous(),
-                                  M, outer, inner, E, N, trans_b, True)
+                                  M, outer, inner, E, N, trans_b, True, scales)
         except Exception as err:
             if not _launch_ok(err):
                 raise
             _warn_fallback("grouped GEMM", err)
-    per = max(1, _GROUPED_CHUNK_ELEMS // max(N * K, 1))
+    # A scaled stack decodes each chunk in float32 first: half the experts per chunk keeps the same byte budget.
+    budget = _GROUPED_CHUNK_ELEMS if scales is None else _GROUPED_CHUNK_ELEMS // 2
+    per = max(1, budget // max(N * K, 1))
     packed = packed.reshape(E, N, -1)
     if _no_host_sync(x.device):
         # Inside a CUDA graph capture (or a decode step planned for one) the expert bounds stay on the device.
@@ -627,7 +644,8 @@ def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b):
         row = torch.arange(M, device = x.device)[:, None]
         for e0 in range(0, E, per):
             e1 = min(E, e0 + per)
-            w = _dequantize_impl(packed[e0:e1], ggml_type, (e1 - e0, N, K), x.dtype)
+            w = _decode_chunk(packed[e0:e1], ggml_type, (e1 - e0, N, K), x.dtype,
+                              None if scales is None else scales[e0:e1])
             for e in range(e0, e1):
                 we = w[e - e0]
                 keep = (row >= ends[e] - counts[e]) & (row < ends[e])
@@ -638,11 +656,16 @@ def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b):
     for c in range(0, len(spans), per):
         chunk = spans[c:c + per]
         e0, e1 = chunk[0][0], chunk[-1][0] + 1
+        experts = None
         if e1 - e0 == len(chunk):
             blocks = packed[e0:e1]
         else:
-            blocks = packed.index_select(0, torch.tensor([e for e, _, _ in chunk], device = packed.device))
-        w = _dequantize_impl(blocks, ggml_type, (len(chunk), N, K), x.dtype)
+            experts = torch.tensor([e for e, _, _ in chunk], device = packed.device)
+            blocks = packed.index_select(0, experts)
+        chunk_scales = None
+        if scales is not None:
+            chunk_scales = scales[e0:e1] if experts is None else scales.index_select(0, experts.to(scales.device))
+        w = _decode_chunk(blocks, ggml_type, (len(chunk), N, K), x.dtype, chunk_scales)
         for i, (_, start, end) in enumerate(chunk):
             we = w[i]
             out[start:end] = x[start:end] @ (we.t() if trans_b else we)
@@ -650,37 +673,43 @@ def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b):
 
 
 @torch.library.custom_op("unsloth_zoo::gguf_grouped_mm", mutates_args = ())
-def _grouped_op(x: torch.Tensor, packed: torch.Tensor, ggml_type: int, shape: List[int], counts: torch.Tensor, transpose_b: bool) -> torch.Tensor:
+def _grouped_op(x: torch.Tensor, packed: torch.Tensor, ggml_type: int, shape: List[int], counts: torch.Tensor, transpose_b: bool, scales: Optional[torch.Tensor]) -> torch.Tensor:
     with _autocast_off(x):
-        return _grouped_impl(x, packed, ggml_type, tuple(shape), counts, transpose_b)
+        return _grouped_impl(x, packed, ggml_type, tuple(shape), counts, transpose_b, scales)
 
 
 @_grouped_op.register_fake
-def _grouped_fake(x, packed, ggml_type, shape, counts, transpose_b):
+def _grouped_fake(x, packed, ggml_type, shape, counts, transpose_b, scales):
     return x.new_empty((x.shape[0], shape[1] if transpose_b else shape[2]))
 
 
 def _grouped_setup(ctx, inputs, output):
-    x, packed, ggml_type, shape, counts, transpose_b = inputs
-    ctx.save_for_backward(packed, counts)
+    x, packed, ggml_type, shape, counts, transpose_b, scales = inputs
+    ctx.has_scales = scales is not None
+    ctx.save_for_backward(packed, counts, *((scales,) if scales is not None else ()))
     ctx.ggml_type, ctx.shape, ctx.transpose_b = ggml_type, list(shape), transpose_b
 
 
 def _grouped_backward(ctx, grad):
-    packed, counts = ctx.saved_tensors
+    packed, counts, *scales = ctx.saved_tensors
     grad_x = None
     if ctx.needs_input_grad[0]:
-        grad_x = _grouped_op(grad.contiguous(), packed, ctx.ggml_type, ctx.shape, counts, not ctx.transpose_b)
-    return grad_x, None, None, None, None, None
+        # d/dx of s_e (x @ W_e) is s_e (grad @ W_e): the same per-expert scale, applied the same way.
+        grad_x = _grouped_op(grad.contiguous(), packed, ctx.ggml_type, ctx.shape, counts, not ctx.transpose_b,
+                             scales[0] if ctx.has_scales else None)
+    return grad_x, None, None, None, None, None, None
 
 
 torch.library.register_autograd("unsloth_zoo::gguf_grouped_mm", _grouped_backward, setup_context = _grouped_setup)
 
 
-def gguf_grouped_mm(x: torch.Tensor, packed: torch.Tensor, ggml_type, shape, counts: torch.Tensor, transpose_b: bool = True) -> torch.Tensor:
+def gguf_grouped_mm(x: torch.Tensor, packed: torch.Tensor, ggml_type, shape, counts: torch.Tensor, transpose_b: bool = True,
+                    scales: Optional[torch.Tensor] = None) -> torch.Tensor:
     """Grouped GEMM on a packed GGUF expert stack of logical ``shape = (E, N, K)`` (packed ``(E, N, row_bytes)``).
     Rows of ``x`` are sorted by expert, ``counts[e]`` rows each. ``transpose_b``: ``x (M, K) @ W[e]^T -> (M, N)``;
-    else ``x (M, N) @ W[e] -> (M, K)``. Differentiable in ``x``."""
+    else ``x (M, N) @ W[e] -> (M, K)``. ``scales``: optional per-expert weight scale (E,) (llama.cpp's
+    ``<name>.scale``), so ``W[e]`` is ``scales[e] * decode(packed[e])``; applied in float32 before the output is
+    rounded to x's dtype, in both directions. Differentiable in ``x``."""
     ggml_type = ggml_type_id(ggml_type)
     shape = [int(s) for s in shape]
     if len(shape) != 3:
@@ -690,7 +719,12 @@ def gguf_grouped_mm(x: torch.Tensor, packed: torch.Tensor, ggml_type, shape, cou
         raise ValueError(f"Unsloth: x of shape {tuple(x.shape)} does not match the GGUF expert stack {shape}")
     if counts.dim() != 1 or counts.shape[0] != shape[0]:
         raise ValueError(f"Unsloth: counts must be ({shape[0]},), got {tuple(counts.shape)}")
-    return _grouped_op(_autocast_input(x), packed.contiguous(), ggml_type, shape, counts, transpose_b)
+    if scales is not None:
+        _check(packed, ggml_type, shape, ("scales", scales))
+        if scales.numel() != shape[0]:
+            raise ValueError(f"Unsloth: a GGUF expert stack of {shape[0]} experts takes {shape[0]} scales, got {scales.numel()}")
+        scales = scales.reshape(-1).to(torch.float32).contiguous()
+    return _grouped_op(_autocast_input(x), packed.contiguous(), ggml_type, shape, counts, transpose_b, scales)
 
 
 def gguf_kernels_available(device = None) -> bool:

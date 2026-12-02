@@ -32,6 +32,7 @@ from .formats import (
 from .reference import dequantize_reference
 from .ops import (
     COMPILE_TRACED_DEQUANTIZE,
+    GROUPED_MM_EXPERT_SCALES,
     dequantize_gguf,
     gguf_grouped_mm,
     gguf_kernels_available,
@@ -41,6 +42,7 @@ from .ops import (
 
 __all__ = [
     "COMPILE_TRACED_DEQUANTIZE",
+    "GROUPED_MM_EXPERT_SCALES",
     "GGML_BLOCK",
     "GGML_TYPE_NAMES",
     "GGMLType",
