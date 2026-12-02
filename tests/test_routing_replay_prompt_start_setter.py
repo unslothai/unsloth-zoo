@@ -14,9 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-# A later tool turn asks vLLM to skip the prompt rows an earlier turn of the rollout already recorded
-# (routed_experts_prompt_start), and the recorded routes stay identical to returning every row.
-
 import copy
 from types import SimpleNamespace
 
@@ -107,7 +104,6 @@ def test_later_turns_skip_the_recorded_prefix_with_identical_routes(replay, monk
     assert full_llm.starts == [0, 0, 0]
     assert llm.rows_returned + 14 == full_llm.rows_returned
     assert torch.equal(rows, full_rows)
-    # Off by default.
     rr.reset_routing_replay()
     monkeypatch.delenv(START_ENV)
     default_llm, _ = _rollout(params_list)
@@ -149,7 +145,7 @@ def test_real_sampling_params_clone_keeps_the_others():
     vllm = pytest.importorskip("vllm")
     p = vllm.SamplingParams(temperature = 0.7, max_tokens = 5)
     if not hasattr(p, "routed_experts_prompt_start"):
-        pytest.skip("vLLM < 0.22")
+        pytest.skip(reason = "vLLM < 0.22 has no SamplingParams.routed_experts_prompt_start")
     q = p.clone()
     q.routed_experts_prompt_start = 4
     assert p.routed_experts_prompt_start == 0 and q.routed_experts_prompt_start == 4 and q.max_tokens == 5

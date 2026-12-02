@@ -79,9 +79,7 @@ ROUTING_REPLAY_ENV = "UNSLOTH_GRPO_ROUTING_REPLAY"
 ROUTING_REPLAY_WEIGHTS_ENV = "UNSLOTH_GRPO_ROUTING_REPLAY_WEIGHTS"
 ROUTING_REPLAY_R2_ENV = "UNSLOTH_GRPO_ROUTING_REPLAY_R2"
 ROUTING_REPLAY_TURNS_ENV = "UNSLOTH_GRPO_ROUTING_REPLAY_TURNS"
-# A later tool turn's prompt starts with an earlier turn this rollout already recorded: ask vLLM (>= 0.22) to skip
-# returning the routes of that prefix (routed_experts_prompt_start), as they are replaced by the earlier turn's.
-# Opt-in (1): unset or 0 keeps vLLM returning every prompt row.
+# Opt-in: later tool turns set vLLM's routed_experts_prompt_start (>= 0.22) to skip the prefix an earlier turn recorded.
 ROUTING_REPLAY_PROMPT_START_ENV = "UNSLOTH_GRPO_ROUTING_REPLAY_PROMPT_START"
 _LAYER_INDEX_RE = re.compile(r"\.layers\.(\d+)\.")
 _MAX_ROLLOUTS = 2
@@ -685,8 +683,7 @@ def _known_prefix(prompt_ids):
 
 
 def _with_prompt_starts(args, kwargs):
-    """(args, kwargs, starts) with a per-prompt routed_experts_prompt_start for prompts given as token ids whose
-    prefix an earlier turn of this rollout recorded. Unchanged (starts None) otherwise."""
+    """(args, kwargs, starts): per-prompt routed_experts_prompt_start for token-id prompts; starts None if unchanged."""
     if os.environ.get(ROUTING_REPLAY_PROMPT_START_ENV, "0") != "1" or not _STATE.generations:
         return args, kwargs, None
     prompts = kwargs.get("prompts", args[0] if args else None)
