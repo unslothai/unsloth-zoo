@@ -2684,6 +2684,67 @@ def test_checkpoint_inside_forward_swaps_inside_the_checkpoint():
         assert all(torch.equal(r, l.lin.weight.grad) for r, l in zip(ref, layers)), reentrant
 
 
+def _grad_gated_forward(needs_grad):
+    import functools
+
+    def forward_with_checkpointing(self, *args, **kwargs):
+        if self.gradient_checkpointing and self.training and (not needs_grad or torch.is_grad_enabled()):
+            return self._gradient_checkpointing_func(functools.partial(type(self)._forward, self, **kwargs), *args)
+        return self._forward(*args, **kwargs)
+    return forward_with_checkpointing
+
+
+class _HF524Layer(_CkptInForwardLayer):
+    def forward_with_checkpointing(self, *args, **kwargs):
+        if self.gradient_checkpointing and self.training and torch.is_grad_enabled():
+            import functools
+            return self._gradient_checkpointing_func(functools.partial(type(self)._forward, self, **kwargs), *args)
+        return self._forward(*args, **kwargs)
+    forward = forward_with_checkpointing
+
+
+def test_train_mode_no_grad_forward_fetches_every_block():
+    # Regression: no_grad train-mode forwards skip the checkpoint on 5.24+; a deferred swap ran on evicted weights.
+    variants = [("hf523", None, True), ("hf524", _HF524Layer, False),
+                ("unsloth_needs_grad", True, False), ("unsloth_523_contract", False, True)]
+    for name, kind, checkpoints in variants:
+        for reentrant in (False, True):
+            layers, sw = _ckpt_in_forward_model(6, reentrant)
+            for k, layer in enumerate(layers):
+                if kind is _HF524Layer:
+                    layer.__class__ = _HF524Layer
+                elif kind is not None:
+                    layer.forward = types.MethodType(_grad_gated_forward(kind), layer)
+                layer.seen = []
+                layer.lin.register_forward_pre_hook(
+                    (lambda lay, b: lambda m, a: lay.seen.append(b.resident))(layer, sw.blocks[k]))
+            for mode in ("no_grad", "inference_mode", "grad"):
+                ctx = {"no_grad": torch.no_grad, "inference_mode": torch.inference_mode,
+                       "grad": torch.enable_grad}[mode]
+                with ctx():
+                    h = torch.ones(2, 4, requires_grad = mode == "grad")
+                    for i, layer in enumerate(layers):
+                        h = layer(h, scale = 2.0)
+                        assert _live(sw) <= sw.depth + 1, (name, reentrant, mode, i, _live(sw))
+                if mode == "grad":
+                    h.sum().backward()
+                for i, layer in enumerate(layers):
+                    assert layer.seen and all(layer.seen), (name, reentrant, mode, i, layer.seen)
+                    layer.seen.clear()
+                wrapped = getattr(layers[0]._gradient_checkpointing_func, "_unsloth_block_swap", None) is sw
+                if mode != "grad":
+                    assert wrapped == checkpoints, (name, reentrant, mode, wrapped)
+            assert not any(b.pending for b in sw.blocks), (name, reentrant)
+            sw.remove()
+
+
+def test_wrapper_needs_grad_reads_the_contract():
+    assert _mod._wrapper_needs_grad(_grad_gated_forward(True)) is True
+    assert _mod._wrapper_needs_grad(_grad_gated_forward(False)) is False
+    assert _mod._wrapper_needs_grad(_HF524Layer.forward) is True
+    assert _mod._wrapper_needs_grad(_CkptInForwardLayer.forward) is False
+
+
 def test_checkpoint_wrap_is_restored_on_remove_and_redone_after_reassignment():
     import torch.utils.checkpoint as cp
     layers, sw = _ckpt_in_forward_model(3, False)
