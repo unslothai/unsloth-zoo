@@ -269,7 +269,12 @@ def _native():
     return native
 
 
-def _two_groups(kwargs, steps, native_on, monkeypatch, threads):
+def _float32_state(opt, p, amsgrad):
+    opt.state[p] = {"step": torch.zeros((), dtype = torch.float32), "exp_avg": torch.zeros(p.shape),
+                    "exp_avg_sq": torch.zeros(p.shape), **({"max_exp_avg_sq": torch.zeros(p.shape)} if amsgrad else {})}
+
+
+def _two_groups(kwargs, steps, native_on, monkeypatch, threads, moments = "bf16"):
     monkeypatch.setenv("UNSLOTH_CPU_SR_NATIVE", "1" if native_on else "0")
     torch.set_num_threads(threads)
     g = torch.Generator().manual_seed(3)
@@ -278,6 +283,9 @@ def _two_groups(kwargs, steps, native_on, monkeypatch, threads):
     params[1].data[:4] = torch.tensor([0.0, -0.0, 1.0, -1.0])
     groups = [{"params": params[:3]}, {"params": params[3:], "lr": kwargs["lr"] / 2, "weight_decay": 0.0}]
     opt = torch.optim.AdamW(groups, fused = True, **kwargs)
+    for i, p in enumerate(params):
+        if moments == "fp32" or (moments == "mixed" and i % 2 == 0):
+            _float32_state(opt, p, kwargs.get("amsgrad", False))
     assert sr.enable_cpu_bf16_stochastic_rounding(opt, seed = 1234)
     for t in range(steps):
         gg = torch.Generator().manual_seed(100 + t)
@@ -285,7 +293,8 @@ def _two_groups(kwargs, steps, native_on, monkeypatch, threads):
             p.grad = (torch.randn(p.shape, generator = gg) * 1e-3).to(torch.bfloat16)
         opt.step()
     assert opt._unsloth_cpu_sr_weights == len(params)
-    assert opt.__dict__.get("_unsloth_cpu_sr_native_calls", 0) == (2 * steps if native_on else 0)
+    calls = (4 if moments == "mixed" else 2) * steps
+    assert opt.__dict__.get("_unsloth_cpu_sr_native_calls", 0) == (calls if native_on else 0)
     return params, opt
 
 
@@ -294,12 +303,13 @@ def _two_groups(kwargs, steps, native_on, monkeypatch, threads):
     dict(lr = 3e-4, weight_decay = 0.1, amsgrad = True), dict(lr = 1e-4, weight_decay = 0.05, maximize = True),
 ])
 @pytest.mark.parametrize("threads", [1, 3])
-def test_native_step_is_bit_identical_to_the_eager_step(kwargs, threads, monkeypatch):
+@pytest.mark.parametrize("moments", ["bf16", "fp32", "mixed"])
+def test_native_step_is_bit_identical_to_the_eager_step(kwargs, threads, moments, monkeypatch):
     _native()
     before = torch.get_num_threads()
     try:
-        a, oa = _two_groups(kwargs, 3, False, monkeypatch, threads)
-        b, ob = _two_groups(kwargs, 3, True, monkeypatch, threads)
+        a, oa = _two_groups(kwargs, 3, False, monkeypatch, threads, moments)
+        b, ob = _two_groups(kwargs, 3, True, monkeypatch, threads, moments)
     finally:
         torch.set_num_threads(before)
     for p, q in zip(a, b):
@@ -310,6 +320,38 @@ def test_native_step_is_bit_identical_to_the_eager_step(kwargs, threads, monkeyp
             assert value.dtype == other.dtype
             assert torch.equal(value.reshape(-1).view(torch.int16) if value.dtype == torch.bfloat16 else value,
                                other.reshape(-1).view(torch.int16) if other.dtype == torch.bfloat16 else other)
+
+
+@pytest.mark.parametrize("native_on", [False, True], ids = ["eager", "native"])
+def test_float32_moments_decay_and_match_float32_adamw(native_on, monkeypatch):
+    if native_on:
+        _native()
+    monkeypatch.setenv("UNSLOTH_CPU_SR_NATIVE", "1" if native_on else "0")
+    n, steps = sr._CHUNK + 4099, 1000
+    p = torch.nn.Parameter((torch.randn(n) * 0.02).to(torch.bfloat16))
+    q = torch.nn.Parameter(p.detach().float().clone())
+    kwargs = dict(lr = 1e-6, betas = (0.9, 0.999), eps = 1e-8, weight_decay = 0.0)
+    opt, ref = torch.optim.AdamW([p], fused = True, **kwargs), torch.optim.AdamW([q], **kwargs)
+    _float32_state(opt, p, False)
+    _float32_state(ref, q, False)
+    for o, x in ((opt, p), (ref, q)):
+        o.state[x]["exp_avg_sq"].fill_(1.0)
+        o.state[x]["step"].fill_(10.0)
+    assert sr.enable_cpu_bf16_stochastic_rounding(opt, seed = 5)
+    g = torch.Generator().manual_seed(0)
+    for t in range(steps + 1):
+        # zero gradients (v only decays), then a small one
+        grad = torch.zeros(n, dtype = torch.bfloat16) if t < steps else (torch.randn(n, generator = g) * 1e-4).bfloat16()
+        p.grad, q.grad = grad, grad.float()
+        opt.step()
+        ref.step()
+    assert opt._unsloth_cpu_sr_weights == 1
+    assert opt.__dict__.get("_unsloth_cpu_sr_native_calls", 0) == ((steps + 1) if native_on else 0)
+    v = opt.state[p]["exp_avg_sq"]
+    assert v.dtype == torch.float32
+    assert abs(v.mean().item() - 0.999 ** (steps + 1)) < 1e-3
+    assert torch.equal(v, ref.state[q]["exp_avg_sq"]) and torch.equal(opt.state[p]["exp_avg"], ref.state[q]["exp_avg"])
+    assert ((p.detach().float() - q.detach()).abs() <= q.detach().abs() * ULP_ONE).all()
 
 
 def test_native_step_keeps_the_grad_scaler_contract(monkeypatch):
