@@ -697,8 +697,8 @@ def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b):
             for i, (_, start, end) in enumerate(chunk):
                 we = w[i]
                 out[start:end] = x[start:end] @ (we.t() if trans_b else we)
-        # Free this chunk before the next decode allocates its own: else two chunks are alive at once.
-        we = None
+            del we
+        # Free before the next decode allocates, else two chunks are alive at once.
         del w, blocks
     return out
 
