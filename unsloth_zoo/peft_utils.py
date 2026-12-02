@@ -45,8 +45,7 @@ MOE_ROUTER_MODULES = frozenset((
 # model-level hyper_connection_mixer carry no attention / mlp tag on a text-only load, so they get named branches.
 QWEN4_EXP_MODEL_TYPES = frozenset(("qwen4_exp", "qwen4_exp_text"))
 
-# LFM2 / LFM2-MoE (and the LFM2-VL text model) mix tokens with ShortConv blocks on their conv layers. The block sits
-# under `conv`, which is neither an attention nor an MLP tag, so its in_proj / out_proj Linears get a named branch.
+# LFM2 ShortConv blocks sit under `conv` (no attention / MLP tag), so their Linears need a named branch.
 LFM2_MODEL_TYPES = frozenset(("lfm2", "lfm2_moe"))
 LFM2_SHORTCONV_LEAVES = ("in_proj", "out_proj")
 
@@ -365,9 +364,7 @@ def get_peft_regex(
         qwen4_cores += [r"\bhyper_connection_mixer\." + re.escape(x)
                         for x in _scoped(["input_mix_weight_down", "input_mix_weight_up"])]
         candidate_branches += _linear_aware_branches(qwen4_cores)
-    # LFM2 ShortConv projections (model.layers.N.conv.in_proj / out_proj) replace attention on the conv layers, so they
-    # follow the language/attention flags; without this branch in_proj never matches and conv.out_proj is dropped while
-    # self_attn.out_proj still matches, which hides the gap.
+    # ShortConv replaces attention on LFM2 conv layers, so it follows the language / attention flags.
     if (_config_model_types(model) & LFM2_MODEL_TYPES) and finetune_language_layers and finetune_attention_modules:
         lfm2_cores = [r"\blayers\.\d+\.conv\." + re.escape(x) for x in _scoped(list(LFM2_SHORTCONV_LEAVES))]
         candidate_branches += _linear_aware_branches(lfm2_cores)
@@ -490,7 +487,6 @@ def _warn_dropped_target_modules(model, target_modules, regex_matcher, linear_mo
     """Warn about requested leaves that select no Linear once the regex is built, instead of dropping them silently."""
     # All Unsloth Zoo code licensed under LGPLv3
     def _names(leaf, names):
-        # Leaf or dotted suffix (conv.in_proj) as whole dot-separated parts of a module / parameter name.
         dotted = "." + leaf + "."
         return any(dotted in ("." + name + ".") for name in names)
 
@@ -503,11 +499,15 @@ def _warn_dropped_target_modules(model, target_modules, regex_matcher, linear_mo
     for leaf in dict.fromkeys(str(x) for x in target_modules):
         if _names(leaf, matched):
             continue
-        if _names(leaf, linear_modules):
-            # A Linear with this name exists but the attention / MLP / layer-family filters left every instance out.
+        named = [name for name in linear_modules if _names(leaf, [name])]
+        if named and all(".experts." in ("." + name + ".") for name in named):
+            # Native per-expert Linears (Qwen3-MoE on transformers 4.x, Mixtral): the caller widens to them.
+            continue
+        if named:
+            # The attention / MLP / layer-family filters left every instance out.
             left_out.append(leaf)
         elif (has_experts and leaf in _EXPERT_LEAF_NAMES) or _names(leaf, other_names):
-            # A non-Linear module or parameter (fused experts, embeddings): handled or rejected by the caller.
+            # Fused experts / non-Linear modules: handled or rejected by the caller.
             continue
         else:
             not_found.append(leaf)

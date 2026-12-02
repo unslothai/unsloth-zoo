@@ -46,14 +46,14 @@ def _common():
 
 def _lfm2():
     if Lfm2Config is None:
-        pytest.skip("transformers has no LFM2")
+        pytest.skip(reason = "transformers < 4.54 has no LFM2")
     torch.manual_seed(0)
     return transformers.Lfm2ForCausalLM(Lfm2Config(**_common()))
 
 
 def _lfm2_moe():
     if Lfm2MoeConfig is None:
-        pytest.skip("transformers has no LFM2-MoE")
+        pytest.skip(reason = "transformers < 5 has no LFM2-MoE")
     torch.manual_seed(0)
     config = Lfm2MoeConfig(
         **_common(), moe_intermediate_size = 16, num_experts = 4, num_experts_per_tok = 2, num_dense_layers = 1,
@@ -208,3 +208,25 @@ def test_nested_lfm2_text_config():
     model = _Fake(config)
     matched = _matched(model, get_peft_regex(model, target_modules = ["in_proj", "out_proj"]))
     assert "model.layers.0.conv.in_proj" in matched and "model.layers.1.conv.out_proj" in matched
+
+
+class _NativeMoeLayer(nn.Module):
+    def __init__(self, dim):
+        super().__init__()
+        self.self_attn = nn.Module()
+        self.self_attn.q_proj = nn.Linear(dim, dim)
+        self.mlp = nn.Module()
+        self.mlp.experts = nn.ModuleList(nn.Module() for _ in range(2))
+        for expert in self.mlp.experts:
+            expert.w1 = nn.Linear(dim, dim)
+
+
+def test_native_expert_linears_do_not_warn(caplog):
+    # Per-expert Linears are skipped by the regex and widened by the caller (Mixtral, Qwen3-MoE on transformers 4.x).
+    model = nn.Module()
+    model.model = nn.Module()
+    model.model.layers = nn.ModuleList(_NativeMoeLayer(8) for _ in range(2))
+    model.config = SimpleNamespace(model_type = "mixtral", _name_or_path = "test/moe")
+    with caplog.at_level(logging.WARNING, logger = "unsloth_zoo.log"):
+        get_peft_regex(model, target_modules = ["q_proj", "w1"])
+    assert "target_modules" not in caplog.text
