@@ -18,6 +18,7 @@
 Decode is one fp32 rounding, matching ``nvfp4_dequantize`` / the MXFP8 scale-grid decode, so it is bitwise equal to dense.
 """
 
+import copy
 import os
 
 import torch
@@ -438,11 +439,18 @@ class _PackedExpertParam(torch.nn.Parameter):
         self.packed_global_mode = src.packed_global_mode
         return self
 
+    def _evicted(self):
+        return self.data.dim() != 3
+
     def detach(self):
         # nn.Module._apply re-wraps meta moves as a Parameter, which needs detach() to keep the subtype.
+        if self._evicted():
+            return _rebuild_evicted_shell(type(self), torch.Tensor.detach(self), self.__dict__)
         return type(self)(torch.Tensor.detach(self), **self._init_kwargs())
 
     def __deepcopy__(self, memo):
+        if self._evicted():
+            return _rebuild_evicted_shell(type(self), self.data.clone(), copy.deepcopy(self.__dict__, memo))
         kwargs = self._init_kwargs()
         kwargs["packed_scales"] = self.packed_scales.clone()
         if self.packed_global is not None:
@@ -450,6 +458,8 @@ class _PackedExpertParam(torch.nn.Parameter):
         return type(self)(self.data.clone(), **kwargs)
 
     def __reduce_ex__(self, protocol):
+        if self._evicted():
+            return (_rebuild_evicted_shell, (type(self), self.data, dict(self.__dict__)))
         return (_rebuild_packed_expert_param, (type(self), self.data, self._init_kwargs()))
 
     def __repr__(self):
@@ -458,6 +468,13 @@ class _PackedExpertParam(torch.nn.Parameter):
 
 def _rebuild_packed_expert_param(cls, data, kwargs):
     return cls(data, **kwargs)
+
+
+def _rebuild_evicted_shell(cls, data, state):
+    """Build the shell without the constructor, which refuses the empty placeholder."""
+    shell = torch.Tensor._make_subclass(cls, data, False)
+    shell.__dict__.update(state)
+    return shell
 
 
 class Nvfp4ExpertParam(_PackedExpertParam):

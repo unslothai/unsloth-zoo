@@ -16,6 +16,7 @@
 
 """MXFP4 (e2m1 nibbles + e8m0 block scales) to bf16 / fp16, matching transformers' convert_moe_packed_tensors; Triton kernel with a torch fallback."""
 
+import copy
 import os
 
 import torch
@@ -489,14 +490,20 @@ class Mxfp4ExpertParam(torch.nn.Parameter):
 
     def detach(self):
         # nn.Module._apply re-wraps meta moves as a Parameter, which needs detach() to keep the subtype.
+        if self.data.dim() < 3:
+            return _rebuild_evicted_mxfp4(torch.Tensor.detach(self), self.__dict__)
         return Mxfp4ExpertParam(torch.Tensor.detach(self), **self._init_kwargs())
 
     def __deepcopy__(self, memo):
+        if self.data.dim() < 3:
+            return _rebuild_evicted_mxfp4(self.data.clone(), copy.deepcopy(self.__dict__, memo))
         kwargs = self._init_kwargs()
         kwargs["mxfp4_scales"] = self.mxfp4_scales.clone()
         return Mxfp4ExpertParam(self.data.clone(), **kwargs)
 
     def __reduce_ex__(self, protocol):
+        if self.data.dim() < 3:
+            return (_rebuild_evicted_mxfp4, (self.data, dict(self.__dict__)))
         return (_rebuild_mxfp4_expert_param, (self.data, self._init_kwargs()))
 
     def __repr__(self):
@@ -505,6 +512,12 @@ class Mxfp4ExpertParam(torch.nn.Parameter):
 
 def _rebuild_mxfp4_expert_param(data, kwargs):
     return Mxfp4ExpertParam(data, **kwargs)
+
+
+def _rebuild_evicted_mxfp4(data, state):
+    shell = torch.Tensor._make_subclass(Mxfp4ExpertParam, data, False)
+    shell.__dict__.update(state)
+    return shell
 
 
 def is_mxfp4_expert_param(param) -> bool:
