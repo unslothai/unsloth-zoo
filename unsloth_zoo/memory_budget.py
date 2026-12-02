@@ -79,11 +79,8 @@ def _default_target_gb(device = None):
 pass
 
 def cuda_usable_bytes(index = None):
-    """Free bytes on a CUDA / HIP device (None = current), held to `torch.cuda.set_per_process_memory_fraction`.
-
-    `mem_get_info` reports the whole card, but the caching allocator refuses to grow past `fraction * total`,
-    so under a cap (Studio sets one per training process) only `fraction * total - allocated` is left. Never
-    above the card's free bytes, so an uncapped process reads what it did before."""
+    """Free bytes on a CUDA / HIP device (None = current), held to `set_per_process_memory_fraction`'s
+    `fraction * total - allocated` (Studio caps each training process); never above the card's free bytes."""
     free, total = torch.cuda.mem_get_info(index)
     get_fraction = getattr(torch.cuda, "get_per_process_memory_fraction", None)
     if get_fraction is None:

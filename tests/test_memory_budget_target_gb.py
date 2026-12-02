@@ -103,7 +103,6 @@ def _capped_cuda(free_bytes, total_bytes, allocated_bytes, fraction):
 
 
 def test_target_gb_cuda_respects_per_process_fraction():
-    # Studio caps a 22 GiB card at 12 GiB; with 10.3 GiB allocated only 1.7 GiB is left, though 11.7 GiB is free.
     gib = 1024 ** 3
     fake = _capped_cuda(int(11.7 * gib), 22 * gib, int(10.3 * gib), 12 / 22)
     with mock.patch.object(tiled_mlp, "DEVICE_TYPE", "cuda"), mock.patch.object(torch, "cuda", fake):
@@ -122,7 +121,6 @@ def test_target_gb_cuda_uncapped_reads_free_memory(fraction):
 
 
 def test_target_gb_cuda_cap_never_raises_the_budget():
-    # A loose cap above what the card has free keeps the free reading.
     gib = 1024 ** 3
     fake = _capped_cuda(2 * gib, 22 * gib, 1 * gib, 0.9)
     with mock.patch.object(tiled_mlp, "DEVICE_TYPE", "cuda"), mock.patch.object(torch, "cuda", fake):
