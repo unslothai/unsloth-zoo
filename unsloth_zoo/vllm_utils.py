@@ -107,10 +107,7 @@ from .private_staging import keep_mode
 from .device_type import DEVICE_TYPE, is_hip, device_is_bf16_supported
 global LORA_REQUEST_ID
 
-# Align FlashInfer workspace with Unsloth compiled cache to avoid stale JIT paths. Absolute: FlashInfer symlinks
-# its trtllm-gen MoE headers (cubin_loader.create_symlink) to targets under this base, and a relative target
-# resolves against the link's own directory, so a relative base (the default "unsloth_compiled_cache") breaks
-# every sm100 trtllm-gen MoE build ("Header BatchedGemmEnums.h not found").
+# Must be absolute: FlashInfer symlinks trtllm-gen MoE headers under this base; a relative one breaks sm100 builds.
 def _maybe_set_flashinfer_workspace_base():
     if os.environ.get("FLASHINFER_WORKSPACE_BASE"):
         return
@@ -8723,7 +8720,6 @@ def _remap_moe_expert_lora_keys(model, state_dict):
     """
     # All Unsloth Zoo code licensed under LGPLv3
     if is_inkling2_config(getattr(model, "config", None)):
-        # vLLM's native Inkling 2 LoRA takes the checkpoint names (unsloth_zoo/vllm_inkling2.py).
         return remap_inkling2_lora_keys(state_dict)
     if not any(_is_moe_expert_lora_key(k) for k in state_dict): return state_dict
     runner = _get_vllm_model_runner(model)

@@ -14,8 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""CPU tests for unsloth_zoo.vllm_inkling2 (fast_inference on vLLM >= 0.35's native Inkling 2)."""
-
 import importlib.util
 import pathlib
 import types
@@ -82,7 +80,6 @@ def test_lora_keys_map_to_checkpoint_names():
     for leaf, ckpt in ink._LORA_LEAVES.items():
         for ab in "AB":
             assert f"base_model.model.model.llm.layers.7.attn.{ckpt}.lora_{ab}.weight" in out
-    # A text-only model (model.layers) maps the same way.
     text = ink.remap_inkling2_lora_keys({"base_model.model.model.layers.0.self_attn.k_proj.linear.lora_A.weight": 1})
     assert list(text) == ["base_model.model.model.llm.layers.0.attn.wk_dv.lora_A.weight"]
 
@@ -152,7 +149,6 @@ def test_state_dict_is_views_in_qkvr_order(lora):
     norm = vllm.model.layers[0].attn_norm.weight
     assert torch.equal(views["layers.0.k_input_layernorm.weight"], norm[1])
     assert views["layers.0.post_attention_layernorm.weight"].shape == (8,)
-    # transformers keeps the padded embedding rows and an unpadded lm_head (Inkling2UnpadVocab).
     assert views["embed_tokens.weight"].shape[0] == 12 and views["lm_head.weight"].shape[0] == 10
     assert views["lm_head.weight"].untyped_storage().data_ptr() == \
         ink._weight(vllm.lm_head).untyped_storage().data_ptr()
@@ -226,8 +222,6 @@ def test_vllm_utils_routes_inkling2():
 
 
 def test_flashinfer_workspace_base_is_absolute():
-    # FlashInfer symlinks its trtllm-gen MoE headers to targets under this base; a relative base gives a symlink
-    # that resolves against its own directory, and vLLM's native Inkling 2 experts fail to build on sm100.
     source = (_PATH.parent / "vllm_utils.py").read_text()
     body = source[source.index("def _maybe_set_flashinfer_workspace_base"):]
     body = body[:body.index("\npass")]
@@ -246,14 +240,11 @@ def test_training_class_is_transformers_own_by_architecture():
 
 
 def test_training_copies_are_not_inference_tensors(monkeypatch):
-    # The copies (experts, float32 tensors) take part in autograd during training: an inference-mode tensor
-    # there fails backward ("Inference tensors cannot be saved for backward").
     loaded = _Tiny()
     storage = torch.randn(30, 8)
     with torch.no_grad():
         loaded.model.language_model.layers[0].dense.weight.copy_(storage[:4])
-    # "meta" stands in for the GPU: the copies are new tensors moved there, as on a real load.
-    # Under inference mode, as vllm_utils.convert_vllm_to_huggingface calls it.
+    # Inference mode as vllm_utils runs it; "meta" stands in for the GPU (copies are moved there).
     with torch.inference_mode():
         model = _convert(monkeypatch, {"layers.0.dense.weight": storage[:4]}, loaded, device = "meta")
     copied = model._unsloth_inkling2_vllm_sharing["copied"]

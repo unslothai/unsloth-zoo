@@ -14,25 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""fast_inference for Inkling 2 (Mini = inkling2_loop, Small = inkling2) on vLLM >= 0.35.
-
-vLLM 0.35 ships a native Inkling 2 (vllm/models/inkling2): the release's layer names, the six attention input
-projections fused into one `qkvr` row stack (q, r, gate, sink, k, v, then an alignment pad), stacked q / k / v input
-norms, and routed experts kept in the checkpoint's NVFP4 / MXFP8 with rows shuffled for its expert GEMMs.
-
-The training model is transformers' Inkling2(Loop)ForConditionalGeneration, loaded from the checkpoint as usual
-(transformers dequantizes the experts). Every dense tensor whose vLLM copy holds the same values in the same dtype is
-then replaced by a view of vLLM's storage, so rollouts and training read one copy: embeddings, lm_head, the attention
-projections (row views of `qkvr`), `wo_ud`, norms, router weights, relative position and clip scales. What vLLM
-stores differently stays a training-side copy: the experts (quantized and shuffled in vLLM), the block attention
-residual queries (vLLM pre-scales them), the loop message queries (vLLM merges them) and the tensors transformers
-keeps in float32. All of these are frozen under LoRA, so the two copies cannot drift.
-
-LoRA reaches vLLM through its native Inkling 2 LoRA (Inkling2QKVRWithLoRA / wo_ud): the adapter keys are renamed to
-the checkpoint names vLLM's LoRA expects. vLLM serves expert LoRA only on BF16 experts, which no Inkling 2 release
-has, so adapters on the routed experts (or on any other non-attention module) are refused, never dropped.
-"""
-
 __all__ = [
     "INKLING2_MIN_VLLM",
     "is_inkling2_config",
@@ -51,8 +32,7 @@ import torch
 INKLING2_MODEL_TYPES = ("inkling2", "inkling2_text", "inkling2_loop", "inkling2_loop_text")
 INKLING2_MIN_VLLM = (0, 35)
 
-# transformers' attention Linear (under layers.N.self_attn) -> the checkpoint leaf vLLM's native LoRA expects
-# (under model.llm.layers.N.attn). Its hf_to_vllm_mapper maps model.llm. -> model. and packs the first six into qkvr.
+# transformers attention leaves -> the names vLLM's native LoRA expects (its hf_to_vllm_mapper).
 _LORA_LEAVES = {
     "q_proj.linear": "wq_du",
     "relative_position_bias.linear": "wr_du",
@@ -110,7 +90,6 @@ pass
 
 
 def inkling2_vllm_refusal(config, load_in_4bit = False, load_in_8bit = False, vllm_version = None, has_native = None):
-    """Why fast_inference cannot run this Inkling 2 checkpoint, else None. Config only, before vLLM allocates."""
     if not is_inkling2_config(config): return None
     version = _vllm_version() if vllm_version is None else vllm_version
     release = None
@@ -141,9 +120,7 @@ pass
 
 
 def inkling2_engine_args(config, is_vision_model = False):
-    """vLLM engine arguments for Inkling 2: no image inputs (rollouts are text), and the loop serving overrides
-    transformers writes into saved configs (loop_num_passes, from loop_config) cleared: vLLM 0.35 reads them as
-    variable-loop serving options and refuses them on a fixed-loop checkpoint."""
+    """Text-only engine args; clears the loop serving overrides, which vLLM 0.35 refuses on a fixed-loop checkpoint."""
     args = {"limit_mm_per_prompt": {"image": 0, "video": 0}}
     text = _text_config(config)
     if getattr(text, "loop_config", None) is not None:
@@ -161,7 +138,7 @@ pass
 
 
 def _base(module):
-    return getattr(module, "base_layer", module)  # vLLM LoRA wrappers keep the weight on base_layer
+    return getattr(module, "base_layer", module)
 pass
 
 
@@ -180,9 +157,7 @@ pass
 
 
 def get_inkling2_vllm_state_dict(vllm_internals, config):
-    """transformers-name views of vLLM's Inkling 2 tensors that can back a training tensor (names relative to the
-    text model, plus lm_head.weight). Values are checked against the training model in
-    convert_inkling2_vllm_to_huggingface; anything absent here stays a training-side copy."""
+    """transformers-name views of vLLM's Inkling 2 tensors, relative to the text model (plus lm_head.weight)."""
     text_config = _text_config(config)
     model = _vllm_language_model(vllm_internals)
     vocab = int(getattr(text_config, "unpadded_vocab_size", None) or text_config.vocab_size)
@@ -192,7 +167,7 @@ def get_inkling2_vllm_state_dict(vllm_internals, config):
         if isinstance(tensor, torch.Tensor):
             views[name] = tensor.data if isinstance(tensor, torch.nn.Parameter) else tensor
 
-    put("embed_tokens.weight", _weight(model.embed_tokens))  # both keep the padded vocab rows
+    put("embed_tokens.weight", _weight(model.embed_tokens))  # padded rows; lm_head is cut to the unpadded vocab below
     for name, norm in (("embed_tokens.embed_norm.weight", "embed_norm"), ("norm.weight", "norm")):
         weight = getattr(getattr(model, norm, None), "weight", None)
         if isinstance(weight, torch.Tensor) and weight.dim() == 2 and weight.shape[0] == 1:
@@ -260,8 +235,7 @@ pass
 
 
 def _hf_model_class(config, is_vision_model):
-    """transformers' own Inkling 2 class, by architecture: importing vLLM registers its Inkling2MMConfig with
-    AutoConfig, so the Auto classes no longer resolve Inkling 2 to transformers' model."""
+    """transformers' own class by architecture: importing vLLM makes AutoConfig resolve Inkling 2 to vLLM's config."""
     import transformers
     for arch in getattr(config, "architectures", None) or []:
         model_class = getattr(transformers, arch, None)
@@ -272,8 +246,7 @@ pass
 
 
 def _hf_config(model_class, model_name):
-    """The checkpoint's config in the model class's own config class, without the release's ModelOpt marker
-    (transformers dequantizes the experts itself; Unsloth drops the marker the same way for a plain load)."""
+    """The checkpoint's config without the release's ModelOpt marker (a plain load drops it too)."""
     config = model_class.config_class.from_pretrained(model_name)
     try:
         from unsloth.models.inkling2 import drop_inkling2_quantization_config
@@ -306,8 +279,7 @@ pass
 
 def convert_inkling2_vllm_to_huggingface(quant_state_dict, config, dtype = torch.bfloat16, is_vision_model = True,
                                          model_name = None, device = None):
-    # Out of inference mode (vllm_utils.convert_vllm_to_huggingface runs under it): the training copies (experts,
-    # float32 tensors) are saved for backward, which inference tensors cannot be.
+    # Leave inference mode: the training copies are saved for backward, which inference tensors cannot be.
     with torch.inference_mode(False), torch.no_grad():
         return _convert_inkling2_vllm_to_huggingface(
             quant_state_dict, config, dtype, is_vision_model, model_name, device,
@@ -316,11 +288,7 @@ pass
 
 
 def _convert_inkling2_vllm_to_huggingface(quant_state_dict, config, dtype, is_vision_model, model_name, device):
-    """transformers' Inkling 2 loaded from the checkpoint, its dense tensors replaced by views of vLLM's storage.
-
-    A view replaces a training tensor only when shape, dtype and every value agree with what transformers loaded;
-    a tensor vLLM stores differently stays the training model's own copy. A mapped tensor whose values disagree in
-    the same dtype means the two load the checkpoint differently, and is refused."""
+    """transformers' Inkling 2 from the checkpoint, with each tensor vLLM holds identically replaced by a view of its storage."""
     model_name = model_name or getattr(config, "model_name", None) or getattr(config, "_name_or_path", None)
     if not model_name: _refuse("the checkpoint path is unknown (config.model_name / _name_or_path unset)")
     views = quant_state_dict
@@ -379,9 +347,7 @@ _LORA_KEY = re.compile(r"^(?P<head>.*?)(?P<text>(?:model\.language_model\.|model
 
 
 def remap_inkling2_lora_keys(state_dict):
-    """Rename transformers-named Inkling 2 adapter keys to the checkpoint names vLLM's native Inkling 2 LoRA expects
-    (model.llm.layers.N.attn.wq_du, ...). Refuses adapters vLLM cannot serve: anything outside the attention
-    projections, in particular the routed experts, which vLLM keeps in NVFP4 / MXFP8 (its expert LoRA needs BF16)."""
+    """Rename adapter keys to vLLM's checkpoint names; refuse non-attention adapters (vLLM expert LoRA needs BF16)."""
     out, refused = {}, []
     for key, value in state_dict.items():
         match = _LORA_KEY.match(key)
