@@ -324,6 +324,50 @@ def test_hub_layer_passes_real_kernels_validation():
     _check_hub_layer_routing(hub_fn)
 
 
+def _signed_kernels_decorator(layer_name):
+    """Like `_fake_kernels_decorator`, plus the forward signature kernels' own Func carries."""
+    def decorator(fn):
+        layer = _fake_kernels_decorator(layer_name)(fn)
+        sig = inspect.signature(fn)
+        type(layer).forward.__signature__ = sig.replace(
+            parameters = [inspect.Parameter("self", inspect.Parameter.POSITIONAL_OR_KEYWORD), *sig.parameters.values()],
+        )
+        return layer
+    return decorator
+
+
+def test_hub_layer_class_forward_keeps_the_kernel_signature():
+    # kernelize compares the hub kernel's forward with type(layer).forward, argument count and kinds.
+    decorator = _signed_kernels_decorator("causal_conv1d_fn")
+    expected = inspect.signature(type(decorator(_hub_conv)).forward)
+    hub_fn = gcc._hub_gdn_function(decorator, _hub_conv)
+    assert list(inspect.signature(type(hub_fn).forward).parameters) == list(expected.parameters)
+    assert inspect.signature(type(hub_fn).forward) == expected
+    _check_hub_layer_routing(hub_fn)
+
+
+class _HubConvKernel(torch.nn.Module):
+    """The forward of kernels-community/mamba-ssm's causal_conv1d_fn layer."""
+
+    def forward(self, hidden_states, weight, bias = None, activation = None, **kwargs):
+        return _hub_conv(hidden_states, weight, bias, activation)
+
+
+def test_hub_layer_passes_kernels_signature_validation():
+    kernels = pytest.importorskip("kernels")
+    layer_mod = pytest.importorskip("kernels._internals.layer.layer")
+    validate = getattr(layer_mod, "_validate_layer", None)
+    if validate is None:
+        pytest.skip(reason = "this kernels release has no _validate_layer, so there is no signature check to run")
+    plain = kernels.use_kernel_forward_from_hub("causal_conv1d_fn")(_hub_conv)
+    # Control: kernels accepts this kernel for its own, unrouted layer.
+    validate(check_cls = type(plain), cls = _HubConvKernel, repo = "kernels-community/mamba-ssm")
+    hub_fn = gcc._hub_gdn_function(kernels.use_kernel_forward_from_hub("causal_conv1d_fn"), _hub_conv)
+    assert isinstance(hub_fn, torch.nn.Module)
+    validate(check_cls = type(hub_fn), cls = _HubConvKernel, repo = "kernels-community/mamba-ssm")
+    _check_hub_layer_routing(hub_fn)
+
+
 def test_hub_layer_keeps_routing_after_kernelize_fallback():
     # kernelize with no matching kernel resets the forward to type(layer).forward.
     from types import MethodType
