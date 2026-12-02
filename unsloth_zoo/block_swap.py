@@ -659,13 +659,11 @@ def _graph_task_id():
     return get() if get is not None else -1
 
 
-# Packed expert stack scales: plain tensor attributes, not parameters.
 _STACK_COMPANIONS = ("packed_scales", "packed_global", "mxfp4_scales")
 
 
 def _place_companions(p, device):
-    """Swaps move `.data` only. Companions left on the host move on the first call, a graph break the checkpoint
-    recompute skips, so it saves tensors in another order (CheckpointError)."""
+    """Swaps move only `.data`; companions left on the host trigger a graph break and CheckpointError on recompute."""
     if device is None or device.type in ("cpu", "meta"):
         return
     for name in _STACK_COMPANIONS:

@@ -13,10 +13,6 @@
 #
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""offload_layers swaps a packed expert stack's `.data` only. A layer loaded on the host kept its companions
-(`packed_scales`, ...) there, so the first compiled forward of that layer moved them (a graph break) and its
-checkpoint recompute ran the graph without the break, saving tensors in another order:
-CheckpointError "Recomputed values ... have different metadata" (GGUF DeepSeek-V4.1 with offload_layers)."""
 
 import pytest
 import torch
@@ -36,9 +32,6 @@ E, N, K = 4, 64, 64
 
 
 class _CompanionToyStack(pe._PackedExpertParam):
-    """int8 codes (E, N, K) times one fp32 scale per row (`packed_scales`), run through the zoo's own-format op as
-    Unsloth's GGUF stacks are."""
-
     packed_format = "toy_companions"
 
     def packed_dims(self):
@@ -72,7 +65,6 @@ class _Layer(nn.Module):
 
 
 def _layers():
-    # Layer 0 loaded on the card; the swapped ones loaded on the host, companions included, as the GGUF loader does.
     return nn.ModuleList([_Layer(i, "cuda" if i == 0 else "cpu") for i in range(4)])
 
 
@@ -120,5 +112,4 @@ def test_offloaded_compiled_checkpoint_recompute_matches_forward():
                 assert torch.equal(got[i], want[i]), i
     finally:
         sw.remove()
-    # The compiled region ran (not an eager fallback).
     assert torch._dynamo.utils.counters["stats"]["unique_graphs"] > 0
