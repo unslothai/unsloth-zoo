@@ -703,8 +703,8 @@ _GROUPED_TORCH_MM_FAILED = set()
 
 def _chunk_grouped_mm(x, w, chunk, trans_b, out):
     """One grouped GEMM over a decoded chunk (its experts' rows are contiguous in x): one launch instead of one
-    matmul per expert. False when it is not used here (off CUDA, sm86 / sm89 / sm75, killed by UNSLOTH_GGUF_GROUPED_TORCH_MM=0,
-    or the grouped GEMM refused once on this device): the caller loops over the experts."""
+    matmul per expert. False when it is not used here (off CUDA, sm75 / sm86 / sm89, killed by
+    UNSLOTH_GGUF_GROUPED_TORCH_MM=0, or the grouped GEMM refused once on this device): the caller loops over experts."""
     if not x.is_cuda or x.dtype not in (torch.bfloat16, torch.float16) or not _env_on("UNSLOTH_GGUF_GROUPED_TORCH_MM"):
         return False
     if not _native_grouped_gemm(x.device.index or 0):
