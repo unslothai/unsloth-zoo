@@ -1162,7 +1162,7 @@ class FastCPUModel:
             )
 
         if quantization_config is None and kwargs.get("gguf_file"):
-            # Keep a caller's GgufConfig: gguf_packed = True needs its packed blocks; dequantizing would load dense.
+            # Keep a caller's GgufConfig: gguf_packed = True needs packed blocks, not dense weights.
             quantization_config = caller_gguf_config or _gguf_dequantize_config()
         if quantization_config is not None:
             # Only when set: an explicit None also discards a pre-quantized checkpoint's own config.
@@ -1817,7 +1817,7 @@ def _stream_merge_source(model):
             return None  # IA3, trainable token adapters, other tuners: only merge_and_unload knows their merge
         if any(getattr(p, "packed_format", None) == "gguf" for p in module._parameters.values()) or \
                 getattr(module, "weight_packed", None) is not None:
-            return None  # packed GGUF blocks (gguf_packed = True): state_dict holds the raw blocks, merge dequantizes
+            return None  # packed GGUF: state_dict holds raw blocks; merge dequantizes
         if isinstance(module, LoraLayer):
             if type(module) is not LoraLinear or getattr(module, "merged_adapters", None):
                 return None
