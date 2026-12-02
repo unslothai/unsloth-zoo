@@ -16,6 +16,7 @@
 
 """Triton GatedDeltaNet causal conv vs the transformers torch fallback."""
 
+import copy
 import inspect
 import os
 
@@ -368,24 +369,27 @@ def test_gated_delta_net_layer_engages_triton(hub_kernels, monkeypatch):
         layer_types = ["linear_attention"],
     )
     torch.manual_seed(0)
-    layer = modeling.Qwen3_5GatedDeltaNet(config, 0).cuda().to(torch.bfloat16)
-    x = torch.randn(2, 33, 64, device = "cuda", dtype = torch.bfloat16)
+    layer32 = modeling.Qwen3_5GatedDeltaNet(config, 0).cuda()
+    layer = copy.deepcopy(layer32).to(torch.bfloat16)
+    x = torch.randn(2, 33, 64, device = "cuda")
 
-    def run():
+    def run(layer = layer, x = x.bfloat16()):
         layer.zero_grad(set_to_none = True)
         xr = x.clone().requires_grad_(True)
         y = layer(xr)
         y.float().square().sum().backward()
         return y.detach(), xr.grad, layer.conv1d.weight.grad
 
+    oracle = run(layer32, x)
     ref = run()
     stats = dict(gcc.GDN_CAUSAL_CONV1D_STATS)
     gcc.patch_gdn_causal_conv1d()
     ours = run()
     assert gcc.GDN_CAUSAL_CONV1D_STATS["triton_fwd"] == stats["triton_fwd"] + 1
     assert gcc.GDN_CAUSAL_CONV1D_STATS["triton_bwd"] == stats["triton_bwd"] + 1
-    for o, r in zip(ours, ref):
-        assert _rel(o, r) < 2e-2
+    # Against fp32, not the bf16 torch path: SiLU on the fp32 accumulator differs from it by design.
+    for o, r, t in zip(ours, oracle, ref):
+        assert _rel(o, r) <= 2 * _rel(t, r) + 4e-3, (_rel(o, r), _rel(t, r))
     monkeypatch.setenv(gcc._KILL_SWITCH, "1")
     run()
     assert gcc.GDN_CAUSAL_CONV1D_STATS["triton_fwd"] == stats["triton_fwd"] + 1
