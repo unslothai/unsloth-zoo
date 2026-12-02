@@ -444,7 +444,7 @@ def _logprob_piece(hidden, weight, bias, targets, inv_t, softcap, logit_scale, w
         logits = softcap * torch.tanh(logits / softcap)
     logits = logits * inv_t
     if metrics is not None and not metrics["done"]:
-        # Record once: checkpoint recompute re-enters and skips; no_grad keeps recompute's saved tensors unchanged.
+        # Checkpoint recompute re-enters here; record only on the first call.
         with torch.no_grad():
             z = logits.detach()
             for name, values in metrics["parts"].items():
