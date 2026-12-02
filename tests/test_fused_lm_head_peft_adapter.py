@@ -111,11 +111,28 @@ def _assert_match(inner, model, ids, rtol = 1e-4, atol = 1e-6, hidden_fn = None)
 
 @pytest.mark.parametrize("dropout", [0.0, 0.3])
 def test_lora_head_trains_through_its_forward(dropout, monkeypatch):
+    # A live lora_dropout now runs chunked with one mask over the labelled rows (#3153), which is not the mask an
+    # all-rows reference forward draws: the bitwise comparison takes the all-rows route, the chunked route is below.
+    monkeypatch.setattr(ce, "_CHUNKED_DROPOUT_HEAD", False)
     spy = _Spy(monkeypatch)
     model, inner = _wrap(dropout = dropout)
     grads = _assert_match(inner, model, _ids())
     assert grads["base_model.model.lm_head.lora_B.default.weight"].abs().sum() > 0
     assert spy.calls == 1
+
+
+def test_lora_head_with_dropout_trains_chunked_by_default(monkeypatch):
+    monkeypatch.setattr(ce, "_CHUNKED_DROPOUT_HEAD", True)
+    monkeypatch.setattr(ce, "_MODULE_HEAD_DROPOUT_CHUNKED_CALLS", 0)
+    spy = _Spy(monkeypatch)
+    model, inner = _wrap(dropout = 0.3)
+    ids = _ids()
+    params = [p for p in model.parameters() if p.requires_grad]
+    loss = unsloth_fused_lm_head_loss(inner.proj(inner.embed(ids)), inner.lm_head, ids, vocab_size = V, torch_compile = False)
+    grads = dict(zip([n for n, p in model.named_parameters() if p.requires_grad], _grad(loss, params)))
+    assert torch.isfinite(loss) and spy.calls == 1
+    assert ce._MODULE_HEAD_DROPOUT_CHUNKED_CALLS > 0
+    assert grads["base_model.model.lm_head.lora_B.default.weight"].abs().sum() > 0
 
 
 @pytest.mark.parametrize("extra", [dict(use_dora = True), dict(lora_bias = True)])
