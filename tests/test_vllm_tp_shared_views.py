@@ -390,3 +390,19 @@ def test_tp_engine_keeps_attention_lora_targets():
             break
     else:
         raise AssertionError("attention-only lora_target_modules branch not found")
+
+
+def test_memory_estimate_is_per_tp_rank(monkeypatch):
+    """A model too big for one GPU but fitting over 2 tp ranks keeps a long context (not clamped to 256)."""
+    gib = 1024 ** 3
+    monkeypatch.setattr(vu, "get_mem_info", lambda: (15 * gib, 15 * gib))
+    config = types.SimpleNamespace(
+        vocab_size = 32000, hidden_size = 4096, max_position_embeddings = 32768, num_hidden_layers = 32,
+        intermediate_size = 11008, num_attention_heads = 32, num_key_value_heads = 8, tie_word_embeddings = False,
+    )
+    kw = dict(max_seq_length = 4096, gpu_memory_utilization = 0.9, account_for_gradients = False,
+              weight_bytes = 16 * gib)
+    one = vu.approximate_vllm_memory_usage(config, **kw)
+    two = vu.approximate_vllm_memory_usage(config, tensor_parallel_size = 2, **kw)
+    assert one[0] < 4096 <= two[0]
+    assert vu.approximate_vllm_memory_usage(config, tensor_parallel_size = 1, **kw) == one

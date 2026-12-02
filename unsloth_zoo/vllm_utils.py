@@ -4378,6 +4378,7 @@ def approximate_vllm_memory_usage(
     weight_bytes = None,
     extra_weight_bytes = 0, # e.g. a speculative draft model's weights, inside the same gpu_memory_utilization
     max_num_batched_tokens = 8192, # chunked prefill budget; sliding-window layers keep window + 2x this
+    tensor_parallel_size = 1, # per-rank estimate: each rank holds 1 / tp of the weights, LoRA and KV heads
 ):
     # All Unsloth Zoo code licensed under LGPLv3
     # Gets approximate max model length and max num sequences
@@ -4474,10 +4475,14 @@ def approximate_vllm_memory_usage(
     elif load_in_8bit: factor = 8/5 # Very vague approximation. Will fix later
     if weight_bytes is None:
         weight_bytes = total_quantizable_elements / factor + total_float16_elements
-    bytes_for_model = weight_bytes + lora_elements + int(extra_weight_bytes or 0)
+    tp = max(int(tensor_parallel_size or 1), 1)
+    bytes_for_model = weight_bytes + lora_elements
+    if tp > 1: bytes_for_model = bytes_for_model / tp
+    bytes_for_model = bytes_for_model + int(extra_weight_bytes or 0)
 
     # KV cache size (float16 is 2 bytes. float8 is 1.25 bytes)
     float_bytes = 1.25 if float8_kv_cache else 2
+    if tp > 1: float_bytes = float_bytes / tp
     full_kv_elements, sliding_kv_elements = _kv_cache_elements_per_token(config)
     memory_left_for_kv_cache = free_memory - bytes_for_model
 
@@ -7268,6 +7273,7 @@ def load_vllm(
             max_seq_length if is_vision_model else 0,
             int(requested_max_num_batched_tokens or 0),
         ),
+        tensor_parallel_size = tensor_parallel_size,
     )
 
     if draft_gb > 0:
