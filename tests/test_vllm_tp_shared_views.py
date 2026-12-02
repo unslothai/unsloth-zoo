@@ -281,6 +281,7 @@ def test_tp_group_generate_concatenates_different_prompts_and_slices_back(monkey
     monkeypatch.setattr(vu, "_vllm_tp_group", lambda: Group())
     monkeypatch.setattr(vu, "_tp_group_equal_inputs", gather)
     monkeypatch.setattr(vu, "_sync_tp_sampling_rng", lambda group: synced.append(group))
+    monkeypatch.setattr(vu, "_check_tp_outputs_agree", lambda group, outputs: synced.append(len(outputs)))
 
     def generate(prompts, sampling_params = None, **kwargs):
         calls.append(list(prompts))
@@ -294,5 +295,40 @@ def test_tp_group_generate_concatenates_different_prompts_and_slices_back(monkey
     monkeypatch.setattr(vu, "_tp_group_equal_inputs", lambda group, payload: ([payload, payload], True))
     assert llm.generate(["c"], None) == ["out:c"]
     assert calls[-1] == ["c"]
-    # Every call starts the tp ranks' sampling from one RNG state.
-    assert len(synced) == 2
+    # Every call starts the tp ranks' sampling from one RNG state and checks the ranks' tokens agree (on the
+    # whole concatenated output, 3 requests, then 1).
+    assert synced == [synced[0], 3, synced[0], 1]
+
+
+_RNG_WORKER = """
+    import json, os, random, sys
+    import numpy, torch
+    import torch.distributed as dist
+    import unsloth_zoo.vllm_utils as vu
+    dist.init_process_group("gloo")
+    rank = dist.get_rank()
+    class Group:
+        world_size, ranks, rank_in_group, cpu_group = 2, [0, 1], rank, None
+    random.seed(10 + rank); numpy.random.seed(10 + rank); torch.manual_seed(10 + rank)
+    vu._sync_tp_sampling_rng(Group())
+    draws = [random.random(), float(numpy.random.rand()), float(torch.rand(1))]
+    outputs = [type("O", (), {"outputs": [type("C", (), {"token_ids": [1, 2, rank]})()]})()]
+    try:
+        vu._check_tp_outputs_agree(Group(), outputs)
+        diverged = None
+    except RuntimeError as e:
+        diverged = str(e)
+    json.dump({"draws": draws, "diverged": diverged}, open(os.path.join(sys.argv[1], "r%d.json" % rank), "w"))
+    dist.destroy_process_group()
+"""
+
+
+def test_tp_rng_sync_and_divergence_check(tmp_path):
+    """Per-rank seeds (TRL set_seed(device_specific = True)) are replaced by the tp group's first rank's; tokens
+    that still differ across the tp ranks raise."""
+    r = _torchrun(tmp_path, _RNG_WORKER)
+    assert r.returncode == 0, r.stdout[-3000:] + r.stderr[-3000:]
+    outs = [json.load(open(tmp_path / f"r{i}.json")) for i in range(2)]
+    assert outs[0]["draws"] == outs[1]["draws"]
+    for out in outs:
+        assert "generated different tokens" in out["diverged"]

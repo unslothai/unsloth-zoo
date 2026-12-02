@@ -686,20 +686,51 @@ pass
 
 # Calls where the tp ranks brought different prompts and were concatenated, where they matched, and where the
 # sampling RNG was synced.
-TP_GROUP_GENERATE_CALLS = {"concatenated": 0, "same": 0, "rng_synced": 0}
+TP_GROUP_GENERATE_CALLS = {"concatenated": 0, "same": 0, "rng_synced": 0, "diverged": 0}
 
 def _sync_tp_sampling_rng(group):
-    """vLLM samples unseeded requests from the device's default generator on every tp rank, so the ranks must
-    start each generate from one state, else they pick different tokens and the shards compute on different
-    sequences. Trainers seed per process (TRL set_seed(device_specific = True)): take the tp group's first rank's
-    state. Data parallel replicas (other tp groups) keep their own."""
+    """vLLM draws unseeded sampling noise (and, on newer runners, per-request seeds) from the process RNGs on every
+    tp rank, so the ranks must start each generate from one state, else they pick different tokens and the shards
+    compute on different sequences. Trainers seed per process (TRL set_seed(device_specific = True)): take the tp
+    group's first rank's Python / NumPy / torch CPU / CUDA states. Other tp groups (dp replicas) keep their own."""
     # All Unsloth Zoo code licensed under LGPLv3
-    if os.environ.get("UNSLOTH_VLLM_TP_SYNC_RNG", "1") == "0" or not torch.cuda.is_available(): return
+    if os.environ.get("UNSLOTH_VLLM_TP_SYNC_RNG", "1") == "0": return
+    import random
+    import numpy
     import torch.distributed as dist
-    state = torch.cuda.get_rng_state()
-    dist.broadcast(state, src = group.ranks[0], group = group.cpu_group)
-    torch.cuda.set_rng_state(state)
+    states = [(
+        random.getstate(), numpy.random.get_state(), torch.get_rng_state(),
+        torch.cuda.get_rng_state() if torch.cuda.is_available() else None,
+    )]
+    dist.broadcast_object_list(states, src = group.ranks[0], group = group.cpu_group)
+    py, np_state, cpu, cuda = states[0]
+    random.setstate(py)
+    numpy.random.set_state(np_state)
+    torch.set_rng_state(cpu)
+    if cuda is not None: torch.cuda.set_rng_state(cuda)
     TP_GROUP_GENERATE_CALLS["rng_synced"] += 1
+pass
+
+
+def _check_tp_outputs_agree(group, outputs):
+    """The tp ranks of one engine must have generated the same tokens (else their shards diverged)."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    if os.environ.get("UNSLOTH_VLLM_TP_CHECK", "1") == "0": return
+    import hashlib
+    import torch.distributed as dist
+    digest = hashlib.sha1()
+    for output in outputs:
+        for completion in getattr(output, "outputs", ()):
+            digest.update(repr(list(getattr(completion, "token_ids", ()))).encode())
+    gathered = [None] * group.world_size
+    dist.all_gather_object(gathered, digest.hexdigest(), group = group.cpu_group)
+    if len(set(gathered)) != 1:
+        TP_GROUP_GENERATE_CALLS["diverged"] += 1
+        raise RuntimeError(
+            "Unsloth: the ranks of a tensor parallel vLLM engine generated different tokens for the same requests; "
+            "their sampling RNG states differ. Do not reseed the ranks separately between generate calls, or pass "
+            "a seed in SamplingParams."
+        )
 pass
 
 def _install_tp_group_generate(llm):
@@ -726,7 +757,9 @@ def _install_tp_group_generate(llm):
         _sync_tp_sampling_rng(group)
         if same:
             TP_GROUP_GENERATE_CALLS["same"] += 1
-            return original(prompts, sampling_params, *args, **kwargs)
+            outputs = original(prompts, sampling_params, *args, **kwargs)
+            _check_tp_outputs_agree(group, outputs)
+            return outputs
         TP_GROUP_GENERATE_CALLS["concatenated"] += 1
         import pickle
         if len({x[2] for x in gathered}) != 1:
@@ -745,6 +778,7 @@ def _install_tp_group_generate(llm):
                 )
             every_params = local_params
         outputs = original(every, every_params, *args, **kwargs)
+        _check_tp_outputs_agree(group, outputs)
         start = sum(counts[: group.rank_in_group])
         return list(outputs)[start : start + counts[group.rank_in_group]]
 
