@@ -88,7 +88,7 @@ def test_target_gb_cpu_uses_host_memory():
     fake_cuda = mock.MagicMock()
     fake_cuda.is_available.return_value = False
     fake_vm = mock.MagicMock(available=10 * 1024 ** 3)
-    # The runner's own cgroup memory limit would cap the fake reading, so this test pins it off.
+    # Pin off the runner's cgroup limit, which would cap the fake reading.
     with mock.patch.object(tiled_mlp, "DEVICE_TYPE", "cpu"), \
          mock.patch.object(torch, "cuda", fake_cuda), \
          mock.patch.object(tiled_mlp, "_cgroup_memory_bounds", return_value=(None, None)), \
