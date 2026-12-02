@@ -229,8 +229,7 @@ def test_expert_parallel_dummy_batch_keeps_resident_adapters():
 
 
 def _stacked_lora(vu, r, experts, rank = None, ep = EP):
-    """A FusedMoE3DWithLoRA adapter in PEFT's layout (A: (experts, r) rows, B: (r, experts) columns). rank: keep only
-    that rank's expert block, zero-padded to `experts` (Unsloth's padded sync)."""
+    """PEFT layout (A: (experts, r) rows, B: (r, experts) columns); `rank` keeps only that rank's experts, zero-padded."""
     from vllm.lora.lora_model import LoRAModel
     from vllm.lora.lora_weights import LoRALayerWeights
     g = torch.Generator().manual_seed(0)
@@ -252,7 +251,6 @@ def _stacked_lora(vu, r, experts, rank = None, ep = EP):
 
 
 def _rank_local_lora(vu, r, rank):
-    """This rank's rows of the same adapter, as Unsloth's rank-local sync sends them."""
     from vllm.lora.lora_model import LoRAModel
     from vllm.lora.lora_weights import LoRALayerWeights
     padded = _stacked_lora(vu, r, E, rank)
@@ -279,7 +277,6 @@ def _ep_manager(rank, r):
 
 @pytest.mark.parametrize("rank", [0, 1])
 def test_expert_parallel_rank_local_lora_stacks_like_the_padded_one(rank, monkeypatch):
-    """vLLM's FusedMoE3DWithLoRA stack built from this rank's rows only is bitwise the stack of the padded adapter."""
     pytest.importorskip("vllm.lora.model_manager")
     from vllm.lora.model_manager import LoRAModelManager
     vu = _vllm_utils()
@@ -293,7 +290,7 @@ def test_expert_parallel_rank_local_lora_stacks_like_the_padded_one(rank, monkey
     model = torch.nn.Linear(2, 2)
 
     padded = _stacked_lora(vu, r, E, rank)
-    LoRAModelManager._stack_moe_lora_weights(manager, padded, module, name)  # vLLM as is, the 1-GPU shape
+    LoRAModelManager._stack_moe_lora_weights(manager, padded, module, name)
     assert vu._vllm_takes_rank_local_expert_lora(model)
     before = vu.EP_VLLM_RANK_LOCAL_STACKS[0]
     local = _rank_local_lora(vu, r, rank)
@@ -304,7 +301,6 @@ def test_expert_parallel_rank_local_lora_stacks_like_the_padded_one(rank, monkey
     for a, b in zip(want.lora_a + want.lora_b, got.lora_a + got.lora_b):
         assert a.shape == b.shape and torch.equal(a, b)
         assert a.shape[0] == E // EP and bool(a.abs().sum() > 0)
-    # The padded adapter still goes through vLLM's own slice when the wrapper is installed.
     again = _stacked_lora(vu, r, E, rank)
     manager._stack_moe_lora_weights(again, module, name)
     assert vu.EP_VLLM_RANK_LOCAL_STACKS[0] - before == 1
@@ -313,7 +309,6 @@ def test_expert_parallel_rank_local_lora_stacks_like_the_padded_one(rank, monkey
 
 
 def test_expert_parallel_rank_local_lora_only_for_sharded_engines(monkeypatch):
-    """Rank-local LoRA only where every vLLM expert LoRA layer holds this rank's block; else the padded adapter."""
     pytest.importorskip("vllm.lora.model_manager")
     vu = _vllm_utils()
     import torch.distributed as dist
@@ -329,13 +324,12 @@ def test_expert_parallel_rank_local_lora_only_for_sharded_engines(monkeypatch):
     monkeypatch.delenv("UNSLOTH_EP_VLLM_RANK_LOCAL_LORA")
     for field, value in (("use_ep", False), ("local_num_experts", E), ("ep_rank", 0)):
         saved = getattr(module, field)
-        setattr(module, field, value)  # holds every expert / another rank's block
+        setattr(module, field, value)
         assert not vu._vllm_takes_rank_local_expert_lora(model), field
         setattr(module, field, saved)
-    manager._is_3d_moe_model = False  # vLLM's 2D wrapper: not this path
+    manager._is_3d_moe_model = False
     assert not vu._vllm_takes_rank_local_expert_lora(model)
 
-    # The sync asks unsloth for rank-local rows only on such an engine, and only if unsloth can give them.
     manager._is_3d_moe_model = True
     model.__dict__["_unsloth_ep"] = object()
     model.vllm_engine = types.SimpleNamespace(_unsloth_expert_parallel = 2)
@@ -348,7 +342,7 @@ def test_expert_parallel_rank_local_lora_only_for_sharded_engines(monkeypatch):
         module.use_ep = False
         assert vu._expert_parallel_full_lora(model, {}) == {"rank_local": False}
         module.use_ep = True
-        ep_native.ep_rank_local_full_lora = lambda m, s: {"padded": True}  # an older unsloth
+        ep_native.ep_rank_local_full_lora = lambda m, s: {"padded": True}
         assert vu._expert_parallel_full_lora(model, {}) == {"padded": True}
     finally:
         if saved is None:

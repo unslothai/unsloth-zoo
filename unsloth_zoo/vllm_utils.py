@@ -9287,11 +9287,11 @@ def _expert_parallel_full_lora(model, state_dict):
 pass
 
 
-EP_VLLM_RANK_LOCAL_STACKS = [0]  # vLLM expert LoRA stacks built from this rank's rows only
+EP_VLLM_RANK_LOCAL_STACKS = [0]
 
 
 class _RankLocalExpertView:
-    """A FusedMoE3DWithLoRA whose adapter holds only its own experts: vLLM's slice of them is the whole tensor."""
+    """Wraps a rank-local FusedMoE3DWithLoRA so vLLM's expert slice covers the whole tensor."""
     def __init__(self, module): self.__dict__["_module"] = module
     def __getattr__(self, name): return getattr(self.__dict__["_module"], name)
     @property
@@ -9302,7 +9302,6 @@ pass
 
 
 def _rank_local_expert_lora(manager, lora_model, module, module_name):
-    """True when this stacked expert adapter is this rank's experts only (rank x local experts rows)."""
     # All Unsloth Zoo code licensed under LGPLv3
     local, total = getattr(module, "local_num_experts", None), getattr(module, "global_num_experts", None)
     if not getattr(module, "use_ep", False) or not isinstance(local, int) or local == total: return False
@@ -9320,8 +9319,7 @@ pass
 
 
 def _vllm_takes_rank_local_expert_lora(model):
-    """Expert parallel engine whose stacked expert LoRA layers each hold this rank's contiguous block: send only this
-    rank's rows. Any other engine keeps the 1-GPU (zero-padded) adapter."""
+    """True on an EP engine whose expert LoRA layers hold only this rank's block; installs the rank-local stacker."""
     # All Unsloth Zoo code licensed under LGPLv3
     if os.environ.get("UNSLOTH_EP_VLLM_RANK_LOCAL_LORA", "1").strip().lower() in ("0", "false", "no", "off"):
         return False
