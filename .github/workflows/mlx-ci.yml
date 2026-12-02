@@ -165,6 +165,10 @@ jobs:
         # so without this step its Metal-only cases are never executed anywhere.
         run: python -m pytest tests/test_mlx_runtime_cce_compile.py -v -rs
 
+      - name: tests/test_mlx_gkd_hidden_route.py
+        # GKD hidden-state route vs the full-logits route, and its peak, on Metal.
+        run: python -m pytest tests/test_mlx_gkd_hidden_route.py -v -rs
+
       - name: tests/test_mlx_generate.py
         # Batched-generation logic that needs no Metal but does need the mlx-vlm
         # import: release-protocol handling, prompt-kwarg splitting, stop-string

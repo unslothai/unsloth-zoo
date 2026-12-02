@@ -18,6 +18,8 @@
 
 # Bound at import: a deferred `import mlx.core` would resolve to the tests/mlx_simulation stub once that has replaced sys.modules["mlx.core"].
 import functools
+import os
+from typing import NamedTuple
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -82,18 +84,8 @@ def _jsd_per_position(student_logits, teacher_logits, beta, temperature):
 
 
 @functools.lru_cache(maxsize = None)
-def _chunked_jsd_sum(beta, temperature, chunk_size):
-    """``sum(weights * jsd_per_position)`` over the whole sequence, a chunk of
-    positions at a time, with an analytic student gradient.
-
-    Autodiff would keep every chunk's float32 log-probs alive until the backward
-    pass, and slicing the logits would add one full-size gradient per chunk;
-    this saves only the inputs, recomputes one chunk at a time and returns a
-    single gradient. With p = softmax(s/T), q = softmax(t/T), m the mixture:
-      beta = 0: dL/ds = (p - q) / T
-      else:     dL/ds = c * p * (r - sum(p * r)) / T, with r = log p - log m and
-                c = 1 - beta (beta = 1: r = log p - log q, c = 1).
-    The teacher is a constant: its gradient is zero."""
+def _jsd_chunk_kernel(beta, temperature):
+    """(sum(weights * jsd_per_position), d sum / d student_logits) for one chunk of positions."""
 
     @mx.compile
     def chunk_value_and_grad(student_logits, teacher_logits, weights):
@@ -124,15 +116,34 @@ def _chunked_jsd_sum(beta, temperature, chunk_size):
         grad = grad * (weights.astype(mx.float32) / temperature)[..., None]
         return value, grad.astype(student_logits.dtype)
 
-    def spans(sequence_length):
-        step = chunk_size if _is_chunked(chunk_size, sequence_length) else sequence_length
-        return [(start, min(start + step, sequence_length)) for start in range(0, sequence_length, step)]
+    return chunk_value_and_grad
+
+
+def _spans(chunk_size, sequence_length):
+    step = chunk_size if _is_chunked(chunk_size, sequence_length) else sequence_length
+    return [(start, min(start + step, sequence_length)) for start in range(0, sequence_length, step)]
+
+
+@functools.lru_cache(maxsize = None)
+def _chunked_jsd_sum(beta, temperature, chunk_size):
+    """``sum(weights * jsd_per_position)`` over the whole sequence, a chunk of
+    positions at a time, with an analytic student gradient.
+
+    Autodiff would keep every chunk's float32 log-probs alive until the backward
+    pass, and slicing the logits would add one full-size gradient per chunk;
+    this saves only the inputs, recomputes one chunk at a time and returns a
+    single gradient. With p = softmax(s/T), q = softmax(t/T), m the mixture:
+      beta = 0: dL/ds = (p - q) / T
+      else:     dL/ds = c * p * (r - sum(p * r)) / T, with r = log p - log m and
+                c = 1 - beta (beta = 1: r = log p - log q, c = 1).
+    The teacher is a constant: its gradient is zero."""
+    chunk_value_and_grad = _jsd_chunk_kernel(beta, temperature)
 
     @mx.custom_function
     def forward(student_logits, teacher_logits, weights):
         # (loss, d loss / d student_logits); the gradient stays lazy unless backward asks.
         total, grads = mx.zeros((), dtype=mx.float32), []
-        for start, end in spans(student_logits.shape[1]):
+        for start, end in _spans(chunk_size, student_logits.shape[1]):
             chunk = student_logits[:, start:end]
             if grads:
                 # Serialise: independent chunks would otherwise all be live at once.
@@ -149,6 +160,149 @@ def _chunked_jsd_sum(beta, temperature, chunk_size):
             (outputs[1] * cotangents[0]).astype(student_logits.dtype),
             mx.zeros_like(teacher_logits),
             mx.zeros_like(weights),
+        )
+
+    return forward
+
+
+# Set to 0 to score GKD from the models' full-vocabulary logits, as before the hidden-state route.
+HIDDEN_HEAD_ENV = "UNSLOTH_MLX_GKD_HIDDEN_HEAD"
+
+
+class _HeadSpec(NamedTuple):
+    """How to project a model's pre-head hidden states to its logits, outside the model's forward."""
+    path: str
+    scale: object  # None or a float multiplier on the head input
+    softcap: float
+    quantization: tuple  # () for a dense head, else sorted (name, value) pairs for mx.quantized_matmul
+    trainable: bool
+    kept: object  # None, or the leading head rows the forward keeps
+
+
+def _gkd_head_spec(model):
+    """The head projection for the hidden-state route, or None to keep the model's own forward: only heads the
+    preference CCE scorer also takes (resolved, unwrapped, bias-free; a quantized one frozen)."""
+    if os.environ.get(HIDDEN_HEAD_ENV, "1").strip().lower() in ("0", "false", "no", "off"):
+        return None
+    from . import utils
+
+    try:
+        if utils._get_text_backbone(model) is None and not utils._has_direct_hidden_stack(model):
+            return None
+        if utils._is_vlm_model(model) and not hasattr(model, "get_input_embeddings"):
+            return None
+        desc = utils.describe_output_head(model)
+        if utils._cce_head_ineligibility(desc) is not None:
+            return None
+        scale, problem = utils._detect_head_transform(model, desc.status)
+        softcap, softcap_problem = utils._detect_logit_softcap(model)
+        if problem is not None or softcap_problem is not None:
+            return None
+        quantization = ()
+        if desc.quantized:
+            # Kept out of the weight's gradient, as the CCE scorer does.
+            if desc.module.trainable_parameters():
+                return None
+            quantization = tuple(sorted(dict(
+                group_size = getattr(desc.module, "group_size", 64),
+                bits = getattr(desc.module, "bits", 4),
+                mode = getattr(desc.module, "mode", "affine"),
+            ).items()))
+        return _HeadSpec(
+            path = desc.path,
+            scale = None if scale is None else float(scale),
+            softcap = float(softcap or 0.0),
+            quantization = quantization,
+            trainable = (not desc.quantized) and bool(utils._is_lm_head_trainable(model)),
+            kept = utils._kept_head_rows(model, desc.module.weight.shape[0]),
+        )
+    except Exception:  # noqa: BLE001 - an unexpected layout keeps the logits route
+        return None
+
+
+def _head_inputs(model, spec, inputs):
+    """(head input hidden states [B, L, H], head arrays) for spec; the arrays are (weight,) or (weight, scales[, biases])."""
+    from . import utils
+
+    hidden = utils._forward_text_hidden_states(model, inputs)
+    head = utils._resolve_module_path(model, spec.path)
+    shape = hidden.shape
+    hidden = utils._rotate_head_input(head, hidden.reshape((-1, shape[-1]))).reshape(shape)
+    if spec.scale is not None:
+        hidden = hidden * spec.scale
+    weight = head.weight if spec.trainable else mx.stop_gradient(head.weight)
+    if not spec.quantization:
+        return hidden, utils._head_rows(spec.kept, weight)
+    scales, biases = head.scales, head.get("biases")
+    if biases is None and dict(spec.quantization)["mode"] == "affine":
+        biases = mx.zeros_like(scales)
+    arrays = utils._head_rows(spec.kept, weight, scales, biases)
+    return hidden, tuple(a for a in arrays if a is not None)
+
+
+def _project(rows, head, spec):
+    """(logits, tanh of the capped logits or None) for rows [B, c, H]: what the model's forward computes."""
+    if spec.quantization:
+        weight, scales, *biases = head
+        z = mx.quantized_matmul(rows, weight, scales, biases[0] if biases else None,
+                                transpose = True, **dict(spec.quantization))
+    else:
+        z = rows @ head[0].T
+    if not spec.softcap:
+        return z, None
+    t = mx.tanh(z / spec.softcap)
+    return t * spec.softcap, t
+
+
+def _project_back(grad, head, spec):
+    """d loss / d rows from d loss / d (pre-cap) logits."""
+    if spec.quantization:
+        weight, scales, *biases = head
+        return mx.quantized_matmul(grad, weight, scales, biases[0] if biases else None,
+                                   transpose = False, **dict(spec.quantization))
+    return grad @ head[0]
+
+
+@functools.lru_cache(maxsize = None)
+def _hidden_chunked_jsd_sum(beta, temperature, chunk_size, student, teacher):
+    """``_chunked_jsd_sum`` from head inputs instead of logits: each chunk of positions projects both heads, scores
+    the divergence and folds its logit gradient back into the hidden states (and a trainable student head) before the
+    next chunk, so no [B, L, V] buffer is ever built. Returns (loss, d hidden, d head weight)."""
+    chunk_value_and_grad = _jsd_chunk_kernel(beta, temperature)
+
+    @mx.custom_function
+    def forward(student_hidden, teacher_hidden, weights, student_head, teacher_head):
+        total, grads, weight_grad = mx.zeros((), dtype = mx.float32), [], None
+        for start, end in _spans(chunk_size, student_hidden.shape[1]):
+            rows = student_hidden[:, start:end]
+            if grads:
+                # Serialise: independent chunks would otherwise all be live at once.
+                rows = mx.depends(rows, [total, grads[-1]] + ([weight_grad] if weight_grad is not None else []))
+            student_logits, cap = _project(rows, student_head, student)
+            teacher_logits, _ = _project(teacher_hidden[:, start:end], teacher_head, teacher)
+            value, grad = chunk_value_and_grad(student_logits, teacher_logits, weights[:, start:end])
+            if cap is not None:
+                grad = (grad.astype(mx.float32) * (1 - mx.square(cap.astype(mx.float32)))).astype(grad.dtype)
+            grads.append(_project_back(grad, student_head, student))
+            if student.trainable:
+                part = (grad.reshape((-1, grad.shape[-1])).T @ rows.reshape((-1, rows.shape[-1]))).astype(mx.float32)
+                weight_grad = part if weight_grad is None else weight_grad + part
+            total = total + value
+        hidden_grad = grads[0] if len(grads) == 1 else mx.concatenate(grads, axis = 1)
+        return total, hidden_grad, (mx.zeros((), dtype = mx.float32) if weight_grad is None else weight_grad)
+
+    @forward.vjp
+    def backward(primals, cotangents, outputs):
+        student_hidden, teacher_hidden, weights, student_head, teacher_head = primals
+        head_grads = [mx.zeros_like(a) for a in student_head]
+        if student.trainable:
+            head_grads[0] = (outputs[2] * cotangents[0]).astype(student_head[0].dtype)
+        return (
+            (outputs[1] * cotangents[0]).astype(student_hidden.dtype),
+            mx.zeros_like(teacher_hidden),
+            mx.zeros_like(weights),
+            tuple(head_grads),
+            tuple(mx.zeros_like(a) for a in teacher_head),
         )
 
     return forward
@@ -358,8 +512,10 @@ def load_teacher(model_name_or_path):
 
 
 def build_gkd_loss_fn(teacher_model, args, vocab_size, batch_size,
-                      resident_bytes, system_bytes):
-    """Loss fn with the trainer's `(model, batch, lengths, labels=None) -> (loss, ntoks)` contract; the teacher runs under `stop_gradient`."""
+                      resident_bytes, system_bytes, student_model = None):
+    """Loss fn with the trainer's `(model, batch, lengths, labels=None) -> (loss, ntoks)` contract; the teacher runs under `stop_gradient`.
+    With student_model given and both heads projectable (`_gkd_head_spec`), each model runs to its head input once and
+    the heads are applied a chunk of positions at a time, so neither [B, L, V] logits buffer is built."""
     beta = float(getattr(args, "gkd_beta", 0.5))
     temperature = float(getattr(args, "gkd_temperature", 1.0))
     chunk_size = int(getattr(args, "gkd_chunk_size", DEFAULT_CHUNK_SIZE))
@@ -380,6 +536,12 @@ def build_gkd_loss_fn(teacher_model, args, vocab_size, batch_size,
         skip = bool(getattr(args, "gkd_skip_memory_preflight", False)),
     )
 
+    hidden_route = None
+    if student_model is not None:
+        student_spec, teacher_spec = _gkd_head_spec(student_model), _gkd_head_spec(teacher_model)
+        if student_spec is not None and teacher_spec is not None:
+            hidden_route = (student_spec, teacher_spec._replace(trainable = False))
+
     def loss_fn(model, batch, lengths, labels=None):
         # Same positions as make_baseline_loss_fn: lengths window AND labels != -100.
         inputs = batch[:, :-1]
@@ -387,6 +549,15 @@ def build_gkd_loss_fn(teacher_model, args, vocab_size, batch_size,
         mask = mx.logical_and(steps >= lengths[:, 0:1], steps < lengths[:, 1:])
         if labels is not None:
             mask = mx.logical_and(mask, _normalize_cce_label_dtype(labels[:, 1:]) != -100)
+        if hidden_route is not None:
+            weights = mask.astype(mx.float32) / mx.maximum(mask.sum(), 1)
+            student_hidden, student_head = _head_inputs(model, hidden_route[0], inputs)
+            teacher_hidden, teacher_head = _head_inputs(teacher_model, hidden_route[1], inputs)
+            teacher_hidden = mx.stop_gradient(teacher_hidden)
+            teacher_head = tuple(mx.stop_gradient(a) for a in teacher_head)
+            loss_sum = _hidden_chunked_jsd_sum(beta, temperature, chunk_size, *hidden_route)
+            loss = loss_sum(student_hidden, teacher_hidden, weights, student_head, teacher_head)[0]
+            return loss, mask.sum()
         shifted_labels = mx.where(mask, mx.zeros_like(inputs), mx.full(inputs.shape, -100))
         student_logits = _model_logits(model(inputs))
         teacher_logits = mx.stop_gradient(_model_logits(teacher_model(inputs)))
@@ -397,4 +568,5 @@ def build_gkd_loss_fn(teacher_model, args, vocab_size, batch_size,
         return loss, mask.sum()
 
     loss_fn._unsloth_gkd = True
+    loss_fn._unsloth_gkd_hidden_route = hidden_route is not None
     return loss_fn
