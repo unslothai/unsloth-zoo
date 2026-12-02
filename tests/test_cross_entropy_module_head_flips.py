@@ -14,8 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Fused CE through a live PEFT lm_head vs. a float64 oracle (head forward on every row, torch CE); CPU only."""
-
 import copy
 
 import pytest
@@ -69,7 +67,6 @@ def _trainable(head):
 
 
 def _zoo(head, hidden, labels, **kw):
-    """unsloth_fused_ce_loss through the live head; returns (loss, [param grads], hidden grad, chunked calls)."""
     for p in head.parameters():
         p.grad = None
     h = hidden.detach().requires_grad_(True)
