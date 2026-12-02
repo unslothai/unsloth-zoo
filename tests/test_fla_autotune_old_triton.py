@@ -15,6 +15,7 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import importlib.util
+import json
 import pathlib
 import types
 from unittest.mock import patch
@@ -31,9 +32,14 @@ class _Triton30Autotuner:
     def __init__(self, fn, arg_names, configs, key, reset_to_zero, restore_value, pre_hook=None,
                  post_hook=None, prune_configs_by=None, warmup=25, rep=100, use_cuda_graph=False):
         self.fn, self.configs, self.cache = fn, configs, {}
+        # Triton < 3.2 keeps the key as indices into arg_names and has no `keys` attribute.
+        self.arg_names, self.key_idx = arg_names, [arg_names.index(k) for k in key]
         self.num_warmups, self.num_reps = warmup, rep
         self.pre_hook = pre_hook or (lambda args, reset_only=False: 0)
         self.post_hook = post_hook or (lambda args, exception: 0)
+
+    def run(self, *args, **kwargs):
+        return "launched"
 
 
 class _Triton38Autotuner(_Triton30Autotuner):
@@ -89,3 +95,39 @@ def test_newer_triton_kwargs_unchanged():
 def test_installed_triton_signature():
     mod = _load(triton.runtime.autotuner.Autotuner)
     assert mod._AUTOTUNER_INIT_PARAMS.keys() >= {"warmup", "rep", "use_cuda_graph"}
+
+
+def _cached_kernel_fn(tmp_path, monkeypatch, mod, launches):
+    # One exact FLA_CACHE_MODE=strict entry for key N=4 that picks BLOCK=32.
+    def kernel(x, N, BLOCK):
+        pass
+    entry = {"autotune_key": [4], "config": {"kwargs": {"BLOCK": 32}, "num_warps": 4, "num_stages": 2, "num_ctas": 1}}
+    (tmp_path / "kernel.json").write_text(json.dumps(
+        {"kernel_name": "kernel", "autotune_entries": {mod.AutotuneKey.key_hash((4,)): entry}}))
+    monkeypatch.setenv("FLA_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setattr(mod, "FLA_CACHE_MODE", mod.FlaCacheMode.STRICT)
+    configs = [triton.Config({"BLOCK": b}, num_warps=4) for b in (16, 32)]
+    fn = types.SimpleNamespace(arg_names=["x", "N", "BLOCK"], fn=kernel, __name__="kernel",
+                               run=lambda *a, **kw: launches.append(kw) or "launched")
+    return mod.fla_cache_autotune(configs=configs, key=["N"])(fn)
+
+
+def test_strict_cache_lookup_on_triton_30_autotuner(tmp_path, monkeypatch):
+    # Triton 3.0 has no Autotuner.keys: the first launch used to raise AttributeError before any lookup.
+    mod = _load(_Triton30Autotuner)
+    mod.TRITON_ABOVE_3_4_0 = False
+    tuner = _cached_kernel_fn(tmp_path, monkeypatch, mod, [])
+    assert tuner.run(1, N=4) == "launched"
+    assert tuner.cache[(4,)].kwargs == {"BLOCK": 32}
+
+
+def test_strict_cache_hit_skips_tuning_on_installed_triton(tmp_path, monkeypatch):
+    mod = _load(triton.runtime.autotuner.Autotuner)
+    launches = []
+    try:
+        tuner = _cached_kernel_fn(tmp_path, monkeypatch, mod, launches)
+    except RuntimeError as e:
+        pytest.skip(reason=f"Triton 3.3 builds an Autotuner only with an active GPU driver: {e}")
+    tuner._bench = lambda *a, **kw: pytest.fail("benchmarked despite a strict cache hit")
+    assert tuner.run(1, N=4) == "launched"
+    assert launches[-1]["BLOCK"] == 32

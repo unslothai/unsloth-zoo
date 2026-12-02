@@ -353,3 +353,45 @@ def test_non_lora_adapters_and_flat_parameters_keep_the_all_rows_forward(monkeyp
     del head._is_fsdp_managed_module
     *_, n = _run(head, hidden, _labels(), True, 4, monkeypatch = monkeypatch)
     assert n == 1
+
+
+def _variant_head(dropout = 0.0, **variant):
+    torch.manual_seed(0)
+    cfg = peft.LoraConfig(r = 4, lora_alpha = 8, target_modules = ["lm_head"], lora_dropout = dropout,
+                          init_lora_weights = False, **variant)
+    return peft.get_peft_model(_Toy().to(torch.float64), cfg).train().base_model.model.lm_head
+
+
+def test_dora_head_stays_chunked_and_matches(monkeypatch):
+    head = _variant_head(use_dora = True)
+    hidden = torch.randn(B, T, H, dtype = torch.float64, requires_grad = True)
+    want, want_g, _ = _run(head, hidden, _labels(), False, monkeypatch = monkeypatch)
+    got, got_g, n = _run(head, hidden, _labels(), True, 4, monkeypatch = monkeypatch)
+    assert n == 1
+    _close(got, want, got_g, want_g)
+
+
+@pytest.mark.skipif(not hasattr(peft, "VeloraConfig"), reason = "VeLoRA needs PEFT >= 0.20")
+@pytest.mark.parametrize("dropout", [0.0, 0.25])
+def test_velora_head_keeps_the_all_rows_forward(dropout, monkeypatch):
+    # Flip: VeLoRA's batch_average projection is the mean of the rows of one call, so per-chunk calls changed
+    # the lora_A gradient (over 100% relative) while the loss stayed the same.
+    head = _variant_head(dropout, velora_config = peft.VeloraConfig(num_groups = 4, init_type = "batch_average"))
+    hidden = torch.randn(B, T, H, dtype = torch.float64, requires_grad = True)
+    torch.manual_seed(3)
+    want, want_g, _ = _run(head, hidden, _labels(), False, monkeypatch = monkeypatch)
+    torch.manual_seed(3)
+    got, got_g, n = _run(head, hidden, _labels(), True, 4, monkeypatch = monkeypatch)
+    _close(got, want, got_g, want_g)
+    assert n == 0
+
+
+@pytest.mark.skipif(not hasattr(peft, "MontecloraConfig"), reason = "MonteCLoRA needs PEFT >= 0.20")
+def test_monteclora_head_samples_once_per_loss(monkeypatch):
+    # Flip: MonteCLoRA draws a lora_A perturbation per forward; per-chunk calls drew one per chunk.
+    head = _variant_head(0.25, monteclora_config = peft.MontecloraConfig(num_samples = 2))
+    calls = []
+    head.register_forward_hook(lambda m, args, out: calls.append(args[0].shape))
+    hidden = torch.randn(B, T, H, dtype = torch.float64, requires_grad = True)
+    *_, n = _run(head, hidden, _labels(), True, 4, monkeypatch = monkeypatch)
+    assert n == 0 and calls == [(B, T, H)], calls

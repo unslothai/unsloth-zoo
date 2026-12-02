@@ -17,6 +17,7 @@
 """Remote-code MoE experts (Kimi-K3 compressed-tensors MXFP4 w1 / w2 / w3) kept as packed stacks."""
 
 import os
+import weakref
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -181,16 +182,20 @@ def _chunk_budget(device):
 
 
 class _HostEnds:
-    """One layer's host expert ends: read at most once, and reused only for the identical ``counts`` tensor."""
+    """One layer's host expert ends, reused only for identical ``counts``; held weakly so offload hooks can free it."""
 
     __slots__ = ("counts", "ends")
 
     def __init__(self, counts):
-        self.counts = counts
+        self.counts = weakref.ref(counts)
         self.ends = None
 
+    def adopt(self, counts):
+        self.counts = weakref.ref(counts)
+        return self
+
     def read(self, counts):
-        if counts is not self.counts:
+        if counts is not self.counts():
             return torch.cumsum(counts, 0).tolist()
         if self.ends is None:
             self.ends = torch.cumsum(counts, 0).tolist()
@@ -478,8 +483,9 @@ class _Mxfp4GroupedLinear(torch.autograd.Function):
         (counts,) = ctx.saved_tensors
         grad_input = None
         if ctx.needs_input_grad[0]:
+            host_ends = None if ctx.host_ends is None else ctx.host_ends.adopt(counts)
             with torch.no_grad():
-                grad_input = _grouped(grad_output.contiguous(), ctx.param, counts, ctx.ends, False, ctx.host_ends)
+                grad_input = _grouped(grad_output.contiguous(), ctx.param, counts, ctx.ends, False, host_ends)
         return grad_input, None, None, None, None
 
 

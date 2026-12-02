@@ -76,3 +76,49 @@ def test_nf4_stack_whose_routing_raises_stays_16_bit(monkeypatch, device):
     assert experts.gate_up_proj is gate_up and experts.down_proj is down
     assert summary["dense"] == {"NF4 routing failed": [2, _bytes(experts)]}
     assert len(summary["unrouted"]) == 1 and "cannot route" in summary["unrouted"][0]
+
+
+def _fake_nf4(value, dtype, module):
+    module.quant_state = object()
+    return nn.Parameter(torch.zeros(value.numel() // 2, 1, dtype = torch.uint8, device = value.device),
+                        requires_grad = False)
+
+
+class _CustomForwardExperts(_Experts):
+    def forward(self, hidden_states, top_k_index, top_k_weights):
+        return hidden_states @ self.down_proj[0] @ self.gate_up_proj[0][: self.intermediate_dim]
+
+
+def test_nf4_stack_whose_routing_declines_stays_16_bit(monkeypatch):
+    monkeypatch.setattr(pe, "_nf4_device_ok", lambda param: True, raising = False)
+    monkeypatch.setattr(pe, "_quantize_nf4_stack", _fake_nf4)
+    model = nn.ModuleDict({"experts": _CustomForwardExperts(4, 128, 64)})
+    experts = model["experts"]
+    gate_up, down = experts.gate_up_proj, experts.down_proj
+    x = torch.randn(3, 128, dtype = torch.bfloat16)
+    want = experts(x, None, None)
+    assert mb._route_generic_bnb4bit_experts_class(experts) is False
+    summary = {}
+    assert pe.quantize_moe_expert_stacks(model, "nf4", summary = summary) == 0
+    assert summary["converted"] == 0
+    assert experts.gate_up_proj is gate_up and experts.down_proj is down
+    assert "quant_state" not in experts.__dict__
+    assert torch.equal(experts(x, None, None), want)
+    assert summary["dense"] == {"NF4 routing failed": [2, _bytes(experts)]}
+    assert len(summary["unrouted"]) == 1 and summary["unrouted"][0].startswith("experts: ")
+
+
+def test_nf4_stack_under_an_unsloth_forward_is_counted(monkeypatch):
+    monkeypatch.setattr(pe, "_nf4_device_ok", lambda param: True, raising = False)
+    monkeypatch.setattr(pe, "_quantize_nf4_stack", _fake_nf4)
+
+    class Handled(_Experts):
+        def forward(self, hidden_states, top_k_index, top_k_weights):
+            return hidden_states
+
+    Handled.forward._unsloth_moe_forward = True
+    model = nn.ModuleDict({"experts": Handled(4, 128, 64)})
+    summary = {}
+    assert pe.quantize_moe_expert_stacks(model, "nf4", summary = summary) == 2
+    assert summary["dense"] == {} and summary["unrouted"] == []
+    assert model["experts"].gate_up_proj.dtype == torch.uint8

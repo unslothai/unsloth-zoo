@@ -972,6 +972,22 @@ def _fp16_without_scaler(lm_head, hidden_states, scaling):
 
 
 _PER_EXAMPLE_HEAD_HOOKS = ("_adapter_names_pre_forward_hook", "_alora_offsets_pre_forward_hook")
+# Row-wise PEFT LoRA variants (chunking is exact). Others are not: VeLoRA batch_average averages each call's
+# rows, MonteCLoRA samples per call, Arrow routes per call, aLoRA indexes positions.
+_ROWWISE_LORA_VARIANTS = frozenset((
+    "DoraLinearVariant", "QALoraLinearVariant", "BdLoraLinearVariant", "MiCALinearVariant", "KasaLinearVariant",
+))
+
+
+def _lora_variants_rowwise(module):
+    variants = getattr(module, "lora_variant", None)
+    if not variants or not callable(getattr(variants, "values", None)):
+        return True
+    for variant in variants.values():
+        cls = variant if isinstance(variant, type) else type(variant)
+        if cls.__name__ not in _ROWWISE_LORA_VARIANTS or not cls.__module__.startswith("peft."):
+            return False
+    return True
 
 
 def _module_head_chunkable(lm_head, base, hidden_states, n_targets, scaling):
@@ -990,6 +1006,8 @@ def _module_head_chunkable(lm_head, base, hidden_states, n_targets, scaling):
         return False
     lora_dropouts = _lora_dropout_ids(lm_head)
     for module in lm_head.modules():
+        if not _lora_variants_rowwise(module):
+            return False
         # A LoRA input dropout gets one all-rows mask per loss call (_ChunkDropout); any other dropout's
         # mask, drawn per chunk, would not be the all-rows forward's mask.
         if isinstance(module, torch.nn.modules.dropout._DropoutNd) and module.training and module.p > 0:

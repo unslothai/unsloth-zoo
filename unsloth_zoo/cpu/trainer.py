@@ -227,6 +227,10 @@ def _check_cpu_packing(model, training_args):
 _COMPILE_COLD_SECONDS = 45.0
 
 
+# Apple Silicon cold compiles in ~5 s with no dynamic-shape recompile after it (M5 Max).
+_COMPILE_COLD_SECONDS_APPLE = 7.0
+
+
 _COMPILE_SAVING = 0.07  # scaled by _COMPILE_SAVING_HIDDEN / hidden above it
 
 
@@ -258,9 +262,19 @@ def _compile_saving(model = None):
     return _COMPILE_SAVING * _COMPILE_SAVING_HIDDEN / hidden
 
 
+def _apple_silicon():
+    import platform
+    import sys
+    return sys.platform == "darwin" and platform.machine() == "arm64"
+
+
+def _compile_cold_seconds():
+    return _COMPILE_COLD_SECONDS_APPLE if _apple_silicon() else _COMPILE_COLD_SECONDS
+
+
 def _compile_worth_it(eager_step_seconds, steps_left, model = None):
     """(compile?, seconds saved, cold compile estimate)."""
-    cost = _env_float("UNSLOTH_CPU_COMPILE_COST_S", _COMPILE_COLD_SECONDS)
+    cost = _env_float("UNSLOTH_CPU_COMPILE_COST_S", _compile_cold_seconds())
     saved = max(0, steps_left) * eager_step_seconds * _compile_saving(model)
     return steps_left >= _COMPILE_MIN_STEPS and saved > cost, saved, cost
 

@@ -248,24 +248,93 @@ def _dense_parameter_count(config, vocab_size = None):
         return None
 
 
-def _prefer_16bit_weights(model_name, dtype, token, revision, trust_remote_code, **kwargs):
-    """4-bit on CPU dequantizes every weight in forward, backward and the checkpointed recompute (~12% more CPU time
-    per step on SmolLM2-135M, no lower peak RSS at that size). When the 16-bit weights take at most a quarter of the
-    free RAM, train on them instead. UNSLOTH_CPU_LOAD_IN_4BIT=1 keeps 4-bit. Returns the 16-bit size or None."""
-    if os.environ.get("UNSLOTH_CPU_LOAD_IN_4BIT", "").strip().lower() in ("1", "true", "yes", "on"):
-        return None
+def _16bit_weight_bytes(model_name, dtype, token, revision, trust_remote_code, **kwargs):
+    available = available_ram()
     try:
         from transformers import AutoConfig
         config = AutoConfig.from_pretrained(model_name, token = token, revision = revision,
                                             trust_remote_code = trust_remote_code, **kwargs)
     except Exception:
-        return None
+        return None, available
     count = _dense_parameter_count(config)
-    available = available_ram()
-    if count is None or available is None:
+    return (None if count is None else count * torch.empty((), dtype = dtype).element_size()), available
+
+
+def _prefer_16bit_weights(model_name, dtype, token, revision, trust_remote_code, **kwargs):
+    """4-bit dequantizes every weight (~12% slower on SmolLM2-135M); prefer 16-bit when it fits in 1/4 of free RAM."""
+    if os.environ.get("UNSLOTH_CPU_LOAD_IN_4BIT", "").strip().lower() in ("1", "true", "yes", "on"):
         return None
-    size = count * torch.empty((), dtype = dtype).element_size()
+    size, available = _16bit_weight_bytes(model_name, dtype, token, revision, trust_remote_code, **kwargs)
+    if size is None or available is None:
+        return None
     return size if size * 4 <= available else None
+
+
+def _frozen_bf16_wanted(frozen_env):
+    return frozen_env in ("1", "true", "yes", "on", "training") or (
+        frozen_env not in ("0", "false", "no", "off") and not cpu_bf16_supported()
+    )
+
+
+def _unquantized_load_dtype(model_name, dtype, auto_dtype, frozen_env, config = None, **kwargs):
+    if auto_dtype:
+        stored = _config_dtype(config) if config is not None else _checkpoint_dtype(model_name, **kwargs)
+        # Unknown: transformers reads it off the weights, so None (size unknown, no refusal).
+        return (None if stored is None else dtype if stored == torch.float16 else stored), False
+    if dtype == torch.float32 and _frozen_bf16_wanted(frozen_env) \
+            and _checkpoint_dtype(model_name, **kwargs) == torch.bfloat16:
+        return torch.bfloat16, True
+    return dtype, False
+
+
+def _fallback_weight_bytes(model_name, dtype, frozen_mixed, token, revision, trust_remote_code, /, **kwargs):
+    """Count the built model's weights: the dense formula overestimates non-gated MLPs (OPT, Bloom)."""
+    available = available_ram()
+    try:
+        from transformers import AutoConfig, AutoModelForCausalLM, PretrainedConfig
+        config = kwargs.pop("config", None)
+        if not isinstance(config, PretrainedConfig):
+            config, _ = AutoConfig.from_pretrained(model_name, token = token, revision = revision,
+                                                   trust_remote_code = trust_remote_code, return_unused_kwargs = True,
+                                                   **kwargs)
+        with warnings.catch_warnings(), torch.device("meta"):
+            warnings.simplefilter("ignore")
+            model = AutoModelForCausalLM.from_config(config, trust_remote_code = trust_remote_code)
+    except Exception:
+        return None, available
+    half = set()
+    if frozen_mixed:  # as store_frozen_linears_in_bf16
+        from .ops import _BF16_STORED_PROJECTIONS
+        head = model.get_output_embeddings() if hasattr(model, "get_output_embeddings") else None
+        half = {id(module.weight) for name, module in model.named_modules()
+                if type(module) is torch.nn.Linear and module is not head
+                and name.rsplit(".", 1)[-1] in _BF16_STORED_PROJECTIONS}
+    width = 4 if frozen_mixed else torch.empty((), dtype = dtype).element_size()
+    return sum(p.numel() * (2 if id(p) in half else width) for p in model.parameters()), available
+
+
+def _no_cpu_4bit_message(model_name, dtype, frozen_mixed, token, revision, trust_remote_code, refuse = True, /,
+                         **kwargs):
+    import importlib.util
+    if os.environ.get("UNSLOTH_CPU_LOAD_IN_4BIT", "").strip().lower() in ("0", "false", "no", "off"):
+        why = "UNSLOTH_CPU_LOAD_IN_4BIT=0 turns 4-bit off"
+    else:
+        try:
+            installed = importlib.util.find_spec("bitsandbytes") is not None
+        except (ImportError, ValueError):
+            installed = False
+        why = ("bitsandbytes is not installed (pip install bitsandbytes for 4-bit on CPU)" if not installed
+               else "bitsandbytes 4-bit does not work on this CPU")
+    size, available = (None, None) if not refuse or dtype is None else \
+        _fallback_weight_bytes(model_name, dtype, frozen_mixed, token, revision, trust_remote_code, **kwargs)
+    if size is not None and available is not None and size > available:
+        label = "bfloat16 / float32" if frozen_mixed else str(dtype).replace("torch.", "")
+        raise RuntimeError(
+            f"Unsloth: load_in_4bit = True, but {why}, and the {label} weights of {model_name} "
+            f"({size / 1024 ** 3:.1f} GB) do not fit in the free RAM ({available / 1024 ** 3:.1f} GB). Make 4-bit work, "
+            "pick a smaller model, or pass load_in_4bit = False to load 16-bit weights anyway."
+        )
+    return f"load_in_4bit = True, but {why}; loading 16-bit weights instead."
 
 
 # float32 frozen weights may take at most this share of the free RAM (the rest: activations, LoRA, optimizer).
@@ -327,6 +396,10 @@ def _checkpoint_dtype(model_name, **kwargs):
         config = AutoConfig.from_pretrained(model_name, **kwargs)
     except Exception:
         return None
+    return _config_dtype(config)
+
+
+def _config_dtype(config):
     for cfg in (config, getattr(config, "get_text_config", lambda: config)()):
         value = getattr(cfg, "dtype", None) or getattr(cfg, "torch_dtype", None)
         if isinstance(value, str):
@@ -1095,7 +1168,14 @@ class FastCPUModel:
             # A caller's BitsAndBytesConfig skips the probe below; still fix the CPU dequant it will use.
             patch_bnb_cpu_dequant_4bit()
         if use_4bit and not cpu_bnb_4bit_supported():
-            _print("bitsandbytes 4-bit does not work on this CPU, loading 16-bit weights instead.")
+            load_dtype, frozen_mixed = _unquantized_load_dtype(
+                model_name, dtype, auto_dtype, os.environ.get("UNSLOTH_CPU_FROZEN_BF16", "").strip().lower(),
+                config = kwargs.get("config"), token = token, revision = revision,
+                trust_remote_code = trust_remote_code, **probe_kwargs,
+            )
+            # Sized by the load's kwargs; a caller's quantization_config still quantizes, so never refuse on size.
+            _print(_no_cpu_4bit_message(model_name, load_dtype, frozen_mixed, token, revision, trust_remote_code,
+                                        not user_quantization, **kwargs))
             use_4bit = False
         if use_4bit and not user_quantization and kwargs.get("config") is None \
                 and not _PREQUANTIZED_SUFFIX.search(model_name) and quant_method is None:
@@ -1175,9 +1255,7 @@ class FastCPUModel:
         # AVX-512 Linux x86 and Apple Silicon when the fp32 weights fit in a quarter of the free RAM; UNSLOTH_CPU_FROZEN_BF16=1 / 0 forces
         # it on / off, =training keeps it whatever the RAM and OS (bf16 for training, fp32 for generation where that pays).
         frozen_env = os.environ.get("UNSLOTH_CPU_FROZEN_BF16", "").strip().lower()
-        frozen_wanted = frozen_env in ("1", "true", "yes", "on", "training") or (
-            frozen_env not in ("0", "false", "no", "off") and not cpu_bf16_supported()
-        )
+        frozen_wanted = _frozen_bf16_wanted(frozen_env)
         frozen_bf16 = (
             frozen_wanted and dtype == torch.float32 and not auto_dtype
             and not use_4bit and not full_finetuning

@@ -234,3 +234,180 @@ def test_a_caller_quantization_config_is_never_swapped_for_16bit(tmp_path, monke
                                             quantization_config = transformers.BitsAndBytesConfig(load_in_4bit = True))
     assert seen.get("quantization_config") == "BitsAndBytesConfig"
     assert not any("16-bit weights" in line for line in printed), printed
+
+
+def _no_bnb(monkeypatch):
+    import importlib.util
+
+    real = importlib.util.find_spec
+    monkeypatch.setattr(importlib.util, "find_spec",
+                        lambda name, *a, **k: None if name == "bitsandbytes" else real(name, *a, **k))
+
+
+def test_missing_bitsandbytes_is_named_with_the_fix(tmp_path, monkeypatch):
+    from unsloth_zoo.cpu import loader
+
+    _no_bnb(monkeypatch)
+    monkeypatch.setattr(loader, "_fallback_weight_bytes", lambda *a, **k: (1 << 20, 1 << 34))
+    seen, printed = _load_kwargs(monkeypatch, _write(tmp_path), bnb_cpu = False)
+    assert "quantization_config" not in seen
+    line = next(line for line in printed if "load_in_4bit" in line)
+    assert "not installed" in line and "pip install bitsandbytes" in line and "16-bit" in line, printed
+
+
+def test_broken_bitsandbytes_keeps_the_cpu_message(tmp_path, monkeypatch):
+    from unsloth_zoo.cpu import loader
+
+    monkeypatch.setattr(loader, "_fallback_weight_bytes", lambda *a, **k: (1 << 20, 1 << 34))
+    import importlib.util
+
+    real = importlib.util.find_spec
+    monkeypatch.setattr(importlib.util, "find_spec",
+                        lambda name, *a, **k: object() if name == "bitsandbytes" else real(name, *a, **k))
+    _, printed = _load_kwargs(monkeypatch, _write(tmp_path), bnb_cpu = False)
+    assert any("does not work on this CPU" in line for line in printed), printed
+
+
+def test_no_4bit_and_16bit_too_big_for_ram_refuses(tmp_path, monkeypatch):
+    import transformers
+    from unsloth_zoo.cpu import loader
+
+    _no_bnb(monkeypatch)
+    monkeypatch.setattr(loader, "_fallback_weight_bytes", lambda *a, **k: (8 << 30, 4 << 30))
+    monkeypatch.setattr(loader, "cpu_bnb_4bit_supported", lambda: False)
+    monkeypatch.setattr(loader, "_print", lambda *a: None)
+    with pytest.raises(RuntimeError, match = "not installed.*do not fit in the free RAM.*load_in_4bit = False"):
+        loader.FastCPUModel.from_pretrained(_write(tmp_path), load_in_4bit = True)
+
+    def capture(name, *args, **kwargs):
+        raise _Captured
+
+    monkeypatch.setattr(transformers.AutoModelForCausalLM, "from_pretrained", capture)
+    with pytest.raises(_Captured):
+        loader.FastCPUModel.from_pretrained(_write(tmp_path), load_in_4bit = False)
+
+
+def test_16bit_weight_bytes_reads_the_config(tmp_path, monkeypatch):
+    import torch
+    from unsloth_zoo.cpu import loader
+
+    monkeypatch.setattr(loader, "available_ram", lambda: 123)
+    size, available = loader._16bit_weight_bytes(_write(tmp_path), torch.bfloat16, None, None, False)
+    assert available == 123 and size == 2 * loader._dense_parameter_count(
+        __import__("transformers").AutoConfig.from_pretrained(str(tmp_path)))
+
+
+@pytest.mark.parametrize("frozen_env, loads", [("", True), ("0", False)])
+def test_no_bf16_cpu_sizes_frozen_storage_as_it_loads(tmp_path, monkeypatch, frozen_env, loads):
+    import torch
+    from unsloth_zoo.cpu import loader
+
+    path = _write(tmp_path, torch_dtype = "bfloat16", intermediate_size = 256)
+    mixed, _ = loader._fallback_weight_bytes(path, torch.bfloat16, True, None, None, False)
+    full, _ = loader._fallback_weight_bytes(path, torch.float32, False, None, None, False)
+    assert mixed < full
+    loader = _refusal_setup(monkeypatch, mixed)
+    monkeypatch.setenv("UNSLOTH_CPU_FROZEN_BF16", frozen_env)
+    monkeypatch.setattr(loader, "cpu_bf16_supported", lambda: False)
+    with pytest.raises(_Captured if loads else RuntimeError, match = None if loads else "float32 weights"):
+        loader.FastCPUModel.from_pretrained(path, load_in_4bit = True)
+    if loads:
+        loader.available_ram = lambda: mixed - 1
+        with pytest.raises(RuntimeError, match = "bfloat16 / float32 weights"):
+            loader.FastCPUModel.from_pretrained(path, load_in_4bit = True)
+
+
+def _refusal_setup(monkeypatch, available):
+    import transformers
+    from unsloth_zoo.cpu import loader
+
+    _no_bnb(monkeypatch)
+    monkeypatch.setattr(loader, "cpu_bnb_4bit_supported", lambda: False)
+    monkeypatch.setattr(loader, "available_ram", lambda: available)
+    monkeypatch.setattr(loader, "_print", lambda *a: None)
+
+    def capture(name, *args, **kwargs):
+        raise _Captured
+
+    monkeypatch.setattr(transformers.AutoModelForCausalLM, "from_pretrained", capture)
+    return loader
+
+
+def test_refusal_counts_a_non_gated_mlp_exactly(tmp_path, monkeypatch):
+    # OPT has two MLP projections, not the dense formula's three: count the built model instead.
+    import torch
+    import transformers
+
+    path = str(tmp_path)
+    os.makedirs(path, exist_ok = True)
+    transformers.OPTConfig(vocab_size = 128, hidden_size = 64, ffn_dim = 256, num_hidden_layers = 4,
+                           num_attention_heads = 4, word_embed_proj_dim = 64, max_position_embeddings = 64,
+                           torch_dtype = "float32").save_pretrained(path)
+    from unsloth_zoo.cpu import loader
+
+    config = transformers.AutoConfig.from_pretrained(path)
+    real = sum(p.numel() for p in transformers.AutoModelForCausalLM.from_config(config).parameters())
+    assert loader._fallback_weight_bytes(path, torch.float32, False, None, None, False)[0] == 4 * real
+    assert loader._dense_parameter_count(config) > 1.2 * real
+    loader = _refusal_setup(monkeypatch, 4 * real + 16)
+    with pytest.raises(_Captured):
+        loader.FastCPUModel.from_pretrained(path, load_in_4bit = True, dtype = torch.float32)
+
+
+def test_auto_dtype_sizes_the_checkpoints_float32(tmp_path, monkeypatch):
+    import transformers
+
+    path = _write(tmp_path, torch_dtype = "float32")
+    real = sum(p.numel() for p in transformers.AutoModelForCausalLM.from_config(
+        transformers.AutoConfig.from_pretrained(path)).parameters())
+    loader = _refusal_setup(monkeypatch, 3 * real)
+    monkeypatch.setattr(loader, "cpu_bf16_supported", lambda: True)
+    with pytest.raises(RuntimeError, match = "float32 weights"):
+        loader.FastCPUModel.from_pretrained(path, load_in_4bit = True, dtype = "auto")
+
+
+def test_refusal_sizes_the_loads_config_overrides(tmp_path, monkeypatch):
+    import torch
+    from unsloth_zoo.cpu import loader
+
+    path = _write(tmp_path, torch_dtype = "float32", num_hidden_layers = 4)
+    one, _ = loader._fallback_weight_bytes(path, torch.float32, False, None, None, False, num_hidden_layers = 1)
+    four, _ = loader._fallback_weight_bytes(path, torch.float32, False, None, None, False)
+    assert one < four
+    loader = _refusal_setup(monkeypatch, one)
+    with pytest.raises(_Captured):
+        loader.FastCPUModel.from_pretrained(path, load_in_4bit = True, dtype = torch.float32, num_hidden_layers = 1)
+    with pytest.raises(RuntimeError, match = "do not fit"):
+        loader.FastCPUModel.from_pretrained(path, load_in_4bit = True, dtype = torch.float32)
+
+
+def test_a_caller_quantization_config_is_never_refused_on_unquantized_size(tmp_path, monkeypatch):
+    import torch
+    import transformers
+
+    loader = _refusal_setup(monkeypatch, 1)
+    with pytest.raises(_Captured):
+        loader.FastCPUModel.from_pretrained(_write(tmp_path, torch_dtype = "float32"), dtype = torch.float32,
+                                            quantization_config = transformers.BitsAndBytesConfig(load_in_4bit = True))
+
+
+def test_auto_dtype_reads_an_explicit_configs_dtype(tmp_path, monkeypatch):
+    import torch
+    import transformers
+
+    path = _write(tmp_path, torch_dtype = "float32")
+    config = transformers.AutoConfig.from_pretrained(path)
+    config.torch_dtype = torch.bfloat16
+    real = sum(p.numel() for p in transformers.AutoModelForCausalLM.from_config(config).parameters())
+    loader = _refusal_setup(monkeypatch, 3 * real)
+    monkeypatch.setattr(loader, "cpu_bf16_supported", lambda: True)
+    with pytest.raises(_Captured):
+        loader.FastCPUModel.from_pretrained(path, load_in_4bit = True, dtype = "auto", config = config)
+
+
+def test_auto_dtype_without_a_config_dtype_never_refuses(tmp_path, monkeypatch):
+    # No dtype in the config: transformers reads the weights' dtype, which the config cannot tell.
+    loader = _refusal_setup(monkeypatch, 1)
+    monkeypatch.setattr(loader, "cpu_bf16_supported", lambda: False)
+    with pytest.raises(_Captured):
+        loader.FastCPUModel.from_pretrained(_write(tmp_path), load_in_4bit = True, dtype = "auto")
