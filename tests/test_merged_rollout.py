@@ -1106,9 +1106,10 @@ def test_load_vllm_only_wraps_when_enabled():
     ]
     assert any(
         isinstance(n.test, ast.BoolOp) and isinstance(n.test.op, ast.And) and
-        # Expert parallel never takes merged rollout (#3072); unparse, since `not expert_parallel` is not a Call.
+        # Expert parallel (#3072) and tensor parallel (#3155) never take merged rollout; unparse, since those
+        # conjuncts are not Calls.
         [ast.unparse(v).split("(")[0] for v in n.test.values]
-        == ["not expert_parallel", "_merged_rollout_enabled", "_merged_rollout_auto_engine_ok"] and
+        == ["not expert_parallel", "tensor_parallel_size == 1", "_merged_rollout_enabled", "_merged_rollout_auto_engine_ok"] and
         getattr(n.body[-1].value.func, "id", None) == "install_merged_rollout_engine_wrapper"
         for n in guards
     )
@@ -1120,10 +1121,20 @@ def test_load_vllm_only_wraps_when_enabled():
     ]
     assert len(mode_guards) == 1 and ast.unparse(mode_guards[0].test) == (
         "enable_lora and (not use_async) and (not use_engine) and (not use_bitsandbytes) and (not is_fp8) and "
-        "(not expert_parallel) and (_merged_rollout_mode() == 'attention')"
+        "(not expert_parallel) and (int(tensor_parallel_size or 1) == 1) and (_merged_rollout_mode() == 'attention')"
     )
     assert [ast.unparse(t) for t in mode_guards[0].body] == ["engine_args['lora_target_modules'] = list(_MERGED_ROLLOUT_PUNICA_MODULES)"]
-    assert source.count("_merged_rollout") == 4
+    # Tensor parallel (#3155) adds one more touch: a log-only note that merged rollout is off for that engine.
+    tp_notes = [
+        node for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.If) and "_merged_rollout_automatic" in ast.unparse(node.test)
+    ]
+    assert len(tp_notes) == 1 and ast.unparse(tp_notes[0].test) == (
+        "_merged_rollout_enabled() and (not _merged_rollout_automatic())"
+    )
+    assert [type(t.value).__name__ for t in tp_notes[0].body] == ["Call"]
+    assert tp_notes[0].body[0].value.func.id == "_merged_rollout_log_once"
+    assert source.count("_merged_rollout") == 7
 
 
 # 12. Round 2: untracked reloads, per-prompt lists, one lock, current modules, engine, dirty cache.
