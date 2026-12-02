@@ -8729,6 +8729,26 @@ def _pathsum_head_layout(key_heads, value_heads):
             and (2 * key_heads + value_heads) * 128 * (_VERIFY_GDN_MAX_ROWS + 3) <= 1 << 31)
 
 
+def _pathsum_projections_supported(model):
+    gdn_layers = [
+        module
+        for name, module in model.named_modules()
+        if name.rsplit(".", 1)[-1] == "linear_attn"
+    ]
+    has_affine = False
+    for root in gdn_layers or (model,):
+        for projection in root.modules():
+            if isinstance(projection, nn.QuantizedEmbedding):
+                continue
+            if hasattr(projection, "bits"):
+                if getattr(projection, "mode", None) != "affine":
+                    return False
+                has_affine = True
+            elif isinstance(projection, nn.Linear):
+                return False
+    return has_affine
+
+
 def _pathsum_verify_supported(language_model):
     # This also admits half-history attention when fused GDN is disabled.
     args = getattr(language_model, "args", None)
@@ -8740,11 +8760,8 @@ def _pathsum_verify_supported(language_model):
             and getattr(args, "head_dim", None) == 256):
         return False
     tensor_units = nax.nax_available()
-    if not tensor_units:
-        modes = {getattr(p, "mode", None) for p in language_model.model.modules()
-                 if isinstance(p, nn.Linear) or hasattr(p, "bits") and not isinstance(p, nn.QuantizedEmbedding)}
-        if modes != {"affine"}:
-            return False
+    if not tensor_units and not _pathsum_projections_supported(language_model.model):
+        return False
     return (nax.kernel_probe_passed(_PATHSUM_PROBE_KEY, __name__, "probe_gdn_pathsum", attention.invariant_attention_available)
             and (not tensor_units or nax.kernel_probe_passed(
                 attention.INVARIANT_HALF_PROBE_KEY, attention.__name__, "probe_invariant_half_attention")))

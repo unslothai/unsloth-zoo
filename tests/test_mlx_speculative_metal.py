@@ -1922,6 +1922,15 @@ def test_pathsum_admission_requires_both_variant_probes(monkeypatch):
     for extra in ([], [nn.Linear(64, 64)], [nn.QuantizedLinear(64, 64, bits = 8)], [nn.QuantizedLinear(64, 64, mode = "mxfp4")]):
         language.model.layers = [affine, *extra]
         assert I._pathsum_verify_supported(language) == (not extra or getattr(extra[0], "mode", None) == "affine")
+    plain, other = nn.Linear(64, 64, bias = False), nn.QuantizedLinear(64, 64, mode = "mxfp4")
+    for left, right, router, admitted in (
+        (affine, affine, plain, True), (affine, affine, other, True), (plain, plain, affine, False), (nn.Module(), nn.Module(), affine, False),
+        (affine, plain, affine, False), (affine, nn.Linear(64, 64), affine, False), (affine, other, affine, False)):
+        for pair in (((left, affine), (right, router)), ((right, router), (left, affine))):
+            language.model.layers = [p for p, _ in pair]
+            assert I._pathsum_verify_supported(language) is admitted
+            language.model.layers = [{"linear_attn": nn.Sequential(p), "mlp": {"gate": gate}} for p, gate in pair]
+            assert I._pathsum_verify_supported(language) is admitted
 
 
 def test_pathsum_tree_matches_query_per_group(monkeypatch):
