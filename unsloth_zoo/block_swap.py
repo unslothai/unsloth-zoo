@@ -672,6 +672,19 @@ def _place_companions(p, device):
             setattr(p, name, t.to(device))
 
 
+def _place_buffers(layer, device):
+    """Swaps move only parameters: a buffer a layer loaded on the host (a GGUF linear's input permutation) would
+    stay there and meet the card's activations. Small, never swapped: put it on the layer's card once."""
+    if device is None or device.type in ("cpu", "meta"):
+        return
+    for module in layer.modules():
+        if getattr(module, "_unsloth_host_kept", False):
+            continue
+        for name, b in list(module._buffers.items()):
+            if isinstance(b, torch.Tensor) and b.device.type == "cpu":
+                module._buffers[name] = b.to(device)
+
+
 def _swappable(module):
     kept = {id(p) for m in module.modules() if getattr(m, "_unsloth_host_kept", False) for p in m.parameters()}
     out = []
@@ -1499,6 +1512,7 @@ class BlockSwap:
             for name, p in layer.named_parameters():
                 if (p.device.type == "cpu") and (p.requires_grad or "lora_" in name or id(p) in shared):
                     p.data = p.data.to(self.device)
+            _place_buffers(layer, self.device)
 
         # Evict before building the pool (originals + pool would OOM); roll back on any failure.
         try:
