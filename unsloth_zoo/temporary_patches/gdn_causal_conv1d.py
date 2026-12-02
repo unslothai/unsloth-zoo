@@ -21,8 +21,6 @@ transformers >= 5.15 also the Mamba2 mixers of Nemotron-H, Falcon-H1, Granite-4.
 reading and writing channel-last directly to skip the transpose copies. Layout follows fla's
 `causal_conv1d` (fla-org/flash-linear-attention, MIT), without initial state; `seq_idx`
 (B, T) keeps taps inside one packed sequence.
-Numerics follow causal-conv1d: fp32 accumulate, bias and SiLU on the fp32 accumulator, one cast
-(torch rounds the conv output first, so |pre-activation| > 65504 in fp16 gives -inf, then NaN).
 Cached decode gets a Triton `causal_conv1d_update` too (in-place conv state, one launch instead
 of torch's cat / copy / conv / SiLU chain), so these models need no causal-conv1d binary.
 ``UNSLOTH_DISABLE_TRITON_CAUSAL_CONV1D=1`` keeps the torch fallback; a usable
@@ -149,8 +147,7 @@ def _build_kernels():
         if HAS_BIAS:
             acc += tl.load(bias + o_d, mask = m_d, other = 0).to(tl.float32)[None, :]
         if ACTIVATION:
-            # SiLU on the fp32 accumulator, cast once at the store (causal-conv1d's order): rounding
-            # first turns a finite fp16 input with |pre-activation| > 65504 into -inf, then NaN.
+            # SiLU on the fp32 accumulator, then one cast; rounding first sends pre-activation < -65504 to -inf, then NaN.
             acc = acc * tl.sigmoid(acc)
         if PAD_NEG:
             # causal_conv1d's rule: padding (seq_idx < 0) outputs 0; it never feeds a real position.
@@ -198,7 +195,6 @@ def _build_kernels():
             dy + tl.cast(i_b, tl.int64) * stride_dy_b + o_t.to(tl.int64)[:, None] * stride_dy_t + o_d64[None, :] * stride_dy_d,
             mask = m, other = 0,
         ).to(tl.float32)
-        # SiLU grad on the fp32 pre-activation, as the forward; g is stored in the conv's dtype.
         sig = tl.sigmoid(acc)
         b_g = b_dy * sig * (1 + acc * (1 - sig))
         p_g = g + tl.cast(i_b, tl.int64) * T * D + o_t.to(tl.int64)[:, None] * D + o_d[None, :]
@@ -282,8 +278,7 @@ _MAX_GRID_YZ = 65535
 
 
 def _act_dtype(x_dtype, w_dtype):
-    # SiLU grad storage and the torch references' conv output dtype. Never narrower than either
-    # operand: fp16 weights with fp32 / bf16 x would overflow to -inf before SiLU (NaN).
+    # Never narrower than either operand: fp16 weights with fp32 / bf16 x would overflow to -inf before SiLU.
     return torch.promote_types(x_dtype, w_dtype)
 
 
