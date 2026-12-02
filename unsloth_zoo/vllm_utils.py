@@ -5241,7 +5241,7 @@ def _reset_vllm_flashinfer_probes():
 
 
 def _native_gemma_rmsnorm(x, weight, eps = 1e-6, out = None, enable_pdl = None):
-    """flashinfer.norm.gemma_rmsnorm in PyTorch: x / rms(x) * (1 + weight), computed in float32."""
+    """flashinfer.norm.gemma_rmsnorm: x / rms(x) * (1 + weight) in fp32."""
     xf = x.float()
     y = xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim = True) + eps)
     y = (y * (1.0 + weight.float())).to(x.dtype)
@@ -5251,7 +5251,7 @@ def _native_gemma_rmsnorm(x, weight, eps = 1e-6, out = None, enable_pdl = None):
 
 
 def _native_gemma_fused_add_rmsnorm(input, residual, weight, eps = 1e-6, enable_pdl = None):
-    """flashinfer.norm.gemma_fused_add_rmsnorm in PyTorch: residual += input, then input = norm(residual), in place."""
+    """In place, like FlashInfer: residual += input; input = norm(fp32 sum)."""
     total = input.float() + residual.float()
     residual.copy_(total)
     y = total * torch.rsqrt(total.pow(2).mean(-1, keepdim = True) + eps)
@@ -5259,14 +5259,8 @@ def _native_gemma_fused_add_rmsnorm(input, residual, weight, eps = 1e-6, enable_
 
 
 def _flashinfer_norm_fallback_module():
-    """A stand-in `flashinfer.norm` with only the Gemma RMSNorm entry points, for while FlashInfer is blocked.
-
-    vLLM >= 0.34 runs Qwen3.5 / Qwen3.5-MoE (and MiniMax-M3) on NVIDIA through a norm whose forward
-    does `from flashinfer.norm import gemma_fused_add_rmsnorm, gemma_rmsnorm` with no fallback, so
-    the block below would fail the first forward with "'flashinfer' is not a package". FlashInfer's
-    own kernels would JIT build and hit the same missing nvcc / ninja / libcuda.so the block exists
-    for, so these run in PyTorch. Anything else imported from flashinfer.norm still fails as before.
-    """
+    """Stand-in `flashinfer.norm` with only the Gemma RMSNorms: vLLM >= 0.34's NVIDIA Qwen3.5 / MiniMax-M3 norm
+    imports them unguarded, and FlashInfer's own would JIT build without the nvcc / ninja / libcuda.so the block is for."""
     module = types.ModuleType("flashinfer.norm")
     module.__spec__ = importlib.machinery.ModuleSpec("flashinfer.norm", loader = None)
     module.__doc__ = "Unsloth: PyTorch Gemma RMSNorm used while FlashInfer is blocked."
@@ -5290,8 +5284,7 @@ def _block_flashinfer_import():
     a `None` entry in sys.modules (the documented "this module fails to import" marker)
     is what actually makes `get_attn_backend_cls` fall through to FLASH_ATTN.
 
-    `flashinfer.norm` alone resolves to a PyTorch fallback (see `_flashinfer_norm_fallback_module`);
-    find_spec("flashinfer") still reports the package absent.
+    `flashinfer.norm` alone resolves to `_flashinfer_norm_fallback_module`; find_spec("flashinfer") stays None.
     """
     try:
         for _name in list(sys.modules):

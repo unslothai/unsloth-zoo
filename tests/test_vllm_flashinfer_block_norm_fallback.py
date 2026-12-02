@@ -70,7 +70,7 @@ def test_gemma_norm_imports_and_matches_under_the_block():
 
         total = x.float() + residual.float()
         x_in, r_in = x.clone(), residual.clone()
-        assert gemma_fused_add_rmsnorm(x_in, r_in, weight, eps) is None  # in place, like FlashInfer
+        assert gemma_fused_add_rmsnorm(x_in, r_in, weight, eps) is None
         torch.testing.assert_close(r_in, total.to(dtype))
         torch.testing.assert_close(x_in, _reference(total, weight, eps).to(dtype))
 
@@ -100,11 +100,10 @@ def test_unblock_leaves_no_stand_in_when_flashinfer_was_never_imported():
 
 
 def test_vllm_qwen3_5_norm_runs_under_the_block():
-    """The real vLLM class, where installed (vLLM >= 0.34 NVIDIA Qwen3.5 model code)."""
     try:
         model = importlib.import_module("vllm.models.qwen3_5.nvidia.model")
     except Exception as error:
-        pytest.skip(f"vLLM's NVIDIA Qwen3.5 model is not importable here: {error!r}")
+        pytest.skip(reason = f"needs vLLM >= 0.34 on CUDA (NVIDIA Qwen3.5 model): {error!r}")
     vllm_utils._block_flashinfer_import()
     norm = model.Qwen3_5RMSNorm(32, eps = 1e-6)
     with torch.no_grad():
