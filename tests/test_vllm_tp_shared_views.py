@@ -196,7 +196,8 @@ _VIEWS_WORKER = """
         def all_gather(self, t, dim = 0):
             out = [torch.empty_like(t) for _ in range(tp)]
             dist.all_gather(out, t.contiguous())
-            return torch.cat(out, dim)
+            with torch.inference_mode():  # vLLM's all_gather op returns an inference tensor
+                return torch.cat(out, dim)
     vu._vllm_tp_group = lambda: Group()
     torch.cuda.get_device_capability = lambda *a, **k: (8, 0)
     config = types.SimpleNamespace(
@@ -234,6 +235,8 @@ _VIEWS_WORKER = """
         copy = emb.untyped_storage().data_ptr() != inner.model.embed_tokens.weight.untyped_storage().data_ptr(),
     )
     result["lm_head_is_embed"] = sd["lm_head.weight"] is emb
+    emb[0] = 0  # zero_pad_embedding_rows writes the gathered table in place
+    result["embed"]["writable"] = not emb.is_inference()
     if UNTIED:
         head = sd["lm_head.weight"]
         parts = [torch.empty_like(head) for _ in range(tp)]
@@ -265,7 +268,7 @@ def test_tp_state_dict_views_alias_the_shards_at_their_offsets(tmp_path):
         assert out["views"]["model.layers.0.self_attn.o_proj.weight"]["layout"][1] == [16, 16]
         assert out["views"]["model.layers.1.mlp.up_proj.weight"]["layout"][1] == [24, 16]
         assert out["views"]["model.layers.1.self_attn.v_proj.bias"]["layout"][1] == [8]
-        assert out["embed"] == {"bitwise": True, "layout": None, "copy": True}
+        assert out["embed"] == {"bitwise": True, "layout": None, "copy": True, "writable": True}
         assert out["lm_head_is_embed"]
 
 

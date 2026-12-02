@@ -635,7 +635,18 @@ def _gather_vllm_vocab_parallel(proj, tensor, group):
         raise NotImplementedError(
             "Unsloth: a tensor parallel vLLM embedding with added vocabulary rows cannot be gathered for training."
         )
-    return group.all_gather(tensor.contiguous(), dim = 0)
+    tensor = tensor.contiguous()
+    device_group = getattr(group, "device_group", None)
+    # A normal tensor, not an inference one (get_vllm_state_dict runs under inference_mode): the trainer writes the
+    # gathered table in place (zero_pad_embedding_rows zeroes the pad row of an untied embedding).
+    with torch.inference_mode(False):
+        if device_group is not None:
+            out = torch.empty((tensor.shape[0] * int(group.world_size),) + tuple(tensor.shape[1:]),
+                              dtype = tensor.dtype, device = tensor.device)
+            torch.distributed.all_gather_into_tensor(out, tensor, group = device_group)
+            return out
+        out = group.all_gather(tensor, dim = 0)
+        return out.clone() if out.is_inference() else out
 pass
 
 
