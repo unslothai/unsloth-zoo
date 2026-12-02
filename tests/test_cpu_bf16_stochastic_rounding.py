@@ -390,6 +390,5 @@ def test_windows_without_msvc_keeps_the_eager_step_silently(monkeypatch, tmp_pat
         monkeypatch.undo()
         native._load.cache_clear()
     assert "Unsloth" not in capsys.readouterr().out
-    # The MSVC flags keep the float operations as written: the build is the eager step bit for bit.
     for cmd in native._windows_commands():
         assert "/fp:precise" in cmd and not any(c.startswith("/fp:fast") for c in cmd)
