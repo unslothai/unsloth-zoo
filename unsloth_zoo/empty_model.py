@@ -1207,6 +1207,8 @@ def get_model_layer_config(return_non_layered=True):
             "model.language_model.layers.{kk}.linear_attn.in_proj_z",
             "model.language_model.layers.{kk}.linear_attn.in_proj_b",
             "model.language_model.layers.{kk}.linear_attn.in_proj_a",
+            "model.language_model.layers.{kk}.linear_attn.in_proj_qkvz", # Qwen3-Next keeps these fused
+            "model.language_model.layers.{kk}.linear_attn.in_proj_ba",
             "model.language_model.layers.{kk}.linear_attn.conv1d",
             "model.language_model.layers.{kk}.linear_attn.out_proj",
             "model.language_model.layers.{kk}.linear_attn.dt_bias",
@@ -1216,6 +1218,8 @@ def get_model_layer_config(return_non_layered=True):
             "model.layers.{kk}.linear_attn.in_proj_z",
             "model.layers.{kk}.linear_attn.in_proj_b",
             "model.layers.{kk}.linear_attn.in_proj_a",
+            "model.layers.{kk}.linear_attn.in_proj_qkvz", # Qwen3-Next keeps these fused
+            "model.layers.{kk}.linear_attn.in_proj_ba",
             "model.layers.{kk}.linear_attn.conv1d",
             "model.layers.{kk}.linear_attn.out_proj",
             "model.layers.{kk}.linear_attn.dt_bias",
@@ -2251,6 +2255,16 @@ def _dequantize_bnb_shards(raw_weight, weight, quant_states, total_rows):
     return full
 
 
+def _gdn_is_qwen3_next_layout(gdn):
+    """Qwen3-Next keeps in_proj_qkvz / in_proj_ba as the checkpoint's fused tensors, interleaved per key head
+    group, which HF's Qwen3NextGatedDeltaNet uses as is. Qwen3.5 splits them into q, k, v, z / b, a."""
+    interleaved = getattr(gdn, "gqa_interleaved_layout", None)  # vLLM >= 0.20: shared GDN class
+    if interleaved is not None:
+        return bool(interleaved)
+    return type(gdn).__name__ == "Qwen3NextGatedDeltaNet"  # older vLLM: Qwen3.5 subclasses it under its own name
+pass
+
+
 def extract_gdn_layers(gdn_module, prefix, state_dict, quant_state_dict, get_state_dict):
     gdn = gdn_module
 
@@ -2270,6 +2284,33 @@ def extract_gdn_layers(gdn_module, prefix, state_dict, quant_state_dict, get_sta
                 state_dict[f"{name}.weight.{k}"] = v
         except Exception as e:
             logger.warning(f"Unsloth: could not expand quant_state for {name}: {e}")
+
+    if hasattr(gdn, "in_proj_qkvz") and _gdn_is_qwen3_next_layout(gdn):
+        # Alias vLLM's tensors whole: splitting would break the per group interleave HF expects.
+        for name in ("in_proj_qkvz", "in_proj_ba"):
+            layer = getattr(gdn, name)
+            layer = getattr(layer, "base_layer", layer)
+            raw_weight = layer.weight
+            store(f"{prefix}.{name}.weight", _unwrap(raw_weight))
+            qs = getattr(raw_weight, "bnb_quant_state", None)
+            if isinstance(qs, dict):
+                if len(qs) != 1:
+                    raise NotImplementedError(
+                        f"Unsloth: fast_inference cannot rebuild {prefix}.{name} from {len(qs)} BnB shards; "
+                        "set fast_inference = False."
+                    )
+                _store_quant_state(f"{prefix}.{name}", next(iter(qs.values())))
+            for scale_attr in ("weight_scale", "weight_scale_inv"):
+                if _unwrap(raw_weight).dtype == torch.float8_e4m3fn and hasattr(layer, scale_attr):
+                    store(f"{prefix}.{name}.{scale_attr}", _unwrap(getattr(layer, scale_attr)))
+                    break
+        store(f"{prefix}.conv1d.weight", gdn.conv1d.weight.data)
+        store(f"{prefix}.dt_bias", gdn.dt_bias.data)
+        store(f"{prefix}.A_log", gdn.A_log.data)
+        if hasattr(gdn, "norm") and hasattr(gdn.norm, "weight"):
+            store(f"{prefix}.norm.weight", gdn.norm.weight.data)
+        get_state_dict(f"{prefix}.out_proj", 0, state_dict, gdn.out_proj)
+        return
 
     if hasattr(gdn, "in_proj_qkvz"):
         proj = getattr(gdn.in_proj_qkvz, "base_layer", gdn.in_proj_qkvz)
