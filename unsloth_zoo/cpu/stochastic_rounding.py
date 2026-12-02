@@ -27,8 +27,10 @@ seed, alike on replicas and after a resume, and never torch's single-threaded CP
 
 DTensor weights step their local shard; their noise index mixes in the shard's start, so replicas round alike and shards draw different noise.
 
-Moments are float32: bfloat16 ones round 0.999 * v back to v, so the variance never decays. bfloat16 moments (older
-checkpoints, torch's load_state_dict cast) are upcast at the next step. UNSLOTH_CPU_SR_BF16_MOMENTS=1 keeps bfloat16.
+Moments are float32: bfloat16 ones round 0.999 * v back to v, so the variance never decays. torch's load_state_dict
+casts a bfloat16 weight's moments to bfloat16; the float32 ones a checkpoint holds are put back after the load, so a
+resume steps exactly as uninterrupted training. bfloat16 moments (older checkpoints) are upcast at the next step.
+UNSLOTH_CPU_SR_BF16_MOMENTS=1 keeps bfloat16.
 
 UNSLOTH_BF16_STOCHASTIC_ROUNDING=0 keeps round to nearest (the switch the GPU route reads).
 """
@@ -220,6 +222,46 @@ def _upcast_moments(state):
             state[key] = value.float()
 
 
+def _keep_float32_moments(optimizer, state_dict):
+    """load_state_dict pre-hook: torch casts every moment to its weight's dtype, so a CPU bfloat16 weight's float32
+    moments would come back rounded to bfloat16 (upcasting them later is too late). Note the float32 ones, mapped to
+    their weights the way torch maps them, for the post-hook to put back."""
+    optimizer.__dict__.pop("_unsloth_cpu_sr_loaded_moments", None)
+    if not _float32_moments():
+        return None
+    saved_state, saved_groups = state_dict.get("state"), state_dict.get("param_groups")
+    if not isinstance(saved_state, dict) or not isinstance(saved_groups, (list, tuple)) \
+            or len(saved_groups) != len(optimizer.param_groups):
+        return None  # torch raises on the mismatch itself
+    kept = []
+    for saved_group, group in zip(saved_groups, optimizer.param_groups):
+        if len(saved_group.get("params", ())) != len(group["params"]):
+            return None
+        for key, p in zip(saved_group["params"], group["params"]):
+            state = saved_state.get(key)
+            if not isinstance(state, dict) or p.dtype != torch.bfloat16 or _local(p).device.type != "cpu":
+                continue
+            moments = {name: value for name in _MOMENT_KEYS
+                       if torch.is_tensor(value := state.get(name)) and value.dtype == torch.float32}
+            if moments:
+                kept.append((p, moments))
+    if kept:
+        optimizer.__dict__["_unsloth_cpu_sr_loaded_moments"] = kept
+    return None
+
+
+def _restore_float32_moments(optimizer):
+    """load_state_dict post-hook: the noted float32 moments replace torch's bfloat16 casts."""
+    kept = optimizer.__dict__.pop("_unsloth_cpu_sr_loaded_moments", None) or ()
+    for p, moments in kept:
+        state = optimizer.state.get(p)
+        if not state:
+            continue
+        for name, value in moments.items():
+            if torch.is_tensor(state.get(name)):
+                state[name] = value.to(device = p.device)
+
+
 def _leave_to_torch(optimizer, overflow):
     """torch's AdamW steps a bfloat16 weight only with bfloat16 moments: hide the gradient on an overflowing step
     (torch skips it anyway; returned to hand back), else cast the float32 moments to the weight's dtype."""
@@ -393,5 +435,10 @@ def enable_cpu_bf16_stochastic_rounding(optimizer, seed = 3407):
         step = torch.optim.Optimizer.profile_hook_step(step)
     # A bound method, as torch's LR schedulers re-wrap `optimizer.step.__func__`.
     optimizer.step = types.MethodType(functools.wraps(original)(step), optimizer)
+    if hasattr(optimizer, "register_load_state_dict_pre_hook") and \
+            hasattr(optimizer, "register_load_state_dict_post_hook"):
+        # A resume (Trainer loads the optimizer after creating it) keeps the checkpoint's float32 moments.
+        optimizer.register_load_state_dict_pre_hook(_keep_float32_moments)
+        optimizer.register_load_state_dict_post_hook(_restore_float32_moments)
     setattr(optimizer, _MARK, True)
     return True

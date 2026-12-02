@@ -127,3 +127,52 @@ def test_overflowing_step_skips_float32_moments():
     for key, value in before[1].items():
         assert opt.state[p][key].dtype == value.dtype and torch.equal(opt.state[p][key], value), key
     assert bool(torch.isinf(p.grad).all())  # handed back
+
+
+@pytest.mark.parametrize("native_on", [False, True])
+@pytest.mark.parametrize("amsgrad", [False, True])
+def test_resume_keeps_the_checkpoints_float32_moments(native_on, amsgrad, monkeypatch):
+    """torch's load_state_dict casts a bfloat16 weight's moments to bfloat16: a resume must step exactly as
+    uninterrupted training, moments and weights alike."""
+    _native_or_skip(native_on, monkeypatch)
+    import copy
+
+    torch.manual_seed(0)
+    n = 4 * N
+    grads = [torch.randn(n, dtype = torch.bfloat16) for _ in range(8)]
+    p = torch.nn.Parameter(torch.randn(n, dtype = torch.bfloat16))
+    opt = _adamw(p, amsgrad = amsgrad)
+    for g in grads[:7]:
+        p.grad = g.clone()
+        opt.step()
+    saved = copy.deepcopy(opt.state_dict())
+    weight = p.detach().clone()
+    for key in sr._MOMENT_KEYS:
+        if key in saved["state"][0]:
+            assert saved["state"][0][key].dtype == torch.float32, key
+
+    again = torch.nn.Parameter(weight.clone())
+    resumed = _adamw(again, amsgrad = amsgrad)
+    resumed.load_state_dict(saved)
+    for key, value in opt.state[p].items():
+        assert resumed.state[again][key].dtype == value.dtype, key
+        assert torch.equal(resumed.state[again][key], value), key  # bfloat16-rounded on the plain torch load
+
+    p.grad, again.grad = grads[7].clone(), grads[7].clone()
+    opt.step()
+    resumed.step()
+    assert torch.equal(again.detach(), p.detach())
+    for key, value in opt.state[p].items():
+        assert torch.equal(resumed.state[again][key], value), key
+
+
+def test_resume_with_bfloat16_moments_opt_out_keeps_torch_cast(monkeypatch):
+    monkeypatch.setenv("UNSLOTH_CPU_SR_BF16_MOMENTS", "1")
+    p = torch.nn.Parameter(torch.ones(N, dtype = torch.bfloat16))
+    opt = _adamw(p)
+    p.grad = torch.ones_like(p)
+    opt.step()
+    again = torch.nn.Parameter(p.detach().clone())
+    resumed = _adamw(again)
+    resumed.load_state_dict(opt.state_dict())
+    assert resumed.state[again]["exp_avg"].dtype == torch.bfloat16
