@@ -411,3 +411,62 @@ def test_auto_dtype_without_a_config_dtype_never_refuses(tmp_path, monkeypatch):
     monkeypatch.setattr(loader, "cpu_bf16_supported", lambda: False)
     with pytest.raises(_Captured):
         loader.FastCPUModel.from_pretrained(_write(tmp_path), load_in_4bit = True, dtype = "auto")
+
+
+def _captured_quantization(monkeypatch, path, **load):
+    import transformers
+    from unsloth_zoo.cpu import loader
+
+    seen, printed = {}, []
+
+    def capture(name, *args, **kwargs):
+        seen["quantization_config"] = kwargs.get("quantization_config")
+        raise _Captured
+
+    monkeypatch.setattr(transformers.AutoModelForCausalLM, "from_pretrained", capture)
+    monkeypatch.setattr(loader, "cpu_bnb_4bit_supported", lambda: True)
+    monkeypatch.setattr(loader, "available_ram", lambda: 1 << 40)
+    monkeypatch.setattr(loader, "_print", printed.append)
+    with pytest.raises(_Captured):
+        loader.FastCPUModel.from_pretrained(path, **load)
+    return seen["quantization_config"], printed
+
+
+@pytest.mark.parametrize("load_in_4bit", [True, False])
+@pytest.mark.parametrize("as_dict", [False, True])
+def test_a_caller_fp4_config_reaches_the_weights(tmp_path, monkeypatch, load_in_4bit, as_dict):
+    """A caller's BitsAndBytesConfig(bnb_4bit_quant_type = "fp4") was dropped: NF4 loaded with load_in_4bit = True,
+    16-bit weights (no message) with load_in_4bit = False."""
+    import transformers
+
+    config = transformers.BitsAndBytesConfig(load_in_4bit = True, bnb_4bit_quant_type = "fp4",
+                                             bnb_4bit_use_double_quant = False, llm_int8_skip_modules = ["lm_head"])
+    passed, printed = _captured_quantization(monkeypatch, _write(tmp_path), load_in_4bit = load_in_4bit,
+                                             quantization_config = config.to_dict() if as_dict else config)
+    assert type(passed).__name__ == "BitsAndBytesConfig", printed
+    assert passed.load_in_4bit and passed.bnb_4bit_quant_type == "fp4"
+    assert passed.bnb_4bit_use_double_quant is False and passed.llm_int8_skip_modules == ["lm_head"]
+
+
+def test_the_default_4bit_config_is_still_nf4(tmp_path, monkeypatch):
+    monkeypatch.setenv("UNSLOTH_CPU_LOAD_IN_4BIT", "1")  # not the "16-bit fits in RAM" choice
+    passed, _ = _captured_quantization(monkeypatch, _write(tmp_path), load_in_4bit = True)
+    assert passed.bnb_4bit_quant_type == "nf4" and passed.bnb_4bit_use_double_quant is True
+
+
+def test_a_caller_8bit_config_says_it_loads_16bit(tmp_path, monkeypatch):
+    import transformers
+
+    passed, printed = _captured_quantization(monkeypatch, _write(tmp_path), load_in_4bit = False,
+                                             quantization_config = transformers.BitsAndBytesConfig(load_in_8bit = True))
+    assert passed is None
+    assert any("8-bit loading is not supported on CPU" in line for line in printed), printed
+
+
+def test_full_finetuning_never_quantizes_a_caller_config(tmp_path, monkeypatch):
+    import transformers
+
+    passed, _ = _captured_quantization(
+        monkeypatch, _write(tmp_path), load_in_4bit = False, full_finetuning = True,
+        quantization_config = transformers.BitsAndBytesConfig(load_in_4bit = True, bnb_4bit_quant_type = "fp4"))
+    assert passed is None

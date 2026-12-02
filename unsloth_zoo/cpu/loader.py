@@ -221,6 +221,29 @@ def _print(message):
     print(f"Unsloth (CPU): {message}")
 
 
+def _bnb_dict(config):
+    method = config.get("quant_method", "bitsandbytes")
+    return str(getattr(method, "value", method)).lower() == "bitsandbytes"
+
+
+def _bnb_4bit_config(config):
+    """A caller's bitsandbytes 4-bit quantization config (object or dict), else None."""
+    if isinstance(config, dict):
+        if not _bnb_dict(config) or not config.get("load_in_4bit"):
+            return None
+        from transformers import BitsAndBytesConfig
+        return BitsAndBytesConfig.from_dict(dict(config), return_unused_kwargs = False)
+    if type(config).__name__ == "BitsAndBytesConfig" and getattr(config, "load_in_4bit", False):
+        return config
+    return None
+
+
+def _bnb_8bit_config(config):
+    if isinstance(config, dict):
+        return _bnb_dict(config) and bool(config.get("load_in_8bit"))
+    return type(config).__name__ == "BitsAndBytesConfig" and bool(getattr(config, "load_in_8bit", False))
+
+
 def _dense_parameter_count(config, vocab_size = None):
     """Parameters of a dense decoder from its config (embeddings, attention, gated MLP), None when unknown, MoE, or a
     per-layer layout (list widths, per-layer embeddings) the formula does not cover. ``vocab_size`` overrides the
@@ -1108,6 +1131,10 @@ class FastCPUModel:
         # Read before _pop_gpu_loader_kwargs: a gguf_file GgufConfig is not GPU-only.
         caller_gguf_config = kwargs.get("quantization_config") if kwargs.get("gguf_file") and \
             type(kwargs.get("quantization_config")).__name__ == "GgufConfig" else None
+        # A caller's bitsandbytes 4-bit config (FP4, its own double quant / skip list) is the 4-bit load, as on GPU:
+        # never replaced by the default NF4 one, nor dropped when load_in_4bit = False.
+        caller_quantization = kwargs.get("quantization_config")
+        caller_bnb_4bit = _bnb_4bit_config(caller_quantization)
         # Full finetuning on a native-bf16 CPU: True keeps float32 master weights, False bfloat16 weights; unset (and no
         # dtype) picks float32 when its training state fits in RAM.
         float32_mixed_precision = kwargs.get("float32_mixed_precision", None)
@@ -1117,7 +1144,7 @@ class FastCPUModel:
         return_logits = kwargs.pop("return_logits", False)
         # A separate tokenizer repo, as FastLanguageModel accepts on GPU; never a model kwarg.
         tokenizer_name = kwargs.pop("tokenizer_name", None) or model_name
-        if load_in_8bit:
+        if load_in_8bit or _bnb_8bit_config(caller_quantization):
             _print("8-bit loading is not supported on CPU, loading 16-bit weights instead.")
         if token is None:
             token = os.environ.get("HF_TOKEN")
@@ -1134,7 +1161,8 @@ class FastCPUModel:
         dtype = torch.float32 if master_fp32 else _resolve_dtype(None if auto_dtype else dtype)
 
         # 4-bit only where bitsandbytes' CPU backend really runs; full finetuning never quantizes.
-        use_4bit = bool(load_in_4bit) and not load_in_8bit and not load_in_16bit and not full_finetuning
+        use_4bit = (bool(load_in_4bit) or caller_bnb_4bit is not None) and not load_in_8bit and not load_in_16bit \
+            and not full_finetuning
         if use_4bit and kwargs.get("gguf_file"):
             # transformers refuses a BitsAndBytesConfig beside a GGUF, whose weights are unpacked at load anyway.
             _print("`gguf_file` weights are dequantized at load, so load_in_4bit is ignored.")
@@ -1230,7 +1258,9 @@ class FastCPUModel:
                        "and can be 100x slower. LoRA (get_peft_model) or a smaller model fits.")
 
         quantization_config = None
-        if use_4bit and not _PREQUANTIZED_SUFFIX.search(model_name):
+        if use_4bit and caller_bnb_4bit is not None and not _PREQUANTIZED_SUFFIX.search(model_name):
+            quantization_config = caller_bnb_4bit
+        elif use_4bit and not _PREQUANTIZED_SUFFIX.search(model_name):
             from unsloth_zoo.peft_utils import SKIP_QUANTIZATION_MODULES
             quantization_config = BitsAndBytesConfig(
                 load_in_4bit = True,
@@ -1331,8 +1361,13 @@ class FastCPUModel:
         except (OSError, ValueError):
             if adapter_name is None or tokenizer_name != adapter_name:
                 raise
-            # An adapter saved without its tokenizer: the base model's.
-            tokenizer = AutoTokenizer.from_pretrained(model_name, **tokenizer_kwargs)
+            # An adapter saved without its tokenizer: the base model's, read from its GGUF when it has no tokenizer files.
+            base_tokenizer_kwargs = tokenizer_kwargs
+            if kwargs.get("gguf_file") and "gguf_file" not in tokenizer_kwargs \
+                    and not _has_tokenizer_files(model_name, revision, token, **probe_kwargs):
+                _print(f"{model_name} has no tokenizer files, so the tokenizer is read from {kwargs['gguf_file']}.")
+                base_tokenizer_kwargs = dict(tokenizer_kwargs, gguf_file = kwargs["gguf_file"])
+            tokenizer = AutoTokenizer.from_pretrained(model_name, **base_tokenizer_kwargs)
         if tokenizer.pad_token is None:
             tokenizer.pad_token = tokenizer.eos_token
         # for_inference / for_training flip its padding side, as the GPU path does.
