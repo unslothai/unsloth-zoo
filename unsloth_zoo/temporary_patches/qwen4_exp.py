@@ -44,7 +44,8 @@ _reference_qsa_forward = None
 _qsa_returns_float_mask = True
 
 
-def qwen4_exp_qsa_indexer_forward(self, hidden_states, position_embeddings, attention_mask, past_key_values=None):
+def qwen4_exp_qsa_indexer_forward(self, hidden_states, position_embeddings, attention_mask, past_key_values=None,
+                                  **kwargs):
     # Compiler copies this source into its cache: use only `torch`, `self`, the lazy import.
     if (
         attention_mask is not None
@@ -70,7 +71,9 @@ def qwen4_exp_qsa_indexer_forward(self, hidden_states, position_embeddings, atte
         if selected_token_mask is not None:
             return selected_token_mask
     from unsloth_zoo.temporary_patches.qwen4_exp import qwen4_exp_qsa_indexer_forward_guarded
-    return qwen4_exp_qsa_indexer_forward_guarded(self, hidden_states, position_embeddings, attention_mask, past_key_values)
+    return qwen4_exp_qsa_indexer_forward_guarded(
+        self, hidden_states, position_embeddings, attention_mask, past_key_values, **kwargs
+    )
 
 
 @torch.compiler.disable
@@ -112,7 +115,7 @@ def _qwen4_exp_vectorised_indexer_mask(indexer, hidden_states, position_embeddin
 
 
 def qwen4_exp_qsa_indexer_forward_guarded(self, hidden_states, position_embeddings, attention_mask,
-                                          past_key_values=None):
+                                          past_key_values=None, **kwargs):
     """Filled slots only under UNSLOTH_QWEN4_EXP_FAST_QSA=0; unfilled ones overrun positions."""
     # Compiler copies this source into its cache: use only `torch`, `self`, the arguments, the lazy import.
     if attention_mask is not None and attention_mask.dim() == 4:
@@ -124,7 +127,8 @@ def qwen4_exp_qsa_indexer_forward_guarded(self, hidden_states, position_embeddin
             elif attention_mask.is_floating_point():
                 attention_mask = attention_mask.masked_fill(~filled, torch.finfo(attention_mask.dtype).min)
     from unsloth_zoo.temporary_patches.qwen4_exp import _reference_qsa_forward
-    return _reference_qsa_forward(self, hidden_states, position_embeddings, attention_mask, past_key_values)
+    # transformers >= 5.25 passes the decoder's kwargs (output_router_logits, ...) down; older ones pass none.
+    return _reference_qsa_forward(self, hidden_states, position_embeddings, attention_mask, past_key_values, **kwargs)
 
 
 _reference_attention_forward = None
@@ -518,7 +522,8 @@ def _attention_forward_mirrored(function):
 _reference_ple_forward = None
 
 
-def qwen4_exp_ple_layer_forward(self, hidden_states, input_ids, past_key_values, conv_mask=None):
+def qwen4_exp_ple_layer_forward(self, hidden_states, input_ids, past_key_values, conv_mask=None, **kwargs):
+    # transformers >= 5.25 passes the decoder's kwargs (output_router_logits, ...) down; older ones pass none.
     # Compiler copies this source into its cache: use only `torch`, `self`, the arguments, the lazy import.
     from unsloth_zoo.temporary_patches.qwen4_exp import _reference_ple_forward
     # Keep residual half: fp32 gate sum under autocast would promote it and later MoE inputs
@@ -529,9 +534,9 @@ def qwen4_exp_ple_layer_forward(self, hidden_states, input_ids, past_key_values,
         and torch.is_autocast_enabled(device_type)
     ):
         with torch.autocast(device_type, enabled=False):
-            output = _reference_ple_forward(self, hidden_states, input_ids, past_key_values, conv_mask=conv_mask)
+            output = _reference_ple_forward(self, hidden_states, input_ids, past_key_values, conv_mask=conv_mask, **kwargs)
     else:
-        output = _reference_ple_forward(self, hidden_states, input_ids, past_key_values, conv_mask=conv_mask)
+        output = _reference_ple_forward(self, hidden_states, input_ids, past_key_values, conv_mask=conv_mask, **kwargs)
     return output.to(hidden_states.dtype)
 
 
