@@ -2577,10 +2577,42 @@ class _ForwardOrder(list):
 pass
 
 
+def _saved_version(x):
+    """Version counter of a saved tensor kept by reference; None if it has none (inference tensors, some subclasses)."""
+    try:
+        return x._version
+    except Exception:
+        return None
+pass
+
+
+def _saved_version_error(x, version):
+    """torch's in place modification error if `x` changed since it was saved at `version`, else None."""
+    if version is None: return None
+    try:
+        current = x._version
+    except Exception:
+        return None
+    if current == version: return None
+    return (
+        "one of the variables needed for gradient computation has been modified by an inplace operation: "
+        f"[{x.dtype} {list(x.shape)}] is at version {current}; expected version {version} instead. "
+        "Hint: a tensor saved by Unsloth's offloaded gradient checkpointing was modified in place "
+        "after the forward pass, so backward would use the new values."
+    )
+pass
+
+
+def _check_saved_version(x, version):
+    error = _saved_version_error(x, version)
+    if error is not None: raise RuntimeError(error)
+pass
+
+
 class _OffloadedActivation:
     """One saved activation: a host copy (`copied` marks the D2H), or still a device tensor."""
     __slots__ = ("device", "host", "copied", "device_tensor", "ready", "ready_stream", "index", "pinned_bytes",
-                 "unpacked", "group", "keepalive", "order", "nbytes", "__weakref__")
+                 "unpacked", "group", "keepalive", "order", "nbytes", "version", "version_error", "__weakref__")
 
     def __init__(self, device, index, order = None):
         self.order         = order
@@ -2596,6 +2628,8 @@ class _OffloadedActivation:
         self.unpacked      = False
         self.group         = 0     # which hooks() entry (checkpoint call) packed it
         self.keepalive     = None  # its inflight entry: [source, copied, packing stream]
+        self.version       = None  # device_tensor's version when kept by reference (stream mode keep-last)
+        self.version_error = None  # set if it was modified in place before its deferred host copy
 
     def __del__(self):
         try:
@@ -2815,17 +2849,22 @@ class NonReentrantActivationOffloader:
     pass
 
     def pack(self, x):
+        # Kept by reference (None device): the third item is its version, checked in unpack like torch's
+        # SavedVariable does, so an in place change after forward raises instead of giving a wrong grad.
+        # Copies made here hold the forward values, so they need no check.
         if not x.requires_grad:
-            return None, x
+            return None, x, _saved_version(x)
         if self._on_host(x):
             # Detached like the keep branches below: a CPU op saving its own output would hold itself.
-            return None, x.detach()
+            x = x.detach()
+            return None, x, _saved_version(x)
         # Traced: offload as before (the budget check reads allocator state).
         if self.keep_on_device and x.device.index in self.keep_on_device and not _is_compiling():
             nbytes = x.numel() * x.element_size()
             if _keeps_on_device(x.device.index, nbytes):
                 self._keep("unified", nbytes)
-                return None, x.detach()
+                x = x.detach()
+                return None, x, _saved_version(x)
         if _is_compiling():
             # Traced: no size or storage checks, which would add guards on symbolic shapes.
             return x.device, x.to("cpu", non_blocking = True)
@@ -2834,7 +2873,8 @@ class NonReentrantActivationOffloader:
         if reason is not None:
             self._keep(reason, nbytes)
             # Detached: an op that saves its own output would otherwise hold itself through its grad_fn.
-            return None, x.detach()
+            x = x.detach()
+            return None, x, _saved_version(x)
         if not self._streamable(x):
             self._count_offload(nbytes)
             # The third item marks an eager copy, so unpack counts its restore.
@@ -2847,10 +2887,14 @@ class NonReentrantActivationOffloader:
         x = x.detach()
         if self.stream_mode and self.keep_last > 0:
             record.device_tensor = x
+            record.version = _saved_version(x)
             self.stats["kept"] += 1
             if record.index >= self.keep_last:
                 older = order[record.index - self.keep_last]()
                 if older is not None and older.host is None and older.device_tensor is not None:
+                    # Copied now, not at its own pack: a change made in between is raised at unpack.
+                    older.version_error = _saved_version_error(older.device_tensor, older.version)
+                    older.version = None
                     self._to_host(older, older.device_tensor)
                     older.device_tensor = None
                     self.stats["kept"] -= 1
@@ -2911,7 +2955,9 @@ class NonReentrantActivationOffloader:
     def unpack(self, packed):
         if type(packed) is tuple:
             device, x = packed[0], packed[1]
-            if device is None: return x
+            if device is None:
+                if len(packed) == 3: _check_saved_version(x, packed[2])
+                return x
             if len(packed) == 3: self._count_restore(packed[2])
             return x.to(device, non_blocking = True)
         record = packed
@@ -2919,11 +2965,14 @@ class NonReentrantActivationOffloader:
         if order is None: order = self.order
         if not order.backward_started: self._drain()
         order.backward_started = True
+        if record.version_error is not None: raise RuntimeError(record.version_error)
         record.unpacked = True
         device_index = record.device.index
         compute = self._current_stream(device_index)
         if record.device_tensor is not None:
             x = record.device_tensor
+            # Still the forward's tensor (a prefetched reload has no version to check).
+            if record.ready is None: _check_saved_version(x, record.version)
             if record.ready is not None:
                 compute.wait_event(record.ready)
                 # Consumed on another stream than it was allocated on: its free must wait for this one.
