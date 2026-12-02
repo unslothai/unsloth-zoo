@@ -57,8 +57,7 @@ def test_imports_this_tree():
 @pytest.mark.parametrize("trl_masks_is_ratio", [True, False])
 @pytest.mark.parametrize("beta", [0.0, 0.04])
 def test_vespo_token_mask_rejected_token_keeps_neighbor(trl_masks_is_ratio, beta):
-    # IS ratios [1, 4], token_mask cap 3: token 2 is dropped. Token 1 alone has log w = 0, phi = 1, so its
-    # gradient is -A / N = -0.5 (TRL >= 1.18 vespo_mask), not the whole row crushed by log(1e-8).
+    # IS ratios [1, 4], cap 3: only token 2 is dropped, token 1 keeps phi = 1, gradient -A / N = -0.5.
     new = torch.tensor([[-1.0, -1.0]], dtype = torch.float64)
     old = new.clone()
     sampling = old - torch.tensor([[0.0, math.log(4.0)]], dtype = torch.float64)
@@ -77,13 +76,11 @@ def test_vespo_token_mask_rejected_token_keeps_neighbor(trl_masks_is_ratio, beta
         )[0]
 
     loss, g = _grad(zoo, new)
-    # fp64 oracle: loss = -(phi=1) * A * new[0] / 2 + beta * k3(ref - new) (= 0 at ref == new).
     torch.testing.assert_close(loss, torch.tensor(0.5, dtype = torch.float64), rtol = 1e-12, atol = 1e-12)
     torch.testing.assert_close(g, torch.tensor([[-0.5, 0.0]], dtype = torch.float64), rtol = 1e-12, atol = 1e-12)
 
 
 def test_vespo_without_rejection_unchanged():
-    # All ratios inside the cap: the narrower mask is the full mask, so phi and the loss are TRL's plain ones.
     g64 = torch.Generator().manual_seed(0)
     new = -torch.rand(3, 5, generator = g64, dtype = torch.float64) * 2
     old = new + torch.randn(3, 5, generator = g64, dtype = torch.float64) * 0.05
@@ -147,12 +144,10 @@ def _verl_weight(log_ratio, mode, clip_max):
 @pytest.mark.parametrize("mode", ["sequence_mask", "sequence_truncate", "geometric_mask", "geometric_truncate",
                                   "token_mask", "token_truncate"])
 def test_reinforce_bypass_bounds_after_aggregation(mode):
-    # Log ratios +25 and -21 (each past the +-20 bound): sequence sum 4 -> w = e^4 = 54.6 > 3, so the row is
-    # rejected (mask) or capped at 3 (truncate). Clamping each token first gives sum 0 -> w = 1.
+    # Log ratios +25, -21: sum 4 -> w = e^4 > 3 (rejected / capped); clamping per token first gives w = 1.
     rollout = torch.tensor([[-26.0, -1.0]], dtype = torch.float64)
     new = torch.tensor([[-1.0, -22.0]], dtype = torch.float64)
     loss, g = _grad(lambda n: _reinforce_bypass(n, rollout, mode, 3.0), new)
     w = _verl_weight(new - rollout, mode, 3.0).expand_as(new)
-    # REINFORCE: loss = -sum(w * A * log pi) / rows, gradient -w * A.
     torch.testing.assert_close(g, -w, rtol = 1e-12, atol = 1e-12)
     torch.testing.assert_close(loss, -(w * new).sum(), rtol = 1e-12, atol = 1e-12)

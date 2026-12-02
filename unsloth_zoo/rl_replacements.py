@@ -1773,9 +1773,7 @@ def grpo_compute_loss(
     elif loss_type == "vespo":
         if get_gamma_weights is None:
             raise Exception("vespo is only available in TRL 1.0.0+")
-        # A token with a zero IS ratio (token_mask, or rejected by rollout_rs) leaves both the sequence weight and
-        # the policy term (TRL >= 1.18 vespo_mask = mask * (ratio > 0)); its IS factor is made neutral so TRL < 1.18
-        # get_gamma_weights, which sums log ratios without the mask, also leaves it out.
+        # TRL >= 1.18 vespo_mask = mask * (ratio > 0); the neutral IS factor keeps TRL < 1.18 (unmasked log IS sum) equal.
         vespo_mask = ratio_mask
         vespo_is_ratio = importance_sampling_ratio
         if importance_sampling_ratio is not None:
