@@ -1741,8 +1741,7 @@ def grpo_compute_loss(
         kl_i = torch.expm1(kl_log_ratio) - kl_log_ratio
         # TRL #8664: pre-clamp non-detached per-token ratio at any level, before the loss_type dispatch.
         if use_bias_correction_kl:
-            # Sequence level: coef_1 is the sequence mean, so the per-token ratio is exp'd here. Clamp it like
-            # rollout_logps_as_old above: one token past ~88 nats overflows float32 exp and inf * 0 backprops nan.
+            # Sequence coef_1 is the mean; clamp the per-token exp (past ~88 nats inf * 0 backprops nan).
             kl_i = kl_i * (coef_1 if importance_sampling_level == "token"
                            else torch.exp(torch.clamp(ratio_log_ratio, min = -20.0, max = 20.0)))
         # Clamp after correction so a saturated KL also stops the ratio's gradient.
