@@ -444,7 +444,10 @@ modifications =
       no do_bench and defaults warmup / rep to 25 / 100), and CachedAutotuner
       skips the None-safe hook override when Triton has no
       user_defined_pre_hook / user_defined_post_hook. Newer Triton gets the
-      same arguments as before.
+      same arguments as before. CachedAutotuner also keeps the key names as
+      `keys` when Triton's Autotuner does not (Triton < 3.2 stores only key_idx),
+      so an FLA_CACHE_MODE other than disabled no longer raises AttributeError
+      at the first launch there.
     - Synced the KDA backward's two KDA-only kernels to fla 717820a (inline
       "Unsloth: synced from fla 717820a" comments), forward and shared files
       unchanged:
