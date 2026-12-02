@@ -126,8 +126,8 @@ def test_strict_cache_hit_skips_tuning_on_installed_triton(tmp_path, monkeypatch
     launches = []
     try:
         tuner = _cached_kernel_fn(tmp_path, monkeypatch, mod, launches)
-    except RuntimeError as e:  # Triton 3.3 needs an active GPU driver to build an Autotuner
-        pytest.skip(f"no triton driver: {e}")
+    except RuntimeError as e:
+        pytest.skip(reason=f"Triton 3.3 builds an Autotuner only with an active GPU driver: {e}")
     tuner._bench = lambda *a, **kw: pytest.fail("benchmarked despite a strict cache hit")
     assert tuner.run(1, N=4) == "launched"
     assert launches[-1]["BLOCK"] == 32
