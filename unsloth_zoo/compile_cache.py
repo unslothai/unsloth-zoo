@@ -600,7 +600,7 @@ pass
 
 
 def _rank_may_save():
-    # Every rank saves: Inductor keys include the device index, so ranks != 0 would recompile on each restart.
+    # Every rank saves: Inductor keys include the device index, so ranks != 0 would recompile on restart.
     if os.environ.get("UNSLOTH_MEGA_CACHE_RANK0_ONLY", "0") == "1":
         return os.environ.get("LOCAL_RANK", os.environ.get("RANK", "0")) == "0"
     return True

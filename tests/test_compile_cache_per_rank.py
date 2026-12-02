@@ -75,7 +75,7 @@ def _env(tmp_path, run, rank, extra = None):
     env.update(
         UNSLOTH_MEGA_CACHE = "1",
         UNSLOTH_MEGA_CACHE_DIR = str(tmp_path / "mega"),
-        # A fresh Inductor cache per run and rank: only the mega-cache bundle can produce a hit.
+        # Fresh Inductor cache per run/rank: only the mega-cache bundle can produce a hit.
         TORCHINDUCTOR_CACHE_DIR = str(tmp_path / f"inductor_{run}_{rank}"),
         CUDA_VISIBLE_DEVICES = "",
     )
