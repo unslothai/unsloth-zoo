@@ -3039,9 +3039,11 @@ def _get_vllm_state_dict(llm, return_state_dict = False, config = None, is_visio
                 router = getattr(layer, "router", None), config = text_config,
             )
 
-        # Mixtral: vLLM keeps the block_sparse_moe name, which transformers 5 renamed to mlp.
+        # Mixtral: vLLM keeps block_sparse_moe (transformers 5 renamed it to mlp). PhiMoE, MiniMax-M2 and
+        # GraniteMoE also use block_sparse_moe in vLLM but have other HF router / expert names.
         block_sparse_moe = getattr(layer, "block_sparse_moe", None)
-        if not hasattr(layer, "mlp") and hasattr(block_sparse_moe, "experts"):
+        if getattr(text_config, "model_type", None) == "mixtral" and \
+            not hasattr(layer, "mlp") and hasattr(block_sparse_moe, "experts"):
             hf_name = "mlp" if Version("transformers") >= Version("5.0.0") else "block_sparse_moe"
             extract_moe_layers(
                 block_sparse_moe, f"{vllm_text_model_prefix}.layers.{kk}.{hf_name}",

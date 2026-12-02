@@ -150,3 +150,13 @@ def test_per_expert_w1_w2_w3_modules_alias_stacked_rows():
         assert expert.w1.weight.data_ptr() == w13[e, :I].data_ptr()
         assert expert.w3.weight.data_ptr() == w13[e, I:].data_ptr()
         assert expert.w2.weight.data_ptr() == w2[e].data_ptr()
+
+
+def test_other_block_sparse_moe_models_are_left_alone(monkeypatch):
+    # PhiMoE / MiniMax-M2 / GraniteMoE share vLLM's block_sparse_moe name but not Mixtral's HF names
+    from unsloth_zoo import vllm_utils
+    hf, config = _tiny(monkeypatch)
+    llm, _ = _vllm_mixtral_from_hf(hf)
+    config.model_type = "phimoe"
+    state_dict, _ = vllm_utils._get_vllm_state_dict(llm, return_state_dict = True, config = config)
+    assert not [k for k in state_dict if ".experts." in k or ".gate." in k]
