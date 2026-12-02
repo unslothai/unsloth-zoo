@@ -637,8 +637,7 @@ def _gather_vllm_vocab_parallel(proj, tensor, group):
         )
     tensor = tensor.contiguous()
     device_group = getattr(group, "device_group", None)
-    # A normal tensor, not an inference one (get_vllm_state_dict runs under inference_mode): the trainer writes the
-    # gathered table in place (zero_pad_embedding_rows zeroes the pad row of an untied embedding).
+    # Not an inference tensor: zero_pad_embedding_rows writes the gathered table in place.
     with torch.inference_mode(False):
         if device_group is not None:
             out = torch.empty((tensor.shape[0] * int(group.world_size),) + tuple(tensor.shape[1:]),
@@ -651,13 +650,7 @@ pass
 
 
 def _vllm_vocab_head_view(proj, prefix, weight, group):
-    """This rank's untied lm_head rows as a tagged Shard(0) view, or None to gather a whole copy.
-
-    Only when training shards lm_head by vocab rows too (UNSLOTH_TP_VOCAB_PARALLEL=1, tp_native's
-    vocab-parallel head) and vLLM's rows are the same: no vocab padding or added rows, so rank r holds
-    rows [r * V / tp, (r + 1) * V / tp) in both.
-    """
-    # All Unsloth Zoo code licensed under LGPLv3
+    """This rank's untied lm_head rows as a tagged Shard(0) view, or None to gather a whole copy."""
     if prefix != "lm_head" and not prefix.endswith(".lm_head"): return None
     if os.environ.get("UNSLOTH_TP_VOCAB_PARALLEL", "").strip().lower() not in ("1", "true", "yes", "on"): return None
     if getattr(proj, "bias", None) is not None: return None
@@ -3129,7 +3122,6 @@ def _get_vllm_state_dict(llm, return_state_dict = False, config = None, is_visio
             if tp_split in ("col", "row") and os.environ.get("UNSLOTH_VLLM_TP_ALIAS", "1") == "0":
                 weight = weight.clone()
             if tp_split == "vocab":
-                # Vocab parallel: a gathered whole copy, unless the untied lm_head can stay vLLM's shard.
                 head_view = _vllm_vocab_head_view(proj, prefix, qweight, tp_group)
                 weight = _gather_vllm_vocab_parallel(proj, qweight, tp_group) if head_view is None else head_view
             elif tp_split == "col":
