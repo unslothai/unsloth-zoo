@@ -14,8 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""The legacy fused CE path (target_gb / n_chunks) must accept a non-contiguous hidden view (a batch-major
-transpose of token-major states) and give the same loss and gradients as the contiguous copy."""
+"""The legacy fused CE path must accept a non-contiguous hidden view and match the contiguous copy's loss and grads."""
 
 import pytest
 import torch

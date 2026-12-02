@@ -382,7 +382,7 @@ class UnslothFusedLoss(torch.autograd.Function):
 
         grad_inputs = None
         if compute_gradients:
-            # Row-major: the per-chunk gradients are written through grad_inputs.view(-1, hd); a transposed hidden view keeps its strides under empty_like.
+            # contiguous_format: empty_like would keep a transposed hidden view's strides and break grad_inputs.view(-1, hd).
             if overwrite and hidden_states.is_contiguous():
                 grad_inputs = hidden_states
             else:
