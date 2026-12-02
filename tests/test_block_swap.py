@@ -949,11 +949,11 @@ def test_load_layers_to_host_restores_what_it_patched():
     core = _core_model_loading_or_none()
     mu = importlib.import_module("transformers.modeling_utils")
     before = (getattr(core, "set_param_for_module", None), getattr(mu, "caching_allocator_warmup", None),
-              os.environ.get("HF_DEACTIVATE_ASYNC_LOAD"))
+              getattr(mu, "dispatch_model", None), os.environ.get("HF_DEACTIVATE_ASYNC_LOAD"))
     with _mod.load_layers_to_host(1):
         assert os.environ.get("HF_DEACTIVATE_ASYNC_LOAD") == "1"
     after = (getattr(core, "set_param_for_module", None), getattr(mu, "caching_allocator_warmup", None),
-             os.environ.get("HF_DEACTIVATE_ASYNC_LOAD"))
+             getattr(mu, "dispatch_model", None), os.environ.get("HF_DEACTIVATE_ASYNC_LOAD"))
     assert before == after
 
 
@@ -2758,3 +2758,28 @@ def test_shared_pool_never_grows_one_card_of_a_split_layer():
     blocks[0].sizes = {d0: 100, d1: 1000}
     sw._plan_pools()
     assert len(sw._slabs) == 1 and len({b.pkey for b in blocks}) == 1
+
+
+def test_load_layers_to_host_keeps_moved_layers_out_of_a_one_device_dispatch(monkeypatch):
+    mu = importlib.import_module("transformers.modeling_utils")
+    seen = []
+
+    def dispatch(model, device_map = None, **kwargs):
+        model.to(torch.float64)
+        seen.append({n: p.dtype for n, p in model.named_parameters()})
+        model.to(torch.float32)
+    monkeypatch.setattr(mu, "dispatch_model", dispatch, raising = False)
+    model = _PerLayerTableModel()
+    with _mod.load_layers_to_host(2) as state:
+        state.bind(model)
+        moved = state.indices[0]
+        state.done.add(moved)
+        state.embeddings.append(model.per_layer)
+        mu.dispatch_model(model, device_map = {"": 0})
+        held = {f"layers.{moved}.weight", f"layers.{moved}.bias", "per_layer.weight"}
+        assert {n for n, d in seen[-1].items() if d == torch.float32} == held
+        mu.dispatch_model(model, device_map = {"layers.0": 0, "layers.1": 1})
+        assert all(d == torch.float64 for d in seen[-1].values())
+        mu.dispatch_model(model, device_map = {"": "cpu"})
+        assert all(d == torch.float64 for d in seen[-1].values())
+    assert "_apply" not in model.layers[moved].__dict__ and "_apply" not in model.per_layer.__dict__

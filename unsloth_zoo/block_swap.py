@@ -3891,6 +3891,25 @@ def load_layers_to_host(n, placement = "spread", embeddings = False):
     if warmup is not None:
         mu.caching_allocator_warmup = lambda *args, **kwargs: None
         patched.append((mu, "caching_allocator_warmup", warmup))
+    # Transformers 4 dispatches after the load; a one-device map is model.to(card), which would pull held layers back.
+    dispatch = getattr(mu, "dispatch_model", None)
+    if dispatch is not None:
+        @functools.wraps(dispatch)
+        def dispatch_model(model, *args, **kwargs):
+            device_map = kwargs.get("device_map", args[0] if args else None)
+            places = set(device_map.values()) if isinstance(device_map, dict) else set()
+            if state.layers is None or len(places) != 1 or places & {"cpu", "disk"}:
+                return dispatch(model, *args, **kwargs)
+            held = [state.layers[i] for i in state.done] + list(state.embeddings)
+            try:
+                for module in held:
+                    module._apply = (lambda m: lambda *a, **k: m)(module)
+                return dispatch(model, *args, **kwargs)
+            finally:
+                for module in held:
+                    module.__dict__.pop("_apply", None)
+        mu.dispatch_model = dispatch_model
+        patched.append((mu, "dispatch_model", dispatch))
     # The async loader materializes every tensor on the card up front; load one at a time.
     old_env = os.environ.get("HF_DEACTIVATE_ASYNC_LOAD")
     os.environ["HF_DEACTIVATE_ASYNC_LOAD"] = "1"
