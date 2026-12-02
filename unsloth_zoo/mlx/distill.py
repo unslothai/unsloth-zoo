@@ -124,7 +124,7 @@ def _spans(chunk_size, sequence_length):
 
 @functools.lru_cache(maxsize = None)
 def _chunked_jsd_sum(beta, temperature, chunk_size):
-    """Chunked sum(weights * jsd_per_position) with an analytic gradient; autodiff would keep every chunk's log-probs alive."""
+    """Analytic gradient: autodiff would keep every chunk's log-probs alive."""
     chunk_value_and_grad = _jsd_chunk_kernel(beta, temperature)
 
     @mx.custom_function
@@ -166,7 +166,6 @@ class _HeadSpec(NamedTuple):
 
 
 def _gkd_head_spec(model):
-    """Head projection for the hidden-state route, or None to keep the forward: the heads the preference CCE scorer takes."""
     if os.environ.get(HIDDEN_HEAD_ENV, "1").strip().lower() in ("0", "false", "no", "off"):
         return None
     from . import utils
@@ -225,7 +224,6 @@ def _head_inputs(model, spec, inputs):
 
 
 def _project(rows, head, spec):
-    """(logits, tanh(z / softcap) or None) for rows [B, c, H]: what the model's forward computes."""
     if spec.quantization:
         weight, scales, *biases = head
         z = mx.quantized_matmul(rows, weight, scales, biases[0] if biases else None,
@@ -248,7 +246,6 @@ def _project_back(grad, head, spec):
 
 @functools.lru_cache(maxsize = None)
 def _hidden_chunked_jsd_sum(beta, temperature, chunk_size, student, teacher):
-    """``_chunked_jsd_sum`` from head inputs, with no [B, L, V] buffer; returns (loss, d hidden, d head weight)."""
     chunk_value_and_grad = _jsd_chunk_kernel(beta, temperature)
 
     @mx.custom_function
@@ -494,7 +491,6 @@ def load_teacher(model_name_or_path):
 
 def build_gkd_loss_fn(teacher_model, args, vocab_size, batch_size,
                       resident_bytes, system_bytes, student_model = None):
-    """Loss fn with the trainer's `(model, batch, lengths, labels=None) -> (loss, ntoks)` contract."""
     beta = float(getattr(args, "gkd_beta", 0.5))
     temperature = float(getattr(args, "gkd_temperature", 1.0))
     chunk_size = int(getattr(args, "gkd_chunk_size", DEFAULT_CHUNK_SIZE))

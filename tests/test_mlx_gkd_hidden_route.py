@@ -104,7 +104,6 @@ def test_hidden_route_lowers_the_peak(monkeypatch):
     base = _step(_loss_fn(monkeypatch, False, student, teacher, 0.5, 128, 1.0, 513), student, batch, lengths)
     head = _step(_loss_fn(monkeypatch, True, student, teacher, 0.5, 128, 1.0, 513), student, batch, lengths)
     assert head[0] == pytest.approx(base[0], rel = 1e-5)
-    # The two [B, L, V] float32 logits buffers and their gradient are gone.
     assert head[3] < 0.8 * base[3], (head[3], base[3])
 
 
