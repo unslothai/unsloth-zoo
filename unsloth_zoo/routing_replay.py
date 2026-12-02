@@ -79,6 +79,10 @@ ROUTING_REPLAY_ENV = "UNSLOTH_GRPO_ROUTING_REPLAY"
 ROUTING_REPLAY_WEIGHTS_ENV = "UNSLOTH_GRPO_ROUTING_REPLAY_WEIGHTS"
 ROUTING_REPLAY_R2_ENV = "UNSLOTH_GRPO_ROUTING_REPLAY_R2"
 ROUTING_REPLAY_TURNS_ENV = "UNSLOTH_GRPO_ROUTING_REPLAY_TURNS"
+# A later tool turn's prompt starts with an earlier turn this rollout already recorded: ask vLLM (>= 0.22) to skip
+# returning the routes of that prefix (routed_experts_prompt_start), as they are replaced by the earlier turn's.
+# 0 keeps vLLM returning every prompt row.
+ROUTING_REPLAY_PROMPT_START_ENV = "UNSLOTH_GRPO_ROUTING_REPLAY_PROMPT_START"
 _LAYER_INDEX_RE = re.compile(r"\.layers\.(\d+)\.")
 _MAX_ROLLOUTS = 2
 _MAX_CALLS_PER_ROLLOUT = 64
@@ -652,6 +656,75 @@ def _prompt_starts(args, kwargs, count):
     return [start] * count if start else None
 
 
+def _known_prefix(prompt_ids):
+    """Leading prompt rows an earlier turn of this rollout already holds: the rows _keep_earlier_turns would put over
+    this call's capture, so vLLM need not return them. 0 when there is no earlier turn or its first row is unknown."""
+    if len(prompt_ids) < 2 or not _STATE.generations or _STATE.forwarded_since_record:
+        return 0
+    calls = next(reversed(_STATE.generations.values()))
+    if not calls:
+        return 0
+    width = None
+    for store, _, _ in calls:
+        for rows in store.values():
+            width = tuple(rows.shape[1:])
+            break
+        if width is not None:
+            break
+    if width is None:
+        return 0
+    earlier, _ = _earlier_turns(prompt_ids, width)
+    if earlier is None:
+        return 0
+    known = ~(earlier < 0).all(dim = -1) | (earlier == _DISPUTED).all(dim = -1)
+    known = known.reshape(known.shape[0], -1).all(-1)
+    unknown = (~known).nonzero()
+    n = int(unknown[0, 0]) if unknown.numel() else int(known.shape[0])
+    # vLLM asserts the start lies inside the prompt.
+    return min(n, len(prompt_ids) - 1)
+
+
+def _with_prompt_starts(args, kwargs):
+    """(args, kwargs, starts) with a per-prompt routed_experts_prompt_start for prompts given as token ids whose
+    prefix an earlier turn of this rollout recorded. Unchanged (starts None) otherwise."""
+    if os.environ.get(ROUTING_REPLAY_PROMPT_START_ENV, "1") == "0" or not _STATE.generations:
+        return args, kwargs, None
+    prompts = kwargs.get("prompts", args[0] if args else None)
+    in_kwargs = "sampling_params" in kwargs
+    params = kwargs.get("sampling_params", args[1] if len(args) > 1 else None)
+    if not isinstance(prompts, Sequence) or isinstance(prompts, (str, bytes)) or not prompts or params is None:
+        return args, kwargs, None
+    per_prompt = isinstance(params, Sequence)
+    if per_prompt and (len(params) != len(prompts) or any(getattr(p, "routed_experts_prompt_start", 0) for p in params)):
+        return args, kwargs, None
+    sample = params[0] if per_prompt else params
+    if not hasattr(sample, "routed_experts_prompt_start") or getattr(sample, "routed_experts_prompt_start", 0):
+        return args, kwargs, None
+    starts = []
+    for prompt in prompts:
+        ids = prompt.get("prompt_token_ids", None) if isinstance(prompt, dict) else None
+        # Multimodal prompts are expanded by vLLM: their returned positions are not the given ids'.
+        if ids is None or prompt.get("multi_modal_data", None) or prompt.get("prompt_embeds", None) is not None:
+            starts.append(0)
+            continue
+        starts.append(_known_prefix(list(ids)))
+    if not any(starts):
+        return args, kwargs, None
+    new_params = []
+    for i, start in enumerate(starts):
+        p = params[i] if per_prompt else params
+        if start:
+            p = p.clone()
+            p.routed_experts_prompt_start = start
+        new_params.append(p)
+    if in_kwargs or len(args) < 2:
+        kwargs = dict(kwargs, sampling_params = new_params)
+    else:
+        args = (args[0], new_params) + tuple(args[2:])
+    _STATE.stats["prompt_start_rows"] = _STATE.stats.get("prompt_start_rows", 0) + sum(starts)
+    return args, kwargs, starts
+
+
 def wrap_vllm_generate(llm):
     """Record routed experts from every `llm.generate` call. Idempotent."""
     generate = getattr(llm, "generate", None)
@@ -661,6 +734,10 @@ def wrap_vllm_generate(llm):
     @functools.wraps(generate)
     def generate_with_routing_record(*args, **kwargs):
         _r2_new_rollout()
+        try:
+            args, kwargs, _ = _with_prompt_starts(args, kwargs)
+        except Exception as error:
+            warnings.warn(f"Unsloth: routing replay could not set routed_experts_prompt_start: {error}")
         outputs = generate(*args, **kwargs)
         try:
             outputs_list = outputs if isinstance(outputs, (list, tuple)) else [outputs]

@@ -1,0 +1,150 @@
+# Unsloth Zoo - Utilities for Unsloth
+# Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as published
+# by the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+# A later tool turn asks vLLM to skip the prompt rows an earlier turn of the rollout already recorded
+# (routed_experts_prompt_start), and the recorded routes stay identical to returning every row.
+
+import copy
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+import torch
+
+import unsloth_zoo.routing_replay as rr
+
+LAYERS, TOP_K, EXPERTS = 2, 2, 8
+START_ENV = "UNSLOTH_GRPO_ROUTING_REPLAY_PROMPT_START"
+
+
+class Params:
+    """SamplingParams stand-in: the vLLM >= 0.22 field and clone()."""
+
+    def __init__(self, start = 0):
+        self.routed_experts_prompt_start = start
+
+    def clone(self):
+        return copy.copy(self)
+
+
+def _routes(n, value):
+    base = (np.arange(n)[:, None] + value + np.arange(TOP_K)[None, :]) % EXPERTS
+    return np.repeat(base[:, None, :], LAYERS, axis = 1).astype(np.int32)
+
+
+class FakeLLM:
+    """Returns routes for positions [start, len(prompt + completion) - 1) as vLLM does."""
+
+    def __init__(self, completions, offsets):
+        self.completions, self.offsets, self.starts, self.rows_returned = completions, offsets, [], 0
+
+    def generate(self, prompts, sampling_params = None, **kwargs):
+        outs = []
+        for i, prompt in enumerate(prompts):
+            ids = list(prompt["prompt_token_ids"])
+            p = sampling_params[i] if isinstance(sampling_params, (list, tuple)) else sampling_params
+            start = getattr(p, "routed_experts_prompt_start", 0) or 0
+            completion = self.completions[tuple(ids)]
+            full = _routes(len(ids) + len(completion) - 1, self.offsets[tuple(ids)])
+            self.starts.append(start)
+            self.rows_returned += full.shape[0] - start
+            outs.append(SimpleNamespace(
+                prompt_token_ids = ids,
+                outputs = [SimpleNamespace(token_ids = list(completion), routed_experts = full[start:])],
+            ))
+        return outs
+
+
+P1, C1, T1, C2, T2, C3 = [3, 4, 5], [6, 7, 8], [9, 10], [11, 12], [13], [14, 15]
+PROMPT2 = P1 + C1 + T1
+PROMPT3 = PROMPT2 + C2 + T2
+
+
+@pytest.fixture
+def replay(monkeypatch):
+    monkeypatch.setenv(rr.ROUTING_REPLAY_ENV, "1")
+    monkeypatch.delenv(START_ENV, raising = False)
+    rr.reset_routing_replay()
+    yield rr
+    rr.reset_routing_replay()
+
+
+def _rollout(params_list = False, forward_between = False):
+    llm = FakeLLM({tuple(P1): C1, tuple(PROMPT2): C2, tuple(PROMPT3): C3},
+                  {tuple(P1): 0, tuple(PROMPT2): 4, tuple(PROMPT3): 2})
+    rr.wrap_vllm_generate(llm)
+    for prompt in (P1, PROMPT2, PROMPT3):
+        params = [Params()] if params_list else Params()
+        llm.generate([{"prompt_token_ids": prompt}], sampling_params = params)
+        if forward_between:
+            rr._STATE.forwarded_since_record = True
+    rows = rr._lookup(tuple(PROMPT3 + C3), exact = True).clone()
+    return llm, rows
+
+
+@pytest.mark.parametrize("params_list", [False, True])
+def test_later_turns_skip_the_recorded_prefix_with_identical_routes(replay, monkeypatch, params_list):
+    llm, rows = _rollout(params_list)
+    # Turn 1 never forwarded its last sampled token (position 5): turn 2 skips 5 rows, turn 3 skips 9.
+    assert llm.starts == [0, 5, 9]
+    assert rr.routing_replay_stats()["prompt_start_rows"] == 14
+    rr.reset_routing_replay()
+    monkeypatch.setenv(START_ENV, "0")
+    full_llm, full_rows = _rollout(params_list)
+    assert full_llm.starts == [0, 0, 0]
+    assert llm.rows_returned + 14 == full_llm.rows_returned
+    assert torch.equal(rows, full_rows)
+
+
+def test_no_start_after_a_training_forward(replay):
+    llm, _ = _rollout(forward_between = True)
+    assert llm.starts == [0, 0, 0]
+
+
+def test_caller_starts_and_text_prompts_are_left_alone(replay):
+    llm, _ = _rollout()
+    calls = []
+    inner = SimpleNamespace(generate = lambda *a, **k: calls.append((a, k)) or [])
+    rr.wrap_vllm_generate(inner)
+    mine = [Params(2)]
+    inner.generate([{"prompt_token_ids": PROMPT3}], sampling_params = mine)
+    assert calls[-1][1]["sampling_params"] is mine
+    text = Params()
+    inner.generate(["some text"], text)
+    assert calls[-1][0][1] is text and text.routed_experts_prompt_start == 0
+    mm = Params()
+    inner.generate([{"prompt_token_ids": PROMPT3, "multi_modal_data": {"image": object()}}], mm)
+    assert calls[-1][0][1] is mm
+
+
+def test_params_without_the_field_are_left_alone(replay):
+    _rollout()
+    calls = []
+    inner = SimpleNamespace(generate = lambda *a, **k: calls.append((a, k)) or [])
+    rr.wrap_vllm_generate(inner)
+    old = SimpleNamespace(n = 1)
+    inner.generate([{"prompt_token_ids": PROMPT3}], sampling_params = old)
+    assert calls[-1][1]["sampling_params"] is old
+
+
+def test_real_sampling_params_clone_keeps_the_others():
+    vllm = pytest.importorskip("vllm")
+    p = vllm.SamplingParams(temperature = 0.7, max_tokens = 5)
+    if not hasattr(p, "routed_experts_prompt_start"):
+        pytest.skip("vLLM < 0.22")
+    q = p.clone()
+    q.routed_experts_prompt_start = 4
+    assert p.routed_experts_prompt_start == 0 and q.routed_experts_prompt_start == 4 and q.max_tokens == 5
