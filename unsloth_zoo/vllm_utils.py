@@ -97,6 +97,7 @@ from .vllm_inkling2 import (
     get_inkling2_vllm_state_dict,
     convert_inkling2_vllm_to_huggingface,
     remap_inkling2_lora_keys,
+    inkling2_profile_split_scope,
 )
 from unsloth_zoo.temporary_patches.common import (
     get_torch_compile_options,
@@ -8144,17 +8145,18 @@ def load_vllm(
             reduces_before = _EXTERNAL_LAUNCHER_MEMORY_REDUCES
             loaded = False
             try:
-                if use_async:
-                    llm = AsyncLLMEngine.from_engine_args(AsyncEngineArgs(**engine_args))
-                else:
-                    # external_launcher reads LOCAL_RANK as the device index: remap it only
-                    # while the engine starts when the launcher masked one card per rank.
-                    scoped = {} if vllm_local_rank is None else {"LOCAL_RANK": str(vllm_local_rank)}
-                    with _scoped_environ(scoped):
-                        if use_engine:
-                            llm = LLMEngine.from_engine_args(EngineArgs(**engine_args))
-                        else:
-                            llm = LLM(**engine_args)
+                with inkling2_profile_split_scope(config):
+                    if use_async:
+                        llm = AsyncLLMEngine.from_engine_args(AsyncEngineArgs(**engine_args))
+                    else:
+                        # external_launcher reads LOCAL_RANK as the device index: remap it only
+                        # while the engine starts when the launcher masked one card per rank.
+                        scoped = {} if vllm_local_rank is None else {"LOCAL_RANK": str(vllm_local_rank)}
+                        with _scoped_environ(scoped):
+                            if use_engine:
+                                llm = LLMEngine.from_engine_args(EngineArgs(**engine_args))
+                            else:
+                                llm = LLM(**engine_args)
                 pass
                 loaded = True
                 break

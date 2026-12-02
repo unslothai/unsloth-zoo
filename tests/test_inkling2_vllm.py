@@ -251,3 +251,50 @@ def test_training_copies_are_not_inference_tensors(monkeypatch):
     assert copied
     for name, param in model.named_parameters():
         assert not param.is_inference(), name
+
+
+def _fake_gpu_worker(monkeypatch, value = 21):
+    import sys
+    worker = types.ModuleType("vllm.v1.worker.gpu_worker")
+    worker._MAX_SPLIT_SIZE_MB = value
+    for name in ("vllm", "vllm.v1", "vllm.v1.worker"):
+        monkeypatch.setitem(sys.modules, name, sys.modules.get(name) or types.ModuleType(name))
+    monkeypatch.setattr(sys.modules["vllm.v1.worker"], "gpu_worker", worker, raising = False)
+    monkeypatch.setitem(sys.modules, "vllm.v1.worker.gpu_worker", worker)
+    return worker
+
+
+def test_profile_split_scope_raises_vllm_cap_for_inkling2_and_restores(monkeypatch):
+    monkeypatch.delenv("UNSLOTH_INKLING2_PROFILE_SPLIT", raising = False)
+    worker = _fake_gpu_worker(monkeypatch)
+    with ink.inkling2_profile_split_scope(_config()):
+        assert worker._MAX_SPLIT_SIZE_MB == ink.INKLING2_PROFILE_MAX_SPLIT_MB == 512
+    assert worker._MAX_SPLIT_SIZE_MB == 21
+    with pytest.raises(RuntimeError):
+        with ink.inkling2_profile_split_scope(_config("inkling2", loop = False)):
+            assert worker._MAX_SPLIT_SIZE_MB == 512
+            raise RuntimeError("engine failed")
+    assert worker._MAX_SPLIT_SIZE_MB == 21
+
+
+def test_profile_split_scope_leaves_other_models_kill_switch_and_larger_caps(monkeypatch):
+    worker = _fake_gpu_worker(monkeypatch)
+    with ink.inkling2_profile_split_scope(types.SimpleNamespace(model_type = "llama")):
+        assert worker._MAX_SPLIT_SIZE_MB == 21
+    monkeypatch.setenv("UNSLOTH_INKLING2_PROFILE_SPLIT", "0")
+    with ink.inkling2_profile_split_scope(_config()):
+        assert worker._MAX_SPLIT_SIZE_MB == 21
+    monkeypatch.delenv("UNSLOTH_INKLING2_PROFILE_SPLIT")
+    worker._MAX_SPLIT_SIZE_MB = 1024
+    with ink.inkling2_profile_split_scope(_config()):
+        assert worker._MAX_SPLIT_SIZE_MB == 1024
+    worker._MAX_SPLIT_SIZE_MB = None
+    with ink.inkling2_profile_split_scope(_config()):
+        assert worker._MAX_SPLIT_SIZE_MB is None
+
+
+def test_vllm_utils_starts_the_engine_inside_the_split_scope():
+    source = (_PATH.parent / "vllm_utils.py").read_text()
+    body = source[source.index("with inkling2_profile_split_scope(config):"):]
+    body = body[:body.index("loaded = True")]
+    assert "AsyncLLMEngine.from_engine_args" in body and "LLMEngine.from_engine_args" in body and "LLM(**engine_args)" in body

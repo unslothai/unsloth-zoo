@@ -24,6 +24,7 @@ __all__ = [
     "remap_inkling2_lora_keys",
 ]
 
+import contextlib
 import os
 import re
 from collections import OrderedDict
@@ -128,6 +129,33 @@ def inkling2_engine_args(config, is_vision_model = False):
         args["hf_overrides"] = {"text_config": overrides} if getattr(config, "text_config", None) is not None \
             else overrides
     return args
+pass
+
+
+# vLLM 0.35 caps allocator splitting at 21 MB during load_model / profile_run; on Inkling 2 each larger temporary
+# then takes its own segment and the startup peak overshoots the budget. 512 MB still keeps multi-GiB blocks unsplit.
+INKLING2_PROFILE_MAX_SPLIT_MB = 512
+
+
+@contextlib.contextmanager
+def inkling2_profile_split_scope(config):
+    """In-process engines only; restores vLLM's module default on exit. UNSLOTH_INKLING2_PROFILE_SPLIT=0 skips it."""
+    gpu_worker = None
+    old = None
+    if is_inkling2_config(config) and os.environ.get("UNSLOTH_INKLING2_PROFILE_SPLIT", "1") != "0":
+        try:
+            from vllm.v1.worker import gpu_worker
+            old = getattr(gpu_worker, "_MAX_SPLIT_SIZE_MB", None)
+        except Exception:
+            gpu_worker = None
+    if not isinstance(old, int) or old >= INKLING2_PROFILE_MAX_SPLIT_MB:
+        yield
+        return
+    gpu_worker._MAX_SPLIT_SIZE_MB = INKLING2_PROFILE_MAX_SPLIT_MB
+    try:
+        yield
+    finally:
+        gpu_worker._MAX_SPLIT_SIZE_MB = old
 pass
 
 
