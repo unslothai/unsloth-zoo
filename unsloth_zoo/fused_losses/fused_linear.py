@@ -2214,10 +2214,17 @@ def _score_bwd_impl(hidden, weight, bias, targets, mask, score_ids, ref, x, idx,
     lp_ref = lpt.to(sd).unsqueeze(1)
     G = gall.sum(-1, keepdim = True)
     K = ids.shape[1]
-    same = valid.unsqueeze(2) & valid.unsqueeze(1) & (ids.unsqueeze(2) == ids.unsqueeze(1))
-    g_id = (same.to(sd) * gall.unsqueeze(1)).sum(-1)
     earlier = torch.ones((K, K), device = device, dtype = torch.bool).tril(-1)
-    write = valid & ~(same & earlier).any(-1)
+    g_id = torch.empty_like(gall)
+    write = torch.empty_like(valid)
+    # [rows, K, K] pairwise match, chunked over rows so its memory stays bounded at large K.
+    step = max(1, (1 << 22) // (K * K))
+    for a in range(0, N, step):
+        b = min(a + step, N)
+        v = valid[a:b]
+        same = v.unsqueeze(2) & v.unsqueeze(1) & (ids[a:b].unsqueeze(2) == ids[a:b].unsqueeze(1))
+        g_id[a:b] = (same.to(sd) * gall[a:b].unsqueeze(1)).sum(-1)
+        write[a:b] = v & ~(same & earlier).any(-1)
     # Reference column: -g_other - G expm1(log p_ref) avoids cancellation when p ~ 1.
     g_other = torch.where(is_ref, torch.zeros_like(gall), gall).sum(-1, keepdim = True)
     val = torch.where(is_ref, -g_other - G * torch.expm1(lp_ref), g_id - G * torch.exp(lp_ref + (z - z_ref)))

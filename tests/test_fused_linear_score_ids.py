@@ -107,7 +107,7 @@ TRANSFORMS = {"plain": (1.0, 1.0, 0.0), "temp_scale_cap": (0.7, 0.5, 4.0)}
 @pytest.mark.parametrize("bias", [False, True])
 def test_matches_oracle_and_k_pass(K, dtype, tf, bias):
     if dtype == torch.bfloat16 and DEV == "cpu" and K == 32 and tf == "temp_scale_cap":
-        pytest.skip("covered by the other bf16 cases")
+        pytest.skip(reason = "slow on CPU; bf16 K=32 runs on the plain transform and on GPU")
     T, scale, cap = TRANSFORMS[tf]
     args = _case(K * 7 + bias, K, dtype, bias = bias, confident = tf == "plain") + (T, scale, cap)
     orc = _oracle(*args)
