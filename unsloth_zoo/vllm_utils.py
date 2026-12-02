@@ -9280,7 +9280,77 @@ def _expert_parallel_full_lora(model, state_dict):
             "Unsloth: this model is expert parallel, but its vLLM engine holds every expert; "
             "the LoRA sync would send one rank's experts. Load with fast_inference = True under UNSLOTH_EP_SIZE."
         )
+    if engine is not None and _vllm_takes_rank_local_expert_lora(model) and \
+        "rank_local" in inspect.signature(full).parameters:
+        return full(model, state_dict, rank_local = True)
     return full(model, state_dict)
+pass
+
+
+EP_VLLM_RANK_LOCAL_STACKS = [0]  # vLLM expert LoRA stacks built from this rank's rows only
+
+
+class _RankLocalExpertView:
+    """A FusedMoE3DWithLoRA whose adapter holds only its own experts: vLLM's slice of them is the whole tensor."""
+    def __init__(self, module): self.__dict__["_module"] = module
+    def __getattr__(self, name): return getattr(self.__dict__["_module"], name)
+    @property
+    def global_num_experts(self): return self.__dict__["_module"].local_num_experts
+    @property
+    def ep_rank(self): return 0
+pass
+
+
+def _rank_local_expert_lora(manager, lora_model, module, module_name):
+    """True when this stacked expert adapter is this rank's experts only (rank x local experts rows)."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    local, total = getattr(module, "local_num_experts", None), getattr(module, "global_num_experts", None)
+    if not getattr(module, "use_ep", False) or not isinstance(local, int) or local == total: return False
+    pairs = [manager._get_lora_layer_weights(lora_model, module_name + suffix) for suffix in (".base_layer", "")]
+    if any(p is None or not torch.is_tensor(p.lora_a) or not torch.is_tensor(p.lora_b) for p in pairs): return False
+    shapes = [(p.lora_a.shape[0], p.lora_b.shape[-1]) for p in pairs]
+    rank = pairs[1].rank
+    if all(s == (rank * local, rank * local) for s in shapes): return True
+    if all(s == (rank * total, rank * total) for s in shapes): return False
+    raise RuntimeError(
+        f"Unsloth: the expert LoRA for {module_name} mixes rank-local and full expert shapes {shapes} (r = {rank}, "
+        f"{local} of {total} experts)."
+    )
+pass
+
+
+def _vllm_takes_rank_local_expert_lora(model):
+    """Expert parallel engine whose stacked expert LoRA layers each hold this rank's contiguous block: send only this
+    rank's rows. Any other engine keeps the 1-GPU (zero-padded) adapter."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    if os.environ.get("UNSLOTH_EP_VLLM_RANK_LOCAL_LORA", "1").strip().lower() in ("0", "false", "no", "off"):
+        return False
+    manager = _get_vllm_lora_manager(model)
+    if manager is None or getattr(manager, "_is_3d_moe_model", False) is not True: return False
+    stack = getattr(type(manager), "_stack_moe_lora_weights", None)
+    if stack is None or not callable(getattr(manager, "_get_lora_layer_weights", None)): return False
+    import torch.distributed as dist
+    if not dist.is_initialized(): return False
+    rank = dist.get_rank()
+    experts = [m for m in manager.modules.values() if hasattr(m, "w13_lora_a_stacked") and hasattr(m, "local_num_experts")]
+    if len(experts) == 0: return False
+    for m in experts:
+        try:
+            local, total, ep_rank = m.local_num_experts, m.global_num_experts, m.ep_rank
+        except Exception:
+            return False
+        if not getattr(m, "use_ep", False) or local * dist.get_world_size() != total or ep_rank != rank:
+            return False
+        if m.w13_lora_a_stacked[0].shape[1] != local: return False
+    if not getattr(manager.__dict__.get("_stack_moe_lora_weights"), "_unsloth_rank_local", False):
+        def _stack_moe_lora_weights(lora_model, module, module_name):
+            if _rank_local_expert_lora(manager, lora_model, module, module_name):
+                EP_VLLM_RANK_LOCAL_STACKS[0] += 1
+                module = _RankLocalExpertView(module)
+            return stack(manager, lora_model, module, module_name)
+        _stack_moe_lora_weights._unsloth_rank_local = True
+        manager._stack_moe_lora_weights = _stack_moe_lora_weights
+    return True
 pass
 
 
