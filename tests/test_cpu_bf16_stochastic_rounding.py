@@ -343,6 +343,7 @@ def test_native_build_failure_falls_back_to_the_eager_step(monkeypatch, tmp_path
     from unsloth_zoo.cpu import stochastic_rounding_native as native
     monkeypatch.setenv("TORCH_EXTENSIONS_DIR", str(tmp_path))
     monkeypatch.setenv("CXX", str(tmp_path / "no-such-compiler"))
+    monkeypatch.setattr(native, "_msvc_env", lambda: {"PATH": str(tmp_path)})  # Windows: MSVC without cl.exe
     monkeypatch.setenv("UNSLOTH_CPU_SR_NATIVE", "1")
     native._load.cache_clear()
     try:
