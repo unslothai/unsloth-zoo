@@ -23,11 +23,7 @@ as ``bf16(fp32(code) * scale)``, the value the whole-stack dequant writes, so th
 no bf16 stack is ever allocated. Forward is ``x @ W[e]^T``, backward the input gradient ``g @ W[e]`` only (LoRA /
 QLoRA: the base experts are frozen).
 
-UNSLOTH_MOE_FP8_FUSED: ``auto`` (default: CUDA sm80+, not ROCm), ``0`` the dequant path. sm89+ decodes the e4m3 codes
-with the hardware converts, sm80 / sm86 in software (UNSLOTH_MOE_FP8_FUSED_SM80=0 keeps dequant there). A build or
-launch failure falls back to dequant + grouped GEMM for that launch shape, and a per-device self-check runs before
-the first use. Inside an Unsloth checkpoint a folded expert LoRA keeps the first pass's base output for the replay
-(UNSLOTH_MOE_FP8_KEEP_FOLD=0: the replay reruns the folded kernel)."""
+UNSLOTH_MOE_FP8_FUSED=0: dequant path; UNSLOTH_MOE_FP8_KEEP_FOLD=0: checkpoint replay reruns the folded kernel."""
 
 __all__ = [
     "FP8_FUSED_STATS",
@@ -128,8 +124,7 @@ if triton is not None:
                             mask = mask_k[:, None] & mask_n[None, :], other = 0.0)
             s = tl.load(s_base + (k0 // BSK) * stride_sk, mask = mask_n, other = 0.0)
             if SW_FP8:
-                # e4m3fn code -> fp32, exact for every finite code: normal (exponent + 120, mantissa << 20), subnormal
-                # mantissa * 2^-9. The NaN code (0x7F / 0xFF) decodes to +-480; checkpoints hold no NaN codes.
+                # e4m3fn -> fp32: exp + 120, subnormal mantissa * 2^-9; NaN codes decode to +-480 (none in checkpoints).
                 qi = q.to(tl.int32)
                 ex = (qi >> 3) & 15
                 mt = qi & 7
@@ -155,8 +150,6 @@ if triton is not None:
 
 
 def _min_capability():
-    """sm89+ decodes e4m3 in hardware; sm80 / sm86 (A100, A10, RTX 30) decode in software unless
-    UNSLOTH_MOE_FP8_FUSED_SM80=0, which keeps the whole-stack dequant there."""
     flag = os.environ.get("UNSLOTH_MOE_FP8_FUSED_SM80", "1").strip().lower()
     return (8, 9) if flag in ("0", "false", "off", "no") else (8, 0)
 
@@ -182,7 +175,6 @@ _CONFIGS = {
     # (dequant + grouped_mm GEMMs alone: 1.86 / 2.40 / 2.50 / 3.90, plus 1.35 ms per whole-stack dequant).
     "sm120": ((32, (32, 128, 128, 4, 3, 0)), (None, (64, 128, 64, 4, 3, 8))),
     "sm90": ((32, (32, 128, 128, 4, 4, 0)), (None, (128, 128, 64, 8, 4, 8))),
-    # A100 (sm80): software e4m3 decode (SW_FP8), the sm89 tiles.
     "sm80": ((None, (64, 128, 128, 4, 3, 8)),),
 }
 _CAPABILITY = {}
@@ -300,8 +292,7 @@ def _passthrough_errors():
 
 
 def _failure_key(x, w, s, transpose_b, block, lora_in):
-    """FAILED_SHAPES key: the launch's tile config (rows-per-expert bucket) and BLOCK_K2 too, so a failure in one
-    bucket or LoRA rank does not latch the whole-stack dequant for every other launch of this stack."""
+    """Key on tile config and BLOCK_K2: a failing bucket or rank must not latch dequant for the whole stack."""
     N, K, _, _ = _logical(w, s, transpose_b)
     BSK = block[1] if transpose_b else block[0]
     K2 = lora_in.shape[1] if lora_in is not None else 0
@@ -448,9 +439,8 @@ def fp8_block_grouped_linear(inputs, param, counts, transpose_b, keep_slot = Non
 
 class _Fp8LoraFold(torch.autograd.Function):
     """Y = X @ W^T + s (X @ A) @ B over the frozen block-FP8 stack in one kernel (moe_lora_fold's algebra):
-    dX = dY @ W + s (dY @ B^T) @ A^T in one kernel, dA = s X^T U, dB = s T^T dY. With base_box = [keep, base] the
-    base output was computed already (the checkpoint's kept output) and only s (X @ A) @ B is added onto it: into
-    `base`, or into a new tensor when keep (the kept one is still held for the replay)."""
+    dX = dY @ W + s (dY @ B^T) @ A^T, dA = s X^T U, dB = s T^T dY. base_box = [keep, base]: s (X @ A) @ B goes
+    onto the precomputed base (a copy when keep: the kept one is still held for the replay)."""
 
     @staticmethod
     def forward(ctx, inputs, first, second, w, s, counts, offsets, transpose_b, block, scaling, base_box = None):
@@ -552,10 +542,7 @@ def fp8_keep_fold_enabled() -> bool:
 
 
 def _keep_then_fold(inputs, w, s, counts, transpose_b, block, keep_slot, proj):
-    """[keep, base] for _Fp8LoraFold inside an Unsloth checkpoint, else None (one folded kernel). The 16-bit
-    order (moe_gc_keep_base.kept_base_mm): the no-grad first pass runs the base GEMM alone, keeps it and adds the
-    LoRA onto a copy; the replay adds the LoRA onto the kept base. The base GEMM then runs twice per step (first
-    pass, dX) instead of three times (first pass, replay, dX)."""
+    """[keep, base] in a checkpoint, as in moe_gc_keep_base.kept_base_mm (16-bit); else None (one folded kernel)."""
     if (
         keep_slot is None or torch.compiler.is_compiling() or getattr(keep_slot.frame, "grad_forward", False)
         or not fp8_keep_fold_enabled()
@@ -612,8 +599,6 @@ def _probe(device):
 
 
 def fp8_fused_enabled(device) -> bool:
-    """CUDA sm89+ (native e4m3 converts) or sm80+ (software decode), not ROCm, Triton >= 3.1, self-checked once
-    per device."""
     if fp8_fused_mode() == "0" or triton is None or _FP8_DTYPE is None:
         return False
     if getattr(device, "type", None) != "cuda" or is_rocm_torch(torch):

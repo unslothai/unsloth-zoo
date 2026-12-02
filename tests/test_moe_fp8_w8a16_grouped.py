@@ -264,13 +264,11 @@ def test_lora_folded_into_the_fused_gemm_matches_the_separated_path(transpose_b)
 
 
 def test_launch_failure_latches_only_its_bucket_and_lora_rank(monkeypatch):
-    """A launch that fails for one rows-per-expert bucket (tile config) or LoRA rank keeps the dequant fallback for
-    that launch shape only; other buckets / ranks of the same stack still take the fused kernel."""
     import contextlib
     q, s = _quantize(4, 256, 256)
     counts = torch.tensor([4, 4, 4, 4], dtype = torch.int32)
     monkeypatch.setattr(F, "FAILED_SHAPES", {})
-    monkeypatch.setitem(F._CAPABILITY, None, (12, 0))  # sm120: two row buckets (<= 32 rows per expert, above)
+    monkeypatch.setitem(F._CAPABILITY, None, (12, 0))  # sm120: two row buckets (<= 32 rows per expert)
     monkeypatch.setattr(torch.cuda, "device", lambda *a, **k: contextlib.nullcontext())
     calls = {"launch": 0, "fallback": 0}
 
@@ -286,12 +284,11 @@ def test_launch_failure_latches_only_its_bucket_and_lora_rank(monkeypatch):
 
     monkeypatch.setattr(F, "_launch", launch)
     monkeypatch.setattr(F, "_fallback", fallback)
-    small = torch.randn(16, 256, dtype = torch.bfloat16)      # 4 rows per expert: fails
-    large = torch.randn(4 * 64, 256, dtype = torch.bfloat16)  # 64 rows per expert: other tile config
+    small = torch.randn(16, 256, dtype = torch.bfloat16)
+    large = torch.randn(4 * 64, 256, dtype = torch.bfloat16)
     F._grouped_eager(small, q, s, counts, True, (128, 128))
     F._grouped_eager(large, q, s, counts, True, (128, 128))
     assert calls["fallback"] == 1 and len(F.FAILED_SHAPES) == 1
-    # LoRA rank: r = 32 fails (BLOCK_K2 = 32); r = 16 is another launch and still runs fused.
     b32 = torch.randn(4, 32, 256, dtype = torch.bfloat16)
     F._grouped_eager(large, q, s, counts, True, (128, 128), torch.randn(256, 32, dtype = torch.bfloat16), b32)
     F._grouped_eager(large, q, s, counts, True, (128, 128), torch.randn(256, 16, dtype = torch.bfloat16), b32[:, :16])
@@ -301,9 +298,7 @@ def test_launch_failure_latches_only_its_bucket_and_lora_rank(monkeypatch):
 @needs_fused
 @pytest.mark.parametrize("transpose_b", [True, False])
 def test_folded_lora_keeps_the_base_for_the_checkpoint_replay(monkeypatch, transpose_b):
-    """Inside an Unsloth checkpoint the folded expert LoRA keeps the first pass's base output (the 16-bit keep-then-
-    fold order): the replay only adds the LoRA, so the base GEMM runs twice per step (first pass, dX), not three
-    times. The replay reproduces the first pass bit for bit, and the gradients equal the one-kernel fold's."""
+    """Keep-then-fold: 2 kernel launches per step, not 3, with the same grads as the one-kernel fold."""
     from unsloth_zoo.temporary_patches.moe_gc_keep_base import KeepSlot
 
     class Frame:
@@ -350,7 +345,7 @@ def test_folded_lora_keeps_the_base_for_the_checkpoint_replay(monkeypatch, trans
         out, left = F.fp8_block_base_and_lora(
             x, view, counts, offsets, transpose_b, (a, b, 2.0), keep_slot = KeepSlot(frame, 0, True, module), proj = "p",
         )
-        assert left is None and torch.equal(out, first)  # the replay reproduces the first pass
+        assert left is None and torch.equal(out, first)
         out.backward(gy)
         return out, (x.grad, a.grad, b.grad), launches["n"], F.FP8_FUSED_STATS["kept"] - kept
 
@@ -363,8 +358,6 @@ def test_folded_lora_keeps_the_base_for_the_checkpoint_replay(monkeypatch, trans
 
 
 def test_sm80_software_decode_is_exact_for_every_finite_code():
-    """sm80 has no e4m3 converts: the kernel decodes the uint8 codes itself (SW_FP8). Run the real kernel in the
-    Triton interpreter with an identity A, so the output is the decoded weight, and compare every finite code."""
     pytest.importorskip("triton")
     import subprocess, textwrap
     code = textwrap.dedent("""
