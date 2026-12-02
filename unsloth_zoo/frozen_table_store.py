@@ -70,6 +70,7 @@ import json
 import mmap
 import os
 import struct
+import sys
 import threading
 import warnings
 import weakref
@@ -682,6 +683,25 @@ def _available_host_bytes() -> int:
 
 
 _SMALL_TABLE_BYTES = 256 << 20
+# Stores resolved to "ram": their prefetched pages are reclaimable page cache, which free RAM does not subtract.
+_RAM_STORES = weakref.WeakSet()
+
+
+def _host_claims() -> Optional[int]:
+    """Host RAM already promised: bound "ram" tables, plus layers an offload_layers load has still to move to host
+    RAM. None while such a load has not sized itself yet."""
+    claimed = sum(int(s.nbytes) for s in list(_RAM_STORES))
+    swap = sys.modules.get("unsloth_zoo.block_swap")
+    to_come = getattr(swap, "host_bytes_to_come", None)
+    if to_come is not None:
+        try:
+            more = to_come()
+        except Exception:
+            more = 0
+        if more is None:
+            return None
+        claimed += int(more)
+    return claimed
 
 
 def resolve_frozen_table_mode(table_bytes: int, device: Optional[torch.device] = None, mode: Optional[str] = None) -> str:
@@ -701,7 +721,10 @@ def resolve_frozen_table_mode(table_bytes: int, device: Optional[torch.device] =
                 return "gpu"
     except Exception:
         pass
-    if table_bytes < 0.5 * _available_host_bytes():
+    # Each table alone used to be compared with free RAM: two engram tables of half of it each, or one beside an
+    # offloaded model's host copy, were all prefetched into the page cache.
+    claimed = _host_claims()
+    if claimed is not None and table_bytes + claimed < 0.5 * _available_host_bytes():
         return "ram"
     return "disk"
 
@@ -780,6 +803,8 @@ class FrozenTableStore:
                 decode = make_view_decode(only.st_dtype)
         self.decode = decode
         self.mode = resolve_frozen_table_mode(self.nbytes, device, mode)
+        if self.mode == "ram":
+            _RAM_STORES.add(self)
         self.reader = (reader or os.environ.get("UNSLOTH_FROZEN_TABLE_READER", "mmap")).strip().lower()
         if self.reader not in ("mmap", "pread"):
             raise ValueError(f"Unsloth: UNSLOTH_FROZEN_TABLE_READER must be mmap or pread, got {self.reader!r}.")
