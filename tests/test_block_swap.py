@@ -2783,3 +2783,23 @@ def test_load_layers_to_host_keeps_moved_layers_out_of_a_one_device_dispatch(mon
         mu.dispatch_model(model, device_map = {"": "cpu"})
         assert all(d == torch.float64 for d in seen[-1].values())
     assert "_apply" not in model.layers[moved].__dict__ and "_apply" not in model.per_layer.__dict__
+
+
+def _buffered_layer():
+    layer = nn.Sequential(nn.Linear(8, 8, bias = False), nn.Linear(8, 8, bias = False))
+    layer[0].register_buffer("input_permutation", torch.arange(8))
+    layer[1].register_buffer("input_permutation", torch.arange(8))
+    layer[1]._unsloth_host_kept = True
+    return layer
+
+
+def test_place_buffers_moves_a_swapped_layers_host_buffers_to_its_card():
+    """A GGUF linear's input permutation loaded on the host met cuda activations in index_select."""
+    layer = _buffered_layer()
+    _mod._place_buffers(layer, torch.device("cpu"))
+    assert layer[0].input_permutation.device.type == "cpu"
+    if not torch.cuda.is_available():
+        return
+    _mod._place_buffers(layer, torch.device("cuda", torch.cuda.current_device()))
+    assert layer[0].input_permutation.device.type == "cuda"
+    assert layer[1].input_permutation.device.type == "cpu"  # host-kept modules stay where they are
