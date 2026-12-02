@@ -83,6 +83,27 @@ def test_formula_path_splits_routed_experts(monkeypatch):
     assert two - one == pytest.approx(_routed_expert_bytes(_qwen3_30b_a3b()) / 2 / GB, rel = 1e-3)
 
 
+def test_uneven_split_charges_the_largest_rank(monkeypatch):
+    # vLLM's linear placement gives rank 0 ceil(128 / 3) = 43 experts, not 128 / 3.
+    assert vllm_utils._routed_expert_share(_qwen3_30b_a3b(), 3) == 43 / 128
+    kwargs = dict(account_for_gradients = False, enable_lora = False, cuda_graph_overhead = False,
+                  gpu_memory_utilization = 1.0)
+    one = _estimate(1, monkeypatch, **kwargs)[3]
+    three = _estimate(3, monkeypatch, **kwargs)[3]
+    routed = _routed_expert_bytes(_qwen3_30b_a3b())
+    assert three - one == pytest.approx(routed * (1 - 43 / 128) / GB, rel = 1e-3)
+
+
+def test_expert_lora_buffers_split_too(monkeypatch):
+    # vLLM's MoE LoRA stacks hold local_num_experts slices.
+    kwargs = dict(account_for_gradients = False, cuda_graph_overhead = False, gpu_memory_utilization = 1.0)
+    lora_gap = lambda ep: _estimate(ep, monkeypatch, **kwargs)[3] - \
+        _estimate(ep, monkeypatch, enable_lora = False, **kwargs)[3]
+    c = _qwen3_30b_a3b()
+    expert_lora = c.num_hidden_layers * c.num_experts * 16 * (2 * c.hidden_size + 3 * c.moe_intermediate_size) * 2
+    assert lora_gap(2) - lora_gap(1) == pytest.approx(expert_lora / 2 / GB, rel = 1e-2)
+
+
 def test_load_vllm_passes_the_ep_size_to_the_estimate():
     src = inspect.getsource(vllm_utils.load_vllm)
     sizing = src[src.index("approximate_vllm_memory_usage("):]

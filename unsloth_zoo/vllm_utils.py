@@ -4218,9 +4218,21 @@ def convert_vllm_to_huggingface(quant_state_dict, config, dtype = torch.float16,
 pass
 
 
+def _routed_expert_share(config, expert_parallel_size):
+    """Largest per-rank share of the routed experts under EP: vLLM's linear placement gives rank 0 ceil(E / ep)."""
+    ep = max(int(expert_parallel_size or 1), 1)
+    if ep == 1: return 1.0
+    for c in (config, getattr(config, "text_config", None)):
+        if c is None: continue
+        for key in ("num_experts", "num_local_experts", "n_routed_experts"):
+            n = _config_get(c, key)
+            if isinstance(n, int) and n > 0: return -(-n // ep) / n
+    return 1.0 / ep
+pass
+
+
 def vllm_weights_memory_usage(config, load_in_4bit = False, load_in_8bit = False, expert_parallel_size = 1):
     # Meta-device count, so MoE experts and vision towers are included; None = use the formula.
-    # expert_parallel_size > 1: each rank holds 1 / ep of the routed experts (shared experts stay whole).
     import fnmatch
     import transformers
     from accelerate import init_empty_weights
@@ -4288,7 +4300,7 @@ def vllm_weights_memory_usage(config, load_in_4bit = False, load_in_8bit = False
     unpacked_types = (torch.nn.Embedding, torch.nn.modules.conv._ConvNd)
     from transformers.pytorch_utils import Conv1D
     linear_types = (torch.nn.Linear, Conv1D)
-    ep = max(int(expert_parallel_size or 1), 1)
+    expert_share = _routed_expert_share(config, expert_parallel_size)
     weight_bytes, seen = 0, set()
     for module_name, module in meta_model.named_modules():
         for param_name, param in module.named_parameters(recurse = False):
@@ -4301,7 +4313,7 @@ def vllm_weights_memory_usage(config, load_in_4bit = False, load_in_8bit = False
             quantized = packable and "lm_head" not in name and not _skipped(name) \
                 and not any(x in "." + name + "." for x in keep_full)
             param_bytes = param.numel() * (quantized_bytes if quantized else 2)
-            if ep > 1 and ".experts." in "." + name: param_bytes = param_bytes / ep
+            if ".experts." in "." + name: param_bytes = param_bytes * expert_share
             weight_bytes += param_bytes
     del meta_model
     return int(weight_bytes)
@@ -4450,7 +4462,7 @@ def approximate_vllm_memory_usage(
     extra_weight_bytes = 0, # e.g. a speculative draft model's weights, inside the same gpu_memory_utilization
     max_num_batched_tokens = 8192, # chunked prefill budget; sliding-window layers keep window + 2x this
     tensor_parallel_size = 1, # per rank: 1 / tp of the weights, LoRA and KV heads
-    expert_parallel_size = 1, # per rank: 1 / ep of the routed experts (formula path; Unsloth's EP engine runs tp = 1)
+    expert_parallel_size = 1, # per rank: ceil(E / ep) routed experts and their LoRA (Unsloth's EP engine runs tp = 1)
 ):
     # All Unsloth Zoo code licensed under LGPLv3
     # Gets approximate max model length and max num sequences
@@ -4485,8 +4497,8 @@ def approximate_vllm_memory_usage(
     qkvo = q_size + kv_size + kv_size + q_size
     qkvo = qkvo * hd
     if is_moe:
-        ep  = max(int(expert_parallel_size or 1), 1)
-        mlp = n_experts * (hd * moe_size) * 3 / ep + (hd * shared_size) * 3 + hd * n_experts
+        local_experts = n_experts * _routed_expert_share(config, expert_parallel_size)
+        mlp = local_experts * (hd * moe_size) * 3 + (hd * shared_size) * 3 + hd * n_experts
         # enable_moe_block, not intermediate_size: Qwen3-MoE's leftover one builds no dense MLP.
         dense_size = _config_get(config, "intermediate_size")
         if _config_get(config, "enable_moe_block", False) and dense_size is not None:
@@ -4503,8 +4515,8 @@ def approximate_vllm_memory_usage(
     mlp_B  = max_lora_rank * (mlp_size + mlp_size) + max_lora_rank * hd
     if is_moe:
         # Stacked expert LoRA: A gate_up (E*r, H), down (E*r, I); B (2I, E*r), (H, E*r).
-        mlp_A = n_experts * max_lora_rank * (hd + moe_size)
-        mlp_B = n_experts * max_lora_rank * (moe_size + moe_size + hd)
+        mlp_A = local_experts * max_lora_rank * (hd + moe_size)
+        mlp_B = local_experts * max_lora_rank * (moe_size + moe_size + hd)
         dense_sizes = [shared_size]
         if _config_get(config, "enable_moe_block", False):
             dense_sizes.append(_config_get(config, "intermediate_size") or 0)
