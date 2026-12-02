@@ -412,6 +412,24 @@ def _patch_cpu_autocast_cache(trainer_cls):
     trainer_cls.autocast_smart_context_manager = autocast_smart_context_manager
 
 
+def _float32_lora_without_sr(model, optimizer):
+    """bf16 adapters back to float32 before the optimizer holds state, when it cannot round them stochastically."""
+    target = None
+    for candidate in (model, getattr(model, "base_model", None)):
+        if candidate is not None and vars(candidate).get("_unsloth_cpu_lora_dtype", None) == torch.bfloat16:
+            target = candidate
+            break
+    if target is None or getattr(optimizer, "state", None):
+        return 0
+    from .loader import _cast_lora_adapters
+    count = _cast_lora_adapters(model, torch.float32)
+    target._unsloth_cpu_lora_dtype = None
+    if count:
+        print(f"Unsloth (CPU): {type(optimizer).__name__} cannot round bfloat16 updates stochastically here, so the "
+              f"{count} LoRA weights train in float32 (lora_dtype = torch.bfloat16 needs torch AdamW).")
+    return count
+
+
 def _patch_cpu_bf16_stochastic_rounding(trainer_cls):
     """bfloat16 weights (full finetuning when float32 master weights do not fit, or a bfloat16 dtype asked for) take
     stochastically rounded AdamW updates instead of round to nearest, which drops updates below half a weight's
@@ -425,13 +443,16 @@ def _patch_cpu_bf16_stochastic_rounding(trainer_cls):
         optimizer = original(self, *args, **kwargs)
         from .stochastic_rounding import cpu_bf16_stochastic_rounding_enabled, enable_cpu_bf16_stochastic_rounding
         inner = getattr(optimizer, "optimizer", optimizer)  # accelerate's wrapper, when already prepared
-        if cpu_bf16_stochastic_rounding_enabled() and enable_cpu_bf16_stochastic_rounding(
-                inner, seed = getattr(self.args, "seed", 3407)):
+        installed = cpu_bf16_stochastic_rounding_enabled() and enable_cpu_bf16_stochastic_rounding(
+            inner, seed = getattr(self.args, "seed", 3407))
+        if installed:
             if not getattr(type(self), "_unsloth_cpu_sr_printed", False):
                 type(self)._unsloth_cpu_sr_printed = True
                 print("Unsloth (CPU): bfloat16 weights take stochastically rounded AdamW updates, so updates "
                       "below a weight's bfloat16 spacing are kept on average. "
                       "UNSLOTH_BF16_STOCHASTIC_ROUNDING=0 rounds to nearest.")
+        else:
+            _float32_lora_without_sr(getattr(self, "model", None), inner)
         return optimizer
 
     create_optimizer._unsloth_cpu = True

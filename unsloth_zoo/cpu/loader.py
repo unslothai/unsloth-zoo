@@ -947,8 +947,8 @@ def _disable_bnb_cpu_weight_packing(model):
 
 
 def _cpu_lora_dtype(lora_dtype):
-    """None / float32 keep float32 adapters. bfloat16 is refused: the CPU trainers lack the GPU route's
-    stochastic rounding, so small updates would round away."""
+    """None / float32 -> None (float32 adapters). bfloat16 relies on the CPU AdamW's stochastic rounding: refused
+    when it is turned off, since round to nearest drops small updates."""
     if lora_dtype is None:
         return None
     value = lora_dtype
@@ -958,12 +958,27 @@ def _cpu_lora_dtype(lora_dtype):
     if value == torch.float32:
         return None
     if value == torch.bfloat16:
-        raise ValueError(
-            "Unsloth: lora_dtype = torch.bfloat16 is not supported on the CPU backend: bfloat16 adapters need the GPU "
-            "trainer's stochastic rounding, without which small updates are lost. Leave lora_dtype unset (float32 "
-            "adapters) on CPU."
-        )
+        from .stochastic_rounding import cpu_bf16_stochastic_rounding_enabled
+        if not cpu_bf16_stochastic_rounding_enabled():
+            raise ValueError(
+                "Unsloth: lora_dtype = torch.bfloat16 on CPU needs stochastically rounded AdamW updates, which "
+                "UNSLOTH_BF16_STOCHASTIC_ROUNDING=0 turns off; round to nearest would drop small updates. Unset it "
+                "or leave lora_dtype unset (float32 adapters)."
+            )
+        return torch.bfloat16
     raise ValueError(f"Unsloth: lora_dtype must be None, torch.float32 or torch.bfloat16, not {lora_dtype!r}.")
+
+
+def _cast_lora_adapters(model, dtype):
+    """In place (same Parameter objects, so an optimizer holding them stays valid)."""
+    count = 0
+    for name, param in model.named_parameters():
+        if param.requires_grad and param.is_floating_point() and param.dtype != dtype and \
+                any(key in name for key in (".lora_A.", ".lora_B.", ".lora_embedding_A.", ".lora_embedding_B.",
+                                            ".lora_magnitude_vector.")):
+            param.data = param.data.to(dtype)
+            count += 1
+    return count
 
 
 class FastCPUModel:
@@ -1298,7 +1313,7 @@ class FastCPUModel:
         from peft import LoraConfig, PeftModel, get_peft_model
 
         # Raises before PEFT touches the model.
-        _cpu_lora_dtype(kwargs.pop("lora_dtype", None))
+        lora_dtype = _cpu_lora_dtype(kwargs.pop("lora_dtype", None))
         if isinstance(model, PeftModel):
             # Reloaded LoRA checkpoint: a second get_peft_model would reset the saved adapter weights.
             _print("this model already has LoRA adapters, keeping them.")
@@ -1376,6 +1391,15 @@ class FastCPUModel:
             model.enable_input_require_grads()
         peft_model = get_peft_model(model, config)
         _frozen_bf16_for(peft_model, training = True)  # after PEFT froze the base weights
+        if lora_dtype is not None:
+            weights = next((p for p in model.parameters() if p.is_floating_point()), None)
+            if weights is None or weights.dtype != lora_dtype:
+                _print(f"lora_dtype = {lora_dtype} needs a model loaded in that dtype (it is "
+                       f"{getattr(weights, 'dtype', None)}), keeping float32 adapters.")
+            else:
+                _cast_lora_adapters(peft_model, lora_dtype)
+                # The trainer upcasts them again if its optimizer cannot round stochastically.
+                peft_model._unsloth_cpu_lora_dtype = lora_dtype
         if max_seq_length is not None:
             peft_model.max_seq_length = max_seq_length
         FastCPUModel._attach(peft_model)
