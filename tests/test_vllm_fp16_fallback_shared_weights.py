@@ -14,9 +14,8 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""fast_inference on a GPU without bf16 (T4, V100) for a FORCE_FLOAT32 family (glm4_moe here): the loader asks
-for bf16, load_vllm runs fp16, and the rebuilt training model must keep vLLM's fp16 tensors (experts included)
-instead of a bf16 copy that the forced float32 pass casts back to fp16 as a second, unshared copy."""
+"""FORCE_FLOAT32 family on a GPU without bf16: the loader asks for bf16, vLLM runs fp16, and the rebuilt
+model must keep vLLM's fp16 tensors instead of a second, unshared copy."""
 
 import os
 import sys
@@ -42,7 +41,6 @@ def _tiny_glm4_moe():
     )
     torch.manual_seed(0)
     hf = transformers.Glm4MoeForCausalLM(config).to(torch.float16)
-    # What get_vllm_state_dict hands over: vLLM's own fp16 tensors.
     quant_state_dict = {k: v.detach().clone() for k, v in hf.state_dict().items() if "rotary_emb" not in k}
     return config, quant_state_dict
 
@@ -54,7 +52,6 @@ def test_bf16_request_over_vllm_fp16_keeps_every_weight_shared(monkeypatch):
     monkeypatch.setattr(vllm_utils, "DEVICE_TYPE", "cuda")
     monkeypatch.setattr(vllm_utils, "get_target_device", lambda *a, **k: "cpu")
     config, quant_state_dict = _tiny_glm4_moe()
-    # FastModel: FORCE_FLOAT32 turned the fp16 request into a bf16 load (load_vllm then fell back to fp16).
     model = vllm_utils.convert_vllm_to_huggingface(quant_state_dict, config, dtype = torch.bfloat16)
     model, _ = patch_model_and_tokenizer(
         model, None, downcast_rope = False, fix_embeddings = False,
