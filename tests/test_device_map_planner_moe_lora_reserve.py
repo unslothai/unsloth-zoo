@@ -99,10 +99,8 @@ def t4_moe(monkeypatch):
                        offload_embedding = True)
 
 
-# Swapped layers per pool mode. Per-layout pools (one per signature, about ten slots) are the measured case: 20
-# swapped layers trained at sequence 512 with a 12.06 GB peak of the T4's 14.56 GiB, and 1024 needs one more.
-# unsloth_zoo #3080 lets the five near-equal signatures share one 3-slot pool, which frees about 3.4 GiB, so seven
-# more layers stay resident at the same total.
+# "0" (per-layout pools) is the measured case: 20 swapped layers trained at seq 512 with a 12.06 GB peak on a T4.
+# "1" (#3080 shared 3-slot pool) frees ~3.4 GiB, so seven more layers stay resident.
 _SWAPPED = {"1": {512: 13, 1024: 14}, "0": {512: 20, 1024: 21}}
 
 
@@ -131,8 +129,7 @@ def test_lora_state_is_charged_at_adamw_8bit_rates(t4_moe):
 
 
 def test_32bit_adamw_reserve_still_refuses(t4_moe, monkeypatch):
-    # The same card with the 32-bit AdamW reserve passed explicitly: with per-layout pools no count fits, and the
-    # plan says so; the shared pool's 3.4 GiB lets it fit only by swapping all but one layer.
+    # 32-bit AdamW reserve: per-layout pools fit no count; the shared pool fits by swapping all but one layer.
     model, kw = t4_moe
     from unsloth_zoo.block_swap import estimate_training_reserve_bytes, find_decoder_layers, lora_param_count
     params = lora_param_count(find_decoder_layers(model), 16)
