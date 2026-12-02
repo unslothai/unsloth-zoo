@@ -382,7 +382,12 @@ class UnslothFusedLoss(torch.autograd.Function):
 
         grad_inputs = None
         if compute_gradients:
-            grad_inputs = torch.empty_like(hidden_states, device = device) if not overwrite else hidden_states
+            # contiguous_format: empty_like would keep a transposed hidden view's strides and break grad_inputs.view(-1, hd).
+            if overwrite and hidden_states.is_contiguous():
+                grad_inputs = hidden_states
+            else:
+                overwrite = False
+                grad_inputs = torch.empty_like(hidden_states, device = device, memory_format = torch.contiguous_format)
         # Summing per-chunk half precision grads in half rounds once per chunk; at 16 chunks the bias grad is 2-15x further from an fp64 oracle than unfused.
         grad_lm_head = torch.zeros_like(
             lm_head_weight, device = device,
