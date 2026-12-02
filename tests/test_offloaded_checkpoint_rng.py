@@ -167,7 +167,6 @@ def test_offloaded_replay_keeps_the_forward_dtype(offload_module, dtype):
 
 
 def test_plain_shim_replays_the_cuda_dropout_mask():
-    """unsloth_gradient_checkpoint stashes the CUDA RNG too, so the recompute draws the forward's mask."""
     from unsloth_zoo import gradient_checkpointing as gc_module
     device = torch.device("cuda")
     expected = _run(_pristine_checkpoint(), {}, device)
@@ -181,5 +180,4 @@ def test_plain_shim_replays_the_cuda_dropout_mask():
     torch.manual_seed(99)
     torch.cuda.manual_seed_all(99)
     gc_module.unsloth_gradient_checkpoint(_block, hidden, side, use_reentrant = True)
-    # The recompute runs on a forked stream: the surrounding CUDA RNG is where the forward left it.
     assert torch.equal(torch.cuda.get_rng_state(), after_backward)

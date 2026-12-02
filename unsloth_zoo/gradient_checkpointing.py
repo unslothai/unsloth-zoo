@@ -1347,7 +1347,6 @@ pass
 
 
 class _Unsloth_Gradient_Checkpointer_No_RNG(Unsloth_Gradient_Checkpointer):
-    """unsloth_gradient_checkpoint(..., preserve_rng_state = False): skip the RNG stash, as torch does."""
     @staticmethod
     @torch_amp_custom_fwd
     def forward(ctx, forward_function, hidden_states, *args):
@@ -1357,7 +1356,6 @@ pass
 
 
 def _stash_checkpoint_rng(args):
-    """CPU + device RNG states at forward time, as UnslothCheckpointFunction / torch's checkpoint stash them."""
     cuda_devices = _cuda_tensor_arg_devices(args)
     device_type = "cuda" if cuda_devices is not None else _infer_device_type(*args)
     devices, states = [], []
@@ -1374,7 +1372,6 @@ pass
 
 @contextmanager
 def _replay_checkpoint_rng(stash):
-    """Run the recompute on the forward's RNG, then restore the surrounding state."""
     if stash is None:
         yield
         return

@@ -155,8 +155,7 @@ def _recompute_body(block, inner, *args, **kwargs):
         return inner(*args, **kwargs)
     with_kwargs = block._forward_pre_hooks_with_kwargs
     pre_hooks = tuple(_hooks(block, "forward_pre_hooks"))
-    # The forward ran its pre-hooks before checkpoint stashed the RNG; replaying them on the restored state
-    # would shift the body's dropout masks if a hook draws random numbers, so isolate their draws.
+    # Forward ran pre-hooks before the RNG stash; isolate their draws so replay can't shift the body's dropout.
     with _isolated_rng(args, kwargs) if pre_hooks else contextlib.nullcontext():
         for hook_id, hook in pre_hooks:
             hook(block, args, kwargs) if hook_id in with_kwargs else hook(block, args)
@@ -171,7 +170,7 @@ def _recompute_body(block, inner, *args, **kwargs):
 
 
 def _isolated_rng(args, kwargs):
-    # Same device set torch's checkpoint forks; compiled recompute cannot fork, and runs no hooks there anyway.
+    # Forks the devices torch's checkpoint forks; skipped under compile, which can't fork and runs no hooks.
     if torch.compiler.is_compiling():
         return contextlib.nullcontext()
     flat = (*args, *kwargs.values())

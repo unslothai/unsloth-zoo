@@ -360,8 +360,6 @@ class _DropoutBlock(nn.Module):
 
 @pytest.mark.parametrize("use_reentrant", [False, True])
 def test_a_random_drawing_pre_hook_does_not_shift_the_replayed_dropout(use_reentrant):
-    """The forward runs pre-hooks before checkpoint stashes the RNG, so a replayed hook must not consume
-    draws from the restored state, or the recompute redraws a different dropout mask."""
     def noisy(module, args):
         torch.rand(1)
 

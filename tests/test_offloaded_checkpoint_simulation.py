@@ -290,11 +290,9 @@ def test_offloaded_shim_now_agrees_with_unsloth_checkpoint(gc_module):
 
 
 def test_plain_shim_preserves_rng_state_like_torch(gc_module):
-    """unsloth_gradient_checkpoint replays the forward's dropout mask, as torch's checkpoint does by default."""
     reference = _rng_run(pristine())
     for got, want in zip(_rng_run(gc_module.unsloth_gradient_checkpoint), reference):
         torch.testing.assert_close(got, want)
-    # The surrounding RNG stream continues as if the recompute never drew.
     torch.manual_seed(5)
     h = torch.randn(4, 16, requires_grad = True)
     out = gc_module.unsloth_gradient_checkpoint(
@@ -306,7 +304,6 @@ def test_plain_shim_preserves_rng_state_like_torch(gc_module):
 
 
 def test_plain_shim_preserve_rng_state_false_redraws(gc_module):
-    """preserve_rng_state=False keeps the old cheaper behaviour: no stash, the recompute redraws."""
     torch.manual_seed(808)
     h = torch.randn(4, 16, requires_grad = True)
     block = lambda a: torch.nn.functional.dropout(a * 1.5, p = 0.3, training = True)
