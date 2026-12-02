@@ -303,6 +303,10 @@ modifications =
       num_stages=1 and an early_config_prune keeps only the single-stage configs
       in that case and only the multi-stage ones everywhere else, so every other
       GPU / dtype / K autotunes over the same candidates as before.
+    - Backported fla PR #1930 in modules/fused_norm_gate.py (+ inline "Unsloth:
+      backported from fla PR #1930" comment): layer_norm_gated_bwd allocates dg
+      with g's dtype, so with residual_in_fp32 / an fp32 gate the gate gradient is
+      no longer rounded to x's dtype (bf16) before it returns to autograd.
     - Dropped fla/ops/gated_delta_rule/naive.py (the only einops dependency; the
       reference implementation is unused on the fast path).
     - Dropped the three heavy tilelang kernel files
