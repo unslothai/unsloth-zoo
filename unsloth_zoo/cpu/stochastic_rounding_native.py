@@ -359,13 +359,9 @@ def _windows_commands():
 
 
 def _windows_rocm_torch():
-    """ROCm torch on Windows (AMD gfx1151 wheels, torch 2.11.0+rocm7.14.0): its c10.lib does not export
-    c10::ValueError(SourceLocation, std::string), which the inline InlineMultiStreamGuard the ATen headers
-    instantiate references, so the MSVC link fails with LNK1120. The eager step is the route there."""
-    try:
-        from unsloth_zoo.rocm_build import is_rocm_torch
-    except Exception:
-        return bool(getattr(torch.version, "hip", None))
+    """ROCm torch on Windows (torch 2.11.0+rocm7.14.0): its c10.lib lacks c10::ValueError(SourceLocation,
+    std::string), which the ATen headers' inline InlineMultiStreamGuard references, so the MSVC link fails (LNK1120)."""
+    from unsloth_zoo.rocm_build import is_rocm_torch
     return is_rocm_torch(torch)
 
 
@@ -512,7 +508,7 @@ def _load():
         path = os.path.join(root, f"unsloth_cpu_sr_{key}.{'dll' if os.name == 'nt' else 'so'}")
         if not _owned_regular_file(path):
             if os.name == "nt" and _windows_rocm_torch():
-                return None  # the ROCm Windows wheel's c10.lib lacks a symbol the headers need: eager by design
+                return None
             if os.name == "nt" and _msvc_env() is None:
                 return None  # most Windows machines: the eager step is the expected route, nothing to report
             print("Unsloth: building the native CPU stochastic rounding step (once per machine, under a minute).")

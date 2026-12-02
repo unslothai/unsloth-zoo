@@ -1253,7 +1253,6 @@ def _install_gdn_backend():
 # float32 calls leave fla: they take transformers' pure-torch chunked reference. Never on CUDA.
 _ROCM_FP32_TORCH_PATH_GFX = "gfx11"
 _ROCM_FP32_MARK = "_unsloth_rocm_fp32_torch_path"
-_CPU_TORCH_MARK_NAME = "_unsloth_cpu_torch_path"  # _CPU_TORCH_MARK, defined with the CPU router below
 _rocm_fp32_state = {"arch": {}, "reference": None, "recurrent_reference": None, "calls": 0, "logged": False}
 
 
@@ -1453,14 +1452,12 @@ def _make_rocm_fp32_chunk_gated_delta_rule(original):
         return _rocm_fp32_chunk_gated_delta_rule(**a, **extra)
 
     setattr(chunk_gated_delta_rule, _ROCM_FP32_MARK, "torch")
-    # functools.wraps copied the wrapped function's __dict__: a CPU router's mark there would make
-    # _install_cpu_torch_path take this wrapper for its own router and skip the CPU route.
-    chunk_gated_delta_rule.__dict__.pop(_CPU_TORCH_MARK_NAME, None)
+    # functools.wraps copied a CPU router's mark: left here, _install_cpu_torch_path would skip the CPU route.
+    chunk_gated_delta_rule.__dict__.pop(_CPU_TORCH_MARK, None)
     return chunk_gated_delta_rule
 
 
 def _wrapped_chain_has(fn, mark):
-    """True when ``fn`` or a function it wraps (``__wrapped__`` chain) carries ``mark``."""
     seen = set()
     while fn is not None and id(fn) not in seen:
         seen.add(id(fn))
@@ -1529,7 +1526,7 @@ def _install_rocm_fp32_torch_path(torch_mod=None):
     original = getattr(package, "chunk_gated_delta_rule", None) if package is not None else None
     if original is None:
         return False
-    # Installed already, possibly under the CPU router a later install put outermost: never stack a second one.
+    # Possibly under the CPU router a later install put outermost.
     if _wrapped_chain_has(original, _ROCM_FP32_MARK):
         return True
     try:

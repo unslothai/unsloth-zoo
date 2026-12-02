@@ -467,10 +467,8 @@ def test_rocm_gfx11_repeated_install_keeps_one_wrapper_and_cpu_calls_compile(mon
     while fn is not None:
         chain.append(fn)
         fn = getattr(fn, "__wrapped__", None)
-    # CPU router (traceable) outermost, then the ROCm fp32 wrapper (compiler-disabled), then fla's entry point.
     assert getattr(chain[0], fla_vendor._CPU_TORCH_MARK, None) == "torch"
     assert not getattr(chain[0], "_torchdynamo_disable", False)
-    assert sum(getattr(f, fla_vendor._ROCM_FP32_MARK, None) == "torch" for f in chain) >= 1
     rocm = [i for i, f in enumerate(chain) if f.__dict__.get(fla_vendor._ROCM_FP32_MARK) == "torch"]
     assert rocm and min(rocm) > 0, [getattr(f, "__name__", f) for f in chain]
     assert sum(f.__dict__.get(fla_vendor._CPU_TORCH_MARK) == "torch" for f in chain) == 1
