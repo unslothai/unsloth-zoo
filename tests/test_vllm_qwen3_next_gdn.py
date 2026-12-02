@@ -14,10 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Qwen3-Next fast_inference vLLM-to-HF extraction on CPU. vLLM loads Qwen3-Next's in_proj_qkvz / in_proj_ba as one
-shard each, in the checkpoint's per key head group interleave (vLLM >= 0.17 a single output_sizes entry, older vLLM
-a plain ColumnParallelLinear on Qwen3NextGatedDeltaNet). HF's Qwen3NextGatedDeltaNet uses the same fused tensors, so
-they must be aliased whole, not split into Qwen3.5's in_proj_qkv / in_proj_z / in_proj_b / in_proj_a."""
+"""Qwen3-Next vLLM-to-HF GDN extraction: fused in_proj_qkvz / in_proj_ba are aliased whole, not split as in Qwen3.5."""
 
 import os
 import sys
@@ -53,7 +50,6 @@ class _Linear(torch.nn.Module):
 
 
 def _vllm_gdn(hf, cls_name = "QwenGatedDeltaNetAttention", interleaved = True):
-    """vLLM's GDN at TP = 1 holding the checkpoint tensors as it loads them for Qwen3-Next."""
     gdn = type(cls_name, (torch.nn.Module,), {})()
     if interleaved is not None:
         gdn.gqa_interleaved_layout = interleaved
@@ -98,7 +94,6 @@ def test_qwen3_next_gdn_aliases_fused_projections(vllm_version):
 
 
 def test_qwen3_5_gdn_still_split():
-    """Qwen3.5 (gqa_interleaved_layout False, four output_sizes) keeps the q, k, v, z / b, a split."""
     from unsloth_zoo.empty_model import extract_gdn_layers
     _, _, hf = _hf_gdn()
     gdn = _vllm_gdn(hf, interleaved = False)

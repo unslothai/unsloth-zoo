@@ -2256,9 +2256,8 @@ def _dequantize_bnb_shards(raw_weight, weight, quant_states, total_rows):
 
 
 def _gdn_is_qwen3_next_layout(gdn):
-    """Qwen3-Next keeps in_proj_qkvz / in_proj_ba as the checkpoint's fused tensors, interleaved per key head
-    group, which HF's Qwen3NextGatedDeltaNet uses as is. Qwen3.5 splits them into q, k, v, z / b, a."""
-    interleaved = getattr(gdn, "gqa_interleaved_layout", None)  # vLLM >= 0.20: shared GDN class
+    """Qwen3-Next keeps in_proj_qkvz / in_proj_ba fused and interleaved per key head group, as HF does."""
+    interleaved = getattr(gdn, "gqa_interleaved_layout", None)  # vLLM >= 0.19
     if interleaved is not None:
         return bool(interleaved)
     return type(gdn).__name__ == "Qwen3NextGatedDeltaNet"  # older vLLM: Qwen3.5 subclasses it under its own name
@@ -2286,7 +2285,7 @@ def extract_gdn_layers(gdn_module, prefix, state_dict, quant_state_dict, get_sta
             logger.warning(f"Unsloth: could not expand quant_state for {name}: {e}")
 
     if hasattr(gdn, "in_proj_qkvz") and _gdn_is_qwen3_next_layout(gdn):
-        # Alias vLLM's tensors whole: splitting would break the per group interleave HF expects.
+        # Alias whole: splitting breaks the per group interleave.
         for name in ("in_proj_qkvz", "in_proj_ba"):
             layer = getattr(gdn, name)
             layer = getattr(layer, "base_layer", layer)
