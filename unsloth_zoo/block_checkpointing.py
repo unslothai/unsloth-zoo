@@ -154,8 +154,11 @@ def _recompute_body(block, inner, *args, **kwargs):
     if block.__dict__.get(_FORWARD):
         return inner(*args, **kwargs)
     with_kwargs = block._forward_pre_hooks_with_kwargs
-    for hook_id, hook in _hooks(block, "forward_pre_hooks"):
-        hook(block, args, kwargs) if hook_id in with_kwargs else hook(block, args)
+    pre_hooks = tuple(_hooks(block, "forward_pre_hooks"))
+    # Forward ran pre-hooks before the RNG stash; isolate their draws so replay can't shift the body's dropout.
+    with _isolated_rng(args, kwargs) if pre_hooks else contextlib.nullcontext():
+        for hook_id, hook in pre_hooks:
+            hook(block, args, kwargs) if hook_id in with_kwargs else hook(block, args)
     output = inner(*args, **kwargs)
     from torch.nn.modules import module
 
@@ -164,6 +167,16 @@ def _recompute_body(block, inner, *args, **kwargs):
     for hook_id, hook in _hooks(block, "forward_hooks"):
         hook(block, args, kwargs, output) if hook_id in with_kwargs else hook(block, args, output)
     return output
+
+
+def _isolated_rng(args, kwargs):
+    # Forks the devices torch's checkpoint forks; skipped under compile, which can't fork and runs no hooks.
+    if torch.compiler.is_compiling():
+        return contextlib.nullcontext()
+    flat = (*args, *kwargs.values())
+    device_type = torch.utils.checkpoint._infer_device_type(*flat)
+    devices, _ = torch.utils.checkpoint.get_device_states(*flat)
+    return torch.random.fork_rng(devices = devices, device_type = device_type)
 
 
 class _CheckpointedForward:
