@@ -1739,9 +1739,9 @@ def grpo_compute_loss(
         # Keep expm1 finite, then cap the final KL term (TRL does not clamp).
         kl_log_ratio = torch.clamp(ref - new, min = -20.0, max = 20.0)
         kl_i = torch.expm1(kl_log_ratio) - kl_log_ratio
-        # TRL order: pre-clamp non-detached coef_1, before the loss_type dispatch.
+        # TRL #8664: pre-clamp non-detached per-token ratio at any level, before the loss_type dispatch.
         if use_bias_correction_kl:
-            kl_i = kl_i * coef_1
+            kl_i = kl_i * (coef_1 if importance_sampling_level == "token" else torch.exp(ratio_log_ratio))
         # Clamp after correction so a saturated KL also stops the ratio's gradient.
         kl_i = torch.clamp(kl_i, min = -10.0, max = 10.0)
     else:
