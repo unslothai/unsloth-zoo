@@ -277,9 +277,7 @@ def _frozen_bf16_wanted(frozen_env):
 
 
 def _unquantized_load_dtype(model_name, dtype, auto_dtype, frozen_env, config = None, **kwargs):
-    """(dtype, frozen_mixed) of a 16-bit fallback, as the load decides it: "auto" keeps the checkpoint's dtype (float16
-    moves to ``dtype``); frozen bf16 storage keeps a bf16 checkpoint's projections bf16, the rest float32."""
-    if auto_dtype:  # an explicit config's dtype is what "auto" loads
+    if auto_dtype:
         stored = _config_dtype(config) if config is not None else _checkpoint_dtype(model_name, **kwargs)
         return (stored if stored is not None and stored != torch.float16 else dtype), False
     if dtype == torch.float32 and _frozen_bf16_wanted(frozen_env) \
@@ -289,9 +287,7 @@ def _unquantized_load_dtype(model_name, dtype, auto_dtype, frozen_env, config = 
 
 
 def _fallback_weight_bytes(model_name, dtype, frozen_mixed, token, revision, trust_remote_code, /, **kwargs):
-    """(bytes of the weights a 16-bit fallback holds, free RAM), the size None when unknown. Counted on the class the
-    load builds, on the meta device, from the config it reads (an explicit config, else the checkpoint's with the
-    load's overrides): the dense formula overestimates non-gated MLPs (OPT, Bloom), so it must not gate a refusal."""
+    """Count the built model's weights: the dense formula overestimates non-gated MLPs (OPT, Bloom)."""
     available = available_ram()
     try:
         from transformers import AutoConfig, AutoModelForCausalLM, PretrainedConfig
@@ -318,7 +314,6 @@ def _fallback_weight_bytes(model_name, dtype, frozen_mixed, token, revision, tru
 
 def _no_cpu_4bit_message(model_name, dtype, frozen_mixed, token, revision, trust_remote_code, refuse = True, /,
                          **kwargs):
-    """Return the message for why 4-bit is off; raise if the 16-bit weights exceed free RAM."""
     import importlib.util
     if os.environ.get("UNSLOTH_CPU_LOAD_IN_4BIT", "").strip().lower() in ("0", "false", "no", "off"):
         why = "UNSLOTH_CPU_LOAD_IN_4BIT=0 turns 4-bit off"
@@ -1177,8 +1172,7 @@ class FastCPUModel:
                 config = kwargs.get("config"), token = token, revision = revision,
                 trust_remote_code = trust_remote_code, **probe_kwargs,
             )
-            # The model load's kwargs: an explicit config or overrides (num_hidden_layers = ...) size what loads. A
-            # caller's quantization_config still quantizes that load, so no unquantized-size refusal.
+            # Sized by the load's kwargs; a caller's quantization_config still quantizes, so never refuse on size.
             _print(_no_cpu_4bit_message(model_name, load_dtype, frozen_mixed, token, revision, trust_remote_code,
                                         not user_quantization, **kwargs))
             use_4bit = False

@@ -299,8 +299,6 @@ def test_16bit_weight_bytes_reads_the_config(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("frozen_env, loads", [("", True), ("0", False)])
 def test_no_bf16_cpu_sizes_frozen_storage_as_it_loads(tmp_path, monkeypatch, frozen_env, loads):
-    # No native bf16: frozen storage keeps a bf16 checkpoint's projections bf16 and the rest float32. Free RAM between
-    # that and all-float32 loads; UNSLOTH_CPU_FROZEN_BF16=0 loads float32, which does not fit.
     import torch
     from unsloth_zoo.cpu import loader
 
@@ -336,7 +334,7 @@ def _refusal_setup(monkeypatch, available):
 
 
 def test_refusal_counts_a_non_gated_mlp_exactly(tmp_path, monkeypatch):
-    # OPT has two MLP projections: the dense formula's three overestimate it, so the refusal counts the built class.
+    # OPT has two MLP projections, not the dense formula's three: count the built model instead.
     import torch
     import transformers
 
@@ -357,7 +355,6 @@ def test_refusal_counts_a_non_gated_mlp_exactly(tmp_path, monkeypatch):
 
 
 def test_auto_dtype_sizes_the_checkpoints_float32(tmp_path, monkeypatch):
-    # dtype = "auto" keeps a float32 checkpoint in float32, even where bfloat16 is native.
     import transformers
 
     path = _write(tmp_path, torch_dtype = "float32")
@@ -370,7 +367,6 @@ def test_auto_dtype_sizes_the_checkpoints_float32(tmp_path, monkeypatch):
 
 
 def test_refusal_sizes_the_loads_config_overrides(tmp_path, monkeypatch):
-    # num_hidden_layers = 1 on a 4-layer checkpoint fits; the checkpoint's own config would not.
     import torch
     from unsloth_zoo.cpu import loader
 
@@ -386,7 +382,6 @@ def test_refusal_sizes_the_loads_config_overrides(tmp_path, monkeypatch):
 
 
 def test_a_caller_quantization_config_is_never_refused_on_unquantized_size(tmp_path, monkeypatch):
-    # The caller's config still quantizes the load: its unquantized size decides nothing.
     import torch
     import transformers
 
@@ -397,7 +392,6 @@ def test_a_caller_quantization_config_is_never_refused_on_unquantized_size(tmp_p
 
 
 def test_auto_dtype_reads_an_explicit_configs_dtype(tmp_path, monkeypatch):
-    # dtype = "auto" with an explicit bfloat16 config over a float32 checkpoint loads bfloat16.
     import torch
     import transformers
 
