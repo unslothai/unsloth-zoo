@@ -175,6 +175,7 @@ _GUARDED = (
     "unsloth_zoo/mxfp4_gemm.py",
     "unsloth_zoo/packed_experts.py",
     "unsloth_zoo/rl_replacements.py",
+    "unsloth_zoo/rocm_blas.py",
     "unsloth_zoo/rocm_flex_static.py",
     "unsloth_zoo/saved_attention.py",
     "unsloth_zoo/score_centering.py",

@@ -108,10 +108,14 @@ class _Pref:
 def _fake_torch(arch, hip = "7.13.99004", version = "2.11.0+rocm7.13.0", sticky = True):
     pref = _Pref(sticky)
     calls = pref.calls
+    archs = (arch,) if isinstance(arch, str) else tuple(arch)
     torch = types.SimpleNamespace(
         __version__ = version,
         version = types.SimpleNamespace(hip = hip),
-        cuda = types.SimpleNamespace(get_device_properties = lambda i: types.SimpleNamespace(gcnArchName = arch + ":sramecc-:xnack-")),
+        cuda = types.SimpleNamespace(
+            device_count = lambda: len(archs),
+            get_device_properties = lambda i: types.SimpleNamespace(gcnArchName = archs[i] + ":sramecc-:xnack-"),
+        ),
         backends = types.SimpleNamespace(cuda = types.SimpleNamespace(preferred_blas_library = pref)),
     )
     return torch, calls
@@ -155,7 +159,7 @@ def test_apply_training_after_import_setdefaults(monkeypatch):
 def test_apply_training_noop_on_cuda(monkeypatch):
     monkeypatch.delenv("UNSLOTH_ROCM_PREFER_ROCBLAS", raising = False)
     monkeypatch.setattr(rb, "ROCM_BLAS_STATE", {})
-    torch, calls = _fake_torch("gfx1151", hip = None)
+    torch, calls = _fake_torch("gfx1151", hip = None, version = "2.11.0+cu130")
     assert rb.apply_training_blas_backend(torch) is None and calls == []
 
 
@@ -220,3 +224,34 @@ def test_explicit_hipblaslt_is_not_undone_by_out_of_scope_training(monkeypatch):
     assert rb.apply_training_blas_backend(torch) == "hipblaslt"
     assert rb.apply_training_blas_backend(torch, full_finetuning = True) == "hipblaslt"
     assert "cublas" not in calls
+
+
+def test_sdk_wheel_without_version_hip_is_rocm(monkeypatch):
+    # A ROCm build that leaves torch.version.hip unset still carries the +rocm tag: a bare hip read missed it.
+    monkeypatch.setattr(rb.sys, "platform", "linux")
+    for k in ("UNSLOTH_ROCM_PREFER_ROCBLAS", "TORCH_BLAS_PREFER_HIPBLASLT", "TORCH_BLAS_PREFER_CUBLASLT"):
+        monkeypatch.delenv(k, raising = False)
+    monkeypatch.setattr(rb, "ROCM_BLAS_STATE", {})
+    torch, calls = _fake_torch("gfx1151", hip = None, version = "2.11.0+rocm7.13.0")
+    assert rb.rocm_arch(torch) == "gfx1151"
+    assert rb.apply_training_blas_backend(torch) == "hipblaslt" and calls == ["cublaslt"]
+
+
+@pytest.mark.parametrize("archs, arch, imp, train", [
+    (("gfx1151", "gfx1151"), "gfx1151", "rocblas", "hipblaslt"),
+    # iGPU first, unmeasured dGPU second (or the reverse): rocBLAS for both, no hipBLASLt training default.
+    (("gfx1151", "gfx1100"), "gfx1100", "rocblas", None),
+    (("gfx1100", "gfx1151"), "gfx1100", "rocblas", None),
+    # Any non-RDNA device: leave torch's choice alone.
+    (("gfx1151", "gfx942"), "", None, None),
+    (("gfx942", "gfx1151"), "", None, None),
+])
+def test_mixed_arch_host_decides_for_every_device(monkeypatch, archs, arch, imp, train):
+    monkeypatch.setattr(rb.sys, "platform", "linux")
+    for k in ("UNSLOTH_ROCM_PREFER_ROCBLAS", "TORCH_BLAS_PREFER_HIPBLASLT", "TORCH_BLAS_PREFER_CUBLASLT"):
+        monkeypatch.delenv(k, raising = False)
+    torch, calls = _fake_torch(archs)
+    assert rb.rocm_arch(torch) == arch
+    assert rb.import_backend(arch) == imp
+    monkeypatch.setattr(rb, "ROCM_BLAS_STATE", {})
+    assert rb.apply_training_blas_backend(torch) == train

@@ -23,6 +23,18 @@ A TORCH_BLAS_PREFER_HIPBLASLT / TORCH_BLAS_PREFER_CUBLASLT pin always wins."""
 import os
 import sys
 
+try:
+    from .rocm_build import is_rocm_torch, rocm_version
+except ImportError:  # loaded by file path (tests): rocm_build.py has no imports of its own
+    import importlib.util as _importlib_util
+
+    _spec = _importlib_util.spec_from_file_location(
+        "_unsloth_zoo_rocm_build", os.path.join(os.path.dirname(os.path.abspath(__file__)), "rocm_build.py")
+    )
+    _rocm_build = _importlib_util.module_from_spec(_spec)
+    _spec.loader.exec_module(_rocm_build)
+    is_rocm_torch, rocm_version = _rocm_build.is_rocm_torch, _rocm_build.rocm_version
+
 __all__ = [
     "RDNA_ARCHES",
     "HIPBLASLT_TRAINING_ARCHES",
@@ -131,14 +143,30 @@ def _warn_not_applied(backend):
     )
 
 
+def _arch_name(props):
+    return str(getattr(props, "gcnArchName", "") or "").split(":")[0].strip()
+
+
 def rocm_arch(torch_module):
+    """The gfx arch the process-wide BLAS choice is made for. The choice applies to every visible device, so with
+    mixed archs (an APU iGPU beside a dGPU) it is "" (leave torch alone) when any device is not RDNA, else an arch
+    outside HIPBLASLT_TRAINING_ARCHES when there is one: RDNA keeps rocBLAS, and the measured hipBLASLt training
+    default applies only when every device was measured."""
     try:
-        if not getattr(getattr(torch_module, "version", None), "hip", None):
+        if not is_rocm_torch(torch_module):
             return ""
-        props = torch_module.cuda.get_device_properties(0)
-        return str(getattr(props, "gcnArchName", "") or "").split(":")[0].strip()
+        cuda = torch_module.cuda
+        count = getattr(cuda, "device_count", None)
+        count = max(int(count()), 1) if callable(count) else 1
+        archs = sorted({_arch_name(cuda.get_device_properties(i)) for i in range(count)})
     except Exception:
         return ""
+    if len(archs) == 1:
+        return archs[0]
+    if not archs or any(arch not in RDNA_ARCHES for arch in archs):
+        return ""
+    unmeasured = [arch for arch in archs if arch not in HIPBLASLT_TRAINING_ARCHES]
+    return (unmeasured or archs)[0]
 
 
 def _is_quantized(model):
@@ -158,7 +186,7 @@ def apply_training_blas_backend(torch_module = None, model = None, full_finetuni
     if "arch" not in ROCM_BLAS_STATE:
         ROCM_BLAS_STATE["arch"] = rocm_arch(torch_module)
     backend = training_backend(ROCM_BLAS_STATE["arch"], user_pinned = ROCM_BLAS_STATE.get("user_pinned"),
-                               hip_version = getattr(getattr(torch_module, "version", None), "hip", None),
+                               hip_version = rocm_version(torch_module),
                                full_finetuning = full_finetuning, quantized = _is_quantized(model))
     ROCM_BLAS_STATE["training"] = backend
     if backend is None:
