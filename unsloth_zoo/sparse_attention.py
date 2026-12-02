@@ -242,10 +242,8 @@ def _failure_key(backend, q, k):
 
 
 def _not_failed(backend, q, k):
-    """No latched failure for this backend and call. Inside a compiled region only the static part of the key
-    (backend, device, dtype, heads, head_dim) is compared: `k` holds sequence-dependent sizes (DeepSeek-V4.1's
-    compressed slot count, min(512, seqlen // 2)), and a dict lookup on them made Dynamo guard on their value,
-    recompiling the attention layer for every new sequence length."""
+    """Under compile, match the static key only: a dict lookup on `k` (sequence-dependent sizes) makes Dynamo
+    guard on its value and recompile per sequence length."""
     if torch.compiler.is_compiling():
         static = _failure_key(backend, q, None)[:-1]
         return not any(key[:-1] == static for key in _FAILED)
