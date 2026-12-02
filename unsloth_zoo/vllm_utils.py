@@ -650,6 +650,7 @@ pass
 
 
 def _vllm_vocab_head_view(proj, prefix, weight, group):
+    """This rank's untied lm_head rows as a tagged Shard(0) view, or None to gather a whole copy."""
     # All Unsloth Zoo code licensed under LGPLv3
     if prefix != "lm_head" and not prefix.endswith(".lm_head"): return None
     if os.environ.get("UNSLOTH_TP_VOCAB_PARALLEL", "").strip().lower() not in ("1", "true", "yes", "on"): return None
