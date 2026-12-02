@@ -850,8 +850,6 @@ def test_packed_segment_with_a_real_pad_id_replays_it(replay):
 
 @pytest.mark.parametrize("reentrant", [True, False])
 def test_replay_ids_stay_int16_until_a_layer_reads_them(replay, reentrant):
-    # The all-layer table and the checkpoint records hold int16 ids (a quarter of int64); each router widens only
-    # its own layer, so routing, logits and grads match the widened values exactly.
     sequences = [([5, 6, 7], [30, 31, 32, 33])]
     model = _model()
     forced = _forced_rows(model, sequences, shift = 2)
@@ -870,7 +868,6 @@ def test_replay_ids_stay_int16_until_a_layer_reads_them(replay, reentrant):
     assert records and all(r.dtype == torch.int16 for r in records)
     logits.float().pow(2).mean().backward()
     handle.remove()
-    # Forward and its checkpoint recompute route to the rollout's experts, as int64 ids.
     want = forced[0][:-1, 1].long()
     for out in seen:
         assert out.dtype == torch.int64
