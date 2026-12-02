@@ -21,7 +21,8 @@ transformers >= 5.15 also the Mamba2 mixers of Nemotron-H, Falcon-H1, Granite-4.
 reading and writing channel-last directly to skip the transpose copies. Layout follows fla's
 `causal_conv1d` (fla-org/flash-linear-attention, MIT), without initial state; `seq_idx`
 (B, T) keeps taps inside one packed sequence.
-Numerics match torch: fp32 accumulate, pre-activation and SiLU grad rounded to input dtype.
+Numerics follow causal-conv1d: fp32 accumulate, bias and SiLU on the fp32 accumulator, one cast
+(torch rounds the conv output first, so |pre-activation| > 65504 in fp16 gives -inf, then NaN).
 Cached decode gets a Triton `causal_conv1d_update` too (in-place conv state, one launch instead
 of torch's cat / copy / conv / SiLU chain), so these models need no causal-conv1d binary.
 ``UNSLOTH_DISABLE_TRITON_CAUSAL_CONV1D=1`` keeps the torch fallback; a usable
@@ -120,7 +121,6 @@ def _build_kernels():
         ACTIVATION: tl.constexpr,  # silu activation
         HAS_SEQ_IDX: tl.constexpr,  # packed seq_idx boundaries
         PAD_NEG: tl.constexpr,  # zero padded positions (seq_idx < 0)
-        ROUND: tl.constexpr,  # 0 fp32, 1 weight dtype, 2 x dtype before SiLU
     ):
         i_d, i_t, i_b = tl.program_id(0), tl.program_id(1), tl.program_id(2)
         o_t = i_t * BT + tl.arange(0, BT)
@@ -149,11 +149,8 @@ def _build_kernels():
         if HAS_BIAS:
             acc += tl.load(bias + o_d, mask = m_d, other = 0).to(tl.float32)[None, :]
         if ACTIVATION:
-            # SiLU on the conv output rounded to the wider of x / weight (see _act_dtype).
-            if ROUND == 1:
-                acc = acc.to(weight.dtype.element_ty).to(tl.float32)
-            elif ROUND == 2:
-                acc = acc.to(y.dtype.element_ty).to(tl.float32)
+            # SiLU on the fp32 accumulator, cast once at the store (causal-conv1d's order): rounding
+            # first turns a finite fp16 input with |pre-activation| > 65504 into -inf, then NaN.
             acc = acc * tl.sigmoid(acc)
         if PAD_NEG:
             # causal_conv1d's rule: padding (seq_idx < 0) outputs 0; it never feeds a real position.
@@ -201,10 +198,9 @@ def _build_kernels():
             dy + tl.cast(i_b, tl.int64) * stride_dy_b + o_t.to(tl.int64)[:, None] * stride_dy_t + o_d64[None, :] * stride_dy_d,
             mask = m, other = 0,
         ).to(tl.float32)
-        pre = acc.to(g.dtype.element_ty).to(tl.float32)
-        sig = tl.sigmoid(pre)
-        # torch's silu_backward stores the gradient in the conv's dtype (g is allocated in it).
-        b_g = b_dy * sig * (1 + pre * (1 - sig))
+        # SiLU grad on the fp32 pre-activation, as the forward; g is stored in the conv's dtype.
+        sig = tl.sigmoid(acc)
+        b_g = b_dy * sig * (1 + acc * (1 - sig))
         p_g = g + tl.cast(i_b, tl.int64) * T * D + o_t.to(tl.int64)[:, None] * D + o_d[None, :]
         tl.store(p_g, b_g.to(g.dtype.element_ty), mask = m)
 
@@ -286,8 +282,8 @@ _MAX_GRID_YZ = 65535
 
 
 def _act_dtype(x_dtype, w_dtype):
-    # Never narrower than either operand: fp16 weights with fp32 / bf16 x would overflow to -inf
-    # before SiLU (NaN); fp16 with bf16 promotes to fp32, as causal_conv1d's fp32 SiLU does.
+    # SiLU grad storage and the torch references' conv output dtype. Never narrower than either
+    # operand: fp16 weights with fp32 / bf16 x would overflow to -inf before SiLU (NaN).
     return torch.promote_types(x_dtype, w_dtype)
 
 
@@ -300,12 +296,9 @@ def _launch_fwd(x_btd, weight, bias, activation, seq_idx = None, pad_negative = 
     grid = ((D + _BD - 1) // _BD, (T + _BT - 1) // _BT, B)
     ptrs = (x_btd, weight, bias if bias is not None else weight, y, seq_idx if seq_idx is not None else weight)
     ints = (T, D, *x_btd.stride())
-    act_dtype = _act_dtype(x_btd.dtype, weight.dtype)
-    # 0: fp32, no rounding; 1: the weight's dtype; 2: x's (and y's) dtype.
-    round_to = 1 if act_dtype == weight.dtype else 2 if act_dtype == x_btd.dtype else 0
     consts = (
         W, _BT, _BD, bias is not None, activation is not None, seq_idx is not None,
-        pad_negative and seq_idx is not None, round_to,
+        pad_negative and seq_idx is not None,
     )
     _conv_launch("fwd", fwd, grid, ptrs, ints, consts, _NUM_WARPS, (y,))
     return y
