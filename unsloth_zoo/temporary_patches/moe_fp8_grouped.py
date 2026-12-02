@@ -23,6 +23,7 @@ as ``bf16(fp32(code) * scale)``, the value the whole-stack dequant writes, so th
 no bf16 stack is ever allocated. Forward is ``x @ W[e]^T``, backward the input gradient ``g @ W[e]`` only (LoRA /
 QLoRA: the base experts are frozen).
 
+UNSLOTH_MOE_FP8_FUSED=0 forces the dequant path (default: CUDA sm80+, not ROCm); UNSLOTH_MOE_FP8_FUSED_SM80=0 raises the floor to sm89.
 """
 
 __all__ = [
@@ -71,7 +72,7 @@ if triton is not None:
         BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,  # tile M / N / K (BSK % BLOCK_K == 0)
         GROUP_M: tl.constexpr, EVEN_K: tl.constexpr,  # L2 row-tile group (0: 2D grid) / K % BLOCK_K == 0
         HAS_A2: tl.constexpr, BLOCK_K2: tl.constexpr,  # LoRA segment: C += a2_scale * A2 @ B2[e] / its K tile (K2 <= BLOCK_K2)
-        SW_FP8: tl.constexpr = False,
+        SW_FP8: tl.constexpr = False,  # integer e4m3 decode: sm80 / sm86 have no fp8 convert
     ):
         # C[m, n] = sum_k A[m, k] * bf16(fp32(W[e, k, n]) * S[e, k // BSK, n // BSN]) for the rows m of expert e. W and
         # S are logical (E, K, N) views of the stored stacks (any strides), so forward and dX are the same kernel.
@@ -674,7 +675,7 @@ def _stack_view(module, name, cache):
 
 def fp8_experts_as_packed(module, hidden_states):
     """(gate_up, down) Fp8BlockExpertParam views of frozen block-FP8 experts for the fused grouped GEMM, else None
-    (UNSLOTH_MOE_FP8_FUSED=0, ROCm, below sm89, fp16 / fp32 compute, trainable or non-block FP8 experts)."""
+    (UNSLOTH_MOE_FP8_FUSED=0, ROCm, below sm80, non-bf16 compute, trainable or non-block experts)."""
     if fp8_fused_mode() == "0" or torch.compiler.is_compiling():
         return None
     from unsloth_zoo.temporary_patches.moe_utils import moe_compute_dtype

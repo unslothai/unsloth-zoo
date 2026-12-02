@@ -95,7 +95,7 @@ def _run_fp8(device, monkeypatch, backend, autocast, fused = "0"):
 def _run_fp8_fused_checks(device, autocast):
     from unsloth_zoo.temporary_patches import moe_fp8_grouped
     if not moe_fp8_grouped.fp8_fused_enabled(torch.device(device, torch.cuda.current_device())):
-        pytest.skip(reason = "no W8A16 grouped GEMM on this GPU (CUDA sm89+, not ROCm)")
+        pytest.skip(reason = "no W8A16 grouped GEMM on this GPU (CUDA sm80+, not ROCm)")
     experts, hidden, top_k_index, top_k_weights = _fp8_experts(device)
     before = moe_fp8_grouped.FP8_FUSED_STATS["fwd"]
     with torch.no_grad():

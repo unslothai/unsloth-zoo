@@ -14,7 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Block-FP8 routed experts (transformers FP8Experts) take the W8A16 grouped GEMM on CUDA sm89+: weights decode in
+"""Block-FP8 routed experts (transformers FP8Experts) take the W8A16 grouped GEMM on CUDA sm80+: weights decode in
 the GEMM main loop to the values the whole-stack dequant writes, so no bf16 expert stack is built per call.
 UNSLOTH_MOE_FP8_FUSED=0, ROCm and older GPUs keep the dequant path."""
 
