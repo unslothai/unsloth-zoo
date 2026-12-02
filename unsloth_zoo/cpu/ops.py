@@ -428,7 +428,14 @@ class _ChunkedLinearCrossEntropy(torch.autograd.Function):
 _LOGPROB_OUTPUTS = ("entropy", "log_sum_sq_probs", "mean_logits", "is_top1")
 
 
-def _logprob_piece(hidden, weight, bias, targets, inv_t, softcap, logit_scale, want_entropy):
+_HEAD_METRICS = {
+    "log_sum_sq_probs": lambda z, y: torch.logsumexp(2 * torch.log_softmax(z, dim = -1), dim = -1),
+    "mean_logits": lambda z, y: z.mean(-1),
+    "is_top1": lambda z, y: z.argmax(-1) == y,
+}
+
+
+def _logprob_piece(hidden, weight, bias, targets, inv_t, softcap, logit_scale, want_entropy, metrics = None):
     logits = (hidden @ weight.t()).float()
     if bias is not None:
         logits = logits + bias.float()
@@ -436,6 +443,14 @@ def _logprob_piece(hidden, weight, bias, targets, inv_t, softcap, logit_scale, w
     if softcap is not None:
         logits = softcap * torch.tanh(logits / softcap)
     logits = logits * inv_t
+    if metrics is not None and not metrics["done"]:
+        # Non-differentiable metrics from this chunk's live logits, once: a checkpoint recompute finds them
+        # recorded and skips them (no_grad saves nothing, so the recompute's saved tensors are unchanged).
+        with torch.no_grad():
+            z = logits.detach()
+            for name, values in metrics["parts"].items():
+                values.append(_HEAD_METRICS[name](z, targets))
+        metrics["done"] = True
     y = targets.unsqueeze(-1)
     target = logits.gather(-1, y).squeeze(-1)
     # Softplus form: keeps 1 - p_t past a ~16.6 lead (softmax collapse).
@@ -533,22 +548,22 @@ def _checkpointed_log_probs(hidden, weight, bias, targets, inv_t, softcap, logit
     checkpoint = _torch_checkpoint()
     want_entropy = "entropy" in outputs
     grad = torch.is_grad_enabled() and (hidden.requires_grad or weight.requires_grad)
+    names = [name for name in _HEAD_METRICS if name in outputs]  # only the requested ones
+    # Metrics ride in each chunk's vocabulary pass (UNSLOTH_CPU_HEAD_ONE_PASS=0: one more pass without autograd).
+    one_pass = bool(names) and os.environ.get("UNSLOTH_CPU_HEAD_ONE_PASS", "1") != "0"
+    parts = {name: [] for name in names}
     log_probs, entropy = [], []
     for start in range(0, hidden.shape[0], rows):
+        sink = {"parts": parts, "done": False} if one_pass else None
         args = (hidden[start:start + rows], weight, bias, targets[start:start + rows], inv_t,
-                softcap, logit_scale, want_entropy)
+                softcap, logit_scale, want_entropy, sink)
         lp, ent = checkpoint(_logprob_piece, *args, use_reentrant = False) if grad else _logprob_piece(*args)
         log_probs.append(lp)
         entropy.append(ent)
     log_probs = torch.cat(log_probs)
     entropy = torch.cat(entropy) if want_entropy else None
-    extras = {}
-    metrics = {
-        "log_sum_sq_probs": lambda z, y: torch.logsumexp(2 * torch.log_softmax(z, dim = -1), dim = -1),
-        "mean_logits": lambda z, y: z.mean(-1),
-        "is_top1": lambda z, y: z.argmax(-1) == y,
-    }
-    metrics = {name: metric for name, metric in metrics.items() if name in outputs}  # only the requested ones
+    extras = {name: torch.cat(values) for name, values in parts.items()} if one_pass else {}
+    metrics = {name: _HEAD_METRICS[name] for name in names} if not one_pass else {}
     if metrics:
         # Metrics only (TRL marks them non-differentiable): one more pass without autograd.
         with torch.no_grad():
