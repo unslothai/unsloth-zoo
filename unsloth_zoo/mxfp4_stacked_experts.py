@@ -127,7 +127,7 @@ def _dequantize_experts_by_id(param, experts, dtype, transpose, sub_counts):
 
 
 def _packed_expert_bytes(param):
-    E =param._original_shape[0]
+    E = param._original_shape[0]
     nbytes = getattr(param, "nbytes_packed", None)
     if nbytes is not None:
         return nbytes() / E
@@ -147,7 +147,6 @@ def _active_grouped_mm(inputs, param, counts, dtype, transpose, out_dim, budget 
     packed = _packed_expert_bytes(param)
     if 8 * M * (dense + packed) > 7 * E * dense:
         return None
-    # The gathered packed bytes live alongside the decoded experts, so both count against the chunk budget.
     if M * (dense + packed) > (_chunk_bytes() if budget is None else budget):
         return None
     try:
@@ -182,10 +181,7 @@ def _chunk_budget(device):
 
 
 class _HostEnds:
-    """One MoE layer's host expert ends, read at most once and shared by its forward and backward projections.
-
-    Bound to the ``counts`` tensor it was made for: a different tensor (activation checkpointing replays the forward,
-    saved-tensor hooks may hand back a copy) reads its own offsets, so a cached list never describes other counts."""
+    """One layer's host expert ends: read at most once, and reused only for the identical ``counts`` tensor."""
 
     __slots__ = ("counts", "ends")
 
@@ -206,9 +202,6 @@ def _read_host_ends(counts, host_ends):
 
 
 def _chunked_grouped_mm(inputs, param, counts, ends, dtype, transpose, host_ends = None):
-    """``ends`` = host cumsum of ``counts``; None derives it only when the experts need more than one chunk.
-
-    ``host_ends`` (a ``_HostEnds``) shares that one read across a layer's projections, forward and backward."""
     E = param._original_shape[0] if ends is None else len(ends)
     rows, cols = _packed_rows_cols(param)
     out_dim = rows if transpose else cols
@@ -251,7 +244,7 @@ def _chunked_grouped_mm(inputs, param, counts, ends, dtype, transpose, host_ends
             if _no_host_sync(device):
                 # A CUDA graph capture (or a decode step planned for one) cannot read the offsets on the host.
                 return _chunked_grouped_mm_on_device(inputs, param, counts, dtype, transpose, step, out_dim)
-            ends = _read_host_ends(counts, host_ends)   # several chunks slice rows: one host sync per layer
+            ends = _read_host_ends(counts, host_ends)
         if ends is None:
             # One chunk covers every expert and every row: no host offsets needed.
             if inputs.shape[0] == 0:
@@ -483,9 +476,7 @@ class _Mxfp4GroupedLinear(torch.autograd.Function):
 
 
 def mxfp4_grouped_linear(inputs, param, counts, ends = None, host_ends = None):
-    """Grouped ``inputs @ W_e`` over expert-sorted rows; ``ends`` = host cumsum of ``counts`` (None: derived if needed).
-
-    ``host_ends`` (``_HostEnds(counts)``) lets several calls on the same ``counts`` share that derivation."""
+    """Grouped ``inputs @ W_e`` over expert-sorted rows; ``ends`` = host cumsum of ``counts`` (None: derived if needed)."""
     if not is_mxfp4_expert_param(param):
         offsets = torch.cumsum(counts, 0, dtype = torch.int32)
         return _grouped_mm(inputs.contiguous(), param.to(inputs.dtype), offsets)
@@ -606,7 +597,6 @@ class Mxfp4StackedExperts(nn.Module):
             and is_mxfp4_expert_param(self.gate_up_proj) and not _fused(rows, self.gate_up_proj)
         ):
             ends = ends_device.tolist()
-        # Multi-chunk fallback: the layer's two projections, forward and backward, share one host read.
         host_ends = None if ends is not None or torch.compiler.is_compiling() else _HostEnds(counts)
 
         gate_up = mxfp4_grouped_linear(rows, self.gate_up_proj, counts, ends, host_ends)

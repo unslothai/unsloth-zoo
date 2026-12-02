@@ -2,8 +2,6 @@
 # Unsloth Zoo - Utilities for Unsloth
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""MXFP4 stacked experts: one host offset read per MoE layer, and the routed decode inside the chunk budget."""
-
 import pytest
 import torch
 from torch import nn
@@ -40,7 +38,6 @@ def _module():
 
 
 def _step(module, x, idx, weight, monkeypatch, ends):
-    """Forward + backward of one layer; returns the output, dX and how often the expert ends were read to the host."""
     x = x.detach().clone().requires_grad_(True)
     reads = []
     real_tolist = torch.Tensor.tolist
@@ -60,13 +57,12 @@ def _step(module, x, idx, weight, monkeypatch, ends):
 
 def test_multi_chunk_layer_reads_the_expert_ends_once(monkeypatch):
     module, idx, weight, x, ends = _module()
-    want_out, want_grad, _ = _step(module, x, idx, weight, monkeypatch, ends)   # one chunk (also warms up)
-    monkeypatch.setattr(mse, "_chunk_bytes", lambda: 1)   # every expert is its own chunk
+    want_out, want_grad, _ = _step(module, x, idx, weight, monkeypatch, ends)
+    monkeypatch.setattr(mse, "_chunk_bytes", lambda: 1)
     out, grad, reads = _step(module, x, idx, weight, monkeypatch, ends)
-    # gate_up and down, forward and backward, share the same counts: one read serves all four.
+    # gate_up and down, forward and backward, share one read.
     assert reads == 1
     assert torch.equal(out, want_out) and torch.equal(grad, want_grad)
-    # The eager knob reads once up front, as before.
     monkeypatch.setenv("UNSLOTH_MXFP4_EAGER_HOST_ENDS", "1")
     out, grad, reads = _step(module, x, idx, weight, monkeypatch, ends)
     assert reads == 1
@@ -77,7 +73,6 @@ def test_host_ends_never_serve_other_counts():
     counts = torch.tensor([2, 0, 3, 1])
     cache = mse._HostEnds(counts)
     assert cache.read(counts) == [2, 2, 5, 6]
-    # A replayed forward (activation checkpointing) or a saved-tensor hook copy is another tensor: read it fresh.
     other = torch.tensor([1, 1, 1, 1])
     assert cache.read(other) == [1, 2, 3, 4]
     assert cache.read(counts.clone()) == [2, 2, 5, 6]
@@ -102,10 +97,9 @@ def test_routed_decode_counts_the_gathered_packed_bytes_against_the_budget(monke
         raise RuntimeError("routed decode engaged")
 
     monkeypatch.setattr(mse, "_dequantize_experts_by_id", record)
-    # The routed decode holds rows * (dense + packed) bytes: a budget of only the dense rows must decline it.
+    # Routed decode needs rows * (dense + packed) bytes: a dense-only budget must decline.
     assert mse._active_grouped_mm(x, param, counts, torch.bfloat16, True, N, budget = rows * dense) is None
     assert engaged == []
-    # With room for both it is taken.
     with pytest.raises(RuntimeError, match = "routed decode engaged"):
         mse._active_grouped_mm(x, param, counts, torch.bfloat16, True, N, budget = rows * (dense + packed))
     assert engaged == [1]
