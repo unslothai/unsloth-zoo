@@ -359,8 +359,7 @@ def _windows_commands():
 
 
 def _windows_rocm_torch():
-    """ROCm torch on Windows (torch 2.11.0+rocm7.14.0): its c10.lib lacks c10::ValueError(SourceLocation,
-    std::string), which the ATen headers' inline InlineMultiStreamGuard references, so the MSVC link fails (LNK1120)."""
+    """On ROCm torch the MSVC link fails (LNK1120): c10.lib lacks c10::ValueError(SourceLocation, std::string) that ATen headers reference."""
     from unsloth_zoo.rocm_build import is_rocm_torch
     return is_rocm_torch(torch)
 

@@ -1526,7 +1526,7 @@ def _install_rocm_fp32_torch_path(torch_mod=None):
     original = getattr(package, "chunk_gated_delta_rule", None) if package is not None else None
     if original is None:
         return False
-    # Possibly under the CPU router a later install put outermost.
+    # The mark may sit below a CPU router that a later install put outermost.
     if _wrapped_chain_has(original, _ROCM_FP32_MARK):
         return True
     try:

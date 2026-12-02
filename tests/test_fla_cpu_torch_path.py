@@ -456,8 +456,6 @@ def test_cpu_decode_with_half_qk_and_float_v_keeps_values_past_half_range(monkey
 
 
 def test_rocm_gfx11_repeated_install_keeps_one_wrapper_and_cpu_calls_compile(monkeypatch):
-    """patch_vendor_fla runs more than once (unsloth import, model load): on a gfx11 host the second run must not
-    stack another compiler-disabled ROCm wrapper over the CPU router, or CPU calls break fullgraph compiles."""
     package, chunk, recurrent, modeling, calls = _install_fake_fla(monkeypatch)
     monkeypatch.setattr(fla_vendor, "_rocm_has_fp32_faulting_gpu", lambda *a, **k: True)
     for _ in range(2):
