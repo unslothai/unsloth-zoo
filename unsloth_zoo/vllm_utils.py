@@ -3039,6 +3039,17 @@ def _get_vllm_state_dict(llm, return_state_dict = False, config = None, is_visio
                 router = getattr(layer, "router", None), config = text_config,
             )
 
+        # PhiMoE, MiniMax-M2 and GraniteMoE also use block_sparse_moe in vLLM, so keep the model_type check.
+        block_sparse_moe = getattr(layer, "block_sparse_moe", None)
+        if getattr(text_config, "model_type", None) == "mixtral" and \
+            not hasattr(layer, "mlp") and hasattr(block_sparse_moe, "experts"):
+            hf_name = "mlp" if Version("transformers") >= Version("5.0.0") else "block_sparse_moe"
+            extract_moe_layers(
+                block_sparse_moe, f"{vllm_text_model_prefix}.layers.{kk}.{hf_name}",
+                state_dict, quant_state_dict, get_state_dict, config = text_config,
+            )
+            continue
+
         if not hasattr(layer, "mlp"):
             continue
 
@@ -3258,8 +3269,11 @@ pass
 def _set_per_expert_linears(experts, attr_name, weight, where):
     """Alias each expert's rows of vLLM's stacked w13 [E, 2I, H] / w2 [E, H, I] onto a ModuleList of HF gated MLPs."""
     # All Unsloth Zoo code licensed under LGPLv3
+    names = ("gate_proj", "up_proj", "down_proj")
+    if len(experts) and all(hasattr(e, "w1") and hasattr(e, "w2") and hasattr(e, "w3") for e in experts):
+        names = ("w1", "w3", "w2")
     if weight.dim() != 3 or weight.shape[0] != len(experts) or \
-        not all(hasattr(e, "gate_proj") and hasattr(e, "up_proj") and hasattr(e, "down_proj") for e in experts):
+        not all(all(hasattr(e, name) for name in names) for e in experts):
         raise NotImplementedError(
             f"Unsloth: fast_inference cannot map vLLM's stacked experts {where} {tuple(weight.shape)} onto "
             f"{len(experts)} {type(experts[0]).__name__ if len(experts) else 'missing'} experts; "
@@ -3268,9 +3282,9 @@ def _set_per_expert_linears(experts, attr_name, weight, where):
     for e, expert in enumerate(experts):
         if attr_name == "gate_up_proj":
             inter = weight.shape[1] // 2
-            parts = (("gate_proj", weight[e, :inter]), ("up_proj", weight[e, inter:]))
+            parts = ((names[0], weight[e, :inter]), (names[1], weight[e, inter:]))
         else:
-            parts = (("down_proj", weight[e]),)
+            parts = ((names[2], weight[e]),)
         for name, w in parts:
             layer = torch.nn.Linear(0, 0, bias = False, device = w.device)
             layer.out_features, layer.in_features = w.shape

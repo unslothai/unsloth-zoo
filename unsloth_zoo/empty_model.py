@@ -1283,6 +1283,11 @@ def get_model_layer_config(return_non_layered=True):
             "model.layers.{kk}.mlp.experts.gate_up_proj_scale_inv", # FP8 experts (block dequant multipliers)
             "model.layers.{kk}.mlp.experts.down_proj_scale_inv",
 
+            # Mixtral, transformers < 5 only (mlp in 5.x)
+            "model.layers.{kk}.block_sparse_moe.gate.weight",
+            "model.layers.{kk}.block_sparse_moe.experts.gate_up_proj",
+            "model.layers.{kk}.block_sparse_moe.experts.down_proj",
+
             # Gemma-4: experts and router are siblings of mlp, else left as 1-wide placeholders.
             "model.language_model.layers.{kk}.experts.gate_up_proj",
             "model.language_model.layers.{kk}.experts.down_proj",
