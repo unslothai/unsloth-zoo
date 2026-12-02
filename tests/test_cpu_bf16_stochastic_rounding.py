@@ -18,6 +18,7 @@
 installs it (round to nearest never moves a norm weight at lr 2e-5; this does)."""
 
 import math
+import os
 
 import pytest
 import torch
@@ -342,6 +343,7 @@ def test_native_build_failure_falls_back_to_the_eager_step(monkeypatch, tmp_path
     from unsloth_zoo.cpu import stochastic_rounding_native as native
     monkeypatch.setenv("TORCH_EXTENSIONS_DIR", str(tmp_path))
     monkeypatch.setenv("CXX", str(tmp_path / "no-such-compiler"))
+    monkeypatch.setattr(native, "_msvc_env", lambda: {"PATH": str(tmp_path)})  # Windows: MSVC without cl.exe
     monkeypatch.setenv("UNSLOTH_CPU_SR_NATIVE", "1")
     native._load.cache_clear()
     try:
@@ -354,3 +356,39 @@ def test_native_build_failure_falls_back_to_the_eager_step(monkeypatch, tmp_path
     finally:
         monkeypatch.undo()
         native._load.cache_clear()
+
+
+def _msvc_installed():
+    from unsloth_zoo.cpu import stochastic_rounding_native as native
+    return native._msvc_env() is not None
+
+
+@pytest.mark.skipif(os.name != "nt" or not _msvc_installed(), reason = "Windows with Visual Studio only")
+def test_native_step_builds_with_msvc_on_windows(monkeypatch):
+    from unsloth_zoo.cpu import stochastic_rounding_native as native
+    monkeypatch.setenv("UNSLOTH_CPU_SR_NATIVE", "1")
+    assert native.native_sr_available()
+    p = torch.nn.Parameter(torch.ones(1 << 12, dtype = torch.bfloat16))
+    opt = _adamw([p], 1e-3)
+    p.grad = torch.full_like(p, -1.0)
+    opt.step()
+    assert opt._unsloth_cpu_sr_native_calls == 1 and bool((p.detach() > 1).any())
+
+
+def test_windows_without_msvc_keeps_the_eager_step_silently(monkeypatch, tmp_path, capsys):
+    from unsloth_zoo.cpu import stochastic_rounding_native as native
+    monkeypatch.setenv("UNSLOTH_CPU_SR_NATIVE", "1")
+    monkeypatch.setenv("TORCH_EXTENSIONS_DIR", str(tmp_path / "ext"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setattr(native, "_msvc_env", lambda: None)
+    monkeypatch.setattr(native, "_build", lambda path: pytest.fail("built without a compiler"))
+    monkeypatch.setattr(native.os, "name", "nt")
+    native._load.cache_clear()
+    try:
+        assert native._load() is None
+    finally:
+        monkeypatch.undo()
+        native._load.cache_clear()
+    assert "Unsloth" not in capsys.readouterr().out
+    for cmd in native._windows_commands():
+        assert "/fp:precise" in cmd and not any(c.startswith("/fp:fast") for c in cmd)
