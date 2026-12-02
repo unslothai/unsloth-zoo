@@ -40,14 +40,92 @@ def test_float32_or_unset_trains_float32_adapters(lora_dtype):
     assert adapters and all(p.dtype == torch.float32 for p in adapters)
 
 
+def _bf16_matmul_runs():
+    """bfloat16 matmuls die with an illegal instruction on some CPUs (Windows x64 torch on AVX2 AMD): probe in a child."""
+    import subprocess
+    code = "import torch; a = torch.ones(16, 16, dtype = torch.bfloat16); print(float((a @ a).sum()))"
+    try:
+        return subprocess.run([sys.executable, "-c", code], capture_output = True, timeout = 300).returncode == 0
+    except Exception:
+        return False
+
+
+def _load_bf16():
+    if not _bf16_matmul_runs():
+        pytest.skip("bfloat16 matmul does not run on this CPU")
+    from unsloth_zoo.cpu.loader import FastCPUModel
+    model, _ = FastCPUModel.from_pretrained(tiny_snapshot(), load_in_4bit = False, dtype = torch.bfloat16)
+    return FastCPUModel, model
+
+
+def _adapters(model):
+    return [p for n, p in model.named_parameters() if p.requires_grad and ".lora_" in n]
+
+
 @pytest.mark.parametrize("lora_dtype", [torch.bfloat16, "bf16", "bfloat16"])
-def test_bfloat16_is_refused_before_peft(lora_dtype):
+def test_bfloat16_adapters_on_a_bfloat16_model(lora_dtype, monkeypatch):
+    """Was refused ("the CPU trainers lack stochastic rounding"); the CPU torch AdamW rounds them stochastically."""
+    monkeypatch.delenv("UNSLOTH_BF16_STOCHASTIC_ROUNDING", raising = False)
+    FastCPUModel, model = _load_bf16()
+    peft_model = FastCPUModel.get_peft_model(model, r = 4, lora_alpha = 4, lora_dtype = lora_dtype)
+    adapters = _adapters(peft_model)
+    assert adapters and all(p.dtype == torch.bfloat16 for p in adapters)
+
+
+@pytest.mark.parametrize("value", ["0", "false"])
+def test_bfloat16_is_refused_before_peft_without_stochastic_rounding(value, monkeypatch):
     from peft import PeftModel
+    monkeypatch.setenv("UNSLOTH_BF16_STOCHASTIC_ROUNDING", value)
     FastCPUModel, model = _load()
-    with pytest.raises(ValueError, match = "not supported on the CPU backend"):
-        FastCPUModel.get_peft_model(model, r = 4, lora_alpha = 4, lora_dtype = lora_dtype)
+    with pytest.raises(ValueError, match = "UNSLOTH_BF16_STOCHASTIC_ROUNDING=0"):
+        FastCPUModel.get_peft_model(model, r = 4, lora_alpha = 4, lora_dtype = torch.bfloat16)
     assert not isinstance(model, PeftModel)
     assert not any(".lora_" in n for n, _ in model.named_parameters())
+
+
+def test_bfloat16_adapters_need_a_bfloat16_model(monkeypatch, capsys):
+    monkeypatch.delenv("UNSLOTH_BF16_STOCHASTIC_ROUNDING", raising = False)
+    FastCPUModel, model = _load()  # float32 weights
+    peft_model = FastCPUModel.get_peft_model(model, r = 4, lora_alpha = 4, lora_dtype = torch.bfloat16)
+    assert all(p.dtype == torch.float32 for p in _adapters(peft_model))
+    assert "keeping float32 adapters" in capsys.readouterr().out
+
+
+def _train_lora(tmp_path, monkeypatch, optim, steps = 6):
+    from transformers import Trainer, TrainingArguments
+    from unsloth_zoo.cpu.trainer import install_cpu_training_defaults
+    monkeypatch.delenv("UNSLOTH_BF16_STOCHASTIC_ROUNDING", raising = False)
+    monkeypatch.setenv("UNSLOTH_CPU_COMPILE", "0")
+    install_cpu_training_defaults()
+    FastCPUModel, model = _load_bf16()
+    peft_model = FastCPUModel.get_peft_model(model, r = 4, lora_alpha = 4, lora_dtype = torch.bfloat16)
+    before = {n: p.detach().float().clone() for n, p in peft_model.named_parameters() if ".lora_B." in n}
+    ids = torch.randint(3, 1000, (8, 16), generator = torch.Generator().manual_seed(0))
+    data = [{"input_ids": row, "labels": row} for row in ids]
+    args = TrainingArguments(output_dir = str(tmp_path), max_steps = steps, per_device_train_batch_size = 4,
+                             learning_rate = 1e-3, lr_scheduler_type = "constant", logging_steps = 100,
+                             save_strategy = "no", report_to = [], use_cpu = True, bf16 = True, optim = optim,
+                             seed = 0, dataloader_num_workers = 0)
+    trainer = Trainer(model = peft_model, args = args, train_dataset = data)
+    trainer.train()
+    moved = sum(int((p.detach().float() != before[n]).sum()) for n, p in peft_model.named_parameters() if n in before)
+    return peft_model, getattr(trainer.optimizer, "optimizer", trainer.optimizer), moved
+
+
+def test_trainer_rounds_bfloat16_adapters_stochastically(tmp_path, monkeypatch):
+    peft_model, optimizer, moved = _train_lora(tmp_path, monkeypatch, "adamw_torch_fused")
+    assert all(p.dtype == torch.bfloat16 for p in _adapters(peft_model))
+    assert getattr(optimizer, "_unsloth_cpu_sr_steps", 0) == 6
+    assert moved > 0
+
+
+def test_trainer_without_stochastic_rounding_trains_float32_adapters(tmp_path, monkeypatch, capsys):
+    """SGD cannot round stochastically here: the adapters go back to float32 before it keeps any state."""
+    peft_model, optimizer, moved = _train_lora(tmp_path, monkeypatch, "sgd")
+    assert type(optimizer).__name__ == "SGD"
+    assert all(p.dtype == torch.float32 for p in _adapters(peft_model))
+    assert moved > 0
+    assert "LoRA weights train in float32" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("lora_dtype", [torch.float16, "int8", 3])
