@@ -6272,6 +6272,17 @@ def _vllm_gdn_reads_ssm_dtype():
         return False
 
 
+def _vllm_prefix_caching(enable_prefix_caching):
+    """Off on CUDA below sm75 (https://github.com/huggingface/trl/issues/2798), even for None."""
+    if DEVICE_TYPE == "cuda":
+        major_version, minor_version = torch.cuda.get_device_capability(get_target_device())
+        if (major_version < 7) or (major_version == 7 and minor_version < 5):
+            print("Unsloth: Your GPU does not support prefix caching - will disable!")
+            return False
+    return enable_prefix_caching
+pass
+
+
 def _vllm_colocated_cache_args(engine_arg_keys, enable_prefix_caching):
     """KV cache args for an in-process (colocated) engine; only keys this vLLM has.
 
@@ -7066,18 +7077,7 @@ def load_vllm(
                 del os.environ["VLLM_ATTENTION_BACKEND"]
         pass
 
-        # Prefix Caching fails for V100, Titan X CUDA Compute Capability 7.0
-        # See https://github.com/huggingface/trl/issues/2798
-        if DEVICE_TYPE == "cuda":
-            major_version, minor_version = torch.cuda.get_device_capability(get_target_device())
-            if (major_version < 7) or (major_version == 7 and minor_version < 5):
-                print("Unsloth: Your GPU does not support prefix caching - will disable!")
-                enable_prefix_caching = False
-        elif DEVICE_TYPE == "hip":
-            enable_prefix_caching = True
-        elif DEVICE_TYPE == "xpu":
-            enable_prefix_caching = True
-        pass
+        enable_prefix_caching = _vllm_prefix_caching(enable_prefix_caching)
 
         # Use VLLM_USE_V1 for vllm >= 0.7.4 and CUDA >= 8.0
         # [FAILS] for bitsandbytes - https://github.com/unslothai/unsloth/issues/2102
