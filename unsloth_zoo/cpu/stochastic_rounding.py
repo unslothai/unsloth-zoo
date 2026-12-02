@@ -27,10 +27,8 @@ seed, alike on replicas and after a resume, and never torch's single-threaded CP
 
 DTensor weights step their local shard; their noise index mixes in the shard's start, so replicas round alike and shards draw different noise.
 
-Moments are float32 (torch's AdamW would make them bfloat16): the fused kernel rounds bfloat16 moments to nearest, so at
-beta2 = 0.999 the variance never decays (0.999 * v rounds back to v). bfloat16 moments from an older checkpoint, or the
-bfloat16 copies torch's load_state_dict casts them to, are upcast at the next step. This costs 4 more bytes per weight;
-UNSLOTH_CPU_SR_BF16_MOMENTS=1 keeps bfloat16 moments.
+Moments are float32: bfloat16 ones round 0.999 * v back to v, so the variance never decays. bfloat16 moments (older
+checkpoints, torch's load_state_dict cast) are upcast at the next step. UNSLOTH_CPU_SR_BF16_MOMENTS=1 keeps bfloat16.
 
 UNSLOTH_BF16_STOCHASTIC_ROUNDING=0 keeps round to nearest (the switch the GPU route reads).
 """
@@ -125,7 +123,6 @@ _MOMENT_KEYS = ("exp_avg", "exp_avg_sq", "max_exp_avg_sq")
 
 
 def _float32_moments():
-    """New and resumed moments are float32 unless UNSLOTH_CPU_SR_BF16_MOMENTS=1."""
     value = os.environ.get("UNSLOTH_CPU_SR_BF16_MOMENTS", "0").strip().lower()
     return value in ("", "0", "false", "no", "off")
 
@@ -206,8 +203,7 @@ def _scratch(optimizer):
 def _init_state(optimizer, p, group):
     state = optimizer.state[p]
     if len(state) == 0:
-        # torch AdamW's own state keys: a checkpoint saved here loads into torch's AdamW (which casts the moments to
-        # the weight's dtype) and vice versa.
+        # torch AdamW's state keys: checkpoints load both ways (torch casts moments to the weight's dtype).
         dtype = torch.float32 if _float32_moments() else p.dtype
         state["step"] = torch.zeros((), dtype = torch.float32)
         state["exp_avg"] = torch.zeros_like(p, dtype = dtype, memory_format = torch.preserve_format)
@@ -218,7 +214,6 @@ def _init_state(optimizer, p, group):
 
 
 def _upcast_moments(state):
-    """bfloat16 moments (an older checkpoint, or torch's load_state_dict cast) to float32, so the variance decays."""
     for key in _MOMENT_KEYS:
         value = state.get(key)
         if torch.is_tensor(value) and value.dtype == torch.bfloat16:
@@ -226,9 +221,8 @@ def _upcast_moments(state):
 
 
 def _leave_to_torch(optimizer, overflow):
-    """torch's AdamW steps a bfloat16 weight only with bfloat16 moments. A weight it steps here that holds float32
-    moments: on an overflowing step torch skips it anyway, so its gradient is hidden (returned, to hand back); else
-    its moments go back to the weight's dtype, as torch's load_state_dict would cast them."""
+    """torch's AdamW steps a bfloat16 weight only with bfloat16 moments: hide the gradient on an overflowing step
+    (torch skips it anyway; returned to hand back), else cast the float32 moments to the weight's dtype."""
     hidden = []
     for group in optimizer.param_groups:
         for p in group["params"]:
