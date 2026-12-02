@@ -440,12 +440,10 @@ class _PackedExpertParam(torch.nn.Parameter):
         return self
 
     def _evicted(self):
-        # offload_layers evicted the stack: its data is an empty placeholder whose bytes the swapper's host copy holds.
         return self.data.dim() != 3
 
     def detach(self):
         # nn.Module._apply re-wraps meta moves as a Parameter, which needs detach() to keep the subtype.
-        # Module.state_dict detaches every param too (Trainer checkpoints, LoRA saves), evicted stacks included.
         if self._evicted():
             return _rebuild_evicted_shell(type(self), torch.Tensor.detach(self), self.__dict__)
         return type(self)(torch.Tensor.detach(self), **self._init_kwargs())
@@ -473,7 +471,7 @@ def _rebuild_packed_expert_param(cls, data, kwargs):
 
 
 def _rebuild_evicted_shell(cls, data, state):
-    """An evicted stack's empty placeholder with its metadata: the constructor would refuse the placeholder."""
+    """Build the shell without the constructor, which refuses the empty placeholder."""
     shell = torch.Tensor._make_subclass(cls, data, False)
     shell.__dict__.update(state)
     return shell

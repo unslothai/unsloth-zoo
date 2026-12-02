@@ -1,10 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Unsloth Zoo - Utilities for Unsloth
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-"""A packed expert stack offload_layers evicted (its data an empty placeholder, its bytes in the swapper's host copy)
-must survive Module.state_dict(), deepcopy and pickling: state_dict detaches every param (Trainer checkpoints, LoRA
-saves), and detach() / __deepcopy__ / __reduce_ex__ rebuilt the stack through its constructor, which refuses the
-placeholder. Covers every packed format, plus a subclass with its own constructor checks (as Unsloth's GGUF stacks)."""
 
 import copy
 import io
@@ -18,8 +14,6 @@ from unsloth_zoo.mxfp4_dequant import Mxfp4ExpertParam
 
 
 class _StrictExpertParam(pe._PackedExpertParam):
-    """Toy format whose constructor, like Unsloth's GGUF stacks, refuses anything but a (E, N, K) uint8 stack."""
-
     packed_format = "toy_strict"
 
     def __new__(cls, data, requires_grad = False, **kwargs):
@@ -54,7 +48,6 @@ _MAKERS = {
 
 
 def _evict(p):
-    # What BlockSwap's evict leaves.
     p.data = torch.empty(0, dtype = p.data.dtype)
     return p
 

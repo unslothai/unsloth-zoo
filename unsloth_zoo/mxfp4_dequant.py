@@ -490,7 +490,6 @@ class Mxfp4ExpertParam(torch.nn.Parameter):
 
     def detach(self):
         # nn.Module._apply re-wraps meta moves as a Parameter, which needs detach() to keep the subtype.
-        # Module.state_dict detaches every param too, offload_layers' evicted placeholders (dim < 3) included.
         if self.data.dim() < 3:
             return _rebuild_evicted_mxfp4(torch.Tensor.detach(self), self.__dict__)
         return Mxfp4ExpertParam(torch.Tensor.detach(self), **self._init_kwargs())
@@ -516,7 +515,6 @@ def _rebuild_mxfp4_expert_param(data, kwargs):
 
 
 def _rebuild_evicted_mxfp4(data, state):
-    """An evicted stack's empty placeholder with its metadata: the constructor would refuse the placeholder."""
     shell = torch.Tensor._make_subclass(Mxfp4ExpertParam, data, False)
     shell.__dict__.update(state)
     return shell
