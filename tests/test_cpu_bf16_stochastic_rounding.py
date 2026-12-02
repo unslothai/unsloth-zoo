@@ -406,6 +406,8 @@ def _msvc_installed():
 
 
 @pytest.mark.skipif(os.name != "nt" or not _msvc_installed(), reason = "Windows with Visual Studio only")
+@pytest.mark.skipif(bool(getattr(torch.version, "hip", None)) or "rocm" in str(torch.__version__).lower(),
+                    reason = "ROCm torch on Windows keeps the eager step (its c10.lib cannot link the native op)")
 def test_native_step_builds_with_msvc_on_windows(monkeypatch):
     from unsloth_zoo.cpu import stochastic_rounding_native as native
     monkeypatch.setenv("UNSLOTH_CPU_SR_NATIVE", "1")
@@ -415,6 +417,33 @@ def test_native_step_builds_with_msvc_on_windows(monkeypatch):
     p.grad = torch.full_like(p, -1.0)
     opt.step()
     assert opt._unsloth_cpu_sr_native_calls == 1 and bool((p.detach() > 1).any())
+
+
+def test_windows_rocm_torch_keeps_the_eager_step_without_building(monkeypatch, tmp_path, capsys):
+    from unsloth_zoo.cpu import stochastic_rounding_native as native
+    monkeypatch.setenv("UNSLOTH_CPU_SR_NATIVE", "1")
+    monkeypatch.setenv("TORCH_EXTENSIONS_DIR", str(tmp_path / "ext"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setattr(native, "_windows_rocm_torch", lambda: True)
+    monkeypatch.setattr(native, "_msvc_env", lambda: pytest.fail("looked for MSVC on ROCm torch"))
+    monkeypatch.setattr(native, "_build", lambda path: pytest.fail("built against ROCm torch on Windows"))
+    monkeypatch.setattr(native.os, "name", "nt")
+    native._load.cache_clear()
+    try:
+        assert native._load() is None
+    finally:
+        monkeypatch.undo()
+        native._load.cache_clear()
+    assert "Unsloth" not in capsys.readouterr().out
+
+
+def test_windows_rocm_gate_reads_the_torch_build(monkeypatch):
+    from unsloth_zoo.cpu import stochastic_rounding_native as native
+    monkeypatch.setattr(native.torch.version, "hip", "7.14.0", raising = False)
+    assert native._windows_rocm_torch()
+    monkeypatch.setattr(native.torch.version, "hip", None, raising = False)
+    monkeypatch.setattr(native.torch, "__version__", "2.11.0+cpu")
+    assert not native._windows_rocm_torch()
 
 
 def test_windows_without_msvc_keeps_the_eager_step_silently(monkeypatch, tmp_path, capsys):

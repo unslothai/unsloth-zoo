@@ -358,6 +358,12 @@ def _windows_commands():
             for std in ("/std:c++20", "/std:c++17") for a in archs]
 
 
+def _windows_rocm_torch():
+    """MSVC link fails on ROCm torch (LNK1120): c10.lib lacks a symbol ATen headers use."""
+    from unsloth_zoo.rocm_build import is_rocm_torch
+    return is_rocm_torch(torch)
+
+
 def _build_windows(path):
     env = _msvc_env()
     if env is None:
@@ -500,6 +506,8 @@ def _load():
         root = _private_root(os.environ.get("TORCH_EXTENSIONS_DIR"), cpp_extension.get_default_build_root())
         path = os.path.join(root, f"unsloth_cpu_sr_{key}.{'dll' if os.name == 'nt' else 'so'}")
         if not _owned_regular_file(path):
+            if os.name == "nt" and _windows_rocm_torch():
+                return None
             if os.name == "nt" and _msvc_env() is None:
                 return None  # most Windows machines: the eager step is the expected route, nothing to report
             print("Unsloth: building the native CPU stochastic rounding step (once per machine, under a minute).")
