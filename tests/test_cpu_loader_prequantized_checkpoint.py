@@ -361,8 +361,6 @@ def test_auto_dtype_sizes_the_checkpoints_float32(tmp_path, monkeypatch):
     import transformers
 
     path = _write(tmp_path, torch_dtype = "float32")
-    from unsloth_zoo.cpu import loader
-
     real = sum(p.numel() for p in transformers.AutoModelForCausalLM.from_config(
         transformers.AutoConfig.from_pretrained(path)).parameters())
     loader = _refusal_setup(monkeypatch, 3 * real)
@@ -385,3 +383,14 @@ def test_refusal_sizes_the_loads_config_overrides(tmp_path, monkeypatch):
         loader.FastCPUModel.from_pretrained(path, load_in_4bit = True, dtype = torch.float32, num_hidden_layers = 1)
     with pytest.raises(RuntimeError, match = "do not fit"):
         loader.FastCPUModel.from_pretrained(path, load_in_4bit = True, dtype = torch.float32)
+
+
+def test_a_caller_quantization_config_is_never_refused_on_unquantized_size(tmp_path, monkeypatch):
+    # The caller's config still quantizes the load: its unquantized size decides nothing.
+    import torch
+    import transformers
+
+    loader = _refusal_setup(monkeypatch, 1)
+    with pytest.raises(_Captured):
+        loader.FastCPUModel.from_pretrained(_write(tmp_path, torch_dtype = "float32"), dtype = torch.float32,
+                                            quantization_config = transformers.BitsAndBytesConfig(load_in_4bit = True))

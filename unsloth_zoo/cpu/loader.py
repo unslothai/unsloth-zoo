@@ -316,7 +316,8 @@ def _fallback_weight_bytes(model_name, dtype, frozen_mixed, token, revision, tru
     return sum(p.numel() * (2 if id(p) in half else width) for p in model.parameters()), available
 
 
-def _no_cpu_4bit_message(model_name, dtype, frozen_mixed, token, revision, trust_remote_code, /, **kwargs):
+def _no_cpu_4bit_message(model_name, dtype, frozen_mixed, token, revision, trust_remote_code, refuse = True, /,
+                         **kwargs):
     """Return the message for why 4-bit is off; raise if the 16-bit weights exceed free RAM."""
     import importlib.util
     if os.environ.get("UNSLOTH_CPU_LOAD_IN_4BIT", "").strip().lower() in ("0", "false", "no", "off"):
@@ -328,8 +329,8 @@ def _no_cpu_4bit_message(model_name, dtype, frozen_mixed, token, revision, trust
             installed = False
         why = ("bitsandbytes is not installed (pip install bitsandbytes for 4-bit on CPU)" if not installed
                else "bitsandbytes 4-bit does not work on this CPU")
-    size, available = _fallback_weight_bytes(model_name, dtype, frozen_mixed, token, revision, trust_remote_code,
-                                             **kwargs)
+    size, available = (None, None) if not refuse else \
+        _fallback_weight_bytes(model_name, dtype, frozen_mixed, token, revision, trust_remote_code, **kwargs)
     if size is not None and available is not None and size > available:
         label = "bfloat16 / float32" if frozen_mixed else str(dtype).replace("torch.", "")
         raise RuntimeError(
@@ -1171,9 +1172,10 @@ class FastCPUModel:
                 model_name, dtype, auto_dtype, os.environ.get("UNSLOTH_CPU_FROZEN_BF16", "").strip().lower(),
                 token = token, revision = revision, trust_remote_code = trust_remote_code, **probe_kwargs,
             )
-            # The model load's kwargs: an explicit config or overrides (num_hidden_layers = ...) size what loads.
+            # The model load's kwargs: an explicit config or overrides (num_hidden_layers = ...) size what loads. A
+            # caller's quantization_config still quantizes that load, so no unquantized-size refusal.
             _print(_no_cpu_4bit_message(model_name, load_dtype, frozen_mixed, token, revision, trust_remote_code,
-                                        **kwargs))
+                                        not user_quantization, **kwargs))
             use_4bit = False
         if use_4bit and not user_quantization and kwargs.get("config") is None \
                 and not _PREQUANTIZED_SUFFIX.search(model_name) and quant_method is None:
