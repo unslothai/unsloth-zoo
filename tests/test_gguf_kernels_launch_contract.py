@@ -160,12 +160,15 @@ def test_cuda_autocast_output_dtype_does_not_depend_on_rows():
     else:
         x_dtype, cast = torch.float32, torch.float16
     packed, shape = _weight(device = "cuda")
+    w = dequantize_gguf(packed, T.Q4_K, shape, torch.float32).double()
+    gen = torch.Generator(device = "cuda").manual_seed(0)
     dtypes = set()
     for rows in (1, 5, 40, 300):
-        x = torch.randn(rows, 256, device = "cuda", dtype = x_dtype)
+        x = torch.randn(rows, 256, device = "cuda", generator = gen).to(x_dtype)
         with torch.autocast("cuda", dtype = cast):
             y = gguf_linear(x, packed, T.Q4_K, shape)
         dtypes.add(y.dtype)
-        w = dequantize_gguf(packed, T.Q4_K, shape, cast)
-        torch.testing.assert_close(y.float(), (x.to(cast) @ w.t()).float(), atol = 5e-2, rtol = 5e-2)
+        # outputs reach ~800: a fixed atol sat below one bf16 ulp; stock matmul stays under 0.7 eps * max
+        ref = x.double() @ w.t()
+        assert (y.double() - ref).abs().max() <= 4 * torch.finfo(cast).eps * ref.abs().max()
     assert dtypes == {cast}
