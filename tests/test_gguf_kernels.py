@@ -354,6 +354,9 @@ def test_device_mismatch_raises():
 
 @cuda
 def test_kill_switches(monkeypatch):
+    # Pre-sm80 cards (T4) send small row counts to dequantize + matmul by design; force the fused tile kernel so the
+    # same switches are checked on every card.
+    monkeypatch.setenv("UNSLOTH_GGUF_PRE_SM80_FUSED", "1")
     packed = random_packed(T.Q4_0, 16, 64, special = False).cuda()
     x = torch.randn(2, 64, device = "cuda", dtype = torch.float16)
     calls = {"ref": 0, "mm": 0}

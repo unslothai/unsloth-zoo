@@ -154,13 +154,18 @@ def test_strided_packed_view_reads_its_own_bytes(rows):
 @cuda
 def test_cuda_autocast_output_dtype_does_not_depend_on_rows():
     # The fused kernels wrote x's dtype, dequantize + F.linear the autocast dtype: fp16 in, bf16 autocast.
+    # Pre-sm80 cards (T4) cannot autocast to bf16: there float32 in, fp16 autocast.
+    if torch.cuda.get_device_capability()[0] >= 8:
+        x_dtype, cast = torch.float16, torch.bfloat16
+    else:
+        x_dtype, cast = torch.float32, torch.float16
     packed, shape = _weight(device = "cuda")
     dtypes = set()
     for rows in (1, 5, 40, 300):
-        x = torch.randn(rows, 256, device = "cuda", dtype = torch.float16)
-        with torch.autocast("cuda", dtype = torch.bfloat16):
+        x = torch.randn(rows, 256, device = "cuda", dtype = x_dtype)
+        with torch.autocast("cuda", dtype = cast):
             y = gguf_linear(x, packed, T.Q4_K, shape)
         dtypes.add(y.dtype)
-        w = dequantize_gguf(packed, T.Q4_K, shape, torch.bfloat16)
-        torch.testing.assert_close(y.float(), (x.to(torch.bfloat16) @ w.t()).float(), atol = 5e-2, rtol = 5e-2)
-    assert dtypes == {torch.bfloat16}
+        w = dequantize_gguf(packed, T.Q4_K, shape, cast)
+        torch.testing.assert_close(y.float(), (x.to(cast) @ w.t()).float(), atol = 5e-2, rtol = 5e-2)
+    assert dtypes == {cast}
