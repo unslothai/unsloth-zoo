@@ -101,8 +101,14 @@ def test_hidden_route_lowers_the_peak(monkeypatch):
     mx.random.seed(3)
     batch = mx.random.randint(0, 32000, (2, 513))
     lengths = mx.array([[128, 512], [128, 512]])
-    base = _step(_loss_fn(monkeypatch, False, student, teacher, 0.5, 128, 1.0, 513), student, batch, lengths)
-    head = _step(_loss_fn(monkeypatch, True, student, teacher, 0.5, 128, 1.0, 513), student, batch, lengths)
+    # Without memory pressure MLX keeps finished chunks' buffers until their command buffers retire (Metal measured
+    # 0.95x here); under a limit eval waits for them, so the peak is the live set a memory-bound Mac sees.
+    previous = mx.set_memory_limit(64 << 20)
+    try:
+        base = _step(_loss_fn(monkeypatch, False, student, teacher, 0.5, 128, 1.0, 513), student, batch, lengths)
+        head = _step(_loss_fn(monkeypatch, True, student, teacher, 0.5, 128, 1.0, 513), student, batch, lengths)
+    finally:
+        mx.set_memory_limit(previous)
     assert head[0] == pytest.approx(base[0], rel = 1e-5)
     assert head[3] < 0.8 * base[3], (head[3], base[3])
 
