@@ -126,3 +126,33 @@ def test_cpu_gguf_load_is_trainable(monkeypatch, tmp_path, capsys, fixed):
     assert torch.isfinite(loss)
     loss.backward()
     assert any(p.grad is not None and p.grad.abs().sum() > 0 for n, p in model.named_parameters() if "q_proj" in n)
+
+
+@needs_gguf_config
+def test_callers_quantization_config_reaches_the_gguf_load(monkeypatch, tmp_path):
+    gguf = pytest.importorskip("gguf")
+    import transformers
+    from unsloth_zoo.cpu.loader import FastCPUModel
+
+    _write_tiny_llama_gguf(tmp_path / "tiny.gguf", gguf)
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda *a, **k: _StubTokenizer())
+    seen = {}
+
+    class _Seen(Exception):
+        pass
+
+    def spy(*args, **kwargs):
+        seen.update(kwargs)
+        raise _Seen
+
+    monkeypatch.setattr(transformers.AutoModelForCausalLM, "from_pretrained", spy)
+    mine = GgufConfig(dequantize = False)
+    with pytest.raises(_Seen):
+        FastCPUModel.from_pretrained(
+            str(tmp_path), gguf_file = "tiny.gguf", dtype = torch.float32, quantization_config = mine,
+        )
+    assert seen["quantization_config"] is mine
+    seen.clear()
+    with pytest.raises(_Seen):
+        FastCPUModel.from_pretrained(str(tmp_path), gguf_file = "tiny.gguf", dtype = torch.float32)
+    assert isinstance(seen["quantization_config"], GgufConfig) and seen["quantization_config"].dequantize is True

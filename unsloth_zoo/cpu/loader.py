@@ -1032,6 +1032,9 @@ class FastCPUModel:
             raise NotImplementedError("Unsloth (CPU): fast_inference (vLLM) needs a GPU.")
         # A quantization config the caller built is a choice of quantization: never swapped for 16-bit weights.
         user_quantization = kwargs.get("quantization_config", None) is not None
+        # Read before _pop_gpu_loader_kwargs: a gguf_file GgufConfig is not GPU-only.
+        caller_gguf_config = kwargs.get("quantization_config") if kwargs.get("gguf_file") and \
+            type(kwargs.get("quantization_config")).__name__ == "GgufConfig" else None
         # Full finetuning on a native-bf16 CPU: True keeps float32 master weights, False bfloat16 weights; unset (and no
         # dtype) picks float32 when its training state fits in RAM.
         float32_mixed_precision = kwargs.get("float32_mixed_precision", None)
@@ -1159,7 +1162,8 @@ class FastCPUModel:
             )
 
         if quantization_config is None and kwargs.get("gguf_file"):
-            quantization_config = _gguf_dequantize_config()
+            # Keep a caller's GgufConfig: gguf_packed = True needs packed blocks, not dense weights.
+            quantization_config = caller_gguf_config or _gguf_dequantize_config()
         if quantization_config is not None:
             # Only when set: an explicit None also discards a pre-quantized checkpoint's own config.
             kwargs["quantization_config"] = quantization_config
@@ -1811,6 +1815,9 @@ def _stream_merge_source(model):
             return None
         if isinstance(module, BaseTunerLayer) and not isinstance(module, LoraLayer):
             return None  # IA3, trainable token adapters, other tuners: only merge_and_unload knows their merge
+        if any(getattr(p, "packed_format", None) == "gguf" for p in module._parameters.values()) or \
+                getattr(module, "weight_packed", None) is not None:
+            return None  # packed GGUF: state_dict holds raw blocks; merge dequantizes
         if isinstance(module, LoraLayer):
             if type(module) is not LoraLinear or getattr(module, "merged_adapters", None):
                 return None

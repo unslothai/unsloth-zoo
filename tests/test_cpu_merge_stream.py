@@ -347,3 +347,19 @@ def test_streamed_merge_interrupted_keeps_the_previous_export(tmp_path):
     finally:
         loader._merged_weight = original
     assert _file_hashes(out) == before
+
+
+@pytest.mark.parametrize("packed", ["linear", "expert_param"])
+def test_streamed_merge_falls_back_for_packed_gguf_blocks(packed):
+    from unsloth_zoo.cpu import loader
+    from peft import LoraConfig, get_peft_model
+    model = get_peft_model(_tiny_llama(), LoraConfig(r = 4, target_modules = ["q_proj", "v_proj"]))
+    assert loader._stream_merge_source(model) is not None
+    mlp = model.get_base_model().model.layers[0].mlp
+    if packed == "linear":
+        mlp.down_proj.register_buffer("weight_packed", torch.zeros(4, dtype = torch.uint8))
+    else:
+        blocks = torch.nn.Parameter(torch.zeros(4, dtype = torch.uint8), requires_grad = False)
+        blocks.packed_format = "gguf"
+        mlp.register_parameter("experts_packed", blocks)
+    assert loader._stream_merge_source(model) is None
