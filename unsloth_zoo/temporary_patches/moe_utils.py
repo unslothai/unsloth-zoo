@@ -4430,10 +4430,11 @@ def _wrapper_has_adapter(wrapper, adapter_name) -> bool:
 
 
 def moe_lora_b_layout_for_wrapper(wrapper, adapter_name = None) -> str:
-    """Packing of one wrapper's lora_B for one adapter: separated-forward wrappers use _process_lora_b_layout(), others
-    and single experts are rank_major; any non-ParamWrapper is also rank_major, so check parameter_name and lora_A
-    first."""
-    if int(getattr(wrapper, "num_experts", 1) or 1) <= 1:
+    """Packing of one wrapper's lora_B for one adapter: separated-forward wrappers (a 1-expert 3-D shard too) use
+    _process_lora_b_layout(), others and 2-D single experts are rank_major; any non-ParamWrapper is also rank_major, so
+    check parameter_name and lora_A first."""
+    num_experts = int(getattr(wrapper, "num_experts", 1) or 1)
+    if num_experts <= 1 and not _is_one_expert_stack(wrapper, num_experts):
         return LORA_B_LAYOUT_RANK_MAJOR
     if not _wrapper_has_adapter(wrapper, adapter_name):
         return LORA_B_LAYOUT_RANK_MAJOR

@@ -74,7 +74,7 @@ def _peft_one_expert_model():
             Block(), LoraConfig(r = R, target_modules = [], target_parameters = ["experts.gate_up_proj", "experts.down_proj"])
         )
     except TypeError:
-        pytest.skip(f"peft {peft.__version__} has no target_parameters")
+        pytest.skip(reason = f"peft {peft.__version__} has no target_parameters (added in 0.17)")
 
 
 def test_layout_stamp_includes_a_one_expert_stack():
@@ -97,3 +97,15 @@ def test_legacy_lora_b_repack_sees_a_one_expert_stack():
     for m in model.modules():
         if getattr(m, "parameter_name", None):  # one expert: grouped_by_expert and rank_major are the same columns
             assert torch.equal(m.lora_B["default"].weight, before[m.parameter_name])
+
+
+def test_one_expert_stack_layout_follows_the_process_layout(monkeypatch):
+    # The stamp of a 1-expert shard must match a full stack's under the same forward, also under the legacy layout
+    monkeypatch.setattr(moe_utils, "_wrapper_uses_separated_moe_lora", lambda *a, **k: True)
+    monkeypatch.setattr(moe_utils, "_wrapper_forward_applies_stash", lambda *a, **k: None)
+    monkeypatch.setattr(moe_utils, "_process_lora_b_layout", lambda: moe_utils.LORA_B_LAYOUT_GROUPED_BY_EXPERT)
+    A, B = _factors()
+    one = _Wrapper(torch.zeros(1, H, OUT), A, B)
+    assert moe_utils.moe_lora_b_layout_for_wrapper(one, "default") == moe_utils.LORA_B_LAYOUT_GROUPED_BY_EXPERT
+    flat = _Wrapper(torch.zeros(OUT, H), A, B)
+    assert moe_utils.moe_lora_b_layout_for_wrapper(flat, "default") == moe_utils.LORA_B_LAYOUT_RANK_MAJOR
