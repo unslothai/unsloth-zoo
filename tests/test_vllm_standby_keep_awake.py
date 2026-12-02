@@ -498,3 +498,24 @@ def test_standby_rollout_tokens_counts_separately_padded_prompt_and_completion()
     assert vu._standby_rollout_tokens(_rollout_outputs([(100, [10, 70]), (40, [70])])) == 3 * 170
     assert vu._standby_rollout_tokens([]) == 0
     assert vu._standby_rollout_tokens(None) == 0
+
+
+def test_standby_rollout_shape_spans_the_rollouts_generate_calls():
+    # One rollout over two generate calls is padded as a whole: 2 x (2048 + 2048), not 2048 + 32 + 32 + 2048.
+    shape = vu._standby_rollout_shape(_rollout_outputs([(2048, [32])]))
+    shape = vu._standby_rollout_shape(_rollout_outputs([(32, [2048])]), shape)
+    assert vu._standby_rollout_tokens((), shape) == 2 * 4096
+
+
+def test_rollout_over_two_generate_calls_is_sized_as_one_padded_batch(monkeypatch):
+    trainer, llm, mem, calls = make_env(monkeypatch)()
+
+    def split_rollout(self):
+        self.llm.wake_up()
+        self.llm.generate(["p"], length = 10)
+        self.llm.generate(["p"], length = 100)
+        self.llm.sleep(level = 2)
+
+    split_rollout(trainer)
+    # 16 rows x (20 + 100), not 8 x (20 + 10) + 8 x (20 + 100)
+    assert vu._standby_state(llm)["pending"]["tokens"] == 16 * 120

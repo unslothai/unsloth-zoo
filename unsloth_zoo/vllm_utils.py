@@ -1738,7 +1738,7 @@ def _standby_state(llm):
     """Per-engine measurements: one engine's training steps say nothing about another's memory."""
     state = getattr(llm, "_unsloth_standby_keep_awake_state", None)
     if state is None:
-        state = {"measured": [], "pending": None, "rollout_tokens": 0, "rollout_caller": None, "depth": 0}
+        state = {"measured": [], "pending": None, "rollout_shape": (0, 0, 0), "rollout_caller": None, "depth": 0}
         try: llm._unsloth_standby_keep_awake_state = state
         except Exception: pass
     return state
@@ -1780,17 +1780,23 @@ def _standby_fits(s, tokens, cache):
 pass
 
 
-def _standby_rollout_tokens(outputs):
-    # Padded size of the rollout: rows x (longest prompt + longest completion). Trainers pad prompts and completions
-    # separately and concatenate them, so a long prompt and a long completion in different rows both count; the
-    # longest prompt + completion of any one row undercounts that (up to 2x).
-    rows, prompt_max, completion_max = 0, 0, 0
+def _standby_rollout_shape(outputs, shape = (0, 0, 0)):
+    # (rows, longest prompt, longest completion), folded across the rollout's generate calls: trainers pad prompts and
+    # completions separately over the whole rollout and concatenate them, so a single row's prompt + completion
+    # undercounts (up to 2x).
+    rows, prompt_max, completion_max = shape
     for out in outputs if isinstance(outputs, (list, tuple)) else ():
         prompt = len(getattr(out, "prompt_token_ids", None) or ())
         for completion in getattr(out, "outputs", None) or ():
             rows += 1
             prompt_max = max(prompt_max, prompt)
             completion_max = max(completion_max, len(getattr(completion, "token_ids", None) or ()))
+    return rows, prompt_max, completion_max
+pass
+
+
+def _standby_rollout_tokens(outputs, shape = (0, 0, 0)):
+    rows, prompt_max, completion_max = _standby_rollout_shape(outputs, shape)
     return rows * (prompt_max + completion_max)
 pass
 
@@ -1890,7 +1896,7 @@ def patch_vllm_standby_keep_awake():
             finally:
                 s["depth"] -= 1
             if outermost:
-                try: s["rollout_tokens"] += _standby_rollout_tokens(outputs)
+                try: s["rollout_shape"] = _standby_rollout_shape(outputs, s.get("rollout_shape", (0, 0, 0)))
                 except Exception: pass
             return outputs
         return call
@@ -1908,7 +1914,8 @@ def patch_vllm_standby_keep_awake():
         # Only the sleep that ends a rollout may be skipped: the owner's call that ran the generate. The trainer's
         # first sleep, a resume, a user freeing the GPU, a callback: vLLM always sleeps.
         s = _standby_state(self)
-        tokens, s["rollout_tokens"] = s["rollout_tokens"], 0
+        tokens = _standby_rollout_tokens((), s.get("rollout_shape", (0, 0, 0)))
+        s["rollout_shape"] = (0, 0, 0)
         caller, s["rollout_caller"] = s.get("rollout_caller"), None
         rollout_end = caller is not None
         if rollout_end:
