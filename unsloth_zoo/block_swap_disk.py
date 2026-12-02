@@ -199,6 +199,9 @@ class _WinFile:
         if not h or h == ctypes.c_void_p(-1).value:
             raise ctypes.WinError(ctypes.get_last_error())
         self.h = h
+        # A read only file's size: a direct read that ends inside its last sector returns the short count, and the
+        # caller's next read starts unaligned at the end, which Windows refuses (EINVAL) instead of returning 0.
+        self.size = None if write else os.path.getsize(path)
 
     def _io(self, fn, mv, offset):
         ctypes, k = self.ctypes, self.k
@@ -233,6 +236,8 @@ class _WinFile:
             del buf
 
     def pread(self, mv, offset):
+        if self.size is not None and offset >= self.size:
+            return 0
         return self._io(self.k.ReadFile, mv, offset)
 
     def pwrite(self, mv, offset):
