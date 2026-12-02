@@ -2381,8 +2381,9 @@ def test_lane_norm_operands_match_stock_and_feed_verify_readers(monkeypatch, spl
 
 
 @nax_only
-@pytest.mark.parametrize("width", [640, 2048, 4096])
-def test_lane_residual_norm_matches_rounded_sum(width):
+@pytest.mark.parametrize("width", [640, 2048, 4096, 5120, 8192])
+@pytest.mark.parametrize("gs", [32, 64, 128])
+def test_lane_residual_norm_matches_rounded_sum(width, gs):
     from unittest.mock import patch
     from unsloth_zoo.mlx import inference, matmul
     norm = nn.RMSNorm(width)
@@ -2393,15 +2394,25 @@ def test_lane_residual_norm_matches_rounded_sum(width):
         expected, reference = norm(rounded), ()
         if rounded.dtype == mx.bfloat16:
             flat = expected.reshape(-1, width)
-            sums = matmul._lane_sums_launch(flat.shape[0], width, 64, flat.dtype, True)(inputs = [flat])
+            sums = matmul._lane_sums_launch(flat.shape[0], width, gs, flat.dtype, True)(inputs = [flat])
             reference = (*sums, matmul._lane_tensor_x(flat, 8))
         with (patch.object(inference, "_lane_norm_launch", wraps = inference._lane_norm_launch) as launch,
-              inference._lane_residual_normalized(norm, x, skip) as (merged, result)):
+              inference._lane_residual_normalized(norm, x, skip, gs) as (merged, result)):
             operands = inference._lane_norm_operands(result) or ()
             assert len(operands) == len(reference) and _same_bits(operands, reference)
             assert _same_bits([merged, result], [rounded, expected])
         if skip is res:
-            launch.assert_called_once_with(x.shape[1], width, True, True)
+            with inference._lane_normalized(norm, x, group_size = gs) as y:
+                flat, prepared = y.reshape(-1, width), inference._lane_norm_operands(y)
+                assert _same_bits([y], [norm(x)])
+                for bits in (4, 5):
+                    with patch.object(matmul, "_lane_sums_launch", side_effect = AssertionError):
+                        _, kept = matmul._lane_tensor_inputs(flat, gs, bits, "codes_guarded", prepared)
+                        assert kept[0] is prepared[0]
+                other = 64 if gs != 64 else 128
+                _, recomputed = matmul._lane_tensor_inputs(flat, other, 5, "codes_guarded", prepared)
+                assert recomputed[0].shape == (flat.shape[0], width // other)
+            launch.assert_called_once_with(x.shape[1], width, True, True, gs)
         else:
             launch.assert_not_called()
 

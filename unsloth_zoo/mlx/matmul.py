@@ -2095,9 +2095,9 @@ def _lane_qmm_probe_key():
 
 def _lane_tensor_inputs(x, group_size, bits, reader, prepared):
     split = reader == "bias"
-    if prepared and group_size == 64:
-        if bits == 4 and not split:
-            return x, prepared[:1]
+    if prepared and prepared[0].shape == (x.shape[0], x.shape[1] // group_size):
+        if not split and len(prepared) == 1:
+            return _lane_tensor_x(x, bits) if bits == 8 else x, prepared[:1]
         if len(prepared) == 4:
             return (prepared[3] if bits == 8 else x), prepared[:3 if split else 1]
     M, K = x.shape

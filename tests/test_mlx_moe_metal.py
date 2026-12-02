@@ -1114,6 +1114,29 @@ def _scoped_verifier(monkeypatch, tag, *, nax = None, bindings = True, qmv_rows 
     return verifier, native
 
 
+@_requires_tensor
+def test_shared_norm_layout_follows_active_tensor_readers(monkeypatch):
+    layer, hidden = _moe_layer(32, (4, "affine", 64)), mx.zeros((1, 7, 1536), mx.bfloat16)
+    layout = functools.partial(fusion._lane_post_layout, layer.mlp, hidden)
+    assert layout() == (None, False)
+    for name, group in (("gate_proj", 128), ("up_proj", 64)):
+        p = nn.QuantizedLinear(1536, group, False, group, 8).eval()
+        p.set_dtype(hidden.dtype)
+        p._unsloth_lane_qmm = True
+        setattr(layer.mlp.shared_expert, name, p)
+    routes = [fusion._small_m_runtime_key(fusion._LANE_QMM_ROUTE, 7, group, 1536, group, 8, hidden.dtype) for group in (128, 64)]
+    monkeypatch.setattr(fusion, "_NAX_QMM_VERIFIED", {routes[1]: False})
+    residual = functools.partial(fusion._lane_residual_normalized, layer.post_attention_layernorm, hidden, hidden)
+    with patch.object(fusion, "_lane_norm_launch", side_effect = AssertionError), residual(*layout()):
+        assert layout() == (None, False)
+    fusion._NAX_QMM_VERIFIED.update(dict.fromkeys(routes, True))
+    monkeypatch.setattr(fusion._VERIFY_STATE, "lane", True, raising = False)
+    with residual(*layout()) as (_, y), patch.object(fusion.matmul, "_lane_sums_launch", side_effect = AssertionError):
+        assert fusion._verify_lane(layer.mlp.shared_expert.gate_proj, y, fusion._resolved_bindings(fusion._NAX_QMM_CONTRACT)) is not None
+    layer.mlp.shared_expert.gate_proj._unsloth_lane_qmm = False
+    assert layout() == (64, True)
+
+
 @pytest.mark.parametrize("tensor, rows, bits, group_size, down", [
     (False, 5, 4, 64, None),
     (False, 7, 4, 64, None),

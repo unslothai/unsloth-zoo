@@ -3247,26 +3247,29 @@ _LANE_NORM_MAX_THREADS = 1024
 
 _LANE_NORM = """
     const uint row = threadgroup_position_in_grid.x, lid = thread_position_in_threadgroup.x;
-    constexpr uint G = K / 64;
+    constexpr uint G = K / GS, PAD = GS + 2;
     threadgroup float local_sums[32], local_inv[1];
-    // Pad the affine groups to spread the half-sum readers across banks.
-    threadgroup T values[G * 66];
-    float v[4], acc = 0;
-    for (uint j = 0; j < 4; ++j) {
-        const uint i = row * K + lid * 4 + j;
-        LOAD_NORM_VALUE
-        acc += v[j] * v[j];
+    threadgroup T values[G * PAD];
+    float acc = 0;
+    for (uint base = 4 * lid; base < K; base += 4 * TH) {
+        for (uint j = 0; j < 4; ++j) {
+            const uint col = base + j, i = row * K + col;
+            LOAD_NORM_VALUE
+            values[col / GS * PAD + col % GS] = value;
+            acc += float(value) * float(value);
+        }
     }
     const float inv = inv_rms(acc, K, eps, thread_index_in_simdgroup, simdgroup_index_in_threadgroup,
-                              K / (4 * 32), local_sums, local_inv);
-    for (uint j = 0; j < 4; ++j) {
-        const uint col = lid * 4 + j;
-        const T value = w[col] * T(v[j] * inv);
-        out[row * K + col] = value;
-        values[(lid / 16) * 66 + (lid % 16) * 4 + j] = value;
+                              simdgroups_per_threadgroup, local_sums, local_inv);
+    for (uint base = 4 * lid; base < K; base += 4 * TH) {
+        for (uint j = 0; j < 4; ++j) {
+            const uint col = base + j, slot = col / GS * PAD + col % GS;
+            const T value = w[col] * T(float(values[slot]) * inv);
+            out[row * K + col] = values[slot] = value;
 """
 _LANE_NORM_TRANSPOSE = "        xt[col * ROWS + row] = value;\n"
 _LANE_NORM_SUMS = """
+        }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (lid >= 2 * G) return;
@@ -3274,8 +3277,8 @@ _LANE_NORM_SUMS = """
     float half_sum = 0;
     {
         #pragma clang fp reassociate(off)
-        for (uint j = 0; j < 32; ++j)
-            half_sum += float(values[group * 66 + (lid % 2) * 32 + j]);
+        for (uint j = 0; j < GS / 2; ++j)
+            half_sum += float(values[group * PAD + (lid % 2) * (GS / 2) + j]);
     }
     const float total = half_sum + simd_shuffle_xor(half_sum, 1);
     if (lid % 2) return;
@@ -3372,11 +3375,9 @@ def _dense_simd_layout(source, half):
 
 @functools.cache
 def _lane_norm_kernel(split, residual):
-    load = "v[j] = float(x[i]);"
+    load = "const T value = x[i];"
     if residual:
-        load = """const T sum = T(float(x[i]) + float(skip[i]));
-        merged[i] = sum;
-        v[j] = float(sum);"""
+        load = "const T value = T(float(x[i]) + float(skip[i])); merged[i] = value;"
     return mx.fast.metal_kernel(
         name = "unsloth_lane_norm" + "_split" * split + "_residual" * residual, header = _NORM,
         input_names = ["x", "w", "eps", *(("skip",) if residual else ())],
@@ -3387,11 +3388,11 @@ def _lane_norm_kernel(split, residual):
 
 
 @functools.cache
-def _lane_norm_launch(rows, width, split, residual = False):
-    dtype, threads = mx.bfloat16, width // 4
-    shape, sums = (1, rows, width), (rows, width // 64)
+def _lane_norm_launch(rows, width, split, residual = False, group_size = 64):
+    dtype, threads = mx.bfloat16, min(width // 4, _LANE_NORM_MAX_THREADS)
+    shape, sums = (1, rows, width), (rows, width // group_size)
     return functools.partial(
-        _lane_norm_kernel(split, residual), template = [("T", dtype), ("ROWS", rows), ("K", width)],
+        _lane_norm_kernel(split, residual), template = [("T", dtype), ("ROWS", rows), ("K", width), ("GS", group_size), ("TH", threads)],
         grid = (threads * rows, 1, 1), threadgroup = (threads, 1, 1),
         output_shapes = [shape, sums, *([sums, sums, (width, rows)] if split else ()), *([shape] if residual else ())],
         output_dtypes = [dtype, mx.float32, *([dtype] * 3 if split else ()), *([dtype] if residual else ())],
@@ -3401,7 +3402,7 @@ def _lane_norm_launch(rows, width, split, residual = False):
 def _lane_norm_input(x):
     # Match MLX's single-row RMS reduction with four inputs per thread and whole SIMD groups.
     return (x.ndim == 3 and x.shape[0] == 1 and x.shape[1] > 0 and x.dtype == mx.bfloat16
-            and 0 < x.shape[-1] <= 4 * _LANE_NORM_MAX_THREADS and x.shape[-1] % (4 * 32) == 0
+            and 0 < x.shape[-1] <= 8 * _LANE_NORM_MAX_THREADS and x.shape[-1] % (4 * 32) == 0
             and x.size < 1 << 32)
 
 
@@ -3411,9 +3412,38 @@ def _lane_norm_fits(layer, x):
             or not getattr(_VERIFY_STATE, "lane", False) or getattr(_VERIFY_STATE, "lane_low", False)
             or getattr(_LANE_STATE, "native", False) or not _verify_nax_available()):
         return False
-    switch = getattr(getattr(layer, "mlp", None), "switch_mlp", None)
-    owner = _moe_gate_up_pack(switch)
-    return type(owner) is _PackedMoEGateUp and owner.metadata[2] == "affine"
+    return not layer.training
+
+
+@functools.lru_cache(maxsize = 512)
+def _lane_norm_layout(geometry, rows, width, dtype, fast):
+    widths, split = {}, set()
+    for columns, gs, bits in geometry:
+        reader = matmul.lane_qmm_geometry(rows, columns, width, gs, bits = bits, dtype = dtype)[1]
+        if reader != "simd":
+            widths[gs] = widths.get(gs, 0) + columns
+            if reader == "bias":
+                split.add(gs)
+    gs = max(widths, key = widths.get, default = None)
+    return gs, gs in split
+
+
+def _lane_norm_readers(projections, x):
+    geometry = []
+    shape, dtype = x.shape, x.dtype
+    for p in projections:
+        if isinstance(p, nn.QuantizedLinear) and not p.training and vars(p).get("_unsloth_lane_qmm"):
+            w = dict.get(p, "weight")
+            if (type(w) is mx.array and w.ndim == 2
+                    and _lane_plain_ready(p, shape, shape[1], shape[-1], dtype, _NAX_QMM_VERIFIED) is not None):
+                geometry.append((w.shape[0], p.group_size, p.bits))
+    return _lane_norm_layout(tuple(geometry), shape[1], shape[-1], dtype, matmul.fast_lane_verify.get())
+
+
+def _lane_post_layout(block, x):
+    common = getattr(block, "shared_expert", block)
+    return _lane_norm_readers((getattr(common, "gate_proj", None), getattr(common, "up_proj", None),
+                               getattr(block, "gate", None), getattr(block, "shared_expert_gate", None)), x)
 
 
 def _lane_norm_weight(norm, x):
@@ -3425,9 +3455,9 @@ def _lane_norm_weight(norm, x):
 
 
 @contextmanager
-def _lane_norm_scope(out, prepared):
+def _lane_norm_scope(out, prepared, group_size):
     outer = getattr(_VERIFY_STATE, "lane_norm", None)
-    _VERIFY_STATE.lane_norm = out, prepared
+    _VERIFY_STATE.lane_norm = out, prepared, group_size
     try:
         yield
     finally:
@@ -3435,33 +3465,33 @@ def _lane_norm_scope(out, prepared):
 
 
 @contextmanager
-def _lane_normalized(norm, x, *, split = False):
-    weight = _lane_norm_weight(norm, x)
+def _lane_normalized(norm, x, *, group_size = 64, split = False):
+    weight = _lane_norm_weight(norm, x) if group_size is not None else None
     if weight is None:
         yield norm(x)
         return
-    out, *prepared = _lane_norm_launch(x.shape[1], x.shape[-1], split)(inputs = [x, weight, _epsilon(norm.eps)])
-    with _lane_norm_scope(out, prepared):
+    out, *prepared = _lane_norm_launch(x.shape[1], x.shape[-1], split, group_size = group_size)(inputs = [x, weight, _epsilon(norm.eps)])
+    with _lane_norm_scope(out, prepared, group_size):
         yield out
 
 
 @contextmanager
-def _lane_residual_normalized(norm, x, residual):
-    weight = _lane_norm_weight(norm, x)
+def _lane_residual_normalized(norm, x, residual, group_size = 64, split = True):
+    weight = _lane_norm_weight(norm, x) if group_size is not None else None
     if weight is None or residual.dtype != x.dtype or residual.shape != x.shape:
         merged = x + residual
-        with _lane_normalized(norm, merged, split = True) as out:
+        with _lane_normalized(norm, merged, group_size = group_size, split = split) as out:
             yield merged, out
         return
-    out, *prepared, merged = _lane_norm_launch(x.shape[1], x.shape[-1], True, True)(
+    out, *prepared, merged = _lane_norm_launch(x.shape[1], x.shape[-1], split, True, group_size)(
         inputs = [x, weight, _epsilon(norm.eps), residual])
-    with _lane_norm_scope(out, prepared):
+    with _lane_norm_scope(out, prepared, group_size):
         yield merged, out
 
 
-def _lane_norm_operands(x):
+def _lane_norm_operands(x, group_size = None):
     entry = getattr(_VERIFY_STATE, "lane_norm", None)
-    return entry[1] if entry is not None and entry[0] is x else None
+    return entry[1] if entry is not None and entry[0] is x and group_size in (None, entry[2]) else None
 
 
 @functools.cache
@@ -10030,8 +10060,8 @@ def _fit_threadgroup(error, dtype, gqa):
     return True
 
 
-def _tensor_ffn_residual(verifier, block, norm, hidden, residual):
-    with _lane_residual_normalized(norm, hidden, residual) as (merged, normalized):
+def _tensor_ffn_residual(verifier, block, norm, hidden, residual, *, layout):
+    with _lane_residual_normalized(norm, hidden, residual, *layout) as (merged, normalized):
         return merged + verifier._feed_forward(block, normalized)
 
 
@@ -10137,7 +10167,7 @@ class _ScopedMoEFFN:
 
     def _finish(self, verifier, block, norm):
         if self.tensor_norm:
-            return functools.partial(_tensor_ffn_residual, verifier, block, norm)
+            return functools.partial(_tensor_ffn_residual, verifier, block, norm, layout = self.tensor_norm)
 
         def finish(hidden, residual):
             hidden = hidden + residual
@@ -10444,8 +10474,12 @@ def _scoped_moe_ffn(verifier, layer, hidden, *, tensor_norm = False):
     rows, top_k = hidden.shape[1], block.top_k
     if top_k <= 0 or not nax_gpu and not _moe_unsorted_routes(rows * top_k, getattr(block, "num_experts", 0)):
         return None
+    if tensor_norm is True:
+        tensor_norm = _lane_post_layout(block, hidden)
     slot = "verify_ffn_tensor" if tensor_norm else "verify_ffn"
     plan = vars(owner).get(slot)
+    if plan is not None and plan.tensor_norm != tensor_norm:
+        plan = None
     if plan is not None and not plan.matches(verifier, layer):
         if tensor_norm:
             vars(owner).pop(slot, None)
@@ -10752,14 +10786,20 @@ def _exact_verify_class(base, name, *cache_key):
 
     def submitted_layer(self, layer, hidden, mask, cache, *args):
         hidden = _tree_head_rows(hidden, cache)
-        if norm_bindings and _lane_norm_fits(layer, hidden) and _verify_bindings_intact(norm_bindings):
-            with _lane_normalized(layer.input_layernorm, hidden) as normed:
+        if (norm_bindings and base._layer is native_layer and _lane_norm_fits(layer, hidden)
+                and (lane_bindings := getattr(self, "_unsloth_lane_bindings", None)) is not None
+                and _verify_bindings_intact(lane_bindings) and _verify_bindings_intact(norm_bindings)):
+            mixer = "linear_attn" if layer.is_linear else "self_attn"
+            attention = getattr(layer, mixer)
+            gs, split = _lane_norm_readers((getattr(attention, name, None) for name in _DENSE_NORM_READERS[mixer]), hidden)
+            post = _lane_post_layout(layer.mlp, hidden)
+            with _lane_normalized(layer.input_layernorm, hidden, group_size = gs, split = split) as normed:
                 residual = (self._gated_delta(layer.linear_attn, normed, mask, cache) if layer.is_linear else
                             self._attention(layer.self_attn, normed, mask, cache, *args))
-            ffn = (_scoped_moe_ffn(self, layer, hidden, tensor_norm = True)
+            ffn = (_scoped_moe_ffn(self, layer, hidden, tensor_norm = post)
                    if scoped_moe_ffn and base._layer is native_layer else None)
             hidden = (ffn(hidden, residual) if ffn is not None else
-                      _tensor_ffn_residual(self, layer.mlp, layer.post_attention_layernorm, hidden, residual))
+                      _tensor_ffn_residual(self, layer.mlp, layer.post_attention_layernorm, hidden, residual, layout = post))
         elif (dense_simd_bindings and norm_bindings and base._layer is native_layer
               and (dense := _dense_simd_fits(layer, hidden)) is not None
               and _bindings_intact(norm_bindings) and _bindings_intact(dense_simd_bindings)):
@@ -11693,11 +11733,12 @@ def _verify_lane(p, x, bindings):
                                              operands = dense[1] if table else None)
                 if ys is not None:
                     return ys[0].reshape(1, x.shape[1], -1)
+        gs = getattr(p, "group_size", None)
         if has_repacked and isinstance(p, repack.RepackedLinear):
             with repack.read_repacked(p) as owner:
                 return _lane_rows(p, x, bindings, packed = owner is not None and owner._lane_direct(x),
-                                  prepared = _lane_norm_operands(x))
-        return _lane_rows(p, x, bindings, packed = False, prepared = _lane_norm_operands(x))
+                                  prepared = _lane_norm_operands(x, gs))
+        return _lane_rows(p, x, bindings, packed = False, prepared = _lane_norm_operands(x, gs))
     return None
 
 
