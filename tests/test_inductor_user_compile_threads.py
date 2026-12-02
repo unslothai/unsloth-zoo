@@ -25,9 +25,12 @@ import unsloth_zoo.temporary_patches.common as common
 if os.environ.get("_PROBE_LATE_THREADS"):
     os.environ["UNSLOTH_COMPILE_THREADS"] = os.environ["_PROBE_LATE_THREADS"]
 from unsloth_zoo.patching_utils import patch_torch_compile
-patch_torch_compile(debug = False)
 import torch._inductor.config as config
-print(json.dumps({"env": os.environ.get("TORCHINDUCTOR_COMPILE_THREADS"), "config": config.compile_threads,
+before = config.compile_threads
+if os.environ.get("_PROBE_WIN32") == "1":
+    sys.platform = "win32"
+patch_torch_compile(debug = False)
+print(json.dumps({"before": before, "env": os.environ.get("TORCHINDUCTOR_COMPILE_THREADS"), "config": config.compile_threads,
                   "options": common.get_torch_compile_options().get("compile_threads")}))
 """
 
@@ -51,13 +54,18 @@ def _auto():
 @pytest.mark.skipif(sys.platform == "win32", reason = "Windows always compiles with one worker")
 def test_torchinductor_compile_threads_set_before_import_is_kept():
     got = _probe(TORCHINDUCTOR_COMPILE_THREADS = "1")
-    assert got == {"env": "1", "config": 1, "options": 1}, got
+    assert (got["env"], got["config"], got["options"]) == ("1", 1, 1), got
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason = "Windows always compiles with one worker")
 def test_unsloth_compile_threads_is_kept():
     got = _probe(UNSLOTH_COMPILE_THREADS = "2")
     assert got["options"] == 2 and got["config"] == 2 and got["env"] == "2", got
+
+
+def test_windows_keeps_inductor_config_on_unsloth_compile_threads():
+    got = _probe(UNSLOTH_COMPILE_THREADS = "2", _PROBE_WIN32 = "1")
+    assert got["env"] is None and got["config"] == got["before"], got
 
 
 def test_vllm_import_time_value_is_not_honoured():

@@ -251,10 +251,12 @@ def patch_torch_compile(debug = False, O3 = False, ignore_errors = True):
         DEBUGGING = ""
         os.environ.pop("TORCHDYNAMO_VERBOSE", None)
         # Keep _gpu_init's forcing: Inductor's compile workers cannot enumerate a cgroup
-        # pinned GPU and raise "Could not find an active GPU backend". A count the user set is kept too.
+        # pinned GPU and raise "Could not find an active GPU backend". A count the user set is kept too,
+        # except on Windows, which stays at one worker as determine_compile_threads does.
         if os.environ.get("UNSLOTH_FORCE_SINGLE_COMPILE_WORKER", "0") != "1":
+            import sys
             from unsloth_zoo.temporary_patches.common import requested_compile_threads
-            requested = requested_compile_threads()
+            requested = None if sys.platform == "win32" else requested_compile_threads()
             if requested is None:
                 os.environ.pop("TORCHINDUCTOR_COMPILE_THREADS", None)
             else:
