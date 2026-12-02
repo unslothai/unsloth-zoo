@@ -285,3 +285,27 @@ def test_per_expert_experts_run_only_routed_rows(top_k, dtype, monkeypatch):
     assert torch.allclose(dx.float(), d_dx.float(), atol = atol, rtol = 1e-3)
     for name, grad in grads.items():
         assert torch.allclose(grad.float(), d_grads[name].float(), atol = atol, rtol = 1e-2), name
+
+
+def test_per_expert_lora_bias_keeps_the_dense_path():
+    peft = pytest.importorskip("peft")
+    import unsloth_zoo.temporary_patches.llama4_moe as llama4_moe
+
+    moe = _per_expert_moe(1, torch.float32)
+    targets = [f"experts.{i}.down_proj" for i in range(len(moe.experts))]
+    model = peft.get_peft_model(
+        torch.nn.ModuleDict({"m": moe}), peft.LoraConfig(r = 4, target_modules = targets, lora_bias = True),
+    )
+    with torch.no_grad():
+        for name, p in model.named_parameters():
+            if "lora_B" in name and name.endswith("bias"):
+                p.fill_(0.5)
+    assert not llama4_moe._llama4_experts_map_zero_to_zero(moe.experts)
+    x = torch.randn(2, 5, HIDDEN, device = DEVICE)
+    rows = []
+    hooks = [e.register_forward_hook(lambda m, i, o: rows.append(i[0].shape[0])) for e in moe.experts]
+    moe(x)
+    for h in hooks:
+        h.remove()
+    # A biased expert maps 0 to its bias, so every expert must still see every token.
+    assert rows == [x.shape[0] * x.shape[1]] * len(moe.experts)

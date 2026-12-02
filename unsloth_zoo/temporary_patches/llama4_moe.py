@@ -57,6 +57,17 @@ def _llama4_moe_lora_extractor(wrapper, weight_A, weight_B, scaling, num_experts
 _LLAMA4_DENSE_PER_EXPERT = os.environ.get("UNSLOTH_LLAMA4_DENSE_PER_EXPERT", "0") == "1"
 
 
+def _llama4_experts_map_zero_to_zero(experts):
+    # A base or lora_bias bias makes expert(0) != 0, which the dense path adds for every unrouted token.
+    # Reads _modules / _parameters / __dict__ directly: nn.Module.__getattr__ costs ~100 us per layer here.
+    for expert in experts._modules.values():
+        for proj in expert._modules.values():
+            base = proj._modules.get("base_layer", proj)
+            if base._parameters.get("bias") is not None or any(proj.__dict__.get("lora_bias", {}).values()):
+                return False
+    return True
+
+
 def _llama4_per_expert_routed(experts, hidden_states, router_scores):
     # Unrouted scores are exactly 0 and a bias-free expert maps 0 to 0: the dense path adds only zeros for them.
     token_idx, expert_idx = (router_scores != 0).nonzero(as_tuple = True)
@@ -90,6 +101,7 @@ def Llama4TextMoe_forward(self, hidden_states):
             not _LLAMA4_DENSE_PER_EXPERT
             and isinstance(experts, torch.nn.ModuleList)
             and len(experts) == router_scores.shape[1]
+            and _llama4_experts_map_zero_to_zero(experts)
         ):
             out = self.shared_expert(hidden_states)
             out.add_(_llama4_per_expert_routed(experts, hidden_states, router_scores))
