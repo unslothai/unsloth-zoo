@@ -93,6 +93,25 @@ def test_qwen3_next_gdn_aliases_fused_projections(vllm_version):
         torch.testing.assert_close(rebuilt(x), hf(x), rtol = 0, atol = 0)
 
 
+
+def test_qwen3_next_gdn_row_fp8_is_hf_oriented():
+    # vLLM's online row FP8 (load_in_fp8 = True) keeps the weight transposed, (in, out), with an [out, 1] scale.
+    from unsloth_zoo.empty_model import extract_gdn_layers
+    _, _, hf = _hf_gdn()
+    gdn = _vllm_gdn(hf)
+    for name in ("in_proj_qkvz", "in_proj_ba"):
+        w = getattr(hf, name).weight.detach()
+        layer = _Linear(w.to(torch.float8_e4m3fn).t(), [w.shape[0]])
+        layer.weight_scale = torch.nn.Parameter(torch.ones(w.shape[0], 1), requires_grad = False)
+        setattr(gdn, name, layer)
+    state_dict, quant_state_dict = {}, {}
+    extract_gdn_layers(gdn, "p", state_dict, quant_state_dict, _get_state_dict)
+    for name in ("in_proj_qkvz", "in_proj_ba"):
+        got = quant_state_dict[f"p.{name}.weight"]
+        assert got.shape == getattr(hf, name).weight.shape
+        assert got.data_ptr() == getattr(gdn, name).weight.data_ptr()
+        assert quant_state_dict[f"p.{name}.weight_scale"].shape == (got.shape[0], 1)
+
 def test_qwen3_5_gdn_still_split():
     from unsloth_zoo.empty_model import extract_gdn_layers
     _, _, hf = _hf_gdn()
