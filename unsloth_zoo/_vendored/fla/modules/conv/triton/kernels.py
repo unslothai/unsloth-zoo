@@ -139,7 +139,9 @@ def causal_conv1d_fwd_kernel(
 
 
 @triton.heuristics({
-    'HAS_WEIGHT': lambda args: args['dw'] is not None,
+    # Unsloth: a frozen filter (LoRA) skips dw (B*NT x D x W float32) but still applies weight to dx.
+    'HAS_WEIGHT': lambda args: args['weight'] is not None,
+    'NEED_DW': lambda args: args['dw'] is not None,
     'HAS_BIAS': lambda args: args['db'] is not None,
     'USE_INITIAL_STATE': lambda args: args['initial_state'] is not None,
     'USE_FINAL_STATE': lambda args: args['dht'] is not None,
@@ -185,7 +187,8 @@ def causal_conv1d_bwd_kernel(
     BW: tl.constexpr,  # block along conv width
     BD: tl.constexpr,  # block along D
     ACTIVATION: tl.constexpr,  # activation name
-    HAS_WEIGHT: tl.constexpr,  # norm weight given
+    HAS_WEIGHT: tl.constexpr,  # conv filter given
+    NEED_DW: tl.constexpr,  # filter gradient wanted
     HAS_BIAS: tl.constexpr,  # bias given
     USE_INITIAL_STATE: tl.constexpr,  # h0 given
     USE_FINAL_STATE: tl.constexpr,  # final state grad given
@@ -216,9 +219,10 @@ def causal_conv1d_bwd_kernel(
     m_w = o_w >= 0
     m_x = (o_t < T)[:, None] & m_d[None, :]
 
-    if HAS_WEIGHT:
+    if NEED_DW:
         p_x = p_x + o_t[:, None] * stride_x_t + o_d[None, :] * stride_x_d
         b_x = tl.load(p_x, mask=m_x, other=0.0)
+    if HAS_WEIGHT:
         # [BD, BW]
         b_w = tl.load(weight + o_d[:, None] * W + o_w, mask=m_d[:, None] & m_w, other=0)
 
@@ -241,6 +245,7 @@ def causal_conv1d_bwd_kernel(
             if HAS_WEIGHT:
                 # [BT, BD]
                 b_wdy = b_wdy * tl.sum(b_w * (o_w == (W - i_w - 1)), 1)
+            if NEED_DW:
                 # [BD]
                 b_dw = tl.sum(b_dy * b_x, 0)
                 tl.store(dw + i_tg * D*W + o_d * W + W - i_w - 1, b_dw.to(dw.dtype.element_ty), mask=m_d)
@@ -263,6 +268,7 @@ def causal_conv1d_bwd_kernel(
             if HAS_WEIGHT:
                 # [BT, BD]
                 b_wdy = b_wdy * tl.sum(b_w * (o_w == (W - i_w - 1)), 1)
+            if NEED_DW:
                 # [BD]
                 b_dw = tl.sum(b_dy * b_x, 0)
                 tl.store(dw + i_tg * D*W + o_d * W + W - i_w - 1, b_dw.to(dw.dtype.element_ty), mask=m_d)
@@ -281,7 +287,7 @@ def causal_conv1d_bwd_kernel(
                 b_y_shift = tl.load(p_y, mask=((o_dy < T)[:, None] & m_d[None, :]), other=0.0).to(tl.float32)
                 b_ys = tl.sigmoid(b_y_shift)
                 b_dy_shift = b_dy_shift * b_ys * (1 + b_y_shift * (1 - b_ys))
-            if HAS_WEIGHT:
+            if NEED_DW:
                 # gradient comes from x：sum_t dy[t+i_w] * x[t]
                 b_dw = tl.sum(b_dy_shift * b_x, 0)
                 # index of cache：c = W - i_w + t
