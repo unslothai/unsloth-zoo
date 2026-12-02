@@ -411,8 +411,7 @@ def test_direct_reads_span_the_bounce_buffer_at_odd_offsets(tmp_path, monkeypatc
 @_linux
 @pytest.mark.parametrize("off, n", [(9000, 3000), (0, 12_000), (4096, 8192), (9999, 2)])
 def test_direct_read_past_the_end_of_a_truncated_file_raises(tmp_path, monkeypatch, off, n):
-    # A truncated / corrupt shard: the header promises bytes the file does not have. The direct read rounds its span
-    # up past the end, so a short final read must raise instead of leaving stale bounce bytes in the tail.
+    # Truncated shard: the header promises bytes the file lacks; must raise, not return stale bounce bytes.
     monkeypatch.setattr(_disk, "_BOUNCE_BYTES", 16384)
     monkeypatch.setattr(_disk, "_BOUNCE", __import__("threading").local())
     path = tmp_path / "trunc.bin"
@@ -425,7 +424,6 @@ def test_direct_read_past_the_end_of_a_truncated_file_raises(tmp_path, monkeypat
     out = torch.zeros(n, dtype = torch.uint8)
     with pytest.raises(OSError, match = "short read"):
         f.read_into(off, out, drop = True)
-    # Reads that end at or before the end of the file still succeed.
     ok = torch.empty(10_000 - off if off < 10_000 else 0, dtype = torch.uint8)
     if ok.numel():
         f.read_into(off, ok, drop = True)
