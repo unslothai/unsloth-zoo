@@ -14,8 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Block swap disk tier on Windows: unbuffered overlapped I/O. Tests marked `_win` run only there."""
-
 import importlib.util
 import os
 import sys
@@ -80,8 +78,7 @@ def test_windows_candidates_skip_the_linux_scratch_mount(monkeypatch):
 @pytest.mark.skipif(not hasattr(os, "preadv"), reason = "POSIX stand-in for the unbuffered handle")
 @pytest.mark.parametrize("off, n", [(0, 100_003), (99_000, 1003)])
 def test_unbuffered_read_to_end_of_file_keeps_the_unbuffered_handle(tmp_path, monkeypatch, off, n):
-    # Windows refuses an unbuffered read at an unaligned offset: a retry from the tail past a partial last
-    # sector used to hit that and drop the unbuffered handle for good.
+    # Regression: a retry from the unaligned tail past a partial last sector dropped the unbuffered handle.
     monkeypatch.setattr(_disk, "_BOUNCE_BYTES", 8192)
     monkeypatch.setattr(_disk, "_BOUNCE", threading.local())
     data = torch.randint(0, 255, (100_003,), dtype = torch.uint8, generator = torch.Generator().manual_seed(4))
@@ -208,7 +205,7 @@ def test_checkpoint_file_reads_any_range_unbuffered_and_buffered(tmp_path, monke
         out = torch.empty(n, dtype = torch.uint8)
         f.read_into(off, out, drop = drop)
         assert torch.equal(out, data[off:off + n]), (off, n, drop)
-    assert f.dfd is not None  # still set: no read fell back to buffered reads
+    assert f.dfd is not None
     f.close()
     os.remove(path)
 

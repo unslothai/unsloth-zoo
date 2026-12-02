@@ -21,7 +21,7 @@ exactly like its slot on the card, in the weights' own storage format (4-bit, pa
 A fetch reads the layer with O_DIRECT, so no page cache competes with the pinned host tier, into a small pinned
 staging ring on worker threads, then copies it to the card's slot on the swap's copy stream.
 Only used where host RAM would otherwise refuse the offload; UNSLOTH_OFFLOAD_DISK=0 restores that refusal.
-On Windows: kernel32 unbuffered I/O (FILE_FLAG_NO_BUFFERING) in place of O_DIRECT; the spill file is deleted on close.
+On Windows: unbuffered kernel32 I/O (FILE_FLAG_NO_BUFFERING) replaces O_DIRECT.
 
 When the spill directory has no room, weights whose bytes are already in a safetensors file of the model's
 checkpoint (as loaded, not transformed) are not copied: CheckpointRegion serves them from the shard files in place,
