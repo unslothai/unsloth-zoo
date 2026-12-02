@@ -22,8 +22,9 @@ take a cache-sized slice, call torch's own fused AdamW kernel on it (so moments 
 bit) and then form weight * (1 - lr * wd) + update, add the same table noise (computed in registers rather than read)
 and truncate in a single pass. The result is bit-identical to the eager step.
 
-Never needed: Windows, a missing or failing compiler, or UNSLOTH_CPU_SR_NATIVE=0 keep the eager step. The build is
-cached under TORCH_EXTENSIONS_DIR, never from a folder another account can write.
+Never needed: a missing or failing compiler, or UNSLOTH_CPU_SR_NATIVE=0 keep the eager step. On Windows the compiler
+is MSVC (cl.exe on PATH, else the newest Visual Studio with the C++ tools, found by vswhere); without one the eager
+step stays, silently. The build is cached under TORCH_EXTENSIONS_DIR, never from a folder another account can write.
 """
 
 __all__ = ["native_sr_step", "native_sr_available"]
@@ -45,9 +46,20 @@ _SOURCE = r"""
 #include <c10/core/impl/LocalDispatchKeySet.h>
 #include <torch/library.h>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
 #include <dlfcn.h>
+#endif
 
 #include <algorithm>
+#include <cmath>
 #include <atomic>
 #include <cstdint>
 #include <cstring>
@@ -99,7 +111,11 @@ inline void round_run(uint16_t* __restrict w, uint16_t* __restrict u, const uint
     float uf, wf;
     std::memcpy(&uf, &ub, 4);
     std::memcpy(&wf, &wb, 4);
+#ifdef _MSC_VER
+    float f = std::fmaf(wf, decay, uf);  // a true fused multiply-add, as __builtin_fmaf (built with /fp:precise)
+#else
     float f = __builtin_fmaf(wf, decay, uf);  // torch's add_(other, alpha) is fmadd(other, alpha, self)
+#endif
     uint32_t b;
     std::memcpy(&b, &f, 4);
     w[k] = uint16_t((b + uint16_t(mix[k] ^ last)) >> 16);
@@ -124,6 +140,13 @@ void round_pass(uint16_t* w, uint16_t* u, int64_t n, float decay, uint32_t j0, u
 using SetThreads = void (*)(int);
 SetThreads omp_set_threads() {
   static SetThreads fn = []() -> SetThreads {
+#ifdef _WIN32
+    // torch's Windows wheels load Intel's OpenMP (libiomp5md); MSVC's and LLVM's runtimes for other builds.
+    for (const char* name : {"libiomp5md.dll", "vcomp140.dll", "libomp140.x86_64.dll", "libomp140.aarch64.dll"})
+      if (HMODULE lib = GetModuleHandleA(name))
+        if (FARPROC f = GetProcAddress(lib, "omp_set_num_threads")) return reinterpret_cast<SetThreads>(f);
+    return nullptr;
+#else
     if (void* f = dlsym(RTLD_DEFAULT, "omp_set_num_threads")) return reinterpret_cast<SetThreads>(f);
     Dl_info info;
     if (dladdr(reinterpret_cast<void*>(&at::in_parallel_region), &info) && info.dli_fname) {
@@ -134,6 +157,7 @@ SetThreads omp_set_threads() {
       }
     }
     return nullptr;
+#endif
   }();
   return fn;
 }
@@ -249,6 +273,8 @@ def _arch_flags():
 def _cpu_key():
     """Identifies the CPU the -march=native build is for (a shared cache must not hand it to another CPU)."""
     text = platform.machine() + platform.processor()
+    if os.name == "nt":
+        return text + _msvc_arch()
     try:
         with open("/proc/cpuinfo") as fh:
             for line in fh:
@@ -263,7 +289,79 @@ def _cpu_key():
     return text
 
 
+def _msvc_arch():
+    """The /arch flag for this CPU (MSVC has no -march=native): torch's own runtime dispatch level."""
+    try:
+        level = torch.backends.cpu.get_cpu_capability()
+    except Exception:  # noqa: BLE001
+        return ""
+    return {"AVX512": "/arch:AVX512", "AVX2": "/arch:AVX2"}.get(level, "")
+
+
+@functools.cache
+def _msvc_env():
+    """The environment cl.exe runs in: this one when cl is on PATH, else that of vcvarsall from the newest Visual
+    Studio with the C++ tools for this machine (found by vswhere). None when there is no MSVC."""
+    import shutil
+    if shutil.which("cl"):
+        return dict(os.environ)
+    arm = platform.machine().lower() in ("arm64", "aarch64")
+    vswhere = os.path.join(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"),
+                           "Microsoft Visual Studio", "Installer", "vswhere.exe")
+    if not os.path.isfile(vswhere):
+        return None
+    tools = "Microsoft.VisualStudio.Component.VC.Tools." + ("ARM64" if arm else "x86.x64")
+    found = subprocess.run([vswhere, "-latest", "-products", "*", "-requires", tools, "-property",
+                            "installationPath"], capture_output = True, text = True, timeout = 60).stdout.strip()
+    vcvars = os.path.join(found.splitlines()[0], "VC", "Auxiliary", "Build", "vcvarsall.bat") if found else ""
+    if not os.path.isfile(vcvars):
+        return None
+    run = subprocess.run(f'cmd /s /c ""{vcvars}" {"arm64" if arm else "x64"} >nul && set"', capture_output = True,
+                         text = True, errors = "replace", timeout = 300)
+    env = dict(line.split("=", 1) for line in run.stdout.splitlines() if "=" in line and not line.startswith("="))
+    return env if run.returncode == 0 and any(k.upper() == "PATH" for k in env) else None
+
+
+def _windows_commands():
+    """cl.exe command lines to try in order: /fp:precise keeps every float operation as written (the fused
+    multiply-add is the explicit std::fmaf), so the result is the eager step's bit for bit."""
+    from torch.utils import cpp_extension
+    lib_dir = os.path.join(os.path.dirname(torch.__file__), "lib")
+    flags = ["/nologo", "/O2", "/fp:precise", "/DNDEBUG", "/LD", *cpp_extension.COMMON_MSVC_FLAGS]
+    flags += [f"/I{p}" for p in cpp_extension.include_paths()]
+    links = ["/link", f"/LIBPATH:{lib_dir}", "c10.lib", "torch_cpu.lib"]
+    archs = [[_msvc_arch()], []] if _msvc_arch() else [[]]
+    # Relative names in the build folder: no quoting of a profile path with spaces in /Fe or /Fo.
+    return [["cl", std, *a, *flags, "sr.cpp", "/Fesr.dll", "/Fosr.obj", *links]
+            for std in ("/std:c++20", "/std:c++17") for a in archs]
+
+
+def _build_windows(path):
+    env = _msvc_env()
+    if env is None:
+        raise RuntimeError("no MSVC (Visual Studio C++ build tools)")
+    with tempfile.TemporaryDirectory(dir = os.path.dirname(path)) as tmp:
+        src = os.path.join(tmp, "sr.cpp")
+        with open(src, "w") as fh:
+            fh.write(_SOURCE)
+        out = os.path.join(tmp, "sr.dll")
+        error = None
+        for cmd in _windows_commands():
+            try:
+                run = subprocess.run(cmd, capture_output = True, text = True, errors = "replace", env = env,
+                                     cwd = tmp, timeout = 600)
+            except (OSError, subprocess.SubprocessError) as exc:
+                raise RuntimeError(f"cannot run cl: {exc}") from exc
+            if run.returncode == 0:
+                os.replace(out, path)
+                return
+            error = (run.stdout + run.stderr)[-2000:]
+        raise RuntimeError(f"build failed: {error}")
+
+
 def _build(path):
+    if os.name == "nt":
+        return _build_windows(path)
     from torch.utils import cpp_extension
     compiler = os.environ.get("CXX", "c++")
     lib_dir = os.path.join(os.path.dirname(torch.__file__), "lib")
@@ -294,9 +392,22 @@ def _build(path):
         raise RuntimeError(f"build failed: {error}")
 
 
+def _windows_trusted_dir(path):
+    """Windows: inside this account's profile, whose folders only it (and administrators) can write by default."""
+    profile = os.environ.get("USERPROFILE") or os.path.expanduser("~")
+    try:
+        real, home = os.path.realpath(path), os.path.realpath(profile)
+        return os.path.isdir(real) and os.path.commonpath([os.path.normcase(real), os.path.normcase(home)]) \
+            == os.path.normcase(home)
+    except (OSError, ValueError):
+        return False
+
+
 def _trusted_dir(path):
     """No foreign-owned, group/other-writable, non-sticky ancestor: another account could swap this folder or plant the .so."""
     import stat
+    if os.name == "nt":
+        return _windows_trusted_dir(path)
     try:
         st = os.lstat(path)
         if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid():
@@ -336,8 +447,9 @@ def _owned_regular_file(path):
         st = os.lstat(path)
     except OSError:
         return False
-    # Folder is ours and 0700, so file mode bits don't matter (umask 002 builds stay reused).
-    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid():
+    # Folder is ours and 0700, so file mode bits don't matter (umask 002 builds stay reused). Windows has no uid:
+    # the folder sits in this account's profile.
+    if not stat.S_ISREG(st.st_mode) or (os.name != "nt" and st.st_uid != os.geteuid()):
         try:
             os.unlink(path)
         except OSError:
@@ -349,15 +461,15 @@ def _owned_regular_file(path):
 @functools.cache
 def _load():
     """The op, or None (and why, once) when it cannot be built here."""
-    if os.name == "nt":
-        return None
     try:
         from torch.utils import cpp_extension
         key = hashlib.sha256("\n".join([_SOURCE, torch.__version__, sys.version, _cpu_key(),
                                         os.environ.get("CXX", "")]).encode()).hexdigest()[:16]
         root = _private_root(os.environ.get("TORCH_EXTENSIONS_DIR"), cpp_extension.get_default_build_root())
-        path = os.path.join(root, f"unsloth_cpu_sr_{key}.so")
+        path = os.path.join(root, f"unsloth_cpu_sr_{key}.{'dll' if os.name == 'nt' else 'so'}")
         if not _owned_regular_file(path):
+            if os.name == "nt" and _msvc_env() is None:
+                return None  # most Windows machines: the eager step is the expected route, nothing to report
             print("Unsloth: building the native CPU stochastic rounding step (once per machine, under a minute).")
             _build(path)
         torch.ops.load_library(path)
