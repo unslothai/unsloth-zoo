@@ -261,12 +261,12 @@ def test_compile_gate_arithmetic(monkeypatch, step_s, steps_left, expected):
 
 
 @pytest.mark.parametrize("step_s, steps_left, apple, expected", [
-    (0.76, 298, True, True),      # Qwen3-0.6B, M5 Max, 300 steps: 15.9 s saved > 7 s (compile measured 5.3% faster)
-    (0.38, 298, True, True),      # Gemma 3 270M, M5 Max, 300 steps: 7.9 s saved > 7 s (5.1% faster)
-    (0.76, 58, True, False),      # 60-step notebook default: under the 100-step floor
-    (0.38, 58, True, False),      # Gemma 60 steps: compile measured 10% slower
+    (0.76, 298, True, True),      # Qwen3-0.6B, M5 Max: compile measured faster
+    (0.38, 298, True, True),      # Gemma 3 270M: 7.9 s saved > 7 s
+    (0.76, 58, True, False),      # under the 100-step floor
+    (0.38, 58, True, False),
     (0.38, 200, True, False),     # 5.3 s saved < 7 s
-    (0.76, 298, False, False),    # same run off Apple Silicon keeps the Linux 45 s cost
+    (0.76, 298, False, False),    # off Apple Silicon: 45 s
 ])
 def test_compile_gate_apple_silicon_cost(monkeypatch, step_s, steps_left, apple, expected):
     from unsloth_zoo.cpu import trainer

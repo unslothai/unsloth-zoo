@@ -224,11 +224,10 @@ def _check_cpu_packing(model, training_args):
 # Auto mode compiles only if the steps left repay the cold compile. Calibrated on 2-4 vCPU GitHub runners
 # (SFT LoRA): cost over twice the worst measured cold compile, saving at the low end of the measured range.
 # UNSLOTH_CPU_COMPILE_COST_S / UNSLOTH_CPU_COMPILE_SAVING override.
-_COMPILE_COLD_SECONDS = 45.0  # Linux: cold 7-14 s (x86) / 10-20 s (Arm), plus 6-10 s when shapes go dynamic
+_COMPILE_COLD_SECONDS = 45.0
 
 
-# Apple Silicon (M5 Max, 6 threads): cold compile 4.7-5.4 s with no dynamic-shape step after it, break-even
-# 60-70 eager-s. 45 s kept 300-step runs eager although compile was 5% faster end to end.
+# Apple Silicon cold compiles in ~5 s with no dynamic-shape recompile after it (M5 Max).
 _COMPILE_COLD_SECONDS_APPLE = 7.0
 
 
