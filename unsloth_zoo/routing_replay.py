@@ -485,7 +485,7 @@ class _Store(dict):
     def __init__(self):
         super().__init__()
         self.weights = {}
-        # Completions vLLM returned no routes for: their tokens must not reach an older rollout's capture.
+        # Keys vLLM returned no routes for: an older rollout's capture must not stand in.
         self.missing = set()
 
 
@@ -648,8 +648,7 @@ def _lookup_routes(key, exact = False, edge_pads_only = False):
                 full = unpadded.get(key, None)
                 rows = None
                 if full is not None and edge_pads_only and _interior_pad(full, pad):
-                    # The rollout attended a pad id (eos) inside its history that this row lacks:
-                    # another causal prefix, so its routes are not this row's.
+                    # The capture attended an interior eos this row lacks: another causal prefix.
                     full = None
                 if full is not None and full not in store:
                     missing |= full in getattr(store, "missing", ())
@@ -668,8 +667,7 @@ def _lookup_routes(key, exact = False, edge_pads_only = False):
         if found is not None:
             return found.clamp_min(-1), found_weights
         if missing:
-            # This rollout generated these tokens without routes: an older capture of the same
-            # tokens came from another policy, so the trainer keeps its natural routing.
+            # Older captures of these tokens came from another policy.
             return None, None
     return None, None
 
@@ -1472,8 +1470,7 @@ def _router_hook(layer_index, compact = None):
         if recomputed is None:
             # Replay rows live on the input ids' device; a device map can put this layer elsewhere.
             forced = replay[:, row, :].to(ids2.device, non_blocking = True)
-            # A row with any id outside this layer's experts (a mismatched capture) keeps its natural
-            # routing whole, like the -1 missing-route sentinel; clamping would force a real expert.
+            # Any id outside this layer's experts keeps the row natural; clamping would force a real expert.
             valid = ((forced >= 0) & (forced < num_experts)).all(dim = -1, keepdim = True)
             forced = torch.where(valid, forced, ids2.long())
             current_weights = _STATE.current_weights

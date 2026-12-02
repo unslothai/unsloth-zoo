@@ -41,7 +41,6 @@ def replay(monkeypatch):
 
 
 def _record(ids, routes, dtype = None):
-    # vLLM returns routing for every forwarded token: all but the last sampled one.
     routed = torch.tensor(routes, dtype = dtype).reshape(-1, 1, 2)
     completion = SimpleNamespace(token_ids = ids[-1:], routed_experts = routed)
     request = SimpleNamespace(prompt_token_ids = ids[:-1], outputs = [completion])
@@ -49,7 +48,7 @@ def _record(ids, routes, dtype = None):
 
 
 def _hook(replay_rows):
-    # Four experts, natural top-2 [0, 1] on every token.
+    # Four experts, natural top-2 [0, 1].
     rr._STATE.current = replay_rows
     rr._STATE.in_forward = True
     logits = torch.tensor([[4.0, 3.0, 2.0, 1.0]] * replay_rows.shape[0])
@@ -65,7 +64,6 @@ def test_out_of_range_capture_keeps_natural_routing(replay):
     rows = rr._build_replay(torch.tensor([[1, 2]]), None)
     assert rows is not None
     out, _, natural, weights = _hook(rows)
-    # Row 0 had an id past the last expert: kept whole, not clamped to [3, 3].
     assert out[2][0].tolist() == natural[0].tolist() == [0, 1]
     torch.testing.assert_close(out[1][0], weights[0])
 
@@ -90,21 +88,19 @@ def test_wide_capture_id_does_not_wrap_onto_a_real_expert(replay):
 
 
 def test_eos_inside_recorded_history_is_not_borrowed(replay):
-    # pad == eos: only [10, EOS, 20, 30] was recorded; a fully attended [10, 20, 30] has another prefix.
+    # pad == eos: a fully attended [10, 20, 30] is another prefix than the recorded [10, EOS, 20, 30].
     rr._STATE.pad_token_id = EOS
     _record([10, EOS, 20, 30], [[0, 1], [1, 2], [2, 3]])
     ids = torch.tensor([[10, 20, 30]])
     out = rr._build_replay(ids, None, torch.ones_like(ids))
     assert out is None or bool((out < 0).all())
     assert rr.routing_replay_stats()["replayed_tokens"] == 0
-    # The recorded history itself still replays.
     own = torch.tensor([[10, EOS, 20, 30]])
     out = rr._build_replay(own, None, torch.ones_like(own))
     assert out[:3, 0].tolist() == [[0, 1], [1, 2], [2, 3]]
 
 
 def test_trailing_eos_outside_the_mask_still_replays(replay):
-    # The completion's eos left out by the mask: only an edge pad id was dropped.
     rr._STATE.pad_token_id = EOS
     _record([10, 20, 30, EOS], [[0, 1], [1, 2], [2, 3]])
     ids = torch.tensor([[EOS, 10, 20, 30]])
@@ -131,7 +127,7 @@ def test_missing_capture_does_not_reach_an_older_rollout(replay, sibling):
     ids = torch.tensor([[10, 11, 2]])
     assert rr._build_replay(ids, None, torch.ones_like(ids)) is not None
     rr._STATE.forwarded_since_record = True  # a scoring forward closed rollout 1
-    # Rollout 2 regenerates the same tokens, but vLLM returned no routes for them.
+    # Rollout 2 regenerates the same tokens without routes.
     calls = [_missing([10, 11, 2])] + ([_routed([5, 6, 7], [[2, 3], [3, 2]])] if sibling else [])
     rr.record_routed_experts(calls, pad_token_id = EOS)
     assert rr._build_replay(ids, None, torch.ones_like(ids)) is None
