@@ -346,7 +346,13 @@ def _build_windows(path):
             fh.write(_SOURCE)
         out = os.path.join(tmp, "sr.dll")
         error = None
+        # CreateProcess finds a bare "cl" on this process's PATH, not on vcvars' one: pass its full path.
+        import shutil
+        cl = shutil.which("cl", path = next((v for k, v in env.items() if k.upper() == "PATH"), None))
+        if cl is None:
+            raise RuntimeError("cl.exe is not on the Visual Studio PATH")
         for cmd in _windows_commands():
+            cmd = [cl, *cmd[1:]]
             try:
                 run = subprocess.run(cmd, capture_output = True, text = True, errors = "replace", env = env,
                                      cwd = tmp, timeout = 600)
