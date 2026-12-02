@@ -226,3 +226,125 @@ def test_expert_parallel_dummy_batch_keeps_resident_adapters():
     finally:
         os.environ.pop("UNSLOTH_EP_VLLM_KEEP_DUMMY_LORA", None)
     assert calls == ["warmup_and_remove_all", "forward"], calls
+
+
+def _stacked_lora(vu, r, experts, rank = None, ep = EP):
+    from vllm.lora.lora_model import LoRAModel
+    from vllm.lora.lora_weights import LoRALayerWeights
+    g = torch.Generator().manual_seed(0)
+    full = {
+        "base_layer": (torch.randn(r * experts, H, generator = g), torch.randn(2 * I, r * experts, generator = g)),
+        "": (torch.randn(r * experts, I, generator = g), torch.randn(H, r * experts, generator = g)),
+    }
+    loras = {}
+    for suffix, (A, B) in full.items():
+        if rank is not None:
+            block = slice(rank * experts // ep, (rank + 1) * experts // ep)
+            A3, B3 = torch.zeros_like(A).view(experts, r, -1), torch.zeros_like(B).view(-1, r, experts)
+            A3[block] = A.view(experts, r, -1)[block]
+            B3[..., block] = B.view(-1, r, experts)[..., block]
+            A, B = A3.flatten(0, 1), B3.flatten(1, 2)
+        name = "model.layers.0.mlp.experts" + ("." + suffix if suffix else "")
+        loras[name] = LoRALayerWeights(name, r, 2 * r, A.clone(), B.clone())
+    return LoRAModel(1, r, loras)
+
+
+def _rank_local_lora(vu, r, rank):
+    from vllm.lora.lora_model import LoRAModel
+    from vllm.lora.lora_weights import LoRALayerWeights
+    padded = _stacked_lora(vu, r, E, rank)
+    loras = {}
+    block = slice(rank * (E // EP), (rank + 1) * (E // EP))
+    for name, w in padded.loras.items():
+        A = w.lora_a.view(E, r, -1)[block].flatten(0, 1)
+        B = w.lora_b.view(-1, r, E)[..., block].flatten(1, 2)
+        loras[name] = LoRALayerWeights(name, r, 2 * r, A.clone(), B.clone())
+    return LoRAModel(1, r, loras)
+
+
+def _ep_manager(rank, r):
+    from vllm.lora.model_manager import LoRAModelManager
+    manager = object.__new__(LoRAModelManager)
+    manager.__dict__.update(_is_3d_moe_model = True, is_pooling_model = False, supports_mm = False)
+    module = types.SimpleNamespace(
+        w13_lora_a_stacked = [torch.zeros(1, E // EP, r, H)], local_num_experts = E // EP,
+        global_num_experts = E, ep_rank = rank, use_ep = True,
+    )
+    manager.modules = {"model.layers.0.mlp.experts": module}
+    return manager, module
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_expert_parallel_rank_local_lora_stacks_like_the_padded_one(rank, monkeypatch):
+    pytest.importorskip("vllm.lora.model_manager")
+    from vllm.lora.model_manager import LoRAModelManager
+    vu = _vllm_utils()
+    r, name = 4, "model.layers.0.mlp.experts"
+    manager, module = _ep_manager(rank, r)
+    import torch.distributed as dist
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_rank", lambda *a, **k: rank)
+    monkeypatch.setattr(dist, "get_world_size", lambda *a, **k: EP)
+    monkeypatch.setattr(vu, "_get_vllm_lora_manager", lambda *a, **k: manager)
+    model = torch.nn.Linear(2, 2)
+
+    padded = _stacked_lora(vu, r, E, rank)
+    LoRAModelManager._stack_moe_lora_weights(manager, padded, module, name)
+    assert vu._vllm_takes_rank_local_expert_lora(model)
+    before = vu.EP_VLLM_RANK_LOCAL_STACKS[0]
+    local = _rank_local_lora(vu, r, rank)
+    manager._stack_moe_lora_weights(local, module, name)
+    assert vu.EP_VLLM_RANK_LOCAL_STACKS[0] - before == 1
+    want, got = padded.loras[name], local.loras[name]
+    assert len(want.lora_a) == len(got.lora_a) == 2
+    for a, b in zip(want.lora_a + want.lora_b, got.lora_a + got.lora_b):
+        assert a.shape == b.shape and torch.equal(a, b)
+        assert a.shape[0] == E // EP and bool(a.abs().sum() > 0)
+    again = _stacked_lora(vu, r, E, rank)
+    manager._stack_moe_lora_weights(again, module, name)
+    assert vu.EP_VLLM_RANK_LOCAL_STACKS[0] - before == 1
+    for a, b in zip(want.lora_a + want.lora_b, again.loras[name].lora_a + again.loras[name].lora_b):
+        assert torch.equal(a, b)
+
+
+def test_expert_parallel_rank_local_lora_only_for_sharded_engines(monkeypatch):
+    pytest.importorskip("vllm.lora.model_manager")
+    vu = _vllm_utils()
+    import torch.distributed as dist
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_rank", lambda *a, **k: 1)
+    monkeypatch.setattr(dist, "get_world_size", lambda *a, **k: EP)
+    model = torch.nn.Linear(2, 2)
+    manager, module = _ep_manager(1, 4)
+    monkeypatch.setattr(vu, "_get_vllm_lora_manager", lambda *a, **k: manager)
+    assert vu._vllm_takes_rank_local_expert_lora(model)
+    monkeypatch.setenv("UNSLOTH_EP_VLLM_RANK_LOCAL_LORA", "0")
+    assert not vu._vllm_takes_rank_local_expert_lora(model)
+    monkeypatch.delenv("UNSLOTH_EP_VLLM_RANK_LOCAL_LORA")
+    for field, value in (("use_ep", False), ("local_num_experts", E), ("ep_rank", 0)):
+        saved = getattr(module, field)
+        setattr(module, field, value)
+        assert not vu._vllm_takes_rank_local_expert_lora(model), field
+        setattr(module, field, saved)
+    manager._is_3d_moe_model = False
+    assert not vu._vllm_takes_rank_local_expert_lora(model)
+
+    manager._is_3d_moe_model = True
+    model.__dict__["_unsloth_ep"] = object()
+    model.vllm_engine = types.SimpleNamespace(_unsloth_expert_parallel = 2)
+    ep_native = types.ModuleType("unsloth.models.ep_native")
+    saved = sys.modules.get("unsloth.models.ep_native")
+    sys.modules["unsloth.models.ep_native"] = ep_native
+    try:
+        ep_native.ep_rank_local_full_lora = lambda m, s, rank_local = False: {"rank_local": rank_local}
+        assert vu._expert_parallel_full_lora(model, {}) == {"rank_local": True}
+        module.use_ep = False
+        assert vu._expert_parallel_full_lora(model, {}) == {"rank_local": False}
+        module.use_ep = True
+        ep_native.ep_rank_local_full_lora = lambda m, s: {"padded": True}
+        assert vu._expert_parallel_full_lora(model, {}) == {"padded": True}
+    finally:
+        if saved is None:
+            sys.modules.pop("unsloth.models.ep_native", None)
+        else:
+            sys.modules["unsloth.models.ep_native"] = saved
