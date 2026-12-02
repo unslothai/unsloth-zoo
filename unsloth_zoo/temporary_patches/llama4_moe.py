@@ -53,13 +53,11 @@ def _llama4_moe_lora_extractor(wrapper, weight_A, weight_B, scaling, num_experts
     )
 
 
-# 1 = old dense path for per-expert checkpoints (every expert over every token).
 _LLAMA4_DENSE_PER_EXPERT = os.environ.get("UNSLOTH_LLAMA4_DENSE_PER_EXPERT", "0") == "1"
 
 
 def _llama4_experts_map_zero_to_zero(experts):
-    # A base or lora_bias bias makes expert(0) != 0, which the dense path adds for every unrouted token.
-    # Reads _modules / _parameters / __dict__ directly: nn.Module.__getattr__ costs ~100 us per layer here.
+    # A bias (base or LoRA) makes expert(0) != 0, which the dense path adds for every unrouted token.
     for expert in experts._modules.values():
         for proj in expert._modules.values():
             base = proj._modules.get("base_layer", proj)
@@ -69,7 +67,6 @@ def _llama4_experts_map_zero_to_zero(experts):
 
 
 def _llama4_per_expert_routed(experts, hidden_states, router_scores):
-    # Unrouted scores are exactly 0 and a bias-free expert maps 0 to 0: the dense path adds only zeros for them.
     token_idx, expert_idx = (router_scores != 0).nonzero(as_tuple = True)
     order = torch.argsort(expert_idx, stable = True)
     token_idx = token_idx[order]
@@ -94,7 +91,6 @@ def Llama4TextMoe_forward(self, hidden_states):
     # LoRA on the stacks wraps the experts in PEFT's ParamWrapper; the flag lives on the base class.
     base = experts.get_base_layer() if hasattr(experts, "get_base_layer") else experts
     if not getattr(type(base), "_unsloth_already_patched", False):
-        # Pre-quantized per-expert checkpoints get SequentialLlama4TextExperts (hidden states only): route per expert.
         hidden_states = hidden_states.reshape(-1, self.hidden_dim)
         router_scores, router_logits = self.router(hidden_states)
         if (

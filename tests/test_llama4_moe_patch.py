@@ -272,13 +272,11 @@ def test_per_expert_experts_run_only_routed_rows(top_k, dtype, monkeypatch):
     x = torch.randn(3, 5, HIDDEN, device = DEVICE, dtype = dtype)
     out, logits, dx, grads, rows = _run(moe, x)
     n_tokens = x.shape[0] * x.shape[1]
-    # Every expert still runs (zero-row ones too), but on top_k rows per token in total, not every token each.
     assert len(rows) == len(moe.experts) and sum(rows) == n_tokens * top_k
     monkeypatch.setattr(llama4_moe, "_LLAMA4_DENSE_PER_EXPERT", True)
     d_out, d_logits, d_dx, d_grads, d_rows = _run(moe, x)
     assert sum(d_rows) == n_tokens * len(moe.experts)
     assert torch.equal(logits, d_logits)
-    # GEMM blocking depends on the row count, so the two paths agree to rounding, not bit for bit.
     atol = 1e-5 if dtype == torch.float32 else 2e-2
     assert torch.allclose(out.float(), d_out.float(), atol = atol, rtol = 0), (out.float() - d_out.float()).abs().max()
     atol = 1e-4 if dtype == torch.float32 else 5e-2
@@ -307,5 +305,4 @@ def test_per_expert_lora_bias_keeps_the_dense_path():
     moe(x)
     for h in hooks:
         h.remove()
-    # A biased expert maps 0 to its bias, so every expert must still see every token.
     assert rows == [x.shape[0] * x.shape[1]] * len(moe.experts)
