@@ -358,7 +358,7 @@ def test_hub_layer_passes_kernels_signature_validation():
     layer_mod = pytest.importorskip("kernels._internals.layer.layer")
     validate = getattr(layer_mod, "_validate_layer", None)
     if validate is None:
-        pytest.skip("kernels release without _validate_layer")
+        pytest.skip(reason = "this kernels release has no _validate_layer, so there is no signature check to run")
     plain = kernels.use_kernel_forward_from_hub("causal_conv1d_fn")(_hub_conv)
     # Control: kernels accepts this kernel for its own, unrouted layer.
     validate(check_cls = type(plain), cls = _HubConvKernel, repo = "kernels-community/mamba-ssm")

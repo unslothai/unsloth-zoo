@@ -929,10 +929,8 @@ def _hub_gdn_function(decorator, torch_function):
 
         Func.__name__, Func.__qualname__ = hub_class.__name__, hub_class.__qualname__
         Func.__module__ = hub_class.__module__
-        # kernels checks a hub kernel's forward against `type(layer).forward` (argument count and kinds),
-        # and the hub kernels are built against transformers' own function. A bare (*args, **kwargs), or the
-        # dispatch's extra `seq_idx`, fails that check on every kernelize, which transformers 5.25+ runs
-        # by default at load. `seq_idx` still arrives through **kwargs.
+        # kernelize (default at load from transformers 5.25) rejects a hub kernel whose forward differs from
+        # type(layer).forward in argument count or kinds: mirror the torch function; seq_idx rides **kwargs.
         try:
             sig = inspect.signature(torch_function)
             Func.forward.__signature__ = sig.replace(parameters = [
