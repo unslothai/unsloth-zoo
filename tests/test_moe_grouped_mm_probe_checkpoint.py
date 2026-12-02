@@ -68,3 +68,9 @@ def test_first_call_probe_inside_nonreentrant_checkpoint(monkeypatch):
     ref_w = w.detach().clone().requires_grad_()
     torch.tanh(x.detach() @ ref_w).sum().backward()
     assert torch.equal(w.grad, ref_w.grad)
+
+
+def test_probe_runs_where_saved_tensor_hooks_are_disabled(monkeypatch):
+    monkeypatch.setenv("UNSLOTH_MOE_GROUPED_MM_PROBE", "1")
+    with torch.autograd.graph.disable_saved_tensors_hooks("functorch-style region"):
+        assert mu._grouped_mm_trains_on(CPU) is None

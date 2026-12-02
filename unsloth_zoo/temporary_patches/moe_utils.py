@@ -2370,6 +2370,15 @@ def _probe_pack_identity(tensor):
     return tensor
 
 
+def _probe_saved_tensors_scope():
+    # Identity hooks on top keep the probe's saved tensors out of an outer non-reentrant checkpoint, which would count
+    # them in the forward but not the recompute (verdict cached by then): CheckpointError "86 vs 83 tensors saved".
+    # Where hooks are disabled (functorch vmap) none can be outside, and pushing one would raise and refuse the kernel.
+    enabled = getattr(torch._C._autograd, "_saved_tensors_hooks_is_enabled", None)
+    if enabled is not None and not enabled(): return contextlib.nullcontext()
+    return torch.autograd.graph.saved_tensors_hooks(_probe_pack_identity, _probe_pack_identity)
+
+
 def _grouped_mm_trains_on(device):
     """Training-shaped fwd + dX + dW vs per-expert matmuls; None when it runs, else why not. Windows CUDA wheels serve
     one fp16 expert but refuse bf16 multi-expert. Integer operands: a wrong result misses by 1 or more. OOM is no verdict."""
@@ -2377,11 +2386,7 @@ def _grouped_mm_trains_on(device):
     dtype = _grouped_mm_probe_dtype(device)
     counts = _GROUPED_MM_PROBE_COUNTS
     try:
-        # Identity saved-tensor hooks on top: the first experts call can run this inside torch's non-reentrant
-        # checkpoint, whose pack hook would count the probe's saved tensors in the forward but not in the recompute
-        # (the verdict is cached by then), raising CheckpointError ("86 vs 83 tensors saved").
-        with _grouped_mm_on_device(device), torch.inference_mode(False), torch.enable_grad(), \
-                torch.autograd.graph.saved_tensors_hooks(_probe_pack_identity, _probe_pack_identity):
+        with _grouped_mm_on_device(device), torch.inference_mode(False), torch.enable_grad(), _probe_saved_tensors_scope():
             # CPU generator: the global RNG stays untouched.
             gen = torch.Generator(device = "cpu").manual_seed(0)
             E, M, K, N = len(counts), sum(counts), 32, 48
