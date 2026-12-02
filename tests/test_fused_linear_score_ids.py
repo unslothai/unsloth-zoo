@@ -14,9 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""fused_linear_logprobs(score_ids=...): log p of K ids per row from one vocabulary pass, against a float64 torch oracle
-and the K-pass path (one fused_linear_logprobs call per id), values and hidden / head / bias gradients."""
-
 import math
 import os
 
@@ -34,7 +31,6 @@ def _case(seed, K, dtype, dup = True, pads = True, confident = False, bias = Fal
     w = torch.randn(V, H, generator = g, dtype = torch.float64) * 0.4
     h = torch.randn(N, H, generator = g, dtype = torch.float64)
     if confident:
-        # A few rows put nearly all mass on one id (log p ~ -1e-6): the reference column's 1 - p path.
         w[7] = h[:5].mean(0) * 3.0
         h[:5] = h[:5] * 0.1 + w[7] * 2.0
     b = torch.randn(V, generator = g, dtype = torch.float64) * 0.3 if bias else None
@@ -118,12 +114,11 @@ def test_matches_oracle_and_k_pass(K, dtype, tf, bias):
     n0 = dict(fl.CALLS)
     got = _fused(*args, rows = 8)
     assert fl.CALLS["score_logprobs"] == n0["score_logprobs"] + 1
-    # One vocabulary pass forward (and one backward): the log-prob op runs once, not K + 1 times.
+    # Plain log-prob op is not used: one vocabulary pass serves all K ids.
     assert fl.CALLS["logprobs"] == n0["logprobs"]
     ref = _kpass(*args)
     names = ("logps", "score", "grad_h", "grad_w", "grad_b")
-    # The kernel keeps its row statistics (lse, log p, row gradient) in float32 for every input dtype, so float64
-    # inputs are float32 accurate, on both paths.
+    # Row statistics are float32 for every dtype, so float64 inputs are only float32 accurate.
     tol_v = {torch.float64: 1e-6, torch.float32: 1e-5, torch.bfloat16: 3e-2}[dtype]
     tol_g = {torch.float64: 1e-5, torch.float32: 1e-5, torch.bfloat16: 3e-2}[dtype]
     for name, a, r, o in zip(names, got, ref, orc):
@@ -132,7 +127,6 @@ def test_matches_oracle_and_k_pass(K, dtype, tf, bias):
         tol = tol_v if name in ("logps", "score") else tol_g
         ea, er = _err(a, o), _err(r, o)
         assert ea < tol, (name, ea, er)
-        # Never further from the oracle than the K-pass path (beyond the dtype's noise floor).
         assert ea <= 2.0 * er + tol / 10, (name, ea, er)
 
 
@@ -143,7 +137,7 @@ def test_pads_masked_rows_and_out_of_range_are_zero_with_zero_grad():
     assert torch.all(s[~ok] == 0)
     assert torch.all(s[ok] < 0)
     assert torch.all(m[~mask] == 0)
-    assert torch.all(gh[10] == 0)  # masked row: no gradient into its hidden state
+    assert torch.all(gh[10] == 0)
 
 
 def test_duplicates_count_each_occurrence():
@@ -194,6 +188,6 @@ def test_gradcheck_float64():
                                         logit_softcapping = 3.0)
         return m, s
 
-    # float32 row statistics inside: finite differences at eps 1e-3 resolve the gradient to about 1e-4.
+    # Float32 row statistics: finite differences at eps 1e-3 resolve gradients to about 1e-4.
     assert torch.autograd.gradcheck(f, (h, w, b), eps = 1e-3, atol = 2e-3, rtol = 2e-3)
     assert not math.isnan(float(f(h, w, b)[1].sum()))

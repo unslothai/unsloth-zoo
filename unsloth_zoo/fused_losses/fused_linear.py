@@ -1809,7 +1809,6 @@ def _bwd_layout(n_keep, V, H, rows, bpl, budget, need_w, single, align):
 @_guarded
 def _logprobs_bwd_impl(hidden, weight, bias, targets, idx, n_keep, lse, ent, g, ge, block_top, lpt, temperature, mul,
                        div, cap, compute_dtype, need_h, need_w, need_b, rows, score = None):
-    """score = (ids, dz, write) [N, K]: dz columns written over each tile's kernel dz (multi-target log-probs)."""
     device = weight.device
     N, H = hidden.shape
     V = weight.shape[0]
@@ -2140,10 +2139,7 @@ _OPS["lp_impl"] = _logprobs_impl
 _OPS["lp_bwd_impl"] = _logprobs_bwd_impl
 
 
-# Multi-target log-probs: log p of K ids per row (score_ids) from one vocabulary pass. The forward runs the log-prob
-# op once with the row's highest-logit id as its target (exact log p there) and shifts the other ids by their gathered
-# logits; the backward runs the op's tiled backward once with g = sum of the K gradients and writes the K exact
-# columns sum_k g_k [j = id_k] - (sum_k g_k) p_j over the kernel's dz in fp32 before the head / hidden GEMMs.
+# Multi-target log-probs in one vocabulary pass: the top-logit id is the exact target, others shift by their logit gaps.
 _SCORE_OP = "fused_linear_score_logprobs_v1"
 _SCORE_BWD_OP = "fused_linear_score_logprobs_bwd_v1"
 CALLS.setdefault("score_logprobs", 0)
@@ -2159,7 +2155,6 @@ def _score_ids(targets, mask, score_ids, V, device):
 
 
 def _score_logits(hidden, weight, bias, ids, compute_dtype):
-    """Raw logits hidden @ weight[ids].T (+ bias) [N, K] in the statistic dtype, as the exact target logit."""
     N, K = ids.shape
     H = hidden.shape[1]
     out = torch.empty((N, K), device = weight.device, dtype = _stat_dtype(compute_dtype))
@@ -2175,8 +2170,7 @@ def _score_logits(hidden, weight, bias, ids, compute_dtype):
 
 
 def _score_overwrite(dz, ids, vals, write, first, last):
-    # Two scatter-adds, not one scatter: entries outside the tile clamp onto real columns and must leave them as is.
-    # x + (-x) is exactly 0 and the added zeros are exact, so the result does not depend on the add order.
+    # Two scatter-adds (-old, then new), not one scatter: out-of-tile entries clamp onto real columns and must add 0.
     loc = ids - first
     ok = write & (loc >= 0) & (loc < last - first)
     loc = loc.clamp(0, last - first - 1)
@@ -2200,7 +2194,6 @@ def _score_impl(hidden, weight, bias, targets, mask, score_ids, temperature, mul
         hidden, weight, bias, ref, None, temperature, mul, div, cap, compute_dtype,
         False, False, False, False, False, rows, need_any, need_w,
     )
-    # log p_k = log p_ref + z_k - z_ref: exactly log p_ref at the reference id (and its repeats).
     lp = torch.where(valid, logps.to(z.dtype).unsqueeze(1) + (z - z.gather(1, pick)), torch.zeros_like(z)).float()
     return lp[:, 0].contiguous(), lp[:, 1:].contiguous(), lse, block_top, idx, n_keep, lpt, ref, x
 
@@ -2225,7 +2218,7 @@ def _score_bwd_impl(hidden, weight, bias, targets, mask, score_ids, ref, x, idx,
     g_id = (same.to(sd) * gall.unsqueeze(1)).sum(-1)
     earlier = torch.ones((K, K), device = device, dtype = torch.bool).tril(-1)
     write = valid & ~(same & earlier).any(-1)
-    # Reference column: g_ref - G p_ref = -(gradients of the other ids) - G expm1(log p_ref), no cancellation at p ~ 1.
+    # Reference column: -g_other - G expm1(log p_ref) avoids cancellation when p ~ 1.
     g_other = torch.where(is_ref, torch.zeros_like(gall), gall).sum(-1, keepdim = True)
     val = torch.where(is_ref, -g_other - G * torch.expm1(lp_ref), g_id - G * torch.exp(lp_ref + (z - z_ref)))
     chain = inv_t * scale
@@ -3336,9 +3329,8 @@ def fused_linear_logprobs(
     if one arrives), vocab mean of transformed logits, log sum p^2, argmax == target (on half-rounded logits if
     is_top1_half_logits, as TRL <= 1.14; else fp32 as TRL 1.15).
 
-    ``score_ids`` [..., K] (ids, -1 pads): returns ``(logps, score_logps)``, score_logps [..., K] the log-prob of each
-    id under the same normalization (0 at pads, out-of-range ids and masked rows), differentiable like logps; one
-    vocabulary pass serves all K ids (repeated ids allowed). Not combined with the extra outputs."""
+    ``score_ids`` [..., K] (-1 pads): also returns ``score_logps`` [..., K], each id's log-prob under the same
+    normalization as logps (0 at pads, out-of-range ids and masked rows)."""
     device = weight.device
     lead = targets.shape
     hidden2 = hidden.reshape(-1, hidden.shape[-1]).to(device)
