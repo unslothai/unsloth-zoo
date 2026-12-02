@@ -1345,7 +1345,6 @@ def quantize_moe_expert_stacks(model, fmt, dtype = None, summary = None):
         if fmt == "nf4":
             try:
                 from unsloth_zoo.temporary_patches.moe_utils_bnb4bit import _expert_forward_is_handled
-                # The router returns False, not an exception, for a declined forward.
                 failure = None if _expert_forward_is_handled(experts) else "forward not routed for 4-bit stacks"
             except Exception as error:
                 failure = f"{type(error).__name__}: {error}"
