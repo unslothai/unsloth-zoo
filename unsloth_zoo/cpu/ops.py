@@ -444,8 +444,7 @@ def _logprob_piece(hidden, weight, bias, targets, inv_t, softcap, logit_scale, w
         logits = softcap * torch.tanh(logits / softcap)
     logits = logits * inv_t
     if metrics is not None and not metrics["done"]:
-        # Non-differentiable metrics from this chunk's live logits, once: a checkpoint recompute finds them
-        # recorded and skips them (no_grad saves nothing, so the recompute's saved tensors are unchanged).
+        # Record once: checkpoint recompute re-enters and skips; no_grad keeps recompute's saved tensors unchanged.
         with torch.no_grad():
             z = logits.detach()
             for name, values in metrics["parts"].items():
@@ -548,8 +547,7 @@ def _checkpointed_log_probs(hidden, weight, bias, targets, inv_t, softcap, logit
     checkpoint = _torch_checkpoint()
     want_entropy = "entropy" in outputs
     grad = torch.is_grad_enabled() and (hidden.requires_grad or weight.requires_grad)
-    names = [name for name in _HEAD_METRICS if name in outputs]  # only the requested ones
-    # Metrics ride in each chunk's vocabulary pass (UNSLOTH_CPU_HEAD_ONE_PASS=0: one more pass without autograd).
+    names = [name for name in _HEAD_METRICS if name in outputs]
     one_pass = bool(names) and os.environ.get("UNSLOTH_CPU_HEAD_ONE_PASS", "1") != "0"
     parts = {name: [] for name in names}
     log_probs, entropy = [], []

@@ -14,8 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-# CPU trainable LM head: the requested mean_logits / is_top1 / log_sum_sq_probs come from each chunk's own
-# vocabulary pass, not a second no-grad pass, and match the two-pass values bit for bit.
 import contextlib
 
 import pytest
@@ -41,7 +39,7 @@ class _VocabGemms(TorchDispatchMode):
 
 
 def _run(monkeypatch, one_pass, outputs, autocast, softcap, use_bias, count = False):
-    monkeypatch.setenv("UNSLOTH_CPU_CE_CHUNK_ELEMENTS", str(16 * V))  # 16 rows per chunk -> 3 chunks
+    monkeypatch.setenv("UNSLOTH_CPU_CE_CHUNK_ELEMENTS", str(16 * V))
     monkeypatch.setenv("UNSLOTH_CPU_HEAD_ONE_PASS", "1" if one_pass else "0")
     g = torch.Generator().manual_seed(0)
     weight = torch.randn(V, H, generator = g).requires_grad_()
@@ -80,7 +78,7 @@ def test_metrics_add_no_vocab_gemm(monkeypatch):
     _, _, plain = _run(monkeypatch, True, (), False, None, False, count = True)
     _, _, with_metrics = _run(monkeypatch, True, METRICS, False, None, False, count = True)
     _, _, two_pass = _run(monkeypatch, False, METRICS, False, None, False, count = True)
-    # 3 chunks: forward, recompute, two gradient GEMMs each; the kill switch adds one pass.
+    # 3 chunks x (forward, recompute, 2 grad GEMMs) = 12; the kill switch adds one GEMM per chunk (+3).
     assert plain == 12
     assert with_metrics == plain
     assert two_pass == plain + 3
