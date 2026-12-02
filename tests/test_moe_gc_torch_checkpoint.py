@@ -41,7 +41,6 @@ def _clean(monkeypatch):
         monkeypatch.delenv(name, raising = False)
     monkeypatch.setenv("UNSLOTH_MOE_SELECTIVE_DEQUANT", "0")
     monkeypatch.setenv("UNSLOTH_MOE_LORA_FOLD", "0")
-    # The backend is cached per process: one left by an earlier test on the worker routes these to the native loop.
     monkeypatch.delenv("UNSLOTH_MOE_BACKEND", raising = False)
     monkeypatch.setattr(MU, "_SELECTED_MOE_BACKEND", None)
     MU._TRITON_GROUPED_MM_POLICY.clear()
