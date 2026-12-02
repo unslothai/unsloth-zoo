@@ -236,25 +236,43 @@ def test_compile_probe_reports_dynamo_disabled(monkeypatch):
 
 
 @pytest.mark.parametrize("step_s, steps_left, expected", [
-    (8.0, 58, False),    # Qwen3-0.6B notebook (60 steps) on this host: 93 s saved < 150 s
-    (8.0, 98, True),     # 100 steps: 157 s saved
-    (2.0, 28, False),    # a 30-step smoke test
-    (30.0, 0, False),    # nothing left
+    (8.0, 58, False),     # Qwen3-0.6B notebook (60 steps): under the 100-step floor, whatever the saving
+    (30.0, 98, False),    # slow steps still stay eager under the floor (84 s "saved" > 45 s)
+    (1.5, 400, False),    # Qwen3-0.6B on a 2 vCPU runner: 42 s saved < 45 s
+    (1.5, 500, True),     # 52.5 s saved
+    (2.0, 28, False),     # a 30-step smoke test
+    (30.0, 0, False),     # nothing left
 ])
 def test_compile_gate_arithmetic(monkeypatch, step_s, steps_left, expected):
     from unsloth_zoo.cpu import trainer
     monkeypatch.delenv("UNSLOTH_CPU_COMPILE_COST_S", raising = False)
     monkeypatch.delenv("UNSLOTH_CPU_COMPILE_SAVING", raising = False)
     worth, saved, cost = trainer._compile_worth_it(step_s, steps_left)
-    assert worth is expected and cost == 150.0 and saved == pytest.approx(0.2 * step_s * max(0, steps_left))
+    assert worth is expected and cost == 45.0 and saved == pytest.approx(0.07 * step_s * max(0, steps_left))
     monkeypatch.setenv("UNSLOTH_CPU_COMPILE_COST_S", "10")
-    assert trainer._compile_worth_it(step_s, steps_left)[0] is (steps_left > 0 and 0.2 * step_s * steps_left > 10)
+    assert trainer._compile_worth_it(step_s, steps_left)[0] is (steps_left >= 100 and 0.07 * step_s * steps_left > 10)
 
 
-def _gate_run(monkeypatch, tmp_path, max_steps, cost):
+def test_compile_gate_saving_shrinks_with_width(monkeypatch):
+    from types import SimpleNamespace
+    from unsloth_zoo.cpu import trainer
+    monkeypatch.delenv("UNSLOTH_CPU_COMPILE_SAVING", raising = False)
+    monkeypatch.delenv("UNSLOTH_CPU_COMPILE_COST_S", raising = False)
+    model = lambda hidden: SimpleNamespace(config = SimpleNamespace(hidden_size = hidden))  # noqa: E731
+    assert trainer._compile_saving(model(640)) == pytest.approx(0.07)
+    assert trainer._compile_saving(model(1024)) == pytest.approx(0.07)
+    assert trainer._compile_saving(model(4096)) == pytest.approx(0.0175)
+    assert trainer._compile_worth_it(8.0, 300, model(4096))[0] is False
+    assert trainer._compile_worth_it(8.0, 300, model(1024))[0] is True
+    monkeypatch.setenv("UNSLOTH_CPU_COMPILE_SAVING", "0.2")
+    assert trainer._compile_saving(model(4096)) == pytest.approx(0.2)
+
+
+def _gate_run(monkeypatch, tmp_path, max_steps, cost, min_steps = 0):
     from datasets import Dataset
     from transformers import TrainingArguments
     from unsloth_zoo.cpu import loader, trainer
+    monkeypatch.setattr(trainer, "_COMPILE_MIN_STEPS", min_steps)
     monkeypatch.delenv("UNSLOTH_CPU_COMPILE", raising = False)
     monkeypatch.setattr(loader, "_windows_host", lambda: False)  # the gate itself is what is tested
     monkeypatch.setenv("UNSLOTH_CPU_COMPILE_COST_S", str(cost))
@@ -278,6 +296,12 @@ def test_compile_gate_short_run_stays_eager(monkeypatch, tmp_path, capsys):
     compiled, model = _gate_run(monkeypatch, tmp_path, max_steps = 4, cost = 150)
     assert compiled == [] and not vars(model).get("_unsloth_cpu_compile_pending")
     assert "staying eager" in capsys.readouterr().out
+
+
+def test_compile_gate_floor_keeps_short_run_eager_even_when_free(monkeypatch, tmp_path, capsys):
+    compiled, model = _gate_run(monkeypatch, tmp_path, max_steps = 4, cost = 0, min_steps = 100)
+    assert compiled == [] and not vars(model).get("_unsloth_cpu_compile_pending")
+    assert "too short" in capsys.readouterr().out
 
 
 def test_compile_gate_long_enough_run_compiles(monkeypatch, tmp_path):

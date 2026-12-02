@@ -89,8 +89,10 @@ def test_fp8_w8a16_probe_oom_is_not_cached(monkeypatch):
     assert mfg.fp8_fused_enabled(device) is True and len(calls) == 2
 
 
-def test_fp8_w8a16_launch_pins_fp_fusion(monkeypatch):
+@pytest.mark.parametrize("capability, sw_fp8", [((9, 0), False), ((8, 0), True)])
+def test_fp8_w8a16_launch_pins_fp_fusion(monkeypatch, capability, sw_fp8):
     # Triton 3.10 warns when a launch leaves enable_fp_fusion unset; every other Unsloth launch pins it.
+    # The launch reads the card's capability (software e4m3 below sm_89): pinned, since these tensors are on the CPU.
     seen = {}
 
     class _Launch:
@@ -106,5 +108,7 @@ def test_fp8_w8a16_launch_pins_fp_fusion(monkeypatch):
     out = torch.zeros(M, N)
     counts = torch.tensor([2, 2], dtype = torch.int32)
     monkeypatch.setattr(mfg, "_config", lambda *args: (64, 64, 128, 4, 3, 0))
+    monkeypatch.setattr(mfg, "_capability", lambda device: capability)
     mfg._launch(x, w, s, counts, out, True, (128, 128), lambda kernel: _Launch())
     assert seen.get("enable_fp_fusion") is True
+    assert seen.get("SW_FP8") is sw_fp8

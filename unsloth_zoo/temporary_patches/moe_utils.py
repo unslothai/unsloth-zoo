@@ -2366,6 +2366,18 @@ def _grouped_mm_on_device(device):
     return context(device) if context is not None else contextlib.nullcontext()
 
 
+def _probe_pack_identity(tensor):
+    return tensor
+
+
+def _probe_saved_tensors_scope():
+    # Identity hooks keep probe tensors out of an outer non-reentrant checkpoint, else CheckpointError.
+    # Skipped where hooks are disabled (functorch vmap): pushing one there would raise and refuse the kernel.
+    enabled = getattr(torch._C._autograd, "_saved_tensors_hooks_is_enabled", None)
+    if enabled is not None and not enabled(): return contextlib.nullcontext()
+    return torch.autograd.graph.saved_tensors_hooks(_probe_pack_identity, _probe_pack_identity)
+
+
 def _grouped_mm_trains_on(device):
     """Training-shaped fwd + dX + dW vs per-expert matmuls; None when it runs, else why not. Windows CUDA wheels serve
     one fp16 expert but refuse bf16 multi-expert. Integer operands: a wrong result misses by 1 or more. OOM is no verdict."""
@@ -2373,7 +2385,7 @@ def _grouped_mm_trains_on(device):
     dtype = _grouped_mm_probe_dtype(device)
     counts = _GROUPED_MM_PROBE_COUNTS
     try:
-        with _grouped_mm_on_device(device), torch.inference_mode(False), torch.enable_grad():
+        with _grouped_mm_on_device(device), torch.inference_mode(False), torch.enable_grad(), _probe_saved_tensors_scope():
             # CPU generator: the global RNG stays untouched.
             gen = torch.Generator(device = "cpu").manual_seed(0)
             E, M, K, N = len(counts), sum(counts), 32, 48
@@ -3506,6 +3518,23 @@ def _get_moe_lora_io_dims(wrapper, experts_module=None):
     return None, None
 
 
+def _is_one_expert_stack(wrapper, num_experts) -> bool:
+    """3-D stack holding one expert: PEFT's num_experts alone reads it as 2-D LoRA."""
+    # This Unsloth Zoo code section is licensed under AGPL3
+
+    if num_experts != 1:
+        return False
+    get_param = getattr(wrapper, "get_param", None)
+    if get_param is None:
+        return False
+    try:
+        param = get_param()
+        shape = getattr(param, "ds_shape", None) or param.shape
+    except Exception:
+        return False
+    return len(shape) == 3
+
+
 def extract_moe_lora_weights_for_grouped_mm(
     wrapper,
     weight_A: torch.Tensor,
@@ -3525,7 +3554,7 @@ def extract_moe_lora_weights_for_grouped_mm(
     dim_A = weight_A.shape[1]
     dim_B = weight_B.shape[0]
 
-    if num_experts <= 1:
+    if num_experts <= 1 and not _is_one_expert_stack(wrapper, num_experts):
         return weight_A.T, weight_B.T, scaling, num_experts
 
     if input_dim is None or output_dim is None:
@@ -4412,10 +4441,8 @@ def _wrapper_has_adapter(wrapper, adapter_name) -> bool:
 
 
 def moe_lora_b_layout_for_wrapper(wrapper, adapter_name = None) -> str:
-    """Packing of one wrapper's lora_B for one adapter: separated-forward wrappers use _process_lora_b_layout(), others
-    and single experts are rank_major; any non-ParamWrapper is also rank_major, so check parameter_name and lora_A
-    first."""
-    if int(getattr(wrapper, "num_experts", 1) or 1) <= 1:
+    num_experts = int(getattr(wrapper, "num_experts", 1) or 1)
+    if num_experts <= 1 and not _is_one_expert_stack(wrapper, num_experts):
         return LORA_B_LAYOUT_RANK_MAJOR
     if not _wrapper_has_adapter(wrapper, adapter_name):
         return LORA_B_LAYOUT_RANK_MAJOR
@@ -5222,7 +5249,7 @@ def fused_expert_lora_layout(peft_model, adapter_name = None) -> Optional[dict]:
             # A wrapper another adapter owns. Its packing is not this adapter's business.
             continue
         num_experts = int(getattr(module, "num_experts", 1) or 1)
-        if num_experts <= 1:
+        if num_experts <= 1 and not _is_one_expert_stack(module, num_experts):
             # Not a fused expert stack, so there is no expert axis to pack.
             continue
         layout = moe_lora_b_layout_for_wrapper(module, adapter_name)
@@ -5671,7 +5698,9 @@ def convert_legacy_lora_b(peft_model, adapter_name, config) -> int:
         if parameter_name not in _SEPARATED_MOE_LORA_PARAMETER_NAMES:
             continue
         num_experts = int(getattr(module, "num_experts", 1) or 1)
-        if num_experts <= 1 or not _wrapper_has_adapter(module, adapter_name):
+        if (num_experts <= 1 and not _is_one_expert_stack(module, num_experts)) or not _wrapper_has_adapter(
+            module, adapter_name
+        ):
             continue
         layout = layouts.get(parameter_name)
         if layout is None and None in layouts:
@@ -6531,6 +6560,7 @@ def forward_triton_grouped_gemm(
 
     from unsloth.kernels.moe.grouped_gemm.interface import grouped_gemm
     from unsloth.kernels.moe.autotune_cache import get_or_autotune_moe_kernels
+    from unsloth_zoo.temporary_patches.moe_weight_transpose import transpose_expert_bank
 
     if not hasattr(self, "_unsloth_moe_configs"):
         self._unsloth_moe_configs = None
@@ -6624,7 +6654,7 @@ def forward_triton_grouped_gemm(
         token_counts_by_expert, gather_indices, offsets = moe_routing_sort(top_k_index, self.num_experts)
 
     if _experts_are_input_major(self, "gate_up_proj", hidden_dim):
-        w1 = self.gate_up_proj.transpose(-2, -1).contiguous()
+        w1 = transpose_expert_bank(self.gate_up_proj)
     else:
         w1 = self.gate_up_proj
 
@@ -6691,7 +6721,7 @@ def forward_triton_grouped_gemm(
         down_lora = _extract_lora_weights(self.down_proj, num_experts=self.num_experts)
 
     if _experts_are_input_major(self, "down_proj", intermediate.shape[-1]):
-        w2 = self.down_proj.transpose(-2, -1).contiguous()
+        w2 = transpose_expert_bank(self.down_proj)
     else:
         w2 = self.down_proj
 

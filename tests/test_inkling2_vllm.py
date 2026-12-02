@@ -239,11 +239,11 @@ def test_flashinfer_workspace_base_is_absolute():
 def test_training_class_is_transformers_own_by_architecture():
     import transformers
     config = types.SimpleNamespace(architectures = ["Inkling2LoopForConditionalGeneration"])
-    if not hasattr(transformers, "Inkling2LoopForConditionalGeneration"):
-        pytest.skip("transformers has no Inkling 2")
-    assert ink._hf_model_class(config, True) is transformers.Inkling2LoopForConditionalGeneration
     with pytest.raises(NotImplementedError, match = "has no class"):
         ink._hf_model_class(types.SimpleNamespace(architectures = ["NoSuchModel"]), True)
+    if not hasattr(transformers, "Inkling2LoopForConditionalGeneration"):
+        pytest.skip(reason = "installed transformers has no Inkling 2 class to look up")
+    assert ink._hf_model_class(config, True) is transformers.Inkling2LoopForConditionalGeneration
 
 
 def test_training_copies_are_not_inference_tensors(monkeypatch):

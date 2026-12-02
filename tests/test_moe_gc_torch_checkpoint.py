@@ -41,6 +41,8 @@ def _clean(monkeypatch):
         monkeypatch.delenv(name, raising = False)
     monkeypatch.setenv("UNSLOTH_MOE_SELECTIVE_DEQUANT", "0")
     monkeypatch.setenv("UNSLOTH_MOE_LORA_FOLD", "0")
+    monkeypatch.delenv("UNSLOTH_MOE_BACKEND", raising = False)
+    monkeypatch.setattr(MU, "_SELECTED_MOE_BACKEND", None)
     MU._TRITON_GROUPED_MM_POLICY.clear()
     KB.KEEP_BASE_STATS.clear()
     KB._ORDER.clear()
@@ -55,6 +57,7 @@ def _setup(monkeypatch, device):
         # Unsloth sets these on CUDA only; CPU forces them.
         monkeypatch.setattr(MU, "_TORCH_GROUPED_MM_SUPPORTED", True)
         monkeypatch.setenv("UNSLOTH_MOE_GC_KEEP_BASE_MB", "64")
+        assert MU.select_moe_backend() == "grouped_mm", MU.select_moe_backend()
         return torch.float32
     return torch.bfloat16
 
