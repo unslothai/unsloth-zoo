@@ -274,9 +274,8 @@ def _prefer_16bit_weights(model_name, dtype, token, revision, trust_remote_code,
 
 
 def _no_cpu_4bit_message(model_name, dtype, token, revision, trust_remote_code, **kwargs):
-    """load_in_4bit = True where bitsandbytes cannot run 4-bit on this CPU: the line saying why and what loads instead.
-    Raises when the 16-bit weights alone exceed the free RAM: that load would swap (266 s per step instead of about
-    3 s for Qwen3-0.6B on a 7 GB Apple M1) or be killed."""
+    """The fallback line naming why 4-bit is off; raises when the unquantized weights alone exceed the free RAM (the
+    load would swap or be killed)."""
     import importlib.util
     if os.environ.get("UNSLOTH_CPU_LOAD_IN_4BIT", "").strip().lower() in ("0", "false", "no", "off"):
         why = "UNSLOTH_CPU_LOAD_IN_4BIT=0 turns 4-bit off"
@@ -290,7 +289,7 @@ def _no_cpu_4bit_message(model_name, dtype, token, revision, trust_remote_code, 
     size, available = _16bit_weight_bytes(model_name, dtype, token, revision, trust_remote_code, **kwargs)
     if size is not None and available is not None and size > available:
         raise RuntimeError(
-            f"Unsloth: load_in_4bit = True, but {why}, and the 16-bit weights of {model_name} "
+            f"Unsloth: load_in_4bit = True, but {why}, and the {str(dtype).replace('torch.', '')} weights of {model_name} "
             f"({size / 1024 ** 3:.1f} GB) do not fit in the free RAM ({available / 1024 ** 3:.1f} GB). Make 4-bit work, "
             "pick a smaller model, or pass load_in_4bit = False to load 16-bit weights anyway."
         )
