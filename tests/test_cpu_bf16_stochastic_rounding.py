@@ -359,10 +359,8 @@ def test_native_build_failure_falls_back_to_the_eager_step(monkeypatch, tmp_path
 
 
 def _msvc_installed():
-    import shutil
-    vswhere = os.path.join(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"),
-                           "Microsoft Visual Studio", "Installer", "vswhere.exe")
-    return shutil.which("cl") is not None or os.path.isfile(vswhere)
+    from unsloth_zoo.cpu import stochastic_rounding_native as native
+    return native._msvc_env() is not None
 
 
 @pytest.mark.skipif(os.name != "nt" or not _msvc_installed(), reason = "Windows with Visual Studio only")
