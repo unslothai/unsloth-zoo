@@ -443,6 +443,7 @@ jobs:
         # test_cpu_fp32_rollout_avx2: on AVX2-only x86 without native bf16, train-mode rollouts of 8+ rows x 32+ tokens decode through an fp32 copy of the frozen bf16 projections and store bf16 again, same tokens; narrower rollouts and other CPUs keep bf16.
         # test_cpu_fp16_decode: on x86 without native bf16, train-mode rollouts decode the frozen projections and the LM head through FBGEMM fp16 packs (fp32 math), same greedy tokens, packs rebuilt when a weight changes, forwards restored; autograd, long prefills, eval generate and other CPUs keep the stock path.
         # test_cpu_bf16_sdpa_fp32: bf16 CPU training on Arm runs attention calls that need a gradient through the fp32 SDPA kernel (same result as fp32 SDPA on the bf16 values); no-grad and fp32 calls, other CPUs and UNSLOTH_CPU_SDPA_FP32=0 keep the stock function.
+        # test_cpu_get_peft_model_lora_dtype: CPU get_peft_model(lora_dtype = torch.bfloat16) trains bf16 adapters with stochastically rounded AdamW updates; refused with rounding off, float32 adapters on a float32 model or under an optimizer that cannot round stochastically.
         # test_cpu_rollout_bf16_weight_cache: CPU train-mode rollouts of float32 weights under bf16 autocast cast each projection to bf16 once, same tokens.
         # test_cpu_growable_kv: CPU generate appends KV in place (no per-token torch.cat of the whole cache), same greedy / sampled tokens; sliding, hybrid and beam keep the stock cache.
         # test_xpu_empty_cache_arms: gradient checkpointing buffers and patch_model_and_tokenizer release cached memory through torch.xpu on XPU.
@@ -523,6 +524,7 @@ jobs:
               tests/test_cpu_bf16_sdpa_fp32.py \
               tests/test_cpu_rollout_bf16_weight_cache.py \
               tests/test_cpu_ce_bf16_head_grad.py \
+              tests/test_cpu_get_peft_model_lora_dtype.py \
               tests/test_deepseek_v41_compile_entries.py \
               tests/test_moe_weight_preprocessor_registry_shared.py \
               tests/test_moe_triton_down_lora_roworder.py \
