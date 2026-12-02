@@ -193,6 +193,7 @@ _GUARDED = (
     "unsloth_zoo/temporary_patches/moe_routing_triton.py",
     "unsloth_zoo/temporary_patches/moe_triton_kernels.py",
     "unsloth_zoo/temporary_patches/moe_utils.py",
+    "unsloth_zoo/temporary_patches/moe_weight_transpose.py",
     "unsloth_zoo/temporary_patches/moe_utils_sonic.py",
     "unsloth_zoo/triton_ptxas.py",
     "unsloth_zoo/vllm_deepseek_v41.py",
