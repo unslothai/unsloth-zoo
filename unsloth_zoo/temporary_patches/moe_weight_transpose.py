@@ -47,7 +47,11 @@ _MAX_EXPERTS = 65535
 if triton is not None:
 
     @triton.jit
-    def _transpose_last2_kernel(src, dst, R, C, stride_se, stride_sr, BLOCK_R: tl.constexpr, BLOCK_C: tl.constexpr):
+    def _transpose_last2_kernel(
+        src, dst, R, C, stride_se, stride_sr,
+        BLOCK_R: tl.constexpr,  # tile rows (source dim -2)
+        BLOCK_C: tl.constexpr,  # tile columns (source dim -1)
+    ):
         # int64 offsets: a bank can pass 2**31 elements.
         pid_r = tl.program_id(0)
         pid_c = tl.program_id(1)
