@@ -1985,7 +1985,7 @@ class _LaneSimdLayout(NamedTuple):
 
 
 def _lane_simd_layout(M, N, K, group_size, bits, nax_on, *, columns = None, table = False, packed = False):
-    pairs32 = group_size == 32 and bits in (3, 5, 6) and 5 <= M <= _LANE_SIMD_ROWS and not nax_on
+    pairs32 = group_size == 32 and bits in (3, 5, 6) and 5 <= M <= 2 * _LANE_SIMD_ROWS and not nax_on
     column_tiles = columns if columns is not None else _lane_column_tiles(N, K, group_size, bits, rows = M, nax_on = nax_on)
     if pairs32 and columns is None and N >= _LANE_WIDE_COLUMNS and N % 32 == 0:
         column_tiles = 4
@@ -2173,7 +2173,7 @@ _lane_simd_dense_launch = _lane_simd_launch
 
 def _dense_simd_reader(n, k, dtype, bits = 4):
     align = 8 if not nax.nax_available() else 16
-    return (dtype == mx.bfloat16 and bits in (3, 4, 5, 6, 8) and (bits == 4 or not nax.nax_available())
+    return (dtype == mx.bfloat16 and bits in _LANE_BITS and (bits == 4 or not nax.nax_available())
             and 0 < k < 1 << 31 and k % 64 == 0 and 0 < n < 1 << 31 and n % align == 0
             and not _lane_tensor_units(n, bits))
 
