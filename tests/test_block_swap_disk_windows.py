@@ -14,9 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""The block swap disk tier on Windows: unbuffered (FILE_FLAG_NO_BUFFERING) overlapped reads and writes at explicit
-offsets through kernel32, disk space without statvfs. The platform-independent parts run everywhere; the real
-file I/O runs on Windows only."""
+"""Block swap disk tier on Windows: unbuffered overlapped I/O. Tests marked `_win` run only there."""
 
 import importlib.util
 import os
@@ -46,8 +44,6 @@ def _fresh(monkeypatch):
     _disk._SPILL[:] = []
 
 
-# Everywhere ---------------------------------------------------------------------------------------------------
-
 def test_disk_tier_reason_allows_windows_with_kernel32(monkeypatch):
     monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(_disk, "_kernel32", lambda: object(), raising = False)
@@ -64,8 +60,7 @@ def test_disk_tier_reason_still_refuses_other_platforms(monkeypatch):
 
 
 def test_spill_dir_is_picked_without_statvfs(monkeypatch, tmp_path):
-    # Windows has no os.statvfs: free space comes from shutil.disk_usage (GetDiskFreeSpaceExW there; on POSIX
-    # it calls statvfs itself, so it is answered here from a reading taken before statvfs goes).
+    # On POSIX shutil.disk_usage calls statvfs, so its reading is taken before statvfs is removed.
     import shutil
     real = shutil.disk_usage(str(tmp_path))
     monkeypatch.setattr(shutil, "disk_usage", lambda d: real)
@@ -100,7 +95,6 @@ def test_windows_spill_falls_back_to_buffered_when_unbuffered_is_refused(monkeyp
     assert not store.direct and opened == [(True, True)]
     store.close()
 
-# Windows file I/O -----------------------------------------------------------------------------------------------
 
 @_win
 def test_disk_tier_is_available_on_windows():
@@ -116,7 +110,7 @@ def test_spill_file_round_trips_an_odd_tail_and_is_deleted_on_close(tmp_path):
     g = torch.Generator().manual_seed(0)
     a = torch.randn(1000, generator = g, dtype = torch.float32).to(torch.bfloat16)
     b = torch.randint(0, 255, (777,), dtype = torch.uint8, generator = g)
-    c = torch.randint(0, 255, (100_003,), dtype = torch.uint8, generator = g)  # odd tail, past a 4 KiB block
+    c = torch.randint(0, 255, (100_003,), dtype = torch.uint8, generator = g)
     base0 = store.write_region([(a, 0), (b, 2048)], 2048 + b.nbytes)
     base1 = store.write_region([(c, 0)], c.nbytes)
     assert base0 % _disk.ALIGN == 0 and base1 % _disk.ALIGN == 0 and base1 > base0
@@ -124,10 +118,8 @@ def test_spill_file_round_trips_an_odd_tail_and_is_deleted_on_close(tmp_path):
         flat = t.reshape(-1).view(torch.uint8)
         view, owner = _disk.read_bytes(store, off, flat.numel())
         assert torch.equal(view, flat)
-    # The region's padding reads as zeros.
     view, owner = _disk.read_bytes(store, base1 + c.nbytes, _disk._round_up(c.nbytes) - c.nbytes)
     assert not view.any()
-    # A rewrite in place.
     d = torch.full((5000,), 7, dtype = torch.uint8)
     store.write_region([(d, 0)], d.nbytes, at = base1)
     view, owner = _disk.read_bytes(store, base1, 5000)
@@ -139,7 +131,6 @@ def test_spill_file_round_trips_an_odd_tail_and_is_deleted_on_close(tmp_path):
 
 @_win
 def test_unbuffered_handle_refuses_unaligned_reads(tmp_path):
-    # Engagement: FILE_FLAG_NO_BUFFERING is really on (a buffered handle reads any offset).
     store = _disk.SpillFile(1 << 20, directory = str(tmp_path))
     store.write_region([(torch.arange(256, dtype = torch.uint8).repeat(64), 0)], 16384)
     owner, buf = _disk._aligned_empty(8192, pin = False)
@@ -190,9 +181,9 @@ def test_checkpoint_file_reads_any_range_unbuffered_and_buffered(tmp_path, monke
         out = torch.empty(n, dtype = torch.uint8)
         f.read_into(off, out, drop = drop)
         assert torch.equal(out, data[off:off + n]), (off, n, drop)
-    assert f.dfd is not None  # the unbuffered path served it, no fallback
+    assert f.dfd is not None  # still set: no read fell back to buffered reads
     f.close()
-    os.remove(path)  # handles closed: the shard is not held
+    os.remove(path)
 
 
 @_win
@@ -201,7 +192,7 @@ def test_checkpoint_read_past_the_end_of_a_truncated_file_raises(tmp_path, monke
     monkeypatch.setattr(_disk, "_BOUNCE_BYTES", 16384)
     monkeypatch.setattr(_disk, "_BOUNCE", threading.local())
     path = tmp_path / "trunc.bin"
-    path.write_bytes(bytes(range(256)) * 39 + bytes(16))  # 10_000 bytes
+    path.write_bytes(bytes(range(256)) * 39 + bytes(16))
     f = _disk._CkptFile(str(path))
     _disk._bounce().fill_(0xAB)
     for drop in (True, False):

@@ -21,9 +21,7 @@ exactly like its slot on the card, in the weights' own storage format (4-bit, pa
 A fetch reads the layer with O_DIRECT, so no page cache competes with the pinned host tier, into a small pinned
 staging ring on worker threads, then copies it to the card's slot on the swap's copy stream.
 Only used where host RAM would otherwise refuse the offload; UNSLOTH_OFFLOAD_DISK=0 restores that refusal.
-On Windows the same files are read and written through kernel32 with FILE_FLAG_NO_BUFFERING (the Windows O_DIRECT)
-and overlapped I/O at explicit offsets, so reader threads do not serialize on one handle; the spill file is deleted
-on close instead of unlinked.
+On Windows: kernel32 unbuffered I/O (FILE_FLAG_NO_BUFFERING) in place of O_DIRECT; the spill file is deleted on close.
 
 When the spill directory has no room, weights whose bytes are already in a safetensors file of the model's
 checkpoint (as loaded, not transformed) are not copied: CheckpointRegion serves them from the shard files in place,
@@ -141,10 +139,8 @@ def consume_cuda_error():
         pass
 
 
-# Windows I/O ------------------------------------------------------------------------------------------------------
-# No O_DIRECT, preadv or pwrite there: kernel32 CreateFileW / ReadFile / WriteFile with an OVERLAPPED offset.
 _GENERIC_READ, _GENERIC_WRITE = 0x80000000, 0x40000000
-_SHARE_ALL = 0x1 | 0x2 | 0x4                   # FILE_SHARE_READ | WRITE | DELETE
+_SHARE_ALL = 0x1 | 0x2 | 0x4
 _CREATE_NEW, _OPEN_EXISTING = 1, 3
 _FLAG_NO_BUFFERING = 0x20000000
 _FLAG_OVERLAPPED = 0x40000000
@@ -154,7 +150,6 @@ _KERNEL32 = []
 
 
 def _kernel32():
-    """kernel32 with the signatures the Windows file I/O uses, or None (not Windows, or ctypes refused)."""
     if not _KERNEL32:
         k = None
         if sys.platform == "win32":
@@ -189,9 +184,7 @@ def _kernel32():
 
 
 class _WinFile:
-    """A Windows file handle read and written at explicit offsets, from many threads at once (overlapped I/O, so
-    one handle does not serialize them). `direct`: FILE_FLAG_NO_BUFFERING, no system file cache, so offsets,
-    lengths and buffer addresses must be sector aligned (ALIGN is). `temporary`: a new file deleted on close."""
+    """Overlapped I/O at explicit offsets, so threads share one handle. `direct`: unbuffered, ALIGN-aligned I/O only."""
     _MAX_IO = 1 << 30
 
     def __init__(self, path, write = False, direct = False, temporary = False):
@@ -208,7 +201,6 @@ class _WinFile:
         self.h = h
 
     def _io(self, fn, mv, offset):
-        """One ReadFile / WriteFile of up to len(mv) bytes at `offset`: bytes moved (0 at end of file)."""
         ctypes, k = self.ctypes, self.k
         if self.h is None:
             raise OSError(9, "Unsloth: I/O on a closed file")
@@ -253,7 +245,6 @@ class _WinFile:
 
 
 def _pread(f, mv, offset):
-    """Bytes read into memoryview `mv` from `offset` of an fd or a _WinFile (0 at end of file)."""
     if isinstance(f, _WinFile):
         return f.pread(mv, offset)
     return os.preadv(f, [mv], offset)
@@ -266,7 +257,7 @@ def _pwrite(f, mv, offset):
 
 
 def _close_file(f, _close = os.close):
-    # `_close` is bound at definition: __del__ can run at interpreter exit, after `os` is torn down.
+    # `_close` bound at definition: __del__ can run at exit, after `os` is torn down.
     if isinstance(f, _WinFile):
         f.close()
     else:
@@ -274,7 +265,6 @@ def _close_file(f, _close = os.close):
 
 
 def _disk_space(directory):
-    """(bytes free to this user, total bytes) of the disk holding `directory`."""
     if hasattr(os, "statvfs"):
         st = os.statvfs(directory)
         return st.f_bavail * st.f_frsize, st.f_blocks * st.f_frsize
@@ -490,7 +480,7 @@ class SpillFile:
         self.path = path
         self.direct = True
         if sys.platform == "win32":
-            # Deleted on close by the OS (a crash included): Windows cannot unlink a file that is still open.
+            # Windows cannot unlink an open file, so the OS deletes it on close (crash included).
             try:
                 self.fd = _WinFile(path, write = True, direct = True, temporary = True)
             except OSError:
@@ -502,10 +492,9 @@ class SpillFile:
             try:
                 self.fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_DIRECT, 0o600)
             except OSError:
-                # A filesystem without O_DIRECT: buffered, with the page cache dropped behind every read.
                 self.fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
                 self.direct = False
-            # Unlinked at once: the space comes back when the process exits, crash included.
+            # Unlinked while open: the space is freed at exit, crash included.
             try:
                 os.unlink(path)
             except OSError:
@@ -612,7 +601,7 @@ def live_spill():
 def _has_room(directory, need_bytes):
     try:
         free = _disk_space(directory)[0]
-    except (OSError, AttributeError):  # unreadable: as before, trust the first check
+    except (OSError, AttributeError):
         return True
     return free >= need_bytes + _MARGIN_BYTES
 
