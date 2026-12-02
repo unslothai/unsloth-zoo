@@ -352,10 +352,9 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
             tl.store(p_ht, b_h4.to(p_ht.dtype.element_ty), mask=m_ht)
 
 
-# Unsloth: backported from fla PR #1873. Multi-stage configs with fp32 K > 128 need more shared
-# memory than an A100 has; offer single-stage configs only there. On the B200 / H100 tier some of
-# them (fp32 GDN K = 256, KDA K = 192 / 256) also overflow, so offer both and let the autotuner drop
-# the configs that do not fit.
+# Unsloth: from fla PR #1873. Multi-stage fp32 K > 128 configs overflow A100 shared memory (single-stage
+# only there) and some overflow B200 / H100 too (GDN K = 256, KDA K = 192 / 256): offer both, the
+# autotuner drops the ones that do not fit.
 def _prune_bwd_dhu_configs(configs, named_args, **kwargs):
     args = {**named_args, **kwargs}
     wide_fp32 = args['K'] > 128 and args['q'].dtype == torch.float32

@@ -16,9 +16,8 @@
 
 """fla PR 1873: single-stage GDN / KDA state backward configs for fp32 K > 128 on A100-class shared memory.
 
-On the B200 / H100 tier (232448 bytes) every multi-stage config for fp32 GDN K = 256 and KDA
-K = 192 / 256 also overflows, so that tier offers single-stage and multi-stage configs together
-and the autotuner drops the ones that do not fit.
+The B200 / H100 tier offers single- and multi-stage configs together: every multi-stage config
+overflows there for fp32 GDN K = 256 and KDA K = 192 / 256.
 """
 
 import ast
@@ -158,8 +157,7 @@ def test_fp32_wide_key_backward_runs(K, f32, monkeypatch):
 
     monkeypatch.setenv("TRITON_F32_DEFAULT", f32)
     torch.manual_seed(0)
-    # V stays 128: only the key width changes the bwd_dhu configs, and fp32 V > 128 is a
-    # separate shared memory limit in the dq / dk / dw kernel on the B200 / H100 tier.
+    # fp32 V > 128 overflows the separate dq / dk / dw kernel on B200 / H100.
     B, T, H, V = 1, 192, 2, 128
     q, k = (F.normalize(torch.randn(B, T, H, K, device="cuda"), dim=-1) for _ in range(2))
     v = torch.randn(B, T, H, V, device="cuda")
