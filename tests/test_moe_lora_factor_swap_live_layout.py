@@ -14,14 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""The expert LoRA save rewrite follows the stacks a model holds, not the class Unsloth patched.
-
-Qwen3-VL-MoE's patched __init__ stores the stacks [E, in, out], but fast_inference re-points them at vLLM's
-w13 [E, 2I, H] / w2 [E, H, I], which is transformers 5.x's own layout. Deciding the rewrite from the class flag
-alone swapped those factors anyway, so the saved adapter did not load in vanilla PEFT (size mismatch), while
-Unsloth's own reload swapped it back and hid it. Each case below saves through get_peft_model_state_dict and loads
-the file into a model built the way vanilla transformers builds it; every expert delta must be the trained one.
-"""
+"""Expert LoRA saves follow the live stack layout (fast_inference holds vLLM's [E, 2I, H]), not the class flag."""
 
 import pytest
 import torch
@@ -56,7 +49,6 @@ class _Block(nn.Module):
 
 
 def _patched_class(native_input_last):
-    # What patch_qwen3_vl_moe records: the stored layout differs from transformers' when transformers' is [E, out, in].
     return type("Qwen3VLMoeTextExperts", (_Experts,), {
         "_unsloth_expert_lora_factors_swapped": native_input_last,
         "_unsloth_native_stack_input_last": native_input_last,

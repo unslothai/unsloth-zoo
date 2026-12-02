@@ -30,10 +30,8 @@ including trainer checkpoints) writes the vanilla factors; set_peft_model_state_
 pair back when its shapes only fit swapped. A square stack (d1 == d2) cannot be told apart by shape, so it is left
 as is on both sides: no real Llama-4 or Qwen3-VL-MoE checkpoint has one.
 
-The class flag says how Unsloth's __init__ stores the stacks, not how one model holds them: fast_inference swaps in
-vLLM's w13 [E, 2I, H] / w2 [E, H, I], which is transformers 5.x's own layout. A class that records transformers'
-native layout (NATIVE_INPUT_LAST_FLAG) is therefore decided per stack from its live shape: rewritten only when it
-is held the other way from transformers', so the saved factors are vanilla's in both cases.
+fast_inference re-points stacks at vLLM's w13 [E, 2I, H] / w2 [E, H, I] whatever the class flag says, so a class
+recording NATIVE_INPUT_LAST_FLAG is decided per stack from its live shape.
 
 The legacy lora_B packing (UNSLOTH_MOE_LORA_B_LAYOUT=grouped_by_expert) has PEFT's [out, R*E] shape, so every PEFT
 reads it with experts mixed. It is saved as [out, E, R] so vanilla PEFT refuses it by size; Unsloth flattens it back
@@ -62,7 +60,6 @@ __all__ = [
 SWAPPED_FACTORS_FLAG = "_unsloth_expert_lora_factors_swapped"
 # True / False when transformers' own class stores [E, out, in] / [E, in, out]; absent or None = unknown
 NATIVE_INPUT_LAST_FLAG = "_unsloth_native_stack_input_last"
-# input dim of each stack, read off the experts module (hidden -> 2I for gate_up_proj, I -> hidden for down_proj)
 _STACK_INPUT_DIM = {"gate_up_proj": "hidden_dim", "down_proj": "intermediate_dim"}
 _PEFT_READS_IS_TRANSPOSED = []
 
@@ -157,8 +154,7 @@ def _num_experts(experts):
 
 
 def _swapped_wrappers(model, candidates = False):
-    """{module name: num_experts} for every PEFT ParamWrapper whose stack is factored swapped from vanilla's
-    (candidates = True: every wrapper over a class that may be)."""
+    """{module name: num_experts} per ParamWrapper whose stack is swapped (candidates: whose class may be)."""
     out = {}
     for name, module in model.named_modules():
         if type(module).__name__ != "ParamWrapper":
@@ -254,7 +250,6 @@ def _flatten_grouped_lora_B(model, state_dict, adapter_name, experts, modules):
 
 
 def _from_vanilla(model, state_dict, adapter_name):
-    # Every candidate: the shapes decide, so a file saved with swapped factors for a stack held as vanilla's also loads.
     wrappers = _swapped_wrappers(model, candidates = True)
     experts = _expert_wrappers(model)
     if not wrappers and not experts:

@@ -74,8 +74,7 @@ def _bnb4bit_experts_forward_or_none(self, hidden_states, top_k_index, top_k_wei
 
 
 def _native_experts_stack_layout(experts_class):
-    """True when transformers' own Qwen3VLMoeTextExperts builds gate_up_proj as (E, 2I, H) (F.linear layout,
-    transformers 5.x), False for (E, H, 2I) (4.x), None when the probe raised."""
+    """True: transformers builds gate_up_proj (E, 2I, H) (5.x); False: (E, H, 2I) (4.x); None: probe raised."""
     # This Unsloth Zoo code section is licensed under AGPL3
     try:
         from transformers.models.qwen3_vl_moe.configuration_qwen3_vl_moe import Qwen3VLMoeTextConfig
@@ -289,8 +288,6 @@ def patch_qwen3_vl_moe():
         if "_unsloth_expert_lora_factors_swapped" not in _experts_class.__dict__:
             _native = _native_experts_stack_layout(_experts_class)
             _experts_class._unsloth_expert_lora_factors_swapped = True if _native is None else _native
-            # fast_inference re-points the stacks at vLLM's [E, 2I, H] / [E, H, I]: saves then decide per stack
-            # from its live shape against this (moe_lora_factor_swap)
             _experts_class._unsloth_native_stack_input_last = _native
 
         def patched_experts_init(self, config):
