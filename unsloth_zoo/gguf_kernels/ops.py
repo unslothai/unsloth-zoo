@@ -632,7 +632,7 @@ def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b):
                 we = w[e - e0]
                 keep = (row >= ends[e] - counts[e]) & (row < ends[e])
                 out = torch.where(keep, x @ (we.t() if trans_b else we), out)
-            # Free this chunk before the next decode allocates its own: else two chunks are alive at once.
+            # Free before the next decode allocates, else two chunks are alive at once.
             del w, we
         return out
     ends = torch.cumsum(counts.to(torch.int64), 0).tolist()
@@ -648,7 +648,6 @@ def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b):
         for i, (_, start, end) in enumerate(chunk):
             we = w[i]
             out[start:end] = x[start:end] @ (we.t() if trans_b else we)
-        # Free this chunk before the next decode allocates its own: else two chunks are alive at once.
         del w, we, blocks
     return out
 
