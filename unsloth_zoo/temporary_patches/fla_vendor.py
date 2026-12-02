@@ -1452,7 +1452,19 @@ def _make_rocm_fp32_chunk_gated_delta_rule(original):
         return _rocm_fp32_chunk_gated_delta_rule(**a, **extra)
 
     setattr(chunk_gated_delta_rule, _ROCM_FP32_MARK, "torch")
+    # functools.wraps copied the CPU mark; if kept, _install_cpu_torch_path skips the CPU route.
+    chunk_gated_delta_rule.__dict__.pop(_CPU_TORCH_MARK, None)
     return chunk_gated_delta_rule
+
+
+def _wrapped_chain_has(fn, mark):
+    seen = set()
+    while fn is not None and id(fn) not in seen:
+        seen.add(id(fn))
+        if getattr(fn, mark, None) is not None:
+            return True
+        fn = getattr(fn, "__wrapped__", None)
+    return False
 
 
 def _make_rocm_fp32_guard(original, what):
@@ -1514,7 +1526,8 @@ def _install_rocm_fp32_torch_path(torch_mod=None):
     original = getattr(package, "chunk_gated_delta_rule", None) if package is not None else None
     if original is None:
         return False
-    if getattr(original, _ROCM_FP32_MARK, None) is not None:
+    # The mark may sit under a later-installed CPU router.
+    if _wrapped_chain_has(original, _ROCM_FP32_MARK):
         return True
     try:
         import torch
