@@ -221,15 +221,13 @@ def _check_cpu_packing(model, training_args):
     return False
 
 
-# Auto mode times eager steps, then compiles only if the steps left repay the cold compile. Calibrated on
-# GitHub runners (x86 EPYC / Arm Cobalt 100, 2-4 vCPU, SFT LoRA): compiled layers save 6.5-8.6% of a step at
-# hidden 640-1024 (Gemma 3 270M, Qwen3 0.6B) and 3.5-5.3% at hidden 2048-2560 (Llama 3.2 1B, Qwen3 1.7B / 4B);
-# a cold compile costs 10-20 s. The cost is kept at over twice the worst measurement and the saving at the low
-# end. UNSLOTH_CPU_COMPILE_COST_S / UNSLOTH_CPU_COMPILE_SAVING override.
+# Auto mode compiles only if the steps left repay the cold compile. Calibrated on 2-4 vCPU GitHub runners
+# (SFT LoRA): cost over twice the worst measured cold compile, saving at the low end of the measured range.
+# UNSLOTH_CPU_COMPILE_COST_S / UNSLOTH_CPU_COMPILE_SAVING override.
 _COMPILE_COLD_SECONDS = 45.0
 
 
-_COMPILE_SAVING = 0.07  # at hidden <= _COMPILE_SAVING_HIDDEN, scaled by _COMPILE_SAVING_HIDDEN / hidden above it
+_COMPILE_SAVING = 0.07  # scaled by _COMPILE_SAVING_HIDDEN / hidden above it
 
 
 _COMPILE_SAVING_HIDDEN = 1024
@@ -249,12 +247,11 @@ def _env_float(name, default):
 
 
 def _compile_saving(model = None):
-    """Expected fraction of an eager LoRA step that compiled layers save: elementwise work fused by Inductor
-    grows with hidden, matmuls with hidden squared, so the share shrinks as the model widens."""
+    """Fused elementwise work grows with hidden, matmuls with hidden squared, so the saving shrinks with width."""
     if "UNSLOTH_CPU_COMPILE_SAVING" in os.environ:
         return _env_float("UNSLOTH_CPU_COMPILE_SAVING", _COMPILE_SAVING)
     config = getattr(model, "config", None)
-    text = getattr(config, "get_text_config", lambda: config)() if config is not None else None
+    text = getattr(config, "get_text_config", lambda: config)()
     hidden = getattr(text, "hidden_size", None)
     if not isinstance(hidden, int) or hidden <= _COMPILE_SAVING_HIDDEN:
         return _COMPILE_SAVING

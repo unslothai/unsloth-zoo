@@ -254,7 +254,6 @@ def test_compile_gate_arithmetic(monkeypatch, step_s, steps_left, expected):
 
 
 def test_compile_gate_saving_shrinks_with_width(monkeypatch):
-    """Measured: 6.5-8.6% at hidden 640-1024, 3.5-5.3% at 2048-2560. A wide model must not inherit the small-model saving."""
     from types import SimpleNamespace
     from unsloth_zoo.cpu import trainer
     monkeypatch.delenv("UNSLOTH_CPU_COMPILE_SAVING", raising = False)
@@ -263,7 +262,6 @@ def test_compile_gate_saving_shrinks_with_width(monkeypatch):
     assert trainer._compile_saving(model(640)) == pytest.approx(0.07)
     assert trainer._compile_saving(model(1024)) == pytest.approx(0.07)
     assert trainer._compile_saving(model(4096)) == pytest.approx(0.0175)
-    # An 8B-wide model at 8 s/step over 300 steps: 42 s saved at 1.75%, so it stays eager (the old 20% said 480 s).
     assert trainer._compile_worth_it(8.0, 300, model(4096))[0] is False
     assert trainer._compile_worth_it(8.0, 300, model(1024))[0] is True
     monkeypatch.setenv("UNSLOTH_CPU_COMPILE_SAVING", "0.2")
