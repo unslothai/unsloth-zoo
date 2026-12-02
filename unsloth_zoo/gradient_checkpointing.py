@@ -2578,7 +2578,7 @@ pass
 
 
 def _saved_version(x):
-    """Version counter of a saved tensor kept by reference; None if it has none (inference tensors, some subclasses)."""
+    # None for tensors without a version counter (inference tensors, some subclasses).
     try:
         return x._version
     except Exception:
@@ -2587,7 +2587,6 @@ pass
 
 
 def _saved_version_error(x, version):
-    """torch's in place modification error if `x` changed since it was saved at `version`, else None."""
     if version is None: return None
     try:
         current = x._version
@@ -2849,9 +2848,7 @@ class NonReentrantActivationOffloader:
     pass
 
     def pack(self, x):
-        # Kept by reference (None device): the third item is its version, checked in unpack like torch's
-        # SavedVariable does, so an in place change after forward raises instead of giving a wrong grad.
-        # Copies made here hold the forward values, so they need no check.
+        # Kept by reference: the third item is its version, checked in unpack as torch's SavedVariable does.
         if not x.requires_grad:
             return None, x, _saved_version(x)
         if self._on_host(x):

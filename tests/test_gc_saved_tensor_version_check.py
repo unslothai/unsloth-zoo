@@ -14,9 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Non-reentrant offload hooks keep some saved tensors by reference (no grad, CPU, small, expanded, unified, stream
-mode keep-last). Like torch's own SavedVariable, unpack must raise if one was modified in place after forward,
-instead of silently recomputing with the new values (a wrong gradient)."""
+"""Saved tensors the offload hooks keep by reference must raise on unpack if modified in place, like torch's SavedVariable."""
 import contextlib
 
 import pytest
@@ -48,7 +46,7 @@ def G(monkeypatch):
 
 
 def _fake_device(G, stream_mode, keep_last = "1", min_bytes = 0):
-    """CPU tensors play the device so the record paths run on CPU (same seams as test_gc_offload_lifecycle)."""
+    # CPU tensors play the device so the record paths run on CPU (seams of test_gc_offload_lifecycle).
     class FakeDeviceOffloader(G.NonReentrantActivationOffloader):
         def _on_host(self, x): return x.numel() == 0
         def _streamable(self, x): return True
@@ -99,7 +97,6 @@ def test_offload_hooks_raise_on_mutated_input(G):
 
 @pytest.mark.parametrize("mode", ["small", "stream_keep_last"])
 def test_record_and_keep_paths_raise_on_mutated_input(G, mode):
-    # A grad-requiring saved input kept by reference on a (fake) device: small keep and stream keep-last.
     off = _fake_device(G, stream_mode = mode == "stream_keep_last", min_bytes = 1 << 20 if mode == "small" else 0)
     w = torch.tensor([1., 0.], requires_grad = True)
     x = torch.tensor([1., 2.], requires_grad = True)
@@ -111,8 +108,7 @@ def test_record_and_keep_paths_raise_on_mutated_input(G, mode):
 
 
 def test_stream_mode_deferred_host_copy_raises(G):
-    # keep_last=1: the first checkpoint's input stays on the device until the second packs, then is copied.
-    # A change made before that copy would be baked into the host copy.
+    # keep_last=1: the first input is copied to the host only when the second packs, after the change.
     off = _fake_device(G, stream_mode = True, keep_last = "1")
     w = torch.tensor([1., 0.], requires_grad = True)
     x = torch.tensor([1., 2.], requires_grad = True)
@@ -122,7 +118,7 @@ def test_stream_mode_deferred_host_copy_raises(G):
     with off.hooks():
         y2 = ckpt.checkpoint(_masked_square, x.detach().requires_grad_(), torch.ones(2, requires_grad = True),
                              use_reentrant = False)
-    assert off.stats["offloaded"] >= 1  # the first input was moved to the host copy
+    assert off.stats["offloaded"] >= 1
     with pytest.raises(RuntimeError, match = VERSION_ERROR):
         (y1.sum() + y2.sum()).backward()
 
