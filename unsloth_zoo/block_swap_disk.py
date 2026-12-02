@@ -21,6 +21,7 @@ exactly like its slot on the card, in the weights' own storage format (4-bit, pa
 A fetch reads the layer with O_DIRECT, so no page cache competes with the pinned host tier, into a small pinned
 staging ring on worker threads, then copies it to the card's slot on the swap's copy stream.
 Only used where host RAM would otherwise refuse the offload; UNSLOTH_OFFLOAD_DISK=0 restores that refusal.
+On Windows: unbuffered kernel32 I/O (FILE_FLAG_NO_BUFFERING) replaces O_DIRECT.
 
 When the spill directory has no room, weights whose bytes are already in a safetensors file of the model's
 checkpoint (as loaded, not transformed) are not copied: CheckpointRegion serves them from the shard files in place,
@@ -138,13 +139,150 @@ def consume_cuda_error():
         pass
 
 
+_GENERIC_READ, _GENERIC_WRITE = 0x80000000, 0x40000000
+_SHARE_ALL = 0x1 | 0x2 | 0x4
+_CREATE_NEW, _OPEN_EXISTING = 1, 3
+_FLAG_NO_BUFFERING = 0x20000000
+_FLAG_OVERLAPPED = 0x40000000
+_FLAG_DELETE_ON_CLOSE = 0x04000000
+_ERROR_HANDLE_EOF, _ERROR_IO_PENDING = 38, 997
+_KERNEL32 = []
+
+
+def _kernel32():
+    if not _KERNEL32:
+        k = None
+        if sys.platform == "win32":
+            try:
+                import ctypes
+                from ctypes import wintypes as w
+
+                class _OVERLAPPED(ctypes.Structure):
+                    _fields_ = [("Internal", ctypes.c_size_t), ("InternalHigh", ctypes.c_size_t),
+                                ("Offset", w.DWORD), ("OffsetHigh", w.DWORD), ("hEvent", w.HANDLE)]
+
+                k = ctypes.WinDLL("kernel32", use_last_error = True)
+                k.CreateFileW.argtypes = [w.LPCWSTR, w.DWORD, w.DWORD, ctypes.c_void_p, w.DWORD, w.DWORD, w.HANDLE]
+                k.CreateFileW.restype = w.HANDLE
+                k.CreateEventW.argtypes = [ctypes.c_void_p, w.BOOL, w.BOOL, w.LPCWSTR]
+                k.CreateEventW.restype = w.HANDLE
+                for name in ("ReadFile", "WriteFile"):
+                    fn = getattr(k, name)
+                    fn.argtypes = [w.HANDLE, ctypes.c_void_p, w.DWORD, ctypes.POINTER(w.DWORD),
+                                   ctypes.POINTER(_OVERLAPPED)]
+                    fn.restype = w.BOOL
+                k.GetOverlappedResult.argtypes = [w.HANDLE, ctypes.POINTER(_OVERLAPPED), ctypes.POINTER(w.DWORD),
+                                                  w.BOOL]
+                k.GetOverlappedResult.restype = w.BOOL
+                k.CloseHandle.argtypes = [w.HANDLE]
+                k.CloseHandle.restype = w.BOOL
+                k._unsloth_overlapped = _OVERLAPPED
+            except Exception:
+                k = None
+        _KERNEL32.append(k)
+    return _KERNEL32[0]
+
+
+class _WinFile:
+    """Overlapped I/O at explicit offsets, so threads share one handle. `direct`: unbuffered, ALIGN-aligned I/O only."""
+    _MAX_IO = 1 << 30
+
+    def __init__(self, path, write = False, direct = False, temporary = False):
+        import ctypes
+        k = _kernel32()
+        if k is None:
+            raise OSError("Unsloth: Windows file I/O needs kernel32 through ctypes")
+        self.k, self.ctypes = k, ctypes
+        flags = _FLAG_OVERLAPPED | (_FLAG_NO_BUFFERING if direct else 0) | (_FLAG_DELETE_ON_CLOSE if temporary else 0)
+        h = k.CreateFileW(str(path), _GENERIC_READ | (_GENERIC_WRITE if write else 0), _SHARE_ALL, None,
+                          _CREATE_NEW if temporary else _OPEN_EXISTING, flags, None)
+        if not h or h == ctypes.c_void_p(-1).value:
+            raise ctypes.WinError(ctypes.get_last_error())
+        self.h = h
+
+    def _io(self, fn, mv, offset):
+        ctypes, k = self.ctypes, self.k
+        if self.h is None:
+            raise OSError(9, "Unsloth: I/O on a closed file")
+        n = min(len(mv), self._MAX_IO)
+        if n == 0:
+            return 0
+        buf = (ctypes.c_char * n).from_buffer(mv[:n])
+        ov = k._unsloth_overlapped()
+        ov.Offset, ov.OffsetHigh = offset & 0xFFFFFFFF, offset >> 32
+        ev = k.CreateEventW(None, True, False, None)
+        if not ev:
+            raise ctypes.WinError(ctypes.get_last_error())
+        ov.hEvent = ev
+        try:
+            got = ctypes.c_ulong(0)
+            if not fn(self.h, ctypes.addressof(buf), n, None, ctypes.byref(ov)):
+                err = ctypes.get_last_error()
+                if err == _ERROR_HANDLE_EOF:
+                    return 0
+                if err != _ERROR_IO_PENDING:
+                    raise ctypes.WinError(err)
+            if not k.GetOverlappedResult(self.h, ctypes.byref(ov), ctypes.byref(got), True):
+                err = ctypes.get_last_error()
+                if err == _ERROR_HANDLE_EOF:
+                    return 0
+                raise ctypes.WinError(err)
+            return int(got.value)
+        finally:
+            k.CloseHandle(ev)
+            del buf
+
+    def pread(self, mv, offset):
+        return self._io(self.k.ReadFile, mv, offset)
+
+    def pwrite(self, mv, offset):
+        return self._io(self.k.WriteFile, mv, offset)
+
+    def close(self):
+        h, self.h = getattr(self, "h", None), None
+        if h is not None:
+            self.k.CloseHandle(h)
+
+
+def _pread(f, mv, offset):
+    if isinstance(f, _WinFile):
+        return f.pread(mv, offset)
+    return os.preadv(f, [mv], offset)
+
+
+def _pwrite(f, mv, offset):
+    if isinstance(f, _WinFile):
+        return f.pwrite(mv, offset)
+    return os.pwrite(f, mv, offset)
+
+
+def _close_file(f, _close = os.close):
+    # `_close` bound at definition: __del__ can run at exit, after `os` is torn down.
+    if isinstance(f, _WinFile):
+        f.close()
+    else:
+        _close(f)
+
+
+def _disk_space(directory):
+    if hasattr(os, "statvfs"):
+        st = os.statvfs(directory)
+        return st.f_bavail * st.f_frsize, st.f_blocks * st.f_frsize
+    import shutil
+    usage = shutil.disk_usage(directory)
+    return usage.free, usage.total
+
+
 def disk_tier_reason():
     """Why the disk tier cannot be used here, or None."""
     value = os.environ.get(_ENV, "auto").strip().lower()
     if value in ("0", "false", "no", "off", "never"):
         return f"{_ENV}=0"
-    if not sys.platform.startswith("linux") or not hasattr(os, "O_DIRECT") or not hasattr(os, "preadv"):
-        return "needs Linux (O_DIRECT reads)"
+    if sys.platform == "win32":
+        if _kernel32() is None:
+            return "needs kernel32 through ctypes (unbuffered Windows reads)"
+    elif not sys.platform.startswith("linux") or not hasattr(os, "O_DIRECT") or not hasattr(os, "preadv"):
+        return "needs Linux (O_DIRECT reads) or Windows (unbuffered reads)"
     try:
         world = int(os.environ.get("LOCAL_WORLD_SIZE", "1"))
     except ValueError:
@@ -215,7 +353,8 @@ def _candidate_dirs():
     env = os.environ.get(_DIR_ENV, "").strip()
     if env:
         return [env]
-    for d in ("/mnt/local-scratch", os.environ.get("HF_HUB_CACHE"), os.environ.get("HF_HOME"),
+    scratch = None if sys.platform == "win32" else "/mnt/local-scratch"
+    for d in (scratch, os.environ.get("HF_HUB_CACHE"), os.environ.get("HF_HOME"),
               os.path.expanduser("~/.cache"), os.getcwd()):
         if d and d not in out:
             out.append(d)
@@ -238,9 +377,8 @@ def pick_spill_dir(need_bytes):
             if fs in _RAM_FS:
                 seen.append(f"{d} ({fs}, in RAM)")
                 continue
-            st = os.statvfs(d)
-            free = st.f_bavail * st.f_frsize
-        except (OSError, AttributeError):  # no statvfs off POSIX
+            free = _disk_space(d)[0]
+        except (OSError, AttributeError):
             continue
         seen.append(f"{d} ({free / 2**30:.0f} GiB free)")
         key = (free >= need_bytes + _MARGIN_BYTES, not _layered(d), free)
@@ -341,17 +479,26 @@ class SpillFile:
         self.directory = directory
         self.path = path
         self.direct = True
-        try:
-            self.fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_DIRECT, 0o600)
-        except OSError:
-            # A filesystem without O_DIRECT: buffered, with the page cache dropped behind every read.
-            self.fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
-            self.direct = False
-        # Unlinked at once: the space comes back when the process exits, crash included.
-        try:
-            os.unlink(path)
-        except OSError:
-            pass
+        if sys.platform == "win32":
+            # Windows cannot unlink an open file, so the OS deletes it on close (crash included).
+            try:
+                self.fd = _WinFile(path, write = True, direct = True, temporary = True)
+            except OSError:
+                if os.path.exists(path):
+                    raise
+                self.fd = _WinFile(path, write = True, temporary = True)
+                self.direct = False
+        else:
+            try:
+                self.fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_DIRECT, 0o600)
+            except OSError:
+                self.fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+                self.direct = False
+            # Unlinked while open: the space is freed at exit, crash included.
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
         self.size = 0
         self.written = 0
         self.lock = threading.Lock()
@@ -396,7 +543,10 @@ class SpillFile:
             mv = memoryview(window.numpy())
             done = 0
             while done < n:
-                done += os.pwrite(self.fd, mv[done:], base + pos + done)
+                wrote = _pwrite(self.fd, mv[done:], base + pos + done)
+                if wrote <= 0:
+                    raise OSError(f"Unsloth: short write to the offload spill file at {base + pos + done}")
+                done += wrote
             pos += n
         if at is None:
             self.written += total
@@ -407,7 +557,7 @@ class SpillFile:
         mv = memoryview(dst.numpy())
         n, done = dst.numel(), 0
         while done < n:
-            got = os.preadv(self.fd, [mv[done:]], offset + done)
+            got = _pread(self.fd, mv[done:], offset + done)
             if got <= 0:
                 raise OSError(f"Unsloth: short read from the offload spill file at {offset + done}")
             done += got
@@ -417,7 +567,7 @@ class SpillFile:
             except (AttributeError, OSError):
                 pass
 
-    def close(self, _close = os.close):
+    def close(self, _close = _close_file):
         # `_close` is bound at definition: __del__ can run at interpreter exit, after `os` is torn down.
         fd, self.fd = getattr(self, "fd", None), None
         self._bounce = None
@@ -450,10 +600,10 @@ def live_spill():
 
 def _has_room(directory, need_bytes):
     try:
-        st = os.statvfs(directory)
-    except (OSError, AttributeError):  # no statvfs off POSIX: as before, trust the first check
+        free = _disk_space(directory)[0]
+    except (OSError, AttributeError):
         return True
-    return st.f_bavail * st.f_frsize >= need_bytes + _MARGIN_BYTES
+    return free >= need_bytes + _MARGIN_BYTES
 
 
 # Striping ---------------------------------------------------------------------------------------------------------
@@ -476,11 +626,11 @@ _STRIPE_KEEP_FREE_FRACTION = 0.10
 def _keeps_free(directory, need_bytes):
     """True when `directory` holds `need_bytes` and still keeps the larger of 20 GiB or 10% of its disk free."""
     try:
-        st = os.statvfs(directory)
+        free, total = _disk_space(directory)
     except (OSError, AttributeError):
         return False
-    keep = max(_STRIPE_KEEP_FREE_BYTES, int(_STRIPE_KEEP_FREE_FRACTION * st.f_blocks * st.f_frsize))
-    return st.f_bavail * st.f_frsize >= need_bytes + keep
+    keep = max(_STRIPE_KEEP_FREE_BYTES, int(_STRIPE_KEEP_FREE_FRACTION * total))
+    return free >= need_bytes + keep
 
 
 def _block_disk(source):
@@ -1115,12 +1265,13 @@ class _CkptFile:
 
     def __init__(self, path):
         self.path = path
-        self.fd = os.open(path, os.O_RDONLY)
-        self.size = os.fstat(self.fd).st_size
+        win = sys.platform == "win32"
+        self.fd = _WinFile(path) if win else os.open(path, os.O_RDONLY)
+        self.size = os.path.getsize(path) if win else os.fstat(self.fd).st_size
         self.dfd = None
         if os.environ.get(_INPLACE_ENV, "auto").strip().lower() != "buffered" and not _layered(path):
             try:
-                self.dfd = os.open(path, os.O_RDONLY | os.O_DIRECT)
+                self.dfd = _WinFile(path, direct = True) if win else os.open(path, os.O_RDONLY | os.O_DIRECT)
             except (OSError, AttributeError):
                 self.dfd = None
 
@@ -1128,10 +1279,13 @@ class _CkptFile:
         """Read until `need` bytes are in `mv` (fewer only at end of file). Returns the count."""
         done = 0
         while done < need:
-            got = os.preadv(fd, [mv[done:]], offset + done)
+            got = _pread(fd, mv[done:], offset + done)
             if got <= 0:
                 break
             done += got
+            # At end of file: an unbuffered retry from the unaligned tail is refused (EINVAL on Windows).
+            if offset + done >= self.size:
+                break
         return done
 
     def _read_direct(self, offset, dst):
@@ -1159,7 +1313,7 @@ class _CkptFile:
                 if getattr(e, "errno", None) != 22:  # EINVAL: O_DIRECT accepted at open, refused per read
                     raise
                 fd, self.dfd = self.dfd, None
-                os.close(fd)
+                _close_file(fd)
         if self._pread_full(self.fd, offset, memoryview(dst.numpy()), n) < n:
             raise OSError(f"Unsloth: short read from the checkpoint file {self.path} at {offset}")
         if drop:
@@ -1169,7 +1323,7 @@ class _CkptFile:
             except (AttributeError, OSError):
                 pass
 
-    def close(self, _close = os.close):
+    def close(self, _close = _close_file):
         for attr in ("fd", "dfd"):
             fd = getattr(self, attr, None)
             setattr(self, attr, None)
