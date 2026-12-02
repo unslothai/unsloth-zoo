@@ -295,3 +295,43 @@ def test_all_rows_transformed_ce_matches_oracle(kw, monkeypatch):
     torch.testing.assert_close(got[0].double(), want.detach(), rtol = 1e-6, atol = 1e-7)
     for g, p in zip(got[1], _trainable(ref)):
         torch.testing.assert_close(g, p.grad, rtol = 1e-5, atol = 1e-7)
+
+
+# Unsloth's EP (expert params, g / world) and TP (decoder norms, all_reduce) hooks sit outside the LM head: chunked.
+def test_hook_outside_the_head_stays_chunked():
+    head = _peft_head()
+    ref = copy.deepcopy(head)
+    outside = torch.nn.Parameter(torch.ones(3, dtype = torch.float64))
+    outside.register_hook(lambda g: g / 2)
+    hidden, labels = _hidden(), _labels()
+    got = _zoo(head, hidden, labels)
+    assert got[3] == 1
+    _assert_matches(got[:3], _oracle(ref, hidden, labels))
+
+
+# Unsloth TP's vocab-parallel head makes lora_A a hooked Replicate DTensor: the DTensor rule declined it already.
+def test_tp_replicated_dtensor_head_parameter_is_not_chunked(tmp_path):
+    dist = pytest.importorskip("torch.distributed")
+    tensor_api = pytest.importorskip("torch.distributed.tensor")
+    if not dist.is_available():
+        pytest.skip("torch.distributed unavailable")
+    head = _peft_head()
+    base, hidden, labels = head.base_layer, _hidden(), _labels()
+    assert ce._module_head_chunkable(head, base, hidden, labels.numel(), None)
+    owns = not dist.is_initialized()
+    if owns:
+        dist.init_process_group("gloo", init_method = f"file://{tmp_path / 'store'}", rank = 0, world_size = 1)
+    try:
+        mesh = dist.device_mesh.init_device_mesh("cpu", (1,))
+        lora_a = head.lora_A["default"]
+        weight = tensor_api.DTensor.from_local(lora_a.weight.detach(), mesh, [tensor_api.Replicate()],
+                                               run_check = False)
+        lora_a._parameters["weight"] = torch.nn.Parameter(weight)
+        lora_a.weight.register_hook(lambda g: g)
+        assert not ce._module_head_chunkable(head, base, hidden, labels.numel(), None)
+        lora_a._parameters["weight"] = torch.nn.Parameter(weight.to_local())
+        lora_a.weight.register_hook(lambda g: g)
+        assert not ce._module_head_chunkable(head, base, hidden, labels.numel(), None)
+    finally:
+        if owns:
+            dist.destroy_process_group()
