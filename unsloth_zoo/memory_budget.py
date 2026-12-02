@@ -137,38 +137,23 @@ def _cgroup_memory_bounds():
 pass
 
 
-# Windows fails an allocation once the commit charge reaches the commit limit, however much RAM is free; 0 restores
-# the physical reading.
+# Windows fails an allocation once the commit charge reaches the commit limit, however much RAM is free.
 HOST_BUDGET_COMMIT_ENV = "UNSLOTH_HOST_BUDGET_COMMIT"
 
 
 def _windows_commit_headroom():
-    """Bytes this process can still commit on Windows (commit limit less commit charge), or None elsewhere."""
+    """Bytes this process can still commit on Windows, or None elsewhere / unreadable."""
     if os.name != "nt" or os.environ.get(HOST_BUDGET_COMMIT_ENV, "").strip().lower() in ("0", "off", "false", "no"):
         return None
-    try:
-        import ctypes
-
-        class _MemoryStatusEx(ctypes.Structure):
-            _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
-                        ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
-                        ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
-                        ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
-                        ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
-        status = _MemoryStatusEx()
-        status.dwLength = ctypes.sizeof(_MemoryStatusEx)
-        if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
-            return None
-        # ullAvailPageFile is the commit headroom, not the page file's free space.
-        return int(status.ullAvailPageFile) if status.ullTotalPageFile else None
-    except Exception:
-        return None
+    from unsloth_zoo.integrated_device import _windows_memory_status
+    status = _windows_memory_status()
+    # ullAvailPageFile is the commit headroom (commit limit less commit charge), not the page file's free space.
+    return int(status.ullAvailPageFile) if status is not None and status.ullTotalPageFile else None
 pass
 
 
 def host_memory_bytes():
-    """(total, available) host RAM: psutil's, capped by any enforcing cgroup limit and, on Windows, by the commit
-    headroom."""
+    """(total, available) host RAM: psutil's, capped by any enforcing cgroup limit and the Windows commit headroom."""
     import psutil
     vm = psutil.virtual_memory()
     total, available = getattr(vm, "total", None), vm.available

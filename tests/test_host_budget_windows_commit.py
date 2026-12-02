@@ -76,9 +76,8 @@ def test_unreadable_status_keeps_physical_reading(host, monkeypatch):
     assert host.host_memory_bytes() == (64 * GiB, 48 * GiB)
 
 
+@pytest.mark.skipif(os.name == "nt", reason = "asserts the non Windows reading")
 def test_other_platforms_untouched(host):
-    if os.name == "nt":
-        pytest.skip("POSIX reading")
     assert host._windows_commit_headroom() is None
     assert host.host_memory_bytes() == (64 * GiB, 48 * GiB)
 
