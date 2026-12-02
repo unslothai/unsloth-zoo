@@ -214,7 +214,6 @@ def test_return_args_skips_the_in_process_nvfp4_rewrite():
 
 
 def _keep_hook_layer(monkeypatch, convert):
-    """Load one layer through the keep hook, with `convert` standing in for vLLM's conversion."""
     name = "vllm.model_executor.layers.quantization.compressed_tensors.schemes.compressed_tensors_w4a4_nvfp4"
 
     class CompressedTensorsW4A4Fp4:
@@ -242,8 +241,7 @@ def _keep_hook_layer(monkeypatch, convert):
 
 
 def _convert_like_vllm(layer):
-    # vLLM >= 0.2x replace_parameter: a same-shape result is copied into the loaded storage. The packed
-    # weight comes back as it was (canonical layout), the scales are swizzled / inverted in place.
+    # replace_parameter copies a same-shape result into the loaded storage.
     layer.weight_packed.data.copy_(layer.weight_packed.data.clone())
     layer.weight_scale.data.mul_(2)
     layer.weight_global_scale.data.reciprocal_()
@@ -254,10 +252,8 @@ def test_unchanged_packed_weight_is_shared_not_copied(monkeypatch):
     monkeypatch.setattr(vu, "_UNSLOTH_NVFP4_CT_SHARED_BYTES", 0, raising = False)
     layer, loaded = _keep_hook_layer(monkeypatch, _convert_like_vllm)
     packed, scale, glob = layer._unsloth_nvfp4_ct
-    # No second copy of the packed bytes: the kept tensor is vLLM's own storage.
     assert packed.data_ptr() == layer.weight_packed.data_ptr() == loaded.data_ptr()
     assert torch.equal(packed, torch.arange(64, dtype = torch.uint8).reshape(8, 8))
-    # Rewritten in place: the pre-conversion values live in a copy.
     assert scale.data_ptr() != layer.weight_scale.data_ptr() and torch.all(scale == 3.0)
     assert glob.data_ptr() != layer.weight_global_scale.data_ptr() and glob.tolist() == [4.0, 2.0]
     assert vu._UNSLOTH_NVFP4_CT_SHARED_BYTES == 64

@@ -4774,16 +4774,12 @@ def _patch_vllm_nvfp4_keep_compressed_tensors_weights():
 pass
 
 
-# Bytes of compressed-tensors copies dropped because vLLM left the loaded tensor as it was.
 _UNSLOTH_NVFP4_CT_SHARED_BYTES = 0
 
 
 def _nvfp4_ct_share_unchanged(loaded, copies):
-    """Share each loaded compressed-tensors tensor that vLLM's conversion left untouched instead of its copy.
-    vLLM copies a same-shape result back into the loaded storage, so a kernel that keeps the canonical
-    packed layout (FlashInfer CuTe-DSL W4A16 on SM100, CUTLASS W4A4) leaves weight_packed alive as loaded and
-    the copy would hold those bytes twice. A tensor vLLM rewrote in place keeps its copy.
-    UNSLOTH_VLLM_NVFP4_SHARE_UNCHANGED=0 keeps every copy."""
+    """Keep a loaded tensor vLLM's conversion left byte-identical (e.g. CuTe-DSL W4A16 weight_packed on SM100) instead
+    of its copy; rewritten ones keep the copy. UNSLOTH_VLLM_NVFP4_SHARE_UNCHANGED=0 keeps every copy."""
     global _UNSLOTH_NVFP4_CT_SHARED_BYTES
     if os.environ.get("UNSLOTH_VLLM_NVFP4_SHARE_UNCHANGED", "1") == "0":
         return copies
