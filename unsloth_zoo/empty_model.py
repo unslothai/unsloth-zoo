@@ -902,14 +902,19 @@ def set_additional_modules(new_model, quant_state_dict, config):
         lmhead_key = "lm_head.weight"
 
     if lmhead_key in quant_state_dict:
-        weight = _unwrap_tensor(quant_state_dict[lmhead_key])
+        tagged = quant_state_dict[lmhead_key]
+        weight = _unwrap_tensor(tagged)
         from torch.nn import Linear
 
+        # A vocab-parallel lm_head shard of a tensor parallel vLLM engine keeps the whole out_features.
+        tp_layout = getattr(tagged, "_unsloth_vllm_tp", None) or getattr(weight, "_unsloth_vllm_tp", None)
+        full_shape = tp_layout[1] if tp_layout is not None else weight.shape
         # Zero-dim Linear skips default weight allocation before we assign the real one.
         layer = Linear(0, 0, device=weight.device, bias=False)
-        layer.in_features = weight.shape[1]
-        layer.out_features = weight.shape[0]
+        layer.in_features = full_shape[1]
+        layer.out_features = full_shape[0]
         layer.weight = torch.nn.Parameter(weight, requires_grad=False)
+        if tp_layout is not None: layer.weight._unsloth_vllm_tp = tp_layout
 
         if hasattr(new_model, "lm_head"):
             new_model.lm_head = layer

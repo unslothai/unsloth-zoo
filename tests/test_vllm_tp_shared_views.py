@@ -38,11 +38,11 @@ def _free_port():
         return s.getsockname()[1]
 
 
-def _torchrun(tmp_path, code, nproc = 2, timeout = 240):
+def _torchrun(tmp_path, code, nproc = 2, timeout = 240, **extra_env):
     script = tmp_path / "worker.py"
     script.write_text(textwrap.dedent(code))
     env = dict(os.environ, CUDA_VISIBLE_DEVICES = "", UNSLOTH_ALLOW_CPU = "1",
-               PYTHONPATH = os.pathsep.join([str(_ROOT), os.environ.get("PYTHONPATH", "")]))
+               PYTHONPATH = os.pathsep.join([str(_ROOT), os.environ.get("PYTHONPATH", "")]), **extra_env)
     cmd = [sys.executable, "-m", "torch.distributed.run", "--nnodes", "1", "--nproc-per-node", str(nproc),
            "--master-addr", "127.0.0.1", "--master-port", str(_free_port()), str(script), str(tmp_path)]
     return subprocess.run(cmd, env = env, capture_output = True, text = True, timeout = timeout, cwd = tmp_path)
@@ -106,7 +106,9 @@ _VIEWS_WORKER = """
 
     dist.init_process_group("gloo")
     rank, tp = dist.get_rank(), dist.get_world_size()
-    H, NQ, NKV, D, I, V, VPAD, L = 16, 4, 2, 4, 24, 60, 64, 2
+    H, NQ, NKV, D, I, L = 16, 4, 2, 4, 24, 2
+    V, VPAD = int(os.environ.get("W_V", "60")), 64
+    UNTIED = os.environ.get("W_UNTIED", "0") == "1"
     g = torch.Generator().manual_seed(0)
     full = {}
     def rand(*shape):
@@ -123,6 +125,7 @@ _VIEWS_WORKER = """
         full[p + "input_layernorm.weight"] = rand(H)
         full[p + "post_attention_layernorm.weight"] = rand(H)
     full["model.embed_tokens.weight"] = rand(V, H)
+    full["lm_head.weight"] = rand(V, H)
     full["model.norm.weight"] = rand(H)
 
     # vLLM's per-rank layout (vllm/model_executor/layers/linear.py, vocab_parallel_embedding.py).
@@ -150,6 +153,10 @@ _VIEWS_WORKER = """
             padded = torch.cat([w, torch.zeros(VPAD - V, H, dtype = w.dtype)], 0)
             self.weight = nn.Parameter(padded.chunk(tp, 0)[rank].contiguous(), requires_grad = False)
             self.tp_size, self.org_vocab_size, self.num_added_embeddings = tp, V, 0
+            self.num_embeddings_padded, self.num_embeddings_per_partition = VPAD, VPAD // tp
+            self.shard_indices = types.SimpleNamespace(org_vocab_start_index = rank * (VPAD // tp))
+            self.bias = None
+    class ParallelLMHead(VocabParallelEmbedding): pass
     class Norm(nn.Module):
         def __init__(self, w):
             super().__init__()
@@ -178,6 +185,8 @@ _VIEWS_WORKER = """
     inner.model.layers = layers
     inner.model.embed_tokens = VocabParallelEmbedding(full["model.embed_tokens.weight"])
     inner.model.norm = Norm(full["model.norm.weight"])
+    if UNTIED:
+        inner.lm_head = ParallelLMHead(full["lm_head.weight"])
     runner = types.SimpleNamespace(model = inner)
     llm = types.SimpleNamespace(llm_engine = types.SimpleNamespace(
         model_executor = types.SimpleNamespace(driver_worker = types.SimpleNamespace(model_runner = runner))))
@@ -191,7 +200,7 @@ _VIEWS_WORKER = """
     vu._vllm_tp_group = lambda: Group()
     torch.cuda.get_device_capability = lambda *a, **k: (8, 0)
     config = types.SimpleNamespace(
-        model_type = "llama", vocab_size = V, tie_word_embeddings = True, num_attention_heads = NQ,
+        model_type = "llama", vocab_size = V, tie_word_embeddings = not UNTIED, num_attention_heads = NQ,
         num_key_value_heads = NKV, hidden_size = H)
     _, sd = vu.get_vllm_state_dict(llm, config = config)
 
@@ -225,6 +234,16 @@ _VIEWS_WORKER = """
         copy = emb.untyped_storage().data_ptr() != inner.model.embed_tokens.weight.untyped_storage().data_ptr(),
     )
     result["lm_head_is_embed"] = sd["lm_head.weight"] is emb
+    if UNTIED:
+        head = sd["lm_head.weight"]
+        parts = [torch.empty_like(head) for _ in range(tp)]
+        dist.all_gather(parts, head.contiguous())
+        result["lm_head"] = dict(
+            layout = vu.vllm_tp_layout(head), shape = list(head.shape),
+            alias = head.untyped_storage().data_ptr() == inner.lm_head.weight.untyped_storage().data_ptr(),
+            bitwise = bool(torch.equal(head, full["lm_head.weight"])) or bool(
+                torch.equal(torch.cat(parts, 0), full["lm_head.weight"])),
+        )
     json.dump(result, open(os.path.join(sys.argv[1], "r%d.json" % rank), "w"))
     dist.destroy_process_group()
 """
@@ -248,6 +267,26 @@ def test_tp_state_dict_views_alias_the_shards_at_their_offsets(tmp_path):
         assert out["views"]["model.layers.1.self_attn.v_proj.bias"]["layout"][1] == [8]
         assert out["embed"] == {"bitwise": True, "layout": None, "copy": True}
         assert out["lm_head_is_embed"]
+
+
+@pytest.mark.parametrize("vocab, vocab_parallel, alias, expect", [
+    (64, "1", "1", "view"),    # unpadded vocab + vocab-parallel head: vLLM's rows, no copy
+    (64, "1", "0", "shard"),   # UNSLOTH_VLLM_TP_ALIAS=0: the same rows, cloned
+    (64, "0", "1", "whole"),   # replicated head: the gathered whole copy, as before
+    (60, "1", "1", "whole"),   # vLLM pads 60 -> 64 rows: its shards are not V / tp rows, so gather
+])
+def test_tp_untied_lm_head_is_a_vocab_row_view_only_when_layouts_match(tmp_path, vocab, vocab_parallel, alias, expect):
+    r = _torchrun(tmp_path, _VIEWS_WORKER, W_UNTIED = "1", W_V = str(vocab),
+                  UNSLOTH_TP_VOCAB_PARALLEL = vocab_parallel, UNSLOTH_VLLM_TP_ALIAS = alias)
+    assert r.returncode == 0, r.stdout[-3000:] + r.stderr[-3000:]
+    for rank in range(2):
+        head = json.load(open(tmp_path / f"r{rank}.json"))["lm_head"]
+        assert head["bitwise"], head
+        if expect == "whole":
+            assert head["layout"] is None and head["shape"] == [vocab, 16] and not head["alias"], head
+        else:
+            assert head["layout"] == [0, [vocab, 16], 2, [0, 1]] and head["shape"] == [vocab // 2, 16], head
+            assert head["alias"] == (expect == "view"), head
 
 
 def test_tp_state_dict_refuses_layers_outside_phase_one():

@@ -639,6 +639,30 @@ def _gather_vllm_vocab_parallel(proj, tensor, group):
 pass
 
 
+def _vllm_vocab_head_view(proj, prefix, weight, group):
+    """This rank's untied lm_head rows as a tagged Shard(0) view, or None to gather a whole copy.
+
+    Only when training shards lm_head by vocab rows too (UNSLOTH_TP_VOCAB_PARALLEL=1, tp_native's
+    vocab-parallel head) and vLLM's rows are the same: no vocab padding or added rows, so rank r holds
+    rows [r * V / tp, (r + 1) * V / tp) in both.
+    """
+    # All Unsloth Zoo code licensed under LGPLv3
+    if prefix != "lm_head" and not prefix.endswith(".lm_head"): return None
+    if os.environ.get("UNSLOTH_TP_VOCAB_PARALLEL", "").strip().lower() not in ("1", "true", "yes", "on"): return None
+    if getattr(proj, "bias", None) is not None: return None
+    if int(getattr(proj, "num_added_embeddings", 0) or 0) != 0: return None
+    tp = int(group.world_size)
+    vocab = int(getattr(proj, "org_vocab_size", -1))
+    if vocab <= 0 or int(getattr(proj, "num_embeddings_padded", -1)) != vocab: return None
+    if vocab % tp != 0 or tuple(weight.shape) != (vocab // tp, weight.shape[1]): return None
+    indices = getattr(proj, "shard_indices", None)
+    start = getattr(indices, "org_vocab_start_index", None)
+    if start is not None and int(start) != int(group.rank_in_group) * (vocab // tp): return None
+    if os.environ.get("UNSLOTH_VLLM_TP_ALIAS", "1") == "0": weight = weight.clone()
+    return _tag_vllm_tp_view(weight, 0, (vocab, weight.shape[1]), group)
+pass
+
+
 def _check_vllm_tp_state_dict_model(vllm_internals, config, is_vision_model):
     # All Unsloth Zoo code licensed under LGPLv3
     text_config = getattr(config, "text_config", config)
@@ -3094,8 +3118,9 @@ def _get_vllm_state_dict(llm, return_state_dict = False, config = None, is_visio
             if tp_split in ("col", "row") and os.environ.get("UNSLOTH_VLLM_TP_ALIAS", "1") == "0":
                 weight = weight.clone()
             if tp_split == "vocab":
-                # Vocab parallel: a gathered whole copy, not a view.
-                weight = _gather_vllm_vocab_parallel(proj, qweight, tp_group)
+                # Vocab parallel: a gathered whole copy, unless the untied lm_head can stay vLLM's shard.
+                head_view = _vllm_vocab_head_view(proj, prefix, qweight, tp_group)
+                weight = _gather_vllm_vocab_parallel(proj, qweight, tp_group) if head_view is None else head_view
             elif tp_split == "col":
                 rows = full_sizes[kk] if (slice_weights and getattr(proj, "output_sizes", None) is not None) \
                     else int(proj.output_size)
