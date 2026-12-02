@@ -458,6 +458,14 @@ def test_grouped_schedules(ggml_type, host_sched, monkeypatch):
         ref = torch.bmm(x.double().unsqueeze(1), w32.double()[rows].transpose(1, 2)).squeeze(1)
         stock = torch.bmm(x.unsqueeze(1), w32.to(dtype)[rows].transpose(1, 2)).squeeze(1)
         assert torch.isfinite(y).all() and (guard == 7.0).all()
+        if gguf_ops._fma_dot(x.device):
+            # Pre-sm80 (T4) runs dequantize + one matmul per expert instead of the tile kernel, so the result must be
+            # exactly torch's matmul on each expert's rows. The bmm margin below measured fp16 rounding differences
+            # between two torch kernels there, and failed for NVFP4 (|y| ~ 50).
+            ends = torch.cumsum(counts.long(), 0).tolist()
+            want = torch.cat([x[e1 - c:e1] @ w32.to(dtype)[e].t() for e, (c, e1) in enumerate(zip(counts_l, ends)) if c])
+            assert torch.equal(y, want)
+            continue
         assert (y.double() - ref).abs().mean() <= 1.5 * (stock.double() - ref).abs().mean() + 1e-12
 
 
