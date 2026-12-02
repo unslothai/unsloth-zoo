@@ -187,8 +187,8 @@ def causal_conv1d_bwd_kernel(
     BW: tl.constexpr,  # block along conv width
     BD: tl.constexpr,  # block along D
     ACTIVATION: tl.constexpr,  # activation name
-    HAS_WEIGHT: tl.constexpr,
-    NEED_DW: tl.constexpr,
+    HAS_WEIGHT: tl.constexpr,  # conv filter given
+    NEED_DW: tl.constexpr,  # filter gradient wanted
     HAS_BIAS: tl.constexpr,  # bias given
     USE_INITIAL_STATE: tl.constexpr,  # h0 given
     USE_FINAL_STATE: tl.constexpr,  # final state grad given
