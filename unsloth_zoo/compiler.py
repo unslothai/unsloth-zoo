@@ -6087,6 +6087,99 @@ def compile_mamba_ssm(UNSLOTH_ENABLE_LOGGING=False):
 pass
 
 
+_MAMBA_SSM_KERNELS = frozenset((
+    "mamba_chunk_scan_combined",
+    "mamba_split_conv1d_scan_combined",
+    "selective_state_update",
+    "mamba_inner_fn",
+    "selective_scan_fn",
+))
+
+
+def _hub_wrapper_nonlocals(obj):
+    """Closure of transformers' `use_kernel_func_from_hub_with_fallback` wrapper behind `obj`
+    (a plain function, or the `kernels` Func module whose class forward closes over it); {} if none."""
+    fn = obj
+    if isinstance(obj, torch.nn.Module):
+        forward = vars(type(obj)).get("forward")
+        try:
+            fn = inspect.getclosurevars(forward).nonlocals.get("func") if forward else None
+        except (TypeError, ValueError):
+            fn = None
+    for _ in range(4):
+        if not callable(fn):
+            return {}
+        try:
+            nonlocals = inspect.getclosurevars(fn).nonlocals
+        except (TypeError, ValueError):
+            return {}
+        if "implementation" in nonlocals and "func_name" in nonlocals:
+            return nonlocals
+        fn = getattr(fn, "__wrapped__", None)
+    return {}
+
+
+def _kernelized_now(func):
+    """True if `kernels` routes this global Func to a hub kernel for the active model
+    (the same test kernels' Func.forward makes while compiling)."""
+    try:
+        from kernels._internals.layer import layer as kernels_layer
+        active = kernels_layer._ACTIVE_KERNEL_FUNCS.get()
+    except Exception:
+        return False
+    entry = active.get(id(func)) if active else None
+    return entry is not None and entry[1] is not type(func).forward
+
+
+def _disabled_kernel_call(obj, package_kernel):
+    def run_kernel(*args, **kwargs):
+        return obj(*args, **kwargs)
+
+    # Plain disable, as compile_mamba_ssm uses: these kernels fail to trace in decode compile as well.
+    # recursive: the kernel's own frames (autograd.Function, Triton launch) must not be compiled either.
+    disabled = torch.compiler.disable(run_kernel, recursive = True)
+
+    def call(*args, **kwargs):
+        if package_kernel or _kernelized_now(obj):
+            return disabled(*args, **kwargs)
+        return obj(*args, **kwargs)
+
+    call = functools.wraps(obj.forward if isinstance(obj, torch.nn.Module) else obj, updated = ())(call)
+    call._unsloth_mamba_ssm_disabled = True
+    call._unsloth_undisabled = obj
+    return call
+
+
+def disable_hub_mamba_ssm_kernels(modeling_file, UNSLOTH_ENABLE_LOGGING = False):
+    """transformers 5.x reaches mamba_ssm through `use_kernel_func_from_hub_with_fallback`, which takes
+    `mamba_ssm.<name>` from the package root or, after kernelize, the kernels-community hub module.
+    Neither is the `mamba_ssm.ops.triton.ssd_combined` attribute `compile_mamba_ssm` disables, so a
+    compiled block (Bamba, FalconH1) has Dynamo trace the Triton autograd.Function, fail on its
+    backward, and graph-break only after that attempt. Route those globals through a disabled call
+    while a real kernel runs; the torch reference path stays traceable."""
+    if modeling_file is None:
+        return 0
+    wrapped = 0
+    for name, obj in list(vars(modeling_file).items()):
+        if getattr(obj, "_unsloth_mamba_ssm_disabled", False):
+            continue
+        nonlocals = _hub_wrapper_nonlocals(obj)
+        if nonlocals.get("func_name") not in _MAMBA_SSM_KERNELS:
+            continue
+        package_kernel = bool(nonlocals.get("is_new_implementation"))
+        is_module = isinstance(obj, torch.nn.Module)
+        if not package_kernel and not is_module:
+            continue  # torch reference only, nothing to keep out of the graph
+        setattr(modeling_file, name, _disabled_kernel_call(obj, package_kernel))
+        wrapped += 1
+    if wrapped and UNSLOTH_ENABLE_LOGGING:
+        print(f"Unsloth: Disabled compiling {wrapped} mamba_ssm kernel calls in {modeling_file.__name__}")
+    return wrapped
+
+
+pass
+
+
 def compile_fla_no_autotune(UNSLOTH_ENABLE_LOGGING=False):
     '''
     FLA seems to be autocompiling at every step causing severe performance downgrades.
@@ -6872,6 +6965,11 @@ def unsloth_compile_transformers(
     # Disable compiling mamba type models
     has_causal_conv1d = compile_causal_conv1d(UNSLOTH_ENABLE_LOGGING)
     has_mamba_ssm = compile_mamba_ssm(UNSLOTH_ENABLE_LOGGING)
+    try:
+        disable_hub_mamba_ssm_kernels(modeling_file, UNSLOTH_ENABLE_LOGGING)
+    except Exception as e:
+        if UNSLOTH_ENABLE_LOGGING:
+            print(f"Unsloth: Could not disable compiling hub mamba_ssm kernels: {e}")
     has_fla_no_autotune = compile_fla_no_autotune(UNSLOTH_ENABLE_LOGGING)
 
     # Return logits
