@@ -1830,9 +1830,8 @@ pass
 
 
 def _drop_grown_gpu_slots(slots):
-    """Drop slots grown past the initial size (Tensor.resize_ never shrinks a storage); the slot factory
-    re-creates them at the initial size on first use."""
-    if not isinstance(slots, list):
+    """Drop slots grown past the initial size (resize_ never shrinks a storage); the factory re-creates them."""
+    if not isinstance(slots, _PerDeviceSlots):
         for buffer in _allocated_slots(slots):
             if hasattr(buffer, "resize_"): buffer.resize_(INITIAL_GPU_BUFFER_SIZE)
         return
@@ -3222,8 +3221,7 @@ def reset_unsloth_gradient_checkpointing_buffers():
         return
 
     _release_pool_pinned(INITIAL_CPU_BUFFER_COUNT)
-    # Reset CPU buffers to initial size; free any added during training. Tensor.resize_ never shrinks a
-    # storage, so a grown slot is replaced by a fresh one: its old block is freed, not kept resident.
+    # resize_ never shrinks a storage: replace grown slots so their blocks are freed.
     dropped_pinned = False
     for i in range(len(CPU_BUFFERS)):
         buffer = CPU_BUFFERS[i]
@@ -3251,7 +3249,6 @@ def reset_unsloth_gradient_checkpointing_buffers():
         del CPU_BUFFERS[INITIAL_CPU_BUFFER_COUNT:]
     pass
 
-    # Reset GPU buffers to initial size: drop grown slots (re-created on first use) so their memory is freed.
     _drop_grown_gpu_slots(GPU_BUFFERS)
     pass
 
