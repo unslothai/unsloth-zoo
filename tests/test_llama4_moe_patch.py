@@ -187,7 +187,7 @@ def test_per_expert_experts_keep_the_models_own_forward():
     try:
         from transformers.quantizers.base import SequentialLlama4TextExperts
     except Exception as e:
-        pytest.skip(f"no SequentialLlama4TextExperts in this transformers: {e}")
+        pytest.skip(reason = f"transformers predates SequentialLlama4TextExperts (quantizers.base): {e}")
     patch_llama4_moe()
     assert Llama4TextMoe.forward is Llama4TextMoe_forward
     moe = make_moe(1, torch.float32)
@@ -234,7 +234,7 @@ def _per_expert_moe(top_k, dtype):
     try:
         from transformers.quantizers.base import SequentialLlama4TextExperts
     except Exception as e:
-        pytest.skip(f"no SequentialLlama4TextExperts in this transformers: {e}")
+        pytest.skip(reason = f"transformers predates SequentialLlama4TextExperts (quantizers.base): {e}")
     patch_llama4_moe()
     moe = make_moe(top_k, dtype)
     config = Llama4TextConfig(

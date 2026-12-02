@@ -53,12 +53,11 @@ def _llama4_moe_lora_extractor(wrapper, weight_A, weight_B, scaling, num_experts
     )
 
 
-# Kill switch: 1 runs pre-quantized per-expert checkpoints densely (every expert over every token) as before.
+# 1 = old dense path for per-expert checkpoints (every expert over every token).
 _LLAMA4_DENSE_PER_EXPERT = os.environ.get("UNSLOTH_LLAMA4_DENSE_PER_EXPERT", "0") == "1"
 
 
 def _llama4_per_expert_routed(experts, hidden_states, router_scores):
-    """Run each per-expert MLP only on the tokens routed to it; the scores still scale the inputs."""
     # Unrouted scores are exactly 0 and a bias-free expert maps 0 to 0: the dense path adds only zeros for them.
     token_idx, expert_idx = (router_scores != 0).nonzero(as_tuple = True)
     order = torch.argsort(expert_idx, stable = True)
@@ -69,7 +68,7 @@ def _llama4_per_expert_routed(experts, hidden_states, router_scores):
     routed_out = None
     start = 0
     for e, n in enumerate(counts):
-        # Zero-row experts still run, so their parameters stay in the graph (DDP sees no unused ones).
+        # Zero-row experts still run so DDP sees no unused parameters.
         y = experts[e](routed_in[start : start + n])
         if routed_out is None:
             routed_out = hidden_states.new_zeros(hidden_states.shape[0], y.shape[-1], dtype = y.dtype)
