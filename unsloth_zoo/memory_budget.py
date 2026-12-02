@@ -28,6 +28,7 @@ __all__ = [
     "get_max_flat_qlen",
     "_default_target_gb",
     "_host_target_gb",
+    "cuda_usable_bytes",
     "host_memory_bytes",
 ]
 
@@ -59,8 +60,7 @@ def _default_target_gb(device = None):
             return _host_target_gb()
         index = device.index
     if DEVICE_TYPE in ("cuda", "hip") and torch.cuda.is_available():
-        free = torch.cuda.mem_get_info(index)[0]
-        return free / 1024 / 1024 / 1024 * 0.5
+        return cuda_usable_bytes(index) / 1024 / 1024 / 1024 * 0.5
     if DEVICE_TYPE == "xpu" and hasattr(torch, "xpu") and torch.xpu.is_available():
         # torch.xpu.mem_get_info is present from torch 2.6 but raises on some Intel GPUs (e.g. Arc B580, Lunar Lake);
         # then use a small bounded default, since host RAM would overshoot VRAM
@@ -76,6 +76,26 @@ def _default_target_gb(device = None):
         except Exception:
             return 4.0
     return _host_target_gb()
+pass
+
+def cuda_usable_bytes(index = None):
+    """Free bytes on a CUDA / HIP device (None = current), held to `torch.cuda.set_per_process_memory_fraction`.
+
+    `mem_get_info` reports the whole card, but the caching allocator refuses to grow past `fraction * total`,
+    so under a cap (Studio sets one per training process) only `fraction * total - allocated` is left. Never
+    above the card's free bytes, so an uncapped process reads what it did before."""
+    free, total = torch.cuda.mem_get_info(index)
+    get_fraction = getattr(torch.cuda, "get_per_process_memory_fraction", None)
+    if get_fraction is None:
+        return free
+    try:
+        fraction = float(get_fraction(index))
+        if not (0.0 < fraction < 1.0):
+            return free
+        allocated = int(torch.cuda.memory_allocated(index))
+        return max(0, min(free, int(total * fraction) - allocated))
+    except Exception:
+        return free
 pass
 
 def _host_target_gb():
