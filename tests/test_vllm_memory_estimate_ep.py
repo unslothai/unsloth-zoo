@@ -45,7 +45,6 @@ def _routed_expert_bytes(config):
 
 @pytest.fixture(scope = "module")
 def sliced():
-    # Real 30B-A3B widths, 2 layers: the meta build of all 48 layers is too slow for a unit test.
     config = _qwen3_30b_a3b(num_hidden_layers = 2)
     return config, {ep: vllm_utils.vllm_weights_memory_usage(config, expert_parallel_size = ep) for ep in (1, 2)}
 
@@ -54,13 +53,11 @@ def test_meta_count_charges_half_the_routed_experts(sliced):
     config, weights = sliced
     routed = _routed_expert_bytes(config)
     assert weights[1] - weights[2] == pytest.approx(routed / 2, rel = 1e-6)
-    # Attention, embeddings, lm_head and routers stay whole on every rank.
     assert weights[2] - routed / 2 == pytest.approx(weights[1] - routed, rel = 1e-6)
     assert vllm_utils.vllm_weights_memory_usage(config) == weights[1]
 
 
 def _estimate(ep, monkeypatch, **kwargs):
-    # 2 x 80 GB at gpu_memory_utilization = 0.6: a 48 GB budget per rank.
     monkeypatch.setattr(vllm_utils, "get_mem_info", lambda: (80 * GB, 80 * GB))
     if ep != 1: kwargs["expert_parallel_size"] = ep
     kwargs.setdefault("gpu_memory_utilization", 0.6)
@@ -71,7 +68,7 @@ def _estimate(ep, monkeypatch, **kwargs):
 def test_qwen3_30b_a3b_ep2_on_80gb_leaves_kv_cache(monkeypatch):
     tokens_1, seqs_1, _, kv_1 = _estimate(1, monkeypatch)
     tokens_2, seqs_2, _, kv_2 = _estimate(2, monkeypatch)
-    assert kv_1 == 0  # all 128 experts (~57 GiB) do not fit one rank's budget
+    assert kv_1 == 0
     assert kv_2 > 10 and tokens_2 > 100_000 and seqs_2 > 1
 
 
@@ -95,7 +92,6 @@ def test_uneven_split_charges_the_largest_rank(monkeypatch):
 
 
 def test_expert_lora_buffers_split_too(monkeypatch):
-    # vLLM's MoE LoRA stacks hold local_num_experts slices.
     kwargs = dict(account_for_gradients = False, cuda_graph_overhead = False, gpu_memory_utilization = 1.0)
     lora_gap = lambda ep: _estimate(ep, monkeypatch, **kwargs)[3] - \
         _estimate(ep, monkeypatch, enable_lora = False, **kwargs)[3]
@@ -108,5 +104,4 @@ def test_load_vllm_passes_the_ep_size_to_the_estimate():
     src = inspect.getsource(vllm_utils.load_vllm)
     sizing = src[src.index("approximate_vllm_memory_usage("):]
     sizing = sizing[:sizing.index("\n    )\n")]
-    # Both the meta count and the formula fallback get it.
     assert sizing.count("expert_parallel_size = expert_parallel_size") == 2
