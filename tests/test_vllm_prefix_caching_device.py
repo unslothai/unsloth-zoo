@@ -15,8 +15,6 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 
-"""An explicit enable_prefix_caching = False survives on ROCm and XPU; CUDA below sm75 still turns it off. CPU only."""
-
 import inspect
 import os
 import sys
@@ -43,12 +41,12 @@ def test_rocm_and_xpu_keep_the_callers_choice(monkeypatch, device, asked):
 
 
 @pytest.mark.parametrize("cap, asked, want", [
-    ((7, 0), True, False),   # V100: prefix caching fails
+    ((7, 0), True, False),
     ((7, 0), False, False),
-    ((7, 0), None, False),   # None would fall to vLLM's default (on)
+    ((7, 0), None, False),
     ((9, 0), None, None),
     ((7, 5), True, True),
-    ((9, 0), False, False),  # an explicit False is kept
+    ((9, 0), False, False),
     ((9, 0), True, True),
 ])
 def test_cuda_turns_it_off_only_below_sm75(monkeypatch, cap, asked, want):

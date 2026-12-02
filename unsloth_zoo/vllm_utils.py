@@ -6253,7 +6253,7 @@ def _vllm_gdn_reads_ssm_dtype():
 
 
 def _vllm_prefix_caching(enable_prefix_caching):
-    """Caller's choice; off on CUDA below sm75 (https://github.com/huggingface/trl/issues/2798), even for None."""
+    """Off on CUDA below sm75 (https://github.com/huggingface/trl/issues/2798), even for None."""
     if DEVICE_TYPE == "cuda":
         major_version, minor_version = torch.cuda.get_device_capability(get_target_device())
         if (major_version < 7) or (major_version == 7 and minor_version < 5):
