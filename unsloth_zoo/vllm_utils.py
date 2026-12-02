@@ -90,6 +90,14 @@ from .vllm_deepseek_v41 import (
     get_deepseek_v41_vllm_state_dict,
     convert_deepseek_v41_vllm_to_huggingface,
 )
+from .vllm_inkling2 import (
+    is_inkling2_config,
+    inkling2_vllm_refusal,
+    inkling2_engine_args,
+    get_inkling2_vllm_state_dict,
+    convert_inkling2_vllm_to_huggingface,
+    remap_inkling2_lora_keys,
+)
 from unsloth_zoo.temporary_patches.common import (
     get_torch_compile_options,
     UNSLOTH_ENABLE_LOGGING,
@@ -99,18 +107,21 @@ from .private_staging import keep_mode
 from .device_type import DEVICE_TYPE, is_hip, device_is_bf16_supported
 global LORA_REQUEST_ID
 
-# Align FlashInfer workspace with Unsloth compiled cache to avoid stale JIT paths.
+# Align FlashInfer workspace with Unsloth compiled cache to avoid stale JIT paths. Absolute: FlashInfer symlinks
+# its trtllm-gen MoE headers (cubin_loader.create_symlink) to targets under this base, and a relative target
+# resolves against the link's own directory, so a relative base (the default "unsloth_compiled_cache") breaks
+# every sm100 trtllm-gen MoE build ("Header BatchedGemmEnums.h not found").
 def _maybe_set_flashinfer_workspace_base():
     if os.environ.get("FLASHINFER_WORKSPACE_BASE"):
         return
     try:
         from .compiler import get_compile_folder, UNSLOTH_COMPILE_LOCATION
         compile_folder, _ = get_compile_folder(use_tempfile = False)
-        os.environ["FLASHINFER_WORKSPACE_BASE"] = compile_folder
+        os.environ["FLASHINFER_WORKSPACE_BASE"] = os.path.abspath(compile_folder)
     except Exception:
-        os.environ["FLASHINFER_WORKSPACE_BASE"] = os.environ.get(
+        os.environ["FLASHINFER_WORKSPACE_BASE"] = os.path.abspath(os.environ.get(
             "UNSLOTH_COMPILE_LOCATION", "unsloth_compiled_cache"
-        )
+        ))
 pass
 _maybe_set_flashinfer_workspace_base()
 
@@ -2494,6 +2505,8 @@ pass
 def _get_multimodal_engine_args(config, is_vision_model):
     if is_deepseek_v41_config(config):
         return deepseek_v41_engine_args(config, is_vision_model)
+    if is_inkling2_config(config):
+        return inkling2_engine_args(config, is_vision_model)
     # Audio = 0: profiling the Gemma-4 audio tower aborts with Unsloth's compiled audio modules.
     # Other audio models (Gemma3n, Qwen2-Audio) keep vLLM's default audio quota.
     limits = {"image": 1, "video": 0}
@@ -2652,6 +2665,10 @@ def _get_vllm_state_dict(llm, return_state_dict = False, config = None, is_visio
     if is_deepseek_v41_config(config):
         # Native-name views of vLLM's DeepSeek-V4.1 text model (unsloth_zoo/vllm_deepseek_v41.py)
         quant_state_dict = get_deepseek_v41_vllm_state_dict(vllm_internals, config)
+        return (quant_state_dict if return_state_dict else None), quant_state_dict
+    if is_inkling2_config(config):
+        # transformers-name views of vLLM's native Inkling 2 (unsloth_zoo/vllm_inkling2.py)
+        quant_state_dict = get_inkling2_vllm_state_dict(vllm_internals, config)
         return (quant_state_dict if return_state_dict else None), quant_state_dict
 
     # Read model_type before reassigning config below
@@ -3545,6 +3562,8 @@ def convert_vllm_to_huggingface(quant_state_dict, config, dtype = torch.float16,
     dtype = _shared_weight_dtype(quant_state_dict, dtype)
     if is_deepseek_v41_config(config):
         return convert_deepseek_v41_vllm_to_huggingface(quant_state_dict, config, dtype)
+    if is_inkling2_config(config):
+        return convert_inkling2_vllm_to_huggingface(quant_state_dict, config, dtype, is_vision_model = is_vision_model)
     config = _native_config_for_vllm_rebuild(config)
     set_dtype_in_config(config, dtype)
     for subconfig_name in ("text_config", "vision_config", "audio_config"):
@@ -6872,6 +6891,10 @@ def load_vllm(
 
     assert not (use_bitsandbytes and is_fp8), f'`load_in_4bit` and `load_in_8bit` should be set to false for loading FP8 quantized models with fast inference'
 
+    inkling2_refusal = inkling2_vllm_refusal(config, load_in_4bit = use_bitsandbytes)
+    if inkling2_refusal is not None:
+        raise NotImplementedError(f"Unsloth: fast_inference = True cannot run Inkling 2: {inkling2_refusal}.")
+
     dsv41_refusal = deepseek_v41_fast_inference_refusal(config, load_in_4bit = use_bitsandbytes)
     if dsv41_refusal is not None and training:
         raise NotImplementedError(
@@ -8662,6 +8685,9 @@ def _remap_moe_expert_lora_keys(model, state_dict):
     vLLM's own rename regex is `$`-anchored, so it never hits LoRA keys (vllm-project/vllm#41754).
     """
     # All Unsloth Zoo code licensed under LGPLv3
+    if is_inkling2_config(getattr(model, "config", None)):
+        # vLLM's native Inkling 2 LoRA takes the checkpoint names (unsloth_zoo/vllm_inkling2.py).
+        return remap_inkling2_lora_keys(state_dict)
     if not any(_is_moe_expert_lora_key(k) for k in state_dict): return state_dict
     runner = _get_vllm_model_runner(model)
     vllm_model = _get_vllm_lora_model(model, runner)
