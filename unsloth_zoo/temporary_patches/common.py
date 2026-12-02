@@ -217,15 +217,17 @@ def _triton_block_ptr_ok():
     return hasattr(tl, "make_block_ptr") and hasattr(tl, "advance")
 pass
 
-# A TORCHINDUCTOR_COMPILE_THREADS the user set, read when Unsloth Zoo is imported. Not once vLLM is imported:
+# Compile workers the user asked for, read once at import so patch_torch_compile and the options dict agree:
+# UNSLOTH_COMPILE_THREADS, else TORCHINDUCTOR_COMPILE_THREADS. The latter not once vLLM is imported:
 # vllm/env_override.py sets it to "1" unconditionally, which must not drop every vLLM user to one worker.
-_USER_COMPILE_THREADS = None if "vllm" in sys.modules else os.environ.get("TORCHINDUCTOR_COMPILE_THREADS")
+_USER_COMPILE_THREADS = (
+    os.environ.get("UNSLOTH_COMPILE_THREADS"),
+    None if "vllm" in sys.modules else os.environ.get("TORCHINDUCTOR_COMPILE_THREADS"),
+)
 
 
 def requested_compile_threads():
-    """Compile workers the user asked for: UNSLOTH_COMPILE_THREADS, else a TORCHINDUCTOR_COMPILE_THREADS set before
-    Unsloth Zoo was imported. None when neither holds a positive integer."""
-    for value in (os.environ.get("UNSLOTH_COMPILE_THREADS"), _USER_COMPILE_THREADS):
+    for value in _USER_COMPILE_THREADS:
         try:
             if value is not None and int(value) >= 1:
                 return int(value)

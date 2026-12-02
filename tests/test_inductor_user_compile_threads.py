@@ -22,6 +22,8 @@ if os.environ.get("_PROBE_FAKE_VLLM") == "1":
     sys.modules["vllm"] = types.ModuleType("vllm")
     os.environ["TORCHINDUCTOR_COMPILE_THREADS"] = "1"   # what vllm/env_override.py does at import
 import unsloth_zoo.temporary_patches.common as common
+if os.environ.get("_PROBE_LATE_THREADS"):
+    os.environ["UNSLOTH_COMPILE_THREADS"] = os.environ["_PROBE_LATE_THREADS"]
 from unsloth_zoo.patching_utils import patch_torch_compile
 patch_torch_compile(debug = False)
 import torch._inductor.config as config
@@ -65,4 +67,9 @@ def test_vllm_import_time_value_is_not_honoured():
 
 def test_unset_keeps_auto_detection():
     got = _probe()
+    assert got["options"] == _auto() and got["env"] is None, got
+
+
+def test_unsloth_compile_threads_set_after_import_is_ignored_everywhere():
+    got = _probe(_PROBE_LATE_THREADS = "1")
     assert got["options"] == _auto() and got["env"] is None, got
