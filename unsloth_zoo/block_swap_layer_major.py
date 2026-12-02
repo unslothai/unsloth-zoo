@@ -1154,14 +1154,13 @@ def _unsloth_checkpoint_function():
 
 
 @contextmanager
-def _unsloth_frames(layer, x, swapper = None):
+def _unsloth_frames(layer, x, swapper = None, calls = None, last = False):
     """Around the window's no-grad forward of a layer whose checkpoint is Unsloth's (a shim, or torch's reentrant
     checkpoint once Unsloth's CheckpointFunction is patched in). Yields [refusal reason or None, routing frame,
-    (scope, saved-attention frame) or None, whether the checkpoint is one of Unsloth's shims]:
+    (scope, saved-attention frame) or None, whether a shim, store dtype or None]:
     standard training gives that checkpoint a MoE routing frame its recompute replays (the window keeps one per
-    layer and micro-batch and replays it the same way), and UnslothCheckpointFunction may store a float32 input in
-    bfloat16 for its recompute, which the window does not, so an input stored that way is refused up front."""
-    state = [None, None, None, False]
+    layer and micro-batch)."""
+    state = [None, None, None, False, None]
     gc = sys.modules.get("unsloth_zoo.gradient_checkpointing")
     fn = getattr(layer, "_gradient_checkpointing_func", None)
     for _ in range(4):
@@ -1181,8 +1180,28 @@ def _unsloth_frames(layer, x, swapper = None):
     store = getattr(gc, "_offload_store_dtype", None)
     # Every path but unsloth_gradient_checkpoint (which keeps the input as is) runs UnslothCheckpointFunction.
     exact = shim and fn is getattr(gc, "unsloth_gradient_checkpoint", None)
-    if not exact and store is not None and store(x) != x.dtype:
-        state[0] = "Unsloth's checkpoint stores float32 layer inputs in bfloat16 for the recompute"
+    refused = "Unsloth's checkpoint stores float32 layer inputs in bfloat16 for the recompute"
+    if not exact and calls is not None and x.requires_grad:
+        # Unsloth numbers only calls whose input needs grad, and keeps the last of them exact.
+        calls["n"] += 1
+        rounding = getattr(gc, "_offload_rounding", None)
+        if rounding is None:
+            state[0] = refused
+        else:
+            state[4], problem = rounding(x, calls["n"])
+            if problem is None and store is not None and store(x) != x.dtype:
+                if (calls["n"] == getattr(gc, "LAST_GC_INDEX", None)) != bool(last):
+                    problem = "Unsloth's checkpoint numbers the decoder layers differently from the window"
+            if problem is None and last and calls["rounded"] and calls["n"] != getattr(gc, "LAST_GC_INDEX", None):
+                problem = "Unsloth's checkpoint numbers the decoder layers differently from the window"
+            if problem is not None:
+                state[0] = f"{refused} ({problem})"
+            calls["rounded"] = calls["rounded"] or state[4] is not None
+        if state[0] is not None:
+            yield state
+            return
+    elif not exact and store is not None and store(x) != x.dtype:
+        state[0] = refused
         yield state
         return
     with ExitStack() as stack:
@@ -1314,6 +1333,8 @@ class _Window:
         self.last_version = [None] * n
         self.h0 = [None] * n
         self.saved = [[None] * n for _ in range(self.L)]
+        self.gc_calls = [{"n": 0, "rounded": False} for _ in range(n)]
+        self.rounded = [[None] * n for _ in range(self.L)]
         self.attention = [[None] * n for _ in range(self.L)]   # (scope, saved-attention frame) per call
         self.routing = [[None] * n for _ in range(self.L)]     # Unsloth MoE routing frame per call, replayed
         # Auxiliary outputs per call (router logits a recorder captured or the layer returned), as leaves:
@@ -1508,12 +1529,13 @@ class _Window:
                 # Standard training runs this forward without gradients (reentrant checkpoint): so does the window.
                 forward.enter_context(torch.no_grad())
                 forward.enter_context(_checkpointing_off(layer))
-                frames = forward.enter_context(_unsloth_frames(layer, x, self.swapper))
+                frames = forward.enter_context(_unsloth_frames(layer, x, self.swapper, calls = self.gc_calls[m],
+                                                               last = l == self.L - 1))
             else:
                 # Standard training runs it under grad mode (non-reentrant checkpoint, or none): the window runs the
                 # very same call, through the layer's own checkpoint, so compiled blocks run the same training graph.
                 forward.enter_context(torch.enable_grad())
-                frames = [None, None, None, False]
+                frames = [None, None, None, False, None]
                 self.through_checkpoint[l] = bool(getattr(layer, "gradient_checkpointing", False) and layer.training)
             if frames[0] is not None:
                 self._abort(frames[0])
@@ -1529,6 +1551,10 @@ class _Window:
         for _, real, copy, written in shared:
             if not self.mappings.commit(real, copy, written):
                 self._abort("a decoder layer removed entries from a mapping passed to every layer")
+        if frames[4] is not None:
+            # Recompute from the rounded input, as standard training does.
+            self.saved[l][m] = _with_hidden(args2, kwargs2, where, x.detach().to(frames[4])) + self.saved[l][m][2:]
+            self.rounded[l][m] = x.dtype
         if frames[1] is not None and frames[1].entries:
             # Standard training's Unsloth checkpoint replays this routing in its recompute; so does the window's.
             self.routing[l][m] = frames[1]
@@ -1825,6 +1851,10 @@ class _Window:
                         continue
                     args2, kwargs2, where, ac, rng, metadata = saved
                     x = args2[0] if where == 0 else kwargs2[where]
+                    rounded, self.rounded[l][m] = self.rounded[l][m], None
+                    if rounded is not None:
+                        x = x.to(rounded)
+                        args2, kwargs2 = _with_hidden(args2, kwargs2, where, x)
                     kept, self.graphs[l][m] = self.graphs[l][m], None
                     if kept is not None:
                         # The forward ran through the layer's non-reentrant checkpoint under grad mode, as standard
