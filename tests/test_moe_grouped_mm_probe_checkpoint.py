@@ -14,10 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""The grouped_mm training probe runs lazily, possibly inside the first checkpointed experts call. Its saved tensors
-must stay out of the caller's saved-tensor hooks: torch's non-reentrant checkpoint counted them in the forward but not
-in the recompute (verdict cached by then) and raised CheckpointError. CPU only."""
-
 import pytest
 import torch
 import torch.utils.checkpoint as checkpoint
@@ -47,7 +43,7 @@ def test_probe_saves_nothing_into_outer_hooks(monkeypatch):
 
     with torch.autograd.graph.saved_tensors_hooks(pack, lambda t: t):
         verdict = mu._grouped_mm_trains_on(CPU)
-    assert verdict is None, verdict  # the probe really ran its fwd + dX + dW
+    assert verdict is None, verdict
     assert packed == []
 
 
@@ -57,13 +53,13 @@ def test_first_call_probe_inside_nonreentrant_checkpoint(monkeypatch):
     w = torch.randn(16, 16, requires_grad = True)
 
     def layer(x):
-        if not cache:  # lazy probe, cached after the first pass as _probe_torch_grouped_mm_supported does
+        if not cache:
             cache.append(mu._grouped_mm_trains_on(CPU))
         return torch.tanh(x @ w)
 
     x = torch.randn(4, 16, requires_grad = True)
     y = checkpoint.checkpoint(layer, x, use_reentrant = False)
-    y.sum().backward()  # CheckpointError on the base: 3 more tensors saved in the forward than in the recompute
+    y.sum().backward()
     assert cache == [None]
     ref_w = w.detach().clone().requires_grad_()
     torch.tanh(x.detach() @ ref_w).sum().backward()

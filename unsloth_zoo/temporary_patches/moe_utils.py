@@ -2371,9 +2371,8 @@ def _probe_pack_identity(tensor):
 
 
 def _probe_saved_tensors_scope():
-    # Identity hooks on top keep the probe's saved tensors out of an outer non-reentrant checkpoint, which would count
-    # them in the forward but not the recompute (verdict cached by then): CheckpointError "86 vs 83 tensors saved".
-    # Where hooks are disabled (functorch vmap) none can be outside, and pushing one would raise and refuse the kernel.
+    # Identity hooks keep probe tensors out of an outer non-reentrant checkpoint, else CheckpointError.
+    # Skipped where hooks are disabled (functorch vmap): pushing one there would raise and refuse the kernel.
     enabled = getattr(torch._C._autograd, "_saved_tensors_hooks_is_enabled", None)
     if enabled is not None and not enabled(): return contextlib.nullcontext()
     return torch.autograd.graph.saved_tensors_hooks(_probe_pack_identity, _probe_pack_identity)
