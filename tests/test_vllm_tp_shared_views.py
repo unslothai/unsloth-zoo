@@ -277,8 +277,10 @@ def test_tp_group_generate_concatenates_different_prompts_and_slices_back(monkey
         other = (["a", "b"], payload[1], payload[2])
         return [other, payload], False
 
+    synced = []
     monkeypatch.setattr(vu, "_vllm_tp_group", lambda: Group())
     monkeypatch.setattr(vu, "_tp_group_equal_inputs", gather)
+    monkeypatch.setattr(vu, "_sync_tp_sampling_rng", lambda group: synced.append(group))
 
     def generate(prompts, sampling_params = None, **kwargs):
         calls.append(list(prompts))
@@ -292,3 +294,5 @@ def test_tp_group_generate_concatenates_different_prompts_and_slices_back(monkey
     monkeypatch.setattr(vu, "_tp_group_equal_inputs", lambda group, payload: ([payload, payload], True))
     assert llm.generate(["c"], None) == ["out:c"]
     assert calls[-1] == ["c"]
+    # Every call starts the tp ranks' sampling from one RNG state.
+    assert len(synced) == 2

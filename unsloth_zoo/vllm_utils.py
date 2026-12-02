@@ -684,8 +684,23 @@ def _tp_group_equal_inputs(group, payload):
 pass
 
 
-# Calls where the tp ranks brought different prompts and were concatenated, and where they matched.
-TP_GROUP_GENERATE_CALLS = {"concatenated": 0, "same": 0}
+# Calls where the tp ranks brought different prompts and were concatenated, where they matched, and where the
+# sampling RNG was synced.
+TP_GROUP_GENERATE_CALLS = {"concatenated": 0, "same": 0, "rng_synced": 0}
+
+def _sync_tp_sampling_rng(group):
+    """vLLM samples unseeded requests from the device's default generator on every tp rank, so the ranks must
+    start each generate from one state, else they pick different tokens and the shards compute on different
+    sequences. Trainers seed per process (TRL set_seed(device_specific = True)): take the tp group's first rank's
+    state. Data parallel replicas (other tp groups) keep their own."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    if os.environ.get("UNSLOTH_VLLM_TP_SYNC_RNG", "1") == "0" or not torch.cuda.is_available(): return
+    import torch.distributed as dist
+    state = torch.cuda.get_rng_state()
+    dist.broadcast(state, src = group.ranks[0], group = group.cpu_group)
+    torch.cuda.set_rng_state(state)
+    TP_GROUP_GENERATE_CALLS["rng_synced"] += 1
+pass
 
 def _install_tp_group_generate(llm):
     """The ranks of a tensor parallel engine must step on the same requests. A tensor parallel training model
@@ -708,6 +723,7 @@ def _install_tp_group_generate(llm):
         lora = kwargs.get("lora_request")
         payload = (local, local_params, getattr(lora, "lora_int_id", None))
         gathered, same = _tp_group_equal_inputs(group, payload)
+        _sync_tp_sampling_rng(group)
         if same:
             TP_GROUP_GENERATE_CALLS["same"] += 1
             return original(prompts, sampling_params, *args, **kwargs)
