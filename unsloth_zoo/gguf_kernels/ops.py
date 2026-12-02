@@ -89,6 +89,29 @@ _PRE_SM80_MAX_ROWS = 0
 _TENSOR_CORE_DOT = {}
 # Grouped-fallback chunk budget in values (128 MB in 16-bit).
 _GROUPED_CHUNK_ELEMS = 1 << 26
+# Rows per expert (M / E) above which a grouped call leaves the fused tile kernel for the chunked dequantize + one
+# grouped GEMM per chunk: the tile kernel decodes every weight tile once per BLOCK_M rows, the fallback once per call.
+# UNSLOTH_GGUF_GROUPED_MAX_ROWS overrides (0: always the fallback outside CUDA graph capture).
+_GROUPED_MAX_ROWS_ENV = os.environ.get("UNSLOTH_GGUF_GROUPED_MAX_ROWS")
+_GROUPED_ROW_CAPS = {}
+
+
+def _grouped_row_cap(device, ggml_type):
+    if _GROUPED_MAX_ROWS_ENV:
+        try:
+            return max(int(_GROUPED_MAX_ROWS_ENV), 0)
+        except ValueError:
+            pass
+    key = (device.index or 0, ggml_type)
+    cap = _GROUPED_ROW_CAPS.get(key)
+    if cap is None:
+        cap = _GROUPED_ROW_CAPS[key] = _default_grouped_row_cap(device.index or 0, ggml_type)
+    return cap
+
+
+def _default_grouped_row_cap(index, ggml_type):
+    hbm = not is_rocm_torch() and torch.cuda.get_device_capability(index) in _HBM_ARCHS
+    return 16 if hbm else 32
 
 
 @torch.compiler.assume_constant_result
@@ -610,6 +633,9 @@ def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b):
     fused = _fused_ok(x, ggml_type) and x.dtype != torch.float32
     if fused and _fma_dot(x.device):
         fused = _no_host_sync(x.device)
+    elif fused and M > _grouped_row_cap(x.device, ggml_type) * E and not _no_host_sync(x.device):
+        # Many rows per expert: decoding each expert once and a 16-bit grouped GEMM beats re-decoding per row tile.
+        fused = False
     if fused:
         try:
             with torch.cuda.device(x.device):
@@ -643,10 +669,42 @@ def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b):
         else:
             blocks = packed.index_select(0, torch.tensor([e for e, _, _ in chunk], device = packed.device))
         w = _dequantize_impl(blocks, ggml_type, (len(chunk), N, K), x.dtype)
-        for i, (_, start, end) in enumerate(chunk):
-            we = w[i]
-            out[start:end] = x[start:end] @ (we.t() if trans_b else we)
+        if not _chunk_grouped_mm(x, w, chunk, trans_b, out):
+            for i, (_, start, end) in enumerate(chunk):
+                we = w[i]
+                out[start:end] = x[start:end] @ (we.t() if trans_b else we)
     return out
+
+
+_GROUPED_TORCH_MM_FAILED = set()
+
+
+def _chunk_grouped_mm(x, w, chunk, trans_b, out):
+    """One grouped GEMM over a decoded chunk (its experts' rows are contiguous in x): one launch instead of one
+    matmul per expert. False when it cannot run here (off CUDA, killed by UNSLOTH_GGUF_GROUPED_TORCH_MM=0, or the
+    grouped GEMM refused once on this device): the caller loops over the experts."""
+    if not x.is_cuda or x.dtype not in (torch.bfloat16, torch.float16) or not _env_on("UNSLOTH_GGUF_GROUPED_TORCH_MM"):
+        return False
+    if x.device.index in _GROUPED_TORCH_MM_FAILED:
+        return False
+    try:
+        from unsloth_zoo.temporary_patches.moe_utils import _grouped_mm_with_backward_fix
+    except Exception:
+        _GROUPED_TORCH_MM_FAILED.add(x.device.index)
+        return False
+    s0, s1 = chunk[0][1], chunk[-1][2]
+    offsets = torch.tensor([end - s0 for _, _, end in chunk], dtype = torch.int32, device = x.device)
+    # weight[e] is (in, out): the decoded (N, K) rows read transposed for x @ W^T, as they are for x @ W.
+    weight = w.transpose(-2, -1) if trans_b else w
+    try:
+        out[s0:s1] = _grouped_mm_with_backward_fix(x[s0:s1], weight, offsets)
+    except Exception as err:
+        if not _launch_ok(err):
+            raise
+        _GROUPED_TORCH_MM_FAILED.add(x.device.index)
+        _warn_fallback("grouped GEMM over a decoded chunk", err)
+        return False
+    return True
 
 
 @torch.library.custom_op("unsloth_zoo::gguf_grouped_mm", mutates_args = ())
