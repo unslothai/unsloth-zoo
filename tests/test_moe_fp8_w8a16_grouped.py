@@ -261,3 +261,134 @@ def test_lora_folded_into_the_fused_gemm_matches_the_separated_path(transpose_b)
     for got, want in ((out, ref), (x.grad, xr.grad), (a.grad, ar.grad), (b.grad, br.grad)):
         got, want = got.float(), want.float()
         torch.testing.assert_close(got, want, rtol = 2e-2, atol = 2e-2 * want.abs().max().item())
+
+
+def test_launch_failure_latches_only_its_bucket_and_lora_rank(monkeypatch):
+    """A launch that fails for one rows-per-expert bucket (tile config) or LoRA rank keeps the dequant fallback for
+    that launch shape only; other buckets / ranks of the same stack still take the fused kernel."""
+    import contextlib
+    q, s = _quantize(4, 256, 256)
+    counts = torch.tensor([4, 4, 4, 4], dtype = torch.int32)
+    monkeypatch.setattr(F, "FAILED_SHAPES", {})
+    monkeypatch.setitem(F._CAPABILITY, None, (12, 0))  # sm120: two row buckets (<= 32 rows per expert, above)
+    monkeypatch.setattr(torch.cuda, "device", lambda *a, **k: contextlib.nullcontext())
+    calls = {"launch": 0, "fallback": 0}
+
+    def launch(x, w, s, counts, out, transpose_b, block, launcher, lora_in = None, lora_w = None, scale = 1.0):
+        calls["launch"] += 1
+        if x.shape[0] // w.shape[0] <= 32 or (lora_in is not None and lora_in.shape[1] > 16):
+            raise RuntimeError("out of shared memory")
+        return out
+
+    def fallback(x, w, s, counts, *args, **kwargs):
+        calls["fallback"] += 1
+        return x.new_zeros((x.shape[0], w.shape[1]))
+
+    monkeypatch.setattr(F, "_launch", launch)
+    monkeypatch.setattr(F, "_fallback", fallback)
+    small = torch.randn(16, 256, dtype = torch.bfloat16)      # 4 rows per expert: fails
+    large = torch.randn(4 * 64, 256, dtype = torch.bfloat16)  # 64 rows per expert: other tile config
+    F._grouped_eager(small, q, s, counts, True, (128, 128))
+    F._grouped_eager(large, q, s, counts, True, (128, 128))
+    assert calls["fallback"] == 1 and len(F.FAILED_SHAPES) == 1
+    # LoRA rank: r = 32 fails (BLOCK_K2 = 32); r = 16 is another launch and still runs fused.
+    b32 = torch.randn(4, 32, 256, dtype = torch.bfloat16)
+    F._grouped_eager(large, q, s, counts, True, (128, 128), torch.randn(256, 32, dtype = torch.bfloat16), b32)
+    F._grouped_eager(large, q, s, counts, True, (128, 128), torch.randn(256, 16, dtype = torch.bfloat16), b32[:, :16])
+    assert calls["fallback"] == 2 and len(F.FAILED_SHAPES) == 2
+
+
+@needs_fused
+@pytest.mark.parametrize("transpose_b", [True, False])
+def test_folded_lora_keeps_the_base_for_the_checkpoint_replay(monkeypatch, transpose_b):
+    """Inside an Unsloth checkpoint the folded expert LoRA keeps the first pass's base output (the 16-bit keep-then-
+    fold order): the replay only adds the LoRA, so the base GEMM runs twice per step (first pass, dX), not three
+    times. The replay reproduces the first pass bit for bit, and the gradients equal the one-kernel fold's."""
+    from unsloth_zoo.temporary_patches.moe_gc_keep_base import KeepSlot
+
+    class Frame:
+        grad_forward = False
+
+        def __init__(self):
+            self.kept = {}
+
+    E, R, C, r, rows = 8, 384, 256, 16, 300
+    q, s = _quantize(E, R, C, device = "cuda", seed = 7)
+    view = Fp8BlockExpertParam(q.view(torch.uint8), packed_scales = s, packed_block = (128, 128))
+    K, N = (C, R) if transpose_b else (R, C)
+    g = torch.Generator(device = "cuda").manual_seed(8)
+    counts = torch.bincount(torch.randint(0, E - 2, (rows,), device = "cuda", generator = g), minlength = E).to(torch.int32)
+    offsets = torch.cumsum(counts, 0, dtype = torch.int32)
+    x0 = torch.randn(rows, K, device = "cuda", generator = g).to(torch.bfloat16)
+    a0 = torch.randn(E, K, r, device = "cuda", generator = g) * 0.05
+    b0 = torch.randn(E, r, N, device = "cuda", generator = g) * 0.05
+    gy = torch.randn(rows, N, device = "cuda", generator = g).to(torch.bfloat16)
+    launches = {"n": 0}
+    real_launch = F._launch
+
+    def counted(*args, **kwargs):
+        launches["n"] += 1
+        return real_launch(*args, **kwargs)
+
+    monkeypatch.setattr(F, "_launch", counted)
+
+    def leaves():
+        return (x0.clone().requires_grad_(True), a0.clone().requires_grad_(True), b0.clone().requires_grad_(True))
+
+    def step(keep):
+        monkeypatch.setenv("UNSLOTH_MOE_FP8_KEEP_FOLD", "1" if keep else "0")
+        frame, module = Frame(), object()
+        launches["n"] = 0
+        kept = F.FP8_FUSED_STATS["kept"]
+        with torch.no_grad():
+            first, left = F.fp8_block_base_and_lora(
+                x0, view, counts, offsets, transpose_b, (a0, b0, 2.0), keep_slot = KeepSlot(frame, 0, False, module),
+                proj = "p",
+            )
+        assert left is None
+        x, a, b = leaves()
+        out, left = F.fp8_block_base_and_lora(
+            x, view, counts, offsets, transpose_b, (a, b, 2.0), keep_slot = KeepSlot(frame, 0, True, module), proj = "p",
+        )
+        assert left is None and torch.equal(out, first)  # the replay reproduces the first pass
+        out.backward(gy)
+        return out, (x.grad, a.grad, b.grad), launches["n"], F.FP8_FUSED_STATS["kept"] - kept
+
+    out0, grads0, n0, kept0 = step(keep = False)
+    out1, grads1, n1, kept1 = step(keep = True)
+    assert (n0, kept0) == (3, 0) and (n1, kept1) == (2, 1)
+    for got, want in zip(grads1, grads0):
+        assert torch.equal(got, want)
+    torch.testing.assert_close(out1.float(), out0.float(), rtol = 2e-2, atol = 2e-2 * out0.abs().max().item())
+
+
+def test_sm80_software_decode_is_exact_for_every_finite_code():
+    """sm80 has no e4m3 converts: the kernel decodes the uint8 codes itself (SW_FP8). Run the real kernel in the
+    Triton interpreter with an identity A, so the output is the decoded weight, and compare every finite code."""
+    pytest.importorskip("triton")
+    import subprocess, textwrap
+    code = textwrap.dedent("""
+        import torch
+        from unsloth_zoo.temporary_patches import moe_fp8_grouped as F
+        F._CAPABILITY[None] = (8, 0)
+        w = torch.arange(256, dtype = torch.uint8).view(1, 256, 1).expand(1, 256, 128).contiguous().view(F._FP8_DTYPE)
+        out = torch.empty(256, 128)
+        F._launch(torch.eye(256), w, torch.ones(1, 2, 1), torch.tensor([256], dtype = torch.int32), out, False,
+                  (128, 128), lambda k: k)
+        ref = w.float()[0, :, 0]
+        finite = ~ref.isnan()
+        assert int(finite.sum()) == 254 and torch.equal(out[:, 0][finite], ref[finite]), (out[:, 0], ref)
+        assert torch.equal(out[:, 1:], out[:, :1].expand(256, 127))
+        print("SW_DECODE_OK")
+    """)
+    env = dict(os.environ, TRITON_INTERPRET = "1")
+    env["PYTHONPATH"] = os.path.join(os.path.dirname(__file__), "..") + os.pathsep + env.get("PYTHONPATH", "")
+    run = subprocess.run([sys.executable, "-c", code], env = env, capture_output = True, text = True, timeout = 600)
+    assert "SW_DECODE_OK" in run.stdout, run.stdout[-2000:] + run.stderr[-4000:]
+
+
+def test_sm80_gate_and_kill_switch(monkeypatch):
+    monkeypatch.delenv("UNSLOTH_MOE_FP8_FUSED_SM80", raising = False)
+    assert F._min_capability() == (8, 0)
+    monkeypatch.setenv("UNSLOTH_MOE_FP8_FUSED_SM80", "0")
+    assert F._min_capability() == (8, 9)
