@@ -697,6 +697,11 @@ def _with_prompt_starts(args, kwargs):
     sample = params[0] if per_prompt else params
     if not hasattr(sample, "routed_experts_prompt_start") or getattr(sample, "routed_experts_prompt_start", 0):
         return args, kwargs, None
+    # Truncation / padding move the prompt vLLM runs away from the given ids.
+    if kwargs.get("tokenization_kwargs") or any(
+        getattr(p, "truncate_prompt_tokens", None) is not None for p in (params if per_prompt else [params])
+    ):
+        return args, kwargs, None
     starts = []
     for prompt in prompts:
         ids = prompt.get("prompt_token_ids", None) if isinstance(prompt, dict) else None

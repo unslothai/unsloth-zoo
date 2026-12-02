@@ -131,6 +131,24 @@ def test_caller_starts_and_text_prompts_are_left_alone(replay):
     assert calls[-1][0][1] is mm
 
 
+def test_truncation_is_left_alone(replay):
+    _rollout()
+    calls = []
+    inner = SimpleNamespace(generate = lambda *a, **k: calls.append((a, k)) or [])
+    rr.wrap_vllm_generate(inner)
+    tokenized = Params()
+    inner.generate([{"prompt_token_ids": PROMPT3}], tokenized,
+                   tokenization_kwargs = {"truncate_prompt_tokens": 5, "truncation_side": "left"})
+    assert calls[-1][0][1] is tokenized
+    truncated = Params()
+    truncated.truncate_prompt_tokens = 5
+    inner.generate([{"prompt_token_ids": PROMPT3}], sampling_params = [truncated])
+    assert calls[-1][1]["sampling_params"][0] is truncated
+    plain = Params()
+    inner.generate([{"prompt_token_ids": PROMPT3}], sampling_params = plain)
+    assert calls[-1][1]["sampling_params"][0].routed_experts_prompt_start > 0
+
+
 def test_params_without_the_field_are_left_alone(replay):
     _rollout()
     calls = []
