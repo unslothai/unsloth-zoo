@@ -3856,6 +3856,23 @@ class _HostLoad:
                 return
 
 
+# load_layers_to_host loads in progress: host RAM budgets taken during a load (frozen tables) count what is to come.
+_ACTIVE_HOST_LOADS = weakref.WeakSet()
+
+
+def host_bytes_to_come():
+    """Declared bytes of the layers active load_layers_to_host loads still have to move to host RAM; None while one
+    has not seen its model yet (its size is unknown)."""
+    total = 0
+    for state in list(_ACTIVE_HOST_LOADS):
+        if not state.n:
+            continue
+        if state.layers is None:
+            return None
+        total += sum(state.shape_bytes.get(i, 0) for i in state.indices if i not in state.done)
+    return total
+
+
 @contextmanager
 def load_layers_to_host(n, placement = "spread", embeddings = False):
     """Wrap `from_pretrained`: each chosen layer moves to host RAM once its last (quantized) weight lands.
@@ -3863,6 +3880,7 @@ def load_layers_to_host(n, placement = "spread", embeddings = False):
     Install `BlockSwap` on the yielded `.layers` / `.indices` afterwards; `embeddings` also streams
     `extra_input_embeddings` (`.embeddings`, the caller hooks their lookups)."""
     state = _HostLoad(n, placement, embeddings)
+    _ACTIVE_HOST_LOADS.add(state)
     _begin_host_session()
     patched = []
     try:
@@ -3933,6 +3951,7 @@ def load_layers_to_host(n, placement = "spread", embeddings = False):
     try:
         yield state
     finally:
+        _ACTIVE_HOST_LOADS.discard(state)
         _end_host_session()
         for module, attr, fn in patched:
             setattr(module, attr, fn)
