@@ -14,9 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""fast_inference on Mixtral: vLLM keeps the experts under layer.block_sparse_moe (no layer.mlp), so the
-training model must still get the router and the experts from there, aliasing vLLM's storage."""
-
 import sys, os, types
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
@@ -34,7 +31,6 @@ def _linear(weight, output_sizes = None):
 
 
 def _hf_experts(sd, m, n_experts):
-    """HF experts as stacked [E, 2I, H] / [E, H, I] whether transformers fused them (5.x) or not (4.x w1 / w3 / w2)."""
     if f"{m}.experts.gate_up_proj" in sd:
         return sd[f"{m}.experts.gate_up_proj"], sd[f"{m}.experts.down_proj"]
     w13 = torch.stack([torch.cat([sd[f"{m}.experts.{e}.w1.weight"], sd[f"{m}.experts.{e}.w3.weight"]]) for e in range(n_experts)])
@@ -43,8 +39,7 @@ def _hf_experts(sd, m, n_experts):
 
 
 def _vllm_mixtral_from_hf(hf):
-    """Mirrors vllm/model_executor/models/mixtral.py at TP = 1: MixtralDecoderLayer.block_sparse_moe holds
-    gate + experts (a MoERunner on vLLM >= 0.24) and there is no layer.mlp."""
+    """Mirrors vLLM's mixtral.py at TP=1: block_sparse_moe holds gate + experts (MoERunner on vLLM >= 0.24), no layer.mlp."""
     sd = hf.state_dict()
     config = hf.config
     hf_moe = "mlp" if any(".mlp." in k for k in sd) else "block_sparse_moe"
@@ -121,7 +116,6 @@ def test_mixtral_rebuilt_model_shares_experts_and_matches_reference(monkeypatch)
     llm, root = _vllm_mixtral_from_hf(hf)
     _, quant_state_dict = vllm_utils._get_vllm_state_dict(llm, config = config)
     rebuilt = vllm_utils.convert_vllm_to_huggingface(quant_state_dict, config, dtype = torch.float32)
-    # Every expert and router tensor is vLLM's storage, not a copy or a 1-wide placeholder.
     storages = {t.untyped_storage().data_ptr() for t in root.parameters()}
     names = [n for n, _ in rebuilt.named_parameters() if ".experts." in n or ".gate." in n]
     assert names
@@ -135,7 +129,6 @@ def test_mixtral_rebuilt_model_shares_experts_and_matches_reference(monkeypatch)
 
 
 def test_per_expert_w1_w2_w3_modules_alias_stacked_rows():
-    # transformers < 5 Mixtral: experts is a ModuleList of MixtralBlockSparseTop2MLP (w1 gate, w3 up, w2 down)
     from unsloth_zoo import vllm_utils
     E, I, H = 3, 4, 5
     experts = torch.nn.ModuleList()
@@ -153,7 +146,6 @@ def test_per_expert_w1_w2_w3_modules_alias_stacked_rows():
 
 
 def test_other_block_sparse_moe_models_are_left_alone(monkeypatch):
-    # PhiMoE / MiniMax-M2 / GraniteMoE share vLLM's block_sparse_moe name but not Mixtral's HF names
     from unsloth_zoo import vllm_utils
     hf, config = _tiny(monkeypatch)
     llm, _ = _vllm_mixtral_from_hf(hf)

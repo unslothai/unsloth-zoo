@@ -3039,8 +3039,7 @@ def _get_vllm_state_dict(llm, return_state_dict = False, config = None, is_visio
                 router = getattr(layer, "router", None), config = text_config,
             )
 
-        # Mixtral: vLLM keeps block_sparse_moe (transformers 5 renamed it to mlp). PhiMoE, MiniMax-M2 and
-        # GraniteMoE also use block_sparse_moe in vLLM but have other HF router / expert names.
+        # PhiMoE, MiniMax-M2 and GraniteMoE also use block_sparse_moe in vLLM, so keep the model_type check.
         block_sparse_moe = getattr(layer, "block_sparse_moe", None)
         if getattr(text_config, "model_type", None) == "mixtral" and \
             not hasattr(layer, "mlp") and hasattr(block_sparse_moe, "experts"):
@@ -3270,7 +3269,6 @@ pass
 def _set_per_expert_linears(experts, attr_name, weight, where):
     """Alias each expert's rows of vLLM's stacked w13 [E, 2I, H] / w2 [E, H, I] onto a ModuleList of HF gated MLPs."""
     # All Unsloth Zoo code licensed under LGPLv3
-    # transformers < 5 Mixtral experts name gate / down / up as w1 / w2 / w3
     names = ("gate_proj", "up_proj", "down_proj")
     if len(experts) and all(hasattr(e, "w1") and hasattr(e, "w2") and hasattr(e, "w3") for e in experts):
         names = ("w1", "w3", "w2")

@@ -1279,7 +1279,7 @@ def get_model_layer_config(return_non_layered=True):
             "model.layers.{kk}.mlp.experts.gate_up_proj_scale_inv", # FP8 experts (block dequant multipliers)
             "model.layers.{kk}.mlp.experts.down_proj_scale_inv",
 
-            # Mixtral on transformers < 5 (5.x renamed block_sparse_moe to mlp)
+            # Mixtral, transformers < 5 only (mlp in 5.x)
             "model.layers.{kk}.block_sparse_moe.gate.weight",
             "model.layers.{kk}.block_sparse_moe.experts.gate_up_proj",
             "model.layers.{kk}.block_sparse_moe.experts.down_proj",
