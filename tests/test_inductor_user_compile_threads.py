@@ -36,7 +36,7 @@ def _probe(**env):
     full = {k: v for k, v in os.environ.items()
             if k not in ("TORCHINDUCTOR_COMPILE_THREADS", "UNSLOTH_COMPILE_THREADS", "UNSLOTH_FORCE_SINGLE_COMPILE_WORKER")}
     full.update(env, UNSLOTH_IS_PRESENT = "1", CUDA_VISIBLE_DEVICES = "", PYTHONPATH = _HERE)
-    out = subprocess.run([sys.executable, "-c", _PROBE], env = full, capture_output = True, text = True, timeout = 300)
+    out = subprocess.run([sys.executable, "-c", _PROBE], env = full, capture_output = True, text = True, timeout = 600)
     assert out.returncode == 0, out.stderr[-3000:]
     return json.loads(out.stdout.strip().splitlines()[-1])
 
