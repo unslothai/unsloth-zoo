@@ -425,6 +425,26 @@ modifications =
       backported from fla PR #1930" comment): layer_norm_gated_bwd allocates dg
       with g's dtype, so with residual_in_fp32 / an fp32 gate the gate gradient is
       no longer rounded to x's dtype (bf16) before it returns to autograd.
+    - Modified by Unsloth in ops/common/chunk_o.py (inline "Unsloth:" comment):
+      chunk_bwd_kernel_dqkwg also offers num_stages=1 (num_warps 4, and 8 off
+      Hopper), kept by an early_config_prune only when a loaded operand is
+      4-byte and V spans more than one BV block. Every multi-stage config
+      overflowed shared memory there (fp32 V = 256 on a B200 asked for
+      458896 B), so the GDN backward raised OutOfResources. A call whose
+      operands are all 16-bit, or whose V fits one block, autotunes over the
+      same candidates as before.
+    - Modified by Unsloth in ops/common/chunk_o.py (inline "Unsloth:" comment,
+      from fla 6486267): the gated (USE_G) dq / dk dots of chunk_bwd_kernel_dqkwg
+      use input_precision tf32x3 (ieee without TF32), so fp32 q / k keep the
+      diagonal QK cancellation in dg under strong decay. 16-bit operands are
+      unaffected.
+    - Modified by Unsloth in ops/utils/cache.py (inline "Unsloth:" comment):
+      fla_cache_autotune passes warmup / rep / do_bench to Triton's Autotuner
+      only where its signature takes them (Triton 3.0, the torch 2.4 floor, has
+      no do_bench and defaults warmup / rep to 25 / 100), and CachedAutotuner
+      skips the None-safe hook override when Triton has no
+      user_defined_pre_hook / user_defined_post_hook. Newer Triton gets the
+      same arguments as before.
     - Synced the KDA backward's two KDA-only kernels to fla 717820a (inline
       "Unsloth: synced from fla 717820a" comments), forward and shared files
       unchanged:

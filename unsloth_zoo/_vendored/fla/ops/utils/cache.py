@@ -7,6 +7,7 @@
 
 import dataclasses
 import enum
+import inspect
 import json
 import logging
 import os
@@ -22,6 +23,7 @@ from triton.runtime.autotuner import Autotuner
 
 TRITON_ABOVE_3_5_1 = version.parse(triton.__version__) >= version.parse("3.5.1")
 TRITON_ABOVE_3_4_0 = version.parse(triton.__version__) >= version.parse("3.4.0")
+_AUTOTUNER_INIT_PARAMS = inspect.signature(Autotuner.__init__).parameters
 
 
 class FlaCacheMode(enum.Enum):
@@ -620,7 +622,8 @@ class CachedAutotuner(Autotuner):
         # None-safe pre/post hooks: Triton's defaults crash when a restore_value / reset_to_zero arg
         # is None (idiomatic for optional pointers gated by a tl.constexpr flag).
         # Fixed upstream in triton-lang/triton#10295 — remove this override once FLA's minimum Triton version has it.
-        if not self.user_defined_pre_hook and (self.reset_to_zero or self.restore_value):
+        # Unsloth: Triton 3.0 lacks user_defined_* flags; the True default keeps its own hooks.
+        if not getattr(self, "user_defined_pre_hook", True) and (self.reset_to_zero or self.restore_value):
             def _pre_hook(kw, reset_only=False):
                 for n in self.reset_to_zero:
                     if kw[n] is not None:
@@ -628,7 +631,7 @@ class CachedAutotuner(Autotuner):
                 if not reset_only:
                     self.restore_copies = {n: kw[n].clone() for n in self.restore_value if kw[n] is not None}
             self.pre_hook = _pre_hook
-        if not self.user_defined_post_hook and self.restore_value:
+        if not getattr(self, "user_defined_post_hook", True) and self.restore_value:
             def _post_hook(kw, exception):
                 for n, copy in self.restore_copies.items():
                     kw[n].copy_(copy)
@@ -723,11 +726,16 @@ def fla_cache_autotune(configs, key=None, prune_configs_by=None, reset_to_zero=N
         kwargs = {}
         if TRITON_ABOVE_3_4_0:
             kwargs = {"cache_results": cache_results}
+        # Unsloth: Triton 3.0 has no do_bench; its warmup / rep default to 25 / 100 and None breaks them.
+        for name, value in (("warmup", warmup), ("rep", rep), ("do_bench", do_bench)):
+            param = _AUTOTUNER_INIT_PARAMS.get(name)
+            if param is not None and (value is not None or param.default is None):
+                kwargs[name] = value
 
         return CachedAutotuner(fn, fn.arg_names, configs, key, reset_to_zero, restore_value,
                                pre_hook=pre_hook, post_hook=post_hook,
-                               prune_configs_by=prune_configs_by, warmup=warmup, rep=rep,
-                               use_cuda_graph=use_cuda_graph, do_bench=do_bench,
+                               prune_configs_by=prune_configs_by,
+                               use_cuda_graph=use_cuda_graph,
                                **kwargs,
                                )
 
