@@ -530,9 +530,7 @@ def test_partial_pinning_is_announced(capsys):
 
 
 def test_resident_arena_is_pinned_without_swap(capsys):
-    # Free RAM already counts the packed arena as used: with no swap, page-locking it in place costs nothing, so a
-    # host left with no spare RAM beyond the reserve after packing still pins every block (A100 High-RAM: 31.8 of
-    # 103.3 GiB pinned before).
+    # No swap: the packed arena is already counted as used, so a host with no spare RAM still pins every block.
     if not torch.cuda.is_available():
         print("[SKIP] CUDA not available")
         return
@@ -548,7 +546,6 @@ def test_resident_arena_is_pinned_without_swap(capsys):
     assert sw.pinned_bytes == sw.host_bytes() > 0
     assert all(b.host[0].is_pinned() for b in sw.blocks)
     assert "offload_layers pinned" not in capsys.readouterr().out
-    # Already below the reserve by more than the arena: nothing pinned.
     _mod._pin_budget, _mod._host_swaps = (lambda: -(1 << 40)), (lambda: False)
     try:
         sw2 = BlockSwap(_linear_tail(), 3, prefetch_depth = 1)

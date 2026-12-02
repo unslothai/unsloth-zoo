@@ -273,7 +273,7 @@ def _host_memory():
 
 
 def _host_swaps():
-    """Whether the host has swap (unknown counts as yes): pinned pages are the only ones it could not swap out."""
+    """Whether the host has swap; unknown counts as yes."""
     try:
         import psutil
         return psutil.swap_memory().total > 0
@@ -1982,8 +1982,7 @@ class BlockSwap:
         # Pin whole blocks only: a copy from half-pinned memory is staged synchronously.
         budget = _pin_budget()
         if not _host_swaps():
-            # Free RAM already counts the arena's written pages as used, and without swap they can never be
-            # reclaimed: page-locking them in place costs no RAM.
+            # Without swap the written arena pages are already counted as used and unreclaimable: pinning is free.
             budget += used
         pin = max([e for e in ends if e <= budget], default = 0)
         self._chunks.append(arena)
