@@ -28,7 +28,6 @@ ENV = "UNSLOTH_HOST_BUDGET_COMMIT"
 
 @pytest.fixture
 def host(monkeypatch):
-    """psutil sees 64 GiB with 48 GiB physically free; no cgroup binds."""
     import psutil
     from unsloth_zoo import memory_budget as mb
 
@@ -39,7 +38,6 @@ def host(monkeypatch):
 
 
 def _fake_windows(monkeypatch, mb, avail_commit, total_commit = 80 * GiB):
-    """os.name 'nt' and a kernel32.GlobalMemoryStatusEx that fills the given commit numbers."""
     import ctypes
 
     def global_memory_status_ex(ref):
