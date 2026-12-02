@@ -794,7 +794,8 @@ def _contiguous_rows(visible):
 
 
 def _qsa_geometry(attention_mask, ratio):
-    """Returns (lo, hi, block starts) or None; cached per _version, not for inference tensors."""
+    """Returns (lo, hi, block starts, most complete-block tokens of any query) or None; cached per _version, not for
+    inference tensors."""
     # One shared selection per batch row: per-head masks ([b, h > 1, s, n]) cannot be represented.
     if not isinstance(attention_mask, torch.Tensor) or attention_mask.dim() != 4 or attention_mask.shape[1] != 1:
         return None
@@ -815,7 +816,8 @@ def _qsa_geometry(attention_mask, ratio):
         for b in range(lo.shape[0]):
             is_start = ((positions - lo[b]) % ratio == 0) & (positions + ratio - 1 < seq)
             starts.append(torch.nonzero(is_start).flatten())
-        result = (lo, hi, starts)
+        # One host sync per mask, not per QSA layer.
+        result = (lo, hi, starts, int((((hi - lo + 1) // ratio) * ratio).max()))
     if use_cache:
         try:
             attention_mask._unsloth_qsa_geometry = (key, result)
@@ -857,19 +859,18 @@ def qsa_select_tokens(indexer, hidden_states, position_embeddings, attention_mas
     geometry = _qsa_geometry(attention_mask, ratio)
     if geometry is None:
         return None
-    lo, hi, row_starts = geometry
+    lo, hi, row_starts, most_full = geometry
     arange_r = torch.arange(ratio, device = hidden_states.device)
     width = top_blocks * ratio + ratio - 1
-    if past_key_values is None and _short_doc_qsa_enabled():
+    if past_key_values is None and most_full <= top_blocks * ratio and _short_doc_qsa_enabled():
         # Top-k would keep every complete block: slots are the visible [lo, hi], blocks ascending (not by score), then tail.
+        QSA_SHORT_DOC_STATS["short"] += 1
         full = ((hi - lo + 1) // ratio) * ratio
-        if int(full.max()) <= top_blocks * ratio:
-            QSA_SHORT_DOC_STATS["short"] += 1
-            slots = torch.arange(top_blocks * ratio, device = hidden_states.device)
-            blocks = torch.where(slots < full[..., None], lo[..., None] + slots, -1)
-            tail = (lo + full)[..., None] + arange_r[: ratio - 1]
-            tail = torch.where(tail <= hi[..., None], tail, -1)
-            return torch.cat([blocks, tail], dim = -1).to(torch.int32)
+        slots = torch.arange(top_blocks * ratio, device = hidden_states.device)
+        blocks = torch.where(slots < full[..., None], lo[..., None] + slots, -1)
+        tail = (lo + full)[..., None] + arange_r[: ratio - 1]
+        tail = torch.where(tail <= hi[..., None], tail, -1)
+        return torch.cat([blocks, tail], dim = -1).to(torch.int32)
     QSA_SHORT_DOC_STATS["scored"] += 1
     full_cos, full_sin = position_embeddings
     cos, sin = full_cos[:, -seq:, :], full_sin[:, -seq:, :]
