@@ -1781,14 +1781,17 @@ pass
 
 
 def _standby_rollout_tokens(outputs):
-    # Padded size of the rollout: rows x the longest prompt + completion, an upper bound on what training holds.
-    rows, longest = 0, 0
+    # Padded size of the rollout: rows x (longest prompt + longest completion). Trainers pad prompts and completions
+    # separately and concatenate them, so a long prompt and a long completion in different rows both count; the
+    # longest prompt + completion of any one row undercounts that (up to 2x).
+    rows, prompt_max, completion_max = 0, 0, 0
     for out in outputs if isinstance(outputs, (list, tuple)) else ():
         prompt = len(getattr(out, "prompt_token_ids", None) or ())
         for completion in getattr(out, "outputs", None) or ():
             rows += 1
-            longest = max(longest, prompt + len(getattr(completion, "token_ids", None) or ()))
-    return rows * longest
+            prompt_max = max(prompt_max, prompt)
+            completion_max = max(completion_max, len(getattr(completion, "token_ids", None) or ()))
+    return rows * (prompt_max + completion_max)
 pass
 
 
