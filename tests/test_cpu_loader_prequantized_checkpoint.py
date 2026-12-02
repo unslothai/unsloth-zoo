@@ -248,7 +248,7 @@ def test_missing_bitsandbytes_is_named_with_the_fix(tmp_path, monkeypatch):
     from unsloth_zoo.cpu import loader
 
     _no_bnb(monkeypatch)
-    monkeypatch.setattr(loader, "_16bit_weight_bytes", lambda *a, **k: (1 << 20, 1 << 34))
+    monkeypatch.setattr(loader, "_fallback_weight_bytes", lambda *a, **k: (1 << 20, 1 << 34))
     seen, printed = _load_kwargs(monkeypatch, _write(tmp_path), bnb_cpu = False)
     assert "quantization_config" not in seen
     line = next(line for line in printed if "load_in_4bit" in line)
@@ -258,7 +258,7 @@ def test_missing_bitsandbytes_is_named_with_the_fix(tmp_path, monkeypatch):
 def test_broken_bitsandbytes_keeps_the_cpu_message(tmp_path, monkeypatch):
     from unsloth_zoo.cpu import loader
 
-    monkeypatch.setattr(loader, "_16bit_weight_bytes", lambda *a, **k: (1 << 20, 1 << 34))
+    monkeypatch.setattr(loader, "_fallback_weight_bytes", lambda *a, **k: (1 << 20, 1 << 34))
     import importlib.util
 
     real = importlib.util.find_spec
@@ -273,7 +273,7 @@ def test_no_4bit_and_16bit_too_big_for_ram_refuses(tmp_path, monkeypatch):
     from unsloth_zoo.cpu import loader
 
     _no_bnb(monkeypatch)
-    monkeypatch.setattr(loader, "_16bit_weight_bytes", lambda *a, **k: (8 << 30, 4 << 30))
+    monkeypatch.setattr(loader, "_fallback_weight_bytes", lambda *a, **k: (8 << 30, 4 << 30))
     monkeypatch.setattr(loader, "cpu_bnb_4bit_supported", lambda: False)
     monkeypatch.setattr(loader, "_print", lambda *a: None)
     with pytest.raises(RuntimeError, match = "not installed.*do not fit in the free RAM.*load_in_4bit = False"):
@@ -298,26 +298,25 @@ def test_16bit_weight_bytes_reads_the_config(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("frozen_env, loads", [("", True), ("0", False)])
-def test_no_bf16_cpu_sizes_a_bf16_checkpoint_as_the_bf16_it_loads(tmp_path, monkeypatch, frozen_env, loads):
-    # Free RAM is 3 bytes per parameter: bf16 (2 bytes) fits, float32 (4 bytes) does not.
-    import transformers
+def test_no_bf16_cpu_sizes_frozen_storage_as_it_loads(tmp_path, monkeypatch, frozen_env, loads):
+    # No native bf16: frozen storage keeps a bf16 checkpoint's projections bf16 and the rest float32. Free RAM between
+    # that and all-float32 loads; UNSLOTH_CPU_FROZEN_BF16=0 loads float32, which does not fit.
+    import torch
     from unsloth_zoo.cpu import loader
 
-    path = _write(tmp_path, torch_dtype = "bfloat16")
-    count = loader._dense_parameter_count(transformers.AutoConfig.from_pretrained(path))
-    _no_bnb(monkeypatch)
+    path = _write(tmp_path, torch_dtype = "bfloat16", intermediate_size = 256)
+    mixed, _ = loader._fallback_weight_bytes(path, torch.bfloat16, True, None, None, False)
+    full, _ = loader._fallback_weight_bytes(path, torch.float32, False, None, None, False)
+    assert mixed < full
+    loader = _refusal_setup(monkeypatch, mixed)
     monkeypatch.setenv("UNSLOTH_CPU_FROZEN_BF16", frozen_env)
     monkeypatch.setattr(loader, "cpu_bf16_supported", lambda: False)
-    monkeypatch.setattr(loader, "cpu_bnb_4bit_supported", lambda: False)
-    monkeypatch.setattr(loader, "available_ram", lambda: 3 * count)
-    monkeypatch.setattr(loader, "_print", lambda *a: None)
-
-    def capture(name, *args, **kwargs):
-        raise _Captured
-
-    monkeypatch.setattr(transformers.AutoModelForCausalLM, "from_pretrained", capture)
     with pytest.raises(_Captured if loads else RuntimeError, match = None if loads else "float32 weights"):
         loader.FastCPUModel.from_pretrained(path, load_in_4bit = True)
+    if loads:
+        loader.available_ram = lambda: mixed - 1
+        with pytest.raises(RuntimeError, match = "bfloat16 / float32 weights"):
+            loader.FastCPUModel.from_pretrained(path, load_in_4bit = True)
 
 
 def _refusal_setup(monkeypatch, available):
@@ -350,7 +349,7 @@ def test_refusal_counts_a_non_gated_mlp_exactly(tmp_path, monkeypatch):
 
     config = transformers.AutoConfig.from_pretrained(path)
     real = sum(p.numel() for p in transformers.AutoModelForCausalLM.from_config(config).parameters())
-    assert loader._meta_parameter_count(config, False) == real
+    assert loader._fallback_weight_bytes(path, torch.float32, False, None, None, False)[0] == 4 * real
     assert loader._dense_parameter_count(config) > 1.2 * real
     loader = _refusal_setup(monkeypatch, 4 * real + 16)
     with pytest.raises(_Captured):
@@ -364,8 +363,25 @@ def test_auto_dtype_sizes_the_checkpoints_float32(tmp_path, monkeypatch):
     path = _write(tmp_path, torch_dtype = "float32")
     from unsloth_zoo.cpu import loader
 
-    real = loader._meta_parameter_count(transformers.AutoConfig.from_pretrained(path), False)
+    real = sum(p.numel() for p in transformers.AutoModelForCausalLM.from_config(
+        transformers.AutoConfig.from_pretrained(path)).parameters())
     loader = _refusal_setup(monkeypatch, 3 * real)
     monkeypatch.setattr(loader, "cpu_bf16_supported", lambda: True)
     with pytest.raises(RuntimeError, match = "float32 weights"):
         loader.FastCPUModel.from_pretrained(path, load_in_4bit = True, dtype = "auto")
+
+
+def test_refusal_sizes_the_loads_config_overrides(tmp_path, monkeypatch):
+    # num_hidden_layers = 1 on a 4-layer checkpoint fits; the checkpoint's own config would not.
+    import torch
+    from unsloth_zoo.cpu import loader
+
+    path = _write(tmp_path, torch_dtype = "float32", num_hidden_layers = 4)
+    one, _ = loader._fallback_weight_bytes(path, torch.float32, False, None, None, False, num_hidden_layers = 1)
+    four, _ = loader._fallback_weight_bytes(path, torch.float32, False, None, None, False)
+    assert one < four
+    loader = _refusal_setup(monkeypatch, one)
+    with pytest.raises(_Captured):
+        loader.FastCPUModel.from_pretrained(path, load_in_4bit = True, dtype = torch.float32, num_hidden_layers = 1)
+    with pytest.raises(RuntimeError, match = "do not fit"):
+        loader.FastCPUModel.from_pretrained(path, load_in_4bit = True, dtype = torch.float32)
