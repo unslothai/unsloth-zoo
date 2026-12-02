@@ -3507,8 +3507,7 @@ def _get_moe_lora_io_dims(wrapper, experts_module=None):
 
 
 def _is_one_expert_stack(wrapper, num_experts) -> bool:
-    """A ParamWrapper whose num_experts is 1 but whose base parameter is a 3-D [1, ., .] expert stack: one expert
-    per rank under expert parallel. PEFT's num_experts alone reads it as a plain 2-D LoRA."""
+    """3-D expert stack with num_experts == 1 (one expert per EP rank): PEFT's num_experts alone reads it as 2-D LoRA."""
     # This Unsloth Zoo code section is licensed under AGPL3
 
     if num_experts != 1:
@@ -4430,9 +4429,6 @@ def _wrapper_has_adapter(wrapper, adapter_name) -> bool:
 
 
 def moe_lora_b_layout_for_wrapper(wrapper, adapter_name = None) -> str:
-    """Packing of one wrapper's lora_B for one adapter: separated-forward wrappers (a 1-expert 3-D shard too) use
-    _process_lora_b_layout(), others and 2-D single experts are rank_major; any non-ParamWrapper is also rank_major, so
-    check parameter_name and lora_A first."""
     num_experts = int(getattr(wrapper, "num_experts", 1) or 1)
     if num_experts <= 1 and not _is_one_expert_stack(wrapper, num_experts):
         return LORA_B_LAYOUT_RANK_MAJOR

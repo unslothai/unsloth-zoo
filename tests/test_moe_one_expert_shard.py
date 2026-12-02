@@ -1,8 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
-"""A ParamWrapper over a 3-D [1, ., .] expert stack (one expert per rank under expert parallel) is an expert stack,
-not a plain 2-D LoRA: the grouped_mm extractor returns per-expert 3-D factors, and the layout stamp / legacy lora_B
-repack see it. A 2-D parameter with num_experts == 1 keeps the plain Linear reading. CPU only."""
 
 import pytest
 import torch
@@ -38,7 +35,6 @@ def test_one_expert_stack_extracts_3d_factors():
         wrapper, A, B, 2.0, 1, input_dim = H, output_dim = OUT,
     )
     assert n == 1
-    # the forward loop indexes first[expert] / second[expert]: a 2-D A.T would give one row instead
     assert first.dim() == 3 and second.dim() == 3, (first.shape, second.shape)
     assert tuple(first.shape) == (1, H, R) and tuple(second.shape) == (1, R, OUT)
     torch.testing.assert_close(first[0] @ second[0], (B @ A).T, rtol = 1e-6, atol = 1e-6)
@@ -95,12 +91,11 @@ def test_legacy_lora_b_repack_sees_a_one_expert_stack():
     config = {moe_utils.FUSED_EXPERT_LORA_LAYOUT_KEY: moe_utils.LORA_B_LAYOUT_GROUPED_BY_EXPERT}
     assert moe_utils.convert_legacy_lora_b(model, "default", config) == 2
     for m in model.modules():
-        if getattr(m, "parameter_name", None):  # one expert: grouped_by_expert and rank_major are the same columns
+        if getattr(m, "parameter_name", None):
             assert torch.equal(m.lora_B["default"].weight, before[m.parameter_name])
 
 
 def test_one_expert_stack_layout_follows_the_process_layout(monkeypatch):
-    # The stamp of a 1-expert shard must match a full stack's under the same forward, also under the legacy layout
     monkeypatch.setattr(moe_utils, "_wrapper_uses_separated_moe_lora", lambda *a, **k: True)
     monkeypatch.setattr(moe_utils, "_wrapper_forward_applies_stash", lambda *a, **k: None)
     monkeypatch.setattr(moe_utils, "_process_lora_b_layout", lambda: moe_utils.LORA_B_LAYOUT_GROUPED_BY_EXPERT)
