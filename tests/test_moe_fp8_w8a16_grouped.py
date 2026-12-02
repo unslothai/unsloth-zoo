@@ -268,7 +268,7 @@ def test_launch_failure_latches_only_its_bucket_and_lora_rank(monkeypatch):
     q, s = _quantize(4, 256, 256)
     counts = torch.tensor([4, 4, 4, 4], dtype = torch.int32)
     monkeypatch.setattr(F, "FAILED_SHAPES", {})
-    monkeypatch.setitem(F._CAPABILITY, None, (12, 0))  # sm120: two row buckets (<= 32 rows per expert)
+    monkeypatch.setitem(F._CAPABILITY, None, (12, 0))
     monkeypatch.setattr(torch.cuda, "device", lambda *a, **k: contextlib.nullcontext())
     calls = {"launch": 0, "fallback": 0}
 
@@ -298,7 +298,6 @@ def test_launch_failure_latches_only_its_bucket_and_lora_rank(monkeypatch):
 @needs_fused
 @pytest.mark.parametrize("transpose_b", [True, False])
 def test_folded_lora_keeps_the_base_for_the_checkpoint_replay(monkeypatch, transpose_b):
-    """Keep-then-fold: 2 kernel launches per step, not 3, with the same grads as the one-kernel fold."""
     from unsloth_zoo.temporary_patches.moe_gc_keep_base import KeepSlot
 
     class Frame:

@@ -23,7 +23,7 @@ as ``bf16(fp32(code) * scale)``, the value the whole-stack dequant writes, so th
 no bf16 stack is ever allocated. Forward is ``x @ W[e]^T``, backward the input gradient ``g @ W[e]`` only (LoRA /
 QLoRA: the base experts are frozen).
 
-UNSLOTH_MOE_FP8_FUSED=0: dequant path; UNSLOTH_MOE_FP8_KEEP_FOLD=0: checkpoint replay reruns the folded kernel."""
+"""
 
 __all__ = [
     "FP8_FUSED_STATS",
@@ -71,7 +71,7 @@ if triton is not None:
         BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,  # tile M / N / K (BSK % BLOCK_K == 0)
         GROUP_M: tl.constexpr, EVEN_K: tl.constexpr,  # L2 row-tile group (0: 2D grid) / K % BLOCK_K == 0
         HAS_A2: tl.constexpr, BLOCK_K2: tl.constexpr,  # LoRA segment: C += a2_scale * A2 @ B2[e] / its K tile (K2 <= BLOCK_K2)
-        SW_FP8: tl.constexpr = False,  # W holds the e4m3 codes as uint8, decoded in software (sm80: no e4m3 converts)
+        SW_FP8: tl.constexpr = False,
     ):
         # C[m, n] = sum_k A[m, k] * bf16(fp32(W[e, k, n]) * S[e, k // BSK, n // BSN]) for the rows m of expert e. W and
         # S are logical (E, K, N) views of the stored stacks (any strides), so forward and dX are the same kernel.
@@ -124,7 +124,6 @@ if triton is not None:
                             mask = mask_k[:, None] & mask_n[None, :], other = 0.0)
             s = tl.load(s_base + (k0 // BSK) * stride_sk, mask = mask_n, other = 0.0)
             if SW_FP8:
-                # e4m3fn -> fp32: exp + 120, subnormal mantissa * 2^-9; NaN codes decode to +-480 (none in checkpoints).
                 qi = q.to(tl.int32)
                 ex = (qi >> 3) & 15
                 mt = qi & 7
@@ -439,8 +438,7 @@ def fp8_block_grouped_linear(inputs, param, counts, transpose_b, keep_slot = Non
 
 class _Fp8LoraFold(torch.autograd.Function):
     """Y = X @ W^T + s (X @ A) @ B over the frozen block-FP8 stack in one kernel (moe_lora_fold's algebra):
-    dX = dY @ W + s (dY @ B^T) @ A^T, dA = s X^T U, dB = s T^T dY. base_box = [keep, base]: s (X @ A) @ B goes
-    onto the precomputed base (a copy when keep: the kept one is still held for the replay)."""
+    dX = dY @ W + s (dY @ B^T) @ A^T, dA = s X^T U, dB = s T^T dY; a kept base is copied, not written (the replay reads it)."""
 
     @staticmethod
     def forward(ctx, inputs, first, second, w, s, counts, offsets, transpose_b, block, scaling, base_box = None):
@@ -542,7 +540,6 @@ def fp8_keep_fold_enabled() -> bool:
 
 
 def _keep_then_fold(inputs, w, s, counts, transpose_b, block, keep_slot, proj):
-    """[keep, base] in a checkpoint, as in moe_gc_keep_base.kept_base_mm (16-bit); else None (one folded kernel)."""
     if (
         keep_slot is None or torch.compiler.is_compiling() or getattr(keep_slot.frame, "grad_forward", False)
         or not fp8_keep_fold_enabled()
