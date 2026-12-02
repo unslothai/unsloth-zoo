@@ -1600,6 +1600,27 @@ pass
 _VLLM_SLEEP_DEPTH = __import__("threading").local()
 
 
+def _vllm_sleep_takes_mode(fn):
+    try:
+        return "mode" in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def _vllm_sleep_pause_kwargs(obj, takes_mode, args, kwargs):
+    # vLLM 0.31 raises in sleep under R3 unless mode="keep" (guard dropped in 0.32, vllm#59060); Unsloth/TRL sleep after a finished rollout, so keep drops nothing.
+    if not takes_mode or "mode" in kwargs or len(args) >= 2 or os.environ.get("UNSLOTH_VLLM_SLEEP_KEEP_MODE", "1") == "0":
+        return kwargs
+    engine = getattr(obj, "llm_engine", obj)
+    aux = getattr(getattr(engine, "vllm_config", None), "aux_output_config", None)
+    if not getattr(aux, "enabled", False):
+        return kwargs
+    from .routing_replay import _vllm_at_least
+    if _vllm_at_least(0, 32):
+        return kwargs
+    return {**kwargs, "mode": "keep"}
+
+
 def patch_vllm_reset_caches_on_sleep():
     # Vision GRPO + standby crashes: multimodal (P0/P1) and encoder caches hold GPU tensors that sleep() unmaps; reset
     # them before each sleep, while still mapped, or the next access faults or caches desync; no-op for text; wrap every
@@ -1625,8 +1646,10 @@ def patch_vllm_reset_caches_on_sleep():
         if cls is None or getattr(cls, "_unsloth_reset_caches_on_sleep", False): return
         _orig_sleep = getattr(cls, "sleep", None)
         if _orig_sleep is None: return
+        takes_mode = _vllm_sleep_takes_mode(_orig_sleep)
         @functools.wraps(_orig_sleep)
         def new_sleep(self, *args, **kwargs):
+            kwargs = _vllm_sleep_pause_kwargs(self, takes_mode, args, kwargs)
             _reset_caches(self)
             # LLM.sleep calls llm_engine.sleep, which is wrapped too: one full collection per outermost sleep. A full
             # gc costs ~0.1 s per pass on a GRPO process heap, and standby sleeps every step.
