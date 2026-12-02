@@ -211,3 +211,85 @@ def test_return_args_skips_the_in_process_nvfp4_rewrite():
     from unsloth_zoo import vllm_utils
     source = inspect.getsource(vllm_utils.load_vllm)
     assert "if _ct_nvfp4_groups(config) and not (return_args or use_async):" in source
+
+
+def _keep_hook_layer(monkeypatch, convert):
+    """Load one layer through the keep hook, with `convert` standing in for vLLM's conversion."""
+    name = "vllm.model_executor.layers.quantization.compressed_tensors.schemes.compressed_tensors_w4a4_nvfp4"
+
+    class CompressedTensorsW4A4Fp4:
+        use_a16 = True
+
+        def create_weights(self, layer, output_partition_sizes, *args, **kwargs):
+            layer.weight_packed = torch.nn.Parameter(
+                torch.arange(64, dtype = torch.uint8).reshape(8, 8), requires_grad = False,
+            )
+            layer.weight_scale = torch.nn.Parameter(torch.full((8, 1), 3.0), requires_grad = False)
+            layer.weight_global_scale = torch.nn.Parameter(torch.tensor([4.0, 2.0]), requires_grad = False)
+
+        def process_weights_after_loading(self, layer):
+            convert(layer)
+
+    monkeypatch.setitem(sys.modules, name, types.SimpleNamespace(CompressedTensorsW4A4Fp4 = CompressedTensorsW4A4Fp4))
+    assert vu._patch_vllm_nvfp4_keep_compressed_tensors_weights()
+    monkeypatch.setattr(vu, "_UNSLOTH_KEEP_NVFP4_CT_WEIGHTS", True)
+    layer = torch.nn.Module()
+    scheme = CompressedTensorsW4A4Fp4()
+    scheme.create_weights(layer, [4, 4])
+    loaded = layer.weight_packed.data
+    scheme.process_weights_after_loading(layer)
+    return layer, loaded
+
+
+def _convert_like_vllm(layer):
+    # vLLM >= 0.2x replace_parameter: a same-shape result is copied into the loaded storage. The packed
+    # weight comes back as it was (canonical layout), the scales are swizzled / inverted in place.
+    layer.weight_packed.data.copy_(layer.weight_packed.data.clone())
+    layer.weight_scale.data.mul_(2)
+    layer.weight_global_scale.data.reciprocal_()
+
+
+def test_unchanged_packed_weight_is_shared_not_copied(monkeypatch):
+    monkeypatch.delenv("UNSLOTH_VLLM_NVFP4_SHARE_UNCHANGED", raising = False)
+    monkeypatch.setattr(vu, "_UNSLOTH_NVFP4_CT_SHARED_BYTES", 0, raising = False)
+    layer, loaded = _keep_hook_layer(monkeypatch, _convert_like_vllm)
+    packed, scale, glob = layer._unsloth_nvfp4_ct
+    # No second copy of the packed bytes: the kept tensor is vLLM's own storage.
+    assert packed.data_ptr() == layer.weight_packed.data_ptr() == loaded.data_ptr()
+    assert torch.equal(packed, torch.arange(64, dtype = torch.uint8).reshape(8, 8))
+    # Rewritten in place: the pre-conversion values live in a copy.
+    assert scale.data_ptr() != layer.weight_scale.data_ptr() and torch.all(scale == 3.0)
+    assert glob.data_ptr() != layer.weight_global_scale.data_ptr() and glob.tolist() == [4.0, 2.0]
+    assert vu._UNSLOTH_NVFP4_CT_SHARED_BYTES == 64
+
+
+def test_share_unchanged_kill_switch_keeps_copies(monkeypatch):
+    monkeypatch.setenv("UNSLOTH_VLLM_NVFP4_SHARE_UNCHANGED", "0")
+    layer, loaded = _keep_hook_layer(monkeypatch, _convert_like_vllm)
+    packed, _, _ = layer._unsloth_nvfp4_ct
+    assert packed.data_ptr() != layer.weight_packed.data_ptr()
+    assert torch.equal(packed, layer.weight_packed)
+
+
+def test_repacked_weight_keeps_its_copy(monkeypatch):
+    monkeypatch.delenv("UNSLOTH_VLLM_NVFP4_SHARE_UNCHANGED", raising = False)
+
+    def repack_in_place(layer):  # Marlin-style repack into the loaded storage
+        layer.weight_packed.data.copy_(layer.weight_packed.data.flip(0))
+
+    layer, loaded = _keep_hook_layer(monkeypatch, repack_in_place)
+    packed, _, _ = layer._unsloth_nvfp4_ct
+    assert packed.data_ptr() != layer.weight_packed.data_ptr()
+    assert torch.equal(packed, torch.arange(64, dtype = torch.uint8).reshape(8, 8))
+
+
+def test_rebound_weight_keeps_the_loaded_tensor(monkeypatch):
+    monkeypatch.delenv("UNSLOTH_VLLM_NVFP4_SHARE_UNCHANGED", raising = False)
+
+    def rebind(layer):  # older vLLM: a new tensor is bound, the loaded one is left as it was
+        layer.weight_packed = torch.nn.Parameter(layer.weight_packed.data.flip(0), requires_grad = False)
+
+    layer, loaded = _keep_hook_layer(monkeypatch, rebind)
+    packed, _, _ = layer._unsloth_nvfp4_ct
+    assert packed.data_ptr() == loaded.data_ptr() != layer.weight_packed.data_ptr()
+    assert torch.equal(packed, torch.arange(64, dtype = torch.uint8).reshape(8, 8))
