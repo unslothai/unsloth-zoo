@@ -518,15 +518,45 @@ def test_partial_pinning_is_announced(capsys):
     if not torch.cuda.is_available():
         print("[SKIP] CUDA not available")
         return
-    budget = _mod._pin_budget
-    _mod._pin_budget = lambda: 0
+    budget, swaps = _mod._pin_budget, _mod._host_swaps
+    _mod._pin_budget, _mod._host_swaps = (lambda: 0), (lambda: True)
     try:
         sw = BlockSwap(_linear_tail(), 3, prefetch_depth = 1)
     finally:
-        _mod._pin_budget = budget
+        _mod._pin_budget, _mod._host_swaps = budget, swaps
     assert sw.pinned_bytes == 0
     assert "offload_layers pinned 0.0 of" in capsys.readouterr().out
     sw.remove()
+
+
+def test_resident_arena_is_pinned_without_swap(capsys):
+    # Free RAM already counts the packed arena as used: with no swap, page-locking it in place costs nothing, so a
+    # host left with no spare RAM beyond the reserve after packing still pins every block (A100 High-RAM: 31.8 of
+    # 103.3 GiB pinned before).
+    if not torch.cuda.is_available():
+        print("[SKIP] CUDA not available")
+        return
+    if os.environ.get("UNSLOTH_DISABLE_PINNED_MEMORY", "0") == "1":
+        print("[SKIP] pinned memory disabled")
+        return
+    budget, swaps = _mod._pin_budget, _mod._host_swaps
+    _mod._pin_budget, _mod._host_swaps = (lambda: 0), (lambda: False)
+    try:
+        sw = BlockSwap(_linear_tail(), 3, prefetch_depth = 1)
+    finally:
+        _mod._pin_budget, _mod._host_swaps = budget, swaps
+    assert sw.pinned_bytes == sw.host_bytes() > 0
+    assert all(b.host[0].is_pinned() for b in sw.blocks)
+    assert "offload_layers pinned" not in capsys.readouterr().out
+    # Already below the reserve by more than the arena: nothing pinned.
+    _mod._pin_budget, _mod._host_swaps = (lambda: -(1 << 40)), (lambda: False)
+    try:
+        sw2 = BlockSwap(_linear_tail(), 3, prefetch_depth = 1)
+    finally:
+        _mod._pin_budget, _mod._host_swaps = budget, swaps
+    assert sw2.pinned_bytes == 0
+    sw.remove()
+    sw2.remove()
 
 
 def test_chunked_fallback_when_registration_is_unavailable():
