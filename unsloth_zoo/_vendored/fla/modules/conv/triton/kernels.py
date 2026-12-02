@@ -139,7 +139,7 @@ def causal_conv1d_fwd_kernel(
 
 
 @triton.heuristics({
-    # Unsloth: a frozen filter (LoRA) skips dw (B*NT x D x W float32) but still applies weight to dx.
+    # Unsloth: frozen filter skips dw but still applies weight to dx.
     'HAS_WEIGHT': lambda args: args['weight'] is not None,
     'NEED_DW': lambda args: args['dw'] is not None,
     'HAS_BIAS': lambda args: args['db'] is not None,
@@ -187,8 +187,8 @@ def causal_conv1d_bwd_kernel(
     BW: tl.constexpr,  # block along conv width
     BD: tl.constexpr,  # block along D
     ACTIVATION: tl.constexpr,  # activation name
-    HAS_WEIGHT: tl.constexpr,  # conv filter given
-    NEED_DW: tl.constexpr,  # filter gradient wanted
+    HAS_WEIGHT: tl.constexpr,
+    NEED_DW: tl.constexpr,
     HAS_BIAS: tl.constexpr,  # bias given
     USE_INITIAL_STATE: tl.constexpr,  # h0 given
     USE_FINAL_STATE: tl.constexpr,  # final state grad given

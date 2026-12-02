@@ -187,7 +187,6 @@ def causal_conv1d_bwd(
             chunk_indices=chunk_indices,
         )
     dx = torch.empty_like(x)
-    # Unsloth: need_dw = False (frozen filter) skips the per-chunk float32 partials and returns dw = None.
     need_dw = need_dw and weight is not None
     dw = weight.new_empty(B*NT, *weight.shape, dtype=torch.float) if need_dw else None
     db = bias.new_empty(B*NT, *bias.shape, dtype=torch.float) if bias is not None else None
@@ -361,13 +360,11 @@ def causal_conv1d_update(
     return y.view(shape), cache
 
 
-# Unsloth: UNSLOTH_CONV1D_FROZEN_FILTER_BWD=0 computes the filter gradient even when nothing asks for it.
 _FROZEN_FILTER_BWD = os.environ.get("UNSLOTH_CONV1D_FROZEN_FILTER_BWD", "1") != "0"
-FROZEN_FILTER_BWD_CALLS = 0  # engagement count (tests)
+FROZEN_FILTER_BWD_CALLS = 0
 
 
 def _need_filter_grad(ctx):
-    """False when autograd wants no gradient for the filter (input 1 of both conv autograd functions)."""
     global FROZEN_FILTER_BWD_CALLS
     if not _FROZEN_FILTER_BWD or ctx.needs_input_grad[1]:
         return True
