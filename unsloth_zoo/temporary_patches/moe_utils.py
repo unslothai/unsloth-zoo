@@ -6548,6 +6548,7 @@ def forward_triton_grouped_gemm(
 
     from unsloth.kernels.moe.grouped_gemm.interface import grouped_gemm
     from unsloth.kernels.moe.autotune_cache import get_or_autotune_moe_kernels
+    from unsloth_zoo.temporary_patches.moe_weight_transpose import transpose_expert_bank
 
     if not hasattr(self, "_unsloth_moe_configs"):
         self._unsloth_moe_configs = None
@@ -6641,7 +6642,7 @@ def forward_triton_grouped_gemm(
         token_counts_by_expert, gather_indices, offsets = moe_routing_sort(top_k_index, self.num_experts)
 
     if _experts_are_input_major(self, "gate_up_proj", hidden_dim):
-        w1 = self.gate_up_proj.transpose(-2, -1).contiguous()
+        w1 = transpose_expert_bank(self.gate_up_proj)
     else:
         w1 = self.gate_up_proj
 
@@ -6708,7 +6709,7 @@ def forward_triton_grouped_gemm(
         down_lora = _extract_lora_weights(self.down_proj, num_experts=self.num_experts)
 
     if _experts_are_input_major(self, "down_proj", intermediate.shape[-1]):
-        w2 = self.down_proj.transpose(-2, -1).contiguous()
+        w2 = transpose_expert_bank(self.down_proj)
     else:
         w2 = self.down_proj
 
