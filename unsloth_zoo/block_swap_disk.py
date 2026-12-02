@@ -1283,6 +1283,9 @@ class _CkptFile:
             if got <= 0:
                 break
             done += got
+            # At end of file: an unbuffered retry from the unaligned tail is refused (EINVAL on Windows).
+            if offset + done >= self.size:
+                break
         return done
 
     def _read_direct(self, offset, dst):

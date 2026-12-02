@@ -77,6 +77,33 @@ def test_windows_candidates_skip_the_linux_scratch_mount(monkeypatch):
     assert "/mnt/local-scratch" not in _disk._candidate_dirs()
 
 
+@pytest.mark.skipif(not hasattr(os, "preadv"), reason = "POSIX stand-in for the unbuffered handle")
+@pytest.mark.parametrize("off, n", [(0, 100_003), (99_000, 1003)])
+def test_unbuffered_read_to_end_of_file_keeps_the_unbuffered_handle(tmp_path, monkeypatch, off, n):
+    # Windows refuses an unbuffered read at an unaligned offset: a retry from the tail past a partial last
+    # sector used to hit that and drop the unbuffered handle for good.
+    monkeypatch.setattr(_disk, "_BOUNCE_BYTES", 8192)
+    monkeypatch.setattr(_disk, "_BOUNCE", threading.local())
+    data = torch.randint(0, 255, (100_003,), dtype = torch.uint8, generator = torch.Generator().manual_seed(4))
+    path = tmp_path / "shard.bin"
+    path.write_bytes(data.numpy().tobytes())
+    monkeypatch.setenv("UNSLOTH_OFFLOAD_DISK_INPLACE", "buffered")
+    f = _disk._CkptFile(str(path))
+    f.dfd = os.dup(f.fd)
+    real = _disk._pread
+
+    def strict(fd, mv, offset):
+        if fd == f.dfd and offset % _disk.ALIGN:
+            raise OSError(22, "unaligned unbuffered read")
+        return real(fd, mv, offset)
+
+    monkeypatch.setattr(_disk, "_pread", strict)
+    out = torch.empty(n, dtype = torch.uint8)
+    f.read_into(off, out, drop = True)
+    assert torch.equal(out, data[off:off + n])
+    assert f.dfd is not None
+    f.close()
+
 def test_windows_spill_falls_back_to_buffered_when_unbuffered_is_refused(monkeypatch, tmp_path):
     opened = []
 
