@@ -248,24 +248,53 @@ def _dense_parameter_count(config, vocab_size = None):
         return None
 
 
+def _16bit_weight_bytes(model_name, dtype, token, revision, trust_remote_code, **kwargs):
+    """(bytes of the 16-bit weights, free RAM), either None when unknown."""
+    available = available_ram()
+    try:
+        from transformers import AutoConfig
+        config = AutoConfig.from_pretrained(model_name, token = token, revision = revision,
+                                            trust_remote_code = trust_remote_code, **kwargs)
+    except Exception:
+        return None, available
+    count = _dense_parameter_count(config)
+    return (None if count is None else count * torch.empty((), dtype = dtype).element_size()), available
+
+
 def _prefer_16bit_weights(model_name, dtype, token, revision, trust_remote_code, **kwargs):
     """4-bit on CPU dequantizes every weight in forward, backward and the checkpointed recompute (~12% more CPU time
     per step on SmolLM2-135M, no lower peak RSS at that size). When the 16-bit weights take at most a quarter of the
     free RAM, train on them instead. UNSLOTH_CPU_LOAD_IN_4BIT=1 keeps 4-bit. Returns the 16-bit size or None."""
     if os.environ.get("UNSLOTH_CPU_LOAD_IN_4BIT", "").strip().lower() in ("1", "true", "yes", "on"):
         return None
-    try:
-        from transformers import AutoConfig
-        config = AutoConfig.from_pretrained(model_name, token = token, revision = revision,
-                                            trust_remote_code = trust_remote_code, **kwargs)
-    except Exception:
+    size, available = _16bit_weight_bytes(model_name, dtype, token, revision, trust_remote_code, **kwargs)
+    if size is None or available is None:
         return None
-    count = _dense_parameter_count(config)
-    available = available_ram()
-    if count is None or available is None:
-        return None
-    size = count * torch.empty((), dtype = dtype).element_size()
     return size if size * 4 <= available else None
+
+
+def _no_cpu_4bit_message(model_name, dtype, token, revision, trust_remote_code, **kwargs):
+    """load_in_4bit = True where bitsandbytes cannot run 4-bit on this CPU: the line saying why and what loads instead.
+    Raises when the 16-bit weights alone exceed the free RAM: that load would swap (266 s per step instead of about
+    3 s for Qwen3-0.6B on a 7 GB Apple M1) or be killed."""
+    import importlib.util
+    if os.environ.get("UNSLOTH_CPU_LOAD_IN_4BIT", "").strip().lower() in ("0", "false", "no", "off"):
+        why = "UNSLOTH_CPU_LOAD_IN_4BIT=0 turns 4-bit off"
+    else:
+        try:
+            installed = importlib.util.find_spec("bitsandbytes") is not None
+        except (ImportError, ValueError):
+            installed = False
+        why = ("bitsandbytes is not installed (pip install bitsandbytes for 4-bit on CPU)" if not installed
+               else "bitsandbytes 4-bit does not work on this CPU")
+    size, available = _16bit_weight_bytes(model_name, dtype, token, revision, trust_remote_code, **kwargs)
+    if size is not None and available is not None and size > available:
+        raise RuntimeError(
+            f"Unsloth: load_in_4bit = True, but {why}, and the 16-bit weights of {model_name} "
+            f"({size / 1024 ** 3:.1f} GB) do not fit in the free RAM ({available / 1024 ** 3:.1f} GB). Make 4-bit work, "
+            "pick a smaller model, or pass load_in_4bit = False to load 16-bit weights anyway."
+        )
+    return f"load_in_4bit = True, but {why}; loading 16-bit weights instead."
 
 
 # float32 frozen weights may take at most this share of the free RAM (the rest: activations, LoRA, optimizer).
@@ -1095,7 +1124,7 @@ class FastCPUModel:
             # A caller's BitsAndBytesConfig skips the probe below; still fix the CPU dequant it will use.
             patch_bnb_cpu_dequant_4bit()
         if use_4bit and not cpu_bnb_4bit_supported():
-            _print("bitsandbytes 4-bit does not work on this CPU, loading 16-bit weights instead.")
+            _print(_no_cpu_4bit_message(model_name, dtype, token, revision, trust_remote_code, **probe_kwargs))
             use_4bit = False
         if use_4bit and not user_quantization and kwargs.get("config") is None \
                 and not _PREQUANTIZED_SUFFIX.search(model_name) and quant_method is None:

@@ -234,3 +234,68 @@ def test_a_caller_quantization_config_is_never_swapped_for_16bit(tmp_path, monke
                                             quantization_config = transformers.BitsAndBytesConfig(load_in_4bit = True))
     assert seen.get("quantization_config") == "BitsAndBytesConfig"
     assert not any("16-bit weights" in line for line in printed), printed
+
+
+def _no_bnb(monkeypatch):
+    import importlib.util
+
+    real = importlib.util.find_spec
+    monkeypatch.setattr(importlib.util, "find_spec",
+                        lambda name, *a, **k: None if name == "bitsandbytes" else real(name, *a, **k))
+
+
+def test_missing_bitsandbytes_is_named_with_the_fix(tmp_path, monkeypatch):
+    # load_in_4bit = True without bitsandbytes: the line says bitsandbytes is missing and how to get it, not that
+    # 4-bit "does not work on this CPU", and 16-bit weights load when they fit.
+    from unsloth_zoo.cpu import loader
+
+    _no_bnb(monkeypatch)
+    monkeypatch.setattr(loader, "_16bit_weight_bytes", lambda *a, **k: (1 << 20, 1 << 34))
+    seen, printed = _load_kwargs(monkeypatch, _write(tmp_path), bnb_cpu = False)
+    assert "quantization_config" not in seen
+    line = next(line for line in printed if "load_in_4bit" in line)
+    assert "not installed" in line and "pip install bitsandbytes" in line and "16-bit" in line, printed
+
+
+def test_broken_bitsandbytes_keeps_the_cpu_message(tmp_path, monkeypatch):
+    from unsloth_zoo.cpu import loader
+
+    monkeypatch.setattr(loader, "_16bit_weight_bytes", lambda *a, **k: (1 << 20, 1 << 34))
+    import importlib.util
+
+    real = importlib.util.find_spec
+    monkeypatch.setattr(importlib.util, "find_spec",
+                        lambda name, *a, **k: object() if name == "bitsandbytes" else real(name, *a, **k))
+    _, printed = _load_kwargs(monkeypatch, _write(tmp_path), bnb_cpu = False)
+    assert any("does not work on this CPU" in line for line in printed), printed
+
+
+def test_no_4bit_and_16bit_too_big_for_ram_refuses(tmp_path, monkeypatch):
+    # No working 4-bit and 16-bit weights larger than the free RAM: refuse with the reason, instead of a load
+    # that swaps or is killed. load_in_4bit = False still loads 16-bit.
+    import transformers
+    from unsloth_zoo.cpu import loader
+
+    _no_bnb(monkeypatch)
+    monkeypatch.setattr(loader, "_16bit_weight_bytes", lambda *a, **k: (8 << 30, 4 << 30))
+    monkeypatch.setattr(loader, "cpu_bnb_4bit_supported", lambda: False)
+    monkeypatch.setattr(loader, "_print", lambda *a: None)
+    with pytest.raises(RuntimeError, match = "not installed.*do not fit in the free RAM.*load_in_4bit = False"):
+        loader.FastCPUModel.from_pretrained(_write(tmp_path), load_in_4bit = True)
+
+    def capture(name, *args, **kwargs):
+        raise _Captured
+
+    monkeypatch.setattr(transformers.AutoModelForCausalLM, "from_pretrained", capture)
+    with pytest.raises(_Captured):
+        loader.FastCPUModel.from_pretrained(_write(tmp_path), load_in_4bit = False)
+
+
+def test_16bit_weight_bytes_reads_the_config(tmp_path, monkeypatch):
+    import torch
+    from unsloth_zoo.cpu import loader
+
+    monkeypatch.setattr(loader, "available_ram", lambda: 123)
+    size, available = loader._16bit_weight_bytes(_write(tmp_path), torch.bfloat16, None, None, False)
+    assert available == 123 and size == 2 * loader._dense_parameter_count(
+        __import__("transformers").AutoConfig.from_pretrained(str(tmp_path)))
