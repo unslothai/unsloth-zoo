@@ -1143,7 +1143,8 @@ class _CkptFile:
             span = min(bounce.numel(), _round_up(end) - pos)
             got = self._pread_full(self.dfd, pos, memoryview(bounce.numpy())[:span], span)
             lo, hi = max(pos, offset), min(pos + got, end)
-            if hi <= lo:
+            # A short read is fine only past `end`; before it (truncated file) `dst` would keep stale bounce bytes.
+            if hi <= lo or hi < min(pos + span, end):
                 raise OSError(f"Unsloth: short read from the checkpoint file {self.path} at {pos}")
             dst[lo - offset:hi - offset].copy_(bounce[lo - pos:hi - pos])
             pos += span

@@ -408,6 +408,29 @@ def test_direct_reads_span_the_bounce_buffer_at_odd_offsets(tmp_path, monkeypatc
         assert torch.equal(out, big[off:off + n]), (off, n)
 
 
+@_linux
+@pytest.mark.parametrize("off, n", [(9000, 3000), (0, 12_000), (4096, 8192), (9999, 2)])
+def test_direct_read_past_the_end_of_a_truncated_file_raises(tmp_path, monkeypatch, off, n):
+    # Truncated shard: the header promises bytes the file lacks; must raise, not return stale bounce bytes.
+    monkeypatch.setattr(_disk, "_BOUNCE_BYTES", 16384)
+    monkeypatch.setattr(_disk, "_BOUNCE", __import__("threading").local())
+    path = tmp_path / "trunc.bin"
+    data = torch.randint(0, 255, (10_000,), dtype = torch.uint8)
+    path.write_bytes(data.numpy().tobytes())
+    f = _disk._CkptFile(str(path))
+    if f.dfd is None:
+        f.dfd = os.open(str(path), os.O_RDONLY)  # the direct-read path itself, without O_DIRECT
+    _disk._bounce().fill_(0xAB)  # what an earlier read left behind
+    out = torch.zeros(n, dtype = torch.uint8)
+    with pytest.raises(OSError, match = "short read"):
+        f.read_into(off, out, drop = True)
+    ok = torch.empty(10_000 - off if off < 10_000 else 0, dtype = torch.uint8)
+    if ok.numel():
+        f.read_into(off, ok, drop = True)
+        assert torch.equal(ok, data[off:])
+    f.close()
+
+
 @_cuda
 def test_default_spills_where_the_disk_has_room_and_reads_in_place_when_it_is_short(monkeypatch, tmp_path):
     """UNSLOTH_OFFLOAD_DISK_INPLACE unset: the spill copy while the spill directory holds it (its aligned reads
