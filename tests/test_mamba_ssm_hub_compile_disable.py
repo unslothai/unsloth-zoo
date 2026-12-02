@@ -142,17 +142,11 @@ if devices is not None:
     devices["mamba_ssm"] = ("cpu", "cuda")
 from unsloth_zoo import compiler
 compiler.unsloth_compile_transformers("bamba")
-import inspect
-fn = sys.modules["transformers.models.bamba.modeling_bamba"].mamba2_scan_forward
-if isinstance(fn, torch.nn.Module):  # kernels' Func layer closes over the function
-    fn = inspect.getclosurevars(vars(type(fn))["forward"]).nonlocals["func"]
-while True:
-    fn = getattr(fn, "_torchdynamo_orig_callable", fn)
-    if not hasattr(fn, "__wrapped__"):
-        break
-    fn = fn.__wrapped__
-callee = fn.__globals__["mamba2_chunk_scan"]
-print("REGEN_DISABLED", getattr(callee, "_unsloth_mamba_ssm_disabled", False))
+names = ("mamba2_chunk_scan", "mamba2_selective_state_update", "mamba2_split_conv1d_scan_combined")
+modules = [m for n, m in sys.modules.items() if n.endswith("modeling_bamba") or n.startswith("unsloth_compiled_module_bamba")]
+found = [(m.__name__, n, getattr(getattr(m, n), "_unsloth_mamba_ssm_disabled", False)) for m in modules for n in names if hasattr(m, n)]
+print("FOUND", found)
+print("REGEN_DISABLED", bool(found) and all(flag for _, _, flag in found))
 """
 
 
