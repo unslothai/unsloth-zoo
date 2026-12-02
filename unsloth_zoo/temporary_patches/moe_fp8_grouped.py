@@ -23,7 +23,9 @@ as ``bf16(fp32(code) * scale)``, the value the whole-stack dequant writes, so th
 no bf16 stack is ever allocated. Forward is ``x @ W[e]^T``, backward the input gradient ``g @ W[e]`` only (LoRA /
 QLoRA: the base experts are frozen).
 
-"""
+UNSLOTH_MOE_FP8_FUSED: ``auto`` (default: CUDA sm80+, not ROCm), ``0`` the dequant path. sm80 / sm86 decode the e4m3
+codes in software (UNSLOTH_MOE_FP8_FUSED_SM80=0 keeps the dequant path there). A build or launch failure falls back to
+dequant + grouped GEMM for that shape and tile config, and a per-device self-check runs before the first use."""
 
 __all__ = [
     "FP8_FUSED_STATS",
@@ -71,7 +73,7 @@ if triton is not None:
         BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,  # tile M / N / K (BSK % BLOCK_K == 0)
         GROUP_M: tl.constexpr, EVEN_K: tl.constexpr,  # L2 row-tile group (0: 2D grid) / K % BLOCK_K == 0
         HAS_A2: tl.constexpr, BLOCK_K2: tl.constexpr,  # LoRA segment: C += a2_scale * A2 @ B2[e] / its K tile (K2 <= BLOCK_K2)
-        SW_FP8: tl.constexpr = False,
+        SW_FP8: tl.constexpr = False,  # decode e4m3 with integer ops (sm80 / sm86 have no fp8 convert); fixed per arch
     ):
         # C[m, n] = sum_k A[m, k] * bf16(fp32(W[e, k, n]) * S[e, k // BSK, n // BSN]) for the rows m of expert e. W and
         # S are logical (E, K, N) views of the stored stacks (any strides), so forward and dX are the same kernel.
