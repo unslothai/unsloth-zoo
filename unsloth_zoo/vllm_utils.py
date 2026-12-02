@@ -9302,7 +9302,6 @@ pass
 
 
 def _rank_local_expert_lora(manager, lora_model, module, module_name):
-    # All Unsloth Zoo code licensed under LGPLv3
     local, total = getattr(module, "local_num_experts", None), getattr(module, "global_num_experts", None)
     if not getattr(module, "use_ep", False) or not isinstance(local, int) or local == total: return False
     pairs = [manager._get_lora_layer_weights(lora_model, module_name + suffix) for suffix in (".base_layer", "")]
@@ -9319,8 +9318,6 @@ pass
 
 
 def _vllm_takes_rank_local_expert_lora(model):
-    """True on an EP engine whose expert LoRA layers hold only this rank's block; installs the rank-local stacker."""
-    # All Unsloth Zoo code licensed under LGPLv3
     if os.environ.get("UNSLOTH_EP_VLLM_RANK_LOCAL_LORA", "1").strip().lower() in ("0", "false", "no", "off"):
         return False
     manager = _get_vllm_lora_manager(model)

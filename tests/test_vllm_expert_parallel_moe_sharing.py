@@ -229,7 +229,6 @@ def test_expert_parallel_dummy_batch_keeps_resident_adapters():
 
 
 def _stacked_lora(vu, r, experts, rank = None, ep = EP):
-    """PEFT layout (A: (experts, r) rows, B: (r, experts) columns); `rank` keeps only that rank's experts, zero-padded."""
     from vllm.lora.lora_model import LoRAModel
     from vllm.lora.lora_weights import LoRALayerWeights
     g = torch.Generator().manual_seed(0)
