@@ -68,7 +68,8 @@ def _reset():
 
 
 def _env():
-    return os.environ.get("UNSLOTH_VLLM_NF4_KERNELS", "auto")
+    env = os.environ.get("UNSLOTH_VLLM_NF4_KERNELS", "auto").strip().lower()
+    return "0" if env in ("0", "false", "no", "off") else env
 
 
 def _load_kernels():
