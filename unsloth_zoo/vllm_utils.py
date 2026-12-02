@@ -4777,19 +4777,42 @@ def _patch_vllm_nvfp4_keep_compressed_tensors_weights():
         if _UNSLOTH_KEEP_NVFP4_CT_WEIGHTS:
             # Copies: a kernel may swizzle or repack its tensors in place. weight_global_scale is still the
             # per-partition compressed-tensors value here (vLLM inverts it below).
-            keep = tuple(
-                getattr(layer, name).data.clone()
+            loaded = tuple(
+                getattr(layer, name).data
                 for name in ("weight_packed", "weight_scale", "weight_global_scale")
             )
+            keep = tuple(tensor.clone() for tensor in loaded)
         result = original(self, layer)
         if keep is not None:
-            layer._unsloth_nvfp4_ct = keep
+            layer._unsloth_nvfp4_ct = _nvfp4_ct_share_unchanged(loaded, keep)
         return result
 
     process_weights_after_loading._unsloth_keeps_ct_weights = True
     CompressedTensorsW4A4Fp4.create_weights = create_weights
     CompressedTensorsW4A4Fp4.process_weights_after_loading = process_weights_after_loading
     return True
+pass
+
+
+_UNSLOTH_NVFP4_CT_SHARED_BYTES = 0
+
+
+def _nvfp4_ct_share_unchanged(loaded, copies):
+    """Keep a loaded tensor vLLM's conversion left byte-identical (e.g. CuTe-DSL W4A16 weight_packed on SM100) instead
+    of its copy; rewritten ones keep the copy. UNSLOTH_VLLM_NVFP4_SHARE_UNCHANGED=0 keeps every copy."""
+    global _UNSLOTH_NVFP4_CT_SHARED_BYTES
+    if os.environ.get("UNSLOTH_VLLM_NVFP4_SHARE_UNCHANGED", "1") == "0":
+        return copies
+    kept = []
+    for tensor, cloned in zip(loaded, copies):
+        same = (
+            tensor.shape == cloned.shape and tensor.dtype == cloned.dtype and tensor.device == cloned.device
+            and torch.equal(tensor.reshape(-1).view(torch.uint8), cloned.reshape(-1).view(torch.uint8))
+        )
+        if same:
+            _UNSLOTH_NVFP4_CT_SHARED_BYTES += cloned.numel() * cloned.element_size()
+        kept.append(tensor if same else cloned)
+    return tuple(kept)
 pass
 
 
