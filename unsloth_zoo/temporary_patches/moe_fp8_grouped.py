@@ -676,7 +676,7 @@ def _stack_view(module, name, cache):
 
 def fp8_experts_as_packed(module, hidden_states):
     """(gate_up, down) Fp8BlockExpertParam views of frozen block-FP8 experts for the fused grouped GEMM, else None
-    (UNSLOTH_MOE_FP8_FUSED=0, ROCm, below sm89, fp16 / fp32 compute, trainable or non-block FP8 experts)."""
+    (UNSLOTH_MOE_FP8_FUSED=0, ROCm, below sm80, fp16 / fp32 compute, trainable or non-block FP8 experts)."""
     if fp8_fused_mode() == "0" or torch.compiler.is_compiling():
         return None
     from unsloth_zoo.temporary_patches.moe_utils import moe_compute_dtype
