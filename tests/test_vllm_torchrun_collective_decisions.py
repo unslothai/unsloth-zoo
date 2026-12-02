@@ -189,7 +189,8 @@ def test_all_failed_attempt_takes_the_same_next_step_on_every_rank(tmp_path, err
                   _snapshot_dynamo_engine_registries = lambda: None, _release_failed_vllm_engine = lambda _: None,
                   unsloth_vllm_standby = False, approx_max_num_seqs = 8, max_num_batched_tokens = 128,
                   max_seq_length = 128, enable_lora = False, total_gb = 80.0, gpu_memory_utilization = 0.8,
-                  replayssm_set_runner = False)
+                  replayssm_set_runner = False,
+                  config = None)  # load_vllm's model config; the loop reads it since #3159
         start = time.time()
         try:
             exec(compile(ast.Module(body = [loop], type_ignores = []), vu.__file__, "exec"), ns)
