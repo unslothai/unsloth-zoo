@@ -73,8 +73,8 @@ def _bnb4bit_experts_forward_or_none(self, hidden_states, top_k_index, top_k_wei
     return forward_moe_backend_bnb4bit(self, hidden_states, top_k_index, top_k_weights)
 
 
-def _native_experts_in_linear_layout(experts_class):
-    """5.x (E, 2I, H) re-laid to (E, H, 2I); 4.x keeps saved factors as trained; unknown keeps the swap."""
+def _native_experts_stack_layout(experts_class):
+    """True: transformers builds gate_up_proj (E, 2I, H) (5.x); False: (E, H, 2I) (4.x); None: probe raised."""
     # This Unsloth Zoo code section is licensed under AGPL3
     try:
         from transformers.models.qwen3_vl_moe.configuration_qwen3_vl_moe import Qwen3VLMoeTextConfig
@@ -86,8 +86,15 @@ def _native_experts_in_linear_layout(experts_class):
         with torch.device("meta"):
             shape = tuple(experts_class(config).gate_up_proj.shape)
     except Exception:
-        return True
+        return None
     return shape != (2, 3, 10)
+
+
+def _native_experts_in_linear_layout(experts_class):
+    """5.x (E, 2I, H) re-laid to (E, H, 2I); 4.x keeps saved factors as trained; unknown keeps the swap."""
+    # This Unsloth Zoo code section is licensed under AGPL3
+    native = _native_experts_stack_layout(experts_class)
+    return True if native is None else native
 
 
 def _patch_qwen3_vl_moe_model_router_logits():
@@ -279,7 +286,9 @@ def patch_qwen3_vl_moe():
         _experts_class = transformers.models.qwen3_vl_moe.modeling_qwen3_vl_moe.Qwen3VLMoeTextExperts
         # Decided once, from transformers' own __init__ before it is replaced below: a re-patch would read ours.
         if "_unsloth_expert_lora_factors_swapped" not in _experts_class.__dict__:
-            _experts_class._unsloth_expert_lora_factors_swapped = _native_experts_in_linear_layout(_experts_class)
+            _native = _native_experts_stack_layout(_experts_class)
+            _experts_class._unsloth_expert_lora_factors_swapped = True if _native is None else _native
+            _experts_class._unsloth_native_stack_input_last = _native
 
         def patched_experts_init(self, config):
             """__init__ creating Qwen3VLMoeTextExperts weights in grouped_mm
