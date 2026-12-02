@@ -222,9 +222,9 @@ def _check_cpu_packing(model, training_args):
 
 
 # Auto mode times eager steps, then compiles only if the steps left repay the cold compile. Calibrated on
-# GitHub runners (x86 EPYC 9V74 / Arm Cobalt 100, 2-4 vCPU, SFT LoRA): compiled layers save 6.5-8.6% of a step
-# for hidden 640-1024 (Gemma 3 270M, Qwen3 0.6B) and 2-3% at hidden 2048+; a cold compile costs 7-20 s plus a
-# recompile once shapes go dynamic. The cost is kept at twice the worst measurement and the saving at the low
+# GitHub runners (x86 EPYC / Arm Cobalt 100, 2-4 vCPU, SFT LoRA): compiled layers save 6.5-8.6% of a step at
+# hidden 640-1024 (Gemma 3 270M, Qwen3 0.6B) and 3.5-5.3% at hidden 2048-2560 (Llama 3.2 1B, Qwen3 1.7B / 4B);
+# a cold compile costs 10-20 s. The cost is kept at over twice the worst measurement and the saving at the low
 # end. UNSLOTH_CPU_COMPILE_COST_S / UNSLOTH_CPU_COMPILE_SAVING override.
 _COMPILE_COLD_SECONDS = 45.0
 

@@ -254,7 +254,7 @@ def test_compile_gate_arithmetic(monkeypatch, step_s, steps_left, expected):
 
 
 def test_compile_gate_saving_shrinks_with_width(monkeypatch):
-    """Measured: 6.5-8.6% at hidden 640-1024, 2-3% at 2048+. A wide model must not inherit the small-model saving."""
+    """Measured: 6.5-8.6% at hidden 640-1024, 3.5-5.3% at 2048-2560. A wide model must not inherit the small-model saving."""
     from types import SimpleNamespace
     from unsloth_zoo.cpu import trainer
     monkeypatch.delenv("UNSLOTH_CPU_COMPILE_SAVING", raising = False)
