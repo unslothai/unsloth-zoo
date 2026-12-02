@@ -154,7 +154,7 @@ def test_strided_packed_view_reads_its_own_bytes(rows):
 @cuda
 def test_cuda_autocast_output_dtype_does_not_depend_on_rows():
     # The fused kernels wrote x's dtype, dequantize + F.linear the autocast dtype: fp16 in, bf16 autocast.
-    # Pre-sm80 cards (T4) cannot autocast to bf16: there float32 in, fp16 autocast.
+    # pre-sm80 cannot autocast to bf16: float32 in, fp16 autocast
     if torch.cuda.get_device_capability()[0] >= 8:
         x_dtype, cast = torch.float16, torch.bfloat16
     else:

@@ -354,8 +354,7 @@ def test_device_mismatch_raises():
 
 @cuda
 def test_kill_switches(monkeypatch):
-    # Pre-sm80 cards (T4) send small row counts to dequantize + matmul by design; force the fused tile kernel so the
-    # same switches are checked on every card.
+    # pre-sm80 routes small row counts to dequantize + matmul; force the tile kernel on every card
     monkeypatch.setenv("UNSLOTH_GGUF_PRE_SM80_FUSED", "1")
     packed = random_packed(T.Q4_0, 16, 64, special = False).cuda()
     x = torch.randn(2, 64, device = "cuda", dtype = torch.float16)
@@ -459,9 +458,7 @@ def test_grouped_schedules(ggml_type, host_sched, monkeypatch):
         stock = torch.bmm(x.unsqueeze(1), w32.to(dtype)[rows].transpose(1, 2)).squeeze(1)
         assert torch.isfinite(y).all() and (guard == 7.0).all()
         if gguf_ops._fma_dot(x.device):
-            # Pre-sm80 (T4) runs dequantize + one matmul per expert instead of the tile kernel, so the result must be
-            # exactly torch's matmul on each expert's rows. The bmm margin below measured fp16 rounding differences
-            # between two torch kernels there, and failed for NVFP4 (|y| ~ 50).
+            # pre-sm80 = dequantize + one torch matmul per expert: exact; the bmm margin flaked on fp16 NVFP4
             ends = torch.cumsum(counts.long(), 0).tolist()
             want = torch.cat([x[e1 - c:e1] @ w32.to(dtype)[e].t() for e, (c, e1) in enumerate(zip(counts_l, ends)) if c])
             assert torch.equal(y, want)
