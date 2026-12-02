@@ -353,12 +353,15 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
 
 
 # Unsloth: backported from fla PR #1873. Multi-stage configs with fp32 K > 128 need more shared
-# memory than an A100 has; offer single-stage configs only there.
+# memory than an A100 has; offer single-stage configs only there. On the B200 / H100 tier some of
+# them (fp32 GDN K = 256, KDA K = 192 / 256) also overflow, so offer both and let the autotuner drop
+# the configs that do not fit.
 def _prune_bwd_dhu_configs(configs, named_args, **kwargs):
     args = {**named_args, **kwargs}
-    single_stage = not check_shared_mem('ampere') or (
-        args['K'] > 128 and args['q'].dtype == torch.float32 and not check_shared_mem('hopper')
-    )
+    wide_fp32 = args['K'] > 128 and args['q'].dtype == torch.float32
+    single_stage = not check_shared_mem('ampere') or (wide_fp32 and not check_shared_mem('hopper'))
+    if wide_fp32 and not single_stage:
+        return configs
     return [config for config in configs if (config.num_stages == 1) == single_stage]
 
 

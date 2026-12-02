@@ -14,7 +14,12 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""fla PR 1873: single-stage GDN / KDA state backward configs for fp32 K > 128 on A100-class shared memory."""
+"""fla PR 1873: single-stage GDN / KDA state backward configs for fp32 K > 128 on A100-class shared memory.
+
+On the B200 / H100 tier (232448 bytes) every multi-stage config for fp32 GDN K = 256 and KDA
+K = 192 / 256 also overflows, so that tier offers single-stage and multi-stage configs together
+and the autotuner drops the ones that do not fit.
+"""
 
 import ast
 import os
@@ -90,6 +95,8 @@ def test_bwd_dhu_candidates(tier, dtype, K):
     stages = {s for _, s, _ in got}
     if tier == "A100" and dtype == "float32" and K > 128:
         assert stages == {1}, got
+    elif tier == "B200 / H100" and dtype == "float32" and K > 128:
+        assert stages == {1, 2, 3, 4}, got
     elif smem >= _ARCH_BYTES["ampere"]:
         assert stages == {2, 3, 4}, got
     else:
@@ -103,12 +110,12 @@ def _ampere_tier_cuda():
         if not torch.cuda.is_available() or getattr(torch.version, "hip", None):
             return False
         smem = torch.cuda.get_device_properties(0).shared_memory_per_block_optin
-        return _ARCH_BYTES["ampere"] <= smem < _ARCH_BYTES["hopper"]
+        return smem >= _ARCH_BYTES["ampere"]
     except Exception:
         return False
 
 
-@pytest.mark.skipif(not _ampere_tier_cuda(), reason="needs an A100-class GPU (the only tier this changes)")
+@pytest.mark.skipif(not _ampere_tier_cuda(), reason="needs an A100 / H100 / B200-class GPU (the tiers this changes)")
 # K = 128 is the control: its configs are unchanged.
 # ieee = the dots Unsloth's patched fp32 gated delta takes.
 @pytest.mark.parametrize("f32", ["tf32", "ieee"])
@@ -151,12 +158,14 @@ def test_fp32_wide_key_backward_runs(K, f32, monkeypatch):
 
     monkeypatch.setenv("TRITON_F32_DEFAULT", f32)
     torch.manual_seed(0)
-    B, T, H = 1, 192, 2
+    # V stays 128: only the key width changes the bwd_dhu configs, and fp32 V > 128 is a
+    # separate shared memory limit in the dq / dk / dw kernel on the B200 / H100 tier.
+    B, T, H, V = 1, 192, 2, 128
     q, k = (F.normalize(torch.randn(B, T, H, K, device="cuda"), dim=-1) for _ in range(2))
-    v = torch.randn(B, T, H, K, device="cuda")
+    v = torch.randn(B, T, H, V, device="cuda")
     g = F.logsigmoid(torch.randn(B, T, H, device="cuda"))
     beta = torch.rand(B, T, H, device="cuda")
-    do = torch.randn(B, T, H, K, device="cuda")
+    do = torch.randn(B, T, H, V, device="cuda")
 
     def run(fn):
         ins = [t.clone().requires_grad_() for t in (q, k, v, g, beta)]
