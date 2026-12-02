@@ -49,12 +49,12 @@ def _quantize(E, R, C, block = (128, 128), device = "cpu", seed = 0, std = 0.02)
 def _fused_ok():
     if not torch.cuda.is_available() or torch.version.hip is not None:
         return False
-    if torch.cuda.get_device_capability() < (8, 9):
+    if torch.cuda.get_device_capability() < F._min_capability():
         return False
     return F.fp8_fused_enabled(torch.device("cuda", torch.cuda.current_device()))
 
 
-needs_fused = pytest.mark.skipif(not _fused_ok(), reason = "needs the W8A16 grouped GEMM (CUDA sm89+, not ROCm)")
+needs_fused = pytest.mark.skipif(not _fused_ok(), reason = "needs the W8A16 grouped GEMM (CUDA sm80+, not ROCm)")
 
 
 def test_packed_view_decodes_like_the_dequant_and_survives_copies():
