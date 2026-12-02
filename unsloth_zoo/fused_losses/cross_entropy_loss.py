@@ -902,8 +902,8 @@ def _warn_module_head(reason):
     _WARNED_MODULE_HEADS.add(reason)
     print(
         f"Unsloth: the LM head has a live PEFT adapter ({reason}). The fused cross entropy reads only "
-        "lm_head.weight, so the loss calls the head's own forward, chunk by chunk (all rows at once, the full "
-        "logits, with a live lora_dropout). modules_to_save on lm_head, or a merged adapter, keeps the fused loss."
+        "lm_head.weight, so the loss calls the head's own forward, chunk by chunk. modules_to_save on lm_head, "
+        "or a merged adapter, keeps the fused loss."
     )
 
 
@@ -943,6 +943,9 @@ def _check_ce_targets(targets, vocab_size, ignore_index):
 _CHUNKED_MODULE_HEAD = os.environ.get("UNSLOTH_CHUNKED_MODULE_HEAD", "1") != "0"
 _MODULE_HEAD_ROWS = 0  # rows per chunk; 0 sizes it from the vocabulary like the chunked CE
 _MODULE_HEAD_CHUNKED_CALLS = 0  # engagement count (tests)
+# UNSLOTH_CHUNKED_DROPOUT_HEAD=0 runs a head with a live lora_dropout over all rows at once (full logits).
+_CHUNKED_DROPOUT_HEAD = os.environ.get("UNSLOTH_CHUNKED_DROPOUT_HEAD", "1") != "0"
+_MODULE_HEAD_DROPOUT_CHUNKED_CALLS = 0  # engagement count (tests)
 # Trainable head tensors up to this many elements accumulate their per-chunk gradients in float32.
 _MODULE_HEAD_FP32_ACCUM_NUMEL = 1 << 26
 
@@ -985,10 +988,14 @@ def _module_head_chunkable(lm_head, base, hidden_states, n_targets, scaling):
         return False
     if getattr(lm_head, "_is_fsdp_managed_module", False) or next(lm_head.parameters(), None) is None:
         return False
+    lora_dropouts = _lora_dropout_ids(lm_head)
     for module in lm_head.modules():
-        # A dropout mask drawn per chunk would not be the all-rows forward's mask.
+        # A LoRA input dropout gets one all-rows mask per loss call (_ChunkDropout); any other dropout's
+        # mask, drawn per chunk, would not be the all-rows forward's mask.
         if isinstance(module, torch.nn.modules.dropout._DropoutNd) and module.training and module.p > 0:
-            return False
+            if not (_CHUNKED_DROPOUT_HEAD and id(module) in lora_dropouts and type(module) is torch.nn.Dropout
+                    and module.p < 1 and "forward" not in module.__dict__):
+                return False
         for hook in module._forward_pre_hooks.values():
             # adapter_names / aLoRA offsets index the original batch and positions, not flattened row chunks
             if getattr(getattr(hook, "func", hook), "__name__", "") in _PER_EXAMPLE_HEAD_HOOKS:
@@ -1000,6 +1007,53 @@ def _module_head_chunkable(lm_head, base, hidden_states, n_targets, scaling):
     return True
 
 
+def _lora_dropout_ids(lm_head):
+    """ids of the dropout modules PEFT LoRA layers apply to their input (lora_dropout[adapter](x))."""
+    ids = set()
+    for module in lm_head.modules():
+        dropouts = getattr(module, "lora_dropout", None)
+        if isinstance(dropouts, torch.nn.ModuleDict):
+            ids.update(id(d) for d in dropouts.values())
+    return ids
+
+
+class _ChunkDropout:
+    """Live nn.Dropout modules of a chunked LoRA head: one mask per module over all labelled rows, drawn before
+    the chunk loop, so every row is dropped as one all-rows forward would drop it (a mask per chunk call would
+    not be). Each chunk's call reads its rows of the mask; the modules' own forward is restored afterwards."""
+
+    def __init__(self, lm_head, n_rows, width, device):
+        self.start = 0
+        self.modules = [
+            m for m in lm_head.modules()
+            if isinstance(m, torch.nn.modules.dropout._DropoutNd) and m.training and m.p > 0
+        ]
+        # Kept with probability 1 - p, as F.dropout; a bool per element.
+        self.masks = [torch.rand((n_rows, width), device = device) >= m.p for m in self.modules]
+
+    def _forward(self, mask, p):
+        def forward(x):
+            rows = mask[self.start:self.start + x.shape[0]]
+            if x.dim() != 2 or rows.shape != x.shape:
+                raise RuntimeError(f"Unsloth: the LM head's lora_dropout saw a {tuple(x.shape)} input, not the "
+                                   f"{tuple(rows.shape)} chunk rows. Set UNSLOTH_CHUNKED_DROPOUT_HEAD=0.")
+            return torch.where(rows, x * (1.0 / (1.0 - p)), x.new_zeros(()))
+        return forward
+
+    def __enter__(self):
+        global _MODULE_HEAD_DROPOUT_CHUNKED_CALLS
+        if self.modules:
+            _MODULE_HEAD_DROPOUT_CHUNKED_CALLS += 1
+        for module, mask in zip(self.modules, self.masks):
+            module.forward = self._forward(mask, float(module.p))
+        return self
+
+    def __exit__(self, *exc):
+        for module in self.modules:
+            module.__dict__.pop("forward", None)
+        return False
+
+
 def _module_head_chunks(hidden, lm_head, keep, targets, divisor, scale, rows, kwargs, params):
     """Chunk loop of _ModuleHeadChunkedCE: (loss, grad of hidden or None, per-param gradient or None)."""
     need_h = hidden.requires_grad
@@ -1007,8 +1061,10 @@ def _module_head_chunks(hidden, lm_head, keep, targets, divisor, scale, rows, kw
     grad_hidden = torch.zeros_like(hidden) if need_h else None
     accum = [None] * len(params)
     loss = None
-    with torch.enable_grad() if need_grad else contextlib.nullcontext():
+    dropout = _ChunkDropout(lm_head, keep.numel(), hidden.shape[-1], hidden.device)
+    with torch.enable_grad() if need_grad else contextlib.nullcontext(), dropout:
         for a in range(0, keep.numel(), rows):
+            dropout.start = a
             index = keep[a:a + rows]
             h = hidden.detach().index_select(0, index).requires_grad_(need_h)
             logits = lm_head(h)
