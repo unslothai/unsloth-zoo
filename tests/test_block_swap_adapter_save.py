@@ -35,7 +35,6 @@ def _load(name, file):
     return mod
 
 
-# block_swap finds its disk tier and codec in sys.modules when it is loaded from file.
 sys.modules.setdefault("unsloth_zoo.block_swap_disk", _load("unsloth_zoo.block_swap_disk", "block_swap_disk.py"))
 sys.modules.setdefault("unsloth_zoo.block_swap_codec", _load("unsloth_zoo.block_swap_codec", "block_swap_codec.py"))
 _bs = _load("block_swap_adapter_save_under_test", "block_swap.py")
@@ -101,7 +100,7 @@ def _model(bias = "none", modules_to_save = None, seed = 0):
     with torch.no_grad():
         for name, p in model.named_parameters():
             if "lora_B" in name:
-                p.normal_()  # a non-zero adapter, so a wrong pick would show
+                p.normal_()
     return model
 
 
@@ -163,7 +162,6 @@ def test_plain_state_dict_and_explicit_state_dict_still_read_the_weights():
     sd = model.state_dict()
     assert _reads(sw) == 2
     _same(ref, sd)
-    # A caller's own state_dict is used as given, so this call reads nothing.
     got = peft.get_peft_model_state_dict(model, state_dict = sd)
     assert _reads(sw) == 2 and all(torch.equal(got[k], v) for k, v in
                                    peft.get_peft_model_state_dict(model).items())
@@ -244,7 +242,8 @@ def test_real_tiers_adapter_save(monkeypatch, tmp_path, tier, bias):
             assert sw.stats()["disk_layers"] >= 3
         else:
             if not sw.compression_stats().get("layers"):
-                pytest.skip("compression off on this host (no Triton decode / host registration)")
+                pytest.skip(reason = "compressed host tier requires a usable codec and pinned host memory")
+        counts = dict.fromkeys(counts, 0)
         model.save_pretrained(str(tmp_path / "swap"))
         assert _sha(tmp_path / "ref") == _sha(tmp_path / "swap")
         touched = counts["disk_views"] + counts["_region_on"]

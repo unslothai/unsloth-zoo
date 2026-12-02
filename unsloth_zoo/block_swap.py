@@ -1245,7 +1245,6 @@ def offload_active():
         return False
 
 
-# Per thread. `left` holds placeholder ids inside a LoRA adapter selection; None otherwise.
 _ADAPTER_SAVE = threading.local()
 
 
@@ -1257,33 +1256,28 @@ def _adapter_save_keeps_no_frozen_weight(model, state_dict, adapter_name):
         from peft.utils import PeftType
     except Exception:
         return False
-    return (config.peft_type == PeftType.LORA and getattr(config, "bias", None) == "none"
-            and not getattr(config, "modules_to_save", None) and getattr(config, "trainable_token_indices", None) is None)
+    return (
+        config.peft_type == PeftType.LORA
+        and getattr(config, "bias", None) == "none"
+        and not getattr(config, "modules_to_save", None)
+        and getattr(config, "trainable_token_indices", None) is None
+    )
 
 
 def _wrap_adapter_state_dict(original):
     @functools.wraps(original)
     def get_peft_model_state_dict(model, state_dict = None, adapter_name = "default", *args, **kwargs):
         prev = getattr(_ADAPTER_SAVE, "left", None)
-        if not _adapter_save_keeps_no_frozen_weight(model, state_dict, adapter_name):
-            _ADAPTER_SAVE.left = None
-            try:
-                return original(model, state_dict, adapter_name, *args, **kwargs)
-            finally:
-                _ADAPTER_SAVE.left = prev
-        left = _ADAPTER_SAVE.left = set()
+        left = set() if _adapter_save_keeps_no_frozen_weight(model, state_dict, adapter_name) else None
+        _ADAPTER_SAVE.left = left
         try:
             out = original(model, state_dict, adapter_name, *args, **kwargs)
+            if left and any(id(v) in left for v in out.values()):
+                _ADAPTER_SAVE.left = None
+                return original(model, state_dict, adapter_name, *args, **kwargs)
+            return out
         finally:
             _ADAPTER_SAVE.left = prev
-        # Any placeholder PEFT kept after all (a base key it selected): select again from real weights.
-        if left and any(id(v) in left for v in out.values()):
-            _ADAPTER_SAVE.left = None
-            try:
-                return original(model, state_dict, adapter_name, *args, **kwargs)
-            finally:
-                _ADAPTER_SAVE.left = prev
-        return out
     get_peft_model_state_dict._unsloth_block_swap = True
     return get_peft_model_state_dict
 
@@ -2358,21 +2352,19 @@ class BlockSwap:
             # Per call: PEFT renames weights after install, and every alias must get the host copy.
             b = self.blocks[i]
             left = getattr(_ADAPTER_SAVE, "left", None)
-            if left is not None:
-                for name, p in module.named_parameters(remove_duplicate = False):
-                    idx = b.index.get(id(p))
-                    if idx is not None and prefix + name in state_dict:
-                        state_dict[prefix + name] = b.empties[idx]
-                        left.add(id(b.empties[idx]))
-                return
-            # Other callers get real values: PEFT picks biases, modules_to_save and embeddings from this dict.
             host = None if (b.compressed() or b.disk is not None) else b.host
+            use_placeholders = left is not None and host is None
             for name, p in module.named_parameters(remove_duplicate = False):
                 idx = b.index.get(id(p))
                 if idx is not None and prefix + name in state_dict:
-                    if host is None:
-                        host = b.host_views()
-                    state_dict[prefix + name] = host[idx]
+                    if use_placeholders:
+                        value = b.empties[idx]
+                        left.add(id(value))
+                    else:
+                        if host is None:
+                            host = b.host_views()
+                        value = host[idx]
+                    state_dict[prefix + name] = value
         return hook
 
     @_opaque
