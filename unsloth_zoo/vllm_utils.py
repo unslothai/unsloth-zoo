@@ -6253,10 +6253,8 @@ def _vllm_gdn_reads_ssm_dtype():
 
 
 def _vllm_prefix_caching(enable_prefix_caching):
-    """The caller's prefix caching choice, turned off only where it cannot work. Prefix caching fails on CUDA compute
-    capability below 7.5 (V100, Titan X; https://github.com/huggingface/trl/issues/2798). ROCm and XPU keep the
-    caller's value: an explicit False is never turned back on."""
-    if DEVICE_TYPE == "cuda" and enable_prefix_caching:
+    """Caller's choice; off on CUDA below sm75 (https://github.com/huggingface/trl/issues/2798), even for None."""
+    if DEVICE_TYPE == "cuda":
         major_version, minor_version = torch.cuda.get_device_capability(get_target_device())
         if (major_version < 7) or (major_version == 7 and minor_version < 5):
             print("Unsloth: Your GPU does not support prefix caching - will disable!")

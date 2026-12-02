@@ -35,7 +35,7 @@ def _caps(monkeypatch, cap):
 
 
 @pytest.mark.parametrize("device", ["hip", "xpu"])
-@pytest.mark.parametrize("asked", [False, True])
+@pytest.mark.parametrize("asked", [False, True, None])
 def test_rocm_and_xpu_keep_the_callers_choice(monkeypatch, device, asked):
     monkeypatch.setattr(vllm_utils, "DEVICE_TYPE", device)
     _caps(monkeypatch, (9, 0))
@@ -45,6 +45,8 @@ def test_rocm_and_xpu_keep_the_callers_choice(monkeypatch, device, asked):
 @pytest.mark.parametrize("cap, asked, want", [
     ((7, 0), True, False),   # V100: prefix caching fails
     ((7, 0), False, False),
+    ((7, 0), None, False),   # None would fall to vLLM's default (on)
+    ((9, 0), None, None),
     ((7, 5), True, True),
     ((9, 0), False, False),  # an explicit False is kept
     ((9, 0), True, True),
