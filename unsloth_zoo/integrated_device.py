@@ -213,13 +213,10 @@ def _amdgpu_sysfs_vram_total(props, root = "/sys/class/drm"):
     return found[0][1] if len(found) == 1 else None
 
 
-def _windows_hidden_memory():
-    """Installed RAM minus what Windows can use, i.e. the carve-out (plus firmware reservations), or None."""
+def _windows_memory_status():
+    """kernel32 GlobalMemoryStatusEx (MEMORYSTATUSEX), or None off Windows or on failure."""
     try:
         import ctypes
-        installed_kib = ctypes.c_ulonglong(0)
-        if not ctypes.windll.kernel32.GetPhysicallyInstalledSystemMemory(ctypes.byref(installed_kib)):
-            return None
 
         class _MemoryStatusEx(ctypes.Structure):
             _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
@@ -229,7 +226,20 @@ def _windows_hidden_memory():
                         ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
         status = _MemoryStatusEx()
         status.dwLength = ctypes.sizeof(_MemoryStatusEx)
-        if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+        return status if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)) else None
+    except Exception:
+        return None
+
+
+def _windows_hidden_memory():
+    """Installed RAM minus what Windows can use, i.e. the carve-out (plus firmware reservations), or None."""
+    try:
+        import ctypes
+        installed_kib = ctypes.c_ulonglong(0)
+        if not ctypes.windll.kernel32.GetPhysicallyInstalledSystemMemory(ctypes.byref(installed_kib)):
+            return None
+        status = _windows_memory_status()
+        if status is None:
             return None
         return max(int(installed_kib.value) * 1024 - int(status.ullTotalPhys), 0)
     except Exception:

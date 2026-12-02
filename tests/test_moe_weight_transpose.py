@@ -1,0 +1,197 @@
+# Unsloth Zoo - Utilities for Unsloth
+# Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as published
+# by the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+"""transpose_expert_bank must equal transpose(-2, -1).contiguous() bit for bit, values, strides and gradients."""
+
+import pytest
+import torch
+
+from unsloth_zoo.temporary_patches import moe_weight_transpose as mwt
+
+_GPU = torch.cuda.is_available() and mwt.triton is not None
+
+
+def _reset():
+    for key in mwt.MOE_WEIGHT_TRANSPOSE_STATS:
+        mwt.MOE_WEIGHT_TRANSPOSE_STATS[key] = 0
+    mwt._TRITON_TRANSPOSE_FAILED.clear()
+
+
+def test_cpu_bank_keeps_the_torch_copy(monkeypatch):
+    monkeypatch.setenv("UNSLOTH_MOE_TRITON_TRANSPOSE", "1")
+    _reset()
+    w = torch.randn(3, 5, 7)
+    out = mwt.transpose_expert_bank(w)
+    assert torch.equal(out, w.transpose(-2, -1).contiguous()) and out.is_contiguous()
+    assert mwt.MOE_WEIGHT_TRANSPOSE_STATS == {"triton": 0, "torch": 1}
+
+
+def test_already_output_major_storage_is_not_copied():
+    _reset()
+    w = torch.randn(2, 6, 4).transpose(-2, -1)
+    out = mwt.transpose_expert_bank(w)
+    assert out.data_ptr() == w.data_ptr()
+
+
+def test_env_choice(monkeypatch):
+    monkeypatch.delenv("UNSLOTH_MOE_TRITON_TRANSPOSE", raising = False)
+    assert mwt._env_choice() is None
+    monkeypatch.setenv("UNSLOTH_MOE_TRITON_TRANSPOSE", "0")
+    assert mwt._env_choice() is False
+    monkeypatch.setenv("UNSLOTH_MOE_TRITON_TRANSPOSE", "1")
+    assert mwt._env_choice() is True
+
+
+@pytest.mark.skipif(not _GPU, reason = "needs a CUDA / HIP GPU and Triton")
+@pytest.mark.parametrize("rocm", [False, True])
+def test_default_is_rocm_only(monkeypatch, rocm):
+    monkeypatch.delenv("UNSLOTH_MOE_TRITON_TRANSPOSE", raising = False)
+    monkeypatch.setattr(mwt, "is_rocm_torch", lambda torch_mod = None: rocm)
+    assert mwt._triton_transpose_applies(torch.empty(2, 32, 48, device = "cuda")) is rocm
+
+
+def test_failed_launch_falls_back(monkeypatch):
+    monkeypatch.setattr(mwt, "_triton_transpose_applies", lambda w: True)
+
+    def boom(w):
+        raise RuntimeError("no backend")
+
+    monkeypatch.setattr(mwt, "_launch", boom)
+    _reset()
+    w = torch.randn(2, 3, 4)
+    out = mwt.transpose_expert_bank(w)
+    assert torch.equal(out, w.transpose(-2, -1).contiguous())
+    assert mwt.MOE_WEIGHT_TRANSPOSE_STATS["torch"] == 1 and w.device in mwt._TRITON_TRANSPOSE_FAILED
+    _reset()
+
+
+def test_oom_is_not_swallowed(monkeypatch):
+    monkeypatch.setattr(mwt, "_triton_transpose_applies", lambda w: True)
+
+    def oom(w):
+        raise torch.cuda.OutOfMemoryError("oom")
+
+    monkeypatch.setattr(mwt, "_launch", oom)
+    _reset()
+    with pytest.raises(torch.cuda.OutOfMemoryError):
+        mwt.transpose_expert_bank(torch.randn(2, 3, 4))
+    assert not mwt._TRITON_TRANSPOSE_FAILED
+
+
+@pytest.mark.skipif(not _GPU, reason = "needs a CUDA / HIP GPU and Triton")
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+@pytest.mark.parametrize("shape", [(8, 256, 384), (3, 48, 80), (2, 17, 33), (1, 3, 64)])
+def test_gpu_bitwise_equal(monkeypatch, dtype, shape):
+    monkeypatch.setenv("UNSLOTH_MOE_TRITON_TRANSPOSE", "1")
+    _reset()
+    w = torch.randn(*shape, device = "cuda").to(dtype)
+    out = mwt.transpose_expert_bank(w)
+    ref = w.transpose(-2, -1).contiguous()
+    assert out.shape == ref.shape and out.stride() == ref.stride() and out.dtype == ref.dtype
+    assert torch.equal(out.view(torch.int8 if dtype != torch.float32 else torch.int32).view(-1),
+                       ref.view(torch.int8 if dtype != torch.float32 else torch.int32).view(-1))
+    assert mwt.MOE_WEIGHT_TRANSPOSE_STATS["triton"] == 1
+
+
+@pytest.mark.skipif(not _GPU, reason = "needs a CUDA / HIP GPU and Triton")
+def test_gpu_strided_source_keeps_aten_and_kill_switch(monkeypatch):
+    big = torch.randn(4, 96, 160, device = "cuda", dtype = torch.bfloat16)
+    monkeypatch.setenv("UNSLOTH_MOE_TRITON_TRANSPOSE", "1")
+    _reset()
+    w = big[:, 16:80, :128]
+    assert torch.equal(mwt.transpose_expert_bank(w), w.transpose(-2, -1).contiguous())
+    assert mwt.MOE_WEIGHT_TRANSPOSE_STATS == {"triton": 0, "torch": 1}
+    _reset()
+    assert torch.equal(mwt.transpose_expert_bank(big), big.transpose(-2, -1).contiguous())
+    assert mwt.MOE_WEIGHT_TRANSPOSE_STATS == {"triton": 1, "torch": 0}
+    monkeypatch.setenv("UNSLOTH_MOE_TRITON_TRANSPOSE", "0")
+    _reset()
+    assert torch.equal(mwt.transpose_expert_bank(big), big.transpose(-2, -1).contiguous())
+    assert mwt.MOE_WEIGHT_TRANSPOSE_STATS == {"triton": 0, "torch": 1}
+
+
+@pytest.mark.skipif(not _GPU, reason = "needs a CUDA / HIP GPU and Triton")
+def test_gpu_gradient_matches_torch(monkeypatch):
+    monkeypatch.setenv("UNSLOTH_MOE_TRITON_TRANSPOSE", "1")
+    base = torch.randn(4, 64, 96, device = "cuda", dtype = torch.bfloat16)
+    g = torch.randn(4, 96, 64, device = "cuda", dtype = torch.bfloat16)
+    grads = []
+    for fn in (mwt.transpose_expert_bank, lambda t: t.transpose(-2, -1).contiguous()):
+        w = base.clone().requires_grad_(True)
+        (fn(w).float() * g.float()).sum().backward()
+        grads.append(w.grad)
+    assert torch.equal(grads[0], grads[1]) and grads[0].stride() == grads[1].stride()
+
+
+def _spy_launch(monkeypatch):
+    calls = []
+
+    def launch(w):
+        calls.append(w.shape)
+        return torch.empty(w.shape[0], w.shape[2], w.shape[1], dtype = w.dtype, device = w.device)
+
+    monkeypatch.setattr(mwt, "_triton_transpose_applies", lambda w: True)
+    monkeypatch.setattr(mwt, "_launch", launch)
+    _reset()
+    return calls
+
+
+def test_make_fx_records_the_torch_copy(monkeypatch):
+    from torch.fx.experimental.proxy_tensor import make_fx
+    calls = _spy_launch(monkeypatch)
+    gm = make_fx(mwt.transpose_expert_bank)(torch.randn(2, 3, 5))
+    assert calls == []
+    w = torch.randn(2, 3, 5)
+    assert torch.equal(gm(w), w.transpose(-2, -1).contiguous())
+    _reset()
+
+
+def test_jit_trace_records_the_torch_copy(monkeypatch):
+    calls = _spy_launch(monkeypatch)
+    traced = torch.jit.trace(mwt.transpose_expert_bank, (torch.randn(2, 3, 5),), check_trace = False)
+    assert calls == [] and not mwt._TRITON_TRANSPOSE_FAILED
+    w = torch.randn(2, 3, 5)
+    assert torch.equal(traced(w), w.transpose(-2, -1).contiguous())
+    _reset()
+
+
+def test_functorch_transform_takes_the_torch_copy(monkeypatch):
+    calls = _spy_launch(monkeypatch)
+    w = torch.randn(4, 2, 3, 5)
+    out = torch.vmap(mwt.transpose_expert_bank)(w)
+    assert calls == [] and torch.equal(out, w.transpose(-2, -1).contiguous())
+    _reset()
+
+
+def test_device_context_still_launches(monkeypatch):
+    calls = _spy_launch(monkeypatch)
+    with torch.device("cpu"):
+        mwt.transpose_expert_bank(torch.randn(2, 3, 5))
+    assert calls == [(2, 3, 5)]
+    _reset()
+
+
+@pytest.mark.skipif(not _GPU, reason = "needs a CUDA / HIP GPU and Triton")
+def test_negative_view_takes_the_torch_copy(monkeypatch):
+    monkeypatch.setenv("UNSLOTH_MOE_TRITON_TRANSPOSE", "1")
+    _reset()
+    src = torch.randn(2, 32, 48, device = "cuda")
+    w = torch._neg_view(src)
+    assert w.is_neg() and not mwt._triton_transpose_applies(w)
+    out = mwt.transpose_expert_bank(w)
+    assert torch.equal(out, (-src).transpose(-2, -1).contiguous())
+    assert mwt.MOE_WEIGHT_TRANSPOSE_STATS == {"triton": 0, "torch": 1}
+    _reset()

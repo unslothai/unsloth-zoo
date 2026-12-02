@@ -36,7 +36,7 @@ from unsloth_zoo.private_staging import keep_mode, precreate_private_temp
 from .runtime import available_ram, cpu_bf16_supported, cpu_bnb_4bit_supported, patch_bnb_cpu_dequant_4bit
 from .fp16_decode import fp16_decode, fp16_decode_wanted, release_fp16_decode
 from .ops import (
-    Bf16StoredLinear, _plain_lm_head, patch_causal_conv1d_fallback, patch_chunked_causal_lm_loss, set_bf16_stored_dtype,
+    Bf16StoredLinear, _inner_model_name, patch_causal_conv1d_fallback, patch_chunked_causal_lm_loss, set_bf16_stored_dtype,
     patch_cpu_router_aux_ga,
     store_frozen_linears_in_bf16,
 )
@@ -507,8 +507,9 @@ def _resolve_dtype(dtype):
 
 def _compile_layers(model):
     """torch.compile (Inductor C++) per decoder layer: one graph reused by every layer."""
-    inner = getattr(model, getattr(model, "base_model_prefix", "model"), None)
-    layers = getattr(inner, "layers", None)
+    # transformers 4.x Gemma 3 text declares base_model_prefix "language_model" but keeps its decoder in `model`.
+    name = _inner_model_name(model)
+    layers = getattr(getattr(model, name, None), "layers", None) if name is not None else None
     if layers is None:
         return 0
     dynamic = os.environ.get("UNSLOTH_CPU_COMPILE_DYNAMIC", "1") == "1"
@@ -854,8 +855,9 @@ def _cpu_compile_unavailable():
             pass
 
 
-# Checked compiled vs eager in fp32 (tiny Llama / Mistral / Qwen2 / Qwen3 / Phi-3 / Gemma / OLMo-2, SmolLM2-135M).
-_CPU_COMPILE_MODEL_TYPES = frozenset(("llama", "mistral", "qwen2", "qwen3", "phi3", "gemma", "olmo2"))
+# Compiled == eager in fp32 and >= ~7% faster per LoRA step. Gemma 2, Granite, GLM etc. match but save less;
+# OLMo, Helium, Apertus and Seed-OSS do not match eager.
+_CPU_COMPILE_MODEL_TYPES = frozenset(("llama", "mistral", "qwen2", "qwen3", "phi3", "gemma", "olmo2", "gemma3_text"))
 
 
 def _parallel_kernel_builds():
@@ -904,9 +906,8 @@ def compile_cpu_layers(model, explicit = False):
 
 
 def _cpu_compile_wanted(model):
-    """"explicit" for UNSLOTH_CPU_COMPILE=1, "auto" for the dense architectures whose compiled layers were checked
-    against eager (fp32 loss equal, gradients within 1e-6 relative; ~24% less CPU time per step after a one-off
-    compile), None otherwise or for UNSLOTH_CPU_COMPILE=0. Quantized models stay eager (bitsandbytes ops)."""
+    """"explicit" for UNSLOTH_CPU_COMPILE=1, "auto" for the checked dense architectures, None otherwise, on Windows,
+    for quantized models or UNSLOTH_CPU_COMPILE=0."""
     value = os.environ.get("UNSLOTH_CPU_COMPILE", "").strip().lower()
     if value in ("1", "true", "yes", "on"):
         return "explicit"
@@ -916,13 +917,36 @@ def _cpu_compile_wanted(model):
     if getattr(config, "quantization_config", None) is not None or getattr(model, "is_loaded_in_4bit", False) \
             or getattr(model, "is_loaded_in_8bit", False):
         return None
+    if _windows_host():
+        return None
     text = getattr(config, "get_text_config", lambda: config)()
     if getattr(text, "model_type", None) not in _CPU_COMPILE_MODEL_TYPES:
         return None
     try:
-        return "auto" if _plain_lm_head(model) else None
+        return "auto" if _dense_decoder(model, text) else None
     except Exception:
         return None
+
+
+def _windows_host():
+    """MSVC-built compiled layers made LoRA steps slower on Windows, so auto mode stays eager there."""
+    return sys.platform == "win32"
+
+
+def _dense_decoder(model, text):
+    """Decoder layers at <inner>.layers, no MoE router, no dropout (compiled and eager draw different masks)."""
+    if getattr(text, "output_router_logits", False) or any(getattr(text, name, None) for name in (
+            "num_experts", "num_local_experts", "n_routed_experts", "moe_num_experts")):
+        return False
+    for name in ("attention_dropout", "hidden_dropout", "residual_dropout", "embedding_dropout", "resid_pdrop",
+                 "attn_pdrop", "embd_pdrop", "dropout"):
+        try:
+            if float(getattr(text, name, 0.0) or 0.0) > 0:
+                return False
+        except (TypeError, ValueError):
+            pass
+    name = _inner_model_name(model)
+    return name is not None and getattr(getattr(model, name), "layers", None) is not None
 
 
 def _non_reentrant_checkpointing_on(model):
@@ -947,8 +971,8 @@ def _disable_bnb_cpu_weight_packing(model):
 
 
 def _cpu_lora_dtype(lora_dtype):
-    """None / float32 keep float32 adapters. bfloat16 is refused: the CPU trainers lack the GPU route's
-    stochastic rounding, so small updates would round away."""
+    """None / float32 -> None (float32 adapters). bfloat16 relies on the CPU AdamW's stochastic rounding: refused
+    when it is turned off, since round to nearest drops small updates."""
     if lora_dtype is None:
         return None
     value = lora_dtype
@@ -958,12 +982,27 @@ def _cpu_lora_dtype(lora_dtype):
     if value == torch.float32:
         return None
     if value == torch.bfloat16:
-        raise ValueError(
-            "Unsloth: lora_dtype = torch.bfloat16 is not supported on the CPU backend: bfloat16 adapters need the GPU "
-            "trainer's stochastic rounding, without which small updates are lost. Leave lora_dtype unset (float32 "
-            "adapters) on CPU."
-        )
+        from .stochastic_rounding import cpu_bf16_stochastic_rounding_enabled
+        if not cpu_bf16_stochastic_rounding_enabled():
+            raise ValueError(
+                "Unsloth: lora_dtype = torch.bfloat16 on CPU needs stochastically rounded AdamW updates, which "
+                "UNSLOTH_BF16_STOCHASTIC_ROUNDING=0 turns off; round to nearest would drop small updates. Unset it "
+                "or leave lora_dtype unset (float32 adapters)."
+            )
+        return torch.bfloat16
     raise ValueError(f"Unsloth: lora_dtype must be None, torch.float32 or torch.bfloat16, not {lora_dtype!r}.")
+
+
+def _cast_lora_adapters(model, dtype):
+    """In place (same Parameter objects, so an optimizer holding them stays valid)."""
+    count = 0
+    for name, param in model.named_parameters():
+        if param.requires_grad and param.is_floating_point() and param.dtype != dtype and \
+                any(key in name for key in (".lora_A.", ".lora_B.", ".lora_embedding_A.", ".lora_embedding_B.",
+                                            ".lora_magnitude_vector.")):
+            param.data = param.data.to(dtype)
+            count += 1
+    return count
 
 
 class FastCPUModel:
@@ -1298,7 +1337,7 @@ class FastCPUModel:
         from peft import LoraConfig, PeftModel, get_peft_model
 
         # Raises before PEFT touches the model.
-        _cpu_lora_dtype(kwargs.pop("lora_dtype", None))
+        lora_dtype = _cpu_lora_dtype(kwargs.pop("lora_dtype", None))
         if isinstance(model, PeftModel):
             # Reloaded LoRA checkpoint: a second get_peft_model would reset the saved adapter weights.
             _print("this model already has LoRA adapters, keeping them.")
@@ -1376,6 +1415,15 @@ class FastCPUModel:
             model.enable_input_require_grads()
         peft_model = get_peft_model(model, config)
         _frozen_bf16_for(peft_model, training = True)  # after PEFT froze the base weights
+        if lora_dtype is not None:
+            weights = next((p for p in model.parameters() if p.is_floating_point()), None)
+            if weights is None or weights.dtype != lora_dtype:
+                _print(f"lora_dtype = {lora_dtype} needs a model loaded in that dtype (it is "
+                       f"{getattr(weights, 'dtype', None)}), keeping float32 adapters.")
+            else:
+                _cast_lora_adapters(peft_model, lora_dtype)
+                # The trainer upcasts them again if its optimizer cannot round stochastically.
+                peft_model._unsloth_cpu_lora_dtype = lora_dtype
         if max_seq_length is not None:
             peft_model.max_seq_length = max_seq_length
         FastCPUModel._attach(peft_model)
@@ -1570,6 +1618,65 @@ def _fp32_rollout_fits(model, rows = None, new_tokens = None):
     return available is not None and extra * _local_world_size() <= _FP32_ROLLOUT_RAM_SHARE * available
 
 
+# Train-mode rollouts of float32 weights under bf16 CPU autocast with the cast cache off (_disable_cpu_autocast_cache)
+# cast every projection to bf16 per decoded token; cast each once per rollout instead (same rounding, same tokens).
+ROLLOUT_BF16_CACHE_ENGAGED = [0]
+_ROLLOUT_BF16_CACHE_MIN_NUMEL = 1 << 16  # LoRA adapters keep the per-call cast
+
+
+def _rollout_bf16_cache_linears(model):
+    if os.environ.get("UNSLOTH_CPU_ROLLOUT_BF16_CACHE", "1") == "0" or not isinstance(model, torch.nn.Module):
+        return []
+    if not cpu_bf16_supported():
+        return []
+    # Stock nn.Linear.forward only: subclasses (Falcon's matmul + bias, Llama4 / PhiMoE routers returning tuples)
+    # and instance-patched forwards would change output.
+    linears = [m for m in model.modules()
+               if isinstance(m, torch.nn.Linear) and type(m).forward is torch.nn.Linear.forward
+               and "forward" not in m.__dict__
+               and isinstance(getattr(m, "weight", None), torch.Tensor) and m.weight.dtype == torch.float32
+               and m.weight.device.type == "cpu" and m.weight.numel() >= _ROLLOUT_BF16_CACHE_MIN_NUMEL]
+    if not linears:
+        return []
+    extra = 2 * sum(m.weight.numel() for m in {id(m.weight): m for m in linears}.values())
+    available = available_ram()
+    from .runtime import _local_world_size
+    if available is None or extra * _local_world_size() > _FP32_ROLLOUT_RAM_SHARE * available:
+        return []
+    return linears
+
+
+def _bf16_cached_linear_forward(module, cache, input):
+    if not torch.is_grad_enabled() and torch.is_autocast_enabled("cpu") and \
+            torch.get_autocast_dtype("cpu") == torch.bfloat16 and module.weight.dtype == torch.float32:
+        weight = cache.get(module)
+        if weight is None:
+            weight = cache[module] = module.weight.detach().to(torch.bfloat16)
+        return torch.nn.functional.linear(input, weight, module.bias)
+    return torch.nn.Linear.forward(module, input)
+
+
+@contextlib.contextmanager
+def _rollout_bf16_weight_cache(model):
+    linears = _rollout_bf16_cache_linears(model)
+    if not linears:
+        yield 0
+        return
+    cache = {}
+    patched = []
+    try:
+        for m in linears:
+            m.forward = functools.partial(_bf16_cached_linear_forward, m, cache)
+            patched.append(m)
+        yield len(patched)
+    finally:
+        for m in patched:
+            m.__dict__.pop("forward", None)
+        if cache:
+            ROLLOUT_BF16_CACHE_ENGAGED[0] += 1
+        cache.clear()
+
+
 def _frozen_bf16_for(model, training):
     """Default frozen bf16 storage is for training only: generation upcasts the weights to fp32 (decode speed), and
     training stores them in bf16 again (half their RAM). UNSLOTH_CPU_FROZEN_BF16=1 keeps bf16 throughout."""
@@ -1623,11 +1730,15 @@ def _unpack_encoding_generate(generate):
                     restore = set_bf16_stored_dtype(self, torch.float32, frozen_only = True) > 0
             set_stance = getattr(torch.compiler, "set_stance", None)
             modules = self.modules() if isinstance(self, torch.nn.Module) else ()
-            if set_stance is not None and any(getattr(m, "_compiled_call_impl", None) is not None for m in modules):
-                # Layers compiled for training would recompile per layer against the KV cache, up to the limit.
-                with set_stance("force_eager"):
-                    return generate(self, *args, **kwargs)
-            return generate(self, *args, **kwargs)
+            # Train-mode rollouts of float32 weights: cast each projection to bf16 once, not per decoded token.
+            weight_cache = _rollout_bf16_weight_cache(self) if isinstance(self, torch.nn.Module) and self.training \
+                else contextlib.nullcontext()
+            with weight_cache:
+                if set_stance is not None and any(getattr(m, "_compiled_call_impl", None) is not None for m in modules):
+                    # Layers compiled for training would recompile per layer against the KV cache, up to the limit.
+                    with set_stance("force_eager"):
+                        return generate(self, *args, **kwargs)
+                return generate(self, *args, **kwargs)
         finally:
             if decode16 is not None:
                 decode16.__exit__(None, None, None)

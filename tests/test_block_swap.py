@@ -518,15 +518,42 @@ def test_partial_pinning_is_announced(capsys):
     if not torch.cuda.is_available():
         print("[SKIP] CUDA not available")
         return
-    budget = _mod._pin_budget
-    _mod._pin_budget = lambda: 0
+    budget, swaps = _mod._pin_budget, _mod._host_swaps
+    _mod._pin_budget, _mod._host_swaps = (lambda: 0), (lambda: True)
     try:
         sw = BlockSwap(_linear_tail(), 3, prefetch_depth = 1)
     finally:
-        _mod._pin_budget = budget
+        _mod._pin_budget, _mod._host_swaps = budget, swaps
     assert sw.pinned_bytes == 0
     assert "offload_layers pinned 0.0 of" in capsys.readouterr().out
     sw.remove()
+
+
+def test_resident_arena_is_pinned_without_swap(capsys):
+    # No swap: the packed arena is already counted as used, so a host with no spare RAM still pins every block.
+    if not torch.cuda.is_available():
+        print("[SKIP] CUDA not available")
+        return
+    if os.environ.get("UNSLOTH_DISABLE_PINNED_MEMORY", "0") == "1":
+        print("[SKIP] pinned memory disabled")
+        return
+    budget, swaps = _mod._pin_budget, _mod._host_swaps
+    _mod._pin_budget, _mod._host_swaps = (lambda: 0), (lambda: False)
+    try:
+        sw = BlockSwap(_linear_tail(), 3, prefetch_depth = 1)
+    finally:
+        _mod._pin_budget, _mod._host_swaps = budget, swaps
+    assert sw.pinned_bytes == sw.host_bytes() > 0
+    assert all(b.host[0].is_pinned() for b in sw.blocks)
+    assert "offload_layers pinned" not in capsys.readouterr().out
+    _mod._pin_budget, _mod._host_swaps = (lambda: -(1 << 40)), (lambda: False)
+    try:
+        sw2 = BlockSwap(_linear_tail(), 3, prefetch_depth = 1)
+    finally:
+        _mod._pin_budget, _mod._host_swaps = budget, swaps
+    assert sw2.pinned_bytes == 0
+    sw.remove()
+    sw2.remove()
 
 
 def test_chunked_fallback_when_registration_is_unavailable():
@@ -771,13 +798,17 @@ def test_reserve_estimate_scales_with_tokens():
     assert estimate_training_reserve_bytes(cfg, 2048, safety_bytes = 0) == one + one // 16
 
 
-def test_pool_bytes_gives_equal_size_blocks_of_different_shapes_a_pool_each():
+def test_pool_bytes_shares_one_pool_across_layouts_unless_disabled(monkeypatch):
     a = [((64, 64), torch.bfloat16)]
     b = [((32, 128), torch.bfloat16)]
     sigs = [_mod._layer_signature([("w", torch.empty(s, dtype = d, device = "meta"))]) for (s, d), in (a, b, a, b)]
     assert sigs[0] != sigs[1]
-    assert _mod._pool_bytes([10] * 4, 2, sigs) == 4 * 10
+    assert _mod._pool_bytes([10] * 4, 2, sigs) == 3 * 10
     assert _mod._pool_bytes([10] * 4, 2, [sigs[0]] * 4) == 3 * 10
+    # A lone large layer keeps its own pool: sharing would size every slab for it.
+    assert _mod._pool_bytes([100, 10, 10, 10], 2, [sigs[1], sigs[0], sigs[0], sigs[0]]) == 100 + 3 * 10
+    monkeypatch.setenv("UNSLOTH_OFFLOAD_SHARED_SLOTS", "0")
+    assert _mod._pool_bytes([10] * 4, 2, sigs) == 4 * 10
 
 
 def test_auto_swap_indices_takes_only_the_shortfall():
@@ -918,11 +949,11 @@ def test_load_layers_to_host_restores_what_it_patched():
     core = _core_model_loading_or_none()
     mu = importlib.import_module("transformers.modeling_utils")
     before = (getattr(core, "set_param_for_module", None), getattr(mu, "caching_allocator_warmup", None),
-              os.environ.get("HF_DEACTIVATE_ASYNC_LOAD"))
+              getattr(mu, "dispatch_model", None), os.environ.get("HF_DEACTIVATE_ASYNC_LOAD"))
     with _mod.load_layers_to_host(1):
         assert os.environ.get("HF_DEACTIVATE_ASYNC_LOAD") == "1"
     after = (getattr(core, "set_param_for_module", None), getattr(mu, "caching_allocator_warmup", None),
-             os.environ.get("HF_DEACTIVATE_ASYNC_LOAD"))
+             getattr(mu, "dispatch_model", None), os.environ.get("HF_DEACTIVATE_ASYNC_LOAD"))
     assert before == after
 
 
@@ -2708,3 +2739,47 @@ def test_remove_unwraps_a_swap_wrapper_under_routing_replay():
     sw.remove()
     assert layers[0]._gradient_checkpointing_func is outer and outer._unsloth_replay_checkpoint is orig
     layers[0](torch.ones(2, 4, requires_grad = True)).sum().backward()   # no stale swap controller runs
+
+
+def test_shared_pool_never_grows_one_card_of_a_split_layer():
+    # depth 2: sharing would grow GPU 0 from 106 to 300 bytes, so no sharing.
+    class _B:
+        def __init__(self, sig, sizes):
+            self.sig, self.sizes = sig, sizes
+
+    d0, d1 = torch.device("cuda", 0), torch.device("cuda", 1)
+    blocks = [_B("a", {d0: 100, d1: 1})] + [_B("b", {d0: 1, d1: 1000})] * 3 + [_B("c", {d0: 1, d1: 1000})] * 3
+    sw = _mod.BlockSwap.__new__(_mod.BlockSwap)
+    sw.blocks, sw.depth = blocks, 2
+    sw._plan_pools()
+    assert not sw._slabs and all(b.pkey == b.sig for b in blocks)
+    for b in blocks[1:]:
+        b.sizes = {d0: 100, d1: 1000}
+    blocks[0].sizes = {d0: 100, d1: 1000}
+    sw._plan_pools()
+    assert len(sw._slabs) == 1 and len({b.pkey for b in blocks}) == 1
+
+
+def test_load_layers_to_host_keeps_moved_layers_out_of_a_one_device_dispatch(monkeypatch):
+    mu = importlib.import_module("transformers.modeling_utils")
+    seen = []
+
+    def dispatch(model, device_map = None, **kwargs):
+        model.to(torch.float64)
+        seen.append({n: p.dtype for n, p in model.named_parameters()})
+        model.to(torch.float32)
+    monkeypatch.setattr(mu, "dispatch_model", dispatch, raising = False)
+    model = _PerLayerTableModel()
+    with _mod.load_layers_to_host(2) as state:
+        state.bind(model)
+        moved = state.indices[0]
+        state.done.add(moved)
+        state.embeddings.append(model.per_layer)
+        mu.dispatch_model(model, device_map = {"": 0})
+        held = {f"layers.{moved}.weight", f"layers.{moved}.bias", "per_layer.weight"}
+        assert {n for n, d in seen[-1].items() if d == torch.float32} == held
+        mu.dispatch_model(model, device_map = {"layers.0": 0, "layers.1": 1})
+        assert all(d == torch.float64 for d in seen[-1].values())
+        mu.dispatch_model(model, device_map = {"": "cpu"})
+        assert all(d == torch.float64 for d in seen[-1].values())
+    assert "_apply" not in model.layers[moved].__dict__ and "_apply" not in model.per_layer.__dict__

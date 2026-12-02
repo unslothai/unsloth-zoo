@@ -18,6 +18,7 @@
 Decode is one fp32 rounding, matching ``nvfp4_dequantize`` / the MXFP8 scale-grid decode, so it is bitwise equal to dense.
 """
 
+import copy
 import os
 
 import torch
@@ -383,6 +384,19 @@ class _PackedExpertParam(torch.nn.Parameter):
         counts = None if token_counts is None else token_counts
         return self._decode(self.data[start:end], scales[start:end], g, dtype or self.packed_dtype, transpose, counts)
 
+    def dequantize_experts_by_id(self, experts, dtype = None, transpose = None, token_counts = None):
+        """``dequantize_experts`` for the ids ``experts`` (in that order), decoding only their gathered packed bytes."""
+        scales, glob = self._companions()
+        transpose = self.packed_transposed if transpose is None else bool(transpose)
+        E = self.data.shape[0]
+        experts = experts.to(self.device)
+        if scales is not None and scales.dim() > 0 and scales.shape[0] == E:
+            scales = scales.index_select(0, experts)
+        if glob is not None and glob.numel() and glob.numel() % E == 0:
+            glob = glob.reshape(E, -1).index_select(0, experts)
+        return self._decode(self.data.index_select(0, experts), scales, glob, dtype or self.packed_dtype, transpose,
+                            token_counts)
+
     def nbytes_packed(self):
         total = self.data.numel() * self.data.element_size() + self.packed_scales.numel() * self.packed_scales.element_size()
         if self.packed_global is not None:
@@ -394,6 +408,10 @@ class _PackedExpertParam(torch.nn.Parameter):
         # copy = (compressed-tensors' offload passes it on the first forward of a compressed checkpoint).
         copy = bool(kwargs.pop("copy", False))
         device, _, non_blocking, _ = torch._C._nn._parse_to(*args, **kwargs)
+        if self.data.dim() != 3:
+            # Evicted by offload_layers: an empty placeholder whose bytes the swapper's host copy holds and places.
+            # A rebuild would refuse it (Trainer's model.to("cuda") compares unequal to a cuda:0 stack).
+            return self
         same = device is None or torch.device(device) == self.device
         if same and not copy:
             return self
@@ -411,21 +429,35 @@ class _PackedExpertParam(torch.nn.Parameter):
                 f"Unsloth: cannot copy {type(src).__name__} into a packed {self.packed_format} expert stack: its "
                 "scales would be left stale. Load a state_dict taken from a packed model."
             )
-        if src.packed_transposed != self.packed_transposed or src.packed_scales.shape != self.packed_scales.shape:
+        if src.packed_transposed != self.packed_transposed or src.packed_scales.shape != self.packed_scales.shape \
+                or src._layout() != self._layout():
+            # Same bytes can be different encodings (IQ4_NL vs Q4_0 blocks), so compare _layout() too.
             raise RuntimeError(f"Unsloth: {self.packed_format} expert stacks with different layouts cannot be copied")
         torch.Tensor.copy_(self, src, non_blocking = non_blocking)
-        self.packed_scales = src.packed_scales.to(self.device, non_blocking = non_blocking, copy = True)
+        # Copy in place when possible: a detached snapshot shares these tensors and must see the new scales.
+        self.packed_scales = _copy_companion(self.packed_scales, src.packed_scales, self.device, non_blocking)
         if src.packed_global is not None:
-            self.packed_global = src.packed_global.to(self.device, non_blocking = non_blocking, copy = True)
+            self.packed_global = _copy_companion(self.packed_global, src.packed_global, self.device, non_blocking)
         self.packed_dtype = src.packed_dtype
         self.packed_global_mode = src.packed_global_mode
         return self
 
+    def _layout(self):
+        return {k: v for k, v in self._init_kwargs().items()
+                if k not in ("packed_dtype", "packed_global_mode") and not isinstance(v, torch.Tensor) and v is not None}
+
+    def _evicted(self):
+        return self.data.dim() != 3
+
     def detach(self):
         # nn.Module._apply re-wraps meta moves as a Parameter, which needs detach() to keep the subtype.
+        if self._evicted():
+            return _rebuild_evicted_shell(type(self), torch.Tensor.detach(self), self.__dict__)
         return type(self)(torch.Tensor.detach(self), **self._init_kwargs())
 
     def __deepcopy__(self, memo):
+        if self._evicted():
+            return _rebuild_evicted_shell(type(self), self.data.clone(), copy.deepcopy(self.__dict__, memo))
         kwargs = self._init_kwargs()
         kwargs["packed_scales"] = self.packed_scales.clone()
         if self.packed_global is not None:
@@ -433,14 +465,29 @@ class _PackedExpertParam(torch.nn.Parameter):
         return type(self)(self.data.clone(), **kwargs)
 
     def __reduce_ex__(self, protocol):
+        if self._evicted():
+            return (_rebuild_evicted_shell, (type(self), self.data, dict(self.__dict__)))
         return (_rebuild_packed_expert_param, (type(self), self.data, self._init_kwargs()))
 
     def __repr__(self):
         return f"{type(self).__name__}(logical_shape={tuple(self._original_shape)}, device={self.device})"
 
 
+def _copy_companion(dst, src, device, non_blocking):
+    if dst is not None and dst.shape == src.shape and dst.dtype == src.dtype and dst.device == device:
+        return dst.copy_(src, non_blocking = non_blocking)
+    return src.to(device, non_blocking = non_blocking, copy = True)
+
+
 def _rebuild_packed_expert_param(cls, data, kwargs):
     return cls(data, **kwargs)
+
+
+def _rebuild_evicted_shell(cls, data, state):
+    """Build the shell without the constructor, which refuses the empty placeholder."""
+    shell = torch.Tensor._make_subclass(cls, data, False)
+    shell.__dict__.update(state)
+    return shell
 
 
 class Nvfp4ExpertParam(_PackedExpertParam):
@@ -1241,12 +1288,28 @@ def _quantize_nf4_stack(value, dtype, module):
     return p
 
 
-def quantize_moe_expert_stacks(model, fmt, dtype = None):
-    """RTN-quantize every frozen 16-bit routed-expert stack in place; returns the count (unknown layouts skipped)."""
+def _nf4_device_ok(param):
+    return param.is_cuda
+
+
+def quantize_moe_expert_stacks(model, fmt, dtype = None, summary = None):
+    """RTN-quantize every frozen 16-bit routed-expert stack in place; returns the count (unknown layouts skipped).
+
+    ``summary`` (a dict) receives ``converted`` (stacks), ``dense`` ({reason: [stacks, bytes]} for the ones left 16 bit)
+    and ``unrouted`` (experts modules whose NF4 routing raised: put back to 16 bit, not counted)."""
     if fmt not in EXPERTS_QUANTIZE_FORMATS:
         raise ValueError(f"Unsloth: unknown expert quantization {fmt!r}")
     replaced = 0
-    for _, experts in list(iter_dense_expert_stacks(model)):
+    dense = {}
+    unrouted = []
+
+    def keep_dense(reason, experts):
+        stacks = [experts._parameters[name] for name, _ in _STACK_NAMES]
+        entry = dense.setdefault(reason, [0, 0])
+        entry[0] += len(stacks)
+        entry[1] += sum(p.numel() * p.element_size() for p in stacks)
+
+    for module_name, experts in list(iter_dense_expert_stacks(model)):
         plan = []
         for name, proj in _STACK_NAMES:
             param = experts._parameters[name]
@@ -1256,12 +1319,15 @@ def quantize_moe_expert_stacks(model, fmt, dtype = None):
                 break
             plan.append((name, param, transposed))
         if not plan:
+            keep_dense("unknown layout", experts)
             continue
-        if fmt == "nf4" and not plan[0][1].is_cuda:
+        if fmt == "nf4" and not _nf4_device_ok(plan[0][1]):
+            keep_dense("not on a CUDA device (bitsandbytes quantizes there)", experts)
             continue   # bitsandbytes quantizes on the GPU
         if fmt != "nf4":
             mult = 16 if fmt == "nvfp4" else 32
             if any((p.shape[-2] if t else p.shape[-1]) % mult for _, p, t in plan):
+                keep_dense(f"contraction dim not a multiple of {mult}", experts)
                 continue
         new = {}
         with torch.no_grad():
@@ -1279,9 +1345,18 @@ def quantize_moe_expert_stacks(model, fmt, dtype = None):
             try:
                 from unsloth_zoo.temporary_patches.moe_utils_bnb4bit import _route_generic_bnb4bit_experts_class
                 _route_generic_bnb4bit_experts_class(experts)
-            except Exception:
-                pass
+            except Exception as error:
+                # A 4-bit stack under a forward that was not routed for it would compute garbage: keep 16 bit.
+                for name, param, _ in plan:
+                    experts._parameters[name] = param
+                keep_dense("NF4 routing failed", experts)
+                unrouted.append(f"{module_name or type(experts).__name__}: {type(error).__name__}: {error}")
+                continue
         replaced += len(new)
+    if summary is not None:
+        summary["converted"] = replaced
+        summary["dense"] = dense
+        summary["unrouted"] = unrouted
     return replaced
 
 

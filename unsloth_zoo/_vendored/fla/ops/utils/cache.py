@@ -7,6 +7,7 @@
 
 import dataclasses
 import enum
+import inspect
 import json
 import logging
 import os
@@ -22,6 +23,7 @@ from triton.runtime.autotuner import Autotuner
 
 TRITON_ABOVE_3_5_1 = version.parse(triton.__version__) >= version.parse("3.5.1")
 TRITON_ABOVE_3_4_0 = version.parse(triton.__version__) >= version.parse("3.4.0")
+_AUTOTUNER_INIT_PARAMS = inspect.signature(Autotuner.__init__).parameters
 
 
 class FlaCacheMode(enum.Enum):
@@ -125,6 +127,62 @@ def _precompile_configs(autotuner, args, kwargs, configs) -> None:
         contextvars.copy_context().run(_precompile_run, autotuner, args, kwargs, configs, min(threads, len(configs)))
     except Exception as exc:
         logger.debug("Parallel autotune compile skipped: %r", exc)
+
+
+# Unsloth: backported from fla PR #1868. The driver never shrinks the CUDA stack a spilling benchmark grows.
+_CU_LIMIT_STACK_SIZE = 0
+_STACK_RESTORES = 0
+
+
+@cache
+def _cuda_driver():
+    if os.environ.get("UNSLOTH_FLA_RESTORE_CUDA_STACK", "1") == "0" or getattr(torch.version, "hip", None):
+        return None
+    try:
+        import ctypes
+        import sys
+        driver = ctypes.CDLL("nvcuda.dll" if sys.platform == "win32" else "libcuda.so.1")
+        driver.cuCtxGetLimit, driver.cuCtxSetLimit  # noqa: B018 (both symbols must exist)
+        return driver
+    except Exception:
+        return None
+
+
+def _cuda_stack_limit(driver):
+    import ctypes
+    size = ctypes.c_size_t()
+    if driver.cuCtxGetLimit(ctypes.byref(size), _CU_LIMIT_STACK_SIZE) != 0:
+        return None
+    return size.value
+
+
+def _restore_cuda_stack(driver, limit) -> None:
+    global _STACK_RESTORES
+    import ctypes
+    if limit is None or (_cuda_stack_limit(driver) or 0) <= limit:
+        return
+    try:
+        if torch.cuda.is_current_stream_capturing():
+            return
+    except Exception:
+        pass
+    if driver.cuCtxSetLimit(_CU_LIMIT_STACK_SIZE, ctypes.c_size_t(limit)) == 0:
+        _STACK_RESTORES += 1
+
+
+def _with_cuda_stack_restored(bench):
+    driver = _cuda_driver()
+    limit = _cuda_stack_limit(driver) if driver is not None else None
+    try:
+        return bench()
+    finally:
+        if limit is not None:
+            _restore_cuda_stack(driver, limit)
+
+
+def restore_cuda_stack_bench(kernel_call, quantiles):
+    return _with_cuda_stack_restored(
+        lambda: triton.runtime.driver.active.get_benchmarker()(kernel_call, quantiles = quantiles))
 
 
 def _full_autotune() -> bool:
@@ -564,7 +622,8 @@ class CachedAutotuner(Autotuner):
         # None-safe pre/post hooks: Triton's defaults crash when a restore_value / reset_to_zero arg
         # is None (idiomatic for optional pointers gated by a tl.constexpr flag).
         # Fixed upstream in triton-lang/triton#10295 — remove this override once FLA's minimum Triton version has it.
-        if not self.user_defined_pre_hook and (self.reset_to_zero or self.restore_value):
+        # Unsloth: Triton 3.0 lacks user_defined_* flags; the True default keeps its own hooks.
+        if not getattr(self, "user_defined_pre_hook", True) and (self.reset_to_zero or self.restore_value):
             def _pre_hook(kw, reset_only=False):
                 for n in self.reset_to_zero:
                     if kw[n] is not None:
@@ -572,7 +631,7 @@ class CachedAutotuner(Autotuner):
                 if not reset_only:
                     self.restore_copies = {n: kw[n].clone() for n in self.restore_value if kw[n] is not None}
             self.pre_hook = _pre_hook
-        if not self.user_defined_post_hook and self.restore_value:
+        if not getattr(self, "user_defined_post_hook", True) and self.restore_value:
             def _post_hook(kw, exception):
                 for n, copy in self.restore_copies.items():
                     kw[n].copy_(copy)
@@ -609,8 +668,8 @@ class CachedAutotuner(Autotuner):
             _precompile_configs(self, args, meta, configs)
         # A config standing for n identical stage twins is timed n times and keeps its best result.
         n = (getattr(self, "_unsloth_bench_repeats", None) or {}).get(id(config), 1)
-        timings = [super(CachedAutotuner, self)._bench(*args, config=config, **meta) for _ in range(n)]
-        return min(timings)
+        return min(_with_cuda_stack_restored(
+            lambda: [super(CachedAutotuner, self)._bench(*args, config=config, **meta) for _ in range(n)]))
 
     def maybe_load_cached_config(self, key: AutotuneKey):
         best_config = load_cached_config(self.kernel_name, key)
@@ -661,15 +720,22 @@ def fla_cache_autotune(configs, key=None, prune_configs_by=None, reset_to_zero=N
     if key is None:
         key = []
 
+    if getattr(do_bench, "_unsloth_restores_cuda_stack", False):
+        do_bench = None
     def decorator(fn):
         kwargs = {}
         if TRITON_ABOVE_3_4_0:
             kwargs = {"cache_results": cache_results}
+        # Unsloth: Triton 3.0 has no do_bench; its warmup / rep default to 25 / 100 and None breaks them.
+        for name, value in (("warmup", warmup), ("rep", rep), ("do_bench", do_bench)):
+            param = _AUTOTUNER_INIT_PARAMS.get(name)
+            if param is not None and (value is not None or param.default is None):
+                kwargs[name] = value
 
         return CachedAutotuner(fn, fn.arg_names, configs, key, reset_to_zero, restore_value,
                                pre_hook=pre_hook, post_hook=post_hook,
-                               prune_configs_by=prune_configs_by, warmup=warmup, rep=rep,
-                               use_cuda_graph=use_cuda_graph, do_bench=do_bench,
+                               prune_configs_by=prune_configs_by,
+                               use_cuda_graph=use_cuda_graph,
                                **kwargs,
                                )
 

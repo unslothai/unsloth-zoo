@@ -479,3 +479,36 @@ def test_installed_with_standby():
     import inspect
     src = inspect.getsource(vu.patch_vllm)
     assert "patch_vllm_reset_caches_on_sleep()\n        patch_vllm_standby_keep_awake()" in src
+
+
+def _rollout_outputs(rows):
+    return [types.SimpleNamespace(prompt_token_ids = [0] * p,
+                                  outputs = [types.SimpleNamespace(token_ids = [0] * c) for c in cs])
+            for p, cs in rows]
+
+
+def test_standby_rollout_tokens_counts_separately_padded_prompt_and_completion():
+    assert vu._standby_rollout_tokens(_rollout_outputs([(2048, [32]), (32, [2048])])) == 2 * 4096
+    assert vu._standby_rollout_tokens(_rollout_outputs([(100, [50, 50]), (100, [50])])) == 3 * 150
+    assert vu._standby_rollout_tokens(_rollout_outputs([(100, [10, 70]), (40, [70])])) == 3 * 170
+    assert vu._standby_rollout_tokens([]) == 0
+    assert vu._standby_rollout_tokens(None) == 0
+
+
+def test_standby_rollout_shape_spans_the_rollouts_generate_calls():
+    shape = vu._standby_rollout_shape(_rollout_outputs([(2048, [32])]))
+    shape = vu._standby_rollout_shape(_rollout_outputs([(32, [2048])]), shape)
+    assert vu._standby_rollout_tokens((), shape) == 2 * 4096
+
+
+def test_rollout_over_two_generate_calls_is_sized_as_one_padded_batch(monkeypatch):
+    trainer, llm, mem, calls = make_env(monkeypatch)()
+
+    def split_rollout(self):
+        self.llm.wake_up()
+        self.llm.generate(["p"], length = 10)
+        self.llm.generate(["p"], length = 100)
+        self.llm.sleep(level = 2)
+
+    split_rollout(trainer)
+    assert vu._standby_state(llm)["pending"]["tokens"] == 16 * 120

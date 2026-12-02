@@ -4423,6 +4423,8 @@ class _SpeculativeBatchSession:
         self._pending: dict[int, _PendingResult] = {}
         # Rows whose prefill drew tokens the next step reports.
         self._drawn: dict[int, tuple[list[int], list[float], bool]] = {}
+        # A lone row waits for the next step, which may prime its first tree unless another row joins first.
+        self._held = None
         self._next_row = 0
         self.usable = True
         self._stack = ExitStack()
@@ -4465,13 +4467,19 @@ class _SpeculativeBatchSession:
         retire = getattr(request.prompt_cache_state, "retire", None)
         if not finished:
             layout = _cache_layout(admitted.cache)
-            if self.engine.rows and layout != self._layout:
+            if (self.engine.rows or self._held is not None) and layout != self._layout:
                 if callable(retire):
                     retire(lambda: list(admitted.cache))
                 raise BatchRowRefused("This request's prompt cache does not match the layout of the batch's other rows.")
             self._layout = layout
             try:
-                self.engine.add(admitted)
+                if self._held is not None:
+                    self.engine.add(self._held)
+                    self._held = None
+                if self.engine.rows:
+                    self.engine.add(admitted)
+                else:
+                    self._held = admitted
             except BaseException:
                 self.usable = False
                 raise
@@ -4554,7 +4562,12 @@ class _SpeculativeBatchSession:
         if state is None:
             return None
         self._drawn.pop(row, None)
-        if row in self.engine.rows:
+        if self._held is not None and self._held.uid == row:
+            held, self._held = self._held, None
+            retire = self.engine.retiring.pop(row, None)
+            if retire is not None:
+                retire(lambda: list(held.cache))
+        elif row in self.engine.rows:
             try:
                 self.engine.remove(row)
             except BaseException:
@@ -4563,7 +4576,13 @@ class _SpeculativeBatchSession:
         return state
 
     def step(self, waiting = None) -> Iterator[GenerationEvent]:
+        from .speculative import _initial_tree_rows
+
         try:
+            if self._held is not None:
+                held, self._held, engine = self._held, None, self.engine
+                rows = 0 if engine.round_refusal is not None else _initial_tree_rows(engine.lm, engine.controller, engine.drafter, held)
+                engine.add(held, initial_tree_rows = rows)
             drawn, self._drawn = self._drawn, {}
             for row, (tokens, logprobs, finished) in drawn.items():
                 yield from self._consume(row, tokens, logprobs, finished)
@@ -4573,11 +4592,15 @@ class _SpeculativeBatchSession:
                     state.draft_tokens, state.accepted_draft_tokens = out.draft_n, out.draft_n_accepted
                 yield from self._consume(out.uid, out.tokens, out.logprobs, out.finished)
         except BaseException:
+            if self.engine is not None:
+                self.engine._materialize_deferred()
             self.usable = False
             raise
 
     def close(self):
-        self.engine = None
+        if self.engine is not None:
+            self.engine._materialize_deferred()
+        self.engine = self._held = None
         self._pending.clear()
         self._drawn.clear()
         self._stack.close()

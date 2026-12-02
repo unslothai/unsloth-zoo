@@ -214,6 +214,8 @@ def test_triton_3_0_never_compiles_the_probe(monkeypatch, version, probed):
     monkeypatch.setattr(mg.triton, "__version__", version)
     monkeypatch.setattr(mg, "_AVAILABLE", {})
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    # Pin sm_90: on sm_100/sm_120, _triton_lowers_dot (Triton < 3.3) also refuses 3.1.0.
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device = None: (9, 0))
     monkeypatch.setattr(mg, "_probe", lambda device: calls.append(device) or True)
     assert mg.mxfp4_grouped_mm_available(torch.device("cuda", 0)) is probed
     assert bool(calls) is probed

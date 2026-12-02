@@ -137,8 +137,23 @@ def _cgroup_memory_bounds():
 pass
 
 
+# Windows fails an allocation once the commit charge reaches the commit limit, however much RAM is free.
+HOST_BUDGET_COMMIT_ENV = "UNSLOTH_HOST_BUDGET_COMMIT"
+
+
+def _windows_commit_headroom():
+    """Bytes this process can still commit on Windows, or None elsewhere / unreadable."""
+    if os.name != "nt" or os.environ.get(HOST_BUDGET_COMMIT_ENV, "").strip().lower() in ("0", "off", "false", "no"):
+        return None
+    from unsloth_zoo.integrated_device import _windows_memory_status
+    status = _windows_memory_status()
+    # ullAvailPageFile is the commit headroom (commit limit less commit charge), not the page file's free space.
+    return int(status.ullAvailPageFile) if status is not None and status.ullTotalPageFile else None
+pass
+
+
 def host_memory_bytes():
-    """(total, available) host RAM: psutil's, capped by any enforcing cgroup limit."""
+    """(total, available) host RAM: psutil's, capped by any enforcing cgroup limit and the Windows commit headroom."""
     import psutil
     vm = psutil.virtual_memory()
     total, available = getattr(vm, "total", None), vm.available
@@ -147,5 +162,8 @@ def host_memory_bytes():
         total = min(total, limit)
     if headroom is not None:
         available = min(available, headroom)
+    commit = _windows_commit_headroom()
+    if commit is not None:
+        available = min(available, commit)
     return total, available
 pass

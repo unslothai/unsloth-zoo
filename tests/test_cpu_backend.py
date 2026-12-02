@@ -325,6 +325,44 @@ def test_cpu_training_uses_the_fused_adamw_where_torch_has_it(monkeypatch, optim
         trainer._cpu_adamw.cache_clear()
 
 
+@pytest.mark.parametrize("optim", ["adamw_8bit", "adamw_bnb_8bit"])
+def test_cpu_training_keeps_bnb_8bit_adamw_when_asked(monkeypatch, optim):
+    from types import SimpleNamespace
+    from unsloth_zoo.cpu import trainer
+
+    def make(name):
+        return SimpleNamespace(use_cpu = True, fp16 = False, bf16 = False, optim = name)
+
+    monkeypatch.setattr(trainer, "_cpu_8bit_adamw_works", lambda: True)
+    monkeypatch.delenv("UNSLOTH_CPU_8BIT_OPTIMIZER", raising = False)
+    assert trainer.normalize_cpu_training_arguments(make(optim)).optim == trainer._cpu_adamw()
+    monkeypatch.setenv("UNSLOTH_CPU_8BIT_OPTIMIZER", "1")
+    assert trainer.normalize_cpu_training_arguments(make(optim)).optim == optim
+    assert trainer.normalize_cpu_training_arguments(make("paged_adamw_8bit")).optim == trainer._cpu_adamw()
+    monkeypatch.setattr(trainer, "_cpu_8bit_adamw_works", lambda: False)
+    assert trainer.normalize_cpu_training_arguments(make(optim)).optim == trainer._cpu_adamw()
+
+
+def test_cpu_8bit_adamw_probe(monkeypatch):
+    import sys
+    from packaging.version import Version
+    from unsloth_zoo.cpu import trainer
+    trainer._cpu_8bit_adamw_works.cache_clear()
+    try:
+        try:
+            import bitsandbytes
+            expected = Version(bitsandbytes.__version__) >= Version("0.50.0")
+        except Exception:
+            expected = False
+        if expected:
+            assert trainer._cpu_8bit_adamw_works() is True
+        trainer._cpu_8bit_adamw_works.cache_clear()
+        monkeypatch.setitem(sys.modules, "bitsandbytes", None)
+        assert trainer._cpu_8bit_adamw_works() is False
+    finally:
+        trainer._cpu_8bit_adamw_works.cache_clear()
+
+
 def test_moe_models_keep_their_own_loss():
     from types import SimpleNamespace
     from unsloth_zoo.cpu.ops import _plain_lm_head

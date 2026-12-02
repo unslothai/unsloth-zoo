@@ -27,6 +27,8 @@ seed, alike on replicas and after a resume, and never torch's single-threaded CP
 
 DTensor weights step their local shard; their noise index mixes in the shard's start, so replicas round alike and shards draw different noise.
 
+all-float32 moments step in float32: bfloat16 moments round to nearest, so at beta2 = 0.999 the variance never decays.
+
 UNSLOTH_BF16_STOCHASTIC_ROUNDING=0 keeps round to nearest (the switch the GPU route reads).
 """
 
@@ -114,6 +116,18 @@ def _same_layout(p, g):
     return same and _local(g).shape == _local(p).shape
 
 
+# Both step paths take float32 moments; callers check this before keeping them.
+FLOAT32_MOMENTS = True
+
+
+def _moment_dtype(state):
+    dtypes = {value.dtype for key in ("exp_avg", "exp_avg_sq", "max_exp_avg_sq")
+              if torch.is_tensor(value := state.get(key))}
+    if not dtypes:
+        return torch.bfloat16
+    return dtypes.pop() if len(dtypes) == 1 and dtypes <= {torch.bfloat16, torch.float32} else None
+
+
 def _tracked(p, state):
     g = p.grad
     if g is None or p.dtype != torch.bfloat16:
@@ -126,10 +140,12 @@ def _tracked(p, state):
         return False
     if g.dtype != torch.bfloat16 or g.is_sparse or g.shape != w.shape or not g.is_contiguous():
         return False
+    if _moment_dtype(state) is None:
+        return False
     for key in ("exp_avg", "exp_avg_sq", "max_exp_avg_sq"):
         value = state.get(key)
         if value is not None and (not torch.is_tensor(value) or _is_dtensor(value) != dtensor
-                                  or value.dtype != torch.bfloat16 or _local(value).shape != w.shape
+                                  or _local(value).shape != w.shape
                                   or not _local(value).is_contiguous()):
             return False
     return True
@@ -172,7 +188,8 @@ def _written(p):
 def _scratch(optimizer):
     scratch = optimizer.__dict__.get("_unsloth_cpu_sr_scratch")
     if scratch is None:
-        scratch = (torch.empty(_CHUNK, dtype = torch.bfloat16), torch.empty(_CHUNK, dtype = torch.float32))
+        scratch = (torch.empty(_CHUNK, dtype = torch.bfloat16), torch.empty(_CHUNK, dtype = torch.float32),
+                   torch.empty(0, dtype = torch.float32))
         optimizer.__dict__["_unsloth_cpu_sr_scratch"] = scratch
     return scratch
 
@@ -224,8 +241,6 @@ def _step_group_native(optimizer, params, indices, group, seed):
 
 @torch.no_grad()
 def _step_bf16_weight(optimizer, p, index, group, seed):
-    """One AdamW update of bfloat16 weight p, rounded stochastically; moments stay bfloat16, rounded to nearest by
-    torch's fused kernel as before."""
     state = _init_state(optimizer, p, group)
     amsgrad = bool(group.get("amsgrad", False))
     step = state["step"]
@@ -237,7 +252,11 @@ def _step_bf16_weight(optimizer, p, index, group, seed):
     weight, grad = _local(p.detach()).view(-1), _local(p.grad).view(-1)
     exp_avg, exp_avg_sq = _local(state["exp_avg"]).view(-1), _local(state["exp_avg_sq"]).view(-1)
     max_sq = _local(state["max_exp_avg_sq"]).view(-1) if amsgrad else None
-    update, total = _scratch(optimizer)
+    update, total, grad32 = _scratch(optimizer)
+    f32 = exp_avg.dtype == torch.float32
+    if f32 and grad32.numel() == 0:
+        grad32 = torch.empty(_CHUNK, dtype = torch.float32)
+        optimizer.__dict__["_unsloth_cpu_sr_scratch"] = (update, total, grad32)
     bits = total.view(torch.int32)
     table = _noise_table()
     decay = 1.0 - lr * weight_decay
@@ -246,16 +265,18 @@ def _step_bf16_weight(optimizer, p, index, group, seed):
     for chunk, start in enumerate(range(0, n, _CHUNK)):
         end = min(n, start + _CHUNK)
         size = end - start
-        u, f = update[:size], total[:size]
+        u, f = (total if f32 else update)[:size], total[:size]
+        g = grad32[:size].copy_(grad[start:end]) if f32 else grad[start:end]
         # AdamW of a zero weight is the update itself; weight decay is applied below, on the real weight.
         u.zero_()
         torch._fused_adamw_(
-            [u], [grad[start:end]], [exp_avg[start:end]], [exp_avg_sq[start:end]],
+            [u], [g], [exp_avg[start:end]], [exp_avg_sq[start:end]],
             [max_sq[start:end]] if amsgrad else [], [step],
             lr = lr, beta1 = beta1, beta2 = beta2, weight_decay = 0.0, eps = eps, amsgrad = amsgrad,
             maximize = maximize, grad_scale = getattr(optimizer, "grad_scale", None),
         )
-        f.copy_(u)
+        if not f32:
+            f.copy_(u)
         f.add_(weight[start:end], alpha = decay)
         offset = _chunk_offset(seed, t, index, chunk)
         b = bits[:size]
@@ -305,9 +326,12 @@ def enable_cpu_bf16_stochastic_rounding(optimizer, seed = 3407):
                 params = [p for p in group["params"] if _tracked(p, optimizer.state.get(p, {}))]
                 if not params:
                     continue
-                if not _step_group_native(optimizer, params, indices, group, seed):
-                    for p in params:
-                        _step_bf16_weight(optimizer, p, _noise_index(optimizer, indices, p), group, seed)
+                # The native step takes one moment dtype per call.
+                for dtype in (torch.bfloat16, torch.float32):
+                    same = [p for p in params if _moment_dtype(optimizer.state.get(p, {})) == dtype]
+                    if same and not _step_group_native(optimizer, same, indices, group, seed):
+                        for p in same:
+                            _step_bf16_weight(optimizer, p, _noise_index(optimizer, indices, p), group, seed)
                 for p in params:
                     taken.append((p, p.grad))
                     p.grad = None  # torch's step skips weights without a gradient

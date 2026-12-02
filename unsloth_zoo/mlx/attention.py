@@ -1292,7 +1292,7 @@ def invariant_attention(queries, keys, values, scale, depth = None, path = None,
     kv_heads, N = keys.shape[1], keys.shape[2]
     G, frag = H // kv_heads, _invariant_frag()
     tree = depth is not None
-    if half_weights and tree and L == 16 and D == 256 and frag == 16:
+    if half_weights and tree and L == 16 and frag == 16:
         frag = 32
     rows, splits = L * G, -(-N // INVARIANT_KEYS)
     first, tail, second = _invariant_kernels(True, True) if frag == 32 else _invariant_kernels(half_weights)

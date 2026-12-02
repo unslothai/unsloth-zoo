@@ -929,6 +929,15 @@ def _hub_gdn_function(decorator, torch_function):
 
         Func.__name__, Func.__qualname__ = hub_class.__name__, hub_class.__qualname__
         Func.__module__ = hub_class.__module__
+        # kernelize (default at load from transformers 5.25) rejects a hub kernel whose forward differs from
+        # type(layer).forward in argument count or kinds: mirror the torch function; seq_idx rides **kwargs.
+        try:
+            sig = inspect.signature(torch_function)
+            Func.forward.__signature__ = sig.replace(parameters = [
+                inspect.Parameter("self", inspect.Parameter.POSITIONAL_OR_KEYWORD), *sig.parameters.values(),
+            ])
+        except (TypeError, ValueError):
+            pass
         hub_fn.__class__ = Func
         # Signature checks (Unsloth's packing gate looks for `seq_idx`) see the dispatch, not (*args, **kwargs).
         hub_fn.__signature__ = inspect.signature(dispatch)

@@ -22,8 +22,9 @@ take a cache-sized slice, call torch's own fused AdamW kernel on it (so moments 
 bit) and then form weight * (1 - lr * wd) + update, add the same table noise (computed in registers rather than read)
 and truncate in a single pass. The result is bit-identical to the eager step.
 
-Never needed: Windows, a missing or failing compiler, or UNSLOTH_CPU_SR_NATIVE=0 keep the eager step. The build is
-cached under TORCH_EXTENSIONS_DIR, never from a folder another account can write.
+Never needed: a missing or failing compiler, or UNSLOTH_CPU_SR_NATIVE=0 keep the eager step. On Windows the compiler
+is MSVC (cl.exe on PATH, else the newest Visual Studio with the C++ tools, found by vswhere); without one the eager
+step stays, silently. The build is cached under TORCH_EXTENSIONS_DIR, never from a folder another account can write.
 """
 
 __all__ = ["native_sr_step", "native_sr_available"]
@@ -45,9 +46,20 @@ _SOURCE = r"""
 #include <c10/core/impl/LocalDispatchKeySet.h>
 #include <torch/library.h>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
 #include <dlfcn.h>
+#endif
 
 #include <algorithm>
+#include <cmath>
 #include <atomic>
 #include <cstdint>
 #include <cstring>
@@ -91,23 +103,35 @@ const uint16_t* mix_table() {
   return table.data();
 }
 
-// w = truncate(bits(fma(w, decay, u)) + (mix[k] ^ last)) to bfloat16; u is zeroed for the next slice.
-inline void round_run(uint16_t* __restrict w, uint16_t* __restrict u, const uint16_t* __restrict mix, uint16_t last,
+inline float as_float(uint16_t x) {
+  uint32_t b = uint32_t(x) << 16;
+  float f;
+  std::memcpy(&f, &b, 4);
+  return f;
+}
+inline float as_float(float x) { return x; }
+
+// w = truncate(bits(fma(w, decay, u)) + (mix[k] ^ last)) to bfloat16; u (bfloat16 bits, or float32 when the moments
+// are float32) is zeroed for the next slice.
+template <typename U>
+inline void round_run(uint16_t* __restrict w, U* __restrict u, const uint16_t* __restrict mix, uint16_t last,
                       int64_t n, float decay) {
   for (int64_t k = 0; k < n; k++) {
-    uint32_t ub = uint32_t(u[k]) << 16, wb = uint32_t(w[k]) << 16;
-    float uf, wf;
-    std::memcpy(&uf, &ub, 4);
-    std::memcpy(&wf, &wb, 4);
+    float uf = as_float(u[k]), wf = as_float(w[k]);
+#ifdef _MSC_VER
+    float f = std::fmaf(wf, decay, uf);  // a true fused multiply-add, as __builtin_fmaf (built with /fp:precise)
+#else
     float f = __builtin_fmaf(wf, decay, uf);  // torch's add_(other, alpha) is fmadd(other, alpha, self)
+#endif
     uint32_t b;
     std::memcpy(&b, &f, 4);
     w[k] = uint16_t((b + uint16_t(mix[k] ^ last)) >> 16);
-    u[k] = 0;
+    u[k] = U(0);
   }
 }
 
-void round_pass(uint16_t* w, uint16_t* u, int64_t n, float decay, uint32_t j0, uint32_t block_mask) {
+template <typename U>
+void round_pass(uint16_t* w, U* u, int64_t n, float decay, uint32_t j0, uint32_t block_mask) {
   const uint16_t* mix = mix_table();
   for (int64_t k = 0; k < n;) {
     const uint32_t j = j0 + uint32_t(k), block = (j >> 16) & block_mask;
@@ -124,6 +148,13 @@ void round_pass(uint16_t* w, uint16_t* u, int64_t n, float decay, uint32_t j0, u
 using SetThreads = void (*)(int);
 SetThreads omp_set_threads() {
   static SetThreads fn = []() -> SetThreads {
+#ifdef _WIN32
+    // torch's Windows wheels load Intel's OpenMP (libiomp5md); MSVC's and LLVM's runtimes for other builds.
+    for (const char* name : {"libiomp5md.dll", "vcomp140.dll", "libomp140.x86_64.dll", "libomp140.aarch64.dll"})
+      if (HMODULE lib = GetModuleHandleA(name))
+        if (FARPROC f = GetProcAddress(lib, "omp_set_num_threads")) return reinterpret_cast<SetThreads>(f);
+    return nullptr;
+#else
     if (void* f = dlsym(RTLD_DEFAULT, "omp_set_num_threads")) return reinterpret_cast<SetThreads>(f);
     Dl_info info;
     if (dladdr(reinterpret_cast<void*>(&at::in_parallel_region), &info) && info.dli_fname) {
@@ -134,6 +165,7 @@ SetThreads omp_set_threads() {
       }
     }
     return nullptr;
+#endif
   }();
   return fn;
 }
@@ -155,10 +187,18 @@ void adamw_step(at::TensorList weights, at::TensorList grads, at::TensorList exp
   TORCH_CHECK(chunk > 0 && slice > 0 && chunk % slice == 0 && period > 0, "bad chunk / slice / period");
   std::vector<at::Tensor> w(np), g(np), m(np), v(np), ms(amsgrad ? np : 0);
   std::vector<Slice> work;
+  // bfloat16 weights and gradients; the moments are all bfloat16 or all float32 (then the gradient slice is upcast
+  // and the update stays float32 until the weight is rounded).
+  const bool f32 = np > 0 && exp_avgs[0].scalar_type() == at::kFloat;
+  const auto moment_type = f32 ? at::kFloat : at::kBFloat16;
   for (int64_t i = 0; i < np; i++) {
     for (const at::Tensor* t : {&weights[i], &grads[i], &exp_avgs[i], &exp_avg_sqs[i]})
-      TORCH_CHECK(t->scalar_type() == at::kBFloat16 && t->is_contiguous() && t->device().is_cpu()
-                  && t->numel() == weights[i].numel(), "expected contiguous CPU bfloat16 tensors of one size");
+      TORCH_CHECK(t->scalar_type() == ((t == &exp_avgs[i] || t == &exp_avg_sqs[i]) ? moment_type : at::kBFloat16)
+                  && t->is_contiguous() && t->device().is_cpu() && t->numel() == weights[i].numel(),
+                  "expected contiguous CPU bfloat16 tensors (moments all bfloat16 or all float32) of one size");
+    if (amsgrad)
+      TORCH_CHECK(max_exp_avg_sqs[i].scalar_type() == moment_type && max_exp_avg_sqs[i].is_contiguous()
+                  && max_exp_avg_sqs[i].numel() == weights[i].numel(), "max_exp_avg_sqs must match the moments");
     w[i] = weights[i].view({-1}); g[i] = grads[i].view({-1});
     m[i] = exp_avgs[i].view({-1}); v[i] = exp_avg_sqs[i].view({-1});
     if (amsgrad) ms[i] = max_exp_avg_sqs[i].view({-1});
@@ -177,8 +217,9 @@ void adamw_step(at::TensorList weights, at::TensorList grads, at::TensorList exp
   // Without a reachable OpenMP runtime, one worker (this thread) lets torch's kernel parallelize itself.
   const int64_t nthreads = set_threads == nullptr ? 1
       : std::max<int64_t>(1, std::min<int64_t>(at::get_num_threads(), int64_t(work.size())));
-  std::vector<at::Tensor> scratch(nthreads);
-  for (auto& s : scratch) s = at::zeros({slice}, at::TensorOptions().dtype(at::kBFloat16));
+  std::vector<at::Tensor> scratch(nthreads), scratch_grad(f32 ? nthreads : 0);
+  for (auto& s : scratch) s = at::zeros({slice}, at::TensorOptions().dtype(moment_type));
+  for (auto& s : scratch_grad) s = at::empty({slice}, at::TensorOptions().dtype(at::kFloat));
   std::atomic<size_t> next{0};
   std::exception_ptr error;
   std::mutex error_lock;
@@ -195,11 +236,16 @@ void adamw_step(at::TensorList weights, at::TensorList grads, at::TensorList exp
         at::Tensor u = buf.narrow(0, 0, s.size);
         std::vector<at::Tensor> mx;
         if (amsgrad) mx.push_back(ms[s.param].narrow(0, s.start, s.size));
-        at::_fused_adamw_({u}, {g[s.param].narrow(0, s.start, s.size)}, {m[s.param].narrow(0, s.start, s.size)},
+        at::Tensor gs = g[s.param].narrow(0, s.start, s.size);
+        if (f32) gs = scratch_grad[tid].narrow(0, 0, s.size).copy_(gs);
+        at::_fused_adamw_({u}, {gs}, {m[s.param].narrow(0, s.start, s.size)},
                           {v[s.param].narrow(0, s.start, s.size)}, mx, {steps[s.param]}, lr, beta1, beta2, 0.0,
                           eps, amsgrad, maximize, grad_scale, std::nullopt);
-        round_pass(reinterpret_cast<uint16_t*>(w[s.param].data_ptr<at::BFloat16>()) + s.start,
-                   reinterpret_cast<uint16_t*>(u.data_ptr<at::BFloat16>()), s.size, decay, s.j0, block_mask);
+        uint16_t* wp = reinterpret_cast<uint16_t*>(w[s.param].data_ptr<at::BFloat16>()) + s.start;
+        if (f32)
+          round_pass(wp, u.data_ptr<float>(), s.size, decay, s.j0, block_mask);
+        else
+          round_pass(wp, reinterpret_cast<uint16_t*>(u.data_ptr<at::BFloat16>()), s.size, decay, s.j0, block_mask);
       }
     } catch (...) {
       std::lock_guard<std::mutex> lock(error_lock);
@@ -249,6 +295,8 @@ def _arch_flags():
 def _cpu_key():
     """Identifies the CPU the -march=native build is for (a shared cache must not hand it to another CPU)."""
     text = platform.machine() + platform.processor()
+    if os.name == "nt":
+        return text + _msvc_arch()
     try:
         with open("/proc/cpuinfo") as fh:
             for line in fh:
@@ -263,7 +311,95 @@ def _cpu_key():
     return text
 
 
+def _msvc_arch():
+    """The /arch flag for this CPU (MSVC has no -march=native): torch's own runtime dispatch level."""
+    try:
+        level = torch.backends.cpu.get_cpu_capability()
+    except Exception:  # noqa: BLE001
+        return ""
+    return {"AVX512": "/arch:AVX512", "AVX2": "/arch:AVX2"}.get(level, "")
+
+
+@functools.cache
+def _msvc_env():
+    """The environment cl.exe runs in: this one when cl is on PATH, else that of vcvarsall from the newest Visual
+    Studio with the C++ tools for this machine (found by vswhere). None when there is no MSVC."""
+    import shutil
+    if shutil.which("cl"):
+        return dict(os.environ)
+    arm = platform.machine().lower() in ("arm64", "aarch64")
+    vswhere = os.path.join(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"),
+                           "Microsoft Visual Studio", "Installer", "vswhere.exe")
+    if not os.path.isfile(vswhere):
+        return None
+    tools = "Microsoft.VisualStudio.Component.VC.Tools." + ("ARM64" if arm else "x86.x64")
+    found = subprocess.run([vswhere, "-latest", "-products", "*", "-requires", tools, "-property",
+                            "installationPath"], capture_output = True, text = True, timeout = 60).stdout.strip()
+    vcvars = os.path.join(found.splitlines()[0], "VC", "Auxiliary", "Build", "vcvarsall.bat") if found else ""
+    if not os.path.isfile(vcvars):
+        return None
+    run = subprocess.run(f'cmd /s /c ""{vcvars}" {"arm64" if arm else "x64"} >nul && set"', capture_output = True,
+                         text = True, errors = "replace", timeout = 300)
+    env = dict(line.split("=", 1) for line in run.stdout.splitlines() if "=" in line and not line.startswith("="))
+    return env if run.returncode == 0 and any(k.upper() == "PATH" for k in env) else None
+
+
+def _windows_commands():
+    """cl.exe command lines to try in order: /fp:precise keeps every float operation as written (the fused
+    multiply-add is the explicit std::fmaf), so the result is the eager step's bit for bit."""
+    from torch.utils import cpp_extension
+    lib_dir = os.path.join(os.path.dirname(torch.__file__), "lib")
+    flags = ["/nologo", "/O2", "/fp:precise", "/DNDEBUG", "/LD", *cpp_extension.COMMON_MSVC_FLAGS]
+    flags += [f"/I{p}" for p in cpp_extension.include_paths()]
+    links = ["/link", f"/LIBPATH:{lib_dir}", "c10.lib", "torch_cpu.lib"]
+    archs = [[_msvc_arch()], []] if _msvc_arch() else [[]]
+    # Relative names in the build folder: no quoting of a profile path with spaces in /Fe or /Fo.
+    return [["cl", std, *a, *flags, "sr.cpp", "/Fesr.dll", "/Fosr.obj", *links]
+            for std in ("/std:c++20", "/std:c++17") for a in archs]
+
+
+def _windows_rocm_torch():
+    """MSVC link fails on ROCm torch (LNK1120): c10.lib lacks a symbol ATen headers use."""
+    from unsloth_zoo.rocm_build import is_rocm_torch
+    return is_rocm_torch(torch)
+
+
+def _build_windows(path):
+    env = _msvc_env()
+    if env is None:
+        raise RuntimeError("no MSVC (Visual Studio C++ build tools)")
+    with tempfile.TemporaryDirectory(dir = os.path.dirname(path)) as tmp:
+        src = os.path.join(tmp, "sr.cpp")
+        with open(src, "w") as fh:
+            fh.write(_SOURCE)
+        out = os.path.join(tmp, "sr.dll")
+        error = None
+        # CreateProcess finds a bare "cl" on this process's PATH, not on vcvars' one: pass its full path.
+        import shutil
+        cl = shutil.which("cl", path = next((v for k, v in env.items() if k.upper() == "PATH"), None))
+        if cl is None:
+            raise RuntimeError("cl.exe is not on the Visual Studio PATH")
+        for cmd in _windows_commands():
+            cmd = [cl, *cmd[1:]]
+            try:
+                run = subprocess.run(cmd, capture_output = True, text = True, errors = "replace", env = env,
+                                     cwd = tmp, timeout = 600)
+            except (OSError, subprocess.SubprocessError) as exc:
+                raise RuntimeError(f"cannot run cl: {exc}") from exc
+            if run.returncode == 0:
+                try:
+                    os.replace(out, path)
+                except PermissionError:  # another process built and loaded it first (a loaded DLL is locked)
+                    if not os.path.isfile(path):
+                        raise
+                return
+            error = (run.stdout + run.stderr)[-2000:]
+        raise RuntimeError(f"build failed: {error}")
+
+
 def _build(path):
+    if os.name == "nt":
+        return _build_windows(path)
     from torch.utils import cpp_extension
     compiler = os.environ.get("CXX", "c++")
     lib_dir = os.path.join(os.path.dirname(torch.__file__), "lib")
@@ -294,9 +430,22 @@ def _build(path):
         raise RuntimeError(f"build failed: {error}")
 
 
+def _windows_trusted_dir(path):
+    """Windows: inside this account's profile, whose folders only it (and administrators) can write by default."""
+    profile = os.environ.get("USERPROFILE") or os.path.expanduser("~")
+    try:
+        real, home = os.path.realpath(path), os.path.realpath(profile)
+        return os.path.isdir(real) and os.path.commonpath([os.path.normcase(real), os.path.normcase(home)]) \
+            == os.path.normcase(home)
+    except (OSError, ValueError):
+        return False
+
+
 def _trusted_dir(path):
     """No foreign-owned, group/other-writable, non-sticky ancestor: another account could swap this folder or plant the .so."""
     import stat
+    if os.name == "nt":
+        return _windows_trusted_dir(path)
     try:
         st = os.lstat(path)
         if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid():
@@ -336,8 +485,9 @@ def _owned_regular_file(path):
         st = os.lstat(path)
     except OSError:
         return False
-    # Folder is ours and 0700, so file mode bits don't matter (umask 002 builds stay reused).
-    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid():
+    # Folder is ours and 0700, so file mode bits don't matter (umask 002 builds stay reused). Windows has no uid:
+    # the folder sits in this account's profile.
+    if not stat.S_ISREG(st.st_mode) or (os.name != "nt" and st.st_uid != os.geteuid()):
         try:
             os.unlink(path)
         except OSError:
@@ -349,15 +499,17 @@ def _owned_regular_file(path):
 @functools.cache
 def _load():
     """The op, or None (and why, once) when it cannot be built here."""
-    if os.name == "nt":
-        return None
     try:
         from torch.utils import cpp_extension
         key = hashlib.sha256("\n".join([_SOURCE, torch.__version__, sys.version, _cpu_key(),
                                         os.environ.get("CXX", "")]).encode()).hexdigest()[:16]
         root = _private_root(os.environ.get("TORCH_EXTENSIONS_DIR"), cpp_extension.get_default_build_root())
-        path = os.path.join(root, f"unsloth_cpu_sr_{key}.so")
+        path = os.path.join(root, f"unsloth_cpu_sr_{key}.{'dll' if os.name == 'nt' else 'so'}")
         if not _owned_regular_file(path):
+            if os.name == "nt" and _windows_rocm_torch():
+                return None
+            if os.name == "nt" and _msvc_env() is None:
+                return None  # most Windows machines: the eager step is the expected route, nothing to report
             print("Unsloth: building the native CPU stochastic rounding step (once per machine, under a minute).")
             _build(path)
         torch.ops.load_library(path)

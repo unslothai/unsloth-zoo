@@ -111,6 +111,10 @@ def _assert_match(inner, model, ids, rtol = 1e-4, atol = 1e-6, hidden_fn = None)
 
 @pytest.mark.parametrize("dropout", [0.0, 0.3])
 def test_lora_head_trains_through_its_forward(dropout, monkeypatch):
+    # The reference draws one dropout mask over the whole head; the chunked live-dropout head draws per chunk
+    # (tests/test_module_head_chunked_ce.py checks that path), so this exact-draw comparison keeps one chunk.
+    import unsloth_zoo.fused_losses.cross_entropy_loss as ce
+    monkeypatch.setattr(ce, "_CHUNKED_DROPOUT_HEAD", False)
     spy = _Spy(monkeypatch)
     model, inner = _wrap(dropout = dropout)
     grads = _assert_match(inner, model, _ids())

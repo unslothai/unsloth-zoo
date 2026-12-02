@@ -67,7 +67,7 @@ def _chunked_ce_forward_impl(hidden: torch.Tensor, weight: torch.Tensor, labels:
                         head_grad_scale: float = 1.0) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     # Opaque to Dynamo/AOT: the runtime loop keeps logits bounded without specialising symbolic rows.
     # Compiled graphs run with autocast off, so the caller's CPU autocast is passed in and restored here.
-    bf16_grad = need_weight_grad and _bf16_head_grad(weight, hidden, exact)
+    bf16_grad = need_weight_grad and _bf16_head_grad(weight, hidden, exact, amp and amp_dtype == torch.bfloat16)
     with torch.autocast("cpu", dtype = amp_dtype, enabled = amp):
         valid = labels != ignore_index
         if bool(valid.all()):
@@ -97,17 +97,24 @@ def _native_bf16_gemm():
     return cpu_bf16_supported()
 
 
-def _bf16_head_grad(weight, hidden, exact):
+def _bf16_head_grad(weight, hidden, exact, bf16_autocast = False):
     """bf16 weights with bf16 hidden states (bf16 full finetuning): the head gradient is formed by bf16 GEMMs, which
     accumulate in fp32 inside, as autograd forms every other bf16 layer's weight gradient. The fp32 path is an fp32
     GEMM into a [V, H] fp32 buffer (622 MB for a 151k vocab) that backward then casts to bf16 anyway: fp32 GEMMs are
     2-4x slower than bf16 ones on CPUs with native bf16 (only there: see _native_bf16_gemm). One GEMM over all rows, so the gradient is rounded once: up
     to H rows, whose bf16 logit gradients [rows, V] take no more memory than the fp32 path's buffer; more rows keep
     the fp32 path. Decided on the call's rows before ignored ones are dropped, so the fake op agrees.
-    UNSLOTH_CPU_HEAD_GRAD_FP32=1 keeps the fp32 path."""
-    return (not exact and weight.dtype == torch.bfloat16 and hidden.dtype == torch.bfloat16
-            and hidden.shape[0] <= weight.shape[1] and os.environ.get("UNSLOTH_CPU_HEAD_GRAD_FP32", "0") != "1"
-            and _native_bf16_gemm())
+
+    float32 masters under bf16 autocast take the same bf16 GEMM, as autocast does for other layers.
+    Kill switches: UNSLOTH_CPU_HEAD_GRAD_FP32=1 (both cases), UNSLOTH_CPU_HEAD_GRAD_BF16_AUTOCAST=0 (float32 weights)."""
+    if exact or hidden.shape[0] > weight.shape[1] or os.environ.get("UNSLOTH_CPU_HEAD_GRAD_FP32", "0") == "1":
+        return False
+    if weight.dtype == torch.bfloat16 and hidden.dtype == torch.bfloat16:
+        return _native_bf16_gemm()
+    if (bf16_autocast and weight.dtype == torch.float32 and hidden.dtype in (torch.float32, torch.bfloat16)
+            and os.environ.get("UNSLOTH_CPU_HEAD_GRAD_BF16_AUTOCAST", "1") != "0"):
+        return _native_bf16_gemm()
+    return False
 
 
 def _chunked_ce_forward_loop(hidden, weight, labels, chunk_rows, ignore_index, need_hidden_grad,
@@ -155,7 +162,9 @@ def _chunked_ce_forward_loop(hidden, weight, labels, chunk_rows, ignore_index, n
                 del slope
             if logit_scale != 1.0:
                 logits.mul_(logit_scale)
-            low = logits.to(h.dtype) if not exact and (need_hidden_grad or bf16_grad) else None
+            # bf16_grad: round logits to bf16 as autocast does, so dh is unchanged.
+            low = logits.to(torch.bfloat16 if bf16_grad else h.dtype) if not exact and (need_hidden_grad or bf16_grad) \
+                else None
             if need_hidden_grad:
                 if exact:
                     with torch.autocast("cpu", enabled = False):
@@ -179,7 +188,7 @@ def _chunked_ce_forward_loop(hidden, weight, labels, chunk_rows, ignore_index, n
         low_all = lows[0] if len(lows) == 1 else torch.cat(lows)
         del lows
         with torch.autocast("cpu", enabled = False):
-            grad_weight = torch.mm(low_all.t(), hidden)
+            grad_weight = torch.mm(low_all.t(), hidden.to(low_all.dtype))
         del low_all
     if not need_weight_grad:
         grad_weight = torch.empty(0)
@@ -201,7 +210,8 @@ def _chunked_ce_forward_fake(hidden, weight, labels, chunk_rows, ignore_index,
     return (
         torch.empty((), dtype = torch.float32),
         torch.empty(hidden.shape, dtype = grad_dtype) if need_hidden_grad else torch.empty(0),
-        torch.empty(weight.shape, dtype = torch.bfloat16 if _bf16_head_grad(weight, hidden, exact) else torch.float32)
+        torch.empty(weight.shape, dtype = torch.bfloat16
+                    if _bf16_head_grad(weight, hidden, exact, amp and amp_dtype == torch.bfloat16) else torch.float32)
         if need_weight_grad else torch.empty(0),
     )
 
@@ -345,7 +355,8 @@ class _ChunkedLinearCrossEntropy(torch.autograd.Function):
         # bf16 head gradients: divide by the divisor before their bf16 rounding (eager knows it), so backward scales
         # by grad_output alone, which is 1 for a plain backward(): one rounding, as the fp32 path's cast.
         head_grad_scale, ctx.weight_prescaled = 1.0, False
-        if need_weight_grad and not torch.compiler.is_compiling() and _bf16_head_grad(weight, hidden, exact):
+        if need_weight_grad and not torch.compiler.is_compiling() and \
+                _bf16_head_grad(weight, hidden, exact, amp and amp_dtype == torch.bfloat16):
             d = float(divisor)
             if math.isfinite(d) and d != 0:
                 head_grad_scale, ctx.weight_prescaled = 1.0 / d, True
@@ -394,7 +405,11 @@ class _ChunkedLinearCrossEntropy(torch.autograd.Function):
         if ctx.has_weight:
             # A bf16 head gradient formed already divided by the divisor: only grad_output is left to apply.
             wscale = grad_output if ctx.weight_prescaled else scale
-            if _scale_in_place_ok(ctx.owned_weight_grad, grad_weight):
+            # Widen before scaling: scaling the bf16 buffer would round a second time.
+            owned = _scale_in_place_ok(ctx.owned_weight_grad, grad_weight)
+            if grad_weight.dtype.itemsize < ctx.weight_dtype.itemsize:
+                grad_weight = grad_weight.to(ctx.weight_dtype)
+            if owned:
                 # Scale the op's own [V, H] buffer in place (bitwise equal to the product) and hand it on, so it is
                 # adopted as .grad instead of a fresh 622 MB copy; a unit scale (plain backward()) skips the pass.
                 if not bool(wscale == 1):
@@ -413,7 +428,14 @@ class _ChunkedLinearCrossEntropy(torch.autograd.Function):
 _LOGPROB_OUTPUTS = ("entropy", "log_sum_sq_probs", "mean_logits", "is_top1")
 
 
-def _logprob_piece(hidden, weight, bias, targets, inv_t, softcap, logit_scale, want_entropy):
+_HEAD_METRICS = {
+    "log_sum_sq_probs": lambda z, y: torch.logsumexp(2 * torch.log_softmax(z, dim = -1), dim = -1),
+    "mean_logits": lambda z, y: z.mean(-1),
+    "is_top1": lambda z, y: z.argmax(-1) == y,
+}
+
+
+def _logprob_piece(hidden, weight, bias, targets, inv_t, softcap, logit_scale, want_entropy, metrics = None):
     logits = (hidden @ weight.t()).float()
     if bias is not None:
         logits = logits + bias.float()
@@ -421,6 +443,13 @@ def _logprob_piece(hidden, weight, bias, targets, inv_t, softcap, logit_scale, w
     if softcap is not None:
         logits = softcap * torch.tanh(logits / softcap)
     logits = logits * inv_t
+    if metrics is not None and not metrics["done"]:
+        # Checkpoint recompute re-enters here; record only on the first call.
+        with torch.no_grad():
+            z = logits.detach()
+            for name, values in metrics["parts"].items():
+                values.append(_HEAD_METRICS[name](z, targets))
+        metrics["done"] = True
     y = targets.unsqueeze(-1)
     target = logits.gather(-1, y).squeeze(-1)
     # Softplus form: keeps 1 - p_t past a ~16.6 lead (softmax collapse).
@@ -518,22 +547,21 @@ def _checkpointed_log_probs(hidden, weight, bias, targets, inv_t, softcap, logit
     checkpoint = _torch_checkpoint()
     want_entropy = "entropy" in outputs
     grad = torch.is_grad_enabled() and (hidden.requires_grad or weight.requires_grad)
+    names = [name for name in _HEAD_METRICS if name in outputs]
+    one_pass = bool(names) and os.environ.get("UNSLOTH_CPU_HEAD_ONE_PASS", "1") != "0"
+    parts = {name: [] for name in names}
     log_probs, entropy = [], []
     for start in range(0, hidden.shape[0], rows):
+        sink = {"parts": parts, "done": False} if one_pass else None
         args = (hidden[start:start + rows], weight, bias, targets[start:start + rows], inv_t,
-                softcap, logit_scale, want_entropy)
+                softcap, logit_scale, want_entropy, sink)
         lp, ent = checkpoint(_logprob_piece, *args, use_reentrant = False) if grad else _logprob_piece(*args)
         log_probs.append(lp)
         entropy.append(ent)
     log_probs = torch.cat(log_probs)
     entropy = torch.cat(entropy) if want_entropy else None
-    extras = {}
-    metrics = {
-        "log_sum_sq_probs": lambda z, y: torch.logsumexp(2 * torch.log_softmax(z, dim = -1), dim = -1),
-        "mean_logits": lambda z, y: z.mean(-1),
-        "is_top1": lambda z, y: z.argmax(-1) == y,
-    }
-    metrics = {name: metric for name, metric in metrics.items() if name in outputs}  # only the requested ones
+    extras = {name: torch.cat(values) for name, values in parts.items()} if one_pass else {}
+    metrics = {name: _HEAD_METRICS[name] for name in names} if not one_pass else {}
     if metrics:
         # Metrics only (TRL marks them non-differentiable): one more pass without autograd.
         with torch.no_grad():
@@ -664,8 +692,13 @@ def patch_cpu_sdpa_gqa():
     return True
 
 
-# bf16 attention calls that ran in float32 (tests and benchmarks read it).
 SDPA_FP32_ENGAGED = [0]
+SDPA_FP32_AUTOCAST_ENGAGED = [0]
+
+
+def _sdpa_fp32_under_autocast():
+    setting = os.environ.get("UNSLOTH_CPU_SDPA_FP32_AUTOCAST", "1").strip().lower()
+    return setting not in ("0", "false", "no", "off")
 
 
 def _bf16_sdpa_in_fp32_pays():
@@ -723,7 +756,8 @@ def patch_cpu_bf16_sdpa_fp32():
     every call whose query needs a gradient and by the no-grad calls a reference forward makes (full-sequence and
     non-causal attention), so no-grad reference / old-policy forwards of DPO and GRPO see the same attention as the
     policy forward they are compared with. Decode steps against a KV cache take it too on Linux aarch64, where the
-    upcast of the cache per call is still faster than the bf16 kernel; elsewhere they keep the bf16 kernel."""
+    upcast of the cache per call is still faster than the bf16 kernel. float32 calls under bf16 autocast take it too,
+    returning bf16 (UNSLOTH_CPU_SDPA_FP32_AUTOCAST=0 turns that off)."""
     if not _bf16_sdpa_in_fp32_pays():
         return False
     try:
@@ -737,13 +771,19 @@ def patch_cpu_bf16_sdpa_fp32():
 
     @functools.wraps(original)
     def sdpa_attention_forward(module, query, key, value, attention_mask, *args, **kwargs):
-        if not (isinstance(query, torch.Tensor) and isinstance(key, torch.Tensor) and query.device.type == "cpu"
-                and query.dtype == torch.bfloat16 and _fp32_attention_call(module, query, key, kwargs)):
+        if not (isinstance(query, torch.Tensor) and isinstance(key, torch.Tensor) and query.device.type == "cpu"):
+            return original(module, query, key, value, attention_mask, *args, **kwargs)
+        # Under bf16 autocast, RoPE's float32 cos / sin leave q / k in float32, where autocast would use the bf16 kernel.
+        autocast_bf16 = (query.dtype == torch.float32 and isinstance(value, torch.Tensor)
+                         and value.dtype in (torch.float32, torch.bfloat16) and _sdpa_fp32_under_autocast()
+                         and _cpu_autocast_state() == (True, torch.bfloat16))
+        if not ((query.dtype == torch.bfloat16 or autocast_bf16) and _fp32_attention_call(module, query, key, kwargs)):
             return original(module, query, key, value, attention_mask, *args, **kwargs)
         if kwargs.get("cache", None) is not None:  # a paged cache would be written with fp32 keys / values
             return original(module, query, key, value, attention_mask, *args, **kwargs)
         if not torch.compiler.is_compiling():
             SDPA_FP32_ENGAGED[0] += 1
+            SDPA_FP32_AUTOCAST_ENGAGED[0] += autocast_bf16
         if isinstance(attention_mask, torch.Tensor) and attention_mask.is_floating_point():
             attention_mask = attention_mask.float()
         # Other bf16 tensors (T5's position_bias) join the mask or the scores, so they are upcast too.
@@ -752,7 +792,7 @@ def patch_cpu_bf16_sdpa_fp32():
         with torch.autocast("cpu", enabled = False):
             output, weights = original(module, query.float(), key.float(), value.float(), attention_mask,
                                        *args, **kwargs)
-        return output.to(query.dtype), weights
+        return output.to(torch.bfloat16 if autocast_bf16 else query.dtype), weights
 
     sdpa_attention_forward._unsloth_cpu_fp32 = True
     # The registry's local entry wins over its global one (patch_sdpa_bool_causal_mask writes it too); a patch
@@ -766,7 +806,15 @@ def patch_cpu_bf16_sdpa_fp32():
 SDPA_CAUSAL_PAD_ENGAGED = [0]
 # Key blocks (512) above the diagonal are skipped only under is_causal: from 513 keys there is one to skip.
 _CAUSAL_PAD_MIN_KEYS = 513
-_CAUSAL_PAD_LAST = [None, None]  # [weakref to last mask checked, verdict]: one check per forward, not per layer
+# Verdict stamped on the mask (one per forward, shared by its layers); stale after an optimizer step or
+# invalidate_causal_pad_verdicts(), never keyed on _version / identity.
+_CAUSAL_PAD_EPOCH = [0]
+_CAUSAL_PAD_STEP_HOOK = []
+
+
+def invalidate_causal_pad_verdicts(*args, **kwargs):
+    """Recheck every stamped mask on its next use (after editing a mask in place)."""
+    _CAUSAL_PAD_EPOCH[0] += 1
 
 
 def _causal_pad_wanted():
@@ -775,26 +823,29 @@ def _causal_pad_wanted():
 
 def _is_causal_right_pad_mask(mask, q_len, k_len):
     """Right-padded causal mask? is_causal matches on real rows; padded rows differ, so they must carry no loss."""
+    # Keep above the length checks: under torch.compile they would guard (and specialize) dynamic lengths.
+    if torch.compiler.is_compiling():
+        return False
     if not (isinstance(mask, torch.Tensor) and mask.dtype == torch.bool and mask.dim() == 4 and mask.device.type == "cpu"
             and q_len == k_len and k_len >= _CAUSAL_PAD_MIN_KEYS and mask.shape[1] == 1
             and mask.shape[-2] == q_len and mask.shape[-1] == k_len) or isinstance(mask, torch.fx.Proxy):
         return False
-    if torch.compiler.is_compiling():
-        return False
-    # Inference tensors have no version counter, so their verdict is never cached.
-    version = None if mask.is_inference() else mask._version
-    last, verdict = _CAUSAL_PAD_LAST
-    if version is not None and last is not None and last() is mask and verdict[1] == version:
-        return verdict[0]
+    # Inference tensors are always rechecked.
+    cache = not mask.is_inference()
+    stamp = getattr(mask, "_unsloth_causal_pad", None) if cache else None
+    if stamp is not None and stamp[0] == _CAUSAL_PAD_EPOCH[0]:
+        return stamp[1]
     valid = mask[:, 0, -1, :]  # last query row sees every non-padding key
     lengths = valid.sum(-1)
     ok = bool((lengths > 0).all()) and torch.equal(valid, torch.arange(k_len) < lengths[:, None])
     if ok:
         causal = torch.ones(q_len, k_len, dtype = torch.bool).tril_()
         ok = torch.equal(mask[:, 0], causal[None] & valid[:, None, :])
-    if version is not None:
-        import weakref
-        _CAUSAL_PAD_LAST[0], _CAUSAL_PAD_LAST[1] = weakref.ref(mask), (ok, version)
+    if cache:
+        try:
+            mask._unsloth_causal_pad = (_CAUSAL_PAD_EPOCH[0], ok)
+        except Exception:
+            pass
     return ok
 
 
@@ -822,6 +873,12 @@ def patch_cpu_sdpa_causal_right_pad():
         return original(module, query, key, value, attention_mask, *args, **kwargs)
 
     sdpa_attention_forward._unsloth_cpu_causal_pad = True
+    if not _CAUSAL_PAD_STEP_HOOK:
+        try:
+            from torch.optim.optimizer import register_optimizer_step_post_hook
+            _CAUSAL_PAD_STEP_HOOK.append(register_optimizer_step_post_hook(invalidate_causal_pad_verdicts))
+        except Exception:
+            pass
     ALL_ATTENTION_FUNCTIONS["sdpa"] = sdpa_attention_forward
     if getattr(sdpa_attention, "sdpa_attention_forward", None) is original:
         sdpa_attention.sdpa_attention_forward = sdpa_attention_forward

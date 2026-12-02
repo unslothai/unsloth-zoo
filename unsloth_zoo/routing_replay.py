@@ -28,6 +28,9 @@ packing or sequence packing of the batch still finds its rollout. Every `llm.gen
 between two training forwards belongs to one rollout, so a rollout split into sub-batches is
 kept whole. A row or token with no match keeps its natural routing.
 
+Multi-turn rollouts: vLLM re-prefills earlier turns and returns prefill routes for them, but those tokens were
+sampled with their own turn's routes and weights, so those are kept (UNSLOTH_GRPO_ROUTING_REPLAY_TURNS=0 turns this off).
+
 Routing weights (UNSLOTH_GRPO_ROUTING_REPLAY_WEIGHTS, on by default with R3, vLLM >= 0.28): the
 colocated engine is patched to return the router's fp32 top-k weights next to the ids, and the
 trainer forward uses those values. The gradient still goes through the trainer's own weights over
@@ -46,6 +49,7 @@ __all__ = [
     "ROUTING_REPLAY_ENV",
     "ROUTING_REPLAY_WEIGHTS_ENV",
     "ROUTING_REPLAY_R2_ENV",
+    "ROUTING_REPLAY_TURNS_ENV",
     "routing_replay_requested",
     "routing_weights_requested",
     "old_policy_replay_requested",
@@ -74,6 +78,9 @@ import torch.nn.functional as F
 ROUTING_REPLAY_ENV = "UNSLOTH_GRPO_ROUTING_REPLAY"
 ROUTING_REPLAY_WEIGHTS_ENV = "UNSLOTH_GRPO_ROUTING_REPLAY_WEIGHTS"
 ROUTING_REPLAY_R2_ENV = "UNSLOTH_GRPO_ROUTING_REPLAY_R2"
+ROUTING_REPLAY_TURNS_ENV = "UNSLOTH_GRPO_ROUTING_REPLAY_TURNS"
+# Opt-in: later tool turns set vLLM's routed_experts_prompt_start (>= 0.22) to skip the prefix an earlier turn recorded.
+ROUTING_REPLAY_PROMPT_START_ENV = "UNSLOTH_GRPO_ROUTING_REPLAY_PROMPT_START"
 _LAYER_INDEX_RE = re.compile(r"\.layers\.(\d+)\.")
 _MAX_ROLLOUTS = 2
 _MAX_CALLS_PER_ROLLOUT = 64
@@ -430,6 +437,47 @@ def _fill_prefix(rows, full, start, store, weights = None):
         weights[:start] = torch.where(keep.unsqueeze(-1), merged_weights, weights[:start])
 
 
+def _earlier_turns(prompt_ids, width):
+    """(expert rows, weight rows or None) of the longest earlier call that is a proper prefix of `prompt_ids`; (None, None) if none."""
+    if os.environ.get(ROUTING_REPLAY_TURNS_ENV, "1") == "0":
+        return None, None
+    if _STATE.forwarded_since_record or not _STATE.generations:
+        # Earlier rollouts ran on older weights: their routes are not this policy's.
+        return None, None
+    prompt = tuple(prompt_ids)
+    best = best_weights = None
+    length = 0
+    for store, _, _ in next(reversed(_STATE.generations.values())):
+        for key, earlier in store.items():
+            n = len(key)
+            if n < length or n >= len(prompt) or n == 0 or earlier.shape[1:] != width or prompt[:n] != key:
+                continue
+            weights = getattr(store, "weights", {}).get(key, None)
+            if n > length or best is None:
+                best, best_weights, length = earlier, weights, n
+            else:
+                best = _agreed(best, earlier)
+    return best, best_weights
+
+
+def _keep_earlier_turns(rows, wrows, prompt_ids):
+    earlier, earlier_weights = _earlier_turns(prompt_ids, tuple(rows.shape[1:]))
+    if earlier is None:
+        return wrows
+    n = earlier.shape[0]
+    # Rows the earlier turn never forwarded (its last sampled token) keep this capture's.
+    known = ~(earlier < 0).all(dim = -1) | (earlier == _DISPUTED).all(dim = -1)
+    rows[:n] = torch.where(known.unsqueeze(-1), earlier, rows[:n])
+    if earlier_weights is not None and earlier_weights.shape == earlier.shape and wrows is None:
+        wrows = torch.full(rows.shape, float("nan"), dtype = torch.float32)
+    if wrows is not None:
+        taken = torch.full(earlier.shape, float("nan"), dtype = torch.float32) \
+            if earlier_weights is None or earlier_weights.shape != earlier.shape else earlier_weights.float()
+        wrows[:n] = torch.where(known.unsqueeze(-1), taken, wrows[:n])
+    _STATE.stats["earlier_turn_rows"] = _STATE.stats.get("earlier_turn_rows", 0) + int(known.reshape(n, -1).any(-1).sum())
+    return wrows
+
+
 class _Store(dict):
     """token ids -> expert id rows of one generate call; `weights` holds their fp32 routing weights
     (NaN where vLLM returned none) for the keys it has them for."""
@@ -506,6 +554,7 @@ def record_routed_experts(request_outputs, pad_token_id = None, prompt_starts = 
                     wrows[offset : offset + n] = part_weights[:n]
             if start > 0 and not split:
                 _fill_prefix(rows, full, start, store, wrows)
+            wrows = _keep_earlier_turns(rows, wrows, prompt_ids)
             if rows.shape[-1] > 1:
                 # A real top-k picks distinct experts; repeats (an all-zero capture) are not routing.
                 ordered = rows.sort(dim = -1).values
@@ -605,6 +654,79 @@ def _prompt_starts(args, kwargs, count):
     return [start] * count if start else None
 
 
+def _known_prefix(prompt_ids):
+    """Leading prompt rows an earlier turn of this rollout already holds: the rows _keep_earlier_turns would put over
+    this call's capture, so vLLM need not return them. 0 when there is no earlier turn or its first row is unknown."""
+    if len(prompt_ids) < 2 or not _STATE.generations or _STATE.forwarded_since_record:
+        return 0
+    calls = next(reversed(_STATE.generations.values()))
+    if not calls:
+        return 0
+    width = None
+    for store, _, _ in calls:
+        for rows in store.values():
+            width = tuple(rows.shape[1:])
+            break
+        if width is not None:
+            break
+    if width is None:
+        return 0
+    earlier, _ = _earlier_turns(prompt_ids, width)
+    if earlier is None:
+        return 0
+    known = ~(earlier < 0).all(dim = -1) | (earlier == _DISPUTED).all(dim = -1)
+    known = known.reshape(known.shape[0], -1).all(-1)
+    unknown = (~known).nonzero()
+    n = int(unknown[0, 0]) if unknown.numel() else int(known.shape[0])
+    # vLLM asserts the start lies inside the prompt.
+    return min(n, len(prompt_ids) - 1)
+
+
+def _with_prompt_starts(args, kwargs):
+    """(args, kwargs, starts): per-prompt routed_experts_prompt_start for token-id prompts; starts None if unchanged."""
+    if os.environ.get(ROUTING_REPLAY_PROMPT_START_ENV, "0") != "1" or not _STATE.generations:
+        return args, kwargs, None
+    prompts = kwargs.get("prompts", args[0] if args else None)
+    in_kwargs = "sampling_params" in kwargs
+    params = kwargs.get("sampling_params", args[1] if len(args) > 1 else None)
+    if not isinstance(prompts, Sequence) or isinstance(prompts, (str, bytes)) or not prompts or params is None:
+        return args, kwargs, None
+    per_prompt = isinstance(params, Sequence)
+    if per_prompt and (len(params) != len(prompts) or any(getattr(p, "routed_experts_prompt_start", 0) for p in params)):
+        return args, kwargs, None
+    sample = params[0] if per_prompt else params
+    if not hasattr(sample, "routed_experts_prompt_start") or getattr(sample, "routed_experts_prompt_start", 0):
+        return args, kwargs, None
+    # Truncation / padding move the prompt vLLM runs away from the given ids.
+    if kwargs.get("tokenization_kwargs") or any(
+        getattr(p, "truncate_prompt_tokens", None) is not None for p in (params if per_prompt else [params])
+    ):
+        return args, kwargs, None
+    starts = []
+    for prompt in prompts:
+        ids = prompt.get("prompt_token_ids", None) if isinstance(prompt, dict) else None
+        # Multimodal prompts are expanded by vLLM: their returned positions are not the given ids'.
+        if ids is None or prompt.get("multi_modal_data", None) or prompt.get("prompt_embeds", None) is not None:
+            starts.append(0)
+            continue
+        starts.append(_known_prefix(list(ids)))
+    if not any(starts):
+        return args, kwargs, None
+    new_params = []
+    for i, start in enumerate(starts):
+        p = params[i] if per_prompt else params
+        if start:
+            p = p.clone()
+            p.routed_experts_prompt_start = start
+        new_params.append(p)
+    if in_kwargs or len(args) < 2:
+        kwargs = dict(kwargs, sampling_params = new_params)
+    else:
+        args = (args[0], new_params) + tuple(args[2:])
+    _STATE.stats["prompt_start_rows"] = _STATE.stats.get("prompt_start_rows", 0) + sum(starts)
+    return args, kwargs, starts
+
+
 def wrap_vllm_generate(llm):
     """Record routed experts from every `llm.generate` call. Idempotent."""
     generate = getattr(llm, "generate", None)
@@ -614,6 +736,10 @@ def wrap_vllm_generate(llm):
     @functools.wraps(generate)
     def generate_with_routing_record(*args, **kwargs):
         _r2_new_rollout()
+        try:
+            args, kwargs, _ = _with_prompt_starts(args, kwargs)
+        except Exception as error:
+            warnings.warn(f"Unsloth: routing replay could not set routed_experts_prompt_start: {error}")
         outputs = generate(*args, **kwargs)
         try:
             outputs_list = outputs if isinstance(outputs, (list, tuple)) else [outputs]
@@ -748,7 +874,8 @@ def _build_replay(input_ids, position_ids, attention_mask = None, use_r2 = False
         return None
     if out_weights is not None:
         _STATE.current_weights = out_weights.to(input_ids.device, non_blocking = True)
-    return out.to(input_ids.device, non_blocking = True).long()
+    # Kept int16: each router widens only its own layer (_router_hook).
+    return out.to(input_ids.device, non_blocking = True)
 
 
 def _r2_store_forward():
@@ -1191,6 +1318,11 @@ def _count(name, amount = 1):
         _STATE.stats[name] += amount
 
 
+def _compact_ids(forced):
+    # A fresh tensor, never a view of the router's output.
+    return forced.to(torch.int16) if forced.dtype != torch.int16 else forced.clone()
+
+
 def _router_hook(layer_index, compact = None):
     # compact: (MoE index, MoE layer count) for mixed dense/MoE; vLLM 0.21 skips dense layers.
     def hook(module, args, output):
@@ -1312,7 +1444,7 @@ def _router_hook(layer_index, compact = None):
                 _STATE.has_pending = True
                 # A copy: the output ids may alias forced, and MoE blocks can reuse them in place.
                 _STATE.record[layer_index] = (
-                    _fingerprint(ids2), forced.clone(), valid, signature, layer_input, rollout_weights,
+                    _fingerprint(ids2), _compact_ids(forced), valid, signature, layer_input, rollout_weights,
                 )
         else:
             forced, valid = recomputed[0], recomputed[1]
@@ -1321,7 +1453,7 @@ def _router_hook(layer_index, compact = None):
             if mirror:
                 # Recorded too, else an identical replayed forward would donate its forced experts.
                 _STATE.record[layer_index] = (
-                    _fingerprint(ids2), forced.clone(), valid, signature, layer_input, None,
+                    _fingerprint(ids2), _compact_ids(forced), valid, signature, layer_input, None,
                 )
         new_weights = _reweight(formula, module, logits2, forced)
         scale = _replay_scale(module)

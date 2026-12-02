@@ -60,6 +60,7 @@ import torch
 SPARSE_ATTN_STATS = {"gather": 0, "triton": 0, "flex": 0, "torch": 0, "hd512": 0, "fallback": 0}
 # QSA selection: query chunks scanned for top-k boundary ties, and rows recomputed the reference's way.
 QSA_TIE_STATS = {"chunks": 0, "tied_rows": 0}
+QSA_SHORT_DOC_STATS = {"short": 0, "scored": 0}
 
 
 @torch.compiler.assume_constant_result
@@ -74,6 +75,11 @@ def _exact_ties():
     default (host sync per query chunk, one topk per tied row: L4 medium Qwen 4k 756 vs 641 ms
     per step); without it a tied row may keep another equally-scored block"""
     return _env("UNSLOTH_QWEN4_EXP_EXACT_TIES", "0") == "1"
+
+
+def _short_doc_qsa_enabled():
+    return _env("UNSLOTH_QWEN4_EXP_SHORT_DOC_QSA", "1") != "0"
+
 
 _BACKENDS = ("gather", "triton", "flex", "torch")
 _FAILED = {}
@@ -788,7 +794,7 @@ def _contiguous_rows(visible):
 
 
 def _qsa_geometry(attention_mask, ratio):
-    """Returns (lo, hi, block starts) or None; cached per _version, not for inference tensors."""
+    """Returns (lo, hi, starts, max complete-block tokens over queries) or None; cached per _version, not for inference tensors."""
     # One shared selection per batch row: per-head masks ([b, h > 1, s, n]) cannot be represented.
     if not isinstance(attention_mask, torch.Tensor) or attention_mask.dim() != 4 or attention_mask.shape[1] != 1:
         return None
@@ -809,7 +815,8 @@ def _qsa_geometry(attention_mask, ratio):
         for b in range(lo.shape[0]):
             is_start = ((positions - lo[b]) % ratio == 0) & (positions + ratio - 1 < seq)
             starts.append(torch.nonzero(is_start).flatten())
-        result = (lo, hi, starts)
+        # One host sync per mask, not per QSA layer.
+        result = (lo, hi, starts, int((((hi - lo + 1) // ratio) * ratio).max()))
     if use_cache:
         try:
             attention_mask._unsloth_qsa_geometry = (key, result)
@@ -851,7 +858,19 @@ def qsa_select_tokens(indexer, hidden_states, position_embeddings, attention_mas
     geometry = _qsa_geometry(attention_mask, ratio)
     if geometry is None:
         return None
-    lo, hi, row_starts = geometry
+    lo, hi, row_starts, most_full = geometry
+    arange_r = torch.arange(ratio, device = hidden_states.device)
+    width = top_blocks * ratio + ratio - 1
+    if past_key_values is None and most_full <= top_blocks * ratio and _short_doc_qsa_enabled():
+        # Top-k keeps every complete block: blocks in position order (not score), then the tail.
+        QSA_SHORT_DOC_STATS["short"] += 1
+        full = ((hi - lo + 1) // ratio) * ratio
+        slots = torch.arange(top_blocks * ratio, device = hidden_states.device)
+        blocks = torch.where(slots < full[..., None], lo[..., None] + slots, -1)
+        tail = (lo + full)[..., None] + arange_r[: ratio - 1]
+        tail = torch.where(tail <= hi[..., None], tail, -1)
+        return torch.cat([blocks, tail], dim = -1).to(torch.int32)
+    QSA_SHORT_DOC_STATS["scored"] += 1
     full_cos, full_sin = position_embeddings
     cos, sin = full_cos[:, -seq:, :], full_sin[:, -seq:, :]
     qk = indexer.index_qk_proj(hidden_states)
@@ -862,8 +881,6 @@ def qsa_select_tokens(indexer, hidden_states, position_embeddings, attention_mas
     if past_key_values is not None:
         raw_keys = past_key_values.update_indexer(raw_keys, indexer.layer_idx)
 
-    arange_r = torch.arange(ratio, device = hidden_states.device)
-    width = top_blocks * ratio + ratio - 1
     out = torch.full((batch, seq, width), -1, dtype = torch.int32, device = hidden_states.device)
     for b in range(batch):
         # Block starts: every ratio-th key from its row's first visible key, whole block inside the sequence.
