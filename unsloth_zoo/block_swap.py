@@ -674,8 +674,7 @@ def _place_companions(p, device):
 
 
 def _place_buffers(layer, device):
-    """Swaps move only parameters: a buffer a layer loaded on the host (a GGUF linear's input permutation) would
-    stay there and meet the card's activations. Small, never swapped: put it on the layer's card once."""
+    """Swaps move only parameters: host buffers (a GGUF linear's input permutation) go to the layer's card once."""
     if device is None or device.type in ("cpu", "meta"):
         return
     for module in layer.modules():
@@ -1561,11 +1560,12 @@ class BlockSwap:
         # Code that bypasses the pre-hook (fast decode loops) must check this: only the hook moves inputs across cards.
         self.spans_devices = len(homes) > 1
         self.layer_device = next(iter(homes)) if len(homes) == 1 else None
-        for layer in swapped:
+        for layer, b in zip(swapped, self.blocks):
             for name, p in layer.named_parameters():
                 if (p.device.type == "cpu") and (p.requires_grad or "lora_" in name or id(p) in shared):
                     p.data = p.data.to(self.device)
-            _place_buffers(layer, self.device)
+            # The block's home, not self.device: _move sends a block on another card its inputs there.
+            _place_buffers(layer, torch.device(b.home) if b.home is not None else self.device)
 
         # Evict before building the pool (originals + pool would OOM); roll back on any failure.
         try:
