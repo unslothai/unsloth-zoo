@@ -1223,6 +1223,16 @@ def _sigmoid_gather(logits, ids, renorm, eps = _DEFAULT_RENORM_EPS):
     return w / (w.sum(dim = -1, keepdim = True) + eps)
 
 
+def _sqrtsoftplus_gather(logits, ids, renorm, eps = _DEFAULT_RENORM_EPS):
+    # DeepSeek-V4 (scoring_func "sqrtsoftplus"): sqrt(softplus(logits)) over the picked experts, renormalised with the
+    # router's 1e-20 floor; the bias only picks them, as for sigmoid. Clamped as Unsloth's DeepSeek-V4.1 router does:
+    # softplus underflows to 0 far below zero, where the sqrt's gradient is infinite.
+    w = F.softplus(logits.float().gather(-1, ids)).clamp_min(torch.finfo(torch.float32).tiny).sqrt()
+    if not renorm:
+        return w
+    return w / (w.sum(dim = -1, keepdim = True) + eps)
+
+
 def _renorm_eps(module):
     """The constant the router adds to the top-k sum before dividing (LFM2-MoE: 1e-6, DeepSeek-V3 / HY-V3:
     1e-20), by the router's model family (_RENORM_EPS_BY_FAMILY); a router may also state it as
@@ -1246,7 +1256,18 @@ def _renorm_eps(module):
 def _reweight(formula, module, logits, ids):
     if formula == "sigmoid_renorm":
         return _sigmoid_gather(logits, ids, True, _renorm_eps(module))
+    if formula == "sqrtsoftplus_renorm":
+        return _sqrtsoftplus_gather(logits, ids, True, _renorm_eps(module))
     return _formulas()[formula](logits, ids)
+
+
+def _expert_scale(module, num_experts):
+    """Gemma 4: the per-expert factor the router multiplies each top-k weight by (per_expert_scale[ids]), else None.
+    A trainable parameter: the replayed weights keep its gradient, as the router's own product does."""
+    scale = getattr(module, "per_expert_scale", None)
+    if torch.is_tensor(scale) and scale.dim() == 1 and scale.shape[0] == num_experts:
+        return scale
+    return None
 
 
 def _replay_scale(module):
@@ -1255,9 +1276,9 @@ def _replay_scale(module):
 
 
 def _scale_candidates(module):
-    # A router may apply its scaling factor itself (DeepSeek-V3, HY-V3, LFM2-MoE) or leave it to its MoE block:
-    # try both.
-    for name in ("routed_scaling_factor", "router_scaling_factor"):
+    # A router may apply its scaling factor itself (DeepSeek-V3, HY-V3, LFM2-MoE, Unsloth's DeepSeek-V4.1 as
+    # route_scale) or leave it to its MoE block: try both.
+    for name in ("routed_scaling_factor", "router_scaling_factor", "route_scale"):
         scale = getattr(module, name, None)
         try:
             scale = float(scale)
@@ -1308,15 +1329,37 @@ def _formulas():
         probs = lambda probs, ids: _probs_gather(probs, ids, False),
         sigmoid_renorm = lambda logits, ids: _sigmoid_gather(logits, ids, True),
         sigmoid = lambda logits, ids: _sigmoid_gather(logits, ids, False),
+        sqrtsoftplus_renorm = lambda logits, ids: _sqrtsoftplus_gather(logits, ids, True),
+        sqrtsoftplus = lambda logits, ids: _sqrtsoftplus_gather(logits, ids, False),
     )
 
 
+def _declared_score_family(module):
+    """The scoring function a router names (DeepSeek-V4.1's `score_func`, a config's `scoring_func`, transformers
+    DeepSeek-V4's `score_fn` activation), as a formula family, else None."""
+    for value in (
+        getattr(module, "score_func", None),
+        getattr(module, "scoring_func", None),
+        getattr(getattr(module, "config", None), "scoring_func", None),
+        type(getattr(module, "score_fn", None)).__name__,
+    ):
+        value = str(value or "").lower().replace("_", "")
+        for family in ("sqrtsoftplus", "sigmoid", "softmax"):
+            if value.startswith(family):
+                return family
+    return None
+
+
 def _formula_order(module):
-    """Formula names in the order they are tried: sigmoid first for a router with a score correction bias, since
-    near-zero logits make a renormalised sigmoid and a renormalised softmax agree (both about 1/k)."""
+    """Formula names in the order they are tried: the router's declared scoring function first, else sigmoid first
+    for a router with a score correction bias, since near-zero logits make renormalised sigmoid, sqrt-softplus and
+    softmax weights agree (all about 1/k)."""
     names = list(_formulas())
-    if _bias_routed(module):
-        names = [n for n in names if n.startswith("sigmoid")] + [n for n in names if not n.startswith("sigmoid")]
+    family = _declared_score_family(module)
+    if family is None and _bias_routed(module):
+        family = "sigmoid"
+    if family is not None:
+        names = [n for n in names if n.startswith(family)] + [n for n in names if not n.startswith(family)]
     return names
 
 
@@ -1432,6 +1475,7 @@ def _router_hook(layer_index, compact = None):
             return None
 
         formula = getattr(module, "_unsloth_replay_formula", None)
+        expert_scale = _expert_scale(module, num_experts)
         if formula is None:
             # Formula reproduces natural weights; never softmax probs (near ties would pass).
             probs = _looks_like_probs(logits2)
@@ -1444,6 +1488,8 @@ def _router_hook(layer_index, compact = None):
                     continue
                 with torch.no_grad():
                     candidate = _reweight(name, module, logits2, ids2).float()
+                    if expert_scale is not None:
+                        candidate = candidate * expert_scale.float()[ids2.long()]
                 for scale in _scale_candidates(module):
                     scaled = (candidate * scale).to(weights2.dtype).float()
                     if torch.allclose(scaled, weights2.float(), rtol = 2e-2, atol = 2e-3):
@@ -1495,7 +1541,9 @@ def _router_hook(layer_index, compact = None):
         scale = _replay_scale(module)
         if scale != 1.0:
             new_weights = new_weights * scale
-        if formula in ("probs_renorm", "sigmoid_renorm"):
+        if expert_scale is not None:
+            new_weights = new_weights * expert_scale[forced.clamp(0, num_experts - 1)]
+        if formula in ("probs_renorm", "sigmoid_renorm", "sqrtsoftplus_renorm"):
             # The forced probabilities (nearly) all underflowed: nothing to replay with, so keep the
             # natural routing (_probs_gather returns zeros there).
             valid = valid & (new_weights.sum(dim = -1, keepdim = True) > 0)
@@ -1672,9 +1720,13 @@ def _wrap_checkpoint_funcs(layers):
             layer._gradient_checkpointing_func = _RecordingCheckpoint(checkpoint, layer_index)
 
 
+# Routers named otherwise that return (scores, top-k weights, top-k ids) like a TopKRouter.
+_ROUTER_CLASS_NAMES = ("Gemma4TextRouter",)
+
+
 def _is_router(module):
     name = type(module).__name__
-    return "TopKRouter" in name or "TopkRouter" in name
+    return "TopKRouter" in name or "TopkRouter" in name or name in _ROUTER_CLASS_NAMES
 
 
 def install_routing_replay(model, llm = None, tokenizer = None):
