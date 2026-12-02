@@ -235,9 +235,17 @@ def _chunked_grouped_mm(inputs, param, counts, ends, dtype, transpose):
                     return _masked_grouped_mm(inputs, weight, ends_device, 0, inputs.new_zeros((inputs.shape[0], out_dim)))
                 return _grouped_mm(inputs, weight, ends_device)
             except torch.cuda.OutOfMemoryError:
-                if not adaptive or E == 1:
+                if not adaptive:
                     raise
                 weight = None
+            if E == 1:
+                # One expert cannot be split: the fused kernel never builds its 16-bit copy, as on the chunk path.
+                if not _fused_fallback_ok(inputs, param):
+                    raise torch.cuda.OutOfMemoryError(
+                        f"Unsloth: one dequantized MXFP4 expert ({_expert_bytes(param, dtype)} bytes) does not fit"
+                    )
+                _CHUNK_BUDGET[device.index] = [0, _CHUNK_RETRY_CALLS, _expert_bytes(param, dtype)]
+                return mxfp4_grouped_matmul(inputs, param.data, _scales(param), counts, trans = not transpose)
             step = max(1, E // 2)
             _CHUNK_BUDGET[device.index] = [step * _expert_bytes(param, dtype), _CHUNK_RETRY_CALLS,
                                            E * _expert_bytes(param, dtype)]

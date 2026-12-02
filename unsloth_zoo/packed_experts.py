@@ -1288,12 +1288,28 @@ def _quantize_nf4_stack(value, dtype, module):
     return p
 
 
-def quantize_moe_expert_stacks(model, fmt, dtype = None):
-    """RTN-quantize every frozen 16-bit routed-expert stack in place; returns the count (unknown layouts skipped)."""
+def _nf4_device_ok(param):
+    return param.is_cuda
+
+
+def quantize_moe_expert_stacks(model, fmt, dtype = None, summary = None):
+    """RTN-quantize every frozen 16-bit routed-expert stack in place; returns the count (unknown layouts skipped).
+
+    ``summary`` (a dict) receives ``converted`` (stacks), ``dense`` ({reason: [stacks, bytes]} for the ones left 16 bit)
+    and ``unrouted`` (experts modules whose NF4 routing raised: put back to 16 bit, not counted)."""
     if fmt not in EXPERTS_QUANTIZE_FORMATS:
         raise ValueError(f"Unsloth: unknown expert quantization {fmt!r}")
     replaced = 0
-    for _, experts in list(iter_dense_expert_stacks(model)):
+    dense = {}
+    unrouted = []
+
+    def keep_dense(reason, experts):
+        stacks = [experts._parameters[name] for name, _ in _STACK_NAMES]
+        entry = dense.setdefault(reason, [0, 0])
+        entry[0] += len(stacks)
+        entry[1] += sum(p.numel() * p.element_size() for p in stacks)
+
+    for module_name, experts in list(iter_dense_expert_stacks(model)):
         plan = []
         for name, proj in _STACK_NAMES:
             param = experts._parameters[name]
@@ -1303,12 +1319,15 @@ def quantize_moe_expert_stacks(model, fmt, dtype = None):
                 break
             plan.append((name, param, transposed))
         if not plan:
+            keep_dense("unknown layout", experts)
             continue
-        if fmt == "nf4" and not plan[0][1].is_cuda:
+        if fmt == "nf4" and not _nf4_device_ok(plan[0][1]):
+            keep_dense("not on a CUDA device (bitsandbytes quantizes there)", experts)
             continue   # bitsandbytes quantizes on the GPU
         if fmt != "nf4":
             mult = 16 if fmt == "nvfp4" else 32
             if any((p.shape[-2] if t else p.shape[-1]) % mult for _, p, t in plan):
+                keep_dense(f"contraction dim not a multiple of {mult}", experts)
                 continue
         new = {}
         with torch.no_grad():
@@ -1326,9 +1345,18 @@ def quantize_moe_expert_stacks(model, fmt, dtype = None):
             try:
                 from unsloth_zoo.temporary_patches.moe_utils_bnb4bit import _route_generic_bnb4bit_experts_class
                 _route_generic_bnb4bit_experts_class(experts)
-            except Exception:
-                pass
+            except Exception as error:
+                # A 4-bit stack under a forward that was not routed for it would compute garbage: keep 16 bit.
+                for name, param, _ in plan:
+                    experts._parameters[name] = param
+                keep_dense("NF4 routing failed", experts)
+                unrouted.append(f"{module_name or type(experts).__name__}: {type(error).__name__}: {error}")
+                continue
         replaced += len(new)
+    if summary is not None:
+        summary["converted"] = replaced
+        summary["dense"] = dense
+        summary["unrouted"] = unrouted
     return replaced
 
 
