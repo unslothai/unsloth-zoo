@@ -14,9 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""transformers 5.25 passes the decoder layer's kwargs (output_router_logits, ...) on to Qwen4Exp's PLE layer and
-QSA indexer. Unsloth's replacements of those forwards must take and pass them on, and still work when none come."""
-
 import os
 
 import pytest

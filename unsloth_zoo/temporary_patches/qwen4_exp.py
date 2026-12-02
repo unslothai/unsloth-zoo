@@ -127,7 +127,6 @@ def qwen4_exp_qsa_indexer_forward_guarded(self, hidden_states, position_embeddin
             elif attention_mask.is_floating_point():
                 attention_mask = attention_mask.masked_fill(~filled, torch.finfo(attention_mask.dtype).min)
     from unsloth_zoo.temporary_patches.qwen4_exp import _reference_qsa_forward
-    # transformers >= 5.25 passes the decoder's kwargs (output_router_logits, ...) down; older ones pass none.
     return _reference_qsa_forward(self, hidden_states, position_embeddings, attention_mask, past_key_values, **kwargs)
 
 
@@ -523,7 +522,7 @@ _reference_ple_forward = None
 
 
 def qwen4_exp_ple_layer_forward(self, hidden_states, input_ids, past_key_values, conv_mask=None, **kwargs):
-    # transformers >= 5.25 passes the decoder's kwargs (output_router_logits, ...) down; older ones pass none.
+    # transformers >= 5.25 passes decoder kwargs (output_router_logits, ...); older versions pass none.
     # Compiler copies this source into its cache: use only `torch`, `self`, the arguments, the lazy import.
     from unsloth_zoo.temporary_patches.qwen4_exp import _reference_ple_forward
     # Keep residual half: fp32 gate sum under autocast would promote it and later MoE inputs
