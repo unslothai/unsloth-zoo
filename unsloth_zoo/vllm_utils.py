@@ -1781,7 +1781,7 @@ pass
 
 
 def _standby_rollout_shape(outputs, shape = (0, 0, 0)):
-    # Trainers pad prompts and completions separately per rollout: use the maxima across its generate calls, not per row.
+    # Trainers pad prompts and completions separately per rollout: size by the maxima, not per row.
     rows, prompt_max, completion_max = shape
     for out in outputs if isinstance(outputs, (list, tuple)) else ():
         prompt = len(getattr(out, "prompt_token_ids", None) or ())

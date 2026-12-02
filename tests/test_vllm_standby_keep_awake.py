@@ -511,5 +511,4 @@ def test_rollout_over_two_generate_calls_is_sized_as_one_padded_batch(monkeypatc
         self.llm.sleep(level = 2)
 
     split_rollout(trainer)
-    # 16 rows x (20 + 100), not 8 x (20 + 10) + 8 x (20 + 100)
     assert vu._standby_state(llm)["pending"]["tokens"] == 16 * 120
