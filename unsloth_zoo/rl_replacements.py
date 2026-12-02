@@ -5130,10 +5130,15 @@ def grpo_accumulated_loss(
         # Collective forwards (sharded FSDP2): PG's layout and verify forward are rank-local, so ranks would
         # run different forward counts. Its own line: unsloth rewrites the one above.
         _pg_engage = _pg_engage and not _collective_forwards
-        # The shared-prefix layout finds tokens by pad id, so it would drop a kept EOS that shares it.
-        _pg_engage = _pg_engage and pad_eos_rows is None
-        # Same for real prompt tokens that share the pad id (prompt_real_mask).
-        _pg_engage = _pg_engage and prompt_real_mask is None
+        # A kept EOS or real prompt tokens that share the pad id (pad_eos_rows / prompt_real_mask): the shared-prefix
+        # layout must take its real tokens from attention_mask, as the packed path does. An older unsloth builder
+        # finds tokens by pad id only, so PrefixGrouper stays off there.
+        _pg_real_mask = None
+        if pad_eos_rows is not None or prompt_real_mask is not None:
+            if _pg_engage and getattr(_pg_funcs[0], "_unsloth_real_mask", False) and torch.is_tensor(attention_mask):
+                _pg_real_mask = attention_mask.to(torch.bool)
+            else:
+                _pg_engage = False
         # Score centering gathers its heads in the packed or padded forward; PrefixGrouper's would skip them.
         _pg_engage = _pg_engage and _sc_ids is None
 
@@ -5201,6 +5206,7 @@ def grpo_accumulated_loss(
                 _pg_layout = _pg_build_layout(
                     input_ids, logits_to_keep, _pg_pad_id, _pg_num_gen, left_pad_tokens_per_prompt,
                     max_segment_cap = _pg_sw,
+                    **({} if _pg_real_mask is None else {"real_mask": _pg_real_mask}),
                 )
                 _pg_unsafe = getattr(unwrapped_model, "_unsloth_prefix_grouper_grad_unsafe", None)
                 if _pg_unsafe is None:
