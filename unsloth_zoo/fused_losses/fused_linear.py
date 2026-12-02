@@ -2182,7 +2182,6 @@ def _score_overwrite(dz, ids, vals, write, first, last):
 def _score_impl(hidden, weight, bias, targets, mask, score_ids, temperature, mul, div, cap, compute_dtype,
                 need_any, need_w, rows):
     device = weight.device
-    N = hidden.shape[0]
     V = weight.shape[0]
     ids, valid = _score_ids(targets, mask, score_ids, V, device)
     inv_t, scale, cap_ = _scalars(temperature, mul, div, cap)
