@@ -15,8 +15,7 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """GRPO grad path: a pad id that is one of the EOS ids (Qwen-style pad <|endoftext|>, stop <|im_end|>) must not
-turn PrefixGrouper off. A completion that really ends on the pad id hands the layout TRL's real-token mask when the
-unsloth builder takes one (real_mask); an older builder keeps PrefixGrouper off."""
+turn PrefixGrouper off, except for a completion ending on the pad id under a builder without real_mask."""
 import inspect
 import types
 
@@ -143,7 +142,6 @@ def test_completion_ending_on_the_pad_id_keeps_prefix_grouper_off(monkeypatch):
 
 
 def test_completion_ending_on_the_pad_id_gives_the_layout_the_real_token_mask(monkeypatch):
-    # Same rows with a builder that takes real_mask: PrefixGrouper engages, and its real tokens include the EOS slot.
     P = ENDOFTEXT
     completions = [[6, IM_END, P, P], [7, 8, P, P], [9, IM_END, P, P], [6, 7, 8, IM_END]]
     calls, mask, trl = _run(monkeypatch, completions, real_mask_builder = True)
@@ -151,14 +149,13 @@ def test_completion_ending_on_the_pad_id_gives_the_layout_the_real_token_mask(mo
     (ids, keep, pad, G, lp), kwargs = _run.calls[0]
     real = kwargs["real_mask"]
     assert real.dtype == torch.bool and real.shape == ids.shape
-    # Left-packed rows: prompt (3, one of them pad-led) + kept completion tokens, the stop on the pad id included.
     assert real.sum(dim = 1).tolist() == [4, 5, 5, 7]
-    assert int(ids[1, int(real[1].sum()) - 1]) == P   # row 1's last real token is its EOS, which shares the pad id
+    assert int(ids[1, int(real[1].sum()) - 1]) == P
     assert mask.sum(dim = 1).tolist() == trl.sum(dim = 1).tolist() == [2, 3, 2, 4]
 
 
 def test_old_builder_never_receives_real_mask(monkeypatch):
-    # No pad-id EOS kept: the builder is called exactly as before, with no real_mask keyword.
+    # No pad-id EOS kept, so a real_mask-capable builder still gets no real_mask keyword.
     P = ENDOFTEXT
     completions = [[6, IM_END, P, P], [7, 8, IM_END, P], [9, IM_END, P, P], [6, 7, 8, IM_END]]
     calls, _, _ = _run(monkeypatch, completions, real_mask_builder = True)

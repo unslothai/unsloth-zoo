@@ -5130,9 +5130,7 @@ def grpo_accumulated_loss(
         # Collective forwards (sharded FSDP2): PG's layout and verify forward are rank-local, so ranks would
         # run different forward counts. Its own line: unsloth rewrites the one above.
         _pg_engage = _pg_engage and not _collective_forwards
-        # A kept EOS or real prompt tokens that share the pad id (pad_eos_rows / prompt_real_mask): the shared-prefix
-        # layout must take its real tokens from attention_mask, as the packed path does. An older unsloth builder
-        # finds tokens by pad id only, so PrefixGrouper stays off there.
+        # An older builder finds real tokens by pad id, so it would drop kept pad-id tokens: PrefixGrouper stays off.
         _pg_real_mask = None
         if pad_eos_rows is not None or prompt_real_mask is not None:
             if _pg_engage and getattr(_pg_funcs[0], "_unsloth_real_mask", False) and torch.is_tensor(attention_mask):
