@@ -14,9 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Live PEFT LM head cross entropy against an independent oracle (the head's own forward on every row plus
-torch cross entropy, float64): VeLoRA's batch projection, gradient hooks on head tensors, an unused trainable
-adapter, and the all-rows fallback's saved tensor bytes. CPU only."""
+"""Fused CE through a live PEFT lm_head vs. a float64 oracle (head forward on every row, torch CE); CPU only."""
 
 import copy
 
@@ -55,7 +53,7 @@ def _peft_head(dtype = torch.float64, vocab = V, **cfg):
 
 def _labels(all_ignored = False):
     labels = torch.randint(0, V, (B, T), generator = torch.Generator().manual_seed(1))
-    labels[0, :5] = -100  # prompt rows
+    labels[0, :5] = -100
     labels[1, 7] = -100
     if all_ignored:
         labels.fill_(-100)
@@ -85,7 +83,6 @@ def _zoo(head, hidden, labels, **kw):
 
 
 def _oracle(head, hidden, labels):
-    """The head's own forward on every row and torch cross entropy (sum / labelled tokens)."""
     for p in head.parameters():
         p.grad = None
     h = hidden.detach().requires_grad_(True)
@@ -107,8 +104,7 @@ def _assert_matches(got, want):
     torch.testing.assert_close(got[2], want[2], rtol = 1e-5, atol = 1e-7)
 
 
-# A-12: VeLoRA batch_average projects onto the normalized mean of every input row of the call; zeroing the
-# ignored rows' inputs first changed that mean (25% lora_A gradient error) while the loss stayed the same.
+# A-12: VeLoRA's batch mean spans all input rows, so zeroing ignored inputs gave a 25% lora_A gradient error.
 @pytest.mark.skipif(not hasattr(peft, "VeloraConfig"), reason = "VeLoRA needs PEFT >= 0.20")
 @pytest.mark.parametrize("init_type", ["batch_average", "batch_average_once"])
 def test_velora_head_matches_direct_peft_forward(init_type):
@@ -117,11 +113,10 @@ def test_velora_head_matches_direct_peft_forward(init_type):
     hidden, labels = _hidden(), _labels()
     got = _zoo(head, hidden, labels)
     want = _oracle(ref, hidden, labels)
-    assert got[3] == 0  # VeLoRA keeps the single all-rows head call
+    assert got[3] == 0
     _assert_matches(got[:3], want)
 
 
-# A-12 counterpart: a row-wise head still zeroes the ignored rows' inputs (half precision overflow guard).
 def test_rowwise_head_still_zeroes_ignored_inputs(monkeypatch):
     monkeypatch.setattr(ce, "_CHUNKED_MODULE_HEAD", False, raising = False)
     head = _peft_head()
@@ -136,7 +131,6 @@ def test_rowwise_head_still_zeroes_ignored_inputs(monkeypatch):
 
 @pytest.mark.skipif(not hasattr(peft, "MontecloraConfig"), reason = "MonteCLoRA needs PEFT >= 0.20")
 def test_row_independent_variant_still_zeroes_ignored_inputs():
-    # MonteCLoRA keeps the all-rows call (one sample per loss) and is row-independent: inputs still zeroed.
     head = _peft_head(lora_dropout = 0.25, monteclora_config = peft.MontecloraConfig(num_samples = 2))
     seen = []
     head.register_forward_pre_hook(lambda m, args: seen.append(args[0].detach().clone()))
@@ -146,8 +140,6 @@ def test_row_independent_variant_still_zeroes_ignored_inputs():
     assert (seen[0][labels == -100] == 0).all()
 
 
-# A-13: the chunked route passed the live parameters to autograd.grad once per chunk and returned their gradient
-# again from the outer Function, so a tensor hook ran once per chunk and once more (gradient 2x wrong).
 @pytest.mark.parametrize("chunked", [True, False])
 def test_head_parameter_hook_runs_once(chunked, monkeypatch):
     monkeypatch.setattr(ce, "_CHUNKED_MODULE_HEAD", chunked, raising = False)
@@ -190,8 +182,6 @@ def _two_adapter_head():
     return head, parked
 
 
-# A-14: the chunked route turned the parked adapter's absent gradient into zeros, so AdamW weight decay moved it
-# (1.0 -> 0.99) while the all-rows route left it untouched.
 @pytest.mark.parametrize("chunked", [True, False])
 def test_unused_adapter_keeps_no_gradient(chunked, monkeypatch):
     monkeypatch.setattr(ce, "_CHUNKED_MODULE_HEAD", chunked, raising = False)
@@ -211,7 +201,6 @@ def test_unused_adapter_keeps_no_gradient(chunked, monkeypatch):
 
 
 def test_used_parameter_with_zero_gradient_keeps_a_zero_tensor():
-    # lora_B = 0 (the default init) makes lora_A's gradient exactly zero, but lora_A is used: zeros, not None.
     head = _peft_head(init_lora_weights = True)
     ref = copy.deepcopy(head)
     hidden, labels = _hidden(), _labels()
@@ -232,10 +221,7 @@ def test_all_ignored_batch_gives_zero_gradients(chunked, monkeypatch):
     assert (h_grad == 0).all()
 
 
-# A-6: after the all-rows head call, plain cross entropy used to upcast the whole vocabulary tensor to float32 and
-# keep float32 copies for backward; the row-bounded cross_entropy_rows keeps only the logits and row statistics.
 def _saved_bytes(fn, params):
-    """Bytes of the floating storages autograd saves for backward, parameters excluded (activation memory)."""
     storages = {}
     skip = {p.untyped_storage().data_ptr() for p in params}
 
@@ -261,14 +247,13 @@ def test_all_rows_plain_ce_saves_no_float32_vocabulary_copy(monkeypatch):
         trainer = None, hidden_states = hidden, lm_head_weight = head.base_layer.weight, lm_head_bias = None,
         labels = labels, torch_compile = False, shift_labels = False, lm_head_module = head), head.parameters())
     loss.backward()
-    # The bfloat16 logits themselves (2 bytes per element) plus row vectors; float32 vocabulary copies add 4+ each.
+    # 1.5x the bf16 logits: row vectors fit, a float32 vocabulary copy (2x) would not.
     bf16_logits = B * T * vocab * 2
     assert saved < 1.5 * bf16_logits, (saved, bf16_logits)
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32, torch.float64])
 def test_all_rows_plain_ce_matches_logits_ce_loss(dtype, monkeypatch):
-    # Parity with the previous reduction (_logits_ce_loss on the same masked head logits): loss, dtype, gradients.
     monkeypatch.setattr(ce, "_CHUNKED_MODULE_HEAD", False, raising = False)
     head = _peft_head(dtype)
     ref = copy.deepcopy(head)
@@ -293,7 +278,6 @@ def test_all_rows_plain_ce_matches_logits_ce_loss(dtype, monkeypatch):
 @pytest.mark.parametrize("kw", [dict(label_smoothing = 0.1), dict(logit_softcapping = 3.0),
                                 dict(logit_scale_multiply = 1.5), dict(logits_bias = torch.randn(V, dtype = torch.float64))])
 def test_all_rows_transformed_ce_matches_oracle(kw, monkeypatch):
-    # Transforms and smoothing keep the previous reduction; checked against torch on the head's own logits.
     monkeypatch.setattr(ce, "_CHUNKED_MODULE_HEAD", False, raising = False)
     head = _peft_head()
     ref = copy.deepcopy(head)

@@ -977,8 +977,7 @@ _PER_EXAMPLE_HEAD_HOOKS = ("_adapter_names_pre_forward_hook", "_alora_offsets_pr
 _ROWWISE_LORA_VARIANTS = frozenset((
     "DoraLinearVariant", "QALoraLinearVariant", "BdLoraLinearVariant", "MiCALinearVariant", "KasaLinearVariant",
 ))
-# Variants whose output row depends on its own input row only (zeroing an ignored row changes no other row).
-# Not VeLoRA: batch_average projects onto the mean of every input row of the call.
+# Output row depends only on its own input row, so zeroing ignored rows is safe; not VeLoRA (batch mean).
 _ROW_INDEPENDENT_LORA_VARIANTS = _ROWWISE_LORA_VARIANTS | frozenset((
     "MontecloraLinearVariant", "ArrowLinearVariant", "ALoraLinearVariant",
 ))
@@ -1027,8 +1026,7 @@ def _module_head_chunkable(lm_head, base, hidden_states, n_targets, scaling):
         # FSDP2 / ZeRO-3 shards gather and reduce in the head's own hooks, once per forward.
         if hasattr(param, "ds_id") or type(param).__name__ == "DTensor":
             return False
-        # A tensor hook (param.register_hook) would run on every chunk's autograd.grad and again on the
-        # gradient the loss returns.
+        # A tensor hook would run on every chunk's autograd.grad and again on the returned gradient.
         if param.requires_grad and getattr(param, "_backward_hooks", None):
             return False
     return True
@@ -1135,8 +1133,7 @@ class _ModuleHeadChunkedCE(torch.autograd.Function):
                                                        params)
         ctx.need_h = grad_hidden is not None
         ctx.dtypes = [p.dtype for p in params]
-        # A tensor no chunk used (a parked adapter) keeps no gradient, as on the all-rows path: a zero gradient
-        # would let weight decay move it. With no labelled row every tensor gets zeros, as the all-rows loss does.
+        # Unused tensors keep grad None (zeros would let weight decay move a parked adapter); no labelled row: zeros.
         if keep.numel() == 0:
             accum = [torch.zeros_like(p) for p in params]
         ctx.save_for_backward(scale, *(() if grad_hidden is None else (grad_hidden,)), *accum)
@@ -1179,7 +1176,6 @@ def _module_head_chunked_ce(lm_head, vocab_size, hidden_states, targets, n_items
     return _ModuleHeadChunkedCE.apply(hidden, *args, scale, int(rows), kwargs, *params)
 
 
-# Any of these keeps _logits_ce_loss after the all-rows head call; plain CE uses cross_entropy_rows.
 _LOGIT_TRANSFORM_KEYS = ("label_smoothing", "logit_scale_multiply", "logit_scale_divide", "logit_softcapping")
 
 
@@ -1214,7 +1210,6 @@ def _module_head_ce_loss(lm_head, hidden_states, labels, mask, n_items, shift_la
             and all(_lora_variants_rowwise(m, _ROW_INDEPENDENT_LORA_VARIANTS) for m in lm_head.modules())):
         # Row-wise head over a plain Linear: zero ignored inputs so a half precision overflow in
         # lora_A cannot reach backward as 0*inf; same shape keeps per-row adapter_names/dropout.
-        # Not for a variant reading statistics of every row (VeLoRA's batch mean): that would change them.
         hidden_states = hidden_states.masked_fill((targets == ignore_index).reshape(rows).unsqueeze(-1), 0)
     logits = lm_head(hidden_states)
     targets = targets.to(logits.device)
@@ -1229,7 +1224,7 @@ def _module_head_ce_loss(lm_head, hidden_states, labels, mask, n_items, shift_la
     # One count (a DataParallel replica passes several) on the loss device: the head may sit on another GPU.
     n_items = _chunked_logprob._ce_divisor(n_items, targets, ignore_index, logits.device)
     if all(not kwargs.get(key, None) for key in _LOGIT_TRANSFORM_KEYS) and kwargs.get("logits_bias", None) is None:
-        # Plain CE: row-bounded float32 statistics, not a float32 copy of the whole vocabulary tensor.
+        # Row-bounded float32 statistics: no float32 copy of the whole vocabulary tensor.
         nll = cross_entropy_rows(logits, targets, ignore_index = ignore_index)
         return nll.sum().float() / _nonzero_count(n_items)
     return _logits_ce_loss(logits, targets, n_items, kwargs)
