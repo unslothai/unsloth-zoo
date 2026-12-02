@@ -1,11 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Unsloth Zoo - Utilities for Unsloth
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-"""Packed expert stack copy_ (load_state_dict):
-1. A source of another encoding with the same bytes per row (GGUF IQ4_NL into Q4_0, both 18 bytes per 32 columns)
-   is refused: copying the bytes but keeping the destination's type decodes wrong, finite weights.
-2. Scales are written in place, so a detached snapshot taken before the copy (state_dict(), which shares the codes)
-   decodes the copied codes with the copied scales, not the old ones (MXFP8: a 2^7 scale gap)."""
 
 import pytest
 import torch
@@ -15,8 +10,6 @@ import unsloth_zoo.packed_experts as pe
 
 
 class _TypedExpertParam(pe._PackedExpertParam):
-    """Toy GGUF-like format: one fp32 scale per row, codes read as int8 or uint8 by `code_type` (same bytes)."""
-
     packed_format = "toy_typed"
 
     def __new__(cls, data, requires_grad = False, code_type = None, **kwargs):

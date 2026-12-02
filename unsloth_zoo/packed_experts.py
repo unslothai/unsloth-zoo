@@ -431,11 +431,10 @@ class _PackedExpertParam(torch.nn.Parameter):
             )
         if src.packed_transposed != self.packed_transposed or src.packed_scales.shape != self.packed_scales.shape \
                 or src._layout() != self._layout():
-            # _layout: a subclass's own encoding (GGUF ggml_type: IQ4_NL and Q4_0 blocks have the same bytes).
+            # Same bytes can be different encodings (IQ4_NL vs Q4_0 blocks), so compare _layout() too.
             raise RuntimeError(f"Unsloth: {self.packed_format} expert stacks with different layouts cannot be copied")
         torch.Tensor.copy_(self, src, non_blocking = non_blocking)
-        # In place where the layout allows: a detached view (a state_dict snapshot) shares these tensors with the
-        # codes it shares, so rebinding them would leave it decoding the new codes with the old scales.
+        # Copy in place when possible: a detached snapshot shares these tensors and must see the new scales.
         self.packed_scales = _copy_companion(self.packed_scales, src.packed_scales, self.device, non_blocking)
         if src.packed_global is not None:
             self.packed_global = _copy_companion(self.packed_global, src.packed_global, self.device, non_blocking)
@@ -444,8 +443,6 @@ class _PackedExpertParam(torch.nn.Parameter):
         return self
 
     def _layout(self):
-        """Non-tensor constructor arguments that define how the bytes decode (all but the compute dtype and the
-        global scale mode, which copy_ takes from the source)."""
         return {k: v for k, v in self._init_kwargs().items()
                 if k not in ("packed_dtype", "packed_global_mode") and not isinstance(v, torch.Tensor) and v is not None}
 
