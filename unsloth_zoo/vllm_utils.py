@@ -524,15 +524,270 @@ def _setup_vllm_external_launcher(engine_args, launch_info):
     engine_args["distributed_executor_backend"] = "external_launcher"
     # vLLM needs a seed with external_launcher; offset per rank as TRL colocate does (seed =
     # process_index // tp), else GRPO prompt copies on several ranks sample identical completions.
-    engine_args["seed"] = int(engine_args.get("seed") or 0) + dist.get_rank()
+    # The ranks of one tensor parallel engine share a seed: they must sample the same tokens.
+    tp = int(engine_args.get("tensor_parallel_size", 1) or 1)
+    if dist.get_world_size() % tp != 0:
+        raise NotImplementedError(
+            f"Unsloth: vLLM tensor_parallel_size = {tp} must divide the torchrun world size "
+            f"({dist.get_world_size()})."
+        )
+    engine_args["seed"] = int(engine_args.get("seed") or 0) + dist.get_rank() // tp
     if local_index is not None and local_index == local_rank:
         local_index = None
     print(
         f"Unsloth: torchrun rank {dist.get_rank()}/{dist.get_world_size()}: vLLM engine on "
-        f"{get_target_device()} with the external_launcher executor."
+        f"{get_target_device()} with the external_launcher executor"
+        + (f", tensor parallel over {tp} ranks." if tp > 1 else ".")
     )
     return local_index
 pass
+
+
+def _check_vllm_tensor_parallel(
+    tensor_parallel_size, config, use_bitsandbytes = False, is_fp8 = False, fp8_mode = None,
+    use_async = False, use_engine = False, return_args = False, expert_parallel = False,
+    is_vision_model = False, launch_info = None,
+):
+    """Return tensor_parallel_size if the training model can alias its per-rank shards, else raise."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    tp = int(tensor_parallel_size or 1)
+    if tp < 1:
+        raise ValueError(f"Unsloth: tensor_parallel_size must be >= 1, got {tensor_parallel_size}.")
+    if tp == 1: return 1
+    what = f"Unsloth: a tensor parallel vLLM engine (tensor_parallel_size = {tp})"
+    quant = getattr(config, "quantization_config", None)
+    if use_bitsandbytes or is_fp8 or fp8_mode is not None or quant:
+        raise NotImplementedError(
+            f"{what} shares 16-bit weights only: bitsandbytes 4-bit and FP8 shards are packed per rank, so the "
+            "training model cannot alias them. Load in 16-bit (load_in_4bit = False, no load_in_fp8), or use "
+            "tensor_parallel_size = 1."
+        )
+    if use_async or use_engine or return_args or expert_parallel:
+        raise NotImplementedError(
+            f"{what} runs only as the synchronous colocated LLM under torchrun (no async engine, LLMEngine, "
+            "`vllm serve` args or expert parallel)."
+        )
+    if is_vision_model or hasattr(config, "vision_config"):
+        raise NotImplementedError(f"{what} supports text models only.")
+    if launch_info is None:
+        raise NotImplementedError(
+            f"{what} needs torchrun: every tensor parallel rank is a torchrun process "
+            "(the external_launcher executor)."
+        )
+    world_size = launch_info[2]
+    if world_size % tp != 0:
+        raise NotImplementedError(f"{what} needs tp to divide the torchrun world size ({world_size}).")
+    text = getattr(config, "text_config", config)
+    heads = getattr(text, "num_attention_heads", None)
+    kv_heads = getattr(text, "num_key_value_heads", None) or heads
+    if heads is None or heads % tp != 0 or kv_heads % tp != 0:
+        raise NotImplementedError(
+            f"{what} needs num_attention_heads ({heads}) and num_key_value_heads ({kv_heads}) divisible by tp: "
+            "vLLM replicates key / value heads when there are fewer than tp, which the training shards do not."
+        )
+    return tp
+pass
+
+
+def _vllm_tp_group():
+    # All Unsloth Zoo code licensed under LGPLv3
+    try:
+        from vllm.distributed.parallel_state import get_tp_group
+        group = get_tp_group()
+    except Exception:
+        return None
+    if group is None or int(getattr(group, "world_size", 1)) <= 1: return None
+    return group
+pass
+
+
+def _tag_vllm_tp_view(view, dim, full_shape, group):
+    # All Unsloth Zoo code licensed under LGPLv3
+    view._unsloth_vllm_tp = (int(dim), tuple(int(x) for x in full_shape), int(group.world_size), list(group.ranks))
+    return view
+pass
+
+
+def vllm_tp_layout(tensor):
+    """(dim, full_shape, tp, ranks) of a tagged vLLM tensor parallel view, else None."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    return getattr(tensor, "_unsloth_vllm_tp", None)
+pass
+
+
+def _vllm_tp_proj_split(proj):
+    """tp split of a vLLM layer: "col" (output rows), "row" (input columns), "vocab", or None (whole on every rank)."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    if int(getattr(proj, "tp_size", 1) or 1) <= 1: return None
+    names = {cls.__name__ for cls in type(proj).__mro__}
+    if "VocabParallelEmbedding" in names: return "vocab"
+    if "RowParallelLinear" in names: return "row"
+    if "ColumnParallelLinear" in names: return "col"
+    raise NotImplementedError(
+        f"Unsloth: cannot share {type(proj).__name__} of a tensor parallel vLLM engine with training."
+    )
+pass
+
+
+def _gather_vllm_vocab_parallel(proj, tensor, group):
+    # All Unsloth Zoo code licensed under LGPLv3
+    if int(getattr(proj, "num_added_embeddings", 0) or 0) != 0:
+        raise NotImplementedError(
+            "Unsloth: a tensor parallel vLLM embedding with added vocabulary rows cannot be gathered for training."
+        )
+    return group.all_gather(tensor.contiguous(), dim = 0)
+pass
+
+
+def _check_vllm_tp_state_dict_model(vllm_internals, config, is_vision_model):
+    # All Unsloth Zoo code licensed under LGPLv3
+    text_config = getattr(config, "text_config", config)
+    model_type = getattr(text_config, "model_type", "")
+    refuse = None
+    if is_vision_model or hasattr(config, "vision_config"): refuse = "vision models"
+    elif is_deepseek_v41_config(config) or is_qwen4_exp_config(config) or _is_gemma4_config(config):
+        refuse = f"{model_type}"
+    else:
+        model = getattr(vllm_internals, "model", None)
+        layers = getattr(model, "layers", None)
+        packed = getattr(vllm_internals, "packed_modules_mapping", None) or {}
+        if layers is None: refuse = "this model layout"
+        elif packed.get("qkv_proj") == ["qkv_proj"]: refuse = "a model whose HF checkpoint fuses qkv_proj"
+        else:
+            for kk, layer in enumerate(layers):
+                attn, mlp = getattr(layer, "self_attn", None), getattr(layer, "mlp", None)
+                ok = (
+                    attn is not None and getattr(attn, "qkv_proj", None) is not None
+                    and getattr(attn, "o_proj", None) is not None and not _is_vllm_mla_attention(attn)
+                    and mlp is not None and getattr(mlp, "gate_up_proj", None) is not None
+                    and getattr(mlp, "down_proj", None) is not None
+                )
+                if not ok:
+                    refuse = f"layer {kk} (not a dense self_attn.qkv_proj / mlp.gate_up_proj decoder layer)"
+                    break
+    if refuse is not None:
+        raise NotImplementedError(
+            f"Unsloth: a tensor parallel vLLM engine shares weights with training for dense text decoders only "
+            f"(Llama / Qwen / Mistral style), not {refuse}. Use tensor_parallel_size = 1."
+        )
+pass
+
+
+def _tp_group_equal_inputs(group, payload):
+    """Gather every rank's payload; compare only the first 3 fields, since equal tensors pickle unequally."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    import pickle
+    import torch.distributed as dist
+    gathered = [None] * group.world_size
+    dist.all_gather_object(gathered, payload, group = group.cpu_group)
+    first = pickle.dumps(gathered[0][:3])
+    return gathered, all(pickle.dumps(x[:3]) == first for x in gathered[1:])
+pass
+
+
+TP_GROUP_GENERATE_CALLS = {"concatenated": 0, "same": 0, "rng_synced": 0, "diverged": 0}
+
+def _sync_tp_sampling_rng(group):
+    """Every tp rank samples from the group's first rank's RNG states, else the ranks pick different tokens."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    if os.environ.get("UNSLOTH_VLLM_TP_SYNC_RNG", "1") == "0": return
+    import random
+    import numpy
+    import torch.distributed as dist
+    states = [(
+        random.getstate(), numpy.random.get_state(), torch.get_rng_state(),
+        torch.cuda.get_rng_state() if torch.cuda.is_available() else None,
+    )]
+    dist.broadcast_object_list(states, src = group.ranks[0], group = group.cpu_group)
+    py, np_state, cpu, cuda = states[0]
+    random.setstate(py)
+    numpy.random.set_state(np_state)
+    torch.set_rng_state(cpu)
+    if cuda is not None: torch.cuda.set_rng_state(cuda)
+    TP_GROUP_GENERATE_CALLS["rng_synced"] += 1
+pass
+
+
+def _check_tp_outputs_agree(group, outputs):
+    # All Unsloth Zoo code licensed under LGPLv3
+    if os.environ.get("UNSLOTH_VLLM_TP_CHECK", "1") == "0": return
+    import hashlib
+    import torch.distributed as dist
+    digest = hashlib.sha1()
+    for output in outputs:
+        for completion in getattr(output, "outputs", ()):
+            digest.update(repr(list(getattr(completion, "token_ids", ()))).encode())
+    gathered = [None] * group.world_size
+    dist.all_gather_object(gathered, digest.hexdigest(), group = group.cpu_group)
+    if len(set(gathered)) != 1:
+        TP_GROUP_GENERATE_CALLS["diverged"] += 1
+        raise RuntimeError(
+            "Unsloth: the ranks of a tensor parallel vLLM engine generated different tokens for the same requests; "
+            "their sampling RNG states differ. Do not reseed the ranks separately between generate calls, or pass "
+            "a seed in SamplingParams."
+        )
+pass
+
+def _install_tp_group_generate(llm):
+    """Make the tp ranks step on the same requests: one generate over the gathered prompts, sliced back per rank."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    group = _vllm_tp_group()
+    if group is None or getattr(llm.generate, "_unsloth_tp_group", False): return
+    original = llm.generate
+
+    @functools.wraps(original)
+    def generate(prompts = None, sampling_params = None, *args, **kwargs):
+        if os.environ.get("UNSLOTH_VLLM_TP_GATHER", "1") == "0":
+            return original(prompts, sampling_params, *args, **kwargs)
+        single = prompts is None or isinstance(prompts, (str, dict)) or (
+            isinstance(prompts, (list, tuple)) and len(prompts) != 0 and isinstance(prompts[0], int)
+        )
+        local = [prompts] if single else list(prompts)
+        local_params = list(sampling_params) if isinstance(sampling_params, (list, tuple)) else sampling_params
+        lora = kwargs.get("lora_request")
+        lora_ids = [getattr(x, "lora_int_id", None) for x in lora] if isinstance(lora, (list, tuple)) \
+            else getattr(lora, "lora_int_id", None)
+        payload = (local, local_params, lora_ids, lora if isinstance(lora, (list, tuple)) else None)
+        gathered, same = _tp_group_equal_inputs(group, payload)
+        _sync_tp_sampling_rng(group)
+        if same:
+            TP_GROUP_GENERATE_CALLS["same"] += 1
+            outputs = original(prompts, sampling_params, *args, **kwargs)
+            _check_tp_outputs_agree(group, outputs)
+            return outputs
+        TP_GROUP_GENERATE_CALLS["concatenated"] += 1
+        import pickle
+        if isinstance(lora, (list, tuple)):
+            if not all(isinstance(x[3], (list, tuple)) for x in gathered):
+                raise RuntimeError(
+                    "Unsloth: the ranks of a tensor parallel vLLM engine must all pass per-prompt lora_request lists, "
+                    "or all one adapter."
+                )
+            kwargs["lora_request"] = [r for x in gathered for r in x[3]]
+        elif any(isinstance(x[3], (list, tuple)) or x[2] != gathered[0][2] for x in gathered):
+            raise RuntimeError(
+                "Unsloth: the ranks of a tensor parallel vLLM engine passed different LoRA adapters to one generate."
+            )
+        counts = [len(x[0]) for x in gathered]
+        every = [p for x in gathered for p in x[0]]
+        if isinstance(local_params, list):
+            every_params = [p for x in gathered for p in x[1]]
+        else:
+            if any(pickle.dumps(x[1]) != pickle.dumps(local_params) for x in gathered):
+                raise RuntimeError(
+                    "Unsloth: the ranks of a tensor parallel vLLM engine passed different sampling_params to one "
+                    "generate; pass one list entry per prompt instead."
+                )
+            every_params = local_params
+        outputs = original(every, every_params, *args, **kwargs)
+        _check_tp_outputs_agree(group, outputs)
+        start = sum(counts[: group.rank_in_group])
+        return list(outputs)[start : start + counts[group.rank_in_group]]
+
+    generate._unsloth_tp_group = True
+    llm.generate = generate
+pass
+
 
 @contextlib.contextmanager
 def _scoped_environ(updates):
@@ -2659,6 +2914,10 @@ def _get_vllm_state_dict(llm, return_state_dict = False, config = None, is_visio
 
     assert(config is not None)
 
+    tp_group = _vllm_tp_group()
+    if tp_group is not None:
+        _check_vllm_tp_state_dict_model(vllm_internals, config, is_vision_model)
+
     if is_deepseek_v41_config(config):
         # Native-name views of vLLM's DeepSeek-V4.1 text model (unsloth_zoo/vllm_deepseek_v41.py)
         quant_state_dict = get_deepseek_v41_vllm_state_dict(vllm_internals, config)
@@ -2730,6 +2989,19 @@ def _get_vllm_state_dict(llm, return_state_dict = False, config = None, is_visio
 
         # Slicing offsets
         output_sizes = getattr(proj, "output_sizes", None)
+        tp_split = _vllm_tp_proj_split(proj) if tp_group is not None else None
+        if tp_split is not None and (
+            getattr(qweight, "bnb_quant_state", None) is not None or not qweight.dtype.is_floating_point
+            or qweight.dtype.itemsize < 2
+        ):
+            raise NotImplementedError(
+                f"Unsloth: {prefix} is a quantized shard of a tensor parallel vLLM engine; only 16-bit weights "
+                "can be shared at tensor_parallel_size > 1."
+            )
+        if tp_split == "col" and output_sizes is not None:
+            # output_sizes are the whole model's; this rank holds output_partition_sizes rows of each.
+            full_sizes = list(output_sizes)
+            output_sizes = list(proj.output_partition_sizes)
         if output_sizes is not None:
             dim_offsets = np.cumsum([0] + output_sizes)
         else:
@@ -2819,6 +3091,22 @@ def _get_vllm_state_dict(llm, return_state_dict = False, config = None, is_visio
                 weight = qweight[dim_offsets[kk] : dim_offsets[kk + 1]]
             else:
                 weight = qweight
+            if tp_split in ("col", "row") and os.environ.get("UNSLOTH_VLLM_TP_ALIAS", "1") == "0":
+                weight = weight.clone()
+            if tp_split == "vocab":
+                # Vocab parallel: a gathered whole copy, not a view.
+                weight = _gather_vllm_vocab_parallel(proj, qweight, tp_group)
+            elif tp_split == "col":
+                rows = full_sizes[kk] if (slice_weights and getattr(proj, "output_sizes", None) is not None) \
+                    else int(proj.output_size)
+                if rows != weight.shape[0] * tp_group.world_size:
+                    raise NotImplementedError(
+                        f"Unsloth: {prefix} holds {weight.shape[0]} of {rows} rows on this tensor parallel rank, "
+                        f"not 1 / {tp_group.world_size} of them (replicated key / value heads?)."
+                    )
+                _tag_vllm_tp_view(weight, 0, (rows, weight.shape[1]), tp_group)
+            elif tp_split == "row":
+                _tag_vllm_tp_view(weight, 1, (weight.shape[0], int(proj.input_size)), tp_group)
 
         # Truncate embedding / lm_head to vocab_size; mllama prefers
         # org_vocab_size (= text_config.vocab_size + 8).
@@ -2841,6 +3129,11 @@ def _get_vllm_state_dict(llm, return_state_dict = False, config = None, is_visio
                 bias_tensor = bias[dim_offsets[kk] : dim_offsets[kk + 1]]
             else:
                 bias_tensor = bias
+            if tp_split == "vocab":
+                bias_tensor = _gather_vllm_vocab_parallel(proj, bias, tp_group)
+            elif tp_split == "col":
+                _tag_vllm_tp_view(bias_tensor, 0, (weight._unsloth_vllm_tp[1][0],), tp_group)
+            # A row parallel bias is whole on every rank (vLLM adds it once, after the reduce).
 
             # Apply vocab_size truncation for bias as well
             if shrink_size is not None and is_vocab:
@@ -3714,8 +4007,10 @@ def convert_vllm_to_huggingface(quant_state_dict, config, dtype = torch.float16,
 
             if f"{layer_name}.bias" in quant_state_dict:
                 has_bias = True
+                bias_layout = vllm_tp_layout(quant_state_dict[f"{layer_name}.bias"])
                 bias = _unwrap_tensor(quant_state_dict[f"{layer_name}.bias"])
                 bias = torch.nn.Parameter(bias, requires_grad = False)
+                if bias_layout is not None: bias._unsloth_vllm_tp = bias_layout
             else:
                 has_bias = False
                 bias = None
@@ -3820,11 +4115,15 @@ def convert_vllm_to_huggingface(quant_state_dict, config, dtype = torch.float16,
                 layer.bias = bias
             elif not any(x in layer_name for x in layernorm_names):
                 layer = Linear(0, 0, device = get_target_device(), bias = has_bias)
-                layer.in_features  = weight.shape[1]
-                layer.out_features = weight.shape[0]
+                # A tensor parallel shard keeps the whole layer's in / out features (PEFT sizes LoRA from them).
+                tp_layout = vllm_tp_layout(weight)
+                full_shape = tp_layout[1] if tp_layout is not None else weight.shape
+                layer.in_features  = full_shape[1]
+                layer.out_features = full_shape[0]
                 # vLLM 0.11.1+ wraps .weight as ModelWeightParameter; unwrap to data.
                 # https://github.com/vllm-project/vllm/commit/de94289a98d7ec52a5ef02719e01a1db8b505170#diff-7d6145ac4ba084231a441c2056c7fca23c3bae33e6542f4f602a6c9d4d2da64dL199-R208
                 layer.weight = torch.nn.Parameter(_unwrap_tensor(weight), requires_grad = False)
+                if tp_layout is not None: layer.weight._unsloth_vllm_tp = tp_layout
                 layer.bias = bias
             else:
                 # LayerNorms (including vision norms)
@@ -4116,6 +4415,7 @@ def approximate_vllm_memory_usage(
     weight_bytes = None,
     extra_weight_bytes = 0, # e.g. a speculative draft model's weights, inside the same gpu_memory_utilization
     max_num_batched_tokens = 8192, # chunked prefill budget; sliding-window layers keep window + 2x this
+    tensor_parallel_size = 1, # per rank: 1 / tp of the weights, LoRA and KV heads
 ):
     # All Unsloth Zoo code licensed under LGPLv3
     # Gets approximate max model length and max num sequences
@@ -4212,10 +4512,14 @@ def approximate_vllm_memory_usage(
     elif load_in_8bit: factor = 8/5 # Very vague approximation. Will fix later
     if weight_bytes is None:
         weight_bytes = total_quantizable_elements / factor + total_float16_elements
-    bytes_for_model = weight_bytes + lora_elements + int(extra_weight_bytes or 0)
+    tp = max(int(tensor_parallel_size or 1), 1)
+    bytes_for_model = weight_bytes + lora_elements
+    if tp > 1: bytes_for_model = bytes_for_model / tp
+    bytes_for_model = bytes_for_model + int(extra_weight_bytes or 0)
 
     # KV cache size (float16 is 2 bytes. float8 is 1.25 bytes)
     float_bytes = 1.25 if float8_kv_cache else 2
+    if tp > 1: float_bytes = float_bytes / tp
     full_kv_elements, sliding_kv_elements = _kv_cache_elements_per_token(config)
     memory_left_for_kv_cache = free_memory - bytes_for_model
 
@@ -6774,6 +7078,7 @@ def load_vllm(
     rope_scaling           : Optional[dict] = None, # caller's RoPE scaling, e.g. YaRN past the native window
     speculative_config     : Optional[dict] = None, # vLLM speculative_config, e.g. {"method": "ngram", "num_speculative_tokens": 4}
     expert_parallel        : bool = False,
+    tensor_parallel_size   : int = 1, # > 1: one engine sharded over tp torchrun ranks (16-bit only)
 ):
     # All Unsloth Zoo code licensed under LGPLv3
     # Create vLLM instance
@@ -7009,6 +7314,7 @@ def load_vllm(
             max_seq_length if is_vision_model else 0,
             int(requested_max_num_batched_tokens or 0),
         ),
+        tensor_parallel_size = tensor_parallel_size,
     )
 
     if draft_gb > 0:
@@ -7494,7 +7800,8 @@ def load_vllm(
             engine_args["moe_backend"] = "triton"
             replay_moe_pin = False
         if (enable_lora and not use_async and not use_engine and not use_bitsandbytes and not is_fp8
-                and not expert_parallel and _merged_rollout_mode() == "attention"):
+                and not expert_parallel and int(tensor_parallel_size or 1) == 1
+                and _merged_rollout_mode() == "attention"):
             # Attention is folded, so vLLM wraps only the rest: no punica kernels on attention.
             # vLLM < 0.20 lacks the arg and the filter below drops it (still exact, just no gain).
             engine_args["lora_target_modules"] = list(_MERGED_ROLLOUT_PUNICA_MODULES)
@@ -7714,6 +8021,12 @@ def load_vllm(
         # torchrun / DDP: one engine per rank in the job's process group (see the helper).
         # The async engine always runs its core in a subprocess, which external_launcher refuses.
         torchrun_info = None if (return_args or use_async) else _torchrun_launch_info()
+        tensor_parallel_size = _check_vllm_tensor_parallel(
+            tensor_parallel_size, config, use_bitsandbytes, is_fp8, fp8_mode, use_async, use_engine,
+            return_args, expert_parallel, is_vision_model, torchrun_info,
+        )
+        if tensor_parallel_size > 1:
+            engine_args["tensor_parallel_size"] = tensor_parallel_size
         vllm_local_rank = None
         if torchrun_info is not None:
             vllm_local_rank = _setup_vllm_external_launcher(engine_args, torchrun_info)
@@ -7976,7 +8289,15 @@ def load_vllm(
         if expert_parallel:
             llm._unsloth_expert_parallel = int(engine_args["data_parallel_size"])
             _keep_loras_in_ep_dummy_batches(llm)
-        if not expert_parallel and _merged_rollout_enabled() and _merged_rollout_auto_engine_ok(
+        if tensor_parallel_size > 1:
+            llm._unsloth_tensor_parallel = tensor_parallel_size
+            _install_tp_group_generate(llm)
+            if _merged_rollout_enabled() and not _merged_rollout_automatic():
+                _merged_rollout_log_once(
+                    "Unsloth: merged-weight vLLM rollouts are off for a tensor parallel engine (the fold needs "
+                    "whole weights); vLLM LoRA serves the adapters instead."
+                )
+        if not expert_parallel and tensor_parallel_size == 1 and _merged_rollout_enabled() and _merged_rollout_auto_engine_ok(
             enable_lora, use_async, use_engine, use_bitsandbytes, is_fp8, engine_args, is_vision_model,
         ):
             llm._unsloth_lora_without_attention = "lora_target_modules" in engine_args
@@ -10389,6 +10710,11 @@ def generate_batches(llm, inputs, n_batches = None, lora_request = None, *args, 
     # Fallback to llm.vllm_lora_request is disabled for now: it might interfere with the reference model in RL.
 
     batches = create_batches(inputs, n_batches)
+    tp_group = _vllm_tp_group() if getattr(llm, "_unsloth_tensor_parallel", None) is not None else None
+    if tp_group is not None:
+        # Every generate on a tensor parallel engine is a tp-group collective: equal call counts per rank.
+        import torch.distributed as dist
+        batches += [[]] * (_all_reduce_int(len(batches), dist.ReduceOp.MAX, group = tp_group.cpu_group) - len(batches))
     if getattr(llm, "_unsloth_expert_parallel", None) is not None:
         # Expert parallel engines step together: a rank out of batches still joins (empty) generate calls.
         import torch.distributed as dist
