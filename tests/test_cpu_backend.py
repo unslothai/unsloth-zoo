@@ -327,11 +327,13 @@ def test_cpu_training_uses_the_fused_adamw_where_torch_has_it(monkeypatch, optim
 
 @pytest.mark.parametrize("optim", ["adamw_8bit", "adamw_bnb_8bit"])
 def test_cpu_training_keeps_bnb_8bit_adamw_when_asked(monkeypatch, optim):
-    """UNSLOTH_CPU_8BIT_OPTIMIZER=1 keeps bitsandbytes AdamW8bit (2 instead of 8 bytes of state per parameter) where
-    its CPU step works; unset, unsupported, or paged, it still swaps to torch AdamW."""
+    """Kept only with UNSLOTH_CPU_8BIT_OPTIMIZER=1 and a working probe; paged still swaps."""
     from types import SimpleNamespace
     from unsloth_zoo.cpu import trainer
-    make = lambda name: SimpleNamespace(use_cpu = True, fp16 = False, bf16 = False, optim = name)
+
+    def make(name):
+        return SimpleNamespace(use_cpu = True, fp16 = False, bf16 = False, optim = name)
+
     monkeypatch.setattr(trainer, "_cpu_8bit_adamw_works", lambda: True)
     monkeypatch.delenv("UNSLOTH_CPU_8BIT_OPTIMIZER", raising = False)
     assert trainer.normalize_cpu_training_arguments(make(optim)).optim == trainer._cpu_adamw()
@@ -361,6 +363,7 @@ def test_cpu_8bit_adamw_probe(monkeypatch):
         assert trainer._cpu_8bit_adamw_works() is False
     finally:
         trainer._cpu_8bit_adamw_works.cache_clear()
+
 
 def test_moe_models_keep_their_own_loss():
     from types import SimpleNamespace

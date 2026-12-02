@@ -59,6 +59,13 @@ def _cpu_8bit_adamw_works():
 
 
 @functools.cache
+def _note_cpu_8bit_adamw(optim):
+    # Once per process: SFTConfig and the CPU SFTTrainer both normalize the same arguments.
+    print(f"Unsloth (CPU): keeping optim = {optim!r} (UNSLOTH_CPU_8BIT_OPTIMIZER=1): AdamW states take about "
+          "2 bytes per parameter instead of 8, but each bitsandbytes CPU step is several times slower.")
+
+
+@functools.cache
 def _cpu_adamw():
     """Fused AdamW has CPU kernels from torch 2.4; foreach is far slower over LoRA's many small tensors."""
     from packaging.version import Version
@@ -91,8 +98,7 @@ def normalize_cpu_training_arguments(args):
         args.bf16 = False
     optim = str(_name(getattr(args, "optim", "")) or "").lower()
     if optim in _CPU_8BIT_ADAMW and os.environ.get("UNSLOTH_CPU_8BIT_OPTIMIZER", "0") == "1" and _cpu_8bit_adamw_works():
-        print(f"Unsloth (CPU): keeping optim = {optim!r} (UNSLOTH_CPU_8BIT_OPTIMIZER=1): AdamW states take about "
-              "2 bytes per parameter instead of 8, but each bitsandbytes CPU step is several times slower.")
+        _note_cpu_8bit_adamw(optim)
     elif optim in _GPU_ONLY_OPTIMIZERS or any(tag in optim for tag in ("8bit", "paged", "bnb", "npu", "xla")):
         print(f"Unsloth (CPU): optim = {optim!r} needs a GPU, using {_cpu_adamw()!r}.")
         args.optim = _cpu_adamw()
