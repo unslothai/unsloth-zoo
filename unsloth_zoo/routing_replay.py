@@ -485,6 +485,15 @@ class _Store(dict):
     def __init__(self):
         super().__init__()
         self.weights = {}
+        # Completions vLLM returned no routes for: their tokens must not reach an older rollout's capture.
+        self.missing = set()
+
+
+def _narrow_ids(ids):
+    # Checked while still wide: an id past int16 would wrap onto a real expert. Negative ids stay sentinels.
+    ids = torch.as_tensor(ids).long()
+    ids = torch.where((ids < 0) | (ids > torch.iinfo(torch.int16).max), torch.full_like(ids, -1), ids)
+    return ids.to(torch.int16)
 
 
 def _as_routes(routed):
@@ -492,8 +501,8 @@ def _as_routes(routed):
     routed = torch.as_tensor(routed)
     if _PACKED_TOP_K and routed.dim() >= 1 and routed.shape[-1] == 3 * _PACKED_TOP_K:
         ids, weights = _unpack_routed_weights(routed, _PACKED_TOP_K)
-        return ids.to(torch.int16), weights
-    return routed.to(torch.int16), None
+        return _narrow_ids(ids), weights
+    return _narrow_ids(routed), None
 
 
 def _clean_weights(rows, weights):
@@ -534,6 +543,11 @@ def record_routed_experts(request_outputs, pad_token_id = None, prompt_starts = 
             elif routed is not None:
                 routed, weights = _as_routes(routed)
             if routed is None:
+                key = tuple(prompt_ids + list(completion.token_ids or ()))
+                store.missing.add(key)
+                if pad_token_id is not None:
+                    unpadded.setdefault(_make_key(key, pad_token_id), key)
+                _STATE.stats["missing_captures"] = _STATE.stats.get("missing_captures", 0) + 1
                 continue
             full = prompt_ids + list(completion.token_ids)
             # vLLM never forwards the last sampled token, so it has no routing.
@@ -584,7 +598,7 @@ def record_routed_experts(request_outputs, pad_token_id = None, prompt_starts = 
             if pad_token_id is not None:
                 unpadded[_make_key(full, pad_token_id)] = key
             _STATE.stats["recorded"] += 1
-    if store:
+    if store or store.missing:
         # A training forward closes the rollout; generate calls before the next one join it.
         if _STATE.forwarded_since_record or not _STATE.generations:
             _STATE.generation_id += 1
@@ -611,19 +625,35 @@ def _lookup(key, exact = False):
     return _lookup_routes(key, exact)[0]
 
 
-def _lookup_routes(key, exact = False):
-    """(expert id rows, fp32 weight rows or None) for `key`; (None, None) when unrecorded."""
+def _interior_pad(full, pad):
+    """True when a pad id sits between real tokens of `full` (pad == eos: an attended separator)."""
+    real = [i for i, t in enumerate(full) if t != pad]
+    return bool(real) and any(t == pad for t in full[real[0] : real[-1] + 1])
+
+
+def _lookup_routes(key, exact = False, edge_pads_only = False):
+    """(expert id rows, fp32 weight rows or None) for `key`; (None, None) when unrecorded.
+    edge_pads_only: the pad-stripped match may only have dropped leading or trailing pad ids."""
     for rollout in reversed(_STATE.generations.values()):
         found = found_weights = None
+        missing = False
         for store, unpadded, pad in reversed(rollout):
             weights = None
             if exact or pad is None:
+                missing |= key in getattr(store, "missing", ())
                 rows = store.get(key, None)
                 if rows is not None:
                     weights = getattr(store, "weights", {}).get(key, None)
             else:
                 full = unpadded.get(key, None)
                 rows = None
+                if full is not None and edge_pads_only and _interior_pad(full, pad):
+                    # The rollout attended a pad id (eos) inside its history that this row lacks:
+                    # another causal prefix, so its routes are not this row's.
+                    full = None
+                if full is not None and full not in store:
+                    missing |= full in getattr(store, "missing", ())
+                    full = None
                 if full is not None:
                     keep = torch.tensor([t != pad for t in full], dtype = torch.bool)
                     rows = store[full][keep]
@@ -637,6 +667,10 @@ def _lookup_routes(key, exact = False):
                     found = _agreed(found, rows)
         if found is not None:
             return found.clamp_min(-1), found_weights
+        if missing:
+            # This rollout generated these tokens without routes: an older capture of the same
+            # tokens came from another policy, so the trainer keeps its natural routing.
+            return None, None
     return None, None
 
 
@@ -814,6 +848,8 @@ def _build_replay(input_ids, position_ids, attention_mask = None, use_r2 = False
         tokens = ids_list[row][start:end]
         routed = weights = None
         from_r2 = False
+        # A trustworthy mask names every attended token, so the pad-stripped key may only drop edge pads.
+        edge_pads_only = False
         if mask_list is not None:
             # Padding is what the mask leaves out, so real pad id tokens keep their routing.
             cols = [start + i for i in range(end - start) if mask_list[row][start + i]]
@@ -823,6 +859,7 @@ def _build_replay(input_ids, position_ids, attention_mask = None, use_r2 = False
                 if routed is None and use_r2:
                     routed = _r2_lookup(attended, exact = True)
                     from_r2 = routed is not None
+                edge_pads_only = True
                 if routed is None and pad is not None and pad in attended:
                     # An attended pad id is a real token (pad == eos): dropping it would match
                     # another history, so a miss keeps the natural routing.
@@ -841,7 +878,7 @@ def _build_replay(input_ids, position_ids, attention_mask = None, use_r2 = False
             cols = [start + i for i, t in enumerate(tokens) if pad is None or t != pad]
             if not cols:
                 continue
-            routed, weights = _lookup_routes(_make_key(tokens, pad))
+            routed, weights = _lookup_routes(_make_key(tokens, pad), edge_pads_only = edge_pads_only)
             if routed is None and use_r2:
                 routed = _r2_lookup(_make_key(tokens, pad), exact = False)
                 from_r2 = routed is not None
@@ -1435,8 +1472,10 @@ def _router_hook(layer_index, compact = None):
         if recomputed is None:
             # Replay rows live on the input ids' device; a device map can put this layer elsewhere.
             forced = replay[:, row, :].to(ids2.device, non_blocking = True)
-            valid = (forced >= 0).all(dim = -1, keepdim = True)
-            forced = torch.where(valid, forced, ids2.long()).clamp_(0, num_experts - 1)
+            # A row with any id outside this layer's experts (a mismatched capture) keeps its natural
+            # routing whole, like the -1 missing-route sentinel; clamping would force a real expert.
+            valid = ((forced >= 0) & (forced < num_experts)).all(dim = -1, keepdim = True)
+            forced = torch.where(valid, forced, ids2.long())
             current_weights = _STATE.current_weights
             if current_weights is not None and current_weights.shape == replay.shape:
                 rollout_weights = current_weights[:, row, :].to(ids2.device, non_blocking = True)
