@@ -33,6 +33,7 @@ __all__ = [
 ]
 
 from typing import Optional, List, Tuple, Dict, Any
+import importlib.machinery
 import importlib.util
 import re
 from collections import OrderedDict
@@ -5239,6 +5240,46 @@ def _reset_vllm_flashinfer_probes():
         pass
 
 
+def _native_gemma_rmsnorm(x, weight, eps = 1e-6, out = None, enable_pdl = None):
+    """flashinfer.norm.gemma_rmsnorm in PyTorch: x / rms(x) * (1 + weight), computed in float32."""
+    xf = x.float()
+    y = xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim = True) + eps)
+    y = (y * (1.0 + weight.float())).to(x.dtype)
+    if out is None: return y
+    out.copy_(y)
+    return out
+
+
+def _native_gemma_fused_add_rmsnorm(input, residual, weight, eps = 1e-6, enable_pdl = None):
+    """flashinfer.norm.gemma_fused_add_rmsnorm in PyTorch: residual += input, then input = norm(residual), in place."""
+    total = input.float() + residual.float()
+    residual.copy_(total)
+    y = total * torch.rsqrt(total.pow(2).mean(-1, keepdim = True) + eps)
+    input.copy_(y * (1.0 + weight.float()))
+
+
+def _flashinfer_norm_fallback_module():
+    """A stand-in `flashinfer.norm` with only the Gemma RMSNorm entry points, for while FlashInfer is blocked.
+
+    vLLM >= 0.34 runs Qwen3.5 / Qwen3.5-MoE (and MiniMax-M3) on NVIDIA through a norm whose forward
+    does `from flashinfer.norm import gemma_fused_add_rmsnorm, gemma_rmsnorm` with no fallback, so
+    the block below would fail the first forward with "'flashinfer' is not a package". FlashInfer's
+    own kernels would JIT build and hit the same missing nvcc / ninja / libcuda.so the block exists
+    for, so these run in PyTorch. Anything else imported from flashinfer.norm still fails as before.
+    """
+    module = types.ModuleType("flashinfer.norm")
+    module.__spec__ = importlib.machinery.ModuleSpec("flashinfer.norm", loader = None)
+    module.__doc__ = "Unsloth: PyTorch Gemma RMSNorm used while FlashInfer is blocked."
+    module.gemma_rmsnorm = _native_gemma_rmsnorm
+    module.gemma_fused_add_rmsnorm = _native_gemma_fused_add_rmsnorm
+    module._unsloth_flashinfer_fallback = True
+    return module
+
+
+def _is_flashinfer_fallback(module):
+    return getattr(module, "_unsloth_flashinfer_fallback", False) is True
+
+
 def _block_flashinfer_import():
     """Hide FlashInfer from vLLM by making `import flashinfer` fail.
 
@@ -5248,14 +5289,20 @@ def _block_flashinfer_import():
     there. vLLM's probe is a find_spec call and its selection sits in a try/except, so
     a `None` entry in sys.modules (the documented "this module fails to import" marker)
     is what actually makes `get_attn_backend_cls` fall through to FLASH_ATTN.
+
+    `flashinfer.norm` alone resolves to a PyTorch fallback (see `_flashinfer_norm_fallback_module`);
+    find_spec("flashinfer") still reports the package absent.
     """
     try:
         for _name in list(sys.modules):
             if _name == "flashinfer" or _name.startswith("flashinfer."):
-                _UNSLOTH_BLOCKED_FLASHINFER_MODULES.setdefault(_name, sys.modules[_name])
+                if not _is_flashinfer_fallback(sys.modules[_name]):
+                    _UNSLOTH_BLOCKED_FLASHINFER_MODULES.setdefault(_name, sys.modules[_name])
                 del sys.modules[_name]
         _UNSLOTH_BLOCKED_FLASHINFER_MODULES.setdefault("flashinfer", _UNSLOTH_FLASHINFER_ABSENT)
         sys.modules["flashinfer"] = None
+        # A cached submodule is returned without importing its parent, so this resolves despite the None above.
+        sys.modules["flashinfer.norm"] = _flashinfer_norm_fallback_module()
     except Exception:
         pass
     _reset_vllm_flashinfer_probes()
@@ -5315,6 +5362,8 @@ def _unblock_flashinfer_import():
     try:
         if sys.modules.get("flashinfer", False) is None:
             del sys.modules["flashinfer"]
+        if _is_flashinfer_fallback(sys.modules.get("flashinfer.norm")):
+            del sys.modules["flashinfer.norm"]
         for _name, _module in _UNSLOTH_BLOCKED_FLASHINFER_MODULES.items():
             if _module is not _UNSLOTH_FLASHINFER_ABSENT and _name not in sys.modules:
                 sys.modules[_name] = _module
