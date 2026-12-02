@@ -20,6 +20,7 @@ import ast
 import json
 import os
 import pathlib
+import re
 import sys
 import types
 import typing
@@ -82,7 +83,7 @@ def ns(monkeypatch):
             hub = types.ModuleType("huggingface_hub"); hub.HfApi = hf_api
             monkeypatch.setitem(sys.modules, "huggingface_hub", hub)
         return out
-    for env in ("UNSLOTH_VLLM_SPECULATIVE_CONFIG", "UNSLOTH_VLLM_SUFFIX_DECODING", "VLLM_USE_V2_MODEL_RUNNER", "UNSLOTH_ROUTING_REPLAY"):
+    for env in ("UNSLOTH_VLLM_SPECULATIVE_CONFIG", "UNSLOTH_VLLM_SUFFIX_DECODING", "VLLM_USE_V2_MODEL_RUNNER", "UNSLOTH_GRPO_ROUTING_REPLAY"):
         monkeypatch.delenv(env, raising = False)
     return make
 
@@ -512,3 +513,11 @@ def test_hub_draft_config_is_read_per_rank(ns, tmp_path):
     sys.modules["huggingface_hub"].hf_hub_download = download
     assert fn({"method": "draft_model", "model": "org/draft", "revision": "r1"}, 3.0, 4) < 0.8
     assert seen == [("org/draft", "config.json", "r1")]
+
+
+def test_messages_name_the_routing_replay_env_that_is_read():
+    # A message naming another variable sends users to a switch that does nothing.
+    root = os.path.join(os.path.dirname(__file__), "..", "unsloth_zoo")
+    defined = set(re.findall(r'"(UNSLOTH_GRPO_ROUTING_REPLAY\w*)"', open(os.path.join(root, "routing_replay.py")).read()))
+    named = set(re.findall(r"\b(UNSLOTH_\w*ROUTING_REPLAY\w*)", open(os.path.join(root, "vllm_utils.py")).read()))
+    assert named <= defined, named - defined
