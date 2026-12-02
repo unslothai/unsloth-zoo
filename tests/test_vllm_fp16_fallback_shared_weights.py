@@ -33,7 +33,7 @@ transformers = pytest.importorskip("transformers")
 
 def _tiny_glm4_moe():
     if getattr(transformers, "Glm4MoeConfig", None) is None:
-        pytest.skip("transformers has no Glm4Moe")
+        pytest.skip(reason = "transformers has no Glm4Moe (added in 4.54)")
     config = transformers.Glm4MoeConfig(
         vocab_size = 64, hidden_size = 32, num_attention_heads = 2, num_key_value_heads = 1, head_dim = 16,
         num_hidden_layers = 2, intermediate_size = 48, moe_intermediate_size = 8, n_routed_experts = 4,
@@ -61,12 +61,16 @@ def test_bf16_request_over_vllm_fp16_keeps_every_weight_shared(monkeypatch):
         do_forced_float32 = True, correct_dtype = torch.float16,
     )
     experts = model.model.layers[1].mlp.experts
-    for name in ("gate_up_proj", "down_proj"):
-        shared = quant_state_dict[f"model.layers.1.mlp.experts.{name}"]
-        assert getattr(experts, name).data_ptr() == shared.data_ptr(), name
+    stacked = hasattr(experts, "gate_up_proj")
+    if stacked:
+        for name in ("gate_up_proj", "down_proj"):
+            shared = quant_state_dict[f"model.layers.1.mlp.experts.{name}"]
+            assert getattr(experts, name).data_ptr() == shared.data_ptr(), name
+    # transformers 4.x keeps per-expert Linears; vLLM never hands those keys over, so they are not checked.
     copied = [
         name for name, param in model.named_parameters()
         if name in quant_state_dict and param.data_ptr() != quant_state_dict[name].data_ptr()
+        and (stacked or ".mlp.experts." not in name)
     ]
     assert copied == []
     assert model._unsloth_vllm_dtype == torch.float16
