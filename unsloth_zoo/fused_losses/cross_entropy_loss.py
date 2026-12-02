@@ -972,20 +972,17 @@ def _fp16_without_scaler(lm_head, hidden_states, scaling):
 
 
 _PER_EXAMPLE_HEAD_HOOKS = ("_adapter_names_pre_forward_hook", "_alora_offsets_pre_forward_hook")
-# PEFT LoRA variants whose forward is row-wise like plain LoRA: lora_dropout(x) at most once, nothing drawn or
-# derived from the batch, so one call per row chunk gives the all-rows forward's rows and gradients. Any other
-# variant keeps the all-rows forward: VeLoRA's batch_average projection is the mean of each call's rows,
-# MonteCLoRA samples a weight perturbation per call, Arrow routes per call, aLoRA indexes positions.
+# Row-wise PEFT LoRA variants (chunking is exact). Others are not: VeLoRA batch_average averages each call's
+# rows, MonteCLoRA samples per call, Arrow routes per call, aLoRA indexes positions.
 _ROWWISE_LORA_VARIANTS = frozenset((
     "DoraLinearVariant", "QALoraLinearVariant", "BdLoraLinearVariant", "MiCALinearVariant", "KasaLinearVariant",
 ))
 
 
 def _lora_variants_rowwise(module):
-    """False when a PEFT LoRA layer holds a variant (lora_variant[adapter]) outside _ROWWISE_LORA_VARIANTS."""
     variants = getattr(module, "lora_variant", None)
     if not variants or not callable(getattr(variants, "values", None)):
-        return True  # plain LoRA, or a PEFT without variants (use_dora is DoRA, row-wise)
+        return True
     for variant in variants.values():
         cls = variant if isinstance(variant, type) else type(variant)
         if cls.__name__ not in _ROWWISE_LORA_VARIANTS or not cls.__module__.startswith("peft."):
