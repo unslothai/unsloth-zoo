@@ -359,7 +359,11 @@ def _build_windows(path):
             except (OSError, subprocess.SubprocessError) as exc:
                 raise RuntimeError(f"cannot run cl: {exc}") from exc
             if run.returncode == 0:
-                os.replace(out, path)
+                try:
+                    os.replace(out, path)
+                except PermissionError:  # another process built and loaded it first (a loaded DLL is locked)
+                    if not os.path.isfile(path):
+                        raise
                 return
             error = (run.stdout + run.stderr)[-2000:]
         raise RuntimeError(f"build failed: {error}")
