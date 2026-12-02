@@ -3506,6 +3506,23 @@ def _get_moe_lora_io_dims(wrapper, experts_module=None):
     return None, None
 
 
+def _is_one_expert_stack(wrapper, num_experts) -> bool:
+    """3-D stack holding one expert: PEFT's num_experts alone reads it as 2-D LoRA."""
+    # This Unsloth Zoo code section is licensed under AGPL3
+
+    if num_experts != 1:
+        return False
+    get_param = getattr(wrapper, "get_param", None)
+    if get_param is None:
+        return False
+    try:
+        param = get_param()
+        shape = getattr(param, "ds_shape", None) or param.shape
+    except Exception:
+        return False
+    return len(shape) == 3
+
+
 def extract_moe_lora_weights_for_grouped_mm(
     wrapper,
     weight_A: torch.Tensor,
@@ -3525,7 +3542,7 @@ def extract_moe_lora_weights_for_grouped_mm(
     dim_A = weight_A.shape[1]
     dim_B = weight_B.shape[0]
 
-    if num_experts <= 1:
+    if num_experts <= 1 and not _is_one_expert_stack(wrapper, num_experts):
         return weight_A.T, weight_B.T, scaling, num_experts
 
     if input_dim is None or output_dim is None:
@@ -4412,10 +4429,8 @@ def _wrapper_has_adapter(wrapper, adapter_name) -> bool:
 
 
 def moe_lora_b_layout_for_wrapper(wrapper, adapter_name = None) -> str:
-    """Packing of one wrapper's lora_B for one adapter: separated-forward wrappers use _process_lora_b_layout(), others
-    and single experts are rank_major; any non-ParamWrapper is also rank_major, so check parameter_name and lora_A
-    first."""
-    if int(getattr(wrapper, "num_experts", 1) or 1) <= 1:
+    num_experts = int(getattr(wrapper, "num_experts", 1) or 1)
+    if num_experts <= 1 and not _is_one_expert_stack(wrapper, num_experts):
         return LORA_B_LAYOUT_RANK_MAJOR
     if not _wrapper_has_adapter(wrapper, adapter_name):
         return LORA_B_LAYOUT_RANK_MAJOR
@@ -5222,7 +5237,7 @@ def fused_expert_lora_layout(peft_model, adapter_name = None) -> Optional[dict]:
             # A wrapper another adapter owns. Its packing is not this adapter's business.
             continue
         num_experts = int(getattr(module, "num_experts", 1) or 1)
-        if num_experts <= 1:
+        if num_experts <= 1 and not _is_one_expert_stack(module, num_experts):
             # Not a fused expert stack, so there is no expert axis to pack.
             continue
         layout = moe_lora_b_layout_for_wrapper(module, adapter_name)
@@ -5671,7 +5686,9 @@ def convert_legacy_lora_b(peft_model, adapter_name, config) -> int:
         if parameter_name not in _SEPARATED_MOE_LORA_PARAMETER_NAMES:
             continue
         num_experts = int(getattr(module, "num_experts", 1) or 1)
-        if num_experts <= 1 or not _wrapper_has_adapter(module, adapter_name):
+        if (num_experts <= 1 and not _is_one_expert_stack(module, num_experts)) or not _wrapper_has_adapter(
+            module, adapter_name
+        ):
             continue
         layout = layouts.get(parameter_name)
         if layout is None and None in layouts:
