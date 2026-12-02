@@ -601,9 +601,8 @@ pass
 
 
 def _rank_may_save():
-    # Every rank saves: a pipeline stage or any rank that compiled graphs rank 0 never did would otherwise recompile them
-    # on each restart. The per-key lock serialises savers and a rank that adds nothing new skips the write, so symmetric
-    # DDP / TP ranks cost one bundle read each. UNSLOTH_MEGA_CACHE_RANK0_ONLY=1 restores the LOCAL_RANK (else RANK) 0 gate.
+    # Every rank saves, else ranks != 0 recompile on each restart: Inductor keys include the device index, so even
+    # symmetric DDP ranks add their own entries. UNSLOTH_MEGA_CACHE_RANK0_ONLY=1 restores the LOCAL_RANK (else RANK) 0 gate.
     if os.environ.get("UNSLOTH_MEGA_CACHE_RANK0_ONLY", "0") == "1":
         return os.environ.get("LOCAL_RANK", os.environ.get("RANK", "0")) == "0"
     return True
