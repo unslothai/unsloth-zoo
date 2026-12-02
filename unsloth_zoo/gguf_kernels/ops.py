@@ -89,17 +89,12 @@ _PRE_SM80_MAX_ROWS = 0
 _TENSOR_CORE_DOT = {}
 # Grouped-fallback chunk budget in values (128 MB in 16-bit).
 _GROUPED_CHUNK_ELEMS = 1 << 26
-# Rows per expert (M / E) above which a grouped call leaves the fused tile kernel for the chunked fallback (decode a
-# chunk of experts once, then 16-bit GEMMs): the tile kernel decodes every weight tile again per BLOCK_M rows. From
-# op sweeps at Qwen3-30B-A3B expert shapes (E=128, 1536 x 2048 and 2048 x 768, fwd + dX summed): on L4 and RTX PRO
-# 6000 the fused kernel wins up to 128 rows for 256-value formats (Q2_K / Q4_K / Q6_K) and up to 64 for Q5_1, and
-# loses 1.4-3x above; a Qwen3-30B-A3B UD-Q2_K_XL LoRA step (256 rows per expert) on L4 is 29% faster. ROCm keeps the
-# fused kernel (not measured). UNSLOTH_GGUF_GROUPED_MAX_ROWS overrides (0: the fallback outside graph capture).
+# Rows per expert (M / E) above which a grouped call leaves the fused tile kernel (it re-decodes each weight tile
+# per BLOCK_M rows) for the chunked dequantize + 16-bit GEMM fallback. Caps from Qwen3-30B-A3B expert-shape sweeps on
+# L4 / RTX PRO 6000 (see PR #3211); ROCm unmeasured, keeps the fused kernel. UNSLOTH_GGUF_GROUPED_MAX_ROWS overrides.
 _GROUPED_MAX_ROWS_ENV = os.environ.get("UNSLOTH_GGUF_GROUPED_MAX_ROWS")
 _GROUPED_ROW_CAPS = {}
-# HBM parts (sm80 / sm90 / sm100) were not swept: fused only up to 32 rows per expert there, since dequantize +
-# cuBLAS is cheap on HBM (the dense cap there is 8 / 16) and a Gemma 4 A100 profile at ~64 rows per expert spent
-# ~10 ms per fused grouped call.
+# HBM parts unswept: dequantize + cuBLAS is cheap there, so a conservative cap.
 _GROUPED_CAP_HBM = (32, 32)  # (256-value blocks, smaller blocks)
 _GROUPED_CAP_OTHER = (128, 64)
 _NATIVE_GROUPED_GEMM = {}
@@ -126,9 +121,7 @@ def _default_grouped_row_cap(index, ggml_type):
 
 
 def _native_grouped_gemm(index):
-    """One grouped GEMM per decoded chunk on HBM parts (sm80 / sm90 / sm100) and sm120: 1.4-2x faster than one matmul
-    per expert on RTX PRO 6000, and a Qwen3-30B-A3B Q4_K_M LoRA step 5% faster than main on A100-80GB. On sm86 / sm89
-    one cuBLAS matmul per expert was as fast or up to 10% faster (L4), so those keep the loop."""
+    """Grouped GEMM per decoded chunk on HBM parts and sm90+; on sm86 / sm89 the per-expert cuBLAS loop was as fast."""
     ok = _NATIVE_GROUPED_GEMM.get(index)
     if ok is None:
         cap = torch.cuda.get_device_capability(index)
@@ -656,7 +649,6 @@ def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b):
     if fused and _fma_dot(x.device):
         fused = _no_host_sync(x.device)
     elif fused and M > _grouped_row_cap(x.device, ggml_type) * E and not _no_host_sync(x.device):
-        # Many rows per expert: decoding each expert once and a 16-bit grouped GEMM beats re-decoding per row tile.
         fused = False
     if fused:
         try:
@@ -707,9 +699,7 @@ _GROUPED_TORCH_MM_FAILED = set()
 
 
 def _chunk_grouped_mm(x, w, chunk, trans_b, out):
-    """One grouped GEMM over a decoded chunk (its experts' rows are contiguous in x): one launch instead of one
-    matmul per expert. False when it is not used here (off CUDA, sm75 / sm86 / sm89, killed by
-    UNSLOTH_GGUF_GROUPED_TORCH_MM=0, or the grouped GEMM refused once on this device): the caller loops over experts."""
+    """One grouped GEMM over a decoded chunk; False tells the caller to loop over experts instead."""
     if not x.is_cuda or x.dtype not in (torch.bfloat16, torch.float16) or not _env_on("UNSLOTH_GGUF_GROUPED_TORCH_MM"):
         return False
     if not _native_grouped_gemm(x.device.index or 0):
