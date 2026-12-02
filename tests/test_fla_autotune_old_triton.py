@@ -32,7 +32,7 @@ class _Triton30Autotuner:
     def __init__(self, fn, arg_names, configs, key, reset_to_zero, restore_value, pre_hook=None,
                  post_hook=None, prune_configs_by=None, warmup=25, rep=100, use_cuda_graph=False):
         self.fn, self.configs, self.cache = fn, configs, {}
-        # Triton 3.0 keeps the key as indices into arg_names and has no `keys` attribute.
+        # Triton < 3.2 keeps the key as indices into arg_names and has no `keys` attribute.
         self.arg_names, self.key_idx = arg_names, [arg_names.index(k) for k in key]
         self.num_warmups, self.num_reps = warmup, rep
         self.pre_hook = pre_hook or (lambda args, reset_only=False: 0)
