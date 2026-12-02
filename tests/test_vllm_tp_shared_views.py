@@ -406,3 +406,25 @@ def test_memory_estimate_is_per_tp_rank(monkeypatch):
     two = vu.approximate_vllm_memory_usage(config, tensor_parallel_size = 2, **kw)
     assert one[0] < 4096 <= two[0]
     assert vu.approximate_vllm_memory_usage(config, tensor_parallel_size = 1, **kw) == one
+
+
+_EQUAL_WORKER = """
+    import json, os, sys, types
+    import torch
+    import torch.distributed as dist
+    import unsloth_zoo.vllm_utils as vu
+    dist.init_process_group("gloo")
+    group = types.SimpleNamespace(world_size = 2, cpu_group = None)
+    lora = [types.SimpleNamespace(lora_int_id = 1, tensors = {"w": torch.ones(4)})]
+    _, same = vu._tp_group_equal_inputs(group, (["a"], None, [1], lora))
+    _, differ = vu._tp_group_equal_inputs(group, (["a", str(dist.get_rank())], None, [1], lora))
+    json.dump({"same": same, "differ": differ}, open(os.path.join(sys.argv[1], "r%d.json" % dist.get_rank()), "w"))
+    dist.destroy_process_group()
+"""
+
+
+def test_tp_equal_inputs_ignore_tensor_bearing_lora_requests(tmp_path):
+    r = _torchrun(tmp_path, _EQUAL_WORKER)
+    assert r.returncode == 0, r.stdout[-3000:] + r.stderr[-3000:]
+    for i in range(2):
+        assert json.load(open(tmp_path / f"r{i}.json")) == {"same": True, "differ": False}

@@ -673,14 +673,15 @@ pass
 
 
 def _tp_group_equal_inputs(group, payload):
-    """Every rank's payload over the group's CPU group, and whether they are all equal."""
+    """Every rank's payload over the group's CPU group, and whether their first 3 fields (prompts, sampling
+    params, adapter ids) are all equal. The rest is carried, not compared: equal tensors pickle unequally."""
     # All Unsloth Zoo code licensed under LGPLv3
     import pickle
     import torch.distributed as dist
     gathered = [None] * group.world_size
     dist.all_gather_object(gathered, payload, group = group.cpu_group)
-    first = pickle.dumps(gathered[0])
-    return gathered, all(pickle.dumps(x) == first for x in gathered[1:])
+    first = pickle.dumps(gathered[0][:3])
+    return gathered, all(pickle.dumps(x[:3]) == first for x in gathered[1:])
 pass
 
 
