@@ -211,6 +211,18 @@ def chunk_fwd_kernel_o(
     tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=m_t[:, None] & (o_v < V)[None, :])
 
 
+# Unsloth: each V block loads v / do [BT, BV] and h / dh [BV, BK]. With a 4-byte operand and V > BV the
+# loop is pipelined, and every multi-stage config overflows shared memory (fp32 V = 256 on B200 needs
+# 458896 B at BK = BV = 128). Single-stage siblings are offered only there, so the autotuner keeps a
+# config that fits; all 16-bit calls and single-block V keep the multi-stage list unchanged.
+def _prune_bwd_dqkwg_configs(configs, named_args, **kwargs):
+    args = {**named_args, **kwargs}
+    wide = any(args[n] is not None and args[n].element_size() == 4 for n in ('q', 'k', 'v', 'do', 'h', 'dh'))
+    if wide and args['V'] > args['BV']:
+        return configs
+    return [config for config in configs if config.num_stages != 1]
+
+
 @triton.heuristics({
     'USE_G': lambda args: args['g'] is not None,
     'USE_G_GAMMA': lambda args: args['g_gamma'] is not None,
@@ -222,8 +234,9 @@ def chunk_fwd_kernel_o(
         triton.Config({}, num_warps=num_warps, num_stages=num_stages)
         for num_warps in NUM_WARPS
         for num_stages in [2, 3, 4]
-    ],
+    ] + [triton.Config({}, num_warps=num_warps, num_stages=1) for num_warps in NUM_WARPS[1:]],
     key=['H', 'HV', 'K', 'V', 'BT', 'BK', 'BV', 'USE_G', 'USE_G_GAMMA', 'USE_DW', 'STATE_V_FIRST'],
+    prune_configs_by={'early_config_prune': _prune_bwd_dqkwg_configs},
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['B', 'T'])
