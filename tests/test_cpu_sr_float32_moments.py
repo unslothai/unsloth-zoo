@@ -14,8 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""CPU bfloat16 AdamW with stochastic rounding keeps float32 moments: bfloat16 moments round 0.999 * v back to v, so
-the variance never decays. Resumed bfloat16 moments are upcast, and torch's own step still works on the state."""
+"""CPU bfloat16 stochastic rounding AdamW keeps float32 moments, so the variance decays."""
 
 import pytest
 import torch
@@ -23,7 +22,7 @@ import torch
 sr = pytest.importorskip("unsloth_zoo.cpu.stochastic_rounding")
 
 if not hasattr(torch, "_fused_adamw_"):
-    pytest.skip("torch without fused AdamW", allow_module_level = True)
+    pytest.skip(reason = "torch without fused AdamW", allow_module_level = True)
 
 N = 4096
 
@@ -33,7 +32,7 @@ def _native_or_skip(native_on, monkeypatch):
     if native_on:
         from unsloth_zoo.cpu import stochastic_rounding_native as native
         if not native.native_sr_available():
-            pytest.skip("native step not built here (no C++ compiler, or Windows)")
+            pytest.skip(reason = "native step not built here (no C++ compiler, or Windows)")
 
 
 def _adamw(p, lr = 1e-3, install = True, **kwargs):
@@ -71,7 +70,6 @@ def test_bfloat16_moments_opt_out(monkeypatch):
 
 @pytest.mark.parametrize("amsgrad", [False, True])
 def test_bfloat16_checkpoint_resumes_in_float32(amsgrad):
-    # A checkpoint with bfloat16 moments (older runs, or torch's AdamW) loads, and its next step upcasts them.
     w0 = torch.ones(N, dtype = torch.bfloat16)
     old = torch.nn.Parameter(w0.clone())
     plain = _adamw(old, install = False, amsgrad = amsgrad)
@@ -92,7 +90,6 @@ def test_bfloat16_checkpoint_resumes_in_float32(amsgrad):
     torch.testing.assert_close(state["exp_avg_sq"], expected["exp_avg_sq"] * 0.999, rtol = 1e-6, atol = 0)
     assert state["step"].item() == 2
 
-    # And the float32 state round trips: torch's load casts it to bfloat16, the next step upcasts it again.
     again = torch.nn.Parameter(p.detach().clone())
     resumed = _adamw(again, amsgrad = amsgrad)
     resumed.load_state_dict(opt.state_dict())
