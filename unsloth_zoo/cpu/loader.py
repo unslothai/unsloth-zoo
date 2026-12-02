@@ -855,11 +855,8 @@ def _cpu_compile_unavailable():
             pass
 
 
-# Checked compiled vs eager in fp32 (tiny Llama / Mistral / Qwen2 / Qwen3 / Phi-3 / Gemma / OLMo-2, SmolLM2-135M;
-# Gemma 3 text on transformers 4.57 and 5.24). Other dense families matched eager too (Gemma 2, SmolLM3, Granite,
-# OLMo-3, GLM, GLM-4, Cohere, Cohere 2, Phi, Starcoder2, EXAONE-4, ERNIE-4.5, Arcee, LFM2) but compiled layers saved
-# under 7% of a LoRA step at their real widths on x86 / Arm runners (Qwen3-0.6B 8-9%, Gemma-3-270m 7%), so they stay
-# eager unless UNSLOTH_CPU_COMPILE=1. OLMo, Helium, Apertus (4.57) and Seed-OSS did not match eager.
+# Compiled == eager in fp32 and >= ~7% faster per LoRA step. Gemma 2, Granite, GLM etc. match but save less;
+# OLMo, Helium, Apertus and Seed-OSS do not match eager.
 _CPU_COMPILE_MODEL_TYPES = frozenset(("llama", "mistral", "qwen2", "qwen3", "phi3", "gemma", "olmo2", "gemma3_text"))
 
 
@@ -909,10 +906,8 @@ def compile_cpu_layers(model, explicit = False):
 
 
 def _cpu_compile_wanted(model):
-    """"explicit" for UNSLOTH_CPU_COMPILE=1, "auto" for the dense architectures whose compiled layers were checked
-    against eager (fp32 loss equal, gradients within 1e-6 relative; 7-9% less time per LoRA step on x86 / Arm
-    runners, 24% on SmolLM2-135M with 1 thread, after a one-off compile), None otherwise, on Windows or for
-    UNSLOTH_CPU_COMPILE=0. Quantized models stay eager (bitsandbytes ops)."""
+    """"explicit" for UNSLOTH_CPU_COMPILE=1, "auto" for the checked dense architectures, None otherwise, on Windows,
+    for quantized models or UNSLOTH_CPU_COMPILE=0."""
     value = os.environ.get("UNSLOTH_CPU_COMPILE", "").strip().lower()
     if value in ("1", "true", "yes", "on"):
         return "explicit"
@@ -934,15 +929,12 @@ def _cpu_compile_wanted(model):
 
 
 def _windows_host():
-    """Windows: compiled (MSVC-built) layers made a LoRA step slower, not faster (EPYC 9V74 under bf16 autocast:
-    Qwen3-0.6B +29%, Gemma-3-270m +18%, three cut-depth models +16 to +27%), so auto mode stays eager there."""
+    """MSVC-built compiled layers made LoRA steps slower on Windows, so auto mode stays eager there."""
     return sys.platform == "win32"
 
 
 def _dense_decoder(model, text):
-    """Dense decoder layers reachable at <inner>.layers: no MoE router (a load-balancing loss, data dependent expert
-    shapes) and no dropout (compiled and eager would draw different masks). The LM head is not compiled, so a
-    softcapped or scaled head (Gemma 2, Granite, Cohere) does not matter here."""
+    """Decoder layers at <inner>.layers, no MoE router, no dropout (compiled and eager draw different masks)."""
     if getattr(text, "output_router_logits", False) or any(getattr(text, name, None) for name in (
             "num_experts", "num_local_experts", "n_routed_experts", "moe_num_experts")):
         return False

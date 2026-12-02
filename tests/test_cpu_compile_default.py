@@ -59,8 +59,8 @@ def test_cpu_compile_auto_selection(monkeypatch):
 
 
 def _tiny(cls, config_cls, **extra):
-    return cls(config_cls(hidden_size = 32, intermediate_size = 64, num_hidden_layers = 2, num_attention_heads = 4,
-                          num_key_value_heads = 2, vocab_size = 64, head_dim = 8, **extra))
+    return cls(config_cls(**{**dict(hidden_size = 32, intermediate_size = 64, num_hidden_layers = 2, num_attention_heads = 4,
+                                    num_key_value_heads = 2, vocab_size = 64, head_dim = 8), **extra}))
 
 
 def test_cpu_compile_auto_admits_gemma3_text_only_where_it_pays(monkeypatch):
@@ -96,7 +96,14 @@ def test_compile_layers_finds_gemma3_text_decoder(monkeypatch):
     assert compiled == list(model.model.layers)
 
 
-def test_cpu_compile_auto_compiles_and_matches_eager(monkeypatch):
+def _tiny_gemma3():
+    import transformers
+    return _tiny(transformers.Gemma3ForCausalLM, transformers.Gemma3TextConfig, vocab_size = 1000, sliding_window = 8,
+                 attn_implementation = "sdpa").float()
+
+
+@pytest.mark.parametrize("build", [_tiny_model, _tiny_gemma3], ids = ["llama", "gemma3_text"])
+def test_cpu_compile_auto_compiles_and_matches_eager(monkeypatch, build):
     """Default (unset) marks a dense model for compile; compiled fp32 loss / grads equal eager."""
     from unsloth_zoo.cpu import loader
     monkeypatch.setattr(loader, "_windows_host", lambda: False)
@@ -110,7 +117,7 @@ def test_cpu_compile_auto_compiles_and_matches_eager(monkeypatch):
         else:
             monkeypatch.setenv("UNSLOTH_CPU_COMPILE", value)
         torch.manual_seed(0)
-        model = _tiny_model()
+        model = build()
         loader.FastCPUModel._prepare(model, False)
         # Auto mode only marks the model; the trainer's gate compiles once it has timed an eager step.
         assert not getattr(model, "_unsloth_cpu_compiled", False)
