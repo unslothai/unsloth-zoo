@@ -99,13 +99,21 @@ def t4_moe(monkeypatch):
                        offload_embedding = True)
 
 
+# Swapped layers per pool mode. Per-layout pools (one per signature, about ten slots) are the measured case: 20
+# swapped layers trained at sequence 512 with a 12.06 GB peak of the T4's 14.56 GiB, and 1024 needs one more.
+# unsloth_zoo #3080 lets the five near-equal signatures share one 3-slot pool, which frees about 3.4 GiB, so seven
+# more layers stay resident at the same total.
+_SWAPPED = {"1": {512: 13, 1024: 14}, "0": {512: 20, 1024: 21}}
+
+
+@pytest.mark.parametrize("shared", ["1", "0"])
 @pytest.mark.parametrize("seq_len", [512, 1024])
-def test_auto_picks_a_count_for_moe_qlora_on_one_t4(t4_moe, seq_len):
+def test_auto_picks_a_count_for_moe_qlora_on_one_t4(t4_moe, monkeypatch, seq_len, shared):
+    monkeypatch.setenv("UNSLOTH_OFFLOAD_SHARED_SLOTS", shared)
     model, kw = t4_moe
     plan = plan_block_swap(seq_len = seq_len, **kw)
-    # 20 swapped layers trained at sequence 512 with a 12.06 GB peak of the T4's 14.56 GiB; 1024 needs one more.
     assert 0 < plan.layers < plan.total_layers == 24
-    assert plan.layers == {512: 20, 1024: 21}[seq_len]
+    assert plan.layers == _SWAPPED[shared][seq_len]
     assert plan.offload_embedding
     assert "adamw_8bit" in plan.describe().splitlines()[0]
     assert any("32-bit AdamW" in n for n in plan.notes)
@@ -122,14 +130,18 @@ def test_lora_state_is_charged_at_adamw_8bit_rates(t4_moe):
     )
 
 
-def test_32bit_adamw_reserve_still_refuses(t4_moe):
-    # The same card with the 32-bit AdamW reserve passed explicitly: no count fits, and the plan says so.
+def test_32bit_adamw_reserve_still_refuses(t4_moe, monkeypatch):
+    # The same card with the 32-bit AdamW reserve passed explicitly: with per-layout pools no count fits, and the
+    # plan says so; the shared pool's 3.4 GiB lets it fit only by swapping all but one layer.
     model, kw = t4_moe
     from unsloth_zoo.block_swap import estimate_training_reserve_bytes, find_decoder_layers, lora_param_count
     params = lora_param_count(find_decoder_layers(model), 16)
     reserve = estimate_training_reserve_bytes(model.config, 1024, 1, extra_bytes = params * 20)
+    monkeypatch.setenv("UNSLOTH_OFFLOAD_SHARED_SLOTS", "0")
     with pytest.raises(DeviceMapInfeasible, match = "23 of 24"):
         plan_block_swap(seq_len = 1024, reserve_bytes = reserve, **kw)
+    monkeypatch.setenv("UNSLOTH_OFFLOAD_SHARED_SLOTS", "1")
+    assert plan_block_swap(seq_len = 1024, reserve_bytes = reserve, **kw).layers == 23
 
 
 def test_explicit_reserve_has_no_basis(t4_moe):
