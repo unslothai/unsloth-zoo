@@ -137,7 +137,6 @@ def test_gpu_gradient_matches_torch(monkeypatch):
 
 
 def _spy_launch(monkeypatch):
-    # The raw launch fills a fresh empty tensor outside dispatch: a tracer records only the empty.
     calls = []
 
     def launch(w):
