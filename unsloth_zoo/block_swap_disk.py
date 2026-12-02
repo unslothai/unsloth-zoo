@@ -363,7 +363,8 @@ def _candidate_dirs():
     env = os.environ.get(_DIR_ENV, "").strip()
     if env:
         return [env]
-    for d in (None if sys.platform == "win32" else "/mnt/local-scratch", os.environ.get("HF_HUB_CACHE"), os.environ.get("HF_HOME"),
+    scratch = None if sys.platform == "win32" else "/mnt/local-scratch"
+    for d in (scratch, os.environ.get("HF_HUB_CACHE"), os.environ.get("HF_HOME"),
               os.path.expanduser("~/.cache"), os.getcwd()):
         if d and d not in out:
             out.append(d)
@@ -490,7 +491,13 @@ class SpillFile:
         self.direct = True
         if sys.platform == "win32":
             # Deleted on close by the OS (a crash included): Windows cannot unlink a file that is still open.
-            self.fd = _WinFile(path, write = True, direct = True, temporary = True)
+            try:
+                self.fd = _WinFile(path, write = True, direct = True, temporary = True)
+            except OSError:
+                if os.path.exists(path):
+                    raise
+                self.fd = _WinFile(path, write = True, temporary = True)
+                self.direct = False
         else:
             try:
                 self.fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_DIRECT, 0o600)

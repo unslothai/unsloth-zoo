@@ -82,6 +82,24 @@ def test_windows_candidates_skip_the_linux_scratch_mount(monkeypatch):
     assert "/mnt/local-scratch" not in _disk._candidate_dirs()
 
 
+def test_windows_spill_falls_back_to_buffered_when_unbuffered_is_refused(monkeypatch, tmp_path):
+    opened = []
+
+    class _Fake:
+        def __init__(self, path, write = False, direct = False, temporary = False):
+            if direct:
+                raise OSError(22, "unbuffered refused")
+            opened.append((write, temporary))
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(_disk, "_WinFile", _Fake)
+    store = _disk.SpillFile(1 << 20, directory = str(tmp_path))
+    assert not store.direct and opened == [(True, True)]
+    store.close()
+
 # Windows file I/O -----------------------------------------------------------------------------------------------
 
 @_win
