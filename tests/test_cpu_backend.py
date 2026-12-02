@@ -327,7 +327,6 @@ def test_cpu_training_uses_the_fused_adamw_where_torch_has_it(monkeypatch, optim
 
 @pytest.mark.parametrize("optim", ["adamw_8bit", "adamw_bnb_8bit"])
 def test_cpu_training_keeps_bnb_8bit_adamw_when_asked(monkeypatch, optim):
-    """Kept only with UNSLOTH_CPU_8BIT_OPTIMIZER=1 and a working probe; paged still swaps."""
     from types import SimpleNamespace
     from unsloth_zoo.cpu import trainer
 
@@ -345,7 +344,6 @@ def test_cpu_training_keeps_bnb_8bit_adamw_when_asked(monkeypatch, optim):
 
 
 def test_cpu_8bit_adamw_probe(monkeypatch):
-    """The probe runs one real 8-bit step: true on bitsandbytes >= 0.50, false (no raise) without bitsandbytes."""
     import sys
     from packaging.version import Version
     from unsloth_zoo.cpu import trainer

@@ -35,14 +35,12 @@ _GPU_ONLY_OPTIMIZERS = (
 )
 
 
-# bitsandbytes >= 0.50 runs AdamW8bit on CPU tensors (blockwise states dequantized per step, so slower than fused
-# AdamW); UNSLOTH_CPU_8BIT_OPTIMIZER=1 keeps these when optimizer state memory matters more than step time.
 _CPU_8BIT_ADAMW = ("adamw_8bit", "adamw_bnb_8bit")
 
 
 @functools.cache
 def _cpu_8bit_adamw_works():
-    """One AdamW8bit step on a CPU tensor big enough for 8-bit states (older bitsandbytes raise or need CUDA)."""
+    """One AdamW8bit step on a CPU tensor big enough for 8-bit state; older bitsandbytes raise or need CUDA."""
     try:
         import bitsandbytes as bnb
         weight = torch.nn.Parameter(torch.zeros(4096))
@@ -60,7 +58,6 @@ def _cpu_8bit_adamw_works():
 
 @functools.cache
 def _note_cpu_8bit_adamw(optim):
-    # Once per process: SFTConfig and the CPU SFTTrainer both normalize the same arguments.
     print(f"Unsloth (CPU): keeping optim = {optim!r} (UNSLOTH_CPU_8BIT_OPTIMIZER=1): AdamW states take about "
           "2 bytes per parameter instead of 8, but each bitsandbytes CPU step is several times slower.")
 
