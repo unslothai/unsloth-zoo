@@ -191,3 +191,34 @@ def test_gradcheck_float64():
     # Float32 row statistics: finite differences at eps 1e-3 resolve gradients to about 1e-4.
     assert torch.autograd.gradcheck(f, (h, w, b), eps = 1e-3, atol = 2e-3, rtol = 2e-3)
     assert not math.isnan(float(f(h, w, b)[1].sum()))
+
+
+def test_fp16_large_summed_grad_stays_finite():
+    # The single-target dz overflows fp16 at the reference column; the score columns replace it without x - x.
+    g = torch.Generator().manual_seed(11)
+    h = torch.zeros(2, 4, dtype = torch.float16, device = DEV, requires_grad = True)
+    w = torch.randn(V, 4, generator = g).to(DEV, torch.float16).requires_grad_()
+    b = torch.zeros(V, dtype = torch.float16, device = DEV, requires_grad = True)
+    ids = torch.arange(33, device = DEV).unsqueeze(0).repeat(2, 1)
+    _, s = fl.fused_linear_logprobs(h, w, torch.zeros(2, dtype = torch.long, device = DEV), bias = b, score_ids = ids)
+    (s * 3000).sum().backward()
+    for x in (h, w, b):
+        assert torch.isfinite(x.grad.float()).all()
+
+
+def test_single_row():
+    h, w, b, t, ids, mask, gw, gt = _case(12, 4, torch.float32, pads = False)
+    m, s = fl.fused_linear_logprobs(h[:1], w, t[:1].clamp_min(0), score_ids = ids[:1])
+    lp = torch.log_softmax(h[:1].double() @ w.double().t(), -1)
+    torch.testing.assert_close(s.double(), lp.gather(1, ids[:1]), rtol = 1e-5, atol = 1e-5)
+
+
+def test_frozen_fp16_head_keeps_small_hidden_grad():
+    w = torch.tensor([[18.0], [0.0]], dtype = torch.float16, device = DEV)
+    zero = torch.zeros(2, dtype = torch.long, device = DEV)
+    h = torch.ones(2, 1, dtype = torch.float16, device = DEV, requires_grad = True)
+    fl.fused_linear_logprobs(h, w, zero, score_ids = zero.unsqueeze(1))[1].sum().backward()
+    ref = torch.ones(2, 1, dtype = torch.float16, device = DEV, requires_grad = True)
+    fl.fused_linear_logprobs(ref, w, zero).sum().backward()
+    assert ref.grad.abs().max() > 0
+    torch.testing.assert_close(h.grad, ref.grad, rtol = 1e-3, atol = 0.0)

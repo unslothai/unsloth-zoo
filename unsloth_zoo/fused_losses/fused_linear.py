@@ -2170,13 +2170,14 @@ def _score_logits(hidden, weight, bias, ids, compute_dtype):
 
 
 def _score_overwrite(dz, ids, vals, write, first, last):
-    # Two scatter-adds (-old, then new), not one scatter: out-of-tile entries clamp onto real columns and must add 0.
+    # amin to -inf, then amax to the value: order independent where out-of-tile entries clamp onto real columns, and
+    # no arithmetic on the old value (a half dz overflowed to inf would turn x - x into NaN).
     loc = ids - first
     ok = write & (loc >= 0) & (loc < last - first)
     loc = loc.clamp(0, last - first - 1)
-    zero = torch.zeros((), device = dz.device, dtype = dz.dtype)
-    dz.scatter_add_(1, loc, torch.where(ok, -dz.gather(1, loc), zero))
-    dz.scatter_add_(1, loc, torch.where(ok, vals.to(dz.dtype), zero))
+    inf = torch.full((), math.inf, device = dz.device, dtype = dz.dtype)
+    dz.scatter_reduce_(1, loc, torch.where(ok, -inf, inf), "amin")
+    dz.scatter_reduce_(1, loc, torch.where(ok, vals.to(dz.dtype), -inf), "amax")
 
 
 def _score_impl(hidden, weight, bias, targets, mask, score_ids, temperature, mul, div, cap, compute_dtype,
@@ -2194,7 +2195,8 @@ def _score_impl(hidden, weight, bias, targets, mask, score_ids, temperature, mul
         False, False, False, False, False, rows, need_any, need_w,
     )
     lp = torch.where(valid, logps.to(z.dtype).unsqueeze(1) + (z - z.gather(1, pick)), torch.zeros_like(z)).float()
-    return lp[:, 0].contiguous(), lp[:, 1:].contiguous(), lse, block_top, idx, n_keep, lpt, ref, x
+    # clone: with one row both slices are contiguous views of lp, which a custom op may not return.
+    return lp[:, 0].clone(), lp[:, 1:].clone(), lse, block_top, idx, n_keep, lpt, ref, x
 
 
 def _score_bwd_impl(hidden, weight, bias, targets, mask, score_ids, ref, x, idx, n_keep, lse, lpt, block_top, g, gs,
@@ -3357,6 +3359,15 @@ def fused_linear_logprobs(
         K = score_ids.shape[-1]
         if tuple(score_ids.shape[:-1]) != tuple(lead):
             raise ValueError(f"Unsloth: score_ids {tuple(score_ids.shape)} must be targets {tuple(lead)} + [K].")
+        if _FORWARD_GRAD and need_h and not head_grad and _compute_dtype(hidden, weight) == torch.float16:
+            # Frozen fp16 head: the per-id path's forward gradient is scaled against fp16 underflow; the shared
+            # backward's dz is not, so score per id.
+            kw = dict(bias = bias, mask = mask, temperature = temperature, logit_scale_multiply = logit_scale_multiply,
+                      logit_scale_divide = logit_scale_divide, logit_softcapping = logit_softcapping,
+                      rows_per_chunk = rows_per_chunk, max_rows_per_chunk = max_rows_per_chunk)
+            ids = score_ids.to(targets.device)
+            return (fused_linear_logprobs(hidden, weight, targets, **kw),
+                    torch.stack([fused_linear_logprobs(hidden, weight, ids[..., k], **kw) for k in range(K)], -1))
         logps, score = getattr(torch.ops.unsloth_zoo, _SCORE_OP)(
             hidden2, weight, bias, targets2, mask2, score_ids.reshape(-1, K).to(device), float(temperature),
             float(logit_scale_multiply or 0.0), float(logit_scale_divide or 0.0), float(logit_softcapping or 0.0),
