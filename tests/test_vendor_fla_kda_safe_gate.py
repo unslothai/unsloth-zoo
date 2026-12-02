@@ -42,9 +42,11 @@ _GPU = pytest.mark.skipif(not _gpu_ok(), reason = "safe_gate needs the vendored 
 def test_fla_1242_and_1554_are_backported():
     code = (VENDORED / "ops" / "kda" / "chunk_intra.py").read_text()
     # 1242: the diagonal anchor is the block's first gate minus a fixed shift, never a later token.
-    assert code.count("b_gn = b_gn - 0.5 * (BC - 1) * GATE_SHIFT") == 3
+    # Forward sub-chunk kernel + the backward safe_gate kernel (one shared diagonal since fla #1869).
+    assert code.count("b_gn = b_gn - 0.5 * (BC - 1) * GATE_SHIFT") == 2
     assert "min(BC//2, T - i_ti - 1)" not in code and "min(BC // 2, T - i_ti - 1)" not in code
-    assert code.count("GATE_SHIFT=(-lower_bound if lower_bound is not None else 2.) * RCP_LN2") == 2
+    assert code.count("GATE_SHIFT=(-lower_bound if lower_bound is not None else 2.) * RCP_LN2") == 1
+    assert "{'GATE_SHIFT': (-lower_bound if lower_bound is not None else 2.0) * RCP_LN2} if safe_gate" in code
     # 1554: bf16x3 for the four safe-gate backward dots, ieee before triton 3.6.
     assert "SAFE_GATE_DOT_PRECISION = tl.constexpr('bf16x3' if TRITON_ABOVE_3_6_0 and not IS_NPU else 'ieee')" in code
     assert code.count("input_precision=SAFE_GATE_DOT_PRECISION") == 4
