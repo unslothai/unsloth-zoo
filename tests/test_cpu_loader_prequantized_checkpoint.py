@@ -318,3 +318,54 @@ def test_no_bf16_cpu_sizes_a_bf16_checkpoint_as_the_bf16_it_loads(tmp_path, monk
     monkeypatch.setattr(transformers.AutoModelForCausalLM, "from_pretrained", capture)
     with pytest.raises(_Captured if loads else RuntimeError, match = None if loads else "float32 weights"):
         loader.FastCPUModel.from_pretrained(path, load_in_4bit = True)
+
+
+def _refusal_setup(monkeypatch, available):
+    import transformers
+    from unsloth_zoo.cpu import loader
+
+    _no_bnb(monkeypatch)
+    monkeypatch.setattr(loader, "cpu_bnb_4bit_supported", lambda: False)
+    monkeypatch.setattr(loader, "available_ram", lambda: available)
+    monkeypatch.setattr(loader, "_print", lambda *a: None)
+
+    def capture(name, *args, **kwargs):
+        raise _Captured
+
+    monkeypatch.setattr(transformers.AutoModelForCausalLM, "from_pretrained", capture)
+    return loader
+
+
+def test_refusal_counts_a_non_gated_mlp_exactly(tmp_path, monkeypatch):
+    # OPT has two MLP projections: the dense formula's three overestimate it, so the refusal counts the built class.
+    import torch
+    import transformers
+
+    path = str(tmp_path)
+    os.makedirs(path, exist_ok = True)
+    transformers.OPTConfig(vocab_size = 128, hidden_size = 64, ffn_dim = 256, num_hidden_layers = 4,
+                           num_attention_heads = 4, word_embed_proj_dim = 64, max_position_embeddings = 64,
+                           torch_dtype = "float32").save_pretrained(path)
+    from unsloth_zoo.cpu import loader
+
+    config = transformers.AutoConfig.from_pretrained(path)
+    real = sum(p.numel() for p in transformers.AutoModelForCausalLM.from_config(config).parameters())
+    assert loader._meta_parameter_count(config, False) == real
+    assert loader._dense_parameter_count(config) > 1.2 * real
+    loader = _refusal_setup(monkeypatch, 4 * real + 16)
+    with pytest.raises(_Captured):
+        loader.FastCPUModel.from_pretrained(path, load_in_4bit = True, dtype = torch.float32)
+
+
+def test_auto_dtype_sizes_the_checkpoints_float32(tmp_path, monkeypatch):
+    # dtype = "auto" keeps a float32 checkpoint in float32, even where bfloat16 is native.
+    import transformers
+
+    path = _write(tmp_path, torch_dtype = "float32")
+    from unsloth_zoo.cpu import loader
+
+    real = loader._meta_parameter_count(transformers.AutoConfig.from_pretrained(path), False)
+    loader = _refusal_setup(monkeypatch, 3 * real)
+    monkeypatch.setattr(loader, "cpu_bf16_supported", lambda: True)
+    with pytest.raises(RuntimeError, match = "float32 weights"):
+        loader.FastCPUModel.from_pretrained(path, load_in_4bit = True, dtype = "auto")

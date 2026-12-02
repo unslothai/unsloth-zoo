@@ -248,7 +248,20 @@ def _dense_parameter_count(config, vocab_size = None):
         return None
 
 
-def _16bit_weight_bytes(model_name, dtype, token, revision, trust_remote_code, **kwargs):
+def _meta_parameter_count(config, trust_remote_code):
+    """Exact parameter count of the class the load builds, instantiated on the meta device; None when it cannot be
+    built (the dense formula overestimates non-gated MLPs such as OPT / Bloom, so it must not gate a refusal)."""
+    try:
+        from transformers import AutoModelForCausalLM
+        with warnings.catch_warnings(), torch.device("meta"):
+            warnings.simplefilter("ignore")
+            model = AutoModelForCausalLM.from_config(config, trust_remote_code = trust_remote_code)
+        return sum(p.numel() for p in model.parameters())
+    except Exception:
+        return None
+
+
+def _16bit_weight_bytes(model_name, dtype, token, revision, trust_remote_code, exact = False, **kwargs):
     available = available_ram()
     try:
         from transformers import AutoConfig
@@ -256,7 +269,7 @@ def _16bit_weight_bytes(model_name, dtype, token, revision, trust_remote_code, *
                                             trust_remote_code = trust_remote_code, **kwargs)
     except Exception:
         return None, available
-    count = _dense_parameter_count(config)
+    count = _meta_parameter_count(config, trust_remote_code) if exact else _dense_parameter_count(config)
     return (None if count is None else count * torch.empty((), dtype = dtype).element_size()), available
 
 
@@ -279,7 +292,10 @@ def _frozen_bf16_wanted(frozen_env):
 def _unquantized_load_dtype(model_name, dtype, auto_dtype, frozen_env, **kwargs):
     if not (auto_dtype or (dtype == torch.float32 and _frozen_bf16_wanted(frozen_env))):
         return dtype
-    return torch.bfloat16 if _checkpoint_dtype(model_name, **kwargs) == torch.bfloat16 else dtype
+    stored = _checkpoint_dtype(model_name, **kwargs)
+    if auto_dtype and stored is not None and stored != torch.float16:  # "auto" keeps it; float16 moves to dtype
+        return stored
+    return torch.bfloat16 if stored == torch.bfloat16 else dtype
 
 
 def _no_cpu_4bit_message(model_name, dtype, token, revision, trust_remote_code, **kwargs):
@@ -294,7 +310,8 @@ def _no_cpu_4bit_message(model_name, dtype, token, revision, trust_remote_code, 
             installed = False
         why = ("bitsandbytes is not installed (pip install bitsandbytes for 4-bit on CPU)" if not installed
                else "bitsandbytes 4-bit does not work on this CPU")
-    size, available = _16bit_weight_bytes(model_name, dtype, token, revision, trust_remote_code, **kwargs)
+    size, available = _16bit_weight_bytes(model_name, dtype, token, revision, trust_remote_code, exact = True,
+                                          **kwargs)
     if size is not None and available is not None and size > available:
         raise RuntimeError(
             f"Unsloth: load_in_4bit = True, but {why}, and the {str(dtype).replace('torch.', '')} weights of {model_name} "
