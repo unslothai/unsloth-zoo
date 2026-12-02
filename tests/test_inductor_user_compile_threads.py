@@ -30,7 +30,10 @@ before = config.compile_threads
 if os.environ.get("_PROBE_WIN32") == "1":
     sys.platform = "win32"
 patch_torch_compile(debug = False)
-print(json.dumps({"before": before, "env": os.environ.get("TORCHINDUCTOR_COMPILE_THREADS"), "config": config.compile_threads,
+import threading
+seen = []
+worker = threading.Thread(target = lambda: seen.append(config.compile_threads)); worker.start(); worker.join()
+print(json.dumps({"before": before, "thread": seen[0], "env": os.environ.get("TORCHINDUCTOR_COMPILE_THREADS"), "config": config.compile_threads,
                   "options": common.get_torch_compile_options().get("compile_threads")}))
 """
 
@@ -54,13 +57,13 @@ def _auto():
 @pytest.mark.skipif(sys.platform == "win32", reason = "Windows always compiles with one worker")
 def test_torchinductor_compile_threads_set_before_import_is_kept():
     got = _probe(TORCHINDUCTOR_COMPILE_THREADS = "1")
-    assert (got["env"], got["config"], got["options"]) == ("1", 1, 1), got
+    assert (got["env"], got["config"], got["thread"], got["options"]) == ("1", 1, 1, 1), got
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason = "Windows always compiles with one worker")
 def test_unsloth_compile_threads_is_kept():
     got = _probe(UNSLOTH_COMPILE_THREADS = "2")
-    assert got["options"] == 2 and got["config"] == 2 and got["env"] == "2", got
+    assert got["options"] == 2 and got["config"] == 2 and got["thread"] == 2 and got["env"] == "2", got
 
 
 def test_windows_keeps_inductor_config_on_unsloth_compile_threads():

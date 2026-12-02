@@ -262,7 +262,8 @@ def patch_torch_compile(debug = False, O3 = False, ignore_errors = True):
             else:
                 os.environ["TORCHINDUCTOR_COMPILE_THREADS"] = str(requested)
                 import torch._inductor.config as inductor_config
-                inductor_config.compile_threads = requested
+                from unsloth_zoo.torch_config import set_torch_config
+                set_torch_config(inductor_config, "compile_threads", requested)
         os.environ.pop("TORCHINDUCTOR_FORCE_DISABLE_CACHES", None)
         os.environ.pop("TORCH_LOGS", None)
         torch._logging.set_logs(all = logging.CRITICAL)
