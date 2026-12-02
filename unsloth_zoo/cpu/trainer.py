@@ -413,9 +413,7 @@ def _patch_cpu_autocast_cache(trainer_cls):
 
 
 def _float32_lora_without_sr(model, optimizer):
-    """get_peft_model(lora_dtype = torch.bfloat16) adapters, when the optimizer cannot round them stochastically (not
-    torch AdamW, or rounding turned off): back to float32 before the optimizer holds any state for them, since round
-    to nearest would drop updates below a weight's bfloat16 spacing."""
+    """bf16 adapters back to float32 before the optimizer holds state, when it cannot round them stochastically."""
     target = None
     for candidate in (model, getattr(model, "base_model", None)):
         if candidate is not None and vars(candidate).get("_unsloth_cpu_lora_dtype", None) == torch.bfloat16:

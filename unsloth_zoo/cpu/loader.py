@@ -947,9 +947,8 @@ def _disable_bnb_cpu_weight_packing(model):
 
 
 def _cpu_lora_dtype(lora_dtype):
-    """None / float32 keep float32 adapters (None is returned). bfloat16 is returned as torch.bfloat16: the CPU
-    trainer's torch AdamW rounds bfloat16 weight updates stochastically (cpu/stochastic_rounding.py), so updates below
-    a weight's bfloat16 spacing are kept on average. With that rounding turned off it is refused."""
+    """None / float32 -> None (float32 adapters). bfloat16 relies on the CPU AdamW's stochastic rounding: refused
+    when it is turned off, since round to nearest drops small updates."""
     if lora_dtype is None:
         return None
     value = lora_dtype
@@ -971,7 +970,7 @@ def _cpu_lora_dtype(lora_dtype):
 
 
 def _cast_lora_adapters(model, dtype):
-    """Trainable LoRA / DoRA adapter weights to dtype, in place (same Parameter objects). Returns the count."""
+    """In place (same Parameter objects, so an optimizer holding them stays valid)."""
     count = 0
     for name, param in model.named_parameters():
         if param.requires_grad and param.is_floating_point() and param.dtype != dtype and \

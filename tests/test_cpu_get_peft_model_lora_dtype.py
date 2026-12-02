@@ -16,6 +16,7 @@
 
 """CPU get_peft_model(lora_dtype = ...): the GPU keyword never reaches LoraConfig (a TypeError there)."""
 
+import functools
 import os
 import sys
 
@@ -40,8 +41,9 @@ def test_float32_or_unset_trains_float32_adapters(lora_dtype):
     assert adapters and all(p.dtype == torch.float32 for p in adapters)
 
 
+@functools.cache
 def _bf16_matmul_runs():
-    """bfloat16 matmuls die with an illegal instruction on some CPUs (Windows x64 torch on AVX2 AMD): probe in a child."""
+    """bfloat16 matmuls die with an illegal instruction on some CPUs (Windows x64 torch on AVX2 AMD)."""
     import subprocess
     code = "import torch; a = torch.ones(16, 16, dtype = torch.bfloat16); print(float((a @ a).sum()))"
     try:
@@ -52,7 +54,7 @@ def _bf16_matmul_runs():
 
 def _load_bf16():
     if not _bf16_matmul_runs():
-        pytest.skip("bfloat16 matmul does not run on this CPU")
+        pytest.skip(reason = "bfloat16 matmul crashes on this CPU (illegal instruction), so bf16 adapters cannot run")
     from unsloth_zoo.cpu.loader import FastCPUModel
     model, _ = FastCPUModel.from_pretrained(tiny_snapshot(), load_in_4bit = False, dtype = torch.bfloat16)
     return FastCPUModel, model
@@ -64,7 +66,6 @@ def _adapters(model):
 
 @pytest.mark.parametrize("lora_dtype", [torch.bfloat16, "bf16", "bfloat16"])
 def test_bfloat16_adapters_on_a_bfloat16_model(lora_dtype, monkeypatch):
-    """Was refused ("the CPU trainers lack stochastic rounding"); the CPU torch AdamW rounds them stochastically."""
     monkeypatch.delenv("UNSLOTH_BF16_STOCHASTIC_ROUNDING", raising = False)
     FastCPUModel, model = _load_bf16()
     peft_model = FastCPUModel.get_peft_model(model, r = 4, lora_alpha = 4, lora_dtype = lora_dtype)
@@ -120,7 +121,6 @@ def test_trainer_rounds_bfloat16_adapters_stochastically(tmp_path, monkeypatch):
 
 
 def test_trainer_without_stochastic_rounding_trains_float32_adapters(tmp_path, monkeypatch, capsys):
-    """SGD cannot round stochastically here: the adapters go back to float32 before it keeps any state."""
     peft_model, optimizer, moved = _train_lora(tmp_path, monkeypatch, "sgd")
     assert type(optimizer).__name__ == "SGD"
     assert all(p.dtype == torch.float32 for p in _adapters(peft_model))
