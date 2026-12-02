@@ -794,8 +794,7 @@ def _contiguous_rows(visible):
 
 
 def _qsa_geometry(attention_mask, ratio):
-    """Returns (lo, hi, block starts, most complete-block tokens of any query) or None; cached per _version, not for
-    inference tensors."""
+    """Returns (lo, hi, starts, max complete-block tokens over queries) or None; cached per _version, not for inference tensors."""
     # One shared selection per batch row: per-head masks ([b, h > 1, s, n]) cannot be represented.
     if not isinstance(attention_mask, torch.Tensor) or attention_mask.dim() != 4 or attention_mask.shape[1] != 1:
         return None
@@ -863,7 +862,7 @@ def qsa_select_tokens(indexer, hidden_states, position_embeddings, attention_mas
     arange_r = torch.arange(ratio, device = hidden_states.device)
     width = top_blocks * ratio + ratio - 1
     if past_key_values is None and most_full <= top_blocks * ratio and _short_doc_qsa_enabled():
-        # Top-k would keep every complete block: slots are the visible [lo, hi], blocks ascending (not by score), then tail.
+        # Top-k keeps every complete block: blocks in position order (not score), then the tail.
         QSA_SHORT_DOC_STATS["short"] += 1
         full = ((hi - lo + 1) // ratio) * ratio
         slots = torch.arange(top_blocks * ratio, device = hidden_states.device)

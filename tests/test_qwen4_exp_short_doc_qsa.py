@@ -14,8 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Packs of documents all shorter than token_budget + compress_ratio select every visible key without the indexer."""
-
 import os
 
 import pytest
@@ -105,7 +103,7 @@ def test_short_document_pack_skips_the_indexer_with_the_same_selection(monkeypat
     monkeypatch.setenv("UNSLOTH_QWEN4_EXP_SHORT_DOC_QSA", "0")
     with torch.no_grad():
         scored = sa.qsa_select_tokens(attention.indexer, hidden, pe, mask, modeling.apply_rotary_pos_emb)
-        assert len(calls) == (1 if short else 2)   # the kill switch runs the indexer
+        assert len(calls) == (1 if short else 2)
         reference = getattr(zoo_qwen4_exp, "_reference_qsa_forward", None) or modeling.Qwen4ExpTextQSAIndexer.forward
         ref = reference(attention.indexer, hidden, pe, mask, None)
     ref = (ref if ref.dtype == torch.bool else ref == 0)[:, 0] & mask[:, 0]
