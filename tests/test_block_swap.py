@@ -2685,8 +2685,6 @@ def test_checkpoint_inside_forward_swaps_inside_the_checkpoint():
 
 
 def _grad_gated_forward(needs_grad):
-    """Unsloth's block compile wrapper: checkpoints a train-mode layer only with grad on unless `needs_grad` is
-    False (the transformers 5.23 contract)."""
     import functools
 
     def forward_with_checkpointing(self, *args, **kwargs):
@@ -2697,8 +2695,6 @@ def _grad_gated_forward(needs_grad):
 
 
 class _HF524Layer(_CkptInForwardLayer):
-    """transformers >= 5.24 GradientCheckpointingLayer: a train-mode layer under no_grad runs without checkpoint."""
-
     def forward_with_checkpointing(self, *args, **kwargs):
         if self.gradient_checkpointing and self.training and torch.is_grad_enabled():
             import functools
@@ -2708,9 +2704,7 @@ class _HF524Layer(_CkptInForwardLayer):
 
 
 def test_train_mode_no_grad_forward_fetches_every_block():
-    # Regression: a train-mode forward under no_grad (RL old-policy / reference log-probs) skips the checkpoint on
-    # transformers >= 5.24 and in Unsloth's block compile wrapper; the hooks deferred the swap to the checkpointed
-    # function, so the layer ran on its evicted (empty) weights.
+    # Regression: no_grad train-mode forwards skip the checkpoint on 5.24+; a deferred swap ran on evicted weights.
     variants = [("hf523", None, True), ("hf524", _HF524Layer, False),
                 ("unsloth_needs_grad", True, False), ("unsloth_523_contract", False, True)]
     for name, kind, checkpoints in variants:
@@ -2722,7 +2716,6 @@ def test_train_mode_no_grad_forward_fetches_every_block():
                 elif kind is not None:
                     layer.forward = types.MethodType(_grad_gated_forward(kind), layer)
                 layer.seen = []
-                # The layer's weights are read here: its block must be on the card by then.
                 layer.lin.register_forward_pre_hook(
                     (lambda lay, b: lambda m, a: lay.seen.append(b.resident))(layer, sw.blocks[k]))
             for mode in ("no_grad", "inference_mode", "grad"):
@@ -2740,7 +2733,6 @@ def test_train_mode_no_grad_forward_fetches_every_block():
                     layer.seen.clear()
                 wrapped = getattr(layers[0]._gradient_checkpointing_func, "_unsloth_block_swap", None) is sw
                 if mode != "grad":
-                    # The swap wraps the checkpoint function only when this call really checkpoints.
                     assert wrapped == checkpoints, (name, reentrant, mode, wrapped)
             assert not any(b.pending for b in sw.blocks), (name, reentrant)
             sw.remove()

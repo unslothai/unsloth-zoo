@@ -646,21 +646,18 @@ def _autograd_keeps_weights():
 
 
 def _wrapper_needs_grad(fwd):
-    """Whether a `forward_with_checkpointing` wrapper checkpoints only with grad on: transformers >= 5.24 reads
-    `torch.is_grad_enabled()` (5.23 does not); Unsloth's block compile wrapper keeps that rule in `needs_grad`."""
+    """Whether a forward_with_checkpointing wrapper checkpoints only with grad on (5.24+ or Unsloth's `needs_grad`)."""
     code = fwd.__code__
     if "needs_grad" in code.co_freevars and fwd.__closure__ is not None:
         try:
             return bool(fwd.__closure__[code.co_freevars.index("needs_grad")].cell_contents)
-        except ValueError:   # empty cell
+        except ValueError:
             pass
     return "is_grad_enabled" in code.co_names
 
 
 def _checkpoints_in_forward(module):
-    """True when this call checkpoints inside `forward` (transformers >= 5.23 or Unsloth's block compile wrapper).
-    A train-mode layer under no_grad (RL old-policy / reference log-probs) skips the checkpoint on 5.24+, so the
-    swap must run in the module hooks, or the layer computes on its evicted (empty) weights."""
+    """True when this call checkpoints in forward; if not, the module hooks must do the swap."""
     if not (getattr(module, "gradient_checkpointing", False) and module.training):
         return False
     fwd = module.__dict__.get("forward")
