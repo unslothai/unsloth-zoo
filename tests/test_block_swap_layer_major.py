@@ -221,6 +221,12 @@ def _abort_case(model, batches, items, fns = None):
     lm.layer_major_stats(reset = True)
     fns = fns or [lambda b = b: _step(model, b, items) for b in batches]
     losses, why = lm.run_layer_major(_layers(model), fns, model = model)
+    if why is not None and why.startswith(lm.COMPILED_IN_WINDOW):
+        # The process's first window built a compiled helper (Unsloth's causal mask builder): rolled back, as a
+        # trainer's first window after an uncompiled standard step would. The next window shows the abort under test.
+        assert all(p.grad is None for p in model.parameters())
+        lm.layer_major_stats(reset = True)
+        losses, why = lm.run_layer_major(_layers(model), fns, model = model)
     assert losses is None and why
     assert lm.layer_major_stats()["aborts"] == 1
     return why
