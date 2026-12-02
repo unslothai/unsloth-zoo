@@ -41,7 +41,8 @@ def _clean(monkeypatch):
         monkeypatch.delenv(name, raising = False)
     monkeypatch.setenv("UNSLOTH_MOE_SELECTIVE_DEQUANT", "0")
     monkeypatch.setenv("UNSLOTH_MOE_LORA_FOLD", "0")
-    monkeypatch.delenv("UNSLOTH_MOE_BACKEND", raising = False)
+    # Kept base outputs live in the grouped_mm backend; ROCm gfx1151 auto-selects unsloth_triton.
+    monkeypatch.setenv("UNSLOTH_MOE_BACKEND", "grouped_mm")
     monkeypatch.setattr(MU, "_SELECTED_MOE_BACKEND", None)
     MU._TRITON_GROUPED_MM_POLICY.clear()
     KB.KEEP_BASE_STATS.clear()

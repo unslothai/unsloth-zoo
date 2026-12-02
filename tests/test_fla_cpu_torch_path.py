@@ -453,3 +453,38 @@ def test_cpu_decode_with_half_qk_and_float_v_keeps_values_past_half_range(monkey
     o, _ = package.chunk_gated_delta_rule(q, k, v, g = g, beta = beta, scale = 1 / 16)
     assert o.dtype == torch.float16
     assert calls == []
+
+
+def test_rocm_gfx11_repeated_install_keeps_one_wrapper_and_cpu_calls_compile(monkeypatch):
+    """patch_vendor_fla runs more than once (unsloth import, model load): on a gfx11 host the second run must not
+    stack another compiler-disabled ROCm wrapper over the CPU router, or CPU calls break fullgraph compiles."""
+    package, chunk, recurrent, modeling, calls = _install_fake_fla(monkeypatch)
+    monkeypatch.setattr(fla_vendor, "_rocm_has_fp32_faulting_gpu", lambda *a, **k: True)
+    for _ in range(2):
+        assert fla_vendor._install_rocm_fp32_torch_path()
+        assert fla_vendor._install_cpu_torch_path()
+    chain, fn = [], package.chunk_gated_delta_rule
+    while fn is not None:
+        chain.append(fn)
+        fn = getattr(fn, "__wrapped__", None)
+    # CPU router (traceable) outermost, then the ROCm fp32 wrapper (compiler-disabled), then fla's entry point.
+    assert getattr(chain[0], fla_vendor._CPU_TORCH_MARK, None) == "torch"
+    assert not getattr(chain[0], "_torchdynamo_disable", False)
+    assert sum(getattr(f, fla_vendor._ROCM_FP32_MARK, None) == "torch" for f in chain) >= 1
+    rocm = [i for i, f in enumerate(chain) if f.__dict__.get(fla_vendor._ROCM_FP32_MARK) == "torch"]
+    assert rocm and min(rocm) > 0, [getattr(f, "__name__", f) for f in chain]
+    assert sum(f.__dict__.get(fla_vendor._CPU_TORCH_MARK) == "torch" for f in chain) == 1
+    assert modeling.chunk_gated_delta_rule is package.chunk_gated_delta_rule
+    q, k, v, g, beta = _inputs(1, 8, 2, 2, 8, 8)
+    fn = modeling.chunk_gated_delta_rule
+
+    def layer(q, k, v, g, beta):
+        return fn(q, k, v, g = g, beta = beta, use_qk_l2norm_in_kernel = True)[0] * 2
+
+    torch._dynamo.reset()
+    try:
+        out = torch.compile(layer, backend = "eager", fullgraph = True)(q, k, v, g, beta)
+    finally:
+        torch._dynamo.reset()
+    torch.testing.assert_close(out, layer(q, k, v, g, beta))
+    assert calls == []
