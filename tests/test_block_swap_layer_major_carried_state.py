@@ -13,6 +13,7 @@ import functools
 import importlib.util
 import os
 import sys
+import threading
 
 import pytest
 import torch
@@ -141,6 +142,33 @@ def test_carried_tensor_and_state_bitwise_equal_to_standard():
     assert all(layer.mix.weight.grad.abs().sum() > 0 for layer in model.layers[:-1])
 
 
+def test_router_recorder_on_a_stateful_layer():
+    """A per-call state object beside a router-logits recorder (an MoE layer under output_router_logits)."""
+    model = _toy()
+    batches = _batches()
+
+    def step(ids):
+        sink, me = [], threading.get_ident()
+
+        def record(module, args, output):
+            if threading.get_ident() == me:
+                sink.append(output)
+        record._unsloth_router_recorder = (me, sink)
+        handles = [layer.mix.register_forward_hook(record) for layer in model.layers]
+        try:
+            loss = model(ids)
+        finally:
+            for h in handles:
+                h.remove()
+        assert len(sink) == len(model.layers)
+        loss = (loss + 0.1 * sum(r.square().mean() for r in sink)) / len(batches)
+        loss.backward()
+        return loss.detach()
+
+    out = _run(model, model.layers, step, batches)
+    _assert_engaged_and_equal(*out, model, model.layers, len(batches))
+
+
 def test_state_written_under_a_reentrant_checkpoint_aborts():
     from transformers.modeling_layers import GradientCheckpointingLayer
 
@@ -190,7 +218,7 @@ def test_deepseek_v41_layer_major_matches_standard(gc):
     peft = pytest.importorskip("peft")
     impl = _dsv41()
     if impl is None:
-        pytest.skip("needs a DeepSeek-V4.1 implementation (transformers port, or unsloth's native module)")
+        pytest.skip(reason = "needs a DeepSeek-V4.1 implementation (transformers port, or unsloth's native module)")
     import unsloth_zoo
     from unsloth_zoo.temporary_patches.deepseek_v41 import (
         patch_deepseek_v41_gradient_checkpointing,

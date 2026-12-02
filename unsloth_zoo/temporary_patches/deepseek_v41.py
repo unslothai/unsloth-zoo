@@ -166,7 +166,6 @@ def patch_deepseek_v41_gradient_checkpointing():
     base_call = GradientCheckpointingLayer.__call__
 
     def stateful_call(*args, **kwargs):
-        """Whether a checkpointed call with these arguments runs the non-reentrant group-state replay below."""
         shared = kwargs.get("shared")
         # The native module passes a DeepseekV41GroupState (not a dict, so FSDP2 cannot rebuild it); replay copies it alike.
         return shared is not None and (isinstance(shared, dict) or all(
@@ -226,7 +225,7 @@ def patch_deepseek_v41_gradient_checkpointing():
     _pooled_reads_weight(getattr(modeling, "DeepseekV41Compressor", None))
     _ORIGINAL_COMPRESSOR.append(getattr(modeling, "DeepseekV41Compressor", None))
     __call__._unsloth_patched = True
-    # unsloth_zoo.block_swap_layer_major: such a call checkpoints non-reentrantly whatever the layer's function is.
+    # Read by block_swap_layer_major: such calls always checkpoint non-reentrantly.
     __call__._unsloth_non_reentrant_call = lambda args, kwargs: stateful_call(*args, **kwargs)
     layer_cls.__call__ = __call__
     pretrained_cls.supports_gradient_checkpointing = True

@@ -40,17 +40,13 @@ Mixture-of-experts layers: the router logits transformers records for the load-b
 calling thread's output collector; 4.x: through capture wrappers assigned to `module.forward` per model call, kept
 per thread for the length of a window) and tensors a layer returns after its hidden states become leaves of their
 own where standard accumulation differentiates them, and each layer's recompute backpropagates them together with
-its hidden states. Layers that carry several tensors from one layer to the next (DeepSeek-V4.1's hyper-connection
-mix, returned beside the hidden states and passed to the next layer) or write tensors into a per-call state object
-later layers read (its compressed KV) work the same way: each such tensor becomes a leaf where it leaves its layer,
-later layers' recomputes accumulate its gradient, and its own layer's recompute backpropagates it with the hidden
-states. Unsloth's MoE routing frames are replayed in the recompute as its checkpoint does. A decoder
+its hidden states. Tensors a layer passes to later layers (DeepSeek-V4.1's hyper-connection mix, or compressed KV
+written into a per-call state object) work the same way. Unsloth's MoE routing frames are replayed in the recompute as its checkpoint does. A decoder
 buffer written in the forward (an expert bias updated from the routed load) is refused.
 
 Anything outside the protocol (a layer called out of order or twice, hidden states changed or written in place between
-layers, a layer input other than the hidden states that needs gradients (other than a tensor an earlier layer of the
-window returned or wrote into per-call state), a mapping passed between layers (shared KV states), a checkpoint
-around the layer call, forward hooks or wrappers added to a layer during the window, saved-tensor
+layers, a layer input other than the hidden states or such carried tensors that needs gradients, a mapping passed
+between layers (shared KV states), a checkpoint around the layer call, forward hooks or wrappers added to a layer during the window, saved-tensor
 hooks, a loss part writing a decoder weight's gradient) aborts the window before any decoder-layer gradient exists;
 layers that share key / value states are refused up front. Where standard training runs a layer's forward under grad
 mode (no reentrant checkpoint), a recompute whose hidden states differ in any bit from the window's forward rolls the
@@ -1075,16 +1071,15 @@ def _detach_tensors(obj, depth = 0, skip = ()):
 
 
 def _state_object(obj):
-    """A per-call state object every decoder layer gets (DeepSeek-V4.1's group state: compressed KV a source layer
-    writes and later layers read): not a mapping, list or cache, but read and written through items / update /
-    clear / copy, the protocol the model's own checkpoint replay uses."""
+    """A per-call state object (DeepSeek-V4.1's group state): not a mapping, list or cache, but items / update /
+    clear / copy."""
     if isinstance(obj, (torch.Tensor, Mapping, tuple, list, str, bytes)) or obj is None or _is_cache(obj):
         return False
     return all(callable(getattr(obj, name, None)) for name in ("items", "update", "clear", "copy"))
 
 
 def _tensors(*objs):
-    """The tensors in `objs`, also inside tuples / lists / mappings (three levels)."""
+    """The tensors in `objs`, nested in tuples / lists / mappings."""
     pending = [(o, 0) for o in objs]
     while pending:
         o, depth = pending.pop()
@@ -1270,8 +1265,7 @@ def _checkpoint_mode(layer, swapper = None, training = None, call = None):
         return False, None
     forced = getattr(call[0], "_unsloth_non_reentrant_call", None) if call is not None else None
     if callable(forced) and forced(*call[1:]):
-        # The layer class's own __call__ runs this call through a non-reentrant checkpoint whatever the layer's
-        # checkpoint function is (DeepSeek-V4.1's group-state replay): a grad-mode forward, as torch's own.
+        # The class's __call__ checkpoints this call non-reentrantly itself (DeepSeek-V4.1's group-state replay).
         return False, None
     fn, reentrant = getattr(layer, "_gradient_checkpointing_func", None), None
     shims = sys.modules.get("unsloth_zoo.gradient_checkpointing")
@@ -1405,16 +1399,14 @@ class _Window:
         # where it is now (saved when its worker passes the turn), end[m] where it finished.
         self.rng_start = self.rng_cursor = self.rng_end = None
         self.mappings = _SharedMappings()
-        # Tensors a layer returned beside its hidden states or wrote into a per-call state object, as leaves, per
-        # micro-batch: {id(leaf): (layer, leaf)}. A later layer may take them as inputs that need gradients (carried
-        # state): its recompute accumulates their gradient, which their own layer's recompute backpropagates.
+        # Per micro-batch {id(leaf): (layer, leaf)}: tensors a layer returned or wrote into per-call state, as leaves.
         self.carried = [{} for _ in range(n)]
-        self.consumed = [{} for _ in range(n)]   # those a later layer took: a loss part may not also use them
-        self.states = [[None] * n for _ in range(self.L)]   # [(state object, its items before the call)] per call
-        self.state_originals = {}   # id(state object) -> (object, items before the window's first call)
+        self.consumed = [{} for _ in range(n)]   # taken by a later layer: a loss part may not also use them
+        self.states = [[None] * n for _ in range(self.L)]   # [(state object, items before the call)] per call
+        self.state_originals = {}   # id(state object) -> (object, items before the window)
 
     def restore_states(self):
-        """Put every per-call state object the window wrote back to its contents before the window."""
+        """Undo the window's writes into per-call state objects."""
         for obj, items in self.state_originals.values():
             _set_state(obj, items)
         self.state_originals.clear()
@@ -1505,7 +1497,6 @@ class _Window:
             others = (args[1:], kwargs)
         else:
             others = (args, {k: v for k, v in kwargs.items() if k != where})
-        # Per-call state objects (DeepSeek-V4.1's group state), each once, with their contents before the call.
         states = {}
         for v in (*others[0], *others[1].values()):
             if _state_object(v):
@@ -1514,8 +1505,7 @@ class _Window:
         for obj, items in states:
             self.state_originals.setdefault(id(obj), (obj, items))
         # Leaves the window published into a shared mapping (see _SharedMappings.commit) are its own: a gradient
-        # reaching one rolls the window back. Leaves an earlier layer of this micro-batch returned or wrote into
-        # per-call state are carried state: their gradient is accumulated and backpropagated by their own layer.
+        # reaching one rolls the window back. Carried leaves are backpropagated by their own layer.
         carried = self.carried[m]
         own = self.mappings.published_ids | set(carried)
         if _needs_grad(tuple(items for _, items in states), skip = own):
@@ -1618,18 +1608,16 @@ class _Window:
             if not self.mappings.commit(real, copy, written):
                 self._abort("a decoder layer removed entries from a mapping passed to every layer")
         written = []
-        for si, (obj, before) in enumerate(states):
+        for si, (obj, prior) in enumerate(states):
             now = dict(obj.items())
-            if any(k not in now for k in before):
+            if any(k not in now for k in prior):
                 self._abort("a decoder layer removed entries from a per-call state object passed to every layer")
             for k, v in now.items():
-                if before.get(k, _MISSING) is v:
+                if prior.get(k, _MISSING) is v:
                     continue
                 if no_grad_forward:
-                    # Its recompute would write the state again in the backward, where standard training's does.
                     self._abort("a decoder layer wrote into a per-call state object under a reentrant checkpoint")
                 if isinstance(v, torch.Tensor) and v.requires_grad:
-                    # A later layer reads it: a leaf of its own, as a tensor the layer returns.
                     leaf = v.detach().requires_grad_(True)
                     obj.update({k: leaf})
                     written.append((si, k, leaf, v))
@@ -1973,7 +1961,7 @@ class _Window:
                         continue
                     x.requires_grad_(True)
                     for obj, items in states or ():
-                        _set_state(obj, items)   # the state this call read in the forward
+                        _set_state(obj, items)
                     with torch.enable_grad(), _autocast(ac), \
                             (nullcontext() if self.through_checkpoint[l] else _checkpointing_off(layer)), _replay_rng(rng), \
                             (attention[0](attention[1], True) if attention is not None else nullcontext()), \
@@ -2516,7 +2504,6 @@ def _execute_window_body(layers, micro_fns, swapper, model, n, watched, roll_bac
                 # Autograd would interleave those contributions with the decoder's; the window adds them first.
                 w.abort_reason = "a loss directly uses an intermediate decoder output"
             if w.abort_reason is None and any(t.grad is not None for row in w.consumed for t in row.values()):
-                # Carried state a later layer took: its gradient from that layer and from the loss part would mix.
                 w.abort_reason = "a loss directly uses a tensor one decoder layer passes to another"
             if w.abort_reason is None and any(out is None or out.grad is None for out in w.outs[-1]):
                 # A targeted backward (inputs = ...) or a loss that never reaches the last decoder output.
