@@ -1829,6 +1829,22 @@ def _allocated_slots(slots):
 pass
 
 
+def _drop_grown_gpu_slots(slots):
+    """Drop slots grown past the initial size (Tensor.resize_ never shrinks a storage); the slot factory
+    re-creates them at the initial size on first use."""
+    if not isinstance(slots, list):
+        for buffer in _allocated_slots(slots):
+            if hasattr(buffer, "resize_"): buffer.resize_(INITIAL_GPU_BUFFER_SIZE)
+        return
+    grown = [index for index in range(len(slots)) if (buffer := list.__getitem__(slots, index)) is not None
+             and _storage_bytes(buffer) > INITIAL_GPU_BUFFER_SIZE * buffer.element_size()]
+    # Side-stream copies may still read a slot: finish them before its memory can be reused.
+    if grown: _synchronize_used_devices()
+    for index in grown:
+        list.__setitem__(slots, index, None)
+pass
+
+
 def _free_gpu_buffers_b():
     """Release buffer B on every device that has one and turn double buffering off."""
     global GPU_BUFFERS_B
@@ -3206,17 +3222,28 @@ def reset_unsloth_gradient_checkpointing_buffers():
         return
 
     _release_pool_pinned(INITIAL_CPU_BUFFER_COUNT)
-    # Reset CPU buffers to initial size; free any added during training
+    # Reset CPU buffers to initial size; free any added during training. Tensor.resize_ never shrinks a
+    # storage, so a grown slot is replaced by a fresh one: its old block is freed, not kept resident.
+    dropped_pinned = False
     for i in range(len(CPU_BUFFERS)):
-        if i < INITIAL_CPU_BUFFER_COUNT:
-            if CPU_BUFFERS[i] is not None and hasattr(CPU_BUFFERS[i], "resize_"):
-                CPU_BUFFERS[i].resize_(INITIAL_CPU_BUFFER_SIZE)
+        buffer = CPU_BUFFERS[i]
+        if i < INITIAL_CPU_BUFFER_COUNT and buffer is not None and hasattr(buffer, "resize_"):
+            if _storage_bytes(buffer) > INITIAL_CPU_BUFFER_SIZE * buffer.element_size():
+                pinned = getattr(buffer, HOST_PINNED_ATTR, False)
+                if pinned: _release_pinned(_storage_bytes(buffer))
+                dropped_pinned = dropped_pinned or pinned
+                dtype = buffer.dtype
+                CPU_BUFFERS[i] = buffer = None
+                with _no_inference_mode():
+                    CPU_BUFFERS[i] = _new_host_buffer(INITIAL_CPU_BUFFER_SIZE, dtype)
+            else:
+                buffer.resize_(INITIAL_CPU_BUFFER_SIZE)
                 # resize_ keeps the object and its pinning, but re-read rather than assume.
-                _mark_host_buffer(CPU_BUFFERS[i])
-        else:
-            if CPU_BUFFERS[i] is not None and hasattr(CPU_BUFFERS[i], "resize_"):
-                CPU_BUFFERS[i].resize_(0)
+                _mark_host_buffer(buffer)
+        elif i >= INITIAL_CPU_BUFFER_COUNT:
+            dropped_pinned = dropped_pinned or getattr(buffer, HOST_PINNED_ATTR, False)
             CPU_BUFFERS[i] = None
+    buffer = None
     pass
 
     # Trim the list back to initial count if it grew
@@ -3224,10 +3251,8 @@ def reset_unsloth_gradient_checkpointing_buffers():
         del CPU_BUFFERS[INITIAL_CPU_BUFFER_COUNT:]
     pass
 
-    # Reset GPU buffers to initial size
-    for buffer in _allocated_slots(GPU_BUFFERS):
-        if hasattr(buffer, "resize_"):
-            buffer.resize_(INITIAL_GPU_BUFFER_SIZE)
+    # Reset GPU buffers to initial size: drop grown slots (re-created on first use) so their memory is freed.
+    _drop_grown_gpu_slots(GPU_BUFFERS)
     pass
 
     # Reset state for a fresh training run
@@ -3249,9 +3274,7 @@ def reset_unsloth_gradient_checkpointing_buffers():
             _free_gpu_buffers_b()
         USE_DOUBLE_BUFFER = False
     elif GPU_BUFFERS_B is not None:
-        for buffer in _allocated_slots(GPU_BUFFERS_B):
-            if hasattr(buffer, "resize_"):
-                buffer.resize_(INITIAL_GPU_BUFFER_SIZE)
+        _drop_grown_gpu_slots(GPU_BUFFERS_B)
         USE_DOUBLE_BUFFER = False
     else:
         try:
@@ -3272,6 +3295,9 @@ def reset_unsloth_gradient_checkpointing_buffers():
     if DEVICE_TYPE == "npu": torch.npu.empty_cache()
     elif DEVICE_TYPE == "xpu": torch.xpu.empty_cache()
     else: torch.cuda.empty_cache()
+    # Freed pinned blocks sit in torch's host cache, still page-locked, until it is emptied.
+    if dropped_pinned:
+        with _PINNED_LOCK: _empty_host_cache()
 pass
 
 
