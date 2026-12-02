@@ -1296,7 +1296,7 @@ def quantize_moe_expert_stacks(model, fmt, dtype = None, summary = None):
     """RTN-quantize every frozen 16-bit routed-expert stack in place; returns the count (unknown layouts skipped).
 
     ``summary`` (a dict) receives ``converted`` (stacks), ``dense`` ({reason: [stacks, bytes]} for the ones left 16 bit)
-    and ``unrouted`` (experts modules whose NF4 routing raised: put back to 16 bit, not counted)."""
+    and ``unrouted`` (modules whose NF4 routing raised or declined; restored to 16 bit, not counted)."""
     if fmt not in EXPERTS_QUANTIZE_FORMATS:
         raise ValueError(f"Unsloth: unknown expert quantization {fmt!r}")
     replaced = 0
@@ -1330,6 +1330,7 @@ def quantize_moe_expert_stacks(model, fmt, dtype = None, summary = None):
                 keep_dense(f"contraction dim not a multiple of {mult}", experts)
                 continue
         new = {}
+        had_quant_state = "quant_state" in experts.__dict__
         with torch.no_grad():
             for name, param, transposed in plan:
                 compute = dtype or param.dtype
@@ -1343,14 +1344,18 @@ def quantize_moe_expert_stacks(model, fmt, dtype = None, summary = None):
             experts._parameters[name] = value
         if fmt == "nf4":
             try:
-                from unsloth_zoo.temporary_patches.moe_utils_bnb4bit import _route_generic_bnb4bit_experts_class
-                _route_generic_bnb4bit_experts_class(experts)
+                from unsloth_zoo.temporary_patches.moe_utils_bnb4bit import _expert_forward_is_handled
+                failure = None if _expert_forward_is_handled(experts) else "forward not routed for 4-bit stacks"
             except Exception as error:
+                failure = f"{type(error).__name__}: {error}"
+            if failure is not None:
                 # A 4-bit stack under a forward that was not routed for it would compute garbage: keep 16 bit.
                 for name, param, _ in plan:
                     experts._parameters[name] = param
+                if not had_quant_state:
+                    experts.__dict__.pop("quant_state", None)
                 keep_dense("NF4 routing failed", experts)
-                unrouted.append(f"{module_name or type(experts).__name__}: {type(error).__name__}: {error}")
+                unrouted.append(f"{module_name or type(experts).__name__}: {failure}")
                 continue
         replaced += len(new)
     if summary is not None:
