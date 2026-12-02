@@ -14,10 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""A packed row whose documents are all shorter than token_budget + compress_ratio selects every visible key: the
-QSA selector must return that interval without running the indexer (index projection, block pooling, scoring,
-top-k, tie repair), give the same token set as the scored path and transformers' indexer, and keep scoring
-packs with a long document."""
+"""Packs of documents all shorter than token_budget + compress_ratio select every visible key without the indexer."""
 
 import os
 
@@ -32,7 +29,6 @@ from unsloth_zoo.temporary_patches import qwen4_exp as zoo_qwen4_exp  # noqa: E4
 
 BUDGET, RATIO = 16, 4
 
-# Three documents per packed row: every one under, at the budget, at the last short length, or one long.
 PACKS = {
     "all_under_budget": ([11, 13, 15], True),
     "all_at_budget": ([16, 16, 16], True),
@@ -92,10 +88,9 @@ def test_short_document_pack_skips_the_indexer_with_the_same_selection(monkeypat
     config, attention, rotary = _module()
     mask = _packed(lengths)
     b, s = mask.shape[0], mask.shape[-1]
-    assert s >= BUDGET + RATIO   # the row itself is long: the row-width gates do not apply
+    assert s >= BUDGET + RATIO   # row-width gates (row < budget + ratio) must not fire
     hidden, pe = _inputs(b, s, rotary)
     calls = _counted(attention.indexer)
-    # Packs with a long document keep the scored path (also on builds without the counters).
     stats = getattr(sa, "QSA_SHORT_DOC_STATS", None)
     before = dict(stats or {})
     with torch.no_grad():
@@ -115,13 +110,11 @@ def test_short_document_pack_skips_the_indexer_with_the_same_selection(monkeypat
         ref = reference(attention.indexer, hidden, pe, mask, None)
     ref = (ref if ref.dtype == torch.bool else ref == 0)[:, 0] & mask[:, 0]
     ours_mask = _selection_mask(ours, s)
-    # Same slot layout: block slots then tail slots, with the same number of filled slots per query.
     assert ours.shape == scored.shape and ours.dtype == scored.dtype
     torch.testing.assert_close((ours >= 0).sum(-1), (scored >= 0).sum(-1), rtol = 0, atol = 0)
     torch.testing.assert_close(ours[..., -(RATIO - 1):], scored[..., -(RATIO - 1):], rtol = 0, atol = 0)
     torch.testing.assert_close(ours_mask, _selection_mask(scored, s), rtol = 0, atol = 0)
     if short:
-        # Every visible key, which is also the reference indexer's selection.
         torch.testing.assert_close(ours_mask, mask[:, 0], rtol = 0, atol = 0)
         torch.testing.assert_close(ours_mask, ref, rtol = 0, atol = 0)
 
@@ -159,7 +152,7 @@ def test_short_document_pack_attention_matches_reference_forward_and_backward(mo
 
 
 def test_cache_prefill_keeps_the_indexer(monkeypatch):
-    # A cache must still receive the indexer keys: no shortcut when past_key_values is given.
+    # Cache needs the indexer keys: no shortcut with past_key_values.
     from transformers import DynamicCache
     config, attention, rotary = _module("sdpa")
     mask = _packed([11, 13, 15], b = 1)
@@ -175,7 +168,6 @@ def test_cache_prefill_keeps_the_indexer(monkeypatch):
 
 @pytest.mark.parametrize("floaty", [False, True], ids = ["bool_mask", "float_mask"])
 def test_indexer_mask_of_a_short_document_pack_is_the_visible_mask(floaty):
-    # The patched indexer forward (vectorised mask) on a long packed row of short documents.
     config, attention, rotary = _module()
     mask = _packed([19, 16, 19])
     b, s = mask.shape[0], mask.shape[-1]

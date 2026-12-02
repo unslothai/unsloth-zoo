@@ -60,7 +60,6 @@ import torch
 SPARSE_ATTN_STATS = {"gather": 0, "triton": 0, "flex": 0, "torch": 0, "hd512": 0, "fallback": 0}
 # QSA selection: query chunks scanned for top-k boundary ties, and rows recomputed the reference's way.
 QSA_TIE_STATS = {"chunks": 0, "tied_rows": 0}
-# QSA selection: calls answered from the mask geometry alone (every document short) vs calls that ran the indexer.
 QSA_SHORT_DOC_STATS = {"short": 0, "scored": 0}
 
 
@@ -79,8 +78,6 @@ def _exact_ties():
 
 
 def _short_doc_qsa_enabled():
-    """UNSLOTH_QWEN4_EXP_SHORT_DOC_QSA=0 always runs the indexer, even when every document is shorter than the
-    token budget (a packed row of short documents) and the selection is every visible key."""
     return _env("UNSLOTH_QWEN4_EXP_SHORT_DOC_QSA", "1") != "0"
 
 
@@ -864,11 +861,8 @@ def qsa_select_tokens(indexer, hidden_states, position_embeddings, attention_mas
     arange_r = torch.arange(ratio, device = hidden_states.device)
     width = top_blocks * ratio + ratio - 1
     if past_key_values is None and _short_doc_qsa_enabled():
-        # Every query sees at most top_blocks complete blocks (each document is shorter than
-        # token_budget + compress_ratio, the reference's own short-sequence bound): top-k keeps them all and the
-        # tail covers the rest, so the selection is the visible interval [lo, hi]. Same slot layout as below:
-        # complete blocks in ascending order (the scored path orders them by score), then the tail.
-        full = ((hi - lo + 1) // ratio) * ratio                                               # [b, s]
+        # Top-k would keep every complete block: slots are the visible [lo, hi], blocks ascending (not by score), then tail.
+        full = ((hi - lo + 1) // ratio) * ratio
         if int(full.max()) <= top_blocks * ratio:
             QSA_SHORT_DOC_STATS["short"] += 1
             slots = torch.arange(top_blocks * ratio, device = hidden_states.device)
