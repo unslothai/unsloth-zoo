@@ -2783,3 +2783,67 @@ def test_load_layers_to_host_keeps_moved_layers_out_of_a_one_device_dispatch(mon
         mu.dispatch_model(model, device_map = {"": "cpu"})
         assert all(d == torch.float64 for d in seen[-1].values())
     assert "_apply" not in model.layers[moved].__dict__ and "_apply" not in model.per_layer.__dict__
+
+
+
+def _buffered_layer():
+    layer = nn.Sequential(nn.Linear(8, 8, bias = False), nn.Linear(8, 8, bias = False))
+    layer[0].register_buffer("input_permutation", torch.arange(8))
+    layer[1].register_buffer("input_permutation", torch.arange(8))
+    layer[1]._unsloth_host_kept = True
+    return layer
+
+
+def test_place_buffers_moves_a_swapped_layers_host_buffers_to_its_card():
+    layer = _buffered_layer()
+    _mod._place_buffers(layer, torch.device("cpu"))
+    _mod._place_buffers(layer, None)
+    assert layer[0].input_permutation.device.type == "cpu"
+    if not torch.cuda.is_available():
+        return
+    _mod._place_buffers(layer, torch.device("cuda", torch.cuda.current_device()))
+    assert layer[0].input_permutation.device.type == "cuda"
+    assert layer[1].input_permutation.device.type == "cpu"  # host-kept modules stay where they are
+
+
+class _PermutedLinear(nn.Module):
+    """A GGUF-style linear: index_select on an input permutation buffer loaded on the host."""
+
+    def __init__(self, n, device):
+        super().__init__()
+        self.lin = nn.Linear(n, n, bias = False, device = device).requires_grad_(False)
+        self.register_buffer("input_permutation", torch.randperm(n))
+
+    def forward(self, x):
+        return self.lin(x.index_select(-1, self.input_permutation))
+
+
+def _permuted_swap_forward(swap_device, weight_device):
+    """Swap layer 1, whose weight sits on `weight_device`; its buffer must land on the card its inputs go to."""
+    torch.manual_seed(0)
+    home = torch.device(swap_device if weight_device == "cpu" else weight_device)
+    layers = nn.ModuleList([_PermutedLinear(64, swap_device), _PermutedLinear(64, weight_device)])
+    layers[0].input_permutation = layers[0].input_permutation.to(swap_device)
+    w, perm = layers[1].lin.weight.data.to(home, copy = True), layers[1].input_permutation.to(home)
+    x = torch.randn(2, 64, device = swap_device)
+    ref = layers[0](x).to(home).index_select(-1, perm) @ w.t()
+    sw = BlockSwap(layers, [1], prefetch_depth = 1, device = swap_device)
+    try:
+        assert layers[1].input_permutation.device == home
+        with torch.no_grad():
+            out = layers[1](layers[0](x))
+        assert out.device == home and torch.equal(out, ref)
+    finally:
+        sw.remove()
+
+
+def test_swapped_layer_with_a_host_buffer_runs_on_its_card():
+    if not torch.cuda.is_available():
+        __import__("pytest").skip("needs CUDA")
+    _permuted_swap_forward("cuda:0", "cpu")
+
+
+def test_swapped_layer_on_another_card_gets_its_buffers_there():
+    if torch.cuda.device_count() < 2:
+        __import__("pytest").skip("needs 2 GPUs")
+    _permuted_swap_forward("cuda:0", "cuda:1")
