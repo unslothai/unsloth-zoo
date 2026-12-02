@@ -394,3 +394,18 @@ def test_a_caller_quantization_config_is_never_refused_on_unquantized_size(tmp_p
     with pytest.raises(_Captured):
         loader.FastCPUModel.from_pretrained(_write(tmp_path, torch_dtype = "float32"), dtype = torch.float32,
                                             quantization_config = transformers.BitsAndBytesConfig(load_in_4bit = True))
+
+
+def test_auto_dtype_reads_an_explicit_configs_dtype(tmp_path, monkeypatch):
+    # dtype = "auto" with an explicit bfloat16 config over a float32 checkpoint loads bfloat16.
+    import torch
+    import transformers
+
+    path = _write(tmp_path, torch_dtype = "float32")
+    config = transformers.AutoConfig.from_pretrained(path)
+    config.torch_dtype = torch.bfloat16
+    real = sum(p.numel() for p in transformers.AutoModelForCausalLM.from_config(config).parameters())
+    loader = _refusal_setup(monkeypatch, 3 * real)
+    monkeypatch.setattr(loader, "cpu_bf16_supported", lambda: True)
+    with pytest.raises(_Captured):
+        loader.FastCPUModel.from_pretrained(path, load_in_4bit = True, dtype = "auto", config = config)

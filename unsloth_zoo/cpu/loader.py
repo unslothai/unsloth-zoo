@@ -276,11 +276,11 @@ def _frozen_bf16_wanted(frozen_env):
     )
 
 
-def _unquantized_load_dtype(model_name, dtype, auto_dtype, frozen_env, **kwargs):
+def _unquantized_load_dtype(model_name, dtype, auto_dtype, frozen_env, config = None, **kwargs):
     """(dtype, frozen_mixed) of a 16-bit fallback, as the load decides it: "auto" keeps the checkpoint's dtype (float16
     moves to ``dtype``); frozen bf16 storage keeps a bf16 checkpoint's projections bf16, the rest float32."""
-    if auto_dtype:
-        stored = _checkpoint_dtype(model_name, **kwargs)
+    if auto_dtype:  # an explicit config's dtype is what "auto" loads
+        stored = _config_dtype(config) if config is not None else _checkpoint_dtype(model_name, **kwargs)
         return (stored if stored is not None and stored != torch.float16 else dtype), False
     if dtype == torch.float32 and _frozen_bf16_wanted(frozen_env) \
             and _checkpoint_dtype(model_name, **kwargs) == torch.bfloat16:
@@ -400,6 +400,10 @@ def _checkpoint_dtype(model_name, **kwargs):
         config = AutoConfig.from_pretrained(model_name, **kwargs)
     except Exception:
         return None
+    return _config_dtype(config)
+
+
+def _config_dtype(config):
     for cfg in (config, getattr(config, "get_text_config", lambda: config)()):
         value = getattr(cfg, "dtype", None) or getattr(cfg, "torch_dtype", None)
         if isinstance(value, str):
@@ -1170,7 +1174,8 @@ class FastCPUModel:
         if use_4bit and not cpu_bnb_4bit_supported():
             load_dtype, frozen_mixed = _unquantized_load_dtype(
                 model_name, dtype, auto_dtype, os.environ.get("UNSLOTH_CPU_FROZEN_BF16", "").strip().lower(),
-                token = token, revision = revision, trust_remote_code = trust_remote_code, **probe_kwargs,
+                config = kwargs.get("config"), token = token, revision = revision,
+                trust_remote_code = trust_remote_code, **probe_kwargs,
             )
             # The model load's kwargs: an explicit config or overrides (num_hidden_layers = ...) size what loads. A
             # caller's quantization_config still quantizes that load, so no unquantized-size refusal.
