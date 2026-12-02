@@ -97,7 +97,7 @@ _GROUPED_CHUNK_ELEMS = 1 << 26
 # fused kernel (not measured). UNSLOTH_GGUF_GROUPED_MAX_ROWS overrides (0: the fallback outside graph capture).
 _GROUPED_MAX_ROWS_ENV = os.environ.get("UNSLOTH_GGUF_GROUPED_MAX_ROWS")
 _GROUPED_ROW_CAPS = {}
-_GROUPED_CAP_HBM = (128, 64)  # (256-value blocks, smaller blocks) on sm80 / sm90 / sm100
+_GROUPED_CAP_HBM = (32, 32)  # (256-value blocks, smaller blocks) on sm80 / sm90 / sm100: not swept yet
 _GROUPED_CAP_OTHER = (128, 64)
 _NATIVE_GROUPED_GEMM = {}
 
