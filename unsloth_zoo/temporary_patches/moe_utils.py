@@ -3507,7 +3507,7 @@ def _get_moe_lora_io_dims(wrapper, experts_module=None):
 
 
 def _is_one_expert_stack(wrapper, num_experts) -> bool:
-    """3-D expert stack with num_experts == 1 (one expert per EP rank): PEFT's num_experts alone reads it as 2-D LoRA."""
+    """3-D stack holding one expert: PEFT's num_experts alone reads it as 2-D LoRA."""
     # This Unsloth Zoo code section is licensed under AGPL3
 
     if num_experts != 1:
