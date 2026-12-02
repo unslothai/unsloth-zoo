@@ -906,7 +906,6 @@ def set_additional_modules(new_model, quant_state_dict, config):
         weight = _unwrap_tensor(tagged)
         from torch.nn import Linear
 
-        # A vocab-parallel lm_head shard of a tensor parallel vLLM engine keeps the whole out_features.
         tp_layout = getattr(tagged, "_unsloth_vllm_tp", None) or getattr(weight, "_unsloth_vllm_tp", None)
         full_shape = tp_layout[1] if tp_layout is not None else weight.shape
         # Zero-dim Linear skips default weight allocation before we assign the real one.

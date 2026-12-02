@@ -637,7 +637,7 @@ def _gather_vllm_vocab_parallel(proj, tensor, group):
         )
     tensor = tensor.contiguous()
     device_group = getattr(group, "device_group", None)
-    # Not an inference tensor: zero_pad_embedding_rows writes the gathered table in place.
+    # Not an inference tensor: zero_pad_embedding_rows writes in place.
     with torch.inference_mode(False):
         if device_group is not None:
             out = torch.empty((tensor.shape[0] * int(group.world_size),) + tuple(tensor.shape[1:]),
@@ -650,7 +650,6 @@ pass
 
 
 def _vllm_vocab_head_view(proj, prefix, weight, group):
-    """This rank's untied lm_head rows as a tagged Shard(0) view, or None to gather a whole copy."""
     # All Unsloth Zoo code licensed under LGPLv3
     if prefix != "lm_head" and not prefix.endswith(".lm_head"): return None
     if os.environ.get("UNSLOTH_TP_VOCAB_PARALLEL", "").strip().lower() not in ("1", "true", "yes", "on"): return None
