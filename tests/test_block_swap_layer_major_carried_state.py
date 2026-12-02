@@ -66,20 +66,24 @@ class _Layer(torch.nn.Module):
 
 
 class _Toy(torch.nn.Module):
-    def __init__(self, d = 8, layers = 4, vocab = 32, outside = False, carry_loss = False):
+    def __init__(self, d = 8, layers = 4, vocab = 32, outside = False, carry_loss = False, derived = False):
         super().__init__()
         self.embed = torch.nn.Embedding(vocab, d)
         self.layers = torch.nn.ModuleList(_Layer(d, i % 2 == 0) for i in range(layers))
         self.head = torch.nn.Linear(d, vocab)
-        self.outside, self.carry_loss = outside, carry_loss
+        self.outside, self.carry_loss, self.derived = outside, carry_loss, derived
+        if derived:
+            self.embed.weight.requires_grad_(False)   # LoRA: frozen embeddings, a leaf first decoder input
 
     def forward(self, ids):
         h = self.embed(ids)
+        if self.derived:
+            h.requires_grad_(True)
         carry = h.new_ones(*h.shape[:2], 2)
         state = _State({"x0": h} if self.outside else None)
         carries = []
         for layer in self.layers:
-            h, carry = layer(h, carry, state = state)
+            h, carry = layer(h, carry * 2 if self.derived else carry, state = state)
             carries.append(carry)
         loss = torch.nn.functional.cross_entropy(self.head(h * carry.mean(-1, keepdim = True)).flatten(0, 1),
                                                  ids.flatten())
@@ -192,6 +196,7 @@ def test_state_written_under_a_reentrant_checkpoint_aborts():
 @pytest.mark.parametrize("kwargs, reason", [
     (dict(outside = True), "holds a tensor from outside the window"),
     (dict(carry_loss = True), "a loss directly uses a tensor one decoder layer passes to another"),
+    (dict(derived = True), "a decoder layer input other than the hidden states needs gradients"),
 ])
 def test_unsupported_carried_state_aborts(kwargs, reason):
     model = _toy(**kwargs)

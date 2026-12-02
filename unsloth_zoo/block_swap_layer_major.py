@@ -1028,17 +1028,18 @@ class _SharedMappings:
         self.originals.clear()
 
 
-def _grad_observable(obj, allowed, limit = 4096):
+def _grad_observable(obj, allowed, limit = 4096, skip = ()):
     """Whether a gradient flowing into `obj` (tensors, also inside tuples / lists / mappings) reaches any leaf other
     than those in `allowed` (ids): a trainable parameter, or any other tensor whose .grad standard training fills.
     Gemma 4's per-layer inputs under LoRA are computed from frozen weights and the input embeddings, so they reach
     only the micro-batch's first decoder input (the leaf enable_input_require_grads marks), which the window
-    backpropagates itself. Too large a graph to walk counts as observable."""
+    backpropagates itself. Too large a graph to walk counts as observable. Tensors in `skip` (ids) passed directly
+    are ignored, but reaching one through the graph counts."""
     pending, nodes, seen = [obj], [], {}
     while pending:
         o = pending.pop()
         if isinstance(o, torch.Tensor):
-            if o.requires_grad:
+            if o.requires_grad and id(o) not in skip:
                 if o.grad_fn is None:
                     if id(o) not in allowed:
                         return True
@@ -1514,7 +1515,7 @@ class _Window:
         if _needs_grad(others, skip = own):
             first = h if l == 0 else self.h0[m]
             if first is None or not first.is_leaf or isinstance(first, torch.nn.Parameter) or \
-                    _grad_observable(others, {id(first)} | own):
+                    _grad_observable(others, {id(first)} | self.mappings.published_ids, skip = set(carried)):
                 self._abort("a decoder layer input other than the hidden states needs gradients that reach a "
                             "trained weight (such as Gemma 4's per-layer inputs with a trainable projection)")
             # Their gradient reaches nothing but this micro-batch's first decoder input, a leaf (frozen per-layer
