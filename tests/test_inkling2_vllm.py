@@ -18,7 +18,6 @@
 
 import importlib.util
 import pathlib
-import sys
 import types
 
 import pytest
