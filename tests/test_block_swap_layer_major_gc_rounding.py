@@ -2,11 +2,6 @@
 # Unsloth Zoo - Utilities for Unsloth
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""Layer-major windows under Unsloth's offloading checkpoint where it stores float32 layer inputs in bfloat16
-(autocast, or UNSLOTH_OFFLOAD_FP32=bf16): the window recomputes from the same rounded inputs standard accumulation's
-recompute gets back, so gradients are bitwise those of standard accumulation (it used to refuse the window).
-Runs UnslothCheckpointFunction's offload path on the CPU with the device streams stubbed out."""
-
 import contextlib
 import functools
 
@@ -60,7 +55,7 @@ def offload(monkeypatch):
 
 
 class _Residual(torch.nn.Module):
-    """A decoder layer with a float32 residual stream (FORCE_FLOAT32 style) and Unsloth's offloading checkpoint."""
+    """A decoder layer with a float32 residual stream (FORCE_FLOAT32 style)."""
     def __init__(self):
         super().__init__()
         self.lin = torch.nn.Linear(W, W)
@@ -120,14 +115,13 @@ def test_window_recomputes_from_the_rounded_offloaded_inputs(offload, monkeypatc
     monkeypatch.setattr(G, "_view_bytes_as", lambda *a: views.append(a[2]) or real(*a))
     layers = _stack()
     fns = _fns(layers, autocast)
-    _standard(layers, fns)                     # Unsloth's first pass: numbers the layers, keeps the last one exact
+    _standard(layers, fns)                     # Unsloth's first pass numbers the layers
     assert not G.FIRST_PASS and G.LAST_GC_INDEX == L
     views.clear()
     base_losses, base = _standard(layers, fns)
-    # (L - 1) offloads per micro-batch (the last layer stays), each viewed once at store and twice at reload (staging + host), in bfloat16.
+    # 3 bf16 _view_bytes_as calls per offloaded input: (L - 1) per micro-batch, the last layer stays on device.
     assert set(views) == {torch.bfloat16} and len(views) == 3 * N * (L - 1), len(views)
     losses, why, got = _window(layers, fns)
-    # Failing before: "Unsloth's checkpoint stores float32 layer inputs in bfloat16 for the recompute".
     assert why is None, why
     s = lm.layer_major_stats()
     assert (s["windows"], s["recomputes"], s["aborts"]) == (1, N * L, 0), s
@@ -136,7 +130,6 @@ def test_window_recomputes_from_the_rounded_offloaded_inputs(offload, monkeypatc
 
 
 def test_skipping_the_rounding_changes_the_gradients(offload, monkeypatch):
-    """The rounding is engaged: a window that recomputes from the exact inputs trains something else."""
     offload("bf16")
     layers = _stack()
     fns = _fns(layers, False)
@@ -149,7 +142,6 @@ def test_skipping_the_rounding_changes_the_gradients(offload, monkeypatch):
 
 
 def test_inputs_below_the_offload_size_stay_exact(offload):
-    """Standard keeps inputs under MINIMUM_SIZE (and the last layer's) exact: so does the window."""
     offload("bf16", minimum = 1 << 30)
     layers = _stack()
     fns = _fns(layers, False)
@@ -168,9 +160,9 @@ def test_unknowable_offload_decisions_are_refused(offload, case):
     if case != "first_pass":
         _standard(layers, fns)
     if case == "numbering":
-        G.LAST_GC_INDEX = L + 1                # another checkpointed call in standard's forward
+        G.LAST_GC_INDEX = L + 1
     elif case == "current":
-        G.CURRENT_GC_INDEX = 1                 # a checkpointed call ran inside the micro-batch
+        G.CURRENT_GC_INDEX = 1
     _, why, _ = _window(layers, fns)
     assert why is not None and "bfloat16" in why, why
 
@@ -180,7 +172,7 @@ def test_offload_rounding_matches_unsloth_checkpoint_function(offload):
     x = torch.zeros(4, W)
     G.FIRST_PASS, G.CURRENT_GC_INDEX, G.LAST_GC_INDEX = False, 0, 3
     assert G._offload_rounding(x, 1) == (torch.bfloat16, None)
-    assert G._offload_rounding(x, 3) == (None, None)           # the forward's last call stays on the device
+    assert G._offload_rounding(x, 3) == (None, None)
     assert G._offload_rounding(x.bfloat16(), 1) == (None, None)
     G.MINIMUM_SIZE = x.numel() * 2
     assert G._offload_rounding(x, 1) == (None, None)

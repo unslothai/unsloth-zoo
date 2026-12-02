@@ -1157,13 +1157,9 @@ def _unsloth_checkpoint_function():
 def _unsloth_frames(layer, x, swapper = None, calls = None, last = False):
     """Around the window's no-grad forward of a layer whose checkpoint is Unsloth's (a shim, or torch's reentrant
     checkpoint once Unsloth's CheckpointFunction is patched in). Yields [refusal reason or None, routing frame,
-    (scope, saved-attention frame) or None, whether the checkpoint is one of Unsloth's shims, store dtype or None]:
+    (scope, saved-attention frame) or None, whether a shim, store dtype or None]:
     standard training gives that checkpoint a MoE routing frame its recompute replays (the window keeps one per
-    layer and micro-batch and replays it the same way), and UnslothCheckpointFunction may offload a float32 input in
-    bfloat16, so its recompute runs from the rounded input. `calls` ({"n", "rounded"}, one per micro-batch) numbers
-    the micro-batch's UnslothCheckpointFunction calls as standard training's forward does: the store dtype is set
-    where that call would round its input, and the window recomputes from the same rounded input. Without `calls`,
-    or where the numbering cannot be known, such an input is refused up front."""
+    layer and micro-batch). `calls` numbers the micro-batch's checkpoint calls; rounding is refused if unknown."""
     state = [None, None, None, False, None]
     gc = sys.modules.get("unsloth_zoo.gradient_checkpointing")
     fn = getattr(layer, "_gradient_checkpointing_func", None)
@@ -1186,8 +1182,7 @@ def _unsloth_frames(layer, x, swapper = None, calls = None, last = False):
     exact = shim and fn is getattr(gc, "unsloth_gradient_checkpoint", None)
     refused = "Unsloth's checkpoint stores float32 layer inputs in bfloat16 for the recompute"
     if not exact and calls is not None and x.requires_grad:
-        # UnslothCheckpointFunction numbers the calls whose first input needs gradients (the window's always does:
-        # a reentrant checkpoint without one is refused) and keeps the forward's last one exactly.
+        # Unsloth numbers only calls whose first input needs grad, and keeps the forward's last one exact.
         calls["n"] += 1
         rounding = getattr(gc, "_offload_rounding", None)
         if rounding is None:
@@ -1338,8 +1333,6 @@ class _Window:
         self.last_version = [None] * n
         self.h0 = [None] * n
         self.saved = [[None] * n for _ in range(self.L)]
-        # UnslothCheckpointFunction calls per micro-batch ({"n", "rounded"}, see _unsloth_frames), and per call the
-        # dtype the recompute's input came back from (the input is kept rounded in its store dtype), else None.
         self.gc_calls = [{"n": 0, "rounded": False} for _ in range(n)]
         self.rounded = [[None] * n for _ in range(self.L)]
         self.attention = [[None] * n for _ in range(self.L)]   # (scope, saved-attention frame) per call
@@ -1559,7 +1552,7 @@ class _Window:
             if not self.mappings.commit(real, copy, written):
                 self._abort("a decoder layer removed entries from a mapping passed to every layer")
         if frames[4] is not None:
-            # Standard training's recompute runs from the input as offloaded: keep it that way (no copy at full width).
+            # Recompute from the rounded input, as standard training does (no full-width copy).
             self.saved[l][m] = _with_hidden(args2, kwargs2, where, x.detach().to(frames[4])) + self.saved[l][m][2:]
             self.rounded[l][m] = x.dtype
         if frames[1] is not None and frames[1].entries:
@@ -1860,7 +1853,7 @@ class _Window:
                     x = args2[0] if where == 0 else kwargs2[where]
                     rounded, self.rounded[l][m] = self.rounded[l][m], None
                     if rounded is not None:
-                        x = x.to(rounded)   # as UnslothCheckpointFunction reloads an input it offloaded rounded
+                        x = x.to(rounded)
                         args2, kwargs2 = _with_hidden(args2, kwargs2, where, x)
                     kept, self.graphs[l][m] = self.graphs[l][m], None
                     if kept is not None:

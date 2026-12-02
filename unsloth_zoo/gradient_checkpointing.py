@@ -726,10 +726,7 @@ def _offload_store_dtype(tensor):
 
 
 def _offload_rounding(arg, call_index):
-    """(store dtype, problem) for `arg`, the positional input that needs gradients of the `call_index`-th (1-based)
-    UnslothCheckpointFunction call of a forward after the first pass: the dtype its forward offloads `arg` in when
-    that rounds it (the recompute then sees arg.to(store).to(arg.dtype)), else None (kept exactly). `problem` names
-    what makes the answer unknowable here (callers refuse instead of guessing)."""
+    """(store dtype, problem) for `arg` at the 1-based `call_index`-th checkpoint call; (None, None) if kept exact."""
     store = _offload_store_dtype(arg)
     if store == arg.dtype: return None, None
     state = globals()
