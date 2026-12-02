@@ -130,8 +130,6 @@ def test_cpu_gguf_load_is_trainable(monkeypatch, tmp_path, capsys, fixed):
 
 @needs_gguf_config
 def test_callers_quantization_config_reaches_the_gguf_load(monkeypatch, tmp_path):
-    """A caller's quantization config is a choice: Unsloth's `gguf_packed = True` passes the GGUF quantizer that
-    keeps blocks packed. The loader used to swap it for `GgufConfig(dequantize = True)`, loading the model dense."""
     gguf = pytest.importorskip("gguf")
     import transformers
     from unsloth_zoo.cpu.loader import FastCPUModel
@@ -154,7 +152,6 @@ def test_callers_quantization_config_reaches_the_gguf_load(monkeypatch, tmp_path
             str(tmp_path), gguf_file = "tiny.gguf", dtype = torch.float32, quantization_config = mine,
         )
     assert seen["quantization_config"] is mine
-    # Without one, the GGUF still loads dequantized (trainable).
     seen.clear()
     with pytest.raises(_Seen):
         FastCPUModel.from_pretrained(str(tmp_path), gguf_file = "tiny.gguf", dtype = torch.float32)

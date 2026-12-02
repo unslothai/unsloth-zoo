@@ -351,9 +351,6 @@ def test_streamed_merge_interrupted_keeps_the_previous_export(tmp_path):
 
 @pytest.mark.parametrize("packed", ["linear", "expert_param"])
 def test_streamed_merge_falls_back_for_packed_gguf_blocks(packed):
-    """`gguf_packed = True` keeps GGUF blocks in `weight_packed` (Linears) or a packed expert parameter: state_dict holds
-    the raw blocks, which the converter cannot map (`Can not map tensor '...weight_packed'`). merge_and_unload
-    dequantizes them, so the copying path must run."""
     from unsloth_zoo.cpu import loader
     from peft import LoraConfig, get_peft_model
     model = get_peft_model(_tiny_llama(), LoraConfig(r = 4, target_modules = ["q_proj", "v_proj"]))

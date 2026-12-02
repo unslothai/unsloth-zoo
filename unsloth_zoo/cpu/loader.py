@@ -1032,7 +1032,7 @@ class FastCPUModel:
             raise NotImplementedError("Unsloth (CPU): fast_inference (vLLM) needs a GPU.")
         # A quantization config the caller built is a choice of quantization: never swapped for 16-bit weights.
         user_quantization = kwargs.get("quantization_config", None) is not None
-        # The other GPU loader kwargs are dropped below; a GgufConfig for a gguf_file load is not GPU-only.
+        # Read before _pop_gpu_loader_kwargs: a gguf_file GgufConfig is not GPU-only.
         caller_gguf_config = kwargs.get("quantization_config") if kwargs.get("gguf_file") and \
             type(kwargs.get("quantization_config")).__name__ == "GgufConfig" else None
         # Full finetuning on a native-bf16 CPU: True keeps float32 master weights, False bfloat16 weights; unset (and no
@@ -1162,8 +1162,7 @@ class FastCPUModel:
             )
 
         if quantization_config is None and kwargs.get("gguf_file"):
-            # A caller's GgufConfig is kept: Unsloth's `gguf_packed = True` passes the one that keeps the blocks
-            # packed, and dequantizing here would silently load the model dense instead.
+            # Keep a caller's GgufConfig: gguf_packed = True needs its packed blocks; dequantizing would load dense.
             quantization_config = caller_gguf_config or _gguf_dequantize_config()
         if quantization_config is not None:
             # Only when set: an explicit None also discards a pre-quantized checkpoint's own config.
