@@ -5730,6 +5730,7 @@ class MLXTrainer:
                 batch_size = _gkd_batch_size,
                 resident_bytes = mx.get_active_memory() + _trainable_bytes,
                 system_bytes = _psutil.virtual_memory().total,
+                student_model = model,
             )
             use_cce = False
             _main_print(

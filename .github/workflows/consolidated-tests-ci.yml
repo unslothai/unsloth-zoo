@@ -953,6 +953,18 @@ jobs:
       - name: tests/test_mlx_shape_guard.py
         run: .lanes/venv-suites/bin/python -m pytest tests/test_mlx_shape_guard.py -v -rs
 
+      - name: tests/test_mlx_gkd_hidden_route.py (HARD GATE)
+        run: >-
+          .lanes/venv-suites/bin/python -m pytest tests/test_mlx_gkd_hidden_route.py -v -rs
+          --junitxml="$RUNNER_TEMP/mlx-reports/gkd_hidden_route.xml"
+
+      - name: Fail if the GKD hidden route tests skipped
+        run: |
+          python3 scripts/pytest_junit_gate.py \
+            --report "$RUNNER_TEMP/mlx-reports/gkd_hidden_route.xml" \
+            --require no-skips \
+            --message "real mlx and mlx-lm are installed but the GKD hidden route tests skipped"
+
       - name: tests/test_mlx_decision.py
         # Decision request validation, prompts and answers; needs no weights.
         run: .lanes/venv-suites/bin/python -m pytest tests/test_mlx_decision.py -v -rs
