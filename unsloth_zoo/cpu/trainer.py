@@ -40,7 +40,7 @@ _CPU_8BIT_ADAMW = ("adamw_8bit", "adamw_bnb_8bit")
 
 @functools.cache
 def _cpu_8bit_adamw_works():
-    """One AdamW8bit step on a CPU tensor big enough for 8-bit state; older bitsandbytes raise or need CUDA."""
+    """Needs >= 4096 elements: smaller tensors get no 8-bit state, so the uint8 check below fails."""
     try:
         import bitsandbytes as bnb
         weight = torch.nn.Parameter(torch.zeros(4096))
