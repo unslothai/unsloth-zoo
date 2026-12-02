@@ -726,7 +726,7 @@ def _offload_store_dtype(tensor):
 
 
 def _offload_rounding(arg, call_index):
-    """(store dtype, problem) for `arg` at the 1-based `call_index`-th checkpoint call; (None, None) if kept exact."""
+    """(store dtype, problem) for `arg` at 1-based `call_index`; (None, None) if kept exact."""
     store = _offload_store_dtype(arg)
     if store == arg.dtype: return None, None
     state = globals()

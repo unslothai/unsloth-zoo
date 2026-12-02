@@ -1159,7 +1159,7 @@ def _unsloth_frames(layer, x, swapper = None, calls = None, last = False):
     checkpoint once Unsloth's CheckpointFunction is patched in). Yields [refusal reason or None, routing frame,
     (scope, saved-attention frame) or None, whether a shim, store dtype or None]:
     standard training gives that checkpoint a MoE routing frame its recompute replays (the window keeps one per
-    layer and micro-batch). `calls` numbers the micro-batch's checkpoint calls; rounding is refused if unknown."""
+    layer and micro-batch)."""
     state = [None, None, None, False, None]
     gc = sys.modules.get("unsloth_zoo.gradient_checkpointing")
     fn = getattr(layer, "_gradient_checkpointing_func", None)
@@ -1182,7 +1182,7 @@ def _unsloth_frames(layer, x, swapper = None, calls = None, last = False):
     exact = shim and fn is getattr(gc, "unsloth_gradient_checkpoint", None)
     refused = "Unsloth's checkpoint stores float32 layer inputs in bfloat16 for the recompute"
     if not exact and calls is not None and x.requires_grad:
-        # Unsloth numbers only calls whose first input needs grad, and keeps the forward's last one exact.
+        # Unsloth numbers only calls whose input needs grad, and keeps the last of them exact.
         calls["n"] += 1
         rounding = getattr(gc, "_offload_rounding", None)
         if rounding is None:
@@ -1552,7 +1552,7 @@ class _Window:
             if not self.mappings.commit(real, copy, written):
                 self._abort("a decoder layer removed entries from a mapping passed to every layer")
         if frames[4] is not None:
-            # Recompute from the rounded input, as standard training does (no full-width copy).
+            # Recompute from the rounded input, as standard training does.
             self.saved[l][m] = _with_hidden(args2, kwargs2, where, x.detach().to(frames[4])) + self.saved[l][m][2:]
             self.rounded[l][m] = x.dtype
         if frames[1] is not None and frames[1].entries:

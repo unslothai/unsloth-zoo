@@ -55,7 +55,6 @@ def offload(monkeypatch):
 
 
 class _Residual(torch.nn.Module):
-    """A decoder layer with a float32 residual stream (FORCE_FLOAT32 style)."""
     def __init__(self):
         super().__init__()
         self.lin = torch.nn.Linear(W, W)
@@ -115,11 +114,10 @@ def test_window_recomputes_from_the_rounded_offloaded_inputs(offload, monkeypatc
     monkeypatch.setattr(G, "_view_bytes_as", lambda *a: views.append(a[2]) or real(*a))
     layers = _stack()
     fns = _fns(layers, autocast)
-    _standard(layers, fns)                     # Unsloth's first pass numbers the layers
+    _standard(layers, fns)
     assert not G.FIRST_PASS and G.LAST_GC_INDEX == L
     views.clear()
     base_losses, base = _standard(layers, fns)
-    # 3 bf16 _view_bytes_as calls per offloaded input: (L - 1) per micro-batch, the last layer stays on device.
     assert set(views) == {torch.bfloat16} and len(views) == 3 * N * (L - 1), len(views)
     losses, why, got = _window(layers, fns)
     assert why is None, why
