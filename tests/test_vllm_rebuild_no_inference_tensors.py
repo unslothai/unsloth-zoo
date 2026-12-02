@@ -70,6 +70,24 @@ def test_rebuilt_model_has_no_inference_tensors_and_keeps_sharing(monkeypatch):
         assert model.get_parameter(name).data_ptr() == quant_state_dict[name].data_ptr(), name
 
 
+
+def test_a_tensor_the_extraction_built_is_cloned_too(monkeypatch):
+    # get_vllm_state_dict also runs under inference_mode: a BnB dequantize / torch.cat of GDN shards is new storage.
+    from unsloth_zoo import vllm_utils
+
+    monkeypatch.setattr(vllm_utils, "get_target_device", lambda *a, **k: "cpu")
+    config, quant_state_dict = _tiny_qwen3_next()
+    key = "model.layers.0.linear_attn.in_proj_qkvz.weight"
+    with torch.inference_mode():
+        half = quant_state_dict[key].shape[0] // 2
+        quant_state_dict[key] = torch.cat([quant_state_dict[key][:half], quant_state_dict[key][half:]])
+    model = vllm_utils.convert_vllm_to_huggingface(quant_state_dict, config, dtype = torch.bfloat16)
+
+    assert [n for n, p in model.named_parameters() if p.is_inference()] == []
+    weight = model.get_parameter(key)
+    x = torch.randn(3, weight.shape[1], dtype = torch.bfloat16, requires_grad = True)
+    torch.nn.functional.linear(x, weight).sum().backward()
+
 def test_clone_keeps_ties_and_parameter_attributes():
     from unsloth_zoo.vllm_utils import _normal_tensors_after_rebuild
 
