@@ -211,10 +211,7 @@ def chunk_fwd_kernel_o(
     tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=m_t[:, None] & (o_v < V)[None, :])
 
 
-# Unsloth: each V block loads v / do [BT, BV] and h / dh [BV, BK]. With a 4-byte operand and V > BV the
-# loop is pipelined, and every multi-stage config overflows shared memory (fp32 V = 256 on B200 needs
-# 458896 B at BK = BV = 128). Single-stage siblings are offered only there, so the autotuner keeps a
-# config that fits; all 16-bit calls and single-block V keep the multi-stage list unchanged.
+# Unsloth: with a 4-byte operand and V > BV, multi-stage configs overflow shared memory; keep single-stage there.
 def _prune_bwd_dqkwg_configs(configs, named_args, **kwargs):
     args = {**named_args, **kwargs}
     wide = any(args[n] is not None and args[n].element_size() == 4 for n in ('q', 'k', 'v', 'do', 'h', 'dh'))

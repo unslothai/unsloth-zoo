@@ -14,9 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""fla_cache_autotune builds on Triton 3.0 (the torch 2.4 / 2.5 floor): its Autotuner takes no do_bench,
-defaults warmup / rep to 25 / 100 and has no user_defined_pre_hook / user_defined_post_hook."""
-
 import importlib.util
 import pathlib
 import types
@@ -31,8 +28,6 @@ _CACHE_PATH = pathlib.Path(__file__).resolve().parents[1] / "unsloth_zoo/_vendor
 
 
 class _Triton30Autotuner:
-    """Triton 3.0.0 Autotuner.__init__ signature and the attributes the subclass reads."""
-
     def __init__(self, fn, arg_names, configs, key, reset_to_zero, restore_value, pre_hook=None,
                  post_hook=None, prune_configs_by=None, warmup=25, rep=100, use_cuda_graph=False):
         self.fn, self.configs, self.cache = fn, configs, {}
@@ -73,7 +68,6 @@ def test_builds_on_triton_30_autotuner():
     tuner = mod.fla_cache_autotune(configs=configs, key=["x"], reset_to_zero=["y"], restore_value=["x"],
                                    do_bench=lambda fn, quantiles: 0.0)(_fn())
     assert (tuner.num_warmups, tuner.num_reps) == (25, 100)
-    # An explicit warmup / rep still reaches Triton 3.0.
     tuner = mod.fla_cache_autotune(configs=configs, key=["x"], warmup=5, rep=7)(_fn())
     assert (tuner.num_warmups, tuner.num_reps) == (5, 7)
 
@@ -84,9 +78,8 @@ def test_newer_triton_kwargs_unchanged():
     configs = [triton.Config({}, num_warps=w) for w in (1, 2)]
     tuner = mod.fla_cache_autotune(configs=configs, key=["x"], reset_to_zero=["y"], do_bench=bench)(_fn())
     assert (tuner.num_warmups, tuner.num_reps, tuner.do_bench) == (None, None, bench)
-    # Still installs the None-safe reset hook on Triton with user_defined_pre_hook.
     assert tuner.pre_hook.__name__ == "_pre_hook"
-    # The cuda-stack restoring bench stays dropped (CachedAutotuner._bench restores already).
+    # Marked restoring benches are dropped: CachedAutotuner._bench already restores the CUDA stack.
     restoring = lambda fn, quantiles: 0.0  # noqa: E731
     restoring._unsloth_restores_cuda_stack = True
     tuner = mod.fla_cache_autotune(configs=configs, key=["x"], do_bench=restoring)(_fn())

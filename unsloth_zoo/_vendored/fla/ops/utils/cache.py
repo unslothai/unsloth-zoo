@@ -622,7 +622,7 @@ class CachedAutotuner(Autotuner):
         # None-safe pre/post hooks: Triton's defaults crash when a restore_value / reset_to_zero arg
         # is None (idiomatic for optional pointers gated by a tl.constexpr flag).
         # Fixed upstream in triton-lang/triton#10295 — remove this override once FLA's minimum Triton version has it.
-        # Unsloth: Triton 3.0 keeps index-based hooks and no user_defined_* flags; its own hooks stay.
+        # Unsloth: Triton 3.0 lacks user_defined_* flags; the True default keeps its own hooks.
         if not getattr(self, "user_defined_pre_hook", True) and (self.reset_to_zero or self.restore_value):
             def _pre_hook(kw, reset_only=False):
                 for n in self.reset_to_zero:
@@ -726,8 +726,7 @@ def fla_cache_autotune(configs, key=None, prune_configs_by=None, reset_to_zero=N
         kwargs = {}
         if TRITON_ABOVE_3_4_0:
             kwargs = {"cache_results": cache_results}
-        # Unsloth: Triton 3.0 (the torch 2.4 floor) has no do_bench parameter and defaults warmup / rep to 25 / 100
-        # (None breaks its benchmark), so pass each only where this Triton's Autotuner takes it.
+        # Unsloth: Triton 3.0 has no do_bench; its warmup / rep default to 25 / 100 and None breaks them.
         for name, value in (("warmup", warmup), ("rep", rep), ("do_bench", do_bench)):
             param = _AUTOTUNER_INIT_PARAMS.get(name)
             if param is not None and (value is not None or param.default is None):

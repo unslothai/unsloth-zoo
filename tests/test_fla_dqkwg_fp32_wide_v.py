@@ -14,9 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""chunk_bwd_kernel_dqkwg with a 4-byte operand and V > BV: every multi-stage config overflowed shared memory
-(fp32 V = 256 on B200 asked for 458896 B), so single-stage siblings are offered there and only there."""
-
 import ast
 import os
 import pathlib
@@ -73,7 +70,6 @@ def _candidates(num_warps, nbytes, V, BV, state_nbytes=None):
     return sorted((c.num_warps, c.num_stages) for c in configs)
 
 
-# NUM_WARPS is [2, 4] on Hopper and [2, 4, 8] elsewhere.
 @pytest.mark.parametrize("num_warps", [[2, 4], [2, 4, 8]])
 @pytest.mark.parametrize("nbytes", [4, 2])
 @pytest.mark.parametrize("V, BV", [(64, 64), (128, 128), (256, 128), (128, 64), (256, 64), (256, 32)])
@@ -83,10 +79,8 @@ def test_dqkwg_candidates(num_warps, nbytes, V, BV):
     if nbytes == 4 and V > BV:
         single = sorted((w, 1) for w in num_warps[1:])
         assert got == sorted(multi + single), got
-        # At most 2 new candidates per launch.
         assert 1 <= len(single) <= 2
     else:
-        # 16-bit operands and single-block V: the list is unchanged.
         assert got == multi, got
 
 
