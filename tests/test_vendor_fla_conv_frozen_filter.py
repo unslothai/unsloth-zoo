@@ -5,6 +5,7 @@
 Ulysses short-conv route): no B*NT x D x W float32 partials, and dx / dbias / dh0 bitwise equal to the
 trainable-filter backward."""
 
+import ast
 import os
 import pathlib
 import subprocess
@@ -53,6 +54,7 @@ _KERNEL_SUBPROCESS = textwrap.dedent(
     import os
     os.environ["UNSLOTH_IS_PRESENT"] = "1"
     os.environ["UNSLOTH_VENDORED_FLA_NO_AUTORUN"] = "1"
+    import gc
     import torch
     from unsloth_zoo.temporary_patches.fla_vendor import patch_vendor_fla
     patch_vendor_fla()
@@ -71,6 +73,7 @@ _KERNEL_SUBPROCESS = textwrap.dedent(
         torch.manual_seed(1)
         dy = torch.randn_like(y)
         before = ops.FROZEN_FILTER_BWD_CALLS
+        gc.collect()
         torch.cuda.synchronize(); torch.cuda.reset_peak_memory_stats()
         base = torch.cuda.memory_allocated()
         y.backward(dy)
@@ -96,6 +99,11 @@ _KERNEL_SUBPROCESS = textwrap.dedent(
                 run(x, w, b, h0, act, cu, frozen=True)
                 y1, g1, dw1, e1, p1 = run(x, w, b, h0, act, cu, frozen=False)
                 y0, g0, dw0, e0, p0 = run(x, w, b, h0, act, cu, frozen=True)
+                # One measured peak can carry ~1 MB of allocator state from the previous call (seen on gfx1151, on
+                # either variant): compare the smallest of three peaks per variant.
+                for _ in range(2):
+                    p1 = min(p1, run(x, w, b, h0, act, cu, frozen=False)[4])
+                    p0 = min(p0, run(x, w, b, h0, act, cu, frozen=True)[4])
                 assert torch.equal(y0, y1)
                 assert dw1 is not None and dw0 is None, (act, has_bias, mode)
                 assert (e1, e0) == (0, 1), (e1, e0)
@@ -136,3 +144,44 @@ def test_frozen_filter_backward_matches_subprocess():
     print(proc.stdout)
     assert "CONV_FROZEN_OK" in proc.stdout, f"stdout=\n{proc.stdout}\nstderr=\n{proc.stderr[-4000:]}"
     assert proc.returncode == 0, f"stderr=\n{proc.stderr[-4000:]}"
+
+
+def _need_filter_grad_from_source():
+    # The helper's own source, run outside fla (the module imports need CUDA + the vendored injection).
+    src = (CONV / "triton" / "ops.py").read_text(encoding = "utf-8")
+    fn = next(n for n in ast.parse(src).body if isinstance(n, ast.FunctionDef) and n.name == "_need_filter_grad")
+    import torch
+    ns = {"torch": torch, "_FROZEN_FILTER_BWD": True, "FROZEN_FILTER_BWD_CALLS": 0}
+    exec(compile(ast.Module(body = [fn], type_ignores = []), "ops.py", "exec"), ns)
+    return ns
+
+
+def test_frozen_filter_backward_compiles_fullgraph():
+    # CPU stand-in for the conv kernels: the backward asks _need_filter_grad, as both autograd functions do.
+    import torch
+    ns = _need_filter_grad_from_source()
+
+    class Conv(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, x, w):
+            ctx.save_for_backward(x, w)
+            return x * w
+
+        @staticmethod
+        def backward(ctx, dy):
+            x, w = ctx.saved_tensors
+            dw = (dy * x).sum(0) if ns["_need_filter_grad"](ctx) else None
+            return dy * w, dw
+
+    def step(x, w):
+        return Conv.apply(x, w).sum()
+
+    compiled = torch.compile(step, backend = "aot_eager", fullgraph = True)
+    x = torch.randn(4, 8, requires_grad = True)
+    w = torch.randn(8)  # frozen filter
+    compiled(x, w).backward()
+    assert torch.equal(x.grad, w.expand(4, 8))
+    # Eager still counts the frozen-filter backward.
+    x.grad = None
+    step(x, w).backward()
+    assert ns["FROZEN_FILTER_BWD_CALLS"] == 1

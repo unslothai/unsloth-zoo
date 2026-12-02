@@ -368,7 +368,9 @@ def _need_filter_grad(ctx):
     global FROZEN_FILTER_BWD_CALLS
     if not _FROZEN_FILTER_BWD or ctx.needs_input_grad[1]:
         return True
-    FROZEN_FILTER_BWD_CALLS += 1
+    # A global write inside autograd.Function.backward is an unsafe side effect to Dynamo (fullgraph refuses it).
+    if not torch.compiler.is_compiling():
+        FROZEN_FILTER_BWD_CALLS += 1
     return False
 
 
