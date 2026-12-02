@@ -221,12 +221,19 @@ def _check_cpu_packing(model, training_args):
     return False
 
 
-# Auto mode times eager steps, then compiles only if steps left repay a conservative cold compile at
-# a conservative saving; UNSLOTH_CPU_COMPILE_COST_S / UNSLOTH_CPU_COMPILE_SAVING override.
-_COMPILE_COLD_SECONDS = 150.0
+# Auto mode compiles only if the steps left repay the cold compile. Calibrated on 2-4 vCPU GitHub runners
+# (SFT LoRA): cost over twice the worst measured cold compile, saving at the low end of the measured range.
+# UNSLOTH_CPU_COMPILE_COST_S / UNSLOTH_CPU_COMPILE_SAVING override.
+_COMPILE_COLD_SECONDS = 45.0
 
 
-_COMPILE_SAVING = 0.2
+_COMPILE_SAVING = 0.07  # scaled by _COMPILE_SAVING_HIDDEN / hidden above it
+
+
+_COMPILE_SAVING_HIDDEN = 1024
+
+
+_COMPILE_MIN_STEPS = 100  # short runs (notebook defaults of 60 steps, smoke tests) always stay eager
 
 
 _COMPILE_DECIDE_STEP = 2  # step 1 also pays for dataloader / allocator warm-up
@@ -239,11 +246,23 @@ def _env_float(name, default):
         return default
 
 
-def _compile_worth_it(eager_step_seconds, steps_left):
+def _compile_saving(model = None):
+    """Fused elementwise work grows with hidden, matmuls with hidden squared, so the saving shrinks with width."""
+    if "UNSLOTH_CPU_COMPILE_SAVING" in os.environ:
+        return _env_float("UNSLOTH_CPU_COMPILE_SAVING", _COMPILE_SAVING)
+    config = getattr(model, "config", None)
+    text = getattr(config, "get_text_config", lambda: config)()
+    hidden = getattr(text, "hidden_size", None)
+    if not isinstance(hidden, int) or hidden <= _COMPILE_SAVING_HIDDEN:
+        return _COMPILE_SAVING
+    return _COMPILE_SAVING * _COMPILE_SAVING_HIDDEN / hidden
+
+
+def _compile_worth_it(eager_step_seconds, steps_left, model = None):
     """(compile?, seconds saved, cold compile estimate)."""
     cost = _env_float("UNSLOTH_CPU_COMPILE_COST_S", _COMPILE_COLD_SECONDS)
-    saved = max(0, steps_left) * eager_step_seconds * _env_float("UNSLOTH_CPU_COMPILE_SAVING", _COMPILE_SAVING)
-    return saved > cost, saved, cost
+    saved = max(0, steps_left) * eager_step_seconds * _compile_saving(model)
+    return steps_left >= _COMPILE_MIN_STEPS and saved > cost, saved, cost
 
 
 def _compile_target(model):
@@ -275,10 +294,13 @@ def _install_compile_gate(trainer):
             seconds = time.perf_counter() - self.started
             target._unsloth_cpu_compile_pending = False
             steps_left = (state.max_steps or 0) - state.global_step
-            worth, saved, cost = _compile_worth_it(seconds, steps_left)
+            worth, saved, cost = _compile_worth_it(seconds, steps_left, target)
             if worth:
                 from .loader import compile_cpu_layers
                 compile_cpu_layers(target)
+            elif steps_left < _COMPILE_MIN_STEPS:
+                print(f"Unsloth (CPU): staying eager: {steps_left} steps left is too short to repay torch.compile. "
+                      "UNSLOTH_CPU_COMPILE=1 compiles anyway.")
             else:
                 print(f"Unsloth (CPU): staying eager: {steps_left} steps left at {seconds:.1f} s would save about "
                       f"{saved:.0f} s with torch.compile, under its ~{cost:.0f} s cold compile. "
