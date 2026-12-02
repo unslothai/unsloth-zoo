@@ -7753,7 +7753,8 @@ def load_vllm(
             engine_args["moe_backend"] = "triton"
             replay_moe_pin = False
         if (enable_lora and not use_async and not use_engine and not use_bitsandbytes and not is_fp8
-                and not expert_parallel and _merged_rollout_mode() == "attention"):
+                and not expert_parallel and int(tensor_parallel_size or 1) == 1
+                and _merged_rollout_mode() == "attention"):
             # Attention is folded, so vLLM wraps only the rest: no punica kernels on attention.
             # vLLM < 0.20 lacks the arg and the filter below drops it (still exact, just no gain).
             engine_args["lora_target_modules"] = list(_MERGED_ROLLOUT_PUNICA_MODULES)

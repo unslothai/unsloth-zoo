@@ -378,3 +378,15 @@ def test_generate_batches_pads_tp_ranks_to_equal_calls(monkeypatch):
     assert vu.generate_batches(llm, ["a"], n_batches = 1) == ["a"]
     assert calls == [["a"], [], []]
     assert reduced == ["tp"]
+
+
+def test_tp_engine_keeps_attention_lora_targets():
+    """The attention fold is off at tp > 1, so vLLM LoRA must keep the attention targets."""
+    import ast, inspect
+    src = inspect.getsource(vu.load_vllm)
+    for node in ast.walk(ast.parse(src)):
+        if isinstance(node, ast.If) and "_MERGED_ROLLOUT_PUNICA_MODULES" in ast.unparse(node.body[0]):
+            assert "tensor_parallel_size" in ast.unparse(node.test)
+            break
+    else:
+        raise AssertionError("attention-only lora_target_modules branch not found")
