@@ -88,8 +88,11 @@ def test_target_gb_cpu_uses_host_memory():
     fake_cuda = mock.MagicMock()
     fake_cuda.is_available.return_value = False
     fake_vm = mock.MagicMock(available=10 * 1024 ** 3)
+    # The runner's own cgroup memory limit would cap the fake reading, so this test pins it off.
     with mock.patch.object(tiled_mlp, "DEVICE_TYPE", "cpu"), \
          mock.patch.object(torch, "cuda", fake_cuda), \
+         mock.patch.object(tiled_mlp, "_cgroup_memory_bounds", return_value=(None, None)), \
+         mock.patch.object(tiled_mlp, "_windows_commit_headroom", return_value=None), \
          mock.patch("psutil.virtual_memory", return_value=fake_vm):
         assert tiled_mlp._default_target_gb() == 5.0  # half of 10 GB host RAM
 
