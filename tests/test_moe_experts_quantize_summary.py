@@ -50,10 +50,11 @@ def test_summary_lists_stacks_left_16_bit():
     assert type(model["odd"].gate_up_proj) is nn.Parameter
 
 
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
+_NO_CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason = "real bitsandbytes NF4 needs a CUDA device")
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks = _NO_CUDA)])
 def test_nf4_stack_whose_routing_raises_stays_16_bit(monkeypatch, device):
-    if device == "cuda" and not torch.cuda.is_available():
-        pytest.skip("needs a CUDA device")
     if device == "cpu":
         # bitsandbytes quantizes on the GPU; the stand-in below needs none.
         monkeypatch.setattr(pe, "_nf4_device_ok", lambda param: True, raising = False)
