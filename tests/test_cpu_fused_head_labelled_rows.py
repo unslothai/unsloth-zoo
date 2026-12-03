@@ -134,3 +134,72 @@ def test_zero_rows_give_the_bias_a_zero_grad():
     (out[0].sum() + out[1].sum()).backward()
     assert bias.grad is not None and torch.count_nonzero(bias.grad) == 0
     assert weight.grad is not None and torch.count_nonzero(weight.grad) == 0
+
+
+def _distillation_module():
+    pytest.importorskip("trl")
+    try:
+        import trl.trainer.distillation_trainer as distillation
+    except Exception as error:
+        pytest.skip(reason = f"TRL without DistillationTrainer: {error}")
+    if not hasattr(distillation, "_chunked_divergence_loss") or not hasattr(distillation, "_use_triton"):
+        pytest.skip(reason = "TRL DistillationTrainer has no labelled-row compaction switch")
+    return distillation
+
+
+def test_distillation_loss_scores_only_labelled_rows_with_identical_results(monkeypatch):
+    distillation = _distillation_module()
+    from trl.kernels import chunked_logprob
+    from unsloth_zoo.cpu import ops
+    original = _original(distillation._use_triton)
+    monkeypatch.setattr(distillation, "_use_triton", original)
+    monkeypatch.delenv("UNSLOTH_CPU_COMPACT_HEAD_ROWS", raising = False)
+    ops.patch_trl_fused_lm_head()
+    compact = distillation._use_triton
+    assert getattr(compact, "_unsloth_cpu_compact", False) and compact.__wrapped__ is original
+    assert compact(torch.device("cpu")) and compact(torch.device("mps"))
+    for device in ("cuda", "xpu", "meta"):
+        assert compact(torch.device(device)) == original(torch.device(device))
+    # The divergence kernels keep their own Triton-or-torch choice.
+    assert chunked_logprob._use_triton is original
+
+    rows = []
+    kernel = distillation.ChunkedDivergenceFunction
+
+    class Counting:
+        @staticmethod
+        def apply(h_s, *args):
+            rows.append(h_s.shape[0])
+            return kernel.apply(h_s, *args)
+
+    monkeypatch.setattr(distillation, "ChunkedDivergenceFunction", Counting)
+    torch.manual_seed(0)
+    batch, seq, hidden, vocab = 3, 14, 16, 48
+    h_s = torch.randn(batch, seq, hidden, requires_grad = True)
+    h_t = torch.randn(batch, seq, hidden + 8)
+    w_s = torch.randn(vocab, hidden, requires_grad = True)
+    w_t = torch.randn(vocab, hidden + 8)
+    # Distillation-shaped: prompt rows and right padding carry no completion.
+    mask = torch.ones(batch, seq, dtype = torch.long)
+    mask[:, :6] = 0
+    mask[1, 11:] = 0
+    mask[2, 8:] = 0
+
+    def run(use_triton):
+        monkeypatch.setattr(distillation, "_use_triton", use_triton)
+        rows.clear()
+        h_s.grad = w_s.grad = None
+        loss, entropy, n_valid = distillation._chunked_divergence_loss(
+            student_hidden_states = h_s, teacher_hidden_states = h_t, student_lm_head_weight = w_s,
+            teacher_lm_head_weight = w_t, completion_mask = mask, beta = 0.5,
+        )
+        loss.backward()
+        return list(rows), loss.detach(), entropy.detach(), int(n_valid), h_s.grad.clone(), w_s.grad.clone()
+
+    rows_all, *full = run(original)
+    rows_kept, *kept = run(compact)
+    assert rows_all == [mask.numel()] and rows_kept == [int(mask.sum())] and rows_kept[0] < rows_all[0]
+    assert kept[2] == full[2]
+    for a, b in zip(kept[:2] + kept[3:], full[:2] + full[3:]):
+        torch.testing.assert_close(a, b, rtol = 1e-4, atol = 1e-6)
+    assert torch.count_nonzero(kept[3][mask == 0]) == 0

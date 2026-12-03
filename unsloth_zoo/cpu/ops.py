@@ -22,6 +22,7 @@ __all__ = [
 ]
 
 import functools
+import importlib
 import inspect
 import math
 import os
@@ -641,11 +642,12 @@ def _trl_logprob_contract(kernel):
 
 def _score_labelled_rows_only(trl_utils):
     """TRL >= 1.18 scores only labelled rows on Triton devices and every row elsewhere (fixed tile shapes for Neuron);
-    CPU / MPS have no tile shapes, so score only labelled rows there too. Only trl.trainer.utils' copy of `_use_triton`
-    is wrapped: TRL's kernels keep their own, so their Triton-or-torch choice is unchanged."""
+    CPU / MPS have no tile shapes, so score only labelled rows there too. Only trainer-side copies of `_use_triton`
+    (fused head, DistillationTrainer's divergence loss) are wrapped: TRL's kernels keep their Triton-or-torch choice."""
     original = getattr(trl_utils, "_use_triton", None)
-    if original is None or getattr(original, "_unsloth_cpu_compact", False) \
-            or os.environ.get("UNSLOTH_CPU_COMPACT_HEAD_ROWS", "1") == "0":
+    while getattr(original, "_unsloth_cpu_compact", False):
+        original = original.__wrapped__
+    if original is None or os.environ.get("UNSLOTH_CPU_COMPACT_HEAD_ROWS", "1") == "0":
         return
 
     @functools.wraps(original)
@@ -653,7 +655,16 @@ def _score_labelled_rows_only(trl_utils):
         return getattr(device, "type", None) in ("cpu", "mps") or original(device)
 
     _use_triton._unsloth_cpu_compact = True
-    trl_utils._use_triton = _use_triton
+    modules = [trl_utils]
+    try:
+        modules.append(importlib.import_module("trl.trainer.distillation_trainer"))  # binds its own copy on import
+    except Exception:
+        pass
+    modules += [module for name, module in list(sys.modules.items())
+                if module is not None and name.startswith(("trl.trainer.", "trl.experimental."))]
+    for module in modules:
+        if getattr(module, "_use_triton", None) is original:
+            module._use_triton = _use_triton
 
 
 def patch_trl_fused_lm_head():
