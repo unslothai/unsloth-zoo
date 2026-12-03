@@ -2191,6 +2191,23 @@ RL_REPLACEMENTS["UnslothGRPOEntropyBonus"] = UnslothGRPOEntropyBonus
 _FP32_MIN = torch.finfo(torch.float32).min
 
 
+def _entropy_logits_fp32(chunk, divisor):
+    # chunk.to(float32) / temperature in one promoting kernel (same bits), then -inf clamped to the fp32 minimum:
+    # its p is still 0, and 0 * log p is 0, not 0 * -inf = NaN. Same kernel count as cast + divide.
+    if chunk.dtype == torch.float32 and divisor is None:
+        return chunk.clamp(min = _FP32_MIN)
+    return (chunk / divisor if divisor is not None else chunk.to(torch.float32)).clamp_(min = _FP32_MIN)
+pass
+
+
+def _entropy_divisor(logits, temperature):
+    # Float32 one-element tensor (not 0-dim) so a half-precision chunk promotes to float32 in the divide.
+    if logits.dtype == torch.float32 and temperature == 1.0:
+        return None
+    return torch.full((1,), temperature, dtype = torch.float32, device = logits.device)
+pass
+
+
 class _RawLogitsEntropy(torch.autograd.Function):
     """Per-row entropy of softmax(logits / temperature); backward recomputes the softmax instead of saving it."""
 
@@ -2200,10 +2217,9 @@ class _RawLogitsEntropy(torch.autograd.Function):
         flat = logits.reshape(-1, V)
         out = torch.empty(flat.shape[0], dtype = torch.float32, device = logits.device)
         step = max(1, (1 << 26) // max(int(V), 1))
+        divisor = _entropy_divisor(logits, temperature)
         for lo in range(0, flat.shape[0], step):
-            log_p = torch.log_softmax(flat[lo : lo + step].to(torch.float32) / temperature, dim = -1)
-            # -inf logit: p = 0 times a clamped log p is 0, not NaN.
-            log_p.clamp_(min = _FP32_MIN)
+            log_p = torch.log_softmax(_entropy_logits_fp32(flat[lo : lo + step], divisor), dim = -1)
             out[lo : lo + step] = -(log_p.exp() * log_p).sum(-1)
             del log_p
         ctx.save_for_backward(logits, out)
@@ -2219,8 +2235,9 @@ class _RawLogitsEntropy(torch.autograd.Function):
         grad = grad_output.reshape(-1).to(torch.float32)
         grad_logits = torch.empty_like(flat)
         step = max(1, (1 << 26) // max(int(V), 1))
+        divisor = _entropy_divisor(logits, temperature)
         for lo in range(0, flat.shape[0], step):
-            log_p = torch.log_softmax(flat[lo : lo + step].to(torch.float32) / temperature, dim = -1).clamp_(min = _FP32_MIN)
+            log_p = torch.log_softmax(_entropy_logits_fp32(flat[lo : lo + step], divisor), dim = -1)
             scale = (grad[lo : lo + step] / -temperature).unsqueeze(-1)
             grad_logits[lo : lo + step] = (log_p.exp() * (log_p + out[lo : lo + step].unsqueeze(-1)) * scale).to(grad_logits.dtype)
             del log_p
@@ -5124,10 +5141,11 @@ def grpo_accumulated_loss(
             with torch.no_grad():
                 flat = logits.reshape(-1, logits.shape[-1])
                 out = torch.empty(flat.shape[0], dtype = torch.float32, device = logits.device)
+                from unsloth_zoo.rl_replacements import _entropy_divisor, _entropy_logits_fp32
                 step = max(1, (1 << 26) // max(int(flat.shape[-1]), 1))
+                divisor = _entropy_divisor(flat, float(temperature))
                 for lo in range(0, flat.shape[0], step):
-                    log_p = torch.log_softmax(flat[lo : lo + step].to(torch.float32) / temperature, dim = -1)
-                    log_p.clamp_(min = torch.finfo(torch.float32).min)
+                    log_p = torch.log_softmax(_entropy_logits_fp32(flat[lo : lo + step], divisor), dim = -1)
                     out[lo : lo + step] = -(log_p.exp() * log_p).sum(-1)
                     del log_p
                 return out.reshape(logits.shape[:-1])
