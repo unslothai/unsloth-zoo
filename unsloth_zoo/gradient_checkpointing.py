@@ -2173,6 +2173,12 @@ class UnslothCheckpointFunction(torch.autograd.Function):
         # that never takes the offload branch below.
         ctx._saved_metadata = (None, None, None, None, None, None, None,)
         use_gpu_buffer = False
+        # A checkpoint nested inside a layer whose backward is recomputing it (a user or model module calling
+        # torch.utils.checkpoint.checkpoint, which smart GC routes here) must not offload: the outer recompute
+        # input is a view of GPU_BUFFERS, which this offload would resize and its backward overwrite, and it
+        # would also restart the graph (OFFLOAD_GENERATION, prefetch state) and move the layer counters.
+        # The nested graph only lives for this backward, so keeping its input on device costs nothing extra.
+        nested_in_recompute = in_gradient_checkpoint_recompute()
 
         for i, arg in enumerate(args):
             if torch.is_tensor(arg):
@@ -2189,7 +2195,7 @@ class UnslothCheckpointFunction(torch.autograd.Function):
                 # positionally by _bind_checkpoint_kwargs.
                 if arg.requires_grad: ctx._requires_gradient = True
 
-                if i == 0 and arg.requires_grad:
+                if i == 0 and arg.requires_grad and not nested_in_recompute:
                     global FIRST_PASS
                     global LAST_GC_INDEX
                     if FIRST_PASS:
