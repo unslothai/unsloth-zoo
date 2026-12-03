@@ -312,7 +312,6 @@ def test_co_located_ranks_split_the_cpus(monkeypatch, dnp):
     _free_memory(monkeypatch, 1024)
     monkeypatch.setenv("LOCAL_WORLD_SIZE", "4")
     assert dnp.get_dataset_num_proc(None) == 2
-    # One CPU per rank: workers would only contend for it.
     monkeypatch.setenv("LOCAL_WORLD_SIZE", "16")
     assert dnp.get_dataset_num_proc(None) is None
     assert dnp.get_dataset_num_proc(None, serial_as_none = False) == 1
