@@ -46,6 +46,7 @@ __all__ = [
 ]
 
 import functools
+import hashlib
 import math
 import os
 import warnings
@@ -245,7 +246,7 @@ class _TopKState:
         self.calls_in_rollout = 0
         # Set when the loss does not use centering: the generate wrapper then neither asks for k logprobs nor records.
         self.paused = False
-        self.stats = dict(recorded = 0, rows_matched = 0, rows_unmatched = 0, tokens_short_head = 0)
+        self.stats = dict(recorded = 0, rows_matched = 0, rows_unmatched = 0, tokens_short_head = 0, records_ambiguous = 0)
         self.warned_unmatched = False
 
 
@@ -290,11 +291,67 @@ def _position_head(position, k):
     return [e[1] for e in entries[:k]], [e[2] for e in entries[:k]]
 
 
-def record_rollout_topk(request_outputs, k):
-    """Store vLLM's top-k head per generated token of every finished completion. Returns rows stored."""
-    store = {}
-    for request_output in request_outputs:
+def _hash_multimodal(h, value):
+    if isinstance(value, dict):
+        for key in sorted(value, key = str):
+            h.update(repr(key).encode())
+            _hash_multimodal(h, value[key])
+    elif isinstance(value, (list, tuple)):
+        h.update(f"[{len(value)}".encode())
+        for item in value:
+            _hash_multimodal(h, item)
+    elif value is None or isinstance(value, (str, bytes, int, float, bool)):
+        h.update(repr(value).encode())
+    elif torch.is_tensor(value):
+        t = value.detach().cpu().contiguous()
+        h.update(repr((t.dtype, tuple(t.shape))).encode())
+        h.update(t.reshape(-1).view(torch.uint8).numpy().tobytes())
+    elif hasattr(value, "tobytes"):
+        # PIL images and numpy arrays
+        h.update(repr((type(value).__name__, getattr(value, "mode", None), getattr(value, "size", None),
+                       getattr(value, "shape", None), str(getattr(value, "dtype", None)))).encode())
+        h.update(value.tobytes())
+    else:
+        # Unknown input: distinct per object, so a collision with another one is never trusted.
+        h.update(repr(("object", id(value))).encode())
+
+
+def _multimodal_contexts(prompts, n):
+    """Per request, a fingerprint of the multi_modal_data the prompt carries (None = text only), or None when
+    the prompts do not line up with the n request outputs."""
+    if isinstance(prompts, dict):
+        prompts = [prompts]
+    if not isinstance(prompts, (list, tuple)) or len(prompts) != n:
+        return None
+    contexts = []
+    for prompt in prompts:
+        data = prompt.get("multi_modal_data", None) if isinstance(prompt, dict) else None
+        if not data:
+            contexts.append(None)
+            continue
+        try:
+            h = hashlib.blake2b(digest_size = 16)
+            _hash_multimodal(h, data)
+            contexts.append(h.digest())
+        except Exception:
+            contexts.append(object())
+    return contexts
+
+
+def record_rollout_topk(request_outputs, k, contexts = None):
+    """Store vLLM's top-k head per generated token of every finished completion. Returns rows stored.
+
+    contexts: per request, a fingerprint of its multimodal inputs (None = text only). The store is keyed by token
+    ids, so two multimodal requests with the same ids but other images (same text and image placeholders, same
+    short answer) would serve one image's head to the other's row: such a key is dropped as ambiguous and its
+    rows train with plain IS REINFORCE. Text-only duplicates share one context and stay."""
+    store, store_contexts, ambiguous = {}, {}, set()
+    for i, request_output in enumerate(request_outputs):
         prompt_ids = list(getattr(request_output, "prompt_token_ids", None) or [])
+        context = contexts[i] if contexts is not None and i < len(contexts) else None
+        if context is None and getattr(request_output, "multi_modal_placeholders", None):
+            # Multimodal with unknown inputs (older vLLM reports the placeholders): distinct from every request.
+            context = object()
         for completion in getattr(request_output, "outputs", None) or []:
             positions = getattr(completion, "logprobs", None)
             token_ids = list(getattr(completion, "token_ids", None) or [])
@@ -318,23 +375,39 @@ def record_rollout_topk(request_outputs, k):
                     logps[j, :m] = torch.tensor(head_logps, dtype = torch.float32)
             _STATE.stats["tokens_short_head"] += short + (len(token_ids) - n)
             # Keyed by every token; lookups drop pad ids on both sides (a pad id can be a real EOS).
-            store[tuple(prompt_ids + token_ids)] = (ids, logps)
+            key = tuple(prompt_ids + token_ids)
+            if key in store and store_contexts[key] != context:
+                ambiguous.add(key)
+            store[key] = (ids, logps)
+            store_contexts[key] = context
             _STATE.stats["recorded"] += 1
+    stored = len(store)
     if store:
         # A training lookup closes the rollout; generate calls before the next one join it.
         if _STATE.consumed_since_record or not _STATE.rollouts or _STATE.calls_in_rollout >= _MAX_RECORD_CALLS:
             _STATE.rollout_id += 1
-            _STATE.rollouts[_STATE.rollout_id] = {"raw": {}, "index": {}, "prompts": {}}
+            _STATE.rollouts[_STATE.rollout_id] = {"raw": {}, "index": {}, "prompts": {}, "contexts": {}, "ambiguous": set()}
             _STATE.consumed_since_record = False
             _STATE.calls_in_rollout = 0
         _STATE.calls_in_rollout += 1
         rollout = next(reversed(_STATE.rollouts.values()))
+        seen = rollout["contexts"]
+        for key, context in store_contexts.items():
+            if key in seen and seen[key] != context:
+                ambiguous.add(key)
+            seen[key] = context
+        _STATE.stats["records_ambiguous"] += len(ambiguous - rollout["ambiguous"])
+        rollout["ambiguous"] |= ambiguous
         rollout["raw"].update(store)
+        for key in store:
+            if key in rollout["ambiguous"]:
+                del rollout["raw"][key]
+                stored -= 1
         rollout["index"].clear()
         rollout["prompts"].clear()
         while len(_STATE.rollouts) > _MAX_ROLLOUTS:
             _STATE.rollouts.popitem(last = False)
-    return len(store)
+    return stored
 
 
 def _raise_logprobs(params, k):
@@ -432,6 +505,7 @@ def wrap_vllm_generate_topk(llm, k):
             params = args[1]
         if params is not None:
             asked = _raise_logprobs(params, k)
+        prompts = kwargs["prompts"] if "prompts" in kwargs else (args[0] if args else None)
         try:
             outputs = generate(*args, **kwargs)
         finally:
@@ -439,7 +513,7 @@ def wrap_vllm_generate_topk(llm, k):
                 _lower_logprobs(params, asked, k)
         outputs_list = outputs if isinstance(outputs, (list, tuple)) else [outputs]
         try:
-            record_rollout_topk(outputs_list, k)
+            record_rollout_topk(outputs_list, k, _multimodal_contexts(prompts, len(outputs_list)))
         except Exception as error:
             warnings.warn(f"Unsloth: score centering could not record the sampler top-k head: {error}")
         try:

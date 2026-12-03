@@ -3825,6 +3825,13 @@ def grpo_score_centering_k(trainer, loss_kwargs, rollout_logps_as_old = False, k
             and loss_kwargs.get("vllm_importance_sampling_correction", False):
         reason = ("with the vLLM importance-sampling correction needs bypass mode "
                   "(UNSLOTH_GRPO_ROLLOUT_LOGPROBS_AS_OLD=1), so the head and the sampled token share one weight")
+    if reason is None and getattr(trainer, "use_vllm", False):
+        # The estimator takes vLLM's head as the policy's own q before truncation; penalties, logit bias,
+        # structured decoding or another temperature change it before vLLM records the head.
+        blockers = grpo_truncated_support_blockers(trainer)
+        if blockers:
+            reason = ("needs the vLLM sampler's q to be the policy's own distribution, but the rollouts use "
+                      + ", ".join(blockers))
     if reason is None:
         return k
     if not getattr(trainer, "_unsloth_score_centering_off_warned", False):
@@ -4774,6 +4781,17 @@ def grpo_accumulated_loss(
                     input_ids, logits_to_keep, _sc_k, trainer.processing_class.pad_token_id,
                 )
         if not _sc_k and os.environ.get("UNSLOTH_GRPO_SCORE_CENTERING", "0").strip().lower() not in ("", "0", "false", "off", "no"):
+            if not (kwargs.get("loss_type", "grpo") == "reinforce" and getattr(trainer, "use_vllm", False)) \
+                    and not getattr(trainer, "_unsloth_score_centering_off_warned", False):
+                # grpo_score_centering_k warns for its own refusals; it does not run here.
+                from unsloth_zoo.log import logger as _zoo_logger
+                _zoo_logger.warning(
+                    "Unsloth: UNSLOTH_GRPO_SCORE_CENTERING is set, but score centering needs loss_type = "
+                    f"\"reinforce\" with vLLM rollouts (use_vllm = True); this run has loss_type = "
+                    f"{kwargs.get('loss_type', 'grpo')!r}, use_vllm = {getattr(trainer, 'use_vllm', False)}. "
+                    "Score centering is off for this run."
+                )
+                trainer._unsloth_score_centering_off_warned = True
             # Centering is off for this loss: stop the generate wrapper recording heads nobody reads.
             from unsloth_zoo.score_centering import pause_score_centering_record as _sc_pause
             _sc_pause()
