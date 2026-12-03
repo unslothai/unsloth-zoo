@@ -150,3 +150,62 @@ def test_compiled_forward_templates_read_head_metadata_without_weight():
     assert "self.lm_head.weight.requires_grad" not in source
     assert "lm_head_on_old_cuda_arch(self.lm_head.weight)" not in source
     assert "lm_head_weight_meta(self.lm_head).requires_grad" in source
+
+
+def _untrained_token_ids(head_factory):
+    from datasets import Dataset
+    from transformers import PretrainedConfig, PreTrainedModel
+    from unsloth_zoo.tokenizer_utils import fix_untrained_tokens
+
+    vocab, dim = 24, 8
+
+    class Cfg(PretrainedConfig):
+        model_type = "unsloth-test-packed-untrained"
+
+    class Model(PreTrainedModel):
+        config_class = Cfg
+
+        def __init__(self, config, table):
+            super().__init__(config)
+            self.embed_tokens = torch.nn.Embedding(vocab, dim)
+            self.lm_head = head_factory(table)
+
+        def get_input_embeddings(self):
+            return self.embed_tokens
+
+        def get_output_embeddings(self):
+            return self.lm_head
+
+    class Tokenizer:
+        bos_token = eos_token = unk_token = sep_token = pad_token = cls_token = mask_token = None
+        chat_template = None
+        all_special_ids = []
+        def __len__(self): return vocab
+        def convert_tokens_to_ids(self, x): return None
+        def convert_ids_to_tokens(self, ids): return [f"<t{i}>" for i in ids]
+        def decode(self, ids): return " ".join(f"<t{i}>" for i in ids)
+
+    torch.manual_seed(0)
+    table = torch.randn(vocab, dim)
+    table[[20, 21]] = 0.0
+    table[[17, 18]] = table[3].clone()  # repeated rows, flagged only where the embedding is untrained too
+    model = Model(Cfg(_name_or_path = "test/packed-untrained"), table)
+    with torch.no_grad():
+        model.embed_tokens.weight.normal_()
+        model.embed_tokens.weight[[17, 18, 20, 21, 22]] = 0.0
+    ds = Dataset.from_dict({"input_ids": [[1, 17, 18, 20, 21, 22]]})
+    with pytest.raises(ValueError, match = "Untrained tokens") as error:
+        fix_untrained_tokens(model, Tokenizer(), ds)
+    import ast, re
+    return sorted(ast.literal_eval(re.search(r"token ids are \[(\[.*?\])\]", str(error.value)).group(1)))
+
+
+def test_fix_untrained_tokens_packed_head_flags_the_dense_rows_without_reading_weight():
+    def dense(table):
+        head = torch.nn.Linear(table.shape[1], table.shape[0], bias = False)
+        head.weight = torch.nn.Parameter(table.clone(), requires_grad = False)
+        return head
+
+    expected = _untrained_token_ids(dense)
+    assert expected == [17, 18, 20, 21]
+    assert _untrained_token_ids(PackedHead) == expected

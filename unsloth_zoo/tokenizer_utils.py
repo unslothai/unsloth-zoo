@@ -28,7 +28,6 @@ import inspect
 import numpy as np
 import itertools
 import datasets
-from unsloth_zoo.fused_losses.packed_head import lm_head_weight_meta, packed_lm_head
 import re
 
 from .log import logger
@@ -596,6 +595,7 @@ def fix_untrained_tokens(model, tokenizer, train_dataset, IGNORED_TOKENIZER_NAME
     # for composite models (Qwen3-Omni), and remote code can declare a signature
     # that cannot be called (stepfun-ai/Step-3.7-Flash).
     embeddings, lm_head = _get_embedding_modules(model)
+    from unsloth_zoo.fused_losses.packed_head import lm_head_weight_meta, packed_lm_head
     # A packed LM head (GGUF output.weight kept in its blocks) is frozen and never decoded whole: only the rows the
     # input embedding flags are decoded, to check them.
     packed_head = packed_lm_head(lm_head) is not None
@@ -653,7 +653,9 @@ def fix_untrained_tokens(model, tokenizer, train_dataset, IGNORED_TOKENIZER_NAME
     lm_head_matrix   = lm_head_matrix  [:min_size]
     embedding_free = _storage_free(embedding_matrix)
     if packed_head:
-        lm_head_free = _storage_free(lm_head._parameters.get("weight_packed", lm_head_matrix))
+        # Only the packed storage can be a pipeline stand-in; lm_head_matrix above is one by construction.
+        packed_storage = getattr(lm_head, "_parameters", {}).get("weight_packed", None)
+        lm_head_free = packed_storage is not None and _storage_free(packed_storage)
     else:
         lm_head_free = _storage_free(lm_head_matrix)
     split = _per_stage_pipeline(model)
