@@ -14,9 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""model.push_to_hub_merged(repo_id) on MLX saves into ./<repo_id>; files already there (an earlier
-training output_dir or export) must stay out of the upload. An explicit save_directory is uploaded whole.
-mlx/loader.py and mlx/utils.py import mlx, so they are read with ast."""
+"""mlx/loader.py and mlx/utils.py are read with ast, not imported, because importing them pulls in mlx."""
 
 import ast
 import fnmatch
@@ -93,8 +91,8 @@ def _leftovers(folder):
     (folder / "checkpoint-500").mkdir(parents = True)
     (folder / "checkpoint-500" / "optimizer.pt").write_text("private")
     (folder / "model-q4_k_m[old].gguf").write_text("earlier export")
-    (folder / "config.json").write_text("{}")  # rewritten by this push: must be uploaded
-    (folder / "chat_template.jinja").write_text("t")  # sidecar a re-save skips: must be uploaded
+    (folder / "config.json").write_text("{}")
+    (folder / "chat_template.jinja").write_text("t")  # re-save skips existing sidecars: old mtime, still uploaded
     old = 1_000_000_000_000_000_000
     for p in folder.rglob("*"):
         if p.is_file():
@@ -106,7 +104,7 @@ def test_implicit_push_uploads_only_this_push(monkeypatch, tmp_path):
     _leftovers(tmp_path / "me" / "model")
     model = types.SimpleNamespace(weights = "w", _tokenizer = object())
     method(model, "me/model")
-    method(model, "me/model", commit_message = "custom")  # upload_folder branch
+    method(model, "me/model", commit_message = "custom")
     assert len(uploads) == 2
     for got in uploads:
         assert got == {"model.safetensors.index.json", "model.safetensors", "config.json", "chat_template.jinja"}, got

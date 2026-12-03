@@ -20360,8 +20360,7 @@ def push_to_hub_merged(
                 out[os.path.relpath(path, save_directory).replace(os.sep, "/")] = (st.st_mtime_ns, st.st_size)
         return out
 
-    # _always_save: the folder was not chosen by the caller (it is ./<repo_id>), so files already in it (an earlier
-    # save, export or training output_dir) are not this push's; snapshot them and upload only what this push wrote.
+    # Implicit ./<repo_id> folder: snapshot what it already holds so the upload below can leave those files out.
     before_save = _stamps() if _always_save else None
     if _always_save or not (save_directory / "model.safetensors.index.json").exists():
         save_merged_model(model, tokenizer, save_directory)
@@ -20417,8 +20416,7 @@ def push_to_hub_merged(
     upload_filter = {}
     if before_save is not None:
         import glob
-        # Keep top-level sidecars too: _copy_source_sidecars skips a target that already exists, so this save's
-        # tokenizer / template files can be the earlier copies. Weights, GGUFs and subfolders stay out.
+        # Keep top-level sidecars: _copy_source_sidecars skips existing targets, so they can be old copies.
         upload_filter["allow_patterns"] = sorted(
             glob.escape(rel) for rel, stamp in _stamps().items()
             if before_save.get(rel) != stamp
