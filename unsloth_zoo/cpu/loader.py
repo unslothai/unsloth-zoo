@@ -1227,7 +1227,15 @@ class FastCPUModel:
         if use_4bit and not user_quantization and kwargs.get("config") is None \
                 and not _PREQUANTIZED_SUFFIX.search(model_name) and quant_method is None:
             # A pre-quantized repo was picked to download less; its 16-bit base would be a new download.
-            size = _prefer_16bit_weights(model_name, dtype, token, revision, trust_remote_code, **probe_kwargs)
+            # One process only: ranks reading their own free RAM could load different weights (DDP then fails).
+            size = None
+            if _multi_process():
+                if os.environ.get("UNSLOTH_CPU_LOAD_IN_4BIT", "").strip().lower() not in ("1", "true", "yes", "on"):
+                    _print("load_in_4bit = True keeps 4-bit (NF4) weights with several training processes: each "
+                           "reads its own free RAM and could pick different weights. load_in_4bit = False loads "
+                           "16-bit weights, which train faster on CPU.")
+            else:
+                size = _prefer_16bit_weights(model_name, dtype, token, revision, trust_remote_code, **probe_kwargs)
             if size is not None:
                 _print(f"load_in_4bit = True, but loading 16-bit weights instead: they fit in RAM "
                        f"({size / 1024 ** 3:.2f} GB of {available_ram() / 1024 ** 3:.0f} GB free) and train faster than "
