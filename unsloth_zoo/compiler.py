@@ -3437,7 +3437,7 @@ def create_standalone_class(
     # again, causing "got multiple values for argument 'use_cache'".
     keys = list(parameters.keys())
     values = list(parameters.values())
-    # Only forward names the stock definition has: 5.18's PLE forward lacks **kwargs; forwarding them raised NameError.
+    # Skip *args/**kwargs and defaulted names the stock definition lacks (5.18's PLE forward has no **kwargs; forwarding raised NameError).
     emitted = (
         _def_parameter_names(patched_forward_info[1], variadic = True)
         if patched_forward_info
@@ -3459,7 +3459,6 @@ def create_standalone_class(
             and cache_value.get(key, key) not in emitted
             and value.default is not inspect.Parameter.empty
         ):
-            # Not in the stock definition: the replacement's own default applies.
             continue
         else:
             forwarding_parts.append(f"{key}={cache_value.get(key, key)}")
