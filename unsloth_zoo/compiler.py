@@ -3223,17 +3223,21 @@ def _unwrap_undecorated_method(func, owner_qualname):
 pass
 
 
-def _def_parameter_names(source):
-    """Parameter names of the first `def` header in source (header only, so a cut-off body still parses)."""
+def _def_parameter_names(source, variadic = False):
+    """Parameter names of the first `def` header in source (header only, so a cut-off body still parses).
+    `variadic` adds the `*args` / `**kwargs` names; None when the header does not parse."""
     match = re.search(r"def\s+\w+\s*\([^)]*\)[^:]*:", source)
     if match is None:
-        return ()
+        return None if variadic else ()
     try:
         node = ast.parse(textwrap.dedent(match.group(0)).strip() + " pass").body[0]
     except SyntaxError:
-        return ()
+        return None if variadic else ()
     args = node.args
-    return tuple(a.arg for a in (*args.posonlyargs, *args.args, *args.kwonlyargs))
+    names = tuple(a.arg for a in (*args.posonlyargs, *args.args, *args.kwonlyargs))
+    if variadic:
+        names += tuple(a.arg for a in (args.vararg, args.kwarg) if a is not None)
+    return names
 pass
 
 
@@ -3434,15 +3438,32 @@ def create_standalone_class(
     # again, causing "got multiple values for argument 'use_cache'".
     keys = list(parameters.keys())
     values = list(parameters.values())
+    # A patched forward runs under the stock definition: it can only pass on names that definition has. The
+    # replacement takes `**kwargs` a newer transformers passes (Qwen4ExpTextPLELayer on 5.25); 5.18's stock PLE
+    # forward has none, and forwarding them anyway raised NameError: name 'kwargs' is not defined.
+    emitted = (
+        _def_parameter_names(patched_forward_info[1], variadic = True)
+        if patched_forward_info
+        else None
+    )
     forwarding_parts = []
     for j, (key, value) in enumerate(zip(keys, values)):
         value_str = str(value)
+        if value_str.startswith("*") and emitted is not None and key not in emitted:
+            continue
         if value_str.startswith("**"):
             forwarding_parts.append("**" + key)
         elif value_str.startswith("*"):
             forwarding_parts.append("*" + key)
         elif key == "self":
             forwarding_parts.append("self")
+        elif (
+            emitted is not None
+            and cache_value.get(key, key) not in emitted
+            and value.default is not inspect.Parameter.empty
+        ):
+            # Not in the stock definition: the replacement's own default applies.
+            continue
         else:
             forwarding_parts.append(f"{key}={cache_value.get(key, key)}")
     pass
