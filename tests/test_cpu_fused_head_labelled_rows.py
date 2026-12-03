@@ -1,0 +1,114 @@
+# Unsloth Zoo - Utilities for Unsloth
+# Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as published
+# by the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+"""TRL >= 1.18's fused LM head (DPO, KTO, GRPO, RLOO) scores only labelled positions on Triton devices and every
+position elsewhere. On CPU the prompt and padding rows went through the LM head and were discarded; the CPU backend
+now scores only the labelled rows, with the same log-probs and gradients."""
+
+import os
+import sys
+
+import pytest
+import torch
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _tiny_qwen3 import tiny_snapshot  # noqa: E402
+
+
+def _trl_utils():
+    trl_utils = pytest.importorskip("trl.trainer.utils")
+    if not hasattr(trl_utils, "add_fused_lm_head") or not hasattr(trl_utils, "_use_triton"):
+        pytest.skip("this TRL's fused LM head has no labelled-row compaction switch (TRL < 1.18)")
+    return trl_utils
+
+
+def _original(fn):
+    while getattr(fn, "_unsloth_cpu_compact", False):
+        fn = fn.__wrapped__
+    return fn
+
+
+def test_cpu_and_mps_compact_accelerators_unchanged(monkeypatch):
+    trl_utils = _trl_utils()
+    from unsloth_zoo.cpu import ops
+    original = _original(trl_utils._use_triton)
+    monkeypatch.setattr(trl_utils, "_use_triton", original)
+    assert ops.patch_trl_fused_lm_head() is True
+    assert ops.patch_trl_fused_lm_head() is True
+    patched = trl_utils._use_triton
+    assert patched.__wrapped__ is original  # wrapped once
+    assert patched(torch.device("cpu")) and patched(torch.device("mps"))
+    for device in ("cuda", "xpu", "meta"):
+        assert patched(torch.device(device)) == original(torch.device(device))
+    # Kill switch: TRL's own choice stays.
+    monkeypatch.setattr(trl_utils, "_use_triton", original)
+    monkeypatch.setenv("UNSLOTH_CPU_COMPACT_HEAD_ROWS", "0")
+    ops.patch_trl_fused_lm_head()
+    assert trl_utils._use_triton is original
+
+
+@pytest.mark.parametrize("outputs", [("log_probs",), ("log_probs", "entropy")])
+def test_fused_head_scores_only_labelled_rows_with_identical_results(monkeypatch, outputs):
+    trl_utils = _trl_utils()
+    from transformers import AutoModelForCausalLM
+    from unsloth_zoo.cpu import ops
+    original = _original(trl_utils._use_triton)
+    monkeypatch.setattr(trl_utils, "_use_triton", original)
+    monkeypatch.delenv("UNSLOTH_CPU_COMPACT_HEAD_ROWS", raising = False)
+    assert ops.patch_trl_fused_lm_head() is True
+    compact = trl_utils._use_triton
+    rows = []
+    scorer = ops.cpu_chunked_log_probs
+
+    def counting(hidden, *args, **kwargs):
+        rows.append(hidden.shape[0])
+        return scorer(hidden, *args, **kwargs)
+
+    monkeypatch.setattr(ops, "cpu_chunked_log_probs", counting)
+    torch.manual_seed(0)
+    model = AutoModelForCausalLM.from_pretrained(tiny_snapshot(), dtype = torch.float32)
+    trl_utils.add_fused_lm_head(model, outputs = outputs)
+    # GRPO-shaped: prompt rows unlabelled, completions of different lengths (padding unlabelled too).
+    ids = torch.randint(5, model.config.vocab_size - 5, (3, 14))
+    attention = torch.ones_like(ids)
+    attention[1, 11:] = 0
+    attention[2, 8:] = 0
+    labels = ids.masked_fill(attention == 0, -100)
+    labels[:, :6] = -100
+    mask = labels[:, 1:] != -100
+
+    def run(use_triton):
+        monkeypatch.setattr(trl_utils, "_use_triton", use_triton)
+        model.zero_grad(set_to_none = True)
+        rows.clear()
+        out = model(input_ids = ids, attention_mask = attention, labels = labels, fused_lm_head = True)
+        loss = -(out.log_probs * mask).sum()
+        if "entropy" in outputs:
+            loss = loss + (out.entropy * mask).sum()
+        loss.backward()
+        grads = {n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None}
+        return list(rows), out, grads
+
+    rows_all, out_all, grads_all = run(original)
+    rows_kept, out_kept, grads_kept = run(compact)
+    assert sum(rows_all) == mask.numel() and sum(rows_kept) == int(mask.sum()) < mask.numel()
+    assert torch.equal(out_kept.log_probs[mask], out_all.log_probs[mask])
+    assert torch.count_nonzero(out_kept.log_probs[~mask]) == 0
+    if "entropy" in outputs:
+        assert torch.equal(out_kept.entropy[mask], out_all.entropy[mask])
+    assert grads_kept.keys() == grads_all.keys() and len(grads_all) > 0
+    for name in grads_all:
+        torch.testing.assert_close(grads_kept[name], grads_all[name], rtol = 0, atol = 1e-6, msg = name)

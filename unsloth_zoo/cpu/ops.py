@@ -638,6 +638,25 @@ def _trl_logprob_contract(kernel):
     return names, 5 + sum(_TRL_LOGPROB_EXTRA_ARGS.get(name, 0) for name in extra), known
 
 
+def _score_labelled_rows_only(trl_utils):
+    """TRL >= 1.18's fused head scores only labelled positions where Triton runs and every position elsewhere (fixed
+    tile shapes for Neuron), so on CPU every prompt and padding row went through the LM head and was thrown away
+    (GRPO: 2552 rows for 746 completion tokens). The CPU / MPS torch path has no tile shapes: score only labelled rows
+    there too. Same log-probs and gradients, bitwise. `_use_triton` in trl.trainer.utils only picks that compaction;
+    TRL's kernels keep their own copy, so their Triton-or-torch choice is unchanged."""
+    original = getattr(trl_utils, "_use_triton", None)
+    if original is None or getattr(original, "_unsloth_cpu_compact", False) \
+            or os.environ.get("UNSLOTH_CPU_COMPACT_HEAD_ROWS", "1") == "0":
+        return
+
+    @functools.wraps(original)
+    def _use_triton(device):
+        return getattr(device, "type", None) in ("cpu", "mps") or original(device)
+
+    _use_triton._unsloth_cpu_compact = True
+    trl_utils._use_triton = _use_triton
+
+
 def patch_trl_fused_lm_head():
     """TRL 1.x SFTTrainer always computes loss through a fused LM head whose Triton kernel is None without Triton, so
     CPU training and evaluate() fail; keep it on CUDA/XPU, route other devices to cpu_chunked_log_probs. Idempotent.
@@ -649,6 +668,7 @@ def patch_trl_fused_lm_head():
     if not hasattr(trl_utils, "_ChunkedLogProbFunction"):
         return False  # TRL without the fused head: nothing to route.
     kernel = trl_utils._ChunkedLogProbFunction
+    _score_labelled_rows_only(trl_utils)
     if getattr(kernel, "_unsloth_cpu_dispatch", False):
         return True
     names, n_outputs, known = _trl_logprob_contract(kernel)
