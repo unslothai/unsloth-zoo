@@ -426,11 +426,17 @@ if _HAS_TRITON:
                 best_i = tl.where(take, bi, best_i)
                 best = tl.where(take, br, best)
             m_new = tl.maximum(m, bm)
-            r = tl.exp(m - m_new)
-            e = tl.exp(z - m_new)
+            # A block of only -inf logits (masked vocabulary) so far leaves m_new = -inf: exp(-inf + inf) is NaN.
+            m_e = tl.where(m_new > -float("inf"), m_new, 0.0)
+            r = tl.exp(m - m_e)
+            e = tl.exp(z - m_e)
             if WANT_ENT:
                 shift = tl.where(s + sb > 0, (m - m_new) * (s + sb), 0.0)
-                a = r * (a + shift) + tl.sum(tl.where(ok, e * (z - m_new), 0.0), axis = 0)
+                # A -inf logit has p = 0 and adds 0 to sum p log p: log p is clamped to the most negative float
+                # (0 * -inf would be NaN). Finite logits keep their bits (a tl.where on z here changes the vocab-split
+                # kernel's last bit).
+                lz = tl.maximum(z - m_e, -3.4028234663852886e38)
+                a = r * (a + shift) + tl.sum(tl.where(ok, e * lz, 0.0), axis = 0)
             if WANT_LSSP:
                 q = q * r * r + tl.sum(e * e, axis = 0)
             # s skips the target's block (sb holds it); its other classes are added back after the sweep.
@@ -515,11 +521,17 @@ if _HAS_TRITON:
                 best_i = tl.where(take, bi, best_i)
                 best = tl.where(take, br, best)
             m_new = tl.maximum(m, bm)
-            r = tl.exp(m - m_new)
-            e = tl.exp(z - m_new)
+            # A block of only -inf logits (masked vocabulary) so far leaves m_new = -inf: exp(-inf + inf) is NaN.
+            m_e = tl.where(m_new > -float("inf"), m_new, 0.0)
+            r = tl.exp(m - m_e)
+            e = tl.exp(z - m_e)
             if WANT_ENT:
                 shift = tl.where(s + sb > 0, (m - m_new) * (s + sb), 0.0)
-                a = r * (a + shift) + tl.sum(tl.where(ok, e * (z - m_new), 0.0), axis = 0)
+                # A -inf logit has p = 0 and adds 0 to sum p log p: log p is clamped to the most negative float
+                # (0 * -inf would be NaN). Finite logits keep their bits (a tl.where on z here changes the vocab-split
+                # kernel's last bit).
+                lz = tl.maximum(z - m_e, -3.4028234663852886e38)
+                a = r * (a + shift) + tl.sum(tl.where(ok, e * lz, 0.0), axis = 0)
             if WANT_LSSP:
                 q = q * r * r + tl.sum(e * e, axis = 0)
             es = tl.sum(e, axis = 0)
@@ -587,7 +599,9 @@ if _HAS_TRITON:
             # The (ms - m) * ss shift uses each split's full sum: add the target back to its own split.
             aa = tl.load(p + 2 * stride_k, mask = okk, other = 0.0)
             st = tl.where(valid & (k == tgt_c // split_cols), tl.exp(zt - ms), 0.0)
-            a = tl.sum(w * (aa + tl.where(okk, (ms - m) * (ss + st), 0.0)), axis = 0)
+            # A split of only -inf logits has ms = -inf, w = 0 and ss = 0: its shift is 0, not -inf * 0.
+            dm = tl.where(ms > -float("inf"), ms - m, 0.0)
+            a = tl.sum(w * (aa + tl.where(okk, dm * (ss + st), 0.0)), axis = 0)
         s = _fl_row_stats(row, valid, zt, m, s, a, exact_ptr, logp_ptr, lse_ptr, ent_ptr, lpt_ptr, inv_t, scale, cap,
                           HAS_SCALE, HAS_CAP, HAS_EXACT, WANT_ENT)
         if WANT_SUM:
@@ -630,6 +644,9 @@ if _HAS_TRITON:
             ge = tl.where(valid, tl.load(ge_ptr + row).to(tl.float32), 0.0)
             ent = tl.load(ent_ptr + row)
             ct -= ge * pt * (lpt + ent)
+            # A -inf target logit (p_t = 0, 1 - p_t = 1) gets no entropy term instead of 0 * -inf = NaN. The fallback is
+            # its own product, not ct: select(c, ct, ct - y) folds into ct - select(c, 0, y) and changes the FMAs.
+            ct = tl.where(lpt == -float("inf"), g * (smooth_keep + smooth_each), ct)
         for start in range(0, n_cols, BLOCK):
             offs = start + cols
             ok = offs < n_cols
@@ -658,6 +675,9 @@ if _HAS_TRITON:
             dz = g * (smooth_each - p)
             if HAS_ENT_GRAD:
                 dz -= ge * p * (z - lse + ent)
+                # A -inf logit (p = 0) gets no entropy gradient, not 0 * -inf = NaN. The fallback is its own product
+                # (g * each = g * (each - 0)): selecting the pre-update dz would fold and change the FMAs.
+                dz = tl.where(z == -float("inf"), g * smooth_each, dz)
             dz = tl.where(offs + col0 == tgt, ct, dz)
             dz = dz * inv_t * d
             tl.store(dz_row + offs, dz.to(dz_ptr.dtype.element_ty), mask = ok)
