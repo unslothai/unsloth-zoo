@@ -426,11 +426,15 @@ if _HAS_TRITON:
                 best_i = tl.where(take, bi, best_i)
                 best = tl.where(take, br, best)
             m_new = tl.maximum(m, bm)
-            r = tl.exp(m - m_new)
-            e = tl.exp(z - m_new)
+            # Only -inf logits so far leave m_new = -inf, and exp(-inf + inf) is NaN.
+            m_e = tl.where(m_new > -float("inf"), m_new, 0.0)
+            r = tl.exp(m - m_e)
+            e = tl.exp(z - m_e)
             if WANT_ENT:
                 shift = tl.where(s + sb > 0, (m - m_new) * (s + sb), 0.0)
-                a = r * (a + shift) + tl.sum(tl.where(ok, e * (z - m_new), 0.0), axis = 0)
+                # p = 0 times a clamped log p is 0, not 0 * -inf (a tl.where on z moves the split kernel's last bit).
+                lz = tl.maximum(z - m_e, -3.4028234663852886e38)
+                a = r * (a + shift) + tl.sum(tl.where(ok, e * lz, 0.0), axis = 0)
             if WANT_LSSP:
                 q = q * r * r + tl.sum(e * e, axis = 0)
             # s skips the target's block (sb holds it); its other classes are added back after the sweep.
@@ -515,11 +519,15 @@ if _HAS_TRITON:
                 best_i = tl.where(take, bi, best_i)
                 best = tl.where(take, br, best)
             m_new = tl.maximum(m, bm)
-            r = tl.exp(m - m_new)
-            e = tl.exp(z - m_new)
+            # Only -inf logits so far leave m_new = -inf, and exp(-inf + inf) is NaN.
+            m_e = tl.where(m_new > -float("inf"), m_new, 0.0)
+            r = tl.exp(m - m_e)
+            e = tl.exp(z - m_e)
             if WANT_ENT:
                 shift = tl.where(s + sb > 0, (m - m_new) * (s + sb), 0.0)
-                a = r * (a + shift) + tl.sum(tl.where(ok, e * (z - m_new), 0.0), axis = 0)
+                # p = 0 times a clamped log p is 0, not 0 * -inf (a tl.where on z moves the split kernel's last bit).
+                lz = tl.maximum(z - m_e, -3.4028234663852886e38)
+                a = r * (a + shift) + tl.sum(tl.where(ok, e * lz, 0.0), axis = 0)
             if WANT_LSSP:
                 q = q * r * r + tl.sum(e * e, axis = 0)
             es = tl.sum(e, axis = 0)
@@ -529,7 +537,9 @@ if _HAS_TRITON:
             sb = sb * r + tl.where(inb, es, 0.0)
             m = m_new
         if here:
-            s += _fl_block_others(x_row, bias_ptr, c0 + ((tgt - c0) // BLOCK) * BLOCK, c1, tgt, m, inv_t, scale, cap,
+            # A -inf target in an all -inf split: m = -inf, its other logits add 0.
+            m_o = tl.where(m > -float("inf"), m, 0.0)
+            s += _fl_block_others(x_row, bias_ptr, c0 + ((tgt - c0) // BLOCK) * BLOCK, c1, tgt, m_o, inv_t, scale, cap,
                                   cols, HAS_BIAS, HAS_SCALE, HAS_CAP)
         # part[k, split, row]: m, s (without the target), a, q, tot, best, best_i (float: < 2^24 columns), target logit
         p = part_ptr + (split0 + split) * n_rows + row
@@ -586,8 +596,10 @@ if _HAS_TRITON:
         if WANT_ENT:
             # The (ms - m) * ss shift uses each split's full sum: add the target back to its own split.
             aa = tl.load(p + 2 * stride_k, mask = okk, other = 0.0)
-            st = tl.where(valid & (k == tgt_c // split_cols), tl.exp(zt - ms), 0.0)
-            a = tl.sum(w * (aa + tl.where(okk, (ms - m) * (ss + st), 0.0)), axis = 0)
+            st = tl.where(valid & (k == tgt_c // split_cols) & (ms > -float("inf")), tl.exp(zt - ms), 0.0)
+            # An all -inf split (ms = -inf, w = ss = 0) shifts by 0, not -inf * 0.
+            dm = tl.where(ms > -float("inf"), ms - m, 0.0)
+            a = tl.sum(w * (aa + tl.where(okk, dm * (ss + st), 0.0)), axis = 0)
         s = _fl_row_stats(row, valid, zt, m, s, a, exact_ptr, logp_ptr, lse_ptr, ent_ptr, lpt_ptr, inv_t, scale, cap,
                           HAS_SCALE, HAS_CAP, HAS_EXACT, WANT_ENT)
         if WANT_SUM:
@@ -630,6 +642,8 @@ if _HAS_TRITON:
             ge = tl.where(valid, tl.load(ge_ptr + row).to(tl.float32), 0.0)
             ent = tl.load(ent_ptr + row)
             ct -= ge * pt * (lpt + ent)
+            # -inf target: no entropy term. Its own product: selecting ct folds into ct - select(c, 0, y), moving FMAs.
+            ct = tl.where(lpt == -float("inf"), g * (smooth_keep + smooth_each), ct)
         for start in range(0, n_cols, BLOCK):
             offs = start + cols
             ok = offs < n_cols
@@ -658,6 +672,8 @@ if _HAS_TRITON:
             dz = g * (smooth_each - p)
             if HAS_ENT_GRAD:
                 dz -= ge * p * (z - lse + ent)
+                # -inf logit (p = 0): no entropy grad. Its own product: selecting the pre-update dz moves FMAs.
+                dz = tl.where(z == -float("inf"), g * smooth_each, dz)
             dz = tl.where(offs + col0 == tgt, ct, dz)
             dz = dz * inv_t * d
             tl.store(dz_row + offs, dz.to(dz_ptr.dtype.element_ty), mask = ok)
