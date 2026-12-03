@@ -1,0 +1,133 @@
+# Unsloth Zoo - Utilities for Unsloth
+# Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as published
+# by the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+"""Per-expert NVFP4 checkpoints whose experts Unsloth keeps packed are planned at their packed bytes, not bf16."""
+
+import json
+import os
+
+import pytest
+import torch
+
+pytest.importorskip("compressed_tensors")
+pytest.importorskip("accelerate")
+pytest.importorskip("safetensors")
+transformers = pytest.importorskip("transformers")
+# transformers 5 fuses the experts into 3-D stacks; 4.x keeps per-expert Linears its quantizer already sizes.
+pytestmark = pytest.mark.skipif(int(transformers.__version__.split(".")[0]) < 5, reason = "transformers 4.x")
+
+from safetensors.torch import save_file
+
+from unsloth_zoo import device_map_planner as planner
+from unsloth_zoo.block_swap import swap_indices
+
+L, E, H, I, V = 12, 8, 256, 128, 512
+# Per expert: gate and up (I x H), down (H x I); codes are two per byte, fp8 scales one per 16, one fp32 global each.
+CODES = E * 3 * I * H // 2
+KEPT = E * 3 * I * H // 16 + E * 3 * 4
+PACKED = CODES + KEPT
+
+
+def _write(path, experts = E, fmt = "nvfp4"):
+    config = {
+        "architectures": ["OlmoeForCausalLM"], "model_type": "olmoe", "hidden_size": H, "intermediate_size": I,
+        "num_attention_heads": 4, "num_key_value_heads": 4, "num_hidden_layers": L, "num_experts": E,
+        "num_experts_per_tok": 2, "vocab_size": V, "max_position_embeddings": 512, "tie_word_embeddings": False,
+        "torch_dtype": "bfloat16",
+        "quantization_config": {
+            "quant_method": "compressed-tensors", "format": "nvfp4-pack-quantized",
+            "quantization_status": "compressed", "ignore": ["lm_head", "re:.*self_attn.*", "re:.*mlp.gate$"],
+            "config_groups": {"group_0": {
+                "targets": ["Linear"], "format": "nvfp4-pack-quantized",
+                "weights": {"num_bits": 4, "type": "float", "symmetric": True, "strategy": "tensor_group",
+                            "group_size": 16, "dynamic": False, "observer": "minmax",
+                            "scale_dtype": "torch.float8_e4m3fn"},
+            }},
+        },
+    }
+    with open(os.path.join(path, "config.json"), "w") as f:
+        json.dump(config, f)
+    tensors = {}
+    for layer in range(L):
+        for e in range(experts):
+            for proj, (n, k) in (("gate_proj", (I, H)), ("up_proj", (I, H)), ("down_proj", (H, I))):
+                base = f"model.layers.{layer}.mlp.experts.{e}.{proj}"
+                if fmt == "nvfp4":
+                    tensors[base + ".weight_packed"] = torch.zeros(n, k // 2, dtype = torch.uint8)
+                    tensors[base + ".weight_scale"] = torch.zeros(n, k // 16, dtype = torch.float8_e4m3fn)
+                    tensors[base + ".weight_global_scale"] = torch.ones(1, dtype = torch.float32)
+                else:  # 16-bit experts: nothing for the packed loader to keep
+                    tensors[base + ".weight"] = torch.zeros(n, k, dtype = torch.bfloat16)
+    save_file(tensors, os.path.join(path, "model.safetensors"))
+    return str(path)
+
+
+def _layer_sizes(path):
+    model, quantizer, _ = planner.build_meta_model(path, dtype = torch.bfloat16)
+    sizes = planner._compute_module_sizes(model, quantizer)
+    return model, quantizer, sizes
+
+
+def test_packed_experts_are_charged_their_checkpoint_bytes(tmp_path):
+    model, quantizer, sizes = _layer_sizes(_write(tmp_path))
+    stacks = planner._packed_stack_bytes(model)
+    assert len(stacks) == 2 * L
+    experts = model.model.layers[0].mlp.experts
+    assert sizes["model.layers.0.mlp.experts"] == PACKED
+    assert sum(kept for _, kept in stacks.values()) == L * KEPT
+    # Everything outside the experts is unchanged: the 16-bit size less the 16-bit stacks plus the packed bytes.
+    dense = sum(p.numel() * p.element_size() for p in experts.parameters())
+    assert dense == E * 3 * I * H * 2
+    os.environ["UNSLOTH_PACKED_EXPERTS"] = "0"
+    try:
+        _, _, plain = _layer_sizes(str(tmp_path))
+    finally:
+        del os.environ["UNSLOTH_PACKED_EXPERTS"]
+    assert plain["model.layers.0.mlp.experts"] == dense
+    assert sizes[""] == plain[""] - L * (dense - PACKED)
+
+
+def test_swapped_layers_keep_their_scales_resident(tmp_path):
+    model, quantizer, sizes = _layer_sizes(_write(tmp_path))
+    plan = planner.plan_block_swap(
+        model = model, hf_quantizer = quantizer, max_memory = {0: int(sizes[""] * 0.7)},
+        reserve_bytes = 0, safety_bytes = 0, headroom_bytes = 0, placement = "spread",
+    )
+    assert 0 < plan.layers < L
+    swapped = swap_indices(L, plan.layers, "spread")
+    assert plan.swapped_bytes == sum(sizes[f"model.layers.{i}"] - KEPT for i in swapped)
+
+
+def test_auto_offloads_fewer_layers_than_at_16_bit(tmp_path):
+    path = _write(tmp_path)
+    model, quantizer, sizes = _layer_sizes(path)
+    budget = {0: int(sizes[""] * 1.05)}
+    packed = planner.plan_block_swap(model = model, hf_quantizer = quantizer, max_memory = budget, reserve_bytes = 0)
+    os.environ["UNSLOTH_PACKED_EXPERTS"] = "0"
+    try:
+        model16, q16, _ = _layer_sizes(path)
+        dense = planner.plan_block_swap(model = model16, hf_quantizer = q16, max_memory = budget, reserve_bytes = 0)
+    finally:
+        del os.environ["UNSLOTH_PACKED_EXPERTS"]
+    assert packed.layers == 0 < dense.layers
+
+
+@pytest.mark.parametrize("case", ["missing_expert", "16bit_experts"])
+def test_experts_the_loader_would_not_pack_stay_16_bit(tmp_path, case):
+    path = _write(tmp_path, experts = E - 1) if case == "missing_expert" else _write(tmp_path, fmt = "bf16")
+    model, _, sizes = _layer_sizes(path)
+    assert planner._packed_stack_bytes(model) == {}
+    assert sizes["model.layers.0.mlp.experts"] == E * 3 * I * H * 2
