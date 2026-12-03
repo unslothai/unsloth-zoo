@@ -14,9 +14,8 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""copy_ into a packed NVFP4 stack refuses a source whose global scale convention (divide / multiply) or global
-shape differs: a detached snapshot shares the stack's tensors but keeps its own mode, and a reshaped global is a new
-tensor, so either copy left the snapshot decoding with stale scales. Same-convention copies still update it."""
+"""copy_ into a packed NVFP4 stack refuses another global scale mode or shape (a detached snapshot would decode stale
+scales); same-convention copies still update the snapshot."""
 
 import pytest
 import torch
@@ -53,5 +52,4 @@ def test_other_global_convention_or_shape_is_refused(change):
     before = snapshot.dequantize().clone()
     with pytest.raises(RuntimeError, match = "different layouts"):
         param.copy_(src)
-    # nothing was half copied: the stack and its snapshot still decode alike
     assert torch.equal(param.dequantize(), before) and torch.equal(snapshot.dequantize(), before)

@@ -431,9 +431,8 @@ class _PackedExpertParam(torch.nn.Parameter):
             )
         if src.packed_transposed != self.packed_transposed or src.packed_scales.shape != self.packed_scales.shape \
                 or src._layout() != self._layout() or src._global_layout() != self._global_layout():
-            # Same bytes can be different encodings (IQ4_NL vs Q4_0 blocks), so compare _layout() too. The global
-            # scale convention and shape as well: a detached snapshot shares these tensors but keeps its own mode,
-            # and a reshaped global would be a new tensor, so either would leave the snapshot decoding stale scales.
+            # Same bytes can be different encodings (IQ4_NL vs Q4_0 blocks). A new global mode or shape would leave a
+            # detached snapshot (shares the tensors, keeps its own mode) decoding stale scales.
             raise RuntimeError(f"Unsloth: {self.packed_format} expert stacks with different layouts cannot be copied")
         torch.Tensor.copy_(self, src, non_blocking = non_blocking)
         # Copy in place when possible: a detached snapshot shares these tensors and must see the new scales.
