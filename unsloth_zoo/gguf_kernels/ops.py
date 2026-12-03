@@ -464,6 +464,9 @@ def _linear_impl(x, packed, ggml_type, shape, bias, trans_b):
     if M > 0 and _fused_ok(x, ggml_type) and (gemv or (M <= _fused_max_rows(x.device, ggml_type) and x.dtype != torch.float32)):
         try:
             x2 = x2.contiguous()
+            # The kernels read the bias at unit stride: a strided view (bias[::2]) would add the wrong elements.
+            if bias is not None:
+                bias = bias.contiguous()
             out = torch.empty((M, outer), dtype = x.dtype, device = x.device)
             with torch.cuda.device(x.device):
                 if gemv:
