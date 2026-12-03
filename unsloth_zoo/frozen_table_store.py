@@ -1598,16 +1598,13 @@ def bind_frozen_tables(
             module.bind(store)
             module.checkpoint_suffixes = suffixes
             module.checkpoint_extras = extras
-            if extras and not _fp8_weights_kept(quantizer if quantizer is not None else getattr(model, "hf_quantizer", None)):
-                # A dequantized FP8 load (no GPU, or compute capability below 8.9) saves its config without
-                # quantization_config: fp8 shards + weight_scale would reload as unscaled rows.
-                module.full_save_decoded = "weight"
-            else:
-                module.full_save_decoded = None
+            # transformers attaches model.hf_quantizer only after the weights are loaded.
+            load_quantizer = quantizer if quantizer is not None else getattr(model, "hf_quantizer", None)
+            # A dequantized FP8 load saves no quantization_config: fp8 shards + weight_scale would reload unscaled.
+            module.full_save_decoded = "weight" if extras and not _fp8_weights_kept(load_quantizer) else None
             after_bind = getattr(module, "after_bind", None)
             if after_bind is not None:
-                # The load's quantizer: transformers attaches model.hf_quantizer only after the weights are loaded.
-                after_bind(model, set(planes), quantizer if quantizer is not None else getattr(model, "hf_quantizer", None))
+                after_bind(model, set(planes), load_quantizer)
             bound[name] = store
     return bound
 
