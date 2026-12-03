@@ -20348,7 +20348,21 @@ def push_to_hub_merged(
 
     save_directory = Path(save_directory)
 
-    # _always_save: the folder was not chosen by the caller, so an existing save in it may be an earlier model.
+    def _stamps():
+        out = {}
+        for root, _dirs, files in os.walk(save_directory):
+            for name in files:
+                path = os.path.join(root, name)
+                try:
+                    st = os.stat(path)
+                except OSError:
+                    continue
+                out[os.path.relpath(path, save_directory).replace(os.sep, "/")] = (st.st_mtime_ns, st.st_size)
+        return out
+
+    # _always_save: the folder was not chosen by the caller (it is ./<repo_id>), so files already in it (an earlier
+    # save, export or training output_dir) are not this push's; snapshot them and upload only what this push wrote.
+    before_save = _stamps() if _always_save else None
     if _always_save or not (save_directory / "model.safetensors.index.json").exists():
         save_merged_model(model, tokenizer, save_directory)
 
@@ -20400,6 +20414,17 @@ def push_to_hub_merged(
         except Exception as exc:
             print(f"Unsloth: Could not set tags in model card ({exc}); continuing.")
 
+    upload_filter = {}
+    if before_save is not None:
+        import glob
+        # Keep top-level sidecars too: _copy_source_sidecars skips a target that already exists, so this save's
+        # tokenizer / template files can be the earlier copies. Weights, GGUFs and subfolders stay out.
+        upload_filter["allow_patterns"] = sorted(
+            glob.escape(rel) for rel, stamp in _stamps().items()
+            if before_save.get(rel) != stamp
+            or ("/" not in rel and os.path.splitext(rel)[1] in _MODEL_SIDECAR_SUFFIXES)
+        )
+
     # upload_large_folder resumes and chunks multi-GB merges but drops commit_message, commit_description and create_pr; use upload_folder when any is set.
     if _caller_wants_commit_metadata:
         try:
@@ -20411,6 +20436,7 @@ def push_to_hub_merged(
                 commit_description=commit_description,
                 create_pr=create_pr,
                 revision=revision,
+                **upload_filter,
             )
         except (AttributeError, TypeError) as exc:
             # Refuse to fall back to upload_large_folder, which cannot preserve commit_message, commit_description or create_pr.
@@ -20427,6 +20453,7 @@ def push_to_hub_merged(
                 repo_id=repo_id,
                 repo_type="model",
                 revision=revision,
+                **upload_filter,
             )
     else:
         try:
@@ -20435,6 +20462,7 @@ def push_to_hub_merged(
                 repo_id=repo_id,
                 repo_type="model",
                 revision=revision,
+                **upload_filter,
             )
         except (AttributeError, TypeError):
             api.upload_folder(
@@ -20445,6 +20473,7 @@ def push_to_hub_merged(
                 commit_description=commit_description,
                 create_pr=create_pr,
                 revision=revision,
+                **upload_filter,
             )
     print(f"Unsloth: Pushed to https://huggingface.co/{repo_id}")
 
