@@ -1683,10 +1683,10 @@ def _qwen4_rows(rows, dtype = mx.bfloat16):
 _needs_stream = pytest.mark.skipif(decode._qwen4_stream_kernels() is None, reason = "requires the pinned stream plan")
 
 
-def _stream_read(dtype = mx.bfloat16, combine = True, lowrank = 160, hidden_size = 2560, down = (4, 32), up = None, inject = None):
+def _stream_read(dtype = mx.bfloat16, combine = True, lowrank = 160, hidden_size = 2560, down = (4, 32), up = None, inject = None, quant = None):
     module = qwen4.Qwen4ExpGatedResidual(SimpleNamespace(hidden_size = hidden_size, hc_count = 4, hc_lowrank = lowrank, rms_norm_eps = 1e-6), use_combine = combine)
     module.update(nn.utils.tree_map(lambda x: mx.random.normal(x.shape) * 0.1, module.parameters()))
-    module.set_dtype(dtype); up, inject = up or down, inject or down
+    module.set_dtype(dtype); down = quant or down; up, inject = up or down, inject or down
     module.input_mix_weight_down = module.input_mix_weight_down.to_quantized(group_size = down[1], bits = down[0])
     module.input_mix_weight_up = module.input_mix_weight_up.to_quantized(group_size = up[1], bits = up[0])
     if combine: module.block_inject_weight = module.block_inject_weight.to_quantized(group_size = inject[1], bits = inject[0])
@@ -1695,15 +1695,20 @@ def _stream_read(dtype = mx.bfloat16, combine = True, lowrank = 160, hidden_size
 
 @_needs_qwen4
 @_needs_stream
-@pytest.mark.parametrize("dtype, fold, rows", [(mx.bfloat16, False, 3), (mx.bfloat16, True, 9), (mx.float16, False, 9), (mx.float16, True, 3)])
-def test_qwen4_stream_reads_keep_row_and_fold_arithmetic(dtype, fold, rows, monkeypatch):
+# (8, 64) with lowrank 256 is a whole qmv_fast block for the up projection.
+@pytest.mark.parametrize("dtype, fold, rows, lowrank, quant", [
+    (mx.bfloat16, False, 3, 160, (4, 32)), (mx.bfloat16, True, 9, 160, (4, 32)), (mx.float16, False, 9, 160, (4, 32)),
+    (mx.float16, True, 3, 160, (4, 32)), (mx.bfloat16, False, 9, 256, (8, 64))])
+def test_qwen4_stream_reads_keep_row_and_fold_arithmetic(dtype, fold, rows, lowrank, quant, monkeypatch):
     mx.random.seed(82)
-    module = _stream_read(dtype); kernels = decode._qwen4_stream_kernels(); seen = []
+    module = _stream_read(dtype, lowrank = lowrank, quant = quant); kernels = decode._qwen4_stream_kernels(); seen = []
     monkeypatch.setattr(decode, "_QWEN4_STREAM_VERDICTS", {})
     def observed(**kw):
         out = kernels[0](**kw); seen.append(out); return out
     monkeypatch.setattr(decode, "_qwen4_stream_kernels", lambda: (observed, kernels[1]))
     x = mx.random.normal((1, rows, 10240)).astype(dtype)
+    if lowrank == 256:
+        x = _qwen4_spread_row(27, dtype, 1.5, rows, 10240)
     branch, weights = (mx.random.normal((1, rows, 2560)) * 30).astype(dtype), (mx.random.normal((1, rows, 4)) * 2).astype(dtype)
     plan = decode._qwen4_decode_plan(qwen4, module, fold)
     if fold:
@@ -1721,10 +1726,10 @@ def test_qwen4_stream_reads_keep_row_and_fold_arithmetic(dtype, fold, rows, monk
     assert decode._qwen4_stream_matches(module, normed, parts)
     summed = parts[:, 0] + parts[:, 1] + parts[:, 2] + parts[:, 3]
     activate, mix, gate = qwen4._qwen4_hyper_pointwise(4, 2560)
-    act = activate(summed[:, :160].astype(dtype))
+    act = activate(summed[:, :lowrank].astype(dtype))
     up = mx.concatenate([module.input_mix_weight_up(act[i:i + 1]) for i in range(rows)]).reshape(x.shape)
     _equal(actual[0], mix(up, normed))
-    _equal(actual[2], gate(summed[:, 160:].astype(dtype)).reshape(actual[2].shape))
+    _equal(actual[2], gate(summed[:, lowrank:].astype(dtype)).reshape(actual[2].shape))
     singles = [plan.bounded(module, x[:, i:i + 1], (branch[:, i:i + 1], weights[:, i:i + 1], x[:, i:i + 1]) if fold else None) for i in range(rows)]
     _assert_same(actual, tuple(mx.concatenate([out[j] for out in singles], axis = 1) for j in range(3)))
 
@@ -1777,11 +1782,11 @@ def test_qwen4_stream_scope_uses_admission_and_keeps_native_fallback(monkeypatch
             assert (actual is expected) is admitted
 
 
-def _qwen4_spread_row(key, dtype, spread):
+def _qwen4_spread_row(key, dtype, spread, rows = 1, width = 5120):
     # Values over a wide range, so a projection summed in another order rounds differently (keys found by search).
     k1, k2, k3 = mx.random.split(mx.random.key(key), 3)
-    scale = mx.exp(2 * mx.random.normal((1, 1, 1), key = k2) + spread * mx.random.normal((1, 1, 5120), key = k3))
-    return (mx.random.normal((1, 1, 5120), key = k1) * scale).astype(dtype)
+    scale = mx.exp(2 * mx.random.normal((1, rows, 1), key = k2) + spread * mx.random.normal((1, rows, width), key = k3))
+    return (mx.random.normal((1, rows, width), key = k1) * scale).astype(dtype)
 
 
 def _logged_decode_kernels(monkeypatch, log, shift = 0):
@@ -1797,7 +1802,8 @@ def _logged_decode_kernels(monkeypatch, log, shift = 0):
 
 @_needs_qwen4
 @pytest.mark.parametrize("dtype, bits, group_size, lowrank, combine", [
-    (mx.bfloat16, 4, 32, 160, True), (mx.float16, 8, 64, 192, True), (mx.float16, 8, 64, 192, False)])
+    (mx.bfloat16, 4, 32, 160, True), (mx.float16, 8, 64, 192, True), (mx.float16, 8, 64, 192, False),
+    (mx.bfloat16, 8, 64, 256, True), (mx.bfloat16, 4, 32, 512, True)])   # up projections MLX runs as qmv_fast
 def test_qwen4_decode_read_matches_mlx_vlm_bitwise(dtype, bits, group_size, lowrank, combine, monkeypatch):
     mx.random.seed(0)
     module, forward = _qwen4_read(combine, lowrank, bits, group_size, dtype), qwen4._QWEN4_BATCH_INVARIANT_FORWARD
@@ -1880,10 +1886,10 @@ def test_qwen4_ordered_decode_projects_each_row_and_partial_tile_bitwise(dtype, 
 
 @_needs_qwen4
 @pytest.mark.parametrize("reason", [
-    "switch", "body", "patched", "outside", "differs", "aligned", "quad", "child", "override", "linear",
+    "switch", "body", "patched", "outside", "differs", "quad", "child", "override", "linear",
     "foreign", "late", "rebound", "lora", "dtype", "verified", "relinear", "lane", "dense", "ordered"])
 def test_qwen4_decode_read_steps_aside(reason, monkeypatch, caplog):
-    module = _qwen4_read(lowrank = {"aligned": 512, "quad": 128}.get(reason, 160))
+    module = _qwen4_read(lowrank = {"quad": 128}.get(reason, 160))
     other, forward = _qwen4_read(), qwen4._QWEN4_BATCH_INVARIANT_FORWARD
     x = _qwen4_rows(1, mx.float16 if reason == "dtype" else mx.bfloat16)   # "dtype": not the plan's
     if reason == "body":

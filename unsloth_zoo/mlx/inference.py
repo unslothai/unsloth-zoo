@@ -1771,7 +1771,8 @@ def _qwen4_decode_kernels():
             constexpr int results = 4;
             constexpr int pack_factor = get_pack_factor<BITS, 32>();
             constexpr int bytes_per_pack = get_bytes_per_pack<BITS, 32>();
-            constexpr int values_per_thread = pack_factor;
+            constexpr int packs = FAST && BITS > 2 ? 2 : 1;   // qmv_fast's two packs per thread for a whole-block K
+            constexpr int values_per_thread = pack_factor * packs;
             constexpr int block_size = values_per_thread * 32;
             constexpr int scale_step_per_thread = GS / values_per_thread;
             constexpr int in_vec_size_w = K * bytes_per_pack / pack_factor;
@@ -1779,12 +1780,12 @@ def _qwen4_decode_kernels():
             thread float x_thread[values_per_thread];
             thread float result[results] = {0};
             const int out_row = h * G + i0;
-            const device uint8_t* ws = (const device uint8_t*)wu + out_row * in_vec_size_w + lane * bytes_per_pack;
+            const device uint8_t* ws = (const device uint8_t*)wu + out_row * in_vec_size_w + lane * packs * bytes_per_pack;
             const device T* sc = su + out_row * in_vec_size_g + lane / scale_step_per_thread;
             const device T* bi = bu + out_row * in_vec_size_g + lane / scale_step_per_thread;
             const device T* xp = act + lane * values_per_thread;
             int k = 0;
-            for (; k < K - block_size; k += block_size) {
+            for (; k < (FAST ? K : K - block_size); k += block_size) {
                 float sum = load_vector<T, float, values_per_thread, BITS>(xp, x_thread);
                 for (int r = 0; r < results; r++) {
                     auto wl = (const device uint8_t*)(ws + r * in_vec_size_w);
@@ -2101,7 +2102,8 @@ def _qwen4_stream_kernels():
             constexpr int results = 4;
             constexpr int pack_factor = get_pack_factor<BITS, 32>();
             constexpr int bytes_per_pack = get_bytes_per_pack<BITS, 32>();
-            constexpr int values_per_thread = pack_factor;
+            constexpr int packs = FAST && BITS > 2 ? 2 : 1;   // qmv_fast's two packs per thread for a whole-block K
+            constexpr int values_per_thread = pack_factor * packs;
             constexpr int block_size = values_per_thread * 32;
             constexpr int scale_step_per_thread = GS / values_per_thread;
             constexpr int in_vec_size_w = K * bytes_per_pack / pack_factor;
@@ -2109,12 +2111,12 @@ def _qwen4_stream_kernels():
             thread float x_thread[values_per_thread];
             thread float result[results] = {0};
             const int out_row = h * G + i0;
-            const device uint8_t* ws = (const device uint8_t*)wu + out_row * in_vec_size_w + lane * bytes_per_pack;
+            const device uint8_t* ws = (const device uint8_t*)wu + out_row * in_vec_size_w + lane * packs * bytes_per_pack;
             const device T* sc = su + out_row * in_vec_size_g + lane / scale_step_per_thread;
             const device T* bi = bu + out_row * in_vec_size_g + lane / scale_step_per_thread;
             const threadgroup T* xp = act + lane * values_per_thread;
             int k = 0;
-            for (; k < K - block_size; k += block_size) {
+            for (; k < (FAST ? K : K - block_size); k += block_size) {
                 float sum = load_vector_tg<T, float, values_per_thread, BITS>(xp, x_thread);
                 for (int r = 0; r < results; r++) {
                     auto wl = (const device uint8_t*)(ws + r * in_vec_size_w);
@@ -2193,7 +2195,7 @@ def _qwen4_stream_plan(module, tables, inject):
     inv_n, epsilon = _qwen4_scalar(1.0 / g, mx.float32), _qwen4_scalar(norm.eps, mx.float32)
     sigmoid, inv_streams = _qwen4_table(mx.sigmoid, dtype), _qwen4_scalar(1.0 / streams, dtype)
     up_template = [("T", dtype), ("G", g), ("STREAMS", streams), ("K", lr), ("GS", u.group_size),
-                   ("BITS", u.bits), ("INJECT", inject)]
+                   ("BITS", u.bits), ("INJECT", inject), ("FAST", _qwen4_qmv(u, True))]
 
     def launch(module, x, folded):
         rows = x.size // x.shape[-1]
@@ -2258,7 +2260,8 @@ def _qwen4_decode_plan(language, module, fold = False):
     group, streams = module.hidden_size, module.hc_count
     # Same reduction bounds as prefill; the normalized streams must fit 32 KB of threadgroup memory.
     if (module.training or type(norm).__call__ is not language.Qwen4ExpRMSNorm.__call__
-            or not _qwen4_qmv(down, True) or not _qwen4_qmv(up, False) or up.scales.dtype != down.scales.dtype
+            or not _qwen4_qmv(down, True) or not (_qwen4_qmv(up, False) or _qwen4_qmv(up, True))
+            or up.scales.dtype != down.scales.dtype
             or not 1 < streams <= 8 or not 1024 < group <= 4096 or group % 128 or streams * group > 12288
             or norm.group_size != group or norm.weight.shape != (streams * group,)
             or down.weight.shape[1] * 32 // down.bits != streams * group
@@ -2274,7 +2277,7 @@ def _qwen4_decode_plan(language, module, fold = False):
     norm_template = [("T", dtype), ("G", group), ("STREAMS", streams), ("GS", down.group_size),
                      ("BITS", down.bits), ("NSG", simdgroups), ("LR", lowrank)]
     mix_template = [("T", dtype), ("G", group), ("STREAMS", streams), ("K", lowrank), ("GS", up.group_size),
-                    ("BITS", up.bits)]
+                    ("BITS", up.bits), ("FAST", _qwen4_qmv(up, True))]
     inject = combine and _qwen4_inject_qmv(module.block_inject_weight, streams, streams * group, dtype)
     fold = fold and inject
     gate_table = _qwen4_table(injection_gate, dtype) if inject else None
