@@ -3003,3 +3003,48 @@ def test_vision_preference_plan_is_excluded_from_eager_fallback_refetch():
     assert trainer_module._eager_refetchable(text)
     assert not trainer_module._eager_refetchable(vision)
     assert not trainer_module._eager_refetchable(FiniteVisionKTOBatchPlan.__new__(FiniteVisionKTOBatchPlan))
+
+
+def test_qwen4_exp_ngram_table_gathers_on_device_while_training_as_upstream(monkeypatch):
+    """qwen4_exp's sharded n-gram table picks shards from ids read on the host, which mx.compile refuses; while training
+    it gathers on device with the same result bit for bit, so the family trains compiled."""
+    _skip_if_mlx_core_was_replaced()
+    from types import SimpleNamespace
+
+    language = pytest.importorskip("mlx_vlm.models.qwen4_exp.language")
+    import unsloth_zoo.mlx.compile as mc
+    from unsloth_zoo.mlx.compile import MLXVLMCompilePolicy, resolve_training_compile
+
+    native = getattr(language.ShardedEmbedding.__call__, "_unsloth_native", language.ShardedEmbedding.__call__)   # an earlier load may have patched it
+    monkeypatch.setattr(language.ShardedEmbedding, "__call__", native)
+    monkeypatch.setattr(mc, "_PATCHED_ARCHES", set(mc._PATCHED_ARCHES))
+    mx.random.seed(0)
+    # Uneven shards; one head's ids start mid-shard and another's span several shards.
+    table = language.ShardedEmbedding(100, 8, 7)
+    ranges = ((0, 31), (31, 70), (70, 100))
+    edges = [[i for edge in table.shard_offsets for i in (edge - 1, edge) if low <= i < high] for low, high in ranges]
+    ids = mx.stack([mx.concatenate([mx.array(edge), mx.random.randint(low, high, (26 - len(edge),))])
+                    for edge, (low, high) in zip(edges, ranges)], axis=-1).reshape(2, 13, 3).astype(mx.int64)
+    expected = native(table, ids)
+    owner = SimpleNamespace(ngram_embedding=table, ngram_heads_offsets=mx.array([0, 31, 70]),
+                            ngram_heads_vocab_sizes=mx.array([31, 39, 30]))
+    mc.prepare_sharded_ngram_tables(SimpleNamespace(modules=lambda: [owner]))
+    assert vars(table)["_unsloth_column_ranges"] == ranges
+
+    mc._runtime_patch_primitive_installers()["qwen4_exp_ngram_compile_runtime"]()
+    table.train()
+    gathered = mx.compile(lambda indices: table(indices))
+    for _ in range(2):   # with each head's ranges, then over every shard
+        actual = gathered(ids)
+        assert actual.dtype == expected.dtype and mx.array_equal(actual, expected)
+        vars(table).pop("_unsloth_column_ranges", None)
+        gathered = mx.compile(lambda indices: table(indices))
+    table.eval()
+    with pytest.raises(ValueError, match = "eval"):   # inference keeps upstream's host read
+        mx.compile(lambda indices: table(indices))(ids)
+
+    model = type("Model", (), {"__module__": "mlx_vlm.models.qwen4_exp.qwen4_exp"})()
+    model.config = SimpleNamespace(model_type="qwen4_moe", text_config=SimpleNamespace(ple_storage=None))
+    assert resolve_training_compile(model, policy=MLXVLMCompilePolicy(mode="best_effort")).enabled
+    model.config.text_config.ple_storage = {"manifest": "ple/manifest.json"}   # disk rows go through NumPy
+    assert not resolve_training_compile(model, policy=MLXVLMCompilePolicy(mode="best_effort")).enabled
