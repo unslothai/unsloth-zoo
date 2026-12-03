@@ -727,6 +727,18 @@ def _restore_raw_weights(b):
         p.data = t
 
 
+def _own_slot_weights(b):
+    """Each of resident block b's weights out of its pool slot into its own storage on the same card (all copies
+    first, then rebind). No room for the copy: the weights keep viewing the slot, as before."""
+    try:
+        out = [p.data.clone() for p in b.params]
+    except torch.cuda.OutOfMemoryError:
+        return
+    for p, t in zip(b.params, out):
+        p.data = t
+    b.slot = None
+
+
 class _GraphUse:
     __slots__ = ("__weakref__",)
 
@@ -2691,6 +2703,9 @@ class BlockSwap:
         self._slab_views = {}
         with _no_inference_mode():
             for b in self.blocks:
+                if b.resident and getattr(b, "slot", None) is not None:
+                    # torch.save refuses weights of several dtypes viewing one uint8 slot arena.
+                    _own_slot_weights(b)
                 if not b.resident:
                     if getattr(b, "disk", None) is not None:
                         for p, t in zip(b.params, b.disk_views(b.devices[0])):
