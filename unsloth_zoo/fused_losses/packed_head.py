@@ -87,18 +87,34 @@ def _vocab_chunk(n_rows, vocab_size, hidden_size, dtype, device):
     return max(1, min(chunk, vocab_size))
 
 
-def _transform(z, multiply, divide, softcap):
+def _chunk_softmax(z, local, m, s, t, multiply: float, divide: float, softcap: float, need_grad: bool, out_dtype):
+    """One vocabulary chunk of float32 logits `z`: the online log-sum-exp update, the target logit, and (training)
+    exp(z - new max) times the softcap derivative in z's input dtype for the hidden-state gradient. One compiled
+    graph, so the chunk is read twice (max, then exp / sum / cast) instead of once per eager op."""
     if multiply:
         z = z * multiply
     if divide:
         z = z / divide
     if softcap:
         z = torch.tanh(z / softcap) * softcap
-    return z
+    width = z.shape[1]
+    inside = (local >= 0) & (local < width)
+    t = torch.where(inside, z.gather(1, local.clamp(0, width - 1).unsqueeze(1)).squeeze(1), t)
+    new_m = torch.maximum(m, z.amax(1))
+    alpha = torch.exp(m - new_m)
+    e = torch.exp(z - new_m.unsqueeze(1))
+    s = s * alpha + e.sum(1)
+    if not need_grad:
+        return None, new_m, s, t, alpha
+    if softcap:
+        e = e * (1.0 - (z / softcap) ** 2)
+    return e.to(out_dtype), new_m, s, t, alpha
 
 
 def _packed_head_pass(head, hidden, targets, dtype, chunk, multiply, divide, softcap, need_grad):
     """(per-row log-sum-exp, per-row target logit, d(sum of row losses)/d hidden in float32 or None)."""
+    from unsloth_zoo.fused_losses.fused_linear import _addmm_fp32, _mm_fp32
+
     n, H = hidden.shape
     V = int(head.out_features)
     device = hidden.device
@@ -109,20 +125,14 @@ def _packed_head_pass(head, hidden, targets, dtype, chunk, multiply, divide, sof
     for start in range(0, V, chunk):
         stop = min(V, start + chunk)
         weight = head.unsloth_decode_rows(start, stop, dtype)
-        z = _transform(torch.matmul(hidden, weight.t()).float(), multiply, divide, softcap)
-        local = targets - start
-        inside = (local >= 0) & (local < stop - start)
-        t = torch.where(inside, z.gather(1, local.clamp(0, stop - start - 1).unsqueeze(1)).squeeze(1), t)
-        new_m = torch.maximum(m, z.amax(1))
-        alpha = torch.exp(m - new_m)
-        e = torch.exp(z - new_m.unsqueeze(1))
-        s = s * alpha + e.sum(1)
-        m = new_m
+        z = _mm_fp32(hidden, weight.t())
+        e, m, s, t, alpha = _chunked_logprob._run(
+            "packed_head_chunk", _chunk_softmax, z, targets - start, m, s, t, multiply, divide, softcap, need_grad, dtype,
+        )
+        del z
         if need_grad:
-            if softcap:
-                e = e * (1.0 - (z / softcap) ** 2)
-            del z
-            acc.mul_(alpha.unsqueeze(1)).add_(torch.matmul(e.to(dtype), weight).float())
+            acc.mul_(alpha.unsqueeze(1))
+            _addmm_fp32(acc, e, weight)
         del e, weight
     lse = m + torch.log(s)
     grad = None
