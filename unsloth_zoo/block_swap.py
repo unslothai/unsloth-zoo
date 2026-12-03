@@ -2786,20 +2786,41 @@ class BlockSwap:
             left = getattr(_ADAPTER_SAVE, "left", None)
             host = None if (b.compressed() or b.disk is not None) else b.host
             use_placeholders = left is not None and host is None
-            own = {}
+            own, renamed = {}, []
+
+            def host_value(p, idx, packed):
+                nonlocal host
+                if use_placeholders:
+                    left.add(id(b.empties[idx]))
+                    return b.empties[idx]
+                if host is None:
+                    host = b.host_views()
+                if not packed:
+                    return _own_storage(host[idx])
+                value = own.get(idx)
+                if value is None:
+                    value = own[idx] = _packed_value(p, _own_storage(host[idx]))
+                return value
+
             for name, p in module.named_parameters(remove_duplicate = False):
                 idx = b.index.get(id(p))
-                if idx is not None and prefix + name in state_dict:
-                    if use_placeholders:
-                        value = b.empties[idx]
-                        left.add(id(value))
-                    else:
-                        if host is None:
-                            host = b.host_views()
-                        value = own.get(idx)
-                        if value is None:
-                            value = own[idx] = _packed_value(p, _own_storage(host[idx]))
-                    state_dict[prefix + name] = value
+                if idx is None:
+                    continue
+                if prefix + name in state_dict:
+                    state_dict[prefix + name] = host_value(p, idx, True)
+                else:
+                    renamed.append((p.data, p, idx))
+            if not renamed:
+                return
+            # A child's own state_dict hook ran first and saved p's data under another key (DeepSeek-V4.1's packed
+            # experts write `<prefix>gate_up_blocks`): that value is the evicted placeholder or a reused slot view.
+            for key, v in list(state_dict.items()):
+                if not key.startswith(prefix) or not isinstance(v, torch.Tensor):
+                    continue
+                for data, p, idx in renamed:
+                    if v.is_set_to(data):
+                        state_dict[key] = host_value(p, idx, type(v) is type(p))
+                        break
         return hook
 
     def _load_state_dict(self, i):
