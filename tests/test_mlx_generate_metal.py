@@ -4988,11 +4988,13 @@ def test_joint_gdn_inputs_preserve_packed_and_scalar_reader_bits(monkeypatch, ro
 
 @metal_only
 def test_repacked_simd_readers_and_cache_writers_check_their_source(monkeypatch):
-    with monkeypatch.context() as simd_only:
-        simd_only.setattr(matmul.nax, "nax_available", lambda: False)
-        with patch.object(matmul, "lane_packed_simd_qmms", wraps = matmul.lane_packed_simd_qmms) as simd:
-            matmul.probe_lane_packed()
-        assert simd.call_count
+    # The probe's int8 check builds MetalPerformancePrimitives kernels, which paravirtual GPUs and pre-26.2 wheels cannot.
+    if _apple_gpu() and matmul.nax._stock_nax_kernels():
+        with monkeypatch.context() as simd_only:
+            simd_only.setattr(matmul.nax, "nax_available", lambda: False)
+            with patch.object(matmul, "lane_packed_simd_qmms", wraps = matmul.lane_packed_simd_qmms) as simd:
+                matmul.probe_lane_packed()
+            assert simd.call_count
     p, q = _packed_pair(64, mx.float16, k = 1024)
     x = mx.random.normal((1, 1024), key = mx.random.key(1)).astype(q.dtype)
     with patch.object(matmul, "lane_unpack", side_effect = AssertionError("restored a one-row operand")):
