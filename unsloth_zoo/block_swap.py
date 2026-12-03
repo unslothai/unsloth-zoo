@@ -709,8 +709,7 @@ def _swappable(module):
 
 
 def _own_storage(t):
-    """`t` (a host-arena view) over its own storage, covering only its bytes and no copy: torch.save would otherwise
-    write the whole arena and refuse views of one storage with different dtypes; safetensors would see the sharing."""
+    """View of `t` on its own storage: torch.save would write the whole arena; safetensors would see the sharing."""
     if t.device.type != "cpu" or t.numel() == 0 or not t.is_contiguous():
         return t
     try:
@@ -1329,7 +1328,6 @@ def _swapped_blocks_of(params):
 
 @contextmanager
 def swapped_weights_resident(module):
-    """Fetch the swapped blocks holding `module`'s weights for direct reads; no-op without offload_layers."""
     held = []
     try:
         for sw, b in _swapped_blocks_of(module.parameters()):
@@ -1345,7 +1343,6 @@ def swapped_weights_resident(module):
 
 
 def remove_block_swaps(model):
-    """Uninstall offload_layers controllers holding `model`'s weights, so merge_and_unload can add new parameters."""
     found = {id(sw): sw for sw, _ in _swapped_blocks_of(model.parameters())}
     for sw in found.values():
         sw.remove()
@@ -2526,7 +2523,6 @@ class BlockSwap:
             x.register_hook(_opaque(peak))
 
     def _hook_state(self, i, layer):
-        # Evicted weights are empty: state_dict reads the host copy, load writes it; load hooks sit on each module.
         self.handles.append(layer._register_state_dict_hook(self._state_dict(i)))
         for m in layer.modules():
             if any(p is not None and id(p) in self.blocks[i].index for p in m._parameters.values()):
@@ -2557,8 +2553,7 @@ class BlockSwap:
 
     def _load_state_dict(self, i):
         def hook(module, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs):
-            # A plain load refuses evicted placeholders, and a write into a resident slot is lost at its next eviction:
-            # write the host copy and the live slot instead, then hand torch `p` so its own copy is a no-op.
+            # Plain load refuses placeholders; RAM blocks write host copy and live slot; `p` makes torch's copy a no-op.
             if i >= len(self.blocks):
                 return
             b = self.blocks[i]

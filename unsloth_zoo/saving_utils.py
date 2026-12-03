@@ -523,7 +523,6 @@ pass
 
 
 def _swapped_resident(module):
-    # Swapped base weights are 0-element placeholders between forwards; fetch the layer before reading one directly.
     try:
         from .block_swap import swapped_weights_resident
     except Exception:
@@ -5873,7 +5872,6 @@ def merge_and_overwrite_lora(
         if not getattr(model.config, "quantization_config", None):
              raise ValueError("Model does not appear to be quantized. Cannot use 'merged_4bit'.")
 
-        # merge_and_unload reads the old weights and writes new unswappable ones: restore swapped layers first.
         try:
             from .block_swap import remove_block_swaps
         except Exception:
