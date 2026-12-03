@@ -2655,7 +2655,9 @@ class BlockSwap:
                 # A packed stack's scales live on p, not in the host copy: checked here, set once the bytes are.
                 bad, companions = _companion_load(p, value, key) if value.shape == shape else (None, None)
                 if bad is not None:
+                    # `p` so torch's own copy_ (laxer on scale dtype) cannot write a resident stack.
                     error_msgs.append(bad)
+                    state_dict[key] = p
                     continue
                 errors = len(error_msgs)
                 if value.shape != shape:

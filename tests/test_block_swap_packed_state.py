@@ -173,3 +173,20 @@ def test_load_of_another_scale_layout_is_refused_and_leaves_that_stack_alone(lay
         layers.load_state_dict(bad.state_dict())
     assert torch.equal(sw.blocks[0].host[k], bytes0)
     assert torch.equal(layers[0].experts.w.packed_scales, scales0)
+
+
+def test_rejected_load_into_a_resident_stack_leaves_it_alone():
+    # The stack's own copy_ ignores scale dtype: torch's default copy must not run after the hook refuses.
+    layers = _model(0)
+    sw = _swap(layers)
+    sw.enter(0)
+    w = layers[0].experts.w
+    assert w.data.dim() == 3
+    bytes0, scales0 = w.data.clone(), w.packed_scales.clone()
+    bad = _model(10)
+    b = bad[0].experts.w
+    bad[0].experts.w = _ToyStack(b.data.clone(), packed_scales = b.packed_scales.double())
+    with pytest.raises(RuntimeError, match = "different layouts"):
+        layers.load_state_dict(bad.state_dict())
+    assert torch.equal(w.data, bytes0)
+    assert w.packed_scales.dtype == torch.float32 and torch.equal(w.packed_scales, scales0)
