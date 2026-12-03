@@ -596,8 +596,6 @@ def fix_untrained_tokens(model, tokenizer, train_dataset, IGNORED_TOKENIZER_NAME
     # that cannot be called (stepfun-ai/Step-3.7-Flash).
     embeddings, lm_head = _get_embedding_modules(model)
     from unsloth_zoo.fused_losses.packed_head import lm_head_weight_meta, packed_lm_head
-    # A packed LM head (GGUF output.weight kept in its blocks) is frozen and never decoded whole: only the rows the
-    # input embedding flags are decoded, to check them.
     packed_head = packed_lm_head(lm_head) is not None
     if embeddings is None or lm_head is None or getattr(embeddings, "weight", None) is None or \
         (not packed_head and getattr(lm_head, "weight", None) is None):
@@ -637,7 +635,7 @@ def fix_untrained_tokens(model, tokenizer, train_dataset, IGNORED_TOKENIZER_NAME
             return fix_untrained_tokens(model, tokenizer, train_dataset, IGNORED_TOKENIZER_NAMES, eps)
     embedding_matrix = embeddings.weight
     if packed_head:
-        # A stand-in with the head's shape and no storage; the flagged rows are decoded below.
+        # Zero-stride stand-in with the head's shape; the flagged rows are decoded below.
         meta = lm_head.unsloth_weight_meta()
         lm_head_matrix = torch.empty((), dtype = meta.dtype, device = meta.device).expand(
             int(lm_head.out_features), int(lm_head.in_features))
@@ -676,7 +674,7 @@ def fix_untrained_tokens(model, tokenizer, train_dataset, IGNORED_TOKENIZER_NAME
     if lm_head_free:
         indicator_untrained2 = torch.ones(min_size, dtype = torch.bool, device = lm_head_matrix.device)
     elif packed_head:
-        # The dense check below, on the rows the embedding flags (the only ones the AND keeps).
+        # Decode only the rows the embedding flags: the AND below drops the rest.
         lm_head_where = torch.where(indicator_untrained1)[0]
         rows = lm_head.unsloth_gather_rows(lm_head_where.to(meta.device)).float() if lm_head_where.numel() else \
             torch.zeros((0, lm_head_matrix.shape[1]))

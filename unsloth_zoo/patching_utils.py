@@ -873,8 +873,7 @@ def patch_model_and_tokenizer(
     except:
         return model, tokenizer
 
-    # Maybe not all models have a lm_head? A packed LM head (GGUF output.weight in its blocks) is kept as it is:
-    # its weight would decode the whole head into a new dense Linear.
+    # A packed head gets a zero-size placeholder: reading its weight would decode the whole head into a dense Linear.
     try:
         from unsloth_zoo.fused_losses.packed_head import packed_lm_head
         packed_output = packed_lm_head(model.get_output_embeddings()) is not None

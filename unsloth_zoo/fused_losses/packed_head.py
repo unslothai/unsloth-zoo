@@ -14,17 +14,9 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Cross entropy over an LM head whose weight stays packed (Unsloth's GGUF output.weight).
-
-A packed head never holds its 16-bit [V, H] weight: it decodes a range of vocabulary rows on request. The loss runs
-over vocabulary chunks with an online log-sum-exp, decoding each chunk once per step, and builds the hidden-state
-gradient in the same pass (rescaled as the running max moves), so backward only scales it. The head protocol:
-
-* `_unsloth_packed_lm_head = True`, `in_features`, `out_features`
-* `unsloth_decode_rows(start, stop, dtype)`: rows [start, stop) of the head weight, `(stop - start, H)`
-* `unsloth_gather_rows(index, dtype)`: the rows at `index` (LongTensor), `(len(index), H)`
-* `unsloth_weight_meta()`: an empty tensor with the head's compute dtype and device (metadata reads, no decode)
-"""
+"""Cross entropy over an LM head whose weight stays packed (Unsloth's GGUF output.weight). Such a head sets
+`_unsloth_packed_lm_head = True` and provides `in_features`, `out_features`, `unsloth_decode_rows(start, stop, dtype)`,
+`unsloth_gather_rows(index, dtype)` and `unsloth_weight_meta()` (an empty tensor: dtype and device, no decode)."""
 
 __all__ = [
     "PACKED_LM_HEAD_CE",
@@ -39,19 +31,14 @@ import torch
 
 from unsloth_zoo.fused_losses import chunked_logprob as _chunked_logprob
 
-# Protocol version Unsloth checks before keeping a GGUF head packed.
 PACKED_LM_HEAD_CE = 1
-# Vocabulary rows per chunk; 0 sizes it from the chunk budget (UNSLOTH_LOGPROB_CHUNK_GB, at most half the free memory).
 _VOCAB_CHUNK = int(os.environ.get("UNSLOTH_PACKED_HEAD_VOCAB_CHUNK", "0") or 0)
-_PACKED_HEAD_CE_CALLS = 0  # engagement count (tests)
-# Kwargs the vocabulary-chunked loss implements; anything else (label smoothing, a logits bias) scores the head's
-# own forward over all rows.
+_PACKED_HEAD_CE_CALLS = 0
 _SUPPORTED_KWARGS = frozenset(("ignore_index", "logit_scale_multiply", "logit_scale_divide", "logit_softcapping",
                                "n_chunks", "label_smoothing", "logits_bias"))
 
 
 def packed_lm_head(lm_head):
-    """The head when it is a packed LM head (see the module docstring), else None."""
     if lm_head is None or not getattr(lm_head, "_unsloth_packed_lm_head", False):
         return None
     if not callable(getattr(lm_head, "unsloth_decode_rows", None)):
@@ -78,7 +65,7 @@ def packed_head_supports(kwargs):
 def _vocab_chunk(n_rows, vocab_size, hidden_size, dtype, device):
     if _VOCAB_CHUNK > 0:
         return max(1, min(_VOCAB_CHUNK, vocab_size))
-    # A quarter of the dense chunked CE's logits budget, so this loss never needs more scratch than the dense one.
+    # A quarter of the dense chunked CE's logits budget.
     budget = _chunked_logprob._default_chunk_gb(device) * (1024 ** 3) / 4
     size = torch.empty((), dtype = dtype).element_size()
     # Per vocabulary column: float32 logits and the low precision exp per row, the decoded row and its decode scratch.
@@ -90,9 +77,6 @@ def _vocab_chunk(n_rows, vocab_size, hidden_size, dtype, device):
 
 
 def _chunk_softmax(z, local, m, s, t, multiply: float, divide: float, softcap: float, need_grad: bool, out_dtype):
-    """One vocabulary chunk of float32 logits `z`: the online log-sum-exp update, the target logit, and (training)
-    exp(z - new max) times the softcap derivative in z's input dtype for the hidden-state gradient. One compiled
-    graph, so the chunk is read twice (max, then exp / sum / cast) instead of once per eager op."""
     if multiply:
         z = z * multiply
     if divide:
@@ -150,8 +134,7 @@ def _packed_head_pass(head, hidden, targets, dtype, chunk, multiply, divide, sof
 
 
 class _PackedHeadCE(torch.autograd.Function):
-    """sum(lse - target logit) / divisor over the labelled rows. The hidden-state gradient is built in forward
-    (stored at `scale`, a GradScaler's, so half precision does not underflow); backward divides it back out."""
+    """Hidden gradient built in forward at GradScaler's `scale` (no half precision underflow); backward divides it out."""
 
     @staticmethod
     def forward(ctx, hidden, head, targets, divisor, scale, dtype, chunk, multiply, divide, softcap):
@@ -171,8 +154,6 @@ class _PackedHeadCE(torch.autograd.Function):
 @torch.compiler.disable
 def packed_head_ce_loss(head, hidden_states, labels, mask = None, n_items = None, shift_labels = True,
                         scaling = None, kwargs = None):
-    """unsloth_fused_ce_loss over a packed head (same shift / mask / n_items / scaling contract): only labelled rows
-    are scored, one decoded vocabulary chunk at a time."""
     global _PACKED_HEAD_CE_CALLS
     _PACKED_HEAD_CE_CALLS += 1
     kwargs = kwargs or {}

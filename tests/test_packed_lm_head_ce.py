@@ -13,9 +13,6 @@
 #
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""Packed LM head cross entropy (fused_losses.packed_head): a head that decodes vocabulary rows on request is scored
-one chunk at a time, never through its whole `weight`, and matches the dense loss and hidden-state gradient."""
-
 import pytest
 import torch
 
@@ -25,8 +22,6 @@ from unsloth_zoo.fused_losses.forward_adapter import lm_head_fake_quantize, unsl
 
 
 class PackedHead(torch.nn.Module):
-    """Protocol stand-in: rows come from a stored table, and reading `weight` fails the test."""
-
     _unsloth_packed_lm_head = True
 
     def __init__(self, table):
@@ -83,7 +78,6 @@ def test_packed_head_loss_and_grad_match_float64(monkeypatch, chunk, transform):
     loss = unsloth_fused_ce_loss(None, hidden, None, None, labels, lm_head_module = head, **transform)
     loss.backward()
     assert packed_head._PACKED_HEAD_CE_CALLS == calls + 1
-    # Every vocabulary row decoded exactly once per step.
     assert head.decoded_rows == V
     h64 = hidden.detach().double().requires_grad_()
     ref = _reference(h64, table, labels,
@@ -159,7 +153,6 @@ def test_compiled_forward_templates_read_head_metadata_without_weight():
     import inspect
 
     source = inspect.getsource(compiler)
-    # The generated CausalLM forwards read dtype / device / requires_grad through lm_head_weight_meta.
     assert "self.lm_head.weight.requires_grad" not in source
     assert "lm_head_on_old_cuda_arch(self.lm_head.weight)" not in source
     assert "lm_head_weight_meta(self.lm_head).requires_grad" in source

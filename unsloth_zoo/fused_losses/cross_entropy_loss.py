@@ -912,7 +912,7 @@ def _warn_module_head(reason):
 
 def lm_head_needs_module_forward(lm_head):
     """True when only lm_head.forward() gives the right logits: a live PEFT adapter anywhere in the head."""
-    # A packed head (GGUF output.weight kept in its blocks) is scored chunk by chunk from its own rows.
+    # A packed head has no dense weight for the fused paths to read.
     if packed_lm_head(lm_head) is not None:
         return True
     # Only a module can carry a PEFT tuner; a plain Linear, or a head object without submodules, has none.
@@ -1194,7 +1194,6 @@ def _module_head_ce_loss(lm_head, hidden_states, labels, mask, n_items, shift_la
     base = lm_head if base is None else base
     while getattr(base, "base_layer", None) is not None:
         base = base.base_layer
-    # A packed base (GGUF head) answers dtype / device without decoding its weight.
     weight = lm_head_weight_meta(base) if packed_lm_head(base) is not None else getattr(base, "weight", None)
     if weight is not None:
         # Weight dtype if floating, outside autocast, not packed/8-bit (base dequantizes).
@@ -1276,8 +1275,6 @@ def unsloth_fused_ce_loss(
     scaling = scaler if scaler is not None else scaling
     if _LABEL_SMOOTHING.active:
         n_items, kwargs = _apply_label_smoothing_override(n_items, kwargs)
-    # Packed head: vocabulary chunks decoded one at a time, never its whole 16-bit weight. A transform the chunked
-    # loss lacks (label smoothing, logits bias) scores the head's own forward.
     packed_head = packed_lm_head(lm_head_module)
     if packed_head is not None:
         if packed_head_supports(kwargs):
