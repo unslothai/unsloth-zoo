@@ -1368,3 +1368,17 @@ def test_threaded_mmap_reads_under_inference_mode(tmp_path, monkeypatch, mode):
         assert torch.equal(store.gather(ids), full[ids])
     assert torch.equal(store.gather(ids), full[ids])  # the buffer made in inference mode is reused outside it
     store.close()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="fork with torch is Linux only")
+def test_forked_child_gets_a_free_read_pool_lock(monkeypatch):
+    """A fork while another parent thread holds the pool lock must not leave the child's lock held."""
+    fts._READ_POOL_LOCK.acquire()
+    try:
+        pid = os.fork()
+        if pid == 0:
+            ok = fts._READ_POOL_LOCK.acquire(timeout=5) and fts._READ_POOL[0] is None
+            os._exit(0 if ok else 1)
+    finally:
+        fts._READ_POOL_LOCK.release()
+    assert os.waitpid(pid, 0)[1] == 0

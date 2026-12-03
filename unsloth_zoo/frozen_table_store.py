@@ -684,8 +684,19 @@ def _available_host_bytes() -> int:
 
 _SMALL_TABLE_BYTES = 256 << 20
 _READ_CHUNK_BYTES = 64 << 10
-_READ_POOL = [None, 0, 0]
+_READ_POOL = [None, 0]
 _READ_POOL_LOCK = threading.Lock()
+
+
+def _reset_read_pool_in_child():
+    # A forked child inherits dead workers and maybe a lock held by another parent thread.
+    global _READ_POOL_LOCK
+    _READ_POOL_LOCK = threading.Lock()
+    _READ_POOL[:] = [None, 0]
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_read_pool_in_child)
 
 
 def _default_read_threads() -> int:
@@ -693,11 +704,11 @@ def _default_read_threads() -> int:
 
 
 def _read_pool(threads: int) -> ThreadPoolExecutor:
-    """Shared by all tables; rebuilt when grown or after fork (inherited workers are dead)."""
+    """Shared by all tables; rebuilt only when grown."""
     with _READ_POOL_LOCK:
-        if _READ_POOL[0] is None or _READ_POOL[1] < threads or _READ_POOL[2] != os.getpid():
+        if _READ_POOL[0] is None or _READ_POOL[1] < threads:
             # Never shut down a replaced pool: another thread may still be reading it.
-            _READ_POOL[:] = [ThreadPoolExecutor(max_workers=threads, thread_name_prefix="unsloth_frozen_read"), threads, os.getpid()]
+            _READ_POOL[:] = [ThreadPoolExecutor(max_workers=threads, thread_name_prefix="unsloth_frozen_read"), threads]
         return _READ_POOL[0]
 # Stores resolved to "ram": their prefetched pages are reclaimable page cache, which free RAM does not subtract.
 _RAM_STORES = weakref.WeakSet()
