@@ -1038,15 +1038,11 @@ def _cpu_compile_wanted(model):
 
 
 def _windows_host():
-    """MSVC-built compiled layers made LoRA steps slower on Windows x64 (EPYC 9V74), so auto mode stays eager there.
-    Windows on Arm is left to the compile gate: on an RTX Spark N1X (ARM64 MSVC) compiled Qwen3-0.6B LoRA steps
-    took 14.6% less time than eager (3 repeats, eager spread 6.6%) and Gemma 3 270M matched eager."""
-    if sys.platform != "win32":
-        return False
-    # The interpreter build, not platform.machine() (the physical CPU on Python 3.12+): an emulated x64 Python on an
-    # Arm laptop builds x64 kernels and keeps the x64 rule.
-    import sysconfig
-    return sysconfig.get_platform().strip().lower() != "win-arm64"
+    """Windows x64 only: compiled LoRA steps were slower there (EPYC 9V74) but faster on Windows on Arm (RTX Spark N1X,
+    Qwen3-0.6B -14.6%), which takes the compile gate like Linux. cpu_machine() reads the interpreter build, so an
+    emulated x64 Python on Arm keeps the x64 rule."""
+    from .runtime import cpu_machine
+    return sys.platform == "win32" and cpu_machine() != "arm64"
 
 
 def _dense_decoder(model, text):
