@@ -90,13 +90,15 @@ _TENSOR_CORE_DOT = {}
 # Grouped-fallback chunk budget in values (128 MB in 16-bit).
 _GROUPED_CHUNK_ELEMS = 1 << 26
 # Rows per expert (M / E) above which a grouped call leaves the fused tile kernel (it re-decodes each weight tile
-# per BLOCK_M rows) for the chunked dequantize + 16-bit GEMM fallback. Caps from Qwen3-30B-A3B expert-shape sweeps on
-# L4 / RTX PRO 6000 (see PR #3211); ROCm unmeasured, keeps the fused kernel. UNSLOTH_GGUF_GROUPED_MAX_ROWS overrides.
+# per BLOCK_M rows) for the chunked dequantize + 16-bit GEMM fallback. Crossovers from Qwen3-30B-A3B expert-shape
+# sweeps on A100 / L4 / RTX PRO 6000 (PR #3211); ROCm unmeasured, keeps the fused kernel.
+# UNSLOTH_GGUF_GROUPED_MAX_ROWS overrides.
 _GROUPED_MAX_ROWS_ENV = os.environ.get("UNSLOTH_GGUF_GROUPED_MAX_ROWS")
 _GROUPED_ROW_CAPS = {}
-# HBM parts unswept: dequantize + cuBLAS is cheap there, so a conservative cap.
-_GROUPED_CAP_HBM = (32, 32)  # (256-value blocks, smaller blocks)
-_GROUPED_CAP_OTHER = (128, 64)
+# (other 256-value blocks, Q6_K, smaller blocks)
+_GROUPED_CAP_HBM = (192, 96, 32)
+_GROUPED_CAP_SM120 = (224, 96, 64)
+_GROUPED_CAP_OTHER = (160, 96, 64)
 _NATIVE_GROUPED_GEMM = {}
 
 
@@ -116,8 +118,11 @@ def _grouped_row_cap(device, ggml_type):
 def _default_grouped_row_cap(index, ggml_type):
     if is_rocm_torch():
         return 1 << 30
-    caps = _GROUPED_CAP_HBM if torch.cuda.get_device_capability(index) in _HBM_ARCHS else _GROUPED_CAP_OTHER
-    return caps[0] if GGML_BLOCK[ggml_type][0] >= 256 else caps[1]
+    cap = torch.cuda.get_device_capability(index)
+    caps = _GROUPED_CAP_HBM if cap in _HBM_ARCHS else _GROUPED_CAP_SM120 if cap[0] >= 12 else _GROUPED_CAP_OTHER
+    if ggml_type == T.Q6_K:
+        return caps[1]
+    return caps[0] if GGML_BLOCK[ggml_type][0] >= 256 else caps[2]
 
 
 def _native_grouped_gemm(index):

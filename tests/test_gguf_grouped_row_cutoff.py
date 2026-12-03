@@ -34,16 +34,21 @@ def fresh_caps(monkeypatch):
     monkeypatch.setattr(gguf_ops, "_GROUPED_MAX_ROWS_ENV", None)
 
 
-@pytest.mark.parametrize("cap, hbm", [((8, 9), False), ((12, 0), False), ((7, 5), False), ((8, 0), True), ((9, 0), True), ((10, 0), True)])
-def test_default_caps_by_device_and_block_size(cap, hbm, fresh_caps, monkeypatch):
+@pytest.mark.parametrize("cap, kind", [((8, 9), "other"), ((8, 6), "other"), ((7, 5), "other"), ((12, 0), "sm120"), ((12, 1), "sm120"),
+                                       ((8, 0), "hbm"), ((9, 0), "hbm"), ((10, 0), "hbm")])
+def test_default_caps_by_device_and_format(cap, kind, fresh_caps, monkeypatch):
     monkeypatch.setattr(gguf_ops, "is_rocm_torch", lambda *a: False)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda index = None: cap)
-    big, small = gguf_ops._GROUPED_CAP_HBM if hbm else gguf_ops._GROUPED_CAP_OTHER
-    assert gguf_ops._default_grouped_row_cap(0, T.Q4_K) == big
-    assert gguf_ops._default_grouped_row_cap(0, T.Q2_K) == big
+    k_quant, q6_k, small = {"hbm": gguf_ops._GROUPED_CAP_HBM, "sm120": gguf_ops._GROUPED_CAP_SM120, "other": gguf_ops._GROUPED_CAP_OTHER}[kind]
+    assert gguf_ops._default_grouped_row_cap(0, T.Q4_K) == k_quant
+    assert gguf_ops._default_grouped_row_cap(0, T.Q2_K) == k_quant
+    assert gguf_ops._default_grouped_row_cap(0, T.Q6_K) == q6_k
     assert gguf_ops._default_grouped_row_cap(0, T.Q5_1) == small
     assert gguf_ops._default_grouped_row_cap(0, T.Q8_0) == small
-    assert gguf_ops._native_grouped_gemm(0) == (hbm or cap[0] >= 9)
+    assert gguf_ops._native_grouped_gemm(0) == (kind == "hbm" or cap[0] >= 9)
+    # A100 sweep: Q4_K at 128 rows per expert was 1.44x faster fused, so it must stay below the cap.
+    if kind == "hbm":
+        assert k_quant >= 128
 
 
 def test_rocm_keeps_the_fused_kernel(fresh_caps, monkeypatch):
