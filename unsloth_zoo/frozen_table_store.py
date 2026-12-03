@@ -78,6 +78,7 @@ from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
+import numpy as np
 import torch
 import torch.nn as nn
 
@@ -699,10 +700,6 @@ if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_reset_read_pool_in_child)
 
 
-def _default_read_threads() -> int:
-    return min(32, 8 * (os.cpu_count() or 4))
-
-
 def _read_pool(threads: int) -> ThreadPoolExecutor:
     with _READ_POOL_LOCK:
         if _READ_POOL[0] is None or _READ_POOL[1] < threads:
@@ -836,7 +833,7 @@ class FrozenTableStore:
             self.reader = "mmap"
         self.pread_threads = pread_threads or int(os.environ.get("UNSLOTH_FROZEN_TABLE_THREADS", "0")) or min(32, (os.cpu_count() or 4) * 2)
         self._pool = None
-        self.read_threads = max(1, int(os.environ.get("UNSLOTH_FROZEN_TABLE_READ_THREADS", "0") or 0) or _default_read_threads())
+        self.read_threads = max(1, int(os.environ.get("UNSLOTH_FROZEN_TABLE_READ_THREADS", "0") or 0) or 32)  # I/O queue depth, not cores
         self._staging: Dict[Tuple[str, torch.device], torch.Tensor] = {}
         self._staging_event = None
         self._staging_lock = threading.Lock()
@@ -1017,12 +1014,10 @@ class FrozenTableStore:
             for view, ids, dst in tasks:
                 torch.index_select(view, 0, ids, out=dst)
             return
-        # Inference mode is thread-local; workers must re-enter it to write the staging buffer.
-        inference = torch.is_inference_mode_enabled()
-
+        # numpy.take: single threaded and GIL free, so N workers fault N rows at once without each spawning an
+        # OpenMP team (index_select here did: ~1000 threads); writing via numpy also skips inference-tensor checks.
         def read(t):
-            with torch.inference_mode(inference):
-                torch.index_select(t[0], 0, t[1], out=t[2])
+            np.take(t[0].numpy(), t[1].numpy(), axis=0, out=t[2].numpy())
 
         # Join all reads, even after a failure, so close() never unmaps under a running read.
         pool = _read_pool(self.read_threads)
