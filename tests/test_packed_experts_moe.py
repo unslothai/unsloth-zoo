@@ -30,9 +30,7 @@ def _dequantize_path(monkeypatch):
     # These pin the dequantize + grouped GEMM path bitwise; the fused decode-in-GEMM path is covered by
     # test_packed_experts_fused.py.
     monkeypatch.setenv("UNSLOTH_PACKED_EXPERTS_FUSED", "0")
-    # Where the Triton grouped GEMM is on (sm80 / sm86 / sm89 / sm120), the dense arm folds the LoRA into its base
-    # GEMM (moe_lora_fold) while the packed arm adds the separated LoRA after it: equal up to rounding, not bitwise.
-    # test_packed_lora_step_close_to_dense_with_the_lora_fold covers that default.
+    # The dense arm folds the LoRA into its Triton base GEMM (sm80+); the packed arm does not: equal only up to rounding.
     monkeypatch.setenv("UNSLOTH_MOE_LORA_FOLD", "0")
 
 
