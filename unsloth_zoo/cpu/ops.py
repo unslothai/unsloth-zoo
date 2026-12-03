@@ -462,7 +462,11 @@ def _logprob_piece(hidden, weight, bias, targets, inv_t, softcap, logit_scale, w
     log_z = target - log_probs
     if not want_entropy:
         return log_probs, log_z
-    entropy = log_z - (torch.softmax(logits, dim = -1) * logits).sum(-1)
+    # A -inf logit (masked vocabulary row) has p = 0: as the lowest finite logit its p * z is 0, not 0 * -inf = NaN,
+    # and so is its gradient. A masked target leaves log Z to the other classes.
+    log_z = torch.where(target == float("-inf"), log_others, log_z)
+    clamped = logits.clamp_min(torch.finfo(logits.dtype).min)
+    entropy = log_z - (torch.softmax(logits, dim = -1) * clamped).sum(-1)
     return log_probs, entropy
 
 
@@ -505,8 +509,15 @@ class _ChunkedLogProbs(torch.autograd.Function):
             log_probs[start:end] = log_p.squeeze(-1)
             p_target = torch.exp(log_p).squeeze(-1)  # p's target column is zero
             if entropy is not None:
-                # H = log(total) - sum p * z, the target term apart.
-                entropy[start:end] = (target - log_p).squeeze(-1) - rowdot(p, z) - p_target * target.squeeze(-1)
+                # H = log(total) - sum p * z, the target term apart. A -inf logit (masked vocabulary row) has p = 0:
+                # as the lowest finite logit its p * z is 0, not 0 * -inf = NaN.
+                z.clamp_min_(torch.finfo(z.dtype).min)
+                ent = (target - log_p).squeeze(-1) - rowdot(p, z) - p_target * target.squeeze(-1)
+                masked = torch.isneginf(target.squeeze(-1))
+                if bool(masked.any()):
+                    # A masked target (p_t = 0): log(total) is the other classes' logsumexp.
+                    ent[masked] = torch.logsumexp(z[masked], -1) - rowdot(p[masked], z[masked])
+                entropy[start:end] = ent
             if sq is not None:
                 sq[start:end] = torch.log(rowdot(p, p) + p_target * p_target)
             if need_grad:
@@ -539,6 +550,8 @@ class _ChunkedLogProbs(torch.autograd.Function):
                 end = min(start + rows, hidden.shape[0])
                 z, slope = _transformed_logits(hidden[start:end], weight, bias, inv_t, softcap, logit_scale)
                 p = torch.softmax(z, dim = -1)
+                # A -inf logit has p = 0 and so 0 gradient (the lowest finite logit, not 0 * -inf = NaN).
+                z.clamp_min_(torch.finfo(z.dtype).min)
                 g = -p * (z - (p * z).sum(-1, keepdim = True)) * slope
                 g = g * d_entropy[start:end].float().unsqueeze(-1)
                 dh[start:end] += (g @ weight.float()).to(dh.dtype)
