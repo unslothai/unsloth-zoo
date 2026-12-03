@@ -875,6 +875,9 @@ def _apply_glm5_kda_safe_gate(bound):
             current = cell.cell_contents
         except ValueError:
             continue
+        # Look through the CPU router (_install_kda_cpu_torch_path) and keep it outermost.
+        routed = current
+        current = getattr(routed, _KDA_CPU_INNER, routed)
         base = getattr(current, _KDA_SAFE_GATE_INNER, current)
         # Only the fla kernel: the torch fallback (wrapper.__wrapped__) has no safe_gate.
         if base is getattr(wrapper, "__wrapped__", None) or "safe_gate" not in inspect.signature(base).parameters:
@@ -888,9 +891,53 @@ def _apply_glm5_kda_safe_gate(bound):
             setattr(new, _KDA_SAFE_GATE_MARK, bound)
             setattr(new, _KDA_SAFE_GATE_INNER, base)
         if new is not current:
-            cell.cell_contents = new
+            cell.cell_contents = (
+                _make_kda_cpu_router(new, wrapper.__wrapped__) if routed is not current else new
+            )
         applied += 1
     return applied
+
+
+# transformers binds fla's chunk_kda / fused_recurrent_kda per import, not per device, so CPU tensors on a GPU host
+# reached fla's Triton kernels ("Pointer argument cannot be accessed from Triton"). glm5_next / kimi_linear (and
+# unsloth's compiled copies) route CPU calls to the wrapper's own torch fallback; other devices keep fla.
+_KDA_HUB_WRAPPERS = ("chunk_kimi_delta_attention", "recurrent_kimi_delta_attention")
+_KDA_CPU_INNER = "_unsloth_kda_cpu_inner"
+
+
+def _make_kda_cpu_router(kernel, torch_fallback):
+    @functools.wraps(kernel, updated = ())
+    def kda(*args, **kwargs):
+        if _on_cpu(args, kwargs):
+            return torch_fallback(*args, **kwargs)
+        return kernel(*args, **kwargs)
+
+    setattr(kda, _KDA_CPU_INNER, kernel)
+    return kda
+
+
+def _install_kda_cpu_torch_path(packages = _KDA_MODELING):
+    """Wrap the fla kernel inside each KDA kernel-hub wrapper so CPU tensors take its torch fallback. Idempotent."""
+    routed = 0
+    for modname in _l2norm_modules(packages):
+        module = sys.modules.get(modname)
+        if module is None:
+            continue
+        for attribute in _KDA_HUB_WRAPPERS:
+            wrapper = getattr(module, attribute, None)
+            cell = _hub_implementation_cell(wrapper)
+            torch_fallback = getattr(wrapper, "__wrapped__", None)
+            if cell is None or torch_fallback is None:
+                continue
+            try:
+                current = cell.cell_contents
+            except ValueError:
+                continue
+            if current is torch_fallback or getattr(current, _KDA_CPU_INNER, None) is not None:
+                continue
+            cell.cell_contents = _make_kda_cpu_router(current, torch_fallback)
+            routed += 1
+    return routed
 
 
 def _glm5_record_kda_bound(bound):
@@ -959,6 +1006,7 @@ def _resolved_implementation(wrapper):
         except ValueError:
             continue
         if callable(value):
+            value = getattr(value, _KDA_CPU_INNER, value)
             return getattr(value, _KDA_SAFE_GATE_INNER, value)
     return None
 
@@ -2060,6 +2108,10 @@ def patch_vendor_fla(phase=None):
             except Exception as e:
                 if UNSLOTH_ENABLE_LOGGING:
                     logger.warning(f"Unsloth: could not route GLM-5.3-Flash KDA to fla safe_gate: {e}")
+            try:
+                _install_kda_cpu_torch_path()
+            except Exception as e:
+                logger.warning(f"Unsloth: could not route CPU KDA calls to pure torch: {e}")
 
 
 def _patch_vendor_fla(phase=None):
