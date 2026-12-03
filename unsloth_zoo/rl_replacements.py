@@ -2187,6 +2187,9 @@ pass
 RL_REPLACEMENTS["UnslothGRPOEntropyBonus"] = UnslothGRPOEntropyBonus
 
 
+_FP32_MIN = torch.finfo(torch.float32).min
+
+
 class _RawLogitsEntropy(torch.autograd.Function):
     """Per-row entropy of softmax(logits / temperature); backward recomputes the softmax instead of saving it."""
 
@@ -2198,6 +2201,8 @@ class _RawLogitsEntropy(torch.autograd.Function):
         step = max(1, (1 << 26) // max(int(V), 1))
         for lo in range(0, flat.shape[0], step):
             log_p = torch.log_softmax(flat[lo : lo + step].to(torch.float32) / temperature, dim = -1)
+            # A -inf logit (masked token) has p = 0: clamping its log p to the fp32 minimum makes 0 * log p = 0, not NaN.
+            log_p.clamp_(min = _FP32_MIN)
             out[lo : lo + step] = -(log_p.exp() * log_p).sum(-1)
             del log_p
         ctx.save_for_backward(logits, out)
@@ -2214,7 +2219,7 @@ class _RawLogitsEntropy(torch.autograd.Function):
         grad_logits = torch.empty_like(flat)
         step = max(1, (1 << 26) // max(int(V), 1))
         for lo in range(0, flat.shape[0], step):
-            log_p = torch.log_softmax(flat[lo : lo + step].to(torch.float32) / temperature, dim = -1)
+            log_p = torch.log_softmax(flat[lo : lo + step].to(torch.float32) / temperature, dim = -1).clamp_(min = _FP32_MIN)
             scale = (grad[lo : lo + step] / -temperature).unsqueeze(-1)
             grad_logits[lo : lo + step] = (log_p.exp() * (log_p + out[lo : lo + step].unsqueeze(-1)) * scale).to(grad_logits.dtype)
             del log_p
@@ -5121,6 +5126,8 @@ def grpo_accumulated_loss(
                 step = max(1, (1 << 26) // max(int(flat.shape[-1]), 1))
                 for lo in range(0, flat.shape[0], step):
                     log_p = torch.log_softmax(flat[lo : lo + step].to(torch.float32) / temperature, dim = -1)
+                    # -inf logits: p = 0 contributes 0, not 0 * -inf = NaN.
+                    log_p.clamp_(min = torch.finfo(torch.float32).min)
                     out[lo : lo + step] = -(log_p.exp() * log_p).sum(-1)
                     del log_p
                 return out.reshape(logits.shape[:-1])
