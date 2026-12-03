@@ -800,6 +800,7 @@ def _symbolic_names(param):
 
 
 def _own_op_meta(param):
+    """`name=<tag><value>` per non-tensor constructor argument (`name=@<i>`: the op's `ints[i]`), or None if unencodable."""
     kwargs = param._init_kwargs()
     symbolic = _symbolic_names(param)
     parts = []
