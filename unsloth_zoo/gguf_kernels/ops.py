@@ -242,8 +242,14 @@ def _tag_compile_caches():
             return
         with open(_tk.__file__, "rb") as f:
             tag = "unsloth_zoo_gguf:" + hashlib.sha256(f.read()).hexdigest()[:16]
-        if tag not in (config.cache_key_tag or ""):
-            config.cache_key_tag = f"{config.cache_key_tag}|{tag}" if config.cache_key_tag else tag
+        # Comma-separated like the other Unsloth tags.
+        tags = [t for t in (config.cache_key_tag or "").split(",") if t]
+        if tag not in tags:
+            # Plain assignment is per thread on torch >= 2.12; autograd's backward thread would miss it.
+            from unsloth_zoo.torch_config import set_torch_config
+            set_torch_config(config, "cache_key_tag", ",".join(tags + [tag]))
+        # Inductor compile workers read the tag from the environment at startup.
+        os.environ["TORCH_COMPILE_CACHE_KEY_TAG"] = config.cache_key_tag
     except Exception:
         pass
 
