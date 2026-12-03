@@ -144,7 +144,11 @@ def _scale_grad(grad, factor, dtype):
     # float16 multiplies in float32: an outside GradScaler (grad_output 65536, scale 1) is past float16's 65504.
     factor = factor.to(grad.device)
     if torch.float16 in (grad.dtype, dtype):
-        return (grad.float() * factor).to(dtype)
+        if grad.dtype == torch.float32 or grad.dim() == 0:
+            return (grad.float() * factor).to(dtype)
+        # A 1-element factor joins type promotion, so the kernel multiplies in float32 and writes `dtype`
+        # directly: no float32 copies of the gradient (grad.float() * factor kept two alive).
+        return torch.mul(grad, factor.reshape([1] * grad.dim()), out = torch.empty_like(grad, dtype = dtype))
     return (grad * factor.to(grad.dtype)).to(dtype)
 
 
