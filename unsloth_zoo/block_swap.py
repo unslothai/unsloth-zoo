@@ -2268,11 +2268,8 @@ class BlockSwap:
         fn = getattr(module, "_gradient_checkpointing_func", None)
         if not callable(fn):
             return False
-        seen = fn
-        while seen is not None:   # ours may sit under routing replay's _RecordingCheckpoint
-            if getattr(seen, "_unsloth_block_swap", None) is self:
-                return True
-            seen = getattr(seen, "_unsloth_replay_checkpoint", None) or getattr(seen, "__wrapped__", None)
+        if self._owns_checkpoint(fn):
+            return True
         inner = fn
 
         def run_in_checkpoint(function, *args, **kw):
@@ -2344,10 +2341,19 @@ class BlockSwap:
         self._input_hooked[i] = hooked
         return moved
 
+    def _owns_checkpoint(self, fn):
+        # Routing replay's _RecordingCheckpoint may sit on top of ours.
+        while fn is not None:
+            if getattr(fn, "_unsloth_block_swap", None) is self:
+                return True
+            fn = getattr(fn, "_unsloth_replay_checkpoint", None) or getattr(fn, "__wrapped__", None)
+        return False
+
     def _post(self, i):
         def hook(module, args, output):
-            if _checkpoints_in_forward(module) and getattr(
-                    getattr(module, "_gradient_checkpointing_func", None), "_unsloth_block_swap", None) is self:
+            # run_in_checkpoint already left; a second _leave re-marks the block pending.
+            if _checkpoints_in_forward(module) and self._owns_checkpoint(
+                    getattr(module, "_gradient_checkpointing_func", None)):
                 return output
             return self._leave(i, module, output)
         return _opaque(hook)
