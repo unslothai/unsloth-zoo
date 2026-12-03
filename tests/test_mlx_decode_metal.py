@@ -2088,11 +2088,13 @@ def test_fast_qwen4_hc_unexpected_inputs_keep_native(monkeypatch, shape, dtype):
 
 @pytest.mark.parametrize("shared", [True, False])
 def test_conv_cache_tail_owns_only_selected_rows(shared):
-    from mlx_vlm.models.lfm2 import language as lfm2
-    from mlx_vlm.models.inkling2 import language
+    lfm2 = pytest.importorskip("mlx_vlm.models.lfm2.language")
+    language = pytest.importorskip("mlx_vlm.models.inkling2.language", reason = "mlx-vlm < 0.8.1 has no Inkling 2") if shared else None
 
     args = SimpleNamespace(conv_L_cache = 3, conv_bias = False, hidden_size = 128)
     layer = language.ShortConvolution(128, 4, 1) if shared else lfm2.ShortConv(args, 0)
+    if not (shared or hasattr(lfm2.ShortConv, "_convolve_projected")):
+        pytest.skip("mlx-vlm < 0.6.16 has no projected LFM2 convolution")
     cache_type, slot = (language.ArraysCache, 1) if shared else (lfm2.ArraysCache, 0)
     layer.set_dtype(mx.bfloat16)
     layer.eval()
@@ -2118,9 +2120,9 @@ def test_conv_cache_tail_owns_only_selected_rows(shared):
 
 
 def test_conv_tail_owners_respect_external_restore(monkeypatch):
-    from mlx_vlm.models.inkling2.language import ArraysCache, ShortConvolution
+    inkling = pytest.importorskip("mlx_vlm.models.inkling2.language", reason = "mlx-vlm < 0.8.1 has no Inkling 2")
 
-    layer = ShortConvolution(128, 4, 0)
+    layer = inkling.ShortConvolution(128, 4, 0)
     layer.eval()
     before = vars(layer).copy(), dict(layer), decode._CONV_TAIL_OWNERS.copy()
     x = mx.zeros((2, 65, 128), mx.bfloat16)
@@ -2130,20 +2132,20 @@ def test_conv_tail_owners_respect_external_restore(monkeypatch):
     with decode.compact_conv_state(layer):
         installed = type(layer)
         first.__exit__(None, None, None)
-        assert type(layer) is installed and installed is not ShortConvolution
+        assert type(layer) is installed and installed is not inkling.ShortConvolution
         foreign = type("Foreign", (installed,), {})
         layer.__class__ = foreign
         with decode.compact_conv_state(layer):
-            layer(x, cache = ArraysCache(1))
+            layer(x, cache = inkling.ArraysCache(1))
     assert type(layer) is foreign
     assert (vars(layer), dict(layer), decode._CONV_TAIL_OWNERS) == before
     monkeypatch.setenv("UNSLOTH_MLX_COMPACT_CONV_STATE", "0")
     with decode.compact_conv_state(layer):
-        layer(x, cache = ArraysCache(1))
+        layer(x, cache = inkling.ArraysCache(1))
     monkeypatch.delenv("UNSLOTH_MLX_COMPACT_CONV_STATE")
-    layer.__class__ = ShortConvolution
+    layer.__class__ = inkling.ShortConvolution
     with decode.compact_conv_state(layer):
-        monkeypatch.setattr(ShortConvolution, "__call__", lambda self, *, alternate: alternate)
+        monkeypatch.setattr(inkling.ShortConvolution, "__call__", lambda self, *, alternate: alternate)
         assert layer(alternate = foreign) is foreign
 
 
@@ -2151,11 +2153,13 @@ def test_conv_tail_owners_respect_external_restore(monkeypatch):
 @pytest.mark.parametrize("rebind_base", [False, True])
 def test_conv_tail_owners_saved_delegate(shared, method, rebind_base, monkeypatch):
     from unittest.mock import Mock
-    from mlx_vlm.models.inkling2.language import ShortConvolution
-    from mlx_vlm.models.lfm2.language import ShortConv
+    inkling = pytest.importorskip("mlx_vlm.models.inkling2.language", reason = "mlx-vlm < 0.8.1 has no Inkling 2") if shared else None
+    lfm2 = pytest.importorskip("mlx_vlm.models.lfm2.language")
 
     args = SimpleNamespace(conv_L_cache = 3, conv_bias = False, hidden_size = 128)
-    layer = ShortConvolution(128, 4, 0) if shared else ShortConv(args, 0)
+    layer = inkling.ShortConvolution(128, 4, 0) if shared else lfm2.ShortConv(args, 0)
+    if not (shared or hasattr(lfm2.ShortConv, "_convolve_projected")):
+        pytest.skip("mlx-vlm < 0.6.16 has no projected LFM2 convolution")
     layer.eval()
     base = type(layer)
     x = mx.ones((2, 65, 128), mx.bfloat16)
