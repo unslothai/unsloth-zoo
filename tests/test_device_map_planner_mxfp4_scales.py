@@ -48,9 +48,6 @@ def _meta_model(monkeypatch):
         vocab_size = 512, layer_types = ["full_attention"] * L,
     )
     config.quantization_config = Mxfp4Config().to_dict()
-    quantizer = AutoHfQuantizer.from_config(Mxfp4Config(), pre_quantized = True)
-    with init_empty_weights():
-        model = AutoModelForCausalLM.from_config(config, torch_dtype = torch.bfloat16)
     # preprocess_model fetches Triton kernels the meta model never runs.
     def stub(*args, **kwargs):
         return types.SimpleNamespace()
@@ -59,9 +56,18 @@ def _meta_model(monkeypatch):
     hub = importlib.util.find_spec("transformers.integrations.hub_kernels")
     if hub is not None:
         monkeypatch.setattr("transformers.integrations.hub_kernels.get_kernel", stub, raising = False)
-    quantizer.preprocess_model(model = model, device_map = None, keep_in_fp32_modules = [])
-    assert not quantizer.quantization_config.dequantize
-    return model, quantizer
+    # transformers 5 keeps MXFP4 packed on a CUDA host only without use_kernels, and on a CPU-only host only
+    # with them (otherwise it dequantizes to bf16): build with whichever keeps the codes and scales packed.
+    for use_kernels in (False, True):
+        quantizer = AutoHfQuantizer.from_config(Mxfp4Config(), pre_quantized = True)
+        with init_empty_weights():
+            model = AutoModelForCausalLM.from_config(config, torch_dtype = torch.bfloat16)
+        quantizer.preprocess_model(
+            model = model, device_map = None, keep_in_fp32_modules = [], use_kernels = use_kernels,
+        )
+        if not quantizer.quantization_config.dequantize:
+            return model, quantizer
+    pytest.fail("this transformers dequantizes MXFP4 on this host with and without use_kernels")
 
 
 def _codes_bytes(experts):
