@@ -42,6 +42,9 @@ from unsloth_zoo.temporary_patches.common import CHUNK_ALIGN_ROWS, chunk_row_bou
 from unsloth_zoo.device_type import DEVICE_TYPE
 from unsloth_zoo.fused_losses import chunked_logprob as _chunked_logprob
 from unsloth_zoo.fused_losses.stable_softmax import smoothed_nll, cross_entropy_rows
+from unsloth_zoo.fused_losses.packed_head import (
+    lm_head_weight_meta, packed_head_ce_loss, packed_head_supports, packed_lm_head,
+)
         
 
 # Not F.linear: ZeRO-3 patches it process wide, giving a zero lm_head grad under compile + grad_and_value.
@@ -909,6 +912,9 @@ def _warn_module_head(reason):
 
 def lm_head_needs_module_forward(lm_head):
     """True when only lm_head.forward() gives the right logits: a live PEFT adapter anywhere in the head."""
+    # A packed head has no dense weight for the fused paths to read.
+    if packed_lm_head(lm_head) is not None:
+        return True
     # Only a module can carry a PEFT tuner; a plain Linear, or a head object without submodules, has none.
     if lm_head is None or type(lm_head) is torch.nn.Linear or not isinstance(lm_head, torch.nn.Module):
         return False
@@ -1188,7 +1194,7 @@ def _module_head_ce_loss(lm_head, hidden_states, labels, mask, n_items, shift_la
     base = lm_head if base is None else base
     while getattr(base, "base_layer", None) is not None:
         base = base.base_layer
-    weight = getattr(base, "weight", None)
+    weight = lm_head_weight_meta(base) if packed_lm_head(base) is not None else getattr(base, "weight", None)
     if weight is not None:
         # Weight dtype if floating, outside autocast, not packed/8-bit (base dequantizes).
         dtype = hidden_states.dtype
@@ -1269,6 +1275,13 @@ def unsloth_fused_ce_loss(
     scaling = scaler if scaler is not None else scaling
     if _LABEL_SMOOTHING.active:
         n_items, kwargs = _apply_label_smoothing_override(n_items, kwargs)
+    packed_head = packed_lm_head(lm_head_module)
+    if packed_head is not None:
+        if packed_head_supports(kwargs):
+            return packed_head_ce_loss(packed_head, hidden_states, labels, mask, n_items, shift_labels,
+                                       _scaler_scale(scaling), kwargs)
+        return _module_head_ce_loss(packed_head, hidden_states, labels, mask, n_items, shift_labels, kwargs,
+                                    scaling = scaling)
     # Live PEFT adapter on the head: use the module forward; lm_head_weight would drop it.
     if lm_head_needs_module_forward(lm_head_module):
         return _module_head_ce_loss(lm_head_module, hidden_states, labels, mask, n_items, shift_labels, kwargs,
