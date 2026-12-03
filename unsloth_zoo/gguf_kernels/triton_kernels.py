@@ -395,14 +395,14 @@ def gemv_kernel(
 @triton.jit(do_not_specialize = ["M"])
 def gemv_rows_kernel(
     X, P, OUT, BIAS, tab, M, N, K, row_bytes, stride_xm, stride_om,
-    TYPE: tl.constexpr,
-    QK: tl.constexpr,
-    BS: tl.constexpr,
-    HAS_BIAS: tl.constexpr,
-    ROWS: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-    NB: tl.constexpr,
-    SPLIT: tl.constexpr,
+    TYPE: tl.constexpr,  # ggml type id (GGMLType), selects the block decoder
+    QK: tl.constexpr,  # values per ggml block
+    BS: tl.constexpr,  # bytes per ggml block
+    HAS_BIAS: tl.constexpr,  # add BIAS to the output
+    ROWS: tl.constexpr,  # input rows per program, 4 or 8 (M itself stays a runtime argument)
+    BLOCK_N: tl.constexpr,  # output columns per program
+    NB: tl.constexpr,  # ggml blocks per tile along the value axis
+    SPLIT: tl.constexpr,  # decode in 8-value groups (group fields load once per 8 values), else one group per block
 ):
     cols_n = tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
     nmask = cols_n < N
