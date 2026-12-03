@@ -34,6 +34,8 @@ from unsloth_zoo.fused_losses import chunked_logprob as _chunked_logprob
 PACKED_LM_HEAD_CE = 1
 _VOCAB_CHUNK = int(os.environ.get("UNSLOTH_PACKED_HEAD_VOCAB_CHUNK", "0") or 0)
 _PACKED_HEAD_CE_CALLS = 0
+# exp(z - max) <= 1 is cast to fp16 for the gradient GEMM; a power of two keeps p ~ 1e-9 terms out of the subnormals.
+_FP16_PRESCALE = 2.0 ** 14
 _SUPPORTED_KWARGS = frozenset(("ignore_index", "logit_scale_multiply", "logit_scale_divide", "logit_softcapping",
                                "n_chunks", "label_smoothing", "logits_bias"))
 
@@ -94,6 +96,8 @@ def _chunk_softmax(z, local, m, s, t, multiply: float, divide: float, softcap: f
         return None, new_m, s, t, alpha
     if softcap:
         e = e * (1.0 - (z / softcap) ** 2)
+    if out_dtype == torch.float16:
+        e = e * _FP16_PRESCALE
     return e.to(out_dtype), new_m, s, t, alpha
 
 
@@ -123,6 +127,8 @@ def _packed_head_pass(head, hidden, targets, dtype, chunk, multiply, divide, sof
     lse = m + torch.log(s)
     grad = None
     if need_grad:
+        if dtype == torch.float16:
+            acc.div_(_FP16_PRESCALE)
         target_scale = torch.ones_like(t) if not softcap else 1.0 - (t / softcap) ** 2
         rows = head.unsloth_gather_rows(targets, dtype).float()
         grad = acc.div_(s.unsqueeze(1)).sub_(rows * target_scale.unsqueeze(1))
@@ -181,7 +187,8 @@ def packed_head_ce_loss(head, hidden_states, labels, mask = None, n_items = None
     chunk = _vocab_chunk(rows.shape[0], V, rows.shape[1], dtype, rows.device)
     if rows.shape[0] == 0:
         # No labelled row: a zero loss that still reaches hidden_states, as the dense paths.
-        return (hidden_states.sum() * 0.0).float()
+        # One element: an fp16 sum over every hidden value can overflow to inf, and inf * 0 is NaN.
+        return hidden_states.reshape(-1)[:1].float().sum() * 0.0
     if not torch.is_grad_enabled() or not rows.requires_grad:
         with torch.no_grad():
             lse, t, _ = _packed_head_pass(head, rows.detach(), targets, dtype, chunk, multiply, divide, softcap,

@@ -215,3 +215,30 @@ def test_fix_untrained_tokens_packed_head_flags_the_dense_rows_without_reading_w
     expected = _untrained_token_ids(dense)
     assert expected == [17, 18, 20, 21]
     assert _untrained_token_ids(PackedHead) == expected
+
+
+def test_packed_head_fp16_keeps_tiny_probabilities_under_a_grad_scaler():
+    # Confident prediction: every non-target p ~ 2e-9, below fp16's subnormals unless prescaled before the cast.
+    V, H = 1000, 1
+    table = torch.full((V, H), -20.0, dtype = torch.float16)
+    table[0] = 0.0
+    hidden = torch.ones(1, 2, H, dtype = torch.float16, requires_grad = True)
+    labels = torch.tensor([[-100, 0]])
+    scale = torch.tensor(65536.0)
+    loss = packed_head.packed_head_ce_loss(PackedHead(table), hidden, labels, scaling = scale)
+    (loss * scale).backward()
+    h = hidden.detach().double()[:, :-1].reshape(-1, H).requires_grad_()
+    torch.nn.functional.cross_entropy(h @ table.double().t(), labels[:, 1:].reshape(-1)).backward()
+    got = float(hidden.grad[0, 0, 0]) / float(scale)
+    assert got != 0.0
+    assert abs(got - float(h.grad[0, 0])) <= 1e-2 * abs(float(h.grad[0, 0]))
+
+
+def test_packed_head_all_ignored_fp16_large_hidden_is_zero_not_nan():
+    hidden = torch.ones(1, 32, 4096, dtype = torch.float16, requires_grad = True)
+    table = torch.randn(8, 4096, dtype = torch.float16)
+    labels = torch.full((1, 32), -100)
+    loss = packed_head.packed_head_ce_loss(PackedHead(table), hidden, labels)
+    assert float(loss) == 0.0
+    loss.backward()
+    assert torch.count_nonzero(hidden.grad) == 0
