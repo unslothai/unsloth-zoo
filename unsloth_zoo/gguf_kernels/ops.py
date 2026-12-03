@@ -89,6 +89,49 @@ _PRE_SM80_MAX_ROWS = 0
 _TENSOR_CORE_DOT = {}
 # Grouped-fallback chunk budget in values (128 MB in 16-bit).
 _GROUPED_CHUNK_ELEMS = 1 << 26
+# Rows per expert (M / E) above which a grouped call leaves the fused tile kernel (it re-decodes each weight tile
+# per BLOCK_M rows) for the chunked dequantize + 16-bit GEMM fallback. Crossovers from Qwen3-30B-A3B expert-shape
+# sweeps on A100 / L4 / RTX PRO 6000 (PR #3211); ROCm unmeasured, keeps the fused kernel.
+# UNSLOTH_GGUF_GROUPED_MAX_ROWS overrides.
+_GROUPED_MAX_ROWS_ENV = os.environ.get("UNSLOTH_GGUF_GROUPED_MAX_ROWS")
+_GROUPED_ROW_CAPS = {}
+# (other 256-value blocks, Q6_K, smaller blocks)
+_GROUPED_CAP_HBM = (192, 96, 32)
+_GROUPED_CAP_SM120 = (224, 96, 64)
+_GROUPED_CAP_OTHER = (160, 96, 64)
+_NATIVE_GROUPED_GEMM = {}
+
+
+def _grouped_row_cap(device, ggml_type):
+    if _GROUPED_MAX_ROWS_ENV:
+        try:
+            return max(int(_GROUPED_MAX_ROWS_ENV), 0)
+        except ValueError:
+            pass
+    key = (device.index or 0, ggml_type)
+    cap = _GROUPED_ROW_CAPS.get(key)
+    if cap is None:
+        cap = _GROUPED_ROW_CAPS[key] = _default_grouped_row_cap(device.index or 0, ggml_type)
+    return cap
+
+
+def _default_grouped_row_cap(index, ggml_type):
+    if is_rocm_torch():
+        return 1 << 30
+    cap = torch.cuda.get_device_capability(index)
+    caps = _GROUPED_CAP_HBM if cap in _HBM_ARCHS else _GROUPED_CAP_SM120 if cap[0] >= 12 else _GROUPED_CAP_OTHER
+    if ggml_type == T.Q6_K:
+        return caps[1]
+    return caps[0] if GGML_BLOCK[ggml_type][0] >= 256 else caps[2]
+
+
+def _native_grouped_gemm(index):
+    """Grouped GEMM per decoded chunk on HBM parts and sm90+; on sm86 / sm89 the per-expert cuBLAS loop was as fast."""
+    ok = _NATIVE_GROUPED_GEMM.get(index)
+    if ok is None:
+        cap = torch.cuda.get_device_capability(index)
+        ok = _NATIVE_GROUPED_GEMM[index] = not is_rocm_torch() and (cap in _HBM_ARCHS or cap[0] >= 9)
+    return ok
 
 
 @torch.compiler.assume_constant_result
@@ -619,6 +662,8 @@ def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b):
     fused = _fused_ok(x, ggml_type) and x.dtype != torch.float32
     if fused and _fma_dot(x.device):
         fused = _no_host_sync(x.device)
+    elif fused and M > _grouped_row_cap(x.device, ggml_type) * E and not _no_host_sync(x.device):
+        fused = False
     if fused:
         try:
             with torch.cuda.device(x.device):
@@ -654,11 +699,45 @@ def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b):
         else:
             blocks = packed.index_select(0, torch.tensor([e for e, _, _ in chunk], device = packed.device))
         w = _dequantize_impl(blocks, ggml_type, (len(chunk), N, K), x.dtype)
-        for i, (_, start, end) in enumerate(chunk):
-            we = w[i]
-            out[start:end] = x[start:end] @ (we.t() if trans_b else we)
-        del w, we, blocks
+        if not _chunk_grouped_mm(x, w, chunk, trans_b, out):
+            for i, (_, start, end) in enumerate(chunk):
+                we = w[i]
+                out[start:end] = x[start:end] @ (we.t() if trans_b else we)
+            del we
+        # Free before the next decode allocates, else two chunks are alive at once.
+        del w, blocks
     return out
+
+
+_GROUPED_TORCH_MM_FAILED = set()
+
+
+def _chunk_grouped_mm(x, w, chunk, trans_b, out):
+    """One grouped GEMM over a decoded chunk; False tells the caller to loop over experts instead."""
+    if not x.is_cuda or x.dtype not in (torch.bfloat16, torch.float16) or not _env_on("UNSLOTH_GGUF_GROUPED_TORCH_MM"):
+        return False
+    if not _native_grouped_gemm(x.device.index or 0):
+        return False
+    if x.device.index in _GROUPED_TORCH_MM_FAILED:
+        return False
+    try:
+        from unsloth_zoo.temporary_patches.moe_utils import _grouped_mm_with_backward_fix
+    except Exception:
+        _GROUPED_TORCH_MM_FAILED.add(x.device.index)
+        return False
+    s0, s1 = chunk[0][1], chunk[-1][2]
+    offsets = torch.tensor([end - s0 for _, _, end in chunk], dtype = torch.int32, device = x.device)
+    # weight[e] is (in, out): the decoded (N, K) rows read transposed for x @ W^T, as they are for x @ W.
+    weight = w.transpose(-2, -1) if trans_b else w
+    try:
+        out[s0:s1] = _grouped_mm_with_backward_fix(x[s0:s1], weight, offsets)
+    except Exception as err:
+        if not _launch_ok(err):
+            raise
+        _GROUPED_TORCH_MM_FAILED.add(x.device.index)
+        _warn_fallback("grouped GEMM over a decoded chunk", err)
+        return False
+    return True
 
 
 @torch.library.custom_op("unsloth_zoo::gguf_grouped_mm", mutates_args = ())
