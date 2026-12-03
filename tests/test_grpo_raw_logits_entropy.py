@@ -14,8 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Entropy bonus on GRPO's raw-logits path: the recomputing op against an fp64 oracle, and what it saves."""
-
 import inspect
 import sys
 import textwrap
@@ -37,7 +35,6 @@ def _oracle(logits, temperature):
 
 
 def _raw_logits_entropies(entropy_bonus_on, temperature):
-    # The helper exactly as grpo_accumulated_loss defines it.
     src = inspect.getsource(rr.grpo_accumulated_loss)
     start = src.rindex("\n", 0, src.index("def _raw_logits_entropies(")) + 1
     end = src.rindex("\n", 0, src.index("import math\n", start)) + 1
@@ -83,7 +80,6 @@ def test_only_the_logits_are_kept_for_backward():
     with torch.autograd.graph.saved_tensors_hooks(pack, lambda t: t):
         out = _raw_logits_entropies(True, 1.0)(logits)
     big = sum(t.numel() * t.element_size() for t in saved if t.numel() >= rows * V and t.data_ptr() != logits.data_ptr())
-    # Plain autograd kept fp32 log_softmax and its exp: 8 bytes per vocab entry beyond the logits.
     assert big == 0, [(tuple(t.shape), t.dtype) for t in saved]
     out.sum().backward()
     assert logits.grad is not None and torch.isfinite(logits.grad.float()).all()

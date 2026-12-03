@@ -2188,9 +2188,7 @@ RL_REPLACEMENTS["UnslothGRPOEntropyBonus"] = UnslothGRPOEntropyBonus
 
 
 class _RawLogitsEntropy(torch.autograd.Function):
-    """Entropy of softmax(logits / temperature) per row, saving only the logits (already resident) for backward.
-    Plain autograd keeps fp32 log_softmax and its exp, 8 bytes per vocab entry; this recomputes them in row
-    slices of about 64M elements in both passes. dH/dz = -p (log p + H) / temperature."""
+    """Per-row entropy of softmax(logits / temperature); backward recomputes the softmax instead of saving it."""
 
     @staticmethod
     def forward(ctx, logits, temperature):
@@ -2225,7 +2223,6 @@ pass
 
 
 def grpo_raw_logits_entropy(logits, temperature):
-    """Differentiable per-row entropy of raw [..., V] logits at `temperature` (the entropy bonus on the raw-logits path)."""
     return _RawLogitsEntropy.apply(logits, float(temperature))
 pass
 
