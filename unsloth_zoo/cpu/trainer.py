@@ -905,13 +905,11 @@ def _install_chunked_preference_forward(trainer):
     return True
 
 
-# TRL trainers whose loss scores a packed GGUF lm_head chunk by chunk (ops.patch_chunked_causal_lm_loss).
 _PACKED_HEAD_TRAINER_MODULES = ("trl.trainer.sft_trainer", "trl.trainer.iterative_sft_trainer")
 
 
 def _densify_packed_heads(trainer):
-    """The preference, distillation and RL scorers read a dense lm_head (a packed GGUF head would fall back to full
-    logits or decode whole per read): decode it once, as it was before the head stayed packed. SFT keeps it packed."""
+    """Preference, distillation and RL trainers need a dense lm_head: packed, it falls back to full logits or whole decodes."""
     owner = next((c for c in type(trainer).__mro__ if (c.__module__ or "").startswith("trl.")), None)
     if owner is None or owner.__module__ in _PACKED_HEAD_TRAINER_MODULES:
         return 0

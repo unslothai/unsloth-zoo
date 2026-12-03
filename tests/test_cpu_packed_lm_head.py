@@ -14,10 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""CPU training with a packed GGUF lm_head (unsloth's UnslothGGUFOutputHead, an nn.Linear subclass that keeps its
-blocks): the chunked SFT loss scores it one vocabulary chunk at a time instead of the stock forward's full logits,
-and a preference / RL trainer decodes it once, so its scorers run on a dense head as before."""
-
 import pytest
 import torch
 import transformers
@@ -35,8 +31,6 @@ def _eager_chunks(monkeypatch):
 
 
 class PackedHead(torch.nn.Linear):
-    """Stands in for unsloth's packed head: the table is hidden, every whole-head read is counted."""
-
     _unsloth_packed_lm_head = True
 
     def __init__(self, table):

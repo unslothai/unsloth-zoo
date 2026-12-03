@@ -1319,7 +1319,7 @@ def _plain_head_weight(head):
 
 
 def _packed_head(head):
-    """An unhooked packed GGUF output head (unsloth gguf_packed_head: blocks decoded per vocabulary chunk), or None."""
+    """The packed head, or None if it is unpacked or has hooks / an instance forward (the chunked path would skip them)."""
     if not isinstance(head, torch.nn.Module) or "forward" in vars(head) or any(
         getattr(head, name, None) for name in ("_forward_hooks", "_forward_pre_hooks", "_backward_hooks", "_backward_pre_hooks")
     ):
@@ -1333,7 +1333,6 @@ def _packed_head(head):
 
 def _packed_head_cross_entropy(head, hidden, labels, num_items_in_batch = None, ignore_index = -100, shift_labels = None,
                                softcap = None, logit_scale = 1.0):
-    """chunked_linear_cross_entropy for a packed head: its rows are decoded one vocabulary chunk at a time, never whole."""
     from unsloth_zoo.fused_losses.packed_head import packed_head_ce_loss
     kwargs = {"ignore_index": ignore_index}
     if softcap:
@@ -1368,7 +1367,7 @@ def _logits_to_keep_as_index(model, input_ids, inputs_embeds, logits_to_keep):
         return logits_to_keep  # decode steps (one new token) and nothing-to-slice calls stop here
     head = model.get_output_embeddings()
     if _packed_head(head) is not None:
-        return logits_to_keep  # its forward slices vocabulary chunks itself; reading .weight would decode it whole
+        return logits_to_keep  # reading .weight below would decode a packed head whole
     weight = getattr(head, "weight", None)
     if not isinstance(weight, torch.Tensor) or weight.dtype not in (torch.bfloat16, torch.float16) \
             or weight.device.type != "cpu" or not _forward_takes_index_logits_to_keep(type(model)):
@@ -1414,7 +1413,7 @@ def patch_chunked_causal_lm_loss(model):
         # Re-read per call: a cap or scale changed after patching must not train on the old one.
         transform = _config_transform(self) if transformed else (None, 1.0)
         if transform is None:
-            head_weight = packed_head = None  # the stock forward
+            head_weight = packed_head = None
         softcap, logit_scale = transform or (None, 1.0)
         logps_targets = vars(self).get("_unsloth_cpu_logps_targets", None)
         if logps_targets is not None and head_weight is not None and labels is None and shift_labels is None:
