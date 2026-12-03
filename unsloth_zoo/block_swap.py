@@ -716,6 +716,11 @@ def _restore_raw_weights(b):
         p.data = t
 
 
+class _GraphUse:
+    """Token a grad-on forward ties to its graph: it dies with the graph (see BlockSwap._note_use)."""
+    __slots__ = ("__weakref__",)
+
+
 class _Block:
     __slots__ = ("params", "host", "devices", "index", "streams", "events", "resident", "slot", "sig",
                  "pending", "layout", "sizes", "src", "empties", "host_buf", "home",
@@ -2109,6 +2114,11 @@ class BlockSwap:
         return True
 
     def _release(self, block):
+        if getattr(block, "pending", False) and self._still_read(block):
+            # A pass that borrows the block (no-grad reference scoring, generate, fast decode) runs between a grad-on
+            # forward and its backward: evicting here would hand the slot to another layer while autograd still
+            # reads it (wrong gradients or a shape error). The backward hook releases it.
+            return
         held = self.__dict__.get("_held")
         if held and id(block) in held:
             # Layer-major gradient accumulation runs every micro-batch through this block before letting it go.
@@ -2140,7 +2150,44 @@ class BlockSwap:
 
     def _keep(self, block):
         """Backward is done with the block, but it stays on the card for the next forward."""
+        self._drop_uses(block)
+
+    def _release_owned(self, block):
+        """Backward (or reset) is done with the block: release it even though it was pending."""
+        self._drop_uses(block)
+        self._release(block)
+
+    # Pending policy: a grad-on forward that keeps a block's weights for backward marks it pending and ties a token
+    # to its output's graph node. Only the owner (the backward hook, `_keep`, `reset`) clears it; any other release
+    # (no-grad passes, fast decode `leave`, `unhold`) leaves a pending block resident. A graph dropped without a
+    # backward frees its token, so the next such release outside a backward evicts the block again: no slot is held
+    # past the graph. Inside a backward a pending block always stays (a recompute's graph can be gone while the
+    # weights it saved are still read). A retained graph (retain_graph = True) is not covered: its first backward
+    # releases the blocks as before.
+    def _note_use(self, block, out):
+        use = _GraphUse()
+        try:
+            out.grad_fn.metadata.setdefault("_unsloth_block_swap_uses", []).append(use)
+            ref = weakref.ref(use)
+        except Exception:
+            ref = lambda: use   # no graph node to tie it to: held until the owner releases it
+        uses = self.__dict__.setdefault("_uses", {})
+        uses[id(block)] = [r for r in uses.get(id(block), ()) if r() is not None] + [ref]
+
+    def _drop_uses(self, block):
+        self.__dict__.get("_uses", {}).pop(id(block), None)
         block.pending = False
+
+    def _still_read(self, block):
+        """Whether a backward may still read the pending block's weights."""
+        if _graph_task_id() != -1:
+            return True
+        uses = self.__dict__.get("_uses", {})
+        live = [r for r in uses.get(id(block), (lambda: True,)) if r() is not None]
+        if live:
+            return True
+        self._drop_uses(block)
+        return False
 
     def _acquire(self, block, steal):
         key = _pool_key(block)
@@ -2378,6 +2425,7 @@ class BlockSwap:
             self._release(self.blocks[i])
             return output
         self.blocks[i].pending = True
+        self._note_use(self.blocks[i], out)
         if not self._input_hooked[i]:
             # No grad-requiring input to hook: release once the whole backward finishes.
             release = self._bwd(i)
@@ -2391,7 +2439,7 @@ class BlockSwap:
                 self._note_block_peak(self.blocks[i])
             # The first `depth` blocks are the next forward's first fetches (_end_step arms them into the same
             # pool): keep them instead of copying the same bytes in again.
-            release = self._keep if _KEEP_BOTTOM and i < getattr(self, "depth", 0) else self._release
+            release = self._keep if _KEEP_BOTTOM and i < getattr(self, "depth", 0) else self._release_owned
             # Reentrant checkpoint: the input grad can land before a token-id-only branch (Qwen4Exp n-gram keys)
             # reads its frozen weights, so release only once the inner backward is done.
             task = _graph_task_id()
@@ -2524,7 +2572,7 @@ class BlockSwap:
     def reset(self):
         self.__dict__.pop("_held", None)
         for b in self.blocks:
-            self._release(b)
+            self._release_owned(b)
         self._arm(forward = True)
 
     def remove(self):
