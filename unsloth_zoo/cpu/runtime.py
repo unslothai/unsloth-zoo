@@ -1276,16 +1276,9 @@ def _file_page_runs(pagemap, start, end, page):
 
 
 def release_checkpoint_pages(model):
-    """Linux: drop the resident pages of the checkpoint's safetensors mappings that no longer back a tensor of
-    ``model``. Returns the bytes advised away.
-
-    transformers loads safetensors through mmap. A 4-bit load reads every weight to quantize it, so the whole
-    file becomes resident in the mapping, and the mapping lives on as long as one tensor still points into it (the
-    embeddings and norms stay 16-bit): on Qwen3-0.6B the NF4 load kept 1.2 GB of file pages in RSS, more than the
-    16-bit load. Small tensors left in the mapping are copied out, then MADV_DONTNEED on the whole pages no live
-    storage covers gives the rest back (it stays mapped for the embeddings). Pages written since the
-    mapping was made (private copies, which MADV_DONTNEED would discard) are skipped, so this never changes what
-    any reader of the mapping sees."""
+    """Linux: MADV_DONTNEED the clean safetensors mmap pages no tensor of ``model`` still covers; returns the bytes
+    released. A 4-bit load reads the whole file to quantize it, and the 16-bit embeddings keep the mapping alive.
+    Copy-on-write pages are skipped, so no reader of the mapping sees different bytes."""
     if not sys.platform.startswith("linux"):
         return 0
     try:
