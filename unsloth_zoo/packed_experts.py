@@ -873,13 +873,27 @@ def _autocast_off(device_type):
         return contextlib.nullcontext()
 
 
+def _is_the_stack(codes, scales, glob, key, meta):
+    """True when ``codes`` is the stack itself with the companions and arguments the op was given."""
+    if type(codes) is not _OWN_CLASSES.get(key) or codes.packed_scales is not scales:
+        return False
+    if (codes.packed_global is not glob) if codes.packed_global is not None else glob.numel():
+        return False
+    return _own_op_meta(codes) == meta
+
+
 def _own_op_impl(inputs, codes, scales, glob, counts, key, meta, rows, cols, transpose_b):
-    if type(codes) is not torch.Tensor:
-        codes = codes.as_subclass(torch.Tensor)  # an eager call passes the stack itself
     # Inputs arrive already in the autocast dtype (_own_grouped_linear): an eager call still runs under the caller's
     # autocast and a compiled one does not, so keep it off here for both to compute the same products.
     with torch.no_grad(), _autocast_off(inputs.device.type):
-        param = _own_rebuild(key, codes, scales, glob, meta)
+        if _is_the_stack(codes, scales, glob, key, meta):
+            # Eager calls, their backward and Inductor at run time pass the stack itself: run it as is, so what it
+            # caches across calls (a GGUF stack's fp16 lift bounds, one full decode) is computed once, not per call.
+            param = codes
+        else:
+            if type(codes) is not torch.Tensor:
+                codes = codes.as_subclass(torch.Tensor)
+            param = _own_rebuild(key, codes, scales, glob, meta)
         return _own_grouped_impl(inputs, param, counts, transpose_b)
 
 

@@ -569,3 +569,58 @@ def test_cpu_fallback_one_window_returns_the_gemm_output(monkeypatch, transpose_
     assert len(made) == 1 and out is made[0]
     monkeypatch.setattr(mse, "_grouped_mm", real)
     assert torch.equal(out, _reference(x, param, counts, transpose_b))
+
+
+class _ToyCachingGemm(_ToyOwnGemm):
+    """Keeps state on the stack across calls (as a GGUF stack keeps its fp16 lift bounds); counts the rebuilds."""
+
+    def packed_grouped_mm(self, x, counts, transpose_b):
+        cache = self.__dict__.setdefault("_toy_cache", {})
+        if transpose_b not in cache:
+            _CACHE_FILLS.append(transpose_b)
+            cache[transpose_b] = True
+        return super().packed_grouped_mm(x, counts, transpose_b)
+
+
+_CACHE_FILLS = []
+
+
+@pytest.mark.parametrize("compiled", [False, True])
+def test_op_runs_the_stack_itself_so_its_cache_survives_calls(monkeypatch, compiled):
+    if compiled and not _TRACES_PARAM_SUBCLASS:
+        pytest.skip("Dynamo before torch 2.10")
+    monkeypatch.setenv("UNSLOTH_PACKED_EXPERT_OWN_OP", "1")
+    pe._own_op_enabled()
+    param = _toy(_ToyCachingGemm)
+    counts = torch.tensor([2, 3, 0, 4])
+
+    def f(x):
+        return pe.packed_expert_grouped_linear(x, param, counts, True)
+
+    if compiled:
+        torch._dynamo.reset()
+        f = torch.compile(f, backend = "aot_eager")
+    _CACHE_FILLS.clear()
+    for _ in range(3):
+        x = torch.randn(9, 64, requires_grad = True)
+        out = f(x)
+        g = torch.randn_like(out)
+        out.backward(g)
+        ref_x = x.detach().clone().requires_grad_()
+        ref = _reference(ref_x, param, counts, True)
+        ref.backward(g)
+        assert torch.equal(out, ref) and torch.equal(x.grad, ref_x.grad)
+    # One fill per direction (forward, dX), not one per call.
+    assert sorted(_CACHE_FILLS) == [False, True]
+
+
+def test_op_rebuilds_a_plain_operand_or_other_companions():
+    param = _toy(_ToyCachingGemm)
+    scales, _ = param._companions()
+    key, meta = type(param)._unsloth_own_key, pe._own_op_meta(param)
+    empty = scales.new_empty((0,))
+    assert pe._is_the_stack(param, scales, empty, key, meta)
+    assert not pe._is_the_stack(param.as_subclass(torch.Tensor), scales, empty, key, meta)
+    assert not pe._is_the_stack(param, scales.clone(), empty, key, meta)
+    assert not pe._is_the_stack(param, scales, scales, key, meta)
+    assert not pe._is_the_stack(param, scales, empty, key, meta.replace("toy_shift=i3", "toy_shift=i4"))
