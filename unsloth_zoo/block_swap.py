@@ -748,7 +748,7 @@ class _Block:
                  "pending", "layout", "sizes", "src", "empties", "host_buf", "home",
                  "t_copy", "copy_open", "copy_pending", "marks", "mark_open", "codec", "decoders",
                  "disk", "disk_store", "disk_runs", "disk_state", "disk_ready", "disk_futs", "stage", "tier",
-                 "fences", "auto_region", "pkey")
+                 "fences", "auto_region", "pkey", "where")
 
     def __init__(self, layer, streams, device, shared = ()):
         self.params, self.host, self.devices = [], [], []
@@ -760,6 +760,8 @@ class _Block:
             self.params.append(p)
             self.devices.append(device if p.data.device.type in ("cpu", "meta") else p.data.device)
         self.index = index
+        self.where = [(m, name, index[id(p)]) for m in layer.modules() for name, p in m._parameters.items()
+                      if p is not None and id(p) in index]
         refs = [_disk().disk_ref(p) if getattr(p, "_unsloth_disk", None) is not None else None for p in self.params]
         # Small 1-D weights (norms, biases) go last, in every block alike so identical layers share one slot
         # signature: a layer spilled at load kept them in RAM (refs None), and they fill the tail its spill reserved.
@@ -1402,6 +1404,50 @@ def _wrap_adapter_state_dict(original):
     return get_peft_model_state_dict
 
 
+def _live_swaps_of(model):
+    return {id(sw): sw for sw, _ in _swapped_blocks_of(model.parameters())} if _LIVE_SWAPS else {}
+
+
+def _wrap_peft_merge(original, name):
+    """Merging into a swapped layer is lost (a placeholder, or a slot the next fetch overwrites)."""
+    @functools.wraps(original)
+    def wrapped(self, *args, **kwargs):
+        model = getattr(self, "model", None)
+        live = _live_swaps_of(model) if isinstance(model, torch.nn.Module) else {}
+        if live and name == "merge_adapter":
+            raise RuntimeError(
+                "Unsloth: merge_adapter() cannot merge LoRA into layers offload_layers swaps to host memory. Save "
+                "the adapter, or call unsloth_zoo.block_swap.remove_block_swaps(model) first (it moves every layer "
+                "back to the GPU), or use merge_and_unload()."
+            )
+        if live and kwargs.get("merge", args[0] if args else True):
+            for sw in live.values():
+                sw.remove()
+            print("Unsloth: offload_layers moved the swapped layers back to the GPU to merge the adapters.")
+        return original(self, *args, **kwargs)
+    wrapped._unsloth_block_swap = True
+    return wrapped
+
+
+def _patch_peft_merge():
+    try:
+        from peft.tuners.tuners_utils import BaseTuner
+    except Exception:
+        return
+    classes = [BaseTuner]
+    try:
+        from peft.tuners.lora import LoraModel
+        classes.append(LoraModel)
+    except Exception:
+        pass
+    for cls in classes:
+        for name in ("merge_adapter", "_unload_and_optionally_merge"):
+            original = cls.__dict__.get(name)
+            if original is None or getattr(original, "_unsloth_block_swap", False):
+                continue
+            setattr(cls, name, _wrap_peft_merge(original, name))
+
+
 def _patch_peft_adapter_save():
     """Wrap peft's get_peft_model_state_dict (and the names peft re-exports it under) once."""
     try:
@@ -1649,6 +1695,7 @@ class BlockSwap:
                 # Logits and loss run after the last layer, so only the model's output sees the step's peak.
                 self.handles.append(owner.register_forward_hook(_opaque(self._output_peak)))
             _patch_peft_adapter_save()
+            _patch_peft_merge()
             for i, layer in enumerate(swapped):
                 self.handles.append(layer.register_forward_pre_hook(self._pre(i), with_kwargs = True))
                 self.handles.append(layer.register_forward_hook(self._post(i)))
@@ -2164,6 +2211,48 @@ class BlockSwap:
         self._publish_packed(k)
         return True
 
+    def _rekey(self, b):
+        """Adopt a swapped weight a module rebound (merged QAT-LoRA does this): its value becomes the host copy."""
+        where = getattr(b, "where", None)
+        if not where:
+            return
+        for module, name, k in where:
+            cur = module._parameters.get(name)
+            old = b.params[k]
+            if cur is None or cur is old:
+                continue
+            shape, dt = torch.Size(b.sig[k][0]), b.sig[k][1]
+            li = self.indices[self.blocks.index(b)] if b in self.blocks else "?"
+            if cur.requires_grad or cur.shape != shape or cur.dtype != dt or cur.device.type == "meta":
+                raise ValueError(
+                    f"Unsloth: offload_layers swaps {name} of layer {li} to host memory, but it was replaced "
+                    f"by a {'trainable ' if cur.requires_grad else ''}{tuple(cur.shape)} {cur.dtype} weight on "
+                    f"{cur.device} (was {tuple(shape)} {dt}). Replace swapped weights only in place, with the same "
+                    "shape and dtype, or turn offload_layers off for this model.")
+            if b.disk is not None or b.compressed() or b.in_vram() or len(b.host) != len(b.params):
+                raise ValueError(
+                    f"Unsloth: offload_layers keeps layer {li}'s {name} "
+                    f"{'on disk' if b.disk is not None else 'compressed'}, so it cannot take the new weight a module "
+                    "bound there. Set UNSLOTH_OFFLOAD_DISK=0 and UNSLOTH_BLOCK_SWAP_COMPRESS=0 to keep swapped layers "
+                    "raw in host RAM, or turn offload_layers off for this model.")
+            with torch.no_grad(), _no_inference_mode():
+                # No fetch may still be reading the host copy, nor writing the slot.
+                for event in (getattr(b, "events", None) or {}).values():
+                    event.synchronize()
+                b.host[k].copy_(cur.data)
+                if b.resident and b.slot is not None:
+                    old.data.copy_(cur.data)
+                    cur.data = old.data
+                elif not b.resident:
+                    cur.data = b.empties[k]
+            for m, n, j in where:
+                if j == k and m._parameters.get(n) is old:
+                    m._parameters[n] = cur
+            del b.index[id(old)]
+            b.index[id(cur)] = k
+            b.params[k] = cur
+            old.data = b.empties[k]
+
     def _release(self, block):
         if getattr(block, "pending", False) and self._still_read(block):
             return
@@ -2172,6 +2261,7 @@ class BlockSwap:
             # Layer-major gradient accumulation runs every micro-batch through this block before letting it go.
             held[id(block)] = True
             return
+        self._rekey(block)
         freed = block.evict()
         if freed is not None:
             self.free[_pool_key(block)].append(getattr(freed, "raw", freed))
@@ -2384,6 +2474,12 @@ class BlockSwap:
             if b.disk is not None and any(p.requires_grad for p in b.params):
                 raise ValueError("Unsloth: offload_layers' disk tier holds frozen weights only; a weight of layer "
                                  f"{self.current} was unfrozen (full finetuning needs it in GPU or host RAM).")
+        self._rekey(b)
+        if torch.is_grad_enabled() and any(p.requires_grad for p in getattr(b, "params", ())):
+            raise ValueError(f"Unsloth: a weight of layer {self.current} was unfrozen after offload_layers was "
+                             "installed, so each fetch would overwrite its optimizer updates with the frozen host "
+                             "copy. Unfreeze it before loading with offload_layers (trained weights stay on the "
+                             "GPU), or keep it frozen.")
         if self._auto and not self._settled:
             self._note_block_peak(b)
         self._fetch(b, steal = True)
