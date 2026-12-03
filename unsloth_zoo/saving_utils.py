@@ -3041,7 +3041,7 @@ pass
 _FP8_WEIGHT_DTYPES = tuple(
     getattr(torch, _n) for _n in ("float8_e4m3fn", "float8_e5m2") if hasattr(torch, _n)
 )
-# `.scale`: DeepSeek-V4.1's released layout, an e8m0 `<base>.scale` beside each FP8 `<base>.weight`.
+# `.scale`: DeepSeek-V4.1's released layout (e8m0 `<base>.scale` beside each FP8 `<base>.weight`).
 _FP8_SCALE_SUFFIXES = (".weight_scale_inv", ".weight_scale", ".input_scale", ".activation_scale",
                        "_input_scale", "_activation_scale", "_scale_inv", "_scale", ".scale")
 # safetensors header dtype tags for FP8 weights (used to find genuine scale companions).
@@ -3151,7 +3151,7 @@ def _fp8_dequantize_weight(file, header_metadata, weight_key, weight_block_size 
     if W.dtype not in _FP8_WEIGHT_DTYPES:
         return W, []
     base = weight_key[: -len(".weight")] if weight_key.endswith(".weight") else weight_key
-    # <base>.weight_scale(_inv) / <base>.scale for .weight; <key>_scale(_inv) for fused params.
+    # Fused params (no `.weight`) take `<key>_scale(_inv)`.
     scale_inv = None
     for suffix in (".weight_scale_inv", ".weight_scale", "_scale_inv", "_scale", ".scale"):
         cand = base + suffix
