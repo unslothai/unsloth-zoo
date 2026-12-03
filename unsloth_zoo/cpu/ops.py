@@ -1318,6 +1318,32 @@ def _plain_head_weight(head):
     return None
 
 
+def _packed_head(head):
+    """An unhooked packed GGUF output head (unsloth gguf_packed_head: blocks decoded per vocabulary chunk), or None."""
+    if not isinstance(head, torch.nn.Module) or "forward" in vars(head) or any(
+        getattr(head, name, None) for name in ("_forward_hooks", "_forward_pre_hooks", "_backward_hooks", "_backward_pre_hooks")
+    ):
+        return None
+    try:
+        from unsloth_zoo.fused_losses.packed_head import packed_lm_head
+    except Exception:
+        return None
+    return packed_lm_head(head)
+
+
+def _packed_head_cross_entropy(head, hidden, labels, num_items_in_batch = None, ignore_index = -100, shift_labels = None,
+                               softcap = None, logit_scale = 1.0):
+    """chunked_linear_cross_entropy for a packed head: its rows are decoded one vocabulary chunk at a time, never whole."""
+    from unsloth_zoo.fused_losses.packed_head import packed_head_ce_loss
+    kwargs = {"ignore_index": ignore_index}
+    if softcap:
+        kwargs["logit_softcapping"] = float(softcap)
+    if float(logit_scale) != 1.0:
+        kwargs["logit_scale_multiply"] = float(logit_scale)
+    targets, shift = (labels, True) if shift_labels is None else (shift_labels, False)
+    return packed_head_ce_loss(head, hidden, targets, n_items = num_items_in_batch, shift_labels = shift, kwargs = kwargs)
+
+
 @functools.lru_cache(maxsize = None)
 def _forward_takes_index_logits_to_keep(cls):
     """True when cls.forward slices with transformers' `slice(-k, None) if isinstance(logits_to_keep, int) else
@@ -1340,7 +1366,10 @@ def _logits_to_keep_as_index(model, input_ids, inputs_embeds, logits_to_keep):
     tokens = input_ids if input_ids is not None else inputs_embeds
     if tokens is None or tokens.dim() < 2 or tokens.shape[1] <= logits_to_keep:
         return logits_to_keep  # decode steps (one new token) and nothing-to-slice calls stop here
-    weight = getattr(model.get_output_embeddings(), "weight", None)
+    head = model.get_output_embeddings()
+    if _packed_head(head) is not None:
+        return logits_to_keep  # its forward slices vocabulary chunks itself; reading .weight would decode it whole
+    weight = getattr(head, "weight", None)
     if not isinstance(weight, torch.Tensor) or weight.dtype not in (torch.bfloat16, torch.float16) \
             or weight.device.type != "cpu" or not _forward_takes_index_logits_to_keep(type(model)):
         return logits_to_keep
@@ -1379,11 +1408,13 @@ def patch_chunked_causal_lm_loss(model):
         if past_key_values is None:
             past_key_values = cache
         shift_labels = kwargs.pop("shift_labels", None)
-        head_weight = _plain_head_weight(self.get_output_embeddings())
+        head = self.get_output_embeddings()
+        head_weight = _plain_head_weight(head)
+        packed_head = _packed_head(head) if head_weight is None else None
         # Re-read per call: a cap or scale changed after patching must not train on the old one.
         transform = _config_transform(self) if transformed else (None, 1.0)
         if transform is None:
-            head_weight = None  # the stock forward
+            head_weight = packed_head = None  # the stock forward
         softcap, logit_scale = transform or (None, 1.0)
         logps_targets = vars(self).get("_unsloth_cpu_logps_targets", None)
         if logps_targets is not None and head_weight is not None and labels is None and shift_labels is None:
@@ -1407,7 +1438,7 @@ def patch_chunked_causal_lm_loss(model):
                 result["log_sum_sq_probs"] = sq.view(batch_size, length)
             return result
         if (labels is None and shift_labels is None) or not torch.is_grad_enabled() \
-                or not getattr(self, "_unsloth_cpu_chunked_ce_active", False) or head_weight is None:
+                or not getattr(self, "_unsloth_cpu_chunked_ce_active", False) or (head_weight is None and packed_head is None):
             if shift_labels is not None:
                 kwargs["shift_labels"] = shift_labels
             logits_to_keep = _logits_to_keep_as_index(self, input_ids, inputs_embeds, logits_to_keep)
@@ -1421,7 +1452,7 @@ def patch_chunked_causal_lm_loss(model):
         ignore_index = kwargs.pop("ignore_index", -100)
         kwargs.pop("return_dict", None)
         # Full fine-tuning with tied embeddings: the embedding's gradient rows go into the head gradient buffer.
-        link = _tied_embedding_link(self, head_weight, input_ids, inputs_embeds)
+        link = _tied_embedding_link(self, head_weight, input_ids, inputs_embeds) if head_weight is not None else None
         if link is not None:
             embed = self.get_input_embeddings()
             inputs_embeds, input_ids = _TiedEmbedding.apply(input_ids, head_weight, embed.padding_idx, link), None
@@ -1432,11 +1463,17 @@ def patch_chunked_causal_lm_loss(model):
             **kwargs,
         )
         hidden = outputs.last_hidden_state if hasattr(outputs, "last_hidden_state") else outputs[0]
-        loss = chunked_linear_cross_entropy(
-            hidden, head_weight, labels,
-            num_items_in_batch = num_items_in_batch, shift_labels = shift_labels, ignore_index = ignore_index,
-            softcap = softcap, logit_scale = logit_scale, head_grad_link = link,
-        )
+        if packed_head is not None:
+            loss = _packed_head_cross_entropy(
+                packed_head, hidden, labels, num_items_in_batch = num_items_in_batch, ignore_index = ignore_index,
+                shift_labels = shift_labels, softcap = softcap, logit_scale = logit_scale,
+            )
+        else:
+            loss = chunked_linear_cross_entropy(
+                hidden, head_weight, labels,
+                num_items_in_batch = num_items_in_batch, shift_labels = shift_labels, ignore_index = ignore_index,
+                softcap = softcap, logit_scale = logit_scale, head_grad_link = link,
+            )
         return CausalLMOutputWithPast(
             loss = loss, logits = None,
             **{output_cache_field: outputs.get("cache", outputs.get("past_key_values")) if hasattr(outputs, "get")

@@ -905,6 +905,27 @@ def _install_chunked_preference_forward(trainer):
     return True
 
 
+# TRL trainers whose loss scores a packed GGUF lm_head chunk by chunk (ops.patch_chunked_causal_lm_loss).
+_PACKED_HEAD_TRAINER_MODULES = ("trl.trainer.sft_trainer", "trl.trainer.iterative_sft_trainer")
+
+
+def _densify_packed_heads(trainer):
+    """The preference, distillation and RL scorers read a dense lm_head (a packed GGUF head would fall back to full
+    logits or decode whole per read): decode it once, as it was before the head stayed packed. SFT keeps it packed."""
+    owner = next((c for c in type(trainer).__mro__ if (c.__module__ or "").startswith("trl.")), None)
+    if owner is None or owner.__module__ in _PACKED_HEAD_TRAINER_MODULES:
+        return 0
+    decoded = 0
+    for name in ("model", "ref_model", "teacher_model"):
+        model = vars(trainer).get(name)
+        get_head = getattr(model, "get_output_embeddings", None)
+        head = get_head() if callable(get_head) else None
+        densify = getattr(head, "unsloth_densify", None)
+        if callable(densify) and getattr(head, "_unsloth_packed_lm_head", False):
+            decoded += bool(densify(reason = f"the {owner.__name__} loss scores a dense lm_head"))
+    return decoded
+
+
 def _patch_cpu_preference_trainers(trainer_cls):
     """Trainer.__init__ builds the accelerator once per trainer: the hook that sees every TRL trainer instance without
     importing trl.experimental (which warns on import)."""
@@ -915,6 +936,7 @@ def _patch_cpu_preference_trainers(trainer_cls):
     @functools.wraps(original)
     def create_accelerator_and_postprocess(self, *args, **kwargs):
         result = original(self, *args, **kwargs)
+        _densify_packed_heads(self)
         try:
             _install_chunked_preference_forward(self)
         except Exception:
