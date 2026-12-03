@@ -639,11 +639,9 @@ def _trl_logprob_contract(kernel):
 
 
 def _score_labelled_rows_only(trl_utils):
-    """TRL >= 1.18's fused head scores only labelled positions where Triton runs and every position elsewhere (fixed
-    tile shapes for Neuron), so on CPU every prompt and padding row went through the LM head and was thrown away
-    (GRPO: 2552 rows for 746 completion tokens). The CPU / MPS torch path has no tile shapes: score only labelled rows
-    there too. Same log-probs and gradients, bitwise. `_use_triton` in trl.trainer.utils only picks that compaction;
-    TRL's kernels keep their own copy, so their Triton-or-torch choice is unchanged."""
+    """TRL >= 1.18 scores only labelled rows on Triton devices and every row elsewhere (fixed tile shapes for Neuron);
+    CPU / MPS have no tile shapes, so score only labelled rows there too. Only trl.trainer.utils' copy of `_use_triton`
+    is wrapped: TRL's kernels keep their own, so their Triton-or-torch choice is unchanged."""
     original = getattr(trl_utils, "_use_triton", None)
     if original is None or getattr(original, "_unsloth_cpu_compact", False) \
             or os.environ.get("UNSLOTH_CPU_COMPACT_HEAD_ROWS", "1") == "0":

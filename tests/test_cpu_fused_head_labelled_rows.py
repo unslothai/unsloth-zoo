@@ -14,10 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""TRL >= 1.18's fused LM head (DPO, KTO, GRPO, RLOO) scores only labelled positions on Triton devices and every
-position elsewhere. On CPU the prompt and padding rows went through the LM head and were discarded; the CPU backend
-now scores only the labelled rows, with the same log-probs and gradients."""
-
 import os
 import sys
 
@@ -31,7 +27,7 @@ from _tiny_qwen3 import tiny_snapshot  # noqa: E402
 def _trl_utils():
     trl_utils = pytest.importorskip("trl.trainer.utils")
     if not hasattr(trl_utils, "add_fused_lm_head") or not hasattr(trl_utils, "_use_triton"):
-        pytest.skip("this TRL's fused LM head has no labelled-row compaction switch (TRL < 1.18)")
+        pytest.skip(reason = "TRL < 1.18: fused LM head has no labelled-row compaction switch")
     return trl_utils
 
 
@@ -49,11 +45,10 @@ def test_cpu_and_mps_compact_accelerators_unchanged(monkeypatch):
     assert ops.patch_trl_fused_lm_head() is True
     assert ops.patch_trl_fused_lm_head() is True
     patched = trl_utils._use_triton
-    assert patched.__wrapped__ is original  # wrapped once
+    assert patched.__wrapped__ is original
     assert patched(torch.device("cpu")) and patched(torch.device("mps"))
     for device in ("cuda", "xpu", "meta"):
         assert patched(torch.device(device)) == original(torch.device(device))
-    # Kill switch: TRL's own choice stays.
     monkeypatch.setattr(trl_utils, "_use_triton", original)
     monkeypatch.setenv("UNSLOTH_CPU_COMPACT_HEAD_ROWS", "0")
     ops.patch_trl_fused_lm_head()
@@ -81,7 +76,7 @@ def test_fused_head_scores_only_labelled_rows_with_identical_results(monkeypatch
     torch.manual_seed(0)
     model = AutoModelForCausalLM.from_pretrained(tiny_snapshot(), dtype = torch.float32)
     trl_utils.add_fused_lm_head(model, outputs = outputs)
-    # GRPO-shaped: prompt rows unlabelled, completions of different lengths (padding unlabelled too).
+    # GRPO-shaped: unlabelled prompt and padding rows.
     ids = torch.randint(5, model.config.vocab_size - 5, (3, 14))
     attention = torch.ones_like(ids)
     attention[1, 11:] = 0
@@ -113,3 +108,18 @@ def test_fused_head_scores_only_labelled_rows_with_identical_results(monkeypatch
     assert grads_kept.keys() == grads_all.keys() and len(grads_all) > 0
     for name in grads_all:
         torch.testing.assert_close(grads_kept[name], grads_all[name], rtol = 1e-4, atol = 1e-5)
+
+
+def test_all_unlabelled_microbatch_backward(monkeypatch):
+    trl_utils = _trl_utils()
+    from transformers import AutoModelForCausalLM
+    from unsloth_zoo.cpu import ops
+    monkeypatch.setattr(trl_utils, "_use_triton", _original(trl_utils._use_triton))
+    monkeypatch.delenv("UNSLOTH_CPU_COMPACT_HEAD_ROWS", raising = False)
+    assert ops.patch_trl_fused_lm_head() is True
+    model = AutoModelForCausalLM.from_pretrained(tiny_snapshot(), dtype = torch.float32)
+    trl_utils.add_fused_lm_head(model, outputs = ("log_probs", "entropy"))
+    ids = torch.randint(5, model.config.vocab_size - 5, (2, 9))
+    out = model(input_ids = ids, labels = torch.full_like(ids, -100), fused_lm_head = True)
+    (out.loss + out.entropy.sum()).backward()
+    assert out.loss.item() == 0 and torch.count_nonzero(out.log_probs) == 0
