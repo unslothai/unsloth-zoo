@@ -513,6 +513,8 @@ def test_packed_sft_step_counts_every_ranks_tokens():
     _count_sft_tokens(trainer, model, {"position_ids": torch.tensor([[0, 1, 2, 0, 1, 0, 1, 2, 3]])})
     assert len(gathered) == 1
     assert trainer._total_train_tokens == 18 and trainer._metrics["train"]["num_tokens"] == [18]
+    _count_sft_tokens(trainer, model, {"position_ids": torch.arange(9).expand(3, 1, 9)})  # mrope ids
+    assert trainer._total_train_tokens == 36
 
 
 def _sft_trainer_stub(model, loss_type = "nll", accepts = False, **extra):

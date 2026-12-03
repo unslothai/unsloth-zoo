@@ -957,9 +957,9 @@ def _count_sft_tokens(trainer, model, inputs):
         if mask is not None:
             trainer._total_train_tokens += trainer.accelerator.gather_for_metrics(mask.sum()).sum().item()
         elif inputs.get("position_ids", None) is not None:
-            # Padding-free (packed) rows: every rank's count, as TRL gathers it.
+            # Padding-free rows: gathered as TRL does; size(-1) also covers 3D mrope ids.
             position_ids = inputs["position_ids"]
-            local = torch.tensor(position_ids.numel(), device = position_ids.device)
+            local = torch.tensor(position_ids.size(-1), device = position_ids.device)
             trainer._total_train_tokens += trainer.accelerator.gather_for_metrics(local).sum().item()
     metrics[mode]["num_tokens"] = [trainer._total_train_tokens]
 
