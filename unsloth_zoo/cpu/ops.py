@@ -640,16 +640,10 @@ def _trl_logprob_contract(kernel):
     return names, 5 + sum(_TRL_LOGPROB_EXTRA_ARGS.get(name, 0) for name in extra), known
 
 
-# TRL modules holding their own `_use_triton` binding for the labelled-row switch (DistillationTrainer since 1.17).
-_TRL_COMPACT_ROW_MODULES = ("trl.trainer.utils", "trl.trainer.distillation_trainer")
-
-
 def _score_labelled_rows_only(trl_utils):
     """TRL >= 1.18 scores only labelled rows on Triton devices and every row elsewhere (fixed tile shapes for Neuron);
-    CPU / MPS have no tile shapes, so score only labelled rows there too. Only the trainer-side bindings of
-    `_use_triton` are wrapped (trl.trainer.utils' fused head, DistillationTrainer's chunked divergence loss, and any
-    other trl.trainer / trl.experimental module holding the same function): TRL's kernels keep their own, so their
-    Triton-or-torch choice is unchanged."""
+    CPU / MPS have no tile shapes, so score only labelled rows there too. Only trainer-side copies of `_use_triton`
+    (fused head, DistillationTrainer's divergence loss) are wrapped: TRL's kernels keep their Triton-or-torch choice."""
     original = getattr(trl_utils, "_use_triton", None)
     while getattr(original, "_unsloth_cpu_compact", False):
         original = original.__wrapped__
@@ -662,11 +656,10 @@ def _score_labelled_rows_only(trl_utils):
 
     _use_triton._unsloth_cpu_compact = True
     modules = [trl_utils]
-    for name in _TRL_COMPACT_ROW_MODULES[1:]:
-        try:
-            modules.append(importlib.import_module(name))
-        except Exception:
-            pass
+    try:
+        modules.append(importlib.import_module("trl.trainer.distillation_trainer"))  # binds its own copy on import
+    except Exception:
+        pass
     modules += [module for name, module in list(sys.modules.items())
                 if module is not None and name.startswith(("trl.trainer.", "trl.experimental."))]
     for module in modules:
