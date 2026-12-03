@@ -29,21 +29,36 @@ transformers = pytest.importorskip("transformers")
 # transformers 5 fuses the experts into 3-D stacks; 4.x keeps per-expert Linears its quantizer already sizes.
 pytestmark = pytest.mark.skipif(int(transformers.__version__.split(".")[0]) < 5, reason = "transformers 4.x")
 
-from safetensors.torch import save_file
+from safetensors.torch import save_file  # noqa: E402
 
-from unsloth_zoo import device_map_planner as planner
-from unsloth_zoo.block_swap import swap_indices
+from unsloth_zoo import device_map_planner as planner  # noqa: E402
+from unsloth_zoo.block_swap import swap_indices  # noqa: E402
 
-L, E, H, I, V = 12, 8, 256, 128, 512
-# Per expert: gate and up (I x H), down (H x I); codes are two per byte, fp8 scales one per 16, one fp32 global each.
-CODES = E * 3 * I * H // 2
-KEPT = E * 3 * I * H // 16 + E * 3 * 4
+L, E, H, FF, V = 12, 8, 256, 128, 512
+
+
+@pytest.fixture(autouse = True)
+def packed_loader(monkeypatch):
+    """Stand in for unsloth's packed expert loader patch, which the planner requires before sizing packed."""
+    from transformers.quantizers.quantizer_compressed_tensors import CompressedTensorsHfQuantizer
+
+    original = CompressedTensorsHfQuantizer._process_model_before_weight_loading
+
+    def hook(self, model, **kwargs):
+        return original(self, model, **kwargs)
+
+    hook._unsloth_packed_experts = True
+    monkeypatch.setattr(CompressedTensorsHfQuantizer, "_process_model_before_weight_loading", hook)
+    return original
+# Per expert: gate and up (FF x H), down (H x FF); codes are two per byte, fp8 scales one per 16, one fp32 global each.
+CODES = E * 3 * FF * H // 2
+KEPT = E * 3 * FF * H // 16 + E * 3 * 4
 PACKED = CODES + KEPT
 
 
 def _write(path, experts = E, fmt = "nvfp4"):
     config = {
-        "architectures": ["OlmoeForCausalLM"], "model_type": "olmoe", "hidden_size": H, "intermediate_size": I,
+        "architectures": ["OlmoeForCausalLM"], "model_type": "olmoe", "hidden_size": H, "intermediate_size": FF,
         "num_attention_heads": 4, "num_key_value_heads": 4, "num_hidden_layers": L, "num_experts": E,
         "num_experts_per_tok": 2, "vocab_size": V, "max_position_embeddings": 512, "tie_word_embeddings": False,
         "torch_dtype": "bfloat16",
@@ -63,7 +78,7 @@ def _write(path, experts = E, fmt = "nvfp4"):
     tensors = {}
     for layer in range(L):
         for e in range(experts):
-            for proj, (n, k) in (("gate_proj", (I, H)), ("up_proj", (I, H)), ("down_proj", (H, I))):
+            for proj, (n, k) in (("gate_proj", (FF, H)), ("up_proj", (FF, H)), ("down_proj", (H, FF))):
                 base = f"model.layers.{layer}.mlp.experts.{e}.{proj}"
                 if fmt == "nvfp4":
                     tensors[base + ".weight_packed"] = torch.zeros(n, k // 2, dtype = torch.uint8)
@@ -90,7 +105,7 @@ def test_packed_experts_are_charged_their_checkpoint_bytes(tmp_path):
     assert sum(kept for _, kept in stacks.values()) == L * KEPT
     # Everything outside the experts is unchanged: the 16-bit size less the 16-bit stacks plus the packed bytes.
     dense = sum(p.numel() * p.element_size() for p in experts.parameters())
-    assert dense == E * 3 * I * H * 2
+    assert dense == E * 3 * FF * H * 2
     os.environ["UNSLOTH_PACKED_EXPERTS"] = "0"
     try:
         _, _, plain = _layer_sizes(str(tmp_path))
@@ -130,4 +145,13 @@ def test_experts_the_loader_would_not_pack_stay_16_bit(tmp_path, case):
     path = _write(tmp_path, experts = E - 1) if case == "missing_expert" else _write(tmp_path, fmt = "bf16")
     model, _, sizes = _layer_sizes(path)
     assert planner._packed_stack_bytes(model) == {}
-    assert sizes["model.layers.0.mlp.experts"] == E * 3 * I * H * 2
+    assert sizes["model.layers.0.mlp.experts"] == E * 3 * FF * H * 2
+
+
+def test_without_the_packed_loader_experts_stay_16_bit(tmp_path, monkeypatch, packed_loader):
+    from transformers.quantizers.quantizer_compressed_tensors import CompressedTensorsHfQuantizer
+
+    monkeypatch.setattr(CompressedTensorsHfQuantizer, "_process_model_before_weight_loading", packed_loader)
+    model, _, sizes = _layer_sizes(_write(tmp_path))
+    assert planner._packed_stack_bytes(model) == {}
+    assert sizes["model.layers.0.mlp.experts"] == E * 3 * FF * H * 2

@@ -803,8 +803,7 @@ def _mxfp4_scale_bytes(model: nn.Module, hf_quantizer: Any = None) -> tuple[dict
 
 
 def _finish_sizes(model: nn.Module, hf_quantizer: Any, sizes: dict[str, int]) -> dict[str, int]:
-    """Tied head charged once, the MXFP4 scales transformers 5 attaches only at load charged to their module, and
-    routed-expert stacks Unsloth keeps packed charged at their packed bytes."""
+    """Tied head charged once, load-time MXFP4 scales charged to their module, packed expert stacks at their bytes."""
     sizes = _drop_tied_head_bytes(model, sizes)
     _, missing = _mxfp4_scale_bytes(model, hf_quantizer)
     packed = _packed_stack_bytes(model)
@@ -826,10 +825,9 @@ def _finish_sizes(model: nn.Module, hf_quantizer: Any, sizes: dict[str, int]) ->
     return sizes
 
 
-# Packed per-expert NVFP4 / MXFP8 checkpoints (compressed-tensors, ModelOpt) whose experts transformers 5 fuses into
-# 3-D stacks: the meta model holds those stacks in 16 bit, but Unsloth's packed expert loader
-# (unsloth/models/packed_expert_loader.py) keeps the checkpoint's codes and scales instead, about a quarter of that
-# for NVFP4. These mirror its header check so the plan charges what the load allocates.
+# Unsloth's packed expert loader (unsloth/models/packed_expert_loader.py) keeps per-expert NVFP4 / MXFP8 codes and
+# scales where the transformers 5 meta model holds 16-bit 3-D stacks; these mirror its checks so the plan charges
+# what the load allocates.
 _PACKED_STACKS_ATTR = "_unsloth_packed_stack_bytes"
 _PACKED_EXPERT_KEY = re.compile(
     r"^(?P<prefix>.+)\.experts\.(?P<idx>\d+)\.(?P<proj>[A-Za-z0-9_]+)\."
@@ -839,21 +837,41 @@ _SAFETENSORS_BYTES = {"U8": 1, "I8": 1, "F8_E4M3": 1, "F8_E5M2": 1, "F16": 2, "B
 
 
 def _packed_stack_bytes(model: nn.Module) -> dict[str, tuple[int, int]]:
-    """``{stack param name: (bytes it takes, bytes that stay on the card when its layer swaps)}`` for routed-expert
-    stacks the load keeps packed (:func:`attach_packed_expert_sizes`); empty otherwise."""
+    """``{stack param name: (bytes, bytes kept on the card when its layer swaps)}`` set by
+    :func:`attach_packed_expert_sizes`, else empty."""
     return getattr(model, "__dict__", {}).get(_PACKED_STACKS_ATTR) or {}
 
 
 def _packed_experts_enabled() -> bool:
-    """unsloth's ``packed_experts_enabled``: on unless UNSLOTH_PACKED_EXPERTS is off or full finetuning dequantizes."""
+    """unsloth's ``packed_experts_enabled``."""
     if os.environ.get("UNSLOTH_ENABLE_FULL_FINETUNING", "0") == "1":
         return False
     return os.environ.get("UNSLOTH_PACKED_EXPERTS", "1").strip().lower() not in ("0", "false", "off", "no")
 
 
+def _packed_loader_installed() -> bool:
+    """Whether unsloth's packed expert loader patched the quantizer; without it (planner used alone, or an unsloth
+    that predates the loader) the experts load in 16 bit."""
+    try:
+        from transformers.quantizers.quantizer_compressed_tensors import CompressedTensorsHfQuantizer
+    except Exception:
+        return False
+    hook = getattr(CompressedTensorsHfQuantizer, "_process_model_before_weight_loading", None)
+    return bool(getattr(hook, "_unsloth_packed_experts", False))
+
+
+def _fused_expert_stacks(model: nn.Module) -> list:
+    out = []
+    for name, module in model.named_modules():
+        gu, dn = module._parameters.get("gate_up_proj"), module._parameters.get("down_proj")
+        if gu is not None and dn is not None and gu.dim() == 3 and dn.dim() == 3:
+            out.append((name, module, gu, dn))
+    return out
+
+
 def _safetensors_header_entries(model_name_or_path: str, hub_kwargs: Mapping[str, Any]) -> list[tuple[str, str, tuple]]:
-    """``[(key, dtype, shape)]`` of a checkpoint's tensors, from the safetensors headers only (a local folder, the
-    hub cache when offline, else ranged reads of the Hub files)."""
+    """``[(key, dtype, shape)]`` from the safetensors headers only: a local folder, the hub cache when offline, else
+    ranged Hub reads."""
     import glob
     import json
     import struct
@@ -888,8 +906,7 @@ def _safetensors_header_entries(model_name_or_path: str, hub_kwargs: Mapping[str
 
 
 def _packed_expert_format(entries: Mapping[tuple, tuple]) -> str | None:
-    """nvfp4 (compressed-tensors), nvfp4_modelopt or mxfp8 when every expert projection is packed alike
-    (unsloth packed_expert_loader._format_of), else None."""
+    """unsloth packed_expert_loader._format_of: nvfp4, nvfp4_modelopt or mxfp8 when every projection agrees."""
     by_proj: dict = {}
     for (idx, proj, suffix), (dtype, shape) in entries.items():
         by_proj.setdefault((idx, proj), {})[suffix] = (dtype, shape)
@@ -910,7 +927,7 @@ def _packed_expert_format(entries: Mapping[tuple, tuple]) -> str | None:
 
 
 def _match_expert_prefix(module_name: str, prefixes: Sequence[str]) -> str | None:
-    """Checkpoint prefix of an experts module via the longest shared tail (unsloth packed_expert_loader)."""
+    """unsloth packed_expert_loader._match_prefix."""
     if not module_name.endswith(".experts"):
         return None
     parts = module_name[: -len(".experts")].split(".")
@@ -927,23 +944,18 @@ def _match_expert_prefix(module_name: str, prefixes: Sequence[str]) -> str | Non
 def packed_expert_stack_bytes(
     model: nn.Module, hf_quantizer: Any, entries: Sequence[tuple[str, str, tuple]]
 ) -> dict[str, tuple[int, int]]:
-    """``{stack param name: (bytes, bytes kept on the card when its layer swaps)}`` for the 3-D routed-expert
-    stacks Unsloth's packed expert loader will keep packed, given the checkpoint's ``(key, dtype, shape)`` headers.
-    All or nothing, as the loader: one stack it would not pack (it then loads them all in 16 bit) returns {}."""
+    """``{stack param name: (bytes, bytes kept on the card when its layer swaps)}`` for the stacks the packed expert
+    loader keeps packed, from the checkpoint's ``(key, dtype, shape)`` headers. All or nothing, as the loader."""
     if hf_quantizer is None or type(hf_quantizer).__name__ != "CompressedTensorsHfQuantizer":
         return {}
     if getattr(getattr(hf_quantizer, "quantization_config", None), "dequantize", False) or not _packed_experts_enabled():
         return {}
     try:
-        import transformers.core_model_loading  # noqa: F401  (the loader patches transformers 5 conversions only)
+        import transformers.core_model_loading  # noqa: F401
         from .packed_experts import stack_rows_are_transposed
     except Exception:
         return {}
-    fused = []
-    for name, module in model.named_modules():
-        gu, dn = module._parameters.get("gate_up_proj"), module._parameters.get("down_proj")
-        if gu is not None and dn is not None and gu.dim() == 3 and dn.dim() == 3:
-            fused.append((name, module, gu, dn))
+    fused = _fused_expert_stacks(model)
     if not fused:
         return {}
     found: dict = {}
@@ -965,8 +977,9 @@ def packed_expert_stack_bytes(
             return {}
         if fmt is None or not isinstance(orient[0], bool) or orient[0] is not orient[1]:
             return {}
-        E = gu.shape[0]
-        if {idx for idx, _, _ in found[prefix]} != set(range(E)) or dn.shape[0] != E:
+        E, two_i, H = (gu.shape[0], gu.shape[2], gu.shape[1]) if orient[0] else tuple(gu.shape)
+        want_down = (E, two_i // 2, H) if orient[0] else (E, H, two_i // 2)
+        if tuple(dn.shape) != want_down or {idx for idx, _, _ in found[prefix]} != set(range(E)):
             return {}
         formats.add(fmt)
         code = "weight_packed" if fmt == "nvfp4" else "weight"
@@ -979,8 +992,7 @@ def packed_expert_stack_bytes(
             if suffix == code:
                 codes += nbytes
             elif suffix == "weight_scale" or suffix == glob_key:
-                kept += nbytes  # block_swap._STACK_COMPANIONS: stay on the card when the layer swaps
-        # Packed bytes scale with the elements, so split the experts' bytes between the two stacks by their sizes.
+                kept += nbytes  # block_swap._STACK_COMPANIONS stay resident
         total = gu.numel() + dn.numel()
         for leaf, p in (("gate_up_proj", gu), ("down_proj", dn)):
             share = p.numel() / total
@@ -991,11 +1003,14 @@ def packed_expert_stack_bytes(
 def attach_packed_expert_sizes(
     model: nn.Module, hf_quantizer: Any, model_name_or_path: str | None, hub_kwargs: Mapping[str, Any] | None = None
 ) -> dict[str, tuple[int, int]]:
-    """Read the checkpoint headers and record the packed routed-expert stacks on the meta model, so every size
-    taken from it charges their packed bytes. Any failure leaves them at 16 bit, an over-estimate."""
+    """Record the packed expert stacks on the meta model so every size taken from it charges their packed bytes.
+    Any failure leaves them at 16 bit, an over-estimate."""
     if model_name_or_path is None or hf_quantizer is None:
         return {}
     if type(hf_quantizer).__name__ != "CompressedTensorsHfQuantizer" or not _packed_experts_enabled():
+        return {}
+    # Before any header read: a dense model or a missing loader would only pay a Hub round trip for nothing.
+    if not _fused_expert_stacks(model) or not _packed_loader_installed():
         return {}
     try:
         out = packed_expert_stack_bytes(
@@ -2956,8 +2971,7 @@ def plan_block_swap(
     first_name = {}
     for k, p in model.named_parameters():
         first_name.setdefault(id(p), k)
-    # MXFP4 scales and packed NVFP4 / MXFP8 expert scales stay resident when their layer swaps: neither freed nor
-    # held in a slot.
+    # MXFP4 and packed expert scales stay resident when their layer swaps: neither freed nor held in a slot.
     counted, missing = _mxfp4_scale_bytes(model, hf_quantizer)
     scales = {**counted, **missing}
     for name, (_, kept_on_card) in _packed_stack_bytes(model).items():
