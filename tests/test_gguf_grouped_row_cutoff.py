@@ -85,6 +85,7 @@ def test_routing_above_and_below_the_cap(ggml_type, transpose_b, fresh_caps, mon
     real_mm, real_chunk = gguf_ops._mm_launch, gguf_ops._chunk_grouped_mm
     monkeypatch.setattr(gguf_ops, "_mm_launch", lambda *a, **k: launches.append(a[12]) or real_mm(*a, **k))
     monkeypatch.setattr(gguf_ops, "_chunk_grouped_mm", lambda *a, **k: chunks.append(real_chunk(*a, **k)) or chunks[-1])
+    torch.manual_seed(0)
     E, N, K = 6, 64, 256
     packed = random_packed(ggml_type, E * N, K, seed = 2, special = False).reshape(E, N, -1).cuda()
     w = dequantize_reference(packed.cpu(), ggml_type, (E, N, K)).cuda()
@@ -95,7 +96,8 @@ def test_routing_above_and_below_the_cap(ggml_type, transpose_b, fresh_caps, mon
         x = (torch.randn(sum(counts_l), K if transpose_b else N, device = "cuda") * 0.1).bfloat16()
         y = gguf_grouped_mm(x, packed, ggml_type, (E, N, K), counts, transpose_b = transpose_b)
         ref = _oracle(x, w, counts, transpose_b)
-        stock = _oracle(x.float(), w.bfloat16().float(), counts, transpose_b)
+        # Stock = bf16 weights in fp32, rounded to the bf16 output like y (an unrounded stock flaked 1 in 15 on L4).
+        stock = _oracle(x.float(), w.bfloat16().float(), counts, transpose_b).to(x.dtype)
         assert (y.double() - ref).abs().mean() <= 1.5 * (stock - ref).abs().mean() + 1e-3
         if fused:
             assert launches == [True] and not chunks
