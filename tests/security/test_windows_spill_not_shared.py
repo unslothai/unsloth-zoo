@@ -19,6 +19,10 @@
 
 import importlib.util
 import os
+import sys
+
+import pytest
+import torch
 
 _HERE = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 _spec = importlib.util.spec_from_file_location(
@@ -55,3 +59,22 @@ def test_checkpoint_reads_stay_shared(monkeypatch, tmp_path):
     monkeypatch.setattr(_disk, "_kernel32", lambda: k)
     _disk._WinFile(str(tmp_path / "model.safetensors")).close()
     assert k.calls[-1][1] == _disk._SHARE_ALL
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason = "real Windows sharing semantics")
+def test_live_spill_refuses_a_second_open_on_windows(tmp_path):
+    store = _disk.SpillFile(1 << 20, directory = str(tmp_path))
+    src = torch.arange(256, dtype = torch.uint8).repeat(16)
+    base = store.write_region([(src, 0)], src.nbytes)
+    with pytest.raises(PermissionError):
+        open(store.path, "rb")
+    view, owner = _disk.read_bytes(store, base, src.nbytes)
+    assert torch.equal(view, src)
+    store.close()
+    assert not os.path.exists(store.path)
+    ckpt = tmp_path / "model.safetensors"
+    ckpt.write_bytes(bytes(8192))
+    f = _disk._CkptFile(str(ckpt))
+    with open(ckpt, "rb") as other:
+        assert len(other.read()) == 8192
+    f.close()
