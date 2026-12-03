@@ -44,7 +44,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from threading import RLock, local
-from types import FunctionType, MethodType, ModuleType, SimpleNamespace
+from types import CodeType, FunctionType, MethodType, ModuleType, SimpleNamespace
 from typing import Callable, NamedTuple
 from weakref import finalize, ref
 
@@ -21081,6 +21081,184 @@ class InferenceScope(NamedTuple):
         return call is None or not self.serves or not self.serves.isdisjoint(call)
 
 
+_BANDED_OWNERS = {}
+_BANDED_LOCK = RLock()
+_BANDED_CALL = None
+_BANDED_CONCAT = mx.concatenate
+_BANDED_MASK_OPS = (mx.where, mx.arange, mx.array)
+
+
+@functools.lru_cache(maxsize = 2)
+def _known_banded_kernel(kernel):
+    # Inspect the bound native kernel's source and ABI. This trace never executes a GPU probe.
+    primitives = []
+
+    def trace(x):
+        return kernel(inputs = [x, x, x, mx.array(0, mx.int32)], template = [("T", mx.bfloat16), ("D_REL", 1),
+                      ("REL_EXTENT", 1), ("SLIDING", 0)], grid = (8, 8, 1), threadgroup = (8, 8, 1),
+                      output_shapes = [x.shape], output_dtypes = [x.dtype])[0]
+
+    def record(node):
+        if node["type"] == "primitive":
+            primitives.append(node)
+
+    try:
+        mx.export_function(record, trace, mx.zeros((1, 1, 1, 1), mx.bfloat16))
+        kernel_node, = primitives
+        if kernel_node["name"] != "CustomKernel":
+            return False
+        _, source, _, *abi = kernel_node["arguments"]
+        source_hash = hashlib.sha256(source.encode()).hexdigest()
+    except (TypeError, ValueError, RuntimeError, AttributeError, KeyError):
+        return False
+    return (source_hash == "f3cb28d33cac17b3bc7782da6b6073a0c69b57b624f5429d40cb70acd72b36bc"
+            and abi == [8, 8, 1, 8, 8, 1, [(True, True, False), (False, True, False), (True, False, False),
+                                           (False, False, False)], False, [], False, 0, 0])
+
+
+@functools.lru_cache(maxsize = 8)
+def _banded_source_matches(code, expected):
+    # Source lookup alone cannot detect a replacement code object at the same file and line.
+    lines, _ = inspect.findsource(code)
+    pending = [compile("".join(lines), code.co_filename, "exec", dont_inherit = True)]
+    while pending:
+        candidate = pending.pop()
+        if candidate == code:
+            return _ast_fingerprint(code) == expected
+        pending.extend(child for child in candidate.co_consts if type(child) is CodeType)
+    return False
+
+
+def _banded_call_sites(original, code):
+    # Route the mask builder, the sink concatenation and SDPA of the per-tile `attend` closure through the helpers.
+    tree = copy.deepcopy(_function_ast(code))
+    tree.args.args[:0] = [ast.arg(arg = name) for name in ("_banded_produce", "_banded_join", "_banded_attend")]
+    inner, = [stmt for stmt in tree.body if isinstance(stmt, ast.FunctionDef) and stmt.name == "attend"]
+    sites = []
+    for index, stmt in reversed(list(enumerate(inner.body))):
+        call = getattr(stmt, "value", None)
+        name = _source_expression(call.func) if isinstance(call, ast.Call) else None
+        if isinstance(stmt, ast.Assign) and name == "banded_additive_mask":
+            stmt.targets = [ast.Tuple(elts = [stmt.targets[0], ast.Name("proven", ast.Store())], ctx = ast.Store())]
+            call.args[:0] = [call.func]
+            call.func = ast.Name("_banded_produce", ast.Load())
+            sites.append(name)
+        elif isinstance(stmt, ast.Return) and name == "mx.fast.scaled_dot_product_attention":
+            mask, = [keyword for keyword in call.keywords if keyword.arg == "mask"]
+            joined = mask.value
+            joined.args[:0] = [joined.func, ast.Name("proven", ast.Load())]
+            joined.func = ast.Name("_banded_join", ast.Load())
+            mask.value = ast.Name("mask", ast.Load())
+            call.args[:0] = [call.func, ast.Name("self", ast.Load()), ast.Name("proven", ast.Load())]
+            call.func = ast.Name("_banded_attend", ast.Load())
+            target = ast.Tuple(elts = [ast.Name("mask", ast.Store()), ast.Name("proven", ast.Store())], ctx = ast.Store())
+            inner.body.insert(index, ast.Assign(targets = [target], value = joined))
+            sites.append(name)
+    assert sites == ["mx.fast.scaled_dot_product_attention", "banded_additive_mask"]
+    return _function_from_ast(original, tree)
+
+
+def _banded_attention_route(cls, language, producer):
+    original = vars(cls).get("_attention")
+    builder = getattr(language, "banded_additive_mask", None)
+    kernel = producer._mask_v2_kernel
+    roundup = producer._rup
+    bindings = ((original, language, "1630b3e2354406bc"), (builder, producer, "f7d2dee70ee79de8"),
+                (roundup, producer, "8e057f2daa501a1f"))
+    if not all(type(fn) is FunctionType and not hasattr(fn, "__wrapped__") and fn.__globals__ is vars(module)
+               for fn, module, _ in bindings):
+        return None
+    call_code, builder_code, roundup_code = (fn.__code__ for fn, _, _ in bindings)
+    try:
+        if (not all(_banded_source_matches(code, expected)
+                    for code, (_, _, expected) in zip((call_code, builder_code, roundup_code), bindings))
+                or type(kernel) is not type(mx.add) or not _known_banded_kernel(kernel)):
+            return None
+    except (OSError, TypeError, SyntaxError):
+        return None
+    adapted = _banded_call_sites(original, call_code)
+    from .utils import mlx_training_patches_active
+
+    def owns(layer):
+        held = _BANDED_OWNERS.get(id(layer))
+        return (held is not None and held[0] is layer and type(layer) is cls and vars(cls).get("_attention") is route
+                and not layer.training and not mlx_training_patches_active()
+                and os.environ.get("UNSLOTH_MLX_PROVEN_BANDED_MASK", "1") != "0")
+
+    def produce(native, rel, proj, offset, size, sliding, extent, *, left_padding, shape_ref):
+        # A query before the last key has that key in its future. A query at the last key has key zero beyond the band.
+        proven = (native is builder and language.mx is producer.mx is mx and producer._mask_v2_kernel is kernel
+                  and producer._rup is roundup and builder.__code__ is builder_code and roundup.__code__ is roundup_code
+                  and (mx.where, mx.arange, mx.array) == _BANDED_MASK_OPS and mx.default_device() == mx.gpu
+                  and mx.metal.is_available() and all(type(a) is mx.array for a in (rel, proj, shape_ref))
+                  and all(type(n) is int for n in (offset, size, sliding, extent))
+                  and rel.dtype in (mx.bfloat16, mx.float32) and rel.ndim == shape_ref.ndim == 4
+                  and proj.shape == (rel.shape[3], extent) and size == shape_ref.shape[2]
+                  and 0 < rel.shape[1] and 0 <= offset and offset + rel.shape[1] <= size < 2**31
+                  and 0 < extent < 2**31 and 0 <= sliding < 2**31
+                  and (left_padding is None or type(left_padding) is mx.array and left_padding.shape == (rel.shape[0],))
+                  and (offset + rel.shape[1] < size or size - 1 >= (min(sliding, extent) if sliding else extent)))
+        result = native(rel, proj, offset, size, sliding, extent, left_padding = left_padding, shape_ref = shape_ref)
+        return result, proven
+
+    def join(native, proven, columns, *, axis):
+        mask = native(columns, axis = axis)
+        return mask, proven and native is _BANDED_CONCAT and mask.dtype == columns[0].dtype
+
+    def attend(native, layer, proven, q, k, v, **kwargs):
+        if (proven and owns(layer) and all(type(a) is mx.array and a.ndim == 4 for a in (q, k, v))
+                and kwargs["mask"].shape == (*q.shape[:3], k.shape[2])
+                and q.dtype == k.dtype == v.dtype == kwargs["mask"].dtype):
+            dispatch = attention._unmasked_rows_dispatch(native)
+            if dispatch is not None:
+                return dispatch(q, k, v, **kwargs)
+        return native(q, k, v, **kwargs)
+
+    @functools.wraps(original)
+    def route(self, /, *args, **kwargs):
+        if (owns(self) and original.__code__ is call_code and original.__defaults__ is adapted.__defaults__
+                and original.__kwdefaults__ is adapted.__kwdefaults__):
+            return adapted(produce, join, attend, self, *args, **kwargs)
+        return original(self, *args, **kwargs)
+
+    return route
+
+
+@contextmanager
+def proven_banded_attention(model, *, _modules = None):
+    """Omit the fully-masked-row selections when the native relative mask has a finite witness in every row."""
+    global _BANDED_CALL
+    language = sys.modules.get("mlx_vlm.models.inkling2.language")
+    producer = sys.modules.get("mlx_vlm.models.inkling.language")
+    cls = getattr(language, "Attention", None)
+    layers = [m for _, m in _fusion_modules(model, _modules) if type(m) is cls] if cls is not None else []
+    entered = []
+    try:
+        with _BANDED_LOCK:
+            if layers and producer and os.environ.get("UNSLOTH_MLX_PROVEN_BANDED_MASK", "1") != "0":
+                if _BANDED_CALL is None and all(hasattr(producer, key) for key in ("_mask_v2_kernel", "_rup")):
+                    route = _banded_attention_route(cls, language, producer)
+                    if route is not None:
+                        _BANDED_CALL = cls, vars(cls)["_attention"], route
+                        cls._attention = route
+                if _BANDED_CALL and _BANDED_CALL[0] is cls and vars(cls).get("_attention") is _BANDED_CALL[2]:
+                    for layer in layers:
+                        _BANDED_OWNERS.setdefault(id(layer), [layer, 0])[1] += 1
+                        entered.append(id(layer))
+        yield model
+    finally:
+        with _BANDED_LOCK:
+            for key in entered:
+                _BANDED_OWNERS[key][1] -= 1
+                if not _BANDED_OWNERS[key][1]:
+                    del _BANDED_OWNERS[key]
+            if _BANDED_CALL and not _BANDED_OWNERS:
+                cls, original, route = _BANDED_CALL
+                if vars(cls).get("_attention") is route:
+                    cls._attention = original
+                _BANDED_CALL = None
+
+
 # The model families the exact speculative scopes serve.
 SPECULATIVE_FAMILIES = {
     "qwen3_5": SpeculativeFamily(
@@ -21119,6 +21297,7 @@ INFERENCE_SCOPES = [
     InferenceScope(nax_quantized_linear, int8_prefill = True),
     InferenceScope(dense_prefill_linear),
     InferenceScope(native_window_attention),
+    InferenceScope(proven_banded_attention),
     InferenceScope(singleton_quantized_decode, speculative = True),
     InferenceScope(ane_prefill_mlp, ane_prefill = True),
     InferenceScope(fused_packed_gated_delta),
