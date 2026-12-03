@@ -14,10 +14,8 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Qwen3-VL-MoE experts holding packed NVFP4 / MXFP8 stacks (packed_experts.py, transposed like Unsloth's
-(E, H, 2I) / (E, I, H) storage) run the grouped-GEMM forward that decodes them, as forward_moe_backend routes them.
-Before, the patched forwards sent them to the per-expert loop / Triton kernels, which index the raw codes:
-"mat1 and mat2 shapes cannot be multiplied"."""
+"""Packed NVFP4 / MXFP8 Qwen3-VL-MoE expert stacks run the decoding grouped-GEMM forward; before, the patched
+forwards indexed the raw codes ("mat1 and mat2 shapes cannot be multiplied")."""
 
 import pytest
 import torch
@@ -30,7 +28,7 @@ from unsloth_zoo.temporary_patches import qwen3_vl_moe
 from unsloth_zoo.temporary_patches.moe_utils import forward_native_moe_loop
 
 if not hasattr(modeling.Qwen3VLMoeTextConfig(), "moe_intermediate_size"):
-    pytest.skip("no stacked Qwen3-VL-MoE experts in this transformers", allow_module_level = True)
+    pytest.skip(reason = "this transformers has no stacked Qwen3-VL-MoE experts (no moe_intermediate_size)", allow_module_level = True)
 
 E, H, I, T = 4, 96, 32, 6
 
@@ -52,7 +50,7 @@ def test_packed_stacks_run_the_decoding_forward(fmt):
     packed = _experts().to(torch.bfloat16)
     quantize = pe.quantize_experts_nvfp4 if fmt == "nvfp4" else pe.quantize_experts_mxfp8
     for name, (out_features, in_features) in (("gate_up_proj", (2 * I, H)), ("down_proj", (H, I))):
-        rows = torch.randn(E, out_features, in_features) * 0.1  # F.linear rows (E, out, in)
+        rows = torch.randn(E, out_features, in_features) * 0.1
         transposed = tuple(experts._parameters[name].shape) == (E, in_features, out_features)
         q = quantize(rows)
         kwargs = dict(packed_scales = q.packed_scales, packed_transposed = transposed, packed_dtype = torch.bfloat16)
@@ -69,7 +67,6 @@ def test_packed_stacks_run_the_decoding_forward(fmt):
     got = qwen3_vl_moe._bnb4bit_experts_forward_or_none(packed, hidden, top_k_index, top_k_weights)
     assert got is not None
     torch.testing.assert_close(got.float(), want.float(), atol = 2e-2, rtol = 2e-2)
-    # The patched expert forward (whatever backend this host selects) reaches the same result.
     torch.testing.assert_close(packed(hidden, top_k_index, top_k_weights).float(), want.float(), atol = 2e-2, rtol = 2e-2)
 
 
