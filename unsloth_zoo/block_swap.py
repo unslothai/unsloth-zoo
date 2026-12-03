@@ -727,6 +727,15 @@ def _restore_raw_weights(b):
         p.data = t
 
 
+def _own_slot_weights(b):
+    """Each of resident block b's weights out of its pool slot into its own storage on the same card (all copies
+    first, then rebind, so an OOM midway leaves every weight as it was)."""
+    out = [p.data.clone() for p in b.params]
+    for p, t in zip(b.params, out):
+        p.data = t
+    b.slot = None
+
+
 class _GraphUse:
     __slots__ = ("__weakref__",)
 
@@ -2691,6 +2700,10 @@ class BlockSwap:
         self._slab_views = {}
         with _no_inference_mode():
             for b in self.blocks:
+                if b.resident and getattr(b, "slot", None) is not None:
+                    # Its weights still view a pool slot (one uint8 arena shared by weights of several dtypes):
+                    # torch.save and safetensors refuse such views, and the pool is gone. Each gets its own storage.
+                    _own_slot_weights(b)
                 if not b.resident:
                     if getattr(b, "disk", None) is not None:
                         for p, t in zip(b.params, b.disk_views(b.devices[0])):
