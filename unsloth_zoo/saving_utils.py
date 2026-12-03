@@ -3041,8 +3041,9 @@ pass
 _FP8_WEIGHT_DTYPES = tuple(
     getattr(torch, _n) for _n in ("float8_e4m3fn", "float8_e5m2") if hasattr(torch, _n)
 )
+# `.scale`: DeepSeek's released layout (DeepSeek-V4.1 `<base>.weight` + e8m0 `<base>.scale`, the engram tables too).
 _FP8_SCALE_SUFFIXES = (".weight_scale_inv", ".weight_scale", ".input_scale", ".activation_scale",
-                       "_input_scale", "_activation_scale", "_scale_inv", "_scale")
+                       "_input_scale", "_activation_scale", "_scale_inv", "_scale", ".scale")
 # safetensors header dtype tags for FP8 weights (used to find genuine scale companions).
 _FP8_HEADER_DTYPES = ("F8_E4M3", "F8_E5M2")
 
@@ -3152,14 +3153,14 @@ def _fp8_dequantize_weight(file, header_metadata, weight_key, weight_block_size 
     base = weight_key[: -len(".weight")] if weight_key.endswith(".weight") else weight_key
     # <base>.weight_scale(_inv) for .weight; <key>_scale(_inv) for fused params.
     scale_inv = None
-    for suffix in (".weight_scale_inv", ".weight_scale", "_scale_inv", "_scale"):
+    for suffix in (".weight_scale_inv", ".weight_scale", "_scale_inv", "_scale", ".scale"):
         cand = base + suffix
         if cand in header_metadata:
             scale_inv = file.get_tensor(cand)
             break
     if scale_inv is None and extra_scale_lookup is not None:
         # Scale companion landed in a different shard (HF shards weight/scale independently).
-        for suffix in (".weight_scale_inv", ".weight_scale", "_scale_inv", "_scale"):
+        for suffix in (".weight_scale_inv", ".weight_scale", "_scale_inv", "_scale", ".scale"):
             scale_inv = extra_scale_lookup(base + suffix)
             if scale_inv is not None:
                 break
