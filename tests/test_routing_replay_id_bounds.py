@@ -100,6 +100,23 @@ def test_eos_inside_recorded_history_is_not_borrowed(replay):
     assert out[:3, 0].tolist() == [[0, 1], [1, 2], [2, 3]]
 
 
+def test_leading_eos_of_recorded_history_is_not_borrowed(replay):
+    # pad == eos: the recorded routes of 10, 20, 30 saw the leading eos.
+    rr._STATE.pad_token_id = EOS
+    _record([EOS, 10, 20, 30], [[0, 1], [1, 2], [2, 3]])
+    ids = torch.tensor([[10, 20, 30]])
+    out = rr._build_replay(ids, None, torch.ones_like(ids))
+    assert out is None or bool((out < 0).all()), out[:, 0].tolist()
+    assert rr.routing_replay_stats()["replayed_tokens"] == 0
+    own = torch.tensor([[EOS, 10, 20, 30]])
+    out = rr._build_replay(own, None, torch.ones_like(own))
+    assert out[:3, 0].tolist() == [[0, 1], [1, 2], [2, 3]]
+    # Left padding outside the mask: the trainer never attends it.
+    padded = torch.tensor([[EOS, 10, 20, 30]])
+    out = rr._build_replay(padded, None, torch.tensor([[0, 1, 1, 1]]))
+    assert out is None or bool((out < 0).all())
+
+
 def test_trailing_eos_outside_the_mask_still_replays(replay):
     rr._STATE.pad_token_id = EOS
     _record([10, 20, 30, EOS], [[0, 1], [1, 2], [2, 3]])

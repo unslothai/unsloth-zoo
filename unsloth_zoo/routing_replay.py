@@ -631,9 +631,15 @@ def _interior_pad(full, pad):
     return bool(real) and any(t == pad for t in full[real[0] : real[-1] + 1])
 
 
+def _pad_before_last_real(full, pad):
+    """A pad id before the last real token: captures hold no padding, so it was an attended eos."""
+    real = [i for i, t in enumerate(full) if t != pad]
+    return bool(real) and any(t == pad for t in full[: real[-1]])
+
+
 def _lookup_routes(key, exact = False, edge_pads_only = False):
     """(expert id rows, fp32 weight rows or None) for `key`; (None, None) when unrecorded.
-    edge_pads_only: the pad-stripped match may only have dropped leading or trailing pad ids."""
+    edge_pads_only: the pad-stripped match may only have dropped trailing pad ids of the capture."""
     for rollout in reversed(_STATE.generations.values()):
         found = found_weights = None
         missing = False
@@ -647,8 +653,8 @@ def _lookup_routes(key, exact = False, edge_pads_only = False):
             else:
                 full = unpadded.get(key, None)
                 rows = None
-                if full is not None and edge_pads_only and _interior_pad(full, pad):
-                    # The capture attended an interior eos this row lacks: another causal prefix.
+                if full is not None and edge_pads_only and _pad_before_last_real(full, pad):
+                    # The capture attended a leading or interior eos this row lacks: another causal prefix.
                     full = None
                 if full is not None and full not in store:
                     missing |= full in getattr(store, "missing", ())
