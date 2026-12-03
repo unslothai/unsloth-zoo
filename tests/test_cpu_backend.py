@@ -57,6 +57,8 @@ def test_cpu_backend_allowed(monkeypatch, env, rocm, nvidia, expected):
     nvidia = nvidia is True
     monkeypatch.setattr(dt, "_detect_amd_rocm_runtime", lambda: rocm)
     monkeypatch.setattr(dt, "_intel_gpu_present", lambda: False)
+    # An NVIDIA driver on a Windows on Arm runner is allowed the CPU backend (no CUDA PyTorch there): not this table.
+    monkeypatch.setattr(dt, "_windows_on_arm", lambda: False)
     real_exists = dt.os.path.exists
     monkeypatch.setattr(dt.os.path, "exists", lambda p: nvidia if p == "/proc/driver/nvidia/version"
                         else ascend if p == "/dev/davinci0" else real_exists(p))
