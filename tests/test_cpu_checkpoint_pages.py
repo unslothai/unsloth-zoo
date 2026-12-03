@@ -44,7 +44,7 @@ def test_a_4bit_load_keeps_only_the_live_checkpoint_pages_resident(tmp_path, mon
     from unsloth_zoo.cpu import loader
     from unsloth_zoo.cpu.runtime import cpu_bnb_4bit_supported
     if not cpu_bnb_4bit_supported():
-        pytest.skip("bitsandbytes 4-bit does not run on this CPU")
+        pytest.skip(reason = "bitsandbytes 4-bit does not run on this CPU")
     config = transformers.Qwen3Config(
         vocab_size = 256, hidden_size = 256, intermediate_size = 1024, num_hidden_layers = 2,
         num_attention_heads = 4, num_key_value_heads = 2, head_dim = 64, max_position_embeddings = 64,
@@ -103,3 +103,15 @@ def test_released_pages_read_back_the_file_and_written_pages_survive(tmp_path):
     expected[40 * page] = 7
     assert mapped[:] == bytes(expected)
     assert bytes(module.tail.numpy()) == data[56 * page:]
+
+
+def test_swapped_out_copy_on_write_pages_are_never_released():
+    import array
+    import io
+    from unsloth_zoo.cpu import runtime
+    page = 4096
+    present, swapped, file = runtime._PAGE_PRESENT, runtime._PAGE_SWAPPED, runtime._PAGE_FILE
+    # absent, page cache, resident private copy, swapped-out private copy, absent
+    entries = array.array("Q", [0, present | file, present, swapped, 0])
+    runs = list(runtime._file_page_runs(io.BytesIO(entries.tobytes()), 0, 5 * page, page))
+    assert runs == [(0, 2 * page), (4 * page, 5 * page)]

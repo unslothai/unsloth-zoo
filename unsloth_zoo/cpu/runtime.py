@@ -1237,6 +1237,7 @@ def apply_cpu_security_patches():
 _MADV_DONTNEED = 4
 _SMALL_TENSOR_BYTES = 1 << 20
 _PAGE_PRESENT = 1 << 63
+_PAGE_SWAPPED = 1 << 62
 _PAGE_FILE = 1 << 61
 
 
@@ -1256,15 +1257,15 @@ def _checkpoint_mappings(starts):
 
 
 def _file_page_runs(pagemap, start, end, page):
-    """Runs of pages in [start, end) that hold no copy-on-write copy: either not resident or a page cache page.
-    MADV_DONTNEED on them is lossless, the next read faults the file's bytes back in."""
+    """Runs of pages in [start, end) holding no copy-on-write copy (resident or swapped out): MADV_DONTNEED on
+    them is lossless, the next read faults the file's bytes back in."""
     import array
     pagemap.seek(start // page * 8)
     entries = array.array("Q")
     entries.frombytes(pagemap.read((end - start) // page * 8))
     run = None
     for i, entry in enumerate(entries):
-        clean = not (entry & _PAGE_PRESENT) or (entry & _PAGE_FILE)
+        clean = bool(entry & _PAGE_FILE) if entry & _PAGE_PRESENT else not (entry & _PAGE_SWAPPED)
         if clean and run is None:
             run = start + i * page
         elif not clean and run is not None:
