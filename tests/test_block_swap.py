@@ -2802,6 +2802,42 @@ def test_remove_unwraps_a_swap_wrapper_under_routing_replay():
     layers[0](torch.ones(2, 4, requires_grad = True)).sum().backward()   # no stale swap controller runs
 
 
+def test_post_hook_skips_the_swap_under_a_routing_replay_wrapper():
+    # Regression: replay wraps the swap's checkpoint wrapper when the swap wrapped first; _post missed it and ran
+    # _leave a second time, re-marking released blocks pending and (reentrant) queueing extra end-of-step calls.
+    from unsloth_zoo.routing_replay import _wrap_checkpoint_funcs
+
+    def run(reentrant, replay):
+        layers, sw = _ckpt_in_forward_model(6, reentrant)
+        sw._auto, sw._tot, sw._auto_codec, sw._step_queued, sw._steps = False, None, False, False, 0
+        sw._settled, sw._step_peak, sw._last_peak = True, {}, {}
+        leaves, ends = [0] * 6, [0]
+        leave, end = sw._leave, sw._end_step
+        sw._leave = lambda i, m, o: (leaves.__setitem__(i, leaves[i] + 1), leave(i, m, o))[1]
+        sw._end_step = lambda: (ends.__setitem__(0, ends[0] + 1), end())[1]
+        h = torch.ones(2, 4, requires_grad = True)
+        for layer in layers:   # the swap wraps every layer's checkpoint first
+            h = layer(h)
+        h.sum().backward()
+        if replay:
+            _wrap_checkpoint_funcs(list(enumerate(layers)))
+            assert all(type(l._gradient_checkpointing_func).__name__ == "_RecordingCheckpoint" for l in layers)
+        leaves[:], ends[0] = [0] * 6, 0
+        for step in range(3):
+            h = torch.ones(2, 4, requires_grad = True)
+            for i, layer in enumerate(layers):
+                h = layer(h)
+                assert not sw.blocks[i].pending, (reentrant, replay, step, i)
+            h.sum().backward()
+        out = (list(leaves), ends[0])
+        sw.remove()
+        return out
+
+    for reentrant in (False, True):
+        assert run(reentrant, True) == run(reentrant, False), reentrant
+        assert run(reentrant, True)[1] == 3, reentrant
+
+
 def test_shared_pool_never_grows_one_card_of_a_split_layer():
     # depth 2: sharing would grow GPU 0 from 106 to 300 bytes, so no sharing.
     class _B:
