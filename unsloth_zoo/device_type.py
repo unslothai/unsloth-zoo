@@ -503,7 +503,7 @@ def cpu_backend_allowed():
     ):
         if not _windows_on_arm():
             return False
-        # No CUDA build of PyTorch exists for Windows on Arm, so no reinstall can drive this GPU: train on the CPU.
+        # No CUDA PyTorch exists for Windows on Arm: no reinstall can drive this GPU.
         warnings.warn(
             "Unsloth: found an NVIDIA GPU, but PyTorch has no CUDA build for Windows on Arm, so training runs on "
             "the CPU. Set UNSLOTH_DISABLE_CPU_FALLBACK=1 to raise instead.",
@@ -526,11 +526,12 @@ def cpu_backend_allowed():
 
 
 def _windows_on_arm():
-    """An ARM64 Python on Windows (an x64 Python under emulation reports AMD64 and keeps the CUDA wheels)."""
+    """An ARM64 Python on Windows. The build tag, not platform.machine(): that names the physical CPU (WMI, Python
+    3.12+), so an emulated x64 Python, which keeps the CUDA wheels, would read ARM64."""
     if sys.platform != "win32":
         return False
-    import platform
-    return platform.machine().lower() in ("arm64", "aarch64")
+    import sysconfig
+    return sysconfig.get_platform().strip().lower() == "win-arm64"
 
 
 def _intel_gpu_present():
