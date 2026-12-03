@@ -53,11 +53,13 @@ def _meta_model(monkeypatch):
     quantizer = AutoHfQuantizer.from_config(Mxfp4Config(), pre_quantized = True)
     with init_empty_weights():
         model = AutoModelForCausalLM.from_config(config, torch_dtype = torch.bfloat16)
-    if importlib.util.find_spec("kernels") is None:
-        # transformers 4 fetches the Triton kernels while swapping in the MXFP4 experts; the meta model never runs them.
-        stub = types.ModuleType("kernels")
-        stub.get_kernel = lambda *args, **kwargs: types.SimpleNamespace()
-        monkeypatch.setitem(sys.modules, "kernels", stub)
+    # Swapping in the MXFP4 experts fetches the Triton kernels (transformers 4: `kernels`, 5: `hub_kernels`); the meta
+    # model never runs them.
+    stub = lambda *args, **kwargs: types.SimpleNamespace()
+    monkeypatch.setitem(sys.modules, "kernels", types.SimpleNamespace(get_kernel = stub))
+    hub = importlib.util.find_spec("transformers.integrations.hub_kernels")
+    if hub is not None:
+        monkeypatch.setattr("transformers.integrations.hub_kernels.get_kernel", stub, raising = False)
     quantizer.preprocess_model(model = model, device_map = None, keep_in_fp32_modules = [])
     assert not quantizer.quantization_config.dequantize
     return model, quantizer

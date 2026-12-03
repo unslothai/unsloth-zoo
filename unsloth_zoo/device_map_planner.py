@@ -787,7 +787,8 @@ def _mxfp4_scale_bytes(model: nn.Module, hf_quantizer: Any = None) -> tuple[dict
     the layer is swapped: BlockSwap streams only the codes and keeps the scales on the card
     (``block_swap._place_companions``). transformers 4 registers them as ``*_scales`` parameters (``counted``: the
     module sizes already hold them); transformers 5 registers only the uint8 codes (two values a byte) and attaches
-    the scales at load, so the meta model has no tensor for them (``missing``: numel / 16 bytes per stack)."""
+    the scales at load, so the meta model has no tensor for them (``missing``: numel / 16 bytes per stack; the codes
+    are 4D ``(E, rows, blocks, 16)`` on older transformers 5)."""
     if hf_quantizer is None or "mxfp4" not in type(hf_quantizer).__name__.lower():
         return {}, {}
     if getattr(getattr(hf_quantizer, "quantization_config", None), "dequantize", False):
@@ -801,7 +802,7 @@ def _mxfp4_scale_bytes(model: nn.Module, hf_quantizer: Any = None) -> tuple[dict
                 continue
             if name.endswith("_scales") and isinstance(params.get(name[:-len("_scales")] + "_blocks"), torch.Tensor):
                 counted[prefix + name] = p.numel() * p.element_size()
-            elif name in _EXPERT_STACK_NAMES and p.dim() == 3 and f"{name}_scales" not in params:
+            elif name in _EXPERT_STACK_NAMES and p.dim() in (3, 4) and f"{name}_scales" not in params:
                 missing[prefix + name] = p.numel() // 16
     return counted, missing
 
