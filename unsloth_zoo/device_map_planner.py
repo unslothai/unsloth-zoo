@@ -994,6 +994,9 @@ def packed_expert_stack_bytes(
             elif suffix == "weight_scale" or suffix == glob_key:
                 kept += nbytes  # block_swap._STACK_COMPANIONS stay resident
         total = gu.numel() + dn.numel()
+        # The codes must cover both stacks exactly: a missing projection or a reshaped one is not what the loader fills.
+        if codes * (1 if fmt == "mxfp8" else 2) != total:
+            return {}
         for leaf, p in (("gate_up_proj", gu), ("down_proj", dn)):
             share = p.numel() / total
             out[f"{name}.{leaf}" if name else leaf] = (int((codes + kept) * share), int(kept * share))

@@ -56,7 +56,7 @@ KEPT = E * 3 * FF * H // 16 + E * 3 * 4
 PACKED = CODES + KEPT
 
 
-def _write(path, experts = E, fmt = "nvfp4"):
+def _write(path, experts = E, fmt = "nvfp4", projs = ("gate_proj", "up_proj", "down_proj")):
     config = {
         "architectures": ["OlmoeForCausalLM"], "model_type": "olmoe", "hidden_size": H, "intermediate_size": FF,
         "num_attention_heads": 4, "num_key_value_heads": 4, "num_hidden_layers": L, "num_experts": E,
@@ -79,6 +79,8 @@ def _write(path, experts = E, fmt = "nvfp4"):
     for layer in range(L):
         for e in range(experts):
             for proj, (n, k) in (("gate_proj", (FF, H)), ("up_proj", (FF, H)), ("down_proj", (H, FF))):
+                if proj not in projs:
+                    continue
                 base = f"model.layers.{layer}.mlp.experts.{e}.{proj}"
                 if fmt == "nvfp4":
                     tensors[base + ".weight_packed"] = torch.zeros(n, k // 2, dtype = torch.uint8)
@@ -140,9 +142,11 @@ def test_auto_offloads_fewer_layers_than_at_16_bit(tmp_path):
     assert packed.layers == 0 < dense.layers
 
 
-@pytest.mark.parametrize("case", ["missing_expert", "16bit_experts"])
+@pytest.mark.parametrize("case", [
+    {"experts": E - 1}, {"fmt": "bf16"}, {"projs": ("gate_proj", "up_proj")}, {"projs": ("gate_proj",)},
+])
 def test_experts_the_loader_would_not_pack_stay_16_bit(tmp_path, case):
-    path = _write(tmp_path, experts = E - 1) if case == "missing_expert" else _write(tmp_path, fmt = "bf16")
+    path = _write(tmp_path, **case)
     model, _, sizes = _layer_sizes(path)
     assert planner._packed_stack_bytes(model) == {}
     assert sizes["model.layers.0.mlp.experts"] == E * 3 * FF * H * 2
