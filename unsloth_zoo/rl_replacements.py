@@ -436,7 +436,8 @@ def chunked_hidden_states_selective_log_softmax_recompute(
             logsumexp = torch.logaddexp(lse_others, selected)
             if with_entropy:
                 # -sum(p * log p) on log p = z - logsumexp: logsumexp - sum(p * z) cancels badly.
-                log_p = logits - logsumexp.unsqueeze(-1)
+                # -inf logit: p = 0 times a clamped log p is 0, not NaN.
+                log_p = (logits - logsumexp.unsqueeze(-1)).clamp(min = torch.finfo(torch.float32).min)
                 entropy = -(torch.exp(log_p) * log_p).sum(-1)
             else:
                 entropy = torch.zeros_like(logsumexp)
@@ -464,7 +465,7 @@ def chunked_hidden_states_selective_log_softmax_recompute(
             z = z.to(torch.float32)
             if temperature != 1.0:
                 z = z / temperature
-            log_p = z - logsumexp.unsqueeze(-1)
+            log_p = (z - logsumexp.unsqueeze(-1)).clamp(min = torch.finfo(torch.float32).min)
             p = torch.exp(log_p)
             # d logp / dz = onehot - p with the target's 1 - p_t = -expm1(logp) (onehot - p rounds it to 0 for a
             # confident target), d H / dz = -p * (log p + H). A fused one-hot, not scatter_add.
@@ -2187,19 +2188,43 @@ pass
 RL_REPLACEMENTS["UnslothGRPOEntropyBonus"] = UnslothGRPOEntropyBonus
 
 
+_FP32_MIN = torch.finfo(torch.float32).min
+
+
+def _raw_entropy_rows(flat, temperature, clamp):
+    # Rows go in slices so the fp32 copies stay near 64M elements. clamp: a -inf logit has p = 0, and 0 times its
+    # log p clamped to the fp32 minimum is 0, not 0 * -inf = NaN. Off by default: it costs a pass over every slice.
+    out = torch.empty(flat.shape[0], dtype = torch.float32, device = flat.device)
+    step = max(1, (1 << 26) // max(int(flat.shape[-1]), 1))
+    for lo in range(0, flat.shape[0], step):
+        log_p = torch.log_softmax(flat[lo : lo + step].to(torch.float32) / temperature, dim = -1)
+        if clamp:
+            log_p.clamp_(min = _FP32_MIN)
+        out[lo : lo + step] = -(log_p.exp() * log_p).sum(-1)
+        del log_p
+    return out
+pass
+
+
+def grpo_raw_entropy_rows(flat, temperature):
+    """Entropy per row of softmax(flat / temperature); a NaN row (a -inf logit) is redone with the clamp, so finite
+    logits keep the unclamped bits and cost. Compiled, the clamp fuses and always runs."""
+    if torch.compiler.is_compiling():
+        return _raw_entropy_rows(flat, temperature, True), True
+    out = _raw_entropy_rows(flat, temperature, False)
+    if bool(torch.isnan(out).any()):
+        return _raw_entropy_rows(flat, temperature, True), True
+    return out, False
+pass
+
+
 class _RawLogitsEntropy(torch.autograd.Function):
     """Per-row entropy of softmax(logits / temperature); backward recomputes the softmax instead of saving it."""
 
     @staticmethod
     def forward(ctx, logits, temperature):
         V = logits.shape[-1]
-        flat = logits.reshape(-1, V)
-        out = torch.empty(flat.shape[0], dtype = torch.float32, device = logits.device)
-        step = max(1, (1 << 26) // max(int(V), 1))
-        for lo in range(0, flat.shape[0], step):
-            log_p = torch.log_softmax(flat[lo : lo + step].to(torch.float32) / temperature, dim = -1)
-            out[lo : lo + step] = -(log_p.exp() * log_p).sum(-1)
-            del log_p
+        out, ctx.clamp = grpo_raw_entropy_rows(logits.reshape(-1, V), temperature)
         ctx.save_for_backward(logits, out)
         ctx.temperature = temperature
         return out.reshape(logits.shape[:-1])
@@ -2215,6 +2240,8 @@ class _RawLogitsEntropy(torch.autograd.Function):
         step = max(1, (1 << 26) // max(int(V), 1))
         for lo in range(0, flat.shape[0], step):
             log_p = torch.log_softmax(flat[lo : lo + step].to(torch.float32) / temperature, dim = -1)
+            if ctx.clamp:
+                log_p.clamp_(min = _FP32_MIN)
             scale = (grad[lo : lo + step] / -temperature).unsqueeze(-1)
             grad_logits[lo : lo + step] = (log_p.exp() * (log_p + out[lo : lo + step].unsqueeze(-1)) * scale).to(grad_logits.dtype)
             del log_p
@@ -5113,16 +5140,10 @@ def grpo_accumulated_loss(
                 # Recomputed in backward: autograd would keep two fp32 [rows, V] tensors for the bonus gradient.
                 from unsloth_zoo.rl_replacements import grpo_raw_logits_entropy
                 return grpo_raw_logits_entropy(logits, temperature)
-            # Mask only (top_entropy_quantile): TRL scores entropies under no_grad, so no graph is kept,
-            # and rows go in slices so the fp32 copies stay near 64M elements, not the whole [B, T, V].
+            # Mask only (top_entropy_quantile): TRL scores entropies under no_grad, so no graph is kept.
+            from unsloth_zoo.rl_replacements import grpo_raw_entropy_rows
             with torch.no_grad():
-                flat = logits.reshape(-1, logits.shape[-1])
-                out = torch.empty(flat.shape[0], dtype = torch.float32, device = logits.device)
-                step = max(1, (1 << 26) // max(int(flat.shape[-1]), 1))
-                for lo in range(0, flat.shape[0], step):
-                    log_p = torch.log_softmax(flat[lo : lo + step].to(torch.float32) / temperature, dim = -1)
-                    out[lo : lo + step] = -(log_p.exp() * log_p).sum(-1)
-                    del log_p
+                out = grpo_raw_entropy_rows(logits.reshape(-1, logits.shape[-1]), temperature)[0]
                 return out.reshape(logits.shape[:-1])
 
         import math
