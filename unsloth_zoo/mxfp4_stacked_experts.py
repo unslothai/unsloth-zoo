@@ -588,8 +588,7 @@ class Mxfp4StackedExperts(nn.Module):
         return self
 
     def finalize_packed(self):
-        """``finalize`` once every raw tensor is loaded, a no-op before: a loader may call it after each tensor it
-        sets (expert parallel loading cuts this rank's experts as soon as the packed stacks exist)."""
+        """``finalize`` once all four raw tensors are loaded, else a no-op (expert parallel loading calls it per set tensor)."""
         raw = [self._parameters.get(f"{n}_{k}") for n in ("gate_up", "down") for k in ("blocks", "scales")]
         if any(p is None or p.is_meta for p in raw):
             return self
