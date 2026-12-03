@@ -184,6 +184,26 @@ def test_shape_helpers_see_the_logical_stack():
     assert layout is not None and layout[1] is True   # Qwen (E, out, in): the GEMM operand is the rows' transpose
 
 
+def test_layout_and_compute_dtype_trace_without_a_graph_break():
+    """Both run per MoE layer in a compiled block; an untraceable builtin there breaks the graph at every layer."""
+    gate_up, down = _stacks("nvfp4", "cpu", 4, 64, 32, torch.bfloat16)
+    experts = _QwenExperts(gate_up, down, 4, 64, 32)
+    eager = mu._mxfp4_expert_layout(experts.gate_up_proj, "gate_up", 64, None, experts)
+
+    def step(x):
+        layout = mu._mxfp4_expert_layout(experts.gate_up_proj, "gate_up", 64, None, experts)
+        return x.to(mu.moe_compute_dtype(x)) * (2 if layout[1] else 3)
+
+    # torch 2.6 breaks once on the first trace of is_packed_expert_param (base too); the cached trace is clean.
+    for fresh in (True, False) if mu._torch_version_tuple() >= (2, 7) else (False,):
+        if fresh:
+            experts.__dict__.pop("_unsloth_mxfp4_layout", None)
+        torch._dynamo.reset()
+        explained = torch._dynamo.explain(step)(torch.ones(2, 64))
+        assert explained.graph_break_count == 0, [str(b.reason)[:200] for b in explained.break_reasons]
+    assert mu._mxfp4_expert_layout(experts.gate_up_proj, "gate_up", 64, None, experts) == eager
+
+
 @pytest.mark.parametrize("fmt", ["nvfp4", "mxfp8"])
 def test_merge_and_unmerge(grouped_mm_device, fmt):
     packed_model, dense_model = _pair(fmt, grouped_mm_device)
