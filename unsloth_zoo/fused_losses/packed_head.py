@@ -146,8 +146,7 @@ def _scale_grad(grad, factor, dtype):
     if torch.float16 in (grad.dtype, dtype):
         if grad.dtype == torch.float32 or grad.dim() == 0:
             return (grad.float() * factor).to(dtype)
-        # A 1-element factor joins type promotion, so the kernel multiplies in float32 and writes `dtype`
-        # directly: no float32 copies of the gradient (grad.float() * factor kept two alive).
+        # A 1-element (not 0-dim) factor joins type promotion: float32 math written as `dtype`, no float32 copies.
         return torch.mul(grad, factor.reshape([1] * grad.dim()), out = torch.empty_like(grad, dtype = dtype))
     return (grad * factor.to(grad.dtype)).to(dtype)
 

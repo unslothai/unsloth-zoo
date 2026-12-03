@@ -106,7 +106,7 @@ def test_scale_grad_matches_float32_multiply(shape, grad_dtype, dtype):
         got = packed_head._scale_grad(grad, factor, dtype)
         if torch.float16 in (grad_dtype, dtype):
             want = (grad.float() * factor).to(dtype)
-        else:  # bfloat16 / float32 keep the previous arithmetic
+        else:
             want = (grad * factor.to(grad_dtype)).to(dtype)
         assert got.dtype == dtype and got.shape == grad.shape
         assert torch.equal(got, want)
@@ -121,6 +121,5 @@ def test_scale_grad_float16_no_float32_copy():
     torch.cuda.reset_peak_memory_stats()
     out = packed_head._scale_grad(grad, factor, torch.float16)
     torch.cuda.synchronize()
-    # Only the float16 result is allocated (grad.float() * factor kept two float32 copies, 4x the output on top of it).
     assert torch.cuda.max_memory_allocated() - base <= out.numel() * out.element_size() + (1 << 20)
     assert torch.equal(out, (grad.float() * factor).half())
