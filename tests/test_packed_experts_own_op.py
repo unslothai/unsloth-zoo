@@ -627,9 +627,6 @@ def test_op_rebuilds_a_plain_operand_or_other_companions():
 
 
 class _ToySymbolic(_ToyOwnGemm):
-    """Passes `toy_shift` to the op as an operand (`packed_symbolic_ints`), a SymInt under torch.compile read off a
-    zero-size tag's shape, as Unsloth's GGUF stacks pass their ggml type."""
-
     packed_symbolic_ints = ("toy_shift",)
 
     def __new__(cls, data, requires_grad = False, toy_shift = 0, toy_name = "x", **kwargs):

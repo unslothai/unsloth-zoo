@@ -795,14 +795,11 @@ _COMPANIONS = ("packed_scales", "packed_global")
 
 
 def _symbolic_names(param):
-    # A stack class may name int constructor arguments (`packed_symbolic_ints`) that the op takes as operands, not in
-    # the meta string, so one compiled region serves stacks that differ only in them (GGUF's ggml type).
+    # Names in `packed_symbolic_ints` are op operands (`ints`, in order), not in meta, so such stacks share a graph.
     return tuple(getattr(type(param), "packed_symbolic_ints", ()) or ())
 
 
 def _own_op_meta(param):
-    """`name=<tag><value>` pairs of the non-tensor constructor arguments, or None when one cannot be encoded.
-    A symbolic int argument is `name=@<index>`, its value the op's `ints[index]`."""
     kwargs = param._init_kwargs()
     symbolic = _symbolic_names(param)
     parts = []
@@ -988,7 +985,6 @@ except Exception:  # pragma: no cover
     _OWN_OP = False
 
 
-# v1 with the stack's symbolic int arguments (`packed_symbolic_ints`) as operands: SymInts under torch.compile.
 _OWN_OP_V2 = None
 
 
@@ -1102,7 +1098,6 @@ def _own_grouped_linear(inputs, param, counts, transpose_b):
     shape = param._original_shape
     rows, cols = (shape[2], shape[1]) if param.packed_transposed else (shape[1], shape[2])
     if symbolic:
-        # The class reads them so a trace sees SymInts (`packed_symbolic_values`), else plain attributes.
         values = getattr(param, "packed_symbolic_values", None)
         ints = list(values()) if values is not None else [getattr(param, n) for n in symbolic]
         return op(inputs, param, scales, glob, counts, key, meta, ints, int(rows), int(cols), bool(transpose_b))
