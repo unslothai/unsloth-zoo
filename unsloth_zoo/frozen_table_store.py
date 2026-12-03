@@ -74,7 +74,7 @@ import sys
 import threading
 import warnings
 import weakref
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
@@ -1007,8 +1007,19 @@ class FrozenTableStore:
             for view, ids, dst in tasks:
                 torch.index_select(view, 0, ids, out=dst)
             return
-        # list() joins every read, so close() can't race them (a failed read can leave others running).
-        list(_read_pool(self.read_threads).map(lambda t: torch.index_select(t[0], 0, t[1], out=t[2]), tasks))
+        # Inference mode is thread local: a worker outside it may not write an inference-mode staging buffer.
+        inference = torch.is_inference_mode_enabled()
+
+        def read(t):
+            with torch.inference_mode(inference):
+                torch.index_select(t[0], 0, t[1], out=t[2])
+
+        # Join every read before returning (even after a failure) so close() never unmaps under one.
+        pool = _read_pool(self.read_threads)
+        futures = [pool.submit(read, t) for t in tasks]
+        wait(futures)
+        for f in futures:
+            f.result()
 
     def _read_pread(self, plane: _Plane, uniq: torch.Tensor, out: torch.Tensor):
         rb = plane.row_bytes

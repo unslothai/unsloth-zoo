@@ -1355,3 +1355,16 @@ def test_threaded_mmap_reads_work_in_forked_child(tmp_path, monkeypatch):
         os._exit(0 if torch.equal(store.gather(ids), full[ids]) else 1)
     assert os.waitpid(pid, 0)[1] == 0
     store.close()
+
+
+@pytest.mark.parametrize("mode", ["disk", "ram"])
+def test_threaded_mmap_reads_under_inference_mode(tmp_path, monkeypatch, mode):
+    full = torch.randn(5000, 40).to(torch.bfloat16)
+    index, names = _write_sharded(tmp_path, [full])
+    monkeypatch.setenv("UNSLOTH_FROZEN_TABLE_READ_THREADS", "8")
+    store = FrozenTableStore.from_checkpoint(index, {"weight": names}, mode=mode)
+    ids = torch.randint(0, 5000, (4, 900))
+    with torch.inference_mode():
+        assert torch.equal(store.gather(ids), full[ids])
+    assert torch.equal(store.gather(ids), full[ids])  # the buffer made in inference mode is reused outside it
+    store.close()
