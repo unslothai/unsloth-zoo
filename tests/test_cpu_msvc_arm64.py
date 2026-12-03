@@ -33,13 +33,14 @@ class _Run:
 
     def __init__(self, install, msvc_bin, fail = ()):
         self.install, self.msvc_bin, self.fail = install, msvc_bin, fail
-        self.components, self.calls = [], []
+        self.components, self.calls, self.envs = [], [], []
 
     def __call__(self, args, **kwargs):
         if isinstance(args, list):  # vswhere
             self.components.append(args[args.index("-requires") + 1])
             return subprocess.CompletedProcess(args, 0, stdout = self.install + "\n")
         self.calls.append(args)
+        self.envs.append(kwargs.get("env"))
         target = "x64"
         for name, folder in (("x64_arm64", os.path.join("HostX64", "arm64")), (" arm64", os.path.join("HostARM64", "ARM64"))):
             if name in args:
@@ -153,3 +154,36 @@ def test_windows_on_arm_compiles_a_cpu_kernel():
     cl = shutil.which("cl")
     assert cl and os.path.basename(os.path.dirname(cl)).lower() == "arm64", cl
     assert loader._cpu_compile_unavailable() is None
+
+
+@pytest.mark.parametrize("machine", ["ARM64", "AMD64"])
+def test_vcvars_runs_without_vs_telemetry(tmp_path, monkeypatch, machine):
+    # vcvarsall starts vctip.exe (telemetry), which outlives cmd holding the inherited stdout / stderr handles: our
+    # captured pipes and any launcher's piped output stay open after Python exits (Start-Process -Wait hung).
+    monkeypatch.delenv("VSCMD_SKIP_SENDTELEMETRY", raising = False)
+    loader, run = _setup(tmp_path, monkeypatch, machine)
+    assert loader._load_msvc_environment() is True
+    assert run.calls and all(env is not None and env.get("VSCMD_SKIP_SENDTELEMETRY") == "1" for env in run.envs)
+    assert run.envs[0]["ProgramFiles(x86)"] == os.environ["ProgramFiles(x86)"]  # the rest of the environment kept
+    assert "VSCMD_SKIP_SENDTELEMETRY" not in os.environ
+
+
+def test_stochastic_rounding_vcvars_runs_without_vs_telemetry(tmp_path, monkeypatch):
+    from unsloth_zoo.cpu import stochastic_rounding_native as native
+    monkeypatch.delenv("VSCMD_SKIP_SENDTELEMETRY", raising = False)
+    _, run = _setup(tmp_path, monkeypatch, "AMD64")
+    monkeypatch.setattr(platform, "machine", lambda: "AMD64")
+
+    def text_run(args, **kwargs):
+        done = run(args, **kwargs)
+        if isinstance(args, str):
+            done.stdout = done.stdout.decode("utf-16-le")
+        return done
+
+    monkeypatch.setattr(subprocess, "run", text_run)
+    native._msvc_env.cache_clear()
+    try:
+        assert native._msvc_env() is not None
+    finally:
+        native._msvc_env.cache_clear()
+    assert len(run.envs) == 1 and run.envs[0]["VSCMD_SKIP_SENDTELEMETRY"] == "1"

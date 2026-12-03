@@ -338,8 +338,10 @@ def _msvc_env():
     vcvars = os.path.join(found.splitlines()[0], "VC", "Auxiliary", "Build", "vcvarsall.bat") if found else ""
     if not os.path.isfile(vcvars):
         return None
+    # VSCMD_SKIP_SENDTELEMETRY: vcvarsall would start vctip.exe, which outlives cmd holding the inherited pipes.
     run = subprocess.run(f'cmd /s /c ""{vcvars}" {"arm64" if arm else "x64"} >nul && set"', capture_output = True,
-                         text = True, errors = "replace", timeout = 300)
+                         text = True, errors = "replace", timeout = 300,
+                         env = {**os.environ, "VSCMD_SKIP_SENDTELEMETRY": "1"})
     env = dict(line.split("=", 1) for line in run.stdout.splitlines() if "=" in line and not line.startswith("="))
     return env if run.returncode == 0 and any(k.upper() == "PATH" for k in env) else None
 
