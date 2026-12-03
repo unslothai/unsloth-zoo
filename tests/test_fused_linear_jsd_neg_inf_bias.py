@@ -14,10 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""GKD fused_linear_jsd with a -inf head bias (masked vocabulary rows) on the student, the teacher or both. A column
-whose weighting probability is 0 adds 0 to the loss and gets 0 gradient (the 0 log 0 = 0 convention), instead of
-0 * -inf = NaN. Covers the eager chunk (CPU), the fused body, and on CUDA the Triton kernels (a whole 4096 column
-block of -inf logits included), the Inductor body and the eager fallback."""
+"""fused_linear_jsd with a -inf head bias: masked columns add 0 to the loss and get 0 gradient, not NaN."""
 
 import math
 
@@ -28,8 +25,8 @@ import unsloth_zoo.fused_losses.fused_linear as fl
 
 NEG = float("-inf")
 N, H, HT = 6, 16, 12
-V = 2 * fl._JSD_BLOCK + 37  # three Triton vocab blocks; the middle one is wholly masked below
-TOP = 7  # a column every student row prefers
+V = 2 * fl._JSD_BLOCK + 37
+TOP = 7
 
 
 def _biases(case, peaked):
@@ -39,8 +36,8 @@ def _biases(case, peaked):
     sb[TOP] += 30.0 if peaked else 4.0
     mask = torch.zeros(V, dtype = torch.bool)
     mask[fl._JSD_BLOCK:2 * fl._JSD_BLOCK] = True  # a whole Triton block of -inf logits
-    mask[torch.arange(11, V, 97)] = True  # scattered masked rows
-    mask[-3:] = True  # padded vocabulary rows
+    mask[torch.arange(11, V, 97)] = True
+    mask[-3:] = True
     if case in ("both", "student"):
         sb[mask] = NEG
     if case in ("both", "teacher"):

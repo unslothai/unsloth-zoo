@@ -959,7 +959,6 @@ if _HAS_TRITON:
         s, t, ds = _fl_jsd_load(s_ptr, t_ptr, row, cols, ok, stride, s_scale, s_cap, t_scale, t_cap, inv_t,
                                 S_SCALE, S_CAP, T_SCALE, T_CAP)
         a = aux_ptr + row.to(tl.int64) * 8
-        # A -inf logit (masked vocabulary row): log-prob the lowest finite fp32, so p or q is 0 and its terms are 0.
         ls = tl.maximum(s - tl.load(a), -3.4028234663852886e38)
         lt = tl.maximum(t - tl.load(a + 1), -3.4028234663852886e38)
         off = ok & (cols != tl.load(a + 2).to(tl.int32))
@@ -2547,8 +2546,7 @@ def _jsd_chunk(ls, lt, beta, want_grad):
     Buffers ls / lt are consumed. Interior beta: m = log((1 - b) p + b q),
     loss = b KL(q || M) + (1 - b) KL(p || M), dz = (1 - b) (g - p sum g) with g = p (ls - m).
     beta 0 / 1 take the student's top token j from the mass of the others (_jsd_peak); beta 0 has dz_j = q_o - p_o.
-    A -inf logit (masked vocabulary row) has log-prob -inf: clamped to the dtype's lowest finite value, its p or q is
-    still exactly 0, so its term weighted by that 0 is 0 (not 0 * -inf = NaN) and so is its gradient."""
+    -inf log-probs are clamped to the lowest finite value: p or q stays 0, so 0 * finite, not 0 * -inf = NaN."""
     lowest = torch.finfo(ls.dtype).min
     ls.clamp_min_(lowest)
     lt.clamp_min_(lowest)
