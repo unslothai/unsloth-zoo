@@ -105,5 +105,5 @@ def _decode(n_layers = 16, depth = 2, read = 1.0, copy = 0.3):
 
 def test_decode_enter_overlaps_disk_reads_with_compute():
     clock = _decode()
-    # Only the first layer waits for its read; without the pump every layer waited (stall 5.0 here, 1.0 with it).
+    # Only the first layer waits for its read (main stalls 5.0 here).
     assert clock.stall <= 1.0, clock.stall
