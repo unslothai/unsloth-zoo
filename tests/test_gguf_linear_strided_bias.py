@@ -14,9 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""The fused GGUF GEMV / GEMM kernels load the bias at unit stride (BIAS + rows): a strided bias view must reach them
-contiguous, else they add the wrong elements. CPU: stub launchers that read the bias as the kernels do. CUDA: the real
-kernels against a float32 reference."""
+"""The fused GGUF kernels load the bias at unit stride (BIAS + rows), so a strided bias must reach them contiguous."""
 
 import contextlib
 
@@ -33,7 +31,6 @@ N, K = 16, 256
 
 
 def _unit_stride(bias):
-    # What `tl.load(BIAS + rows)` sees: N elements from the bias's first element at stride one.
     return torch.as_strided(bias, (bias.shape[0],), (1,))
 
 
