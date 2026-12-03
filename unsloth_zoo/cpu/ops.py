@@ -1209,7 +1209,11 @@ def chunked_linear_cross_entropy(hidden, weight, labels, num_items_in_batch = No
 
 
 # Model types whose causal-LM loss is plain CE over lm_head(hidden); others (soft caps, logit scales, z-loss, router losses) keep their own forward.
-_CHUNKED_CE_MODEL_TYPES = frozenset(("llama", "mistral", "qwen2", "qwen3", "phi3", "gemma", "olmo2", "smollm3"))
+# qwen3_5_text also covers the composite Qwen3_5ForConditionalGeneration (and lfm2 LFM2-VL): both forwards are
+# lm_head(self.model(...)) into the stock causal-LM loss, with no transform of the logits.
+_CHUNKED_CE_MODEL_TYPES = frozenset((
+    "llama", "mistral", "qwen2", "qwen3", "qwen3_5_text", "phi3", "gemma", "olmo2", "olmo3", "smollm3", "lfm2",
+))
 
 
 def _plain_lm_head(model):
