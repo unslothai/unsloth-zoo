@@ -123,3 +123,14 @@ def test_all_unlabelled_microbatch_backward(monkeypatch):
     out = model(input_ids = ids, labels = torch.full_like(ids, -100), fused_lm_head = True)
     (out.loss + out.entropy.sum()).backward()
     assert out.loss.item() == 0 and torch.count_nonzero(out.log_probs) == 0
+
+
+def test_zero_rows_give_the_bias_a_zero_grad():
+    from unsloth_zoo.cpu import ops
+    hidden = torch.zeros(0, 8, requires_grad = True)
+    weight = torch.randn(16, 8, requires_grad = True)
+    bias = torch.randn(16, requires_grad = True)
+    out = ops.cpu_chunked_log_probs(hidden, weight, bias, torch.zeros(0, dtype = torch.long), 1.0, 4)
+    (out[0].sum() + out[1].sum()).backward()
+    assert bias.grad is not None and torch.count_nonzero(bias.grad) == 0
+    assert weight.grad is not None and torch.count_nonzero(weight.grad) == 0

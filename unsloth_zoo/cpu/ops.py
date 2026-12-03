@@ -600,7 +600,8 @@ def cpu_chunked_log_probs(hidden, weight, bias, targets, temperature, chunk_size
         weight = weight.to(hidden.dtype)
         bias = bias.to(hidden.dtype) if bias is not None else None
     if hidden.shape[0] == 0:
-        empty = (hidden @ weight.t()).float().sum(-1) * 0
+        logits = hidden @ weight.t() if bias is None else hidden @ weight.t() + bias
+        empty = logits.float().sum(-1) * 0  # every head parameter gets a zero grad, as with labelled rows
         pick = lambda name, value: value if name in outputs else None  # noqa: E731
         return (empty, pick("entropy", empty), pick("log_sum_sq_probs", empty.detach()),
                 pick("mean_logits", empty.detach()), pick("is_top1", empty.detach().bool()))
