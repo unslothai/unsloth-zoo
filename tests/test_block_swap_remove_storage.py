@@ -120,3 +120,22 @@ def test_remove_gives_resident_weights_their_own_storage():
     assert all(torch.equal(loaded[k], v) for k, v in ref.items())
     st = pytest.importorskip("safetensors.torch")
     assert all(torch.equal(st.load(st.save(state))[k], v) for k, v in ref.items())
+
+
+def test_remove_keeps_slot_views_when_the_copy_does_not_fit(monkeypatch):
+    layers = _layers().train()
+    ref = {k: v.clone() for k, v in layers.state_dict().items()}
+    sw = _swap(layers)
+    _run(layers, torch.randn(3, D, requires_grad = True)).sum().backward()
+    block = sw.blocks[0]
+    assert block.resident and block.slot is not None
+    before = [p.data.data_ptr() for p in block.params]
+
+    def oom(self, *a, **k):
+        raise torch.cuda.OutOfMemoryError("no room")
+
+    monkeypatch.setattr(torch.Tensor, "clone", oom)
+    sw.remove()
+    monkeypatch.undo()
+    assert [p.data.data_ptr() for p in block.params] == before
+    assert all(torch.equal(layers.state_dict()[k], v) for k, v in ref.items())

@@ -729,8 +729,11 @@ def _restore_raw_weights(b):
 
 def _own_slot_weights(b):
     """Each of resident block b's weights out of its pool slot into its own storage on the same card (all copies
-    first, then rebind, so an OOM midway leaves every weight as it was)."""
-    out = [p.data.clone() for p in b.params]
+    first, then rebind). No room for the copy: the weights keep viewing the slot, as before."""
+    try:
+        out = [p.data.clone() for p in b.params]
+    except torch.cuda.OutOfMemoryError:
+        return
     for p, t in zip(b.params, out):
         p.data = t
     b.slot = None
