@@ -428,6 +428,9 @@ def check_pth_file(content: str, filename: str, package: str) -> list[Finding]:
     """
     findings = []
 
+    # Python 3.13+ site.py decodes .pth as utf-8-sig, so a leading BOM still runs a first `import` line.
+    if content.startswith("\ufeff"):
+        content = content[1:]
     # Only care about .pth files that have import lines (executable)
     import_lines = [line for line in content.splitlines() if RE_PTH_IMPORT.match(line)]
     if not import_lines:
