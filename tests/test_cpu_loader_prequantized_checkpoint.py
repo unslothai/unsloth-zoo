@@ -534,8 +534,6 @@ def test_a_kept_quantizer_with_packed_weights_is_not_recorded_as_16bit(quant_met
 
 @pytest.mark.parametrize("launcher", [{"LOCAL_WORLD_SIZE": "2"}, {"WORLD_SIZE": "2"}])
 def test_several_training_processes_keep_4bit_whatever_their_free_ram(tmp_path, monkeypatch, launcher):
-    """Each rank reads its own free RAM, so the 16-bit promotion could differ across ranks (one 16-bit, one NF4
-    model: DDP fails on the parameter mismatch). With several processes every rank keeps the 4-bit it was asked for."""
     from unsloth_zoo.cpu import loader
     path = _write(tmp_path)
     for name in ("LOCAL_WORLD_SIZE", "WORLD_SIZE", "PMI_SIZE", "OMPI_COMM_WORLD_SIZE", "MV2_COMM_WORLD_SIZE",
@@ -552,7 +550,7 @@ def test_several_training_processes_keep_4bit_whatever_their_free_ram(tmp_path, 
     monkeypatch.setattr(loader, "cpu_bnb_4bit_supported", lambda: True)
     monkeypatch.setattr(loader, "_print", printed.append)
     picked = []
-    for ram in (1 << 40, 1 << 10):  # rank 0 sees plenty, rank 1 (loading second) sees little
+    for ram in (1 << 40, 1 << 10):
         monkeypatch.setattr(loader, "available_ram", lambda ram = ram: ram)
         for key, value in launcher.items():
             monkeypatch.setenv(key, value)
