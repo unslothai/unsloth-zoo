@@ -2014,12 +2014,12 @@ def _forward_text_hidden_states(model, inputs, inputs_embeds=None, **kwargs):
             position_ids = mx.broadcast_to(
                 mx.arange(inputs.shape[1]), (3, inputs.shape[0], inputs.shape[1]),
             )
-            backbone_kwargs.update(_filter_backbone_kwargs(
-                backbone, {"position_ids": position_ids},
-            ))
+            backbone_kwargs = _filter_backbone_kwargs(backbone, {**backbone_kwargs, "position_ids": position_ids})
         if inputs_embeds is not None:
             backbone_kwargs[embed_kwarg] = inputs_embeds
-        return backbone(inputs, **backbone_kwargs)
+        hidden = backbone(inputs, **backbone_kwargs)
+        # MiniCPM5's backbone also returns the hidden states its speculative drafter captures.
+        return hidden[0] if isinstance(hidden, tuple) else hidden
 
     if not _has_direct_hidden_stack(model):
         raise ValueError("Text model does not expose a separable hidden-state backbone")
@@ -3609,13 +3609,15 @@ def _filter_backbone_kwargs(backbone, kwargs):
     if "image_mask" in params and "image_mask" not in kwargs:
         kwargs = dict(kwargs)
         kwargs["image_mask"] = kwargs.pop("visual_pos_masks", None)
-    cache = params.get("cache")
-    if (
-        cache is not None and cache.default is inspect.Parameter.empty
-        and cache.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
-        and "cache" not in kwargs
-    ):
-        kwargs = {**kwargs, "cache": None}
+    # Arguments after the tokens that a backbone requires but this call has no value for, such as MiniCPM5's cache
+    # and capture_layers, take None, their meaning when absent.
+    required = [
+        name for name, param in list(params.items())[1:]
+        if param.default is inspect.Parameter.empty and name not in kwargs
+        and param.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+    ]
+    if required:
+        kwargs = {**kwargs, **dict.fromkeys(required)}
     if any(param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()):
         return kwargs
     allowed = set(params)
