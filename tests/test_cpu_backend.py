@@ -497,6 +497,26 @@ def test_chunked_sft_step_keeps_token_count():
     assert trainer._total_train_tokens == 10 and trainer._metrics["train"]["num_tokens"] == [10]
 
 
+def test_packed_sft_step_counts_every_ranks_tokens():
+    """Padding-free rows carry position_ids, no attention_mask: the count is gathered over ranks as TRL does it."""
+    from types import SimpleNamespace
+    from unsloth_zoo.cpu.trainer import _count_sft_tokens
+    gathered = []
+
+    def gather(tensor):  # two ranks with the same packed row length
+        gathered.append(tensor)
+        return torch.stack([tensor, tensor])
+
+    trainer = SimpleNamespace(_metrics = {"train": {}, "eval": {}}, _total_train_tokens = 0,
+                              accelerator = SimpleNamespace(gather_for_metrics = gather))
+    model = torch.nn.Linear(2, 2).train()
+    _count_sft_tokens(trainer, model, {"position_ids": torch.tensor([[0, 1, 2, 0, 1, 0, 1, 2, 3]])})
+    assert len(gathered) == 1
+    assert trainer._total_train_tokens == 18 and trainer._metrics["train"]["num_tokens"] == [18]
+    _count_sft_tokens(trainer, model, {"position_ids": torch.arange(9).expand(3, 1, 9)})  # mrope ids
+    assert trainer._total_train_tokens == 36
+
+
 def _sft_trainer_stub(model, loss_type = "nll", accepts = False, **extra):
     from types import SimpleNamespace
     trainer = SimpleNamespace(model = model, args = SimpleNamespace(loss_type = loss_type),
