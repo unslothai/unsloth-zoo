@@ -848,6 +848,16 @@ def test_packed_segment_with_a_real_pad_id_replays_it(replay):
     assert rr.routing_replay_stats()["unmatched_tokens"] == 0
 
 
+def test_packed_segment_with_an_interior_pad_id_misses_the_history_without_it(replay):
+    # pad == eos: [3, 4, EOS, 5, 6, 7] is another history than the recorded [3, 4, 5, 6, 7].
+    rr._STATE.pad_token_id = PAD
+    routed = np.arange(5 * NUM_LAYERS * TOP_K).reshape(5, NUM_LAYERS, TOP_K) % NUM_EXPERTS
+    rr.record_routed_experts([_request([3, 4], [5, 6, 7], routed)])
+    packed = torch.tensor([[3, 4, PAD, 5, 6, 7]])
+    assert rr._build_replay(packed, torch.arange(6).unsqueeze(0)) is None
+    assert rr.routing_replay_stats()["unmatched_tokens"] == 6
+
+
 @pytest.mark.parametrize("reentrant", [True, False])
 def test_replay_ids_stay_int16_until_a_layer_reads_them(replay, reentrant):
     sequences = [([5, 6, 7], [30, 31, 32, 33])]
