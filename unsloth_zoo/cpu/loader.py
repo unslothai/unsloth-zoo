@@ -61,6 +61,19 @@ def _gguf_dequantize_config():
     return GgufConfig(dequantize = True)
 
 
+def _cpu_load_mode(model):
+    """"4bit" (bitsandbytes), an attached quantizer's method while its weights stay packed (fp8, gguf), else "16bit"."""
+    if getattr(model, "is_loaded_in_4bit", False):
+        return "4bit"
+    method = getattr(getattr(getattr(model, "hf_quantizer", None), "quantization_config", None), "quant_method", None)
+    if method is None:
+        return "16bit"
+    # A dequantizing quantizer can stay attached (transformers 4.57) over dense weights.
+    packed = any(t.dtype != torch.bool and t.element_size() == 1
+                 for t in itertools.chain(model.parameters(), model.buffers()))
+    return str(getattr(method, "value", method)) if packed else "16bit"
+
+
 # Files a tokenizer builds its vocabulary from (tokenizer_config.json alone gives transformers 5 an empty one).
 _TOKENIZER_VOCAB_FILES = (
     "tokenizer.json", "tokenizer.model", "vocab.json", "vocab.txt", "spiece.model", "sentencepiece.bpe.model",
@@ -1167,7 +1180,7 @@ class FastCPUModel:
         # 4-bit only where bitsandbytes' CPU backend really runs; full finetuning never quantizes.
         use_4bit = bool(load_in_4bit) and not load_in_8bit and not load_in_16bit and not full_finetuning
         requested_4bit = use_4bit
-        # Why a requested 4-bit load ended up 16-bit, recorded on the model for logs and Studio.
+        # Why a requested 4-bit load did not load bitsandbytes 4-bit, recorded on the model.
         skipped_4bit = None
         if use_4bit and kwargs.get("gguf_file"):
             # transformers refuses a BitsAndBytesConfig beside a GGUF, whose weights are unpacked at load anyway.
@@ -1395,8 +1408,8 @@ class FastCPUModel:
         _disable_bnb_cpu_weight_packing(model)
         model.max_seq_length = max_seq_length
         model._unsloth_cpu_gradient_checkpointing = use_gradient_checkpointing
-        # The load mode that actually ran: load_in_4bit = True can end up 16-bit on CPU (see skipped_4bit).
-        model._unsloth_cpu_load_mode = "4bit" if getattr(model, "is_loaded_in_4bit", False) else "16bit"
+        # load_in_4bit = True can end up 16-bit on CPU (see skipped_4bit).
+        model._unsloth_cpu_load_mode = _cpu_load_mode(model)
         model._unsloth_cpu_load_in_4bit_requested = requested_4bit
         model._unsloth_cpu_4bit_skipped = skipped_4bit if requested_4bit and not use_4bit else None
         if full_finetuning:
@@ -1408,7 +1421,7 @@ class FastCPUModel:
         _print(
             f"{type(model).__name__} on {torch.get_num_threads()} CPU threads. "
             f"dtype = {dtype}, 4-bit = {use_4bit}"
-            + (f" (load_in_4bit = True asked; 16-bit because: {model._unsloth_cpu_4bit_skipped})"
+            + (f" (load_in_4bit = True asked; {model._unsloth_cpu_load_mode} because: {model._unsloth_cpu_4bit_skipped})"
                if model._unsloth_cpu_4bit_skipped else "")
             + f", chunked CE = {chunked}."
         )
