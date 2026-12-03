@@ -14,12 +14,8 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""A layer checkpointed by smart gradient checkpointing whose body calls torch.utils.checkpoint.checkpoint itself
-(a user or model module) reaches UnslothCheckpointFunction a second time while the outer backward recomputes the
-layer. That nested forward must not take the offload branch: on CUDA it resizes and, in its backward, overwrites
-GPU_BUFFERS, which the outer recompute input is a view of (autograd then raises "modified by an inplace
-operation"), and it restarts the offload graph. CPU only: the offload branch is detected at its entry
-(_keeps_on_device), before anything device specific runs."""
+"""A torch.utils.checkpoint call nested in a smart-GC layer runs again during that layer's recompute and must
+not take the offload branch (it would overwrite GPU_BUFFERS, which the outer recompute input views)."""
 
 import pytest
 import torch
