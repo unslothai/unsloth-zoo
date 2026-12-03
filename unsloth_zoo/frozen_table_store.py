@@ -704,7 +704,6 @@ def _default_read_threads() -> int:
 
 
 def _read_pool(threads: int) -> ThreadPoolExecutor:
-    """Shared by all tables; rebuilt only when grown."""
     with _READ_POOL_LOCK:
         if _READ_POOL[0] is None or _READ_POOL[1] < threads:
             # Never shut down a replaced pool: another thread may still be reading it.
@@ -1018,14 +1017,14 @@ class FrozenTableStore:
             for view, ids, dst in tasks:
                 torch.index_select(view, 0, ids, out=dst)
             return
-        # Inference mode is thread local: a worker outside it may not write an inference-mode staging buffer.
+        # Inference mode is thread-local; workers must re-enter it to write the staging buffer.
         inference = torch.is_inference_mode_enabled()
 
         def read(t):
             with torch.inference_mode(inference):
                 torch.index_select(t[0], 0, t[1], out=t[2])
 
-        # Join every read before returning (even after a failure) so close() never unmaps under one.
+        # Join all reads, even after a failure, so close() never unmaps under a running read.
         pool = _read_pool(self.read_threads)
         futures = [pool.submit(read, t) for t in tasks]
         wait(futures)
