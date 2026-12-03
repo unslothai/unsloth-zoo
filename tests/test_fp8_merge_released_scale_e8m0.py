@@ -14,9 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""A 16bit merge dequantizes DeepSeek's released FP8 layout: `<base>.weight` with an e8m0 `<base>.scale`
-(the DeepSeek-V4.1 engram tables, one scale per 32 channels), and drops the scale."""
-
 import pytest
 import torch
 from safetensors import safe_open

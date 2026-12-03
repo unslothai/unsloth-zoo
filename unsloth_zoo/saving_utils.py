@@ -3041,7 +3041,7 @@ pass
 _FP8_WEIGHT_DTYPES = tuple(
     getattr(torch, _n) for _n in ("float8_e4m3fn", "float8_e5m2") if hasattr(torch, _n)
 )
-# `.scale`: DeepSeek's released layout (DeepSeek-V4.1 `<base>.weight` + e8m0 `<base>.scale`, the engram tables too).
+# `.scale`: DeepSeek-V4.1 e8m0 companion for engram tables (not `.weight_scale`).
 _FP8_SCALE_SUFFIXES = (".weight_scale_inv", ".weight_scale", ".input_scale", ".activation_scale",
                        "_input_scale", "_activation_scale", "_scale_inv", "_scale", ".scale")
 # safetensors header dtype tags for FP8 weights (used to find genuine scale companions).
