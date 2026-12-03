@@ -64,6 +64,29 @@ def test_cpu_backend_allowed(monkeypatch, env, rocm, nvidia, expected):
     assert dt.cpu_backend_allowed() is expected
 
 
+@pytest.mark.parametrize("machine, expected", [("ARM64", True), ("AMD64", False)])
+def test_windows_on_arm_nvidia_gpu_trains_on_cpu(monkeypatch, machine, expected):
+    """PyTorch has no CUDA build for Windows on Arm (RTX Spark N1X): nvidia-smi sees the GPU but no reinstall can
+    drive it, so the CPU backend runs with a warning. Windows x64 keeps the reinstall error."""
+    import platform
+    dt = _device_type_module()
+    for key in ("UNSLOTH_DISABLE_CPU_FALLBACK", "CUDA_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES",
+                "ASCEND_RT_VISIBLE_DEVICES", "GPU_DEVICE_ORDINAL"):
+        monkeypatch.delenv(key, raising = False)
+    monkeypatch.setattr(dt.sys, "platform", "win32")
+    monkeypatch.setattr(platform, "machine", lambda: machine)
+    monkeypatch.setattr(dt, "_detect_amd_rocm_runtime", lambda: False)
+    monkeypatch.setattr(dt, "_intel_gpu_present", lambda: False)
+    real_exists = dt.os.path.exists
+    monkeypatch.setattr(dt.os.path, "exists", lambda p: False if p.startswith(("/proc/driver/nvidia", "/usr/lib/wsl", "/dev/davinci")) else real_exists(p))
+    monkeypatch.setattr(dt.shutil, "which", lambda name: r"C:\Windows\System32\nvidia-smi.exe" if name == "nvidia-smi" else None)
+    if expected:
+        with pytest.warns(UserWarning, match = "no CUDA build for Windows on Arm"):
+            assert dt.cpu_backend_allowed() is True
+        monkeypatch.setenv("UNSLOTH_DISABLE_CPU_FALLBACK", "1")
+    assert dt.cpu_backend_allowed() is False
+
+
 def test_intel_gpu_without_xpu_torch_trains_on_cpu_with_a_hint(monkeypatch):
     dt = _device_type_module()
     for key in ("UNSLOTH_DISABLE_CPU_FALLBACK", "CUDA_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES"):
