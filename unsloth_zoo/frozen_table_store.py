@@ -684,22 +684,21 @@ def _available_host_bytes() -> int:
 
 _SMALL_TABLE_BYTES = 256 << 20
 _READ_CHUNK_BYTES = 64 << 10
-_READ_POOL = [None, 0]
+_READ_POOL = [None, 0, 0]  # pool, threads, owner pid
 _READ_POOL_LOCK = threading.Lock()
 
 
 def _default_read_threads() -> int:
-    # I/O bound (threads sleep in page faults), so a multiple of the cores, capped.
+    # I/O bound (threads sleep in page faults), so a multiple of the cores.
     return min(32, 8 * (os.cpu_count() or 4))
 
 
 def _read_pool(threads: int) -> ThreadPoolExecutor:
-    """One pool shared by every table (two engram tables must not double the threads); created once."""
+    """One pool shared by every table, rebuilt only when grown or in a forked child (inherited workers are dead)."""
     with _READ_POOL_LOCK:
-        if _READ_POOL[0] is None or _READ_POOL[1] < threads:
-            # A smaller pool is left to finish its reads (another thread may be mapping on it), never shut down.
-            _READ_POOL[0] = ThreadPoolExecutor(max_workers=threads, thread_name_prefix="unsloth_frozen_read")
-            _READ_POOL[1] = threads
+        if _READ_POOL[0] is None or _READ_POOL[1] < threads or _READ_POOL[2] != os.getpid():
+            # Never shut down a replaced pool: another thread may still be reading on it.
+            _READ_POOL[:] = [ThreadPoolExecutor(max_workers=threads, thread_name_prefix="unsloth_frozen_read"), threads, os.getpid()]
         return _READ_POOL[0]
 # Stores resolved to "ram": their prefetched pages are reclaimable page cache, which free RAM does not subtract.
 _RAM_STORES = weakref.WeakSet()
@@ -828,7 +827,7 @@ class FrozenTableStore:
             self.reader = "mmap"
         self.pread_threads = pread_threads or int(os.environ.get("UNSLOTH_FROZEN_TABLE_THREADS", "0")) or min(32, (os.cpu_count() or 4) * 2)
         self._pool = None
-        # mmap reads: threads waiting on page faults, not on cores. 1 = torch's own index_select only.
+        # 1 = inline index_select only.
         self.read_threads = max(1, int(os.environ.get("UNSLOTH_FROZEN_TABLE_READ_THREADS", "0") or 0) or _default_read_threads())
         self._staging: Dict[Tuple[str, torch.device], torch.Tensor] = {}
         self._staging_event = None
@@ -907,7 +906,6 @@ class FrozenTableStore:
         if self._pool is not None:
             self._pool.shutdown(wait=True)   # no worker may still read a descriptor released below
             self._pool = None
-
         self._finalizer()
 
     def __deepcopy__(self, memo):
@@ -1000,8 +998,7 @@ class FrozenTableStore:
                 yield s, uniq[a:b] - s.row_start, a, b
 
     def _read_mmap(self, plane: _Plane, uniq: torch.Tensor, out: torch.Tensor):
-        # Page faults of a cold row block the faulting thread on the disk: spread the rows over many threads (I/O
-        # queue depth), not just torch's intra-op threads (one per core, 2 to 12 on cloud VMs).
+        # Cold rows block their faulting thread on disk: more threads = more I/O queue depth than intra-op threads.
         tasks = []
         step = max(64, _READ_CHUNK_BYTES // max(1, plane.row_bytes))
         for s, local, a, b in self._segments(plane, uniq):
@@ -1009,11 +1006,12 @@ class FrozenTableStore:
                 hi = min(lo + step, b - a)
                 tasks.append((s.view, local[lo:hi], out[a + lo: a + hi]))
         n = min(self.read_threads, len(tasks))
-        if n <= 1:
+        # Warm (ram) rows within one chunk read faster inline than the pool dispatches (decode-size lookups).
+        if n <= 1 or (self.mode == "ram" and uniq.numel() <= step):
             for view, ids, dst in tasks:
                 torch.index_select(view, 0, ids, out=dst)
             return
-        # map returns once every task finished: no read is in flight when this store (or its mapping) closes.
+        # map returns only after every task: no read outlives this call (and so close()).
         list(_read_pool(self.read_threads).map(lambda t: torch.index_select(t[0], 0, t[1], out=t[2]), tasks))
 
     def _read_pread(self, plane: _Plane, uniq: torch.Tensor, out: torch.Tensor):

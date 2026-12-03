@@ -1338,3 +1338,22 @@ def test_threaded_mmap_reads_match_one_thread_and_share_one_pool(tmp_path, monke
             s.close()
     for a, b in zip(got["1"], got["16"]):
         assert torch.equal(a, full[ids]) and torch.equal(b, full[ids])
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
+def test_threaded_mmap_reads_work_in_forked_child(tmp_path, monkeypatch):
+    """A child forked after a pooled lookup must not wait on the parent's (dead) pool workers."""
+    full = torch.randn(5000, 40).to(torch.bfloat16)
+    index, names = _write_sharded(tmp_path, [full])
+    monkeypatch.setenv("UNSLOTH_FROZEN_TABLE_READ_THREADS", "8")
+    store = FrozenTableStore.from_checkpoint(index, {"weight": names}, mode="disk")
+    ids = torch.randint(0, 5000, (4, 900))
+    assert torch.equal(store.gather(ids), full[ids])
+    pid = os.fork()
+    if pid == 0:
+        import faulthandler
+        faulthandler.dump_traceback_later(20, exit=True)
+        torch.set_num_threads(1)  # as DataLoader workers do: torch's own pool is not fork safe
+        os._exit(0 if torch.equal(store.gather(ids), full[ids]) else 1)
+    assert os.waitpid(pid, 0)[1] == 0
+    store.close()
