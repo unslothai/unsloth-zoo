@@ -91,3 +91,35 @@ def test_module_head_chunked_ce_float16_external_scale(monkeypatch, train_head):
     if train_head:
         assert torch.isfinite(head.weight.grad).all()
         torch.testing.assert_close(head.weight.grad.float() / SCALE, plain_w.float(), rtol = 2e-3, atol = 1e-6)
+
+
+@pytest.mark.parametrize("shape", [(), (7,), (5, 33), (2, 3, 9)])
+@pytest.mark.parametrize("grad_dtype,dtype", [
+    (torch.float16, torch.float16), (torch.float32, torch.float16), (torch.bfloat16, torch.bfloat16),
+    (torch.float32, torch.float32), (torch.float32, torch.bfloat16),
+])
+def test_scale_grad_matches_float32_multiply(shape, grad_dtype, dtype):
+    g = torch.Generator().manual_seed(0)
+    grad = (torch.randn(shape, generator = g) * 1e-3).to(grad_dtype)
+    for factor in (65536.0, 1.0, 1.0 / 3):
+        factor = torch.tensor(factor)
+        got = packed_head._scale_grad(grad, factor, dtype)
+        if torch.float16 in (grad_dtype, dtype):
+            want = (grad.float() * factor).to(dtype)
+        else:
+            want = (grad * factor.to(grad_dtype)).to(dtype)
+        assert got.dtype == dtype and got.shape == grad.shape
+        assert torch.equal(got, want)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason = "needs CUDA for the allocator peak")
+def test_scale_grad_float16_no_float32_copy():
+    grad = torch.randn(4096, 1024, device = "cuda").half()
+    factor = torch.tensor(65536.0, device = "cuda")
+    torch.cuda.synchronize()
+    base = torch.cuda.memory_allocated()
+    torch.cuda.reset_peak_memory_stats()
+    out = packed_head._scale_grad(grad, factor, torch.float16)
+    torch.cuda.synchronize()
+    assert torch.cuda.max_memory_allocated() - base <= out.numel() * out.element_size() + (1 << 20)
+    assert torch.equal(out, (grad.float() * factor).half())
