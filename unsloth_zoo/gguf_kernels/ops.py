@@ -59,9 +59,7 @@ _PASSTHROUGH = {T.F32: torch.float32, T.F16: torch.float16, T.BF16: torch.bfloat
 _SPLIT_MM = frozenset((T.IQ2_XXS, T.IQ3_XXS, T.IQ4_XS, T.Q3_K, T.Q6_K))
 # The GEMV and dequantize kernels index group fields per group for every format.
 _NO_SPLIT_GEMV = frozenset()
-# ROCm (gfx1151, Triton 3.6): the split-group GEMV returns wrong rows for Q4_0, Q4_1, Q8_0 and Q2_K at some shapes
-# (N=16 K=256, N=40 K=512 / 1024: error about the size of the output, in fp16, bf16 and fp32 alike) while the flat
-# layout matches the fp64 oracle for every format, dtype and shape tried, so ROCm takes the flat GEMV for every format.
+# gfx1151, Triton 3.6: split GEMV is wrong at some shapes for Q4_0/Q4_1/Q8_0/Q2_K, so ROCm uses flat for every format.
 # Rows of x up to which the fused tile kernel beats Triton dequantize + cuBLAS (dense weights), from A100 / L4 runs
 # at 17408 x 5120: on HBM datacenter parts (A100 / H100 / B200: sm80, sm90, sm100) dequantize + cuBLAS is cheap, so
 # 256-value formats leave the fused path above 8 rows and the rest above 16; elsewhere (T4 / L4 / consumer cards)

@@ -15,9 +15,6 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 
-"""CPU checks of the GEMV layout ROCm takes: the one-row GEMV uses the flat layout there for every format (gfx1151
-Linux and Windows get the split layout wrong for Q4_0, Q4_1, Q8_0 and Q2_K at some shapes). NVIDIA keeps the layout
-it had for every format."""
 
 import pytest
 
