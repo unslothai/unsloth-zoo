@@ -4110,9 +4110,10 @@ def _record_detached_quantization(model, detached, spec, user_predicate) -> None
     mode = spec.mode or "affine"
     # Dense NF4 always records 4 bits, whatever bits were requested.
     params = resolved(mode, spec.group_size, 4 if mode == "nf4_dense" else spec.bits)
-    predicate = _compose_mlx_quant_predicate(model, spec, is_vlm=True, user_predicate=user_predicate)
+    holder = _detached_holder(detached)
+    predicate = _compose_mlx_quant_predicate(model, spec, is_vlm=True, user_predicate=user_predicate, root=holder)
     recorded = {}
-    for path, module in _detached_holder(detached).named_modules():
+    for path, module in holder.named_modules():
         shape = getattr(getattr(module, "weight", None), "shape", ())
         # force_requantize dequantizes selected quantized modules first; None records one left dense.
         requantized = (
@@ -5990,7 +5991,7 @@ def _beside_text_decoder(path, decoder_paths):
     )
 
 
-def _compose_mlx_quant_predicate(model, spec: _MLXQuantizationSpec, *, is_vlm, user_predicate=None):
+def _compose_mlx_quant_predicate(model, spec: _MLXQuantizationSpec, *, is_vlm, user_predicate=None, root=None):
     model_predicate = getattr(model, "quant_predicate", None)
     include_patterns = spec.quantize_modules
     try:
@@ -6013,6 +6014,10 @@ def _compose_mlx_quant_predicate(model, spec: _MLXQuantizationSpec, *, is_vlm, u
                 return False
             if _beside_text_decoder(path, decoder_paths):
                 return False
+
+        # A weight an ancestor reads directly, as Ergo's router does in FP32, would reach it packed.
+        if not _adaptable(model if root is None else root, path):
+            return False
 
         if not explicitly_included and not spec.quantize_embeddings:
             if any(fragment in path_parts for fragment in _DEFAULT_QUANT_SKIP_FRAGMENTS):
@@ -8608,8 +8613,17 @@ def _projects(linear):
 _WEIGHT_READERS = weakref.WeakKeyDictionary()
 
 
+def _attribute_chain(node):
+    names = []
+    while isinstance(node, ast.Attribute):
+        names.append(node.attr)
+        node = node.value
+    return ".".join(reversed(names)) if names and isinstance(node, ast.Name) and node.id == "self" else None
+
+
 def _weights_read_in_call(cls):
-    """Child names whose `.weight` a `__call__` in cls's MRO reads directly, as ERNIE 5.5's HCA compressor does."""
+    """Descendant paths whose `.weight` a `__call__` in cls's MRO reads directly, as ERNIE 5.5's HCA compressor reads
+    its projections' and Ergo's decoder layer reads `self_attn.o_proj`'s."""
     names = _WEIGHT_READERS.get(cls)
     if names is None:
         names = set()
@@ -8619,21 +8633,26 @@ def _weights_read_in_call(cls):
                 tree = ast.parse(textwrap.dedent(inspect.getsource(call)))
             except (OSError, TypeError, SyntaxError):
                 continue
-            names.update(
-                node.value.attr for node in ast.walk(tree)
-                if isinstance(node, ast.Attribute) and node.attr == "weight"
-                and isinstance(node.value, ast.Attribute)
-                and isinstance(node.value.value, ast.Name) and node.value.value.id == "self"
-            )
+            # A grandchild's `.weight.shape` is left out: MiniMax M3 reads its experts' only when sharded.
+            shape_reads = {id(node.value) for node in ast.walk(tree)
+                           if isinstance(node, ast.Attribute) and node.attr == "shape"}
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Attribute) and node.attr == "weight":
+                    chain = _attribute_chain(node.value)
+                    if chain and ("." not in chain or id(node) not in shape_reads):
+                        names.add(chain)
         _WEIGHT_READERS[cls] = names = frozenset(names)
     return names
 
 
 def _adaptable(root, path):
-    """False when the owner's `__call__` reads the linear's weight directly, where an adapter would raise."""
-    parent_path, _, leaf = str(path).rpartition(".")
-    owner = _navigate(root, parent_path) if parent_path else root
-    return leaf not in _weights_read_in_call(type(owner))
+    """False when an ancestor's `__call__` reads the linear's weight directly, which an adapter or quantization breaks."""
+    parts = str(path).split(".")
+    for split in range(len(parts)):
+        owner = _navigate(root, ".".join(parts[:split])) if split else root
+        if ".".join(parts[split:]) in _weights_read_in_call(type(owner)):
+            return False
+    return True
 
 
 def _role_selected_paths(module, attention, mlp, skip_subtrees=()):
