@@ -506,9 +506,7 @@ def _lora_delta(experts, name, inputs, ends_device):
     lora = take_moe_lora_stash(experts, name)
     if lora is None:
         return None
-    # In the rows' dtype like moe_utils' grouped forward: upcasting the rows to fp32 masters saved an fp32 copy for
-    # backward and kept the delta off the bf16 / fp16 Triton grouped GEMM; the cast is differentiable, so the
-    # masters still get fp32 grads.
+    # Rows' dtype, as moe_utils does: upcasting rows to fp32 saved an fp32 copy for backward; masters still get fp32 grads.
     dtype = inputs.dtype
     first, second, scaling = lora[0].to(dtype), lora[1].to(dtype), lora[2]
     return _apply_lora_grouped_mm(inputs, first, second, ends_device, scaling).to(dtype)
