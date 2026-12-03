@@ -307,18 +307,16 @@ def _hash_multimodal(h, value):
         h.update(repr((t.dtype, tuple(t.shape))).encode())
         h.update(t.reshape(-1).view(torch.uint8).numpy().tobytes())
     elif hasattr(value, "tobytes"):
-        # PIL images and numpy arrays
         h.update(repr((type(value).__name__, getattr(value, "mode", None), getattr(value, "size", None),
                        getattr(value, "shape", None), str(getattr(value, "dtype", None)))).encode())
         h.update(value.tobytes())
     else:
-        # Unknown input: distinct per object, so a collision with another one is never trusted.
+        # Unknown input: keyed by object identity, so it never matches another.
         h.update(repr(("object", id(value))).encode())
 
 
 def _multimodal_contexts(prompts, n):
-    """Per request, a fingerprint of the multi_modal_data the prompt carries (None = text only), or None when
-    the prompts do not line up with the n request outputs."""
+    """Per request, a fingerprint of its multi_modal_data (None = text only); None if prompts and outputs don't line up."""
     if isinstance(prompts, dict):
         prompts = [prompts]
     if not isinstance(prompts, (list, tuple)) or len(prompts) != n:
@@ -339,18 +337,13 @@ def _multimodal_contexts(prompts, n):
 
 
 def record_rollout_topk(request_outputs, k, contexts = None):
-    """Store vLLM's top-k head per generated token of every finished completion. Returns rows stored.
-
-    contexts: per request, a fingerprint of its multimodal inputs (None = text only). The store is keyed by token
-    ids, so two multimodal requests with the same ids but other images (same text and image placeholders, same
-    short answer) would serve one image's head to the other's row: such a key is dropped as ambiguous and its
-    rows train with plain IS REINFORCE. Text-only duplicates share one context and stay."""
+    """Store vLLM's top-k head per generated token; returns rows stored. Keys seen under two different contexts are dropped."""
     store, store_contexts, ambiguous = {}, {}, set()
     for i, request_output in enumerate(request_outputs):
         prompt_ids = list(getattr(request_output, "prompt_token_ids", None) or [])
         context = contexts[i] if contexts is not None and i < len(contexts) else None
         if context is None and getattr(request_output, "multi_modal_placeholders", None):
-            # Multimodal with unknown inputs (older vLLM reports the placeholders): distinct from every request.
+            # Placeholders without inputs (older vLLM): a fresh context, so a repeated key is ambiguous.
             context = object()
         for completion in getattr(request_output, "outputs", None) or []:
             positions = getattr(completion, "logprobs", None)
@@ -403,7 +396,7 @@ def record_rollout_topk(request_outputs, k, contexts = None):
             if key in rollout["ambiguous"]:
                 del rollout["raw"][key]
                 stored -= 1
-        # Lookups fall back to older rollouts: keep their copy of an ambiguous key (another image) out too.
+        # Lookups fall back to older rollouts, so drop the ambiguous key there too.
         for older in _STATE.rollouts.values():
             if older is not rollout and not ambiguous.isdisjoint(older["raw"]):
                 for key in ambiguous:

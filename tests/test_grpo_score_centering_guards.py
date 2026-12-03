@@ -14,7 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Score centering guards: multimodal records with the same token ids, and rollout settings that change vLLM's q."""
 import types
 
 import pytest
@@ -64,7 +63,6 @@ class _LLM:
 
 
 def test_multimodal_duplicates_with_other_images_are_unmatched():
-    # Same text, same image placeholders, other images, same short answer: one key, two different heads.
     sc.reset_score_centering()
     gen = torch.Generator().manual_seed(0)
     k = 4
@@ -92,14 +90,12 @@ def test_multimodal_duplicates_across_generate_calls_are_unmatched():
     llm.generate([{"prompt": "q", "multi_modal_data": {"image": torch.zeros(2)}}], sampling_params = params)
     llm.outputs = [b]
     llm.generate([{"prompt": "q", "multi_modal_data": {"image": torch.ones(2)}}], sampling_params = params)
-    # A third record of either image keeps the key out.
     llm.generate([{"prompt": "q", "multi_modal_data": {"image": torch.zeros(2)}}], sampling_params = params)
     _, _, matched = sc.lookup_rollout_topk(_rows(1), len(ANSWER), k, None)
     assert matched.tolist() == [False]
 
 
 def test_multimodal_placeholders_without_inputs_are_unmatched():
-    # Older vLLM reports multi_modal_placeholders on RequestOutput; with no inputs to compare, never trust a collision.
     sc.reset_score_centering()
     gen = torch.Generator().manual_seed(2)
     k = 4
@@ -124,7 +120,6 @@ def test_same_image_and_text_only_duplicates_stay_matched():
     ids, _, matched = sc.lookup_rollout_topk(_rows(2), len(ANSWER), k, None)
     assert matched.tolist() == [True, True]
     assert ids[0, 0].tolist() == head_b[0]
-    # Text only: same ids mean the same context.
     sc.reset_score_centering()
     (a, _), (b, _) = _output(PROMPT, ANSWER, 50, k, gen), _output(PROMPT, ANSWER, 50, k, gen)
     llm = sc.wrap_vllm_generate_topk(_LLM([a, b]), k)
@@ -153,7 +148,6 @@ def test_score_centering_refuses_rollouts_that_change_q(monkeypatch, setting):
     monkeypatch.setattr(logger, "warning", lambda message, *a, **kw: warned.append(message))
     assert rl.grpo_score_centering_k(trainer, {"vllm_importance_sampling_correction": False}) == 0
     assert len(warned) == 1 and "Score centering is off" in warned[0]
-    # Neutral settings still center.
     args = types.SimpleNamespace(temperature = 1.0, repetition_penalty = 1.0, presence_penalty = 0.0,
                                  frequency_penalty = 0.0, logit_bias = None, generation_kwargs = None,
                                  vllm_sampling_params = None)
@@ -162,7 +156,6 @@ def test_score_centering_refuses_rollouts_that_change_q(monkeypatch, setting):
 
 
 def test_grpo_loss_warns_when_centering_is_requested_but_off(monkeypatch):
-    # loss_type = "dapo" without vLLM: grpo_score_centering_k never runs, so the loss names why centering is off.
     monkeypatch.setenv(sc.SCORE_CENTERING_ENV, "32")
     warned = []
     from unsloth_zoo.log import logger
@@ -172,11 +165,9 @@ def test_grpo_loss_warns_when_centering_is_requested_but_off(monkeypatch):
     off = [m for m in warned if "UNSLOTH_GRPO_SCORE_CENTERING is set" in m]
     assert len(off) == 1 and "'dapo'" in off[0] and "use_vllm = False" in off[0]
     assert out[0]._unsloth_score_centering_off_warned is True
-    # Once per trainer.
     warned.clear()
     _loss_mask(monkeypatch, _batch(0), 0, _unsloth_score_centering_off_warned = True)
     assert not [m for m in warned if "SCORE_CENTERING" in m]
-    # Not requested: no warning.
     monkeypatch.setenv(sc.SCORE_CENTERING_ENV, "0")
     _loss_mask(monkeypatch, _batch(0), 0)
     assert not [m for m in warned if "SCORE_CENTERING" in m]
@@ -187,8 +178,7 @@ def _image(v):
 
 
 def test_ambiguous_key_does_not_fall_back_to_an_older_rollout():
-    # Rollout 1 records two keys once (image X); rollout 2 records both under two other images. Rollout 2's rows
-    # must not take rollout 1's heads (another image, an older policy).
+    # Rollout 2's rows must not fall back to rollout 1's heads (another image, an older policy).
     sc.reset_score_centering()
     gen = torch.Generator().manual_seed(3)
     k = 4
