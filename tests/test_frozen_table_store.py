@@ -19,6 +19,7 @@
 import json
 import mmap
 import os
+import sys
 
 import pytest
 import torch
@@ -1340,7 +1341,7 @@ def test_threaded_mmap_reads_match_one_thread_and_share_one_pool(tmp_path, monke
         assert torch.equal(a, full[ids]) and torch.equal(b, full[ids])
 
 
-@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
+@pytest.mark.skipif(sys.platform != "linux", reason="fork with torch is Linux only")
 def test_threaded_mmap_reads_work_in_forked_child(tmp_path, monkeypatch):
     """A child forked after a pooled lookup must not wait on the parent's (dead) pool workers."""
     full = torch.randn(5000, 40).to(torch.bfloat16)
