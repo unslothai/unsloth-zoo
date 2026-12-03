@@ -87,6 +87,23 @@ def test_swapped_stacks_keep_companions_on_the_card():
         sw.remove()
 
 
+def test_swapped_stacks_keep_their_type_tag_on_the_card():
+    # A host-loaded stack's tag left on the host is moved by the first compiled forward only: CheckpointError.
+    from unsloth_zoo.block_swap import BlockSwap
+    layers = _layers()
+    for layer in layers:
+        layer.w._ggml_tag = torch.empty((14, 0), dtype = torch.uint8, device = layer.w.device)
+        torch._dynamo.maybe_mark_dynamic(layer.w._ggml_tag, 0)
+    sw = BlockSwap(layers, [1, 2, 3], prefetch_depth = 1, device = "cuda")
+    try:
+        for layer in layers:
+            tag = layer.w.__dict__["_ggml_tag"]
+            assert tag.device.type == "cuda" and tuple(tag.shape) == (14, 0)
+            assert getattr(tag, "_dynamo_weak_dynamic_indices", None) == {0}
+    finally:
+        sw.remove()
+
+
 def test_offloaded_compiled_checkpoint_recompute_matches_forward():
     from unsloth_zoo.block_swap import BlockSwap
     torch._dynamo.reset()
