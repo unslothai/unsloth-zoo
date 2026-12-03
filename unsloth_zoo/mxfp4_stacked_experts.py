@@ -581,10 +581,11 @@ class Mxfp4StackedExperts(nn.Module):
         for name in ("gate_up", "down"):
             blocks = self._parameters.pop(f"{name}_blocks")
             scales = self._parameters.pop(f"{name}_scales")
-            self.register_parameter(
-                f"{name}_proj",
-                Mxfp4ExpertParam(blocks.data, mxfp4_scales = scales.data, mxfp4_dtype = self.mxfp4_dtype),
-            )
+            param = Mxfp4ExpertParam(blocks.data, mxfp4_scales = scales.data, mxfp4_dtype = self.mxfp4_dtype)
+            # finalize_packed runs mid-load: without the flag transformers' init pass would treat the stack as missing.
+            if hasattr(blocks, "_is_hf_initialized"):
+                param._is_hf_initialized = blocks._is_hf_initialized
+            self.register_parameter(f"{name}_proj", param)
         return self
 
     def finalize_packed(self):
