@@ -128,7 +128,6 @@ def _restore_accelerate_env():
 
 
 def _completion_logps(trainer, model, batch):
-    """TRL's full-logits per-token log-probs of the next token, with the completion mask (no truncation)."""
     from trl.trainer.utils import flush_left
     cb = trainer.concatenated_inputs(batch, padding_value = trainer.padding_value)
     input_ids = torch.cat((cb["prompt_input_ids"], cb["completion_input_ids"]), dim = 1)
@@ -141,7 +140,6 @@ def _completion_logps(trainer, model, batch):
 
 
 def _trl1_ld_logps(trainer, model, batch):
-    """TRL 1.x LD-DPO: the shared part is the first min(len_chosen, len_rejected) completion tokens."""
     logps, mask = _completion_logps(trainer, model, batch)
     pos, lens = mask.cumsum(dim = 1), mask.sum(dim = 1)
     n = lens.shape[0] // 2
@@ -151,7 +149,6 @@ def _trl1_ld_logps(trainer, model, batch):
 
 
 def _with_trl1_ld(trainer, stock):
-    """Legacy TRL splits LD-DPO at absolute sequence positions; score the policy the TRL 1.x way instead."""
     def forward(model, batch, is_ref_model = False):
         out = stock(model, batch, is_ref_model = is_ref_model)
         if trainer.args.ld_alpha is not None and not is_ref_model:
@@ -301,7 +298,7 @@ def test_hooked_head_keeps_trl_scoring(tmp_path):
 
 
 def _ld_rows():
-    # Prompts longer than either completion: an absolute-position LD split would score every completion 0.
+    # Prompts longer than the completions: an absolute-position LD split scores every completion 0.
     long = "the a cat dog sat ran on under mat tree big small red blue the a cat dog"
     return [{"prompt": long, "chosen": "cat sat", "rejected": "dog ran on"},
             {"prompt": long + " mat", "chosen": "red blue tree", "rejected": "big"}]
@@ -325,7 +322,6 @@ def test_chunked_ld_dpo_prompt_longer_than_completion(tmp_path):
 def test_chunked_nll_keeps_completion_token_id_zero(tmp_path, config):
     trainer, model, method = _trainer(tmp_path, "DPO", lora = False, **config)
     batch = next(iter(trainer.get_train_dataloader()))
-    # Token id 0 is a real token: the completion mask decides what the NLL averages over, not the id.
     chosen = batch["chosen_input_ids"].clone()
     real = batch["chosen_attention_mask"].bool()
     chosen[:, ::2] = torch.where(real[:, ::2], torch.zeros_like(chosen[:, ::2]), chosen[:, ::2])
