@@ -194,8 +194,10 @@ class _WinFile:
             raise OSError("Unsloth: Windows file I/O needs kernel32 through ctypes")
         self.k, self.ctypes = k, ctypes
         flags = _FLAG_OVERLAPPED | (_FLAG_NO_BUFFERING if direct else 0) | (_FLAG_DELETE_ON_CLOSE if temporary else 0)
-        h = k.CreateFileW(str(path), _GENERIC_READ | (_GENERIC_WRITE if write else 0), _SHARE_ALL, None,
-                          _CREATE_NEW if temporary else _OPEN_EXISTING, flags, None)
+        # A temporary spill holds model weights and only this handle uses it: share mode 0 refuses every other open,
+        # whatever ACL the (possibly shared) folder passes on.
+        h = k.CreateFileW(str(path), _GENERIC_READ | (_GENERIC_WRITE if write else 0), 0 if temporary else _SHARE_ALL,
+                          None, _CREATE_NEW if temporary else _OPEN_EXISTING, flags, None)
         if not h or h == ctypes.c_void_p(-1).value:
             raise ctypes.WinError(ctypes.get_last_error())
         self.h = h
