@@ -545,10 +545,12 @@ def _linear_impl(x, packed, ggml_type, shape, bias, trans_b):
     x2 = x.reshape(-1, inner)
     M = x2.shape[0]
     gemv = M == 1 and trans_b
-    # tl.dot rounds float32 inputs to tf32: float32 activations use the GEMVs or dequantize + matmul only.
+    # float32 activations take the one-row GEMV or dequantize + matmul only: tl.dot rounds them to tf32, and the
+    # multi-row GEMV returned wrong rows for them on T4 with Triton 3.6.
     fused = M > 0 and _fused_ok(x, ggml_type)
-    rows = fused and not gemv and trans_b and M <= _gemv_rows_max(x.device)
-    if fused and (gemv or rows or (M <= _fused_max_rows(x.device, ggml_type) and x.dtype != torch.float32)):
+    half = x.dtype != torch.float32
+    rows = fused and half and not gemv and trans_b and M <= _gemv_rows_max(x.device)
+    if fused and (gemv or rows or (half and M <= _fused_max_rows(x.device, ggml_type))):
         try:
             x2 = x2.contiguous()
             # The kernels read the bias at unit stride: a strided view (bias[::2]) would add the wrong elements.

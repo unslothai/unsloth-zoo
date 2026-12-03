@@ -224,7 +224,7 @@ def test_gemv_rows_fp32_3d_and_strided_input(M, gemv_rows):
     y3 = gguf_linear(x3, packed, T.Q6_K, (40, 512))
     assert y3.shape == (1, M, 40)
     assert torch.equal(y3[0], gguf_linear(x3[0].contiguous(), packed, T.Q6_K, (40, 512)))
-    assert len(gemv_rows) == 3
+    assert len(gemv_rows) == 2  # float32 x stays off the multi-row GEMV (wrong rows on T4, Triton 3.6)
 
 
 @cuda

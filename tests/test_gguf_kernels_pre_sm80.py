@@ -95,7 +95,7 @@ def test_sm75_dense_leaves_the_fma_tile_kernel(spoof):
         got = _route(calls, lambda: gguf_linear(x, packed, T.Q4_K, shape))
         assert got[want] == 1 and sum(got.values()) == 1, (M, got)
     x, packed, shape = _dense(4)
-    assert _route(calls, lambda: gguf_linear(x.float(), packed, T.Q4_K, shape))["rows"] == 1
+    assert _route(calls, lambda: gguf_linear(x.float(), packed, T.Q4_K, shape))["deq"] == 1
     # dX has no GEMV: dequantize + matmul even from one row.
     for M, want in ((1, "deq"), (4, "deq"), (16, "deq")):
         gy = torch.randn(M, 32, dtype = torch.float16)
