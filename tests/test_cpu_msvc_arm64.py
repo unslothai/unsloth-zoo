@@ -158,8 +158,7 @@ def test_windows_on_arm_compiles_a_cpu_kernel():
 
 @pytest.mark.parametrize("machine", ["ARM64", "AMD64"])
 def test_vcvars_runs_without_vs_telemetry(tmp_path, monkeypatch, machine):
-    # vcvarsall starts vctip.exe (telemetry), which outlives cmd holding the inherited stdout / stderr handles: our
-    # captured pipes and any launcher's piped output stay open after Python exits (Start-Process -Wait hung).
+    # vctip.exe (VS telemetry) outlives cmd holding the inherited pipes (Start-Process -Wait hung).
     monkeypatch.delenv("VSCMD_SKIP_SENDTELEMETRY", raising = False)
     loader, run = _setup(tmp_path, monkeypatch, machine)
     assert loader._load_msvc_environment() is True
