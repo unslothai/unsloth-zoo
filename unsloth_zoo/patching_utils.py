@@ -873,7 +873,7 @@ def patch_model_and_tokenizer(
     except:
         return model, tokenizer
 
-    # A packed head gets a zero-size placeholder: reading its weight would decode the whole head into a dense Linear.
+    # Packed heads get a zero-size placeholder: reading .weight would decode the whole head.
     try:
         from unsloth_zoo.fused_losses.packed_head import packed_lm_head
         packed_output = packed_lm_head(model.get_output_embeddings()) is not None

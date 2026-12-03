@@ -635,7 +635,6 @@ def fix_untrained_tokens(model, tokenizer, train_dataset, IGNORED_TOKENIZER_NAME
             return fix_untrained_tokens(model, tokenizer, train_dataset, IGNORED_TOKENIZER_NAMES, eps)
     embedding_matrix = embeddings.weight
     if packed_head:
-        # Zero-stride stand-in with the head's shape; the flagged rows are decoded below.
         meta = lm_head.unsloth_weight_meta()
         lm_head_matrix = torch.empty((), dtype = meta.dtype, device = meta.device).expand(
             int(lm_head.out_features), int(lm_head.in_features))
@@ -651,7 +650,7 @@ def fix_untrained_tokens(model, tokenizer, train_dataset, IGNORED_TOKENIZER_NAME
     lm_head_matrix   = lm_head_matrix  [:min_size]
     embedding_free = _storage_free(embedding_matrix)
     if packed_head:
-        # Only the packed storage can be a pipeline stand-in; lm_head_matrix above is one by construction.
+        # lm_head_matrix is a zero-stride stand-in that _storage_free reports as free; check the packed storage.
         packed_storage = getattr(lm_head, "_parameters", {}).get("weight_packed", None)
         lm_head_free = packed_storage is not None and _storage_free(packed_storage)
     else:
@@ -674,7 +673,6 @@ def fix_untrained_tokens(model, tokenizer, train_dataset, IGNORED_TOKENIZER_NAME
     if lm_head_free:
         indicator_untrained2 = torch.ones(min_size, dtype = torch.bool, device = lm_head_matrix.device)
     elif packed_head:
-        # Decode only the rows the embedding flags: the AND below drops the rest.
         lm_head_where = torch.where(indicator_untrained1)[0]
         rows = lm_head.unsloth_gather_rows(lm_head_where.to(meta.device)).float() if lm_head_where.numel() else \
             torch.zeros((0, lm_head_matrix.shape[1]))

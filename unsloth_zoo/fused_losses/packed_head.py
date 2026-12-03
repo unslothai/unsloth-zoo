@@ -14,9 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Cross entropy over an LM head whose weight stays packed (Unsloth's GGUF output.weight). Such a head sets
-`_unsloth_packed_lm_head = True` and provides `in_features`, `out_features`, `unsloth_decode_rows(start, stop, dtype)`,
-`unsloth_gather_rows(index, dtype)` and `unsloth_weight_meta()` (an empty tensor: dtype and device, no decode)."""
+"""Cross entropy over a packed LM head (GGUF output.weight), decoded in row chunks via its unsloth_* methods."""
 
 __all__ = [
     "PACKED_LM_HEAD_CE",
@@ -34,7 +32,7 @@ from unsloth_zoo.fused_losses import chunked_logprob as _chunked_logprob
 PACKED_LM_HEAD_CE = 1
 _VOCAB_CHUNK = int(os.environ.get("UNSLOTH_PACKED_HEAD_VOCAB_CHUNK", "0") or 0)
 _PACKED_HEAD_CE_CALLS = 0
-# exp(z - max) <= 1 is cast to fp16 for the gradient GEMM; a power of two keeps p ~ 1e-9 terms out of the subnormals.
+# Prescale so p ~ 1e-9 gradient terms do not underflow in fp16; a power of two divides back exactly.
 _FP16_PRESCALE = 2.0 ** 14
 _SUPPORTED_KWARGS = frozenset(("ignore_index", "logit_scale_multiply", "logit_scale_divide", "logit_softcapping",
                                "n_chunks", "label_smoothing", "logits_bias"))
@@ -67,10 +65,8 @@ def packed_head_supports(kwargs):
 def _vocab_chunk(n_rows, vocab_size, hidden_size, dtype, device):
     if _VOCAB_CHUNK > 0:
         return max(1, min(_VOCAB_CHUNK, vocab_size))
-    # A quarter of the dense chunked CE's logits budget.
     budget = _chunked_logprob._default_chunk_gb(device) * (1024 ** 3) / 4
     size = torch.empty((), dtype = dtype).element_size()
-    # Per vocabulary column: float32 logits and the low precision exp per row, the decoded row and its decode scratch.
     per_column = (4 + size) * max(int(n_rows), 1) + (size + 4) * hidden_size
     chunk = int(budget // per_column)
     if chunk >= 256:
@@ -108,7 +104,6 @@ def _packed_head_pass(head, hidden, targets, dtype, chunk, multiply, divide, sof
 
 
 def _packed_head_pass_impl(head, hidden, targets, dtype, chunk, multiply, divide, softcap, need_grad):
-    """(per-row log-sum-exp, per-row target logit, d(sum of row losses)/d hidden in float32 or None)."""
     from unsloth_zoo.fused_losses.fused_linear import _addmm_fp32, _mm_fp32
 
     n, H = hidden.shape
@@ -192,8 +187,7 @@ def packed_head_ce_loss(head, hidden_states, labels, mask = None, n_items = None
     softcap = float(kwargs.get("logit_softcapping", 0.0) or 0.0)
     chunk = _vocab_chunk(rows.shape[0], V, rows.shape[1], dtype, rows.device)
     if rows.shape[0] == 0:
-        # No labelled row: a zero loss that still reaches hidden_states, as the dense paths.
-        # One element: an fp16 sum over every hidden value can overflow to inf, and inf * 0 is NaN.
+        # No labelled rows: zero loss still reaches hidden_states; one element so an fp16 sum cannot overflow (inf * 0 = NaN).
         return hidden_states.reshape(-1)[:1].float().sum() * 0.0
     if not torch.is_grad_enabled() or not rows.requires_grad:
         with torch.no_grad():

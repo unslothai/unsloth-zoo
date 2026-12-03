@@ -194,7 +194,7 @@ def _untrained_token_ids(head_factory):
     torch.manual_seed(0)
     table = torch.randn(vocab, dim)
     table[[20, 21]] = 0.0
-    table[[17, 18]] = table[3].clone()  # repeated rows, flagged only where the embedding is untrained too
+    table[[17, 18]] = table[3].clone()
     model = Model(Cfg(_name_or_path = "test/packed-untrained"), table)
     with torch.no_grad():
         model.embed_tokens.weight.normal_()
@@ -218,7 +218,6 @@ def test_fix_untrained_tokens_packed_head_flags_the_dense_rows_without_reading_w
 
 
 def test_packed_head_fp16_keeps_tiny_probabilities_under_a_grad_scaler():
-    # Confident prediction: every non-target p ~ 2e-9, below fp16's subnormals unless prescaled before the cast.
     V, H = 1000, 1
     table = torch.full((V, H), -20.0, dtype = torch.float16)
     table[0] = 0.0
@@ -245,7 +244,6 @@ def test_packed_head_all_ignored_fp16_large_hidden_is_zero_not_nan():
 
 
 def test_packed_head_ignores_fp16_autocast():
-    # Logit 1e5 overflows fp16: autocast recasting the fp32 GEMM fallback would turn the loss into NaN.
     table = torch.tensor([[100.0], [99.0]], dtype = torch.float16)
     hidden = torch.full((1, 2, 1), 1000.0, dtype = torch.float16, requires_grad = True)
     labels = torch.tensor([[-100, 0]])
