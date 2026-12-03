@@ -159,6 +159,10 @@ def test_fused_linear_vs_fp64(ggml_type, M):
     assert ok_b
 
 
+# The multi-row GEMV is a Triton kernel: without Triton (AMD's Windows torch wheels) every linear takes the torch path.
+triton_kernels = pytest.mark.skipif(not gguf_ops._HAS_TRITON, reason = "needs Triton")
+
+
 @pytest.fixture
 def gemv_rows(monkeypatch):
     """Route 2..16 rows of every forward linear to the multi-row GEMV on any card; counts its launches."""
@@ -175,6 +179,7 @@ def gemv_rows(monkeypatch):
 
 
 @cuda
+@triton_kernels
 @pytest.mark.parametrize("ggml_type", QUANT_TYPES, ids = _id)
 @pytest.mark.parametrize("M", [2, 3, 4, 5, 8, 11, 16])
 def test_gemv_rows_vs_fp64(ggml_type, M, gemv_rows):
@@ -205,6 +210,7 @@ def test_gemv_rows_vs_fp64(ggml_type, M, gemv_rows):
 
 
 @cuda
+@triton_kernels
 @pytest.mark.parametrize("M", [2, 5, 16])
 def test_gemv_rows_fp32_3d_and_strided_input(M, gemv_rows):
     packed = random_packed(T.Q6_K, 40, 512, special = False).cuda()
@@ -221,6 +227,7 @@ def test_gemv_rows_fp32_3d_and_strided_input(M, gemv_rows):
 
 
 @cuda
+@triton_kernels
 def test_gemv_rows_compiled_keeps_the_kernel(gemv_rows):
     # torch.compile with x requiring grad keeps the custom op (so the multi-row GEMV forward): 0 graph breaks, bitwise
     # eager forward and dX. Without grad a compiled graph traces dequantize + matmul (test above), as before.
@@ -280,6 +287,7 @@ print("VARIANTS " + json.dumps({"variants": n, "calls": calls, "err": err}))
 
 
 @cuda
+@triton_kernels
 def test_gemv_rows_two_variants_across_row_counts():
     # 2..16 rows and two weight shapes of one alignment class: one compiled variant per row bucket (4, 8), never one
     # per M or per shape.
