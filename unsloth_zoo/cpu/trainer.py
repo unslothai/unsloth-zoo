@@ -791,22 +791,22 @@ def _dpo_chunked_forward(trainer, original):
                     torch.exp(all_weights[:num_examples] + all_weights[num_examples:]), max = 1)
         loss_type = trainer.loss_type
         if trainer.args.rpo_alpha is not None or "sft" in loss_type:
-            # F.cross_entropy(chosen logits[:, :-1], chosen labels[:, :-1], ignore_index = 0)
-            chosen_labels = labels[:num_examples, :-1]
-            keep = chosen_labels != 0
+            # Completion-mask mean (TRL 1.x sft); legacy ignore_index = 0 dropped real completion tokens with id 0.
+            keep = loss_mask[:num_examples, :-1]
             output["nll_loss"] = -token_logps[:num_examples, :-1][keep].sum() / keep.sum()
         if "ipo" in loss_type:
             all_logps = all_logps / loss_mask.sum(-1)
         ld_alpha = getattr(trainer.args, "ld_alpha", None)
         if ld_alpha is not None and not is_ref_model:
-            completion_lengths = loss_mask.sum(dim = 1)
-            public_lengths = torch.min(completion_lengths[:num_examples], completion_lengths[num_examples:])
-            public_lengths = torch.cat([public_lengths, public_lengths], dim = 0)
-            position_ids = torch.arange(per_token_logps.size(1), device = per_token_logps.device).expand_as(per_token_logps)
-            ld_mask = position_ids < public_lengths.unsqueeze(1)
-            mask = position_ids < completion_lengths.unsqueeze(1)
-            front_logps = (per_token_logps * (ld_mask & mask).float()).sum(dim = 1)
-            rear_logps = (per_token_logps * (~ld_mask & mask).float()).sum(dim = 1)
+            # LD-DPO split counts from the first completion token (TRL 1.x), not absolute sequence position.
+            comp_mask = loss_mask[:, :-1]
+            comp_pos = comp_mask.cumsum(dim = 1)
+            comp_lens = comp_mask.sum(dim = 1)
+            public_lengths = torch.minimum(comp_lens[:num_examples], comp_lens[num_examples:])
+            public_lengths = torch.cat([public_lengths, public_lengths], dim = 0).unsqueeze(1)
+            ld_logps = per_token_logps[:, 1:]
+            front_logps = (ld_logps * (comp_mask & (comp_pos <= public_lengths))).sum(dim = 1)
+            rear_logps = (ld_logps * (comp_mask & (comp_pos > public_lengths))).sum(dim = 1)
             all_logps = front_logps + ld_alpha * rear_logps
         output["chosen_logps"] = all_logps[:num_examples]
         output["rejected_logps"] = all_logps[num_examples:]
