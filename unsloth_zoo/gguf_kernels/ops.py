@@ -489,7 +489,6 @@ def _gemv_launch(x1, packed, ggml_type, out, bias, N, K):
     return out
 
 
-# 512 values per step only for 256-value blocks: smaller blocks there spill registers on some Triton versions.
 _GEMV_ROWS_CFG = {4: (4, 4, 512, 4), 8: (8, 4, 256, 4)}
 
 

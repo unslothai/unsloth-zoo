@@ -404,7 +404,6 @@ def gemv_rows_kernel(
     NB: tl.constexpr,
     SPLIT: tl.constexpr,
 ):
-    """out[m, n] = sum_k x[m, k] * W[n, k] (+ bias[n]) for a few rows of x; each weight tile is decoded once."""
     cols_n = tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
     nmask = cols_n < N
     m = tl.program_id(1).to(tl.int64) * ROWS + tl.arange(0, ROWS)

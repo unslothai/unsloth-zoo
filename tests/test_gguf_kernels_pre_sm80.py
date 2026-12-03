@@ -107,7 +107,7 @@ def test_sm75_dense_leaves_the_fma_tile_kernel(spoof):
 def test_sm75_gemv_rows_kill_switch(spoof, monkeypatch, setting, cap):
     calls = spoof((7, 5))
     monkeypatch.setattr(gguf_ops, "_GEMV_ROWS_ENV", setting)
-    cap = gguf_ops._GEMV_ROWS_MAX if cap is None else cap  # unparsable: the default
+    cap = gguf_ops._GEMV_ROWS_MAX if cap is None else cap
     for M in (2, 4, 5):
         x, packed, shape = _dense(M)
         got = _route(calls, lambda: gguf_linear(x, packed, T.Q4_K, shape))
