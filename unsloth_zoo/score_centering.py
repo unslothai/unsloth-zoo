@@ -123,7 +123,8 @@ def score_centering_correction(train_head_logps, sampler_head_logps, weight_fn, 
         rho = (1 - q_mass).clamp_min(eps) / (1 - p_mass).clamp_min(eps)
         alpha = rho * weight_fn(1.0 / rho)
         log_ratio = torch.where(q_valid, train_head_logps - sampler_head_logps, 0.0)
-        head_weights = weight_fn(log_ratio.exp())
+        # Bounded like the sampled token's weight: a floor-only rule keeps exp overflow (inf), and q = 0 * inf is NaN.
+        head_weights = weight_fn(log_ratio.clamp(min = -20.0, max = 20.0).exp())
         # q = 0 (outside the sampler's support) contributes nothing, even against an unbounded weight.
         residual = torch.where(q_valid, q * head_weights, 0.0) - alpha.unsqueeze(-1) * p
         residual = torch.where(head_mask, residual, 0.0)
