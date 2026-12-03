@@ -472,3 +472,40 @@ def test_full_finetuning_never_quantizes_a_caller_config(tmp_path, monkeypatch):
         monkeypatch, _write(tmp_path), load_in_4bit = False, full_finetuning = True,
         quantization_config = transformers.BitsAndBytesConfig(load_in_4bit = True, bnb_4bit_quant_type = "fp4"))
     assert passed is None
+
+
+def test_the_load_mode_that_ran_is_recorded_on_the_model(tmp_path, monkeypatch):
+    """load_in_4bit = True can end up 16-bit on CPU; the model says which mode ran and why."""
+    import torch
+    import transformers
+    from unsloth_zoo.cpu import loader
+    from unsloth_zoo.cpu.runtime import cpu_bnb_4bit_supported
+    if not cpu_bnb_4bit_supported():
+        pytest.skip("bitsandbytes 4-bit does not run on this CPU")
+    config = transformers.Qwen3Config(**dict(
+        _CONFIG, vocab_size = 256, hidden_size = 128, intermediate_size = 256, head_dim = 64,
+        tie_word_embeddings = False,
+    ))
+    torch.manual_seed(0)
+    transformers.Qwen3ForCausalLM(config).to(torch.bfloat16).save_pretrained(tmp_path)
+    monkeypatch.setattr(loader, "available_ram", lambda: 1 << 40)
+    printed = []
+    monkeypatch.setattr(loader, "_print", printed.append)
+    # The load mode is under test, not the tokenizer.
+    tokenizer = type("Tokenizer", (), {"pad_token": "<pad>", "eos_token": "<pad>", "pad_token_id": 0})()
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda *a, **k: tokenizer)
+
+    model, _ = loader.FastCPUModel.from_pretrained(str(tmp_path), load_in_4bit = True, dtype = torch.bfloat16)
+    assert model._unsloth_cpu_load_mode == "16bit" and model._unsloth_cpu_load_in_4bit_requested
+    assert model._unsloth_cpu_4bit_skipped == "fits_in_ram"
+    assert any("16-bit because: fits_in_ram" in line for line in printed), printed
+
+    monkeypatch.setenv("UNSLOTH_CPU_LOAD_IN_4BIT", "1")
+    model, _ = loader.FastCPUModel.from_pretrained(str(tmp_path), load_in_4bit = True, dtype = torch.bfloat16)
+    import bitsandbytes as bnb
+    assert any(isinstance(m, bnb.nn.Linear4bit) for m in model.modules())
+    assert model._unsloth_cpu_load_mode == "4bit" and model._unsloth_cpu_4bit_skipped is None
+
+    model, _ = loader.FastCPUModel.from_pretrained(str(tmp_path), load_in_4bit = False, dtype = torch.bfloat16)
+    assert model._unsloth_cpu_load_mode == "16bit" and not model._unsloth_cpu_load_in_4bit_requested
+    assert model._unsloth_cpu_4bit_skipped is None

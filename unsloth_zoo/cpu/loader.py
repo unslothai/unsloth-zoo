@@ -1166,10 +1166,13 @@ class FastCPUModel:
 
         # 4-bit only where bitsandbytes' CPU backend really runs; full finetuning never quantizes.
         use_4bit = bool(load_in_4bit) and not load_in_8bit and not load_in_16bit and not full_finetuning
+        requested_4bit = use_4bit
+        # Why a requested 4-bit load ended up 16-bit, recorded on the model for logs and Studio.
+        skipped_4bit = None
         if use_4bit and kwargs.get("gguf_file"):
             # transformers refuses a BitsAndBytesConfig beside a GGUF, whose weights are unpacked at load anyway.
             _print("`gguf_file` weights are dequantized at load, so load_in_4bit is ignored.")
-            use_4bit = False
+            use_4bit, skipped_4bit = False, "gguf_file"
         # A saved LoRA checkpoint (notebooks reload "lora_model"): load its base, then the adapter on top,
         # trainable, so training resumes and merged exports see a PeftModel.
         adapter_name = adapter_revision = None
@@ -1194,7 +1197,7 @@ class FastCPUModel:
             if quant_method not in (None, "bitsandbytes"):
                 _print(f"{model_name} is already quantized with {quant_method}; loading it with that "
                        f"quantization config instead of bitsandbytes 4-bit.")
-                use_4bit = False
+                use_4bit, skipped_4bit = False, f"prequantized_{quant_method}"
         if user_quantization and not use_4bit:
             # A caller's BitsAndBytesConfig skips the probe below; still fix the CPU dequant it will use.
             patch_bnb_cpu_dequant_4bit()
@@ -1207,7 +1210,7 @@ class FastCPUModel:
             # Sized by the load's kwargs; a caller's quantization_config still quantizes, so never refuse on size.
             _print(_no_cpu_4bit_message(model_name, load_dtype, frozen_mixed, token, revision, trust_remote_code,
                                         not user_quantization, **kwargs))
-            use_4bit = False
+            use_4bit, skipped_4bit = False, "bnb_cpu_unavailable"
         if use_4bit and not user_quantization and kwargs.get("config") is None \
                 and not _PREQUANTIZED_SUFFIX.search(model_name) and quant_method is None:
             # A pre-quantized repo was picked to download less; its 16-bit base would be a new download.
@@ -1215,8 +1218,8 @@ class FastCPUModel:
             if size is not None:
                 _print(f"load_in_4bit = True, but loading 16-bit weights instead: they fit in RAM "
                        f"({size / 1024 ** 3:.2f} GB of {available_ram() / 1024 ** 3:.0f} GB free) and train faster than "
-                       "4-bit on CPU. Set UNSLOTH_CPU_LOAD_IN_4BIT=1 to keep 4-bit.")
-                use_4bit = False
+                       "4-bit on CPU. Set UNSLOTH_CPU_LOAD_IN_4BIT=1 to keep 4-bit (NF4) weights.")
+                use_4bit, skipped_4bit = False, "fits_in_ram"
         if not use_4bit and _PREQUANTIZED_SUFFIX.search(model_name):
             base = _PREQUANTIZED_SUFFIX.sub("", model_name)
             _print(f"{model_name} is pre-quantized; loading {base} for 16-bit training.")
@@ -1328,7 +1331,7 @@ class FastCPUModel:
                 import gc
                 gc.collect()
                 kwargs.pop("quantization_config", None)
-                use_4bit = False
+                use_4bit, skipped_4bit = False, "bnb_load_failed"
                 model = AutoModelForCausalLM.from_pretrained(model_name, **load_kwargs, **kwargs)
         _drop_reverse_fp8_conversions(model)
         # The load may import a modeling module for the first time (Unsloth's native DeepSeek-V4.1 is imported
@@ -1392,6 +1395,10 @@ class FastCPUModel:
         _disable_bnb_cpu_weight_packing(model)
         model.max_seq_length = max_seq_length
         model._unsloth_cpu_gradient_checkpointing = use_gradient_checkpointing
+        # The load mode that actually ran: load_in_4bit = True can end up 16-bit on CPU (see skipped_4bit).
+        model._unsloth_cpu_load_mode = "4bit" if getattr(model, "is_loaded_in_4bit", False) else "16bit"
+        model._unsloth_cpu_load_in_4bit_requested = requested_4bit
+        model._unsloth_cpu_4bit_skipped = skipped_4bit if requested_4bit and not use_4bit else None
         if full_finetuning:
             for param in model.parameters():
                 param.requires_grad_(True)
@@ -1400,7 +1407,10 @@ class FastCPUModel:
         patch_cpu_router_aux_ga(model)
         _print(
             f"{type(model).__name__} on {torch.get_num_threads()} CPU threads. "
-            f"dtype = {dtype}, 4-bit = {use_4bit}, chunked CE = {chunked}."
+            f"dtype = {dtype}, 4-bit = {use_4bit}"
+            + (f" (load_in_4bit = True asked; 16-bit because: {model._unsloth_cpu_4bit_skipped})"
+               if model._unsloth_cpu_4bit_skipped else "")
+            + f", chunked CE = {chunked}."
         )
         if resize_model_vocab is not None:
             model.resize_token_embeddings(resize_model_vocab)
