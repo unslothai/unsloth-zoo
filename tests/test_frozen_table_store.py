@@ -650,6 +650,44 @@ def test_bind_reads_the_fp8_table_scale_and_refuses_a_missing_one(tmp_path):
     assert sorted(k for k in sd if k.startswith("tbl.shard_")) == sorted(names)
 
 
+def _scaled_fp8_checkpoint(tmp_path, q, scale):
+    index, names = _write_sharded(tmp_path, list(torch.chunk(q, 4)), prefix="tbl")
+    save_file({"tbl.weight_scale": scale}, str(tmp_path / "scale.safetensors"))
+    wm = json.loads(open(index).read())
+    wm["weight_map"]["tbl.weight_scale"] = "scale.safetensors"
+    open(index, "w").write(json.dumps(wm))
+    return index, names
+
+
+@needs_fp8
+@pytest.mark.parametrize("dequantize", [True, None, False])
+def test_dequantized_fp8_table_full_save_writes_scaled_rows(tmp_path, dequantize):
+    """A dequantized FP8 load (no GPU, compute capability < 8.9) saves its config without quantization_config, so a
+    full save writes the decoded rows: fp8 shards + weight_scale would reload as unscaled rows."""
+    import types
+    q, scale = _fp8_table()
+    index, names = _scaled_fp8_checkpoint(tmp_path, q, scale)
+    model = torch.nn.Module()
+    model.tbl = UnslothFrozenTableEmbedding(64, 16, dtype=torch.bfloat16)
+    quantizer = None if dequantize is None else types.SimpleNamespace(
+        quantization_config=types.SimpleNamespace(quant_method="fp8", dequantize=dequantize))
+    fts.bind_frozen_tables(model, index, mode="disk", quantizer=quantizer)
+    want = q.to(torch.bfloat16) * scale
+    stored = sorted(names) + ["tbl.weight_scale"]
+    # Outside a full save (DCP, Trainer state) the stored planes, zero-copy, either way.
+    assert sorted(model.state_dict()) == stored
+    with fts.full_table_export():
+        sd = model.state_dict()
+    if dequantize is False:  # FP8 kept: the config keeps quantization_config, the scale goes with the shards
+        assert sorted(sd) == stored
+        return
+    assert sorted(sd) == ["tbl.weight"] and torch.equal(sd["tbl.weight"], want)
+    # A state dict collected before the save (Trainer / FSDP) gets the decoded rows instead of the shards.
+    supplied = model.state_dict()
+    assert fts._prepare_full_table_save(model, (), {"state_dict": supplied})
+    assert sorted(supplied) == ["tbl.weight"] and torch.equal(supplied["tbl.weight"], want)
+
+
 @pytest.fixture(scope="module")
 def tiny_qwen4_fp8(tiny_qwen4, tmp_path_factory):
     """The tiny Qwen4Exp re-saved as unsloth/Qwen3.8-Flash-Next-FP8 stores its table: F8_E4M3 shards and one

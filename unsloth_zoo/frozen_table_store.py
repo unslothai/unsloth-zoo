@@ -1177,7 +1177,7 @@ class UnslothFrozenTableEmbedding(nn.Module):
         store = self.frozen_table_store
         if store is None:
             return
-        decoded = _decoded_export_name(self)
+        decoded = _decoded_export_name(self, full_save=_FULL_SAVE[0] > 0)
         if decoded:
             # Decoded rows: stored planes would reload unscaled, so a full save writes the decoded table; anything
             # else (adapter save) exports nothing rather than 2x the table in RAM.
@@ -1598,12 +1598,28 @@ def bind_frozen_tables(
             module.bind(store)
             module.checkpoint_suffixes = suffixes
             module.checkpoint_extras = extras
+            if extras and not _fp8_weights_kept(quantizer if quantizer is not None else getattr(model, "hf_quantizer", None)):
+                # A dequantized FP8 load (no GPU, or compute capability below 8.9) saves its config without
+                # quantization_config: fp8 shards + weight_scale would reload as unscaled rows.
+                module.full_save_decoded = "weight"
+            else:
+                module.full_save_decoded = None
             after_bind = getattr(module, "after_bind", None)
             if after_bind is not None:
                 # The load's quantizer: transformers attaches model.hf_quantizer only after the weights are loaded.
                 after_bind(model, set(planes), quantizer if quantizer is not None else getattr(model, "hf_quantizer", None))
             bound[name] = store
     return bound
+
+
+def _fp8_weights_kept(quantizer) -> bool:
+    """True when the load's quantizer keeps FP8 weights, so a save keeps the quantization_config they need."""
+    qc = getattr(quantizer, "quantization_config", None)
+    if qc is None:
+        return False
+    method = getattr(qc, "quant_method", None)
+    method = getattr(method, "value", method)
+    return str(method) == "fp8" and not bool(getattr(qc, "dequantize", False))
 
 
 def _read_small_tensor(loc: "TensorLocation") -> torch.Tensor:
@@ -1726,20 +1742,36 @@ def _check_save_target(model, save_directory):
         )
 
 
-def _decoded_export_name(module) -> Optional[str]:
+def _decoded_export_name(module, full_save: bool = False) -> Optional[str]:
     """State dict name a full save writes decoded rows under, or None to stream the stored planes."""
     decoded = getattr(module, "export_decoded", None)
     store = getattr(module, "frozen_table_store", None)
     if not decoded and store is not None and any(p.st_dtype not in _ST_DTYPES for p in store.planes.values()):
         # GGUF blocks have no safetensors dtype.
         decoded = "weight"
+    if not decoded and full_save:
+        # Stored planes elsewhere (state_dict, DCP), decoded rows in a full save (a dequantized FP8 load).
+        decoded = getattr(module, "full_save_decoded", None)
     return decoded
+
+
+def _stored_export_suffixes(module) -> List[str]:
+    """State dict suffixes the stored planes (and their extras) are exported under outside a full save."""
+    store = module.frozen_table_store
+    export = getattr(module, "export_suffixes", None) or {}
+    out = []
+    for plane in store.planes.values():
+        names = getattr(module, "checkpoint_suffixes", {}).get(plane.name, ())
+        if plane.name in export and len(plane.shards) == 1:
+            names = (export[plane.name],)
+        out += [suffix for suffix, _ in zip(names, plane.shards)]
+    return out + list(getattr(module, "checkpoint_extras", None) or {})
 
 
 def _prepare_full_table_save(model, args, kwargs) -> bool:
     """Whether a full-model save must export decoded tables; a pre-collected ``state_dict`` (Trainer / FSDP)
     gets the missing decoded tables added here."""
-    decoded = [(n, m, k) for n, m in iter_frozen_table_modules(model) if (k := _decoded_export_name(m))]
+    decoded = [(n, m, k) for n, m in iter_frozen_table_modules(model) if (k := _decoded_export_name(m, full_save=True))]
     # An adapter-only save filters state_dict() to the adapters: decoding tables would only allocate them.
     if not decoded or getattr(model, "_hf_peft_config_loaded", False):
         return False
@@ -1748,9 +1780,13 @@ def _prepare_full_table_save(model, args, kwargs) -> bool:
         supplied = args[1]
     if supplied is not None:
         for name, module, suffix in decoded:
-            key = f"{name}.{suffix}" if name else suffix
-            if key not in supplied and module.frozen_table_store is not None:
-                supplied[key] = module._decode_all()
+            prefix = f"{name}." if name else ""
+            if prefix + suffix not in supplied and module.frozen_table_store is not None:
+                # Collected outside the save: drop the stored planes the decoded rows replace.
+                if not getattr(module, "export_decoded", None):
+                    for stored in _stored_export_suffixes(module):
+                        supplied.pop(prefix + stored, None)
+                supplied[prefix + suffix] = module._decode_all()
     return True
 
 
