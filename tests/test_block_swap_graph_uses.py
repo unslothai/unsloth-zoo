@@ -133,7 +133,8 @@ def test_partial_backward_through_an_activation_keeps_the_weights():
     def run(swap):
         torch.manual_seed(0)
         layers = _layers().eval()
-        sw = _swap(layers) if swap else None
+        if swap:
+            _swap(layers)
         x = torch.randn(3, D, requires_grad = True)
         h = x
         for i, layer in enumerate(layers):
@@ -203,4 +204,26 @@ def test_checkpointed_steps_end_once_and_match_no_swap(checkpoint, frozen_input)
     # One step end per backward (it arms the next forward), and only block 0 (depth 1) stays resident.
     assert len(ends) == 2
     assert [b.resident for b in sw.blocks] == [True] + [False] * (N - 1)
+    assert not any(b.pending for b in sw.blocks)
+
+
+def test_frozen_input_checkpoint_backward_keeps_another_graphs_use():
+    def run(swap):
+        torch.manual_seed(0)
+        layers = _layers().train()
+        sw = _swap(layers) if swap else None
+        x = torch.randn(3, D, requires_grad = True)
+        first = _run(layers, x).square().sum()   # plain grad-on forward, its graph kept
+        h = layers[0](torch.randn(3, D))
+        for layer in layers[1:]:
+            h = ckpt.checkpoint(layer, h.detach(), use_reentrant = False)
+        h.square().sum().backward()
+        for layer in layers:
+            layer.a.grad = None
+        first.backward()
+        return _grads(layers, x), sw
+
+    ref, _ = run(False)
+    got, sw = run(True)
+    assert all(torch.equal(a, b) for a, b in zip(ref, got))
     assert not any(b.pending for b in sw.blocks)

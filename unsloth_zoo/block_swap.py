@@ -728,15 +728,14 @@ def _restore_raw_weights(b):
 
 
 class _GraphUse:
-    # entered: a backward reached this forward call's output (an input-grad hook without it is a partial
-    # backward, autograd.grad of an activation, which never read the block's weights).
+    # entered: a backward reached this call's output (else the input-grad hook is a partial backward).
     __slots__ = ("__weakref__", "entered")
 
     def __init__(self):
         self.entered = False
 
 
-# Stands in for a use no graph holds any more (a checkpointed forward's): releases unless another use is live.
+# A use no graph holds (checkpointed forwards): releases unless another use is live.
 _UNHELD_USE = _GraphUse()
 _UNHELD_USE.entered = True
 
@@ -2201,9 +2200,8 @@ class BlockSwap:
         self._drop_uses(block, use)
         self._release(block)
 
-    # Pending blocks stay resident while autograd may read them: each grad-on forward call records its own use,
-    # and its backward drops only that one, so another live graph (two forwards, one backward each) keeps them.
-    # A second backward through one graph (retain_graph = True) is refused (_entered).
+    # Each grad-on forward call records its own use; its backward drops only that one, so other live graphs keep
+    # the block. retain_graph = True second backwards are refused (_entered).
     def _note_use(self, block, out, use = None):
         use = _GraphUse() if use is None else use
         try:
@@ -2219,7 +2217,6 @@ class BlockSwap:
         if use is not None:
             left = [r for r in uses.get(id(block), ()) if r() is not None and r() is not use]
             if left:
-                # Another forward's graph still reads this block: it stays resident (pending) for that backward.
                 uses[id(block)] = left
                 block.pending = True
                 return
@@ -2227,10 +2224,8 @@ class BlockSwap:
         block.pending = False
 
     def _entered(self, i, use, slot):
-        """Hook on a grad-on forward's output: this backward goes through block i, whose weights it reads from
-        `slot`, so the block must still hold that slot (a second backward through one graph runs after the first
-        released it)."""
-        ref = weakref.ref(use)   # weak: a hook on a tensor the caller keeps must not keep a dropped graph's use
+        """Output hook: the backward about to read block i's weights from `slot` needs it still there."""
+        ref = weakref.ref(use)   # the caller may keep the tensor after the graph is gone
 
         def hook(grad):
             u = ref()
@@ -2454,7 +2449,6 @@ class BlockSwap:
             x.register_hook(self._bwd(i, use))
             hooked = True
             self._forward_task[i] = _graph_task_id()
-            # _leave records this call's use with the same token, so this call's backward drops only its own.
             self.__dict__.setdefault("_open_use", {})[i] = use
         self._input_hooked[i] = hooked
         return moved
@@ -2479,7 +2473,6 @@ class BlockSwap:
     @_opaque
     def _leave(self, i, module, output):
         b = self.blocks[i]
-        # The token _enter hooked this call's input with (None: the input needs no grad).
         use = self.__dict__.get("_open_use", {}).pop(i, None) if self._input_hooked[i] else None
         if getattr(b, "mark_open", 0) == 1:
             b.marks[2].record(torch.cuda.current_stream(b.home))
@@ -2494,18 +2487,18 @@ class BlockSwap:
             if not training and i == len(self.blocks) - 1:
                 self._arm(forward = True)
             if use is not None:
-                use.entered = True   # nothing kept: its input-grad hook releases as soon as it fires
+                use.entered = True
             elif torch.is_grad_enabled() and isinstance(out, torch.Tensor) and out.requires_grad:
-                # Non-reentrant checkpoint with an input that needs no grad: no input hook, and the recompute's
-                # output is outside this graph, so this graph's output releases it (and ends the step for block 0).
-                self._release_at_end(out, self._bwd(i))
+                # Non-reentrant checkpoint, frozen input: no input hook, and the recompute's output is outside this
+                # graph, so this output's grad releases (and ends the step for block 0).
+                self._release_at_end(out, self._bwd(i, _UNHELD_USE))
             return output
         if not (isinstance(out, torch.Tensor) and out.requires_grad):
             self._release(self.blocks[i])
             return output
         if use is None:
             use = _GraphUse()
-        # A recompute runs inside the backward that reads it; a non-reentrant recompute's output gets no grad.
+        # A recompute runs inside the backward that reads it.
         use.entered = _graph_task_id() != -1
         b.pending = True
         self._note_use(b, out, use)
@@ -2520,14 +2513,12 @@ class BlockSwap:
         out.register_hook(lambda g: torch.autograd.Variable._execution_engine.queue_callback(lambda: release(None)))
 
     def _bwd(self, i, use = None):
-        # Weak: the hook sits on the input, which the caller may keep long after the graph is gone.
         ref = weakref.ref(use) if use is not None else None
 
         def hook(grad):
             use = None if ref is None else (ref() or _UNHELD_USE)
             if use is not None and not use.entered:
-                # No backward went through this call's output: a partial backward (the grad of an activation), or
-                # the forward pass of a non-reentrant checkpoint, whose recompute hooks the same input again.
+                # Partial backward, or a non-reentrant checkpoint's forward (its recompute hooks the input again).
                 return
             if self._auto and not self._settled:
                 self._note_block_peak(self.blocks[i])
