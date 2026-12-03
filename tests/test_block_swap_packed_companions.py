@@ -88,9 +88,7 @@ def test_swapped_stacks_keep_companions_on_the_card():
 
 
 def test_swapped_stacks_keep_their_type_tag_on_the_card():
-    # A GGUF stack names its ggml type to compiled code by a zero-size tag's first dim. A host-loaded (offloaded)
-    # stack's tag must be on the card before the first compiled forward, or that forward moves it (a graph break)
-    # and its checkpoint recompute runs another graph.
+    # A host-loaded stack's tag left on the host is moved by the first compiled forward only: CheckpointError.
     from unsloth_zoo.block_swap import BlockSwap
     layers = _layers()
     for layer in layers:
@@ -101,7 +99,6 @@ def test_swapped_stacks_keep_their_type_tag_on_the_card():
         for layer in layers:
             tag = layer.w.__dict__["_ggml_tag"]
             assert tag.device.type == "cuda" and tuple(tag.shape) == (14, 0)
-            # the dim mark moves with it: a moved tag must not compile another graph than a resident one
             assert getattr(tag, "_dynamo_weak_dynamic_indices", None) == {0}
     finally:
         sw.remove()

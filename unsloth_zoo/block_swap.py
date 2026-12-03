@@ -674,19 +674,17 @@ def _graph_task_id():
 
 
 _STACK_COMPANIONS = ("packed_scales", "packed_global", "mxfp4_scales")
-# Placed on the card too, but not state: a GGUF stack's zero-size type tag, whose first dim compiled code reads as the
-# ggml type (a symbolic int). Left on the host, the first compiled forward moves it (a graph break) and its recompute,
-# which finds it moved, runs another graph: CheckpointError.
+# Not state: a GGUF stack's zero-size type tag (compiled code reads its first dim). Left on the host, the first compiled
+# forward moves it (a graph break its recompute lacks): CheckpointError.
 _CARD_ONLY_COMPANIONS = ("_ggml_tag",)
 
 
 def _moved(t, device):
-    """t on device, keeping Dynamo's dim marks (mark_dynamic / maybe_mark_dynamic live on the tensor object): an
-    unmarked copy compiles another graph than a resident layer's marked tensor."""
+    """t on device with Dynamo's dim marks: an unmarked copy compiles another graph than a resident marked tensor."""
     moved = t.to(device)
     for key, value in vars(t).items():
-        if key.startswith("_dynamo_") or key == "_has_dynamo_dim_marking":
-            setattr(moved, key, set(value) if isinstance(value, set) else value)
+        if key.startswith("_dynamo_") or key in ("_has_dynamo_dim_marking", "_specialize_on"):
+            setattr(moved, key, value.copy() if isinstance(value, (set, dict)) else value)
     return moved
 
 
