@@ -117,16 +117,6 @@ def _close(a, b, tol, key):
         assert a == pytest.approx(b, rel = tol, abs = tol, nan_ok = True), key
 
 
-@pytest.fixture(autouse = True)
-def _restore_accelerate_env():
-    """TrainingArguments exports ACCELERATE_MIXED_PRECISION: a bf16 test would autocast every later trainer."""
-    saved = {k: v for k, v in os.environ.items() if k.startswith("ACCELERATE_")}
-    yield
-    for key in [k for k in os.environ if k.startswith("ACCELERATE_")]:
-        del os.environ[key]
-    os.environ.update(saved)
-
-
 def _completion_logps(trainer, model, batch):
     from trl.trainer.utils import flush_left
     cb = trainer.concatenated_inputs(batch, padding_value = trainer.padding_value)

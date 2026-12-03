@@ -283,6 +283,23 @@ def _restore_hidden_states_flag():
             _os.environ[name] = value
 
 
+# TrainingArguments(bf16=True) exports ACCELERATE_MIXED_PRECISION process-wide; reset it per test or later fp32 trainers get autocast.
+_SESSION_ACCELERATE_ENV = {k: v for k, v in _os.environ.items() if k.startswith("ACCELERATE_")}
+
+
+def _reset_accelerate_env():
+    for key in [k for k in _os.environ if k.startswith("ACCELERATE_")]:
+        del _os.environ[key]
+    _os.environ.update(_SESSION_ACCELERATE_ENV)
+
+
+@_pytest.fixture(autouse = True)
+def _isolate_accelerate_env():
+    _reset_accelerate_env()
+    yield
+    _reset_accelerate_env()
+
+
 @_pytest.fixture(autouse = True)
 def _isolate_model_marker_requirement():
     """import unsloth (GPU backend) calls require_model_marker(), which makes the fused forward and the mask patch
