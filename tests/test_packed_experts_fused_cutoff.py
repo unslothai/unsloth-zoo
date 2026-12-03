@@ -34,7 +34,8 @@ def test_cpu_inputs_never_fuse(monkeypatch, mode):
 
 
 @pytest.mark.parametrize("capability, triton_version, ok", [
-    ((7, 5), "3.6.0", False), ((8, 0), "3.2.0", True), ((8, 9), "3.2.0", True), ((9, 0), "3.2.0", True),
+    ((7, 5), "3.6.0", False), ((8, 0), "3.2.0", False), ((8, 9), "3.2.0", False), ((9, 0), "3.2.0", False),
+    ((8, 0), "3.1.0", False), ((8, 0), "3.3.0", True), ((9, 0), "3.3.1", True),
     ((10, 0), "3.2.0", False), ((12, 0), "3.2.0", False), ((10, 0), "3.3.0", True), ((12, 0), "3.6.0", True),
     ((12, 0), "3.9.0+git1234", True), ((10, 0), "bad", False),
 ])
