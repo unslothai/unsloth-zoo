@@ -136,6 +136,23 @@ def test_gemma4_router_natural_ids_reproduce_natural_weights(replay):
     assert torch.equal(out[2], natural[2])
 
 
+def test_gemma4_rollout_weights_with_per_expert_scale_are_used(replay, monkeypatch):
+    # vLLM's Gemma 4 top-k weights carry per_expert_scale[ids] too, so they need not sum to 1.
+    monkeypatch.setattr(rr, "_VLLM_WEIGHTS_PACKED", True)
+    torch.manual_seed(3)
+    router = Gemma4TextRouter()
+    hidden = torch.randn(TOKENS, HIDDEN)
+    natural = router(hidden)
+    forced = natural[2]
+    p = natural[0].gather(-1, forced)
+    rollout = (p + 1e-3 * torch.rand(p.shape)) / p.sum(-1, keepdim = True) * router.per_expert_scale[forced]
+    rr._STATE.current = forced[:, None, :].clone()
+    rr._STATE.current_weights = rollout[:, None, :].detach().clone()
+    out = rr._router_hook(0)(router, (hidden,), router(hidden))
+    torch.testing.assert_close(out[1], rollout.detach())
+    assert int(rr._STATE.changed[1]) == TOKENS
+
+
 @pytest.mark.parametrize("scale", [1.0, 1.5])
 def test_deepseek_v4_sqrtsoftplus_router_is_replayed(replay, scale):
     torch.manual_seed(2)

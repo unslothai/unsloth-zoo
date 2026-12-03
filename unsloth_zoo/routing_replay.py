@@ -1303,10 +1303,11 @@ def _bias_routed(module):
     return any(name in params for name in _BIAS_ARGS)
 
 
-def _apply_rollout_weights(weights, rollout, valid, renorm, total = 1.0):
+def _apply_rollout_weights(weights, rollout, valid, renorm, total = 1.0, expert_factor = None):
     """Straight-through: the rollout's weight values, the gradient of the trainer's `weights`.
     Rows whose rollout weights are missing, not normalised like this router's (to `total`, its
-    routed_scaling_factor), or far from the trainer's keep the trainer's. The delta is built without grad, so autograd saves nothing new
+    routed_scaling_factor, once `expert_factor` (Gemma 4's per_expert_scale[ids]) is divided out), or far from the
+    trainer's keep the trainer's. The delta is built without grad, so autograd saves nothing new
     (a non-reentrant checkpoint compares what its recompute saves)."""
     with torch.no_grad():
         trainer = weights.detach().float()
@@ -1315,7 +1316,8 @@ def _apply_rollout_weights(weights, rollout, valid, renorm, total = 1.0):
         ok = valid & torch.isfinite(rollout).all(-1, keepdim = True)
         ok = ok & (diff.abs() <= _WEIGHT_TOLERANCE).all(-1, keepdim = True)
         if renorm:
-            ok = ok & ((rollout.sum(-1, keepdim = True) - total).abs() <= 1e-2 * max(1.0, total))
+            normed = rollout if expert_factor is None else rollout / expert_factor.detach().to(rollout)
+            ok = ok & ((normed.sum(-1, keepdim = True) - total).abs() <= 1e-2 * max(1.0, total))
         delta = torch.where(ok, diff, torch.zeros_like(diff)).to(weights.dtype)
     return weights + delta, ok.sum()
 
@@ -1541,8 +1543,10 @@ def _router_hook(layer_index, compact = None):
         scale = _replay_scale(module)
         if scale != 1.0:
             new_weights = new_weights * scale
+        expert_factor = None
         if expert_scale is not None:
-            new_weights = new_weights * expert_scale[forced.clamp(0, num_experts - 1)]
+            expert_factor = expert_scale[forced.clamp(0, num_experts - 1)]
+            new_weights = new_weights * expert_factor
         if formula in ("probs_renorm", "sigmoid_renorm", "sqrtsoftplus_renorm"):
             # The forced probabilities (nearly) all underflowed: nothing to replay with, so keep the
             # natural routing (_probs_gather returns zeros there).
@@ -1551,7 +1555,7 @@ def _router_hook(layer_index, compact = None):
         weight_rows = None
         if rollout_weights is not None:
             new_weights, weight_rows = _apply_rollout_weights(
-                new_weights, rollout_weights, valid, formula.endswith("_renorm"), scale,
+                new_weights, rollout_weights, valid, formula.endswith("_renorm"), scale, expert_factor,
             )
         new_weights = new_weights.to(weights2.dtype)
         new_weights = torch.where(valid, new_weights, weights2)
