@@ -14,8 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""A temporary patch whose forward takes **kwargs, installed on a class whose own forward does not (Qwen4ExpTextPLELayer
-on transformers 5.18): the compiled wrapper keeps the stock signature, so it must not pass **kwargs on."""
+"""A patched forward with **kwargs on a class whose stock forward has none: the wrapper must not pass **kwargs on."""
 
 import importlib
 import sys
@@ -57,7 +56,6 @@ def _install_fake(tmp_path, monkeypatch, stock_kwargs):
     monkeypatch.setitem(sys.modules, file_name, module)
     spec.loader.exec_module(module)
     monkeypatch.setattr(compiler, file_name, module, raising = False)
-    # What the temporary patch does: replace the class forward with a renamed function.
     monkeypatch.setattr(module.FakePLELayer, "forward", module.fake_ple_layer_forward)
     return file_name, module
 
@@ -77,6 +75,5 @@ def test_wrapper_of_a_patched_forward_only_passes_kwargs_it_receives(tmp_path, m
     exec(generated, namespace)
     layer = namespace["FakePLELayer"]()
     hidden_states = torch.randn(2, 3, 4)
-    # Before the fix the stock-signature wrapper raised NameError: name 'kwargs' is not defined.
     out = layer(hidden_states, torch.zeros(2, 3, dtype = torch.long))
     assert torch.equal(out, layer.proj(hidden_states) * 2.0)
