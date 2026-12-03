@@ -160,6 +160,29 @@ def test_fused_linear_vs_fp64(ggml_type, M):
 
 
 @cuda
+@pytest.mark.parametrize("ggml_type", QUANT_TYPES, ids = _id)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32], ids = str)
+def test_gemv_vs_fp64_every_dtype(ggml_type, dtype):
+    """One row of x (the fused GEMV) in every activation dtype and at a 16-row shape: gfx1151 got the split GEMV
+    layout wrong for Q4_0 and Q8_0 at N=16 (every dtype) while N=72 matched."""
+    if not gguf_ops._fused_ok(torch.empty(1, device = "cuda", dtype = dtype), ggml_type):
+        pytest.skip("fused GGUF kernels are off for this dtype on this device")
+    small = GGML_BLOCK[ggml_type][0] < 256
+    for N, blocks in ((16, 8 if small else 1), (72, 4 if small else 2)):
+        K = _row_length(ggml_type, blocks)
+        packed = random_packed(ggml_type, N, K, seed = N, special = False).cuda()
+        w32 = dequantize_reference(packed, ggml_type, (N, K))
+        g = torch.Generator(device = "cuda").manual_seed(N)
+        x = torch.randn(1, K, device = "cuda", dtype = dtype, generator = g)
+        got = gguf_linear(x, packed, ggml_type, (N, K))
+        ref = x.double() @ w32.double().t()
+        e_got = (got.double() - ref).abs().max().item()
+        e_stock = (torch.nn.functional.linear(x, w32.to(dtype)).double() - ref).abs().max().item()
+        # the dequantize + matmul error plus two output ulps (float32: both are summation order only)
+        assert e_got <= e_stock + 2 * torch.finfo(dtype).eps * ref.abs().max().item(), (N, K, e_got, e_stock)
+
+
+@cuda
 def test_linear_autograd_and_3d_input():
     dtype = _half()
     packed = random_packed(T.Q4_K, 48, 512, special = False).cuda()
