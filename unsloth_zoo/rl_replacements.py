@@ -2187,6 +2187,46 @@ pass
 RL_REPLACEMENTS["UnslothGRPOEntropyBonus"] = UnslothGRPOEntropyBonus
 
 
+class _RawLogitsEntropy(torch.autograd.Function):
+    """Per-row entropy of softmax(logits / temperature); backward recomputes the softmax instead of saving it."""
+
+    @staticmethod
+    def forward(ctx, logits, temperature):
+        V = logits.shape[-1]
+        flat = logits.reshape(-1, V)
+        out = torch.empty(flat.shape[0], dtype = torch.float32, device = logits.device)
+        step = max(1, (1 << 26) // max(int(V), 1))
+        for lo in range(0, flat.shape[0], step):
+            log_p = torch.log_softmax(flat[lo : lo + step].to(torch.float32) / temperature, dim = -1)
+            out[lo : lo + step] = -(log_p.exp() * log_p).sum(-1)
+            del log_p
+        ctx.save_for_backward(logits, out)
+        ctx.temperature = temperature
+        return out.reshape(logits.shape[:-1])
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        logits, out = ctx.saved_tensors
+        temperature = ctx.temperature
+        V = logits.shape[-1]
+        flat = logits.reshape(-1, V)
+        grad = grad_output.reshape(-1).to(torch.float32)
+        grad_logits = torch.empty_like(flat)
+        step = max(1, (1 << 26) // max(int(V), 1))
+        for lo in range(0, flat.shape[0], step):
+            log_p = torch.log_softmax(flat[lo : lo + step].to(torch.float32) / temperature, dim = -1)
+            scale = (grad[lo : lo + step] / -temperature).unsqueeze(-1)
+            grad_logits[lo : lo + step] = (log_p.exp() * (log_p + out[lo : lo + step].unsqueeze(-1)) * scale).to(grad_logits.dtype)
+            del log_p
+        return grad_logits.reshape(logits.shape), None
+pass
+
+
+def grpo_raw_logits_entropy(logits, temperature):
+    return _RawLogitsEntropy.apply(logits, float(temperature))
+pass
+
+
 def grpo_entropy_bonus_weights(completion_mask, entropy_mask, entropy_coef, loss_kwargs, trl_version = None, training = True):
     """Per-token weights w with sum(w * entropies) == -entropy_coef * TRL's entropy_loss.
 
@@ -5054,8 +5094,9 @@ def grpo_accumulated_loss(
         def _raw_logits_entropies(logits):
             # The forward already scaled / softcapped these; same temperature as the logprobs.
             if _entropy_bonus_on:
-                log_p = torch.log_softmax(logits.to(torch.float32) / temperature, dim = -1)
-                return -(log_p.exp() * log_p).sum(-1)
+                # Recomputed in backward: autograd would keep two fp32 [rows, V] tensors for the bonus gradient.
+                from unsloth_zoo.rl_replacements import grpo_raw_logits_entropy
+                return grpo_raw_logits_entropy(logits, temperature)
             # Mask only (top_entropy_quantile): TRL scores entropies under no_grad, so no graph is kept,
             # and rows go in slices so the fp32 copies stay near 64M elements, not the whole [B, T, V].
             with torch.no_grad():
