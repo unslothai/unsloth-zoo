@@ -49,6 +49,7 @@ from .moe_utils import (
     _check_grouped_gemm_available,
     _TORCH_GROUPED_MM_AVAILABLE,
     forward_native_grouped_mm,
+    _moe_uses_new_packed_expert_weights,
     forward_triton_grouped_gemm,
     forward_native_moe_loop,
     select_moe_backend,
@@ -66,8 +67,11 @@ except ImportError:
 
 def _bnb4bit_experts_forward_or_none(self, hidden_states, top_k_index, top_k_weights):
     """Packed bnb 4-bit experts are dequantized then dispatched; Triton kernels and the per-expert loop index the stack
-    and cannot read a packed Params4bit; None otherwise."""
+    and cannot read a packed Params4bit; None otherwise. Packed NVFP4 / MXFP8 stacks (packed_experts.py) go to the
+    grouped-GEMM forward, which decodes them in chunks, as forward_moe_backend routes them."""
     # This Unsloth Zoo code section is licensed under AGPL3
+    if _moe_uses_new_packed_expert_weights(self):
+        return forward_native_grouped_mm(self, hidden_states, top_k_index, top_k_weights)
     if _moe_uses_bnb4bit_expert_weights is None or not _moe_uses_bnb4bit_expert_weights(self):
         return None
     return forward_moe_backend_bnb4bit(self, hidden_states, top_k_index, top_k_weights)
