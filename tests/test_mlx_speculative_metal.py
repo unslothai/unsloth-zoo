@@ -136,13 +136,17 @@ def qwen_4bit():
 @pytest.fixture(scope = "module")
 def qwen4():
     """Random quantized qwen4_exp like the 4-bit releases: decode takes the batch-invariant forward, and its expert and hyper-connection widths pick the kernels."""
+    return _qwen4_model()
+
+
+def _qwen4_model(**text):
     import mlx.nn as nn
     from mlx.utils import tree_map
     from mlx_vlm.models import qwen4_exp
     from unsloth_zoo.mlx.loader import _ensure_exact_verify_sums_promoted
     _ensure_exact_verify_sums_promoted()  # as FastMLXModel's VLM load does
     vision = dict(depth = 1, hidden_size = 64, num_heads = 2, intermediate_size = 128, out_hidden_size = 512)
-    model = qwen4_exp.Model(qwen4_exp.ModelConfig.from_dict(dict(model_type = "qwen4_exp", text_config = QWEN4_TEXT, vision_config = vision)))
+    model = qwen4_exp.Model(qwen4_exp.ModelConfig.from_dict(dict(model_type = "qwen4_exp", text_config = {**QWEN4_TEXT, **text}, vision_config = vision)))
     # Constructors zero gates and residual scales, which would cut the paths under test.
     model.update(tree_map(lambda a: mx.random.normal(a.shape, key = mx.random.key(a.size)) * 0.05
                           if mx.issubdtype(a.dtype, mx.floating) and not mx.any(a).item() else a, model.parameters()))
@@ -2227,6 +2231,31 @@ def test_qwen4_decode_steps_and_verify_blocks_run_the_routed_experts_bit_for_bit
     assert held == [False, True]
     tags = [vars(p).get("_unsloth_qmv_rows") for p in projections]
     assert projections and all(tags) and any(tag[2] for tag in tags)
+
+
+@pytest.mark.parametrize("first_raises", [False, True])
+def test_warm_inference_settles_each_verify_width_moe_check_for_a_drafted_target(first_raises, monkeypatch):
+    from unsloth_zoo.mlx import inference
+    if inference._plain_moe_kernels(True) is None:
+        pytest.skip("verify-width plain MoE kernels need MLX 0.32.5 on a supported Apple GPU")
+    model, _ = _qwen4_model(num_experts = 128, num_experts_per_tok = 8)   # routes the plain MoE kernels take
+    monkeypatch.setattr(inference, "_PLAIN_MOE_VERDICTS", {})
+    # The cached verifier class pins the `_VERIFY_VERDICTS` it was built with, which earlier tests rebind.
+    inference._exact_verify_class.cache_clear()
+    monkeypatch.setattr(model, "generate", lambda *args, **kwargs: None, raising = False)
+    if first_raises:   # the plan falls back to native on the error; the next layer of its geometry settles that width
+        run, raised = inference._PlainMoE.run, []
+
+        def raises_once(self, x):
+            if not raised:
+                raised.append(x.shape[1])
+                raise RuntimeError("transient")
+            return run(self, x)
+        monkeypatch.setattr(inference._PlainMoE, "run", raises_once)
+    for speculates, settled in ((False, {}), (True, dict.fromkeys(range(2, inference._VERIFY_FUSED_ROWS + 1), True))):
+        monkeypatch.setattr(model, "_unsloth_speculates", speculates, raising = False)
+        inference.warm_inference(model)
+        assert {key[0][1]: verdict for key, verdict in inference._PLAIN_MOE_VERDICTS.items()} == settled
 
 
 def test_a_qwen4_verify_block_taped_and_fused_commits_what_stock_commits(qwen4, monkeypatch):

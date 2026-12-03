@@ -41,6 +41,11 @@ from unsloth_zoo.mlx.inference import fused_moe_gate_up
 QWEN, GEMMA = fusion._QWEN_ROUTING, fusion._GEMMA_ROUTING
 _requires_tensor = pytest.mark.skipif(not fusion.nax.nax_available(), reason = "requires the tensor reader")
 
+@pytest.fixture(autouse = True)
+def _fresh_plain_moe_verdicts(monkeypatch):
+    monkeypatch.setattr(fusion, "_PLAIN_MOE_VERDICTS", {})   # a forced mismatch must not leak into later tests
+
+
 QUANTIZATIONS = [(8, "affine", 64), (4, "affine", 64), (4, "affine", 32), (6, "affine", 32),
                  (4, "mxfp4", 32), (8, "mxfp8", 32), (4, "nvfp4", 16)]
 
@@ -125,6 +130,30 @@ def test_plain_moe_qwen4_matches_stock_without_gather_graph(hidden, width, packe
             _equal(call(x, y), y)
             _equal(projected.pop(), mx.concatenate([block.gate(x[:, i:i + 1]) for i in range(rows)], axis = 1))
         assert calls == []
+
+
+@pytest.mark.parametrize("rows", [1, 3])
+@pytest.mark.parametrize("matches", [True, False])
+def test_plain_moe_qwen4_reuses_a_settled_check_in_a_later_scope(rows, matches, monkeypatch):
+    block, x = _plain_qwen4(256), mx.ones((1, rows, 512), mx.bfloat16)
+    reference = mx.concatenate([block(x[:, i:i + 1]) for i in range(rows)], axis = 1)
+    checks, run = [], fusion._PlainMoE.run
+    mx.eval(reference)
+    if not matches:
+        monkeypatch.setattr(fusion._PlainMoE, "run", lambda self, x: run(self, x) + 1)
+    monkeypatch.setattr(fusion, "_settled", functools.partial(lambda real, verdict: checks.append(verdict) or real(verdict), fusion._settled))
+    for scope in range(2):
+        with fusion.inference_scopes(block):
+            experts = block._unsloth_moe_routed
+            out = (experts.verify if rows > 1 else experts.plain)(block, x, lambda: reference)
+            plan = experts.verify_plans[rows] if rows > 1 else experts.plain_plan
+            _equal(out, reference)
+            assert plan.verdict is matches and checks == [matches]   # the second scope's plan takes the first's verdict
+    with fusion.inference_scopes(block), monkeypatch.context() as patch:
+        experts = block._unsloth_moe_routed
+        patch.setattr(mx, "default_device", lambda: mx.Device(mx.cpu))   # a native graph on another device rounds its own way
+        _equal((experts.verify if rows > 1 else experts.plain)(block, x, lambda: reference), reference)
+        assert checks == [matches, matches]
 
 
 def test_verify_moe_qwen4_refuses_strided_native_router():

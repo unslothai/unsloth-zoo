@@ -53,7 +53,7 @@ def _ulps(actual, expected):
 def _stub_warm(monkeypatch, model):
     model.generate = lambda *a, **kw: None
     for name in ("_warm_qmv_rows", "_warm_verify_moe", "_warm_verify_gdn"):
-        monkeypatch.setattr(inference, name, lambda m: None)
+        monkeypatch.setattr(inference, name, lambda m, **scopes: None)
 
 
 def _qlinear(k, n, *, bits=4, group_size=64, bias=False, dtype=mx.bfloat16, freeze=False):

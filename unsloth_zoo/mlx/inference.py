@@ -5852,6 +5852,10 @@ def _moe_verifier_matches(verifier, experts = None):
             and _bindings_intact(context[2]))
 
 
+# Plan verdicts by (geometry, width) and device: plans end with their scope, verdicts outlive it.
+_PLAIN_MOE_VERDICTS = {}
+
+
 class _PlainMoE:
     def __init__(self, block, experts, bindings, rows = 1):
         self.block, self.mlp = block, experts.mlp
@@ -5930,6 +5934,9 @@ class _PlainMoE:
                           output_dtypes = [self.dtype, mx.uint32, self.dtype, self.dtype])
         self.last = dict(template = last_template, grid = (32 * (self.hidden // 4), slots, 1), threadgroup = (32, slots, 1),
                          output_shapes = [(1, 1, self.hidden)], output_dtypes = [self.dtype])
+        router_quant = (self.router.bits, self.router.group_size, self.router.mode) if self.router_quantized else None
+        self.geometry = (tuple(self.first["template"]), tuple(self.last["template"]), self.class_ids,
+                         *((t.dtype, t.shape) for t in self.weights_router), router_quant)
         routed = tuple(tuple(t[:self.top_k] for t in group) for group in self.weights[:3])
         mx.eval(routed)
         self.first_weights = (*routed[0], *routed[1], *self.weights[3], *self.weights[4], *self.weights[6])
@@ -5946,6 +5953,7 @@ class _PlainMoE:
 
     def configure_rows(self, rows):
         self.shape = (1, rows, self.hidden)
+        self.key = (self.geometry, rows)
         self.gate_up, self.down = _plain_moe_kernels(rows > 1)
         self.router_kernel = (mx.quantized_matmul if self.router_quantized else None) if rows > 1 else None
         self.router_verify = (None if self.router_quantized else self._router_verify) if rows > 1 else None
@@ -5986,6 +5994,12 @@ class _PlainMoE:
         for disjoint, spaces, bindings in self.absent:
             if not all(map(disjoint, spaces)) and not _bindings_intact(bindings):
                 return None
+        key = None
+        if self.verdict is None:
+            key = (self.key, mx.default_device().type)   # Device itself hashes by identity
+            self.verdict = _PLAIN_MOE_VERDICTS.get(key)
+            if self.verdict is False:
+                return None
         if self.verdict is None:
             _staged_ready()
         try:
@@ -5993,6 +6007,7 @@ class _PlainMoE:
             if self.verdict is None:
                 reference = native()
                 self.verdict = _settled(candidate.dtype == reference.dtype and bool(mx.array_equal(candidate.view(mx.uint16), reference.view(mx.uint16))))
+                _PLAIN_MOE_VERDICTS[key] = self.verdict
                 if not self.verdict:
                     logger.warning("the MoE plan differs from native; the native graph stays in use")
                     return reference
@@ -14531,8 +14546,8 @@ def inference_scopes(model, call = None, *, int8_prefill = None, ane_prefill = N
 _WARM_PROMPT = 64  # reaches MoE's sorted route (64 routes) and Int8 Prefill (17 rows)
 
 
-def _warm_verify_moe(model):
-    """Compile pipelines without caching a plan or settling any real-input verdict."""
+def _warm_verify_moe(model, **scopes):
+    """Settle each MoE layer geometry's verify-width checks, so none lands in a speculative reply."""
     if (os.environ.get("UNSLOTH_MLX_VERIFY_MOE", "1") == "0"
             or not getattr(model, "_unsloth_speculates", False)):
         return
@@ -14542,7 +14557,7 @@ def _warm_verify_moe(model):
         return
     from .generate import generation_mode
 
-    with generation_mode(model, call = ("batch", "speculative")):
+    with generation_mode(model, call = ("batch", "speculative"), **scopes):
         base = getattr(type(target), "_unsloth_verify_native", None)
         if base is None:
             return
@@ -14550,23 +14565,30 @@ def _warm_verify_moe(model):
                  getattr(_VERIFY_STATE, "plain_decode", False))
         try:
             _VERIFY_STATE.serving, _VERIFY_STATE.plain_decode = True, False
+            settled = set()
             for _, block in model.named_modules():
                 experts = vars(block).get("_unsloth_moe_routed")
                 if experts is None or not experts.verify_enabled:
                     continue
                 try:
                     plan = _plain_moe_plan(block, experts, 2)
-                    if plan is None:
-                        continue
-                    for rows in range(2, _VERIFY_FUSED_ROWS + 1):
-                        variant = plan.for_rows(rows)
-                        x = mx.zeros(variant.shape, variant.dtype)
-                        mx.eval(variant.run(x))
-                        mx.eval(base._feed_forward(target, block, x))
                 except (RuntimeError, ValueError, TypeError) as error:
                     _unless_failed_buffer(error)
-                # Other layer geometries, if any, keep their normal first-use compilation and checks.
-                break
+                    continue
+                if plan is None or plan.geometry in settled:
+                    continue
+                device, widths = mx.default_device().type, range(2, _VERIFY_FUSED_ROWS + 1)
+                for rows in widths:
+                    if ((plan.geometry, rows), device) in _PLAIN_MOE_VERDICTS:
+                        continue
+                    x = mx.random.normal((1, rows, plan.hidden), key = mx.random.key(rows)).astype(plan.dtype)
+                    try:
+                        mx.eval(experts.verify(block, x, lambda: base._feed_forward(target, block, x), target))
+                    except (RuntimeError, ValueError, TypeError) as error:
+                        _unless_failed_buffer(error)
+                if all(experts.verify_plans.get(rows) is None or ((plan.geometry, rows), device) in _PLAIN_MOE_VERDICTS
+                       for rows in widths):
+                    settled.add(plan.geometry)
         finally:
             _VERIFY_STATE.serving, _VERIFY_STATE.plain_decode = outer
 
@@ -14582,12 +14604,11 @@ def warm_inference(model, int8_prefill = None, ane_prefill = None, fast_verify =
             repack.repack_target(model)
         finally:
             _release_fast_verify(model)
-    with (inference_scopes(model, ("speculative",), int8_prefill = int8_prefill, ane_prefill = ane_prefill, fast_verify = fast_verify)
-          if speculates else nullcontext()):
-        model.generate(mx.arange(1, _WARM_PROMPT + 1)[None], max_tokens = 2, do_sample = False,
-                       int8_prefill = int8_prefill, ane_prefill = ane_prefill, fast_verify = fast_verify)
+    scopes = dict(int8_prefill = int8_prefill, ane_prefill = ane_prefill, fast_verify = fast_verify)
+    with inference_scopes(model, ("speculative",), **scopes) if speculates else nullcontext():
+        model.generate(mx.arange(1, _WARM_PROMPT + 1)[None], max_tokens = 2, do_sample = False, **scopes)
     _warm_qmv_rows(model)
-    _warm_verify_moe(model)
+    _warm_verify_moe(model, **scopes)
     _warm_verify_gdn(model)
     if speculates:
         from .speculative import warm_speculative_rounds
