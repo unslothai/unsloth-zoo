@@ -45,6 +45,14 @@ _SCRIPT = textwrap.dedent(
     # A stand-in kernel file so the tag is computed without Triton.
     ops._tk = types.SimpleNamespace(__file__ = ops.__file__)
     ops._tag_compile_caches()
+    from unsloth_zoo.inductor_nonowning_inplace import NONOWNING_INPLACE_CACHE_TAG, _tag_inductor_cache
+    from unsloth_zoo.torch_config import set_torch_config
+    set_torch_config(config, "cache_key_tag", "")
+    for _ in range(2):
+        _tag_inductor_cache()
+        ops._tag_compile_caches()
+    tags = config.cache_key_tag.split(",")
+    assert len(tags) == len(set(tags)) and NONOWNING_INPLACE_CACHE_TAG in tags, config.cache_key_tag
     seen = []
     thread = threading.Thread(target = lambda: seen.append(config.cache_key_tag))
     thread.start()
@@ -67,7 +75,7 @@ def test_gguf_cache_tag_reaches_other_threads_and_workers():
     assert out.returncode == 0, out.stderr[-4000:]
     result = json.loads(out.stdout.strip().splitlines()[-1])
     if result.get("skip"):
-        pytest.skip("torch without torch.compiler.config.cache_key_tag")
+        pytest.skip(reason = "torch < 2.6 has no torch.compiler.config.cache_key_tag to tag")
     assert "unsloth_zoo_gguf:" in result["main"]
     assert result["thread"] == result["main"]
     assert result["env"] == result["main"]
