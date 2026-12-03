@@ -140,6 +140,14 @@ def _packed_head_pass_impl(head, hidden, targets, dtype, chunk, multiply, divide
     return lse, t, grad
 
 
+def _scale_grad(grad, factor, dtype):
+    # float16 multiplies in float32: an outside GradScaler (grad_output 65536, scale 1) is past float16's 65504.
+    factor = factor.to(grad.device)
+    if torch.float16 in (grad.dtype, dtype):
+        return (grad.float() * factor).to(dtype)
+    return (grad * factor.to(grad.dtype)).to(dtype)
+
+
 class _PackedHeadCE(torch.autograd.Function):
     """Hidden gradient built in forward at GradScaler's `scale` (no half precision underflow); backward divides it out."""
 
@@ -154,14 +162,8 @@ class _PackedHeadCE(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output):
         grad, scale = ctx.saved_tensors
-        # In float32: a loss scaled by a GradScaler this function was not told about (grad_output 65536, scale 1)
-        # gives a factor past float16's 65504, which cast first turns every gradient into inf / nan.
         factor = grad_output.detach().float().reshape(()) / scale
-        if grad.dtype == torch.float16:
-            grad = (grad.float() * factor).to(grad.dtype)
-        else:
-            grad = grad * factor.to(grad.dtype)
-        return grad, None, None, None, None, None, None, None, None, None
+        return _scale_grad(grad, factor, grad.dtype), None, None, None, None, None, None, None, None, None
 
 
 @torch.compiler.disable
