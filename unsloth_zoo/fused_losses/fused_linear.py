@@ -537,7 +537,9 @@ if _HAS_TRITON:
             sb = sb * r + tl.where(inb, es, 0.0)
             m = m_new
         if here:
-            s += _fl_block_others(x_row, bias_ptr, c0 + ((tgt - c0) // BLOCK) * BLOCK, c1, tgt, m, inv_t, scale, cap,
+            # A -inf target in an all -inf split: m = -inf, its other logits add 0.
+            m_o = tl.where(m > -float("inf"), m, 0.0)
+            s += _fl_block_others(x_row, bias_ptr, c0 + ((tgt - c0) // BLOCK) * BLOCK, c1, tgt, m_o, inv_t, scale, cap,
                                   cols, HAS_BIAS, HAS_SCALE, HAS_CAP)
         # part[k, split, row]: m, s (without the target), a, q, tot, best, best_i (float: < 2^24 columns), target logit
         p = part_ptr + (split0 + split) * n_rows + row
@@ -594,7 +596,7 @@ if _HAS_TRITON:
         if WANT_ENT:
             # The (ms - m) * ss shift uses each split's full sum: add the target back to its own split.
             aa = tl.load(p + 2 * stride_k, mask = okk, other = 0.0)
-            st = tl.where(valid & (k == tgt_c // split_cols), tl.exp(zt - ms), 0.0)
+            st = tl.where(valid & (k == tgt_c // split_cols) & (ms > -float("inf")), tl.exp(zt - ms), 0.0)
             # An all -inf split (ms = -inf, w = ss = 0) shifts by 0, not -inf * 0.
             dm = tl.where(ms > -float("inf"), ms - m, 0.0)
             a = tl.sum(w * (aa + tl.where(okk, dm * (ss + st), 0.0)), axis = 0)

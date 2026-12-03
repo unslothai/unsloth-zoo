@@ -137,3 +137,27 @@ def test_masked_bias_matches_dropping_the_masked_tokens(monkeypatch, split_cols)
     assert torch.isfinite(ent).all()
     torch.testing.assert_close(ent, ent_k, rtol = 1e-5, atol = 1e-5)
     torch.testing.assert_close(logp, logp_k, rtol = 1e-5, atol = 1e-5)
+
+
+@TRITON
+@pytest.mark.parametrize("split_cols", [0, 512])
+def test_masked_target_gives_neg_inf_logp_and_finite_entropy(monkeypatch, split_cols):
+    # A target on a masked row, including one inside an all -inf split: logp = -inf, entropy and grads stay finite.
+    monkeypatch.setattr(fl, "_SPLIT_COLS", split_cols)
+    N, H, V = 21, 32, 4103
+    g = torch.Generator().manual_seed(5)
+    h = torch.randn(N, H, generator = g).cuda().requires_grad_(True)
+    w = (torch.randn(V, H, generator = g) * H**-0.5 * 2).cuda()
+    b = _masked_bias(V, split_cols, torch.float32)
+    kc = torch.isfinite(b).nonzero()[:, 0]
+    t = kc[torch.randint(0, kc.numel(), (N,), generator = g).cuda()]
+    t[0], t[1] = 20, V - 1
+    if split_cols:
+        t[2] = split_cols + 3
+    logp, ent = fused_linear_logprobs(h, w, t, bias = b, return_entropy = True, rows_per_chunk = 8)
+    masked = ~torch.isfinite(b[t])
+    assert (logp[masked] == NEG).all() and torch.isfinite(logp[~masked]).all()
+    _, ref_ent, _ = _oracle(h.detach(), w, b, t, 1.0)
+    _close(ent, ref_ent, 2e-4, "entropy")
+    (logp[~masked].sum() + ent.sum()).backward()
+    assert torch.isfinite(h.grad).all()
