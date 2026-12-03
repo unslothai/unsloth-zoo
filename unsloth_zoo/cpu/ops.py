@@ -1332,7 +1332,7 @@ def _packed_head(head):
 
 
 def _packed_head_cross_entropy(head, hidden, labels, num_items_in_batch = None, ignore_index = -100, shift_labels = None,
-                               softcap = None, logit_scale = 1.0):
+                               softcap = None, logit_scale = 1.0, scaling = None):
     from unsloth_zoo.fused_losses.packed_head import packed_head_ce_loss
     kwargs = {"ignore_index": ignore_index}
     if softcap:
@@ -1340,7 +1340,8 @@ def _packed_head_cross_entropy(head, hidden, labels, num_items_in_batch = None, 
     if float(logit_scale) != 1.0:
         kwargs["logit_scale_multiply"] = float(logit_scale)
     targets, shift = (labels, True) if shift_labels is None else (shift_labels, False)
-    return packed_head_ce_loss(head, hidden, targets, n_items = num_items_in_batch, shift_labels = shift, kwargs = kwargs)
+    return packed_head_ce_loss(head, hidden, targets, n_items = num_items_in_batch, shift_labels = shift, kwargs = kwargs,
+                               scaling = scaling)
 
 
 @functools.lru_cache(maxsize = None)
@@ -1466,6 +1467,8 @@ def patch_chunked_causal_lm_loss(model):
             loss = _packed_head_cross_entropy(
                 packed_head, hidden, labels, num_items_in_batch = num_items_in_batch, ignore_index = ignore_index,
                 shift_labels = shift_labels, softcap = softcap, logit_scale = logit_scale,
+                # fp16 GradScaler: the loss stores fp16 gradients in forward, so it must scale them before the cast.
+                scaling = vars(self).get("_unsloth_cpu_grad_scaler", None),
             )
         else:
             loss = chunked_linear_cross_entropy(

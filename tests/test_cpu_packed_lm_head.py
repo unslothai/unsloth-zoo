@@ -111,6 +111,21 @@ def test_chunked_sft_loss_scores_packed_head_by_chunks(monkeypatch, softcap, n_i
             torch.testing.assert_close(p.grad, grads[n], rtol = 1e-4, atol = 1e-6)
 
 
+def test_fp16_head_scales_gradients_with_the_cpu_grad_scaler():
+    dense, packed = _pair()
+    packed.lm_head = PackedHead(packed.lm_head.table.half())
+    ids = torch.randint(0, V, (2, 24), generator = torch.Generator().manual_seed(1))
+    dense(input_ids = ids, labels = ids).loss.backward()
+    assert ops.patch_chunked_causal_lm_loss(packed)
+    packed._unsloth_cpu_chunked_ce_active = True
+    scaler = torch.amp.GradScaler("cpu")
+    packed._unsloth_cpu_grad_scaler = scaler
+    scaler.scale(packed(input_ids = ids, labels = ids).loss).backward()
+    grad, ref = packed.model.norm.weight.grad, dense.model.norm.weight.grad
+    assert torch.isfinite(grad).all()
+    torch.testing.assert_close(grad / scaler.get_scale(), ref, rtol = 2e-2, atol = 1e-4)
+
+
 def test_eval_logits_to_keep_reads_no_whole_head():
     _, packed = _pair()
     assert ops.patch_chunked_causal_lm_loss(packed)

@@ -988,10 +988,12 @@ def _patch_sft_compute_loss(sft_trainer_cls):
         # Only this SFT step turns the chunked loss on; DPO / KTO / ORPO and plain forwards keep logits.
         inputs["use_cache"] = False
         chunked._unsloth_cpu_chunked_ce_active = True
+        chunked._unsloth_cpu_grad_scaler = getattr(getattr(self, "accelerator", None), "scaler", None)
         try:
             result = Trainer.compute_loss(self, model, inputs, return_outputs = return_outputs, num_items_in_batch = num_items_in_batch)
         finally:
             chunked._unsloth_cpu_chunked_ce_active = False
+            chunked._unsloth_cpu_grad_scaler = None
         _count_sft_tokens(self, model, inputs)
         return result
 
