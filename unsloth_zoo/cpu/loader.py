@@ -1398,6 +1398,10 @@ class FastCPUModel:
             for tensor in itertools.chain(model.parameters(), model.buffers()):
                 if tensor.dtype == torch.bfloat16:
                     tensor.data = tensor.data.float()
+        # Quantizing (or upcasting) read the whole checkpoint through its mmap; the pages no tensor uses stay in RSS.
+        from .runtime import _trim_if_idle, release_checkpoint_pages
+        release_checkpoint_pages(model)
+        _trim_if_idle()
         if frozen_bf16:
             _print(f"{store_frozen_linears_in_bf16(model)} frozen Linear weights kept in bfloat16, computing in float32.")
             # Generation upcasts them back to fp32 unless UNSLOTH_CPU_FROZEN_BF16=1 forced the storage: the per-call
