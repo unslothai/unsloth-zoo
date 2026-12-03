@@ -781,14 +781,9 @@ def _compute_module_sizes(model: nn.Module, hf_quantizer: Any = None) -> dict[st
 
 
 def _mxfp4_scale_bytes(model: nn.Module, hf_quantizer: Any = None) -> tuple[dict[str, int], dict[str, int]]:
-    """MXFP4 expert stack scales: ``(counted, missing)``, each ``{parameter name: scale bytes}``.
-
-    A packed MXFP4 stack keeps one uint8 scale per 32 values beside its codes. They live on the card whether or not
-    the layer is swapped: BlockSwap streams only the codes and keeps the scales on the card
-    (``block_swap._place_companions``). transformers 4 registers them as ``*_scales`` parameters (``counted``: the
-    module sizes already hold them); transformers 5 registers only the uint8 codes (two values a byte) and attaches
-    the scales at load, so the meta model has no tensor for them (``missing``: numel / 16 bytes per stack; the codes
-    are 4D ``(E, rows, blocks, 16)`` on older transformers 5)."""
+    """MXFP4 expert stack scales as ``(counted, missing)`` ``{param name: bytes}``; they stay on the card when the
+    layer is swapped (``block_swap._place_companions``). transformers 4: ``*_scales`` params already in the sizes;
+    transformers 5 attaches them at load, so the 3D / 4D uint8 codes stand in (numel / 16 bytes)."""
     if hf_quantizer is None or "mxfp4" not in type(hf_quantizer).__name__.lower():
         return {}, {}
     if getattr(getattr(hf_quantizer, "quantization_config", None), "dequantize", False):
@@ -814,7 +809,6 @@ def _finish_sizes(model: nn.Module, hf_quantizer: Any, sizes: dict[str, int]) ->
     if missing:
         sizes = dict(sizes)
         for name, nbytes in missing.items():
-            # Charged to the module holding the stack and every module above it.
             parts = name.split(".")[:-1]
             for i in range(len(parts) + 1):
                 key = ".".join(parts[:i])
@@ -2765,8 +2759,7 @@ def plan_block_swap(
     first_name = {}
     for k, p in model.named_parameters():
         first_name.setdefault(id(p), k)
-    # MXFP4 scales stay on the card when their layer is swapped (BlockSwap streams only the codes): resident bytes,
-    # neither freed by the swap nor held in a slot.
+    # MXFP4 scales stay resident when their layer swaps: neither freed nor held in a slot.
     counted, missing = _mxfp4_scale_bytes(model, hf_quantizer)
     scales = {**counted, **missing}
     layer_scales = [sum(v for k, v in scales.items() if k.startswith(n + ".")) for n in names]
@@ -2831,7 +2824,7 @@ def plan_block_swap(
             )
             return ok, None
         excluded = [names[i] for i in swap_indices(L, n, placement)]
-        # Excluding a swapped layer drops its MXFP4 scales from the resident plan: they land beside the slot pool.
+        # Excluded layers' MXFP4 scales still land on the card, beside the slot pool.
         pool += sum(layer_scales[i] for i in swap_indices(L, n, placement))
         # The slot pool lives on the head's card: accept a plan only if the head landed on the card charged.
         for pool_device in (reversed(devices) if n else devices[:1]):

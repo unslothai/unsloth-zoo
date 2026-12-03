@@ -14,9 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-# offload_layers = "auto" plans GPT-OSS MXFP4 on the meta model. A swapped layer's MXFP4 scales stay on the card
-# (BlockSwap streams only the codes), so the plan must charge them as resident: transformers 5 has no meta tensor for
-# them at all, transformers 4 registers them as parameters the plan counted as freed by the swap.
+# A swapped layer's MXFP4 scales stay on the card, so the offload plan must charge them as resident.
 
 import importlib.util
 import sys
@@ -53,9 +51,10 @@ def _meta_model(monkeypatch):
     quantizer = AutoHfQuantizer.from_config(Mxfp4Config(), pre_quantized = True)
     with init_empty_weights():
         model = AutoModelForCausalLM.from_config(config, torch_dtype = torch.bfloat16)
-    # Swapping in the MXFP4 experts fetches the Triton kernels (transformers 4: `kernels`, 5: `hub_kernels`); the meta
-    # model never runs them.
-    stub = lambda *args, **kwargs: types.SimpleNamespace()
+    # preprocess_model fetches Triton kernels the meta model never runs.
+    def stub(*args, **kwargs):
+        return types.SimpleNamespace()
+
     monkeypatch.setitem(sys.modules, "kernels", types.SimpleNamespace(get_kernel = stub))
     hub = importlib.util.find_spec("transformers.integrations.hub_kernels")
     if hub is not None:
@@ -75,7 +74,6 @@ def test_sizes_charge_every_mxfp4_scale(monkeypatch):
     experts = model.model.layers[0].mlp.experts
     codes = _codes_bytes(experts)
     assert codes == E * (2 * I * H + H * I) // 2
-    # transformers 5: no meta tensor holds the scales, the size must still count them.
     assert sizes["model.layers.0.mlp.experts"] >= codes + SCALES_PER_LAYER
 
 
