@@ -650,7 +650,10 @@ def test_bind_reads_the_fp8_table_scale_and_refuses_a_missing_one(tmp_path):
     assert sorted(k for k in sd if k.startswith("tbl.shard_")) == sorted(names)
 
 
-def _scaled_fp8_checkpoint(tmp_path, q, scale):
+def _scaled_fp8_checkpoint(tmp_path, q, scale, sharded=True):
+    if not sharded:
+        save_file({"tbl.weight": q, "tbl.weight_scale": scale}, str(tmp_path / "model.safetensors"))
+        return str(tmp_path / "model.safetensors"), ["tbl.weight"]
     index, names = _write_sharded(tmp_path, list(torch.chunk(q, 4)), prefix="tbl")
     save_file({"tbl.weight_scale": scale}, str(tmp_path / "scale.safetensors"))
     wm = json.loads(open(index).read())
@@ -660,13 +663,14 @@ def _scaled_fp8_checkpoint(tmp_path, q, scale):
 
 
 @needs_fp8
+@pytest.mark.parametrize("sharded", [True, False])
 @pytest.mark.parametrize("dequantize", [True, None, False])
-def test_dequantized_fp8_table_full_save_writes_scaled_rows(tmp_path, dequantize):
+def test_dequantized_fp8_table_full_save_writes_scaled_rows(tmp_path, dequantize, sharded):
     """A dequantized FP8 load (no GPU, compute capability < 8.9) saves its config without quantization_config, so a
     full save writes the decoded rows: fp8 shards + weight_scale would reload as unscaled rows."""
     import types
     q, scale = _fp8_table()
-    index, names = _scaled_fp8_checkpoint(tmp_path, q, scale)
+    index, names = _scaled_fp8_checkpoint(tmp_path, q, scale, sharded)
     model = torch.nn.Module()
     model.tbl = UnslothFrozenTableEmbedding(64, 16, dtype=torch.bfloat16)
     quantizer = None if dequantize is None else types.SimpleNamespace(
@@ -686,6 +690,9 @@ def test_dequantized_fp8_table_full_save_writes_scaled_rows(tmp_path, dequantize
     supplied = model.state_dict()
     assert fts._prepare_full_table_save(model, (), {"state_dict": supplied})
     assert sorted(supplied) == ["tbl.weight"] and torch.equal(supplied["tbl.weight"], want)
+    # Rows already decoded are kept as they are.
+    supplied["tbl.weight"] = marker = want.clone()
+    assert fts._prepare_full_table_save(model, (), {"state_dict": supplied}) and supplied["tbl.weight"] is marker
 
 
 @pytest.fixture(scope="module")

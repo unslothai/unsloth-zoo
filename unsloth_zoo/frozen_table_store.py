@@ -1777,13 +1777,22 @@ def _prepare_full_table_save(model, args, kwargs) -> bool:
         supplied = args[1]
     if supplied is not None:
         for name, module, suffix in decoded:
+            store = module.frozen_table_store
+            if store is None:
+                continue
             prefix = f"{name}." if name else ""
-            if prefix + suffix not in supplied and module.frozen_table_store is not None:
-                # Collected outside the save: drop the stored planes the decoded rows replace.
-                if not getattr(module, "export_decoded", None):
-                    for stored in _stored_export_suffixes(module):
-                        supplied.pop(prefix + stored, None)
-                supplied[prefix + suffix] = module._decode_all()
+            key = prefix + suffix
+            # Collected outside the save: the stored planes (an unsharded table's raw rows under `key` too) are
+            # replaced by the decoded rows.
+            stored = set() if getattr(module, "export_decoded", None) else {
+                prefix + s for s in _stored_export_suffixes(module)}
+            raw = {_ST_DTYPES[p.st_dtype][0] for p in store.planes.values() if p.st_dtype in _ST_DTYPES}
+            have = supplied.get(key)
+            if have is not None and not (key in stored and getattr(have, "dtype", None) in raw):
+                continue
+            for k in stored:
+                supplied.pop(k, None)
+            supplied[key] = module._decode_all()
     return True
 
 
