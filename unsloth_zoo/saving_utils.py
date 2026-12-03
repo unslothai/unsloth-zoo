@@ -522,6 +522,17 @@ def _round_merged_weight(W, dtype, key):
 pass
 
 
+def _swapped_resident(module):
+    # offload_layers leaves a swapped base weight as a 0-element placeholder between forwards: code reading it
+    # directly needs its layer fetched first (one layer at a time).
+    try:
+        from .block_swap import swapped_weights_resident
+    except Exception:
+        import contextlib
+        return contextlib.nullcontext()
+    return swapped_weights_resident(module)
+
+
 def _merge_lora(W, lora_stats, name, use_dequant_base = False):
     if lora_stats.lora_A is None or lora_stats.lora_B is None: return W
     # Reached when a model adapts a Conv2d sharing a name with a linear (e.g. `proj`); otherwise addmm_ fails with an opaque 'mat1 must be a matrix' error.
@@ -546,7 +557,8 @@ def _merge_lora(W, lora_stats, name, use_dequant_base = False):
     # in 4bit also folds onto dequant(W4).
     if use_dequant_base and _is_bnb_4bit_base(getattr(lora_stats, "module", None)):
         try:
-            W_dq = dequantize_module_weight(lora_stats.module)
+            with _swapped_resident(lora_stats.module):
+                W_dq = dequantize_module_weight(lora_stats.module)
         except Exception as e:
             # For gated archs the 16bit base is known wrong, so a failed dequant raises rather than silently folding onto W16 and corrupting merged_16bit.
             raise RuntimeError(
@@ -5862,6 +5874,16 @@ def merge_and_overwrite_lora(
         if not getattr(model.config, "quantization_config", None):
              raise ValueError("Model does not appear to be quantized. Cannot use 'merged_4bit'.")
 
+        # merge_and_unload re-quantizes each merged weight onto the card as a new parameter, which offload_layers
+        # cannot swap, and reads the old one directly (a 0-element placeholder while its layer is swapped out): put
+        # the swapped layers back first. The merged 4bit model ends up whole on the card either way.
+        try:
+            from .block_swap import remove_block_swaps
+        except Exception:
+            remove_block_swaps = None
+        if remove_block_swaps is not None and remove_block_swaps(base_model):
+            print("Unsloth: offload_layers moved the swapped layers back to the GPU for the in-place 4bit merge.")
+
         # Perform the merge
         try:
             # Use the base_model reference which points to the PeftModel's base
@@ -7032,7 +7054,8 @@ def merge_and_dequantize_lora(
         x = state_dict[name]
         if type(x) is LoraStats:
             DEQUANTIZED_KEYS.append(name)
-            W = dequantize_module_weight(x.module)
+            with _swapped_resident(x.module):
+                W = dequantize_module_weight(x.module)
             if x.fan_in_fan_out and not isinstance(x.module, Conv1D): W = W.t()
             W = _merge_lora(W, x, name)
             x = W.to(device = 'cpu', dtype = {str(output_dtype)})

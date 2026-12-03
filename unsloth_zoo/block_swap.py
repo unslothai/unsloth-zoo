@@ -708,6 +708,20 @@ def _swappable(module):
     return out
 
 
+def _own_storage(t):
+    """`t` (a view into a host arena) over a storage of its own covering only its bytes, without copying them.
+    The arena holds every swapped weight in one byte buffer, and torch.save writes a view's whole storage and refuses
+    two views of one storage as different dtypes (a packed uint8 weight beside a bf16 norm); safetensors and
+    save_pretrained then also see no tensor sharing. The numpy array in between keeps the arena alive."""
+    if t.device.type != "cpu" or t.numel() == 0 or not t.is_contiguous():
+        return t
+    try:
+        raw = torch.from_numpy(t.detach().reshape(-1).view(torch.uint8).numpy())
+        return raw.view(t.dtype).view(t.shape)
+    except Exception:
+        return t
+
+
 def _restore_raw_weights(b):
     """Each of block b's weights back in its own storage on its card from the raw copy: all copies first, then
     rebind, so an OOM midway leaves every weight as it was."""
@@ -1308,6 +1322,43 @@ def offload_active():
         return False
 
 
+def _swapped_blocks_of(params):
+    """(controller, block) for every live swapped block holding one of `params`."""
+    ids = {id(p) for p in params}
+    if not ids:
+        return []
+    return [(sw, b) for sw in list(_LIVE_SWAPS) for b in list(sw.blocks) if any(id(p) in ids for p in b.params)]
+
+
+@contextmanager
+def swapped_weights_resident(module):
+    """For code reading `module`'s weights directly rather than through a forward or state_dict (an export
+    dequantizing a base layer): the swapped block holding them is fetched onto its card for the duration and released
+    after, so only that block's weights are ever added to the card. A no-op without offload_layers."""
+    held = []
+    try:
+        for sw, b in _swapped_blocks_of(module.parameters()):
+            was = b.resident
+            sw._fetch(b, steal = True)
+            b.wait()
+            held.append((sw, b, was))
+        yield
+    finally:
+        for sw, b, was in reversed(held):
+            if not was and sw.blocks:
+                sw._release(b)
+
+
+def remove_block_swaps(model):
+    """Uninstall every live offload_layers controller holding `model`'s weights, restoring them to their cards. For
+    in-place rewrites of the frozen weights (merge_and_unload re-quantizing each merged weight onto the card as a new
+    parameter), which a swapped layer cannot hold. Returns how many were removed."""
+    found = {id(sw): sw for sw, _ in _swapped_blocks_of(model.parameters())}
+    for sw in found.values():
+        sw.remove()
+    return len(found)
+
+
 _ADAPTER_SAVE = threading.local()
 
 
@@ -1595,8 +1646,7 @@ class BlockSwap:
             for i, layer in enumerate(swapped):
                 self.handles.append(layer.register_forward_pre_hook(self._pre(i), with_kwargs = True))
                 self.handles.append(layer.register_forward_hook(self._post(i)))
-                # Evicted weights are empty: state_dict must read the host copy.
-                self.handles.append(layer._register_state_dict_hook(self._state_dict(i)))
+                self._hook_state(i, layer)
             if self._auto:
                 # Unswapped layers below the first swapped one run their backward after its hook: sample them too.
                 first = min(self.pos, default = 0)
@@ -2482,6 +2532,15 @@ class BlockSwap:
                         self._note_peak(dv)
             x.register_hook(_opaque(peak))
 
+    def _hook_state(self, i, layer):
+        # Evicted weights are empty: state_dict must read the host copy, and load_state_dict must write it. The load
+        # hook sits on each module holding a swapped weight, so loading that module alone is covered too (PEFT
+        # wrapping a Linear after install keeps the module).
+        self.handles.append(layer._register_state_dict_hook(self._state_dict(i)))
+        for m in layer.modules():
+            if any(p is not None and id(p) in self.blocks[i].index for p in m._parameters.values()):
+                self.handles.append(m._register_load_state_dict_pre_hook(self._load_state_dict(i), with_module = True))
+
     def _state_dict(self, i):
         def hook(module, state_dict, prefix, local_metadata):
             # Per call: PEFT renames weights after install, and every alias must get the host copy.
@@ -2489,6 +2548,8 @@ class BlockSwap:
             left = getattr(_ADAPTER_SAVE, "left", None)
             host = None if (b.compressed() or b.disk is not None) else b.host
             use_placeholders = left is not None and host is None
+            # One exported tensor per weight, so every alias of a weight is the same tensor.
+            own = {}
             for name, p in module.named_parameters(remove_duplicate = False):
                 idx = b.index.get(id(p))
                 if idx is not None and prefix + name in state_dict:
@@ -2498,8 +2559,55 @@ class BlockSwap:
                     else:
                         if host is None:
                             host = b.host_views()
-                        value = host[idx]
+                        value = own.get(idx)
+                        if value is None:
+                            value = own[idx] = _own_storage(host[idx])
                     state_dict[prefix + name] = value
+        return hook
+
+    def _load_state_dict(self, i):
+        def hook(module, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs):
+            # A swapped weight is a 0-element placeholder (evicted) or a slot view the next eviction drops (resident):
+            # a plain load would refuse the first and lose the second. Write the authoritative host copy (and the
+            # live slot) instead, then hand torch the parameter itself so its own copy is a no-op.
+            if i >= len(self.blocks):
+                return
+            b = self.blocks[i]
+            found = [(prefix + name, p, b.index[id(p)]) for name, p in module._parameters.items()
+                     if p is not None and id(p) in b.index and prefix + name in state_dict]
+            if not found:
+                return
+            host = b.host if (b.disk is None and not b.compressed() and len(b.host) == len(b.params)) else None
+            stored = None
+            for key, p, idx in found:
+                value = state_dict[key]
+                if not isinstance(value, torch.Tensor):
+                    continue
+                shape = torch.Size(b.sig[idx][0])
+                if value.shape != shape:
+                    error_msgs.append(f"size mismatch for {key}: copying a param with shape {value.shape} from "
+                                      f"checkpoint, the shape in current model is {shape}.")
+                elif host is not None and host[idx] is not None:
+                    with torch.no_grad():
+                        # No fetch may still be reading the host copy, nor writing the slot.
+                        for event in (getattr(b, "events", None) or {}).values():
+                            event.synchronize()
+                        host[idx].copy_(value)
+                        if b.resident and p.numel() == shape.numel():
+                            p.data.copy_(value)
+                else:
+                    # Compressed or on disk: rewriting the encoded region in place is not supported. A load of the
+                    # weights the model already holds (resuming the same checkpoint) still succeeds.
+                    if stored is None:
+                        stored = b.host_views()
+                    same = stored[idx]
+                    if not torch.equal(same, value.to(device = same.device, dtype = same.dtype)):
+                        error_msgs.append(
+                            f"Unsloth: offload_layers keeps {key} {'on disk' if b.disk is not None else 'compressed'}"
+                            ", so load_state_dict cannot change it. Load these weights before offload_layers is "
+                            "installed" + ("" if b.disk is not None else
+                                           ", or set UNSLOTH_BLOCK_SWAP_COMPRESS=0 to keep host RAM layers raw") + ".")
+                state_dict[key] = p
         return hook
 
     @_opaque
