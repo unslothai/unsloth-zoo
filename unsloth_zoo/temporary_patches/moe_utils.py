@@ -1983,7 +1983,11 @@ def _mxfp4_expert_layout(source, proj_type, hidden_dim, model_type, experts_modu
     if not is_packed_expert_param(param) or param.requires_grad:
         return None
     transposed = packed_param_transposed(param)
-    cache = experts_module.__dict__.setdefault("_unsloth_mxfp4_layout", {})
+    # getattr / setattr, not __dict__.setdefault: dynamo cannot trace a module __dict__ method (a graph break per layer).
+    cache = getattr(experts_module, "_unsloth_mxfp4_layout", None)
+    if cache is None:
+        cache = {}
+        experts_module._unsloth_mxfp4_layout = cache
     key = (proj_type, hidden_dim, model_type, transposed, tuple(param._original_shape), type(param).__name__)
     if key not in cache:
         # preprocess_weight on a meta stand-in: identity or a transpose view, anything else is unsupported.
@@ -2844,7 +2848,13 @@ def moe_compute_dtype(hidden_states):
         return dtype
     device_type = hidden_states.device.type
     try:
-        if device_type != "meta" and torch.amp.is_autocast_available(device_type) and torch.is_autocast_enabled(device_type):
+        # is_autocast_available is a C builtin dynamo cannot trace (a graph break per MoE layer on torch 2.10);
+        # a traced forward only sees devices that have autocast.
+        if (
+            device_type != "meta"
+            and (torch.compiler.is_compiling() or torch.amp.is_autocast_available(device_type))
+            and torch.is_autocast_enabled(device_type)
+        ):
             autocast_dtype = torch.get_autocast_dtype(device_type)
             if autocast_dtype in (torch.bfloat16, torch.float16):
                 return autocast_dtype
