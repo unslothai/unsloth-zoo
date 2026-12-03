@@ -873,8 +873,14 @@ def patch_model_and_tokenizer(
     except:
         return model, tokenizer
 
-    # Maybe not all models have a lm_head?
-    try: old_output_embedding = model.get_output_embeddings().weight
+    # Maybe not all models have a lm_head? A packed LM head (GGUF output.weight in its blocks) is kept as it is:
+    # its weight would decode the whole head into a new dense Linear.
+    try:
+        from unsloth_zoo.fused_losses.packed_head import packed_lm_head
+        packed_output = packed_lm_head(model.get_output_embeddings()) is not None
+    except Exception:
+        packed_output = False
+    try: old_output_embedding = torch.zeros(0) if packed_output else model.get_output_embeddings().weight
     except: old_output_embedding = torch.zeros(0)
 
     # DeepSpeed ZeRO-3 partitioned the weights at load (1-D empty placeholders, real shape in ds_shape):
