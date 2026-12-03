@@ -674,16 +674,30 @@ def _graph_task_id():
 
 
 _STACK_COMPANIONS = ("packed_scales", "packed_global", "mxfp4_scales")
+# Placed on the card too, but not state: a GGUF stack's zero-size type tag, whose first dim compiled code reads as the
+# ggml type (a symbolic int). Left on the host, the first compiled forward moves it (a graph break) and its recompute,
+# which finds it moved, runs another graph: CheckpointError.
+_CARD_ONLY_COMPANIONS = ("_ggml_tag",)
+
+
+def _moved(t, device):
+    """t on device, keeping Dynamo's dim marks (mark_dynamic / maybe_mark_dynamic live on the tensor object): an
+    unmarked copy compiles another graph than a resident layer's marked tensor."""
+    moved = t.to(device)
+    for key, value in vars(t).items():
+        if key.startswith("_dynamo_") or key == "_has_dynamo_dim_marking":
+            setattr(moved, key, set(value) if isinstance(value, set) else value)
+    return moved
 
 
 def _place_companions(p, device):
     """Swaps move only `.data`; companions left on the host trigger a graph break and CheckpointError on recompute."""
     if device is None or device.type in ("cpu", "meta"):
         return
-    for name in _STACK_COMPANIONS:
+    for name in _STACK_COMPANIONS + _CARD_ONLY_COMPANIONS:
         t = p.__dict__.get(name)
         if isinstance(t, torch.Tensor) and t.device != device and t.device.type != "meta":
-            setattr(p, name, t.to(device))
+            setattr(p, name, _moved(t, device))
 
 
 def _has_companions(p):
@@ -744,7 +758,7 @@ def _place_buffers(layer, device):
             continue
         for name, b in list(module._buffers.items()):
             if isinstance(b, torch.Tensor) and b.device.type == "cpu":
-                module._buffers[name] = b.to(device)
+                module._buffers[name] = _moved(b, device)
 
 
 def _swappable(module):
