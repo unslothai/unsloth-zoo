@@ -311,12 +311,12 @@ def _hash_multimodal(h, value):
                        getattr(value, "shape", None), str(getattr(value, "dtype", None)))).encode())
         h.update(value.tobytes())
     else:
-        # Unknown input: keyed by object identity, so it never matches another.
+        # Unknown types: keyed by identity, so distinct live objects never match.
         h.update(repr(("object", id(value))).encode())
 
 
 def _multimodal_contexts(prompts, n):
-    """Per request, a fingerprint of its multi_modal_data (None = text only); None if prompts and outputs don't line up."""
+    """One fingerprint per request (None = text-only); None if the prompts don't match n outputs."""
     if isinstance(prompts, dict):
         prompts = [prompts]
     if not isinstance(prompts, (list, tuple)) or len(prompts) != n:
@@ -337,13 +337,13 @@ def _multimodal_contexts(prompts, n):
 
 
 def record_rollout_topk(request_outputs, k, contexts = None):
-    """Store vLLM's top-k head per generated token; returns rows stored. Keys seen under two different contexts are dropped."""
+    """Store vLLM's top-k head per token; returns rows stored. Keys seen under two contexts are dropped."""
     store, store_contexts, ambiguous = {}, {}, set()
     for i, request_output in enumerate(request_outputs):
         prompt_ids = list(getattr(request_output, "prompt_token_ids", None) or [])
         context = contexts[i] if contexts is not None and i < len(contexts) else None
         if context is None and getattr(request_output, "multi_modal_placeholders", None):
-            # Placeholders without inputs (older vLLM): a fresh context, so a repeated key is ambiguous.
+            # Placeholders without inputs (older vLLM): fresh context, so repeated keys are ambiguous.
             context = object()
         for completion in getattr(request_output, "outputs", None) or []:
             positions = getattr(completion, "logprobs", None)
@@ -396,7 +396,7 @@ def record_rollout_topk(request_outputs, k, contexts = None):
             if key in rollout["ambiguous"]:
                 del rollout["raw"][key]
                 stored -= 1
-        # Lookups fall back to older rollouts, so drop the ambiguous key there too.
+        # Lookups fall back to older rollouts; drop ambiguous keys there too.
         for older in _STATE.rollouts.values():
             if older is not rollout and not ambiguous.isdisjoint(older["raw"]):
                 for key in ambiguous:

@@ -74,7 +74,6 @@ def test_multimodal_duplicates_with_other_images_are_unmatched():
                   {"prompt": "q", "multi_modal_data": {"image": image_b}}],
                  sampling_params = types.SimpleNamespace(logprobs = None))
     ids, _, matched = sc.lookup_rollout_topk(_rows(2), len(ANSWER), k, None)
-    # Neither row may take the other image's head: both train with plain IS REINFORCE.
     assert matched.tolist() == [False, False]
     assert (ids == -1).all()
     assert sc.score_centering_stats()["records_ambiguous"] == 1
@@ -113,7 +112,7 @@ def test_same_image_and_text_only_duplicates_stay_matched():
     k = 4
     (a, _), (b, head_b) = _output(PROMPT, ANSWER, 50, k, gen), _output(PROMPT, ANSWER, 50, k, gen)
     llm = sc.wrap_vllm_generate_topk(_LLM([a, b]), k)
-    # The same image as two distinct objects (a dataset decodes each repeat afresh) is one context.
+    # Equal image content in distinct objects is one context.
     llm.generate([{"prompt": "q", "multi_modal_data": {"image": torch.arange(6.0)}},
                   {"prompt": "q", "multi_modal_data": {"image": torch.arange(6.0)}}],
                  sampling_params = types.SimpleNamespace(logprobs = None))
@@ -178,7 +177,7 @@ def _image(v):
 
 
 def test_ambiguous_key_does_not_fall_back_to_an_older_rollout():
-    # Rollout 2's rows must not fall back to rollout 1's heads (another image, an older policy).
+    # Rollout 2 must not fall back to rollout 1's heads: another image, an older policy.
     sc.reset_score_centering()
     gen = torch.Generator().manual_seed(3)
     k = 4

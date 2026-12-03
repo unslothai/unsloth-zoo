@@ -3826,8 +3826,6 @@ def grpo_score_centering_k(trainer, loss_kwargs, rollout_logps_as_old = False, k
         reason = ("with the vLLM importance-sampling correction needs bypass mode "
                   "(UNSLOTH_GRPO_ROLLOUT_LOGPROBS_AS_OLD=1), so the head and the sampled token share one weight")
     if reason is None and getattr(trainer, "use_vllm", False):
-        # The estimator takes vLLM's head as the policy's own q before truncation; penalties, logit bias,
-        # structured decoding or another temperature change it before vLLM records the head.
         blockers = grpo_truncated_support_blockers(trainer)
         if blockers:
             reason = ("needs the vLLM sampler's q to be the policy's own distribution, but the rollouts use "
@@ -4783,7 +4781,7 @@ def grpo_accumulated_loss(
         if not _sc_k and os.environ.get("UNSLOTH_GRPO_SCORE_CENTERING", "0").strip().lower() not in ("", "0", "false", "off", "no"):
             if not (kwargs.get("loss_type", "grpo") == "reinforce" and getattr(trainer, "use_vllm", False)) \
                     and not getattr(trainer, "_unsloth_score_centering_off_warned", False):
-                # grpo_score_centering_k warns for its own refusals; it does not run here.
+                # grpo_score_centering_k already warns for its own refusals; only uncalled runs warn here.
                 from unsloth_zoo.log import logger as _zoo_logger
                 _zoo_logger.warning(
                     "Unsloth: UNSLOTH_GRPO_SCORE_CENTERING is set, but score centering needs loss_type = "
