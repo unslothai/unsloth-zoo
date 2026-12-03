@@ -894,25 +894,27 @@ def _fall_back_to_eager_on_compile_error(layers):
             pass  # a class that cannot be subclassed / reassigned keeps the in-place eager rerun
 
 
+def _python_is_arm64():
+    # cpu_machine, not platform.machine: an emulated x64 Python on Windows on Arm needs the x64 compiler.
+    from .runtime import cpu_machine
+    return cpu_machine() in ("arm64", "aarch64")
+
+
 def _msvc_targets_this_machine(cl):
     """cl.exe sits in bin\\Host<host>\\<target>: an x64-targeting cl builds kernels an ARM64 Python cannot load."""
-    import platform
-    if platform.machine().lower() not in ("arm64", "aarch64"):
-        return True
-    return os.path.basename(os.path.dirname(cl)).lower() == "arm64"
+    return not _python_is_arm64() or os.path.basename(os.path.dirname(cl)).lower() == "arm64"
 
 
 def _load_msvc_environment():
     """Windows: Inductor needs `cl` on PATH (a Developer Prompt); load the Visual Studio environment for this
     machine (vcvars64.bat on x64; vcvarsall arm64, else the x64-hosted arm64 cross compiler, on Windows on Arm,
     where the x64 compiler's objects fail to link: LNK4272 / LNK1120). True if a cl for this machine is reachable."""
-    import platform
     import shutil
     import subprocess
     cl = shutil.which("cl")
     if cl and _msvc_targets_this_machine(cl):
         return True
-    arm = platform.machine().lower() in ("arm64", "aarch64")
+    arm = _python_is_arm64()
     root = os.environ.get("ProgramFiles(x86)") or r"C:\Program Files (x86)"
     vswhere = os.path.join(root, "Microsoft Visual Studio", "Installer", "vswhere.exe")
     if not os.path.isfile(vswhere):

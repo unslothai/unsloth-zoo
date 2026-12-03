@@ -66,7 +66,9 @@ def _setup(tmp_path, monkeypatch, machine, cl_on_path = None, fail = ()):
     monkeypatch.setenv("ProgramFiles(x86)", str(root))
     for key in ("PATH", "INCLUDE", "LIB", "LIBPATH"):
         monkeypatch.setenv(key, os.environ.get(key, ""))
-    monkeypatch.setattr(platform, "machine", lambda: machine)
+    from unsloth_zoo.cpu import runtime
+    if machine is not None:
+        monkeypatch.setattr(runtime, "cpu_machine", lambda: machine.lower())
     run = _Run(str(install), msvc_bin, fail)
     monkeypatch.setattr(subprocess, "run", run)
 
@@ -116,6 +118,24 @@ def test_x64_keeps_vcvars64_and_a_cl_on_path(tmp_path, monkeypatch):
     x64 = os.path.join("C:", "VS", "bin", "HostX64", "x64", "cl.exe")
     loader, run = _setup(tmp_path / "again", monkeypatch, "AMD64", cl_on_path = x64)
     assert loader._load_msvc_environment() is True and run.calls == []
+
+
+def test_emulated_x64_python_on_arm_keeps_the_x64_compiler(tmp_path, monkeypatch):
+    # platform.machine() names the physical CPU; the interpreter's build tag decides the compiler.
+    import sysconfig
+    from unsloth_zoo.cpu import runtime
+    loader, run = _setup(tmp_path, monkeypatch, None)
+    monkeypatch.setattr(platform, "machine", lambda: "ARM64")
+    monkeypatch.setattr(sysconfig, "get_platform", lambda: "win-amd64")
+    monkeypatch.setattr(sys, "platform", "win32")
+    runtime.cpu_machine.cache_clear()
+    try:
+        assert loader._load_msvc_environment() is True
+    finally:
+        monkeypatch.undo()
+        runtime.cpu_machine.cache_clear()
+    assert run.components == ["Microsoft.VisualStudio.Component.VC.Tools.x86.x64"]
+    assert len(run.calls) == 1 and "vcvars64.bat" in run.calls[0]
 
 
 @pytest.mark.skipif(sys.platform != "win32" or platform.machine().lower() != "arm64",
