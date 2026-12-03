@@ -748,7 +748,6 @@ class _Block:
             self.params.append(p)
             self.devices.append(device if p.data.device.type in ("cpu", "meta") else p.data.device)
         self.index = index
-        # (module, name, k): where each swapped weight is bound, to notice a module rebinding it (_rekey).
         self.where = [(m, name, index[id(p)]) for m in layer.modules() for name, p in m._parameters.items()
                       if p is not None and id(p) in index]
         refs = [_disk().disk_ref(p) if getattr(p, "_unsloth_disk", None) is not None else None for p in self.params]
@@ -1398,8 +1397,7 @@ def _live_swaps_of(model):
 
 
 def _wrap_peft_merge(original, name):
-    """PEFT merges layer by layer into the base weights: under a swap they are an empty placeholder (merging
-    stops midway) or a slot the next fetch overwrites from the unmerged host copy (the merge is silently lost)."""
+    """Merging into a swapped layer is lost (a placeholder, or a slot the next fetch overwrites)."""
     @functools.wraps(original)
     def wrapped(self, *args, **kwargs):
         model = getattr(self, "model", None)
@@ -1411,7 +1409,6 @@ def _wrap_peft_merge(original, name):
                 "back to the GPU), or use merge_and_unload()."
             )
         if live and kwargs.get("merge", args[0] if args else True):
-            # merge_and_unload ends training on this model: its weights go back to the card, then merge there.
             for sw in live.values():
                 sw.remove()
             print("Unsloth: offload_layers moved the swapped layers back to the GPU to merge the adapters.")
@@ -2203,9 +2200,7 @@ class BlockSwap:
         return True
 
     def _rekey(self, b):
-        """Adopt a swapped weight a module rebound to a new Parameter (merged QAT-LoRA re-creates its expert stack
-        from the master after each optimizer step): the new value becomes the host copy and the new Parameter is
-        the one swapped. Else the swap keeps evicting the dead one while the new one stays on the card."""
+        """Adopt a swapped weight a module rebound (merged QAT-LoRA does this): its value becomes the host copy."""
         where = getattr(b, "where", None)
         if not where:
             return
@@ -2238,7 +2233,6 @@ class BlockSwap:
                     cur.data = old.data
                 elif not b.resident:
                     cur.data = b.empties[k]
-            # Every alias of the dead weight moves to the new one.
             for m, n, j in where:
                 if j == k and m._parameters.get(n) is old:
                     m._parameters[n] = cur
@@ -2470,8 +2464,6 @@ class BlockSwap:
                                  f"{self.current} was unfrozen (full finetuning needs it in GPU or host RAM).")
         self._rekey(b)
         if torch.is_grad_enabled() and any(p.requires_grad for p in getattr(b, "params", ())):
-            # Every fetch copies the host copy in again: an optimizer step on the slot would be lost (frozen at
-            # install, so the swap holds it; weights trained from the start stay on the card instead).
             raise ValueError(f"Unsloth: a weight of layer {self.current} was unfrozen after offload_layers was "
                              "installed, so each fetch would overwrite its optimizer updates with the frozen host "
                              "copy. Unfreeze it before loading with offload_layers (trained weights stay on the "

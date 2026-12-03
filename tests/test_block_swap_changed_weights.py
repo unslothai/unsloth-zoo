@@ -14,10 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Swapped weights changed after BlockSwap installed, on CPU: a module rebinding one to a new Parameter (merged
-QAT-LoRA's refresh) is adopted, an unfrozen one is refused before its optimizer updates are lost, and PEFT's
-merge_adapter is refused before it merges any layer (merge_and_unload moves the layers back first)."""
-
 import contextlib
 import importlib.util
 import os
@@ -55,8 +51,7 @@ def _cpu_streams(monkeypatch):
 
 
 class _Layer(nn.Module):
-    """Frozen `w.weight` = f(master) re-created as a new Parameter whenever `version` moves (as merged QAT-LoRA
-    re-creates its expert stack after each optimizer step)."""
+    """Frozen `w.weight` is re-created as a new Parameter whenever `version` moves (as merged QAT-LoRA does)."""
 
     def __init__(self, k):
         super().__init__()
@@ -111,7 +106,7 @@ def _steps(swap, n = 3):
     out = []
     for step in range(n):
         for layer in layers:
-            layer.version = step + 1   # a fresh weight every step
+            layer.version = step + 1
         x = torch.randn(3, D, requires_grad = True)
         for _ in range(2):   # the second micro-batch reads the adopted host copy
             for layer in layers:
@@ -134,7 +129,6 @@ def test_weight_rebound_to_a_new_parameter_is_adopted_by_the_swap():
         w = layer.w.weight
         assert id(w) in b.index and b.params[b.index[id(w)]] is w
         assert torch.equal(b.host[b.index[id(w)]], layer.master * (1 + 0.25 * layer.version))
-        # The live weight is the swapped one: evicted (or in its slot), never a full copy left on the card.
         assert w.numel() == 0 if not b.resident else w.untyped_storage().data_ptr() == b.slot[0][torch.device("cpu")].untyped_storage().data_ptr()
 
 
@@ -158,7 +152,7 @@ def test_unfrozen_swapped_weight_is_refused_before_its_updates_are_lost():
     x = torch.randn(3, D, requires_grad = True)
     with pytest.raises(ValueError, match = "unfrozen after offload_layers"):
         layers[0](x)
-    with torch.no_grad():   # inference trains nothing: still served
+    with torch.no_grad():
         layers[0](x)
 
 
