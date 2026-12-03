@@ -163,7 +163,8 @@ def test_vcvars_runs_without_vs_telemetry(tmp_path, monkeypatch, machine):
     loader, run = _setup(tmp_path, monkeypatch, machine)
     assert loader._load_msvc_environment() is True
     assert run.calls and all(env is not None and env.get("VSCMD_SKIP_SENDTELEMETRY") == "1" for env in run.envs)
-    assert run.envs[0]["ProgramFiles(x86)"] == os.environ["ProgramFiles(x86)"]  # the rest of the environment kept
+    # The rest of the environment kept (Windows os.environ keys are upper case).
+    assert {k.upper(): v for k, v in run.envs[0].items()}["PROGRAMFILES(X86)"] == os.environ["ProgramFiles(x86)"]
     assert "VSCMD_SKIP_SENDTELEMETRY" not in os.environ
 
 
