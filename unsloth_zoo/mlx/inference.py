@@ -20839,13 +20839,35 @@ def _conv_tail_update(original):
     return _function_from_ast(original, tree)
 
 
+_CONV_MISSING = object()
+_FUSED_CONV_LOCK = RLock()
+_FUSED_CONV_DTYPES = (mx.bfloat16, mx.float16, mx.float32)
+_FUSED_CONV_OUT_DTYPES = {dt: ([dt], [dt, mx.float32]) for dt in _FUSED_CONV_DTYPES}
+_FUSED_CONV_REGISTRIES = ()
+
+
+def _mro_dict_get(cls, name, default = _CONV_MISSING):
+    for c in cls.__mro__:
+        val = c.__dict__.get(name, _CONV_MISSING)
+        if val is not _CONV_MISSING:
+            return val
+    return default
+
+
+def _fused_conv_owner(module):
+    mid, cls = id(module), type(module)
+    for owners, builder in _FUSED_CONV_REGISTRIES:
+        fowner = owners.get(mid)
+        if fowner is not None and fowner.module is module and fowner.patched is cls:
+            return fowner, builder
+    return None, None
+
+
 def _compact_type_matches(module, patched):
-    cls = type(module)
-    if cls is patched:
+    if type(module) is patched:
         return True
-    fowner = _FUSED_SHORT_CONV_OWNERS.get(id(module))
-    return (fowner is not None and fowner.module is module and cls is fowner.patched
-            and fowner.compact_base is patched)
+    fowner, _ = _fused_conv_owner(module)
+    return fowner is not None and fowner.compact_base is patched
 
 
 def _conv_tail_class(base):
@@ -20969,53 +20991,49 @@ def compact_conv_state(model, *, _modules = None):
         return
     changed, classes = [], {}
     try:
-        with _CONV_TAIL_LOCK, _FUSED_SHORT_CONV_LOCK:
+        with _CONV_TAIL_LOCK, _FUSED_CONV_LOCK:
             for _, module in _fusion_modules(model, _modules):
                 if not isinstance(module, nn.Module) or module.training:
                     continue
                 owner = _CONV_TAIL_OWNERS.get(id(module))
                 if owner is None:
-                    fowner = _FUSED_SHORT_CONV_OWNERS.get(id(module))
-                    if fowner is not None and fowner.module is module and type(module) is fowner.patched and fowner.compact_base is None:
+                    fowner, builder = _fused_conv_owner(module)
+                    promote = fowner is not None and fowner.compact_base is None
+                    if promote:
                         base = fowner.native_base
-                        if base not in classes:
-                            classes[base] = _conv_tail_class(base)
-                        patched = classes[base]
-                        if patched is None:
+                    else:
+                        if not (hasattr(module, "conv_idx") or hasattr(module, "L_cache")):
                             continue
-                        owner = _ConvTailOwner(module, patched)
-                        _CONV_TAIL_OWNERS[id(module)] = owner
-                        fused_patched = _fused_short_conv_class(patched, base)
+                        base = type(module)
+                    if base not in classes:
+                        classes[base] = _conv_tail_class(base)
+                    patched = classes[base]
+                    if patched is None:
+                        continue
+                    owner = _ConvTailOwner(module, patched)
+                    _CONV_TAIL_OWNERS[id(module)] = owner
+                    if promote:
+                        fused_patched = builder(patched, base)
                         if fused_patched is not None:
                             fowner.compact_base, fowner.patched = patched, fused_patched
                             module.__class__ = fused_patched
                         else:
                             module.__class__ = patched
                     else:
-                        if not (hasattr(module, "conv_idx") or hasattr(module, "L_cache")):
-                            continue
-                        base = type(module)
-                        if base not in classes:
-                            classes[base] = _conv_tail_class(base)
-                        patched = classes[base]
-                        if patched is None:
-                            continue
-                        owner = _ConvTailOwner(module, patched)
                         module.__class__ = patched
-                        _CONV_TAIL_OWNERS[id(module)] = owner
                 if _compact_type_matches(module, owner.patched):
                     owner.count += 1
                     changed.append((module, owner))
         yield model
     finally:
-        with _CONV_TAIL_LOCK, _FUSED_SHORT_CONV_LOCK:
+        with _CONV_TAIL_LOCK, _FUSED_CONV_LOCK:
             for module, owner in reversed(changed):
                 owner.count -= 1
                 if owner.count == 0:
                     if _compact_type_matches(module, owner.patched):
-                        fowner = _FUSED_SHORT_CONV_OWNERS.get(id(module))
-                        if fowner is not None and fowner.module is module and fowner.compact_base is owner.patched:
-                            plain = fowner.plain_patched or _fused_short_conv_class(fowner.native_base, fowner.native_base)
+                        fowner, builder = _fused_conv_owner(module)
+                        if fowner is not None and fowner.compact_base is owner.patched:
+                            plain = fowner.plain_patched or builder(fowner.native_base, fowner.native_base)
                             fowner.compact_base = None
                             if plain is not None:
                                 fowner.plain_patched = fowner.patched = plain
@@ -21027,14 +21045,10 @@ def compact_conv_state(model, *, _modules = None):
                     del _CONV_TAIL_OWNERS[id(module)]
 
 
-_SHORT_CONV_DTYPES = (mx.bfloat16, mx.float16, mx.float32)
 _SHORT_CONV_POS = ("x", "cache", "mask", "residual", "output_dtype")
 _SHORT_CONV_KWARGS = frozenset(_SHORT_CONV_POS)
-_SHORT_CONV_MISSING = object()
 _SHORT_CONV_KERNELS = None
 _SHORT_CONV_TEMPLATES = {}
-_SHORT_CONV_OUT_DTYPES = {dt: ([dt], [dt, mx.float32]) for dt in _SHORT_CONV_DTYPES}
-_FUSED_SHORT_CONV_LOCK = RLock()
 _FUSED_SHORT_CONV_OWNERS = {}
 _SHORT_CONV_FALLBACK_STATE = local()
 _FUSED_SHORT_CONV_CONTRACT = {
@@ -21061,7 +21075,7 @@ _FUSED_SHORT_CONV_CONTRACT = {
 }
 
 
-class _FusedShortConvOwner:
+class _FusedConvOwner:
     __slots__ = ("module", "patched", "native_base", "compact_base", "plain_patched", "count")
 
     def __init__(self, module, patched, native_base, compact_base, plain_patched):
@@ -21073,20 +21087,7 @@ class _FusedShortConvOwner:
         self.count = 0
 
 
-@functools.cache
-def _short_conv_kernel(has_state, has_res, out_mode, has_mask):
-    inputs = ["x", "weight"]
-    if has_state:
-        inputs.append("state")
-    if has_res:
-        inputs.append("residual")
-    if has_mask:
-        inputs.append("mask")
-    outputs = ["out"]
-    if out_mode == 1:
-        outputs.append("nstate")
-    elif out_mode == 2:
-        outputs.append("window")
+def _conv_kernel_parts(has_state, out_mode, has_mask, keep_expr):
     state_init = (
         """
         auto sp0 = state + ((size_t)b * 3) * C + c;
@@ -21132,10 +21133,8 @@ def _short_conv_kernel(has_state, has_res, out_mode, has_mask):
             v0[k] = float(p0[k]); v1[k] = float(p1[k]); v2[k] = float(p2[k]);
         }"""
     )
-    res_ptr = "    auto resp = residual + ((size_t)b * L) * C + c;\n" if has_res else ""
     win_ptr = "    device float* win_t = window + ((size_t)b * (3 + L) + 3) * C + c;\n" if out_mode == 2 else ""
     win_step = "            win_t[(size_t)t * C + k] = v3;\n" if out_mode == 2 else ""
-    res_step = "            r += float(resp[(size_t)t * C + k]);\n" if has_res else ""
     mask_cond = "        bool mt = mp[t];\n" if has_mask else ""
     v3_expr = "mt ? xraw : 0.0f" if has_mask else "xraw"
     if out_mode == 1 and has_mask:
@@ -21164,7 +21163,7 @@ def _short_conv_kernel(has_state, has_res, out_mode, has_mask):
             if (logical < 0) {{{state_src_row}
             }} else {{
                 int src_t = valid_start + logical;
-                bool keep = UNMASKED_T8_STATE || mp[src_t];
+                bool keep = {keep_expr};
                 auto xsrc = xp + (size_t)src_t * C;
                 #pragma unroll
                 for (int k = 0; k < V; ++k) nsp[(size_t)s * C + k] = keep ? float(xsrc[k]) : 0.0f;
@@ -21182,6 +21181,70 @@ def _short_conv_kernel(has_state, has_res, out_mode, has_mask):
     }"""
     else:
         nstate_store = ""
+    return state_init, win_init, mask_ptr, tile_prev_load, win_ptr, win_step, mask_cond, v3_expr, nstate_store
+
+
+def _make_conv_fallback(fallback_state, owners_get, tail_owners_get, compact_cls, orig_native_call):
+    slot = [None, None]
+
+    def _fallback(self, /, *args, **kwargs):
+        patched, call_fn = slot
+        active = getattr(fallback_state, "active", None)
+        if active is None:
+            active = set()
+            fallback_state.active = active
+        key = (id(self), call_fn)
+        if key in active:
+            return orig_native_call(self, *args, **kwargs)
+        active.add(key)
+        target = _CONV_MISSING
+        in_scope = False
+        try:
+            with _CONV_TAIL_LOCK:
+                owner = owners_get(id(self))
+                in_scope = owner is not None and owner.module is self and owner.patched is patched
+                if in_scope:
+                    tail_owner = tail_owners_get(id(self))
+                    for cls in patched.__mro__[1:]:
+                        entry = cls.__dict__.get("__call__", _CONV_MISSING)
+                        if entry is _CONV_MISSING:
+                            continue
+                        if cls is compact_cls and not (
+                            tail_owner is not None and tail_owner.module is self
+                            and tail_owner.patched is compact_cls and issubclass(type(self), compact_cls)
+                        ):
+                            continue
+                        get = _mro_dict_get(type(entry), "__get__")
+                        target = entry if get is _CONV_MISSING else get(entry, self, type(self))
+                        break
+            if in_scope:
+                return orig_native_call(self, *args, **kwargs) if target is _CONV_MISSING else target(*args, **kwargs)
+        finally:
+            active.discard(key)
+        return orig_native_call(self, *args, **kwargs)
+
+    return _fallback, slot
+
+
+@functools.cache
+def _short_conv_kernel(has_state, has_res, out_mode, has_mask):
+    inputs = ["x", "weight"]
+    if has_state:
+        inputs.append("state")
+    if has_res:
+        inputs.append("residual")
+    if has_mask:
+        inputs.append("mask")
+    outputs = ["out"]
+    if out_mode == 1:
+        outputs.append("nstate")
+    elif out_mode == 2:
+        outputs.append("window")
+    state_init, win_init, mask_ptr, tile_prev_load, win_ptr, win_step, mask_cond, v3_expr, nstate_store = (
+        _conv_kernel_parts(has_state, out_mode, has_mask, "UNMASKED_T8_STATE || mp[src_t]")
+    )
+    res_ptr = "    auto resp = residual + ((size_t)b * L) * C + c;\n" if has_res else ""
+    res_step = "            r += float(resp[(size_t)t * C + k]);\n" if has_res else ""
     source = f"""
     constexpr float DIV_CONST = 0x1.1e377ap+1f;
     int c = (int)thread_position_in_grid.x * V;
@@ -21322,46 +21385,11 @@ def _fused_short_conv_class(base_cls, native_cls):
         )
         globals()["_SHORT_CONV_KERNELS"] = kernels
 
-    def _fallback(self, *args, **kwargs):
-        active = getattr(_SHORT_CONV_FALLBACK_STATE, "active", None)
-        if active is None:
-            active = set()
-            _SHORT_CONV_FALLBACK_STATE.active = active
-        key = (id(self), __call__)
-        if key in active:
-            return orig_native_call(self, *args, **kwargs)
-        active.add(key)
-        target = _SHORT_CONV_MISSING
-        in_scope = False
-        try:
-            with _CONV_TAIL_LOCK:
-                owner = owners_get(id(self))
-                in_scope = owner is not None and owner.module is self and owner.patched is patched
-                if in_scope:
-                    tail_owner = tail_owners_get(id(self))
-                    for cls in patched.__mro__[1:]:
-                        entry = cls.__dict__.get("__call__", _SHORT_CONV_MISSING)
-                        if entry is _SHORT_CONV_MISSING:
-                            continue
-                        if cls is compact_cls and not (
-                            tail_owner is not None and tail_owner.module is self
-                            and tail_owner.patched is compact_cls and isinstance(self, compact_cls)
-                        ):
-                            continue
-                        get = _SHORT_CONV_MISSING
-                        for dcls in type(entry).__mro__:
-                            get = dcls.__dict__.get("__get__", _SHORT_CONV_MISSING)
-                            if get is not _SHORT_CONV_MISSING:
-                                break
-                        target = entry if get is _SHORT_CONV_MISSING else get(entry, self, type(self))
-                        break
-            if in_scope:
-                return orig_native_call(self, *args, **kwargs) if target is _SHORT_CONV_MISSING else target(*args, **kwargs)
-        finally:
-            active.discard(key)
-        return orig_native_call(self, *args, **kwargs)
+    _fallback, fb_slot = _make_conv_fallback(
+        _SHORT_CONV_FALLBACK_STATE, owners_get, tail_owners_get, compact_cls, orig_native_call,
+    )
 
-    def __call__(self, *args, **kwargs):
+    def __call__(self, /, *args, **kwargs):
         owner = owners_get(id(self))
         if (owner is None or owner.module is not self or type(self) is not patched or owner.patched is not patched
                 or env_get("UNSLOTH_MLX_FUSED_SHORT_CONV", "1") == "0"
@@ -21394,8 +21422,8 @@ def _fused_short_conv_class(base_cls, native_cls):
                 for k in _SHORT_CONV_POS[:nargs]:
                     if k in kwargs:
                         return _fallback(self, *args, **kwargs)
-            x = args[0] if nargs > 0 else kwargs.get("x", _SHORT_CONV_MISSING)
-            if x is _SHORT_CONV_MISSING:
+            x = args[0] if nargs > 0 else kwargs.get("x", _CONV_MISSING)
+            if x is _CONV_MISSING:
                 return _fallback(self, *args, **kwargs)
             cache = args[1] if nargs > 1 else kwargs.get("cache")
             mask = args[2] if nargs > 2 else kwargs.get("mask")
@@ -21404,13 +21432,13 @@ def _fused_short_conv_class(base_cls, native_cls):
         if type(x) is not mx.array or x.ndim != 3:
             return _fallback(self, *args, **kwargs)
         B, L, C = x.shape
-        if B <= 0 or L <= 0 or C <= 0 or x.dtype not in _SHORT_CONV_DTYPES:
+        if B <= 0 or L <= 0 or C <= 0 or x.dtype not in _FUSED_CONV_DTYPES:
             return _fallback(self, *args, **kwargs)
         output_dtype = x.dtype if output_dtype is None else output_dtype
-        if output_dtype not in _SHORT_CONV_DTYPES:
+        if output_dtype not in _FUSED_CONV_DTYPES:
             return _fallback(self, *args, **kwargs)
         if residual is not None and (type(residual) is not mx.array or residual.shape != (B, L, C)
-                                     or residual.dtype not in _SHORT_CONV_DTYPES):
+                                     or residual.dtype not in _FUSED_CONV_DTYPES):
             return _fallback(self, *args, **kwargs)
         if mask is not None and (type(mask) is not mx.array or mask.shape != (B, L) or mask.dtype != mx.bool_):
             return _fallback(self, *args, **kwargs)
@@ -21421,7 +21449,7 @@ def _fused_short_conv_class(base_cls, native_cls):
         if type(conv) is not nn.Conv1d:
             return _fallback(self, *args, **kwargs)
         weight = conv.weight
-        if type(weight) is not mx.array or weight.shape != (C, 4, 1) or weight.dtype not in _SHORT_CONV_DTYPES:
+        if type(weight) is not mx.array or weight.shape != (C, 4, 1) or weight.dtype not in _FUSED_CONV_DTYPES:
             return _fallback(self, *args, **kwargs)
         has_mask = mask is not None
         speculating = False
@@ -21457,7 +21485,7 @@ def _fused_short_conv_class(base_cls, native_cls):
             inputs.append(residual)
         if has_mask:
             inputs.append(mask)
-        out_dtypes = _SHORT_CONV_OUT_DTYPES[output_dtype]
+        out_dtypes = _FUSED_CONV_OUT_DTYPES[output_dtype]
         if out_mode == 0:
             shapes, dtypes = [x.shape], out_dtypes[0]
         elif out_mode == 1:
@@ -21486,6 +21514,7 @@ def _fused_short_conv_class(base_cls, native_cls):
         return outputs[0]
 
     patched = type("_FusedShortConv", (base_cls,), {"__call__": __call__})
+    fb_slot[:] = (patched, __call__)
     return patched
 
 
@@ -21503,7 +21532,7 @@ def fused_short_conv(model, *, _modules = None):
         return
     changed, classes = [], {}
     try:
-        with _CONV_TAIL_LOCK, _FUSED_SHORT_CONV_LOCK:
+        with _CONV_TAIL_LOCK, _FUSED_CONV_LOCK:
             for _, module in _fusion_modules(model, _modules):
                 if not isinstance(module, nn.Module) or module.training:
                     continue
@@ -21524,7 +21553,7 @@ def fused_short_conv(model, *, _modules = None):
                         continue
                     if compact_base is None:
                         plain_patched = patched
-                    owner = _FusedShortConvOwner(module, patched, native_base, compact_base, plain_patched)
+                    owner = _FusedConvOwner(module, patched, native_base, compact_base, plain_patched)
                     module.__class__ = patched
                     _FUSED_SHORT_CONV_OWNERS[id(module)] = owner
                 if type(module) is owner.patched:
@@ -21532,7 +21561,7 @@ def fused_short_conv(model, *, _modules = None):
                     changed.append((module, owner))
         yield model
     finally:
-        with _CONV_TAIL_LOCK, _FUSED_SHORT_CONV_LOCK:
+        with _CONV_TAIL_LOCK, _FUSED_CONV_LOCK:
             for module, owner in reversed(changed):
                 owner.count -= 1
                 if owner.count == 0:
@@ -21544,6 +21573,480 @@ def fused_short_conv(model, *, _modules = None):
                         else:
                             module.__class__ = owner.native_base
                     del _FUSED_SHORT_CONV_OWNERS[id(module)]
+
+
+_DYN_CONV_POS = ("x", "dynamic_input", "cache", "mask")
+_DYN_CONV_KWARGS = frozenset(_DYN_CONV_POS)
+_DYN_CONV_KERNELS = None
+_DYN_CONV_TEMPLATES = {}
+_DYN_CONV_VERDICTS = {}
+_DYN_CONV_PROBE_BYTES = 256 << 20
+_FUSED_DYN_CONV_OWNERS = {}
+_DYN_CONV_FALLBACK_STATE = local()
+_DYN_CONV_TRACE = local()
+_DYN_CONV_PRIMED = set()
+
+
+@functools.partial(mx.compile, shapeless = True)
+def _dyn_conv_trace_probe(*arrays):
+    _DYN_CONV_TRACE.seen = True
+    return arrays[0]
+
+
+def _dyn_conv_traced(sig, inputs):
+    if sig not in _DYN_CONV_PRIMED:
+        with _FUSED_CONV_LOCK:
+            if sig not in _DYN_CONV_PRIMED:
+                _dyn_conv_trace_probe(*(mx.zeros((1,) * a.ndim, a.dtype) for a in inputs))
+                _DYN_CONV_PRIMED.add(sig)
+    _DYN_CONV_TRACE.seen = False
+    _dyn_conv_trace_probe(*inputs)
+    return _DYN_CONV_TRACE.seen
+
+
+def _dyn_conv_launch(kernels, k_idx, inputs, template, grid_x, length, tile, batch, vec, shapes, dtypes):
+    return kernels[k_idx](
+        inputs = inputs,
+        template = template,
+        grid = (grid_x, (length + tile - 1) // tile, batch),
+        threadgroup = (min(64 if vec == 4 else 128, grid_x), 1, 1),
+        output_shapes = shapes,
+        output_dtypes = dtypes,
+    )
+
+
+@functools.cache
+def _dyn_conv_kernel(has_state, out_mode, has_mask):
+    inputs = ["x", "static_weight", "dyn"]
+    if has_state:
+        inputs.append("state")
+    if has_mask:
+        inputs.append("mask")
+    outputs = ["out"]
+    if out_mode == 1:
+        outputs.append("nstate")
+    elif out_mode == 2:
+        outputs.append("window")
+    state_init, win_init, mask_ptr, tile_prev_load, win_ptr, win_step, mask_cond, v3_expr, nstate_store = (
+        _conv_kernel_parts(has_state, out_mode, has_mask, "mp[src_t]")
+    )
+    source = f"""
+    int c = (int)thread_position_in_grid.x * V;
+    int tb = (int)thread_position_in_grid.y;
+    int b = (int)thread_position_in_grid.z;
+    int B = x_shape[0], L = x_shape[1], C = x_shape[2];
+    if (c >= C || b >= B) return;
+    int t0 = tb * T_TILE;
+    if (t0 >= L) return;
+    int t1 = min(t0 + T_TILE, L);
+    int H = dyn_shape[2];
+    int D = C / H;
+    int h = c / D;
+    float sw0[V], sw1[V], sw2[V], sw3[V], v0[V], v1[V], v2[V];
+    #pragma unroll
+    for (int k = 0; k < V; ++k) {{
+        sw0[k] = float(static_weight[(size_t)(c + k)]);
+        sw1[k] = float(static_weight[(size_t)C + (c + k)]);
+        sw2[k] = float(static_weight[(size_t)2 * C + (c + k)]);
+        sw3[k] = float(static_weight[(size_t)3 * C + (c + k)]);
+    }}
+    auto xp = x + ((size_t)b * L) * C + c;
+    auto dynp = dyn + (((size_t)b * L) * H + h) * 4;
+{mask_ptr}    if (t0 == 0) {{{state_init}{win_init}
+    }} else {{
+        auto p0 = xp + (size_t)(t0 - 3) * C;
+        auto p1 = xp + (size_t)(t0 - 2) * C;
+        auto p2 = xp + (size_t)(t0 - 1) * C;{tile_prev_load}
+    }}
+    device T* outp = out + ((size_t)b * L) * C + c;
+{win_ptr}    for (int t = t0; t < t1; ++t) {{
+        auto xt = xp + (size_t)t * C;
+        auto dp = dynp + ((size_t)t * H) * 4;
+        float d0 = float(dp[0]), d1 = float(dp[1]), d2 = float(dp[2]), d3 = float(dp[3]);
+{mask_cond}        #pragma unroll
+        for (int k = 0; k < V; ++k) {{
+            float xraw = float(xt[k]);
+            float v3 = {v3_expr};
+{win_step}            float value = 0.0f;
+            value = value + v3 * (sw0[k] + d0);
+            value = value + v2[k] * (sw1[k] + d1);
+            value = value + v1[k] * (sw2[k] + d2);
+            value = value + v0[k] * (sw3[k] + d3);
+            outp[(size_t)t * C + k] = T((value + xraw) / 3.0f);
+            v0[k] = v1[k]; v1[k] = v2[k]; v2[k] = v3;
+        }}
+    }}{nstate_store}"""
+    return mx.fast.metal_kernel(
+        name = f"unsloth_dynamic_conv_{int(has_state)}_{out_mode}_{int(has_mask)}",
+        input_names = inputs,
+        output_names = outputs,
+        ensure_row_contiguous = True,
+        compile_options = {"math_mode": "safe"},
+        header = "#pragma clang fp contract(off)\n",
+        source = source,
+    )
+
+
+def _pin_function_code(target, expected_mod, expected_qualname, expected_fp, expected_defs):
+    if type(target) is not FunctionType or "__wrapped__" in target.__dict__:
+        return None
+    code = target.__code__
+    mod_name = target.__globals__.get("__name__", "")
+    cname = _code_name(code)
+    if (mod_name != expected_mod
+            or cname not in (expected_qualname, expected_qualname.rsplit(".", 1)[-1])
+            or code not in _moe_module_codes(mod_name).get(cname, ())):
+        return None
+    try:
+        if _ast_fingerprint(code) != expected_fp:
+            return None
+    except (OSError, TypeError, SyntaxError, AttributeError):
+        return None
+    defs = target.__defaults__
+    if expected_defs is None:
+        defs_ok = defs is None
+    else:
+        defs_ok = (type(defs) is tuple and len(defs) == len(expected_defs)
+                   and all(a is b for a, b in zip(defs, expected_defs)))
+    if not defs_ok or target.__kwdefaults__ is not None or target.__closure__ is not None:
+        return None
+    return (target, code, defs)
+
+
+def _fused_dyn_conv_class(base_cls, native_cls):
+    language = sys.modules.get("mlx_vlm.models.inkling2.language")
+    inkling_lang = sys.modules.get("mlx_vlm.models.inkling.language")
+    cache_mod = sys.modules.get("mlx_vlm.models.cache")
+    if language is None or inkling_lang is None or cache_mod is None:
+        return None
+    ns, ins = language.__dict__, inkling_lang.__dict__
+    if native_cls is not ns.get("DynamicShortConvolution"):
+        return None
+    cache_cls = cache_mod.__dict__.get("ArraysCache")
+    if not isinstance(cache_cls, type):
+        return None
+    native_ns, cache_ns = _class_namespace(native_cls), _class_namespace(cache_cls)
+    lin_ns, qlin_ns = _class_namespace(nn.Linear), _class_namespace(nn.QuantizedLinear)
+    prop = cache_ns.get("is_speculating")
+    if (type(prop) is not property or prop.fset is not None or prop.fdel is not None
+            or ns.get("mx") is not mx or ns.get("math") is not math or ins.get("mx") is not mx
+            or ns.get("ArraysCache") is not cache_cls):
+        return None
+    fn_specs = (
+        (native_ns, "__call__", "mlx_vlm.models.inkling2.language", "DynamicShortConvolution.__call__",
+         "a8dcaa8e79bb6664", (None, None)),
+        (ns, "_update_conv_cache", "mlx_vlm.models.inkling2.language", "_update_conv_cache",
+         "211b874807bacf2b", None),
+        (ns, "_next_conv_state", "mlx_vlm.models.inkling.language", "_next_conv_state",
+         "74c90e905196ad79", None),
+        (ns, "_conv_state_history", "mlx_vlm.models.inkling2.language", "_conv_state_history",
+         "5f806a4f6f7f849d", None),
+        (cache_ns, "__getitem__", "mlx_vlm.models.cache", "ArraysCache.__getitem__",
+         "9a891bb550d96dd2", None),
+        (cache_ns, "__setitem__", "mlx_vlm.models.cache", "ArraysCache.__setitem__",
+         "b78c7b6d0b6aa031", None),
+        (cache_ns, "record_speculative_window", "mlx_vlm.models.cache", "ArraysCache.record_speculative_window",
+         "5d1e2ca5ac5b2419", None),
+        (cache_ns, "record_speculative_states", "mlx_vlm.models.cache", "ArraysCache.record_speculative_states",
+         "81ac8a3d6b32669d", None),
+        (lin_ns, "__call__", nn.Linear.__module__, "Linear.__call__",
+         "370500b0748add3e", None),
+        (qlin_ns, "__call__", nn.QuantizedLinear.__module__, "QuantizedLinear.__call__",
+         "ca5cafb6d038d955", None),
+    )
+    dict_pins, cls_pins, code_pins = [], [], []
+    for space, name, mod_name, qname, fp, defs in fn_specs:
+        target = space.get(name)
+        pin = _pin_function_code(target, mod_name, qname, fp, defs)
+        if pin is None:
+            return None
+        (dict_pins if type(space) is dict else cls_pins).append((space, name, target))
+        code_pins.append(pin)
+    prop_pin = _pin_function_code(prop.fget, "mlx_vlm.models.cache", "ArraysCache.is_speculating",
+                                  "5f92c9578db7c56e", None)
+    if prop_pin is None:
+        return None
+    code_pins.append(prop_pin)
+    cls_pins.append((cache_ns, "is_speculating", prop))
+    if (ns["_update_conv_cache"].__globals__ is not ns or ns["_conv_state_history"].__globals__ is not ns
+            or ns["_next_conv_state"].__globals__ is not ins):
+        return None
+    dict_pins.extend((
+        (ns, "mx", mx),
+        (ns, "math", math),
+        (ns, "ArraysCache", cache_cls),
+        (ns, "DynamicShortConvolution", native_cls),
+        (ins, "mx", mx),
+    ))
+    dict_pins, cls_pins, code_pins = tuple(dict_pins), tuple(cls_pins), tuple(code_pins)
+
+    owners_get = _FUSED_DYN_CONV_OWNERS.get
+    tail_owners_get = _CONV_TAIL_OWNERS.get
+    env_get = os.environ.get
+    default_device, default_stream, gpu_device = mx.default_device, mx.default_stream, mx.gpu
+    update_cache = ns["_update_conv_cache"]
+    orig_native_call = native_ns["__call__"]
+    compact_cls = None if base_cls is native_cls else base_cls
+    kernels = _DYN_CONV_KERNELS
+    if kernels is None:
+        kernels = tuple(
+            _dyn_conv_kernel(hs, om, hm)
+            for hm in (False, True) for hs in (False, True) for om in (0, 1, 2)
+        )
+        globals()["_DYN_CONV_KERNELS"] = kernels
+
+    _fallback, fb_slot = _make_conv_fallback(
+        _DYN_CONV_FALLBACK_STATE, owners_get, tail_owners_get, compact_cls, orig_native_call,
+    )
+
+    def __call__(self, /, *args, **kwargs):
+        owner = owners_get(id(self))
+        if (owner is None or owner.module is not self or type(self) is not patched or owner.patched is not patched
+                or env_get("UNSLOTH_MLX_FUSED_DYNAMIC_CONV", "1") == "0"
+                or self.training or default_device() != gpu_device or _SCOPED_MOE_TRACE.get()):
+            return _fallback(self, *args, **kwargs)
+        for space, name, target in dict_pins:
+            if _DICT_GET(space, name, _CONV_MISSING) is not target:
+                return _fallback(self, *args, **kwargs)
+        for space, name, target in cls_pins:
+            if space.get(name, _CONV_MISSING) is not target:
+                return _fallback(self, *args, **kwargs)
+        for fn, code, defs in code_pins:
+            if (fn.__code__ is not code or fn.__defaults__ is not defs
+                    or fn.__kwdefaults__ is not None or fn.__closure__ is not None):
+                return _fallback(self, *args, **kwargs)
+        nargs = len(args)
+        if nargs == 4 and not kwargs:
+            x, dynamic_input, cache, mask = args
+        elif nargs == 2 and not kwargs:
+            x, dynamic_input = args
+            cache = mask = None
+        else:
+            if nargs > 4:
+                return _fallback(self, *args, **kwargs)
+            if kwargs:
+                for k in kwargs:
+                    if k not in _DYN_CONV_KWARGS:
+                        return _fallback(self, *args, **kwargs)
+                for k in _DYN_CONV_POS[:nargs]:
+                    if k in kwargs:
+                        return _fallback(self, *args, **kwargs)
+            x = args[0] if nargs > 0 else kwargs.get("x", _CONV_MISSING)
+            dynamic_input = args[1] if nargs > 1 else kwargs.get("dynamic_input", _CONV_MISSING)
+            if x is _CONV_MISSING or dynamic_input is _CONV_MISSING:
+                return _fallback(self, *args, **kwargs)
+            cache = args[2] if nargs > 2 else kwargs.get("cache")
+            mask = args[3] if nargs > 3 else kwargs.get("mask")
+        if type(x) is not mx.array or x.ndim != 3:
+            return _fallback(self, *args, **kwargs)
+        B, L, C = x.shape
+        if B <= 0 or L <= 0 or C <= 0 or x.dtype not in _FUSED_CONV_DTYPES:
+            return _fallback(self, *args, **kwargs)
+        if (type(dynamic_input) is not mx.array or dynamic_input.ndim != 3
+                or dynamic_input.shape[:2] != (B, L) or dynamic_input.dtype not in _FUSED_CONV_DTYPES):
+            return _fallback(self, *args, **kwargs)
+        if mask is not None and (type(mask) is not mx.array or mask.shape != (B, L) or mask.dtype != mx.bool_):
+            return _fallback(self, *args, **kwargs)
+        ksize = self.kernel_size
+        if type(ksize) is not int or ksize != 4:
+            return _fallback(self, *args, **kwargs)
+        H = self.num_heads
+        if type(H) is not int or H <= 0 or C % H != 0:
+            return _fallback(self, *args, **kwargs)
+        sw = self.static_weight
+        if type(sw) is not mx.array or sw.shape != (4, C) or sw.dtype not in _FUSED_CONV_DTYPES:
+            return _fallback(self, *args, **kwargs)
+        wp = self.weight_proj
+        if not isinstance(wp, nn.Module) or wp.training or "lora_a" in wp:
+            return _fallback(self, *args, **kwargs)
+        wp_cls = type(wp)
+        if wp_cls is not nn.Linear and wp_cls is not nn.QuantizedLinear:
+            if not issubclass(wp_cls, nn.QuantizedLinear) or wp_cls.__dict__.get("__module__") != __name__:
+                return _fallback(self, *args, **kwargs)
+            wp_call = _mro_dict_get(wp_cls, "__call__")
+            lane_native = wp_cls.__dict__.get("_unsloth_lane_native")
+            lane_call = _mro_dict_get(lane_native, "__call__") if isinstance(lane_native, type) else None
+            if type(wp_call) is not FunctionType or not (
+                    wp_call in _ONE_ROW_STOCK_CALLS
+                    or (isinstance(lane_native, type)
+                        and (lane_native is nn.QuantizedLinear
+                             or (type(lane_call) is FunctionType and lane_call in _ONE_ROW_STOCK_CALLS)))):
+                return _fallback(self, *args, **kwargs)
+        out_dim = H * 4
+        has_mask = mask is not None
+        speculating = False
+        if cache is None:
+            out_mode, state = 0, None
+        else:
+            if type(cache) is not cache_cls:
+                return _fallback(self, *args, **kwargs)
+            idx, slots = self.conv_idx, cache.cache
+            if type(idx) is not int or type(slots) is not list or not 0 <= idx < len(slots):
+                return _fallback(self, *args, **kwargs)
+            state = slots[idx]
+            if state is not None and (type(state) is not mx.array or state.shape != (B, 3, C)
+                                      or state.dtype != mx.float32):
+                return _fallback(self, *args, **kwargs)
+            speculating = getattr(cache, "is_speculating", False)
+            out_mode = (0 if has_mask else 2) if speculating else 1
+        dyn = wp(dynamic_input)
+        if type(dyn) is not mx.array or dyn.shape != (B, L, out_dim) or dyn.dtype not in _FUSED_CONV_DTYPES:
+            return _fallback(self, *args, **kwargs)
+        dyn = dyn.reshape(B, L, H, 4)
+        inputs = [x, sw, dyn]
+        if state is not None:
+            inputs.append(state)
+        if has_mask:
+            inputs.append(mask)
+        if _dyn_conv_traced((default_stream(gpu_device), x.dtype, sw.dtype, dyn.dtype, state is not None, has_mask), inputs):
+            return _fallback(self, *args, **kwargs)
+        head_dim = C // H
+        vec = 4 if (L > 8 and head_dim % 4 == 0) else 1
+        tile = 8 if L <= 8 else 16
+        grid_x = C // vec
+        k_idx = (has_mask * 6) + ((state is not None) * 3) + out_mode
+        vkey = (k_idx, x.dtype, sw.dtype, dyn.dtype, vec, tile, tuple(a.size < 8 for a in inputs))
+        verdict = _DYN_CONV_VERDICTS.get(vkey)
+        if verdict is False:
+            return _fallback(self, *args, **kwargs)
+        tkey = (x.dtype, vec, tile)
+        template = _DYN_CONV_TEMPLATES.get(tkey)
+        if template is None:
+            template = [("T", x.dtype), ("V", vec), ("T_TILE", tile)]
+            _DYN_CONV_TEMPLATES[tkey] = template
+        out_dtypes = _FUSED_CONV_OUT_DTYPES[x.dtype]
+        if out_mode == 0:
+            shapes, dtypes = [x.shape], out_dtypes[0]
+        elif out_mode == 1:
+            shapes, dtypes = [x.shape, (B, 3, C)], out_dtypes[1]
+        else:
+            shapes, dtypes = [x.shape, (B, 3 + L, C)], out_dtypes[1]
+        if verdict is None:
+            extra_bytes = (2 * x.nbytes + sum(a.nbytes for a in inputs)
+                           + (2 * B * (3 + L) * C * 4 if out_mode == 2 else 2 * B * 3 * C * 4 if out_mode == 1 else 0))
+            if extra_bytes > _DYN_CONV_PROBE_BYTES:
+                return _fallback(self, *args, **kwargs)
+            probe_cache = None
+            if cache is not None:
+                probe_cache = cache_cls(len(slots))
+                probe_cache[idx] = state
+                if speculating and out_mode == 2:
+                    probe_cache.start_speculation(L)
+            ref_out = orig_native_call(self, x, dynamic_input, probe_cache, mask)
+            if out_mode == 1:
+                ref_extra = mx.take(probe_cache[idx], mx.arange(3), axis = 1)
+                mx.eval(ref_out, ref_extra)
+            elif out_mode == 2:
+                ref_extra = probe_cache._speculation["records"][idx][1]
+                mx.eval(ref_out, ref_extra)
+            else:
+                ref_extra = None
+                mx.eval(ref_out)
+            probe_cache = None
+            try:
+                outputs = _dyn_conv_launch(kernels, k_idx, inputs, template, grid_x, L, tile, B, vec, shapes, dtypes)
+                mx.eval(*outputs)
+            except RuntimeError as error:
+                if not str(error).startswith("[metal::Device]"):
+                    raise
+                logger.warning("the fused dynamic convolution does not build for %s (%s); the native path stays in use",
+                               vkey, error)
+                outputs = None
+            matches = (outputs is not None
+                       and outputs[0].dtype == ref_out.dtype and outputs[0].shape == ref_out.shape
+                       and bool(mx.array_equal(outputs[0].view(mx.uint8), ref_out.view(mx.uint8)).item())
+                       and (ref_extra is None
+                            or (outputs[1].dtype == ref_extra.dtype and outputs[1].shape == ref_extra.shape
+                                and bool(mx.array_equal(outputs[1].view(mx.uint8), ref_extra.view(mx.uint8)).item()))))
+            settled = _settled(matches)
+            with _FUSED_CONV_LOCK:
+                settled = _DYN_CONV_VERDICTS[vkey] = settled and _DYN_CONV_VERDICTS.get(vkey, True)
+            if not settled:
+                if outputs is not None:
+                    logger.warning("the fused dynamic convolution differs from native for %s; the native path stays in use",
+                                   vkey)
+                return ref_out if cache is None else _fallback(self, *args, **kwargs)
+        else:
+            outputs = _dyn_conv_launch(kernels, k_idx, inputs, template, grid_x, L, tile, B, vec, shapes, dtypes)
+        if out_mode == 0:
+            if speculating:
+                st_arg = mx.zeros((B, 3, C), mx.float32) if state is None else state
+                inp_arg = mx.where(mask[..., None], x.astype(mx.float32), 0)
+                update_cache(cache, idx, st_arg, inp_arg, mask)
+            return outputs[0]
+        if out_mode == 1:
+            cache[idx] = outputs[1]
+            return outputs[0]
+        cache.record_speculative_window(idx, outputs[1], 3)
+        cache[idx] = outputs[1][:, -3:]
+        return outputs[0]
+
+    patched = type("_FusedDynamicConv", (base_cls,), {"__call__": __call__})
+    fb_slot[:] = (patched, __call__)
+    return patched
+
+
+_FUSED_CONV_REGISTRIES = (
+    (_FUSED_SHORT_CONV_OWNERS, _fused_short_conv_class),
+    (_FUSED_DYN_CONV_OWNERS, _fused_dyn_conv_class),
+)
+
+
+@contextmanager
+def fused_dynamic_conv(model, *, _modules = None):
+    """Fuse `DynamicShortConvolution` state shift, token-conditioned depthwise conv, and cache update for all `T >= 1`."""
+    if (os.environ.get("UNSLOTH_MLX_FUSED_DYNAMIC_CONV", "1") == "0" or not mx.metal.is_available()
+            or mx.default_device() != mx.gpu or getattr(model, "_unsloth_mlx_distributed_parallel_mode", None)):
+        yield model
+        return
+    language = sys.modules.get("mlx_vlm.models.inkling2.language")
+    target_cls = language.__dict__.get("DynamicShortConvolution") if language is not None else None
+    if not isinstance(target_cls, type):
+        yield model
+        return
+    changed, classes = [], {}
+    try:
+        with _CONV_TAIL_LOCK, _FUSED_CONV_LOCK:
+            for _, module in _fusion_modules(model, _modules):
+                if not isinstance(module, nn.Module) or module.training:
+                    continue
+                owner = _FUSED_DYN_CONV_OWNERS.get(id(module))
+                if owner is None:
+                    base = type(module)
+                    tail_owner = _CONV_TAIL_OWNERS.get(id(module))
+                    if tail_owner is not None and tail_owner.module is module and base is tail_owner.patched:
+                        compact_base, native_base, plain_patched = base, base.__base__, None
+                    else:
+                        compact_base, native_base, plain_patched = None, base, None
+                    if native_base is not target_cls:
+                        continue
+                    if base not in classes:
+                        classes[base] = _fused_dyn_conv_class(base, native_base)
+                    patched = classes[base]
+                    if patched is None:
+                        continue
+                    if compact_base is None:
+                        plain_patched = patched
+                    owner = _FusedConvOwner(module, patched, native_base, compact_base, plain_patched)
+                    module.__class__ = patched
+                    _FUSED_DYN_CONV_OWNERS[id(module)] = owner
+                if type(module) is owner.patched:
+                    owner.count += 1
+                    changed.append((module, owner))
+        yield model
+    finally:
+        with _CONV_TAIL_LOCK, _FUSED_CONV_LOCK:
+            for module, owner in reversed(changed):
+                owner.count -= 1
+                if owner.count == 0:
+                    if type(module) is owner.patched:
+                        tail_owner = _CONV_TAIL_OWNERS.get(id(module))
+                        if (owner.compact_base is not None and tail_owner is not None
+                                and tail_owner.module is module and tail_owner.patched is owner.compact_base):
+                            module.__class__ = owner.compact_base
+                        else:
+                            module.__class__ = owner.native_base
+                    del _FUSED_DYN_CONV_OWNERS[id(module)]
 
 
 @contextmanager
@@ -21703,6 +22206,7 @@ INFERENCE_SCOPES = [
     InferenceScope(exact_dilated_depthwise_conv),
     InferenceScope(compact_conv_state),
     InferenceScope(fused_short_conv),
+    InferenceScope(fused_dynamic_conv),
 ]
 
 
