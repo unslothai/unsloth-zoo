@@ -114,3 +114,26 @@ def test_fused_linear_torch_entropy_and_grad_with_neg_inf_bias():
                       ge = ge, ent = out["ent"])
     assert torch.isfinite(dz).all()
     assert (dz[:, [2, 9, 17]] == 0).all()
+
+
+@pytest.mark.parametrize("compiled", [True, False])
+def test_recompute_entropy_and_grad_with_neg_inf_bias(compiled):
+    fn = rr.chunked_hidden_states_selective_log_softmax_recompute
+    old = getattr(fn, "_use_compiled", True)
+    fn._use_compiled = compiled
+    try:
+        gen = torch.Generator().manual_seed(11)
+        H, V = 8, 23
+        states = torch.randn(2, 3, H, generator = gen, requires_grad = True)
+        head = torch.randn(V, H, generator = gen)
+        bias = torch.zeros(V)
+        bias[[1, 8, 15]] = NEG
+        index = torch.randint(2, 8, (2, 3), generator = gen)
+        logps, ent = fn(states, head, index, 2, lm_head_bias = bias, return_entropy = True, fused_linear = False,
+                        fp32_lm_head = False, fp32_lm_head_cuda = False)
+        assert torch.isfinite(ent).all(), ent
+        assert torch.allclose(ent.double(), _oracle(states.detach() @ head.t() + bias, 1.0), rtol = 1e-5, atol = 1e-5)
+        (logps.sum() + ent.sum()).backward()
+        assert torch.isfinite(states.grad).all()
+    finally:
+        fn._use_compiled = old

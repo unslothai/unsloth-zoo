@@ -436,7 +436,8 @@ def chunked_hidden_states_selective_log_softmax_recompute(
             logsumexp = torch.logaddexp(lse_others, selected)
             if with_entropy:
                 # -sum(p * log p) on log p = z - logsumexp: logsumexp - sum(p * z) cancels badly.
-                log_p = logits - logsumexp.unsqueeze(-1)
+                # Clamped: a -inf logit (-inf head bias) has p = 0 and adds 0, not 0 * -inf = NaN.
+                log_p = (logits - logsumexp.unsqueeze(-1)).clamp(min = torch.finfo(torch.float32).min)
                 entropy = -(torch.exp(log_p) * log_p).sum(-1)
             else:
                 entropy = torch.zeros_like(logsumexp)
@@ -464,7 +465,7 @@ def chunked_hidden_states_selective_log_softmax_recompute(
             z = z.to(torch.float32)
             if temperature != 1.0:
                 z = z / temperature
-            log_p = z - logsumexp.unsqueeze(-1)
+            log_p = (z - logsumexp.unsqueeze(-1)).clamp(min = torch.finfo(torch.float32).min)
             p = torch.exp(log_p)
             # d logp / dz = onehot - p with the target's 1 - p_t = -expm1(logp) (onehot - p rounds it to 0 for a
             # confident target), d H / dz = -p * (log p + H). A fused one-hot, not scatter_add.
