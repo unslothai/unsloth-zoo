@@ -33,6 +33,7 @@ __all__ = [
 
 import contextlib
 import functools
+import itertools
 import os
 import platform
 import sys
@@ -1230,3 +1231,102 @@ def apply_cpu_security_patches():
             except Exception:
                 pass
     return applied
+
+
+
+_MADV_DONTNEED = 4
+_SMALL_TENSOR_BYTES = 1 << 20
+_PAGE_PRESENT = 1 << 63
+_PAGE_FILE = 1 << 61
+
+
+def _checkpoint_mappings(starts):
+    """Linux: the non-executable file mappings that hold one of ``starts`` (tensor storage addresses), as
+    (start, end). torch maps safetensors files private and writable."""
+    found = []
+    with open("/proc/self/maps") as maps:
+        for line in maps:
+            fields = line.split(None, 5)
+            if len(fields) < 6 or not fields[5].startswith("/") or fields[1][0] != "r" or fields[1][2] != "-":
+                continue
+            start, end = (int(x, 16) for x in fields[0].split("-"))
+            if any(start <= s < end for s in starts):
+                found.append((start, end))
+    return found
+
+
+def _file_page_runs(pagemap, start, end, page):
+    """Runs of pages in [start, end) that hold no copy-on-write copy: either not resident or a page cache page.
+    MADV_DONTNEED on them is lossless, the next read faults the file's bytes back in."""
+    import array
+    pagemap.seek(start // page * 8)
+    entries = array.array("Q")
+    entries.frombytes(pagemap.read((end - start) // page * 8))
+    run = None
+    for i, entry in enumerate(entries):
+        clean = not (entry & _PAGE_PRESENT) or (entry & _PAGE_FILE)
+        if clean and run is None:
+            run = start + i * page
+        elif not clean and run is not None:
+            yield run, start + i * page
+            run = None
+    if run is not None:
+        yield run, end
+
+
+def release_checkpoint_pages(model):
+    """Linux: drop the resident pages of the checkpoint's safetensors mappings that no longer back a tensor of
+    ``model``. Returns the bytes advised away.
+
+    transformers loads safetensors through mmap. A 4-bit load reads every weight to quantize it, so the whole
+    file becomes resident in the mapping, and the mapping lives on as long as one tensor still points into it (the
+    embeddings and norms stay 16-bit): on Qwen3-0.6B the NF4 load kept 1.2 GB of file pages in RSS, more than the
+    16-bit load. Small tensors left in the mapping are copied out, then MADV_DONTNEED on the whole pages no live
+    storage covers gives the rest back (it stays mapped for the embeddings). Pages written since the
+    mapping was made (private copies, which MADV_DONTNEED would discard) are skipped, so this never changes what
+    any reader of the mapping sees."""
+    if not sys.platform.startswith("linux"):
+        return 0
+    try:
+        import ctypes
+        def storages():
+            found = {}
+            for tensor in itertools.chain(model.parameters(), model.buffers()):
+                if tensor.device.type == "cpu":
+                    storage = tensor.untyped_storage()
+                    if storage.data_ptr() and storage.nbytes():
+                        found.setdefault(storage.data_ptr(), []).append((tensor, storage.nbytes()))
+            return found
+        spans = storages()
+        mappings = _checkpoint_mappings(list(spans)) if spans else []
+        if not mappings:
+            return 0
+        # Small tensors (norms, biases) between quantized weights would each keep the kernel's fault-around window
+        # of neighbouring pages mapped: copy them out, so only the large 16-bit tensors (embeddings) stay mapped.
+        import torch
+        with torch.no_grad():
+            for pointer, users in spans.items():
+                if len(users) == 1 and users[0][1] < _SMALL_TENSOR_BYTES and \
+                        any(start <= pointer < end for start, end in mappings):
+                    users[0][0].data = users[0][0].data.clone()
+        spans = {pointer: max(size for _, size in users) for pointer, users in storages().items()}
+        page = os.sysconf("SC_PAGE_SIZE")
+        libc = ctypes.CDLL(None, use_errno = True)
+        libc.madvise.argtypes, libc.madvise.restype = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int), ctypes.c_int
+        live = sorted((s, s + n) for s, n in spans.items())
+        released = 0
+        with open("/proc/self/pagemap", "rb", buffering = 0) as pagemap:
+            for start, end in mappings:
+                cursor = start
+                for lo, hi in live + [(end, end)]:
+                    if hi <= start or lo > end:
+                        continue
+                    # Whole pages strictly between live storages: a page shared with a live tensor stays.
+                    a, b = -(-cursor // page) * page, min(lo, end) // page * page
+                    for x, y in (_file_page_runs(pagemap, a, b, page) if b > a else ()):
+                        if libc.madvise(x, y - x, _MADV_DONTNEED) == 0:
+                            released += y - x
+                    cursor = max(cursor, hi)
+        return released
+    except Exception:
+        return 0
