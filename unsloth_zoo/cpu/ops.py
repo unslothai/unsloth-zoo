@@ -324,7 +324,11 @@ def _tied_embedding_link(model, head_weight, input_ids, inputs_embeds):
         return None
     if head_weight is None or not head_weight.requires_grad or not head_weight.is_leaf or head_weight.is_sparse:
         return None
-    embed = model.get_input_embeddings() if hasattr(model, "get_input_embeddings") else None
+    # Composite (vision) models need input_ids, e.g. Qwen3.5 M-RoPE positions come from input_ids + image_grid_thw.
+    config = getattr(model, "config", None)
+    if config is not None and getattr(config, "get_text_config", lambda: config)() is not config:
+        return None
+    embed =model.get_input_embeddings() if hasattr(model, "get_input_embeddings") else None
     if type(embed) is not torch.nn.Embedding or embed.weight is not head_weight or "forward" in vars(embed):
         return None
     if embed.max_norm is not None or embed.scale_grad_by_freq or embed.sparse or input_ids.dtype not in (torch.long, torch.int):
@@ -1209,7 +1213,11 @@ def chunked_linear_cross_entropy(hidden, weight, labels, num_items_in_batch = No
 
 
 # Model types whose causal-LM loss is plain CE over lm_head(hidden); others (soft caps, logit scales, z-loss, router losses) keep their own forward.
-_CHUNKED_CE_MODEL_TYPES = frozenset(("llama", "mistral", "qwen2", "qwen3", "phi3", "gemma", "olmo2", "smollm3"))
+# qwen3_5_text also covers the composite Qwen3_5ForConditionalGeneration (and lfm2 LFM2-VL): both forwards are
+# lm_head(self.model(...)) into the stock causal-LM loss, with no transform of the logits.
+_CHUNKED_CE_MODEL_TYPES = frozenset((
+    "llama", "mistral", "qwen2", "qwen3", "qwen3_5_text", "phi3", "gemma", "olmo2", "olmo3", "smollm3", "lfm2",
+))
 
 
 def _plain_lm_head(model):
