@@ -153,6 +153,24 @@ def test_head_mask_and_neg_inf_sampler():
     assert torch.isfinite(g).all() and g[0].abs().max().item() == 0.0
 
 
+
+@pytest.mark.parametrize("rule", [("token_truncate", 0.5, None), ("token_mask", 0.5, None), ("token_truncate", 0.5, 2.0)])
+def test_upper_unbounded_rule_with_underflowed_sampler_slot_is_finite(rule):
+    # A head slot the sampler scored at -200 (q underflows to 0 in float32) against a trainer log-prob of -1:
+    # exp(199) is inf, a floor-only rule keeps it, and 0 * inf was NaN. The head weight is bounded like the
+    # sampled token's, exp(clamp(log w, -20, 20)); the float64 oracle uses the same bound.
+    train = torch.tensor([[-1.0, -0.7, -200.0]], requires_grad = True)
+    samp = torch.tensor([[-200.0, -0.7, -1.0]])
+    wfn = sc.score_centering_weight_fn(*rule)
+    corr, _, _ = sc.score_centering_correction(train, samp, wfn)
+    g, = torch.autograd.grad(corr.sum(), train)
+    assert torch.isfinite(corr).all() and torch.isfinite(g).all()
+    t64, s64 = train.detach().double(), samp.double()
+    p, q = t64.exp(), s64.exp()
+    rho = (1 - q.sum(-1)).clamp_min(1e-6) / (1 - p.sum(-1)).clamp_min(1e-6)
+    ref = ((q * wfn((t64 - s64).clamp(-20, 20).exp()) - (rho * wfn(1 / rho)).unsqueeze(-1) * p) * t64).sum(-1)
+    assert abs(corr.item() - ref.item()) < 1e-5 * max(1.0, abs(ref.item()))
+
 def _oracle_reinforce(new, old, sampling, adv, mask, sc_corr, mode, cmin, cmax, bypass, ga = 1):
     """Independent fp64 reimplementation of verl compute_policy_loss_reinforce + seq-mean-token-sum."""
     with torch.no_grad():
