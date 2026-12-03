@@ -2151,16 +2151,14 @@ class BlockSwap:
         self._drop_uses(block)
         self._release(block)
 
-    # Pending blocks stay resident while autograd may read them; the owner (backward hook, _keep, reset) clears pending.
-    # A dropped graph frees its token, so the next release outside backward evicts. Inside backward a pending
-    # block always stays. retain_graph = True is not covered.
+    # Pending blocks stay resident while autograd may read them; retain_graph = True is not covered.
     def _note_use(self, block, out):
         use = _GraphUse()
         try:
             out.grad_fn.metadata.setdefault("_unsloth_block_swap_uses", []).append(use)
             ref = weakref.ref(use)
         except Exception:
-            ref = lambda: use   # no graph node to tie it to: held until the owner releases it
+            ref = lambda: use   # no grad_fn to tie it to: held until the owner drops it
         uses = self.__dict__.setdefault("_uses", {})
         uses[id(block)] = [r for r in uses.get(id(block), ()) if r() is not None] + [ref]
 

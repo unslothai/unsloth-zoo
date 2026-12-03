@@ -14,8 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Passes between a grad-on forward and its backward must not take a pending block's slot (CPU, stream stand-ins)."""
-
 import contextlib
 import gc
 import importlib.util
@@ -131,7 +129,7 @@ def test_pass_before_backward_keeps_the_weights_backward_reads(between):
     ref, _ = _grads(False, between)
     got, sw = _grads(True, between)
     assert all(torch.equal(a, b) for a, b in zip(ref, got)), [float((a - b).abs().max()) for a, b in zip(ref, got)]
-    # Backward keeps the first block (depth 1) resident for the next forward; the rest are released.
+    # depth 1: block 0 stays resident for the next forward.
     assert not any(b.pending for b in sw.blocks)
     assert [b.resident for b in sw.blocks] == [True] + [False] * (N - 1)
 
@@ -158,7 +156,6 @@ def test_dropped_graph_frees_its_blocks_on_the_next_no_grad_pass():
     _reference_pass(layers, sw, x)
     assert not any(b.pending for b in sw.blocks)
     assert [b.resident for b in sw.blocks] == [True] + [False] * (N - 1)
-    # Only the first block keeps a slot; every other slot is back in the pool.
     assert len(sw.free[sw.blocks[0].sig]) + 1 == slots
     x2 = torch.randn(3, D, requires_grad = True)
     _run(layers, x2).square().sum().backward()
