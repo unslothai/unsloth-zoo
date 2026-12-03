@@ -795,12 +795,11 @@ _COMPANIONS = ("packed_scales", "packed_global")
 
 
 def _symbolic_names(param):
-    # Names in `packed_symbolic_ints` are op operands (`ints`, in order), not in meta, so such stacks share a graph.
+    # Values are passed as the op's `ints` in `packed_symbolic_ints` order; meta holds `@<i>` slots for them.
     return tuple(getattr(type(param), "packed_symbolic_ints", ()) or ())
 
 
 def _own_op_meta(param):
-    """`name=<tag><value>` per non-tensor constructor argument (`name=@<i>`: the op's `ints[i]`), or None if unencodable."""
     kwargs = param._init_kwargs()
     symbolic = _symbolic_names(param)
     parts = []
