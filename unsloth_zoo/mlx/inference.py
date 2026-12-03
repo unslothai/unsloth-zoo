@@ -12965,7 +12965,8 @@ def fast_qsa_prefill(model, *, _modules = None):
 # read with concurrent preads instead, which release the GIL, and handed to the unchanged gather in place of the
 # memory map reads it would make.
 _PLE_STORAGE = "mlx_vlm.models.qwen4_exp.ple_storage"
-_PLE_READ_CONTRACT = {_PLE_STORAGE: {"QuantizedMMapNGramEmbedding._read_rows": "4a31310895b56550"}}
+# The second body sizes packed rows by the manifest's bit width; this reads whole rows by stride either way.
+_PLE_READ_CONTRACT = {_PLE_STORAGE: {"QuantizedMMapNGramEmbedding._read_rows": ("4a31310895b56550", "41bd6ac6c98520c9")}}
 _PLE_READ_LOCK = RLock()
 _PLE_READ_CLASSES = {}
 _PLE_PENDING = local()  # this thread's reads for the gather it is running
