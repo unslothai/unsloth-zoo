@@ -392,29 +392,26 @@ def gemv_kernel(
     tl.store(OUT + rows, out.to(OUT.dtype.element_ty), mask = rmask)
 
 
-# M only bounds the row mask: kept runtime, so 2..ROWS rows share one compiled variant per ROWS.
 @triton.jit(do_not_specialize = ["M"])
 def gemv_rows_kernel(
     X, P, OUT, BIAS, tab, M, N, K, row_bytes, stride_xm, stride_om,
-    TYPE: tl.constexpr,  # ggml type id (GGMLType), selects the block decoder
-    QK: tl.constexpr,  # values per ggml block
-    BS: tl.constexpr,  # bytes per ggml block
-    HAS_BIAS: tl.constexpr,  # add BIAS to the output
-    ROWS: tl.constexpr,  # rows of x per program (power of two), masked down to M
-    BLOCK_N: tl.constexpr,  # output columns per program
-    NB: tl.constexpr,  # ggml blocks per tile along the value axis
-    SPLIT: tl.constexpr,  # decode in 8-value groups (group fields load once per 8 values), else one group per block
+    TYPE: tl.constexpr,
+    QK: tl.constexpr,
+    BS: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+    ROWS: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    NB: tl.constexpr,
+    SPLIT: tl.constexpr,
 ):
-    """out[m, n] = sum_k x[m, k] * W[n, k] (+ bias[n]) for a few rows of x: each weight tile is decoded once and
-    multiplied into every row (the one-row GEMV decodes it again per row). Rows past ROWS take further programs
-    along grid axis 1."""
+    """out[m, n] = sum_k x[m, k] * W[n, k] (+ bias[n]) for a few rows of x; each weight tile is decoded once."""
     cols_n = tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
     nmask = cols_n < N
     m = tl.program_id(1).to(tl.int64) * ROWS + tl.arange(0, ROWS)
     mmask = m < M
     nblk = K // QK
     G: tl.constexpr = QK // 8 if (QK >= 8 and SPLIT) else 1
-    # Rows past M read row M - 1 (never stored): the x loads need only the column mask, shared by every row.
+    # Rows past M read row M - 1 (never stored), so x needs only the column mask.
     x_rows = X + tl.minimum(m, M - 1)[:, None, None, None, None] * stride_xm
     acc = tl.zeros((ROWS, BLOCK_N, NB, G, QK // G), dtype = tl.float32)
     for blk0 in range(0, nblk, NB):
@@ -430,8 +427,6 @@ def gemv_rows_kernel(
              mask = mmask[:, None] & nmask[None, :])
 
 
-# M (rows of x per call) only bounds the row masks and the grouped schedule, never a contiguous axis: kept runtime,
-# so prompt lengths / packed batches do not compile one variant per M % 16 / M == 1 class.
 @triton.jit(do_not_specialize = ["M"])
 def mm_kernel(
     X, P, OUT, BIAS, COUNTS, SCHED, tab,

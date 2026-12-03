@@ -94,7 +94,6 @@ def test_sm75_dense_leaves_the_fma_tile_kernel(spoof):
         x, packed, shape = _dense(M)
         got = _route(calls, lambda: gguf_linear(x, packed, T.Q4_K, shape))
         assert got[want] == 1 and sum(got.values()) == 1, (M, got)
-    # float32 activations too: the GEMVs accumulate in float32 (no tf32 tl.dot)
     x, packed, shape = _dense(4)
     assert _route(calls, lambda: gguf_linear(x.float(), packed, T.Q4_K, shape))["rows"] == 1
     # dX has no GEMV: dequantize + matmul even from one row.
@@ -118,7 +117,6 @@ def test_sm75_gemv_rows_kill_switch(spoof, monkeypatch, setting, cap):
 
 
 def test_sm80_plus_multi_row_gemv_is_opt_in(spoof, monkeypatch):
-    # sm80+ keeps the fused tile kernel by default; UNSLOTH_GGUF_GEMV_ROWS turns the multi-row GEMV on (L4 opt-in).
     calls = spoof((8, 9))
     x, packed, shape = _dense(4, ggml_type = T.Q8_0)
     assert _route(calls, lambda: gguf_linear(x, packed, T.Q8_0, shape)) == {"mm": 1, "gemv": 0, "rows": 0, "deq": 0}
@@ -127,7 +125,6 @@ def test_sm80_plus_multi_row_gemv_is_opt_in(spoof, monkeypatch):
         x, packed, shape = _dense(M, ggml_type = T.Q8_0)
         got = _route(calls, lambda: gguf_linear(x, packed, T.Q8_0, shape))
         assert got[want] == 1 and sum(got.values()) == 1, (M, got)
-    # dX keeps the tile kernel
     gy = torch.randn(4, 32, dtype = torch.float16)
     assert _route(calls, lambda: gguf_linear_backward_input(gy, packed, T.Q8_0, shape))["mm"] == 1
 
@@ -145,9 +142,7 @@ def test_sm75_gemv_rows_respects_the_other_switches(spoof, monkeypatch):
     monkeypatch.setenv("UNSLOTH_GGUF_FUSED", "0")
     assert _route(calls, lambda: gguf_linear(x, packed, T.Q4_K, shape))["deq"] == 1
     monkeypatch.delenv("UNSLOTH_GGUF_FUSED")
-    # bf16 on a card without native bf16 stays off the fused kernels
     assert _route(calls, lambda: gguf_linear(x.bfloat16(), packed, T.Q4_K, shape))["deq"] == 1
-    # passthrough formats never take a fused kernel
     p16 = random_packed(T.F16, 32, 256, special = False)
     assert _route(calls, lambda: gguf_linear(x, p16, T.F16, (32, 256)))["rows"] == 0
 

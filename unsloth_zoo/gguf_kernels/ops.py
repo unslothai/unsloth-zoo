@@ -24,9 +24,8 @@
 
 CUDA (and ROCm) run Triton kernels: a fused GEMV for one row, a fused dequant-in-GEMM tile kernel for few rows
 (and every grouped call). Below sm80 dense calls skip the tile kernel; grouped calls dequantize in chunks outside
-CUDA graph capture; a multi-row GEMV takes their 2 to 8 rows (decode of a few sequences).
-Kill switches: ``UNSLOTH_GGUF_TRITON=0``, ``UNSLOTH_GGUF_FUSED=0``, ``UNSLOTH_GGUF_PRE_SM80_FUSED=1``,
-``UNSLOTH_GGUF_GEMV_ROWS=0`` (or a row cap)."""
+CUDA graph capture; a multi-row GEMV takes 2 to 8 rows. Kill switches: ``UNSLOTH_GGUF_TRITON=0``,
+``UNSLOTH_GGUF_FUSED=0``, ``UNSLOTH_GGUF_PRE_SM80_FUSED=1``, ``UNSLOTH_GGUF_GEMV_ROWS=0`` (or a row cap)."""
 
 import os
 from typing import List, Optional
@@ -148,12 +147,7 @@ def _fma_dot(device):
     return not _tensor_core_dot(device.index or 0) and not _env_on("UNSLOTH_GGUF_PRE_SM80_FUSED", "0")
 
 
-# Rows of x (2 and up) that take the multi-row GEMV, which decodes each weight tile once for all of them (the one-row
-# GEMV decodes it again per row). On by default below sm80, where tl.dot is CUDA-core FMA and 2+ rows otherwise
-# dequantize + matmul. T4, Qwen3-1.7B Q4_K_M: all 196 linears of one decode step (CUDA graph) 35-37 ms -> 16-18 ms at
-# 2-4 rows, 23-26 ms at 5-8, 40 vs 36 ms at 12; a GRPO step (no vLLM, 128 new tokens) -39% at 4 generations, -26% at
-# 8. On sm80+ the fused tile kernel stays: on L4 the multi-row GEMV made the GRPO step 1.7% faster at 4 generations
-# but 6% slower at 8. UNSLOTH_GGUF_GEMV_ROWS sets the cap on any card (0 = off).
+# Below sm80 only: tl.dot is CUDA-core FMA there. On L4 (sm89) this GEMV was 6% slower at 8 GRPO generations.
 _GEMV_ROWS_ENV = os.environ.get("UNSLOTH_GGUF_GEMV_ROWS")
 _GEMV_ROWS_MAX = 8
 
@@ -495,8 +489,6 @@ def _gemv_launch(x1, packed, ggml_type, out, bias, N, K):
     return out
 
 
-# (rows per program, output columns per program, values per step, warps) per row bucket: 2 variants per format. Best
-# of 10 configs on T4 and L4 (Qwen3-1.7B Q4_K_M); larger output tiles cut instructions per value but lose occupancy.
 # 512 values per step only for 256-value blocks: smaller blocks there spill registers on some Triton versions.
 _GEMV_ROWS_CFG = {4: (4, 4, 512, 4), 8: (8, 4, 256, 4)}
 
