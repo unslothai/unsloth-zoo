@@ -3903,6 +3903,11 @@ def _normalize_grid_thw(grid_thw):
     return tuple(normalized)
 
 
+# Qwen4-MoE is Qwen4-Exp under another name (identical modeling code and weight names); an mlx-vlm without the alias
+# serves it from the base family (loader._ensure_mlx_vlm_family_alias).
+MLX_VLM_FAMILY_ALIASES = {"qwen4_moe": "qwen4_exp"}
+
+
 def _mlx_vlm_canonical_model_type(model_type):
     """Resolve exactly the module spelling mlx-vlm imports, including hyphens."""
     if not model_type:
@@ -4378,7 +4383,7 @@ _VLM_WIDTH_GENERATED_KEYS = ("position_ids",)
 # Model types whose position ids the position phase builds and rebuilds after planned padding; elsewhere ids are processor-authored, so the batch declines.
 # As mlx-vlm's get_rope_index for these families (qwen3_5_moe / qwen4_exp / prism_hadamard_qwen35 reuse qwen3_5's).
 _VLM_QWEN_FRAME_SPLIT_MODEL_TYPES = frozenset({
-    "qwen3_vl", "qwen3_vl_moe", "qwen3_5", "qwen3_5_moe", "qwen4_exp", "prism_hadamard_qwen35",
+    "qwen3_vl", "qwen3_vl_moe", "qwen3_5", "qwen3_5_moe", "qwen4_exp", "qwen4_moe", "prism_hadamard_qwen35",
 })
 
 _VLM_QWEN_POSITION_MODEL_TYPES = frozenset({
@@ -4390,6 +4395,7 @@ _VLM_QWEN_POSITION_MODEL_TYPES = frozenset({
     "qwen3_5",
     "qwen3_5_moe",
     "qwen4_exp",
+    "qwen4_moe",
     "prism_hadamard_qwen35",
     # Their upstream `get_rope_index` computes the same positions.
     "qwen3_omni_moe",

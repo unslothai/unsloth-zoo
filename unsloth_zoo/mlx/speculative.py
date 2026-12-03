@@ -3668,6 +3668,9 @@ def _native_mtp_head(path: Path) -> tuple | None:
         source_config = json.loads((path / "config.json").read_text())
     except (OSError, ValueError):
         return None
+    from .loader import _ensure_mlx_vlm_family_alias
+
+    _ensure_mlx_vlm_family_alias(source_config.get("model_type"))
     splitter = get_mtp_splitter(source_config = source_config)
     if splitter is None:
         return None

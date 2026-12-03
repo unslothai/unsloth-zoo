@@ -1448,6 +1448,24 @@ class _MLXVLMConfigViewOwner:
         self._finalizer.detach()
 
 
+_TOKENIZER_SIDECAR_FILES = ("tokenizer.json", "tokenizer_config.json", "special_tokens_map.json", "added_tokens.json",
+                            "vocab.json", "merges.txt", "chat_template.jinja", "chat_template.json")
+
+
+def _tokenizer_compat_sidecars(local_path):
+    """Tokenizer files under `tokenizer-compat/` of a checkpoint with no root tokenizer.json; Qwen4 ships its remote-code
+    tiktoken tokenizer that way, beside an equivalent fast tokenizer and Jinja chat template."""
+    compat = os.path.join(local_path, "tokenizer-compat")
+    if os.path.isfile(os.path.join(local_path, "tokenizer.json")) or not os.path.isfile(os.path.join(compat, "tokenizer.json")):
+        return {}
+    return {
+        name: os.path.abspath(os.path.join(compat, name))
+        for name in _TOKENIZER_SIDECAR_FILES
+        if os.path.isfile(os.path.join(compat, name))
+    }
+
+
+
 def _materialize_mlx_vlm_config_override(
     local_path,
     config_data,
@@ -1460,6 +1478,7 @@ def _materialize_mlx_vlm_config_override(
     if not local_path:
         return local_path, config_data
     patched_files = {}
+    linked_files = _tokenizer_compat_sidecars(local_path)
     # Persist a caller-corrected config only when a config.json sidecar exists to differ from; an absent config.json must not force a temporary view.
     source_config_path = os.path.join(local_path, "config.json")
     if os.path.exists(source_config_path):
@@ -1480,7 +1499,8 @@ def _materialize_mlx_vlm_config_override(
 
     if normalize_tokenizer_config or not allow_tokenizer_remote_code:
         tokenizer_config = _read_json_file(
-            os.path.join(local_path, "tokenizer_config.json")
+            linked_files.get("tokenizer_config.json")
+            or os.path.join(local_path, "tokenizer_config.json")
         )
         patched_tokenizer_config = tokenizer_config
         patched_tokenizer = False
@@ -1531,18 +1551,18 @@ def _materialize_mlx_vlm_config_override(
             if patched_processor_config != processor_config:
                 patched_files["processor_config.json"] = patched_processor_config
 
-    if not patched_files:
+    if not patched_files and not linked_files:
         return local_path, config_data
 
     override_dir = tempfile.mkdtemp(prefix="unsloth_mlx_vlm_config_")
     try:
-        for name in os.listdir(local_path):
-            src = os.path.abspath(os.path.join(local_path, name))
-            dst = os.path.join(override_dir, name)
+        sources = {name: os.path.abspath(os.path.join(local_path, name)) for name in os.listdir(local_path)}
+        sources.update(linked_files)
+        for name, src in sources.items():
             if name in patched_files:
                 continue
             try:
-                os.symlink(src, dst)
+                os.symlink(src, os.path.join(override_dir, name))
             except FileExistsError:
                 pass
         for name, data in patched_files.items():
@@ -3809,6 +3829,79 @@ def _ensure_native_vlm_weight_names(model_type: str) -> None:
     if sanitize is None or isinstance(sanitize, _NativeVLMWeightSanitizer):
         return
     cls.sanitize = _NativeVLMWeightSanitizer(sanitize)
+
+
+_MLX_VLM_FAMILY_ALIASES_CHECKED = set()
+_MLX_VLM_FAMILY_ALIAS_LOCK = threading.RLock()
+
+
+def _ensure_mlx_vlm_family_alias(model_type) -> None:
+    """Serve an aliased family (`utils.MLX_VLM_FAMILY_ALIASES`) from its base when the installed mlx-vlm lacks it.
+
+    Model and drafter resolution go through `MODEL_REMAPPING`; the vision tower, processor routing and the MTP drafter's
+    target check name model types literally, so they get the alias too. Configs keep their own model_type."""
+    from .utils import MLX_VLM_FAMILY_ALIASES
+
+    model_type = str(model_type or "").lower()
+    base = MLX_VLM_FAMILY_ALIASES.get(model_type)
+    if base is None or model_type in _MLX_VLM_FAMILY_ALIASES_CHECKED:
+        return
+    with _MLX_VLM_FAMILY_ALIAS_LOCK:
+        if model_type in _MLX_VLM_FAMILY_ALIASES_CHECKED:
+            return
+        if _alias_mlx_vlm_family(model_type, base):
+            _MLX_VLM_FAMILY_ALIASES_CHECKED.add(model_type)
+
+
+def _alias_mlx_vlm_family(model_type, base) -> bool:
+    """False when mlx-vlm or the base family could not be imported, so a later call retries."""
+    try:
+        from importlib.util import find_spec
+        from mlx_vlm import utils as vlm_utils
+        from mlx_vlm.models.base import install_auto_processor_patch
+        package = importlib.import_module(f"mlx_vlm.models.{base}")
+        native = find_spec(f"mlx_vlm.models.{model_type}") is not None
+    except (Exception, SystemExit):
+        return False
+    if native or model_type in vlm_utils.MODEL_REMAPPING:
+        return True
+    vlm_utils.MODEL_REMAPPING[model_type] = base
+
+    vision_types = {model_type, f"{model_type}_vision"}
+    vision_init = package.VisionModel.__init__
+
+    def vision_model_init(self, config):
+        if getattr(config, "model_type", None) not in vision_types:
+            return vision_init(self, config)
+        listed = copy.copy(config)
+        listed.model_type = f"{base}_vision"
+        vision_init(self, listed)
+        self.config, self.model_type = config, config.model_type
+
+    package.VisionModel.__init__ = vision_model_init
+    install_auto_processor_patch(model_type, package.Qwen3VLProcessor)
+
+    try:
+        drafter = importlib.import_module(f"mlx_vlm.speculative.drafters.{base}_mtp.{base}_mtp")
+    except (Exception, SystemExit):
+        return True
+    for cls in vars(drafter).values():
+        validate = inspect.getattr_static(cls, "validate_target_compatibility", None) if isinstance(cls, type) else None
+        if validate is None or cls.__module__ != drafter.__name__:
+            continue
+
+        def validate_target_compatibility(self, target_model, validate=validate):
+            target = getattr(target_model, "language_model", target_model)
+            args = getattr(target, "args", None)
+            target_type = str(getattr(args, "model_type", ""))
+            if target_type.startswith(model_type):
+                args = copy.copy(args)
+                args.model_type = base + target_type[len(model_type):]
+                target_model = types.SimpleNamespace(language_model=types.SimpleNamespace(args=args))
+            return validate(self, target_model)
+
+        cls.validate_target_compatibility = validate_target_compatibility
+    return True
 
 
 def _ensure_safe_text_wrapper_sanitize(model_type: str) -> None:
@@ -7291,7 +7384,9 @@ def _ensure_vlm_prompt_utils_patched():
         return
 
     import importlib
+    from .utils import MLX_VLM_FAMILY_ALIASES
 
+    prompt_bases = MLX_VLM_FAMILY_ALIASES
     prompt_utils = importlib.import_module("mlx_vlm.prompt_utils")
     _original_vlm_apply_chat_template = prompt_utils.apply_chat_template
 
@@ -7311,6 +7406,9 @@ def _ensure_vlm_prompt_utils_patched():
         if isinstance(model_type, str) and model_type not in model_config:
             folded = model_type.casefold()
             canonical = next((key for key in model_config if isinstance(key, str) and key.casefold() == folded), None)
+            if canonical is None and prompt_bases.get(folded) in model_config:
+                # mlx-vlm formats by model name, so an aliased family takes its base's message and video formats.
+                canonical = prompt_bases[folded]
             if canonical is not None:
                 # Published configs may capitalize mlx-vlm's lowercase key.
                 config_data = dict(config_data)
@@ -10279,6 +10377,7 @@ class FastMLXModel:
                 print(f"Unsloth: LoRA adapter detection failed ({e}), falling back to standard load.")
 
         model_type = config_data.get("model_type", "")
+        _ensure_mlx_vlm_family_alias(model_type)
 
         is_vlm = False
         force_vlm_text_path = bool(
