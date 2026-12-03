@@ -19,6 +19,7 @@
 import json
 import mmap
 import os
+import sys
 
 import pytest
 import torch
@@ -1312,3 +1313,71 @@ def test_lookup_op_registers_where_schema_inference_needs_real_types(monkeypatch
     monkeypatch.setattr(torch.library, "custom_op", strict_custom_op)
     assert fts._make_lookup_op() is not None
     assert seen and seen[0]["ids"] is torch.Tensor
+
+
+def test_threaded_mmap_reads_match_one_thread_and_share_one_pool(tmp_path, monkeypatch):
+    g = torch.Generator().manual_seed(0)
+    full = torch.randn(5000, 40, generator=g).to(torch.bfloat16)
+    index, names = _write_sharded(tmp_path, list(torch.split(full, [1700, 1300, 2000])))
+    ids = torch.randint(0, 5000, (3, 997), generator=g)
+    got = {}
+    for threads in ("1", "16"):
+        monkeypatch.setenv("UNSLOTH_FROZEN_TABLE_READ_THREADS", threads)
+        stores = [FrozenTableStore.from_checkpoint(index, {"weight": names}, mode=mode) for mode in ("disk", "ram")]
+        assert all(s.read_threads == int(threads) for s in stores)
+        calls = []
+        real = fts._read_pool
+        monkeypatch.setattr(fts, "_read_pool", lambda n: calls.append(n) or real(n))
+        got[threads] = [s.gather(ids) for s in stores]
+        assert calls == ([] if threads == "1" else [16, 16])
+        pools = {id(real(16)) for _ in range(3)}
+        assert len(pools) == 1
+        monkeypatch.setattr(fts, "_read_pool", real)
+        for s in stores:
+            s.close()
+    for a, b in zip(got["1"], got["16"]):
+        assert torch.equal(a, full[ids]) and torch.equal(b, full[ids])
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="fork with torch is Linux only")
+def test_threaded_mmap_reads_work_in_forked_child(tmp_path, monkeypatch):
+    full = torch.randn(5000, 40).to(torch.bfloat16)
+    index, names = _write_sharded(tmp_path, [full])
+    monkeypatch.setenv("UNSLOTH_FROZEN_TABLE_READ_THREADS", "8")
+    store = FrozenTableStore.from_checkpoint(index, {"weight": names}, mode="disk")
+    ids = torch.randint(0, 5000, (4, 900))
+    assert torch.equal(store.gather(ids), full[ids])
+    pid = os.fork()
+    if pid == 0:
+        import faulthandler
+        faulthandler.dump_traceback_later(20, exit=True)
+        torch.set_num_threads(1)
+        os._exit(0 if torch.equal(store.gather(ids), full[ids]) else 1)
+    assert os.waitpid(pid, 0)[1] == 0
+    store.close()
+
+
+@pytest.mark.parametrize("mode", ["disk", "ram"])
+def test_threaded_mmap_reads_under_inference_mode(tmp_path, monkeypatch, mode):
+    full = torch.randn(5000, 40).to(torch.bfloat16)
+    index, names = _write_sharded(tmp_path, [full])
+    monkeypatch.setenv("UNSLOTH_FROZEN_TABLE_READ_THREADS", "8")
+    store = FrozenTableStore.from_checkpoint(index, {"weight": names}, mode=mode)
+    ids = torch.randint(0, 5000, (4, 900))
+    with torch.inference_mode():
+        assert torch.equal(store.gather(ids), full[ids])
+    assert torch.equal(store.gather(ids), full[ids])
+    store.close()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="fork with torch is Linux only")
+def test_forked_child_gets_a_free_read_pool_lock(monkeypatch):
+    fts._READ_POOL_LOCK.acquire()
+    try:
+        pid = os.fork()
+        if pid == 0:
+            ok = fts._READ_POOL_LOCK.acquire(timeout=5) and fts._READ_POOL[0] is None
+            os._exit(0 if ok else 1)
+    finally:
+        fts._READ_POOL_LOCK.release()
+    assert os.waitpid(pid, 0)[1] == 0

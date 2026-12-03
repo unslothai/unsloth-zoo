@@ -74,10 +74,11 @@ import sys
 import threading
 import warnings
 import weakref
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
+import numpy as np
 import torch
 import torch.nn as nn
 
@@ -683,6 +684,28 @@ def _available_host_bytes() -> int:
 
 
 _SMALL_TABLE_BYTES = 256 << 20
+_READ_CHUNK_BYTES = 64 << 10
+_READ_POOL = [None, 0]
+_READ_POOL_LOCK = threading.Lock()
+
+
+def _reset_read_pool_in_child():
+    # A forked child inherits dead workers and maybe a lock held by another parent thread.
+    global _READ_POOL_LOCK
+    _READ_POOL_LOCK = threading.Lock()
+    _READ_POOL[:] = [None, 0]
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_read_pool_in_child)
+
+
+def _read_pool(threads: int) -> ThreadPoolExecutor:
+    with _READ_POOL_LOCK:
+        if _READ_POOL[0] is None or _READ_POOL[1] < threads:
+            # Never shut down a replaced pool: another thread may still be reading it.
+            _READ_POOL[:] = [ThreadPoolExecutor(max_workers=threads, thread_name_prefix="unsloth_frozen_read"), threads]
+        return _READ_POOL[0]
 # Stores resolved to "ram": their prefetched pages are reclaimable page cache, which free RAM does not subtract.
 _RAM_STORES = weakref.WeakSet()
 
@@ -810,6 +833,7 @@ class FrozenTableStore:
             self.reader = "mmap"
         self.pread_threads = pread_threads or int(os.environ.get("UNSLOTH_FROZEN_TABLE_THREADS", "0")) or min(32, (os.cpu_count() or 4) * 2)
         self._pool = None
+        self.read_threads = max(1, int(os.environ.get("UNSLOTH_FROZEN_TABLE_READ_THREADS", "0") or 0) or 32)  # I/O queue depth, not cores
         self._staging: Dict[Tuple[str, torch.device], torch.Tensor] = {}
         self._staging_event = None
         self._staging_lock = threading.Lock()
@@ -979,8 +1003,28 @@ class FrozenTableStore:
                 yield s, uniq[a:b] - s.row_start, a, b
 
     def _read_mmap(self, plane: _Plane, uniq: torch.Tensor, out: torch.Tensor):
+        tasks = []
+        step = max(64, _READ_CHUNK_BYTES // max(1, plane.row_bytes))
         for s, local, a, b in self._segments(plane, uniq):
-            torch.index_select(s.view, 0, local, out=out[a:b])
+            for lo in range(0, b - a, step):
+                hi = min(lo + step, b - a)
+                tasks.append((s.view, local[lo:hi], out[a + lo: a + hi]))
+        n = min(self.read_threads, len(tasks))
+        if n <= 1 or (self.mode == "ram" and uniq.numel() <= step):
+            for view, ids, dst in tasks:
+                torch.index_select(view, 0, ids, out=dst)
+            return
+        # numpy.take: single threaded and GIL free, so N workers fault N rows at once without each spawning an
+        # OpenMP team (index_select here did: ~1000 threads); writing via numpy also skips inference-tensor checks.
+        def read(t):
+            np.take(t[0].numpy(), t[1].numpy(), axis=0, out=t[2].numpy())
+
+        # Join all reads, even after a failure, so close() never unmaps under a running read.
+        pool = _read_pool(self.read_threads)
+        futures = [pool.submit(read, t) for t in tasks]
+        wait(futures)
+        for f in futures:
+            f.result()
 
     def _read_pread(self, plane: _Plane, uniq: torch.Tensor, out: torch.Tensor):
         rb = plane.row_bytes
