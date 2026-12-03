@@ -14,12 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Gemma4Unified KV sharing under reentrant gradient checkpointing (CPU, tiny random model).
-
-Reentrant recompute stores detached K/V in shared_kv_states, so the KV-shared layers' gradient
-never reaches the writer layers. The zoo kv-shared patches must switch these layers to
-non-reentrant checkpointing, and leave models without KV sharing alone.
-"""
+"""Reentrant GC recompute stores detached K/V in shared_kv_states, so KV-shared layers' grads never reach the writers."""
 
 import pytest
 import torch
@@ -69,15 +64,15 @@ def test_gemma4_unified_kv_sharing_checkpoint_grads_match_no_checkpoint():
     _apply_kv_shared_patches()
     ref, _ = _grads(2, checkpointing = False)
     got, layers = _grads(2, checkpointing = True)
-    assert any(l.self_attn.is_kv_shared_layer for l in layers)
+    assert any(layer.self_attn.is_kv_shared_layer for layer in layers)
     assert ref.keys() == got.keys()
     wrong = [n for n in ref if not torch.allclose(got[n], ref[n], rtol = 1e-9, atol = 1e-12)]
     assert not wrong, f"{len(wrong)}/{len(ref)} grads differ from the no-checkpoint run: {wrong[:4]}"
-    assert all(l._gradient_checkpointing_func.keywords.get("use_reentrant") is False for l in layers)
+    assert all(layer._gradient_checkpointing_func.keywords.get("use_reentrant") is False for layer in layers)
 
 
 def test_gemma4_unified_without_kv_sharing_keeps_reentrant_checkpointing():
     _apply_kv_shared_patches()
     _, layers = _grads(0, checkpointing = True)
-    assert not any(l.self_attn.is_kv_shared_layer for l in layers)
-    assert all(l._gradient_checkpointing_func.keywords.get("use_reentrant") is True for l in layers)
+    assert not any(layer.self_attn.is_kv_shared_layer for layer in layers)
+    assert all(layer._gradient_checkpointing_func.keywords.get("use_reentrant") is True for layer in layers)

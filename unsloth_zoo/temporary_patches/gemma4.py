@@ -783,9 +783,7 @@ TEMPORARY_PATCHES.append(patch_Gemma4Model_forward_kv_shared_no_cache)
 
 
 def patch_Gemma4Unified_forward_kv_shared_no_cache():
-    """Gemma4Unified KV sharing needs non-reentrant GC too: reentrant recompute stores detached
-    K/V in shared_kv_states, so the shared layers' grads never reach the writer. Its attention
-    always takes shared_kv_states, so no carrier."""
+    """Same non-reentrant GC fix; Unified attention always takes shared_kv_states, so no carrier."""
     try:
         from transformers.models.gemma4_unified import modeling_gemma4_unified as _M
     except ImportError:
