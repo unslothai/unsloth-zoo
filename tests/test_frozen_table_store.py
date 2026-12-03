@@ -1316,7 +1316,6 @@ def test_lookup_op_registers_where_schema_inference_needs_real_types(monkeypatch
 
 
 def test_threaded_mmap_reads_match_one_thread_and_share_one_pool(tmp_path, monkeypatch):
-    """Cold-row reads spread over a shared thread pool (I/O queue depth) give the same rows as one thread."""
     g = torch.Generator().manual_seed(0)
     full = torch.randn(5000, 40, generator=g).to(torch.bfloat16)
     index, names = _write_sharded(tmp_path, list(torch.split(full, [1700, 1300, 2000])))
@@ -1330,10 +1329,9 @@ def test_threaded_mmap_reads_match_one_thread_and_share_one_pool(tmp_path, monke
         real = fts._read_pool
         monkeypatch.setattr(fts, "_read_pool", lambda n: calls.append(n) or real(n))
         got[threads] = [s.gather(ids) for s in stores]
-        # Many 64 KiB chunks across three shards: the pool is used (only) when there are threads to use.
         assert calls == ([] if threads == "1" else [16, 16])
         pools = {id(real(16)) for _ in range(3)}
-        assert len(pools) == 1  # one pool, created once, shared by both tables
+        assert len(pools) == 1
         monkeypatch.setattr(fts, "_read_pool", real)
         for s in stores:
             s.close()
@@ -1343,7 +1341,6 @@ def test_threaded_mmap_reads_match_one_thread_and_share_one_pool(tmp_path, monke
 
 @pytest.mark.skipif(sys.platform != "linux", reason="fork with torch is Linux only")
 def test_threaded_mmap_reads_work_in_forked_child(tmp_path, monkeypatch):
-    """A child forked after a pooled lookup must not wait on the parent's (dead) pool workers."""
     full = torch.randn(5000, 40).to(torch.bfloat16)
     index, names = _write_sharded(tmp_path, [full])
     monkeypatch.setenv("UNSLOTH_FROZEN_TABLE_READ_THREADS", "8")
@@ -1354,7 +1351,7 @@ def test_threaded_mmap_reads_work_in_forked_child(tmp_path, monkeypatch):
     if pid == 0:
         import faulthandler
         faulthandler.dump_traceback_later(20, exit=True)
-        torch.set_num_threads(1)  # as DataLoader workers do: torch's own pool is not fork safe
+        torch.set_num_threads(1)
         os._exit(0 if torch.equal(store.gather(ids), full[ids]) else 1)
     assert os.waitpid(pid, 0)[1] == 0
     store.close()
