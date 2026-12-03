@@ -22,6 +22,8 @@ import contextlib
 import importlib.util
 import os
 
+import weakref
+
 import pytest
 import torch
 import torch.nn as nn
@@ -183,7 +185,8 @@ def _peft_model(swap, monkeypatch):
             while getattr(fn, "_unsloth_block_swap", False) and hasattr(fn, "__wrapped__"):
                 fn = fn.__wrapped__
             monkeypatch.setattr(BaseTuner, name, fn)
-        _mod._patch_peft_merge()
+        monkeypatch.setattr(_mod, "_LIVE_SWAPS", weakref.WeakSet())
+        getattr(_mod, "_patch_peft_merge", lambda: None)()
         sw = _swap(base.model.layers)
         _mod._LIVE_SWAPS.add(sw)
     return model
@@ -208,6 +211,6 @@ def test_merge_and_unload_moves_the_layers_back_then_merges(monkeypatch):
         ref = _peft_model(False, monkeypatch).merge_and_unload()(input_ids = ids).logits
     model = _peft_model(True, monkeypatch)
     merged = model.merge_and_unload()
-    assert not _mod._live_swaps_of(merged)
+    assert not _mod._swapped_blocks_of(merged.parameters())
     with torch.no_grad():
         assert torch.equal(merged(input_ids = ids).logits, ref)
