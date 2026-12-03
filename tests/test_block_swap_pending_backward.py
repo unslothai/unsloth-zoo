@@ -14,8 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""A pass between a grad-on forward and its backward (no-grad reference scoring, generate, fast decode) must not hand
-a pending block's slot to another layer. Real _Block packing, slots and hooks on CPU with synchronous stream stand-ins."""
+"""Passes between a grad-on forward and its backward must not take a pending block's slot (CPU, stream stand-ins)."""
 
 import contextlib
 import gc
@@ -52,8 +51,6 @@ def _cpu_streams(monkeypatch):
 
 
 class _Layer(nn.Module):
-    """Frozen swapped weight plus a small trainable adapter, like a LoRA'd projection."""
-
     def __init__(self, k):
         super().__init__()
         g = torch.Generator().manual_seed(k)
@@ -72,7 +69,6 @@ def _layers():
 
 
 def _swap(layers, slots = 2):
-    """Every layer swapped, `slots` slots in the pool (the grad-on forward grows it as it needs)."""
     cpu = torch.device("cpu")
     sw = _mod.BlockSwap.__new__(_mod.BlockSwap)
     sw.blocks, sw.indices = [], list(range(len(layers)))
@@ -115,13 +111,11 @@ def _grads(swap, between):
 
 
 def _reference_pass(layers, sw, x):
-    # TRL DPO's reference log-probs: the same model, adapters disabled, no grad, before the policy's backward.
     with torch.no_grad():
         _run(layers, x.detach(), adapter = False)
 
 
 def _decode_pass(layers, sw, x):
-    # Fast decode walks the layers through enter / leave, bypassing the forward hooks.
     with torch.no_grad():
         for _ in range(2):
             for i in range(N):
@@ -137,7 +131,7 @@ def test_pass_before_backward_keeps_the_weights_backward_reads(between):
     ref, _ = _grads(False, between)
     got, sw = _grads(True, between)
     assert all(torch.equal(a, b) for a, b in zip(ref, got)), [float((a - b).abs().max()) for a, b in zip(ref, got)]
-    # Backward released every block it owned; only the next forward's first block is fetched again.
+    # Backward keeps the first block (depth 1) resident for the next forward; the rest are released.
     assert not any(b.pending for b in sw.blocks)
     assert [b.resident for b in sw.blocks] == [True] + [False] * (N - 1)
 
@@ -157,7 +151,6 @@ def test_dropped_graph_frees_its_blocks_on_the_next_no_grad_pass():
     loss = _run(layers, x).square().sum()
     assert all(b.pending and b.resident for b in sw.blocks)
     slots = sum(len(v) for v in sw.free.values()) + sum(b.slot is not None for b in sw.blocks)
-    # Still referenced: a later backward may come, so a borrowing pass keeps the blocks.
     _reference_pass(layers, sw, x)
     assert all(b.pending and b.resident for b in sw.blocks)
     del loss
@@ -165,7 +158,7 @@ def test_dropped_graph_frees_its_blocks_on_the_next_no_grad_pass():
     _reference_pass(layers, sw, x)
     assert not any(b.pending for b in sw.blocks)
     assert [b.resident for b in sw.blocks] == [True] + [False] * (N - 1)
-    # Every slot went back to the pool: none leaks to the dropped graph, and the next step needs no new slot.
+    # Only the first block keeps a slot; every other slot is back in the pool.
     assert len(sw.free[sw.blocks[0].sig]) + 1 == slots
     x2 = torch.randn(3, D, requires_grad = True)
     _run(layers, x2).square().sum().backward()

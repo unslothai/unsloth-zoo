@@ -717,7 +717,6 @@ def _restore_raw_weights(b):
 
 
 class _GraphUse:
-    """Token a grad-on forward ties to its graph: it dies with the graph (see BlockSwap._note_use)."""
     __slots__ = ("__weakref__",)
 
 
@@ -2115,9 +2114,6 @@ class BlockSwap:
 
     def _release(self, block):
         if getattr(block, "pending", False) and self._still_read(block):
-            # A pass that borrows the block (no-grad reference scoring, generate, fast decode) runs between a grad-on
-            # forward and its backward: evicting here would hand the slot to another layer while autograd still
-            # reads it (wrong gradients or a shape error). The backward hook releases it.
             return
         held = self.__dict__.get("_held")
         if held and id(block) in held:
@@ -2149,21 +2145,15 @@ class BlockSwap:
             self._release(b)
 
     def _keep(self, block):
-        """Backward is done with the block, but it stays on the card for the next forward."""
         self._drop_uses(block)
 
     def _release_owned(self, block):
-        """Backward (or reset) is done with the block: release it even though it was pending."""
         self._drop_uses(block)
         self._release(block)
 
-    # Pending policy: a grad-on forward that keeps a block's weights for backward marks it pending and ties a token
-    # to its output's graph node. Only the owner (the backward hook, `_keep`, `reset`) clears it; any other release
-    # (no-grad passes, fast decode `leave`, `unhold`) leaves a pending block resident. A graph dropped without a
-    # backward frees its token, so the next such release outside a backward evicts the block again: no slot is held
-    # past the graph. Inside a backward a pending block always stays (a recompute's graph can be gone while the
-    # weights it saved are still read). A retained graph (retain_graph = True) is not covered: its first backward
-    # releases the blocks as before.
+    # Pending blocks stay resident while autograd may read them; the owner (backward hook, _keep, reset) clears pending.
+    # A dropped graph frees its token, so the next release outside backward evicts. Inside backward a pending
+    # block always stays. retain_graph = True is not covered.
     def _note_use(self, block, out):
         use = _GraphUse()
         try:
@@ -2179,7 +2169,6 @@ class BlockSwap:
         block.pending = False
 
     def _still_read(self, block):
-        """Whether a backward may still read the pending block's weights."""
         if _graph_task_id() != -1:
             return True
         uses = self.__dict__.get("_uses", {})
