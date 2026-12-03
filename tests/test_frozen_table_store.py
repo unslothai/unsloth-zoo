@@ -1312,3 +1312,29 @@ def test_lookup_op_registers_where_schema_inference_needs_real_types(monkeypatch
     monkeypatch.setattr(torch.library, "custom_op", strict_custom_op)
     assert fts._make_lookup_op() is not None
     assert seen and seen[0]["ids"] is torch.Tensor
+
+
+def test_threaded_mmap_reads_match_one_thread_and_share_one_pool(tmp_path, monkeypatch):
+    """Cold-row reads spread over a shared thread pool (I/O queue depth) give the same rows as one thread."""
+    g = torch.Generator().manual_seed(0)
+    full = torch.randn(5000, 40, generator=g).to(torch.bfloat16)
+    index, names = _write_sharded(tmp_path, list(torch.split(full, [1700, 1300, 2000])))
+    ids = torch.randint(0, 5000, (3, 997), generator=g)
+    got = {}
+    for threads in ("1", "16"):
+        monkeypatch.setenv("UNSLOTH_FROZEN_TABLE_READ_THREADS", threads)
+        stores = [FrozenTableStore.from_checkpoint(index, {"weight": names}, mode=mode) for mode in ("disk", "ram")]
+        assert all(s.read_threads == int(threads) for s in stores)
+        calls = []
+        real = fts._read_pool
+        monkeypatch.setattr(fts, "_read_pool", lambda n: calls.append(n) or real(n))
+        got[threads] = [s.gather(ids) for s in stores]
+        # Many 64 KiB chunks across three shards: the pool is used (only) when there are threads to use.
+        assert calls == ([] if threads == "1" else [16, 16])
+        pools = {id(real(16)) for _ in range(3)}
+        assert len(pools) == 1  # one pool, created once, shared by both tables
+        monkeypatch.setattr(fts, "_read_pool", real)
+        for s in stores:
+            s.close()
+    for a, b in zip(got["1"], got["16"]):
+        assert torch.equal(a, full[ids]) and torch.equal(b, full[ids])
