@@ -764,12 +764,12 @@ def _compute_module_sizes(model: nn.Module, hf_quantizer: Any = None) -> dict[st
             if isinstance(out, Mapping) and "" in out:
                 sizes = {k: int(v) for k, v in out.items()}
                 if complete:
-                    return _drop_tied_head_bytes(model, sizes)
+                    return _finish_sizes(model, hf_quantizer, sizes)
                 if fallback is None:
                     fallback = sizes
                 break
     if fallback is not None:
-        return _drop_tied_head_bytes(model, fallback)
+        return _finish_sizes(model, hf_quantizer, fallback)
     sizes: dict[str, int] = {}
     for name, tensor in list(model.named_parameters()) + list(model.named_buffers()):
         nbytes = tensor.numel() * tensor.element_size()
@@ -777,7 +777,43 @@ def _compute_module_sizes(model: nn.Module, hf_quantizer: Any = None) -> dict[st
         for i in range(len(parts) + 1):
             sizes[".".join(parts[:i])] = sizes.get(".".join(parts[:i]), 0) + nbytes
     sizes.setdefault("", 0)
-    return _drop_tied_head_bytes(model, sizes)
+    return _finish_sizes(model, hf_quantizer, sizes)
+
+
+def _mxfp4_scale_bytes(model: nn.Module, hf_quantizer: Any = None) -> tuple[dict[str, int], dict[str, int]]:
+    """MXFP4 expert stack scales as ``(counted, missing)`` ``{param name: bytes}``; they stay on the card when the
+    layer is swapped (``block_swap._place_companions``). transformers 4: ``*_scales`` params already in the sizes;
+    transformers 5 attaches them at load, so the 3D / 4D uint8 codes stand in (numel / 16 bytes)."""
+    if hf_quantizer is None or "mxfp4" not in type(hf_quantizer).__name__.lower():
+        return {}, {}
+    if getattr(getattr(hf_quantizer, "quantization_config", None), "dequantize", False):
+        return {}, {}
+    counted, missing = {}, {}
+    for mname, module in model.named_modules():
+        params = module._parameters
+        prefix = f"{mname}." if mname else ""
+        for name, p in params.items():
+            if p is None or p.dtype != torch.uint8:
+                continue
+            if name.endswith("_scales") and isinstance(params.get(name[:-len("_scales")] + "_blocks"), torch.Tensor):
+                counted[prefix + name] = p.numel() * p.element_size()
+            elif name in _EXPERT_STACK_NAMES and p.dim() in (3, 4) and f"{name}_scales" not in params:
+                missing[prefix + name] = p.numel() // 16
+    return counted, missing
+
+
+def _finish_sizes(model: nn.Module, hf_quantizer: Any, sizes: dict[str, int]) -> dict[str, int]:
+    """Tied head charged once, and the MXFP4 scales transformers 5 attaches only at load charged to their module."""
+    sizes = _drop_tied_head_bytes(model, sizes)
+    _, missing = _mxfp4_scale_bytes(model, hf_quantizer)
+    if missing:
+        sizes = dict(sizes)
+        for name, nbytes in missing.items():
+            parts = name.split(".")[:-1]
+            for i in range(len(parts) + 1):
+                key = ".".join(parts[:i])
+                sizes[key] = sizes.get(key, 0) + nbytes
+    return sizes
 
 
 def _drop_tied_head_bytes(model: nn.Module, sizes: dict[str, int]) -> dict[str, int]:
@@ -2723,12 +2759,17 @@ def plan_block_swap(
     first_name = {}
     for k, p in model.named_parameters():
         first_name.setdefault(id(p), k)
+    # MXFP4 scales stay resident when their layer swaps: neither freed nor held in a slot.
+    counted, missing = _mxfp4_scale_bytes(model, hf_quantizer)
+    scales = {**counted, **missing}
+    layer_scales = [sum(v for k, v in scales.items() if k.startswith(n + ".")) for n in names]
     layer_bytes = [
         max(0, sizes.get(n, 0)
             - sum(b.numel() * b.element_size() for b in layer.buffers())
             - sum(p.numel() * p.element_size() for p in layer.parameters()
-                  if len(owners[id(p)]) > 1 and first_name.get(id(p), "").startswith(n + ".")))
-        for n, layer in zip(names, layers)
+                  if len(owners[id(p)]) > 1 and first_name.get(id(p), "").startswith(n + "."))
+            - kept)
+        for n, layer, kept in zip(names, layers, layer_scales)
     ]
     total = sizes.get("", sum(layer_bytes))
     L = len(layers)
@@ -2783,6 +2824,8 @@ def plan_block_swap(
             )
             return ok, None
         excluded = [names[i] for i in swap_indices(L, n, placement)]
+        # Excluded layers' MXFP4 scales still land on the card, beside the slot pool.
+        pool += sum(layer_scales[i] for i in swap_indices(L, n, placement))
         # The slot pool lives on the head's card: accept a plan only if the head landed on the card charged.
         for pool_device in (reversed(devices) if n else devices[:1]):
             # plan_device_map applies the quantizer's haircut itself: hand it the raw budgets, the pool scaled to survive it.
