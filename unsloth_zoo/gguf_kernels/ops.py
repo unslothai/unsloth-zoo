@@ -24,7 +24,8 @@
 
 CUDA (and ROCm) run Triton kernels: a fused GEMV for one row, a fused dequant-in-GEMM tile kernel for few rows
 (and every grouped call). Below sm80 dense calls skip the tile kernel; grouped calls dequantize in chunks outside
-CUDA graph capture. Kill switches: ``UNSLOTH_GGUF_TRITON=0``, ``UNSLOTH_GGUF_FUSED=0``, ``UNSLOTH_GGUF_PRE_SM80_FUSED=1``."""
+CUDA graph capture; a multi-row GEMV takes 2 to 8 rows. Kill switches: ``UNSLOTH_GGUF_TRITON=0``,
+``UNSLOTH_GGUF_FUSED=0``, ``UNSLOTH_GGUF_PRE_SM80_FUSED=1``, ``UNSLOTH_GGUF_GEMV_ROWS=0`` (or a row cap)."""
 
 import os
 from typing import List, Optional
@@ -142,6 +143,23 @@ def _tensor_core_dot(index):
 
 def _fma_dot(device):
     return not _tensor_core_dot(device.index or 0) and not _env_on("UNSLOTH_GGUF_PRE_SM80_FUSED", "0")
+
+
+# Below sm80 only: tl.dot is CUDA-core FMA there. On L4 (sm89) this GEMV was 6% slower at 8 GRPO generations.
+# Never on ROCm: gfx1151 (Triton 3.6) returned wrong rows for float32 x and for Q4_1 at 2-4 rows.
+_GEMV_ROWS_ENV = os.environ.get("UNSLOTH_GGUF_GEMV_ROWS")
+_GEMV_ROWS_MAX = 8
+
+
+def _gemv_rows_max(device):
+    if is_rocm_torch():
+        return 0
+    if _GEMV_ROWS_ENV is not None and _GEMV_ROWS_ENV.strip():
+        try:
+            return max(int(_GEMV_ROWS_ENV), 0)
+        except ValueError:
+            pass
+    return _GEMV_ROWS_MAX if _fma_dot(device) else 0
 
 
 def _fused_max_rows(device, ggml_type):
@@ -470,6 +488,24 @@ def _gemv_launch(x1, packed, ggml_type, out, bias, N, K):
     return out
 
 
+_GEMV_ROWS_CFG = {4: (4, 4, 512, 4), 8: (8, 4, 256, 4)}
+
+
+def _gemv_rows_launch(x2, packed, ggml_type, out, bias, M, N, K):
+    qk, bs = GGML_BLOCK[ggml_type]
+    ROWS, BLOCK_N, values, warps = _GEMV_ROWS_CFG[4 if M <= 4 else 8]
+    values = values if qk >= 256 else min(values, 256)
+    grid = (-(-N // BLOCK_N), -(-M // ROWS))
+    _tk.gemv_rows_kernel[grid](
+        x2, packed, out, x2 if bias is None else bias, _table(x2.device), M, N, K, ggml_row_bytes(ggml_type, K),
+        x2.stride(0), out.stride(0),
+        TYPE = ggml_type, QK = qk, BS = bs, HAS_BIAS = bias is not None,
+        ROWS = ROWS, BLOCK_N = BLOCK_N, NB = max(1, values // qk), SPLIT = _gemv_split(ggml_type), num_warps = warps,
+        enable_fp_fusion = True,
+    )
+    return out
+
+
 def _bias_like(bias, x):
     return bias if bias is None or bias.dtype == x.dtype else bias.to(x.dtype)
 
@@ -505,8 +541,12 @@ def _linear_impl(x, packed, ggml_type, shape, bias, trans_b):
     x2 = x.reshape(-1, inner)
     M = x2.shape[0]
     gemv = M == 1 and trans_b
-    # tl.dot rounds float32 inputs to tf32: float32 activations use the GEMV or dequantize + matmul only.
-    if M > 0 and _fused_ok(x, ggml_type) and (gemv or (M <= _fused_max_rows(x.device, ggml_type) and x.dtype != torch.float32)):
+    # float32 activations take the one-row GEMV or dequantize + matmul only: tl.dot rounds them to tf32, and the
+    # multi-row GEMV returned wrong rows for them on T4 with Triton 3.6.
+    fused = M > 0 and _fused_ok(x, ggml_type)
+    half = x.dtype != torch.float32
+    rows = fused and half and not gemv and trans_b and M <= _gemv_rows_max(x.device)
+    if fused and (gemv or rows or (half and M <= _fused_max_rows(x.device, ggml_type))):
         try:
             x2 = x2.contiguous()
             # The kernels read the bias at unit stride: a strided view (bias[::2]) would add the wrong elements.
@@ -516,6 +556,8 @@ def _linear_impl(x, packed, ggml_type, shape, bias, trans_b):
             with torch.cuda.device(x.device):
                 if gemv:
                     _gemv_launch(x2, packed, ggml_type, out, bias, N, K)
+                elif rows:
+                    _gemv_rows_launch(x2, packed, ggml_type, out, bias, M, N, K)
                 else:
                     _mm_launch(x2, packed, ggml_type, out, bias, None, M, outer, inner, 1, N, trans_b, False)
             return out.reshape(*lead, outer)

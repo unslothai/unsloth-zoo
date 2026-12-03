@@ -39,8 +39,8 @@ def _ref(x, packed, ggml_type, bias):
     return x.float() @ w.t() + bias.float()
 
 
-@pytest.mark.parametrize("M", [1, 3])
-def test_cpu_fused_routes_get_a_contiguous_bias(monkeypatch, M):
+@pytest.mark.parametrize("M, rows_cap", [(1, 0), (3, 0), (3, 8)], ids = ["gemv", "tile", "rows"])
+def test_cpu_fused_routes_get_a_contiguous_bias(monkeypatch, M, rows_cap):
     seen = []
 
     def emulate(x2, packed, ggml_type, out, bias):
@@ -56,6 +56,8 @@ def test_cpu_fused_routes_get_a_contiguous_bias(monkeypatch, M):
     monkeypatch.setattr(
         gguf_ops, "_mm_launch", lambda x2, p, t, out, bias, *a: emulate(x2, p, t, out, bias)
     )
+    monkeypatch.setattr(gguf_ops, "_gemv_rows_max", lambda device: rows_cap)
+    monkeypatch.setattr(gguf_ops, "_gemv_rows_launch", lambda x2, p, t, out, bias, *a: emulate(x2, p, t, out, bias))
     packed = random_packed(T.Q8_0, N, K, special = False)
     x = torch.randn(M, K, dtype = torch.float16)
     store = torch.arange(2 * N, dtype = torch.float16)
