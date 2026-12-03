@@ -324,7 +324,11 @@ def _tied_embedding_link(model, head_weight, input_ids, inputs_embeds):
         return None
     if head_weight is None or not head_weight.requires_grad or not head_weight.is_leaf or head_weight.is_sparse:
         return None
-    embed = model.get_input_embeddings() if hasattr(model, "get_input_embeddings") else None
+    # Composite (vision) models need input_ids, e.g. Qwen3.5 M-RoPE positions come from input_ids + image_grid_thw.
+    config = getattr(model, "config", None)
+    if config is not None and getattr(config, "get_text_config", lambda: config)() is not config:
+        return None
+    embed =model.get_input_embeddings() if hasattr(model, "get_input_embeddings") else None
     if type(embed) is not torch.nn.Embedding or embed.weight is not head_weight or "forward" in vars(embed):
         return None
     if embed.max_norm is not None or embed.scale_grad_by_freq or embed.sparse or input_ids.dtype not in (torch.long, torch.int):
