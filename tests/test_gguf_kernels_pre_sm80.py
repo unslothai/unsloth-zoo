@@ -134,6 +134,8 @@ def test_rocm_keeps_its_routes(spoof, monkeypatch):
     monkeypatch.setattr(gguf_ops, "is_rocm_torch", lambda *a, **k: True)
     x, packed, shape = _dense(4)
     assert _route(calls, lambda: gguf_linear(x, packed, T.Q4_K, shape)) == {"mm": 1, "gemv": 0, "rows": 0, "deq": 0}
+    monkeypatch.setattr(gguf_ops, "_GEMV_ROWS_ENV", "8")  # the env opt-in does not reach ROCm
+    assert _route(calls, lambda: gguf_linear(x, packed, T.Q4_K, shape)) == {"mm": 1, "gemv": 0, "rows": 0, "deq": 0}
 
 
 def test_sm75_gemv_rows_respects_the_other_switches(spoof, monkeypatch):

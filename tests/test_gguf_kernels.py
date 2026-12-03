@@ -159,8 +159,9 @@ def test_fused_linear_vs_fp64(ggml_type, M):
     assert ok_b
 
 
-# The multi-row GEMV is a Triton kernel: without Triton (AMD's Windows torch wheels) every linear takes the torch path.
-triton_kernels = pytest.mark.skipif(not gguf_ops._HAS_TRITON, reason = "needs Triton")
+# The multi-row GEMV is CUDA only: never routed on ROCm (wrong float32 / Q4_1 rows on gfx1151), and without Triton
+# (AMD's Windows torch wheels) every linear takes the torch path.
+triton_kernels = pytest.mark.skipif(not gguf_ops._HAS_TRITON or bool(torch.version.hip), reason = "CUDA Triton only")
 
 
 @pytest.fixture

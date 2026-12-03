@@ -148,11 +148,14 @@ def _fma_dot(device):
 
 
 # Below sm80 only: tl.dot is CUDA-core FMA there. On L4 (sm89) this GEMV was 6% slower at 8 GRPO generations.
+# Never on ROCm: gfx1151 (Triton 3.6) returned wrong rows for float32 x and for Q4_1 at 2-4 rows.
 _GEMV_ROWS_ENV = os.environ.get("UNSLOTH_GGUF_GEMV_ROWS")
 _GEMV_ROWS_MAX = 8
 
 
 def _gemv_rows_max(device):
+    if is_rocm_torch():
+        return 0
     if _GEMV_ROWS_ENV is not None and _GEMV_ROWS_ENV.strip():
         try:
             return max(int(_GEMV_ROWS_ENV), 0)
