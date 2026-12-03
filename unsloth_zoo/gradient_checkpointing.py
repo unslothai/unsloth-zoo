@@ -2173,6 +2173,9 @@ class UnslothCheckpointFunction(torch.autograd.Function):
         # that never takes the offload branch below.
         ctx._saved_metadata = (None, None, None, None, None, None, None,)
         use_gpu_buffer = False
+        # A checkpoint nested in a recompute must not offload: the outer recompute input views GPU_BUFFERS,
+        # which this offload would resize and its backward overwrite; it would also restart OFFLOAD_GENERATION.
+        nested_in_recompute = in_gradient_checkpoint_recompute()
 
         for i, arg in enumerate(args):
             if torch.is_tensor(arg):
@@ -2189,7 +2192,7 @@ class UnslothCheckpointFunction(torch.autograd.Function):
                 # positionally by _bind_checkpoint_kwargs.
                 if arg.requires_grad: ctx._requires_gradient = True
 
-                if i == 0 and arg.requires_grad:
+                if i == 0 and arg.requires_grad and not nested_in_recompute:
                     global FIRST_PASS
                     global LAST_GC_INDEX
                     if FIRST_PASS:
@@ -2316,11 +2319,9 @@ class UnslothCheckpointFunction(torch.autograd.Function):
                         ctx._saved_metadata = (new_size, shape, CPU_INDEX, device_index, MAIN_STREAM, EXTRA_STREAM, buffer_slot,)
                         ctx._saved_dtype = arg.dtype
                         ctx._store_dtype = store_dtype
-                        # Prefetch only follows records made by a top level forward of this graph.
-                        ctx._offload_generation = None if in_gradient_checkpoint_recompute() else OFFLOAD_GENERATION
+                        ctx._offload_generation = OFFLOAD_GENERATION
                         while len(OFFLOAD_SLOT_META) <= CPU_INDEX: OFFLOAD_SLOT_META.append(None)
-                        OFFLOAD_SLOT_META[CPU_INDEX] = None if ctx._offload_generation is None else \
-                            (OFFLOAD_GENERATION, device_index, buffer_slot, new_size, shape, store_dtype)
+                        OFFLOAD_SLOT_META[CPU_INDEX] = (OFFLOAD_GENERATION, device_index, buffer_slot, new_size, shape, store_dtype)
                         ctx._cpu_slot = lease
                         CPU_INDEX += 1
                         tensor_inputs.append(None)
