@@ -54,3 +54,40 @@ def test_released_dot_scale_companion_is_found_and_dropped(tmp_path, block_size)
     assert drop == ["model.layers.1.engram.embed.scale"]
     assert ".scale" in _FP8_SCALE_SUFFIXES
     assert key in _fp8_scale_key_weight_bases("model.layers.1.engram.embed.scale")
+
+
+def test_cross_shard_released_scales_dropped_and_unrelated_scales_kept(tmp_path):
+    from collections import defaultdict
+
+    from unsloth_zoo.saving_utils import (
+        _collect_fp8_weight_keys, _drop_resolved_fp8_scales_after_rewrite, _merge_and_overwrite_lora_fp8,
+    )
+
+    real = torch.randn(64, 96)
+    blocks = real.view(2, 32, 3, 32)
+    s = torch.exp2(torch.ceil(torch.log2(blocks.abs().amax((1, 3)).clamp_min(1e-12) / 448.0)))
+    wkv = (blocks / s[:, None, :, None]).clamp(-448, 448).to(torch.float8_e4m3fn).view(64, 96)
+    wkv_want = (wkv.float().view(2, 32, 3, 32) * s[:, None, :, None]).view(64, 96)
+    emb, emb_scale, emb_want = _table()
+    files = ["model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors"]
+    save_file({"layers.3.attn.wkv.weight": wkv, "layers.1.engram.embed.weight": emb,
+               "layers.1.engram.embed.scale": emb_scale}, str(tmp_path / files[0]), metadata={"format": "pt"})
+    # FP4 experts (I8 + e8m0 .scale) and a float32 *_scale are not FP8 companions.
+    save_file({"layers.3.attn.wkv.scale": s.to(torch.float8_e8m0fnu),
+               "layers.3.ffn.experts.0.w1.weight": torch.zeros(64, 32, dtype=torch.int8),
+               "layers.3.ffn.experts.0.w1.scale": torch.ones(64, 2).to(torch.float8_e8m0fnu),
+               "layers.3.hc_attn_scale": torch.ones(3)}, str(tmp_path / files[1]), metadata={"format": "pt"})
+    pre = _collect_fp8_weight_keys(str(tmp_path), files)
+    for fn in files:
+        _merge_and_overwrite_lora_fp8(str(tmp_path), fn, defaultdict(lambda: None), torch.bfloat16,
+                                      "DeepseekV4ForCausalLM", weight_block_size=[32, 32])
+    _drop_resolved_fp8_scales_after_rewrite(str(tmp_path), files, pre)
+    out = {}
+    for fn in files:
+        with safe_open(str(tmp_path / fn), "pt") as f:
+            out.update({k: f.get_tensor(k) for k in f.keys()})
+    assert torch.equal(out["layers.3.attn.wkv.weight"], wkv_want.bfloat16())
+    assert torch.equal(out["layers.1.engram.embed.weight"], emb_want.bfloat16())
+    assert "layers.3.attn.wkv.scale" not in out and "layers.1.engram.embed.scale" not in out
+    assert out["layers.3.ffn.experts.0.w1.weight"].dtype == torch.int8
+    assert {"layers.3.ffn.experts.0.w1.scale", "layers.3.hc_attn_scale"} <= set(out)
