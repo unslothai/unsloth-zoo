@@ -940,9 +940,10 @@ def _load_msvc_environment():
         if not os.path.isfile(call.split('"')[1]):
             continue
         try:
-            # /u: UTF-16 `set` output, so non-ASCII PATH entries survive.
+            # /u: UTF-16 `set` output, so non-ASCII PATH entries survive. VSCMD_SKIP_SENDTELEMETRY: else vctip.exe
+            # outlives cmd holding our inherited pipes, hanging piped launchers.
             done = subprocess.run(f'cmd /d /u /s /c "{call} >nul 2>&1 && set"', capture_output = True,
-                                  timeout = 120, **hidden)
+                                  timeout = 120, env = {**os.environ, "VSCMD_SKIP_SENDTELEMETRY": "1"}, **hidden)
         except Exception:
             continue
         if done.returncode != 0:
