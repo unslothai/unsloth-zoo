@@ -43,7 +43,7 @@ from unsloth_zoo.device_type import DEVICE_TYPE
 from unsloth_zoo.fused_losses import chunked_logprob as _chunked_logprob
 from unsloth_zoo.fused_losses.stable_softmax import smoothed_nll, cross_entropy_rows
 from unsloth_zoo.fused_losses.packed_head import (
-    lm_head_weight_meta, packed_head_ce_loss, packed_head_supports, packed_lm_head,
+    lm_head_weight_meta, packed_head_ce_loss, packed_head_supports, packed_lm_head, _scale_grad,
 )
         
 
@@ -1152,9 +1152,10 @@ class _ModuleHeadChunkedCE(torch.autograd.Function):
         grad_hidden = None
         if ctx.need_h:
             grad_hidden = saved.pop(0)
-            grad_hidden = grad_hidden * factor.to(grad_hidden.device).to(grad_hidden.dtype)
-        grads = [None if g is None else (g * factor.to(g.device)).to(dtype) for g, dtype in zip(saved, ctx.dtypes)]
+            grad_hidden = _scale_grad(grad_hidden, factor, grad_hidden.dtype)
+        grads = [None if g is None else _scale_grad(g, factor, dtype) for g, dtype in zip(saved, ctx.dtypes)]
         return (grad_hidden, None, None, None, None, None, None, None, *grads)
+
 
 
 def _module_head_chunked_ce(lm_head, vocab_size, hidden_states, targets, n_items, scaling, kwargs):
