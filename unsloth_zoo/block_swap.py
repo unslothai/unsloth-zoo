@@ -2879,6 +2879,10 @@ class BlockSwap:
         """Make layer `idx` resident for code that bypasses the forward hooks (fast decode)."""
         i = self.pos.get(idx, -1)
         if 0 <= i < len(self.blocks):
+            tier = getattr(self, "_disk_tier", None)
+            if tier is not None:
+                # As in _enter: else each disk read only starts when its own layer blocks on it.
+                tier.pump()
             b = self.blocks[i]
             self._fetch(b, steal = True)
             b.wait()
