@@ -436,7 +436,7 @@ def chunked_hidden_states_selective_log_softmax_recompute(
             logsumexp = torch.logaddexp(lse_others, selected)
             if with_entropy:
                 # -sum(p * log p) on log p = z - logsumexp: logsumexp - sum(p * z) cancels badly.
-                # Clamped: a -inf logit (-inf head bias) has p = 0 and adds 0, not 0 * -inf = NaN.
+                # -inf logit: p = 0 times a clamped log p is 0, not NaN.
                 log_p = (logits - logsumexp.unsqueeze(-1)).clamp(min = torch.finfo(torch.float32).min)
                 entropy = -(torch.exp(log_p) * log_p).sum(-1)
             else:
@@ -2202,7 +2202,7 @@ class _RawLogitsEntropy(torch.autograd.Function):
         step = max(1, (1 << 26) // max(int(V), 1))
         for lo in range(0, flat.shape[0], step):
             log_p = torch.log_softmax(flat[lo : lo + step].to(torch.float32) / temperature, dim = -1)
-            # A -inf logit (masked token) has p = 0: clamping its log p to the fp32 minimum makes 0 * log p = 0, not NaN.
+            # -inf logit: p = 0 times a clamped log p is 0, not NaN.
             log_p.clamp_(min = _FP32_MIN)
             out[lo : lo + step] = -(log_p.exp() * log_p).sum(-1)
             del log_p
@@ -5127,7 +5127,6 @@ def grpo_accumulated_loss(
                 step = max(1, (1 << 26) // max(int(flat.shape[-1]), 1))
                 for lo in range(0, flat.shape[0], step):
                     log_p = torch.log_softmax(flat[lo : lo + step].to(torch.float32) / temperature, dim = -1)
-                    # -inf logits: p = 0 contributes 0, not 0 * -inf = NaN.
                     log_p.clamp_(min = torch.finfo(torch.float32).min)
                     out[lo : lo + step] = -(log_p.exp() * log_p).sum(-1)
                     del log_p

@@ -1100,7 +1100,7 @@ def _torch_forward(x, bias, tgt, inv_t, scale, cap, exact, want, top1_dtype = No
     if want_ent or want_lssp:
         logp_all = (z - lse.unsqueeze(-1)).scatter(-1, tc, (lpt + torch.where(valid, zero, zt - lse)).unsqueeze(-1))
     if want_ent:
-        # A -inf logit has p = 0: its clamped log p gives 0 * log p = 0, not NaN (lssp below is unchanged by it).
+        # -inf logit: p = 0 times a clamped log p is 0, not NaN (lssp unchanged).
         logp_all.clamp_(min = torch.finfo(logp_all.dtype).min)
         out["ent"] = (-(logp_all.exp() * logp_all).sum(-1)).float()
     if want_sum:
@@ -1134,7 +1134,7 @@ def _torch_dz(x, bias, tgt, lse, lpt, inv_t, scale, cap, coef_row, smooth_keep, 
     dzt = coef * (torch.expm1(lp) + (1.0 - smooth_keep - smooth_each))
     if ge is not None:
         gev = torch.where(valid, ge.to(sd), torch.zeros_like(ge, dtype = sd))
-        lpz = (z - lse.to(sd).unsqueeze(-1)).clamp(min = torch.finfo(sd).min)  # -inf logit: p = 0 times a finite value
+        lpz = (z - lse.to(sd).unsqueeze(-1)).clamp(min = torch.finfo(sd).min)
         dz = dz - gev.unsqueeze(-1) * p * (lpz + ent.to(sd).unsqueeze(-1))
         dzt = dzt - gev * torch.exp(lp) * (lp + ent.to(sd))
     inside = valid & (tgt >= col0) & (tgt < col0 + z.shape[-1])
