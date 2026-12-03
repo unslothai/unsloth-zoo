@@ -1041,7 +1041,7 @@ def compile_cpu_layers(model, explicit = False):
 
 
 def _cpu_compile_wanted(model):
-    """"explicit" for UNSLOTH_CPU_COMPILE=1, "auto" for the checked dense architectures, None otherwise, on Windows,
+    """"explicit" for UNSLOTH_CPU_COMPILE=1, "auto" for the checked dense architectures, None otherwise, on Windows x64,
     for quantized models or UNSLOTH_CPU_COMPILE=0."""
     value = os.environ.get("UNSLOTH_CPU_COMPILE", "").strip().lower()
     if value in ("1", "true", "yes", "on"):
@@ -1064,8 +1064,10 @@ def _cpu_compile_wanted(model):
 
 
 def _windows_host():
-    """MSVC-built compiled layers made LoRA steps slower on Windows, so auto mode stays eager there."""
-    return sys.platform == "win32"
+    """Compiled LoRA steps measured slower on Windows x64 but faster on Windows on Arm, which takes the gate like Linux.
+    cpu_machine() reads the interpreter build: an emulated x64 Python on Arm keeps the x64 rule."""
+    from .runtime import cpu_machine
+    return sys.platform == "win32" and cpu_machine() != "arm64"
 
 
 def _dense_decoder(model, text):
