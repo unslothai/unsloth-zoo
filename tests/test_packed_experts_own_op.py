@@ -572,7 +572,7 @@ def test_cpu_fallback_one_window_returns_the_gemm_output(monkeypatch, transpose_
 
 
 class _ToyCachingGemm(_ToyOwnGemm):
-    """Keeps state on the stack across calls (as a GGUF stack keeps its fp16 lift bounds); counts the rebuilds."""
+    """Caches on the stack across calls, like a GGUF stack's fp16 lift bounds."""
 
     def packed_grouped_mm(self, x, counts, transpose_b):
         cache = self.__dict__.setdefault("_toy_cache", {})

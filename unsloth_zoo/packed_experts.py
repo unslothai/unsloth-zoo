@@ -887,8 +887,7 @@ def _own_op_impl(inputs, codes, scales, glob, counts, key, meta, rows, cols, tra
     # autocast and a compiled one does not, so keep it off here for both to compute the same products.
     with torch.no_grad(), _autocast_off(inputs.device.type):
         if _is_the_stack(codes, scales, glob, key, meta):
-            # Eager calls, their backward and Inductor at run time pass the stack itself: run it as is, so what it
-            # caches across calls (a GGUF stack's fp16 lift bounds, one full decode) is computed once, not per call.
+            # Run the stack itself so its cross-call caches (GGUF fp16 lift bounds: one full decode) survive.
             param = codes
         else:
             if type(codes) is not torch.Tensor:
