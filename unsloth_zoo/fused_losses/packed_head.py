@@ -154,8 +154,14 @@ class _PackedHeadCE(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output):
         grad, scale = ctx.saved_tensors
-        factor = (grad_output.detach().float().reshape(()) / scale).to(grad.dtype)
-        return grad * factor, None, None, None, None, None, None, None, None, None
+        # In float32: a loss scaled by a GradScaler this function was not told about (grad_output 65536, scale 1)
+        # gives a factor past float16's 65504, which cast first turns every gradient into inf / nan.
+        factor = grad_output.detach().float().reshape(()) / scale
+        if grad.dtype == torch.float16:
+            grad = (grad.float() * factor).to(grad.dtype)
+        else:
+            grad = grad * factor.to(grad.dtype)
+        return grad, None, None, None, None, None, None, None, None, None
 
 
 @torch.compiler.disable

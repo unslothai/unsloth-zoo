@@ -1152,9 +1152,21 @@ class _ModuleHeadChunkedCE(torch.autograd.Function):
         grad_hidden = None
         if ctx.need_h:
             grad_hidden = saved.pop(0)
-            grad_hidden = grad_hidden * factor.to(grad_hidden.device).to(grad_hidden.dtype)
-        grads = [None if g is None else (g * factor.to(g.device)).to(dtype) for g, dtype in zip(saved, ctx.dtypes)]
+            if grad_hidden.dtype == torch.float16:
+                grad_hidden = _scale_grad(grad_hidden, factor, grad_hidden.dtype)
+            else:
+                grad_hidden = grad_hidden * factor.to(grad_hidden.device).to(grad_hidden.dtype)
+        grads = [None if g is None else _scale_grad(g, factor, dtype) for g, dtype in zip(saved, ctx.dtypes)]
         return (grad_hidden, None, None, None, None, None, None, None, *grads)
+
+
+def _scale_grad(grad, factor, dtype):
+    """grad * factor in float32 when either side is float16: a loss scaled by a GradScaler the loss was not told
+    about (grad_output 65536, scale 1) gives a factor past float16's 65504, so casting it first gives inf / nan."""
+    factor = factor.to(grad.device)
+    if torch.float16 in (grad.dtype, dtype):
+        return (grad.float() * factor).to(dtype)
+    return (grad * factor).to(dtype)
 
 
 def _module_head_chunked_ce(lm_head, vocab_size, hidden_states, targets, n_items, scaling, kwargs):
