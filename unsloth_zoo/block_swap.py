@@ -709,10 +709,8 @@ def _swappable(module):
 
 
 def _own_storage(t):
-    """`t` (a view into a host arena) over a storage of its own covering only its bytes, without copying them.
-    The arena holds every swapped weight in one byte buffer, and torch.save writes a view's whole storage and refuses
-    two views of one storage as different dtypes (a packed uint8 weight beside a bf16 norm); safetensors and
-    save_pretrained then also see no tensor sharing. The numpy array in between keeps the arena alive."""
+    """`t` (a host-arena view) over its own storage, covering only its bytes and no copy: torch.save would otherwise
+    write the whole arena and refuse views of one storage with different dtypes; safetensors would see the sharing."""
     if t.device.type != "cpu" or t.numel() == 0 or not t.is_contiguous():
         return t
     try:
@@ -1323,7 +1321,6 @@ def offload_active():
 
 
 def _swapped_blocks_of(params):
-    """(controller, block) for every live swapped block holding one of `params`."""
     ids = {id(p) for p in params}
     if not ids:
         return []
@@ -1332,9 +1329,7 @@ def _swapped_blocks_of(params):
 
 @contextmanager
 def swapped_weights_resident(module):
-    """For code reading `module`'s weights directly rather than through a forward or state_dict (an export
-    dequantizing a base layer): the swapped block holding them is fetched onto its card for the duration and released
-    after, so only that block's weights are ever added to the card. A no-op without offload_layers."""
+    """Fetch the swapped blocks holding `module`'s weights for direct reads; no-op without offload_layers."""
     held = []
     try:
         for sw, b in _swapped_blocks_of(module.parameters()):
@@ -1350,9 +1345,7 @@ def swapped_weights_resident(module):
 
 
 def remove_block_swaps(model):
-    """Uninstall every live offload_layers controller holding `model`'s weights, restoring them to their cards. For
-    in-place rewrites of the frozen weights (merge_and_unload re-quantizing each merged weight onto the card as a new
-    parameter), which a swapped layer cannot hold. Returns how many were removed."""
+    """Uninstall offload_layers controllers holding `model`'s weights, so merge_and_unload can add new parameters."""
     found = {id(sw): sw for sw, _ in _swapped_blocks_of(model.parameters())}
     for sw in found.values():
         sw.remove()
@@ -2533,9 +2526,7 @@ class BlockSwap:
             x.register_hook(_opaque(peak))
 
     def _hook_state(self, i, layer):
-        # Evicted weights are empty: state_dict must read the host copy, and load_state_dict must write it. The load
-        # hook sits on each module holding a swapped weight, so loading that module alone is covered too (PEFT
-        # wrapping a Linear after install keeps the module).
+        # Evicted weights are empty: state_dict reads the host copy, load writes it; load hooks sit on each module.
         self.handles.append(layer._register_state_dict_hook(self._state_dict(i)))
         for m in layer.modules():
             if any(p is not None and id(p) in self.blocks[i].index for p in m._parameters.values()):
@@ -2548,7 +2539,6 @@ class BlockSwap:
             left = getattr(_ADAPTER_SAVE, "left", None)
             host = None if (b.compressed() or b.disk is not None) else b.host
             use_placeholders = left is not None and host is None
-            # One exported tensor per weight, so every alias of a weight is the same tensor.
             own = {}
             for name, p in module.named_parameters(remove_duplicate = False):
                 idx = b.index.get(id(p))
@@ -2567,9 +2557,8 @@ class BlockSwap:
 
     def _load_state_dict(self, i):
         def hook(module, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs):
-            # A swapped weight is a 0-element placeholder (evicted) or a slot view the next eviction drops (resident):
-            # a plain load would refuse the first and lose the second. Write the authoritative host copy (and the
-            # live slot) instead, then hand torch the parameter itself so its own copy is a no-op.
+            # A plain load refuses evicted placeholders, and a write into a resident slot is lost at its next eviction:
+            # write the host copy and the live slot instead, then hand torch `p` so its own copy is a no-op.
             if i >= len(self.blocks):
                 return
             b = self.blocks[i]
@@ -2596,8 +2585,6 @@ class BlockSwap:
                         if b.resident and p.numel() == shape.numel():
                             p.data.copy_(value)
                 else:
-                    # Compressed or on disk: rewriting the encoded region in place is not supported. A load of the
-                    # weights the model already holds (resuming the same checkpoint) still succeeds.
                     if stored is None:
                         stored = b.host_views()
                     same = stored[idx]

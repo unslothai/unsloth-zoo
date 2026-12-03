@@ -14,9 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""offload_layers state_dict / load_state_dict / export reads against the host copy, on CPU: real _Block.pack into one
-shared host arena and the real hooks, with the CUDA-only parts (streams, events, slots) left out."""
-
 import importlib.util
 import io
 import os
@@ -45,7 +42,6 @@ _CPU = torch.device("cpu")
 class _Proj(nn.Module):
     def __init__(self):
         super().__init__()
-        # A packed weight (NF4 / packed GGUF bytes) beside a floating bias.
         self.weight = nn.Parameter(torch.randint(0, 255, (64,), dtype = torch.uint8), requires_grad = False)
         self.bias = nn.Parameter(torch.randn(8, dtype = torch.bfloat16), requires_grad = False)
 
@@ -72,7 +68,6 @@ def _block(layer, arena, used):
 
 
 def _swapped(n = 2, seed = 0):
-    """n layers packed back to back into one host arena (as _pack_registered does), hooks installed as BlockSwap does."""
     torch.manual_seed(seed)
     layers = nn.ModuleList([_Layer() for _ in range(n)])
     ref = {k: v.clone() for k, v in layers.state_dict().items()}
@@ -93,7 +88,6 @@ def _evict(b):
 
 
 def _refetch(b):
-    # What a fetch does: the host copy into a fresh slot, the weights rebound to it.
     for p, h in zip(b.params, b.host):
         p.data = h.clone()
     b.resident = True
@@ -115,7 +109,6 @@ def test_torch_save_round_trips_blocks_mixing_dtypes_in_one_arena():
     assert set(back) == set(ref)
     for k, v in ref.items():
         assert back[k].dtype == v.dtype and torch.equal(back[k], v), k
-    # No copy: the exported tensors still read the host arena.
     for i, b in enumerate(sw.blocks):
         assert sd[f"{i}.proj.weight"].data_ptr() == b.host[b.index[id(layers[i].proj.weight)]].data_ptr()
 
@@ -126,7 +119,6 @@ def test_torch_save_of_one_swapped_weight_writes_only_its_bytes():
         _evict(b)
     buf = io.BytesIO()
     torch.save({"norm": layers.state_dict()["1.norm"]}, buf)
-    # Not the whole 64 KiB arena the view lives in.
     assert buf.getbuffer().nbytes < 4096
 
 
@@ -166,7 +158,6 @@ def test_full_load_into_evicted_blocks_updates_every_weight():
     params = [id(p) for p in layers.parameters()]
     new = _perturbed(ref)
     layers.load_state_dict(new)
-    # Still the swapped parameters, still evicted.
     assert [id(p) for p in layers.parameters()] == params
     assert all(p.numel() == 0 for p in layers.parameters())
     sd = layers.state_dict()
@@ -205,8 +196,6 @@ def test_wrong_shape_is_reported_against_the_real_shape():
 
 
 class _Stored:
-    """A block kept compressed (or on disk): no raw host copy, weights read back through host_views."""
-
     def __init__(self, b, disk):
         self.__dict__.update({k: getattr(b, k) for k in ("params", "index", "sig", "empties", "resident")})
         self.saved = [h.clone() for h in b.host]
@@ -262,7 +251,6 @@ def test_export_reads_fetch_only_the_block_holding_the_module_then_release_it():
             assert mine.resident and not theirs.resident
         assert (mine.fetched, mine.released, mine.resident) == (1, 1, False)
         assert theirs.fetched == 0 and theirs.released == 0
-        # A block already resident (the running layer) is left resident.
         mine.resident = True
         with _bs.swapped_weights_resident(lin):
             pass
