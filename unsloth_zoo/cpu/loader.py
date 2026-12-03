@@ -1038,8 +1038,13 @@ def _cpu_compile_wanted(model):
 
 
 def _windows_host():
-    """MSVC-built compiled layers made LoRA steps slower on Windows, so auto mode stays eager there."""
-    return sys.platform == "win32"
+    """MSVC-built compiled layers made LoRA steps slower on Windows x64 (EPYC 9V74), so auto mode stays eager there.
+    Windows on Arm is left to the compile gate: on an RTX Spark N1X (ARM64 MSVC) compiled Qwen3-0.6B LoRA steps
+    took 14.6% less time than eager (3 repeats, eager spread 6.6%) and Gemma 3 270M matched eager."""
+    if sys.platform != "win32":
+        return False
+    import platform
+    return platform.machine().lower() not in ("arm64", "aarch64")
 
 
 def _dense_decoder(model, text):
