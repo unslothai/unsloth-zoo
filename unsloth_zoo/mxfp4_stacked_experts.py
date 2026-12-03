@@ -506,10 +506,10 @@ def _lora_delta(experts, name, inputs, ends_device):
     lora = take_moe_lora_stash(experts, name)
     if lora is None:
         return None
-    first, second, scaling = lora[0], lora[1], lora[2]
-    return _apply_lora_grouped_mm(
-        inputs.to(first.dtype), first, second, ends_device, scaling,
-    ).to(inputs.dtype)
+    # Rows' dtype, as moe_utils does: upcasting rows to fp32 saved an fp32 copy for backward; masters still get fp32 grads.
+    dtype = inputs.dtype
+    first, second, scaling = lora[0].to(dtype), lora[1].to(dtype), lora[2]
+    return _apply_lora_grouped_mm(inputs, first, second, ends_device, scaling).to(dtype)
 
 
 class _ExpertView:
