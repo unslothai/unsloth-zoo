@@ -2803,8 +2803,7 @@ def test_remove_unwraps_a_swap_wrapper_under_routing_replay():
 
 
 def test_post_hook_skips_the_swap_under_a_routing_replay_wrapper():
-    # Regression: replay wraps the swap's checkpoint wrapper when the swap wrapped first; _post missed it and ran
-    # _leave a second time, re-marking released blocks pending and (reentrant) queueing extra end-of-step calls.
+    # Replay wrapping the swap's wrapper made _post run _leave twice.
     from unsloth_zoo.routing_replay import _wrap_checkpoint_funcs
 
     def run(reentrant, replay):
@@ -2816,7 +2815,7 @@ def test_post_hook_skips_the_swap_under_a_routing_replay_wrapper():
         sw._leave = lambda i, m, o: (leaves.__setitem__(i, leaves[i] + 1), leave(i, m, o))[1]
         sw._end_step = lambda: (ends.__setitem__(0, ends[0] + 1), end())[1]
         h = torch.ones(2, 4, requires_grad = True)
-        for layer in layers:   # the swap wraps every layer's checkpoint first
+        for layer in layers:
             h = layer(h)
         h.sum().backward()
         if replay:

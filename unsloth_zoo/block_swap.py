@@ -2342,8 +2342,7 @@ class BlockSwap:
         return moved
 
     def _owns_checkpoint(self, fn):
-        """Whether `fn` is our checkpoint wrapper, or wraps it (routing replay's _RecordingCheckpoint goes on top
-        when the swap wrapped the layer first)."""
+        # Routing replay's _RecordingCheckpoint may sit on top of ours.
         while fn is not None:
             if getattr(fn, "_unsloth_block_swap", None) is self:
                 return True
@@ -2352,8 +2351,7 @@ class BlockSwap:
 
     def _post(self, i):
         def hook(module, args, output):
-            # The swap already ran inside the checkpoint (run_in_checkpoint): a second _leave would mark the
-            # released block pending again and, reentrant, queue another end-of-step.
+            # run_in_checkpoint already left; a second _leave re-marks the block pending.
             if _checkpoints_in_forward(module) and self._owns_checkpoint(
                     getattr(module, "_gradient_checkpointing_func", None)):
                 return output
