@@ -78,9 +78,11 @@ def packed_head_supports(kwargs):
 def _vocab_chunk(n_rows, vocab_size, hidden_size, dtype, device):
     if _VOCAB_CHUNK > 0:
         return max(1, min(_VOCAB_CHUNK, vocab_size))
-    budget = _chunked_logprob._default_chunk_gb(device) * (1024 ** 3)
-    # Per vocabulary column: three float32 [rows] buffers (logits, exp, a temporary) and the decoded row.
-    per_column = 12 * max(int(n_rows), 1) + hidden_size * torch.empty((), dtype = dtype).element_size()
+    # A quarter of the dense chunked CE's logits budget, so this loss never needs more scratch than the dense one.
+    budget = _chunked_logprob._default_chunk_gb(device) * (1024 ** 3) / 4
+    size = torch.empty((), dtype = dtype).element_size()
+    # Per vocabulary column: float32 logits and the low precision exp per row, the decoded row and its decode scratch.
+    per_column = (4 + size) * max(int(n_rows), 1) + (size + 4) * hidden_size
     chunk = int(budget // per_column)
     if chunk >= 256:
         chunk = chunk // 256 * 256
