@@ -14,9 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Routing replay on Gemma 4 (Gemma4TextRouter: softmax probs, renormalised top-k times per_expert_scale) and
-DeepSeek-V4 routers (sqrt(softplus) scores with a score correction bias and routed_scaling_factor). The routers are
-copies of the transformers ones, so this runs on any transformers. CPU only."""
+"""Routing replay on local copies of the Gemma 4 and DeepSeek-V4 routers, so any transformers version works."""
 
 from types import SimpleNamespace
 
@@ -41,8 +39,6 @@ def replay(monkeypatch):
 
 
 class Gemma4TextRouter(torch.nn.Module):
-    """transformers Gemma4TextRouter.forward (norm without scale, then proj, fp32 softmax, top-k, renorm, scale)."""
-
     def __init__(self):
         super().__init__()
         self.proj = torch.nn.Linear(HIDDEN, NUM_EXPERTS, bias = False)
@@ -66,8 +62,6 @@ class SqrtSoftplusActivation(torch.nn.Module):
 
 
 class DeepseekV4TopKRouter(torch.nn.Module):
-    """transformers DeepseekV4TopKRouter.forward (scoring_func sqrtsoftplus)."""
-
     def __init__(self, scale = 1.5):
         super().__init__()
         self.top_k = TOP_K
@@ -75,7 +69,7 @@ class DeepseekV4TopKRouter(torch.nn.Module):
         self.weight = torch.nn.Parameter(torch.randn(NUM_EXPERTS, HIDDEN))
         self.score_fn = SqrtSoftplusActivation()
         self.routed_scaling_factor = scale
-        # Large enough to change which experts win: the weights still come from the unbiased scores.
+        # Large enough to change the top-k picks; weights still come from the unbiased scores.
         self.e_score_correction_bias = torch.nn.Buffer(torch.linspace(-1.0, 1.0, NUM_EXPERTS))
 
     def forward(self, hidden_states):
@@ -89,7 +83,6 @@ class DeepseekV4TopKRouter(torch.nn.Module):
 
 
 def _forced(natural_ids):
-    # Every row on experts other than its natural pick, one row left unrouted (-1: keeps natural routing).
     forced = torch.stack([(natural_ids[:, 0] + 3) % NUM_EXPERTS, (natural_ids[:, 0] + 5) % NUM_EXPERTS], -1)
     forced[-1] = -1
     return forced
@@ -121,7 +114,6 @@ def test_gemma4_router_replays_forced_experts_with_per_expert_scale(replay):
     torch.testing.assert_close(weights[:-1], expected)
     torch.testing.assert_close(weights[-1], natural[1][-1])
     assert rr.routing_replay_stats()["router_calls_replayed"] == 1
-    # per_expert_scale is trainable: the replayed weights keep its gradient, at the forced experts.
     weights[:-1].sum().backward()
     assert router.per_expert_scale.grad is not None
     assert router.per_expert_scale.grad[forced[:-1].unique()].abs().sum() > 0
@@ -137,7 +129,6 @@ def test_gemma4_router_natural_ids_reproduce_natural_weights(replay):
 
 
 def test_gemma4_rollout_weights_with_per_expert_scale_are_used(replay, monkeypatch):
-    # vLLM's Gemma 4 top-k weights carry per_expert_scale[ids] too, so they need not sum to 1.
     monkeypatch.setattr(rr, "_VLLM_WEIGHTS_PACKED", True)
     torch.manual_seed(3)
     router = Gemma4TextRouter()
@@ -175,12 +166,10 @@ def test_declared_score_function_orders_the_formula_probe():
     assert rr._formula_order(DeepseekV4TopKRouter())[0] == "sqrtsoftplus_renorm"
     assert rr._formula_order(SimpleNamespace(score_func = "sqrtsoftplus"))[0] == "sqrtsoftplus_renorm"
     assert rr._formula_order(SimpleNamespace(score_func = "softmax"))[0] == "softmax_renorm"
-    # A biased router naming nothing keeps the sigmoid-first order.
     assert rr._formula_order(SimpleNamespace(e_score_correction_bias = None))[0] == "sigmoid_renorm"
 
 
 def test_route_scale_is_a_scale_candidate():
-    # Unsloth's DeepSeek-V4.1 router names its routed_scaling_factor route_scale.
     assert rr._scale_candidates(SimpleNamespace(route_scale = 1.5)) == (1.5, 1.0)
 
 

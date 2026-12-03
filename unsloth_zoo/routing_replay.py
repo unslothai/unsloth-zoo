@@ -1224,9 +1224,7 @@ def _sigmoid_gather(logits, ids, renorm, eps = _DEFAULT_RENORM_EPS):
 
 
 def _sqrtsoftplus_gather(logits, ids, renorm, eps = _DEFAULT_RENORM_EPS):
-    # DeepSeek-V4 (scoring_func "sqrtsoftplus"): sqrt(softplus(logits)) over the picked experts, renormalised with the
-    # router's 1e-20 floor; the bias only picks them, as for sigmoid. Clamped as Unsloth's DeepSeek-V4.1 router does:
-    # softplus underflows to 0 far below zero, where the sqrt's gradient is infinite.
+    # Clamped as in Unsloth's DeepSeek-V4.1 router: softplus underflows to 0 far below zero, where sqrt's grad is inf.
     w = F.softplus(logits.float().gather(-1, ids)).clamp_min(torch.finfo(torch.float32).tiny).sqrt()
     if not renorm:
         return w
@@ -1262,8 +1260,6 @@ def _reweight(formula, module, logits, ids):
 
 
 def _expert_scale(module, num_experts):
-    """Gemma 4: the per-expert factor the router multiplies each top-k weight by (per_expert_scale[ids]), else None.
-    A trainable parameter: the replayed weights keep its gradient, as the router's own product does."""
     scale = getattr(module, "per_expert_scale", None)
     if torch.is_tensor(scale) and scale.dim() == 1 and scale.shape[0] == num_experts:
         return scale
@@ -1276,8 +1272,7 @@ def _replay_scale(module):
 
 
 def _scale_candidates(module):
-    # A router may apply its scaling factor itself (DeepSeek-V3, HY-V3, LFM2-MoE, Unsloth's DeepSeek-V4.1 as
-    # route_scale) or leave it to its MoE block: try both.
+    # The router may apply its scaling factor itself or leave it to its MoE block: try both.
     for name in ("routed_scaling_factor", "router_scaling_factor", "route_scale"):
         scale = getattr(module, name, None)
         try:
@@ -1337,8 +1332,6 @@ def _formulas():
 
 
 def _declared_score_family(module):
-    """The scoring function a router names (DeepSeek-V4.1's `score_func`, a config's `scoring_func`, transformers
-    DeepSeek-V4's `score_fn` activation), as a formula family, else None."""
     for value in (
         getattr(module, "score_func", None),
         getattr(module, "scoring_func", None),
@@ -1353,9 +1346,6 @@ def _declared_score_family(module):
 
 
 def _formula_order(module):
-    """Formula names in the order they are tried: the router's declared scoring function first, else sigmoid first
-    for a router with a score correction bias, since near-zero logits make renormalised sigmoid, sqrt-softplus and
-    softmax weights agree (all about 1/k)."""
     names = list(_formulas())
     family = _declared_score_family(module)
     if family is None and _bias_routed(module):
