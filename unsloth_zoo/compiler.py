@@ -3224,8 +3224,7 @@ pass
 
 
 def _def_parameter_names(source, variadic = False):
-    """Parameter names of the first `def` header in source (header only, so a cut-off body still parses).
-    `variadic` adds the `*args` / `**kwargs` names; None when the header does not parse."""
+    """Parameter names of the first `def` header, parsed from the header alone so a cut-off body still parses."""
     match = re.search(r"def\s+\w+\s*\([^)]*\)[^:]*:", source)
     if match is None:
         return None if variadic else ()
@@ -3438,9 +3437,7 @@ def create_standalone_class(
     # again, causing "got multiple values for argument 'use_cache'".
     keys = list(parameters.keys())
     values = list(parameters.values())
-    # A patched forward runs under the stock definition: it can only pass on names that definition has. The
-    # replacement takes `**kwargs` a newer transformers passes (Qwen4ExpTextPLELayer on 5.25); 5.18's stock PLE
-    # forward has none, and forwarding them anyway raised NameError: name 'kwargs' is not defined.
+    # Only forward names the stock definition has: 5.18's PLE forward lacks **kwargs; forwarding them raised NameError.
     emitted = (
         _def_parameter_names(patched_forward_info[1], variadic = True)
         if patched_forward_info
