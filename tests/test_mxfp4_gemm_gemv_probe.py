@@ -15,8 +15,7 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 
-"""GPU: the fused MXFP4 self-check also runs the decode GEMV (a separate kernel from the tile GEMM), so a GEMV that
-returns wrong rows (Triton 3.3 does) turns the fused path off instead of passing the probe."""
+"""GPU: the fused MXFP4 self-check runs the decode GEMV too, so wrong GEMV rows turn the fused path off."""
 
 import pytest
 import torch
@@ -37,7 +36,7 @@ def _gate_open():
 @pytest.mark.parametrize("corrupt", [False, True])
 def test_probe_runs_the_decode_gemv(monkeypatch, corrupt):
     if not _gate_open():
-        pytest.skip("Triton too old for the fused MXFP4 kernels")
+        pytest.skip("Triton < 3.3: the version gate answers before the probe, so the GEMV check never runs")
     real, calls = mg._launch_gemv, []
 
     def gemv(x, blocks, scales, counts, out, launcher):

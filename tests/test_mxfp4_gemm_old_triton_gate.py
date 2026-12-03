@@ -1,9 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Unsloth Zoo - Utilities for Unsloth
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-"""CPU checks: the fused MXFP4 GEMM stays off every NVIDIA GPU below Triton 3.3, where compiling its kernels aborts the
-process (sm_80 / sm_89 on Triton 3.2, and tl.dot on sm_100 / sm_120), and its availability check never reaches the
-probe there."""
+"""CPU: below Triton 3.3 the fused MXFP4 GEMM stays off every NVIDIA GPU without reaching the probe (compiling aborts)."""
 
 import pytest
 import torch

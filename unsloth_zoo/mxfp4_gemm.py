@@ -810,9 +810,7 @@ def _triton_too_old():
 
 
 def _triton_lowers_dot(capability, triton_version) -> bool:
-    """False below Triton 3.3 on every NVIDIA GPU. Triton 3.2 aborts the process compiling these kernels (an LLVM
-    assert in make_llir on sm_80 / sm_89, in AccelerateMatmul on sm_100 / sm_120), past any try / except, so the
-    probe itself would kill the process."""
+    """Triton 3.3+ on NVIDIA: 3.2 aborts the process compiling these kernels (LLVM assert), past any try / except."""
     try:
         major, minor = (int(v) for v in str(triton_version).split(".")[:2])
     except ValueError:
@@ -864,8 +862,7 @@ def _probe(device):
         gy = torch.randn(24, R, dtype = torch.bfloat16, device = device, generator = gen)
         got_t = mxfp4_grouped_mm(gy, blocks, scales, counts, transpose_b = False).float()
         want_t = torch.bmm(gy.float().unsqueeze(1), dense.float()[rows]).squeeze(1)
-        # Decode rows (2 * M <= E) take the grouped GEMV, a separate kernel: Triton 3.3 returns wrong rows there
-        # while the tile kernel above is right, so check it too.
+        # Decode rows (2 * M <= E) take the GEMV kernel, which returns wrong rows on Triton 3.3.
         E2 = 8
         blocks2 = torch.randint(0, 256, (E2, R, G, 16), dtype = torch.uint8, device = device, generator = gen)
         scales2 = torch.randint(118, 136, (E2, R, G), dtype = torch.uint8, device = device, generator = gen)
@@ -1149,9 +1146,7 @@ def packed_grouped_mm_max_rows(device = None):
 
 
 def _packed_arch_supported(capability, triton_version):
-    """sm_80+ and Triton 3.3+. On Triton 3.2 the packed kernels return wrong rows and then an illegal memory access
-    on sm_80 (the CUDA context does not recover, so the probe cannot be the guard), and sm_100 / sm_120 abort the
-    process lowering tl.dot (an assert in AccelerateMatmul)."""
+    """sm_80+ and Triton 3.3+: on 3.2 the kernels fault (unrecoverable context) or abort the process, so no probe."""
     if tuple(capability) < (8, 0):
         return False
     try:
