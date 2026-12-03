@@ -794,12 +794,20 @@ class _OwnPackedGroupedLinear(torch.autograd.Function):
 _COMPANIONS = ("packed_scales", "packed_global")
 
 
+def _symbolic_names(param):
+    # Values are passed as the op's `ints` in `packed_symbolic_ints` order; meta holds `@<i>` slots for them.
+    return tuple(getattr(type(param), "packed_symbolic_ints", ()) or ())
+
+
 def _own_op_meta(param):
-    """`name=<tag><value>` pairs of the non-tensor constructor arguments, or None when one cannot be encoded."""
     kwargs = param._init_kwargs()
+    symbolic = _symbolic_names(param)
     parts = []
     for name in sorted(kwargs):
         if name in _COMPANIONS:
+            continue
+        if name in symbolic:
+            parts.append(f"{name}=@{symbolic.index(name)}")
             continue
         value = kwargs[name]
         if isinstance(value, bool):
@@ -840,6 +848,8 @@ def _parse_own_meta(meta):
                 value = getattr(torch, body)
             elif tag == "s":
                 value = body
+            elif tag == "@":
+                value = _SymbolicSlot(int(body))
             else:
                 value = None
             if name == "~glob":
@@ -850,9 +860,20 @@ def _parse_own_meta(meta):
     return parsed
 
 
-def _own_rebuild(key, codes, scales, glob, meta):
+class _SymbolicSlot(int):
+    """A meta value that is the op's `ints[index]`."""
+
+
+def _resolve(kwargs, ints):
+    if not any(type(v) is _SymbolicSlot for v in kwargs.values()):
+        return kwargs
+    return {k: int(ints[v]) if type(v) is _SymbolicSlot else v for k, v in kwargs.items()}
+
+
+def _own_rebuild(key, codes, scales, glob, meta, ints = ()):
     cls = _OWN_CLASSES[key]
     kwargs, has_glob = _parse_own_meta(meta)
+    kwargs = _resolve(kwargs, ints)
     return cls(codes, packed_scales = scales, packed_global = glob if has_glob else None, **kwargs)
 
 
@@ -878,26 +899,29 @@ def _autocast_off(device_type):
         return contextlib.nullcontext()
 
 
-def _is_the_stack(codes, scales, glob, key, meta):
+def _is_the_stack(codes, scales, glob, key, meta, ints = ()):
     """True when ``codes`` is the stack itself with the companions and arguments the op was given."""
     if type(codes) is not _OWN_CLASSES.get(key) or codes.packed_scales is not scales:
         return False
     if (codes.packed_global is not glob) if codes.packed_global is not None else glob.numel():
         return False
+    symbolic = _symbolic_names(codes)
+    if len(symbolic) != len(ints) or any(int(getattr(codes, n)) != int(v) for n, v in zip(symbolic, ints)):
+        return False
     return _own_op_meta(codes) == meta
 
 
-def _own_op_impl(inputs, codes, scales, glob, counts, key, meta, rows, cols, transpose_b):
+def _own_op_impl(inputs, codes, scales, glob, counts, key, meta, rows, cols, transpose_b, ints = ()):
     # Inputs arrive already in the autocast dtype (_own_grouped_linear): an eager call still runs under the caller's
     # autocast and a compiled one does not, so keep it off here for both to compute the same products.
     with torch.no_grad(), _autocast_off(inputs.device.type):
-        if _is_the_stack(codes, scales, glob, key, meta):
+        if _is_the_stack(codes, scales, glob, key, meta, ints):
             # Run the stack itself so its cross-call caches (GGUF fp16 lift bounds: one full decode) survive.
             param = codes
         else:
             if type(codes) is not torch.Tensor:
                 codes = codes.as_subclass(torch.Tensor)
-            param = _own_rebuild(key, codes, scales, glob, meta)
+            param = _own_rebuild(key, codes, scales, glob, meta, ints)
         return _own_grouped_impl(inputs, param, counts, transpose_b)
 
 
@@ -961,6 +985,66 @@ except Exception:  # pragma: no cover
     _OWN_OP = False
 
 
+_OWN_OP_V2 = None
+
+
+def _register_own_op_v2():
+    global _OWN_OP_V2
+    if _OWN_OP_V2 is not None:
+        return _OWN_OP_V2 or None
+    _OWN_OP_V2 = False
+    custom_op = getattr(getattr(torch, "library", None), "custom_op", None)
+    if custom_op is None or not hasattr(torch.library, "register_autograd"):
+        return None
+    try:
+        op = torch.ops.unsloth_zoo.packed_experts_own_mm_v2.default
+    except (AttributeError, RuntimeError):
+        op = None
+    if op is None:
+        try:
+            from typing import List
+
+            @custom_op("unsloth_zoo::packed_experts_own_mm_v2", mutates_args = ())
+            def packed_experts_own_mm_v2(
+                inputs: torch.Tensor, codes: torch.Tensor, scales: torch.Tensor, glob: torch.Tensor,
+                counts: torch.Tensor, key: str, meta: str, ints: List[int], rows: int, cols: int, transpose_b: bool,
+            ) -> torch.Tensor:
+                return _own_op_impl(inputs, codes, scales, glob, counts, key, meta, rows, cols, transpose_b, ints)
+
+            @packed_experts_own_mm_v2.register_fake
+            def _(inputs, codes, scales, glob, counts, key, meta, ints, rows, cols, transpose_b):
+                return inputs.new_empty((inputs.shape[0], rows if transpose_b else cols))
+
+            def _setup(ctx, inputs, output):
+                _, codes, scales, glob, counts, key, meta, ints, rows, cols, transpose_b = inputs
+                ctx.save_for_backward(codes, scales, glob, counts)
+                ctx.key, ctx.meta, ctx.ints = key, meta, ints
+                ctx.rows, ctx.cols, ctx.transpose_b = rows, cols, transpose_b
+
+            def _backward(ctx, grad):
+                codes, scales, glob, counts = ctx.saved_tensors
+                dx = None
+                if ctx.needs_input_grad[0]:
+                    dx = torch.ops.unsloth_zoo.packed_experts_own_mm_v2(
+                        grad.contiguous(), codes, scales, glob, counts, ctx.key, ctx.meta, ctx.ints, ctx.rows,
+                        ctx.cols, not ctx.transpose_b,
+                    )
+                return dx, None, None, None, None, None, None, None, None, None, None
+
+            packed_experts_own_mm_v2.register_autograd(_backward, setup_context = _setup)
+            op = torch.ops.unsloth_zoo.packed_experts_own_mm_v2.default
+        except Exception:
+            return None
+    _OWN_OP_V2 = op
+    return op
+
+
+try:
+    _register_own_op_v2()
+except Exception:  # pragma: no cover
+    _OWN_OP_V2 = False
+
+
 @torch.compiler.disable
 def _companions_eagerly(param):
     return param._companions()
@@ -980,7 +1064,13 @@ def _own_grouped_linear(inputs, param, counts, transpose_b):
     if not torch.compiler.is_compiling():
         PACKED_EXPERT_STATS["calls"] += 1
     counts = counts.to(device = inputs.device)
-    op = _register_own_op() if _own_op_enabled() else None
+    symbolic = _symbolic_names(param)
+    if not _own_op_enabled():
+        op = None
+    elif symbolic:
+        op = _register_own_op_v2()
+    else:
+        op = _register_own_op()
     key = getattr(type(param), "_unsloth_own_key", None)
     autocast_dtype = None if op is None else _autocast_dtype(inputs)
     if autocast_dtype is not None:
@@ -1007,6 +1097,10 @@ def _own_grouped_linear(inputs, param, counts, transpose_b):
     # Logical (E, N, K) rows, or (E, K, N) for a transposed stack; the packed rows are (E, N, *).
     shape = param._original_shape
     rows, cols = (shape[2], shape[1]) if param.packed_transposed else (shape[1], shape[2])
+    if symbolic:
+        values = getattr(param, "packed_symbolic_values", None)
+        ints = list(values()) if values is not None else [getattr(param, n) for n in symbolic]
+        return op(inputs, param, scales, glob, counts, key, meta, ints, int(rows), int(cols), bool(transpose_b))
     return op(inputs, param, scales, glob, counts, key, meta, int(rows), int(cols), bool(transpose_b))
 
 
