@@ -23,6 +23,7 @@ import platform
 import shutil
 import subprocess
 import sys
+import sysconfig
 
 import pytest
 
@@ -122,7 +123,6 @@ def test_x64_keeps_vcvars64_and_a_cl_on_path(tmp_path, monkeypatch):
 
 def test_emulated_x64_python_on_arm_keeps_the_x64_compiler(tmp_path, monkeypatch):
     # platform.machine() names the physical CPU; the interpreter's build tag decides the compiler.
-    import sysconfig
     from unsloth_zoo.cpu import runtime
     loader, run = _setup(tmp_path, monkeypatch, None)
     monkeypatch.setattr(platform, "machine", lambda: "ARM64")
@@ -138,7 +138,7 @@ def test_emulated_x64_python_on_arm_keeps_the_x64_compiler(tmp_path, monkeypatch
     assert len(run.calls) == 1 and "vcvars64.bat" in run.calls[0]
 
 
-@pytest.mark.skipif(sys.platform != "win32" or platform.machine().lower() != "arm64",
+@pytest.mark.skipif(sysconfig.get_platform() != "win-arm64",
                     reason = "a real Windows on Arm host only")
 def test_windows_on_arm_compiles_a_cpu_kernel():
     from unsloth_zoo.cpu import loader
