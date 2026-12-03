@@ -83,16 +83,19 @@ def test_cpu_compile_auto_admits_gemma3_text_only_where_it_pays(monkeypatch):
     assert loader._cpu_compile_wanted(gemma3) == "explicit"
 
 
-@pytest.mark.parametrize("machine, eager", [("AMD64", True), ("ARM64", False)])
-def test_windows_x64_stays_eager_windows_on_arm_takes_the_gate(monkeypatch, machine, eager):
+@pytest.mark.parametrize("build, eager", [("win-amd64", True), ("win-arm64", False)])
+def test_windows_x64_stays_eager_windows_on_arm_takes_the_gate(monkeypatch, build, eager):
     """Windows x64 measured slower compiled; Windows on Arm (ARM64 MSVC) measured faster, so auto mode and its gate
     run there as on Linux."""
     import platform
+    import sysconfig
     from unsloth_zoo.cpu import loader
     import transformers
     monkeypatch.delenv("UNSLOTH_CPU_COMPILE", raising = False)
     monkeypatch.setattr(loader.sys, "platform", "win32")
-    monkeypatch.setattr(platform, "machine", lambda: machine)
+    monkeypatch.setattr(sysconfig, "get_platform", lambda: build)
+    # An emulated x64 Python on an Arm laptop: platform.machine() names the CPU, the build decides.
+    monkeypatch.setattr(platform, "machine", lambda: "ARM64")
     assert loader._windows_host() is eager
     qwen3 = _tiny(transformers.Qwen3ForCausalLM, transformers.Qwen3Config)
     assert loader._cpu_compile_wanted(qwen3) == (None if eager else "auto")

@@ -1043,8 +1043,10 @@ def _windows_host():
     took 14.6% less time than eager (3 repeats, eager spread 6.6%) and Gemma 3 270M matched eager."""
     if sys.platform != "win32":
         return False
-    import platform
-    return platform.machine().lower() not in ("arm64", "aarch64")
+    # The interpreter build, not platform.machine() (the physical CPU on Python 3.12+): an emulated x64 Python on an
+    # Arm laptop builds x64 kernels and keeps the x64 rule.
+    import sysconfig
+    return sysconfig.get_platform().strip().lower() != "win-arm64"
 
 
 def _dense_decoder(model, text):
