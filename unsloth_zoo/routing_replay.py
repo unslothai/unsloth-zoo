@@ -878,6 +878,12 @@ def _build_replay(input_ids, position_ids, attention_mask = None, use_r2 = False
             if routed is None and use_r2:
                 routed = _r2_lookup(tuple(tokens), exact = True)
                 from_r2 = routed is not None
+            if routed is None and _interior_pad(tokens, pad):
+                # An interior pad id is an attended eos: its stripped key names another history.
+                unmatched += len(cols)
+                if r2_new is not None:
+                    r2_new.append((row, start, end))
+                continue
         if routed is None:
             cols = [start + i for i, t in enumerate(tokens) if pad is None or t != pad]
             if not cols:
