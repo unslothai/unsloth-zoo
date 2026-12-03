@@ -283,9 +283,7 @@ def _restore_hidden_states_flag():
             _os.environ[name] = value
 
 
-# transformers 4.x TrainingArguments writes ACCELERATE_MIXED_PRECISION ("bf16" for bf16 = True) and later ones read it
-# back, so one bf16 trainer test autocast every later fp32 trainer on its worker (the fp32 ORPO / CPO chunked-vs-TRL
-# comparisons then failed only after test_cpu_get_peft_model_lora_dtype). Each test starts from the session's ACCELERATE_*.
+# TrainingArguments(bf16=True) exports ACCELERATE_MIXED_PRECISION process-wide; reset it per test or later fp32 trainers get autocast.
 _SESSION_ACCELERATE_ENV = {k: v for k, v in _os.environ.items() if k.startswith("ACCELERATE_")}
 
 
