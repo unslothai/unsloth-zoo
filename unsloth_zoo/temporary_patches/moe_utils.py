@@ -2848,8 +2848,7 @@ def moe_compute_dtype(hidden_states):
         return dtype
     device_type = hidden_states.device.type
     try:
-        # is_autocast_available is a C builtin dynamo cannot trace (a graph break per MoE layer on torch 2.10);
-        # a traced forward only sees devices that have autocast.
+        # is_autocast_available is untraceable on torch <= 2.11 (a graph break per MoE layer); traced devices have autocast.
         if (
             device_type != "meta"
             and (torch.compiler.is_compiling() or torch.amp.is_autocast_available(device_type))

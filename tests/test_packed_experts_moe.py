@@ -185,8 +185,7 @@ def test_shape_helpers_see_the_logical_stack():
 
 
 def test_layout_and_compute_dtype_trace_without_a_graph_break():
-    """Both run per MoE layer inside a compiled block: a builtin dynamo cannot trace (a module __dict__ method,
-    torch._C._is_autocast_available on torch 2.10) splits the block graph at every layer."""
+    """Both run per MoE layer in a compiled block; an untraceable builtin there breaks the graph at every layer."""
     gate_up, down = _stacks("nvfp4", "cpu", 4, 64, 32, torch.bfloat16)
     experts = _QwenExperts(gate_up, down, 4, 64, 32)
     eager = mu._mxfp4_expert_layout(experts.gate_up_proj, "gate_up", 64, None, experts)
