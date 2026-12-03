@@ -21158,6 +21158,102 @@ def _banded_call_sites(original, code):
     return _function_from_ast(original, tree)
 
 
+class _BandedProof(NamedTuple):
+    offset: int
+    rel: mx.array
+    proj: mx.array
+    sliding: int
+    extent: int
+    left_padding: mx.array | None
+    sinks: mx.array | None = None
+
+
+_RELATIVE_VERDICTS = {}
+# A first use adds its output, a copy of each operand and one comparison tile to the native peak.
+_RELATIVE_PROBE_BYTES = 300 << 20
+_RELATIVE_PROBE_TILE = 1 << 24  # elements per comparison tile, whose boolean temporary takes one byte each
+_RELATIVE_BITS = {2: mx.uint16, 4: mx.uint32}
+
+
+def _relative_matches(out, reference):
+    batch, heads, rows, width = out.shape
+    step = max(1, _RELATIVE_PROBE_TILE // (heads * width))
+    out, reference = (a.view(_RELATIVE_BITS[a.dtype.size]) for a in (out, reference))
+    return all(mx.array_equal(out[b, :, r:r + step], reference[b, :, r:r + step]).item()
+               for b in range(batch) for r in range(0, rows, step))
+
+
+_TRACED = local()
+_TRACE_PRIMED = set()
+
+
+@functools.partial(mx.compile, shapeless = True)
+def _trace_probe(*arrays):
+    # A compiled function reruns its Python body only for a new signature or for inputs being traced.
+    _TRACED.seen = True
+    return arrays[0]
+
+
+def _transformed(q, k, v, kwargs):
+    """Whether grad, vjp, jvp, vmap, compile or export is tracing this call."""
+    arrays = (q, k, v, kwargs["mask"])
+    signature = tuple((a.ndim, a.dtype) for a in arrays)
+    if signature not in _TRACE_PRIMED:
+        _trace_probe(*(mx.zeros((1,) * a.ndim, a.dtype) for a in arrays))
+        _TRACE_PRIMED.add(signature)
+    _TRACED.seen = False
+    _trace_probe(*arrays)
+    if _TRACED.seen or attention.mlx_setting("MLX_SDPA_VJP_FALLBACK", 0):
+        return True
+    # Under grad or jvp tracing mlx's own attention has no fused kernel for an array mask, even for untraced inputs.
+    try:
+        attention._NATIVE_SDPA(q, k, v, scale = kwargs["scale"], mask = kwargs["mask"], force_fused = True)
+    except ValueError:
+        return True
+    return False
+
+
+def _relative_attend(dispatch, layer, proof, q, k, v, kwargs):
+    # Past a class's first-use check neither the proven mask nor its sink-extended copy is evaluated.
+    route = attention.relative_attention_route(q, k, v, proof.rel, proof.proj, proof.sinks, proof.sliding,
+                                               proof.extent, proof.left_padding)
+    if route is None:
+        return None
+    verdict = _RELATIVE_VERDICTS.get((route, dispatch))
+    if verdict is False or (verdict is None and _SCOPED_MOE_TRACE.get()):
+        return None
+    # Adapted or training layers keep the native path; the fused kernel serves frozen inference only.
+    if any(module.training or "lora_a" in module for module in layer.modules()) or _transformed(q, k, v, kwargs):
+        return None
+    operands = (q, k, v, proof.rel, proof.proj, proof.sinks, proof.left_padding)
+    if verdict is None and (q.nbytes // q.shape[3] * v.shape[3] + _RELATIVE_PROBE_TILE
+                            + sum(a.nbytes for a in operands if a is not None) > _RELATIVE_PROBE_BYTES):
+        return None
+    out = attention.relative_attention(route, q, k, v, proof.rel, proof.proj, proof.sinks, proof.left_padding,
+                                       kwargs["scale"], proof.offset)
+    if out is None or verdict:
+        return out
+    reference = dispatch(q, k, v, **kwargs)
+    _staged_ready()
+    mx.eval(reference)
+    try:
+        mx.eval(out)
+    except RuntimeError as error:
+        if not str(error).startswith("[metal::Device]"):  # wider than _FAILED_BUILD: also an unloaded library
+            raise
+        # MLX keeps no failed build, so the class records a mismatch rather than rebuild on every call.
+        logger.warning("the fused relative attention does not build for %s (%s); the native path stays in use",
+                       route, error)
+        out = None
+    verdict = _settled(out is not None and _relative_matches(out, reference))
+    with _BANDED_LOCK:  # a concurrent first use may have recorded a mismatch, which stands
+        verdict = _RELATIVE_VERDICTS[route, dispatch] = verdict and _RELATIVE_VERDICTS.get((route, dispatch), True)
+    if not verdict and out is not None:
+        logger.warning("the fused relative attention differs from the native mask and attention for %s; the "
+                       "native path stays in use", route)
+    return out if verdict else reference
+
+
 def _banded_attention_route(cls, language, producer):
     original = vars(cls).get("_attention")
     builder = getattr(language, "banded_additive_mask", None)
@@ -21199,11 +21295,13 @@ def _banded_attention_route(cls, language, producer):
                   and (left_padding is None or type(left_padding) is mx.array and left_padding.shape == (rel.shape[0],))
                   and (offset + rel.shape[1] < size or size - 1 >= (min(sliding, extent) if sliding else extent)))
         result = native(rel, proj, offset, size, sliding, extent, left_padding = left_padding, shape_ref = shape_ref)
-        return result, proven
+        return result, _BandedProof(offset, rel, proj, sliding, extent, left_padding) if proven else None
 
     def join(native, proven, columns, *, axis):
         mask = native(columns, axis = axis)
-        return mask, proven and native is _BANDED_CONCAT and mask.dtype == columns[0].dtype
+        if proven and native is _BANDED_CONCAT and mask.dtype == columns[0].dtype:
+            return mask, proven._replace(sinks = columns[1])
+        return mask, None
 
     def attend(native, layer, proven, q, k, v, **kwargs):
         if (proven and owns(layer) and all(type(a) is mx.array and a.ndim == 4 for a in (q, k, v))
@@ -21211,6 +21309,10 @@ def _banded_attention_route(cls, language, producer):
                 and q.dtype == k.dtype == v.dtype == kwargs["mask"].dtype):
             dispatch = attention._unmasked_rows_dispatch(native)
             if dispatch is not None:
+                if os.environ.get("UNSLOTH_MLX_INKLING2_ATTN", "1") != "0":
+                    out = _relative_attend(dispatch, layer, proven, q, k, v, kwargs)
+                    if out is not None:
+                        return out
                 return dispatch(q, k, v, **kwargs)
         return native(q, k, v, **kwargs)
 
