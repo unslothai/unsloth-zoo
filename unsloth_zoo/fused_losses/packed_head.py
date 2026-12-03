@@ -102,6 +102,12 @@ def _chunk_softmax(z, local, m, s, t, multiply: float, divide: float, softcap: f
 
 
 def _packed_head_pass(head, hidden, targets, dtype, chunk, multiply, divide, softcap, need_grad):
+    # Autocast would recast the fp32-accumulating GEMM fallbacks to fp16 (logits past 65504 become inf).
+    with torch.autocast(device_type = hidden.device.type, enabled = False):
+        return _packed_head_pass_impl(head, hidden, targets, dtype, chunk, multiply, divide, softcap, need_grad)
+
+
+def _packed_head_pass_impl(head, hidden, targets, dtype, chunk, multiply, divide, softcap, need_grad):
     """(per-row log-sum-exp, per-row target logit, d(sum of row losses)/d hidden in float32 or None)."""
     from unsloth_zoo.fused_losses.fused_linear import _addmm_fp32, _mm_fp32
 

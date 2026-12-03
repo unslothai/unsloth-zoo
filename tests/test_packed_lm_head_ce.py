@@ -242,3 +242,14 @@ def test_packed_head_all_ignored_fp16_large_hidden_is_zero_not_nan():
     assert float(loss) == 0.0
     loss.backward()
     assert torch.count_nonzero(hidden.grad) == 0
+
+
+def test_packed_head_ignores_fp16_autocast():
+    # Logit 1e5 overflows fp16: autocast recasting the fp32 GEMM fallback would turn the loss into NaN.
+    table = torch.tensor([[100.0], [99.0]], dtype = torch.float16)
+    hidden = torch.full((1, 2, 1), 1000.0, dtype = torch.float16, requires_grad = True)
+    labels = torch.tensor([[-100, 0]])
+    with torch.autocast(device_type = "cpu", dtype = torch.float16):
+        loss = packed_head.packed_head_ce_loss(PackedHead(table), hidden, labels)
+    assert torch.isfinite(loss)
+    assert float(loss) == pytest.approx(0.0, abs = 1e-4)
