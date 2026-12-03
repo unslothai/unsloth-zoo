@@ -1223,6 +1223,14 @@ def _sigmoid_gather(logits, ids, renorm, eps = _DEFAULT_RENORM_EPS):
     return w / (w.sum(dim = -1, keepdim = True) + eps)
 
 
+def _sqrtsoftplus_gather(logits, ids, renorm, eps = _DEFAULT_RENORM_EPS):
+    # Clamped as in Unsloth's DeepSeek-V4.1 router: softplus underflows to 0 far below zero, where sqrt's grad is inf.
+    w = F.softplus(logits.float().gather(-1, ids)).clamp_min(torch.finfo(torch.float32).tiny).sqrt()
+    if not renorm:
+        return w
+    return w / (w.sum(dim = -1, keepdim = True) + eps)
+
+
 def _renorm_eps(module):
     """The constant the router adds to the top-k sum before dividing (LFM2-MoE: 1e-6, DeepSeek-V3 / HY-V3:
     1e-20), by the router's model family (_RENORM_EPS_BY_FAMILY); a router may also state it as
@@ -1246,7 +1254,16 @@ def _renorm_eps(module):
 def _reweight(formula, module, logits, ids):
     if formula == "sigmoid_renorm":
         return _sigmoid_gather(logits, ids, True, _renorm_eps(module))
+    if formula == "sqrtsoftplus_renorm":
+        return _sqrtsoftplus_gather(logits, ids, True, _renorm_eps(module))
     return _formulas()[formula](logits, ids)
+
+
+def _expert_scale(module, num_experts):
+    scale = getattr(module, "per_expert_scale", None)
+    if torch.is_tensor(scale) and scale.dim() == 1 and scale.shape[0] == num_experts:
+        return scale
+    return None
 
 
 def _replay_scale(module):
@@ -1255,9 +1272,8 @@ def _replay_scale(module):
 
 
 def _scale_candidates(module):
-    # A router may apply its scaling factor itself (DeepSeek-V3, HY-V3, LFM2-MoE) or leave it to its MoE block:
-    # try both.
-    for name in ("routed_scaling_factor", "router_scaling_factor"):
+    # The router may apply its scaling factor itself or leave it to its MoE block: try both.
+    for name in ("routed_scaling_factor", "router_scaling_factor", "route_scale"):
         scale = getattr(module, name, None)
         try:
             scale = float(scale)
@@ -1282,10 +1298,11 @@ def _bias_routed(module):
     return any(name in params for name in _BIAS_ARGS)
 
 
-def _apply_rollout_weights(weights, rollout, valid, renorm, total = 1.0):
+def _apply_rollout_weights(weights, rollout, valid, renorm, total = 1.0, expert_factor = None):
     """Straight-through: the rollout's weight values, the gradient of the trainer's `weights`.
     Rows whose rollout weights are missing, not normalised like this router's (to `total`, its
-    routed_scaling_factor), or far from the trainer's keep the trainer's. The delta is built without grad, so autograd saves nothing new
+    routed_scaling_factor, once `expert_factor` (Gemma 4's per_expert_scale[ids]) is divided out), or far from the
+    trainer's keep the trainer's. The delta is built without grad, so autograd saves nothing new
     (a non-reentrant checkpoint compares what its recompute saves)."""
     with torch.no_grad():
         trainer = weights.detach().float()
@@ -1294,7 +1311,8 @@ def _apply_rollout_weights(weights, rollout, valid, renorm, total = 1.0):
         ok = valid & torch.isfinite(rollout).all(-1, keepdim = True)
         ok = ok & (diff.abs() <= _WEIGHT_TOLERANCE).all(-1, keepdim = True)
         if renorm:
-            ok = ok & ((rollout.sum(-1, keepdim = True) - total).abs() <= 1e-2 * max(1.0, total))
+            normed = rollout if expert_factor is None else rollout / expert_factor.detach().to(rollout)
+            ok = ok & ((normed.sum(-1, keepdim = True) - total).abs() <= 1e-2 * max(1.0, total))
         delta = torch.where(ok, diff, torch.zeros_like(diff)).to(weights.dtype)
     return weights + delta, ok.sum()
 
@@ -1308,15 +1326,32 @@ def _formulas():
         probs = lambda probs, ids: _probs_gather(probs, ids, False),
         sigmoid_renorm = lambda logits, ids: _sigmoid_gather(logits, ids, True),
         sigmoid = lambda logits, ids: _sigmoid_gather(logits, ids, False),
+        sqrtsoftplus_renorm = lambda logits, ids: _sqrtsoftplus_gather(logits, ids, True),
+        sqrtsoftplus = lambda logits, ids: _sqrtsoftplus_gather(logits, ids, False),
     )
 
 
+def _declared_score_family(module):
+    for value in (
+        getattr(module, "score_func", None),
+        getattr(module, "scoring_func", None),
+        getattr(getattr(module, "config", None), "scoring_func", None),
+        type(getattr(module, "score_fn", None)).__name__,
+    ):
+        value = str(value or "").lower().replace("_", "")
+        for family in ("sqrtsoftplus", "sigmoid", "softmax"):
+            if value.startswith(family):
+                return family
+    return None
+
+
 def _formula_order(module):
-    """Formula names in the order they are tried: sigmoid first for a router with a score correction bias, since
-    near-zero logits make a renormalised sigmoid and a renormalised softmax agree (both about 1/k)."""
     names = list(_formulas())
-    if _bias_routed(module):
-        names = [n for n in names if n.startswith("sigmoid")] + [n for n in names if not n.startswith("sigmoid")]
+    family = _declared_score_family(module)
+    if family is None and _bias_routed(module):
+        family = "sigmoid"
+    if family is not None:
+        names = [n for n in names if n.startswith(family)] + [n for n in names if not n.startswith(family)]
     return names
 
 
@@ -1432,6 +1467,7 @@ def _router_hook(layer_index, compact = None):
             return None
 
         formula = getattr(module, "_unsloth_replay_formula", None)
+        expert_scale = _expert_scale(module, num_experts)
         if formula is None:
             # Formula reproduces natural weights; never softmax probs (near ties would pass).
             probs = _looks_like_probs(logits2)
@@ -1444,6 +1480,8 @@ def _router_hook(layer_index, compact = None):
                     continue
                 with torch.no_grad():
                     candidate = _reweight(name, module, logits2, ids2).float()
+                    if expert_scale is not None:
+                        candidate = candidate * expert_scale.float()[ids2.long()]
                 for scale in _scale_candidates(module):
                     scaled = (candidate * scale).to(weights2.dtype).float()
                     if torch.allclose(scaled, weights2.float(), rtol = 2e-2, atol = 2e-3):
@@ -1495,7 +1533,11 @@ def _router_hook(layer_index, compact = None):
         scale = _replay_scale(module)
         if scale != 1.0:
             new_weights = new_weights * scale
-        if formula in ("probs_renorm", "sigmoid_renorm"):
+        expert_factor = None
+        if expert_scale is not None:
+            expert_factor = expert_scale[forced.clamp(0, num_experts - 1)]
+            new_weights = new_weights * expert_factor
+        if formula in ("probs_renorm", "sigmoid_renorm", "sqrtsoftplus_renorm"):
             # The forced probabilities (nearly) all underflowed: nothing to replay with, so keep the
             # natural routing (_probs_gather returns zeros there).
             valid = valid & (new_weights.sum(dim = -1, keepdim = True) > 0)
@@ -1503,7 +1545,7 @@ def _router_hook(layer_index, compact = None):
         weight_rows = None
         if rollout_weights is not None:
             new_weights, weight_rows = _apply_rollout_weights(
-                new_weights, rollout_weights, valid, formula.endswith("_renorm"), scale,
+                new_weights, rollout_weights, valid, formula.endswith("_renorm"), scale, expert_factor,
             )
         new_weights = new_weights.to(weights2.dtype)
         new_weights = torch.where(valid, new_weights, weights2)
@@ -1672,9 +1714,13 @@ def _wrap_checkpoint_funcs(layers):
             layer._gradient_checkpointing_func = _RecordingCheckpoint(checkpoint, layer_index)
 
 
+# Routers named otherwise that return (scores, top-k weights, top-k ids) like a TopKRouter.
+_ROUTER_CLASS_NAMES = ("Gemma4TextRouter",)
+
+
 def _is_router(module):
     name = type(module).__name__
-    return "TopKRouter" in name or "TopkRouter" in name
+    return "TopKRouter" in name or "TopkRouter" in name or name in _ROUTER_CLASS_NAMES
 
 
 def install_routing_replay(model, llm = None, tokenizer = None):
