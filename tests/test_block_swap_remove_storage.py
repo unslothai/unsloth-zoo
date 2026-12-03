@@ -108,7 +108,6 @@ def test_remove_gives_resident_weights_their_own_storage():
     assert sw.blocks[0].resident and sw.blocks[0].slot is not None
     sw.remove()
     for layer in layers:
-        # Each weight on its own storage, not a view into the pool's uint8 arena.
         assert layer.w.weight.untyped_storage().nbytes() == layer.w.weight.nbytes
         assert layer.n.untyped_storage().nbytes() == layer.n.nbytes
     state = layers.state_dict()

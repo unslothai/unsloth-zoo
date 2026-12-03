@@ -2704,8 +2704,7 @@ class BlockSwap:
         with _no_inference_mode():
             for b in self.blocks:
                 if b.resident and getattr(b, "slot", None) is not None:
-                    # Its weights still view a pool slot (one uint8 arena shared by weights of several dtypes):
-                    # torch.save and safetensors refuse such views, and the pool is gone. Each gets its own storage.
+                    # torch.save refuses weights of several dtypes viewing one uint8 slot arena.
                     _own_slot_weights(b)
                 if not b.resident:
                     if getattr(b, "disk", None) is not None:
