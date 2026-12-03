@@ -2417,7 +2417,7 @@ def test_block_swap_gives_no_credit_for_a_storage_several_layers_view(monkeypatc
 def test_deferred_first_release_re_arms_the_next_forward():
     armed = []
     fake = types.SimpleNamespace(_auto = False, _settled = True, blocks = [object()], _step_queued = True)
-    fake._release = lambda b: None
+    fake._release = fake._release_owned = lambda b: None
     fake._arm = lambda forward: armed.append(forward)
     fake._end_step = lambda: armed.append("end")
     _mod.BlockSwap._bwd(fake, 0)(None)
