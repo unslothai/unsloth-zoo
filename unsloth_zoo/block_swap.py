@@ -686,6 +686,55 @@ def _place_companions(p, device):
             setattr(p, name, t.to(device))
 
 
+def _has_companions(p):
+    return callable(getattr(p, "_init_kwargs", None)) and any(
+        isinstance(p.__dict__.get(n), torch.Tensor) for n in _STACK_COMPANIONS)
+
+
+def _packed_value(p, data):
+    """Packed stack p's bytes `data` (its host copy) as a stack of p's type with p's companions, so a state dict
+    keeps the scales beside the bytes; plain `data` when p has none."""
+    if not _has_companions(p):
+        return data
+    try:
+        return type(p)(data, **p._init_kwargs())
+    except Exception:
+        return data
+
+
+def _companion_load(p, value, key):
+    """Loading `value` into packed stack p (swapped: its bytes go to the host copy): (error, apply), apply putting
+    value's companions (scales, global scales) on p. Checked before anything is written, like the stack's copy_."""
+    if not _has_companions(p):
+        return None, None
+    if type(value) is not type(p):
+        return (f"Unsloth: cannot load {type(value).__name__} into the packed {type(p).__name__} {key}: its scales "
+                "would be left stale. Load a state_dict taken from a packed model."), None
+    mine, theirs = p._init_kwargs(), value._init_kwargs()
+    copies, attrs = [], {}
+    for k, v in mine.items():
+        src = theirs.get(k)
+        if isinstance(v, torch.Tensor) or isinstance(src, torch.Tensor):
+            if not (isinstance(v, torch.Tensor) and isinstance(src, torch.Tensor)) or src.shape != v.shape \
+                    or src.dtype != v.dtype:
+                return f"Unsloth: packed expert stacks with different layouts cannot be copied ({key}: {k})", None
+            copies.append((v, src))
+        elif k.endswith("_dtype"):
+            attrs[k] = src
+        elif v != src:
+            # Layout, including the global scale convention (packed_global_mode), as the stack's own copy_ checks.
+            return f"Unsloth: packed expert stacks with different layouts cannot be copied ({key}: {k})", None
+
+    def apply():
+        with torch.no_grad():
+            for dst, src in copies:
+                # In place: the card copy every fetch and snapshot reads.
+                dst.copy_(src)
+        for k, v in attrs.items():
+            setattr(p, k, v)
+    return None, apply
+
+
 def _place_buffers(layer, device):
     """Swaps move only parameters: host buffers (a GGUF linear's input permutation) go to the layer's card once."""
     if device is None or device.type in ("cpu", "meta"):
@@ -2690,7 +2739,7 @@ class BlockSwap:
                             host = b.host_views()
                         value = own.get(idx)
                         if value is None:
-                            value = own[idx] = _own_storage(host[idx])
+                            value = own[idx] = _packed_value(p, _own_storage(host[idx]))
                     state_dict[prefix + name] = value
         return hook
 
@@ -2711,6 +2760,14 @@ class BlockSwap:
                 if not isinstance(value, torch.Tensor):
                     continue
                 shape = torch.Size(b.sig[idx][0])
+                # A packed stack's scales live on p, not in the host copy: checked here, set once the bytes are.
+                bad, companions = _companion_load(p, value, key) if value.shape == shape else (None, None)
+                if bad is not None:
+                    # `p` so torch's own copy_ (laxer on scale dtype) cannot write a resident stack.
+                    error_msgs.append(bad)
+                    state_dict[key] = p
+                    continue
+                errors = len(error_msgs)
                 if value.shape != shape:
                     error_msgs.append(f"size mismatch for {key}: copying a param with shape {value.shape} from "
                                       f"checkpoint, the shape in current model is {shape}.")
@@ -2732,6 +2789,8 @@ class BlockSwap:
                             ", so load_state_dict cannot change it. Load these weights before offload_layers is "
                             "installed" + ("" if b.disk is not None else
                                            ", or set UNSLOTH_BLOCK_SWAP_COMPRESS=0 to keep host RAM layers raw") + ".")
+                if companions is not None and len(error_msgs) == errors:
+                    companions()
                 state_dict[key] = p
         return hook
 
