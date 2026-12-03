@@ -1,9 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""CPU tensors reaching glm5_next / kimi_linear KDA on a host with fla live take the wrapper's torch fallback
-(fla's Triton kernels cannot read CPU pointers); other devices keep fla, and the GLM safe_gate routing still applies."""
-
 import os
 import sys
 import types
@@ -61,20 +58,19 @@ def glm5(monkeypatch):
 
 
 CPU = torch.zeros(1)
-META = torch.empty(1, device = "meta")  # stands in for a GPU tensor
+META = torch.empty(1, device = "meta")
 
 
 @pytest.mark.parametrize("name", ["glm5_next", "kimi_linear"])
 def test_cpu_calls_take_the_torch_fallback_other_devices_keep_fla(monkeypatch, name):
     module, chunk_kda, seen = _fake_kda_module(monkeypatch, f"transformers.models.{name}.modeling_{name}")
     assert fla_vendor._install_kda_cpu_torch_path() == 2
-    assert fla_vendor._install_kda_cpu_torch_path() == 0  # idempotent
+    assert fla_vendor._install_kda_cpu_torch_path() == 0
     module.chunk_kimi_delta_attention(CPU, g = 1)
     module.recurrent_kimi_delta_attention(CPU, g = 1)
     module.chunk_kimi_delta_attention(META, g = 1)
     module.recurrent_kimi_delta_attention(META, g = 1)
     assert seen == [("torch", []), ("torch_recurrent",), ("fla", False, None), ("fla_recurrent",)]
-    # Repair and binding checks still see the fla kernel itself, so the repair keeps the router.
     assert fla_vendor._resolved_implementation(module.chunk_kimi_delta_attention) is chunk_kda
 
 
@@ -88,7 +84,7 @@ def test_safe_gate_and_cpu_router_compose(glm5, router_first):
         fla_vendor._glm5_record_kda_bound(-5.0)
         fla_vendor._install_kda_cpu_torch_path()
     module.chunk_kimi_delta_attention(META, g = 1)
-    module.chunk_kimi_delta_attention(CPU, g = 1)  # no safe_gate kwargs leak into the torch fallback
+    module.chunk_kimi_delta_attention(CPU, g = 1)
     fla_vendor._glm5_record_kda_bound(-3.0)  # mixed bounds turn safe_gate off, the router stays
     module.chunk_kimi_delta_attention(META, g = 1)
     module.chunk_kimi_delta_attention(CPU, g = 1)

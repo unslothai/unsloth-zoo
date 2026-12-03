@@ -898,9 +898,7 @@ def _apply_glm5_kda_safe_gate(bound):
     return applied
 
 
-# transformers binds fla's chunk_kda / fused_recurrent_kda per import, not per device, so CPU tensors on a GPU host
-# reached fla's Triton kernels ("Pointer argument cannot be accessed from Triton"). glm5_next / kimi_linear (and
-# unsloth's compiled copies) route CPU calls to the wrapper's own torch fallback; other devices keep fla.
+# transformers binds fla's KDA kernels per import, not per device, so CPU tensors would reach Triton kernels.
 _KDA_HUB_WRAPPERS = ("chunk_kimi_delta_attention", "recurrent_kimi_delta_attention")
 _KDA_CPU_INNER = "_unsloth_kda_cpu_inner"
 
@@ -917,7 +915,6 @@ def _make_kda_cpu_router(kernel, torch_fallback):
 
 
 def _install_kda_cpu_torch_path(packages = _KDA_MODELING):
-    """Wrap the fla kernel inside each KDA kernel-hub wrapper so CPU tensors take its torch fallback. Idempotent."""
     routed = 0
     for modname in _l2norm_modules(packages):
         module = sys.modules.get(modname)
