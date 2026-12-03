@@ -105,10 +105,11 @@ def test_fused_head_scores_only_labelled_rows_with_identical_results(monkeypatch
     rows_all, out_all, grads_all = run(original)
     rows_kept, out_kept, grads_kept = run(compact)
     assert sum(rows_all) == mask.numel() and sum(rows_kept) == int(mask.sum()) < mask.numel()
-    assert torch.equal(out_kept.log_probs[mask], out_all.log_probs[mask])
+    # Fewer rows change the BLAS blocking (Accelerate on macOS), so float32 matches to rounding, not bitwise.
+    torch.testing.assert_close(out_kept.log_probs[mask], out_all.log_probs[mask], rtol = 1e-5, atol = 1e-5)
     assert torch.count_nonzero(out_kept.log_probs[~mask]) == 0
     if "entropy" in outputs:
-        assert torch.equal(out_kept.entropy[mask], out_all.entropy[mask])
+        torch.testing.assert_close(out_kept.entropy[mask], out_all.entropy[mask], rtol = 1e-5, atol = 1e-5)
     assert grads_kept.keys() == grads_all.keys() and len(grads_all) > 0
     for name in grads_all:
-        torch.testing.assert_close(grads_kept[name], grads_all[name], rtol = 0, atol = 1e-6, msg = name)
+        torch.testing.assert_close(grads_kept[name], grads_all[name], rtol = 1e-4, atol = 1e-5)
