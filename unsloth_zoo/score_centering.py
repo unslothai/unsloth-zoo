@@ -403,6 +403,13 @@ def record_rollout_topk(request_outputs, k, contexts = None):
             if key in rollout["ambiguous"]:
                 del rollout["raw"][key]
                 stored -= 1
+        # Lookups fall back to older rollouts: keep their copy of an ambiguous key (another image) out too.
+        for older in _STATE.rollouts.values():
+            if older is not rollout and not ambiguous.isdisjoint(older["raw"]):
+                for key in ambiguous:
+                    older["raw"].pop(key, None)
+                older["index"].clear()
+                older["prompts"].clear()
         rollout["index"].clear()
         rollout["prompts"].clear()
         while len(_STATE.rollouts) > _MAX_ROLLOUTS:

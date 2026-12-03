@@ -180,3 +180,24 @@ def test_grpo_loss_warns_when_centering_is_requested_but_off(monkeypatch):
     monkeypatch.setenv(sc.SCORE_CENTERING_ENV, "0")
     _loss_mask(monkeypatch, _batch(0), 0)
     assert not [m for m in warned if "SCORE_CENTERING" in m]
+
+
+def _image(v):
+    return {"prompt": "q", "multi_modal_data": {"image": torch.full((2,), float(v))}}
+
+
+def test_ambiguous_key_does_not_fall_back_to_an_older_rollout():
+    # Rollout 1 records two keys once (image X); rollout 2 records both under two other images. Rollout 2's rows
+    # must not take rollout 1's heads (another image, an older policy).
+    sc.reset_score_centering()
+    gen = torch.Generator().manual_seed(3)
+    k = 4
+    answers = (ANSWER, [8, 3])
+    rows = torch.tensor([PROMPT + a for a in answers for _ in range(2)])
+    params = types.SimpleNamespace(logprobs = None)
+    llm = sc.wrap_vllm_generate_topk(_LLM([_output(PROMPT, a, 50, k, gen)[0] for a in answers]), k)
+    llm.generate([_image(0), _image(0)], sampling_params = params)
+    assert sc.lookup_rollout_topk(rows, len(ANSWER), k, None)[2].tolist() == [True] * 4
+    llm.outputs = [_output(PROMPT, a, 50, k, gen)[0] for a in answers for _ in range(2)]
+    llm.generate([_image(1), _image(2), _image(1), _image(2)], sampling_params = params)
+    assert sc.lookup_rollout_topk(rows, len(ANSWER), k, None)[2].tolist() == [False] * 4
