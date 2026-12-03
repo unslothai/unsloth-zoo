@@ -796,8 +796,9 @@ if _HAS_TRITON:
         t = tl.where(ok, t, -float("inf"))
         ms, js = tl.max(s, 0, return_indices = True, return_indices_tie_break_left = True)
         mt = tl.max(t, 0)
-        es = tl.exp(s - ms)
-        et = tl.exp(t - mt)
+        # A block of only -inf logits (masked vocabulary rows): exponent reference 0, so its sums are 0, not NaN.
+        es = tl.exp(s - tl.where(ms > -float("inf"), ms, 0.0))
+        et = tl.exp(t - tl.where(mt > -float("inf"), mt, 0.0))
         off = tl.arange(0, BLOCK) != js
         ls, lt, s_off, t_off = tl.reduce((es, et, tl.where(off, es, 0.0), tl.where(off, et, 0.0)), 0, _fl_add4)
         o = stat_ptr + (row.to(tl.int64) * NB + blk) * 7
@@ -918,8 +919,9 @@ if _HAS_TRITON:
         q_o = r_t / sum_t
         lse_s = top_s + tl.log(sum_s)
         lse_t = top_t + tl.log(sum_t)
-        sj = x - lse_s
-        tj = y - lse_t
+        # A -inf logit's log-prob is the lowest finite fp32 (its p / q is still 0): 0 * finite, not 0 * -inf.
+        sj = tl.maximum(x - lse_s, -3.4028234663852886e38)
+        tj = tl.maximum(y - lse_t, -3.4028234663852886e38)
         ls_j = tl.where(p_o < 0.5, _fl_log1p_neg(tl.minimum(p_o, 0.5)), sj)
         lt_j = tl.where(q_o < 0.5, _fl_log1p_neg(tl.minimum(q_o, 0.5)), tj)
         a = aux_ptr + row.to(tl.int64) * 8
@@ -957,8 +959,8 @@ if _HAS_TRITON:
         s, t, ds = _fl_jsd_load(s_ptr, t_ptr, row, cols, ok, stride, s_scale, s_cap, t_scale, t_cap, inv_t,
                                 S_SCALE, S_CAP, T_SCALE, T_CAP)
         a = aux_ptr + row.to(tl.int64) * 8
-        ls = s - tl.load(a)
-        lt = t - tl.load(a + 1)
+        ls = tl.maximum(s - tl.load(a), -3.4028234663852886e38)
+        lt = tl.maximum(t - tl.load(a + 1), -3.4028234663852886e38)
         off = ok & (cols != tl.load(a + 2).to(tl.int32))
         p = tl.exp(ls)
         q = tl.exp(lt)
@@ -973,6 +975,9 @@ if _HAS_TRITON:
         else:
             # lt - m = -log((1 - (1 - b)) + (1 - b) exp(ls - lt)): the mirrored log-mix, not (lt - ls) - (m - ls).
             mix, tmix = _fl_log_mix_fast(lt - ls, beta, onemb, MIRROR)
+            # A masked student logit (p = 0) has m = log(beta) + lt exactly: lt - m = -log(beta), which the unmirrored
+            # delta - mix loses at delta ~ 3.4e38.
+            tmix = tl.where(ls > -3.4028234663852886e38, tmix, -tl.log(beta))
             tl.store(o, tl.sum(tl.where(off, q * tmix, 0.0), 0))
             tl.store(o + 1, tl.sum(tl.where(off, p * (-mix - tl.load(a + 3)), 0.0), 0))
 
@@ -989,8 +994,8 @@ if _HAS_TRITON:
         s, t, ds = _fl_jsd_load(s_ptr, t_ptr, row, cols, ok, stride, s_scale, s_cap, t_scale, t_cap, inv_t,
                                 S_SCALE, S_CAP, T_SCALE, T_CAP)
         a = aux_ptr + row.to(tl.int64) * 8
-        ls = s - tl.load(a)
-        lt = t - tl.load(a + 1)
+        ls = tl.maximum(s - tl.load(a), -3.4028234663852886e38)
+        lt = tl.maximum(t - tl.load(a + 1), -3.4028234663852886e38)
         p = tl.exp(ls)
         if MODE == 1:
             d = ls - lt
@@ -2540,7 +2545,11 @@ def _jsd_chunk(ls, lt, beta, want_grad):
 
     Buffers ls / lt are consumed. Interior beta: m = log((1 - b) p + b q),
     loss = b KL(q || M) + (1 - b) KL(p || M), dz = (1 - b) (g - p sum g) with g = p (ls - m).
-    beta 0 / 1 take the student's top token j from the mass of the others (_jsd_peak); beta 0 has dz_j = q_o - p_o."""
+    beta 0 / 1 take the student's top token j from the mass of the others (_jsd_peak); beta 0 has dz_j = q_o - p_o.
+    -inf log-probs are clamped to the lowest finite value: p or q stays 0, so 0 * finite, not 0 * -inf = NaN."""
+    lowest = torch.finfo(ls.dtype).min
+    ls.clamp_min_(lowest)
+    lt.clamp_min_(lowest)
     if beta == 0.0:
         j = ls.argmax(-1, keepdim = True)
         ls_j, lt_j = ls.gather(1, j), lt.gather(1, j)
@@ -2617,8 +2626,10 @@ def _jsd_body(s, t, factor, beta: float, inv_t: float, s_scale: float, s_cap: fl
     if t_cap != 0.0:
         t = t_cap * torch.tanh(t / t_cap)
     t = t * inv_t
-    ls = s - torch.logsumexp(s, dim = -1, keepdim = True)
-    lt = t - torch.logsumexp(t, dim = -1, keepdim = True)
+    # A -inf logit: its log-prob clamped to the lowest finite value, as _jsd_chunk (0 weight times a finite term).
+    lowest = torch.finfo(s.dtype).min
+    ls = (s - torch.logsumexp(s, dim = -1, keepdim = True)).clamp_min(lowest)
+    lt = (t - torch.logsumexp(t, dim = -1, keepdim = True)).clamp_min(lowest)
     p = torch.exp(ls)
     # The student's top token j, as _jsd_chunk: its log-probs from the mass of the others, d shifted by d_j.
     j = ls.argmax(-1, keepdim = True)
