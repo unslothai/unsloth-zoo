@@ -30,6 +30,10 @@ def _dequantize_path(monkeypatch):
     # These pin the dequantize + grouped GEMM path bitwise; the fused decode-in-GEMM path is covered by
     # test_packed_experts_fused.py.
     monkeypatch.setenv("UNSLOTH_PACKED_EXPERTS_FUSED", "0")
+    # Where the Triton grouped GEMM is on (sm80 / sm86 / sm89 / sm120), the dense arm folds the LoRA into its base
+    # GEMM (moe_lora_fold) while the packed arm adds the separated LoRA after it: equal up to rounding, not bitwise.
+    # test_packed_lora_step_close_to_dense_with_the_lora_fold covers that default.
+    monkeypatch.setenv("UNSLOTH_MOE_LORA_FOLD", "0")
 
 
 @pytest.fixture
@@ -151,6 +155,20 @@ def test_packed_lora_step_bitwise_vs_dense(monkeypatch, grouped_mm_device, fmt):
     base = _base(packed_model)
     assert is_new_packed_expert_param(base.gate_up_proj) and is_new_packed_expert_param(base.down_proj)
     assert base.gate_up_proj.grad is None and base.down_proj.grad is None
+
+
+@pytest.mark.parametrize("fmt", ["nvfp4", "mxfp8"])
+def test_packed_lora_step_close_to_dense_with_the_lora_fold(monkeypatch, grouped_mm_device, fmt):
+    monkeypatch.setenv("UNSLOTH_MOE_LORA_FOLD", "1")
+    packed_model, dense_model = _pair(fmt, grouped_mm_device)
+    x, idx, w = _route(grouped_mm_device)
+    out_p, grads_p = _train_step(packed_model, x, idx, w)
+    out_d, grads_d = _train_step(dense_model, x, idx, w)
+    assert set(grads_p) == set(grads_d) and len(grads_p) == 5
+    for name, got, want in [("out", out_p, out_d)] + [(n, grads_p[n], grads_d[n]) for n in grads_p]:
+        got, want = got.float(), want.float()
+        assert torch.isfinite(got).all(), name
+        assert (got - want).abs().max() <= 2e-2 * want.abs().max(), name
 
 
 @pytest.mark.parametrize("fmt", ["nvfp4", "mxfp8"])
