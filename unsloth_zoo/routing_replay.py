@@ -632,8 +632,7 @@ def _interior_pad(full, pad):
 
 
 def _pad_before_last_real(full, pad):
-    """True when a pad id precedes the last real token of `full`: leading or interior. A capture holds no padding,
-    so that pad id was an attended eos every later token's route saw; a trailing one comes after them all."""
+    """A pad id before the last real token: captures hold no padding, so it was an attended eos."""
     real = [i for i, t in enumerate(full) if t != pad]
     return bool(real) and any(t == pad for t in full[: real[-1]])
 

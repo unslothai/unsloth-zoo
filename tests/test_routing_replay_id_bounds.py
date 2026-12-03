@@ -101,8 +101,7 @@ def test_eos_inside_recorded_history_is_not_borrowed(replay):
 
 
 def test_leading_eos_of_recorded_history_is_not_borrowed(replay):
-    # pad == eos: a fully attended [10, 20, 30] is another prefix than the recorded [EOS, 10, 20, 30], whose
-    # routes for 10 and 20 saw the leading eos.
+    # pad == eos: the recorded routes of 10, 20, 30 saw the leading eos.
     rr._STATE.pad_token_id = EOS
     _record([EOS, 10, 20, 30], [[0, 1], [1, 2], [2, 3]])
     ids = torch.tensor([[10, 20, 30]])
@@ -112,7 +111,7 @@ def test_leading_eos_of_recorded_history_is_not_borrowed(replay):
     own = torch.tensor([[EOS, 10, 20, 30]])
     out = rr._build_replay(own, None, torch.ones_like(own))
     assert out[:3, 0].tolist() == [[0, 1], [1, 2], [2, 3]]
-    # The same eos as left padding outside the mask is the trainer's, not the capture's: still no match.
+    # Left padding outside the mask: the trainer never attends it.
     padded = torch.tensor([[EOS, 10, 20, 30]])
     out = rr._build_replay(padded, None, torch.tensor([[0, 1, 1, 1]]))
     assert out is None or bool((out < 0).all())
