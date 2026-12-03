@@ -1663,7 +1663,9 @@ def test_windows_compile_loads_the_msvc_environment(monkeypatch, tmp_path):
         return SimpleNamespace(returncode = 0, stdout = listing.encode("utf-16-le"))
 
     monkeypatch.setattr(subprocess, "run", fake_run)
-    monkeypatch.setattr(shutil, "which", lambda name: state["cl"] and name == "cl" and state["cl"] + "\\cl.exe")
+    monkeypatch.setattr(shutil, "which", lambda name, path = None: state["cl"] and name == "cl" and state["cl"] + "\\cl.exe")
+    from unsloth_zoo.cpu import runtime
+    monkeypatch.setattr(runtime, "cpu_machine", lambda: "amd64")
     assert loader._load_msvc_environment() is True
     assert os.environ["INCLUDE"] == "C:\\VC\\include" and os.environ["PATH"].startswith(cl_dir)
     assert os.environ.get("OTHER") != "x"

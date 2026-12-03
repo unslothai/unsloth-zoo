@@ -894,45 +894,71 @@ def _fall_back_to_eager_on_compile_error(layers):
             pass  # a class that cannot be subclassed / reassigned keeps the in-place eager rerun
 
 
+def _python_is_arm64():
+    # cpu_machine, not platform.machine: an emulated x64 Python on Windows on Arm needs the x64 compiler.
+    from .runtime import cpu_machine
+    return cpu_machine() in ("arm64", "aarch64")
+
+
+def _msvc_targets_this_machine(cl):
+    """cl.exe sits in bin\\Host<host>\\<target>: an x64-targeting cl builds kernels an ARM64 Python cannot load."""
+    return not _python_is_arm64() or os.path.basename(os.path.dirname(cl)).lower() == "arm64"
+
+
 def _load_msvc_environment():
-    """Windows: Inductor needs `cl` on PATH (a Developer Prompt); load vcvars64.bat's environment. True if cl is reachable."""
+    """Windows: Inductor needs `cl` on PATH (a Developer Prompt); load the Visual Studio environment for this
+    machine (vcvars64.bat on x64; vcvarsall arm64, else the x64-hosted arm64 cross compiler, on Windows on Arm,
+    where the x64 compiler's objects fail to link: LNK4272 / LNK1120). True if a cl for this machine is reachable."""
     import shutil
     import subprocess
-    if shutil.which("cl"):
+    cl = shutil.which("cl")
+    if cl and _msvc_targets_this_machine(cl):
         return True
+    arm = _python_is_arm64()
     root = os.environ.get("ProgramFiles(x86)") or r"C:\Program Files (x86)"
     vswhere = os.path.join(root, "Microsoft Visual Studio", "Installer", "vswhere.exe")
     if not os.path.isfile(vswhere):
         return False
     hidden = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
+    component = "Microsoft.VisualStudio.Component.VC.Tools." + ("ARM64" if arm else "x86.x64")
     try:
         done = subprocess.run(
-            [vswhere, "-latest", "-products", "*", "-requires", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
-             "-property", "installationPath", "-utf8"],
+            [vswhere, "-latest", "-products", "*", "-requires", component, "-property", "installationPath", "-utf8"],
             capture_output = True, text = True, encoding = "utf-8", errors = "replace", timeout = 60, **hidden,
         )
         install = (done.stdout or "").strip().splitlines()
         if done.returncode != 0 or not install:
             return False
-        vcvars = os.path.join(install[0].strip(), "VC", "Auxiliary", "Build", "vcvars64.bat")
-        if not os.path.isfile(vcvars):
-            return False
-        # /u: UTF-16 `set` output, so non-ASCII PATH entries survive.
-        done = subprocess.run(f'cmd /d /u /s /c ""{vcvars}" >nul 2>&1 && set"', capture_output = True,
-                              timeout = 120, **hidden)
+        build = os.path.join(install[0].strip(), "VC", "Auxiliary", "Build")
+        if arm:
+            calls = [f'"{os.path.join(build, "vcvarsall.bat")}" {target}' for target in ("arm64", "x64_arm64")]
+        else:
+            calls = [f'"{os.path.join(build, "vcvars64.bat")}"']
     except Exception:
         return False
-    if done.returncode != 0:
-        return False
-    env = {}
-    for line in (done.stdout or b"").decode("utf-16-le", errors = "replace").splitlines():
-        key, sep, value = line.partition("=")
-        if sep and key.upper() in ("PATH", "INCLUDE", "LIB", "LIBPATH"):
-            env[key.upper()] = value
-    if "PATH" not in env or "INCLUDE" not in env:
-        return False
-    os.environ.update(env)
-    return bool(shutil.which("cl"))
+    for call in calls:
+        if not os.path.isfile(call.split('"')[1]):
+            continue
+        try:
+            # /u: UTF-16 `set` output, so non-ASCII PATH entries survive.
+            done = subprocess.run(f'cmd /d /u /s /c "{call} >nul 2>&1 && set"', capture_output = True,
+                                  timeout = 120, **hidden)
+        except Exception:
+            continue
+        if done.returncode != 0:
+            continue
+        env = {}
+        for line in (done.stdout or b"").decode("utf-16-le", errors = "replace").splitlines():
+            key, sep, value = line.partition("=")
+            if sep and key.upper() in ("PATH", "INCLUDE", "LIB", "LIBPATH"):
+                env[key.upper()] = value
+        if "PATH" not in env or "INCLUDE" not in env:
+            continue
+        found = shutil.which("cl", path = env["PATH"])
+        if found and _msvc_targets_this_machine(found):
+            os.environ.update(env)
+            return True
+    return False
 
 
 @functools.cache
