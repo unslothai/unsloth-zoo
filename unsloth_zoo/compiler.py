@@ -3467,6 +3467,10 @@ def create_standalone_class(
         )
     definition = definition_matches[0]
     leftover = full_class[full_class.find(definition) + len(definition) :]
+    if patched_forward_info and "**" not in definition:
+        # The stock signature takes no **kwargs, so neither can the call: a patch that accepts them for newer
+        # transformers (Qwen4ExpTextPLELayer, 5.25) raised NameError on older versions (5.18).
+        parameters = ", ".join(part for part in forwarding_parts if not part.startswith("**"))
 
     # Add **loss_kwargs
     if add_loss_kwargs and "**" not in parameters:
