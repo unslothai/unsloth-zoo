@@ -3003,14 +3003,13 @@ def plan_block_swap(
             config, seq_len, batch_size, extra_bytes = _lora_training_bytes(lora_params)
         )
         reserve_basis = f"LoRA rank {lora_rank} with adamw_8bit"
-        # MoE: the estimate puts LoRA on every expert stack (Qwen4-35B-A3B: 0.92B adapter params, 8.6 GiB of the
-        # reserve). Used below only when that assumption leaves no layer count that fits: adapters on the attention /
-        # dense linears need far less (the usual low-VRAM MoE recipe), so the load goes ahead for them.
+        # MoE fallback when LoRA on every expert stack fits no count: dense-linear adapters (low-VRAM MoE recipe).
         dense_params = lora_param_count(layers, lora_rank, expert_stacks = False)
         if dense_params < lora_params:
             dense_reserve = estimate_training_reserve_bytes(
                 config, seq_len, batch_size, extra_bytes = _lora_training_bytes(dense_params)
             )
+        reserve_note = len(notes)
         notes.append(
             f"the reserve assumes LoRA rank {lora_rank} on every linear and expert stack, trained with adamw_8bit "
             f"(Unsloth's default optimizer); a 32-bit AdamW needs {lora_params * 10 / _GiB:.2f} GiB more: "
@@ -3087,7 +3086,6 @@ def plan_block_swap(
         return False, None
 
     def search():
-        """Fewest swapped layers that fit the cards with `reserve_bytes` free: (count, plan); raises when none does."""
         nonlocal use_embedding
         use_embedding = False
         ok, plan = fits(0)
@@ -3130,7 +3128,7 @@ def plan_block_swap(
         return sum(swapped(n)) + (embedding + streamed if use_embedding else 0)
 
     def over_host(n):
-        return max_host_bytes is not None and n > 0 and host_bytes(n) > max_host_bytes
+        return max_host_bytes is not None and host_bytes(n) > max_host_bytes
 
     try:
         n, plan = search()
@@ -3138,11 +3136,14 @@ def plan_block_swap(
     except DeviceMapInfeasible as error:
         n, plan, full_error = 0, None, error
     if (full_error is not None or over_host(n)) and dense_reserve is not None and dense_reserve < reserve_bytes:
-        # LoRA on every expert stack fits no layer count on the card (or needs more host RAM than there is): plan
-        # for adapters on the attention / dense linears, the usual low-VRAM MoE recipe, instead of refusing.
         expert_bytes = reserve_bytes - dense_reserve
         reserve_bytes = dense_reserve
         reserve_basis = f"LoRA rank {lora_rank} with adamw_8bit on the dense linears"
+        notes[reserve_note] = (
+            f"the reserve assumes LoRA rank {lora_rank} on the attention / dense linears, trained with adamw_8bit "
+            f"(Unsloth's default optimizer); a 32-bit AdamW needs {dense_params * 10 / _GiB:.2f} GiB more: "
+            "pass reserve_bytes or a fixed layer count"
+        )
         notes.append(
             f"LoRA on every expert stack would need {expert_bytes / _GiB:.2f} GiB more, which no layer count frees "
             + ("on this card" if full_error is not None else "within the host RAM the offload may use")
@@ -3153,8 +3154,9 @@ def plan_block_swap(
     elif full_error is not None:
         raise full_error
     if over_host(n):
+        moved = f"{n} of {L} decoder layers" + (" and the input embedding" if use_embedding else "")
         raise DeviceMapInfeasible(
-            f"offload_layers = 'auto' needs {n} of {L} decoder layers ({host_bytes(n) / _GiB:.2f} GiB) in host RAM "
+            f"offload_layers = 'auto' needs {moved} ({host_bytes(n) / _GiB:.2f} GiB) in host RAM "
             f"to keep {reserve_bytes / _GiB:.2f} GiB free for training"
             + (f" ({reserve_basis})" if reserve_basis else "")
             + f", but only {max_host_bytes / _GiB:.2f} GiB of host RAM is available for them. Lower max_seq_length "

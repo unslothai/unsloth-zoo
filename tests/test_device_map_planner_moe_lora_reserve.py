@@ -168,6 +168,8 @@ def test_long_context_plans_for_dense_lora_when_expert_lora_fits_no_count(t4_moe
     )
     assert "dense linears" in plan.describe().splitlines()[0]
     assert any("on every expert stack would need" in n for n in plan.notes)
+    adamw = next(n for n in plan.notes if "32-bit AdamW" in n)
+    assert f"{dense * 10 / _GiB:.2f} GiB more" in adamw and "expert stack" not in adamw
 
 
 def test_short_context_keeps_the_expert_lora_reserve(t4_moe, monkeypatch):
@@ -209,3 +211,15 @@ def test_host_cap_refuses_before_loading_when_nothing_fits(t4_moe, monkeypatch):
     model, kw = t4_moe
     with pytest.raises(DeviceMapInfeasible, match = "host RAM is available"):
         plan_block_swap(seq_len = 1024, max_host_bytes = 64 << 20, **kw)
+
+
+def test_host_cap_counts_the_input_embedding(t4_moe, monkeypatch):
+    # On a 20 GiB card only the embedding (0.86 GiB) leaves; a 0.5 GiB host cap cannot take it.
+    monkeypatch.setenv("UNSLOTH_OFFLOAD_SHARED_SLOTS", "0")
+    model, kw = t4_moe
+    kw["max_memory"] = {0: 20 * _GiB}
+    plan = plan_block_swap(seq_len = 512, **kw)
+    assert plan.layers == 0 and plan.offload_embedding
+    capped = plan_block_swap(seq_len = 512, max_host_bytes = _GiB // 2, **kw)
+    assert capped.layers == 0 and not capped.offload_embedding
+    assert "dense linears" in capped.describe().splitlines()[0]
