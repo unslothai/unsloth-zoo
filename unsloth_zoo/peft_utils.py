@@ -43,7 +43,8 @@ MOE_ROUTER_MODULES = frozenset((
 # Qwen4Exp (Qwen3.8-Flash-Next): the QSA indexer picks key blocks with an integer top-k, so the LM loss sends its
 # index_qk_proj no gradient (ms-swift also leaves it out of all-linear). Its PLE key_proj / value_proj and the
 # model-level hyper_connection_mixer carry no attention / mlp tag on a text-only load, so they get named branches.
-QWEN4_EXP_MODEL_TYPES = frozenset(("qwen4_exp", "qwen4_exp_text"))
+# Qwen4-35B-A3B (qwen4_moe) is the same architecture under its own model_type.
+QWEN4_EXP_MODEL_TYPES = frozenset(("qwen4_exp", "qwen4_exp_text", "qwen4_moe", "qwen4_moe_text"))
 
 # LFM2 ShortConv blocks sit under `conv` (no attention / MLP tag), so their Linears need a named branch.
 LFM2_MODEL_TYPES = frozenset(("lfm2", "lfm2_moe"))
