@@ -2992,12 +2992,21 @@ def plan_block_swap(
     L = len(layers)
 
     reserve_basis = ""
+    dense_reserve = None
     if reserve_bytes is None:
         lora_params = lora_param_count(layers, lora_rank)
         reserve_bytes = estimate_training_reserve_bytes(
             config, seq_len, batch_size, extra_bytes = _lora_training_bytes(lora_params)
         )
         reserve_basis = f"LoRA rank {lora_rank} with adamw_8bit"
+        # MoE: the estimate puts LoRA on every expert stack (Qwen4-35B-A3B: 0.92B adapter params, 8.6 GiB of the
+        # reserve). Used below only when that assumption leaves no layer count that fits: adapters on the attention /
+        # dense linears need far less (the usual low-VRAM MoE recipe), so the load goes ahead for them.
+        dense_params = lora_param_count(layers, lora_rank, expert_stacks = False)
+        if dense_params < lora_params:
+            dense_reserve = estimate_training_reserve_bytes(
+                config, seq_len, batch_size, extra_bytes = _lora_training_bytes(dense_params)
+            )
         notes.append(
             f"the reserve assumes LoRA rank {lora_rank} on every linear and expert stack, trained with adamw_8bit "
             f"(Unsloth's default optimizer); a 32-bit AdamW needs {lora_params * 10 / _GiB:.2f} GiB more: "
@@ -3077,6 +3086,17 @@ def plan_block_swap(
     n = 0
     if not ok and (embedding or streamed):
         use_embedding = True
+        ok, plan = fits(0)
+    if not ok and dense_reserve is not None and dense_reserve < reserve_bytes and not fits(L - 1)[0]:
+        # Even L - 1 swapped layers do not fit with LoRA on every expert stack: plan for the dense linears instead.
+        expert_bytes = reserve_bytes - dense_reserve
+        reserve_bytes = dense_reserve
+        reserve_basis = f"LoRA rank {lora_rank} with adamw_8bit on the dense linears"
+        notes.append(
+            f"LoRA on every expert stack would need {expert_bytes / _GiB:.2f} GiB more, which no layer count frees "
+            "on this card: planned for adapters on the attention / dense linears only. Adapters on the expert stacks "
+            "as well will not fit this card at this sequence length."
+        )
         ok, plan = fits(0)
     if not ok:
         # Identical layers: feasibility only improves as more leave the cards, so bisect on the count.

@@ -145,3 +145,43 @@ def test_explicit_reserve_has_no_basis(t4_moe):
     model, kw = t4_moe
     plan = plan_block_swap(seq_len = 1024, reserve_bytes = 2 * _GiB, **kw)
     assert plan.reserve_basis == "" and "adamw_8bit" not in plan.describe()
+
+
+def test_long_context_plans_for_dense_lora_when_expert_lora_fits_no_count(t4_moe, monkeypatch):
+    # At 8K tokens rank-16 LoRA on every expert stack (4.0 GiB of state) plus the activations fits no count on the
+    # T4, so the load used to refuse even though adapters on the attention / dense linears train there. The plan now
+    # falls back to the dense-linear reserve and says what the expert stacks would need.
+    monkeypatch.setenv("UNSLOTH_OFFLOAD_SHARED_SLOTS", "0")
+    model, kw = t4_moe
+    from unsloth_zoo.block_swap import estimate_training_reserve_bytes, find_decoder_layers, lora_param_count
+    layers = find_decoder_layers(model)
+    full = lora_param_count(layers, 16)
+    dense = lora_param_count(layers, 16, expert_stacks = False)
+    assert 0 < dense < full // 10
+    with pytest.raises(DeviceMapInfeasible):
+        plan_block_swap(seq_len = 8192, reserve_bytes = estimate_training_reserve_bytes(
+            model.config, 8192, 1, extra_bytes = full * 10 + full // 32), **kw)
+    plan = plan_block_swap(seq_len = 8192, **kw)
+    assert 0 < plan.layers < plan.total_layers
+    assert plan.reserve_bytes == estimate_training_reserve_bytes(
+        model.config, 8192, 1, extra_bytes = dense * 10 + dense // 32
+    )
+    assert "dense linears" in plan.describe().splitlines()[0]
+    assert any("on every expert stack would need" in n for n in plan.notes)
+
+
+def test_short_context_keeps_the_expert_lora_reserve(t4_moe, monkeypatch):
+    # Where the full assumption fits some count, nothing changes.
+    monkeypatch.setenv("UNSLOTH_OFFLOAD_SHARED_SLOTS", "0")
+    model, kw = t4_moe
+    plan = plan_block_swap(seq_len = 1024, **kw)
+    assert plan.layers == _SWAPPED["0"][1024]
+    assert "dense linears" not in plan.describe()
+    assert not any("would need" in n for n in plan.notes)
+
+
+def test_explicit_reserve_never_falls_back(t4_moe, monkeypatch):
+    monkeypatch.setenv("UNSLOTH_OFFLOAD_SHARED_SLOTS", "0")
+    model, kw = t4_moe
+    with pytest.raises(DeviceMapInfeasible):
+        plan_block_swap(seq_len = 8192, reserve_bytes = 13 * _GiB, **kw)

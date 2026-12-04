@@ -3553,8 +3553,9 @@ def estimate_training_reserve_bytes(config, seq_len, batch_size = 1, extra_bytes
     return int(base + base * fragmentation + int(safety_bytes))
 
 
-def lora_param_count(layers, r = 16):
-    """r * (in + out) per linear in `layers`, per expert on fused [experts, in, out] weights."""
+def lora_param_count(layers, r = 16, expert_stacks = True):
+    """r * (in + out) per linear in `layers`, per expert on fused [experts, in, out] weights (expert_stacks = False
+    leaves those out)."""
     total = 0
     for layer in layers:
         for module in layer.modules():
@@ -3566,6 +3567,8 @@ def lora_param_count(layers, r = 16):
             # transformers Conv1D (GPT-2 family): `nf` outputs, weight stored [in, out].
             if isinstance(getattr(module, "nf", None), int) and weight is not None and weight.dim() == 2:
                 total += r * (weight.shape[0] + weight.shape[1])
+                continue
+            if not expert_stacks:
                 continue
             for name, p in module.named_parameters(recurse = False):
                 if p.dim() == 3 and "lora_" not in name:
