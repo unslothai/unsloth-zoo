@@ -1435,7 +1435,12 @@ def _get_text_backbone(model):
     if backbone is None and getattr(tm, "lm_head", None) is not None:
         # The Mamba lineage (Nemotron-H) names its stack `backbone`.
         backbone = getattr(tm, "backbone", None)
-    return backbone if callable(backbone) or _has_hidden_stack(backbone) else None
+        if not callable(backbone):
+            return None
+    # An MLX module with no forward (Molmo3's core) only holds the stack; its owner's full forward runs it.
+    if isinstance(backbone, nn.Module) and not callable(backbone) and not _has_hidden_stack(backbone):
+        return None
+    return backbone
 
 
 def _get_encoder_decoder_backbone(model):
