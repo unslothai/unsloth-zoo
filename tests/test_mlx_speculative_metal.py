@@ -2806,6 +2806,28 @@ def test_a_qwen4_moe_checkpoint_loads_and_drafts_as_qwen4_exp(qwen4, tmp_path, m
     assert "qwen4_moe_text" in mtp_split.MTP_SPLITTERS
 
 
+def test_a_cold_prequantized_qwen4_moe_load_routes_by_its_alias(tmp_path, monkeypatch):
+    import inspect
+    from mlx_vlm import utils as vlm_utils
+    from mlx_vlm.models import qwen4_exp
+    from mlx_vlm.speculative.drafters import mtp_split, qwen4_exp_mtp
+    from transformers import AutoProcessor
+    from unsloth_zoo.mlx import loader
+    if importlib.util.find_spec("mlx_vlm.models.qwen4_moe") is not None:
+        pytest.skip("mlx-vlm has qwen4_moe itself")
+    # Leave the alias's process-wide state as it was for the tests after this one.
+    drafter_cls = qwen4_exp_mtp.qwen4_exp_mtp.Qwen4ExpMTPDraftModel
+    for owner, name in ((qwen4_exp.VisionModel, "__init__"), (AutoProcessor, "from_pretrained"), (drafter_cls, "validate_target_compatibility")):
+        monkeypatch.setattr(owner, name, inspect.getattr_static(owner, name))
+    monkeypatch.setattr(mtp_split, "MTP_SPLITTERS", dict(mtp_split.MTP_SPLITTERS))
+    monkeypatch.setattr(loader, "_MLX_VLM_FAMILY_ALIASES_CHECKED", set())
+    monkeypatch.setattr(vlm_utils, "MODEL_REMAPPING", {k: v for k, v in vlm_utils.MODEL_REMAPPING.items() if k != "qwen4_moe"})
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "qwen4_moe", "text_config": QWEN4_TEXT,
+        "vision_config": {"model_type": "qwen4_moe_vision"}, "quantization_config": {"quant_method": "gptq", "bits": 4}}))
+    with pytest.raises(NotImplementedError, match = "mlx-vlm"):   # the mlx-vlm path cannot restore a dequantized load
+        loader.FastMLXModel.from_pretrained(str(tmp_path), text_only = True)
+
+
 @pytest.mark.parametrize("model_type", ["qwen4_moe", "qwen4_moe_text"])
 def test_a_qwen4_moe_checkpoint_in_mlx_lm_layout_loads_as_the_model_it_was_converted_from(qwen4, tmp_path, monkeypatch, model_type):
     import inspect
