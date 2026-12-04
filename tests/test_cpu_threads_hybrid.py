@@ -330,3 +330,15 @@ def test_fit_windows_hybrid_by_architecture(monkeypatch, machine, expected):
     monkeypatch.setattr(torch, "get_num_threads", lambda: threads[0])
     monkeypatch.setattr(torch, "set_num_threads", lambda n: threads.__setitem__(0, n))
     assert runtime.fit_cpu_threads() == expected
+
+
+def test_native_topology_read():
+    # Real OS call on whatever runner this is: no mocks
+    import sys
+    if sys.platform == "win32":
+        classes = runtime._windows_core_classes()
+        assert classes and all(isinstance(c, int) for c in classes)
+        assert len(classes) <= (__import__("os").cpu_count() or 1)
+    elif sys.platform == "darwin":
+        assert (runtime._darwin_sysctl_int("hw.physicalcpu") or 0) > 0
+    assert runtime.cpu_performance_cores() is None or runtime.cpu_performance_cores() >= runtime._MIN_FAST_CORES
