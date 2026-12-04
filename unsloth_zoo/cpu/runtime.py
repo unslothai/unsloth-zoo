@@ -24,6 +24,7 @@ __all__ = [
     "cpu_capabilities",
     "apply_cpu_security_patches",
     "cpu_compute_cores",
+    "cpu_performance_cores",
     "fit_cpu_threads",
     "fit_cpu_allocator",
     "cpu_heap_reuse",
@@ -686,6 +687,159 @@ def cpu_compute_cores():
     return max(1, min(cores, quota) if quota else cores)
 
 
+# Hybrid CPUs (performance + efficiency cores). torch's default pool is one thread per physical core of every type
+# (only its Apple Silicon build reads hw.perflevel0), and each OpenMP region of a training step splits the work evenly,
+# so every barrier waits on the slow cores. Windows on Arm, 10 + 10 cores, Qwen3-0.6B LoRA SFT: 20 threads (torch's
+# default) 15.9 s/step, 8 to 10 threads 7.4 to 7.7 s/step, same loss. Apple M5 Max (6 + 12): the 6 perflevel0 cores
+# torch picks are the fastest count, 3-11% ahead of 8 to 18 threads. UNSLOTH_CPU_HYBRID_THREADS=0 keeps every core.
+_HYBRID_ENV = "UNSLOTH_CPU_HYBRID_THREADS"
+# A core is a fast one at >= this fraction of the fastest core's capacity / max frequency: prime and big Arm cores
+# group together, little cores (about 0.3 to 0.75) do not.
+_FAST_CORE_RATIO = 0.8
+# Below this many fast cores (2 P + 8 E laptop parts) the slow cores still add more than their barrier waits cost.
+_MIN_FAST_CORES = 4
+
+
+def _hybrid_threads_enabled():
+    return os.environ.get(_HYBRID_ENV, "").strip().lower() not in ("0", "false", "no", "off")
+
+
+def _parse_cpu_list(text):
+    """'0-3,8,10-11' -> {0, 1, 2, 3, 8, 10, 11}; empty set when unparseable."""
+    cpus = set()
+    try:
+        for part in text.strip().split(","):
+            if not part:
+                continue
+            low, _, high = part.partition("-")
+            cpus.update(range(int(low), int(high or low) + 1))
+    except ValueError:
+        return set()
+    return cpus
+
+
+def _fast_tier(values):
+    """CPUs whose value is within _FAST_CORE_RATIO of the largest, or None when every CPU is in that tier."""
+    if not values:
+        return None
+    top = max(values.values())
+    if top <= 0:
+        return None
+    fast = {cpu for cpu, value in values.items() if value >= _FAST_CORE_RATIO * top}
+    return fast if len(fast) < len(values) else None
+
+
+def _read_per_cpu(cpus, root, name):
+    values = {}
+    for cpu in cpus:
+        try:
+            with open(f"{root}/cpu{cpu}/{name}") as f:
+                values[cpu] = int(f.read().strip())
+        except (OSError, ValueError):
+            return None
+    return values
+
+
+_SYSFS_CPU, _SYSFS_DEVICES = "/sys/devices/system/cpu", "/sys/devices"
+
+
+def _linux_fast_cpus(cpus, root = None, pmu_root = None, machine = None):
+    """The fast CPUs among ``cpus`` on a hybrid Linux host, None when they are all one class or the topology is
+    unknown. Arm / RISC-V: the scheduler's cpu_capacity. Intel hybrid: the cpu_core PMU's CPUs (E cores are on
+    cpu_atom). Other non-x86: cpufreq max-frequency tiers (not on x86, where Turbo Boost Max favoured cores of a
+    one-class part also read higher)."""
+    root, pmu_root = root or _SYSFS_CPU, pmu_root or _SYSFS_DEVICES
+    cpus = set(cpus)
+    if not cpus:
+        return None
+    capacity = _read_per_cpu(cpus, root, "cpu_capacity")
+    fast = _fast_tier(capacity)
+    if fast:
+        return fast
+    try:
+        with open(f"{pmu_root}/cpu_core/cpus") as f:
+            core = _parse_cpu_list(f.read())
+        with open(f"{pmu_root}/cpu_atom/cpus") as f:
+            atom = _parse_cpu_list(f.read())
+    except OSError:
+        core = atom = set()
+    if core and atom & cpus:
+        fast = core & cpus
+        return fast if fast and fast != cpus else None
+    machine = (machine or platform.machine()).lower()
+    if machine in ("x86_64", "amd64", "i386", "i686"):
+        return None
+    return _fast_tier(_read_per_cpu(cpus, root, "cpufreq/cpuinfo_max_freq"))
+
+
+# GetLogicalProcessorInformationEx RelationProcessorCore: one PROCESSOR_RELATIONSHIP per physical core; byte 9 of the
+# record is EfficiencyClass, higher = more performance (zero on every core of a one-class CPU).
+_RELATION_PROCESSOR_CORE = 0
+
+
+def _parse_windows_core_classes(buf):
+    """EfficiencyClass of each physical core in a RelationProcessorCore buffer; None when malformed."""
+    import struct
+    offset, classes = 0, []
+    while offset + 10 <= len(buf):
+        relationship, size = struct.unpack_from("<II", buf, offset)
+        if size <= 0:
+            return None
+        if relationship == _RELATION_PROCESSOR_CORE:
+            classes.append(buf[offset + 9])
+        offset += size
+    return classes or None
+
+
+def _windows_core_classes():
+    import ctypes
+    from ctypes import wintypes
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error = True)
+    size = wintypes.DWORD(0)
+    kernel32.GetLogicalProcessorInformationEx(_RELATION_PROCESSOR_CORE, None, ctypes.byref(size))
+    if not size.value:
+        return None
+    buf = ctypes.create_string_buffer(size.value)
+    if not kernel32.GetLogicalProcessorInformationEx(_RELATION_PROCESSOR_CORE, buf, ctypes.byref(size)):
+        return None
+    return _parse_windows_core_classes(buf.raw[:size.value])
+
+
+def _darwin_sysctl_int(name):
+    import ctypes
+    import ctypes.util
+    libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno = True)
+    value, size = ctypes.c_int(0), ctypes.c_size_t(ctypes.sizeof(ctypes.c_int))
+    if libc.sysctlbyname(name.encode(), ctypes.byref(value), ctypes.byref(size), None, ctypes.c_size_t(0)) != 0:
+        return None
+    return int(value.value)
+
+
+def cpu_performance_cores():
+    """Physical performance cores on a hybrid CPU (P + E), None on a one-class CPU, when the topology is unknown, below
+    _MIN_FAST_CORES, or with UNSLOTH_CPU_HYBRID_THREADS=0. Linux counts only the cores in the affinity mask."""
+    if not _hybrid_threads_enabled():
+        return None
+    try:
+        if sys.platform.startswith("linux"):
+            allowed = sorted(_process_affinity())
+            fast = _linux_fast_cpus(allowed)
+            cores = (_linux_physical_cores(sorted(fast), root = _SYSFS_CPU) or len(fast)) if fast else None
+        elif sys.platform == "win32":
+            classes = _windows_core_classes()
+            cores = classes.count(max(classes)) if classes and len(set(classes)) > 1 else None
+        elif sys.platform == "darwin":
+            levels = _darwin_sysctl_int("hw.nperflevels") or 0
+            cores = _darwin_sysctl_int("hw.perflevel0.physicalcpu") if levels > 1 else None
+        else:
+            cores = None
+    except Exception:
+        return None
+    if not cores or cores < _MIN_FAST_CORES:
+        return None
+    return cores
+
+
 def _affinity_split_per_rank(ranks):
     """True if torchrun --numa-binding or mpirun --bind-to gave the rank a slice; not taskset."""
     if ranks <= 1 or not sys.platform.startswith("linux"):
@@ -732,8 +886,8 @@ _DEFAULT_THREAD_CAP = 16
 def fit_cpu_threads():
     """Sizes torch's intra-op pool for CPU training. Idempotent; returns (threads, reason).
     UNSLOTH_CPU_THREADS wins; a user's OMP_NUM_THREADS / MKL_NUM_THREADS is kept; otherwise one thread per physical
-    core in the affinity mask / cgroup quota, split across the local ranks of torchrun / accelerate, and at most
-    _DEFAULT_THREAD_CAP. Never raises the count above torch's default except to undo a launcher's OMP_NUM_THREADS=1
+    core in the affinity mask / cgroup quota (only the performance cores of a hybrid CPU, on every OS), split across
+    the local ranks of torchrun / accelerate, and at most _DEFAULT_THREAD_CAP. Never raises the count above torch's default except to undo a launcher's OMP_NUM_THREADS=1
     or an OpenMP binding (OMP_PROC_BIND / OMP_PLACES) that sized torch's default from the main thread's one place."""
     global _THREADS_FITTED
     import torch
@@ -759,6 +913,11 @@ def fit_cpu_threads():
             _pin_omp_env(current)
             return _THREADS_FITTED
         cores = cpu_compute_cores()
+        # Hybrid CPU: only the performance cores (off Linux cores is None, so this is the only count there).
+        performance = cpu_performance_cores()
+        hybrid = performance is not None and (cores is None or performance < cores)
+        if hybrid:
+            cores = performance
         ranks = _local_world_size()
         if cores is None:
             if launcher:
@@ -783,14 +942,18 @@ def fit_cpu_threads():
                     quota = _cgroup_cpu_limit() if sys.platform.startswith("linux") else None
                 except Exception:
                     quota = None
-                basis = "cgroup CPU quota" if quota is not None and quota <= cores else "physical cores"
+                if hybrid and (quota is None or quota > cores):
+                    basis = "performance cores of a hybrid CPU"
+                else:
+                    basis = "cgroup CPU quota" if quota is not None and quota <= cores else "physical cores"
                 target, reason = fitted, basis + (f" / {ranks} local ranks" if ranks > 1 else "")
                 if capped:
                     reason += f", capped at {_DEFAULT_THREAD_CAP}"
     if target is not None and target != current:
         try:
             torch.set_num_threads(target)
-            print(f"Unsloth (CPU): {current} -> {target} torch threads ({reason}); UNSLOTH_CPU_THREADS overrides.")
+            note = f", {_HYBRID_ENV}=0 uses every core" if "hybrid" in reason else ""
+            print(f"Unsloth (CPU): {current} -> {target} torch threads ({reason}); UNSLOTH_CPU_THREADS overrides{note}.")
         except Exception:
             target = current
     _THREADS_FITTED = (torch.get_num_threads(), reason)
