@@ -4908,8 +4908,11 @@ def _install_qwen4_exp_compile_patches():
         return
     native = getattr(sharded.__call__, "_unsloth_native", sharded.__call__)
 
+    from .utils import mlx_training_patches_active
+
     def patched_call(self, indices):
-        if not self.training:
+        # A frozen reference model (DPO's ref_model) is in eval mode but traced inside the compiled training step.
+        if not (self.training or mlx_training_patches_active()):
             return native(self, indices)
         return _device_sharded_gather(self, indices)
 
