@@ -72,6 +72,7 @@ import os
 import struct
 import sys
 import threading
+import time
 import warnings
 import weakref
 from concurrent.futures import ThreadPoolExecutor, wait
@@ -970,6 +971,54 @@ class FrozenTableStore:
                         n = min(chunk, start + length - off)
                         if _madvise(s.file.mm, off, n, willneed):
                             self.madvise_calls.append((s.file.path, off, n, willneed))
+        if self.mode == "ram":
+            self._warm_page_cache()
+
+    def _warm_page_cache(self):
+        """Read a "ram" table into the page cache sequentially. MADV_WILLNEED is only a hint: on some filesystems
+        (Colab's overlay) the first training steps still fault the gathered rows in one page at a time, several
+        seconds per step until the whole table has been touched. Sequential preads at full disk bandwidth fill the
+        cache once; in the background by default so training starts at once. ``UNSLOTH_FROZEN_TABLE_WARM``:
+        ``background`` (default), ``sync`` (finish before returning) or ``0`` (MADV_WILLNEED only)."""
+        how = os.environ.get("UNSLOTH_FROZEN_TABLE_WARM", "background").strip().lower()
+        if how in ("0", "off", "false", "none") or not hasattr(os, "pread"):
+            return
+        ranges = []
+        for plane in self.planes.values():
+            for s in plane.shards:
+                if s.rows and s.file.fd is not None:
+                    start, length = _aligned_range(s.offset, s.rows * plane.row_bytes, s.file.size)
+                    ranges.append((s.file, start, length))
+        if not ranges:
+            return
+        self.warm_stats = {"bytes": sum(r[2] for r in ranges), "done": 0, "seconds": None, "how": how}
+        stats = self.warm_stats
+        chunk = 16 * 1024 * 1024
+        jobs = [(f, off, min(chunk, start + length - off)) for f, start, length in ranges
+                for off in range(start, start + length, chunk)]
+
+        def read_one(job):
+            f, off, n = job
+            fd = f.fd
+            if fd is None:
+                return 0
+            try:
+                return len(os.pread(fd, n, off))
+            except OSError:
+                return 0
+
+        def run():
+            t0 = time.perf_counter()
+            threads = max(1, int(os.environ.get("UNSLOTH_FROZEN_TABLE_WARM_THREADS", "4") or 4))
+            with ThreadPoolExecutor(max_workers=threads, thread_name_prefix="unsloth-table-warm") as pool:
+                for n in pool.map(read_one, jobs):
+                    stats["done"] += n
+            stats["seconds"] = time.perf_counter() - t0
+
+        if how == "sync":
+            run()
+        else:
+            threading.Thread(target=run, name="unsloth-table-warm", daemon=True).start()
 
     def _materialize(self, device):
         if device is None:
