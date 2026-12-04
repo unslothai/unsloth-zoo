@@ -224,3 +224,18 @@ def test_bias_gradient_has_the_bias_shape(bias_shape):
     bias = torch.randn(bias_shape, requires_grad = True)
     gguf_linear(x, packed, T.Q4_K, shape, bias).sum().backward()
     torch.testing.assert_close(bias.grad, torch.ones(5, 32).sum_to_size(bias_shape))
+
+
+def test_bias_gradient_of_a_one_dim_input_with_a_row_bias():
+    # (K,) input with a (1, N) bias: F.linear (torch >= 2.10) returns (N,); the bias gradient keeps (1, N).
+    packed, shape = _weight()
+    x = torch.randn(256, requires_grad = True)
+    bias = torch.randn(1, 32, requires_grad = True)
+    try:
+        want = torch.nn.functional.linear(x.detach(), torch.zeros(32, 256), bias.detach())
+    except RuntimeError:
+        pytest.skip("this torch's F.linear rejects a (K,) input with a (1, N) bias")
+    out = gguf_linear(x, packed, T.Q4_K, shape, bias)
+    assert out.shape == want.shape
+    out.backward(torch.arange(32.0).reshape(out.shape))
+    torch.testing.assert_close(bias.grad, torch.arange(32.0).reshape(1, 32))

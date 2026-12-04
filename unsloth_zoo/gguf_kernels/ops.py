@@ -632,7 +632,11 @@ def _linear_backward(ctx, grad):
     grad_x = None
     if ctx.needs_input_grad[0]:
         grad_x = _linear_bwd_op(grad.contiguous(), packed, ctx.ggml_type, ctx.shape)
-    grad_b = grad.sum_to_size(ctx.bias_shape) if ctx.bias_grad else None
+    grad_b = None
+    if ctx.bias_grad:
+        # A (K,) input with a (1, N) bias gives a (N,) output: restore the dims the broadcast dropped first.
+        grad_b = grad.reshape((1,) * max(0, len(ctx.bias_shape) - grad.dim()) + tuple(grad.shape))
+        grad_b = grad_b.sum_to_size(ctx.bias_shape)
     return grad_x, None, None, None, grad_b
 
 

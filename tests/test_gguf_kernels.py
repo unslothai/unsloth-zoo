@@ -176,6 +176,7 @@ def gemv_rows(monkeypatch):
         return out
 
     monkeypatch.setattr(gguf_ops, "_gemv_rows_max", lambda device: 16)
+    monkeypatch.setattr(gguf_ops, "_FUSED_MAX_ROWS", None)  # an exported UNSLOTH_GGUF_FUSED_MAX_ROWS caps it
     monkeypatch.setattr(gguf_ops, "_gemv_rows_launch", spy)
     return calls
 
