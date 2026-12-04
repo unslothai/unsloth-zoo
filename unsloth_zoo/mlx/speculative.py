@@ -30,12 +30,13 @@ import re
 import sys
 import time
 import weakref
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from collections import deque
 from dataclasses import dataclass, field, replace
 from itertools import combinations, product
 from pathlib import Path
 from statistics import median
+from threading import Lock, get_ident
 from types import SimpleNamespace
 from typing import Any, Callable, Iterator, Literal, Sequence
 
@@ -1691,6 +1692,8 @@ def _initial_tree_rows(model, controller, drafter, row):
 class SpeculativeEngine:
     """Rows join and leave only between steps, each holding one pending token; caches hold the rest."""
 
+    _taps: list[int] | None = None
+
     def __init__(self, model, controller: DraftController, drafter = None, logprobs: bool = False):
         from mlx_vlm.speculative.common import generation_stream, verify_forward
 
@@ -1706,10 +1709,14 @@ class SpeculativeEngine:
         self._exact = call is _language_call("qwen3_5")
         # qwen4_exp decodes on its batch-invariant forward wherever its head allows, and its verify method
         # runs blocks on that same forward; it returns the last hidden state alone, all an MTP head reads.
+        from .inference import layer_taps_served
+
         supports = getattr(self.lm, "_supports_batch_invariant_decode", None)
+        taps = getattr(drafter, "features", None) is not None and _capture(drafter).get("capture_layer_ids")
         self._invariant = (call is _language_call("qwen4_exp") and callable(supports) and supports()
                            and callable(getattr(self.lm, "speculative_verify_logits", None))
-                           and getattr(drafter, "features", None) is None)
+                           and (getattr(drafter, "features", None) is None or bool(taps) and layer_taps_served(self.lm)))
+        self._taps = list(taps) if self._invariant and taps else None
         # Inkling 2's grouped expert verify kernels need speculative_verify=True; past DECODE_BLOCK_SIZE that call switches kernels.
         self._marked_rows = 0
         if call is _language_call("inkling2"):
@@ -1964,10 +1971,29 @@ class SpeculativeEngine:
             raise RuntimeError(f"{type(self.lm).__name__} returned no hidden states for the drafter")
         return _features(self.drafter, out)
 
+    @contextmanager
+    def _tapped(self):
+        """Yields a setter that puts the drafter's layer taps of the forward run inside into an output's hidden states."""
+        if self._taps is None or not any(row.draft is not None for row in self._rows):
+            yield lambda out: out
+            return
+        from .inference import layer_taps, layer_taps_served
+
+        if not layer_taps_served(self.lm):
+            raise RuntimeError(f"{type(self.lm).__name__}'s forward runs outside the verify scopes, which tap its layers")
+        with layer_taps(self.lm, self._taps) as taps:
+            def fill(out):
+                if any(tap is None for tap in taps):
+                    raise RuntimeError(f"{type(self.lm).__name__}'s forward skipped its layer taps")
+                out.hidden_states = list(taps)
+                return out
+            yield fill
+
     def _step(self, inputs: mx.array, ahead: int = 0) -> tuple[mx.array, mx.array | None, mx.array | None]:
         """``ahead`` counts tokens already sampled for each row but not yet taken."""
         self._materialize_deferred()
-        out = self.lm(inputs, cache = self._cache, **self._kwargs())
+        with self._tapped() as tapped:
+            out = tapped(self.lm(inputs, cache = self._cache, **self._kwargs()))
         drawn = [row.draw(row.logprobs(out.logits[i : i + 1, -1], inputs[i], ahead), row.emitted + ahead) for i, row in enumerate(self._rows)]
         scores = mx.concatenate([score for _, score in drawn]) if self.logprobs else None
         return mx.concatenate([token for token, _ in drawn]), scores, self._hidden(out)
@@ -1995,8 +2021,14 @@ class SpeculativeEngine:
                     self._position_kwargs()
                 else:
                     self.lm._rope_deltas = self._row_deltas()
-            hidden, _, transaction, logits = _verify_with_lazy_replay(self.lm, inputs, self._cache, lambda logits: logits)
-            return logits, self._hidden(SimpleNamespace(hidden_states = [hidden])), _rows_trimmed(transaction)
+            with self._tapped() as tapped:
+                hidden, _, transaction, logits = _verify_with_lazy_replay(self.lm, inputs, self._cache, lambda logits: logits)
+                try:
+                    out = tapped(SimpleNamespace(hidden_states = [hidden]))
+                except BaseException:
+                    transaction.abort()
+                    raise
+            return logits, self._hidden(out), _rows_trimmed(transaction)
         self._materialize_deferred()
         from .inference import verify_block_attention
         with verify_block_attention():
@@ -2379,10 +2411,13 @@ class SpeculativeDraft:
         engine's sampler and that token's logprob. Needs ``install_speculative_seam``."""
         import importlib
 
+        from .inference import layer_tap_requests
+
         ar = importlib.import_module("mlx_vlm.generate.ar")
         self._request = row
-        for _ in ar.generate_step(input_ids, model, pixel_values, mask, draft_model = self, draft_kind = self.draft_kind, **kwargs):
-            pass
+        with layer_tap_requests():
+            for _ in ar.generate_step(input_ids, model, pixel_values, mask, draft_model = self, draft_kind = self.draft_kind, **kwargs):
+                pass
         admitted, self._admitted = self._admitted, None
         # Cached-prefix rows pass primed positions as kwargs, which the model never stores.
         positions = kwargs.get("position_ids", None)
@@ -2488,6 +2523,11 @@ def _prompt_tail_prefill(upstream: type) -> type:
             self.tail = drafter.prompt_tail if isinstance(drafter, SpeculativeDraft) else 0
             if self.tail:
                 self.kwargs = {"return_hidden": True}
+            context = getattr(drafter, "drafter", None) if isinstance(drafter, SpeculativeDraft) else None
+            if isinstance(context, ContextDrafter) and context.target_language() is not None:
+                from .inference import request_layer_taps
+
+                request_layer_taps(context.target_language(), context.capture["capture_layer_ids"], self)
 
         def append(self, output):
             if not self.tail:
@@ -2496,6 +2536,9 @@ def _prompt_tail_prefill(upstream: type) -> type:
             mx.async_eval(self.chunks)
 
         def finish(self, output):
+            from .inference import release_layer_taps
+
+            release_layer_taps(self)
             if not self.tail or not self.chunks:
                 return super().finish(output)
             output.hidden_states = [*output.hidden_states[:-1], mx.concatenate([*self.chunks, output.hidden_states[-1]], axis = 1)]
@@ -3154,6 +3197,7 @@ class ContextDrafter:
         self.model = model
         self.max_lag = max_lag
         self.capture = {"capture_layer_ids": list(model.config.target_layer_ids)}
+        self.target_language = weakref.ref(getattr(target, "language_model", target))
         # The trained block, not mlx-vlm's fixed runtime default: the controller picks the depth below it.
         self.max_depth = int(model.config.block_size) - 1
         self.trained_depth = self.max_depth
@@ -3640,6 +3684,44 @@ def _dense_table(model: nn.Module) -> nn.Module:
     return model
 
 
+_DFLASH2_EXPORTS = Lock()
+
+
+@contextmanager
+def _dflash2_exports(target: nn.Module):
+    """SpecForge DFlash2 exports set ``num_target_layers`` to null (the target's depth) and declare causal draft blocks,
+    which mlx-vlm's DFlash2 config refuses though its attention masks them; yields the causal flags it took out."""
+    try:
+        from mlx_vlm.speculative.drafters.dflash2.config import DFlash2Config
+    except ImportError:
+        yield []
+        return
+    causal, owner, language = [], get_ident(), getattr(target, "language_model", target)
+
+    with _DFLASH2_EXPORTS:
+        natives = {name: vars(DFlash2Config)[name] for name in ("from_dict", "from_hf_dict") if name in vars(DFlash2Config)}
+
+        def adapted(native):
+            def from_dict(cls, params):
+                if get_ident() != owner:
+                    return native.__func__(cls, params)
+                params = dict(params)
+                if "num_target_layers" in params and params["num_target_layers"] is None:
+                    params["num_target_layers"] = len(getattr(language, "model", language).layers)
+                if params.get("is_causal") is True:
+                    causal.append(params.pop("is_causal"))
+                return native.__func__(cls, params)
+            return classmethod(from_dict)
+
+        for name, native in natives.items():
+            setattr(DFlash2Config, name, adapted(native))
+        try:
+            yield causal
+        finally:
+            for name, native in natives.items():
+                setattr(DFlash2Config, name, native)
+
+
 def companion_drafter(model_path: str | Path, target: nn.Module, *, lazy: bool = False, fast_verify: bool | None = None, **kwargs) -> ContextDrafter | Eagle3Drafter | AssistantDrafter | MTPDrafter | HeadDrafter:
     """A drafter from a separate DFlash, DFlash2, DSpark, EAGLE-3, Gemma 4 assistant or MTP head checkpoint, checked against ``target``,
     which keeps ``fast_verify`` (``UNSLOTH_MLX_FAST_VERIFY`` when None) from then on."""
@@ -3649,7 +3731,12 @@ def companion_drafter(model_path: str | Path, target: nn.Module, *, lazy: bool =
 
     # Loaded lazily whatever ``lazy`` is, so quantizing reads the full-precision weights only as it goes; mlx-vlm
     # reads a head out of a whole model's checkpoint eagerly, so only a drafter's own checkpoint is quantized.
-    model, kind = load_drafter(str(model_path), lazy = True)
+    with _dflash2_exports(target) as causal:
+        model, kind = load_drafter(str(model_path), lazy = True)
+    if any(causal):
+        model.config.is_causal = True
+        for layer in model.layers:
+            layer.self_attn.is_causal = True
     quantize = get_mtp_splitter(source_config = json.loads((get_model_path(str(model_path)) / "config.json").read_text())) is None
     if kind not in ("dflash", "eagle3", "mtp"):
         raise ValueError(f"{kind} companion drafters are not supported")

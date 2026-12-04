@@ -7845,7 +7845,8 @@ class SpeculativeFamily(NamedTuple):
     `gdn_contract` holds and `gdn_qk_eps(normalize)` gives each layer's q/k epsilon from the forward's normalization.
     `capabilities` maps the further optimizations its arithmetic admits, "attention", "lanes",
     "invariant_attention" (its one-token decode attention body), "verify_norm" and "verify_ffn" (the fused norm and
-    feed-forward of its pinned layer body), to the bodies each pins apart (the lanes' own contract is the kernel's); `causal_mask(attention, cache, length)` tells when a verify
+    feed-forward of its pinned layer body), "layer_taps" (`layer_taps` captures, mirroring the pinned capture body),
+    to the bodies each pins apart (the lanes' own contract is the kernel's); `causal_mask(attention, cache, length)` tells when a verify
     block's mask array is its causal mask."""
     language: str
     target: str
@@ -7888,6 +7889,72 @@ _VERIFY_LOCK = RLock()
 _VERIFY_VERDICTS = {}
 # The verifier is one object per process: whether a call is served is kept per thread, not on it.
 _VERIFY_STATE = local()
+# mlx-vlm's Qwen4 layer capture, which the forward's taps mirror: a layer's output mixed down by the final mixer.
+_QWEN4_TAPS_CONTRACT = {"mlx_vlm.models.qwen4_exp.language": {"Qwen4ExpModel.__call__": "bb8b36bfca046961"}}
+
+
+class _LayerTaps(NamedTuple):
+    slots: dict
+    mixer: object
+    hidden: list
+
+
+class _TapRequest(NamedTuple):
+    language: ref
+    layer_ids: tuple
+    owner: ref
+    outer: "_TapRequest | None"
+
+
+def layer_taps_served(language_model) -> bool:
+    """Whether a batch-invariant forward of `language_model` run now fills `layer_taps`."""
+    for family in SPECULATIVE_FAMILIES.values():
+        language = sys.modules.get(family.language)
+        if "layer_taps" in family.capabilities and type(language_model).__call__ is getattr(getattr(language, "LanguageModel", None), "__call__", None):
+            target = getattr(language, family.target, None)
+            bindings = getattr(type(target), "_unsloth_layer_taps", None)
+            supports = getattr(language_model, "_supports_batch_invariant_decode", None)
+            return bool(getattr(language_model, "_unsloth_verify_scopes", 0) and not language_model.training and getattr(target, "_unsloth_verify_scopes", 0)
+                        and bindings is not None and _verify_bindings_intact(bindings) and callable(supports) and supports())
+    return False
+
+
+def request_layer_taps(language_model, layer_ids, owner) -> None:
+    """Until `release_layer_taps(owner)` or `owner` dies, this thread's one-row calls of `language_model`, whose captures
+    mlx-vlm's batch-invariant forward drops, return the taps of `layer_ids` as their hidden states."""
+    _VERIFY_STATE.tap_request = _TapRequest(ref(language_model), tuple(layer_ids), ref(owner), getattr(_VERIFY_STATE, "tap_request", None))
+
+
+def release_layer_taps(owner) -> None:
+    request = getattr(_VERIFY_STATE, "tap_request", None)
+    while request is not None and request.owner() in (owner, None):
+        request = request.outer
+    _VERIFY_STATE.tap_request = request
+
+
+@contextmanager
+def layer_tap_requests():
+    """Drops the requests made inside, so a prefill that raised before its finish leaves none behind."""
+    outer = getattr(_VERIFY_STATE, "tap_request", None)
+    try:
+        yield
+    finally:
+        _VERIFY_STATE.tap_request = outer
+
+
+@contextmanager
+def layer_taps(language_model, layer_ids):
+    """Yields one entry per `layer_ids` layer, in layer order, filled by a batch-invariant forward run inside the verify scopes with
+    what mlx-vlm's capture gives for it; entries of layers no such forward ran stay None."""
+    layers, model = language_model.model.layers, language_model.model
+    ordered = sorted(set(layer_ids))   # mlx-vlm captures in the model's layer order, whatever order they were asked in
+    taps = _LayerTaps({id(layers[i]): n for n, i in enumerate(ordered)}, model.hyper_connection_mixer, [None] * len(ordered))
+    outer = getattr(_VERIFY_STATE, "layer_taps", None)
+    _VERIFY_STATE.layer_taps = taps
+    try:
+        yield taps.hidden
+    finally:
+        _VERIFY_STATE.layer_taps = outer
 
 
 def _moe_verify_key(block, x, projections, options):
@@ -10250,6 +10317,35 @@ def _exact_verify_class(base, name, *cache_key):
                "_feed_forward": routed_feed_forward, "_unsloth_verify_native": base}
     if family.submit_layers:
         methods["_layer"] = submitted_layer
+    tap_pins = family.capabilities.get("layer_taps")
+    tap_bindings = None if tap_pins is None else _resolved_bindings(tap_pins)
+    if tap_bindings is not None:
+        layer_body = methods.get("_layer")
+        methods["_unsloth_layer_taps"] = tap_bindings
+
+        def tapped_layer(self, layer, hidden, *args):
+            hidden = (layer_body or base._layer)(self, layer, hidden, *args)
+            taps = getattr(_VERIFY_STATE, "layer_taps", None)
+            if taps is not None and (slot := taps.slots.get(id(layer))) is not None:
+                taps.hidden[slot] = self._hyper_connection(taps.mixer, hidden)
+            return hidden
+
+        methods["_layer"] = tapped_layer
+        if entry == "__call__":
+            entry_body = methods[entry]
+
+            def tapped_entry(self, language_model, *args, **kwargs):
+                request = getattr(_VERIFY_STATE, "tap_request", None)
+                if (request is None or getattr(_VERIFY_STATE, "layer_taps", None) is not None or request.owner() is None
+                        or request.language() is not language_model or not _verify_bindings_intact(tap_bindings)):
+                    return entry_body(self, language_model, *args, **kwargs)
+                with layer_taps(language_model, request.layer_ids) as taps:
+                    output = entry_body(self, language_model, *args, **kwargs)
+                if all(tap is not None for tap in taps):
+                    output.hidden_states = list(taps)
+                return output
+
+            methods[entry] = tapped_entry
     if held_model is not None:
         methods["_model"] = held_model
         if getattr(base, "_ple", None) is not None:
@@ -10404,7 +10500,9 @@ def _exact_forwards(model, forwards, modules):
                                     if experts.plain_plan is not None:
                                         experts.plain_plan.share(shared)
                         owners.append(module)
-        yield model
+        # The scopes bound a generation: a prefill that raised before its finish leaves no tap request past them.
+        with layer_tap_requests():
+            yield model
     finally:
         with _VERIFY_LOCK:
             for owner in owners + verifiers:
@@ -13482,7 +13580,8 @@ SPECULATIVE_FAMILIES = {
         module = "mlx_vlm.models.qwen4_exp.language", forward = "Qwen4ExpBatchInvariantForward",
         entry = "__call__", submit_layers = False, contract = _QWEN4_FORWARD_CONTRACT,
         gdn_layer = "Qwen4ExpGatedDeltaNet", gdn_norm = "Qwen4ExpRMSNormGated", gdn_contract = _QWEN4_VERIFY_GDN_CONTRACT,
-        gdn_qk_eps = _qwen4_qk_eps, gdn_l2 = True, capabilities = {"attention": _QWEN4_ATTENTION_CONTRACT, "lanes": {}},
+        gdn_qk_eps = _qwen4_qk_eps, gdn_l2 = True, capabilities = {"attention": _QWEN4_ATTENTION_CONTRACT, "lanes": {},
+                                                                   "layer_taps": _QWEN4_TAPS_CONTRACT},
         causal_mask = _qwen4_causal_mask),
 }
 # Model type -> language module whose speculative calls take lane projections with no exact verifier (Gemma 4 measured slower).

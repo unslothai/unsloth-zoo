@@ -2488,6 +2488,77 @@ def test_qwen4_rounds_verify_and_commit_ragged_rows_as_their_own_decode_steps(qw
     assert taped == [sum(layer.is_linear for layer in lm.layers) if scoped else 0] * 3
 
 
+def test_a_qwen4_dflash_drafter_reads_its_layer_taps_off_the_decode_and_verify_forward(qwen4, monkeypatch):
+    from mlx_vlm.models.cache import make_prompt_cache
+    from unsloth_zoo.mlx import inference, speculative as S
+    from mlx.utils import tree_flatten
+    from unsloth_zoo.mlx.generate import SamplingParams
+    (model, ids), lm = qwen4, qwen4[0].language_model
+    drafter = S._built(S.ContextDrafter, _tiny_companion(model, "incoai/Qwen3.8-27B-DFlash2"), lm)
+    taps = drafter.capture["capture_layer_ids"] = sorted(drafter.config.target_layer_ids, reverse = True)
+    assert not S.SpeculativeEngine(model, _rounds_only(), drafter)._invariant
+    prompt, block = ids[0][:24], ids[0][24:29]
+    cache = make_prompt_cache(lm)
+    lm(mx.array([prompt]), cache = cache)
+    want = mx.concatenate(lm(mx.array([block]), cache = _clone(cache), capture_layer_ids = taps).hidden_states, axis = -1)
+    stepped = _clone(cache)
+    logits = mx.concatenate([lm(mx.array([[token]]), cache = stepped).logits for token in block], 1)
+    ar = importlib.import_module("mlx_vlm.generate.ar")
+    prefill = S._prompt_tail_prefill(getattr(ar.SpeculativePrefill, "unsloth_upstream", ar.SpeculativePrefill))
+    one_row = lambda **kwargs: lm(mx.array([[block[0]]]), cache = _clone(cache), **kwargs).hidden_states
+    with inference.exact_batch_invariant_decode(model):
+        engine = S.SpeculativeEngine(model, _rounds_only(), drafter)
+        assert engine._invariant and engine._taps == taps
+        engine.add(S.EngineRow(cache = _clone(cache), pending = block[0], prompt = prompt, sampling = SamplingParams(), max_tokens = 32))
+        engine._rows[0].draft = object()  # a drafting row, so verify returns the drafter's features
+        verified, hidden, transaction = engine._verify(mx.array([block]))
+        transaction.abort()
+        _, _, step = engine._step(mx.array([[block[0]]]))
+        # mlx-vlm sends prefill's last token alone to this forward, which drops the captures it asks for.
+        draft = S.SpeculativeDraft(_rounds_only(), drafter)
+        prefilling = prefill("dflash", draft)
+        prefill("dflash", draft).finish(SimpleNamespace(hidden_states = []))
+        tapped = mx.concatenate(one_row(capture_layer_ids = taps), axis = -1)
+        prefilling.finish(SimpleNamespace(hidden_states = []))
+        mtp = one_row(return_hidden = True)
+
+        def failing(*_, draft_model, **__):
+            started = prefill("dflash", draft_model)  # noqa: F841 - the traceback keeps it alive
+            raise RuntimeError("prefill failed")
+            yield
+
+        monkeypatch.setattr(ar, "generate_step", failing)
+        with pytest.raises(RuntimeError, match = "prefill failed") as failure:
+            draft.admit(model, None, mx.array([prompt]))
+        after_failure = one_row(capture_layer_ids = taps)
+        del failure
+        held = lambda: [str(entry.offset) if hasattr(entry, "offset") else [mx.array(v) for _, v in tree_flatten(entry.state)]
+                        for entry in engine._cache]
+        offsets = held()
+        with monkeypatch.context() as patched, pytest.raises(RuntimeError, match = "skipped its layer taps"):
+            patched.setattr(inference, "layer_taps", lambda *_: contextlib.nullcontext([None] * len(taps)))
+            engine._verify(mx.array([block]))
+        with monkeypatch.context() as patched, pytest.raises(RuntimeError, match = "outside the verify scopes"):
+            patched.setitem(vars(lm), "_supports_batch_invariant_decode", lambda: False)
+            engine._step(mx.array([[block[1]]]))
+    same = lambda: all(a == b if isinstance(a, str) else all(mx.array_equal(x, y).item() for x, y in zip(a, b))
+                       for a, b in zip(held(), offsets))
+    assert same()
+    with pytest.raises(RuntimeError, match = "outside the verify scopes"):
+        engine._step(mx.array([[block[1]]]))
+    assert same()
+    assert _same([("logits", logits)], [("logits", verified)])
+    for got in (hidden, step, tapped):
+        expected = want[:, : got.shape[1]]
+        assert got.shape == expected.shape and mx.allclose(got, expected, atol = 2e-2, rtol = 2e-2).item()
+    with inference.exact_batch_invariant_decode(model):
+        left = prefill("dflash", draft)  # noqa: F841 - alive, never finished
+    with inference.exact_batch_invariant_decode(model):
+        after_scope = one_row(capture_layer_ids = taps)
+    for native in (mtp, after_failure, after_scope):
+        assert len(native) == 1 and native[0].shape[-1] == lm.args.hc_count * lm.args.hidden_size
+
+
 @pytest.mark.parametrize("heads", [(24, 4), (16, 2), (8, 2)])
 def test_a_block_read_in_one_pass_over_the_kv_prefix_matches_one_row_sdpa_calls_bit_for_bit(heads, monkeypatch):
     from unsloth_zoo.mlx import inference
@@ -3180,15 +3251,46 @@ def test_speculative_batch_rows_prefill_on_the_batch_step(qwen, monkeypatch):
     assert seen == [None, 8]
 
 
-def _tiny_companion(model, repo, **overrides):
-    from mlx_vlm.speculative.drafters import dflash2, dspark, qwen3_dflash
+def _tiny_companion_config(model, repo, **overrides):
     from mlx_vlm.utils import load_config
     config, n = load_config(repo), (text := model.language_model.config.text_config).num_hidden_layers
     config.update(hidden_size = text.hidden_size, vocab_size = text.vocab_size, num_hidden_layers = 2, num_attention_heads = 4, num_key_value_heads = 2,
                   head_dim = 64, intermediate_size = 256, num_target_layers = n, layer_types = config.get("layer_types", [])[:2], **overrides)
-    config["dflash_config"].update(target_layer_ids = [1, n // 2, n - 2], num_target_layers = n, selector_rank = 16, markov_rank = 16)
+    config["dflash_config"].update(target_layer_ids = sorted({1, n // 2, n - 2}), num_target_layers = n, selector_rank = 16, markov_rank = 16)
+    if "mask_token_id" in config["dflash_config"]:
+        config["dflash_config"]["mask_token_id"] = min(config["dflash_config"]["mask_token_id"], text.vocab_size - 1)
+    return config
+
+
+def _tiny_companion(model, repo, **overrides):
+    from mlx_vlm.speculative.drafters import dflash2, dspark, qwen3_dflash
+    config = _tiny_companion_config(model, repo, **overrides)
     module = {"DFlash2DraftModel": dflash2, "DSparkDraftModel": dspark}.get(config["architectures"][0], qwen3_dflash)
     return module.Model(module.ModelConfig.from_dict(config))
+
+
+def test_a_specforge_dflash2_export_loads_with_the_target_depth_and_its_causal_blocks(qwen4, tmp_path):
+    from mlx.utils import tree_flatten
+    from mlx_vlm.speculative.drafters.dflash2 import dflash2
+    from mlx_vlm.speculative.drafters.dflash2.config import DFlash2Config
+    from unsloth_zoo.mlx import speculative
+    model, native = qwen4[0], vars(DFlash2Config)["from_dict"]
+    config = _tiny_companion_config(model, "incoai/Qwen3.8-27B-DFlash2")
+    tiny = dflash2.Model(DFlash2Config.from_dict(config))
+    config.update(num_target_layers = None, is_causal = True)
+    config["dflash_config"].pop("num_target_layers")
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), dict(tree_flatten(tiny.parameters())))
+    drafter = speculative.companion_drafter(tmp_path, model)
+    assert drafter.config.num_target_layers == len(model.language_model.layers)
+    assert drafter.config.is_causal and all(layer.self_attn.is_causal for layer in drafter.model.layers)
+    assert drafter.predraft_rows == 0
+    omitted = {key: value for key, value in config.items() if key not in ("num_target_layers", "is_causal")}
+    with speculative._dflash2_exports(model):
+        assert DFlash2Config.from_dict(omitted).num_target_layers == native.__func__(DFlash2Config, omitted).num_target_layers
+    assert vars(DFlash2Config)["from_dict"] is vars(DFlash2Config)["from_hf_dict"] is native
+    with pytest.raises(ValueError, match = "causal"):
+        DFlash2Config.from_dict({**config, "num_target_layers": 4})
 
 
 def test_unquantized_companion_mtp_heads_and_dflash_drafters_load_at_4_bits_unless_turned_off(qwen, qwen_mtp, monkeypatch, tmp_path):
