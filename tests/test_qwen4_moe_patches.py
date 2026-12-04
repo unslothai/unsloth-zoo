@@ -126,3 +126,25 @@ def test_qwen4_moe_disk_table_load_matches_normal_load(tmp_path, monkeypatch):
     emb = disk.model.layers[1].ple.ple_embedding.ngram_embedding
     assert isinstance(emb, UnslothFrozenTableEmbedding) and emb.is_bound and emb.table_name.startswith("qwen4_moe")
     torch.testing.assert_close(disk_logits, ref_logits, rtol=0, atol=0)
+
+
+def test_qwen4_moe_ple_forward_without_kernel_funcs_matches(monkeypatch):
+    modeling = _modeling("qwen4_moe")
+    from unsloth_zoo.temporary_patches import qwen4_exp
+
+    monkeypatch.setenv("UNSLOTH_FROZEN_TABLE", "gpu")
+    qwen4_exp.patch_qwen4_exp()
+    assert modeling.Qwen4MoeTextPLELayer.forward is qwen4_exp.qwen4_exp_ple_layer_forward
+    config = _tiny_config("qwen4_moe")
+    torch.manual_seed(0)
+    layer = modeling.Qwen4MoeTextPLELayer(config, layer_idx=1, ple_layer_index=0).eval()
+    if "_kernel_funcs" not in layer.__dict__:
+        pytest.skip(reason="this transformers / kernels does not wrap the PLE layer in use_kernelized_func")
+    hidden_states = torch.randn(2, 12, config.hc_count * config.hidden_size)
+    input_ids = torch.randint(2, 512, (2, 12))
+    with torch.no_grad():
+        want = layer(hidden_states, input_ids, None)
+        # As Unsloth's compiled copy of the class builds it: no use_kernelized_func __init__, so no _kernel_funcs.
+        del layer.__dict__["_kernel_funcs"]
+        got = layer(hidden_states, input_ids, None)
+    torch.testing.assert_close(got, want, rtol=0, atol=0)

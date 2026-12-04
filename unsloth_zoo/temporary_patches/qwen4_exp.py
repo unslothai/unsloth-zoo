@@ -43,9 +43,6 @@ _reference_qsa_forward = None
 # Reference: additive float mask up to transformers 5.22; 5.23 returns the boolean selection.
 _qsa_returns_float_mask = True
 
-# transformers' qwen4_moe (Qwen4-35B-A3B) is a copy of qwen4_exp under Qwen4Moe* class names, not a subclass.
-QWEN4_FAMILIES = (("qwen4_exp", "Qwen4Exp"), ("qwen4_moe", "Qwen4Moe"))
-
 
 def qwen4_exp_qsa_indexer_forward(self, hidden_states, position_embeddings, attention_mask, past_key_values=None,
                                   **kwargs):
@@ -545,6 +542,27 @@ def qwen4_exp_ple_layer_forward(self, hidden_states, input_ids, past_key_values,
     return output.to(hidden_states.dtype)
 
 
+def _without_unset_kernel_funcs(forward):
+    """transformers >= 5.26 wraps the PLE layer in kernels' `use_kernelized_func`: its forward reads the instance's
+    `_kernel_funcs`, which only the decorated class's __init__ sets. Unsloth's compiler strips that decorator from its
+    copy of the class, so those instances have none: call the forward it wraps for them (stock functions, as an
+    undecorated class would run)."""
+    import functools
+    inner = getattr(forward, "__wrapped__", None)
+    code = getattr(forward, "__code__", None)
+    filename = str(getattr(code, "co_filename", "")).replace("\\", "/")
+    if inner is None or "/kernels/" not in filename or "_kernel_funcs" not in getattr(code, "co_names", ()):
+        return forward
+
+    @functools.wraps(forward)
+    def reference(self, *args, **kwargs):
+        if "_kernel_funcs" in self.__dict__:
+            return forward(self, *args, **kwargs)
+        return inner(self, *args, **kwargs)
+
+    return reference
+
+
 def _is_transformers_indexer_forward(function):
     """By code file: the compiled copy keeps transformers' ``__module__``; read through 5.24's ``deprecate_kwarg`` wrapper."""
     import inspect
@@ -702,13 +720,23 @@ def patch_qwen4_exp_frozen_table(modeling=None, prefix="Qwen4Exp"):
 
 
 def patch_qwen4_exp():
-    import importlib
-    for family, prefix in QWEN4_FAMILIES:
+    # qwen4_moe (Qwen4-35B-A3B) is a copy of qwen4_exp under Qwen4Moe* names, not a subclass.
+    for load, prefix in ((_qwen4_exp_modeling, "Qwen4Exp"), (_qwen4_moe_modeling, "Qwen4Moe")):
         try:
-            modeling = importlib.import_module(f"transformers.models.{family}.modeling_{family}")
+            modeling = load()
         except Exception:
             continue
         _patch_qwen4_family(modeling, prefix)
+
+
+def _qwen4_exp_modeling():
+    import transformers.models.qwen4_exp.modeling_qwen4_exp as modeling
+    return modeling
+
+
+def _qwen4_moe_modeling():
+    import transformers.models.qwen4_moe.modeling_qwen4_moe as modeling
+    return modeling
 
 
 def _patch_qwen4_family(modeling, prefix):
@@ -731,14 +759,19 @@ def _patch_qwen4_family(modeling, prefix):
             ) from table_error
 
 
+def _indexer_selects_topk(modeling):
+    """transformers >= 5.26: the QSA indexer returns top-k block indices for `build_attention_mask_from_topk`, over a
+    compressed-key cache, not the selection mask the fast indexer and sparse attention paths re-implement."""
+    return hasattr(modeling, "select_compression_indices")
+
+
 def _patch_qwen4_exp_rest(modeling, prefix="Qwen4Exp"):
     global _reference_attention_forward, _reference_ple_forward, _reference_qwen4_moe_ple_forward
     moe = prefix == "Qwen4Moe"
-    # transformers 5.26 rewrote QSA to return top-k token indices; the indexer / sparse attention / cached decode
-    # paths below mirror the mask-returning 5.22 - 5.25 indexer, so 5.26+ (and qwen4_moe, new in 5.26) keep stock.
-    topk_qsa = moe or hasattr(modeling, "select_compression_indices")
-    indexer_cls = None if topk_qsa else getattr(modeling, f"{prefix}TextQSAIndexer", None)
-    if indexer_cls is not None:
+    indexer_cls = getattr(modeling, f"{prefix}TextQSAIndexer", None)
+    # qwen4_moe ships (5.26) with the top-k indexer only.
+    topk_indexer = moe or _indexer_selects_topk(modeling)
+    if indexer_cls is not None and not topk_indexer:
         # The kill switch drops the fast within-budget path but keeps the filled-slot guard.
         wanted = qwen4_exp_qsa_indexer_forward if _fast_qsa_enabled() else qwen4_exp_qsa_indexer_forward_guarded
         current = indexer_cls.forward
@@ -754,9 +787,10 @@ def _patch_qwen4_exp_rest(modeling, prefix="Qwen4Exp"):
             if UNSLOTH_ENABLE_LOGGING:
                 logger.warning(f"Unsloth: Could not patch {prefix}TextQSAIndexer.forward: {e}")
 
-    attention_cls = None if topk_qsa else getattr(modeling, f"{prefix}TextAttention", None)
+    attention_cls = getattr(modeling, f"{prefix}TextAttention", None)
     if (
         attention_cls is not None
+        and not topk_indexer
         and _sparse_attn_enabled()
         and attention_cls.forward is not qwen4_exp_attention_forward
         and _is_transformers_indexer_forward(attention_cls.forward)
@@ -777,9 +811,9 @@ def _patch_qwen4_exp_rest(modeling, prefix="Qwen4Exp"):
     ):
         try:
             if moe:
-                _reference_qwen4_moe_ple_forward = ple_cls.forward
+                _reference_qwen4_moe_ple_forward = _without_unset_kernel_funcs(ple_cls.forward)
             else:
-                _reference_ple_forward = ple_cls.forward
+                _reference_ple_forward = _without_unset_kernel_funcs(ple_cls.forward)
             ple_cls.forward = qwen4_exp_ple_layer_forward
         except Exception as e:
             if UNSLOTH_ENABLE_LOGGING:
