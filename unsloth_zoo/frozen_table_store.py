@@ -904,6 +904,9 @@ class FrozenTableStore:
 
     def close(self):
         _RAM_STORES.discard(self)
+        stop = getattr(self, "_warm_stop", None)
+        if stop is not None:
+            stop.set()
         for p in self.planes.values():
             for s in p.shards:
                 s.view = None
@@ -975,11 +978,9 @@ class FrozenTableStore:
             self._warm_page_cache()
 
     def _warm_page_cache(self):
-        """Read a "ram" table into the page cache sequentially. MADV_WILLNEED is only a hint: on some filesystems
-        (Colab's overlay) the first training steps still fault the gathered rows in one page at a time, several
-        seconds per step until the whole table has been touched. Sequential preads at full disk bandwidth fill the
-        cache once; in the background by default so training starts at once. ``UNSLOTH_FROZEN_TABLE_WARM``:
-        ``background`` (default), ``sync`` (finish before returning) or ``0`` (MADV_WILLNEED only)."""
+        """Read a "ram" table into the page cache sequentially: MADV_WILLNEED is only a hint, ignored on some
+        filesystems (Colab's overlay), so early steps would fault gathered rows in one page at a time.
+        ``UNSLOTH_FROZEN_TABLE_WARM``: ``background`` (default), ``sync`` or ``0`` (MADV_WILLNEED only)."""
         how = os.environ.get("UNSLOTH_FROZEN_TABLE_WARM", "background").strip().lower()
         if how in ("0", "off", "false", "none") or not hasattr(os, "pread"):
             return
@@ -991,29 +992,55 @@ class FrozenTableStore:
                     ranges.append((s.file, start, length))
         if not ranges:
             return
-        self.warm_stats = {"bytes": sum(r[2] for r in ranges), "done": 0, "seconds": None, "how": how}
-        stats = self.warm_stats
+        try:
+            threads = max(1, int(os.environ.get("UNSLOTH_FROZEN_TABLE_WARM_THREADS", "4") or 4))
+        except ValueError:
+            threads = 4
+        # Own descriptors: close() may release the shared ones (and the numbers be reused) mid read.
+        fds = {}
+        try:
+            for f, _, _ in ranges:
+                if f not in fds:
+                    fds[f] = os.dup(f.fd)
+        except OSError:  # out of descriptors: the warm-up is only an optimisation
+            for fd in fds.values():
+                os.close(fd)
+            return
         chunk = 16 * 1024 * 1024
-        jobs = [(f, off, min(chunk, start + length - off)) for f, start, length in ranges
-                for off in range(start, start + length, chunk)]
+        jobs = iter([(fds[f], min(chunk, start + length - off), off) for f, start, length in ranges
+                     for off in range(start, start + length, chunk)])
+        self.warm_stats = stats = {"bytes": sum(r[2] for r in ranges), "done": 0, "seconds": None, "how": how}
+        self._warm_stop = stop = threading.Event()
+        weakref.finalize(self, stop.set)
+        lock = threading.Lock()
 
-        def read_one(job):
-            f, off, n = job
-            fd = f.fd
-            if fd is None:
-                return 0
-            try:
-                return len(os.pread(fd, n, off))
-            except OSError:
-                return 0
+        def worker():
+            while not stop.is_set():
+                with lock:
+                    job = next(jobs, None)
+                if job is None:
+                    return
+                try:
+                    n = len(os.pread(*job))
+                except OSError:
+                    n = 0
+                with lock:
+                    stats["done"] += n
 
         def run():
+            # Daemon workers, not a ThreadPoolExecutor: interpreter exit must not wait for the whole table.
             t0 = time.perf_counter()
-            threads = max(1, int(os.environ.get("UNSLOTH_FROZEN_TABLE_WARM_THREADS", "4") or 4))
-            with ThreadPoolExecutor(max_workers=threads, thread_name_prefix="unsloth-table-warm") as pool:
-                for n in pool.map(read_one, jobs):
-                    stats["done"] += n
-            stats["seconds"] = time.perf_counter() - t0
+            try:
+                workers = [threading.Thread(target=worker, name="unsloth-table-warm", daemon=True) for _ in range(threads)]
+                for w in workers:
+                    w.start()
+                for w in workers:
+                    w.join()
+            finally:
+                stop.set()
+                for fd in fds.values():
+                    os.close(fd)
+                stats["seconds"] = time.perf_counter() - t0
 
         if how == "sync":
             run()

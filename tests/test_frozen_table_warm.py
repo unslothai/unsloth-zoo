@@ -124,3 +124,45 @@ def test_close_during_background_warm_is_safe(table, monkeypatch):
     store = FrozenTableStore.from_checkpoint(index, {"weight": names}, mode = "ram", reader = "mmap")
     store.close()
     _wait(store)  # finishes (or stops reading) without raising
+
+
+def test_close_stops_background_warm(table, monkeypatch):
+    index, names, _ = table
+    monkeypatch.setenv("UNSLOTH_FROZEN_TABLE_WARM", "background")
+    monkeypatch.setenv("UNSLOTH_FROZEN_TABLE_WARM_THREADS", "1")
+    monkeypatch.setattr(fts, "_aligned_range", lambda o, n, size: (0, size))
+    started, real = [], os.pread
+
+    def slow(fd, n, off):
+        started.append(off)
+        time.sleep(0.3)
+        return real(fd, n, off)
+
+    monkeypatch.setattr(fts.os, "pread", slow)
+    store = FrozenTableStore.from_checkpoint(index, {"weight": names}, mode = "ram", reader = "mmap")
+    store.close()
+    stats = _wait(store)
+    assert stats["seconds"] is not None and len(started) < 4  # 4 shards = 4 jobs; stopped after the first
+
+
+def test_interpreter_exit_does_not_wait_for_background_warm(table, tmp_path):
+    import subprocess
+    import sys
+    index, names, _ = table
+    root = os.path.dirname(os.path.dirname(os.path.abspath(fts.__file__)))
+    script = tmp_path / "exit.py"
+    script.write_text(
+        "import os, sys, time\n"
+        "from unsloth_zoo import frozen_table_store as fts\n"
+        "real = os.pread\n"
+        "fts.os.pread = lambda fd, n, off: (time.sleep(30), real(fd, n, off))[1]\n"
+        f"assert fts.__file__.startswith({root!r})\n"
+        f"store = fts.FrozenTableStore.from_checkpoint({index!r}, {{'weight': {names!r}}}, mode='ram', reader='mmap')\n"
+        "time.sleep(1)\n"  # the warm-up is under way when the program ends
+        "print(time.time())\n"
+    )
+    env = dict(os.environ, UNSLOTH_FROZEN_TABLE_WARM = "background", UNSLOTH_FROZEN_TABLE_WARM_THREADS = "1",
+               PYTHONPATH = os.pathsep.join(filter(None, [root, os.environ.get("PYTHONPATH")])))
+    out = subprocess.run([sys.executable, str(script)], env = env, check = True, timeout = 300, capture_output = True, text = True)
+    exit_s = time.time() - float(out.stdout.strip().splitlines()[-1])
+    assert exit_s < 20, exit_s  # each pending 16 MiB read sleeps 30 s
