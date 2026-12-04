@@ -1389,7 +1389,6 @@ class FastCPUModel:
         from . import runtime as _runtime
         _runtime.apply_cpu_security_patches()
         if auto_dtype:
-            # Not model.dtype: that is the first floating parameter, float8 when an FP8 table comes first.
             dtype = _model_dtype(model)
             if dtype == torch.float16 and not use_4bit:
                 dtype = _resolve_dtype(torch.float16)
@@ -1957,13 +1956,11 @@ def _dequantized_fp8_table(weight, scale):
 
 
 def _is_low_bit_float(dtype):
-    # float8 / float4 storage (FP8 tables, kept FP8 experts) is never a compute dtype: torch cannot even default to it.
     return "float8_" in str(dtype) or "float4_" in str(dtype)
 
 
 def _model_dtype(model):
-    """model.dtype skipping scaled fp8 tables and any float8 / float4 storage (an fp8 embed_tokens is the first
-    floating parameter)."""
+    """model.dtype skipping scaled fp8 tables and float8 / float4 storage (an fp8 embed_tokens comes first)."""
     tables = {id(t) for m in model.modules() if (table := _scaled_fp8_table(m)) is not None for t in table}
     return next((p.dtype for p in model.parameters()
                  if p.is_floating_point() and id(p) not in tables and not _is_low_bit_float(p.dtype)),

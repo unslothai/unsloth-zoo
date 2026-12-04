@@ -147,22 +147,19 @@ def test_fp8_table_as_first_parameter_keeps_the_model_dtype(tmp_path, monkeypatc
 
 
 def test_model_dtype_skips_any_float8_storage(tmp_path):
-    """The dtype = "auto" load and the CPU trainer read the compute dtype from the parameters: an FP8 table (scaled
-    or not) or kept FP8 weights placed first must not make it float8."""
+    # Scaled or not, an FP8 table placed first is not the compute dtype.
     from unsloth_zoo.cpu import loader
     model, _ = _model(tmp_path, torch.bfloat16)
     base = model.get_base_model()
     raw = torch.nn.Embedding(256, 64)
     raw.weight = torch.nn.Parameter(torch.zeros(256, 64, dtype = FP8), requires_grad = False)
-    base.model.embed_tokens = raw   # no weight_scale: not a scaled table
+    base.model.embed_tokens = raw
     assert base.dtype == FP8
     assert loader._model_dtype(base) == torch.bfloat16
     assert loader._model_dtype(model) == torch.bfloat16
 
 
 def test_auto_dtype_load_reads_the_compute_dtype(tmp_path, monkeypatch):
-    """FastCPUModel.from_pretrained(dtype = "auto") keeps the checkpoint's 16-bit dtype when an FP8 table is the
-    first floating parameter of the loaded model."""
     import transformers
     from unsloth_zoo.cpu import loader
     model, _ = _model(tmp_path, torch.bfloat16)
@@ -177,15 +174,13 @@ def test_auto_dtype_load_reads_the_compute_dtype(tmp_path, monkeypatch):
         tokenizer_object = Tokenizer(models.WordLevel(vocab, unk_token = "t0")), unk_token = "t0", eos_token = "t1",
     ).save_pretrained(tmp_path / "base")
     seen = {}
-    real = loader._print
     monkeypatch.setattr(loader, "_print", lambda message, *a, **k: seen.setdefault("lines", []).append(str(message)))
     monkeypatch.setattr(transformers.AutoModelForCausalLM, "from_pretrained",
                         classmethod(lambda cls, *a, **k: base))
     try:
         loader.FastCPUModel.from_pretrained(str(tmp_path / "base"), dtype = "auto", load_in_4bit = False)
     except Exception as e:
-        seen["error"] = repr(e)[:2000]   # anything after the dtype line (tokenizer, patches) is out of scope here
-    line = next((l for l in seen.get("lines", []) if "dtype = " in l), None)
+        seen["error"] = repr(e)[:2000]
+    line = next((s for s in seen.get("lines", []) if "dtype = " in s), None)
     assert line is not None, seen
     assert "dtype = torch.bfloat16" in line, line
-    del real
