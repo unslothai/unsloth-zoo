@@ -3037,6 +3037,7 @@ def test_qwen4_exp_ngram_table_gathers_on_device_while_training_as_upstream(monk
     mx.random.seed(0)
     # Uneven shards; one head's ids start mid-shard and another's span several shards.
     table = language.ShardedEmbedding(100, 8, 7)
+    mx.eval(table.parameters())   # unevaluated init would be fused into the compiled gather and rounded differently
     ranges = ((0, 31), (31, 70), (70, 100))
     edges = [[i for edge in table.shard_offsets for i in (edge - 1, edge) if low <= i < high] for low, high in ranges]
     ids = mx.stack([mx.concatenate([mx.array(edge), mx.random.randint(low, high, (26 - len(edge),))])
