@@ -69,7 +69,6 @@ def test_cross_shard_released_scales_dropped_and_unrelated_scales_kept(tmp_path)
     wkv = (blocks / s[:, None, :, None]).clamp(-448, 448).to(torch.float8_e4m3fn).view(64, 96)
     wkv_want = (wkv.float().view(2, 32, 3, 32) * s[:, None, :, None]).view(64, 96)
     emb, emb_scale, emb_want = _table()
-    # 0x29 packs e2m1 codes 9 (-0.5) and 2 (1.0), low nibble first.
     fp4 = torch.full((64, 32), 0x29, dtype=torch.int8)
     fp4_scale = torch.tensor([[0.5, 4.0]]).repeat(64, 1)
     fp4_want = torch.tensor([-0.5, 1.0]).repeat(32)[None, :] * fp4_scale.repeat_interleave(32, dim=1)

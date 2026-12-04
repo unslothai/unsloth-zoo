@@ -3333,10 +3333,8 @@ def _collect_fp8_weight_keys(save_directory, filenames):
                     fp8_keys.add(key)
         # NVFP4: the dequantized <base>.weight anchors <base>.weight_scale / _global_scale.
         fp8_keys.update(base + ".weight" for base in _nvfp4_bases(header))
-    # fp4-packed experts decode too; their e8m0 scale may sit in another shard.
     fp8_keys.update(k for k in dtypes if _fp4_packed_scale_key(k, dtypes.get) is not None)
     fp8_keys = _Fp8KeySet(fp8_keys)
-    # `.scale` buffers beside a canonical companion, decided before the rewrite drops that companion.
     fp8_keys.dot_scale_buffers = {
         k for k in dtypes
         if k.endswith(".scale") and not _dot_scale_is_companion(k[: -len(".scale")], dtypes.__contains__)
