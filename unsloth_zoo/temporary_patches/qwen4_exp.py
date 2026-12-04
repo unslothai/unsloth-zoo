@@ -883,6 +883,8 @@ def qwen4_topk_indexer_forward(self, hidden_states, position_embeddings, attenti
 @torch.compiler.disable
 def _qsa_topk_sparse_attend(query, key, value, topk_indices, scaling, backend=None):
     from unsloth_zoo.sparse_attention import sparse_gqa_attn
+    # Eager even inside a compiled decoder block, so this counts every sparse call.
+    QWEN4_QSA_TOPK_STATS["sparse_calls"] = QWEN4_QSA_TOPK_STATS.get("sparse_calls", 0) + 1
     return sparse_gqa_attn(query, key, value, topk_indices, scaling, backend=backend)
 
 
