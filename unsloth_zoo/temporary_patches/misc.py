@@ -3982,6 +3982,15 @@ def _list_main_input_numel(value):
     return None
 
 
+def _trainer_flops_delegate():
+    # 4.x Trainer delegates to ModuleUtilsMixin.floating_point_ops; 5.0+ has neither (checked 5.0.0-5.25.0).
+    try:
+        from transformers.modeling_utils import ModuleUtilsMixin
+    except Exception:
+        return True
+    return callable(getattr(ModuleUtilsMixin, "floating_point_ops", None))
+
+
 def _stock_flops_owner(trainer, model, delegates):
     # Whose num_parameters the stock 6 * tokens * num_parameters uses; None if 4.x's model.floating_point_ops is overridden.
     if not delegates:
@@ -3992,10 +4001,11 @@ def _stock_flops_owner(trainer, model, delegates):
         return None
     flops = getattr(model, "floating_point_ops", None)
     owner = getattr(flops, "__self__", None)
-    if getattr(flops, "__func__", None) is not ModuleUtilsMixin.floating_point_ops or owner is None:
+    stock = getattr(ModuleUtilsMixin, "floating_point_ops", None)
+    if stock is None or getattr(flops, "__func__", None) is not stock or owner is None:
         return None
     tokens = getattr(owner, "estimate_tokens", None)
-    if getattr(tokens, "__func__", None) is not ModuleUtilsMixin.estimate_tokens:
+    if getattr(tokens, "__func__", None) is not getattr(ModuleUtilsMixin, "estimate_tokens", None):
         return None
     return owner
 
@@ -4027,10 +4037,7 @@ def patch_trainer_flops_list_main_input():
     original = Trainer.__dict__.get("floating_point_ops")
     if original is None or getattr(original, "_unsloth_list_main_input", False):
         return
-    try:
-        delegates = "model.floating_point_ops" in inspect.getsource(original)
-    except Exception:
-        delegates = True
+    delegates = _trainer_flops_delegate()
 
     @functools.wraps(original)
     def floating_point_ops(self, inputs):

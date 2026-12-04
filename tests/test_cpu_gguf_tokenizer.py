@@ -218,3 +218,21 @@ def test_a_repo_with_tokenizer_files_keeps_its_own(tmp_path, monkeypatch):
     monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", fake)
     _load(str(tmp_path))
     assert seen and all("gguf_file" not in k for k in seen)
+
+
+def test_adapter_saved_without_tokenizer_on_a_gguf_only_base(tmp_path, capsys):
+    """Reloading an adapter saved with no tokenizer files falls back to its base's tokenizer: on a GGUF-only base that
+    must come from the GGUF (transformers 5 built an empty vocab-1 tokenizer from config.json, 4.57 raised)."""
+    from peft import LoraConfig, get_peft_model
+
+    base = tmp_path / "base"
+    vocab = write_tiny_gguf_repo(base, "qwen3")
+    model, _ = _load(str(base))
+    adapter = tmp_path / "adapter"
+    get_peft_model(model, LoraConfig(r = 2, lora_alpha = 2, target_modules = ["q_proj"])).save_pretrained(str(adapter))
+    assert not any(name.startswith(("tokenizer", "vocab", "merges")) for name in os.listdir(adapter))
+    capsys.readouterr()
+    model, tokenizer = _load(str(adapter))
+    assert len(tokenizer) >= vocab - 1
+    assert "the tokenizer is read from tiny.gguf" in capsys.readouterr().out
+    _forward(model, tokenizer)

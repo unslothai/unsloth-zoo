@@ -383,13 +383,17 @@ def _resolve_pristine_checkpoint(_ckpt):
     return cand
 
 
+# Attention classes whose KV-shared layers read K/V stored by an earlier layer in the same forward.
+_GEMMA4_KV_SHARING_ATTENTIONS = frozenset({"Gemma4TextAttention", "Gemma4UnifiedTextAttention"})
+
+
 def _gemma4_model_has_kv_sharing(model):
-    """True iff model has Gemma-4 E-series KV sharing (E2B/E4B). Cached; no-op signal otherwise."""
+    """True iff model has Gemma-4 KV sharing (E2B/E4B, or Gemma4Unified with num_kv_shared_layers > 0). Cached."""
     flag = getattr(model, "_unsloth_gemma4_has_kv_sharing", None)
     if flag is None:
         flag = any(
             getattr(m, "is_kv_shared_layer", False)
-            for m in model.modules() if m.__class__.__name__ == "Gemma4TextAttention"
+            for m in model.modules() if m.__class__.__name__ in _GEMMA4_KV_SHARING_ATTENTIONS
         )
         try:
             model._unsloth_gemma4_has_kv_sharing = flag
@@ -417,7 +421,7 @@ def _gemma4_force_nonreentrant_checkpointing(model):
         layers = [
             m for m in model.modules()
             if hasattr(m, "gradient_checkpointing")
-            and type(getattr(m, "self_attn", None)).__name__ == "Gemma4TextAttention"
+            and type(getattr(m, "self_attn", None)).__name__ in _GEMMA4_KV_SHARING_ATTENTIONS
         ]
         try:
             model._unsloth_gemma4_decoder_layers = layers
@@ -490,7 +494,7 @@ def _gemma4_carrier_overlap_unsafe(model):
         layers = [
             m for m in model.modules()
             if hasattr(m, "gradient_checkpointing")
-            and type(getattr(m, "self_attn", None)).__name__ == "Gemma4TextAttention"
+            and type(getattr(m, "self_attn", None)).__name__ in _GEMMA4_KV_SHARING_ATTENTIONS
         ]
     return any(getattr(layer, "gradient_checkpointing", False) for layer in layers)
 
@@ -776,6 +780,26 @@ def patch_Gemma4Model_forward_kv_shared_no_cache():
         return raise_error("Gemma4Model.forward kv-shared GC fix", e)
 pass
 TEMPORARY_PATCHES.append(patch_Gemma4Model_forward_kv_shared_no_cache)
+
+
+def patch_Gemma4Unified_forward_kv_shared_no_cache():
+    """Same non-reentrant GC fix; Unified attention always takes shared_kv_states, so no carrier."""
+    try:
+        from transformers.models.gemma4_unified import modeling_gemma4_unified as _M
+    except ImportError:
+        return
+    except Exception as e:
+        return raise_error("Gemma4Unified.forward kv-shared GC fix", e)
+    for name in ("Gemma4UnifiedTextModel", "Gemma4UnifiedModel"):
+        cls = getattr(_M, name, None)
+        if cls is None:
+            continue
+        try:
+            _patch_forward_for_kv_shared_no_cache(cls, attach_carrier = False)
+        except Exception as e:
+            return raise_error(f"{name}.forward kv-shared GC fix", e)
+pass
+TEMPORARY_PATCHES.append(patch_Gemma4Unified_forward_kv_shared_no_cache)
 
 
 # attention_invalid_logits_value (-1e9) overflows fp16 max; T4 autocast masked_fill fails.

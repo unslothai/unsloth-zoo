@@ -251,9 +251,19 @@ def patch_torch_compile(debug = False, O3 = False, ignore_errors = True):
         DEBUGGING = ""
         os.environ.pop("TORCHDYNAMO_VERBOSE", None)
         # Keep _gpu_init's forcing: Inductor's compile workers cannot enumerate a cgroup
-        # pinned GPU and raise "Could not find an active GPU backend".
+        # pinned GPU and raise "Could not find an active GPU backend". A count the user set is kept too,
+        # except on Windows, which stays at one worker as determine_compile_threads does.
         if os.environ.get("UNSLOTH_FORCE_SINGLE_COMPILE_WORKER", "0") != "1":
-            os.environ.pop("TORCHINDUCTOR_COMPILE_THREADS", None)
+            import sys
+            from unsloth_zoo.temporary_patches.common import requested_compile_threads
+            requested = None if sys.platform == "win32" else requested_compile_threads()
+            if requested is None:
+                os.environ.pop("TORCHINDUCTOR_COMPILE_THREADS", None)
+            else:
+                os.environ["TORCHINDUCTOR_COMPILE_THREADS"] = str(requested)
+                import torch._inductor.config as inductor_config
+                from unsloth_zoo.torch_config import set_torch_config
+                set_torch_config(inductor_config, "compile_threads", requested)
         os.environ.pop("TORCHINDUCTOR_FORCE_DISABLE_CACHES", None)
         os.environ.pop("TORCH_LOGS", None)
         torch._logging.set_logs(all = logging.CRITICAL)
@@ -863,8 +873,13 @@ def patch_model_and_tokenizer(
     except:
         return model, tokenizer
 
-    # Maybe not all models have a lm_head?
-    try: old_output_embedding = model.get_output_embeddings().weight
+    # Packed heads get a zero-size placeholder: reading .weight would decode the whole head.
+    try:
+        from unsloth_zoo.fused_losses.packed_head import packed_lm_head
+        packed_output = packed_lm_head(model.get_output_embeddings()) is not None
+    except Exception:
+        packed_output = False
+    try: old_output_embedding = torch.zeros(0) if packed_output else model.get_output_embeddings().weight
     except: old_output_embedding = torch.zeros(0)
 
     # DeepSpeed ZeRO-3 partitioned the weights at load (1-D empty placeholders, real shape in ds_shape):

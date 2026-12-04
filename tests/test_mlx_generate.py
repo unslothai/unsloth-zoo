@@ -1621,6 +1621,18 @@ def test_prefill_consumers_forward_the_loaded_model(monkeypatch, consumer):
     with pytest.raises(Reached): globals()[consumer]() if consumer else session.add(GenerationRequest(prompt="p"))
 
 
+@pytest.mark.parametrize("requests", [1, 2, "cancelled"])
+def test_speculative_batch_primes_a_lone_row_before_its_first_token(monkeypatch, requests):
+    from unsloth_zoo.mlx import generate, speculative
+    joined, retired, engine = [], [], types.SimpleNamespace(rows=[], retiring={}, round_refusal=None, lm=None, controller=None, drafter=None, _materialize_deferred=lambda: None, step=lambda waiting: iter(()), add=lambda row, initial_tree_rows=0: (engine.rows.append(row.uid), joined.append(initial_tree_rows)))
+    adapter = _vlm_adapter(); adapter._prompt_inputs = lambda rows: {"input_ids": __import__("numpy").array([[1, 2]])}; monkeypatch.setattr(speculative, "_initial_tree_rows", lambda *_: 8)
+    session = object.__new__(generate._SpeculativeBatchSession); session.__dict__.update(adapter=adapter, engine=engine, speculative=types.SimpleNamespace(admit=lambda m, row, *a, **k: (__import__("dataclasses").replace(row, pending=3, cache=[row.uid]), 0.0)), tokenizer=adapter.processor.tokenizer, stop_tokens=frozenset(), _next_row=0, _held=None, _layout=None, _pending={}, _drawn={}, usable=True, _resume=lambda *a: 0, _embedded=lambda n: contextlib.nullcontext([n]))
+    if requests == "cancelled": assert session.cancel(session.add(GenerationRequest(prompt="p", prompt_cache_state=types.SimpleNamespace(open=print, checkpoint=print, retire=lambda entries: retired.append(entries()))))) and retired == [[0]] and not engine.rows
+    [session.add(GenerationRequest(prompt="p")) for _ in range(2 if requests == 2 else 1)]
+    events, before = session.step(), list(joined)
+    assert next(events) and session.usable and (before, joined) == (([0, 0], [0, 0]) if requests == 2 else ([], [8]))
+
+
 @pytest.mark.parametrize("vlm", [False, True])
 def test_public_generate_caps_prefill_to_the_auto_offload_plan(monkeypatch, vlm):
     import unsloth_zoo.mlx.loader as loader
@@ -1701,6 +1713,14 @@ def test_the_fused_decode_step_declines_a_qwen3_5_layer_missing_a_pinned_method(
         monkeypatch.setitem(sys.modules, f"mlx_vlm.models.qwen3_5.{name}", types.SimpleNamespace(Qwen3_5GatedDeltaNet = Layer))
     monkeypatch.setitem(sys.modules, "mlx_vlm.models.cache", types.SimpleNamespace())
     assert inference._decode_step_contract(Layer) is None
+
+
+def test_plain_decode_fusions_follow_the_tensor_units_not_a_chip(monkeypatch):
+    inference = pytest.importorskip("unsloth_zoo.mlx.inference")
+    for generation, nax_gpu, expected in ((13, False, True), (15, False, True), (17, True, False), (None, False, False)):
+        monkeypatch.setattr(inference.nax, "_gpu_generation", lambda: generation)
+        monkeypatch.setattr(inference.nax, "_nax_gpu", lambda: nax_gpu)
+        assert inference._simd_matrix_gpu() is expected
 
 
 def test_a_qwen4_moe_block_without_norm_topk_prob_reaches_the_plan(monkeypatch):
@@ -2759,16 +2779,17 @@ def test_target_head_runs_more_rows_than_one_lane_launch_in_fp32_launches(monkey
     w, scales, biases = head["weight"], head["scales"], head["biases"]
     signature = (mx.bfloat16, w.dtype, w.shape, scales.dtype, scales.shape, biases.dtype, biases.shape, 64, 4, head.mode)
     # A dict attribute on an mlx Module lands in its state, not __dict__, where the head reads admissions.
-    head.__dict__["_unsloth_lane_qmm_ready"] = {(1, rows, 64): (None, signature) for rows in (32, 8)}
+    key = lambda rows: inference._lane_ready_shape((1, rows, 64))
+    head.__dict__["_unsloth_lane_qmm_ready"] = {key(rows): (None, signature) for rows in (32, 8)}
     fp32 = inference._TargetHeadFP32(head, ())
     x = mx.ones((2, 20, 64), dtype = mx.bfloat16)
     y = fp32(x)
     assert launches == [32, 8] and y.dtype == mx.float32 and y.shape == (2, 20, 16)
     # A launch shape not yet admitted keeps the whole call on the stock head, never mixed precisions.
-    del head.__dict__["_unsloth_lane_qmm_ready"][(1, 8, 64)]
+    del head.__dict__["_unsloth_lane_qmm_ready"][key(8)]
     launches.clear()
     assert fp32(x).dtype == mx.bfloat16 and launches == [32]
-    head.__dict__["_unsloth_lane_qmm_ready"][(1, 4, 64)], head._unsloth_lane_verify_scopes = (None, signature), 1
+    head.__dict__["_unsloth_lane_qmm_ready"][key(4)], head._unsloth_lane_verify_scopes = (None, signature), 1
     for low in (3, 4):
         monkeypatch.setattr(inference, "_LANE_LOW_ROWS", low)
         launches.clear()

@@ -200,6 +200,8 @@ def test_stripe_dirs_weights_kill_switch_and_list(monkeypatch, tmp_path):
     monkeypatch.setattr(_disk, "pick_spill_dir", lambda need: dirs["nvme"])
     speeds = {dirs["nvme"]: 0.74, dirs["boot"]: 0.38}
     monkeypatch.setattr(_disk, "_read_speed", lambda d: speeds.get(d))
+    # The fake mounts sit on the host's real disk: its free space is not under test until the check below.
+    monkeypatch.setattr(_disk, "_keeps_free", lambda d, n: True)
     got = _disk._stripe_dirs(1 << 30)
     assert [d for d, _ in got] == [dirs["nvme"], dirs["boot"]]
     assert abs(got[0][1] - 0.74 / 1.12) < 1e-9 and abs(sum(w for _, w in got) - 1) < 1e-9
@@ -255,6 +257,8 @@ def test_list_env_stripes_over_exactly_those_dirs(monkeypatch, tmp_path):
     monkeypatch.setenv("UNSLOTH_OFFLOAD_DISK_STRIPE", os.pathsep.join((str(a), str(b))))
     monkeypatch.setitem(_disk._PROBE_SPEEDS, str(a), 3.0)
     monkeypatch.setitem(_disk._PROBE_SPEEDS, str(b), 1.0)
+    # Both dirs sit on the host's real disk, which may be past the 10% free floor a secondary must keep.
+    monkeypatch.setattr(_disk, "_keeps_free", lambda d, n: True)
     st = _disk._shared_spill(16 << 20)
     assert isinstance(st, _disk.StripedSpill) and [f.directory for f in st.files] == [str(a), str(b)]
     assert _disk._shared_spill(1 << 20) is st and _disk.live_spill() is st

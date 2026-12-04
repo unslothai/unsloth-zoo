@@ -19,6 +19,7 @@
 import json
 import mmap
 import os
+import sys
 
 import pytest
 import torch
@@ -650,6 +651,51 @@ def test_bind_reads_the_fp8_table_scale_and_refuses_a_missing_one(tmp_path):
     assert sorted(k for k in sd if k.startswith("tbl.shard_")) == sorted(names)
 
 
+def _scaled_fp8_checkpoint(tmp_path, q, scale, sharded=True):
+    if not sharded:
+        save_file({"tbl.weight": q, "tbl.weight_scale": scale}, str(tmp_path / "model.safetensors"))
+        return str(tmp_path / "model.safetensors"), ["tbl.weight"]
+    index, names = _write_sharded(tmp_path, list(torch.chunk(q, 4)), prefix="tbl")
+    save_file({"tbl.weight_scale": scale}, str(tmp_path / "scale.safetensors"))
+    wm = json.loads(open(index).read())
+    wm["weight_map"]["tbl.weight_scale"] = "scale.safetensors"
+    open(index, "w").write(json.dumps(wm))
+    return index, names
+
+
+@needs_fp8
+@pytest.mark.parametrize("sharded", [True, False])
+@pytest.mark.parametrize("dequantize", [True, None, False])
+def test_dequantized_fp8_table_full_save_writes_scaled_rows(tmp_path, dequantize, sharded):
+    """A dequantized FP8 load (no GPU, compute capability < 8.9) saves its config without quantization_config, so a
+    full save writes the decoded rows: fp8 shards + weight_scale would reload as unscaled rows."""
+    import types
+    q, scale = _fp8_table()
+    index, names = _scaled_fp8_checkpoint(tmp_path, q, scale, sharded)
+    model = torch.nn.Module()
+    model.tbl = UnslothFrozenTableEmbedding(64, 16, dtype=torch.bfloat16)
+    quantizer = None if dequantize is None else types.SimpleNamespace(
+        quantization_config=types.SimpleNamespace(quant_method="fp8", dequantize=dequantize))
+    fts.bind_frozen_tables(model, index, mode="disk", quantizer=quantizer)
+    want = q.to(torch.bfloat16) * scale
+    stored = sorted(names) + ["tbl.weight_scale"]
+    # Outside a full save (DCP, Trainer state) the stored planes, zero-copy, either way.
+    assert sorted(model.state_dict()) == stored
+    with fts.full_table_export():
+        sd = model.state_dict()
+    if dequantize is False:  # FP8 kept: the config keeps quantization_config, the scale goes with the shards
+        assert sorted(sd) == stored
+        return
+    assert sorted(sd) == ["tbl.weight"] and torch.equal(sd["tbl.weight"], want)
+    # A state dict collected before the save (Trainer / FSDP) gets the decoded rows instead of the shards.
+    supplied = model.state_dict()
+    assert fts._prepare_full_table_save(model, (), {"state_dict": supplied})
+    assert sorted(supplied) == ["tbl.weight"] and torch.equal(supplied["tbl.weight"], want)
+    # Rows already decoded are kept as they are.
+    supplied["tbl.weight"] = marker = want.clone()
+    assert fts._prepare_full_table_save(model, (), {"state_dict": supplied}) and supplied["tbl.weight"] is marker
+
+
 @pytest.fixture(scope="module")
 def tiny_qwen4_fp8(tiny_qwen4, tmp_path_factory):
     """The tiny Qwen4Exp re-saved as unsloth/Qwen3.8-Flash-Next-FP8 stores its table: F8_E4M3 shards and one
@@ -1267,3 +1313,71 @@ def test_lookup_op_registers_where_schema_inference_needs_real_types(monkeypatch
     monkeypatch.setattr(torch.library, "custom_op", strict_custom_op)
     assert fts._make_lookup_op() is not None
     assert seen and seen[0]["ids"] is torch.Tensor
+
+
+def test_threaded_mmap_reads_match_one_thread_and_share_one_pool(tmp_path, monkeypatch):
+    g = torch.Generator().manual_seed(0)
+    full = torch.randn(5000, 40, generator=g).to(torch.bfloat16)
+    index, names = _write_sharded(tmp_path, list(torch.split(full, [1700, 1300, 2000])))
+    ids = torch.randint(0, 5000, (3, 997), generator=g)
+    got = {}
+    for threads in ("1", "16"):
+        monkeypatch.setenv("UNSLOTH_FROZEN_TABLE_READ_THREADS", threads)
+        stores = [FrozenTableStore.from_checkpoint(index, {"weight": names}, mode=mode) for mode in ("disk", "ram")]
+        assert all(s.read_threads == int(threads) for s in stores)
+        calls = []
+        real = fts._read_pool
+        monkeypatch.setattr(fts, "_read_pool", lambda n: calls.append(n) or real(n))
+        got[threads] = [s.gather(ids) for s in stores]
+        assert calls == ([] if threads == "1" else [16, 16])
+        pools = {id(real(16)) for _ in range(3)}
+        assert len(pools) == 1
+        monkeypatch.setattr(fts, "_read_pool", real)
+        for s in stores:
+            s.close()
+    for a, b in zip(got["1"], got["16"]):
+        assert torch.equal(a, full[ids]) and torch.equal(b, full[ids])
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="fork with torch is Linux only")
+def test_threaded_mmap_reads_work_in_forked_child(tmp_path, monkeypatch):
+    full = torch.randn(5000, 40).to(torch.bfloat16)
+    index, names = _write_sharded(tmp_path, [full])
+    monkeypatch.setenv("UNSLOTH_FROZEN_TABLE_READ_THREADS", "8")
+    store = FrozenTableStore.from_checkpoint(index, {"weight": names}, mode="disk")
+    ids = torch.randint(0, 5000, (4, 900))
+    assert torch.equal(store.gather(ids), full[ids])
+    pid = os.fork()
+    if pid == 0:
+        import faulthandler
+        faulthandler.dump_traceback_later(20, exit=True)
+        torch.set_num_threads(1)
+        os._exit(0 if torch.equal(store.gather(ids), full[ids]) else 1)
+    assert os.waitpid(pid, 0)[1] == 0
+    store.close()
+
+
+@pytest.mark.parametrize("mode", ["disk", "ram"])
+def test_threaded_mmap_reads_under_inference_mode(tmp_path, monkeypatch, mode):
+    full = torch.randn(5000, 40).to(torch.bfloat16)
+    index, names = _write_sharded(tmp_path, [full])
+    monkeypatch.setenv("UNSLOTH_FROZEN_TABLE_READ_THREADS", "8")
+    store = FrozenTableStore.from_checkpoint(index, {"weight": names}, mode=mode)
+    ids = torch.randint(0, 5000, (4, 900))
+    with torch.inference_mode():
+        assert torch.equal(store.gather(ids), full[ids])
+    assert torch.equal(store.gather(ids), full[ids])
+    store.close()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="fork with torch is Linux only")
+def test_forked_child_gets_a_free_read_pool_lock(monkeypatch):
+    fts._READ_POOL_LOCK.acquire()
+    try:
+        pid = os.fork()
+        if pid == 0:
+            ok = fts._READ_POOL_LOCK.acquire(timeout=5) and fts._READ_POOL[0] is None
+            os._exit(0 if ok else 1)
+    finally:
+        fts._READ_POOL_LOCK.release()
+    assert os.waitpid(pid, 0)[1] == 0

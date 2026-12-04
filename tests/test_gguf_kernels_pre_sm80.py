@@ -26,7 +26,7 @@ from unsloth_zoo.gguf_kernels.testing import random_packed
 
 @pytest.fixture
 def spoof(monkeypatch):
-    calls = {"mm": 0, "gemv": 0, "deq": 0}
+    calls = {"mm": 0, "gemv": 0, "rows": 0, "deq": 0}
 
     def mm(x2, packed, ggml_type, out, *a, **k):
         calls["mm"] += 1
@@ -34,6 +34,10 @@ def spoof(monkeypatch):
 
     def gemv(x1, packed, ggml_type, out, *a, **k):
         calls["gemv"] += 1
+        return out.zero_()
+
+    def rows(x2, packed, ggml_type, out, *a, **k):
+        calls["rows"] += 1
         return out.zero_()
 
     def deq(packed, ggml_type, shape, dtype):
@@ -48,7 +52,9 @@ def spoof(monkeypatch):
         monkeypatch.setattr(gguf_ops, "_OLD_TRITON", False)
         monkeypatch.setattr(gguf_ops, "_mm_launch", mm)
         monkeypatch.setattr(gguf_ops, "_gemv_launch", gemv)
+        monkeypatch.setattr(gguf_ops, "_gemv_rows_launch", rows)
         monkeypatch.setattr(gguf_ops, "_dequantize_impl", deq)
+        monkeypatch.setattr(gguf_ops, "_GEMV_ROWS_ENV", None)
         monkeypatch.delenv("UNSLOTH_GGUF_FUSED", raising = False)
         monkeypatch.delenv("UNSLOTH_GGUF_PRE_SM80_FUSED", raising = False)
         for name in ("_ROW_CAPS", "_DOT_LOWERS", "_NATIVE_BF16", "_TENSOR_CORE_DOT"):
@@ -83,15 +89,64 @@ def _grouped_case(E = 6, N = 16, K = 256, counts = (5, 0, 3, 0, 0, 7)):
 
 def test_sm75_dense_leaves_the_fma_tile_kernel(spoof):
     calls = spoof((7, 5))
-    for M, want in ((1, "gemv"), (2, "deq"), (4, "deq"), (16, "deq"), (128, "deq"), (300, "deq")):
+    cap = gguf_ops._GEMV_ROWS_MAX
+    for M, want in ((1, "gemv"), (2, "rows"), (3, "rows"), (4, "rows"), (8, "rows"), (cap, "rows"), (cap + 1, "deq"), (128, "deq"), (300, "deq")):
         x, packed, shape = _dense(M)
         got = _route(calls, lambda: gguf_linear(x, packed, T.Q4_K, shape))
         assert got[want] == 1 and sum(got.values()) == 1, (M, got)
+    x, packed, shape = _dense(4)
+    assert _route(calls, lambda: gguf_linear(x.float(), packed, T.Q4_K, shape))["deq"] == 1
     # dX has no GEMV: dequantize + matmul even from one row.
     for M, want in ((1, "deq"), (4, "deq"), (16, "deq")):
         gy = torch.randn(M, 32, dtype = torch.float16)
         got = _route(calls, lambda: gguf_linear_backward_input(gy, packed, T.Q4_K, shape))
         assert got[want] == 1 and sum(got.values()) == 1, (M, got)
+
+
+@pytest.mark.parametrize("setting, cap", [("0", 0), ("4", 4), ("off", None)])
+def test_sm75_gemv_rows_kill_switch(spoof, monkeypatch, setting, cap):
+    calls = spoof((7, 5))
+    monkeypatch.setattr(gguf_ops, "_GEMV_ROWS_ENV", setting)
+    cap = gguf_ops._GEMV_ROWS_MAX if cap is None else cap
+    for M in (2, 4, 5):
+        x, packed, shape = _dense(M)
+        got = _route(calls, lambda: gguf_linear(x, packed, T.Q4_K, shape))
+        assert got == {"mm": 0, "gemv": 0, "rows": int(M <= cap), "deq": int(M > cap)}, (setting, M, got)
+    x, packed, shape = _dense(1)
+    assert _route(calls, lambda: gguf_linear(x, packed, T.Q4_K, shape))["gemv"] == 1
+
+
+def test_sm80_plus_multi_row_gemv_is_opt_in(spoof, monkeypatch):
+    calls = spoof((8, 9))
+    x, packed, shape = _dense(4, ggml_type = T.Q8_0)
+    assert _route(calls, lambda: gguf_linear(x, packed, T.Q8_0, shape)) == {"mm": 1, "gemv": 0, "rows": 0, "deq": 0}
+    monkeypatch.setattr(gguf_ops, "_GEMV_ROWS_ENV", "4")
+    for M, want in ((1, "gemv"), (2, "rows"), (4, "rows"), (5, "mm")):
+        x, packed, shape = _dense(M, ggml_type = T.Q8_0)
+        got = _route(calls, lambda: gguf_linear(x, packed, T.Q8_0, shape))
+        assert got[want] == 1 and sum(got.values()) == 1, (M, got)
+    gy = torch.randn(4, 32, dtype = torch.float16)
+    assert _route(calls, lambda: gguf_linear_backward_input(gy, packed, T.Q8_0, shape))["mm"] == 1
+
+
+def test_rocm_keeps_its_routes(spoof, monkeypatch):
+    calls = spoof((8, 9))
+    monkeypatch.setattr(gguf_ops, "is_rocm_torch", lambda *a, **k: True)
+    x, packed, shape = _dense(4)
+    assert _route(calls, lambda: gguf_linear(x, packed, T.Q4_K, shape)) == {"mm": 1, "gemv": 0, "rows": 0, "deq": 0}
+    monkeypatch.setattr(gguf_ops, "_GEMV_ROWS_ENV", "8")  # the env opt-in does not reach ROCm
+    assert _route(calls, lambda: gguf_linear(x, packed, T.Q4_K, shape)) == {"mm": 1, "gemv": 0, "rows": 0, "deq": 0}
+
+
+def test_sm75_gemv_rows_respects_the_other_switches(spoof, monkeypatch):
+    calls = spoof((7, 5))
+    x, packed, shape = _dense(4)
+    monkeypatch.setenv("UNSLOTH_GGUF_FUSED", "0")
+    assert _route(calls, lambda: gguf_linear(x, packed, T.Q4_K, shape))["deq"] == 1
+    monkeypatch.delenv("UNSLOTH_GGUF_FUSED")
+    assert _route(calls, lambda: gguf_linear(x.bfloat16(), packed, T.Q4_K, shape))["deq"] == 1
+    p16 = random_packed(T.F16, 32, 256, special = False)
+    assert _route(calls, lambda: gguf_linear(x, p16, T.F16, (32, 256)))["rows"] == 0
 
 
 def test_sm75_grouped_takes_chunked_dequantize(spoof, monkeypatch):
@@ -131,12 +186,12 @@ def test_sm80_plus_routing_unchanged(spoof, cap):
         for M in sorted({2, 5, limit, limit + 1}):
             x, packed, shape = _dense(M, ggml_type = ggml_type)
             got = _route(calls, lambda: gguf_linear(x, packed, ggml_type, shape))
-            assert got == {"mm": int(M <= limit), "gemv": 0, "deq": int(M > limit)}, (cap, ggml_type, M, got)
+            assert got == {"mm": int(M <= limit), "gemv": 0, "rows": 0, "deq": int(M > limit)}, (cap, ggml_type, M, got)
     x, packed, shape, counts = _grouped_case()
     for transpose_b in (True, False):
         xx = x if transpose_b else torch.randn(x.shape[0], shape[1], dtype = torch.float16)
         got = _route(calls, lambda: gguf_grouped_mm(xx, packed, T.Q4_K, shape, counts, transpose_b = transpose_b))
-        assert got == {"mm": 1, "gemv": 0, "deq": 0}, (cap, got)
+        assert got == {"mm": 1, "gemv": 0, "rows": 0, "deq": 0}, (cap, got)
 
 
 def _whole_stack(x, packed, shape, counts, transpose_b):

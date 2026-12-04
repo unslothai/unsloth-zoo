@@ -810,10 +810,7 @@ def _triton_too_old():
 
 
 def _triton_lowers_dot(capability, triton_version) -> bool:
-    """False on sm_100 / sm_120 below Triton 3.3: Triton 3.2 aborts the process lowering tl.dot there (an assert in
-    AccelerateMatmul, not an exception the probe could catch)."""
-    if tuple(capability)[0] < 10:
-        return True
+    """Triton 3.3+ on NVIDIA: 3.2 aborts the process compiling these kernels (LLVM assert), past any try / except."""
     try:
         major, minor = (int(v) for v in str(triton_version).split(".")[:2])
     except ValueError:
@@ -865,9 +862,20 @@ def _probe(device):
         gy = torch.randn(24, R, dtype = torch.bfloat16, device = device, generator = gen)
         got_t = mxfp4_grouped_mm(gy, blocks, scales, counts, transpose_b = False).float()
         want_t = torch.bmm(gy.float().unsqueeze(1), dense.float()[rows]).squeeze(1)
+        # Decode rows (2 * M <= E) take the GEMV kernel, which returns wrong rows on Triton 3.3.
+        E2 = 8
+        blocks2 = torch.randint(0, 256, (E2, R, G, 16), dtype = torch.uint8, device = device, generator = gen)
+        scales2 = torch.randint(118, 136, (E2, R, G), dtype = torch.uint8, device = device, generator = gen)
+        counts2 = torch.tensor([0, 2, 0, 1, 0, 0, 1, 0], dtype = torch.int32, device = device)
+        x2 = torch.randn(4, G * 32, dtype = torch.bfloat16, device = device, generator = gen)
+        dense2 = mxfp4_dequantize_torch(blocks2, scales2, dtype = torch.bfloat16)
+        got_v = mxfp4_grouped_mm(x2, blocks2, scales2, counts2, transpose_b = True).float()
+        rows2 = torch.repeat_interleave(torch.arange(E2, device = device), counts2.long())
+        want_v = torch.bmm(x2.float().unsqueeze(1), dense2.float()[rows2].transpose(1, 2)).squeeze(1)
         return bool(
             torch.allclose(got, want, rtol = 2e-2, atol = 2e-2 * want.abs().max().item())
             and torch.allclose(got_t, want_t, rtol = 2e-2, atol = 2e-2 * want_t.abs().max().item())
+            and torch.allclose(got_v, want_v, rtol = 2e-2, atol = 2e-2 * want_v.abs().max().item())
         )
 
 
@@ -1138,18 +1146,14 @@ def packed_grouped_mm_max_rows(device = None):
 
 
 def _packed_arch_supported(capability, triton_version):
-    """sm_80+; on sm_100 / sm_120 also Triton 3.3+: Triton 3.2 aborts the process lowering tl.dot there (an assert in
-    AccelerateMatmul, not an exception the probe could catch)."""
-    capability = tuple(capability)
-    if capability < (8, 0):
+    """sm_80+ and Triton 3.3+: on 3.2 the kernels fault (unrecoverable context) or abort the process, so no probe."""
+    if tuple(capability) < (8, 0):
         return False
-    if capability[0] >= 10:
-        try:
-            major, minor = (int(v) for v in str(triton_version).split(".")[:2])
-        except ValueError:
-            return False
-        return (major, minor) >= (3, 3)
-    return True
+    try:
+        major, minor = (int(v) for v in str(triton_version).split(".")[:2])
+    except ValueError:
+        return False
+    return (major, minor) >= (3, 3)
 
 
 def packed_grouped_mm_available(device, fmt, dtype = torch.bfloat16) -> bool:

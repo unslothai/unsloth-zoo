@@ -60,6 +60,7 @@ except ImportError:
 logger = init_logger(__name__)
 
 import inspect
+import os
 import functools
 
 @functools.lru_cache(None)
@@ -98,6 +99,17 @@ def _drop_stacked_weight_maps(mapper):
         except Exception:
             pass
     return mapper
+pass
+
+def _tensors_vllm_may_scale(tensors, lora_dtype):
+    """Copy tensors vLLM would alias, except A matrices: its optimize() scales lora_B in place on the live adapter."""
+    if os.environ.get("UNSLOTH_VLLM_LORA_TENSORS_COPY", "1") == "0": return tensors
+    if isinstance(lora_dtype, str): lora_dtype = getattr(torch, lora_dtype, None)
+    def aliased(name, tensor):
+        if ".lora_A." in name or name.endswith("lora_embedding_A"): return False
+        return isinstance(tensor, torch.Tensor) and (not isinstance(lora_dtype, torch.dtype) or tensor.dtype == lora_dtype)
+    if not any(aliased(name, tensor) for name, tensor in tensors.items()): return tensors
+    return {name: tensor.clone() if aliased(name, tensor) else tensor for name, tensor in tensors.items()}
 pass
 
 def _call_create_lora_manager(model, vllm_config, **kwargs):
@@ -195,7 +207,7 @@ class WorkerLoRAManager(AbstractWorkerManager):
 
             if getattr(lora_request, "lora_tensors", None) is not None:
                 load_method = self._lora_model_cls.from_lora_tensors
-                kwargs["tensors"] = lora_request.lora_tensors
+                kwargs["tensors"] = _tensors_vllm_may_scale(lora_request.lora_tensors, self.lora_config.lora_dtype)
                 kwargs["device"] = None # Keep whatever the original device was
             else:
                 load_method = self._lora_model_cls.from_local_checkpoint

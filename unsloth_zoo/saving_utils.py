@@ -522,6 +522,15 @@ def _round_merged_weight(W, dtype, key):
 pass
 
 
+def _swapped_resident(module):
+    try:
+        from .block_swap import swapped_weights_resident
+    except Exception:
+        import contextlib
+        return contextlib.nullcontext()
+    return swapped_weights_resident(module)
+
+
 def _merge_lora(W, lora_stats, name, use_dequant_base = False):
     if lora_stats.lora_A is None or lora_stats.lora_B is None: return W
     # Reached when a model adapts a Conv2d sharing a name with a linear (e.g. `proj`); otherwise addmm_ fails with an opaque 'mat1 must be a matrix' error.
@@ -546,7 +555,8 @@ def _merge_lora(W, lora_stats, name, use_dequant_base = False):
     # in 4bit also folds onto dequant(W4).
     if use_dequant_base and _is_bnb_4bit_base(getattr(lora_stats, "module", None)):
         try:
-            W_dq = dequantize_module_weight(lora_stats.module)
+            with _swapped_resident(lora_stats.module):
+                W_dq = dequantize_module_weight(lora_stats.module)
         except Exception as e:
             # For gated archs the 16bit base is known wrong, so a failed dequant raises rather than silently folding onto W16 and corrupting merged_16bit.
             raise RuntimeError(
@@ -3031,8 +3041,9 @@ pass
 _FP8_WEIGHT_DTYPES = tuple(
     getattr(torch, _n) for _n in ("float8_e4m3fn", "float8_e5m2") if hasattr(torch, _n)
 )
+# `.scale`: DeepSeek-V4.1's released layout (e8m0 `<base>.scale` beside each FP8 `<base>.weight`).
 _FP8_SCALE_SUFFIXES = (".weight_scale_inv", ".weight_scale", ".input_scale", ".activation_scale",
-                       "_input_scale", "_activation_scale", "_scale_inv", "_scale")
+                       "_input_scale", "_activation_scale", "_scale_inv", "_scale", ".scale")
 # safetensors header dtype tags for FP8 weights (used to find genuine scale companions).
 _FP8_HEADER_DTYPES = ("F8_E4M3", "F8_E5M2")
 
@@ -3140,16 +3151,16 @@ def _fp8_dequantize_weight(file, header_metadata, weight_key, weight_block_size 
     if W.dtype not in _FP8_WEIGHT_DTYPES:
         return W, []
     base = weight_key[: -len(".weight")] if weight_key.endswith(".weight") else weight_key
-    # <base>.weight_scale(_inv) for .weight; <key>_scale(_inv) for fused params.
+    # Fused params (no `.weight`) take `<key>_scale(_inv)`.
     scale_inv = None
-    for suffix in (".weight_scale_inv", ".weight_scale", "_scale_inv", "_scale"):
+    for suffix in (".weight_scale_inv", ".weight_scale", "_scale_inv", "_scale", ".scale"):
         cand = base + suffix
         if cand in header_metadata:
             scale_inv = file.get_tensor(cand)
             break
     if scale_inv is None and extra_scale_lookup is not None:
         # Scale companion landed in a different shard (HF shards weight/scale independently).
-        for suffix in (".weight_scale_inv", ".weight_scale", "_scale_inv", "_scale"):
+        for suffix in (".weight_scale_inv", ".weight_scale", "_scale_inv", "_scale", ".scale"):
             scale_inv = extra_scale_lookup(base + suffix)
             if scale_inv is not None:
                 break
@@ -5862,6 +5873,13 @@ def merge_and_overwrite_lora(
         if not getattr(model.config, "quantization_config", None):
              raise ValueError("Model does not appear to be quantized. Cannot use 'merged_4bit'.")
 
+        try:
+            from .block_swap import remove_block_swaps
+        except Exception:
+            remove_block_swaps = None
+        if remove_block_swaps is not None and remove_block_swaps(base_model):
+            print("Unsloth: offload_layers moved the swapped layers back to the GPU for the in-place 4bit merge.")
+
         # Perform the merge
         try:
             # Use the base_model reference which points to the PeftModel's base
@@ -7032,7 +7050,8 @@ def merge_and_dequantize_lora(
         x = state_dict[name]
         if type(x) is LoraStats:
             DEQUANTIZED_KEYS.append(name)
-            W = dequantize_module_weight(x.module)
+            with _swapped_resident(x.module):
+                W = dequantize_module_weight(x.module)
             if x.fan_in_fan_out and not isinstance(x.module, Conv1D): W = W.t()
             W = _merge_lora(W, x, name)
             x = W.to(device = 'cpu', dtype = {str(output_dtype)})

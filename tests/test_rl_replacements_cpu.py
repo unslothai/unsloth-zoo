@@ -668,7 +668,8 @@ def _trl_mirror_grpo_loss(
     coef_1 = torch.exp(log_importance_weights)
     per_token_kl = torch.exp(ref - new) - (ref - new) - 1
     if use_bias_correction_kl:
-        per_token_kl = per_token_kl * coef_1
+        # TRL ef530179 (#8664): the per-token ratio at any importance_sampling_level, not GSPO's (B, 1) one.
+        per_token_kl = per_token_kl * torch.exp(log_ratio)
     coef_2 = torch.clamp(coef_1, 1 - epsilon_low, 1 + epsilon_high)
     per_token_loss = -torch.min(coef_1 * advantages, coef_2 * advantages)
     if vllm_is_ratio is not None:

@@ -18,7 +18,7 @@
 # is a TypeError on the 3.9 floor pyproject declares.
 from __future__ import annotations
 
-__version__ = "2026.11.13"
+__version__ = "2026.12.1"
 
 import os
 import platform
@@ -106,8 +106,18 @@ def has_429_exact_full_read(log_dir: str | Path) -> bool:
     keep = len(marker) - 1
     manifest_path = log_dir / ".unsloth_429_scan.json"
     import json
+    import os
+    import stat
+    # Shared HF cache: another account can plant a FIFO or device link here, and open() / read() would hang every import.
+    def open_regular(path):
+        f = open(path, "rb", opener = lambda p, fl: os.open(p, fl | getattr(os, "O_NONBLOCK", 0)))
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            f.close()
+            raise OSError(f"{path} is not a regular file")
+        return f
     try:
-        previous = json.loads(manifest_path.read_text(encoding = "utf-8"))
+        with open_regular(manifest_path) as f:
+            previous = json.loads(f.read().decode("utf-8"))
         if not isinstance(previous, dict):
             previous = {}
     except Exception:
@@ -123,7 +133,7 @@ def has_429_exact_full_read(log_dir: str | Path) -> bool:
                 hit = bool(cached[3])
             else:
                 hit, dirty = False, True
-                with open(log_file, "rb") as f:
+                with open_regular(log_file) as f:
                     tail = b""
                     while block := f.read(1 << 20):
                         if marker in block or marker in tail + block[:keep]:
@@ -178,8 +188,9 @@ if os.environ.get("UNSLOTH_ENABLE_LOGGING", "0") == "1":
     os.environ["HF_HUB_VERBOSITY"] = "info"
 
 # More logging for Triton
-os.environ["TRITON_DISABLE_LINE_INFO"] = "1" # Reduces Triton binary size
-os.environ["TRITON_FRONT_END_DEBUGGING"] = "0" # Disables debugging
+# setdefault: a user's value wins.
+os.environ.setdefault("TRITON_DISABLE_LINE_INFO", "1") # Reduces Triton binary size
+os.environ.setdefault("TRITON_FRONT_END_DEBUGGING", "0") # Disables debugging
 
 if (os.environ.get("UNSLOTH_ENABLE_LOGGING", "0") == "1") or \
     (os.environ.get("UNSLOTH_COMPILE_DEBUG", "0") == "1"):
@@ -454,11 +465,12 @@ if not _SKIP_GPU_INIT:
             promoted = _ORIGINAL_PYTORCH_CUDA_ALLOC_CONF
             if promoted is None:
                 promoted = _ORIGINAL_PYTORCH_HIP_ALLOC_CONF
-            # Keep standby + ROCm + Tegra protections when promoting legacy values.
+            # WSL/Windows included: UNSLOTH_DISABLE_ALLOC_FALLBACK=1 skips the strip below.
             if (
                 os.environ.get("UNSLOTH_VLLM_STANDBY", "0") == "1"
                 or IS_TORCH_ROCM_BUILD
                 or EXPANDABLE_SEGMENTS_UNSUPPORTED
+                or IS_WSL_OR_WINDOWS
             ):
                 promoted = clean_expandable_segments_value(promoted)
             if promoted is not None:
@@ -499,7 +511,6 @@ if not _SKIP_GPU_INIT:
     ):
         # torch <= 2.9.x reads the legacy var; >= 2.10 reads the unified one.
         _alloc_key = "PYTORCH_ALLOC_CONF" if IS_TORCH_2_10_OR_NEWER else "PYTORCH_CUDA_ALLOC_CONF"
-        # Promotion above can re-add expandable_segments (only cleaned for standby/ROCm); strip it.
         remove_expandable_segments(_alloc_key)
         # Only set when absent; an explicit empty value opts out, as gradient_checkpointing.py advises with PYTORCH_CUDA_ALLOC_CONF set to empty.
         if _alloc_key not in os.environ:
@@ -513,45 +524,39 @@ if not _SKIP_GPU_INIT:
         # CCE also fails in HIP / AMD
         os.environ["UNSLOTH_ENABLE_CCE"] = "0"
 
-    # RDNA2-4: rocBLAS over hipBLASLt (may lack Tensile kernels); DISABLE_ADDMM_HIP_LT set early
-    # (addmm reads it at dispatch; Windows setter no-op); UNSLOTH_ROCM_PREFER_ROCBLAS=0 disables.
-    if IS_HIP_RUNTIME and os.environ.get(
-        "UNSLOTH_ROCM_PREFER_ROCBLAS", "1"
-    ).strip().lower() not in ("0", "off", "false", "no"):
+    # RDNA2-4: rocBLAS at import (hipBLASLt may lack Tensile kernels); rules in rocm_blas.py.
+    # DISABLE_ADDMM_HIP_LT is read at addmm dispatch, so it still acts where the setter is a no-op (Windows).
+    if IS_HIP_RUNTIME:
         import sys as _sys  # the MLX-alias _sys was del'd above; re-import locally
-        # Did the user pin a BLAS backend? If so, do not override it at runtime.
-        _user_blas = "TORCH_BLAS_PREFER_HIPBLASLT" in os.environ or "TORCH_BLAS_PREFER_CUBLASLT" in os.environ
-        # Did they pin it to the LT backend specifically? Then leave addmm on it too.
-        _user_wants_lt = any(
-            os.environ.get(_k, "").strip().lower() in ("1", "on", "true", "yes")
-            for _k in ("TORCH_BLAS_PREFER_HIPBLASLT", "TORCH_BLAS_PREFER_CUBLASLT")
-        )
+        from . import rocm_blas as _rocm_blas
         try:
             import torch as _torch
-            _rocm_arch = str(getattr(
-                _torch.cuda.get_device_properties(0), "gcnArchName", "") or ""
-            ).split(":")[0].strip()
         except Exception:
-            _torch, _rocm_arch = None, ""
-        # is_rdna set (RDNA2/3/3.5/4); CDNA (MI, gfx9xx) excluded on purpose.
-        if _rocm_arch in (
-            "gfx1030", "gfx1031", "gfx1032", "gfx1033", "gfx1034", "gfx1035", "gfx1036",
-            "gfx1100", "gfx1101", "gfx1102", "gfx1103",
-            "gfx1150", "gfx1151", "gfx1152", "gfx1200", "gfx1201",
+            _torch = None
+        _rocm_arch = _rocm_blas.rocm_arch(_torch) if _torch is not None else ""
+        _rocm_blas.ROCM_BLAS_STATE["arch"] = _rocm_arch
+        # Before the setdefaults below, which training must not read as a user pin.
+        _rocm_blas.ROCM_BLAS_STATE["user_pinned"] = _rocm_blas.user_pinned()
+        _backend = _rocm_blas.import_backend(_rocm_arch)
+        _rocm_blas.ROCM_BLAS_STATE["import"] = _backend
+        _user_wants_lt = any(
+            os.environ.get(_k, "").strip().lower() in ("1", "on", "true", "yes")
+            for _k in _rocm_blas.USER_PINS
+        )
+        if _backend == "rocblas" or (
+            _backend is None and _rocm_arch in _rocm_blas.RDNA_ARCHES and not _user_wants_lt
+            and _rocm_blas.prefer_rocblas_flag() is not False
         ):
             os.environ.setdefault("TORCH_BLAS_PREFER_HIPBLASLT", "0")
             os.environ.setdefault("TORCH_BLAS_PREFER_CUBLASLT", "0")
-            if not _user_wants_lt:
-                os.environ.setdefault("DISABLE_ADDMM_HIP_LT", "1")
-            # Non-Windows also flips the backend at runtime (a no-op on Windows); skipped when the user pinned a backend
-            # so an explicit hipBLASLt choice is honored.
-            if not _user_blas and _sys.platform != "win32" and _torch is not None:
-                _pref = getattr(getattr(_torch.backends, "cuda", None), "preferred_blas_library", None)
-                if callable(_pref):
-                    try: _pref("cublas")  # prefer rocBLAS on ROCm
-                    except Exception: pass  # best-effort; some builds lack the setter
-                del _pref
-        del _torch, _rocm_arch, _sys, _user_blas, _user_wants_lt
+            os.environ.setdefault("DISABLE_ADDMM_HIP_LT", "1")
+        if _backend == "rocblas" and _sys.platform != "win32" and _torch is not None:
+            _rocm_blas.set_blas_backend(_torch, "rocblas")
+        elif _backend == "hipblaslt" and _torch is not None:
+            _rocm_blas.ROCM_BLAS_STATE["applied"] = _rocm_blas.set_blas_backend(_torch, "hipblaslt")
+            if not _rocm_blas.ROCM_BLAS_STATE["applied"]:
+                _rocm_blas._warn_not_applied("hipblaslt")
+        del _torch, _rocm_arch, _sys, _rocm_blas, _backend, _user_wants_lt
     del remove_expandable_segments, delete_key, IS_HIP_RUNTIME, IS_TORCH_2_10_OR_NEWER, IS_WSL_OR_WINDOWS, IS_TORCH_ROCM_BUILD, major_torch, minor_torch, torch_version, torch_version_raw, importlib_version, find_spec
     del clean_expandable_segments_value
     del expandable_segments_unsupported, EXPANDABLE_SEGMENTS_UNSUPPORTED

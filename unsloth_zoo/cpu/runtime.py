@@ -33,6 +33,7 @@ __all__ = [
 
 import contextlib
 import functools
+import itertools
 import os
 import platform
 import sys
@@ -119,23 +120,162 @@ b = torch.randn(512, 512)
 
 def best(dtype):
     times = []
-    for _ in range(3):
+    for _ in range(8):
         start = time.perf_counter()
         with torch.autocast("cpu", dtype = dtype, enabled = dtype is not None):
             a @ b
         times.append(time.perf_counter() - start)
-    return min(times[1:])
+    return min(times[1:])  # each matmul is ~1 ms: the minimum of 7 drops runs a busy host preempted
 
-print("UNSLOTH_BF16_FAST=" + str(int(best(torch.bfloat16) < 1.5 * best(None))))
+ratio = best(torch.bfloat16) / max(best(None), 1e-9)
+print("UNSLOTH_BF16_RATIO=%.4f" % ratio)
+print("UNSLOTH_BF16_FAST=" + str(int(ratio < 1.5)))
 """
+# Native bf16 measures 0.25-0.5x fp32, the fallback 30-200x: a ratio between these bounds is noise and is not cached.
+_PROBE_CACHE_RATIO_BOUNDS = (1.0, 3.0)
 _BF16_PROBE_TIMEOUT = 180
+_ILLEGAL_INSTRUCTION_CODES = (132, -4, 0xC000001D, -1073741795)
+_ILLEGAL_INSTRUCTION_WARNING = (
+    "Unsloth: the bfloat16 matmul probe crashed with an illegal instruction; training in float32."
+)
+_PROBE_CACHE_NAME = "cpu_bf16_probe.json"
+_PROBE_CACHE_MAX = 64
+
+
+def _probe_cache_path():
+    if os.environ.get("UNSLOTH_CPU_PROBE_CACHE", "").strip().lower() in ("0", "false", "no", "off"):
+        return None
+    root = os.path.expanduser(os.environ.get("UNSLOTH_CPU_PROBE_CACHE_DIR", "").strip())
+    if root == "":
+        home = os.path.expanduser("~")
+        # No resolvable home (restricted containers): skip the cache rather than write a literal ~ into the CWD.
+        if home == "~" or not os.path.isdir(home):
+            return None
+        root = os.path.join(home, ".cache", "unsloth")
+    return os.path.join(root, _PROBE_CACHE_NAME)
+
+
+def _probe_cache_key():
+    import hashlib
+    import json
+    import sys
+    torch = sys.modules.get("torch")
+    torch_version = getattr(torch, "__version__", None)
+    if not isinstance(torch_version, str):
+        try:
+            import importlib.metadata
+            torch_version = importlib.metadata.version("torch")
+        except Exception:
+            torch_version = None
+    system = platform.system()
+    cpu = ""
+    if system == "Windows":
+        cpu = os.environ.get("PROCESSOR_IDENTIFIER", "").strip() or platform.processor()
+    elif system == "Darwin":
+        try:
+            import subprocess
+            cpu = subprocess.run(
+                ["sysctl", "-n", "machdep.cpu.brand_string"], capture_output = True, text = True, timeout = 5,
+            ).stdout.strip()
+        except Exception:
+            pass
+    # The child inherits the environment, and oneDNN / ATen read these to pick (or cap) the bf16 kernels:
+    # ONEDNN_MAX_CPU_ISA=AVX2 on an AMX CPU turns a 0.4x bf16 matmul into an 85x one.
+    dispatch_env = sorted(
+        (name, value) for name, value in os.environ.items()
+        if name.startswith(("ONEDNN_", "DNNL_", "TORCH_MKLDNN_")) or name == "ATEN_CPU_CAPABILITY"
+    )
+    # Same version string, different build (a reinstall, conda vs pip variants): torch rewrites version.py on install.
+    torch_stamp = None
+    try:
+        import importlib.util
+        spec = importlib.util.find_spec("torch")
+        if spec is not None and spec.origin:
+            version_file = os.path.join(os.path.dirname(spec.origin), "version.py")
+            torch_stamp = [spec.origin, os.path.getmtime(version_file), os.path.getsize(version_file)]
+    except Exception:
+        pass
+    identity = [
+        sys.executable, list(sys.version_info[:3]), torch_version, system, platform.machine(),
+        platform.node(), cpu, _BF16_PROBE_CODE, dispatch_env, torch_stamp,
+    ]
+    return hashlib.sha256(json.dumps(identity).encode("utf-8")).hexdigest()
+
+
+def _probe_cache_read(path):
+    import json
+    try:
+        with open(path, "r", encoding = "utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _probe_cache_lookup(path, key):
+    entry = _probe_cache_read(path).get(key)
+    if isinstance(entry, dict) and isinstance(entry.get("fast"), bool):
+        return entry["fast"], bool(entry.get("illegal_instruction"))
+    return None
+
+
+def _probe_cache_store(path, key, fast, illegal_instruction):
+    """Atomic via os.replace; concurrent writers may drop each other's entry, which only costs a later probe."""
+    import json
+    import tempfile
+    tmp = None
+    try:
+        data = _probe_cache_read(path)
+        data.pop(key, None)
+        data[key] = {"fast": bool(fast), "illegal_instruction": bool(illegal_instruction)}
+        while len(data) > _PROBE_CACHE_MAX:
+            data.pop(next(iter(data)))
+        directory = os.path.dirname(path)
+        os.makedirs(directory, exist_ok = True)
+        fd, tmp = tempfile.mkstemp(prefix = ".cpu_bf16_probe_", suffix = ".tmp", dir = directory)
+        with os.fdopen(fd, "w", encoding = "utf-8") as f:
+            json.dump(data, f)
+        os.replace(tmp, path)
+        tmp = None
+    except Exception:
+        pass
+    finally:
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
 
 
 def _bf16_autocast_is_fast():
     """Probes bf16 autocast matmul vs fp32: native bf16 (AVX512-BF16, AMX, Arm BF16 via oneDNN or ACL) runs 2-3x faster,
     the reference fallback 30-200x slower; a 1.5x threshold separates them. Only reached where /proc/cpuinfo is
     unreadable (Windows, macOS). The probe runs in a short child process (once: cpu_bf16_supported is cached), so a
-    crash, a timeout or any failure means bf16 is not fast and training stays fp32."""
+    crash, a timeout or any failure means bf16 is not fast and training stays fp32. Settled answers are kept on disk
+    across processes (UNSLOTH_CPU_PROBE_CACHE=0 disables, UNSLOTH_CPU_PROBE_CACHE_DIR moves it)."""
+    try:
+        path = _probe_cache_path()
+        key = _probe_cache_key() if path is not None else None
+    except Exception:
+        path = key = None
+    if path is not None:
+        cached = _probe_cache_lookup(path, key)
+        if cached is not None:
+            fast, illegal_instruction = cached
+            if illegal_instruction:
+                warnings.warn(_ILLEGAL_INSTRUCTION_WARNING)
+            return fast
+    verdict = _run_bf16_probe()
+    if verdict is None:
+        return False
+    fast, illegal_instruction, settled = verdict
+    if settled and path is not None:
+        _probe_cache_store(path, key, fast, illegal_instruction)
+    return fast
+
+
+def _run_bf16_probe():
+    """(fast, illegal_instruction, settled), or None when the child gave no verdict."""
     import subprocess
     import sys
     import tempfile
@@ -152,12 +292,26 @@ def _bf16_autocast_is_fast():
             cwd = tempfile.gettempdir(), creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except Exception:
-        return False
+        return None
     if done.returncode != 0:
-        if done.returncode in (132, -4, 0xC000001D, -1073741795):
-            warnings.warn("Unsloth: the bfloat16 matmul probe crashed with an illegal instruction; training in float32.")
-        return False
-    return "UNSLOTH_BF16_FAST=1" in (done.stdout or "").splitlines()
+        if done.returncode in _ILLEGAL_INSTRUCTION_CODES:
+            warnings.warn(_ILLEGAL_INSTRUCTION_WARNING)
+            return False, True, True
+        return None
+    lines = (done.stdout or "").splitlines()
+    fast = True if "UNSLOTH_BF16_FAST=1" in lines else False if "UNSLOTH_BF16_FAST=0" in lines else None
+    if fast is None:
+        return None
+    ratio = None
+    for line in lines:
+        if line.startswith("UNSLOTH_BF16_RATIO="):
+            try:
+                ratio = float(line.split("=", 1)[1])
+            except ValueError:
+                pass
+    low, high = _PROBE_CACHE_RATIO_BOUNDS
+    settled = ratio is not None and (ratio <= low or ratio >= high)
+    return fast, False, settled
 
 
 @functools.cache
@@ -1077,3 +1231,96 @@ def apply_cpu_security_patches():
             except Exception:
                 pass
     return applied
+
+
+
+_MADV_DONTNEED = 4
+_SMALL_TENSOR_BYTES = 1 << 20
+_PAGE_PRESENT = 1 << 63
+_PAGE_SWAPPED = 1 << 62
+_PAGE_FILE = 1 << 61
+
+
+def _checkpoint_mappings(starts):
+    """Linux: the non-executable file mappings that hold one of ``starts`` (tensor storage addresses), as
+    (start, end). torch maps safetensors files private and writable."""
+    found = []
+    with open("/proc/self/maps") as maps:
+        for line in maps:
+            fields = line.split(None, 5)
+            if len(fields) < 6 or not fields[5].startswith("/") or fields[1][0] != "r" or fields[1][2] != "-":
+                continue
+            start, end = (int(x, 16) for x in fields[0].split("-"))
+            if any(start <= s < end for s in starts):
+                found.append((start, end))
+    return found
+
+
+def _file_page_runs(pagemap, start, end, page):
+    """Runs of pages in [start, end) holding no copy-on-write copy (resident or swapped out): MADV_DONTNEED on
+    them is lossless, the next read faults the file's bytes back in."""
+    import array
+    pagemap.seek(start // page * 8)
+    entries = array.array("Q")
+    entries.frombytes(pagemap.read((end - start) // page * 8))
+    run = None
+    for i, entry in enumerate(entries):
+        clean = bool(entry & _PAGE_FILE) if entry & _PAGE_PRESENT else not (entry & _PAGE_SWAPPED)
+        if clean and run is None:
+            run = start + i * page
+        elif not clean and run is not None:
+            yield run, start + i * page
+            run = None
+    if run is not None:
+        yield run, end
+
+
+def release_checkpoint_pages(model):
+    """Linux: MADV_DONTNEED the clean safetensors mmap pages no tensor of ``model`` still covers; returns the bytes
+    released. A 4-bit load reads the whole file to quantize it, and the 16-bit embeddings keep the mapping alive.
+    Copy-on-write pages are skipped, so no reader of the mapping sees different bytes."""
+    if not sys.platform.startswith("linux"):
+        return 0
+    try:
+        import ctypes
+        def storages():
+            found = {}
+            for tensor in itertools.chain(model.parameters(), model.buffers()):
+                if tensor.device.type == "cpu":
+                    storage = tensor.untyped_storage()
+                    if storage.data_ptr() and storage.nbytes():
+                        found.setdefault(storage.data_ptr(), []).append((tensor, storage.nbytes()))
+            return found
+        spans = storages()
+        mappings = _checkpoint_mappings(list(spans)) if spans else []
+        if not mappings:
+            return 0
+        # Small tensors (norms, biases) between quantized weights would each keep the kernel's fault-around window
+        # of neighbouring pages mapped: copy them out, so only the large 16-bit tensors (embeddings) stay mapped.
+        import torch
+        with torch.no_grad():
+            for pointer, users in spans.items():
+                if len(users) == 1 and users[0][1] < _SMALL_TENSOR_BYTES and \
+                        any(start <= pointer < end for start, end in mappings):
+                    users[0][0].data = users[0][0].data.clone()
+        spans = {pointer: max(size for _, size in users) for pointer, users in storages().items()}
+        page = os.sysconf("SC_PAGE_SIZE")
+        libc = ctypes.CDLL(None, use_errno = True)
+        libc.madvise.argtypes, libc.madvise.restype = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int), ctypes.c_int
+        live = sorted((s, s + n) for s, n in spans.items())
+        released = 0
+        with open("/proc/self/pagemap", "rb", buffering = 0) as pagemap:
+            for start, end in mappings:
+                cursor = start
+                for lo, hi in live + [(end, end)]:
+                    if hi <= start or lo > end:
+                        continue
+                    # Whole pages strictly between live storages: a page shared with a live tensor stays.
+                    a, b = -(-cursor // page) * page, min(lo, end) // page * page
+                    for x, y in (_file_page_runs(pagemap, a, b, page) if b > a else ()):
+                        if libc.madvise(x, y - x, _MADV_DONTNEED) == 0:
+                            released += y - x
+                    cursor = max(cursor, hi)
+        return released
+    except Exception:
+        return 0

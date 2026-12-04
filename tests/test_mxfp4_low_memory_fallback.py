@@ -111,6 +111,18 @@ def test_t4_no_room_for_one_expert_takes_the_fused_kernel(sm75):
     torch.testing.assert_close(got.float(), ref, rtol = 2e-2, atol = 2e-2 * ref.abs().max().item())
 
 
+def test_t4_one_expert_stack_without_room_takes_the_fused_kernel(sm75):
+    # One local expert (expert parallel shard) and no host offsets: the single-chunk path cannot halve its chunk.
+    device = sm75
+    param = _stack(1, K, N, device, seed = 4)
+    x, counts, _ = _routed(1, 64, K, device, torch.float16)
+    ref = _reference(x, param, counts)
+    with _headroom(4, device):  # the expert decodes to 8 MiB
+        got = mse.mxfp4_grouped_linear(x, param, counts)
+        torch.cuda.synchronize(device)
+    torch.testing.assert_close(got.float(), ref, rtol = 2e-2, atol = 2e-2 * ref.abs().max().item())
+
+
 def test_backward_chunks_shrink_too(sm75):
     device = sm75
     param = _stack(E, K, N, device, seed = 3)

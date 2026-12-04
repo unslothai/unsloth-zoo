@@ -40,12 +40,13 @@ Mixture-of-experts layers: the router logits transformers records for the load-b
 calling thread's output collector; 4.x: through capture wrappers assigned to `module.forward` per model call, kept
 per thread for the length of a window) and tensors a layer returns after its hidden states become leaves of their
 own where standard accumulation differentiates them, and each layer's recompute backpropagates them together with
-its hidden states. Unsloth's MoE routing frames are replayed in the recompute as its checkpoint does. A decoder
+its hidden states. Tensors a layer passes to later layers (DeepSeek-V4.1's hyper-connection mix, or compressed KV
+written into a per-call state object) work the same way. Unsloth's MoE routing frames are replayed in the recompute as its checkpoint does. A decoder
 buffer written in the forward (an expert bias updated from the routed load) is refused.
 
 Anything outside the protocol (a layer called out of order or twice, hidden states changed or written in place between
-layers, a layer input other than the hidden states that needs gradients, a mapping passed between layers (shared KV
-states), a checkpoint around the layer call, forward hooks or wrappers added to a layer during the window, saved-tensor
+layers, a layer input other than the hidden states or such carried tensors that needs gradients, a mapping passed
+between layers (shared KV states), a checkpoint around the layer call, forward hooks or wrappers added to a layer during the window, saved-tensor
 hooks, a loss part writing a decoder weight's gradient) aborts the window before any decoder-layer gradient exists;
 layers that share key / value states are refused up front. Where standard training runs a layer's forward under grad
 mode (no reentrant checkpoint), a recompute whose hidden states differ in any bit from the window's forward rolls the
@@ -1027,17 +1028,18 @@ class _SharedMappings:
         self.originals.clear()
 
 
-def _grad_observable(obj, allowed, limit = 4096):
+def _grad_observable(obj, allowed, limit = 4096, skip = ()):
     """Whether a gradient flowing into `obj` (tensors, also inside tuples / lists / mappings) reaches any leaf other
     than those in `allowed` (ids): a trainable parameter, or any other tensor whose .grad standard training fills.
     Gemma 4's per-layer inputs under LoRA are computed from frozen weights and the input embeddings, so they reach
     only the micro-batch's first decoder input (the leaf enable_input_require_grads marks), which the window
-    backpropagates itself. Too large a graph to walk counts as observable."""
+    backpropagates itself. Too large a graph to walk counts as observable. Tensors in `skip` (ids) passed directly
+    are ignored, but reaching one through the graph counts."""
     pending, nodes, seen = [obj], [], {}
     while pending:
         o = pending.pop()
         if isinstance(o, torch.Tensor):
-            if o.requires_grad:
+            if o.requires_grad and id(o) not in skip:
                 if o.grad_fn is None:
                     if id(o) not in allowed:
                         return True
@@ -1061,12 +1063,38 @@ def _grad_observable(obj, allowed, limit = 4096):
     return False
 
 
-def _detach_tensors(obj, depth = 0):
+def _detach_tensors(obj, depth = 0, skip = ()):
     if isinstance(obj, torch.Tensor):
-        return obj.detach() if obj.requires_grad else obj
+        return obj.detach() if obj.requires_grad and id(obj) not in skip else obj
     if depth < 3 and type(obj) in (tuple, list):
-        return type(obj)(_detach_tensors(o, depth + 1) for o in obj)
+        return type(obj)(_detach_tensors(o, depth + 1, skip) for o in obj)
     return obj
+
+
+def _state_object(obj):
+    """A per-call state object (DeepSeek-V4.1's group state): not a mapping, list or cache, but items / update /
+    clear / copy."""
+    if isinstance(obj, (torch.Tensor, Mapping, tuple, list, str, bytes)) or obj is None or _is_cache(obj):
+        return False
+    return all(callable(getattr(obj, name, None)) for name in ("items", "update", "clear", "copy"))
+
+
+def _tensors(*objs):
+    """The tensors in `objs`, nested in tuples / lists / mappings."""
+    pending = [(o, 0) for o in objs]
+    while pending:
+        o, depth = pending.pop()
+        if isinstance(o, torch.Tensor):
+            yield o
+        elif depth < 4 and isinstance(o, (tuple, list)):
+            pending.extend((v, depth + 1) for v in o)
+        elif depth < 4 and isinstance(o, Mapping):
+            pending.extend((v, depth + 1) for v in o.values())
+
+
+def _set_state(obj, items):
+    obj.clear()
+    obj.update(items)
 
 
 def _contains_cache(values):
@@ -1154,14 +1182,13 @@ def _unsloth_checkpoint_function():
 
 
 @contextmanager
-def _unsloth_frames(layer, x, swapper = None):
+def _unsloth_frames(layer, x, swapper = None, calls = None, last = False):
     """Around the window's no-grad forward of a layer whose checkpoint is Unsloth's (a shim, or torch's reentrant
     checkpoint once Unsloth's CheckpointFunction is patched in). Yields [refusal reason or None, routing frame,
-    (scope, saved-attention frame) or None, whether the checkpoint is one of Unsloth's shims]:
+    (scope, saved-attention frame) or None, whether a shim, store dtype or None]:
     standard training gives that checkpoint a MoE routing frame its recompute replays (the window keeps one per
-    layer and micro-batch and replays it the same way), and UnslothCheckpointFunction may store a float32 input in
-    bfloat16 for its recompute, which the window does not, so an input stored that way is refused up front."""
-    state = [None, None, None, False]
+    layer and micro-batch)."""
+    state = [None, None, None, False, None]
     gc = sys.modules.get("unsloth_zoo.gradient_checkpointing")
     fn = getattr(layer, "_gradient_checkpointing_func", None)
     for _ in range(4):
@@ -1181,8 +1208,28 @@ def _unsloth_frames(layer, x, swapper = None):
     store = getattr(gc, "_offload_store_dtype", None)
     # Every path but unsloth_gradient_checkpoint (which keeps the input as is) runs UnslothCheckpointFunction.
     exact = shim and fn is getattr(gc, "unsloth_gradient_checkpoint", None)
-    if not exact and store is not None and store(x) != x.dtype:
-        state[0] = "Unsloth's checkpoint stores float32 layer inputs in bfloat16 for the recompute"
+    refused = "Unsloth's checkpoint stores float32 layer inputs in bfloat16 for the recompute"
+    if not exact and calls is not None and x.requires_grad:
+        # Unsloth numbers only calls whose input needs grad, and keeps the last of them exact.
+        calls["n"] += 1
+        rounding = getattr(gc, "_offload_rounding", None)
+        if rounding is None:
+            state[0] = refused
+        else:
+            state[4], problem = rounding(x, calls["n"])
+            if problem is None and store is not None and store(x) != x.dtype:
+                if (calls["n"] == getattr(gc, "LAST_GC_INDEX", None)) != bool(last):
+                    problem = "Unsloth's checkpoint numbers the decoder layers differently from the window"
+            if problem is None and last and calls["rounded"] and calls["n"] != getattr(gc, "LAST_GC_INDEX", None):
+                problem = "Unsloth's checkpoint numbers the decoder layers differently from the window"
+            if problem is not None:
+                state[0] = f"{refused} ({problem})"
+            calls["rounded"] = calls["rounded"] or state[4] is not None
+        if state[0] is not None:
+            yield state
+            return
+    elif not exact and store is not None and store(x) != x.dtype:
+        state[0] = refused
         yield state
         return
     with ExitStack() as stack:
@@ -1205,7 +1252,7 @@ def _unsloth_frames(layer, x, swapper = None):
         yield state
 
 
-def _checkpoint_mode(layer, swapper = None, training = None):
+def _checkpoint_mode(layer, swapper = None, training = None, call = None):
     """(no_grad_forward, problem) for the layer's own checkpoint wrapper, which the window bypasses. Only these
     function objects (identity, not names: functools.wraps copies those) are known: torch's checkpoint (current or
     the pristine one Unsloth keeps; what Unsloth's own layers carry), optionally a functools.partial binding nothing
@@ -1216,6 +1263,10 @@ def _checkpoint_mode(layer, swapper = None, training = None):
     in the last bit (a compiled block's inference and training graphs)."""
     training = getattr(layer, "training", False) if training is None else training
     if not (getattr(layer, "gradient_checkpointing", False) and training):
+        return False, None
+    forced = getattr(call[0], "_unsloth_non_reentrant_call", None) if call is not None else None
+    if callable(forced) and forced(*call[1:]):
+        # The class's __call__ checkpoints this call non-reentrantly itself (DeepSeek-V4.1's group-state replay).
         return False, None
     fn, reentrant = getattr(layer, "_gradient_checkpointing_func", None), None
     shims = sys.modules.get("unsloth_zoo.gradient_checkpointing")
@@ -1314,6 +1365,8 @@ class _Window:
         self.last_version = [None] * n
         self.h0 = [None] * n
         self.saved = [[None] * n for _ in range(self.L)]
+        self.gc_calls = [{"n": 0, "rounded": False} for _ in range(n)]
+        self.rounded = [[None] * n for _ in range(self.L)]
         self.attention = [[None] * n for _ in range(self.L)]   # (scope, saved-attention frame) per call
         self.routing = [[None] * n for _ in range(self.L)]     # Unsloth MoE routing frame per call, replayed
         # Auxiliary outputs per call (router logits a recorder captured or the layer returned), as leaves:
@@ -1347,6 +1400,17 @@ class _Window:
         # where it is now (saved when its worker passes the turn), end[m] where it finished.
         self.rng_start = self.rng_cursor = self.rng_end = None
         self.mappings = _SharedMappings()
+        # Per micro-batch {id(leaf): (layer, leaf)}: tensors a layer returned or wrote into per-call state, as leaves.
+        self.carried = [{} for _ in range(n)]
+        self.consumed = [{} for _ in range(n)]   # taken by a later layer: a loss part may not also use them
+        self.states = [[None] * n for _ in range(self.L)]   # [(state object, items before the call)] per call
+        self.state_originals = {}   # id(state object) -> (object, items before the window)
+
+    def restore_states(self):
+        """Undo the window's writes into per-call state objects."""
+        for obj, items in self.state_originals.values():
+            _set_state(obj, items)
+        self.state_originals.clear()
 
     def _call_signature(self, l):
         """Forward hooks and instance-level forwards in layer l (and the global hooks): what a per-call output
@@ -1434,22 +1498,34 @@ class _Window:
             others = (args[1:], kwargs)
         else:
             others = (args, {k: v for k, v in kwargs.items() if k != where})
+        states = {}
+        for v in (*others[0], *others[1].values()):
+            if _state_object(v):
+                states.setdefault(id(v), (v, dict(v.items())))
+        states = list(states.values())
+        for obj, items in states:
+            self.state_originals.setdefault(id(obj), (obj, items))
         # Leaves the window published into a shared mapping (see _SharedMappings.commit) are its own: a gradient
-        # reaching one rolls the window back.
-        if _needs_grad(others, skip = self.mappings.published_ids):
+        # reaching one rolls the window back. Carried leaves are backpropagated by their own layer.
+        carried = self.carried[m]
+        own = self.mappings.published_ids | set(carried)
+        if _needs_grad(tuple(items for _, items in states), skip = own):
+            self._abort("a per-call state object passed to the decoder layers holds a tensor from outside the "
+                        "window that needs gradients")
+        if _needs_grad(others, skip = own):
             first = h if l == 0 else self.h0[m]
             if first is None or not first.is_leaf or isinstance(first, torch.nn.Parameter) or \
-                    _grad_observable(others, {id(first)} | self.mappings.published_ids):
+                    _grad_observable(others, {id(first)} | self.mappings.published_ids, skip = set(carried)):
                 self._abort("a decoder layer input other than the hidden states needs gradients that reach a "
                             "trained weight (such as Gemma 4's per-layer inputs with a trainable projection)")
             # Their gradient reaches nothing but this micro-batch's first decoder input, a leaf (frozen per-layer
             # embeddings under LoRA): passed without one, so the recompute does not backpropagate into the input
             # side once per layer; that leaf's own .grad is the only value that differs, and nothing trains it.
             if where == 0:
-                args = (args[0],) + _detach_tensors(tuple(args[1:]))
+                args = (args[0],) + _detach_tensors(tuple(args[1:]), skip = set(carried))
             else:
-                args = _detach_tensors(tuple(args))
-            kwargs = {k: (v if k == where else _detach_tensors(v)) for k, v in kwargs.items()}
+                args = _detach_tensors(tuple(args), skip = set(carried))
+            kwargs = {k: (v if k == where else _detach_tensors(v, skip = set(carried))) for k, v in kwargs.items()}
             others = (args[1:], {k: v for k, v in kwargs.items() if k != where}) if where == 0 else \
                 (args, {k: v for k, v in kwargs.items() if k != where})
         # Plain dicts / UserDicts passed directly: recording copies (_SharedMappings); anything else that is a
@@ -1485,7 +1561,7 @@ class _Window:
             # A live KV / state cache, positional or under any keyword (deprecated aliases included), checked on
             # the call as made: the recompute would update it a second time.
             self._abort("a decoder layer call with a live KV cache")
-        no_grad_forward, problem = _checkpoint_mode(layer, self.swapper)
+        no_grad_forward, problem = _checkpoint_mode(layer, self.swapper, call = (orig_call, args, kwargs))
         if problem is not None:
             self._abort(problem)
         if no_grad_forward and (where != 0 or not h.requires_grad):
@@ -1497,6 +1573,8 @@ class _Window:
         args2, kwargs2 = _with_hidden(args, kwargs, where, x)
         devices = self.layer_devices[l] | ({x.device} if x.is_cuda else set())
         self.saved[l][m] = (args2, kwargs2, where, _autocast_state(), _rng_state(sorted(devices, key = str)))
+        if states:
+            self.states[l][m] = states
         if m == 0 and self.swapper is not None:
             self.swapper.hold(l)
             self.held.add(l)
@@ -1508,12 +1586,13 @@ class _Window:
                 # Standard training runs this forward without gradients (reentrant checkpoint): so does the window.
                 forward.enter_context(torch.no_grad())
                 forward.enter_context(_checkpointing_off(layer))
-                frames = forward.enter_context(_unsloth_frames(layer, x, self.swapper))
+                frames = forward.enter_context(_unsloth_frames(layer, x, self.swapper, calls = self.gc_calls[m],
+                                                               last = l == self.L - 1))
             else:
                 # Standard training runs it under grad mode (non-reentrant checkpoint, or none): the window runs the
                 # very same call, through the layer's own checkpoint, so compiled blocks run the same training graph.
                 forward.enter_context(torch.enable_grad())
-                frames = [None, None, None, False]
+                frames = [None, None, None, False, None]
                 self.through_checkpoint[l] = bool(getattr(layer, "gradient_checkpointing", False) and layer.training)
             if frames[0] is not None:
                 self._abort(frames[0])
@@ -1529,6 +1608,24 @@ class _Window:
         for _, real, copy, written in shared:
             if not self.mappings.commit(real, copy, written):
                 self._abort("a decoder layer removed entries from a mapping passed to every layer")
+        written = []
+        for si, (obj, prior) in enumerate(states):
+            now = dict(obj.items())
+            if any(k not in now for k in prior):
+                self._abort("a decoder layer removed entries from a per-call state object passed to every layer")
+            for k, v in now.items():
+                if prior.get(k, _MISSING) is v:
+                    continue
+                if no_grad_forward:
+                    self._abort("a decoder layer wrote into a per-call state object under a reentrant checkpoint")
+                if isinstance(v, torch.Tensor) and v.requires_grad:
+                    leaf = v.detach().requires_grad_(True)
+                    obj.update({k: leaf})
+                    written.append((si, k, leaf, v))
+        if frames[4] is not None:
+            # Recompute from the rounded input, as standard training does.
+            self.saved[l][m] = _with_hidden(args2, kwargs2, where, x.detach().to(frames[4])) + self.saved[l][m][2:]
+            self.rounded[l][m] = x.dtype
         if frames[1] is not None and frames[1].entries:
             # Standard training's Unsloth checkpoint replays this routing in its recompute; so does the window's.
             self.routing[l][m] = frames[1]
@@ -1541,6 +1638,18 @@ class _Window:
         replace = self._aux_leaves(l, m, collectors, before, out, extras, x,
                                    grads = not no_grad_forward, shim = frames[3], keep_graph = keep_graph,
                                    layer = layer, args = (args2, kwargs2))
+        if written:
+            aux = self.aux[l][m]
+            if aux is None:
+                aux = self.aux[l][m] = {"records": [], "recorders": [], "extras": [], "originals": {}}
+            aux["states"] = [(si, k, leaf) for si, k, leaf, _ in written]
+            if keep_graph:
+                aux["originals"].update({id(leaf): v for _, _, leaf, v in written if v.grad_fn is not None})
+        for leaf in (*replace.values(), *(leaf for _, _, leaf, _ in written)):
+            carried[id(leaf)] = (l, leaf)
+        for t in _tensors((args2, kwargs2), tuple(items for _, items in states)):
+            if id(t) in carried and carried[id(t)][1] is t:
+                self.consumed[m][id(t)] = t
         if keep_graph:
             aux = self.aux[l][m]
             self.graphs[l][m] = (out_h, dict(aux["originals"]) if aux is not None else {})
@@ -1793,6 +1902,7 @@ class _Window:
     # ---- backward, layer by layer, on the calling thread ----
     def backward(self, orig_calls):
         self.in_backward = True
+        self.carried = self.consumed = None   # the leaves stay with their producing and consuming calls
         _provider_call(self.provider, "backward_start")
         g = [None] * self.n
         # One flag per device, read once after the decoder backward: where standard training's forward runs under
@@ -1810,6 +1920,7 @@ class _Window:
                     attention, self.attention[l][m] = self.attention[l][m], None
                     routing, self.routing[l][m] = self.routing[l][m], None
                     aux, self.aux[l][m] = self.aux[l][m], None
+                    states, self.states[l][m] = self.states[l][m], None
                     leaf, self.outs[l][m] = self.outs[l][m], None
                     # The loss part's gradient on the last output, or a loss on an intermediate one.
                     extra = leaf.grad if leaf is not None else None
@@ -1825,6 +1936,10 @@ class _Window:
                         continue
                     args2, kwargs2, where, ac, rng, metadata = saved
                     x = args2[0] if where == 0 else kwargs2[where]
+                    rounded, self.rounded[l][m] = self.rounded[l][m], None
+                    if rounded is not None:
+                        x = x.to(rounded)
+                        args2, kwargs2 = _with_hidden(args2, kwargs2, where, x)
                     kept, self.graphs[l][m] = self.graphs[l][m], None
                     if kept is not None:
                         # The forward ran through the layer's non-reentrant checkpoint under grad mode, as standard
@@ -1838,7 +1953,7 @@ class _Window:
                                     raise _ReplayAbort("an auxiliary output of a checkpointed layer has no graph")
                                 roots.append(originals[id(a)])
                                 grads.append(a.grad)
-                        del leaf, wanted, aux, kept, originals
+                        del leaf, wanted, aux, kept, originals, states
                         torch.autograd.backward(roots, grads)
                         del roots, grads, out_h
                         _STATS["recomputes"] += 1
@@ -1846,6 +1961,8 @@ class _Window:
                         del x, args2, kwargs2, saved
                         continue
                     x.requires_grad_(True)
+                    for obj, items in states or ():
+                        _set_state(obj, items)
                     with torch.enable_grad(), _autocast(ac), \
                             (nullcontext() if self.through_checkpoint[l] else _checkpointing_off(layer)), _replay_rng(rng), \
                             (attention[0](attention[1], True) if attention is not None else nullcontext()), \
@@ -1861,7 +1978,7 @@ class _Window:
                     r = a = None
                     pairs = [(out_h, leaf)]
                     for where_aux, a in wanted:
-                        r = _recomputed_aux(out, sinks, where_aux)
+                        r = _recomputed_aux(out, sinks, where_aux, states)
                         if r is None or not r.requires_grad or (r.shape, r.dtype, r.device) != (a.shape, a.dtype, a.device):
                             raise _ReplayAbort("a decoder recompute did not reproduce an auxiliary output (router logits)")
                         pairs.append((r, a))
@@ -1875,7 +1992,7 @@ class _Window:
                                 prev = differs.get(flag.device)
                                 differs[flag.device] = flag if prev is None else prev.logical_or_(flag)
                         del flag, prev
-                    del leaf, pairs, wanted, aux, sinks, r, a
+                    del leaf, pairs, wanted, aux, sinks, r, a, states
                     torch.autograd.backward(roots, grads)
                     del roots, grads
                     _STATS["recomputes"] += 1
@@ -1924,6 +2041,7 @@ def _aux_wanted(aux, check, hidden = None):
         return []
     out = [(("rec", ci, key, j), a) for ci, key, j, a in aux["records"]]
     out += [(("out", i), a) for i, a in aux["extras"]]
+    out += [(("state", si, k), a) for si, k, a in aux.get("states", ())]
     seen, unique = set(), []
     for w, a in out:
         if a is not hidden and id(a) not in seen and (check or a.grad is not None):
@@ -1932,10 +2050,12 @@ def _aux_wanted(aux, check, hidden = None):
     return unique
 
 
-def _recomputed_aux(out, sinks, where):
+def _recomputed_aux(out, sinks, where, states = None):
     try:
         if where[0] == "out":
             return out[where[1]]
+        if where[0] == "state":
+            return dict(states[where[1]][0].items()).get(where[2])
         return sinks[where[1]][where[2]][where[3]]
     except (KeyError, IndexError, TypeError):
         return None
@@ -2297,6 +2417,7 @@ def _execute_window(layers, micro_fns, swapper, model, n, watched, roll_back, ag
         except BaseException:
             if holder:
                 holder[0].mappings.restore()   # writes the window published into the callers' mappings
+                holder[0].restore_states()
             raise
     finally:
         for m, before in forwards_before.values():
@@ -2327,6 +2448,7 @@ def _execute_window_body(layers, micro_fns, swapper, model, n, watched, roll_bac
 
     def roll_back(reason):
         w.mappings.restore()   # a rolled-back window's writes into the callers' mappings are undone too
+        w.restore_states()
         return outer_roll_back(reason)
 
     w.agreement = agreement
@@ -2382,6 +2504,8 @@ def _execute_window_body(layers, micro_fns, swapper, model, n, watched, roll_bac
                                               for row in w.outs[:-1] for out in row):
                 # Autograd would interleave those contributions with the decoder's; the window adds them first.
                 w.abort_reason = "a loss directly uses an intermediate decoder output"
+            if w.abort_reason is None and any(t.grad is not None for row in w.consumed for t in row.values()):
+                w.abort_reason = "a loss directly uses a tensor one decoder layer passes to another"
             if w.abort_reason is None and any(out is None or out.grad is None for out in w.outs[-1]):
                 # A targeted backward (inputs = ...) or a loss that never reaches the last decoder output.
                 w.abort_reason = "a micro-batch did not backpropagate into the last decoder output"
@@ -2417,7 +2541,7 @@ def _execute_window_body(layers, micro_fns, swapper, model, n, watched, roll_bac
                 w.swapper.unhold(l)
             w.held.clear()
     if w.abort_reason is not None:
-        w.saved = w.outs = w.h0 = w.aux = w.routing = w.graphs = None
+        w.saved = w.outs = w.h0 = w.aux = w.routing = w.graphs = w.states = w.carried = w.consumed = None
         error, w.error = w.error, None
         if error is not None and (agreement.stage == 1 or
                                   (not isinstance(error, torch.OutOfMemoryError) and not _recompile_limit(error))):

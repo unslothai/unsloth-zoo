@@ -60,6 +60,7 @@ import torch
 SPARSE_ATTN_STATS = {"gather": 0, "triton": 0, "flex": 0, "torch": 0, "hd512": 0, "fallback": 0}
 # QSA selection: query chunks scanned for top-k boundary ties, and rows recomputed the reference's way.
 QSA_TIE_STATS = {"chunks": 0, "tied_rows": 0}
+QSA_SHORT_DOC_STATS = {"short": 0, "scored": 0}
 
 
 @torch.compiler.assume_constant_result
@@ -74,6 +75,11 @@ def _exact_ties():
     default (host sync per query chunk, one topk per tied row: L4 medium Qwen 4k 756 vs 641 ms
     per step); without it a tied row may keep another equally-scored block"""
     return _env("UNSLOTH_QWEN4_EXP_EXACT_TIES", "0") == "1"
+
+
+def _short_doc_qsa_enabled():
+    return _env("UNSLOTH_QWEN4_EXP_SHORT_DOC_QSA", "1") != "0"
+
 
 _BACKENDS = ("gather", "triton", "flex", "torch")
 _FAILED = {}
@@ -235,6 +241,15 @@ def _failure_key(backend, q, k):
     return (backend, q.device.type, q.device.index, q.dtype, q.shape[2], q.shape[3], k)
 
 
+def _not_failed(backend, q, k):
+    """Under compile, match the static key only: a dict lookup on `k` (sequence-dependent sizes) makes Dynamo
+    guard on its value and recompile per sequence length."""
+    if torch.compiler.is_compiling():
+        static = _failure_key(backend, q, None)[:-1]
+        return not any(key[:-1] == static for key in _FAILED)
+    return _failure_key(backend, q, k) not in _FAILED
+
+
 def _order(q, k, backend = None, kv_len = None):
     forced = backend if backend in _BACKENDS else _forced_backend()
     if forced is not None:
@@ -250,7 +265,7 @@ def _order(q, k, backend = None, kv_len = None):
     order.append("torch")
     if torch.compiler.is_compiling():
         return tuple(order)
-    return tuple(b for b in order if b == "torch" or _failure_key(b, q, k) not in _FAILED)
+    return tuple(b for b in order if b == "torch" or _not_failed(b, q, k))
 
 
 def window_topk_idxs(seq_len, window_size, batch, device):
@@ -634,7 +649,7 @@ def sparse_attn_window(q, window_kv, compress_kv, compress_idxs, attn_sink, soft
     if (compress_idxs.shape[-1] == 0 or compress_kv.shape[1] == 0) and forced in (None, "hd512") and _HAS_TRITON:
         from .sparse_mqa_kernel import window_hd512_attention, window_hd512_supported
         key = ("hd512_window", int(window_size))
-        if window_hd512_supported(q, window_kv) and (forced == "hd512" or _failure_key("hd512", q, key) not in _FAILED):
+        if window_hd512_supported(q, window_kv) and (forced == "hd512" or _not_failed("hd512", q, key)):
             if torch.compiler.is_compiling() or forced == "hd512":
                 out = window_hd512_attention(q, window_kv, attn_sink, softmax_scale, window_size)
                 _count("hd512")
@@ -649,7 +664,7 @@ def sparse_attn_window(q, window_kv, compress_kv, compress_idxs, attn_sink, soft
             forced = None
     key = ("window", int(window_size), compress_idxs.shape[-1])
     use_gather = forced == "gather" or (
-        forced is None and _gather_eligible(q, int(window_size)) and _failure_key("gather", q, key) not in _FAILED)
+        forced is None and _gather_eligible(q, int(window_size)) and _not_failed("gather", q, key))
     if use_gather:
         if torch.compiler.is_compiling() or forced == "gather":
             out = _sparse_attn_window_gather(q, window_kv, compress_kv, compress_idxs, attn_sink, softmax_scale, window_size)
@@ -665,7 +680,7 @@ def sparse_attn_window(q, window_kv, compress_kv, compress_idxs, attn_sink, soft
         from .sparse_mqa_kernel import sparse_mqa_window_attention, sparse_mqa_window_supported
         key = ("window", compress_idxs.shape[-1])
         if sparse_mqa_window_supported(q, window_kv) and (forced == "triton" or (
-                _tensor_core_triton(q) and _failure_key("triton", q, key) not in _FAILED)):
+                _tensor_core_triton(q) and _not_failed("triton", q, key))):
             # Banded window kernel over the contiguous window rows + the index kernel over the compressed slots.
             if torch.compiler.is_compiling() or forced == "triton":
                 out = sparse_mqa_window_attention(q, window_kv, compress_kv, compress_idxs, attn_sink, softmax_scale, window_size)
@@ -709,7 +724,7 @@ def sparse_gqa_attn(query, key, value, topk_idxs, softmax_scale, *, backend = No
     if forced == "flex" or (forced is None and _flex_eligible(query.transpose(1, 2), key.shape[2])
                             and _flex_eligible(value.transpose(1, 2)) and not torch.compiler.is_compiling()):
         key_ = ("gqa_flex", dk, dv)
-        if forced == "flex" or _failure_key("flex", query.transpose(1, 2), key_) not in _FAILED:
+        if forced == "flex" or _not_failed("flex", query.transpose(1, 2), key_):
             try:
                 out = _sparse_gqa_flex(query, key, value, topk_idxs, softmax_scale)
                 _count("flex")
@@ -725,7 +740,7 @@ def sparse_gqa_attn(query, key, value, topk_idxs, softmax_scale, *, backend = No
     kv = torch.cat([key, value], dim = -1).reshape(b * hk, key.shape[2], dk + dv)
     sink = torch.full((groups,), float("-inf"), device = query.device, dtype = torch.float32)
     if hk > 1 and backend != "torch" and forced in (None, "triton") and _triton_eligible(q, forced == "triton") and (
-            forced == "triton" or _failure_key("triton", q, topk_idxs.shape[-1]) not in _FAILED):
+            forced == "triton" or _not_failed("triton", q, topk_idxs.shape[-1])):
         # The Triton kernel reads one index row per hk folded batches: no [b * hk, s, K] repeated copy kept for
         # backward (128 MB per layer at 4k tokens with K = 2051, hk = 2).
         from .sparse_mqa_kernel import sparse_mqa_attention
@@ -788,7 +803,7 @@ def _contiguous_rows(visible):
 
 
 def _qsa_geometry(attention_mask, ratio):
-    """Returns (lo, hi, block starts) or None; cached per _version, not for inference tensors."""
+    """Returns (lo, hi, starts, max complete-block tokens over queries) or None; cached per _version, not for inference tensors."""
     # One shared selection per batch row: per-head masks ([b, h > 1, s, n]) cannot be represented.
     if not isinstance(attention_mask, torch.Tensor) or attention_mask.dim() != 4 or attention_mask.shape[1] != 1:
         return None
@@ -809,7 +824,8 @@ def _qsa_geometry(attention_mask, ratio):
         for b in range(lo.shape[0]):
             is_start = ((positions - lo[b]) % ratio == 0) & (positions + ratio - 1 < seq)
             starts.append(torch.nonzero(is_start).flatten())
-        result = (lo, hi, starts)
+        # One host sync per mask, not per QSA layer.
+        result = (lo, hi, starts, int((((hi - lo + 1) // ratio) * ratio).max()))
     if use_cache:
         try:
             attention_mask._unsloth_qsa_geometry = (key, result)
@@ -851,7 +867,19 @@ def qsa_select_tokens(indexer, hidden_states, position_embeddings, attention_mas
     geometry = _qsa_geometry(attention_mask, ratio)
     if geometry is None:
         return None
-    lo, hi, row_starts = geometry
+    lo, hi, row_starts, most_full = geometry
+    arange_r = torch.arange(ratio, device = hidden_states.device)
+    width = top_blocks * ratio + ratio - 1
+    if past_key_values is None and most_full <= top_blocks * ratio and _short_doc_qsa_enabled():
+        # Top-k keeps every complete block: blocks in position order (not score), then the tail.
+        QSA_SHORT_DOC_STATS["short"] += 1
+        full = ((hi - lo + 1) // ratio) * ratio
+        slots = torch.arange(top_blocks * ratio, device = hidden_states.device)
+        blocks = torch.where(slots < full[..., None], lo[..., None] + slots, -1)
+        tail = (lo + full)[..., None] + arange_r[: ratio - 1]
+        tail = torch.where(tail <= hi[..., None], tail, -1)
+        return torch.cat([blocks, tail], dim = -1).to(torch.int32)
+    QSA_SHORT_DOC_STATS["scored"] += 1
     full_cos, full_sin = position_embeddings
     cos, sin = full_cos[:, -seq:, :], full_sin[:, -seq:, :]
     qk = indexer.index_qk_proj(hidden_states)
@@ -862,8 +890,6 @@ def qsa_select_tokens(indexer, hidden_states, position_embeddings, attention_mas
     if past_key_values is not None:
         raw_keys = past_key_values.update_indexer(raw_keys, indexer.layer_idx)
 
-    arange_r = torch.arange(ratio, device = hidden_states.device)
-    width = top_blocks * ratio + ratio - 1
     out = torch.full((batch, seq, width), -1, dtype = torch.int32, device = hidden_states.device)
     for b in range(batch):
         # Block starts: every ratio-th key from its row's first visible key, whole block inside the sequence.

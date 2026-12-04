@@ -103,8 +103,10 @@ class KeepSlot:
         return (self.call, proj, self.module)
 
     def store(self, proj, tensor):
-        """First pass (no grad): keep `tensor` for the replay if the cap allows (evicting the oldest)."""
-        if self.replaying or torch.is_grad_enabled() or not isinstance(tensor, torch.Tensor):
+        if (
+            self.replaying or torch.is_grad_enabled() != _grad_forward(self.frame)
+            or not isinstance(tensor, torch.Tensor)
+        ):
             return
         device = (tensor.device.type, tensor.device.index)
         budget = keep_base_budget_bytes(tensor.device)
@@ -149,6 +151,10 @@ class KeepSlot:
             return None
         KEEP_BASE_STATS["reused"] += 1
         return tensor
+
+
+def _grad_forward(frame):
+    return bool(getattr(frame, "grad_forward", False))
 
 
 def keep_base_slot(module, found = None):
@@ -197,12 +203,15 @@ def kept_base_mm(inputs, offsets, weight_provider, recompute, lora, source, slot
 
     First pass (no grad): the base GEMM runs alone and its output is kept. Replay: the kept output (or, when it
     was dropped, the base recomputed without grad) stands in for the base GEMM. Both passes add a foldable LoRA
-    onto the base the same way (moe_lora_fold), so the replay reproduces the first pass's values."""
+    onto the base the same way (moe_lora_fold), so the replay reproduces the first pass's values.
+
+    Under torch's non-reentrant checkpoint the forward takes the replay's form too, so both save the same tensors."""
     from unsloth_zoo.temporary_patches import moe_utils as mu
     if not mu._base_is_recomputable(source):
         return None   # a trainable base needs its dW from the GEMM itself
     grad = torch.is_grad_enabled()
-    if slot.replaying != grad:
+    grad_forward = _grad_forward(slot.frame)
+    if (slot.replaying or grad_forward) != grad:
         return None
     try:
         from unsloth_zoo.temporary_patches.moe_lora_fold import lora_fold_onto_base, lora_fold_prepare
@@ -217,8 +226,12 @@ def kept_base_mm(inputs, offsets, weight_provider, recompute, lora, source, slot
         if prepared is not None:
             return lora_fold_onto_base(inputs, offsets, weight_provider, prepared, base), None
         return GroupedMMKeptBase.apply(inputs, offsets, weight_provider, [base]), lora
-    base = mu._base_grouped_mm(inputs, offsets, weight_provider, recompute, None)
+    with torch.no_grad():
+        base = mu._base_grouped_mm(inputs, offsets, weight_provider, recompute, None)
     slot.store(proj, base)
     if prepared is not None:
         return lora_fold_onto_base(inputs, offsets, weight_provider, prepared, base, keep_base = True), None
+    if grad_forward:
+        # New tensor over the kept storage, so the kept one keeps no autograd history.
+        return GroupedMMKeptBase.apply(inputs, offsets, weight_provider, [base.detach()]), lora
     return base, lora

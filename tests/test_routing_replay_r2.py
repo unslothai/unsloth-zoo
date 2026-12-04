@@ -331,3 +331,21 @@ def test_pi_old_forward_and_its_replay_share_one_checkpointed_backward(r2, prime
 
     for got, want in zip(run(True), run(False)):
         torch.testing.assert_close(got, want, rtol = 1e-4, atol = 1e-6)
+
+
+@pytest.mark.parametrize("masked", [True, False])
+def test_attended_eos_row_is_not_replayed_to_the_row_without_it(r2, masked):
+    # pad == eos: [7, EOS, 9] attends its eos, so [7, 9] is another sequence and keeps natural routing.
+    model = _model()
+    _install(model)
+    _rollout(model)
+    with_eos = torch.tensor([[7, PAD, 9]])
+    with torch.no_grad():
+        model(input_ids = with_eos, attention_mask = torch.ones_like(with_eos) if masked else None)
+    assert rr.routing_replay_stats()["r2_recorded"] == 1
+    without = torch.tensor([[7, 9]])
+    model(input_ids = without, attention_mask = torch.ones_like(without) if masked else None)
+    assert rr.routing_replay_stats().get("r2_replayed_tokens", 0) == 0
+    # The recorded row itself still replays.
+    model(input_ids = with_eos, attention_mask = torch.ones_like(with_eos) if masked else None)
+    assert rr.routing_replay_stats().get("r2_replayed_tokens", 0) == with_eos.numel()

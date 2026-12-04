@@ -782,7 +782,7 @@ def test_offloaded_experts_take_the_nax_expert_routes(tmp_path, monkeypatch, int
     kernel = getattr(nax, name)
     monkeypatch.setattr(nax, name, lambda *a: tables.append(a[1].shape[0]) or kernel(*a))
     monkeypatch.setattr(nax, "kernel_probe_passed", lambda *args: True)
-    monkeypatch.setattr(nax, "_SORTED_GATHER_ROWS_BY_GPU", {nax._gpu_generation(): {4: (4, 1000)}})
+    monkeypatch.setattr(nax, "_SORTED_GATHER_ROWS", {4: (4, 1000)})
     monkeypatch.setattr(nax, "_INT8_PREFILL_EXPERT_ROWS", {4: (4, 4)})
     for verified in ("_NAX_SORTED_GATHER_VERIFIED", "_NAX_INT8_QMM_VERIFIED"):
         monkeypatch.setattr(inference, verified, {})

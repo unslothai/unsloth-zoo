@@ -79,3 +79,15 @@ def native():
 def available():
     """[implementation, ...] to run the shared tests against."""
     return [impl for impl in (port(), native()) if impl is not None]
+
+
+def pin_patch_target(impl, monkeypatch):
+    """Point unsloth_zoo's deepseek_v41 patches at impl's modeling module for this test.
+
+    The patches find the module by name (transformers' port, else unsloth.models.deepseek_v41.modeling, else any
+    *deepseek_v41.modeling in sys.modules). native() loads its copy under NATIVE_ALIAS when unsloth's package is not
+    imported yet, so once an earlier test in the same worker imports the real package the patches would resolve to that
+    copy and leave impl's classes unwrapped. The resolver itself is covered by test_deepseek_v41_native_resolver.py."""
+    import unsloth_zoo.temporary_patches.deepseek_v41 as patch_module
+
+    monkeypatch.setattr(patch_module, "_modeling", lambda: impl.modeling)

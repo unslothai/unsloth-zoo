@@ -527,6 +527,35 @@ def test_interrupted_forward_then_reset_stays_bitwise(monkeypatch):
 
 
 @_cuda
+@pytest.mark.parametrize("depth", [1, 2])
+def test_decode_enter_leave_from_disk_stays_bitwise_and_pumps(monkeypatch, depth):
+    """Fast decode bypasses the hooks via enter / leave: outputs match no swap, and enter pumps the disk queue."""
+    base = _stack()
+    _, _, ref_h = _train(copy.deepcopy(base), steps = 0)
+    layers = copy.deepcopy(base)
+    monkeypatch.setenv("UNSLOTH_OFFLOAD_HOST_LIMIT", str(_limit_for(base, 2)))
+    sw = BlockSwap(layers, 9, prefetch_depth = depth, placement = "tail")
+    assert sw.stats()["disk_layers"] == 7
+    tier, pumps = sw._disk_tier, [0]
+    real = tier.pump
+    monkeypatch.setattr(tier, "pump", lambda: (pumps.__setitem__(0, pumps[0] + 1), real())[1])
+    g = torch.Generator(device = "cuda").manual_seed(1)
+    x = torch.randn(4, 32, 256, device = "cuda", generator = g, dtype = torch.bfloat16)
+    for _ in range(3):
+        with torch.no_grad():
+            h = x
+            for i, layer in enumerate(layers):
+                sw.enter(i)
+                h = layer.forward(h)
+                sw.leave(i)
+        torch.cuda.synchronize()
+        assert torch.equal(h, ref_h)
+    assert pumps[0] >= 3 * len(sw.blocks), pumps
+    assert sw.stats()["disk_reads"] >= 3 * 7
+    sw.remove()
+
+
+@_cuda
 def test_failed_install_keeps_load_time_spills_for_a_retry(monkeypatch):
     """An install that fails after a load-time spill leaves the layers recoverable: a retry still reads them from
     disk instead of taking the placeholders for weights."""

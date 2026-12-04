@@ -42,6 +42,9 @@ from unsloth_zoo.temporary_patches.common import CHUNK_ALIGN_ROWS, chunk_row_bou
 from unsloth_zoo.device_type import DEVICE_TYPE
 from unsloth_zoo.fused_losses import chunked_logprob as _chunked_logprob
 from unsloth_zoo.fused_losses.stable_softmax import smoothed_nll, cross_entropy_rows
+from unsloth_zoo.fused_losses.packed_head import (
+    lm_head_weight_meta, packed_head_ce_loss, packed_head_supports, packed_lm_head, _scale_grad,
+)
         
 
 # Not F.linear: ZeRO-3 patches it process wide, giving a zero lm_head grad under compile + grad_and_value.
@@ -382,7 +385,12 @@ class UnslothFusedLoss(torch.autograd.Function):
 
         grad_inputs = None
         if compute_gradients:
-            grad_inputs = torch.empty_like(hidden_states, device = device) if not overwrite else hidden_states
+            # contiguous_format: empty_like would keep a transposed hidden view's strides and break grad_inputs.view(-1, hd).
+            if overwrite and hidden_states.is_contiguous():
+                grad_inputs = hidden_states
+            else:
+                overwrite = False
+                grad_inputs = torch.empty_like(hidden_states, device = device, memory_format = torch.contiguous_format)
         # Summing per-chunk half precision grads in half rounds once per chunk; at 16 chunks the bias grad is 2-15x further from an fp64 oracle than unfused.
         grad_lm_head = torch.zeros_like(
             lm_head_weight, device = device,
@@ -897,13 +905,16 @@ def _warn_module_head(reason):
     _WARNED_MODULE_HEADS.add(reason)
     print(
         f"Unsloth: the LM head has a live PEFT adapter ({reason}). The fused cross entropy reads only "
-        "lm_head.weight, so the loss calls the head's own forward, chunk by chunk (all rows at once, the full "
-        "logits, with a live lora_dropout). modules_to_save on lm_head, or a merged adapter, keeps the fused loss."
+        "lm_head.weight, so the loss calls the head's own forward, chunk by chunk. modules_to_save on lm_head, "
+        "or a merged adapter, keeps the fused loss."
     )
 
 
 def lm_head_needs_module_forward(lm_head):
     """True when only lm_head.forward() gives the right logits: a live PEFT adapter anywhere in the head."""
+    # A packed head has no dense weight for the fused paths to read.
+    if packed_lm_head(lm_head) is not None:
+        return True
     # Only a module can carry a PEFT tuner; a plain Linear, or a head object without submodules, has none.
     if lm_head is None or type(lm_head) is torch.nn.Linear or not isinstance(lm_head, torch.nn.Module):
         return False
@@ -938,6 +949,9 @@ def _check_ce_targets(targets, vocab_size, ignore_index):
 _CHUNKED_MODULE_HEAD = os.environ.get("UNSLOTH_CHUNKED_MODULE_HEAD", "1") != "0"
 _MODULE_HEAD_ROWS = 0  # rows per chunk; 0 sizes it from the vocabulary like the chunked CE
 _MODULE_HEAD_CHUNKED_CALLS = 0  # engagement count (tests)
+# UNSLOTH_CHUNKED_DROPOUT_HEAD=0 runs a head with a live lora_dropout over all rows at once (full logits).
+_CHUNKED_DROPOUT_HEAD = os.environ.get("UNSLOTH_CHUNKED_DROPOUT_HEAD", "1") != "0"
+_MODULE_HEAD_DROPOUT_CHUNKED_CALLS = 0  # engagement count (tests)
 # Trainable head tensors up to this many elements accumulate their per-chunk gradients in float32.
 _MODULE_HEAD_FP32_ACCUM_NUMEL = 1 << 26
 
@@ -964,6 +978,26 @@ def _fp16_without_scaler(lm_head, hidden_states, scaling):
 
 
 _PER_EXAMPLE_HEAD_HOOKS = ("_adapter_names_pre_forward_hook", "_alora_offsets_pre_forward_hook")
+# Row-wise PEFT LoRA variants (chunking is exact). Others are not: VeLoRA batch_average averages each call's
+# rows, MonteCLoRA samples per call, Arrow routes per call, aLoRA indexes positions.
+_ROWWISE_LORA_VARIANTS = frozenset((
+    "DoraLinearVariant", "QALoraLinearVariant", "BdLoraLinearVariant", "MiCALinearVariant", "KasaLinearVariant",
+))
+# Output row depends only on its own input row, so zeroing ignored rows is safe; not VeLoRA (batch mean).
+_ROW_INDEPENDENT_LORA_VARIANTS = _ROWWISE_LORA_VARIANTS | frozenset((
+    "MontecloraLinearVariant", "ArrowLinearVariant", "ALoraLinearVariant",
+))
+
+
+def _lora_variants_rowwise(module, names = _ROWWISE_LORA_VARIANTS):
+    variants = getattr(module, "lora_variant", None)
+    if not variants or not callable(getattr(variants, "values", None)):
+        return True
+    for variant in variants.values():
+        cls = variant if isinstance(variant, type) else type(variant)
+        if cls.__name__ not in names or not cls.__module__.startswith("peft."):
+            return False
+    return True
 
 
 def _module_head_chunkable(lm_head, base, hidden_states, n_targets, scaling):
@@ -980,10 +1014,16 @@ def _module_head_chunkable(lm_head, base, hidden_states, n_targets, scaling):
         return False
     if getattr(lm_head, "_is_fsdp_managed_module", False) or next(lm_head.parameters(), None) is None:
         return False
+    lora_dropouts = _lora_dropout_ids(lm_head)
     for module in lm_head.modules():
-        # A dropout mask drawn per chunk would not be the all-rows forward's mask.
-        if isinstance(module, torch.nn.modules.dropout._DropoutNd) and module.training and module.p > 0:
+        if not _lora_variants_rowwise(module):
             return False
+        # A LoRA input dropout gets one all-rows mask per loss call (_ChunkDropout); any other dropout's
+        # mask, drawn per chunk, would not be the all-rows forward's mask.
+        if isinstance(module, torch.nn.modules.dropout._DropoutNd) and module.training and module.p > 0:
+            if not (_CHUNKED_DROPOUT_HEAD and id(module) in lora_dropouts and type(module) is torch.nn.Dropout
+                    and module.p < 1 and "forward" not in module.__dict__):
+                return False
         for hook in module._forward_pre_hooks.values():
             # adapter_names / aLoRA offsets index the original batch and positions, not flattened row chunks
             if getattr(getattr(hook, "func", hook), "__name__", "") in _PER_EXAMPLE_HEAD_HOOKS:
@@ -992,7 +1032,57 @@ def _module_head_chunkable(lm_head, base, hidden_states, n_targets, scaling):
         # FSDP2 / ZeRO-3 shards gather and reduce in the head's own hooks, once per forward.
         if hasattr(param, "ds_id") or type(param).__name__ == "DTensor":
             return False
+        # A tensor hook would run on every chunk's autograd.grad and again on the returned gradient.
+        if param.requires_grad and getattr(param, "_backward_hooks", None):
+            return False
     return True
+
+
+def _lora_dropout_ids(lm_head):
+    """ids of the dropout modules PEFT LoRA layers apply to their input (lora_dropout[adapter](x))."""
+    ids = set()
+    for module in lm_head.modules():
+        dropouts = getattr(module, "lora_dropout", None)
+        if isinstance(dropouts, torch.nn.ModuleDict):
+            ids.update(id(d) for d in dropouts.values())
+    return ids
+
+
+class _ChunkDropout:
+    """Live nn.Dropout modules of a chunked LoRA head: one mask per module over all labelled rows, drawn before
+    the chunk loop, so every row is dropped as one all-rows forward would drop it (a mask per chunk call would
+    not be). Each chunk's call reads its rows of the mask; the modules' own forward is restored afterwards."""
+
+    def __init__(self, lm_head, n_rows, width, device):
+        self.start = 0
+        self.modules = [
+            m for m in lm_head.modules()
+            if isinstance(m, torch.nn.modules.dropout._DropoutNd) and m.training and m.p > 0
+        ]
+        # Kept with probability 1 - p, as F.dropout; a bool per element.
+        self.masks = [torch.rand((n_rows, width), device = device) >= m.p for m in self.modules]
+
+    def _forward(self, mask, p):
+        def forward(x):
+            rows = mask[self.start:self.start + x.shape[0]].to(x.device)  # an Accelerate hook may move x
+            if x.dim() != 2 or rows.shape != x.shape:
+                raise RuntimeError(f"Unsloth: the LM head's lora_dropout saw a {tuple(x.shape)} input, not the "
+                                   f"{tuple(rows.shape)} chunk rows. Set UNSLOTH_CHUNKED_DROPOUT_HEAD=0.")
+            return torch.where(rows, x * (1.0 / (1.0 - p)), x.new_zeros(()))
+        return forward
+
+    def __enter__(self):
+        global _MODULE_HEAD_DROPOUT_CHUNKED_CALLS
+        if self.modules:
+            _MODULE_HEAD_DROPOUT_CHUNKED_CALLS += 1
+        for module, mask in zip(self.modules, self.masks):
+            module.forward = self._forward(mask, float(module.p))
+        return self
+
+    def __exit__(self, *exc):
+        for module in self.modules:
+            module.__dict__.pop("forward", None)
+        return False
 
 
 def _module_head_chunks(hidden, lm_head, keep, targets, divisor, scale, rows, kwargs, params):
@@ -1002,8 +1092,10 @@ def _module_head_chunks(hidden, lm_head, keep, targets, divisor, scale, rows, kw
     grad_hidden = torch.zeros_like(hidden) if need_h else None
     accum = [None] * len(params)
     loss = None
-    with torch.enable_grad() if need_grad else contextlib.nullcontext():
+    dropout = _ChunkDropout(lm_head, keep.numel(), hidden.shape[-1], hidden.device)
+    with torch.enable_grad() if need_grad else contextlib.nullcontext(), dropout:
         for a in range(0, keep.numel(), rows):
+            dropout.start = a
             index = keep[a:a + rows]
             h = hidden.detach().index_select(0, index).requires_grad_(need_h)
             logits = lm_head(h)
@@ -1047,7 +1139,9 @@ class _ModuleHeadChunkedCE(torch.autograd.Function):
                                                        params)
         ctx.need_h = grad_hidden is not None
         ctx.dtypes = [p.dtype for p in params]
-        accum = [torch.zeros_like(p) if g is None else g for p, g in zip(params, accum)]
+        # Unused tensors keep grad None (zeros would let weight decay move a parked adapter); no labelled row: zeros.
+        if keep.numel() == 0:
+            accum = [torch.zeros_like(p) for p in params]
         ctx.save_for_backward(scale, *(() if grad_hidden is None else (grad_hidden,)), *accum)
         return loss
 
@@ -1058,9 +1152,10 @@ class _ModuleHeadChunkedCE(torch.autograd.Function):
         grad_hidden = None
         if ctx.need_h:
             grad_hidden = saved.pop(0)
-            grad_hidden = grad_hidden * factor.to(grad_hidden.device).to(grad_hidden.dtype)
-        grads = [(g * factor.to(g.device)).to(dtype) for g, dtype in zip(saved, ctx.dtypes)]
+            grad_hidden = _scale_grad(grad_hidden, factor, grad_hidden.dtype)
+        grads = [None if g is None else _scale_grad(g, factor, dtype) for g, dtype in zip(saved, ctx.dtypes)]
         return (grad_hidden, None, None, None, None, None, None, None, *grads)
+
 
 
 def _module_head_chunked_ce(lm_head, vocab_size, hidden_states, targets, n_items, scaling, kwargs):
@@ -1088,6 +1183,9 @@ def _module_head_chunked_ce(lm_head, vocab_size, hidden_states, targets, n_items
     return _ModuleHeadChunkedCE.apply(hidden, *args, scale, int(rows), kwargs, *params)
 
 
+_LOGIT_TRANSFORM_KEYS = ("label_smoothing", "logit_scale_multiply", "logit_scale_divide", "logit_softcapping")
+
+
 def _module_head_ce_loss(lm_head, hidden_states, labels, mask, n_items, shift_labels, kwargs, scaling = None):
     """unsloth_fused_ce_loss on lm_head(hidden_states): the chunked path's targets (shift, mask on shifted or
     pre-aligned labels) and compute_fused_ce_loss's reduction (_logits_ce_loss), on the head's own logits."""
@@ -1097,7 +1195,7 @@ def _module_head_ce_loss(lm_head, hidden_states, labels, mask, n_items, shift_la
     base = lm_head if base is None else base
     while getattr(base, "base_layer", None) is not None:
         base = base.base_layer
-    weight = getattr(base, "weight", None)
+    weight = lm_head_weight_meta(base) if packed_lm_head(base) is not None else getattr(base, "weight", None)
     if weight is not None:
         # Weight dtype if floating, outside autocast, not packed/8-bit (base dequantizes).
         dtype = hidden_states.dtype
@@ -1115,7 +1213,8 @@ def _module_head_ce_loss(lm_head, hidden_states, labels, mask, n_items, shift_la
     rows = hidden_states.shape[:-1]
     if _module_head_chunkable(lm_head, base, hidden_states, targets.numel(), scaling):
         return _module_head_chunked_ce(lm_head, base.out_features, hidden_states, targets, n_items, scaling, kwargs)
-    if type(base) is torch.nn.Linear and targets.numel() == rows.numel():
+    if (type(base) is torch.nn.Linear and targets.numel() == rows.numel()
+            and all(_lora_variants_rowwise(m, _ROW_INDEPENDENT_LORA_VARIANTS) for m in lm_head.modules())):
         # Row-wise head over a plain Linear: zero ignored inputs so a half precision overflow in
         # lora_A cannot reach backward as 0*inf; same shape keeps per-row adapter_names/dropout.
         hidden_states = hidden_states.masked_fill((targets == ignore_index).reshape(rows).unsqueeze(-1), 0)
@@ -1131,6 +1230,10 @@ def _module_head_ce_loss(lm_head, hidden_states, labels, mask, n_items, shift_la
     logits = logits.masked_fill((targets == ignore_index).unsqueeze(-1), 0)
     # One count (a DataParallel replica passes several) on the loss device: the head may sit on another GPU.
     n_items = _chunked_logprob._ce_divisor(n_items, targets, ignore_index, logits.device)
+    if all(not kwargs.get(key, None) for key in _LOGIT_TRANSFORM_KEYS) and kwargs.get("logits_bias", None) is None:
+        # Row-bounded float32 statistics: no float32 copy of the whole vocabulary tensor.
+        nll = cross_entropy_rows(logits, targets, ignore_index = ignore_index)
+        return nll.sum().float() / _nonzero_count(n_items)
     return _logits_ce_loss(logits, targets, n_items, kwargs)
 
 
@@ -1173,6 +1276,13 @@ def unsloth_fused_ce_loss(
     scaling = scaler if scaler is not None else scaling
     if _LABEL_SMOOTHING.active:
         n_items, kwargs = _apply_label_smoothing_override(n_items, kwargs)
+    packed_head = packed_lm_head(lm_head_module)
+    if packed_head is not None:
+        if packed_head_supports(kwargs):
+            return packed_head_ce_loss(packed_head, hidden_states, labels, mask, n_items, shift_labels,
+                                       _scaler_scale(scaling), kwargs)
+        return _module_head_ce_loss(packed_head, hidden_states, labels, mask, n_items, shift_labels, kwargs,
+                                    scaling = scaling)
     # Live PEFT adapter on the head: use the module forward; lm_head_weight would drop it.
     if lm_head_needs_module_forward(lm_head_module):
         return _module_head_ce_loss(lm_head_module, hidden_states, labels, mask, n_items, shift_labels, kwargs,

@@ -17,7 +17,8 @@
 """Disk-backed frozen embedding tables (Qwen4Exp n-gram PLE table, DeepSeek-V4.1 engram).
 
 The table is never concatenated or copied into anonymous memory. Each checkpoint tensor that
-holds a row range of the table is memory mapped read-only straight from its safetensors file,
+holds a row range of the table is memory mapped read-only straight from its safetensors file
+(or from a GGUF file: quantized rows are dequantized per gathered row, ``FrozenTableStore.from_gguf``),
 advised ``MADV_RANDOM`` (a 320 B row must not fault a 128 KiB readahead window), and gathered
 per step with ``torch.index_select`` on the mapped view (ATen faults pages from many threads,
 which gives NVMe queue depth without per-row Python). Only the unique rows of a batch are read,
@@ -45,6 +46,10 @@ __all__ = [
     "FROZEN_TABLE_STATS",
     "read_safetensors_header",
     "resolve_tensor_locations",
+    "read_gguf_header",
+    "resolve_gguf_tensor_locations",
+    "gguf_row_range",
+    "make_gguf_decode",
     "resolve_frozen_table_mode",
     "frozen_table_next_step",
     "decode_bf16_rows",
@@ -65,13 +70,15 @@ import json
 import mmap
 import os
 import struct
+import sys
 import threading
 import warnings
 import weakref
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
+import numpy as np
 import torch
 import torch.nn as nn
 
@@ -277,6 +284,179 @@ def resolve_tensor_locations(
         if missing:
             raise KeyError(f"Unsloth: frozen table tensors not found in checkpoint: {sorted(missing)[:4]}")
     return out
+
+
+# ----------------------------------------------------------------------------------------------
+# GGUF tables: a quantized tensor of a GGUF file read row by row (blocks never span rows)
+# ----------------------------------------------------------------------------------------------
+_GGUF_MAGIC = b"GGUF"
+_GGUF_PREFIX = "GGUF_"  # TensorLocation.dtype of a GGUF tensor: "GGUF_" + ggml type name
+# value type -> struct format of a scalar; 8 = string, 9 = array
+_GGUF_SCALARS = {0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i", 6: "<f", 7: "<?", 10: "<Q", 11: "<q", 12: "<d"}
+_GGUF_MAX_STRING = 1 << 30
+
+
+class _GgufCursor:
+    def __init__(self, f):
+        self.f = f
+        self.pos = 0
+
+    def read(self, n: int) -> bytes:
+        raw = self.f.read(n)
+        if len(raw) != n:
+            raise ValueError("Unsloth: truncated GGUF header.")
+        self.pos += n
+        return raw
+
+    def unpack(self, fmt: str):
+        return struct.unpack(fmt, self.read(struct.calcsize(fmt)))[0]
+
+    def string(self) -> str:
+        n = self.unpack("<Q")
+        if n > _GGUF_MAX_STRING:
+            raise ValueError(f"Unsloth: implausible GGUF string length {n}.")
+        return self.read(n).decode("utf-8", errors="replace")
+
+    def skip_value(self, vtype: int, keep: bool):
+        if vtype in _GGUF_SCALARS:
+            return self.unpack(_GGUF_SCALARS[vtype])
+        if vtype == 8:
+            return self.string()
+        if vtype != 9:
+            raise ValueError(f"Unsloth: unknown GGUF value type {vtype}.")
+        item, n = self.unpack("<I"), self.unpack("<Q")
+        if item in _GGUF_SCALARS and not keep:
+            self.read(n * struct.calcsize(_GGUF_SCALARS[item]))
+            return None
+        values = [self.skip_value(item, keep) for _ in range(n)]
+        return values if keep else None
+
+
+def read_gguf_header(path: str, keep_keys: Optional[Iterable[str]] = None) -> Tuple[dict, List[dict], int]:
+    """(metadata, tensor infos, absolute data offset) of one GGUF file, reading only its header. Metadata holds
+    the scalar keys and the array keys named in ``keep_keys`` (vocabularies are skipped). Each tensor info is
+    {"name", "ggml_type", "shape" (torch order, rows first), "offset" (absolute)}."""
+    keep = set(keep_keys or ())
+    with open(path, "rb") as f:
+        cur = _GgufCursor(f)
+        if cur.read(4) != _GGUF_MAGIC:
+            raise ValueError(f"Unsloth: {path} is not a GGUF file.")
+        version = cur.unpack("<I")
+        if version < 2:
+            raise ValueError(f"Unsloth: {path} is GGUF version {version}; only version 2 and later are read.")
+        n_tensors, n_kv = cur.unpack("<Q"), cur.unpack("<Q")
+        metadata = {}
+        for _ in range(n_kv):
+            key = cur.string()
+            vtype = cur.unpack("<I")
+            value = cur.skip_value(vtype, keep=key in keep)
+            if vtype != 9 or key in keep:
+                metadata[key] = value
+        infos = []
+        for _ in range(n_tensors):
+            name = cur.string()
+            n_dims = cur.unpack("<I")
+            if n_dims > 8:
+                raise ValueError(f"Unsloth: {path}: tensor {name} has {n_dims} dimensions.")
+            dims = [cur.unpack("<Q") for _ in range(n_dims)]
+            ggml_type, offset = cur.unpack("<I"), cur.unpack("<Q")
+            infos.append({"name": name, "ggml_type": int(ggml_type), "shape": tuple(int(d) for d in reversed(dims)),
+                          "offset": int(offset)})
+        align = int(metadata.get("general.alignment", 32) or 32)
+        data_start = (cur.pos + align - 1) // align * align
+    for info in infos:
+        info["offset"] += data_start
+    return metadata, infos, data_start
+
+
+def resolve_gguf_tensor_locations(
+    source: Union[str, Sequence[str]],
+    names: Iterable[str],
+) -> Dict[str, TensorLocation]:
+    """GGUF tensors by name across one file or every shard of a split file, reading headers only. A location's
+    dtype is ``"GGUF_<type>"`` (``GGUF_IQ4_NL``) and its shape is (rows, columns) in torch order."""
+    from unsloth_zoo.gguf_kernels.formats import GGML_TYPE_NAMES, ggml_packed_bytes
+    files = [str(x) for x in source] if isinstance(source, (list, tuple)) else [str(source)]
+    wanted = set(names)
+    out = {}
+    for path in files:
+        _, infos, _ = read_gguf_header(path)
+        size = os.path.getsize(path)
+        for info in infos:
+            if info["name"] not in wanted:
+                continue
+            ggml_type, shape = info["ggml_type"], info["shape"]
+            if ggml_type not in GGML_TYPE_NAMES:
+                raise NotImplementedError(f"Unsloth: GGUF tensor {info['name']} has ggml type {ggml_type}, which "
+                                          "the GGUF kernels cannot decode.")
+            rows = 1
+            for x in shape[:-1]:
+                rows *= x
+            nbytes = ggml_packed_bytes(ggml_type, shape)
+            if info["offset"] + nbytes > size:
+                raise ValueError(f"Unsloth: GGUF tensor {info['name']} extends past the end of {path}.")
+            out[info["name"]] = TensorLocation(
+                path=os.path.realpath(path),
+                name=info["name"],
+                dtype=_GGUF_PREFIX + GGML_TYPE_NAMES[ggml_type],
+                shape=(rows, int(shape[-1])),
+                offset=info["offset"],
+                nbytes=nbytes,
+                source_path=os.path.abspath(path),
+            )
+    missing = wanted - set(out)
+    if missing:
+        raise KeyError(f"Unsloth: GGUF tensors not found: {sorted(missing)[:4]}")
+    return out
+
+
+def gguf_row_range(loc: TensorLocation, start: int, count: int) -> TensorLocation:
+    """Rows [start, start + count) of a GGUF (or any row-major) tensor location, as a location of its own."""
+    rows = loc.shape[0]
+    if not 0 <= start <= start + count <= rows:
+        raise ValueError(f"Unsloth: rows [{start}, {start + count}) are outside {loc.name} ({rows} rows).")
+    row_bytes = loc.nbytes // rows if rows else 0
+    return TensorLocation(
+        path=loc.path,
+        name=f"{loc.name}[{start}:{start + count}]",
+        dtype=loc.dtype,
+        shape=(count, *loc.shape[1:]),
+        offset=loc.offset + start * row_bytes,
+        nbytes=count * row_bytes,
+        source_path=loc.source_path,
+    )
+
+
+def _gguf_type_of(st_dtype: str) -> Optional[int]:
+    if not isinstance(st_dtype, str) or not st_dtype.startswith(_GGUF_PREFIX):
+        return None
+    from unsloth_zoo.gguf_kernels.formats import ggml_type_id
+    return ggml_type_id(st_dtype[len(_GGUF_PREFIX):])
+
+
+def make_gguf_decode(ggml_type, columns: int):
+    """Single plane of GGUF rows (any ggml type the GGUF kernels decode), dequantized per gathered row on the rows'
+    device: the Triton dequantize kernel on GPU, the torch reference elsewhere. float32 unless ``dtype`` is given."""
+    from unsloth_zoo.gguf_kernels import dequantize_gguf
+    from unsloth_zoo.gguf_kernels.formats import GGML_TYPE_NAMES, ggml_row_bytes, ggml_type_id
+    ggml_type = ggml_type_id(ggml_type)
+    columns = int(columns)
+    row_bytes = ggml_row_bytes(ggml_type, columns)
+
+    def decode(planes: Dict[str, torch.Tensor], dtype: Optional[torch.dtype] = None) -> torch.Tensor:
+        (raw,) = planes.values()
+        if raw.dim() != 2 or raw.shape[-1] != row_bytes:
+            raise ValueError(f"Unsloth: {GGML_TYPE_NAMES[ggml_type]} rows of {columns} columns take {row_bytes} "
+                             f"bytes, got {tuple(raw.shape)}.")
+        target = dtype or torch.float32
+        if raw.shape[0] == 0:
+            return torch.empty((0, columns), dtype=target, device=raw.device)
+        return dequantize_gguf(raw.contiguous(), ggml_type, (raw.shape[0], columns), target)
+
+    decode.ggml_type = ggml_type
+    decode.columns = columns
+    decode.st_dtype = _GGUF_PREFIX + GGML_TYPE_NAMES[ggml_type]
+    return decode
 
 
 # ----------------------------------------------------------------------------------------------
@@ -504,6 +684,47 @@ def _available_host_bytes() -> int:
 
 
 _SMALL_TABLE_BYTES = 256 << 20
+_READ_CHUNK_BYTES = 64 << 10
+_READ_POOL = [None, 0]
+_READ_POOL_LOCK = threading.Lock()
+
+
+def _reset_read_pool_in_child():
+    # A forked child inherits dead workers and maybe a lock held by another parent thread.
+    global _READ_POOL_LOCK
+    _READ_POOL_LOCK = threading.Lock()
+    _READ_POOL[:] = [None, 0]
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_read_pool_in_child)
+
+
+def _read_pool(threads: int) -> ThreadPoolExecutor:
+    with _READ_POOL_LOCK:
+        if _READ_POOL[0] is None or _READ_POOL[1] < threads:
+            # Never shut down a replaced pool: another thread may still be reading it.
+            _READ_POOL[:] = [ThreadPoolExecutor(max_workers=threads, thread_name_prefix="unsloth_frozen_read"), threads]
+        return _READ_POOL[0]
+# Stores resolved to "ram": their prefetched pages are reclaimable page cache, which free RAM does not subtract.
+_RAM_STORES = weakref.WeakSet()
+
+
+def _host_claims() -> Optional[int]:
+    """Host RAM already promised: bound "ram" tables, plus layers an offload_layers load has still to move to host
+    RAM. None while such a load has not sized itself yet."""
+    claimed = sum(int(s.nbytes) for s in list(_RAM_STORES))
+    swap = sys.modules.get("unsloth_zoo.block_swap")
+    to_come = getattr(swap, "host_bytes_to_come", None)
+    if to_come is not None:
+        try:
+            more = to_come()
+        except Exception:
+            more = 0
+        if more is None:
+            return None
+        claimed += int(more)
+    return claimed
 
 
 def resolve_frozen_table_mode(table_bytes: int, device: Optional[torch.device] = None, mode: Optional[str] = None) -> str:
@@ -523,7 +744,8 @@ def resolve_frozen_table_mode(table_bytes: int, device: Optional[torch.device] =
                 return "gpu"
     except Exception:
         pass
-    if table_bytes < 0.5 * _available_host_bytes():
+    claimed = _host_claims()
+    if claimed is not None and table_bytes + claimed < 0.5 * _available_host_bytes():
         return "ram"
     return "disk"
 
@@ -594,11 +816,16 @@ class FrozenTableStore:
             if len(self.planes) != 1:
                 raise ValueError(f"Unsloth: frozen table {name} has {len(self.planes)} planes and needs a decoder.")
             (only,) = self.planes.values()
-            if only.st_dtype not in _ST_DTYPES:
+            if _gguf_type_of(only.st_dtype) is not None:
+                decode = make_gguf_decode(_gguf_type_of(only.st_dtype), only.cols[-1])
+            elif only.st_dtype not in _ST_DTYPES:
                 raise ValueError(f"Unsloth: frozen table {name} has unsupported dtype {only.st_dtype}.")
-            decode = make_view_decode(only.st_dtype)
+            else:
+                decode = make_view_decode(only.st_dtype)
         self.decode = decode
         self.mode = resolve_frozen_table_mode(self.nbytes, device, mode)
+        if self.mode == "ram":
+            _RAM_STORES.add(self)
         self.reader = (reader or os.environ.get("UNSLOTH_FROZEN_TABLE_READER", "mmap")).strip().lower()
         if self.reader not in ("mmap", "pread"):
             raise ValueError(f"Unsloth: UNSLOTH_FROZEN_TABLE_READER must be mmap or pread, got {self.reader!r}.")
@@ -606,6 +833,7 @@ class FrozenTableStore:
             self.reader = "mmap"
         self.pread_threads = pread_threads or int(os.environ.get("UNSLOTH_FROZEN_TABLE_THREADS", "0")) or min(32, (os.cpu_count() or 4) * 2)
         self._pool = None
+        self.read_threads = max(1, int(os.environ.get("UNSLOTH_FROZEN_TABLE_READ_THREADS", "0") or 0) or 32)  # I/O queue depth, not cores
         self._staging: Dict[Tuple[str, torch.device], torch.Tensor] = {}
         self._staging_event = None
         self._staging_lock = threading.Lock()
@@ -654,7 +882,27 @@ class FrozenTableStore:
         locs = resolve_tensor_locations(source, names=names)
         return cls({p: [locs[n] for n in v] for p, v in plane_tensor_names.items()}, **kwargs)
 
+    @classmethod
+    def from_gguf(
+        cls,
+        source: Union[str, Sequence[str]],
+        tensor_name: str,
+        row_start: int = 0,
+        num_rows: Optional[int] = None,
+        **kwargs,
+    ) -> "FrozenTableStore":
+        """Rows [row_start, row_start + num_rows) of the GGUF tensor ``tensor_name`` (one file, or every shard of a
+        split file), left packed on disk and dequantized per gathered row (``make_gguf_decode``)."""
+        loc = resolve_gguf_tensor_locations(source, [tensor_name])[tensor_name]
+        if num_rows is None:
+            num_rows = loc.shape[0] - row_start
+        loc = gguf_row_range(loc, int(row_start), int(num_rows))
+        kwargs.setdefault("decode", make_gguf_decode(_gguf_type_of(loc.dtype), loc.shape[-1]))
+        kwargs.setdefault("name", tensor_name)
+        return cls({"weight": [loc]}, **kwargs)
+
     def close(self):
+        _RAM_STORES.discard(self)
         for p in self.planes.values():
             for s in p.shards:
                 s.view = None
@@ -755,8 +1003,28 @@ class FrozenTableStore:
                 yield s, uniq[a:b] - s.row_start, a, b
 
     def _read_mmap(self, plane: _Plane, uniq: torch.Tensor, out: torch.Tensor):
+        tasks = []
+        step = max(64, _READ_CHUNK_BYTES // max(1, plane.row_bytes))
         for s, local, a, b in self._segments(plane, uniq):
-            torch.index_select(s.view, 0, local, out=out[a:b])
+            for lo in range(0, b - a, step):
+                hi = min(lo + step, b - a)
+                tasks.append((s.view, local[lo:hi], out[a + lo: a + hi]))
+        n = min(self.read_threads, len(tasks))
+        if n <= 1 or (self.mode == "ram" and uniq.numel() <= step):
+            for view, ids, dst in tasks:
+                torch.index_select(view, 0, ids, out=dst)
+            return
+        # numpy.take: single threaded and GIL free, so N workers fault N rows at once without each spawning an
+        # OpenMP team (index_select here did: ~1000 threads); writing via numpy also skips inference-tensor checks.
+        def read(t):
+            np.take(t[0].numpy(), t[1].numpy(), axis=0, out=t[2].numpy())
+
+        # Join all reads, even after a failure, so close() never unmaps under a running read.
+        pool = _read_pool(self.read_threads)
+        futures = [pool.submit(read, t) for t in tasks]
+        wait(futures)
+        for f in futures:
+            f.result()
 
     def _read_pread(self, plane: _Plane, uniq: torch.Tensor, out: torch.Tensor):
         rb = plane.row_bytes
@@ -953,7 +1221,7 @@ class UnslothFrozenTableEmbedding(nn.Module):
         store = self.frozen_table_store
         if store is None:
             return
-        decoded = getattr(self, "export_decoded", None)
+        decoded = _decoded_export_name(self, full_save=_FULL_SAVE[0] > 0)
         if decoded:
             # Decoded rows: stored planes would reload unscaled, so a full save writes the decoded table; anything
             # else (adapter save) exports nothing rather than 2x the table in RAM.
@@ -1117,7 +1385,12 @@ def _mapped_bytes(f: "_MappedFile", start: int, n: int) -> bytes:
     return mm[start:start + n]
 
 
-def _header_sha256(f: "_MappedFile") -> str:
+def _header_sha256(f: "_MappedFile", data_start: Optional[int] = None) -> str:
+    if _mapped_bytes(f, 0, 4) == _GGUF_MAGIC:
+        # GGUF: metadata and tensor infos, up to the data section.
+        if data_start is None:
+            data_start = read_gguf_header(f.path)[2]
+        return hashlib.sha256(_mapped_bytes(f, 0, min(int(data_start), f.size))).hexdigest()
     (n,) = struct.unpack("<Q", _mapped_bytes(f, 0, 8))
     if n > _MAX_HEADER_BYTES:
         raise ValueError(f"Unsloth: {f.path} has an implausible safetensors header length {n}.")
@@ -1369,12 +1642,25 @@ def bind_frozen_tables(
             module.bind(store)
             module.checkpoint_suffixes = suffixes
             module.checkpoint_extras = extras
+            # transformers attaches model.hf_quantizer only after the weights are loaded.
+            load_quantizer = quantizer if quantizer is not None else getattr(model, "hf_quantizer", None)
+            # A dequantized FP8 load saves no quantization_config: fp8 shards + weight_scale would reload unscaled.
+            module.full_save_decoded = "weight" if extras and not _fp8_weights_kept(load_quantizer) else None
             after_bind = getattr(module, "after_bind", None)
             if after_bind is not None:
-                # The load's quantizer: transformers attaches model.hf_quantizer only after the weights are loaded.
-                after_bind(model, set(planes), quantizer if quantizer is not None else getattr(model, "hf_quantizer", None))
+                after_bind(model, set(planes), load_quantizer)
             bound[name] = store
     return bound
+
+
+def _fp8_weights_kept(quantizer) -> bool:
+    """True when the load's quantizer keeps FP8 weights, so a save keeps the quantization_config they need."""
+    qc = getattr(quantizer, "quantization_config", None)
+    if qc is None:
+        return False
+    method = getattr(qc, "quant_method", None)
+    method = getattr(method, "value", method)
+    return str(method) == "fp8" and not bool(getattr(qc, "dequantize", False))
 
 
 def _read_small_tensor(loc: "TensorLocation") -> torch.Tensor:
@@ -1497,10 +1783,36 @@ def _check_save_target(model, save_directory):
         )
 
 
+def _decoded_export_name(module, full_save: bool = False) -> Optional[str]:
+    """State dict name a full save writes decoded rows under, or None to stream the stored planes."""
+    decoded = getattr(module, "export_decoded", None)
+    store = getattr(module, "frozen_table_store", None)
+    if not decoded and store is not None and any(p.st_dtype not in _ST_DTYPES for p in store.planes.values()):
+        # GGUF blocks have no safetensors dtype.
+        decoded = "weight"
+    if not decoded and full_save:
+        # Stored planes elsewhere (state_dict, DCP), decoded rows in a full save (a dequantized FP8 load).
+        decoded = getattr(module, "full_save_decoded", None)
+    return decoded
+
+
+def _stored_export_suffixes(module) -> List[str]:
+    """State dict suffixes the stored planes (and their extras) are exported under outside a full save."""
+    store = module.frozen_table_store
+    export = getattr(module, "export_suffixes", None) or {}
+    out = []
+    for plane in store.planes.values():
+        names = getattr(module, "checkpoint_suffixes", {}).get(plane.name, ())
+        if plane.name in export and len(plane.shards) == 1:
+            names = (export[plane.name],)
+        out += [suffix for suffix, _ in zip(names, plane.shards)]
+    return out + list(getattr(module, "checkpoint_extras", None) or {})
+
+
 def _prepare_full_table_save(model, args, kwargs) -> bool:
     """Whether a full-model save must export decoded tables; a pre-collected ``state_dict`` (Trainer / FSDP)
     gets the missing decoded tables added here."""
-    decoded = [(n, m) for n, m in iter_frozen_table_modules(model) if getattr(m, "export_decoded", None)]
+    decoded = [(n, m, k) for n, m in iter_frozen_table_modules(model) if (k := _decoded_export_name(m, full_save=True))]
     # An adapter-only save filters state_dict() to the adapters: decoding tables would only allocate them.
     if not decoded or getattr(model, "_hf_peft_config_loaded", False):
         return False
@@ -1508,10 +1820,23 @@ def _prepare_full_table_save(model, args, kwargs) -> bool:
     if supplied is None and len(args) >= 2 and isinstance(args[1], dict):
         supplied = args[1]
     if supplied is not None:
-        for name, module in decoded:
-            key = f"{name}.{module.export_decoded}" if name else module.export_decoded
-            if key not in supplied and module.frozen_table_store is not None:
-                supplied[key] = module._decode_all()
+        for name, module, suffix in decoded:
+            store = module.frozen_table_store
+            if store is None:
+                continue
+            prefix = f"{name}." if name else ""
+            key = prefix + suffix
+            # Collected outside the save: the stored planes (an unsharded table's raw rows under `key` too) are
+            # replaced by the decoded rows.
+            stored = set() if getattr(module, "export_decoded", None) else {
+                prefix + s for s in _stored_export_suffixes(module)}
+            raw = {_ST_DTYPES[p.st_dtype][0] for p in store.planes.values() if p.st_dtype in _ST_DTYPES}
+            have = supplied.get(key)
+            if have is not None and not (key in stored and getattr(have, "dtype", None) in raw):
+                continue
+            for k in stored:
+                supplied.pop(k, None)
+            supplied[key] = module._decode_all()
     return True
 
 

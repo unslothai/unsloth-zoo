@@ -175,6 +175,7 @@ _GUARDED = (
     "unsloth_zoo/mxfp4_gemm.py",
     "unsloth_zoo/packed_experts.py",
     "unsloth_zoo/rl_replacements.py",
+    "unsloth_zoo/rocm_blas.py",
     "unsloth_zoo/rocm_flex_static.py",
     "unsloth_zoo/saved_attention.py",
     "unsloth_zoo/score_centering.py",
@@ -192,9 +193,11 @@ _GUARDED = (
     "unsloth_zoo/temporary_patches/moe_routing_triton.py",
     "unsloth_zoo/temporary_patches/moe_triton_kernels.py",
     "unsloth_zoo/temporary_patches/moe_utils.py",
+    "unsloth_zoo/temporary_patches/moe_weight_transpose.py",
     "unsloth_zoo/temporary_patches/moe_utils_sonic.py",
     "unsloth_zoo/triton_ptxas.py",
     "unsloth_zoo/vllm_deepseek_v41.py",
+    "unsloth_zoo/vllm_nf4.py",
 )
 
 

@@ -35,6 +35,33 @@ _GPU_ONLY_OPTIMIZERS = (
 )
 
 
+_CPU_8BIT_ADAMW = ("adamw_8bit", "adamw_bnb_8bit")
+
+
+@functools.cache
+def _cpu_8bit_adamw_works():
+    """Needs >= 4096 elements: smaller tensors get no 8-bit state, so the uint8 check below fails."""
+    try:
+        import bitsandbytes as bnb
+        weight = torch.nn.Parameter(torch.zeros(4096))
+        weight.grad = torch.ones(4096)
+        optimizer = bnb.optim.AdamW8bit([weight], lr = 1e-3)
+        optimizer.step()
+        state = optimizer.state[weight].get("state1", None)
+        return bool(state is not None and state.dtype == torch.uint8 and torch.isfinite(weight).all()
+                    and weight.lt(0).all())
+    except Exception as exc:  # noqa: BLE001
+        print(f"Unsloth (CPU): UNSLOTH_CPU_8BIT_OPTIMIZER=1 needs bitsandbytes >= 0.50 with CPU 8-bit optimizers "
+              f"({type(exc).__name__}: {str(exc).strip().splitlines()[-1] if str(exc).strip() else ''}).")
+        return False
+
+
+@functools.cache
+def _note_cpu_8bit_adamw(optim):
+    print(f"Unsloth (CPU): keeping optim = {optim!r} (UNSLOTH_CPU_8BIT_OPTIMIZER=1): AdamW states take about "
+          "2 bytes per parameter instead of 8, but each bitsandbytes CPU step is several times slower.")
+
+
 @functools.cache
 def _cpu_adamw():
     """Fused AdamW has CPU kernels from torch 2.4; foreach is far slower over LoRA's many small tensors."""
@@ -67,7 +94,9 @@ def normalize_cpu_training_arguments(args):
         # bf16 autocast without AMX / AVX512-BF16 / Arm BF16 is emulated and several times slower.
         args.bf16 = False
     optim = str(_name(getattr(args, "optim", "")) or "").lower()
-    if optim in _GPU_ONLY_OPTIMIZERS or any(tag in optim for tag in ("8bit", "paged", "bnb", "npu", "xla")):
+    if optim in _CPU_8BIT_ADAMW and os.environ.get("UNSLOTH_CPU_8BIT_OPTIMIZER", "0") == "1" and _cpu_8bit_adamw_works():
+        _note_cpu_8bit_adamw(optim)
+    elif optim in _GPU_ONLY_OPTIMIZERS or any(tag in optim for tag in ("8bit", "paged", "bnb", "npu", "xla")):
         print(f"Unsloth (CPU): optim = {optim!r} needs a GPU, using {_cpu_adamw()!r}.")
         args.optim = _cpu_adamw()
     elif optim in ("adamw_torch", "adamw_torch_fused"):
@@ -192,12 +221,23 @@ def _check_cpu_packing(model, training_args):
     return False
 
 
-# Auto mode times eager steps, then compiles only if steps left repay a conservative cold compile at
-# a conservative saving; UNSLOTH_CPU_COMPILE_COST_S / UNSLOTH_CPU_COMPILE_SAVING override.
-_COMPILE_COLD_SECONDS = 150.0
+# Auto mode compiles only if the steps left repay the cold compile. Calibrated on 2-4 vCPU GitHub runners
+# (SFT LoRA): cost over twice the worst measured cold compile, saving at the low end of the measured range.
+# UNSLOTH_CPU_COMPILE_COST_S / UNSLOTH_CPU_COMPILE_SAVING override.
+_COMPILE_COLD_SECONDS = 45.0
 
 
-_COMPILE_SAVING = 0.2
+# Apple Silicon cold compiles in ~5 s with no dynamic-shape recompile after it (M5 Max).
+_COMPILE_COLD_SECONDS_APPLE = 7.0
+
+
+_COMPILE_SAVING = 0.07  # scaled by _COMPILE_SAVING_HIDDEN / hidden above it
+
+
+_COMPILE_SAVING_HIDDEN = 1024
+
+
+_COMPILE_MIN_STEPS = 100  # short runs (notebook defaults of 60 steps, smoke tests) always stay eager
 
 
 _COMPILE_DECIDE_STEP = 2  # step 1 also pays for dataloader / allocator warm-up
@@ -210,11 +250,33 @@ def _env_float(name, default):
         return default
 
 
-def _compile_worth_it(eager_step_seconds, steps_left):
+def _compile_saving(model = None):
+    """Fused elementwise work grows with hidden, matmuls with hidden squared, so the saving shrinks with width."""
+    if "UNSLOTH_CPU_COMPILE_SAVING" in os.environ:
+        return _env_float("UNSLOTH_CPU_COMPILE_SAVING", _COMPILE_SAVING)
+    config = getattr(model, "config", None)
+    text = getattr(config, "get_text_config", lambda: config)()
+    hidden = getattr(text, "hidden_size", None)
+    if not isinstance(hidden, int) or hidden <= _COMPILE_SAVING_HIDDEN:
+        return _COMPILE_SAVING
+    return _COMPILE_SAVING * _COMPILE_SAVING_HIDDEN / hidden
+
+
+def _apple_silicon():
+    import platform
+    import sys
+    return sys.platform == "darwin" and platform.machine() == "arm64"
+
+
+def _compile_cold_seconds():
+    return _COMPILE_COLD_SECONDS_APPLE if _apple_silicon() else _COMPILE_COLD_SECONDS
+
+
+def _compile_worth_it(eager_step_seconds, steps_left, model = None):
     """(compile?, seconds saved, cold compile estimate)."""
-    cost = _env_float("UNSLOTH_CPU_COMPILE_COST_S", _COMPILE_COLD_SECONDS)
-    saved = max(0, steps_left) * eager_step_seconds * _env_float("UNSLOTH_CPU_COMPILE_SAVING", _COMPILE_SAVING)
-    return saved > cost, saved, cost
+    cost = _env_float("UNSLOTH_CPU_COMPILE_COST_S", _compile_cold_seconds())
+    saved = max(0, steps_left) * eager_step_seconds * _compile_saving(model)
+    return steps_left >= _COMPILE_MIN_STEPS and saved > cost, saved, cost
 
 
 def _compile_target(model):
@@ -246,10 +308,13 @@ def _install_compile_gate(trainer):
             seconds = time.perf_counter() - self.started
             target._unsloth_cpu_compile_pending = False
             steps_left = (state.max_steps or 0) - state.global_step
-            worth, saved, cost = _compile_worth_it(seconds, steps_left)
+            worth, saved, cost = _compile_worth_it(seconds, steps_left, target)
             if worth:
                 from .loader import compile_cpu_layers
                 compile_cpu_layers(target)
+            elif steps_left < _COMPILE_MIN_STEPS:
+                print(f"Unsloth (CPU): staying eager: {steps_left} steps left is too short to repay torch.compile. "
+                      "UNSLOTH_CPU_COMPILE=1 compiles anyway.")
             else:
                 print(f"Unsloth (CPU): staying eager: {steps_left} steps left at {seconds:.1f} s would save about "
                       f"{saved:.0f} s with torch.compile, under its ~{cost:.0f} s cold compile. "
@@ -412,6 +477,24 @@ def _patch_cpu_autocast_cache(trainer_cls):
     trainer_cls.autocast_smart_context_manager = autocast_smart_context_manager
 
 
+def _float32_lora_without_sr(model, optimizer):
+    """bf16 adapters back to float32 before the optimizer holds state, when it cannot round them stochastically."""
+    target = None
+    for candidate in (model, getattr(model, "base_model", None)):
+        if candidate is not None and vars(candidate).get("_unsloth_cpu_lora_dtype", None) == torch.bfloat16:
+            target = candidate
+            break
+    if target is None or getattr(optimizer, "state", None):
+        return 0
+    from .loader import _cast_lora_adapters
+    count = _cast_lora_adapters(model, torch.float32)
+    target._unsloth_cpu_lora_dtype = None
+    if count:
+        print(f"Unsloth (CPU): {type(optimizer).__name__} cannot round bfloat16 updates stochastically here, so the "
+              f"{count} LoRA weights train in float32 (lora_dtype = torch.bfloat16 needs torch AdamW).")
+    return count
+
+
 def _patch_cpu_bf16_stochastic_rounding(trainer_cls):
     """bfloat16 weights (full finetuning when float32 master weights do not fit, or a bfloat16 dtype asked for) take
     stochastically rounded AdamW updates instead of round to nearest, which drops updates below half a weight's
@@ -425,13 +508,16 @@ def _patch_cpu_bf16_stochastic_rounding(trainer_cls):
         optimizer = original(self, *args, **kwargs)
         from .stochastic_rounding import cpu_bf16_stochastic_rounding_enabled, enable_cpu_bf16_stochastic_rounding
         inner = getattr(optimizer, "optimizer", optimizer)  # accelerate's wrapper, when already prepared
-        if cpu_bf16_stochastic_rounding_enabled() and enable_cpu_bf16_stochastic_rounding(
-                inner, seed = getattr(self.args, "seed", 3407)):
+        installed = cpu_bf16_stochastic_rounding_enabled() and enable_cpu_bf16_stochastic_rounding(
+            inner, seed = getattr(self.args, "seed", 3407))
+        if installed:
             if not getattr(type(self), "_unsloth_cpu_sr_printed", False):
                 type(self)._unsloth_cpu_sr_printed = True
                 print("Unsloth (CPU): bfloat16 weights take stochastically rounded AdamW updates, so updates "
                       "below a weight's bfloat16 spacing are kept on average. "
                       "UNSLOTH_BF16_STOCHASTIC_ROUNDING=0 rounds to nearest.")
+        else:
+            _float32_lora_without_sr(getattr(self, "model", None), inner)
         return optimizer
 
     create_optimizer._unsloth_cpu = True
@@ -705,22 +791,22 @@ def _dpo_chunked_forward(trainer, original):
                     torch.exp(all_weights[:num_examples] + all_weights[num_examples:]), max = 1)
         loss_type = trainer.loss_type
         if trainer.args.rpo_alpha is not None or "sft" in loss_type:
-            # F.cross_entropy(chosen logits[:, :-1], chosen labels[:, :-1], ignore_index = 0)
-            chosen_labels = labels[:num_examples, :-1]
-            keep = chosen_labels != 0
+            # Completion-mask mean (TRL 1.x sft); legacy ignore_index = 0 dropped real completion tokens with id 0.
+            keep = loss_mask[:num_examples, :-1]
             output["nll_loss"] = -token_logps[:num_examples, :-1][keep].sum() / keep.sum()
         if "ipo" in loss_type:
             all_logps = all_logps / loss_mask.sum(-1)
         ld_alpha = getattr(trainer.args, "ld_alpha", None)
         if ld_alpha is not None and not is_ref_model:
-            completion_lengths = loss_mask.sum(dim = 1)
-            public_lengths = torch.min(completion_lengths[:num_examples], completion_lengths[num_examples:])
-            public_lengths = torch.cat([public_lengths, public_lengths], dim = 0)
-            position_ids = torch.arange(per_token_logps.size(1), device = per_token_logps.device).expand_as(per_token_logps)
-            ld_mask = position_ids < public_lengths.unsqueeze(1)
-            mask = position_ids < completion_lengths.unsqueeze(1)
-            front_logps = (per_token_logps * (ld_mask & mask).float()).sum(dim = 1)
-            rear_logps = (per_token_logps * (~ld_mask & mask).float()).sum(dim = 1)
+            # LD-DPO split counts from the first completion token (TRL 1.x), not absolute sequence position.
+            comp_mask = loss_mask[:, :-1]
+            comp_pos = comp_mask.cumsum(dim = 1)
+            comp_lens = comp_mask.sum(dim = 1)
+            public_lengths = torch.minimum(comp_lens[:num_examples], comp_lens[num_examples:])
+            public_lengths = torch.cat([public_lengths, public_lengths], dim = 0).unsqueeze(1)
+            ld_logps = per_token_logps[:, 1:]
+            front_logps = (ld_logps * (comp_mask & (comp_pos <= public_lengths))).sum(dim = 1)
+            rear_logps = (ld_logps * (comp_mask & (comp_pos > public_lengths))).sum(dim = 1)
             all_logps = front_logps + ld_alpha * rear_logps
         output["chosen_logps"] = all_logps[:num_examples]
         output["rejected_logps"] = all_logps[num_examples:]
@@ -819,6 +905,25 @@ def _install_chunked_preference_forward(trainer):
     return True
 
 
+_PACKED_HEAD_TRAINER_MODULES = ("trl.trainer.sft_trainer", "trl.trainer.iterative_sft_trainer")
+
+
+def _densify_packed_heads(trainer):
+    """Preference, distillation and RL trainers need a dense lm_head: packed, it falls back to full logits or whole decodes."""
+    owner = next((c for c in type(trainer).__mro__ if (c.__module__ or "").startswith("trl.")), None)
+    if owner is None or owner.__module__ in _PACKED_HEAD_TRAINER_MODULES:
+        return 0
+    decoded = 0
+    for name in ("model", "ref_model", "teacher_model"):
+        model = vars(trainer).get(name)
+        get_head = getattr(model, "get_output_embeddings", None)
+        head = get_head() if callable(get_head) else None
+        densify = getattr(head, "unsloth_densify", None)
+        if callable(densify) and getattr(head, "_unsloth_packed_lm_head", False):
+            decoded += bool(densify(reason = f"the {owner.__name__} loss scores a dense lm_head"))
+    return decoded
+
+
 def _patch_cpu_preference_trainers(trainer_cls):
     """Trainer.__init__ builds the accelerator once per trainer: the hook that sees every TRL trainer instance without
     importing trl.experimental (which warns on import)."""
@@ -829,6 +934,7 @@ def _patch_cpu_preference_trainers(trainer_cls):
     @functools.wraps(original)
     def create_accelerator_and_postprocess(self, *args, **kwargs):
         result = original(self, *args, **kwargs)
+        _densify_packed_heads(self)
         try:
             _install_chunked_preference_forward(self)
         except Exception:
@@ -851,7 +957,10 @@ def _count_sft_tokens(trainer, model, inputs):
         if mask is not None:
             trainer._total_train_tokens += trainer.accelerator.gather_for_metrics(mask.sum()).sum().item()
         elif inputs.get("position_ids", None) is not None:
-            trainer._total_train_tokens += inputs["position_ids"].size(1)
+            # Padding-free rows: gathered as TRL does; size(-1) also covers 3D mrope ids.
+            position_ids = inputs["position_ids"]
+            local = torch.tensor(position_ids.size(-1), device = position_ids.device)
+            trainer._total_train_tokens += trainer.accelerator.gather_for_metrics(local).sum().item()
     metrics[mode]["num_tokens"] = [trainer._total_train_tokens]
 
 
@@ -882,10 +991,12 @@ def _patch_sft_compute_loss(sft_trainer_cls):
         # Only this SFT step turns the chunked loss on; DPO / KTO / ORPO and plain forwards keep logits.
         inputs["use_cache"] = False
         chunked._unsloth_cpu_chunked_ce_active = True
+        chunked._unsloth_cpu_grad_scaler = getattr(getattr(self, "accelerator", None), "scaler", None)
         try:
             result = Trainer.compute_loss(self, model, inputs, return_outputs = return_outputs, num_items_in_batch = num_items_in_batch)
         finally:
             chunked._unsloth_cpu_chunked_ce_active = False
+            chunked._unsloth_cpu_grad_scaler = None
         _count_sft_tokens(self, model, inputs)
         return result
 
