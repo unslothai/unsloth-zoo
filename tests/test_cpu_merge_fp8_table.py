@@ -98,7 +98,7 @@ def test_merged_16bit_writes_the_fp8_table_dequantized(tmp_path, monkeypatch, st
     assert "model.ple.ngram_embedding.weight_scale" not in tensors
     assert tensors[key].dtype in (torch.bfloat16, torch.float16), tensors[key].dtype
     assert not any(t.dtype == FP8 for t in tensors.values())
-    assert torch.equal(tensors[key].to(torch.bfloat16), expect)
+    assert torch.equal(tensors[key], expect.to(tensors[key].dtype))
     assert live.weight.dtype == FP8 and torch.equal(live.weight.detach().view(torch.uint8), codes_before)
     assert hasattr(live, "weight_scale")
 
@@ -120,7 +120,8 @@ def test_full_finetune_merged_16bit_writes_the_fp8_table_dequantized(tmp_path, d
     tensors = _read(tmp_path / "full")
     assert "model.ple.ngram_embedding.weight_scale" not in tensors
     assert not any(t.dtype == FP8 for t in tensors.values())
-    assert torch.equal(tensors["model.ple.ngram_embedding.weight"].to(torch.bfloat16), expect)
+    table = tensors["model.ple.ngram_embedding.weight"]
+    assert torch.equal(table, expect.to(table.dtype))
     assert base.model.ple.ngram_embedding.weight.dtype == FP8
 
 
