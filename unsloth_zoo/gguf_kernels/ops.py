@@ -625,6 +625,7 @@ def _linear_setup(ctx, inputs, output):
     ctx.ggml_type = ggml_type
     ctx.shape = list(shape)
     ctx.bias_grad = bias is not None and bias.requires_grad
+    ctx.bias_shape = bias.shape if ctx.bias_grad else None
 
 
 def _linear_backward(ctx, grad):
@@ -632,7 +633,8 @@ def _linear_backward(ctx, grad):
     grad_x = None
     if ctx.needs_input_grad[0]:
         grad_x = _linear_bwd_op(grad.contiguous(), packed, ctx.ggml_type, ctx.shape)
-    grad_b = grad.reshape(-1, grad.shape[-1]).sum(0) if ctx.bias_grad else None
+    # sum_to_size: a scalar or per-row bias broadcast in the forward, so its gradient sums back to its own shape.
+    grad_b = grad.sum_to_size(ctx.bias_shape) if ctx.bias_grad else None
     return grad_x, None, None, None, grad_b
 
 

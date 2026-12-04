@@ -216,3 +216,12 @@ def test_fused_max_rows_cap_also_caps_the_multi_row_gemv(monkeypatch):
     monkeypatch.setattr(torch.cuda, "device", lambda device: contextlib.nullcontext())
     gguf_linear(torch.randn(4, 256, dtype = torch.float16), packed, T.Q4_K, shape)
     assert launched == []
+
+
+@pytest.mark.parametrize("bias_shape", [(32,), (), (1,), (5, 32)])
+def test_bias_gradient_has_the_bias_shape(bias_shape):
+    packed, shape = _weight()
+    x = torch.randn(5, 256, requires_grad = True)
+    bias = torch.randn(bias_shape, requires_grad = True)
+    gguf_linear(x, packed, T.Q4_K, shape, bias).sum().backward()
+    torch.testing.assert_close(bias.grad, torch.ones(5, 32).sum_to_size(bias_shape))
