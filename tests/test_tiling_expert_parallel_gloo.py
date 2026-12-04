@@ -159,7 +159,8 @@ def test_expert_parallel_block_runs_untiled_on_every_rank(order):
             path = os.path.join(tmp, f"result_{r}.pt")
             results.append(torch.load(path, weights_only = False) if os.path.exists(path) else None)
     assert all(r is not None and "error" not in r for r in results), results
-    assert all(r["zoo"] == tr.__file__ for r in results), (results, tr.__file__)
+    # Other test files can leave tests/.. on sys.path, which spawn copies: same file, different string.
+    assert all(os.path.samefile(r["zoo"], tr.__file__) for r in results), (results, tr.__file__)
     for rank, r in enumerate(results):
         assert r["moe_calls"] == 1, (rank, r)
         assert r["dense_calls"] > 2, (rank, r)  # dense stays tiled
