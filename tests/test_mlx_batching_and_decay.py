@@ -3006,11 +3006,9 @@ def test_vision_preference_plan_is_excluded_from_eager_fallback_refetch():
 
 
 def test_qwen4_exp_ngram_table_gathers_on_device_while_training_as_upstream(monkeypatch):
-    """qwen4_exp's sharded n-gram table picks shards from ids read on the host, which mx.compile refuses; while training
-    it gathers on device with the same result bit for bit, so the family trains compiled."""
+    """qwen4_exp's n-gram table reads ids on the host, which mx.compile refuses; training gathers on device, bit for bit."""
     _skip_if_mlx_core_was_replaced()
     from types import SimpleNamespace
-
     language = pytest.importorskip("mlx_vlm.models.qwen4_exp.language")
     import unsloth_zoo.mlx.compile as mc
     from unsloth_zoo.mlx.compile import MLXVLMCompilePolicy, resolve_training_compile
@@ -3047,4 +3045,6 @@ def test_qwen4_exp_ngram_table_gathers_on_device_while_training_as_upstream(monk
     model.config = SimpleNamespace(model_type="qwen4_moe", text_config=SimpleNamespace(ple_storage=None))
     assert resolve_training_compile(model, policy=MLXVLMCompilePolicy(mode="best_effort")).enabled
     model.config.text_config.ple_storage = {"manifest": "ple/manifest.json"}   # disk rows go through NumPy
+    assert not resolve_training_compile(model, policy=MLXVLMCompilePolicy(mode="best_effort")).enabled
+    model.config = SimpleNamespace(model_type="qwen4_moe_text", ple_storage={"manifest": "ple/manifest.json"})   # text-only: flat config
     assert not resolve_training_compile(model, policy=MLXVLMCompilePolicy(mode="best_effort")).enabled

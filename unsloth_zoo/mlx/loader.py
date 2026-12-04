@@ -1454,16 +1454,12 @@ _TOKENIZER_SIDECAR_FILES = ("tokenizer.json", "tokenizer_config.json", "special_
 
 def _tokenizer_compat_sidecars(local_path):
     """Tokenizer files under `tokenizer-compat/` of a checkpoint with no root tokenizer.json; Qwen4 ships its remote-code
-    tiktoken tokenizer that way, beside an equivalent fast tokenizer and Jinja chat template."""
+    tiktoken tokenizer that way, beside a fast tokenizer and Jinja chat template for loaders without remote code."""
     compat = os.path.join(local_path, "tokenizer-compat")
     if os.path.isfile(os.path.join(local_path, "tokenizer.json")) or not os.path.isfile(os.path.join(compat, "tokenizer.json")):
         return {}
-    return {
-        name: os.path.abspath(os.path.join(compat, name))
-        for name in _TOKENIZER_SIDECAR_FILES
-        if os.path.isfile(os.path.join(compat, name))
-    }
-
+    return {name: os.path.abspath(os.path.join(compat, name)) for name in _TOKENIZER_SIDECAR_FILES
+            if os.path.isfile(os.path.join(compat, name))}
 
 
 def _materialize_mlx_vlm_config_override(
@@ -3836,13 +3832,14 @@ _MLX_VLM_FAMILY_ALIAS_LOCK = threading.RLock()
 
 
 def _ensure_mlx_vlm_family_alias(model_type) -> None:
-    """Serve an aliased family (`utils.MLX_VLM_FAMILY_ALIASES`) from its base when the installed mlx-vlm lacks it.
+    """Serve an aliased family (`utils.MLX_VLM_FAMILY_ALIASES`) from its base when the installed mlx-vlm lacks it, and its
+    MTP drafter whenever mlx-vlm registers none for it.
 
-    Model and drafter resolution go through `MODEL_REMAPPING`; the vision tower, processor routing and the MTP drafter's
-    target check name model types literally, so they get the alias too. Configs keep their own model_type."""
+    Models resolve through `MODEL_REMAPPING`; the vision tower, processor routing, MTP splitters and the drafter's target
+    check name model types literally, so they get the alias too. Configs keep their own model_type."""
     from .utils import MLX_VLM_FAMILY_ALIASES
 
-    model_type = str(model_type or "").lower()
+    model_type = str(model_type or "").lower().removesuffix("_text")   # a text-only sibling takes its family's alias
     base = MLX_VLM_FAMILY_ALIASES.get(model_type)
     if base is None or model_type in _MLX_VLM_FAMILY_ALIASES_CHECKED:
         return
@@ -3863,31 +3860,38 @@ def _alias_mlx_vlm_family(model_type, base) -> bool:
         native = find_spec(f"mlx_vlm.models.{model_type}") is not None
     except (Exception, SystemExit):
         return False
-    if native or model_type in vlm_utils.MODEL_REMAPPING:
-        return True
-    vlm_utils.MODEL_REMAPPING[model_type] = base
+    if not native and model_type not in vlm_utils.MODEL_REMAPPING:
+        vlm_utils.MODEL_REMAPPING[model_type] = base
+        vision_types = {model_type, f"{model_type}_vision"}
+        vision_init = package.VisionModel.__init__
 
-    vision_types = {model_type, f"{model_type}_vision"}
-    vision_init = package.VisionModel.__init__
+        def vision_model_init(self, config):
+            if getattr(config, "model_type", None) not in vision_types:
+                return vision_init(self, config)
+            listed = copy.copy(config)
+            listed.model_type = f"{base}_vision"
+            vision_init(self, listed)
+            self.config, self.model_type = config, config.model_type
 
-    def vision_model_init(self, config):
-        if getattr(config, "model_type", None) not in vision_types:
-            return vision_init(self, config)
-        listed = copy.copy(config)
-        listed.model_type = f"{base}_vision"
-        vision_init(self, listed)
-        self.config, self.model_type = config, config.model_type
+        package.VisionModel.__init__ = vision_model_init
+        install_auto_processor_patch(model_type, package.Qwen3VLProcessor)
+    # A native family can still lack the MTP drafter (mlx-vlm's qwen4_moe registers no splitter).
+    _alias_mlx_vlm_mtp_drafter(model_type, base)
+    return True
 
-    package.VisionModel.__init__ = vision_model_init
-    install_auto_processor_patch(model_type, package.Qwen3VLProcessor)
 
+def _alias_mlx_vlm_mtp_drafter(model_type, base) -> None:
     try:
+        from mlx_vlm.speculative.drafters.mtp_split import MTP_SPLITTERS
         drafter = importlib.import_module(f"mlx_vlm.speculative.drafters.{base}_mtp.{base}_mtp")
     except (Exception, SystemExit):
-        return True
+        return
+    for suffix in ("", "_text"):
+        if f"{base}{suffix}" in MTP_SPLITTERS:
+            MTP_SPLITTERS.setdefault(f"{model_type}{suffix}", MTP_SPLITTERS[f"{base}{suffix}"])
     for cls in vars(drafter).values():
         validate = inspect.getattr_static(cls, "validate_target_compatibility", None) if isinstance(cls, type) else None
-        if validate is None or cls.__module__ != drafter.__name__:
+        if validate is None or cls.__module__ != drafter.__name__ or getattr(validate, "_unsloth_aliases", None) == model_type:
             continue
 
         def validate_target_compatibility(self, target_model, validate=validate):
@@ -3900,8 +3904,8 @@ def _alias_mlx_vlm_family(model_type, base) -> bool:
                 target_model = types.SimpleNamespace(language_model=types.SimpleNamespace(args=args))
             return validate(self, target_model)
 
+        validate_target_compatibility._unsloth_aliases = model_type
         cls.validate_target_compatibility = validate_target_compatibility
-    return True
 
 
 def _ensure_safe_text_wrapper_sanitize(model_type: str) -> None:

@@ -117,8 +117,11 @@ _VERIFIED_TRAINING_ARCHES: set[str] = {
     "qwen3_omni_moe",
     "qwen3_vl_moe",
     "qwen3_vl",
-    # Also serves Qwen4-MoE checkpoints, which load as qwen4_exp.
+    # Also serves Qwen4-MoE checkpoints, which load as qwen4_exp; the others are mlx-vlm's own Qwen4 families.
     "qwen4_exp",
+    "qwen4",
+    "qwen4_text",
+    "qwen4_moe_text",
     # Ternary Bonsai 2: Qwen3.5's Model with Hadamard-packed linears swapped in.
     "prism_hadamard_qwen35",
 }
@@ -280,6 +283,9 @@ _TRAINING_VERIFIER_HINTS: dict[str, str] = {
     "qwen3_vl_moe": "verify_qwen3_vl_moe",
     "qwen3_vl": "verify_qwen3_vl",
     "qwen4_exp": "verify_qwen4_exp",
+    "qwen4": "verify_qwen4",
+    "qwen4_text": "verify_qwen4_text",
+    "qwen4_moe_text": "verify_qwen4_moe_text",
     "smolvlm": "verify_smolvlm",
 }
 
@@ -1473,7 +1479,9 @@ def _model_repo_training_compile_block_reason(model_or_arch) -> str | None:
 
 
 def _ple_storage_block_reason(model_or_arch) -> str | None:
-    text = getattr(getattr(model_or_arch, "config", None), "text_config", None)
+    config = getattr(model_or_arch, "config", None)
+    # Text-only checkpoints (qwen4_moe_text) carry the text config at the top level.
+    text = (config.get("text_config") if isinstance(config, dict) else getattr(config, "text_config", None)) or config
     storage = text.get("ple_storage") if isinstance(text, dict) else getattr(text, "ple_storage", None)
     return "per-layer n-gram rows are read from disk on the host (ple_storage)" if storage else None
 
@@ -4864,8 +4872,7 @@ def prepare_sharded_ngram_tables(model) -> None:
 
 
 def _device_sharded_gather(table, indices):
-    """ShardedEmbedding's gather without reading ids on the host: each column reads the shards its id range reaches,
-    masked to the one holding each id, and the sum lands on zeros as upstream's scatter-add does (bitwise equal)."""
+    """ShardedEmbedding's gather on device: each column sums its id range's shards, masked, onto zeros as upstream does."""
     import mlx.core as mx
 
     columns = indices.shape[-1]
@@ -4887,15 +4894,17 @@ def _device_sharded_gather(table, indices):
     return mx.stack(parts, axis=1).reshape(*indices.shape, table.dims)
 
 
-def _install_qwen4_exp_compile_patches():
-    """qwen4_exp's sharded n-gram table picks its shards from ids read on the host; every training step, compiled or
-    eager, gathers on device instead."""
+# The MoE families whose decoder (and n-gram table) is qwen4_exp's; dense qwen4 / qwen4_text have no table.
+_QWEN4_NGRAM_ARCHES = ("qwen4_exp", "qwen4_moe_text")
 
+
+def _install_qwen4_exp_compile_patches():
+    """qwen4_exp's n-gram table picks shards from ids read on the host; every training step gathers on device instead."""
     language = _try_import_module("mlx_vlm.models.qwen4_exp.language")
     sharded = getattr(language, "ShardedEmbedding", None)
     if not isinstance(sharded, type):
-        _VERIFIED_TRAINING_ARCHES.discard("qwen4_exp")
-        _PATCHED_ARCHES.discard("qwen4_exp")
+        _VERIFIED_TRAINING_ARCHES.difference_update(_QWEN4_NGRAM_ARCHES)
+        _PATCHED_ARCHES.difference_update(_QWEN4_NGRAM_ARCHES)
         return
     native = getattr(sharded.__call__, "_unsloth_native", sharded.__call__)
 
@@ -4906,7 +4915,7 @@ def _install_qwen4_exp_compile_patches():
 
     patched_call._unsloth_native = native
     _patch_method(sharded, "__call__", patched_call)
-    _PATCHED_ARCHES.add("qwen4_exp")
+    _PATCHED_ARCHES.update(_QWEN4_NGRAM_ARCHES)
 
 
 def _install_glm5_next_compile_patches():
@@ -7225,7 +7234,7 @@ def list_compile_pattern_bundles() -> tuple[CompilePatternBundle, ...]:
         CompilePatternBundle(
             name="qwen4_exp_ngram_compile",
             description="qwen4_exp per-layer n-gram table gathered on device while training.",
-            matcher=lambda arch, report: arch == "qwen4_exp",
+            matcher=lambda arch, report: arch in _QWEN4_NGRAM_ARCHES,
             primitive_names=("device_sharded_gather",),
             runtime_primitive_names=("qwen4_exp_ngram_compile_runtime",),
         ),
