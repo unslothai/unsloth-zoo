@@ -2012,6 +2012,21 @@ class _ImageSide:
 pass
 
 
+def _renders_segment_ids(processor):
+    """A processor that builds a chat from tokenizer segments and takes the ids back (Qwen4's ``Qwen4VLProcessor``):
+    its ``apply_chat_template(tokenize = True)`` keeps special-token strings inside message content as plain bytes,
+    which its ``text`` path cannot (it re-tokenizes the flat string, promoting them to control ids)."""
+    import inspect
+
+    tokenizer = getattr(processor, "tokenizer", None)
+    if not callable(getattr(tokenizer, "tokenize_segment", None)):
+        return False
+    try:
+        return "input_ids" in inspect.signature(type(processor).__call__).parameters
+    except (TypeError, ValueError):
+        return False
+
+
 class UnslothVisionDataCollator:
     # All Unsloth Zoo code licensed under LGPLv3
     __slots__ = (
@@ -2224,6 +2239,9 @@ class UnslothVisionDataCollator:
         videos = []
         audios = []
         video_kwargs = {'fps': []}
+        # Segment renderers (Qwen4) keep special-token strings in message content as plain bytes only when
+        # they tokenize; re-tokenizing the rendered string turns them into control ids.
+        segment_ids = [] if _renders_segment_ids(self.processor) else None
         for example in examples:
             messages = self._select_messages_or_raw(example)
 
@@ -2242,6 +2260,20 @@ class UnslothVisionDataCollator:
                 add_generation_prompt = False,
             )
             texts.append(message)
+            if segment_ids is not None:
+                ids = self._apply_chat_template(
+                    messages,
+                    example = example,
+                    tokenize = True,
+                    add_generation_prompt = False,
+                )
+                if hasattr(ids, "keys") and "input_ids" in ids:
+                    ids = ids["input_ids"]
+                if torch.is_tensor(ids):
+                    ids = ids.tolist()
+                if ids and isinstance(ids[0], (list, tuple)):
+                    ids = ids[0]
+                segment_ids.append(list(ids))
             # Dataset with 2 columns messages / images
             image, video, video_kwarg = self._extract_images_videos_for_example(example, messages)
             image = self._resize_images_inplace(image)
@@ -2265,6 +2297,9 @@ class UnslothVisionDataCollator:
             return_tensors="pt",
             add_special_tokens=False,
         )
+        if segment_ids is not None:
+            proc_kwargs["input_ids"] = segment_ids
+            del proc_kwargs["text"]
         if not audios:
             proc_kwargs["truncation"] = self.truncation
             proc_kwargs["max_length"] = self.max_seq_length
