@@ -1006,7 +1006,8 @@ class FrozenTableStore:
             for fd in fds.values():
                 os.close(fd)
             return
-        chunk = 16 * 1024 * 1024
+        # Each pread allocates a chunk-sized bytes that glibc keeps resident: 16 MiB held ~64 MiB anon per process.
+        chunk = 1024 * 1024
         jobs = iter([(fds[f], min(chunk, start + length - off), off) for f, start, length in ranges
                      for off in range(start, start + length, chunk)])
         self.warm_stats = stats = {"bytes": sum(r[2] for r in ranges), "done": 0, "seconds": None, "how": how}
