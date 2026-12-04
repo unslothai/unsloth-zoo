@@ -169,8 +169,7 @@ def test_interpreter_exit_does_not_wait_for_background_warm(table, tmp_path):
 
 
 def test_ram_warm_up_reads_in_small_pieces(tmp_path, monkeypatch):
-    # Each pread allocates a fresh bytes object per thread: 16 MiB reads kept ~64 MiB of anonymous memory per process
-    # (glibc's raised mmap threshold), which a "ram" table promises not to hold. The whole table is still read.
+    # 16 MiB preads kept ~64 MiB of anonymous memory resident, which a "ram" table must not hold.
     rows = 5 * 1024 * 1024 // (64 * 2)  # 5 MiB of bf16 rows
     save_file({"t.weight": torch.zeros(rows, 64, dtype = torch.bfloat16)}, str(tmp_path / "model.safetensors"))
     index = tmp_path / "model.safetensors.index.json"

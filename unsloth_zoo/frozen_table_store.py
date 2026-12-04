@@ -1006,9 +1006,7 @@ class FrozenTableStore:
             for fd in fds.values():
                 os.close(fd)
             return
-        # Each pread returns a fresh bytes object of this size, per thread. 16 MiB reads held about 64 MiB of
-        # anonymous memory per process (glibc keeps freed blocks under its raised mmap threshold), which a
-        # "ram" table promises not to use; 1 MiB keeps it to a few MiB for the same page-cache warm-up.
+        # Each pread allocates a chunk-sized bytes that glibc keeps resident: 16 MiB held ~64 MiB anon per process.
         chunk = 1024 * 1024
         jobs = iter([(fds[f], min(chunk, start + length - off), off) for f, start, length in ranges
                      for off in range(start, start + length, chunk)])
