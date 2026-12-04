@@ -172,3 +172,47 @@ def test_cuda_autocast_output_dtype_does_not_depend_on_rows():
         ref = x.double() @ w.t()
         assert (y.double() - ref).abs().max() <= 4 * torch.finfo(cast).eps * ref.abs().max()
     assert dtypes == {cast}
+
+
+@pytest.mark.parametrize("bias_shape, fused", [((32,), True), ((), False), ((1,), False), ((5, 32), False)])
+def test_only_a_vector_bias_reaches_the_fused_kernels(monkeypatch, bias_shape, fused):
+    # The kernels add bias[column]; a scalar or per-row bias must broadcast through F.linear instead.
+    import contextlib
+
+    packed, shape = _weight()
+    x = torch.randn(5, 256, dtype = torch.float16)
+    bias = torch.randn(bias_shape, dtype = torch.float32)
+    launched = []
+
+    def launch(x2, packed, ggml_type, out, bias, M, N, K):
+        launched.append(bias)
+        w = dequantize_gguf(packed, ggml_type, (N, K), torch.float32)
+        out.copy_((x2.float() @ w.T + bias.float()).to(out.dtype))
+
+    monkeypatch.setattr(gguf_ops, "_fused_ok", lambda x, ggml_type: True)
+    monkeypatch.setattr(gguf_ops, "_gemv_rows_max", lambda device: 8)
+    monkeypatch.setattr(gguf_ops, "_gemv_rows_launch", launch)
+    monkeypatch.setattr(gguf_ops, "_FUSED_MAX_ROWS", None)
+    monkeypatch.setattr(torch.cuda, "device", lambda device: contextlib.nullcontext())
+    y = gguf_linear(x, packed, T.Q4_K, shape, bias)
+    w = dequantize_gguf(packed, T.Q4_K, shape, torch.float32)
+    assert len(launched) == int(fused)
+    if fused:
+        assert launched[0].dtype == x.dtype  # cast like F.linear's route, so eager and traced routes agree
+    want = x.float() @ w.T + bias.to(x.dtype).float()
+    assert y.shape == (5, 32)
+    torch.testing.assert_close(y.float(), want, atol = 0.1, rtol = 1e-2)
+
+
+def test_fused_max_rows_cap_also_caps_the_multi_row_gemv(monkeypatch):
+    import contextlib
+
+    packed, shape = _weight()
+    launched = []
+    monkeypatch.setattr(gguf_ops, "_fused_ok", lambda x, ggml_type: True)
+    monkeypatch.setattr(gguf_ops, "_gemv_rows_max", lambda device: 8)
+    monkeypatch.setattr(gguf_ops, "_gemv_rows_launch", lambda *a: launched.append(a[5]))
+    monkeypatch.setattr(gguf_ops, "_FUSED_MAX_ROWS", 1)
+    monkeypatch.setattr(torch.cuda, "device", lambda device: contextlib.nullcontext())
+    gguf_linear(torch.randn(4, 256, dtype = torch.float16), packed, T.Q4_K, shape)
+    assert launched == []

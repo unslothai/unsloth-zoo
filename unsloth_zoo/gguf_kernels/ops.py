@@ -543,15 +543,21 @@ def _linear_impl(x, packed, ggml_type, shape, bias, trans_b):
     gemv = M == 1 and trans_b
     # float32 activations take the one-row GEMV or dequantize + matmul only: tl.dot rounds them to tf32, and the
     # multi-row GEMV returned wrong rows for them on T4 with Triton 3.6.
-    fused = M > 0 and _fused_ok(x, ggml_type)
+    # The kernels add one bias element per output column: any other bias shape (a scalar, per-row) broadcasts
+    # through F.linear below.
+    fused = M > 0 and (bias is None or (bias.dim() == 1 and bias.numel() == outer)) and _fused_ok(x, ggml_type)
     half = x.dtype != torch.float32
-    rows = fused and half and not gemv and trans_b and M <= _gemv_rows_max(x.device)
+    rows = (
+        fused and half and not gemv and trans_b and M <= _gemv_rows_max(x.device)
+        and (_FUSED_MAX_ROWS is None or M <= _FUSED_MAX_ROWS)
+    )
     if fused and (gemv or rows or (half and M <= _fused_max_rows(x.device, ggml_type))):
         try:
             x2 = x2.contiguous()
             # The kernels read the bias at unit stride: a strided view (bias[::2]) would add the wrong elements.
+            # Cast it to x's dtype first, as F.linear on the dequantize + matmul route does, so routes agree.
             if bias is not None:
-                bias = bias.contiguous()
+                bias = _bias_like(bias, x).contiguous()
             out = torch.empty((M, outer), dtype = x.dtype, device = x.device)
             with torch.cuda.device(x.device):
                 if gemv:
