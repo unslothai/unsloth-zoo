@@ -3421,8 +3421,8 @@ def _lane_norm_fits(layer, x):
 @functools.lru_cache(maxsize = 512)
 def _lane_norm_layout(geometry, rows, width, dtype, fast):
     widths, split = {}, set()
-    for columns, gs, bits in geometry:
-        reader = matmul.lane_qmm_geometry(rows, columns, width, gs, bits = bits, dtype = dtype, packed = False)[1]
+    for columns, gs, bits, packed in geometry:
+        reader = "packed" if packed else matmul.lane_qmm_geometry(rows, columns, width, gs, bits = bits, dtype = dtype, packed = False)[1]
         if reader != "simd":
             widths[gs] = widths.get(gs, 0) + columns
             if reader == "bias":
@@ -3435,11 +3435,15 @@ def _lane_norm_readers(projections, x):
     geometry = []
     shape, dtype = x.shape, x.dtype
     for p in projections:
-        if isinstance(p, nn.QuantizedLinear) and not p.training and vars(p).get("_unsloth_lane_qmm"):
+        if isinstance(p, repack.RepackedLinear):
+            # Repacked tiles take the norm's sums at their own group size; compact records only at 64.
+            if not p.training and (p.group_size == 64 or not isinstance(p, repack.RepackedRecordLinear)):
+                geometry.append((p.logical_shape[0], p.group_size, p.bits, True))
+        elif isinstance(p, nn.QuantizedLinear) and not p.training and vars(p).get("_unsloth_lane_qmm"):
             w = dict.get(p, "weight")
             if (type(w) is mx.array and w.ndim == 2
                     and _lane_plain_ready(p, shape, shape[1], shape[-1], dtype, _NAX_QMM_VERIFIED) is not None):
-                geometry.append((w.shape[0], p.group_size, p.bits))
+                geometry.append((w.shape[0], p.group_size, p.bits, False))
     return _lane_norm_layout(tuple(geometry), shape[1], shape[-1], dtype, matmul.fast_lane_verify.get())
 
 
