@@ -55,7 +55,7 @@ _VENDORED_MARK = "_UNSLOTH_VENDORED_FLA"
 _EXPORT_SUBMODULES = ("fla.modules", "fla.ops", "fla.ops.gated_delta_rule")
 
 # Modeling modules binding fla symbols as globals at import (None when unavailable).
-_REPAIR_MODELING = ("qwen3_5", "qwen3_5_moe", "qwen3_next", "qwen4_exp")
+_REPAIR_MODELING = ("qwen3_5", "qwen3_5_moe", "qwen3_next", "qwen4_exp", "qwen4_moe")
 
 # Kimi delta attention consumers; they reach fla only through kernel-hub wrappers.
 _KDA_MODELING = ("glm5_next", "kimi_linear")

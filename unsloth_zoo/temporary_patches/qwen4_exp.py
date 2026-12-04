@@ -519,12 +519,15 @@ def _attention_forward_mirrored(function):
 
 
 _reference_ple_forward = None
+_reference_qwen4_moe_ple_forward = None
 
 
 def qwen4_exp_ple_layer_forward(self, hidden_states, input_ids, past_key_values, conv_mask=None, **kwargs):
     # transformers >= 5.25 passes decoder kwargs (output_router_logits, ...); older versions pass none.
     # Compiler copies this source into its cache: use only `torch`, `self`, the arguments, the lazy import.
-    from unsloth_zoo.temporary_patches.qwen4_exp import _reference_ple_forward
+    from unsloth_zoo.temporary_patches.qwen4_exp import _reference_ple_forward, _reference_qwen4_moe_ple_forward
+    if type(self).__name__.startswith("Qwen4Moe"):
+        _reference_ple_forward = _reference_qwen4_moe_ple_forward
     # Keep residual half: fp32 gate sum under autocast would promote it and later MoE inputs
     device_type = hidden_states.device.type
     if (
@@ -539,6 +542,27 @@ def qwen4_exp_ple_layer_forward(self, hidden_states, input_ids, past_key_values,
     return output.to(hidden_states.dtype)
 
 
+def _without_unset_kernel_funcs(forward):
+    """transformers >= 5.26 wraps the PLE layer in kernels' `use_kernelized_func`: its forward reads the instance's
+    `_kernel_funcs`, which only the decorated class's __init__ sets. Unsloth's compiler strips that decorator from its
+    copy of the class, so those instances have none: call the forward it wraps for them (stock functions, as an
+    undecorated class would run)."""
+    import functools
+    inner = getattr(forward, "__wrapped__", None)
+    code = getattr(forward, "__code__", None)
+    filename = str(getattr(code, "co_filename", "")).replace("\\", "/")
+    if inner is None or "/kernels/" not in filename or "_kernel_funcs" not in getattr(code, "co_names", ()):
+        return forward
+
+    @functools.wraps(forward)
+    def reference(self, *args, **kwargs):
+        if "_kernel_funcs" in self.__dict__:
+            return forward(self, *args, **kwargs)
+        return inner(self, *args, **kwargs)
+
+    return reference
+
+
 def _is_transformers_indexer_forward(function):
     """By code file: the compiled copy keeps transformers' ``__module__``; read through 5.24's ``deprecate_kwarg`` wrapper."""
     import inspect
@@ -548,7 +572,7 @@ def _is_transformers_indexer_forward(function):
         pass
     code = getattr(function, "__code__", None)
     filename = str(getattr(code, "co_filename", "")).replace("\\", "/")
-    return "/transformers/models/qwen4_exp/" in filename
+    return "/transformers/models/qwen4_exp/" in filename or "/transformers/models/qwen4_moe/" in filename
 
 
 def _reference_returns_float_mask(function):
@@ -626,11 +650,11 @@ class UnslothDilatedDepthwiseConv1d(torch.nn.Conv1d):
         return super().forward(input)
 
 
-def patch_qwen4_exp_ple_dynamic_conv(modeling=None):
+def patch_qwen4_exp_ple_dynamic_conv(modeling=None, prefix="Qwen4Exp"):
     """Patches __init__, not _short_conv: Unsloth's compiler rebinds methods from its cache but keeps __init__."""
     if modeling is None:
         import transformers.models.qwen4_exp.modeling_qwen4_exp as modeling
-    ple_cls = getattr(modeling, "Qwen4ExpTextPLELayer", None)
+    ple_cls = getattr(modeling, f"{prefix}TextPLELayer", None)
     if ple_cls is None:
         return False
     if getattr(ple_cls.__init__, "_unsloth_ple_dynamic_conv", False):
@@ -649,7 +673,7 @@ def patch_qwen4_exp_ple_dynamic_conv(modeling=None):
     return True
 
 
-def patch_qwen4_exp_frozen_table(modeling=None):
+def patch_qwen4_exp_frozen_table(modeling=None, prefix="Qwen4Exp"):
     """Build the PLE n-gram table as a parameter-free UnslothFrozenTableEmbedding, so the load never reads
     (or concatenates on CPU) the 128 ``ngram_embedding.shard_*`` tensors; they are bound from the checkpoint
     files right after the load. UNSLOTH_FROZEN_TABLE=gpu (or auto on a small table) keeps the upstream path."""
@@ -657,7 +681,8 @@ def patch_qwen4_exp_frozen_table(modeling=None):
         import transformers.models.qwen4_exp.modeling_qwen4_exp as modeling
     from unsloth_zoo.frozen_table_store import UnslothFrozenTableEmbedding, install_frozen_table_load_hook
 
-    ngram_cls = getattr(modeling, "Qwen4ExpTextNGramEmbedding", None)
+    ngram_cls = getattr(modeling, f"{prefix}TextNGramEmbedding", None)
+    family = "qwen4_moe" if prefix == "Qwen4Moe" else "qwen4_exp"
     if ngram_cls is None:
         return False
     # The load hook first: a constructor patch without it would leave tables nothing binds.
@@ -675,7 +700,7 @@ def patch_qwen4_exp_frozen_table(modeling=None):
             ):
                 self.ngram_embedding = UnslothFrozenTableEmbedding(
                     emb.num_embeddings, emb.embedding_dim, dtype=emb.weight.dtype,
-                    table_name=f"qwen4_exp ple layer {getattr(self, 'layer_idx', '?')}",
+                    table_name=f"{family} ple layer {getattr(self, 'layer_idx', '?')}",
                 )
 
         __init__._unsloth_frozen_table = True
@@ -686,7 +711,7 @@ def patch_qwen4_exp_frozen_table(modeling=None):
     from transformers.modeling_utils import PreTrainedModel
     for obj in vars(modeling).values():
         if isinstance(obj, type) and issubclass(obj, PreTrainedModel) and (
-            "_keys_to_ignore_on_load_unexpected" in obj.__dict__ or obj.__name__ == "Qwen4ExpPreTrainedModel"
+            "_keys_to_ignore_on_load_unexpected" in obj.__dict__ or obj.__name__ == f"{prefix}PreTrainedModel"
         ):
             current = list(obj.__dict__.get("_keys_to_ignore_on_load_unexpected") or [])
             if _NGRAM_UNEXPECTED not in current:
@@ -695,33 +720,58 @@ def patch_qwen4_exp_frozen_table(modeling=None):
 
 
 def patch_qwen4_exp():
-    try:
-        import transformers.models.qwen4_exp.modeling_qwen4_exp as modeling
-    except Exception:
-        return
+    # qwen4_moe (Qwen4-35B-A3B) is a copy of qwen4_exp under Qwen4Moe* names, not a subclass.
+    for load, prefix in ((_qwen4_exp_modeling, "Qwen4Exp"), (_qwen4_moe_modeling, "Qwen4Moe")):
+        try:
+            modeling = load()
+        except Exception:
+            continue
+        _patch_qwen4_family(modeling, prefix)
 
+
+def _qwen4_exp_modeling():
+    import transformers.models.qwen4_exp.modeling_qwen4_exp as modeling
+    return modeling
+
+
+def _qwen4_moe_modeling():
+    import transformers.models.qwen4_moe.modeling_qwen4_moe as modeling
+    return modeling
+
+
+def _patch_qwen4_family(modeling, prefix):
     table_mode = os.environ.get("UNSLOTH_FROZEN_TABLE", "auto").strip().lower()
     table_error = None
     if table_mode != "gpu":
         try:
-            patch_qwen4_exp_frozen_table(modeling)
+            patch_qwen4_exp_frozen_table(modeling, prefix)
         except Exception as e:
             table_error = e
-            logger.warning(f"Unsloth: Qwen4Exp frozen n-gram table patch failed ({e}); the table will load into RAM.")
+            logger.warning(f"Unsloth: {prefix} frozen n-gram table patch failed ({e}); the table will load into RAM.")
     try:
-        _patch_qwen4_exp_rest(modeling)
+        _patch_qwen4_exp_rest(modeling, prefix)
     finally:
         # Without the patch the 102 GB table is concatenated in host RAM: an explicit disk / ram request must not
         # silently become that. Raised after the other Qwen4Exp patches are in.
         if table_error is not None and table_mode in ("disk", "ram"):
             raise RuntimeError(
-                f"Unsloth: UNSLOTH_FROZEN_TABLE={table_mode} but the Qwen4Exp n-gram table patch failed: {table_error}"
+                f"Unsloth: UNSLOTH_FROZEN_TABLE={table_mode} but the {prefix} n-gram table patch failed: {table_error}"
             ) from table_error
 
 
-def _patch_qwen4_exp_rest(modeling):
-    indexer_cls = getattr(modeling, "Qwen4ExpTextQSAIndexer", None)
-    if indexer_cls is not None:
+def _indexer_selects_topk(modeling):
+    """transformers >= 5.26: the QSA indexer returns top-k block indices for `build_attention_mask_from_topk`, over a
+    compressed-key cache, not the selection mask the fast indexer and sparse attention paths re-implement."""
+    return hasattr(modeling, "select_compression_indices")
+
+
+def _patch_qwen4_exp_rest(modeling, prefix="Qwen4Exp"):
+    global _reference_attention_forward, _reference_ple_forward, _reference_qwen4_moe_ple_forward
+    moe = prefix == "Qwen4Moe"
+    indexer_cls = getattr(modeling, f"{prefix}TextQSAIndexer", None)
+    # qwen4_moe ships (5.26) with the top-k indexer only.
+    topk_indexer = moe or _indexer_selects_topk(modeling)
+    if indexer_cls is not None and not topk_indexer:
         # The kill switch drops the fast within-budget path but keeps the filled-slot guard.
         wanted = qwen4_exp_qsa_indexer_forward if _fast_qsa_enabled() else qwen4_exp_qsa_indexer_forward_guarded
         current = indexer_cls.forward
@@ -735,12 +785,12 @@ def _patch_qwen4_exp_rest(modeling):
                 indexer_cls.forward = wanted
         except Exception as e:
             if UNSLOTH_ENABLE_LOGGING:
-                logger.warning(f"Unsloth: Could not patch Qwen4ExpTextQSAIndexer.forward: {e}")
+                logger.warning(f"Unsloth: Could not patch {prefix}TextQSAIndexer.forward: {e}")
 
-    global _reference_attention_forward
-    attention_cls = getattr(modeling, "Qwen4ExpTextAttention", None)
+    attention_cls = getattr(modeling, f"{prefix}TextAttention", None)
     if (
         attention_cls is not None
+        and not topk_indexer
         and _sparse_attn_enabled()
         and attention_cls.forward is not qwen4_exp_attention_forward
         and _is_transformers_indexer_forward(attention_cls.forward)
@@ -751,29 +801,31 @@ def _patch_qwen4_exp_rest(modeling):
             attention_cls.forward = qwen4_exp_attention_forward
         except Exception as e:
             if UNSLOTH_ENABLE_LOGGING:
-                logger.warning(f"Unsloth: Could not patch Qwen4ExpTextAttention.forward: {e}")
+                logger.warning(f"Unsloth: Could not patch {prefix}TextAttention.forward: {e}")
 
-    global _reference_ple_forward
-    ple_cls = getattr(modeling, "Qwen4ExpTextPLELayer", None)
+    ple_cls = getattr(modeling, f"{prefix}TextPLELayer", None)
     if (
         ple_cls is not None
         and ple_cls.forward is not qwen4_exp_ple_layer_forward
         and _is_transformers_indexer_forward(ple_cls.forward)
     ):
         try:
-            _reference_ple_forward = ple_cls.forward
+            if moe:
+                _reference_qwen4_moe_ple_forward = _without_unset_kernel_funcs(ple_cls.forward)
+            else:
+                _reference_ple_forward = _without_unset_kernel_funcs(ple_cls.forward)
             ple_cls.forward = qwen4_exp_ple_layer_forward
         except Exception as e:
             if UNSLOTH_ENABLE_LOGGING:
-                logger.warning(f"Unsloth: Could not patch Qwen4ExpTextPLELayer.forward: {e}")
+                logger.warning(f"Unsloth: Could not patch {prefix}TextPLELayer.forward: {e}")
     try:
-        patch_qwen4_exp_ple_dynamic_conv(modeling)
+        patch_qwen4_exp_ple_dynamic_conv(modeling, prefix)
     except Exception as e:
         if UNSLOTH_ENABLE_LOGGING:
-            logger.warning(f"Unsloth: Could not patch Qwen4ExpTextPLELayer's short conv: {e}")
+            logger.warning(f"Unsloth: Could not patch {prefix}TextPLELayer's short conv: {e}")
 
-    experts_cls = getattr(modeling, "Qwen4ExpTextExperts", None)
-    block_cls = getattr(modeling, "Qwen4ExpTextSparseMoeBlock", None)
+    experts_cls = getattr(modeling, f"{prefix}TextExperts", None)
+    block_cls = getattr(modeling, f"{prefix}TextSparseMoeBlock", None)
     if experts_cls is None or block_cls is None:
         return
     try:
@@ -797,7 +849,7 @@ def _patch_qwen4_exp_rest(modeling):
         )
     except Exception as e:
         if UNSLOTH_ENABLE_LOGGING:
-            logger.warning(f"Unsloth: Could not patch Qwen4Exp MoE: {e}")
+            logger.warning(f"Unsloth: Could not patch {prefix} MoE: {e}")
 
 
 TEMPORARY_PATCHES.append(patch_qwen4_exp)
