@@ -2584,10 +2584,7 @@ class _ForwardOrder(list):
         self.forward_id = forward_id
         self.backward_started = False
         self.counted = False
-        # (storage, address, offset, shape, stride, dtype, version) -> (StorageWeakRef, weakref to the record holding the
-        # host copy): a tensor several checkpoints save (cross-attention states, encoder outputs, a KV shared
-        # by later layers) is copied to the host once per forward.
-        self.host_copies = {}
+        self.host_copies = {}  # _host_copy_key -> (StorageWeakRef, weakref to the record holding the host copy)
 pass
 
 
@@ -2813,14 +2810,14 @@ class NonReentrantActivationOffloader:
     pass
 
     def _host_copy_key(self, x):
-        """Identity of x's bytes in this forward: same storage, address, view and version as an earlier pack.
-        None turns sharing off for x (UNSLOTH_GC_OFFLOAD_SHARE=0, no version counter, no storage)."""
+        """Identity of x's bytes in this forward, or None (sharing off, no version counter or storage)."""
         if not _offload_share_enabled(): return None
         try:
             ref = StorageWeakRef(x.untyped_storage())
-            version = x._version
+            # Lazy conj / neg views alias the same bytes with other values.
             return (
-                ref.cdata, x.data_ptr(), x.storage_offset(), tuple(x.shape), tuple(x.stride()), x.dtype, version,
+                ref.cdata, x.data_ptr(), x.storage_offset(), tuple(x.shape), tuple(x.stride()), x.dtype, x._version,
+                x.is_conj(), x.is_neg(),
             ), ref
         except Exception:
             return None

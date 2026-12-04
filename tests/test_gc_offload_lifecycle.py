@@ -891,3 +891,15 @@ def test_share_kill_switch_copies_every_save(G, fake, monkeypatch):
     offloader = fake()
     _assert_same(_cross_run(layers, h0, enc0, offloader.hooks), ref)
     assert offloader.stats["shared"] == 0 and offloader.stats["offloaded"] == 8, offloader.stats
+
+
+@pytest.mark.parametrize("view", ["neg", "conj"])
+def test_lazy_neg_and_conj_views_never_share(G, fake, view):
+    x = _input("cpu", 4, 16, seed = 1) * 1.0
+    if view == "conj": x = torch.complex(x, x * 2.0)
+    other = torch._neg_view(x) if view == "neg" else x.conj()
+    offloader = fake()
+    offloader.begin_forward()
+    first = offloader.pack(x)
+    assert offloader.pack(other).host is not first.host
+    assert torch.equal(offloader.unpack(offloader.pack(other)), other)
