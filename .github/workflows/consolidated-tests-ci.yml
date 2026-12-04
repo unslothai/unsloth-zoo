@@ -447,6 +447,7 @@ jobs:
         # test_cpu_get_peft_model_lora_dtype: CPU get_peft_model(lora_dtype = torch.bfloat16) trains bf16 adapters with stochastically rounded AdamW updates; refused with rounding off, float32 adapters on a float32 model or under an optimizer that cannot round stochastically.
         # test_cpu_rollout_bf16_weight_cache: CPU train-mode rollouts of float32 weights under bf16 autocast cast each projection to bf16 once, same tokens.
         # test_cpu_growable_kv: CPU generate appends KV in place (no per-token torch.cat of the whole cache), same greedy / sampled tokens; sliding, hybrid and beam keep the stock cache.
+        # test_cpu_merged_checkpoint_dtype: CPU merged_16bit saves of float32 weights keep a bf16 / fp16 checkpoint's dtype (bf16 values past 65504 survive on CPUs without native bf16); fp32 checkpoints keep the host's 16-bit dtype.
         # test_xpu_empty_cache_arms: gradient checkpointing buffers and patch_model_and_tokenizer release cached memory through torch.xpu on XPU.
         # One pytest process per group: MLX export shims replace sys.modules globally,
         # and the security network blocker would break the advisory PyPI test.
@@ -581,6 +582,7 @@ jobs:
               tests/test_output_collector_compile.py \
               tests/test_cpu_loader_prequantized_checkpoint.py \
               tests/test_cpu_full_finetuning_precision.py \
+              tests/test_cpu_merged_checkpoint_dtype.py \
               tests/test_fp8_partial_block_dequant.py \
               tests/test_block_swap_layer_major.py \
               tests/test_block_swap_layer_major_moe.py \

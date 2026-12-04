@@ -1384,6 +1384,8 @@ class FastCPUModel:
                 use_4bit, skipped_4bit = False, "bnb_load_failed"
                 model = AutoModelForCausalLM.from_pretrained(model_name, **load_kwargs, **kwargs)
         _drop_reverse_fp8_conversions(model)
+        model._unsloth_cpu_checkpoint_dtype = _checkpoint_dtype(model_name, token = token, revision = revision,
+                                                                trust_remote_code = trust_remote_code, **probe_kwargs)
         # The load may import a modeling module for the first time (Unsloth's native DeepSeek-V4.1 is imported
         # lazily): its device-independent patches (checkpoint replay, config aliases) apply only once it exists.
         from . import runtime as _runtime
@@ -1935,6 +1937,15 @@ def _unpack_encoding_generate(generate):
     return wrapper
 
 
+def _merged_16bit_dtype(model):
+    """merged_16bit's dtype for float32 weights: the checkpoint's own 16-bit dtype, as the GPU merge keeps it, else
+    bfloat16 where it is native. Not float16 for a bfloat16 checkpoint: past 65504 its values become inf."""
+    dtype = getattr(model, "_unsloth_cpu_checkpoint_dtype", None)
+    if dtype in (torch.bfloat16, torch.float16):
+        return dtype
+    return torch.bfloat16 if cpu_bf16_supported() else torch.float16
+
+
 def _merged_copy(model, save_method):
     if save_method == "lora":
         return model, True
@@ -1942,7 +1953,7 @@ def _merged_copy(model, save_method):
         # Full finetuning: nothing to merge, but merged_16bit still means 16-bit weights on disk.
         if save_method == "merged_16bit" and getattr(model, "dtype", None) == torch.float32:
             import copy
-            model = copy.deepcopy(model).to(torch.bfloat16 if cpu_bf16_supported() else torch.float16)
+            model = copy.deepcopy(model).to(_merged_16bit_dtype(model))
         return model, False
     if getattr(getattr(model, "config", None), "quantization_config", None) is not None or any(
         type(m).__name__ == "Linear4bit" for m in model.modules()
@@ -1959,7 +1970,7 @@ def _merged_copy(model, save_method):
             module.weight.data = module.weight.data.float()
     merged = merged.merge_and_unload()
     if save_method == "merged_16bit" and merged.dtype == torch.float32:
-        merged = merged.to(torch.bfloat16 if cpu_bf16_supported() else torch.float16)
+        merged = merged.to(_merged_16bit_dtype(merged))
     return merged, False
 
 
@@ -2173,8 +2184,7 @@ def _stream_merged_save(model, save_directory, save_method, max_shard_size = Non
     lora = {name: module for name, module in hf.named_modules() if isinstance(module, LoraLayer)}
     bf16_stored = {name.replace(".base_layer", "") for name, module in hf.named_modules() if isinstance(module, Bf16StoredLinear)}
     model_dtype = hf.dtype
-    target = (torch.bfloat16 if cpu_bf16_supported() else torch.float16) \
-        if save_method == "merged_16bit" and model_dtype == torch.float32 else None
+    target = _merged_16bit_dtype(hf) if save_method == "merged_16bit" and model_dtype == torch.float32 else None
     # bf16-stored frozen weights are upcast to fp32 first, as the copying path does (unrounded merge / GGUF staging).
     shared = {}
     for name, module in hf.named_parameters(remove_duplicate = False):

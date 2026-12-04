@@ -1,0 +1,123 @@
+# Unsloth Zoo - Utilities for Unsloth
+# Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as published
+# by the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+"""CPU merged_16bit saves of float32 weights are written in the checkpoint's own 16-bit dtype, as on GPU: a bfloat16
+checkpoint trained in float32 on a CPU without native bfloat16 stays bfloat16 (float16 turned values past 65504 into
+inf, and Gemma-3 then generated NaN logits). Float32 checkpoints keep bfloat16 where it is native, else float16.
+Every checkpoint is built locally: no hub access."""
+
+import glob
+import json
+import os
+
+import pytest
+import torch
+
+_RANK_VARS = ("LOCAL_WORLD_SIZE", "MPI_LOCALNRANKS", "OMPI_COMM_WORLD_LOCAL_SIZE", "MV2_COMM_WORLD_LOCAL_SIZE",
+              "WORLD_SIZE", "PMI_SIZE", "OMPI_COMM_WORLD_SIZE", "MV2_COMM_WORLD_SIZE")
+_EMBEDDING = "model.embed_tokens.weight"
+# LoRA or full finetuning, saved streamed from the live model or through the full merged copy (push_to_hub_merged's).
+_PATHS = ["lora-streamed", "lora-copied", "full-streamed", "full-copied"]
+
+
+def _write_checkpoint(path, dtype, sentinel):
+    from tokenizers import Tokenizer, models, pre_tokenizers
+    from transformers import PreTrainedTokenizerFast, Qwen3Config, Qwen3ForCausalLM
+
+    config = Qwen3Config(
+        vocab_size = 128, hidden_size = 32, intermediate_size = 64, num_hidden_layers = 2, num_attention_heads = 2,
+        num_key_value_heads = 1, head_dim = 16, max_position_embeddings = 64, tie_word_embeddings = True,
+    )
+    torch.manual_seed(0)
+    model = Qwen3ForCausalLM(config).to(dtype)
+    with torch.no_grad():
+        model.get_input_embeddings().weight[0, 0] = sentinel
+    model.save_pretrained(path)
+    vocab = {"<unk>": 0, "<eos>": 1, **{f"t{i}": i for i in range(2, 128)}}
+    tokenizer = Tokenizer(models.WordLevel(vocab, unk_token = "<unk>"))
+    tokenizer.pre_tokenizer = pre_tokenizers.Whitespace()
+    PreTrainedTokenizerFast(tokenizer_object = tokenizer, unk_token = "<unk>", eos_token = "<eos>").save_pretrained(path)
+    return str(path)
+
+
+@pytest.fixture(autouse = True)
+def _single_process_plenty_of_ram(monkeypatch):
+    from unsloth_zoo.cpu import loader
+    for name in _RANK_VARS:
+        monkeypatch.delenv(name, raising = False)
+    monkeypatch.setattr(loader, "available_ram", lambda: 1024 ** 4)
+
+
+def _host(monkeypatch, native_bf16):
+    from unsloth_zoo.cpu import loader
+    monkeypatch.setattr(loader, "cpu_bf16_supported", lambda: native_bf16)
+
+
+def _train_and_save(src, out, path, **load_kwargs):
+    from safetensors.torch import load_file
+    from unsloth_zoo.cpu.loader import FastCPUModel
+    model, tokenizer = FastCPUModel.from_pretrained(src, load_in_4bit = False, local_files_only = True,
+                                                    full_finetuning = path.startswith("full"), **load_kwargs)
+    assert model.dtype == torch.float32
+    if path.startswith("lora"):
+        model = FastCPUModel.get_peft_model(model, r = 4, target_modules = ["q_proj", "v_proj"],
+                                            use_gradient_checkpointing = False)
+    # safe_serialization = False skips the streamed save, so the merge goes through the full merged copy.
+    extra = {"safe_serialization": False} if path.endswith("copied") else {}
+    model.save_pretrained_merged(str(out), tokenizer, save_method = "merged_16bit", **extra)
+    with open(os.path.join(out, "config.json")) as f:
+        config = json.load(f)
+    tensors = {}
+    for file in glob.glob(os.path.join(out, "*.safetensors")):
+        tensors.update(load_file(file))
+    for file in glob.glob(os.path.join(out, "*.bin")):
+        tensors.update(torch.load(file, weights_only = True))
+    assert tensors
+    return config.get("dtype") or config.get("torch_dtype"), tensors
+
+
+@pytest.mark.parametrize("path", _PATHS)
+def test_bfloat16_checkpoint_saves_bfloat16_without_native_bfloat16(tmp_path, monkeypatch, path):
+    _host(monkeypatch, False)
+    src = _write_checkpoint(tmp_path / "src", torch.bfloat16, sentinel = 70000.0)
+    dtype, tensors = _train_and_save(src, tmp_path / "out", path)
+    assert dtype == "bfloat16"
+    assert {t.dtype for t in tensors.values()} == {torch.bfloat16}
+    # Past float16's 65504: bfloat16 holds it as 70144, float16 as inf.
+    assert tensors[_EMBEDDING][0, 0].item() == 70144.0
+
+
+@pytest.mark.parametrize("path", _PATHS)
+def test_float16_checkpoint_saves_float16_with_native_bfloat16(tmp_path, monkeypatch, path):
+    _host(monkeypatch, True)
+    src = _write_checkpoint(tmp_path / "src", torch.float16, sentinel = 1 + 2 ** -10)
+    # LoRA on a native-bf16 CPU loads bfloat16 unless float32 is asked for.
+    extra = {} if path.startswith("full") else {"dtype": torch.float32}
+    dtype, tensors = _train_and_save(src, tmp_path / "out", path, **extra)
+    assert dtype == "float16"
+    assert {t.dtype for t in tensors.values()} == {torch.float16}
+    # float16 keeps 1 + 2**-10, bfloat16 rounds it to 1.0.
+    assert tensors[_EMBEDDING][0, 0].item() == 1 + 2 ** -10
+
+
+@pytest.mark.parametrize("native_bf16, expected", [(False, torch.float16), (True, torch.bfloat16)])
+@pytest.mark.parametrize("path", _PATHS)
+def test_float32_checkpoint_takes_the_host_16bit_dtype(tmp_path, monkeypatch, path, native_bf16, expected):
+    _host(monkeypatch, native_bf16)
+    src = _write_checkpoint(tmp_path / "src", torch.float32, sentinel = 1.0)
+    dtype, tensors = _train_and_save(src, tmp_path / "out", path, dtype = torch.float32)
+    assert dtype == str(expected).split(".")[1]
+    assert {t.dtype for t in tensors.values()} == {expected}
