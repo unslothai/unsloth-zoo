@@ -103,10 +103,13 @@ def test_linux_intel_hybrid_pmu_counts_physical_p_cores(monkeypatch, tmp_path):
     monkeypatch.setattr(runtime, "_SYSFS_DEVICES", dev_root)
     monkeypatch.setattr(runtime.platform, "machine", lambda: "x86_64")
     monkeypatch.setattr(runtime, "_process_affinity", lambda: set(range(24)))
+    assert runtime.cpu_performance_cores() is None  # x86: off by default
+    monkeypatch.setenv("UNSLOTH_CPU_HYBRID_THREADS", "1")
     assert runtime.cpu_performance_cores() == 8
 
 
 def test_linux_intel_hybrid_masked_to_one_class(monkeypatch, tmp_path):
+    monkeypatch.setenv("UNSLOTH_CPU_HYBRID_THREADS", "1")
     # taskset onto the P cores only, or onto the E cores only: nothing to drop, keep the current fit
     assert _linux(monkeypatch, tmp_path, 24, machine = "x86_64", core = "0-15", atom = "16-23",
                   allowed = range(16)) is None
@@ -125,6 +128,7 @@ def test_linux_max_freq_tiers_on_arm(monkeypatch, tmp_path):
 
 
 def test_linux_max_freq_tiers_ignored_on_x86(monkeypatch, tmp_path):
+    monkeypatch.setenv("UNSLOTH_CPU_HYBRID_THREADS", "1")
     # Turbo Boost Max 3.0 favoured cores read higher on a one-class part
     freq = lambda c: 5800000 if c < 2 else 4400000  # noqa: E731
     assert _linux(monkeypatch, tmp_path, 24, machine = "x86_64", max_freq = freq) is None
@@ -159,15 +163,27 @@ def test_windows_record_parse():
 
 @pytest.mark.parametrize("classes, expected", [
     ([0] * 10 + [1] * 10, 10),        # Windows on Arm, RTX Spark N1X: 10 + 10
-    ([1] * 8 + [0] * 16, 8),          # i9-13900K: 8 P + 16 E
-    ([2] * 6 + [1] * 8 + [0] * 2, 6), # Meteor Lake H: P, E, LP E
+    ([1] * 4 + [0] * 4, 4),           # 4 big + 4 little
+    ([2] * 6 + [1] * 8 + [0] * 2, 6), # three classes
     ([0] * 16, None),                 # one class
-    ([1] * 2 + [0] * 8, None),        # 2 P + 8 E laptop: below the minimum, every core stays
+    ([1] * 2 + [0] * 8, None),        # 2 fast cores: below the minimum, every core stays
     (None, None),                     # API unavailable
 ])
 def test_windows_efficiency_classes(monkeypatch, classes, expected):
     monkeypatch.setattr(runtime.sys, "platform", "win32")
+    monkeypatch.setattr(runtime.platform, "machine", lambda: "ARM64")
     monkeypatch.setattr(runtime, "_windows_core_classes", lambda: classes)
+    assert runtime.cpu_performance_cores() == expected
+
+
+@pytest.mark.parametrize("env, expected", [(None, None), ("1", 8), ("0", None)])
+def test_windows_x86_hybrid_opt_in_only(monkeypatch, env, expected):
+    # i9-13900K / 13900KS: 8 P + 16 E
+    if env is not None:
+        monkeypatch.setenv("UNSLOTH_CPU_HYBRID_THREADS", env)
+    monkeypatch.setattr(runtime.sys, "platform", "win32")
+    monkeypatch.setattr(runtime.platform, "machine", lambda: "AMD64")
+    monkeypatch.setattr(runtime, "_windows_core_classes", lambda: [1] * 8 + [0] * 16)
     assert runtime.cpu_performance_cores() == expected
 
 
@@ -175,26 +191,30 @@ def test_windows_api_error_is_not_hybrid(monkeypatch):
     def boom():
         raise OSError("no kernel32")
     monkeypatch.setattr(runtime.sys, "platform", "win32")
+    monkeypatch.setattr(runtime.platform, "machine", lambda: "ARM64")
     monkeypatch.setattr(runtime, "_windows_core_classes", boom)
     assert runtime.cpu_performance_cores() is None
 
 
 # macOS
 
+@pytest.mark.parametrize("machine", ["arm64", "x86_64"])
 @pytest.mark.parametrize("sysctl, expected", [
     ({"hw.nperflevels": 2, "hw.perflevel0.physicalcpu": 6}, 6),    # M5 Max: 6 + 12
     ({"hw.nperflevels": 2, "hw.perflevel0.physicalcpu": 12}, 12),  # M4 Max: 12 + 4
     ({"hw.nperflevels": 1, "hw.perflevel0.physicalcpu": 8}, None), # one level (VM)
     ({}, None),
 ])
-def test_macos_perflevel0(monkeypatch, sysctl, expected):
+def test_macos_perflevel0(monkeypatch, sysctl, expected, machine):
     monkeypatch.setattr(runtime.sys, "platform", "darwin")
+    monkeypatch.setattr(runtime.platform, "machine", lambda: machine)  # Rosetta python reports x86_64
     monkeypatch.setattr(runtime, "_darwin_sysctl_int", lambda name: sysctl.get(name))
     assert runtime.cpu_performance_cores() == expected
 
 
 def test_kill_switch(monkeypatch):
     monkeypatch.setattr(runtime.sys, "platform", "win32")
+    monkeypatch.setattr(runtime.platform, "machine", lambda: "ARM64")
     monkeypatch.setattr(runtime, "_windows_core_classes", lambda: [0] * 10 + [1] * 10)
     assert runtime.cpu_performance_cores() == 10
     for off in ("0", "false", "off"):
@@ -270,3 +290,43 @@ def test_fit_hybrid_never_raises_a_smaller_pool(monkeypatch):
 ])
 def test_fit_hybrid_respects_user_settings(monkeypatch, env, expected):
     assert _fit(monkeypatch, "win32", 20, 10, env = env) == expected
+
+
+@pytest.mark.parametrize("env, expected", [
+    (None, (16, "physical cores, capped at 16")),  # same as before hybrid detection
+    ("1", (8, "performance cores of a hybrid CPU")),
+])
+def test_fit_linux_x86_hybrid_keeps_physical_cores(monkeypatch, tmp_path, env, expected):
+    # i9-13900KS: 8 P cores with SMT (CPUs 0-15) + 16 E cores (16-31) = 24 physical cores, torch's default
+    cpu_root, dev_root = _sysfs(tmp_path, 32, core = "0-15", atom = "16-31")
+    for c in range(32):
+        (tmp_path / "cpu" / f"cpu{c}" / "topology" / "core_id").write_text(f"{c // 2 if c < 16 else c - 8}\n")
+    if env is not None:
+        monkeypatch.setenv("UNSLOTH_CPU_HYBRID_THREADS", env)
+    monkeypatch.setattr(runtime.sys, "platform", "linux")
+    monkeypatch.setattr(runtime, "_SYSFS_CPU", cpu_root)
+    monkeypatch.setattr(runtime, "_SYSFS_DEVICES", dev_root)
+    monkeypatch.setattr(runtime.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(runtime, "_process_affinity", lambda: set(range(32)))
+    monkeypatch.setattr(runtime, "cpu_compute_cores", lambda: 24)
+    monkeypatch.setattr(runtime, "_cgroup_cpu_limit", lambda *a, **k: None)
+    monkeypatch.setattr(runtime, "_binding_narrowed_default", lambda current: False)
+    threads = [24]
+    monkeypatch.setattr(torch, "get_num_threads", lambda: threads[0])
+    monkeypatch.setattr(torch, "set_num_threads", lambda n: threads.__setitem__(0, n))
+    assert runtime.fit_cpu_threads() == expected
+    assert threads[0] == expected[0]
+
+
+@pytest.mark.parametrize("machine, expected", [
+    ("AMD64", (24, "default")),  # i9-13900KS keeps torch's 24 physical cores
+    ("ARM64", (8, "performance cores of a hybrid CPU")),
+])
+def test_fit_windows_hybrid_by_architecture(monkeypatch, machine, expected):
+    monkeypatch.setattr(runtime.sys, "platform", "win32")
+    monkeypatch.setattr(runtime.platform, "machine", lambda: machine)
+    monkeypatch.setattr(runtime, "_windows_core_classes", lambda: [1] * 8 + [0] * 16)
+    threads = [24]
+    monkeypatch.setattr(torch, "get_num_threads", lambda: threads[0])
+    monkeypatch.setattr(torch, "set_num_threads", lambda n: threads.__setitem__(0, n))
+    assert runtime.fit_cpu_threads() == expected
