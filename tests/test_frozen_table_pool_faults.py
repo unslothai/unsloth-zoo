@@ -34,14 +34,13 @@ pytestmark = pytest.mark.skipif(not hasattr(os, "pread"), reason = "no os.pread 
 from test_frozen_table_warm import table  # noqa: E402,F401  (fixture)
 
 
+@pytest.mark.skipif(not hasattr(os, "preadv"), reason = "the injected fault patches os.preadv")
 def test_pread_error_waits_for_sibling_chunks(table, monkeypatch):
     index, names, full = table
     monkeypatch.setenv("UNSLOTH_FROZEN_TABLE_WARM", "0")
     store = FrozenTableStore.from_checkpoint(index, {"weight": names}, mode = "disk", reader = "pread")
     store.pread_threads = 4
-    real = getattr(os, "preadv", None)
-    if real is None:
-        pytest.skip("no os.preadv")
+    real = os.preadv
     late, raised, first = [], threading.Event(), threading.Lock()
     state = {"failed": False}
 
@@ -51,7 +50,6 @@ def test_pread_error_waits_for_sibling_chunks(table, monkeypatch):
             state["failed"] = True
         if fail:
             raise OSError("injected read error")
-        # Siblings are still reading when the failing chunk's error surfaces.
         time.sleep(0.2)
         if raised.is_set():
             late.append(off)
@@ -98,7 +96,7 @@ def test_warm_worker_start_failure_falls_back_to_demand_reads(table, monkeypatch
             inflight["n"] += 1
         try:
             reading.set()
-            release.wait(0.3)   # still inside the read when the start failure is handled
+            release.wait(0.3)
             return real_pread(fd, n, off)
         finally:
             with lock:
