@@ -3883,9 +3883,7 @@ def grpo_score_centering_k(trainer, loss_kwargs, rollout_logps_as_old = False, k
     if not k:
         return 0
     reason = None
-    # Every setting the run still needs, so following the hint does not land on the next refusal: with
-    # UNSLOTH_VLLM_UNTRUNCATED_LOGPROBS=0 alone, truncated rollouts feeding the IS correction turn on
-    # kept-set scoring by default, which is refused too, and the IS correction also needs bypass mode.
+    # Hints name every setting still needed: UNTRUNCATED_LOGPROBS=0 alone lands on automatic kept-set scoring.
     is_correction = getattr(trainer, "use_vllm", False) and loss_kwargs.get("vllm_importance_sampling_correction", False)
     bypass_hint = "" if rollout_logps_as_old or not is_correction else " and UNSLOTH_GRPO_ROLLOUT_LOGPROBS_AS_OLD=1"
     if kept_set_scoring:
