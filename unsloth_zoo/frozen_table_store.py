@@ -74,7 +74,7 @@ import sys
 import threading
 import warnings
 import weakref
-from concurrent.futures import ThreadPoolExecutor, wait
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
@@ -1003,28 +1003,60 @@ class FrozenTableStore:
                 yield s, uniq[a:b] - s.row_start, a, b
 
     def _read_mmap(self, plane: _Plane, uniq: torch.Tensor, out: torch.Tensor):
-        tasks = []
         step = max(64, _READ_CHUNK_BYTES // max(1, plane.row_bytes))
-        for s, local, a, b in self._segments(plane, uniq):
+        segments = list(self._segments(plane, uniq))
+        n = min(self.read_threads, sum(-(-(b - a) // step) for _, _, a, b in segments))
+        if n <= 1 or (self.mode == "ram" and uniq.numel() <= step):
+            # Inline: one index_select per shard, no chunking.
+            for s, local, a, b in segments:
+                torch.index_select(s.view, 0, local, out=out[a:b])
+            return
+        tasks = []
+        for s, local, a, b in segments:
             for lo in range(0, b - a, step):
                 hi = min(lo + step, b - a)
                 tasks.append((s.view, local[lo:hi], out[a + lo: a + hi]))
-        n = min(self.read_threads, len(tasks))
-        if n <= 1 or (self.mode == "ram" and uniq.numel() <= step):
-            for view, ids, dst in tasks:
-                torch.index_select(view, 0, ids, out=dst)
-            return
         # numpy.take: single threaded and GIL free, so N workers fault N rows at once without each spawning an
         # OpenMP team (index_select here did: ~1000 threads); writing via numpy also skips inference-tensor checks.
-        def read(t):
-            np.take(t[0].numpy(), t[1].numpy(), axis=0, out=t[2].numpy())
+        # At most n readers (this thread plus n - 1 pool workers, whatever the shared pool's size) drain one task
+        # list. A task starts only under the lock while the list is open, so once this thread has drained it and
+        # seen no read in flight, no worker can write into ``out``: not one whose submit() raised after queueing
+        # (thread start failure), nor one that starts late. close() therefore never unmaps under a running read.
+        cond = threading.Condition()
+        pending = iter(tasks)
+        state = {"active": 0, "error": None}
 
-        # Join all reads, even after a failure, so close() never unmaps under a running read.
+        def drain():
+            while True:
+                with cond:
+                    task = None if state["error"] is not None else next(pending, None)
+                    if task is None:
+                        return
+                    state["active"] += 1
+                try:
+                    np.take(task[0].numpy(), task[1].numpy(), axis=0, out=task[2].numpy())
+                except BaseException as exception:
+                    with cond:
+                        if state["error"] is None:
+                            state["error"] = exception
+                finally:
+                    with cond:
+                        state["active"] -= 1
+                        cond.notify_all()
+
         pool = _read_pool(self.read_threads)
-        futures = [pool.submit(read, t) for t in tasks]
-        wait(futures)
-        for f in futures:
-            f.result()
+        for _ in range(n - 1):
+            try:
+                pool.submit(drain)
+            except RuntimeError:
+                break  # a worker could not start: this thread reads the rest
+        drain()
+        with cond:
+            while state["active"]:
+                cond.wait()
+            error = state["error"]
+        if error is not None:
+            raise error
 
     def _read_pread(self, plane: _Plane, uniq: torch.Tensor, out: torch.Tensor):
         rb = plane.row_bytes

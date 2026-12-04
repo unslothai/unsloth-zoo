@@ -20,6 +20,7 @@ import json
 import mmap
 import os
 import sys
+import threading
 
 import pytest
 import torch
@@ -1381,3 +1382,84 @@ def test_forked_child_gets_a_free_read_pool_lock(monkeypatch):
     finally:
         fts._READ_POOL_LOCK.release()
     assert os.waitpid(pid, 0)[1] == 0
+
+
+def _disk_store(tmp_path, monkeypatch, threads):
+    monkeypatch.setenv("UNSLOTH_FROZEN_TABLE_READ_THREADS", str(threads))
+    monkeypatch.setattr(fts, "_READ_CHUNK_BYTES", 1)  # 64-row tasks
+    full = torch.randn(4096, 40).to(torch.bfloat16)
+    index, names = _write_sharded(tmp_path, list(torch.split(full, [2048, 2048])))
+    store = FrozenTableStore.from_checkpoint(index, {"weight": names}, mode="disk", reader="mmap")
+    return store, store.planes["weight"], full
+
+
+def test_mmap_read_worker_start_failure_reads_inline_and_leaves_no_late_writer(tmp_path, monkeypatch):
+    # CPython queues a work item before starting its thread, so submit() can raise after the item became runnable.
+    store, plane, full = _disk_store(tmp_path, monkeypatch, 4)
+    queued = []
+
+    class FailingPool:
+        def submit(self, fn, *args):
+            queued.append((fn, args))
+            raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(fts, "_read_pool", lambda n: FailingPool())
+    ids = torch.arange(0, 4096, 3)
+    out = torch.empty((ids.numel(), plane.row_bytes), dtype=torch.uint8)
+    store._read_mmap(plane, ids, out)
+    assert torch.equal(out.view(torch.bfloat16), full[ids])
+    assert len(queued) == 1  # no more submits after a failed one
+    # The retry reuses the buffer; the queued item starting late must not write into it.
+    out.fill_(7)
+    for fn, args in queued:
+        fn(*args)
+    assert bool((out == 7).all())
+    store.close()
+
+
+def test_mmap_read_concurrency_never_exceeds_the_stores_thread_count(tmp_path, monkeypatch):
+    import time
+
+    fts._read_pool(8)  # an earlier store grew the shared pool
+    store, plane, full = _disk_store(tmp_path, monkeypatch, 2)
+    lock, live, peak = threading.Lock(), [0], [0]
+    real_take = fts.np.take
+
+    def take(*args, **kwargs):
+        with lock:
+            live[0] += 1
+            peak[0] = max(peak[0], live[0])
+        time.sleep(0.002)
+        try:
+            return real_take(*args, **kwargs)
+        finally:
+            with lock:
+                live[0] -= 1
+
+    monkeypatch.setattr(fts.np, "take", take)
+    ids = torch.arange(4096)
+    out = torch.empty((ids.numel(), plane.row_bytes), dtype=torch.uint8)
+    store._read_mmap(plane, ids, out)
+    assert torch.equal(out.view(torch.bfloat16), full[ids])
+    assert 1 <= peak[0] <= 2
+    store.close()
+
+
+def test_mmap_read_error_joins_every_reader_before_raising(tmp_path, monkeypatch):
+    store, plane, full = _disk_store(tmp_path, monkeypatch, 4)
+    real_take = fts.np.take
+    calls = [0]
+
+    def take(*args, **kwargs):
+        calls[0] += 1
+        if calls[0] == 3:
+            raise OSError("injected read failure")
+        return real_take(*args, **kwargs)
+
+    monkeypatch.setattr(fts.np, "take", take)
+    ids = torch.arange(4096)
+    out = torch.empty((ids.numel(), plane.row_bytes), dtype=torch.uint8)
+    with pytest.raises(OSError, match="injected"):
+        store._read_mmap(plane, ids, out)
+    monkeypatch.setattr(fts.np, "take", real_take)
+    store.close()
