@@ -173,9 +173,8 @@ def test_packed_lora_step_close_to_dense_with_the_lora_fold(monkeypatch, grouped
         assert torch.isfinite(got).all() and torch.isfinite(want).all(), name
         assert (got - want).abs().max() <= 2e-2 * want.abs().max(), name
     if folded["fold"] == 0:
-        # Device / shape / policy declined the fold (CPU, T4, H100, B200 defaults): the closeness above held, but
-        # this is not a fold result. Say so instead of passing as one.
-        pytest.skip(f"the dense LoRA fold declined on this device ({folded}); compared separated LoRA only")
+        # Fold declined (CPU, T4, H100, B200 defaults): closeness held but this is not a fold result.
+        pytest.skip(reason=f"the dense LoRA fold declined on this device ({folded}); compared separated LoRA only")
     assert folded["fold"] >= 2 and folded["backward"] >= 2, folded
 
 
