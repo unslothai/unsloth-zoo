@@ -7763,8 +7763,8 @@ _EXACT_VERIFY_CONTRACT = {
         "Qwen3_5BatchInvariantForward._linears": "1f44efb5714938af",
         "Qwen3_5BatchInvariantForward._layer": "f3f59ff9d0b68a50",
         "Qwen3_5BatchInvariantForward._model": "142df8a42c27c4f7",
-        # 0.7.5 stops the gradient on the routed indices, which inference never reads.
-        "Qwen3_5BatchInvariantForward._feed_forward": ("d1c424074fbf0c21", "b04b66c926777a23"),
+        # 0.7.5 stops the gradient on routed indices inference never reads; the third honours norm_topk_prob (False: top-k scores not renormalized).
+        "Qwen3_5BatchInvariantForward._feed_forward": ("d1c424074fbf0c21", "b04b66c926777a23", "ef3a6fe5803fffed"),
         "Qwen3_5BatchInvariantForward._switch_glu": "6aa1f4defb45f54a",
         "_target_verify_linear": "190517e318ba4d7b",
         # 0.7.9 also batches NVFP4 scaled linears, which are not affine, so the slices never take them.
@@ -10219,6 +10219,7 @@ def _exact_verify_class(base, name, *cache_key):
         projections = [getattr(mlp, name, None) for name in ("gate_proj", "up_proj", "down_proj")]
         # The routed object refuses projections it was not built for; only quantized, frozen ones reach it.
         if (experts is None or x.ndim != 3 or not getattr(_VERIFY_STATE, "serving", False)
+                or not getattr(feed_forward, "norm_topk_prob", True)
                 or any(getattr(p, "bits", None) is None or p.trainable_parameters() for p in projections)):
             return base._feed_forward(self, feed_forward, x)
 
