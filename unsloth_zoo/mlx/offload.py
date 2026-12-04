@@ -511,7 +511,9 @@ def _checkpoint_name(store, name):
     prefix = "language_model.model."
     if name.startswith(prefix):
         tail = name[len(prefix):]
-        for alternate in ("model.language_model." + tail, "model." + tail, "model." + tail.replace(".ngram_embedding.shards.", ".ngram_embedding.")):
+        hf_shards = re.sub(r"(^|\.)ngram_embedding\.shards\.(\d+)\.", r"\1ngram_embedding.shard_\2.", tail)
+        alternates = [layout + spelling for layout in ("model.language_model.", "model.", prefix) for spelling in (tail, hf_shards)]
+        for alternate in alternates + ["model." + tail.replace(".ngram_embedding.shards.", ".ngram_embedding.")]:
             if alternate in store.specs:
                 return alternate
     stacked = re.search(r"\.switch_mlp\.(gate_proj|up_proj|down_proj)\.(\w+)$", name)
@@ -1492,8 +1494,7 @@ def offload_experts(model, model_dir, fraction, *, cast_dtype = None):
 
 
 OFFLOAD_CONTEXT_STEP = 256
-# The PLE tables offload_ple can read back: mlx-vlm's n-gram shards.K and mlx-lm's per-head K (not HF's shard_K).
-_PLE_TENSOR = re.compile(r"\.embed_tokens_per_layer\.|\.ngram_embedding\.(?:shards\.)?\d+\.")
+_PLE_TENSOR = re.compile(r"\.embed_tokens_per_layer\.|\.ngram_embedding\.(?:shards\.|shard_)?\d+\.")
 # Tables mlx-vlm always reads row by row from the checkpoint, never resident: DeepSeek V4.1's Engram.
 _MAPPED_TENSORS = (".engram.embed.",)
 _EXPERT_TENSOR = re.compile(r"\.(?:switch_mlp|experts)\.(gate_proj|up_proj|down_proj|w1|w2|w3)\.(weight|scales|biases|bias|global_scale)$")
@@ -1545,14 +1546,17 @@ def offload_inventory(model_dir, dtype_bytes = None):
     load first; may count experts a loaded model keeps, never an MTP head's."""
     total = ple = 0
     layers = {}  # prefix -> [bytes, experts, quantized projections, global scales]
-    for name, shape, size in _tensors(model_dir, dtype_bytes):
+    tensors = list(_tensors(model_dir, dtype_bytes))
+    fp8_widened_at_load = tuple(n[: -len("weight_scale")] + "shard_" for n, _, _ in tensors
+                                if n.endswith(".ngram_embedding.weight_scale"))
+    for name, shape, size in tensors:
         if any(part in name for part in _MAPPED_TENSORS):
             continue
         total += size
         if name.startswith(("mtp.", "language_model.mtp.")):
             continue
         if _PLE_TENSOR.search(name):
-            ple += size
+            ple += 0 if name.startswith(fp8_widened_at_load) else size
             continue
         match = _EXPERT_TENSOR.search(name)
         apart = None if match is not None else _EXPERT_APART.search(name)

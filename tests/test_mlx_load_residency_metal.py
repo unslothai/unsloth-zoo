@@ -1527,8 +1527,8 @@ def test_offload_inventory(tmp_path):
     mx.save_safetensors(str(tmp_path / "extra.safetensors"), {
         "language_model.model.embed_tokens_per_layer.weight": table,
         "model.layers.1.ple_embedding.ngram_embedding.0.weight": table,  # mlx-lm's per-head n-gram table
-        # offload_ple cannot read Hugging Face's n-gram shards back, so they are not priced as offloadable
         "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight": table[:16],
+        **{f"model.language_model.layers.2.ple.ple_embedding.ngram_embedding.{k}": table[:16] for k in ("shard_0.weight", "weight_scale")},  # FP8
         "language_model.layers.1.engram.embed.weight": table,  # mlx-vlm maps it, never resident
         # the drafter head is never offloaded
         **{f"mtp.layers.0.switch_mlp.{p}.{f}": table for p in ("gate_proj", "up_proj", "down_proj") for f in ("weight", "scales")},
@@ -1537,7 +1537,7 @@ def test_offload_inventory(tmp_path):
     (tmp_path / "config.json").write_text(json.dumps(config))
     inventory = offload_inventory(str(tmp_path))
     assert inventory == {
-        "total_bytes": experts + 8 * table.nbytes + table[:16].nbytes, "ple_bytes": 2 * table.nbytes, "expert_bytes": experts,
+        "total_bytes": experts + 8 * table.nbytes + 3 * table[:16].nbytes, "ple_bytes": 2 * table.nbytes + table[:16].nbytes, "expert_bytes": experts,
         "expert_floor_bytes": experts * 8 // 64, "experts_per_layer": 64, "expert_layer_bytes": experts,
         "ple": None, "experts": None,
     }
@@ -1545,7 +1545,7 @@ def test_offload_inventory(tmp_path):
     # Loaded at four bytes an element, floating-point tensors (bf16 here) double; packed weights do not.
     widened = sum(v.size * 4 if mx.issubdtype(v.dtype, mx.floating) else v.nbytes for _, v in tree_flatten(lazy.parameters()))
     inventory = offload_inventory(str(tmp_path), 4)
-    assert (inventory["ple_bytes"], inventory["expert_bytes"]) == (4 * table.nbytes, widened) and widened > experts
+    assert (inventory["ple_bytes"], inventory["expert_bytes"]) == (5 * table.nbytes, widened) and widened > experts
 
     (tmp_path / "config.json").write_text("{}")
     assert offload_inventory(str(tmp_path))["experts"] == "its routing top-k is unknown"
