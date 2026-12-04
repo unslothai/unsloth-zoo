@@ -81,7 +81,7 @@ def _identical(a, b, nan_payload_may_differ = False):
 def _plain_qwen4(width, dtype = mx.bfloat16, quantization = (4, 32), shared_gate = (8, 64), shared = None, router = (8, 64), down = None, **config):
     from mlx_vlm.models.qwen4_exp.language import Qwen4ExpSparseMoeBlock
     if fusion._plain_moe_kernels() is None:
-        pytest.skip("plain MoE kernels require the supported M3 Metal runtime")
+        pytest.skip("plain MoE kernels require MLX 0.32.5 on a supported Apple GPU")
     mx.random.seed(21)
     args = SimpleNamespace(hidden_size = 512, moe_intermediate_size = width, shared_expert_intermediate_size = width,
                            num_experts = 512, num_experts_per_tok = 10, norm_topk_prob = True)
@@ -154,6 +154,25 @@ def test_plain_moe_qwen4_reuses_a_settled_check_in_a_later_scope(rows, matches, 
         patch.setattr(mx, "default_device", lambda: mx.Device(mx.cpu))   # a native graph on another device rounds its own way
         _equal((experts.verify if rows > 1 else experts.plain)(block, x, lambda: reference), reference)
         assert checks == [matches, matches]
+
+
+@pytest.mark.parametrize("rows", [1, 3])
+def test_plain_moe_qwen4_runs_on_tensor_unit_gpus(rows, monkeypatch):
+    block, x = _plain_qwen4(256), mx.ones((1, rows, 512), mx.bfloat16)
+    reference = mx.concatenate([block(x[:, i:i + 1]) for i in range(rows)], axis = 1)
+    mx.eval(reference)
+    monkeypatch.setattr(fusion, "_simd_matrix_gpu", lambda: False)
+    fusion._plain_moe_kernels.cache_clear()
+    try:
+        with fusion.inference_scopes(block):
+            experts = block._unsloth_moe_routed
+            for p in (experts.mlp.gate_proj, experts.mlp.up_proj, experts.mlp.down_proj):   # as the tensor-unit swap does
+                p.__class__ = type("Swapped", (type(p),), {"_unsloth_nax_qmm_native": fusion._native_type(p)})
+            _equal((experts.verify if rows > 1 else experts.plain)(block, x, lambda: reference), reference)
+            plan = experts.verify_plans[rows] if rows > 1 else experts.plain_plan
+            assert plan is not None and plan.verdict is True
+    finally:
+        fusion._plain_moe_kernels.cache_clear()
 
 
 def test_verify_moe_qwen4_refuses_strided_native_router():

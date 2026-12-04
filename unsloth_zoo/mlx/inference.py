@@ -5483,7 +5483,7 @@ METAL_FUNC void plain_qmv(const device T* x, const device uint* w, Scales scales
 @functools.cache
 def _plain_moe_kernels(rows = False):
     if (mx.__version__ != "0.32.5" or not mx.metal.is_available()
-            or not _simd_matrix_gpu()):
+            or nax._gpu_generation() is None):
         return None
     try:
         seen = set()
@@ -6064,7 +6064,7 @@ def _plain_moe_plan(block, experts, rows = 1):
     router = block.gate
     router_quant = isinstance(router, nn.QuantizedLinear)
     router_linear = isinstance(router, nn.Linear) and not router_quant
-    if (any(type(p) is not experts.projection_type for p in projections[:3])
+    if (any(_native_type(p) is not experts.projection_type for p in projections[:3])
             or any(not isinstance(p, nn.QuantizedLinear) or (_stock_call(p, rows) is not nn.QuantizedLinear.__call__
                    and _stock_call(p, rows) not in _ONE_ROW_STOCK_CALLS) for p in dense_quant)
             or not (router_quant or router_linear)
