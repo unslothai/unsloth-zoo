@@ -36,11 +36,12 @@ import struct
 import sys
 import textwrap
 from contextlib import ExitStack, contextmanager, nullcontext
+from dataclasses import dataclass
 from pathlib import Path
 from threading import RLock, local
 from types import FunctionType, ModuleType
 from typing import Callable, NamedTuple
-from weakref import ref
+from weakref import finalize, ref
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -7895,15 +7896,71 @@ _QWEN4_TAPS_CONTRACT = {"mlx_vlm.models.qwen4_exp.language": {"Qwen4ExpModel.__c
 
 class _LayerTaps(NamedTuple):
     slots: dict
-    mixer: object
+    reads: list
     hidden: list
 
 
-class _TapRequest(NamedTuple):
+@dataclass(slots = True)
+class _TapRequest:
     language: ref
     layer_ids: tuple
     owner: ref
     outer: "_TapRequest | None"
+    read: str
+    recording: dict
+    recorded: list
+    released: bool = False
+
+
+def _tap_reads(language_model, layer_ids, read):
+    """(layer, module reading its tap) in layer order: "mixer" is mlx-vlm's final mixer; "next" the next layer's attention read."""
+    layers, mixer = language_model.model.layers, language_model.model.hyper_connection_mixer
+    return [(i, layers[i + 1].attn_hyper_connection if read == "next" and i + 1 < len(layers) else mixer)
+            for i in sorted(set(layer_ids))]
+
+
+@functools.cache
+def _tap_recording_class(base):
+    def __call__(self, hidden_states, *args, **kwargs):
+        request = _live_tap_request()
+        if request is not None and (slot := request.recording.get(id(self))) is not None:
+            request.recorded[slot] = self.attn_hyper_connection(hidden_states)[0]
+        return base.__call__(self, hidden_states, *args, **kwargs)
+
+    return type(base.__name__, (base,), {"__call__": __call__, "_unsloth_tap_recording_native": base})
+
+
+def _hold_tap_recording(layers, hold):
+    with _VERIFY_LOCK:
+        for layer in layers:
+            held = vars(layer).pop("_unsloth_tap_recording", 0) + (1 if hold else -1)
+            if hold and held == 1:
+                layer.__class__ = _tap_recording_class(type(layer))
+            elif not held:
+                layer.__class__ = type(layer)._unsloth_tap_recording_native
+            if held:
+                vars(layer)["_unsloth_tap_recording"] = held
+
+
+def _live_tap_request():
+    """This thread's innermost unreleased request: a released one gives way to the one it nests in."""
+    request = getattr(_VERIFY_STATE, "tap_request", None)
+    while request is not None and request.released:
+        request = request.outer
+    return request
+
+
+def _release_tap_request(request):
+    with _VERIFY_LOCK:
+        if not request.released and request.recording and (language := request.language()) is not None:
+            _hold_tap_recording([layer for layer in language.model.layers if id(layer) in request.recording], False)
+        request.released, request.recorded[:] = True, [None] * len(request.recorded)
+
+
+def _drop_tap_requests(request, kept = ()):
+    while request is not None and not any(request is held for held in kept):
+        _release_tap_request(request)
+        request = request.outer
 
 
 def layer_taps_served(language_model) -> bool:
@@ -7919,36 +7976,64 @@ def layer_taps_served(language_model) -> bool:
     return False
 
 
-def request_layer_taps(language_model, layer_ids, owner) -> None:
+def request_layer_taps(language_model, layer_ids, owner, read = "mixer") -> None:
     """Until `release_layer_taps(owner)` or `owner` dies, this thread's one-row calls of `language_model`, whose captures
-    mlx-vlm's batch-invariant forward drops, return the taps of `layer_ids` as their hidden states."""
-    _VERIFY_STATE.tap_request = _TapRequest(ref(language_model), tuple(layer_ids), ref(owner), getattr(_VERIFY_STATE, "tap_request", None))
+    mlx-vlm's batch-invariant forward drops, return the taps of `layer_ids` as their hidden states, and its standard
+    forward records the taps `recorded_layer_taps` returns."""
+    recording = {}
+    # Outside the verify scopes decode reads mlx-vlm's captures, so the whole prefill keeps them too.
+    read = read if layer_taps_served(language_model) else "mixer"
+    if read != "mixer":
+        layers, mixer = language_model.model.layers, language_model.model.hyper_connection_mixer
+        recording = {id(layers[i + 1]): n for n, (i, module) in enumerate(_tap_reads(language_model, layer_ids, read)) if module is not mixer}
+        _hold_tap_recording([layer for layer in layers if id(layer) in recording], True)
+    request = _TapRequest(ref(language_model), tuple(layer_ids), ref(owner), getattr(_VERIFY_STATE, "tap_request", None),
+                          read, recording, [None] * len(set(layer_ids)))
+    finalize(owner, _release_tap_request, request)   # also when no scope on its thread drops it
+    _VERIFY_STATE.tap_request = request
 
 
 def release_layer_taps(owner) -> None:
-    request = getattr(_VERIFY_STATE, "tap_request", None)
-    while request is not None and request.owner() in (owner, None):
+    request = top = getattr(_VERIFY_STATE, "tap_request", None)
+    while request is not None and (request.released or request.owner() is owner):
         request = request.outer
+    _drop_tap_requests(top, (request,))
     _VERIFY_STATE.tap_request = request
+
+
+def recorded_layer_taps(owner, captured):
+    """`owner`'s taps recorded by the standard forward since the last call, the rest from `captured`; None if any is missing."""
+    request = _live_tap_request()
+    if request is None or request.owner() is not owner or not request.recording:
+        return None
+    recorded, request.recorded[:] = list(request.recorded), [None] * len(request.recorded)
+    if len(captured or ()) != len(recorded) or any(recorded[n] is None or recorded[n].shape != captured[n].shape
+                                                   for n in request.recording.values()):
+        return None
+    return [tap if tap is not None else native for tap, native in zip(recorded, captured)]
 
 
 @contextmanager
 def layer_tap_requests():
     """Drops the requests made inside, so a prefill that raised before its finish leaves none behind."""
-    outer = getattr(_VERIFY_STATE, "tap_request", None)
+    outer = entered = getattr(_VERIFY_STATE, "tap_request", None)
+    kept = []
+    while entered is not None:
+        kept.append(entered)
+        entered = entered.outer
     try:
         yield
     finally:
+        _drop_tap_requests(getattr(_VERIFY_STATE, "tap_request", None), kept)
         _VERIFY_STATE.tap_request = outer
 
 
 @contextmanager
-def layer_taps(language_model, layer_ids):
-    """Yields one entry per `layer_ids` layer, in layer order, filled by a batch-invariant forward run inside the verify scopes with
-    what mlx-vlm's capture gives for it; entries of layers no such forward ran stay None."""
-    layers, model = language_model.model.layers, language_model.model
-    ordered = sorted(set(layer_ids))   # mlx-vlm captures in the model's layer order, whatever order they were asked in
-    taps = _LayerTaps({id(layers[i]): n for n, i in enumerate(ordered)}, model.hyper_connection_mixer, [None] * len(ordered))
+def layer_taps(language_model, layer_ids, read = "mixer"):
+    """Yields one entry per `layer_ids` layer, in layer order (as mlx-vlm captures), filled with its `read` tap by a
+    batch-invariant forward run inside the verify scopes; entries of layers no such forward ran stay None."""
+    layers, reads = language_model.model.layers, _tap_reads(language_model, layer_ids, read)
+    taps = _LayerTaps({id(layers[i]): n for n, (i, _) in enumerate(reads)}, [module for _, module in reads], [None] * len(reads))
     outer = getattr(_VERIFY_STATE, "layer_taps", None)
     _VERIFY_STATE.layer_taps = taps
     try:
@@ -10327,7 +10412,8 @@ def _exact_verify_class(base, name, *cache_key):
             hidden = (layer_body or base._layer)(self, layer, hidden, *args)
             taps = getattr(_VERIFY_STATE, "layer_taps", None)
             if taps is not None and (slot := taps.slots.get(id(layer))) is not None:
-                taps.hidden[slot] = self._hyper_connection(taps.mixer, hidden)
+                read = self._hyper_connection(taps.reads[slot], hidden)
+                taps.hidden[slot] = read[0] if isinstance(read, tuple) else read
             return hidden
 
         methods["_layer"] = tapped_layer
@@ -10335,11 +10421,11 @@ def _exact_verify_class(base, name, *cache_key):
             entry_body = methods[entry]
 
             def tapped_entry(self, language_model, *args, **kwargs):
-                request = getattr(_VERIFY_STATE, "tap_request", None)
-                if (request is None or getattr(_VERIFY_STATE, "layer_taps", None) is not None or request.owner() is None
+                request = _live_tap_request()
+                if (request is None or getattr(_VERIFY_STATE, "layer_taps", None) is not None
                         or request.language() is not language_model or not _verify_bindings_intact(tap_bindings)):
                     return entry_body(self, language_model, *args, **kwargs)
-                with layer_taps(language_model, request.layer_ids) as taps:
+                with layer_taps(language_model, request.layer_ids, request.read) as taps:
                     output = entry_body(self, language_model, *args, **kwargs)
                 if all(tap is not None for tap in taps):
                     output.hidden_states = list(taps)

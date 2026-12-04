@@ -5,6 +5,7 @@ import copy
 import importlib
 import itertools
 import json
+import threading
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -2488,19 +2489,25 @@ def test_qwen4_rounds_verify_and_commit_ragged_rows_as_their_own_decode_steps(qw
     assert taped == [sum(layer.is_linear for layer in lm.layers) if scoped else 0] * 3
 
 
-def test_a_qwen4_dflash_drafter_reads_its_layer_taps_off_the_decode_and_verify_forward(qwen4, monkeypatch):
+@pytest.mark.parametrize("read", ["next", "mixer"])
+def test_a_qwen4_dflash_drafter_reads_its_layer_taps_off_the_decode_and_verify_forward(qwen4, monkeypatch, read):
     from mlx_vlm.models.cache import make_prompt_cache
     from unsloth_zoo.mlx import inference, speculative as S
     from mlx.utils import tree_flatten
     from unsloth_zoo.mlx.generate import SamplingParams
     (model, ids), lm = qwen4, qwen4[0].language_model
+    monkeypatch.setenv("UNSLOTH_MLX_QWEN4_DFLASH_TAPS", read) if read == "mixer" else monkeypatch.delenv("UNSLOTH_MLX_QWEN4_DFLASH_TAPS", raising = False)
     drafter = S._built(S.ContextDrafter, _tiny_companion(model, "incoai/Qwen3.8-27B-DFlash2"), lm)
-    taps = drafter.capture["capture_layer_ids"] = sorted(drafter.config.target_layer_ids, reverse = True)
+    # Checkpoint order; layer 0, read by the PLE layer after it, and the last layer, which no next layer reads.
+    taps = drafter.capture["capture_layer_ids"] = sorted({0, *drafter.config.target_layer_ids, len(lm.model.layers) - 1}, reverse = True)
+    assert "ple" in lm.model.layers[1]
+    classes = [type(layer) for layer in lm.model.layers]
+    rel = lambda a, b: (mx.linalg.norm((a - b).astype(mx.float32)) / mx.linalg.norm(b.astype(mx.float32))).item()
     assert not S.SpeculativeEngine(model, _rounds_only(), drafter)._invariant
     prompt, block = ids[0][:24], ids[0][24:29]
     cache = make_prompt_cache(lm)
     lm(mx.array([prompt]), cache = cache)
-    want = mx.concatenate(lm(mx.array([block]), cache = _clone(cache), capture_layer_ids = taps).hidden_states, axis = -1)
+    native = mx.concatenate(lm(mx.array([block]), cache = _clone(cache), capture_layer_ids = taps).hidden_states, axis = -1)
     stepped = _clone(cache)
     logits = mx.concatenate([lm(mx.array([[token]]), cache = stepped).logits for token in block], 1)
     ar = importlib.import_module("mlx_vlm.generate.ar")
@@ -2516,6 +2523,12 @@ def test_a_qwen4_dflash_drafter_reads_its_layer_taps_off_the_decode_and_verify_f
         _, _, step = engine._step(mx.array([[block[0]]]))
         # mlx-vlm sends prefill's last token alone to this forward, which drops the captures it asks for.
         draft = S.SpeculativeDraft(_rounds_only(), drafter)
+        chunked = prefill("dflash", draft)
+        with inference.layer_tap_requests():
+            pass
+        chunks = _clone(cache)
+        chunked.append(lm(mx.array([block[:4]]), cache = chunks, capture_layer_ids = taps))
+        want = mx.concatenate(chunked.finish(lm(mx.array([block[4:]]), cache = chunks, capture_layer_ids = taps)).hidden_states, axis = -1)
         prefilling = prefill("dflash", draft)
         prefill("dflash", draft).finish(SimpleNamespace(hidden_states = []))
         tapped = mx.concatenate(one_row(capture_layer_ids = taps), axis = -1)
@@ -2548,6 +2561,7 @@ def test_a_qwen4_dflash_drafter_reads_its_layer_taps_off_the_decode_and_verify_f
         engine._step(mx.array([[block[1]]]))
     assert same()
     assert _same([("logits", logits)], [("logits", verified)])
+    assert hidden.shape[1] == len(block) and step.shape[1] == tapped.shape[1] == 1
     for got in (hidden, step, tapped):
         expected = want[:, : got.shape[1]]
         assert got.shape == expected.shape and mx.allclose(got, expected, atol = 2e-2, rtol = 2e-2).item()
@@ -2555,8 +2569,30 @@ def test_a_qwen4_dflash_drafter_reads_its_layer_taps_off_the_decode_and_verify_f
         left = prefill("dflash", draft)  # noqa: F841 - alive, never finished
     with inference.exact_batch_invariant_decode(model):
         after_scope = one_row(capture_layer_ids = taps)
-    for native in (mtp, after_failure, after_scope):
-        assert len(native) == 1 and native[0].shape[-1] == lm.args.hc_count * lm.args.hidden_size
+        finished = prefill("dflash", draft)
+        with inference.layer_tap_requests():   # released here, so leaving must not restore it
+            finished.finish(SimpleNamespace(hidden_states = []))
+        after_finish = one_row(return_hidden = True)
+        outer, abandoned = prefill("dflash", draft), prefill("dflash", draft)
+        del abandoned
+        kept = mx.concatenate(outer.finish(lm(mx.array([block]), cache = _clone(cache), capture_layer_ids = taps)).hidden_states, axis = -1)
+        assert [type(layer) for layer in lm.model.layers] == classes
+        wrapped = []
+        elsewhere = threading.Thread(target = lambda: wrapped.append((prefill("dflash", draft), type(lm.model.layers[1]) is not classes[1])[1]))
+        elsewhere.start(), elsewhere.join()
+        assert wrapped == [read == "next"] and [type(layer) for layer in lm.model.layers] == classes
+    # Outside the scopes prefill keeps mlx-vlm's captures, even past a scope entered later.
+    unscoped = prefill("dflash", draft)
+    with inference.exact_batch_invariant_decode(model):
+        tail = mx.concatenate(one_row(capture_layer_ids = taps), axis = -1)
+    assert mx.array_equal(mx.concatenate(unscoped.finish(lm(mx.array([block]), cache = _clone(cache), capture_layer_ids = taps)).hidden_states, axis = -1), native).item()
+    for untapped in (mtp, after_failure, after_scope, after_finish):
+        assert len(untapped) == 1 and untapped[0].shape[-1] == lm.args.hc_count * lm.args.hidden_size
+    slots = [slice(n * lm.args.hidden_size, (n + 1) * lm.args.hidden_size) for n in range(len(taps))]
+    # Forwards differ by under 0.2% (relative norm); the next layer's read differs from the mixer's by over 1.4%.
+    assert rel(tail, native[:, :1]) < 5e-3 and rel(want[..., slots[-1]], native[..., slots[-1]]) < 5e-3 and rel(kept, want) < 5e-3
+    assert [rel(want[..., n], native[..., n]) > 5e-3 for n in slots[:-1]] == [read == "next"] * (len(taps) - 1)
+    assert [type(layer) for layer in lm.model.layers] == classes and not any("_unsloth_tap_recording" in vars(layer) for layer in lm.model.layers)
 
 
 @pytest.mark.parametrize("heads", [(24, 4), (16, 2), (8, 2)])

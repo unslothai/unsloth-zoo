@@ -1981,7 +1981,7 @@ class SpeculativeEngine:
 
         if not layer_taps_served(self.lm):
             raise RuntimeError(f"{type(self.lm).__name__}'s forward runs outside the verify scopes, which tap its layers")
-        with layer_taps(self.lm, self._taps) as taps:
+        with layer_taps(self.lm, self._taps, getattr(self.drafter, "tap_read", "mixer")) as taps:
             def fill(out):
                 if any(tap is None for tap in taps):
                     raise RuntimeError(f"{type(self.lm).__name__}'s forward skipped its layer taps")
@@ -2527,10 +2527,17 @@ def _prompt_tail_prefill(upstream: type) -> type:
             if isinstance(context, ContextDrafter) and context.target_language() is not None:
                 from .inference import request_layer_taps
 
-                request_layer_taps(context.target_language(), context.capture["capture_layer_ids"], self)
+                request_layer_taps(context.target_language(), context.capture["capture_layer_ids"], self, context.tap_read)
+
+        def _recorded(self, output):
+            from .inference import recorded_layer_taps
+
+            if (taps := recorded_layer_taps(self, getattr(output, "hidden_states", None))) is not None:
+                output.hidden_states = taps
 
         def append(self, output):
             if not self.tail:
+                self._recorded(output)
                 return super().append(output)
             self.chunks = [mx.concatenate([*self.chunks, output.hidden_states[-1]], axis = 1)[:, -self.tail :]]
             mx.async_eval(self.chunks)
@@ -2538,6 +2545,7 @@ def _prompt_tail_prefill(upstream: type) -> type:
         def finish(self, output):
             from .inference import release_layer_taps
 
+            self._recorded(output)
             release_layer_taps(self)
             if not self.tail or not self.chunks:
                 return super().finish(output)
@@ -3198,6 +3206,10 @@ class ContextDrafter:
         self.max_lag = max_lag
         self.capture = {"capture_layer_ids": list(model.config.target_layer_ids)}
         self.target_language = weakref.ref(getattr(target, "language_model", target))
+        # SpecForge's Qwen4 DFlash2 accepts more drafts on the next layer's attention read than on mlx-vlm's mixer capture.
+        self.tap_read = os.environ.get("UNSLOTH_MLX_QWEN4_DFLASH_TAPS", "next")
+        if self.tap_read not in ("next", "mixer"):
+            raise ValueError(f"UNSLOTH_MLX_QWEN4_DFLASH_TAPS must be 'next' or 'mixer', not {self.tap_read!r}")
         # The trained block, not mlx-vlm's fixed runtime default: the controller picks the depth below it.
         self.max_depth = int(model.config.block_size) - 1
         self.trained_depth = self.max_depth
