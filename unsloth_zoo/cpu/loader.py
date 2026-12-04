@@ -1601,10 +1601,10 @@ class FastCPUModel:
         peft_model = get_peft_model(model, config)
         _frozen_bf16_for(peft_model, training = True)  # after PEFT froze the base weights
         if lora_dtype is not None:
-            weights = next((p for p in model.parameters() if p.is_floating_point()), None)
-            if weights is None or weights.dtype != lora_dtype:
+            model_dtype = _model_dtype(model)
+            if model_dtype != lora_dtype:
                 _print(f"lora_dtype = {lora_dtype} needs a model loaded in that dtype (it is "
-                       f"{getattr(weights, 'dtype', None)}), keeping float32 adapters.")
+                       f"{model_dtype}), keeping float32 adapters.")
             else:
                 _cast_lora_adapters(peft_model, lora_dtype)
                 # The trainer upcasts them again if its optimizer cannot round stochastically.
