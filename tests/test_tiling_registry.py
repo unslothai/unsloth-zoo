@@ -124,6 +124,9 @@ def test_family_tiled_matches_untiled_with_mlp_lora(family):
     torch.testing.assert_close(out_tiled.logits, out_ref.logits)
     if router and getattr(out_ref, "aux_loss", None) is not None:
         torch.testing.assert_close(out_tiled.aux_loss, out_ref.aux_loss)
+    if router and getattr(out_ref, "router_logits", None) is not None:
+        # One entry per layer, not one per tile.
+        torch.testing.assert_close(out_tiled.router_logits, out_ref.router_logits)
 
     loss_ref, loss_tiled = out_ref.loss, out_tiled.loss
     if router and getattr(out_ref, "aux_loss", None) is not None:
