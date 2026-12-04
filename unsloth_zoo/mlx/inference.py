@@ -6138,6 +6138,7 @@ class _RoutedExperts:
         self.plain_enabled = False
         self.verify_enabled = False
         self.verify_plans = {}
+        self.batch_plans = {}
         self.verify_context = None
         self.shared = None
 
@@ -6162,23 +6163,41 @@ class _RoutedExperts:
             return None
         if verifier is not None and not _moe_verifier_matches(verifier, self):
             return native()
-        rows = x.shape[1]
-        if rows not in self.verify_plans:
-            try:
-                existing = next((plan for plan in self.verify_plans.values() if plan is not None), None)
-                if existing is not None and any(_stock_call(p, rows) is not _stock_call(p, existing.shape[1])
-                                                for p in (*existing.projections, existing.router)):
-                    existing = None   # Fast Verify's lane kernel holds this width's projections
-                self.verify_plans[rows] = (existing.for_rows(rows) if existing is not None else
-                                           _plain_moe_plan(block, self, rows))
-            except (RuntimeError, ValueError, TypeError) as error:
-                _unless_failed_buffer(error)
-                self.verify_plans[rows] = None
-        plan = self.verify_plans[rows]
+        plan = self._width_plan(self.verify_plans, block, x.shape[1])
         if plan is None:
             return None  # main's admitted routed path
         output = plan(block, x, native)
         return native() if output is None else output
+
+    def batch(self, block, x, native):
+        # Batched decode rows [B, 1, H]: the verify-width kernels, checked against native at this shape.
+        rows = x.shape[0]
+        if (x.ndim != 3 or x.shape[1] != 1 or not 1 < rows <= _BATCH_FUSED_ROWS or block.training
+                or "_unsloth_speculative_call" in block.__dict__):
+            return None
+        plan = self._width_plan(self.batch_plans, block, rows, batched = True)
+        if plan is None:
+            return None
+        flat = (1, rows, x.shape[-1])
+        output = plan(block, x.reshape(flat), lambda: native().reshape(flat))
+        return None if output is None else output.reshape(x.shape)
+
+    def _width_plan(self, plans, block, rows, batched = False):
+        if rows not in plans:
+            try:
+                existing = next((plan for plan in (*self.verify_plans.values(), *self.batch_plans.values())
+                                 if plan is not None), None)
+                if existing is not None and any(_stock_call(p, rows) is not _stock_call(p, existing.shape[1])
+                                                for p in (*existing.projections, existing.router)):
+                    existing = None   # Fast Verify's lane kernel holds this width's projections
+                plan = existing.for_rows(rows) if existing is not None else _plain_moe_plan(block, self, rows)
+                if plan is not None and batched:
+                    plan.key += ("batch",)
+                plans[rows] = plan
+            except (RuntimeError, ValueError, TypeError) as error:
+                _unless_failed_buffer(error)
+                plans[rows] = None
+        return plans[rows]
 
     def _tensors(self, block, x):
         mlp = block.switch_mlp
@@ -8334,6 +8353,7 @@ class SpeculativeFamily(NamedTuple):
 
 # mlx-vlm's `optimized_affine_linears` serves 1 < rows <= 8; a wider block leaves its fused verify kernels.
 _VERIFY_FUSED_ROWS = 8
+_BATCH_FUSED_ROWS = 4   # wider batches gain nothing on M3 Max and lose ~1% on M5 Pro
 # Pinned apart, so a drifted attention body leaves only the attention route native.
 _EXACT_ATTENTION_CONTRACT = {"mlx_vlm.models.qwen3_5.speculative_verifier": {
     "Qwen3_5BatchInvariantForward._attention": "0c8e3b361ee34362"}}
@@ -10847,7 +10867,8 @@ def _exact_verify_class(base, name, *cache_key):
         experts, mlp = getattr(feed_forward, "_unsloth_moe_routed", None), getattr(feed_forward, "switch_mlp", None)
         if (experts is not None and experts.plain_enabled and getattr(_VERIFY_STATE, "serving", False)
                 and getattr(_VERIFY_STATE, "plain_decode", False)):
-            out = experts.plain(feed_forward, x, lambda: base._feed_forward(self, feed_forward, x))
+            out = (experts.plain if x.shape[0] == 1 else experts.batch)(
+                feed_forward, x, lambda: base._feed_forward(self, feed_forward, x))
             if out is not None:
                 return out
         if (experts is not None and experts.verify_enabled and getattr(_VERIFY_STATE, "serving", False)

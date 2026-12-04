@@ -2233,6 +2233,25 @@ def test_qwen4_decode_steps_and_verify_blocks_run_the_routed_experts_bit_for_bit
     assert projections and all(tags) and any(tag[2] for tag in tags)
 
 
+def test_batched_qwen4_decode_rows_run_the_plain_moe_bit_for_bit(monkeypatch):
+    from mlx_vlm.models.cache import make_prompt_cache
+    from unsloth_zoo.mlx import inference
+    if inference._plain_moe_kernels(True) is None:
+        pytest.skip("verify-width plain MoE kernels need MLX 0.32.5 on a supported Apple GPU")
+    model, ids = _qwen4_model(num_experts = 128, num_experts_per_tok = 8)
+    monkeypatch.setattr(inference, "_PLAIN_MOE_VERDICTS", {})
+    lm = model.language_model
+    caches = [make_prompt_cache(lm) for _ in ids]
+    for cache, prompt in zip(caches, ids):
+        mx.eval(lm(mx.array([prompt[:8]]), cache = cache).logits)
+    with inference.inference_scopes(model, ()):
+        alone = [lm(mx.array([[prompt[8]]]), cache = _clone(cache)).logits for cache, prompt in zip(caches, ids)]
+        batched = lm(mx.array([[prompt[8]] for prompt in ids]), cache = [type(a).merge([a, b]) for a, b in zip(*caches)]).logits
+        plans = [layer.mlp._unsloth_moe_routed.batch_plans.get(2) for layer in lm.layers]
+        assert all(plan is not None and plan.verdict is True for plan in plans)
+    assert mx.array_equal(mx.concatenate(alone).view(mx.uint16), batched.view(mx.uint16))
+
+
 @pytest.mark.parametrize("first_raises", [False, True])
 def test_warm_inference_settles_each_verify_width_moe_check_for_a_drafted_target(first_raises, monkeypatch):
     from unsloth_zoo.mlx import inference

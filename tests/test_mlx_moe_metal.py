@@ -156,6 +156,24 @@ def test_plain_moe_qwen4_reuses_a_settled_check_in_a_later_scope(rows, matches, 
         assert checks == [matches, matches]
 
 
+def test_plain_moe_qwen4_checks_batched_rows_apart_from_a_settled_verify_width():
+    block, x = _plain_qwen4(256), mx.random.normal((3, 1, 512)).astype(mx.bfloat16)
+    reference = mx.concatenate([block(x[i:i + 1]) for i in range(3)])
+    mx.eval(reference)
+    with fusion.inference_scopes(block):
+        experts = block._unsloth_moe_routed
+        _equal(experts.verify(block, x.reshape(1, 3, 512), lambda: reference.reshape(1, 3, 512)), reference.reshape(1, 3, 512))
+        assert experts.verify_plans[3].verdict is True
+    with fusion.inference_scopes(block):
+        experts, off = block._unsloth_moe_routed, reference + 1   # a native graph that disagrees at the batched shape
+        _equal(experts.batch(block, x, lambda: off), off)
+        assert experts.batch_plans[3].verdict is False and experts.batch(block, x, lambda: off) is None
+    with fusion.inference_scopes(block):
+        experts = block._unsloth_moe_routed
+        _equal(experts.batch(block, x[:2], lambda: reference[:2]), reference[:2])
+        assert experts.batch_plans[2].verdict is True
+
+
 @pytest.mark.parametrize("rows", [1, 3])
 def test_plain_moe_qwen4_runs_on_tensor_unit_gpus(rows, monkeypatch):
     block, x = _plain_qwen4(256), mx.ones((1, rows, 512), mx.bfloat16)
