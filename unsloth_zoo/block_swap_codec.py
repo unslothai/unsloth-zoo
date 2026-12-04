@@ -132,7 +132,6 @@ def _encode_chunk(raw_u8):
     groups = -(-k // GROUP)
     gidx = torch.arange(k, device = raw_u8.device, dtype = torch.int32) >> 16
     key = (gidx * 256 + exp.to(torch.int32)).long()
-    # Unweighted bincount is deterministic on CUDA (integer counts), also under use_deterministic_algorithms(True).
     counts = torch.bincount(key, minlength = groups * 256).view(groups, 256)
     top = counts.topk(_ESC, dim = 1).indices
     tables = torch.zeros(groups, 16, dtype = torch.uint8, device = raw_u8.device)
@@ -421,9 +420,7 @@ def _encode_huff_chunk(src, mode, lengths = None):
     shift = pos & 31
     del pos
     stream = torch.zeros(total_words, dtype = torch.int64, device = dev)
-    # Codes never overlap, so adding them is OR-ing them (exact in any order). The process-wide deterministic flag
-    # is left alone (another thread may be training): under use_deterministic_algorithms(True) torch takes its
-    # sorted index_add, same bits.
+    # Codes never overlap, so adds are exact ORs. Leave the global deterministic flag alone (another thread may train).
     stream.index_add_(0, word, (code << shift) & 0xFFFFFFFF)
     stream.index_add_(0, word + 1, code >> (32 - shift))
     del word, shift, code, ln

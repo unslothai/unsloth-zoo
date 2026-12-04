@@ -2,9 +2,6 @@
 # Unsloth Zoo - Utilities for Unsloth
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""The block swap encoder never flips the process-wide torch.use_deterministic_algorithms flag (it is global, so a
-training thread running meanwhile would lose determinism); under strict mode it still encodes bit exactly."""
-
 import importlib.util
 import os
 
