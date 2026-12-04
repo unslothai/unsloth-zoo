@@ -69,7 +69,7 @@ def test_cross_shard_released_scales_dropped_and_unrelated_scales_kept(tmp_path)
     wkv = (blocks / s[:, None, :, None]).clamp(-448, 448).to(torch.float8_e4m3fn).view(64, 96)
     wkv_want = (wkv.float().view(2, 32, 3, 32) * s[:, None, :, None]).view(64, 96)
     emb, emb_scale, emb_want = _table()
-    # FP4 experts: 0x29 = e2m1 codes 9 (-0.5, low nibble first) and 2 (1.0); one e8m0 scale per 32 values.
+    # 0x29 packs e2m1 codes 9 (-0.5) and 2 (1.0), low nibble first.
     fp4 = torch.full((64, 32), 0x29, dtype=torch.int8)
     fp4_scale = torch.tensor([[0.5, 4.0]]).repeat(64, 1)
     fp4_want = torch.tensor([-0.5, 1.0]).repeat(32)[None, :] * fp4_scale.repeat_interleave(32, dim=1)
@@ -77,7 +77,6 @@ def test_cross_shard_released_scales_dropped_and_unrelated_scales_kept(tmp_path)
     save_file({"layers.3.attn.wkv.weight": wkv, "layers.1.engram.embed.weight": emb,
                "layers.1.engram.embed.scale": emb_scale,
                "layers.3.ffn.experts.1.w2.weight": fp4}, str(tmp_path / files[0]), metadata={"format": "pt"})
-    # A float32 *_scale is not an FP8 companion.
     save_file({"layers.3.attn.wkv.scale": s.to(torch.float8_e8m0fnu),
                "layers.3.ffn.experts.0.w1.weight": fp4,
                "layers.3.ffn.experts.0.w1.scale": fp4_scale.to(torch.float8_e8m0fnu),
@@ -95,7 +94,6 @@ def test_cross_shard_released_scales_dropped_and_unrelated_scales_kept(tmp_path)
     assert torch.equal(out["layers.3.attn.wkv.weight"], wkv_want.bfloat16())
     assert torch.equal(out["layers.1.engram.embed.weight"], emb_want.bfloat16())
     assert "layers.3.attn.wkv.scale" not in out and "layers.1.engram.embed.scale" not in out
-    # FP4 experts are decoded (a 16bit merge strips quantization_config), same shard and cross-shard.
     for key in ("layers.3.ffn.experts.0.w1", "layers.3.ffn.experts.1.w2"):
         assert torch.equal(out[key + ".weight"], fp4_want.bfloat16()), key
         assert key + ".scale" not in out
@@ -110,7 +108,6 @@ def test_dot_scale_buffer_never_shadows_a_canonical_scale(tmp_path, split):
         _collect_fp8_weight_keys, _drop_resolved_fp8_scales_after_rewrite, _merge_and_overwrite_lora_fp8,
     )
 
-    # A module's own `proj.scale` buffer beside the canonical weight_scale_inv, which may sit in another shard.
     weight = torch.ones((32, 32)).to(torch.float8_e4m3fn)
     files = ["model-1.safetensors"]
     first = {"proj.weight": weight, "proj.scale": torch.tensor([7.0])}

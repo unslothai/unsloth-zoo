@@ -3046,21 +3046,17 @@ _FP8_SCALE_SUFFIXES = (".weight_scale_inv", ".weight_scale", ".input_scale", ".a
                        "_input_scale", "_activation_scale", "_scale_inv", "_scale", ".scale")
 # safetensors header dtype tags for FP8 weights (used to find genuine scale companions).
 _FP8_HEADER_DTYPES = ("F8_E4M3", "F8_E5M2")
-# Weight-scale companions that outrank a bare `.scale`, which may be an unrelated module buffer.
 _FP8_CANONICAL_SCALE_SUFFIXES = (".weight_scale_inv", ".weight_scale", "_scale_inv", "_scale")
-# DeepSeek-V4.1 fp4 experts: int8 `<base>.weight` (two e2m1 codes per byte, low nibble first)
-# with an e8m0 `<base>.scale` per 32 values (the MXFP4 layout). A 16bit merge must decode them.
+# DeepSeek-V4.1 fp4 experts: int8 bytes hold two e2m1 codes (low nibble first), one e8m0 scale per 32 values.
 _FP4_PACKED_HEADER_DTYPES = ("I8", "U8")
 _FP4_SCALE_HEADER_DTYPE = "F8_E8M0"
 
 
 def _dot_scale_is_companion(base, has_key):
-    """`<base>.scale` is a weight-scale companion only when no canonical companion exists for base."""
     return not any(has_key(base + s) for s in _FP8_CANONICAL_SCALE_SUFFIXES)
 
 
 def _fp4_packed_scale_key(key, dtype_of):
-    """`<base>.scale` of an fp4-packed `<base>.weight` (int8 bytes + e8m0 scale), else None."""
     if not isinstance(key, str) or not key.endswith(".weight") or dtype_of(key) not in _FP4_PACKED_HEADER_DTYPES:
         return None
     scale_key = key[: -len(".weight")] + ".scale"
@@ -3068,7 +3064,6 @@ def _fp4_packed_scale_key(key, dtype_of):
 
 
 def _fp4_packed_dequantize(packed, scale, key):
-    """fp32 (..., rows, 2 * cols) weight from int8-packed e2m1 codes with one e8m0 scale per 32 values."""
     if (
         packed.dtype not in (torch.int8, torch.uint8)
         or packed.ndim < 2
@@ -3191,14 +3186,12 @@ def _fp8_dequantize_weight(file, header_metadata, weight_key, weight_block_size 
     base = weight_key[: -len(".weight")] if weight_key.endswith(".weight") else weight_key
     # Fused params (no `.weight`) take `<key>_scale(_inv)`.
     scale_inv = None
-    # Suffix priority first, then shard: a same-shard `.scale` buffer must not shadow a canonical
-    # weight_scale_inv that HF sharding placed in a sibling file.
+    # Suffix priority before shard: a same-shard `.scale` must not shadow a sibling-shard weight_scale_inv.
     for suffix in (".weight_scale_inv", ".weight_scale", "_scale_inv", "_scale", ".scale"):
         cand = base + suffix
         if cand in header_metadata:
             scale_inv = file.get_tensor(cand)
         elif extra_scale_lookup is not None:
-            # Scale companion landed in a different shard (HF shards weight/scale independently).
             scale_inv = extra_scale_lookup(cand)
         if scale_inv is not None:
             break
@@ -3340,7 +3333,7 @@ def _collect_fp8_weight_keys(save_directory, filenames):
                     fp8_keys.add(key)
         # NVFP4: the dequantized <base>.weight anchors <base>.weight_scale / _global_scale.
         fp8_keys.update(base + ".weight" for base in _nvfp4_bases(header))
-    # fp4-packed experts are decoded too; their e8m0 `.scale` may sit in another shard.
+    # fp4-packed experts decode too; their e8m0 scale may sit in another shard.
     fp8_keys.update(k for k in dtypes if _fp4_packed_scale_key(k, dtypes.get) is not None)
     fp8_keys = _Fp8KeySet(fp8_keys)
     # `.scale` buffers beside a canonical companion, decided before the rewrite drops that companion.
@@ -3385,7 +3378,7 @@ def _drop_resolved_fp8_scales_after_rewrite(save_directory, filenames, prerewrit
         drop = set()
         for key in header:
             if key == "__metadata__" or key in dot_scale_buffers:
-                continue  # a `.scale` beside a canonical companion is a module buffer: keep it
+                continue
             if any(wk in prerewrite_fp8_keys for wk in _fp8_scale_key_weight_bases(key)) or (
                 key.endswith(".weight_scale") and key[: -len(".weight_scale")] in sharded_tables
             ):
@@ -3486,7 +3479,6 @@ def _merge_and_overwrite_lora_fp8(save_directory, filename, lora_weights, output
         def _has_key_anywhere(name):
             return name in header_metadata or name in cross_shard
 
-        # fp4-packed experts: {weight key: its e8m0 `.scale` key}, decoded below.
         fp4_scale_of = {}
         for key in safetensor_keys:
             fp4_scale = _fp4_packed_scale_key(key, _dtype_anywhere)
