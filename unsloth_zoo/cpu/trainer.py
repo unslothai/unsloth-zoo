@@ -189,7 +189,8 @@ def _packed_examples_isolated(model):
         # Relative to the logits' own scale (no floor: small-logit models must not get an absolute pass) and to the
         # compute dtype: fp32 rounding between the packed and separate shapes stays near 1e-6, attending across
         # examples moves the second example's logits by a sizeable fraction of their scale.
-        compute = next((p.dtype for p in model.parameters() if p.is_floating_point()), torch.float32)
+        from .loader import _model_dtype
+        compute = _model_dtype(model) or torch.float32
         tolerance = 1e-3 if compute in (torch.float32, torch.float64) else 2e-2
         scale = separate.abs().amax().clamp(min = torch.finfo(torch.float32).tiny)
         return bool(torch.isfinite(packed).all()) and float((packed - separate).abs().amax() / scale) < tolerance
@@ -337,10 +338,9 @@ def _activation_bytes_without_checkpointing(model, batch, length):
     intermediate = getattr(text, "intermediate_size", None) or 4 * hidden
     heads = getattr(text, "num_attention_heads", None) or 1
     kv = (getattr(text, "num_key_value_heads", None) or heads) * (getattr(text, "head_dim", None) or hidden // heads)
-    try:
-        element = next(p for p in model.parameters() if p.is_floating_point()).element_size()
-    except StopIteration:
-        element = 4
+    from .loader import _model_dtype
+    dtype = _model_dtype(model)
+    element = dtype.itemsize if isinstance(dtype, torch.dtype) and dtype.is_floating_point else 4
     element = max(element, 2)
     needed = 2 * (9 * hidden + 3 * kv + 4 * intermediate) * element * layers * batch * length
     attention = getattr(text, "_attn_implementation", None) or getattr(config, "_attn_implementation", None)
