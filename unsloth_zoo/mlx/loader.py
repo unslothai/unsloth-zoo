@@ -1471,6 +1471,8 @@ def _materialize_mlx_vlm_config_override(
     allow_tokenizer_remote_code=True,
 ):
     """Return a load path whose sidecars are compatible with mlx-vlm loaders."""
+    # Also reached by callers that then load through mlx-vlm directly (Unsloth Studio's memory preflight).
+    _keep_qwen4_ngram_tables_resident((config_data or {}).get("model_type"))
     if not local_path:
         return local_path, config_data
     patched_files = {}
@@ -3906,6 +3908,20 @@ def _alias_mlx_vlm_mtp_drafter(model_type, base) -> None:
 
         validate_target_compatibility._unsloth_aliases = model_type
         cls.validate_target_compatibility = validate_target_compatibility
+
+
+def _keep_qwen4_ngram_tables_resident(model_type) -> None:
+    """mlx-vlm 0.8.3's qwen4_exp sanitize swaps float n-gram tables for rows read on the host from the checkpoint;
+    training, runtime quantization, full fine-tuning and every sanitize replay read the tables as parameters, so
+    they stay resident, as before 0.8.3."""
+    if not str(model_type or "").lower().startswith("qwen4"):
+        return
+    try:
+        storage = importlib.import_module("mlx_vlm.models.qwen4_exp.ple_storage")
+    except (Exception, SystemExit):
+        return
+    if hasattr(storage, "offload_ngram_embeddings"):
+        storage.offload_ngram_embeddings = lambda model, weights, sources: None
 
 
 def _ensure_safe_text_wrapper_sanitize(model_type: str) -> None:
@@ -10382,6 +10398,7 @@ class FastMLXModel:
 
         model_type = config_data.get("model_type", "")
         _ensure_mlx_vlm_family_alias(model_type)
+        _keep_qwen4_ngram_tables_resident(model_type)
 
         is_vlm = False
         force_vlm_text_path = bool(

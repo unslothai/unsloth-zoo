@@ -3005,6 +3005,24 @@ def test_vision_preference_plan_is_excluded_from_eager_fallback_refetch():
     assert not trainer_module._eager_refetchable(FiniteVisionKTOBatchPlan.__new__(FiniteVisionKTOBatchPlan))
 
 
+def test_qwen4_ngram_tables_stay_resident(monkeypatch):
+    """mlx-vlm 0.8.3 swaps float n-gram tables for host reads of the checkpoint; zoo keeps them parameters."""
+    storage = pytest.importorskip("mlx_vlm.models.qwen4_exp.ple_storage")
+    if not hasattr(storage, "offload_ngram_embeddings"):
+        pytest.skip("this mlx-vlm keeps n-gram tables as parameters")
+    from unsloth_zoo.mlx import loader
+
+    def offload(model, weights, sources):   # stands in for upstream's, which an earlier load may have replaced
+        raise AssertionError("n-gram tables offloaded")
+    monkeypatch.setattr(storage, "offload_ngram_embeddings", offload)
+    loader._materialize_mlx_vlm_config_override(None, {"model_type": "qwen3_5"})
+    assert storage.offload_ngram_embeddings is offload
+    loader._materialize_mlx_vlm_config_override(None, {"model_type": "Qwen4_moe"})   # mlx-vlm lowercases it
+    weights = {"key": None}
+    storage.offload_ngram_embeddings(None, weights, {"key": ("key", 0)})
+    assert weights == {"key": None}
+
+
 def test_qwen4_exp_ngram_table_gathers_on_device_while_training_as_upstream(monkeypatch):
     """qwen4_exp's n-gram table reads ids on the host, which mx.compile refuses; training gathers on device, bit for bit."""
     _skip_if_mlx_core_was_replaced()
