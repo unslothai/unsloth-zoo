@@ -20360,7 +20360,6 @@ def push_to_hub_merged(
                 out[os.path.relpath(path, save_directory).replace(os.sep, "/")] = (st.st_mtime_ns, st.st_size)
         return out
 
-    # Implicit ./<repo_id> folder: snapshot what it already holds so the upload below can leave those files out.
     before_save = _stamps() if _always_save else None
     if _always_save or not (save_directory / "model.safetensors.index.json").exists():
         save_merged_model(model, tokenizer, save_directory)
