@@ -185,3 +185,27 @@ def test_explicit_reserve_never_falls_back(t4_moe, monkeypatch):
     model, kw = t4_moe
     with pytest.raises(DeviceMapInfeasible):
         plan_block_swap(seq_len = 8192, reserve_bytes = 13 * _GiB, **kw)
+
+
+def test_host_cap_plans_for_dense_lora_before_refusing(t4_moe, monkeypatch):
+    # A packed GGUF load has no disk tier: the swapped layers must fit host RAM. The expert-LoRA plan wants 21
+    # layers (about 10.5 GiB); with 8 GiB of host RAM the dense-linear reserve needs far fewer, so that plan is taken.
+    monkeypatch.setenv("UNSLOTH_OFFLOAD_SHARED_SLOTS", "0")
+    model, kw = t4_moe
+    full = plan_block_swap(seq_len = 1024, **kw)
+    assert full.layers == _SWAPPED["0"][1024]
+    capped = plan_block_swap(seq_len = 1024, max_host_bytes = 8 * _GiB, **kw)
+    assert capped.layers < full.layers
+    assert capped.swapped_bytes + (capped.embedding_bytes if capped.offload_embedding else 0) <= 8 * _GiB
+    assert "dense linears" in capped.describe().splitlines()[0]
+    assert any("host RAM the offload may use" in n for n in capped.notes)
+    # Enough host RAM: unchanged.
+    roomy = plan_block_swap(seq_len = 1024, max_host_bytes = 64 * _GiB, **kw)
+    assert roomy.layers == full.layers and roomy.reserve_bytes == full.reserve_bytes
+
+
+def test_host_cap_refuses_before_loading_when_nothing_fits(t4_moe, monkeypatch):
+    monkeypatch.setenv("UNSLOTH_OFFLOAD_SHARED_SLOTS", "0")
+    model, kw = t4_moe
+    with pytest.raises(DeviceMapInfeasible, match = "host RAM is available"):
+        plan_block_swap(seq_len = 1024, max_host_bytes = 64 << 20, **kw)

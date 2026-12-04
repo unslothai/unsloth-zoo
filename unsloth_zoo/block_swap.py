@@ -46,6 +46,7 @@ __all__ = [
     "load_layers_to_host",
     "extra_input_embeddings",
     "usable_device_bytes",
+    "host_offload_budget_bytes",
 ]
 
 
@@ -253,6 +254,18 @@ def _host_free():
     (psutil reports the whole host inside a container, while the cgroup is what gets the job OOM-killed)."""
     total, available = _host_memory()
     return total, available - _host_reserve(total)
+
+
+def host_offload_budget_bytes():
+    """Host RAM swapped layers may take now without the disk tier: free RAM after the system reserve (this local
+    rank's share), under UNSLOTH_OFFLOAD_HOST_LIMIT; None when it cannot be read."""
+    try:
+        _, free = _host_free()
+    except Exception:
+        return None
+    budget = _host_share(max(0, free))
+    limit = _disk().host_limit_bytes()
+    return budget if limit is None else min(budget, limit)
 
 
 def _local_world_size():

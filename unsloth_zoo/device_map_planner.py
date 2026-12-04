@@ -2912,6 +2912,7 @@ def plan_block_swap(
     offload_embedding: bool = False,
     placement: str = "tail",
     trust_remote_code: bool = False,
+    max_host_bytes: int | None = None,
     **config_kwargs: Any,
 ) -> BlockSwapPlan:
     """How many trailing decoder layers to keep in host RAM so training fits.
@@ -2931,6 +2932,9 @@ def plan_block_swap(
     (``extra_input_embeddings``) move with it, streamed to host during the load.
 
     ``placement``: which layers the count names (``block_swap.swap_indices``).
+
+    ``max_host_bytes``: host RAM the swapped layers may take when no disk tier backs them (packed GGUF loads); a
+    count over it is refused here, before any weight loads.
 
     Raises :class:`DeviceMapInfeasible` when even one resident layer does not fit.
     """
@@ -3082,23 +3086,16 @@ def plan_block_swap(
                 return True, plan
         return False, None
 
-    ok, plan = fits(0)
-    n = 0
-    if not ok and (embedding or streamed):
-        use_embedding = True
+    def search():
+        """Fewest swapped layers that fit the cards with `reserve_bytes` free: (count, plan); raises when none does."""
+        nonlocal use_embedding
+        use_embedding = False
         ok, plan = fits(0)
-    if not ok and dense_reserve is not None and dense_reserve < reserve_bytes and not fits(L - 1)[0]:
-        # Even L - 1 swapped layers do not fit with LoRA on every expert stack: plan for the dense linears instead.
-        expert_bytes = reserve_bytes - dense_reserve
-        reserve_bytes = dense_reserve
-        reserve_basis = f"LoRA rank {lora_rank} with adamw_8bit on the dense linears"
-        notes.append(
-            f"LoRA on every expert stack would need {expert_bytes / _GiB:.2f} GiB more, which no layer count frees "
-            "on this card: planned for adapters on the attention / dense linears only. Adapters on the expert stacks "
-            "as well will not fit this card at this sequence length."
-        )
-        ok, plan = fits(0)
-    if not ok:
+        if not ok and (embedding or streamed):
+            use_embedding = True
+            ok, plan = fits(0)
+        if ok:
+            return 0, plan
         # Identical layers: feasibility only improves as more leave the cards, so bisect on the count.
         lo, hi = 1, L - 1
         ok_hi, plan_hi = fits(hi)
@@ -3127,6 +3124,42 @@ def plan_block_swap(
                 if ok_m:
                     n, plan = m, plan_m
                     break
+        return n, plan
+
+    def host_bytes(n):
+        return sum(swapped(n)) + (embedding + streamed if use_embedding else 0)
+
+    def over_host(n):
+        return max_host_bytes is not None and n > 0 and host_bytes(n) > max_host_bytes
+
+    try:
+        n, plan = search()
+        full_error = None
+    except DeviceMapInfeasible as error:
+        n, plan, full_error = 0, None, error
+    if (full_error is not None or over_host(n)) and dense_reserve is not None and dense_reserve < reserve_bytes:
+        # LoRA on every expert stack fits no layer count on the card (or needs more host RAM than there is): plan
+        # for adapters on the attention / dense linears, the usual low-VRAM MoE recipe, instead of refusing.
+        expert_bytes = reserve_bytes - dense_reserve
+        reserve_bytes = dense_reserve
+        reserve_basis = f"LoRA rank {lora_rank} with adamw_8bit on the dense linears"
+        notes.append(
+            f"LoRA on every expert stack would need {expert_bytes / _GiB:.2f} GiB more, which no layer count frees "
+            + ("on this card" if full_error is not None else "within the host RAM the offload may use")
+            + ": planned for adapters on the attention / dense linears only. Adapters on the expert stacks as well "
+            "will not fit at this sequence length."
+        )
+        n, plan = search()
+    elif full_error is not None:
+        raise full_error
+    if over_host(n):
+        raise DeviceMapInfeasible(
+            f"offload_layers = 'auto' needs {n} of {L} decoder layers ({host_bytes(n) / _GiB:.2f} GiB) in host RAM "
+            f"to keep {reserve_bytes / _GiB:.2f} GiB free for training"
+            + (f" ({reserve_basis})" if reserve_basis else "")
+            + f", but only {max_host_bytes / _GiB:.2f} GiB of host RAM is available for them. Lower max_seq_length "
+            "or the batch size, or free host RAM."
+        )
     if plan is not None and dropped:
         plan.device_map = unmap_dropped_modules(plan.device_map, model, dropped)
     return BlockSwapPlan(
