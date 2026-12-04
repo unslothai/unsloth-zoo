@@ -765,12 +765,124 @@ def _indexer_selects_topk(modeling):
     return hasattr(modeling, "select_compression_indices")
 
 
+# transformers >= 5.26 (top-k indexer): at or below `indexer_budget` tokens, with no padding, packing or cache, the
+# indexer keeps every complete group and the tail, so each query sees exactly its causal prefix. Under SDPA the
+# selection still becomes a dense [b, 1, s, s] mask, which forces the memory-efficient kernel (sm80 CUTLASS, about
+# 10-14% of a Qwen4-35B-A3B LoRA step in its backward). The text model then skips the indexer and runs SDPA with
+# is_causal=True (flash / cuDNN). UNSLOTH_QWEN4_QSA_DENSE_CAUSAL=0 keeps the mask.
+_QSA_DENSE_KWARG = "unsloth_qsa_dense_causal"
+QWEN4_QSA_DENSE_STATS = {"dense": 0, "masked": 0}
+
+
+def _qsa_dense_causal_enabled():
+    return os.environ.get("UNSLOTH_QWEN4_QSA_DENSE_CAUSAL", "1") != "0"
+
+
+def _qsa_dense_causal(config, tokens, attention_mask, cache, use_cache, kwargs):
+    """True when the stock indexer would select every causal key: SDPA, no cache, one unpadded unpacked row each, at
+    most indexer_budget tokens. Reads the 2D padding mask on the host once per forward."""
+    if not _qsa_dense_causal_enabled() or getattr(config, "_attn_implementation", None) != "sdpa":
+        return False
+    budget = getattr(config, "indexer_budget", None)
+    if not isinstance(tokens, torch.Tensor) or tokens.dim() < 2 or type(budget) is not int:
+        return False
+    seq = tokens.shape[1]
+    if not isinstance(seq, int) or seq <= 1 or seq > budget:
+        return False
+    if cache is not None or (use_cache if use_cache is not None else getattr(config, "use_cache", False)):
+        return False   # the indexer fills the cache's compressed keys
+    if kwargs.get("output_attentions") or any(
+        kwargs.get(k) is not None for k in ("cu_seq_lens_q", "cu_seq_lens_k", "packed_seq_lengths")
+    ):
+        return False
+    if attention_mask is not None:
+        if not isinstance(attention_mask, torch.Tensor) or attention_mask.dim() != 2 or attention_mask.shape[-1] != seq:
+            return False
+        if torch.compiler.is_compiling() or not bool(attention_mask.all()):
+            return False
+    return True
+
+
+def _make_qsa_dense_text_model_forward(original):
+    import functools
+
+    @functools.wraps(original)
+    def forward(self, *args, **kwargs):
+        if _QSA_DENSE_KWARG not in kwargs and len(args) <= 1:
+            tokens = args[0] if args else kwargs.get("input_ids")
+            if tokens is None:
+                tokens = kwargs.get("inputs_embeds")
+            cache = kwargs.get("cache", kwargs.get("past_key_values"))
+            dense = _qsa_dense_causal(self.config, tokens, kwargs.get("attention_mask"), cache,
+                                      kwargs.get("use_cache"), kwargs)
+            if not torch.compiler.is_compiling():
+                QWEN4_QSA_DENSE_STATS["dense" if dense else "masked"] += 1
+            if dense:
+                kwargs[_QSA_DENSE_KWARG] = True
+        return original(self, *args, **kwargs)
+
+    forward._unsloth_qsa_dense = True
+    return forward
+
+
+def _make_qsa_dense_indexer_forward(original):
+    import functools
+
+    @functools.wraps(original)
+    def forward(self, *args, **kwargs):
+        if kwargs.get(_QSA_DENSE_KWARG) is True:
+            return None   # every causal key: no selection to compute
+        return original(self, *args, **kwargs)
+
+    forward._unsloth_qsa_dense = True
+    return forward
+
+
+def _make_qsa_dense_build_mask(original):
+    import functools
+
+    @functools.wraps(original)
+    def build_attention_mask_from_topk(config, topk_indices, *args, **kwargs):
+        if topk_indices is None:
+            return None   # the dense-causal indexer: SDPA's is_causal path
+        return original(config, topk_indices, *args, **kwargs)
+
+    build_attention_mask_from_topk._unsloth_qsa_dense = True
+    return build_attention_mask_from_topk
+
+
+def patch_qwen4_qsa_dense_causal(modeling, prefix):
+    """Install the three hooks on a transformers >= 5.26 top-k QSA family; False when the layout is not that."""
+    indexer_cls = getattr(modeling, f"{prefix}TextQSAIndexer", None)
+    text_cls = getattr(modeling, f"{prefix}TextModel", None)
+    build = getattr(modeling, "build_attention_mask_from_topk", None)
+    if indexer_cls is None or text_cls is None or build is None or not _indexer_selects_topk(modeling):
+        return False
+    if not _is_transformers_indexer_forward(indexer_cls.forward) and not getattr(
+        indexer_cls.forward, "_unsloth_qsa_dense", False
+    ):
+        return False
+    if not getattr(build, "_unsloth_qsa_dense", False):
+        modeling.build_attention_mask_from_topk = _make_qsa_dense_build_mask(build)
+    if not getattr(indexer_cls.forward, "_unsloth_qsa_dense", False):
+        indexer_cls.forward = _make_qsa_dense_indexer_forward(indexer_cls.forward)
+    if not getattr(text_cls.forward, "_unsloth_qsa_dense", False):
+        text_cls.forward = _make_qsa_dense_text_model_forward(text_cls.forward)
+    return True
+
+
 def _patch_qwen4_exp_rest(modeling, prefix="Qwen4Exp"):
     global _reference_attention_forward, _reference_ple_forward, _reference_qwen4_moe_ple_forward
     moe = prefix == "Qwen4Moe"
     indexer_cls = getattr(modeling, f"{prefix}TextQSAIndexer", None)
     # qwen4_moe ships (5.26) with the top-k indexer only.
     topk_indexer = moe or _indexer_selects_topk(modeling)
+    if topk_indexer:
+        try:
+            patch_qwen4_qsa_dense_causal(modeling, prefix)
+        except Exception as e:
+            if UNSLOTH_ENABLE_LOGGING:
+                logger.warning(f"Unsloth: Could not patch {prefix} dense-causal QSA: {e}")
     if indexer_cls is not None and not topk_indexer:
         # The kill switch drops the fast within-budget path but keeps the filled-slot guard.
         wanted = qwen4_exp_qsa_indexer_forward if _fast_qsa_enabled() else qwen4_exp_qsa_indexer_forward_guarded
