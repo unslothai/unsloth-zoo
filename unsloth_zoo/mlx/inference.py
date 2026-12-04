@@ -3419,8 +3419,8 @@ def _lane_norm_fits(layer, x):
 @functools.lru_cache(maxsize = 512)
 def _lane_norm_layout(geometry, rows, width, dtype, fast):
     widths, split = {}, set()
-    for columns, gs, bits in geometry:
-        reader = matmul.lane_qmm_geometry(rows, columns, width, gs, bits = bits, dtype = dtype)[1]
+    for columns, gs, bits, packed in geometry:
+        reader = "packed" if packed else matmul.lane_qmm_geometry(rows, columns, width, gs, bits = bits, dtype = dtype, packed = False)[1]
         if reader != "simd":
             widths[gs] = widths.get(gs, 0) + columns
             if reader == "bias":
@@ -3433,11 +3433,15 @@ def _lane_norm_readers(projections, x):
     geometry = []
     shape, dtype = x.shape, x.dtype
     for p in projections:
-        if isinstance(p, nn.QuantizedLinear) and not p.training and vars(p).get("_unsloth_lane_qmm"):
+        if isinstance(p, repack.RepackedLinear):
+            # Repacked tiles take the norm's sums at their own group size; compact records only at 64.
+            if not p.training and (p.group_size == 64 or not isinstance(p, repack.RepackedRecordLinear)):
+                geometry.append((p.logical_shape[0], p.group_size, p.bits, True))
+        elif isinstance(p, nn.QuantizedLinear) and not p.training and vars(p).get("_unsloth_lane_qmm"):
             w = dict.get(p, "weight")
             if (type(w) is mx.array and w.ndim == 2
                     and _lane_plain_ready(p, shape, shape[1], shape[-1], dtype, _NAX_QMM_VERIFIED) is not None):
-                geometry.append((w.shape[0], p.group_size, p.bits))
+                geometry.append((w.shape[0], p.group_size, p.bits, False))
     return _lane_norm_layout(tuple(geometry), shape[1], shape[-1], dtype, matmul.fast_lane_verify.get())
 
 
@@ -11885,7 +11889,7 @@ def _verify_lane(p, x, bindings):
     if getattr(_VERIFY_STATE, "lane", False) and x.ndim == 3:
         has_repacked = bool(repack._live)
         if has_repacked and (record := repack.read_record(p)) is not None:
-            prepared = _lane_norm_operands(x) if record.group_size == 64 else None
+            prepared = _lane_norm_operands(x, 64) if record.group_size == 64 else None
             return record.project(x, verify = not getattr(_LANE_STATE, "native", False),
                                   prepared = None if prepared is None else prepared[0])
         dense = getattr(_VERIFY_STATE, "dense_simd_norm", None)
@@ -12024,7 +12028,7 @@ def _lane_projections(ps, x, bindings):
             else:
                 out = repack.record_lane_many(
                     flat, weights, widths, bits, *route, group_size=group_size,
-                    prepared = None if prepared is None or group_size != 64 else mx.stop_gradient(prepared[0]),
+                    prepared = None if group_size != 64 or (sums := _lane_norm_operands(x, 64)) is None else mx.stop_gradient(sums[0]),
                 )
             attach = repack.repacked_input_derivative(group_size, bits=bits)
             served.update({i: attach(x, y.reshape(*x.shape[:-1], -1), weight)
