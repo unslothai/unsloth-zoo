@@ -208,7 +208,6 @@ def test_gemv_rows_vs_fp64(ggml_type, M, gemv_rows):
         assert e_got.max() <= e_stock.max() + torch.finfo(dtype).eps * ref_b.abs().max().item()
         # rows in another order give the same rows bitwise: no cross-row leakage, row masks right
         assert torch.equal(gguf_linear(x.flip(0), packed, ggml_type, (N, K)).flip(0), got), seed
-    # every call above ran the multi-row GEMV to completion (3 per seed), none fell back
     assert gemv_rows == [M] * 9
 
 

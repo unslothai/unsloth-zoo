@@ -176,7 +176,6 @@ def test_cuda_autocast_output_dtype_does_not_depend_on_rows():
 
 @pytest.mark.parametrize("bias_shape, fused", [((32,), True), ((), False), ((1,), False), ((5, 32), False)])
 def test_only_a_vector_bias_reaches_the_fused_kernels(monkeypatch, bias_shape, fused):
-    # The kernels add bias[column]; a scalar or per-row bias must broadcast through F.linear instead.
     import contextlib
 
     packed, shape = _weight()
@@ -198,7 +197,7 @@ def test_only_a_vector_bias_reaches_the_fused_kernels(monkeypatch, bias_shape, f
     w = dequantize_gguf(packed, T.Q4_K, shape, torch.float32)
     assert len(launched) == int(fused)
     if fused:
-        assert launched[0].dtype == x.dtype  # cast like F.linear's route, so eager and traced routes agree
+        assert launched[0].dtype == x.dtype
     want = x.float() @ w.T + bias.to(x.dtype).float()
     assert y.shape == (5, 32)
     torch.testing.assert_close(y.float(), want, atol = 0.1, rtol = 1e-2)

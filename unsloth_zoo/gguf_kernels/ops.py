@@ -543,8 +543,7 @@ def _linear_impl(x, packed, ggml_type, shape, bias, trans_b):
     gemv = M == 1 and trans_b
     # float32 activations take the one-row GEMV or dequantize + matmul only: tl.dot rounds them to tf32, and the
     # multi-row GEMV returned wrong rows for them on T4 with Triton 3.6.
-    # The kernels add one bias element per output column: any other bias shape (a scalar, per-row) broadcasts
-    # through F.linear below.
+    # Kernels add one bias element per output column; a scalar or per-row bias broadcasts through F.linear.
     fused = M > 0 and (bias is None or (bias.dim() == 1 and bias.numel() == outer)) and _fused_ok(x, ggml_type)
     half = x.dtype != torch.float32
     rows = (
@@ -555,7 +554,7 @@ def _linear_impl(x, packed, ggml_type, shape, bias, trans_b):
         try:
             x2 = x2.contiguous()
             # The kernels read the bias at unit stride: a strided view (bias[::2]) would add the wrong elements.
-            # Cast it to x's dtype first, as F.linear on the dequantize + matmul route does, so routes agree.
+            # Cast to x's dtype as F.linear on the dequantize + matmul route does, so the routes agree.
             if bias is not None:
                 bias = _bias_like(bias, x).contiguous()
             out = torch.empty((M, outer), dtype = x.dtype, device = x.device)
@@ -633,7 +632,6 @@ def _linear_backward(ctx, grad):
     grad_x = None
     if ctx.needs_input_grad[0]:
         grad_x = _linear_bwd_op(grad.contiguous(), packed, ctx.ggml_type, ctx.shape)
-    # sum_to_size: a scalar or per-row bias broadcast in the forward, so its gradient sums back to its own shape.
     grad_b = grad.sum_to_size(ctx.bias_shape) if ctx.bias_grad else None
     return grad_x, None, None, None, grad_b
 
