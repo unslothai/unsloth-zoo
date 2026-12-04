@@ -391,10 +391,11 @@ def _vllm_expert_parallel_engine_args(launch_info, standby, other_engine, max_lo
             f"Unsloth: an expert parallel vLLM engine serves one LoRA adapter at a time (max_loras = 1), got "
             f"max_loras = {max_loras}."
         )
-    if standby:
+    if standby and os.environ.get("UNSLOTH_VLLM_EP_STANDBY", "1") == "0":
+        # Standby frees only the KV cache (the weights are the trainer's), on every rank at the same GRPO step.
         raise NotImplementedError(
-            "Unsloth: an expert parallel vLLM engine does not support standby / sleep mode yet "
-            "(UNSLOTH_VLLM_STANDBY); unset it."
+            "Unsloth: UNSLOTH_VLLM_EP_STANDBY = 0 turns standby off for an expert parallel vLLM engine; "
+            "unset UNSLOTH_VLLM_STANDBY as well."
         )
     from vllm.engine.arg_utils import EngineArgs
     good_keys = inspect.signature(EngineArgs).parameters.keys()
