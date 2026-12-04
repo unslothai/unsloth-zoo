@@ -166,3 +166,19 @@ def test_interpreter_exit_does_not_wait_for_background_warm(table, tmp_path):
     out = subprocess.run([sys.executable, str(script)], env = env, check = True, timeout = 300, capture_output = True, text = True)
     exit_s = time.time() - float(out.stdout.strip().splitlines()[-1])
     assert exit_s < 20, exit_s  # each pending 16 MiB read sleeps 30 s
+
+
+def test_ram_warm_up_reads_in_small_pieces(tmp_path, monkeypatch):
+    # Each pread allocates a fresh bytes object per thread: 16 MiB reads kept ~64 MiB of anonymous memory per process
+    # (glibc's raised mmap threshold), which a "ram" table promises not to hold. The whole table is still read.
+    rows = 5 * 1024 * 1024 // (64 * 2)  # 5 MiB of bf16 rows
+    save_file({"t.weight": torch.zeros(rows, 64, dtype = torch.bfloat16)}, str(tmp_path / "model.safetensors"))
+    index = tmp_path / "model.safetensors.index.json"
+    index.write_text(json.dumps({"metadata": {}, "weight_map": {"t.weight": "model.safetensors"}}))
+    monkeypatch.setenv("UNSLOTH_FROZEN_TABLE_WARM", "sync")
+    calls = _spy_pread(monkeypatch)
+    store = FrozenTableStore.from_checkpoint(str(index), {"weight": ["t.weight"]}, mode = "ram", reader = "mmap")
+    stats = _wait(store)
+    assert calls and max(n for _, n, _ in calls) <= 1024 * 1024
+    assert stats["done"] == stats["bytes"] >= rows * 64 * 2
+    store.close()
