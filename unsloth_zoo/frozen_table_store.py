@@ -1007,7 +1007,6 @@ class FrozenTableStore:
         segments = list(self._segments(plane, uniq))
         n = min(self.read_threads, sum(-(-(b - a) // step) for _, _, a, b in segments))
         if n <= 1 or (self.mode == "ram" and uniq.numel() <= step):
-            # Inline: one index_select per shard, no chunking.
             for s, local, a, b in segments:
                 torch.index_select(s.view, 0, local, out=out[a:b])
             return
@@ -1016,12 +1015,8 @@ class FrozenTableStore:
             for lo in range(0, b - a, step):
                 hi = min(lo + step, b - a)
                 tasks.append((s.view, local[lo:hi], out[a + lo: a + hi]))
-        # numpy.take: single threaded and GIL free, so N workers fault N rows at once without each spawning an
-        # OpenMP team (index_select here did: ~1000 threads); writing via numpy also skips inference-tensor checks.
-        # At most n readers (this thread plus n - 1 pool workers, whatever the shared pool's size) drain one task
-        # list. A task starts only under the lock while the list is open, so once this thread has drained it and
-        # seen no read in flight, no worker can write into ``out``: not one whose submit() raised after queueing
-        # (thread start failure), nor one that starts late. close() therefore never unmaps under a running read.
+        # numpy.take, not index_select: single-threaded and GIL-free; index_select spawned ~1000 OpenMP threads.
+        # Late or submit-failed workers find no tasks left and never write into out after we return.
         cond = threading.Condition()
         pending = iter(tasks)
         state = {"active": 0, "error": None}
@@ -1049,7 +1044,7 @@ class FrozenTableStore:
             try:
                 pool.submit(drain)
             except RuntimeError:
-                break  # a worker could not start: this thread reads the rest
+                break
         drain()
         with cond:
             while state["active"]:

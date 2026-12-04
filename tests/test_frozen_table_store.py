@@ -1386,7 +1386,7 @@ def test_forked_child_gets_a_free_read_pool_lock(monkeypatch):
 
 def _disk_store(tmp_path, monkeypatch, threads):
     monkeypatch.setenv("UNSLOTH_FROZEN_TABLE_READ_THREADS", str(threads))
-    monkeypatch.setattr(fts, "_READ_CHUNK_BYTES", 1)  # 64-row tasks
+    monkeypatch.setattr(fts, "_READ_CHUNK_BYTES", 1)
     full = torch.randn(4096, 40).to(torch.bfloat16)
     index, names = _write_sharded(tmp_path, list(torch.split(full, [2048, 2048])))
     store = FrozenTableStore.from_checkpoint(index, {"weight": names}, mode="disk", reader="mmap")
@@ -1408,8 +1408,7 @@ def test_mmap_read_worker_start_failure_reads_inline_and_leaves_no_late_writer(t
     out = torch.empty((ids.numel(), plane.row_bytes), dtype=torch.uint8)
     store._read_mmap(plane, ids, out)
     assert torch.equal(out.view(torch.bfloat16), full[ids])
-    assert len(queued) == 1  # no more submits after a failed one
-    # The retry reuses the buffer; the queued item starting late must not write into it.
+    assert len(queued) == 1
     out.fill_(7)
     for fn, args in queued:
         fn(*args)
@@ -1420,7 +1419,7 @@ def test_mmap_read_worker_start_failure_reads_inline_and_leaves_no_late_writer(t
 def test_mmap_read_concurrency_never_exceeds_the_stores_thread_count(tmp_path, monkeypatch):
     import time
 
-    fts._read_pool(8)  # an earlier store grew the shared pool
+    fts._read_pool(8)
     store, plane, full = _disk_store(tmp_path, monkeypatch, 2)
     lock, live, peak = threading.Lock(), [0], [0]
     real_take = fts.np.take
