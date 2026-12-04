@@ -51,7 +51,7 @@ _KILL_SWITCH = "UNSLOTH_DISABLE_TRITON_CAUSAL_CONV1D"
 _MARK = "_unsloth_triton_causal_conv1d"
 _HUB_MARK = "_unsloth_triton_causal_conv1d_hub"
 
-_GDN_MODELING = ("qwen3_5", "qwen3_5_moe", "qwen3_next", "qwen4_exp")
+_GDN_MODELING = ("qwen3_5", "qwen3_5_moe", "qwen3_next", "qwen4_exp", "qwen4_moe")
 # Mamba2 mixers call the same depthwise causal conv (x (B, D, T), weight (D, W), SiLU) through the
 # same hub decorator, so they share the dispatch on transformers >= 5.15. Older releases gate the
 # whole Mamba2 fast path on the causal_conv1d package itself, so there is nothing to rebind there.
