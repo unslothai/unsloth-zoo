@@ -59,20 +59,19 @@ class _SegmentProcessor:
         self.image_processor = object()
         self.calls = []
 
-    def _segments(self, messages):
+    def _segments(self, messages, add_generation_prompt = False):
         for m in messages:
             yield f"<|im_start|>{m['role']}\n", True
             yield m["content"][0]["text"], False
             yield "<|im_end|>\n", True
+        if add_generation_prompt:
+            yield "<|im_start|>assistant\n", True
 
     def apply_chat_template(self, messages, tokenize = False, add_generation_prompt = False, **kwargs):
+        segments = self._segments(messages, add_generation_prompt)
         if not tokenize:
-            return "".join(text for text, _ in self._segments(messages))
-        return [
-            i
-            for text, special in self._segments(messages)
-            for i in self.tokenizer.tokenize_segment(text, allow_special = special)
-        ]
+            return "".join(text for text, _ in segments)
+        return [i for text, special in segments for i in self.tokenizer.tokenize_segment(text, allow_special = special)]
 
     def _pad(self, rows):
         width = max(map(len, rows))
@@ -142,3 +141,20 @@ def test_processor_without_segments_keeps_the_text_path():
     processor = _TextOnlyProcessor()
     _make_collator(processor)._collate([{"messages": _chat()}])
     assert processor.calls == ["text"]
+
+
+def test_prompt_completion_rows_take_segment_ids():
+    processor = _SegmentProcessor()
+    chat = _chat()
+    batch = _make_collator(processor)._collate([{"prompt": chat[:1], "completion": chat[1:]}])
+    assert processor.calls == ["input_ids", "input_ids"]
+    want = processor.apply_chat_template(chat, tokenize = True)
+    assert batch["input_ids"][0].tolist() == want
+    supervised = [t for t, l in zip(want, batch["labels"][0].tolist()) if l != -100]
+    assert supervised == processor.tokenizer.tokenize_segment("answer<|im_end|>\n", allow_special = True)
+
+
+def test_string_completion_keeps_the_text_path():
+    processor = _SegmentProcessor()
+    _make_collator(processor)._collate([{"prompt": _chat()[:1], "completion": "answer"}])
+    assert processor.calls == ["text", "text"]
