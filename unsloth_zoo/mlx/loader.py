@@ -8648,9 +8648,9 @@ def _subtree_linear_leaf_names(module):
 
 
 def _holds_text_decoder(module):
-    # Anchored on `embed_tokens`, not the type: towers carry position embeddings.
+    # Anchored on the token embedding (`embed_tokens`, or GPT-2's `wte`), not the type: towers carry position embeddings.
     return any(
-        hasattr(child, "embed_tokens") for _, child in module.named_modules()
+        hasattr(child, "embed_tokens") or hasattr(child, "wte") for _, child in module.named_modules()
     )
 
 
