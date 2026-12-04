@@ -94,7 +94,6 @@ def test_expert_parallel_engine_args_refuse_what_is_not_proven():
 
 
 def test_expert_parallel_engine_args_allow_standby(monkeypatch):
-    # Standby frees only the KV cache on every rank; the weights stay mapped (they are the trainer's).
     vu = _vllm_utils()
     pytest.importorskip("vllm")
     monkeypatch.delenv("UNSLOTH_VLLM_EP_STANDBY", raising = False)
