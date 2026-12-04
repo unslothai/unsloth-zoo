@@ -1941,8 +1941,7 @@ _FP8_TABLE_DTYPES = tuple(
 
 
 def _scaled_fp8_table(module):
-    """An fp8 table that carries its own per-tensor scale (transformers' FP8Embedding: Qwen4 / Qwen4Exp's n-gram
-    table, kept fp8 by a CPU load that dequantizes the rest): (weight, scale), else None."""
+    """(weight, scale) of a per-tensor scaled fp8 table (transformers' FP8Embedding, Qwen4 n-gram), else None."""
     weight = getattr(module, "weight", None)
     scale = getattr(module, "weight_scale", None)
     if not isinstance(weight, torch.Tensor) or weight.dtype not in _FP8_TABLE_DTYPES:
@@ -1953,14 +1952,19 @@ def _scaled_fp8_table(module):
 
 
 def _dequantized_fp8_table(weight, scale):
-    """FP8Embedding.forward's rows: fp8 codes in the scale's dtype times the scale."""
-    return weight.detach().to(scale.dtype) * scale.detach()
+    return weight.detach().to(scale.dtype).mul_(scale.detach())
+
+
+def _model_dtype(model):
+    """model.dtype skipping scaled fp8 tables (an fp8 embed_tokens is the first floating parameter)."""
+    tables = {id(t) for m in model.modules() if (table := _scaled_fp8_table(m)) is not None for t in table}
+    return next((p.dtype for p in model.parameters() if p.is_floating_point() and id(p) not in tables),
+                getattr(model, "dtype", None))
 
 
 def _dequantize_fp8_tables(model):
-    """Swap every scaled fp8 table of a merged copy for a 16bit nn.Embedding. The CPU load dequantized everything else
-    and dropped quantization_config, so a merged save that kept the fp8 codes would be read back as 16bit values
-    without their scale. Returns the number of tables swapped."""
+    """Swap scaled fp8 tables for plain nn.Embedding: the CPU load dropped quantization_config, so fp8 codes on disk
+    would be read back without their scale."""
     swapped = 0
     for name, module in list(model.named_modules()):
         table = _scaled_fp8_table(module)
@@ -1986,7 +1990,7 @@ def _merged_copy(model, save_method):
         if (save_method == "merged_16bit" and getattr(model, "dtype", None) == torch.float32) or has_tables:
             import copy
             model = copy.deepcopy(model)
-            # Before any dtype cast: .to() would turn the fp8 codes into 16bit values without their scale.
+            # Before .to(): it would cast the fp8 codes without their scale.
             _dequantize_fp8_tables(model)
             if save_method == "merged_16bit" and model.dtype == torch.float32:
                 model = model.to(torch.bfloat16 if cpu_bf16_supported() else torch.float16)
@@ -2220,7 +2224,7 @@ def _stream_merged_save(model, save_directory, save_method, max_shard_size = Non
 
     lora = {name: module for name, module in hf.named_modules() if isinstance(module, LoraLayer)}
     bf16_stored = {name.replace(".base_layer", "") for name, module in hf.named_modules() if isinstance(module, Bf16StoredLinear)}
-    model_dtype = hf.dtype
+    model_dtype = _model_dtype(hf)
     target = (torch.bfloat16 if cpu_bf16_supported() else torch.float16) \
         if save_method == "merged_16bit" and model_dtype == torch.float32 else None
     # bf16-stored frozen weights are upcast to fp32 first, as the copying path does (unrounded merge / GGUF staging).
@@ -2241,7 +2245,7 @@ def _stream_merged_save(model, save_directory, save_method, max_shard_size = Non
         owner_key = key.rsplit(".", 1)[0]
         if owner_key in tables:
             if key.endswith(".weight_scale"):
-                continue  # folded into the 16bit table below
+                continue
             if key.endswith(".weight"):
                 weight, scale = tables[owner_key]
                 table_dtype = target or scale.dtype
