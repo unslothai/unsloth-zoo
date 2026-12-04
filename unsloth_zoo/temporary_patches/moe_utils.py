@@ -2023,17 +2023,31 @@ def _mxfp4_fused_enabled(param, dtype, rows = None) -> bool:
     return mxfp4_grouped_mm_available(param.device)
 
 
-def _mxfp4_base_grouped_mm(inputs, offsets, counts, weight_provider, recompute, layout):
+def _mxfp4_base_grouped_mm(inputs, offsets, counts, weight_provider, recompute, layout, keep_slot = None, proj = None):
     """Fused decode-in-GEMM, else dequantize with a transposed decode for backward."""
     param, transpose_b = layout
     if is_new_packed_expert_param(param):
-        # NVFP4 / MXFP8: chunked dequantize + grouped GEMM for forward and dX (packed_experts.py).
+        # NVFP4 / MXFP8 / GGUF: chunked dequantize + grouped GEMM for forward and dX (packed_experts.py).
         from unsloth_zoo.packed_experts import packed_expert_grouped_linear
         if (
             inputs.dtype == torch.float32 and inputs.device.type == "cuda"
             and torch.is_autocast_enabled("cuda") and torch.get_autocast_dtype("cuda") in (torch.bfloat16, torch.float16)
         ):
             inputs = inputs.to(torch.get_autocast_dtype("cuda"))
+        if keep_slot is not None and not torch.compiler.is_compiling() and not param.requires_grad:
+            # Inside an Unsloth checkpoint: the replay reuses the first pass's base output (moe_gc_keep_base).
+            try:
+                from unsloth_zoo.temporary_patches.moe_gc_keep_base import kept_packed_mm
+            except ImportError:
+                kept_packed_mm = None
+            if kept_packed_mm is not None:
+                out = kept_packed_mm(
+                    inputs, keep_slot, proj,
+                    lambda x: packed_expert_grouped_linear(x, param, counts, transpose_b),
+                    lambda g: packed_expert_grouped_linear(g, param, counts, not transpose_b),
+                )
+                if out is not None:
+                    return out
         return packed_expert_grouped_linear(inputs, param, counts, transpose_b)
     scales = param.mxfp4_scales
     if scales.device != param.device:
@@ -6169,7 +6183,7 @@ def forward_native_grouped_mm(
         elif _gate_up_layout is not None:
             mm1_out = _mxfp4_base_grouped_mm(
                 permuted_input, offsets, num_tokens_per_expert, _gate_up_provider,
-                _moe_recompute_enabled(_gate_up_src, dtype=hidden_states.dtype), _gate_up_layout,
+                _moe_recompute_enabled(_gate_up_src, dtype=hidden_states.dtype), _gate_up_layout, keep_slot, "gate_up",
             )
         else:
             mm1_out = _nf4_fused_base_mm(permuted_input, offsets, _gate_up_src, "gate_up", hidden_dim, model_type, self)
@@ -6365,7 +6379,7 @@ def forward_native_grouped_mm(
         elif _down_layout is not None:
             mm2_out = _mxfp4_base_grouped_mm(
                 inter, offsets, num_tokens_per_expert, _down_provider,
-                _moe_recompute_enabled(_down_src, dtype=hidden_states.dtype), _down_layout,
+                _moe_recompute_enabled(_down_src, dtype=hidden_states.dtype), _down_layout, keep_slot, "down",
             )
         else:
             mm2_out = _nf4_fused_base_mm(inter, offsets, _down_src, "down", hidden_dim, model_type, self)

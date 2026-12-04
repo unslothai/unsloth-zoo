@@ -28,8 +28,10 @@ kept base the same way.
 Memory: kept outputs live from a layer's first pass to its replay, so all of them coexist at the start of
 backward. They are capped at UNSLOTH_MOE_GC_KEEP_BASE_MB per device (default auto: 4% of the device's total
 memory); past the cap the oldest kept outputs (earliest layers, replayed last) are dropped and recomputed
-as before. UNSLOTH_MOE_GC_KEEP_BASE=0 turns it off. Only the dequant / grouped_mm base path takes part
-(not the fused NF4 GEMM, MXFP4 or the selective dequant plan), and nothing engages while tracing."""
+as before. UNSLOTH_MOE_GC_KEEP_BASE=0 turns it off. The dequant / grouped_mm base path takes part, and so do packed
+expert stacks (packed_experts: GGUF, NVFP4, MXFP8; FP8 block has its own keep in moe_fp8_grouped), whose base GEMM
+decodes the stack each time (kept_packed_mm). The fused NF4 GEMM, legacy MXFP4 and the selective dequant plan do not,
+and nothing engages while tracing."""
 
 __all__ = [
     "KEEP_BASE_STATS",
@@ -38,6 +40,7 @@ __all__ = [
     "keep_base_slot",
     "kept_base_bytes",
     "kept_base_mm",
+    "kept_packed_mm",
 ]
 
 import collections
@@ -235,3 +238,45 @@ def kept_base_mm(inputs, offsets, weight_provider, recompute, lora, source, slot
         # New tensor over the kept storage, so the kept one keeps no autograd history.
         return GroupedMMKeptBase.apply(inputs, offsets, weight_provider, [base.detach()]), lora
     return base, lora
+
+
+class PackedKeptBase(torch.autograd.Function):
+    """Returns the kept base output of a frozen packed stack (handed over in a one-element list, so it is not an
+    autograd input); backward is dX = grad @ W^T through the packed op (`dx_fn`), as the packed op's own backward."""
+
+    @staticmethod
+    def forward(ctx, inputs, dx_fn, box):
+        ctx.dx_fn = dx_fn
+        return box.pop()
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        if not ctx.needs_input_grad[0]:
+            return None, None, None
+        with torch.no_grad():
+            return ctx.dx_fn(grad_output.contiguous()), None, None
+
+
+def kept_packed_mm(inputs, slot, proj, base_fn, dx_fn):
+    """Base output for one projection of a frozen packed stack inside a checkpoint, or None for the normal path.
+    `base_fn(x)` is x @ W and `dx_fn(g)` is g @ W^T, both run without autograd. First pass (no grad): the base
+    GEMM runs and its output is kept. Replay: the kept output (or, when it was dropped, the base recomputed without
+    grad) stands in for the base GEMM, so the replay decodes the stack only for dX. The LoRA stays on the
+    separated path, which recomputes it the same way in both passes."""
+    grad = torch.is_grad_enabled()
+    grad_forward = _grad_forward(slot.frame)
+    if (slot.replaying or grad_forward) != grad:
+        return None
+    if slot.replaying:
+        base = slot.take(proj, inputs.shape[0], inputs.dtype, inputs.device)
+        if base is None:
+            with torch.no_grad():
+                base = base_fn(inputs)
+        return PackedKeptBase.apply(inputs, dx_fn, [base])
+    with torch.no_grad():
+        base = base_fn(inputs)
+    slot.store(proj, base)
+    if grad_forward:
+        # New tensor over the kept storage, so the kept one keeps no autograd history.
+        return PackedKeptBase.apply(inputs, dx_fn, [base.detach()])
+    return base
