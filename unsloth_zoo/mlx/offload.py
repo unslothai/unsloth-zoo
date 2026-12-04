@@ -504,14 +504,16 @@ def ple_sites(model):
 
 
 def _checkpoint_name(store, name):
-    """Checkpoint name for a parameter: its MLX name, the Hugging Face layout (text layout for a text checkpoint mlx-vlm wraps), or an `experts.` stack (omlx)."""
+    """Checkpoint name for a parameter: its MLX name, the Hugging Face layout (text layout for a text checkpoint mlx-vlm wraps,
+    mlx-lm's one n-gram table per head), or an `experts.` stack (omlx)."""
     if name in store.specs:
         return name
     prefix = "language_model.model."
     if name.startswith(prefix):
-        for alternate in ("model.language_model.", "model."):
-            if alternate + name[len(prefix):] in store.specs:
-                return alternate + name[len(prefix):]
+        tail = name[len(prefix):]
+        for alternate in ("model.language_model." + tail, "model." + tail, "model." + tail.replace(".ngram_embedding.shards.", ".ngram_embedding.")):
+            if alternate in store.specs:
+                return alternate
     stacked = re.search(r"\.switch_mlp\.(gate_proj|up_proj|down_proj)\.(\w+)$", name)
     if stacked is not None:
         for projection in (stacked[1], _REFERENCE_NAMES[stacked[1]]):
@@ -1490,7 +1492,8 @@ def offload_experts(model, model_dir, fraction, *, cast_dtype = None):
 
 
 OFFLOAD_CONTEXT_STEP = 256
-_PLE_TENSORS = (".embed_tokens_per_layer.", ".ngram_embedding.shards.")
+# The PLE tables offload_ple can read back: mlx-vlm's n-gram shards.K and mlx-lm's per-head K (not HF's shard_K).
+_PLE_TENSOR = re.compile(r"\.embed_tokens_per_layer\.|\.ngram_embedding\.(?:shards\.)?\d+\.")
 # Tables mlx-vlm always reads row by row from the checkpoint, never resident: DeepSeek V4.1's Engram.
 _MAPPED_TENSORS = (".engram.embed.",)
 _EXPERT_TENSOR = re.compile(r"\.(?:switch_mlp|experts)\.(gate_proj|up_proj|down_proj|w1|w2|w3)\.(weight|scales|biases|bias|global_scale)$")
@@ -1548,7 +1551,7 @@ def offload_inventory(model_dir, dtype_bytes = None):
         total += size
         if name.startswith(("mtp.", "language_model.mtp.")):
             continue
-        if any(part in name for part in _PLE_TENSORS):
+        if _PLE_TENSOR.search(name):
             ple += size
             continue
         match = _EXPERT_TENSOR.search(name)

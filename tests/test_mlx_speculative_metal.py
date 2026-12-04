@@ -2806,6 +2806,91 @@ def test_a_qwen4_moe_checkpoint_loads_and_drafts_as_qwen4_exp(qwen4, tmp_path, m
     assert "qwen4_moe_text" in mtp_split.MTP_SPLITTERS
 
 
+@pytest.mark.parametrize("model_type", ["qwen4_moe", "qwen4_moe_text"])
+def test_a_qwen4_moe_checkpoint_in_mlx_lm_layout_loads_as_the_model_it_was_converted_from(qwen4, tmp_path, monkeypatch, model_type):
+    import inspect
+    import mlx.nn as nn
+    from mlx.utils import tree_flatten
+    from mlx_vlm import utils as vlm_utils
+    from mlx_vlm.models import qwen4_exp
+    from mlx_vlm.speculative.drafters import mtp_split, qwen4_exp_mtp
+    from unsloth_zoo.mlx import loader, utils as zoo_utils
+    from unsloth_zoo.mlx.offload import offload_ple
+    from unsloth_zoo.mlx.speculative import _Qwen4HeadDrafter, native_mtp_drafter
+    # Leave the alias's process-wide state as it was for the tests after this one.
+    drafter_cls = qwen4_exp_mtp.qwen4_exp_mtp.Qwen4ExpMTPDraftModel
+    from transformers import AutoProcessor
+    for package in ("qwen4_moe", "qwen4_moe_text"):   # registers its processor on first import, so before the snapshot
+        with contextlib.suppress(ImportError):
+            importlib.import_module(f"mlx_vlm.models.{package}")
+    for owner, name in ((qwen4_exp.VisionModel, "__init__"), (AutoProcessor, "from_pretrained"), (drafter_cls, "validate_target_compatibility")):
+        monkeypatch.setattr(owner, name, inspect.getattr_static(owner, name))
+    monkeypatch.setattr(vlm_utils, "MODEL_REMAPPING", dict(vlm_utils.MODEL_REMAPPING))
+    monkeypatch.setattr(mtp_split, "MTP_SPLITTERS", {k: v for k, v in mtp_split.MTP_SPLITTERS.items() if not k.startswith("qwen4_moe")})
+    monkeypatch.setattr(loader, "_MLX_VLM_FAMILY_ALIASES_CHECKED", set())
+    loader._ensure_mlx_vlm_family_alias(model_type)
+    if model_type == "qwen4_moe_text" and importlib.util.find_spec("mlx_vlm.models.qwen4_moe_text") is None:
+        pytest.skip("mlx-vlm has no qwen4_moe_text")
+    cls = loader._resolve_mlx_vlm_model_class(model_type)
+    sanitize = inspect.getattr_static(cls, "sanitize")
+    monkeypatch.setattr(cls, "sanitize", getattr(sanitize, "__wrapped__", sanitize))
+    model, ids = qwen4
+    # mlx-lm's layout: no language_model prefix, folded norms, block_inject_weight merged, one n-gram table per head.
+    folded = ("q_layernorm.weight", "k_layernorm.weight", "q_norm.weight", "k_norm.weight", "hc_norm.weight",
+              "norm_key.weight", "norm_query.weight", "norm_conv.weight")   # mlx-lm's _FOLD_ONE
+    lm = {k: v.astype(mx.float32) + 1 if k.endswith(folded) else v
+          for k, v in tree_flatten(model.language_model.parameters())}
+    # mlx-lm names every quantized module under its own path; one read under another name gets a default none uses.
+    spec = lambda m: {"group_size": m.group_size, "bits": m.bits, "mode": "affine"}
+    quantization = {"group_size": 64, "bits": 6, "mode": "affine"}
+    for path, module in model.language_model.named_modules():
+        parts = ("weight", "scales", "biases")
+        if hasattr(module, "bits") and ".shards." not in path and not path.endswith("block_inject_weight"):
+            quantization[path] = spec(module)
+        if "block_inject_weight" in module:
+            for part in parts:
+                down, inject = f"{path}.input_mix_weight_down.{part}", f"{path}.block_inject_weight.{part}"
+                lm[down] = mx.concatenate([lm[down], lm.pop(inject)])
+        if path.endswith("ple_embedding"):
+            for constant in ("layer_multipliers", "ngram_heads_vocab_sizes", "ngram_heads_offsets"):   # mlx-lm drops them
+                del lm[f"{path}.{constant}"]
+            shards = range(len(module.ngram_embedding.shards))
+            table = {part: mx.concatenate([lm.pop(f"{path}.ngram_embedding.shards.{i}.{part}") for i in shards]) for part in parts}
+            sizes, offsets = module.ngram_heads_vocab_sizes.tolist(), module.ngram_heads_offsets.tolist()
+            assert len(sizes) > 1 and table["weight"].shape[0] >= sum(sizes)   # mlx-vlm pads its joined table
+            for head, (start, size) in enumerate(zip(offsets, sizes)):
+                lm.update({f"{path}.ngram_embedding.{head}.{part}": table[part][start:start + size] for part in parts})
+                quantization[f"{path}.ngram_embedding.{head}"] = spec(module.ngram_embedding.shards[0])
+    # An MTP head grafted on as-is (HF layout): its own block_inject_weight must not read as a non-mlx-lm trunk.
+    head = qwen4_exp_mtp.Model(qwen4_exp_mtp.ModelConfig.from_dict({"text_config": QWEN4_TEXT}))
+    nn.quantize(head, group_size = 32, bits = 4, class_predicate = lambda name, layer: hasattr(layer, "to_quantized") and not name.endswith("mlp.gate"))
+    prefix = "model.mtp." if model_type == "qwen4_moe" else "language_model.mtp."   # mlx-vlm's drafter reads either
+    mtp = {f"{prefix}{k}": v for k, v in tree_flatten(head.parameters())}
+    assert any(".block_inject_weight." in k for k in mtp)
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), {**lm, **mtp}, metadata = {"format": "mlx"})
+    # mlx-vlm resolves the family case-insensitively and keeps the config's spelling.
+    config = {**_qwen4_moe_config(model), "model_type": "Qwen4_moe"} if model_type == "qwen4_moe" else _qwen4_moe_config(model)["text_config"]
+    (tmp_path / "config.json").write_text(json.dumps({**config, "quantization": quantization}))
+    with pytest.raises(Exception):
+        vlm_utils.load_model(tmp_path)
+    loader._ensure_qwen4_mlx_lm_layout(model_type)
+    loaded = vlm_utils.load_model(tmp_path)
+    loader._ensure_qwen4_mlx_lm_layout(model_type)   # wraps once
+    assert cls.sanitize.__wrapped__ is getattr(sanitize, "__wrapped__", sanitize)
+    # The GGUF export's norm-offset probe sees upstream's sanitize, which shifts nothing here.
+    assert zoo_utils._mlx_measure_norm_offsets(lambda probe: zoo_utils._mlx_sanitize_probe(loaded, probe), {**lm, **mtp}) == {}
+    prompt, expected = mx.array([ids[0]]), model.language_model(mx.array([ids[0]])).logits
+    assert mx.allclose(loaded.language_model(prompt).logits, expected, atol = 2e-2, rtol = 2e-2)
+    norms = {k: v for k, v in tree_flatten(model.language_model.parameters()) if k.endswith(folded)}   # a short prompt skips the indexer's
+    params = dict(tree_flatten(loaded.language_model.parameters()))
+    assert len({k.rsplit(".", 2)[-2] for k in norms}) == len(folded) and all(mx.allclose(v, params[k], atol = 1e-2) for k, v in norms.items())
+    # mlx-lm's per-head n-gram tables are read back from the checkpoint when offloaded.
+    report = offload_ple(loaded, str(tmp_path), 1.0)
+    assert report["tables"] > 0 and report["skipped"] == []
+    assert mx.allclose(loaded.language_model(prompt).logits, expected, atol = 2e-2, rtol = 2e-2)
+    assert type(native_mtp_drafter(tmp_path, loaded)) is _Qwen4HeadDrafter
+
+
 GLM5_TEXT = dict(model_type = "glm5_next_text", hidden_size = 256, num_hidden_layers = 4, num_nextn_predict_layers = 1, vocab_size = 512,
                  num_attention_heads = 2, num_key_value_heads = 2, q_lora_rank = 128, kv_lora_rank = 64, qk_head_dim = 64, qk_nope_head_dim = 64,
                  qk_rope_head_dim = 0, v_head_dim = 64, head_dim = 0, intermediate_size = 256, moe_intermediate_size = 64, n_routed_experts = 4,

@@ -3910,6 +3910,116 @@ def _alias_mlx_vlm_mtp_drafter(model_type, base) -> None:
         cls.validate_target_compatibility = validate_target_compatibility
 
 
+_QWEN4_MOE_MODEL_TYPES = ("qwen4_moe", "qwen4_moe_text")
+# mlx-lm's qwen4_exp stores these norms folded as `1 + w`; mlx-vlm keeps `w` and adds 1 in float32.
+_QWEN4_LM_FOLDED_NORMS = ("q_layernorm.weight", "k_layernorm.weight", "q_norm.weight", "k_norm.weight",
+                          "hc_norm.weight", "norm_key.weight", "norm_query.weight", "norm_conv.weight")
+_QWEN4_NGRAM_CONSTANTS = ("layer_multipliers", "ngram_heads_vocab_sizes", "ngram_heads_offsets")
+_QWEN4_LM_NGRAM_HEAD = re.compile(r"\.ngram_embedding\.(\d+)\.")
+# Outside the language model, so layout checks skip them. The vision tower passes through; a grafted MTP head is
+# dropped as mlx-vlm 0.8.3 drops it (0.8.1 / 0.8.2 drop only "mtp."), its drafter reading the checkpoint itself.
+_QWEN4_VISION_PREFIXES = ("vision_tower.", "model.visual.")
+_QWEN4_MTP_PREFIXES = ("mtp.", "model.mtp.", "language_model.mtp.")
+
+
+def _is_qwen4_mlx_lm_layout(weights) -> bool:
+    # mlx-lm drops the language_model prefix and merges block_inject_weight into input_mix_weight_down.
+    trunk = [k for k in weights if not k.startswith(_QWEN4_VISION_PREFIXES + _QWEN4_MTP_PREFIXES)]
+    return (any(k.startswith("model.layers.") for k in trunk)
+            and not any(k.startswith(("language_model.", "model.language_model.")) or ".block_inject_weight." in k for k in trunk))
+
+
+def _from_qwen4_mlx_lm_layout(model, weights):
+    """Renames, unfolds and splits mlx-lm's qwen4_exp layout into mlx-vlm's, the n-gram tables staying one per head."""
+    import mlx.core as mx
+
+    out, derived = {}, []
+    for key, value in weights.items():
+        if key.startswith(_QWEN4_MTP_PREFIXES):
+            continue
+        if key.startswith(_QWEN4_VISION_PREFIXES):
+            out[key] = value
+            continue
+        if key.endswith(_QWEN4_LM_FOLDED_NORMS):
+            value = value.astype(mx.float32) - 1
+            derived.append(value)
+        out["language_model." + _QWEN4_LM_NGRAM_HEAD.sub(r".ngram_embedding.shards.\1.", key)] = value
+    for name, module in model.language_model.named_modules():
+        path = "language_model." + name
+        if "block_inject_weight" in module and "input_mix_weight_down" in module:
+            rows = module.input_mix_weight_down.weight.shape[0]
+            down = f"{path}.input_mix_weight_down"
+            if out[f"{down}.weight"].shape[0] != rows + module.block_inject_weight.weight.shape[0]:
+                raise ValueError(f"Unsloth: {down} does not hold the merged block_inject_weight")
+            for part in ("weight", "scales", "biases"):
+                if (merged := out.pop(f"{down}.{part}", None)) is not None:
+                    out[f"{down}.{part}"] = merged[:rows]
+                    out[f"{path}.block_inject_weight.{part}"] = merged[rows:]
+                    derived += (out[f"{down}.{part}"], out[f"{path}.block_inject_weight.{part}"])
+        if name.endswith("ple_embedding"):
+            # mlx-lm dropped these after checking them against the config they are built from.
+            for constant in _QWEN4_NGRAM_CONSTANTS:
+                out[f"{path}.{constant}"] = getattr(module, constant)
+    # Lazy, these share one command buffer reading the whole checkpoint, which can outlast the Metal watchdog.
+    mx.eval(derived)
+    return out
+
+
+def _bind_qwen4_per_head_ngram_tables(model, weights, required) -> bool:
+    """Sizes the n-gram shards as the checkpoint's one table per head, so no table is copied."""
+    from itertools import accumulate
+    import mlx.nn as nn
+
+    bound = False
+    for name, module in model.language_model.named_modules():
+        table = module.get("ngram_embedding") if name.endswith("ple_embedding") else None
+        if table is None or not hasattr(table, "shard_offsets"):
+            continue
+        prefix = f"language_model.{name}.ngram_embedding.shards."
+        sizes = module.ngram_heads_vocab_sizes.tolist()
+        count = sum(k.startswith(prefix) and k.endswith(".weight") for k in weights)
+        heads = [weights.get(f"{prefix}{h}.weight") for h in range(len(sizes))]
+        if count != len(sizes) or any(t is None or t.shape[0] != s for t, s in zip(heads, sizes)):
+            if required:
+                raise ValueError(f"Unsloth: language_model.{name} n-gram tables do not match the configured head sizes")
+            continue
+        bound = True
+        # Sanitize is replayed on a loaded model, whose tables are already bound.
+        if table.shard_sizes != tuple(sizes):
+            table.shard_sizes = tuple(sizes)
+            table.shards = [nn.Embedding(size, table.dims) for size in sizes]
+            table.shard_offsets = tuple(accumulate(sizes, initial=0))
+    return bound
+
+
+def _qwen4_injects_packed_like_mix_down(weights) -> set:
+    """block_inject_weight modules packed as their input_mix_weight_down, as when split from mlx-lm's merged tensor."""
+    found = set()
+    for key in weights:
+        if not key.endswith(".block_inject_weight.scales"):
+            continue
+        inject = key[:-len(".scales")]
+        down = inject[:-len("block_inject_weight")] + "input_mix_weight_down"
+        if (all(f"{down}.{part}" in weights and weights[f"{inject}.{part}"].shape[-1] == weights[f"{down}.{part}"].shape[-1]
+                for part in ("weight", "scales"))
+                and (f"{inject}.biases" in weights) == (f"{down}.biases" in weights)
+                and weights[f"{inject}.scales"].dtype == weights[f"{down}.scales"].dtype):
+            found.add(inject)
+    return found
+
+
+def _qwen4_mlx_lm_quantization_paths(path, injects, bound) -> tuple:
+    short = path.removeprefix("language_model.")
+    head, sep, index = short.rpartition(".ngram_embedding.shards.")
+    if path in injects:
+        alias = short[:-len("block_inject_weight")] + "input_mix_weight_down"
+    elif sep and bound:
+        alias = f"{head}.ngram_embedding.{index}"
+    else:
+        return ()
+    return alias, "language_model." + alias   # mlx-vlm's text-only configs move quantization keys under language_model.
+
+
 def _keep_qwen4_ngram_tables_resident(model_type) -> None:
     """mlx-vlm 0.8.3's qwen4_exp sanitize swaps float n-gram tables for rows read on the host from the checkpoint;
     training, runtime quantization, full fine-tuning and every sanitize replay read the tables as parameters, so
@@ -3922,6 +4032,37 @@ def _keep_qwen4_ngram_tables_resident(model_type) -> None:
         return
     if hasattr(storage, "offload_ngram_embeddings"):
         storage.offload_ngram_embeddings = lambda model, weights, sources: None
+
+
+def _ensure_qwen4_mlx_lm_layout(model_type) -> None:
+    """Let mlx-vlm's Qwen4-MoE read mlx-lm's layout; marked as Unsloth Studio's `mlx_qwen4_moe` patch, so only one wraps."""
+    if str(model_type or "").lower() not in _QWEN4_MOE_MODEL_TYPES:
+        return
+    cls = _resolve_mlx_vlm_model_class(model_type)
+    original = getattr(cls, "sanitize", None)
+    if original is None or getattr(original, "_unsloth_qwen4_moe", False):
+        return
+
+    @wraps(original)
+    def sanitize(self, weights):
+        # Stand-ins replayed without the model's modules only rename.
+        if (str(getattr(self.config, "model_type", "") or "").lower() in _QWEN4_MOE_MODEL_TYPES
+                and getattr(self, "language_model", None) is not None):
+            # The GGUF export's norm-offset probe must see only upstream's sanitize, not this unfolding.
+            lm_layout = _is_qwen4_mlx_lm_layout(weights) and not getattr(self, "_unsloth_measuring_norm_offsets", False)
+            if lm_layout:
+                weights = _from_qwen4_mlx_lm_layout(self, weights)
+            bound = _bind_qwen4_per_head_ngram_tables(self, weights, required=lm_layout)
+            injects = _qwen4_injects_packed_like_mix_down(weights)
+            # Decided by the tensors, not the layout: a model loaded from mlx-lm's layout and saved keeps its keys.
+            self.__dict__.pop("quantization_path_aliases", None)
+            upstream = getattr(self, "quantization_path_aliases", None)
+            self.quantization_path_aliases = lambda path: (
+                *(upstream(path) if upstream else ()), *_qwen4_mlx_lm_quantization_paths(path, injects, bound))
+        return original(self, weights)
+
+    sanitize._unsloth_qwen4_moe = True
+    cls.sanitize = sanitize
 
 
 def _ensure_safe_text_wrapper_sanitize(model_type: str) -> None:
@@ -10415,6 +10556,7 @@ class FastMLXModel:
 
         model_type = config_data.get("model_type", "")
         _ensure_mlx_vlm_family_alias(model_type)
+        _ensure_qwen4_mlx_lm_layout(model_type)
         _keep_qwen4_ngram_tables_resident(model_type)
 
         is_vlm = False
