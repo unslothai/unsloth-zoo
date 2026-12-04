@@ -416,6 +416,15 @@ def test_lazy_weights_env_leaves_the_load_lazy(tmp_path, monkeypatch):
     assert mx.get_active_memory() - before < _SMALLEST_LAYER
 
 
+def test_a_full_fine_tune_never_trains_integer_leaves():
+    from mlx.utils import tree_flatten
+    table = nn.Embedding(4, 2)
+    table.offsets, table.mask = mx.array([0, 3], mx.int64), mx.array([True, False])   # Qwen4's n-gram constants are int64
+    model = nn.Sequential(nn.Linear(2, 2), table)
+    _finish_load(model, None)
+    assert sorted(k for k, _ in tree_flatten(model.trainable_parameters())) == ["layers.0.bias", "layers.0.weight", "layers.1.weight"]
+
+
 def test_unwalkable_weights_report_but_do_not_fail_the_load(tmp_path, capsys):
     model = _lazy_model(tmp_path)
 

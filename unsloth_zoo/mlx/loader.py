@@ -4136,6 +4136,22 @@ def _freeze_text_only_full_finetune(model) -> None:
         _freeze_outside_language_model(model)
 
 
+def _freeze_integer_leaves(model) -> None:
+    """Integer and bool arrays (Qwen4's n-gram hash constants) take no gradient; a full fine-tune's optimizer would
+    still cast them to float and break the lookups they index."""
+    import mlx.core as mx
+    import mlx.nn as nn
+
+    named_modules = getattr(model, "named_modules", None)
+    if named_modules is None:
+        return
+    for _, module in named_modules():
+        if isinstance(module, nn.Module):
+            keys = [k for k, v in module.items() if isinstance(v, mx.array) and not mx.issubdtype(v.dtype, mx.inexact)]
+            if keys:
+                module.freeze(keys=keys, recurse=False)
+
+
 def _fix_full_finetune_modality_weights(model) -> None:
     """Phi-4-multimodal sets its decoder weights from frozen copies for each input's modality, over what full
     fine-tuning changed; it keeps one set with every adapter merged instead, as its quantized load does."""
@@ -9423,6 +9439,7 @@ def _finish_load(model, tokenizer):
     _fix_missing_no_grad(model)
     # A call, not an if: tests/test_mlx_attention_metal.py keeps this body straight-line so the attention patch above can never sit behind a branch.
     _freeze_text_only_full_finetune(model)
+    _freeze_integer_leaves(model)
     _fix_full_finetune_modality_weights(model)
     _materialize_weights(model)
     _stamp_remote_code_trust(model)
