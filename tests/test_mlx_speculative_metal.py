@@ -4097,6 +4097,7 @@ def test_a_drafter_pins_fast_verify_for_its_target(qwen_4bit, monkeypatch, pinne
 
 
 def test_fast_verify_available_reports_what_the_lane_kernel_takes(qwen_4bit, monkeypatch, tmp_path):
+    import subprocess, sys
     from unsloth_zoo.mlx import inference, matmul, nax
     if not matmul.lane_qmm_available():
         pytest.skip("the lane kernel needs an Apple GPU")
@@ -4117,8 +4118,13 @@ def test_fast_verify_available_reports_what_the_lane_kernel_takes(qwen_4bit, mon
     tensors = {**row(136, 16), **row(132, 16), **row(8, 16)}   # 132 outputs are no multiple of 8
     assert checkpoint(dict(model_type = "qwen3_5_moe", quantization = quantization), tensors) == (True, "", 2)
     assert checkpoint(dict(model_type = "gemma4", quantization = quantization), tensors) == (False, "no_eligible_projections", 0)
+    text, prefixed = {f"model.{k}": v for k, v in tensors.items()}, dict(mode = "mxfp4", **{"model.language_model.p136": quantization})
+    assert checkpoint(dict(model_type = "qwen3_5_moe", quantization = prefixed), text) == (True, "", 1)   # one module, two prefixes
+    checkpoint(dict(model_type = "qwen4", quantization = quantization), tensors)   # a cold check imports nothing of mlx-vlm
+    cold = subprocess.run([sys.executable, "-c", f"import sys; from unsloth_zoo.mlx import inference; print(inference.fast_verify_checkpoint_available({str(tmp_path)!r}).available, 'mlx_vlm' in sys.modules)"], capture_output = True, text = True, check = True)
+    assert cold.stdout.split()[-2:] == [str(importlib.util.find_spec("mlx_vlm.models.qwen4") is not None), "False"]
     assert checkpoint(dict(model_type = "inkling2_loop", quantization = quantization), tensors) == (True, "", 2)
-    for model_type in ("qwen4_exp", "qwen4_moe"):
+    for model_type in ("qwen4_exp", "qwen4_moe", "Qwen4_Moe", *[t for t in ("qwen4", "Qwen4_Text", "qwen4_moe_text") if importlib.util.find_spec(f"mlx_vlm.models.{t.lower()}")]):
         assert checkpoint(dict(model_type = model_type, quantization = quantization), tensors) == (True, "", 2)
     if importlib.util.find_spec("mlx_vlm.models.inkling2") is not None:
         assert all(hasattr(importlib.import_module(name), "LanguageModel") for name in set(inference.LANE_FAMILIES.values()))

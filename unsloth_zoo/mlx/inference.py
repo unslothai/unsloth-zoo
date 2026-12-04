@@ -24,6 +24,7 @@ import ast
 import functools
 import copy
 import hashlib
+import importlib.util
 import inspect
 import itertools
 import json
@@ -7070,6 +7071,20 @@ def int8_prefill_available(model):
                                     for module in modules.values()))
 
 
+def _module_path(name):
+    name = name.removeprefix("language_model.")
+    return "model." + name[len("model.language_model."):] if name.startswith("model.language_model.") else name
+
+
+def _layer_quantization(quantization):
+    """Tensor prefix -> per-layer setting, matched by module path however the checkpoint prefixes it, as mlx-vlm does."""
+    paths = {}
+    for key, value in quantization.items():
+        if isinstance(value, (dict, bool)):
+            paths.setdefault(_module_path(key), value)
+    return lambda prefix: quantization[prefix] if prefix in quantization else paths.get(_module_path(prefix), quantization)
+
+
 def int8_prefill_checkpoint_available(model_dir):
     """`int8_prefill_available` for the directory of a downloaded MLX checkpoint, judged from its
     config.json and safetensors headers without loading it: reason "not_downloaded" when either is
@@ -7082,6 +7097,7 @@ def int8_prefill_checkpoint_available(model_dir):
     if not (model_dir / "config.json").is_file() or not shards:
         return Int8PrefillStatus(False, "not_downloaded", 0)
     quantization = json.loads((model_dir / "config.json").read_text()).get("quantization") or {}
+    layer_quantization = _layer_quantization(quantization)
     tensors = {}
     for shard in shards:
         with open(shard, "rb") as file:
@@ -7092,10 +7108,7 @@ def int8_prefill_checkpoint_available(model_dir):
             continue
         prefix = name.removesuffix(".scales")
         weight = tensors.get(f"{prefix}.weight")
-        # Per-layer settings are keyed by module path, which mlx-vlm also matches without "language_model.",
-        # and what they leave out takes MLX's defaults rather than the checkpoint-wide setting.
-        layer = next((quantization[key] for key in (prefix, prefix.removeprefix("language_model."))
-                      if key in quantization), quantization)
+        layer = layer_quantization(prefix)
         if weight is None or not isinstance(layer, dict) or scales["dtype"] not in ("BF16", "F16"):
             continue
         bits, shape = layer.get("bits", 4), weight["shape"]
@@ -11288,6 +11301,16 @@ def fast_verify_available(model):
     return _fast_verify_status(len(_lane_coverage(model, None)[3]))
 
 
+# mlx-vlm's own Qwen4 families build on qwen4_exp's language model; found on disk, as importing mlx_vlm has side effects.
+_QWEN4_EXP_LANGUAGE_TYPES = ("qwen4", "qwen4_text", "qwen4_moe_text")
+
+
+def _mlx_vlm_ships(model_type) -> bool:
+    spec = importlib.util.find_spec("mlx_vlm")
+    roots = (spec.submodule_search_locations or ()) if spec is not None else ()
+    return any(Path(root, "models", model_type, "__init__.py").is_file() for root in roots)
+
+
 def fast_verify_checkpoint_available(model_dir):
     """`fast_verify_available` for the directory of a downloaded MLX checkpoint, judged from its config.json and
     safetensors headers without loading it: reason "not_downloaded" when either is missing."""
@@ -11300,11 +11323,14 @@ def fast_verify_checkpoint_available(model_dir):
     config = json.loads((model_dir / "config.json").read_text())
     from .utils import MLX_VLM_FAMILY_ALIASES
 
-    model_type = str(config.get("model_type"))
+    model_type = str(config.get("model_type")).lower()
     family = SPECULATIVE_FAMILIES.get(MLX_VLM_FAMILY_ALIASES.get(model_type, model_type).removesuffix("_moe"))
+    if model_type in _QWEN4_EXP_LANGUAGE_TYPES and _mlx_vlm_ships(model_type):
+        family = SPECULATIVE_FAMILIES.get("qwen4_exp")
     if (family is None or "lanes" not in family.capabilities) and model_type not in LANE_FAMILIES:
         return FastVerifyStatus(False, "no_eligible_projections", 0)
     quantization = config.get("quantization") or {}
+    layer_quantization = _layer_quantization(quantization)
     tensors = {}
     for shard in shards:
         with open(shard, "rb") as file:
@@ -11315,8 +11341,7 @@ def fast_verify_checkpoint_available(model_dir):
         weight = tensors.get(f"{prefix}.weight")
         if prefix == name or weight is None or f"{prefix}.biases" not in tensors or len(weight["shape"]) != 2:
             continue
-        layer = next((quantization[key] for key in (prefix, prefix.removeprefix("language_model."))
-                      if key in quantization), quantization)
+        layer = layer_quantization(prefix)
         if isinstance(layer, dict):
             bits = layer.get("bits", 4)
             projections += matmul.lane_qmm_supported(weight["shape"][0], weight["shape"][1] * 32 // bits,
