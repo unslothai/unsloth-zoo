@@ -1166,6 +1166,7 @@ def _merge_and_overwrite_lora(
     vocab_modules = None,
     fp8_header_cache = None,
     source_path = None,
+    fp8_shard_files = None,
 ):
     # All Unsloth Zoo code licensed under LGPLv3
     # Merges LoRA and overwrites the safetensors file it was merged to (written from source_path when given)
@@ -1196,6 +1197,7 @@ def _merge_and_overwrite_lora(
             weight_block_size = weight_block_size,
             biases = biases, vocab_modules = vocab_modules,
             header_cache = fp8_header_cache,
+            shard_files = fp8_shard_files,
         )
     pass
 
@@ -3064,6 +3066,11 @@ def _fp4_packed_scale_key(key, dtype_of):
 
 
 def _fp4_packed_dequantize(packed, scale, key):
+    if scale is None:
+        raise RuntimeError(
+            f"Unsloth: fp4-packed weight '{key}' has no e8m0 scale in this export's shards; cannot dequantize "
+            "to 16bit. The merged model would be corrupted."
+        )
     if (
         packed.dtype not in (torch.int8, torch.uint8)
         or packed.ndim < 2
@@ -3078,7 +3085,13 @@ def _fp4_packed_dequantize(packed, scale, key):
         )
     from unsloth_zoo.mxfp4_dequant import mxfp4_dequantize_torch
     blocks = packed.view(torch.uint8).reshape(*packed.shape[:-1], packed.shape[-1] // 16, 16)
-    return mxfp4_dequantize_torch(blocks, scale.view(torch.uint8), dtype = torch.float32)
+    exponents = scale.view(torch.uint8)
+    out = mxfp4_dequantize_torch(blocks, exponents, dtype = torch.float32)
+    # e8m0 0xFF is NaN: the whole 32-value block is NaN, not 2^128 times its codes.
+    nan_blocks = exponents == 0xFF
+    if bool(nan_blocks.any()):
+        out = out.masked_fill(nan_blocks.repeat_interleave(32, dim = -1), float("nan"))
+    return out
 
 # compressed-tensors nvfp4-pack-quantized: <base>.weight_packed is uint8 (two E2M1 codes per byte, low nibble first)
 # with FP8 <base>.weight_scale per 16 columns and <base>.weight_global_scale; a 16bit merge writes <base>.weight.
@@ -3252,18 +3265,23 @@ def _fp8_dequantize_weight(file, header_metadata, weight_key, weight_block_size 
     W_real = _fp8_dequant_blockwise(W, scale_inv, block_size = weight_block_size)
     return W_real, scale_keys
 
-def _build_cross_shard_fp8_index(save_directory, current_filename, header_cache = None):
+def _build_cross_shard_fp8_index(save_directory, current_filename, header_cache = None, shard_files = None):
     """{key: (filename, dtype)} for tensors in the OTHER *.safetensors shards (headers only,
     no tensor reads). HF shards a weight and its scale companion independently, so an FP8
     weight and its `*.weight_scale(_inv)` can land in different files; this lets the rewrite
     find a scale elsewhere and drop a scale whose weight was dequantized elsewhere.
+    `shard_files`: the export's own shards (nested `weights/...` paths too). Without it every
+    top-level *.safetensors is read, so an older export's unindexed shard could supply a scale.
     `header_cache` (one export's shard loop) reuses a header while (inode, size, mtime) holds."""
     index = {}
-    try:
-        siblings = [f for f in os.listdir(save_directory)
-                    if f.endswith(".safetensors") and f != current_filename]
-    except OSError:
-        return index
+    if shard_files is not None:
+        siblings = [f for f in shard_files if f != current_filename]
+    else:
+        try:
+            siblings = [f for f in os.listdir(save_directory)
+                        if f.endswith(".safetensors") and f != current_filename]
+        except OSError:
+            return index
     for fn in siblings:
         path = os.path.join(save_directory, fn)
         stamp = entries = None
@@ -3397,7 +3415,7 @@ def _drop_resolved_fp8_scales_after_rewrite(save_directory, filenames, prerewrit
     return removed
 pass
 
-def _merge_and_overwrite_lora_fp8(save_directory, filename, lora_weights, output_dtype, model_class_name, tie_word_embeddings = False, weight_block_size = None, biases = None, vocab_modules = None, header_cache = None):
+def _merge_and_overwrite_lora_fp8(save_directory, filename, lora_weights, output_dtype, model_class_name, tie_word_embeddings = False, weight_block_size = None, biases = None, vocab_modules = None, header_cache = None, shard_files = None):
     # All Unsloth Zoo code licensed under LGPLv3
     # Dequantize FP8 to 16bit, merge LoRA, drop scales, atomically rewrite the shard.
     if header_cache is not None:
@@ -3441,7 +3459,7 @@ def _merge_and_overwrite_lora_fp8(save_directory, filename, lora_weights, output
             )
 
         # FP8 weight/scale pairs can be split across shards, so index the other shards once.
-        cross_shard = _build_cross_shard_fp8_index(save_directory, filename, header_cache)
+        cross_shard = _build_cross_shard_fp8_index(save_directory, filename, header_cache, shard_files)
 
         def _load_cross_shard_scale(scale_key):
             entry = cross_shard.get(scale_key)
@@ -3504,6 +3522,10 @@ def _merge_and_overwrite_lora_fp8(save_directory, filename, lora_weights, output
 
             output_key = key
             if key in other_nvfp4_companions:
+                tensors[key] = file.get_tensor(key)
+                continue
+            if key.endswith(".scale") and not _dot_scale_is_companion(key[: -len(".scale")], _has_key_anywhere):
+                # A module's own `.scale` buffer beside a canonical weight scale: kept as is, even when FP8-typed.
                 tensors[key] = file.get_tensor(key)
                 continue
             if key.endswith(_NVFP4_PACKED_SUFFIX):
@@ -6472,6 +6494,7 @@ def merge_and_overwrite_lora(
                 tie_word_embeddings = _merge_tie_word_embeddings,
                 weight_block_size = _merge_weight_block_size,
                 header_cache = _prerewrite_header_cache,
+                shard_files = final_safetensors_list,
             )
         _drop_resolved_fp8_scales_after_rewrite(save_directory, final_safetensors_list, _prerewrite_fp8_keys)
         # Model is now 16bit on disk; merge expert LoRA via the standard (non-quantized) path.
@@ -6560,6 +6583,7 @@ def merge_and_overwrite_lora(
             vocab_modules = _vocab_modules,
             fp8_header_cache = _fp8_header_cache,
             source_path = _deferred_sources.pop(filename, None),
+            fp8_shard_files = final_safetensors_list,
         )
         n_saved_modules += merged_count
         safetensor_keys_seen.update(shard_keys)

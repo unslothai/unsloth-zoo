@@ -134,3 +134,67 @@ def test_fp4_packed_scale_shape_mismatch_raises():
 
     with pytest.raises(RuntimeError, match="does not match its e8m0"):
         _fp4_packed_dequantize(torch.zeros(4, 32, dtype=torch.int8), torch.ones(4, 3).to(torch.float8_e8m0fnu), "w")
+
+
+def _rewrite(tmp_path, files, **kw):
+    from collections import defaultdict
+
+    from unsloth_zoo.saving_utils import (
+        _collect_fp8_weight_keys, _drop_resolved_fp8_scales_after_rewrite, _merge_and_overwrite_lora_fp8,
+    )
+
+    pre = _collect_fp8_weight_keys(str(tmp_path), files)
+    for fn in files:
+        _merge_and_overwrite_lora_fp8(str(tmp_path), fn, defaultdict(lambda: None), torch.bfloat16, "TestForCausalLM",
+                                      shard_files=files, **kw)
+    _drop_resolved_fp8_scales_after_rewrite(str(tmp_path), files, pre)
+    out = {}
+    for fn in files:
+        with safe_open(str(tmp_path / fn), "pt") as f:
+            out.update({k: f.get_tensor(k) for k in f.keys()})
+    return out
+
+
+def test_an_unlisted_older_shard_never_supplies_a_scale(tmp_path):
+    # An earlier export left an unindexed shard in the destination; only this export's shards are read.
+    save_file({"proj.weight": torch.ones(32, 32).to(torch.float8_e4m3fn),
+               "proj.scale": torch.tensor([2.0]).to(torch.float8_e8m0fnu)}, str(tmp_path / "model.safetensors"))
+    save_file({"proj.weight_scale_inv": torch.tensor([7.0])}, str(tmp_path / "old.safetensors"))
+    out = _rewrite(tmp_path, ["model.safetensors"])
+    assert torch.equal(out["proj.weight"], torch.full((32, 32), 2.0, dtype=torch.bfloat16))
+    assert "proj.scale" not in out
+
+
+def test_nested_cross_shard_fp4_expert_is_decoded(tmp_path):
+    (tmp_path / "weights").mkdir()
+    files = ["weights/model-00001-of-00002.safetensors", "weights/model-00002-of-00002.safetensors"]
+    save_file({"e.w1.weight": torch.full((4, 16), 0x29, dtype=torch.int8)}, str(tmp_path / files[0]))
+    save_file({"e.w1.scale": torch.ones(4, 1).to(torch.float8_e8m0fnu)}, str(tmp_path / files[1]))
+    out = _rewrite(tmp_path, files)
+    assert torch.equal(out["e.w1.weight"], torch.tensor([-0.5, 1.0]).repeat(4, 16).bfloat16())
+    assert "e.w1.scale" not in out
+
+
+def test_fp4_expert_without_its_scale_raises():
+    from unsloth_zoo.saving_utils import _fp4_packed_dequantize
+
+    with pytest.raises(RuntimeError, match="no e8m0 scale"):
+        _fp4_packed_dequantize(torch.full((4, 16), 0x29, dtype=torch.int8), None, "e.w1.weight")
+
+
+def test_fp8_typed_scale_buffer_beside_a_canonical_scale_passes_through(tmp_path):
+    buffer = torch.tensor([7.0]).to(torch.float8_e4m3fn)
+    save_file({"proj.weight": torch.ones(32, 32).to(torch.float8_e4m3fn), "proj.scale": buffer,
+               "proj.weight_scale_inv": torch.tensor([2.0])}, str(tmp_path / "model.safetensors"))
+    out = _rewrite(tmp_path, ["model.safetensors"])
+    assert torch.equal(out["proj.weight"], torch.full((32, 32), 2.0, dtype=torch.bfloat16))
+    assert out["proj.scale"].dtype == torch.float8_e4m3fn and torch.equal(out["proj.scale"].float(), buffer.float())
+
+
+def test_e8m0_nan_scale_decodes_to_nan_blocks():
+    from unsloth_zoo.saving_utils import _fp4_packed_dequantize
+
+    scale = torch.tensor([[0x7F, 0xFF]], dtype=torch.uint8).view(torch.float8_e8m0fnu)
+    out = _fp4_packed_dequantize(torch.full((1, 32), 0x12, dtype=torch.int8), scale, "w")
+    assert torch.equal(out[0, :32], torch.tensor([1.0, 0.5]).repeat(16))
+    assert bool(out[0, 32:].isnan().all())
