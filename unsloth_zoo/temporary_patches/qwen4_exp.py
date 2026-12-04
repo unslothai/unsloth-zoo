@@ -881,26 +881,38 @@ def qwen4_topk_indexer_forward(self, hidden_states, position_embeddings, attenti
 
 
 @torch.compiler.disable
-def _qsa_topk_sparse_attend(query, key, value, topk_indices, scaling):
+def _qsa_topk_sparse_attend(query, key, value, topk_indices, scaling, backend=None):
     from unsloth_zoo.sparse_attention import sparse_gqa_attn
-    return sparse_gqa_attn(query, key, value, topk_indices, scaling)
+    return sparse_gqa_attn(query, key, value, topk_indices, scaling, backend=backend)
+
+
+# Dense QSA attention through SDPA with a mask: where no fused kernel takes head_dim 256 (T4 / sm75) SDPA runs its
+# math path, which holds [b, heads, s, s] fp32 scores (4 GiB per tensor at 8K tokens on Qwen4-35B-A3B). Past this
+# size the chunked torch sparse path (O(s * budget) memory) replaces it even without a sparse kernel.
+_DENSE_SCORE_BYTES = 1 << 30
 
 
 def _qsa_topk_sparse_ok(module, hidden_states, input_shape, kwargs):
-    """Sparse attention over the selected keys has a kernel here (probes carry the real shapes, nothing allocated)."""
+    """None: keep the stock dense path. Else the sparse_gqa_attn backend: "auto" where a sparse kernel exists (probes
+    carry the real shapes, nothing allocated), "torch" on a GPU without one once dense scores would pass
+    _DENSE_SCORE_BYTES."""
     if not _qsa_topk_sparse_enabled() or kwargs.get("output_attentions"):
-        return False
+        return None
     if getattr(module.config, "_attn_implementation", "sdpa") not in ("sdpa", "eager"):
-        return False   # flash-attention backends consume the indices themselves
+        return None   # flash-attention backends consume the indices themselves
     if module.training and module.attention_dropout:
-        return False
+        return None
     from unsloth_zoo.sparse_attention import sparse_gqa_fast_path
     point = hidden_states.new_empty(())
     batch, seq = input_shape
     config = module.config
     query = point.expand(batch, config.num_attention_heads, seq, module.head_dim)
     key = point.expand(batch, config.num_key_value_heads, seq, module.head_dim)
-    return bool(sparse_gqa_fast_path(query, key, key))
+    if sparse_gqa_fast_path(query, key, key):
+        return "auto"
+    if hidden_states.is_cuda and batch * config.num_attention_heads * seq * seq * 4 > _DENSE_SCORE_BYTES:
+        return "torch"
+    return None
 
 
 def qwen4_topk_attention_forward(self, hidden_states, position_embeddings, attention_mask=None, cache=None, **kwargs):
@@ -916,7 +928,7 @@ def qwen4_topk_attention_forward(self, hidden_states, position_embeddings, atten
     if (
         cache is not None
         or input_shape[-1] <= self.indexer.token_budget + self.indexer.compress_ratio
-        or not _qsa_topk_sparse_ok(self, hidden_states, input_shape, kwargs)
+        or (backend := _qsa_topk_sparse_ok(self, hidden_states, input_shape, kwargs)) is None
     ):
         if not torch.compiler.is_compiling():
             QWEN4_QSA_TOPK_STATS["reference"] += 1
@@ -937,7 +949,9 @@ def qwen4_topk_attention_forward(self, hidden_states, position_embeddings, atten
         hidden_states=hidden_states, position_embeddings=position_embeddings, attention_mask=attention_mask,
         cache=None, **kwargs,
     )
-    attn_output = _qsa_topk_sparse_attend(query_states, key_states, value_states, topk_indices, self.scaling)
+    attn_output = _qsa_topk_sparse_attend(
+        query_states, key_states, value_states, topk_indices, self.scaling, None if backend == "auto" else backend
+    )
     if not torch.compiler.is_compiling():
         QWEN4_QSA_TOPK_STATS["sparse"] += 1
     attn_output = attn_output.reshape(*input_shape, -1).contiguous()
