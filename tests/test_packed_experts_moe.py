@@ -157,16 +157,25 @@ def test_packed_lora_step_bitwise_vs_dense(monkeypatch, grouped_mm_device, fmt):
 
 @pytest.mark.parametrize("fmt", ["nvfp4", "mxfp8"])
 def test_packed_lora_step_close_to_dense_with_the_lora_fold(monkeypatch, grouped_mm_device, fmt):
+    from unsloth_zoo.temporary_patches import moe_lora_fold as lf
+
     monkeypatch.setenv("UNSLOTH_MOE_LORA_FOLD", "1")
     packed_model, dense_model = _pair(fmt, grouped_mm_device)
     x, idx, w = _route(grouped_mm_device)
     out_p, grads_p = _train_step(packed_model, x, idx, w)
+    before = dict(lf.LORA_FOLD_STATS)
     out_d, grads_d = _train_step(dense_model, x, idx, w)
+    folded = {k: lf.LORA_FOLD_STATS[k] - before[k] for k in ("fold", "backward", "declined")}
     assert set(grads_p) == set(grads_d) and len(grads_p) == 5
     for name, got, want in [("out", out_p, out_d)] + [(n, grads_p[n], grads_d[n]) for n in grads_p]:
         got, want = got.float(), want.float()
-        assert torch.isfinite(got).all(), name
+        # Both sides finite: an infinite reference would pass the bound below as inf <= inf.
+        assert torch.isfinite(got).all() and torch.isfinite(want).all(), name
         assert (got - want).abs().max() <= 2e-2 * want.abs().max(), name
+    if folded["fold"] == 0:
+        # Fold declined (CPU, T4, H100, B200 defaults): closeness held but this is not a fold result.
+        pytest.skip(reason=f"the dense LoRA fold declined on this device ({folded}); compared separated LoRA only")
+    assert folded["fold"] >= 2 and folded["backward"] >= 2, folded
 
 
 @pytest.mark.parametrize("fmt", ["nvfp4", "mxfp8"])
