@@ -1462,3 +1462,63 @@ def test_mmap_read_error_joins_every_reader_before_raising(tmp_path, monkeypatch
         store._read_mmap(plane, ids, out)
     monkeypatch.setattr(fts.np, "take", real_take)
     store.close()
+
+
+def test_mmap_read_interrupted_submit_waits_out_the_running_reader(tmp_path, monkeypatch):
+    # KeyboardInterrupt while submit() starts the second worker (the item is already queued): the read raises only
+    # after the running reader finished, and the queued reader writes nothing afterwards.
+    from concurrent.futures import ThreadPoolExecutor
+
+    store, plane, full = _disk_store(tmp_path, monkeypatch, 4)
+    executor = ThreadPoolExecutor(max_workers = 4)
+    held, release = threading.Event(), threading.Event()
+    real_take = fts.np.take
+
+    def take(array, ids, **kwargs):
+        if threading.current_thread() is not threading.main_thread() and not held.is_set():
+            held.set()
+            assert release.wait(10)
+        return real_take(array, ids, **kwargs)
+
+    class InterruptingPool:
+        calls = 0
+
+        def submit(self, fn, *args):
+            InterruptingPool.calls += 1
+            future = executor.submit(fn, *args)
+            if InterruptingPool.calls == 2:
+                assert held.wait(10)
+                threading.Timer(0.2, release.set).start()
+                raise KeyboardInterrupt
+            return future
+
+    monkeypatch.setattr(fts.np, "take", take)
+    monkeypatch.setattr(fts, "_read_pool", lambda n: InterruptingPool())
+    ids = torch.arange(4096)
+    out = torch.empty((ids.numel(), plane.row_bytes), dtype = torch.uint8)
+    with pytest.raises(KeyboardInterrupt):
+        store._read_mmap(plane, ids, out)
+    assert release.is_set()  # the held reader had finished before the interrupt propagated
+    out.fill_(7)
+    executor.shutdown(wait = True)  # the queued reader runs now
+    assert bool((out == 7).all())
+    store.close()
+
+
+def test_mmap_reads_inline_after_a_worker_failed_to_start(tmp_path, monkeypatch):
+    store, plane, full = _disk_store(tmp_path, monkeypatch, 4)
+    submits = []
+
+    class FailingPool:
+        def submit(self, fn, *args):
+            submits.append(fn)
+            raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(fts, "_read_pool", lambda n: FailingPool())
+    ids = torch.arange(0, 4096, 3)
+    out = torch.empty((ids.numel(), plane.row_bytes), dtype = torch.uint8)
+    for _ in range(3):
+        store._read_mmap(plane, ids, out)
+        assert torch.equal(out.view(torch.bfloat16), full[ids])
+    assert len(submits) == 1  # no work item queued per lookup once a start failed
+    store.close()

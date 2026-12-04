@@ -1006,7 +1006,8 @@ class FrozenTableStore:
         step = max(64, _READ_CHUNK_BYTES // max(1, plane.row_bytes))
         segments = list(self._segments(plane, uniq))
         n = min(self.read_threads, sum(-(-(b - a) // step) for _, _, a, b in segments))
-        if n <= 1 or (self.mode == "ram" and uniq.numel() <= step):
+        # After a worker failed to start, read inline: each failed submit leaves a queued item behind.
+        if n <= 1 or (self.mode == "ram" and uniq.numel() <= step) or getattr(self, "_read_submit_failed", False):
             for s, local, a, b in segments:
                 torch.index_select(s.view, 0, local, out=out[a:b])
             return
@@ -1019,12 +1020,12 @@ class FrozenTableStore:
         # Late or submit-failed workers find no tasks left and never write into out after we return.
         cond = threading.Condition()
         pending = iter(tasks)
-        state = {"active": 0, "error": None}
+        state = {"active": 0, "error": None, "closed": False}
 
         def drain():
             while True:
                 with cond:
-                    task = None if state["error"] is not None else next(pending, None)
+                    task = None if state["closed"] or state["error"] is not None else next(pending, None)
                     if task is None:
                         return
                     state["active"] += 1
@@ -1040,16 +1041,28 @@ class FrozenTableStore:
                         cond.notify_all()
 
         pool = _read_pool(self.read_threads)
-        for _ in range(n - 1):
-            try:
-                pool.submit(drain)
-            except RuntimeError:
-                break
-        drain()
-        with cond:
-            while state["active"]:
-                cond.wait()
+        try:
+            for _ in range(n - 1):
+                try:
+                    pool.submit(drain)
+                except RuntimeError:
+                    self._read_submit_failed = True
+                    break
+            drain()
+        finally:
+            # Also on KeyboardInterrupt (in submit, a read or the wait): close the list, then wait out every read
+            # in flight, so nothing writes into out (CUDA's reused pinned staging) once this returns or raises.
+            interrupted = None
+            with cond:
+                state["closed"] = True
+                while state["active"]:
+                    try:
+                        cond.wait()
+                    except BaseException as exception:
+                        interrupted = interrupted or exception
             error = state["error"]
+        if interrupted is not None:
+            raise interrupted
         if error is not None:
             raise error
 
