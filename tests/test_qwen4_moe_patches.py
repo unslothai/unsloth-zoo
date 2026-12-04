@@ -29,7 +29,7 @@ def _modeling(family):
     try:
         return importlib.import_module(f"transformers.models.{family}.modeling_{family}")
     except Exception:
-        pytest.skip(f"transformers {transformers.__version__} has no {family}")
+        pytest.skip(reason=f"transformers {transformers.__version__} predates {family}")
 
 
 def _tiny_config(family):
@@ -64,7 +64,8 @@ def test_patched_forward_matches_transformers(family):
         with torch.no_grad():
             expected = reference(input_ids=ids, labels=ids)
     except RuntimeError as e:  # transformers' own forward needs a newer torch than this one
-        pytest.skip(f"transformers {transformers.__version__} / torch {torch.__version__}: {e}")
+        pytest.skip(reason=f"stock forward needs a newer torch (transformers {transformers.__version__}, "
+                           f"torch {torch.__version__}): {e}")
 
     from unsloth_zoo.temporary_patches import qwen4_exp
 
@@ -73,6 +74,8 @@ def test_patched_forward_matches_transformers(family):
     # The family's MoE and PLE layers are Unsloth's.
     assert getattr(modeling, f"{prefix}TextExperts").forward.__module__ != modeling.__name__
     assert getattr(modeling, f"{prefix}TextPLELayer").forward is qwen4_exp.qwen4_exp_ple_layer_forward
+    ple_reference = qwen4_exp._reference_qwen4_moe_ple_forward if family == "qwen4_moe" else qwen4_exp._reference_ple_forward
+    assert ple_reference.__module__ == modeling.__name__
     assert getattr(getattr(modeling, f"{prefix}TextNGramEmbedding").__init__, "_unsloth_frozen_table", False)
     topk_qsa = hasattr(modeling, "select_compression_indices")
     indexer_forward = getattr(modeling, f"{prefix}TextQSAIndexer").forward
@@ -95,3 +98,31 @@ def test_qwen4_moe_takes_qwen4_exp_lora_rules():
 
     assert {"qwen4_moe", "qwen4_moe_text"} <= QWEN4_EXP_MODEL_TYPES
     assert "qwen4_moe" in _REPAIR_MODELING and "qwen4_moe" in _GDN_MODELING
+
+
+def test_qwen4_moe_disk_table_load_matches_normal_load(tmp_path, monkeypatch):
+    _modeling("qwen4_moe")
+    from transformers import AutoModelForCausalLM
+    from unsloth_zoo.frozen_table_store import UnslothFrozenTableEmbedding
+    from unsloth_zoo.temporary_patches import qwen4_exp
+
+    qwen4_exp.patch_qwen4_exp()
+    torch.manual_seed(0)
+    model = AutoModelForCausalLM.from_config(_tiny_config("qwen4_moe"))  # from_config: a real table
+    with torch.no_grad():
+        model.model.layers[1].ple.ple_embedding.ngram_embedding.weight.normal_(0, 1)
+    model.save_pretrained(str(tmp_path), max_shard_size="40KB")
+    ids = torch.randint(2, 512, (2, 24))
+
+    def load(mode):
+        monkeypatch.setenv("UNSLOTH_FROZEN_TABLE", mode)
+        loaded = AutoModelForCausalLM.from_pretrained(str(tmp_path)).eval()
+        with torch.no_grad():
+            return loaded, loaded(input_ids=ids).logits
+
+    ref, ref_logits = load("gpu")
+    assert type(ref.model.layers[1].ple.ple_embedding.ngram_embedding) is torch.nn.Embedding
+    disk, disk_logits = load("disk")
+    emb = disk.model.layers[1].ple.ple_embedding.ngram_embedding
+    assert isinstance(emb, UnslothFrozenTableEmbedding) and emb.is_bound and emb.table_name.startswith("qwen4_moe")
+    torch.testing.assert_close(disk_logits, ref_logits, rtol=0, atol=0)

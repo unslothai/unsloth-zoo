@@ -43,23 +43,8 @@ _reference_qsa_forward = None
 # Reference: additive float mask up to transformers 5.22; 5.23 returns the boolean selection.
 _qsa_returns_float_mask = True
 
-# transformers' qwen4_moe (Qwen4-35B-A3B) is a copy of qwen4_exp under Qwen4Moe* class names: it takes the same
-# patches, and its patched forwards call its own transformers forwards (qwen4_exp keeps the module globals).
+# transformers' qwen4_moe (Qwen4-35B-A3B) is a copy of qwen4_exp under Qwen4Moe* class names, not a subclass.
 QWEN4_FAMILIES = (("qwen4_exp", "Qwen4Exp"), ("qwen4_moe", "Qwen4Moe"))
-_QWEN4_MOE_REFERENCES = {}
-
-
-def _family_reference(module, kind):
-    """The transformers forward a patched qwen4_exp / qwen4_moe forward falls back to: kind is qsa / attention / ple."""
-    if type(module).__name__.startswith("Qwen4Moe"):
-        reference = _QWEN4_MOE_REFERENCES.get(kind)
-        if reference is not None:
-            return reference
-    if kind == "qsa":
-        return _reference_qsa_forward
-    if kind == "attention":
-        return _reference_attention_forward
-    return _reference_ple_forward
 
 
 def qwen4_exp_qsa_indexer_forward(self, hidden_states, position_embeddings, attention_mask, past_key_values=None,
@@ -144,9 +129,8 @@ def qwen4_exp_qsa_indexer_forward_guarded(self, hidden_states, position_embeddin
                 attention_mask = attention_mask & filled
             elif attention_mask.is_floating_point():
                 attention_mask = attention_mask.masked_fill(~filled, torch.finfo(attention_mask.dtype).min)
-    from unsloth_zoo.temporary_patches.qwen4_exp import _family_reference
-    return _family_reference(self, "qsa")(self, hidden_states, position_embeddings, attention_mask, past_key_values,
-                                          **kwargs)
+    from unsloth_zoo.temporary_patches.qwen4_exp import _reference_qsa_forward
+    return _reference_qsa_forward(self, hidden_states, position_embeddings, attention_mask, past_key_values, **kwargs)
 
 
 _reference_attention_forward = None
@@ -495,7 +479,7 @@ _QSA_DECODE_TRACE = None
 def qwen4_exp_attention_forward(self, hidden_states, position_embeddings, attention_mask, past_key_values=None, **kwargs):
     # Compiler copies this source into its cache: use only `torch`, `self`, the arguments, the lazy import.
     from unsloth_zoo.temporary_patches.qwen4_exp import (
-        _qwen4_exp_sparse_attention, _family_reference, QWEN4_EXP_SPARSE_STATS,
+        _qwen4_exp_sparse_attention, _reference_attention_forward, QWEN4_EXP_SPARSE_STATS,
     )
     cache = kwargs.pop("cache", None)
     if past_key_values is None:
@@ -522,8 +506,7 @@ def qwen4_exp_attention_forward(self, hidden_states, position_embeddings, attent
         and position_embeddings[0].dtype != hidden_states.dtype
     ):
         position_embeddings = tuple(x.to(hidden_states.dtype) for x in position_embeddings)
-    return _family_reference(self, "attention")(self, hidden_states, position_embeddings, attention_mask,
-                                                past_key_values, **kwargs)
+    return _reference_attention_forward(self, hidden_states, position_embeddings, attention_mask, past_key_values, **kwargs)
 
 
 def _attention_forward_mirrored(function):
@@ -539,13 +522,15 @@ def _attention_forward_mirrored(function):
 
 
 _reference_ple_forward = None
+_reference_qwen4_moe_ple_forward = None
 
 
 def qwen4_exp_ple_layer_forward(self, hidden_states, input_ids, past_key_values, conv_mask=None, **kwargs):
     # transformers >= 5.25 passes decoder kwargs (output_router_logits, ...); older versions pass none.
     # Compiler copies this source into its cache: use only `torch`, `self`, the arguments, the lazy import.
-    from unsloth_zoo.temporary_patches.qwen4_exp import _family_reference
-    _reference_ple_forward = _family_reference(self, "ple")
+    from unsloth_zoo.temporary_patches.qwen4_exp import _reference_ple_forward, _reference_qwen4_moe_ple_forward
+    if type(self).__name__.startswith("Qwen4Moe"):
+        _reference_ple_forward = _reference_qwen4_moe_ple_forward
     # Keep residual half: fp32 gate sum under autocast would promote it and later MoE inputs
     device_type = hidden_states.device.type
     if (
@@ -747,12 +732,11 @@ def _patch_qwen4_family(modeling, prefix):
 
 
 def _patch_qwen4_exp_rest(modeling, prefix="Qwen4Exp"):
-    global _reference_attention_forward, _reference_ple_forward, _qsa_returns_float_mask
+    global _reference_attention_forward, _reference_ple_forward, _reference_qwen4_moe_ple_forward
     moe = prefix == "Qwen4Moe"
-    # transformers 5.26 rewrote QSA: the indexer returns top-k token indices from compressed key groups, which the
-    # attention turns into its mask. The indexer / sparse attention / cached decode paths below mirror the older
-    # mask-returning indexer (5.22 - 5.25), so the rewritten one keeps transformers' own forwards.
-    topk_qsa = hasattr(modeling, "select_compression_indices")
+    # transformers 5.26 rewrote QSA to return top-k token indices; the indexer / sparse attention / cached decode
+    # paths below mirror the mask-returning 5.22 - 5.25 indexer, so 5.26+ (and qwen4_moe, new in 5.26) keep stock.
+    topk_qsa = moe or hasattr(modeling, "select_compression_indices")
     indexer_cls = None if topk_qsa else getattr(modeling, f"{prefix}TextQSAIndexer", None)
     if indexer_cls is not None:
         # The kill switch drops the fast within-budget path but keeps the filled-slot guard.
@@ -760,15 +744,11 @@ def _patch_qwen4_exp_rest(modeling, prefix="Qwen4Exp"):
         current = indexer_cls.forward
         try:
             if current in (qwen4_exp_qsa_indexer_forward, qwen4_exp_qsa_indexer_forward_guarded):
-                if (_QWEN4_MOE_REFERENCES.get("qsa") if moe else _reference_qsa_forward) is not None:
+                if _reference_qsa_forward is not None:
                     indexer_cls.forward = wanted
             # Never take the compiler's copy (which calls us) as the reference.
             elif _is_transformers_indexer_forward(current):
-                if moe:
-                    _QWEN4_MOE_REFERENCES["qsa"] = current
-                    _qsa_returns_float_mask = _reference_returns_float_mask(current)
-                else:
-                    _make_fast_indexer_forward(current)
+                _make_fast_indexer_forward(current)
                 indexer_cls.forward = wanted
         except Exception as e:
             if UNSLOTH_ENABLE_LOGGING:
@@ -783,10 +763,7 @@ def _patch_qwen4_exp_rest(modeling, prefix="Qwen4Exp"):
         and _attention_forward_mirrored(attention_cls.forward)
     ):
         try:
-            if moe:
-                _QWEN4_MOE_REFERENCES["attention"] = attention_cls.forward
-            else:
-                _reference_attention_forward = attention_cls.forward
+            _reference_attention_forward = attention_cls.forward
             attention_cls.forward = qwen4_exp_attention_forward
         except Exception as e:
             if UNSLOTH_ENABLE_LOGGING:
@@ -800,7 +777,7 @@ def _patch_qwen4_exp_rest(modeling, prefix="Qwen4Exp"):
     ):
         try:
             if moe:
-                _QWEN4_MOE_REFERENCES["ple"] = ple_cls.forward
+                _reference_qwen4_moe_ple_forward = ple_cls.forward
             else:
                 _reference_ple_forward = ple_cls.forward
             ple_cls.forward = qwen4_exp_ple_layer_forward
