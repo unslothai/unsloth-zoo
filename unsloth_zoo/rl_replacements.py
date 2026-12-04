@@ -3883,11 +3883,18 @@ def grpo_score_centering_k(trainer, loss_kwargs, rollout_logps_as_old = False, k
     if not k:
         return 0
     reason = None
+    # Every setting the run still needs, so following the hint does not land on the next refusal: with
+    # UNSLOTH_VLLM_UNTRUNCATED_LOGPROBS=0 alone, truncated rollouts feeding the IS correction turn on
+    # kept-set scoring by default, which is refused too, and the IS correction also needs bypass mode.
+    is_correction = getattr(trainer, "use_vllm", False) and loss_kwargs.get("vllm_importance_sampling_correction", False)
+    bypass_hint = "" if rollout_logps_as_old or not is_correction else " and UNSLOTH_GRPO_ROLLOUT_LOGPROBS_AS_OLD=1"
     if kept_set_scoring:
-        reason = ("needs full-vocabulary trainer logprobs, but kept-set scoring is on (truncated vLLM sampling)")
+        reason = ("needs full-vocabulary trainer logprobs, but kept-set scoring is on (truncated vLLM sampling; "
+                  f"set UNSLOTH_GRPO_TRUNCATED_SUPPORT=0{bypass_hint}, or sample without top_k / top_p / min_p)")
     elif grpo_rollout_logprobs_untruncated(trainer) and grpo_sampling_support(trainer) is not None:
         reason = ("needs the sampler's own logprobs, but this vLLM engine returns them from before "
-                  "top_k / top_p / min_p (set UNSLOTH_VLLM_UNTRUNCATED_LOGPROBS=0, or sample without those filters)")
+                  "top_k / top_p / min_p (set UNSLOTH_VLLM_UNTRUNCATED_LOGPROBS=0 and "
+                  f"UNSLOTH_GRPO_TRUNCATED_SUPPORT=0{bypass_hint}, or sample without those filters)")
     elif not rollout_logps_as_old and getattr(trainer, "use_vllm", False) \
             and loss_kwargs.get("vllm_importance_sampling_correction", False):
         reason = ("with the vLLM importance-sampling correction needs bypass mode "
