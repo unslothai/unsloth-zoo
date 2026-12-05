@@ -86,3 +86,36 @@ def test_return_logits_keeps_the_full_logit_loss(return_logits):
         TINY, full_finetuning = True, load_in_4bit = False, return_logits = return_logits
     )
     assert getattr(model, "_unsloth_cpu_chunked_ce", False) is (not return_logits)
+
+
+def _tiny_llama():
+    from transformers import LlamaConfig, LlamaForCausalLM
+
+    return LlamaForCausalLM(LlamaConfig(
+        vocab_size = 32, hidden_size = 16, intermediate_size = 32, num_hidden_layers = 2, num_attention_heads = 2,
+    ))
+
+
+@pytest.mark.parametrize("targets", [None, "all-linear", ["q_proj", "o_proj", "gate_proj", "up_proj"]])
+@pytest.mark.parametrize(
+    "switched_off, kept",
+    [
+        ("finetune_mlp_modules", {"q_proj", "k_proj", "v_proj", "o_proj"}),
+        ("finetune_attention_modules", {"gate_proj", "up_proj", "down_proj"}),
+    ],
+)
+@pytest.mark.parametrize("layers", [None, [1]])
+def test_get_peft_model_honours_module_selectors(switched_off, kept, targets, layers):
+    model = _loader().FastCPUModel.get_peft_model(
+        _tiny_llama(), target_modules = targets, layers_to_transform = layers, use_gradient_checkpointing = False,
+        **{switched_off: False},
+    )
+    adapted = {name.split(".lora_A.")[0] for name, _ in model.named_parameters() if ".lora_A." in name}
+    expected = kept & set(targets) if isinstance(targets, list) else kept
+    assert {name.rsplit(".", 1)[-1] for name in adapted} == expected
+    assert {name.split(".layers.")[1].split(".")[0] for name in adapted} == ({"1"} if layers else {"0", "1"})
+
+
+def test_get_peft_model_refuses_qat():
+    with pytest.raises(NotImplementedError, match = "qat_scheme"):
+        _loader().FastCPUModel.get_peft_model(_tiny_llama(), qat_scheme = "int4")
