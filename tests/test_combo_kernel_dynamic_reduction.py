@@ -14,9 +14,8 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""A combo-kernel group holding a persistent reduction over a dynamic size makes torch 2.10 / 2.11 Inductor raise
-"Dynamic shape on reduction dimension is not supported" while it generates the benchmark kernel (seen in a
-DeepSeek-V4.1 pipeline parallel stage backward on 2x T4). Unsloth skips that group instead of failing the compile."""
+"""torch 2.10 - 2.13 raise "Dynamic shape on reduction dimension is not supported" benchmarking a combo kernel with a
+dynamic persistent reduction (DeepSeek-V4.1 pipeline stage backward); Unsloth skips that group."""
 
 import pytest
 
@@ -58,7 +57,7 @@ def test_benchmark_result_passes_through():
     with config.patch({"deterministic": False, "benchmark_combo_kernel": True}):
         assert wrapped(object(), ["a"]) is True
     with config.patch({"deterministic": True, "benchmark_combo_kernel": True}):
-        assert wrapped(object(), ["a"]) is False  # determinism still skips before benchmarking
+        assert wrapped(object(), ["a"]) is False
     assert len(calls) == 1
 
 
@@ -68,3 +67,25 @@ def test_scheduler_is_patched_on_import():
     if not combo_kernels_supported():
         pytest.skip(reason = "combo kernels are off on this torch (combo_kernels_supported() is False)")
     assert getattr(Scheduler.speedup_by_combo_kernel, "_unsloth_dynamic_reduction_skip", False)
+
+
+def test_graph_state_restored_after_skip():
+    # torch < 2.14 leaves its throwaway copies of these on V.graph when the benchmark codegen raises.
+    import torch._inductor.config as config
+    from torch._inductor.virtualized import V
+
+    class Graph:
+        removed_buffers = {"buf1"}
+        inplaced_to_remove = {"buf2"}
+    graph = Graph()
+    saved = (graph.removed_buffers, graph.inplaced_to_remove)
+
+    def original(self, nodes):
+        graph.removed_buffers = set(graph.removed_buffers) | {"buf3"}
+        graph.inplaced_to_remove = set(graph.inplaced_to_remove) | {"buf3"}
+        raise RuntimeError("Dynamic shape on reduction dimension is not supported")
+    from unsloth_zoo.temporary_patches.common import _wrap_speedup_by_combo_kernel
+    with V.set_graph_handler(graph), config.patch({"deterministic": False, "benchmark_combo_kernel": True}):
+        assert _wrap_speedup_by_combo_kernel(original)(object(), ["a", "b"]) is False
+    assert graph.removed_buffers is saved[0] and graph.removed_buffers == {"buf1"}
+    assert graph.inplaced_to_remove is saved[1] and graph.inplaced_to_remove == {"buf2"}

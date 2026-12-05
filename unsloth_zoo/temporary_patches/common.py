@@ -125,20 +125,28 @@ pass
 
 _COMBO_DYNAMIC_REDUCTION = "Dynamic shape on reduction dimension is not supported"
 def _wrap_speedup_by_combo_kernel(original):
-    """Skips a combo-kernel group instead of failing the compile when Inductor cannot fuse it: under determinism (the
-    benchmark our options request is banned), and when a member is a persistent reduction over a dynamic size
-    (torch 2.10 / 2.11 raise while generating the benchmark kernel; a pipeline stage's backward hits it)."""
+    """Skip a combo-kernel group instead of failing the compile: under determinism (the benchmark is banned), and on
+    torch 2.10 - 2.13 when a member is a persistent reduction over a dynamic size (benchmark codegen raises)."""
     import torch._inductor.config as inductor_config
+    from torch._inductor.virtualized import V
 
     @functools.wraps(original)
     def speedup_by_combo_kernel(self, *args, **kwargs):
         if getattr(inductor_config, "deterministic", False) and getattr(inductor_config, "benchmark_combo_kernel", False):
             return False
         try:
+            graph = V.graph
+            saved = (graph.removed_buffers, graph.inplaced_to_remove)
+        except Exception:
+            graph = None
+        try:
             return original(self, *args, **kwargs)
         except RuntimeError as error:
             if _COMBO_DYNAMIC_REDUCTION not in str(error):
                 raise
+            # < 2.14 benchmark_combo_kernel swaps in copies of these and restores them only on success.
+            if graph is not None:
+                graph.removed_buffers, graph.inplaced_to_remove = saved
             if UNSLOTH_ENABLE_LOGGING:
                 logger.info(f"Unsloth: Inductor combo kernel skipped (dynamic persistent reduction): {error}")
             return False
@@ -149,9 +157,7 @@ pass
 
 
 def patch_combo_kernel_benchmark_for_deterministic():
-    """Deterministic mode bans the combo-kernel benchmark our options request, so skip grouping. Checked per group:
-    determinism is often enabled after import. A group Inductor cannot generate (dynamic persistent reduction) is
-    skipped too."""
+    """Checked per group: determinism is often enabled after import."""
     try:
         from torch._inductor.scheduler import Scheduler
     except Exception:
