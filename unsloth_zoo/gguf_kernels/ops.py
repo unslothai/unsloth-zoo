@@ -544,6 +544,12 @@ def _linear_impl(x, packed, ggml_type, shape, bias, trans_b):
     # float32 activations take the one-row GEMV or dequantize + matmul only: tl.dot rounds them to tf32, and the
     # multi-row GEMV returned wrong rows for them on T4 with Triton 3.6.
     # Kernels add one bias element per output column; a scalar or per-row bias broadcasts through F.linear.
+    # A (1, ..., N) bias no wider than x is that same column vector: F.linear's output shape does not change.
+    if (
+        bias is not None and 1 < bias.dim() <= x.dim()
+        and bias.shape[-1] == outer and bias.numel() == outer
+    ):
+        bias = bias.reshape(outer)
     fused = M > 0 and (bias is None or (bias.dim() == 1 and bias.numel() == outer)) and _fused_ok(x, ggml_type)
     half = x.dtype != torch.float32
     rows = (

@@ -174,7 +174,9 @@ def test_cuda_autocast_output_dtype_does_not_depend_on_rows():
     assert dtypes == {cast}
 
 
-@pytest.mark.parametrize("bias_shape, fused", [((32,), True), ((), False), ((1,), False), ((5, 32), False)])
+@pytest.mark.parametrize(
+    "bias_shape, fused", [((32,), True), ((1, 32), True), ((), False), ((1,), False), ((5, 32), False)]
+)
 def test_only_a_vector_bias_reaches_the_fused_kernels(monkeypatch, bias_shape, fused):
     import contextlib
 
@@ -203,6 +205,29 @@ def test_only_a_vector_bias_reaches_the_fused_kernels(monkeypatch, bias_shape, f
     torch.testing.assert_close(y.float(), want, atol = 0.1, rtol = 1e-2)
 
 
+def test_a_row_bias_keeps_the_single_token_gemv(monkeypatch):
+    # A (1, N) bias is the (N,) column vector the GEMV reads: it must not send decode to dequantize + matmul.
+    import contextlib
+
+    packed, shape = _weight()
+    x = torch.randn(1, 256, dtype = torch.float16)
+    bias = torch.randn(1, 32, dtype = torch.float16)
+    launched = []
+    w = dequantize_gguf(packed, T.Q4_K, shape, torch.float32)
+
+    def launch(x2, packed, ggml_type, out, bias, N, K):
+        launched.append(tuple(bias.shape))
+        out.copy_((x2.float() @ w.T + bias.float()).to(out.dtype))
+
+    monkeypatch.setattr(gguf_ops, "_fused_ok", lambda x, ggml_type: True)
+    monkeypatch.setattr(gguf_ops, "_gemv_launch", launch)
+    monkeypatch.setattr(gguf_ops, "_dequantize_impl", lambda *a: pytest.fail("dense weight materialized"))
+    monkeypatch.setattr(torch.cuda, "device", lambda device: contextlib.nullcontext())
+    y = gguf_linear(x, packed, T.Q4_K, shape, bias)
+    assert launched == [(32,)] and y.shape == (1, 32)
+    torch.testing.assert_close(y.float(), x.float() @ w.T + bias.float(), atol = 0.1, rtol = 1e-2)
+
+
 def test_fused_max_rows_cap_also_caps_the_multi_row_gemv(monkeypatch):
     import contextlib
 
@@ -217,7 +242,7 @@ def test_fused_max_rows_cap_also_caps_the_multi_row_gemv(monkeypatch):
     assert launched == []
 
 
-@pytest.mark.parametrize("bias_shape", [(32,), (), (1,), (5, 32)])
+@pytest.mark.parametrize("bias_shape", [(32,), (1, 32), (), (1,), (5, 32)])
 def test_bias_gradient_has_the_bias_shape(bias_shape):
     packed, shape = _weight()
     x = torch.randn(5, 256, requires_grad = True)
