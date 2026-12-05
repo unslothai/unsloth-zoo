@@ -486,7 +486,8 @@ def compute_dh0_kernel(
                 w_idx = i_w - 1 - t
 
                 p_dy = dy_base + t * stride_dy_t + o_d.to(tl.int64) * stride_dy_d
-                m_t = (t < seq_len) & m_d
+                # a [BD] compare, not a scalar one: Triton 3.9's interpreter rejects the scalar-broadcast mask
+                m_t = (tl.full([BD], t, tl.int64) < seq_len) & m_d
                 b_dy = tl.load(p_dy, mask=m_t, other=0).to(tl.float32)
 
                 if USE_ACTIVATION:
