@@ -1142,8 +1142,7 @@ def _detect_strict_recompute():
     Never from a forward: its own checkpoint would save into an enclosing checkpoint's hooks. Undetected = always
     replay."""
     global _STRICT_RECOMPUTE_DETECTED
-    # torch's own checkpoint: Unsloth's gradient checkpointing swaps in reentrant shims that ignore
-    # use_reentrant=False, which would read as "undetected" on every later patch pass.
+    # torch's own: Unsloth's reentrant shims ignore use_reentrant=False, reading as undetected on later passes.
     from unsloth_zoo.gradient_checkpointing import _torch_checkpoint
     checkpoint = _torch_checkpoint()
     seen = []
