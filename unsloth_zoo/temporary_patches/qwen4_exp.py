@@ -1099,28 +1099,109 @@ def _qsa_topk_sparse_attend(query, key, value, topk_indices, scaling, backend=No
     return sparse_gqa_attn(query, key, value, topk_indices, scaling, backend=backend)
 
 
-@torch.compiler.disable
 def _free_device_bytes(device):
-    """Bytes this process can still allocate on `device` (free on the card plus cached blocks), or None.
-    Disabled for Dynamo: traced inside the try block it skips the whole attention frame."""
+    """Bytes this process can still allocate on `device` (free on the card plus cached blocks, capped by
+    torch.cuda.set_per_process_memory_fraction), or None."""
     try:
-        free, _ = torch.cuda.mem_get_info(device)
-        return int(free) + int(torch.cuda.memory_reserved(device)) - int(torch.cuda.memory_allocated(device))
+        free, total = torch.cuda.mem_get_info(device)
+        allocated = int(torch.cuda.memory_allocated(device))
+        usable = int(free) + int(torch.cuda.memory_reserved(device)) - allocated
     except Exception:
         return None
+    try:
+        fraction = torch.cuda.get_per_process_memory_fraction(device)
+    except Exception:  # torch < 2.6 has no getter
+        fraction = 1.0
+    if fraction < 1.0:
+        usable = min(usable, int(total * fraction) - allocated)
+    return max(0, usable)
 
 
-def _dense_scores_exceed_card(hidden_states, batch, heads, seq):
+_QSA_DENSE_DECISIONS = "_unsloth_qsa_dense_exceeds"
+
+
+def _in_backward():
+    task_id = getattr(torch._C, "_current_graph_task_id", None)
+    return task_id is not None and task_id() != -1
+
+
+def _in_strict_recompute():
+    """Non-reentrant checkpoint recompute: torch checks its saved tensors against the forward's."""
+    try:
+        hooks = torch._C._autograd._top_saved_tensors_default_hooks(False)
+    except Exception:
+        return True
+    return hooks is not None and "_recomputation_hook" in getattr(hooks[0], "__qualname__", "")
+
+
+_STRICT_RECOMPUTE_DETECTED = False
+
+
+def _detect_strict_recompute():
+    """Run at patch time: whether _in_strict_recompute recognises this torch's non-reentrant recompute.
+    Never from a forward: its own checkpoint would save into an enclosing checkpoint's hooks. Undetected = always
+    replay."""
+    global _STRICT_RECOMPUTE_DETECTED
+    from torch.utils.checkpoint import checkpoint
+    seen = []
+
+    def probe(x):
+        if _in_backward():
+            seen.append(_in_strict_recompute())
+        return (x * 2).sin()
+
+    try:
+        if torch._C._autograd._top_saved_tensors_default_hooks(False) is not None:
+            return _STRICT_RECOMPUTE_DETECTED
+        with torch.inference_mode(False), torch.enable_grad():
+            x = torch.ones(1, requires_grad=True)
+            checkpoint(probe, x, use_reentrant=False).sum().backward()
+        _STRICT_RECOMPUTE_DETECTED = seen == [True]
+    except Exception:
+        _STRICT_RECOMPUTE_DETECTED = False
+    return _STRICT_RECOMPUTE_DETECTED
+
+
+@torch.compiler.disable
+def _dense_exceeds_free_bytes(module, device, batch, seq, need, anchor=None):
+    """Asks the card in forward. A non-reentrant checkpoint recompute reuses that forward's answer: switching
+    dense <-> sparse there saves different tensors and breaks the backward. A reentrant recompute (torch's
+    use_reentrant=True, Unsloth's checkpointers) rebuilds the graph, so a dense answer may still fall back to
+    sparse. `anchor` (the rotary cos, kept alive by the checkpoint until backward) tells apart same-shape
+    forwards awaiting one backward.
+    Disabled for Dynamo: traced inside the try block it skips the whole attention frame."""
+    try:
+        decisions = module.__dict__.setdefault(_QSA_DENSE_DECISIONS, {})
+    except AttributeError:
+        decisions = {}
+    key = (str(device), batch, seq, anchor.data_ptr() if isinstance(anchor, torch.Tensor) else None)
+    if _in_backward():
+        if key in decisions and (decisions[key] or not _STRICT_RECOMPUTE_DETECTED or _in_strict_recompute()):
+            return decisions[key]
+        free = _free_device_bytes(device)
+        return free is not None and need > free
+    free = _free_device_bytes(device)
+    exceeds = free is not None and need > free
+    decisions.pop(key, None)
+    while len(decisions) >= 64:
+        decisions.pop(next(iter(decisions)))
+    decisions[key] = exceeds
+    return exceeds
+
+
+def _dense_scores_exceed_card(hidden_states, batch, heads, seq, module=None, anchor=None):
     """Dense QSA attention without a fused kernel for this head dim (T4 / sm75: SDPA's math path) holds
-    [batch, heads, seq, seq] fp32 scores, 16 GiB at 16K tokens on Qwen4-35B-A3B. True when that cannot fit the card:
-    the chunked torch sparse path is then the only one that runs (slower, O(seq * budget) memory)."""
+    [batch, heads, seq, seq] fp32 scores (16 GiB at 16K tokens on Qwen4-35B-A3B). Measured T4 peak, torch 2.14:
+    3x the scores (masked scores, _safe_softmax output and mask), 3.5x under grad. True when that cannot fit the
+    card: the chunked torch sparse path is then the only one that runs (slower, O(seq * budget) memory)."""
     if not hidden_states.is_cuda:
         return False
-    free = _free_device_bytes(hidden_states.device)
-    return free is not None and batch * heads * seq * seq * 4 > free
+    scores = batch * heads * seq * seq * 4
+    need = scores * 7 // 2 if torch.is_grad_enabled() else scores * 3
+    return _dense_exceeds_free_bytes(module, hidden_states.device, batch, seq, need, anchor)
 
 
-def _qsa_topk_sparse_ok(module, hidden_states, input_shape, kwargs):
+def _qsa_topk_sparse_ok(module, hidden_states, input_shape, kwargs, position_embeddings=None):
     """"auto" where sparse_gqa_attn has a kernel. Without one: stock dense SDPA (faster than the torch fallback),
     unless its scores cannot fit the card, then "torch"."""
     if (not _qsa_topk_sparse_enabled() or kwargs.get("output_attentions")
@@ -1138,7 +1219,8 @@ def _qsa_topk_sparse_ok(module, hidden_states, input_shape, kwargs):
     key = point.expand(batch, config.num_key_value_heads, seq, module.head_dim)
     if sparse_gqa_fast_path(query, key, key):
         return "auto"
-    if _dense_scores_exceed_card(hidden_states, batch, config.num_attention_heads, seq):
+    anchor = position_embeddings[0] if isinstance(position_embeddings, (tuple, list)) else None
+    if _dense_scores_exceed_card(hidden_states, batch, config.num_attention_heads, seq, module, anchor):
         return "torch"
     return None
 
@@ -1156,7 +1238,7 @@ def qwen4_topk_attention_forward(self, hidden_states, position_embeddings, atten
     if (
         cache is not None
         or input_shape[-1] <= self.indexer.token_budget + self.indexer.compress_ratio
-        or (backend := _qsa_topk_sparse_ok(self, hidden_states, input_shape, kwargs)) is None
+        or (backend := _qsa_topk_sparse_ok(self, hidden_states, input_shape, kwargs, position_embeddings)) is None
     ):
         if not torch.compiler.is_compiling():
             QWEN4_QSA_TOPK_STATS["reference"] += 1
@@ -1216,6 +1298,7 @@ def _patch_qwen4_topk_qsa(modeling, prefix):
     if not _topk_forward_matches(select, ("counts.diff(dim=1)", "cummax(dim=1)", "select_topk_indices(scores, group_budget)",
                                           "torch.searchsorted(attention_mask, indices.flatten(1), right=True, out_int32=True)")):
         return
+    _detect_strict_recompute()
     for suffix, name, wanted, markers in (
         ("indexer", f"{prefix}TextQSAIndexer", qwen4_topk_indexer_forward, _TOPK_INDEXER_MARKERS),
         ("attention", f"{prefix}TextAttention", qwen4_topk_attention_forward, _TOPK_ATTENTION_MARKERS),
