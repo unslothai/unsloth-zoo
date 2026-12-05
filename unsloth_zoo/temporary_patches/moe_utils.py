@@ -1511,7 +1511,7 @@ def _nf4_fused_base_mm(inputs, offsets, source, proj_type, hidden_dim, model_typ
     except ImportError:
         return None
     if (
-        not torch.compiler.is_compiling() and nf4_fused_mode() == "auto"
+        not torch.compiler.is_compiling() and nf4_fused_mode(inputs.device) == "auto"
         and not nf4_auto_fused(inputs.shape[0], offsets.shape[0], inputs.device)
     ):
         # Eager has no recompile to avoid: above the cap take the regular dequant path, where the LoRA fold and the

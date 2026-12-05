@@ -60,10 +60,30 @@ FAILED_SHAPES = {}        # (inner, outer, s_i, s_j) -> reason: a build or launc
 _OP_NS = "unsloth_zoo"
 
 
-def nf4_fused_mode() -> str:
-    """'0' off (default), '1' sm80+ CUDA, 'auto' sm80+ CUDA at or below AUTO_MAX_ROWS rows per expert,
-    'force' any CUDA device."""
-    mode = os.environ.get("UNSLOTH_MOE_NF4_FUSED", "0").strip().lower()
+# UNSLOTH_MOE_NF4_FUSED unset: "auto" only where a whole training step was measured faster, at or below this many
+# rows per expert (by compute capability major), else off. RTX PRO 6000 (sm120), Qwen4-35B-A3B NF4 experts (256 x
+# top-8 at 2048 tokens = 64 rows per expert), LoRA r16, gradient checkpointing: 0.565 -> 0.442 s/step (A/A 0.2%),
+# peak 49.1 -> 48.6 GiB. A100 lost at 64 rows (cap 32 below) and L4 is unmeasured on a whole step, so both stay off.
+DEFAULT_AUTO_MAX_ROWS_BY_MAJOR = {12: 64}
+
+
+def _default_auto_rows(device) -> int:
+    if device is None or getattr(device, "type", None) != "cuda" or is_rocm_torch(torch):
+        return 0
+    try:
+        major = torch.cuda.get_device_capability(device)[0]
+    except Exception:
+        return 0
+    return DEFAULT_AUTO_MAX_ROWS_BY_MAJOR.get(major, 0)
+
+
+def nf4_fused_mode(device = None) -> str:
+    """'0' off, '1' sm80+ CUDA, 'auto' sm80+ CUDA at or below AUTO_MAX_ROWS rows per expert, 'force' any CUDA device.
+    Unset: 'auto' on the devices in DEFAULT_AUTO_MAX_ROWS_BY_MAJOR (device given), else '0'."""
+    raw = os.environ.get("UNSLOTH_MOE_NF4_FUSED")
+    if raw is None:
+        return "auto" if _default_auto_rows(device) else "0"
+    mode = raw.strip().lower()
     if mode in ("1", "true", "on", "yes"):
         return "1"
     if mode in ("auto", "force"):
@@ -89,6 +109,10 @@ def nf4_auto_max_rows(device = None) -> int:
             return int(raw)
         except ValueError:
             return AUTO_MAX_ROWS
+    if os.environ.get("UNSLOTH_MOE_NF4_FUSED") is None:
+        default = _default_auto_rows(device)
+        if default:
+            return default
     if device is not None and getattr(device, "type", None) == "cuda" and AUTO_MAX_ROWS_BY_CAPABILITY:
         try:
             cap = tuple(torch.cuda.get_device_capability(device))
@@ -633,7 +657,7 @@ def _layout_from_preprocess(shape, preprocess):
 def nf4_grouped_spec(param, preprocess, compute_dtype, mode = None):
     """Tensors and flags for nf4_grouped_mm, or None when this stack must take the dequant path.
     preprocess maps a [E, a, b] tensor to the grouped_mm [E, K, N] weight (layout probe on meta)."""
-    mode = nf4_fused_mode() if mode is None else mode
+    mode = nf4_fused_mode(getattr(_unwrap(param), "device", None)) if mode is None else mode
     if mode == "0" or _OP is None or _DISABLED_REASON is not None:
         return None
     try:
@@ -699,15 +723,19 @@ def nf4_grouped_spec(param, preprocess, compute_dtype, mode = None):
 
 def maybe_nf4_grouped_mm(inputs, offsets, source, preprocess):
     """Fused NF4 base GEMM for a frozen 4-bit expert stack, or None to keep the current path."""
-    in_op = nf4_fused_mode() == "auto" and nf4_auto_in_op() and _AUTO_OP is not None
-    if nf4_fused_mode() == "auto" and not in_op and not nf4_auto_fused(inputs.shape[0], offsets.shape[0], inputs.device):
+    mode = nf4_fused_mode(inputs.device)
+    # The default (unset) auto keeps the Python-side choice: above the cap the regular dequant path runs, with its
+    # LoRA fold and kept checkpoint base, exactly as before this default existed.
+    in_op = (mode == "auto" and os.environ.get("UNSLOTH_MOE_NF4_FUSED") is not None and nf4_auto_in_op()
+             and _AUTO_OP is not None)
+    if mode == "auto" and not in_op and not nf4_auto_fused(inputs.shape[0], offsets.shape[0], inputs.device):
         return None
     try:
         spec = nf4_grouped_spec(source, preprocess, inputs.dtype)
     except Exception:
         spec = None
     if spec is None:
-        if nf4_fused_mode() != "0" and not torch.compiler.is_compiling():
+        if mode != "0" and not torch.compiler.is_compiling():
             NF4_FUSED_STATS["fallbacks"] += 1
         return None
     if (

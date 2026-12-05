@@ -143,3 +143,61 @@ def test_cap_by_capability(monkeypatch):
     assert ng.nf4_auto_max_rows() == ng.AUTO_MAX_ROWS
     monkeypatch.setenv("UNSLOTH_MOE_NF4_AUTO_MAX_ROWS", "32")
     assert ng.nf4_auto_max_rows(cuda) == 32
+
+
+def _cap(monkeypatch, cap):
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda d = None: cap)
+
+
+def test_default_mode_is_auto_only_on_sm120(monkeypatch):
+    """UNSLOTH_MOE_NF4_FUSED unset: fused auto (64 rows per expert) only on sm120 / sm121, measured on a whole step."""
+    monkeypatch.delenv("UNSLOTH_MOE_NF4_FUSED", raising = False)
+    monkeypatch.delenv("UNSLOTH_MOE_NF4_AUTO_MAX_ROWS", raising = False)
+    monkeypatch.setattr(ng, "is_rocm_torch", lambda t = None: False)
+    cuda = torch.device("cuda", 0)
+    assert ng.nf4_fused_mode() == "0"
+    assert ng.nf4_fused_mode(torch.device("cpu")) == "0"
+    for cap, mode in (((7, 5), "0"), ((8, 0), "0"), ((8, 9), "0"), ((9, 0), "0"), ((10, 0), "0"), ((12, 0), "auto"),
+                      ((12, 1), "auto")):
+        _cap(monkeypatch, cap)
+        assert ng.nf4_fused_mode(cuda) == mode, cap
+    _cap(monkeypatch, (12, 0))
+    assert ng.nf4_auto_max_rows(cuda) == 64
+    assert ng.nf4_auto_fused(64 * 256, 256, cuda) and not ng.nf4_auto_fused(64 * 256 + 1, 256, cuda)
+    monkeypatch.setattr(ng, "is_rocm_torch", lambda t = None: True)
+    assert ng.nf4_fused_mode(cuda) == "0"
+
+
+def test_explicit_setting_wins_over_the_default(monkeypatch):
+    monkeypatch.delenv("UNSLOTH_MOE_NF4_AUTO_MAX_ROWS", raising = False)
+    monkeypatch.setattr(ng, "is_rocm_torch", lambda t = None: False)
+    cuda = torch.device("cuda", 0)
+    _cap(monkeypatch, (12, 0))
+    monkeypatch.setenv("UNSLOTH_MOE_NF4_FUSED", "0")         # kill switch
+    assert ng.nf4_fused_mode(cuda) == "0"
+    monkeypatch.setenv("UNSLOTH_MOE_NF4_FUSED", "auto")      # explicit auto keeps the old per-capability caps
+    assert ng.nf4_fused_mode(cuda) == "auto" and ng.nf4_auto_max_rows(cuda) == ng.AUTO_MAX_ROWS
+    _cap(monkeypatch, (8, 9))
+    assert ng.nf4_fused_mode(cuda) == "auto"
+
+
+def test_default_auto_keeps_the_python_side_choice(monkeypatch):
+    """Above the cap the default never routes into the in-op dequant branch (no LoRA fold / kept base there)."""
+    monkeypatch.delenv("UNSLOTH_MOE_NF4_FUSED", raising = False)
+    monkeypatch.delenv("UNSLOTH_MOE_NF4_AUTO_MAX_ROWS", raising = False)
+    monkeypatch.delenv("UNSLOTH_MOE_NF4_AUTO_IN_OP", raising = False)
+    monkeypatch.setattr(ng, "is_rocm_torch", lambda t = None: False)
+    _cap(monkeypatch, (12, 0))
+    calls = []
+    monkeypatch.setattr(ng, "_AUTO_OP", lambda *a, **k: calls.append(a))
+    monkeypatch.setattr(ng, "nf4_grouped_spec", lambda *a, **k: calls.append("spec"))
+
+    class Inputs:
+        shape, device, dtype = (65 * 4, 8), torch.device("cuda", 0), torch.bfloat16
+
+        def dim(self):
+            return 2
+
+    offsets = torch.zeros(4, dtype = torch.int32)
+    assert ng.maybe_nf4_grouped_mm(Inputs(), offsets, None, None) is None
+    assert calls == []   # above 64 rows per expert: back to the caller's regular path, no spec, no in-op call
