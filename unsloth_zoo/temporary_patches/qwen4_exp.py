@@ -885,7 +885,8 @@ def _qsa_topk_sparse_attend(query, key, value, topk_indices, scaling, backend=No
 
 def _qsa_topk_sparse_ok(module, hidden_states, input_shape, kwargs):
     """"auto" where sparse_gqa_attn has a kernel, else None (stock): the torch fallback is slower than dense SDPA."""
-    if not _qsa_topk_sparse_enabled() or kwargs.get("output_attentions"):
+    if (not _qsa_topk_sparse_enabled() or kwargs.get("output_attentions")
+            or getattr(module.config, "output_attentions", False)):
         return None
     if getattr(module.config, "_attn_implementation", "sdpa") not in ("sdpa", "eager"):
         return None

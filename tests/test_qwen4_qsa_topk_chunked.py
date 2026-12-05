@@ -135,3 +135,13 @@ def test_kill_switches_keep_stock(patched, monkeypatch):
     assert zoo.QWEN4_QSA_TOPK_STATS["sparse"] == before["sparse"]
     assert zoo.QWEN4_QSA_TOPK_STATS["reference"] == before["reference"] + 1
 
+
+def test_config_output_attentions_keeps_eager_weights(patched, monkeypatch):
+    monkeypatch.setenv("UNSLOTH_SPARSE_ATTN_BACKEND", "torch")
+    config = _config()
+    config._attn_implementation = "eager"
+    config.output_attentions = True
+    model = modeling.Qwen4ExpForCausalLM(config).float().eval()
+    with torch.no_grad():
+        out = model(input_ids = torch.randint(2, 128, (1, 61)), use_cache = False)
+    assert [tuple(a.shape) for a in out.attentions] == [(1, 4, 61, 61)]
