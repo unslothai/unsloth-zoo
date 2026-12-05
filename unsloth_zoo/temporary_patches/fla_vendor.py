@@ -995,8 +995,25 @@ _KERNEL_HUB_DECORATED = {
 }
 
 
+def _hub_dispatcher(wrapper):
+    """With kernels installed the hub decorator returns a Func module whose forward closes over
+    transformers' dispatcher (which holds __wrapped__ and the implementation cell): return that."""
+    try:
+        import torch
+        if isinstance(wrapper, torch.nn.Module):
+            forward = getattr(type(wrapper), "forward", None)
+            code = getattr(forward, "__code__", None)
+            for name, cell in zip(getattr(code, "co_freevars", ()), getattr(forward, "__closure__", None) or ()):
+                if name == "func":
+                    return cell.cell_contents
+    except Exception:
+        pass
+    return wrapper
+
+
 def _resolved_implementation(wrapper):
     """The callable a kernel-hub wrapper will actually dispatch to, or None."""
+    wrapper = _hub_dispatcher(wrapper)
     for cell in getattr(wrapper, "__closure__", None) or ():
         try:
             value = cell.cell_contents
@@ -1009,6 +1026,7 @@ def _resolved_implementation(wrapper):
 
 
 def _decorated_kernel_name(wrapper, default):
+    wrapper = _hub_dispatcher(wrapper)
     code = getattr(wrapper, "__code__", None)
     closure = getattr(wrapper, "__closure__", None) or ()
     if code is None:
@@ -1049,7 +1067,7 @@ def _repair_kernel_hub_closures(packages=_HUB_REPAIR_MODELING, cpu_wrapped_only=
             continue
         for attribute, (kernel_module, kernel) in _KERNEL_HUB_DECORATED.items():
             wrapper = getattr(module, attribute, None)
-            original = getattr(wrapper, "__wrapped__", None)
+            original = getattr(_hub_dispatcher(wrapper), "__wrapped__", None)
             if original is None:
                 continue
             # Keep the model's own name (qwen4_exp uses "fused_recurrent_gated_delta_rule").
