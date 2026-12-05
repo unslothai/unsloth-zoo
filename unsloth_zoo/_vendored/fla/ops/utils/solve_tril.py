@@ -73,7 +73,7 @@ def solve_tril_16x16_kernel(
     else:
         desc = make_tensor_descriptor(A, [T, BT], [H*BT, 1], [16, 16])
         desc_o = make_tensor_descriptor(Ai, [T, 16], [H*16, 1], [16, 16])
-        # TMA descriptor coordinates must be int32 (the int64 i_t above is for pointer arithmetic).
+        # TMA descriptor coordinates must be int32; i_t is int64 for pointer arithmetic.
         i_t32 = i_t.to(tl.int32)
         b_A = desc.load([i_t32 * 16, offset.to(tl.int32)]).to(tl.float32)
         b_A = tl.where(m_A, b_A, 0)
@@ -143,7 +143,6 @@ def merge_16x16_to_32x32_inverse_kernel(
     else:
         desc = make_tensor_descriptor(A, [T, BT], [H*BT, 1], [16, 16])
         desc_o = make_tensor_descriptor(Ai, [T, BT], [H*BT, 1], [16, 16])
-        # TMA descriptor coordinates must be int32 (the int64 i_t above is for pointer arithmetic).
         i_t32 = i_t.to(tl.int32)
         b_Ai_11 = desc.load([i_t32 * BT + 0, 0]).to(tl.float32)
         b_Ai_22 = desc.load([i_t32 * BT + 16, 16]).to(tl.float32)
@@ -239,7 +238,6 @@ def merge_16x16_to_64x64_inverse_kernel(
     else:
         desc = make_tensor_descriptor(A, [T, BT], [H*BT, 1], [16, 16])
         desc_o = make_tensor_descriptor(Ai, [T, BT], [H*BT, 1], [16, 16])
-        # TMA descriptor coordinates must be int32 (the int64 i_t above is for pointer arithmetic).
         i_t32 = i_t.to(tl.int32)
         b_Ai_11 = desc.load([i_t32 * BT + 0, 0]).to(tl.float32)
         b_Ai_22 = desc.load([i_t32 * BT + 16, 16]).to(tl.float32)
