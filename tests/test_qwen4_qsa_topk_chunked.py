@@ -148,8 +148,7 @@ def test_config_output_attentions_keeps_eager_weights(patched, monkeypatch):
 
 
 def test_no_kernel_card_takes_torch_path_only_when_dense_scores_cannot_fit(patched, monkeypatch):
-    # T4: no sparse kernel. 8K on Qwen4-35B-A3B (16 heads): 4 GiB of dense scores fit a 14 GiB card, stock stays
-    # (faster); 16K needs 16 GiB, which cannot fit, so the chunked torch path runs instead of running out of memory.
+    # No sparse kernel, 14 GiB free, 16 heads: 8K scores (4 GiB) stay dense, 16K (16 GiB) go torch.
     import types as _types
     from unsloth_zoo import sparse_attention
 
