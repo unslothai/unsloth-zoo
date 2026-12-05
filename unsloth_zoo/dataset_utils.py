@@ -2932,12 +2932,22 @@ def standardize_data_formats(
                 raw_role = message[role_key]
                 role = lookup(raw_role)
                 if role is None:
-                    role = aliases_mapping[_normalize_role_alias(raw_role)]
+                    # Rows past the ten-row sample get the same errors as the sampled rows.
+                    if type(raw_role) is not str:
+                        raise RuntimeError("Unsloth: Cannot standardize non text datasets!")
+                    normalized_role = _normalize_role_alias(raw_role)
+                    role = lookup(normalized_role)
+                    if role is None:
+                        raise TypeError(
+                            f"Unsloth: {[normalized_role]} are not in aliases. Please update aliases."
+                        )
                     if len(aliases_mapping) < _ALIAS_MEMO_LIMIT:
                         aliases_mapping[raw_role] = role
                     pass
                 pass
                 text = message[content_key]
+                if type(text) is not str:
+                    raise RuntimeError("Unsloth: Cannot standardize non text datasets!")
                 if is_vlm: text = [ {"type" : "text", "text" : text} ]
                 x = {"role" : role, "content" : text}
                 new_convo.append(x)
