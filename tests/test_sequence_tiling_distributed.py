@@ -227,7 +227,7 @@ def _worker(rank, world, backend, cells, path):
 
 
 def _spawn(world, cells):
-    from tests._rendezvous_port import free_port
+    from _rendezvous_port import free_port
 
     port = free_port()
     os.environ["MASTER_ADDR"], os.environ["MASTER_PORT"] = "127.0.0.1", str(port)

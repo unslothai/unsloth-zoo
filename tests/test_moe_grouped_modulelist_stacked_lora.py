@@ -705,7 +705,7 @@ def test_ddp_two_gpus_matches_single_process(tmp_path):
         pytest.skip("needs 2 CUDA devices")
     script = tmp_path / "ddp.py"
     script.write_text(DDP_SCRIPT)
-    from tests._rendezvous_port import free_port
+    from _rendezvous_port import free_port
 
     port = free_port()
     env = {**os.environ, "TESTS_DIR": os.path.dirname(os.path.abspath(__file__)), "PORT": str(port),

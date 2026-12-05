@@ -30,7 +30,7 @@ _PARTITION_MODULE = "deepspeed.runtime.zero.partition_parameters"
 
 
 def _port():
-    from tests._rendezvous_port import free_port
+    from _rendezvous_port import free_port
 
     return free_port()
 

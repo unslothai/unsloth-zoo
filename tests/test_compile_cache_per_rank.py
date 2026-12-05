@@ -83,7 +83,7 @@ def _env(tmp_path, run, rank, extra = None):
 
 
 def _run_pp(tmp_path, child, run, extra = None):
-    from tests._rendezvous_port import free_port
+    from _rendezvous_port import free_port
 
     port = str(free_port())
     procs, outs = [], []

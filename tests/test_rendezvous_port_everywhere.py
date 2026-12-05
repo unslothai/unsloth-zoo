@@ -61,7 +61,7 @@ def _offenders(paths, root: Path) -> list[str]:
 
 def test_distributed_tests_take_their_port_from_the_shared_helper():
     offenders = _offenders(sorted(TESTS.rglob("*.py")), TESTS.parent)
-    assert not offenders, "use tests._rendezvous_port.free_port() for MASTER_PORT:\n" + "\n".join(offenders)
+    assert not offenders, "use _rendezvous_port.free_port() for MASTER_PORT:\n" + "\n".join(offenders)
 
 
 def test_the_guard_flags_a_port_zero_rendezvous(tmp_path):
@@ -81,7 +81,7 @@ def test_the_guard_flags_a_port_zero_rendezvous(tmp_path):
 
 
 def test_free_port_stays_below_the_ephemeral_range(monkeypatch):
-    from tests import _rendezvous_port as rp
+    import _rendezvous_port as rp
 
     for worker in ("gw0", "gw3", "gw11"):
         monkeypatch.setenv("PYTEST_XDIST_WORKER", worker)

@@ -103,7 +103,7 @@ def test_load_vllm_wires_the_helper_before_the_engine():
 
 
 def _free_port():
-    from tests._rendezvous_port import free_port
+    from _rendezvous_port import free_port
 
     return free_port()
 

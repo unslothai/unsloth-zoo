@@ -32,7 +32,7 @@ _ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 
 def _free_port():
-    from tests._rendezvous_port import free_port
+    from _rendezvous_port import free_port
 
     return free_port()
 

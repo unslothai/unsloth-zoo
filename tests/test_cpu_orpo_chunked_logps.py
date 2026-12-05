@@ -332,7 +332,7 @@ def _ddp_step(tmp_path, chunked, model_dir):
     env = {k: v for k, v in os.environ.items() if not k.startswith("ACCELERATE_")}
     env.update(UNSLOTH_CPU_CHUNKED_PREFERENCE = chunked, CUDA_VISIBLE_DEVICES = "", OMP_NUM_THREADS = "2",
                PYTHONPATH = os.pathsep.join([root, os.environ.get("PYTHONPATH", "")]))
-    from tests._rendezvous_port import free_port
+    from _rendezvous_port import free_port
 
     port = free_port()
     run = subprocess.run([sys.executable, "-m", "torch.distributed.run", "--nproc_per_node", "2",

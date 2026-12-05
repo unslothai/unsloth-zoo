@@ -300,7 +300,7 @@ def test_ddp_two_gpus_bitwise(tmp_path):
         pytest.skip("needs 2 CUDA devices")
     script = tmp_path / "ddp.py"
     script.write_text(DDP_SCRIPT)
-    from tests._rendezvous_port import free_port
+    from _rendezvous_port import free_port
 
     port = free_port()
     env = {**os.environ, "TESTS_DIR": os.path.dirname(os.path.abspath(__file__)), "PORT": str(port),
@@ -596,7 +596,7 @@ def test_clip_other_backends_take_the_original_path(monkeypatch, dist_type):
 def test_ddp_module_of(tmp_path):
     """A DDP wrapper whose .module is flagged: the generator over the wrapper is recognised."""
     import torch.distributed as dist
-    from tests._rendezvous_port import free_port
+    from _rendezvous_port import free_port
 
     port = free_port()
     dist.init_process_group("gloo", init_method = f"tcp://127.0.0.1:{port}", rank = 0, world_size = 1)

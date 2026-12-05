@@ -33,7 +33,7 @@ LR = 1e-3  # below half a bf16 spacing at 1.0: round-to-nearest never moves a 1.
 
 
 def _port():
-    from tests._rendezvous_port import free_port
+    from _rendezvous_port import free_port
 
     return free_port()
 

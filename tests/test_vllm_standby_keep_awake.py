@@ -430,7 +430,7 @@ def test_a_failed_prefix_cache_reset_sleeps(env):
 
 # (d) Under torch.distributed the ranks agree: keep awake only when every rank fits.
 def _free_port():
-    from tests._rendezvous_port import free_port
+    from _rendezvous_port import free_port
 
     return free_port()
 

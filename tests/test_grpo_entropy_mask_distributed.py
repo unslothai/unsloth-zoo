@@ -101,7 +101,7 @@ def _worker(rank, port, method_name, empty_rank0, out):
 
 
 def _run(method_name, empty_rank0 = True):
-    from tests._rendezvous_port import free_port
+    from _rendezvous_port import free_port
 
     port = free_port()
     out = mp.Manager().dict()
