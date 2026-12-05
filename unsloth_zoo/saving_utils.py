@@ -4876,6 +4876,101 @@ def _drop_previous_export_shards(kept):
 pass
 
 
+_SCALE_SUFFIXES = ("_scale", "_scale_inv", "_scales", ".scale", "_global_scale", "_zero_point")
+
+
+def _read_shard_header(file_path):
+    with open(file_path, "rb") as f:
+        length_of_header = int.from_bytes(f.read(8), "little")
+        return length_of_header, json.loads(f.read(length_of_header))
+pass
+
+
+def _dequantized_shard_bytes(file_path, output_element_size, fp4_experts = False, int_pack_bits = None, dtype_of = None, has_key = None):
+    """Header-only size of a shard once its quantized weights are written at `output_element_size`; scales stay counted, so it never undercounts.
+
+    `dtype_of` / `has_key` see every shard, so an fp4 weight whose E8M0 `.scale` sits in another shard is still found."""
+    length_of_header, header_metadata = _read_shard_header(file_path)
+    if dtype_of is None:
+        dtype_of = lambda k: (header_metadata.get(k) or {}).get("dtype") if k != "__metadata__" else None  # noqa: E731
+        has_key = header_metadata.__contains__
+    total = 8 + length_of_header
+    for key, value in header_metadata.items():
+        if key == "__metadata__" or not isinstance(value, dict) or "data_offsets" not in value:
+            continue
+        stored = value["data_offsets"][1] - value["data_offsets"][0]
+        numel = int(np.prod(value.get("shape") or [1]))
+        dtype = value.get("dtype", "")
+        if key.endswith(_SCALE_SUFFIXES):
+            values = 0
+        elif dtype in ("F8_E4M3", "F8_E5M2"):
+            values = numel
+        elif dtype == "U8" and (key.endswith("_blocks") or key.endswith("weight_packed")):
+            values = 2 * numel
+        elif dtype in _FP4_PACKED_HEADER_DTYPES and (
+            (fp4_experts and ".experts." in key and key.endswith("weight"))
+            or _fp4_packed_scale_key(key, dtype_of, has_key) is not None
+        ):
+            values = 2 * numel
+        elif int_pack_bits and dtype == "I32" and key.endswith("weight_packed"):
+            values = (32 // int_pack_bits) * numel
+        else:
+            values = 0
+        total += max(stored, values * output_element_size)
+    return total
+pass
+
+
+def _check_disk_for_dequantized_export(save_directory, filenames, output_dtype, fp4_experts = False, int_pack_bits = None, fp8_cleanup = False, spools = False):
+    """Refuse a dequantizing merge the disk cannot finish before any shard is rewritten.
+
+    prepare_saving sizes the in-memory (quantized) model. Shards are rewritten in order into a temp
+    file beside each (the LoRA merge after it is in place), so the pass peaks at the earlier shards'
+    growth plus the shard being written. The FP8 cleanup of a scale stored apart from its weight
+    rewrites again once every shard has grown: all growth plus the largest shard. `spools`: the
+    MXFP4 merge also holds each decoded tensor in a temp-dir file until the shard is written.
+    """
+    element_size = torch.tensor([], dtype = output_dtype or torch.bfloat16).element_size()
+    try:
+        paths = {f: os.path.join(save_directory, f) for f in filenames}
+        headers = {f: _read_shard_header(p)[1] for f, p in paths.items() if os.path.isfile(p)}
+        dtypes = {k: v.get("dtype") for h in headers.values() for k, v in h.items() if isinstance(v, dict)}
+        growth, largest, one_pass = 0, 0, 0
+        copies = 2 if spools and os.stat(tempfile.gettempdir()).st_dev == os.stat(save_directory).st_dev else 1
+        for filename in headers:
+            new_size = _dequantized_shard_bytes(
+                paths[filename], element_size, fp4_experts, int_pack_bits, dtypes.get, dtypes.__contains__,
+            )
+            one_pass = max(one_pass, growth + copies * new_size)
+            growth += max(new_size - os.path.getsize(paths[filename]), 0)
+            largest = max(largest, new_size)
+        free = shutil.disk_usage(save_directory).free
+    except (OSError, ValueError, AttributeError):
+        return
+    rewrites_again = False
+    if fp8_cleanup and len(headers) > 1:
+        # Same matching as _drop_resolved_fp8_scales_after_rewrite, including a row-sharded table's shared scale.
+        tables = {}
+        for k in dtypes:
+            m = _FP8_TABLE_SHARD.match(k[: -len(".weight")]) if k.endswith(".weight") else None
+            if m is not None:
+                tables.setdefault(m.group(1) + ".weight_scale", set()).add(k)
+        for keys in headers.values():
+            for key in keys:
+                weights = {w for w in _fp8_scale_key_weight_bases(key) if w in dtypes} | tables.get(key, set())
+                if weights - set(keys):
+                    rewrites_again = True
+    needed = max(one_pass, growth + largest if rewrites_again else 0) + _REFRESH_DISK_MARGIN
+    if growth and free < needed:
+        raise RuntimeError(
+            f"Unsloth: Not enough disk space to dequantize the merged export in {save_directory}: "
+            f"writing the {output_dtype or torch.bfloat16} weights needs {needed / 1024**3:.2f} GB "
+            f"more and {free / 1024**3:.2f} GB is free. The base shards were copied but nothing was "
+            "dequantized or merged. Free up disk space or save to a larger volume, then re-run."
+        )
+pass
+
+
 _EXPORT_WEIGHT_SHARD = re.compile(r"model-\d{5}-of-\d{5}\.safetensors|pytorch_model-\d{5}-of-\d{5}\.bin")
 _EXPORT_WEIGHT_FILES = (
     "model.safetensors", "model.safetensors.index.json",
@@ -6551,6 +6646,17 @@ def merge_and_overwrite_lora(
         disk = _disk_view,
         sources = _deferred_sources,
     )
+
+    # Quantized weights widen to 16-bit here; the resident-size preflight in prepare_saving cannot see that.
+    if _is_quant_dequant and not (push_to_hub and low_disk_space_usage):
+        _check_disk_for_dequantized_export(
+            save_directory, final_safetensors_list, output_dtype,
+            fp4_experts = _merge_fp4_experts,
+            # Smallest width packs the most values per int32: mixed 4 / 8-bit groups never undercount.
+            int_pack_bits = min(int(w.get("num_bits") or 4) for w in _ct_int_schemes) if _ct_int_schemes else None,
+            fp8_cleanup = base_model_is_quantized and quant_type == "fp8",
+            spools = base_model_is_quantized and quant_type == "mxfp4",
+        )
 
     # FP8 MoE-expert LoRA + merged_16bit: the dense FP8 rewrite cannot fuse per-expert
     # adapters, so dequantize the whole model to 16bit first (dense rewrite with no LoRA +
