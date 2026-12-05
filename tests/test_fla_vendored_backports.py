@@ -20,7 +20,9 @@
   edit of cu_seqlens used to return the stale chunk metadata;
 * reverse chunk cumsum loads in reversed order and runs the forward cumsum (fla 6d9a924) instead of
   sum - cumsum + s, which cancelled next to a large value (the GDN / KDA gate backward);
-* solve_tril indexes with int64 like upstream (int32 wraps at T = 524288 with H = 64).
+* solve_tril indexes with int64 like upstream (int32 wraps at T = 524288 with H = 64);
+* causal_conv1d final-state gradients (fla c89ae76 / #1992 and the upstream kernels it builds on): dht[..., 0]
+  reaches dx, short sequences pass dht through to dh0, and the states kernel uses int64 offsets.
 
 The kernels run under TRITON_INTERPRET=1 in a child process, with the vendored package importable as `fla`."""
 
@@ -147,6 +149,58 @@ def test_reverse_cumsum_has_no_cancellation_next_to_a_spike():
     assert res["forward"] < 1e-5, res
     assert res["gate"] < 1e-3, res                              # main: about 55x
     assert res["partial"] < 1e-5, res
+
+
+def test_causal_conv1d_final_state_gradients_match_torch():
+    res = _child(
+        """
+        import triton.runtime.autotuner as AT
+        _orig = AT.Autotuner.prune_configs
+        AT.Autotuner.prune_configs = lambda self, kwargs, *a, **k: _orig(self, kwargs, *a, **k)[:1]  # no bench
+        from fla.modules.conv.causal_conv1d import causal_conv1d
+
+        def ref(x, w, h0, W):
+            T = x.shape[1]
+            xp = torch.cat([h0[..., 1:].transpose(1, 2), x], 1) if h0 is not None else \
+                torch.nn.functional.pad(x, (0, 0, W - 1, 0))
+            y = torch.stack([(xp[:, t:t + W] * w.t()).sum(1) for t in range(T)], 1)
+            full = torch.cat([h0.transpose(1, 2), x], 1) if h0 is not None else \
+                torch.nn.functional.pad(x, (0, 0, W, 0))
+            return y, full[:, -W:].transpose(1, 2)
+
+        out = {}
+        torch.manual_seed(0)
+        D, W = 16, 4
+        for name, T, use_h0 in (("long", 37, False), ("long_h0", 37, True), ("short_h0", 2, True)):
+            x = torch.randn(1, T, D, requires_grad = True)
+            w = torch.randn(D, W)
+            h0 = torch.randn(1, D, W, requires_grad = True) if use_h0 else None
+            y, ht = causal_conv1d(x, w, initial_state = h0, output_final_state = True, backend = "triton")
+            xr = x.detach().clone().requires_grad_()
+            h0r = h0.detach().clone().requires_grad_() if use_h0 else None
+            yr, htr = ref(xr, w, h0r, W)
+            dy, dht = torch.randn_like(yr), torch.randn_like(htr)
+            dht[..., 0] = 1.0
+            g = torch.autograd.grad((y * dy).sum() + (ht * dht).sum(), [x] + ([h0] if use_h0 else []))
+            gr = torch.autograd.grad((yr * dy).sum() + (htr * dht).sum(), [xr] + ([h0r] if use_h0 else []))
+            out[name] = {"y": (y - yr).abs().max().item(), "ht": (ht - htr).abs().max().item(),
+                         "dx": (g[0] - gr[0]).abs().max().item()}
+            if use_h0:
+                out[name]["dh0"] = (g[1][..., 1:] - gr[1][..., 1:]).abs().max().item()
+        print("RESULT", json.dumps(out))
+        """
+    )
+    for name, errs in res.items():
+        for key, err in errs.items():
+            assert err < 1e-5, (name, key, res)   # main: dx 1.0 (long), dx 2.9 / dh0 1.7 (short)
+
+
+def test_causal_conv1d_states_kernel_offsets_are_int64():
+    src = (VENDORED / "fla" / "modules" / "conv" / "triton" / "kernels.py").read_text()
+    body = src[src.index("def causal_conv1d_states_fwd_kernel("):]
+    body = body[: body.index("\n\n\n")]
+    assert "tl.cast(seq_len, tl.int64) - BW" in body
+    assert "(pid // ND).to(tl.int64)" in body
 
 
 def test_solve_tril_indexes_in_int64():

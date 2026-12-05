@@ -359,7 +359,10 @@ modifications =
       ops/gated_delta_rule/gate.py reverse cumsum by reversed indices instead
       of sum - cumsum + s (the reverse-index part of fla 6d9a924);
       ops/utils/solve_tril.py int64 program / chunk / sequence indices as
-      upstream main.
+      upstream main; modules/conv/triton: causal_conv1d final-state gradient
+      slot index (fla c89ae76, #1992), compute_dh0_kernel with dht pass-through
+      for short sequences and states_fwd_kernel with int64 offsets on a 1-D
+      grid, as upstream at c89ae76.
     - Dropped fla/ops/gated_delta_rule/naive.py (the only einops dependency; the
       reference implementation is unused on the fast path).
     - Dropped the three heavy tilelang kernel files
