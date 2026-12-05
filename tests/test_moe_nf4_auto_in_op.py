@@ -245,7 +245,7 @@ def test_production_caller_takes_the_default(monkeypatch):
 
 
 def test_explicit_off_never_imports_the_kernel_module(monkeypatch):
-    import builtins, sys
+    import builtins
     from unsloth_zoo.temporary_patches import moe_utils as mu
     monkeypatch.setenv("UNSLOTH_MOE_NF4_FUSED", "0")
     real_import = builtins.__import__
