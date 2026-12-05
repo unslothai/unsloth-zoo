@@ -27,7 +27,7 @@ is MSVC (cl.exe on PATH, else the newest Visual Studio with the C++ tools, found
 step stays, silently. The build is cached under TORCH_EXTENSIONS_DIR, never from a folder another account can write.
 """
 
-__all__ = ["native_sr_step", "native_sr_available"]
+__all__ = ["native_sr_step", "native_sr_available", "native_adamw4bit_step"]
 
 import functools
 import hashlib
@@ -65,7 +65,9 @@ _SOURCE = r"""
 #include <cstring>
 #include <exception>
 #include <mutex>
+#include <optional>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 namespace {
@@ -270,6 +272,173 @@ void adamw_step(at::TensorList weights, at::TensorList grads, at::TensorList exp
   }
 }
 
+
+// ---- AdamW4bit (unsloth/optimizers/adamw_4bit.py, optim = "adamw_4bit_unsloth") on CPU: one fused pass per weight.
+// The torch path makes about 60 full-size passes per 1M-element chunk (unpack, gathers, 15-way compares, int64 hash).
+// This is the same arithmetic per element, in the same order, float32, no contraction; sqrt is correctly rounded.
+
+inline uint32_t a4_hash(uint64_t idx, uint32_t mix) {
+  uint32_t x = uint32_t(idx & 0xFFFFFFFFull) ^ mix;
+  x ^= x >> 16;
+  x *= 0x7FEB352Du;
+  x ^= x >> 15;
+  x *= 0x846CA68Bu;
+  return x ^ (x >> 16);
+}
+// torch.maximum / minimum / amax: a NaN on either side wins.
+inline float a4_max(float a, float b) { return std::isnan(a) ? a : (std::isnan(b) ? b : (a > b ? a : b)); }
+inline float a4_min(float a, float b) { return std::isnan(a) ? a : (std::isnan(b) ? b : (a < b ? a : b)); }
+inline float a4_load(const float* p, int64_t i) { return p[i]; }
+inline float a4_load(const uint16_t* p, int64_t i) { return as_float(p[i]); }
+inline int a4_nibble(const uint8_t* block, int64_t j) { return j < 64 ? (block[j] & 15) : (block[j - 64] >> 4); }
+
+template <typename F>
+void a4_parallel(int64_t n, int64_t grain, F fn) {
+  const int64_t parts = std::max<int64_t>(1, std::min<int64_t>(at::get_num_threads(), (n + grain - 1) / grain));
+  if (parts == 1) return fn(int64_t(0), n, int64_t(0));
+  std::exception_ptr error;
+  std::mutex error_lock;
+  std::vector<std::thread> pool;
+  const int64_t per = (n + parts - 1) / parts;
+  for (int64_t t = 0; t < parts; t++)
+    pool.emplace_back([&, t]() {
+      try {
+        fn(t * per, std::min(n, (t + 1) * per), t);
+      } catch (...) {
+        std::lock_guard<std::mutex> lock(error_lock);
+        if (!error) error = std::current_exception();
+      }
+    });
+  for (auto& t : pool) t.join();
+  if (error) std::rethrow_exception(error);
+}
+
+template <typename T>
+void a4_run(T* __restrict p, const T* __restrict g, uint8_t* mc, float* ms, uint8_t* vc, float* vs, float* vcol,
+            int64_t n, int64_t cols, const float* tab, float b1, float omb1, float b2, float omb2, float eps,
+            float wdf, float step_size, float inv_bc2, uint32_t mix_code, uint32_t mix_round) {
+  constexpr int64_t B = 128;
+  const float* nf4 = tab;
+  const float* mids = tab + 16;
+  const float* lv = tab + 32;
+  std::vector<float> col_old, col_new;
+  if (cols) {  // column normalizer: max over rows of the new sqrt(v), from the old normalizers
+    col_old.assign(vcol, vcol + cols);
+    col_new.assign(cols, 0.0f);
+    const int64_t rows = n / cols;
+    std::mutex lock;
+    a4_parallel(rows, std::max<int64_t>(1, 65536 / cols), [&](int64_t r0, int64_t r1, int64_t) {
+      std::vector<float> local(cols, 0.0f);
+      for (int64_t r = r0; r < r1; r++)
+        for (int64_t c0 = 0; c0 < cols; c0 += B) {
+          const int64_t e0 = r * cols + c0;
+          const uint8_t* vb = vc + e0 / 2;
+          const float vsc = vs[e0 / B];
+          for (int64_t j = 0; j < B; j++) {
+            const float nb = a4_min(vsc, col_old[c0 + j]);
+            const float sq = lv[a4_nibble(vb, j)] * nb;
+            const float gg = a4_load(g, e0 + j);
+            local[c0 + j] = a4_max(local[c0 + j], std::sqrt(b2 * (sq * sq) + omb2 * (gg * gg)));
+          }
+        }
+      std::lock_guard<std::mutex> guard(lock);
+      for (int64_t c = 0; c < cols; c++) col_new[c] = a4_max(col_new[c], local[c]);
+    });
+  }
+  a4_parallel(n / B, 256, [&](int64_t b0, int64_t b1_, int64_t) {
+    float S[B], M[B], R[B];
+    int Q[B];
+    for (int64_t blk = b0; blk < b1_; blk++) {
+      const int64_t e0 = blk * B;
+      const int64_t c0 = cols ? e0 % cols : 0;
+      uint8_t* vb = vc + blk * 64;
+      uint8_t* mb = mc + blk * 64;
+      const float vsc = vs[blk], msc = ms[blk];
+      float vsn = 0.0f;
+      for (int64_t j = 0; j < B; j++) {
+        const int64_t e = e0 + j;
+        const float nb = cols ? a4_min(vsc, col_old[c0 + j]) : vsc;
+        const float sq = lv[a4_nibble(vb, j)] * nb;
+        const float gg = a4_load(g, e);
+        const float s = std::sqrt(b2 * (sq * sq) + omb2 * (gg * gg));
+        float m = nf4[a4_nibble(mb, j)] * msc;
+        m = b1 * (m * (sq + eps)) + omb1 * gg;
+        const float x = a4_load(p, e) * wdf - step_size * m / (s * inv_bc2 + eps);
+        if constexpr (std::is_same<T, float>::value) {
+          p[e] = x;
+        } else {  // stochastic rounding to bfloat16 from the hash of (element, seed + 1)
+          uint32_t bits;
+          std::memcpy(&bits, &x, 4);
+          p[e] = uint16_t(((bits + (a4_hash(uint64_t(e), mix_round) & 0xFFFFu)) & 0xFFFF0000u) >> 16);
+        }
+        S[j] = s;
+        M[j] = m;
+        vsn = j == 0 ? s : a4_max(vsn, s);
+      }
+      float msn = 0.0f;
+      for (int64_t j = 0; j < B; j++) {
+        const int64_t e = e0 + j;
+        const float nn = cols ? a4_min(vsn, col_new[c0 + j]) : vsn;
+        const float s = S[j];
+        int k = 0;
+        for (int c = 1; c < 16; c++) k += s >= nn * lv[c];
+        if (!(nn > 0.0f)) k = 0;
+        const float lo = nn * lv[k], hi = nn * lv[k < 15 ? k + 1 : 15];
+        const float u = float(a4_hash(uint64_t(e), mix_code) >> 8) * (1.0f / 16777216.0f);
+        const int q = k + ((hi > lo) && (u * (hi - lo) < s - lo));
+        Q[j] = q;
+        R[j] = M[j] / (lv[q] * nn + eps);
+        const float a = std::fabs(R[j]);
+        msn = j == 0 ? a : a4_max(msn, a);
+      }
+      for (int64_t j = 0; j < 64; j++) vb[j] = uint8_t(Q[j] | (Q[j + 64] << 4));
+      for (int64_t j = 0; j < B; j++) {
+        int c = 0;
+        for (int k = 0; k < 15; k++) c += R[j] > msn * mids[k];
+        Q[j] = c;
+      }
+      for (int64_t j = 0; j < 64; j++) mb[j] = uint8_t(Q[j] | (Q[j + 64] << 4));
+      vs[blk] = vsn;
+      ms[blk] = msn;
+    }
+  });
+  if (cols) std::memcpy(vcol, col_new.data(), size_t(cols) * sizeof(float));
+}
+
+void adamw4bit_step(const at::Tensor& weight, const at::Tensor& grad, const at::Tensor& m_codes,
+                    const at::Tensor& m_scale, const at::Tensor& v_codes, const at::Tensor& v_scale,
+                    const std::optional<at::Tensor>& v_col, const at::Tensor& table, double beta1, double beta2,
+                    double eps, double wd_factor, double step_size, double inv_sqrt_bc2, int64_t seed) {
+  const int64_t n = weight.numel();
+  const bool bf16 = weight.scalar_type() == at::kBFloat16;
+  TORCH_CHECK(bf16 || weight.scalar_type() == at::kFloat, "adamw4bit_step: float32 or bfloat16 weights");
+  TORCH_CHECK(grad.scalar_type() == weight.scalar_type() && grad.numel() == n, "adamw4bit_step: grad like weight");
+  TORCH_CHECK(weight.is_contiguous() && grad.is_contiguous() && n % 128 == 0, "adamw4bit_step: contiguous, 128 | n");
+  TORCH_CHECK(m_codes.numel() == n / 2 && v_codes.numel() == n / 2 && m_scale.numel() == n / 128 &&
+              v_scale.numel() == n / 128 && table.numel() >= 48, "adamw4bit_step: state sizes");
+  const int64_t cols = v_col.has_value() ? v_col->numel() : 0;
+  TORCH_CHECK(cols == 0 || (cols % 128 == 0 && n % cols == 0), "adamw4bit_step: v_col");
+  const uint64_t s = uint64_t(seed);
+  const uint32_t mix_code = uint32_t((s * 0x9E3779B9ull) & 0xFFFFFFFFull);
+  const uint32_t mix_round = uint32_t(((s + 1) * 0x9E3779B9ull) & 0xFFFFFFFFull);
+  float* vcp = cols ? v_col->data_ptr<float>() : nullptr;
+  const at::Tensor tab = table.to(at::kFloat).contiguous();
+  const float fb1 = float(beta1), fomb1 = float(1.0 - beta1), fb2 = float(beta2), fomb2 = float(1.0 - beta2);
+  if (bf16)
+    a4_run(reinterpret_cast<uint16_t*>(weight.data_ptr<at::BFloat16>()),
+           reinterpret_cast<const uint16_t*>(grad.data_ptr<at::BFloat16>()), m_codes.data_ptr<uint8_t>(),
+           m_scale.data_ptr<float>(), v_codes.data_ptr<uint8_t>(), v_scale.data_ptr<float>(), vcp, n, cols,
+           tab.data_ptr<float>(), fb1, fomb1, fb2, fomb2, float(eps), float(wd_factor), float(step_size),
+           float(inv_sqrt_bc2), mix_code, mix_round);
+  else
+    a4_run(weight.data_ptr<float>(), grad.data_ptr<float>(), m_codes.data_ptr<uint8_t>(), m_scale.data_ptr<float>(),
+           v_codes.data_ptr<uint8_t>(), v_scale.data_ptr<float>(), vcp, n, cols, tab.data_ptr<float>(), fb1, fomb1,
+           fb2, fomb2, float(eps), float(wd_factor), float(step_size), float(inv_sqrt_bc2), mix_code, mix_round);
+  weight.unsafeGetTensorImpl()->bump_version();
+  for (const at::Tensor* t : {&m_codes, &m_scale, &v_codes, &v_scale}) t->unsafeGetTensorImpl()->bump_version();
+  if (cols) v_col->unsafeGetTensorImpl()->bump_version();
+}
+
 }  // namespace
 
 TORCH_LIBRARY(unsloth_cpu_sr, lib) {
@@ -278,6 +447,10 @@ TORCH_LIBRARY(unsloth_cpu_sr, lib) {
           "float eps, float weight_decay, bool amsgrad, bool maximize, Tensor? grad_scale, int seed, int chunk, "
           "int period, int slice) -> ()");
   lib.impl("adamw_step", c10::DispatchKey::CPU, TORCH_FN(adamw_step));
+  lib.def("adamw4bit_step(Tensor(a!) weight, Tensor grad, Tensor(b!) m_codes, Tensor(c!) m_scale, "
+          "Tensor(d!) v_codes, Tensor(e!) v_scale, Tensor(f!)? v_col, Tensor table, float beta1, float beta2, "
+          "float eps, float wd_factor, float step_size, float inv_sqrt_bc2, int seed) -> ()");
+  lib.impl("adamw4bit_step", c10::DispatchKey::CPU, TORCH_FN(adamw4bit_step));
 }
 """
 
@@ -405,7 +578,9 @@ def _build(path):
     from torch.utils import cpp_extension
     compiler = os.environ.get("CXX", "c++")
     lib_dir = os.path.join(os.path.dirname(torch.__file__), "lib")
-    flags = ["-O3", "-shared", "-fPIC", "-DNDEBUG", f"-D_GLIBCXX_USE_CXX11_ABI={int(torch._C._GLIBCXX_USE_CXX11_ABI)}"]
+    # -ffp-contract=off: every float operation as written (gcc and clang otherwise fuse a * b + c into an FMA).
+    flags = ["-O3", "-ffp-contract=off", "-shared", "-fPIC", "-DNDEBUG",
+             f"-D_GLIBCXX_USE_CXX11_ABI={int(torch._C._GLIBCXX_USE_CXX11_ABI)}"]
     flags += [f"-I{p}" for p in cpp_extension.include_paths()]
     links = [f"-L{lib_dir}", "-lc10", "-ltorch_cpu", f"-Wl,-rpath,{lib_dir}"]
     if sys.platform == "darwin":
@@ -550,4 +725,34 @@ def native_sr_step(weights, grads, exp_avgs, exp_avg_sqs, max_exp_avg_sqs, steps
     op(weights, grads, exp_avgs, exp_avg_sqs, max_exp_avg_sqs, steps, indices, float(group["lr"]), beta1, beta2,
        float(group["eps"]), float(group["weight_decay"]), bool(group.get("amsgrad", False)),
        bool(group.get("maximize", False)), grad_scale, _as_int64(seed), int(chunk), int(period), int(slice_size))
+    return True
+
+
+def _adamw4bit_enabled():
+    value = os.environ.get("UNSLOTH_CPU_ADAMW4BIT_NATIVE", "1").strip().lower()
+    return value not in ("0", "false", "no", "off")
+
+
+@_compiler_disable
+def native_adamw4bit_step(weight, grad, state, table, beta1, beta2, eps, wd_factor, step_size, inv_sqrt_bc2,
+                          seed, columns):
+    """One AdamW4bit step (unsloth/optimizers/adamw_4bit.py, optim = "adamw_4bit_unsloth") of a contiguous CPU
+    float32 / bfloat16 weight in one fused pass, in place on the weight and its 4-bit state. `columns` is the
+    weight's last dim when the state keeps a column normalizer (v_col), else 0. Returns False (nothing done) when
+    the native op is unavailable or does not apply; UNSLOTH_CPU_ADAMW4BIT_NATIVE=0 keeps the torch path."""
+    if not _adamw4bit_enabled():
+        return False
+    if weight.device.type != "cpu" or weight.dtype not in (torch.float32, torch.bfloat16) or grad.dtype != weight.dtype:
+        return False
+    if not weight.is_contiguous() or weight.numel() % 128 or "m_codes" not in state:
+        return False
+    if (columns != 0) != ("v_col" in state):
+        return False
+    op = _load()
+    op = getattr(torch.ops.unsloth_cpu_sr, "adamw4bit_step", None) if op is not None else None
+    if op is None:
+        return False
+    op(weight, grad.contiguous(), state["m_codes"], state["m_scale"], state["v_codes"], state["v_scale"],
+       state["v_col"] if columns else None, table, float(beta1), float(beta2), float(eps), float(wd_factor),
+       float(step_size), float(inv_sqrt_bc2), _as_int64(seed))
     return True
