@@ -1365,6 +1365,26 @@ def _import_reference(model, recurrent):
     return fn
 
 
+def _plain_reference(fn):
+    """Unwraps kernels' Func to the pure-torch fn, or None: calling the dispatcher would recurse into our fla patch."""
+    try:
+        import torch
+        if isinstance(fn, torch.nn.Module):
+            forward = getattr(type(fn), "forward", None)
+            cells = dict(zip(getattr(getattr(forward, "__code__", None), "co_freevars", ()),
+                             getattr(forward, "__closure__", None) or ()))
+            cell = cells.get("func")
+            if cell is None:
+                return None
+            fn = cell.cell_contents
+        fn = inspect.unwrap(fn)
+    except Exception:
+        return None
+    if isinstance(fn, torch.nn.Module) or getattr(fn, _ROCM_FP32_MARK, None) or not callable(fn):
+        return None
+    return fn
+
+
 def _torch_reference_gated_delta_rule(recurrent = False, import_missing = True):
     """transformers' pure-torch ``torch_chunk_gated_delta_rule`` (or ``torch_recurrent_gated_delta_rule``,
     the kernel-hub fallbacks), unwrapped. The recurrent one decays the state token by token like fla's
@@ -1389,7 +1409,9 @@ def _torch_reference_gated_delta_rule(recurrent = False, import_missing = True):
                 fn = getattr(module, name)
         except Exception:
             continue
-        reference = inspect.unwrap(fn)
+        reference = _plain_reference(fn)
+        if reference is None:
+            continue
         # Filled only outside tracing: a cache filled mid-trace invalidates that trace's guard (a second graph).
         if not _compiling():
             _rocm_fp32_state[key] = reference
@@ -1478,7 +1500,8 @@ def _make_rocm_fp32_chunk_gated_delta_rule(original):
     """float32 on a ROCm gfx11 GPU -> torch reference; everything else -> ``original``, untouched."""
     signature = inspect.signature(original)
 
-    @functools.wraps(original)
+    # updated=(): a copied fla disable marker makes torch < 2.11 disable() run fla, not this wrapper.
+    @functools.wraps(original, updated = ())
     def chunk_gated_delta_rule(*args, **kwargs):
         try:
             a = signature.bind(*args, **kwargs).arguments
@@ -1497,8 +1520,6 @@ def _make_rocm_fp32_chunk_gated_delta_rule(original):
         return _rocm_fp32_chunk_gated_delta_rule(**a, **extra)
 
     setattr(chunk_gated_delta_rule, _ROCM_FP32_MARK, "torch")
-    # functools.wraps copied the CPU mark; if kept, _install_cpu_torch_path skips the CPU route.
-    chunk_gated_delta_rule.__dict__.pop(_CPU_TORCH_MARK, None)
     return chunk_gated_delta_rule
 
 
