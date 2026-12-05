@@ -11888,6 +11888,8 @@ def _lane_linear(module, x, bindings, native, *, packed = False):
 def _verify_lane(p, x, bindings):
     if getattr(_VERIFY_STATE, "lane", False) and x.ndim == 3:
         has_repacked = bool(repack._live)
+        if not has_repacked and x.shape[-1] and _lane_low(p, x.size // x.shape[-1]):
+            return None
         if has_repacked and (record := repack.read_record(p)) is not None:
             prepared = _lane_norm_operands(x, 64) if record.group_size == 64 else None
             return record.project(x, verify = not getattr(_LANE_STATE, "native", False),
@@ -11916,7 +11918,10 @@ def _verify_lane(p, x, bindings):
 
 
 def _verify_lanes(ps, x, bindings):
-    return _lane_projections(ps, x, bindings) if getattr(_VERIFY_STATE, "lane", False) else {}
+    if (not getattr(_VERIFY_STATE, "lane", False) or (not repack._live and type(x) is mx.array and x.ndim == 3 and x.shape[-1]
+            and _lane_exact_width(x.size // x.shape[-1]) and all(p.__dict__.get("_unsloth_lane_verify_scopes") for p in ps))):
+        return {}
+    return _lane_projections(ps, x, bindings)
 
 
 @functools.cache
