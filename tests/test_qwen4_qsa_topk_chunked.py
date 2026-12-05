@@ -162,3 +162,94 @@ def test_no_kernel_card_takes_torch_path_only_when_dense_scores_cannot_fit(patch
     assert zoo._qsa_topk_sparse_ok(module, hidden, (1, 16384), {}) == "torch"
     monkeypatch.setenv("UNSLOTH_QWEN4_QSA_TOPK_SPARSE", "0")
     assert zoo._qsa_topk_sparse_ok(module, hidden, (1, 16384), {}) is None
+
+
+def _attention_case(seq = 41):
+    config = _config()
+    torch.manual_seed(0)
+    module = modeling.Qwen4ExpTextAttention(config, layer_idx = 1).float().train()
+    hidden = torch.randn(1, seq, config.hidden_size, requires_grad = True)
+    rotary = modeling.Qwen4ExpTextRotaryEmbedding(config)
+    cos, sin = rotary(hidden, torch.arange(seq).view(1, 1, -1).expand(3, 1, -1))
+    mask = create_compression_mask(config, hidden, torch.ones(1, seq, dtype = torch.long))
+    return module, hidden, cos, sin, mask
+
+
+class _CudaLike:
+    # Dynamo reads Tensor.is_cuda from tensor metadata, so a patched property does not reach compiled code.
+    is_cuda = True
+
+    def __init__(self, tensor):
+        self.tensor, self.device = tensor, tensor.device
+
+    def new_empty(self, shape):
+        return self.tensor.new_empty(shape)
+
+
+def _simulated_card(monkeypatch, free_bytes):
+    """No sparse kernel, a CUDA activation, `free_bytes()` free on the card."""
+    from unsloth_zoo import sparse_attention
+
+    selector = zoo._qsa_topk_sparse_ok
+    monkeypatch.setattr(zoo, "_qsa_topk_sparse_ok", lambda m, h, s, k: selector(m, _CudaLike(h), s, k))
+    monkeypatch.setattr(sparse_attention, "sparse_gqa_fast_path", lambda *a, **k: False)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device = None: (free_bytes(), 1 << 50))
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda device = None: 0)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda device = None: 0)
+
+
+def test_dense_budget_counts_scores_and_softmax(patched, monkeypatch):
+    # Math SDPA holds the fp32 scores and a same-size softmax output: 16K x 16 heads = 2 x 16 GiB.
+    import types as _types
+    from unsloth_zoo import sparse_attention
+
+    monkeypatch.setattr(sparse_attention, "sparse_gqa_fast_path", lambda *a, **k: False)
+    monkeypatch.setattr(zoo, "_free_device_bytes", lambda device: 24 << 30)
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda self: True))
+    config = _types.SimpleNamespace(num_attention_heads = 16, num_key_value_heads = 2, _attn_implementation = "sdpa")
+    module = _types.SimpleNamespace(config = config, head_dim = 256, training = True, attention_dropout = 0.0)
+    assert zoo._qsa_topk_sparse_ok(module, torch.empty(()), (1, 16384), {}) == "torch"
+
+
+def test_free_bytes_respects_per_process_fraction(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device = None: (10 << 30, 16 << 30))
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda device = None: 2 << 30)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda device = None: 2 << 30)
+    monkeypatch.setattr(torch.cuda, "get_per_process_memory_fraction", lambda device = None: 0.5, raising = False)
+    assert zoo._free_device_bytes(0) == 6 << 30
+
+
+def test_dense_fit_compiles_fullgraph_without_memory_probe(patched, monkeypatch):
+    _simulated_card(monkeypatch, lambda: 1 << 40)
+    module, hidden, cos, sin, mask = _attention_case()
+
+    def block(hidden, cos, sin, mask):
+        return module(hidden, (cos, sin), mask)[0].square().mean()
+
+    torch._dynamo.reset()
+    want = block(hidden, cos, sin, mask)
+    got = torch.compile(block, backend = "eager", fullgraph = True)(hidden, cos, sin, mask)
+    torch.testing.assert_close(got, want)
+
+
+@pytest.mark.parametrize("forward_free,recompute_free", [(1, 1 << 40), (1 << 40, 1)])
+def test_checkpoint_recompute_reuses_the_forward_choice(patched, monkeypatch, forward_free, recompute_free):
+    from torch.utils.checkpoint import checkpoint
+
+    monkeypatch.setenv("UNSLOTH_SPARSE_ATTN_BACKEND", "torch")
+    monkeypatch.setattr(zoo, "_QSA_DENSE_NO_PROBE_BYTES", 0, raising = False)
+    free = [forward_free]
+    _simulated_card(monkeypatch, lambda: free[0])
+    module, hidden, cos, sin, mask = _attention_case()
+
+    def block(hidden):
+        return module(hidden, (cos, sin), mask)[0]
+
+    want, = torch.autograd.grad(block(hidden).square().mean(), hidden)
+    before = zoo.QWEN4_QSA_TOPK_STATS.get("sparse_calls", 0)
+    out = checkpoint(block, hidden, use_reentrant = False)
+    free[0] = recompute_free  # the card crosses the threshold between forward and recomputation
+    got, = torch.autograd.grad(out.square().mean(), hidden)
+    calls = zoo.QWEN4_QSA_TOPK_STATS.get("sparse_calls", 0) - before
+    assert calls == (2 if forward_free == 1 else 0)
+    torch.testing.assert_close(got, want, rtol = 1e-4, atol = 1e-6)

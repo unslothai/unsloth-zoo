@@ -1099,25 +1099,65 @@ def _qsa_topk_sparse_attend(query, key, value, topk_indices, scaling, backend=No
     return sparse_gqa_attn(query, key, value, topk_indices, scaling, backend=backend)
 
 
-@torch.compiler.disable
 def _free_device_bytes(device):
-    """Bytes this process can still allocate on `device` (free on the card plus cached blocks), or None.
-    Disabled for Dynamo: traced inside the try block it skips the whole attention frame."""
+    """Bytes this process can still allocate on `device` (free on the card plus cached blocks, capped by
+    torch.cuda.set_per_process_memory_fraction), or None."""
     try:
-        free, _ = torch.cuda.mem_get_info(device)
-        return int(free) + int(torch.cuda.memory_reserved(device)) - int(torch.cuda.memory_allocated(device))
+        free, total = torch.cuda.mem_get_info(device)
+        allocated = int(torch.cuda.memory_allocated(device))
+        usable = int(free) + int(torch.cuda.memory_reserved(device)) - allocated
     except Exception:
         return None
+    try:
+        fraction = torch.cuda.get_per_process_memory_fraction(device)
+    except Exception:  # torch < 2.6 has no getter
+        fraction = 1.0
+    if fraction < 1.0:
+        usable = min(usable, int(total * fraction) - allocated)
+    return max(0, usable)
 
 
-def _dense_scores_exceed_card(hidden_states, batch, heads, seq):
+# Dense attention working sets up to this size stay dense without asking the card: no probe, so no graph break.
+_QSA_DENSE_NO_PROBE_BYTES = 1 << 30
+_QSA_DENSE_DECISIONS = "_unsloth_qsa_dense_exceeds"
+
+
+def _in_backward():
+    task_id = getattr(torch._C, "_current_graph_task_id", None)
+    return task_id is not None and task_id() != -1
+
+
+@torch.compiler.disable
+def _dense_exceeds_free_bytes(module, device, batch, seq, need):
+    """Asks the card once per forward. Checkpoint recomputation runs inside backward and reuses the forward's
+    answer: switching dense <-> sparse there saves different tensors and breaks the backward.
+    Disabled for Dynamo: traced inside the try block it skips the whole attention frame."""
+    try:
+        decisions = module.__dict__.setdefault(_QSA_DENSE_DECISIONS, {})
+    except AttributeError:
+        decisions = {}
+    key = (str(device), batch, seq)
+    if key in decisions and _in_backward():
+        return decisions[key]
+    free = _free_device_bytes(device)
+    exceeds = free is not None and need > free
+    if len(decisions) >= 64:
+        decisions.clear()
+    decisions[key] = exceeds
+    return exceeds
+
+
+def _dense_scores_exceed_card(hidden_states, batch, heads, seq, module=None):
     """Dense QSA attention without a fused kernel for this head dim (T4 / sm75: SDPA's math path) holds
-    [batch, heads, seq, seq] fp32 scores, 16 GiB at 16K tokens on Qwen4-35B-A3B. True when that cannot fit the card:
-    the chunked torch sparse path is then the only one that runs (slower, O(seq * budget) memory)."""
+    [batch, heads, seq, seq] fp32 scores plus a same-size softmax output, 2 x 16 GiB at 16K tokens on
+    Qwen4-35B-A3B. True when that cannot fit the card: the chunked torch sparse path is then the only one that
+    runs (slower, O(seq * budget) memory)."""
     if not hidden_states.is_cuda:
         return False
-    free = _free_device_bytes(hidden_states.device)
-    return free is not None and batch * heads * seq * seq * 4 > free
+    need = 2 * batch * heads * seq * seq * 4
+    if need <= _QSA_DENSE_NO_PROBE_BYTES:
+        return False
+    return _dense_exceeds_free_bytes(module, hidden_states.device, batch, seq, need)
 
 
 def _qsa_topk_sparse_ok(module, hidden_states, input_shape, kwargs):
@@ -1138,7 +1178,7 @@ def _qsa_topk_sparse_ok(module, hidden_states, input_shape, kwargs):
     key = point.expand(batch, config.num_key_value_heads, seq, module.head_dim)
     if sparse_gqa_fast_path(query, key, key):
         return "auto"
-    if _dense_scores_exceed_card(hidden_states, batch, config.num_attention_heads, seq):
+    if _dense_scores_exceed_card(hidden_states, batch, config.num_attention_heads, seq, module):
         return "torch"
     return None
 
