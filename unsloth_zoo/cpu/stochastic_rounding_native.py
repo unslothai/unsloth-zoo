@@ -782,6 +782,16 @@ def native_adamw4bit_step(weight, grad, state, table, beta1, beta2, eps, wd_fact
         return False
     if (columns != 0) != ("v_col" in state):
         return False
+    # The op reads and writes the 4-bit state through raw pointers at unit stride: a strided view (a resharded or
+    # user-built state) would be read wrong and written over its neighbours. The torch path handles those.
+    names = ("m_codes", "m_scale", "v_codes", "v_scale") + (("v_col",) if columns else ())
+    if not all(
+        isinstance(state.get(name), torch.Tensor)
+        and state[name].device.type == "cpu"
+        and state[name].is_contiguous()
+        for name in names
+    ):
+        return False
     op = _load()
     op = getattr(torch.ops.unsloth_cpu_sr, "adamw4bit_step", None) if op is not None else None
     if op is None:
