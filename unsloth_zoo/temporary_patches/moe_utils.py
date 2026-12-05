@@ -1496,6 +1496,11 @@ def _nf4_fused_base_mm(inputs, offsets, source, proj_type, hidden_dim, model_typ
     """UNSLOTH_MOE_NF4_FUSED grouped GEMM on a frozen NF4 stack; None keeps the dequant path."""
     if os.environ.get("UNSLOTH_MOE_NF4_FUSED", None) in ("", "0"):
         return None   # explicit off: never import the kernel module
+    param = source
+    while hasattr(param, "base_layer"):
+        param = param.base_layer
+    if Params4bit is None or not isinstance(param, Params4bit):
+        return None   # 16-bit / packed stacks: no shape guard or fallback count under the sm120 default
     try:
         from unsloth_zoo.temporary_patches.moe_nf4_grouped import maybe_nf4_grouped_mm, nf4_auto_fused, nf4_fused_mode
     except Exception:
@@ -1505,12 +1510,6 @@ def _nf4_fused_base_mm(inputs, offsets, source, proj_type, hidden_dim, model_typ
         return None
     cache = _expert_cache_module()
     if cache is not None:
-        # The param the dequant path decodes (_get_base_weight unwrapping), in the dtype it will ask for.
-        param = source
-        while hasattr(param, "base_layer"):
-            param = param.base_layer
-        if not isinstance(param, torch.Tensor) and hasattr(param, "weight"):
-            param = param.weight
         if _expert_cache_get(cache, param, inputs.dtype, count = False) is not None:
             return None   # a cached 16-bit stack makes the dequant path's decode free
     if (
@@ -6377,7 +6376,7 @@ def forward_native_grouped_mm(
         if _down_layout is None and mm2_out is None:
             _recompute = _moe_recompute_enabled(_down_src, dtype=hidden_states.dtype)
             if _recompute and selective_plan is None and mm1_out_fused:
-                # gate_up took the fused NF4 kernel (no plan built there): plan the down stack on its own.
+                # fused gate_up built no plan
                 selective_plan = _selective_dequant_plan(
                     (_down_src,), num_tokens_per_expert, inter.shape[0], experts_module = self,
                     checkpoint_call = checkpoint_call,

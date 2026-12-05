@@ -223,15 +223,20 @@ def test_production_caller_takes_the_default(monkeypatch):
         def __init__(self, rows):
             self.shape = (rows, 8)
 
+    class NF4:
+        pass
+
+    monkeypatch.setattr(mu, "Params4bit", NF4)
     offsets = torch.zeros(4, dtype = torch.int32)
 
-    def call(rows):
-        return mu._nf4_fused_base_mm(Inputs(rows), offsets, object(), "gate_up", 8, "qwen4_moe", None)
+    def call(rows, source = None):
+        return mu._nf4_fused_base_mm(Inputs(rows), offsets, NF4() if source is None else source, "gate_up", 8, "qwen4_moe", None)
 
     monkeypatch.delenv("UNSLOTH_MOE_NF4_FUSED", raising = False)
     _cap(monkeypatch, (12, 0))
     assert call(64 * 4) == "fused" and seen == [256]
     assert call(64 * 4 + 1) is None and seen == [256]      # above the cap: the regular dequant path
+    assert call(16, torch.zeros(4, 8, 8, dtype = torch.bfloat16)) is None and seen == [256]   # 16-bit stack
     _cap(monkeypatch, (8, 0))
     assert call(16) is None and seen == [256]
     _cap(monkeypatch, (12, 0))
