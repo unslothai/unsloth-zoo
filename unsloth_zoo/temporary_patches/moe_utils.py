@@ -6605,9 +6605,8 @@ def forward_triton_grouped_gemm(
 
     top_k = top_k_index.shape[1]
     compute_dtype = _triton_moe_compute_dtype(self, hidden_states)
-    # The gate_up GEMM reads X in compute_dtype as plain bf16 training does; a float32 X runs in float32, whose default
-    # tile does not fit L4 shared memory; fp16 and the FP32 flags keep float32; LoRA and routing sum keep the caller's
-    # dtype.
+    # The gate_up GEMM and its LoRA read X in compute_dtype as plain bf16 training does; a float32 X runs in float32,
+    # whose default tile does not fit L4 shared memory; fp16 and the FP32 flags keep float32.
     gemm_hidden_states = hidden_states if hidden_states.dtype == compute_dtype else hidden_states.to(compute_dtype)
 
     # Configs fit the operand dtypes and the card's shared memory: re-select eagerly after module.to(); a traced call
@@ -6687,9 +6686,10 @@ def forward_triton_grouped_gemm(
     # _apply_lora_grouped_mm wants pre-permuted input, gathered via gather_indices // top_k (sorted row to token row).
     if gate_up_lora is not None:
         first_weight, second_weight, scaling = gate_up_lora
-        first_weight = first_weight.to(hidden_states.dtype)
-        second_weight = second_weight.to(hidden_states.dtype)
-        permuted_hidden = gather_routed_rows(hidden_states, gather_indices, top_k)
+        # float32 operands make torch._grouped_mm raise, which compiled code cannot fall back from.
+        first_weight = first_weight.to(gemm_hidden_states.dtype)
+        second_weight = second_weight.to(gemm_hidden_states.dtype)
+        permuted_hidden = gather_routed_rows(gemm_hidden_states, gather_indices, top_k)
         gate_up_lora_delta = _apply_lora_grouped_mm(
             permuted_hidden,
             first_weight,
@@ -6788,7 +6788,8 @@ def forward_triton_grouped_gemm(
             second_gemm_output.view(num_tokens, top_k, hidden_dim)
             * top_k_weights_casted[..., None]
         )
-        final_hidden_states = final_hidden_states.sum(dim=1)
+        # CUDA autocast runs sum in float32; transformers' experts return the activation dtype.
+        final_hidden_states = final_hidden_states.sum(dim=1).to(final_hidden_states.dtype)
 
     if is_3d:
         final_hidden_states = final_hidden_states.view(batch_size, seq_len, hidden_dim)
