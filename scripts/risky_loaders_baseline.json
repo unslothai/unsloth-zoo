@@ -239,6 +239,14 @@
       "reason": "Module name comes from a fixed tuple or table in this file, not from a model, request or download."
     },
     {
+      "file": "unsloth_zoo/mlx/repack.py",
+      "rule": "dynamic-import",
+      "sink": "import_module",
+      "digest": "d747f1ae3c906d6d",
+      "count": 1,
+      "reason": "Module name comes from inference.SPECULATIVE_FAMILIES, a literal table of mlx_vlm model modules, not from a model, request or download."
+    },
+    {
       "file": "unsloth_zoo/mlx/runtime.py",
       "rule": "dynamic-import",
       "sink": "spec_from_file_location",

@@ -247,6 +247,8 @@ _INT8_QMM_HEADER = """
 using namespace metal;
 """
 
+# With 32-bit K and 8-bit codes, two factors bounded by 2**32 leave ample FP32 headroom.
+_INT8_BF16_OPERAND_LIMIT = 2.0 ** 32
 # One threadgroup per row, a simdgroup per quant group; each lane reads a quarter of a group (16 codes, or 8 for 32-wide
 # groups); 4-bit even and odd nibbles are separate steps, so activations are stored k, k+2, k+4, k+6; a non-finite group
 # gets a NaN scale so output keeps NaN.
@@ -264,19 +266,22 @@ _INT8_ACTIVATION_QUANTIZE_SOURCE = """
         const uint r = k & 15;
         return (k & ~15u) | (((r >> 3) * 2 + (r & 1)) * 4 + ((r & 7) >> 1));
     };
+    bool in_range = true;
     for (uint gw = simd; gw < GW; gw += 8) {
         float u = 0.0f;
         for (uint g = gw * (GS / AG); g < (gw + 1) * (GS / AG); ++g) {
             float v[AG / 32];
-            float amax = 0.0f;
+            uint amax_bits = 0;
             bool finite = true;
             _Pragma("clang loop unroll(full)")
             for (int i = 0; i < AG / 32; ++i) {
                 v[i] = float(xr[g * AG + lane + 32 * i]);
-                amax = max(amax, abs(v[i]));
+                amax_bits = max(amax_bits, as_type<uint>(v[i]) & 0x7fffffffu);
                 finite = finite && isfinite(v[i]);
             }
-            amax = simd_max(amax);
+            // Preserve a nonzero magnitude even when Metal arithmetic flushes subnormals.
+            amax_bits = simd_max(amax_bits);
+            const float amax = as_type<float>(amax_bits);
             finite = !simd_any(!finite);
             const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
             int sum = 0;
@@ -287,6 +292,8 @@ _INT8_ACTIVATION_QUANTIZE_SOURCE = """
                 sum += q;
             }
             const float scale = finite ? amax / 127.0f : NAN;
+            in_range &= finite && amax <= LIMIT &&
+                (amax_bits == 0 || (isfinite(scale) && scale > 0.0f && isfinite(inv) && inv > 0.0f));
             u += scale * float(simd_sum(sum));
             if (lane == 0) sa[ulong(g) * M + row] = scale;
         }
@@ -299,6 +306,7 @@ _INT8_ACTIVATION_QUANTIZE_SOURCE = """
         uh[ulong(row) * GP + GW + lane] = bfloat(0.0f);
         ul[ulong(row) * GP + GW + lane] = bfloat(0.0f);
     }
+    if (lane == 0) valid[ulong(row) * 8 + simd] = in_range;
 """
 
 # A simdgroup computes 2 x 16 rows by 32 columns; bias matmul needs bf16 operands (fp32 would change it); GATHER: rows
@@ -482,29 +490,63 @@ _INT8_QMM_SOURCE = """
         _Pragma("clang loop unroll(full)")
         for (int e = 0; e < 16; ++e) { out[0][e] = bo0[e]; out[1][e] = bo1[e]; }
     }
+#ifdef UNSLOTH_CHECK_INT8_OUTPUT
+    bool finite = true;
+#endif
     _Pragma("clang loop unroll(full)")
     for (int h = 0; h < 2; ++h) {
         _Pragma("clang loop unroll(full)")
         for (int e = 0; e < 16; ++e) {
             const int m = row_base + h * 16 + ((e >> 2) & 1) * 8;
-            if (m < row_hi) y[ulong(m) * N + col_base + (e >> 3) * 16 + fn + (e & 3)] = T(out[h][e]);
+            if (m < row_hi) {
+                const T value = T(out[h][e]);
+                y[ulong(m) * N + col_base + (e >> 3) * 16 + fn + (e & 3)] = value;
+#ifdef UNSLOTH_CHECK_INT8_OUTPUT
+                finite &= (as_type<ushort>(value) & EXPONENT) != EXPONENT;
+#endif
+            }
         }
     }
+#ifdef UNSLOTH_CHECK_INT8_OUTPUT
+    finite = simd_all(finite);
+    if (lane == 0)
+        valid[ulong(tile) * (N / 32) * WM + threadgroup_position_in_grid.x * (WM * WN) + simd] = finite;
+#endif
 """
 
-INT8_QMM_PROBE_KEY = "int8_qmm:" + hashlib.sha256(
+INT8_QMM_PROBE_KEY = "int8_qmm_v2:" + hashlib.sha256(
     (repr(_INT8_QMM_BITS) + _INT8_QMM_HEADER + _INT8_ACTIVATION_QUANTIZE_SOURCE
      + _INT8_QMM_SOURCE).encode()).hexdigest()[:12]
+# The dense kernel reading `lane_pack`'s layout: 32 rows of a group's codes, then their scales and biases.
+# A threadgroup's columns start a 32-row block, which `PT` T values per group advance.
+_INT8_QMM_PACKED = (
+    ("constexpr int GW = K / GS;", "constexpr int GW = K / GS;\n    constexpr ulong CT = 32 * GS * BITS / 8 / sizeof(T), PT = CT + 64;"),
+    ("const device uint* wp = w;", "const device uint* wp = w + (WG - GW) * PT * sizeof(T) / 4;"),
+    ("const device T* sp = scales;", "const device T* sp = (const device T*)wp;"),
+    ("const device T* bp = biases;", "const device T* bp = sp + CT + 32;"),
+    ("wp + ulong(col_base + fm) * (G * WORDS);", "wp + ulong(col_base / 32) * WG * PT * sizeof(T) / 4 + fm * (GS / AG * WORDS);"),
+    ("sp + ulong(col_base + fn) * GW;", "sp + ulong(col_base / 32) * WG * PT + CT + fn;"),
+    ("slane[((j & 3) + (j >> 2) * 16) * GW + g / (GS / AG)]", "slane[(j & 3) + (j >> 2) * 16 + g / (GS / AG) * PT]"),
+    ("wlane + ulong((q & 1) * 8 + (q >> 1) * 16) * (G * WORDS) + g * WORDS;",
+     "wlane + ulong((q & 1) * 8 + (q >> 1) * 16) * (GS / AG * WORDS) "
+     "+ g / (GS / AG) * PT * sizeof(T) / 4 + g % (GS / AG) * WORDS;"),
+    ("ulong(col_base + fm + (q & 1) * 8 + (q >> 1) * 16) * GW + k;", "ulong(col_base / 32 * WG + k) * PT + fm + (q & 1) * 8 + (q >> 1) * 16;"),
+    ("bp[at + i]", "bp[at + i * PT]"), ("T(128) * sp[at + i]", "T(128) * sp[CT + at + i * PT]"))
+assert all(old in _INT8_QMM_SOURCE for old, _ in _INT8_QMM_PACKED)
 
 
 @functools.cache
-def _int8_qmm_kernels():
-    return (mx.fast.metal_kernel(name = "unsloth_nax_int8_activation_quantize", input_names = ["x"],
-                                 output_names = ["qa", "sa", "uh", "ul"], source = _INT8_ACTIVATION_QUANTIZE_SOURCE),
-            mx.fast.metal_kernel(name = "unsloth_nax_int8_qmm",
-                                 input_names = ["qa", "sa", "uh", "ul", "w", "scales", "biases", "starts", "tiles",
-                                                "rmap"],
-                                 output_names = ["y"], header = _INT8_QMM_HEADER, source = _INT8_QMM_SOURCE))
+def _int8_qmm_kernels(packed = False, check_finite = False):
+    source = functools.reduce(lambda text, pair: text.replace(*pair), _INT8_QMM_PACKED if packed else (), _INT8_QMM_SOURCE)
+    return (mx.fast.metal_kernel(name = "unsloth_nax_int8_activation_quantize",
+                                 input_names = ["x", "LIMIT"], output_names = ["qa", "sa", "uh", "ul", "valid"],
+                                 source = _INT8_ACTIVATION_QUANTIZE_SOURCE),
+            mx.fast.metal_kernel(name = "unsloth_nax_int8_qmm" + "_packed" * packed + "_checked" * check_finite,
+                                 input_names = ["qa", "sa", "uh", "ul", "w", *(() if packed else ("scales", "biases")),
+                                                "starts", "tiles", "rmap"],
+                                 output_names = ["y", *(("valid",) if check_finite else ())],
+                                 header = "#define UNSLOTH_CHECK_INT8_OUTPUT\n" * check_finite + _INT8_QMM_HEADER,
+                                 source = source))
 
 
 def int8_qmm_supported(N, K, group_size, bits, mode):
@@ -513,35 +555,44 @@ def int8_qmm_supported(N, K, group_size, bits, mode):
             and N > 0 and N % 64 == 0 and K > 0 and K % group_size == 0)
 
 
-def _int8_quantize_activations(x, group_size, bits):
+def _int8_quantize_activations(x, group_size, bits, bounded = False):
     M, K = x.shape
     span, padded = _int8_qmm_activation_group(group_size), -(-(K // group_size) // 16) * 16
+    limit = mx.array(_INT8_BF16_OPERAND_LIMIT if bounded else float("inf"), mx.float32)
     return _int8_qmm_kernels()[0](
-        inputs = [x], template = [("T", x.dtype), ("K", K), ("BITS", bits), ("GS", group_size), ("AG", span)],
+        inputs = [x, limit], template = [("T", x.dtype), ("K", K), ("BITS", bits), ("GS", group_size), ("AG", span)],
         grid = (M * 256, 1, 1), threadgroup = (256, 1, 1),
-        output_shapes = [(M, K), (K // span, M), (M, padded), (M, padded)],
-        output_dtypes = [mx.int8, mx.float32, mx.bfloat16, mx.bfloat16])
+        output_shapes = [(M, K), (K // span, M), (M, padded), (M, padded), (M, 8)],
+        output_dtypes = [mx.int8, mx.float32, mx.bfloat16, mx.bfloat16, mx.bool_])
 
 
 def _int8_qmm(x, w, scales, biases, group_size, bits, simdgroups, starts = None, tiles = None, row_tiles = None,
-             token_rows = None):
+             token_rows = None, *, check_finite = False, bounded = False):
     M, K = x.shape if token_rows is None else (token_rows.shape[0], x.shape[1])
     N = w.shape[-2]
     rows_per_simdgroup, columns = simdgroups
-    qa, sa, uh, ul = _int8_quantize_activations(x, group_size, bits)
+    qa, sa, uh, ul, valid = _int8_quantize_activations(x, group_size, bits, bounded)
     gather = starts is not None
     if not gather:
         starts = tiles = mx.zeros((1,), mx.int32)
         row_tiles = -(-M // (32 * rows_per_simdgroup))
     mapped = token_rows is not None
-    return _int8_qmm_kernels()[1](
-        inputs = [qa, sa, uh, ul, w, scales, biases, starts, tiles, token_rows if mapped else starts],
+    packed = scales is None
+    layout = [("WG", w.size * w.itemsize // (N * (group_size * bits // 8 + 4)))] if packed else []
+    outputs, dtypes = [(M, N)], [x.dtype]
+    if check_finite:
+        outputs.append((row_tiles, N // 32 * rows_per_simdgroup))
+        dtypes.append(mx.bool_)
+        layout.append(("EXPONENT", 0x7C00 if x.dtype == mx.float16 else 0x7F80))
+    result = _int8_qmm_kernels(packed, check_finite)[1](
+        inputs = [qa, sa, uh, ul, w, *(() if packed else (scales, biases)), starts, tiles, token_rows if mapped else starts],
         template = [("T", x.dtype), ("K", K), ("BITS", bits), ("GS", group_size),
                     ("AG", _int8_qmm_activation_group(group_size)), ("WM", rows_per_simdgroup), ("WN", columns),
-                    ("GATHER", gather), ("MAP", mapped)],
+                    ("GATHER", gather), ("MAP", mapped), *layout],
         grid = (N // (32 * columns) * 32 * rows_per_simdgroup * columns, row_tiles, 1),
         threadgroup = (32 * rows_per_simdgroup * columns, 1, 1),
-        output_shapes = [(M, N)], output_dtypes = [x.dtype])[0]
+        output_shapes = outputs, output_dtypes = dtypes)
+    return result[0], (valid, *result[1:])
 
 
 # (row, column) simdgroups per threadgroup: 32 x 64 tiles under 8 bits, 64 x 64 for 8-bit; expert kernels use 32-row
@@ -550,17 +601,18 @@ _INT8_QMM_SIMDGROUPS = {2: (1, 2), 3: (1, 2), 4: (1, 2), 5: (1, 2), 6: (1, 2), 8
 _INT8_GATHER_QMM_SIMDGROUPS = {bits: (1, 2) for bits in _INT8_QMM_BITS}
 
 
+def _stock_qmm(x, w, scales, biases, group_size, bits, indices = None, token_rows = None):
+    if indices is None:
+        return mx.quantized_matmul(x, w, scales, biases, transpose = True, group_size = group_size, bits = bits)
+    x = x if token_rows is None else x[token_rows]
+    return mx.gather_qmm(x[:, None], w, scales, biases, rhs_indices = indices, transpose = True,
+                         group_size = group_size, bits = bits, sorted_indices = True)[:, 0]
+
+
 @functools.cache
 def _differentiable_qmm(group_size, bits, gather, int8 = True):
     """The kernel call with the stock op's vjp for x, scales and biases (Metal kernels have none); packed
     weights and indices, which stock cannot differentiate, get zeros."""
-    def stock(x, w, scales, biases, indices = None, token_rows = None):
-        if gather:
-            x = x if token_rows is None else x[token_rows]
-            return mx.gather_qmm(x[:, None], w, scales, biases, rhs_indices = indices, transpose = True,
-                                 group_size = group_size, bits = bits, sorted_indices = True)[:, 0]
-        return mx.quantized_matmul(x, w, scales, biases, transpose = True, group_size = group_size, bits = bits)
-
     @mx.custom_function
     def routed(x, w, scales, biases, *indices):
         if not int8:
@@ -572,26 +624,36 @@ def _differentiable_qmm(group_size, bits, gather, int8 = True):
     @routed.vjp
     def routed_vjp(primals, cotangent, output):
         x, w, scales, biases, *indices = primals
-        _, (dx, ds, db) = mx.vjp(lambda x, s, b: stock(x, w, s, b, *indices), (x, scales, biases), (cotangent,))
+        stock = lambda x, s, b: _stock_qmm(x, w, s, b, group_size, bits, *indices)
+        _, (dx, ds, db) = mx.vjp(stock, (x, scales, biases), (cotangent[0] if int8 else cotangent,))
         return (dx, mx.zeros_like(w), ds, db, *map(mx.zeros_like, indices))
 
     return routed
 
 
-def int8_qmm(x, w, scales, biases, bits):
+def _int8_project(x, w, scales, biases, bits, args, fallback):
+    from .inference import _checked_int8_result
+
+    group_size = x.shape[-1] // scales.shape[-1]
+    result = _differentiable_qmm(group_size, bits, bool(args))(x, w, scales, biases, *args)
+    value = _checked_int8_result(result)
+    if value is None and fallback:
+        return _stock_qmm(x, w, scales, biases, group_size, bits, *args)
+    return value
+
+
+def int8_qmm(x, w, scales, biases, bits, *, fallback = True):
     """`quantized_matmul(x, w, scales, biases, transpose=True)` for 2-D x with int8 activations; group size is implied
     by scales; x, scales and biases must be float16 or bfloat16."""
-    return _differentiable_qmm(x.shape[-1] // scales.shape[-1], bits, False)(x, w, scales, biases)
+    return _int8_project(x, w, scales, biases, bits, (), fallback)
 
 
-def int8_gather_qmm(x, w, scales, biases, indices, bits, token_rows = None):
+def int8_gather_qmm(x, w, scales, biases, indices, bits, token_rows = None, *, fallback = True):
     """`gather_qmm` with sorted expert indices for x [T, K] and int8 activations, returns [T, N]; x, scales, biases are
     float16/bfloat16; `token_rows` maps row i to `x[token_rows[i]]`, so each row of x is quantized once however many
     experts route to it."""
-    routed = _differentiable_qmm(x.shape[-1] // scales.shape[-1], bits, True)
-    if token_rows is None:
-        return routed(x, w, scales, biases, indices)
-    return routed(x, w, scales, biases, indices, token_rows)
+    args = (indices,) if token_rows is None else (indices, token_rows)
+    return _int8_project(x, w, scales, biases, bits, args, fallback)
 
 
 def _expert_tiles(indices, E, rows):
@@ -644,16 +706,17 @@ def probe_int8_qmm():
                     indices = mx.array([0] * (M - 6) + [2] * 6, mx.uint32)
                     tokens = mx.random.randint(0, M, (M,), key = mx.random.key(3)).astype(mx.uint32)
                     for got, native in (
-                            (int8_qmm(x, w[0], scales[0], biases[0], bits),
+                            (int8_qmm(x, w[0], scales[0], biases[0], bits, fallback = False),
                              mx.quantized_matmul(x, w[0], scales[0], biases[0], transpose = True,
                                                  group_size = group_size, bits = bits)),
-                            (int8_gather_qmm(x, w, scales, biases, indices, bits),
+                            (int8_gather_qmm(x, w, scales, biases, indices, bits, fallback = False),
                              mx.gather_qmm(x[:, None], w, scales, biases, rhs_indices = indices, transpose = True,
                                            group_size = group_size, bits = bits, sorted_indices = True)[:, 0]),
-                            (int8_gather_qmm(x, w, scales, biases, indices, bits, tokens),
+                            (int8_gather_qmm(x, w, scales, biases, indices, bits, tokens, fallback = False),
                              mx.gather_qmm(x[tokens][:, None], w, scales, biases, rhs_indices = indices,
                                            transpose = True, group_size = group_size, bits = bits,
                                            sorted_indices = True)[:, 0])):
+                        assert got is not None, f"int8 probe launch declined for {dtype} q{bits} g{group_size} {M}x{K}x{N}"
                         native = native.astype(mx.float32)
                         error = mx.abs(got.astype(mx.float32) - native).max().item()
                         assert error <= 0.05 * mx.abs(native).max().item(), (bits, group_size, M, error)
