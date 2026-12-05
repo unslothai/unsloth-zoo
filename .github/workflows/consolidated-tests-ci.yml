@@ -576,6 +576,7 @@ jobs:
               tests/test_published_version_window.py \
               tests/test_device_map_planner_compressed_tensors.py \
               tests/test_gemma3n_kv_sharing_without_cache.py \
+              tests/test_ascend_pto_rmsnorm.py \
               tests/test_gemma3n_rmsnorm_with_scale.py \
               tests/test_mlx_gkd_guards.py \
               tests/test_output_collector_compile.py \
