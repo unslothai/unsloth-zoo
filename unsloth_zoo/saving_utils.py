@@ -4876,6 +4876,76 @@ def _drop_previous_export_shards(kept):
 pass
 
 
+_SCALE_SUFFIXES = ("_scale", "_scale_inv", "_scales", ".scale", "_global_scale", "_zero_point")
+
+
+def _dequantized_shard_bytes(file_path, output_element_size, fp4_experts = False, int_pack_bits = None):
+    """Bytes a shard takes once its quantized weights are written at `output_element_size`.
+
+    Read from the header only: FP8 weights widen 1 byte -> 16-bit, packed fp4 (MXFP4 `_blocks`,
+    DeepSeek fp4 experts, compressed-tensors `weight_packed`) hold 2 values per byte, and
+    pack-quantized int weights `32 // num_bits` per int32. Scales are counted as they are,
+    so this never undercounts what the merge keeps.
+    """
+    with open(file_path, "rb") as f:
+        length_of_header = int.from_bytes(f.read(8), "little")
+        header_metadata = json.loads(f.read(length_of_header))
+    total = 8 + length_of_header
+    for key, value in header_metadata.items():
+        if key == "__metadata__" or not isinstance(value, dict) or "data_offsets" not in value:
+            continue
+        stored = value["data_offsets"][1] - value["data_offsets"][0]
+        numel = int(np.prod(value.get("shape") or [1]))
+        dtype = value.get("dtype", "")
+        if key.endswith(_SCALE_SUFFIXES):
+            values = 0
+        elif dtype in ("F8_E4M3", "F8_E5M2"):
+            values = numel
+        elif dtype == "U8" and (key.endswith("_blocks") or key.endswith("weight_packed")):
+            values = 2 * numel
+        elif fp4_experts and dtype in ("I8", "U8") and ".experts." in key and key.endswith("weight"):
+            values = 2 * numel
+        elif int_pack_bits and dtype == "I32" and key.endswith("weight_packed"):
+            values = (32 // int_pack_bits) * numel
+        else:
+            values = 0
+        total += max(stored, values * output_element_size)
+    return total
+pass
+
+
+def _check_disk_for_dequantized_export(save_directory, filenames, output_dtype, fp4_experts = False, int_pack_bits = None, sources = None):
+    """Refuse a dequantizing merge the disk cannot finish, before any shard is rewritten.
+
+    prepare_saving sizes the model as it sits in memory, so an FP8 / fp4 / packed checkpoint
+    passes it at a fraction of its 16-bit size and then runs out of space part way through the
+    rewrite. Each shard is rewritten into a temp file beside it, so the peak is the growth of
+    every shard plus the largest rewritten shard.
+    """
+    element_size = torch.tensor([], dtype = output_dtype or torch.bfloat16).element_size()
+    growth, largest = 0, 0
+    try:
+        for filename in filenames:
+            path = (sources or {}).get(filename) or os.path.join(save_directory, filename)
+            if not os.path.isfile(path):
+                continue
+            new_size = _dequantized_shard_bytes(path, element_size, fp4_experts, int_pack_bits)
+            growth += max(new_size - os.path.getsize(path), 0)
+            largest = max(largest, new_size)
+        free = shutil.disk_usage(save_directory).free
+    except (OSError, ValueError):
+        return
+    needed = growth + largest + _REFRESH_DISK_MARGIN
+    if growth and free < needed:
+        raise RuntimeError(
+            f"Unsloth: Not enough disk space to dequantize the merged export in {save_directory}: "
+            f"writing the {output_dtype or torch.bfloat16} weights needs {needed / 1024**3:.2f} GB "
+            f"more and {free / 1024**3:.2f} GB is free. The base shards were copied but nothing was "
+            "dequantized or merged. Free up disk space or save to a larger volume, then re-run."
+        )
+pass
+
+
 def _resolve_hub_commit(repo_id, token):
     # Resolve one commit for every file an export fetches so a mid-export push cannot mix shards from two commits; offline or unreachable gives None (unpinned).
     try:
@@ -6514,6 +6584,15 @@ def merge_and_overwrite_lora(
         disk = _disk_view,
         sources = _deferred_sources,
     )
+
+    # Quantized weights widen to 16-bit here; the resident-size preflight in prepare_saving cannot see that.
+    if _is_quant_dequant and not (push_to_hub and low_disk_space_usage):
+        _check_disk_for_dequantized_export(
+            save_directory, final_safetensors_list, output_dtype,
+            fp4_experts = _merge_fp4_experts,
+            int_pack_bits = max((int(w.get("num_bits") or 4) for w in _ct_int_schemes), default = None) if _ct_int_schemes else None,
+            sources = _deferred_sources,
+        )
 
     # FP8 MoE-expert LoRA + merged_16bit: the dense FP8 rewrite cannot fuse per-expert
     # adapters, so dequantize the whole model to 16bit first (dense rewrite with no LoRA +

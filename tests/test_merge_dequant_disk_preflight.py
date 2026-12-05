@@ -1,0 +1,127 @@
+# Unsloth Zoo - Utilities for Unsloth
+# Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+"""The disk preflight of a merged_16bit export of an FP8 checkpoint counts the 16-bit size it writes,
+not the FP8 size the model holds in memory, so a disk too small is refused before any rewrite."""
+
+import collections
+import json
+import os
+
+import pytest
+import torch
+
+if not hasattr(torch, "float8_e4m3fn"):
+    pytest.skip("float8_e4m3fn unavailable", allow_module_level = True)
+
+import _merge_e2e_helpers as H
+from safetensors.torch import save_file
+
+_LINEARS = ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj")
+_Usage = collections.namedtuple("usage", "total used free")
+
+
+def _fp8_base_and_model(tmp_path):
+    import transformers
+    from peft import LoraConfig, get_peft_model
+    H.set_offline_cpu_env()
+    config = transformers.LlamaConfig(hidden_size = 256, intermediate_size = 1024, num_hidden_layers = 2,
+                                      num_attention_heads = 4, num_key_value_heads = 2, vocab_size = 256,
+                                      tie_word_embeddings = False)
+    torch.manual_seed(0)
+    model = transformers.LlamaForCausalLM(config).to(torch.bfloat16)
+    base = tmp_path / "base_fp8"
+    base.mkdir()
+    tensors = {}
+    for key, value in model.state_dict().items():
+        if key.endswith(".weight") and key.split(".")[-2] in _LINEARS:
+            scale = value.float().abs().amax().clamp_min(1e-12) / 448.0
+            tensors[key] = (value.float() / scale).to(torch.float8_e4m3fn)
+            tensors[key[:-len("weight")] + "weight_scale_inv"] = scale.reshape(1, 1)
+        else:
+            tensors[key] = value.contiguous()
+    save_file(tensors, str(base / "model.safetensors"), metadata = {"format": "pt"})
+    config_dict = config.to_dict()
+    config_dict["quantization_config"] = {"quant_method": "fp8", "fmt": "e4m3", "activation_scheme": "dynamic",
+                                          "weight_block_size": [512, 1024]}
+    (base / "config.json").write_text(json.dumps(config_dict))
+    model.config._name_or_path = str(base)
+    # Resident as an FP8 load holds it: frozen linears in float8, adapters in 16-bit.
+    for name, module in model.named_modules():
+        if name.split(".")[-1] in ("k_proj", "o_proj", "gate_proj", "up_proj", "down_proj"):
+            module.weight = torch.nn.Parameter(module.weight.data.to(torch.float8_e4m3fn), requires_grad = False)
+    torch.manual_seed(1)
+    peft_model = get_peft_model(model, LoraConfig(r = 4, target_modules = ["q_proj", "v_proj"], init_lora_weights = False))
+    return peft_model, str(base)
+
+
+def _export(peft_model, base, out, monkeypatch, free):
+    from unsloth_zoo import saving_utils
+    seen = {}
+    real_prepare = saving_utils.prepare_saving
+    def prepare(*args, **kwargs):
+        result = real_prepare(*args, **kwargs)
+        seen["save_size"] = result[8]
+        return result
+    monkeypatch.setattr(saving_utils, "prepare_saving", prepare)
+    monkeypatch.setattr(saving_utils, "_REFRESH_DISK_MARGIN", 0)
+    monkeypatch.setattr(saving_utils.shutil, "disk_usage", lambda path: _Usage(free * 2, free, free))
+    H.run_merge(peft_model, base, out, save_dtype = torch.bfloat16)
+    return seen["save_size"]
+
+
+def test_fp8_merged_16bit_refuses_a_disk_that_only_holds_the_fp8_size(tmp_path, monkeypatch):
+    peft_model, base = _fp8_base_and_model(tmp_path)
+    full = str(tmp_path / "full")
+    resident = _export(peft_model, base, full, monkeypatch, free = 1 << 40)
+    written = sum(os.path.getsize(os.path.join(full, f)) for f in os.listdir(full) if f.endswith(".safetensors"))
+    fp8_size = os.path.getsize(os.path.join(base, "model.safetensors"))
+    # Room for the resident size (prepare_saving keeps 5%) but not for the 16-bit rewrite.
+    free = int(resident / 0.95) + 4096
+    assert fp8_size + 4096 < free < written + fp8_size, (resident, written, fp8_size)
+    out = str(tmp_path / "small")
+    with pytest.raises(RuntimeError, match = "Not enough disk space to dequantize"):
+        _export(peft_model, base, out, monkeypatch, free = free)
+    # Refused before any rewrite: the staged shard is still the FP8 base.
+    with open(os.path.join(out, "model.safetensors"), "rb") as f:
+        header = json.loads(f.read(int.from_bytes(f.read(8), "little")))
+    assert any(v.get("dtype") == "F8_E4M3" for k, v in header.items() if k != "__metadata__")
+
+
+def test_fp8_merged_16bit_passes_a_disk_with_room(tmp_path, monkeypatch):
+    peft_model, base = _fp8_base_and_model(tmp_path)
+    full = str(tmp_path / "full")
+    _export(peft_model, base, full, monkeypatch, free = 1 << 40)
+    written = sum(os.path.getsize(os.path.join(full, f)) for f in os.listdir(full) if f.endswith(".safetensors"))
+    # Peak: the staged FP8 shard grown to 16-bit plus its rewrite beside it.
+    _export(peft_model, base, str(tmp_path / "fits"), monkeypatch, free = 2 * written)
+
+
+def test_dequantized_shard_bytes_widen_only_quantized_weights(tmp_path):
+    from unsloth_zoo.saving_utils import _dequantized_shard_bytes
+    path = str(tmp_path / "s.safetensors")
+    save_file({
+        "a.weight": torch.zeros(64, 64, dtype = torch.float8_e4m3fn),
+        "a.weight_scale_inv": torch.ones(1, 1),
+        "b.weight": torch.zeros(64, 64, dtype = torch.bfloat16),
+        "experts.gate_up_proj_blocks": torch.zeros(4, 8, 16, dtype = torch.uint8),
+        "experts.gate_up_proj_scales": torch.zeros(4, 8, dtype = torch.uint8),
+        "c.weight_packed": torch.zeros(64, 8, dtype = torch.int32),
+    }, path)
+    header = os.path.getsize(path) - (64 * 64 + 4 + 64 * 64 * 2 + 512 + 32 + 64 * 8 * 4)
+    base = header + 4 + 64 * 64 * 2 + 32
+    assert _dequantized_shard_bytes(path, 2) == base + 64 * 64 * 2 + 2048 + 64 * 8 * 4
+    assert _dequantized_shard_bytes(path, 2, int_pack_bits = 4) == base + 64 * 64 * 2 + 2048 + 64 * 64 * 2
