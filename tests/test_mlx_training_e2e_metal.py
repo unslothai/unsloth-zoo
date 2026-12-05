@@ -891,12 +891,13 @@ def test_fp32_training_attention_forward_is_bitwise_stock(monkeypatch, dtype, di
     ({"mask": None}, False), ({"value_dim": 64}, False),
     ({"dtype": "float32"}, False), ({"S": 2000}, False), ({"S": 2100}, True), ({"mask": "array"}, False),
     ({"sinks": True}, False), ({"training": False}, False), ({"env": "0"}, False),
-    ({"nax": True}, True), ({"tf32": False}, True), ({"nax": True, "tf32": False}, False)])
+    ({"nax": True}, True), ({"tf32": False}, True), ({"nax": True, "tf32": False}, False),
+    ({"dtype": "float16"}, True), ({"dtype": "float16", "loss_scaled": True}, False)])
 def test_fp32_training_attention_routes_only_fused_training_calls(monkeypatch, case, routed):
     from unsloth_zoo.mlx import attention
 
     spec = {"T": 2048, "S": 2048, "dim": 128, "value_dim": None, "dtype": "bfloat16", "mask": "causal",
-            "sinks": False, "training": True, "env": None, "nax": False, "tf32": True, **case}
+            "sinks": False, "training": True, "env": None, "nax": False, "tf32": True, "loss_scaled": False, **case}
     monkeypatch.setattr(attention, "_stock_runs_nax", lambda: spec["nax"])
     monkeypatch.setattr(attention, "_tf32_enabled", lambda: spec["tf32"])
     if spec["env"] is None:
@@ -916,9 +917,12 @@ def test_fp32_training_attention_routes_only_fused_training_calls(monkeypatch, c
     extra = {"sinks": mx.zeros((4,), dt)} if spec["sinks"] else {}
     attend = mlx_utils._wrap_training_sdpa(original)
     token = mlx_utils._MLX_TRAINING_ACTIVE_DEPTH.set(int(spec["training"]))
+    # float16 loss scaling keeps the gradients from underflowing, so the route stays off under it.
+    scaled = mlx_utils._MLX_LOSS_SCALED_TRAINING.set(spec["loss_scaled"])
     try:
         out = attend(q, k, v, scale=0.1, mask=mask, **extra)
     finally:
+        mlx_utils._MLX_LOSS_SCALED_TRAINING.reset(scaled)
         mlx_utils._MLX_TRAINING_ACTIVE_DEPTH.reset(token)
     assert out.dtype == dt
     assert seen == [(mx.float32 if routed else dt,) * 3]

@@ -621,6 +621,9 @@ def _as_array_mask(q, k, mask):
 # mlx 0.32.5 fused SDPA VJP keeps its P and dS tiles in input dtype; fp32 wins only at 2047+ queries and D64/128.
 _FP32_CAUSAL_HEAD_DIMS = frozenset((64, 128))
 _FP32_CAUSAL_MIN_QUERIES = 2047
+# Set by MLXTrainer while float16 loss scaling runs: the scaled gradients no longer underflow in the fused VJP, so
+# the fp32 route only costs time. Context-local, like the training depth.
+_MLX_LOSS_SCALED_TRAINING = contextvars.ContextVar("unsloth_mlx_loss_scaled_training", default=False)
 
 
 def _fp32_runs_stock_kernels():
@@ -680,6 +683,7 @@ def _wrap_training_sdpa(original):
         # Disjoint by head dim, so each call takes at most one: D64/D128 fp32 route, D > 256 query chunks, else stock.
         if (all(value is None for value in kwargs.values()) and isinstance(mask, str) and mask == "causal"
                 and T >= _FP32_CAUSAL_MIN_QUERIES and mlx_training_patches_active()
+                and not _MLX_LOSS_SCALED_TRAINING.get()
                 and _fp32_attention_routes(q, k, v, mask, _FP32_CAUSAL_HEAD_DIMS) and _fp32_runs_stock_kernels()):
             return _fp32_attention(original, q, k, v, scale, mask)
         if (all(value is None for value in kwargs.values()) and mlx_training_patches_active()
