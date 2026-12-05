@@ -112,7 +112,6 @@ def _tensors_vllm_may_scale(tensors, lora_dtype):
     return {name: tensor.clone() if aliased(name, tensor) else tensor for name, tensor in tensors.items()}
 pass
 
-# Bytes of adapter tensors moved to host memory after activation (engagement count for tests / logs).
 LORA_HOST_OFFLOAD_STATS = {"adapters": 0, "bytes": 0}
 
 
@@ -121,10 +120,8 @@ def _on_accelerator(tensor):
 
 
 def _host_offload_lora_model(lora_model):
-    """After activate_adapter vLLM serves the adapter from its own slot buffers; the registered LoRAModel is only read
-    again if the slot is reused. An in-memory adapter (lora_tensors, Unsloth's per-step sync) keeps its tensors on the
-    GPU, a second resident copy of the adapter (about 1.5 GiB for Qwen3-30B-A3B with expert LoRA at r = 16); move
-    them to host memory, where vLLM's own checkpoint loads keep them. UNSLOTH_VLLM_LORA_HOST_OFFLOAD=0 keeps them."""
+    """Move an activated adapter to host memory: vLLM serves it from its slot buffers and rereads it only on slot
+    reuse, so in-memory lora_tensors would stay a second GPU copy. UNSLOTH_VLLM_LORA_HOST_OFFLOAD=0 keeps it."""
     if lora_model is None or os.environ.get("UNSLOTH_VLLM_LORA_HOST_OFFLOAD", "1") == "0": return 0
     moved = 0
     def host(t):
@@ -149,8 +146,9 @@ pass
 
 
 def _activate_and_offload(adapter_manager, adapter_id):
-    """activate_adapter, then the activated adapter's tensors to host memory (_host_offload_lora_model)."""
     result = adapter_manager.activate_adapter(adapter_id)
+    # False = already active: the LRU manager calls this every scheduler step, so skip the walk.
+    if not result: return result
     try:
         registered = getattr(adapter_manager, "_registered_adapters", None)
         lora_model = registered.get(adapter_id) if registered is not None else None

@@ -14,13 +14,10 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""An in-memory LoRA adapter (lora_tensors) keeps its tensors where training left them (the GPU). Once vLLM has copied
-it into its slot buffers (activate_adapter), the registered copy moves to host memory, as vLLM's checkpoint loads keep
-it; UNSLOTH_VLLM_LORA_HOST_OFFLOAD=0 keeps it on the device. The device check is patched so this runs on CPU."""
+"""In-memory LoRA tensors move to host memory once vLLM has activated them; the device check is patched for CPU."""
 
 import types
 
-import pytest
 import torch
 
 import unsloth_zoo.vllm_lora_worker_manager as wm
@@ -44,7 +41,6 @@ class _Manager:
 
     def activate_adapter(self, lora_id):
         lora = self._registered_adapters[lora_id]
-        # vLLM copies the weights into its slot buffers here, from wherever the registered tensors live
         self.served[lora_id] = {k: (l.lora_a, l.lora_b) for k, l in lora.loras.items()}
         self.activated.append(lora_id)
         return True
@@ -84,7 +80,6 @@ def test_activated_in_memory_adapter_moves_to_host(monkeypatch):
     mgr.add_adapter(request)
     lora = adapters[7]
     assert mgr._adapter_manager.activated == [7]
-    # every registered tensor was replaced by its host copy after activation (the slot read the originals)
     served = mgr._adapter_manager.served[7]
     assert all(lora.loras[k].lora_a is not a for k, (a, b) in served.items() if not isinstance(a, list))
     assert lora.loras["qkv_proj"].lora_a[1] is None and lora.loras["qkv_proj"].lora_b[1] is None
@@ -98,3 +93,15 @@ def test_kill_switch_keeps_the_adapter_on_its_device(monkeypatch):
     lora = adapters[3]
     served = mgr._adapter_manager.served[3]
     assert all(lora.loras[k].lora_a is a for k, (a, b) in served.items())
+
+
+def test_already_active_adapter_is_not_walked_again(monkeypatch):
+    # vLLM's LRU worker re-activates every requested adapter each scheduler step; activate_adapter returns False then.
+    calls = []
+    monkeypatch.setattr(wm, "_host_offload_lora_model", lambda lora_model: calls.append(lora_model) or 0)
+    manager = types.SimpleNamespace(_registered_adapters = {5: _adapter(5)}, activate_adapter = lambda i: False)
+    assert wm._activate_and_offload(manager, 5) is False
+    assert calls == []
+    manager.activate_adapter = lambda i: True
+    assert wm._activate_and_offload(manager, 5) is True
+    assert len(calls) == 1
