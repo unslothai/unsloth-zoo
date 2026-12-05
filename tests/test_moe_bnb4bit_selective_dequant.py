@@ -53,8 +53,9 @@ class _Experts(nn.Module):
 @pytest.fixture(autouse = True)
 def _env(monkeypatch):
     # These pin the dequant path they test: the fused NF4 GEMM (UNSLOTH_MOE_NF4_FUSED) dequantizes nothing.
-    for key in ("UNSLOTH_MOE_SELECTIVE_DEQUANT", "UNSLOTH_MOE_DEQUANT_CHUNK_EXPERTS", "UNSLOTH_MOE_RECOMPUTE", "UNSLOTH_MOE_NF4_FUSED"):
+    for key in ("UNSLOTH_MOE_SELECTIVE_DEQUANT", "UNSLOTH_MOE_DEQUANT_CHUNK_EXPERTS", "UNSLOTH_MOE_RECOMPUTE"):
         monkeypatch.delenv(key, raising = False)
+    monkeypatch.setenv("UNSLOTH_MOE_NF4_FUSED", "0")   # unset is fused auto on sm120
     if DEVICE == "cpu":
         monkeypatch.setattr(mu, "_check_torch_grouped_mm_supported", lambda: True)
         monkeypatch.setattr(mu, "_transposed_view_grouped_mm_is_safe", lambda: True)
@@ -493,3 +494,30 @@ def test_scratch_cap_chunks_only_the_routed_experts(monkeypatch):
     stats = mu.SELECTIVE_DEQUANT_STATS
     assert stats["experts_dequantized"] == 4 * 6        # gate_up + down, forward + backward, 6 routed each
     assert stats["dequant_calls"] == 4 * 2              # chunks of 4 + 2
+
+
+def test_fused_gate_up_still_plans_the_down_stack(monkeypatch):
+    """gate_up on the fused NF4 kernel (sm120 default) builds no plan there: the down stack plans on its own, so it is
+    not read whole in forward and backward."""
+    torch.manual_seed(5)
+    experts = _Experts(False)
+    T = 3
+    hidden = torch.randn(T, H, dtype = torch.bfloat16, device = DEVICE)
+    pool = torch.tensor([2, 7, 11, 12, 15], device = DEVICE)
+    top_k_index = pool[torch.stack([torch.randperm(5, device = DEVICE)[:TOP_K] for _ in range(T)])]
+    top_k_weights = torch.rand(T, TOP_K, dtype = torch.bfloat16, device = DEVICE)
+    real = mu._nf4_fused_base_mm
+
+    def fused_gate_up(inputs, offsets, source, proj_type, *args):
+        if proj_type != "gate_up":
+            return None
+        w = mu.preprocess_weight(mu._get_base_weight(source, inputs.dtype), "gate_up", H, None, experts_module = experts)
+        return mu._grouped_mm_with_backward_fix(inputs, w, offsets)
+
+    monkeypatch.setattr(mu, "_nf4_fused_base_mm", fused_gate_up)
+    out, _ = _run(experts, hidden, top_k_index, top_k_weights, {}, monkeypatch)
+    stats = mu.SELECTIVE_DEQUANT_STATS
+    assert stats["plans"] == 1
+    # down only (gate_up fused), forward + backward, routed experts only
+    assert stats["experts_dequantized"] == 2 * T * TOP_K and stats["experts_total"] == 2 * E
+    monkeypatch.setattr(mu, "_nf4_fused_base_mm", real)

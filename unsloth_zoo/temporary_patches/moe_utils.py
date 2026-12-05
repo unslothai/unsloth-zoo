@@ -1494,24 +1494,26 @@ def _moe_base_and_lora(inputs, offsets, weight_provider, recompute, plan, lora, 
 
 def _nf4_fused_base_mm(inputs, offsets, source, proj_type, hidden_dim, model_type, experts_module):
     """UNSLOTH_MOE_NF4_FUSED grouped GEMM on a frozen NF4 stack; None keeps the dequant path."""
-    if os.environ.get("UNSLOTH_MOE_NF4_FUSED", "0") in ("", "0") or not _base_is_recomputable(source):
+    if os.environ.get("UNSLOTH_MOE_NF4_FUSED", None) in ("", "0"):
+        return None   # explicit off: never import the kernel module
+    param = source
+    while hasattr(param, "base_layer"):
+        param = param.base_layer
+    if Params4bit is None or not isinstance(param, Params4bit):
+        return None   # 16-bit / packed stacks: no shape guard or fallback count under the sm120 default
+    try:
+        from unsloth_zoo.temporary_patches.moe_nf4_grouped import maybe_nf4_grouped_mm, nf4_auto_fused, nf4_fused_mode
+    except Exception:
+        return None
+    # Unset means the per-device default (fused auto on sm120), not off.
+    if nf4_fused_mode(inputs.device) == "0" or not _base_is_recomputable(source):
         return None
     cache = _expert_cache_module()
     if cache is not None:
-        # The param the dequant path decodes (_get_base_weight unwrapping), in the dtype it will ask for.
-        param = source
-        while hasattr(param, "base_layer"):
-            param = param.base_layer
-        if not isinstance(param, torch.Tensor) and hasattr(param, "weight"):
-            param = param.weight
         if _expert_cache_get(cache, param, inputs.dtype, count = False) is not None:
             return None   # a cached 16-bit stack makes the dequant path's decode free
-    try:
-        from unsloth_zoo.temporary_patches.moe_nf4_grouped import maybe_nf4_grouped_mm, nf4_auto_fused, nf4_fused_mode
-    except ImportError:
-        return None
     if (
-        not torch.compiler.is_compiling() and nf4_fused_mode() == "auto"
+        not torch.compiler.is_compiling() and nf4_fused_mode(inputs.device) == "auto"
         and not nf4_auto_fused(inputs.shape[0], offsets.shape[0], inputs.device)
     ):
         # Eager has no recompile to avoid: above the cap take the regular dequant path, where the LoRA fold and the
@@ -6154,6 +6156,7 @@ def forward_native_grouped_mm(
     own_gate_up = None
     fused_inter = None
     selective_plan = None
+    mm1_out_fused = False
     if hasattr(self, "gate_up_proj"):
         model_type = getattr(self, "_unsloth_model_type", None)
         _gate_up_src = self.gate_up_proj
@@ -6173,6 +6176,7 @@ def forward_native_grouped_mm(
             )
         else:
             mm1_out = _nf4_fused_base_mm(permuted_input, offsets, _gate_up_src, "gate_up", hidden_dim, model_type, self)
+            mm1_out_fused = mm1_out is not None
         if _gate_up_layout is None and mm1_out is None:
             _recompute = _moe_recompute_enabled(_gate_up_src, dtype=hidden_states.dtype)
             if _recompute:
@@ -6371,6 +6375,12 @@ def forward_native_grouped_mm(
             mm2_out = _nf4_fused_base_mm(inter, offsets, _down_src, "down", hidden_dim, model_type, self)
         if _down_layout is None and mm2_out is None:
             _recompute = _moe_recompute_enabled(_down_src, dtype=hidden_states.dtype)
+            if _recompute and selective_plan is None and mm1_out_fused:
+                # fused gate_up built no plan
+                selective_plan = _selective_dequant_plan(
+                    (_down_src,), num_tokens_per_expert, inter.shape[0], experts_module = self,
+                    checkpoint_call = checkpoint_call,
+                )
             mm2_out, down_lora = _moe_base_and_lora(
                 inter, offsets, _down_provider, _recompute, selective_plan if _recompute else None, down_lora,
                 _down_src, keep_slot, "down",

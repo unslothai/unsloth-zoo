@@ -40,6 +40,7 @@ def _clean(monkeypatch):
     for name in _ENV:
         monkeypatch.delenv(name, raising = False)
     monkeypatch.setenv("UNSLOTH_MOE_SELECTIVE_DEQUANT", "0")
+    monkeypatch.setenv("UNSLOTH_MOE_NF4_FUSED", "0")   # unset is fused auto on sm120 (no fold / kept base there)
     MU._TRITON_GROUPED_MM_POLICY.clear()
     KB.KEEP_BASE_STATS.clear()
     KB._ORDER.clear()

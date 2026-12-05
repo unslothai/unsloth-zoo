@@ -135,6 +135,7 @@ def test_in_op_switch(monkeypatch):
 
 def test_cap_by_capability(monkeypatch):
     monkeypatch.delenv("UNSLOTH_MOE_NF4_AUTO_MAX_ROWS", raising = False)
+    monkeypatch.setenv("UNSLOTH_MOE_NF4_FUSED", "auto")   # explicit auto: the per-capability caps
     cuda = torch.device("cuda", 0)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda d = None: (8, 0))
     assert ng.nf4_auto_max_rows(cuda) == 32
@@ -143,3 +144,118 @@ def test_cap_by_capability(monkeypatch):
     assert ng.nf4_auto_max_rows() == ng.AUTO_MAX_ROWS
     monkeypatch.setenv("UNSLOTH_MOE_NF4_AUTO_MAX_ROWS", "32")
     assert ng.nf4_auto_max_rows(cuda) == 32
+
+
+def _cap(monkeypatch, cap):
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda d = None: cap)
+    monkeypatch.setattr(ng, "_DEFAULT_AUTO_ROWS", {})   # restored (real cache untouched) on teardown
+
+
+def test_default_mode_is_auto_only_on_sm120(monkeypatch):
+    """UNSLOTH_MOE_NF4_FUSED unset: fused auto (64 rows per expert) only on sm120 / sm121, measured on a whole step."""
+    monkeypatch.delenv("UNSLOTH_MOE_NF4_FUSED", raising = False)
+    monkeypatch.delenv("UNSLOTH_MOE_NF4_AUTO_MAX_ROWS", raising = False)
+    monkeypatch.setattr(ng, "is_rocm_torch", lambda t = None: False)
+    cuda = torch.device("cuda", 0)
+    assert ng.nf4_fused_mode() == "0"
+    assert ng.nf4_fused_mode(torch.device("cpu")) == "0"
+    for cap, mode in (((7, 5), "0"), ((8, 0), "0"), ((8, 9), "0"), ((9, 0), "0"), ((10, 0), "0"), ((12, 0), "auto"),
+                      ((12, 1), "auto")):
+        _cap(monkeypatch, cap)
+        assert ng.nf4_fused_mode(cuda) == mode, cap
+    _cap(monkeypatch, (12, 0))
+    assert ng.nf4_auto_max_rows(cuda) == 64
+    assert ng.nf4_auto_fused(64 * 256, 256, cuda) and not ng.nf4_auto_fused(64 * 256 + 1, 256, cuda)
+    monkeypatch.setattr(ng, "is_rocm_torch", lambda t = None: True)
+    monkeypatch.setattr(ng, "_DEFAULT_AUTO_ROWS", {})
+    assert ng.nf4_fused_mode(cuda) == "0"
+
+
+def test_explicit_setting_wins_over_the_default(monkeypatch):
+    monkeypatch.delenv("UNSLOTH_MOE_NF4_AUTO_MAX_ROWS", raising = False)
+    monkeypatch.setattr(ng, "is_rocm_torch", lambda t = None: False)
+    cuda = torch.device("cuda", 0)
+    _cap(monkeypatch, (12, 0))
+    monkeypatch.setenv("UNSLOTH_MOE_NF4_FUSED", "0")         # kill switch
+    assert ng.nf4_fused_mode(cuda) == "0"
+    monkeypatch.setenv("UNSLOTH_MOE_NF4_FUSED", "auto")      # explicit auto keeps the old per-capability caps
+    assert ng.nf4_fused_mode(cuda) == "auto" and ng.nf4_auto_max_rows(cuda) == ng.AUTO_MAX_ROWS
+    _cap(monkeypatch, (8, 9))
+    assert ng.nf4_fused_mode(cuda) == "auto"
+
+
+def test_default_auto_keeps_the_python_side_choice(monkeypatch):
+    """Above the cap the default never routes into the in-op dequant branch (no LoRA fold / kept base there)."""
+    monkeypatch.delenv("UNSLOTH_MOE_NF4_FUSED", raising = False)
+    monkeypatch.delenv("UNSLOTH_MOE_NF4_AUTO_MAX_ROWS", raising = False)
+    monkeypatch.delenv("UNSLOTH_MOE_NF4_AUTO_IN_OP", raising = False)
+    monkeypatch.setattr(ng, "is_rocm_torch", lambda t = None: False)
+    _cap(monkeypatch, (12, 0))
+    calls = []
+    monkeypatch.setattr(ng, "_AUTO_OP", lambda *a, **k: calls.append(a))
+    monkeypatch.setattr(ng, "nf4_grouped_spec", lambda *a, **k: calls.append("spec"))
+
+    class Inputs:
+        shape, device, dtype = (65 * 4, 8), torch.device("cuda", 0), torch.bfloat16
+
+        def dim(self):
+            return 2
+
+    offsets = torch.zeros(4, dtype = torch.int32)
+    assert ng.maybe_nf4_grouped_mm(Inputs(), offsets, None, None) is None
+    assert calls == []   # above 64 rows per expert: back to the caller's regular path, no spec, no in-op call
+
+
+def test_production_caller_takes_the_default(monkeypatch):
+    """moe_utils._nf4_fused_base_mm (gate/up and down projections) reaches the fused dispatcher with the flag unset on
+    sm120 at or below the cap, and not on other GPUs or with the kill switch."""
+    from unsloth_zoo.temporary_patches import moe_utils as mu
+    monkeypatch.delenv("UNSLOTH_MOE_NF4_AUTO_MAX_ROWS", raising = False)
+    monkeypatch.setattr(ng, "is_rocm_torch", lambda t = None: False)
+    monkeypatch.setattr(mu, "_base_is_recomputable", lambda s: True)
+    monkeypatch.setattr(mu, "_expert_cache_module", lambda: None)
+    seen = []
+    monkeypatch.setattr(ng, "maybe_nf4_grouped_mm", lambda inputs, *a, **k: seen.append(inputs.shape[0]) or "fused")
+
+    class Inputs:
+        device, dtype = torch.device("cuda", 0), torch.bfloat16
+
+        def __init__(self, rows):
+            self.shape = (rows, 8)
+
+    class NF4:
+        pass
+
+    monkeypatch.setattr(mu, "Params4bit", NF4)
+    offsets = torch.zeros(4, dtype = torch.int32)
+
+    def call(rows, source = None):
+        return mu._nf4_fused_base_mm(Inputs(rows), offsets, NF4() if source is None else source, "gate_up", 8, "qwen4_moe", None)
+
+    monkeypatch.delenv("UNSLOTH_MOE_NF4_FUSED", raising = False)
+    _cap(monkeypatch, (12, 0))
+    assert call(64 * 4) == "fused" and seen == [256]
+    assert call(64 * 4 + 1) is None and seen == [256]      # above the cap: the regular dequant path
+    assert call(16, torch.zeros(4, 8, 8, dtype = torch.bfloat16)) is None and seen == [256]   # 16-bit stack
+    _cap(monkeypatch, (8, 0))
+    assert call(16) is None and seen == [256]
+    _cap(monkeypatch, (12, 0))
+    monkeypatch.setenv("UNSLOTH_MOE_NF4_FUSED", "0")
+    assert call(16) is None and seen == [256]
+
+
+def test_explicit_off_never_imports_the_kernel_module(monkeypatch):
+    import builtins
+    from unsloth_zoo.temporary_patches import moe_utils as mu
+    monkeypatch.setenv("UNSLOTH_MOE_NF4_FUSED", "0")
+    real_import = builtins.__import__
+
+    def guarded(name, *a, **k):
+        if name.endswith("moe_nf4_grouped"):
+            raise RuntimeError("0 active drivers")
+        return real_import(name, *a, **k)
+
+    monkeypatch.setattr(builtins, "__import__", guarded)
+    assert mu._nf4_fused_base_mm(torch.zeros(4, 8), torch.zeros(2, dtype = torch.int32), object(), "down", 8, "x", None) is None
+    monkeypatch.setenv("UNSLOTH_MOE_NF4_FUSED", "auto")
+    assert mu._nf4_fused_base_mm(torch.zeros(4, 8), torch.zeros(2, dtype = torch.int32), object(), "down", 8, "x", None) is None
