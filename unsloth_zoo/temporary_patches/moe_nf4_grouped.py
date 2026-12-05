@@ -614,8 +614,6 @@ _AUTO_OP = _register_auto_ops() if triton is not None else None
 
 
 def _dequant_policy_explicit() -> bool:
-    """UNSLOTH_MOE_SELECTIVE_DEQUANT=1, UNSLOTH_MOE_DEQUANT_CHUNK_EXPERTS > 0 or UNSLOTH_MOE_EXPERT_CACHE on: an opt-in
-    policy owns the regular dequant path (expert cache stacks are admitted only there)."""
     if os.environ.get("UNSLOTH_MOE_SELECTIVE_DEQUANT", "auto") == "1":
         return True
     chunk = os.environ.get("UNSLOTH_MOE_DEQUANT_CHUNK_EXPERTS", "0").strip()

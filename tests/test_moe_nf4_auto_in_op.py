@@ -262,8 +262,6 @@ def test_explicit_off_never_imports_the_kernel_module(monkeypatch):
 
 
 def test_cold_default_lookup_does_not_recompile(monkeypatch):
-    """The per-device default is a constant to Dynamo: a traced read of the cache dict guarded on it and recompiled
-    once the first call filled it (same input shape)."""
     monkeypatch.delenv("UNSLOTH_MOE_NF4_FUSED", raising = False)
     monkeypatch.setattr(ng, "is_rocm_torch", lambda t = None: False)
     _cap(monkeypatch, (12, 0))
@@ -289,7 +287,6 @@ def test_cold_default_lookup_does_not_recompile(monkeypatch):
 @pytest.mark.parametrize("env, value", [("UNSLOTH_MOE_EXPERT_CACHE", "1"), ("UNSLOTH_MOE_SELECTIVE_DEQUANT", "1"),
                                         ("UNSLOTH_MOE_DEQUANT_CHUNK_EXPERTS", "4")])
 def test_default_steps_aside_for_an_explicit_dequant_policy(monkeypatch, env, value):
-    """Unset on sm120: an opt-in policy of the dequant path (expert cache stacks are only admitted there) keeps it."""
     if env == "UNSLOTH_MOE_EXPERT_CACHE" and ng._parse_expert_cache_mode is None:
         pytest.skip(reason = "expert cache module not importable in this build, so UNSLOTH_MOE_EXPERT_CACHE is inert")
     for name in ("UNSLOTH_MOE_NF4_FUSED", "UNSLOTH_MOE_EXPERT_CACHE", "UNSLOTH_MOE_SELECTIVE_DEQUANT",
@@ -301,12 +298,11 @@ def test_default_steps_aside_for_an_explicit_dequant_policy(monkeypatch, env, va
     assert ng.nf4_fused_mode(cuda) == "auto"
     monkeypatch.setenv(env, value)
     assert ng.nf4_fused_mode(cuda) == "0"
-    monkeypatch.setenv("UNSLOTH_MOE_NF4_FUSED", "auto")   # an explicit setting still wins
+    monkeypatch.setenv("UNSLOTH_MOE_NF4_FUSED", "auto")
     assert ng.nf4_fused_mode(cuda) == "auto"
 
 
 def test_fp4_stacks_skip_the_nf4_row_cap(monkeypatch):
-    """FP4 Params4bit stacks never take the NF4 kernel: no row-cap check (a Dynamo guard on rows) for them."""
     from unsloth_zoo.temporary_patches import moe_utils as mu
     monkeypatch.delenv("UNSLOTH_MOE_NF4_FUSED", raising = False)
     monkeypatch.setattr(ng, "is_rocm_torch", lambda t = None: False)

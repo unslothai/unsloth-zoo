@@ -1502,7 +1502,7 @@ def _nf4_fused_base_mm(inputs, offsets, source, proj_type, hidden_dim, model_typ
     if Params4bit is None or not isinstance(param, Params4bit):
         return None   # 16-bit / packed stacks: no shape guard or fallback count under the sm120 default
     if getattr(getattr(param, "quant_state", None), "quant_type", "nf4") != "nf4":
-        return None   # FP4 stacks: no NF4 row-cap guard (it would recompile on rows for nothing)
+        return None
     try:
         from unsloth_zoo.temporary_patches.moe_nf4_grouped import maybe_nf4_grouped_mm, nf4_auto_fused, nf4_fused_mode
     except Exception:
