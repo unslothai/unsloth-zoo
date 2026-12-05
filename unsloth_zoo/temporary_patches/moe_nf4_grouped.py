@@ -614,8 +614,8 @@ _AUTO_OP = _register_auto_ops() if triton is not None else None
 
 
 def _dequant_policy_explicit() -> bool:
-    """An opt-in memory / reuse policy of the regular dequant path is on: UNSLOTH_MOE_SELECTIVE_DEQUANT=1,
-    UNSLOTH_MOE_DEQUANT_CHUNK_EXPERTS > 0 or UNSLOTH_MOE_EXPERT_CACHE (its stacks are admitted from that path)."""
+    """UNSLOTH_MOE_SELECTIVE_DEQUANT=1, UNSLOTH_MOE_DEQUANT_CHUNK_EXPERTS > 0 or UNSLOTH_MOE_EXPERT_CACHE on: an opt-in
+    policy owns the regular dequant path (expert cache stacks are admitted only there)."""
     if os.environ.get("UNSLOTH_MOE_SELECTIVE_DEQUANT", "auto") == "1":
         return True
     chunk = os.environ.get("UNSLOTH_MOE_DEQUANT_CHUNK_EXPERTS", "0").strip()
@@ -629,9 +629,7 @@ def _dequant_policy_explicit() -> bool:
 def nf4_auto_in_op() -> bool:
     """UNSLOTH_MOE_NF4_AUTO_IN_OP (default 1): 'auto' decides fused vs dequant inside one op on the runtime rows;
     0 restores the Python-side choice (a Dynamo guard on rows, one recompile when crossing the cap).
-    The in-op dequant branch decodes the whole stack, so it also steps aside (Python-side choice, whose dequant path is
-    the regular one) when an explicit memory / reuse policy owns that path: UNSLOTH_MOE_SELECTIVE_DEQUANT=1,
-    UNSLOTH_MOE_DEQUANT_CHUNK_EXPERTS > 0 or UNSLOTH_MOE_EXPERT_CACHE on (its stacks are admitted from that path)."""
+    The in-op dequant branch decodes the whole stack, so it steps aside under _dequant_policy_explicit()."""
     if os.environ.get("UNSLOTH_MOE_NF4_AUTO_IN_OP", "1") == "0":
         return False
     return not _dequant_policy_explicit()

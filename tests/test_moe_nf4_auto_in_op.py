@@ -291,7 +291,7 @@ def test_cold_default_lookup_does_not_recompile(monkeypatch):
 def test_default_steps_aside_for_an_explicit_dequant_policy(monkeypatch, env, value):
     """Unset on sm120: an opt-in policy of the dequant path (expert cache stacks are only admitted there) keeps it."""
     if env == "UNSLOTH_MOE_EXPERT_CACHE" and ng._parse_expert_cache_mode is None:
-        pytest.skip("no expert cache module")
+        pytest.skip(reason = "expert cache module not importable in this build, so UNSLOTH_MOE_EXPERT_CACHE is inert")
     for name in ("UNSLOTH_MOE_NF4_FUSED", "UNSLOTH_MOE_EXPERT_CACHE", "UNSLOTH_MOE_SELECTIVE_DEQUANT",
                  "UNSLOTH_MOE_DEQUANT_CHUNK_EXPERTS"):
         monkeypatch.delenv(name, raising = False)
