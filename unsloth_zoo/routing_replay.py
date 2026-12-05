@@ -637,9 +637,10 @@ def _pad_before_last_real(full, pad):
     return bool(real) and any(t == pad for t in full[: real[-1]])
 
 
-def _lookup_routes(key, exact = False, edge_pads_only = False):
+def _lookup_routes(key, exact = False, edge_pads_only = False, prefix = True):
     """(expert id rows, fp32 weight rows or None) for `key`; (None, None) when unrecorded.
-    edge_pads_only: the pad-stripped match may only have dropped trailing pad ids of the capture."""
+    edge_pads_only: the pad-stripped match may only have dropped trailing pad ids of the capture.
+    prefix: with no capture of exactly `key`, fall back to one that `key` starts or ends inside (_prefix_routes)."""
     for rollout in reversed(_STATE.generations.values()):
         found = found_weights = None
         missing = False
@@ -675,6 +676,43 @@ def _lookup_routes(key, exact = False, edge_pads_only = False):
         if missing:
             # Older captures of these tokens came from another policy.
             return None, None
+    return _prefix_routes(key, exact, edge_pads_only) if prefix else (None, None)
+
+
+def _prefix_routes(key, exact, edge_pads_only):
+    """Routes for a row vLLM generated only part of, or more than. TRL cuts a completion that went past a tool
+    turn to max_completion_length (the row is a prefix of the capture), and a rollout that ends on a tool
+    observation carries tokens vLLM never forwarded (the capture is a prefix of the row). A token's routes depend
+    on the tokens before it only, so the longest capture sharing the row's start replays the shared rows and the
+    rest keep the trainer's routing (-1). UNSLOTH_GRPO_ROUTING_REPLAY_PREFIX=0 keeps exact matches only."""
+    if not key or os.environ.get("UNSLOTH_GRPO_ROUTING_REPLAY_PREFIX", "1") == "0":
+        return None, None
+    n = len(key)
+    for rollout in reversed(_STATE.generations.values()):
+        best, best_len = None, 0
+        for store, unpadded, pad in reversed(rollout):
+            keys = store.keys() if (exact or pad is None) else unpadded.keys()
+            for candidate in keys:
+                shared = min(len(candidate), n)
+                if shared > best_len and candidate != key and candidate[:shared] == key[:shared]:
+                    best, best_len = candidate, shared
+        if best is None:
+            continue
+        rows, weights = _lookup_routes(best, exact, edge_pads_only, prefix = False)
+        if rows is None or rows.shape[0] != len(best):
+            return None, None
+        if len(best) >= n:
+            rows = rows[:n]
+            weights = None if weights is None else weights[:n]
+        else:
+            tail = (n - len(best),) + tuple(rows.shape[1:])
+            rows = torch.cat([rows, rows.new_full(tail, -1)])
+            if weights is not None:
+                tail = (n - len(best),) + tuple(weights.shape[1:])
+                weights = torch.cat([weights, weights.new_full(tail, float("nan"))])
+        if not torch.compiler.is_compiling():
+            _STATE.stats["prefix_rows"] = _STATE.stats.get("prefix_rows", 0) + best_len
+        return rows, weights
     return None, None
 
 
