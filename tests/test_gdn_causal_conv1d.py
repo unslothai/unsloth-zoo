@@ -939,3 +939,65 @@ def test_qwen4_exp_gdn_conv_honours_seq_idx(hub_kernels, monkeypatch):
     y = modeling.causal_conv1d_fn(x, w, b, activation = "silu", seq_idx = seq_idx)
     expected = torch.cat([gcc.causal_conv1d_reference(x[..., s:e], w, b, "silu") for s, e in cuts], dim = -1)
     torch.testing.assert_close(y, expected)
+
+
+def _torch_function(fn):
+    """The transformers function under the hub wrapper (a kernels layer has no __wrapped__)."""
+    return inspect.unwrap(getattr(fn, "__wrapped__", None) or gcc._hub_layer_torch_function(fn))
+
+
+@pytest.mark.parametrize("family", ["qwen4_exp", "qwen4_moe"])
+def test_rebound_conv_keeps_the_dilation_transformers_passes(hub_kernels, monkeypatch, family):
+    """transformers 5.26: the PLE layer calls causal_conv1d_fn(dilation = ngram_size). CPU inputs take the torch path, so this fails on the dropped keyword alone."""
+    modeling = _real_gdn_modeling(monkeypatch, f"transformers.models.{family}.modeling_{family}")
+    stock = _torch_function(modeling.causal_conv1d_fn)
+    if "dilation" not in inspect.signature(stock).parameters:
+        pytest.skip("transformers < 5.26: causal_conv1d_fn has no dilation")
+    assert gcc._rebind_module(modeling, gcc._patch_hub_decorator())
+    g = torch.Generator().manual_seed(0)
+    x, w = torch.randn(2, 8, 40, generator = g), torch.randn(8, 4, generator = g)
+    for dilation in (1, 3):
+        got = modeling.causal_conv1d_fn(x, w, None, activation = "silu", dilation = dilation)
+        torch.testing.assert_close(got, stock(x, w, None, "silu", dilation = dilation))
+
+
+def _tiny_qwen4(family):
+    from transformers import AutoConfig, AutoModelForCausalLM
+    text = dict(
+        model_type = f"{family}_text", vocab_size = 512, hidden_size = 64, num_hidden_layers = 4,
+        layer_types = ["linear_attention", "linear_attention", "linear_attention", "full_attention"],
+        num_attention_heads = 2, num_key_value_heads = 1, head_dim = 32, linear_key_head_dim = 16, linear_value_head_dim = 16,
+        linear_num_key_heads = 2, linear_num_value_heads = 4, num_experts = 4, num_experts_per_tok = 2,
+        moe_intermediate_size = 32, shared_expert_intermediate_size = 32, hc_count = 4, hc_lowrank = 8, ple_layer_ids = [2],
+        ple_embed_dim = 64, ngram_vocab_size_base = 100, make_ngram_vocab_size_divisible_by = 16, split_ngram_parts = 2,
+        indexer_n_heads = 2, indexer_kv_heads = 1, indexer_head_dim = 16, indexer_budget = 8, indexer_compress_ratio = 4,
+        eos_token_id = 1, output_gate_type = "sigmoid", max_position_embeddings = 512,
+        rope_parameters = {"rope_type": "default", "rope_theta": 10000.0, "partial_rotary_factor": 0.25,
+                           "mrope_section": [2, 1, 1], "mrope_interleaved": True},
+    )
+    config = AutoConfig.for_model(family, text_config = text, vision_config = {
+        "depth": 1, "hidden_size": 32, "intermediate_size": 64, "num_heads": 2, "out_hidden_size": 64,
+    }).text_config
+    torch.manual_seed(0)
+    model = AutoModelForCausalLM.from_config(config).eval()
+    with torch.no_grad():
+        for parameter in model.parameters():
+            # Zero-initialised projections would hide what a layer adds.
+            if parameter.dim() > 1 and not parameter.any():
+                torch.nn.init.normal_(parameter, std = 0.02)
+    return model
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks = requires_cuda)])
+@pytest.mark.parametrize("family", ["qwen4_exp", "qwen4_moe"])
+def test_tiny_qwen4_with_the_conv_patch_matches_transformers(hub_kernels, monkeypatch, family, device):
+    """Whole model, every layer that calls causal_conv1d_fn: transformers' own function first, then Unsloth's in its place."""
+    modeling = _real_gdn_modeling(monkeypatch, f"transformers.models.{family}.modeling_{family}")
+    model = _tiny_qwen4(family).to(device)
+    ids = torch.randint(2, 512, (2, 40), generator = torch.Generator().manual_seed(1)).to(device)
+    with torch.no_grad():
+        expected = model(input_ids = ids).logits
+    assert gcc._rebind_module(modeling, gcc._patch_hub_decorator())
+    with torch.no_grad():
+        got = model(input_ids = ids).logits
+    torch.testing.assert_close(got, expected, rtol = 1e-4, atol = 1e-5)
