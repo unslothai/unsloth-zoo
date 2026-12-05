@@ -99,6 +99,8 @@ def gdn_gate_chunk_cumsum_scalar_kernel(
         b_g = b_g + tl.load(dt_bias + i_h).to(tl.float32)
     b_A = tl.load(A_log + i_h).to(tl.float32)
     b_gate = -exp(b_A) * softplus(b_g)
+    if REVERSE:  # reversed loads put the masked tail first; softplus(0) != 0
+        b_gate = tl.where(m_t, b_gate, 0.0)
 
     b_o = tl.cumsum(b_gate, axis=0)
     if HAS_SCALE:
