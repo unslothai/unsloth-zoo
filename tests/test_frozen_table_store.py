@@ -1575,3 +1575,16 @@ def test_mmap_read_concurrency_holds_across_concurrent_callers(tmp_path, monkeyp
         assert torch.equal(o.view(torch.bfloat16), full[ids])
     assert 1 <= peak[0] <= 2, peak[0]
     store.close()
+
+
+def test_threaded_pread_lookup_returns_the_rows(tmp_path):
+    # The threaded pread path waits on its futures: guards the import it needs.
+    full = torch.randn(4096, 40).to(torch.bfloat16)
+    index, names = _write_sharded(tmp_path, list(torch.split(full, [2048, 2048])))
+    store = FrozenTableStore.from_checkpoint(index, {"weight": names}, mode="disk", reader="pread", pread_threads=2)
+    plane = store.planes["weight"]
+    ids = torch.arange(0, 4096, 2)
+    out = torch.empty((ids.numel(), plane.row_bytes), dtype=torch.uint8)
+    store._read_pread(plane, ids, out)
+    assert torch.equal(out.view(torch.bfloat16), full[ids])
+    store.close()
