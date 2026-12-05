@@ -20,7 +20,8 @@
   edit of cu_seqlens used to return the stale chunk metadata;
 * reverse chunk cumsum loads in reversed order and runs the forward cumsum (fla 6d9a924) instead of
   sum - cumsum + s, which cancelled next to a large value (the GDN / KDA gate backward);
-* solve_tril indexes with int64 like upstream (int32 wraps at T = 524288 with H = 64);
+* solve_tril indexes with int64 like upstream (int32 wraps at T = 524288 with H = 64), keeping the TMA
+  descriptor coordinates int32 (Triton rejects int64 tensor descriptor offsets);
 * causal_conv1d final-state gradients (fla c89ae76 / #1992 and the upstream kernels it builds on): dht[..., 0]
   reaches dx, short sequences pass dht through to dh0, and the states kernel uses int64 offsets.
 
@@ -221,3 +222,50 @@ def test_solve_tril_indexes_in_int64():
     assert len(re.findall(r"tl\.program_id\(0\)\.to\(tl\.int64\)", src)) == 3
     assert not re.search(r"chunk_indices \+ i_t \* 2 \+ 1\)\.to\(tl\.int32\)", src)
     assert not re.search(r"cu_seqlens \+ i_n\)\.to\(tl\.int32\)", src)
+
+
+def test_solve_tril_tma_branches_compile_for_sm90():
+    # FLA_USE_TMA=1 on sm90+ takes the tensor descriptor branches, whose load / store coordinates must be
+    # int32 even though i_t is int64. Compile (no launch) every kernel for sm90 with and without TMA.
+    triton = pytest.importorskip("triton")
+    try:
+        from triton.backends.compiler import GPUTarget
+        from triton.compiler import ASTSource
+    except ImportError:
+        pytest.skip("triton has no GPUTarget / ASTSource")
+    if not hasattr(triton, "compile"):
+        pytest.skip("triton has no compile")
+    res = _child(
+        """
+        os.environ.pop("TRITON_INTERPRET", None)
+        import triton
+        from triton.backends.compiler import GPUTarget
+        from triton.compiler import ASTSource
+        import importlib
+        ST = importlib.import_module("fla.ops.utils.solve_tril")
+
+        def unwrap(k):
+            while type(k).__name__ != "JITFunction":
+                k = getattr(k, "fn", None) or getattr(k, "__wrapped__")
+            return k
+
+        signature = {
+            "A": "*bf16", "Ai": "*bf16", "cu_seqlens": "*i32", "chunk_indices": "*i32", "T": "i32",
+            "H": "constexpr", "BT": "constexpr", "USE_TMA": "constexpr", "IS_VARLEN": "constexpr",
+            "DOT_PRECISION": "constexpr",
+        }
+        errors = {}
+        for kernel, BT in ((ST.solve_tril_16x16_kernel, 16), (ST.merge_16x16_to_32x32_inverse_kernel, 32),
+                           (ST.merge_16x16_to_64x64_inverse_kernel, 64)):
+            for is_varlen in (False, True):
+                for use_tma in (False, True):
+                    constexprs = {"H": 16, "BT": BT, "USE_TMA": use_tma, "IS_VARLEN": is_varlen, "DOT_PRECISION": "ieee"}
+                    try:
+                        triton.compile(ASTSource(fn = unwrap(kernel), signature = signature, constexprs = constexprs),
+                                       target = GPUTarget("cuda", 90, 32))
+                    except Exception as e:
+                        errors[f"BT={BT} varlen={is_varlen} tma={use_tma}"] = str(e).strip().splitlines()[-1][:200]
+        print("RESULT", json.dumps(errors))
+        """
+    )
+    assert res == {}, res   # main: every tma=True variant fails "Block pointers only support 32 bit offsets"
