@@ -222,6 +222,25 @@ def test_a_group_flag_selecting_nothing_raises_and_changes_nothing(
     assert _adapters(model, "vision_tower") == []
 
 
+@pytest.mark.parametrize("name,value", [
+    ("layers_to_transform", [1]), ("layers_to_transform", 0), ("layers_pattern", "layers"),
+    ("exclude_modules", ["q_proj"]), ("rank_pattern", {"q_proj": 2}), ("alpha_pattern", {"q_proj": 8}),
+    ("trainable_token_indices", [1, 2]), ("lora_bias", True),
+])
+def test_a_peft_option_mlx_cannot_apply_raises_and_changes_nothing(name, value):
+    model = _text_model()
+    with pytest.raises(NotImplementedError, match=name):
+        _peft(model, **{name: value})
+    assert _adapters(model) == []
+
+
+def test_unset_peft_options_are_accepted():
+    model = _text_model()
+    _peft(model, layers_to_transform=None, layers_pattern=None, exclude_modules=None, rank_pattern={},
+          alpha_pattern={}, trainable_token_indices=None, lora_bias=False, use_qalora=False)
+    assert len(_adapters(model)) == 8
+
+
 def _text_only_vlm():
     model = _vlm(tower=_tower(merger=_GLM_MERGER))
     model._unsloth_text_only_vlm = True
