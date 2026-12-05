@@ -60,10 +60,8 @@ FAILED_SHAPES = {}        # (inner, outer, s_i, s_j) -> reason: a build or launc
 _OP_NS = "unsloth_zoo"
 
 
-# UNSLOTH_MOE_NF4_FUSED unset: "auto" only where a whole training step was measured faster, at or below this many
-# rows per expert (by compute capability major), else off. RTX PRO 6000 (sm120), Qwen4-35B-A3B NF4 experts (256 x
-# top-8 at 2048 tokens = 64 rows per expert), LoRA r16, gradient checkpointing: 0.565 -> 0.442 s/step (A/A 0.2%),
-# peak 49.1 -> 48.6 GiB. A100 lost at 64 rows (cap 32 below) and L4 is unmeasured on a whole step, so both stay off.
+# UNSLOTH_MOE_NF4_FUSED unset: "auto" up to this many rows per expert, per capability major, only where a whole
+# training step measured faster (A100 lost at 64 rows; L4 unmeasured), else off.
 DEFAULT_AUTO_MAX_ROWS_BY_MAJOR = {12: 64}
 
 
@@ -71,7 +69,7 @@ _DEFAULT_AUTO_ROWS = {}
 
 
 def _default_auto_rows_for(index) -> int:
-    # Per card, read once (the first eager call fills it; traced calls then read the dict).
+    # The first eager call fills it; traced calls read the dict.
     rows = _DEFAULT_AUTO_ROWS.get(index)
     if rows is None:
         rows = 0
@@ -738,8 +736,7 @@ def nf4_grouped_spec(param, preprocess, compute_dtype, mode = None):
 def maybe_nf4_grouped_mm(inputs, offsets, source, preprocess):
     """Fused NF4 base GEMM for a frozen 4-bit expert stack, or None to keep the current path."""
     mode = nf4_fused_mode(inputs.device)
-    # The default (unset) auto keeps the Python-side choice: above the cap the regular dequant path runs, with its
-    # LoRA fold and kept checkpoint base, exactly as before this default existed.
+    # Unset auto never takes the in-op branch (no LoRA fold / kept base there).
     in_op = (mode == "auto" and os.environ.get("UNSLOTH_MOE_NF4_FUSED") is not None and nf4_auto_in_op()
              and _AUTO_OP is not None)
     if mode == "auto" and not in_op and not nf4_auto_fused(inputs.shape[0], offsets.shape[0], inputs.device):
