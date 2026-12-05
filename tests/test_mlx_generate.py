@@ -2499,7 +2499,8 @@ def test_a_prefill_batch_charges_each_row_its_own_prompt_and_not_the_padded_widt
 def test_the_fusion_scopes_tolerate_whatever_named_modules_yields():
     # Non-Module stand-ins: the decode scope must skip them, since reading their dict raises TypeError.
     from unsloth_zoo.mlx.inference import (exact_batch_invariant_decode, exact_dilated_depthwise_conv,
-                                           exact_ple_row_reads, exact_qsa_trim, exact_speculative_verify,
+                                           exact_padded_row_decode, exact_ple_row_reads, exact_qsa_trim,
+                                           exact_speculative_verify,
                                            fused_decode_conv_silu, fused_moe_gate_up, fused_moe_routed_experts,
                                            fused_moe_router, fused_packed_gated_delta, fused_qwen4_decode,
                                            fused_qwen4_prefill, fused_residual_norm, fused_residual_norm_handoff,
@@ -2514,7 +2515,8 @@ def test_the_fusion_scopes_tolerate_whatever_named_modules_yields():
                 fused_moe_router(model), fused_moe_routed_experts(model), fused_residual_norm_handoff(model), \
                 exact_speculative_verify(model), exact_batch_invariant_decode(model), fused_packed_gated_delta(model), \
                 fused_verify_attention(model), exact_ple_row_reads(model), exact_qsa_trim(model), \
-                exact_dilated_depthwise_conv(model), fused_qwen4_prefill(model), fused_qwen4_decode(model):
+                exact_dilated_depthwise_conv(model), fused_qwen4_prefill(model), fused_qwen4_decode(model), \
+                exact_padded_row_decode(model):
             pass
 
 
