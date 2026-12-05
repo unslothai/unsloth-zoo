@@ -400,6 +400,11 @@ def runner_env(monkeypatch):
     monkeypatch.setattr(vu, "_UNSLOTH_SET_V1_RUNNER", False)
     versions = {"vllm": "0.32.0"}
     monkeypatch.setattr(importlib.metadata, "version", lambda name: versions[name])
+    # The MRV2 speculative-method table reads the vllm_version global (the installed vLLM, which
+    # supports suffix decoding on MRV2 from 0.34): follow the mocked version instead.
+    monkeypatch.setattr(
+        vu, "_vllm_release", lambda: tuple(int(x) for x in versions["vllm"].split(".")[:2])
+    )
     # Hermetic: an installed vLLM would override the mocked version.
     monkeypatch.setitem(sys.modules, "vllm.config.vllm", None)
     monkeypatch.setattr(vu, "_vllm_disable_envs_cache", lambda: None)
