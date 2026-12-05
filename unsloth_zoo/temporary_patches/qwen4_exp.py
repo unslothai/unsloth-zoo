@@ -1142,7 +1142,10 @@ def _detect_strict_recompute():
     Never from a forward: its own checkpoint would save into an enclosing checkpoint's hooks. Undetected = always
     replay."""
     global _STRICT_RECOMPUTE_DETECTED
-    from torch.utils.checkpoint import checkpoint
+    # torch's own checkpoint: Unsloth's gradient checkpointing swaps in reentrant shims that ignore
+    # use_reentrant=False, which would read as "undetected" on every later patch pass.
+    from unsloth_zoo.gradient_checkpointing import _torch_checkpoint
+    checkpoint = _torch_checkpoint()
     seen = []
 
     def probe(x):
@@ -1154,7 +1157,7 @@ def _detect_strict_recompute():
         if torch._C._autograd._top_saved_tensors_default_hooks(False) is not None:
             return _STRICT_RECOMPUTE_DETECTED
         with torch.inference_mode(False), torch.enable_grad():
-            x = torch.ones(1, requires_grad=True)
+            x = torch.ones(1, requires_grad=True, device="cpu")
             checkpoint(probe, x, use_reentrant=False).sum().backward()
         _STRICT_RECOMPUTE_DETECTED = seen == [True]
     except Exception:
