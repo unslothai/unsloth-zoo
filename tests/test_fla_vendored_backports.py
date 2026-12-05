@@ -41,8 +41,12 @@ VENDORED = ROOT / "unsloth_zoo" / "_vendored"
 
 _PRELUDE = textwrap.dedent(
     f"""
-    import os, sys, json
+    import os, sys, json, types
     os.environ["TRITON_INTERPRET"] = "1"
+    # stub the parents so fla's `unsloth_zoo._vendored.fla` import skips unsloth_zoo/__init__
+    for name, path in (("unsloth_zoo", {str(VENDORED.parent)!r}), ("unsloth_zoo._vendored", {str(VENDORED)!r})):
+        sys.modules[name] = types.ModuleType(name)
+        sys.modules[name].__path__ = [path]
     sys.path.insert(0, {str(VENDORED)!r})
     import torch
     import fla
