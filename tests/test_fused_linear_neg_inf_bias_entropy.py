@@ -167,8 +167,7 @@ def test_masked_target_gives_neg_inf_logp_and_finite_entropy(monkeypatch, split_
 @pytest.mark.parametrize("train_head", [False, True])
 @pytest.mark.parametrize("T", [1.0, 0.7])
 def test_single_pass_forward_with_all_neg_inf_first_block(monkeypatch, train_head, T):
-    # Single-pass forward kernel (no vocab split): every column of its first 4096-column block is -inf, so the
-    # running max is still -inf after that block. Only the last 7 vocabulary rows are kept.
+    # Single pass, no vocab split: the whole first 4096-column block is -inf, so the running max stays -inf after it.
     monkeypatch.setattr(fl, "_SPLIT_COLS", 0)
     N, H, V = 23, 32, 4103
     g = torch.Generator().manual_seed(7)
