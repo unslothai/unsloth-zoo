@@ -828,17 +828,76 @@ def _causal_conv1d_any(x, weight, bias = None, activation = None, seq_idx = None
     return _causal_conv1d_reference_seq_idx(x, weight, bias, activation, seq_idx)
 
 
-def _own_signature(fn):
+def _own_signature(fn, keyword_only = ()):
     # Own signature: else it follows __wrapped__ or copied __signature__, and the hub drops seq_idx.
+    # *keyword_only* (name, default) pairs are named too: the hub wrapper passes on named parameters only.
     fn.__dict__.pop("__signature__", None)
-    fn.__signature__ = inspect.signature(fn, follow_wrapped = False)
+    signature = inspect.signature(fn, follow_wrapped = False)
+    if keyword_only:
+        parameters = list(signature.parameters.values())
+        at = next((i for i, p in enumerate(parameters) if p.kind is p.VAR_KEYWORD), len(parameters))
+        parameters[at:at] = [
+            inspect.Parameter(name, inspect.Parameter.KEYWORD_ONLY, default = default)
+            for name, default in keyword_only
+        ]
+        signature = signature.replace(parameters = parameters)
+    fn.__signature__ = signature
     return fn
 
 
+# What the Triton conv implements of transformers' `causal_conv1d_fn`. A call that sets any other
+# argument of that function is not this conv, and runs transformers' own function.
+_KERNEL_ARGUMENTS = frozenset(("hidden_states", "weight", "bias", "activation", "seq_idx"))
+
+
+def _other_arguments(torch_function):
+    """(name, default) of the torch function's arguments the kernel does not implement
+    (transformers 5.26: `dilation`, which the Qwen4 PLE layer sets to its n-gram size)."""
+    try:
+        parameters = inspect.signature(torch_function).parameters.values()
+    except (TypeError, ValueError):
+        return ()
+    return tuple(
+        (p.name, p.default) for p in parameters
+        if p.name not in _KERNEL_ARGUMENTS and p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY)
+    )
+
+
+def _arguments_set(kwargs, arguments):
+    """Names in *arguments* that *kwargs* sets to something other than the default."""
+    names = []
+    for name, default in arguments:
+        if name not in kwargs or kwargs[name] is default:
+            continue
+        try:
+            if bool(kwargs[name] == default):
+                continue
+        except Exception:
+            pass
+        names.append(name)
+    return names
+
+
+def _packed_torch_conv(x, weight, bias, activation, seq_idx, kwargs, names):
+    # transformers' function cannot keep packed sequences apart, so the packed torch conv takes the argument.
+    if names != ["dilation"]:
+        raise NotImplementedError(f"Unsloth: the packed causal_conv1d does not support {names}.")
+    return _causal_conv1d_reference_seq_idx(x, weight, bias, activation, seq_idx, dilation = int(kwargs["dilation"]))
+
+
 def _make_hub_dispatch(torch_function):
-    """Wrap the transformers torch fallback; names `seq_idx` for the hub wrapper and packing gate."""
+    """Wrap the transformers torch fallback; names `seq_idx` for the hub wrapper and packing gate, and
+    the torch function's other arguments so that the hub wrapper passes them on."""
+    other = _other_arguments(torch_function)
+
     @functools.wraps(torch_function)
     def causal_conv1d_fn(hidden_states, weight, bias = None, activation = None, seq_idx = None, **kwargs):
+        names = _arguments_set(kwargs, other) if other else None
+        if names:
+            _count_fallback()
+            if seq_idx is None:
+                return torch_function(hidden_states, weight, bias, activation, **kwargs)
+            return _packed_torch_conv(hidden_states, weight, bias, activation, seq_idx, kwargs, names)
         if seq_idx is not None:
             return _causal_conv1d_any(hidden_states, weight, bias, activation, seq_idx)
         out = _try_fast(hidden_states, weight, bias, activation)
@@ -848,26 +907,28 @@ def _make_hub_dispatch(torch_function):
         return torch_function(hidden_states, weight, bias, activation, **kwargs)
 
     setattr(causal_conv1d_fn, _MARK, True)
-    return _own_signature(causal_conv1d_fn)
+    return _own_signature(causal_conv1d_fn, keyword_only = other)
 
 
-def _causal_conv1d_reference_seq_idx(x, weight, bias, activation, seq_idx, pad_negative = False):
+def _causal_conv1d_reference_seq_idx(x, weight, bias, activation, seq_idx, pad_negative = False, dilation = 1):
     """Torch causal conv whose taps do not cross `seq_idx` (B, T) boundaries. *pad_negative*:
-    causal_conv1d's rule that seq_idx < 0 marks padding, whose output is 0."""
+    causal_conv1d's rule that seq_idx < 0 marks padding, whose output is 0. *dilation*: tap spacing."""
     import torch.nn.functional as F
     seq_idx = _check_seq_idx(x, seq_idx)
     if seq_idx is None:
         return causal_conv1d_reference(x, weight, bias, activation)
     W, T = weight.shape[-1], x.shape[-1]
+    reach = (W - 1) * dilation
     acc = torch.promote_types(weight.dtype, torch.float32)
-    xp = F.pad(x.to(acc), (W - 1, 0))
+    xp = F.pad(x.to(acc), (reach, 0))
     # int64 on both sides: torch has no promotion for uint16/32/64.
-    sp = F.pad(seq_idx.to(torch.int64), (W - 1, 0), value = -1)
+    sp = F.pad(seq_idx.to(torch.int64), (reach, 0), value = -1)
     w = weight.to(acc)
     out = torch.zeros_like(xp[:, :, :T])
     for j in range(W):
-        same = (sp[:, j:j + T] == sp[:, W - 1:]).unsqueeze(1)
-        out = out + xp[:, :, j:j + T] * w[:, j].view(1, -1, 1) * same
+        at = j * dilation
+        same = (sp[:, at:at + T] == sp[:, reach:]).unsqueeze(1)
+        out = out + xp[:, :, at:at + T] * w[:, j].view(1, -1, 1) * same
     if bias is not None:
         out = out + bias.to(acc).view(1, -1, 1)
     out = out.to(_act_dtype(x.dtype, weight.dtype))
