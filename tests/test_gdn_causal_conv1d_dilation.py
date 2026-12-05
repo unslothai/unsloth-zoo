@@ -14,9 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Dilated causal conv (Qwen4 PLE short conv, transformers >= 5.25) through the Triton dispatch:
-the undilated Triton kernel must not run, and `dilation` must survive the hub wrapper."""
-
 import inspect
 import os
 
@@ -30,7 +27,6 @@ from unsloth_zoo.temporary_patches import gdn_causal_conv1d as gcc  # noqa: E402
 
 
 def _stock_causal_conv1d_fn(hidden_states, weight, bias = None, activation = None, dilation: int = 1, **kwargs):
-    # transformers 5.26 qwen4_moe / qwen4_exp torch fallback.
     _, hidden_size, seq_len = hidden_states.shape
     out = F.conv1d(
         hidden_states.to(weight.dtype), weight = weight.unsqueeze(1), bias = bias,
@@ -51,7 +47,6 @@ def _inputs(B = 2, D = 8, T = 23, W = 4, seed = 0):
 
 @pytest.fixture
 def fast_eligible(monkeypatch):
-    """Stand in for an eligible GPU: the fast path returns the undilated conv, as the kernel does."""
     calls = []
 
     def fake_fast(x, weight, bias, activation, seq_idx = None):
@@ -81,7 +76,6 @@ def test_undilated_call_still_uses_fast_path(fast_eligible):
 
 
 def test_dilation_survives_hub_named_parameter_filter():
-    # transformers' hub wrapper forwards only the implementation's named parameters.
     x, w, b = _inputs()
     dispatch = gcc._make_hub_dispatch(_stock_causal_conv1d_fn)
     names = tuple(inspect.signature(dispatch).parameters)

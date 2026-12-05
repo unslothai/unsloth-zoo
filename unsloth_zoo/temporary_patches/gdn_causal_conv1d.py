@@ -858,8 +858,7 @@ def _make_hub_dispatch(torch_function):
 
 def _causal_conv1d_reference_seq_idx(x, weight, bias, activation, seq_idx, pad_negative = False, dilation = 1):
     """Torch causal conv whose taps do not cross `seq_idx` (B, T) boundaries. *pad_negative*:
-    causal_conv1d's rule that seq_idx < 0 marks padding, whose output is 0. Tap j reads
-    position t - (W - 1 - j) * dilation."""
+    causal_conv1d's rule that seq_idx < 0 marks padding, whose output is 0."""
     import torch.nn.functional as F
     seq_idx = _check_seq_idx(x, seq_idx)
     if seq_idx is None:
