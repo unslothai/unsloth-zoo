@@ -304,9 +304,23 @@ def test_small_working_sets_are_probed(patched, monkeypatch):
     assert zoo._qsa_topk_sparse_ok(module, hidden, (1, 41), {}) == "torch"
 
 
-def test_strict_recompute_detected_on_this_torch():
+def test_strict_recompute_detected_on_this_torch(patched):
     # Drift guard: if torch renames its non-reentrant recompute hook, every recompute replays (safe, no fallback).
-    assert zoo._strict_recompute_detected()
+    assert zoo._STRICT_RECOMPUTE_DETECTED and zoo._detect_strict_recompute()
+
+
+@pytest.mark.parametrize("detected", [None, False, True])
+def test_first_call_inside_a_checkpoint_saves_what_recompute_saves(patched, monkeypatch, detected):
+    # The decision must not run a checkpoint of its own under the enclosing checkpoint's hooks.
+    from torch.utils.checkpoint import checkpoint
+
+    monkeypatch.setattr(zoo, "_STRICT_RECOMPUTE_DETECTED", detected)
+    _simulated_card(monkeypatch, lambda: 1 << 40)
+    module, hidden, cos, sin, mask = _attention_case()
+    out = checkpoint(lambda h: module(h, (cos, sin), mask)[0], hidden, use_reentrant = False)
+    out.square().mean().backward()
+    assert zoo._STRICT_RECOMPUTE_DETECTED is detected
+    assert torch.isfinite(hidden.grad).all()
 
 
 @pytest.mark.parametrize("reentrant", [False, True])

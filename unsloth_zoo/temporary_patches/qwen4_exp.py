@@ -1134,26 +1134,31 @@ def _in_strict_recompute():
     return hooks is not None and "_recomputation_hook" in getattr(hooks[0], "__qualname__", "")
 
 
-_STRICT_RECOMPUTE_DETECTED = None
+_STRICT_RECOMPUTE_DETECTED = False
 
 
-def _strict_recompute_detected():
-    """Whether _in_strict_recompute recognises this torch's non-reentrant recompute; if not, always replay."""
+def _detect_strict_recompute():
+    """Run at patch time: whether _in_strict_recompute recognises this torch's non-reentrant recompute.
+    Never from a forward: its own checkpoint would save into an enclosing checkpoint's hooks. Undetected = always
+    replay."""
     global _STRICT_RECOMPUTE_DETECTED
-    if _STRICT_RECOMPUTE_DETECTED is None:
-        from torch.utils.checkpoint import checkpoint
-        seen = []
-        def probe(x):
-            if _in_backward():
-                seen.append(_in_strict_recompute())
-            return (x * 2).sin()
-        try:
-            with torch.inference_mode(False), torch.enable_grad():
-                x = torch.ones(1, requires_grad=True)
-                checkpoint(probe, x, use_reentrant=False).sum().backward()
-            _STRICT_RECOMPUTE_DETECTED = seen == [True]
-        except Exception:
-            _STRICT_RECOMPUTE_DETECTED = False
+    from torch.utils.checkpoint import checkpoint
+    seen = []
+
+    def probe(x):
+        if _in_backward():
+            seen.append(_in_strict_recompute())
+        return (x * 2).sin()
+
+    try:
+        if torch._C._autograd._top_saved_tensors_default_hooks(False) is not None:
+            return _STRICT_RECOMPUTE_DETECTED
+        with torch.inference_mode(False), torch.enable_grad():
+            x = torch.ones(1, requires_grad=True)
+            checkpoint(probe, x, use_reentrant=False).sum().backward()
+        _STRICT_RECOMPUTE_DETECTED = seen == [True]
+    except Exception:
+        _STRICT_RECOMPUTE_DETECTED = False
     return _STRICT_RECOMPUTE_DETECTED
 
 
@@ -1175,7 +1180,6 @@ def _dense_exceeds_free_bytes(module, device, batch, seq, need, anchor=None):
             return decisions[key]
         free = _free_device_bytes(device)
         return free is not None and need > free
-    _strict_recompute_detected()
     free = _free_device_bytes(device)
     exceeds = free is not None and need > free
     decisions.pop(key, None)
@@ -1294,6 +1298,7 @@ def _patch_qwen4_topk_qsa(modeling, prefix):
     if not _topk_forward_matches(select, ("counts.diff(dim=1)", "cummax(dim=1)", "select_topk_indices(scores, group_budget)",
                                           "torch.searchsorted(attention_mask, indices.flatten(1), right=True, out_int32=True)")):
         return
+    _detect_strict_recompute()
     for suffix, name, wanted, markers in (
         ("indexer", f"{prefix}TextQSAIndexer", qwen4_topk_indexer_forward, _TOPK_INDEXER_MARKERS),
         ("attention", f"{prefix}TextAttention", qwen4_topk_attention_forward, _TOPK_ATTENTION_MARKERS),
