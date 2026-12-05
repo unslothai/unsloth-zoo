@@ -2,9 +2,6 @@
 # Unsloth Zoo - Utilities for Unsloth
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""patch_torch_compile(debug = False) keeps a user's TORCH_LOGS, TORCHDYNAMO_VERBOSE and
-TORCHINDUCTOR_FORCE_DISABLE_CACHES (the user wins), and still undoes only what its own debug branch set."""
-
 import json
 import os
 import subprocess
@@ -57,7 +54,7 @@ def test_user_torch_logs_and_cache_env_are_kept():
         "TORCHINDUCTOR_FORCE_DISABLE_CACHES": "1",
     })
     assert state["graph_breaks"] is True
-    assert state["dynamo_level"] == 10  # +dynamo = DEBUG
+    assert state["dynamo_level"] == 10
     assert state["verbose"] is True
     assert state["env"] == {
         "TORCH_LOGS": "graph_breaks,+dynamo",

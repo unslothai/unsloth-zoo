@@ -219,8 +219,6 @@ def allow_custom_autograd_functions_in_aot_cache():
 pass
 
 
-# Values the debug branch replaced, so the non-debug branch restores exactly those and keeps a user's own TORCH_LOGS,
-# TORCHDYNAMO_VERBOSE or TORCHINDUCTOR_FORCE_DISABLE_CACHES (the user wins over Unsloth's quiet default).
 _DEBUG_ENV_SAVED = {}
 
 
