@@ -263,7 +263,6 @@ def _kernels_hub_func(dispatch):
 
 
 def test_reference_behind_a_kernels_hub_func_does_not_recurse(monkeypatch):
-    """The dispatcher prefers fla, whose entry is the patch: the Func as reference recursed (gfx1151, transformers 5.26)."""
     import functools
 
     package, chunk, modeling, calls = _install_fake_fla(monkeypatch)
@@ -282,7 +281,7 @@ def test_reference_behind_a_kernels_hub_func_does_not_recurse(monkeypatch):
 
     @functools.wraps(torch_chunk_gated_delta_rule)
     def dispatcher(*args, **kwargs):
-        return patched(*args, **kwargs)  # fla first, as transformers' hub fallback does on a GPU
+        return patched(*args, **kwargs)
 
     next_modeling = types.ModuleType("transformers.models.qwen3_next.modeling_qwen3_next")
     next_modeling.torch_chunk_gated_delta_rule = _kernels_hub_func(dispatcher)
@@ -297,8 +296,7 @@ def test_reference_behind_a_kernels_hub_func_does_not_recurse(monkeypatch):
 
 
 def test_rocm_wrapper_survives_fla_compiler_disable(monkeypatch):
-    """fla's entry is torch.compiler.disable'd. torch < 2.11's disable follows a copied _torchdynamo_orig_callable
-    (no _torchdynamo_wrapper_id check) and ran fla instead of the wrapper: float32 on gfx11 hit the faulting kernels."""
+    """torch < 2.11's disable follows a copied _torchdynamo_orig_callable and ran fla instead of the wrapper."""
     package, chunk, modeling, calls = _install_fake_fla(monkeypatch)
     disabled = torch.compiler.disable(package.chunk_gated_delta_rule)
     package.chunk_gated_delta_rule = chunk.chunk_gated_delta_rule = modeling.chunk_gated_delta_rule = disabled

@@ -1366,8 +1366,7 @@ def _import_reference(model, recurrent):
 
 
 def _plain_reference(fn):
-    """The pure-torch function behind transformers' reference, or None. With kernels >= 0.16 the reference is a hub
-    ``Func`` module calling a fla-first dispatcher, and fla's entry is our patch: calling it recursed forever."""
+    """Unwraps kernels' Func to the pure-torch fn, or None: calling the dispatcher would recurse into our fla patch."""
     try:
         import torch
         if isinstance(fn, torch.nn.Module):
