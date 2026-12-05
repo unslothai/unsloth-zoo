@@ -129,3 +129,11 @@ def test_a_missing_current_capture_blocks_an_older_rollout_prefix(replay):
     rr.record_routed_experts([_request(P1, [6, 8], None)])
     ids = torch.tensor([P1 + [6]])
     assert rr._build_replay(ids, None, torch.ones_like(ids)) is None
+
+
+def test_a_missing_identical_capture_blocks_an_older_rollout_prefix(replay):
+    rr.record_routed_experts([_request(P1, [6, 7], _routes(4, 0))])
+    rr._STATE.forwarded_since_record = True
+    rr.record_routed_experts([_request(P1, [], None)])
+    ids = torch.tensor([P1])
+    assert rr._build_replay(ids, None, torch.ones_like(ids)) is None

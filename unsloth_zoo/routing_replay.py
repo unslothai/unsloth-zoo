@@ -691,8 +691,11 @@ def _prefix_routes(key, exact, edge_pads_only):
             # Missing captures count: an unavailable current-policy capture must not fall through to older rollouts.
             keys = (*store.keys(), *getattr(store, "missing", ())) if (exact or pad is None) else unpadded.keys()
             for candidate in keys:
+                if candidate == key:
+                    # The exact lookup saw this key and kept it natural (missing or another causal prefix).
+                    return None, None
                 shared = min(len(candidate), n)
-                if shared == 0 or shared < best_len or candidate == key or candidate[:shared] != key[:shared]:
+                if shared == 0 or shared < best_len or candidate[:shared] != key[:shared]:
                     continue
                 if shared > best_len:
                     best, best_len = {}, shared
