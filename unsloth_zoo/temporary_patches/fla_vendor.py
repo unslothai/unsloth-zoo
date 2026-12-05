@@ -846,8 +846,26 @@ def _kda_safe_gate_hardware_ok():
         return False
 
 
+def _hub_dispatcher(wrapper):
+    """With kernels installed the hub decorator returns a Func module whose forward closes over
+    transformers' dispatcher (holding __wrapped__ and the implementation cell): return that."""
+    torch = sys.modules.get("torch")
+    if torch is None or not isinstance(wrapper, torch.nn.Module):
+        return wrapper
+    forward = getattr(type(wrapper), "forward", None)
+    code = getattr(forward, "__code__", None)
+    for name, cell in zip(getattr(code, "co_freevars", ()), getattr(forward, "__closure__", None) or ()):
+        if name == "func":
+            try:
+                return cell.cell_contents
+            except ValueError:
+                break
+    return wrapper
+
+
 def _hub_implementation_cell(wrapper):
     """The ``implementation`` closure cell of a kernel-hub fallback wrapper, or None."""
+    wrapper = _hub_dispatcher(wrapper)
     code = getattr(wrapper, "__code__", None)
     for name, cell in zip(getattr(code, "co_freevars", ()), getattr(wrapper, "__closure__", None) or ()):
         if name == "implementation":
@@ -880,7 +898,8 @@ def _apply_glm5_kda_safe_gate(bound):
         current = getattr(routed, _KDA_CPU_INNER, routed)
         base = getattr(current, _KDA_SAFE_GATE_INNER, current)
         # Only the fla kernel: the torch fallback (wrapper.__wrapped__) has no safe_gate.
-        if base is getattr(wrapper, "__wrapped__", None) or "safe_gate" not in inspect.signature(base).parameters:
+        torch_fallback = getattr(_hub_dispatcher(wrapper), "__wrapped__", None)
+        if base is torch_fallback or "safe_gate" not in inspect.signature(base).parameters:
             continue
         if bound is None:
             new = base
@@ -892,7 +911,7 @@ def _apply_glm5_kda_safe_gate(bound):
             setattr(new, _KDA_SAFE_GATE_INNER, base)
         if new is not current:
             cell.cell_contents = (
-                _make_kda_cpu_router(new, wrapper.__wrapped__) if routed is not current else new
+                _make_kda_cpu_router(new, torch_fallback) if routed is not current else new
             )
         applied += 1
     return applied
@@ -923,7 +942,7 @@ def _install_kda_cpu_torch_path(packages = _KDA_MODELING):
         for attribute in _KDA_HUB_WRAPPERS:
             wrapper = getattr(module, attribute, None)
             cell = _hub_implementation_cell(wrapper)
-            torch_fallback = getattr(wrapper, "__wrapped__", None)
+            torch_fallback = getattr(_hub_dispatcher(wrapper), "__wrapped__", None)
             if cell is None or torch_fallback is None:
                 continue
             try:
@@ -997,7 +1016,11 @@ _KERNEL_HUB_DECORATED = {
 
 def _resolved_implementation(wrapper):
     """The callable a kernel-hub wrapper will actually dispatch to, or None."""
-    for cell in getattr(wrapper, "__closure__", None) or ():
+    wrapper = _hub_dispatcher(wrapper)
+    cells = getattr(wrapper, "__closure__", None) or ()
+    # Newer transformers also close over get_input_device_type, sorted ahead of implementation.
+    named = _hub_implementation_cell(wrapper)
+    for cell in (named,) if named is not None else cells:
         try:
             value = cell.cell_contents
         except ValueError:
@@ -1009,6 +1032,7 @@ def _resolved_implementation(wrapper):
 
 
 def _decorated_kernel_name(wrapper, default):
+    wrapper = _hub_dispatcher(wrapper)
     code = getattr(wrapper, "__code__", None)
     closure = getattr(wrapper, "__closure__", None) or ()
     if code is None:
@@ -1022,6 +1046,24 @@ def _decorated_kernel_name(wrapper, default):
             return default
         return value if isinstance(value, str) and value else default
     return default
+
+
+def _rebind_dispatcher_in_place(wrapper, rebuilt):
+    """Copy a rebuilt dispatcher's closure into the kernels Func's own one, keeping the Func object:
+    kernelize() swaps forward on it (kernels 0.17) or routes by its id (0.19). False if not a Func."""
+    old, new = _hub_dispatcher(wrapper), _hub_dispatcher(rebuilt)
+    if old is wrapper or new is rebuilt:
+        return False
+    old_code, new_code = getattr(old, "__code__", None), getattr(new, "__code__", None)
+    if old_code is None or new_code is None or old_code.co_freevars != new_code.co_freevars:
+        return False
+    try:
+        values = [cell.cell_contents for cell in new.__closure__]
+    except ValueError:
+        return False
+    for cell, value in zip(old.__closure__, values):
+        cell.cell_contents = value
+    return True
 
 
 def _live_fla_kernel(module_name, name):
@@ -1049,7 +1091,7 @@ def _repair_kernel_hub_closures(packages=_HUB_REPAIR_MODELING, cpu_wrapped_only=
             continue
         for attribute, (kernel_module, kernel) in _KERNEL_HUB_DECORATED.items():
             wrapper = getattr(module, attribute, None)
-            original = getattr(wrapper, "__wrapped__", None)
+            original = getattr(_hub_dispatcher(wrapper), "__wrapped__", None)
             if original is None:
                 continue
             # Keep the model's own name (qwen4_exp uses "fused_recurrent_gated_delta_rule").
@@ -1071,7 +1113,8 @@ def _repair_kernel_hub_closures(packages=_HUB_REPAIR_MODELING, cpu_wrapped_only=
             if _resolved_implementation(rebuilt) is current:
                 continue
             # Stale kernel, no live replacement: the fallback beats a purged install.
-            setattr(module, attribute, rebuilt)
+            if not _rebind_dispatcher_in_place(wrapper, rebuilt):
+                setattr(module, attribute, rebuilt)
             repaired.append(f"{package}.{attribute}")
 
     if repaired and UNSLOTH_ENABLE_LOGGING:
@@ -2031,7 +2074,7 @@ def _force_kernel_hub_fallback(packages=_GATED_DELTA_MODELING + _KDA_MODELING):
             continue
         for attribute in _KERNEL_HUB_DECORATED:
             wrapper = getattr(module, attribute, None)
-            original = getattr(wrapper, "__wrapped__", None)
+            original = getattr(_hub_dispatcher(wrapper), "__wrapped__", None)
             if original is None:
                 continue
             if wrapper is original:
