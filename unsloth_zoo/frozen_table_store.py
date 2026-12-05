@@ -701,6 +701,19 @@ if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_reset_read_pool_in_child)
 
 
+def _run_all(pool: ThreadPoolExecutor, fn, items):
+    """Run fn over items on pool, returning only once every submitted item finished, even when a submit raises:
+    callers reuse or unmap the buffers a running item still writes."""
+    futures = []
+    try:
+        for item in items:
+            futures.append(pool.submit(fn, item))
+    finally:
+        wait(futures)
+    for f in futures:
+        f.result()
+
+
 def _read_pool(threads: int) -> ThreadPoolExecutor:
     with _READ_POOL_LOCK:
         if _READ_POOL[0] is None or _READ_POOL[1] < threads:
@@ -1113,12 +1126,7 @@ class FrozenTableStore:
         def read(t):
             np.take(t[0].numpy(), t[1].numpy(), axis=0, out=t[2].numpy())
 
-        # Join all reads, even after a failure, so close() never unmaps under a running read.
-        pool = _read_pool(self.read_threads)
-        futures = [pool.submit(read, t) for t in tasks]
-        wait(futures)
-        for f in futures:
-            f.result()
+        _run_all(_read_pool(self.read_threads), read, tasks)
 
     def _read_pread(self, plane: _Plane, uniq: torch.Tensor, out: torch.Tensor):
         rb = plane.row_bytes
@@ -1158,11 +1166,7 @@ class FrozenTableStore:
         if self._pool is None:
             self._pool = ThreadPoolExecutor(max_workers=self.pread_threads, thread_name_prefix="unsloth_frozen_table")
         step = (len(jobs) + n - 1) // n
-        # Join every chunk even after a failure: a retry reuses `out`, which a chunk still in flight would overwrite.
-        futures = [self._pool.submit(work, jobs[i: i + step]) for i in range(0, len(jobs), step)]
-        wait(futures)
-        for f in futures:
-            f.result()
+        _run_all(self._pool, work, [jobs[i: i + step] for i in range(0, len(jobs), step)])
 
     def gather_raw_unique(self, uniq_cpu: torch.Tensor, device: torch.device) -> Dict[str, torch.Tensor]:
         """Raw uint8 rows for sorted unique int64 CPU ids, on ``device``."""

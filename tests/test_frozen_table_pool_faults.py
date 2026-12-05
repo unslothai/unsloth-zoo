@@ -152,3 +152,82 @@ def test_background_warm_thread_start_failure_does_not_fail_the_load(table, monk
     ids = torch.randint(0, full.shape[0], (4, 6))
     assert torch.equal(store.gather(ids), F.embedding(ids, full))
     store.close()
+
+
+
+@pytest.mark.skipif(not hasattr(os, "preadv"), reason = "the injected delay patches os.preadv")
+def test_pread_submit_failure_waits_for_submitted_chunks(table, monkeypatch):
+    index, names, full = table
+    monkeypatch.setenv("UNSLOTH_FROZEN_TABLE_WARM", "0")
+    store = FrozenTableStore.from_checkpoint(index, {"weight": names}, mode = "disk", reader = "pread")
+    store.pread_threads = 4
+    real = os.preadv
+    raised, late = threading.Event(), []
+
+    def preadv(fd, views, off):
+        time.sleep(0.2)
+        if raised.is_set():
+            late.append(off)
+        return real(fd, views, off)
+
+    monkeypatch.setattr(fts.os, "preadv", preadv)
+    ids = torch.arange(0, full.shape[0], 37)
+    store.gather(ids[:2])   # builds the pool
+    pool = store._pool
+    real_submit = pool.submit
+    count = {"n": 0}
+
+    def submit(*args, **kwargs):
+        count["n"] += 1
+        if count["n"] == 3:
+            raise RuntimeError("cannot schedule new futures after shutdown")
+        return real_submit(*args, **kwargs)
+
+    monkeypatch.setattr(pool, "submit", submit)
+    with pytest.raises(RuntimeError, match = "cannot schedule"):
+        store.gather(ids)
+    raised.set()
+    time.sleep(0.5)
+    assert late == [], f"chunks wrote the staging buffer after the read raised: {late}"
+    monkeypatch.setattr(pool, "submit", real_submit)
+    monkeypatch.setattr(fts.os, "preadv", real)
+    assert torch.equal(store.gather(ids), F.embedding(ids, full))
+    store.close()
+
+
+def test_mmap_submit_failure_waits_for_submitted_reads(table, monkeypatch):
+    index, names, full = table
+    monkeypatch.setenv("UNSLOTH_FROZEN_TABLE_WARM", "0")
+    store = FrozenTableStore.from_checkpoint(index, {"weight": names}, mode = "disk", reader = "mmap")
+    raised, late = threading.Event(), []
+    real_pool = fts._read_pool
+    count = {"n": 0}
+
+    class Pool:
+        def __init__(self, pool):
+            self.pool = pool
+
+        def submit(self, fn, *args):
+            count["n"] += 1
+            if count["n"] == 3:
+                raise RuntimeError("can't start new thread")
+
+            def slow(*a):
+                time.sleep(0.2)
+                if raised.is_set():
+                    late.append(1)
+                return fn(*a)
+
+            return self.pool.submit(slow, *args)
+
+    monkeypatch.setattr(fts, "_read_pool", lambda threads: Pool(real_pool(threads)))
+    ids = torch.tensor([0, 5, 300, 310, 317, 318, 700])   # one read task per shard
+    with pytest.raises(RuntimeError, match = "new thread"):
+        store.gather(ids)
+    assert count["n"] == 3
+    raised.set()
+    time.sleep(0.5)
+    assert late == [], "reads wrote the output after gather raised"
+    monkeypatch.setattr(fts, "_read_pool", real_pool)
+    assert torch.equal(store.gather(ids), F.embedding(ids, full))
+    store.close()
