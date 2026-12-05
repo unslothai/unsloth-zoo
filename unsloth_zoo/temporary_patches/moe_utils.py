@@ -6788,7 +6788,9 @@ def forward_triton_grouped_gemm(
             second_gemm_output.view(num_tokens, top_k, hidden_dim)
             * top_k_weights_casted[..., None]
         )
-        final_hidden_states = final_hidden_states.sum(dim=1)
+        # CUDA autocast runs sum in float32: keep the dtype it had, so a bf16 model's residual stream does not turn
+        # float32 after the first MoE layer (transformers' experts return the activation dtype).
+        final_hidden_states = final_hidden_states.sum(dim=1).to(final_hidden_states.dtype)
 
     if is_3d:
         final_hidden_states = final_hidden_states.view(batch_size, seq_len, hidden_dim)
