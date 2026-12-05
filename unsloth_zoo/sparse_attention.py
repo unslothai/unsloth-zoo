@@ -251,10 +251,7 @@ def _not_failed(backend, q, k):
 
 
 def _deterministic_dispatch():
-    """torch.use_deterministic_algorithms(True): automatic dispatch skips the Triton index kernel, whose backward
-    accumulates key / value gradients with atomics (a forced backend still runs it, and raises there). Keyed on
-    the flag only (traceable, no graph break), so a checkpointed forward and its recomputation take the same
-    backend whatever the grad mode."""
+    """Automatic dispatch skips the atomic Triton index kernel; keyed on the flag so checkpoint recompute matches."""
     return torch.are_deterministic_algorithms_enabled()
 
 

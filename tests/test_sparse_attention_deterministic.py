@@ -14,10 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""torch.use_deterministic_algorithms(True) and the Triton sparse MQA index kernel, whose backward accumulates the
-key / value gradient with atomics: its backward raises (warns with warn_only) like a nondeterministic torch op, and
-automatic dispatch skips it when a gradient will be computed."""
-
 import os
 import warnings
 from pathlib import Path
@@ -73,7 +69,6 @@ def test_index_backward_warns_with_warn_only(monkeypatch, deterministic):
     with pytest.warns(UserWarning, match = "deterministic"):
         sk._index_bwd(*_bwd_args())
     assert launches == [1]
-    # Off: no warning.
     torch.use_deterministic_algorithms(False)
     with warnings.catch_warnings():
         warnings.simplefilter("error")
@@ -82,7 +77,6 @@ def test_index_backward_warns_with_warn_only(monkeypatch, deterministic):
 
 @pytest.fixture
 def auto_triton(monkeypatch):
-    """CPU stand-in for a GPU where automatic dispatch would pick the Triton index kernel first."""
     pytest.importorskip("triton")
     monkeypatch.delenv("UNSLOTH_SPARSE_ATTN_BACKEND", raising = False)
     monkeypatch.setattr(sa, "_gather_eligible", lambda *a, **k: False)
@@ -121,7 +115,7 @@ def _inputs(grad = True, b = 2, s = 6, h = 4, d = 16, n = 9, k = 5):
 def test_auto_dispatch_skips_the_index_kernel_under_deterministic_algorithms(auto_triton, deterministic):
     q, kv, sink, idx = _inputs()
     sa.sparse_attn(q, kv, sink, idx, 0.25)
-    assert auto_triton == ["triton"]  # default: the kernel is first
+    assert auto_triton == ["triton"]
     auto_triton.clear()
     deterministic()
     out = sa.sparse_attn(q, kv, sink, idx, 0.25)
@@ -145,9 +139,9 @@ def test_deterministic_dispatch_compiles_without_a_graph_break(deterministic):
 
 def test_gqa_fast_path_probe_agrees_with_the_dispatch(auto_triton, deterministic, monkeypatch):
     query, key, value = torch.randn(1, 8, 4, 32), torch.randn(1, 2, 6, 32), torch.randn(1, 2, 6, 32)
-    assert sa.sparse_gqa_fast_path(query, key, value)  # the Triton fold
+    assert sa.sparse_gqa_fast_path(query, key, value)
     deterministic()
-    assert not sa.sparse_gqa_fast_path(query, key, value)  # only the torch path is left: callers keep theirs
+    assert not sa.sparse_gqa_fast_path(query, key, value)
 
 
 def test_forced_backend_still_runs_the_kernel(auto_triton, deterministic, monkeypatch):
@@ -191,8 +185,7 @@ def test_gpu_deterministic_training_is_bitwise_repeatable(deterministic, monkeyp
     q0 = torch.randn(b, s, h, d, device = "cuda", dtype = torch.bfloat16, generator = g)
     kv0 = torch.randn(b, n, d, device = "cuda", dtype = torch.bfloat16, generator = g)
     sink = torch.randn(h, device = "cuda", generator = g)
-    # Distinct rows per query (the flex fallback assumes no duplicate slot), all from the first 128: many atomic
-    # adds per kv row on the index kernel.
+    # Distinct slots per query (flex fallback assumes no repeats); first 128 kv rows only, so each gets many atomic adds.
     idx = torch.stack([torch.randperm(128, device = "cuda", generator = g)[:k] for _ in range(b * s)])
     idx = idx.view(b, s, k).to(torch.int32)
     deterministic()
@@ -207,8 +200,7 @@ def test_gpu_deterministic_training_is_bitwise_repeatable(deterministic, monkeyp
     for _ in range(3):
         again = step()
         assert torch.equal(first[0], again[0]) and torch.equal(first[1], again[1])
-    assert sk.SPARSE_MQA_STATS["bwd"] == before  # the atomic backward never ran
-    # Value oracle: the fp32 torch reference.
+    assert sk.SPARSE_MQA_STATS["bwd"] == before
     q, kv = q0.float().requires_grad_(), kv0.float().requires_grad_()
     sa.sparse_attn_reference(q, kv, sink, idx, d ** -0.5).square().sum().backward()
     for got, want in zip(first, (q.grad, kv.grad)):

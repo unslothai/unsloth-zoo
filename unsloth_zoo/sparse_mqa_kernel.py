@@ -483,7 +483,6 @@ _NONDETERMINISTIC_BWD = ("Unsloth sparse MQA attention: the index kernel's backw
 
 
 def _check_deterministic():
-    """torch.use_deterministic_algorithms(True): raise like a nondeterministic torch op (warn with warn_only)."""
     if torch.are_deterministic_algorithms_enabled():
         if not torch.is_deterministic_algorithms_warn_only_enabled():
             raise RuntimeError(_NONDETERMINISTIC_BWD)
