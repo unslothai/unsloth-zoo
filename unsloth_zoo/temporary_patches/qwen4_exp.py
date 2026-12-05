@@ -765,12 +765,240 @@ def _indexer_selects_topk(modeling):
     return hasattr(modeling, "select_compression_indices")
 
 
+# transformers >= 5.26 top-k QSA: stock holds fp32 indexer scores [b, s, heads, s / ratio] plus a dense [b, 1, s, s]
+# mask per layer. Score in query blocks, attend over the selected keys where sparse_gqa_attn has a kernel.
+# Kill switches UNSLOTH_QWEN4_QSA_CHUNKED=0 / UNSLOTH_QWEN4_QSA_TOPK_SPARSE=0.
+_TOPK_SCORE_BYTES = 256 << 20
+_TOPK_REFERENCE = {}
+
+
+def _topk_reference(module, kind):
+    for cls in type(module).__mro__:
+        function = _TOPK_REFERENCE.get((cls.__name__, kind))
+        if function is not None:
+            return function
+    raise RuntimeError(f"Unsloth: no stock {kind} forward recorded for {type(module).__name__}")
+
+
+QWEN4_QSA_TOPK_STATS = {"chunked": 0, "sparse": 0, "reference": 0}
+
+
+def _qsa_chunked_enabled():
+    return os.environ.get("UNSLOTH_QWEN4_QSA_CHUNKED", "1") != "0"
+
+
+def _qsa_topk_sparse_enabled():
+    return os.environ.get("UNSLOTH_QWEN4_QSA_TOPK_SPARSE", "1") != "0"
+
+
+def _qsa_topk_rows(batch, seq, heads, groups):
+    """Query rows per scoring block; 0 = fits the budget, stock path."""
+    if not _qsa_chunked_enabled():
+        return 0
+    per_row = max(1, batch * heads * groups * 4)
+    if seq * per_row <= _TOPK_SCORE_BYTES:
+        return 0
+    return max(64, _TOPK_SCORE_BYTES // per_row)
+
+
+def _qsa_topk_select_rows(q, k, attention_mask, budget, group_size, head_dim, rows, select_topk_indices):
+    """Stock `select_compression_indices` over query row blocks; packed sequence starts need the full-length cummax."""
+    import math
+    attention_mask = torch.atleast_2d(attention_mask)
+    seq = q.shape[1]
+    counts = attention_mask[:, -(seq + 1):, None]
+    increments = counts.diff(dim=1)
+    query_counts = counts[:, 1:].masked_fill(increments == 0, 0)
+    sequence_starts = torch.where(increments > 1, query_counts - 1, 0).cummax(dim=1)[0]
+    first_group = sequence_starts // group_size
+    complete_groups = query_counts // group_size
+    candidates = torch.arange(k.shape[1], device=q.device)
+    offsets = torch.arange(group_size, device=q.device)
+    group_budget = budget // group_size
+    key_t = k.transpose(-1, -2).float().unsqueeze(1)
+    scale = math.sqrt(head_dim)
+    out = []
+    for start in range(0, seq, rows):
+        stop = min(seq, start + rows)
+        scores = torch.matmul(q[:, start:stop].float(), key_t)
+        scores = scores.relu().sum(dim=-2) / scale
+        invalid = (candidates < first_group[:, start:stop]) | (candidates >= complete_groups[:, start:stop])
+        scores = scores.masked_fill(invalid, float("-inf"))
+        groups = select_topk_indices(scores, group_budget)
+        del scores
+        indices = (groups[..., None] * group_size + offsets).flatten(-2).clamp_min(-1)
+        if indices.shape[-1] < budget:
+            indices = torch.nn.functional.pad(indices, (0, budget - indices.shape[-1]), value=-1)
+        tail = complete_groups[:, start:stop] * group_size + offsets[:-1]
+        indices = torch.cat((indices, tail.masked_fill(tail >= query_counts[:, start:stop], -1)), dim=-1)
+        out.append(
+            torch.searchsorted(attention_mask, indices.flatten(1), right=True, out_int32=True).reshape_as(indices)
+            - 1
+            + attention_mask[0, 0]
+        )
+    return torch.cat(out, dim=1)
+
+
+def qwen4_topk_indexer_forward(self, hidden_states, position_embeddings, attention_mask, cache=None, **kwargs):
+    # Compiler copies this source into its cache: use only `torch`, `self`, the arguments, the lazy imports.
+    import sys
+    from unsloth_zoo.temporary_patches.qwen4_exp import (
+        _topk_reference, _qsa_topk_rows, _qsa_topk_select_rows, QWEN4_QSA_TOPK_STATS,
+    )
+    reference = _topk_reference(self, "indexer")
+    batch_size, seq_length, _ = hidden_states.shape
+    groups_total = -(-seq_length // self.compress_ratio)
+    rows = 0 if cache is not None else _qsa_topk_rows(batch_size, seq_length, self.index_n_heads, groups_total)
+    modeling = sys.modules.get(reference.__module__)
+    if rows == 0 or modeling is None or not hasattr(modeling, "prepare_compression_groups"):
+        return reference(self, hidden_states, position_embeddings, attention_mask, cache=cache, **kwargs)
+    if not torch.compiler.is_compiling():
+        QWEN4_QSA_TOPK_STATS["chunked"] += 1
+    rope = modeling.apply_rotary_pos_emb
+    hidden_shape = (batch_size, seq_length, -1, self.index_head_dim)
+    group_size = self.compress_ratio
+    cos, sin = position_embeddings
+    qk = self.index_qk_proj(hidden_states)
+    q, k = torch.split(
+        qk, [self.index_n_heads * self.index_head_dim, self.index_kv_heads * self.index_head_dim], dim=-1
+    )
+    q = self.q_layernorm(q.reshape(*hidden_shape))
+    q = rope(q, cos=cos, sin=sin, unsqueeze_dim=2)
+    k = k.reshape(*hidden_shape).squeeze(2)
+    rope_dim = cos.shape[-1]
+    states = torch.cat((k, cos.expand(batch_size, -1, -1), sin.expand(batch_size, -1, -1)), dim=-1)
+    groups, _tail = modeling.prepare_compression_groups(states, attention_mask, group_size=group_size, tail=None)
+    keys, cos_groups, sin_groups = groups.split([self.index_head_dim, rope_dim, rope_dim], dim=-1)
+    k = self.k_layernorm(keys.float().mean(dim=2).to(k.dtype))
+    k = rope(k.unsqueeze(2), cos=cos_groups[:, :, 0], sin=sin_groups[:, :, 0], unsqueeze_dim=2).squeeze(2)
+    return _qsa_topk_select_rows(
+        q, k, attention_mask, self.token_budget, group_size, self.index_head_dim, rows, modeling.select_topk_indices
+    )
+
+
+@torch.compiler.disable
+def _qsa_topk_sparse_attend(query, key, value, topk_indices, scaling, backend=None):
+    from unsloth_zoo.sparse_attention import sparse_gqa_attn
+    QWEN4_QSA_TOPK_STATS["sparse_calls"] = QWEN4_QSA_TOPK_STATS.get("sparse_calls", 0) + 1
+    return sparse_gqa_attn(query, key, value, topk_indices, scaling, backend=backend)
+
+
+def _qsa_topk_sparse_ok(module, hidden_states, input_shape, kwargs):
+    """"auto" where sparse_gqa_attn has a kernel, else None (stock): the torch fallback is slower than dense SDPA."""
+    if (not _qsa_topk_sparse_enabled() or kwargs.get("output_attentions")
+            or getattr(module.config, "output_attentions", False)):
+        return None
+    if getattr(module.config, "_attn_implementation", "sdpa") not in ("sdpa", "eager"):
+        return None
+    if module.training and module.attention_dropout:
+        return None
+    from unsloth_zoo.sparse_attention import sparse_gqa_fast_path
+    point = hidden_states.new_empty(())
+    batch, seq = input_shape
+    config = module.config
+    query = point.expand(batch, config.num_attention_heads, seq, module.head_dim)
+    key = point.expand(batch, config.num_key_value_heads, seq, module.head_dim)
+    return "auto" if sparse_gqa_fast_path(query, key, key) else None
+
+
+def qwen4_topk_attention_forward(self, hidden_states, position_embeddings, attention_mask=None, cache=None, **kwargs):
+    # Compiler copies this source into its cache: use only `torch`, `self`, the arguments, the lazy imports.
+    from unsloth_zoo.temporary_patches.qwen4_exp import (
+        _topk_reference, _qsa_topk_sparse_ok, _qsa_topk_sparse_attend, QWEN4_QSA_TOPK_STATS,
+    )
+    import sys
+    reference = _topk_reference(self, "attention")
+    if cache is None:
+        cache = kwargs.pop("past_key_values", None)
+    input_shape = hidden_states.shape[:-1]
+    if (
+        cache is not None
+        or input_shape[-1] <= self.indexer.token_budget + self.indexer.compress_ratio
+        or (backend := _qsa_topk_sparse_ok(self, hidden_states, input_shape, kwargs)) is None
+    ):
+        if not torch.compiler.is_compiling():
+            QWEN4_QSA_TOPK_STATS["reference"] += 1
+        return reference(self, hidden_states, position_embeddings, attention_mask=attention_mask, cache=cache, **kwargs)
+    hidden_shape = (*input_shape, -1, self.head_dim)
+    query_states, gate = torch.chunk(self.q_proj(hidden_states).view(*input_shape, -1, self.head_dim * 2), 2, dim=-1)
+    gate = gate.reshape(*input_shape, -1)
+    query_states = self.q_norm(query_states.view(hidden_shape)).transpose(1, 2)
+    key_states = self.k_norm(self.k_proj(hidden_states).view(hidden_shape)).transpose(1, 2)
+    value_states = self.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
+    cos, sin = position_embeddings
+    rope = sys.modules[reference.__module__].apply_rotary_pos_emb
+    query_states, key_states = rope(query_states, key_states, cos, sin)
+    if query_states.dtype != value_states.dtype:
+        query_states = query_states.to(value_states.dtype)
+        key_states = key_states.to(value_states.dtype)
+    topk_indices = self.indexer(
+        hidden_states=hidden_states, position_embeddings=position_embeddings, attention_mask=attention_mask,
+        cache=None, **kwargs,
+    )
+    attn_output = _qsa_topk_sparse_attend(
+        query_states, key_states, value_states, topk_indices, self.scaling, None if backend == "auto" else backend
+    )
+    if not torch.compiler.is_compiling():
+        QWEN4_QSA_TOPK_STATS["sparse"] += 1
+    attn_output = attn_output.reshape(*input_shape, -1).contiguous()
+    attn_output = (attn_output * torch.sigmoid(gate)).to(value_states.dtype)
+    return self.o_proj(attn_output), None
+
+
+def _topk_forward_matches(function, markers):
+    import inspect
+    try:
+        source = inspect.getsource(inspect.unwrap(function))
+    except (OSError, TypeError, ValueError):
+        return False
+    return all(m in source for m in markers)
+
+
+_TOPK_INDEXER_MARKERS = (
+    "prepare_compression_groups(states, attention_mask, group_size=group_size, tail=tail)",
+    "scores = torch.matmul(q.float(), k.transpose(-1, -2).float().unsqueeze(1))",
+    "scores = scores.relu().sum(dim=-2) / math.sqrt(self.index_head_dim)",
+    "return select_compression_indices(scores, attention_mask, self.token_budget, group_size=group_size)",
+)
+_TOPK_ATTENTION_MARKERS = (
+    "self.indexer(", "torch.chunk(", "self.head_dim * 2", "self.q_norm(", "self.k_norm(",
+    "apply_rotary_pos_emb(query_states, key_states, cos, sin)", "build_attention_mask_from_topk(",
+    "torch.sigmoid(gate)", "self.o_proj(",
+)
+
+
+def _patch_qwen4_topk_qsa(modeling, prefix):
+    select = getattr(modeling, "select_compression_indices", None)
+    if select is None or not hasattr(modeling, "select_topk_indices"):
+        return
+    if not _topk_forward_matches(select, ("counts.diff(dim=1)", "cummax(dim=1)", "select_topk_indices(scores, group_budget)",
+                                          "torch.searchsorted(attention_mask, indices.flatten(1), right=True, out_int32=True)")):
+        return
+    for suffix, name, wanted, markers in (
+        ("indexer", f"{prefix}TextQSAIndexer", qwen4_topk_indexer_forward, _TOPK_INDEXER_MARKERS),
+        ("attention", f"{prefix}TextAttention", qwen4_topk_attention_forward, _TOPK_ATTENTION_MARKERS),
+    ):
+        cls = getattr(modeling, name, None)
+        if cls is None or cls.forward is wanted:
+            continue
+        if not _is_transformers_indexer_forward(cls.forward) or not _topk_forward_matches(cls.forward, markers):
+            continue
+        try:
+            _TOPK_REFERENCE[(name, suffix)] = cls.forward
+            cls.forward = wanted
+        except Exception as e:
+            if UNSLOTH_ENABLE_LOGGING:
+                logger.warning(f"Unsloth: Could not patch {name}.forward for chunked QSA: {e}")
+
+
 def _patch_qwen4_exp_rest(modeling, prefix="Qwen4Exp"):
     global _reference_attention_forward, _reference_ple_forward, _reference_qwen4_moe_ple_forward
     moe = prefix == "Qwen4Moe"
     indexer_cls = getattr(modeling, f"{prefix}TextQSAIndexer", None)
     # qwen4_moe ships (5.26) with the top-k indexer only.
     topk_indexer = moe or _indexer_selects_topk(modeling)
+    if topk_indexer:
+        _patch_qwen4_topk_qsa(modeling, prefix)
     if indexer_cls is not None and not topk_indexer:
         # The kill switch drops the fast within-budget path but keeps the filled-slot guard.
         wanted = qwen4_exp_qsa_indexer_forward if _fast_qsa_enabled() else qwen4_exp_qsa_indexer_forward_guarded
