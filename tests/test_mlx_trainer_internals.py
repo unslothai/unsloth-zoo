@@ -2285,6 +2285,28 @@ def test_text_pretokenized_create_batches_preserves_input_ids():
     assert labels is None
 
 
+@pytest.mark.parametrize("column", ["input_ids", "text"])
+def test_text_eval_batches_score_the_remainder_rows(column):
+    from unsloth_zoo.mlx.utils import create_batches
+
+    rows_ids = [list(range(1, length + 1)) for length in (2, 3, 4, 5, 6)]
+    dataset = [{column: ids if column == "input_ids" else " ".join(map(str, ids))} for ids in rows_ids]
+
+    def row_lengths(batch_size, rows=dataset, **kwargs):
+        batches = create_batches(
+            dataset=rows, tokenizer=_StreamingTextTokenizer(), batch_size=batch_size,
+            max_seq_length=64, completion_only_loss=False, **kwargs,
+        )
+        return sorted(sorted(batch[1][:, 1].tolist()) for batch in batches)
+
+    # Training keeps mlx-lm's full batches; eval ("empty" padding) scores the longest rows too.
+    assert row_lengths(2) == [[2, 3], [4, 5]]
+    assert row_lengths(2, distributed_pad_mode="empty") == [[2, 3], [4, 5], [6]]
+    assert row_lengths(4, rows=dataset[:3], distributed_pad_mode="empty") == [[2, 3, 4]]
+    with pytest.raises(ValueError, match="at least batch_size=4"):
+        row_lengths(4, rows=dataset[:3])
+
+
 def test_text_pretokenized_rejects_mixed_raw_rows():
     from unsloth_zoo.mlx.utils import create_batches
 
