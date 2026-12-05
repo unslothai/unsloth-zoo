@@ -1366,10 +1366,8 @@ def _import_reference(model, recurrent):
 
 
 def _plain_reference(fn):
-    """The pure-torch function behind transformers' reference. From transformers 5.2x it is a kernels hub ``Func``
-    module whose forward calls a dispatcher that prefers fla, and fla's entry point is this module's patch: calling
-    it from the patch recursed forever. The dispatcher is a functools.wraps of the torch function, so unwrap it.
-    None when no plain function is reachable (the caller tries the next model)."""
+    """The pure-torch function behind transformers' reference, or None. With kernels >= 0.16 the reference is a hub
+    ``Func`` module calling a fla-first dispatcher, and fla's entry is our patch: calling it recursed forever."""
     try:
         import torch
         if isinstance(fn, torch.nn.Module):
@@ -1503,7 +1501,8 @@ def _make_rocm_fp32_chunk_gated_delta_rule(original):
     """float32 on a ROCm gfx11 GPU -> torch reference; everything else -> ``original``, untouched."""
     signature = inspect.signature(original)
 
-    @functools.wraps(original)
+    # updated=(): a copied fla disable marker makes torch < 2.11 disable() run fla, not this wrapper.
+    @functools.wraps(original, updated = ())
     def chunk_gated_delta_rule(*args, **kwargs):
         try:
             a = signature.bind(*args, **kwargs).arguments
@@ -1522,8 +1521,6 @@ def _make_rocm_fp32_chunk_gated_delta_rule(original):
         return _rocm_fp32_chunk_gated_delta_rule(**a, **extra)
 
     setattr(chunk_gated_delta_rule, _ROCM_FP32_MARK, "torch")
-    # functools.wraps copied the CPU mark; if kept, _install_cpu_torch_path skips the CPU route.
-    chunk_gated_delta_rule.__dict__.pop(_CPU_TORCH_MARK, None)
     return chunk_gated_delta_rule
 
 

@@ -250,8 +250,7 @@ def test_per_call_check_is_false_off_rocm(monkeypatch):
 
 
 def _kernels_hub_func(dispatch):
-    """transformers >= 5.2x shape of torch_chunk_gated_delta_rule: a kernels hub ``Func`` module whose forward calls
-    a functools.wraps dispatcher (kernels/_internals/layer/layer.py::_create_func_module)."""
+    """kernels >= 0.16 ``_create_func_module``: a ``Func`` module whose forward calls the hub dispatcher."""
 
     def make(func):
         class Func(torch.nn.Module):
@@ -264,9 +263,7 @@ def _kernels_hub_func(dispatch):
 
 
 def test_reference_behind_a_kernels_hub_func_does_not_recurse(monkeypatch):
-    """The dispatcher prefers fla, whose entry point is the patch: resolving the reference to the Func module made
-    float32 on gfx11 recurse forever (RecursionError on AMD gfx1151, transformers 5.26). It must reach the torch
-    function the dispatcher wraps."""
+    """The dispatcher prefers fla, whose entry is the patch: the Func as reference recursed (gfx1151, transformers 5.26)."""
     import functools
 
     package, chunk, modeling, calls = _install_fake_fla(monkeypatch)
@@ -297,3 +294,25 @@ def test_reference_behind_a_kernels_hub_func_does_not_recurse(monkeypatch):
     assert torch_calls == [torch.float32]
     torch.testing.assert_close(o, (v * 2).float())
     assert fla_vendor._rocm_fp32_state["reference"] is torch_chunk_gated_delta_rule
+
+
+def test_rocm_wrapper_survives_fla_compiler_disable(monkeypatch):
+    """fla's entry is torch.compiler.disable'd. torch < 2.11's disable follows a copied _torchdynamo_orig_callable
+    (no _torchdynamo_wrapper_id check) and ran fla instead of the wrapper: float32 on gfx11 hit the faulting kernels."""
+    package, chunk, modeling, calls = _install_fake_fla(monkeypatch)
+    disabled = torch.compiler.disable(package.chunk_gated_delta_rule)
+    package.chunk_gated_delta_rule = chunk.chunk_gated_delta_rule = modeling.chunk_gated_delta_rule = disabled
+    assert fla_vendor._install_rocm_fp32_torch_path(_fake_torch(True, ["gfx1151"])) is True
+    wrapped = package.chunk_gated_delta_rule
+    target = wrapped
+    while getattr(target, "_torchdynamo_orig_callable", None) is not None:
+        target = target._torchdynamo_orig_callable
+    assert getattr(target, fla_vendor._ROCM_FP32_MARK, None) == "torch"
+    monkeypatch.setattr(
+        fla_vendor, "_rocm_fp32_on_faulting_gpu",
+        lambda *ts: any(isinstance(t, torch.Tensor) and t.dtype == torch.float32 for t in ts),
+    )
+    monkeypatch.setattr(fla_vendor, "_rocm_fp32_chunk_gated_delta_rule", lambda *a, **k: "torch")
+    q, k, v, g, beta = _inputs(1, 4, 2, 2, 8, 8)
+    assert target(q, k, v, g = g, beta = beta) == "torch"
+    assert wrapped(q, k, v, g = g, beta = beta) == "torch"
