@@ -46,7 +46,10 @@ def host(monkeypatch, tmp_path):
     system.write_text("")
     state = {"bundled": str(bundled), "bundled_ver": "13.3", "system": str(system), "system_ver": "13.1",
              "flashinfer": True, "hip": None, "cuda": "13.0", "get_ptxas": True, "calls": 0}
-    monkeypatch.delenv(ENV, raising = False)
+    # setenv first so monkeypatch records the variable's original state: a bare delenv of an unset name records
+    # nothing, and the pin written straight to os.environ below would leak into later tests in the worker.
+    monkeypatch.setenv(ENV, "")
+    monkeypatch.delenv(ENV)
 
     real_find_spec = importlib.util.find_spec
     def find_spec(name, *a, **k):
