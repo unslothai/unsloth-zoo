@@ -43,6 +43,12 @@ a row records the experts it was routed to. That forward is the one pi_old comes
 no-grad old logprob forward, or the first policy forward when pi_old is taken from it), so the later
 forwards of that row (num_iterations > 1, later minibatches) replay them. Rows R3 has rollout routes
 for keep those.
+
+Looped models (Inkling-2 style, `loop_num_passes` > 1, the same decoder layers and routers run once per
+pass): R2 records and replays each visit of a looped layer on its own (visit v of layer i is row
+v * num_layers + i), counting the visits of every decoder forward; a checkpoint recompute finds its visit by the
+router input it reproduces. R3 stays off there: vLLM's routed experts capture keeps one row per layer, so the
+passes would overwrite each other.
 """
 
 __all__ = [
@@ -247,9 +253,10 @@ def _loop_passes(config):
 
 def _warn_looped(passes):
     warnings.warn(
-        f"Unsloth: MoE routing replay is off for this looped model (loop_num_passes = {passes}): it keys "
-        "routes by layer, and every pass reuses the same layers and routers, so the passes' routes would "
-        "overwrite each other.",
+        f"Unsloth: rollout routing replay ({ROUTING_REPLAY_ENV}) is off for this looped model (loop_num_passes = "
+        f"{passes}): vLLM's routed experts capture keeps one row per layer, and every pass reuses the same layers "
+        f"and routers, so the passes' routes would overwrite each other. Old-policy replay ({ROUTING_REPLAY_R2_ENV}=1) "
+        "records every pass on its own and stays available.",
         stacklevel = 3,
     )
 
@@ -352,6 +359,11 @@ class _ReplayState:
         self.r2_generating = False
         self.num_layers = None
         self.moe_layers = ()
+        # Looped models: passes over the looped layers, and router calls of each layer in the current forward.
+        self.passes = 1
+        self.visits = {}
+        # Rollout routes (R3) are not recorded (a looped model: vLLM cannot tell its passes apart).
+        self.r3_off = False
 
 
 _STATE = _ReplayState()
@@ -779,6 +791,8 @@ def wrap_vllm_generate(llm):
         except Exception as error:
             warnings.warn(f"Unsloth: routing replay could not set routed_experts_prompt_start: {error}")
         outputs = generate(*args, **kwargs)
+        if _STATE.r3_off:
+            return outputs
         try:
             outputs_list = outputs if isinstance(outputs, (list, tuple)) else [outputs]
             record_routed_experts(outputs_list, prompt_starts = _prompt_starts(args, kwargs, len(outputs_list)))
@@ -928,9 +942,11 @@ def _r2_store_forward():
     ids, position_ids, attention_mask, segments = meta
     rows, T = ids.shape
     k = next(iter(capture.values())).shape[-1]
-    full = torch.full((rows * T, _STATE.num_layers, k), -1, dtype = torch.int16)
+    # Looped models: one row per visit of every layer (v * num_layers + layer).
+    width = _STATE.num_layers * _STATE.passes
+    full = torch.full((rows * T, width, k), -1, dtype = torch.int16)
     for layer_index, routed in capture.items():
-        if layer_index < _STATE.num_layers and routed.shape == (rows * T, k):
+        if layer_index < width and routed.shape == (rows * T, k):
             full[:, layer_index] = routed.to("cpu", torch.int16)
     full = full.numpy().copy()  # numpy: forwards under inference_mode make inference tensors
     pad = _STATE.pad_token_id
@@ -982,6 +998,8 @@ def _decoder_pre_hook(module, args, kwargs, parent_input_ids = (), moe_layers = 
     _count("forwards")
     _STATE.forwarded_since_record = True
     _STATE.in_forward = True
+    if _STATE.passes > 1:
+        _STATE.visits = {}
     _STATE.record = None
     if torch.is_grad_enabled() and _uses_checkpointing(module):
         if _STATE.recomputed:
@@ -1148,7 +1166,10 @@ def _natural_fake(ids2):
 
 
 def _pick_recorded(layer_index, ids2, signature, layer_input):
-    candidates = [r[layer_index] for r in _STATE.pending if layer_index in r and r[layer_index][1].shape == ids2.shape]
+    # A recompute does not know which visit of a looped layer it replays: every visit is a candidate, told apart
+    # by its natural routing, layer input addresses and router input signature like separate forwards.
+    keys = _visit_keys(layer_index)
+    candidates = [r[key] for r in _STATE.pending for key in keys if key in r and r[key][1].shape == ids2.shape]
     if not candidates:
         # No replay: recompute as it ran; non-reentrant checkpoint rejects extra saved tensors.
         return _NATURAL
@@ -1402,9 +1423,10 @@ def _compact_ids(forced):
 
 def _router_hook(layer_index, compact = None):
     # compact: (MoE index, MoE layer count) for mixed dense/MoE; vLLM 0.21 skips dense layers.
-    def hook(module, args, output):
+    def hook(module, args, output, key = layer_index):
+        # key: this call's row, layer_index or, for a later visit of a looped layer, visit * num_layers + layer_index.
         replay = _STATE.current
-        row = layer_index
+        row = key
         if compact is not None and replay is not None and replay.dim() == 3 and replay.shape[1] == compact[1]:
             row = compact[0]
         positions = _split_router_output(output)
@@ -1524,7 +1546,7 @@ def _router_hook(layer_index, compact = None):
             if _STATE.record is not None:
                 _STATE.has_pending = True
                 # A copy: the output ids may alias forced, and MoE blocks can reuse them in place.
-                _STATE.record[layer_index] = (
+                _STATE.record[key] = (
                     _fingerprint(ids2), _compact_ids(forced), valid, signature, layer_input, rollout_weights,
                 )
         else:
@@ -1533,7 +1555,7 @@ def _router_hook(layer_index, compact = None):
             forced = torch.where(valid, forced, ids2.long())
             if mirror:
                 # Recorded too, else an identical replayed forward would donate its forced experts.
-                _STATE.record[layer_index] = (
+                _STATE.record[key] = (
                     _fingerprint(ids2), _compact_ids(forced), valid, signature, layer_input, None,
                 )
         new_weights = _reweight(formula, module, logits2, forced)
@@ -1575,17 +1597,36 @@ def _router_hook(layer_index, compact = None):
         return tuple(output)
 
     def hook_with_r2(module, args, output):
-        result = hook(module, args, output)
+        key = layer_index
+        if _STATE.passes > 1:
+            # Outside a forward (a checkpoint recompute) the visit is unknown: no row, the recompute picks it.
+            key = _visit_key(layer_index) if _STATE.in_forward else (_STATE.num_layers or 0) * _STATE.passes
+        result = hook(module, args, output, key)
         if _STATE.r2_capture is not None and _STATE.in_forward:
             # R2: the experts this forward without grad routed to (forced or natural).
             routed = output if result is None else result
             positions = _split_router_output(routed)
             if positions is not None:
                 ids = routed[positions[2]]
-                _STATE.r2_capture[layer_index] = ids.detach().reshape(-1, ids.shape[-1])
+                _STATE.r2_capture[key] = ids.detach().reshape(-1, ids.shape[-1])
         return result
 
     return hook_with_r2
+
+
+def _visit_key(layer_index):
+    """Row of this router call in a looped model's forward: visit * num_layers + layer_index. A call past the last
+    pass (no row for it) gets an out of range row, so it keeps its natural routing and records nothing usable."""
+    visit = _STATE.visits.get(layer_index, 0)
+    _STATE.visits[layer_index] = visit + 1
+    return visit * (_STATE.num_layers or 0) + layer_index
+
+
+def _visit_keys(layer_index):
+    """Rows of every visit of `layer_index` (one row unless looped)."""
+    if _STATE.passes <= 1 or not _STATE.num_layers:
+        return (layer_index,)
+    return tuple(v * _STATE.num_layers + layer_index for v in range(_STATE.passes))
 
 
 def _input_addresses(tensors):
@@ -1737,8 +1778,10 @@ def install_routing_replay(model, llm = None, tokenizer = None):
         return 0
     passes = max(_loop_passes(getattr(m, "config", None)) for m in (model, getattr(model, "get_base_model", lambda: None)()))
     if passes > 1:
-        _warn_looped(passes)
-        return 0
+        if routing_replay_requested():
+            _warn_looped(passes)
+        if not old_policy_replay_requested():
+            return 0
     if llm is not None:
         wrap_vllm_generate(llm)
     if tokenizer is not None:
@@ -1768,6 +1811,9 @@ def install_routing_replay(model, llm = None, tokenizer = None):
     dense = len(moe_layers) < len(decoder.layers)
     _STATE.num_layers = len(decoder.layers)
     _STATE.moe_layers = tuple(moe_layers)
+    _STATE.passes = passes
+    _STATE.visits = {}
+    _STATE.r3_off = passes > 1
     _STATE.r2_on = old_policy_replay_requested()
     for layer_index, module in routers:
         compact = (moe_layers.index(layer_index), len(moe_layers)) if dense else None
@@ -1802,9 +1848,10 @@ def install_routing_replay(model, llm = None, tokenizer = None):
     decoder.register_forward_hook(_decoder_post_hook, always_call = True)
     model._unsloth_routing_replay_installed = True
     kinds = []
-    if routing_replay_requested():
+    if routing_replay_requested() and passes == 1:
         kinds.append("rollout ids and weights" if _VLLM_WEIGHTS_PACKED else "rollout ids")
     if _STATE.r2_on:
         kinds.append("old-policy routes (R2)")
-    print(f"Unsloth: MoE routing replay is on for {len(routers)} routers ({', '.join(kinds)}).")
+    looped = f", each of {passes} loop passes on its own" if passes > 1 else ""
+    print(f"Unsloth: MoE routing replay is on for {len(routers)} routers ({', '.join(kinds)}{looped}).")
     return len(routers)
