@@ -1389,7 +1389,7 @@ class FastCPUModel:
         from . import runtime as _runtime
         _runtime.apply_cpu_security_patches()
         if auto_dtype:
-            dtype = model.dtype
+            dtype = _model_dtype(model)
             if dtype == torch.float16 and not use_4bit:
                 dtype = _resolve_dtype(torch.float16)
                 model = model.to(dtype)
@@ -1600,10 +1600,10 @@ class FastCPUModel:
         peft_model = get_peft_model(model, config)
         _frozen_bf16_for(peft_model, training = True)  # after PEFT froze the base weights
         if lora_dtype is not None:
-            weights = next((p for p in model.parameters() if p.is_floating_point()), None)
-            if weights is None or weights.dtype != lora_dtype:
+            model_dtype = _model_dtype(model)
+            if model_dtype != lora_dtype:
                 _print(f"lora_dtype = {lora_dtype} needs a model loaded in that dtype (it is "
-                       f"{getattr(weights, 'dtype', None)}), keeping float32 adapters.")
+                       f"{model_dtype}), keeping float32 adapters.")
             else:
                 _cast_lora_adapters(peft_model, lora_dtype)
                 # The trainer upcasts them again if its optimizer cannot round stochastically.
@@ -1955,10 +1955,15 @@ def _dequantized_fp8_table(weight, scale):
     return weight.detach().to(scale.dtype).mul_(scale.detach())
 
 
+def _is_low_bit_float(dtype):
+    return "float8_" in str(dtype) or "float4_" in str(dtype)
+
+
 def _model_dtype(model):
-    """model.dtype skipping scaled fp8 tables (an fp8 embed_tokens is the first floating parameter)."""
+    """model.dtype skipping scaled fp8 tables and float8 / float4 storage (an fp8 embed_tokens comes first)."""
     tables = {id(t) for m in model.modules() if (table := _scaled_fp8_table(m)) is not None for t in table}
-    return next((p.dtype for p in model.parameters() if p.is_floating_point() and id(p) not in tables),
+    return next((p.dtype for p in model.parameters()
+                 if p.is_floating_point() and id(p) not in tables and not _is_low_bit_float(p.dtype)),
                 getattr(model, "dtype", None))
 
 
