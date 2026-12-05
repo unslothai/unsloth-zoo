@@ -359,10 +359,9 @@ class _ReplayState:
         self.r2_generating = False
         self.num_layers = None
         self.moe_layers = ()
-        # Looped models: passes over the looped layers, and router calls of each layer in the current forward.
+        # Looped models: loop passes, and router calls per layer in the current forward.
         self.passes = 1
         self.visits = {}
-        # Rollout routes (R3) are not recorded (a looped model: vLLM cannot tell its passes apart).
         self.r3_off = False
 
 
@@ -942,7 +941,6 @@ def _r2_store_forward():
     ids, position_ids, attention_mask, segments = meta
     rows, T = ids.shape
     k = next(iter(capture.values())).shape[-1]
-    # Looped models: one row per visit of every layer (v * num_layers + layer).
     width = _STATE.num_layers * _STATE.passes
     full = torch.full((rows * T, width, k), -1, dtype = torch.int16)
     for layer_index, routed in capture.items():
@@ -1166,8 +1164,7 @@ def _natural_fake(ids2):
 
 
 def _pick_recorded(layer_index, ids2, signature, layer_input):
-    # A recompute does not know which visit of a looped layer it replays: every visit is a candidate, told apart
-    # by its natural routing, layer input addresses and router input signature like separate forwards.
+    # A recompute does not know its loop visit: every visit is a candidate, matched like separate forwards.
     keys = _visit_keys(layer_index)
     candidates = [r[key] for r in _STATE.pending for key in keys if key in r and r[key][1].shape == ids2.shape]
     if not candidates:
@@ -1424,7 +1421,6 @@ def _compact_ids(forced):
 def _router_hook(layer_index, compact = None):
     # compact: (MoE index, MoE layer count) for mixed dense/MoE; vLLM 0.21 skips dense layers.
     def hook(module, args, output, key = layer_index):
-        # key: this call's row, layer_index or, for a later visit of a looped layer, visit * num_layers + layer_index.
         replay = _STATE.current
         row = key
         if compact is not None and replay is not None and replay.dim() == 3 and replay.shape[1] == compact[1]:
@@ -1615,15 +1611,13 @@ def _router_hook(layer_index, compact = None):
 
 
 def _visit_key(layer_index):
-    """Row of this router call in a looped model's forward: visit * num_layers + layer_index. A call past the last
-    pass (no row for it) gets an out of range row, so it keeps its natural routing and records nothing usable."""
+    # A call past the last pass gets an out of range row: natural routing, never replayed.
     visit = _STATE.visits.get(layer_index, 0)
     _STATE.visits[layer_index] = visit + 1
     return visit * (_STATE.num_layers or 0) + layer_index
 
 
 def _visit_keys(layer_index):
-    """Rows of every visit of `layer_index` (one row unless looped)."""
     if _STATE.passes <= 1 or not _STATE.num_layers:
         return (layer_index,)
     return tuple(v * _STATE.num_layers + layer_index for v in range(_STATE.passes))
