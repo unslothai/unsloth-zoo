@@ -140,10 +140,3 @@ def test_kill_switches_keep_stock(patched, monkeypatch):
     assert zoo.QWEN4_QSA_TOPK_STATS["sparse"] == before["sparse"]
     assert zoo.QWEN4_QSA_TOPK_STATS["reference"] == before["reference"] + 1
 
-
-def test_dense_scores_threshold_matches_the_t4_math_path():
-    # T4 (no fused SDPA kernel for head_dim 256): stock attention at 8K tokens allocates 16 x 8192^2 fp32 scores
-    # (4 GiB) per tensor; 4K stays dense, 8K goes to the chunked sparse path.
-    heads = 16
-    assert 1 * heads * 4096 * 4096 * 4 <= zoo._DENSE_SCORE_BYTES
-    assert 1 * heads * 8192 * 8192 * 4 > zoo._DENSE_SCORE_BYTES

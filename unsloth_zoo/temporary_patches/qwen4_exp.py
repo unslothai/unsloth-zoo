@@ -888,16 +888,11 @@ def _qsa_topk_sparse_attend(query, key, value, topk_indices, scaling, backend=No
     return sparse_gqa_attn(query, key, value, topk_indices, scaling, backend=backend)
 
 
-# Dense QSA attention through SDPA with a mask: where no fused kernel takes head_dim 256 (T4 / sm75) SDPA runs its
-# math path, which holds [b, heads, s, s] fp32 scores (4 GiB per tensor at 8K tokens on Qwen4-35B-A3B). Past this
-# size the chunked torch sparse path (O(s * budget) memory) replaces it even without a sparse kernel.
-_DENSE_SCORE_BYTES = 1 << 30
-
 
 def _qsa_topk_sparse_ok(module, hidden_states, input_shape, kwargs):
-    """None: keep the stock dense path. Else the sparse_gqa_attn backend: "auto" where a sparse kernel exists (probes
-    carry the real shapes, nothing allocated), "torch" on a GPU without one once dense scores would pass
-    _DENSE_SCORE_BYTES."""
+    """None: keep the stock dense path. "auto" where sparse_gqa_attn has a kernel (probes carry the real shapes,
+    nothing allocated). No kernel (T4 / sm75, CPU): stock, since the chunked torch path measured 3.5-4x slower than
+    dense SDPA per Qwen4-35B-A3B step at 8K on a T4, at the same peak."""
     if not _qsa_topk_sparse_enabled() or kwargs.get("output_attentions"):
         return None
     if getattr(module.config, "_attn_implementation", "sdpa") not in ("sdpa", "eager"):
@@ -910,11 +905,7 @@ def _qsa_topk_sparse_ok(module, hidden_states, input_shape, kwargs):
     config = module.config
     query = point.expand(batch, config.num_attention_heads, seq, module.head_dim)
     key = point.expand(batch, config.num_key_value_heads, seq, module.head_dim)
-    if sparse_gqa_fast_path(query, key, key):
-        return "auto"
-    if hidden_states.is_cuda and batch * config.num_attention_heads * seq * seq * 4 > _DENSE_SCORE_BYTES:
-        return "torch"
-    return None
+    return "auto" if sparse_gqa_fast_path(query, key, key) else None
 
 
 def qwen4_topk_attention_forward(self, hidden_states, position_embeddings, attention_mask=None, cache=None, **kwargs):
