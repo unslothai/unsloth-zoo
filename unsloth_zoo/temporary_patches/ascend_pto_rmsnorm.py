@@ -22,7 +22,7 @@ from functools import wraps
 
 import torch
 
-from .common import TEMPORARY_PATCHES
+from . import common
 from .utils import patch_function
 
 __all__ = ["patch_qwen3_pto_rmsnorm"]
@@ -31,6 +31,11 @@ __all__ = ["patch_qwen3_pto_rmsnorm"]
 def patch_qwen3_pto_rmsnorm(phase = "post_compile"):
     # Zoo can replace the modeling class during compilation. Patch the class that the loader will instantiate.
     if phase != "post_compile" or os.environ.get("UNSLOTH_PTO_RMSNORM") != "1":
+        return
+    # The PTO kernel rounds the normalized activation to BF16 before multiplying by the weight.
+    # Compiled Inductor forwards can fuse this rounding away.
+    if (os.environ.get("UNSLOTH_COMPILE_DISABLE") != "1" or not common.UNSLOTH_COMPILE_DISABLE
+            or common.UNSLOTH_COMPILE_DISABLE_PARTIAL):
         return
     from unsloth_zoo.device_type import DEVICE_TYPE
     if DEVICE_TYPE != "npu":
@@ -59,13 +64,13 @@ def patch_qwen3_pto_rmsnorm(phase = "post_compile"):
     @wraps(original)
     def forward(self, hidden_states):
         if (
-            type(self) is target and not self.training and not torch.is_grad_enabled()
+            not torch.compiler.is_compiling() and type(self) is target
+            and not self.training and not torch.is_grad_enabled()
             and type(hidden_states) is torch.Tensor and hidden_states.device.type == "npu"
             and hidden_states.dtype == torch.bfloat16 and hidden_states.ndim > 0
             and hidden_states.shape[-1] == 2048
             and type(self.weight) in (torch.Tensor, torch.nn.Parameter)
             and self.weight.dtype == torch.bfloat16 and not self.weight.requires_grad
-            and not torch.compiler.is_compiling()
         ):
             result = rms_norm(hidden_states, self.weight, self.variance_epsilon)
             if result is not None:
@@ -76,4 +81,4 @@ def patch_qwen3_pto_rmsnorm(phase = "post_compile"):
     patch_function(target, "forward", forward, store_original = False)
 
 
-TEMPORARY_PATCHES.append(patch_qwen3_pto_rmsnorm)
+common.TEMPORARY_PATCHES.append(patch_qwen3_pto_rmsnorm)

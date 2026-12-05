@@ -11,7 +11,7 @@ from transformers.models.qwen3 import modeling_qwen3
 
 from unsloth_zoo import device_type
 from unsloth_zoo.temporary_patches.ascend_pto_rmsnorm import patch_qwen3_pto_rmsnorm
-from unsloth_zoo.temporary_patches.common import TEMPORARY_PATCHES
+from unsloth_zoo.temporary_patches import common
 
 
 @pytest.fixture
@@ -22,6 +22,9 @@ def configured(monkeypatch):
 
     monkeypatch.setattr(modeling_qwen3, "Qwen3RMSNorm", IsolatedNorm)
     monkeypatch.setenv("UNSLOTH_PTO_RMSNORM", "1")
+    monkeypatch.setenv("UNSLOTH_COMPILE_DISABLE", "1")
+    monkeypatch.setattr(common, "UNSLOTH_COMPILE_DISABLE", True)
+    monkeypatch.setattr(common, "UNSLOTH_COMPILE_DISABLE_PARTIAL", False)
     monkeypatch.setattr(device_type, "DEVICE_TYPE", "npu")
     native = Mock(side_effect = AssertionError("unexpected native call"))
     monkeypatch.setitem(sys.modules, "unsloth_pto_rmsnorm", SimpleNamespace(rms_norm = native))
@@ -31,7 +34,7 @@ def configured(monkeypatch):
 def test_registry_and_phase(configured):
     norm, _ = configured
     original = norm.forward
-    assert patch_qwen3_pto_rmsnorm in TEMPORARY_PATCHES
+    assert patch_qwen3_pto_rmsnorm in common.TEMPORARY_PATCHES
     patch_qwen3_pto_rmsnorm(phase = "pre_compile")
     assert norm.forward is original
     patch_qwen3_pto_rmsnorm(phase = "post_compile")
@@ -39,6 +42,20 @@ def test_registry_and_phase(configured):
     assert installed is not original
     patch_qwen3_pto_rmsnorm(phase = "post_compile")
     assert norm.forward is installed
+
+
+@pytest.mark.parametrize("flag,disabled,partial", [
+    ("0", False, False), ("0", True, False), ("1", False, False),
+    ("partial", True, True), ("1", True, True),
+])
+def test_compiled_and_partial_modes_preserve_class(configured, monkeypatch, flag, disabled, partial):
+    norm, _ = configured
+    original = norm.forward
+    monkeypatch.setenv("UNSLOTH_COMPILE_DISABLE", flag)
+    monkeypatch.setattr(common, "UNSLOTH_COMPILE_DISABLE", disabled)
+    monkeypatch.setattr(common, "UNSLOTH_COMPILE_DISABLE_PARTIAL", partial)
+    patch_qwen3_pto_rmsnorm()
+    assert norm.forward is original
 
 
 @pytest.mark.parametrize("device", ["cuda", "hip", "mlx", "cpu", "xpu"])
@@ -113,6 +130,9 @@ def test_simulated_npu_dispatch(configured, monkeypatch):
         m.requires_grad_(False)
         assert torch.equal(m(single_precision), float_expected)
         assert torch.equal(narrow(qk), qk_expected)
+        with monkeypatch.context() as tracing:
+            tracing.setattr(torch.compiler, "is_compiling", lambda: True)
+            assert torch.equal(m(x), expected)
         native.assert_not_called()
         native.side_effect = None
         native.return_value = None
@@ -123,3 +143,15 @@ def test_simulated_npu_dispatch(configured, monkeypatch):
         native.side_effect = RuntimeError("submitted")
         with pytest.raises(RuntimeError, match = "submitted"):
             m(x)
+
+
+def test_external_compile_uses_original_forward(configured):
+    norm, native = configured
+    m = norm(2048).to(torch.bfloat16).eval().requires_grad_(False)
+    x = torch.ones(2, 2048, dtype = torch.bfloat16)
+    with torch.inference_mode():
+        expected = m(x)
+        patch_qwen3_pto_rmsnorm()
+        compiled = torch.compile(m, backend = "eager", fullgraph = True)
+        assert torch.equal(compiled(x), expected)
+    native.assert_not_called()

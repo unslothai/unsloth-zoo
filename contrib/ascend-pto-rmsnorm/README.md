@@ -28,10 +28,18 @@ zero storage offset and 32-byte alignment. The last dimension is 2048, with
 1 through 98,304 rows, a frozen 2048-element weight, and positive epsilon up to
 0.001. Call with gradient recording disabled. Device submission failures propagate.
 
-With the optional wheel installed, set `UNSLOTH_PTO_RMSNORM=1` before importing
-Unsloth. Load Qwen3 using `FastModel.from_pretrained` as usual and run the
-frozen model under `torch.inference_mode()`. Zoo selects the operator for
-eligible Qwen3 RMSNorm calls. Omit the setting to use the existing implementation.
+For Qwen3 inference already running in eager mode, set both variables before
+importing Unsloth:
+
+```bash
+export UNSLOTH_COMPILE_DISABLE=1
+export UNSLOTH_PTO_RMSNORM=1
+```
+
+Load the frozen model with `FastModel.from_pretrained`, use `model.eval()`, and
+make the inference call inside `torch.inference_mode()`. The optional operator
+overrides eligible RMSNorm calls. Compiled inference uses the original forward
+because the compiler can fuse the BF16 rounding with the weight multiplication.
 
 To exercise the installed wheel on the supported device, run
 `python -m pytest --import-mode=importlib -q contrib/ascend-pto-rmsnorm/tests`
