@@ -247,3 +247,53 @@ def test_per_call_check_is_false_off_rocm(monkeypatch):
     monkeypatch.setattr(torch.version, "hip", None, raising = False)
     x = torch.zeros(2, dtype = torch.float32)
     assert fla_vendor._rocm_fp32_on_faulting_gpu(x, x, x) is False
+
+
+def _kernels_hub_func(dispatch):
+    """transformers >= 5.2x shape of torch_chunk_gated_delta_rule: a kernels hub ``Func`` module whose forward calls
+    a functools.wraps dispatcher (kernels/_internals/layer/layer.py::_create_func_module)."""
+
+    def make(func):
+        class Func(torch.nn.Module):
+            def forward(self, *args, **kwargs):
+                return func(*args, **kwargs)
+
+        return Func()
+
+    return make(dispatch)
+
+
+def test_reference_behind_a_kernels_hub_func_does_not_recurse(monkeypatch):
+    """The dispatcher prefers fla, whose entry point is the patch: resolving the reference to the Func module made
+    float32 on gfx11 recurse forever (RecursionError on AMD gfx1151, transformers 5.26). It must reach the torch
+    function the dispatcher wraps."""
+    import functools
+
+    package, chunk, modeling, calls = _install_fake_fla(monkeypatch)
+    assert fla_vendor._install_rocm_fp32_torch_path(_fake_torch(True, ["gfx1151"])) is True
+    patched = package.chunk_gated_delta_rule
+    monkeypatch.setattr(
+        fla_vendor, "_rocm_fp32_on_faulting_gpu",
+        lambda *ts: any(isinstance(t, torch.Tensor) and t.dtype == torch.float32 for t in ts),
+    )
+    torch_calls = []
+
+    def torch_chunk_gated_delta_rule(query, key, value, g, beta, chunk_size = 64, initial_state = None,
+                                     output_final_state = False, use_qk_l2norm_in_kernel = False):
+        torch_calls.append(query.dtype)
+        return value * 2, None
+
+    @functools.wraps(torch_chunk_gated_delta_rule)
+    def dispatcher(*args, **kwargs):
+        return patched(*args, **kwargs)  # fla first, as transformers' hub fallback does on a GPU
+
+    next_modeling = types.ModuleType("transformers.models.qwen3_next.modeling_qwen3_next")
+    next_modeling.torch_chunk_gated_delta_rule = _kernels_hub_func(dispatcher)
+    monkeypatch.setitem(sys.modules, "transformers.models.qwen3_next.modeling_qwen3_next", next_modeling)
+    monkeypatch.setitem(fla_vendor._rocm_fp32_state, "reference", None)
+
+    q, k, v, g, beta = _inputs(1, 4, 2, 2, 8, 8)
+    o, state = patched(q, k, v, g = g, beta = beta, output_final_state = False)
+    assert torch_calls == [torch.float32]
+    torch.testing.assert_close(o, (v * 2).float())
+    assert fla_vendor._rocm_fp32_state["reference"] is torch_chunk_gated_delta_rule

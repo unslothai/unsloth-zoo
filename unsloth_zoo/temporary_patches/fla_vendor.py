@@ -1365,6 +1365,29 @@ def _import_reference(model, recurrent):
     return fn
 
 
+def _plain_reference(fn):
+    """The pure-torch function behind transformers' reference. From transformers 5.2x it is a kernels hub ``Func``
+    module whose forward calls a dispatcher that prefers fla, and fla's entry point is this module's patch: calling
+    it from the patch recursed forever. The dispatcher is a functools.wraps of the torch function, so unwrap it.
+    None when no plain function is reachable (the caller tries the next model)."""
+    try:
+        import torch
+        if isinstance(fn, torch.nn.Module):
+            forward = getattr(type(fn), "forward", None)
+            cells = dict(zip(getattr(getattr(forward, "__code__", None), "co_freevars", ()),
+                             getattr(forward, "__closure__", None) or ()))
+            cell = cells.get("func")
+            if cell is None:
+                return None
+            fn = cell.cell_contents
+        fn = inspect.unwrap(fn)
+    except Exception:
+        return None
+    if isinstance(fn, torch.nn.Module) or getattr(fn, _ROCM_FP32_MARK, None) or not callable(fn):
+        return None
+    return fn
+
+
 def _torch_reference_gated_delta_rule(recurrent = False, import_missing = True):
     """transformers' pure-torch ``torch_chunk_gated_delta_rule`` (or ``torch_recurrent_gated_delta_rule``,
     the kernel-hub fallbacks), unwrapped. The recurrent one decays the state token by token like fla's
@@ -1389,7 +1412,9 @@ def _torch_reference_gated_delta_rule(recurrent = False, import_missing = True):
                 fn = getattr(module, name)
         except Exception:
             continue
-        reference = inspect.unwrap(fn)
+        reference = _plain_reference(fn)
+        if reference is None:
+            continue
         # Filled only outside tracing: a cache filled mid-trace invalidates that trace's guard (a second graph).
         if not _compiling():
             _rocm_fp32_state[key] = reference
