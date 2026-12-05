@@ -1001,3 +1001,21 @@ def test_tiny_qwen4_with_the_conv_patch_matches_transformers(hub_kernels, monkey
     with torch.no_grad():
         got = model(input_ids = ids).logits
     torch.testing.assert_close(got, expected, rtol = 1e-4, atol = 1e-5)
+
+
+def test_packed_conv_keeps_the_dilation(hub_kernels, monkeypatch):
+    """Packed rows with a dilation: each sequence equals transformers' dilated conv on that sequence alone."""
+    modeling = _real_gdn_modeling(monkeypatch, "transformers.models.qwen4_moe.modeling_qwen4_moe")
+    stock = _torch_function(modeling.causal_conv1d_fn)
+    if "dilation" not in inspect.signature(stock).parameters:
+        pytest.skip("transformers < 5.26: causal_conv1d_fn has no dilation")
+    dispatch = gcc._make_hub_dispatch(stock)
+    g = torch.Generator().manual_seed(0)
+    x, w = torch.randn(1, 8, 30, generator = g), torch.randn(8, 4, generator = g)
+    bounds = ((0, 7), (7, 19), (19, 30))
+    seq_idx = torch.cat([torch.full((e - s,), i) for i, (s, e) in enumerate(bounds)]).unsqueeze(0)
+    got = dispatch(x, w, None, "silu", seq_idx = seq_idx, dilation = 3)
+    want = torch.cat([stock(x[:, :, s:e], w, None, "silu", dilation = 3) for s, e in bounds], dim = -1)
+    torch.testing.assert_close(got, want)
+    with pytest.raises(NotImplementedError, match = "stride"):
+        gcc._packed_torch_conv(x, w, None, "silu", seq_idx, {"stride": 2}, ["stride"])
