@@ -4876,6 +4876,46 @@ def _drop_previous_export_shards(kept):
 pass
 
 
+_EXPORT_WEIGHT_SHARD = re.compile(r"model-\d{5}-of-\d{5}\.safetensors|pytorch_model-\d{5}-of-\d{5}\.bin")
+_EXPORT_WEIGHT_FILES = (
+    "model.safetensors", "model.safetensors.index.json",
+    "pytorch_model.bin", "pytorch_model.bin.index.json",
+)
+
+
+def _remove_previous_export_weights(save_directory, filenames):
+    """Drop weight files an earlier export left beside this one, as save_pretrained does.
+
+    A new export with fewer shards would keep the old higher shards, and an older single
+    `model.safetensors` beside a new sharded index is what transformers loads first. Only the
+    exporter's own top level names (model / pytorch_model single files, NNNNN-of-NNNNN shards and
+    their indexes) are touched; anything else in the folder is left alone. Returns the removed names.
+    """
+    keep = set(filenames)
+    if len(keep) > 1 or is_hf_sharded_safetensors(list(keep)) or any(_has_directory_component(f) for f in keep):
+        keep.add("model.safetensors.index.json")
+    removed = []
+    for name in sorted(os.listdir(save_directory)):
+        if name in keep or not (name in _EXPORT_WEIGHT_FILES or _EXPORT_WEIGHT_SHARD.fullmatch(name)):
+            continue
+        path = os.path.join(save_directory, name)
+        # A link is unlinked, never followed; a directory is never ours.
+        if not os.path.islink(path) and not os.path.isfile(path):
+            continue
+        try:
+            os.remove(path)
+            removed.append(name)
+        except OSError as error:
+            print(f"Unsloth: Warning: could not remove {path} from an earlier export: {error}")
+    if removed:
+        print(
+            f"Unsloth: Removed {len(removed)} weight file(s) an earlier export left in "
+            f"{save_directory}: {', '.join(removed)}"
+        )
+    return removed
+pass
+
+
 def _resolve_hub_commit(repo_id, token):
     # Resolve one commit for every file an export fetches so a mid-export push cannot mix shards from two commits; offline or unreachable gives None (unpinned).
     try:
@@ -6744,6 +6784,13 @@ def merge_and_overwrite_lora(
             f"{_MOE_MERGE_STATE['applied']}/{_MOE_MERGE_STATE['attempted']} "
             "per-expert tensors."
         )
+
+    # A local export into a folder holding an earlier one: its extra shards, single file or index
+    # would otherwise sit beside the new weights and be loaded instead. Never for an in-place export.
+    if not push_to_hub and os.path.isdir(save_directory) and not (
+        is_local_path and os.path.isdir(model_name) and os.path.samefile(model_name, save_directory)
+    ):
+        _remove_previous_export_weights(save_directory, final_safetensors_list)
 
     # --- Cleanup
     if temp_file is not None:
