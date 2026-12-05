@@ -1782,10 +1782,10 @@ def test_qwen4_stream_mixer_admits_exactly_enough_norm_strips(monkeypatch):
 @_needs_stream
 def test_qwen4_stream_mixer_declines_activations_past_threadgroup_memory(monkeypatch):
     monkeypatch.setattr(decode, "_QWEN4_STREAM_VERDICTS", {})
-    fits = _stream_read(combine = False, lowrank = 8160, hidden_size = 1536)
+    fits = _stream_read(combine = False, lowrank = 8128, hidden_size = 1536)
     actual = decode._qwen4_stream_plan(fits, mx.zeros((8,), mx.bfloat16), False)(fits, mx.zeros((1, 1, 6144), mx.bfloat16), None)
     _equal(actual, mx.zeros((1, 1, 1536), mx.bfloat16))
-    assert decode._qwen4_stream_plan(_stream_read(combine = False, lowrank = 8192, hidden_size = 1536), None, False) is None
+    assert decode._qwen4_stream_plan(_stream_read(combine = False, lowrank = 8160, hidden_size = 1536), None, False) is None
 
 
 @pytest.mark.skipif(mx.__version__ != "0.32.5" or not mx.metal.is_available() or decode.nax._gpu_generation() is None,
