@@ -286,7 +286,6 @@ def patch_torch_compile(debug = False, O3 = False, ignore_errors = True):
                 from unsloth_zoo.torch_config import set_torch_config
                 set_torch_config(inductor_config, "compile_threads", requested)
         _restore_debug_env("TORCHINDUCTOR_FORCE_DISABLE_CACHES")
-        # A user's TORCH_LOGS (read by torch at import) / TORCHDYNAMO_VERBOSE stay in effect.
         if not os.environ.get("TORCH_LOGS", "").strip():
             torch._logging.set_logs(all = logging.CRITICAL)
         if os.environ.get("TORCHDYNAMO_VERBOSE", "0").strip().lower() in ("", "0", "false"):
