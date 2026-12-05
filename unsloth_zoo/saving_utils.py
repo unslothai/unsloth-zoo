@@ -4884,12 +4884,9 @@ _EXPORT_WEIGHT_FILES = (
 
 
 def _remove_previous_export_weights(save_directory, filenames):
-    """Drop weight files an earlier export left beside this one, as save_pretrained does.
+    """Remove top level export weight names `filenames` does not keep, as save_pretrained does.
 
-    A new export with fewer shards would keep the old higher shards, and an older single
-    `model.safetensors` beside a new sharded index is what transformers loads first. Only the
-    exporter's own top level names (model / pytorch_model single files, NNNNN-of-NNNNN shards and
-    their indexes) are touched; anything else in the folder is left alone. Returns the removed names.
+    transformers loads a stale `model.safetensors` before a new sharded index.
     """
     keep = set(filenames)
     if len(keep) > 1 or is_hf_sharded_safetensors(list(keep)) or any(_has_directory_component(f) for f in keep):
@@ -4899,7 +4896,7 @@ def _remove_previous_export_weights(save_directory, filenames):
         if name in keep or not (name in _EXPORT_WEIGHT_FILES or _EXPORT_WEIGHT_SHARD.fullmatch(name)):
             continue
         path = os.path.join(save_directory, name)
-        # A link is unlinked, never followed; a directory is never ours.
+        # Links are unlinked, never followed.
         if not os.path.islink(path) and not os.path.isfile(path):
             continue
         try:
@@ -6785,8 +6782,7 @@ def merge_and_overwrite_lora(
             "per-expert tensors."
         )
 
-    # A local export into a folder holding an earlier one: its extra shards, single file or index
-    # would otherwise sit beside the new weights and be loaded instead. Never for an in-place export.
+    # Stale weights from an earlier export would load instead; never touch an in-place source.
     if not push_to_hub and os.path.isdir(save_directory) and not (
         is_local_path and os.path.isdir(model_name) and os.path.samefile(model_name, save_directory)
     ):
