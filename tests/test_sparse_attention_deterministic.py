@@ -130,11 +130,17 @@ def test_auto_dispatch_skips_the_index_kernel_under_deterministic_algorithms(aut
     with torch.no_grad():
         sa.sparse_attn(q, kv, sink, idx, 0.25)
     assert auto_triton == ["torch", "torch"]
-    auto_triton.clear()
-    # Inference mode never differentiates: the kernel stays.
-    with torch.inference_mode():
-        sa.sparse_attn(q.detach(), kv.detach(), sink, idx, 0.25)
-    assert auto_triton == ["triton"]
+
+
+def test_deterministic_dispatch_compiles_without_a_graph_break(deterministic):
+    import torch._dynamo.testing
+
+    deterministic()
+    counter = torch._dynamo.testing.CompileCounter()
+    torch._dynamo.reset()
+    fn = torch.compile(lambda x: x + 1 if sa._deterministic_dispatch() else x - 1, backend = counter, fullgraph = True)
+    assert torch.equal(fn(torch.zeros(2)), torch.ones(2))
+    assert counter.frame_count == 1
 
 
 def test_gqa_fast_path_probe_agrees_with_the_dispatch(auto_triton, deterministic, monkeypatch):
@@ -176,10 +182,10 @@ def _cuda_bf16():
 
 @pytest.mark.skipif(not _cuda_bf16(), reason = "needs an sm80+ CUDA GPU")
 def test_gpu_deterministic_training_is_bitwise_repeatable(deterministic, monkeypatch):
+    monkeypatch.setenv("CUBLAS_WORKSPACE_CONFIG", os.environ.get("CUBLAS_WORKSPACE_CONFIG", ":4096:8"))
     from unsloth_zoo import sparse_mqa_kernel as sk
 
     monkeypatch.delenv("UNSLOTH_SPARSE_ATTN_BACKEND", raising = False)
-    os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
     g = torch.Generator(device = "cuda").manual_seed(0)
     b, s, h, d, n, k = 1, 256, 16, 64, 512, 64
     q0 = torch.randn(b, s, h, d, device = "cuda", dtype = torch.bfloat16, generator = g)

@@ -251,11 +251,11 @@ def _not_failed(backend, q, k):
 
 
 def _deterministic_dispatch():
-    """torch.use_deterministic_algorithms(True) outside inference mode: automatic dispatch skips the Triton index
-    kernel, whose backward accumulates key / value gradients with atomics (a forced backend still runs it, and
-    raises there). Not keyed on grad mode or requires_grad, so a checkpointed forward (no_grad under reentrant
-    checkpointing) and its recomputation take the same backend."""
-    return torch.are_deterministic_algorithms_enabled() and not torch.is_inference_mode_enabled()
+    """torch.use_deterministic_algorithms(True): automatic dispatch skips the Triton index kernel, whose backward
+    accumulates key / value gradients with atomics (a forced backend still runs it, and raises there). Keyed on
+    the flag only (traceable, no graph break), so a checkpointed forward and its recomputation take the same
+    backend whatever the grad mode."""
+    return torch.are_deterministic_algorithms_enabled()
 
 
 def _order(q, k, backend = None, kv_len = None):
