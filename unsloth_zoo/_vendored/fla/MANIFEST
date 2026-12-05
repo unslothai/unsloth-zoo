@@ -353,6 +353,16 @@ modifications =
       (#1880). A100-SXM4-80GB, B 1, H 32, K = V = 128, bf16: the KDA fwd+bwd of
       upstream main is 1.21-1.38x the vendored one, nearly all of it in the
       backward.
+    - Backported upstream fixes (2026-12-05): utils/_decorators.py tensor_cache
+      matches tensor mutation versions and skips inference tensors (fla
+      39e6195; identity only while tracing); ops/utils/cumsum.py and
+      ops/gated_delta_rule/gate.py reverse cumsum by reversed indices instead
+      of sum - cumsum + s (the reverse-index part of fla 6d9a924);
+      ops/utils/solve_tril.py int64 program / chunk / sequence indices as
+      upstream main; modules/conv/triton: causal_conv1d final-state gradient
+      slot index (fla c89ae76, #1992), compute_dh0_kernel with dht pass-through
+      for short sequences and states_fwd_kernel with int64 offsets on a 1-D
+      grid, as upstream at c89ae76.
     - Dropped fla/ops/gated_delta_rule/naive.py (the only einops dependency; the
       reference implementation is unused on the fast path).
     - Dropped the three heavy tilelang kernel files
