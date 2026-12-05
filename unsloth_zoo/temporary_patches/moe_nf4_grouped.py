@@ -68,8 +68,9 @@ DEFAULT_AUTO_MAX_ROWS_BY_MAJOR = {12: 64}
 _DEFAULT_AUTO_ROWS = {}
 
 
+# A constant to Dynamo: a traced read of the dict would guard on it and recompile once the first call fills it.
+@torch.compiler.assume_constant_result
 def _default_auto_rows_for(index) -> int:
-    # The first eager call fills it; traced calls read the dict.
     rows = _DEFAULT_AUTO_ROWS.get(index)
     if rows is None:
         rows = 0
@@ -94,7 +95,8 @@ def nf4_fused_mode(device = None) -> str:
     Unset: 'auto' on the devices in DEFAULT_AUTO_MAX_ROWS_BY_MAJOR (device given), else '0'."""
     raw = os.environ.get("UNSLOTH_MOE_NF4_FUSED")
     if raw is None:
-        return "auto" if _default_auto_rows(device) else "0"
+        # An explicitly enabled dequant-path policy owns that path (expert cache stacks are admitted from it).
+        return "auto" if _default_auto_rows(device) and not _dequant_policy_explicit() else "0"
     mode = raw.strip().lower()
     if mode in ("1", "true", "on", "yes"):
         return "1"
@@ -611,22 +613,23 @@ _OP = _register_ops() if triton is not None else None
 _AUTO_OP = _register_auto_ops() if triton is not None else None
 
 
-def nf4_auto_in_op() -> bool:
-    """UNSLOTH_MOE_NF4_AUTO_IN_OP (default 1): 'auto' decides fused vs dequant inside one op on the runtime rows;
-    0 restores the Python-side choice (a Dynamo guard on rows, one recompile when crossing the cap).
-    The in-op dequant branch decodes the whole stack, so it also steps aside (Python-side choice, whose dequant path is
-    the regular one) when an explicit memory / reuse policy owns that path: UNSLOTH_MOE_SELECTIVE_DEQUANT=1,
-    UNSLOTH_MOE_DEQUANT_CHUNK_EXPERTS > 0 or UNSLOTH_MOE_EXPERT_CACHE on (its stacks are admitted from that path)."""
-    if os.environ.get("UNSLOTH_MOE_NF4_AUTO_IN_OP", "1") == "0":
-        return False
+def _dequant_policy_explicit() -> bool:
     if os.environ.get("UNSLOTH_MOE_SELECTIVE_DEQUANT", "auto") == "1":
-        return False
+        return True
     chunk = os.environ.get("UNSLOTH_MOE_DEQUANT_CHUNK_EXPERTS", "0").strip()
     if chunk.isdigit() and int(chunk) > 0:
-        return False
-    if _parse_expert_cache_mode is None:
         return True
-    return _parse_expert_cache_mode(os.environ.get("UNSLOTH_MOE_EXPERT_CACHE", "0")) is None
+    if _parse_expert_cache_mode is None:
+        return False
+    return _parse_expert_cache_mode(os.environ.get("UNSLOTH_MOE_EXPERT_CACHE", "0")) is not None
+
+
+def nf4_auto_in_op() -> bool:
+    """UNSLOTH_MOE_NF4_AUTO_IN_OP (default 1): 'auto' decides fused vs dequant inside one op on the runtime rows;
+    0 restores the Python-side choice (a Dynamo guard on rows, one recompile when crossing the cap)."""
+    if os.environ.get("UNSLOTH_MOE_NF4_AUTO_IN_OP", "1") == "0":
+        return False
+    return not _dequant_policy_explicit()
 
 
 def nf4_grouped_mm(x, offsets, spec):
