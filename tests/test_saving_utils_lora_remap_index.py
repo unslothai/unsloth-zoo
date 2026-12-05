@@ -49,6 +49,7 @@ def _linear_candidates(keys, k):
         for suffix in (k + ".weight", k + ".linear.weight")
         for sf_key in keys
         if sf_key.endswith(suffix) and sf_key[: -len(suffix)]
+        and (sf_key[: -len(suffix)].endswith(".") or k.startswith("model."))
     ))
 
 
@@ -164,3 +165,11 @@ def test_vote_signature_buckets_match_unfiltered_scan(monkeypatch):
             m.setattr(su, "_component_signature", lambda parts: ())
             expected = _items(su._infer_prefix_and_remap(_lw(lora), list(disk)))
         assert _items(su._infer_prefix_and_remap(_lw(lora), list(disk))) == expected, (lora, disk)
+
+
+def test_prefix_inference_stops_at_module_boundaries():
+    head = object()
+    weights = collections.defaultdict(object, {"classifier": head})
+    # A shard holding only pre_classifier must not take the classifier head.
+    assert su._infer_prefix_and_remap(weights, ["pre_classifier.weight", "pre_classifier.bias"]) is None
+    assert su._infer_prefix_and_remap(weights, ["distilbert.classifier.weight"]) == {"distilbert.classifier": head}
