@@ -1743,6 +1743,22 @@ def test_a_qwen4_moe_block_without_norm_topk_prob_reaches_the_plan(monkeypatch):
     assert inference._plain_moe_plan(block, None) is None and reached == [Block]
 
 
+@pytest.mark.parametrize("change", [None, "body", "item", "item_none", "item_set", "bases"])
+def test_moe_dispatch_walk_replays_only_what_a_full_walk_binds(change):
+    inference = pytest.importorskip("unsloth_zoo.mlx.inference")
+    Base = type("Module", (dict,), {"size": 1, "__getattr__": lambda self, k: self[k] if self.get(k) is not None else object.__getattribute__(self, k)})
+    Layer = type("Layer", (type("Mid", (type("Inner", (Base,), {}),), {}),), {"__call__": lambda self: self.extra + self.size})
+    layers, walks = [Layer(extra = None if change == "item_set" else 1.5), Layer(extra = None if change == "item_none" else 2.5)], {}
+    walk = lambda layer, **kw: [(id(s), n, id(v)) for s, n, v in inference._moe_dispatch_bindings((layer,), **kw)]
+    walk(layers[0], walks = walks)
+    vars(layers[1]).update({"__call__": lambda self: self.keys()} if change == "body" else {})
+    layers[1].update({"size": 2} if change == "item" else {})
+    Layer.__bases__ = (Base,) if change == "bases" else Layer.__bases__
+    traces, shared = dict(walks), walk(layers[1], walks = walks)
+    assert shared == walk(layers[1]) and len(walks) == 1 + (change == "bases")
+    assert (walks.keys() == traces.keys() and all(walks[k] is v for k, v in traces.items())) is (change is None)
+
+
 def test_an_unplanned_verify_block_leaves_the_routed_path_to_its_caller():
     inference = pytest.importorskip("unsloth_zoo.mlx.inference")
     mx = pytest.importorskip("mlx.core")
