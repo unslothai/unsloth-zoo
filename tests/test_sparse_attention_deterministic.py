@@ -52,6 +52,7 @@ def _bwd_args(b = 1, s = 3, h = 2, d = 16, n = 5, k = 4):
 
 
 def test_index_backward_raises_under_deterministic_algorithms(monkeypatch, deterministic):
+    pytest.importorskip("triton")
     from unsloth_zoo import sparse_mqa_kernel as sk
 
     launches = []
@@ -63,6 +64,7 @@ def test_index_backward_raises_under_deterministic_algorithms(monkeypatch, deter
 
 
 def test_index_backward_warns_with_warn_only(monkeypatch, deterministic):
+    pytest.importorskip("triton")
     from unsloth_zoo import sparse_mqa_kernel as sk
 
     launches = []
@@ -81,6 +83,7 @@ def test_index_backward_warns_with_warn_only(monkeypatch, deterministic):
 @pytest.fixture
 def auto_triton(monkeypatch):
     """CPU stand-in for a GPU where automatic dispatch would pick the Triton index kernel first."""
+    pytest.importorskip("triton")
     monkeypatch.delenv("UNSLOTH_SPARSE_ATTN_BACKEND", raising = False)
     monkeypatch.setattr(sa, "_gather_eligible", lambda *a, **k: False)
     monkeypatch.setattr(sa, "_flex_eligible", lambda *a, **k: False)
@@ -115,22 +118,30 @@ def _inputs(grad = True, b = 2, s = 6, h = 4, d = 16, n = 9, k = 5):
     return q, kv, sink, idx
 
 
-def test_auto_dispatch_skips_the_index_kernel_for_a_deterministic_backward(auto_triton, deterministic):
+def test_auto_dispatch_skips_the_index_kernel_under_deterministic_algorithms(auto_triton, deterministic):
     q, kv, sink, idx = _inputs()
     sa.sparse_attn(q, kv, sink, idx, 0.25)
     assert auto_triton == ["triton"]  # default: the kernel is first
     auto_triton.clear()
     deterministic()
     out = sa.sparse_attn(q, kv, sink, idx, 0.25)
-    assert auto_triton == ["torch"]
     out.sum().backward()
-    # No gradient to compute (no_grad / frozen inputs): the kernel's forward is deterministic, keep it.
-    auto_triton.clear()
+    # no_grad too (a reentrant checkpoint's forward), so the recomputation takes the same backend.
     with torch.no_grad():
         sa.sparse_attn(q, kv, sink, idx, 0.25)
-    q2, kv2, _, _ = _inputs(grad = False)
-    sa.sparse_attn(q2, kv2, sink, idx, 0.25)
-    assert auto_triton == ["triton", "triton"]
+    assert auto_triton == ["torch", "torch"]
+    auto_triton.clear()
+    # Inference mode never differentiates: the kernel stays.
+    with torch.inference_mode():
+        sa.sparse_attn(q.detach(), kv.detach(), sink, idx, 0.25)
+    assert auto_triton == ["triton"]
+
+
+def test_gqa_fast_path_probe_agrees_with_the_dispatch(auto_triton, deterministic, monkeypatch):
+    query, key, value = torch.randn(1, 8, 4, 32), torch.randn(1, 2, 6, 32), torch.randn(1, 2, 6, 32)
+    assert sa.sparse_gqa_fast_path(query, key, value)  # the Triton fold
+    deterministic()
+    assert not sa.sparse_gqa_fast_path(query, key, value)  # only the torch path is left: callers keep theirs
 
 
 def test_forced_backend_still_runs_the_kernel(auto_triton, deterministic, monkeypatch):
@@ -174,8 +185,10 @@ def test_gpu_deterministic_training_is_bitwise_repeatable(deterministic, monkeyp
     q0 = torch.randn(b, s, h, d, device = "cuda", dtype = torch.bfloat16, generator = g)
     kv0 = torch.randn(b, n, d, device = "cuda", dtype = torch.bfloat16, generator = g)
     sink = torch.randn(h, device = "cuda", generator = g)
-    # Every query reads the same few rows: many atomic adds per kv row.
-    idx = torch.randint(0, 16, (b, s, k), device = "cuda", dtype = torch.int32, generator = g)
+    # Distinct rows per query (the flex fallback assumes no duplicate slot), all from the first 128: many atomic
+    # adds per kv row on the index kernel.
+    idx = torch.stack([torch.randperm(128, device = "cuda", generator = g)[:k] for _ in range(b * s)])
+    idx = idx.view(b, s, k).to(torch.int32)
     deterministic()
 
     def step():
@@ -189,6 +202,11 @@ def test_gpu_deterministic_training_is_bitwise_repeatable(deterministic, monkeyp
         again = step()
         assert torch.equal(first[0], again[0]) and torch.equal(first[1], again[1])
     assert sk.SPARSE_MQA_STATS["bwd"] == before  # the atomic backward never ran
+    # Value oracle: the fp32 torch reference.
+    q, kv = q0.float().requires_grad_(), kv0.float().requires_grad_()
+    sa.sparse_attn_reference(q, kv, sink, idx, d ** -0.5).square().sum().backward()
+    for got, want in zip(first, (q.grad, kv.grad)):
+        assert (got.float() - want).abs().max() <= 0.05 * want.abs().max() + 1e-3
     # A forced Triton backend raises in its backward instead of silently reordering sums.
     q, kv = q0.clone().requires_grad_(), kv0.clone().requires_grad_()
     out = sa.sparse_attn(q, kv, sink, idx, d ** -0.5, backend = "triton")
