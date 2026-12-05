@@ -832,6 +832,9 @@ def _layers_dense_ok(model, mode, fallback_dtype):
             weight = getattr(getattr(attn, "q_proj", None), "weight", None)
             device = getattr(weight, "device", None)
             dtype = fallback_dtype or getattr(weight, "dtype", None)
+            if dtype not in (torch.float16, torch.bfloat16):
+                # Packed 4-bit / quantized q_proj (uint8 storage): queries come out in the hidden-state dtype.
+                dtype = getattr(getattr(getattr(model, "embed_tokens", None), "weight", None), "dtype", dtype)
             dropout = attn.attention_dropout if attn.training else 0.0
             if device is None or not _qsa_dense_backend_ok(attn.config, device, dtype, dropout):
                 return 0

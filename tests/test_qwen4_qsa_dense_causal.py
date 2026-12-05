@@ -307,3 +307,16 @@ def test_reset_position_ids_match_stock(monkeypatch, family, prefix):
     assert _rel(fast[0], stock[0]) < 1e-5
     for name in stock[1]:
         assert _rel(fast[1][name], stock[1][name]) < 1e-4, name
+
+
+def test_quantized_q_proj_probes_hidden_dtype(monkeypatch):
+    # bnb 4-bit q_proj stores uint8: the probe must see the hidden-state dtype, not decline on the storage dtype.
+    model, _ = _model("qwen4_moe", "Qwen4Moe", budget = 32)
+    text = model.model.language_model if hasattr(model.model, "language_model") else model.model
+    text.embed_tokens.to(torch.bfloat16)
+    for attn in q4._attention_layers(text):
+        attn.q_proj.weight = torch.nn.Parameter(torch.zeros(attn.q_proj.weight.shape, dtype = torch.uint8), requires_grad = False)
+    seen = []
+    monkeypatch.setattr(q4, "_qsa_dense_backend_ok", lambda config, device, dtype, dropout = 0.0: seen.append(dtype) or True)
+    assert q4._layers_dense_ok(text, "1", None) == 32
+    assert seen and all(d == torch.bfloat16 for d in seen)
