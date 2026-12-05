@@ -24,9 +24,6 @@ import os
 import pytest
 import torch
 
-if not hasattr(torch, "float8_e4m3fn"):
-    pytest.skip("float8_e4m3fn unavailable", allow_module_level = True)
-
 import _merge_e2e_helpers as H
 from safetensors.torch import save_file
 

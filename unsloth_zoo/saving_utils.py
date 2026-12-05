@@ -4880,13 +4880,7 @@ _SCALE_SUFFIXES = ("_scale", "_scale_inv", "_scales", ".scale", "_global_scale",
 
 
 def _dequantized_shard_bytes(file_path, output_element_size, fp4_experts = False, int_pack_bits = None):
-    """Bytes a shard takes once its quantized weights are written at `output_element_size`.
-
-    Read from the header only: FP8 weights widen 1 byte -> 16-bit, packed fp4 (MXFP4 `_blocks`,
-    DeepSeek fp4 experts, compressed-tensors `weight_packed`) hold 2 values per byte, and
-    pack-quantized int weights `32 // num_bits` per int32. Scales are counted as they are,
-    so this never undercounts what the merge keeps.
-    """
+    """Header-only size of a shard once its quantized weights are written at `output_element_size`; scales stay counted, so it never undercounts."""
     with open(file_path, "rb") as f:
         length_of_header = int.from_bytes(f.read(8), "little")
         header_metadata = json.loads(f.read(length_of_header))
@@ -4914,19 +4908,17 @@ def _dequantized_shard_bytes(file_path, output_element_size, fp4_experts = False
 pass
 
 
-def _check_disk_for_dequantized_export(save_directory, filenames, output_dtype, fp4_experts = False, int_pack_bits = None, sources = None):
-    """Refuse a dequantizing merge the disk cannot finish, before any shard is rewritten.
+def _check_disk_for_dequantized_export(save_directory, filenames, output_dtype, fp4_experts = False, int_pack_bits = None):
+    """Refuse a dequantizing merge the disk cannot finish before any shard is rewritten.
 
-    prepare_saving sizes the model as it sits in memory, so an FP8 / fp4 / packed checkpoint
-    passes it at a fraction of its 16-bit size and then runs out of space part way through the
-    rewrite. Each shard is rewritten into a temp file beside it, so the peak is the growth of
-    every shard plus the largest rewritten shard.
+    prepare_saving sizes the in-memory (quantized) model. Each shard is rewritten into a temp
+    file beside it, so the peak is the growth of every shard plus the largest rewritten one.
     """
     element_size = torch.tensor([], dtype = output_dtype or torch.bfloat16).element_size()
     growth, largest = 0, 0
     try:
         for filename in filenames:
-            path = (sources or {}).get(filename) or os.path.join(save_directory, filename)
+            path = os.path.join(save_directory, filename)
             if not os.path.isfile(path):
                 continue
             new_size = _dequantized_shard_bytes(path, element_size, fp4_experts, int_pack_bits)
@@ -6590,8 +6582,8 @@ def merge_and_overwrite_lora(
         _check_disk_for_dequantized_export(
             save_directory, final_safetensors_list, output_dtype,
             fp4_experts = _merge_fp4_experts,
-            int_pack_bits = max((int(w.get("num_bits") or 4) for w in _ct_int_schemes), default = None) if _ct_int_schemes else None,
-            sources = _deferred_sources,
+            # Smallest width packs the most values per int32: mixed 4 / 8-bit groups never undercount.
+            int_pack_bits = min(int(w.get("num_bits") or 4) for w in _ct_int_schemes) if _ct_int_schemes else None,
         )
 
     # FP8 MoE-expert LoRA + merged_16bit: the dense FP8 rewrite cannot fuse per-expert
