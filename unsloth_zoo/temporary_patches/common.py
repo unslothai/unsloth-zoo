@@ -123,8 +123,35 @@ def combo_kernels_supported():
 pass
 
 
+_COMBO_DYNAMIC_REDUCTION = "Dynamic shape on reduction dimension is not supported"
+def _wrap_speedup_by_combo_kernel(original):
+    """Skips a combo-kernel group instead of failing the compile when Inductor cannot fuse it: under determinism (the
+    benchmark our options request is banned), and when a member is a persistent reduction over a dynamic size
+    (torch 2.10 / 2.11 raise while generating the benchmark kernel; a pipeline stage's backward hits it)."""
+    import torch._inductor.config as inductor_config
+
+    @functools.wraps(original)
+    def speedup_by_combo_kernel(self, *args, **kwargs):
+        if getattr(inductor_config, "deterministic", False) and getattr(inductor_config, "benchmark_combo_kernel", False):
+            return False
+        try:
+            return original(self, *args, **kwargs)
+        except RuntimeError as error:
+            if _COMBO_DYNAMIC_REDUCTION not in str(error):
+                raise
+            if UNSLOTH_ENABLE_LOGGING:
+                logger.info(f"Unsloth: Inductor combo kernel skipped (dynamic persistent reduction): {error}")
+            return False
+    speedup_by_combo_kernel._unsloth_deterministic_skip = True
+    speedup_by_combo_kernel._unsloth_dynamic_reduction_skip = True
+    return speedup_by_combo_kernel
+pass
+
+
 def patch_combo_kernel_benchmark_for_deterministic():
-    """Deterministic mode bans the combo-kernel benchmark our options request, so skip grouping. Checked per group: determinism is often enabled after import."""
+    """Deterministic mode bans the combo-kernel benchmark our options request, so skip grouping. Checked per group:
+    determinism is often enabled after import. A group Inductor cannot generate (dynamic persistent reduction) is
+    skipped too."""
     try:
         from torch._inductor.scheduler import Scheduler
     except Exception:
@@ -132,17 +159,9 @@ def patch_combo_kernel_benchmark_for_deterministic():
     original = getattr(Scheduler, "speedup_by_combo_kernel", None)
     if original is None:
         return False
-    if getattr(original, "_unsloth_deterministic_skip", False):
+    if getattr(original, "_unsloth_dynamic_reduction_skip", False):
         return True
-    import torch._inductor.config as inductor_config
-
-    @functools.wraps(original)
-    def speedup_by_combo_kernel(self, *args, **kwargs):
-        if getattr(inductor_config, "deterministic", False) and getattr(inductor_config, "benchmark_combo_kernel", False):
-            return False
-        return original(self, *args, **kwargs)
-    speedup_by_combo_kernel._unsloth_deterministic_skip = True
-    Scheduler.speedup_by_combo_kernel = speedup_by_combo_kernel
+    Scheduler.speedup_by_combo_kernel = _wrap_speedup_by_combo_kernel(original)
     return True
 pass
 
