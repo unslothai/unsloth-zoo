@@ -46,6 +46,7 @@ __all__ = [
     "load_layers_to_host",
     "extra_input_embeddings",
     "usable_device_bytes",
+    "host_offload_budget_bytes",
 ]
 
 
@@ -253,6 +254,18 @@ def _host_free():
     (psutil reports the whole host inside a container, while the cgroup is what gets the job OOM-killed)."""
     total, available = _host_memory()
     return total, available - _host_reserve(total)
+
+
+def host_offload_budget_bytes():
+    """Host RAM swapped layers may take now without the disk tier: free RAM after the system reserve (this local
+    rank's share), under UNSLOTH_OFFLOAD_HOST_LIMIT; None when it cannot be read."""
+    try:
+        _, free = _host_free()
+    except Exception:
+        return None
+    budget = _host_share(max(0, free))
+    limit = _disk().host_limit_bytes()
+    return budget if limit is None else min(budget, limit)
 
 
 def _local_world_size():
@@ -3553,8 +3566,9 @@ def estimate_training_reserve_bytes(config, seq_len, batch_size = 1, extra_bytes
     return int(base + base * fragmentation + int(safety_bytes))
 
 
-def lora_param_count(layers, r = 16):
-    """r * (in + out) per linear in `layers`, per expert on fused [experts, in, out] weights."""
+def lora_param_count(layers, r = 16, expert_stacks = True):
+    """r * (in + out) per linear in `layers`, per expert on fused [experts, in, out] weights (expert_stacks = False
+    leaves those out)."""
     total = 0
     for layer in layers:
         for module in layer.modules():
@@ -3566,6 +3580,8 @@ def lora_param_count(layers, r = 16):
             # transformers Conv1D (GPT-2 family): `nf` outputs, weight stored [in, out].
             if isinstance(getattr(module, "nf", None), int) and weight is not None and weight.dim() == 2:
                 total += r * (weight.shape[0] + weight.shape[1])
+                continue
+            if not expert_stacks:
                 continue
             for name, p in module.named_parameters(recurse = False):
                 if p.dim() == 3 and "lora_" not in name:

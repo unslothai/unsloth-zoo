@@ -1791,6 +1791,42 @@ def test_block_swap_plan_moves_the_embedding_before_any_layer():
     assert plan.offload_embedding and (plan.layers - 3) * layer >= 2 * layer > (plan.layers - 4) * layer
 
 
+def test_block_swap_plan_keeps_the_embedding_when_it_is_over_the_host_cap():
+    from unsloth_zoo.device_map_planner import plan_block_swap
+    model, total, layer = _swap_sizes()
+    embed = 512 * 64 * 4
+    kw = dict(model = model, max_memory = {0: total + embed - embed // 2}, reserve_bytes = embed, offload_embedding = True)
+    unbounded = plan_block_swap(**kw)
+    assert unbounded.offload_embedding and unbounded.layers == 0
+    plain = plan_block_swap(**{**kw, "offload_embedding": False})
+    assert 0 < plain.swapped_bytes < embed
+    capped = plan_block_swap(**kw, max_host_bytes = plain.swapped_bytes)
+    assert not capped.offload_embedding and capped.layers == plain.layers
+    with pytest.raises(DeviceMapInfeasible, match = "host RAM"):
+        plan_block_swap(**kw, max_host_bytes = plain.swapped_bytes - 1)
+
+
+def test_block_swap_spread_plan_takes_a_later_count_under_the_host_cap(monkeypatch):
+    # Spread picks are not nested: 4 swapped layers take two 2.5 MiB ones, 5 take only 0.25 MiB ones.
+    from unsloth_zoo.device_map_planner import plan_block_swap
+    monkeypatch.setenv("UNSLOTH_OFFLOAD_SHARED_SLOTS", "1")
+
+    class _Wide(nn.Module):
+        def __init__(self, rows):
+            super().__init__()
+            self.w = nn.Parameter(torch.empty(rows, 256))
+
+    model = _meta(layers = 20)
+    with torch.device("meta"):
+        for i in range(20):
+            model.layers[i] = _Wide(2560 if i in (4, 9, 14) else 256)
+    kw = dict(model = model, max_memory = {0: _compute_module_sizes(model)[""] - (1 << 18)}, reserve_bytes = 0,
+              placement = "spread", safety_bytes = 0, headroom_bytes = 0)
+    assert plan_block_swap(**kw).layers == 4
+    capped = plan_block_swap(**kw, max_host_bytes = 6 << 20)
+    assert capped.layers == 5 and capped.swapped_bytes <= 6 << 20
+
+
 def test_block_swap_plan_fits_the_pool_before_the_embedding_moves():
     # Short sequences: the embedding outweighs the reserve, so attach (pool + embedding on the card) is the peak.
     from unsloth_zoo.device_map_planner import plan_block_swap

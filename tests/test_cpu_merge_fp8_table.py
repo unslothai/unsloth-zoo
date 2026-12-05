@@ -144,3 +144,43 @@ def test_fp8_table_as_first_parameter_keeps_the_model_dtype(tmp_path, monkeypatc
     assert not [k for k, t in tensors.items() if t.dtype not in (torch.bfloat16, torch.float16)]
     config = json.load(open(tmp_path / "merged" / "config.json"))
     assert config.get("dtype", config.get("torch_dtype")) in ("bfloat16", "float16")
+
+
+def test_model_dtype_skips_any_float8_storage(tmp_path):
+    # Scaled or not, an FP8 table placed first is not the compute dtype.
+    from unsloth_zoo.cpu import loader
+    model, _ = _model(tmp_path, torch.bfloat16)
+    base = model.get_base_model()
+    raw = torch.nn.Embedding(256, 64)
+    raw.weight = torch.nn.Parameter(torch.zeros(256, 64, dtype = FP8), requires_grad = False)
+    base.model.embed_tokens = raw
+    assert base.dtype == FP8
+    assert loader._model_dtype(base) == torch.bfloat16
+    assert loader._model_dtype(model) == torch.bfloat16
+
+
+def test_auto_dtype_load_reads_the_compute_dtype(tmp_path, monkeypatch):
+    import transformers
+    from unsloth_zoo.cpu import loader
+    model, _ = _model(tmp_path, torch.bfloat16)
+    base = model.get_base_model()
+    base.model.embed_tokens = Table(_table_class(), 256, 64).ngram_embedding.to_empty(device = "cpu")
+    base.model.embed_tokens.weight.data = torch.zeros(256, 64).to(FP8)
+    base.model.embed_tokens.weight_scale.data = torch.ones(1, dtype = torch.bfloat16)
+    assert base.dtype == FP8
+    from tokenizers import Tokenizer, models
+    vocab = {f"t{i}": i for i in range(256)}
+    transformers.PreTrainedTokenizerFast(
+        tokenizer_object = Tokenizer(models.WordLevel(vocab, unk_token = "t0")), unk_token = "t0", eos_token = "t1",
+    ).save_pretrained(tmp_path / "base")
+    seen = {}
+    monkeypatch.setattr(loader, "_print", lambda message, *a, **k: seen.setdefault("lines", []).append(str(message)))
+    monkeypatch.setattr(transformers.AutoModelForCausalLM, "from_pretrained",
+                        classmethod(lambda cls, *a, **k: base))
+    try:
+        loader.FastCPUModel.from_pretrained(str(tmp_path / "base"), dtype = "auto", load_in_4bit = False)
+    except Exception as e:
+        seen["error"] = repr(e)[:2000]
+    line = next((s for s in seen.get("lines", []) if "dtype = " in s), None)
+    assert line is not None, seen
+    assert "dtype = torch.bfloat16" in line, line

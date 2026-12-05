@@ -701,6 +701,19 @@ if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_reset_read_pool_in_child)
 
 
+def _run_all(pool: ThreadPoolExecutor, fn, items):
+    """Run fn over items on pool, returning only once every submitted item finished, even when a submit raises:
+    callers reuse or unmap the buffers a running item still writes."""
+    futures = []
+    try:
+        for item in items:
+            futures.append(pool.submit(fn, item))
+    finally:
+        wait(futures)
+    for f in futures:
+        f.result()
+
+
 def _read_pool(threads: int) -> ThreadPoolExecutor:
     with _READ_POOL_LOCK:
         if _READ_POOL[0] is None or _READ_POOL[1] < threads:
@@ -1006,7 +1019,8 @@ class FrozenTableStore:
             for fd in fds.values():
                 os.close(fd)
             return
-        chunk = 16 * 1024 * 1024
+        # Each pread allocates a chunk-sized bytes that glibc keeps resident: 16 MiB held ~64 MiB anon per process.
+        chunk = 1024 * 1024
         jobs = iter([(fds[f], min(chunk, start + length - off), off) for f, start, length in ranges
                      for off in range(start, start + length, chunk)])
         self.warm_stats = stats = {"bytes": sum(r[2] for r in ranges), "done": 0, "seconds": None, "how": how}
@@ -1027,25 +1041,42 @@ class FrozenTableStore:
                 with lock:
                     stats["done"] += n
 
+        def close_fds():
+            for fd in fds.values():
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
         def run():
             # Daemon workers, not a ThreadPoolExecutor: interpreter exit must not wait for the whole table.
             t0 = time.perf_counter()
+            started = []
             try:
-                workers = [threading.Thread(target=worker, name="unsloth-table-warm", daemon=True) for _ in range(threads)]
-                for w in workers:
+                for _ in range(threads):
+                    w = threading.Thread(target=worker, name="unsloth-table-warm", daemon=True)
                     w.start()
-                for w in workers:
-                    w.join()
-            finally:
+                    started.append(w)
+            except Exception as e:   # no thread to spare: demand reads take over (the warm-up is an optimisation)
                 stop.set()
-                for fd in fds.values():
-                    os.close(fd)
+                stats["error"] = f"{type(e).__name__}: {e}"
+            finally:
+                # Started workers may still be inside pread on these descriptors: close them only after they left.
+                for w in started:
+                    w.join()
+                stop.set()
+                close_fds()
                 stats["seconds"] = time.perf_counter() - t0
 
         if how == "sync":
             run()
-        else:
+            return
+        try:
             threading.Thread(target=run, name="unsloth-table-warm", daemon=True).start()
+        except Exception as e:
+            stop.set()
+            close_fds()
+            stats["error"] = f"{type(e).__name__}: {e}"
 
     def _materialize(self, device):
         if device is None:
@@ -1095,12 +1126,7 @@ class FrozenTableStore:
         def read(t):
             np.take(t[0].numpy(), t[1].numpy(), axis=0, out=t[2].numpy())
 
-        # Join all reads, even after a failure, so close() never unmaps under a running read.
-        pool = _read_pool(self.read_threads)
-        futures = [pool.submit(read, t) for t in tasks]
-        wait(futures)
-        for f in futures:
-            f.result()
+        _run_all(_read_pool(self.read_threads), read, tasks)
 
     def _read_pread(self, plane: _Plane, uniq: torch.Tensor, out: torch.Tensor):
         rb = plane.row_bytes
@@ -1140,7 +1166,7 @@ class FrozenTableStore:
         if self._pool is None:
             self._pool = ThreadPoolExecutor(max_workers=self.pread_threads, thread_name_prefix="unsloth_frozen_table")
         step = (len(jobs) + n - 1) // n
-        list(self._pool.map(work, [jobs[i: i + step] for i in range(0, len(jobs), step)]))
+        _run_all(self._pool, work, [jobs[i: i + step] for i in range(0, len(jobs), step)])
 
     def gather_raw_unique(self, uniq_cpu: torch.Tensor, device: torch.device) -> Dict[str, torch.Tensor]:
         """Raw uint8 rows for sorted unique int64 CPU ids, on ``device``."""
