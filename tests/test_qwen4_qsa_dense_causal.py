@@ -245,6 +245,8 @@ def test_live_indexer_budget_wins_over_the_config(monkeypatch):
 
 
 def test_backend_probe_failure_is_not_cached(monkeypatch):
+    if _modeling("qwen4_moe") is None:
+        pytest.skip("transformers without the top-k qwen4_moe indexer")
     config = _config("qwen4_moe", 32)
     calls = []
 
@@ -259,3 +261,44 @@ def test_backend_probe_failure_is_not_cached(monkeypatch):
     assert not q4._qsa_dense_backend_ok(config, dev, torch.bfloat16)
     assert not q4._qsa_dense_backend_ok(config, dev, torch.bfloat16)
     assert len(calls) == 2 and not q4._QSA_DENSE_BACKENDS
+
+
+def test_non_causal_layer_keeps_the_mask(monkeypatch):
+    """A layer whose is_causal is False relies on the selection mask alone: never dropped."""
+    model, calls = _model("qwen4_moe", "Qwen4Moe", budget = 32)
+    for module in model.modules():
+        if type(module).__name__.endswith("TextAttention"):
+            module.is_causal = False
+    ids = torch.randint(3, 1000, (1, 24), generator = torch.Generator().manual_seed(3))
+    stock = _run(monkeypatch, model, calls, False, ids)
+    fast = _run(monkeypatch, model, calls, True, ids)
+    assert fast[2] == 0 and fast[4] == 0 and fast[3] == stock[3] == 1
+    assert torch.equal(fast[0], stock[0])
+    # the SDPA hook alone also refuses a non-causal module
+    from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+    module = torch.nn.Module()
+    module.is_causal, module.num_key_value_groups, module.training = False, 1, False
+    q = torch.randn(1, 2, 5, 8)
+    band = torch.ones(5, 5, dtype = torch.bool).tril()[None, None]
+    out = ALL_ATTENTION_FUNCTIONS["sdpa"](module, q, q, q, band, scaling = 0.5, **{q4._QSA_DENSE_KWARG: True})[0]
+    ref = ALL_ATTENTION_FUNCTIONS["sdpa"](module, q, q, q, band, scaling = 0.5)[0]
+    assert torch.equal(out, ref)
+
+
+def test_probe_cache_keys_on_grad_mode(monkeypatch):
+    if _modeling("qwen4_moe") is None:
+        pytest.skip("transformers without the top-k qwen4_moe indexer")
+    config = _config("qwen4_moe", 32)
+    seen = []
+    monkeypatch.setattr(torch, "empty", lambda *a, **k: seen.append(k.get("requires_grad")) or torch.zeros(1))
+    monkeypatch.setattr(torch.cuda, "device", lambda d: __import__("contextlib").nullcontext())
+    monkeypatch.setattr(torch.backends.cuda, "SDPAParams", lambda *a: a)
+    for name in ("can_use_flash_attention", "can_use_cudnn_attention", "can_use_efficient_attention"):
+        monkeypatch.setattr(torch.backends.cuda, name, lambda params, debug: params[0].requires_grad if hasattr(params[0], "requires_grad") else False, raising = False)
+    q4._QSA_DENSE_BACKENDS.clear()
+    dev = torch.device("cuda", 0)
+    with torch.no_grad():
+        q4._qsa_dense_backend_ok(config, dev, torch.bfloat16)
+    q4._qsa_dense_backend_ok(config, dev, torch.bfloat16)
+    assert len(q4._QSA_DENSE_BACKENDS) == 2 and False in seen and True in seen
+    q4._QSA_DENSE_BACKENDS.clear()

@@ -802,13 +802,14 @@ def _qsa_dense_backend_ok(config, device, dtype, dropout = 0.0):
     except Exception:
         return False
     dropout = float(dropout or 0.0)
-    key = (device.index, dtype, hq, hk, hd, dropout > 0, _sdpa_flags())
+    grad = torch.is_grad_enabled()
+    key = (device.index, dtype, hq, hk, hd, dropout > 0, _sdpa_flags(), grad, torch.are_deterministic_algorithms_enabled())
     ok = _QSA_DENSE_BACKENDS.get(key)
     if ok is None:
         try:
             with torch.cuda.device(device):
-                q = torch.empty((1, hq, 16, hd), device = device, dtype = dtype, requires_grad = True)
-                kv = torch.empty((1, hk, 16, hd), device = device, dtype = dtype, requires_grad = True)
+                q = torch.empty((1, hq, 16, hd), device = device, dtype = dtype, requires_grad = grad)
+                kv = torch.empty((1, hk, 16, hd), device = device, dtype = dtype, requires_grad = grad)
                 params = torch.backends.cuda.SDPAParams(q, kv, kv, None, dropout, True, hq != hk)
                 flags = dict(zip(("flash", "cudnn", "efficient"), _sdpa_flags()))
                 ok = any(
@@ -835,8 +836,8 @@ def _layers_dense_ok(model, mode, fallback_dtype):
     budget = None
     for attn in _attention_layers(model):
         b = getattr(attn.indexer, "token_budget", None)
-        if type(b) is not int:
-            return 0
+        if type(b) is not int or getattr(attn, "is_causal", True) is not True:
+            return 0   # a non-causal layer: only the selection mask keeps it causal
         budget = b if budget is None else min(budget, b)
         if mode != "force":
             weight = getattr(getattr(attn, "q_proj", None), "weight", None)
@@ -934,7 +935,10 @@ def _make_qsa_dense_sdpa(original):
 
     @functools.wraps(original)
     def sdpa_attention_forward(module, query, key, value, attention_mask, *args, **kwargs):
-        if kwargs.pop(_QSA_DENSE_KWARG, None) is True and attention_mask is not None:
+        if (
+            kwargs.pop(_QSA_DENSE_KWARG, None) is True and attention_mask is not None
+            and kwargs.get("is_causal", None) is not False and getattr(module, "is_causal", True) is True
+        ):
             # The selection is the causal prefix (checked on the inputs): SDPA's own is_causal path.
             attention_mask = None
             if not torch.compiler.is_compiling():
