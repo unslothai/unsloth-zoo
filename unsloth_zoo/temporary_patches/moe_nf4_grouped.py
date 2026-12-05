@@ -70,9 +70,8 @@ DEFAULT_AUTO_MAX_ROWS_BY_MAJOR = {12: 64}
 _DEFAULT_AUTO_ROWS = {}
 
 
-@torch.compiler.assume_constant_result
 def _default_auto_rows_for(index) -> int:
-    # Process-constant per card: read once, baked into traced graphs (no capability query inside them).
+    # Per card, read once (the first eager call fills it; traced calls then read the dict).
     rows = _DEFAULT_AUTO_ROWS.get(index)
     if rows is None:
         rows = 0

@@ -1494,9 +1494,11 @@ def _moe_base_and_lora(inputs, offsets, weight_provider, recompute, plan, lora, 
 
 def _nf4_fused_base_mm(inputs, offsets, source, proj_type, hidden_dim, model_type, experts_module):
     """UNSLOTH_MOE_NF4_FUSED grouped GEMM on a frozen NF4 stack; None keeps the dequant path."""
+    if os.environ.get("UNSLOTH_MOE_NF4_FUSED", None) in ("", "0"):
+        return None   # explicit off: never import the kernel module
     try:
         from unsloth_zoo.temporary_patches.moe_nf4_grouped import maybe_nf4_grouped_mm, nf4_auto_fused, nf4_fused_mode
-    except ImportError:
+    except Exception:
         return None
     # Unset means the per-device default (fused auto on sm120), not off.
     if nf4_fused_mode(inputs.device) == "0" or not _base_is_recomputable(source):
@@ -6155,6 +6157,7 @@ def forward_native_grouped_mm(
     own_gate_up = None
     fused_inter = None
     selective_plan = None
+    mm1_out_fused = False
     if hasattr(self, "gate_up_proj"):
         model_type = getattr(self, "_unsloth_model_type", None)
         _gate_up_src = self.gate_up_proj
@@ -6174,6 +6177,7 @@ def forward_native_grouped_mm(
             )
         else:
             mm1_out = _nf4_fused_base_mm(permuted_input, offsets, _gate_up_src, "gate_up", hidden_dim, model_type, self)
+            mm1_out_fused = mm1_out is not None
         if _gate_up_layout is None and mm1_out is None:
             _recompute = _moe_recompute_enabled(_gate_up_src, dtype=hidden_states.dtype)
             if _recompute:
@@ -6372,6 +6376,12 @@ def forward_native_grouped_mm(
             mm2_out = _nf4_fused_base_mm(inter, offsets, _down_src, "down", hidden_dim, model_type, self)
         if _down_layout is None and mm2_out is None:
             _recompute = _moe_recompute_enabled(_down_src, dtype=hidden_states.dtype)
+            if _recompute and selective_plan is None and mm1_out_fused:
+                # gate_up took the fused NF4 kernel (no plan built there): plan the down stack on its own.
+                selective_plan = _selective_dequant_plan(
+                    (_down_src,), num_tokens_per_expert, inter.shape[0], experts_module = self,
+                    checkpoint_call = checkpoint_call,
+                )
             mm2_out, down_lora = _moe_base_and_lora(
                 inter, offsets, _down_provider, _recompute, selective_plan if _recompute else None, down_lora,
                 _down_src, keep_slot, "down",
