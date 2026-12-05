@@ -3551,8 +3551,8 @@ def _text_config(config):
 
 # Measured 42 on Llama-3.1-8B 4-bit with Unsloth checkpointing, rounded up.
 _ACTIVATION_BYTES_PER_TOKEN_HIDDEN = 48
-# Hyper-connection families carry several residual streams between layers (unsloth's _residual_width.py keeps the
-# same table): model_type prefix -> config attribute with the stream count.
+# Same table as unsloth's _residual_width.py. Unlisted families count hc_mult / hc_count only beside another
+# hyper-connection field: a lone hc_count may mean something else.
 _STREAM_FAMILIES = (("qwen4", "hc_count"), ("deepseek_v41", "hc_mult"), ("glm5_next", "hc_mult"))
 _HYPER_CONNECTION_MARKERS = ("hc_eps", "hc_sinkhorn_iters", "hc_lowrank")
 
@@ -3564,15 +3564,10 @@ def _is_stream_count(value):
 def residual_streams(text):
     """Residual streams between decoder layers: hc_count / hc_mult on hyper-connection models, else 1."""
     model_type = str(getattr(text, "model_type", "") or "")
-    known = [attr for prefix, attr in _STREAM_FAMILIES if model_type.startswith(prefix)]
-    if known:
-        value = getattr(text, known[0], None)
-    elif any(getattr(text, m, None) is not None for m in _HYPER_CONNECTION_MARKERS):
-        value = next((getattr(text, a) for a in ("hc_mult", "hc_count") if _is_stream_count(getattr(text, a, None))),
-                     None)
-    else:
-        value = None
-    return value if _is_stream_count(value) else 1
+    attrs = [attr for prefix, attr in _STREAM_FAMILIES if model_type.startswith(prefix)][:1]
+    if not attrs and any(getattr(text, m, None) is not None for m in _HYPER_CONNECTION_MARKERS):
+        attrs = ("hc_mult", "hc_count")
+    return next((getattr(text, a) for a in attrs if _is_stream_count(getattr(text, a, None))), 1)
 
 
 def estimate_training_reserve_bytes(config, seq_len, batch_size = 1, extra_bytes = 0,
@@ -3583,8 +3578,7 @@ def estimate_training_reserve_bytes(config, seq_len, batch_size = 1, extra_bytes
               or getattr(text, "d_model", None) or 0)
     vocab = getattr(text, "vocab_size", None) or 0
     tokens = max(1, int(seq_len)) * max(1, int(batch_size))
-    # Layer inputs (what checkpointing keeps) are hidden * streams wide on hyper-connection models: Qwen4-35B-A3B
-    # measured 140-235 bytes per token per hidden_size at 32K-128K, against 48 for one stream.
+    # Checkpointed layer inputs are hidden * streams wide (Qwen4-35B-A3B measured 140-235 B/token/hidden at 32K-128K).
     activations = tokens * int(hidden) * residual_streams(text) * _ACTIVATION_BYTES_PER_TOKEN_HIDDEN
     logits = min(tokens, int(logit_rows)) * int(vocab) * 4
     base = activations + logits + int(extra_bytes)
