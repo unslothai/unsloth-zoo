@@ -198,17 +198,20 @@ def _simulated_card(monkeypatch, free_bytes):
     monkeypatch.setattr(torch.cuda, "memory_allocated", lambda device = None: 0)
 
 
-def test_dense_budget_counts_scores_and_softmax(patched, monkeypatch):
-    # Math SDPA holds the fp32 scores and a same-size softmax output: 16K x 16 heads = 2 x 16 GiB.
+@pytest.mark.parametrize("free_gib,grad,sparse", [(40, False, True), (50, False, False), (50, True, True), (60, True, False)])
+def test_dense_budget_counts_math_sdpa_peak(patched, monkeypatch, free_gib, grad, sparse):
+    # 16K x 16 heads: 16 GiB of fp32 scores; math SDPA peaks at 3x (48 GiB), 3.5x under grad (56 GiB).
     import types as _types
     from unsloth_zoo import sparse_attention
 
     monkeypatch.setattr(sparse_attention, "sparse_gqa_fast_path", lambda *a, **k: False)
-    monkeypatch.setattr(zoo, "_free_device_bytes", lambda device: 24 << 30)
+    monkeypatch.setattr(zoo, "_free_device_bytes", lambda device: free_gib << 30)
     monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda self: True))
     config = _types.SimpleNamespace(num_attention_heads = 16, num_key_value_heads = 2, _attn_implementation = "sdpa")
     module = _types.SimpleNamespace(config = config, head_dim = 256, training = True, attention_dropout = 0.0)
-    assert zoo._qsa_topk_sparse_ok(module, torch.empty(()), (1, 16384), {}) == "torch"
+    with torch.set_grad_enabled(grad):
+        got = zoo._qsa_topk_sparse_ok(module, torch.empty(()), (1, 16384), {})
+    assert got == ("torch" if sparse else None)
 
 
 def test_free_bytes_respects_per_process_fraction(monkeypatch):
@@ -219,16 +222,25 @@ def test_free_bytes_respects_per_process_fraction(monkeypatch):
     assert zoo._free_device_bytes(0) == 6 << 30
 
 
-def test_dense_fit_compiles_fullgraph_without_memory_probe(patched, monkeypatch):
-    _simulated_card(monkeypatch, lambda: 1 << 40)
+@pytest.mark.parametrize("free_bytes,sparse", [(1 << 40, False), (1, True)])
+def test_compiled_forward_asks_the_card(patched, monkeypatch, free_bytes, sparse):
+    # No size is safe to assume under memory pressure, so a compiled forward probes too (one graph break).
+    _simulated_card(monkeypatch, lambda: free_bytes)
+    probes = []
+    free_device_bytes = zoo._free_device_bytes
+    monkeypatch.setattr(zoo, "_free_device_bytes", lambda d: probes.append(d) or free_device_bytes(d))
     module, hidden, cos, sin, mask = _attention_case()
 
     def block(hidden, cos, sin, mask):
         return module(hidden, (cos, sin), mask)[0].square().mean()
 
     torch._dynamo.reset()
+    before = zoo.QWEN4_QSA_TOPK_STATS.get("sparse_calls", 0)
     want = block(hidden, cos, sin, mask)
-    got = torch.compile(block, backend = "eager", fullgraph = True)(hidden, cos, sin, mask)
+    assert (zoo.QWEN4_QSA_TOPK_STATS.get("sparse_calls", 0) > before) is sparse
+    probes.clear()
+    got = torch.compile(block, backend = "eager")(hidden, cos, sin, mask)
+    assert probes
     torch.testing.assert_close(got, want)
 
 
@@ -237,7 +249,6 @@ def test_checkpoint_recompute_reuses_the_forward_choice(patched, monkeypatch, fo
     from torch.utils.checkpoint import checkpoint
 
     monkeypatch.setenv("UNSLOTH_SPARSE_ATTN_BACKEND", "torch")
-    monkeypatch.setattr(zoo, "_QSA_DENSE_NO_PROBE_BYTES", 0, raising = False)
     free = [forward_free]
     _simulated_card(monkeypatch, lambda: free[0])
     module, hidden, cos, sin, mask = _attention_case()
@@ -255,12 +266,12 @@ def test_checkpoint_recompute_reuses_the_forward_choice(patched, monkeypatch, fo
     torch.testing.assert_close(got, want, rtol = 1e-4, atol = 1e-6)
 
 
-def test_checkpointed_forwards_before_one_backward_keep_their_own_choice(patched, monkeypatch):
+@pytest.mark.parametrize("compiled", [False, True])
+def test_checkpointed_forwards_before_one_backward_keep_their_own_choice(patched, monkeypatch, compiled):
     # GRPO scores several same-shape chunks before one backward; the card fills up between them.
     from torch.utils.checkpoint import checkpoint
 
     monkeypatch.setenv("UNSLOTH_SPARSE_ATTN_BACKEND", "torch")
-    monkeypatch.setattr(zoo, "_QSA_DENSE_NO_PROBE_BYTES", 0, raising = False)
     free = [1 << 40]
     _simulated_card(monkeypatch, lambda: free[0])
     module, hidden, _, _, mask = _attention_case()
@@ -270,19 +281,24 @@ def test_checkpointed_forwards_before_one_backward_keep_their_own_choice(patched
     def block(hidden, cos, sin):
         return module(hidden, (cos, sin), mask)[0]
 
+    torch._dynamo.reset()
+    run = torch.compile(block, backend = "eager") if compiled else block
+
     # Each chunk's rotary tables come from the model forward, outside the layer checkpoint.
     chunks = [rotary(hidden, positions) for _ in range(2)]
     want, = torch.autograd.grad(sum(block(hidden, *c).square().mean() for c in chunks), hidden)
-    first = checkpoint(block, hidden, *chunks[0], use_reentrant = False)
+    before = zoo.QWEN4_QSA_TOPK_STATS.get("sparse_calls", 0)
+    first = checkpoint(run, hidden, *chunks[0], use_reentrant = False)
     free[0] = 1
-    second = checkpoint(block, hidden, *chunks[1], use_reentrant = False)
+    second = checkpoint(run, hidden, *chunks[1], use_reentrant = False)
     free[0] = 1 << 40
     got, = torch.autograd.grad(first.square().mean() + second.square().mean(), hidden)
+    # Dense first chunk, sparse second chunk: its forward plus its recompute.
+    assert zoo.QWEN4_QSA_TOPK_STATS.get("sparse_calls", 0) - before == 2
     torch.testing.assert_close(got, want, rtol = 1e-4, atol = 1e-6)
 
 
-def test_eager_probes_small_working_sets(patched, monkeypatch):
+def test_small_working_sets_are_probed(patched, monkeypatch):
     _simulated_card(monkeypatch, lambda: 1)
     module, hidden, _, _, _ = _attention_case()
-    assert zoo._QSA_DENSE_NO_PROBE_BYTES > 2 * 4 * 41 * 41 * 4
     assert zoo._qsa_topk_sparse_ok(module, hidden, (1, 41), {}) == "torch"

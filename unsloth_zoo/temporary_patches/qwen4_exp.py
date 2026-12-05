@@ -1117,8 +1117,6 @@ def _free_device_bytes(device):
     return max(0, usable)
 
 
-# Compiled forwards keep dense working sets up to this size without asking the card: no probe, no graph break.
-_QSA_DENSE_NO_PROBE_BYTES = 1 << 30
 _QSA_DENSE_DECISIONS = "_unsloth_qsa_dense_exceeds"
 
 
@@ -1151,14 +1149,13 @@ def _dense_exceeds_free_bytes(module, device, batch, seq, need, anchor=None):
 
 def _dense_scores_exceed_card(hidden_states, batch, heads, seq, module=None, anchor=None):
     """Dense QSA attention without a fused kernel for this head dim (T4 / sm75: SDPA's math path) holds
-    [batch, heads, seq, seq] fp32 scores plus a same-size softmax output, 2 x 16 GiB at 16K tokens on
-    Qwen4-35B-A3B. True when that cannot fit the card: the chunked torch sparse path is then the only one that
-    runs (slower, O(seq * budget) memory)."""
+    [batch, heads, seq, seq] fp32 scores (16 GiB at 16K tokens on Qwen4-35B-A3B). Measured T4 peak, torch 2.14:
+    3x the scores (masked scores, _safe_softmax output and mask), 3.5x under grad. True when that cannot fit the
+    card: the chunked torch sparse path is then the only one that runs (slower, O(seq * budget) memory)."""
     if not hidden_states.is_cuda:
         return False
-    need = 2 * batch * heads * seq * seq * 4
-    if need <= _QSA_DENSE_NO_PROBE_BYTES and torch.compiler.is_compiling():
-        return False
+    scores = batch * heads * seq * seq * 4
+    need = scores * 7 // 2 if torch.is_grad_enabled() else scores * 3
     return _dense_exceeds_free_bytes(module, hidden_states.device, batch, seq, need, anchor)
 
 
