@@ -162,3 +162,19 @@ def test_native_adamw4bit_step_declines_what_it_does_not_cover(monkeypatch):
     monkeypatch.setenv("UNSLOTH_CPU_ADAMW4BIT_NATIVE", "0")
     assert not native.native_adamw4bit_step(w, torch.randn(256, 256), st, tab, *args, 256)
     assert torch.equal(st["v_scale"], torch.zeros(512))  # nothing written
+
+
+@pytest.mark.parametrize("name", ["m_codes", "m_scale", "v_codes", "v_scale", "v_col"])
+def test_native_adamw4bit_step_declines_a_strided_state_tensor(name):
+    _native_or_skip()
+    tab = _table()
+    w = torch.randn(256, 256)
+    st = _state(w, True)
+    backing = torch.full((st[name].numel(), 2), 7, dtype = st[name].dtype)
+    backing[:, 0] = st[name]
+    st[name] = backing[:, 0]
+    assert not st[name].is_contiguous()
+    args = (0.9, 0.999, 1e-8, 1.0, 1e-3, 1.0, 1)
+    w0 = w.clone()
+    assert not native.native_adamw4bit_step(w, torch.randn(256, 256), st, tab, *args, 256)
+    assert torch.equal(w, w0) and bool((backing[:, 1] == 7).all())
