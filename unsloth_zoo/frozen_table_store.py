@@ -1006,10 +1006,16 @@ class FrozenTableStore:
         step = max(64, _READ_CHUNK_BYTES // max(1, plane.row_bytes))
         segments = list(self._segments(plane, uniq))
         n = min(self.read_threads, sum(-(-(b - a) // step) for _, _, a, b in segments))
+        # Every caller of this store shares read_threads readers (two gathers at once would otherwise double them).
+        slots = self.__dict__.get("_read_slots")
+        if slots is None:
+            slots = self.__dict__.setdefault("_read_slots", threading.BoundedSemaphore(self.read_threads))
         # After a worker failed to start, read inline: each failed submit leaves a queued item behind.
+        # numpy.take like the workers: index_select(out=) refuses inference-mode staging outside inference mode.
         if n <= 1 or (self.mode == "ram" and uniq.numel() <= step) or getattr(self, "_read_submit_failed", False):
             for s, local, a, b in segments:
-                torch.index_select(s.view, 0, local, out=out[a:b])
+                with slots:
+                    np.take(s.view.numpy(), local.numpy(), axis=0, out=out[a:b].numpy())
             return
         tasks = []
         for s, local, a, b in segments:
@@ -1024,21 +1030,28 @@ class FrozenTableStore:
 
         def drain():
             while True:
-                with cond:
-                    task = None if state["closed"] or state["error"] is not None else next(pending, None)
-                    if task is None:
-                        return
-                    state["active"] += 1
+                counted = False
                 try:
-                    np.take(task[0].numpy(), task[1].numpy(), axis=0, out=task[2].numpy())
+                    with cond:
+                        task = None if state["closed"] or state["error"] is not None else next(pending, None)
+                        if task is None:
+                            return
+                        state["active"] += 1
+                        counted = True
+                    with slots:
+                        np.take(task[0].numpy(), task[1].numpy(), axis=0, out=task[2].numpy())
                 except BaseException as exception:
+                    if not counted:
+                        raise
                     with cond:
                         if state["error"] is None:
                             state["error"] = exception
                 finally:
-                    with cond:
-                        state["active"] -= 1
-                        cond.notify_all()
+                    # The count and its release share one try, so an interrupt between them cannot strand the wait.
+                    if counted:
+                        with cond:
+                            state["active"] -= 1
+                            cond.notify_all()
 
         pool = _read_pool(self.read_threads)
         try:

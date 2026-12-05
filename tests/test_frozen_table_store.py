@@ -1522,3 +1522,56 @@ def test_mmap_reads_inline_after_a_worker_failed_to_start(tmp_path, monkeypatch)
         assert torch.equal(out.view(torch.bfloat16), full[ids])
     assert len(submits) == 1  # no work item queued per lookup once a start failed
     store.close()
+
+
+def test_mmap_reads_into_inference_mode_staging_after_a_failed_worker_start(tmp_path, monkeypatch):
+    # CUDA's pinned staging can be created under inference_mode and reused under no_grad: the inline reads after a
+    # failed start must write it like the workers do.
+    store, plane, full = _disk_store(tmp_path, monkeypatch, 4)
+
+    class FailingPool:
+        def submit(self, fn, *args):
+            raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(fts, "_read_pool", lambda n: FailingPool())
+    ids = torch.arange(0, 4096, 3)
+    with torch.inference_mode():
+        out = torch.empty((ids.numel(), plane.row_bytes), dtype = torch.uint8)
+        store._read_mmap(plane, ids, out)
+    with torch.no_grad():
+        store._read_mmap(plane, ids, out)
+    assert torch.equal(out.view(torch.bfloat16), full[ids])
+    store.close()
+
+
+def test_mmap_read_concurrency_holds_across_concurrent_callers(tmp_path, monkeypatch):
+    import time
+
+    fts._read_pool(8)
+    store, plane, full = _disk_store(tmp_path, monkeypatch, 2)
+    lock, live, peak = threading.Lock(), [0], [0]
+    real_take = fts.np.take
+
+    def take(*args, **kwargs):
+        with lock:
+            live[0] += 1
+            peak[0] = max(peak[0], live[0])
+        time.sleep(0.002)
+        try:
+            return real_take(*args, **kwargs)
+        finally:
+            with lock:
+                live[0] -= 1
+
+    monkeypatch.setattr(fts.np, "take", take)
+    ids = torch.arange(4096)
+    outs = [torch.empty((ids.numel(), plane.row_bytes), dtype = torch.uint8) for _ in range(2)]
+    callers = [threading.Thread(target = store._read_mmap, args = (plane, ids, o)) for o in outs]
+    for t in callers:
+        t.start()
+    for t in callers:
+        t.join()
+    for o in outs:
+        assert torch.equal(o.view(torch.bfloat16), full[ids])
+    assert 1 <= peak[0] <= 2, peak[0]
+    store.close()
