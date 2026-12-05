@@ -106,41 +106,54 @@ def test_fp8_merged_16bit_passes_a_disk_with_room(tmp_path, monkeypatch):
     _export(peft_model, base, str(tmp_path / "fits"), monkeypatch, free = needed + 1)
 
 
-def _shards(tmp_path, scale_apart):
-    d = tmp_path / ("apart" if scale_apart else "together")
-    d.mkdir()
-    w = lambda: torch.zeros(256, 256, dtype = torch.float8_e4m3fn)  # noqa: E731
-    one = {"a.weight": w(), "b.weight": w()}
-    two = {"c.weight": w(), "c.weight_scale_inv": torch.ones(1, 1)}
-    (two if scale_apart else one)["a.weight_scale_inv"] = torch.ones(1, 1)
-    save_file(one, str(d / "1.safetensors"))
-    save_file(two, str(d / "2.safetensors"))
-    return str(d)
+def _w():
+    return torch.zeros(256, 256, dtype = torch.float8_e4m3fn)
 
 
-@pytest.mark.parametrize("scale_apart", [False, True])
-def test_second_rewrite_needs_all_growth_plus_largest(tmp_path, monkeypatch, scale_apart):
+_LAYOUTS = {
+    "together": ({"a.weight": _w(), "a.weight_scale_inv": torch.ones(1, 1), "b.weight": _w()},
+                 {"c.weight": _w(), "c.weight_scale_inv": torch.ones(1, 1)}),
+    "apart": ({"a.weight": _w(), "b.weight": _w()},
+              {"c.weight": _w(), "c.weight_scale_inv": torch.ones(1, 1), "a.weight_scale_inv": torch.ones(1, 1)}),
+    # A row-sharded table's shared scale belongs to every `<table>.shard_<i>.weight`.
+    "table": ({"t.shard_0.weight": _w(), "b.weight": _w()},
+              {"t.shard_1.weight": _w(), "t.weight_scale": torch.ones(1, 1)}),
+}
+
+
+@pytest.mark.parametrize("layout", list(_LAYOUTS))
+def test_cleanup_rewrite_needs_all_growth_plus_largest(tmp_path, monkeypatch, layout):
     from unsloth_zoo import saving_utils
-    d = _shards(tmp_path, scale_apart)
     names = ["1.safetensors", "2.safetensors"]
+    for name, tensors in zip(names, _LAYOUTS[layout]):
+        save_file(tensors, str(tmp_path / name))
+    d = str(tmp_path)
     new = [saving_utils._dequantized_shard_bytes(os.path.join(d, n), 2) for n in names]
     growth = [n - os.path.getsize(os.path.join(d, f)) for n, f in zip(new, names)]
     one_pass, both = max(new[0], growth[0] + new[1]), sum(growth) + max(new)
     monkeypatch.setattr(saving_utils, "_REFRESH_DISK_MARGIN", 0)
-    def check(free, **kwargs):
+    def check(free, fp8_cleanup = True):
         monkeypatch.setattr(saving_utils.shutil, "disk_usage", lambda path: _Usage(free * 2, free, free))
-        saving_utils._check_disk_for_dequantized_export(d, names, torch.bfloat16, **kwargs)
-    # A scale in another shard than its weight is dropped by a cleanup rewrite after the pass.
+        saving_utils._check_disk_for_dequantized_export(d, names, torch.bfloat16, fp8_cleanup = fp8_cleanup)
     check(both)
-    if scale_apart:
-        with pytest.raises(RuntimeError):
-            check(both - 1)
-    else:
-        check(one_pass)
-        with pytest.raises(RuntimeError):
-            check(one_pass - 1)
-        with pytest.raises(RuntimeError):
-            check(both - 1, rewrites_again = True)
+    with pytest.raises(RuntimeError):
+        check((one_pass if layout == "together" else both) - 1)
+    # Without the FP8 cleanup (compressed decode, then an in-place merge) one pass is the peak.
+    check(one_pass, fp8_cleanup = False)
+
+
+def test_fp4_weight_found_from_a_scale_in_another_shard(tmp_path, monkeypatch):
+    from unsloth_zoo import saving_utils
+    names = ["1.safetensors", "2.safetensors"]
+    save_file({"e.weight": torch.zeros(256, 128, dtype = torch.int8)}, str(tmp_path / names[0]))
+    save_file({"e.scale": torch.ones(256, 8).to(torch.float8_e8m0fnu)}, str(tmp_path / names[1]))
+    sizes = [os.path.getsize(tmp_path / n) for n in names]
+    monkeypatch.setattr(saving_utils, "_REFRESH_DISK_MARGIN", 0)
+    # 256 x 256 bf16 values widen from 256 x 128 packed bytes: far more than two packed shards hold.
+    free = sum(sizes) + 256 * 128
+    monkeypatch.setattr(saving_utils.shutil, "disk_usage", lambda path: _Usage(free * 2, free, free))
+    with pytest.raises(RuntimeError):
+        saving_utils._check_disk_for_dequantized_export(str(tmp_path), names, torch.bfloat16)
 
 
 def test_dequantized_shard_bytes_widen_only_quantized_weights(tmp_path):
