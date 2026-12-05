@@ -530,8 +530,7 @@ def qwen4_exp_ple_layer_forward(self, hidden_states, input_ids, past_key_values,
         _reference_ple_forward = _reference_qwen4_moe_ple_forward
     # Keep residual half: fp32 gate sum under autocast would promote it and later MoE inputs
     device_type = hidden_states.device.type
-    # is_autocast_available is untraceable on torch <= 2.11 (a graph break in every compiled PLE layer); a traced
-    # device has autocast.
+    # is_autocast_available graph-breaks on torch <= 2.11; a traced device has autocast.
     if (
         hidden_states.dtype in (torch.bfloat16, torch.float16)
         and (torch.compiler.is_compiling() or torch.amp.is_autocast_available(device_type))

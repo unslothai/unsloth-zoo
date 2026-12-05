@@ -27,7 +27,7 @@ torch = pytest.importorskip("torch")
 try:
     from unsloth_zoo.temporary_patches import qwen4_exp
 except ImportError as _e:
-    pytest.skip(f"unsloth_zoo unavailable: {_e}", allow_module_level = True)
+    pytest.skip(f"unsloth_zoo import failed (needs unsloth + transformers): {_e}", allow_module_level = True)
 
 
 class _PLE(torch.nn.Module):
