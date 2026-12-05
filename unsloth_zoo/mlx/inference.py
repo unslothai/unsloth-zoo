@@ -5595,40 +5595,87 @@ _PLAIN_MOE_CONTRACT = {
 }
 
 
-def _moe_dispatch_bindings(objects, roots = ("__call__", "__getattribute__", "__getattr__", "__getitem__", "__contains__"), *, follow = True):
+def _followed_code(value):
+    function = value.fget if isinstance(value, property) else getattr(value, "__func__", value)
+    return getattr(function, "__code__", None)
+
+
+def _replayed_walk(records, trace):
+    bindings = []
+    for i, position, name, code in trace[1]:
+        space_key, space = records[i][1][position]
+        if isinstance(space_key, tuple) and name not in space:
+            return None
+        value = space.get(name)
+        if _followed_code(value) is not code:
+            return None
+        bindings.append((space, name, value))
+    if all((name in records[j][0] if item else hasattr(records[j][0], name)) is outcome for j, name, item, outcome in trace[2]):
+        return tuple(bindings)
+    return None
+
+
+def _moe_dispatch_bindings(objects, roots = ("__call__", "__getattribute__", "__getattr__", "__getitem__", "__contains__"), *, follow = True,
+                           walks = None):
     """Bind instance and full-MRO entries reached by native dispatch bodies.
     Attribute discovery is conservative and follows Python helpers and property getters.
     Child mappings contribute stored fields; methods resolve through instance/class dictionaries.
+    `walks` (one scope's table) replays the walk of objects with the same class hierarchies, rechecking every followed
+    body and every attribute and item probe against them; any difference walks again. Probes must be pure lookups.
     """
-    records, found, seen = [], {}, set()
+    records, found, seen = [], {}, {}
     for obj in objects:
         if obj is None or id(obj) in seen:
             continue
-        seen.add(id(obj))
+        seen[id(obj)] = len(records)
         hierarchy = obj.__mro__ if isinstance(obj, type) else type(obj).__mro__
         spaces = [(id(cls), _class_namespace(cls)) for cls in hierarchy]
         if not isinstance(obj, type):
             spaces.append((id(obj), vars(obj)))
             if isinstance(obj, dict):
                 spaces.append(((id(obj), "items"), obj))
-        records.append((obj, spaces))
+        records.append((obj, spaces, hierarchy))
+    key = None
+    if walks is not None:
+        # The trace holds the hierarchies, so the class ids in its key stay unique while it lives.
+        key = (roots, follow, tuple((isinstance(obj, type), tuple(map(id, hierarchy))) for obj, _, hierarchy in records))
+        trace = walks.get(key)
+        if trace is not None:
+            try:
+                bindings = _replayed_walk(records, trace)
+            except Exception:   # a mismatched replay may touch what a full walk would not; that walk decides
+                bindings = None
+            if bindings is not None:
+                return bindings
+    steps, probes = {}, {}
+
+    def probe(j, name, item = False):
+        outcome = name in records[j][0] if item else hasattr(records[j][0], name)
+        if key is not None:
+            probes.setdefault((j, name, item), outcome)
+        return outcome
+
     pending = [(i, name) for i in range(len(records)) for name in roots]
-    seen.clear()
+    seen = set()
     while pending:
         i, name = pending.pop()
         if (i, name) in seen:
             continue
         seen.add((i, name))
-        for key, space in records[i][1]:
-            if isinstance(key, tuple) and name not in space:
+        for position, (space_key, space) in enumerate(records[i][1]):
+            if isinstance(space_key, tuple) and not probe(i, name, True):
                 continue
             value = space.get(name)
-            found[key, name] = (space, name, value)
-            function = value.fget if isinstance(value, property) else getattr(value, "__func__", value)
-            code = getattr(function, "__code__", None)
+            code = _followed_code(value)
+            found[space_key, name] = (space, name, value)
+            if key is not None:
+                steps.setdefault((space_key, name), (i, position, name, code))
             if follow and code is not None:
-                pending.extend((j, attr) for attr in code.co_names for j, (obj, _) in enumerate(records)
-                               if (j, attr) not in seen and hasattr(obj, attr))
+                pending.extend((j, attr) for attr in code.co_names for j in range(len(records))
+                               if (j, attr) not in seen and probe(j, attr))
+    if key is not None:
+        walks[key] = (tuple(hierarchy for _, _, hierarchy in records), tuple(steps.values()),
+                      tuple((j, name, item, outcome) for (j, name, item), outcome in probes.items()))
     return tuple(found.values())
 
 
@@ -5874,7 +5921,8 @@ class _PlainMoE:
         self.shared = experts.shared or _PlainMoEShared()
         self.weights = tuple(_projection_tensors(p) for p in self.projections)
         self.bindings = _moe_dispatch_bindings((*self.projections, *self.parents, self.router,
-                                                getattr(type(block), "_unsloth_router_native", type(block))))
+                                                getattr(type(block), "_unsloth_router_native", type(block))),
+                                               walks = experts.walks)
         self.bindings += tuple(bindings)
         self.bindings += tuple(
             (p, name, tensor) for p in self.projections for name, tensor in zip(("weight", "scales", "biases"), _projection_tensors(p)))
@@ -6141,6 +6189,7 @@ class _RoutedExperts:
         self.batch_plans = {}
         self.verify_context = None
         self.shared = None
+        self.walks = None
 
     def plain(self, block, x, native):
         if (x.ndim != 3 or x.shape[:2] != (1, 1) or block.training
@@ -6689,7 +6738,7 @@ def fused_moe_routed_experts(model, *, _modules = None):
     verify blocks, so without either scope the blocks stay native. Training and distributed models keep the native experts, and so does
     every model while UNSLOTH_MLX_ROUTED_EXPERTS=0.
     """
-    changed = []
+    changed, walks = [], {}   # this scope's binding walks, shared by structurally identical layers
     try:
         with _MOE_ROUTER_LOCK:
             modules = _fusion_modules(model, _modules)
@@ -6711,6 +6760,7 @@ def fused_moe_routed_experts(model, *, _modules = None):
                     experts = _moe_routed_experts(module)
                     if experts is None:
                         continue
+                    experts.walks = walks
                     module._unsloth_moe_routed = experts
                     module._unsloth_moe_routed_scopes = 1
                     changed.append(module)

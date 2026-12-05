@@ -484,6 +484,16 @@ def test_plain_moe_qwen4_refuses_cached_contract_drift(target, name, monkeypatch
         assert not fusion._PlainMoE(block, experts, initial.shared_bindings).shared.check()
 
 
+def test_plain_moe_qwen4_layers_in_one_scope_share_the_binding_walk():
+    model, x = nn.Module(), mx.ones((1, 1, 512), mx.bfloat16)
+    model.layers = [_plain_qwen4(256), _plain_qwen4(256)]
+    with fusion.inference_scopes(model):
+        experts = [layer._unsloth_moe_routed for layer in model.layers]
+        traces = [(mx.eval(e.plain(layer, x, lambda: layer(x))), dict(e.walks))[1] for e, layer in zip(experts, model.layers)]
+        assert all(e.plain_plan for e in experts) and traces[0].keys() == traces[1].keys() and len(traces[1]) == 1
+        assert all(traces[1][k] is v for k, v in traces[0].items())
+
+
 @pytest.mark.parametrize("rows", [1, 3])
 @pytest.mark.parametrize("failure", ["bits", "build", "compile", "plan"])
 def test_plain_moe_qwen4_failed_actual_verdict_stays_native(monkeypatch, failure, rows):
