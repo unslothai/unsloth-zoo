@@ -253,6 +253,36 @@ def test_a_decoder_that_swaps_its_weights_per_modality_trains_through_adapters_o
         clef_training_network(SimpleNamespace(model = decoder), full_finetuning = True)
 
 
+@pytest.mark.parametrize("targets", [None, "all-linear"])
+def test_deepseek_v4_clef_defaults_adapt_attention_without_stacked_experts(targets):
+    from unsloth_zoo.mlx.decision import _decoder_for_training
+
+    Config = pytest.importorskip("mlx_vlm.models.deepseek_v4.config").ModelConfig
+    Model = pytest.importorskip("mlx_vlm.models.deepseek_v4.deepseek_v4").Model
+    config = Config(
+        vocab_size = 128, hidden_size = 64, intermediate_size = 128, moe_intermediate_size = 64,
+        num_hidden_layers = 1, num_attention_heads = 2, num_key_value_heads = 1,
+        n_shared_experts = 1, n_routed_experts = 2, num_experts_per_tok = 1,
+        q_lora_rank = 32, qk_rope_head_dim = 16, head_dim = 32,
+        o_groups = 1, o_lora_rank = 32, index_n_heads = 2, index_head_dim = 16, index_topk = 8,
+        max_position_embeddings = 128, compress_ratios = [0], hc_mult = 1, num_hash_layers = 0,
+    )
+    model = Model(config)
+    pipeline = SimpleNamespace(model = model, _experts_apart = False)
+
+    with pytest.raises(ValueError, match = "stacked experts"):
+        _decoder_for_training(pipeline, False, 4, 4, ["all-linear", "switch_mlp"])
+    with pytest.raises(ValueError, match = "No MLX LoRA target modules"):
+        _decoder_for_training(pipeline, False, 4, 4, targets, finetune_attention_modules = False)
+    _decoder_for_training(pipeline, False, 4, 4, targets)
+
+    adapted = {path for path, module in model.named_modules() if "lora_a" in module}
+    assert adapted == {f"language_model.model.layers.0.attn.{name}" for name in ("wq_a", "wq_b", "wkv", "wo_b")}
+    # wo_a is a 3-D MultiLinear and the routed experts are SwitchLinear stacks.
+    assert model.language_model.model.layers[0].attn.wo_a.weight.ndim == 3
+    assert not any("switch_mlp" in path for path in adapted)
+
+
 def _decoder(quantized = False, bits = 8):
     from mlx_lm.models import qwen3_5
 
