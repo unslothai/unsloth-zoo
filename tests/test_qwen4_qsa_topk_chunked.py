@@ -302,3 +302,32 @@ def test_small_working_sets_are_probed(patched, monkeypatch):
     _simulated_card(monkeypatch, lambda: 1)
     module, hidden, _, _, _ = _attention_case()
     assert zoo._qsa_topk_sparse_ok(module, hidden, (1, 41), {}) == "torch"
+
+
+def test_strict_recompute_detected_on_this_torch():
+    # Drift guard: if torch renames its non-reentrant recompute hook, every recompute replays (safe, no fallback).
+    assert zoo._strict_recompute_detected()
+
+
+@pytest.mark.parametrize("reentrant", [False, True])
+def test_reentrant_recompute_may_fall_back_to_sparse(patched, monkeypatch, reentrant):
+    from torch.utils.checkpoint import checkpoint
+
+    monkeypatch.setenv("UNSLOTH_SPARSE_ATTN_BACKEND", "torch")
+    free = [1 << 40]
+    _simulated_card(monkeypatch, lambda: free[0])
+    module, hidden, cos, sin, mask = _attention_case()
+
+    def block(hidden):
+        return module(hidden, (cos, sin), mask)[0]
+
+    want, = torch.autograd.grad(block(hidden).square().mean(), hidden)
+    before = zoo.QWEN4_QSA_TOPK_STATS.get("sparse_calls", 0)
+    out = checkpoint(block, hidden, use_reentrant = reentrant)
+    free[0] = 1  # dense no longer fits by backward
+    hidden.grad = None
+    out.square().mean().backward()  # use_reentrant=True rejects autograd.grad
+    got = hidden.grad
+    # Non-reentrant must replay dense; reentrant rebuilds the graph and takes the sparse path.
+    assert zoo.QWEN4_QSA_TOPK_STATS.get("sparse_calls", 0) - before == (1 if reentrant else 0)
+    torch.testing.assert_close(got, want, rtol = 1e-4, atol = 1e-6)

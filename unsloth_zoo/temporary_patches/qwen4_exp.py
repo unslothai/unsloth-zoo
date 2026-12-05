@@ -1125,19 +1125,57 @@ def _in_backward():
     return task_id is not None and task_id() != -1
 
 
+def _in_strict_recompute():
+    """Non-reentrant checkpoint recompute: torch checks its saved tensors against the forward's."""
+    try:
+        hooks = torch._C._autograd._top_saved_tensors_default_hooks(False)
+    except Exception:
+        return True
+    return hooks is not None and "_recomputation_hook" in getattr(hooks[0], "__qualname__", "")
+
+
+_STRICT_RECOMPUTE_DETECTED = None
+
+
+def _strict_recompute_detected():
+    """Whether _in_strict_recompute recognises this torch's non-reentrant recompute; if not, always replay."""
+    global _STRICT_RECOMPUTE_DETECTED
+    if _STRICT_RECOMPUTE_DETECTED is None:
+        from torch.utils.checkpoint import checkpoint
+        seen = []
+        def probe(x):
+            if _in_backward():
+                seen.append(_in_strict_recompute())
+            return (x * 2).sin()
+        try:
+            with torch.inference_mode(False), torch.enable_grad():
+                x = torch.ones(1, requires_grad=True)
+                checkpoint(probe, x, use_reentrant=False).sum().backward()
+            _STRICT_RECOMPUTE_DETECTED = seen == [True]
+        except Exception:
+            _STRICT_RECOMPUTE_DETECTED = False
+    return _STRICT_RECOMPUTE_DETECTED
+
+
 @torch.compiler.disable
 def _dense_exceeds_free_bytes(module, device, batch, seq, need, anchor=None):
-    """Asks the card in forward. Checkpoint recomputation runs inside backward and reuses that forward's answer:
-    switching dense <-> sparse there saves different tensors and breaks the backward. `anchor` (the rotary cos,
-    kept alive by the checkpoint until backward) tells apart same-shape forwards awaiting one backward.
+    """Asks the card in forward. A non-reentrant checkpoint recompute reuses that forward's answer: switching
+    dense <-> sparse there saves different tensors and breaks the backward. A reentrant recompute (torch's
+    use_reentrant=True, Unsloth's checkpointers) rebuilds the graph, so a dense answer may still fall back to
+    sparse. `anchor` (the rotary cos, kept alive by the checkpoint until backward) tells apart same-shape
+    forwards awaiting one backward.
     Disabled for Dynamo: traced inside the try block it skips the whole attention frame."""
     try:
         decisions = module.__dict__.setdefault(_QSA_DENSE_DECISIONS, {})
     except AttributeError:
         decisions = {}
     key = (str(device), batch, seq, anchor.data_ptr() if isinstance(anchor, torch.Tensor) else None)
-    if key in decisions and _in_backward():
-        return decisions[key]
+    if _in_backward():
+        if key in decisions and (decisions[key] or not _STRICT_RECOMPUTE_DETECTED or _in_strict_recompute()):
+            return decisions[key]
+        free = _free_device_bytes(device)
+        return free is not None and need > free
+    _strict_recompute_detected()
     free = _free_device_bytes(device)
     exceeds = free is not None and need > free
     decisions.pop(key, None)
