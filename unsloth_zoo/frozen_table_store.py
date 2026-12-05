@@ -1122,27 +1122,25 @@ class FrozenTableStore:
         pending = iter(tasks)
         state = {"active": 0, "error": None, "closed": False}
 
-        def drain():
+        def drain(worker=True):
+            # Only pool workers are counted: the cleanup below runs on the calling thread, so the caller's own reads
+            # are over by then, and a signal (delivered to the caller only) can never strand an uncounted release.
             while True:
-                counted = False
-                try:
-                    with cond:
-                        task = None if state["closed"] or state["error"] is not None else next(pending, None)
-                        if task is None:
-                            return
+                with cond:
+                    task = None if state["closed"] or state["error"] is not None else next(pending, None)
+                    if task is None:
+                        return
+                    if worker:
                         state["active"] += 1
-                        counted = True
+                try:
                     with slots:
                         np.take(task[0].numpy(), task[1].numpy(), axis=0, out=task[2].numpy())
                 except BaseException as exception:
-                    if not counted:
-                        raise
                     with cond:
                         if state["error"] is None:
                             state["error"] = exception
                 finally:
-                    # The count and its release share one try, so an interrupt between them cannot strand the wait.
-                    if counted:
+                    if worker:
                         with cond:
                             state["active"] -= 1
                             cond.notify_all()
@@ -1155,7 +1153,7 @@ class FrozenTableStore:
                 except RuntimeError:
                     self._read_submit_failed = True
                     break
-            drain()
+            drain(worker=False)
         finally:
             # Also on KeyboardInterrupt (in submit, a read or the wait): close the list, then wait out every read
             # in flight, so nothing writes into out (CUDA's reused pinned staging) once this returns or raises.
