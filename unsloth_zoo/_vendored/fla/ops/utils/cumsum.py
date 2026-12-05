@@ -53,8 +53,7 @@ def chunk_local_cumsum_scalar_kernel(
     else:
         bos, eos = i_b * T, i_b * T + T
 
-    # Reverse cumsum: load / store in reversed index order and run the forward tl.cumsum (upstream fla 6d9a924),
-    # not sum - cumsum + s, which cancels catastrophically next to a large value in the chunk.
+    # Reverse via reversed indices + forward tl.cumsum (fla 6d9a924): sum - cumsum + s cancels next to a large value.
     if REVERSE:
         o_t = i_t * BT + (BT - 1 - tl.arange(0, BT))
     else:

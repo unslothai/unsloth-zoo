@@ -59,7 +59,7 @@ def _child(body):
         [sys.executable, "-c", _PRELUDE + textwrap.dedent(body)],
         capture_output = True, text = True, env = env, timeout = 600,
     )
-    line = [l for l in out.stdout.splitlines() if l.startswith("RESULT ")]
+    line = [x for x in out.stdout.splitlines() if x.startswith("RESULT ")]
     assert out.returncode == 0 and line, out.stderr[-3000:]
     return json.loads(line[-1][len("RESULT "):])
 
