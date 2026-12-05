@@ -14,9 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Qwen4 (qwen4_moe / qwen4_exp, transformers >= 5.26) QSA within the token budget runs SDPA with is_causal instead
-of the dense selection mask; padded, packed, cached, over-budget, is_causal=False and non-SDPA calls keep the stock
-masked path bit for bit. CPU runs force the path (UNSLOTH_QWEN4_QSA_DENSE_CAUSAL=force skips the CUDA backend probe)."""
+"""In-budget Qwen4 QSA runs SDPA is_causal and matches the stock masked path; ineligible calls keep it bit for bit."""
 
 import importlib
 
@@ -65,7 +63,6 @@ def _model(family, prefix, budget, attn = "sdpa"):
     torch.manual_seed(0)
     model = getattr(modeling, f"{prefix}ForCausalLM")(config).float().train()
     calls = {"masked_sdpa": 0}
-    # Count SDPA calls that still carry a mask, at the torch entry (below every wrapper).
     real = torch.nn.functional.scaled_dot_product_attention
 
     def counting(*args, **kwargs):
@@ -104,8 +101,8 @@ def test_within_budget_matches_stock(monkeypatch, family, prefix, seq, ones_mask
     kwargs = {"attention_mask": torch.ones_like(ids)} if ones_mask else {}
     stock = _run(monkeypatch, model, calls, False, ids, **kwargs)
     fast = _run(monkeypatch, model, calls, True, ids, **kwargs)
-    assert stock[2] == 0 and stock[3] == 1 and stock[4] == 0     # one attention layer, masked
-    assert fast[2] == 1 and fast[3] == 0 and fast[4] == 1        # engaged once per forward, SDPA unmasked
+    assert stock[2] == 0 and stock[3] == 1 and stock[4] == 0
+    assert fast[2] == 1 and fast[3] == 0 and fast[4] == 1
     assert _rel(fast[0], stock[0]) < 1e-5
     assert stock[1].keys() == fast[1].keys()
     for name in stock[1]:
@@ -151,7 +148,7 @@ def test_patch_is_idempotent(family, prefix):
     assert q4._sdpa_unwraps_to_dense(sdpa)
     assert not getattr(text_forward.__wrapped__, "_unsloth_qsa_dense", False)
     assert not getattr(sdpa.__wrapped__, "_unsloth_qsa_dense", False)
-    # the stock indexer and mask builder are untouched (Unsloth's compiled copies use them as they are)
+    # indexer and mask builder stay stock: Unsloth's compiled copies use them unchanged
     assert not getattr(getattr(modeling, f"{prefix}TextQSAIndexer").forward, "_unsloth_qsa_dense", False)
 
 
@@ -163,7 +160,7 @@ def test_sdpa_hook_only_acts_on_flagged_calls():
     module.is_causal, module.num_key_value_groups, module.training = True, 2, False
     torch.manual_seed(0)
     q, k, v = torch.randn(1, 4, 6, 8), torch.randn(1, 2, 6, 8), torch.randn(1, 2, 6, 8)
-    window = torch.ones(6, 6, dtype = torch.bool).tril().triu(-1)[None, None]   # not causal: a 2-wide band
+    window = torch.ones(6, 6, dtype = torch.bool).tril().triu(-1)[None, None]
     plain = sdpa(module, q, k, v, window, scaling = 0.5)[0]
     flagged = sdpa(module, q, k, v, None, scaling = 0.5, **{q4._QSA_DENSE_KWARG: True})[0]
     causal = sdpa(module, q, k, v, torch.ones(6, 6, dtype = torch.bool).tril()[None, None], scaling = 0.5,
@@ -180,7 +177,7 @@ def test_decision_checks_backend_and_tracing(monkeypatch):
     config._attn_implementation = "sdpa"
     ids = torch.zeros(1, 16, dtype = torch.long)
     monkeypatch.setenv("UNSLOTH_QWEN4_QSA_DENSE_CAUSAL", "1")
-    assert not q4._qsa_dense_causal(config, ids, None, None, False, {})   # CPU: no fused kernel probe passes
+    assert not q4._qsa_dense_causal(config, ids, None, None, False, {})
     monkeypatch.setenv("UNSLOTH_QWEN4_QSA_DENSE_CAUSAL", "force")
     from torch._subclasses.fake_tensor import FakeTensorMode
     with FakeTensorMode() as mode:
@@ -189,7 +186,6 @@ def test_decision_checks_backend_and_tracing(monkeypatch):
 
 
 def test_selection_is_the_causal_prefix_within_budget():
-    """The premise, on transformers' own indexer: within budget every query selects exactly keys 0..q."""
     modeling = _modeling("qwen4_moe")
     if modeling is None:
         pytest.skip("transformers without the top-k qwen4_moe indexer")
@@ -200,7 +196,6 @@ def test_selection_is_the_causal_prefix_within_budget():
         idx = modeling.select_compression_indices(scores, counts, budget, group_size = 4)
         mask = build_selection_mask(idx, seq)
         assert torch.equal(mask, torch.ones(seq, seq, dtype = torch.bool).tril().expand(2, -1, -1)), (seq, budget)
-    # over budget: strictly sparser
     seq = 40
     counts = torch.arange(seq + 1).expand(1, -1)
     idx = modeling.select_compression_indices(torch.randn(1, seq, 10), counts, 16, group_size = 4)
@@ -208,8 +203,7 @@ def test_selection_is_the_causal_prefix_within_budget():
 
 
 def test_decision_declines_packed_cached_and_non_sdpa(monkeypatch):
-    """Packed rows (cu_seq_lens / packed_seq_lengths), a cache, output_attentions or a non-SDPA backend never take
-    the dense path (a full forward with cu_seq_lens needs flash-linear-attention for the GDN layers)."""
+    """Tested on the decision: a full forward with cu_seq_lens needs flash-linear-attention for the GDN layers."""
     modeling = _modeling("qwen4_moe")
     if modeling is None:
         pytest.skip("transformers without the top-k qwen4_moe indexer")
@@ -224,17 +218,16 @@ def test_decision_declines_packed_cached_and_non_sdpa(monkeypatch):
     assert not q4._qsa_dense_causal(config, ids, None, None, False, {"packed_seq_lengths": cu})
     assert not q4._qsa_dense_causal(config, ids, None, None, False, {"output_attentions": True})
     assert not q4._qsa_dense_causal(config, ids, None, object(), False, {})
-    assert q4._qsa_dense_causal(config, ids, None, None, None, {})          # use_cache from the config (False)
+    assert q4._qsa_dense_causal(config, ids, None, None, None, {})
     assert not q4._qsa_dense_causal(config, ids, None, None, True, {})
-    assert not q4._qsa_dense_causal(config, ids, torch.ones(1, 16)[None], None, False, {})   # 3D mask
-    assert not q4._qsa_dense_causal(config, ids[:, :1], None, None, False, {})                # decode step
+    assert not q4._qsa_dense_causal(config, ids, torch.ones(1, 16)[None], None, False, {})
+    assert not q4._qsa_dense_causal(config, ids[:, :1], None, None, False, {})
     config._attn_implementation = "flex_attention"
     assert not q4._qsa_dense_causal(config, ids, None, None, False, {})
 
 
 def test_live_indexer_budget_wins_over_the_config(monkeypatch):
-    """transformers copies indexer_budget into each indexer at construction: a later config edit must not make a
-    sparse selection look causal."""
+    """transformers copies indexer_budget at construction; a later config edit must not make sparse selection look causal."""
     model, calls = _model("qwen4_moe", "Qwen4Moe", budget = 8)
     model.config.indexer_budget = 32
     ids = torch.randint(3, 1000, (1, 32), generator = torch.Generator().manual_seed(2))
@@ -264,7 +257,6 @@ def test_backend_probe_failure_is_not_cached(monkeypatch):
 
 
 def test_non_causal_layer_keeps_the_mask(monkeypatch):
-    """A layer whose is_causal is False relies on the selection mask alone: never dropped."""
     model, calls = _model("qwen4_moe", "Qwen4Moe", budget = 32)
     for module in model.modules():
         if type(module).__name__.endswith("TextAttention"):
@@ -274,7 +266,6 @@ def test_non_causal_layer_keeps_the_mask(monkeypatch):
     fast = _run(monkeypatch, model, calls, True, ids)
     assert fast[2] == 0 and fast[4] == 0 and fast[3] == stock[3] == 1
     assert torch.equal(fast[0], stock[0])
-    # the SDPA hook alone also refuses a non-causal module
     from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
     module = torch.nn.Module()
     module.is_causal, module.num_key_value_groups, module.training = False, 1, False
@@ -306,8 +297,7 @@ def test_probe_cache_keys_on_grad_mode(monkeypatch):
 
 @pytest.mark.parametrize("family,prefix", FAMILIES)
 def test_reset_position_ids_match_stock(monkeypatch, family, prefix):
-    # transformers' compression mask ignores position_ids (only cu_seq_lens_q splits documents), so position-id-only
-    # packing is one causal row on the stock path too: dropping the mask moves nothing.
+    # Stock mask ignores position_ids (only cu_seq_lens_q splits documents), so position-id packing is one causal row there too.
     model, calls = _model(family, prefix, budget = 32)
     ids = torch.randint(3, 1000, (1, 20), generator = torch.Generator().manual_seed(7))
     position_ids = torch.cat([torch.arange(12), torch.arange(8)])[None]

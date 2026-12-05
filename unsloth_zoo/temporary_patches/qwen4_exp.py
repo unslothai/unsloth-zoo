@@ -765,14 +765,8 @@ def _indexer_selects_topk(modeling):
     return hasattr(modeling, "select_compression_indices")
 
 
-# transformers >= 5.26 (top-k indexer): at or below `indexer_budget` tokens, with no padding, packing or cache, the
-# indexer keeps every complete group and the tail, so each query sees exactly its causal prefix. Under SDPA that
-# selection still reaches attention as a dense [b, 1, s, s] mask, which rules out flash / cuDNN: Qwen4-35B-A3B's
-# 16 x 256 heads then take the memory-efficient kernel (RTX PRO 6000: 6.1 ms per layer forward + backward at 2048
-# tokens, 0.77 ms with flash and is_causal). The text model checks the inputs once per forward and passes
-# `unsloth_qsa_dense_causal=True` down its layers; the SDPA entry drops the mask for those calls only, so SDPA runs
-# is_causal. The kwarg survives Unsloth's compiled copies of the decoder (the indexer and mask builder are left as
-# they are). UNSLOTH_QWEN4_QSA_DENSE_CAUSAL=0 keeps the mask; =force skips the backend probe (tests, CPU).
+# Within budget, unpadded, unpacked and uncached, the indexer selects exactly the causal prefix, so SDPA may take
+# is_causal instead of the dense [b, 1, s, s] mask, which rules out flash/cuDNN (2048 tokens: 6.1 vs 0.77 ms per layer).
 _QSA_DENSE_KWARG = "unsloth_qsa_dense_causal"
 QWEN4_QSA_DENSE_STATS = {"dense": 0, "masked": 0, "sdpa_unmasked": 0}
 _QSA_DENSE_BACKENDS = {}
@@ -790,10 +784,7 @@ def _sdpa_flags():
 
 
 def _qsa_dense_backend_ok(config, device, dtype, dropout = 0.0):
-    """A fused SDPA kernel (flash, cuDNN or memory-efficient, as currently enabled) takes an unmasked causal GQA call
-    at this head layout and dropout on `device`, so dropping the mask never lands on the math path (T4, or sm86 /
-    sm89 head_dim 256 before torch 2.14). Cached per device, dtype, layout, dropout and enabled backends; a probe
-    that raises (out of memory, ...) is not cached."""
+    """True if a fused SDPA kernel takes an unmasked causal call at this layout; probe errors (e.g. OOM) are not cached."""
     if device.type != "cuda" or getattr(torch.version, "hip", None) or dtype not in (torch.float16, torch.bfloat16):
         return False
     try:
@@ -831,13 +822,11 @@ def _attention_layers(model):
 
 
 def _layers_dense_ok(model, mode, fallback_dtype):
-    """Every QSA layer: its live indexer budget (not the config's), and in non-force mode a fused SDPA kernel on the
-    layer's own device and dtype at its training dropout. Returns the smallest budget, or 0 when any layer refuses."""
     budget = None
     for attn in _attention_layers(model):
         b = getattr(attn.indexer, "token_budget", None)
         if type(b) is not int or getattr(attn, "is_causal", True) is not True:
-            return 0   # a non-causal layer: only the selection mask keeps it causal
+            return 0
         budget = b if budget is None else min(budget, b)
         if mode != "force":
             weight = getattr(getattr(attn, "q_proj", None), "weight", None)
@@ -865,9 +854,7 @@ def _tracing(tensor):
 
 
 def _qsa_dense_causal(config, tokens, attention_mask, cache, use_cache, kwargs, model = None):
-    """True when the stock indexer would select every causal key and SDPA would see is_causal: SDPA, no cache, one
-    unpadded unpacked row each, at most every layer's live indexer budget, no is_causal=False override, and a fused
-    kernel for each layer. A 2D padding mask is read on the host once per forward (never while tracing or capturing)."""
+    """True when the stock indexer selects exactly the causal prefix, so SDPA may take is_causal for this call."""
     mode = _qsa_dense_causal_mode()
     if mode == "0" or getattr(config, "_attn_implementation", None) != "sdpa":
         return False
@@ -889,7 +876,7 @@ def _qsa_dense_causal(config, tokens, attention_mask, cache, use_cache, kwargs, 
         dtype = torch.get_autocast_dtype("cuda")
     if model is not None:
         budget = _layers_dense_ok(model, mode, dtype)
-    else:   # no module (unit use): the config's budget, input device
+    else:
         budget = getattr(config, "indexer_budget", None)
         if type(budget) is not int:
             return False
@@ -939,7 +926,6 @@ def _make_qsa_dense_sdpa(original):
             kwargs.pop(_QSA_DENSE_KWARG, None) is True and attention_mask is not None
             and kwargs.get("is_causal", None) is not False and getattr(module, "is_causal", True) is True
         ):
-            # The selection is the causal prefix (checked on the inputs): SDPA's own is_causal path.
             attention_mask = None
             if not torch.compiler.is_compiling():
                 QWEN4_QSA_DENSE_STATS["sdpa_unmasked"] += 1
@@ -950,8 +936,7 @@ def _make_qsa_dense_sdpa(original):
 
 
 def patch_qwen4_qsa_dense_sdpa():
-    """Wrap the registered "sdpa" attention function where it is resolved (local override, else global), once. Later
-    Unsloth routers wrap whatever is registered, so this stays underneath them."""
+    """Wrap the "sdpa" entry where it resolves (local override, else global), once, underneath any later Unsloth router."""
     try:
         from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS, AttentionInterface
     except Exception:
@@ -981,8 +966,7 @@ def _sdpa_unwraps_to_dense(function):
 
 
 def patch_qwen4_qsa_dense_causal(modeling, prefix):
-    """Install the text-model flag on a transformers >= 5.26 top-k QSA family and the SDPA hook; False when the
-    layout is not that or the SDPA hook cannot be installed (the flag alone would change nothing)."""
+    """Install the text-model flag and SDPA hook on a top-k QSA family; False if either is missing (flag alone is a no-op)."""
     text_cls = getattr(modeling, f"{prefix}TextModel", None)
     if text_cls is None or getattr(modeling, f"{prefix}TextQSAIndexer", None) is None or not _indexer_selects_topk(modeling):
         return False
