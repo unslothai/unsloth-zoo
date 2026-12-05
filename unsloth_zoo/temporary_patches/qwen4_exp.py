@@ -1099,8 +1099,10 @@ def _qsa_topk_sparse_attend(query, key, value, topk_indices, scaling, backend=No
     return sparse_gqa_attn(query, key, value, topk_indices, scaling, backend=backend)
 
 
+@torch.compiler.disable
 def _free_device_bytes(device):
-    """Bytes this process can still allocate on `device` (free on the card plus cached blocks), or None."""
+    """Bytes this process can still allocate on `device` (free on the card plus cached blocks), or None.
+    Disabled for Dynamo: traced inside the try block it skips the whole attention frame."""
     try:
         free, _ = torch.cuda.mem_get_info(device)
         return int(free) + int(torch.cuda.memory_reserved(device)) - int(torch.cuda.memory_allocated(device))
