@@ -163,6 +163,8 @@ def test_reverse_cumsum_has_no_cancellation_next_to_a_spike():
 
 
 def test_causal_conv1d_final_state_gradients_match_torch():
+    # fla.modules.conv imports einops, an optional dependency (not installed on Apple Silicon or in lean CI images).
+    pytest.importorskip("einops")
     res = _child(
         """
         import triton.runtime.autotuner as AT
