@@ -1167,6 +1167,7 @@ def _merge_and_overwrite_lora(
     fp8_header_cache = None,
     source_path = None,
     fp8_shard_files = None,
+    fp8_fp4_experts = False,
 ):
     # All Unsloth Zoo code licensed under LGPLv3
     # Merges LoRA and overwrites the safetensors file it was merged to (written from source_path when given)
@@ -1198,6 +1199,7 @@ def _merge_and_overwrite_lora(
             biases = biases, vocab_modules = vocab_modules,
             header_cache = fp8_header_cache,
             shard_files = fp8_shard_files,
+            fp4_experts = fp8_fp4_experts,
         )
     pass
 
@@ -3058,11 +3060,27 @@ def _dot_scale_is_companion(base, has_key):
     return not any(has_key(base + s) for s in _FP8_CANONICAL_SCALE_SUFFIXES)
 
 
-def _fp4_packed_scale_key(key, dtype_of):
+def _fp4_packed_scale_key(key, dtype_of, has_key):
+    # A canonical weight scale beside it makes `.scale` the module's own buffer, not an fp4 block scale.
     if not isinstance(key, str) or not key.endswith(".weight") or dtype_of(key) not in _FP4_PACKED_HEADER_DTYPES:
         return None
-    scale_key = key[: -len(".weight")] + ".scale"
+    base = key[: -len(".weight")]
+    if not _dot_scale_is_companion(base, has_key):
+        return None
+    scale_key = base + ".scale"
     return scale_key if dtype_of(scale_key) == _FP4_SCALE_HEADER_DTYPE else None
+
+
+def _fp4_expert_missing_scale(key, dtype_of, has_key, fp4_experts = False):
+    # An int8 / uint8 weight with no scale at all, in a checkpoint whose config declares fp4 experts
+    # (or on a routed expert), is an fp4-packed expert whose scale is missing: merged_16bit would
+    # write the half-width packed bytes and report success.
+    if not isinstance(key, str) or not key.endswith(".weight") or not (fp4_experts or ".experts." in key):
+        return False
+    if dtype_of(key) not in _FP4_PACKED_HEADER_DTYPES:
+        return False
+    base = key[: -len(".weight")]
+    return not has_key(base + ".scale") and _dot_scale_is_companion(base, has_key)
 
 
 def _fp4_packed_dequantize(packed, scale, key):
@@ -3351,7 +3369,7 @@ def _collect_fp8_weight_keys(save_directory, filenames):
                     fp8_keys.add(key)
         # NVFP4: the dequantized <base>.weight anchors <base>.weight_scale / _global_scale.
         fp8_keys.update(base + ".weight" for base in _nvfp4_bases(header))
-    fp8_keys.update(k for k in dtypes if _fp4_packed_scale_key(k, dtypes.get) is not None)
+    fp8_keys.update(k for k in dtypes if _fp4_packed_scale_key(k, dtypes.get, dtypes.__contains__) is not None)
     fp8_keys = _Fp8KeySet(fp8_keys)
     fp8_keys.dot_scale_buffers = {
         k for k in dtypes
@@ -3415,7 +3433,7 @@ def _drop_resolved_fp8_scales_after_rewrite(save_directory, filenames, prerewrit
     return removed
 pass
 
-def _merge_and_overwrite_lora_fp8(save_directory, filename, lora_weights, output_dtype, model_class_name, tie_word_embeddings = False, weight_block_size = None, biases = None, vocab_modules = None, header_cache = None, shard_files = None):
+def _merge_and_overwrite_lora_fp8(save_directory, filename, lora_weights, output_dtype, model_class_name, tie_word_embeddings = False, weight_block_size = None, biases = None, vocab_modules = None, header_cache = None, shard_files = None, fp4_experts = False):
     # All Unsloth Zoo code licensed under LGPLv3
     # Dequantize FP8 to 16bit, merge LoRA, drop scales, atomically rewrite the shard.
     if header_cache is not None:
@@ -3495,9 +3513,24 @@ def _merge_and_overwrite_lora_fp8(save_directory, filename, lora_weights, output
         def _has_key_anywhere(name):
             return name in header_metadata or name in cross_shard
 
+        def _is_dot_scale_buffer(base):
+            if not _dot_scale_is_companion(base, _has_key_anywhere):
+                return True
+            # Its weight's shard was rewritten first and dropped the canonical scale: the weight is
+            # 16bit now, so this `.scale` is that module's buffer (a companion is removed by the
+            # post-rewrite cleanup, which works from the pre-rewrite headers).
+            weight = base + ".weight"
+            return (weight not in header_metadata and weight in cross_shard
+                    and cross_shard[weight][1] not in _FP8_HEADER_DTYPES + _FP4_PACKED_HEADER_DTYPES)
+
         fp4_scale_of = {}
         for key in safetensor_keys:
-            fp4_scale = _fp4_packed_scale_key(key, _dtype_anywhere)
+            if _fp4_expert_missing_scale(key, _dtype_anywhere, _has_key_anywhere, fp4_experts):
+                raise RuntimeError(
+                    f"Unsloth: fp4-packed expert weight '{key}' has no e8m0 scale in this export's shards; "
+                    "cannot dequantize to 16bit. The merged model would be corrupted."
+                )
+            fp4_scale = _fp4_packed_scale_key(key, _dtype_anywhere, _has_key_anywhere)
             if fp4_scale is not None:
                 fp4_scale_of[key] = fp4_scale
                 if fp4_scale in header_metadata:
@@ -3524,7 +3557,7 @@ def _merge_and_overwrite_lora_fp8(save_directory, filename, lora_weights, output
             if key in other_nvfp4_companions:
                 tensors[key] = file.get_tensor(key)
                 continue
-            if key.endswith(".scale") and not _dot_scale_is_companion(key[: -len(".scale")], _has_key_anywhere):
+            if key.endswith(".scale") and _is_dot_scale_buffer(key[: -len(".scale")]):
                 # A module's own `.scale` buffer beside a canonical weight scale: kept as is, even when FP8-typed.
                 tensors[key] = file.get_tensor(key)
                 continue
@@ -5900,10 +5933,11 @@ def merge_and_overwrite_lora(
             )
 
     # Read before Step 1 rewrites config.json: an in-place export would strip the block size.
-    _fp8_disk_block_size = (
-        _fp8_block_size_on_disk(model_name, token)
-        if base_model_is_quantized and quant_type == "fp8" and save_method == "merged_16bit" else None
+    _fp8_disk_quant = (
+        _fp8_quant_config_on_disk(model_name, token)
+        if base_model_is_quantized and quant_type == "fp8" and save_method == "merged_16bit" else {}
     )
+    _fp8_disk_block_size = _fp8_block_size_of(_fp8_disk_quant)
 
     n_saved_modules = 0
     def upload_items(filename = None):
@@ -6417,10 +6451,13 @@ def merge_and_overwrite_lora(
     # before merge16bit strips the config. Top-level for finegrained_fp8/fbgemm;
     # under config_groups[*].weights.block_structure for compressed-tensors.
     _merge_weight_block_size = None
+    # DeepSeek-V4.1: expert_dtype "fp4" (int8-packed e2m1 experts), from the base config on disk or in memory.
+    _merge_fp4_experts = str(_fp8_disk_quant.get("expert_dtype", None) or "").lower() == "fp4"
     if base_model_is_quantized and quant_type == "fp8":
         _qc = getattr(_merge_base_model.config, "quantization_config", None)
         _qc_get = (_qc.get if isinstance(_qc, dict) else (lambda k, d = None: getattr(_qc, k, d))) if _qc is not None else None
         if _qc_get is not None:
+            _merge_fp4_experts = _merge_fp4_experts or str(_qc_get("expert_dtype", None) or "").lower() == "fp4"
             _wbs = _qc_get("weight_block_size", None)
             if _wbs is None:
                 # config_groups (and its weights) may be dicts or transformers objects.
@@ -6495,6 +6532,7 @@ def merge_and_overwrite_lora(
                 weight_block_size = _merge_weight_block_size,
                 header_cache = _prerewrite_header_cache,
                 shard_files = final_safetensors_list,
+                fp4_experts = _merge_fp4_experts,
             )
         _drop_resolved_fp8_scales_after_rewrite(save_directory, final_safetensors_list, _prerewrite_fp8_keys)
         # Model is now 16bit on disk; merge expert LoRA via the standard (non-quantized) path.
@@ -6584,6 +6622,7 @@ def merge_and_overwrite_lora(
             fp8_header_cache = _fp8_header_cache,
             source_path = _deferred_sources.pop(filename, None),
             fp8_shard_files = final_safetensors_list,
+            fp8_fp4_experts = _merge_fp4_experts,
         )
         n_saved_modules += merged_count
         safetensor_keys_seen.update(shard_keys)
@@ -8893,12 +8932,27 @@ pass
 
 def _fp8_block_size_on_disk(model_name_or_path, token = None):
     """(rows, cols) fp8 block from the base config.json, else None; the scale-grid guess is wrong for ragged dims."""
+    return _fp8_block_size_of(_fp8_quant_config_on_disk(model_name_or_path, token))
+pass
+
+def _fp8_block_size_of(quant):
+    block = quant.get("weight_block_size")
+    if isinstance(block, (list, tuple)) and len(block) == 2:
+        try:
+            return tuple(int(x) for x in block)
+        except (TypeError, ValueError):
+            return None
+    return None
+pass
+
+def _fp8_quant_config_on_disk(model_name_or_path, token = None):
+    """The base config.json's fp8 quantization_config dict, else {}."""
     try:
         is_quantized, quant_type = check_model_quantization_status(model_name_or_path, token)
     except Exception:
-        return None
+        return {}
     if not is_quantized or quant_type != "fp8":
-        return None
+        return {}
     config = None
     try:
         if os.path.isdir(str(model_name_or_path)):
@@ -8913,15 +8967,9 @@ def _fp8_block_size_on_disk(model_name_or_path, token = None):
                 model_name_or_path,
             )
     except Exception:
-        return None
+        return {}
     quant = (config or {}).get("quantization_config") or {}
-    block = quant.get("weight_block_size") if isinstance(quant, dict) else None
-    if isinstance(block, (list, tuple)) and len(block) == 2:
-        try:
-            return tuple(int(x) for x in block)
-        except (TypeError, ValueError):
-            return None
-    return None
+    return quant if isinstance(quant, dict) else {}
 pass
 
 def check_model_quantization_status(model_name_or_path, token=None, local_ok=True):

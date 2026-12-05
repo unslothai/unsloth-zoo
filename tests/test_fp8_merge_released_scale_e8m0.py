@@ -182,6 +182,40 @@ def test_fp4_expert_without_its_scale_raises():
         _fp4_packed_dequantize(torch.full((4, 16), 0x29, dtype=torch.int8), None, "e.w1.weight")
 
 
+def test_export_refuses_an_fp4_expert_whose_scale_is_missing(tmp_path):
+    # Without its e8m0 scale the int8 expert is not classified as fp4; the export must still refuse.
+    save_file({"layers.3.ffn.experts.1.w2.weight": torch.full((32, 16), 0x29, dtype=torch.int8),
+               "proj.weight": torch.ones(32, 32).to(torch.float8_e4m3fn),
+               "proj.scale": torch.tensor([2.0]).to(torch.float8_e8m0fnu)}, str(tmp_path / "model.safetensors"))
+    with pytest.raises(RuntimeError, match="experts.1.w2.weight' has no e8m0 scale"):
+        _rewrite(tmp_path, ["model.safetensors"])
+
+
+def test_int8_weight_with_a_canonical_scale_keeps_its_e8m0_buffer(tmp_path):
+    # `.scale` beside a canonical weight_scale_inv is the module's buffer: the int8 weight is not fp4-packed.
+    packed = torch.full((32, 16), 0x29, dtype=torch.int8)
+    buffer = torch.ones(32, 1).to(torch.float8_e8m0fnu)
+    save_file({"aux.weight": packed, "aux.scale": buffer, "aux.weight_scale_inv": torch.tensor([2.0]),
+               "proj.weight": torch.ones(32, 32).to(torch.float8_e4m3fn),
+               "proj.weight_scale_inv": torch.tensor([2.0])}, str(tmp_path / "model.safetensors"))
+    out = _rewrite(tmp_path, ["model.safetensors"])
+    assert out["aux.weight"].dtype == torch.int8 and torch.equal(out["aux.weight"], packed)
+    assert torch.equal(out["aux.scale"].view(torch.uint8), buffer.view(torch.uint8))
+    assert torch.equal(out["proj.weight"], torch.full((32, 32), 2.0, dtype=torch.bfloat16))
+
+
+@pytest.mark.parametrize("buffer_shard_last", [False, True])
+def test_fp8_typed_scale_buffer_in_its_own_shard_passes_through(tmp_path, buffer_shard_last):
+    # The weight's shard drops the canonical scale when it is rewritten first; the buffer still passes through.
+    files = ["a.safetensors", "b.safetensors"]
+    save_file({"proj.weight": torch.ones(32, 32).to(torch.float8_e4m3fn),
+               "proj.weight_scale_inv": torch.tensor([2.0])}, str(tmp_path / files[0]))
+    save_file({"proj.scale": torch.tensor([7.0]).to(torch.float8_e4m3fn)}, str(tmp_path / files[1]))
+    out = _rewrite(tmp_path, files if buffer_shard_last else files[::-1])
+    assert torch.equal(out["proj.weight"], torch.full((32, 32), 2.0, dtype=torch.bfloat16))
+    assert out["proj.scale"].dtype == torch.float8_e4m3fn and out["proj.scale"].float().eq(7).all()
+
+
 def test_fp8_typed_scale_buffer_beside_a_canonical_scale_passes_through(tmp_path):
     buffer = torch.tensor([7.0]).to(torch.float8_e4m3fn)
     save_file({"proj.weight": torch.ones(32, 32).to(torch.float8_e4m3fn), "proj.scale": buffer,
