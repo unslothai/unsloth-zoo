@@ -2368,12 +2368,12 @@ _HELD_MX.async_eval = _qwen4_submit
 def _qwen4_decode_read(forward, module, x):
     native = type(forward)._hyper_connection
     plan = module.__dict__.get("_unsloth_qwen4_decode_plan")
-    # Projections Fast Verify holds keep its arithmetic, which verify rows share.
     rows = x.size // x.shape[-1] if x.ndim == 3 and x.shape[-1] else 0
-    down = module.input_mix_weight_down
-    if (plan is None or (down.__dict__.get("_unsloth_lane_qmm") and not _lane_low(down, rows))
-            or not rows or x.dtype != plan.dtype or x.shape[-1] != plan.width):
+    if plan is None or not rows or x.dtype != plan.dtype or x.shape[-1] != plan.width:
         return native(forward, module, x)
+    down = module.input_mix_weight_down
+    # Projections Fast Verify holds keep its arithmetic, except in the stream read, which never calls them.
+    lane = down.__dict__.get("_unsloth_lane_qmm") and not _lane_low(down, rows)
     fold = plan.fold or (getattr(offload.STAGED_FILLS, "plain_step", True)
                          and getattr(offload.STAGED_FILLS, "submit_after", 0) and "block_inject_weight" in module)
     pending = _qwen4_pending_inject(x) if fold else None
@@ -2385,7 +2385,7 @@ def _qwen4_decode_read(forward, module, x):
         output = plan.bounded(module, x, folded)
         if output is not None:
             return output
-    if rows >= _QWEN4_PREFILL_MIN_ROWS:
+    if lane or rows >= _QWEN4_PREFILL_MIN_ROWS:
         return native(forward, module, x)
     return _qwen4_verified((*plan.key, folded is not None, rows), lambda: plan.launch(module, x, folded),
                            lambda: _qwen4_row_reads(lambda row: native(forward, module, row), x),
@@ -2417,7 +2417,8 @@ def fused_qwen4_decode(model, *, _modules = None):
     layout, quantization and dtype. The written residual matches bit for bit. Routes requiring exact
     projections are compared bit for bit with mlx-vlm's one-row reads on first use per row count as well.
     Eligibility is settled when the scope opens: modules, projections and mlx-vlm methods replaced while it is open
-    are not rechecked. Fast Verify's projections, training and a drifted mlx-vlm keep the native read.
+    are not rechecked. Fast Verify's projections keep the native read except on the stream kernels; training and a
+    drifted mlx-vlm keep it always.
     `UNSLOTH_MLX_QWEN4_DECODE=0` turns the route off.
     """
     changed, forward = [], None

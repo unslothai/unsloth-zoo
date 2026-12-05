@@ -1928,7 +1928,7 @@ def test_qwen4_ordered_decode_projects_each_row_and_partial_tile_bitwise(dtype, 
 @_needs_qwen4
 @pytest.mark.parametrize("reason", [
     "switch", "body", "patched", "outside", "differs", "quad", "child", "override", "linear",
-    "foreign", "late", "rebound", "lora", "dtype", "verified", "relinear", "lane", "dense", "ordered"])
+    "foreign", "late", "rebound", "lora", "dtype", "verified", "relinear", "dense", "ordered"])
 def test_qwen4_decode_read_steps_aside(reason, monkeypatch, caplog):
     module = _qwen4_read(lowrank = {"quad": 128}.get(reason, 160))
     other, forward = _qwen4_read(), qwen4._QWEN4_BATCH_INVARIANT_FORWARD
@@ -1950,8 +1950,6 @@ def test_qwen4_decode_read_steps_aside(reason, monkeypatch, caplog):
             "__call__": lambda self, x: nn.QuantizedLinear.__call__(self, x) * 2})
     elif reason == "linear":
         monkeypatch.setitem(vars(forward), "_linear", lambda linear, h: linear(h) * 2)
-    elif reason == "lane":
-        monkeypatch.setitem(vars(module.input_mix_weight_down), "_unsloth_lane_qmm", True)
     elif reason == "dense":   # an unquantized inject projection keeps its own launch
         module.block_inject_weight = nn.Linear(4 * 1280, 4, bias = False)
         module.block_inject_weight.set_dtype(mx.bfloat16)
@@ -1991,10 +1989,35 @@ def test_qwen4_decode_read_steps_aside(reason, monkeypatch, caplog):
             _assert_same(forward._hyper_connection(target, x), expected)
     left = vars(forward).pop("_hyper_connection", None) if reason == "late" else vars(forward).get("_hyper_connection")
     assert left is (foreign if reason in ("foreign", "late") else None)
-    assert hooked == (reason in ("outside", "differs", "late", "dtype", "verified", "lane", "dense", "ordered"))
+    assert hooked == (reason in ("outside", "differs", "late", "dtype", "verified", "dense", "ordered"))
     assert len(log) == {"differs": 2, "verified": 4, "dense": 4, "ordered": 4}.get(reason, 0)
     assert ("differs from the version" in caplog.text) == (reason in ("body", "patched", "rebound"))
     assert caplog.text.count("differs from mlx-vlm's") == (reason == "differs")
+
+
+@_needs_qwen4
+@_needs_stream
+@pytest.mark.parametrize("bounded", [True, False])
+def test_qwen4_stream_read_serves_rows_a_fast_verify_lane_holds(bounded, monkeypatch):
+    mx.random.seed(0)
+    module, forward, kernels, seen = _stream_read(), qwen4._QWEN4_BATCH_INVARIANT_FORWARD, decode._qwen4_stream_kernels(), []
+    x = mx.random.normal((1, 6, 10240)).astype(mx.bfloat16)
+    expected = forward._hyper_connection(module, x)
+    for name, value in (("_QWEN4_STREAM_VERDICTS", {}), ("_QWEN4_PREFILL_VERDICTS", {}),
+                        ("_qwen4_stream_kernels", lambda: (kernels[0], lambda **kw: seen.append(1) or kernels[1](**kw)))):
+        monkeypatch.setattr(decode, name, value)
+    if not bounded:
+        monkeypatch.setattr(decode, "_qwen4_stream_matches", lambda *a: False)
+    log = []
+    _logged_decode_kernels(monkeypatch, log)
+    with decode.fused_qwen4_decode(module, _modules = [("attn_hyper_connection", module)]):
+        for key in ("_unsloth_lane_qmm", "_unsloth_lane_verify_scopes"):
+            monkeypatch.setitem(vars(module.input_mix_weight_down), key, 1)
+        actual = forward._hyper_connection(module, x)
+        launched = bool(seen)
+        singles = [forward._hyper_connection(module, x[:, i:i + 1]) for i in range(6)] if bounded else None
+    _assert_same(actual, tuple(mx.concatenate([o[j] for o in singles], 1) for j in range(3)) if bounded else expected)
+    assert launched == bounded and not log
 
 
 @_needs_qwen4
