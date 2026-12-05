@@ -152,3 +152,44 @@ def test_background_warm_thread_start_failure_does_not_fail_the_load(table, monk
     ids = torch.randint(0, full.shape[0], (4, 6))
     assert torch.equal(store.gather(ids), F.embedding(ids, full))
     store.close()
+
+
+def test_pread_submit_failure_waits_for_submitted_chunks(table, monkeypatch):
+    index, names, full = table
+    monkeypatch.setenv("UNSLOTH_FROZEN_TABLE_WARM", "0")
+    store = FrozenTableStore.from_checkpoint(index, {"weight": names}, mode = "disk", reader = "pread")
+    store.pread_threads = 4
+    real = getattr(os, "preadv", None)
+    if real is None:
+        pytest.skip("no os.preadv")
+    raised, late = threading.Event(), []
+
+    def preadv(fd, views, off):
+        time.sleep(0.2)   # submitted chunks are still reading when the next submit fails
+        if raised.is_set():
+            late.append(off)
+        return real(fd, views, off)
+
+    monkeypatch.setattr(fts.os, "preadv", preadv)
+    ids = torch.arange(0, full.shape[0], 37)
+    store.gather(ids[:2])   # builds the pool
+    pool = store._pool
+    real_submit = pool.submit
+    count = {"n": 0}
+
+    def submit(*args, **kwargs):
+        count["n"] += 1
+        if count["n"] == 3:
+            raise RuntimeError("cannot schedule new futures after shutdown")
+        return real_submit(*args, **kwargs)
+
+    monkeypatch.setattr(pool, "submit", submit)
+    with pytest.raises(RuntimeError, match = "cannot schedule"):
+        store.gather(ids)
+    raised.set()
+    time.sleep(0.5)
+    assert late == [], f"chunks wrote the staging buffer after the read raised: {late}"
+    monkeypatch.setattr(pool, "submit", real_submit)
+    monkeypatch.setattr(fts.os, "preadv", real)
+    assert torch.equal(store.gather(ids), F.embedding(ids, full))
+    store.close()

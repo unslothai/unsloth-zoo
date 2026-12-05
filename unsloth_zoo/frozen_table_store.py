@@ -1159,8 +1159,13 @@ class FrozenTableStore:
             self._pool = ThreadPoolExecutor(max_workers=self.pread_threads, thread_name_prefix="unsloth_frozen_table")
         step = (len(jobs) + n - 1) // n
         # Join every chunk even after a failure: a retry reuses `out`, which a chunk still in flight would overwrite.
-        futures = [self._pool.submit(work, jobs[i: i + step]) for i in range(0, len(jobs), step)]
-        wait(futures)
+        # A failed submit (pool shut down, no thread to start) must also wait for the chunks already submitted.
+        futures = []
+        try:
+            for i in range(0, len(jobs), step):
+                futures.append(self._pool.submit(work, jobs[i: i + step]))
+        finally:
+            wait(futures)
         for f in futures:
             f.result()
 
