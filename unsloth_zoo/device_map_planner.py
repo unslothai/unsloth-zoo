@@ -3117,11 +3117,17 @@ def plan_block_swap(
                     lo = mid + 1
         else:
             # Spread picks for n and n + 1 are not nested: mixed layers can fit at n but not at n + 1.
+            # Under a host cap the first card fit may hold more host RAM than a later count: take the first under it.
+            first = None
             for m in range(lo, hi):
                 ok_m, plan_m = fits(m)
-                if ok_m:
-                    n, plan = m, plan_m
-                    break
+                if not ok_m:
+                    continue
+                first = first or (m, plan_m)
+                if not over_host(m):
+                    return m, plan_m
+            if first is not None and over_host(n):
+                n, plan = first
         return n, plan
 
     def host_bytes(n):
