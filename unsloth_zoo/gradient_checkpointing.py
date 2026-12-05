@@ -28,6 +28,7 @@ import collections
 import heapq
 import threading
 import weakref
+from torch.multiprocessing.reductions import StorageWeakRef
 from .utils import _get_dtype, Version, is_distributed
 from .saved_attention import (
     new_saved_attention_frame,
@@ -2549,7 +2550,8 @@ pass
 
 def _new_offload_stats():
     stats = {"pinned": 0, "pageable": 0, "kept": 0, "prefetched": 0, "prefetch_hits": 0, "forwards": 0,
-             "offloaded": 0, "offloaded_bytes": 0, "restored": 0, "restored_bytes": 0, "prefetched_bytes": 0}
+             "offloaded": 0, "offloaded_bytes": 0, "restored": 0, "restored_bytes": 0, "prefetched_bytes": 0,
+             "shared": 0, "shared_bytes": 0}
     for reason in ("small", "expanded", "unified"):
         stats["kept_" + reason] = 0
         stats["kept_" + reason + "_bytes"] = 0
@@ -2565,16 +2567,24 @@ def _release_keepalive(entry, stream = None):
 pass
 
 
+def _offload_share_enabled():
+    """UNSLOTH_GC_OFFLOAD_SHARE=0: copy every saved tensor to the host, also one an earlier checkpoint of the same
+    forward already copied."""
+    return os.environ.get("UNSLOTH_GC_OFFLOAD_SHARE", "1").strip().lower() not in ("0", "false", "no", "off")
+pass
+
+
 class _ForwardOrder(list):
     """Weak refs to one forward's records in pack order. Records hold their own order, so the offloader keeps only
     the newest and an abandoned forward's metadata dies with its records."""
-    __slots__ = ("forward_id", "backward_started", "counted", "__weakref__")
+    __slots__ = ("forward_id", "backward_started", "counted", "host_copies", "__weakref__")
 
     def __init__(self, forward_id = 0):
         super().__init__()
         self.forward_id = forward_id
         self.backward_started = False
         self.counted = False
+        self.host_copies = {}  # _host_copy_key -> (StorageWeakRef, weakref to the record holding the host copy)
 pass
 
 
@@ -2612,7 +2622,8 @@ pass
 class _OffloadedActivation:
     """One saved activation: a host copy (`copied` marks the D2H), or still a device tensor."""
     __slots__ = ("device", "host", "copied", "device_tensor", "ready", "ready_stream", "index", "pinned_bytes",
-                 "unpacked", "group", "keepalive", "order", "nbytes", "version", "version_error", "__weakref__")
+                 "unpacked", "group", "keepalive", "order", "nbytes", "version", "version_error", "shares",
+                 "shareable", "__weakref__")
 
     def __init__(self, device, index, order = None):
         self.order         = order
@@ -2630,6 +2641,8 @@ class _OffloadedActivation:
         self.keepalive     = None  # its inflight entry: [source, copied, packing stream]
         self.version       = None  # device_tensor's version when kept by reference (stream mode keep-last)
         self.version_error = None  # set if it was modified in place before its deferred host copy
+        self.shares        = None  # the record whose host copy this one reads (kept alive with its pinned block)
+        self.shareable     = True  # False for a parameter: its host copy is never reused
 
     def __del__(self):
         try:
@@ -2657,6 +2670,10 @@ class NonReentrantActivationOffloader:
 
     Saved tensors under UNSLOTH_GC_OFFLOAD_MIN_BYTES (default 0, off) and expanded views stay on
     the device. Prefetch and keep-last stay inside the forward a record belongs to.
+
+    A tensor several checkpoints of one forward save (cross-attention states, encoder outputs, a KV
+    shared by later layers) is copied to the host once; the later records read that copy
+    (UNSLOTH_GC_OFFLOAD_SHARE=0 copies it for every checkpoint).
     """
     def __init__(self, stream_mode = None):
         if stream_mode is None:
@@ -2779,12 +2796,55 @@ class NonReentrantActivationOffloader:
 
     def _to_host(self, record, x):
         nbytes = x.numel() * x.element_size()
+        key = self._host_copy_key(x) if record.shareable else None
+        if key is not None and self._share_host_copy(record, key, nbytes): return
         if PINNED_MEMORY_AVAILABLE and not _pinned_memory_disabled():
             with _PINNED_LOCK:  # held through allocation: no double-spent headroom
-                if _reserve_pinned(nbytes) and self._to_pinned(record, x, nbytes): return
+                if _reserve_pinned(nbytes) and self._to_pinned(record, x, nbytes):
+                    self._remember_host_copy(record, key, x)
+                    return
         record.host = self._host_copy(x, non_blocking = False)
         self.stats["pageable"] += 1
         self._count_offload(nbytes)
+        self._remember_host_copy(record, key, x)
+    pass
+
+    def _host_copy_key(self, x):
+        """Identity of x's bytes in this forward, or None (sharing off, no version counter or storage)."""
+        if not _offload_share_enabled(): return None
+        try:
+            ref = StorageWeakRef(x.untyped_storage())
+            # Lazy conj / neg views alias the same bytes with other values.
+            return (
+                ref.cdata, x.data_ptr(), x.storage_offset(), tuple(x.shape), tuple(x.stride()), x.dtype, x._version,
+                x.is_conj(), x.is_neg(),
+            ), ref
+        except Exception:
+            return None
+    pass
+
+    def _share_host_copy(self, record, key, nbytes):
+        """Reuse an earlier record's host copy of the same bytes; False when there is none to reuse."""
+        key, _ = key
+        order = record.order if record.order is not None else self.order
+        entry = order.host_copies.get(key)
+        if entry is None: return False
+        ref, holder = entry[0], entry[1]()
+        # A dead storage cannot share its address while `ref` holds it, so a live match is the same bytes.
+        if holder is None or holder.host is None or ref.expired() or holder.device != record.device:
+            order.host_copies.pop(key, None)
+            return False
+        record.host, record.copied, record.shares = holder.host, holder.copied, holder
+        self.stats["shared"] += 1
+        self.stats["shared_bytes"] += nbytes
+        return True
+    pass
+
+    def _remember_host_copy(self, record, key, x):
+        if key is None or record.host is None: return
+        key, ref = key
+        order = record.order if record.order is not None else self.order
+        order.host_copies[key] = (ref, weakref.ref(record))
     pass
 
     def _count_offload(self, nbytes):
@@ -2881,6 +2941,8 @@ class NonReentrantActivationOffloader:
         record = _OffloadedActivation(x.device, len(order), order)
         record.group = self.group
         record.nbytes = nbytes
+        # Read before the detach below: FSDP2 frees and refills a parameter's storage without a version bump.
+        record.shareable = not isinstance(x, torch.nn.Parameter)
         order.append(weakref.ref(record))
         x = x.detach()
         if self.stream_mode and self.keep_last > 0:

@@ -72,6 +72,7 @@ import os
 import struct
 import sys
 import threading
+import time
 import warnings
 import weakref
 from concurrent.futures import ThreadPoolExecutor
@@ -903,6 +904,9 @@ class FrozenTableStore:
 
     def close(self):
         _RAM_STORES.discard(self)
+        stop = getattr(self, "_warm_stop", None)
+        if stop is not None:
+            stop.set()
         for p in self.planes.values():
             for s in p.shards:
                 s.view = None
@@ -970,6 +974,96 @@ class FrozenTableStore:
                         n = min(chunk, start + length - off)
                         if _madvise(s.file.mm, off, n, willneed):
                             self.madvise_calls.append((s.file.path, off, n, willneed))
+        if self.mode == "ram":
+            self._warm_page_cache()
+
+    def _warm_page_cache(self):
+        """Read a "ram" table into the page cache sequentially: MADV_WILLNEED is only a hint, ignored on some
+        filesystems (Colab's overlay), so early steps would fault gathered rows in one page at a time.
+        ``UNSLOTH_FROZEN_TABLE_WARM``: ``background`` (default), ``sync`` or ``0`` (MADV_WILLNEED only)."""
+        how = os.environ.get("UNSLOTH_FROZEN_TABLE_WARM", "background").strip().lower()
+        if how in ("0", "off", "false", "none") or not hasattr(os, "pread"):
+            return
+        ranges = []
+        for plane in self.planes.values():
+            for s in plane.shards:
+                if s.rows and s.file.fd is not None:
+                    start, length = _aligned_range(s.offset, s.rows * plane.row_bytes, s.file.size)
+                    ranges.append((s.file, start, length))
+        if not ranges:
+            return
+        try:
+            threads = max(1, int(os.environ.get("UNSLOTH_FROZEN_TABLE_WARM_THREADS", "4") or 4))
+        except ValueError:
+            threads = 4
+        # Own descriptors: close() may release the shared ones (and the numbers be reused) mid read.
+        fds = {}
+        try:
+            for f, _, _ in ranges:
+                if f not in fds:
+                    fds[f] = os.dup(f.fd)
+        except OSError:  # out of descriptors: the warm-up is only an optimisation
+            for fd in fds.values():
+                os.close(fd)
+            return
+        # Each pread allocates a chunk-sized bytes that glibc keeps resident: 16 MiB held ~64 MiB anon per process.
+        chunk = 1024 * 1024
+        jobs = iter([(fds[f], min(chunk, start + length - off), off) for f, start, length in ranges
+                     for off in range(start, start + length, chunk)])
+        self.warm_stats = stats = {"bytes": sum(r[2] for r in ranges), "done": 0, "seconds": None, "how": how}
+        self._warm_stop = stop = threading.Event()
+        weakref.finalize(self, stop.set)
+        lock = threading.Lock()
+
+        def worker():
+            while not stop.is_set():
+                with lock:
+                    job = next(jobs, None)
+                if job is None:
+                    return
+                try:
+                    n = len(os.pread(*job))
+                except OSError:
+                    n = 0
+                with lock:
+                    stats["done"] += n
+
+        def close_fds():
+            for fd in fds.values():
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+        def run():
+            # Daemon workers, not a ThreadPoolExecutor: interpreter exit must not wait for the whole table.
+            t0 = time.perf_counter()
+            started = []
+            try:
+                for _ in range(threads):
+                    w = threading.Thread(target=worker, name="unsloth-table-warm", daemon=True)
+                    w.start()
+                    started.append(w)
+            except Exception as e:   # no thread to spare: demand reads take over (the warm-up is an optimisation)
+                stop.set()
+                stats["error"] = f"{type(e).__name__}: {e}"
+            finally:
+                # Started workers may still be inside pread on these descriptors: close them only after they left.
+                for w in started:
+                    w.join()
+                stop.set()
+                close_fds()
+                stats["seconds"] = time.perf_counter() - t0
+
+        if how == "sync":
+            run()
+            return
+        try:
+            threading.Thread(target=run, name="unsloth-table-warm", daemon=True).start()
+        except Exception as e:
+            stop.set()
+            close_fds()
+            stats["error"] = f"{type(e).__name__}: {e}"
 
     def _materialize(self, device):
         if device is None:
@@ -1117,7 +1211,11 @@ class FrozenTableStore:
         if self._pool is None:
             self._pool = ThreadPoolExecutor(max_workers=self.pread_threads, thread_name_prefix="unsloth_frozen_table")
         step = (len(jobs) + n - 1) // n
-        list(self._pool.map(work, [jobs[i: i + step] for i in range(0, len(jobs), step)]))
+        # Join every chunk even after a failure: a retry reuses `out`, which a chunk still in flight would overwrite.
+        futures = [self._pool.submit(work, jobs[i: i + step]) for i in range(0, len(jobs), step)]
+        wait(futures)
+        for f in futures:
+            f.result()
 
     def gather_raw_unique(self, uniq_cpu: torch.Tensor, device: torch.device) -> Dict[str, torch.Tensor]:
         """Raw uint8 rows for sorted unique int64 CPU ids, on ``device``."""
