@@ -556,10 +556,12 @@ def test_verify_moe_qwen4_takes_fast_verify_blocks_unless_lanes_hold_them(low, t
             p.__class__ = fusion._lane_module_class(type(p))
         experts = block._unsloth_moe_routed
         assert (fusion._plain_moe_plan(block, experts, 3) is not None) == bool(low)
-        for rows in (3, 5):   # a plan admitted within the threshold is not reused past it
+        # Without tensor units verify itself leaves Fast Verify widths up to 8 to the plan.
+        wide = bool(low) and fusion._simd_matrix_gpu()
+        for rows in (3, 5):   # otherwise a plan admitted within the threshold is not reused past it
             out = experts.verify(block, inputs[rows], lambda: references[rows])
-            assert out is None if not (low and rows == 3) else _equal(out, references[rows]) is None
-        assert [experts.verify_plans[rows] is not None for rows in (3, 5)] == [bool(low), False]
+            assert out is None if not (low and (rows == 3 or wide)) else _equal(out, references[rows]) is None
+        assert [experts.verify_plans[rows] is not None for rows in (3, 5)] == [bool(low), wide]
 
 
 @pytest.mark.parametrize("width", [64, 128])
