@@ -1706,7 +1706,8 @@ def _rounds_once(actual, exact, scale):
 # (8, 64) with lowrank 256 is a whole qmv_fast block for the up projection.
 @pytest.mark.parametrize("dtype, fold, rows, lowrank, quant", [
     (mx.bfloat16, False, 3, 160, (4, 32)), (mx.bfloat16, True, 9, 160, (4, 32)), (mx.float16, False, 9, 160, (4, 32)),
-    (mx.float16, True, 3, 160, (4, 32)), (mx.bfloat16, False, 9, 256, (8, 64))])
+    (mx.float16, True, 3, 160, (4, 32)), (mx.bfloat16, False, 9, 256, (8, 64)), (mx.bfloat16, True, 33, 160, (4, 32)),
+    (mx.bfloat16, False, 33, 160, (4, 32))])
 def test_qwen4_stream_reads_keep_row_and_fold_arithmetic(dtype, fold, rows, lowrank, quant, monkeypatch):
     mx.random.seed(82)
     module = _stream_read(dtype, lowrank = lowrank, quant = quant); kernels = decode._qwen4_stream_kernels(); seen = []
@@ -1719,14 +1720,11 @@ def test_qwen4_stream_reads_keep_row_and_fold_arithmetic(dtype, fold, rows, lowr
         x = _qwen4_spread_row(27, dtype, 1.5, rows, 10240)
     branch, weights = (mx.random.normal((1, rows, 2560)) * 30).astype(dtype), (mx.random.normal((1, rows, 4)) * 2).astype(dtype)
     plan = decode._qwen4_decode_plan(qwen4, module, fold)
-    if fold:
-        forward = qwen4._QWEN4_BATCH_INVARIANT_FORWARD
-        with decode.fused_qwen4_decode(module, _modules = [("mlp_hyper_connection", module)]):
-            injected = forward._inject(branch, x, weights)
-            actual = forward._hyper_connection(module, injected)
-        assert actual[1] is not injected
-    else:
-        actual = plan.bounded(module, x, None)
+    forward = qwen4._QWEN4_BATCH_INVARIANT_FORWARD
+    with decode.fused_qwen4_decode(module, _modules = [("mlp_hyper_connection", module)]):
+        injected = forward._inject(branch, x, weights) if fold else x
+        actual = forward._hyper_connection(module, injected)
+    assert (actual[1] is not injected) == fold
     normed, parts, hidden = seen[0]
     expected_hidden = qwen4.Qwen4ExpBatchInvariantForward._inject(branch, x, weights) if fold else x
     _equal(actual[1], expected_hidden)

@@ -2195,7 +2195,7 @@ def _qwen4_stream_plan(module, unused, inject):
 
     def launch(module, x, folded):
         rows = x.size // x.shape[-1]
-        if not 0 < rows < _QWEN4_PREFILL_MIN_ROWS or _QWEN4_STREAM_VERDICTS.get(key) is False:
+        if not rows or _QWEN4_STREAM_VERDICTS.get(key) is False:
             return None
         n, d, u = module.hc_norm, module.input_mix_weight_down, module.input_mix_weight_up
         branch, weights, h = folded or (unused, unused, x)
@@ -2361,7 +2361,7 @@ def _qwen4_decode_read(forward, module, x):
     rows = x.size // x.shape[-1] if x.ndim == 3 and x.shape[-1] else 0
     down = module.input_mix_weight_down
     if (plan is None or (down.__dict__.get("_unsloth_lane_qmm") and not _lane_low(down, rows))
-            or not 0 < rows < _QWEN4_PREFILL_MIN_ROWS or x.dtype != plan.dtype or x.shape[-1] != plan.width):
+            or not rows or x.dtype != plan.dtype or x.shape[-1] != plan.width):
         return native(forward, module, x)
     fold = plan.fold or (getattr(offload.STAGED_FILLS, "plain_step", True)
                          and getattr(offload.STAGED_FILLS, "submit_after", 0) and "block_inject_weight" in module)
@@ -2370,9 +2370,12 @@ def _qwen4_decode_read(forward, module, x):
     folded = ((pending[0], pending[2], pending[1])
               if fold and pending is not None and pending[2].shape[-1] == plan.streams else None)
     if plan.bounded is not None:
+        # The stream read rounds unlike mlx-vlm's, so it serves every width or a wide verify drifts from decode.
         output = plan.bounded(module, x, folded)
         if output is not None:
             return output
+    if rows >= _QWEN4_PREFILL_MIN_ROWS:
+        return native(forward, module, x)
     return _qwen4_verified((*plan.key, folded is not None, rows), lambda: plan.launch(module, x, folded),
                            lambda: _qwen4_row_reads(lambda row: native(forward, module, row), x),
                            "decode hyper-connection read")
@@ -2398,9 +2401,9 @@ def fused_qwen4_decode(model, *, _modules = None):
     mlx-vlm's batch-invariant forward reads each hyper-connection through a norm, two quantized projections and a
     stream mix; a read of fewer than 32 rows of this model's modules takes kernels that read each row as a one-row
     call. Reads that fit the stream kernels keep the normalized streams, projections, gates and stream mix in fp32
-    and round each output once, to the nearest value of the exact read up to fp32 arithmetic; projections may be
-    reordered within the fp32-reordering bound of a per-row reference, checked on first use per layout,
-    quantization and dtype. The written residual matches bit for bit. Routes requiring exact
+    and round each output once, to the nearest value of the exact read up to fp32 arithmetic, at every row count;
+    projections may be reordered within the fp32-reordering bound of a per-row reference, checked on first use per
+    layout, quantization and dtype. The written residual matches bit for bit. Routes requiring exact
     projections are compared bit for bit with mlx-vlm's one-row reads on first use per row count as well.
     Eligibility is settled when the scope opens: modules, projections and mlx-vlm methods replaced while it is open
     are not rechecked. Fast Verify's projections, training and a drifted mlx-vlm keep the native read.
