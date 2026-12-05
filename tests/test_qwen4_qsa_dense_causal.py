@@ -230,3 +230,32 @@ def test_decision_declines_packed_cached_and_non_sdpa(monkeypatch):
     assert not q4._qsa_dense_causal(config, ids[:, :1], None, None, False, {})                # decode step
     config._attn_implementation = "flex_attention"
     assert not q4._qsa_dense_causal(config, ids, None, None, False, {})
+
+
+def test_live_indexer_budget_wins_over_the_config(monkeypatch):
+    """transformers copies indexer_budget into each indexer at construction: a later config edit must not make a
+    sparse selection look causal."""
+    model, calls = _model("qwen4_moe", "Qwen4Moe", budget = 8)
+    model.config.indexer_budget = 32
+    ids = torch.randint(3, 1000, (1, 32), generator = torch.Generator().manual_seed(2))
+    stock = _run(monkeypatch, model, calls, False, ids)
+    fast = _run(monkeypatch, model, calls, True, ids)
+    assert fast[2] == 0 and fast[4] == 0 and fast[3] == stock[3] == 1
+    assert torch.equal(fast[0], stock[0])
+
+
+def test_backend_probe_failure_is_not_cached(monkeypatch):
+    config = _config("qwen4_moe", 32)
+    calls = []
+
+    def boom(*a, **k):
+        calls.append(1)
+        raise RuntimeError("out of memory")
+
+    monkeypatch.setattr(torch, "empty", boom)
+    monkeypatch.setattr(torch.cuda, "device", lambda d: __import__("contextlib").nullcontext())
+    q4._QSA_DENSE_BACKENDS.clear()
+    dev = torch.device("cuda", 0)
+    assert not q4._qsa_dense_backend_ok(config, dev, torch.bfloat16)
+    assert not q4._qsa_dense_backend_ok(config, dev, torch.bfloat16)
+    assert len(calls) == 2 and not q4._QSA_DENSE_BACKENDS

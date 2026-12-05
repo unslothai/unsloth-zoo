@@ -783,9 +783,17 @@ def _qsa_dense_causal_mode():
     return "0" if value in ("0", "false", "off", "no") else ("force" if value == "force" else "1")
 
 
-def _qsa_dense_backend_ok(config, device, dtype):
-    """A fused SDPA kernel (flash, cuDNN or memory-efficient) takes an unmasked causal GQA call at this head layout,
-    so dropping the mask never lands on the math path (T4, or sm86 / sm89 head_dim 256 before torch 2.14)."""
+def _sdpa_flags():
+    b = torch.backends.cuda
+    return tuple(bool(getattr(b, n)()) for n in ("flash_sdp_enabled", "cudnn_sdp_enabled", "mem_efficient_sdp_enabled")
+                 if hasattr(b, n))
+
+
+def _qsa_dense_backend_ok(config, device, dtype, dropout = 0.0):
+    """A fused SDPA kernel (flash, cuDNN or memory-efficient, as currently enabled) takes an unmasked causal GQA call
+    at this head layout and dropout on `device`, so dropping the mask never lands on the math path (T4, or sm86 /
+    sm89 head_dim 256 before torch 2.14). Cached per device, dtype, layout, dropout and enabled backends; a probe
+    that raises (out of memory, ...) is not cached."""
     if device.type != "cuda" or getattr(torch.version, "hip", None) or dtype not in (torch.float16, torch.bfloat16):
         return False
     try:
@@ -793,24 +801,51 @@ def _qsa_dense_backend_ok(config, device, dtype):
         hd = int(getattr(config, "head_dim", None) or config.hidden_size // hq)
     except Exception:
         return False
-    key = (device.index, dtype, hq, hk, hd)
+    dropout = float(dropout or 0.0)
+    key = (device.index, dtype, hq, hk, hd, dropout > 0, _sdpa_flags())
     ok = _QSA_DENSE_BACKENDS.get(key)
     if ok is None:
-        ok = False
         try:
             with torch.cuda.device(device):
                 q = torch.empty((1, hq, 16, hd), device = device, dtype = dtype, requires_grad = True)
                 kv = torch.empty((1, hk, 16, hd), device = device, dtype = dtype, requires_grad = True)
-                params = torch.backends.cuda.SDPAParams(q, kv, kv, None, 0.0, True, hq != hk)
+                params = torch.backends.cuda.SDPAParams(q, kv, kv, None, dropout, True, hq != hk)
+                flags = dict(zip(("flash", "cudnn", "efficient"), _sdpa_flags()))
                 ok = any(
-                    bool(getattr(torch.backends.cuda, name)(params, False))
-                    for name in ("can_use_flash_attention", "can_use_cudnn_attention", "can_use_efficient_attention")
-                    if hasattr(torch.backends.cuda, name)
+                    flags.get(name, True) and bool(getattr(torch.backends.cuda, f"can_use_{name}_attention")(params, False))
+                    for name in ("flash", "cudnn", "efficient")
+                    if hasattr(torch.backends.cuda, f"can_use_{name}_attention")
                 )
         except Exception:
-            ok = False
+            return False
         _QSA_DENSE_BACKENDS[key] = ok
     return ok
+
+
+def _attention_layers(model):
+    for layer in getattr(model, "layers", None) or ():
+        attn = getattr(layer, "self_attn", None)
+        if attn is not None and getattr(attn, "indexer", None) is not None:
+            yield attn
+
+
+def _layers_dense_ok(model, mode, fallback_dtype):
+    """Every QSA layer: its live indexer budget (not the config's), and in non-force mode a fused SDPA kernel on the
+    layer's own device and dtype at its training dropout. Returns the smallest budget, or 0 when any layer refuses."""
+    budget = None
+    for attn in _attention_layers(model):
+        b = getattr(attn.indexer, "token_budget", None)
+        if type(b) is not int:
+            return 0
+        budget = b if budget is None else min(budget, b)
+        if mode != "force":
+            weight = getattr(getattr(attn, "q_proj", None), "weight", None)
+            device = getattr(weight, "device", None)
+            dtype = fallback_dtype or getattr(weight, "dtype", None)
+            dropout = attn.attention_dropout if attn.training else 0.0
+            if device is None or not _qsa_dense_backend_ok(attn.config, device, dtype, dropout):
+                return 0
+    return budget or 0
 
 
 def _tracing(tensor):
@@ -828,18 +863,17 @@ def _tracing(tensor):
         return False
 
 
-def _qsa_dense_causal(config, tokens, attention_mask, cache, use_cache, kwargs):
+def _qsa_dense_causal(config, tokens, attention_mask, cache, use_cache, kwargs, model = None):
     """True when the stock indexer would select every causal key and SDPA would see is_causal: SDPA, no cache, one
-    unpadded unpacked row each, at most indexer_budget tokens, no is_causal=False override. A 2D padding mask is read
-    on the host once per forward (never while tracing or capturing)."""
+    unpadded unpacked row each, at most every layer's live indexer budget, no is_causal=False override, and a fused
+    kernel for each layer. A 2D padding mask is read on the host once per forward (never while tracing or capturing)."""
     mode = _qsa_dense_causal_mode()
     if mode == "0" or getattr(config, "_attn_implementation", None) != "sdpa":
         return False
-    budget = getattr(config, "indexer_budget", None)
-    if not isinstance(tokens, torch.Tensor) or tokens.dim() < 2 or type(budget) is not int:
+    if not isinstance(tokens, torch.Tensor) or tokens.dim() < 2:
         return False
     seq = tokens.shape[1]
-    if not isinstance(seq, int) or seq <= 1 or seq > budget:
+    if not isinstance(seq, int) or seq <= 1:
         return False
     if cache is not None or (use_cache if use_cache is not None else getattr(config, "use_cache", False)):
         return False   # the indexer fills the cache's compressed keys
@@ -847,13 +881,25 @@ def _qsa_dense_causal(config, tokens, attention_mask, cache, use_cache, kwargs):
         kwargs.get(k) is not None for k in ("cu_seq_lens_q", "cu_seq_lens_k", "packed_seq_lengths")
     ):
         return False
-    if mode != "force":
-        dtype = tokens.dtype if tokens.is_floating_point() else torch.get_autocast_dtype("cuda") \
-            if torch.is_autocast_enabled("cuda") else getattr(config, "dtype", None)
-        if isinstance(dtype, str):
-            dtype = getattr(torch, dtype, None)
-        if not _qsa_dense_backend_ok(config, tokens.device, dtype):
+    dtype = None
+    if tokens.is_floating_point():
+        dtype = tokens.dtype
+    elif torch.is_autocast_enabled("cuda"):
+        dtype = torch.get_autocast_dtype("cuda")
+    if model is not None:
+        budget = _layers_dense_ok(model, mode, dtype)
+    else:   # no module (unit use): the config's budget, input device
+        budget = getattr(config, "indexer_budget", None)
+        if type(budget) is not int:
             return False
+        if mode != "force":
+            dtype = dtype or getattr(config, "dtype", None)
+            if isinstance(dtype, str):
+                dtype = getattr(torch, dtype, None)
+            if not _qsa_dense_backend_ok(config, tokens.device, dtype):
+                return False
+    if not budget or seq > budget:
+        return False
     if attention_mask is not None:
         if not isinstance(attention_mask, torch.Tensor) or attention_mask.dim() != 2 or attention_mask.shape[-1] != seq:
             return False
@@ -873,7 +919,7 @@ def _make_qsa_dense_text_model_forward(original):
                 tokens = kwargs.get("inputs_embeds")
             cache = kwargs.get("cache", kwargs.get("past_key_values"))
             dense = _qsa_dense_causal(self.config, tokens, kwargs.get("attention_mask"), cache,
-                                      kwargs.get("use_cache"), kwargs)
+                                      kwargs.get("use_cache"), kwargs, model = self)
             QWEN4_QSA_DENSE_STATS["dense" if dense else "masked"] += 1
             if dense:
                 kwargs[_QSA_DENSE_KWARG] = True
