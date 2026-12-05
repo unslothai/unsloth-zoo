@@ -57,7 +57,7 @@ def test_deterministic_fixture_restores_an_inductor_only_setting(monkeypatch):
     import torch._inductor.config as inductor_config
 
     if not hasattr(inductor_config, "deterministic"):
-        pytest.skip("this torch has no torch._inductor.config.deterministic")
+        pytest.skip(reason = "this torch has no torch._inductor.config.deterministic")
     monkeypatch.setattr(inductor_config, "deterministic", True)
     before = torch.are_deterministic_algorithms_enabled()
     with _deterministic_mode() as enable:
