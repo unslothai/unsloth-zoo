@@ -765,6 +765,221 @@ def _indexer_selects_topk(modeling):
     return hasattr(modeling, "select_compression_indices")
 
 
+# Within budget, unpadded, unpacked and uncached, the indexer selects exactly the causal prefix, so SDPA may take
+# is_causal instead of the dense [b, 1, s, s] mask, which rules out flash/cuDNN (2048 tokens: 6.1 vs 0.77 ms per layer).
+_QSA_DENSE_KWARG = "unsloth_qsa_dense_causal"
+QWEN4_QSA_DENSE_STATS = {"dense": 0, "masked": 0, "sdpa_unmasked": 0}
+_QSA_DENSE_BACKENDS = {}
+
+
+def _qsa_dense_causal_mode():
+    value = os.environ.get("UNSLOTH_QWEN4_QSA_DENSE_CAUSAL", "1").strip().lower()
+    return "0" if value in ("0", "false", "off", "no") else ("force" if value == "force" else "1")
+
+
+def _sdpa_flags():
+    b = torch.backends.cuda
+    return tuple(bool(getattr(b, n)()) for n in ("flash_sdp_enabled", "cudnn_sdp_enabled", "mem_efficient_sdp_enabled")
+                 if hasattr(b, n))
+
+
+def _qsa_dense_backend_ok(config, device, dtype, dropout = 0.0):
+    """True if a fused SDPA kernel takes an unmasked causal call at this layout; probe errors (e.g. OOM) are not cached."""
+    if device.type != "cuda" or getattr(torch.version, "hip", None) or dtype not in (torch.float16, torch.bfloat16):
+        return False
+    try:
+        hq, hk = int(config.num_attention_heads), int(config.num_key_value_heads)
+        hd = int(getattr(config, "head_dim", None) or config.hidden_size // hq)
+    except Exception:
+        return False
+    dropout = float(dropout or 0.0)
+    grad = torch.is_grad_enabled()
+    key = (device.index, dtype, hq, hk, hd, dropout > 0, _sdpa_flags(), grad, torch.are_deterministic_algorithms_enabled())
+    ok = _QSA_DENSE_BACKENDS.get(key)
+    if ok is None:
+        try:
+            with torch.cuda.device(device):
+                q = torch.empty((1, hq, 16, hd), device = device, dtype = dtype, requires_grad = grad)
+                kv = torch.empty((1, hk, 16, hd), device = device, dtype = dtype, requires_grad = grad)
+                params = torch.backends.cuda.SDPAParams(q, kv, kv, None, dropout, True, hq != hk)
+                flags = dict(zip(("flash", "cudnn", "efficient"), _sdpa_flags()))
+                ok = any(
+                    flags.get(name, True) and bool(getattr(torch.backends.cuda, f"can_use_{name}_attention")(params, False))
+                    for name in ("flash", "cudnn", "efficient")
+                    if hasattr(torch.backends.cuda, f"can_use_{name}_attention")
+                )
+        except Exception:
+            return False
+        _QSA_DENSE_BACKENDS[key] = ok
+    return ok
+
+
+def _attention_layers(model):
+    for layer in getattr(model, "layers", None) or ():
+        attn = getattr(layer, "self_attn", None)
+        if attn is not None and getattr(attn, "indexer", None) is not None:
+            yield attn
+
+
+def _layers_dense_ok(model, mode, fallback_dtype):
+    budget = None
+    for attn in _attention_layers(model):
+        b = getattr(attn.indexer, "token_budget", None)
+        if type(b) is not int or getattr(attn, "is_causal", True) is not True:
+            return 0
+        budget = b if budget is None else min(budget, b)
+        if mode != "force":
+            weight = getattr(getattr(attn, "q_proj", None), "weight", None)
+            device = getattr(weight, "device", None)
+            dtype = fallback_dtype or getattr(weight, "dtype", None)
+            if dtype not in (torch.float16, torch.bfloat16):
+                # Packed 4-bit / quantized q_proj (uint8 storage): queries come out in the hidden-state dtype.
+                dtype = getattr(getattr(getattr(model, "embed_tokens", None), "weight", None), "dtype", dtype)
+            dropout = attn.attention_dropout if attn.training else 0.0
+            if device is None or not _qsa_dense_backend_ok(attn.config, device, dtype, dropout):
+                return 0
+    return budget or 0
+
+
+def _tracing(tensor):
+    if torch.compiler.is_compiling():
+        return True
+    try:
+        if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+            return True
+    except Exception:
+        return True
+    try:
+        from torch._subclasses.fake_tensor import is_fake
+        return is_fake(tensor)
+    except Exception:
+        return False
+
+
+def _qsa_dense_causal(config, tokens, attention_mask, cache, use_cache, kwargs, model = None):
+    """True when the stock indexer selects exactly the causal prefix, so SDPA may take is_causal for this call."""
+    mode = _qsa_dense_causal_mode()
+    if mode == "0" or getattr(config, "_attn_implementation", None) != "sdpa":
+        return False
+    if not isinstance(tokens, torch.Tensor) or tokens.dim() < 2:
+        return False
+    seq = tokens.shape[1]
+    if not isinstance(seq, int) or seq <= 1:
+        return False
+    if cache is not None or (use_cache if use_cache is not None else getattr(config, "use_cache", False)):
+        return False   # the indexer fills the cache's compressed keys
+    if kwargs.get("is_causal", True) is not True or kwargs.get("output_attentions") or any(
+        kwargs.get(k) is not None for k in ("cu_seq_lens_q", "cu_seq_lens_k", "packed_seq_lengths")
+    ):
+        return False
+    dtype = None
+    if tokens.is_floating_point():
+        dtype = tokens.dtype
+    elif torch.is_autocast_enabled("cuda"):
+        dtype = torch.get_autocast_dtype("cuda")
+    if model is not None:
+        budget = _layers_dense_ok(model, mode, dtype)
+    else:
+        budget = getattr(config, "indexer_budget", None)
+        if type(budget) is not int:
+            return False
+        if mode != "force":
+            dtype = dtype or getattr(config, "dtype", None)
+            if isinstance(dtype, str):
+                dtype = getattr(torch, dtype, None)
+            if not _qsa_dense_backend_ok(config, tokens.device, dtype):
+                return False
+    if not budget or seq > budget:
+        return False
+    if attention_mask is not None:
+        if not isinstance(attention_mask, torch.Tensor) or attention_mask.dim() != 2 or attention_mask.shape[-1] != seq:
+            return False
+        if _tracing(attention_mask) or not bool(attention_mask.all()):
+            return False
+    return True
+
+
+def _make_qsa_dense_text_model_forward(original):
+    import functools
+
+    @functools.wraps(original)
+    def forward(self, *args, **kwargs):
+        if _QSA_DENSE_KWARG not in kwargs and len(args) <= 1 and not torch.compiler.is_compiling():
+            tokens = args[0] if args else kwargs.get("input_ids")
+            if tokens is None:
+                tokens = kwargs.get("inputs_embeds")
+            cache = kwargs.get("cache", kwargs.get("past_key_values"))
+            dense = _qsa_dense_causal(self.config, tokens, kwargs.get("attention_mask"), cache,
+                                      kwargs.get("use_cache"), kwargs, model = self)
+            QWEN4_QSA_DENSE_STATS["dense" if dense else "masked"] += 1
+            if dense:
+                kwargs[_QSA_DENSE_KWARG] = True
+        return original(self, *args, **kwargs)
+
+    forward._unsloth_qsa_dense = True
+    return forward
+
+
+def _make_qsa_dense_sdpa(original):
+    import functools
+
+    @functools.wraps(original)
+    def sdpa_attention_forward(module, query, key, value, attention_mask, *args, **kwargs):
+        if (
+            kwargs.pop(_QSA_DENSE_KWARG, None) is True and attention_mask is not None
+            and kwargs.get("is_causal", None) is not False and getattr(module, "is_causal", True) is True
+        ):
+            attention_mask = None
+            if not torch.compiler.is_compiling():
+                QWEN4_QSA_DENSE_STATS["sdpa_unmasked"] += 1
+        return original(module, query, key, value, attention_mask, *args, **kwargs)
+
+    sdpa_attention_forward._unsloth_qsa_dense = True
+    return sdpa_attention_forward
+
+
+def patch_qwen4_qsa_dense_sdpa():
+    """Wrap the "sdpa" entry where it resolves (local override, else global), once, underneath any later Unsloth router."""
+    try:
+        from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS, AttentionInterface
+    except Exception:
+        return False
+    local = getattr(ALL_ATTENTION_FUNCTIONS, "_local_mapping", {})
+    if "sdpa" in local:
+        current = local["sdpa"]
+        if not getattr(current, "_unsloth_qsa_dense", False):
+            local["sdpa"] = _make_qsa_dense_sdpa(current)
+        return True
+    mapping = getattr(AttentionInterface, "_global_mapping", None)
+    if not isinstance(mapping, dict) or "sdpa" not in mapping:
+        return False
+    if not getattr(mapping["sdpa"], "_unsloth_qsa_dense", False):
+        mapping["sdpa"] = _make_qsa_dense_sdpa(mapping["sdpa"])
+    return True
+
+
+def _sdpa_unwraps_to_dense(function):
+    seen = 0
+    while function is not None and seen < 32:
+        if getattr(function, "_unsloth_qsa_dense", False):
+            return True
+        function = getattr(function, "__wrapped__", None) or getattr(function, "_unsloth_original", None)
+        seen += 1
+    return False
+
+
+def patch_qwen4_qsa_dense_causal(modeling, prefix):
+    """Install the text-model flag and SDPA hook on a top-k QSA family; False if either is missing (flag alone is a no-op)."""
+    text_cls = getattr(modeling, f"{prefix}TextModel", None)
+    if text_cls is None or getattr(modeling, f"{prefix}TextQSAIndexer", None) is None or not _indexer_selects_topk(modeling):
+        return False
+    if not patch_qwen4_qsa_dense_sdpa():
+        return False
+    if not getattr(text_cls.forward, "_unsloth_qsa_dense", False):
+        text_cls.forward = _make_qsa_dense_text_model_forward(text_cls.forward)
+    return True
+
+
 # transformers >= 5.26 top-k QSA: stock holds fp32 indexer scores [b, s, heads, s / ratio] plus a dense [b, 1, s, s]
 # mask per layer. Score in query blocks, attend over the selected keys where sparse_gqa_attn has a kernel.
 # Kill switches UNSLOTH_QWEN4_QSA_CHUNKED=0 / UNSLOTH_QWEN4_QSA_TOPK_SPARSE=0.
@@ -999,6 +1214,11 @@ def _patch_qwen4_exp_rest(modeling, prefix="Qwen4Exp"):
     topk_indexer = moe or _indexer_selects_topk(modeling)
     if topk_indexer:
         _patch_qwen4_topk_qsa(modeling, prefix)
+        try:
+            patch_qwen4_qsa_dense_causal(modeling, prefix)
+        except Exception as e:
+            if UNSLOTH_ENABLE_LOGGING:
+                logger.warning(f"Unsloth: Could not patch {prefix} dense-causal QSA: {e}")
     if indexer_cls is not None and not topk_indexer:
         # The kill switch drops the fast within-budget path but keeps the filled-slot guard.
         wanted = qwen4_exp_qsa_indexer_forward if _fast_qsa_enabled() else qwen4_exp_qsa_indexer_forward_guarded
