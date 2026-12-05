@@ -147,6 +147,7 @@ def test_cap_by_capability(monkeypatch):
 
 def _cap(monkeypatch, cap):
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda d = None: cap)
+    ng._DEFAULT_AUTO_ROWS.clear()
 
 
 def test_default_mode_is_auto_only_on_sm120(monkeypatch):
@@ -165,6 +166,7 @@ def test_default_mode_is_auto_only_on_sm120(monkeypatch):
     assert ng.nf4_auto_max_rows(cuda) == 64
     assert ng.nf4_auto_fused(64 * 256, 256, cuda) and not ng.nf4_auto_fused(64 * 256 + 1, 256, cuda)
     monkeypatch.setattr(ng, "is_rocm_torch", lambda t = None: True)
+    ng._DEFAULT_AUTO_ROWS.clear()
     assert ng.nf4_fused_mode(cuda) == "0"
 
 
@@ -201,3 +203,36 @@ def test_default_auto_keeps_the_python_side_choice(monkeypatch):
     offsets = torch.zeros(4, dtype = torch.int32)
     assert ng.maybe_nf4_grouped_mm(Inputs(), offsets, None, None) is None
     assert calls == []   # above 64 rows per expert: back to the caller's regular path, no spec, no in-op call
+
+
+def test_production_caller_takes_the_default(monkeypatch):
+    """moe_utils._nf4_fused_base_mm (gate/up and down projections) reaches the fused dispatcher with the flag unset on
+    sm120 at or below the cap, and not on other GPUs or with the kill switch."""
+    from unsloth_zoo.temporary_patches import moe_utils as mu
+    monkeypatch.delenv("UNSLOTH_MOE_NF4_AUTO_MAX_ROWS", raising = False)
+    monkeypatch.setattr(ng, "is_rocm_torch", lambda t = None: False)
+    monkeypatch.setattr(mu, "_base_is_recomputable", lambda s: True)
+    monkeypatch.setattr(mu, "_expert_cache_module", lambda: None)
+    seen = []
+    monkeypatch.setattr(ng, "maybe_nf4_grouped_mm", lambda inputs, *a, **k: seen.append(inputs.shape[0]) or "fused")
+
+    class Inputs:
+        device, dtype = torch.device("cuda", 0), torch.bfloat16
+
+        def __init__(self, rows):
+            self.shape = (rows, 8)
+
+    offsets = torch.zeros(4, dtype = torch.int32)
+
+    def call(rows):
+        return mu._nf4_fused_base_mm(Inputs(rows), offsets, object(), "gate_up", 8, "qwen4_moe", None)
+
+    monkeypatch.delenv("UNSLOTH_MOE_NF4_FUSED", raising = False)
+    _cap(monkeypatch, (12, 0))
+    assert call(64 * 4) == "fused" and seen == [256]
+    assert call(64 * 4 + 1) is None and seen == [256]      # above the cap: the regular dequant path
+    _cap(monkeypatch, (8, 0))
+    assert call(16) is None and seen == [256]
+    _cap(monkeypatch, (12, 0))
+    monkeypatch.setenv("UNSLOTH_MOE_NF4_FUSED", "0")
+    assert call(16) is None and seen == [256]

@@ -67,14 +67,29 @@ _OP_NS = "unsloth_zoo"
 DEFAULT_AUTO_MAX_ROWS_BY_MAJOR = {12: 64}
 
 
+_DEFAULT_AUTO_ROWS = {}
+
+
+@torch.compiler.assume_constant_result
+def _default_auto_rows_for(index) -> int:
+    # Process-constant per card: read once, baked into traced graphs (no capability query inside them).
+    rows = _DEFAULT_AUTO_ROWS.get(index)
+    if rows is None:
+        rows = 0
+        if not is_rocm_torch(torch):
+            try:
+                rows = DEFAULT_AUTO_MAX_ROWS_BY_MAJOR.get(torch.cuda.get_device_capability(index)[0], 0)
+            except Exception:
+                rows = 0
+        _DEFAULT_AUTO_ROWS[index] = rows
+    return rows
+
+
 def _default_auto_rows(device) -> int:
-    if device is None or getattr(device, "type", None) != "cuda" or is_rocm_torch(torch):
+    if device is None or getattr(device, "type", None) != "cuda":
         return 0
-    try:
-        major = torch.cuda.get_device_capability(device)[0]
-    except Exception:
-        return 0
-    return DEFAULT_AUTO_MAX_ROWS_BY_MAJOR.get(major, 0)
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    return _default_auto_rows_for(index)
 
 
 def nf4_fused_mode(device = None) -> str:

@@ -1494,7 +1494,12 @@ def _moe_base_and_lora(inputs, offsets, weight_provider, recompute, plan, lora, 
 
 def _nf4_fused_base_mm(inputs, offsets, source, proj_type, hidden_dim, model_type, experts_module):
     """UNSLOTH_MOE_NF4_FUSED grouped GEMM on a frozen NF4 stack; None keeps the dequant path."""
-    if os.environ.get("UNSLOTH_MOE_NF4_FUSED", "0") in ("", "0") or not _base_is_recomputable(source):
+    try:
+        from unsloth_zoo.temporary_patches.moe_nf4_grouped import maybe_nf4_grouped_mm, nf4_auto_fused, nf4_fused_mode
+    except ImportError:
+        return None
+    # Unset means the per-device default (fused auto on sm120), not off.
+    if nf4_fused_mode(inputs.device) == "0" or not _base_is_recomputable(source):
         return None
     cache = _expert_cache_module()
     if cache is not None:
@@ -1506,10 +1511,6 @@ def _nf4_fused_base_mm(inputs, offsets, source, proj_type, hidden_dim, model_typ
             param = param.weight
         if _expert_cache_get(cache, param, inputs.dtype, count = False) is not None:
             return None   # a cached 16-bit stack makes the dequant path's decode free
-    try:
-        from unsloth_zoo.temporary_patches.moe_nf4_grouped import maybe_nf4_grouped_mm, nf4_auto_fused, nf4_fused_mode
-    except ImportError:
-        return None
     if (
         not torch.compiler.is_compiling() and nf4_fused_mode(inputs.device) == "auto"
         and not nf4_auto_fused(inputs.shape[0], offsets.shape[0], inputs.device)
