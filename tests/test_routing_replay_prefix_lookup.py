@@ -95,3 +95,37 @@ def test_opt_out_keeps_exact_matches_only(replay, monkeypatch):
     _two_turns()
     ids = torch.tensor([FULL[:-2]])
     assert rr._build_replay(ids, None, torch.ones_like(ids)) is None
+
+
+def test_r2_records_a_prefix_matched_row_and_then_replays_it(replay):
+    _two_turns()
+    row = FULL + [13, 14, 15]
+    ids = torch.tensor([row])
+    r2_new = []
+    out = rr._build_replay(ids, None, torch.ones_like(ids), use_r2 = True, r2_new = r2_new)
+    assert out is not None and r2_new == [(0, 0, len(row))]
+    # pi_old's forward recorded the whole row (prefix + its own tail): R2 now wins over the prefix match.
+    old = torch.full((len(row), LAYERS, TOP_K), 5, dtype = torch.int16).numpy()
+    rr._STATE.r2_on = True
+    rr._STATE.r2_exact[tuple(row)] = old
+    r2_new = []
+    out = rr._build_replay(ids, None, torch.ones_like(ids), use_r2 = True, r2_new = r2_new)
+    assert r2_new == [] and bool((out == 5).all())
+
+
+def test_siblings_sharing_the_trimmed_row_are_reconciled(replay):
+    a, b = _routes(5, 0), _routes(5, 0)
+    b[4] = _routes(1, 6)[0]
+    rr.record_routed_experts([_request(P1, [6, 7, 8], a)])
+    rr.record_routed_experts([_request(P1, [6, 7, 9], b)])
+    got = _replayed(P1 + [6, 7])
+    assert torch.equal(got[:4], torch.as_tensor(a).long()[:4])
+    assert torch.equal(got[4], torch.full((LAYERS, TOP_K), -1))
+
+
+def test_a_missing_current_capture_blocks_an_older_rollout_prefix(replay):
+    rr.record_routed_experts([_request(P1, [6, 7], _routes(4, 0))])
+    rr._STATE.forwarded_since_record = True
+    rr.record_routed_experts([_request(P1, [6, 8], None)])
+    ids = torch.tensor([P1 + [6]])
+    assert rr._build_replay(ids, None, torch.ones_like(ids)) is None
