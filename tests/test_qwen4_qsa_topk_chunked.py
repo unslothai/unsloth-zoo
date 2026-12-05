@@ -191,7 +191,7 @@ def _simulated_card(monkeypatch, free_bytes):
     from unsloth_zoo import sparse_attention
 
     selector = zoo._qsa_topk_sparse_ok
-    monkeypatch.setattr(zoo, "_qsa_topk_sparse_ok", lambda m, h, s, k: selector(m, _CudaLike(h), s, k))
+    monkeypatch.setattr(zoo, "_qsa_topk_sparse_ok", lambda m, h, s, k, p = None: selector(m, _CudaLike(h), s, k, p))
     monkeypatch.setattr(sparse_attention, "sparse_gqa_fast_path", lambda *a, **k: False)
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device = None: (free_bytes(), 1 << 50))
     monkeypatch.setattr(torch.cuda, "memory_reserved", lambda device = None: 0)
@@ -253,3 +253,36 @@ def test_checkpoint_recompute_reuses_the_forward_choice(patched, monkeypatch, fo
     calls = zoo.QWEN4_QSA_TOPK_STATS.get("sparse_calls", 0) - before
     assert calls == (2 if forward_free == 1 else 0)
     torch.testing.assert_close(got, want, rtol = 1e-4, atol = 1e-6)
+
+
+def test_checkpointed_forwards_before_one_backward_keep_their_own_choice(patched, monkeypatch):
+    # GRPO scores several same-shape chunks before one backward; the card fills up between them.
+    from torch.utils.checkpoint import checkpoint
+
+    monkeypatch.setenv("UNSLOTH_SPARSE_ATTN_BACKEND", "torch")
+    monkeypatch.setattr(zoo, "_QSA_DENSE_NO_PROBE_BYTES", 0, raising = False)
+    free = [1 << 40]
+    _simulated_card(monkeypatch, lambda: free[0])
+    module, hidden, _, _, mask = _attention_case()
+    rotary = modeling.Qwen4ExpTextRotaryEmbedding(module.config)
+    positions = torch.arange(hidden.shape[1]).view(1, 1, -1).expand(3, 1, -1)
+
+    def block(hidden, cos, sin):
+        return module(hidden, (cos, sin), mask)[0]
+
+    # Each chunk's rotary tables come from the model forward, outside the layer checkpoint.
+    chunks = [rotary(hidden, positions) for _ in range(2)]
+    want, = torch.autograd.grad(sum(block(hidden, *c).square().mean() for c in chunks), hidden)
+    first = checkpoint(block, hidden, *chunks[0], use_reentrant = False)
+    free[0] = 1
+    second = checkpoint(block, hidden, *chunks[1], use_reentrant = False)
+    free[0] = 1 << 40
+    got, = torch.autograd.grad(first.square().mean() + second.square().mean(), hidden)
+    torch.testing.assert_close(got, want, rtol = 1e-4, atol = 1e-6)
+
+
+def test_eager_probes_small_working_sets(patched, monkeypatch):
+    _simulated_card(monkeypatch, lambda: 1)
+    module, hidden, _, _, _ = _attention_case()
+    assert zoo._QSA_DENSE_NO_PROBE_BYTES > 2 * 4 * 41 * 41 * 4
+    assert zoo._qsa_topk_sparse_ok(module, hidden, (1, 41), {}) == "torch"

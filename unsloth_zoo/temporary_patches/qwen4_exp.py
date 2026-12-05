@@ -1117,7 +1117,7 @@ def _free_device_bytes(device):
     return max(0, usable)
 
 
-# Dense attention working sets up to this size stay dense without asking the card: no probe, so no graph break.
+# Compiled forwards keep dense working sets up to this size without asking the card: no probe, no graph break.
 _QSA_DENSE_NO_PROBE_BYTES = 1 << 30
 _QSA_DENSE_DECISIONS = "_unsloth_qsa_dense_exceeds"
 
@@ -1128,26 +1128,28 @@ def _in_backward():
 
 
 @torch.compiler.disable
-def _dense_exceeds_free_bytes(module, device, batch, seq, need):
-    """Asks the card once per forward. Checkpoint recomputation runs inside backward and reuses the forward's
-    answer: switching dense <-> sparse there saves different tensors and breaks the backward.
+def _dense_exceeds_free_bytes(module, device, batch, seq, need, anchor=None):
+    """Asks the card in forward. Checkpoint recomputation runs inside backward and reuses that forward's answer:
+    switching dense <-> sparse there saves different tensors and breaks the backward. `anchor` (the rotary cos,
+    kept alive by the checkpoint until backward) tells apart same-shape forwards awaiting one backward.
     Disabled for Dynamo: traced inside the try block it skips the whole attention frame."""
     try:
         decisions = module.__dict__.setdefault(_QSA_DENSE_DECISIONS, {})
     except AttributeError:
         decisions = {}
-    key = (str(device), batch, seq)
+    key = (str(device), batch, seq, anchor.data_ptr() if isinstance(anchor, torch.Tensor) else None)
     if key in decisions and _in_backward():
         return decisions[key]
     free = _free_device_bytes(device)
     exceeds = free is not None and need > free
-    if len(decisions) >= 64:
-        decisions.clear()
+    decisions.pop(key, None)
+    while len(decisions) >= 64:
+        decisions.pop(next(iter(decisions)))
     decisions[key] = exceeds
     return exceeds
 
 
-def _dense_scores_exceed_card(hidden_states, batch, heads, seq, module=None):
+def _dense_scores_exceed_card(hidden_states, batch, heads, seq, module=None, anchor=None):
     """Dense QSA attention without a fused kernel for this head dim (T4 / sm75: SDPA's math path) holds
     [batch, heads, seq, seq] fp32 scores plus a same-size softmax output, 2 x 16 GiB at 16K tokens on
     Qwen4-35B-A3B. True when that cannot fit the card: the chunked torch sparse path is then the only one that
@@ -1155,12 +1157,12 @@ def _dense_scores_exceed_card(hidden_states, batch, heads, seq, module=None):
     if not hidden_states.is_cuda:
         return False
     need = 2 * batch * heads * seq * seq * 4
-    if need <= _QSA_DENSE_NO_PROBE_BYTES:
+    if need <= _QSA_DENSE_NO_PROBE_BYTES and torch.compiler.is_compiling():
         return False
-    return _dense_exceeds_free_bytes(module, hidden_states.device, batch, seq, need)
+    return _dense_exceeds_free_bytes(module, hidden_states.device, batch, seq, need, anchor)
 
 
-def _qsa_topk_sparse_ok(module, hidden_states, input_shape, kwargs):
+def _qsa_topk_sparse_ok(module, hidden_states, input_shape, kwargs, position_embeddings=None):
     """"auto" where sparse_gqa_attn has a kernel. Without one: stock dense SDPA (faster than the torch fallback),
     unless its scores cannot fit the card, then "torch"."""
     if (not _qsa_topk_sparse_enabled() or kwargs.get("output_attentions")
@@ -1178,7 +1180,8 @@ def _qsa_topk_sparse_ok(module, hidden_states, input_shape, kwargs):
     key = point.expand(batch, config.num_key_value_heads, seq, module.head_dim)
     if sparse_gqa_fast_path(query, key, key):
         return "auto"
-    if _dense_scores_exceed_card(hidden_states, batch, config.num_attention_heads, seq, module):
+    anchor = position_embeddings[0] if isinstance(position_embeddings, (tuple, list)) else None
+    if _dense_scores_exceed_card(hidden_states, batch, config.num_attention_heads, seq, module, anchor):
         return "torch"
     return None
 
@@ -1196,7 +1199,7 @@ def qwen4_topk_attention_forward(self, hidden_states, position_embeddings, atten
     if (
         cache is not None
         or input_shape[-1] <= self.indexer.token_budget + self.indexer.compress_ratio
-        or (backend := _qsa_topk_sparse_ok(self, hidden_states, input_shape, kwargs)) is None
+        or (backend := _qsa_topk_sparse_ok(self, hidden_states, input_shape, kwargs, position_embeddings)) is None
     ):
         if not torch.compiler.is_compiling():
             QWEN4_QSA_TOPK_STATS["reference"] += 1
