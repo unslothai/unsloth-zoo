@@ -678,6 +678,56 @@ def _lookup_routes(key, exact = False, edge_pads_only = False):
     return None, None
 
 
+def _prefix_routes(key, exact, edge_pads_only):
+    """Routes for a row vLLM generated only part of (TRL trimmed it) or more than (it ends on an unforwarded tool
+    observation). Routes are causal, so the longest captures sharing the row's start replay the shared rows and
+    the rest stay natural (-1). UNSLOTH_GRPO_ROUTING_REPLAY_PREFIX=0 turns it off."""
+    if not key or os.environ.get("UNSLOTH_GRPO_ROUTING_REPLAY_PREFIX", "1") == "0":
+        return None, None
+    n = len(key)
+    for rollout in reversed(_STATE.generations.values()):
+        best, best_len = {}, 0
+        for store, unpadded, pad in reversed(rollout):
+            # Missing captures count: an unavailable current-policy capture must not fall through to older rollouts.
+            keys = (*store.keys(), *getattr(store, "missing", ())) if (exact or pad is None) else unpadded.keys()
+            for candidate in keys:
+                if candidate == key:
+                    # The exact lookup saw this key and kept it natural (missing or another causal prefix).
+                    return None, None
+                shared = min(len(candidate), n)
+                if shared == 0 or shared < best_len or candidate[:shared] != key[:shared]:
+                    continue
+                if shared > best_len:
+                    best, best_len = {}, shared
+                best[candidate] = None
+        if not best:
+            continue
+        # Siblings sharing the whole row are reconciled like duplicate captures: disagreeing rows stay natural.
+        found = found_weights = None
+        for candidate in best:
+            rows, weights = _lookup_routes(candidate, exact, edge_pads_only)
+            if rows is None or rows.shape[0] != len(candidate):
+                continue
+            rows = rows[:best_len]
+            if found is None:
+                found, found_weights = rows, None if weights is None else weights[:best_len]
+            else:
+                found = _agreed(found, rows)
+        if found is None:
+            return None, None
+        found = found.clamp_min(-1)
+        if best_len < n:
+            tail = (n - best_len,) + tuple(found.shape[1:])
+            found = torch.cat([found, found.new_full(tail, -1)])
+            if found_weights is not None:
+                tail = (n - best_len,) + tuple(found_weights.shape[1:])
+                found_weights = torch.cat([found_weights, found_weights.new_full(tail, float("nan"))])
+        if not torch.compiler.is_compiling():
+            _STATE.stats["prefix_rows"] = _STATE.stats.get("prefix_rows", 0) + best_len
+        return found, found_weights
+    return None, None
+
+
 def _prompt_starts(args, kwargs, count):
     params = kwargs.get("sampling_params", args[1] if len(args) > 1 else None)
     # Same per-prompt test as vLLM's offline _params_to_seq; a SamplingParams is no Sequence.
@@ -851,7 +901,9 @@ def _build_replay(input_ids, position_ids, attention_mask = None, use_r2 = False
     for row, start, end in _segments(ids, position_ids):
         tokens = ids_list[row][start:end]
         routed = weights = None
-        from_r2 = False
+        from_r2 = skip_stripped = False
+        # (key, exact, edge_pads_only, cols) of each R3 miss, for the prefix fallback.
+        tried = []
         # A trustworthy mask names every attended token, so the pad-stripped key may only drop edge pads.
         edge_pads_only = False
         if mask_list is not None:
@@ -860,34 +912,42 @@ def _build_replay(input_ids, position_ids, attention_mask = None, use_r2 = False
             if cols:
                 attended = tuple(ids_list[row][c] for c in cols)
                 routed, weights = _lookup_routes(attended, exact = True)
+                if routed is None:
+                    tried.append((attended, True, False, cols))
                 if routed is None and use_r2:
                     routed = _r2_lookup(attended, exact = True)
                     from_r2 = routed is not None
                 edge_pads_only = True
-                if routed is None and pad is not None and pad in attended:
-                    # An attended pad id is a real token (pad == eos): dropping it would match
-                    # another history, so a miss keeps the natural routing.
-                    unmatched += len(cols)
-                    if r2_new is not None:
-                        r2_new.append((row, start, end))
-                    continue
+                # An attended pad id is a real token (pad == eos): dropping it would match another history.
+                skip_stripped = routed is None and pad is not None and pad in attended
         elif pad is not None and pad in tokens:
             # Packed segments hold only attended tokens: try the whole history first.
             cols = list(range(start, end))
             routed, weights = _lookup_routes(tuple(tokens), exact = True)
+            if routed is None:
+                tried.append((tuple(tokens), True, False, cols))
             if routed is None and use_r2:
                 routed = _r2_lookup(tuple(tokens), exact = True)
                 from_r2 = routed is not None
-        if routed is None:
+        if routed is None and not skip_stripped:
             cols = [start + i for i, t in enumerate(tokens) if pad is None or t != pad]
             if not cols:
                 continue
             routed, weights = _lookup_routes(_make_key(tokens, pad), edge_pads_only = edge_pads_only)
+            if routed is None:
+                tried.append((_make_key(tokens, pad), False, edge_pads_only, cols))
             if routed is None and use_r2:
                 routed = _r2_lookup(_make_key(tokens, pad), exact = False)
                 from_r2 = routed is not None
-        if routed is None and r2_new is not None:
-            r2_new.append((row, start, end))
+        if routed is None:
+            # R2 records this row even on a prefix match: its tail rows are this forward's own routing.
+            if r2_new is not None:
+                r2_new.append((row, start, end))
+            for key, exact, edge, key_cols in tried:
+                routed, weights = _prefix_routes(key, exact, edge)
+                if routed is not None:
+                    cols = key_cols
+                    break
         if routed is None or routed.shape[0] != len(cols):
             unmatched += len(cols)
             continue
