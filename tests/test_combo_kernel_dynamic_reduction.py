@@ -18,6 +18,13 @@
 dynamic persistent reduction (DeepSeek-V4.1 pipeline stage backward); Unsloth skips that group."""
 
 import pytest
+import torch._inductor.config as _inductor_config
+
+# torch < 2.5 has neither option (the declared floor is 2.4); combo kernels are off there anyway.
+_needs_options = pytest.mark.skipif(
+    not all(hasattr(_inductor_config, k) for k in ("deterministic", "benchmark_combo_kernel")),
+    reason = "torch lacks inductor config.deterministic / benchmark_combo_kernel",
+)
 
 
 def _wrapped(raise_with):
@@ -32,6 +39,7 @@ def _wrapped(raise_with):
     return _wrap_speedup_by_combo_kernel(original), calls
 
 
+@_needs_options
 def test_dynamic_reduction_group_is_skipped():
     import torch._inductor.config as config
     wrapped, calls = _wrapped(RuntimeError("Dynamic shape on reduction dimension is not supported"))
@@ -40,6 +48,7 @@ def test_dynamic_reduction_group_is_skipped():
     assert calls == [["a", "b"]]
 
 
+@_needs_options
 def test_other_errors_still_raise():
     import torch._inductor.config as config
     wrapped, _ = _wrapped(RuntimeError("some other Inductor failure"))
@@ -51,6 +60,7 @@ def test_other_errors_still_raise():
         wrapped(object(), ["a"])
 
 
+@_needs_options
 def test_benchmark_result_passes_through():
     import torch._inductor.config as config
     wrapped, calls = _wrapped(None)
@@ -69,6 +79,7 @@ def test_scheduler_is_patched_on_import():
     assert getattr(Scheduler.speedup_by_combo_kernel, "_unsloth_dynamic_reduction_skip", False)
 
 
+@_needs_options
 def test_graph_state_restored_after_skip():
     # torch < 2.14 leaves its throwaway copies of these on V.graph when the benchmark codegen raises.
     import torch._inductor.config as config
