@@ -627,7 +627,7 @@ def _dequant_policy_explicit() -> bool:
 def nf4_auto_in_op() -> bool:
     """UNSLOTH_MOE_NF4_AUTO_IN_OP (default 1): 'auto' decides fused vs dequant inside one op on the runtime rows;
     0 restores the Python-side choice (a Dynamo guard on rows, one recompile when crossing the cap).
-    The in-op dequant branch decodes the whole stack, so it steps aside under _dequant_policy_explicit()."""
+    """
     if os.environ.get("UNSLOTH_MOE_NF4_AUTO_IN_OP", "1") == "0":
         return False
     return not _dequant_policy_explicit()
