@@ -302,3 +302,18 @@ def test_probe_cache_keys_on_grad_mode(monkeypatch):
     q4._qsa_dense_backend_ok(config, dev, torch.bfloat16)
     assert len(q4._QSA_DENSE_BACKENDS) == 2 and False in seen and True in seen
     q4._QSA_DENSE_BACKENDS.clear()
+
+
+@pytest.mark.parametrize("family,prefix", FAMILIES)
+def test_reset_position_ids_match_stock(monkeypatch, family, prefix):
+    # transformers' compression mask ignores position_ids (only cu_seq_lens_q splits documents), so position-id-only
+    # packing is one causal row on the stock path too: dropping the mask moves nothing.
+    model, calls = _model(family, prefix, budget = 32)
+    ids = torch.randint(3, 1000, (1, 20), generator = torch.Generator().manual_seed(7))
+    position_ids = torch.cat([torch.arange(12), torch.arange(8)])[None]
+    stock = _run(monkeypatch, model, calls, False, ids, position_ids = position_ids)
+    fast = _run(monkeypatch, model, calls, True, ids, position_ids = position_ids)
+    assert stock[3] == 1 and fast[2] == 1 and fast[3] == 0
+    assert _rel(fast[0], stock[0]) < 1e-5
+    for name in stock[1]:
+        assert _rel(fast[1][name], stock[1][name]) < 1e-4, name
