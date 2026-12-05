@@ -917,6 +917,40 @@ def test_gguf_imatrix_quants_fail_before_the_merge(monkeypatch, tmp_path):
     assert merged == []
 
 
+def _stub_gguf_export(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from unsloth_zoo import llama_cpp
+    from unsloth_zoo.cpu import loader
+    calls = []
+    monkeypatch.setattr(loader, "_save_merged", lambda *a, **k: calls.append("merge"))
+    monkeypatch.setattr(llama_cpp, "install_llama_cpp", lambda **k: ("quantize", "convert"))
+    monkeypatch.setattr(llama_cpp, "convert_to_gguf", lambda *a, **k: ([str(tmp_path / "m.BF16.gguf")], None))
+    monkeypatch.setattr(
+        llama_cpp, "quantize_gguf",
+        lambda src, dst, method, **k: calls.append(("quantize", method, k.get("imatrix"))),
+    )
+    return loader, SimpleNamespace(_unsloth_trust_remote_code = True), calls
+
+
+@pytest.mark.parametrize("method", ["q4_k_m", "iq2_xxs"])
+def test_gguf_imatrix_file_reaches_llama_quantize(monkeypatch, tmp_path, method):
+    loader, model, calls = _stub_gguf_export(monkeypatch, tmp_path)
+    imatrix = tmp_path / "imatrix.dat"
+    imatrix.write_bytes(b"x")
+    loader.save_pretrained_gguf(model, str(tmp_path / "out"), quantization_method = method, imatrix_file = str(imatrix))
+    assert ("quantize", method, str(imatrix)) in calls
+
+
+def test_gguf_imatrix_file_is_checked_before_the_merge(monkeypatch, tmp_path):
+    loader, model, calls = _stub_gguf_export(monkeypatch, tmp_path)
+    with pytest.raises(FileNotFoundError, match = "imatrix"):
+        loader.save_pretrained_gguf(model, str(tmp_path / "out"), quantization_method = "q4_k_m",
+                                    imatrix_file = str(tmp_path / "missing.dat"))
+    with pytest.raises(NotImplementedError, match = "imatrix_file=True"):
+        loader.save_pretrained_gguf(model, str(tmp_path / "out"), quantization_method = "q4_k_m", imatrix_file = True)
+    assert calls == []
+
+
 class _StubTokenizer:
     pad_token, pad_token_id, eos_token, padding_side = "<pad>", 0, "</s>", "right"
 
