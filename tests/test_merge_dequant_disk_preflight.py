@@ -171,3 +171,18 @@ def test_dequantized_shard_bytes_widen_only_quantized_weights(tmp_path):
     base = header + 4 + 64 * 64 * 2 + 32
     assert _dequantized_shard_bytes(path, 2) == base + 64 * 64 * 2 + 2048 + 64 * 8 * 4
     assert _dequantized_shard_bytes(path, 2, int_pack_bits = 4) == base + 64 * 64 * 2 + 2048 + 64 * 64 * 2
+
+
+def test_mxfp4_spools_on_the_export_filesystem_count_twice(tmp_path, monkeypatch):
+    from unsloth_zoo import saving_utils
+    save_file({"e.gate_up_proj_blocks": torch.zeros(4, 64, 8, 16, dtype = torch.uint8),
+               "e.gate_up_proj_scales": torch.zeros(4, 64, 8, dtype = torch.uint8)}, str(tmp_path / "1.safetensors"))
+    new = saving_utils._dequantized_shard_bytes(str(tmp_path / "1.safetensors"), 2)
+    monkeypatch.setattr(saving_utils, "_REFRESH_DISK_MARGIN", 0)
+    monkeypatch.setattr(saving_utils.tempfile, "tempdir", str(tmp_path))
+    def check(free):
+        monkeypatch.setattr(saving_utils.shutil, "disk_usage", lambda path: _Usage(free * 2, free, free))
+        saving_utils._check_disk_for_dequantized_export(str(tmp_path), ["1.safetensors"], torch.bfloat16, spools = True)
+    check(2 * new)
+    with pytest.raises(RuntimeError):
+        check(2 * new - 1)

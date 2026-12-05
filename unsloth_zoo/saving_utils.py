@@ -4921,13 +4921,14 @@ def _dequantized_shard_bytes(file_path, output_element_size, fp4_experts = False
 pass
 
 
-def _check_disk_for_dequantized_export(save_directory, filenames, output_dtype, fp4_experts = False, int_pack_bits = None, fp8_cleanup = False):
+def _check_disk_for_dequantized_export(save_directory, filenames, output_dtype, fp4_experts = False, int_pack_bits = None, fp8_cleanup = False, spools = False):
     """Refuse a dequantizing merge the disk cannot finish before any shard is rewritten.
 
     prepare_saving sizes the in-memory (quantized) model. Shards are rewritten in order into a temp
     file beside each (the LoRA merge after it is in place), so the pass peaks at the earlier shards'
     growth plus the shard being written. The FP8 cleanup of a scale stored apart from its weight
-    rewrites again once every shard has grown: all growth plus the largest shard.
+    rewrites again once every shard has grown: all growth plus the largest shard. `spools`: the
+    MXFP4 merge also holds each decoded tensor in a temp-dir file until the shard is written.
     """
     element_size = torch.tensor([], dtype = output_dtype or torch.bfloat16).element_size()
     try:
@@ -4935,11 +4936,12 @@ def _check_disk_for_dequantized_export(save_directory, filenames, output_dtype, 
         headers = {f: _read_shard_header(p)[1] for f, p in paths.items() if os.path.isfile(p)}
         dtypes = {k: v.get("dtype") for h in headers.values() for k, v in h.items() if isinstance(v, dict)}
         growth, largest, one_pass = 0, 0, 0
+        copies = 2 if spools and os.stat(tempfile.gettempdir()).st_dev == os.stat(save_directory).st_dev else 1
         for filename in headers:
             new_size = _dequantized_shard_bytes(
                 paths[filename], element_size, fp4_experts, int_pack_bits, dtypes.get, dtypes.__contains__,
             )
-            one_pass = max(one_pass, growth + new_size)
+            one_pass = max(one_pass, growth + copies * new_size)
             growth += max(new_size - os.path.getsize(paths[filename]), 0)
             largest = max(largest, new_size)
         free = shutil.disk_usage(save_directory).free
@@ -4958,7 +4960,7 @@ def _check_disk_for_dequantized_export(save_directory, filenames, output_dtype, 
                 weights = {w for w in _fp8_scale_key_weight_bases(key) if w in dtypes} | tables.get(key, set())
                 if weights - set(keys):
                     rewrites_again = True
-    needed = (growth + largest if rewrites_again else one_pass) + _REFRESH_DISK_MARGIN
+    needed = max(one_pass, growth + largest if rewrites_again else 0) + _REFRESH_DISK_MARGIN
     if growth and free < needed:
         raise RuntimeError(
             f"Unsloth: Not enough disk space to dequantize the merged export in {save_directory}: "
@@ -6653,6 +6655,7 @@ def merge_and_overwrite_lora(
             # Smallest width packs the most values per int32: mixed 4 / 8-bit groups never undercount.
             int_pack_bits = min(int(w.get("num_bits") or 4) for w in _ct_int_schemes) if _ct_int_schemes else None,
             fp8_cleanup = base_model_is_quantized and quant_type == "fp8",
+            spools = base_model_is_quantized and quant_type == "mxfp4",
         )
 
     # FP8 MoE-expert LoRA + merged_16bit: the dense FP8 rewrite cannot fuse per-expert
