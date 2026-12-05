@@ -195,13 +195,18 @@ def test_pread_submit_failure_waits_for_submitted_chunks(table, monkeypatch):
     store.close()
 
 
-def test_mmap_submit_failure_waits_for_submitted_reads(table, monkeypatch):
+def test_mmap_submit_failure_reads_inline_and_no_read_writes_after_return(table, monkeypatch):
     index, names, full = table
     monkeypatch.setenv("UNSLOTH_FROZEN_TABLE_WARM", "0")
     store = FrozenTableStore.from_checkpoint(index, {"weight": names}, mode = "disk", reader = "mmap")
-    raised, late = threading.Event(), []
-    real_pool = fts._read_pool
+    returned, late = threading.Event(), []
+    real_pool, real_take = fts._read_pool, fts.np.take
     count = {"n": 0}
+
+    def take(*args, **kwargs):
+        if returned.is_set():
+            late.append(1)
+        return real_take(*args, **kwargs)
 
     class Pool:
         def __init__(self, pool):
@@ -214,20 +219,20 @@ def test_mmap_submit_failure_waits_for_submitted_reads(table, monkeypatch):
 
             def slow(*a):
                 time.sleep(0.2)
-                if raised.is_set():
-                    late.append(1)
                 return fn(*a)
 
             return self.pool.submit(slow, *args)
 
+    monkeypatch.setattr(fts.np, "take", take)
     monkeypatch.setattr(fts, "_read_pool", lambda threads: Pool(real_pool(threads)))
     ids = torch.tensor([0, 5, 300, 310, 317, 318, 700])   # one read task per shard
-    with pytest.raises(RuntimeError, match = "new thread"):
-        store.gather(ids)
+    result = store.gather(ids)
+    returned.set()
     assert count["n"] == 3
-    raised.set()
+    assert torch.equal(result, F.embedding(ids, full))
     time.sleep(0.5)
-    assert late == [], "reads wrote the output after gather raised"
+    assert late == [], "reads wrote the output after gather returned"
     monkeypatch.setattr(fts, "_read_pool", real_pool)
+    monkeypatch.setattr(fts.np, "take", real_take)
     assert torch.equal(store.gather(ids), F.embedding(ids, full))
     store.close()

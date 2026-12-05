@@ -1110,23 +1110,84 @@ class FrozenTableStore:
                 yield s, uniq[a:b] - s.row_start, a, b
 
     def _read_mmap(self, plane: _Plane, uniq: torch.Tensor, out: torch.Tensor):
-        tasks = []
         step = max(64, _READ_CHUNK_BYTES // max(1, plane.row_bytes))
-        for s, local, a, b in self._segments(plane, uniq):
+        segments = list(self._segments(plane, uniq))
+        n = min(self.read_threads, sum(-(-(b - a) // step) for _, _, a, b in segments))
+        # Every caller of this store shares read_threads readers (two gathers at once would otherwise double them).
+        # Keyed by pid: a forked child must not inherit slots (or the semaphore's lock) held by parent threads.
+        pid = os.getpid()
+        owned = self.__dict__.get("_read_slots")
+        if owned is None:
+            owned = self.__dict__.setdefault("_read_slots", (pid, threading.BoundedSemaphore(self.read_threads)))
+        if owned[0] != pid:
+            owned = self.__dict__["_read_slots"] = (pid, threading.BoundedSemaphore(self.read_threads))
+        slots = owned[1]
+        # After a worker failed to start, read inline: each failed submit leaves a queued item behind.
+        # numpy.take like the workers: index_select(out=) refuses inference-mode staging outside inference mode.
+        if n <= 1 or (self.mode == "ram" and uniq.numel() <= step) or getattr(self, "_read_submit_failed", False):
+            for s, local, a, b in segments:
+                with slots:
+                    np.take(s.view.numpy(), local.numpy(), axis=0, out=out[a:b].numpy())
+            return
+        tasks = []
+        for s, local, a, b in segments:
             for lo in range(0, b - a, step):
                 hi = min(lo + step, b - a)
                 tasks.append((s.view, local[lo:hi], out[a + lo: a + hi]))
-        n = min(self.read_threads, len(tasks))
-        if n <= 1 or (self.mode == "ram" and uniq.numel() <= step):
-            for view, ids, dst in tasks:
-                torch.index_select(view, 0, ids, out=dst)
-            return
-        # numpy.take: single threaded and GIL free, so N workers fault N rows at once without each spawning an
-        # OpenMP team (index_select here did: ~1000 threads); writing via numpy also skips inference-tensor checks.
-        def read(t):
-            np.take(t[0].numpy(), t[1].numpy(), axis=0, out=t[2].numpy())
+        # numpy.take, not index_select: single-threaded and GIL-free; index_select spawned ~1000 OpenMP threads.
+        # Late or submit-failed workers find no tasks left and never write into out after we return.
+        cond = threading.Condition()
+        pending = iter(tasks)
+        state = {"active": 0, "error": None, "closed": False}
 
-        _run_all(_read_pool(self.read_threads), read, tasks)
+        def drain(worker=True):
+            # Only pool workers are counted: the cleanup below runs on the calling thread, so the caller's own reads
+            # are over by then, and a signal (delivered to the caller only) can never strand an uncounted release.
+            while True:
+                with cond:
+                    task = None if state["closed"] or state["error"] is not None else next(pending, None)
+                    if task is None:
+                        return
+                    if worker:
+                        state["active"] += 1
+                try:
+                    with slots:
+                        np.take(task[0].numpy(), task[1].numpy(), axis=0, out=task[2].numpy())
+                except BaseException as exception:
+                    with cond:
+                        if state["error"] is None:
+                            state["error"] = exception
+                finally:
+                    if worker:
+                        with cond:
+                            state["active"] -= 1
+                            cond.notify_all()
+
+        pool = _read_pool(self.read_threads)
+        try:
+            for _ in range(n - 1):
+                try:
+                    pool.submit(drain)
+                except RuntimeError:
+                    self._read_submit_failed = True
+                    break
+            drain(worker=False)
+        finally:
+            # Also on KeyboardInterrupt (in submit, a read or the wait): close the list, then wait out every read
+            # in flight, so nothing writes into out (CUDA's reused pinned staging) once this returns or raises.
+            interrupted = None
+            with cond:
+                state["closed"] = True
+                while state["active"]:
+                    try:
+                        cond.wait()
+                    except BaseException as exception:
+                        interrupted = interrupted or exception
+            error = state["error"]
+        if interrupted is not None:
+            raise interrupted
+        if error is not None:
+            raise error
 
     def _read_pread(self, plane: _Plane, uniq: torch.Tensor, out: torch.Tensor):
         rb = plane.row_bytes
