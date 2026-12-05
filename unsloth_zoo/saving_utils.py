@@ -4908,26 +4908,38 @@ def _dequantized_shard_bytes(file_path, output_element_size, fp4_experts = False
 pass
 
 
-def _check_disk_for_dequantized_export(save_directory, filenames, output_dtype, fp4_experts = False, int_pack_bits = None):
+def _check_disk_for_dequantized_export(save_directory, filenames, output_dtype, fp4_experts = False, int_pack_bits = None, rewrites_again = False):
     """Refuse a dequantizing merge the disk cannot finish before any shard is rewritten.
 
-    prepare_saving sizes the in-memory (quantized) model. Each shard is rewritten into a temp
-    file beside it, so the peak is the growth of every shard plus the largest rewritten one.
+    prepare_saving sizes the in-memory (quantized) model. Shards are rewritten in order into a temp
+    file beside each, so one pass peaks at the earlier shards' growth plus the shard being written.
+    A later rewrite (`rewrites_again`, or the FP8 cleanup of a scale stored apart from its weight)
+    runs once every shard has grown: all growth plus the largest shard.
     """
     element_size = torch.tensor([], dtype = output_dtype or torch.bfloat16).element_size()
-    growth, largest = 0, 0
+    growth, largest, one_pass = 0, 0, 0
+    shard_keys = {}
     try:
         for filename in filenames:
             path = os.path.join(save_directory, filename)
             if not os.path.isfile(path):
                 continue
             new_size = _dequantized_shard_bytes(path, element_size, fp4_experts, int_pack_bits)
+            one_pass = max(one_pass, growth + new_size)
             growth += max(new_size - os.path.getsize(path), 0)
             largest = max(largest, new_size)
+            if len(filenames) > 1 and not rewrites_again:
+                with open(path, "rb") as f:
+                    shard_keys[filename] = set(json.loads(f.read(int.from_bytes(f.read(8), "little"))))
         free = shutil.disk_usage(save_directory).free
     except (OSError, ValueError):
         return
-    needed = growth + largest + _REFRESH_DISK_MARGIN
+    all_keys = set().union(*shard_keys.values())
+    rewrites_again = rewrites_again or any(
+        not any(w in keys for w in bases) and any(w in all_keys for w in bases)
+        for keys in shard_keys.values() for bases in map(_fp8_scale_key_weight_bases, keys) if bases
+    )
+    needed = (growth + largest if rewrites_again else one_pass) + _REFRESH_DISK_MARGIN
     if growth and free < needed:
         raise RuntimeError(
             f"Unsloth: Not enough disk space to dequantize the merged export in {save_directory}: "
@@ -6584,6 +6596,9 @@ def merge_and_overwrite_lora(
             fp4_experts = _merge_fp4_experts,
             # Smallest width packs the most values per int32: mixed 4 / 8-bit groups never undercount.
             int_pack_bits = min(int(w.get("num_bits") or 4) for w in _ct_int_schemes) if _ct_int_schemes else None,
+            # Compressed shards are decoded, then merged; an FP8 expert LoRA dequantizes every shard, then merges.
+            rewrites_again = _ct_dequant or (quant_type == "fp8" and any(
+                isinstance(k, str) and (".experts" in k or ".moe" in k) for k in lora_weights)),
         )
 
     # FP8 MoE-expert LoRA + merged_16bit: the dense FP8 rewrite cannot fuse per-expert

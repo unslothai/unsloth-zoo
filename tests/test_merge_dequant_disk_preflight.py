@@ -88,7 +88,7 @@ def test_fp8_merged_16bit_refuses_a_disk_that_only_holds_the_fp8_size(tmp_path, 
     fp8_size = os.path.getsize(os.path.join(base, "model.safetensors"))
     # Room for the resident size (prepare_saving keeps 5%) but not for the 16-bit rewrite.
     free = int(resident / 0.95) + 4096
-    assert fp8_size + 4096 < free < written + fp8_size, (resident, written, fp8_size)
+    assert fp8_size + 4096 < free < written, (resident, written, fp8_size)
     out = str(tmp_path / "small")
     with pytest.raises(RuntimeError, match = "Not enough disk space to dequantize"):
         _export(peft_model, base, out, monkeypatch, free = free)
@@ -99,12 +99,48 @@ def test_fp8_merged_16bit_refuses_a_disk_that_only_holds_the_fp8_size(tmp_path, 
 
 
 def test_fp8_merged_16bit_passes_a_disk_with_room(tmp_path, monkeypatch):
+    from unsloth_zoo.saving_utils import _dequantized_shard_bytes
     peft_model, base = _fp8_base_and_model(tmp_path)
-    full = str(tmp_path / "full")
-    _export(peft_model, base, full, monkeypatch, free = 1 << 40)
-    written = sum(os.path.getsize(os.path.join(full, f)) for f in os.listdir(full) if f.endswith(".safetensors"))
-    # Peak: the staged FP8 shard grown to 16-bit plus its rewrite beside it.
-    _export(peft_model, base, str(tmp_path / "fits"), monkeypatch, free = 2 * written)
+    # One shard: the peak is its 16-bit rewrite beside it, not that plus its own growth.
+    needed = _dequantized_shard_bytes(os.path.join(base, "model.safetensors"), 2)
+    _export(peft_model, base, str(tmp_path / "fits"), monkeypatch, free = needed + 1)
+
+
+def _shards(tmp_path, scale_apart):
+    d = tmp_path / ("apart" if scale_apart else "together")
+    d.mkdir()
+    w = lambda: torch.zeros(256, 256, dtype = torch.float8_e4m3fn)  # noqa: E731
+    one = {"a.weight": w(), "b.weight": w()}
+    two = {"c.weight": w(), "c.weight_scale_inv": torch.ones(1, 1)}
+    (two if scale_apart else one)["a.weight_scale_inv"] = torch.ones(1, 1)
+    save_file(one, str(d / "1.safetensors"))
+    save_file(two, str(d / "2.safetensors"))
+    return str(d)
+
+
+@pytest.mark.parametrize("scale_apart", [False, True])
+def test_second_rewrite_needs_all_growth_plus_largest(tmp_path, monkeypatch, scale_apart):
+    from unsloth_zoo import saving_utils
+    d = _shards(tmp_path, scale_apart)
+    names = ["1.safetensors", "2.safetensors"]
+    new = [saving_utils._dequantized_shard_bytes(os.path.join(d, n), 2) for n in names]
+    growth = [n - os.path.getsize(os.path.join(d, f)) for n, f in zip(new, names)]
+    one_pass, both = max(new[0], growth[0] + new[1]), sum(growth) + max(new)
+    monkeypatch.setattr(saving_utils, "_REFRESH_DISK_MARGIN", 0)
+    def check(free, **kwargs):
+        monkeypatch.setattr(saving_utils.shutil, "disk_usage", lambda path: _Usage(free * 2, free, free))
+        saving_utils._check_disk_for_dequantized_export(d, names, torch.bfloat16, **kwargs)
+    # A scale in another shard than its weight is dropped by a cleanup rewrite after the pass.
+    check(both)
+    if scale_apart:
+        with pytest.raises(RuntimeError):
+            check(both - 1)
+    else:
+        check(one_pass)
+        with pytest.raises(RuntimeError):
+            check(one_pass - 1)
+        with pytest.raises(RuntimeError):
+            check(both - 1, rewrites_again = True)
 
 
 def test_dequantized_shard_bytes_widen_only_quantized_weights(tmp_path):
