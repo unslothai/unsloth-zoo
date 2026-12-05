@@ -1101,9 +1101,14 @@ class FrozenTableStore:
         segments = list(self._segments(plane, uniq))
         n = min(self.read_threads, sum(-(-(b - a) // step) for _, _, a, b in segments))
         # Every caller of this store shares read_threads readers (two gathers at once would otherwise double them).
-        slots = self.__dict__.get("_read_slots")
-        if slots is None:
-            slots = self.__dict__.setdefault("_read_slots", threading.BoundedSemaphore(self.read_threads))
+        # Keyed by pid: a forked child must not inherit slots (or the semaphore's lock) held by parent threads.
+        pid = os.getpid()
+        owned = self.__dict__.get("_read_slots")
+        if owned is None:
+            owned = self.__dict__.setdefault("_read_slots", (pid, threading.BoundedSemaphore(self.read_threads)))
+        if owned[0] != pid:
+            owned = self.__dict__["_read_slots"] = (pid, threading.BoundedSemaphore(self.read_threads))
+        slots = owned[1]
         # After a worker failed to start, read inline: each failed submit leaves a queued item behind.
         # numpy.take like the workers: index_select(out=) refuses inference-mode staging outside inference mode.
         if n <= 1 or (self.mode == "ram" and uniq.numel() <= step) or getattr(self, "_read_submit_failed", False):

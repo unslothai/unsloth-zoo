@@ -1588,3 +1588,29 @@ def test_threaded_pread_lookup_returns_the_rows(tmp_path):
     store._read_pread(plane, ids, out)
     assert torch.equal(out.view(torch.bfloat16), full[ids])
     store.close()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="fork with torch is Linux only")
+def test_forked_child_does_not_inherit_held_read_slots(tmp_path, monkeypatch):
+    full = torch.randn(5000, 40).to(torch.bfloat16)
+    index, names = _write_sharded(tmp_path, [full])
+    monkeypatch.setenv("UNSLOTH_FROZEN_TABLE_READ_THREADS", "8")
+    store = FrozenTableStore.from_checkpoint(index, {"weight": names}, mode="disk")
+    ids = torch.randint(0, 5000, (4, 900))
+    assert torch.equal(store.gather(ids), full[ids])
+    slots = store._read_slots
+    slots = slots[1] if isinstance(slots, tuple) else slots
+    for _ in range(store.read_threads):  # parent readers mid-read at fork time
+        slots.acquire()
+    try:
+        pid = os.fork()
+        if pid == 0:
+            import faulthandler
+            faulthandler.dump_traceback_later(10, exit=True)
+            torch.set_num_threads(1)
+            os._exit(0 if torch.equal(store.gather(ids), full[ids]) else 1)
+        assert os.waitpid(pid, 0)[1] == 0
+    finally:
+        for _ in range(store.read_threads):
+            slots.release()
+    store.close()
