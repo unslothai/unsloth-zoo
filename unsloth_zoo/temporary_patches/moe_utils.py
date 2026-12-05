@@ -6687,9 +6687,11 @@ def forward_triton_grouped_gemm(
     # _apply_lora_grouped_mm wants pre-permuted input, gathered via gather_indices // top_k (sorted row to token row).
     if gate_up_lora is not None:
         first_weight, second_weight, scaling = gate_up_lora
-        first_weight = first_weight.to(hidden_states.dtype)
-        second_weight = second_weight.to(hidden_states.dtype)
-        permuted_hidden = gather_routed_rows(hidden_states, gather_indices, top_k)
+        # The compute dtype the base GEMM read X in: a float32 X into bf16 experts would send float32 operands to
+        # torch._grouped_mm, which compiled code cannot fall back from (Qwen4 block compile failed on it).
+        first_weight = first_weight.to(gemm_hidden_states.dtype)
+        second_weight = second_weight.to(gemm_hidden_states.dtype)
+        permuted_hidden = gather_routed_rows(gemm_hidden_states, gather_indices, top_k)
         gate_up_lora_delta = _apply_lora_grouped_mm(
             permuted_hidden,
             first_weight,

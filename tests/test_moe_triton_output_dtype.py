@@ -52,3 +52,28 @@ def test_cuda_autocast_sum_is_float32():
     x = torch.randn(4, 2, 8, device = "cuda", dtype = torch.bfloat16)
     with torch.autocast("cuda", dtype = torch.bfloat16):
         assert x.sum(dim = 1).dtype == torch.float32
+
+
+def test_gate_up_lora_runs_in_the_compute_dtype(monkeypatch):
+    """float32 X into bf16 experts computes in bf16: the gate_up LoRA must hand torch._grouped_mm bf16 operands,
+    since compiled code cannot take the eager float32 fallback (Qwen4 decoder layers lost block compile)."""
+    experts, first, second, scaling, X, top_k_index, top_k_weights = roworder._setup(monkeypatch)
+    experts.gate_up_proj.data = experts.gate_up_proj.data.bfloat16()
+    experts.down_proj.data = experts.down_proj.data.bfloat16()
+    hidden, rank = experts.gate_up_proj.shape[-1], first.shape[-1]
+    up_first = torch.randn(experts.num_experts, hidden, rank)
+    up_second = torch.randn(experts.num_experts, rank, experts.gate_up_proj.shape[1])
+    experts._unsloth_lora_gate_up_proj = (up_first, up_second, scaling)
+    seen = []
+    real = moe_utils.native_moe_grouped_mm
+
+    def spy(inputs, weight, offsets):
+        seen.append((inputs.dtype, weight.dtype))
+        return real(inputs, weight, offsets)
+
+    monkeypatch.setattr(moe_utils, "native_moe_grouped_mm", spy)
+    assert moe_utils._triton_moe_compute_dtype(experts, X) == torch.bfloat16
+    out = forward_triton_grouped_gemm(experts, X, top_k_index, top_k_weights)
+    assert seen, "the gate_up LoRA did not run"
+    assert all(pair == (torch.bfloat16, torch.bfloat16) for pair in seen), seen
+    assert torch.isfinite(out.float()).all()
