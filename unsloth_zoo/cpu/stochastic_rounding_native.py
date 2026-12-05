@@ -64,6 +64,7 @@ _SOURCE = r"""
 #include <cstdint>
 #include <cstring>
 #include <exception>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <thread>
@@ -286,11 +287,16 @@ inline uint32_t a4_hash(uint64_t idx, uint32_t mix) {
   return x ^ (x >> 16);
 }
 // torch.maximum / minimum / amax: a NaN on either side wins.
-inline float a4_max(float a, float b) { return std::isnan(a) ? a : (std::isnan(b) ? b : (a > b ? a : b)); }
-inline float a4_min(float a, float b) { return std::isnan(a) ? a : (std::isnan(b) ? b : (a < b ? a : b)); }
+inline float a4_max(float a, float b) {
+  const float r = a > b ? a : b;
+  return a != a ? a : (b != b ? b : r);
+}
+inline float a4_min(float a, float b) {
+  const float r = a < b ? a : b;
+  return a != a ? a : (b != b ? b : r);
+}
 inline float a4_load(const float* p, int64_t i) { return p[i]; }
 inline float a4_load(const uint16_t* p, int64_t i) { return as_float(p[i]); }
-inline int a4_nibble(const uint8_t* block, int64_t j) { return j < 64 ? (block[j] & 15) : (block[j - 64] >> 4); }
 
 template <typename F>
 void a4_parallel(int64_t n, int64_t grain, F fn) {
@@ -313,6 +319,32 @@ void a4_parallel(int64_t n, int64_t grain, F fn) {
   if (error) std::rethrow_exception(error);
 }
 
+// Every per-element loop below runs over one 128-element block with no branches, so the compiler vectorizes it.
+template <typename T>
+inline void a4_sqrt_v(const T* __restrict g, const uint8_t* __restrict vb, const float* __restrict nb,
+                      const float* __restrict lv, float b2, float omb2, int64_t e0, float* __restrict sq,
+                      float* __restrict gg, float* __restrict s) {
+  constexpr int64_t B = 128;
+  alignas(64) int32_t code[B];
+  for (int64_t j = 0; j < 64; j++) {
+    code[j] = vb[j] & 15;
+    code[j + 64] = vb[j] >> 4;
+  }
+  for (int64_t j = 0; j < B; j++) sq[j] = lv[code[j]] * nb[j];
+  for (int64_t j = 0; j < B; j++) gg[j] = a4_load(g, e0 + j);
+  for (int64_t j = 0; j < B; j++) s[j] = std::sqrt(b2 * (sq[j] * sq[j]) + omb2 * (gg[j] * gg[j]));
+}
+
+inline float a4_amax(const float* x, int64_t n) {  // torch.amax: NaN if any element is NaN
+  float m = x[0];
+  int32_t nan = 0;
+  for (int64_t j = 0; j < n; j++) {
+    nan |= x[j] != x[j];
+    m = x[j] > m ? x[j] : m;
+  }
+  return nan ? std::numeric_limits<float>::quiet_NaN() : m;
+}
+
 template <typename T>
 void a4_run(T* __restrict p, const T* __restrict g, uint8_t* mc, float* ms, uint8_t* vc, float* vs, float* vcol,
             int64_t n, int64_t cols, const float* tab, float b1, float omb1, float b2, float omb2, float eps,
@@ -329,75 +361,77 @@ void a4_run(T* __restrict p, const T* __restrict g, uint8_t* mc, float* ms, uint
     std::mutex lock;
     a4_parallel(rows, std::max<int64_t>(1, 65536 / cols), [&](int64_t r0, int64_t r1, int64_t) {
       std::vector<float> local(cols, 0.0f);
+      alignas(64) float nb[B], sq[B], gg[B], s[B];
       for (int64_t r = r0; r < r1; r++)
         for (int64_t c0 = 0; c0 < cols; c0 += B) {
           const int64_t e0 = r * cols + c0;
-          const uint8_t* vb = vc + e0 / 2;
           const float vsc = vs[e0 / B];
-          for (int64_t j = 0; j < B; j++) {
-            const float nb = a4_min(vsc, col_old[c0 + j]);
-            const float sq = lv[a4_nibble(vb, j)] * nb;
-            const float gg = a4_load(g, e0 + j);
-            local[c0 + j] = a4_max(local[c0 + j], std::sqrt(b2 * (sq * sq) + omb2 * (gg * gg)));
-          }
+          for (int64_t j = 0; j < B; j++) nb[j] = a4_min(vsc, col_old[c0 + j]);
+          a4_sqrt_v(g, vc + e0 / 2, nb, lv, b2, omb2, e0, sq, gg, s);
+          float* lc = local.data() + c0;
+          for (int64_t j = 0; j < B; j++) lc[j] = a4_max(lc[j], s[j]);
         }
       std::lock_guard<std::mutex> guard(lock);
       for (int64_t c = 0; c < cols; c++) col_new[c] = a4_max(col_new[c], local[c]);
     });
   }
   a4_parallel(n / B, 256, [&](int64_t b0, int64_t b1_, int64_t) {
-    float S[B], M[B], R[B];
-    int Q[B];
+    alignas(64) float nb[B], sq[B], gg[B], s[B], m[B], x[B], nn[B], r[B], lo[B], hi[B], u[B];
+    alignas(64) int32_t code[B], k[B], q[B];
     for (int64_t blk = b0; blk < b1_; blk++) {
       const int64_t e0 = blk * B;
       const int64_t c0 = cols ? e0 % cols : 0;
       uint8_t* vb = vc + blk * 64;
       uint8_t* mb = mc + blk * 64;
       const float vsc = vs[blk], msc = ms[blk];
-      float vsn = 0.0f;
-      for (int64_t j = 0; j < B; j++) {
-        const int64_t e = e0 + j;
-        const float nb = cols ? a4_min(vsc, col_old[c0 + j]) : vsc;
-        const float sq = lv[a4_nibble(vb, j)] * nb;
-        const float gg = a4_load(g, e);
-        const float s = std::sqrt(b2 * (sq * sq) + omb2 * (gg * gg));
-        float m = nf4[a4_nibble(mb, j)] * msc;
-        m = b1 * (m * (sq + eps)) + omb1 * gg;
-        const float x = a4_load(p, e) * wdf - step_size * m / (s * inv_bc2 + eps);
-        if constexpr (std::is_same<T, float>::value) {
-          p[e] = x;
-        } else {  // stochastic rounding to bfloat16 from the hash of (element, seed + 1)
+      if (cols)
+        for (int64_t j = 0; j < B; j++) nb[j] = a4_min(vsc, col_old[c0 + j]);
+      else
+        for (int64_t j = 0; j < B; j++) nb[j] = vsc;
+      a4_sqrt_v(g, vb, nb, lv, b2, omb2, e0, sq, gg, s);
+      for (int64_t j = 0; j < 64; j++) {
+        code[j] = mb[j] & 15;
+        code[j + 64] = mb[j] >> 4;
+      }
+      for (int64_t j = 0; j < B; j++) m[j] = b1 * ((nf4[code[j]] * msc) * (sq[j] + eps)) + omb1 * gg[j];
+      for (int64_t j = 0; j < B; j++) x[j] = a4_load(p, e0 + j) * wdf - step_size * m[j] / (s[j] * inv_bc2 + eps);
+      if constexpr (std::is_same<T, float>::value) {
+        std::memcpy(p + e0, x, sizeof(x));
+      } else {  // stochastic rounding to bfloat16 from the hash of (element, seed + 1)
+        for (int64_t j = 0; j < B; j++) {
           uint32_t bits;
-          std::memcpy(&bits, &x, 4);
-          p[e] = uint16_t(((bits + (a4_hash(uint64_t(e), mix_round) & 0xFFFFu)) & 0xFFFF0000u) >> 16);
+          std::memcpy(&bits, &x[j], 4);
+          p[e0 + j] = uint16_t(((bits + (a4_hash(uint64_t(e0 + j), mix_round) & 0xFFFFu)) & 0xFFFF0000u) >> 16);
         }
-        S[j] = s;
-        M[j] = m;
-        vsn = j == 0 ? s : a4_max(vsn, s);
       }
-      float msn = 0.0f;
+      const float vsn = a4_amax(s, B);
+      if (cols)
+        for (int64_t j = 0; j < B; j++) nn[j] = a4_min(vsn, col_new[c0 + j]);
+      else
+        for (int64_t j = 0; j < B; j++) nn[j] = vsn;
+      for (int64_t j = 0; j < B; j++) k[j] = 0;
+      for (int c = 1; c < 16; c++) {
+        const float level = lv[c];
+        for (int64_t j = 0; j < B; j++) k[j] += s[j] >= nn[j] * level;
+      }
+      for (int64_t j = 0; j < B; j++) k[j] = nn[j] > 0.0f ? k[j] : 0;
       for (int64_t j = 0; j < B; j++) {
-        const int64_t e = e0 + j;
-        const float nn = cols ? a4_min(vsn, col_new[c0 + j]) : vsn;
-        const float s = S[j];
-        int k = 0;
-        for (int c = 1; c < 16; c++) k += s >= nn * lv[c];
-        if (!(nn > 0.0f)) k = 0;
-        const float lo = nn * lv[k], hi = nn * lv[k < 15 ? k + 1 : 15];
-        const float u = float(a4_hash(uint64_t(e), mix_code) >> 8) * (1.0f / 16777216.0f);
-        const int q = k + ((hi > lo) && (u * (hi - lo) < s - lo));
-        Q[j] = q;
-        R[j] = M[j] / (lv[q] * nn + eps);
-        const float a = std::fabs(R[j]);
-        msn = j == 0 ? a : a4_max(msn, a);
+        lo[j] = nn[j] * lv[k[j]];
+        hi[j] = nn[j] * lv[k[j] < 15 ? k[j] + 1 : 15];
       }
-      for (int64_t j = 0; j < 64; j++) vb[j] = uint8_t(Q[j] | (Q[j + 64] << 4));
-      for (int64_t j = 0; j < B; j++) {
-        int c = 0;
-        for (int k = 0; k < 15; k++) c += R[j] > msn * mids[k];
-        Q[j] = c;
+      for (int64_t j = 0; j < B; j++)
+        u[j] = float(a4_hash(uint64_t(e0 + j), mix_code) >> 8) * (1.0f / 16777216.0f);
+      for (int64_t j = 0; j < B; j++) q[j] = k[j] + ((hi[j] > lo[j]) & (u[j] * (hi[j] - lo[j]) < s[j] - lo[j]));
+      for (int64_t j = 0; j < B; j++) r[j] = m[j] / (lv[q[j]] * nn[j] + eps);
+      for (int64_t j = 0; j < 64; j++) vb[j] = uint8_t(q[j] | (q[j + 64] << 4));
+      for (int64_t j = 0; j < B; j++) u[j] = std::fabs(r[j]);
+      const float msn = a4_amax(u, B);
+      for (int64_t j = 0; j < B; j++) k[j] = 0;
+      for (int c = 0; c < 15; c++) {
+        const float bound = msn * mids[c];
+        for (int64_t j = 0; j < B; j++) k[j] += r[j] > bound;
       }
-      for (int64_t j = 0; j < 64; j++) mb[j] = uint8_t(Q[j] | (Q[j + 64] << 4));
+      for (int64_t j = 0; j < 64; j++) mb[j] = uint8_t(k[j] | (k[j + 64] << 4));
       vs[blk] = vsn;
       ms[blk] = msn;
     }
