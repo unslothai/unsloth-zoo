@@ -1165,6 +1165,32 @@ def _detect_strict_recompute():
     return _STRICT_RECOMPUTE_DETECTED
 
 
+def _checkpoint_frame_decision(module, device, need):
+    """Inside torch's non-reentrant checkpoint: the forward stores its answers on that checkpoint's own frame, in
+    call order per module, and the recompute replays them. Layers share one rotary tensor, so an anchor key alone
+    lets a later layer's forward overwrite an earlier layer's answer before its backward. None outside one."""
+    try:
+        from unsloth_zoo.gradient_checkpointing import _torch_checkpoint_frame
+        found = _torch_checkpoint_frame()
+        if found is None:
+            return None
+        frame, gid = found
+        entries = frame.__dict__.setdefault("_unsloth_qsa_dense", {}).setdefault(id(module), [])
+    except Exception:
+        return None
+    if gid is None:
+        free = _free_device_bytes(device)
+        exceeds = free is not None and need > free
+        entries.append(exceeds)
+        return exceeds
+    cursor = frame.__dict__.get("_unsloth_qsa_cursor")
+    if cursor is None or cursor[0] is not gid:
+        cursor = frame._unsloth_qsa_cursor = (gid, {})
+    i = cursor[1].get(id(module), 0)
+    cursor[1][id(module)] = i + 1
+    return entries[i] if i < len(entries) else None
+
+
 @torch.compiler.disable
 def _dense_exceeds_free_bytes(module, device, batch, seq, need, anchor=None):
     """Asks the card in forward. A non-reentrant checkpoint recompute reuses that forward's answer: switching
@@ -1173,6 +1199,9 @@ def _dense_exceeds_free_bytes(module, device, batch, seq, need, anchor=None):
     sparse. `anchor` (the rotary cos, kept alive by the checkpoint until backward) tells apart same-shape
     forwards awaiting one backward.
     Disabled for Dynamo: traced inside the try block it skips the whole attention frame."""
+    replayed = _checkpoint_frame_decision(module, device, need)
+    if replayed is not None:
+        return replayed
     try:
         decisions = module.__dict__.setdefault(_QSA_DENSE_DECISIONS, {})
     except AttributeError:
