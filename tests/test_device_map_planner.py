@@ -1791,6 +1791,21 @@ def test_block_swap_plan_moves_the_embedding_before_any_layer():
     assert plan.offload_embedding and (plan.layers - 3) * layer >= 2 * layer > (plan.layers - 4) * layer
 
 
+def test_block_swap_plan_keeps_the_embedding_when_it_is_over_the_host_cap():
+    from unsloth_zoo.device_map_planner import plan_block_swap
+    model, total, layer = _swap_sizes()
+    embed = 512 * 64 * 4
+    kw = dict(model = model, max_memory = {0: total + embed - embed // 2}, reserve_bytes = embed, offload_embedding = True)
+    unbounded = plan_block_swap(**kw)
+    assert unbounded.offload_embedding and unbounded.layers == 0
+    plain = plan_block_swap(**{**kw, "offload_embedding": False})
+    assert 0 < plain.swapped_bytes < embed
+    capped = plan_block_swap(**kw, max_host_bytes = plain.swapped_bytes)
+    assert not capped.offload_embedding and capped.layers == plain.layers
+    with pytest.raises(DeviceMapInfeasible, match = "host RAM"):
+        plan_block_swap(**kw, max_host_bytes = plain.swapped_bytes - 1)
+
+
 def test_block_swap_plan_fits_the_pool_before_the_embedding_moves():
     # Short sequences: the embedding outweighs the reserve, so attach (pool + embedding on the card) is the peak.
     from unsloth_zoo.device_map_planner import plan_block_swap

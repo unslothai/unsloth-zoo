@@ -3085,11 +3085,11 @@ def plan_block_swap(
                 return True, plan
         return False, None
 
-    def search():
+    def search(allow_embedding = True):
         nonlocal use_embedding
         use_embedding = False
         ok, plan = fits(0)
-        if not ok and (embedding or streamed):
+        if not ok and allow_embedding and (embedding or streamed):
             use_embedding = True
             ok, plan = fits(0)
         if ok:
@@ -3130,8 +3130,22 @@ def plan_block_swap(
     def over_host(n):
         return max_host_bytes is not None and host_bytes(n) > max_host_bytes
 
-    try:
+    def capped_search():
+        # The embedding is tried first; under a host cap it may need to stay on the card while layers move instead.
+        nonlocal use_embedding
         n, plan = search()
+        if use_embedding and over_host(n):
+            try:
+                n2, plan2 = search(allow_embedding = False)
+                if not over_host(n2):
+                    return n2, plan2
+            except DeviceMapInfeasible:
+                pass
+            use_embedding = True
+        return n, plan
+
+    try:
+        n, plan = capped_search()
         full_error = None
     except DeviceMapInfeasible as error:
         n, plan, full_error = 0, None, error
@@ -3150,7 +3164,7 @@ def plan_block_swap(
             + ": planned for adapters on the attention / dense linears only. Adapters on the expert stacks as well "
             "will not fit at this sequence length."
         )
-        n, plan = search()
+        n, plan = capped_search()
     elif full_error is not None:
         raise full_error
     if over_host(n):
