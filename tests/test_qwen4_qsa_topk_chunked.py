@@ -145,3 +145,21 @@ def test_config_output_attentions_keeps_eager_weights(patched, monkeypatch):
     with torch.no_grad():
         out = model(input_ids = torch.randint(2, 128, (1, 61)), use_cache = False)
     assert [tuple(a.shape) for a in out.attentions] == [(1, 4, 61, 61)]
+
+
+def test_no_kernel_card_takes_torch_path_only_when_dense_scores_cannot_fit(patched, monkeypatch):
+    # T4: no sparse kernel. 8K on Qwen4-35B-A3B (16 heads): 4 GiB of dense scores fit a 14 GiB card, stock stays
+    # (faster); 16K needs 16 GiB, which cannot fit, so the chunked torch path runs instead of running out of memory.
+    import types as _types
+    from unsloth_zoo import sparse_attention
+
+    monkeypatch.setattr(sparse_attention, "sparse_gqa_fast_path", lambda *a, **k: False)
+    monkeypatch.setattr(zoo, "_free_device_bytes", lambda device: 14 << 30)
+    config = _types.SimpleNamespace(num_attention_heads = 16, num_key_value_heads = 2, _attn_implementation = "sdpa")
+    module = _types.SimpleNamespace(config = config, head_dim = 256, training = True, attention_dropout = 0.0)
+    hidden = torch.empty(())
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda self: True))
+    assert zoo._qsa_topk_sparse_ok(module, hidden, (1, 8192), {}) is None
+    assert zoo._qsa_topk_sparse_ok(module, hidden, (1, 16384), {}) == "torch"
+    monkeypatch.setenv("UNSLOTH_QWEN4_QSA_TOPK_SPARSE", "0")
+    assert zoo._qsa_topk_sparse_ok(module, hidden, (1, 16384), {}) is None

@@ -1099,8 +1099,28 @@ def _qsa_topk_sparse_attend(query, key, value, topk_indices, scaling, backend=No
     return sparse_gqa_attn(query, key, value, topk_indices, scaling, backend=backend)
 
 
+def _free_device_bytes(device):
+    """Bytes this process can still allocate on `device` (free on the card plus cached blocks), or None."""
+    try:
+        free, _ = torch.cuda.mem_get_info(device)
+        return int(free) + int(torch.cuda.memory_reserved(device)) - int(torch.cuda.memory_allocated(device))
+    except Exception:
+        return None
+
+
+def _dense_scores_exceed_card(hidden_states, batch, heads, seq):
+    """Dense QSA attention without a fused kernel for this head dim (T4 / sm75: SDPA's math path) holds
+    [batch, heads, seq, seq] fp32 scores, 16 GiB at 16K tokens on Qwen4-35B-A3B. True when that cannot fit the card:
+    the chunked torch sparse path is then the only one that runs (slower, O(seq * budget) memory)."""
+    if not hidden_states.is_cuda:
+        return False
+    free = _free_device_bytes(hidden_states.device)
+    return free is not None and batch * heads * seq * seq * 4 > free
+
+
 def _qsa_topk_sparse_ok(module, hidden_states, input_shape, kwargs):
-    """"auto" where sparse_gqa_attn has a kernel, else None (stock): the torch fallback is slower than dense SDPA."""
+    """"auto" where sparse_gqa_attn has a kernel. Without one: stock dense SDPA (faster than the torch fallback),
+    unless its scores cannot fit the card, then "torch"."""
     if (not _qsa_topk_sparse_enabled() or kwargs.get("output_attentions")
             or getattr(module.config, "output_attentions", False)):
         return None
@@ -1114,7 +1134,11 @@ def _qsa_topk_sparse_ok(module, hidden_states, input_shape, kwargs):
     config = module.config
     query = point.expand(batch, config.num_attention_heads, seq, module.head_dim)
     key = point.expand(batch, config.num_key_value_heads, seq, module.head_dim)
-    return "auto" if sparse_gqa_fast_path(query, key, key) else None
+    if sparse_gqa_fast_path(query, key, key):
+        return "auto"
+    if _dense_scores_exceed_card(hidden_states, batch, config.num_attention_heads, seq):
+        return "torch"
+    return None
 
 
 def qwen4_topk_attention_forward(self, hidden_states, position_embeddings, attention_mask=None, cache=None, **kwargs):
