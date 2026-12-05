@@ -3959,6 +3959,7 @@ def test_fast_verify_available_reports_what_the_lane_kernel_takes(qwen_4bit, mon
     assert checkpoint(dict(model_type = "qwen3_5_moe", quantization = quantization), tensors) == (True, "", 2)
     assert checkpoint(dict(model_type = "gemma4", quantization = quantization), tensors) == (False, "no_eligible_projections", 0)
     assert checkpoint(dict(model_type = "inkling2_loop", quantization = quantization), tensors) == (True, "", 2)
+    assert all(checkpoint(dict(model_type = t, quantization = quantization), tensors) == (True, "", 2) for t in ("qwen4_moe", "qwen4_moe_text"))
     if importlib.util.find_spec("mlx_vlm.models.inkling2") is not None:
         assert all(hasattr(importlib.import_module(name), "LanguageModel") for name in set(inference.LANE_FAMILIES.values()))
     with monkeypatch.context() as patch:

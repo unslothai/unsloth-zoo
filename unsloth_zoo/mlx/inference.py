@@ -11298,8 +11298,8 @@ def fast_verify_checkpoint_available(model_dir):
     if not (model_dir / "config.json").is_file() or not shards:
         return FastVerifyStatus(False, "not_downloaded", 0)
     config = json.loads((model_dir / "config.json").read_text())
-    model_type = str(config.get("model_type"))
-    family = SPECULATIVE_FAMILIES.get(model_type.removesuffix("_moe"))
+    model_type = str(config.get("model_type")).removesuffix("_text")
+    family = SPECULATIVE_FAMILIES.get(_FAMILY_ALIASES.get(model_type, model_type.removesuffix("_moe")))
     if (family is None or "lanes" not in family.capabilities) and model_type not in LANE_FAMILIES:
         return FastVerifyStatus(False, "no_eligible_projections", 0)
     quantization = config.get("quantization") or {}
@@ -13485,6 +13485,7 @@ SPECULATIVE_FAMILIES = {
         gdn_qk_eps = _qwen4_qk_eps, gdn_l2 = True, capabilities = {"attention": _QWEN4_ATTENTION_CONTRACT, "lanes": {}},
         causal_mask = _qwen4_causal_mask),
 }
+_FAMILY_ALIASES = {"qwen4_moe": "qwen4_exp"}
 # Model type -> language module whose speculative calls take lane projections with no exact verifier (Gemma 4 measured slower).
 LANE_FAMILIES = {"inkling2": "mlx_vlm.models.inkling2.language", "inkling2_loop": "mlx_vlm.models.inkling2.language"}
 
