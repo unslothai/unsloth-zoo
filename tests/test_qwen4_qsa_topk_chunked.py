@@ -14,9 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""transformers 5.26 Qwen4 QSA (top-k indexer API) at long context: the indexer scores query rows in blocks (same
-selection as the stock indexer, peak bounded), and attention runs over the selected keys only instead of a dense
-[s, s] mask, where a sparse kernel exists."""
+"""transformers 5.26 Qwen4 QSA: blocked indexer scoring selects like stock; sparse attend matches the dense mask."""
 import os
 
 import pytest
@@ -28,7 +26,8 @@ from unsloth_zoo.temporary_patches import qwen4_exp as zoo  # noqa: E402
 
 modeling = pytest.importorskip("transformers.models.qwen4_exp.modeling_qwen4_exp")
 if not hasattr(modeling, "select_compression_indices"):
-    pytest.skip("this transformers' QSA indexer returns a selection mask (older API)", allow_module_level = True)
+    pytest.skip(reason = "transformers < 5.26: the QSA indexer returns a selection mask, covered by "
+                "test_qwen4_exp_fast_qsa.py", allow_module_level = True)
 from transformers.masking_utils import create_compression_mask  # noqa: E402
 
 
@@ -66,7 +65,6 @@ def _indexer_inputs(config, seq, batch = 2, packed = False):
     position_embeddings = rotary(hidden, position_ids)
     kwargs = {}
     if packed:
-        # Two documents per row, as padding-free packing passes them (cu_seq_lens).
         cut = seq // 3
         kwargs["cu_seq_lens_q"] = torch.tensor([0, cut, seq], dtype = torch.int32)
         hidden = hidden[:1]
@@ -82,29 +80,26 @@ def test_chunked_indexer_selects_like_stock(patched, monkeypatch, packed):
     stock = zoo._topk_reference(indexer, "indexer")
     with torch.no_grad():
         want = stock(indexer, hidden, pe, mask)
-        # Whole tensor under the budget: the stock forward runs.
         before = dict(zoo.QWEN4_QSA_TOPK_STATS)
         same = indexer(hidden, pe, mask)
         assert zoo.QWEN4_QSA_TOPK_STATS["chunked"] == before["chunked"]
         torch.testing.assert_close(same, want, rtol = 0, atol = 0)
-        # A tiny budget forces 64-row blocks (4 blocks over 203 rows, the last one ragged).
+        # 64-row blocks, last one ragged.
         monkeypatch.setattr(zoo, "_TOPK_SCORE_BYTES", 1)
         got = indexer(hidden, pe, mask)
     assert zoo.QWEN4_QSA_TOPK_STATS["chunked"] == before["chunked"] + 1
     assert got.shape == want.shape and got.dtype == want.dtype
-    # Same sets per row (top-k order may differ between equal scores).
+    # top-k order may differ between equal scores
     torch.testing.assert_close(got.sort(-1).values, want.sort(-1).values, rtol = 0, atol = 0)
 
 
 def test_chunked_rows_bound_the_score_tensor(patched):
-    # Real Qwen4-35B-A3B indexer at 32K tokens: 4 heads x 8192 groups x 4 B = 128 KiB per row -> 2048-row blocks
-    # (256 MiB) instead of one 4 GiB tensor; 2K tokens stays on the stock path.
+    # 32K tokens, 4 heads x 8192 groups: 2048-row blocks (256 MiB) instead of 4 GiB; 2K stays stock.
     assert zoo._qsa_topk_rows(1, 32768, 4, 8192) == 2048
     assert zoo._qsa_topk_rows(1, 2048, 4, 512) == 0
 
 
 def test_sparse_attention_matches_dense_mask(patched, monkeypatch):
-    # CPU has no sparse kernel: force the chunked torch backend so the routing is exercised here.
     monkeypatch.setenv("UNSLOTH_SPARSE_ATTN_BACKEND", "torch")
     config = _config()
     torch.manual_seed(0)

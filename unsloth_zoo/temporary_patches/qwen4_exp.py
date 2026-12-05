@@ -765,13 +765,9 @@ def _indexer_selects_topk(modeling):
     return hasattr(modeling, "select_compression_indices")
 
 
-# ---------------------------------------------------------------------------------------------------------------
-# transformers >= 5.26 (top-k indexer API). Stock QSA materializes, per QSA layer and per (re)computed forward,
-# fp32 indexer scores [b, s, indexer heads, s / ratio] (4 GiB at 32K tokens, 64 GiB at 128K) plus their relu copy,
-# then an int32 [b, s, s] selection count and a boolean [b, 1, s, s] mask for dense SDPA (5 GiB at 32K). Long
-# context therefore runs out of memory in the indexer, not in the model. Below: the same selection scored in query
-# row blocks (scores never exceed _TOPK_SCORE_BYTES), and attention over the selected keys only (no mask) where
-# sparse_gqa_attn has a kernel. UNSLOTH_QWEN4_QSA_CHUNKED=0 / UNSLOTH_QWEN4_QSA_TOPK_SPARSE=0 turn them off.
+# transformers >= 5.26 top-k QSA: stock holds fp32 indexer scores [b, s, heads, s / ratio] plus a dense [b, 1, s, s]
+# mask per layer. Score in query blocks, attend over the selected keys where sparse_gqa_attn has a kernel.
+# Kill switches UNSLOTH_QWEN4_QSA_CHUNKED=0 / UNSLOTH_QWEN4_QSA_TOPK_SPARSE=0.
 _TOPK_SCORE_BYTES = 256 << 20
 _TOPK_REFERENCE = {}
 
@@ -782,6 +778,8 @@ def _topk_reference(module, kind):
         if function is not None:
             return function
     raise RuntimeError(f"Unsloth: no stock {kind} forward recorded for {type(module).__name__}")
+
+
 QWEN4_QSA_TOPK_STATS = {"chunked": 0, "sparse": 0, "reference": 0}
 
 
@@ -794,7 +792,7 @@ def _qsa_topk_sparse_enabled():
 
 
 def _qsa_topk_rows(batch, seq, heads, groups):
-    """Query rows per scoring block, or 0 when the whole score tensor fits the budget (stock path)."""
+    """Query rows per scoring block; 0 = fits the budget, stock path."""
     if not _qsa_chunked_enabled():
         return 0
     per_row = max(1, batch * heads * groups * 4)
@@ -804,9 +802,7 @@ def _qsa_topk_rows(batch, seq, heads, groups):
 
 
 def _qsa_topk_select_rows(q, k, attention_mask, budget, group_size, head_dim, rows, select_topk_indices):
-    """transformers 5.26 `select_compression_indices(relu(q @ k^T).sum(heads) / sqrt(d), ...)`, one block of query
-    rows at a time. q [b, s, h, d] (rope applied), k [b, groups, d]. Per-row quantities (packed sequence starts carry
-    across blocks through the full-length cummax) are computed once; only the scores are blocked."""
+    """Stock `select_compression_indices` over query row blocks; packed sequence starts need the full-length cummax."""
     import math
     attention_mask = torch.atleast_2d(attention_mask)
     seq = q.shape[1]
@@ -883,20 +879,16 @@ def qwen4_topk_indexer_forward(self, hidden_states, position_embeddings, attenti
 @torch.compiler.disable
 def _qsa_topk_sparse_attend(query, key, value, topk_indices, scaling, backend=None):
     from unsloth_zoo.sparse_attention import sparse_gqa_attn
-    # Eager even inside a compiled decoder block, so this counts every sparse call.
     QWEN4_QSA_TOPK_STATS["sparse_calls"] = QWEN4_QSA_TOPK_STATS.get("sparse_calls", 0) + 1
     return sparse_gqa_attn(query, key, value, topk_indices, scaling, backend=backend)
 
 
-
 def _qsa_topk_sparse_ok(module, hidden_states, input_shape, kwargs):
-    """None: keep the stock dense path. "auto" where sparse_gqa_attn has a kernel (probes carry the real shapes,
-    nothing allocated). No kernel (T4 / sm75, CPU): stock, since the chunked torch path measured 3.5-4x slower than
-    dense SDPA per Qwen4-35B-A3B step at 8K on a T4, at the same peak."""
+    """"auto" where sparse_gqa_attn has a kernel, else None (stock): the torch fallback is slower than dense SDPA."""
     if not _qsa_topk_sparse_enabled() or kwargs.get("output_attentions"):
         return None
     if getattr(module.config, "_attn_implementation", "sdpa") not in ("sdpa", "eager"):
-        return None   # flash-attention backends consume the indices themselves
+        return None
     if module.training and module.attention_dropout:
         return None
     from unsloth_zoo.sparse_attention import sparse_gqa_fast_path
@@ -975,7 +967,6 @@ _TOPK_ATTENTION_MARKERS = (
 
 
 def _patch_qwen4_topk_qsa(modeling, prefix):
-    """Install the chunked indexer and sparse attention over the stock 5.26 top-k forwards (source-checked)."""
     select = getattr(modeling, "select_compression_indices", None)
     if select is None or not hasattr(modeling, "select_topk_indices"):
         return
