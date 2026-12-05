@@ -838,9 +838,8 @@ def _own_signature(fn):
 
 def _make_hub_dispatch(torch_function):
     """Wrap the transformers torch fallback; names `seq_idx` for the hub wrapper and packing gate."""
+    # `dilation` named: the hub forwards only named parameters; the Triton kernel is undilated.
     @functools.wraps(torch_function)
-    # `dilation` is named: the hub wrapper forwards only named parameters, and the Triton kernel
-    # is undilated, so a dilated call (Qwen4 PLE short conv) must reach the torch path intact.
     def causal_conv1d_fn(hidden_states, weight, bias = None, activation = None, seq_idx = None, dilation = 1, **kwargs):
         if seq_idx is not None:
             return _causal_conv1d_any(hidden_states, weight, bias, activation, seq_idx, dilation = dilation)

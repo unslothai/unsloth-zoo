@@ -94,7 +94,7 @@ def test_dilation_through_transformers_hub_decorator():
     hub = pytest.importorskip("transformers.integrations.hub_kernels")
     decorator = getattr(hub, "use_kernel_func_from_hub_with_fallback", None)
     if decorator is None:
-        pytest.skip("transformers without use_kernel_func_from_hub_with_fallback")
+        pytest.skip(reason = "transformers < 5.15 has no use_kernel_func_from_hub_with_fallback decorator to wrap")
     fn = gcc._hub_gdn_function(decorator("causal_conv1d_fn", "causal_conv1d"), _stock_causal_conv1d_fn)
     x, w, b = _inputs()
     out = fn(x, w, b, activation = "silu", dilation = 3)
