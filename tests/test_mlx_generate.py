@@ -1763,7 +1763,7 @@ def test_an_unplanned_verify_block_leaves_the_routed_path_to_its_caller():
     inference = pytest.importorskip("unsloth_zoo.mlx.inference")
     mx = pytest.importorskip("mlx.core")
     experts, called = object.__new__(inference._RoutedExperts), []
-    experts.verify_plans = {3: None}
+    experts.verify_plans, experts.batch_plans, experts.plan_classes, experts.plan_sets = {3: None}, {}, (type(None),) * 5, {}
     block = types.SimpleNamespace(training = False)
     assert experts.verify(block, mx.zeros((1, 3, 8)), lambda: called.append(1)) is None and called == []
 

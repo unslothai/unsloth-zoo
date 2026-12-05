@@ -2252,13 +2252,76 @@ def test_batched_qwen4_decode_rows_run_the_plain_moe_bit_for_bit(monkeypatch):
     assert mx.array_equal(mx.concatenate(alone).view(mx.uint16), batched.view(mx.uint16))
 
 
-@pytest.mark.parametrize("first_raises", [False, True])
-def test_warm_inference_settles_each_verify_width_moe_check_for_a_drafted_target(first_raises, monkeypatch):
+@pytest.mark.parametrize("simd_matrix", [True, False])
+def test_fast_verify_lanes_leave_verify_widths_to_the_plain_moe_plan_on_simd_matrix_gpus(simd_matrix, monkeypatch):
+    from unsloth_zoo.mlx import inference, matmul
+    if inference._plain_moe_kernels(True) is None or not matmul.lane_qmm_available():
+        pytest.skip("needs the verify-width plain MoE kernels and the lane kernel")
+    model, _ = _qwen4_model(num_experts = 128, num_experts_per_tok = 8)
+    monkeypatch.setattr(inference, "_simd_matrix_gpu", lambda: simd_matrix)
+    monkeypatch.setattr(inference, "_PLAIN_MOE_VERDICTS", {})
+    block = model.language_model.layers[0].mlp
+    pair, bindings = (block.shared_expert.gate_proj, block.shared_expert.up_proj), inference._resolved_bindings(inference._NAX_QMM_CONTRACT)
+    target = importlib.import_module("mlx_vlm.models.qwen4_exp.language")._QWEN4_BATCH_INVARIANT_FORWARD
+    runs, grouped, plain_run, live = [], [], inference._PlainMoE.run, type("Live", (), {})()
+
+    def lanes(x, repacked):   # a live repacked projection anywhere skips the grouped lanes' early exit
+        inference.repack._live.update({id(live): live} if repacked else {})
+        try:
+            return len(inference._lane_projections(pair, x, bindings))
+        finally:
+            inference.repack._live.pop(id(live), None)
+    # The plan's own call sees its projections on stock kernels, even through warm grouped lanes.
+    monkeypatch.setattr(inference._PlainMoE, "run", lambda self, x: runs.append(x.shape[1]) or grouped.extend(
+        lanes(x, repacked) for repacked in (False, True)) or plain_run(self, x))
+    with inference.inference_scopes(model, ()):
+        experts, native = block._unsloth_moe_routed, type(target)._unsloth_verify_native._feed_forward
+        decode = mx.random.normal((3, 1, 512), key = mx.random.key(0)).astype(mx.bfloat16)
+        batch = lambda: experts.batch(block, decode, lambda: native(target, block, decode))
+        assert batch() is not None   # a batched decode plan built before Fast Verify swaps the projection classes
+        with inference.row_invariant_lane_projections(model):
+            for name in ("serving", "lane"):   # as the verifier's entry sets them for a Fast Verify block
+                monkeypatch.setattr(inference._VERIFY_STATE, name, True, raising = False)
+            warm = mx.random.normal((1, 6, 512), key = mx.random.key(1)).astype(mx.bfloat16)
+            mx.eval(*(p(warm) for p in pair))   # a 6-row prefill verifies and warms the lanes
+            assert len(inference._lane_projections(pair, warm, bindings)) == 2
+            served = []
+            for rows in (3, 6, 8, 9):
+                x = warm if rows == 6 else mx.random.normal((1, rows, 512), key = mx.random.key(rows)).astype(mx.bfloat16)
+                out, plan = experts.verify(block, x, lambda: native(target, block, x), target), experts.verify_plans.get(rows)
+                # A bitwise verdict: the native reference also ran the projections on stock kernels.
+                served.append(out is not None and plan is not None and plan.verdict is True)
+                # Outside the plan's own call, prefill and other calls of these widths keep their lanes.
+                assert vars(block.shared_expert.down_proj).get("_unsloth_lane_qmm") and not inference._lane_low(block.gate, 6)
+            assert served == [True, simd_matrix, simd_matrix, False]
+            assert batch() is not None
+            for name in ("serving", "lane"):
+                monkeypatch.setattr(inference._VERIFY_STATE, name, False)
+        runs.clear()
+        assert batch() is not None and runs == [3]   # and after it restores them
+        experts.plan_sets.clear()   # as in a process whose low-row cutoff is 2 from the start
+        with monkeypatch.context() as patch:
+            patch.setattr(inference, "_LANE_LOW_ROWS", 2)
+            with inference.row_invariant_lane_projections(model):
+                x = mx.random.normal((1, 6, 512), key = mx.random.key(6)).astype(mx.bfloat16)
+                experts.verify(block, x, lambda: native(target, block, x))
+                assert (experts.verify_plans.get(6) is not None) == simd_matrix
+                assert batch() is None   # lanes hold these rows: no plan, nor a verify plan's clone
+        assert batch() is not None and runs == [3, *[6] * simd_matrix, 3]
+    assert grouped == [0] * 2 * (5 + 3 * simd_matrix)
+
+
+@pytest.mark.parametrize("first_raises, low_rows", [(False, None), (True, None), (False, 1)])
+def test_warm_inference_settles_each_verify_width_moe_check_for_a_drafted_target(first_raises, low_rows, monkeypatch):
     from unsloth_zoo.mlx import inference
     if inference._plain_moe_kernels(True) is None:
         pytest.skip("verify-width plain MoE kernels need MLX 0.32.5 on a supported Apple GPU")
     model, _ = _qwen4_model(num_experts = 128, num_experts_per_tok = 8)   # routes the plain MoE kernels take
     monkeypatch.setattr(inference, "_PLAIN_MOE_VERDICTS", {})
+    if low_rows is not None:   # Fast Verify lanes hold every verify width but verify gives the plan up to 8 rows
+        monkeypatch.setattr(inference, "_LANE_LOW_ROWS", low_rows)
+        monkeypatch.setattr(inference, "_simd_matrix_gpu", lambda: True)
+        monkeypatch.setenv("UNSLOTH_MLX_FAST_VERIFY", "1")
     # The cached verifier class pins the `_VERIFY_VERDICTS` it was built with, which earlier tests rebind.
     inference._exact_verify_class.cache_clear()
     monkeypatch.setattr(model, "generate", lambda *args, **kwargs: None, raising = False)
