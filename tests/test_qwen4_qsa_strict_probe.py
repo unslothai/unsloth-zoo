@@ -46,6 +46,8 @@ def test_probe_survives_unsloth_gradient_checkpointing(which):
 
 
 def test_probe_stays_on_cpu_under_a_default_device(monkeypatch):
+    if not hasattr(torch._C._autograd, "_top_saved_tensors_default_hooks"):
+        pytest.skip("this torch has no saved-tensors hook getter, so the probe never runs")
     made = []
     real = torch.ones
 
