@@ -782,8 +782,7 @@ def native_adamw4bit_step(weight, grad, state, table, beta1, beta2, eps, wd_fact
         return False
     if (columns != 0) != ("v_col" in state):
         return False
-    # The op reads and writes the 4-bit state through raw pointers at unit stride: a strided view (a resharded or
-    # user-built state) would be read wrong and written over its neighbours. The torch path handles those.
+    # The op walks the state at unit stride: a strided view would be misread and its neighbours overwritten.
     names = ("m_codes", "m_scale", "v_codes", "v_scale") + (("v_col",) if columns else ())
     if not all(
         isinstance(state.get(name), torch.Tensor)

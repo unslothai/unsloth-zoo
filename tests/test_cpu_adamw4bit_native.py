@@ -166,7 +166,6 @@ def test_native_adamw4bit_step_declines_what_it_does_not_cover(monkeypatch):
 
 @pytest.mark.parametrize("name", ["m_codes", "m_scale", "v_codes", "v_scale", "v_col"])
 def test_native_adamw4bit_step_declines_a_strided_state_tensor(name):
-    # A strided state view must not reach the op (unit-stride pointers): it would clobber the view's neighbours.
     _native_or_skip()
     tab = _table()
     w = torch.randn(256, 256)
