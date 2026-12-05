@@ -18,7 +18,6 @@
 
 import datetime
 import os
-import socket
 import types
 
 import pytest
@@ -102,9 +101,9 @@ def _worker(rank, port, method_name, empty_rank0, out):
 
 
 def _run(method_name, empty_rank0 = True):
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
+    from _rendezvous_port import free_port
+
+    port = free_port()
     out = mp.Manager().dict()
     ctx = mp.spawn(_worker, args = (port, method_name, empty_rank0, out), nprocs = 2, join = False)
     if not ctx.join(timeout = 120):

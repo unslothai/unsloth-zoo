@@ -18,7 +18,6 @@
 
 import json
 import os
-import socket
 
 import pytest
 
@@ -29,9 +28,9 @@ import torch.multiprocessing as mp
 
 
 def _free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    from _rendezvous_port import free_port
+
+    return free_port()
 
 
 def _double(batch):

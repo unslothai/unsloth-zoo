@@ -705,10 +705,9 @@ def test_ddp_two_gpus_matches_single_process(tmp_path):
         pytest.skip("needs 2 CUDA devices")
     script = tmp_path / "ddp.py"
     script.write_text(DDP_SCRIPT)
-    import socket
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
+    from _rendezvous_port import free_port
+
+    port = free_port()
     env = {**os.environ, "TESTS_DIR": os.path.dirname(os.path.abspath(__file__)), "PORT": str(port),
            "PYTHONPATH": ROOT + os.pathsep + os.environ.get("PYTHONPATH", "")}
     p = subprocess.run([sys.executable, str(script), str(tmp_path / "g")], env = env, capture_output = True, text = True)

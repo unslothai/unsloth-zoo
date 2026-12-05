@@ -19,7 +19,6 @@ swaps DTensor params in its hooks; loss and reduced grads of 2 gloo ranks must m
 
 import json
 import os
-import socket
 import subprocess
 import sys
 import textwrap
@@ -133,9 +132,9 @@ _WORKER = textwrap.dedent(
 
 
 def _free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    from _rendezvous_port import free_port
+
+    return free_port()
 
 
 @pytest.mark.parametrize(

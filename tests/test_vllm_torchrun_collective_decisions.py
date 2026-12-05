@@ -19,7 +19,6 @@
 import json
 import os
 import pathlib
-import socket
 import subprocess
 import sys
 import textwrap
@@ -33,9 +32,9 @@ _ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 
 def _free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    from _rendezvous_port import free_port
+
+    return free_port()
 
 
 def _torchrun(tmp_path, code, nproc = 2, timeout = 120):
