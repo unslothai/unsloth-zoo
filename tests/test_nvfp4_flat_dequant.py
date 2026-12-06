@@ -30,7 +30,6 @@ def _same(out, want):
 
 
 class _Spy:
-    """Counts launches of a Triton kernel."""
     def __init__(self, kernel):
         self.kernel, self.launches = kernel, 0
 
@@ -41,7 +40,6 @@ class _Spy:
 
 @pytest.fixture
 def flat(monkeypatch):
-    """Flat decode forced on (by default it runs on sm_120 only) and its launches counted."""
     monkeypatch.setenv("UNSLOTH_NVFP4_FLAT_DEQUANT", "1")
     spy = _Spy(pe._nvfp4_experts_flat_kernel)
     monkeypatch.setattr(pe, "_nvfp4_experts_flat_kernel", spy)
@@ -74,7 +72,7 @@ def test_flat_matches_tile_and_torch(monkeypatch, flat, shape, parts, multiply, 
 
 
 @cuda
-@pytest.mark.parametrize("shape", [(6, 64, 256), (6, 33, 80)])  # programs inside one expert / straddling two
+@pytest.mark.parametrize("shape", [(6, 64, 256), (6, 33, 80)])
 def test_flat_token_counts_and_slices(monkeypatch, flat, shape):
     codes, scales, glob, _ = _stack(*shape, 1, False, seed = 1)
     counts = torch.tensor([3, 0, 1, 0, 0, 7], device = "cuda", dtype = torch.int32)
@@ -84,7 +82,7 @@ def test_flat_token_counts_and_slices(monkeypatch, flat, shape):
     tile = _tile(monkeypatch, codes, scales, glob, torch.bfloat16, False, False, counts, out = out.clone())
     assert torch.equal(got.view(torch.int16), tile.view(torch.int16))
     for e in (1, 3, 4):
-        assert torch.equal(got[e], out[e])  # unrouted experts left untouched
+        assert torch.equal(got[e], out[e])
     # expert slices (what dequantize_experts passes) start at 8-byte aligned offsets
     for a, b in [(1, 4), (5, 6)]:
         s = pe.nvfp4_experts_dequantize(codes[a:b], scales[a:b], glob[a:b], torch.bfloat16)
@@ -112,7 +110,6 @@ def test_flat_declines_unaligned_and_transpose(monkeypatch, flat):
 
 @cuda
 def test_flat_decode_traces_without_graph_break(monkeypatch):
-    # data_ptr() cannot be traced: under torch.compile the decode takes the tile kernel, in one graph
     monkeypatch.setenv("UNSLOTH_NVFP4_FLAT_DEQUANT", "1")
     torch._dynamo.reset()
     codes, scales, glob, _ = _stack(4, 64, 64, 1, False)
@@ -122,7 +119,7 @@ def test_flat_decode_traces_without_graph_break(monkeypatch):
 
 @pytest.mark.parametrize("hip,cap,env,want", [
     (None, (12, 0), "", True),
-    (None, (10, 0), "", False),  # B200: the tile kernel is faster
+    (None, (10, 0), "", False),
     (None, (9, 0), "", False),
     ("7.0", (12, 0), "", False),
     (None, (10, 0), "1", True),

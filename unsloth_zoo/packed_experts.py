@@ -266,8 +266,7 @@ _FLAT_ARCH_OK = {}
 
 
 def _flat_arch_ok(device):
-    """The flat decode is timed faster than the tile kernel on sm_120 only; on B200 (sm_100) its integer
-    divisions make it slower, so other GPUs (and ROCm) keep the tile kernel unless forced on."""
+    """Flat decode is only timed faster on sm_120 (its integer divisions lose on B200); other GPUs and ROCm keep the tile kernel."""
     ok = _FLAT_ARCH_OK.get(device.index)
     if ok is None:
         ok = _FLAT_ARCH_OK[device.index] = (
@@ -277,10 +276,8 @@ def _flat_arch_ok(device):
 
 
 def _flat_decode_ok(codes):
-    """Codes readable as int64 words (one 16-value group each): contiguous and 8-byte aligned.
-    UNSLOTH_NVFP4_FLAT_DEQUANT=0 / 1 forces the tile / flat kernel; unset picks by GPU."""
     if torch.compiler.is_compiling():
-        return False  # data_ptr() is not traceable; the tile kernel compiles fullgraph
+        return False  # data_ptr() is not traceable
     mode = os.environ.get("UNSLOTH_NVFP4_FLAT_DEQUANT", "").strip().lower()
     if mode in ("0", "false", "no", "off"):
         return False
@@ -309,7 +306,6 @@ def nvfp4_experts_dequantize(codes, scales, global_scale, dtype = torch.bfloat16
     sc = scales.view(torch.uint8) if scales.dtype != torch.uint8 else scales
     codes = codes.contiguous()
     if not transpose and _flat_decode_ok(codes):
-        # Bitwise equal to the tile kernel.
         groups = E * N * (K // NVFP4_GROUP)
         with torch.cuda.device(codes.device):
             _nvfp4_experts_flat_kernel[(triton.cdiv(groups, _FLAT_BLOCK_G),)](
