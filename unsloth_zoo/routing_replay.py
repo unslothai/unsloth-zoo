@@ -1556,6 +1556,8 @@ def _router_hook(layer_index, compact = None):
         [layer_index, -1 if compact is None else compact[0], -1 if compact is None else compact[1]],
         dtype = torch.int64, device = "cpu",
     )
+    # The compiled hook calls the routing ops: register them now, eagerly, for every caller of this factory.
+    _layer_inputs_op()
 
     def hook(module, args, output, key = layer_index):
         replay = _STATE.current
