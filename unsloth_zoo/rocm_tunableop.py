@@ -158,6 +158,26 @@ def _finalize(tun, path, tokens):
     TUNABLEOP_STATE.update(phase = "wildcard", tokens = tokens, rows = len(rows), wildcard_rows = len(rows) - len(results))
 
 
+def _watch_backward(model, seen):
+    """False with a hook that flips seen["backward"] on the first gradient of the earliest trainable parameter (the
+    last computed in backward); True when there is none to watch, so the second training forward finalizes."""
+    try:
+        param = next(p for p in model.parameters() if getattr(p, "requires_grad", False))
+    except Exception:
+        return True
+    hooks = []
+
+    def on_grad(grad):
+        seen["backward"] = True
+        hooks.pop().remove()
+
+    try:
+        hooks.append(param.register_hook(on_grad))
+    except Exception:
+        return True
+    return False
+
+
 def install_tunableop(torch_module, model, environ = None):
     """Called from prepare_model_for_training. Returns the table path when TunableOp was set up, else None."""
     environ = environ if environ is not None else os.environ
@@ -185,6 +205,8 @@ def install_tunableop(torch_module, model, environ = None):
     seen = {"calls": 0, "tokens": None}
 
     grad_enabled = getattr(torch_module, "is_grad_enabled", lambda: True)
+    # Several forwards can precede the first backward (chunked GRPO): finalize only once a backward has run.
+    seen["backward"] = _watch_backward(model, seen)
 
     def pre_hook(module, args, kwargs):
         # Eval / generation / warm-up forwards run no backward: only gradient-enabled forwards count as steps.
@@ -193,6 +215,8 @@ def install_tunableop(torch_module, model, environ = None):
         seen["calls"] += 1
         if seen["calls"] == 1:
             seen["tokens"] = _tokens(args, kwargs)
+            return None
+        if not seen["backward"]:
             return None
         handle.remove()
         try:

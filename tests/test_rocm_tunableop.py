@@ -212,6 +212,39 @@ def test_no_grad_forwards_do_not_advance_tuning(tmp_path, monkeypatch):
     assert rt.TUNABLEOP_STATE["phase"] == "wildcard" and rt.TUNABLEOP_STATE["tokens"] == 4000
 
 
+class FakeParam:
+    requires_grad = True
+
+    def __init__(self):
+        self.hooks = []
+
+    def register_hook(self, fn):
+        self.hooks.append(fn)
+        return types.SimpleNamespace(remove = lambda: self.hooks.remove(fn))
+
+    def backward(self):
+        for fn in list(self.hooks):
+            fn(None)
+
+
+def test_finalizes_only_after_a_backward(tmp_path, monkeypatch):
+    # Chunked GRPO runs several gradient-enabled forwards before its backward: those must not end tuning.
+    path = tmp_path / "table.csv"
+    monkeypatch.setenv("UNSLOTH_ROCM_TUNABLEOP_FILE", str(path))
+    tun = FakeTunable([(V, "tn_2048_4000_1024_ld_1024_1024_2048", "Gemm_Hipblaslt_850", "1.08")])
+    model, param = FakeModel(), FakeParam()
+    model.parameters = lambda: iter([param])
+    rt.install_tunableop(fake_torch(tunable = tun), model, {"UNSLOTH_ROCM_TUNABLEOP": "1", "UNSLOTH_ROCM_TUNABLEOP_FILE": str(path)})
+    model(input_ids = Ids(1, 4000))
+    model(input_ids = Ids(1, 4000))
+    model(input_ids = Ids(1, 4000))
+    assert rt.TUNABLEOP_STATE["phase"] == "tuning" and not path.exists()
+    param.backward()
+    assert param.hooks == []
+    model(input_ids = Ids(1, 3000))
+    assert rt.TUNABLEOP_STATE["phase"] == "wildcard" and rt.TUNABLEOP_STATE["tokens"] == 4000
+
+
 def test_existing_table_is_loaded(tmp_path, monkeypatch):
     path = tmp_path / "table.csv"
     path.write_text("Validator,PT_VERSION,2.15.0\n", encoding = "utf-8")
