@@ -826,7 +826,6 @@ def mxfp4_grouped_mm_available(device = None) -> bool:
     if device.type != "cuda":
         return False
     if device.index is None:
-        # Keyed by the resolved GPU, so an unindexed device cannot reuse another GPU's answer.
         device = torch.device("cuda", torch.cuda.current_device())
     if not is_rocm_torch(torch) and not _triton_lowers_dot(
         torch.cuda.get_device_capability(device), triton.__version__,
@@ -846,7 +845,7 @@ def _probe_context_ok(device):
         with torch.cuda.device(device):
             return not torch.cuda.is_current_stream_capturing()
     except Exception:
-        return True  # no capture to see: the probe itself decides
+        return True
 
 
 def _grouped_mm_available_eager(device, key):

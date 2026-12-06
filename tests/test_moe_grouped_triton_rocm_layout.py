@@ -172,7 +172,7 @@ def test_planned_slice_follows_layout_gate(monkeypatch, rocm, forced):
     assert MU._slice_takes_triton(inputs, k_major, plan)
     declined = rocm and not forced
     assert MU._slice_takes_triton(inputs, n_major, plan) is (not declined)
-    assert MU._triton_grouped_mm_layout_declines(DEV, n_major) is declined     # the op body's rule
+    assert MU._triton_grouped_mm_layout_declines(DEV, n_major) is declined
     assert MU._slice_reads_views(inputs, n_major, plan) is (not declined)
 
 
