@@ -1737,12 +1737,12 @@ def test_lane_qmm_rows_do_not_depend_on_the_call_and_stay_within_fp32_reordering
                 assert built[seen:] and not any("_twogroups_" in name for name in built[seen:]), built[seen:]
                 assert mx.array_equal(mx.view(one, mx.uint16), mx.view(two, mx.uint16)).item(), (N, M, groups)
         for start, M in ((0, 1), (3, 1), (5, 6), (9, 16), (0, 17), (15, 17), (31, 1)):
-            seen, launched = len(built), len(lane_metal_launches)
+            launched = len(lane_metal_launches)
             part = matmul.lane_qmm(x[start:start + M], w, scales, biases, group_size, bits)
             assert mx.array_equal(mx.view(part, mx.uint16), mx.view(full[start:start + M], mx.uint16)).item(), (N, start, M)
-            if group_size == 32 and bits in (3, 5, 6) and M == 6:
-                assert any("_pairs32_" in name for name in built[seen:]) == (not nax.nax_available())
-                if N == 192 and not nax.nax_available():
+            if group_size == 32 and bits in (3, 5, 6) and M in (6, 16, 17):
+                assert any("_pairs32_" in name for name, _, _ in lane_metal_launches[launched:]) == (M <= 16 and not nax.nax_available())
+                if N == 192 and M <= 16 and not nax.nax_available():
                     assert [grid[1] for _, grid, _ in lane_metal_launches[launched:]] == [N // 32]
         with mx.stream(mx.cpu):
             weight = mx.dequantize(w, scales.astype(mx.float32), biases.astype(mx.float32), group_size = group_size,
@@ -2163,11 +2163,11 @@ def test_dense_simd_normalization_publishes_lane_operands_for_its_output(monkeyp
     simd = matmul._lane_simd_dense
     monkeypatch.setattr(matmul, "_lane_simd_dense", lambda *a, **kw: calls.append(kw) or simd(*a, **kw))
     other = 128 if group_size == 64 else 64
-    with inference._dense_simd_normalized(norm, x, residual, group_size = other) as (_, normalized):
+    with inference._dense_simd_normalized(norm, x, residual, layout = (other, 4)) as (_, normalized):
         if width % other == 0:
             got = inference._lane_projections(ps, normalized, bindings)
             assert not calls and _same_bits([got[i] for i in got], [reference[i] for i in got])
-    with inference._dense_simd_normalized(norm, x, residual, group_size = group_size) as (skip, normalized):
+    with inference._dense_simd_normalized(norm, x, residual, layout = (group_size, 4)) as (skip, normalized):
         assert _same_bits((skip, normalized), (merged, expected))
         got = inference._lane_projections(ps, normalized, bindings)
         # Only one K split shares a table launch: the split orders each output's sums.
@@ -2181,7 +2181,7 @@ def test_dense_simd_normalization_publishes_lane_operands_for_its_output(monkeyp
         raw = mx.random.normal((1, max(rows, 5), min(width, 4096)), key = mx.random.key(14)).astype(x.dtype)
         previous = inference._lane_rows(p, raw, bindings)
         monkeypatch.setattr(inference._VERIFY_STATE, "lane", True, raising = False)
-        assert _same_bits([inference._verify_lane(p, raw, bindings)], [previous]) and len(calls) == shared + 1 and not calls[-1]
+        assert _same_bits([inference._verify_lane(p, raw, bindings)], [previous]) and calls[shared:] == [dict(bits=4, operands=None)]
     assert getattr(inference._VERIFY_STATE, "dense_simd_norm", None) is None
     def native_only(activation, extra):
         with inference._dense_simd_normalized(norm, activation, extra) as (skip, normalized):
@@ -2235,6 +2235,55 @@ def test_dense_simd_swiglu_down_rounds_before_adding_residual(monkeypatch, width
     monkeypatch.setattr(inference, "_dense_simd_down",
                         lambda *a, **kw: down(*a, **kw) + (kw["bits"] == bits and a[3][1].shape[-1] == probed))
     pytest.raises(AssertionError, inference.probe_dense_simd_tables)
+
+
+@apple_gpu_only
+@pytest.mark.parametrize("readers, post, down, launches", [   # launches: (on the table, dense without one)
+    ([(4, 64, 1024), (5, 64, 512), (5, 64, 48)], (4, 64), 5, (1, 0)),   # a lone 4-bit reader of a layer whose down is not
+    ([(3, 64, 512), (3, 64, 48), (3, 64, 48)], (3, 64), 3, (1, 0)),
+    ([(2, 64, 512), (4, 64, 256)], (2, 128), 2, (1, 1)),   # paired at 2 and 4 bits hold different runs
+    ([(4, 64, 512), (2, 64, 256)], (2, 128), 2, (1, 0)),
+    ([(5, 32, 512), (6, 32, 256), (2, 32, 48)], (6, 32), 8, (2, 0))])
+def test_dense_simd_norm_tables_follow_their_widest_readers(monkeypatch, readers, post, down, launches, lane_metal_launches):
+    from unsloth_zoo.mlx import inference as inf, matmul
+    monkeypatch.setattr(inf.nax, "nax_available", lambda: False)
+    width, bindings = 2048, inf._resolved_bindings(inf._NAX_QMM_CONTRACT)
+    def lane(bits, group_size, n, k = width):
+        p = nn.QuantizedLinear(k, n, False, group_size, bits).eval()
+        p.__class__, p._unsloth_lane_qmm = inf._lane_module_class(nn.QuantizedLinear), True
+        return p
+    layout = lambda p: (p.group_size, inf._dense_simd_half(p.group_size, p.bits))
+    norm, layer, layer.linear_attn, layer.mlp, layer.is_linear = nn.RMSNorm(width), nn.Module(), nn.Module(), nn.Module(), True
+    norm.weight = mx.random.normal((width,), key = mx.random.key(3)).astype(mx.bfloat16)
+    x, residual = mx.random.normal((2, 1, 7, width), key = mx.random.key(5)).astype(mx.bfloat16)
+    ps = [lane(*reader) for reader in readers]
+    dict.update(layer.linear_attn, zip(inf._DENSE_NORM_READERS["linear_attn"], ps))
+    post = layer.mlp.gate_proj = layer.mlp.up_proj = lane(*post, 512)
+    layer.mlp.down_proj = lane(down, 128, width, 512)
+    layer.eval().set_dtype(mx.bfloat16)
+    *reference, residual_ref = [inf._lane_rows(p, norm(x + residual if p is post else x), bindings) for p in (*ps, post)]
+    inf._lane_rows(layer.mlp.down_proj, x[..., :512], bindings)
+    monkeypatch.setattr(inf, "_VERIFY_STATE", types.SimpleNamespace(serving = True, lane = True))
+    tables = inf._dense_simd_fits(layer, x)
+    monkeypatch.setattr(inf, "_dense_simd_tables_available", lambda gs: gs != 128)
+    refused = inf._dense_simd_fits(layer, x)
+    assert tables == (layout(ps[0]), layout(post), 128) and refused == (layout(ps[0]), None if post.group_size == 128 else layout(post), None)
+    args = layer.mlp.down_proj, x[..., :512], residual[..., :512], x, bindings
+    seen = len(lane_metal_launches)
+    assert tables.swiglu_down(*args) is not None and refused.swiglu_down(*args) is None
+    assert sum("_residual_" in name for name, _, _ in lane_metal_launches[seen:]) == 1
+    calls, simd, lane_rows = [], matmul._lane_simd_dense, inf._lane_rows
+    monkeypatch.setattr(matmul, "_lane_simd_dense", lambda *a, **kw: calls.append(kw["operands"] is not None) or simd(*a, **kw))
+    monkeypatch.setattr(inf, "_lane_rows", lambda p, *a, **kw: pytest.fail("table result discarded")
+                        if p is post or any(p is q for q in ps if layout(q) == tables[0]) else lane_rows(p, *a, **kw))
+    with inf._dense_simd_normalized(norm, x, layout = tables[0]) as (_, y):
+        got = inf._lane_projections(ps, y, bindings)
+        assert _same_bits([got[i] if i in got else inf._verify_lane(p, y, bindings) for i, p in enumerate(ps)], reference)
+    assert (calls.count(True), calls.count(False)) == launches
+    with inf._dense_simd_normalized(norm, x, residual, layout = tables[1]) as (_, y):
+        assert _same_bits([inf._verify_lane(post, y, bindings)], [residual_ref]) and calls[-1]
+    monkeypatch.setattr(inf.nax, "nax_available", lambda: True)
+    assert inf._dense_simd_fits(layer, x) is None   # NAX tables follow a 4-bit down projection only
 
 
 @apple_gpu_only
@@ -2330,8 +2379,9 @@ def test_lane_norm_operands_match_stock_and_feed_verify_readers(monkeypatch, spl
 
 
 @nax_only
-@pytest.mark.parametrize("width", [640, 2048, 4096])
-def test_lane_residual_norm_matches_rounded_sum(width):
+@pytest.mark.parametrize("width", [640, 2048, 4096, 5120, 8192])
+@pytest.mark.parametrize("gs", [32, 64, 128])
+def test_lane_residual_norm_matches_rounded_sum(width, gs):
     from unittest.mock import patch
     from unsloth_zoo.mlx import inference, matmul
     norm = nn.RMSNorm(width)
@@ -2342,15 +2392,25 @@ def test_lane_residual_norm_matches_rounded_sum(width):
         expected, reference = norm(rounded), ()
         if rounded.dtype == mx.bfloat16:
             flat = expected.reshape(-1, width)
-            sums = matmul._lane_sums_launch(flat.shape[0], width, 64, flat.dtype, True)(inputs = [flat])
+            sums = matmul._lane_sums_launch(flat.shape[0], width, gs, flat.dtype, True)(inputs = [flat])
             reference = (*sums, matmul._lane_tensor_x(flat, 8))
         with (patch.object(inference, "_lane_norm_launch", wraps = inference._lane_norm_launch) as launch,
-              inference._lane_residual_normalized(norm, x, skip) as (merged, result)):
+              inference._lane_residual_normalized(norm, x, skip, gs) as (merged, result)):
             operands = inference._lane_norm_operands(result) or ()
             assert len(operands) == len(reference) and _same_bits(operands, reference)
             assert _same_bits([merged, result], [rounded, expected])
         if skip is res:
-            launch.assert_called_once_with(x.shape[1], width, True, True)
+            with inference._lane_normalized(norm, x, group_size = gs) as y:
+                flat, prepared = y.reshape(-1, width), inference._lane_norm_operands(y)
+                assert _same_bits([y], [norm(x)])
+                for bits in (4, 5):
+                    with patch.object(matmul, "_lane_sums_launch", side_effect = AssertionError):
+                        _, kept = matmul._lane_tensor_inputs(flat, gs, bits, "codes_guarded", prepared)
+                        assert kept[0] is prepared[0]
+                other = 64 if gs != 64 else 128
+                _, recomputed = matmul._lane_tensor_inputs(flat, other, 5, "codes_guarded", prepared)
+                assert recomputed[0].shape == (flat.shape[0], width // other)
+            launch.assert_called_once_with(x.shape[1], width, True, True, gs)
         else:
             launch.assert_not_called()
 
