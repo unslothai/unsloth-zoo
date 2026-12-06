@@ -23,6 +23,8 @@ import os
 
 import torch
 
+from unsloth_zoo.rocm_build import is_rocm_torch
+
 __all__ = [
     "Nvfp4ExpertParam",
     "Mxfp8ExpertParam",
@@ -147,10 +149,10 @@ if _HAS_TRITON:
         # Row-major output only: one 16-value group = one int64 of codes + one scale byte. Same arithmetic as the tile kernel.
         start = tl.program_id(0).to(tl.int64) * BLOCK_G
         if USE_COUNTS:
-            # a program inside one unrouted expert exits, as the tile kernel does
-            first = start // SCALE_COLS // N
-            last = (tl.minimum(start + BLOCK_G, GROUPS) - 1) // SCALE_COLS // N
-            if (first == last) & (tl.load(counts_ptr + first) == 0):
+            # exit inside one unrouted expert; one division: two vectorise and lose the 32-bit divide fast path
+            per_expert = tl.cast(SCALE_COLS, tl.int64) * N
+            first = start // per_expert
+            if (tl.minimum(start + BLOCK_G, GROUPS) <= (first + 1) * per_expert) & (tl.load(counts_ptr + first) == 0):
                 return
         gi = start + tl.arange(0, BLOCK_G).to(tl.int64)
         ok = gi < GROUPS
@@ -270,7 +272,8 @@ def _flat_arch_ok(device):
     ok = _FLAT_ARCH_OK.get(device.index)
     if ok is None:
         ok = _FLAT_ARCH_OK[device.index] = (
-            getattr(torch.version, "hip", None) is None and tuple(torch.cuda.get_device_capability(device)) == (12, 0)
+            device.type == "cuda" and not is_rocm_torch(torch)
+            and tuple(torch.cuda.get_device_capability(device)) == (12, 0)
         )
     return ok
 

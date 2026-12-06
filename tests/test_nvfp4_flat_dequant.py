@@ -7,6 +7,8 @@ import torch
 
 from unsloth_zoo import packed_experts as pe
 
+from _torch_version_tag import drop_rocm_tag
+
 cuda = pytest.mark.skipif(not torch.cuda.is_available() or not pe._HAS_TRITON, reason = "needs CUDA + Triton")
 
 
@@ -72,7 +74,7 @@ def test_flat_matches_tile_and_torch(monkeypatch, flat, shape, parts, multiply, 
 
 
 @cuda
-@pytest.mark.parametrize("shape", [(6, 64, 256), (6, 33, 80)])
+@pytest.mark.parametrize("shape", [(6, 64, 256), (6, 33, 80), (6, 64, 16), (6, 1, 32)])  # K = 16 / N = 1: Triton constexpr ints
 def test_flat_token_counts_and_slices(monkeypatch, flat, shape):
     codes, scales, glob, _ = _stack(*shape, 1, False, seed = 1)
     counts = torch.tensor([3, 0, 1, 0, 0, 7], device = "cuda", dtype = torch.int32)
@@ -117,17 +119,42 @@ def test_flat_decode_traces_without_graph_break(monkeypatch):
     assert (explain.graph_count, explain.graph_break_count) == (1, 0), explain.break_reasons
 
 
-@pytest.mark.parametrize("hip,cap,env,want", [
-    (None, (12, 0), "", True),
-    (None, (10, 0), "", False),
-    (None, (9, 0), "", False),
-    ("7.0", (12, 0), "", False),
-    (None, (10, 0), "1", True),
-    (None, (12, 0), "0", False),
+class _Codes:
+    """Packed codes on a CUDA device, for the gate alone (no GPU needed)."""
+    device, shape = torch.device("cuda", 0), (2, 4, 8)
+
+    def is_contiguous(self):
+        return True
+
+    def data_ptr(self):
+        return 0
+
+
+@pytest.mark.parametrize("hip,version,cap,env,want", [
+    (None, None, (12, 0), "", True),
+    (None, None, (10, 0), "", False),  # B200: the tile kernel is faster
+    (None, None, (9, 0), "", False),
+    ("7.0", None, (12, 0), "", False),
+    (None, "2.11.0+rocm7.14.0", (12, 0), "", False),  # ROCm SDK wheel without torch.version.hip (gfx1200 is 12.0)
+    (None, None, (10, 0), "1", True),
+    (None, None, (12, 0), "0", False),
 ])
-def test_flat_decode_arch_gate(monkeypatch, hip, cap, env, want):
+def test_flat_decode_arch_gate(monkeypatch, hip, version, cap, env, want):
     monkeypatch.setattr(torch.version, "hip", hip, raising = False)
+    drop_rocm_tag(monkeypatch, torch)
+    if version is not None:
+        monkeypatch.setattr(torch, "__version__", version)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device = None: cap)
-    monkeypatch.setattr(pe, "_FLAT_ARCH_OK", {})
+    monkeypatch.setattr(pe, "_FLAT_ARCH_OK", {}, raising = False)
     monkeypatch.setenv("UNSLOTH_NVFP4_FLAT_DEQUANT", env)
-    assert pe._flat_decode_ok(torch.zeros((2, 4, 8), dtype = torch.uint8)) is want
+    assert pe._flat_decode_ok(_Codes()) is want
+
+
+def test_flat_decode_gate_declines_non_cuda_tensors(monkeypatch):
+    def no_cuda(device = None):
+        raise RuntimeError("No CUDA GPUs are available")
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", no_cuda)
+    monkeypatch.setattr(pe, "_FLAT_ARCH_OK", {}, raising = False)
+    monkeypatch.delenv("UNSLOTH_NVFP4_FLAT_DEQUANT", raising = False)
+    assert pe._flat_decode_ok(torch.zeros((2, 4, 8), dtype = torch.uint8)) is False
