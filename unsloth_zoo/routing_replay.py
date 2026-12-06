@@ -47,8 +47,10 @@ for keep those.
 Looped models (Inkling-2 style, `loop_num_passes` > 1, the same decoder layers and routers run once per
 pass): R2 records and replays each visit of a looped layer on its own (visit v of layer i is row
 v * num_layers + i), counting the visits of every decoder forward; a checkpoint recompute finds its visit by the
-router input it reproduces. R3 stays off there: vLLM's routed experts capture keeps one row per layer, so the
-passes would overwrite each other.
+router input it reproduces. R3 needs a vLLM that captures one row per layer visit (vLLM >= 0.35 sizes its capture
+to the config's `num_layer_visits`, in execution order: the layers before the loop, every pass of the looped layers,
+then the layers after it); those rows are moved to the same visit-major numbering. Older vLLM keeps one row per layer,
+so the passes would overwrite each other and R3 stays off.
 """
 
 __all__ = [
@@ -77,6 +79,7 @@ import typing
 import warnings
 from collections import OrderedDict
 from collections.abc import Sequence
+from types import SimpleNamespace
 
 import torch
 import torch.nn.functional as F
@@ -251,12 +254,75 @@ def _loop_passes(config):
     return 1
 
 
+def _loop_core(config):
+    """The looped decoder layers (Inkling-2: loop_layer_index_start / end, or loop_config core_start / core_end)."""
+    for sub in (config, getattr(config, "text_config", None)):
+        if sub is None:
+            continue
+        start, end = getattr(sub, "loop_layer_index_start", None), getattr(sub, "loop_layer_index_end", None)
+        loop = getattr(sub, "loop_config", None)
+        if (start is None or end is None) and isinstance(loop, dict):
+            start, end = loop.get("core_start", None), loop.get("core_end", None)
+        if isinstance(start, int) and isinstance(end, int) and 0 <= start < end:
+            return range(start, end)
+    return None
+
+
+def _visit_map(config, num_layers = None):
+    """(trainer rows, vLLM rows, vLLM width) of a looped model: visit v of layer i is trainer row v * num_layers + i,
+    and vLLM row i before the loop, i + v * len(core) inside it, i + (passes - 1) * len(core) after it. None when
+    not looped or the looped layers are unknown."""
+    passes, core = _loop_passes(config), _loop_core(config)
+    if passes <= 1 or core is None:
+        return None
+    if num_layers is None:
+        for sub in (getattr(config, "text_config", None), config):
+            num_layers = getattr(sub, "num_hidden_layers", None) if sub is not None else None
+            if isinstance(num_layers, int):
+                break
+    if not isinstance(num_layers, int) or core.stop > num_layers:
+        return None
+    keys, rows = [], []
+    for i in range(num_layers):
+        if i < core.start:
+            visits = [i]
+        elif i >= core.stop:
+            visits = [i + (passes - 1) * len(core)]
+        else:
+            visits = [i + v * len(core) for v in range(passes)]
+        for v, row in enumerate(visits):
+            keys.append(v * num_layers + i)
+            rows.append(row)
+    return torch.tensor(keys), torch.tensor(rows), num_layers + (passes - 1) * len(core)
+
+
+def _vllm_captures_layer_visits():
+    """True when vLLM sizes its routed experts capture by the config's num_layer_visits (one row per visit of a
+    looped layer). Probes the shape function itself, under Unsloth's routing weights wrapper."""
+    try:
+        from vllm.model_executor.layers.fused_moe import routed_experts_capturer as capturer_module
+        shape_fn = inspect.unwrap(capturer_module._get_routed_experts_shape)
+        model_config = SimpleNamespace(
+            hf_text_config = SimpleNamespace(num_layer_visits = 5),
+            get_total_num_hidden_layers = lambda: 3,
+            get_num_experts = lambda: 4,
+            get_num_experts_per_tok = lambda: 2,
+        )
+        return shape_fn(SimpleNamespace(model_config = model_config))[0] == 5
+    except Exception:
+        return False
+
+
+def _looped_r3_supported(config):
+    return _visit_map(config) is not None and _vllm_captures_layer_visits()
+
+
 def _warn_looped(passes):
     warnings.warn(
         f"Unsloth: rollout routing replay ({ROUTING_REPLAY_ENV}) is off for this looped model (loop_num_passes = "
-        f"{passes}): vLLM's routed experts capture keeps one row per layer, and every pass reuses the same layers "
-        f"and routers, so the passes' routes would overwrite each other. Old-policy replay ({ROUTING_REPLAY_R2_ENV}=1) "
-        "records every pass on its own and stays available.",
+        f"{passes}): this vLLM's routed experts capture keeps one row per layer (vLLM >= 0.35 keeps one per layer "
+        f"visit), and every pass reuses the same layers and routers, so the passes' routes would overwrite each other. "
+        f"Old-policy replay ({ROUTING_REPLAY_R2_ENV}=1) records every pass on its own and stays available.",
         stacklevel = 3,
     )
 
@@ -275,7 +341,7 @@ def routing_replay_engine_args(config):
     """Extra vLLM engine args, empty unless requested, supported and the model is MoE."""
     if not routing_replay_requested() or not _config_is_moe(config):
         return {}
-    if _loop_passes(config) > 1:
+    if _loop_passes(config) > 1 and not _looped_r3_supported(config):
         _warn_looped(_loop_passes(config))
         return {}
     if not vllm_supports_routed_experts():
@@ -363,6 +429,8 @@ class _ReplayState:
         self.passes = 1
         self.visits = {}
         self.r3_off = False
+        # Looped models with R3: (trainer rows, vLLM rows, vLLM width), see _visit_map.
+        self.visit_map = None
 
 
 _STATE = _ReplayState()
@@ -882,6 +950,19 @@ def _fit_layers(rows, width, fill):
     return None
 
 
+def _fit_visits(rows, fill):
+    """vLLM's per-visit rows of a looped model -> the trainer's visit-major rows (visit v of layer i at
+    v * num_layers + i); other rows unchanged."""
+    if _STATE.visit_map is None or rows.dim() != 3:
+        return rows
+    keys, vllm_rows, width = _STATE.visit_map
+    if rows.shape[1] != width:
+        return rows
+    out = torch.full((rows.shape[0], _STATE.num_layers * _STATE.passes) + tuple(rows.shape[2:]), fill, dtype = rows.dtype)
+    out[:, keys] = rows[:, vllm_rows]
+    return out
+
+
 def _r2_new_rollout():
     if _STATE.r2_on:
         _STATE.r2_exact.clear()
@@ -964,6 +1045,9 @@ def _build_replay(input_ids, position_ids, attention_mask = None, use_r2 = False
         if routed is None or routed.shape[0] != len(cols):
             unmatched += len(cols)
             continue
+        if not from_r2:
+            routed = _fit_visits(routed, -1)
+            weights = None if weights is None else _fit_visits(weights, float("nan"))
         if out is None:
             out = torch.full((rows * T,) + tuple(routed.shape[1:]), -1, dtype = torch.int16)
             if _VLLM_WEIGHTS_PACKED:
@@ -1830,8 +1914,10 @@ def install_routing_replay(model, llm = None, tokenizer = None):
     if not (routing_replay_requested() or old_policy_replay_requested()) \
             or getattr(model, "_unsloth_routing_replay_installed", False):
         return 0
-    passes = max(_loop_passes(getattr(m, "config", None)) for m in (model, getattr(model, "get_base_model", lambda: None)()))
-    if passes > 1:
+    configs = [getattr(m, "config", None) for m in (model, getattr(model, "get_base_model", lambda: None)())]
+    passes = max(_loop_passes(c) for c in configs)
+    looped_r3 = passes > 1 and any(_loop_passes(c) == passes and _looped_r3_supported(c) for c in configs)
+    if passes > 1 and not looped_r3:
         if routing_replay_requested():
             _warn_looped(passes)
         if not old_policy_replay_requested():
@@ -1867,7 +1953,12 @@ def install_routing_replay(model, llm = None, tokenizer = None):
     _STATE.moe_layers = tuple(moe_layers)
     _STATE.passes = passes
     _STATE.visits = {}
-    _STATE.r3_off = passes > 1
+    _STATE.r3_off = passes > 1 and not looped_r3
+    _STATE.visit_map = None
+    if looped_r3:
+        config = next(c for c in configs if _loop_passes(c) == passes and _visit_map(c) is not None)
+        _STATE.visit_map = _visit_map(config, len(decoder.layers))
+        _STATE.r3_off = _STATE.visit_map is None
     _STATE.r2_on = old_policy_replay_requested()
     for layer_index, module in routers:
         compact = (moe_layers.index(layer_index), len(moe_layers)) if dense else None
@@ -1902,7 +1993,7 @@ def install_routing_replay(model, llm = None, tokenizer = None):
     decoder.register_forward_hook(_decoder_post_hook, always_call = True)
     model._unsloth_routing_replay_installed = True
     kinds = []
-    if routing_replay_requested() and passes == 1:
+    if routing_replay_requested() and not _STATE.r3_off:
         kinds.append("rollout ids and weights" if _VLLM_WEIGHTS_PACKED else "rollout ids")
     if _STATE.r2_on:
         kinds.append("old-policy routes (R2)")
