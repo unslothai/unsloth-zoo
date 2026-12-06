@@ -245,9 +245,17 @@ def _config_is_hybrid_attention(config):
 def _loop_passes(config):
     """Passes over the same decoder layers (Inkling-2 style looped models), 1 when not looped."""
     for sub in (config, getattr(config, "text_config", None)):
-        value = getattr(sub, "loop_num_passes", None) if sub is not None else None
-        if isinstance(value, int) and value > 1:
-            return value
+        if sub is None:
+            continue
+        loop = getattr(sub, "loop_config", None)
+        for value in (
+            getattr(sub, "loop_num_passes", None),
+            getattr(sub, "num_loop_passes", None),
+            loop.get("num_passes", None) if isinstance(loop, dict) else None,
+        ):
+            # First set value wins: a serving override of 1 pass must not fall through to loop_config.
+            if isinstance(value, int) and not isinstance(value, bool):
+                return value if value > 1 else 1
     return 1
 
 
@@ -287,7 +295,7 @@ def _visit_map(config, num_layers = None):
         for v, row in enumerate(visits):
             keys.append(v * num_layers + i)
             rows.append(row)
-    return torch.tensor(keys), torch.tensor(rows), num_layers + (passes - 1) * len(core)
+    return torch.tensor(keys, device = "cpu"), torch.tensor(rows, device = "cpu"), num_layers + (passes - 1) * len(core)
 
 
 def _vllm_captures_layer_visits():
@@ -405,6 +413,7 @@ class _ReplayState:
         self.changed = None
         self.warned_invalid = False
         self.warned_evicted = False
+        self.warned_visits = False
         # Rollout fp32 routing weights [tokens, layers, k] beside `current` (NaN: none for that row).
         self.current_weights = None
         # R2: old-policy routes recorded by forwards without grad, attended tokens -> int16 rows.
@@ -943,14 +952,23 @@ def _fit_layers(rows, width, fill):
 
 
 def _fit_visits(rows, fill):
-    """vLLM's per-visit rows of a looped model -> visit-major trainer rows; other rows pass through unchanged."""
+    """vLLM per-visit rows -> visit-major trainer rows; None for another visit count."""
     if _STATE.visit_map is None or rows.dim() != 3:
         return rows
     keys, vllm_rows, width = _STATE.visit_map
     if rows.shape[1] != width:
-        return rows
-    out = torch.full((rows.shape[0], _STATE.num_layers * _STATE.passes) + tuple(rows.shape[2:]), fill, dtype = rows.dtype)
-    out[:, keys] = rows[:, vllm_rows]
+        if not _STATE.warned_visits:
+            _STATE.warned_visits = True
+            warnings.warn(
+                f"Unsloth: routing replay got rollout routes with {rows.shape[1]} layer rows, but this looped model "
+                f"has {width} layer visits; those rows keep the trainer's own routing."
+            )
+        return None
+    out = torch.full(
+        (rows.shape[0], _STATE.num_layers * _STATE.passes) + tuple(rows.shape[2:]), fill,
+        dtype = rows.dtype, device = rows.device,
+    )
+    out[:, keys.to(rows.device)] = rows[:, vllm_rows.to(rows.device)]
     return out
 
 
@@ -966,6 +984,14 @@ def _r2_lookup(key, exact):
         return None
     rows = (_STATE.r2_exact if exact else _STATE.r2_unpadded).get(key, None)
     return None if rows is None else torch.from_numpy(rows)
+
+
+def _r3_routes(found):
+    routed, weights = found
+    routed = None if routed is None else _fit_visits(routed, -1)
+    if routed is None:
+        return None, None
+    return routed, None if weights is None else _fit_visits(weights, float("nan"))
 
 
 def _build_replay(input_ids, position_ids, attention_mask = None, use_r2 = False, r2_new = None):
@@ -996,7 +1022,7 @@ def _build_replay(input_ids, position_ids, attention_mask = None, use_r2 = False
             cols = [start + i for i in range(end - start) if mask_list[row][start + i]]
             if cols:
                 attended = tuple(ids_list[row][c] for c in cols)
-                routed, weights = _lookup_routes(attended, exact = True)
+                routed, weights = _r3_routes(_lookup_routes(attended, exact = True))
                 if routed is None:
                     tried.append((attended, True, False, cols))
                 if routed is None and use_r2:
@@ -1008,7 +1034,7 @@ def _build_replay(input_ids, position_ids, attention_mask = None, use_r2 = False
         elif pad is not None and pad in tokens:
             # Packed segments hold only attended tokens: try the whole history first.
             cols = list(range(start, end))
-            routed, weights = _lookup_routes(tuple(tokens), exact = True)
+            routed, weights = _r3_routes(_lookup_routes(tuple(tokens), exact = True))
             if routed is None:
                 tried.append((tuple(tokens), True, False, cols))
             if routed is None and use_r2:
@@ -1018,7 +1044,7 @@ def _build_replay(input_ids, position_ids, attention_mask = None, use_r2 = False
             cols = [start + i for i, t in enumerate(tokens) if pad is None or t != pad]
             if not cols:
                 continue
-            routed, weights = _lookup_routes(_make_key(tokens, pad), edge_pads_only = edge_pads_only)
+            routed, weights = _r3_routes(_lookup_routes(_make_key(tokens, pad), edge_pads_only = edge_pads_only))
             if routed is None:
                 tried.append((_make_key(tokens, pad), False, edge_pads_only, cols))
             if routed is None and use_r2:
@@ -1029,16 +1055,13 @@ def _build_replay(input_ids, position_ids, attention_mask = None, use_r2 = False
             if r2_new is not None:
                 r2_new.append((row, start, end))
             for key, exact, edge, key_cols in tried:
-                routed, weights = _prefix_routes(key, exact, edge)
+                routed, weights = _r3_routes(_prefix_routes(key, exact, edge))
                 if routed is not None:
                     cols = key_cols
                     break
         if routed is None or routed.shape[0] != len(cols):
             unmatched += len(cols)
             continue
-        if not from_r2:
-            routed = _fit_visits(routed, -1)
-            weights = None if weights is None else _fit_visits(weights, float("nan"))
         if out is None:
             out = torch.full((rows * T,) + tuple(routed.shape[1:]), -1, dtype = torch.int16)
             if _VLLM_WEIGHTS_PACKED:
