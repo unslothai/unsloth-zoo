@@ -124,8 +124,10 @@ def test_plain_moe_qwen4_matches_stock_without_gather_graph(hidden, width, packe
             _equal(experts.verify(block, other, lambda: checked.append(1) or other_expected), other_expected)
             assert checked == [1] and built == [1]
         calls = _counting_gather_qmm(monkeypatch)
-        projected, gate_up = [], plan.gate_up
-        plan.gate_up = lambda *, inputs, **kwargs: projected.append(inputs[1]) or gate_up(inputs = inputs, **kwargs)
+        # Verify widths route in their own launch; one row routes inside gate/up.
+        projected, stage = [], "gate_up" if rows == 1 else "route"
+        kernel = getattr(plan, stage)
+        setattr(plan, stage, lambda *, inputs, **kwargs: projected.append(inputs[stage == "gate_up"]) or kernel(inputs = inputs, **kwargs))
         for x, y in zip(inputs[1:], expected[1:]):
             _equal(call(x, y), y)
             _equal(projected.pop(), mx.concatenate([block.gate(x[:, i:i + 1]) for i in range(rows)], axis = 1))

@@ -5493,9 +5493,8 @@ def _plain_moe_kernels(rows = False):
         header += "#define UNSLOTH_AFFINE 1\n" + _QDOT + _ROUTED + _PLAIN_MOE_ROUTING + _PLAIN_MOE_DOT + _SLOTS
         gate_offset = r"""
             uint batch = threadgroup_position_in_grid.z;
-            x += batch * H; logits += batch * E;
-            h += batch * (TOP + 1) * I;
-            indices += batch * TOP; scores += batch * TOP; shared_scale += batch;
+            x += batch * H; routes += batch * TOP;
+            h += batch * (TOP + 1) * I; shared_scale += batch;
             """ if rows else ""
         down_offset = r"""
             uint batch = threadgroup_position_in_grid.z;
@@ -5504,8 +5503,8 @@ def _plain_moe_kernels(rows = False):
             """ if rows else ""
         gate_up = mx.fast.metal_kernel(
             name = "unsloth_verify_moe_route_gate_up" if rows else "unsloth_plain_moe_route_gate_up", ensure_row_contiguous = False,
-            input_names = ["x", "logits", "wg", "sg", "bg", "wu", "su", "bu", "cg", "csg", "cbg", "cu", "csu", "cbu", "gw", "gs", "gb"],
-            output_names = ["h", "indices", "scores", "shared_scale"], header = header,
+            input_names = ["x", "routes" if rows else "logits", "wg", "sg", "bg", "wu", "su", "bu", "cg", "csg", "cbg", "cu", "csu", "cbu", "gw", "gs", "gb"],
+            output_names = ["h", "shared_scale"] if rows else ["h", "indices", "scores", "shared_scale"], header = header,
             compile_options = {"math_mode": "safe"}, source = "#pragma clang fp contract(off) reassociate(off)\n" + gate_offset + r"""
             uint lane = thread_index_in_simdgroup;
             uint simd = simdgroup_index_in_threadgroup;
@@ -5514,7 +5513,7 @@ def _plain_moe_kernels(rows = False):
             bool common = slot == TOP;
             uint expert = 0;
             if (!common) {
-                expert = plain_routes<T, E, TOP>(logits, lane, slot, row == 0 && slot == 0, indices, scores);
+                ROUTE
             }
             thread float values[8] = {};
             if (common) {
@@ -5542,26 +5541,35 @@ def _plain_moe_kernels(rows = False):
                 plain_qmv<T, GBITS, GGS, H, 1, GFAST, 1>(x, gw, gs, gb, 0, lane, value);
                 if (lane == 0) shared_scale[0] = Sigmoid{}(T(value[0]));
             }
-            """)
+            """.replace("ROUTE", "expert = routes[slot];" if rows else
+                        "expert = plain_routes<T, E, TOP>(logits, lane, slot, row == 0 && slot == 0, indices, scores);"))
+        # Verify rows route once each instead of once per simdgroup.
+        route = mx.fast.metal_kernel(
+            name = "unsloth_verify_moe_route", input_names = ["logits"], output_names = ["indices", "scores"], header = header,
+            compile_options = {"math_mode": "safe"}, source = "#pragma clang fp contract(off) reassociate(off)\n" + r"""
+            uint batch = threadgroup_position_in_grid.y;
+            logits += batch * E; indices += batch * TOP; scores += batch * TOP;
+            plain_routes<T, E, TOP>(logits, thread_index_in_simdgroup, 0, true, indices, scores);
+            """) if rows else None
         down = mx.fast.metal_kernel(
             name = "unsloth_verify_moe_down_combine" if rows else "unsloth_plain_moe_down_combine", ensure_row_contiguous = False,
             input_names = ["h", "indices", "scores", "shared_scale", "w", "s", "b", "cw", "cs", "cb"],
             output_names = ["y"], header = header, compile_options = {"math_mode": "safe"}, source = "#pragma clang fp contract(off) reassociate(off)\n" + down_offset + r"""
             uint lane = thread_index_in_simdgroup;
             uint simd = simdgroup_index_in_threadgroup;
-            uint row = threadgroup_position_in_grid.x * 4;
-            threadgroup T products[(TOP + 1) * 4];
+            uint row = threadgroup_position_in_grid.x * DR;
+            threadgroup T products[(TOP + 1) * DR];
             uint slot = simd;
             bool common = slot == TOP;
             uint expert = common ? 0 : indices[slot];
-            thread float value[4] = {};
+            thread float value[DR] = {};
             if (common) {
-                typedef Dots<T, CDGS, CDBITS, 4, CDFAST> dots;
+                typedef Dots<T, CDGS, CDBITS, DR, CDFAST> dots;
                 thread typename dots::Proj projection = dots::proj(
                     (const device uint8_t*)cw, (const device uint8_t*)cs, (const device uint8_t*)cb, I, row, lane);
                 dots::template run<1>(&projection, h + slot * I, I, lane, value);
             } else {
-                typedef Dots<T, DGS, DBITS, 4, DFAST> dots;
+                typedef Dots<T, DGS, DBITS, DR, DFAST> dots;
                 thread typename dots::Proj projection = dots::proj(
                     (const device uint8_t*)(w + expert * w_strides[0]),
                     (const device uint8_t*)(s + expert * s_strides[0]),
@@ -5569,18 +5577,20 @@ def _plain_moe_kernels(rows = False):
                 dots::template run<1>(&projection, h + slot * I, I, lane, value);
             }
             if (lane == 0) {
-                for (int r = 0; r < 4; ++r) products[slot * 4 + r] = common ? T(value[r]) : T(value[r]) * scores[slot];
+                for (int r = 0; r < DR; ++r) products[slot * DR + r] = common ? T(value[r]) : T(value[r]) * scores[slot];
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (simd == 0 && lane < 4) {
-                y[row + lane] = shared_add(slot_sum<T>(products + lane, 4, TOP), shared_scale[0], products[TOP * 4 + lane]);
+            if (simd == 0 && lane < DR) {
+                y[row + lane] = shared_add(slot_sum<T>(products + lane, DR, TOP), shared_scale[0], products[TOP * DR + lane]);
             }
             """)
-        return gate_up, down
+        return gate_up, down, route
     except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
         return None
 
 
+# Output rows per down simdgroup: four leave each simdgroup too little of the K = intermediate loop.
+_PLAIN_MOE_DOWN_ROWS = 8
 _PLAIN_MOE_CONTRACT = {
     "mlx_vlm.models.qwen4_exp.language": {
         "Qwen4ExpSparseMoeBlock._shared_expert_scale": "ebaed577eec4a7ae",
@@ -5975,12 +5985,12 @@ class _PlainMoE:
         first_template = [*common_template, ("BITS", r_gate.bits), ("GS", r_gate.group_size), ("FAST", is_fast(r_gate, self.hidden)),
                           ("CBITS", c_gate.bits), ("CGS", c_gate.group_size), ("CFAST", is_fast(c_gate, self.hidden)),
                           ("GBITS", shared_gate.bits), ("GGS", shared_gate.group_size), ("GFAST", is_fast(shared_gate, self.hidden))]
-        last_template = [*common_template, ("DBITS", r_down.bits), ("DGS", r_down.group_size), ("DFAST", is_fast(r_down, self.width)),
+        last_template = [*common_template, ("DR", _PLAIN_MOE_DOWN_ROWS), ("DBITS", r_down.bits), ("DGS", r_down.group_size), ("DFAST", is_fast(r_down, self.width)),
                          ("CDBITS", c_down.bits), ("CDGS", c_down.group_size), ("CDFAST", is_fast(c_down, self.width))]
         self.first = dict(template = first_template, grid = (32 * (self.width // 16), 4 * slots, 1), threadgroup = (32, 4, 1),
                           output_shapes = [(slots, self.width), (1, 1, self.top_k), (1, 1, self.top_k), (1, 1, 1)],
                           output_dtypes = [self.dtype, mx.uint32, self.dtype, self.dtype])
-        self.last = dict(template = last_template, grid = (32 * (self.hidden // 4), slots, 1), threadgroup = (32, slots, 1),
+        self.last = dict(template = last_template, grid = (32 * (self.hidden // _PLAIN_MOE_DOWN_ROWS), slots, 1), threadgroup = (32, slots, 1),
                          output_shapes = [(1, 1, self.hidden)], output_dtypes = [self.dtype])
         router_quant = (self.router.bits, self.router.group_size, self.router.mode) if self.router_quantized else None
         self.geometry = (tuple(self.first["template"]), tuple(self.last["template"]), self.class_ids,
@@ -6002,7 +6012,7 @@ class _PlainMoE:
     def configure_rows(self, rows):
         self.shape = (1, rows, self.hidden)
         self.key = (self.geometry, rows)
-        self.gate_up, self.down = _plain_moe_kernels(rows > 1)
+        self.gate_up, self.down, self.route = _plain_moe_kernels(rows > 1)
         self.router_kernel = (mx.quantized_matmul if self.router_quantized else None) if rows > 1 else None
         self.router_verify = (None if self.router_quantized else self._router_verify) if rows > 1 else None
         self.router_shape = (rows, 1, self.hidden)
@@ -6011,9 +6021,15 @@ class _PlainMoE:
                                  bits = self.router.bits, mode = self.router.mode)
                             if self.router_quantized else None)
         slots = self.top_k + 1
-        self.first.update(grid = (*self.first["grid"][:2], rows),
-                          output_shapes = [(slots, self.width) if rows == 1 else (rows, slots, self.width),
-                                           (1, rows, self.top_k), (1, rows, self.top_k), (1, rows, 1)])
+        self.first.update(grid = (*self.first["grid"][:2], rows))
+        if rows == 1:
+            self.first.update(output_shapes = [(slots, self.width), (1, 1, self.top_k), (1, 1, self.top_k), (1, 1, 1)],
+                              output_dtypes = [self.dtype, mx.uint32, self.dtype, self.dtype])
+        else:
+            self.first.update(output_shapes = [(rows, slots, self.width), (1, rows, 1)], output_dtypes = [self.dtype] * 2)
+            self.routing = dict(template = [("T", self.dtype), ("E", self.block.num_experts), ("TOP", self.top_k)],
+                                grid = (32, rows, 1), threadgroup = (32, 1, 1),
+                                output_shapes = [(1, rows, self.top_k)] * 2, output_dtypes = [mx.uint32, self.dtype])
         self.last.update(grid = (*self.last["grid"][:2], rows), output_shapes = [self.shape])
 
     def share(self, shared):
@@ -6031,7 +6047,11 @@ class _PlainMoE:
                 logits = mx.concatenate([self.router(x[:, i : i + 1]) for i in range(x.shape[1])], axis = 1)
         else:
             logits = self.router(x)
-        h, inds, scores, scale = self.gate_up(inputs = [x, logits, *self.first_weights], **self.first)
+        if self.route is None:
+            h, inds, scores, scale = self.gate_up(inputs = [x, logits, *self.first_weights], **self.first)
+        else:
+            inds, scores = self.route(inputs = [logits], **self.routing)
+            h, scale = self.gate_up(inputs = [x, inds, *self.first_weights], **self.first)
         return self.down(inputs = [h, inds, scores, scale, *self.last_weights], **self.last)[0]
 
     def __call__(self, block, x, native):
@@ -6130,7 +6150,7 @@ def _plain_moe_plan(block, experts, rows = 1):
         return None
     hidden, width = projections[2].weight.shape[1], projections[0].weight.shape[1]
     # Refuse K in (64, 128) for every bit width (shared linears take native qmv_quad there for power-of-two bits).
-    if (width % 16 or hidden % 4 or hidden in (64, 128) or width in (64, 128)
+    if (width % 16 or hidden % _PLAIN_MOE_DOWN_ROWS or hidden in (64, 128) or width in (64, 128)
             or any(not _expert_rows_packed(t) for p in projections[:3] for t in _projection_tensors(p))
             or any(not _rows_packed(t) for p in projections[3:] for t in _projection_tensors(p))):
         return None
