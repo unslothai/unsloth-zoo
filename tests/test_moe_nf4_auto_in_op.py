@@ -302,6 +302,39 @@ def test_default_steps_aside_for_an_explicit_dequant_policy(monkeypatch, env, va
     assert ng.nf4_fused_mode(cuda) == "auto"
 
 
+@pytest.mark.parametrize("traced", ["0", "1"])
+def test_compiled_default_ignores_an_expert_cache_it_cannot_reach(monkeypatch, traced):
+    # The expert cache declines compiled callers unless UNSLOTH_MOE_EXPERT_CACHE_TRACED=1, so only then may the
+    # cache opt-in turn the sm120 default off inside a compiled region; eager callers still defer to the cache.
+    if ng._parse_expert_cache_mode is None:
+        pytest.skip(reason = "expert cache module not importable in this build, so UNSLOTH_MOE_EXPERT_CACHE is inert")
+    for name in ("UNSLOTH_MOE_NF4_FUSED", "UNSLOTH_MOE_SELECTIVE_DEQUANT", "UNSLOTH_MOE_DEQUANT_CHUNK_EXPERTS"):
+        monkeypatch.delenv(name, raising = False)
+    monkeypatch.setenv("UNSLOTH_MOE_EXPERT_CACHE", "1")
+    monkeypatch.setenv("UNSLOTH_MOE_EXPERT_CACHE_TRACED", traced)
+    monkeypatch.setattr(ng, "is_rocm_torch", lambda t = None: False)
+    _cap(monkeypatch, (12, 0))
+    cuda = torch.device("cuda", 0)
+    assert ng.nf4_fused_mode(cuda) == "0"
+
+    frames = []
+
+    def backend(gm, example_inputs):
+        frames.append(gm)
+        return gm.forward
+
+    def step(x):
+        return x * 2 if ng.nf4_fused_mode(cuda) == "auto" else x - 1
+
+    torch._dynamo.reset()
+    run = torch.compile(step, backend = backend, fullgraph = True)
+    x = torch.randn(4)
+    want = x - 1 if traced == "1" else x * 2
+    assert torch.equal(run(x), want)
+    assert len(frames) == 1
+    torch._dynamo.reset()
+
+
 def test_fp4_stacks_skip_the_nf4_row_cap(monkeypatch):
     from unsloth_zoo.temporary_patches import moe_utils as mu
     monkeypatch.delenv("UNSLOTH_MOE_NF4_FUSED", raising = False)
