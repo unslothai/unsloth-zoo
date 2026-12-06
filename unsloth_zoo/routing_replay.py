@@ -255,8 +255,9 @@ def _loop_passes(config):
             getattr(sub, "num_loop_passes", None),
             loop.get("num_passes", None) if isinstance(loop, dict) else None,
         ):
-            if isinstance(value, int) and not isinstance(value, bool) and value > 1:
-                return value
+            # First set value wins: a serving override of 1 pass must not fall through to loop_config.
+            if isinstance(value, int) and not isinstance(value, bool):
+                return value if value > 1 else 1
     return 1
 
 

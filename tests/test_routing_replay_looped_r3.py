@@ -312,3 +312,10 @@ def test_rollout_with_another_visit_count_is_not_replayed(r3, monkeypatch):
         rollout, now, _, stats = _replay_run(r3, monkeypatch, _model, rollout_rows = NUM_VISITS - 2)
     assert stats["replayed_tokens"] == 0
     assert stats["unmatched_tokens"] == len(PROMPT) + len(COMPLETION)
+
+
+def test_one_pass_override_beats_loop_config():
+    loop = {"core_start": LOOP_START, "core_end": LOOP_END, "num_passes": PASSES}
+    text = _VllmTextConfig(loop_num_passes = 1, num_hidden_layers = NUM_LAYERS, loop_config = loop)
+    assert rr._loop_passes(SimpleNamespace(text_config = text)) == 1
+    assert rr._visit_map(SimpleNamespace(text_config = text)) is None
