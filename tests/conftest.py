@@ -189,6 +189,8 @@ def _patch_torch_cuda_for_import() -> None:
             total_memory = 80 * 1024 ** 3
             multi_processor_count = 108
             name = "stub"
+            # Inductor's cache key reads gcnArchName whenever torch.version.cuda is None (CPU wheels included).
+            gcnArchName = "stub"
         torch.cuda.get_device_properties = lambda *a, **k: _StubDeviceProps()  # type: ignore[assignment]
     except Exception:
         pass
