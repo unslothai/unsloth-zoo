@@ -70,6 +70,7 @@ from .vllm_qwen4_exp import (
     extract_qwen4_exp_model,
     install_qwen4_exp_shared_tensors,
     patch_vllm_qwen4_exp,
+    check_qwen4_moe_speculative,
     qwen4_moe_vllm_engine_args,
     _QWEN4_MOE_TO_QWEN4_EXP_ARCH,
 )
@@ -8036,6 +8037,8 @@ def load_vllm(
 
         pre_speculation_sizes = None
         if user_speculative_config is not None:
+            # Before the LoRA depth probe below, which would fail on the same draft with a vaguer error.
+            check_qwen4_moe_speculative(config, user_speculative_config)
             spec_what = "suffix decoding" if user_speculative_config.get("method", None) == "suffix" \
                 else "speculative decoding"
             pre_speculation_sizes = (

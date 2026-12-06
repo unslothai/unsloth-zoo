@@ -124,9 +124,14 @@ def _pack_routed_weights(topk_ids, topk_weights):
     return torch.cat([topk_ids.to(torch.int32), bits & 0xFFFF, (bits >> 16) & 0xFFFF], dim = -1)
 
 
+def _host_tensor(x):
+    # vLLM captures are numpy: as_tensor would place them on a non-CPU default device (torch.set_default_device).
+    return x if torch.is_tensor(x) else torch.as_tensor(x, device = "cpu")
+
+
 def _unpack_routed_weights(routed, top_k):
     """vLLM's widened capture [..., 3k] -> (ids [..., k], fp32 weights [..., k])."""
-    routed = torch.as_tensor(routed).to(torch.int64)
+    routed = _host_tensor(routed).to(torch.int64)
     ids = routed[..., :top_k]
     bits = (routed[..., top_k : 2 * top_k] & 0xFFFF) | ((routed[..., 2 * top_k :] & 0xFFFF) << 16)
     # int64 -> int32 keeps the low 32 bits, i.e. the fp32 pattern.
@@ -491,7 +496,7 @@ def _fill_prefix(rows, full, start, store, weights = None):
         stores += [call[0] for call in reversed(next(reversed(_STATE.generations.values())))]
     merged = rows[:start].clone()
     merged_weights = None if weights is None else weights[:start].clone()
-    seen = torch.zeros(rows.shape[:-1], dtype = torch.bool)[:start]
+    seen = torch.zeros(rows.shape[:-1], dtype = torch.bool, device = rows.device)[:start]
     conflict = seen.clone()
     for candidate in stores:
         for key, earlier in candidate.items():
@@ -508,7 +513,7 @@ def _fill_prefix(rows, full, start, store, weights = None):
                 merged[:m] = torch.where(new.unsqueeze(-1), part, merged[:m])
                 if merged_weights is not None:
                     earlier_weights = getattr(candidate, "weights", {}).get(key, None)
-                    part_weights = torch.full(part.shape, float("nan")) if earlier_weights is None \
+                    part_weights = torch.full(part.shape, float("nan"), device = part.device) if earlier_weights is None \
                         or earlier_weights.shape[1:] != part.shape[1:] else earlier_weights[:m]
                     merged_weights[:m] = torch.where(new.unsqueeze(-1), part_weights, merged_weights[:m])
                 seen[:m] |= new
@@ -550,9 +555,9 @@ def _keep_earlier_turns(rows, wrows, prompt_ids):
     known = ~(earlier < 0).all(dim = -1) | (earlier == _DISPUTED).all(dim = -1)
     rows[:n] = torch.where(known.unsqueeze(-1), earlier, rows[:n])
     if earlier_weights is not None and earlier_weights.shape == earlier.shape and wrows is None:
-        wrows = torch.full(rows.shape, float("nan"), dtype = torch.float32)
+        wrows = torch.full(rows.shape, float("nan"), dtype = torch.float32, device = rows.device)
     if wrows is not None:
-        taken = torch.full(earlier.shape, float("nan"), dtype = torch.float32) \
+        taken = torch.full(earlier.shape, float("nan"), dtype = torch.float32, device = earlier.device) \
             if earlier_weights is None or earlier_weights.shape != earlier.shape else earlier_weights.float()
         wrows[:n] = torch.where(known.unsqueeze(-1), taken, wrows[:n])
     _STATE.stats["earlier_turn_rows"] = _STATE.stats.get("earlier_turn_rows", 0) + int(known.reshape(n, -1).any(-1).sum())
@@ -572,14 +577,14 @@ class _Store(dict):
 
 def _narrow_ids(ids):
     # Checked while still wide: an id past int16 would wrap onto a real expert. Negative ids stay sentinels.
-    ids = torch.as_tensor(ids).long()
+    ids = _host_tensor(ids).long()
     ids = torch.where((ids < 0) | (ids > torch.iinfo(torch.int16).max), torch.full_like(ids, -1), ids)
     return ids.to(torch.int16)
 
 
 def _as_routes(routed):
     """(ids int16, weights fp32 or None) from one vLLM capture."""
-    routed = torch.as_tensor(routed)
+    routed = _host_tensor(routed)
     if _PACKED_TOP_K and routed.dim() >= 1 and routed.shape[-1] == 3 * _PACKED_TOP_K:
         ids, weights = _unpack_routed_weights(routed, _PACKED_TOP_K)
         return _narrow_ids(ids), weights
@@ -632,10 +637,10 @@ def record_routed_experts(request_outputs, pad_token_id = None, prompt_starts = 
                 continue
             full = prompt_ids + list(completion.token_ids)
             # vLLM never forwards the last sampled token, so it has no routing.
-            rows = torch.full((len(full),) + tuple(routed.shape[1:]), -1, dtype = torch.int16)
+            rows = torch.full((len(full),) + tuple(routed.shape[1:]), -1, dtype = torch.int16, device = "cpu")
             wrows = None
             if weights is not None or prompt_weights is not None:
-                wrows = torch.full(rows.shape, float("nan"), dtype = torch.float32)
+                wrows = torch.full(rows.shape, float("nan"), dtype = torch.float32, device = "cpu")
             if split:
                 parts = [(len(prompt_ids), routed, weights)]
                 if prompt_routed is not None and prompt_routed.shape[1:] == routed.shape[1:]:
@@ -741,7 +746,7 @@ def _lookup_routes(key, exact = False, edge_pads_only = False):
                     missing |= full in getattr(store, "missing", ())
                     full = None
                 if full is not None:
-                    keep = torch.tensor([t != pad for t in full], dtype = torch.bool)
+                    keep = torch.tensor([t != pad for t in full], dtype = torch.bool, device = "cpu")
                     rows = store[full][keep]
                     weights = getattr(store, "weights", {}).get(full, None)
                     weights = None if weights is None else weights[keep]
@@ -944,7 +949,7 @@ def _fit_layers(rows, width, fill):
     if not moe or _STATE.num_layers is None:
         return None
     if rows.shape[1] == len(moe) and width == _STATE.num_layers:
-        out = torch.full((rows.shape[0], width) + tuple(rows.shape[2:]), fill, dtype = rows.dtype)
+        out = torch.full((rows.shape[0], width) + tuple(rows.shape[2:]), fill, dtype = rows.dtype, device = rows.device)
         out[:, moe] = rows
         return out
     if rows.shape[1] == _STATE.num_layers and width == len(moe):
@@ -1064,14 +1069,14 @@ def _build_replay(input_ids, position_ids, attention_mask = None, use_r2 = False
             unmatched += len(cols)
             continue
         if out is None:
-            out = torch.full((rows * T,) + tuple(routed.shape[1:]), -1, dtype = torch.int16)
+            out = torch.full((rows * T,) + tuple(routed.shape[1:]), -1, dtype = torch.int16, device = "cpu")
             if _VLLM_WEIGHTS_PACKED:
-                out_weights = torch.full(out.shape, float("nan"), dtype = torch.float32)
+                out_weights = torch.full(out.shape, float("nan"), dtype = torch.float32, device = "cpu")
         routed = _fit_layers(routed, out.shape[1], -1) if routed.dim() == 3 and out.dim() == 3 else routed
         if routed is None or routed.shape[1:] != out.shape[1:]:
             unmatched += len(cols)
             continue
-        index = torch.tensor(cols) + row * T
+        index = torch.tensor(cols, device = "cpu") + row * T
         out[index] = routed.to(torch.int16)
         if out_weights is not None and weights is not None:
             weights = _fit_layers(weights, out.shape[1], float("nan")) if weights.dim() == 3 else None
@@ -1101,7 +1106,7 @@ def _r2_store_forward():
     rows, T = ids.shape
     k = next(iter(capture.values())).shape[-1]
     width = _STATE.num_layers * _STATE.passes
-    full = torch.full((rows * T, width, k), -1, dtype = torch.int16)
+    full = torch.full((rows * T, width, k), -1, dtype = torch.int16, device = "cpu")
     for layer_index, routed in capture.items():
         if layer_index < width and routed.shape == (rows * T, k):
             full[:, layer_index] = routed.to("cpu", torch.int16)
@@ -1234,7 +1239,7 @@ def _signature_projection(width, device):
     projection = _SIGNATURE_PROJECTIONS.get(key)
     if projection is None:
         generator = torch.Generator().manual_seed(0x5EED)
-        projection = torch.randn(width, 2, generator = generator, dtype = torch.float32).to(device)
+        projection = torch.randn(width, 2, generator = generator, dtype = torch.float32, device = "cpu").to(device)
         _SIGNATURE_PROJECTIONS[key] = projection
     return projection
 
