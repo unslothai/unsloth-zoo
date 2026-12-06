@@ -273,9 +273,6 @@ def test_one_row_per_layer_vllm_keeps_r3_off(r3, monkeypatch):
 
 
 class _VllmTextConfig(SimpleNamespace):
-    """vLLM's Inkling-2 text config: loop_num_passes is a serving override (None on a fixed-loop checkpoint) and
-    num_loop_passes resolves the checkpoint's loop_config."""
-
     @property
     def num_loop_passes(self):
         return self.loop_num_passes or self.loop_config["num_passes"]
@@ -283,7 +280,6 @@ class _VllmTextConfig(SimpleNamespace):
 
 @pytest.mark.parametrize("form", ["config_json", "vllm_config"])
 def test_loop_config_alone_is_looped(r3, monkeypatch, form):
-    # A released config.json (and vLLM's config) carry the passes only in loop_config.
     loop = {"core_start": LOOP_START, "core_end": LOOP_END, "num_passes": PASSES, "gate_rank": 4, "is_varloop": False}
     text = dict(num_hidden_layers = NUM_LAYERS, loop_config = loop, num_experts = NUM_EXPERTS)
     text = _VllmTextConfig(loop_num_passes = None, **text) if form == "vllm_config" else SimpleNamespace(**text)
@@ -291,7 +287,6 @@ def test_loop_config_alone_is_looped(r3, monkeypatch, form):
     assert rr._loop_passes(config) == PASSES
     keys, rows, width = rr._visit_map(config)
     assert width == NUM_VISITS and len(keys) == NUM_VISITS
-    # A one-row-per-layer vLLM must still keep R3 off.
     _fake_vllm(monkeypatch, False)
     with pytest.warns(UserWarning, match = "looped model"):
         assert rr.routing_replay_engine_args(config) == {}
@@ -307,7 +302,6 @@ def test_visit_map_stays_on_cpu():
 
 
 def test_rollout_with_another_visit_count_is_not_replayed(r3, monkeypatch):
-    # An engine with another pass count returns fewer rows: none of them may be read as this model's visits.
     with pytest.warns(UserWarning, match = "layer visits"):
         rollout, now, _, stats = _replay_run(r3, monkeypatch, _model, rollout_rows = NUM_VISITS - 2)
     assert stats["replayed_tokens"] == 0

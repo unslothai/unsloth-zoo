@@ -243,9 +243,7 @@ def _config_is_hybrid_attention(config):
 
 
 def _loop_passes(config):
-    """Passes over the same decoder layers (Inkling-2 style looped models), 1 when not looped. transformers sets
-    loop_num_passes; vLLM's config and a released config.json keep it None and carry loop_config["num_passes"]
-    (vLLM's num_loop_passes resolves both)."""
+    """Passes over the same decoder layers (Inkling-2 style looped models), 1 when not looped."""
     for sub in (config, getattr(config, "text_config", None)):
         if sub is None:
             continue
@@ -954,13 +952,11 @@ def _fit_layers(rows, width, fill):
 
 
 def _fit_visits(rows, fill):
-    """vLLM's per-visit rows of a looped model -> visit-major trainer rows (None: rows of another visit count);
-    other rows pass through unchanged."""
+    """vLLM's per-visit rows -> visit-major trainer rows (None: another visit count); other rows pass through."""
     if _STATE.visit_map is None or rows.dim() != 3:
         return rows
     keys, vllm_rows, width = _STATE.visit_map
     if rows.shape[1] != width:
-        # Another visit count (an engine with other loop passes, or one row per layer): no row maps to a visit.
         if not _STATE.warned_visits:
             _STATE.warned_visits = True
             warnings.warn(
