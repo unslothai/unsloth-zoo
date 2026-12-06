@@ -2013,17 +2013,33 @@ def _mxfp4_expert_layout(source, proj_type, hidden_dim, model_type, experts_modu
     return None if transpose_b is None else (param, transpose_b)
 
 
+def _mxfp4_default_max_rows(capability):
+    """Default auto cutoff (rows per expert) for the fused MXFP4 GEMM. B200: dequant plus cuBLAS wins from 192.
+    RTX 5090 (sm_120), gpt-oss-20b LoRA step, fused vs dequant + grouped GEMM: -6 to -11% at 256 rows, -28% at
+    384, -12 to -13% at 512, tie at 640 and 768, +4% at 1024 -> 768 on sm_120 only (sm_121 is unmeasured)."""
+    return 768 if tuple(capability) == (12, 0) else 192
+
+
+def _mxfp4_fused_max_rows(device):
+    """UNSLOTH_MXFP4_FUSED_MAX_ROWS, else the per-architecture default (ROCm keeps 192)."""
+    value = os.environ.get("UNSLOTH_MXFP4_FUSED_MAX_ROWS")
+    if value is not None:
+        return int(value)
+    if is_rocm_torch(torch) or device.index is None:
+        return 192
+    return _mxfp4_default_max_rows(_triton_grouped_mm_capability(device.index))
+
+
 def _mxfp4_fused_enabled(param, dtype, rows = None) -> bool:
-    """UNSLOTH_MXFP4_FUSED_GEMM: auto fuses below UNSLOTH_MXFP4_FUSED_MAX_ROWS (192) rows per expert (dequant plus
-    cuBLAS wins above on B200); 1 always, dequant never, 0 never plus legacy decode path."""
+    """UNSLOTH_MXFP4_FUSED_GEMM: auto fuses below UNSLOTH_MXFP4_FUSED_MAX_ROWS rows per expert (192, 768 on
+    sm_120: _mxfp4_default_max_rows); 1 always, dequant never, 0 never plus legacy decode path."""
     if dtype != torch.bfloat16 or param.device.type != "cuda":
         return False
     mode = os.environ.get("UNSLOTH_MXFP4_FUSED_GEMM", "auto")
     if mode in ("0", "dequant"):
         return False
     if mode != "1" and rows is not None:
-        limit = int(os.environ.get("UNSLOTH_MXFP4_FUSED_MAX_ROWS", "192"))
-        if rows >= limit * param.shape[0]:
+        if rows >= _mxfp4_fused_max_rows(param.device) * param.shape[0]:
             return False
     from unsloth_zoo.mxfp4_gemm import mxfp4_grouped_mm_available
     return mxfp4_grouped_mm_available(param.device)
