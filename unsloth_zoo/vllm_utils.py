@@ -2554,12 +2554,7 @@ _DENSE_LORA_CAPABILITY = {}
 
 
 def _dense_lora_enabled(inputs, weights):
-    """True when the LoRA kernels can run as plain matmuls: one LoRA slot (max_loras = 1) on a CUDA card.
-
-    Default (UNSLOTH_VLLM_DENSE_LORA unset or "auto"): pre-Ampere cards (T4, V100), where vLLM's Triton
-    shrink / expand kernels take longer than the whole base decode step. "1" forces it on any CUDA card,
-    "0" keeps vLLM's kernels.
-    """
+    """True when the LoRA kernels can run as plain matmuls. Auto mode limits this to pre-Ampere cards (T4, V100), where vLLM's Triton kernels cost more than the base decode step."""
     mode = os.environ.get("UNSLOTH_VLLM_DENSE_LORA", "auto").strip().lower()
     if mode in ("0", "false", "off", "no"): return False
     if not inputs.is_cuda or len(weights) == 0: return False
@@ -2575,13 +2570,11 @@ pass
 
 
 def _dense_lora_weight(weight):
-    # vLLM stacks LoRA weights as (max_loras, 1, out, in) or (max_loras, out, in); slot 0 is the only slot.
     return weight.reshape(weight.shape[-2], weight.shape[-1])
 pass
 
 
 def _dense_lora_shrink(inputs, lora_a_weights, output_tensor, token_lora_mapping, no_lora_flag_cpu, scaling):
-    # Same contract as vLLM's lora_shrink: output[i] = (inputs @ A_i.T) * scaling for tokens with a LoRA, 0 otherwise.
     if inputs.size(0) == 0 or no_lora_flag_cpu.item(): return
     inputs = inputs.contiguous()
     weights = (token_lora_mapping >= 0).unsqueeze(1).to(torch.float32) * scaling
@@ -2591,8 +2584,6 @@ pass
 
 
 def _dense_lora_expand(inputs, lora_b_weights, output_tensor, token_lora_mapping, no_lora_flag_cpu, offset_start, add_inputs):
-    # Same contract as vLLM's lora_expand: output[:, slice_i] (+)= inputs[i] @ B_i.T for tokens with a LoRA,
-    # other rows untouched. Slices are laid out back to back from offset_start.
     if no_lora_flag_cpu.item(): return
     mask = (token_lora_mapping >= 0).unsqueeze(1)
     offset = offset_start
@@ -2604,7 +2595,7 @@ def _dense_lora_expand(inputs, lora_b_weights, output_tensor, token_lora_mapping
         if add_inputs and out.dtype == weight.dtype:
             out.addmm_(x, weight.t())
         elif add_inputs:
-            # Float32 outputs (the LoRA logits path) take the low-precision product, as vLLM's kernel does.
+            # fp32 outputs: add the low-precision product, as vLLM's kernel does.
             out.add_(torch.mm(x, weight.t()))
         else:
             out.copy_(torch.where(mask, torch.mm(x, weight.t()), out))
@@ -2614,14 +2605,7 @@ pass
 
 
 def patch_vllm_dense_single_lora():
-    """Run vLLM's LoRA shrink / expand as cuBLAS matmuls when only one adapter slot exists.
-
-    Unsloth engines use max_loras = 1, so every LoRA token uses slot 0 and the punica grouping is not needed.
-    On pre-Ampere cards (T4) vLLM's Triton shrink / expand kernels cost more than the base model's decode
-    step: Qwen3-4B 4-bit decodes at about 3x the no-LoRA step time with a LoRA request. Plain matmuls with a
-    per-token mask compute the same products. The ops keep vLLM's signatures and are always installed, so
-    the compiled graph does not depend on the card or the environment; the choice happens inside the op.
-    """
+    """Swap vLLM's single-slot LoRA shrink/expand for matmuls. Always installed so the compiled graph does not depend on the card; the choice is made inside the op."""
     try:
         import vllm.lora.punica_wrapper.punica_gpu as punica_gpu
         from vllm.lora.ops.triton_ops import lora_shrink_op, lora_expand_op
@@ -2636,8 +2620,7 @@ def patch_vllm_dense_single_lora():
         expand_args = tuple(inspect.signature(original_expand).parameters)
     except (TypeError, ValueError):
         return
-    # Only for the signatures written against here: any other vLLM keeps its own kernels.
-    # Newer vLLM appends split_k_reduction to the shrink op.
+    # Other vLLM signatures keep their own kernels.
     shrink_split_k = shrink_args == _DENSE_LORA_SHRINK_ARGS + ("split_k_reduction",)
     if (shrink_args != _DENSE_LORA_SHRINK_ARGS and not shrink_split_k) or expand_args != _DENSE_LORA_EXPAND_ARGS: return
     try:

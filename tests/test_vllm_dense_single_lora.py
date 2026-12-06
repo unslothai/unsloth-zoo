@@ -92,11 +92,11 @@ def test_gate(monkeypatch):
     w2 = [torch.zeros(2, 1, 4, 16, dtype = torch.float16)]
     cpu = torch.zeros(2, 16, dtype = torch.float16)
     monkeypatch.setenv("UNSLOTH_VLLM_DENSE_LORA", "1")
-    assert not vllm_utils._dense_lora_enabled(cpu, w1)  # CPU tensors keep vLLM's ops
+    assert not vllm_utils._dense_lora_enabled(cpu, w1)
     if torch.cuda.is_available():
         x = cpu.cuda()
         assert vllm_utils._dense_lora_enabled(x, [w.cuda() for w in w1])
-        assert not vllm_utils._dense_lora_enabled(x, [w.cuda() for w in w2])  # more than one slot
+        assert not vllm_utils._dense_lora_enabled(x, [w.cuda() for w in w2])
         monkeypatch.setenv("UNSLOTH_VLLM_DENSE_LORA", "0")
         assert not vllm_utils._dense_lora_enabled(x, [w.cuda() for w in w1])
 
