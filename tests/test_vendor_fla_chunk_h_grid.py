@@ -183,7 +183,7 @@ _GPU = textwrap.dedent(
     assert rel < 1e-2, rel
 
     # 34000 packed sequences x 2 heads = 68000 sequence-heads (> 65535).
-    N, L, H, K, V = 34000, 24, 2, 64, 64
+    N, L, H, K, V = 34000, 16, 2, 32, 32
     torch.manual_seed(0)
     cu = torch.arange(0, N * L + 1, L, dtype = torch.int32, device = dev)
     q, k = (torch.randn(1, N * L, H, K, device = dev, dtype = dt) * 0.2 for _ in range(2))
