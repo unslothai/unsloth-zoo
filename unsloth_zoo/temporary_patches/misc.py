@@ -1152,8 +1152,7 @@ def patch_transformers_masks():
         compiled_create_sliding_window_causal_mask = compile_mask_builder(original_create_sliding_window_causal_mask)
 
     def _eager_mask_interface(args, kwargs):
-        # A mask interface marked `_unsloth_eager_mask_builder` runs eagerly anyway (Inkling 2's BlockMask builder is
-        # torch.compiler.disable'd): the compiled builder would only graph-break around it, so call the original.
+        # Marked interfaces (Inkling 2 BlockMask) run eagerly; compiling around them only graph-breaks.
         config = kwargs.get("config", args[0] if args else None)
         implementation = getattr(config, "_attn_implementation", None)
         if not isinstance(implementation, str):

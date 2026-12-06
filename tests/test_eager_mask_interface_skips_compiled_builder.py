@@ -14,9 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""A mask interface marked `_unsloth_eager_mask_builder` (Inkling 2's flex BlockMask builder) runs through the
-uncompiled transformers builder: no Dynamo frame, no graph break, the same mask. An unmarked one that is
-torch.compiler.disable'd still graph-breaks in the compiled builder, which is what the mark avoids."""
+"""A `_unsloth_eager_mask_builder` mask interface skips the compiled builder: no graph break, same mask."""
 import pytest
 import torch
 import transformers.masking_utils as masking_utils
@@ -89,7 +87,6 @@ def test_marked_interface_skips_the_compiled_builder(patched, name, padded):
 
 
 def test_unmarked_disabled_interface_still_graph_breaks(patched):
-    # The control: the compiled sliding builder traces up to the disabled interface and breaks there.
     torch._dynamo.reset()
     counters.clear()
     got = _build(patched.create_sliding_window_causal_mask, PLAIN, True)
