@@ -145,7 +145,14 @@ if _HAS_TRITON:
         MULTIPLY: tl.constexpr,  # global scale multiplies (True) or divides the block scale
     ):
         # Row-major output only: one 16-value group = one int64 of codes + one scale byte. Same arithmetic as the tile kernel.
-        gi = tl.program_id(0).to(tl.int64) * BLOCK_G + tl.arange(0, BLOCK_G).to(tl.int64)
+        start = tl.program_id(0).to(tl.int64) * BLOCK_G
+        if USE_COUNTS:
+            # a program inside one unrouted expert exits, as the tile kernel does
+            first = start // SCALE_COLS // N
+            last = (tl.minimum(start + BLOCK_G, GROUPS) - 1) // SCALE_COLS // N
+            if (first == last) & (tl.load(counts_ptr + first) == 0):
+                return
+        gi = start + tl.arange(0, BLOCK_G).to(tl.int64)
         ok = gi < GROUPS
         row = gi // SCALE_COLS
         e = row // N
@@ -255,9 +262,29 @@ def nvfp4_experts_dequantize_torch(codes, scales, global_scale, dtype = torch.bf
 _FLAT_BLOCK_G = 256
 
 
+_FLAT_ARCH_OK = {}
+
+
+def _flat_arch_ok(device):
+    """The flat decode is timed faster than the tile kernel on sm_120 only; on B200 (sm_100) its integer
+    divisions make it slower, so other GPUs (and ROCm) keep the tile kernel unless forced on."""
+    ok = _FLAT_ARCH_OK.get(device.index)
+    if ok is None:
+        ok = _FLAT_ARCH_OK[device.index] = (
+            getattr(torch.version, "hip", None) is None and tuple(torch.cuda.get_device_capability(device)) == (12, 0)
+        )
+    return ok
+
+
 def _flat_decode_ok(codes):
-    """Codes readable as int64 words (one 16-value group each): contiguous and 8-byte aligned."""
-    if os.environ.get("UNSLOTH_NVFP4_FLAT_DEQUANT", "1").strip().lower() in ("0", "false", "no", "off"):
+    """Codes readable as int64 words (one 16-value group each): contiguous and 8-byte aligned.
+    UNSLOTH_NVFP4_FLAT_DEQUANT=0 / 1 forces the tile / flat kernel; unset picks by GPU."""
+    if torch.compiler.is_compiling():
+        return False  # data_ptr() is not traceable; the tile kernel compiles fullgraph
+    mode = os.environ.get("UNSLOTH_NVFP4_FLAT_DEQUANT", "").strip().lower()
+    if mode in ("0", "false", "no", "off"):
+        return False
+    if mode not in ("1", "true", "yes", "on") and not _flat_arch_ok(codes.device):
         return False
     return codes.is_contiguous() and codes.shape[2] % 8 == 0 and codes.data_ptr() % 8 == 0
 
@@ -282,7 +309,7 @@ def nvfp4_experts_dequantize(codes, scales, global_scale, dtype = torch.bfloat16
     sc = scales.view(torch.uint8) if scales.dtype != torch.uint8 else scales
     codes = codes.contiguous()
     if not transpose and _flat_decode_ok(codes):
-        # Bitwise equal to the tile kernel; UNSLOTH_NVFP4_FLAT_DEQUANT=0 keeps the tile kernel.
+        # Bitwise equal to the tile kernel.
         groups = E * N * (K // NVFP4_GROUP)
         with torch.cuda.device(codes.device):
             _nvfp4_experts_flat_kernel[(triton.cdiv(groups, _FLAT_BLOCK_G),)](

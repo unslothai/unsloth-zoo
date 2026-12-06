@@ -20,51 +20,82 @@ def _stack(E, N, K, parts, multiply, seed = 0):
     return codes, scales.view(torch.float8_e4m3fn), glob, multiply
 
 
+def _same(out, want):
+    """Bitwise, except fp16 zeros on gfx1151 (ROCm), whose fused kernels store -0.0 as +0.0."""
+    if out.dtype == torch.float16:
+        nz = want != 0
+        return torch.equal(out == 0, ~nz) and torch.equal(out[nz].view(torch.int16), want[nz].view(torch.int16))
+    width = torch.int32 if out.dtype == torch.float32 else torch.int16
+    return torch.equal(out.view(width), want.view(width))
+
+
+class _Spy:
+    """Counts launches of a Triton kernel."""
+    def __init__(self, kernel):
+        self.kernel, self.launches = kernel, 0
+
+    def __getitem__(self, grid):
+        self.launches += 1
+        return self.kernel[grid]
+
+
+@pytest.fixture
+def flat(monkeypatch):
+    """Flat decode forced on (by default it runs on sm_120 only) and its launches counted."""
+    monkeypatch.setenv("UNSLOTH_NVFP4_FLAT_DEQUANT", "1")
+    spy = _Spy(pe._nvfp4_experts_flat_kernel)
+    monkeypatch.setattr(pe, "_nvfp4_experts_flat_kernel", spy)
+    return spy
+
+
 def _tile(monkeypatch, *args, **kwargs):
-    monkeypatch.setenv("UNSLOTH_NVFP4_FLAT_DEQUANT", "0")
-    try:
+    with monkeypatch.context() as m:
+        m.setenv("UNSLOTH_NVFP4_FLAT_DEQUANT", "0")
         return pe.nvfp4_experts_dequantize(*args, **kwargs)
-    finally:
-        monkeypatch.delenv("UNSLOTH_NVFP4_FLAT_DEQUANT")
 
 
 @cuda
 @pytest.mark.parametrize("shape,parts", [((4, 64, 128), 1), ((3, 96, 48), 2), ((5, 33, 80), 1), ((2, 128, 2304), 4)])
 @pytest.mark.parametrize("multiply", [False, True])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
-def test_flat_matches_tile_and_torch(monkeypatch, shape, parts, multiply, dtype):
+def test_flat_matches_tile_and_torch(monkeypatch, flat, shape, parts, multiply, dtype):
     E, N, K = shape
     codes, scales, glob, multiply = _stack(E, N, K, parts, multiply)
     before = dict(pe.PACKED_EXPERT_STATS)
-    flat = pe.nvfp4_experts_dequantize(codes, scales, glob, dtype, False, multiply)
+    out = pe.nvfp4_experts_dequantize(codes, scales, glob, dtype, False, multiply)
+    assert flat.launches == 1
     tile = _tile(monkeypatch, codes, scales, glob, dtype, False, multiply)
+    assert flat.launches == 1
     ref = pe.nvfp4_experts_dequantize_torch(codes, scales, glob, dtype, False, multiply)
-    assert pe._flat_decode_ok(codes)
     view = torch.int16 if dtype != torch.float32 else torch.int32
-    assert torch.equal(flat.view(view), tile.view(view))
-    assert torch.equal(flat.view(view), ref.view(view))
+    assert torch.equal(out.view(view), tile.view(view))
+    assert _same(out, ref)
     assert pe.PACKED_EXPERT_STATS == before
 
 
 @cuda
-def test_flat_token_counts_and_slices(monkeypatch):
-    codes, scales, glob, _ = _stack(6, 64, 256, 1, False, seed = 1)
+@pytest.mark.parametrize("shape", [(6, 64, 256), (6, 33, 80)])  # programs inside one expert / straddling two
+def test_flat_token_counts_and_slices(monkeypatch, flat, shape):
+    codes, scales, glob, _ = _stack(*shape, 1, False, seed = 1)
     counts = torch.tensor([3, 0, 1, 0, 0, 7], device = "cuda", dtype = torch.int32)
-    out = torch.full((6, 64, 256), 7.0, device = "cuda", dtype = torch.bfloat16)
-    flat = pe.nvfp4_experts_dequantize(codes, scales, glob, torch.bfloat16, False, False, counts, out = out.clone())
+    out = torch.full(shape, 7.0, device = "cuda", dtype = torch.bfloat16)
+    got = pe.nvfp4_experts_dequantize(codes, scales, glob, torch.bfloat16, False, False, counts, out = out.clone())
+    assert flat.launches == 1
     tile = _tile(monkeypatch, codes, scales, glob, torch.bfloat16, False, False, counts, out = out.clone())
-    assert torch.equal(flat.view(torch.int16), tile.view(torch.int16))
-    assert torch.equal(flat[1], out[1])  # unrouted expert left untouched
+    assert torch.equal(got.view(torch.int16), tile.view(torch.int16))
+    for e in (1, 3, 4):
+        assert torch.equal(got[e], out[e])  # unrouted experts left untouched
     # expert slices (what dequantize_experts passes) start at 8-byte aligned offsets
     for a, b in [(1, 4), (5, 6)]:
         s = pe.nvfp4_experts_dequantize(codes[a:b], scales[a:b], glob[a:b], torch.bfloat16)
         assert pe._flat_decode_ok(codes[a:b])
         full = pe.nvfp4_experts_dequantize_torch(codes[a:b], scales[a:b], glob[a:b], torch.bfloat16)
         assert torch.equal(s.view(torch.int16), full.view(torch.int16))
+    assert flat.launches == 3
 
 
 @cuda
-def test_flat_declines_unaligned_and_transpose(monkeypatch):
+def test_flat_declines_unaligned_and_transpose(monkeypatch, flat):
     codes, scales, glob, _ = _stack(2, 16, 32, 1, False)
     raw = torch.empty(codes.numel() + 1, device = "cuda", dtype = torch.uint8)[1:].view(codes.shape)
     raw.copy_(codes)
@@ -74,5 +105,32 @@ def test_flat_declines_unaligned_and_transpose(monkeypatch):
     assert torch.equal(a.view(torch.int16), b.view(torch.int16))
     t = pe.nvfp4_experts_dequantize(codes, scales, glob, torch.bfloat16, transpose = True)
     assert torch.equal(t.view(torch.int16), b.transpose(-2, -1).contiguous().view(torch.int16))
+    assert flat.launches == 0
     monkeypatch.setenv("UNSLOTH_NVFP4_FLAT_DEQUANT", "0")
     assert not pe._flat_decode_ok(codes)
+
+
+@cuda
+def test_flat_decode_traces_without_graph_break(monkeypatch):
+    # data_ptr() cannot be traced: under torch.compile the decode takes the tile kernel, in one graph
+    monkeypatch.setenv("UNSLOTH_NVFP4_FLAT_DEQUANT", "1")
+    torch._dynamo.reset()
+    codes, scales, glob, _ = _stack(4, 64, 64, 1, False)
+    explain = torch._dynamo.explain(pe.nvfp4_experts_dequantize)(codes, scales, glob, torch.bfloat16)
+    assert (explain.graph_count, explain.graph_break_count) == (1, 0), explain.break_reasons
+
+
+@pytest.mark.parametrize("hip,cap,env,want", [
+    (None, (12, 0), "", True),
+    (None, (10, 0), "", False),  # B200: the tile kernel is faster
+    (None, (9, 0), "", False),
+    ("7.0", (12, 0), "", False),
+    (None, (10, 0), "1", True),
+    (None, (12, 0), "0", False),
+])
+def test_flat_decode_arch_gate(monkeypatch, hip, cap, env, want):
+    monkeypatch.setattr(torch.version, "hip", hip, raising = False)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device = None: cap)
+    monkeypatch.setattr(pe, "_FLAT_ARCH_OK", {})
+    monkeypatch.setenv("UNSLOTH_NVFP4_FLAT_DEQUANT", env)
+    assert pe._flat_decode_ok(torch.zeros((2, 4, 8), dtype = torch.uint8)) is want
