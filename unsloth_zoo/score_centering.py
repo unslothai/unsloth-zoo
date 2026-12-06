@@ -298,12 +298,10 @@ def _position_head(position, k):
 
 
 def _is_flat_logprobs(positions):
-    """vLLM's FlatLogprobs (0.11.1+): one list per field for every (position, entry) instead of a dict per position."""
     return all(hasattr(positions, name) for name in ("start_indices", "end_indices", "token_ids", "logprobs", "ranks"))
 
 
 def _flatten_positions(positions, n):
-    """(token ids, logprobs, ranks, entries per position) for the first n positions, without per-entry sorting."""
     if n == 0:
         return [], [], [], []
     if _is_flat_logprobs(positions):
@@ -316,15 +314,13 @@ def _flatten_positions(positions, n):
     selected = [positions[j] or {} for j in range(n)]
     values = list(itertools.chain.from_iterable(position.values() for position in selected))
     token_ids = list(itertools.chain.from_iterable(selected))
-    # A missing rank attribute raises here; the caller then takes the per-position path (getattr default None).
+    # A missing rank raises here: record_rollout_topk falls back to the per-position path (getattr default None).
     return (token_ids, list(map(_GET_LOGPROB, values)), list(map(_GET_RANK, values)),
             [len(position) for position in selected])
 
 
 def _completion_head(positions, n_tokens, k):
-    """ids [n_tokens, k] int32 (-1 = missing), logps [n_tokens, k] float32 and the count of positions with fewer
-    than k head entries, for one completion. Same result as _position_head on every position: an id seen twice in a
-    position keeps its last entry (a dict's update), entries with rank <= k sorted by (rank, id), the first k kept."""
+    """Vectorized _completion_head_reference: (ids [n_tokens, k], -1 = missing; logps; count of positions with < k entries)."""
     n = min(n_tokens, len(positions))
     ids = numpy.full((n_tokens, k), -1, dtype = numpy.int32)
     logps = numpy.full((n_tokens, k), -numpy.inf, dtype = numpy.float32)
@@ -338,7 +334,6 @@ def _completion_head(positions, n_tokens, k):
     if tok.size == 0:
         return torch.from_numpy(ids), torch.from_numpy(logps), n
     rank = numpy.array(ranks, dtype = numpy.int64)
-    # Through float64 like float(logprob) then float32, the reference's rounding.
     lp = numpy.array(logprobs, dtype = numpy.float64).astype(numpy.float32)
     pos = numpy.repeat(numpy.arange(n, dtype = numpy.int64), numpy.array(lengths, dtype = numpy.int64))
     if tok.shape != rank.shape or tok.shape != lp.shape or tok.shape != pos.shape:
@@ -357,7 +352,7 @@ def _completion_head(positions, n_tokens, k):
     if keep.size == 0:
         return torch.from_numpy(ids), torch.from_numpy(logps), n
     tok, rank, lp, pos = tok[keep], rank[keep], lp[keep], pos[keep]
-    # Sort by (position, rank, id); ids are unique per position now, so one combined key is a total order.
+    # Ids are unique per position, so (position, rank, id) packs into one key with no ties.
     rank = rank - int(rank.min())
     span = int(rank.max()) + 1
     if width * span * n >= 1 << 62:
@@ -525,9 +520,7 @@ def _lower_logprobs(params, asked, k):
 
 
 def _request_flat_logprobs(params, asked, k):
-    """Ask vLLM for FlatLogprobs where the caller wanted fewer than k logprobs: the engine then skips building a
-    Logprob object per head entry, and _as_requested hands the caller the usual per-position dicts. Only on vLLM
-    with SamplingParams.flat_logprobs, and never with prompt_logprobs (those would come back flat too)."""
+    """Set flat_logprobs for requests wanting fewer than k logprobs, but never with prompt_logprobs (those would come back flat)."""
     items = params if isinstance(params, (list, tuple)) else [params]
     flipped = []
     for p, before in zip(items, asked):
@@ -544,8 +537,7 @@ def _request_flat_logprobs(params, asked, k):
 
 
 def _cut_flat(positions, token_ids, asked):
-    """_as_requested for FlatLogprobs without building every entry's Logprob: per position, an id keeps its last
-    entry (as FlatLogprobs' dict view does) at its first slot, kept if it is the sampled token or ranks <= asked."""
+    """_as_requested without building every Logprob: each id keeps its last entry, at the slot of its first."""
     import sys
     Logprob = getattr(sys.modules[type(positions).__module__], "Logprob")
     L = len(positions)
@@ -692,7 +684,6 @@ def wrap_vllm_generate_topk(llm, k):
                 f"read the top-1 token's logprob as the sampled one: {error}"
             )
         if flipped:
-            # Only outputs of params we flipped go back to lists: a caller's own flat_logprobs=True stays flat.
             items = params if isinstance(params, (list, tuple)) else [params]
             flipped_ids = {id(p) for p in flipped}
             for i, request_output in enumerate(outputs_list):

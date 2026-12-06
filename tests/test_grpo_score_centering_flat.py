@@ -14,8 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Vectorized sampler-head extraction and the FlatLogprobs request: same heads and same caller-visible logprobs
-as the per-position dict walk, entry for entry."""
 import itertools
 import random
 import types
@@ -36,7 +34,6 @@ class Logprob:
 
 @dataclass
 class FlatLogprobs:
-    """Same layout and dict view as the engine's FlatLogprobs."""
     start_indices: list = field(default_factory = list)
     end_indices: list = field(default_factory = list)
     token_ids: list = field(default_factory = list)
@@ -77,7 +74,6 @@ class FlatLogprobs:
 
 
 def _append(container, ids, lps, rank, num):
-    """The engine's append: sampled token first with its true rank, then the top num with ranks 1..num."""
     ranks = itertools.chain((rank,), range(1, num + 1))
     decoded = [f"t{t}" for t in ids]
     if isinstance(container, FlatLogprobs):
@@ -93,7 +89,7 @@ def _positions(rng, T, k, V, num = None):
         top = rng.sample(range(V), min(num, V))
         lps = sorted((-abs(rng.gauss(0, 3)) for _ in top), reverse = True)
         if len(lps) > 2 and rng.random() < 0.3:
-            lps[1] = lps[0]  # tie
+            lps[1] = lps[0]
         u = rng.random()
         if u < 0.6 and top:
             r = rng.randrange(len(top))
@@ -126,11 +122,11 @@ def test_completion_head_matches_per_position_walk(seed, flat):
     V = rng.choice([40, 151936])
     positions = _positions(rng, rng.choice([1, 4, 60]), k, V)
     c = _build(positions, k, flat)
-    n_tokens = len(positions) + rng.choice([0, 0, 3])  # more tokens than positions
+    n_tokens = len(positions) + rng.choice([0, 0, 3])
     if flat:
-        c.append(None)  # empty position
-        c.append({5: Logprob(-1.0, 1), 6: Logprob(-1.0, 1), 7: Logprob(-2.0, None)})  # rank tie, rank None
-        c.append_fast([9, 9, 3], [-0.5, -0.25, -0.1], [1, 3, 2], [None] * 3)  # repeated id: last entry wins
+        c.append(None)
+        c.append({5: Logprob(-1.0, 1), 6: Logprob(-1.0, 1), 7: Logprob(-2.0, None)})
+        c.append_fast([9, 9, 3], [-0.5, -0.25, -0.1], [1, 3, 2], [None] * 3)
     else:
         c.append(None)
         c.append({})
@@ -143,7 +139,6 @@ def test_completion_head_matches_per_position_walk(seed, flat):
 
 
 def test_completion_head_falls_back_on_odd_inputs():
-    # Negative ids and objects without a rank go through the per-position walk inside record_rollout_topk.
     odd = [{-3: Logprob(-0.1, 1), 4: Logprob(-0.2, 2)}, {1: types.SimpleNamespace(logprob = -0.3)}]
     with pytest.raises(Exception):
         sc._completion_head(odd, 2, 2)
@@ -171,8 +166,8 @@ def test_cut_flat_matches_dict_cut(seed, asked):
     positions = _positions(rng, rng.choice([1, 7, 40]), k, rng.choice([30, 151936]))
     token_ids = [p[3] for p in positions]
     flat = _build(positions, k, True)
-    flat.append_fast([9, 9, 3], [-0.5, -0.25, -0.1], [None, 7, 2], [None] * 3)  # sampled 9 repeated, rank None
-    flat.append_fast([1], [-0.2], [1], ["x"])  # past the last token: passed through
+    flat.append_fast([9, 9, 3], [-0.5, -0.25, -0.1], [None, 7, 2], [None] * 3)
+    flat.append_fast([1], [-0.2], [1], ["x"])
     token_ids = token_ids + [9]
     dict_completion = types.SimpleNamespace(token_ids = list(token_ids), logprobs = list(flat))
     flat_completion = types.SimpleNamespace(token_ids = list(token_ids), logprobs = flat)
@@ -184,7 +179,6 @@ def test_cut_flat_matches_dict_cut(seed, asked):
 
 
 class _SliceOnly(list):
-    """A column that converts on slice reads only, like vLLM's numpy-backed column views."""
     def __getitem__(self, index):
         if not isinstance(index, slice):
             raise AssertionError("per-element column read")
