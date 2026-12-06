@@ -692,8 +692,18 @@ def wrap_vllm_generate_topk(llm, k):
                 f"read the top-1 token's logprob as the sampled one: {error}"
             )
         if flipped:
-            # The caller asked for plain lists: hand back per-position dicts wherever the cut left FlatLogprobs.
-            for request_output in outputs_list:
+            # Only outputs of params we flipped go back to lists: a caller's own flat_logprobs=True stays flat.
+            items = params if isinstance(params, (list, tuple)) else [params]
+            flipped_ids = {id(p) for p in flipped}
+            for i, request_output in enumerate(outputs_list):
+                if len(items) == 1:
+                    owner = items[0]
+                elif len(items) == len(outputs_list):
+                    owner = items[i]
+                else:
+                    break
+                if id(owner) not in flipped_ids:
+                    continue
                 for completion in getattr(request_output, "outputs", None) or []:
                     if _is_flat_logprobs(getattr(completion, "logprobs", None)):
                         completion.logprobs = list(completion.logprobs)

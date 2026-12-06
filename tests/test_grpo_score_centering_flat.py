@@ -202,6 +202,7 @@ def test_cut_flat_reads_column_slices_only():
         setattr(flat, name, _SliceOnly(getattr(flat, name)))
     assert _canon(sc._cut_flat(flat, token_ids, 1)) == _canon(expected.logprobs)
 
+
 class _Params:
     def __init__(self, logprobs, prompt_logprobs = None, has_flat = True):
         self.logprobs = logprobs
@@ -262,3 +263,28 @@ def test_wrapper_requests_flat_logprobs_and_returns_dicts(asked, prompt_logprobs
         assert torch.equal(raw[key][1].view(torch.int32), raw_ref[key][1].view(torch.int32))
     for a, b in zip(outs, outs_ref):
         assert _canon(a.outputs[0].logprobs) == _canon(b.outputs[0].logprobs)
+
+
+def test_wrapper_keeps_callers_own_flat_logprobs():
+    rng = random.Random(9)
+    k = 4
+    data = [([1, 2], _positions(rng, 6, k, 50, num = 8)), ([3], _positions(rng, 4, k, 50, num = 8))]
+
+    class _LLM:
+        def generate(self, prompts, sampling_params = None):
+            outs = []
+            for (prompt, positions), p in zip(data, sampling_params):
+                c = FlatLogprobs() if p.flat_logprobs else []
+                for ids, lps, rank, _ in positions:
+                    _append(c, ids[:p.logprobs + 1], lps[:p.logprobs + 1], rank, p.logprobs)
+                comp = types.SimpleNamespace(token_ids = [q[3] for q in positions], logprobs = c)
+                outs.append(types.SimpleNamespace(prompt_token_ids = list(prompt), outputs = [comp]))
+            return outs
+
+    sc.reset_score_centering()
+    ours, callers = _Params(0), _Params(k)
+    callers.flat_logprobs = True
+    outs = sc.wrap_vllm_generate_topk(_LLM(), k).generate(["a", "b"], sampling_params = [ours, callers])
+    assert isinstance(outs[0].outputs[0].logprobs, list)
+    assert isinstance(outs[1].outputs[0].logprobs, FlatLogprobs)
+    assert ours.flat_logprobs is False and callers.flat_logprobs is True
