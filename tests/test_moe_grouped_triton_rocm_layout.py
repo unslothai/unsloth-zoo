@@ -128,6 +128,25 @@ def test_triton_op_body_keeps_kernel_under_capture(monkeypatch):
     assert kernel == [wt.shape]
 
 
+@pytest.mark.parametrize("available", [True, False])
+def test_loop_fallback_keeps_rows_past_last_offset(monkeypatch, available):
+    """Rows past offsets[-1] come back as zeros, so a loop dX matches the forward's row count."""
+    from unsloth_zoo.temporary_patches import moe_grouped_fp16 as MG
+
+    offs = torch.tensor([3, 3, 8, 10], dtype = torch.int32)
+    wt = _k_major(4, 40, 48).normal_().transpose(-2, -1)
+    grad = torch.randn(12, 48)
+    monkeypatch.setattr(MG, "triton_grouped_available", lambda device: available)
+    monkeypatch.setattr(MU, "_triton_grouped_mm_layout_declines", lambda device, weight: True)
+    monkeypatch.setattr(MU, "_cuda_capturing", lambda device: False)
+    monkeypatch.setattr(MU, "_grouped_mm_supported_on", lambda device: False)
+    gx = MU._grouped_mm_triton_impl(grad, wt, offs)
+    assert gx.shape == (12, 40)
+    ref = torch.cat([grad[s:e] @ wt[i] for i, (s, e) in enumerate(zip([0, 3, 3, 8], [3, 3, 8, 10]))])
+    torch.testing.assert_close(gx[:10], ref)
+    assert not gx[10:].any()
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason = "needs a GPU")
 @pytest.mark.parametrize("rocm, forced, expected", [(True, False, "layout"), (True, True, None), (False, False, None)])
 def test_rocm_auto_declines_lora_fold(monkeypatch, rocm, forced, expected):
