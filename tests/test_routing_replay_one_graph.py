@@ -161,3 +161,22 @@ def test_one_graph_under_inductor(replay):
         assert torch.equal(routed.sort(-1).values, forced.sort(-1).values)
         for got, ref in zip(grads, want):
             torch.testing.assert_close(got, ref)
+
+
+@pytest.mark.parametrize("default_device", ["meta", "cpu"])
+def test_install_under_a_default_device_keeps_the_layer_tensor_on_the_cpu(replay, default_device):
+    model = _Model()
+    with torch.device(default_device):
+        assert replay.install_routing_replay(model) == LAYERS
+    router = model.model.layers[3].mlp.router
+    router._unsloth_replay_formula = "softmax_renorm"
+    hook = next(iter(router._forward_hooks.values()))
+    cells = [c.cell_contents for c in hook.__closure__ or () if torch.is_tensor(c.cell_contents)]
+    assert [t.device.type for t in cells] == ["cpu"]
+    fn = torch.compile(lambda x: model.model.layers[3](x), backend = "aot_eager", fullgraph = True)
+    forced = _forced(0, 1)
+    replay._STATE.in_forward = True
+    replay._STATE.current = forced
+    _, ids = fn(torch.linspace(-1, 1, TOKENS * HIDDEN).reshape(TOKENS, HIDDEN))
+    replay._STATE.in_forward = False
+    assert torch.equal(ids.sort(-1).values, forced[:, 3].sort(-1).values)

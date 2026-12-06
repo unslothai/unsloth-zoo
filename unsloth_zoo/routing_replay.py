@@ -1550,10 +1550,11 @@ def _compact_ids(forced):
 
 def _router_hook(layer_index, compact = None):
     # compact: (MoE index, MoE layer count) for mixed dense/MoE; vLLM 0.21 skips dense layers.
-    # Compiled, the layer is read from this CPU tensor (a graph input), never from the ints above.
+    # Compiled, the layer is read from this graph input, never from the ints above. Pinned to the CPU: on meta
+    # the fake op would run instead of the real one, on a GPU every router call syncs.
     where = torch.tensor(
         [layer_index, -1 if compact is None else compact[0], -1 if compact is None else compact[1]],
-        dtype = torch.int64,
+        dtype = torch.int64, device = "cpu",
     )
 
     def hook(module, args, output, key = layer_index):
@@ -1831,12 +1832,15 @@ def _route_impl(
     # Fresh tensors: none may alias an input or a record, which Inductor could then reuse in place.
     return (
         forced.long().clone(), valid.reshape(ids2.shape[0], 1).to(ids2.device).clone(), weights.clone(),
-        torch.tensor(key, dtype = torch.int64),
+        torch.tensor(key, dtype = torch.int64, device = "cpu"),
     )
 
 
 def _route_fake(ids2, x, layer_input, where, num_experts, replays):
-    return (*_natural_fake(ids2), ids2.new_empty(ids2.shape, dtype = torch.float32), where.new_empty(()))
+    return (
+        *_natural_fake(ids2), ids2.new_empty(ids2.shape, dtype = torch.float32),
+        torch.empty((), dtype = torch.int64, device = "cpu"),
+    )
 
 
 def _replayed_routes(ids2, x, layer_input, layer_index, key, compact_index, compact_layers, num_experts):
