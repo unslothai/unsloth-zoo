@@ -26,8 +26,11 @@ pytest.importorskip("triton")
 try:
     from unsloth_zoo._vendored.attn_gym._backends.triton import utils
     from unsloth_zoo._vendored.attn_gym.sparse.gather_attn.impl.triton import backward
-except Exception as e:  # Triton < 3.5 lacks constexpr_function
-    pytest.skip(f"vendored gather_attn not importable: {e}", allow_module_level = True)
+except Exception as e:
+    pytest.skip(
+        reason = f"vendored gather_attn needs Triton >= 3.5 (triton.constexpr_function): {e}",
+        allow_module_level = True,
+    )
 
 
 def test_offset_dtype_boundary():
