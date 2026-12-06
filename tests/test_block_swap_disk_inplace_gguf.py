@@ -427,3 +427,73 @@ def test_buffered_in_place_reads_keep_the_page_cache_only_with_room(tmp_path, mo
     f.read_aligned(lo, span)
     assert torch.equal(span[off - lo:off - lo + n], out)
     assert (dropped == []) == room and (room or len(dropped) == 2)
+
+
+@_tier
+def test_split_checkpoint_keeps_the_page_cache_only_when_every_shard_fits(tmp_path, monkeypatch):
+    # Cached shards still count as available memory, so each shard alone fitting says nothing about the whole.
+    monkeypatch.setenv("UNSLOTH_OFFLOAD_DISK_INPLACE", "buffered")
+    asked = []
+    monkeypatch.setattr(_disk, "_page_cache_room", lambda n: asked.append(n) or False)
+    paths = []
+    for k in range(3):
+        paths.append(str(tmp_path / f"m-{k}.gguf"))
+        _write_gguf(paths[-1], _tensors(_layers(1)))
+    index = _disk.CheckpointIndex(paths)
+    total = sum(f.size for f in index.files)
+    assert len(index.files) == 3
+    for f in index.files:
+        f._drop(0, 4096)
+    assert asked == [total] * 3
+
+
+@_tier
+def test_concurrent_direct_refusals_fall_back_without_closing_under_other_readers(tmp_path, monkeypatch):
+    # O_DIRECT accepted at open, refused per read, on several reader threads of one shard: each falls back to the
+    # buffered read; none closes the handle another is reading (EBADF) or closes it twice (os.close(None)).
+    import threading
+    monkeypatch.setenv("UNSLOTH_OFFLOAD_DISK_INPLACE", "buffered")
+    data = torch.randint(0, 255, (16 * _disk.ALIGN,), dtype = torch.uint8, generator = torch.Generator().manual_seed(7))
+    path = tmp_path / "shard.bin"
+    path.write_bytes(data.numpy().tobytes())
+    f = _disk._CkptFile(str(path))
+    dfd = f.dfd = os.dup(f.fd)
+    real = _disk._pread
+    gate = threading.Barrier(2)
+
+    def refuse(fd, mv, offset):
+        if fd == dfd:
+            gate.wait(timeout = 10)         # both threads are inside a direct read before either falls back
+            raise OSError(22, "direct read refused")
+        return real(fd, mv, offset)
+
+    monkeypatch.setattr(_disk, "_pread", refuse)
+    errors, outs = [], {}
+
+    def worker(off, aligned):
+        try:
+            if aligned:
+                _, dst = _disk._aligned_empty(_disk.ALIGN, pin = False)
+                f.read_aligned(off, dst)
+            else:
+                dst = torch.empty(_disk.ALIGN, dtype = torch.uint8)
+                f.read_into(off, dst, drop = True)
+            outs[off] = dst.clone()
+        except BaseException as e:
+            errors.append(e)
+
+    for aligned in (True, False):
+        f.dfd, f.dead = dfd, None
+        gate.reset()
+        errors.clear(); outs.clear()
+        threads = [threading.Thread(target = worker, args = (k * _disk.ALIGN, aligned)) for k in (0, 1)]
+        [t.start() for t in threads]
+        [t.join() for t in threads]
+        assert errors == []
+        for off, out in outs.items():
+            assert torch.equal(out, data[off:off + _disk.ALIGN])
+        assert f.dfd is None and f.dead == dfd
+        os.fstat(dfd)                       # still open until close()
+    f.close()
+    with pytest.raises(OSError):
+        os.fstat(dfd)
