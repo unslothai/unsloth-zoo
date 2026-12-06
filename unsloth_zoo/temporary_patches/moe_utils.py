@@ -709,10 +709,8 @@ _TRITON_GROUPED_MM_AUTO_ROWS = {
 # Linux gfx1151 "many" base GEMMs up to 64 rows/expert on Triton: 21% faster step on Qwen3.8-Flash-Next UD-IQ1_S GGUF
 # LoRA (E 512, ~40 rows/expert), same losses. At E 128 / 256 rows/expert the loop wins (Triton fwd 0.66-0.75x), hence
 # the cap. Other base classes and ROCm archs keep the loop. =1 forces Triton anywhere, =0 keeps torch.
-# On ROCm auto also needs the base weight K-major ([E, K, N] view with K stride 1, i.e. HF's [E, out, in] stack seen
-# transposed). gfx1151, bf16, E 64 / 128 / 512, 8-64 rows/expert: Triton over the loop was 0.83-2.5x there and
-# 0.11-0.58x on a K-contiguous-last [E, K, N] stack (except one E 512 shape). A backward dX reads the other layout,
-# so the Triton op itself takes the loop when its operand is not K-major.
+# ROCm auto also needs a K-major base weight (HF's [E, out, in] stack seen as [E, K, N]): gfx1151 bf16 Triton over the
+# loop was 0.83-2.5x there, 0.11-0.58x on an N-major stack, which a backward dX reads, so the op itself checks too.
 _TRITON_GROUPED_MM_AUTO_ROWS_ROCM = {
     (11, 5): {"lora": -1, "many": 64, "few": 0, "dw": 0, "dw_few": 0},
 }
@@ -829,8 +827,7 @@ def _triton_grouped_mm_layout_declines(device, weight):
     E, K, N = weight.shape
     if _triton_grouped_mm_kind(K, N, E) == "lora" or not _triton_grouped_mm_needs_k_major(device.index):
         return False
-    # K-major: the [E, K, N] view of a contiguous [E, N, K] stack. is_contiguous, not a stride compare, so traced
-    # (dynamic-shape) backward graphs see a plain bool.
+    # is_contiguous, not a stride compare: traced dynamic-shape backward graphs then see a plain bool.
     return not weight.transpose(-2, -1).is_contiguous()
 
 
@@ -849,9 +846,7 @@ def _grouped_mm_triton_impl(inputs, weight, offsets):
         mg.GENERIC_CALLS["fallback"] += 1
         return _grouped_mm_eager_all_rows(inputs, weight, offsets)
     if _triton_grouped_mm_layout_declines(inputs.device, weight) and not _cuda_capturing(inputs.device):
-        # The backward dX of a Triton forward reads the transposed stack; on ROCm a non-K-major one is faster on
-        # the loop. Decided inside the opaque op so traced graphs never branch on it; a graph capture keeps the
-        # kernel, since the loop reads offsets on the host.
+        # Inside the opaque op so traced graphs never branch on it; a capture keeps the kernel (the loop syncs).
         return _grouped_mm_eager_all_rows(inputs, weight, offsets)
     return mg.generic_grouped_mm(inputs, weight, offsets)
 

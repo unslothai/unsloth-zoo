@@ -114,8 +114,7 @@ def lora_fold_decline_reason(inputs, first, second, source):
     if not mu._triton_grouped_mm_rows_ok(inputs.device, inputs.shape[0], E, K, second.shape[2]):
         return "policy"
     if mu._triton_grouped_mm_needs_k_major(inputs.device.index):
-        # ROCm auto: the fold's forward and dX read the base stack in opposite layouts, and on gfx1151 the kernel is
-        # 2-7x slower than the separated path on the non-K-major one; the separated path picks per GEMM.
+        # Fold fwd and dX read both layouts (gfx1151: 2-7x slower on N-major); the separated path picks per GEMM.
         return "layout"
     mg = _mg()
     if compiling:
