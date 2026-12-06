@@ -10709,7 +10709,8 @@ pass
 # adapter, serve it from the folded weights (as GRPO rollouts do) instead of vLLM LoRA, whose per-layer LoRA kernels
 # make each decode step 2-2.5x slower. The request remembers the folder stamp and the adapter versions; if either
 # changes before generate, the call uses an ordinary vLLM LoRA request for the folder, so it always serves the file.
-# Versions are the parameters' in-place version counters, which optimizer steps bump (writes through .data do not).
+# The adapter fingerprint is each LoRA parameter's identity, storage and in-place version counter (optimizer steps
+# bump it), plus each layer's scaling, which the fold reads and PEFT set_scale changes.
 _SAVED_ADAPTER_MATCH = {}
 
 
@@ -10743,10 +10744,15 @@ pass
 
 def _live_lora_versions(model):
     # All Unsloth Zoo code licensed under LGPLv3
-    return tuple(
-        (name, param._version) for name, param in model.named_parameters()
+    params = tuple(
+        (name, id(param), param.data_ptr(), param._version) for name, param in model.named_parameters()
         if ".lora_A." in name or ".lora_B." in name
     )
+    scalings = tuple(
+        (name, tuple(module.scaling.items())) for name, module in model.named_modules()
+        if hasattr(module, "lora_A") and isinstance(getattr(module, "scaling", None), dict)
+    )
+    return params, scalings
 pass
 
 
@@ -10762,6 +10768,13 @@ def _saved_adapter_matches_live(model, save_directory):
         saved_config = get_peft_config(save_directory)
         for field in ("r", "lora_alpha", "use_rslora", "use_dora", "rank_pattern", "alpha_pattern"):
             if norm(saved_config.get(field, None)) != norm(getattr(live_config, field, None)): return False
+        # The fold uses each layer's scaling, so it must be the one the saved config gives.
+        for module in model.modules():
+            scaling = getattr(module, "scaling", None)
+            if not hasattr(module, "lora_A") or not isinstance(scaling, dict) or adapter not in scaling: continue
+            r, alpha = module.r[adapter], module.lora_alpha[adapter]
+            want = alpha / math.sqrt(r) if live_config.use_rslora else alpha / r
+            if not math.isclose(scaling[adapter], want, rel_tol = 1e-9): return False
         saved = _saved_adapter_lora_tensors(save_directory)
         live = _strip_lora_adapter_name(_lora_state_dict(model), adapter)
         if len(saved) == 0 or set(saved) != set(live): return False

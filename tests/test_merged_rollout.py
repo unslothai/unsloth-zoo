@@ -2005,3 +2005,43 @@ def test_saved_adapter_kill_switch_keeps_vllm_lora(monkeypatch, _saved_dir, _iso
     model, llm, vllm_model = _make_model()
     _save_adapter(model, _saved_dir)
     assert type(load_lora(model, _saved_dir)) is _isolate.LoRARequest
+
+
+@pytest.mark.parametrize("held", [False, True])
+def test_rescaled_adapter_serves_the_folder(_saved_dir, _isolate, held):
+    # set_scale changes the fold's scaling but not the tensors or peft_config.
+    model, llm, vllm_model = _make_model()
+    before = _snapshot(vllm_model)
+    _save_adapter(model, _saved_dir)
+    request = load_lora(model, _saved_dir)
+    assert isinstance(request, vllm_utils._SavedAdapterMergedRequest)
+    for m in _lora_modules(model):
+        m.scaling["default"] *= 2.0
+    if not held:
+        assert type(load_lora(model, _saved_dir)) is _isolate.LoRARequest
+        return
+    llm.generate(["hi"], lora_request = request)
+    _, seen_request, seen = llm.calls[-1]
+    assert type(seen_request) is _isolate.LoRARequest and seen_request.lora_path == _saved_dir
+    assert all(torch.equal(a, b) for a, b in zip(before, seen))
+
+
+@pytest.mark.parametrize("held", [False, True])
+def test_replaced_adapter_parameter_serves_the_folder(_saved_dir, _isolate, held):
+    # A new Parameter starts at _version 0, like the one it replaces.
+    model, llm, vllm_model = _make_model()
+    before = _snapshot(vllm_model)
+    _save_adapter(model, _saved_dir)
+    request = load_lora(model, _saved_dir)
+    assert isinstance(request, vllm_utils._SavedAdapterMergedRequest)
+    m = _lora_modules(model)[0]
+    old = m.lora_B["default"].weight
+    m.lora_B["default"].weight = nn.Parameter(torch.ones_like(old))
+    assert m.lora_B["default"].weight._version == old._version
+    if not held:
+        assert type(load_lora(model, _saved_dir)) is _isolate.LoRARequest
+        return
+    llm.generate(["hi"], lora_request = request)
+    _, seen_request, seen = llm.calls[-1]
+    assert type(seen_request) is _isolate.LoRARequest and seen_request.lora_path == _saved_dir
+    assert all(torch.equal(a, b) for a, b in zip(before, seen))
