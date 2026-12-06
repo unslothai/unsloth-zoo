@@ -54,9 +54,10 @@ def test_table_text_round_trip_format():
 
 
 class FakeTunable:
-    def __init__(self, results = ()):
+    def __init__(self, results = (), readable = True):
         self.calls = []
         self.results = list(results)
+        self.readable = readable
 
     def __getattr__(self, name):
         if name in rt._API:
@@ -69,6 +70,8 @@ class FakeTunable:
             return tuple(self.results)
         if name == "get_validators":
             return (("PT_VERSION", "2.15.0"),)
+        if name == "read_file":
+            return self.readable
         return True
 
 
@@ -146,18 +149,49 @@ def test_tune_first_step_then_wildcard(tmp_path, monkeypatch):
     names = [c[0] for c in tun.calls]
     assert names[:2] == ["set_filename", "enable"] and "read_file" not in names  # no table yet
     assert ("tuning_enable", (True,)) in tun.calls and ("set_max_tuning_duration", (rt.MAX_TUNING_MS,)) in tun.calls
-    assert tun.calls[0][1] == (str(path), False)
+    assert _tuning_file(tun) == str(path) + ".partial"
     model(input_ids = Ids(2, 2000))          # step 1: tuned, nothing switched yet
     assert ("wildcard_fallback_enable", (True,)) not in tun.calls
     model(input_ids = Ids(1, 3333))          # step 2: table written, tuning off, wildcard on
-    tail = tun.calls[-3:]
-    assert tail == [("tuning_enable", (False,)), ("read_file", (str(path),)), ("wildcard_fallback_enable", (True,))]
+    tail = tun.calls[-4:]
+    assert tail == [("tuning_enable", (False,)), ("set_filename", (str(path), False)), ("read_file", (str(path),)),
+                    ("wildcard_fallback_enable", (True,))]
     text = path.read_text(encoding = "utf-8")
     assert "Validator,PT_VERSION,2.15.0" in text and f"{V},tn_2048_*_1024_ld_1024_1024_2048,Gemm_Hipblaslt_850,1.08" in text
     assert model.hooks == [] and rt.TUNABLEOP_STATE["phase"] == "wildcard" and rt.TUNABLEOP_STATE["tokens"] == 4000
     n = len(tun.calls)
     model(input_ids = Ids(1, 10))
     assert len(tun.calls) == n
+
+
+def _tuning_file(tun):
+    return [a for n, a in tun.calls if n == "set_filename"][-1][0]
+
+
+def test_rejected_table_is_retuned(tmp_path, monkeypatch):
+    # torch rejects a table whose validators (hipBLASLt / rocBLAS version, GPU arch) differ: tune instead of using it.
+    path = tmp_path / "table.csv"
+    path.write_text("Validator,PT_VERSION,2.15.0\n", encoding = "utf-8")
+    monkeypatch.setenv("UNSLOTH_ROCM_TUNABLEOP_FILE", str(path))
+    tun = FakeTunable(readable = False)
+    rt.install_tunableop(fake_torch(tunable = tun), FakeModel(), {"UNSLOTH_ROCM_TUNABLEOP": "1", "UNSLOTH_ROCM_TUNABLEOP_FILE": str(path)})
+    assert tun.calls[-1] == ("tuning_enable", (True,)) and _tuning_file(tun) == str(path) + ".partial"
+    assert ("wildcard_fallback_enable", (True,)) not in tun.calls and rt.TUNABLEOP_STATE["phase"] == "tuning"
+
+
+def test_interrupted_tuning_is_not_cached(tmp_path, monkeypatch):
+    # TunableOp appends tuned rows to its filename while tuning; a run stopped after step 1 must not leave them
+    # where the next run would load them as a finished table and skip tuning.
+    path = tmp_path / "table.csv"
+    monkeypatch.setenv("UNSLOTH_ROCM_TUNABLEOP_FILE", str(path))
+    env = {"UNSLOTH_ROCM_TUNABLEOP": "1", "UNSLOTH_ROCM_TUNABLEOP_FILE": str(path)}
+    tun = FakeTunable()
+    rt.install_tunableop(fake_torch(tunable = tun), FakeModel(), env)
+    pathlib.Path(_tuning_file(tun)).write_text("Validator,PT_VERSION,2.15.0\n" + f"{V},tn_1_2_3_ld_3_3_1,Default,0.1\n")
+    assert not path.exists()
+    tun2 = FakeTunable()
+    rt.install_tunableop(fake_torch(tunable = tun2), FakeModel(), env)
+    assert ("tuning_enable", (True,)) in tun2.calls and rt.TUNABLEOP_STATE["phase"] == "tuning"
 
 
 def test_existing_table_is_loaded(tmp_path, monkeypatch):
@@ -174,15 +208,16 @@ def test_existing_table_is_loaded(tmp_path, monkeypatch):
 def test_default_path_keyed_by_versions_and_shapes(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.delenv("UNSLOTH_ROCM_TUNABLEOP_FILE", raising = False)
-    def model_with(*shapes):
+    def model_with(*shapes, dtype = "torch.bfloat16"):
         m = FakeModel()
-        m.modules = lambda: [types.SimpleNamespace(weight = types.SimpleNamespace(shape = s)) for s in shapes]
+        m.modules = lambda: [types.SimpleNamespace(weight = types.SimpleNamespace(shape = s, dtype = dtype)) for s in shapes]
         return m
     torch = fake_torch()
     a = rt._table_path(torch, model_with((16, 1024), (2048, 1024)), {})
     b = rt._table_path(torch, model_with((2048, 1024), (16, 1024)), {})
     c = rt._table_path(torch, model_with((32, 1024), (2048, 1024)), {})
-    assert a == b != c and a.startswith(str(tmp_path / ".cache" / "unsloth" / "tunableop" / "tunableop_2.15.0+rocm7.14_7.14.60850_"))
+    d = rt._table_path(torch, model_with((16, 1024), (2048, 1024), dtype = "torch.float16"), {})
+    assert a == b != c and a != d and a.startswith(str(tmp_path / ".cache" / "unsloth" / "tunableop" / "tunableop_2.15.0+rocm7.14_7.14.60850_"))
 
 
 def test_prepare_model_for_training_calls_it():

@@ -14,16 +14,9 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Opt-in ROCm TunableOp GEMM tuning that carries across sequence lengths (UNSLOTH_ROCM_TUNABLEOP=1, torch >= 2.15).
-
-TunableOp alone only reuses a tuned GEMM for the exact shape it was tuned at, so packed / variable-length batches
-miss on almost every step. torch 2.15 adds wildcard fallback: with tuning off, a concrete miss is served by a stored
-row whose '*' fields match anything. The first training step is tuned as usual; before the second forward every
-tuned row whose token dimension equals that step's token count gets a wildcard twin, then tuning stops and wildcard
-fallback starts. The table is kept under ~/.cache/unsloth/tunableop, keyed by torch / HIP version and the model's
-linear shapes (UNSLOTH_ROCM_TUNABLEOP_FILE overrides); a later run that finds it skips tuning. A wildcard hit is only a kernel choice: a kernel that cannot run the shape
-falls back to the default GEMM. Off by default, a no-op off ROCm, before torch 2.15, or when the user already set
-any PYTORCH_TUNABLEOP_* variable."""
+"""Opt-in ROCm TunableOp tuning reused across sequence lengths (UNSLOTH_ROCM_TUNABLEOP=1, torch >= 2.15 wildcard
+fallback): step 1 is tuned, then its token-dimension rows get '*' twins. No-op off ROCm, before 2.15, or when any
+PYTORCH_TUNABLEOP_* variable is set."""
 
 import hashlib
 import os
@@ -87,8 +80,8 @@ def wildcard_rows(results, tokens):
         dims, lds = m.groups()[1:4], m.groups()[4:7]
         if sum(d == tokens for d in dims) != 1:
             continue
-        sub = lambda xs: "_".join("*" if x == tokens else x for x in xs)
-        wild = f"{m.group(1)}_{sub(dims)}_ld_{sub(lds)}"
+        dims, lds = ("_".join("*" if x == tokens else x for x in xs) for xs in (dims, lds))
+        wild = f"{m.group(1)}_{dims}_ld_{lds}"
         if (op, wild) not in have:
             have.add((op, wild))
             out.append((op, wild, *[str(x) for x in r[2:]]))
@@ -108,7 +101,8 @@ def _shape_key(model):
             weight = getattr(module, "weight", None)
             shape = tuple(getattr(weight, "shape", ()) or ())
             if len(shape) == 2:
-                shapes.add(tuple(int(x) for x in shape))
+                # Entries are per dtype: a bf16 table cannot serve the same model trained in fp16.
+                shapes.add((*(int(x) for x in shape), str(getattr(weight, "dtype", ""))))
     except Exception:
         return "unknown"
     return hashlib.sha256(repr(sorted(shapes)).encode("utf-8")).hexdigest()[:16]
@@ -140,6 +134,11 @@ def _tokens(args, kwargs):
     return None
 
 
+def _partial(path):
+    # TunableOp appends rows while tuning: an interrupted run must not leave a table later runs load as finished.
+    return f"{path}.partial"
+
+
 def _finalize(tun, path, tokens):
     results = list(tun.get_results() or ())
     rows = list(results) + (wildcard_rows(results, tokens) if tokens else [])
@@ -149,8 +148,13 @@ def _finalize(tun, path, tokens):
         fh.write(text)
     os.replace(tmp, path)
     tun.tuning_enable(False)
+    tun.set_filename(path, False)
     tun.read_file(path)
     tun.wildcard_fallback_enable(True)
+    try:
+        os.remove(_partial(path))
+    except OSError:
+        pass
     TUNABLEOP_STATE.update(phase = "wildcard", tokens = tokens, rows = len(rows), wildcard_rows = len(rows) - len(results))
 
 
@@ -164,16 +168,16 @@ def install_tunableop(torch_module, model, environ = None):
         return None
     tun = torch_module.cuda.tunable
     os.makedirs(os.path.dirname(path), exist_ok = True)
-    # TunableOp writes its own copy at exit: point it at the same table, never the working directory.
+    # Never the default tunableop_results.csv in the working directory.
     tun.set_filename(path, False)
     tun.enable(True)
-    if os.path.isfile(path):
-        # Tuned before for these shapes: no tuning, wildcard fallback from the first step.
-        tun.tuning_enable(False)
-        tun.read_file(path)
+    tun.tuning_enable(False)
+    # read_file is False when torch rejects the table (another hipBLASLt / rocBLAS / GPU arch): retune then.
+    if os.path.isfile(path) and tun.read_file(path):
         tun.wildcard_fallback_enable(True)
         TUNABLEOP_STATE.update(phase = "cached", path = path)
         return path
+    tun.set_filename(_partial(path), False)
     tun.wildcard_fallback_enable(False)
     tun.set_max_tuning_duration(MAX_TUNING_MS)
     tun.tuning_enable(True)
