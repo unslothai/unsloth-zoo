@@ -5803,10 +5803,7 @@ def _flash_attn_takes_kv_cache_dtype(kv_cache_dtype) -> bool:
 
 
 def _fp8_kv_flashinfer_free_backend(kv_cache_dtype = "fp8"):
-    """Backend to pin for an FP8 KV cache when FlashInfer cannot be used, or None to let vLLM choose.
-
-    FLASH_ATTN when vLLM says it takes this KV dtype, else TRITON_ATTN, which reads FP8 KV natively from sm_89.
-    Below sm_89 neither does, so nothing is pinned."""
+    # FlashInfer-free pin for an FP8 KV cache; TRITON_ATTN reads FP8 KV from sm_89, nothing below does (None).
     if not _flash_attn_is_selectable():
         return None
     try:

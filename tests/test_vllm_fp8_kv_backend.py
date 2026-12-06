@@ -30,7 +30,6 @@ def _fake_cuda(monkeypatch, capability):
     monkeypatch.setattr(torch.version, "hip", None, raising = False)
 
 
-# FA's FP8 KV answer is what vLLM reports: FA3 on sm_90, FA4 on sm_100, never sm_89 or sm_12x.
 @pytest.mark.parametrize("capability, fa_takes_fp8, expected", [
     ((7, 5), False, None),
     ((8, 0), False, None),
@@ -38,8 +37,8 @@ def _fake_cuda(monkeypatch, capability):
     ((8, 9), False, "TRITON_ATTN"),
     ((9, 0), True, "FLASH_ATTN"),
     ((10, 0), True, "FLASH_ATTN"),
-    ((10, 0), False, "TRITON_ATTN"),  # sm_100 without FA4
-    ((12, 0), False, "TRITON_ATTN"),  # RTX 50xx / RTX PRO 6000: FA2 only
+    ((10, 0), False, "TRITON_ATTN"),
+    ((12, 0), False, "TRITON_ATTN"),
     ((12, 1), False, "TRITON_ATTN"),
 ])
 def test_fp8_kv_backend_by_capability(monkeypatch, capability, fa_takes_fp8, expected):
