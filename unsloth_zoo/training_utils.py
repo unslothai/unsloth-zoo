@@ -776,6 +776,12 @@ def prepare_model_for_training(
         pass
     pass
 
+    # Last, so the cache key sees final dtypes and the backward watcher a trainable parameter.
+    try:
+        from .rocm_tunableop import install_tunableop
+        install_tunableop(torch, model)
+    except Exception:
+        pass
     return model
 pass
 
