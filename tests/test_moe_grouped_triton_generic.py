@@ -30,6 +30,10 @@ needs_kernel = pytest.mark.skipif(
     not CUDA or MG.triton is None or MU._GROUPED_MM_TRITON_OP is None,
     reason = "needs CUDA, Triton and torch.library.custom_op",
 )
+# Tests that mock an NVIDIA capability and assert its row table: ROCm reads its own table, keyed by gcnArch.
+nvidia_policy = pytest.mark.skipif(
+    torch.version.hip is not None, reason = "asserts the NVIDIA arch tables, which ROCm does not read",
+)
 _ENV = ("UNSLOTH_MOE_GROUPED_TRITON", "UNSLOTH_DISABLE_MOE_TRITON", "UNSLOTH_MOE_GROUPED_TRITON_MAX_ROWS")
 
 
@@ -161,6 +165,7 @@ def test_gate_kind():
 
 
 @needs_kernel
+@nvidia_policy
 @pytest.mark.parametrize("rows_per_expert, triton_dw", [(100, True), (200, False)])
 def test_base_dw_above_limit_uses_torch(rows_per_expert, triton_dw):
     """Base dW above the "dw" limit falls back to torch._grouped_mm; forward and dX stay on Triton."""
@@ -180,6 +185,7 @@ def test_base_dw_above_limit_uses_torch(rows_per_expert, triton_dw):
 
 
 @needs_kernel
+@nvidia_policy
 @pytest.mark.parametrize("cap, E, rows_per_expert, triton_dw", [
     ((12, 0), 64, 256, True), ((12, 0), 64, 257, False),       # RTX PRO 6000, >= 64 experts: "dw" 256
     ((12, 0), 4, 64, True), ((12, 0), 4, 65, False),           # < 64 experts: "dw_few" stays 64
@@ -216,6 +222,7 @@ def test_gate_off_on_hip(monkeypatch):
 
 
 @needs_kernel
+@nvidia_policy
 def test_gate_rows_threshold_and_operands(monkeypatch):
     if MU._GROUPED_MM_TRITON_OP is None or MG.triton is None:
         pytest.skip("no custom_op / Triton")
@@ -269,6 +276,7 @@ def test_gate_rows_threshold_and_operands(monkeypatch):
 
 
 @needs_kernel
+@nvidia_policy
 def test_t4_lora_on_triton_at_training_rows(monkeypatch):
     if MU._GROUPED_MM_TRITON_OP is None or MG.triton is None:
         pytest.skip("no custom_op / Triton")
