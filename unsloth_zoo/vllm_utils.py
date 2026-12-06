@@ -8137,7 +8137,6 @@ def load_vllm(
         if ssm_dtype_message is not None:
             print(ssm_dtype_message)
 
-        # Qwen4 MoE: compat tokenizer, and on vLLM without the Qwen4 MoE architecture its config served as Qwen4Exp.
         # Not for return_args: `vllm serve` takes no hf_overrides callable.
         if not return_args:
             engine_args.update(qwen4_moe_vllm_engine_args(config, model_name, engine_args))

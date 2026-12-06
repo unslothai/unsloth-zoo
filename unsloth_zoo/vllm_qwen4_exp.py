@@ -20,9 +20,7 @@ vLLM >= 0.34 serves Qwen4Exp (Gated DeltaNet + QSA sparse attention + hyper-conn
 This module maps every vLLM tensor onto the transformers names as views of vLLM's storage, refuses what cannot
 be shared, and carries the one vLLM 0.34.0 load fix the model needs.
 
-Qwen4 MoE is the same network with the same parameter names under a new model_type. vLLM releases up to 0.34 only
-register Qwen4Exp, so for those the config is handed to vLLM as a Qwen4ExpConfig (Qwen4MoeAsQwen4ExpConfig), the
-same conversion newer vLLM does when it reads a qwen4_moe config.
+Qwen4 MoE is the same network under another model_type; vLLM without its architecture serves it as Qwen4Exp.
 """
 
 __all__ = [
@@ -54,7 +52,6 @@ pass
 
 
 def is_qwen4_exp_config(config):
-    """Qwen4Exp or Qwen4 MoE: both run as vLLM's Qwen4Exp model and share weights the same way."""
     return _qwen4_model_type(config).startswith(("qwen4_exp", "qwen4_moe"))
 pass
 
@@ -134,7 +131,6 @@ def _vllm_supported_architectures():
 pass
 
 
-# Qwen4 MoE architecture -> the Qwen4Exp class that serves it on vLLM releases without the Qwen4 MoE names.
 _QWEN4_MOE_TO_QWEN4_EXP_ARCH = {
     "Qwen4MoeForConditionalGeneration": "Qwen4ExpForConditionalGeneration",
     "Qwen4MoeForCausalLM": "Qwen4ExpForCausalLM",
@@ -149,7 +145,6 @@ pass
 
 
 def _qwen4_moe_needs_alias(config, supported = None):
-    """True when vLLM lacks the Qwen4 MoE architecture but has the Qwen4Exp class that runs it."""
     if not is_qwen4_moe_config(config): return False
     if supported is None: supported = _vllm_supported_architectures()
     if supported is None: return False
@@ -165,10 +160,8 @@ pass
 
 
 class Qwen4MoeAsQwen4ExpConfig:
-    """vLLM hf_overrides callable: a qwen4_moe config rebuilt as transformers' Qwen4ExpConfig (Qwen4ExpTextConfig for
-    a text-only checkpoint), architectures renamed to Qwen4Exp, then `overrides` applied (vLLM applies either a dict or
-    a callable, so dict overrides set elsewhere are carried here). The fields and parameter names are identical; only
-    the model_type and class names differ. A module-level class so a spawned engine core can unpickle it."""
+    """hf_overrides callable: qwen4_moe config rebuilt as Qwen4ExpConfig, then the dict `overrides` (vLLM applies a
+    dict or a callable, not both). Module level so a spawned engine core can unpickle it."""
     # All Unsloth Zoo code licensed under LGPLv3
     def __init__(self, overrides = None):
         self.overrides = dict(overrides or {})
@@ -196,9 +189,7 @@ pass
 
 
 def _qwen4_compat_tokenizer(model_name):
-    """The repo's tokenizer-compat/ folder (a standard tokenizer.json) when its root tokenizer is remote code (Qwen4's
-    tiktoken tokenizer, auto_map AutoTokenizer). vLLM loads tokenizers without trust_remote_code, so it cannot use the
-    root one. None when the root tokenizer is a standard one or there is no compat folder."""
+    """tokenizer-compat/ when the root tokenizer is remote code: vLLM loads tokenizers without trust_remote_code."""
     # All Unsloth Zoo code licensed under LGPLv3
     import json
     model_name = str(model_name)
@@ -230,9 +221,6 @@ pass
 
 
 def qwen4_moe_vllm_engine_args(config, model_name, engine_args, supported = None):
-    """Extra vLLM engine args for a Qwen4 MoE checkpoint: the compat tokenizer when the root one is remote code, and
-    on vLLM without the Qwen4 MoE architecture an hf_overrides callable that serves it as Qwen4Exp (keeping any dict
-    overrides already set). {} for other models."""
     # All Unsloth Zoo code licensed under LGPLv3
     if not is_qwen4_moe_config(config): return {}
     extra = {}
@@ -252,8 +240,7 @@ pass
 
 
 def check_vllm_supports_qwen4_exp(config, supported = None):
-    """Refuse before vLLM starts when it has no Qwen4Exp implementation (added in vLLM 0.34). Qwen4 MoE also runs
-    on vLLM's Qwen4Exp class (qwen4_moe_vllm_engine_args) when vLLM has no Qwen4 MoE architecture."""
+    """Refuse before vLLM starts when it has no Qwen4Exp implementation (added in vLLM 0.34)."""
     # All Unsloth Zoo code licensed under LGPLv3
     if supported is None: supported = _vllm_supported_architectures()
     if supported is None: return

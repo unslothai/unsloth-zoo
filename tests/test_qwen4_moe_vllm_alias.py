@@ -46,7 +46,6 @@ def test_qwen4_moe_takes_the_qwen4_exp_weight_path():
     assert q4.is_qwen4_exp_config(_cfg("qwen4_exp", "qwen4_exp_text", ("Qwen4ExpForConditionalGeneration",)))
     assert not q4.is_qwen4_moe_config(_cfg("qwen4_exp", "qwen4_exp_text", ("Qwen4ExpForConditionalGeneration",)))
     assert not q4.is_qwen4_exp_config(_cfg("qwen3_5_moe", "qwen3_5_moe_text", ("Qwen3_5MoeForConditionalGeneration",)))
-    # dense Qwen4 has no vLLM model at all
     assert not q4.is_qwen4_exp_config(_cfg("qwen4", "qwen4_text", ("Qwen4ForConditionalGeneration",)))
 
 
@@ -88,13 +87,9 @@ def test_engine_args_keep_dict_overrides_inside_the_callable(tmp_path):
     assert extra["tokenizer"] == os.path.join(repo, "tokenizer-compat")
     fn = extra["hf_overrides"]
     assert isinstance(fn, q4.Qwen4MoeAsQwen4ExpConfig) and fn.overrides == {"head_dtype": "float32"}
-    # vLLM may pickle the engine config into a spawned engine core
     assert pickle.loads(pickle.dumps(fn)).overrides == fn.overrides
-    # new vLLM: no alias, dict overrides untouched
     assert "hf_overrides" not in q4.qwen4_moe_vllm_engine_args(_cfg(), repo, {"hf_overrides": {"a": 1}}, NEW_VLLM)
-    # a caller-chosen tokenizer wins
     assert "tokenizer" not in q4.qwen4_moe_vllm_engine_args(_cfg(), repo, {"tokenizer": "/x"}, NEW_VLLM)
-    # other models: nothing
     other = _cfg("qwen3_5_moe", "qwen3_5_moe_text", ("Qwen3_5MoeForConditionalGeneration",))
     assert q4.qwen4_moe_vllm_engine_args(other, repo, {}, OLD_VLLM) == {}
     with pytest.raises(NotImplementedError):
@@ -126,7 +121,7 @@ def _tiny_qwen4_moe_dict():
 def test_config_rebuilt_as_qwen4_exp_with_the_same_fields():
     transformers = pytest.importorskip("transformers")
     if not (hasattr(transformers, "Qwen4MoeConfig") and hasattr(transformers, "Qwen4ExpConfig")):
-        pytest.skip("transformers without qwen4_moe / qwen4_exp")
+        pytest.skip(reason = "needs transformers >= 5.26 (Qwen4MoeConfig and Qwen4ExpConfig)")
     src = transformers.Qwen4MoeConfig.from_dict(_tiny_qwen4_moe_dict())
     out = q4.Qwen4MoeAsQwen4ExpConfig({"head_dtype": "float32"})(src)
     assert type(out) is transformers.Qwen4ExpConfig
@@ -138,7 +133,6 @@ def test_config_rebuilt_as_qwen4_exp_with_the_same_fields():
     same = ("hidden_size", "num_hidden_layers", "layer_types", "hc_count", "hc_lowrank", "ple_layer_ids", "num_experts",
             "indexer_budget", "indexer_compress_ratio", "rope_parameters", "vocab_size", "shared_expert_intermediate_size")
     assert {k: a[k] for k in same} == {k: b[k] for k in same}
-    # a non-qwen4_moe config only gets the dict overrides
     other_dict = _tiny_qwen4_moe_dict()
     other_dict.update(model_type = "qwen4_exp", architectures = ["Qwen4ExpForConditionalGeneration"])
     other_dict["text_config"]["model_type"], other_dict["vision_config"]["model_type"] = "qwen4_exp_text", "qwen4_exp_vision"
@@ -151,7 +145,7 @@ def test_training_and_vllm_models_have_identical_tensors():
     transformers = pytest.importorskip("transformers")
     torch = pytest.importorskip("torch")
     if not hasattr(transformers, "Qwen4MoeForConditionalGeneration"):
-        pytest.skip("transformers without qwen4_moe")
+        pytest.skip(reason = "needs transformers >= 5.26 (Qwen4MoeForConditionalGeneration)")
     src = transformers.Qwen4MoeConfig.from_dict(_tiny_qwen4_moe_dict())
     exp = q4.Qwen4MoeAsQwen4ExpConfig()(src)
     with torch.device("meta"):
