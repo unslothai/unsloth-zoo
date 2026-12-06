@@ -977,8 +977,9 @@ def _chunk():
 
 
 def staging_slot_bytes(block_bytes):
-    """One staging slot for a block: room beyond it for a staged in-place read (aligned supersets of extents)."""
-    return _round_up(block_bytes + max(_PLAN_SLACK, block_bytes // 64)) if block_bytes else 0
+    """One staging slot for a block: room beyond it for a staged in-place read (aligned supersets of extents). A plan
+    that does not fit reads the usual way, so small blocks get at most a quarter of their size."""
+    return _round_up(block_bytes + max(block_bytes // 64, min(_PLAN_SLACK, block_bytes // 4))) if block_bytes else 0
 
 
 class DiskTier:
@@ -1316,7 +1317,7 @@ def _page_cache_room(nbytes):
 _BOUNCE_BYTES = 16 << 20
 # A staged in-place fetch reads through file gaps up to this long (norms, padding) rather than issue another read.
 _PLAN_GAP = 256 << 10
-# Extra staging per slot for those aligned supersets and gaps beyond the largest block (at least).
+# Extra staging per slot for those aligned supersets and gaps (blocks over 4 MiB; smaller ones a quarter of theirs).
 _PLAN_SLACK = 1 << 20
 _BOUNCE = threading.local()
 
