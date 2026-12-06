@@ -151,9 +151,8 @@ def requires_int64_offsets(*tensors: torch.Tensor | None) -> bool:
     return False
 
 
-# Modified by Unsloth: headroom below 2**31 for int32 reverse-map offsets. The sparse-KV
-# gradient kernels walk [entry_start, entry_end) in BLOCK_M tiles (BLOCK_M <= 64) in the
-# offsets' dtype, so entry_tile + BLOCK_M - 1 must still fit; 1024 covers any tile.
+# Modified by Unsloth: sparse-KV grads form entry_tile + arange(BLOCK_M) in the offsets' dtype,
+# so int32 offsets stop a full tile (BLOCK_M <= 64) short of 2**31.
 QUERY_MAP_TILE_HEADROOM = 1024
 
 

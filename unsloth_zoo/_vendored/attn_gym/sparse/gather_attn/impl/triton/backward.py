@@ -683,8 +683,7 @@ def _index_query_map_keys(
     tl.store(sort_keys_ptr + row * TOPK + slots, tl.where(valid, indices, -1), slots < TOPK)
 
 
-# Modified by Unsloth: longest dimension torch.sort accepts on CUDA (INT_MAX up to torch 2.15),
-# and the chunk the long-row reverse map sorts at a time (bounds its int64 temporaries).
+# Modified by Unsloth: CUDA torch.sort rejects dimensions over INT_MAX; chunk bounds temporaries.
 _SORT_MAX_ELEMENTS = 2**31 - 1
 _REVERSE_MAP_CHUNK = 2**27
 
@@ -697,14 +696,8 @@ def _build_index_query_map_chunked(
     offset_dtype: torch.dtype,
     chunk: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Stable counting placement over chunks: same CSR offsets and per-block query lists.
-
-    Keys bucket as 0 (unused, negative), key + 1 (in pool), sparse_seq_len + 1 (out of pool).
-    Pass one counts buckets; pass two places each stable-sorted chunk after the entries of
-    earlier chunks, so every block lists its queries in entry order like a stable sort. Only
-    the unused and out-of-pool runs, which no kernel reads, may differ in order. Counts come
-    from searchsorted on the sorted chunk: deterministic, and no host sync.
-    """
+    """Two-pass stable counting placement: same CSR offsets and per-block query lists as a
+    stable sort. Buckets: 0 unused (negative), key + 1 in pool, sparse_seq_len + 1 out of pool."""
     batch, total = sort_keys.shape
     device = sort_keys.device
     bucket_ids = torch.arange(sparse_seq_len + 3, device=device, dtype=sort_keys.dtype)
@@ -712,7 +705,6 @@ def _build_index_query_map_chunked(
     def sorted_chunk(row, start):
         keys = row[start : start + chunk].clamp(-1, sparse_seq_len) + 1
         sorted_keys, order = torch.sort(keys, stable=True)
-        # starts[i] = entries in buckets below i; starts[-1] = chunk length.
         starts = torch.searchsorted(sorted_keys, bucket_ids)
         return sorted_keys, order, starts
 
@@ -775,8 +767,7 @@ def _build_index_query_map(
         )
     else:
         sort_keys = kv_indices.flatten(1)
-    # Modified by Unsloth: CUDA torch.sort (torch <= 2.15) refuses a sorted dimension longer
-    # than INT_MAX, which is exactly where the offsets widen, so sort such rows in chunks.
+    # Modified by Unsloth: rows past INT_MAX (where offsets widen) cannot go through torch.sort.
     if sort_keys.shape[-1] > _SORT_MAX_ELEMENTS:
         return _build_index_query_map_chunked(
             sort_keys, sparse_seq_len, topk, offset_dtype, _REVERSE_MAP_CHUNK

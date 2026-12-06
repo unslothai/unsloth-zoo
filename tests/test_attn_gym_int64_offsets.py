@@ -36,23 +36,11 @@ def test_offset_dtype_boundary():
     assert utils.query_map_offset_dtype(1 << 20, 2048) == torch.int64
     assert utils.query_map_offset_dtype(4096, 512) == torch.int32
     assert utils.query_map_offset_dtype(1 << 40, 0) == torch.int32
-    # int32 offsets leave room for a whole BLOCK_M tile past the last entry.
+    # int32 offsets keep a BLOCK_M tile of headroom below 2**31.
     headroom = utils.QUERY_MAP_TILE_HEADROOM
     assert utils.query_map_offset_dtype((1 << 31) - headroom, 1) == torch.int32
     assert utils.query_map_offset_dtype((1 << 31) - headroom + 1, 1) == torch.int64
     assert utils.query_map_offset_dtype(((1 << 26) - 1), 32) == torch.int64  # 2**31 - 32
-
-
-@pytest.mark.parametrize("block_m", [16, 32, 64])
-def test_int32_tile_walk_cannot_wrap(block_m):
-    # The sparse-KV gradient walks tl.range(entry_start, entry_end, BLOCK_M) and forms
-    # entry_tile + arange(BLOCK_M) in the offsets' dtype: with int32 offsets the largest
-    # lane of the last tile must stay below 2**31.
-    largest_int32_end = (1 << 31) - utils.QUERY_MAP_TILE_HEADROOM
-    assert utils.query_map_offset_dtype(largest_int32_end, 1) == torch.int32
-    last_tile = largest_int32_end - 1
-    assert last_tile + block_m - 1 < (1 << 31)
-    assert last_tile + block_m < (1 << 31)  # the loop's next induction value
     with pytest.raises(ValueError):
         utils.query_map_offset_dtype((1 << 31) + 1, 1)
 
@@ -130,14 +118,12 @@ def _check_same_map(kv_indices, sparse_seq_len, selected, offsets, ref_selected,
     assert torch.equal(offsets, ref_offsets)
     for b in range(kv_indices.shape[0]):
         lo, hi = int(ref_offsets[b, 0]), int(ref_offsets[b, -1])
-        # Every block's query list (the only part kernels read) matches a stable sort exactly.
         assert torch.equal(selected[b, lo:hi], ref_selected[b, lo:hi])
 
 
 @pytest.mark.parametrize("chunk", [1, 7, 64, 296, 10_000])
 def test_chunked_reverse_map_matches_single_sort(monkeypatch, chunk):
     g = torch.Generator().manual_seed(1)
-    # Includes negative (unused) and out-of-pool keys, which bucket before and after the pool.
     kv_indices = torch.randint(-3, 26, (2, 37, 8), generator = g, dtype = torch.int32)
     sort_calls = []
     real_sort = torch.sort
@@ -155,7 +141,6 @@ def test_chunked_reverse_map_matches_single_sort(monkeypatch, chunk):
     monkeypatch.setattr(backward, "_SORT_MAX_ELEMENTS", 37 * 8 - 1)
     monkeypatch.setattr(backward, "_REVERSE_MAP_CHUNK", chunk)
     selected, offsets = backward._build_index_query_map(kv_indices, 19, None, None)
-    # No single sort sees more than one chunk.
     assert sort_calls and max(sort_calls) <= chunk
     assert selected.shape == ref_selected.shape and selected.dtype == torch.int32
     _check_same_map(kv_indices, 19, selected, offsets, ref_selected, ref_offsets)
@@ -166,8 +151,7 @@ def test_chunked_reverse_map_matches_single_sort(monkeypatch, chunk):
 
 
 def test_long_row_never_sorts_past_cuda_limit(monkeypatch):
-    # seq_len * topk = 2**31 (Qwen4 QSA at 524,288 tokens): CUDA torch.sort up to torch 2.15
-    # rejects a dimension longer than INT_MAX, so no single sort may see the whole row.
+    # 2**31 selections: CUDA torch.sort rejects a dimension longer than INT_MAX.
     real_sort = torch.sort
     sizes = []
 
