@@ -74,7 +74,7 @@ def test_flat_matches_tile_and_torch(monkeypatch, flat, shape, parts, multiply, 
 
 
 @cuda
-@pytest.mark.parametrize("shape", [(6, 64, 256), (6, 33, 80)])
+@pytest.mark.parametrize("shape", [(6, 64, 256), (6, 33, 80), (6, 64, 16), (6, 1, 32)])  # K = 16 / N = 1: Triton constexpr ints
 def test_flat_token_counts_and_slices(monkeypatch, flat, shape):
     codes, scales, glob, _ = _stack(*shape, 1, False, seed = 1)
     counts = torch.tensor([3, 0, 1, 0, 0, 7], device = "cuda", dtype = torch.int32)

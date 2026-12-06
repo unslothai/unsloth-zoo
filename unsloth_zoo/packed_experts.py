@@ -151,7 +151,7 @@ if _HAS_TRITON:
         if USE_COUNTS:
             # a program inside one unrouted expert exits, as the tile kernel does. One scalar division: two would
             # be vectorised together and lose the 32-bit fast path of the 64-bit divide.
-            per_expert = SCALE_COLS.to(tl.int64) * N
+            per_expert = tl.cast(SCALE_COLS, tl.int64) * N
             first = start // per_expert
             if (tl.minimum(start + BLOCK_G, GROUPS) <= (first + 1) * per_expert) & (tl.load(counts_ptr + first) == 0):
                 return
