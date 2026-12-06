@@ -1545,11 +1545,50 @@ def _stacked_moe_lora_class(model_type):
 pass
 
 
+_STACKED_MOE_LORA_MODEL_TYPES = ("qwen3_moe", "deepseek_v2", "deepseek_v3")
+
+
+def _vllm_moe_lora_layout(config):
+    """(is_3d, gated) of the expert LoRA wrapper vLLM builds for this model, for the memory estimate.
+
+    FusedMoEWithLoRA (2D) keeps separate gate and up slices: lora_A (E, r, H) x 2 and lora_B (E, I, r) x 2, and
+    one slice of each when the activation is not gated. FusedMoE3DWithLoRA keeps one fused slice:
+    lora_A (E, r, H) and lora_B (E, 2I, r). It is used when the model class sets is_3d_moe_weight, which
+    patch_vllm_stacked_moe_lora and the Gemma-4 patch also set.
+    """
+    # All Unsloth Zoo code licensed under LGPLv3
+    text_config = getattr(config, "text_config", None) or config
+    model_type = str(getattr(text_config, "model_type", None) or getattr(config, "model_type", None) or "")
+    try:
+        import inspect
+        from vllm.lora.layers import fused_moe as vllm_fused_moe_lora
+    except Exception:
+        return False, True
+    gated = True
+    if model_type.startswith("nemotron_h"):
+        # vLLM builds a single w13 slice for non-gated MoE only once it reads is_act_and_mul.
+        try:
+            gated = "is_act_and_mul" not in inspect.getsource(vllm_fused_moe_lora.FusedMoEWithLoRA.__init__)
+        except Exception:
+            gated = True
+    if not hasattr(vllm_fused_moe_lora, "FusedMoE3DWithLoRA"): return False, gated
+    if model_type in _STACKED_MOE_LORA_MODEL_TYPES or model_type.startswith("gemma4"): return True, gated
+    try:
+        from vllm.model_executor.models.registry import ModelRegistry
+        for arch in (getattr(config, "architectures", None) or getattr(text_config, "architectures", None) or ()):
+            cls = ModelRegistry._try_load_model_cls(arch)
+            if cls is not None: return getattr(cls, "is_3d_moe_weight", False) is True, gated
+    except Exception:
+        pass
+    return False, gated
+pass
+
+
 def patch_vllm_stacked_moe_lora(config):
     """Set is_3d_moe_weight so vLLM serves the stacked expert adapter; its 2D wrapper cannot (vllm-project/vllm#41754)."""
     # All Unsloth Zoo code licensed under LGPLv3
     model_type = getattr(getattr(config, "text_config", None) or config, "model_type", None)
-    if model_type not in ("qwen3_moe", "deepseek_v2", "deepseek_v3"): return False
+    if model_type not in _STACKED_MOE_LORA_MODEL_TYPES: return False
     try:
         from vllm.lora.layers.fused_moe import FusedMoE3DWithLoRA  # noqa: F401
         cls = _stacked_moe_lora_class(model_type)
@@ -4465,6 +4504,7 @@ def approximate_vllm_memory_usage(
     max_num_batched_tokens = 8192, # chunked prefill budget; sliding-window layers keep window + 2x this
     tensor_parallel_size = 1, # per rank: 1 / tp of the weights, LoRA and KV heads
     expert_parallel_size = 1, # per rank: ceil(E / ep) routed experts and their LoRA (Unsloth's EP engine runs tp = 1)
+    moe_lora_layout = None, # (is_3d, gated) of vLLM's expert LoRA wrapper; None reads it off config and vLLM
 ):
     # All Unsloth Zoo code licensed under LGPLv3
     # Gets approximate max model length and max num sequences
@@ -4516,9 +4556,16 @@ def approximate_vllm_memory_usage(
     mlp_A  = hd * max_lora_rank * 2 + mlp_size * max_lora_rank
     mlp_B  = max_lora_rank * (mlp_size + mlp_size) + max_lora_rank * hd
     if is_moe:
-        # Stacked expert LoRA: A gate_up (E*r, H), down (E*r, I); B (2I, E*r), (H, E*r).
-        mlp_A = local_experts * max_lora_rank * (hd + moe_size)
-        mlp_B = local_experts * max_lora_rank * (moe_size + moe_size + hd)
+        # vLLM's expert LoRA buffers (see _vllm_moe_lora_layout), w13 then w2:
+        # 3D: A (E, r, H) + (E, r, I); B (E, 2I, r) + (E, H, r).
+        # 2D: the w13 A and B per gate / up slice, so gated models hold an extra (E, r, H).
+        if moe_lora_layout is None:
+            moe_lora_layout = _vllm_moe_lora_layout(config) if enable_lora else (True, True)
+        is_3d, gated = moe_lora_layout
+        w13_slices = 1 if is_3d or not gated else 2
+        w13_out = moe_size * (2 if is_3d or gated else 1)
+        mlp_A = local_experts * max_lora_rank * (hd * w13_slices + moe_size)
+        mlp_B = local_experts * max_lora_rank * (w13_out + hd)
         dense_sizes = [shared_size]
         if _config_get(config, "enable_moe_block", False):
             dense_sizes.append(_config_get(config, "intermediate_size") or 0)
@@ -7395,6 +7442,7 @@ def load_vllm(
         ),
         tensor_parallel_size = tensor_parallel_size,
         expert_parallel_size = expert_parallel_size,
+        moe_lora_layout = _vllm_moe_lora_layout(config) if enable_lora else None,
     )
 
     if draft_gb > 0:
