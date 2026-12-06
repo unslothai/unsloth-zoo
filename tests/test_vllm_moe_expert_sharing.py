@@ -371,10 +371,14 @@ def test_memory_estimate_counts_stacked_expert_lora_at_its_saved_shapes(monkeypa
         num_key_value_heads = 4, num_attention_heads = 4, num_experts = E_, moe_intermediate_size = I_,
         tie_word_embeddings = True,
     )
-    kv = lambda lora: vu.approximate_vllm_memory_usage(
-        config, max_seq_length = 512, enable_lora = lora, max_lora_rank = r,
+    # The layout is pinned: unpinned, it is read off the installed vLLM (#3395), and this config names no model.
+    kv = lambda lora, layout = (True, True): vu.approximate_vllm_memory_usage(
+        config, max_seq_length = 512, enable_lora = lora, max_lora_rank = r, moe_lora_layout = layout,
     )[3] * 1024**3
     qkvo = H_ * r * 4 + r * (H_ * 4)  # kv_size == hidden here
     experts = E_ * r * (2 * H_ + 3 * I_)
     expected = (qkvo + experts) * layers * 2  # 2 bytes per element
     assert abs((kv(False) - kv(True)) - expected) < 1e-3 * expected
+    # vLLM's 2D gated wrapper keeps separate gate and up A slices: one more E*r*H per layer.
+    expected_2d = expected + E_ * r * H_ * layers * 2
+    assert abs((kv(False) - kv(True, (False, True))) - expected_2d) < 1e-3 * expected_2d
