@@ -832,8 +832,7 @@ class _KeptSetLogprobs(torch.autograd.Function):
             cache_enabled = torch.is_autocast_cache_enabled(),
         )
         logps, lses, kept = [], [], []
-        # CSR ids for a W[ids] backward; a trainable (or tied) head gets its grad on those rows only (zero elsewhere).
-        # A trainable bias stays dense.
+        # CSR ids for a W[ids] backward (a trainable head's grad lands on those rows only); a trainable bias stays dense.
         max_density = 0.0 if _kept_set_is_compiling() else _kept_set_sparse_max_density()
         sparse = max_density > 0.0 and not ctx.needs_input_grad[2]
         for a, b in zip(bounds[:-1], bounds[1:]):
@@ -1020,8 +1019,7 @@ class _KeptSetLogprobs(torch.autograd.Function):
                         dtype = grad_logits.dtype if same_dtype else torch.float32,
                     )
                 if ids is not None:
-                    # Rows outside U get zero gradient: dW[U] += g_U^T @ x. index_put_ keeps
-                    # use_deterministic_algorithms happy; ids are unique, so one write per row.
+                    # dW[U] += g_U^T @ x, zero elsewhere; ids are unique, so one index_put_ write per row.
                     rows_at, accumulate = (ids.long(),), True
                     if grad_scale is not None:
                         update = mm_float32(grad_logits.t(), x) * grad_scale
