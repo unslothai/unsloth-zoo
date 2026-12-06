@@ -276,10 +276,16 @@ def _gather_attn_fwd_fake(
     state = []
     if needs_backward and (sliding_window_size != 0 or kv_indices.shape[-1] != 0):
         if backend == "triton":
+            # Modified by Unsloth: absolute import (transformers' custom_object_save opens relative targets as files).
+            from unsloth_zoo._vendored.attn_gym._backends.triton.utils import query_map_offset_dtype
             state = (
                 [
                     kv_indices.new_empty((batch, tokens * kv_indices.shape[2]), dtype=torch.int32),
-                    kv_indices.new_empty((batch, sparse_tokens + 1), dtype=torch.int32),
+                    # Modified by Unsloth: same offset width as _build_index_query_map.
+                    kv_indices.new_empty(
+                        (batch, sparse_tokens + 1),
+                        dtype=query_map_offset_dtype(tokens, kv_indices.shape[2]),
+                    ),
                 ]
                 if query_rope is None or query_rope.shape[-1] == 0
                 else [None, None]
