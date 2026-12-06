@@ -350,7 +350,7 @@ def _equal(a, b):
 
 def _limit_for(layers, ram_layers):
     per = _mod._Block(layers[0], {}, torch.device("cuda", torch.cuda.current_device())).nbytes()
-    return 2 * _disk._round_up(per) + per + ram_layers * per + 1024
+    return 2 * _disk.staging_slot_bytes(per) + per + ram_layers * per + 1024
 
 
 def _stripe_env(monkeypatch, tmp_path):

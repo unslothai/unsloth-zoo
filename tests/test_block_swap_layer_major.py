@@ -1981,7 +1981,7 @@ def _gpu_run(layer_major, depth, disk, steps = 2, n = 3, reentrant = True, arch 
         d._SPILL[:] = []
         per = bs._Block(layers[1], {}, torch.device("cuda", torch.cuda.current_device())).nbytes()
         # The staging ring, a block of release lag and one layer in RAM: the other four go to disk.
-        os.environ["UNSLOTH_OFFLOAD_HOST_LIMIT"] = str(2 * d._round_up(per) + per + per + 1024)
+        os.environ["UNSLOTH_OFFLOAD_HOST_LIMIT"] = str(2 * d.staging_slot_bytes(per) + per + per + 1024)
     try:
         sw = bs.BlockSwap(layers, 5, prefetch_depth = depth, placement = "spread", model = model)
     finally:
