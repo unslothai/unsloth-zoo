@@ -37,6 +37,7 @@ import warnings
 import weakref
 from collections.abc import Mapping
 from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from numbers import Integral, Real
 from typing import Any, Callable, Iterator, Literal, Sequence
@@ -2818,6 +2819,44 @@ def _queued_tokens_left(sequence) -> int:
     return len(sequence[1]) if embeds is None else int(embeds.shape[1])
 
 
+def _checked_int8_prefill(model, *args, cache, **kwargs):
+    import mlx.core as mx
+    from mlx.utils import tree_map
+    from mlx_vlm.models.cache import ArraysCache, BatchKVCache, KVCache
+    from .inference import _INT8_PREFILL_CHECKS, _int8_checks_pass
+
+    if type(cache) is not list or any(type(entry) not in (ArraysCache, BatchKVCache, KVCache)
+                                      or getattr(entry, "is_speculating", False) for entry in cache):
+        return model(*args, cache=cache, **kwargs)
+    original = tuple(cache)
+    # KV writes append past the cursor. Only recurrent caches replace the committed state.
+    state = [tree_map(lambda value: mx.array(value) if isinstance(value, mx.array) else value,
+                      vars(entry) if type(entry) is ArraysCache else
+                      {key: value for key, value in vars(entry).items() if key not in ("keys", "values")})
+             for entry in original]
+    checks = []
+    accepted = False
+    token = _INT8_PREFILL_CHECKS.set(checks)
+    try:
+        output = model(*args, cache=cache, **kwargs)
+        accepted = not checks or _int8_checks_pass(checks)
+        if accepted:
+            return output
+    finally:
+        _INT8_PREFILL_CHECKS.reset(token)
+        if not accepted:
+            cache[:] = original
+            for entry, fields in zip(original, state):
+                entry.__dict__.update(fields)
+
+    del output, checks
+    token = _INT8_PREFILL_CHECKS.set(False)
+    try:
+        return model(*args, cache=cache, **kwargs)
+    finally:
+        _INT8_PREFILL_CHECKS.reset(token)
+
+
 def _row_prefill_batch_class(base):
     """Subclass of base that prefills a row carrying _ROW_PREFILL_KEY into its own cache; mlx-vlm
     builds every cold prompt batch through its PromptProcessingBatch override seam, so this class
@@ -2846,6 +2885,8 @@ def _row_prefill_batch_class(base):
             self._unsloth_prefilled = self._unsloth_reported = 0
 
         def prompt_step(self):
+            from .inference import _INT8_PREFILL_CHECKS
+
             row = self._unsloth_row
             given = step = getattr(self, "prefill_step_size", None)
             if row is not None and step:
@@ -2858,14 +2899,17 @@ def _row_prefill_batch_class(base):
                 # Split only a chunk ending on no checkpoint: dense policies stay whole.
                 if end not in row.lengths:
                     step = min([length - done for length in row.lengths if done < length < end], default=step)
-            if step == given:
+            guarded = _INT8_PREFILL_CHECKS.get() is True
+            if guarded:
+                model = self.model
+                self.model = functools.partial(_checked_int8_prefill, model)
+            self.prefill_step_size = step
+            try:
                 processed = super().prompt_step()
-            else:
-                self.prefill_step_size = step
-                try:
-                    processed = super().prompt_step()
-                finally:
-                    self.prefill_step_size = given
+            finally:
+                self.prefill_step_size = given
+                if guarded:
+                    self.model = model
             self._unsloth_prefilled += processed
             if processed and row is not None:
                 if row.quantize is not None:
@@ -3684,7 +3728,8 @@ class _VLMBatchAdapter:
         ]
         row_processors = self._row_logits_processors([requests[index] for index in indices])
         progress = [_PromptProgress.of(requests[index]) for index in indices]
-        if any(progress):
+        from .inference import _INT8_PREFILL_CHECKS
+        if any(progress) or _INT8_PREFILL_CHECKS.get() is True:
             try:
                 _install_row_prefill_batch(self.batch_module)
             except BatchRowRefused:
@@ -3806,7 +3851,7 @@ class _VLMBatchAdapter:
             # Told a step late, as a BatchStream row is, so no step's tokens wait on the chunk it queued.
             _report_row_prefill(progress, prefilling)
             prompting = getattr(generator, "_prompt_batch", None) if progress else None
-            _, events = generator.next()
+            _, events = _next_vlm_batch(generator)
             prefilling = (prompting, getattr(generator, "_prompt_batch", None)) if progress else ()
             prompting = None
             if not events:
@@ -3891,6 +3936,19 @@ def generate_batch(
 
 # mlx-vlm flushes cache states every 50 steps and each flush idles the GPU for about a step; mlx-lm uses 256.
 _VLM_CACHE_EVAL_INTERVAL = 256
+_PACKED_DECODE_BYTES = ContextVar("packed_decode_bytes", default = None)
+
+
+def _next_vlm_batch(generator):
+    batch = getattr(generator, "_generation_batch", None)
+    resident = (1 <= len(getattr(batch, "uids", ())) <= 4 and not getattr(batch, "is_speculative", False)
+                and getattr(generator, "_prompt_batch", None) is None
+                and not getattr(generator, "_unprocessed_sequences", ()))
+    token = _PACKED_DECODE_BYTES.set(0 if resident else None)
+    try:
+        return generator.next()
+    finally:
+        _PACKED_DECODE_BYTES.reset(token)
 
 
 class _VLMCacheMaterializer:
@@ -3907,13 +3965,13 @@ class _VLMCacheMaterializer:
 
     def next(self):
         if not self.interval:
-            return self.generator.next()
+            return _next_vlm_batch(self.generator)
         import mlx.core as mx
         from mlx.utils import tree_flatten
 
         self.drain()
         before = self.generator._steps_counter
-        result = self.generator.next()
+        result = _next_vlm_batch(self.generator)
         with mx.stream(self.stream):
             step = self.generator._steps_counter
             if step != before and step % self.interval == 0:
@@ -4005,7 +4063,8 @@ class _VLMBatchSession:
         if prefill is not None:
             row_kwargs[0] = {**row_kwargs[0], _ROW_PREFILL_KEY: prefill}
         progress = request.prompt_progress
-        if progress is not None:
+        from .inference import _INT8_PREFILL_CHECKS
+        if progress is not None or _INT8_PREFILL_CHECKS.get() is True:
             try:
                 _install_row_prefill_batch(adapter.batch_module)
             except BatchRowRefused:

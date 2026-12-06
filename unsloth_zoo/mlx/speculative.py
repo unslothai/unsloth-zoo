@@ -2536,6 +2536,12 @@ class _ShortlistHead:
         """The shortlist head of a language model's output table; None leaves a table it does not cover to the full head."""
         tied = getattr(getattr(lm, "args", None), "tie_word_embeddings", False)
         table = getattr(getattr(lm, "model", None), "embed_tokens", None) if tied else getattr(lm, "lm_head", None)
+        from . import repack
+        from .inference import _sparse_head_shape
+
+        if isinstance(table, (repack.RepackedRecordLinear, repack.RepackedLinear)):
+            shape = _sparse_head_shape(table)
+            return None if shape is None else cls(table, min(shape[1], _SHORTLIST_COLUMNS), 0)
         weight, bits = getattr(table, "weight", None), getattr(table, "bits", None)
         if not isinstance(weight, mx.array) or weight.ndim != 2 or "bias" in table:
             return None
@@ -2559,7 +2565,9 @@ class _ShortlistHead:
 
     def prepare(self) -> None:
         """Build the copy, in row chunks so the table is never held dequantized whole; again if the table's weight was replaced."""
-        if self._source is self.table.weight:
+        from .repack import RepackedProjection
+
+        if isinstance(self.table, RepackedProjection) or self._source is self.table.weight:
             return
         parts = []
         for start in range(0, self.table.weight.shape[0], _SHORTLIST_CHUNK):
@@ -2572,6 +2580,21 @@ class _ShortlistHead:
         _FIRST_USE_WORK[0] += 1
 
     def _candidates(self, hidden: mx.array) -> tuple[mx.array, mx.array]:
+        from .inference import _sparse_head_candidates, _sparse_head_shape
+        from .repack import RepackedProjection
+
+        if isinstance(self.table, RepackedProjection):
+            shape = _sparse_head_shape(self.table)
+            picked = None if shape is None else _sparse_head_candidates(self.table, hidden.astype(shape[2]), shape)
+            if picked is not None:
+                ids, scores = picked
+                output = (*hidden.shape[:-1], ids.shape[-1])
+                return ids.reshape(output), scores.reshape(output)
+            scores = self.table(hidden)
+            ids = mx.argpartition(-scores, _SHORTLIST_KEEP, axis=-1)[..., :_SHORTLIST_KEEP]
+            return ids, mx.take_along_axis(scores, ids, axis=-1)
+        if self._scan is None:
+            self.prepare()
         coarse = mx.quantized_matmul(hidden[..., :self.columns], *self._scan, True, _SHORTLIST_GROUP, _SHORTLIST_BITS)
         best = mx.argpartition(-coarse, _SHORTLIST_KEEP, axis = -1)[..., :_SHORTLIST_KEEP]
         rows = self._rows(best.reshape(-1)).reshape(*best.shape, -1)
@@ -2584,7 +2607,13 @@ class _ShortlistHead:
     def logits(self, hidden: mx.array) -> mx.array:
         """The table's logits at the candidates and -inf elsewhere, for a head that takes the argmax of its vocabulary head."""
         best, exact = self._candidates(hidden)
-        dense = mx.full((*best.shape[:-1], self.table.weight.shape[0]), -mx.inf, exact.dtype)
+        from . import repack
+
+        record = repack.read_record(self.table)
+        with repack.read_repacked(self.table) as tile:
+            vocabulary = (record.shape[0] if record is not None else
+                          tile.logical_shape[0] if tile is not None else self.table.weight.shape[0])
+        dense = mx.full((*best.shape[:-1], vocabulary), -mx.inf, exact.dtype)
         return mx.put_along_axis(dense, best, exact, axis = -1)
 
 
@@ -3333,9 +3362,43 @@ class ContextDrafter:
 
 def _built(wrapper, model: nn.Module, target: nn.Module, *, lazy: bool = False, quantize: bool = False,
            fast_verify: bool | None = None, **kwargs):
-    from .inference import pin_fast_verify
+    from . import inference
+    from .repack import conversion_lock, publication_lock
 
-    pin_fast_verify(target, fast_verify)
+    language = getattr(target, "language_model", target)
+    state = vars(language)
+    with conversion_lock:
+        token = inference._DRAFTER_PINNING.set(True)
+        try:
+            pinned = inference.pin_fast_verify(target, fast_verify)
+        finally:
+            inference._DRAFTER_PINNING.reset(token)
+        with publication_lock:
+            state[inference._FAST_VERIFY_PIN] = pinned
+            state["_unsloth_drafter_leases"] = state.get("_unsloth_drafter_leases", 0) + 1
+
+    def release(owner):
+        language = owner()
+        if language is not None:
+            with publication_lock:
+                state = vars(language)
+                state["_unsloth_drafter_leases"] -= 1
+                if not state["_unsloth_drafter_leases"]:
+                    del state["_unsloth_drafter_leases"]
+                    if not state.get(inference._FAST_VERIFY_CALLER):
+                        state.pop(inference._FAST_VERIFY_PIN, None)
+
+    owner = weakref.ref(language)
+    try:
+        drafter = _build_pinned(wrapper, model, target, lazy, quantize, kwargs)
+        weakref.finalize(drafter, release, owner)
+        return drafter
+    except BaseException:
+        release(owner)
+        raise
+
+
+def _build_pinned(wrapper, model, target, lazy, quantize, kwargs):
     quantized = any(key.endswith(".scales") for key, _ in tree_flatten(model.parameters()))
     if quantize and wrapper in (MTPDrafter, ContextDrafter) and not quantized and (bits := int(os.environ.get("UNSLOTH_MLX_DRAFTER_BITS", "4"))):
         # At 4 bits these drafters accept within ~2% of bf16 at under a third of the memory, and verification keeps
@@ -3353,17 +3416,22 @@ def _built(wrapper, model: nn.Module, target: nn.Module, *, lazy: bool = False, 
     # Counted before the wrapper binds the target (a bound DFlash drafter holds its embedding and head); ``lazy``
     # factories evaluate nothing mlx-vlm's loader leaves lazy (it converts ModelOpt/compressed-tensors exports eagerly).
     weight_bytes = sum(value.nbytes for _, value in tree_flatten(model.parameters()))
-    from .inference import (fused_drafter_layers, fused_drafter_ops, lane_drafter_head, lane_drafter_projections, markov_tree_drafter,
-                            sparse_drafter, submitted_drafter_layers)
+    from .inference import (fused_drafter_layers, fused_drafter_ops, lane_drafter_head, lane_drafter_projections,
+                            markov_tree_drafter, share_drafter_vocabulary, sparse_drafter, submitted_drafter_layers)
 
     fused_drafter_ops(model)
     fused_drafter_layers(model)
     submitted_drafter_layers(model)
     # Before the wrapper binds the target, whose own projections its generation scopes manage.
-    lane_drafter_projections(model.eval())
+    model.eval()
+    if not lazy and wrapper is ContextDrafter:
+        from .repack import repack_draft
+        repack_draft(model, target)
+    lane_drafter_projections(model)
     drafter = wrapper(model, target, **kwargs)
     language = getattr(target, "language_model", target)
-    lane_drafter_head(model, getattr(target, "lm_head", None) or getattr(language, "lm_head", None))
+    if not isinstance(drafter, ContextDrafter) or not share_drafter_vocabulary(model, target):
+        lane_drafter_head(model, getattr(target, "lm_head", None) or getattr(language, "lm_head", None))
     if isinstance(drafter, ContextDrafter):
         drafter._draft = markov_tree_drafter(model, sparse_drafter(model, target, drafter._draft))
         from .inference import _MarkovTreeDrafter, _SparseDrafter, _VERIFY_GDN_MAX_ROWS, fast_verify_covers, lane_tile_rows
@@ -3541,7 +3609,7 @@ def _warm_draft_depths(drafter: ContextDrafter, prompt: list[int], hidden: mx.ar
 
 
 def warm_speculative_rounds(model) -> None:
-    from .inference import _LANE_LOW_ROWS, fast_verify_enabled, lane_tile_rows, nax
+    from .inference import _LANE_LOW_ROWS, _verify_nax_gpu, fast_verify_enabled, lane_tile_rows
 
     reference = vars(getattr(model, "language_model", model)).get("_unsloth_warm_drafter")
     drafter = reference() if reference is not None else None
@@ -3556,7 +3624,7 @@ def warm_speculative_rounds(model) -> None:
     from .generate import generation_mode
 
     trained, widest, lm, controller = drafter.trained_depth, drafter.extended_depth, engine.lm, engine.controller
-    tile, tensor_units = lane_tile_rows(model), nax._nax_gpu()
+    tile, tensor_units = 0 if drafter.sized_trees else lane_tile_rows(model), _verify_nax_gpu()
     work = lambda width: _verify_work(width, tile, drafter.sized_trees, tensor_units, _LANE_LOW_ROWS)
     with generation_mode(model, call = ("batch", "speculative")):
         prompt, cache = list(range(1, _WARM_ROUNDS_PROMPT + 1)), make_prompt_cache(lm)
@@ -3615,7 +3683,7 @@ def _dense_table(model: nn.Module) -> nn.Module:
 
 def companion_drafter(model_path: str | Path, target: nn.Module, *, lazy: bool = False, fast_verify: bool | None = None, **kwargs) -> ContextDrafter | Eagle3Drafter | AssistantDrafter | MTPDrafter | HeadDrafter:
     """A drafter from a separate DFlash, DFlash2, DSpark, EAGLE-3, Gemma 4 assistant or MTP head checkpoint, checked against ``target``,
-    which keeps ``fast_verify`` (``UNSLOTH_MLX_FAST_VERIFY`` when None) from then on."""
+    which keeps ``fast_verify`` (``UNSLOTH_MLX_FAST_VERIFY`` when None) while a drafter is alive."""
     from mlx_vlm.speculative.drafters import load_drafter, validate_drafter_compatibility
     from mlx_vlm.speculative.drafters.mtp_split import get_mtp_splitter
     from mlx_vlm.utils import get_model_path
