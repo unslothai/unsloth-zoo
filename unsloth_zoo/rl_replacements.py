@@ -819,7 +819,7 @@ def _kept_set_chunk_forward(z, chunk_index, support):
 
 
 class _KeptSetLogprobs(torch.autograd.Function):
-    # Saves only per-row stats and the kept set: CSR ids with the forward's z there (frozen head, sparse), else a
+    # Saves only per-row stats and the kept set: CSR ids with the forward's z there (sparse), else a
     # 1-bit mask and the backward recomputes the logits. The kept set is detached.
     @staticmethod
     def forward(ctx, hidden_states, lm_head, lm_head_bias, index, bounds, transforms, support, fp32_out = False):
@@ -832,9 +832,10 @@ class _KeptSetLogprobs(torch.autograd.Function):
             cache_enabled = torch.is_autocast_cache_enabled(),
         )
         logps, lses, kept = [], [], []
-        # A trainable (or tied, trainable) head needs the full grad_head: dense. Else CSR ids for a W[ids] backward.
+        # CSR ids for a W[ids] backward; a trainable (or tied) head gets its grad on those rows only (zero elsewhere).
+        # A trainable bias stays dense.
         max_density = 0.0 if _kept_set_is_compiling() else _kept_set_sparse_max_density()
-        sparse = max_density > 0.0 and not any(ctx.needs_input_grad[1:3])
+        sparse = max_density > 0.0 and not ctx.needs_input_grad[2]
         for a, b in zip(bounds[:-1], bounds[1:]):
             logits = _kept_set_logits(hidden_states[a:b], lm_head, lm_head_bias, fp32_out)
             z = _kept_set_transform(logits, *transforms)
@@ -1018,7 +1019,21 @@ class _KeptSetLogprobs(torch.autograd.Function):
                         lm_head.shape, device = device,
                         dtype = grad_logits.dtype if same_dtype else torch.float32,
                     )
-                if grad_scale is not None:
+                if ids is not None:
+                    # Rows outside U get zero gradient: dW[U] += g_U^T @ x. index_put_ keeps
+                    # use_deterministic_algorithms happy; ids are unique, so one write per row.
+                    rows_at = (ids.long(),)
+                    if grad_scale is not None:
+                        grad_head.index_put_(rows_at, mm_float32(grad_logits.t(), x) * grad_scale, accumulate = True)
+                    elif grad_head.dtype == grad_logits.dtype:
+                        # One rounding per chunk, as the dense addmm_.
+                        grad_head.index_put_(rows_at, torch.addmm(grad_head[rows_at], grad_logits.t(), x))
+                    elif half_to_float32:
+                        grad_head.index_put_(rows_at, mm_float32(grad_logits.t(), x), accumulate = True)
+                    else:
+                        grad_head.index_put_(rows_at, grad_logits.t() @ x, accumulate = True)
+                    del rows_at
+                elif grad_scale is not None:
                     grad_head.add_(mm_float32(grad_logits.t(), x) * grad_scale)
                 elif grad_head.dtype == grad_logits.dtype:
                     grad_head.addmm_(grad_logits.t(), x)

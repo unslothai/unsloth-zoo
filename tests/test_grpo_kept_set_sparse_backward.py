@@ -48,9 +48,10 @@ def _inputs(rows = (3, 37), seed = 0, bias = False):
     return hidden, head, index, b
 
 
-def _oracle(hidden, head, index, temperature, top_k, top_p, min_p, softcap, bias = None, excluded = None):
+def _oracle(hidden, head, index, temperature, top_k, top_p, min_p, softcap, bias = None, excluded = None,
+            head_grad = False):
     h = hidden.detach().double().requires_grad_(True)
-    w = head.detach().double()
+    w = head.detach().double().requires_grad_(head_grad)
     z = torch.nn.functional.linear(h.reshape(-1, H), w, None if bias is None else bias.double())
     if softcap:
         z = softcap * torch.tanh(z / softcap)
@@ -71,6 +72,8 @@ def _oracle(hidden, head, index, temperature, top_k, top_p, min_p, softcap, bias
         kept[torch.arange(rows), idx] = True
     lse = torch.logsumexp(z.masked_fill(~kept, float("-inf")), dim = -1)
     logp = z.gather(-1, idx[:, None]).squeeze(-1) - lse
+    if head_grad:
+        return logp.reshape(tuple(index.shape)), kept, h, w
     return logp.reshape(tuple(index.shape)), kept, h
 
 
@@ -159,28 +162,75 @@ def test_singleton_kept_sets_have_zero_gradient(monkeypatch):
     assert out.abs().max() == 0 and g.abs().max() == 0
 
 
-def test_trainable_head_stays_dense_and_bit_equal(monkeypatch):
+@pytest.mark.parametrize("temperature, top_k, top_p, min_p, softcap", CASES)
+def test_trainable_head_sparse_matches_dense_and_float64(monkeypatch, temperature, top_k, top_p, min_p, softcap):
+    # A trainable head takes the W[U] backward too: dW is g_U^T @ x on the union rows, zero elsewhere.
     hidden, head, index, _ = _inputs(seed = 9)
-    args = (hidden, head, index, 0.7, 64, 0.95, 0.0, 0.0)
-    _, gd, wd, _, _ = _run(monkeypatch, "dense", *args, head_grad = True)
-    _, gs, ws, cs, _ = _run(monkeypatch, "sparse_full", *args, head_grad = True)
-    assert cs["kept_set_sparse_bwd"] == 0 and cs["kept_set_dense_bwd"] > 0
-    assert torch.equal(gs, gd) and torch.equal(ws, wd)
+    args = (hidden, head, index, temperature, top_k, top_p, min_p, softcap)
+    out_d, gd, wd, cd, weights = _run(monkeypatch, "dense", *args, head_grad = True)
+    out_s, gs, ws, cs, _ = _run(monkeypatch, "sparse_full", *args, head_grad = True)
+    assert cd["kept_set_sparse_bwd"] == 0 and cd["kept_set_dense_bwd"] > 0
+    if top_k > 0 or top_p < 0.99:
+        assert cs["kept_set_sparse_bwd"] > 0 and cs["kept_set_dense_bwd"] == 0
+    else:
+        assert cs["kept_set_sparse_bwd"] == 0 and torch.equal(gs, gd) and torch.equal(ws, wd)
+    assert torch.equal(out_d, out_s)
+    ref, kept, h64, w64 = _oracle(*args, head_grad = True)
+    (ref * weights.double()).sum().backward()
+    for got_d, got_s, want in ((gd, gs, h64.grad), (wd, ws, w64.grad)):
+        torch.testing.assert_close(got_d.double(), want, atol = 2e-5, rtol = 1e-4)
+        torch.testing.assert_close(got_s.double(), want, atol = 2e-5, rtol = 1e-4)
+        err_dense = (got_d.double() - want).abs().max().item()
+        err_sparse = (got_s.double() - want).abs().max().item()
+        assert err_sparse <= 1.25 * err_dense + 1e-7, (err_sparse, err_dense)
+        torch.testing.assert_close(got_s, got_d, atol = 1e-6, rtol = 1e-6)
+    # Rows outside every kept set get exactly zero.
+    untouched = ~kept.any(0)
+    assert untouched.any() or top_k == 0
+    assert ws[untouched].abs().max() == 0 if untouched.any() else True
 
 
-def test_tied_head_stays_dense(monkeypatch):
-    # A tied embedding / head that trains is one leaf: needs_input_grad on the head forces the dense branch.
+def test_trainable_head_bf16_autocast_matches_dense(monkeypatch):
+    # 16-bit head grad: the W[U] rows take one addmm rounding per chunk, as the dense addmm_.
+    hidden, head, index, _ = _inputs(seed = 11)
+    outs = {}
+    for mode in ("dense", "sparse_full"):
+        monkeypatch.setenv("UNSLOTH_GRPO_KEPT_SET_SPARSE", "0" if mode == "dense" else "1")
+        monkeypatch.setenv("UNSLOTH_GRPO_KEPT_SET_SPARSE_MAX_DENSITY", "1.0")
+        h = hidden.to(torch.bfloat16).requires_grad_(True)
+        w = head.to(torch.bfloat16).requires_grad_(True)
+        before = rr._GRPO_TRUNCATED_SUPPORT_STATS.get("kept_set_sparse_bwd", 0)
+        with torch.autocast("cpu", dtype = torch.bfloat16):
+            out = rr.grpo_chunked_hidden_states_logprobs(h, w, index, 3, 0.0, 0.0, 0.0, 0.8,
+                                                         support_top_k = 16, support_top_p = 0.9)
+        out.float().sum().backward()
+        sparse_calls = rr._GRPO_TRUNCATED_SUPPORT_STATS.get("kept_set_sparse_bwd", 0) - before
+        assert sparse_calls == (0 if mode == "dense" else 3)
+        assert w.grad.dtype == torch.bfloat16
+        outs[mode] = (out.detach(), h.grad.float(), w.grad.float())
+    assert torch.equal(outs["dense"][0], outs["sparse_full"][0])
+    torch.testing.assert_close(outs["sparse_full"][1], outs["dense"][1], atol = 1e-2, rtol = 1e-2)
+    torch.testing.assert_close(outs["sparse_full"][2], outs["dense"][2], atol = 1e-2, rtol = 1e-2)
+
+
+def test_tied_head_takes_the_sparse_backward(monkeypatch):
+    # A tied embedding / head that trains is one leaf: its grad is the dense grad, from the W[U] backward.
     hidden, head, index, _ = _inputs(seed = 10)
-    emb = torch.nn.Embedding(V, H)
-    with torch.no_grad():
-        emb.weight.copy_(head)
-    monkeypatch.delenv("UNSLOTH_GRPO_KEPT_SET_SPARSE", raising = False)
-    before = rr._GRPO_TRUNCATED_SUPPORT_STATS.get("kept_set_sparse_bwd", 0)
-    h = hidden.clone().requires_grad_(True)
-    out = rr.grpo_chunked_hidden_states_logprobs(h, emb.weight, index, 3, 0.0, 0.0, 0.0, 1.0, support_top_k = 8)
-    out.sum().backward()
-    assert rr._GRPO_TRUNCATED_SUPPORT_STATS.get("kept_set_sparse_bwd", 0) == before
-    assert emb.weight.grad is not None and emb.weight.grad.abs().sum() > 0
+    grads = {}
+    for mode in ("dense", "sparse"):
+        monkeypatch.setenv("UNSLOTH_GRPO_KEPT_SET_SPARSE", "0" if mode == "dense" else "1")
+        emb = torch.nn.Embedding(V, H)
+        with torch.no_grad():
+            emb.weight.copy_(head)
+        before = rr._GRPO_TRUNCATED_SUPPORT_STATS.get("kept_set_sparse_bwd", 0)
+        h = hidden.clone().requires_grad_(True)
+        out = rr.grpo_chunked_hidden_states_logprobs(h, emb.weight, index, 3, 0.0, 0.0, 0.0, 1.0, support_top_k = 8)
+        (out.sum() + emb(index).sum()).backward()
+        sparse_calls = rr._GRPO_TRUNCATED_SUPPORT_STATS.get("kept_set_sparse_bwd", 0) - before
+        assert sparse_calls == (0 if mode == "dense" else 3)
+        grads[mode] = (h.grad, emb.weight.grad)
+    torch.testing.assert_close(grads["sparse"][0], grads["dense"][0], atol = 1e-6, rtol = 1e-6)
+    torch.testing.assert_close(grads["sparse"][1], grads["dense"][1], atol = 1e-6, rtol = 1e-6)
 
 
 def test_csr_saves_less_than_the_bit_mask():
