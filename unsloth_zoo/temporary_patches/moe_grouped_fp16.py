@@ -848,7 +848,7 @@ _GENERIC_SELF_CHECKED = {}
 
 
 def _self_check_generic(device):
-    """Forward, dX and dW vs fp64 (bf16, fp16, transposed weight, empty expert, tails); raises on mismatch."""
+    """Forward, dX, dW, LoRA fold and accumulate vs fp64 (bf16, fp16, transposed weight, empty expert, tails)."""
     g = torch.Generator(device = "cpu").manual_seed(0)
     E, N, K = 4, 40, 24
     counts = torch.tensor([5, 0, 19, 3], dtype = torch.int32, device = device)
@@ -862,12 +862,26 @@ def _self_check_generic(device):
     ref_y = torch.einsum("mk,mnk->mn", x.double(), w64)
     ref_dx = torch.einsum("mn,mnk->mk", dy.double(), w64)
     ref_dw = torch.stack([x.double()[e_of == e].T @ dy.double()[e_of == e] for e in range(E)])
+    # moe_lora_fold's second K segment: scale * t @ lora_w[e] in the same accumulator.
+    rank, scale = 8, 0.5
+    t = torch.randn(M, rank, generator = g).to(device)
+    lora_w = (torch.randn(E, rank, N, generator = g) * 0.1).to(device)
+    ref_lora = scale * torch.einsum("mr,mrn->mn", t.double(), lora_w.double()[e_of])
     for dtype, tol in ((torch.bfloat16, 2e-2), (torch.float16, 4e-3)):
         w = w_nk.to(dtype)
         y = generic_grouped_mm(x.to(dtype), w.transpose(-2, -1), offsets).double()
         dx = generic_grouped_mm(dy.to(dtype), w, offsets).double()
         dw = generic_grouped_wgrad(x.to(dtype), dy.to(dtype), offsets, E).double()
-        for name, got, ref in (("forward", y, ref_y), ("dX", dx, ref_dx), ("dW", dw, ref_dw)):
+        fold = generic_grouped_mm_lora(
+            x.to(dtype), w.transpose(-2, -1), offsets, t.to(dtype), lora_w.to(dtype), scale
+        ).double()
+        base = y.to(dtype)
+        acc = torch.empty_like(base)
+        generic_lora_accumulate_(acc, t.to(dtype), lora_w.to(dtype), offsets, scale, base = base)
+        for name, got, ref in (
+            ("forward", y, ref_y), ("dX", dx, ref_dx), ("dW", dw, ref_dw),
+            ("LoRA fold", fold, ref_y + ref_lora), ("LoRA accumulate", acc.double(), ref_y + ref_lora),
+        ):
             if got.shape != ref.shape or not torch.isfinite(got).all() or \
                     (got - ref).abs().max().item() > tol * max(ref.abs().max().item(), 1.0):
                 raise RuntimeError(
@@ -892,7 +906,7 @@ def triton_grouped_available(device) -> bool:
     key = device.index
     ok = _GENERIC_SELF_CHECKED.get(key)
     if ok is None:
-        saved = dict(CALLS), dict(GENERIC_CALLS)
+        saved = dict(CALLS), dict(GENERIC_CALLS), dict(LORA_CALLS)
         try:
             with torch.cuda.device(device):
                 _self_check_generic(device)
@@ -911,5 +925,6 @@ def triton_grouped_available(device) -> bool:
             # The self-check's own launches are not engagement.
             CALLS.update(saved[0])
             GENERIC_CALLS.update(saved[1])
+            LORA_CALLS.update(saved[2])
         _GENERIC_SELF_CHECKED[key] = ok
     return ok

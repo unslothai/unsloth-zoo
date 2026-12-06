@@ -26,7 +26,7 @@ from unsloth_zoo.temporary_patches import moe_utils as MU
 
 CUDA = torch.cuda.is_available()
 needs_kernel = pytest.mark.skipif(
-    not CUDA or MG.triton is None or torch.version.hip is not None or MU._GROUPED_MM_TRITON_OP is None,
+    not CUDA or MG.triton is None or MU._GROUPED_MM_TRITON_OP is None,
     reason = "needs CUDA, Triton and torch.library.custom_op",
 )
 _ENV = ("UNSLOTH_MOE_GROUPED_TRITON", "UNSLOTH_DISABLE_MOE_TRITON", "UNSLOTH_MOE_GROUPED_TRITON_MAX_ROWS",
