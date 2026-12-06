@@ -321,7 +321,7 @@ def _layer_bytes(layers):
 def _limit_for(layers, ram_layers):
     """A host limit that holds the disk tier's staging ring plus `ram_layers` swapped layers."""
     per = _layer_bytes(layers)
-    return 2 * _disk._round_up(per) + per + ram_layers * per + 1024
+    return 2 * _disk.staging_slot_bytes(per) + per + ram_layers * per + 1024
 
 
 @_cuda
