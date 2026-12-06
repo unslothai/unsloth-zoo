@@ -141,18 +141,23 @@ def test_reverse_cumsum_has_no_cancellation_next_to_a_spike():
         out["gate"] = rel(o, rev(-torch.nn.functional.softplus(g.double())))
         # Partial last chunk (T not a multiple of BT): the reversed loads start in the masked tail.
         T2 = 40
+        torch.manual_seed(0)
         s2 = torch.randn(1, T2, H)
         o = torch.empty_like(s2)
         jit(C.chunk_local_cumsum_scalar_kernel)[(1, H)](
             s2, o, None, None, None, T2, H = H, BT = BT, REVERSE = True, HAS_SCALE = False, IS_VARLEN = False,
             HEAD_FIRST = False)
-        out["partial"] = (o.double() - rev(s2)).abs().max().item()
+        # Scaled by the largest sum: the reverse sums reach about 28, where 1e-5 absolute is 2-3 fp32 ulps (CI saw
+        # 1.1e-5 on a correct kernel). A masked-tail bug is off by about the size of the values themselves.
+        ref = rev(s2)
+        out["partial"] = ((o.double() - ref).abs().max() / ref.abs().max()).item()
         g2 = torch.randn(1, T2, H)
         o = torch.empty_like(g2)
         jit(G.gdn_gate_chunk_cumsum_scalar_kernel)[(1, H)](
             g2, torch.zeros(H), None, o, None, None, None, T2, H = H, BT = BT, REVERSE = True, HAS_BIAS = False,
             HAS_SCALE = False, IS_VARLEN = False)
-        out["gate_partial"] = (o.double() - rev(-torch.nn.functional.softplus(g2.double()))).abs().max().item()
+        ref = rev(-torch.nn.functional.softplus(g2.double()))
+        out["gate_partial"] = ((o.double() - ref).abs().max() / ref.abs().max()).item()
         print("RESULT", json.dumps(out))
         """
     )
