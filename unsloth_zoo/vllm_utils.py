@@ -10705,12 +10705,8 @@ def install_merged_rollout_engine_wrapper(llm):
 pass
 
 
-# load_lora(path) after save_lora(path), as the GRPO notebooks do: when the folder holds exactly the model's live
-# adapter, serve it from the folded weights (as GRPO rollouts do) instead of vLLM LoRA, whose per-layer LoRA kernels
-# make each decode step 2-2.5x slower. The request remembers the folder stamp and the adapter versions; if either
-# changes before generate, the call uses an ordinary vLLM LoRA request for the folder, so it always serves the file.
-# The adapter fingerprint is each LoRA parameter's identity, storage and in-place version counter (optimizer steps
-# bump it), plus each layer's scaling, which the fold reads and PEFT set_scale changes.
+# load_lora(path) of a folder holding exactly the live adapter is served from the fold instead of vLLM LoRA.
+# If the folder stamp or the adapter fingerprint changes before generate, the call falls back to a vLLM LoRA request.
 _SAVED_ADAPTER_MATCH = {}
 
 
@@ -10729,7 +10725,6 @@ pass
 
 
 def _saved_adapter_stamp(save_directory):
-    """(mtime, size, inode) of the saved adapter files, or None when there is no safetensors adapter."""
     # All Unsloth Zoo code licensed under LGPLv3
     stamp = []
     for name in ("adapter_model.safetensors", "adapter_config.json"):
@@ -10757,8 +10752,7 @@ pass
 
 
 def _saved_adapter_matches_live(model, save_directory):
-    """True when the folder holds the live adapter: same scaling config, same keys, and every saved tensor equal
-    to the live one cast to the saved dtype (save_lora casts to the model dtype)."""
+    """save_lora casts to the model dtype, so live tensors are compared after the same cast."""
     # All Unsloth Zoo code licensed under LGPLv3
     def norm(value):
         return None if value in (None, False, {}, []) else value
@@ -10768,7 +10762,7 @@ def _saved_adapter_matches_live(model, save_directory):
         saved_config = get_peft_config(save_directory)
         for field in ("r", "lora_alpha", "use_rslora", "use_dora", "rank_pattern", "alpha_pattern"):
             if norm(saved_config.get(field, None)) != norm(getattr(live_config, field, None)): return False
-        # The fold uses each layer's scaling, so it must be the one the saved config gives.
+        # set_scale changes the scaling the fold reads without touching peft_config.
         for module in model.modules():
             scaling = getattr(module, "scaling", None)
             if not hasattr(module, "lora_A") or not isinstance(scaling, dict) or adapter not in scaling: continue
@@ -10789,7 +10783,6 @@ pass
 
 
 def _saved_adapter_merged_request(model, save_directory, lora_request_id):
-    """A merged-weight request for load_lora(path) when the folder holds the live adapter, else None."""
     # All Unsloth Zoo code licensed under LGPLv3
     if not isinstance(save_directory, (str, os.PathLike)) or not isinstance(model, torch.nn.Module): return None
     if not getattr(getattr(model, "vllm_engine", None), "_unsloth_merged_rollout_wrapped", False): return None
@@ -10815,10 +10808,8 @@ pass
 
 
 def _saved_adapter_refresh(request):
-    """The request to run: unchanged, or a vLLM LoRA request for the folder when it or the live adapter changed."""
     # All Unsloth Zoo code licensed under LGPLv3
     if isinstance(request, (list, tuple)):
-        # Shallow: a per-prompt lora_request list; prompt lists are skipped without a deep walk.
         if not any(isinstance(x, _SavedAdapterMergedRequest) for x in request): return request
         fresh = [_saved_adapter_refresh(x) for x in request]
         return request if all(a is b for a, b in zip(fresh, request)) else type(request)(fresh)
