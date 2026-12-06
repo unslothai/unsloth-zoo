@@ -8023,9 +8023,9 @@ def _taped_update(native, with_states):
     def gated_delta_update(q, k, v, a, b, A_log, dt_bias, state = None, mask = None, use_kernel = True,
                            state_steps = None, cache = None, cache_index = 1):
         tapes, length = getattr(_VERIFY_STATE, "tapes", None), q.shape[1]
-        # A two-step block's replay costs about what its one per-step state did, and stock commits an entry
-        # state of another batch size for rows retaining nothing.
-        if (tapes is None or cache is None or state is not None or state_steps is not None or length < 3
+        # A one-step block's only per-step state is its final one, and stock commits an entry state of another
+        # batch size for rows retaining nothing.
+        if (tapes is None or cache is None or state is not None or state_steps is not None or length < 2
                 or getattr(cache, "history_capacity", 0) != length
                 or getattr(cache[cache_index], "shape", q.shape)[0] != q.shape[0]):
             return native(q, k, v, a, b, A_log, dt_bias, state = state, mask = mask, use_kernel = use_kernel,
@@ -8781,7 +8781,7 @@ def _tree_attention(queries, keys, values, scale, tree):
 def _verify_gdn_fits(layer, inputs, mask, cache):
     """Whether the fused block can take this unmasked block, before its projections run."""
     length = inputs.shape[1]
-    return (3 <= length <= _VERIFY_GDN_MAX_ROWS and cache is not None
+    return (2 <= length <= _VERIFY_GDN_MAX_ROWS and cache is not None
             and getattr(cache, "history_capacity", 0) == length and _gdn_block_fits(layer, inputs, mask, cache))
 
 
@@ -13836,7 +13836,7 @@ def _settle_verify_gdn(model, verifier, shapes):
     caches = sys.modules.get("mlx_vlm.models.cache")
     served = {id(layer) for _, owner in model.named_modules() if vars(owner).get("_unsloth_verify_scopes")
               for _, layer in owner.named_modules()}
-    transactions, widths = sys.modules.get("mlx_vlm.speculative.cache_state"), range(3, _VERIFY_GDN_MAX_ROWS + 1)
+    transactions, widths = sys.modules.get("mlx_vlm.speculative.cache_state"), range(2, _VERIFY_GDN_MAX_ROWS + 1)
     if caches is None or transactions is None or not hasattr(type(verifier), "_unsloth_verify_native"):
         return
     outer = getattr(_VERIFY_STATE, "serving", False), getattr(_VERIFY_STATE, "tapes", None)

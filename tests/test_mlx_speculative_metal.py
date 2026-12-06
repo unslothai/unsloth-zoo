@@ -1606,7 +1606,7 @@ def _verify_call(lm, cache, block):
     return run, lm(block, cache = run, speculative_verify = True, **_captured(lm))
 
 
-@pytest.mark.parametrize("width", [3, 5])
+@pytest.mark.parametrize("width", [2, 5])
 def test_a_taped_verify_block_commits_what_stock_commits_for_every_row(qwen_4bit, monkeypatch, width):
     from mlx_vlm.models.cache import make_prompt_cache
     from unsloth_zoo.mlx import inference
@@ -1637,7 +1637,7 @@ def test_a_taped_verify_block_commits_what_stock_commits_for_every_row(qwen_4bit
             out.gdn_states.commit(width + 1)
         out.gdn_states.commit(iter(keeps[0]))
         assert _same(native[0], _state(out, run))
-        run, out = _verify_call(lm, cache, block[:, :2])
+        run, out = _verify_call(lm, cache, block[:, :1])
         assert "_unsloth_tapes" not in vars(out.gdn_states)
         out.gdn_states.abort()
         assert all(_same(expected, _verified(lm, cache, block, keep)) for keep, expected in zip(keeps, native))
@@ -1796,13 +1796,13 @@ def test_warm_inference_builds_the_pipeline_a_verify_block_launches(qwen_4bit, q
     monkeypatch.setattr(model, "_unsloth_speculates", True, raising = False)
     inference.warm_inference(model)
     with inference.exact_speculative_verify(model):
-        widths = range(3, inference._VERIFY_GDN_MAX_ROWS + 1)
+        widths = range(2, inference._VERIFY_GDN_MAX_ROWS + 1)
         assert sorted(key[0] for key in inference._VERIFY_GDN_VERDICTS) == list(widths)
         assert all(inference._VERIFY_GDN_VERDICTS.values()) and set(launched) == warmed
         assert sorted((key[0], key[-2]) for key in inference._VERIFY_GDN_FOLDS) == [(a, b) for a in widths for b in widths]
         assert not any(key[-1] for key in inference._VERIFY_GDN_FOLDS)
         assert all(inference._VERIFY_GDN_FOLDS.values())
-        for width in (3, 8):
+        for width in (2, 3, 8):
             launched.clear()
             work = inference.first_use_work()
             _verified(model.language_model, cache, mx.array([ids[0][24 : 24 + width]]), 0)
@@ -1857,7 +1857,7 @@ def test_warm_inference_builds_the_pipeline_a_verify_block_launches(qwen_4bit, q
     inference.warm_inference(qwen4[0])
     assert {entry[-2:] for entry in launched} == {(True, True)}
     settled = {key[0]: verdict for key, verdict in inference._VERIFY_GDN_VERDICTS.items() if key[-2]}
-    assert sorted(settled) == list(range(3, inference._VERIFY_GDN_MAX_ROWS + 1)) and all(settled.values())
+    assert sorted(settled) == list(range(2, inference._VERIFY_GDN_MAX_ROWS + 1)) and all(settled.values())
 
 
 def test_the_fused_verify_block_takes_gpu_blocks_only(qwen_4bit):
@@ -1865,8 +1865,8 @@ def test_the_fused_verify_block_takes_gpu_blocks_only(qwen_4bit):
     model, _, _ = qwen_4bit
     lm = model.language_model
     layer = next(layer.linear_attn for layer in lm.model.layers if layer.is_linear)
-    cache = type("Window", (), {"history_capacity": 3, "__getitem__": lambda self, index: None})()
-    inputs = mx.zeros((1, 3, lm.args.hidden_size), mx.bfloat16)
+    cache = type("Window", (), {"history_capacity": 2, "__getitem__": lambda self, index: None})()
+    inputs = mx.zeros((1, 2, lm.args.hidden_size), mx.bfloat16)
     assert _verify_gdn_fits(layer, inputs, None, cache)
     device = mx.default_device()
     mx.set_default_device(mx.cpu)
@@ -1876,7 +1876,7 @@ def test_the_fused_verify_block_takes_gpu_blocks_only(qwen_4bit):
         mx.set_default_device(device)
 
 
-@pytest.mark.parametrize("length", [3, 9])
+@pytest.mark.parametrize("length", [2, 9])
 @pytest.mark.parametrize("gate", [None, "sigmoid", "silu"])  # Qwen3.5's, or qwen4_exp's L2 q/k norm with either gate
 def test_the_fused_verify_block_matches_the_verifiers_ops_with_grouped_value_heads(length, gate):
     import mlx.nn as nn
