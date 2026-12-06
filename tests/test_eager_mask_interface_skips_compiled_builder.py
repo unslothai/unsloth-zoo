@@ -17,10 +17,9 @@
 """A `_unsloth_eager_mask_builder` mask interface skips the compiled builder: no graph break, same mask."""
 import pytest
 import torch
-import transformers.masking_utils as masking_utils
 from torch._dynamo.utils import counters
 
-from unsloth_zoo.temporary_patches.misc import patch_transformers_masks
+masking_utils = pytest.importorskip("transformers.masking_utils")
 
 MARKED, PLAIN = "unsloth_test_eager_mask_marked", "unsloth_test_eager_mask_plain"
 
@@ -43,6 +42,7 @@ _marked._unsloth_eager_mask_builder = True
 
 @pytest.fixture(scope = "module")
 def patched():
+    from unsloth_zoo.temporary_patches.misc import patch_transformers_masks
     patch_transformers_masks()
     masking_utils.AttentionMaskInterface.register(MARKED, _marked)
     masking_utils.AttentionMaskInterface.register(PLAIN, _plain)
