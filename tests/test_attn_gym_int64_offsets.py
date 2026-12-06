@@ -23,7 +23,8 @@ import pytest
 import torch
 
 triton = pytest.importorskip("triton")
-if not hasattr(triton, "constexpr_function"):
+# Version, not hasattr: unsloth_zoo's Triton stub (MLX / no-GPU hosts, reports 3.0.0) answers any attribute.
+if tuple(int(x) for x in triton.__version__.split(".")[:2]) < (3, 5):
     pytest.skip("vendored gather_attn needs Triton >= 3.5 (triton.constexpr_function)", allow_module_level = True)
 
 from unsloth_zoo._vendored.attn_gym._backends.triton import utils # noqa: E402
