@@ -918,10 +918,13 @@ class _KeptSetLogprobs(torch.autograd.Function):
                 width = ids.numel()
                 # W[U] (+ its cast) and the R x |U| buffers must cost less than the R x V buffers they replace:
                 # a short chunk under a wide head can pass the density cutoff and still gather more than that.
-                head_bytes = width * lm_head.shape[1] * lm_head.element_size()
-                if lm_head.dtype != logits_dtype and not ctx.fp32_out:
-                    head_bytes += width * lm_head.shape[1] * torch.empty((), dtype = logits_dtype).element_size()
-                per_logit = z_vals.element_size() + 1 + torch.empty((), dtype = logits_dtype).element_size() \
+                logit_size = torch.empty((), dtype = logits_dtype).element_size()
+                head_bytes = 0
+                if need_hidden:
+                    head_bytes = width * lm_head.shape[1] * lm_head.element_size()
+                    if lm_head.dtype != logits_dtype and not ctx.fp32_out:
+                        head_bytes += width * lm_head.shape[1] * logit_size
+                per_logit = z_vals.element_size() + 1 + logit_size \
                     + (raw_vals.element_size() if raw_vals is not None else 0)
                 if width > ctx.max_density * ctx.vocab or head_bytes + rows * width * per_logit > rows * ctx.vocab * per_logit:
                     # Full width, from the saved z: no logits GEMM, the dense dh GEMM.
@@ -993,10 +996,12 @@ class _KeptSetLogprobs(torch.autograd.Function):
                 grad_logits = grad_z.to(logits_dtype)
             del grad_z
             if ids is not None:
-                # Gathered only now, after the probability / derivative buffers are gone.
-                head = lm_head.index_select(0, ids.long())
-                if head.dtype != grad_logits.dtype:
-                    head = head.to(grad_logits.dtype)
+                # Gathered only now, after the probability / derivative buffers are gone, and only for dh.
+                head = None
+                if need_hidden:
+                    head = lm_head.index_select(0, ids.long())
+                    if head.dtype != grad_logits.dtype:
+                        head = head.to(grad_logits.dtype)
                 half_to_float32 = grad_logits.dtype == torch.float16
             elif head is None:
                 head = lm_head if lm_head.dtype == grad_logits.dtype else lm_head.to(grad_logits.dtype)
@@ -1010,6 +1015,8 @@ class _KeptSetLogprobs(torch.autograd.Function):
                     grad_chunk = grad_logits @ head
                 grad_hidden[a:b] = grad_chunk.to(device = hidden_states.device, dtype = hidden_states.dtype)
                 del grad_chunk
+            if ids is not None:
+                head = None
             if need_head:
                 x = chunk_hidden_states.to(device = device, dtype = grad_logits.dtype)
                 if grad_head is None:
@@ -1019,20 +1026,29 @@ class _KeptSetLogprobs(torch.autograd.Function):
                         dtype = grad_logits.dtype if same_dtype else torch.float32,
                     )
                 if ids is not None:
-                    # dW[U] += g_U^T @ x, zero elsewhere; ids are unique, so one index_put_ write per row.
-                    rows_at, accumulate = (ids.long(),), True
-                    if grad_scale is not None:
-                        update = mm_float32(grad_logits.t(), x) * grad_scale
-                    elif grad_head.dtype == grad_logits.dtype:
-                        # One rounding per chunk, as the dense addmm_.
-                        update, accumulate = torch.addmm(grad_head[rows_at], grad_logits.t(), x), False
-                    elif half_to_float32:
-                        update = mm_float32(grad_logits.t(), x)
-                    else:
-                        # float32 grad_head of a float32 head under 16-bit autocast: index_put_ does not promote.
-                        update = (grad_logits.t() @ x).to(grad_head.dtype)
-                    grad_head.index_put_(rows_at, update, accumulate = accumulate)
-                    del rows_at, update
+                    # dW[U] += g_U^T @ x, zero elsewhere, in place on gathered row blocks; ids are unique, so one
+                    # index_put_ write per row. A block holds at most the R x (V - |U|) logit gradients the dense
+                    # backward keeps on top of this one. Autocast off: a backward under autocast would downcast.
+                    width, hidden_size = ids.numel(), x.shape[1]
+                    upcast = grad_head.dtype != grad_logits.dtype or grad_scale is not None
+                    per_id = hidden_size * grad_head.element_size() + (rows * grad_head.element_size() if upcast else 0)
+                    room = rows * (ctx.vocab - width) * grad_logits.element_size()
+                    block = max(1, min(width, room // per_id))
+                    x_head = x.to(grad_head.dtype)
+                    with torch.autocast(device_type = device.type, enabled = False):
+                        for start in range(0, width, block):
+                            rows_at = (ids[start : start + block].long(),)
+                            g_t = grad_logits[:, start : start + block].t()
+                            if upcast:
+                                g_t = g_t.to(grad_head.dtype)
+                                if grad_scale is not None:
+                                    g_t = g_t * grad_scale
+                            update = grad_head[rows_at]
+                            # One rounding per chunk, as the dense addmm_; a 16-bit gradient upcasts exactly.
+                            update.addmm_(g_t, x_head)
+                            grad_head.index_put_(rows_at, update)
+                            del rows_at, g_t, update
+                    del x_head
                 elif grad_scale is not None:
                     grad_head.add_(mm_float32(grad_logits.t(), x) * grad_scale)
                 elif grad_head.dtype == grad_logits.dtype:
@@ -1045,8 +1061,6 @@ class _KeptSetLogprobs(torch.autograd.Function):
                 # A trainable bias forces the packed (dense) route in forward.
                 grad_bias.add_(grad_logits.to(torch.float32).sum(0) * (1.0 if grad_scale is None else grad_scale))
             del grad_logits
-            if ids is not None:
-                head = None
         if need_head:
             grad_head = grad_head.to(lm_head.dtype)
         if need_bias:

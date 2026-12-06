@@ -400,3 +400,86 @@ def test_retain_graph_backward_runs_twice(monkeypatch, mode):
     (g1,) = torch.autograd.grad(loss, h, retain_graph = True)
     (g2,) = torch.autograd.grad(loss, h)
     assert torch.equal(g1, g2)
+
+
+@pytest.mark.parametrize("head_dtype, autocast_dtype, fp32_head, autocast_forward", [
+    (torch.bfloat16, torch.bfloat16, "1", True),   # fp32 lm_head copy, backward under bf16 autocast
+    (torch.float32, torch.bfloat16, "0", False),   # only the backward under autocast
+    (torch.float32, torch.float16, "0", True),     # float16 autocast, float32 head
+])
+def test_trainable_head_backward_under_autocast(monkeypatch, head_dtype, autocast_dtype, fp32_head, autocast_forward):
+    # A backward inside an active autocast must not downcast the head-gradient GEMM (index_put_ needs equal dtypes).
+    hidden, head, index, _ = _inputs(seed = 31)
+    monkeypatch.setenv("UNSLOTH_VLLM_FP32_LM_HEAD", fp32_head)
+    monkeypatch.setenv("UNSLOTH_GRPO_KEPT_SET_SPARSE_MAX_DENSITY", "1.0")
+    grads = {}
+    for mode in ("dense", "sparse_full"):
+        monkeypatch.setenv("UNSLOTH_GRPO_KEPT_SET_SPARSE", "0" if mode == "dense" else "1")
+        h = hidden.to(head_dtype).requires_grad_(True)
+        w = head.to(head_dtype).requires_grad_(True)
+        before = rr._GRPO_TRUNCATED_SUPPORT_STATS.get("kept_set_sparse_bwd", 0)
+        with torch.autocast("cpu", dtype = autocast_dtype, enabled = autocast_forward):
+            out = rr.grpo_chunked_hidden_states_logprobs(h, w, index, 3, 0.0, 0.0, 0.0, 0.8, support_top_k = 16)
+        with torch.autocast("cpu", dtype = autocast_dtype):
+            out.float().sum().backward()
+        sparse_calls = rr._GRPO_TRUNCATED_SUPPORT_STATS.get("kept_set_sparse_bwd", 0) - before
+        assert sparse_calls == (0 if mode == "dense" else 3)
+        assert w.grad.dtype == head_dtype
+        grads[mode] = w.grad.float()
+    torch.testing.assert_close(grads["sparse_full"], grads["dense"], atol = 1e-2, rtol = 1e-2)
+
+
+class _NewBytesPeak(torch.utils._python_dispatch.TorchDispatchMode):
+    # Peak bytes of storages first produced inside the mode (inputs and saved tensors are not counted).
+    def __init__(self):
+        super().__init__()
+        self.inputs, self.tracked, self.live, self.peak = set(), {}, 0, 0
+
+    def __torch_dispatch__(self, func, types, args = (), kwargs = None):
+        import weakref
+        for a in args:
+            if torch.is_tensor(a) and a.untyped_storage().data_ptr() not in self.tracked:
+                self.inputs.add(a.untyped_storage().data_ptr())
+        out = func(*args, **(kwargs or {}))
+        for t in (out if isinstance(out, (tuple, list)) else (out,)):
+            if not torch.is_tensor(t):
+                continue
+            storage = t.untyped_storage()
+            key, size = storage.data_ptr(), storage.nbytes()
+            if key == 0 or size == 0 or key in self.inputs or key in self.tracked:
+                continue
+            self.tracked[key] = size
+            self.live += size
+            self.peak = max(self.peak, self.live)
+            weakref.finalize(storage, self._free, key)
+        return out
+
+    def _free(self, key):
+        self.live -= self.tracked.pop(key, 0)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_trainable_head_peak_not_above_dense(monkeypatch, dtype):
+    # A union of ~1/6 of a wide head: W[U] gradient rows go in blocks no larger than the R x (V - |U|) logit
+    # gradients the dense backward holds, so the sparse peak stays at the dense one.
+    g = torch.Generator().manual_seed(33)
+    Vw, Hw, rows = 9497, 256, 28
+    hidden = torch.randn(1, rows, Hw, generator = g).to(dtype)
+    head = (torch.randn(Vw, Hw, generator = g) * 0.5).to(dtype)
+    index = torch.randint(0, Vw, (1, rows), generator = g)
+    monkeypatch.delenv("UNSLOTH_GRPO_KEPT_SET_SPARSE_MAX_DENSITY", raising = False)
+    peaks, grads = {}, {}
+    for mode in ("dense", "sparse"):
+        monkeypatch.setenv("UNSLOTH_GRPO_KEPT_SET_SPARSE", "0" if mode == "dense" else "1")
+        h = hidden.clone().requires_grad_(True)
+        w = head.clone().requires_grad_(True)
+        before = rr._GRPO_TRUNCATED_SUPPORT_STATS.get("kept_set_sparse_bwd", 0)
+        out = rr.grpo_kept_set_logprobs(h, w, index, chunks = 1, support_top_k = 64)
+        loss = out.sum()
+        with _NewBytesPeak() as tracker:
+            loss.backward()
+        assert rr._GRPO_TRUNCATED_SUPPORT_STATS.get("kept_set_sparse_bwd", 0) - before == (mode == "sparse")
+        peaks[mode], grads[mode] = tracker.peak, w.grad.float()
+    # Slack: the float32 copy of the chunk's hidden states.
+    assert peaks["sparse"] <= peaks["dense"] + rows * Hw * 4 + 4096, peaks
+    torch.testing.assert_close(grads["sparse"], grads["dense"], atol = 1e-2 if dtype == torch.bfloat16 else 1e-5, rtol = 1e-3)
