@@ -2663,7 +2663,7 @@ def clef_training_network(
 
 
 def _decoder_for_training(pipeline, full_finetuning, r, lora_alpha, target_modules, **lora):
-    from .loader import FastMLXModel, _lora_name_matches_target, _mlx_language_layers
+    from .loader import FastMLXModel, _freeze_integer_leaves, _lora_name_matches_target, _mlx_language_layers
     from .utils import _get_text_model, describe_output_head
 
     if full_finetuning and any(path.endswith(".scales") for path, _ in tree_flatten(pipeline.model.parameters())):
@@ -2687,6 +2687,7 @@ def _decoder_for_training(pipeline, full_finetuning, r, lora_alpha, target_modul
         # Only what a text prompt reaches: a trainable weight without a gradient would still decay.
         pipeline.model.freeze()
         _get_text_model(pipeline.model).unfreeze()
+        _freeze_integer_leaves(pipeline.model)
         output = describe_output_head(pipeline.model)
         if output.status != "tied":
             # The head reads the output embedding without training it.
