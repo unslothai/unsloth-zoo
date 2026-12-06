@@ -1682,6 +1682,7 @@ def _qwen4_rows(rows, dtype = mx.bfloat16):
 
 _needs_stream = pytest.mark.skipif(decode._qwen4_stream_kernels() is None, reason = "requires the pinned stream plan")
 _needs_fast_hc = pytest.mark.skipif(decode._qwen4_fast_hc_kernel() is None, reason = "requires Fast Verify's fused read")
+_needs_wide_hc = pytest.mark.skipif(decode._qwen4_wide_hc_kernels() is None, reason = "requires wide Fast Verify HC")
 
 
 def _stream_read(dtype = mx.bfloat16, combine = True, lowrank = 160, hidden_size = 2560, down = (4, 32), up = None, inject = None, quant = None):
@@ -2170,3 +2171,89 @@ def test_fast_qwen4_hc_unexpected_inputs_keep_native(monkeypatch, shape, dtype):
     forward = SimpleNamespace(_unsloth_qwen4_fast_hc_native = lambda *a: "native")
     monkeypatch.setattr(decode._VERIFY_STATE, "lane", True, raising = False)
     assert decode._qwen4_fast_hc_read(forward, module, mx.zeros(shape, dtype)) == "native"
+
+
+@_needs_qwen4
+@_needs_wide_hc
+@pytest.mark.parametrize("spec", [
+    dict(hidden_size = 2560, lowrank = 320, down = (4, 32), up = (4, 32), inject = (4, 32)),
+    dict(hidden_size = 2560, lowrank = 320, down = (8, 64), up = (8, 64), inject = (8, 64)),
+    dict(hidden_size = 2048, lowrank = 384, down = (4, 64), up = (8, 128), inject = (4, 64)),
+    dict(hidden_size = 2560, lowrank = 320, down = (3, 64), up = (5, 64), inject = (3, 64)),
+    dict(hidden_size = 2560, lowrank = 320, down = (2, 32), up = (6, 64), inject = (2, 32)),
+])
+@pytest.mark.parametrize("combine,fold,rows", [(True, False, 6), (True, True, 8), (True, True, 10), (True, False, 16), (False, False, 10)])
+def test_fast_qwen4_hc_wide_rows_fold_and_reverse(spec, combine, fold, rows, monkeypatch):
+    mx.random.seed(409); module = _stream_read(combine = combine, **spec); hidden = spec["hidden_size"]
+    x = mx.random.normal((1, rows, 4 * hidden)).astype(mx.bfloat16)
+    branch, weights = [mx.random.normal((1, rows, w)).astype(x.dtype) for w in (hidden, 4)]
+    monkeypatch.setattr(decode, "_QWEN4_FAST_HC_VERDICTS", {})
+    monkeypatch.setattr(decode.nax, "_nax_gpu", lambda: rows < 10)
+    with decode.fused_qwen4_decode(module, _modules = [("mlp_hyper_connection", module)]):
+        plan = decode._qwen4_fast_hc_plan(module); assert plan is not None
+        folded = (branch, weights, x) if fold else None
+        got, rev = plan(x, folded), plan(x[:, ::-1], tuple(t[:, ::-1] for t in folded) if fold else None)
+        expected_hidden = qwen4.Qwen4ExpBatchInvariantForward._inject(branch, x, weights) if fold else x
+        normed = decode._qwen4_hc_norm(expected_hidden, module.hc_norm.weight, hidden, module.hc_norm.eps)
+        fp32 = lambda p, t: mx.quantized_matmul(t.astype(mx.float32), p.weight, p.scales.astype(mx.float32), p.biases.astype(mx.float32), transpose = True, group_size = p.group_size, bits = p.bits)
+        mixed = (mx.sigmoid(fp32(module.input_mix_weight_up, nn.silu(fp32(module.input_mix_weight_down, normed) / 4).astype(x.dtype))) * normed.astype(mx.float32)).reshape(1, rows, 4, hidden).mean(axis = 2)
+        gm, rm = (got[0], rev[0]) if combine else (got, rev)
+        assert bool(mx.all(mx.isfinite(gm)).item()) and bool(mx.all(mx.isfinite(rm)).item())
+        assert bool(mx.allclose(gm.astype(mx.float32), mixed, atol = 0.015, rtol = 0.02).item())
+        assert bool(mx.allclose(rm[:, ::-1].astype(mx.float32), gm.astype(mx.float32), atol = 0.015, rtol = 0.02).item())
+        assert not bool(mx.array_equal(gm[:, 0], gm[:, -1]).item()) and not bool(mx.array_equal(gm[:, 1], gm[:, -2]).item())
+        if combine:
+            _equal(got[1], expected_hidden); _equal(rev[1][:, ::-1], got[1]); _equal(rev[2][:, ::-1], got[2])
+            assert bool(mx.allclose(got[2].astype(mx.float32), 2 * mx.sigmoid(fp32(module.block_inject_weight, normed) / 4), atol = 0.008, rtol = 0.008).item())
+            assert bool(mx.all((got[2] >= 0) & (got[2] <= 2)).item())
+
+
+@_needs_qwen4
+@_needs_wide_hc
+def test_fast_qwen4_hc_wide_crossover_and_gating(monkeypatch):
+    mx.random.seed(410); module = _stream_read(lowrank = 320); forward = qwen4._QWEN4_BATCH_INVARIANT_FORWARD
+    module.input_mix_weight_down._unsloth_lane_verify_scopes = 1; modules = [("mlp_hyper_connection", module)]
+    monkeypatch.setattr(decode, "_QWEN4_FAST_HC_VERDICTS", {}); monkeypatch.setattr(decode, "_fast_verify_held", lambda m: True)
+    real_norm, real_up = decode._qwen4_wide_hc_kernels(); calls = []
+    spy_up = lambda **kw: (calls.append(dict(kw["template"])["ROWS_TOTAL"]), real_up(**kw))[1]
+    monkeypatch.setattr(decode, "_qwen4_wide_hc_kernels", lambda: (real_norm, spy_up))
+    with decode.fused_qwen4_decode(module, _modules = modules):
+        with monkeypatch.context() as p:
+            p.setattr(decode.nax, "_nax_gpu", lambda: True); p.setattr(decode, "_qwen4_fast_hc_kernel", lambda: None)
+            with decode.fast_qwen4_hc(module, _modules = modules):
+                orig = module._unsloth_qwen4_fast_hc_plan; assert (orig._min_rows, orig._max_rows) == (6, 16)
+                entered = []; spy = lambda x, f: (entered.append(x.size // x.shape[-1]), orig(x, f))[1]
+                spy._min_rows, spy._max_rows = orig._min_rows, orig._max_rows; vars(module)["_unsloth_qwen4_fast_hc_plan"] = spy
+                p.setattr(decode._VERIFY_STATE, "lane", False, raising = False)
+                forward._hyper_connection(module, mx.random.normal((1, 8, 10240)).astype(mx.bfloat16))
+                p.setattr(decode._VERIFY_STATE, "lane", True, raising = False)
+                for n in (5, 17): forward._hyper_connection(module, mx.random.normal((1, n, 10240)).astype(mx.bfloat16))
+                assert entered == [] and calls == []
+                for n in (6, 16): forward._hyper_connection(module, mx.random.normal((1, n, 10240)).astype(mx.bfloat16))
+                assert entered == [6, 16] and calls == [6, 16]
+            p.setattr(decode, "_qwen4_wide_hc_kernels", lambda: None); assert decode._qwen4_fast_hc_plan(module) is None
+        calls.clear()
+        with monkeypatch.context() as p:
+            p.setattr(decode.nax, "_nax_gpu", lambda: False)
+            if decode._qwen4_fast_hc_kernel() is not None:
+                with decode.fast_qwen4_hc(module, _modules = modules):
+                    assert (module._unsloth_qwen4_fast_hc_plan._min_rows, module._unsloth_qwen4_fast_hc_plan._max_rows) == (1, 16)
+                    p.setattr(decode._VERIFY_STATE, "lane", True, raising = False)
+                    forward._hyper_connection(module, mx.random.normal((1, 9, 10240)).astype(mx.bfloat16))
+                    assert calls == []
+                    x2 = mx.random.normal((2, 5, 10240)).astype(mx.bfloat16); got2 = forward._hyper_connection(module, x2)
+                    assert calls == [10] and got2[0].shape == (2, 5, 2560)
+                    _equal(got2[0].reshape(1, 10, 2560), forward._hyper_connection(module, x2.reshape(1, 10, 10240))[0])
+        for bad in (float("nan"), -1.0, 3.0):
+            with monkeypatch.context() as p:
+                p.setattr(decode, "_QWEN4_FAST_HC_VERDICTS", {}); p.setattr(decode.nax, "_nax_gpu", lambda: True)
+                p.setattr(decode, "_qwen4_fast_hc_kernel", lambda: None); hits = [0]
+                fail_up = lambda **kw: (hits.__setitem__(0, hits[0] + 1), [mx.full(s, bad, d) for s, d in zip(kw["output_shapes"], kw["output_dtypes"])])[1]
+                p.setattr(decode, "_qwen4_wide_hc_kernels", lambda: (real_norm, fail_up))
+                plan = decode._qwen4_fast_hc_plan(module); x6 = mx.zeros((1, 6, 10240), mx.bfloat16)
+                assert plan(x6, None) is None and plan(x6, None) is None and hits[0] == 1 and list(decode._QWEN4_FAST_HC_VERDICTS.values()) == [False]
+    big = _stream_read(lowrank = 896, down = (8, 64), up = (8, 64), inject = (8, 64))
+    with decode.fused_qwen4_decode(big, _modules = [("hc", big)]):
+        with monkeypatch.context() as p:
+            p.setattr(decode.nax, "_nax_gpu", lambda: True); p.setattr(decode, "_qwen4_fast_hc_kernel", lambda: None)
+            assert decode._qwen4_fast_hc_plan(big) is None

@@ -2497,6 +2497,166 @@ def _qwen4_fast_hc_down(reuse):
 
 
 _QWEN4_FAST_HC_VERDICTS = {}
+_QWEN4_FAST_HC_MAX_ROWS = 16
+_QWEN4_FAST_HC_WIDE_MIN_NAX = 6
+_QWEN4_FAST_HC_WIDE_MIN_SIMD = 10
+
+
+@functools.cache
+def _qwen4_wide_hc_kernels():
+    if _qwen4_stream_kernels() is None:
+        return None
+    try:
+        seen = set()
+        _inline("mlx/backend/metal/kernels/utils.h", seen)
+        deq = _inline("mlx/backend/metal/kernels/quantized.h", seen, "dequantize", "QuantizedBlockLoader")
+        norm_inj = mx.fast.metal_kernel(
+            name = "unsloth_qwen4_fast_hc_norm_inj",
+            input_names = ["x", "branch", "weights", "w", "inv_n", "eps", "wi", "si", "bi"],
+            output_names = ["normed", "inj_parts", "hidden"],
+            header = _qwen4_stream_header(), compile_options = _QWEN4_SAFE_MATH,
+            source = "#pragma clang fp contract(off) reassociate(off)\n" + """
+    const uint row = threadgroup_position_in_grid.z;
+    const uint stream = threadgroup_position_in_grid.y;
+    const uint t = thread_index_in_threadgroup, lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    constexpr int K = STREAMS * G;
+    threadgroup T xs[G];
+    threadgroup float part[32];
+    x += row * K + stream * G;
+    w += stream * G;
+    if (t < 32) part[t] = 0.0f;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint c = sg; c < G / 128; c += 8) {
+        float s = 0.0f;
+        for (uint i = 0; i < 4; ++i) {
+            const uint k = (c * 32 + lane) * 4 + i;
+            const T h = FOLD ? T(x[k] + T(branch[row * G + k] * weights[row * STREAMS + stream])) : x[k];
+            const float v = float(h);
+            s = v * v + s;
+        }
+        s = simd_sum(s);
+        if (lane == 0) part[c] = s;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv = metal::precise::rsqrt(simd_sum(part[lane]) * inv_n + eps);
+    for (uint k = t; k < G; k += 256) {
+        const T h = FOLD ? T(x[k] + T(branch[row * G + k] * weights[row * STREAMS + stream])) : x[k];
+        const T nv = T((float(h) * inv) * (1.0f + float(w[k])));
+        xs[k] = nv;
+        normed[row * K + stream * G + k] = nv;
+        if (FOLD) hidden[row * K + stream * G + k] = h;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (INJECT && sg < STREAMS) {
+        constexpr int PF = get_pack_factor<IBITS, 32>();
+        constexpr int BP = get_bytes_per_pack<IBITS, 32>();
+        constexpr int VPT = PF * (IBITS == 2 ? 1 : 2), BLOCK = VPT * 32;
+        float result = 0.0f;
+        thread float xt[VPT];
+        for (int base = 0; base < G; base += BLOCK) {
+            const float sum = load_vector_tg<T, float, VPT, IBITS>(xs + base + lane * VPT, xt);
+            const int e = stream * G + base;
+            const device uint8_t* wp = (const device uint8_t*)wi + sg * K * BP / PF + (e + lane * VPT) * BP / PF;
+            const int qi = sg * (K / IGS) + e / IGS + lane / (IGS / VPT);
+            result += qdot<float, VPT, IBITS>(wp, xt, float(si[qi]), float(bi[qi]), sum);
+        }
+        result = simd_sum(result);
+        if (lane == 0) inj_parts[(row * STREAMS + stream) * STREAMS + sg] = result;
+    }
+""")
+        up_mat = mx.fast.metal_kernel(
+            name = "unsloth_qwen4_fast_hc_up_mat",
+            input_names = ["down_out", "inj_parts", "normed", "wu", "su", "bu"],
+            output_names = ["out", "inj"],
+            header = deq + "\n#include <metal_simdgroup_matrix>\n",
+            source = """
+    const uint bcnt = (uint)ROWS_TOTAL;
+    constexpr int THREADS = NSG * 32;
+    constexpr int B_PAD = 8 * BM;
+    const uint t = thread_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    threadgroup T act[B_PAD * K];
+    threadgroup T wtile[NSG * 8 * 32];
+    threadgroup float otile[NSG * 64];
+
+    for (uint idx = t; idx < bcnt * K; idx += THREADS) {
+        const float a = float(down_out[idx]) * (1.0f / float(STREAMS));
+        act[idx] = T(a / (1.0f + fast::exp(-a)));
+    }
+    for (uint idx = bcnt * K + t; idx < B_PAD * K; idx += THREADS) act[idx] = T(0);
+    if (INJECT && threadgroup_position_in_grid.x == 0 && t < bcnt * STREAMS) {
+        const uint lb = t / STREAMS, s_out = t % STREAMS;
+        float sum = 0.0f;
+        #pragma unroll
+        for (int s = 0; s < STREAMS; ++s) sum += inj_parts[(lb * STREAMS + s) * STREAMS + s_out];
+        inj[lb * STREAMS + s_out] = T(2.0f / (1.0f + fast::exp(-sum * (1.0f / float(STREAMS)))));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint h = sg % STREAMS;
+    const uint mg = sg / STREAMS;
+    const uint feat0 = (threadgroup_position_in_grid.x * (NSG / STREAMS) + mg) * 8;
+    const uint out_row0 = h * G + feat0;
+    constexpr int W_ROW_BYTES = K * BITS / 8;
+    constexpr int G_ROW = K / GS;
+    const uint w_r = lane & 7;
+    const uint w_c = lane >> 3;
+    threadgroup T* wt = wtile + sg * 256;
+
+    simdgroup_matrix<float, 8, 8> acc[BM];
+    #pragma unroll
+    for (int bm = 0; bm < BM; ++bm) acc[bm] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    for (int k0 = 0; k0 < K; k0 += 32) {
+        const uint row = out_row0 + w_r;
+        const int kc = k0 + w_c * 8;
+        const int g = kc / GS;
+        float dq[8];
+        dequantize<float, 8, BITS>((const device uint8_t*)wu + row * W_ROW_BYTES + kc * BITS / 8,
+                                   float(su[row * G_ROW + g]), float(bu[row * G_ROW + g]), dq);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) wt[w_r * 32 + w_c * 8 + i] = T(dq[i]);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (int kk = 0; kk < 32; kk += 8) {
+            simdgroup_matrix<T, 8, 8> mb;
+            simdgroup_load(mb, wt + kk, 32, ulong2(0, 0), true);
+            #pragma unroll
+            for (int bm = 0; bm < BM; ++bm) {
+                simdgroup_matrix<T, 8, 8> ma;
+                simdgroup_load(ma, act + bm * 8 * K + k0 + kk, K);
+                simdgroup_multiply_accumulate(acc[bm], ma, mb, acc[bm]);
+            }
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    #pragma unroll
+    for (int bm = 0; bm < BM; ++bm) {
+        simdgroup_store(acc[bm], otile + sg * 64, 8);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (h == 0) {
+            const uint base_b = bm * 8;
+            const uint rows_here = bcnt > base_b ? min((uint)8, bcnt - base_b) : 0;
+            for (uint idx = lane; idx < rows_here * 8; idx += 32) {
+                const uint lb = idx >> 3, lf = idx & 7;
+                float total = 0.0f;
+                #pragma unroll
+                for (uint s = 0; s < STREAMS; ++s) {
+                    const float uval = otile[(mg * STREAMS + s) * 64 + idx];
+                    total += float(normed[((base_b + lb) * STREAMS + s) * G + feat0 + lf]) / (1.0f + fast::exp(-uval));
+                }
+                out[(base_b + lb) * G + feat0 + lf] = T(total * (1.0f / float(STREAMS)));
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+""")
+        return norm_inj, up_mat
+    except (AttributeError, OSError, RuntimeError, TypeError, ValueError) as error:
+        _unless_failed_buffer(error)
+        return None
 
 
 @functools.cache
@@ -2587,57 +2747,83 @@ def _qwen4_fast_hc_plan(module):
             or up.biases.shape != up.scales.shape
             or inject and (not _qwen4_inject_qmv(projection, streams, streams * g, mx.bfloat16)
                            or projection.scales.shape != (streams, streams * g // projection.group_size)
-                           or projection.biases.shape != projection.scales.shape)
-            or _qwen4_fast_hc_kernel() is None):
+                           or projection.biases.shape != projection.scales.shape)):
         return None
     pf = _values_per_thread("affine", up.bits, False)
     step = pf * 2 if lr % (pf * 2) == 0 and up.group_size % (pf * 2) == 0 else pf
     out, threads = 64, 320
-    if lr % step or up.group_size % step or (g * streams) % out:
-        return None
     pieces = lr // step
-    if pieces * (out + 1) * 4 + lr * 2 + out * 4 > 32768:
+    mix = _qwen4_fast_hc_kernel()
+    norm_down = {1: _qwen4_fast_hc_down(1), 2: _qwen4_fast_hc_down(2), 4: _qwen4_fast_hc_down(4)} if mix is not None else None
+    narrow = (mix is not None and all(kernel is not None for kernel in norm_down.values())
+              and not (lr % step or up.group_size % step or (g * streams) % out)
+              and pieces * (out + 1) * 4 + lr * 2 + out * 4 <= 32768)
+    wide = (_qwen4_wide_hc_kernels() if lr % 32 == 0 and 32 * lr + 6144 <= 32768 else None)
+    if not narrow and wide is None:
         return None
+    wide_min = _QWEN4_FAST_HC_WIDE_MIN_NAX if nax._nax_gpu() else _QWEN4_FAST_HC_WIDE_MIN_SIMD
     unused = mx.zeros((8,), mx.bfloat16)
+    unused_f32 = mx.zeros((8,), mx.float32)
     constants = [_qwen4_scalar(1.0 / g, mx.float32), _qwen4_scalar(module.hc_norm.eps, mx.float32)]
     base_template = [("T", mx.bfloat16), ("G", g), ("STREAMS", streams), ("LR", lr), ("INJECT", inject)]
     down_quant = (down.bits, down.group_size)
     up_quant = (up.bits, up.group_size)
     inj_quant = (projection.bits, projection.group_size) if inject else None
     key = (g, streams, lr, down_quant, up_quant, inj_quant)
-
-    mix = _qwen4_fast_hc_kernel()
-    norm_down = {1: _qwen4_fast_hc_down(1), 2: _qwen4_fast_hc_down(2), 4: _qwen4_fast_hc_down(4)}
-    if any(kernel is None for kernel in norm_down.values()):
-        return None
-    down_template = [*base_template, ("BITS", down.bits), ("GS", down.group_size),
-                     ("IBITS", inj_quant[0] if inject else 4), ("IGS", inj_quant[1] if inject else 32)]
+    ibits, igs = (inj_quant[0], inj_quant[1]) if inject else (4, 32)
+    down_template = [*base_template, ("BITS", down.bits), ("GS", down.group_size), ("IBITS", ibits), ("IGS", igs)]
     up_template = [*base_template, ("BITS", up.bits), ("GS", up.group_size),
                    ("STEP", step), ("OUT", out), ("THREADS", threads)]
+    wide_norm_template = [("T", mx.bfloat16), ("G", g), ("STREAMS", streams),
+                          ("INJECT", inject), ("IBITS", ibits), ("IGS", igs)]
+    wide_up_template = [("T", mx.bfloat16), ("G", g), ("STREAMS", streams), ("K", lr),
+                        ("GS", up.group_size), ("BITS", up.bits), ("INJECT", inject), ("NSG", 8)]
     tiles = (g * streams) // out
 
     def launch(x, folded):
         rows = x.size // x.shape[-1]
-        verdict_key = (*key, rows, folded is not None)
+        use_wide = wide is not None and wide_min <= rows <= _QWEN4_FAST_HC_MAX_ROWS
+        if not use_wide and (not narrow or rows > 9):
+            return None
+        verdict_key = (*key, rows, folded is not None, use_wide)
         if _QWEN4_FAST_HC_VERDICTS.get(verdict_key) is False:
             return None
         n, d, u = module.hc_norm, module.input_mix_weight_down, module.input_mix_weight_up
         branch, weights, hidden = folded or (unused, unused, x)
-        reuse = 4 if rows > 4 else 2 if rows >= 3 else 1
-        row_template = [] if reuse == 1 else [("NSG", 8), ("THREADS", 256), ("ROWS", reuse)]
-        normed, parts, h = norm_down[reuse](
-            inputs = [hidden, branch, weights, n.weight, *constants, d.weight, d.scales, d.biases,
-                      *((projection.weight, projection.scales, projection.biases) if inject else (unused,) * 3)],
-            template = [*down_template, *row_template, ("FOLD", folded is not None), ("N", x.dtype)],
-            grid = (256, streams * (lr // (8 * reuse) + inject), rows), threadgroup = (256, 1, 1),
-            output_shapes = [x.shape, (rows, streams, lr + streams), x.shape if folded else (1,)],
-            output_dtypes = [x.dtype, mx.float32, x.dtype])
-        mixed, injection = mix(
-            inputs = [parts, normed, u.weight, u.scales, u.biases],
-            template = up_template, grid = (threads * tiles, rows, 1),
-            threadgroup = (threads, 1, 1), output_shapes = [(*x.shape[:-1], g),
-                                                             (*x.shape[:-1], streams) if inject else (1,)],
-            output_dtypes = [x.dtype] * 2)
+        if use_wide:
+            norm_inj, up_mat = wide
+            bm = 2 if rows > 8 else 1
+            normed, inj_parts, h = norm_inj(
+                inputs = [hidden, branch, weights, n.weight, *constants,
+                          *((projection.weight, projection.scales, projection.biases) if inject else (unused,) * 3)],
+                template = [*wide_norm_template, ("FOLD", folded is not None)],
+                grid = (256, streams, rows), threadgroup = (256, 1, 1),
+                output_shapes = [x.shape, (rows, streams, streams) if inject else (1,), x.shape if folded else (1,)],
+                output_dtypes = [x.dtype, mx.float32, x.dtype])
+            down_out = mx.quantized_matmul(
+                normed, d.weight, d.scales, d.biases, transpose = True, group_size = d.group_size, bits = d.bits)
+            mixed, injection = up_mat(
+                inputs = [down_out, inj_parts if inject else unused_f32, normed, u.weight, u.scales, u.biases],
+                template = [*wide_up_template, ("BM", bm), ("ROWS_TOTAL", rows)],
+                grid = (256 * (g // 16), 1, 1), threadgroup = (256, 1, 1),
+                output_shapes = [(*x.shape[:-1], g), (*x.shape[:-1], streams) if inject else (1,)],
+                output_dtypes = [x.dtype] * 2)
+        else:
+            reuse = 4 if rows > 4 else 2 if rows >= 3 else 1
+            row_template = [] if reuse == 1 else [("NSG", 8), ("THREADS", 256), ("ROWS", reuse)]
+            normed, parts, h = norm_down[reuse](
+                inputs = [hidden, branch, weights, n.weight, *constants, d.weight, d.scales, d.biases,
+                          *((projection.weight, projection.scales, projection.biases) if inject else (unused,) * 3)],
+                template = [*down_template, *row_template, ("FOLD", folded is not None), ("N", x.dtype)],
+                grid = (256, streams * (lr // (8 * reuse) + inject), rows), threadgroup = (256, 1, 1),
+                output_shapes = [x.shape, (rows, streams, lr + streams), x.shape if folded else (1,)],
+                output_dtypes = [x.dtype, mx.float32, x.dtype])
+            mixed, injection = mix(
+                inputs = [parts, normed, u.weight, u.scales, u.biases],
+                template = up_template, grid = (threads * tiles, rows, 1),
+                threadgroup = (threads, 1, 1), output_shapes = [(*x.shape[:-1], g),
+                                                                 (*x.shape[:-1], streams) if inject else (1,)],
+                output_dtypes = [x.dtype] * 2)
         output = (mixed, h if folded else x, injection) if inject else mixed
         if verdict_key not in _QWEN4_FAST_HC_VERDICTS:
             _staged_ready()
@@ -2655,6 +2841,8 @@ def _qwen4_fast_hc_plan(module):
                 return None
         return output
 
+    launch._min_rows = 1 if narrow else wide_min
+    launch._max_rows = _QWEN4_FAST_HC_MAX_ROWS if wide is not None else 9
     return launch
 
 
@@ -2665,7 +2853,7 @@ def _qwen4_fast_hc_read(forward, module, x):
     rows = x.size // x.shape[-1] if exact is not None and x.ndim == 3 and x.shape[-1] == exact.width else 0
     if (plan is None or not getattr(_VERIFY_STATE, "lane", False) or module.training
             or not module.input_mix_weight_down.__dict__.get("_unsloth_lane_verify_scopes")
-            or not 0 < rows <= 9 or x.dtype != mx.bfloat16):
+            or not getattr(plan, "_min_rows", 1) <= rows <= getattr(plan, "_max_rows", 9) or x.dtype != mx.bfloat16):
         return fallback(module, x)
     pending = _qwen4_pending_inject(x) if exact.fold else None
     folded = ((pending[0], pending[2], pending[1])
@@ -2683,7 +2871,8 @@ def _qwen4_fast_hc_read(forward, module, x):
 
 @contextmanager
 def fast_qwen4_hc(model, *, _modules = None):
-    """Fast Verify's Qwen4-Exp read: short FP32 chunks and one rounded stream mix.
+    """Fast Verify's Qwen4-Exp read: short FP32 chunks and one rounded stream mix, or at wide widths a quantized
+    matmul down projection and a matrix-tile up projection and mix.
 
     Only the speculative lane scope owns these plans. Eligibility is settled on entry, as in fused_qwen4_decode;
     the target's per-call lane marker keeps concurrent plain and exact calls on their original route.
