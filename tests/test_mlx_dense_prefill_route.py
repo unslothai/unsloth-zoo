@@ -21,6 +21,11 @@ mx = pytest.importorskip("mlx.core")
 
 def test_a_one_row_call_skips_the_nax_check(monkeypatch):
     """One-row (decode) calls leave the route on shape alone, before the per-call NAX check."""
+    from mlx_simulation import mlx_is_simulated
+
+    # The torch shim's arrays are torch tensors (`size` is a method), so the row-count check cannot run there.
+    if mlx_is_simulated():
+        pytest.skip(reason = "needs real MLX: under the torch shim x.size is a method")
     import mlx.nn as nn
     from unsloth_zoo.mlx import attention, inference
 
