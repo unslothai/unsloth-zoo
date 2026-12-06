@@ -1040,7 +1040,8 @@ class _Block:
     def spill(self, encode_device = None, index = None):
         """Write the weights to the spill file and serve the block from disk; encoded when `encode_device` is
         given and the codec takes the region, else raw. With `index`, read in place from the checkpoint instead
-        when the spill has no room (or UNSLOTH_OFFLOAD_DISK_INPLACE=1)."""
+        when the spill has no room (or UNSLOTH_OFFLOAD_DISK_INPLACE=1), and first for a GGUF checkpoint (its packed
+        blocks as stored: a spill would only duplicate them; UNSLOTH_OFFLOAD_DISK_INPLACE=0 spills them)."""
         mod = _disk()
         store = None
         if encode_device is not None and self.disk_compressible():
@@ -1061,7 +1062,7 @@ class _Block:
             del raw
         if index is not None:
             store = None
-            if not getattr(mod, "inplace_always", lambda: False)():
+            if not getattr(mod, "inplace_always", lambda: False)() and not getattr(index, "gguf", False):
                 # The raw spill where it fits; the checkpoint only when the spill has no room.
                 try:
                     store = mod._shared_spill(self.nbytes())
@@ -1829,7 +1830,7 @@ class BlockSwap:
                 # taken out of free RAM would be counted twice.
                 if not self._compress and self._disk_decoders and _host_codec_with_disk():
                     self._compress_beside_disk(fit_with)
-                self._disk_tier = _disk().DiskTier(self._staging_bytes() // 2, slots = 2)
+                self._disk_tier = _disk().DiskTier(self._largest_disk_block(), slots = 2)
             self._pack()
             # After packing freed the originals, so setup never holds both on the card.
             for b in self.blocks:
@@ -1929,10 +1930,13 @@ class BlockSwap:
             return set()
         return pick
 
+    def _largest_disk_block(self):
+        return max((b.nbytes() for k, b in enumerate(self.blocks) if self._on_disk(k)), default = 0)
+
     def _staging_bytes(self):
         """Pinned staging the disk tier needs: two slots of its largest block (a read lands while one copies out)."""
-        largest = max((b.nbytes() for k, b in enumerate(self.blocks) if self._on_disk(k)), default = 0)
-        return 2 * _disk()._round_up(largest) if largest else 0
+        largest = self._largest_disk_block()
+        return 2 * _disk().staging_slot_bytes(largest) if largest else 0
 
     def _plan_disk(self, error):
         """Host RAM refused: keep the blocks that fit (sweep order), mark the rest for disk. False = re-raise."""
@@ -1955,7 +1959,7 @@ class BlockSwap:
             budget = min(budget, limit)
         largest = max(b.nbytes() for k, b in enumerate(self.blocks) if k in movable or b.disk is not None)
         # Staging ring, plus a block of release lag.
-        ring = 2 * mod._round_up(largest)
+        ring = 2 * mod.staging_slot_bytes(largest)
         if budget < ring:
             raise ValueError(
                 f"Unsloth: offload_layers cannot fit even the disk tier's staging ring ({ring / 2**30:.2f} GiB, two "
@@ -1980,7 +1984,9 @@ class BlockSwap:
         owner = getattr(self, "_owner", None)
         owner = owner() if owner is not None else None
         self._ckpt_index = index_of(owner) if index_of is not None and owner is not None else None
-        always = self._ckpt_index is not None and getattr(mod, "inplace_always", lambda: False)()
+        # A GGUF checkpoint is read in place first (its packed blocks as stored), so no spill copy is reserved for it.
+        always = self._ckpt_index is not None and (getattr(mod, "inplace_always", lambda: False)()
+                                                   or getattr(self._ckpt_index, "gguf", False))
         if not always:
             # Held until remove(): the shared file is weakly referenced, and the blocks only take it as they spill.
             try:
@@ -3554,7 +3560,7 @@ class BlockSwap:
                "disk_promoted": getattr(self, "_promoted", 0)}
         now = tier.stats() if tier is not None else {}
         seen = getattr(self, "_disk_seen", None) or {}
-        for k in ("disk_reads", "disk_read_bytes", "disk_read_ms", "disk_wait_ms"):
+        for k in ("disk_reads", "disk_staged_reads", "disk_read_bytes", "disk_read_ms", "disk_wait_ms"):
             out[k] = now.get(k, 0) - seen.get(k, 0)
         if reset and tier is not None:
             self._disk_seen = dict(now)
@@ -3987,7 +3993,7 @@ def _ram_layers_beside_disk(sizes):
     if mod.disk_tier_reason() is not None or not sizes:
         return None
     largest = max(sizes)
-    extra = [2 * mod._round_up(largest), largest]
+    extra = [2 * mod.staging_slot_bytes(largest), largest]
     for m in range(len(sizes), -1, -1):
         try:
             _check_host_fit(list(sizes[:m]) + extra)
@@ -4358,7 +4364,7 @@ class _HostLoad:
         if mod.disk_tier_reason() is not None or any(p.device.type == "meta" and not _has_disk_ref(p) for p in params):
             return False
         largest = max([size] + self.disk_sizes)
-        staging = 2 * mod._round_up(largest)
+        staging = 2 * mod.staging_slot_bytes(largest)
         try:
             # Streamed tables cannot go to disk: they keep their room.
             return _check_host_fit(self.done_bytes + self.embedding_bytes + self._pending_embedding_bytes()
