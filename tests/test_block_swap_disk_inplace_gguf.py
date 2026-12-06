@@ -184,6 +184,13 @@ def test_split_absolute_and_hub_cache_gguf_files_are_indexed(tmp_path, monkeypat
     assert _disk.checkpoint_index(_Named(str(folder), "other.gguf")) is None
 
 
+def test_split_gguf_shards_are_found_whatever_the_suffix_case(tmp_path):
+    names = [f"M-Q4_K_M-{i:05d}-of-00002.GGUF" for i in (1, 2)]
+    for name in names:
+        (tmp_path / name).write_bytes(b"GGUF")
+    assert _disk._gguf_shards(str(tmp_path / names[0])) == [str(tmp_path / n) for n in names]
+
+
 @_tier
 def test_changed_blocks_fall_back_to_the_spill(tmp_path):
     layers = _layers(1)
@@ -218,21 +225,17 @@ class _FakeBlock:
 
 
 @_tier
-@pytest.mark.parametrize("why", ["no_room", "inplace_env"])
-def test_block_spill_reads_gguf_blocks_in_place_when_the_spill_has_no_room(tmp_path, monkeypatch, why):
+@pytest.mark.parametrize("why", ["room", "no_room", "inplace_env"])
+def test_block_spill_reads_gguf_blocks_in_place_first(tmp_path, monkeypatch, why):
     layers = _layers(2)
     _write_gguf(str(tmp_path / "m.gguf"), _tensors(layers))
     index = _disk.checkpoint_index(_Named(str(tmp_path), "m.gguf"))
-    assert index is not None
-    block = _FakeBlock(_params(layers[0]))
-    _mod._Block.spill(block, index = index)
-    assert isinstance(block.refs[0].store, _disk.SpillFile) and _disk.live_spill().written >= block.size
-    _disk._SPILL[:] = []
+    assert index is not None and index.gguf
     if why == "no_room":
         def no_room(nbytes):
             raise ValueError("Unsloth: offload_layers needs more disk (test)")
         monkeypatch.setattr(_disk, "_shared_spill", no_room)
-    else:
+    elif why == "inplace_env":
         monkeypatch.setenv("UNSLOTH_OFFLOAD_DISK_INPLACE", "1")
     for layer in layers:
         block = _FakeBlock(_params(layer))
@@ -243,12 +246,105 @@ def test_block_spill_reads_gguf_blocks_in_place_when_the_spill_has_no_room(tmp_p
         for r, p in zip(block.refs, block.params):
             buf, owner = _disk.read_bytes(r.store, r.offset, r.nbytes)
             assert torch.equal(buf, p.data.reshape(-1))
+    # No duplicate of the packed blocks, even with room for one.
     assert _disk.live_spill() is None
 
 
 @_tier
+def test_gguf_blocks_spill_with_the_kill_switch_and_safetensors_keep_the_spill(tmp_path, monkeypatch):
+    layers = _layers(1)
+    _write_gguf(str(tmp_path / "m.gguf"), _tensors(layers))
+    monkeypatch.setenv("UNSLOTH_OFFLOAD_DISK_INPLACE", "0")
+    assert _disk.checkpoint_index(_Named(str(tmp_path), "m.gguf")) is None
+    monkeypatch.delenv("UNSLOTH_OFFLOAD_DISK_INPLACE")
+    index = _disk.checkpoint_index(_Named(str(tmp_path), "m.gguf"))
+    # A safetensors index (not GGUF) still spills where the spill has room.
+    index.gguf = False
+    block = _FakeBlock(_params(layers[0]))
+    _mod._Block.spill(block, index = index)
+    assert isinstance(block.refs[0].store, _disk.SpillFile) and _disk.live_spill().written >= block.size
+
+
+def _fetch(tier, region, size):
+    """A DiskTier fetch of the whole region as BlockSwap starts it, then the staging -> slot copies on the host."""
+    block = types.SimpleNamespace(disk_store = region, disk_runs = ((0, _disk._round_up(size), 0),), codec = {},
+                                  stage = None, disk_futs = None)
+    sid = tier.free.popleft()
+    tier._start(block, sid)
+    for f in block.disk_futs:
+        f.result()
+    tier.inflight.remove(block)
+    stage = tier.ring[sid][1]
+    out = torch.full((size,), 7, dtype = torch.uint8)
+    copies = tier.slot_copies[sid]
+    if copies is None:
+        out.copy_(stage[:size])
+    else:
+        for s, r, n in copies:
+            out[r:r + n].copy_(stage[s:s + n])
+    tier.free.append(sid)
+    return out, copies
+
+
+@_tier
+@pytest.mark.parametrize("mode", ["auto", "buffered"])
+def test_staged_fetch_reads_gguf_extents_into_the_slot_without_a_bounce_copy(tmp_path, monkeypatch, mode):
+    # GGUF tensors are only 32-byte aligned: a fetch reads each layer's aligned file span straight into the staging
+    # slot (one read for its adjacent tensors) and the card copies take each tensor from its offset there.
+    monkeypatch.setenv("UNSLOTH_OFFLOAD_DISK_INPLACE", mode)
+    layers = _layers(3)
+    _write_gguf(str(tmp_path / "m.gguf"), _tensors(layers))
+    index = _disk.checkpoint_index(_Named(str(tmp_path), "m.gguf"))
+    regions = []
+    for i, layer in enumerate(layers):
+        params = _params(layer)
+        if i == 2:
+            params[1].data[3, 5] ^= 1      # a changed weight: spilled, read beside the checkpoint span
+        layout, size = _layout(params)
+        regions.append((_disk.inplace_region(index, params, layout, size), params, layout, size))
+    tier = _disk.DiskTier(max(r[3] for r in regions))
+    def no_bounce():
+        raise AssertionError("bounce buffer used")
+    monkeypatch.setattr(_disk, "_bounce", no_bounce)
+    try:
+        for i, (region, params, layout, size) in enumerate(regions):
+            out, copies = _fetch(tier, region, size)
+            assert copies is not None
+            reads = region.stage_plan(0, _disk._round_up(size))[0]
+            ckpt_reads = [r for r in reads if getattr(r[0], "__func__", None) is _disk._CkptFile.read_aligned]
+            assert len(ckpt_reads) == 1 and len(reads) == (2 if i == 2 else 1)
+            for read, off, n, stage_off in ckpt_reads:
+                assert off % _disk.ALIGN == 0 and n % _disk.ALIGN == 0 and stage_off % _disk.ALIGN == 0
+            for p, off in zip(params, layout):
+                assert torch.equal(out[off:off + p.data.nbytes], p.data.reshape(-1)), (i, off)
+    finally:
+        tier.close()
+
+
+@_tier
+def test_staged_fetch_falls_back_when_the_span_does_not_fit_the_slot(tmp_path, monkeypatch):
+    layers = _layers(1)
+    _write_gguf(str(tmp_path / "m.gguf"), _tensors(layers))
+    index = _disk.checkpoint_index(_Named(str(tmp_path), "m.gguf"))
+    params = _params(layers[0])
+    layout, size = _layout(params)
+    region = _disk.inplace_region(index, params, layout, size)
+    tier = _disk.DiskTier(size)
+    # A plan whose aligned spans need more staging than the slot has (as a span with long gaps would).
+    reads, copies, _ = region.stage_plan(0, _disk._round_up(size))
+    region._plans[(0, _disk._round_up(size))] = (reads, copies, tier.ring[0][1].numel() + _disk.ALIGN)
+    try:
+        out, copies = _fetch(tier, region, size)
+        assert copies is None
+        for p, off in zip(params, layout):
+            assert torch.equal(out[off:off + p.data.nbytes], p.data.reshape(-1))
+    finally:
+        tier.close()
+
+
+@_tier
 def test_unbuffered_reads_at_gguf_offsets_are_byte_exact(tmp_path, monkeypatch):
-    # GGUF data is 32-byte aligned, so every read goes through the bounce buffer; 8 KiB forces refills.
+    # GGUF data is 32-byte aligned, so a read at a tensor's offset goes through the bounce buffer; 8 KiB forces refills.
     monkeypatch.setattr(_disk, "_BOUNCE_BYTES", 8192)
     monkeypatch.setattr(_disk, "_BOUNCE", __import__("threading").local())
     layers = _layers(2)
@@ -263,3 +359,30 @@ def test_unbuffered_reads_at_gguf_offsets_are_byte_exact(tmp_path, monkeypatch):
         out = torch.empty(n, dtype = torch.uint8)
         f.read_into(off, out, drop = True)
         assert torch.equal(out, d)
+
+
+@_tier
+@pytest.mark.skipif(not hasattr(os, "posix_fadvise"), reason = "posix_fadvise only")
+@pytest.mark.parametrize("room", [True, False])
+def test_buffered_in_place_reads_keep_the_page_cache_only_with_room(tmp_path, monkeypatch, room):
+    # Buffered (layered filesystems, or =buffered): pages stay cached when the file fits twice over in free RAM,
+    # as a spill file there is cached too; without room each read's pages are dropped behind it.
+    monkeypatch.setenv("UNSLOTH_OFFLOAD_DISK_INPLACE", "buffered")
+    monkeypatch.setattr(_disk, "_page_cache_room", lambda n: room)
+    dropped = []
+    monkeypatch.setattr(os, "posix_fadvise", lambda fd, off, n, how: dropped.append((off, n)))
+    layers = _layers(1)
+    tensors = _tensors(layers)
+    _write_gguf(str(tmp_path / "m.gguf"), tensors)
+    index = _disk.CheckpointIndex([str(tmp_path / "m.gguf")])
+    f = index.files[0]
+    assert f.dfd is None
+    _, off, n = index.entries[0]
+    out = torch.empty(n, dtype = torch.uint8)
+    f.read_into(off, out, drop = True)
+    assert torch.equal(out, layers[0]["q"].reshape(-1))
+    lo = off - off % _disk.ALIGN
+    span = torch.empty(_disk._round_up(off + n) - lo, dtype = torch.uint8)
+    f.read_aligned(lo, span)
+    assert torch.equal(span[off - lo:off - lo + n], out)
+    assert (dropped == []) == room and (room or len(dropped) == 2)

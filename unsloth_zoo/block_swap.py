@@ -1009,7 +1009,8 @@ class _Block:
     def spill(self, encode_device = None, index = None):
         """Write the weights to the spill file and serve the block from disk; encoded when `encode_device` is
         given and the codec takes the region, else raw. With `index`, read in place from the checkpoint instead
-        when the spill has no room (or UNSLOTH_OFFLOAD_DISK_INPLACE=1)."""
+        when the spill has no room (or UNSLOTH_OFFLOAD_DISK_INPLACE=1), and first for a GGUF checkpoint (its packed
+        blocks as stored: a spill would only duplicate them; UNSLOTH_OFFLOAD_DISK_INPLACE=0 spills them)."""
         mod = _disk()
         store = None
         if encode_device is not None and self.disk_compressible():
@@ -1030,7 +1031,7 @@ class _Block:
             del raw
         if index is not None:
             store = None
-            if not getattr(mod, "inplace_always", lambda: False)():
+            if not getattr(mod, "inplace_always", lambda: False)() and not getattr(index, "gguf", False):
                 # The raw spill where it fits; the checkpoint only when the spill has no room.
                 try:
                     store = mod._shared_spill(self.nbytes())
@@ -1949,7 +1950,9 @@ class BlockSwap:
         owner = getattr(self, "_owner", None)
         owner = owner() if owner is not None else None
         self._ckpt_index = index_of(owner) if index_of is not None and owner is not None else None
-        always = self._ckpt_index is not None and getattr(mod, "inplace_always", lambda: False)()
+        # A GGUF checkpoint is read in place first (its packed blocks as stored), so no spill copy is reserved for it.
+        always = self._ckpt_index is not None and (getattr(mod, "inplace_always", lambda: False)()
+                                                   or getattr(self._ckpt_index, "gguf", False))
         if not always:
             # Held until remove(): the shared file is weakly referenced, and the blocks only take it as they spill.
             try:
@@ -3523,7 +3526,7 @@ class BlockSwap:
                "disk_promoted": getattr(self, "_promoted", 0)}
         now = tier.stats() if tier is not None else {}
         seen = getattr(self, "_disk_seen", None) or {}
-        for k in ("disk_reads", "disk_read_bytes", "disk_read_ms", "disk_wait_ms"):
+        for k in ("disk_reads", "disk_staged_reads", "disk_read_bytes", "disk_read_ms", "disk_wait_ms"):
             out[k] = now.get(k, 0) - seen.get(k, 0)
         if reset and tier is not None:
             self._disk_seen = dict(now)
