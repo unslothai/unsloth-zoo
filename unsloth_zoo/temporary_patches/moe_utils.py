@@ -709,6 +709,10 @@ _TRITON_GROUPED_MM_AUTO_ROWS = {
 # Linux gfx1151 "many" base GEMMs up to 64 rows/expert on Triton: 21% faster step on Qwen3.8-Flash-Next UD-IQ1_S GGUF
 # LoRA (E 512, ~40 rows/expert), same losses. At E 128 / 256 rows/expert the loop wins (Triton fwd 0.66-0.75x), hence
 # the cap. Other base classes and ROCm archs keep the loop. =1 forces Triton anywhere, =0 keeps torch.
+# On ROCm auto also needs the base weight K-major ([E, K, N] view with K stride 1, i.e. HF's [E, out, in] stack seen
+# transposed). gfx1151, bf16, E 64 / 128 / 512, 8-64 rows/expert: Triton over the loop was 0.83-2.5x there and
+# 0.11-0.58x on a K-contiguous-last [E, K, N] stack (except one E 512 shape). A backward dX reads the other layout,
+# so the Triton op itself takes the loop when its operand is not K-major.
 _TRITON_GROUPED_MM_AUTO_ROWS_ROCM = {
     (11, 5): {"lora": -1, "many": 64, "few": 0, "dw": 0, "dw_few": 0},
 }
@@ -807,7 +811,27 @@ def _triton_grouped_mm_wanted(inputs, weight) -> bool:
     E, K, N = weight.shape
     if E == 0 or inputs.shape[1] != K or N == 0:
         return False
+    if _triton_grouped_mm_layout_declines(device, weight):
+        return False
     return _triton_grouped_mm_rows_ok(device, inputs.shape[0], E, K, N)
+
+
+@_assume_constant_result
+def _triton_grouped_mm_needs_k_major(index):
+    """ROCm auto mode: base-sized GEMMs take Triton only on a K-major weight (see _TRITON_GROUPED_MM_AUTO_ROWS_ROCM).
+    Forced (=1) and NVIDIA keep any layout."""
+    mode = (os.environ.get("UNSLOTH_MOE_GROUPED_TRITON") or "auto").strip().lower()
+    return mode == "auto" and not _GROUPED_MM_TRITON_STANDIN and is_rocm_torch(torch)
+
+
+def _triton_grouped_mm_layout_declines(device, weight):
+    """True when the ROCm layout rule keeps this base-sized GEMM on the loop (LoRA-sized GEMMs are not gated)."""
+    E, K, N = weight.shape
+    if _triton_grouped_mm_kind(K, N, E) == "lora" or not _triton_grouped_mm_needs_k_major(device.index):
+        return False
+    # K-major: the [E, K, N] view of a contiguous [E, N, K] stack. is_contiguous, not a stride compare, so traced
+    # (dynamic-shape) backward graphs see a plain bool.
+    return not weight.transpose(-2, -1).is_contiguous()
 
 
 def _triton_grouped_mm_rows_ok(device, M, E, K, N):
@@ -823,8 +847,21 @@ def _grouped_mm_triton_impl(inputs, weight, offsets):
     from unsloth_zoo.temporary_patches import moe_grouped_fp16 as mg
     if not mg.triton_grouped_available(inputs.device):
         mg.GENERIC_CALLS["fallback"] += 1
-        return _grouped_mm_eager(inputs, weight, offsets).contiguous()
+        return _grouped_mm_eager_all_rows(inputs, weight, offsets)
+    if _triton_grouped_mm_layout_declines(inputs.device, weight) and not _cuda_capturing(inputs.device):
+        # The backward dX of a Triton forward reads the transposed stack; on ROCm a non-K-major one is faster on
+        # the loop. Decided inside the opaque op so traced graphs never branch on it; a graph capture keeps the
+        # kernel, since the loop reads offsets on the host.
+        return _grouped_mm_eager_all_rows(inputs, weight, offsets)
     return mg.generic_grouped_mm(inputs, weight, offsets)
+
+
+def _grouped_mm_eager_all_rows(inputs, weight, offsets):
+    # The per-expert loop stops at offsets[-1]; the op promises M rows (a dX of fewer rows fails autograd's check).
+    out = _grouped_mm_eager(inputs, weight, offsets)
+    if out.shape[0] != inputs.shape[0]:
+        out = torch.cat((out, out.new_zeros((inputs.shape[0] - out.shape[0], out.shape[1]))))
+    return out.contiguous()
 
 
 def _grouped_mm_triton_wgrad_impl(inputs, grad, offsets):
