@@ -91,12 +91,13 @@ def test_patch_installs_ops_with_vllm_signature():
         from vllm.lora.ops.triton_ops import lora_shrink_op  # noqa: F401
         import vllm.lora.punica_wrapper.punica_gpu as punica_gpu
     except Exception:
-        pytest.skip("vLLM LoRA Triton ops unavailable")
+        pytest.skip(reason = "vLLM build without the LoRA Triton ops (CPU / non-CUDA wheel)")
     import inspect
     from vllm.lora.ops.triton_ops import lora_expand_op
-    if (tuple(inspect.signature(lora_shrink_op._lora_shrink).parameters) != vllm_utils._DENSE_LORA_SHRINK_ARGS
+    shrink_args = tuple(inspect.signature(lora_shrink_op._lora_shrink).parameters)
+    if (shrink_args not in (vllm_utils._DENSE_LORA_SHRINK_ARGS, vllm_utils._DENSE_LORA_SHRINK_ARGS + ("split_k_reduction",))
             or tuple(inspect.signature(lora_expand_op._lora_expand).parameters) != vllm_utils._DENSE_LORA_EXPAND_ARGS):
-        pytest.skip("vLLM LoRA op signature differs: patch intentionally not installed")
+        pytest.skip(reason = "installed vLLM has another LoRA op signature, so the patch is intentionally not installed")
     vllm_utils.patch_vllm_dense_single_lora()
     vllm_utils.patch_vllm_dense_single_lora()  # idempotent
     assert punica_gpu._unsloth_dense_lora
@@ -114,3 +115,54 @@ def test_dense_expand_float32_output_half_weights():
     vllm_utils._dense_lora_expand(x, w, y, mapping, torch.tensor([False]), 0, True)
     assert y.dtype == torch.float32
     torch.testing.assert_close(y, expected, atol = 2e-2, rtol = 2e-2)
+
+
+def _install_with_fake_vllm(monkeypatch, split_k):
+    import sys, types
+    calls, ops = [], {}
+    names = vllm_utils._DENSE_LORA_SHRINK_ARGS + (("split_k_reduction",) if split_k else ())
+    src = "def _lora_shrink(" + ", ".join(names) + "):\n    calls.append(('shrink', locals()))\n"
+    ns = {"calls": calls}
+    exec(src, ns)
+    def _lora_expand(inputs, lora_b_weights, output_tensor, token_lora_mapping, token_indices_sorted_by_lora_ids,
+                     num_tokens_per_lora, lora_token_start_loc, lora_ids, no_lora_flag_cpu, num_active_loras,
+                     offset_start = 0, add_inputs = False):
+        calls.append(("expand", None))
+    def direct_register_custom_op(op_name, op_func, mutates_args, fake_impl):
+        torch.library.infer_schema(op_func, mutates_args = mutates_args)
+        ops[op_name] = op_func
+    punica_gpu = types.ModuleType("vllm.lora.punica_wrapper.punica_gpu")
+    triton_ops = types.ModuleType("vllm.lora.ops.triton_ops")
+    triton_ops.lora_shrink_op = types.SimpleNamespace(_lora_shrink = ns["_lora_shrink"])
+    triton_ops.lora_expand_op = types.SimpleNamespace(_lora_expand = _lora_expand)
+    torch_utils = types.ModuleType("vllm.utils.torch_utils")
+    torch_utils.direct_register_custom_op = direct_register_custom_op
+    vllm = types.ModuleType("vllm")
+    vllm.envs = types.SimpleNamespace(VLLM_BATCH_INVARIANT = False)
+    for name, mod in {
+        "vllm": vllm, "vllm.lora": types.ModuleType("vllm.lora"),
+        "vllm.lora.punica_wrapper": types.ModuleType("vllm.lora.punica_wrapper"),
+        "vllm.lora.punica_wrapper.punica_gpu": punica_gpu, "vllm.lora.ops": types.ModuleType("vllm.lora.ops"),
+        "vllm.lora.ops.triton_ops": triton_ops, "vllm.utils": types.ModuleType("vllm.utils"),
+        "vllm.utils.torch_utils": torch_utils,
+    }.items():
+        monkeypatch.setitem(sys.modules, name, mod)
+    vllm_utils.patch_vllm_dense_single_lora()
+    return calls, ops
+
+
+@pytest.mark.parametrize("split_k", [False, True])
+def test_shrink_op_matches_each_vllm_signature(monkeypatch, split_k):
+    calls, ops = _install_with_fake_vllm(monkeypatch, split_k)
+    assert set(ops) == {"unsloth_lora_shrink", "unsloth_lora_expand"}
+    shrink = ops["unsloth_lora_shrink"]
+    x = torch.randn(2, 16, dtype = torch.float16)
+    w = [torch.randn(1, 1, 4, 16, dtype = torch.float16)]
+    meta = [torch.tensor([0, 0])] * 6 + [torch.tensor([False]), torch.tensor([1])]
+    out = torch.zeros(1, 2, 4)
+    monkeypatch.setattr(vllm_utils, "_dense_lora_enabled", lambda *a: True)
+    shrink(x, w, out, *meta[:1], *meta[1:5], *meta[6:], 1.0)
+    assert calls == []
+    if split_k:
+        shrink(x, w, out, *meta[:1], *meta[1:5], *meta[6:], 1.0, split_k_reduction = "kernel")
+        assert calls[-1][0] == "shrink" and calls[-1][1]["split_k_reduction"] == "kernel"

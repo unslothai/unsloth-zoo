@@ -2637,7 +2637,9 @@ def patch_vllm_dense_single_lora():
     except (TypeError, ValueError):
         return
     # Only for the signatures written against here: any other vLLM keeps its own kernels.
-    if shrink_args != _DENSE_LORA_SHRINK_ARGS or expand_args != _DENSE_LORA_EXPAND_ARGS: return
+    # Newer vLLM appends split_k_reduction to the shrink op.
+    shrink_split_k = shrink_args == _DENSE_LORA_SHRINK_ARGS + ("split_k_reduction",)
+    if (shrink_args != _DENSE_LORA_SHRINK_ARGS and not shrink_split_k) or expand_args != _DENSE_LORA_EXPAND_ARGS: return
     try:
         from vllm.utils.torch_utils import direct_register_custom_op
     except ImportError:
@@ -2651,27 +2653,53 @@ def patch_vllm_dense_single_lora():
     except Exception:
         batch_invariant = False
 
-    def unsloth_lora_shrink(
-        inputs: torch.Tensor,
-        lora_a_weights: List[torch.Tensor],
-        output_tensor: torch.Tensor,
-        token_lora_mapping: torch.Tensor,
-        token_indices_sorted_by_lora_ids: torch.Tensor,
-        num_tokens_per_lora: torch.Tensor,
-        lora_token_start_loc: torch.Tensor,
-        lora_ids: torch.Tensor,
-        no_lora_flag_cpu: torch.Tensor,
-        num_active_loras: torch.Tensor,
-        scaling: float,
-    ) -> None:
-        if not batch_invariant and inputs.dtype == lora_a_weights[0].dtype and _dense_lora_enabled(inputs, lora_a_weights):
+    def _shrink(args, scaling, extra):
+        inputs, lora_a_weights, output_tensor, token_lora_mapping = args[:4]
+        if (not batch_invariant and extra.get("split_k_reduction", "atomic") == "atomic"
+                and inputs.dtype == lora_a_weights[0].dtype and _dense_lora_enabled(inputs, lora_a_weights)):
             _DENSE_LORA_STATS["dense"] += 1
-            return _dense_lora_shrink(inputs, lora_a_weights, output_tensor, token_lora_mapping, no_lora_flag_cpu, scaling)
+            return _dense_lora_shrink(inputs, lora_a_weights, output_tensor, token_lora_mapping, args[8], scaling)
         _DENSE_LORA_STATS["triton"] += 1
-        return original_shrink(
-            inputs, lora_a_weights, output_tensor, token_lora_mapping, token_indices_sorted_by_lora_ids,
-            num_tokens_per_lora, lora_token_start_loc, lora_ids, no_lora_flag_cpu, num_active_loras, scaling,
-        )
+        return original_shrink(*args, scaling, **extra)
+    pass
+
+    if shrink_split_k:
+        def unsloth_lora_shrink(
+            inputs: torch.Tensor,
+            lora_a_weights: List[torch.Tensor],
+            output_tensor: torch.Tensor,
+            token_lora_mapping: torch.Tensor,
+            token_indices_sorted_by_lora_ids: torch.Tensor,
+            num_tokens_per_lora: torch.Tensor,
+            lora_token_start_loc: torch.Tensor,
+            lora_ids: torch.Tensor,
+            no_lora_flag_cpu: torch.Tensor,
+            num_active_loras: torch.Tensor,
+            scaling: float,
+            split_k_reduction: str = "atomic",
+        ) -> None:
+            return _shrink((
+                inputs, lora_a_weights, output_tensor, token_lora_mapping, token_indices_sorted_by_lora_ids,
+                num_tokens_per_lora, lora_token_start_loc, lora_ids, no_lora_flag_cpu, num_active_loras,
+            ), scaling, {"split_k_reduction": split_k_reduction})
+    else:
+        def unsloth_lora_shrink(
+            inputs: torch.Tensor,
+            lora_a_weights: List[torch.Tensor],
+            output_tensor: torch.Tensor,
+            token_lora_mapping: torch.Tensor,
+            token_indices_sorted_by_lora_ids: torch.Tensor,
+            num_tokens_per_lora: torch.Tensor,
+            lora_token_start_loc: torch.Tensor,
+            lora_ids: torch.Tensor,
+            no_lora_flag_cpu: torch.Tensor,
+            num_active_loras: torch.Tensor,
+            scaling: float,
+        ) -> None:
+            return _shrink((
+                inputs, lora_a_weights, output_tensor, token_lora_mapping, token_indices_sorted_by_lora_ids,
+                num_tokens_per_lora, lora_token_start_loc, lora_ids, no_lora_flag_cpu, num_active_loras,
+            ), scaling, {})
     pass
 
     def unsloth_lora_expand(
