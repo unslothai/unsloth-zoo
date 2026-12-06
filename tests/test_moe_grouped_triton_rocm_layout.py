@@ -103,11 +103,29 @@ def test_triton_op_body_follows_layout_gate(monkeypatch, declines):
                         lambda device, weight: seen.append(weight.stride()) or declines)
     monkeypatch.setattr(MG, "generic_grouped_mm",
                         lambda i, w, o, *a, **k: kernel.append(w.shape) or MU._grouped_mm_eager(i, w, o))
+    monkeypatch.setattr(MU, "_cuda_capturing", lambda device: False)
     gx = MU._grouped_mm_triton_impl(grad, wt, offs)
     ref = torch.cat([grad[s:e] @ wt[i] for i, (s, e) in enumerate(zip([0, 3, 3, 8], [3, 3, 8, 10]))])
     torch.testing.assert_close(gx, ref)
     assert seen == [wt.stride()]
     assert len(kernel) == (0 if declines else 1)
+
+
+def test_triton_op_body_keeps_kernel_under_capture(monkeypatch):
+    """A declined layout still takes the kernel inside a graph capture: the loop would read offsets on the host."""
+    from unsloth_zoo.temporary_patches import moe_grouped_fp16 as MG
+
+    offs = torch.tensor([3, 3, 8, 10], dtype = torch.int32)
+    wt = _k_major(4, 40, 48).normal_().transpose(-2, -1)
+    grad = torch.randn(10, 48)
+    kernel = []
+    monkeypatch.setattr(MG, "triton_grouped_available", lambda device: True)
+    monkeypatch.setattr(MU, "_triton_grouped_mm_layout_declines", lambda device, weight: True)
+    monkeypatch.setattr(MU, "_cuda_capturing", lambda device: True)
+    monkeypatch.setattr(MU, "_grouped_mm_eager", lambda *a, **k: pytest.fail("host loop under capture"))
+    monkeypatch.setattr(MG, "generic_grouped_mm", lambda i, w, o, *a, **k: kernel.append(w.shape) or i @ w[0])
+    MU._grouped_mm_triton_impl(grad, wt, offs)
+    assert kernel == [wt.shape]
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason = "needs a GPU")
@@ -127,3 +145,30 @@ def test_rocm_auto_declines_lora_fold(monkeypatch, rocm, forced, expected):
         assert reason != "layout"
     else:
         assert reason == expected
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.version.hip is None, reason = "needs a ROCm GPU")
+def test_rocm_declined_layout_captures():
+    """Real ROCm: a declined (N-major) operand inside a graph capture runs the kernel, not the host-reading loop."""
+    from unsloth_zoo.temporary_patches import moe_grouped_fp16 as MG
+
+    E, K, N, rows = 64, 256, 512, 8
+    dev = torch.device("cuda", torch.cuda.current_device())
+    if not MG.triton_grouped_available(dev):
+        pytest.skip("Triton grouped kernels unavailable")
+    w = torch.randn(E, K, N, device = dev, dtype = torch.bfloat16)
+    assert MU._triton_grouped_mm_layout_declines(dev, w)
+    x = torch.randn(E * rows, K, device = dev, dtype = torch.bfloat16)
+    offs = torch.arange(1, E + 1, device = dev, dtype = torch.int32) * rows
+    eager = MU._grouped_mm_triton_impl(x, w, offs)
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side):
+        MU._grouped_mm_triton_impl(x, w, offs)
+    torch.cuda.current_stream().wait_stream(side)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = MU._grouped_mm_triton_impl(x, w, offs)
+    graph.replay()
+    torch.cuda.synchronize()
+    torch.testing.assert_close(out.float(), eager.float(), rtol = 2e-2, atol = 2e-1)

@@ -848,9 +848,10 @@ def _grouped_mm_triton_impl(inputs, weight, offsets):
     if not mg.triton_grouped_available(inputs.device):
         mg.GENERIC_CALLS["fallback"] += 1
         return _grouped_mm_eager(inputs, weight, offsets).contiguous()
-    if _triton_grouped_mm_layout_declines(inputs.device, weight):
+    if _triton_grouped_mm_layout_declines(inputs.device, weight) and not _cuda_capturing(inputs.device):
         # The backward dX of a Triton forward reads the transposed stack; on ROCm a non-K-major one is faster on
-        # the loop. Decided here, inside the opaque op, so traced graphs never branch on it.
+        # the loop. Decided inside the opaque op so traced graphs never branch on it; a graph capture keeps the
+        # kernel, since the loop reads offsets on the host.
         return _grouped_mm_eager(inputs, weight, offsets).contiguous()
     return mg.generic_grouped_mm(inputs, weight, offsets)
 
