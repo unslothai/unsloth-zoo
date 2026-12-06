@@ -190,15 +190,16 @@ def test_trainable_head_sparse_matches_dense_and_float64(monkeypatch, temperatur
     assert ws[untouched].abs().max() == 0 if untouched.any() else True
 
 
-def test_trainable_head_bf16_autocast_matches_dense(monkeypatch):
-    # 16-bit head grad: the W[U] rows take one addmm rounding per chunk, as the dense addmm_.
+@pytest.mark.parametrize("head_dtype", [torch.bfloat16, torch.float32])
+def test_trainable_head_bf16_autocast_matches_dense(monkeypatch, head_dtype):
+    # bf16 head: one addmm rounding per chunk, as the dense addmm_. float32 head: float32 grad from bf16 GEMMs.
     hidden, head, index, _ = _inputs(seed = 11)
     outs = {}
     for mode in ("dense", "sparse_full"):
         monkeypatch.setenv("UNSLOTH_GRPO_KEPT_SET_SPARSE", "0" if mode == "dense" else "1")
         monkeypatch.setenv("UNSLOTH_GRPO_KEPT_SET_SPARSE_MAX_DENSITY", "1.0")
         h = hidden.to(torch.bfloat16).requires_grad_(True)
-        w = head.to(torch.bfloat16).requires_grad_(True)
+        w = head.to(head_dtype).requires_grad_(True)
         before = rr._GRPO_TRUNCATED_SUPPORT_STATS.get("kept_set_sparse_bwd", 0)
         with torch.autocast("cpu", dtype = torch.bfloat16):
             out = rr.grpo_chunked_hidden_states_logprobs(h, w, index, 3, 0.0, 0.0, 0.0, 0.8,
@@ -206,7 +207,7 @@ def test_trainable_head_bf16_autocast_matches_dense(monkeypatch):
         out.float().sum().backward()
         sparse_calls = rr._GRPO_TRUNCATED_SUPPORT_STATS.get("kept_set_sparse_bwd", 0) - before
         assert sparse_calls == (0 if mode == "dense" else 3)
-        assert w.grad.dtype == torch.bfloat16
+        assert w.grad.dtype == head_dtype
         outs[mode] = (out.detach(), h.grad.float(), w.grad.float())
     assert torch.equal(outs["dense"][0], outs["sparse_full"][0])
     torch.testing.assert_close(outs["sparse_full"][1], outs["dense"][1], atol = 1e-2, rtol = 1e-2)

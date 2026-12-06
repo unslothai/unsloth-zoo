@@ -1022,17 +1022,19 @@ class _KeptSetLogprobs(torch.autograd.Function):
                 if ids is not None:
                     # Rows outside U get zero gradient: dW[U] += g_U^T @ x. index_put_ keeps
                     # use_deterministic_algorithms happy; ids are unique, so one write per row.
-                    rows_at = (ids.long(),)
+                    rows_at, accumulate = (ids.long(),), True
                     if grad_scale is not None:
-                        grad_head.index_put_(rows_at, mm_float32(grad_logits.t(), x) * grad_scale, accumulate = True)
+                        update = mm_float32(grad_logits.t(), x) * grad_scale
                     elif grad_head.dtype == grad_logits.dtype:
                         # One rounding per chunk, as the dense addmm_.
-                        grad_head.index_put_(rows_at, torch.addmm(grad_head[rows_at], grad_logits.t(), x))
+                        update, accumulate = torch.addmm(grad_head[rows_at], grad_logits.t(), x), False
                     elif half_to_float32:
-                        grad_head.index_put_(rows_at, mm_float32(grad_logits.t(), x), accumulate = True)
+                        update = mm_float32(grad_logits.t(), x)
                     else:
-                        grad_head.index_put_(rows_at, grad_logits.t() @ x, accumulate = True)
-                    del rows_at
+                        # float32 grad_head of a float32 head under 16-bit autocast: index_put_ does not promote.
+                        update = (grad_logits.t() @ x).to(grad_head.dtype)
+                    grad_head.index_put_(rows_at, update, accumulate = accumulate)
+                    del rows_at, update
                 elif grad_scale is not None:
                     grad_head.add_(mm_float32(grad_logits.t(), x) * grad_scale)
                 elif grad_head.dtype == grad_logits.dtype:
