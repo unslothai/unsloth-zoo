@@ -15,10 +15,6 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 
-"""One compiled MoE block forward shared by every layer (as Unsloth compiles it): the router hook traces one
-graph for all layers, loop passes, forwards and checkpoint recomputes, so a non-reentrant checkpoint sees the
-same saved tensors in the recompute. CPU only."""
-
 import pytest
 import torch
 import torch.nn.functional as F
@@ -98,7 +94,6 @@ class _Model(torch.nn.Module):
 
 
 def _forced(step, passes):
-    # A different expert pair per layer, visit and step.
     rows = [[(r + step) % EXPERTS, (r + step + 3) % EXPERTS] for r in range(LAYERS * passes)]
     return torch.tensor(rows).unsqueeze(0).expand(TOKENS, -1, -1).contiguous()
 
@@ -149,7 +144,7 @@ def _run(replay, compiled, use_reentrant, passes, backend = "aot_eager", steps =
 def test_one_graph_for_every_layer_visit_and_recompute(replay, passes, use_reentrant):
     reference, _ = _run(replay, compiled = False, use_reentrant = True, passes = passes)
     results, graphs = _run(replay, compiled = True, use_reentrant = use_reentrant, passes = passes)
-    # Reentrant: the forward runs without grad, a graph of its own; the recompute is the training graph.
+    # Reentrant: the no-grad forward is its own graph; the recompute is the training graph.
     assert graphs == (2 if use_reentrant else 1), graphs
     for (routed, forced, grads), (_, _, want) in zip(results, reference):
         assert torch.equal(routed.sort(-1).values, forced.sort(-1).values)

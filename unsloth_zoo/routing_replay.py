@@ -398,8 +398,7 @@ class _ReplayState:
         # Read in compiled regions instead of the list, whose length would become a Dynamo guard.
         self.has_pending = False
         self.recomputed = False
-        # Input addresses of the decoder layer that runs now (its pre hook), read and cleared by its router.
-        # One slot, not a dict by layer index: compiled, that index would be a Dynamo guard per layer.
+        # Input addresses of the layer running now. One slot, not a dict keyed by layer: a Dynamo guard per layer.
         self.layer_input = None
         self.stats = dict(
             recorded = 0,
@@ -1753,12 +1752,8 @@ _SUM_RENORM = ("probs_renorm", "sigmoid_renorm", "sqrtsoftplus_renorm")
 
 
 def _compiled_router_hook(module, args, output, where):
-    """The router hook as Dynamo traces it once its formula is known: one graph for every layer, loop pass,
-    forward and checkpoint recompute. All per call state (layer, visit, replay rows, records, recompute picks,
-    R2 captures, counters) is read and written at run time inside two opaque ops; the graph always reweights,
-    with every row invalid where routing stays natural. A guard per layer, visit or mode would recompile up to
-    the recompile limit and run the rest eagerly, and a forward run compiled whose recompute ran eagerly (or
-    a recompute traced apart from its forward) saves other tensors, which a non-reentrant checkpoint rejects."""
+    """One graph per grad mode across layers, loop passes and recomputes; per-call state stays in the opaque ops,
+    never a guard. Traced apart, forward and recompute save different tensors, which non-reentrant checkpoint rejects."""
     positions = _split_router_output(output)
     if positions is None:
         return None
@@ -1799,13 +1794,13 @@ def _compiled_router_hook(module, args, output, where):
         forced = torch.where(valid, forced, ids2.long())
     weight_rows = None
     if _VLLM_WEIGHTS_PACKED:
-        # Rows without rollout weights are NaN there, so they keep the trainer's.
+        # Rollout weights are NaN for rows without them, so those keep the trainer's.
         new_weights, weight_rows = _apply_rollout_weights(
             new_weights, rollout_weights, valid, formula.endswith("_renorm"), scale, expert_factor,
         )
     new_weights = new_weights.to(weights2.dtype)
     new_weights = torch.where(valid, new_weights, weights2)
-    # The op's output is the routed ids (the dense scatter reads it too), so a graph never drops the op.
+    # Use the op's output (the routed ids), so a graph never drops the op.
     routed = _FINISH_OP(forced.to(ids.dtype), ids2, weight_rows, key, True)
     if dense:
         new_weights = torch.zeros_like(scores2).scatter(-1, routed.long(), new_weights)
@@ -1820,8 +1815,6 @@ def _route_impl(
     ids2: torch.Tensor, x: typing.Optional[torch.Tensor], layer_input: typing.Optional[torch.Tensor],
     where: torch.Tensor, num_experts: int, replays: bool,
 ) -> typing.Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Run time half of the compiled router hook (_router_hook's eager logic): (forced ids, valid rows,
-    rollout weights or NaN, replay key). Forced rows are already natural where invalid."""
     layer_index, compact_index, compact_layers = where.tolist()
     key = layer_index
     if _STATE.passes > 1:
@@ -1847,7 +1840,6 @@ def _route_fake(ids2, x, layer_input, where, num_experts, replays):
 
 
 def _replayed_routes(ids2, x, layer_input, layer_index, key, compact_index, compact_layers, num_experts):
-    # Same decisions as _router_hook's eager hook for a router with a formula; None keeps natural routing.
     replay = _STATE.current
     row = key
     if compact_index >= 0 and replay is not None and replay.dim() == 3 and replay.shape[1] == compact_layers:
@@ -1889,7 +1881,6 @@ def _finish_impl(
     routed: torch.Tensor, natural: torch.Tensor, weight_rows: typing.Optional[torch.Tensor],
     key: torch.Tensor, count: bool,
 ) -> torch.Tensor:
-    # Run time: the changed selection counters and the R2 capture of the ids this call routed to.
     if count:
         changed = (routed.long().sort(-1).values != natural.long().sort(-1).values).any(-1).sum()
         changed = torch.stack([changed, torch.zeros_like(changed) if weight_rows is None else weight_rows.to(changed)])
