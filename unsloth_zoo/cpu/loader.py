@@ -391,6 +391,8 @@ def _fp32_frozen_storage_pays():
     machine = cpu_machine()
     if sys.platform == "darwin" and machine in ("arm64", "aarch64"):
         return True
+    if sys.platform == "win32" and machine in ("arm64", "aarch64"):
+        return True
     if machine not in ("amd64", "x86_64"):
         return False
     if sys.platform == "win32":
