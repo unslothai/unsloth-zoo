@@ -1934,11 +1934,8 @@ class SpeculativeEngine:
         return mx.array([[row.rope_delta] for row in self._rows])
 
     def _position_kwargs(self) -> dict:
-        """Position arguments for a forward of the engine's rows. One row is called as mlx-vlm's own decode step calls
-        it: its delta on the model and no ``rope_deltas`` argument, which qwen3_5's ``LanguageModel`` takes as a cue to
-        build three-plane mRoPE positions for text, a path whose logits differ in the last bits from the two-plane
-        ones a plain decode uses, so greedy speculation drifted from greedy decoding at near ties. Rows with their own
-        deltas still pass them."""
+        # One row: delta on the model, as mlx-vlm's decode step; an explicit rope_deltas makes qwen3_5 build
+        # three-plane text positions whose Metal logits differ in the last bits, so greedy MTP left greedy decoding.
         if not self._mrope:
             return {}
         if len(self._rows) == 1:

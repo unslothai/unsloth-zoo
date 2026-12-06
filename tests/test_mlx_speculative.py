@@ -1551,10 +1551,7 @@ def test_initial_tree_finishes_before_first_token_only_when_eligible(monkeypatch
 
 
 def test_one_row_steps_position_as_mlx_vlms_decode_step():
-    """A one-row step leaves the row's rope delta on the model and passes no ``rope_deltas``: mlx-vlm's decode step
-    passes none, and qwen3_5's language model takes the argument as a cue to build three-plane text positions, whose
-    logits differ from the two-plane ones in the last bits (Qwen4 MoE: MTP on and off diverged on a 4096-token prompt).
-    Several rows keep their own deltas as an argument."""
+    """One row: delta on the model, no ``rope_deltas`` (three-plane positions drift on Metal). Several rows pass theirs."""
     import mlx.core as mx
     from unsloth_zoo.mlx.speculative import SpeculativeEngine
 
@@ -1569,9 +1566,8 @@ def test_one_row_steps_position_as_mlx_vlms_decode_step():
     assert engine._position_kwargs() == {}
 
 
-
 def test_a_drafting_rows_step_carries_its_capture_but_no_rope_deltas():
-    """With a draft attached, the step and verify kwargs of one row ask for the drafter's hidden states only."""
+    """A drafting row's step asks only for the drafter's hidden states."""
     from unsloth_zoo.mlx.speculative import SpeculativeEngine
 
     lm = SimpleNamespace(_rope_deltas = None)
