@@ -218,9 +218,9 @@ def test_simple_gla_runs_past_65535_sequence_heads_on_cuda():
     try:
         from unsloth_zoo.temporary_patches import fla_vendor
     except ImportError as e:
-        pytest.skip(f"unsloth_zoo unavailable: {e}")
+        pytest.skip(reason = f"unsloth_zoo unavailable: {e}")
     if not fla_vendor._vendored_injection_supported() or fla_vendor._gpu_lacks_dot_instructions():
-        pytest.skip("vendored fla kernels need CUDA + torch>=2.7 + triton>=3.3")
+        pytest.skip(reason = "vendored fla kernels need CUDA + torch>=2.7 + triton>=3.3")
     env = dict(os.environ)
     env["PYTHONPATH"] = str(ROOT) + os.pathsep + env.get("PYTHONPATH", "")
     proc = subprocess.run([sys.executable, "-c", _GPU], env = env, capture_output = True, text = True)
