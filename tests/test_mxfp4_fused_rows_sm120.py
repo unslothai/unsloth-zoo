@@ -131,8 +131,7 @@ print("OK")
 
 
 def test_cold_compile_with_lora_limit_same_frame():
-    # Cutoff lookup and Triton LoRA row limit in one frame, then a graph break (forward_native_grouped_mm). Fresh
-    # interpreter: the capability cache must be cold and nothing else compiled first.
+    # Fresh interpreter: cold capability cache, cutoff + LoRA limit in one frame before a graph break.
     env = dict(os.environ, CUDA_VISIBLE_DEVICES = "", UNSLOTH_IS_PRESENT = "1")
     for name in (
         "UNSLOTH_MXFP4_FUSED_GEMM", "UNSLOTH_MXFP4_FUSED_MAX_ROWS", "UNSLOTH_MOE_GROUPED_TRITON",
