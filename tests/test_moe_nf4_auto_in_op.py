@@ -304,8 +304,6 @@ def test_default_steps_aside_for_an_explicit_dequant_policy(monkeypatch, env, va
 
 @pytest.mark.parametrize("traced", ["0", "1"])
 def test_compiled_default_ignores_an_expert_cache_it_cannot_reach(monkeypatch, traced):
-    # The expert cache declines compiled callers unless UNSLOTH_MOE_EXPERT_CACHE_TRACED=1, so only then may the
-    # cache opt-in turn the sm120 default off inside a compiled region; eager callers still defer to the cache.
     if ng._parse_expert_cache_mode is None:
         pytest.skip(reason = "expert cache module not importable in this build, so UNSLOTH_MOE_EXPERT_CACHE is inert")
     for name in ("UNSLOTH_MOE_NF4_FUSED", "UNSLOTH_MOE_SELECTIVE_DEQUANT", "UNSLOTH_MOE_DEQUANT_CHUNK_EXPERTS"):
