@@ -70,6 +70,7 @@ from .vllm_qwen4_exp import (
     extract_qwen4_exp_model,
     install_qwen4_exp_shared_tensors,
     patch_vllm_qwen4_exp,
+    qwen4_moe_vllm_engine_args,
 )
 from .empty_model import (
     FP8_MOE_SHARED_BLOCK,
@@ -8135,6 +8136,10 @@ def load_vllm(
         engine_args.update(ssm_dtype_args)
         if ssm_dtype_message is not None:
             print(ssm_dtype_message)
+
+        # Not for return_args: `vllm serve` takes no hf_overrides callable.
+        if not return_args:
+            engine_args.update(qwen4_moe_vllm_engine_args(config, model_name, engine_args))
 
         # Read back from engine_args, after the filter above, so the banner can only
         # report what vLLM was given: swap_space left EngineArgs in vLLM 0.18.0.
