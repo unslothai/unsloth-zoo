@@ -1552,7 +1552,6 @@ def test_initial_tree_finishes_before_first_token_only_when_eligible(monkeypatch
 
 def test_one_row_steps_position_as_mlx_vlms_decode_step():
     """One row: delta on the model, no ``rope_deltas`` (three-plane positions drift on Metal). Several rows pass theirs."""
-    import mlx.core as mx
     from unsloth_zoo.mlx.speculative import SpeculativeEngine
 
     lm = SimpleNamespace(_rope_deltas = None)
@@ -1564,6 +1563,35 @@ def test_one_row_steps_position_as_mlx_vlms_decode_step():
     assert kwargs["rope_deltas"].tolist() == [[0], [5]]
     engine._mrope = False
     assert engine._position_kwargs() == {}
+
+
+def test_a_lone_text_row_gets_its_own_prefill_positions_back():
+    """An image row's prefill leaves 3D position ids on the model; once it leaves, the text row's step must not
+    keep them (qwen3_5 would position the text row in three planes, unlike mlx-vlm's decode step)."""
+    import mlx.core as mx
+    from unsloth_zoo.mlx.speculative import DraftController, EngineRow, SpeculativeDraft, SpeculativeEngine, _Row
+
+    text_positions, image_positions = mx.zeros((1, 4), mx.int32), mx.zeros((3, 1, 6), mx.int32)
+    lm = SimpleNamespace(_rope_deltas = None, _position_ids = text_positions)
+    draft = object.__new__(SpeculativeDraft)
+    draft.drafter = None
+    text = draft._started(lm, EngineRow(None, 1, [1, 2, 3, 4]), SimpleNamespace(hidden_states = None))
+    assert text.rope_positions is text_positions
+    lm._position_ids, lm._rope_deltas = image_positions, mx.array([[-2]])
+    image = draft._started(lm, EngineRow(None, 1, [5, 6, 7]), SimpleNamespace(hidden_states = None))
+    assert image.rope_positions is image_positions and image.rope_delta == -2
+
+    controller = DraftController(max_depth = 2)
+    rows = [_Row(text, controller), _Row(image, controller)]
+    engine = _bare_engine(SpeculativeEngine, lm = lm, _mrope = True, _rows = rows)
+    assert engine._position_kwargs()["rope_deltas"].tolist() == [[0], [-2]]
+    assert lm._position_ids is image_positions
+    engine._rows = rows[:1]
+    assert engine._position_kwargs() == {}
+    assert lm._position_ids is text_positions and lm._rope_deltas.tolist() == [[0]]
+    engine._rows = rows[1:]
+    engine._position_kwargs()
+    assert lm._position_ids is image_positions and lm._rope_deltas.tolist() == [[-2]]
 
 
 def test_a_drafting_rows_step_carries_its_capture_but_no_rope_deltas():

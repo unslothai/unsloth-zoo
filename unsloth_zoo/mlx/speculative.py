@@ -1468,6 +1468,8 @@ class EngineRow:
     hidden: Any = None
     uid: Any = None
     drafts: bool = True
+    # The prefill's position ids on the model (text: 2D, image / video: 3D); a lone row's step puts them back.
+    rope_positions: Any = None
 
 
 @dataclass(frozen = True)
@@ -1501,6 +1503,7 @@ class _Row:
         self.history = mx.array(self.tokens) if self.processors else None
         self.settle()
         self.rope_delta = int(row.rope_delta)
+        self.rope_positions = row.rope_positions
         self.sample = _RowSampler(row.sampling)
         self.proposer = NgramProposer(row.prompt)
         self.state = RowState(controller.new_reply(), can_draft = False)
@@ -1940,6 +1943,11 @@ class SpeculativeEngine:
             return {}
         if len(self._rows) == 1:
             self.lm._rope_deltas = self._row_deltas()
+            # Another row's prefill may have left its layout on the model: a 3D one makes qwen3_5 position a
+            # text row in three planes too.
+            positions = getattr(self._rows[0], "rope_positions", None)
+            if positions is not None:
+                self.lm._position_ids = positions
             return {}
         return {"rope_deltas": self._row_deltas()}
 
@@ -1983,7 +1991,10 @@ class SpeculativeEngine:
             from .inference import _verify_with_lazy_replay
             if self._mrope:
                 # As a decode step's call would, so the verifier positions each row by its own delta.
-                self.lm._rope_deltas = self._row_deltas()
+                if len(self._rows) == 1:
+                    self._position_kwargs()
+                else:
+                    self.lm._rope_deltas = self._row_deltas()
             hidden, _, transaction, logits = _verify_with_lazy_replay(self.lm, inputs, self._cache, lambda logits: logits)
             return logits, self._hidden(SimpleNamespace(hidden_states = [hidden])), _rows_trimmed(transaction)
         self._materialize_deferred()
@@ -2415,11 +2426,15 @@ class SpeculativeDraft:
 
     def _started(self, model, row: EngineRow, last_outputs) -> EngineRow:
         """``row`` with the prefill's rope delta and the drafter's features of the prompt."""
-        deltas = getattr(getattr(model, "language_model", model), "_rope_deltas", None)
+        lm = getattr(model, "language_model", model)
+        deltas = getattr(lm, "_rope_deltas", None)
         hidden = _features(self.drafter, last_outputs) if self.drafter is not None and last_outputs.hidden_states else None
         if hidden is not None and self.prompt_tail:
             hidden = hidden[:, -self.prompt_tail :]
-        return replace(row, rope_delta = 0 if deltas is None else int(mx.array(deltas).reshape(-1)[0].item()), hidden = hidden)
+        return replace(
+            row, rope_delta = 0 if deltas is None else int(mx.array(deltas).reshape(-1)[0].item()), hidden = hidden,
+            rope_positions = getattr(lm, "_position_ids", None),
+        )
 
 
 def install_speculative_seam() -> None:
