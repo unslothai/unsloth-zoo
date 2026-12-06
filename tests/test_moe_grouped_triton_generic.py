@@ -30,7 +30,6 @@ needs_kernel = pytest.mark.skipif(
     not CUDA or MG.triton is None or MU._GROUPED_MM_TRITON_OP is None,
     reason = "needs CUDA, Triton and torch.library.custom_op",
 )
-# Tests that mock an NVIDIA capability and assert its row table: ROCm reads its own table, keyed by gcnArch.
 nvidia_policy = pytest.mark.skipif(
     torch.version.hip is not None, reason = "asserts the NVIDIA arch tables, which ROCm does not read",
 )

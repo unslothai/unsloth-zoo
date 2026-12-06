@@ -848,8 +848,7 @@ _GENERIC_SELF_CHECKED = {}
 
 
 def _self_check_generic(device):
-    """Forward, dX, dW and the folded LoRA forward / accumulate vs fp64 (bf16, fp16, transposed weight, empty expert,
-    tails); raises on mismatch."""
+    """Forward, dX, dW, LoRA fold and accumulate vs fp64 (bf16, fp16, transposed weight, empty expert, tails)."""
     g = torch.Generator(device = "cpu").manual_seed(0)
     E, N, K = 4, 40, 24
     counts = torch.tensor([5, 0, 19, 3], dtype = torch.int32, device = device)
@@ -863,7 +862,7 @@ def _self_check_generic(device):
     ref_y = torch.einsum("mk,mnk->mn", x.double(), w64)
     ref_dx = torch.einsum("mn,mnk->mk", dy.double(), w64)
     ref_dw = torch.stack([x.double()[e_of == e].T @ dy.double()[e_of == e] for e in range(E)])
-    # The folded LoRA path (moe_lora_fold) adds a second K segment: scale * t @ lora_w[e] in the same accumulator.
+    # moe_lora_fold's second K segment: scale * t @ lora_w[e] in the same accumulator.
     rank, scale = 8, 0.5
     t = torch.randn(M, rank, generator = g).to(device)
     lora_w = (torch.randn(E, rank, N, generator = g) * 0.1).to(device)
