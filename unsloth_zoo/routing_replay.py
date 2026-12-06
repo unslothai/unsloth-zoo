@@ -47,10 +47,7 @@ for keep those.
 Looped models (Inkling-2 style, `loop_num_passes` > 1, the same decoder layers and routers run once per
 pass): R2 records and replays each visit of a looped layer on its own (visit v of layer i is row
 v * num_layers + i), counting the visits of every decoder forward; a checkpoint recompute finds its visit by the
-router input it reproduces. R3 needs a vLLM that captures one row per layer visit (vLLM >= 0.35 sizes its capture
-to the config's `num_layer_visits`, in execution order: the layers before the loop, every pass of the looped layers,
-then the layers after it); those rows are moved to the same visit-major numbering. Older vLLM keeps one row per layer,
-so the passes would overwrite each other and R3 stays off.
+router input it reproduces. R3 needs a vLLM that captures one row per layer visit (vLLM >= 0.35); otherwise R3 stays off.
 """
 
 __all__ = [
@@ -255,7 +252,6 @@ def _loop_passes(config):
 
 
 def _loop_core(config):
-    """The looped decoder layers (Inkling-2: loop_layer_index_start / end, or loop_config core_start / core_end)."""
     for sub in (config, getattr(config, "text_config", None)):
         if sub is None:
             continue
@@ -269,9 +265,7 @@ def _loop_core(config):
 
 
 def _visit_map(config, num_layers = None):
-    """(trainer rows, vLLM rows, vLLM width) of a looped model: visit v of layer i is trainer row v * num_layers + i,
-    and vLLM row i before the loop, i + v * len(core) inside it, i + (passes - 1) * len(core) after it. None when
-    not looped or the looped layers are unknown."""
+    """(trainer rows, vLLM rows, vLLM width) per layer visit of a looped model; None unless looped with known layers."""
     passes, core = _loop_passes(config), _loop_core(config)
     if passes <= 1 or core is None:
         return None
@@ -297,8 +291,7 @@ def _visit_map(config, num_layers = None):
 
 
 def _vllm_captures_layer_visits():
-    """True when vLLM sizes its routed experts capture by the config's num_layer_visits (one row per visit of a
-    looped layer). Probes the shape function itself, under Unsloth's routing weights wrapper."""
+    """True when vLLM sizes its routed-experts capture by num_layer_visits; probes past Unsloth's routing-weights wrapper."""
     try:
         from vllm.model_executor.layers.fused_moe import routed_experts_capturer as capturer_module
         shape_fn = inspect.unwrap(capturer_module._get_routed_experts_shape)
@@ -429,7 +422,6 @@ class _ReplayState:
         self.passes = 1
         self.visits = {}
         self.r3_off = False
-        # Looped models with R3: (trainer rows, vLLM rows, vLLM width), see _visit_map.
         self.visit_map = None
 
 
@@ -951,8 +943,7 @@ def _fit_layers(rows, width, fill):
 
 
 def _fit_visits(rows, fill):
-    """vLLM's per-visit rows of a looped model -> the trainer's visit-major rows (visit v of layer i at
-    v * num_layers + i); other rows unchanged."""
+    """vLLM's per-visit rows of a looped model -> visit-major trainer rows; other rows pass through unchanged."""
     if _STATE.visit_map is None or rows.dim() != 3:
         return rows
     keys, vllm_rows, width = _STATE.visit_map

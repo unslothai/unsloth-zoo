@@ -14,11 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Rollout routing replay (R3) on looped models (Inkling-2 style). vLLM >= 0.35 sizes its routed experts capture to
-`num_layer_visits` and writes one row per layer visit in execution order (the layers before the loop, every pass of
-the looped layers, then the layers after it); the trainer replays each visit's rollout experts. A vLLM that keeps one
-row per layer leaves R3 off. CPU only: a stand-in vLLM module provides the capture shape function."""
-
 import sys
 import types
 from types import SimpleNamespace
@@ -40,7 +35,6 @@ NUM_LAYERS = 4
 LOOP_START, LOOP_END, PASSES = 1, 3, 3
 NUM_EXPERTS = 8
 TOP_K = 2
-# Router calls of one forward: layer 0, layers 1-2 three times, then layer 3.
 ORDER = [0] + list(range(LOOP_START, LOOP_END)) * PASSES + list(range(LOOP_END, NUM_LAYERS))
 NUM_VISITS = NUM_LAYERS + (PASSES - 1) * (LOOP_END - LOOP_START)
 
@@ -52,8 +46,6 @@ def test_imports_this_tree():
 
 
 def _fake_vllm(monkeypatch, per_visit):
-    """A stand-in for vllm.model_executor.layers.fused_moe.routed_experts_capturer: per_visit mirrors vLLM >= 0.35
-    (rows = hf_text_config.num_layer_visits), else one row per layer as before."""
     def shape(vllm_config):
         model_config = vllm_config.model_config
         layers = model_config.get_total_num_hidden_layers()
@@ -85,7 +77,7 @@ def r3(monkeypatch):
 
 
 class _LoopedLayers(torch.nn.ModuleList):
-    """The decoder's `self.layers[:n]` walks the looped layers PASSES times, as Inkling-2's forward does."""
+    """Any slice (the decoder's `self.layers[:n]`) walks the looped layers PASSES times, as Inkling-2's forward does."""
 
     def __getitem__(self, idx):
         if isinstance(idx, slice):
@@ -104,7 +96,6 @@ def _model(seed = 0):
     )
     model = Qwen3MoeForCausalLM(config).float()
     model.model.layers = _LoopedLayers(list(model.model.layers))
-    # Inkling-2's config fields: loop_layer_index_start / end and loop_num_passes.
     model.config.loop_num_passes = PASSES
     model.config.loop_layer_index_start = LOOP_START
     model.config.loop_layer_index_end = LOOP_END
@@ -142,7 +133,7 @@ def _routers(model):
 
 
 class _Calls:
-    """Expert ids of every router call, in call order (registered after install: the replayed ids)."""
+    """Expert ids of each router call in call order; create it after install_routing_replay to see the replayed ids."""
 
     def __init__(self, model):
         self.calls = []
@@ -172,8 +163,7 @@ PROMPT, COMPLETION = [5, 6, 7], [30, 31, 32]
 
 
 def _rollout_llm(rollout):
-    # vLLM's capture: one row per layer visit in execution order, i.e. the router call order. The last sampled
-    # token is never forwarded, so it has no row.
+    # vLLM's capture is the router-call order; the last sampled token is never forwarded, so it has no row.
     routed = rollout.numpy().astype(np.uint8)[: len(PROMPT) + len(COMPLETION) - 1]
     output = SimpleNamespace(prompt_token_ids = PROMPT, outputs = [SimpleNamespace(token_ids = COMPLETION, routed_experts = routed)])
     return SimpleNamespace(generate = lambda *a, **k: [output])
@@ -185,11 +175,9 @@ def test_visit_map_matches_vllm_layer_visit_ids():
     )
     keys, rows, width = rr._visit_map(config)
     assert width == 6 + 2 * 2
-    # vLLM's rows: 0, 1 before the loop, 2-3 / 4-5 / 6-7 for the three passes, 8, 9 after it.
     want = {(0, 0): 0, (1, 0): 1, (2, 0): 2, (3, 0): 3, (2, 1): 4, (3, 1): 5, (2, 2): 6, (3, 2): 7, (4, 0): 8, (5, 0): 9}
     got = {(k % 6, k // 6): r for k, r in zip(keys.tolist(), rows.tolist())}
     assert got == want
-    # loop_config (the checkpoint's form) and a text_config wrapper give the same map.
     nested = SimpleNamespace(text_config = SimpleNamespace(
         num_hidden_layers = 6, loop_num_passes = 3, loop_config = {"core_start": 2, "core_end": 4, "num_passes": 3},
     ))
@@ -218,7 +206,7 @@ def _replay_run(r3, monkeypatch, make_model, checkpointing = False):
         model(input_ids = ids, attention_mask = torch.ones_like(ids))
     rollout = calls.take()
     calls.remove()
-    # Each pass of a looped layer routes elsewhere: one row per layer would replay the wrong pass.
+    # Looped passes must route differently, else a one-row-per-layer capture would pass this test by accident.
     for layer in range(LOOP_START, LOOP_END):
         cols = [c for c, i in enumerate(ORDER) if i == layer]
         assert any(not torch.equal(rollout[:, a], rollout[:, b]) for a, b in zip(cols, cols[1:])), layer
@@ -242,14 +230,12 @@ def _replay_run(r3, monkeypatch, make_model, checkpointing = False):
 def test_every_visit_replays_its_rollout_experts(r3, monkeypatch):
     rollout, now, _, stats = _replay_run(r3, monkeypatch, _model)
     forwarded = len(PROMPT) + len(COMPLETION) - 1
-    # 100% agreement on every replayed token and visit; the last token has no rollout row.
     assert torch.equal(now[:forwarded], rollout[:forwarded])
     assert stats["replayed_tokens"] == len(PROMPT) + len(COMPLETION)
     assert stats["router_calls_replayed"] == NUM_VISITS
 
 
 def test_without_replay_the_update_moves_the_routes(monkeypatch):
-    # Base arm for the test above: the policy update really changes the routes.
     monkeypatch.delenv(rr.ROUTING_REPLAY_ENV, raising = False)
     model = _model()
     calls = _Calls(model)
