@@ -1550,13 +1550,7 @@ _STACKED_MOE_LORA_MODEL_TYPES = ("qwen3_moe", "deepseek_v2", "deepseek_v3")
 
 
 def _vllm_moe_lora_layout(config):
-    """(is_3d, gated) of the expert LoRA wrapper vLLM builds for this model, for the memory estimate.
-
-    FusedMoEWithLoRA (2D) keeps separate gate and up slices: lora_A (E, r, H) x 2 and lora_B (E, I, r) x 2, and
-    one slice of each when the activation is not gated. FusedMoE3DWithLoRA keeps one fused slice:
-    lora_A (E, r, H) and lora_B (E, 2I, r). It is used when the model class sets is_3d_moe_weight, which
-    patch_vllm_stacked_moe_lora and the Gemma-4 patch also set.
-    """
+    """(is_3d, gated) of the expert LoRA wrapper vLLM builds for this model, for the memory estimate."""
     # All Unsloth Zoo code licensed under LGPLv3
     text_config = getattr(config, "text_config", None) or config
     model_type = str(getattr(text_config, "model_type", None) or getattr(config, "model_type", None) or "")
@@ -4559,9 +4553,7 @@ def approximate_vllm_memory_usage(
     mlp_A  = hd * max_lora_rank * 2 + mlp_size * max_lora_rank
     mlp_B  = max_lora_rank * (mlp_size + mlp_size) + max_lora_rank * hd
     if is_moe:
-        # vLLM's expert LoRA buffers (see _vllm_moe_lora_layout), w13 then w2:
-        # 3D: A (E, r, H) + (E, r, I); B (E, 2I, r) + (E, H, r).
-        # 2D: the w13 A and B per gate / up slice, so gated models hold an extra (E, r, H).
+        # 2D gated keeps separate gate and up w13 slices; 3D and non-gated keep one.
         if moe_lora_layout is None:
             moe_lora_layout = _vllm_moe_lora_layout(config) if enable_lora else (True, True)
         is_3d, gated = moe_lora_layout

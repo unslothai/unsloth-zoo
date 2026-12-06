@@ -14,12 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""The vLLM memory estimate charges the expert LoRA buffers vLLM really allocates.
-
-The shape table is recorded from vllm/lora/layers/fused_moe.py in vLLM 0.11.2 (FusedMoEWithLoRA: w1 / w3 / w2,
-always gated) and vLLM 0.29.0 (FusedMoEWithLoRA with one w13 slice when not gated, FusedMoE3DWithLoRA with one
-fused w13 slice). Shapes are per layer and per LoRA slot, E experts, rank r, hidden H, expert intermediate I.
-"""
+"""Expert LoRA shapes per layer and LoRA slot, from vllm/lora/layers/fused_moe.py; 2D not-gated and 3D are 0.29.0 only."""
 
 import sys
 import os
@@ -33,17 +28,16 @@ from unsloth_zoo import vllm_utils
 
 GB = 1024 ** 3
 
-# (lora_A shapes, lora_B shapes) for one layer, one slot.
 VLLM_EXPERT_LORA_SHAPES = {
-    "2d_gated": (  # vLLM 0.11.2 and 0.29.0 FusedMoEWithLoRA, gated activation
+    "2d_gated": (
         lambda E, r, H, I: [(E, r, H), (E, r, H), (E, r, I)],
         lambda E, r, H, I: [(E, I, r), (E, I, r), (E, H, r)],
     ),
-    "2d_not_gated": (  # vLLM 0.29.0 FusedMoEWithLoRA, is_act_and_mul False
+    "2d_not_gated": (
         lambda E, r, H, I: [(E, r, H), (E, r, I)],
         lambda E, r, H, I: [(E, I, r), (E, H, r)],
     ),
-    "3d": (  # vLLM 0.29.0 FusedMoE3DWithLoRA
+    "3d": (
         lambda E, r, H, I: [(E, r, H), (E, r, I)],
         lambda E, r, H, I: [(E, 2 * I, r), (E, H, r)],
     ),
@@ -63,7 +57,7 @@ def _numel(shapes):
 def _table_bytes(name, config, r):
     E, H, I = config.num_experts, config.hidden_size, config.moe_intermediate_size
     a, b = VLLM_EXPERT_LORA_SHAPES[name]
-    return config.num_hidden_layers * (_numel(a(E, r, H, I)) + _numel(b(E, r, H, I))) * 2  # fp16 / bf16
+    return config.num_hidden_layers * (_numel(a(E, r, H, I)) + _numel(b(E, r, H, I))) * 2
 
 
 def _qwen3_30b_a3b():
@@ -108,10 +102,9 @@ def test_each_layout_charges_vllms_buffers(name, r, monkeypatch):
 
 
 def test_3d_layout_total_matches_table(monkeypatch):
-    # Attention LoRA is the same in both arms, so the expert part is what LoRA adds over the 3D table's experts.
+    # Attention LoRA is the same in both layouts and cancels in the difference, leaving the expert buffers.
     config, r = _qwen3_30b_a3b(), 64
     gated_2d = _lora_gap(config, monkeypatch, r, moe_lora_layout = LAYOUTS["2d_gated"])
-    # Qwen3-30B-A3B at r = 64: the 2D gated buffers are 1.5 GiB above the 3D ones.
     assert gated_2d - _lora_gap(config, monkeypatch, r, moe_lora_layout = LAYOUTS["3d"]) == \
         pytest.approx(1.5, rel = 1e-3)
     assert _table_bytes("2d_gated", config, r) / GB == pytest.approx(6.1875)
@@ -119,7 +112,6 @@ def test_3d_layout_total_matches_table(monkeypatch):
 
 
 def test_default_layout_for_a_2d_moe_model_is_gated_2d(monkeypatch):
-    # Qwen2-MoE is 2D on every vLLM (and without vLLM): the default estimate charges both gate and up slices.
     config, r = _qwen2_moe(), 16
     default = _lora_gap(config, monkeypatch, r)
     explicit = _lora_gap(config, monkeypatch, r, moe_lora_layout = LAYOUTS["2d_gated"])
@@ -130,7 +122,6 @@ def test_default_layout_for_a_2d_moe_model_is_gated_2d(monkeypatch):
 
 
 def test_default_estimate_charges_each_expert_at_vllms_2d_size(monkeypatch):
-    # No layout passed: each extra expert of a 2D MoE model costs its full gated 2D buffers.
     r = 32
     many, few = _qwen2_moe(), _qwen2_moe()
     few.num_experts = 40
