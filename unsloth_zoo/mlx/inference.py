@@ -7411,11 +7411,12 @@ def _dense_prefill_qmm(module, x, bindings):
     one-column output (matvec, kernel picked per row count) would need a check per prompt length: native.
     Calls it declines go to the tiled route when that is on, exact by construction and not compared.
     """
-    if not _dense_prefill_serves():
-        return None
+    # Shape checks first: a decode step makes hundreds of one-row calls, and the NAX check below reads the environment.
     if not isinstance(x, mx.array) or x.ndim < 2 or x.dtype not in (mx.bfloat16, mx.float16) or not x.shape[-1]:
         return None
     if x.size == x.shape[-1]:  # one row: the dense route needs 1024, the tiled tile pads past stock's
+        return None
+    if not _dense_prefill_serves():
         return None
     w, scales, biases = module.get("weight"), module.get("scales"), module.get("biases")
     if not isinstance(w, mx.array) or w.ndim != 2 or not isinstance(scales, mx.array):
