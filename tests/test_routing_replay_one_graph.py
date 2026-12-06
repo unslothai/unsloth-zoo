@@ -165,8 +165,6 @@ def test_one_graph_under_inductor(replay):
 
 @pytest.mark.parametrize("default_device", ["meta", "cpu"])
 def test_install_under_a_default_device_keeps_the_layer_tensor_on_the_cpu(replay, default_device):
-    # A meta (or GPU) default device at install time must not move the hook's layer tensor: on meta the compiled
-    # forward would run the fake route op (uninitialised ids), on a GPU it would sync once per router call.
     model = _Model()
     with torch.device(default_device):
         assert replay.install_routing_replay(model) == LAYERS

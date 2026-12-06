@@ -1550,9 +1550,8 @@ def _compact_ids(forced):
 
 def _router_hook(layer_index, compact = None):
     # compact: (MoE index, MoE layer count) for mixed dense/MoE; vLLM 0.21 skips dense layers.
-    # Compiled, the layer is read from this CPU tensor (a graph input), never from the ints above. Pinned to
-    # the CPU: under a default device context it would land on meta (the fake op then runs instead of the real
-    # one) or on a GPU (a host sync per router call).
+    # Compiled, the layer is read from this graph input, never from the ints above. Pinned to the CPU: on meta
+    # the fake op would run instead of the real one, on a GPU every router call syncs.
     where = torch.tensor(
         [layer_index, -1 if compact is None else compact[0], -1 if compact is None else compact[1]],
         dtype = torch.int64, device = "cpu",
