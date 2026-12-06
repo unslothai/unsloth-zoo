@@ -853,9 +853,11 @@ def _grouped_mm_triton_impl(inputs, weight, offsets):
 
 def _grouped_mm_eager_all_rows(inputs, weight, offsets):
     # The per-expert loop stops at offsets[-1]; the op promises M rows (a dX of fewer rows fails autograd's check).
-    out = _grouped_mm_eager(inputs, weight, offsets)
-    if out.shape[0] != inputs.shape[0]:
-        out = torch.cat((out, out.new_zeros((inputs.shape[0] - out.shape[0], out.shape[1]))))
+    # Autocast off: the op promises inputs' dtype, as the Triton kernel returns.
+    with torch.autocast(device_type = inputs.device.type, enabled = False):
+        out = _grouped_mm_eager(inputs, weight, offsets)
+        if out.shape[0] != inputs.shape[0]:
+            out = torch.cat((out, out.new_zeros((inputs.shape[0] - out.shape[0], out.shape[1]))))
     return out.contiguous()
 
 
@@ -1940,6 +1942,10 @@ def _slice_takes_triton(inputs, weight, plan):
         and weight.dtype == inputs.dtype
         and _triton_grouped_mm_rows_ok(inputs.device, plan.num_rows, plan.num_experts, K, N)
     ):
+        return False
+    # The ROCm layout rule of _grouped_mm_triton_impl, so a planned slice takes the full stack's kernel or loop.
+    if _triton_grouped_mm_layout_declines(inputs.device, weight) and not torch.compiler.is_compiling() \
+            and not _cuda_capturing(inputs.device):
         return False
     from unsloth_zoo.temporary_patches import moe_grouped_fp16 as mg
     return mg.triton_grouped_available(inputs.device)

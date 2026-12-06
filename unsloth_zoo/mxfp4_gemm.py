@@ -822,9 +822,11 @@ def mxfp4_grouped_mm_available(device = None) -> bool:
     """Whether the fused kernel compiles on ``device`` and matches dequantize + matmul on a probe."""
     if not _HAS_TRITON or not torch.cuda.is_available() or _triton_too_old():
         return False
-    device = torch.device(device) if device is not None else torch.device("cuda", torch.cuda.current_device())
+    device = torch.device(device) if device is not None else torch.device("cuda")
     if device.type != "cuda":
         return False
+    if device.index is None:
+        device = torch.device("cuda", torch.cuda.current_device())
     if not is_rocm_torch(torch) and not _triton_lowers_dot(
         torch.cuda.get_device_capability(device), triton.__version__,
     ):
@@ -837,9 +839,20 @@ def mxfp4_grouped_mm_available(device = None) -> bool:
     return _grouped_mm_available_eager(device, key)
 
 
+def _probe_context_ok(device):
+    """False inside a graph capture (the probe syncs): dequantize this call, probe on the next uncaptured one."""
+    try:
+        with torch.cuda.device(device):
+            return not torch.cuda.is_current_stream_capturing()
+    except Exception:
+        return True
+
+
 def _grouped_mm_available_eager(device, key):
     if key in _AVAILABLE:
         return _AVAILABLE[key]
+    if not _probe_context_ok(device):
+        return False
     ok = False
     try:
         with torch.autocast(device.type, enabled = False), torch.no_grad():
@@ -854,9 +867,28 @@ def _grouped_mm_available_eager(device, key):
     return ok
 
 
+def _grouped_mm_available_in_trace(key):
+    """The verdict a traced graph bakes in; only a passing probe is kept, the next eager call repeats a failed one
+    and warns."""
+    if key in _AVAILABLE:
+        return _AVAILABLE[key]
+    device = torch.device(key)
+    # A dispatch mode left on with fake mode lifted (make_fx's proxy mode) would record the probe's ops.
+    if getattr(torch._C, "_len_torch_dispatch_stack", lambda: 0)() or not _probe_context_ok(device):
+        return False
+    try:
+        with torch.autocast(device.type, enabled = False), torch.no_grad():
+            ok = _probe(device)
+    except Exception:
+        return False
+    if ok:
+        _AVAILABLE[key] = True
+    return ok
+
+
 def _make_grouped_mm_available_outside_trace():
     from unsloth_zoo.mxfp4_dequant import _outside_trace
-    return _outside_trace(lambda key: _grouped_mm_available_eager(torch.device(key), key))
+    return _outside_trace(_grouped_mm_available_in_trace)
 
 
 _grouped_mm_available_outside_trace = _make_grouped_mm_available_outside_trace()
