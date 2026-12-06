@@ -832,8 +832,7 @@ def mxfp4_grouped_mm_available(device = None) -> bool:
     key = str(device)
     from unsloth_zoo.mxfp4_dequant import _tracing
     if _tracing():
-        # Traced, the cache read guards on _AVAILABLE and the probe (generator, .item()) breaks the graph: probe
-        # outside the trace and bake in the verdict.
+        # Traced, the _AVAILABLE read and the probe break the graph: probe outside the trace, bake in the verdict.
         return _grouped_mm_available_outside_trace(key)
     return _grouped_mm_available_eager(device, key)
 

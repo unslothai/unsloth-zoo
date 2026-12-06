@@ -2021,9 +2021,7 @@ def _mxfp4_default_max_rows(capability):
 
 @_assume_constant_result
 def _mxfp4_auto_max_rows(device):
-    """Capability cutoff for an indexed CUDA device, constant under torch.compile: tracing the capability cache lookup
-    guards on the dict, which _triton_grouped_mm_max_rows then fills mid-trace (same-frame guard failure, or a
-    recompile on the next call)."""
+    """Cutoff for an indexed CUDA device; constant under torch.compile, as the capability dict fills mid-trace."""
     if is_rocm_torch(torch):
         return 192
     return _mxfp4_default_max_rows(_triton_grouped_mm_capability(device.index))

@@ -83,8 +83,7 @@ def test_default_table():
         assert mu._mxfp4_default_max_rows(capability) == 192
 
 
-# Fakes below mxfp4_grouped_mm_available (CUDA present, Triton new enough, probe), never the lookups under test. The
-# probe is eager only (generator, .item()) like the real one: traced, it breaks the graph.
+# Fakes CUDA, Triton and the probe, never the lookups under test; keep the probe eager (traced, it breaks the graph).
 _FAKE_SM120 = """
 import types, torch
 import unsloth_zoo.mxfp4_gemm as mg
@@ -136,7 +135,6 @@ _ENV = (
 
 @pytest.fixture
 def cold_sm120(monkeypatch):
-    """Cold capability and availability caches: a cold torch.compile runs both lookups itself."""
     for name in _ENV:
         monkeypatch.delenv(name, raising = False)
     scope = {"PATCH": monkeypatch.setattr}
@@ -184,7 +182,7 @@ print("OK")
 
 @pytest.mark.parametrize("rows", [256, 768])
 def test_cold_compile_with_lora_limit_same_frame(rows):
-    # Fresh interpreter: cold caches, cutoff + availability + LoRA limit in one frame before a graph break.
+    # Fresh interpreter so the module-level caches start cold.
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     env = dict(os.environ, CUDA_VISIBLE_DEVICES = "", UNSLOTH_IS_PRESENT = "1")
     env["PYTHONPATH"] = root + os.pathsep + env.get("PYTHONPATH", "")
