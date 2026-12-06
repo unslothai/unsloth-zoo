@@ -25,7 +25,7 @@ def test_a_one_row_call_skips_the_nax_check(monkeypatch):
 
     # The torch shim's arrays are torch tensors (`size` is a method), so the row-count check cannot run there.
     if mlx_is_simulated():
-        pytest.skip("needs real MLX, the torch shim is installed")
+        pytest.skip(reason = "needs real MLX: under the torch shim x.size is a method")
     import mlx.nn as nn
     from unsloth_zoo.mlx import attention, inference
 
