@@ -17,6 +17,12 @@
 import pytest
 
 mx = pytest.importorskip("mlx.core")
+# The torch shim (tests/mlx_simulation) hands back torch tensors, whose .size is a method, so the route's row
+# count check cannot see a one-row call there; the ordering under test needs real MLX arrays.
+pytestmark = pytest.mark.skipif(
+    "mlx_simulation" in (getattr(mx, "__file__", "") or ""),
+    reason = "needs a real mlx install (Apple Silicon, or Linux mlx[cpu]); the torch shim has no MLX array semantics",
+)
 
 
 def test_a_one_row_call_skips_the_nax_check(monkeypatch):
