@@ -62,6 +62,10 @@ modifications =
       adds query_map_offset_dtype; triton/backward.py _build_index_query_map and
       the impl/ops.py fake store the reverse-map CSR offsets (which reach
       seq_len * topk) as int64 once they pass int32 instead of wrapping.
+    - Reverse map at 2**31 selections: query_map_offset_dtype widens 1024
+      entries before 2**31 so the int32 BLOCK_M tile walk cannot wrap, and
+      _build_index_query_map sorts a row longer than INT_MAX (CUDA torch.sort's
+      limit up to torch 2.15) in chunks with a stable counting placement.
 
 file_count = 18 python modules + this MANIFEST + LICENSE
 

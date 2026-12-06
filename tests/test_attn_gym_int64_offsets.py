@@ -22,15 +22,12 @@ Qwen4 QSA selects 2051 tokens per query, padded to topk 4096 for the gather kern
 import pytest
 import torch
 
-pytest.importorskip("triton")
-try:
-    from unsloth_zoo._vendored.attn_gym._backends.triton import utils
-    from unsloth_zoo._vendored.attn_gym.sparse.gather_attn.impl.triton import backward
-except Exception as e:
-    pytest.skip(
-        reason = f"vendored gather_attn needs Triton >= 3.5 (triton.constexpr_function): {e}",
-        allow_module_level = True,
-    )
+triton = pytest.importorskip("triton")
+if not hasattr(triton, "constexpr_function"):
+    pytest.skip("vendored gather_attn needs Triton >= 3.5 (triton.constexpr_function)", allow_module_level = True)
+
+from unsloth_zoo._vendored.attn_gym._backends.triton import utils # noqa: E402
+from unsloth_zoo._vendored.attn_gym.sparse.gather_attn.impl.triton import backward # noqa: E402
 
 
 def test_offset_dtype_boundary():
@@ -39,6 +36,23 @@ def test_offset_dtype_boundary():
     assert utils.query_map_offset_dtype(1 << 20, 2048) == torch.int64
     assert utils.query_map_offset_dtype(4096, 512) == torch.int32
     assert utils.query_map_offset_dtype(1 << 40, 0) == torch.int32
+    # int32 offsets leave room for a whole BLOCK_M tile past the last entry.
+    headroom = utils.QUERY_MAP_TILE_HEADROOM
+    assert utils.query_map_offset_dtype((1 << 31) - headroom, 1) == torch.int32
+    assert utils.query_map_offset_dtype((1 << 31) - headroom + 1, 1) == torch.int64
+    assert utils.query_map_offset_dtype(((1 << 26) - 1), 32) == torch.int64  # 2**31 - 32
+
+
+@pytest.mark.parametrize("block_m", [16, 32, 64])
+def test_int32_tile_walk_cannot_wrap(block_m):
+    # The sparse-KV gradient walks tl.range(entry_start, entry_end, BLOCK_M) and forms
+    # entry_tile + arange(BLOCK_M) in the offsets' dtype: with int32 offsets the largest
+    # lane of the last tile must stay below 2**31.
+    largest_int32_end = (1 << 31) - utils.QUERY_MAP_TILE_HEADROOM
+    assert utils.query_map_offset_dtype(largest_int32_end, 1) == torch.int32
+    last_tile = largest_int32_end - 1
+    assert last_tile + block_m - 1 < (1 << 31)
+    assert last_tile + block_m < (1 << 31)  # the loop's next induction value
     with pytest.raises(ValueError):
         utils.query_map_offset_dtype((1 << 31) + 1, 1)
 
@@ -109,3 +123,74 @@ def test_fake_state_matches_launcher_dtype():
                 query, sparse_kv, None, kv_indices, sink, None, None, 0, True, 1.0, True, "triton",
             )
             assert state[1].dtype == dtype, (seq_len, state[1].dtype)
+
+
+def _check_same_map(kv_indices, sparse_seq_len, selected, offsets, ref_selected, ref_offsets):
+    assert offsets.dtype == ref_offsets.dtype
+    assert torch.equal(offsets, ref_offsets)
+    for b in range(kv_indices.shape[0]):
+        lo, hi = int(ref_offsets[b, 0]), int(ref_offsets[b, -1])
+        # Every block's query list (the only part kernels read) matches a stable sort exactly.
+        assert torch.equal(selected[b, lo:hi], ref_selected[b, lo:hi])
+
+
+@pytest.mark.parametrize("chunk", [1, 7, 64, 296, 10_000])
+def test_chunked_reverse_map_matches_single_sort(monkeypatch, chunk):
+    g = torch.Generator().manual_seed(1)
+    # Includes negative (unused) and out-of-pool keys, which bucket before and after the pool.
+    kv_indices = torch.randint(-3, 26, (2, 37, 8), generator = g, dtype = torch.int32)
+    sort_calls = []
+    real_sort = torch.sort
+
+    def stable_sort(t, *args, **kwargs):
+        sort_calls.append(t.shape[-1])
+        kwargs["stable"] = True
+        return real_sort(t, *args, **kwargs)
+
+    monkeypatch.setattr(torch, "sort", stable_sort)
+    ref_selected, ref_offsets = backward._build_index_query_map(kv_indices, 19, None, None)
+    assert sort_calls == [37 * 8]
+    sort_calls.clear()
+
+    monkeypatch.setattr(backward, "_SORT_MAX_ELEMENTS", 37 * 8 - 1)
+    monkeypatch.setattr(backward, "_REVERSE_MAP_CHUNK", chunk)
+    selected, offsets = backward._build_index_query_map(kv_indices, 19, None, None)
+    # No single sort sees more than one chunk.
+    assert sort_calls and max(sort_calls) <= chunk
+    assert selected.shape == ref_selected.shape and selected.dtype == torch.int32
+    _check_same_map(kv_indices, 19, selected, offsets, ref_selected, ref_offsets)
+
+    monkeypatch.setattr(backward, "query_map_offset_dtype", lambda seq_len, topk: torch.int64)
+    selected64, offsets64 = backward._build_index_query_map(kv_indices, 19, None, None)
+    _check_same_map(kv_indices, 19, selected64, offsets64, ref_selected, ref_offsets.long())
+
+
+def test_long_row_never_sorts_past_cuda_limit(monkeypatch):
+    # seq_len * topk = 2**31 (Qwen4 QSA at 524,288 tokens): CUDA torch.sort up to torch 2.15
+    # rejects a dimension longer than INT_MAX, so no single sort may see the whole row.
+    real_sort = torch.sort
+    sizes = []
+
+    def checked_sort(t, *args, **kwargs):
+        sizes.append(t.shape[-1])
+        return real_sort(t, *args, **kwargs)
+
+    monkeypatch.setattr(torch, "sort", checked_sort)
+    kv_indices = torch.empty((1, 524_288, 4096), dtype = torch.int32, device = "meta")
+    selected, offsets = backward._build_index_query_map(kv_indices, 524_288, None, None)
+    assert sizes and max(sizes) <= backward._SORT_MAX_ELEMENTS
+    assert offsets.dtype == torch.int64 and offsets.shape == (1, 524_289)
+    assert selected.shape == (1, 1 << 31) and selected.dtype == torch.int32
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason = "needs CUDA")
+@pytest.mark.parametrize("packed", [False, True])
+def test_chunked_reverse_map_matches_single_sort_cuda(monkeypatch, packed):
+    g = torch.Generator().manual_seed(2)
+    kv_indices = torch.randint(-1, 40, (2, 300, 16), generator = g, dtype = torch.int32).cuda()
+    cu_seqlens = torch.tensor([0, 100, 300], dtype = torch.int32, device = "cuda") if packed else None
+    ref_selected, ref_offsets = backward._build_index_query_map(kv_indices, 33, cu_seqlens, cu_seqlens)
+    monkeypatch.setattr(backward, "_SORT_MAX_ELEMENTS", 1000)
+    monkeypatch.setattr(backward, "_REVERSE_MAP_CHUNK", 333)
+    selected, offsets = backward._build_index_query_map(kv_indices, 33, cu_seqlens, cu_seqlens)
+    _check_same_map(kv_indices, 33, selected, offsets, ref_selected, ref_offsets)

@@ -151,12 +151,18 @@ def requires_int64_offsets(*tensors: torch.Tensor | None) -> bool:
     return False
 
 
+# Modified by Unsloth: headroom below 2**31 for int32 reverse-map offsets. The sparse-KV
+# gradient kernels walk [entry_start, entry_end) in BLOCK_M tiles (BLOCK_M <= 64) in the
+# offsets' dtype, so entry_tile + BLOCK_M - 1 must still fit; 1024 covers any tile.
+QUERY_MAP_TILE_HEADROOM = 1024
+
+
 # Modified by Unsloth: reverse-map offset width, shared by the launcher and the fake op.
 def query_map_offset_dtype(seq_len: int, topk: int) -> torch.dtype:
     """Query IDs are int32; the exclusive CSR offsets of one batch row reach seq_len * topk."""
     if topk and seq_len > 2**31:
         raise ValueError("Gather reverse-map query IDs must fit in int32.")
-    return torch.int32 if seq_len * topk < 2**31 else torch.int64
+    return torch.int32 if seq_len * topk <= 2**31 - QUERY_MAP_TILE_HEADROOM else torch.int64
 
 
 def can_use_tensor_descriptor(tensor: torch.Tensor) -> bool:
