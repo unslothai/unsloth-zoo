@@ -706,9 +706,11 @@ _TRITON_GROUPED_MM_AUTO_ROWS = {
 # ROCm 7.13 / 7.14 it fails the training-shaped probe, so the LoRA GEMMs ran as about 3.8k per-expert mm per step.
 # gfx1151 (Strix Halo) LoRA GEMMs on Triton, Qwen3-30B-A3B layer shape (E 128, top-8), r16, bf16: 1.26x step speed on
 # Linux. Windows (triton-windows) timed 1.76x on one box and 0.94x on another, so auto keeps it on the loop there.
-# Base-sized classes are not timed yet and stay on torch; other ROCm archs keep the loop. =1 forces Triton anywhere.
+# Linux gfx1151 "many" base GEMMs up to 64 rows/expert on Triton: 21% faster step on Qwen3.8-Flash-Next UD-IQ1_S GGUF
+# LoRA (E 512, ~40 rows/expert), same losses. At E 128 / 256 rows/expert the loop wins (Triton fwd 0.66-0.75x), hence
+# the cap. Other base classes and ROCm archs keep the loop. =1 forces Triton anywhere, =0 keeps torch.
 _TRITON_GROUPED_MM_AUTO_ROWS_ROCM = {
-    (11, 5): {"lora": -1, "many": 0, "few": 0, "dw": 0, "dw_few": 0},
+    (11, 5): {"lora": -1, "many": 64, "few": 0, "dw": 0, "dw_few": 0},
 }
 _TRITON_GROUPED_MM_CAPABILITY = {}
 _TRITON_GROUPED_MM_POLICY = {}
