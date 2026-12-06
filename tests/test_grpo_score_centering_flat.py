@@ -1,7 +1,6 @@
 """Vectorized sampler-head extraction and the FlatLogprobs request: same heads and same caller-visible logprobs
 as the per-position dict walk, entry for entry."""
 import itertools
-import math
 import random
 import types
 from dataclasses import dataclass, field
@@ -166,6 +165,26 @@ def test_cut_flat_matches_dict_cut(seed, asked):
     assert isinstance(flat_completion.logprobs, list)
     assert _canon(flat_completion.logprobs) == _canon(dict_completion.logprobs)
 
+
+
+class _SliceOnly(list):
+    """A column that converts on slice reads only, like vLLM's numpy-backed column views."""
+    def __getitem__(self, index):
+        if not isinstance(index, slice):
+            raise AssertionError("per-element column read")
+        return list.__getitem__(self, index)
+
+
+def test_cut_flat_reads_column_slices_only():
+    rng = random.Random(7)
+    positions = _positions(rng, 20, 4, 151936)
+    token_ids = [p[3] for p in positions]
+    flat = _build(positions, 4, True)
+    expected = types.SimpleNamespace(token_ids = list(token_ids), logprobs = list(flat))
+    sc._as_requested(expected, 1)
+    for name in ("token_ids", "logprobs", "ranks", "decoded_tokens"):
+        setattr(flat, name, _SliceOnly(getattr(flat, name)))
+    assert _canon(sc._cut_flat(flat, token_ids, 1)) == _canon(expected.logprobs)
 
 class _Params:
     def __init__(self, logprobs, prompt_logprobs = None, has_flat = True):

@@ -557,14 +557,14 @@ def _cut_flat(positions, token_ids, asked):
         lengths = [e - s for s, e in zip(starts[:n], ends[:n])]
         if min(lengths) < 0 or starts[1:n] != ends[:n - 1]:
             raise ValueError("non-contiguous FlatLogprobs")
-        flat_ids, flat_logps, flat_ranks = positions.token_ids, positions.logprobs, positions.ranks
-        decoded = getattr(positions, "decoded_tokens", None) or [None] * len(flat_ids)
         if b > a:
-            ranks = flat_ranks[a:b]
-            if None in ranks:
-                # A rank None entry is kept only as the sampled token.
-                ranks = [asked + 1 if r is None else r for r in ranks]
-            tok = numpy.array(flat_ids[a:b], dtype = numpy.int64)
+            # One slice per column: vLLM's numpy-backed columns convert per element on index reads.
+            flat_ids, flat_logps, flat_ranks = positions.token_ids[a:b], positions.logprobs[a:b], positions.ranks[a:b]
+            decoded = getattr(positions, "decoded_tokens", None)
+            decoded = [None] * (b - a) if decoded is None else decoded[a:b]
+            # A rank None entry is kept only as the sampled token.
+            ranks = [asked + 1 if r is None else r for r in flat_ranks] if None in flat_ranks else flat_ranks
+            tok = numpy.array(flat_ids, dtype = numpy.int64)
             rank = numpy.array(ranks, dtype = numpy.int64)
             pos = numpy.repeat(numpy.arange(n, dtype = numpy.int64), numpy.array(lengths, dtype = numpy.int64))
             sampled = numpy.array([int(t) for t in token_ids[:n]], dtype = numpy.int64)
@@ -583,9 +583,8 @@ def _cut_flat(positions, token_ids, asked):
             first, last = first[keep], last[keep]
             by_first = numpy.argsort(first)
             first, last = first[by_first], last[by_first]
-            for j, f, l in zip(pos[first].tolist(), first.tolist(), last.tolist()):
-                i = a + l
-                out[j][flat_ids[a + f]] = Logprob(logprob = flat_logps[i], rank = flat_ranks[i], decoded_token = decoded[i])
+            for j, f, e in zip(pos[first].tolist(), first.tolist(), last.tolist()):
+                out[j][flat_ids[f]] = Logprob(logprob = flat_logps[e], rank = flat_ranks[e], decoded_token = decoded[e])
     for j in range(n, L):
         out.append(positions[j])
     return out
