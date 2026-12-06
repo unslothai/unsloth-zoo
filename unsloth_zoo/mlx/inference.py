@@ -8926,8 +8926,28 @@ class _TreeRows:
         return self._cache.update_and_fetch(keys, values)
 
 
-def _tree_attention(queries, keys, values, scale, tree):
-    return _verify_invariant_attention(queries.shape[2])(queries, keys, values, scale, tree.depth, tree.path)
+def _tree_attention(queries, keys, values, scale, tree, invariant):
+    if invariant:
+        return _verify_invariant_attention(queries.shape[2])(queries, keys, values, scale, tree.depth, tree.path)
+    length, gqa, mask = queries.shape[2], queries.shape[1] // keys.shape[1], _tree_mask(tree, keys.shape[2])
+    prefix = keys.shape[2] - length
+    # The row chunks `_native_causal_attention` takes where it chunks a chain block; elsewhere launches differ.
+    chunks = _causal_chunks(gqa, queries.shape[-1], prefix, length, min(8, 32 // gqa), attention.mlx_setting("MLX_SDPA_BLOCKS", 0))
+    return mx.concatenate([mx.fast.scaled_dot_product_attention(
+        queries[:, :, start : start + rows], keys[:, :, : prefix + start + rows], values[:, :, : prefix + start + rows],
+        scale = scale, mask = mask[start : start + rows, : prefix + start + rows]) for start, rows in chunks], axis = 2)
+
+
+def _tree_mask(tree, length):
+    cached = _VERIFY_STATE.tree_mask
+    if cached is not None and cached[0] is tree and cached[1] == length:
+        return cached[2]
+    rows = tree.depth.size
+    taken = mx.arange(tree.path.shape[1])[None] <= tree.depth[:, None]
+    ancestors = mx.any((tree.path[..., None] == mx.arange(rows)) & taken[..., None], axis = 1)
+    mask = mx.concatenate([mx.ones((rows, length - rows), mx.bool_), ancestors], axis = 1)
+    _VERIFY_STATE.tree_mask = (tree, length, mask)
+    return mask
 
 
 def _verify_gdn_fits(layer, inputs, mask, cache):
@@ -9082,6 +9102,8 @@ def _verify_gdn(self, layer, inputs, cache, route, with_states, qk_eps, l2 = Fal
                     replay = functools.partial(with_states, q, k, v, a, b, layer.A_log, layer.dt_bias, advanced,
                                                use_kernel = True, state_steps = 0)
                     _VERIFY_STATE.tapes.append(_VerifyTape(cache, 1, replay, None, folds = True, has_final = not pathsum))
+                    if tree is not None:
+                        _VERIFY_STATE.tree_layers.add(id(cache))
                     return y, final, mx.broadcast_to(final[:, None], (batch, steps, *final.shape[1:]))
                 output, _ = cache.update_recurrent(1, length, update)
                 if hasattr(cache, "advance"):
@@ -9122,6 +9144,8 @@ def _verify_gdn(self, layer, inputs, cache, route, with_states, qk_eps, l2 = Fal
             replay = functools.partial(with_states, q, k, v, a, b, layer.A_log, layer.dt_bias, entry,
                                        use_kernel = True, state_steps = 0)
             _VERIFY_STATE.tapes.append(_VerifyTape(cache, 1, replay, None, folds = True, has_final = not pathsum))
+            if tree is not None:
+                _VERIFY_STATE.tree_layers.add(id(cache))
             return y, final, mx.broadcast_to(final[:, None], (batch, steps, *final.shape[1:]))
         output, _ = cache.update_recurrent(1, length, update)
     elif tree is not None:
@@ -10167,8 +10191,8 @@ def _exact_verify_class(base, name, *cache_key):
 
     def verify(self, language_model, inputs, *, cache = None, **kwargs):
         outer, outer_tapes = getattr(_VERIFY_STATE, "serving", False), getattr(_VERIFY_STATE, "tapes", None)
-        outer_checks = getattr(_VERIFY_STATE, "verify_checks", None)
-        _VERIFY_STATE.verify_checks = {}
+        outer_checks, outer_layers = getattr(_VERIFY_STATE, "verify_checks", None), getattr(_VERIFY_STATE, "tree_layers", None)
+        _VERIFY_STATE.verify_checks, _VERIFY_STATE.tree_layers = {}, set()
         _VERIFY_STATE.serving = bool(getattr(language_model, "_unsloth_verify_scopes", 0)
                                      and not language_model.training and _verify_bindings_intact(bindings))
         _VERIFY_STATE.tapes = [] if _VERIFY_STATE.serving and taped is not None and _verify_bindings_intact(tape_bindings) else None
@@ -10177,6 +10201,11 @@ def _exact_verify_class(base, name, *cache_key):
                                      and vars(language_model).get("_unsloth_pathsum_verify"))
         try:
             output = base.verify(self, language_model, inputs, cache = cache, **kwargs)
+            # Each layer's tree branch records its cache; a layer that took any other path verified the block as a chain.
+            if (getattr(_VERIFY_STATE, "tree", None) is not None
+                    and any(id(entry) not in _VERIFY_STATE.tree_layers for entry in cache or ())):
+                output.gdn_states.abort()
+                raise RuntimeError("a layer verified a draft tree's block as a chain")
             if getattr(_VERIFY_STATE, "tree_head", None) is not None and output.hidden_states:
                 rows = _VERIFY_STATE.tree.depth.size  # a layer captured before the block narrowed holds every row
                 output.hidden_states = [h if h.shape[1] == rows else h[:, :rows] for h in output.hidden_states]
@@ -10186,7 +10215,7 @@ def _exact_verify_class(base, name, *cache_key):
                 transaction._unsloth_tapes = _VERIFY_STATE.tapes
             return output
         finally:
-            _VERIFY_STATE.verify_checks = outer_checks
+            _VERIFY_STATE.verify_checks, _VERIFY_STATE.tree_layers = outer_checks, outer_layers
             _VERIFY_STATE.pathsum = outer_pathsum
             _VERIFY_STATE.serving, _VERIFY_STATE.tapes = outer, outer_tapes
 
@@ -10448,17 +10477,16 @@ def _exact_verify_class(base, name, *cache_key):
         # The native two-row call launches for both rows' keys, so pairs the rows below can mask come here.
         pair = isinstance(mask, str) and mask == "causal" or isinstance(mask, mx.array) and mask.ndim >= 4
         # A layer `row_invariant_attention` holds attends one-row blocks as its decode steps do.
-        invariant = _invariant_attention_held(attention)
+        invariant, tree = _invariant_attention_held(attention), getattr(_VERIFY_STATE, "tree", None)
         if (not getattr(_VERIFY_STATE, "serving", False) or x.ndim != 3 or x.shape[1] < 2 and not invariant
                 or x.shape[1] == 2 and not pair or not _verify_bindings_intact(attention_bindings)):
             return base._attention(self, attention, x, mask, cache, position_ids, position_embeddings)
         batch, length, _ = x.shape
         causal = isinstance(mask, mx.array) and family.causal_mask is not None and family.causal_mask(attention, cache, length)
         q_proj_output, keys, values = self._linears((attention.q_proj, attention.k_proj, attention.v_proj), x)
-        tree = getattr(_VERIFY_STATE, "tree", None)
         if tree is not None:
-            if not invariant or position_embeddings is not None or not isinstance(cache.offset, int):
-                raise RuntimeError("a draft tree attends on `row_invariant_attention` with one row's rotary positions")
+            if position_embeddings is not None or not isinstance(cache.offset, int):
+                raise RuntimeError("a draft tree attends with one row's rotary positions")
             # Each row at its one-token decode's position: the block's first, any rope delta in it, plus its depth.
             position_ids = _tree_position_ids(tree.depth, cache.offset, position_ids)
         queries, keys, values, gate, mask = attention._prepare_projected_qkv(
@@ -10467,7 +10495,8 @@ def _exact_verify_class(base, name, *cache_key):
         if padded:
             mask = None
         if tree is not None:
-            output = _tree_attention(queries, keys, values, attention.scale, tree)
+            output = _tree_attention(queries, keys, values, attention.scale, tree, invariant)
+            _VERIFY_STATE.tree_layers.add(id(cache))
             return self._linear(attention.o_proj, output.transpose(0, 2, 1, 3).reshape(batch, length, -1) * mx.sigmoid(gate))
         output = _invariant_attention(queries, keys, values, attention.scale, cache, "causal" if causal else mask,
                                       attend = _verify_invariant_attention(length)) if invariant else None
@@ -11724,18 +11753,17 @@ _TREE_VERIFY_CONTRACT = {
 
 @contextmanager
 def row_invariant_tree_verify(model, *, _modules = None):
-    """Enable draft-tree verification with row-invariant attention after warm-up admits its widths."""
+    """Enable draft-tree verification, its widths admitted at warm-up by `tree_verify_matches`."""
     changed = []
     try:
         with _VERIFY_LOCK:
             for family in SPECULATIVE_FAMILIES.values():
-                pins = family.capabilities.get("tree_verify")
+                # Trees stay off where the verifier's attention their branch runs in does not resolve.
+                parts = (family.capabilities.get("tree_verify"), family.capabilities.get("attention"), family.contract)
                 call = getattr(getattr(sys.modules.get(family.language), "LanguageModel", None), "__call__", None)
-                if pins is None or call is None or _resolved_bindings(pins) is None:
+                if call is None or None in parts or any(_resolved_bindings(p) is None for p in parts):
                     continue
                 modules = list(_fusion_modules(model, _modules))
-                if not any(isinstance(m, nn.Module) and "_unsloth_invariant_attention" in m.__dict__ for _, m in modules):
-                    continue
                 for module in {id(module): module for _, module in modules if getattr(type(module), "__call__", None) is call}.values():
                     module.__dict__["_unsloth_tree_verify"] = module.__dict__.get("_unsloth_tree_verify", 0) + 1
                     changed.append(module)
@@ -12732,18 +12760,19 @@ def _tree_position_ids(depth, offset, positions):
 
 @contextmanager
 def tree_verify(block, size = None):
-    """While open, the forward built verifies its block as `block`'s tree: each row is its path's one-token decode.
+    """While open, the forward built verifies its block as `block`'s tree: each row is its path's one-token decode, or
+    to rounding its path's chain verify where no attention holds `row_invariant_attention`.
     Given `size`, of rows in taking order it verifies the first `size()`, asked once its first `_TREE_HEAD_LAYERS` layers
     are submitted over the whole block: the GPU runs those while `size` waits for the lattice instead of idling."""
     outer = getattr(_VERIFY_STATE, "tree", None), getattr(_VERIFY_STATE, "tree_head", None)
-    outer_positions = getattr(_VERIFY_STATE, "tree_positions", None)
+    outer_cached = tuple(getattr(_VERIFY_STATE, name, None) for name in ("tree_positions", "tree_mask", "tree_layers"))
     _VERIFY_STATE.tree, _VERIFY_STATE.tree_head = block, None if size is None else [_TREE_HEAD_LAYERS, size]
-    _VERIFY_STATE.tree_positions = None
+    _VERIFY_STATE.tree_positions, _VERIFY_STATE.tree_mask, _VERIFY_STATE.tree_layers = None, None, set()
     try:
         yield
     finally:
         _VERIFY_STATE.tree, _VERIFY_STATE.tree_head = outer
-        _VERIFY_STATE.tree_positions = outer_positions
+        _VERIFY_STATE.tree_positions, _VERIFY_STATE.tree_mask, _VERIFY_STATE.tree_layers = outer_cached
 
 
 def _tree_head_rows(hidden, cache):
@@ -12800,11 +12829,16 @@ def tree_commit(transaction, caches, path):
             entry.offset = prefix + length
 
 
+def _tree_rows_exact(language_model):
+    return any(_invariant_attention_held(module) for _, module in language_model.named_modules())
+
+
 def tree_verify_matches(engine, width = 4) -> bool:
     """Whether, on `engine`'s live caches, a chain-shaped tree verifies as the chain does and a forked tree's rows as their
-    paths' chains do, bit for bit. Every verify here is undone."""
+    paths' chains do: bit for bit under `row_invariant_attention`, else by each row's argmax. Every verify here is undone."""
     pending = engine._rows[0].pending
     tokens = [pending, *((pending + i) % 1000 for i in range(1, width))]
+    exact = _tree_rows_exact(engine.lm)
 
     def verify(rows, block = None):
         with mx.stream(engine._stream), tree_verify(block) if block is not None else nullcontext():
@@ -12816,7 +12850,11 @@ def tree_verify_matches(engine, width = 4) -> bool:
         return logits[0]
 
     def same(x, y):
-        return x.shape == y.shape and x.dtype == y.dtype and mx.array_equal(x.view(mx.uint8), y.view(mx.uint8)).item()
+        if x.shape != y.shape or x.dtype != y.dtype:
+            return False
+        if exact:
+            return mx.array_equal(x.view(mx.uint8), y.view(mx.uint8)).item()
+        return mx.array_equal(mx.argmax(x, axis = -1), mx.argmax(y, axis = -1)).item()
     rows, path = _gdn_chain_path(width)
     none = mx.full((width,), -1, mx.int32)
     chain = TreeBlock(rows, path, none, none)

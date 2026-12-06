@@ -3564,15 +3564,18 @@ def _warm_tree_transitions(engine: SpeculativeEngine, widths: tuple[int, ...], s
 
 
 def _warm_trees(engine: SpeculativeEngine, drafter: ContextDrafter, work: Callable[[int], float], tensor_units: bool) -> None:
-    from .inference import _LANE_LOW_ROWS, _unless_failed_buffer, tree_verify_matches
+    from .inference import _LANE_LOW_ROWS, _tree_rows_exact, _unless_failed_buffer, tree_verify_matches
 
     drafter.tree_budget = None
     engine._materialize_deferred()
-    if not drafter.tree_widths or not engine.lm.__dict__.get("_unsloth_tree_verify") or not tree_verify_matches(engine):
+    if not drafter.tree_widths or not engine.lm.__dict__.get("_unsloth_tree_verify"):
         return
-    widths = drafter.tree_widths
-    if vars(engine.lm).get("_unsloth_pathsum_verify"):
-        widths = tuple(n for n in widths if n == 4 or n <= _LANE_LOW_ROWS or tree_verify_matches(engine, n))
+    widths, exact = drafter.tree_widths, _tree_rows_exact(engine.lm)
+    if exact and not tree_verify_matches(engine):
+        return
+    # Off the invariant hold, each width's attention launches differ, so each is checked.
+    if vars(engine.lm).get("_unsloth_pathsum_verify") or not exact:
+        widths = tuple(n for n in widths if exact and (n == 4 or n <= _LANE_LOW_ROWS) or tree_verify_matches(engine, n))
         if not widths:
             return
     row = engine._rows[0]

@@ -2,6 +2,7 @@
 
 import contextlib
 import copy
+import functools
 import importlib
 import itertools
 import json
@@ -1031,11 +1032,13 @@ def _tree_block(parents):
                      mx.array(fork, mx.int32), mx.array(back, mx.int32)), paths
 
 
-def _tree_mode(model, monkeypatch):
+def _tree_mode(model, monkeypatch, held = True):
     from unsloth_zoo.mlx import attention, inference, matmul
     from unsloth_zoo.mlx.generate import generation_mode
-    if not (matmul.lane_qmm_available() and attention.invariant_attention_available()):
+    if not (matmul.lane_qmm_available() and (attention.invariant_attention_available() or not held)):
         pytest.skip("tree verify needs the row-invariant kernels")
+    if not held:   # as where the invariant kernel fails its probe
+        monkeypatch.setattr(attention, "invariant_attention_available", lambda: False)
     monkeypatch.setenv("UNSLOTH_MLX_FAST_VERIFY", "1")
     monkeypatch.setattr(inference, "_LANE_LOW_ROWS", 0)
     return generation_mode(model, call = ("batch", "speculative"))
@@ -1071,8 +1074,13 @@ def _warm_tree_widths(lm, cache, tokens):
         _chain_verified(lm, cache, (tokens * 4)[:width])
 
 
-@pytest.mark.parametrize("prefix, delta", [(24, 0), (24, 5), (500, 0), (1020, 0)])
-def test_tree_verify_rows_equal_their_paths_one_token_decoding(qwen_4bit, monkeypatch, prefix, delta):
+def _path_row(x, y, exact):
+    return _bits(x, y) if exact else mx.argmax(x).item() == mx.argmax(y).item()
+
+
+@pytest.mark.parametrize("prefix, delta, held", [(24, 0, True), (24, 5, True), (500, 0, True), (1020, 0, True),
+                                                 (24, 0, False), (24, 5, False)])
+def test_tree_verify_rows_equal_their_paths_one_token_decoding(qwen_4bit, monkeypatch, prefix, delta, held):
     from mlx_vlm.models.cache import make_prompt_cache
     from unsloth_zoo.mlx import inference
     positions = Mock(wraps = inference._tree_position_ids)
@@ -1080,7 +1088,10 @@ def test_tree_verify_rows_equal_their_paths_one_token_decoding(qwen_4bit, monkey
     model, ids, cache = qwen_4bit
     lm, tokens = model.language_model, ids[1][:len(TREE_PARENTS)]
     rope = dict(rope_deltas = mx.array([[delta]]))
-    with _tree_mode(model, monkeypatch):
+    for name in ("_rope_deltas", "_position_ids"):   # the model keeps a passed rope delta for later prompts
+        monkeypatch.setattr(lm, name, getattr(lm, name, None))
+    with _tree_mode(model, monkeypatch, held):
+        assert held == any(inference._invariant_attention_held(m) for _, m in lm.named_modules()) and lm._unsloth_tree_verify
         if prefix != 24:   # rows on both sides of a key split
             cache = make_prompt_cache(lm)
             mx.eval(lm(mx.array([(ids[0] * 64)[:prefix]]), cache = cache).logits)
@@ -1094,8 +1105,10 @@ def test_tree_verify_rows_equal_their_paths_one_token_decoding(qwen_4bit, monkey
             first = positions(depth, offset, source)
             assert positions(depth, offset, source) is first
             assert _bits(positions(depth, offset, first + 9), first[..., :1] + 9 + depth)
+            assert inference._tree_mask(block, 30).tolist() == [[True] * 20 + [j in path for j in range(10)] for path in paths]
         for row, path in enumerate(paths):
-            assert _bits(logits[row], _stepped(lm, _clone(cache), [tokens[i] for i in path], **rope)[-1]), row
+            decoded = _stepped(lm, _clone(cache), [tokens[i] for i in path], **rope)[-1]
+            assert _path_row(logits[row], decoded, held or path == list(range(len(path)))), row
         # A sized tree: the first layer has verified every row when the size is asked, the rest verify the first rows.
         block, paths = _tree_block(TAKEN_PARENTS)
         run, built = _clone(cache), []
@@ -1104,7 +1117,39 @@ def test_tree_verify_rows_equal_their_paths_one_token_decoding(qwen_4bit, monkey
         transaction.abort()
         assert built == [[True, False]] and logits.shape[0] == 6
         for row, path in enumerate(paths[:6]):
-            assert _bits(logits[row], _stepped(lm, _clone(cache), [tokens[i] for i in path], **rope)[-1]), row
+            decoded = _stepped(lm, _clone(cache), [tokens[i] for i in path], **rope)[-1]
+            assert _path_row(logits[row], decoded, held or path == list(range(len(path)))), row
+
+
+def test_a_tree_verify_raises_where_a_layer_takes_its_chain_path(qwen_4bit, monkeypatch):
+    from mlx_vlm.models.qwen3_5.speculative_verifier import Qwen3_5BatchInvariantForward as forward
+    from unsloth_zoo.mlx import inference
+    model, ids, cache = qwen_4bit
+    lm, tokens, (block, _) = model.language_model, ids[1][:len(TREE_PARENTS)], _tree_block(TREE_PARENTS)
+    verify = lambda run: lm(mx.array([tokens]), cache = run, speculative_verify = True, capture_layer_ids = [])
+    position_ids, nested = inference._tree_position_ids, []
+
+    def nest(*args):
+        if not nested:
+            nested.append(run := _clone(cache))
+            verify(run).gdn_states.abort()
+        return position_ids(*args)
+    monkeypatch.setattr(inference, "_tree_position_ids", nest)
+    with _tree_mode(model, monkeypatch, held = False):
+        _warm_tree_widths(lm, cache, tokens)
+        # Pins keep trees off; a fallback fails its forward after a passing one a forward nests in, leaving the caches as they were.
+        for name, enabled in (("_attention", False), ("_layer", False), ("_gated_delta", True)):
+            native, run = getattr(forward, name), _clone(cache)
+            with monkeypatch.context() as patch, inference.tree_verify(block):
+                verify(run).gdn_states.abort()
+                before = [mx.contiguous(entry.state[-1]) for entry in run]
+                patch.setattr(forward, name, functools.wraps(native)(lambda *args: native(*args)))
+                with inference.row_invariant_tree_verify(model):
+                    assert lm._unsloth_tree_verify == 1 + enabled, name
+                if name != "_layer":
+                    with pytest.raises(RuntimeError, match = "as a chain"):
+                        verify(run)
+                    assert all(map(_bits, before, [entry.state[-1] for entry in run])), name
 
 
 # The last three size a tree in taking order to `sized` rows: a path past the row before it, a prefix, every row.
@@ -1977,6 +2022,24 @@ def pathsum_engine(monkeypatch):
         cache, _, _ = _prefill(lm, prompt, SimpleNamespace(temperature = 0, seed = 0))
         engine.add(S.EngineRow(cache, 0, prompt, max_tokens = 9))
         yield engine
+
+
+@pytest.mark.parametrize("held", [True, False])
+def test_off_the_invariant_hold_warm_up_checks_each_tree_width(monkeypatch, held):
+    import mlx.nn as nn
+    from unsloth_zoo.mlx import inference as I, speculative as S
+    lm = nn.Module()
+    lm.__dict__.update(_unsloth_tree_verify = 1, **(dict(_unsloth_invariant_attention = 1, _unsloth_invariant_bindings = []) if held else {}))
+    drafter = object.__new__(S.ContextDrafter)
+    drafter.tree_widths, drafter.sized_trees, drafter.trained_depth = (3, 8, 16), False, 7
+    checked, transitions = [], Mock()
+    monkeypatch.setattr(I, "tree_verify_matches", lambda engine, width = 4: checked.append(width) or width != 16)
+    monkeypatch.setattr(S, "_warm_tree_transitions", transitions)
+    monkeypatch.setattr(I, "_LANE_LOW_ROWS", 4)
+    warm = Mock(lm = lm, _rows = [Mock()], _stream = mx.default_stream(mx.gpu))
+    S._warm_trees(warm, drafter, lambda _: 1.0, False)
+    assert checked == ([4] if held else [3, 8, 16])
+    transitions.assert_called_once_with(warm, (3, 8, 16) if held else (3, 8), False)
 
 
 @pytest.mark.parametrize("sized,cutoff", [(False, 4), (True, 4), (True, 8)])
