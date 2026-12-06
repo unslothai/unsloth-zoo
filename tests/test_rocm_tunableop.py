@@ -194,6 +194,24 @@ def test_interrupted_tuning_is_not_cached(tmp_path, monkeypatch):
     assert ("tuning_enable", (True,)) in tun2.calls and rt.TUNABLEOP_STATE["phase"] == "tuning"
 
 
+def test_no_grad_forwards_do_not_advance_tuning(tmp_path, monkeypatch):
+    path = tmp_path / "table.csv"
+    monkeypatch.setenv("UNSLOTH_ROCM_TUNABLEOP_FILE", str(path))
+    tun = FakeTunable([(V, "tn_2048_4000_1024_ld_1024_1024_2048", "Gemm_Hipblaslt_850", "1.08")])
+    torch = fake_torch(tunable = tun)
+    grad = {"on": False}
+    torch.is_grad_enabled = lambda: grad["on"]
+    model = FakeModel()
+    rt.install_tunableop(torch, model, {"UNSLOTH_ROCM_TUNABLEOP": "1", "UNSLOTH_ROCM_TUNABLEOP_FILE": str(path)})
+    model(input_ids = Ids(1, 50))            # no-grad warm-up / generation
+    model(input_ids = Ids(1, 60))
+    assert rt.TUNABLEOP_STATE["phase"] == "tuning" and not path.exists()
+    grad["on"] = True
+    model(input_ids = Ids(1, 4000))          # first training step
+    model(input_ids = Ids(1, 3000))
+    assert rt.TUNABLEOP_STATE["phase"] == "wildcard" and rt.TUNABLEOP_STATE["tokens"] == 4000
+
+
 def test_existing_table_is_loaded(tmp_path, monkeypatch):
     path = tmp_path / "table.csv"
     path.write_text("Validator,PT_VERSION,2.15.0\n", encoding = "utf-8")

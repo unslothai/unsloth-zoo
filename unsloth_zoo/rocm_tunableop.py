@@ -184,7 +184,12 @@ def install_tunableop(torch_module, model, environ = None):
     TUNABLEOP_STATE.update(phase = "tuning", path = path)
     seen = {"calls": 0, "tokens": None}
 
+    grad_enabled = getattr(torch_module, "is_grad_enabled", lambda: True)
+
     def pre_hook(module, args, kwargs):
+        # Eval / generation / warm-up forwards run no backward: only gradient-enabled forwards count as steps.
+        if not grad_enabled():
+            return None
         seen["calls"] += 1
         if seen["calls"] == 1:
             seen["tokens"] = _tokens(args, kwargs)
