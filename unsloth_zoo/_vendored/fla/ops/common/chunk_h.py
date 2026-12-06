@@ -216,7 +216,6 @@ def chunk_bwd_kernel_dh(
     STATE_V_FIRST: tl.constexpr,  # state layout is [V, K]
     LONG_INDEXING: tl.constexpr = False,  # int64 offsets
 ):
-    # Unsloth: 1-D grid; CUDA caps grid y / z at 65535, which packed varlen N * H can exceed.
     i_k, i_v, i_nh = unflatten_program_id(tl.cdiv(K, BK), tl.cdiv(V, BV))
     i_n, i_hq = i_nh // HQ, i_nh % HQ
     i_h = i_hq // NG
@@ -408,7 +407,6 @@ def chunk_bwd_dh(
     else:
         split_offsets = prepare_chunk_offsets(cu_seqlens, BS)
         N = len(cu_seqlens) - 1
-        # Unsloth: chunk_indices has one row per chunk, so its length gives NS without a device sync.
         NS = len(chunk_indices) if BS == BT and chunk_indices is not None else split_offsets[-1].item()
     NG = HQ // H
 
