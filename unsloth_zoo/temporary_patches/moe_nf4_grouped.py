@@ -621,6 +621,9 @@ def _dequant_policy_explicit() -> bool:
         return True
     if _parse_expert_cache_mode is None:
         return False
+    # The cache declines compiled callers unless UNSLOTH_MOE_EXPERT_CACHE_TRACED=1, so its opt-in does not count there.
+    if torch.compiler.is_compiling() and os.environ.get("UNSLOTH_MOE_EXPERT_CACHE_TRACED", "0") != "1":
+        return False
     return _parse_expert_cache_mode(os.environ.get("UNSLOTH_MOE_EXPERT_CACHE", "0")) is not None
 
 
