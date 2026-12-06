@@ -1930,10 +1930,21 @@ class SpeculativeEngine:
         eligible = bool(plan.controller_depth) or self._extension_candidate(plan, states) is not None
         self._extension_streak = eligible and int(accepted[0]) >= trained
 
+    def _row_deltas(self) -> mx.array:
+        return mx.array([[row.rope_delta] for row in self._rows])
+
     def _position_kwargs(self) -> dict:
+        """Position arguments for a forward of the engine's rows. One row is called as mlx-vlm's own decode step calls
+        it: its delta on the model and no ``rope_deltas`` argument, which qwen3_5's ``LanguageModel`` takes as a cue to
+        build three-plane mRoPE positions for text, a path whose logits differ in the last bits from the two-plane
+        ones a plain decode uses, so greedy speculation drifted from greedy decoding at near ties. Rows with their own
+        deltas still pass them."""
         if not self._mrope:
             return {}
-        return {"rope_deltas": mx.array([[row.rope_delta] for row in self._rows])}
+        if len(self._rows) == 1:
+            self.lm._rope_deltas = self._row_deltas()
+            return {}
+        return {"rope_deltas": self._row_deltas()}
 
     def _kwargs(self) -> dict:
         kwargs = self._position_kwargs()
@@ -1975,7 +1986,7 @@ class SpeculativeEngine:
             from .inference import _verify_with_lazy_replay
             if self._mrope:
                 # As a decode step's call would, so the verifier positions each row by its own delta.
-                self.lm._rope_deltas = self._position_kwargs()["rope_deltas"]
+                self.lm._rope_deltas = self._row_deltas()
             hidden, _, transaction, logits = _verify_with_lazy_replay(self.lm, inputs, self._cache, lambda logits: logits)
             return logits, self._hidden(SimpleNamespace(hidden_states = [hidden])), _rows_trimmed(transaction)
         self._materialize_deferred()
