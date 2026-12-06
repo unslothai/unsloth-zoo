@@ -543,12 +543,6 @@ def prepare_model_for_training(
         apply_training_blas_backend(torch, model = model, full_finetuning = full_finetuning)
     except Exception:
         pass
-    # Opt-in (UNSLOTH_ROCM_TUNABLEOP=1, ROCm torch >= 2.15): tune the first step's GEMMs, reuse them at every length.
-    try:
-        from .rocm_tunableop import install_tunableop
-        install_tunableop(torch, model)
-    except Exception:
-        pass
 
     dtype = _get_dtype(dtype_from_config(model.config))
     mixed_precision_dtype = torch.float32
@@ -782,6 +776,12 @@ def prepare_model_for_training(
         pass
     pass
 
+    # Last, so the cache key sees final dtypes and the backward watcher a trainable parameter.
+    try:
+        from .rocm_tunableop import install_tunableop
+        install_tunableop(torch, model)
+    except Exception:
+        pass
     return model
 pass
 
