@@ -10659,6 +10659,7 @@ def _wrap_merged_rollout_call(bound, llm):
     def unsloth_merged_rollout_call(*args, **kwargs):
         with _MERGED_ROLLOUT_LOCK:
             cache_was_reset = _merged_rollout_clean_cache(llm)
+            args, kwargs = _saved_adapter_refresh_call(args, kwargs)
             request = kwargs.get("lora_request", None)
             position = None
             if not _merged_rollout_has_sentinel(request):
@@ -10704,6 +10705,137 @@ def install_merged_rollout_engine_wrapper(llm):
 pass
 
 
+# load_lora(path) after save_lora(path), as the GRPO notebooks do: when the folder holds exactly the model's live
+# adapter, serve it from the folded weights (as GRPO rollouts do) instead of vLLM LoRA, whose per-layer LoRA kernels
+# make each decode step 2-2.5x slower. The request remembers the folder stamp and the adapter versions; if either
+# changes before generate, the call uses an ordinary vLLM LoRA request for the folder, so it always serves the file.
+# Versions are the parameters' in-place version counters, which optimizer steps bump (writes through .data do not).
+_SAVED_ADAPTER_MATCH = {}
+
+
+class _SavedAdapterMergedRequest(_MergedLoRARequest):
+    # All Unsloth Zoo code licensed under LGPLv3
+    __slots__ = ("stamp", "versions", "lora_request_id", "path_request")
+
+    def __init__(self, state, save_directory, stamp, versions, lora_request_id):
+        super().__init__(state, save_directory)
+        self.stamp = stamp
+        self.versions = versions
+        self.lora_request_id = lora_request_id
+        self.path_request = None
+    pass
+pass
+
+
+def _saved_adapter_stamp(save_directory):
+    """(mtime, size, inode) of the saved adapter files, or None when there is no safetensors adapter."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    stamp = []
+    for name in ("adapter_model.safetensors", "adapter_config.json"):
+        try:
+            st = os.stat(os.path.join(save_directory, name))
+        except (OSError, TypeError, ValueError):
+            return None
+        stamp.append((st.st_mtime_ns, st.st_size, st.st_ino))
+    return tuple(stamp)
+pass
+
+
+def _live_lora_versions(model):
+    # All Unsloth Zoo code licensed under LGPLv3
+    return tuple(
+        (name, param._version) for name, param in model.named_parameters()
+        if ".lora_A." in name or ".lora_B." in name
+    )
+pass
+
+
+def _saved_adapter_matches_live(model, save_directory):
+    """True when the folder holds the live adapter: same scaling config, same keys, and every saved tensor equal
+    to the live one cast to the saved dtype (save_lora casts to the model dtype)."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    def norm(value):
+        return None if value in (None, False, {}, []) else value
+    try:
+        adapter = _lora_adapter_name(model)
+        live_config = model.peft_config[adapter]
+        saved_config = get_peft_config(save_directory)
+        for field in ("r", "lora_alpha", "use_rslora", "use_dora", "rank_pattern", "alpha_pattern"):
+            if norm(saved_config.get(field, None)) != norm(getattr(live_config, field, None)): return False
+        saved = _saved_adapter_lora_tensors(save_directory)
+        live = _strip_lora_adapter_name(_lora_state_dict(model), adapter)
+        if len(saved) == 0 or set(saved) != set(live): return False
+        for key, value in saved.items():
+            weight = live[key]
+            if weight.shape != value.shape: return False
+            if not torch.equal(weight.detach().to(value.dtype), value.to(weight.device)): return False
+        return True
+    except Exception:
+        return False
+pass
+
+
+def _saved_adapter_merged_request(model, save_directory, lora_request_id):
+    """A merged-weight request for load_lora(path) when the folder holds the live adapter, else None."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    if not isinstance(save_directory, (str, os.PathLike)) or not isinstance(model, torch.nn.Module): return None
+    if not getattr(getattr(model, "vllm_engine", None), "_unsloth_merged_rollout_wrapped", False): return None
+    if _lora_is_sharded(model): return None
+    stamp = _saved_adapter_stamp(save_directory)
+    if stamp is None: return None
+    # Same refusal the path request gives for an adapter above the engine's max_lora_rank.
+    _check_lora_rank_fits(model, save_directory)
+    state = prepare_merged_rollout(model)
+    if state is None: return None
+    versions = _live_lora_versions(model)
+    key = os.path.abspath(save_directory)
+    cached = _SAVED_ADAPTER_MATCH.get(key)
+    if cached is not None and cached[0] == stamp and cached[1] == versions and cached[2]() is model:
+        match = cached[3]
+    else:
+        with torch.inference_mode(False), torch.no_grad():
+            match = _saved_adapter_matches_live(model, save_directory)
+        _SAVED_ADAPTER_MATCH[key] = (stamp, versions, weakref.ref(model), match)
+    if not match: return None
+    return _SavedAdapterMergedRequest(state, save_directory, stamp, versions, lora_request_id)
+pass
+
+
+def _saved_adapter_refresh(request):
+    """The request to run: unchanged, or a vLLM LoRA request for the folder when it or the live adapter changed."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    if isinstance(request, (list, tuple)):
+        # Shallow: a per-prompt lora_request list; prompt lists are skipped without a deep walk.
+        if not any(isinstance(x, _SavedAdapterMergedRequest) for x in request): return request
+        fresh = [_saved_adapter_refresh(x) for x in request]
+        return request if all(a is b for a, b in zip(fresh, request)) else type(request)(fresh)
+    if not isinstance(request, _SavedAdapterMergedRequest): return request
+    if request.path_request is not None: return request.path_request
+    model = request.state.model_ref()
+    if model is not None and _saved_adapter_stamp(request.save_directory) == request.stamp \
+        and _live_lora_versions(model) == request.versions:
+        return request
+    if model is None:
+        raise RuntimeError("Unsloth: the model behind this LoRA request was freed.")
+    with torch.inference_mode():
+        request.path_request = _build_lora_request(model, request.save_directory, False, request.lora_request_id)
+    return request.path_request
+pass
+
+
+def _saved_adapter_refresh_call(args, kwargs):
+    # All Unsloth Zoo code licensed under LGPLv3
+    if "lora_request" in kwargs:
+        fresh = _saved_adapter_refresh(kwargs["lora_request"])
+        if fresh is not kwargs["lora_request"]: kwargs = {**kwargs, "lora_request": fresh}
+    for i, x in enumerate(args):
+        if isinstance(x, (_SavedAdapterMergedRequest, list, tuple)):
+            fresh = _saved_adapter_refresh(x)
+            if fresh is not x: args = (*args[:i], fresh, *args[i + 1:])
+    return args, kwargs
+pass
+
+
 @torch.inference_mode
 def load_lora(model, save_directory, load_tensors = False, lora_request_id = None):
 
@@ -10714,6 +10846,11 @@ def load_lora(model, save_directory, load_tensors = False, lora_request_id = Non
     if lora_request_id is None:
         lora_request_id = LORA_REQUEST_ID
 
+    if not load_tensors:
+        request = _saved_adapter_merged_request(model, save_directory, lora_request_id)
+        if request is not None:
+            LORA_REQUEST_ID += 1
+            return request
     scope = _rollout_scope(getattr(model, "vllm_engine", None)) if load_tensors else None
     gathered = load_tensors and _fsdp2_merged_rollout_gather(model, scope)
     state = prepare_merged_rollout(model) if load_tensors else None
