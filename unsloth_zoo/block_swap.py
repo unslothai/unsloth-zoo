@@ -1799,7 +1799,7 @@ class BlockSwap:
                 # taken out of free RAM would be counted twice.
                 if not self._compress and self._disk_decoders and _host_codec_with_disk():
                     self._compress_beside_disk(fit_with)
-                self._disk_tier = _disk().DiskTier(self._staging_bytes() // 2, slots = 2)
+                self._disk_tier = _disk().DiskTier(self._largest_disk_block(), slots = 2)
             self._pack()
             # After packing freed the originals, so setup never holds both on the card.
             for b in self.blocks:
@@ -1899,10 +1899,12 @@ class BlockSwap:
             return set()
         return pick
 
+    def _largest_disk_block(self):
+        return max((b.nbytes() for k, b in enumerate(self.blocks) if self._on_disk(k)), default = 0)
+
     def _staging_bytes(self):
         """Pinned staging the disk tier needs: two slots of its largest block (a read lands while one copies out)."""
-        largest = max((b.nbytes() for k, b in enumerate(self.blocks) if self._on_disk(k)), default = 0)
-        return 2 * _disk()._round_up(largest) if largest else 0
+        return 2 * _disk().staging_slot_bytes(self._largest_disk_block())
 
     def _plan_disk(self, error):
         """Host RAM refused: keep the blocks that fit (sweep order), mark the rest for disk. False = re-raise."""
@@ -1925,7 +1927,7 @@ class BlockSwap:
             budget = min(budget, limit)
         largest = max(b.nbytes() for k, b in enumerate(self.blocks) if k in movable or b.disk is not None)
         # Staging ring, plus a block of release lag.
-        ring = 2 * mod._round_up(largest)
+        ring = 2 * mod.staging_slot_bytes(largest)
         if budget < ring:
             raise ValueError(
                 f"Unsloth: offload_layers cannot fit even the disk tier's staging ring ({ring / 2**30:.2f} GiB, two "
@@ -3959,7 +3961,7 @@ def _ram_layers_beside_disk(sizes):
     if mod.disk_tier_reason() is not None or not sizes:
         return None
     largest = max(sizes)
-    extra = [2 * mod._round_up(largest), largest]
+    extra = [2 * mod.staging_slot_bytes(largest), largest]
     for m in range(len(sizes), -1, -1):
         try:
             _check_host_fit(list(sizes[:m]) + extra)
@@ -4330,7 +4332,7 @@ class _HostLoad:
         if mod.disk_tier_reason() is not None or any(p.device.type == "meta" and not _has_disk_ref(p) for p in params):
             return False
         largest = max([size] + self.disk_sizes)
-        staging = 2 * mod._round_up(largest)
+        staging = 2 * mod.staging_slot_bytes(largest)
         try:
             # Streamed tables cannot go to disk: they keep their room.
             return _check_host_fit(self.done_bytes + self.embedding_bytes + self._pending_embedding_bytes()

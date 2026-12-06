@@ -240,6 +240,7 @@ def test_plan_disk_budgets_this_ranks_share_of_host_ram(monkeypatch, world):
     monkeypatch.setattr(_disk, "host_limit_bytes", lambda: None)
     monkeypatch.setattr(_disk, "_shared_spill", lambda nbytes: None)
     monkeypatch.setattr(_disk, "_round_up", lambda n: n)
+    monkeypatch.setattr(_disk, "staging_slot_bytes", lambda n: n)
     monkeypatch.setenv("LOCAL_WORLD_SIZE", str(world))
     monkeypatch.setenv("UNSLOTH_OFFLOAD_DISK_PLACEMENT", "tail")
     assert BlockSwap._plan_disk(stub, "refused") is True

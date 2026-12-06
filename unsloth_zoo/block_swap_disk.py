@@ -976,6 +976,11 @@ def _chunk():
         return 64 << 20
 
 
+def staging_slot_bytes(block_bytes):
+    """One staging slot for a block: room beyond it for a staged in-place read (aligned supersets of extents)."""
+    return _round_up(block_bytes + max(_PLAN_SLACK, block_bytes // 64)) if block_bytes else 0
+
+
 class DiskTier:
     """Pinned staging ring + reader threads for the blocks BlockSwap serves from disk.
 
@@ -984,8 +989,7 @@ class DiskTier:
     the block's events as for a host-RAM block)."""
 
     def __init__(self, slot_bytes, slots = 2):
-        # Room beyond the largest block for a staged in-place read (aligned supersets of checkpoint extents).
-        self.slot_bytes = _round_up(slot_bytes + max(_PLAN_SLACK, slot_bytes // 64)) if slot_bytes else 0
+        self.slot_bytes = staging_slot_bytes(slot_bytes)
         self.ring = [_aligned_empty(self.slot_bytes, pin = True) for _ in range(max(1, slots))]
         self.pinned = all(r[0].pinned for r in self.ring)
         self.free = deque(range(len(self.ring)))
@@ -1044,7 +1048,7 @@ class DiskTier:
                 pos = 0
                 while pos < length:
                     n = min(self.chunk, length - pos)
-                    futs.append(self.pool.submit(self._read_run, read, off + pos,
+                    futs.append(self.pool.submit(self._read_run, read or store.read, off + pos,
                                                  stage[stage_off + pos:stage_off + pos + n]))
                     pos += n
         for file_off, length, stage_off in (block.disk_runs if plan is None else ()):
@@ -1209,8 +1213,8 @@ class DiskTier:
         self._reap_orphans(block_until = True)
 
     def stats(self):
-        return {"disk_reads": self.reads, "disk_staged_reads": self.staged_reads, "disk_read_bytes": self.read_bytes, "disk_read_ms": self.read_ms,
-                "disk_wait_ms": self.wait_ms}
+        return {"disk_reads": self.reads, "disk_staged_reads": self.staged_reads, "disk_read_bytes": self.read_bytes,
+                "disk_read_ms": self.read_ms, "disk_wait_ms": self.wait_ms}
 
     def close(self):
         try:
@@ -1580,10 +1584,11 @@ class CheckpointRegion:
 
     def stage_plan(self, offset, nbytes):
         """How a fetch of region bytes [offset, offset + nbytes) reads with no bounce copy: (reads, copies, staging
-        bytes). Reads (read(offset, dst), offset, bytes, staging offset) put each checkpoint extent's aligned superset
-        into the staging slot as is, extents close in a file coalesced into one read, and the other mapped bytes
-        (spilled weights) after them; copies (staging offset, offset - `offset`, bytes) move each piece to its place on
-        the card. Holes no weight maps (layout padding) are not read. None when no checkpoint extent is in range."""
+        bytes). Reads (read(offset, dst) or None for the region's own, offset, bytes, staging offset) put each
+        checkpoint extent's aligned superset into the staging slot as is, extents close in a file coalesced into one
+        read, and the other mapped bytes (spilled weights) after them; copies (staging offset, offset - `offset`,
+        bytes) move each piece to its place on the card. Holes no weight maps (layout padding) are not read. None when
+        no checkpoint extent is in range."""
         key = (int(offset), int(nbytes))
         plan = self._plans.get(key)
         if plan is not None or key in self._plans:
@@ -1621,7 +1626,7 @@ class CheckpointRegion:
                     pos += shi - slo
                 span = [f, lo, hi, [(foff, m, r)]] if f is not None else None
             for lo, m in rest:
-                reads.append((self.read, lo, m, pos))
+                reads.append((None, lo, m, pos))   # not self.read: the cached plan would hold the region in a cycle
                 copies.append((pos, lo - offset, m))
                 pos += _round_up(m)
             copies.sort(key = lambda c: c[1])

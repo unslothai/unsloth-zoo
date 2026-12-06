@@ -321,6 +321,40 @@ def test_staged_fetch_reads_gguf_extents_into_the_slot_without_a_bounce_copy(tmp
         tier.close()
 
 
+def test_host_fit_counts_the_staging_ring_as_allocated():
+    n = 3 << 20
+    stub = types.SimpleNamespace(blocks = [types.SimpleNamespace(nbytes = lambda: n)], _on_disk = lambda k: True)
+    stub._largest_disk_block = lambda: _mod.BlockSwap._largest_disk_block(stub)
+    tier = _disk.DiskTier(stub._largest_disk_block(), slots = 2)
+    try:
+        assert _mod.BlockSwap._staging_bytes(stub) == tier.host_bytes() > 2 * n
+    finally:
+        tier.close()
+
+
+@_tier
+def test_staged_region_is_freed_without_a_gc_pass(tmp_path):
+    import gc
+    import weakref
+    layers = _layers(1)
+    _write_gguf(str(tmp_path / "m.gguf"), _tensors(layers))
+    index = _disk.checkpoint_index(_Named(str(tmp_path), "m.gguf"))
+    params = _params(layers[0])
+    params[1].data[3, 5] ^= 1          # one spilled piece: the plan reads it through the region
+    layout, size = _layout(params)
+    region = _disk.inplace_region(index, params, layout, size)
+    tier = _disk.DiskTier(size)
+    gc.disable()
+    try:
+        assert _fetch(tier, region, size)[1] is not None
+        ref = weakref.ref(region)
+        del region
+        assert ref() is None
+    finally:
+        gc.enable()
+        tier.close()
+
+
 @_tier
 def test_staged_fetch_falls_back_when_the_span_does_not_fit_the_slot(tmp_path, monkeypatch):
     layers = _layers(1)
