@@ -829,7 +829,9 @@ def _triton_grouped_mm_layout_declines(device, weight):
     E, K, N = weight.shape
     if _triton_grouped_mm_kind(K, N, E) == "lora" or not _triton_grouped_mm_needs_k_major(device.index):
         return False
-    return weight.stride(-2) != 1 or K == 1
+    # K-major: the [E, K, N] view of a contiguous [E, N, K] stack. is_contiguous, not a stride compare, so traced
+    # (dynamic-shape) backward graphs see a plain bool.
+    return not weight.transpose(-2, -1).is_contiguous()
 
 
 def _triton_grouped_mm_rows_ok(device, M, E, K, N):
