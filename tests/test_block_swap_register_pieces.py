@@ -14,9 +14,8 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""The block swap host arena is page-locked in block-aligned pieces when the platform refuses one cudaHostRegister
-that large (Windows refuses single registrations past a few GiB), instead of dropping to pageable copies.
-CPU only: cudaHostRegister is faked and refuses sizes above a cap."""
+"""The block swap host arena is page-locked in block-aligned pieces when one cudaHostRegister that large is refused,
+instead of dropping to pageable copies. CPU only: cudaHostRegister is faked and refuses sizes above a cap."""
 
 import importlib.util
 import os
@@ -54,7 +53,6 @@ class _Block:
 
 
 class _Swap:
-    """The attributes _pack_registered reads, for a plain all-host-RAM swap of equal blocks."""
 
     def __init__(self, n_blocks, block = BLOCK):
         self.blocks = [_Block(block) for _ in range(n_blocks)]
@@ -97,7 +95,6 @@ def cudart(monkeypatch):
     monkeypatch.setattr(_mod, "_pin_budget", lambda: 1 << 40)
     monkeypatch.setattr(_mod, "_host_swaps", lambda: False)
     monkeypatch.delenv("UNSLOTH_DISABLE_PINNED_MEMORY", raising = False)
-    # The first piece tried after a refusal (4 GiB in production), scaled to these KiB blocks.
     monkeypatch.setattr(_mod, "_REGISTER_PIECE", 4 * BLOCK, raising = False)
     return state
 

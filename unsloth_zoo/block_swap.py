@@ -505,16 +505,14 @@ class _Registered:
             self.ptr = None
 
 
-# First piece size tried once a whole-arena cudaHostRegister is refused: Windows refuses single registrations past a
-# few GiB that it accepts as several smaller ones.
+# Largest piece tried once a whole-arena cudaHostRegister is refused.
 _REGISTER_PIECE = 4 << 30
 
 
 def _register_pieces(buf, ends, pin):
-    """Page-locks buf[:pin] in place: one registration, else block-aligned pieces of at most _REGISTER_PIECE bytes,
-    halving the piece on each refusal. `ends` are the block end offsets; a piece always ends on one, so no block
-    straddles two registrations. Returns (registrations, bytes pinned from the start, a whole-block prefix); a block
-    refused even alone stops there and keeps the prefix registered."""
+    """Page-locks buf[:pin]: one registration, else pieces ending on block `ends`, halved on each refusal. A block
+    must not straddle two registrations: an async copy spanning both fails ("Copy is larger than memobj size").
+    Returns (registrations, pinned whole-block prefix); a block refused alone stops there."""
     try:
         return [_Registered(buf, pin)], pin
     except Exception:
@@ -2251,8 +2249,7 @@ class BlockSwap:
             _publish_host_pending(walk.pending(k) + scratch)
 
     def _pack_registered(self):
-        # One exact-size pageable arena, page-locked in place up to the budget (cudaHostRegister, in block-aligned
-        # pieces when the platform refuses one call that large).
+        # One exact-size pageable arena, page-locked in place up to the budget (cudaHostRegister).
         global _PINNED_MEMORY_AVAILABLE
         if not _can_register():
             return False
