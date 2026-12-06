@@ -332,6 +332,13 @@ def test_host_fit_counts_the_staging_ring_as_allocated():
         tier.close()
 
 
+def test_no_disk_blocks_need_no_staging_without_the_disk_module(monkeypatch):
+    monkeypatch.setattr(_mod, "_DISK", [_mod._NoDiskTier])
+    stub = types.SimpleNamespace(blocks = [types.SimpleNamespace(nbytes = lambda: 1 << 20)], _on_disk = lambda k: False)
+    stub._largest_disk_block = lambda: _mod.BlockSwap._largest_disk_block(stub)
+    assert _mod.BlockSwap._staging_bytes(stub) == 0
+
+
 @_tier
 def test_staged_region_is_freed_without_a_gc_pass(tmp_path):
     import gc

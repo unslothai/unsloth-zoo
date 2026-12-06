@@ -1904,7 +1904,8 @@ class BlockSwap:
 
     def _staging_bytes(self):
         """Pinned staging the disk tier needs: two slots of its largest block (a read lands while one copies out)."""
-        return 2 * _disk().staging_slot_bytes(self._largest_disk_block())
+        largest = self._largest_disk_block()
+        return 2 * _disk().staging_slot_bytes(largest) if largest else 0
 
     def _plan_disk(self, error):
         """Host RAM refused: keep the blocks that fit (sweep order), mark the rest for disk. False = re-raise."""
