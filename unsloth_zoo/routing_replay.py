@@ -243,11 +243,20 @@ def _config_is_hybrid_attention(config):
 
 
 def _loop_passes(config):
-    """Passes over the same decoder layers (Inkling-2 style looped models), 1 when not looped."""
+    """Passes over the same decoder layers (Inkling-2 style looped models), 1 when not looped. transformers sets
+    loop_num_passes; vLLM's config and a released config.json keep it None and carry loop_config["num_passes"]
+    (vLLM's num_loop_passes resolves both)."""
     for sub in (config, getattr(config, "text_config", None)):
-        value = getattr(sub, "loop_num_passes", None) if sub is not None else None
-        if isinstance(value, int) and value > 1:
-            return value
+        if sub is None:
+            continue
+        loop = getattr(sub, "loop_config", None)
+        for value in (
+            getattr(sub, "loop_num_passes", None),
+            getattr(sub, "num_loop_passes", None),
+            loop.get("num_passes", None) if isinstance(loop, dict) else None,
+        ):
+            if isinstance(value, int) and not isinstance(value, bool) and value > 1:
+                return value
     return 1
 
 
@@ -287,7 +296,7 @@ def _visit_map(config, num_layers = None):
         for v, row in enumerate(visits):
             keys.append(v * num_layers + i)
             rows.append(row)
-    return torch.tensor(keys), torch.tensor(rows), num_layers + (passes - 1) * len(core)
+    return torch.tensor(keys, device = "cpu"), torch.tensor(rows, device = "cpu"), num_layers + (passes - 1) * len(core)
 
 
 def _vllm_captures_layer_visits():
@@ -405,6 +414,7 @@ class _ReplayState:
         self.changed = None
         self.warned_invalid = False
         self.warned_evicted = False
+        self.warned_visits = False
         # Rollout fp32 routing weights [tokens, layers, k] beside `current` (NaN: none for that row).
         self.current_weights = None
         # R2: old-policy routes recorded by forwards without grad, attended tokens -> int16 rows.
@@ -943,14 +953,25 @@ def _fit_layers(rows, width, fill):
 
 
 def _fit_visits(rows, fill):
-    """vLLM's per-visit rows of a looped model -> visit-major trainer rows; other rows pass through unchanged."""
+    """vLLM's per-visit rows of a looped model -> visit-major trainer rows (None: rows of another visit count);
+    other rows pass through unchanged."""
     if _STATE.visit_map is None or rows.dim() != 3:
         return rows
     keys, vllm_rows, width = _STATE.visit_map
     if rows.shape[1] != width:
-        return rows
-    out = torch.full((rows.shape[0], _STATE.num_layers * _STATE.passes) + tuple(rows.shape[2:]), fill, dtype = rows.dtype)
-    out[:, keys] = rows[:, vllm_rows]
+        # Another visit count (an engine with other loop passes, or one row per layer): no row maps to a visit.
+        if not _STATE.warned_visits:
+            _STATE.warned_visits = True
+            warnings.warn(
+                f"Unsloth: routing replay got rollout routes with {rows.shape[1]} layer rows, but this looped model "
+                f"has {width} layer visits; those rows keep the trainer's own routing."
+            )
+        return None
+    out = torch.full(
+        (rows.shape[0], _STATE.num_layers * _STATE.passes) + tuple(rows.shape[2:]), fill,
+        dtype = rows.dtype, device = rows.device,
+    )
+    out[:, keys.to(rows.device)] = rows[:, vllm_rows.to(rows.device)]
     return out
 
 
@@ -1038,7 +1059,10 @@ def _build_replay(input_ids, position_ids, attention_mask = None, use_r2 = False
             continue
         if not from_r2:
             routed = _fit_visits(routed, -1)
-            weights = None if weights is None else _fit_visits(weights, float("nan"))
+            weights = None if weights is None or routed is None else _fit_visits(weights, float("nan"))
+            if routed is None:
+                unmatched += len(cols)
+                continue
         if out is None:
             out = torch.full((rows * T,) + tuple(routed.shape[1:]), -1, dtype = torch.int16)
             if _VLLM_WEIGHTS_PACKED:
