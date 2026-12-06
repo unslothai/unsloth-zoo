@@ -5793,6 +5793,28 @@ def _flash_attn_is_selectable() -> bool:
         return False
 
 
+def _flash_attn_takes_kv_cache_dtype(kv_cache_dtype) -> bool:
+    # vLLM's own check: FA takes FP8 KV only through FA3 on sm_90 or FA4 on sm_100, never sm_89 / sm_12x.
+    try:
+        from vllm.v1.attention.backends.flash_attn import FlashAttentionBackend
+        return bool(FlashAttentionBackend.supports_kv_cache_dtype(kv_cache_dtype))
+    except Exception:
+        return False
+
+
+def _fp8_kv_flashinfer_free_backend(kv_cache_dtype = "fp8"):
+    # FlashInfer-free pin for an FP8 KV cache; TRITON_ATTN reads FP8 KV from sm_89, nothing below does (None).
+    if not _flash_attn_is_selectable():
+        return None
+    try:
+        import torch
+        if tuple(torch.cuda.get_device_capability()) < (8, 9):
+            return None
+    except Exception:
+        return None
+    return "FLASH_ATTN" if _flash_attn_takes_kv_cache_dtype(kv_cache_dtype) else "TRITON_ATTN"
+
+
 def _unblock_flashinfer_import():
     """Undo `_block_flashinfer_import`, restoring sys.modules to what it held before.
 
@@ -8060,6 +8082,10 @@ def load_vllm(
         if _UNSLOTH_FLASHINFER_UNUSABLE:
             if _config_uses_mla(config):
                 engine_args["attention_backend"] = "TRITON_MLA"
+            elif str(engine_args.get("kv_cache_dtype", "auto")).startswith("fp8"):
+                fp8_backend = _fp8_kv_flashinfer_free_backend(engine_args["kv_cache_dtype"])
+                if fp8_backend is not None:
+                    engine_args["attention_backend"] = fp8_backend
             elif _flash_attn_is_selectable():
                 engine_args["attention_backend"] = "FLASH_ATTN"
             # vLLM's switch for the sm90+ warmup's unguarded flashinfer.autotuner import; dropped on older vLLM.
