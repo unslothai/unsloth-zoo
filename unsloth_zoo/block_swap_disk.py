@@ -1342,7 +1342,7 @@ class _CkptFile:
         self.fd = _WinFile(path) if win else os.open(path, os.O_RDONLY)
         self.size = os.path.getsize(path) if win else os.fstat(self.fd).st_size
         self.keep = None
-        self.group = self.size                 # bytes of every shard of this checkpoint (set by CheckpointIndex)
+        self.group = self.size                 # set by CheckpointIndex to every shard's bytes
         self.dfd = None
         self.dead = None                       # O_DIRECT handle refused per read: closed only in close()
         if os.environ.get(_INPLACE_ENV, "auto").strip().lower() != "buffered" and not _layered(path):
@@ -1408,11 +1408,12 @@ class _CkptFile:
         self._drop(offset, need)
 
     def _drop(self, offset, n):
-        """After a buffered training read: drop the pages, unless the whole checkpoint (every shard, as each shard's
-        cached pages still count as available memory to the next) fits the page cache with room to spare (decided once). Then it stays cached as a spill file on the same (layered) filesystem would: O_DIRECT
-        there is served from the page cache too, and dropping it would make every step read the disk again."""
+        """After a buffered training read: drop the pages, unless the whole checkpoint (every shard: cached pages still
+        count as available memory) fits the page cache with room to spare (decided once). Then it stays cached as a
+        spill file on the same (layered) filesystem would: O_DIRECT there is served from the page cache too, and
+        dropping it would make every step read the disk again."""
         if self.keep is None:
-            self.keep = _page_cache_room(max(self.size, self.group or 0))
+            self.keep = _page_cache_room(self.group)
         if self.keep:
             return
         try:

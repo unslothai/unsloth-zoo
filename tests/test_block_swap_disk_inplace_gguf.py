@@ -485,7 +485,8 @@ def test_concurrent_direct_refusals_fall_back_without_closing_under_other_reader
     for aligned in (True, False):
         f.dfd, f.dead = dfd, None
         gate.reset()
-        errors.clear(); outs.clear()
+        errors.clear()
+        outs.clear()
         threads = [threading.Thread(target = worker, args = (k * _disk.ALIGN, aligned)) for k in (0, 1)]
         [t.start() for t in threads]
         [t.join() for t in threads]
