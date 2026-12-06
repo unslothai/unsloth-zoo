@@ -792,8 +792,7 @@ def test_lora_pad_checks_both_gemms(monkeypatch):
 @pytest.mark.parametrize("cap", [(11, 5), (9, 4), (11, 0), (12, 0)])
 @pytest.mark.parametrize("kind", ["lora", "many", "few", "dw", "dw_few"])
 def test_gate_table_rocm(monkeypatch, platform, cap, kind):
-    """ROCm: auto routes only gfx1151 (11, 5) LoRA and many-expert base GEMMs on Linux to Triton (the other base-sized
-    classes and Windows stay on torch);
+    """ROCm: auto routes only gfx1151 (11, 5) LoRA and many-expert base GEMMs (<= 64 rows/expert) on Linux to Triton;
     forcing it on works on any arch and OS, and UNSLOTH_MOE_GROUPED_TRITON=0 / UNSLOTH_DISABLE_MOE_TRITON=1 keep every
     GEMM on torch._grouped_mm."""
     if MG.triton is None or MU._GROUPED_MM_TRITON_OP is None:
@@ -801,7 +800,8 @@ def test_gate_table_rocm(monkeypatch, platform, cap, kind):
     monkeypatch.setattr(MU, "is_rocm_torch", lambda *a, **k: True)
     monkeypatch.setattr(MU.sys, "platform", platform)
     _mock_cap(cap)
-    auto = -1 if cap == (11, 5) and kind in ("lora", "many") and platform == "linux" else 0
+    gfx1151_linux = cap == (11, 5) and platform == "linux"
+    auto = (-1 if kind == "lora" else 64 if kind == "many" else 0) if gfx1151_linux else 0
     assert MU._triton_grouped_mm_max_rows(0, kind) == auto
     monkeypatch.setenv("UNSLOTH_MOE_GROUPED_TRITON", "1")
     assert MU._triton_grouped_mm_max_rows(0, kind) == -1
@@ -810,3 +810,22 @@ def test_gate_table_rocm(monkeypatch, platform, cap, kind):
     monkeypatch.setenv("UNSLOTH_MOE_GROUPED_TRITON", "auto")
     monkeypatch.setenv("UNSLOTH_DISABLE_MOE_TRITON", "1")
     assert MU._triton_grouped_mm_max_rows(0, kind) == 0
+
+
+@pytest.mark.parametrize("mode, flash_next, e128", [("auto", True, False), ("1", True, True), ("0", False, False)])
+def test_gfx1151_many_row_cap(monkeypatch, mode, flash_next, e128):
+    """Linux gfx1151 auto: Qwen3.8-Flash-Next (E 512, 40 rows/expert) base GEMMs take Triton, E 128 at 256 rows/expert
+    (Triton fwd 0.66-0.75x the loop) stays on the loop; =1 routes both, =0 neither."""
+    if MG.triton is None or MU._GROUPED_MM_TRITON_OP is None:
+        pytest.skip("gate is off without Triton / custom_op")
+    monkeypatch.setattr(MU, "is_rocm_torch", lambda *a, **k: True)
+    monkeypatch.setattr(MU.sys, "platform", "linux")
+    monkeypatch.setenv("UNSLOTH_MOE_GROUPED_TRITON", mode)
+    monkeypatch.delenv("UNSLOTH_DISABLE_MOE_TRITON", raising = False)
+    monkeypatch.delenv("UNSLOTH_MOE_GROUPED_TRITON_MAX_ROWS", raising = False)
+    _mock_cap((11, 5))
+    device = torch.device("cuda", 0)
+    for M, E, K, N in ((20480, 512, 2560, 1280), (20480, 512, 1280, 2560)):
+        assert MU._triton_grouped_mm_rows_ok(device, M, E, K, N) is flash_next
+    for M, E, K, N in ((32768, 128, 2048, 1536), (32768, 128, 768, 2048)):
+        assert MU._triton_grouped_mm_rows_ok(device, M, E, K, N) is e128
