@@ -952,7 +952,7 @@ def _fit_layers(rows, width, fill):
 
 
 def _fit_visits(rows, fill):
-    """vLLM's per-visit rows -> visit-major trainer rows (None: another visit count); other rows pass through."""
+    """vLLM per-visit rows -> visit-major trainer rows; None for another visit count."""
     if _STATE.visit_map is None or rows.dim() != 3:
         return rows
     keys, vllm_rows, width = _STATE.visit_map
@@ -987,7 +987,6 @@ def _r2_lookup(key, exact):
 
 
 def _r3_routes(found):
-    """A rollout lookup fitted to this model's visit rows; rows of another visit count are a miss (R2 may record)."""
     routed, weights = found
     routed = None if routed is None else _fit_visits(routed, -1)
     if routed is None:
