@@ -14,8 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Disk tier layers of a packed GGUF load read in place from the .gguf files instead of a spill copy (CPU)."""
-
 import importlib.util
 import os
 import struct
@@ -41,7 +39,7 @@ _disk = _mod._disk()
 _tier = pytest.mark.skipif(_disk.disk_tier_reason() is not None, reason = "no disk tier on this platform")
 
 Q4_K, F32 = 12, 0
-Q4_K_BLOCK = (256, 144)  # values, bytes
+Q4_K_BLOCK = (256, 144)
 
 
 @pytest.fixture(autouse = True)
@@ -62,7 +60,6 @@ def _string(s):
 
 
 def _write_gguf(path, tensors, align = 32):
-    """A minimal GGUF v3 file: {name: (ggml_type, torch shape, uint8 bytes)}, data aligned to `align`."""
     head = b"GGUF" + struct.pack("<IQQ", 3, len(tensors), 1)
     head += _string("general.alignment") + struct.pack("<II", 4, align)
     off, infos, blobs = 0, b"", []
@@ -87,7 +84,6 @@ def _q4k(rows, cols, seed):
 
 
 def _layers(n = 3, rows = 48, cols = 512):
-    """Per layer the packed blocks a UnslothGGUFLinear keeps (uint8 (out, row_bytes)), plus an F32 norm."""
     return [{"q": _q4k(rows, cols, 10 * i), "o": _q4k(cols, rows * 16, 10 * i + 1),
              "norm": torch.rand(cols, generator = torch.Generator().manual_seed(10 * i + 2))} for i in range(n)]
 
@@ -102,7 +98,6 @@ def _tensors(layers, cols = 512, rows = 48):
 
 
 class _Named(nn.Module):
-    """A packed GGUF load: name_or_path plus the `_unsloth_gguf_load_args` record gguf_packed keeps."""
 
     def __init__(self, name, gguf_file):
         super().__init__()
@@ -148,7 +143,7 @@ def test_packed_gguf_blocks_are_read_in_place_from_the_gguf(tmp_path, monkeypatc
         assert region.ckpt_bytes == sum(p.data.nbytes for p in params)
         assert region.written == 0 and _disk.live_spill() is None
         _check_region(region, params, layout)
-        # Unaligned windows over both weights, as the reader threads split a region.
+        # Unaligned read across a slot boundary, as reader threads split regions.
         piece = torch.empty(5000, dtype = torch.uint8)
         region.read(layout[1] - 1234, piece)
         whole = torch.zeros(size, dtype = torch.uint8)
@@ -165,7 +160,6 @@ def test_split_absolute_and_hub_cache_gguf_files_are_indexed(tmp_path, monkeypat
     names = [f"m-Q4_K_M-{i:05d}-of-00002.gguf" for i in (1, 2)]
     _write_gguf(str(folder / names[0]), dict(tensors[:6]))
     _write_gguf(str(folder / names[1]), dict(tensors[6:]))
-    # The first shard named, every shard indexed: a local folder, an absolute path, and the Hub cache.
     hub = types.SimpleNamespace(try_to_load_from_cache = lambda repo, fname, revision = None:
                                 str(folder / fname) if repo == "org/m-GGUF" and fname == names[0] else None)
     monkeypatch.setitem(sys.modules, "huggingface_hub", hub)
@@ -181,8 +175,6 @@ def test_split_absolute_and_hub_cache_gguf_files_are_indexed(tmp_path, monkeypat
         region = _disk.inplace_region(index, params, layout, size)
         assert region.ckpt_bytes == sum(p.data.nbytes for p in params) and region.written == 0
         _check_region(region, params, layout)
-    # No record, a dense (dequantized) GGUF load, or a record naming a missing file: no index (the safetensors
-    # lookup finds nothing either).
     plain = _Named(str(folder), names[0])
     del plain._unsloth_gguf_load_args
     assert _disk.checkpoint_index(plain) is None
@@ -198,10 +190,9 @@ def test_changed_blocks_fall_back_to_the_spill(tmp_path):
     _write_gguf(str(tmp_path / "m.gguf"), _tensors(layers))
     index = _disk.checkpoint_index(_Named(str(tmp_path), "m.gguf"))
     params = _params(layers[0])
-    params[1].data[3, 5] ^= 1  # not the file's bytes any more
+    params[1].data[3, 5] ^= 1
     layout, size = _layout(params)
     region = _disk.inplace_region(index, params, layout, size)
-    # The unchanged weight from the file, the changed one written to the spill and read back from there.
     assert region.ckpt_bytes == params[0].data.nbytes and region.written == _disk._round_up(params[1].data.nbytes)
     _check_region(region, params, layout)
     params[0].data[0, 0] ^= 1
@@ -209,7 +200,7 @@ def test_changed_blocks_fall_back_to_the_spill(tmp_path):
 
 
 class _FakeBlock:
-    """What _Block.spill reads of a block (no CUDA streams needed): its raw weights in their slot layout."""
+    """Stand-in for _Block in _Block.spill (raw weights, no CUDA streams)."""
 
     def __init__(self, params):
         self.params = params
@@ -233,7 +224,6 @@ def test_block_spill_reads_gguf_blocks_in_place_when_the_spill_has_no_room(tmp_p
     _write_gguf(str(tmp_path / "m.gguf"), _tensors(layers))
     index = _disk.checkpoint_index(_Named(str(tmp_path), "m.gguf"))
     assert index is not None
-    # Room on disk and no opt-in: the usual spill copy, as for a safetensors checkpoint.
     block = _FakeBlock(_params(layers[0]))
     _mod._Block.spill(block, index = index)
     assert isinstance(block.refs[0].store, _disk.SpillFile) and _disk.live_spill().written >= block.size
@@ -253,14 +243,12 @@ def test_block_spill_reads_gguf_blocks_in_place_when_the_spill_has_no_room(tmp_p
         for r, p in zip(block.refs, block.params):
             buf, owner = _disk.read_bytes(r.store, r.offset, r.nbytes)
             assert torch.equal(buf, p.data.reshape(-1))
-    # No layer byte was written: no spill file exists.
     assert _disk.live_spill() is None
 
 
 @_tier
 def test_unbuffered_reads_at_gguf_offsets_are_byte_exact(tmp_path, monkeypatch):
-    # GGUF data is only 32-byte aligned: every read goes through the aligned bounce buffer (O_DIRECT, or
-    # FILE_FLAG_NO_BUFFERING on Windows), across bounce refills.
+    # GGUF data is 32-byte aligned, so every read goes through the bounce buffer; 8 KiB forces refills.
     monkeypatch.setattr(_disk, "_BOUNCE_BYTES", 8192)
     monkeypatch.setattr(_disk, "_BOUNCE", __import__("threading").local())
     layers = _layers(2)

@@ -27,8 +27,8 @@ When the spill directory has no room, weights whose bytes are already in a safet
 checkpoint (as loaded, not transformed) are not copied: CheckpointRegion serves them from the shard files in place,
 matched and verified byte for byte once when the layer goes to disk. Only weights the loader changed (a quantization,
 a fused or transposed tensor) are then spilled. The spill stays the default where it fits: its aligned reads were
-0.5% faster per step on a disk-bound run. A packed GGUF load (gguf_packed = True) indexes its .gguf files the same
-way: its blocks are the file's bytes as stored. UNSLOTH_OFFLOAD_DISK_INPLACE=1 reads in place whenever possible,
+0.5% faster per step on a disk-bound run. Packed GGUF loads (gguf_packed = True) index .gguf files the same way.
+UNSLOTH_OFFLOAD_DISK_INPLACE=1 reads in place whenever possible,
 =buffered the same without O_DIRECT, =0 never.
 """
 
@@ -1249,7 +1249,7 @@ def _safetensors_entries(path):
 
 
 def _gguf_entries(path):
-    """[(absolute data offset, nbytes)] of a GGUF file's tensors, from its header (ggml types the kernels know)."""
+    """(absolute data offset, nbytes) per GGUF tensor the kernels can size."""
     from unsloth_zoo.frozen_table_store import read_gguf_header
     from unsloth_zoo.gguf_kernels.formats import GGML_TYPE_NAMES, ggml_packed_bytes
     _, infos, _ = read_gguf_header(path)
@@ -1362,7 +1362,6 @@ class _CkptFile:
 
 
 class CheckpointIndex:
-    """The tensors of a model's safetensors (or GGUF) files: where each one's bytes start, found by their first bytes."""
 
     def __init__(self, paths):
         self.files, self.entries = [], []
@@ -1551,7 +1550,6 @@ _INDEXES = weakref.WeakValueDictionary()
 
 
 def _gguf_shards(path):
-    """Every shard of a split GGUF (`name-00001-of-00003.gguf`) found next to `path`; `[path]` for a single file."""
     import re
     match = re.match(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$", path)
     if match is None:
@@ -1562,8 +1560,7 @@ def _gguf_shards(path):
 
 
 def _gguf_files(model, name, revision):
-    """The .gguf files of a packed GGUF load (`_unsloth_gguf_load_args`): a path, the model folder, or the Hub cache.
-    A dense load's weights are dequantized, so none of their bytes is in the file."""
+    """The .gguf files of a packed GGUF load; [] for a dense one, whose dequantized weights are not in the file."""
     record = getattr(model, "_unsloth_gguf_load_args", None)
     if not isinstance(record, dict) or not record.get("gguf_packed"):
         return []
@@ -1581,13 +1578,11 @@ def _gguf_files(model, name, revision):
         hit = try_to_load_from_cache(name, gguf_file, revision = revision)
     except Exception:
         return []
-    # Split shards sit next to the first in the same snapshot folder.
+    # Other shards sit beside the cached first one.
     return _gguf_shards(hit) if isinstance(hit, str) else []
 
 
 def _checkpoint_files(model):
-    """The .safetensors files `model` was loaded from (a local directory, or the Hugging Face cache), or the .gguf
-    files of a packed GGUF load, else []."""
     import glob
     config = getattr(model, "config", None)
     name = getattr(model, "name_or_path", None) or getattr(config, "_name_or_path", None)
@@ -1614,8 +1609,6 @@ def _checkpoint_files(model):
 
 
 def checkpoint_index(model):
-    """The CheckpointIndex of `model`'s safetensors (or packed GGUF) files, or None (in-place reads off, or none
-    found)."""
     if model is None or inplace_reason() is not None:
         return None
     files = _checkpoint_files(model)
