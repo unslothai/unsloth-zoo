@@ -996,7 +996,7 @@ class _KeptSetLogprobs(torch.autograd.Function):
                 grad_logits = grad_z.to(logits_dtype)
             del grad_z
             if ids is not None:
-                # Gathered only now, after the probability / derivative buffers are gone, and only for dh.
+                # Gathered only for dh, after the probability / derivative buffers are gone.
                 head = None
                 if need_hidden:
                     head = lm_head.index_select(0, ids.long())
@@ -1026,29 +1026,30 @@ class _KeptSetLogprobs(torch.autograd.Function):
                         dtype = grad_logits.dtype if same_dtype else torch.float32,
                     )
                 if ids is not None:
-                    # dW[U] += g_U^T @ x, zero elsewhere, in place on gathered row blocks; ids are unique, so one
-                    # index_put_ write per row. A block holds at most the R x (V - |U|) logit gradients the dense
-                    # backward keeps on top of this one. Autocast off: a backward under autocast would downcast.
+                    # dW[U] += g_U^T @ x on gathered row blocks (ids unique: one index_put_ per row), each block no
+                    # larger than the R x (V - |U|) logit gradients the dense backward holds. Autocast would downcast.
                     width, hidden_size = ids.numel(), x.shape[1]
                     upcast = grad_head.dtype != grad_logits.dtype or grad_scale is not None
-                    per_id = hidden_size * grad_head.element_size() + (rows * grad_head.element_size() if upcast else 0)
+                    per_id = grad_head.element_size() * (2 * hidden_size + rows if upcast else hidden_size)
                     room = rows * (ctx.vocab - width) * grad_logits.element_size()
                     block = max(1, min(width, room // per_id))
-                    x_head = x.to(grad_head.dtype)
+                    x_mm = x.float() if upcast and not mm_out_dtype else x
                     with torch.autocast(device_type = device.type, enabled = False):
                         for start in range(0, width, block):
                             rows_at = (ids[start : start + block].long(),)
                             g_t = grad_logits[:, start : start + block].t()
-                            if upcast:
-                                g_t = g_t.to(grad_head.dtype)
-                                if grad_scale is not None:
-                                    g_t = g_t * grad_scale
                             update = grad_head[rows_at]
-                            # One rounding per chunk, as the dense addmm_; a 16-bit gradient upcasts exactly.
-                            update.addmm_(g_t, x_head)
+                            if upcast:
+                                step = mm_float32(g_t, x_mm)
+                                if grad_scale is not None:
+                                    step.mul_(grad_scale)
+                                update.add_(step)
+                                del step
+                            else:
+                                update.addmm_(g_t, x_mm)
                             grad_head.index_put_(rows_at, update)
                             del rows_at, g_t, update
-                    del x_head
+                    del x_mm
                 elif grad_scale is not None:
                     grad_head.add_(mm_float32(grad_logits.t(), x) * grad_scale)
                 elif grad_head.dtype == grad_logits.dtype:
