@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Unsloth Zoo - Utilities for Unsloth
+# Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 """The row-major NVFP4 expert decode (flat kernel) is bitwise equal to the 2-D tile kernel and the torch reference."""
 import pytest
 import torch
@@ -31,8 +34,6 @@ def _tile(monkeypatch, *args, **kwargs):
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
 def test_flat_matches_tile_and_torch(monkeypatch, shape, parts, multiply, dtype):
     E, N, K = shape
-    if N % parts:
-        pytest.skip("rows do not split")
     codes, scales, glob, multiply = _stack(E, N, K, parts, multiply)
     before = dict(pe.PACKED_EXPERT_STATS)
     flat = pe.nvfp4_experts_dequantize(codes, scales, glob, dtype, False, multiply)

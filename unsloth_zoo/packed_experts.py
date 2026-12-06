@@ -300,7 +300,7 @@ def nvfp4_experts_dequantize(codes, scales, global_scale, dtype = torch.bfloat16
     BLOCK_R, BLOCK_C = (32, 64) if transpose else (8, 128)
     with torch.cuda.device(codes.device):
         _nvfp4_experts_kernel[(E, triton.cdiv(N, BLOCK_R), triton.cdiv(half, BLOCK_C))](
-            codes.contiguous(), sc.contiguous(), global_scale.to(torch.float32).contiguous(), buf,
+            codes, sc.contiguous(), global_scale.to(torch.float32).contiguous(), buf,
             counts if counts is not None else codes,
             N, half, K // NVFP4_GROUP, N // parts, parts, s_oe, s_or, s_oc,
             BLOCK_R = BLOCK_R, BLOCK_C = BLOCK_C, USE_COUNTS = counts is not None, MULTIPLY = bool(multiply),
