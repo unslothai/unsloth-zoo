@@ -144,8 +144,7 @@ if _HAS_TRITON:
         USE_COUNTS: tl.constexpr,  # skip experts with no routed tokens
         MULTIPLY: tl.constexpr,  # global scale multiplies (True) or divides the block scale
     ):
-        # Row-major (E, N, K) output only: one 16-value group is one int64 of codes, one scale byte and 32 contiguous
-        # output bytes, so loads and stores stay wide. Same arithmetic as _nvfp4_experts_kernel (bitwise equal).
+        # Row-major output only: one 16-value group = one int64 of codes + one scale byte. Same arithmetic as the tile kernel.
         gi = tl.program_id(0).to(tl.int64) * BLOCK_G + tl.arange(0, BLOCK_G).to(tl.int64)
         ok = gi < GROUPS
         row = gi // SCALE_COLS
@@ -283,8 +282,7 @@ def nvfp4_experts_dequantize(codes, scales, global_scale, dtype = torch.bfloat16
     sc = scales.view(torch.uint8) if scales.dtype != torch.uint8 else scales
     codes = codes.contiguous()
     if not transpose and _flat_decode_ok(codes):
-        # Row-major decode (what the grouped GEMM path asks for): about 17% faster than the 2-D tile kernel on sm_120
-        # (RTX 5090, Inkling-2-Mini expert stacks), bitwise equal. UNSLOTH_NVFP4_FLAT_DEQUANT=0 keeps the tile kernel.
+        # Bitwise equal to the tile kernel; UNSLOTH_NVFP4_FLAT_DEQUANT=0 keeps the tile kernel.
         groups = E * N * (K // NVFP4_GROUP)
         with torch.cuda.device(codes.device):
             _nvfp4_experts_flat_kernel[(triton.cdiv(groups, _FLAT_BLOCK_G),)](
