@@ -3836,6 +3836,8 @@ def _move_aside_lora_adapter(save_directory):
 def save_pretrained_merged(self, save_directory, tokenizer = None, save_method = "merged_16bit", **kwargs):
     """UNSLOTH_QLORA_MERGE_BASE=dequant merges into the dequantized 4-bit weights; may differ from the 16-bit original."""
     _check_save_method(save_method)
+    if not kwargs.pop("is_main_process", True):
+        return  # only the main rank exports, as on GPU
     if kwargs.pop("push_to_hub", False):
         # As on GPU, save_directory is then the Hub repo id; push_to_hub_merged reads dtype itself.
         return push_to_hub_merged(self, save_directory, tokenizer, save_method, **kwargs)
@@ -3915,6 +3917,8 @@ def save_pretrained_gguf(self, save_directory, tokenizer = None, quantization_me
             f"Unsloth (CPU): {needs_imatrix} need an importance matrix. Pass imatrix_file=True to fetch the upstream "
             "Unsloth imatrix, imatrix_file='/path/to/imatrix' to use your own, or use q4_k_m / q5_k_m / q8_0 / bf16."
         )
+    if not kwargs.pop("is_main_process", True):
+        return  # only the main rank exports, as on GPU
     if imatrix_file and all(m in ("bf16", "f16", "f32", "q8_0") for m in methods):
         _print(f"imatrix_file is ignored: {', '.join(methods)} is written without a llama-quantize pass.")
         imatrix_file = None
