@@ -457,6 +457,7 @@ class DraftController:
         self._probe_left = 0
         # Set by an engine whose drafter reports confidences.
         self.trims = False
+        self.draft_block_depth = 0
         # Set by an engine whose drafter names the verify rows below which a draft round gains nothing.
         self.min_rows = 0
         self.calibration = _Calibration(self.max_depth)
@@ -538,6 +539,11 @@ class DraftController:
             return self._verify_seconds(bucket, anchor) * profile[width] / profile[anchor]
         return self._verify_seconds(bucket, width)
 
+    def draft_depth(self, depth: int) -> int:
+        if depth <= 0 or not self.trims or self.fixed_depth:
+            return depth
+        return max(depth, self.draft_block_depth or self.max_depth)
+
     def _draft_seconds(self, depth: int) -> float:
         points = self._measured(self.draft_cost, self.draft_replay_pairs)
         slope = self._plain_step(1) * self._DRAFT_SLOPE
@@ -550,7 +556,7 @@ class DraftController:
     def _row_seconds(self, row: RowPlan, state: RowState) -> float:
         if row.source != "draft":
             return 0.0
-        return self._draft_seconds(row.length) + state.catch_up * self._catch_up_seconds()
+        return self._draft_seconds(self.draft_depth(row.length)) + state.catch_up * self._catch_up_seconds()
 
     def _replay_pairs(self, rows: Sequence[RowState]) -> int:
         return sum(state.catch_up for state in rows) if any(state.catch_up and not state.folded_replay for state in rows) else 0
@@ -571,7 +577,7 @@ class DraftController:
     def round_seconds(self, plan: RoundPlan, rows: Sequence[RowState], width: int | None = None,
                       expected: float | None = None) -> float:
         bucket = _bucket(len(rows))
-        drafting = sum(self._draft_seconds(row.length) for row in plan.rows if row.source == "draft")
+        drafting = sum(self._draft_seconds(self.draft_depth(row.length)) for row in plan.rows if row.source == "draft")
         draft_rows = [state for row, state in zip(plan.rows, rows) if row.source == "draft"]
         replay = self._replay_pairs(draft_rows)
         if not replay:
@@ -663,6 +669,16 @@ class DraftController:
         return _PreparedPlan(self, self._plan_epoch, tuple(replace(row) for row in rows), self._cycle_ready(rows),
                              plan, {name: getattr(planner, name) for name in self._PLANNING_FIELDS})
 
+    @staticmethod
+    def _all_draft(plan: RoundPlan) -> bool:
+        return plan.kind == "round" and bool(plan.rows) and all(row.source == "draft" for row in plan.rows)
+
+    def _trimmed_plan(self, plan: RoundPlan, rows: Sequence[RowState], trimmed_ready: bool) -> RoundPlan:
+        if trimmed_ready and self._all_draft(plan):
+            deepened = tuple(RowPlan("draft", self._cap(state, self.max_depth)) for state in rows)
+            return RoundPlan("round", rows = deepened, split = True, trim = True)
+        return plan
+
     def plan(self, rows: Sequence[RowState], prepared: _PreparedPlan | None = None) -> RoundPlan:
         """The next round for these rows, or a plain window."""
         valid = (prepared is not None and prepared.controller is self and prepared.epoch == self._plan_epoch
@@ -681,10 +697,12 @@ class DraftController:
         if self.fixed_depth:
             exact = tuple(self._exact_row(state) for state in rows)
             return RoundPlan("round", rows = exact) if any(row.length for row in exact) else RoundPlan("plain", 1)
-        if self.trims and not self._cycle_ready(rows) and all(state.can_draft for state in rows) and room > 1:
+        cycle = self.cycle_cost.get(len(rows))
+        trimmed_ready = self.trims and cycle is not None and cycle.ready
+        if self.trims and not trimmed_ready and all(state.can_draft for state in rows) and room > 1:
             return RoundPlan("round", rows = tuple(RowPlan("draft", self._cap(state, self.max_depth)) for state in rows),
                              split = True, trim = True)
-        if self._warmup:
+        if self._warmup and not self.trims:
             depth = self._warmup[0]
             warmup = tuple(
                 RowPlan("draft", self._cap(state, depth))
@@ -707,20 +725,15 @@ class DraftController:
             # The deepest affordable draft probe: a full-depth one may not fit the credit a reply earns.
             for depth in range(self.max_depth, max(1, floor - 1), -1) or [self.max_depth]:
                 probe, sources = self._source_probe(chosen, rows, depth)
+                probe = self._trimmed_plan(probe, rows, trimmed_ready)
                 if sources and (self._affordable(probe, chosen, rows) or self._unmeasured(sources)):
                     chosen, self._probing_sources, self._reference = probe, sources, self.score(chosen, rows)
                     break
-                if "draft" not in sources.values():
+                if "draft" not in sources.values() or probe.trim:
                     break
-        cycle = self.cycle_cost.get(len(rows))
-        if self.trims and cycle is not None and cycle.ready and not probing and not self._probing_sources and chosen.kind == "round" and all(
-                row.source == "draft" for row in chosen.rows):
-            # Its block is drafted in full either way; the confidences pick the width, and waiting for them times it apart.
-            deepened = tuple(
-                RowPlan("draft", self._cap(state, self.max_depth)) if row.source == "draft" else row
-                for row, state in zip(chosen.rows, rows)
-            )
-            return RoundPlan("round", rows = deepened, split = True, trim = True)
+        chosen = self._trimmed_plan(chosen, rows, trimmed_ready)
+        if chosen.trim:
+            return chosen
         # A probe's first round re-measures the parts; the rest run fused, as a winner would.
         starting = probing and self._probe_left == self.probe_rounds - 1
         if chosen.kind == "round" and (starting or not self._measured_parts(chosen, rows)):
@@ -779,16 +792,20 @@ class DraftController:
             return False
         for row, state in zip(plan.rows, rows):
             if row.source == "draft":
-                if self.draft_cost[row.length].count < 2:
+                cost = self.draft_cost.get(self.draft_depth(row.length))
+                if cost is None or cost.count < 2:
                     return False
                 if state.catch_up and not state.folded_replay and self.catch_up_cost.value is None:
                     return False
         return True
 
     def _choose(self, candidates, rows, bucket) -> tuple[RoundPlan, bool]:
+        trimmed_ready = self.trims and self._cycle_ready(rows)
         if self._probe_left > 0:
             # A probe runs a few rounds: one sample moves a rarely drafted position too little.
             probe = next((p for p in candidates if self._identity(p, bucket) == self._probe), None)
+            if probe is not None and trimmed_ready and self._all_draft(probe):
+                probe = None
             if (probe is not None and probe.kind == "round" and len(rows) == 1 and probe.rows[0].source == "draft"
                     and rows[0].priming and not rows[0].folded_replay):
                 # Its width can now draft a prompt still to prime, which only a probe admitted at that price may pay.
@@ -820,7 +837,9 @@ class DraftController:
 
             rivals = [
                 plan for plan in candidates
-                if plan is not best and (self.score(plan, rows) * self.probe_margin >= top or stale(plan))
+                if plan is not best
+                and not (trimmed_ready and self._all_draft(plan))
+                and (self.score(plan, rows) * self.probe_margin >= top or stale(plan))
             ]
             probe = min(rivals, key = lambda plan: self._measured_at.get(self._identity(plan, bucket), -1), default = None)
             if probe is not None and self._affordable(self._shorten(probe), best, rows, self.probe_rounds):
@@ -1037,7 +1056,7 @@ class DraftController:
             self.observe_cycle(plan, rows, cycle_seconds)
 
         # A trimmed row's drafting is that of the full block ``plan`` drafted it as.
-        depths = [self._cap(state, self.max_depth) if plan.trim else row.length
+        depths = [self.draft_depth(self._cap(state, self.max_depth) if plan.trim else row.length)
                   for row, state in zip(plan.rows, rows) if row.source == "draft" and row.length]
         draft_rows = [state for row, state in zip(plan.rows, rows) if row.source == "draft"]
         catch_up = self._replay_pairs(draft_rows)
@@ -1048,7 +1067,8 @@ class DraftController:
             # Only a round drafting one depth for every row can attribute its drafting time.
             if depths and len(set(depths)) == 1:
                 depth, sample = depths[0], draft_seconds / len(depths)
-                cost = self.draft_cost[depth]
+                cost = self.draft_cost.setdefault(depth, _Ema())
+                self.draft_replay_pairs.setdefault(depth, 0.0)
                 pairs = sum(state.catch_up for state in draft_rows) / len(depths) if not catch_up and not catch_up_seconds else 0.0
                 # Replay pairs follow the same minimum/clipping filter as their duration.
                 if cost.count == 1:
@@ -1727,6 +1747,10 @@ class SpeculativeEngine:
         self._batch_rounds = self._exact or self._invariant or call is _language_call("gemma4")
         if getattr(drafter, "confidences", False):
             controller.trims = True
+            if isinstance(drafter, ContextDrafter) and not controller.fixed_depth:
+                controller.draft_block_depth = drafter.trained_depth
+                controller.draft_cost.setdefault(drafter.trained_depth, _Ema())
+                controller.draft_replay_pairs.setdefault(drafter.trained_depth, 0.0)
             controller.deepened_profile = getattr(drafter, "deepened_work", None)
             controller.calibrated_depth = (controller.max_depth if controller.deepened_profile is None
                                            else max(controller.max_depth, drafter.extended_depth))
@@ -2211,7 +2235,8 @@ class SpeculativeEngine:
                     mx.synchronize(self._stream)
                     catch_up_seconds = time.perf_counter() - start
                 self.drafter.catch_up(self.draft_cache, draft_rows)
-                drafts = self.drafter.draft(self.draft_cache, draft_rows, depth, self._cache).astype(inputs.dtype)
+                draft_depth = self.controller.draft_depth(depth)
+                drafts = self.drafter.draft(self.draft_cache, draft_rows, draft_depth, self._cache).astype(inputs.dtype)
                 confidence = (getattr(self.drafter, "confidence", None) or [None] * len(rows)) if plan.trim else []
                 if plan.split:
                     mx.eval(drafts, *[array for array in confidence if array is not None])
@@ -2227,7 +2252,7 @@ class SpeculativeEngine:
                     inputs = inputs[:, :width]
                 columns = mx.arange(width - 1)[None]
                 drafting = mx.array([[spec.length if spec.source == "draft" else 0] for spec in plan.rows])
-                padded = mx.pad(drafts[:, : width - 1], [(0, 0), (0, max(width - 1 - depth, 0))])
+                padded = mx.pad(drafts[:, : width - 1], [(0, 0), (0, max(width - 1 - draft_depth, 0))])
                 inputs = mx.concatenate([inputs[:, :1], mx.where(columns < drafting, padded, inputs[:, 1:])], axis = 1)
         entries = list(self._cache)
         with mx.stream(self._stream), _defer_gdn_replay(deferred), self._verify_scope(plan):
