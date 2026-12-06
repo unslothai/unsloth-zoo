@@ -521,7 +521,8 @@ def _register_pieces(buf, ends, pin):
         if pin <= min(e for e in ends if e > 0):
             raise
     cuts = sorted({e for e in ends if 0 < e <= pin})
-    regs, start, cap = [], 0, _REGISTER_PIECE
+    # Below the refused size, so the first piece is never the call just refused.
+    regs, start, cap = [], 0, min(_REGISTER_PIECE, pin // 2)
     while start < pin:
         nxt = [e for e in cuts if e > start]
         end = max([e for e in nxt if e - start <= cap], default = nxt[0])
