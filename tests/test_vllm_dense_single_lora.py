@@ -1,0 +1,116 @@
+import os
+
+os.environ.setdefault("UNSLOTH_IS_PRESENT", "1")
+
+import pytest
+import torch
+
+vllm_utils = pytest.importorskip("unsloth_zoo.vllm_utils")
+
+
+def _reference_shrink(x, weights, mapping, scale):
+    out = torch.zeros(len(weights), x.size(0), weights[0].shape[-2], dtype = torch.float32)
+    for i, w in enumerate(weights):
+        a = w.reshape(w.shape[-2], w.shape[-1]).float()
+        for t in range(x.size(0)):
+            if mapping[t] >= 0:
+                out[i, t] = (x[t].float() @ a.t()) * scale
+    return out
+
+
+def _reference_expand(x, weights, y, mapping, offset, add_inputs):
+    y = y.clone().float()
+    for i, w in enumerate(weights):
+        b = w.reshape(w.shape[-2], w.shape[-1]).float()
+        for t in range(x.size(1)):
+            if mapping[t] >= 0:
+                d = x[i, t].float() @ b.t()
+                if add_inputs:
+                    y[t, offset:offset + b.size(0)] += d
+                else:
+                    y[t, offset:offset + b.size(0)] = d
+        offset += b.size(0)
+    return y
+
+
+@pytest.mark.parametrize("ndim", [3, 4])
+def test_dense_shrink_matches_reference(ndim):
+    g = torch.Generator().manual_seed(0)
+    M, K, r = 5, 64, 8
+    x = torch.randn(M, K, generator = g)
+    shape = (1, 1, r, K) if ndim == 4 else (1, r, K)
+    weights = [torch.randn(*shape, generator = g) for _ in range(3)]
+    mapping = torch.tensor([0, -1, 0, 0, -1])
+    out = torch.full((3, M, r), 7.0)
+    vllm_utils._dense_lora_shrink(x, weights, out, mapping, torch.tensor([False]), 0.5)
+    torch.testing.assert_close(out, _reference_shrink(x, weights, mapping, 0.5))
+
+
+@pytest.mark.parametrize("add_inputs", [True, False])
+def test_dense_expand_matches_reference(add_inputs):
+    g = torch.Generator().manual_seed(1)
+    M, r = 4, 8
+    sizes = [16, 8, 8]
+    x = torch.randn(len(sizes), M, r, generator = g)
+    weights = [torch.randn(1, 1, n, r, generator = g) for n in sizes]
+    mapping = torch.tensor([-1, 0, 0, -1])
+    y = torch.randn(M, 4 + sum(sizes), generator = g)
+    expected = _reference_expand(x, weights, y, mapping, 4, add_inputs)
+    vllm_utils._dense_lora_expand(x, weights, y, mapping, torch.tensor([False]), 4, add_inputs)
+    torch.testing.assert_close(y, expected)
+
+
+def test_no_lora_flag_leaves_outputs():
+    x = torch.randn(3, 16)
+    w = [torch.randn(1, 1, 4, 16)]
+    out = torch.full((1, 3, 4), 3.0)
+    vllm_utils._dense_lora_shrink(x, w, out, torch.tensor([0, 0, 0]), torch.tensor([True]), 1.0)
+    assert torch.equal(out, torch.full((1, 3, 4), 3.0))
+    y = torch.zeros(3, 8)
+    vllm_utils._dense_lora_expand(torch.randn(1, 3, 4), [torch.randn(1, 1, 8, 4)], y, torch.tensor([0, 0, 0]), torch.tensor([True]), 0, True)
+    assert torch.equal(y, torch.zeros(3, 8))
+
+
+def test_gate(monkeypatch):
+    w1 = [torch.zeros(1, 1, 4, 16, dtype = torch.float16)]
+    w2 = [torch.zeros(2, 1, 4, 16, dtype = torch.float16)]
+    cpu = torch.zeros(2, 16, dtype = torch.float16)
+    monkeypatch.setenv("UNSLOTH_VLLM_DENSE_LORA", "1")
+    assert not vllm_utils._dense_lora_enabled(cpu, w1)  # CPU tensors keep vLLM's ops
+    if torch.cuda.is_available():
+        x = cpu.cuda()
+        assert vllm_utils._dense_lora_enabled(x, [w.cuda() for w in w1])
+        assert not vllm_utils._dense_lora_enabled(x, [w.cuda() for w in w2])  # more than one slot
+        monkeypatch.setenv("UNSLOTH_VLLM_DENSE_LORA", "0")
+        assert not vllm_utils._dense_lora_enabled(x, [w.cuda() for w in w1])
+
+
+def test_patch_installs_ops_with_vllm_signature():
+    pytest.importorskip("vllm")
+    try:
+        from vllm.lora.ops.triton_ops import lora_shrink_op  # noqa: F401
+        import vllm.lora.punica_wrapper.punica_gpu as punica_gpu
+    except Exception:
+        pytest.skip("vLLM LoRA Triton ops unavailable")
+    import inspect
+    from vllm.lora.ops.triton_ops import lora_expand_op
+    if (tuple(inspect.signature(lora_shrink_op._lora_shrink).parameters) != vllm_utils._DENSE_LORA_SHRINK_ARGS
+            or tuple(inspect.signature(lora_expand_op._lora_expand).parameters) != vllm_utils._DENSE_LORA_EXPAND_ARGS):
+        pytest.skip("vLLM LoRA op signature differs: patch intentionally not installed")
+    vllm_utils.patch_vllm_dense_single_lora()
+    vllm_utils.patch_vllm_dense_single_lora()  # idempotent
+    assert punica_gpu._unsloth_dense_lora
+    assert punica_gpu.lora_shrink is torch.ops.vllm.unsloth_lora_shrink
+    assert punica_gpu.lora_expand is torch.ops.vllm.unsloth_lora_expand
+
+
+def test_dense_expand_float32_output_half_weights():
+    g = torch.Generator().manual_seed(2)
+    x = torch.randn(1, 3, 8, generator = g)
+    w = [torch.randn(1, 1, 16, 8, generator = g).half()]
+    y = torch.randn(3, 16, generator = g)
+    mapping = torch.tensor([0, -1, 0])
+    expected = _reference_expand(x.half().float(), [w[0].float()], y, mapping, 0, True)
+    vllm_utils._dense_lora_expand(x, w, y, mapping, torch.tensor([False]), 0, True)
+    assert y.dtype == torch.float32
+    torch.testing.assert_close(y, expected, atol = 2e-2, rtol = 2e-2)

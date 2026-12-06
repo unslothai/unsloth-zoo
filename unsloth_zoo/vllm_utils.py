@@ -2540,6 +2540,186 @@ def patch_vllm_graph_capture():
 pass
 
 
+_DENSE_LORA_SHRINK_ARGS = (
+    "inputs", "lora_a_weights", "output_tensor", "token_lora_mapping", "token_indices_sorted_by_lora_ids",
+    "num_tokens_per_lora", "lora_token_start_loc", "lora_ids", "no_lora_flag_cpu", "num_active_loras", "scaling",
+)
+_DENSE_LORA_EXPAND_ARGS = (
+    "inputs", "lora_b_weights", "output_tensor", "token_lora_mapping", "token_indices_sorted_by_lora_ids",
+    "num_tokens_per_lora", "lora_token_start_loc", "lora_ids", "no_lora_flag_cpu", "num_active_loras",
+    "offset_start", "add_inputs",
+)
+_DENSE_LORA_STATS = {"dense": 0, "triton": 0}
+_DENSE_LORA_CAPABILITY = {}
+
+
+def _dense_lora_enabled(inputs, weights):
+    """True when the LoRA kernels can run as plain matmuls: one LoRA slot (max_loras = 1) on a CUDA card.
+
+    Default (UNSLOTH_VLLM_DENSE_LORA unset or "auto"): pre-Ampere cards (T4, V100), where vLLM's Triton
+    shrink / expand kernels take longer than the whole base decode step. "1" forces it on any CUDA card,
+    "0" keeps vLLM's kernels.
+    """
+    mode = os.environ.get("UNSLOTH_VLLM_DENSE_LORA", "auto").strip().lower()
+    if mode in ("0", "false", "off", "no"): return False
+    if not inputs.is_cuda or len(weights) == 0: return False
+    if any(w.size(0) != 1 or w.dtype not in (torch.float16, torch.bfloat16) for w in weights): return False
+    if mode in ("1", "true", "on", "yes"): return True
+    index = inputs.device.index if inputs.device.index is not None else torch.cuda.current_device()
+    capability = _DENSE_LORA_CAPABILITY.get(index)
+    if capability is None:
+        capability = _DENSE_LORA_CAPABILITY[index] = torch.cuda.get_device_capability(index)
+    # ROCm reports gfx versions as capabilities: keep vLLM's kernels there.
+    return torch.version.hip is None and capability[0] < 8
+pass
+
+
+def _dense_lora_weight(weight):
+    # vLLM stacks LoRA weights as (max_loras, 1, out, in) or (max_loras, out, in); slot 0 is the only slot.
+    return weight.reshape(weight.shape[-2], weight.shape[-1])
+pass
+
+
+def _dense_lora_shrink(inputs, lora_a_weights, output_tensor, token_lora_mapping, no_lora_flag_cpu, scaling):
+    # Same contract as vLLM's lora_shrink: output[i] = (inputs @ A_i.T) * scaling for tokens with a LoRA, 0 otherwise.
+    if inputs.size(0) == 0 or no_lora_flag_cpu.item(): return
+    inputs = inputs.contiguous()
+    weights = (token_lora_mapping >= 0).unsqueeze(1).to(torch.float32) * scaling
+    for i, weight in enumerate(lora_a_weights):
+        torch.mul(torch.mm(inputs, _dense_lora_weight(weight).t()), weights, out = output_tensor[i])
+pass
+
+
+def _dense_lora_expand(inputs, lora_b_weights, output_tensor, token_lora_mapping, no_lora_flag_cpu, offset_start, add_inputs):
+    # Same contract as vLLM's lora_expand: output[:, slice_i] (+)= inputs[i] @ B_i.T for tokens with a LoRA,
+    # other rows untouched. Slices are laid out back to back from offset_start.
+    if no_lora_flag_cpu.item(): return
+    mask = (token_lora_mapping >= 0).unsqueeze(1)
+    offset = offset_start
+    for i, weight in enumerate(lora_b_weights):
+        weight = _dense_lora_weight(weight)
+        size = weight.size(0)
+        x = (inputs[i] * mask).to(weight.dtype)
+        out = output_tensor[:, offset:offset + size]
+        if add_inputs and out.dtype == weight.dtype:
+            out.addmm_(x, weight.t())
+        elif add_inputs:
+            # Float32 outputs (the LoRA logits path) take the low-precision product, as vLLM's kernel does.
+            out.add_(torch.mm(x, weight.t()))
+        else:
+            out.copy_(torch.where(mask, torch.mm(x, weight.t()), out))
+        offset += size
+    pass
+pass
+
+
+def patch_vllm_dense_single_lora():
+    """Run vLLM's LoRA shrink / expand as cuBLAS matmuls when only one adapter slot exists.
+
+    Unsloth engines use max_loras = 1, so every LoRA token uses slot 0 and the punica grouping is not needed.
+    On pre-Ampere cards (T4) vLLM's Triton shrink / expand kernels cost more than the base model's decode
+    step: Qwen3-4B 4-bit decodes at about 3x the no-LoRA step time with a LoRA request. Plain matmuls with a
+    per-token mask compute the same products. The ops keep vLLM's signatures and are always installed, so
+    the compiled graph does not depend on the card or the environment; the choice happens inside the op.
+    """
+    try:
+        import vllm.lora.punica_wrapper.punica_gpu as punica_gpu
+        from vllm.lora.ops.triton_ops import lora_shrink_op, lora_expand_op
+    except Exception:
+        return
+    if getattr(punica_gpu, "_unsloth_dense_lora", False): return
+    original_shrink = getattr(lora_shrink_op, "_lora_shrink", None)
+    original_expand = getattr(lora_expand_op, "_lora_expand", None)
+    if original_shrink is None or original_expand is None: return
+    try:
+        shrink_args = tuple(inspect.signature(original_shrink).parameters)
+        expand_args = tuple(inspect.signature(original_expand).parameters)
+    except (TypeError, ValueError):
+        return
+    # Only for the signatures written against here: any other vLLM keeps its own kernels.
+    if shrink_args != _DENSE_LORA_SHRINK_ARGS or expand_args != _DENSE_LORA_EXPAND_ARGS: return
+    try:
+        from vllm.utils.torch_utils import direct_register_custom_op
+    except ImportError:
+        try:
+            from vllm.utils import direct_register_custom_op
+        except ImportError:
+            return
+    try:
+        from vllm import envs as vllm_envs
+        batch_invariant = bool(getattr(vllm_envs, "VLLM_BATCH_INVARIANT", False))
+    except Exception:
+        batch_invariant = False
+
+    def unsloth_lora_shrink(
+        inputs: torch.Tensor,
+        lora_a_weights: List[torch.Tensor],
+        output_tensor: torch.Tensor,
+        token_lora_mapping: torch.Tensor,
+        token_indices_sorted_by_lora_ids: torch.Tensor,
+        num_tokens_per_lora: torch.Tensor,
+        lora_token_start_loc: torch.Tensor,
+        lora_ids: torch.Tensor,
+        no_lora_flag_cpu: torch.Tensor,
+        num_active_loras: torch.Tensor,
+        scaling: float,
+    ) -> None:
+        if not batch_invariant and inputs.dtype == lora_a_weights[0].dtype and _dense_lora_enabled(inputs, lora_a_weights):
+            _DENSE_LORA_STATS["dense"] += 1
+            return _dense_lora_shrink(inputs, lora_a_weights, output_tensor, token_lora_mapping, no_lora_flag_cpu, scaling)
+        _DENSE_LORA_STATS["triton"] += 1
+        return original_shrink(
+            inputs, lora_a_weights, output_tensor, token_lora_mapping, token_indices_sorted_by_lora_ids,
+            num_tokens_per_lora, lora_token_start_loc, lora_ids, no_lora_flag_cpu, num_active_loras, scaling,
+        )
+    pass
+
+    def unsloth_lora_expand(
+        inputs: torch.Tensor,
+        lora_b_weights: List[torch.Tensor],
+        output_tensor: torch.Tensor,
+        token_lora_mapping: torch.Tensor,
+        token_indices_sorted_by_lora_ids: torch.Tensor,
+        num_tokens_per_lora: torch.Tensor,
+        lora_token_start_loc: torch.Tensor,
+        lora_ids: torch.Tensor,
+        no_lora_flag_cpu: torch.Tensor,
+        num_active_loras: torch.Tensor,
+        offset_start: int = 0,
+        add_inputs: bool = False,
+    ) -> None:
+        if not batch_invariant and _dense_lora_enabled(inputs, lora_b_weights):
+            _DENSE_LORA_STATS["dense"] += 1
+            return _dense_lora_expand(
+                inputs, lora_b_weights, output_tensor, token_lora_mapping, no_lora_flag_cpu, offset_start, add_inputs,
+            )
+        _DENSE_LORA_STATS["triton"] += 1
+        return original_expand(
+            inputs, lora_b_weights, output_tensor, token_lora_mapping, token_indices_sorted_by_lora_ids,
+            num_tokens_per_lora, lora_token_start_loc, lora_ids, no_lora_flag_cpu, num_active_loras,
+            offset_start = offset_start, add_inputs = add_inputs,
+        )
+    pass
+
+    def fake_shrink(*args, **kwargs): return None
+    def fake_expand(*args, **kwargs): return None
+    try:
+        direct_register_custom_op(
+            op_name = "unsloth_lora_shrink", op_func = unsloth_lora_shrink,
+            mutates_args = ["output_tensor"], fake_impl = fake_shrink,
+        )
+        direct_register_custom_op(
+            op_name = "unsloth_lora_expand", op_func = unsloth_lora_expand,
+            mutates_args = ["output_tensor"], fake_impl = fake_expand,
+        )
+        punica_gpu.lora_shrink = torch.ops.vllm.unsloth_lora_shrink
+        punica_gpu.lora_expand = torch.ops.vllm.unsloth_lora_expand
+        punica_gpu._unsloth_dense_lora = True
+    except Exception as e:
+        logger.info(f"Unsloth: Could not install the single-adapter LoRA matmul path in vLLM: {e}")
+pass
+
+
 def patch_vllm_processed_logprobs_fast_path():
     # V1 drops FlashInfer engine-wide under processed_logprobs; V2 only on logprob steps, as here.
     try:
@@ -2786,6 +2966,7 @@ def patch_vllm(debug = True):
         patch_vllm_reset_caches_on_sleep()
         patch_vllm_standby_keep_awake()
     patch_vllm_graph_capture()
+    patch_vllm_dense_single_lora()
     patch_vllm_processed_logprobs_fast_path()
     global LORA_REQUEST_ID
     LORA_REQUEST_ID = 1
