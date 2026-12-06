@@ -986,6 +986,15 @@ def _r2_lookup(key, exact):
     return None if rows is None else torch.from_numpy(rows)
 
 
+def _r3_routes(found):
+    """A rollout lookup fitted to this model's visit rows; rows of another visit count are a miss (R2 may record)."""
+    routed, weights = found
+    routed = None if routed is None else _fit_visits(routed, -1)
+    if routed is None:
+        return None, None
+    return routed, None if weights is None else _fit_visits(weights, float("nan"))
+
+
 def _build_replay(input_ids, position_ids, attention_mask = None, use_r2 = False, r2_new = None):
     """Replay rows for this forward. r2_new: a list that receives the (row, start, end) segments
     neither R3 nor R2 has routes for, for R2 to record."""
@@ -1014,7 +1023,7 @@ def _build_replay(input_ids, position_ids, attention_mask = None, use_r2 = False
             cols = [start + i for i in range(end - start) if mask_list[row][start + i]]
             if cols:
                 attended = tuple(ids_list[row][c] for c in cols)
-                routed, weights = _lookup_routes(attended, exact = True)
+                routed, weights = _r3_routes(_lookup_routes(attended, exact = True))
                 if routed is None:
                     tried.append((attended, True, False, cols))
                 if routed is None and use_r2:
@@ -1026,7 +1035,7 @@ def _build_replay(input_ids, position_ids, attention_mask = None, use_r2 = False
         elif pad is not None and pad in tokens:
             # Packed segments hold only attended tokens: try the whole history first.
             cols = list(range(start, end))
-            routed, weights = _lookup_routes(tuple(tokens), exact = True)
+            routed, weights = _r3_routes(_lookup_routes(tuple(tokens), exact = True))
             if routed is None:
                 tried.append((tuple(tokens), True, False, cols))
             if routed is None and use_r2:
@@ -1036,7 +1045,7 @@ def _build_replay(input_ids, position_ids, attention_mask = None, use_r2 = False
             cols = [start + i for i, t in enumerate(tokens) if pad is None or t != pad]
             if not cols:
                 continue
-            routed, weights = _lookup_routes(_make_key(tokens, pad), edge_pads_only = edge_pads_only)
+            routed, weights = _r3_routes(_lookup_routes(_make_key(tokens, pad), edge_pads_only = edge_pads_only))
             if routed is None:
                 tried.append((_make_key(tokens, pad), False, edge_pads_only, cols))
             if routed is None and use_r2:
@@ -1047,19 +1056,13 @@ def _build_replay(input_ids, position_ids, attention_mask = None, use_r2 = False
             if r2_new is not None:
                 r2_new.append((row, start, end))
             for key, exact, edge, key_cols in tried:
-                routed, weights = _prefix_routes(key, exact, edge)
+                routed, weights = _r3_routes(_prefix_routes(key, exact, edge))
                 if routed is not None:
                     cols = key_cols
                     break
         if routed is None or routed.shape[0] != len(cols):
             unmatched += len(cols)
             continue
-        if not from_r2:
-            routed = _fit_visits(routed, -1)
-            weights = None if weights is None or routed is None else _fit_visits(weights, float("nan"))
-            if routed is None:
-                unmatched += len(cols)
-                continue
         if out is None:
             out = torch.full((rows * T,) + tuple(routed.shape[1:]), -1, dtype = torch.int16)
             if _VLLM_WEIGHTS_PACKED:

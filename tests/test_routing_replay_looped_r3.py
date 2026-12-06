@@ -313,3 +313,12 @@ def test_one_pass_override_beats_loop_config():
     text = _VllmTextConfig(loop_num_passes = 1, num_hidden_layers = NUM_LAYERS, loop_config = loop)
     assert rr._loop_passes(SimpleNamespace(text_config = text)) == 1
     assert rr._visit_map(SimpleNamespace(text_config = text)) is None
+
+
+def test_rollout_with_another_visit_count_falls_back_to_r2(r3, monkeypatch):
+    with pytest.warns(UserWarning, match = "layer visits"):
+        _replay_run(r3, monkeypatch, _model, rollout_rows = NUM_VISITS - 2)
+    ids = torch.tensor([PROMPT + COMPLETION])
+    r2_new = []
+    rr._build_replay(ids, None, torch.ones_like(ids), use_r2 = True, r2_new = r2_new)
+    assert r2_new == [(0, 0, ids.shape[1])]
