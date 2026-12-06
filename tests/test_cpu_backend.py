@@ -897,6 +897,15 @@ def test_unsupported_active_accelerator_keeps_its_error(monkeypatch, accelerator
         assert dt.get_device_type.__wrapped__() == expected
 
 
+def test_gguf_push_to_hub_is_refused_before_the_merge(monkeypatch, tmp_path):
+    from unsloth_zoo.cpu import loader
+    merged = []
+    monkeypatch.setattr(loader, "_save_merged", lambda *a, **k: merged.append(1))
+    with pytest.raises(NotImplementedError, match = "push_to_hub"):
+        loader.save_pretrained_gguf(None, str(tmp_path / "user" / "m"), push_to_hub = True, token = "tok")
+    assert merged == [] and not (tmp_path / "user").exists()
+
+
 def test_create_pr_puts_the_tokenizer_in_the_model_pr():
     from types import SimpleNamespace
     from unsloth_zoo.cpu.loader import push_to_hub_merged
