@@ -5793,24 +5793,29 @@ def _flash_attn_is_selectable() -> bool:
         return False
 
 
-def _fp8_kv_flashinfer_free_backend():
+def _flash_attn_takes_kv_cache_dtype(kv_cache_dtype) -> bool:
+    # vLLM's own check: FA takes FP8 KV only through FA3 on sm_90 or FA4 on sm_100, never sm_89 / sm_12x.
+    try:
+        from vllm.v1.attention.backends.flash_attn import FlashAttentionBackend
+        return bool(FlashAttentionBackend.supports_kv_cache_dtype(kv_cache_dtype))
+    except Exception:
+        return False
+
+
+def _fp8_kv_flashinfer_free_backend(kv_cache_dtype = "fp8"):
     """Backend to pin for an FP8 KV cache when FlashInfer cannot be used, or None to let vLLM choose.
 
-    FLASH_ATTN only takes an FP8 KV cache through FA3 / FA4 (sm_90+); on Ada (sm_89, L4 / RTX 40xx) vLLM refuses it
-    at startup ("kv_cache_dtype not supported"). TRITON_ATTN reads FP8 KV natively from sm_89. Below sm_89 neither
-    does, so nothing is pinned and vLLM reports what it can run."""
+    FLASH_ATTN when vLLM says it takes this KV dtype, else TRITON_ATTN, which reads FP8 KV natively from sm_89.
+    Below sm_89 neither does, so nothing is pinned."""
     if not _flash_attn_is_selectable():
         return None
     try:
         import torch
-        capability = torch.cuda.get_device_capability()
+        if tuple(torch.cuda.get_device_capability()) < (8, 9):
+            return None
     except Exception:
         return None
-    if capability >= (9, 0):
-        return "FLASH_ATTN"
-    if capability >= (8, 9):
-        return "TRITON_ATTN"
-    return None
+    return "FLASH_ATTN" if _flash_attn_takes_kv_cache_dtype(kv_cache_dtype) else "TRITON_ATTN"
 
 
 def _unblock_flashinfer_import():
@@ -8081,7 +8086,7 @@ def load_vllm(
             if _config_uses_mla(config):
                 engine_args["attention_backend"] = "TRITON_MLA"
             elif str(engine_args.get("kv_cache_dtype", "auto")).startswith("fp8"):
-                fp8_backend = _fp8_kv_flashinfer_free_backend()
+                fp8_backend = _fp8_kv_flashinfer_free_backend(engine_args["kv_cache_dtype"])
                 if fp8_backend is not None:
                     engine_args["attention_backend"] = fp8_backend
             elif _flash_attn_is_selectable():
