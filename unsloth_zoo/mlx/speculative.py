@@ -1930,10 +1930,18 @@ class SpeculativeEngine:
         eligible = bool(plan.controller_depth) or self._extension_candidate(plan, states) is not None
         self._extension_streak = eligible and int(accepted[0]) >= trained
 
+    def _row_deltas(self) -> mx.array:
+        return mx.array([[row.rope_delta] for row in self._rows])
+
     def _position_kwargs(self) -> dict:
+        # One row: delta on the model, as mlx-vlm's decode step; an explicit rope_deltas makes qwen3_5 build
+        # three-plane text positions whose Metal logits differ in the last bits, so greedy MTP left greedy decoding.
         if not self._mrope:
             return {}
-        return {"rope_deltas": mx.array([[row.rope_delta] for row in self._rows])}
+        if len(self._rows) == 1:
+            self.lm._rope_deltas = self._row_deltas()
+            return {}
+        return {"rope_deltas": self._row_deltas()}
 
     def _kwargs(self) -> dict:
         kwargs = self._position_kwargs()
@@ -1975,7 +1983,7 @@ class SpeculativeEngine:
             from .inference import _verify_with_lazy_replay
             if self._mrope:
                 # As a decode step's call would, so the verifier positions each row by its own delta.
-                self.lm._rope_deltas = self._position_kwargs()["rope_deltas"]
+                self.lm._rope_deltas = self._row_deltas()
             hidden, _, transaction, logits = _verify_with_lazy_replay(self.lm, inputs, self._cache, lambda logits: logits)
             return logits, self._hidden(SimpleNamespace(hidden_states = [hidden])), _rows_trimmed(transaction)
         self._materialize_deferred()
