@@ -1956,3 +1956,23 @@ def test_cpu_patches_rerun_after_the_model_load_and_before_lora(monkeypatch, tmp
     events.clear()
     captured = _capture_cpu_lora_config(nn.Sequential(nn.Linear(4, 4)), target_modules = ["0"])
     assert events == ["patches"] and captured["target_modules"] == ["0"]
+
+
+def test_cpu_exports_skip_a_non_main_rank(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from unsloth_zoo import llama_cpp
+    from unsloth_zoo.cpu import loader
+    wrote = []
+    model = SimpleNamespace(save_pretrained = lambda *a, **k: wrote.append("adapter"))
+    tokenizer = SimpleNamespace(save_pretrained = lambda *a, **k: wrote.append("tokenizer"))
+    monkeypatch.setattr(loader, "_save_merged", lambda *a, **k: wrote.append("merged"))
+    monkeypatch.setattr(llama_cpp, "install_llama_cpp", lambda **k: wrote.append("llama.cpp"))
+    for method in ("lora", "merged_16bit"):
+        out = loader.save_pretrained_merged(
+            model, str(tmp_path / method), tokenizer, save_method = method, is_main_process = False,
+        )
+        assert out is None
+    assert loader.save_pretrained_gguf(model, str(tmp_path / "gguf"), tokenizer, is_main_process = False) is None
+    assert wrote == [] and list(tmp_path.iterdir()) == []
+    loader.save_pretrained_merged(model, str(tmp_path / "main"), tokenizer, save_method = "lora")
+    assert wrote == ["adapter", "tokenizer"]
