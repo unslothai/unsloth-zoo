@@ -1334,7 +1334,7 @@ class _CkptFile:
     """One checkpoint shard, opened read only. Training reads go through O_DIRECT (aligned superset into a bounce
     buffer, then the wanted bytes copied out), as the spill file does, so no page cache competes with the host
     tier; buffered with the pages dropped behind each read where O_DIRECT is refused or only page cache anyway."""
-    __slots__ = ("path", "fd", "dfd", "size", "keep", "__weakref__")
+    __slots__ = ("path", "fd", "dfd", "dead", "size", "group", "keep", "__weakref__")
 
     def __init__(self, path):
         self.path = path
@@ -1342,7 +1342,9 @@ class _CkptFile:
         self.fd = _WinFile(path) if win else os.open(path, os.O_RDONLY)
         self.size = os.path.getsize(path) if win else os.fstat(self.fd).st_size
         self.keep = None
+        self.group = self.size                 # set by CheckpointIndex to every shard's bytes
         self.dfd = None
+        self.dead = None                       # O_DIRECT handle refused per read: closed only in close()
         if os.environ.get(_INPLACE_ENV, "auto").strip().lower() != "buffered" and not _layered(path):
             try:
                 self.dfd = _WinFile(path, direct = True) if win else os.open(path, os.O_RDONLY | os.O_DIRECT)
@@ -1362,14 +1364,21 @@ class _CkptFile:
                 break
         return done
 
-    def _read_direct(self, offset, dst):
+    def _retire_direct(self, dfd):
+        # Other reader threads may be inside a read on `dfd` right now: stop handing it out, but keep it open until
+        # close(), so they get EINVAL and fall back too rather than EBADF (or a reused descriptor).
+        if self.dfd is dfd:
+            self.dfd = None
+        self.dead = dfd
+
+    def _read_direct(self, dfd, offset, dst):
         n = dst.numel()
         bounce = _bounce()
         end = offset + n
         pos = offset - offset % ALIGN
         while pos < end:
             span = min(bounce.numel(), _round_up(end) - pos)
-            got = self._pread_full(self.dfd, pos, memoryview(bounce.numpy())[:span], span)
+            got = self._pread_full(dfd, pos, memoryview(bounce.numpy())[:span], span)
             lo, hi = max(pos, offset), min(pos + got, end)
             # A short read is fine only past `end`; before it (truncated file) `dst` would keep stale bounce bytes.
             if hi <= lo or hi < min(pos + span, end):
@@ -1384,26 +1393,27 @@ class _CkptFile:
         n = dst.numel()
         need = max(0, min(n, self.size - offset))
         mv = memoryview(dst.numpy())
-        if self.dfd is not None:
+        dfd = self.dfd
+        if dfd is not None:
             try:
-                if self._pread_full(self.dfd, offset, mv, n) < need:
+                if self._pread_full(dfd, offset, mv, n) < need:
                     raise OSError(f"Unsloth: short read from the checkpoint file {self.path} at {offset}")
                 return
             except OSError as e:
                 if getattr(e, "errno", None) != 22:
                     raise
-                fd, self.dfd = self.dfd, None
-                _close_file(fd)
+                self._retire_direct(dfd)
         if self._pread_full(self.fd, offset, mv[:need], need) < need:
             raise OSError(f"Unsloth: short read from the checkpoint file {self.path} at {offset}")
         self._drop(offset, need)
 
     def _drop(self, offset, n):
-        """After a buffered training read: drop the pages, unless the whole file fits the page cache with room to
-        spare (decided once). Then it stays cached as a spill file on the same (layered) filesystem would: O_DIRECT
-        there is served from the page cache too, and dropping it would make every step read the disk again."""
+        """After a buffered training read: drop the pages, unless the whole checkpoint (every shard: cached pages still
+        count as available memory) fits the page cache with room to spare (decided once). Then it stays cached as a
+        spill file on the same (layered) filesystem would: O_DIRECT there is served from the page cache too, and
+        dropping it would make every step read the disk again."""
         if self.keep is None:
-            self.keep = _page_cache_room(self.size)
+            self.keep = _page_cache_room(self.group)
         if self.keep:
             return
         try:
@@ -1414,14 +1424,14 @@ class _CkptFile:
     def read_into(self, offset, dst, drop = False):
         """Fill uint8 `dst` from `offset`. `drop` (training reads): O_DIRECT, or the read pages dropped after."""
         n = dst.numel()
-        if drop and self.dfd is not None:
+        dfd = self.dfd
+        if drop and dfd is not None:
             try:
-                return self._read_direct(offset, dst)
+                return self._read_direct(dfd, offset, dst)
             except OSError as e:
                 if getattr(e, "errno", None) != 22:  # EINVAL: O_DIRECT accepted at open, refused per read
                     raise
-                fd, self.dfd = self.dfd, None
-                _close_file(fd)
+                self._retire_direct(dfd)
         if self._pread_full(self.fd, offset, memoryview(dst.numpy()), n) < n:
             raise OSError(f"Unsloth: short read from the checkpoint file {self.path} at {offset}")
         if drop:
@@ -1429,7 +1439,7 @@ class _CkptFile:
             self._drop(offset, n)
 
     def close(self, _close = _close_file):
-        for attr in ("fd", "dfd"):
+        for attr in ("fd", "dfd", "dead"):
             fd = getattr(self, attr, None)
             setattr(self, attr, None)
             if fd is not None:
@@ -1465,6 +1475,9 @@ class CheckpointIndex:
             self.gguf = self.gguf or gguf
             self.files.append(f)
             self.entries += [(f, off, n) for off, n in entries if n >= _FP_BYTES and off + n <= f.size]
+        group = sum(f.size for f in self.files)
+        for f in self.files:
+            f.group = group
         self._fp = None
         self._scratch = None
         self.verified_bytes = 0
