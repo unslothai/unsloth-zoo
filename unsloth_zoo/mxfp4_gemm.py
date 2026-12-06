@@ -830,6 +830,14 @@ def mxfp4_grouped_mm_available(device = None) -> bool:
     ):
         return False
     key = str(device)
+    from unsloth_zoo.mxfp4_dequant import _tracing
+    if _tracing():
+        # Traced, the _AVAILABLE read and the probe break the graph: probe outside the trace, bake in the verdict.
+        return _grouped_mm_available_outside_trace(key)
+    return _grouped_mm_available_eager(device, key)
+
+
+def _grouped_mm_available_eager(device, key):
     if key in _AVAILABLE:
         return _AVAILABLE[key]
     ok = False
@@ -844,6 +852,14 @@ def mxfp4_grouped_mm_available(device = None) -> bool:
         ok = False
     _AVAILABLE[key] = ok
     return ok
+
+
+def _make_grouped_mm_available_outside_trace():
+    from unsloth_zoo.mxfp4_dequant import _outside_trace
+    return _outside_trace(lambda key: _grouped_mm_available_eager(torch.device(key), key))
+
+
+_grouped_mm_available_outside_trace = _make_grouped_mm_available_outside_trace()
 
 
 def _probe(device):
