@@ -23,6 +23,7 @@ import torch
 
 from unsloth_zoo.temporary_patches import moe_grouped_fp16 as MG
 from unsloth_zoo.temporary_patches import moe_utils as MU
+from unsloth_zoo.rocm_build import is_rocm_torch
 
 CUDA = torch.cuda.is_available()
 needs_cuda = pytest.mark.skipif(not CUDA, reason = "needs CUDA")
@@ -31,7 +32,7 @@ needs_kernel = pytest.mark.skipif(
     reason = "needs CUDA, Triton and torch.library.custom_op",
 )
 nvidia_policy = pytest.mark.skipif(
-    torch.version.hip is not None, reason = "asserts the NVIDIA arch tables, which ROCm does not read",
+    is_rocm_torch(torch), reason = "asserts the NVIDIA arch tables, which ROCm does not read",
 )
 _ENV = ("UNSLOTH_MOE_GROUPED_TRITON", "UNSLOTH_DISABLE_MOE_TRITON", "UNSLOTH_MOE_GROUPED_TRITON_MAX_ROWS")
 
@@ -132,7 +133,8 @@ _AUTO = {
 @pytest.mark.parametrize("cap", [(7, 5), (8, 0), (8, 6), (8, 7), (8, 9), (9, 0), (10, 0), (12, 0), (12, 1)])
 @pytest.mark.parametrize("kind", _KINDS)
 def test_gate_table(monkeypatch, cap, kind):
-    if MG.triton is None or MU._GROUPED_MM_TRITON_OP is None or torch.version.hip is not None:
+    # ROCm builds, including wheels that leave torch.version.hip unset, read the ROCm table instead.
+    if MG.triton is None or MU._GROUPED_MM_TRITON_OP is None or is_rocm_torch(torch):
         pytest.skip("gate is off without Triton / custom_op / on HIP")
     _mock_cap(cap)
     auto = _AUTO.get(cap, {}).get(kind, 0)
@@ -398,8 +400,9 @@ def test_engagement_counter_and_modulelist(monkeypatch):
     from unsloth_zoo.temporary_patches import moe_grouped_modulelist as ML
     # K, N > 32: a base-sized GEMM (min(K, N) <= 32 is the LoRA class, which forcing does take on sm75).
     x, param, dy, offs, _ = _problem([4, 9, 0, 3], 48, 64, torch.bfloat16)
-    # auto off here (sm90 / sm100 / sm75); the declined path is torch._grouped_mm itself (absent on torch 2.7)
-    if MU._triton_grouped_mm_max_rows(torch.cuda.current_device()) == 0 and hasattr(torch, "_grouped_mm"):
+    # auto off here (sm90 / sm100 / sm75); the declined path is torch._grouped_mm itself, which is absent on torch 2.7
+    # and refuses or crashes on some ROCm cards, so it runs only where the probe passed.
+    if MU._triton_grouped_mm_max_rows(torch.cuda.current_device()) == 0 and MU._check_torch_grouped_mm_supported():
         before = _calls()
         ML._grouped_mm_fix(x, param.transpose(-2, -1), offs)
         MU._grouped_mm_with_backward_fix(x, param.transpose(-2, -1), offs)
