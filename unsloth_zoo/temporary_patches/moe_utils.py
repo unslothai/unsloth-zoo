@@ -2014,14 +2014,12 @@ def _mxfp4_expert_layout(source, proj_type, hidden_dim, model_type, experts_modu
 
 
 def _mxfp4_default_max_rows(capability):
-    """Default auto cutoff (rows per expert) for the fused MXFP4 GEMM. B200: dequant plus cuBLAS wins from 192.
-    RTX 5090 (sm_120), gpt-oss-20b LoRA step, fused vs dequant + grouped GEMM: -6 to -11% at 256 rows, -28% at
-    384, -12 to -13% at 512, tie at 640 and 768, +4% at 1024 -> 768 on sm_120 only (sm_121 is unmeasured)."""
+    """Fused MXFP4 GEMM auto cutoff, rows per expert: dequant + cuBLAS wins from 192 on B200, from 768 on sm_120
+    (measured on RTX 5090 only; sm_121 unmeasured)."""
     return 768 if tuple(capability) == (12, 0) else 192
 
 
 def _mxfp4_fused_max_rows(device):
-    """UNSLOTH_MXFP4_FUSED_MAX_ROWS, else the per-architecture default (ROCm keeps 192)."""
     value = os.environ.get("UNSLOTH_MXFP4_FUSED_MAX_ROWS")
     if value is not None:
         return int(value)
