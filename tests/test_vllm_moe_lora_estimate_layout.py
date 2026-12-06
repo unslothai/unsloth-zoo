@@ -146,3 +146,29 @@ def test_layout_follows_the_installed_vllm():
     # patch_vllm_stacked_moe_lora marks Qwen3-MoE as 3D whenever vLLM has the 3D wrapper.
     assert vllm_utils._vllm_moe_lora_layout(_qwen3_30b_a3b()) == (has_3d, True)
     assert vllm_utils._vllm_moe_lora_layout(_qwen2_moe()) == (False, True)
+
+
+def _fake_vllm(monkeypatch, models):
+    import types
+    fused_moe = types.ModuleType("vllm.lora.layers.fused_moe")
+    fused_moe.FusedMoEWithLoRA = type("FusedMoEWithLoRA", (), {"__init__": lambda self: None})
+    fused_moe.FusedMoE3DWithLoRA = type("FusedMoE3DWithLoRA", (), {})
+    registry = types.ModuleType("vllm.model_executor.models.registry")
+    registry.ModelRegistry = types.SimpleNamespace(_try_load_model_cls = models.get)
+    for name in ("vllm", "vllm.lora", "vllm.lora.layers", "vllm.model_executor", "vllm.model_executor.models"):
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    monkeypatch.setitem(sys.modules, "vllm.lora.layers.fused_moe", fused_moe)
+    monkeypatch.setitem(sys.modules, "vllm.model_executor.models.registry", registry)
+
+
+def test_layout_reads_the_registered_class(monkeypatch):
+    import types
+    stacked = type("Stacked", (), {"is_3d_moe_weight": True})
+    _fake_vllm(monkeypatch, {"Qwen4ExpForConditionalGeneration": stacked, "Plain2D": type("Plain2D", (), {})})
+    # Qwen4 MoE on a vLLM without that architecture runs as Qwen4Exp, which Unsloth marks 3D.
+    qwen4_moe = types.SimpleNamespace(model_type = "qwen4_moe", architectures = ["Qwen4MoeForConditionalGeneration"])
+    assert vllm_utils._vllm_moe_lora_layout(qwen4_moe) == (True, True)
+    plain = types.SimpleNamespace(model_type = "plain_moe", architectures = ["Plain2D"])
+    assert vllm_utils._vllm_moe_lora_layout(plain) == (False, True)
+    unknown = types.SimpleNamespace(model_type = "plain_moe", architectures = ["Unknown"])
+    assert vllm_utils._vllm_moe_lora_layout(unknown) == (False, True)

@@ -71,6 +71,7 @@ from .vllm_qwen4_exp import (
     install_qwen4_exp_shared_tensors,
     patch_vllm_qwen4_exp,
     qwen4_moe_vllm_engine_args,
+    _QWEN4_MOE_TO_QWEN4_EXP_ARCH,
 )
 from .empty_model import (
     FP8_MOE_SHARED_BLOCK,
@@ -1576,7 +1577,9 @@ def _vllm_moe_lora_layout(config):
     try:
         from vllm.model_executor.models.registry import ModelRegistry
         for arch in (getattr(config, "architectures", None) or getattr(text_config, "architectures", None) or ()):
-            cls = ModelRegistry._try_load_model_cls(arch)
+            # Qwen4 MoE runs as Qwen4Exp on a vLLM without the Qwen4 MoE architecture (qwen4_moe_vllm_engine_args).
+            cls = ModelRegistry._try_load_model_cls(arch) or \
+                ModelRegistry._try_load_model_cls(_QWEN4_MOE_TO_QWEN4_EXP_ARCH.get(arch, arch))
             if cls is not None: return getattr(cls, "is_3d_moe_weight", False) is True, gated
     except Exception:
         pass
