@@ -15,7 +15,7 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """ROCm auto routing sends base-sized grouped GEMMs to Triton only on a K-major weight; a backward dX whose operand
-is not K-major takes the loop; the LoRA fold declines a base stack that is not stored [E, N, K]. ROCm is simulated."""
+is not K-major takes the loop inside the Triton op; ROCm auto declines the LoRA fold. ROCm is simulated."""
 
 import types
 
@@ -87,44 +87,43 @@ def test_no_gate_on_nvidia_or_forced(monkeypatch):
     assert not MU._triton_grouped_mm_layout_declines(DEV, _n_major(128, 2048, 1536))
 
 
-def _ctx(x, w, offs):
-    return types.SimpleNamespace(saved_tensors = (x, w, offs), needs_input_grad = (True, False, False),
-                                 w_transposed = MU._is_transposed_stack(w))
-
-
 @pytest.mark.parametrize("declines", [True, False])
-def test_backward_dx_follows_layout_gate(monkeypatch, declines):
+def test_triton_op_body_follows_layout_gate(monkeypatch, declines):
+    """The backward dX calls the Triton op with the transposed stack; the op body applies the layout gate."""
+    from unsloth_zoo.temporary_patches import moe_grouped_fp16 as MG
+
     E, K, N = 4, 40, 48
     counts = torch.tensor([3, 0, 5, 2])
     offs = torch.cumsum(counts, 0).to(torch.int32)
-    w = _k_major(E, K, N).normal_()
+    wt = _k_major(E, K, N).normal_().transpose(-2, -1)     # dX operand of a K-major forward weight
     grad = torch.randn(int(counts.sum()), N)
-    seen = []
-    monkeypatch.setattr(MU, "_triton_grouped_mm_layout_declines", lambda device, weight: seen.append(weight.stride()) or declines)
-    triton_calls = []
-
-    def fake_triton(inputs, weight, offsets):
-        triton_calls.append(weight.shape)
-        return MU._grouped_mm_eager(inputs, weight, offsets)
-
-    monkeypatch.setattr(MU, "_grouped_mm_triton_impl", fake_triton)
-    with torch.no_grad():
-        gx, gw, _ = MU._GroupedMMTriton.backward(_ctx(None, w, offs), grad)
-    assert gw is None and gx.shape == (grad.shape[0], K)
-    ref = torch.cat([grad[s:e] @ w[i].T for i, (s, e) in enumerate(zip([0, 3, 3, 8], [3, 3, 8, 10]))])
+    seen, kernel = [], []
+    monkeypatch.setattr(MG, "triton_grouped_available", lambda device: True)
+    monkeypatch.setattr(MU, "_triton_grouped_mm_layout_declines",
+                        lambda device, weight: seen.append(weight.stride()) or declines)
+    monkeypatch.setattr(MG, "generic_grouped_mm",
+                        lambda i, w, o, *a, **k: kernel.append(w.shape) or MU._grouped_mm_eager(i, w, o))
+    gx = MU._grouped_mm_triton_impl(grad, wt, offs)
+    ref = torch.cat([grad[s:e] @ wt[i] for i, (s, e) in enumerate(zip([0, 3, 3, 8], [3, 3, 8, 10]))])
     torch.testing.assert_close(gx, ref)
-    assert seen == [w.transpose(-2, -1).stride()]           # the gate saw dX's own operand
-    assert len(triton_calls) == (0 if declines else 1)
+    assert seen == [wt.stride()]
+    assert len(kernel) == (0 if declines else 1)
 
 
-@pytest.mark.parametrize("stored, K, N, ok", [
-    ((64, 2048, 1024), 1024, 2048, True),                    # [E, out, in]: read K-major
-    ((64, 1024, 2048), 1024, 2048, False),                   # [E, in, out]
-    ((64, 2048, 2048), 2048, 2048, False),                   # square: the layout is ambiguous
-])
-def test_fold_base_layout(stored, K, N, ok):
-    assert LF._base_is_k_major(torch.nn.Parameter(torch.empty(*stored), requires_grad = False), K, N) is ok
-
-
-def test_fold_base_layout_packed():
-    assert not LF._base_is_k_major(torch.empty(64 * 1024 * 2048 // 2, 1, dtype = torch.uint8), 1024, 2048)
+@pytest.mark.skipif(not torch.cuda.is_available(), reason = "needs a GPU")
+@pytest.mark.parametrize("rocm, forced, expected", [(True, False, "layout"), (True, True, None), (False, False, None)])
+def test_rocm_auto_declines_lora_fold(monkeypatch, rocm, forced, expected):
+    _rocm(monkeypatch, rocm)
+    if forced:
+        monkeypatch.setenv("UNSLOTH_MOE_GROUPED_TRITON", "1")
+    monkeypatch.setattr(MU, "_triton_grouped_mm_max_rows", lambda *a, **k: -1)
+    E, K, N, r = 64, 128, 256, 16
+    x = torch.randn(64 * 8, K, device = "cuda", dtype = torch.bfloat16)
+    first = torch.randn(E, K, r, device = "cuda", dtype = torch.bfloat16)
+    second = torch.randn(E, r, N, device = "cuda", dtype = torch.bfloat16)
+    base = torch.nn.Parameter(torch.randn(E, N, K, device = "cuda", dtype = torch.bfloat16), requires_grad = False)
+    reason = LF.lora_fold_decline_reason(x, first, second, base)
+    if expected is None:
+        assert reason != "layout"
+    else:
+        assert reason == expected

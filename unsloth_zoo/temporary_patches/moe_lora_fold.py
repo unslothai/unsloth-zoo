@@ -75,16 +75,6 @@ def _base_param(source):
     return param
 
 
-def _base_is_k_major(param, K, N):
-    """The base stack is stored [E, N, K] (HF's [E, out, in]), so the GEMM reads it as a K-major [E, K, N] view.
-    Packed or ambiguous stacks (K == N, quantized) count as not K-major."""
-    if not isinstance(param, torch.Tensor) or param.dim() != 3 or K == N:
-        return False
-    if type(param) not in _PLAIN and not isinstance(param, torch.nn.Parameter):
-        return False
-    return tuple(param.shape[1:]) == (N, K) and param.stride(-1) == 1
-
-
 def lora_fold_decline_reason(inputs, first, second, source):
     """None when the fold applies to inputs [R, K] with LoRA first [E, K, r] / second [E, r, N] over a frozen base
     `source`, else a short reason. Shapes, dtypes and flags only: no host sync."""
@@ -123,8 +113,10 @@ def lora_fold_decline_reason(inputs, first, second, source):
     # The fold replaces the base GEMM, so it engages only where that GEMM already takes the generic kernel.
     if not mu._triton_grouped_mm_rows_ok(inputs.device, inputs.shape[0], E, K, second.shape[2]):
         return "policy"
-    if mu._triton_grouped_mm_needs_k_major(inputs.device.index) and not _base_is_k_major(param, K, second.shape[2]):
-        return "layout"   # ROCm: the folded kernel is slower than the separated path on an [E, K, N] stack
+    if mu._triton_grouped_mm_needs_k_major(inputs.device.index):
+        # ROCm auto: the fold's forward and dX read the base stack in opposite layouts, and on gfx1151 the kernel is
+        # 2-7x slower than the separated path on the non-K-major one; the separated path picks per GEMM.
+        return "layout"
     mg = _mg()
     if compiling:
         # Never run the self-check while tracing, and never key the graph on whether it has run yet (that recompiled

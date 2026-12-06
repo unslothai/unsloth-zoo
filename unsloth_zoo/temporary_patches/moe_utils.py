@@ -712,7 +712,7 @@ _TRITON_GROUPED_MM_AUTO_ROWS = {
 # On ROCm auto also needs the base weight K-major ([E, K, N] view with K stride 1, i.e. HF's [E, out, in] stack seen
 # transposed). gfx1151, bf16, E 64 / 128 / 512, 8-64 rows/expert: Triton over the loop was 0.83-2.5x there and
 # 0.11-0.58x on a K-contiguous-last [E, K, N] stack (except one E 512 shape). A backward dX reads the other layout,
-# so it re-checks and takes the loop when its operand is not K-major.
+# so the Triton op itself takes the loop when its operand is not K-major.
 _TRITON_GROUPED_MM_AUTO_ROWS_ROCM = {
     (11, 5): {"lora": -1, "many": 64, "few": 0, "dw": 0, "dw_few": 0},
 }
@@ -848,6 +848,10 @@ def _grouped_mm_triton_impl(inputs, weight, offsets):
     if not mg.triton_grouped_available(inputs.device):
         mg.GENERIC_CALLS["fallback"] += 1
         return _grouped_mm_eager(inputs, weight, offsets).contiguous()
+    if _triton_grouped_mm_layout_declines(inputs.device, weight):
+        # The backward dX of a Triton forward reads the transposed stack; on ROCm a non-K-major one is faster on
+        # the loop. Decided here, inside the opaque op, so traced graphs never branch on it.
+        return _grouped_mm_eager(inputs, weight, offsets).contiguous()
     return mg.generic_grouped_mm(inputs, weight, offsets)
 
 
@@ -882,11 +886,7 @@ class _GroupedMMTriton(torch.autograd.Function):
             return _grouped_mm_differentiable_backward(ctx, x, w, offs, grad)
         gx = gw = None
         if ctx.needs_input_grad[0]:
-            wt = w.transpose(-2, -1)
-            if _triton_grouped_mm_layout_declines(grad.device, wt):
-                gx = _grouped_mm_eager(grad, wt, offs).contiguous()
-            else:
-                gx = _grouped_mm_triton_impl(grad, wt, offs)
+            gx = _grouped_mm_triton_impl(grad, w.transpose(-2, -1), offs)
         if ctx.needs_input_grad[1]:
             gw = _wgrad_in_weight_layout(_grouped_mm_triton_wgrad_impl, x, grad, offs, ctx.w_transposed)
         return gx, gw, None
@@ -945,11 +945,7 @@ def _register_grouped_mm_triton_op():
                 return _grouped_mm_differentiable_backward(ctx, x, w, offs, grad)
             gx = gw = None
             if ctx.needs_input_grad[0]:
-                wt = w.transpose(-2, -1)
-                if _triton_grouped_mm_layout_declines(grad.device, wt):
-                    gx = _grouped_mm_eager(grad, wt, offs).contiguous()
-                else:
-                    gx = torch.ops.unsloth_zoo.grouped_mm_triton(grad, wt, offs)
+                gx = torch.ops.unsloth_zoo.grouped_mm_triton(grad, w.transpose(-2, -1), offs)
             if ctx.needs_input_grad[1]:
                 gw = _wgrad_in_weight_layout(
                     torch.ops.unsloth_zoo.grouped_mm_triton_wgrad, x, grad, offs, ctx.w_transposed,
