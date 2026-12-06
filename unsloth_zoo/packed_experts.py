@@ -149,8 +149,7 @@ if _HAS_TRITON:
         # Row-major output only: one 16-value group = one int64 of codes + one scale byte. Same arithmetic as the tile kernel.
         start = tl.program_id(0).to(tl.int64) * BLOCK_G
         if USE_COUNTS:
-            # a program inside one unrouted expert exits, as the tile kernel does. One scalar division: two would
-            # be vectorised together and lose the 32-bit fast path of the 64-bit divide.
+            # exit inside one unrouted expert; one division: two vectorise and lose the 32-bit divide fast path
             per_expert = tl.cast(SCALE_COLS, tl.int64) * N
             first = start // per_expert
             if (tl.minimum(start + BLOCK_G, GROUPS) <= (first + 1) * per_expert) & (tl.load(counts_ptr + first) == 0):
