@@ -482,17 +482,17 @@ def _lazy_host_empty(nbytes):
 
 
 class _Registered:
-    """Page-locks the first `nbytes` of pageable `buf` in place (exact size, no allocator rounding)."""
+    """Page-locks `nbytes` of pageable `buf` from byte `offset` in place (exact size, no allocator rounding)."""
 
-    def __init__(self, buf, nbytes):
+    def __init__(self, buf, nbytes, offset = 0):
         self.buf, self.ptr = buf, None
         # cudaHostRegisterPortable: pinned for every device's context, since blocks may fetch onto several cards.
-        rc = torch.cuda.cudart().cudaHostRegister(buf.data_ptr(), nbytes, 1)
+        rc = torch.cuda.cudart().cudaHostRegister(buf.data_ptr() + offset, nbytes, 1)
         if int(rc) != 0:
             # The refusal stays this thread's pending error; left there, the next kernel launch raises it.
             _consume_cuda_error()
             raise RuntimeError(f"cudaHostRegister failed: {rc}")
-        self.ptr = buf.data_ptr()
+        self.ptr = buf.data_ptr() + offset
 
     def __del__(self):
         # Before the buffer can be freed: a freed range left registered would pin whatever lands there next.
@@ -503,6 +503,37 @@ class _Registered:
             except Exception:
                 pass
             self.ptr = None
+
+
+# Largest piece tried once a whole-arena cudaHostRegister is refused.
+_REGISTER_PIECE = 4 << 30
+
+
+def _register_pieces(buf, ends, pin):
+    """Page-locks buf[:pin]: one registration, else pieces ending on block `ends`, halved on each refusal. A block
+    must not straddle two registrations: an async copy spanning both fails ("Copy is larger than memobj size").
+    Returns (registrations, pinned whole-block prefix); a block refused alone stops there."""
+    try:
+        return [_Registered(buf, pin)], pin
+    except Exception:
+        if pin <= min(e for e in ends if e > 0):
+            raise
+    cuts = sorted({e for e in ends if 0 < e <= pin})
+    # Below the refused size, so the first piece is never the call just refused.
+    regs, start, cap = [], 0, min(_REGISTER_PIECE, pin // 2)
+    while start < pin:
+        nxt = [e for e in cuts if e > start]
+        end = max([e for e in nxt if e - start <= cap], default = nxt[0])
+        try:
+            regs.append(_Registered(buf, end - start, offset = start))
+            start = end
+        except Exception:
+            if end == nxt[0]:
+                break
+            cap = (end - start) // 2
+    if not regs:
+        raise RuntimeError("cudaHostRegister failed for every piece")
+    return regs, start
 
 
 def _host_chunk(nbytes, budget):
@@ -2273,8 +2304,8 @@ class BlockSwap:
         self._chunks.append(arena)
         if pin > 0:
             try:
-                self._chunks.append(_Registered(arena, pin))
-                self.pinned_bytes = pin
+                regs, self.pinned_bytes = _register_pieces(arena, ends, pin)
+                self._chunks.extend(regs)
             except Exception:
                 _PINNED_MEMORY_AVAILABLE = False
         return True
