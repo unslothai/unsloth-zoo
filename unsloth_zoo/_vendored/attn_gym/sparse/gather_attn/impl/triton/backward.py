@@ -12,7 +12,12 @@ from triton.tools.tensor_descriptor import TensorDescriptor
 
 # Modified by Unsloth: package-absolute import of the vendored attn_gym.
 from unsloth_zoo._vendored.attn_gym._backends.triton.tune import TritonTuner
-from unsloth_zoo._vendored.attn_gym._backends.triton.utils import can_use_tma, ptr_offset, requires_int64_offsets
+from unsloth_zoo._vendored.attn_gym._backends.triton.utils import (
+    can_use_tma,
+    ptr_offset,
+    query_map_offset_dtype,
+    requires_int64_offsets,
+)
 
 from .forward import ROPE_REQUIREMENTS
 from .primitives import (
@@ -686,10 +691,13 @@ def _build_index_query_map(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Invert raw query-major selections into global block-major query lists (CSR format)."""
     batch, seq_len, topk = kv_indices.shape
+    # Modified by Unsloth: the CSR offsets reach seq_len * topk, so they widen to int64 at
+    # 2**31 entries (Qwen4 QSA pads topk 2051 to 4096: about 524k tokens) instead of wrapping.
+    offset_dtype = query_map_offset_dtype(seq_len, topk)
     if seq_len == 0 or topk == 0:
         selected_queries = torch.empty(batch, 0, device=kv_indices.device, dtype=torch.int32)
         block_offsets = torch.zeros(
-            batch, sparse_seq_len + 1, device=kv_indices.device, dtype=torch.int32
+            batch, sparse_seq_len + 1, device=kv_indices.device, dtype=offset_dtype
         )
         return selected_queries, block_offsets
 
@@ -720,7 +728,7 @@ def _build_index_query_map(
     )
     block_ids = block_ids.unsqueeze(0).expand(batch, -1).contiguous()
     # Searching [0, sparse_seq_len] excludes negative and out-of-pool entries in either mode.
-    block_offsets = torch.searchsorted(sorted_indices, block_ids).to(torch.int32)
+    block_offsets = torch.searchsorted(sorted_indices, block_ids).to(offset_dtype)
     return selected_queries.contiguous(), block_offsets.contiguous()
 
 
