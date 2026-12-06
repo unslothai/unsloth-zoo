@@ -147,6 +147,55 @@ def test_loop_fallback_keeps_rows_past_last_offset(monkeypatch, available):
     assert not gx[10:].any()
 
 
+def _slice_setup(monkeypatch, rocm, capturing = False):
+    from unsloth_zoo.temporary_patches import moe_grouped_fp16 as MG
+
+    _rocm(monkeypatch, rocm)
+    monkeypatch.setattr(MU, "_triton_grouped_mm_max_rows", lambda index, kind = "lora": 64)
+    monkeypatch.setattr(MU, "_GROUPED_MM_TRITON_OP", object())
+    monkeypatch.setattr(MG, "triton_grouped_available", lambda device: True)
+    monkeypatch.setattr(MU, "_cuda_capturing", lambda device: capturing)
+    E = 64
+    inputs = types.SimpleNamespace(device = DEV, dtype = torch.bfloat16)
+    plan = types.SimpleNamespace(num_rows = 8 * E, num_experts = E)
+    k_major = torch.empty(E, 512, 256, dtype = torch.bfloat16).transpose(-2, -1)
+    return inputs, plan, k_major, k_major.transpose(-2, -1)
+
+
+@pytest.mark.parametrize("rocm, forced", [(True, False), (True, True), (False, False)])
+def test_planned_slice_follows_layout_gate(monkeypatch, rocm, forced):
+    """A bnb 4-bit planned slice (selective / capped / chunked dequant) routes like the full-stack Triton op: on ROCm
+    auto an N-major base operand (the dX of a K-major forward) takes the loop, so both paths agree bit for bit."""
+    inputs, plan, k_major, n_major = _slice_setup(monkeypatch, rocm)
+    if forced:
+        monkeypatch.setenv("UNSLOTH_MOE_GROUPED_TRITON", "1")
+    assert MU._slice_takes_triton(inputs, k_major, plan)
+    declined = rocm and not forced
+    assert MU._slice_takes_triton(inputs, n_major, plan) is (not declined)
+    assert MU._triton_grouped_mm_layout_declines(DEV, n_major) is declined     # the op body's rule
+    assert MU._slice_reads_views(inputs, n_major, plan) is (not declined)
+
+
+def test_planned_slice_keeps_kernel_under_capture(monkeypatch):
+    inputs, plan, _, n_major = _slice_setup(monkeypatch, True, capturing = True)
+    assert MU._slice_takes_triton(inputs, n_major, plan)
+
+
+@pytest.mark.parametrize("ends", [[3, 3, 8, 10], [0, 0, 0, 0]])
+def test_loop_fallback_keeps_dtype_under_autocast(monkeypatch, ends):
+    """The loop fallback returns inputs' dtype, as the op's fake promises, even inside a cross-dtype autocast."""
+    monkeypatch.setattr(MU, "_grouped_mm_supported_on", lambda device: False)
+    offs = torch.tensor(ends, dtype = torch.int32)
+    x = torch.randn(12, 40, dtype = torch.float16)
+    w = torch.randn(4, 40, 48, dtype = torch.float16)
+    with torch.no_grad(), torch.autocast("cpu", dtype = torch.bfloat16):
+        out = MU._grouped_mm_eager_all_rows(x, w, offs)
+    assert out.dtype == torch.float16 and out.shape == (12, 48)
+    bounds = [0] + ends
+    ref = torch.cat([x[bounds[i]:bounds[i + 1]].float() @ w[i].float() for i in range(4)] + [torch.zeros(12 - ends[-1], 48)])
+    torch.testing.assert_close(out.float(), ref, rtol = 2e-3, atol = 2e-3)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason = "needs a GPU")
 @pytest.mark.parametrize("rocm, forced, expected", [(True, False, "layout"), (True, True, None), (False, False, None)])
 def test_rocm_auto_declines_lora_fold(monkeypatch, rocm, forced, expected):
@@ -179,15 +228,18 @@ def test_rocm_declined_layout_captures():
     assert MU._triton_grouped_mm_layout_declines(dev, w)
     x = torch.randn(E * rows, K, device = dev, dtype = torch.bfloat16)
     offs = torch.arange(1, E + 1, device = dev, dtype = torch.int32) * rows
-    eager = MU._grouped_mm_triton_impl(x, w, offs)
     side = torch.cuda.Stream()
     side.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(side):
-        MU._grouped_mm_triton_impl(x, w, offs)
+        MG.generic_grouped_mm(x, w, offs)       # warm the kernel the capture records (eager takes the loop)
     torch.cuda.current_stream().wait_stream(side)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         out = MU._grouped_mm_triton_impl(x, w, offs)
+    x.copy_(torch.randn_like(x))                # replay must read the new inputs, not keep the capture's output
+    out.zero_()
     graph.replay()
     torch.cuda.synchronize()
+    eager = MU._grouped_mm_triton_impl(x, w, offs)
+    assert out.abs().sum() > 0
     torch.testing.assert_close(out.float(), eager.float(), rtol = 2e-2, atol = 2e-1)
