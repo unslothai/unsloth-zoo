@@ -1,4 +1,4 @@
-"""Apple Silicon and x86 without native bf16 (Windows, and Linux with AVX-512): a bf16 checkpoint's frozen projections stay float32 when
+"""Apple Silicon, Windows (x86 and ARM) and Linux x86 with AVX-512 (no native bf16): a bf16 checkpoint's frozen projections stay float32 when
 the float32 model fits in a quarter of the free RAM (no per-call upcast), bf16-stored otherwise and on other hosts;
 UNSLOTH_CPU_FROZEN_BF16 still decides."""
 import pytest
