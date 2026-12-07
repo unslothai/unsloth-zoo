@@ -511,7 +511,7 @@ def test_timings_resist_one_off_work():
     assert [controller._measured_parts(RoundPlan("round", rows = (RowPlan("draft", depth),)), rows) for depth in (1, 3, 7)] == [True, False, False]
 
 
-def test_a_trimmed_round_verifies_the_width_its_drafts_pay_for():
+def test_a_trimmed_round_verifies_the_width_its_drafts_pay_for(monkeypatch):
     controller = DraftController(max_depth = 7, can_copy = False, full_every = 4)
     def costs(values):
         curve = controller.cycle_cost[1] = _CycleCosts()
@@ -554,6 +554,8 @@ def test_a_trimmed_round_verifies_the_width_its_drafts_pay_for():
     c.draft_acceptance[:], s[0].stats.draft[:], c.verify_cost[1], c._current, c._next_probe, s[0].stats.probe_at["draft"] = [_Ema(0.1, 50) for _ in range(7)], [_Ema(0.1, 50) for _ in range(7)], {w: _Ema(0.03 + 0.005 * w, 5) for w in range(2, 9)}, (1, "plain"), 1000, s[0].stats.tokens
     d2, d7 = (c._regret(RoundPlan("round", rows = (RowPlan("draft", d),)), RoundPlan("plain", 4), s) for d in (2, 7))
     assert sizes == [8, 8] and emitted == [[10, 11, 12, 99], [*range(50, 60), 88]] and [row.draft_n_accepted for row in r] == [3, 10] and committed == [[4, 11]] and c.draft_cost[7].count == 7 and c.draft_cost[3].value is None and c.draft_cost[2].value is None and d2 < (d2 + d7) / 2 < d7 and [(setattr(c, "_credit", cr) or (c.plan(s), dict(c._probing_sources))) for cr in ((d2 + d7) / 2, d7 + 1e-3)] == [(RoundPlan("plain", 4), {}), (RoundPlan("round", rows = (RowPlan("draft", 7),), split = True, trim = True), {0: "draft"})] and [SpeculativeEngine(SimpleNamespace(language_model = SimpleNamespace()), DraftController(max_depth = 3, fixed_depth = f), drafter).controller.draft_depth(2) for f in (False, True)] == [7, 2] and DraftController(max_depth = 7).draft_depth(3) == 3
+    waited, done, live = [], SimpleNamespace(finished = True, draft = SimpleNamespace(prefetched = "unread")), SimpleNamespace(finished = False, draft = SimpleNamespace(prefetched = "next", prefetched_confidence = "sure"))
+    assert monkeypatch.setattr(mx, "eval", lambda *arrays: waited.append(arrays)) is None and [_bare_engine(SpeculativeEngine, controller = SimpleNamespace(trims = True, observe_cycle = lambda *_a: None), _rows = rows)._time_cycle(None, s, [], 0.0, False) for rows in ([done], [done, live], [live, done])] == [None] * 3 and waited == [([], "next", "sure")] * 2
 
 
 def test_drafter_confidences_are_calibrated_against_acceptance():

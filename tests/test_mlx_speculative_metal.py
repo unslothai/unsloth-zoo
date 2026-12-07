@@ -3372,7 +3372,7 @@ def test_a_specforge_dflash2_export_loads_with_the_target_depth_and_its_causal_b
     from mlx.utils import tree_flatten
     from mlx_vlm.speculative.drafters.dflash2 import dflash2
     from mlx_vlm.speculative.drafters.dflash2.config import DFlash2Config
-    from unsloth_zoo.mlx import speculative
+    from unsloth_zoo.mlx import inference, speculative
     model, native = qwen4[0], vars(DFlash2Config)["from_dict"]
     config = _tiny_companion_config(model, "incoai/Qwen3.8-27B-DFlash2")
     tiny = dflash2.Model(DFlash2Config.from_dict(config))
@@ -3383,7 +3383,12 @@ def test_a_specforge_dflash2_export_loads_with_the_target_depth_and_its_causal_b
     drafter = speculative.companion_drafter(tmp_path, model)
     assert drafter.config.num_target_layers == len(model.language_model.layers)
     assert drafter.config.is_causal and all(layer.self_attn.is_causal for layer in drafter.model.layers)
-    assert drafter.predraft_rows == 0
+    assert drafter.predraft_rows
+    layer, (cache, stock) = drafter.model.layers[0].self_attn, (drafter.model.make_cache()[0] for _ in range(2))
+    [entry.update_and_fetch(*(mx.random.normal((1, layer.n_kv_heads, layer.sliding_window + 9, layer.head_dim), key = mx.random.key(i)) for i in (1, 2))) for entry in (cache, stock)]
+    x, context = (mx.random.normal((1, rows, drafter.config.hidden_size), key = mx.random.key(rows)) for rows in (4, 3))
+    got = layer(x, context, drafter.model.rope, inference.PredraftCache(cache, mx.array([True, True, False]), mx.array(cache.offset + 2, mx.int32)))
+    assert mx.allclose(got, type(layer)._unsloth_predraft_native.__call__(layer, x, context[:, :2], drafter.model.rope, stock), atol = 1e-4, rtol = 1e-3).item()
     omitted = {key: value for key, value in config.items() if key not in ("num_target_layers", "is_causal")}
     with speculative._dflash2_exports(model):
         assert DFlash2Config.from_dict(omitted).num_target_layers == native.__func__(DFlash2Config, omitted).num_target_layers
@@ -3833,7 +3838,8 @@ def test_a_dflash_block_drafted_before_its_acceptance_is_read_drafts_and_caches_
     from types import SimpleNamespace
     import sys
     layer = drafter.model.layers[1]
-    for target, attribute, value in ((layer.self_attn, "is_causal", True), (layer, "self_attn", SimpleNamespace(is_causal = False))):
+    from mlx_vlm.models.rope_utils import SuScaledRoPE
+    for target, attribute, value in ((layer, "self_attn", SimpleNamespace(is_causal = False)), (drafter.model, "rope", SuScaledRoPE.__new__(SuScaledRoPE))):
         with monkeypatch.context() as patch:
             (patch.setitem if attribute in target else patch.setattr)(target, attribute, value)
             assert inference.predraft_attention(drafter.model) == 0

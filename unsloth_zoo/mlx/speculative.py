@@ -2282,7 +2282,7 @@ class SpeculativeEngine:
             if depth and getattr(self.drafter, "predraft_rows", 0):
                 with mx.stream(self._stream):
                     for i, ((target, _), draft, length) in enumerate(zip(drawn, draft_rows, lengths)):
-                        if draft is not None:
+                        if draft is not None and (rows[i].remaining is None or rows[i].remaining > length + 1):
                             agreed = (inputs[i, 1 : length + 1] == target[:length].astype(inputs.dtype)).astype(mx.int32)
                             ahead.append((i, mx.cumprod(agreed).sum()))
                 # Ahead of the blocks drafted from them, so the GPU goes from the verify to the next drafts.
@@ -2374,11 +2374,13 @@ class SpeculativeEngine:
     def _time_cycle(self, plan: RoundPlan, states: list[RowState], committed: list, start: float, first_use: bool,
                     cold: bool = False) -> None:
         """Wait out the round's committed state and prefetched block; after the bookkeeping, which their drafting hides."""
-        if not self.controller.trims:
+        # A stop token found at acceptance leaves a block drafted ahead that nothing reads; wait on live rows' blocks only.
+        live = [row for row in self._rows if not row.finished]
+        if not self.controller.trims or not live:
             return
         mx.eval(committed,
-                *[row.draft.prefetched for row in self._rows if getattr(row.draft, "prefetched", None) is not None],
-                *[row.draft.prefetched_confidence for row in self._rows
+                *[row.draft.prefetched for row in live if getattr(row.draft, "prefetched", None) is not None],
+                *[row.draft.prefetched_confidence for row in live
                   if getattr(row.draft, "prefetched_confidence", None) is not None])
         self.controller.observe_cycle(plan, states, time.perf_counter() - start, first_use, cold)
 
@@ -3477,7 +3479,8 @@ def _built(wrapper, model: nn.Module, target: nn.Module, *, lazy: bool = False, 
         from .inference import _MarkovTreeDrafter, _SparseDrafter, _VERIFY_GDN_MAX_ROWS, fast_verify_covers, lane_tile_rows
 
         if (isinstance(drafter._draft, _SparseDrafter) and fast_verify_covers(target)
-                and drafter.predraft_rows >= _VERIFY_GDN_MAX_ROWS):
+                and drafter.predraft_rows >= _VERIFY_GDN_MAX_ROWS
+                and not any(getattr(getattr(layer, "self_attn", None), "is_causal", False) for layer in model.layers)):
             rows = _VERIFY_GDN_MAX_ROWS
             if not any(hasattr(module, "switch_mlp") for _, module in target.named_modules()):
                 # Rows past the tile of most projections pay extra tile multiplies; sparse targets keep the gate alone.

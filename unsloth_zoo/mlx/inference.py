@@ -12158,6 +12158,10 @@ class PredraftCache:
         held = min(cache.offset, cache.keys.shape[2])
         return cache.keys[..., :held, :], cache.values[..., :held, :]
 
+    def positions(self, held: int) -> mx.array:
+        written, slots = getattr(self.cache, "_idx", held), mx.arange(held)
+        return self.cache.offset - written + slots - held * (slots >= written)
+
     def append(self, rows: int):
         """Write the first ``rows`` verified rows' keys and values, as the block drafted from them would have."""
         keys, values = self.rows
@@ -12241,7 +12245,19 @@ def _predraft_class(base):
         keys = mx.concatenate([prop_keys, ctx_keys], axis = 2)
         values = mx.concatenate([prop_values, ctx_values], axis = 2)
         mask = mx.concatenate([mx.ones((L,), mx.bool_), cache.valid])
-        if held and _draft_attention_on() and attention.draft_attention_supported(queries, old_keys, old_values, keys, values):
+        if self.is_causal:
+            # By position, as the native mask reads a cache in temporal order: each query sees the window up to itself.
+            at = mx.concatenate([cache.position + mx.arange(L), cache.cache.offset + mx.arange(S)])
+            if held:
+                keys, values = mx.concatenate([old_keys, keys], axis = 2), mx.concatenate([old_values, values], axis = 2)
+                at = mx.concatenate([cache.positions(held), at])
+            behind = cache.position + mx.arange(L)[:, None] - at[None]
+            mask = (behind >= 0) & mx.concatenate([mx.ones((held + L,), mx.bool_), cache.valid])[None]
+            if self.is_sliding:
+                mask = mask & (behind < self.sliding_window)
+            o = mx.fast.scaled_dot_product_attention(queries, keys, values, scale = self.scale, mask = mask[None, None],
+                                                     sinks = self.attention_sink_bias)
+        elif held and _draft_attention_on() and attention.draft_attention_supported(queries, old_keys, old_values, keys, values):
             o = attention.draft_attention(queries, old_keys, old_values, keys, values, mask, self.attention_sink_bias, self.scale)
         else:
             if held:
@@ -12267,10 +12283,12 @@ def predraft_attention(model) -> int:
 
     attentions = [getattr(layer, "self_attn", None) for layer in getattr(model, "layers", ())]
     native = [getattr(type(a), "_unsloth_predraft_native", type(a)) for a in attentions]
-    # A causal layer's mask counts positions by key index, which the masked rows would shift.
-    if not attentions or any(base is not module.DFlashAttention or a.is_causal for a, base in zip(attentions, native)):
+    if not attentions or any(base is not module.DFlashAttention for base in native):
         return 0
     if any(type(cache) not in (KVCache, RotatingKVCache) for cache in model.make_cache()):
+        return 0
+    from mlx_vlm.models.rope_utils import SuScaledRoPE
+    if isinstance(getattr(model, "rope", None), SuScaledRoPE):   # its frequencies follow the rows rotated, rejected ones included
         return 0
     bindings = _resolved_bindings(_NAX_QMM_CONTRACT)
     for attention in attentions:
