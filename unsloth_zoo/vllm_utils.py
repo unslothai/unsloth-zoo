@@ -10749,8 +10749,7 @@ pass
 
 
 def _merged_rollout_config_directory(request):
-    """Where a tensor request for this sentinel writes the live adapter_config.json. Never the folder a
-    load_lora(path) request serves: it may be read-only, and a rewrite changes the stamp the request is keyed on."""
+    # Never the load_lora(path) folder: it may be read-only, and a rewrite changes the stamp the request is keyed on.
     # All Unsloth Zoo code licensed under LGPLv3
     global _SAVED_ADAPTER_CONFIG_DIRECTORY
     if not isinstance(request, _SavedAdapterMergedRequest): return request.save_directory
@@ -11078,7 +11077,7 @@ def _saved_adapter_merged_request(model, save_directory, lora_request_id):
     if stamp is None: return None
     # Same refusal the path request gives for an adapter above the engine's max_lora_rank.
     _check_lora_rank_fits(model, save_directory)
-    # Cheap gate only: the fold is prepared after the folder matches, so another adapter's folder costs nothing.
+    # Fold prepared only after the folder matches: another adapter's folder costs nothing.
     if not _merged_rollout_enabled(): return None
     versions = _live_lora_versions(model)
     key = os.path.abspath(save_directory)

@@ -2053,8 +2053,7 @@ def test_replaced_adapter_parameter_serves_the_folder(_saved_dir, _isolate, held
 
 @pytest.mark.parametrize("call", ["attention_rest", "mixed_list"])
 def test_saved_adapter_folder_is_never_written(monkeypatch, _saved_dir, _isolate, call):
-    # The unfolded rest (attention mode) and the per-prompt fallback build tensor requests, whose config must not
-    # land in the user's folder: it may be read-only, and a rewrite would drop the request off the fold.
+    # Tensor requests (attention-mode rest, mixed-list fallback) must not write the user's (read-only) folder.
     import os, stat
     if call == "attention_rest": monkeypatch.setenv("UNSLOTH_VLLM_MERGED_ROLLOUT", "attention")
     model, llm, vllm_model = _make_model()
@@ -2089,7 +2088,7 @@ def test_saved_adapter_folder_is_never_written(monkeypatch, _saved_dir, _isolate
 
 
 def test_saved_adapter_that_differs_prepares_no_fold(_saved_dir, _isolate):
-    # Another adapter's folder is served by vLLM LoRA: no fold is set up (or announced) for it.
+    # Another adapter's folder is served by vLLM LoRA, with no fold prepared.
     model, llm, vllm_model = _make_model()
     _save_adapter(model, _saved_dir, lora_alpha = 32)
     assert type(load_lora(model, _saved_dir)) is _isolate.LoRARequest
