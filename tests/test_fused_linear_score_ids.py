@@ -231,3 +231,38 @@ def test_scores_share_the_vocabulary_pass_rounding():
     _, s = fl.fused_linear_logprobs(h, w, torch.zeros(2, dtype = torch.long, device = DEV), score_ids = ids)
     per = torch.stack([fl.fused_linear_logprobs(h, w, ids[:, k]) for k in range(2)], -1)
     torch.testing.assert_close(s, per, rtol = 0.0, atol = 1e-6)
+
+
+@pytest.mark.parametrize("gscale", [1.0, 1e-4, 1e-7])
+def test_frozen_fp16_head_single_pass_small_grads(gscale):
+    V, H, N, K = 2048, 64, 6, 8
+    gen = torch.Generator().manual_seed(0)
+    h16 = torch.randn(N, H, generator = gen).half()
+    w16 = (torch.randn(V, H, generator = gen) * 0.5).half()
+    ids = torch.randint(0, V, (N, K), generator = gen)
+    ids[0, -2:] = -1
+    t = ids[:, 0].clamp_min(0)
+    gt = torch.randn(N, generator = gen).double() * gscale
+    gs = torch.randn(N, K, generator = gen).double() * gscale
+    ho = h16.double().requires_grad_()
+    lpo = torch.log_softmax(ho @ w16.double().t(), -1)
+    so = torch.where(ids >= 0, lpo.gather(1, ids.clamp_min(0)), torch.zeros((), dtype = torch.float64))
+    ((lpo.gather(1, t[:, None])[:, 0] * gt).sum() + (so * gs).sum()).backward()
+    w, tt, ii = w16.to(DEV), t.to(DEV), ids.to(DEV)
+
+    def err(single):
+        h = h16.to(DEV).requires_grad_()
+        if single:
+            m, s = fl.fused_linear_logprobs(h, w, tt, score_ids = ii)
+        else:
+            m = fl.fused_linear_logprobs(h, w, tt)
+            s = torch.stack([fl.fused_linear_logprobs(h, w, ii[:, k]) for k in range(K)], -1)
+        ((m.double() * gt.to(DEV)).sum() + (s.double() * gs.to(DEV)).sum()).backward()
+        return ((h.grad.double().cpu() - ho.grad).norm() / ho.grad.norm()).item()
+
+    n0 = fl.CALLS["score_logprobs"]
+    e_single = err(True)
+    assert fl.CALLS["score_logprobs"] == n0 + 1
+    floor = ((ho.grad.half().double() - ho.grad).norm() / ho.grad.norm()).item()
+    assert e_single <= floor + 1e-3, (e_single, floor)
+    assert e_single <= err(False) * 1.05
