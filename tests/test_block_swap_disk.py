@@ -250,16 +250,16 @@ def test_plan_disk_budgets_this_ranks_share_of_host_ram(monkeypatch, world):
     assert len(stub._to_spill) == 10 - (12 // world - 3)
 
 
-def _plan_disk_unregistered(monkeypatch, sizes_mib, limit_mib, placement):
-    """_plan_disk with cudaHostRegister off (the chunked fallback): (spill set, host commit of the kept blocks,
-    the plan's budget), in MiB."""
+def _plan_disk_unregistered(monkeypatch, sizes_mib, limit_mib, placement, register = False):
+    """_plan_disk with cudaHostRegister off (the chunked fallback) unless `register`: (spill set, host commit of the
+    kept blocks, the plan's budget), in MiB."""
     from types import SimpleNamespace
     mib = 1 << 20
     blocks = [SimpleNamespace(disk = None, sizes = {"cpu": n * mib}, params = [object()],
                               nbytes = (lambda n = n: n * mib)) for n in sizes_mib]
     stub = SimpleNamespace(blocks = blocks, _host_credit = [0] * len(blocks), depth = 1)
     monkeypatch.setattr(_mod, "_host_free", lambda: (64 << 30, 32 << 30))
-    monkeypatch.setattr(_mod, "_can_register", lambda: False)
+    monkeypatch.setattr(_mod, "_can_register", lambda: register)
     monkeypatch.setattr(_disk, "disk_tier_reason", lambda: None)
     monkeypatch.setattr(_disk, "host_limit_bytes", lambda: limit_mib * mib)
     monkeypatch.setattr(_disk, "_shared_spill", lambda nbytes: None)
@@ -288,6 +288,13 @@ def test_plan_disk_checks_the_spread_placement_by_its_chunked_commit(monkeypatch
     # (blocks 0-2 kept) commits 768 MiB and the spread placement (1, 3, 5 kept) 1024 MiB, both over 628 MiB.
     spill, commit, budget = _plan_disk_unregistered(monkeypatch, [160] * 5 + [300] * 2, 1528, placement)
     assert len(spill) == 5 and commit == 512 and budget == 628
+
+
+@pytest.mark.parametrize("placement", ["tail", "spread"])
+def test_plan_disk_registered_keeps_the_byte_sum_plan(monkeypatch, placement):
+    # A registered arena commits the plain byte sum: no extra spill for chunk padding (four 420 MiB layers fit 1740).
+    spill, _, budget = _plan_disk_unregistered(monkeypatch, [420] * 8, 3000, placement, register = True)
+    assert (len(spill), budget) == (4, 1740)
 
 
 # GPU -------------------------------------------------------------------------------------------------------------
