@@ -2417,7 +2417,7 @@ def test_block_swap_gives_no_credit_for_a_storage_several_layers_view(monkeypatc
 def test_deferred_first_release_re_arms_the_next_forward():
     armed = []
     fake = types.SimpleNamespace(_auto = False, _settled = True, blocks = [object()], _step_queued = True)
-    fake._release = lambda b: None
+    fake._release = fake._release_owned = lambda b: None
     fake._arm = lambda forward: armed.append(forward)
     fake._end_step = lambda: armed.append("end")
     _mod.BlockSwap._bwd(fake, 0)(None)
@@ -2684,6 +2684,67 @@ def test_checkpoint_inside_forward_swaps_inside_the_checkpoint():
         assert all(torch.equal(r, l.lin.weight.grad) for r, l in zip(ref, layers)), reentrant
 
 
+def _grad_gated_forward(needs_grad):
+    import functools
+
+    def forward_with_checkpointing(self, *args, **kwargs):
+        if self.gradient_checkpointing and self.training and (not needs_grad or torch.is_grad_enabled()):
+            return self._gradient_checkpointing_func(functools.partial(type(self)._forward, self, **kwargs), *args)
+        return self._forward(*args, **kwargs)
+    return forward_with_checkpointing
+
+
+class _HF524Layer(_CkptInForwardLayer):
+    def forward_with_checkpointing(self, *args, **kwargs):
+        if self.gradient_checkpointing and self.training and torch.is_grad_enabled():
+            import functools
+            return self._gradient_checkpointing_func(functools.partial(type(self)._forward, self, **kwargs), *args)
+        return self._forward(*args, **kwargs)
+    forward = forward_with_checkpointing
+
+
+def test_train_mode_no_grad_forward_fetches_every_block():
+    # Regression: no_grad train-mode forwards skip the checkpoint on 5.24+; a deferred swap ran on evicted weights.
+    variants = [("hf523", None, True), ("hf524", _HF524Layer, False),
+                ("unsloth_needs_grad", True, False), ("unsloth_523_contract", False, True)]
+    for name, kind, checkpoints in variants:
+        for reentrant in (False, True):
+            layers, sw = _ckpt_in_forward_model(6, reentrant)
+            for k, layer in enumerate(layers):
+                if kind is _HF524Layer:
+                    layer.__class__ = _HF524Layer
+                elif kind is not None:
+                    layer.forward = types.MethodType(_grad_gated_forward(kind), layer)
+                layer.seen = []
+                layer.lin.register_forward_pre_hook(
+                    (lambda lay, b: lambda m, a: lay.seen.append(b.resident))(layer, sw.blocks[k]))
+            for mode in ("no_grad", "inference_mode", "grad"):
+                ctx = {"no_grad": torch.no_grad, "inference_mode": torch.inference_mode,
+                       "grad": torch.enable_grad}[mode]
+                with ctx():
+                    h = torch.ones(2, 4, requires_grad = mode == "grad")
+                    for i, layer in enumerate(layers):
+                        h = layer(h, scale = 2.0)
+                        assert _live(sw) <= sw.depth + 1, (name, reentrant, mode, i, _live(sw))
+                if mode == "grad":
+                    h.sum().backward()
+                for i, layer in enumerate(layers):
+                    assert layer.seen and all(layer.seen), (name, reentrant, mode, i, layer.seen)
+                    layer.seen.clear()
+                wrapped = getattr(layers[0]._gradient_checkpointing_func, "_unsloth_block_swap", None) is sw
+                if mode != "grad":
+                    assert wrapped == checkpoints, (name, reentrant, mode, wrapped)
+            assert not any(b.pending for b in sw.blocks), (name, reentrant)
+            sw.remove()
+
+
+def test_wrapper_needs_grad_reads_the_contract():
+    assert _mod._wrapper_needs_grad(_grad_gated_forward(True)) is True
+    assert _mod._wrapper_needs_grad(_grad_gated_forward(False)) is False
+    assert _mod._wrapper_needs_grad(_HF524Layer.forward) is True
+    assert _mod._wrapper_needs_grad(_CkptInForwardLayer.forward) is False
+
+
 def test_checkpoint_wrap_is_restored_on_remove_and_redone_after_reassignment():
     import torch.utils.checkpoint as cp
     layers, sw = _ckpt_in_forward_model(3, False)
@@ -2741,6 +2802,41 @@ def test_remove_unwraps_a_swap_wrapper_under_routing_replay():
     layers[0](torch.ones(2, 4, requires_grad = True)).sum().backward()   # no stale swap controller runs
 
 
+def test_post_hook_skips_the_swap_under_a_routing_replay_wrapper():
+    # Replay wrapping the swap's wrapper made _post run _leave twice.
+    from unsloth_zoo.routing_replay import _wrap_checkpoint_funcs
+
+    def run(reentrant, replay):
+        layers, sw = _ckpt_in_forward_model(6, reentrant)
+        sw._auto, sw._tot, sw._auto_codec, sw._step_queued, sw._steps = False, None, False, False, 0
+        sw._settled, sw._step_peak, sw._last_peak = True, {}, {}
+        leaves, ends = [0] * 6, [0]
+        leave, end = sw._leave, sw._end_step
+        sw._leave = lambda i, m, o: (leaves.__setitem__(i, leaves[i] + 1), leave(i, m, o))[1]
+        sw._end_step = lambda: (ends.__setitem__(0, ends[0] + 1), end())[1]
+        h = torch.ones(2, 4, requires_grad = True)
+        for layer in layers:
+            h = layer(h)
+        h.sum().backward()
+        if replay:
+            _wrap_checkpoint_funcs(list(enumerate(layers)))
+            assert all(type(l._gradient_checkpointing_func).__name__ == "_RecordingCheckpoint" for l in layers)
+        leaves[:], ends[0] = [0] * 6, 0
+        for step in range(3):
+            h = torch.ones(2, 4, requires_grad = True)
+            for i, layer in enumerate(layers):
+                h = layer(h)
+                assert not sw.blocks[i].pending, (reentrant, replay, step, i)
+            h.sum().backward()
+        out = (list(leaves), ends[0])
+        sw.remove()
+        return out
+
+    for reentrant in (False, True):
+        assert run(reentrant, True) == run(reentrant, False), reentrant
+        assert run(reentrant, True)[1] == 3, reentrant
+
+
 def test_shared_pool_never_grows_one_card_of_a_split_layer():
     # depth 2: sharing would grow GPU 0 from 106 to 300 bytes, so no sharing.
     class _B:
@@ -2783,3 +2879,67 @@ def test_load_layers_to_host_keeps_moved_layers_out_of_a_one_device_dispatch(mon
         mu.dispatch_model(model, device_map = {"": "cpu"})
         assert all(d == torch.float64 for d in seen[-1].values())
     assert "_apply" not in model.layers[moved].__dict__ and "_apply" not in model.per_layer.__dict__
+
+
+
+def _buffered_layer():
+    layer = nn.Sequential(nn.Linear(8, 8, bias = False), nn.Linear(8, 8, bias = False))
+    layer[0].register_buffer("input_permutation", torch.arange(8))
+    layer[1].register_buffer("input_permutation", torch.arange(8))
+    layer[1]._unsloth_host_kept = True
+    return layer
+
+
+def test_place_buffers_moves_a_swapped_layers_host_buffers_to_its_card():
+    layer = _buffered_layer()
+    _mod._place_buffers(layer, torch.device("cpu"))
+    _mod._place_buffers(layer, None)
+    assert layer[0].input_permutation.device.type == "cpu"
+    if not torch.cuda.is_available():
+        return
+    _mod._place_buffers(layer, torch.device("cuda", torch.cuda.current_device()))
+    assert layer[0].input_permutation.device.type == "cuda"
+    assert layer[1].input_permutation.device.type == "cpu"  # host-kept modules stay where they are
+
+
+class _PermutedLinear(nn.Module):
+    """A GGUF-style linear: index_select on an input permutation buffer loaded on the host."""
+
+    def __init__(self, n, device):
+        super().__init__()
+        self.lin = nn.Linear(n, n, bias = False, device = device).requires_grad_(False)
+        self.register_buffer("input_permutation", torch.randperm(n))
+
+    def forward(self, x):
+        return self.lin(x.index_select(-1, self.input_permutation))
+
+
+def _permuted_swap_forward(swap_device, weight_device):
+    """Swap layer 1, whose weight sits on `weight_device`; its buffer must land on the card its inputs go to."""
+    torch.manual_seed(0)
+    home = torch.device(swap_device if weight_device == "cpu" else weight_device)
+    layers = nn.ModuleList([_PermutedLinear(64, swap_device), _PermutedLinear(64, weight_device)])
+    layers[0].input_permutation = layers[0].input_permutation.to(swap_device)
+    w, perm = layers[1].lin.weight.data.to(home, copy = True), layers[1].input_permutation.to(home)
+    x = torch.randn(2, 64, device = swap_device)
+    ref = layers[0](x).to(home).index_select(-1, perm) @ w.t()
+    sw = BlockSwap(layers, [1], prefetch_depth = 1, device = swap_device)
+    try:
+        assert layers[1].input_permutation.device == home
+        with torch.no_grad():
+            out = layers[1](layers[0](x))
+        assert out.device == home and torch.equal(out, ref)
+    finally:
+        sw.remove()
+
+
+def test_swapped_layer_with_a_host_buffer_runs_on_its_card():
+    if not torch.cuda.is_available():
+        __import__("pytest").skip("needs CUDA")
+    _permuted_swap_forward("cuda:0", "cpu")
+
+
+def test_swapped_layer_on_another_card_gets_its_buffers_there():
+    if torch.cuda.device_count() < 2:
+        __import__("pytest").skip("needs 2 GPUs")
+    _permuted_swap_forward("cuda:0", "cuda:1")

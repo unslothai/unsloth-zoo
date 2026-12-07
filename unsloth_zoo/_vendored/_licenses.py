@@ -444,7 +444,10 @@ modifications =
       no do_bench and defaults warmup / rep to 25 / 100), and CachedAutotuner
       skips the None-safe hook override when Triton has no
       user_defined_pre_hook / user_defined_post_hook. Newer Triton gets the
-      same arguments as before.
+      same arguments as before. CachedAutotuner also keeps the key names as
+      `keys` when Triton's Autotuner does not (Triton < 3.2 stores only key_idx),
+      so an FLA_CACHE_MODE other than disabled no longer raises AttributeError
+      at the first launch there.
     - Synced the KDA backward's two KDA-only kernels to fla 717820a (inline
       "Unsloth: synced from fla 717820a" comments), forward and shared files
       unchanged:
@@ -468,6 +471,16 @@ modifications =
       (#1880). A100-SXM4-80GB, B 1, H 32, K = V = 128, bf16: the KDA fwd+bwd of
       upstream main is 1.21-1.38x the vendored one, nearly all of it in the
       backward.
+    - Backported upstream fixes (2026-12-05): utils/_decorators.py tensor_cache
+      matches tensor mutation versions and skips inference tensors (fla
+      39e6195; identity only while tracing); ops/utils/cumsum.py and
+      ops/gated_delta_rule/gate.py reverse cumsum by reversed indices instead
+      of sum - cumsum + s (the reverse-index part of fla 6d9a924);
+      ops/utils/solve_tril.py int64 program / chunk / sequence indices as
+      upstream main; modules/conv/triton: causal_conv1d final-state gradient
+      slot index (fla c89ae76, #1992), compute_dh0_kernel with dht pass-through
+      for short sequences and states_fwd_kernel with int64 offsets on a 1-D
+      grid, as upstream at c89ae76.
     - Dropped fla/ops/gated_delta_rule/naive.py (the only einops dependency; the
       reference implementation is unused on the fast path).
     - Dropped the three heavy tilelang kernel files
@@ -818,6 +831,15 @@ modifications =
       transformers' custom_object_save opens relative-import targets as files.
     - __init__.py, sparse/__init__.py and sparse/gather_attn/__init__.py are
       narrowed to the vendored closure.
+    - 64-bit addressing at long context: _backends/triton/utils.py
+      requires_int64_offsets widens at an extent of 2**31 (was above 2**31) and
+      adds query_map_offset_dtype; triton/backward.py _build_index_query_map and
+      the impl/ops.py fake store the reverse-map CSR offsets (which reach
+      seq_len * topk) as int64 once they pass int32 instead of wrapping.
+    - Reverse map at 2**31 selections: query_map_offset_dtype widens 1024
+      entries before 2**31 so the int32 BLOCK_M tile walk cannot wrap, and
+      _build_index_query_map sorts a row longer than INT_MAX (CUDA torch.sort's
+      limit up to torch 2.15) in chunks with a stable counting placement.
 
 file_count = 18 python modules + this MANIFEST + LICENSE
 

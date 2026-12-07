@@ -1437,6 +1437,9 @@ def _get_text_backbone(model):
         backbone = getattr(tm, "backbone", None)
         if not callable(backbone):
             return None
+    # An MLX module with no forward (Molmo3's core) only holds the stack; its owner's full forward runs it.
+    if isinstance(backbone, nn.Module) and not callable(backbone) and not _has_hidden_stack(backbone):
+        return None
     return backbone
 
 
@@ -2014,12 +2017,11 @@ def _forward_text_hidden_states(model, inputs, inputs_embeds=None, **kwargs):
             position_ids = mx.broadcast_to(
                 mx.arange(inputs.shape[1]), (3, inputs.shape[0], inputs.shape[1]),
             )
-            backbone_kwargs.update(_filter_backbone_kwargs(
-                backbone, {"position_ids": position_ids},
-            ))
+            backbone_kwargs = _filter_backbone_kwargs(backbone, {**backbone_kwargs, "position_ids": position_ids})
         if inputs_embeds is not None:
             backbone_kwargs[embed_kwarg] = inputs_embeds
-        return backbone(inputs, **backbone_kwargs)
+        hidden = backbone(inputs, **backbone_kwargs)
+        return hidden[0] if isinstance(hidden, tuple) else hidden
 
     if not _has_direct_hidden_stack(model):
         raise ValueError("Text model does not expose a separable hidden-state backbone")
@@ -3609,13 +3611,14 @@ def _filter_backbone_kwargs(backbone, kwargs):
     if "image_mask" in params and "image_mask" not in kwargs:
         kwargs = dict(kwargs)
         kwargs["image_mask"] = kwargs.pop("visual_pos_masks", None)
-    cache = params.get("cache")
-    if (
-        cache is not None and cache.default is inspect.Parameter.empty
-        and cache.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
-        and "cache" not in kwargs
-    ):
-        kwargs = {**kwargs, "cache": None}
+    # Required backbone arguments this call lacks (MiniCPM5's cache, capture_layers) take None.
+    required = [
+        name for name, param in list(params.items())[1:]
+        if param.default is inspect.Parameter.empty and name not in kwargs
+        and param.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+    ]
+    if required:
+        kwargs = {**kwargs, **dict.fromkeys(required)}
     if any(param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()):
         return kwargs
     allowed = set(params)
@@ -3899,6 +3902,9 @@ def _normalize_grid_thw(grid_thw):
             item = item.tolist()
         normalized.append(tuple(int(x) for x in item))
     return tuple(normalized)
+
+
+MLX_VLM_FAMILY_ALIASES = {"qwen4_moe": "qwen4_exp"}
 
 
 def _mlx_vlm_canonical_model_type(model_type):
@@ -4374,9 +4380,8 @@ _VLM_WIDTH_PADDABLE_KEYS = {
 # Width-derived arrays generated AFTER width finalization (sequence axis last).
 _VLM_WIDTH_GENERATED_KEYS = ("position_ids",)
 # Model types whose position ids the position phase builds and rebuilds after planned padding; elsewhere ids are processor-authored, so the batch declines.
-# As mlx-vlm's get_rope_index for these families (qwen3_5_moe / qwen4_exp / prism_hadamard_qwen35 reuse qwen3_5's).
 _VLM_QWEN_FRAME_SPLIT_MODEL_TYPES = frozenset({
-    "qwen3_vl", "qwen3_vl_moe", "qwen3_5", "qwen3_5_moe", "qwen4_exp", "prism_hadamard_qwen35",
+    "qwen3_vl", "qwen3_vl_moe", "qwen3_5", "qwen3_5_moe", "qwen4_exp", "qwen4", "qwen4_moe", "prism_hadamard_qwen35",
 })
 
 _VLM_QWEN_POSITION_MODEL_TYPES = frozenset({
@@ -4388,6 +4393,8 @@ _VLM_QWEN_POSITION_MODEL_TYPES = frozenset({
     "qwen3_5",
     "qwen3_5_moe",
     "qwen4_exp",
+    "qwen4",
+    "qwen4_moe",
     "prism_hadamard_qwen35",
     # Their upstream `get_rope_index` computes the same positions.
     "qwen3_omni_moe",
@@ -20348,7 +20355,19 @@ def push_to_hub_merged(
 
     save_directory = Path(save_directory)
 
-    # _always_save: the folder was not chosen by the caller, so an existing save in it may be an earlier model.
+    def _stamps():
+        out = {}
+        for root, _dirs, files in os.walk(save_directory):
+            for name in files:
+                path = os.path.join(root, name)
+                try:
+                    st = os.stat(path)
+                except OSError:
+                    continue
+                out[os.path.relpath(path, save_directory).replace(os.sep, "/")] = (st.st_mtime_ns, st.st_size)
+        return out
+
+    before_save = _stamps() if _always_save else None
     if _always_save or not (save_directory / "model.safetensors.index.json").exists():
         save_merged_model(model, tokenizer, save_directory)
 
@@ -20400,6 +20419,16 @@ def push_to_hub_merged(
         except Exception as exc:
             print(f"Unsloth: Could not set tags in model card ({exc}); continuing.")
 
+    upload_filter = {}
+    if before_save is not None:
+        import glob
+        # Keep top-level sidecars: _copy_source_sidecars skips existing targets, so they can be old copies.
+        upload_filter["allow_patterns"] = sorted(
+            glob.escape(rel) for rel, stamp in _stamps().items()
+            if before_save.get(rel) != stamp
+            or ("/" not in rel and os.path.splitext(rel)[1] in _MODEL_SIDECAR_SUFFIXES)
+        )
+
     # upload_large_folder resumes and chunks multi-GB merges but drops commit_message, commit_description and create_pr; use upload_folder when any is set.
     if _caller_wants_commit_metadata:
         try:
@@ -20411,6 +20440,7 @@ def push_to_hub_merged(
                 commit_description=commit_description,
                 create_pr=create_pr,
                 revision=revision,
+                **upload_filter,
             )
         except (AttributeError, TypeError) as exc:
             # Refuse to fall back to upload_large_folder, which cannot preserve commit_message, commit_description or create_pr.
@@ -20427,6 +20457,7 @@ def push_to_hub_merged(
                 repo_id=repo_id,
                 repo_type="model",
                 revision=revision,
+                **upload_filter,
             )
     else:
         try:
@@ -20435,6 +20466,7 @@ def push_to_hub_merged(
                 repo_id=repo_id,
                 repo_type="model",
                 revision=revision,
+                **upload_filter,
             )
         except (AttributeError, TypeError):
             api.upload_folder(
@@ -20445,6 +20477,7 @@ def push_to_hub_merged(
                 commit_description=commit_description,
                 create_pr=create_pr,
                 revision=revision,
+                **upload_filter,
             )
     print(f"Unsloth: Pushed to https://huggingface.co/{repo_id}")
 

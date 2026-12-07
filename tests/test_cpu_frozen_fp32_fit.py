@@ -1,4 +1,4 @@
-"""Apple Silicon and x86 without native bf16 (Windows, and Linux with AVX-512): a bf16 checkpoint's frozen projections stay float32 when
+"""Apple Silicon, Windows (x86 and ARM) and Linux x86 with AVX-512 (no native bf16): a bf16 checkpoint's frozen projections stay float32 when
 the float32 model fits in a quarter of the free RAM (no per-call upcast), bf16-stored otherwise and on other hosts;
 UNSLOTH_CPU_FROZEN_BF16 still decides."""
 import pytest
@@ -167,9 +167,9 @@ def test_fp32_frozen_storage_pays_on_windows_x86_avx512_linux_and_apple_silicon(
     try:
         for plat, machine, build, flags, expected in (
             ("win32", "AMD64", "win-amd64", avx2, True), ("win32", "x86_64", "win-amd64", avx512, True),
-            # Windows on ARM: an emulated x64 Python runs x86 kernels, a native arm64 one does not.
+            # Windows on ARM: emulated x64 Python and native arm64 Python both upcast bf16 weights on every call.
             ("win32", "ARM64", "win-amd64", frozenset(), True),
-            ("win32", "ARM64", "win-arm64", frozenset(), False),
+            ("win32", "ARM64", "win-arm64", frozenset(), True),
             ("linux", "x86_64", "linux-x86_64", avx512, True),   # Xeon 8370C / 8573C without bf16: fp32 decode faster
             ("linux", "x86_64", "linux-x86_64", avx2, False),    # EPYC 7763: fp32 decode reads 2x the bytes
             ("linux", "x86_64", "linux-x86_64", frozenset(), False),
@@ -204,10 +204,11 @@ def test_cpu_machine_names_the_interpreter_build_on_windows(monkeypatch):
 
 
 def test_windows_on_arm_x64_python_loads_frozen_weights_in_float32(monkeypatch, capsys, checkpoint):
-    """Real gate: emulated x64 on Windows on ARM stores frozen weights in float32; the kill switch and arm64 keep bf16."""
+    """Real gate: x64 and native arm64 Python on Windows on ARM store frozen weights in float32; the kill switch keeps bf16."""
     monkeypatch.undo()  # the real gate, not the autouse stand-in
     try:
-        for build, env, stored in (("win-amd64", None, 0), ("win-amd64", "training", 14), ("win-arm64", None, 14)):
+        for build, env, stored in (("win-amd64", None, 0), ("win-amd64", "training", 14), ("win-arm64", None, 0),
+                                   ("win-arm64", "training", 14)):
             _host(monkeypatch, "win32", "ARM64", build)
             model = _load(monkeypatch, checkpoint, env, 4 * _fp32_bytes())
             assert _stored(model) == stored, (build, env)

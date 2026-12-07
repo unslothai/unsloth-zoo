@@ -32,6 +32,7 @@ EXPECTED = {
     "Gemma 4 (image/video)": ["<|image|>", "<|image>", "<image|>", "<|video|>"],
     "Gemma 4 (audio)": ["<|audio|>", "<|audio>", "<audio|>"],
     "Cohere Aya Vision": ["<|START_OF_IMG|>", "<|END_OF_IMG|>", "<|IMG_LINE_BREAK|>", "<|IMG_PATCH|>"],
+    "Molmo 2 / 3": ["<im_start>", "<im_end>", "<im_patch>", "<im_col>", "<low_res_im_start>", "<im_low>", "<frame_start>", "<frame_end>"],
 }
 
 

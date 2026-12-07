@@ -1,0 +1,338 @@
+# Unsloth Zoo - Utilities for Unsloth
+# Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as published
+# by the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+import math
+import os
+
+import pytest
+import torch
+
+from unsloth_zoo.fused_losses import fused_linear as fl
+
+DEV = os.environ.get("UNSLOTH_TEST_DEVICE", "cuda" if torch.cuda.is_available() else "cpu")
+V, H, N = 211, 24, 37
+
+
+def _case(seed, K, dtype, dup = True, pads = True, confident = False, bias = False):
+    g = torch.Generator().manual_seed(seed)
+    w = torch.randn(V, H, generator = g, dtype = torch.float64) * 0.4
+    h = torch.randn(N, H, generator = g, dtype = torch.float64)
+    if confident:
+        w[7] = h[:5].mean(0) * 3.0
+        h[:5] = h[:5] * 0.1 + w[7] * 2.0
+    b = torch.randn(V, generator = g, dtype = torch.float64) * 0.3 if bias else None
+    t = torch.randint(0, V, (N,), generator = g)
+    t[::6] = -100
+    ids = torch.randint(0, V, (N, K), generator = g)
+    if confident:
+        ids[:5, 0] = 7
+    if dup and K > 1:
+        ids[:, -1] = ids[:, 0]
+        ids[1::3, 1 % K] = t[1::3].clamp_min(0)
+    if pads:
+        ids[::4, -1] = -1
+        ids[2, :] = -1
+        ids[3, 0] = V + 5
+    gw = torch.randn(N, K, generator = g, dtype = torch.float64)
+    gt = torch.randn(N, generator = g, dtype = torch.float64)
+    mask = torch.ones(N, dtype = torch.bool)
+    mask[10] = False
+    cast = lambda x: None if x is None else x.to(DEV, dtype)  # noqa: E731
+    return cast(h), cast(w), cast(b), t.to(DEV), ids.to(DEV), mask.to(DEV), gw.to(DEV), gt.to(DEV)
+
+
+def _oracle(h, w, b, t, ids, mask, gw, gt, T, scale, cap):
+    h = h.detach().double().requires_grad_()
+    w = w.detach().double().requires_grad_()
+    b = None if b is None else b.detach().double().requires_grad_()
+    x = h @ w.t() + (b if b is not None else 0.0)
+    x = x * scale
+    if cap:
+        x = cap * torch.tanh(x / cap)
+    lp = torch.log_softmax(x / T, -1)
+    ok = (ids >= 0) & (ids < V) & mask.unsqueeze(1)
+    s = torch.where(ok, lp.gather(1, ids.clamp(0, V - 1)), 0.0)
+    okt = (t >= 0) & (t < V) & mask
+    m = torch.where(okt, lp.gather(1, t.clamp(0, V - 1).unsqueeze(1)).squeeze(1), 0.0)
+    ((s * gw.double()).sum() + (m * gt.double()).sum()).backward()
+    return m.detach(), s.detach(), h.grad, w.grad, None if b is None else b.grad
+
+
+def _fused(h, w, b, t, ids, mask, gw, gt, T, scale, cap, rows = None):
+    h = h.detach().clone().requires_grad_()
+    w = w.detach().clone().requires_grad_()
+    b = None if b is None else b.detach().clone().requires_grad_()
+    m, s = fl.fused_linear_logprobs(h, w, t, bias = b, mask = mask, temperature = T,
+                                    logit_scale_multiply = 0.0 if scale == 1.0 else scale, logit_softcapping = cap,
+                                    rows_per_chunk = rows, score_ids = ids)
+    ((s.double() * gw.double()).sum() + (m.double() * gt.double()).sum()).backward()
+    return m.detach(), s.detach(), h.grad, w.grad, None if b is None else b.grad
+
+
+def _kpass(h, w, b, t, ids, mask, gw, gt, T, scale, cap):
+    h = h.detach().clone().requires_grad_()
+    w = w.detach().clone().requires_grad_()
+    b = None if b is None else b.detach().clone().requires_grad_()
+    kw = dict(bias = b, mask = mask, temperature = T, logit_scale_multiply = 0.0 if scale == 1.0 else scale,
+              logit_softcapping = cap)
+    m = fl.fused_linear_logprobs(h, w, t, **kw)
+    s = torch.stack([fl.fused_linear_logprobs(h, w, ids[:, k], **kw) for k in range(ids.shape[1])], 1)
+    ((s.double() * gw.double()).sum() + (m.double() * gt.double()).sum()).backward()
+    return m.detach(), s.detach(), h.grad, w.grad, None if b is None else b.grad
+
+
+def _err(a, ref):
+    return ((a.double() - ref).abs().max() / ref.abs().max().clamp_min(1e-30)).item()
+
+
+TRANSFORMS = {"plain": (1.0, 1.0, 0.0), "temp_scale_cap": (0.7, 0.5, 4.0)}
+
+
+@pytest.mark.parametrize("K", [1, 8, 32])
+@pytest.mark.parametrize("dtype", [torch.float64, torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("tf", list(TRANSFORMS))
+@pytest.mark.parametrize("bias", [False, True])
+def test_matches_oracle_and_k_pass(K, dtype, tf, bias):
+    if dtype == torch.bfloat16 and DEV == "cpu" and K == 32 and tf == "temp_scale_cap":
+        pytest.skip(reason = "slow on CPU; bf16 K=32 runs on the plain transform and on GPU")
+    T, scale, cap = TRANSFORMS[tf]
+    args = _case(K * 7 + bias, K, dtype, bias = bias, confident = tf == "plain") + (T, scale, cap)
+    orc = _oracle(*args)
+    n0 = dict(fl.CALLS)
+    got = _fused(*args, rows = 8)
+    assert fl.CALLS["score_logprobs"] == n0["score_logprobs"] + 1
+    assert fl.CALLS["logprobs"] == n0["logprobs"]
+    ref = _kpass(*args)
+    names = ("logps", "score", "grad_h", "grad_w", "grad_b")
+    # Row stats are float32 for every dtype: float64 is only float32 accurate.
+    tol_v = {torch.float64: 1e-6, torch.float32: 1e-5, torch.bfloat16: 3e-2}[dtype]
+    tol_g = {torch.float64: 1e-5, torch.float32: 1e-5, torch.bfloat16: 3e-2}[dtype]
+    for name, a, r, o in zip(names, got, ref, orc):
+        if o is None:
+            continue
+        tol = tol_v if name in ("logps", "score") else tol_g
+        ea, er = _err(a, o), _err(r, o)
+        assert ea < tol, (name, ea, er)
+        assert ea <= 2.0 * er + tol / 10, (name, ea, er)
+
+
+def test_pads_masked_rows_and_out_of_range_are_zero_with_zero_grad():
+    h, w, b, t, ids, mask, gw, gt = _case(3, 8, torch.float64)
+    m, s, gh, gwt, _ = _fused(h, w, b, t, ids, mask, gw, gt, 1.0, 1.0, 0.0)
+    ok = (ids >= 0) & (ids < V) & mask.unsqueeze(1)
+    assert torch.all(s[~ok] == 0)
+    assert torch.all(s[ok] < 0)
+    assert torch.all(m[~mask] == 0)
+    assert torch.all(gh[10] == 0)
+
+
+def test_duplicates_count_each_occurrence():
+    h, w, b, t, ids, mask, gw, gt = _case(4, 4, torch.float64, pads = False)
+    ids[:, 1] = ids[:, 0]
+    ids[:, 2] = ids[:, 0]
+    one = ids[:, :2].clone()
+    g1 = gw[:, :2].clone()
+    g1[:, 0] = gw[:, 0] + gw[:, 1] + gw[:, 2]
+    g1[:, 1] = gw[:, 3]
+    one[:, 1] = ids[:, 3]
+    a = _fused(h, w, b, t, ids, mask, gw, gt, 1.0, 1.0, 0.0)
+    c = _fused(h, w, b, t, one, mask, g1, gt, 1.0, 1.0, 0.0)
+    torch.testing.assert_close(a[2], c[2], rtol = 1e-5, atol = 1e-6)
+    torch.testing.assert_close(a[3], c[3], rtol = 1e-5, atol = 1e-6)
+
+
+def test_frozen_head_and_no_grad():
+    h, w, b, t, ids, mask, gw, gt = _case(5, 8, torch.float32)
+    hh = h.clone().requires_grad_()
+    m, s = fl.fused_linear_logprobs(hh, w, t, score_ids = ids, mask = mask)
+    (s * gw.float()).sum().backward()
+    orc = _oracle(h, w, b, t, ids, mask, gw, torch.zeros_like(gt), 1.0, 1.0, 0.0)
+    assert _err(hh.grad, orc[2]) < 1e-5
+    with torch.no_grad():
+        m2, s2 = fl.fused_linear_logprobs(h, w, t, score_ids = ids, mask = mask)
+    torch.testing.assert_close(s2, s.detach())
+
+
+def test_rejects_extras_and_bad_shape():
+    h, w, b, t, ids, mask, gw, gt = _case(6, 4, torch.float32)
+    with pytest.raises(ValueError):
+        fl.fused_linear_logprobs(h, w, t, score_ids = ids, return_entropy = True)
+    with pytest.raises(ValueError):
+        fl.fused_linear_logprobs(h, w, t, score_ids = ids[:-1])
+
+
+def test_gradcheck_float64():
+    g = torch.Generator().manual_seed(9)
+    h = torch.randn(5, 6, generator = g, dtype = torch.float64).to(DEV).requires_grad_()
+    w = (torch.randn(13, 6, generator = g, dtype = torch.float64) * 0.5).to(DEV).requires_grad_()
+    b = (torch.randn(13, generator = g, dtype = torch.float64) * 0.5).to(DEV).requires_grad_()
+    t = torch.tensor([1, 2, -100, 4, 5], device = DEV)
+    ids = torch.tensor([[1, 1, 3], [0, -1, 12], [5, 6, 7], [4, 4, 4], [2, 9, -1]], device = DEV)
+
+    def f(h, w, b):
+        m, s = fl.fused_linear_logprobs(h, w, t, bias = b, score_ids = ids, temperature = 0.8,
+                                        logit_softcapping = 3.0)
+        return m, s
+
+    # Float32 row stats: eps 1e-3 finite differences resolve gradients only to ~1e-4.
+    assert torch.autograd.gradcheck(f, (h, w, b), eps = 1e-3, atol = 2e-3, rtol = 2e-3)
+    assert not math.isnan(float(f(h, w, b)[1].sum()))
+
+
+def test_fp16_large_summed_grad_stays_finite():
+    # Regression: the single-target dz overflows fp16 at the reference column; overwrite it, don't subtract.
+    g = torch.Generator().manual_seed(11)
+    h = torch.zeros(2, 4, dtype = torch.float16, device = DEV, requires_grad = True)
+    w = torch.randn(V, 4, generator = g).to(DEV, torch.float16).requires_grad_()
+    b = torch.zeros(V, dtype = torch.float16, device = DEV, requires_grad = True)
+    ids = torch.arange(33, device = DEV).unsqueeze(0).repeat(2, 1)
+    _, s = fl.fused_linear_logprobs(h, w, torch.zeros(2, dtype = torch.long, device = DEV), bias = b, score_ids = ids)
+    (s * 3000).sum().backward()
+    for x in (h, w, b):
+        assert torch.isfinite(x.grad.float()).all()
+
+
+def test_single_row():
+    h, w, b, t, ids, mask, gw, gt = _case(12, 4, torch.float32, pads = False)
+    m, s = fl.fused_linear_logprobs(h[:1], w, t[:1].clamp_min(0), score_ids = ids[:1])
+    lp = torch.log_softmax(h[:1].double() @ w.double().t(), -1)
+    torch.testing.assert_close(s.double(), lp.gather(1, ids[:1]), rtol = 1e-5, atol = 1e-5)
+
+
+def test_frozen_fp16_head_keeps_small_hidden_grad():
+    w = torch.tensor([[18.0], [0.0]], dtype = torch.float16, device = DEV)
+    zero = torch.zeros(2, dtype = torch.long, device = DEV)
+    h = torch.ones(2, 1, dtype = torch.float16, device = DEV, requires_grad = True)
+    fl.fused_linear_logprobs(h, w, zero, score_ids = zero.unsqueeze(1))[1].sum().backward()
+    ref = torch.ones(2, 1, dtype = torch.float16, device = DEV, requires_grad = True)
+    fl.fused_linear_logprobs(ref, w, zero).sum().backward()
+    assert ref.grad.abs().max() > 0
+    torch.testing.assert_close(h.grad, ref.grad, rtol = 1e-3, atol = 0.0)
+
+
+def test_scores_share_the_vocabulary_pass_rounding():
+    # bf16 logits 1001 and 1000 round to one value; scores must normalize with the same rounding.
+    h = torch.ones(2, 2, dtype = torch.bfloat16, device = DEV)
+    w = torch.tensor([[1000.0, 1.0], [1000.0, 0.0]], dtype = torch.bfloat16, device = DEV)
+    ids = torch.tensor([[0, 1], [0, 1]], device = DEV)
+    _, s = fl.fused_linear_logprobs(h, w, torch.zeros(2, dtype = torch.long, device = DEV), score_ids = ids)
+    per = torch.stack([fl.fused_linear_logprobs(h, w, ids[:, k]) for k in range(2)], -1)
+    torch.testing.assert_close(s, per, rtol = 0.0, atol = 1e-6)
+
+
+@pytest.mark.parametrize("gscale", [1.0, 1e-4, 1e-7])
+def test_frozen_fp16_head_single_pass_small_grads(gscale):
+    V, H, N, K = 2048, 64, 6, 8
+    gen = torch.Generator().manual_seed(0)
+    h16 = torch.randn(N, H, generator = gen).half()
+    w16 = (torch.randn(V, H, generator = gen) * 0.5).half()
+    ids = torch.randint(0, V, (N, K), generator = gen)
+    ids[0, -2:] = -1
+    t = ids[:, 0].clamp_min(0)
+    gt = torch.randn(N, generator = gen).double() * gscale
+    gs = torch.randn(N, K, generator = gen).double() * gscale
+    ho = h16.double().requires_grad_()
+    lpo = torch.log_softmax(ho @ w16.double().t(), -1)
+    so = torch.where(ids >= 0, lpo.gather(1, ids.clamp_min(0)), torch.zeros((), dtype = torch.float64))
+    ((lpo.gather(1, t[:, None])[:, 0] * gt).sum() + (so * gs).sum()).backward()
+    w, tt, ii = w16.to(DEV), t.to(DEV), ids.to(DEV)
+
+    def err(single):
+        h = h16.to(DEV).requires_grad_()
+        if single:
+            m, s = fl.fused_linear_logprobs(h, w, tt, score_ids = ii)
+        else:
+            m = fl.fused_linear_logprobs(h, w, tt)
+            s = torch.stack([fl.fused_linear_logprobs(h, w, ii[:, k]) for k in range(K)], -1)
+        ((m.double() * gt.to(DEV)).sum() + (s.double() * gs.to(DEV)).sum()).backward()
+        return ((h.grad.double().cpu() - ho.grad).norm() / ho.grad.norm()).item()
+
+    n0 = fl.CALLS["score_logprobs"]
+    e_single = err(True)
+    assert fl.CALLS["score_logprobs"] == n0 + 1
+    floor = ((ho.grad.half().double() - ho.grad).norm() / ho.grad.norm()).item()
+    assert e_single <= floor + 1e-3, (e_single, floor)
+    assert e_single <= err(False) * 1.05
+
+
+def test_score_tail_gradcheck_float64():
+    g = torch.Generator().manual_seed(9)
+    h = torch.randn(5, 6, generator = g, dtype = torch.float64).to(DEV).requires_grad_()
+    w = (torch.randn(13, 6, generator = g, dtype = torch.float64) * 0.5).to(DEV).requires_grad_()
+    b = (torch.randn(13, generator = g, dtype = torch.float64) * 0.5).to(DEV).requires_grad_()
+    t = torch.tensor([1, 2, -100, 4, 5], device = DEV)
+    ids = torch.tensor([[1, 1, 3], [0, -1, 12], [5, 6, 7], [4, 4, 4], [2, 9, -1]], device = DEV)
+
+    def f(h, w, b):
+        return fl.fused_linear_logprobs(h, w, t, bias = b, score_ids = ids, temperature = 0.8, logit_softcapping = 3.0,
+                                        return_score_tail = True)
+
+    assert torch.autograd.gradcheck(f, (h, w, b), eps = 1e-3, atol = 2e-3, rtol = 2e-3)
+    m, s, tail = f(h, w, b)
+    z = torch.tanh((h @ w.t() + b) / 3.0) * 3.0 / 0.8
+    lp = torch.log_softmax(z, -1)
+    for r in range(5):
+        keep = sorted({int(i) for i in ids[r] if i >= 0})
+        ref = torch.log1p(-lp[r, keep].exp().sum()) if keep else torch.zeros((), dtype = torch.float64)
+        torch.testing.assert_close(tail[r].double(), ref.detach(), rtol = 1e-5, atol = 1e-6)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16])
+@pytest.mark.parametrize("boost", [6.0, 18.0, 30.0, 80.0])
+def test_score_tail_matches_fp64_when_ids_hold_nearly_all_mass(dtype, boost):
+    # A confident row (tail mass 7e-2 .. 1e-34): 1 - sum p of fp32 scores cancels (and a clamp at 1 - 1e-7 drops the
+    # gradient); the op's tail keeps the value and the hidden gradient of a 5% teacher tail term.
+    V, H, N, K = 4096, 64, 6, 8
+    gen = torch.Generator().manual_seed(0)
+    h = torch.randn(N, H, generator = gen)
+    w = torch.randn(V, H, generator = gen) * 0.3
+    w[(h @ w.t()).argmax(-1)] += h * boost / h.norm(dim = -1, keepdim = True) ** 2
+    h, w = h.to(dtype), w.to(dtype)
+    ids = (h.double() @ w.double().t()).topk(K, -1).indices
+    ids[0, -1] = -1
+    pt = torch.full((N, K + 1), 0.95 / K, dtype = torch.float64)
+    pt[:, -1] = 0.05
+    ho = h.double().requires_grad_()
+    lp = torch.log_softmax(ho @ w.double().t(), -1)
+    tail_o = lp.masked_fill(torch.zeros_like(lp, dtype = torch.bool).scatter(-1, ids.clamp_min(0), ids >= 0), -math.inf
+                            ).logsumexp(-1)
+    sc_o = torch.where(ids >= 0, lp.gather(-1, ids.clamp_min(0)), torch.zeros((), dtype = torch.float64))
+    (-(pt * torch.cat([sc_o, tail_o[:, None]], -1)).sum()).backward()
+    hh = h.to(DEV).requires_grad_()
+    _, s, tail = fl.fused_linear_logprobs(hh, w.to(DEV), ids[:, 0].to(DEV), score_ids = ids.to(DEV),
+                                          return_score_tail = True)
+    (-(pt.to(DEV) * torch.cat([s.double(), tail.double()[:, None]], -1)).sum()).backward()
+    tol = 1e-4 if dtype == torch.float32 else 3e-2
+    assert ((tail.double().cpu() - tail_o.detach()).exp() - 1).abs().max() < tol
+    err = (hh.grad.double().cpu() - ho.grad).norm() / ho.grad.norm()
+    assert err < (1e-5 if dtype == torch.float32 else 3e-3), err
+
+
+def test_score_tail_gradient_below_e_minus_69():
+    hh = torch.tensor([[1.0]], device = DEV, requires_grad = True)
+    ids = torch.tensor([[0]], device = DEV)
+    _, _, tail = fl.fused_linear_logprobs(hh, torch.tensor([[70.0], [0.0]], device = DEV), ids[:, 0], score_ids = ids,
+                                          return_score_tail = True)
+    tail.sum().backward()
+    torch.testing.assert_close(tail.cpu(), torch.tensor([-70.0]))
+    torch.testing.assert_close(hh.grad.cpu(), torch.tensor([[-70.0]]))
+
+
+def test_score_tail_needs_score_ids():
+    h = torch.randn(2, 4, device = DEV)
+    with pytest.raises(ValueError):
+        fl.fused_linear_logprobs(h, torch.randn(8, 4, device = DEV), torch.zeros(2, dtype = torch.long, device = DEV),
+                                 return_score_tail = True)

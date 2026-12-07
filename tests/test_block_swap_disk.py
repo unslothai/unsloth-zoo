@@ -240,6 +240,7 @@ def test_plan_disk_budgets_this_ranks_share_of_host_ram(monkeypatch, world):
     monkeypatch.setattr(_disk, "host_limit_bytes", lambda: None)
     monkeypatch.setattr(_disk, "_shared_spill", lambda nbytes: None)
     monkeypatch.setattr(_disk, "_round_up", lambda n: n)
+    monkeypatch.setattr(_disk, "staging_slot_bytes", lambda n: n)
     monkeypatch.setenv("LOCAL_WORLD_SIZE", str(world))
     monkeypatch.setenv("UNSLOTH_OFFLOAD_DISK_PLACEMENT", "tail")
     assert BlockSwap._plan_disk(stub, "refused") is True
@@ -320,7 +321,7 @@ def _layer_bytes(layers):
 def _limit_for(layers, ram_layers):
     """A host limit that holds the disk tier's staging ring plus `ram_layers` swapped layers."""
     per = _layer_bytes(layers)
-    return 2 * _disk._round_up(per) + per + ram_layers * per + 1024
+    return 2 * _disk.staging_slot_bytes(per) + per + ram_layers * per + 1024
 
 
 @_cuda
@@ -523,6 +524,35 @@ def test_interrupted_forward_then_reset_stays_bitwise(monkeypatch):
             h = layer(h)
     sw.reset()
     _equal(ref, _train(layers))
+    sw.remove()
+
+
+@_cuda
+@pytest.mark.parametrize("depth", [1, 2])
+def test_decode_enter_leave_from_disk_stays_bitwise_and_pumps(monkeypatch, depth):
+    """Fast decode bypasses the hooks via enter / leave: outputs match no swap, and enter pumps the disk queue."""
+    base = _stack()
+    _, _, ref_h = _train(copy.deepcopy(base), steps = 0)
+    layers = copy.deepcopy(base)
+    monkeypatch.setenv("UNSLOTH_OFFLOAD_HOST_LIMIT", str(_limit_for(base, 2)))
+    sw = BlockSwap(layers, 9, prefetch_depth = depth, placement = "tail")
+    assert sw.stats()["disk_layers"] == 7
+    tier, pumps = sw._disk_tier, [0]
+    real = tier.pump
+    monkeypatch.setattr(tier, "pump", lambda: (pumps.__setitem__(0, pumps[0] + 1), real())[1])
+    g = torch.Generator(device = "cuda").manual_seed(1)
+    x = torch.randn(4, 32, 256, device = "cuda", generator = g, dtype = torch.bfloat16)
+    for _ in range(3):
+        with torch.no_grad():
+            h = x
+            for i, layer in enumerate(layers):
+                sw.enter(i)
+                h = layer.forward(h)
+                sw.leave(i)
+        torch.cuda.synchronize()
+        assert torch.equal(h, ref_h)
+    assert pumps[0] >= 3 * len(sw.blocks), pumps
+    assert sw.stats()["disk_reads"] >= 3 * 7
     sw.remove()
 
 

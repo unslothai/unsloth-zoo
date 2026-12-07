@@ -390,12 +390,16 @@ def patch_Gemma4RMSNorm():
         boundary = getattr(_GEMMA4_BOUNDARY, "dtype", None)
         to_float32 = (boundary == torch.float32 or self.__dict__.get(_GEMMA4_RESIDUAL_OUT, False)) \
             and not torch.is_autocast_enabled(hidden_states.device.type)
+        # transformers >= 5.25 stores it as `variance_epsilon`; earlier releases as `eps`.
+        eps = self.__dict__.get("variance_epsilon", None)
+        if eps is None:
+            eps = self.eps
         if self.with_scale:
             kernel = _gemma4_rms_norm_scaled_float32 if to_float32 else _gemma4_rms_norm_scaled
-            normed = kernel(hidden_states_2d, unwrap_norm_weight(self.weight), self.eps)
+            normed = kernel(hidden_states_2d, unwrap_norm_weight(self.weight), eps)
         else:
             kernel = _gemma4_rms_norm_unscaled_float32 if to_float32 else _gemma4_rms_norm_unscaled
-            normed = kernel(hidden_states_2d, self.eps)
+            normed = kernel(hidden_states_2d, eps)
         return normed.reshape(shape)
     pass
     # No `fullgraph`: the kernels are the compiled units; compiling this wrapper too

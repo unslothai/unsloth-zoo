@@ -22,7 +22,9 @@ import os
 import sys
 import types
 
-NATIVE_ALIAS = "_unsloth_native_test.deepseek_v41"
+# Mirrors unsloth/models/deepseek_v41, so the package's own relative imports (`from ...rocm_build import`) resolve
+# to unsloth's files without running unsloth/__init__.py.
+NATIVE_ALIAS = "_unsloth_native_test.models.deepseek_v41"
 
 
 def port():
@@ -54,9 +56,13 @@ def native():
         directory = os.path.join(locations[0], "models", "deepseek_v41") if locations else ""
         if not os.path.isfile(os.path.join(directory, "modeling.py")):
             return None
-        root = NATIVE_ALIAS.split(".")[0]
-        if root not in sys.modules:
-            sys.modules[root] = types.ModuleType(root)
+        root, models, _ = NATIVE_ALIAS.split(".")
+        parents = ((root, locations[0]), (f"{root}.{models}", os.path.join(locations[0], "models")))
+        for name, path in parents:
+            if name not in sys.modules:
+                parent = sys.modules[name] = types.ModuleType(name)
+                parent.__path__ = [path]
+        setattr(sys.modules[root], models, sys.modules[f"{root}.{models}"])
         spec = importlib.util.spec_from_file_location(
             NATIVE_ALIAS, os.path.join(directory, "__init__.py"), submodule_search_locations = [directory]
         )
@@ -67,7 +73,7 @@ def native():
         except Exception:
             sys.modules.pop(NATIVE_ALIAS, None)
             return None
-        setattr(sys.modules[root], NATIVE_ALIAS.split(".")[1], package)
+        setattr(sys.modules[f"{root}.{models}"], NATIVE_ALIAS.split(".")[-1], package)
     modeling = importlib.import_module(package.__name__ + ".modeling")
     configuration = importlib.import_module(package.__name__ + ".configuration")
     return types.SimpleNamespace(
@@ -79,3 +85,15 @@ def native():
 def available():
     """[implementation, ...] to run the shared tests against."""
     return [impl for impl in (port(), native()) if impl is not None]
+
+
+def pin_patch_target(impl, monkeypatch):
+    """Point unsloth_zoo's deepseek_v41 patches at impl's modeling module for this test.
+
+    The patches find the module by name (transformers' port, else unsloth.models.deepseek_v41.modeling, else any
+    *deepseek_v41.modeling in sys.modules). native() loads its copy under NATIVE_ALIAS when unsloth's package is not
+    imported yet, so once an earlier test in the same worker imports the real package the patches would resolve to that
+    copy and leave impl's classes unwrapped. The resolver itself is covered by test_deepseek_v41_native_resolver.py."""
+    import unsloth_zoo.temporary_patches.deepseek_v41 as patch_module
+
+    monkeypatch.setattr(patch_module, "_modeling", lambda: impl.modeling)

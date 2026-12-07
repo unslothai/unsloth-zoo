@@ -57,11 +57,38 @@ def test_cpu_backend_allowed(monkeypatch, env, rocm, nvidia, expected):
     nvidia = nvidia is True
     monkeypatch.setattr(dt, "_detect_amd_rocm_runtime", lambda: rocm)
     monkeypatch.setattr(dt, "_intel_gpu_present", lambda: False)
+    # An NVIDIA driver on a Windows on Arm runner is allowed the CPU backend (no CUDA PyTorch there): not this table.
+    monkeypatch.setattr(dt, "_windows_on_arm", lambda: False)
     real_exists = dt.os.path.exists
     monkeypatch.setattr(dt.os.path, "exists", lambda p: nvidia if p == "/proc/driver/nvidia/version"
                         else ascend if p == "/dev/davinci0" else real_exists(p))
     monkeypatch.setattr(dt.shutil, "which", lambda name: "/usr/bin/nvidia-smi" if nvidia and name == "nvidia-smi" else None)
     assert dt.cpu_backend_allowed() is expected
+
+
+@pytest.mark.parametrize("build, expected", [("win-arm64", True), ("win-amd64", False)])
+def test_windows_on_arm_nvidia_gpu_trains_on_cpu(monkeypatch, build, expected):
+    """No CUDA PyTorch for Windows on Arm (RTX Spark N1X): CPU backend with a warning. x64 Python, native or emulated
+    (platform.machine() reads the physical ARM64 CPU there), keeps the reinstall error."""
+    import platform
+    import sysconfig
+    dt = _device_type_module()
+    for key in ("UNSLOTH_DISABLE_CPU_FALLBACK", "CUDA_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES",
+                "ASCEND_RT_VISIBLE_DEVICES", "GPU_DEVICE_ORDINAL"):
+        monkeypatch.delenv(key, raising = False)
+    monkeypatch.setattr(dt.sys, "platform", "win32")
+    monkeypatch.setattr(platform, "machine", lambda: "ARM64")
+    monkeypatch.setattr(sysconfig, "get_platform", lambda: build)
+    monkeypatch.setattr(dt, "_detect_amd_rocm_runtime", lambda: False)
+    monkeypatch.setattr(dt, "_intel_gpu_present", lambda: False)
+    real_exists = dt.os.path.exists
+    monkeypatch.setattr(dt.os.path, "exists", lambda p: False if p.startswith(("/proc/driver/nvidia", "/usr/lib/wsl", "/dev/davinci")) else real_exists(p))
+    monkeypatch.setattr(dt.shutil, "which", lambda name: r"C:\Windows\System32\nvidia-smi.exe" if name == "nvidia-smi" else None)
+    if expected:
+        with pytest.warns(UserWarning, match = "no CUDA build for Windows on Arm"):
+            assert dt.cpu_backend_allowed() is True
+        monkeypatch.setenv("UNSLOTH_DISABLE_CPU_FALLBACK", "1")
+    assert dt.cpu_backend_allowed() is False
 
 
 def test_intel_gpu_without_xpu_torch_trains_on_cpu_with_a_hint(monkeypatch):
@@ -495,6 +522,26 @@ def test_chunked_sft_step_keeps_token_count():
     model = torch.nn.Linear(2, 2).train()
     _count_sft_tokens(trainer, model, {"attention_mask": torch.tensor([[1, 1, 0], [1, 1, 1]])})
     assert trainer._total_train_tokens == 10 and trainer._metrics["train"]["num_tokens"] == [10]
+
+
+def test_packed_sft_step_counts_every_ranks_tokens():
+    """Padding-free rows carry position_ids, no attention_mask: the count is gathered over ranks as TRL does it."""
+    from types import SimpleNamespace
+    from unsloth_zoo.cpu.trainer import _count_sft_tokens
+    gathered = []
+
+    def gather(tensor):  # two ranks with the same packed row length
+        gathered.append(tensor)
+        return torch.stack([tensor, tensor])
+
+    trainer = SimpleNamespace(_metrics = {"train": {}, "eval": {}}, _total_train_tokens = 0,
+                              accelerator = SimpleNamespace(gather_for_metrics = gather))
+    model = torch.nn.Linear(2, 2).train()
+    _count_sft_tokens(trainer, model, {"position_ids": torch.tensor([[0, 1, 2, 0, 1, 0, 1, 2, 3]])})
+    assert len(gathered) == 1
+    assert trainer._total_train_tokens == 18 and trainer._metrics["train"]["num_tokens"] == [18]
+    _count_sft_tokens(trainer, model, {"position_ids": torch.arange(9).expand(3, 1, 9)})  # mrope ids
+    assert trainer._total_train_tokens == 36
 
 
 def _sft_trainer_stub(model, loss_type = "nll", accepts = False, **extra):
@@ -1618,7 +1665,9 @@ def test_windows_compile_loads_the_msvc_environment(monkeypatch, tmp_path):
         return SimpleNamespace(returncode = 0, stdout = listing.encode("utf-16-le"))
 
     monkeypatch.setattr(subprocess, "run", fake_run)
-    monkeypatch.setattr(shutil, "which", lambda name: state["cl"] and name == "cl" and state["cl"] + "\\cl.exe")
+    monkeypatch.setattr(shutil, "which", lambda name, path = None: state["cl"] and name == "cl" and state["cl"] + "\\cl.exe")
+    from unsloth_zoo.cpu import runtime
+    monkeypatch.setattr(runtime, "cpu_machine", lambda: "amd64")
     assert loader._load_msvc_environment() is True
     assert os.environ["INCLUDE"] == "C:\\VC\\include" and os.environ["PATH"].startswith(cl_dir)
     assert os.environ.get("OTHER") != "x"

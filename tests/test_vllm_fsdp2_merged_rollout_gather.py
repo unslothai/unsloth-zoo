@@ -19,7 +19,6 @@ under FSDP2; any later in-place step makes them refused, and the default caches 
 
 import os
 import pathlib
-import socket
 import subprocess
 import sys
 
@@ -210,9 +209,9 @@ print(f"[rank {rank}] ALL PASS", flush=True)
 
 
 def _free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    from _rendezvous_port import free_port
+
+    return free_port()
 
 
 def test_fsdp2_merged_rollout_gathered_adapters(tmp_path):

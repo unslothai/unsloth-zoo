@@ -16,6 +16,7 @@
 
 """Triton GatedDeltaNet causal conv vs the transformers torch fallback."""
 
+import copy
 import inspect
 import os
 
@@ -98,13 +99,42 @@ def test_matches_reference(B, D, T, W, dtype, bias, act, channel_last):
             assert _rel(o, t.to(o.dtype)) < 2 * floor + 2 * e_torch, (name, _rel(o, t), e_torch)
 
 
+def _native_reference(x, w, b, act):
+    """causal-conv1d's arithmetic: fp32 accumulate, bias and SiLU on the fp32 accumulator, one cast.
+    Shifted multiply-adds, not F.conv1d, so cuDNN TF32 cannot change the fp32 sums."""
+    T, W = x.shape[-1], w.shape[-1]
+    xp = torch.nn.functional.pad(x.float(), (W - 1, 0))
+    acc = sum(xp[:, :, j:j + T] * w.float()[:, j, None] for j in range(W))
+    if b is not None:
+        acc = acc + b.float()[:, None]
+    if act is not None:
+        acc = acc * torch.sigmoid(acc)
+    return acc.to(x.dtype)
+
+
 @requires_cuda
-def test_bitwise_forward_bf16_no_bias():
-    x, w, _, _ = _inputs(2, 6144, 512, 4, torch.bfloat16, False, True)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_bitwise_forward_no_bias(dtype):
+    x, w, _, _ = _inputs(2, 6144, 512, 4, dtype, False, True)
     y = gcc.triton_causal_conv1d(x, w, None, "silu")
-    ref = gcc.causal_conv1d_reference(x, w, None, "silu")
+    ref = _native_reference(x, w, None, "silu")
     frac_equal = (y == ref).float().mean().item()
     assert frac_equal > 0.95, frac_equal
+
+
+@requires_cuda
+def test_large_fp16_preactivation_stays_finite():
+    # fp16 x and weights, fp32 pre-activation -80000 < -65504: causal-conv1d returns -0.
+    B, T, D, W = 1, 64, 128, 4
+    x = torch.full((B, D, T), -40000.0, device = "cuda", dtype = torch.float16)
+    w = torch.zeros(D, W, device = "cuda", dtype = torch.float16)
+    w[:, -1] = 2.0
+    xr, wr = x.clone().requires_grad_(True), w.clone().requires_grad_(True)
+    y = gcc.triton_causal_conv1d(xr, wr, None, "silu")
+    y.float().clamp(-1, 1).sum().backward()
+    for t in (y, xr.grad, wr.grad):
+        assert torch.isfinite(t).all()
+    assert torch.equal(y, _native_reference(x, w, None, "silu"))
 
 
 @requires_cuda
@@ -339,24 +369,27 @@ def test_gated_delta_net_layer_engages_triton(hub_kernels, monkeypatch):
         layer_types = ["linear_attention"],
     )
     torch.manual_seed(0)
-    layer = modeling.Qwen3_5GatedDeltaNet(config, 0).cuda().to(torch.bfloat16)
-    x = torch.randn(2, 33, 64, device = "cuda", dtype = torch.bfloat16)
+    layer32 = modeling.Qwen3_5GatedDeltaNet(config, 0).cuda()
+    layer = copy.deepcopy(layer32).to(torch.bfloat16)
+    x = torch.randn(2, 33, 64, device = "cuda")
 
-    def run():
+    def run(layer = layer, x = x.bfloat16()):
         layer.zero_grad(set_to_none = True)
         xr = x.clone().requires_grad_(True)
         y = layer(xr)
         y.float().square().sum().backward()
         return y.detach(), xr.grad, layer.conv1d.weight.grad
 
+    oracle = run(layer32, x)
     ref = run()
     stats = dict(gcc.GDN_CAUSAL_CONV1D_STATS)
     gcc.patch_gdn_causal_conv1d()
     ours = run()
     assert gcc.GDN_CAUSAL_CONV1D_STATS["triton_fwd"] == stats["triton_fwd"] + 1
     assert gcc.GDN_CAUSAL_CONV1D_STATS["triton_bwd"] == stats["triton_bwd"] + 1
-    for o, r in zip(ours, ref):
-        assert _rel(o, r) < 2e-2
+    # Against fp32, not the bf16 torch path: SiLU on the fp32 accumulator differs from it by design.
+    for o, r, t in zip(ours, oracle, ref):
+        assert _rel(o, r) <= 2 * _rel(t, r) + 4e-3, (_rel(o, r), _rel(t, r))
     monkeypatch.setenv(gcc._KILL_SWITCH, "1")
     run()
     assert gcc.GDN_CAUSAL_CONV1D_STATS["triton_fwd"] == stats["triton_fwd"] + 1
@@ -797,6 +830,53 @@ def test_reverse_mixed_dtype_preactivation_does_not_overflow():
         assert torch.isfinite(gcc.causal_conv1d_reference(x, w, None, "silu")).all()
         ref = gcc._causal_conv1d_reference_seq_idx(x, w, None, "silu", seq_idx, pad_negative = True)
         assert torch.isfinite(ref).all()
+
+
+_FP32_SILU_SCRIPT = r"""
+import json, torch
+from unsloth_zoo.temporary_patches import gdn_causal_conv1d as gcc
+gcc._conv_launch = lambda name, kernel, grid, ptrs, ints, consts, num_warps, outs: kernel[grid](
+    *(ptrs + ints + consts), num_warps = num_warps,
+)
+out = {"file": gcc.__file__}
+# fp16 x and weights: the fp32 pre-activation -80000 does not fit fp16, SiLU of it is -0.
+x = torch.full((1, 32, 64), -40000.0, dtype = torch.float16)
+w = torch.zeros(64, 4, dtype = torch.float16)
+w[:, -1] = 2.0
+y = gcc._launch_fwd(x, w, None, "silu")
+dx, dw, _ = gcc._launch_bwd(x, w, None, torch.ones_like(x), "silu", True, True, False)
+out["nonfinite"] = [int((~torch.isfinite(t)).sum()) for t in (y, dx, dw)]
+# One live tap: the fp32 accumulator is exactly x * w, so SiLU on it then one cast is the whole
+# rule. fp16 only: the interpreter's bf16 store does not round to nearest.
+gen = torch.Generator().manual_seed(7301)
+x = (torch.randn(2, 40, 64, generator = gen) * 4).half()
+w = torch.zeros(64, 4, dtype = torch.float16)
+w[:, -1] = torch.randn(64, generator = gen).half()
+acc = x.float() * w[:, -1].float()
+want = (acc / (1 + torch.exp(-acc))).half()
+got = gcc._launch_fwd(x, w, None, "silu")
+out["mismatch"] = int((got != want).sum()) / got.numel()
+out["max_ulps"] = int((got.view(torch.int16).int() - want.view(torch.int16).int()).abs().max())
+print("RESULT " + json.dumps(out))
+"""
+
+
+def test_silu_runs_on_the_fp32_accumulator():
+    # causal-conv1d applies SiLU to the fp32 accumulator, then casts once. Rounding the accumulator
+    # to fp16 first turns a finite input into -inf, then NaN, in the output and both gradients.
+    pytest.importorskip("triton")
+    import json
+    import subprocess
+    import sys
+    env = dict(os.environ, TRITON_INTERPRET = "1", CUDA_VISIBLE_DEVICES = "", UNSLOTH_IS_PRESENT = "1")
+    proc = subprocess.run([sys.executable, "-c", _FP32_SILU_SCRIPT], env = env, capture_output = True, text = True)
+    assert proc.returncode == 0, proc.stderr[-4000:]
+    line = next(l for l in proc.stdout.splitlines() if l.startswith("RESULT "))
+    result = json.loads(line[len("RESULT "):])
+    assert result.pop("file") == gcc.__file__
+    assert result["nonfinite"] == [0, 0, 0], result
+    # fp32 sigmoid formulas may differ in the last bit; rounding the accumulator first misses ~25%.
+    assert result["mismatch"] < 0.01 and result["max_ulps"] <= 1, result
 
 
 def _kernels_func_layer(func):

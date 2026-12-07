@@ -21,7 +21,6 @@ resets the prefix and encoder caches, and torch.distributed ranks agree."""
 
 import multiprocessing
 import os
-import socket
 import types
 
 import pytest
@@ -431,9 +430,9 @@ def test_a_failed_prefix_cache_reset_sleeps(env):
 
 # (d) Under torch.distributed the ranks agree: keep awake only when every rank fits.
 def _free_port():
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
+    from _rendezvous_port import free_port
+
+    return free_port()
 
 
 def _rank_main(rank, port, private_cached, out):

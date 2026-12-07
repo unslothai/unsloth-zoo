@@ -27,7 +27,9 @@ seed, alike on replicas and after a resume, and never torch's single-threaded CP
 
 DTensor weights step their local shard; their noise index mixes in the shard's start, so replicas round alike and shards draw different noise.
 
-all-float32 moments step in float32: bfloat16 moments round to nearest, so at beta2 = 0.999 the variance never decays.
+Moments are float32: bfloat16 ones round 0.999 * v back to v, so the variance never decays. A checkpoint's float32
+moments survive load_state_dict's bfloat16 cast; bfloat16 ones (older checkpoints) are upcast at the next step.
+UNSLOTH_CPU_SR_BF16_MOMENTS=1 keeps bfloat16.
 
 UNSLOTH_BF16_STOCHASTIC_ROUNDING=0 keeps round to nearest (the switch the GPU route reads).
 """
@@ -118,13 +120,18 @@ def _same_layout(p, g):
 
 # Both step paths take float32 moments; callers check this before keeping them.
 FLOAT32_MOMENTS = True
+_MOMENT_KEYS = ("exp_avg", "exp_avg_sq", "max_exp_avg_sq")
+
+
+def _float32_moments():
+    value = os.environ.get("UNSLOTH_CPU_SR_BF16_MOMENTS", "0").strip().lower()
+    return value in ("", "0", "false", "no", "off")
 
 
 def _moment_dtype(state):
-    dtypes = {value.dtype for key in ("exp_avg", "exp_avg_sq", "max_exp_avg_sq")
-              if torch.is_tensor(value := state.get(key))}
+    dtypes = {value.dtype for key in _MOMENT_KEYS if torch.is_tensor(value := state.get(key))}
     if not dtypes:
-        return torch.bfloat16
+        return torch.float32 if _float32_moments() else torch.bfloat16
     return dtypes.pop() if len(dtypes) == 1 and dtypes <= {torch.bfloat16, torch.float32} else None
 
 
@@ -197,13 +204,82 @@ def _scratch(optimizer):
 def _init_state(optimizer, p, group):
     state = optimizer.state[p]
     if len(state) == 0:
-        # torch AdamW's own state layout: a checkpoint saved here resumes under torch's step and vice versa.
+        # torch AdamW's state keys: checkpoints load both ways (torch casts moments to the weight's dtype).
+        dtype = torch.float32 if _float32_moments() else p.dtype
         state["step"] = torch.zeros((), dtype = torch.float32)
-        state["exp_avg"] = torch.zeros_like(p, memory_format = torch.preserve_format)
-        state["exp_avg_sq"] = torch.zeros_like(p, memory_format = torch.preserve_format)
+        state["exp_avg"] = torch.zeros_like(p, dtype = dtype, memory_format = torch.preserve_format)
+        state["exp_avg_sq"] = torch.zeros_like(p, dtype = dtype, memory_format = torch.preserve_format)
         if group.get("amsgrad", False):
-            state["max_exp_avg_sq"] = torch.zeros_like(p, memory_format = torch.preserve_format)
+            state["max_exp_avg_sq"] = torch.zeros_like(p, dtype = dtype, memory_format = torch.preserve_format)
     return state
+
+
+def _upcast_moments(state):
+    for key in _MOMENT_KEYS:
+        value = state.get(key)
+        if torch.is_tensor(value) and value.dtype == torch.bfloat16:
+            state[key] = value.float()
+
+
+def _keep_float32_moments(optimizer, state_dict):
+    """load_state_dict pre-hook: torch rounds a CPU bfloat16 weight's float32 moments to bfloat16 (too late to upcast
+    later); note them, mapped to weights as torch maps them, for the post-hook."""
+    optimizer.__dict__.pop("_unsloth_cpu_sr_loaded_moments", None)
+    if not _float32_moments():
+        return None
+    saved_state, saved_groups = state_dict.get("state"), state_dict.get("param_groups")
+    if not isinstance(saved_state, dict) or not isinstance(saved_groups, (list, tuple)) \
+            or len(saved_groups) != len(optimizer.param_groups):
+        return None  # torch raises on the mismatch itself
+    kept = []
+    for saved_group, group in zip(saved_groups, optimizer.param_groups):
+        if len(saved_group.get("params", ())) != len(group["params"]):
+            return None
+        for key, p in zip(saved_group["params"], group["params"]):
+            state = saved_state.get(key)
+            if not isinstance(state, dict) or p.dtype != torch.bfloat16 or _local(p).device.type != "cpu":
+                continue
+            moments = {name: value for name in _MOMENT_KEYS
+                       if torch.is_tensor(value := state.get(name)) and value.dtype == torch.float32}
+            if moments:
+                kept.append((p, moments))
+    if kept:
+        optimizer.__dict__["_unsloth_cpu_sr_loaded_moments"] = kept
+    return None
+
+
+def _restore_float32_moments(optimizer):
+    """load_state_dict post-hook: the noted float32 moments replace torch's bfloat16 casts."""
+    kept = optimizer.__dict__.pop("_unsloth_cpu_sr_loaded_moments", None) or ()
+    for p, moments in kept:
+        state = optimizer.state.get(p)
+        if not state:
+            continue
+        for name, value in moments.items():
+            if torch.is_tensor(state.get(name)):
+                state[name] = value.to(device = p.device)
+
+
+def _leave_to_torch(optimizer, overflow):
+    """torch's AdamW steps a bfloat16 weight only with bfloat16 moments: hide the gradient on an overflowing step
+    (torch skips it anyway; returned to hand back), else cast the float32 moments to the weight's dtype."""
+    hidden = []
+    for group in optimizer.param_groups:
+        for p in group["params"]:
+            state = optimizer.state.get(p)
+            if p.grad is None or not state or p.dtype != torch.bfloat16:
+                continue
+            moments = [key for key in _MOMENT_KEYS if torch.is_tensor(state.get(key))
+                       and state[key].dtype == torch.float32]
+            if not moments:
+                continue
+            if overflow:
+                hidden.append((p, p.grad))
+                p.grad = None
+            else:
+                for key in moments:
+                    state[key] = state[key].to(p.dtype)
+    return hidden
 
 
 def _slice_size():
@@ -317,8 +393,14 @@ def enable_cpu_bf16_stochastic_rounding(optimizer, seed = 3407):
             with torch.enable_grad():
                 loss = closure()
         found_inf = getattr(self, "found_inf", None)  # set by GradScaler, which steps fused optimizers this way
-        if not cpu_bf16_stochastic_rounding_enabled() or (found_inf is not None and bool(found_inf.item())):
-            body()  # the closure already ran; an overflowing step is torch's to skip
+        overflow = found_inf is not None and bool(found_inf.item())
+        if not cpu_bf16_stochastic_rounding_enabled() or overflow:
+            hidden = _leave_to_torch(optimizer, overflow)
+            try:
+                body()  # the closure already ran; an overflowing step is torch's to skip
+            finally:
+                for p, grad in hidden:
+                    p.grad = grad
             return loss
         taken = []
         try:
@@ -326,6 +408,9 @@ def enable_cpu_bf16_stochastic_rounding(optimizer, seed = 3407):
                 params = [p for p in group["params"] if _tracked(p, optimizer.state.get(p, {}))]
                 if not params:
                     continue
+                if _float32_moments():
+                    for p in params:
+                        _upcast_moments(optimizer.state.get(p, {}))
                 # The native step takes one moment dtype per call.
                 for dtype in (torch.bfloat16, torch.float32):
                     same = [p for p in params if _moment_dtype(optimizer.state.get(p, {})) == dtype]
@@ -335,6 +420,7 @@ def enable_cpu_bf16_stochastic_rounding(optimizer, seed = 3407):
                 for p in params:
                     taken.append((p, p.grad))
                     p.grad = None  # torch's step skips weights without a gradient
+            _leave_to_torch(optimizer, False)
             body()  # the other weights
         finally:
             for p, grad in taken:
@@ -347,5 +433,10 @@ def enable_cpu_bf16_stochastic_rounding(optimizer, seed = 3407):
         step = torch.optim.Optimizer.profile_hook_step(step)
     # A bound method, as torch's LR schedulers re-wrap `optimizer.step.__func__`.
     optimizer.step = types.MethodType(functools.wraps(original)(step), optimizer)
+    if hasattr(optimizer, "register_load_state_dict_pre_hook") and \
+            hasattr(optimizer, "register_load_state_dict_post_hook"):
+        # A resume (Trainer loads the optimizer after creating it) keeps the checkpoint's float32 moments.
+        optimizer.register_load_state_dict_pre_hook(_keep_float32_moments)
+        optimizer.register_load_state_dict_post_hook(_restore_float32_moments)
     setattr(optimizer, _MARK, True)
     return True
