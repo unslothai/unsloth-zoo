@@ -588,12 +588,13 @@ def test_vlm_prompt_patch_matches_published_model_type_case_insensitively(monkey
         return "configured" if model_type in prompt_utils.MODEL_CONFIG else "text-only"
     _install_qwen_prompt_patch(monkeypatch, prompt_utils, loader,
                                apply_chat_template=original,
-                               MODEL_CONFIG={configured: object()})
+                               MODEL_CONFIG={configured: object(), "qwen4_exp": object()})
     rendered = prompt_utils.apply_chat_template(object(), {
         "model_type": "NemotronH_Nano_Omni_Reasoning_V3",
     }, "Transcribe this audio.", num_audios=1)
     assert rendered == "configured"
-    assert calls == [(configured, "Transcribe this audio.", 1)]
+    assert prompt_utils.apply_chat_template(object(), {"model_type": "qwen4_moe"}, "Describe it.") == "configured"
+    assert calls == [(configured, "Transcribe this audio.", 1), ("qwen4_exp", "Describe it.", 0)]
 
 
 def test_vlm_prompt_patch_places_counted_qwen3_omni_audio_before_text(monkeypatch):

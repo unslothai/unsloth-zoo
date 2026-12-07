@@ -772,6 +772,9 @@ def _install_single_bos_generate(llm):
     # LLMEngine (use_engine = True) has add_request / step, no generate.
     original = getattr(llm, "generate", None)
     if original is None or getattr(original, "_unsloth_single_bos", False): return llm
+    # AsyncLLM.generate (async generator taking prompt =): left as is.
+    if inspect.iscoroutinefunction(original) or inspect.isasyncgenfunction(original): return llm
+    from collections.abc import Sequence
     try:
         tokenizer = llm.get_tokenizer()
         bos = getattr(tokenizer, "bos_token", None)
@@ -790,17 +793,46 @@ def _install_single_bos_generate(llm):
             prompt["prompt"] = prompt["prompt"][len(bos):]
         return prompt
 
+    def _engine_adds_bos():
+        # Multimodal processors (Gemma 4 IT, PaliGemma) default add_special_tokens off: their template carries BOS.
+        try:
+            renderer = getattr(llm, "renderer", None)
+            if renderer is None: renderer = getattr(getattr(llm, "llm_engine", None), "renderer", None)
+            add = getattr(getattr(renderer, "default_cmpl_tok_params", None), "add_special_tokens", True)
+            return add if isinstance(add, bool) else True
+        except Exception:
+            return True
+
+    def _text(prompt):
+        if isinstance(prompt, dict): prompt = prompt.get("prompt")
+        return prompt if isinstance(prompt, str) else None
+
     @functools.wraps(original)
     def generate(prompts = None, *args, **kwargs):
         # add_special_tokens = False means vLLM adds no BOS, so the prompt's own must stay.
         tok_kwargs = kwargs.get("tokenization_kwargs") or {}
-        if prompts is not None and tok_kwargs.get("add_special_tokens", True) \
-                and os.environ.get("UNSLOTH_VLLM_SINGLE_BOS", "1") != "0":
-            if isinstance(prompts, (str, dict)):
-                prompts = _strip(prompts)
-            elif isinstance(prompts, (list, tuple)) and any(isinstance(x, (str, dict)) for x in prompts):
-                prompts = [_strip(x) for x in prompts]
-        return original(prompts, *args, **kwargs)
+        if prompts is None or os.environ.get("UNSLOTH_VLLM_SINGLE_BOS", "1") == "0" \
+                or not tok_kwargs.get("add_special_tokens", _engine_adds_bos()):
+            return original(prompts, *args, **kwargs)
+        if isinstance(prompts, (str, dict)):
+            before = [prompts]
+            prompts = _strip(prompts)
+            after = [prompts]
+        elif isinstance(prompts, Sequence) and not isinstance(prompts, (str, bytes)) \
+                and any(isinstance(x, (str, dict)) for x in prompts):
+            before = list(prompts)
+            prompts = after = [_strip(x) for x in before]
+        else:
+            return original(prompts, *args, **kwargs)
+        outputs = original(prompts, *args, **kwargs)
+        # RequestOutput.prompt: give the caller back its own text.
+        if isinstance(outputs, list) and len(outputs) == len(before):
+            for output, b, a in zip(outputs, before, after):
+                b, a = _text(b), _text(a)
+                if b is not None and b != a and getattr(output, "prompt", None) == a:
+                    try: output.prompt = b
+                    except Exception: pass
+        return outputs
 
     generate._unsloth_single_bos = True
     llm.generate = generate

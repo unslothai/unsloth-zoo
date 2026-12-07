@@ -73,7 +73,7 @@ def _identical(a, b, nan_payload_may_differ = False):
     _equal(a, b)
 
 
-def _plain_qwen4(width, dtype = mx.bfloat16, quantization = (4, 32), shared_gate = (8, 64), **config):
+def _plain_qwen4(width, dtype = mx.bfloat16, quantization = (4, 32), shared_gate = (8, 64), shared = None, router = (8, 64), down = None, **config):
     from mlx_vlm.models.qwen4_exp.language import Qwen4ExpSparseMoeBlock
     if fusion._plain_moe_kernels() is None:
         pytest.skip("plain MoE kernels require the supported M3 Metal runtime")
@@ -81,12 +81,13 @@ def _plain_qwen4(width, dtype = mx.bfloat16, quantization = (4, 32), shared_gate
     args = SimpleNamespace(hidden_size = 512, moe_intermediate_size = width, shared_expert_intermediate_size = width,
                            num_experts = 512, num_experts_per_tok = 10, norm_topk_prob = True)
     vars(args).update(config)
-    block = Qwen4ExpSparseMoeBlock(args)
-    block.set_dtype(dtype)
-    block.gate = block.gate.to_quantized(group_size = 64, bits = 8)
+    block = Qwen4ExpSparseMoeBlock(args); block.set_dtype(dtype)
+    if router is not None: block.gate = block.gate.to_quantized(group_size = router[1], bits = router[0])
     block.shared_expert_gate = block.shared_expert_gate.to_quantized(group_size = shared_gate[1], bits = shared_gate[0])
+    if shared is not None: nn.quantize(block.shared_expert, group_size = shared[1], bits = shared[0])
+    if down is not None: block.switch_mlp.down_proj = block.switch_mlp.down_proj.to_quantized(group_size = down[1], bits = down[0])
     nn.quantize(block, group_size = quantization[1], bits = quantization[0],
-                class_predicate = lambda _, m: hasattr(m, "to_quantized") and not isinstance(m, nn.QuantizedLinear))
+                class_predicate = lambda p, m: hasattr(m, "to_quantized") and not isinstance(m, nn.QuantizedLinear) and (router is not None or p != "gate"))
     block.eval(); block.freeze(); mx.eval(block.parameters())
     return block
 
@@ -269,23 +270,62 @@ def test_plain_moe_qwen4_refuses_changed_plan(change, rows, monkeypatch):
 
 
 @pytest.mark.parametrize("config", [{"num_experts": 192}, {"num_experts": 1152}, {"num_experts_per_tok": 32},
-                                    {"norm_topk_prob": False}, {"shared_expert_intermediate_size": 128},
-                                    {"hidden_size": 384}, {"hidden_size": 768}, {"training": True}, {"dtype": mx.float16}, {"quantization": (8, 32)},
-                                    {"quantization": (4, 64)}, {"shared_gate": (4, 64)}, {"shared_gate": (8, 32)}, {"router_dtype": mx.float32},
+                                    {"norm_topk_prob": False}, {"shared_expert_intermediate_size": 128}, {"hidden_size": 128},
+                                    {"shared_expert_intermediate_size": 384}, {"training": True}, {"dtype": mx.float16},
+                                    {"router_dtype": mx.float32}, {"router": None, "router_dtype": mx.float32},
+                                    *({"mismatch": m} for m in (("switch_mlp", 8, 32), ("switch_mlp", 4, 64), ("shared_expert", 8, 32), ("shared_expert", 4, 64))),
                                     *({"narrow": (m, p)} for m, p in (("switch_mlp", "up_proj"), ("shared_expert", "up_proj"), ("shared_expert", "down_proj")))])
 @pytest.mark.parametrize("rows", [1, 3])
 def test_plain_moe_qwen4_leaves_other_configs_native(config, rows):
     config = dict(config)
-    narrow, training, router_dtype = config.pop("narrow", None), config.pop("training", False), config.pop("router_dtype", None)
+    narrow, training, router_dtype, mismatch = config.pop("narrow", None), config.pop("training", False), config.pop("router_dtype", None), config.pop("mismatch", None)
     block = _plain_qwen4(256, **config)
-    if router_dtype: block.gate.scales, block.gate.biases = block.gate.scales.astype(router_dtype), block.gate.biases.astype(router_dtype)
+    if router_dtype and isinstance(block.gate, nn.QuantizedLinear): block.gate.scales, block.gate.biases = block.gate.scales.astype(router_dtype), block.gate.biases.astype(router_dtype)
+    elif router_dtype: block.gate.weight = block.gate.weight.astype(router_dtype)
+    if mismatch:
+        src = vlm.SwitchLinear(512, 256, 512, bias = False) if mismatch[0] == "switch_mlp" else nn.Linear(512, 256, bias = False)
+        src.set_dtype(mx.bfloat16); getattr(block, mismatch[0]).up_proj = src.to_quantized(bits = mismatch[1], group_size = mismatch[2]); block.eval(); block.freeze()
     if narrow:
         projection = getattr(getattr(block, narrow[0]), narrow[1])
         for name in ("weight", "scales", "biases"): projection[name] = projection[name][..., :1, :]
     if training: block.shared_expert.gate_proj.train()
-    mx.eval(block(mx.ones((1, 1, block.gate.weight.shape[1] * 32 // block.gate.bits), block.switch_mlp.gate_proj.scales.dtype)))
+    hidden = block.gate.weight.shape[1] * 32 // block.gate.bits if isinstance(block.gate, nn.QuantizedLinear) else block.gate.weight.shape[1]
+    mx.eval(block(mx.ones((1, 1, hidden), block.switch_mlp.gate_proj.scales.dtype)))
     with fusion.inference_scopes(block):
         assert fusion._plain_moe_plan(block, block._unsloth_moe_routed, rows) is None
+
+
+@pytest.mark.parametrize("spec", [dict(width = 256, hidden_size = 512, num_experts = 512, num_experts_per_tok = 10, quantization = (4, 64), shared = (8, 128), shared_gate = (8, 64), router = None),
+                                  dict(width = 256, hidden_size = 384, num_experts = 256, num_experts_per_tok = 8, quantization = (2, 32), shared = (6, 64), shared_gate = (3, 64), router = (4, 64)),
+                                  dict(width = 256, hidden_size = 2048, num_experts = 128, num_experts_per_tok = 4, quantization = (4, 64), down = (5, 64), shared = (8, 128), shared_gate = (6, 128), router = None)])
+@pytest.mark.parametrize("rows", [1, 3, 4, 8])
+def test_plain_moe_qwen4_mixed_precision_and_linear_router(spec, rows, monkeypatch):
+    from mlx_vlm.models.qwen4_exp.language import Qwen4ExpBatchInvariantForward
+    from unsloth_zoo.mlx.offload import OffloadSwitchGLU
+    block, x = _plain_qwen4(**spec), (mx.random.normal((1, rows, spec["hidden_size"])) * 2).astype(mx.bfloat16); x2 = -x
+    if spec["router"] is None and rows == 8:
+        k2 = 1024 if spec["hidden_size"] >= 16 * spec["num_experts"] else 128; w = mx.array(block.gate.weight)
+        w[:, 0] = 1; w[:, k2] = 1; w[:, 64] = (mx.arange(spec["num_experts"]) / spec["num_experts"]).astype(mx.bfloat16)
+        block.gate.weight = w; x2 = mx.zeros_like(x); x2[:, :, 0] = float(1 << 25); x2[:, :, 64] = 1.0; x2[:, :, k2] = -float(1 << 25)
+    elif spec["hidden_size"] == 384 and rows == 1:
+        g = block.shared_expert_gate; g.weight = mx.zeros_like(g.weight); g.scales = mx.ones_like(g.scales); g.biases = mx.ones_like(g.biases)
+        x2 = mx.zeros_like(x); x2[:, :, 0] = float(1 << 25); x2[:, :, 8] = 1.0; x2[:, :, 256] = -float(1 << 25)
+    ref = lambda t: block(t) if rows == 1 else Qwen4ExpBatchInvariantForward()._feed_forward(block, t); expected, expected2 = ref(x), ref(x2); mx.eval(x, x2, expected, expected2)
+    with fusion.inference_scopes(block):
+        experts = block._unsloth_moe_routed; call = lambda t, r: block(t) if rows == 1 else experts.verify(block, t, lambda: r)
+        out = call(x, expected); plan = experts.plain_plan if rows == 1 else experts.verify_plans[rows]
+        assert plan is not None and plan.verdict is True; _equal(out, expected)
+        calls = _counting_gather_qmm(monkeypatch); _equal(call(x2, expected2), expected2)
+        assert calls == [] and (rows == 1 or not bool(mx.array_equal(out[:, 0], out[:, -1]).item()))
+        if spec["router"] is None and rows == 3 and spec["num_experts"] == 512:
+            for mut in (lambda c: setattr(c.gate, "weight", mx.zeros_like(c.gate.weight)), lambda c: setattr(c.gate, "bias", mx.ones((spec["num_experts"],), mx.bfloat16)), lambda c: c.gate.train()):
+                clone = _plain_qwen4(**spec)
+                with fusion.inference_scopes(clone):
+                    _equal(clone._unsloth_moe_routed.verify(clone, x, lambda: expected), expected)
+                    cplan = clone._unsloth_moe_routed.verify_plans[rows]; assert cplan is not None and cplan.verdict is True
+                    mut(clone); assert cplan(clone, x, lambda: None) is None
+            off = _plain_qwen4(**spec); off.switch_mlp = OffloadSwitchGLU(off.switch_mlp, 2, spec["num_experts"])
+            with fusion.inference_scopes(off): assert "_unsloth_moe_routed" not in vars(off)
 
 
 @pytest.mark.parametrize("rows", [1, 3])
@@ -422,20 +462,22 @@ def test_plain_moe_qwen4_leaves_speculative_calls_native():
 
 
 @pytest.mark.parametrize("low", [0, 4])
-def test_verify_moe_qwen4_takes_fast_verify_blocks_unless_lanes_hold_them(low, monkeypatch):
+@pytest.mark.parametrize("targets", ["shared", "router"])
+def test_verify_moe_qwen4_takes_fast_verify_blocks_unless_lanes_hold_them(low, targets, monkeypatch):
     block = _plain_qwen4(256)
     inputs = {rows: mx.ones((1, rows, 512), mx.bfloat16) for rows in (3, 5)}
     references = {rows: mx.concatenate([block(x[:, i:i + 1]) for i in range(rows)], axis = 1) for rows, x in inputs.items()}
     mx.eval(references)
     monkeypatch.setattr(fusion, "_LANE_LOW_ROWS", low)
     with fusion.inference_scopes(block):
-        for p in (block.shared_expert.gate_proj, block.shared_expert.up_proj, block.shared_expert.down_proj):
+        for p in ((block.gate,) if targets == "router" else (block.shared_expert.gate_proj, block.shared_expert.up_proj, block.shared_expert.down_proj)):
             p._unsloth_lane_verify_scopes = 1
             p.__class__ = fusion._lane_module_class(type(p))
         experts = block._unsloth_moe_routed
         assert (fusion._plain_moe_plan(block, experts, 3) is not None) == bool(low)
         for rows in (3, 5):   # a plan admitted within the threshold is not reused past it
-            _equal(experts.verify(block, inputs[rows], lambda: references[rows]), references[rows])
+            out = experts.verify(block, inputs[rows], lambda: references[rows])
+            assert out is None if not (low and rows == 3) else _equal(out, references[rows]) is None
         assert [experts.verify_plans[rows] is not None for rows in (3, 5)] == [bool(low), False]
 
 
@@ -1583,6 +1625,22 @@ def test_verify_blocks_run_their_routed_experts_on_the_decode_kernels_bitwise(mo
         block.switch_mlp.down_proj.set_dtype(mx.bfloat16)
         block.eval().freeze()
         _identical(verifier._feed_forward(block, xs[0]), native()._feed_forward(block, xs[0]))
+
+
+def test_verify_blocks_leave_unnormalized_top_k_routing_to_mlx_vlm(monkeypatch):
+    from mlx_vlm.models.qwen3_5.speculative_verifier import Qwen3_5BatchInvariantForward as native
+    x = mx.random.normal((1, 5, 512)).astype(mx.bfloat16)
+    verifier = fusion._exact_verify_class(native, "qwen3_5", *(vars(native).get(name) for name in fusion._VERIFY_METHODS))()
+    monkeypatch.setattr(fusion, "_VERIFY_VERDICTS", {})
+    monkeypatch.setattr(fusion._VERIFY_STATE, "serving", True, raising = False)
+    # A normalized block of the same geometry admits the routed path first; its verdict must not carry over.
+    for normalize in (True, False):
+        block = _expert_block(vlm_qwen, (8, "affine", 64), mx.bfloat16)
+        block.norm_topk_prob = normalize
+        with fusion.fused_moe_routed_experts(block):
+            for _ in range(2):
+                _identical(verifier._feed_forward(block, x), native()._feed_forward(block, x))
+    assert fusion._VERIFY_VERDICTS and all(fusion._VERIFY_VERDICTS.values())
 
 
 def _fold_block(native, bits, group_size, dtype = mx.bfloat16):
