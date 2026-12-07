@@ -15059,7 +15059,8 @@ _PLE_FIELDS = ("weight", "scales", "biases")
 
 
 @functools.cache
-def _ple_lookup_kernel(window):
+def _ple_lookup_kernel(window, strided = False):
+    index = "n * HEADS + HEAD" if strided else "n"
     pick = "\n".join(f"else if (row < O{k + 1}) {{ w = w{k}; s = s{k}; b = b{k}; local = row - O{k}; }}"
                      for k in range(window - 1))
     last = window - 1
@@ -15069,7 +15070,7 @@ def _ple_lookup_kernel(window):
         output_names = ["packed", "scales", "biases"],
         source = f"""
             uint n = thread_position_in_grid.x;
-            int64_t row = idx[n];
+            int64_t row = idx[{index}];
             const device uint32_t* w = w{last}; const device T* s = s{last}; const device T* b = b{last};
             int64_t local = row - O{last};
             if (false) {{}}
@@ -15118,11 +15119,13 @@ def _ple_lookup_plan(ngram, table, bindings):
     return plan
 
 
-def _ple_lookup(table, heads, indices):
+def _ple_lookup(table, heads, indices, strided):
     shard, flat = table.shards[0], indices.reshape(-1, indices.shape[-1])
     words, groups, dtype, n = shard["weight"].shape[-1], shard["scales"].shape[-1], shard["scales"].dtype, flat.shape[0]
-    rows = [_ple_lookup_kernel(len(views) // 3)(
-        inputs = [flat[:, head], *views], template = [("T", dtype), ("WORDS", words), ("GROUPS", groups), *offsets],
+    rows = [_ple_lookup_kernel(len(views) // 3, strided)(
+        inputs = [flat if strided else flat[:, head], *views],
+        template = [("T", dtype), ("WORDS", words), ("GROUPS", groups), *offsets,
+                    *([("HEAD", head), ("HEADS", flat.shape[1])] if strided else [])],
         grid = (n, 1, 1), threadgroup = (min(n, 32), 1, 1),
         output_shapes = [(n, words), (n, groups), (n, groups)], output_dtypes = [mx.uint32, dtype, dtype])
         for head, (offsets, views) in enumerate(heads)]
@@ -15138,21 +15141,26 @@ def _ple_lookup_class(base):
     if base not in _PLE_LOOKUP_CLASSES:
 
         def __call__(self, indices):
-            heads, bindings, key = self.__dict__["_unsloth_ple_lookup"]
-            verdict = _PLE_LOOKUP_VERDICTS.get(key)
+            heads, bindings, layout = self.__dict__["_unsloth_ple_lookup"]
             # The lookup is a Metal kernel; a CPU stream keeps the stock gather and leaves the verdict open.
-            if (verdict is False or self.training or mlx_training_patches_active() or getattr(self, "fused", None) is not None
+            if (self.training or mlx_training_patches_active() or getattr(self, "fused", None) is not None
                     or not indices.size or indices.shape[-1] != len(heads) or mx.default_device() != mx.gpu
                     or not _bindings_intact(bindings)):
                 return base.__call__(self, indices)
+            strided = (indices.ndim == 3 and indices.shape[0] == 1 and 4 <= indices.shape[1] <= 8
+                       and getattr(_VERIFY_STATE, "serving", False))
+            key = layout, strided
+            verdict = _PLE_LOOKUP_VERDICTS.get(key)
+            if verdict is False:
+                return base.__call__(self, indices)
             if verdict:
-                return _ple_lookup(self, heads, indices)
-            # A layout's first lookup: its rows against the stock lookup's, bit for bit.
+                return _ple_lookup(self, heads, indices, strided)
+            # A specialization's first lookup checks the stock rows bit for bit.
             reference = base.__call__(self, indices)
             _staged_ready()
             mx.eval(reference)
             try:
-                candidate = _ple_lookup(self, heads, indices)
+                candidate = _ple_lookup(self, heads, indices, strided)
                 verdict = _settled(candidate.dtype == reference.dtype and candidate.shape == reference.shape
                                    and mx.array_equal(candidate.view(mx.uint8), reference.view(mx.uint8)).item())
             except Exception as error:  # a layout the kernel cannot compile for
@@ -15160,11 +15168,134 @@ def _ple_lookup_class(base):
                 verdict = False
             _PLE_LOOKUP_VERDICTS[key] = verdict
             if not verdict:
-                logger.warning("the GPU n-gram row lookup fails or differs from mlx-vlm's for a %s table; the stock lookup stays in use", key[0])
+                logger.warning("the GPU n-gram row lookup fails or differs from mlx-vlm's for a %s table; the stock lookup stays in use", layout[0])
             return reference
 
         _PLE_LOOKUP_CLASSES[base] = type(f"_GpuLookup{base.__name__}", (base,), {"__call__": __call__})
     return _PLE_LOOKUP_CLASSES[base]
+
+
+_PLE_HASH_CONTRACT = {_PLE_LANGUAGE: {
+    "Qwen4ExpNGramEmbedding.__call__": _PLE_LOOKUP_CONTRACT[_PLE_LANGUAGE]["Qwen4ExpNGramEmbedding.__call__"],
+    "Qwen4ExpNGramEmbedding._shift_right_ignore_eos": "a2b28afa27124109",
+}}
+_PLE_HASH_VERDICTS = {}
+_PLE_HASH_SOURCE = """
+    const uint i = thread_position_in_grid.x;
+    const uint batch = thread_position_in_grid.y;
+    auto token = [&](uint pos) -> long {
+        return pos < CTX ? prefix[batch * CTX + pos] : long(ids[batch * ROWS + pos - CTX]);
+    };
+    if (i < CTX + ROWS)
+        history[batch * (CTX + ROWS) + i] = token(i);
+    constexpr uint HEADS = CTX * PER;
+    if (i >= ROWS * HEADS) return;
+    const uint head = i % HEADS;
+    const uint at = CTX + i / HEADS;
+    ulong hash = ulong(token(at)) * ulong(multipliers[0]);
+    bool legal = true;
+    for (uint shift = 1; shift <= head / PER + 1; ++shift) {
+        const long previous = token(at - shift);
+        legal = legal && previous != EOS;
+        hash ^= ulong(legal ? previous : EOS) * ulong(multipliers[shift]);
+    }
+    const long size = sizes[head];
+    const long mod = as_type<long>(hash) % size;
+    indices[batch * ROWS * HEADS + i] = offsets[head] + mod + (mod < 0 ? size : 0);
+"""
+
+
+@functools.cache
+def _ple_hash_kernel():
+    return mx.fast.metal_kernel(
+        name = "unsloth_ple_history_hash", input_names = ["ids", "prefix", "multipliers", "sizes", "offsets"],
+        output_names = ["history", "indices"], source = _PLE_HASH_SOURCE)
+
+
+def _ple_hash_rows(module, ids, prefix):
+    batch, rows = ids.shape
+    ctx, per = module.context_len, module.heads_per_ngram
+    slots = max(rows * ctx * per, rows + ctx)
+    return _ple_hash_kernel()(
+        inputs = [ids, prefix, module.layer_multipliers, module.ngram_heads_vocab_sizes, module.ngram_heads_offsets],
+        template = [("CTX", ctx), ("PER", per), ("ROWS", rows), ("EOS", module.eos_token_id)],
+        grid = (-(-slots // 32) * 32, batch, 1), threadgroup = (32, 1, 1),
+        output_shapes = [(batch, rows + ctx), (batch, rows, ctx * per)],
+        output_dtypes = [mx.int64, mx.int64])
+
+
+class _PLEHashProbe:
+    def __init__(self, module, prefix):
+        self.module, self.prefix = module, prefix
+
+    def __getattr__(self, name):
+        return getattr(self.module, name)
+
+    def __getitem__(self, index):
+        return self.prefix
+
+    def update_window(self, index, history, width):
+        self.history = history
+
+    def ngram_embedding(self, indices):
+        self.indices = indices
+        return indices
+
+
+def _checked_ple_hash(base, module, ids, prefix):
+    key = (ids.shape, ids.dtype, module.context_len, module.heads_per_ngram, module.eos_token_id,
+           module.layer_multipliers.dtype, module.ngram_heads_vocab_sizes.dtype, module.ngram_heads_offsets.dtype)
+    verdict = _PLE_HASH_VERDICTS.get(key)
+    if verdict is False:
+        return None
+    first = verdict is None
+    if first:
+        if _SCOPED_MOE_TRACE.get():
+            return None
+        probe = _PLEHashProbe(module, prefix)
+        base.__call__(probe, ids, probe)
+        _staged_ready()
+        mx.eval(probe.history, probe.indices)
+    try:
+        history, indices = _ple_hash_rows(module, ids, prefix)
+        if not first or _settled(mx.array_equal(history, probe.history).item()
+                                 and mx.array_equal(indices, probe.indices).item()):
+            if first:
+                _PLE_HASH_VERDICTS[key] = True
+            return history, indices
+    except (RuntimeError, ValueError) as error:
+        _unless_failed_buffer(error)
+    _PLE_HASH_VERDICTS[key] = False
+    logger.warning("the GPU PLE history or hash does not match the stock n-gram path; using the stock path")
+    return None
+
+
+@functools.cache
+def _ple_hash_class(base):
+    from .utils import mlx_training_patches_active
+
+    def __call__(self, input_ids, cache):
+        active = vars(self).get("_unsloth_ple_hash")
+        if (active is None or self.training or mlx_training_patches_active() or self.ngram_embedding is not active[0]
+                or cache is None or input_ids.ndim != 2 or input_ids.shape[0] != 1 or not 4 <= input_ids.shape[1] <= 8
+                or not getattr(_VERIFY_STATE, "serving", False) or mx.default_device() != mx.gpu
+                or not _bindings_intact(active[1])):
+            return base.__call__(self, input_ids, cache)
+        ctx = self.context_len
+        prefix = cache[3]
+        if prefix is None:
+            prefix = mx.full((1, ctx), self.eos_token_id, mx.int64)
+        if prefix.shape != (1, ctx) or prefix.dtype != mx.int64:
+            return base.__call__(self, input_ids, cache)
+        result = _checked_ple_hash(base, self, input_ids, prefix)
+        if result is None:
+            return base.__call__(self, input_ids, cache)
+        history, indices = result
+        cache.update_window(3, history, ctx)
+        embeddings = self.ngram_embedding(indices)
+        return embeddings.reshape(*embeddings.shape[:-2], -1)
+
+    return type(f"_GpuHash{base.__name__}", (base,), {"__call__": __call__})
 
 
 @contextmanager
@@ -15176,7 +15307,7 @@ def resident_ple_lookup(model, *, _modules = None):
         with _PLE_LOOKUP_LOCK:
             language = sys.modules.get(_PLE_LANGUAGE)
             base, ngram_type = getattr(language, "ShardedEmbedding", None), getattr(language, "Qwen4ExpNGramEmbedding", None)
-            bindings = None
+            bindings, hashes = None, ()
             for _, ngram in _fusion_modules(model, _modules) if base is not None and mx.metal.is_available() else ():
                 table = getattr(ngram, "ngram_embedding", None) if isinstance(ngram, ngram_type) else None
                 if not isinstance(table, base):
@@ -15189,6 +15320,7 @@ def resident_ple_lookup(model, *, _modules = None):
                     continue
                 if bindings is None:
                     bindings = _first_resolved((_PLE_LOOKUP_CONTRACT, _PLE_LOOKUP_TRAINING_CONTRACT)) or ()
+                    hashes = _resolved_bindings(_PLE_HASH_CONTRACT) or ()
                 try:
                     plan = bindings and _ple_lookup_plan(ngram, table, bindings)
                 except Exception as error:  # a layout the plan cannot bind, such as row-strided shards
@@ -15203,12 +15335,24 @@ def resident_ple_lookup(model, *, _modules = None):
                 table.__class__ = _ple_lookup_class(base)
                 table._unsloth_ple_lookups = 1
                 changed.append(table)
+                if (hashes and type(ngram) is ngram_type and "_shift_right_ignore_eos" not in vars(ngram)
+                        and ngram.context_len > 0 and ngram.ngram_size == ngram.context_len + 1
+                        and ngram.heads_per_ngram > 0):
+                    cls = _ple_hash_class(ngram_type)
+                    vars(table)["_unsloth_ple_hash_owner"] = ngram, cls
+                    vars(ngram)["_unsloth_ple_hash"] = table, hashes
+                    ngram.__class__ = cls
         yield model
     finally:
         with _PLE_LOOKUP_LOCK:
             for table in reversed(changed):
                 table._unsloth_ple_lookups -= 1
                 if not table._unsloth_ple_lookups:
+                    if (owner := vars(table).pop("_unsloth_ple_hash_owner", None)) is not None:
+                        ngram, cls = owner
+                        if type(ngram) is cls:
+                            ngram.__class__ = cls.__base__
+                        vars(ngram).pop("_unsloth_ple_hash", None)
                     del table._unsloth_ple_lookups, table.__dict__["_unsloth_ple_lookup"]
                     table.__class__ = type(table).__base__
 
