@@ -90,15 +90,20 @@ def _compile_blocks(model, backend, dynamic):
 
 
 def _r3_step(model, forced, ids, grad):
+    """(logits, grads, changed selections of the forward). Counted before backward: a tile's checkpoint
+    recompute routes again, and whether a compiled backend recomputes depends on the backend and torch."""
+    rr._STATE.changed = None
     rr.record_routed_experts([_request(PROMPT, COMPLETION, forced.numpy())])
     if not grad:
         with torch.no_grad():
-            return model(input_ids = torch.tensor([ids])).logits, None
+            logits = model(input_ids = torch.tensor([ids])).logits
+        return logits, None, rr.routing_replay_stats()["changed_selections"]
     logits = model(input_ids = torch.tensor([ids])).logits
+    changed = rr.routing_replay_stats()["changed_selections"]
     logits.float().pow(2).mean().backward()
     grads = [p.grad.clone() for p in (model.model.embed_tokens.weight, model.model.layers[1].mlp.gate.weight)]
     model.zero_grad()
-    return logits.detach(), grads
+    return logits.detach(), grads, changed
 
 
 def _r3_run(forced, compiled, grad, backend = "eager", dynamic = False, steps = 2):
@@ -113,9 +118,7 @@ def _r3_run(forced, compiled, grad, backend = "eager", dynamic = False, steps = 
     counter = _compile_blocks(m, backend, dynamic) if compiled else None
     out = []
     for _ in range(steps):
-        rr._STATE.changed = None
-        logits, grads = _r3_step(m, forced, PROMPT + COMPLETION, grad)
-        out.append((logits, grads, rr.routing_replay_stats()["changed_selections"]))
+        out.append(_r3_step(m, forced, PROMPT + COMPLETION, grad))
     return out, counter
 
 
