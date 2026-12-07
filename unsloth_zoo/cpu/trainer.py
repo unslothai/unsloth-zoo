@@ -397,8 +397,7 @@ def _auto_cpu_gradient_checkpointing(model, training_args):
         ranks = max(1, int(os.environ.get("LOCAL_WORLD_SIZE", "1")))
     except ValueError:
         pass
-    # Not yet allocated at this point: a gradient (plus an autocast copy) at the weight's size and two fp32
-    # AdamW moments per trainable weight; full fine-tuning pays gigabytes here, LoRA next to nothing.
+    # Not yet allocated: a gradient plus autocast copy and two fp32 AdamW moments per trainable weight.
     states = 0
     for parameter in model.parameters():
         if parameter.requires_grad:
