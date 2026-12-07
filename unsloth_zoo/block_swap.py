@@ -3589,9 +3589,8 @@ def _text_config(config):
 # Measured 42 on Llama-3.1-8B 4-bit with Unsloth checkpointing, rounded up; a whole Qwen3-8B 4-bit LoRA step on a T4
 # (third step, state kept between steps included) measured 48-50.
 _ACTIVATION_BYTES_PER_TOKEN_HIDDEN = 48
-# On sm80+ attention backward runs flash kernels with extra workspaces (float32 dq accumulator, GQA-expanded dk / dv):
-# Qwen3-8B on L4 and A100, bf16 and fp16 alike, measured 62-66 B/token/hidden against the T4's 48-50, i.e. 16 more
-# per query channel (heads * head_dim).
+# sm80+ flash attention backward workspaces (fp32 dq, GQA-expanded dk / dv): Qwen3-8B on L4 / A100 measured 62-66
+# B/token/hidden vs the T4's 48-50.
 _FLASH_BACKWARD_BYTES_PER_QUERY_CHANNEL = 16
 
 
