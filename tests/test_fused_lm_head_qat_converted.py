@@ -98,3 +98,26 @@ def test_fused_ops_dequantize_quantized_weight():
         torch.testing.assert_close(got, want)
         torch.testing.assert_close(fl.fused_linear_logprobs(hidden, w, targets),
                                    fl.fused_linear_logprobs(hidden, dense, targets))
+
+
+@pytest.mark.parametrize("peft_lora", [False, True])
+def test_per_tensor_activation_scale_keeps_ignored_rows(peft_lora):
+    # A per-tensor activation scale reads every row, including ignored ones (the last row after the shift).
+    from torchao.quantization import Int8DynamicActivationInt8WeightConfig
+    from torchao.quantization.granularity import PerTensor
+
+    torch.manual_seed(0)
+    model = Toy()
+    quantize_(model, Int8DynamicActivationInt8WeightConfig(granularity = PerTensor()))
+    head = model.lm_head
+    if peft_lora:
+        peft = pytest.importorskip("peft")
+        model = peft.get_peft_model(model, peft.LoraConfig(r = 4, target_modules = ["lm_head"], init_lora_weights = False))
+        head = model.base_model.model.lm_head
+    hidden = torch.randn(2, 17, H)
+    hidden[:, -1] *= 50
+    labels = torch.randint(0, V, (2, 17))
+    with torch.no_grad():
+        loss = unsloth_fused_ce_loss(None, hidden, None, None, labels, torch_compile = False, lm_head_module = head)
+        ref = _stock_loss(head, hidden, labels)
+    torch.testing.assert_close(loss, ref, rtol = 1e-5, atol = 1e-5)

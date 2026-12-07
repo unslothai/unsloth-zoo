@@ -1030,6 +1030,9 @@ def _module_head_chunkable(lm_head, base, hidden_states, n_targets, scaling):
     # Only PEFT LoRA is row-wise/deterministic; LoHa/LoKr draw per forward; FSDP1 hides params.
     if not type(lm_head).__module__.startswith("peft.tuners.lora"):
         return False
+    # A quantized head's activation scale can read every row; a row subset would change it.
+    if quantized_head_weight(lm_head):
+        return False
     if getattr(lm_head, "_is_fsdp_managed_module", False) or next(lm_head.parameters(), None) is None:
         return False
     lora_dropouts = _lora_dropout_ids(lm_head)
@@ -1231,7 +1234,7 @@ def _module_head_ce_loss(lm_head, hidden_states, labels, mask, n_items, shift_la
     rows = hidden_states.shape[:-1]
     if _module_head_chunkable(lm_head, base, hidden_states, targets.numel(), scaling):
         return _module_head_chunked_ce(lm_head, base.out_features, hidden_states, targets, n_items, scaling, kwargs)
-    if (type(base) is torch.nn.Linear and targets.numel() == rows.numel()
+    if (type(base) is torch.nn.Linear and targets.numel() == rows.numel() and not quantized_head_weight(lm_head)
             and all(_lora_variants_rowwise(m, _ROW_INDEPENDENT_LORA_VARIANTS) for m in lm_head.modules())):
         # Row-wise head over a plain Linear: zero ignored inputs so a half precision overflow in
         # lora_A cannot reach backward as 0*inf; same shape keeps per-row adapter_names/dropout.
