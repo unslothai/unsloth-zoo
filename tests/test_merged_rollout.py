@@ -2028,7 +2028,7 @@ def test_rescaled_adapter_serves_the_folder(_saved_dir, _isolate, held):
 
 @pytest.mark.parametrize("held", [False, True])
 def test_replaced_adapter_parameter_serves_the_folder(_saved_dir, _isolate, held):
-    # A new Parameter starts at _version 0, like the one it replaces.
+    # The replacement carries the same _version as the one it replaces, so only its identity tells them apart.
     model, llm, vllm_model = _make_model()
     before = _snapshot(vllm_model)
     _save_adapter(model, _saved_dir)
@@ -2036,7 +2036,11 @@ def test_replaced_adapter_parameter_serves_the_folder(_saved_dir, _isolate, held
     assert isinstance(request, vllm_utils._SavedAdapterMergedRequest)
     m = _lora_modules(model)[0]
     old = m.lora_B["default"].weight
-    m.lora_B["default"].weight = nn.Parameter(torch.ones_like(old))
+    new = nn.Parameter(torch.ones_like(old))
+    # peft 0.19 initialises lora_B in place (_version 2), peft 0.22 does not (0): match whichever it is.
+    while new._version < old._version:
+        torch.autograd.graph.increment_version(new)
+    m.lora_B["default"].weight = new
     assert m.lora_B["default"].weight._version == old._version
     if not held:
         assert type(load_lora(model, _saved_dir)) is _isolate.LoRARequest
