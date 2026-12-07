@@ -425,6 +425,22 @@ def test_a_full_fine_tune_never_trains_integer_leaves():
     assert sorted(k for k, _ in tree_flatten(model.trainable_parameters())) == ["layers.0.bias", "layers.0.weight", "layers.1.weight"]
 
 
+def test_load_reads_weights_in_bounded_evals(tmp_path, monkeypatch):
+    from unsloth_zoo.mlx import loader
+
+    model = _lazy_model(tmp_path)
+    # Over the middle layer but under it plus the smallest: no chunk may hold both.
+    budget = sorted(side * side * 4 for side in _SIDES)[1] + _SMALLEST_LAYER // 2
+    monkeypatch.setattr(loader, "_EVAL_CHUNK_BYTES", budget)
+    chunks, real_eval = [], mx.eval
+    monkeypatch.setattr(mx, "eval", lambda *args: chunks.append([v.nbytes for _, v in tree_flatten(list(args))]) or real_eval(*args))
+    before = mx.get_active_memory()
+    _finish_load(model, None)
+    assert all(chunk and (len(chunk) == 1 or sum(chunk) <= budget) for chunk in chunks), chunks
+    assert sum(map(sum, chunks)) == _BYTES
+    assert mx.get_active_memory() - before >= _BYTES
+
+
 def test_unwalkable_weights_report_but_do_not_fail_the_load(tmp_path, capsys):
     model = _lazy_model(tmp_path)
 

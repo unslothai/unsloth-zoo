@@ -75,7 +75,8 @@ dependencies = [
     "numpy",
     "protobuf",
     "huggingface_hub>=0.34.0",
-    "hf_transfer",
+    # No win_arm64 wheel (Rust); zoo never enables it there.
+    "hf_transfer ; sys_platform != 'win32' or platform_machine != 'ARM64'",
     "pillow",
     "regex",
     "msgspec",
@@ -128,7 +129,8 @@ core = [
     "peft>=0.18.0,!=0.11.0",
     "protobuf",
     "huggingface_hub>=0.34.0",
-    "hf_transfer",
+    # No win_arm64 wheel (Rust); zoo never enables it there.
+    "hf_transfer ; sys_platform != 'win32' or platform_machine != 'ARM64'",
     "cut_cross_entropy ; python_version >= '3.10'",
     "pillow",
     "regex",

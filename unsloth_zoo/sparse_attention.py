@@ -250,6 +250,11 @@ def _not_failed(backend, q, k):
     return _failure_key(backend, q, k) not in _FAILED
 
 
+def _deterministic_dispatch():
+    """Automatic dispatch skips the atomic Triton index kernel; keyed on the flag so checkpoint recompute matches."""
+    return torch.are_deterministic_algorithms_enabled()
+
+
 def _order(q, k, backend = None, kv_len = None):
     forced = backend if backend in _BACKENDS else _forced_backend()
     if forced is not None:
@@ -618,6 +623,8 @@ def sparse_attn(q, kv, attn_sink, topk_idxs, softmax_scale, *, backend = None):
         _count("torch")
         return _connected_zeros(q, kv, attn_sink)
     order = _order(q, k, backend, kv.shape[1])
+    if len(order) > 1 and "triton" in order and _deterministic_dispatch():
+        order = tuple(b for b in order if b != "triton")   # automatic order only: a forced one has one entry
     if "flex" in order and not _flex_sink_ok(q, kv, attn_sink):
         order = tuple(b for b in order if b != "flex") or ("torch",)
     for i, backend in enumerate(order):
@@ -676,7 +683,10 @@ def sparse_attn_window(q, window_kv, compress_kv, compress_idxs, attn_sink, soft
             return out
         except Exception as error:
             _latch("gather", q, key, error)
-    if forced in (None, "triton") and _HAS_TRITON:
+    # The compressed slots go through the index kernel, whose backward is atomic.
+    has_prior = compress_idxs.shape[-1] > 0 and compress_kv.shape[1] > 0
+    if (forced == "triton" or (forced is None and not (
+            has_prior and _deterministic_dispatch()))) and _HAS_TRITON:
         from .sparse_mqa_kernel import sparse_mqa_window_attention, sparse_mqa_window_supported
         key = ("window", compress_idxs.shape[-1])
         if sparse_mqa_window_supported(q, window_kv) and (forced == "triton" or (
@@ -717,7 +727,7 @@ def sparse_gqa_attn(query, key, value, topk_idxs, softmax_scale, *, backend = No
     groups = hq // hk
     forced = backend if backend in _BACKENDS else _forced_backend()
     folded = query.new_empty((1, 1, groups, dk + dv))
-    kernel_fold = _gather_eligible(folded) or _triton_eligible(folded)
+    kernel_fold = _gather_eligible(folded) or (_triton_eligible(folded) and not _deterministic_dispatch())
     # Flex first where it compiles at the native head dims (QSA's 8 / 2 heads x 256 on G4: 4.1 ms and 0.17 GB vs
     # 36.2 ms and 0.44 GB for the [K | V] fold through the Triton kernel at 4k), the fold otherwise; flex stays out
     # of traced regions (it compiles flex_attention itself).
@@ -739,7 +749,9 @@ def sparse_gqa_attn(query, key, value, topk_idxs, softmax_scale, *, backend = No
     q = torch.cat([q, q.new_zeros((b * hk, s, groups, dv))], dim = -1)
     kv = torch.cat([key, value], dim = -1).reshape(b * hk, key.shape[2], dk + dv)
     sink = torch.full((groups,), float("-inf"), device = query.device, dtype = torch.float32)
-    if hk > 1 and backend != "torch" and forced in (None, "triton") and _triton_eligible(q, forced == "triton") and (
+    deterministic = forced is None and _deterministic_dispatch()
+    if hk > 1 and backend != "torch" and forced in (None, "triton") and not deterministic and _triton_eligible(
+            q, forced == "triton") and (
             forced == "triton" or _not_failed("triton", q, topk_idxs.shape[-1])):
         # The Triton kernel reads one index row per hk folded batches: no [b * hk, s, K] repeated copy kept for
         # backward (128 MB per layer at 4k tokens with K = 2051, hk = 2).
@@ -768,7 +780,7 @@ def sparse_gqa_fast_path(query, key, value):
         return True
     groups = query.shape[1] // key.shape[1]
     folded = query.new_empty((1, 1, groups, key.shape[-1] + value.shape[-1]))
-    if _gather_eligible(folded) or _triton_eligible(folded):
+    if _gather_eligible(folded) or (_triton_eligible(folded) and not _deterministic_dispatch()):
         return True
     # Same policy as sparse_gqa_attn: flex only outside traced regions.
     return (not torch.compiler.is_compiling() and _flex_eligible(query.transpose(1, 2), key.shape[2])

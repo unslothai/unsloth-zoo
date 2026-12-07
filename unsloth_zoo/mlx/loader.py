@@ -166,7 +166,7 @@ def _convert_mlx_dtype(model, target_dtype, model_type: str = "", default_dtype:
         if cast_pred(k) and mx.issubdtype(v.dtype, mx.floating) else v,
         model.parameters(),
     ))
-    mx.eval(_resident_parameters(model))
+    _eval_in_chunks(_resident_parameters(model))
 
 
 _OFFLOAD_CACHE_LIMIT = 1 << 30
@@ -2128,7 +2128,7 @@ def _load_mlx_lm_distributed(
                     tensor_group=tensor_group,
                     model_name=model_name,
                 )
-                mx.eval(model.parameters())
+                _eval_in_chunks(model.parameters())
                 mx.eval(mx.distributed.all_sum(mx.array(1.0), stream=mx.cpu))
                 if want_config:
                     return model, tokenizer, config
@@ -2196,7 +2196,7 @@ def _load_mlx_lm_distributed(
                 tensor_group=tensor_group,
                 model_name=model_name,
             )
-            mx.eval(model.parameters())
+            _eval_in_chunks(model.parameters())
 
             if pipeline_group is not None or tensor_group is not None:
                 mx.eval(mx.distributed.all_sum(mx.array(1.0), stream=mx.cpu))
@@ -4419,7 +4419,7 @@ def _settle_detached_vision(model, released, target_dtype=None, model_type="") -
             model[name] = child
         if target_dtype is not None:
             _convert_mlx_dtype(model, target_dtype, model_type=model_type)
-        mx.eval(_resident_parameters(model))
+        _eval_in_chunks(_resident_parameters(model))
         return 0
     processor = getattr(model, "_processor", None)
     for target in (model, processor, _get_processor_tokenizer(processor) if processor else None):
@@ -6336,7 +6336,7 @@ def _dequantize_selected_mlx_modules(model, predicate):
 
     if replacements:
         model.update_modules(tree_unflatten(replacements))
-        mx.eval(model.parameters())
+        _eval_in_chunks(model.parameters())
     return len(replacements)
 
 
@@ -9504,16 +9504,34 @@ def _resident_parameters(model):
     return [value for name, value in tree_flatten(model.parameters()) if not name.startswith(mapped)]
 
 
+_EVAL_CHUNK_BYTES = 256 << 20
+
+
+def _eval_in_chunks(tree):
+    """A GPU op over a weight still on disk spins in a fence kernel until the CPU stream has read everything queued
+    ahead of it, so one eval over a whole cold-cache model outlasts Apple's command-buffer watchdog."""
+    import mlx.core as mx
+    from mlx.utils import tree_flatten
+
+    chunk, size = [], 0
+    for _, value in tree_flatten(tree):
+        if chunk and size + value.nbytes > _EVAL_CHUNK_BYTES:
+            mx.eval(chunk)
+            chunk, size = [], 0
+        chunk.append(value)
+        size += value.nbytes
+    mx.eval(chunk)
+
+
 def _materialize_weights(model):
     """Left mapped, the first GPU kernel to touch a weight can stall long enough for Apple's watchdog to kill the process's queue."""
     if os.environ.get(_LAZY_WEIGHTS_ENV, "").strip().lower() in ("1", "true", "yes", "on"):
         return
-    import mlx.core as mx
 
     try:
-        mx.eval(_resident_parameters(model))
+        _eval_in_chunks(_resident_parameters(model))
     except Exception as error:
-        # Not fatal: the weights stay lazy, as before.
+        # Not fatal for an unreadable weight, which stays lazy; a Metal failure has already lost the GPU queue.
         print(f"Unsloth: Could not read {type(model).__name__} weights at load time: {error}")
 
 
@@ -10687,7 +10705,7 @@ class FastMLXModel:
                 _record_detached_quantization(model, detached_vision, quantization_spec, quant_predicate)
                 model._config = _with_packed_quantization(model, vlm_cfg)
                 _run_with_vlm_config_view(
-                    lambda: mx.eval(model.parameters()),
+                    lambda: _eval_in_chunks(model.parameters()),
                 )
             elif distributed_requested:
                 if text_only is False and not _is_vlm(config_data):
@@ -10734,7 +10752,7 @@ class FastMLXModel:
                     model, original_local_path or local_path, offload, target_dtype, max_seq_length,
                 )
                 if drop_vision and target_dtype is None:
-                    mx.eval(_resident_parameters(model))
+                    _eval_in_chunks(_resident_parameters(model))
 
             processor = _run_with_vlm_config_view(
                 _repair_degraded_vlm_processor,
@@ -10759,7 +10777,7 @@ class FastMLXModel:
                 )
             elif want_runtime_quant:
                 _run_with_vlm_config_view(
-                    lambda: mx.eval(model.parameters()),
+                    lambda: _eval_in_chunks(model.parameters()),
                 )
             _run_with_vlm_config_view(_fix_gemma3_text_rmsnorm_fp32, model)
 
@@ -10937,8 +10955,7 @@ class FastMLXModel:
             if target_dtype is not None:
                 _convert_mlx_dtype(model, target_dtype, model_type=model_type, default_dtype=dtype is None)
             elif want_runtime_quant:
-                import mlx.core as mx
-                mx.eval(model.parameters())
+                _eval_in_chunks(model.parameters())
             from .utils import normalize_mlx_chat_template
 
             tokenizer = normalize_mlx_chat_template(
@@ -10991,9 +11008,7 @@ class FastMLXModel:
             _patch_mlx_saving(model, tokenizer)
 
             if dequant_temp_dir is not None:
-                import mlx.core as mx
-
-                mx.eval(model.parameters())
+                _eval_in_chunks(model.parameters())
                 shutil.rmtree(dequant_temp_dir, ignore_errors=True)
             return _finish_load(model, tokenizer)
 

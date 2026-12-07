@@ -1151,6 +1151,18 @@ def patch_transformers_masks():
         compiled_create_causal_mask = compile_mask_builder(original_create_causal_mask)
         compiled_create_sliding_window_causal_mask = compile_mask_builder(original_create_sliding_window_causal_mask)
 
+    def _eager_mask_interface(args, kwargs):
+        # Marked interfaces (Inkling 2 BlockMask) run eagerly; compiling around them only graph-breaks.
+        config = kwargs.get("config", args[0] if args else None)
+        implementation = getattr(config, "_attn_implementation", None)
+        if not isinstance(implementation, str):
+            return False
+        try:
+            mask_interface = masking_utils.ALL_MASK_ATTENTION_FUNCTIONS[implementation]
+        except Exception:
+            return False
+        return getattr(mask_interface, "_unsloth_eager_mask_builder", False) is True
+
     def wrap(f, original, prepared_mask_shortcut = True, maskless_causal = False):
         # `input_embeds` <= 5.1 vs `inputs_embeds` 5.2+ (transformers#43916); `cache_position` gone in 5.9 (#45884): read the signature, not the version.
         try:
@@ -1202,6 +1214,8 @@ def patch_transformers_masks():
                     if mask is None:
                         CAUSAL_MASK_SKIP_STATS["skipped"] += 1
                     return mask
+            if not torch.compiler.is_compiling() and _eager_mask_interface(args, kwargs):
+                return original(*args, **kwargs)
             return f(*args, **kwargs)
         # Remote code (Nemotron-Labs-Diffusion's prefill) filters its arguments by inspect.signature(create_causal_mask).
         if signature is not None:
