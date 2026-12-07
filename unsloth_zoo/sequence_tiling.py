@@ -52,6 +52,15 @@ def current_tile():
 pass
 
 
+# Traced (unroll) tiles: (start, rows) as traced values, read at trace time by code that passes them to an op.
+_TRACED_TILE = [None]
+
+
+def traced_tile():
+    return _TRACED_TILE[0]
+pass
+
+
 def _run_in_tile(span, fn, *args):
     previous = _CURRENT_TILE[0]
     _CURRENT_TILE[0] = span
@@ -278,11 +287,15 @@ def tiled_call(fn, x, *token_args, n_tiles, needs_rng = True, output_contract = 
     main_buf = None
     tile_ndim = flat.dim()
 
+    traced_previous = _TRACED_TILE[0] if compiling else None
     for i, (start, length) in enumerate(bounds):
         x_tile = flat.narrow(dim, start, length)
         args = (x_tile,) + tuple(None if a is None else a.narrow(dim, start, length) for a in token_flat)
-        # Traced (unroll), a Python global would only be set at trace time.
+        # Traced (unroll), a Python global would only be set at trace time: the traced span goes to the
+        # tile's ops as graph values instead (set out here, a checkpointed body must not mutate globals).
         span = None if compiling else (start, rows)
+        if compiling:
+            _TRACED_TILE[0] = (start, rows)
         if grad:
             out = _checkpoint(fn, args, needs_rng, span)
         elif span is None:
@@ -324,6 +337,8 @@ def tiled_call(fn, x, *token_args, n_tiles, needs_rng = True, output_contract = 
                 pieces[j].append(o)
         pass
     pass
+    if compiling:
+        _TRACED_TILE[0] = traced_previous
 
     results = []
     for j, c in enumerate(contract):

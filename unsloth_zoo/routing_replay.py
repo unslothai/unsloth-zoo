@@ -114,9 +114,14 @@ _VLLM_WEIGHTS_PACKED = False
 # The top-k of the engine this process built with the patch; routes from any other engine (an
 # out-of-process server) keep their plain k columns and are read as ids only.
 _PACKED_TOP_K = None
+
+
 # Rollout weights further than this from the trainer's own weights over the same experts are not
 # this router's (a scaled or differently normalised vLLM router): those rows keep the trainer's.
-_WEIGHT_TOLERANCE = 0.1
+def _weight_tolerance():
+    # A literal: a float global traced with dynamic shapes is a graph input, which a checkpointed body (a tiled
+    # MoE block) cannot lift.
+    return 0.1
 
 
 def _pack_routed_weights(topk_ids, topk_weights):
@@ -1439,6 +1444,12 @@ def _expert_scale(module, num_experts):
 
 def _replay_scale(module):
     """The factor the router multiplies its top-k weights by (routed_scaling_factor), 1.0 when it has none."""
+    if torch.compiler.is_compiling():
+        # From its text: a float attribute traced with dynamic shapes is a graph input, which a checkpointed
+        # body (a tiled MoE block) cannot lift; a string is a guarded constant.
+        text = getattr(module, "_unsloth_replay_scale_text", None)
+        if text is not None:
+            return float(text)
     return float(getattr(module, "_unsloth_replay_scale", 1.0))
 
 
@@ -1480,7 +1491,7 @@ def _apply_rollout_weights(weights, rollout, valid, renorm, total = 1.0, expert_
         rollout = rollout.to(trainer.device, torch.float32)
         diff = rollout - trainer
         ok = valid & torch.isfinite(rollout).all(-1, keepdim = True)
-        ok = ok & (diff.abs() <= _WEIGHT_TOLERANCE).all(-1, keepdim = True)
+        ok = ok & (diff.abs() <= _weight_tolerance()).all(-1, keepdim = True)
         if renorm:
             normed = rollout if expert_factor is None else rollout / expert_factor.detach().to(rollout)
             ok = ok & ((normed.sum(-1, keepdim = True) - total).abs() <= 1e-2 * max(1.0, total))
@@ -1559,12 +1570,42 @@ def _count(name, amount = 1):
         _STATE.stats[name] += amount
 
 
+# The tile span a routing op got as arguments (a traced tile sets no Python global at run time).
+_OP_TILE = [None]
+
+
 def _current_tile():
     # Looked up, never imported: routing replay must not pull in the tiling engine.
     if torch.compiler.is_compiling():
         return None
+    if _OP_TILE[0] is not None:
+        return _OP_TILE[0]
     tiling = sys.modules.get("unsloth_zoo.sequence_tiling")
     return None if tiling is None else tiling.current_tile()
+
+
+def _traced_tile_args():
+    """(start, rows) of the tile being traced, as graph values for the routing ops; (-1, -1) outside one."""
+    tiling = sys.modules.get("unsloth_zoo.sequence_tiling")
+    span = None if tiling is None else getattr(tiling, "traced_tile", lambda: None)()
+    return (-1, -1) if span is None else span
+
+
+class _op_tile:
+    __slots__ = ("span", "previous")
+
+    def __init__(self, start, rows):
+        self.span = (int(start), int(rows)) if start >= 0 else None
+
+    def __enter__(self):
+        self.previous = _OP_TILE[0]
+        if self.span is not None:
+            _OP_TILE[0] = self.span
+        return self
+
+    def __exit__(self, *exc):
+        _OP_TILE[0] = self.previous
+        return False
 
 
 def _tile_rows(replay, weights, n):
@@ -1711,6 +1752,7 @@ def _router_hook(layer_index, compact = None):
                     if torch.allclose(scaled, weights2.float(), rtol = 2e-2, atol = 2e-3):
                         formula = name
                         module._unsloth_replay_scale = scale
+                        module._unsloth_replay_scale_text = repr(float(scale))
                         break
                 if formula is not None:
                     break
@@ -1830,16 +1872,19 @@ def _compiled_router_hook(module, args, output, where):
         weights2 = weights.reshape(ids2.shape)
     formula = module._unsloth_replay_formula
     x = args[0] if args and torch.is_tensor(args[0]) and args[0].is_floating_point() else None
+    tile_start, tile_rows = _traced_tile_args()
     layer_input = _STATE.layer_input
-    _STATE.layer_input = None
+    if tile_start == -1:
+        # A traced tile keeps it for the next tiles; a checkpointed tile body must not mutate globals.
+        _STATE.layer_input = None
     replays = isinstance(formula, str)
     forced, valid, rollout_weights, key = _ROUTE_OP(
-        ids2, None if x is None else x.detach(), layer_input, where, num_experts, replays,
+        ids2, None if x is None else x.detach(), layer_input, where, num_experts, replays, tile_start, tile_rows,
     )
     if not replays:
         # No formula for this router: natural routing, still counted as a loop visit and captured for R2.
         output = list(output)
-        output[ii] = _FINISH_OP(ids2, ids2, None, key, False).reshape(ids.shape)
+        output[ii] = _FINISH_OP(ids2, ids2, None, key, False, tile_start, tile_rows).reshape(ids.shape)
         return tuple(output)
     new_weights = _reweight(formula, module, logits2, forced)
     scale = _replay_scale(module)
@@ -1862,7 +1907,7 @@ def _compiled_router_hook(module, args, output, where):
     new_weights = new_weights.to(weights2.dtype)
     new_weights = torch.where(valid, new_weights, weights2)
     # Use the op's output (the routed ids), so a graph never drops the op.
-    routed = _FINISH_OP(forced.to(ids.dtype), ids2, weight_rows, key, True)
+    routed = _FINISH_OP(forced.to(ids.dtype), ids2, weight_rows, key, True, tile_start, tile_rows)
     if dense:
         new_weights = torch.zeros_like(scores2).scatter(-1, routed.long(), new_weights)
         new_weights = torch.where(valid, new_weights, scores2)
@@ -1874,8 +1919,13 @@ def _compiled_router_hook(module, args, output, where):
 
 def _route_impl(
     ids2: torch.Tensor, x: typing.Optional[torch.Tensor], layer_input: typing.Optional[torch.Tensor],
-    where: torch.Tensor, num_experts: int, replays: bool,
+    where: torch.Tensor, num_experts: int, replays: bool, tile_start: int = -1, tile_rows: int = -1,
 ) -> typing.Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    with _op_tile(tile_start, tile_rows):
+        return _route_in_tile(ids2, x, layer_input, where, num_experts, replays)
+
+
+def _route_in_tile(ids2, x, layer_input, where, num_experts, replays):
     layer_index, compact_index, compact_layers = where.tolist()
     key = layer_index
     if _STATE.passes > 1:
@@ -1896,7 +1946,7 @@ def _route_impl(
     )
 
 
-def _route_fake(ids2, x, layer_input, where, num_experts, replays):
+def _route_fake(ids2, x, layer_input, where, num_experts, replays, tile_start = -1, tile_rows = -1):
     return (
         *_natural_fake(ids2), ids2.new_empty(ids2.shape, dtype = torch.float32),
         torch.empty((), dtype = torch.int64, device = "cpu"),
@@ -1944,8 +1994,13 @@ def _replayed_routes(ids2, x, layer_input, layer_index, key, compact_index, comp
 
 def _finish_impl(
     routed: torch.Tensor, natural: torch.Tensor, weight_rows: typing.Optional[torch.Tensor],
-    key: torch.Tensor, count: bool,
+    key: torch.Tensor, count: bool, tile_start: int = -1, tile_rows: int = -1,
 ) -> torch.Tensor:
+    with _op_tile(tile_start, tile_rows):
+        return _finish_in_tile(routed, natural, weight_rows, key, count)
+
+
+def _finish_in_tile(routed, natural, weight_rows, key, count):
     if count:
         changed = (routed.long().sort(-1).values != natural.long().sort(-1).values).any(-1).sum()
         changed = torch.stack([changed, torch.zeros_like(changed) if weight_rows is None else weight_rows.to(changed)])
@@ -1955,7 +2010,7 @@ def _finish_impl(
     return routed.clone()
 
 
-def _finish_fake(routed, natural, weight_rows, key, count):
+def _finish_fake(routed, natural, weight_rows, key, count, tile_start = -1, tile_rows = -1):
     return torch.empty_like(routed)
 
 
