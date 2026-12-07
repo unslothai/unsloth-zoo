@@ -2627,6 +2627,9 @@ def patch_vllm_dense_single_lora():
     # Other vLLM signatures keep their own kernels.
     shrink_split_k = shrink_args == _DENSE_LORA_SHRINK_ARGS + ("split_k_reduction",)
     if (shrink_args != _DENSE_LORA_SHRINK_ARGS and not shrink_split_k) or expand_args != _DENSE_LORA_EXPAND_ARGS: return
+    # vLLM 0.16 passes num_active_loras as an int; the ops below take the later CPU tensor.
+    for fn in (original_shrink, original_expand):
+        if inspect.signature(fn).parameters["num_active_loras"].annotation not in (torch.Tensor, "torch.Tensor"): return
     try:
         from vllm.utils.torch_utils import direct_register_custom_op
     except ImportError:

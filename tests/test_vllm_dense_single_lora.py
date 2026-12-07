@@ -133,15 +133,16 @@ def test_dense_expand_float32_output_half_weights():
     torch.testing.assert_close(y, expected, atol = 2e-2, rtol = 2e-2)
 
 
-def _install_with_fake_vllm(monkeypatch, split_k):
+def _install_with_fake_vllm(monkeypatch, split_k, active_type = "torch.Tensor"):
     import sys, types
     calls, ops = [], {}
     names = vllm_utils._DENSE_LORA_SHRINK_ARGS + (("split_k_reduction",) if split_k else ())
+    names = tuple(f"num_active_loras: {active_type}" if n == "num_active_loras" else n for n in names)
     src = "def _lora_shrink(" + ", ".join(names) + "):\n    calls.append(('shrink', locals()))\n"
-    ns = {"calls": calls}
+    ns = {"calls": calls, "torch": torch}
     exec(src, ns)
     def _lora_expand(inputs, lora_b_weights, output_tensor, token_lora_mapping, token_indices_sorted_by_lora_ids,
-                     num_tokens_per_lora, lora_token_start_loc, lora_ids, no_lora_flag_cpu, num_active_loras,
+                     num_tokens_per_lora, lora_token_start_loc, lora_ids, no_lora_flag_cpu, num_active_loras: torch.Tensor,
                      offset_start = 0, add_inputs = False):
         calls.append(("expand", None))
     def direct_register_custom_op(op_name, op_func, mutates_args, fake_impl):
@@ -194,3 +195,8 @@ def test_overflow_on_row_without_lora_stays_zero():
     y = torch.zeros(2, 8, dtype = torch.float16)
     vllm_utils._dense_lora_expand(out, [torch.ones(1, 1, 8, 4, dtype = torch.float16)], y, mapping, flag, 0, True)
     assert torch.equal(y[0], torch.zeros(8, dtype = torch.float16))
+
+
+def test_int_num_active_loras_keeps_vllm_ops(monkeypatch):
+    _, ops = _install_with_fake_vllm(monkeypatch, False, active_type = "int")
+    assert ops == {}
