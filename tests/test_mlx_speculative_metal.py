@@ -2458,6 +2458,35 @@ def test_a_qwen4_verify_block_taped_and_fused_commits_what_stock_commits(qwen4, 
         monkeypatch.setattr(inference, "_verify_gdn_fits", lambda *args: fits.append(args) or fit(*args))
         lm(mx.array([[ids[0][24]]]), cache = _clone(cache))
         assert not fits and verify() and len(fits) == linear
+        # The fast single commit defers each replay with the caller's count; the next block folds it in.
+        next_block = mx.array([ids[0][26:31]])
+        warm, predecessor, _ = verify()
+        predecessor.commit([2])
+        next_logits = lm.speculative_verify_logits(next_block, warm, lambda x: x)[3]
+        folds, fold = [], inference._verify_gdn_folded_block
+        monkeypatch.setattr(inference, "_verify_gdn_folded_block", lambda *args, **kwargs: folds.append(args) or fold(*args, **kwargs))
+        for keep, expected in zip(keeps, native):
+            copied = _clone(cache)
+            deferred = {}
+            retained = mx.array([keep], mx.uint32)
+            with inference._defer_gdn_replay(deferred, retained):
+                hidden, _, tx, logits = inference._verify_with_lazy_replay(lm, block, copied, lambda x: x)
+                assert tx._unsloth_tapes and not any("_unsloth_tapes" in vars(entry) for entry in copied)
+                if keep:
+                    assert tx._unsloth_commit_single(keep)
+                else:
+                    tx.abort()
+            if keep == 2:
+                with inference._defer_gdn_replay(deferred):
+                    _, _, next_tx, folded = inference._verify_with_lazy_replay(lm, next_block, copied, lambda x: x)
+                    assert len(folds) == linear
+                    assert _bits(folded, next_logits)
+                    next_tx.abort()
+            if 0 < keep < width:
+                assert deferred and all(tape[3] is retained for tape in deferred.values())
+            inference._materialize_all_deferred(deferred)
+            assert not deferred and not tx.active
+            assert _same(expected, _state(SimpleNamespace(logits = logits, hidden_states = [hidden]), copied))
 
 
 def test_qwen4_decode_steps_run_gated_delta_on_the_fused_block_bit_for_bit(qwen4, monkeypatch, caplog):

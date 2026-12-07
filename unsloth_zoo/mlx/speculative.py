@@ -2360,17 +2360,20 @@ class SpeculativeEngine:
                     self.drafter.prefetch([None if row.finished else draft for row, draft in zip(rows, draft_rows)])
             # On the verify's stream: on another, the next verify would wait on a fence for the commit's writes.
             with mx.stream(self._stream), _defer_gdn_replay(deferred, retained):
-                try:
-                    transaction.validate([count + 1 for count in accepted])
-                except RuntimeError:
-                    if len(rows) > 1:
-                        raise
-                    # State the transaction has no record of (Inkling's short convolutions): undo, forward the accepted prefix again.
-                    transaction.abort()
-                    self._materialize_deferred()
-                    self.lm(inputs[:, : accepted[0] + 1], cache = self._cache, **self._position_kwargs())
-                else:
-                    transaction.commit([count + 1 for count in accepted])
+                prefix = [count + 1 for count in accepted]
+                fast_commit = getattr(transaction, "_unsloth_commit_single", None) if device_chain else None
+                if fast_commit is None or not fast_commit(prefix[0]):
+                    try:
+                        transaction.validate(prefix)
+                    except RuntimeError:
+                        if len(rows) > 1:
+                            raise
+                        # State the transaction has no record of (Inkling's short convolutions): undo, forward the accepted prefix again.
+                        transaction.abort()
+                        self._materialize_deferred()
+                        self.lm(inputs[:, : prefix[0]], cache = self._cache, **self._position_kwargs())
+                    else:
+                        transaction.commit(prefix)
                 if len(set(accepted)) > 1:
                     # A ragged commit grows BatchKVCache.left_padding in place, but qwen3_5 memoizes decode pads by that array's identity.
                     for entry in self._cache:
