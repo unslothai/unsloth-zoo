@@ -14893,6 +14893,11 @@ _PLE_LANGUAGE = "mlx_vlm.models.qwen4_exp.language"
 _PLE_LOOKUP_CONTRACT = {_PLE_LANGUAGE: {"ShardedEmbedding.__call__": "da51d8f347b76e88",
                                         # Each head's ids are its offset plus a remainder of its size.
                                         "Qwen4ExpNGramEmbedding.__call__": "9abc42a47687e91f"}}
+_PLE_LOOKUP_TRAINING_CONTRACT = {_PLE_LANGUAGE: {
+    **_PLE_LOOKUP_CONTRACT[_PLE_LANGUAGE],
+    "ShardedEmbedding.__call__": "c8c9453d1604423c",
+    "ShardedEmbedding.__call__._unsloth_native": _PLE_LOOKUP_CONTRACT[_PLE_LANGUAGE]["ShardedEmbedding.__call__"],
+}}
 _PLE_WINDOW = (31 - 4) // 3  # Metal's 31 buffer slots: three per shard, the ids and the three outputs
 _PLE_LOOKUP_LOCK = RLock()
 _PLE_LOOKUP_CLASSES = {}
@@ -14975,13 +14980,16 @@ def _ple_lookup(table, heads, indices):
 
 
 def _ple_lookup_class(base):
+    from .utils import mlx_training_patches_active
+
     if base not in _PLE_LOOKUP_CLASSES:
 
         def __call__(self, indices):
             heads, bindings, key = self.__dict__["_unsloth_ple_lookup"]
             verdict = _PLE_LOOKUP_VERDICTS.get(key)
             # The lookup is a Metal kernel; a CPU stream keeps the stock gather and leaves the verdict open.
-            if (verdict is False or not indices.size or indices.shape[-1] != len(heads) or mx.default_device() != mx.gpu
+            if (verdict is False or self.training or mlx_training_patches_active() or getattr(self, "fused", None) is not None
+                    or not indices.size or indices.shape[-1] != len(heads) or mx.default_device() != mx.gpu
                     or not _bindings_intact(bindings)):
                 return base.__call__(self, indices)
             if verdict:
@@ -15027,7 +15035,7 @@ def resident_ple_lookup(model, *, _modules = None):
                 if type(table) is not base:
                     continue
                 if bindings is None:
-                    bindings = _resolved_bindings(_PLE_LOOKUP_CONTRACT) or ()
+                    bindings = _first_resolved((_PLE_LOOKUP_CONTRACT, _PLE_LOOKUP_TRAINING_CONTRACT)) or ()
                 try:
                     plan = bindings and _ple_lookup_plan(ngram, table, bindings)
                 except Exception as error:  # a layout the plan cannot bind, such as row-strided shards
