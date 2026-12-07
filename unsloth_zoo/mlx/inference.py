@@ -8313,9 +8313,9 @@ def _taped_update(native, with_states):
     def gated_delta_update(q, k, v, a, b, A_log, dt_bias, state = None, mask = None, use_kernel = True,
                            state_steps = None, cache = None, cache_index = 1):
         tapes, length = getattr(_VERIFY_STATE, "tapes", None), q.shape[1]
-        # A two-step block's replay costs about what its one per-step state did, and stock commits an entry
-        # state of another batch size for rows retaining nothing.
-        if (tapes is None or cache is None or state is not None or state_steps is not None or length < 3
+        # A one-step block's only per-step state is its final one, and stock commits an entry state of another
+        # batch size for rows retaining nothing.
+        if (tapes is None or cache is None or state is not None or state_steps is not None or length < 2
                 or getattr(cache, "history_capacity", 0) != length
                 or getattr(cache[cache_index], "shape", q.shape)[0] != q.shape[0]):
             return native(q, k, v, a, b, A_log, dt_bias, state = state, mask = mask, use_kernel = use_kernel,
@@ -9071,7 +9071,7 @@ def _tree_attention(queries, keys, values, scale, tree):
 def _verify_gdn_fits(layer, inputs, mask, cache):
     """Whether the fused block can take this unmasked block, before its projections run."""
     length = inputs.shape[1]
-    return (3 <= length <= _VERIFY_GDN_MAX_ROWS and cache is not None
+    return (2 <= length <= _VERIFY_GDN_MAX_ROWS and cache is not None
             and getattr(cache, "history_capacity", 0) == length and _gdn_block_fits(layer, inputs, mask, cache))
 
 
@@ -13569,6 +13569,172 @@ def exact_ple_row_reads(model, *, _modules = None):
                         table.__class__ = type(table).__base__
 
 
+# mlx-vlm's resident sharded n-gram table reads its ids on the host at every lookup to pick shards, and a gather from a
+# whole shard ends the command buffer at MLX's per-buffer input cap. Each head's ids stay in its own run of shards, so
+# a kernel per head picks the row's shard on the GPU through views of the shards' first rows, which alias their buffers.
+_PLE_LANGUAGE = "mlx_vlm.models.qwen4_exp.language"
+_PLE_LOOKUP_CONTRACT = {_PLE_LANGUAGE: {"ShardedEmbedding.__call__": "da51d8f347b76e88",
+                                        # Each head's ids are its offset plus a remainder of its size.
+                                        "Qwen4ExpNGramEmbedding.__call__": "9abc42a47687e91f"}}
+_PLE_WINDOW = (31 - 4) // 3  # Metal's 31 buffer slots: three per shard, the ids and the three outputs
+_PLE_LOOKUP_LOCK = RLock()
+_PLE_LOOKUP_CLASSES = {}
+_PLE_LOOKUP_VERDICTS = {}
+_PLE_FIELDS = ("weight", "scales", "biases")
+
+
+@functools.cache
+def _ple_lookup_kernel(window):
+    pick = "\n".join(f"else if (row < O{k + 1}) {{ w = w{k}; s = s{k}; b = b{k}; local = row - O{k}; }}"
+                     for k in range(window - 1))
+    last = window - 1
+    return mx.fast.metal_kernel(
+        name = f"unsloth_ple_lookup_{window}",
+        input_names = ["idx", *(f"{name[0]}{k}" for name in _PLE_FIELDS for k in range(window))],
+        output_names = ["packed", "scales", "biases"],
+        source = f"""
+            uint n = thread_position_in_grid.x;
+            int64_t row = idx[n];
+            const device uint32_t* w = w{last}; const device T* s = s{last}; const device T* b = b{last};
+            int64_t local = row - O{last};
+            if (false) {{}}
+            {pick}
+            for (int j = 0; j < WORDS; ++j) packed[n * WORDS + j] = w[local * WORDS + j];
+            for (int g = 0; g < GROUPS; ++g) {{
+                scales[n * GROUPS + g] = s[local * GROUPS + g];
+                biases[n * GROUPS + g] = b[local * GROUPS + g];
+            }}
+        """)
+
+
+def _ple_bound_rows(a):
+    # MLX counts an input's own bytes toward its per-buffer cap, and binds one under eight elements as `constant`,
+    # which the kernel's `device` pointers cannot take. The kernel reads the shard past the view.
+    view = a[: max(1, -(-8 // a.shape[-1]))]
+    mx.eval(view)
+    address = lambda x: np.frombuffer(memoryview(x), np.uint8).ctypes.data  # refuses a strided array
+    return view if address(a) == address(view) else a
+
+
+def _ple_lookup_plan(ngram, table, bindings):
+    shards, offsets = table.shards, np.asarray(table.shard_offsets)
+    # Speculative decode swaps shards to a subclass that keeps the stock lookup.
+    stock = lambda shard: isinstance(shard, nn.QuantizedEmbedding) and type(shard).__call__ is nn.QuantizedEmbedding.__call__
+    layout = lambda shard: stock(shard) and (shard.mode, shard.bits, shard.group_size,
+                                             *(shard.get(name) is not None and (shard[name].dtype, shard[name].shape[1:]) for name in _PLE_FIELDS))
+    if offsets[-1] > np.iinfo(np.int32).max or not stock(shards[0]) or shards[0].mode != "affine" or shards[0].get("biases") is None or any(
+            layout(shard) != layout(shards[0]) for shard in shards):
+        return None
+    starts, sizes = np.asarray(ngram.ngram_heads_offsets), np.asarray(ngram.ngram_heads_vocab_sizes)
+    windows = (np.searchsorted(offsets, np.stack([starts, starts + sizes - 1], axis = 1), side = "right") - 1).tolist()
+    if any(last - first >= _PLE_WINDOW for first, last in windows):
+        return None
+    # Binding the views evaluates every shard, so the plan is kept while the table holds the same shards and arrays.
+    cached = table.__dict__.get("_unsloth_ple_plan")
+    if cached and len(cached[0]) == len(shards) and all(map(operator.is_, cached[0], shards)) and _bindings_intact(cached[1][1]):
+        return cached[1]
+    heads = [([(f"O{k}", offset) for k, offset in enumerate(offsets[first : last + 2].tolist())],
+              [_ple_bound_rows(shards[k][name]) for name in _PLE_FIELDS for k in range(first, last + 1)]) for first, last in windows]
+    # A shard or routing array replaced after this plan was built would leave the views reading the old one.
+    plan = heads, [*bindings, *((ngram, name, ngram[name]) for name in ("ngram_heads_offsets", "ngram_heads_vocab_sizes")),
+                   *((shard, name, shard[name]) for shard in shards for name in _PLE_FIELDS)], (
+        layout(shards[0]), *((tuple(offset for _, offset in names), tuple(view.shape for view in views)) for names, views in heads))
+    table.__dict__["_unsloth_ple_plan"] = tuple(shards), plan
+    return plan
+
+
+def _ple_lookup(table, heads, indices):
+    shard, flat = table.shards[0], indices.reshape(-1, indices.shape[-1])
+    words, groups, dtype, n = shard["weight"].shape[-1], shard["scales"].shape[-1], shard["scales"].dtype, flat.shape[0]
+    rows = [_ple_lookup_kernel(len(views) // 3)(
+        inputs = [flat[:, head], *views], template = [("T", dtype), ("WORDS", words), ("GROUPS", groups), *offsets],
+        grid = (n, 1, 1), threadgroup = (min(n, 32), 1, 1),
+        output_shapes = [(n, words), (n, groups), (n, groups)], output_dtypes = [mx.uint32, dtype, dtype])
+        for head, (offsets, views) in enumerate(heads)]
+    packed, scales, biases = (mx.stack(part, axis = 1).reshape(n * len(heads), -1) for part in zip(*rows))
+    values = mx.dequantize(packed, scales = scales, biases = biases, group_size = shard.group_size, bits = shard.bits, mode = shard.mode)
+    # The stock lookup scatter-adds rows into zeros, which turns -0.0 into +0.0.
+    return (mx.zeros(values.shape, values.dtype) + values).reshape(*indices.shape, table.dims)
+
+
+def _ple_lookup_class(base):
+    if base not in _PLE_LOOKUP_CLASSES:
+
+        def __call__(self, indices):
+            heads, bindings, key = self.__dict__["_unsloth_ple_lookup"]
+            verdict = _PLE_LOOKUP_VERDICTS.get(key)
+            # The lookup is a Metal kernel; a CPU stream keeps the stock gather and leaves the verdict open.
+            if (verdict is False or not indices.size or indices.shape[-1] != len(heads) or mx.default_device() != mx.gpu
+                    or not _bindings_intact(bindings)):
+                return base.__call__(self, indices)
+            if verdict:
+                return _ple_lookup(self, heads, indices)
+            # A layout's first lookup: its rows against the stock lookup's, bit for bit.
+            reference = base.__call__(self, indices)
+            _staged_ready()
+            mx.eval(reference)
+            try:
+                candidate = _ple_lookup(self, heads, indices)
+                verdict = _settled(candidate.dtype == reference.dtype and candidate.shape == reference.shape
+                                   and mx.array_equal(candidate.view(mx.uint8), reference.view(mx.uint8)).item())
+            except Exception as error:  # a layout the kernel cannot compile for
+                _unless_failed_buffer(error)
+                verdict = False
+            _PLE_LOOKUP_VERDICTS[key] = verdict
+            if not verdict:
+                logger.warning("the GPU n-gram row lookup fails or differs from mlx-vlm's for a %s table; the stock lookup stays in use", key[0])
+            return reference
+
+        _PLE_LOOKUP_CLASSES[base] = type(f"_GpuLookup{base.__name__}", (base,), {"__call__": __call__})
+    return _PLE_LOOKUP_CLASSES[base]
+
+
+@contextmanager
+def resident_ple_lookup(model, *, _modules = None):
+    """Look Qwen4-Exp's resident sharded n-gram rows up on the GPU, without the stock lookup's host read of the ids.
+    The same bytes are dequantized, so rows match the stock lookup bit for bit."""
+    changed = []
+    try:
+        with _PLE_LOOKUP_LOCK:
+            language = sys.modules.get(_PLE_LANGUAGE)
+            base, ngram_type = getattr(language, "ShardedEmbedding", None), getattr(language, "Qwen4ExpNGramEmbedding", None)
+            bindings = None
+            for _, ngram in _fusion_modules(model, _modules) if base is not None and mx.metal.is_available() else ():
+                table = getattr(ngram, "ngram_embedding", None) if isinstance(ngram, ngram_type) else None
+                if not isinstance(table, base):
+                    continue
+                if table.__dict__.get("_unsloth_ple_lookups"):
+                    table._unsloth_ple_lookups += 1
+                    changed.append(table)
+                    continue
+                if type(table) is not base:
+                    continue
+                if bindings is None:
+                    bindings = _resolved_bindings(_PLE_LOOKUP_CONTRACT) or ()
+                try:
+                    plan = bindings and _ple_lookup_plan(ngram, table, bindings)
+                except Exception as error:  # a layout the plan cannot bind, such as row-strided shards
+                    _unless_failed_buffer(error)
+                    plan = None
+                    if (key := ("plan", repr(error))) not in _PLE_LOOKUP_VERDICTS:
+                        _PLE_LOOKUP_VERDICTS[key] = False
+                        logger.warning("the GPU n-gram row lookup cannot bind a table (%s); the stock lookup stays in use", error)
+                if not plan:
+                    continue
+                table.__dict__["_unsloth_ple_lookup"] = plan
+                table.__class__ = _ple_lookup_class(base)
+                table._unsloth_ple_lookups = 1
+                changed.append(table)
+        yield model
+    finally:
+        with _PLE_LOOKUP_LOCK:
+            for table in reversed(changed):
+                table._unsloth_ple_lookups -= 1
+                if not table._unsloth_ple_lookups:
+                    del table._unsloth_ple_lookups, table.__dict__["_unsloth_ple_lookup"]
+                    table.__class__ = type(table).__base__
+
+
 # mlx-vlm's QSA caches drop every pooled indexer block on trim, so the indexer call after a speculative
 # rollback re-pools the whole context on each QSA layer.
 _QSA_LANGUAGE = "mlx_vlm.models.qwen4_exp.language"
@@ -14166,6 +14332,7 @@ INFERENCE_SCOPES = [
     InferenceScope(fused_verify_attention, serves = frozenset({"speculative"})),
     InferenceScope(fused_decode_attention),
     InferenceScope(exact_ple_row_reads),
+    InferenceScope(resident_ple_lookup),
     InferenceScope(exact_qsa_trim),
     InferenceScope(exact_padded_row_decode),
     InferenceScope(exact_dilated_depthwise_conv),
@@ -14324,7 +14491,7 @@ def _settle_verify_gdn(model, verifier, shapes):
     caches = sys.modules.get("mlx_vlm.models.cache")
     served = {id(layer) for _, owner in model.named_modules() if vars(owner).get("_unsloth_verify_scopes")
               for _, layer in owner.named_modules()}
-    transactions, widths = sys.modules.get("mlx_vlm.speculative.cache_state"), range(3, _VERIFY_GDN_MAX_ROWS + 1)
+    transactions, widths = sys.modules.get("mlx_vlm.speculative.cache_state"), range(2, _VERIFY_GDN_MAX_ROWS + 1)
     if caches is None or transactions is None or not hasattr(type(verifier), "_unsloth_verify_native"):
         return
     outer = getattr(_VERIFY_STATE, "serving", False), getattr(_VERIFY_STATE, "tapes", None)

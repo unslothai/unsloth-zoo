@@ -2,6 +2,7 @@
 
 import contextlib
 import copy
+import functools
 import importlib
 import itertools
 import json
@@ -1605,7 +1606,7 @@ def _verify_call(lm, cache, block):
     return run, lm(block, cache = run, speculative_verify = True, **_captured(lm))
 
 
-@pytest.mark.parametrize("width", [3, 5])
+@pytest.mark.parametrize("width", [2, 5])
 def test_a_taped_verify_block_commits_what_stock_commits_for_every_row(qwen_4bit, monkeypatch, width):
     from mlx_vlm.models.cache import make_prompt_cache
     from unsloth_zoo.mlx import inference
@@ -1636,7 +1637,7 @@ def test_a_taped_verify_block_commits_what_stock_commits_for_every_row(qwen_4bit
             out.gdn_states.commit(width + 1)
         out.gdn_states.commit(iter(keeps[0]))
         assert _same(native[0], _state(out, run))
-        run, out = _verify_call(lm, cache, block[:, :2])
+        run, out = _verify_call(lm, cache, block[:, :1])
         assert "_unsloth_tapes" not in vars(out.gdn_states)
         out.gdn_states.abort()
         assert all(_same(expected, _verified(lm, cache, block, keep)) for keep, expected in zip(keeps, native))
@@ -1795,13 +1796,13 @@ def test_warm_inference_builds_the_pipeline_a_verify_block_launches(qwen_4bit, q
     monkeypatch.setattr(model, "_unsloth_speculates", True, raising = False)
     inference.warm_inference(model)
     with inference.exact_speculative_verify(model):
-        widths = range(3, inference._VERIFY_GDN_MAX_ROWS + 1)
+        widths = range(2, inference._VERIFY_GDN_MAX_ROWS + 1)
         assert sorted(key[0] for key in inference._VERIFY_GDN_VERDICTS) == list(widths)
         assert all(inference._VERIFY_GDN_VERDICTS.values()) and set(launched) == warmed
         assert sorted((key[0], key[-2]) for key in inference._VERIFY_GDN_FOLDS) == [(a, b) for a in widths for b in widths]
         assert not any(key[-1] for key in inference._VERIFY_GDN_FOLDS)
         assert all(inference._VERIFY_GDN_FOLDS.values())
-        for width in (3, 8):
+        for width in (2, 3, 8):
             launched.clear()
             work = inference.first_use_work()
             _verified(model.language_model, cache, mx.array([ids[0][24 : 24 + width]]), 0)
@@ -1856,7 +1857,7 @@ def test_warm_inference_builds_the_pipeline_a_verify_block_launches(qwen_4bit, q
     inference.warm_inference(qwen4[0])
     assert {entry[-2:] for entry in launched} == {(True, True)}
     settled = {key[0]: verdict for key, verdict in inference._VERIFY_GDN_VERDICTS.items() if key[-2]}
-    assert sorted(settled) == list(range(3, inference._VERIFY_GDN_MAX_ROWS + 1)) and all(settled.values())
+    assert sorted(settled) == list(range(2, inference._VERIFY_GDN_MAX_ROWS + 1)) and all(settled.values())
 
 
 def test_the_fused_verify_block_takes_gpu_blocks_only(qwen_4bit):
@@ -1864,8 +1865,8 @@ def test_the_fused_verify_block_takes_gpu_blocks_only(qwen_4bit):
     model, _, _ = qwen_4bit
     lm = model.language_model
     layer = next(layer.linear_attn for layer in lm.model.layers if layer.is_linear)
-    cache = type("Window", (), {"history_capacity": 3, "__getitem__": lambda self, index: None})()
-    inputs = mx.zeros((1, 3, lm.args.hidden_size), mx.bfloat16)
+    cache = type("Window", (), {"history_capacity": 2, "__getitem__": lambda self, index: None})()
+    inputs = mx.zeros((1, 2, lm.args.hidden_size), mx.bfloat16)
     assert _verify_gdn_fits(layer, inputs, None, cache)
     device = mx.default_device()
     mx.set_default_device(mx.cpu)
@@ -1875,7 +1876,7 @@ def test_the_fused_verify_block_takes_gpu_blocks_only(qwen_4bit):
         mx.set_default_device(device)
 
 
-@pytest.mark.parametrize("length", [3, 9])
+@pytest.mark.parametrize("length", [2, 9])
 @pytest.mark.parametrize("gate", [None, "sigmoid", "silu"])  # Qwen3.5's, or qwen4_exp's L2 q/k norm with either gate
 def test_the_fused_verify_block_matches_the_verifiers_ops_with_grouped_value_heads(length, gate):
     import mlx.nn as nn
@@ -2357,6 +2358,75 @@ def test_qwen4_decode_steps_run_gated_delta_on_the_fused_block_bit_for_bit(qwen4
     with caplog.at_level("WARNING"), inference.exact_batch_invariant_decode(model):
         assert _same(native, decoded())
     assert list(inference._DECODE_GDN_VERDICTS.values()) == [False] and "fused gated-delta decode step differs" in caplog.text
+
+
+@pytest.mark.parametrize("parts", [4, 128, 129])  # releases split in 128, where most heads span the nine shards that fit
+def test_resident_ple_lookup_reads_the_stock_rows_on_the_gpu_bit_for_bit(qwen4, monkeypatch, parts):
+    import numpy as np
+    from mlx_vlm.models.cache import make_prompt_cache
+    from mlx_vlm.models.qwen4_exp import language
+    from unsloth_zoo.mlx import inference
+    from unsloth_zoo.mlx.generate import generation_mode
+    model, ids = qwen4 if parts == 4 else _qwen4_model(split_ngram_parts = parts)
+    ngram = next(module for _, module in model.language_model.named_modules() if isinstance(module, language.Qwen4ExpNGramEmbedding))
+    table, starts, sizes, lm = ngram.ngram_embedding, np.asarray(ngram.ngram_heads_offsets), np.asarray(ngram.ngram_heads_vocab_sizes), model.language_model
+    spans = np.diff(np.searchsorted(table.shard_offsets, np.stack([starts, starts + sizes - 1]), side = "right"), axis = 0)[0] + 1
+    assert spans.max() == {4: 2, 128: 9, 129: 10}[parts]
+    fits = spans.max() <= 9
+    # A later head's ids on both sides of a shard edge, the second row past it dequantizing to -0.0.
+    head, edge = next((h, e) for e in table.shard_offsets[1:-1] for h in range(1, len(starts)) if starts[h] < e < starts[h] + sizes[h])
+    shard = table.shards[table.shard_offsets.index(edge)]
+    for name in ("scales", "biases"):
+        monkeypatch.setitem(shard, name, mx.where(mx.arange(shard[name].shape[0])[:, None] == 1, -0.0, shard[name]))
+    rows = starts + np.random.default_rng(0).integers(0, sizes, (2, 3, len(starts)))
+    rows[0, :, head] = edge - 1, edge, edge + 1
+    rows[1, :2, spans.argmax()] = starts[spans.argmax()], starts[spans.argmax()] + sizes[spans.argmax()] - 1
+    def forward(width):
+        lm(mx.array([ids[0][:20]]), cache = (cache := make_prompt_cache(lm)))
+        return lm(mx.array([ids[0][20 : 20 + width]]), cache = cache).logits
+    native, lookups = [table(mx.array(rows)), *map(forward, (1, 5, 16))], Mock(wraps = inference._ple_lookup)
+    monkeypatch.setattr(inference, "_ple_lookup", lookups)
+    monkeypatch.setattr(inference, "_ple_bound_rows", bound := Mock(wraps = inference._ple_bound_rows))
+    with inference.singleton_quantized_decode(model), inference.resident_ple_lookup(model):
+        assert vars(shard).get("_unsloth_singleton_scopes") and all(map(_bits, native, [table(mx.array(rows)), *map(forward, (1, 5, 16))])) and lookups.call_count == 7 * fits
+        # A shard array or a pinned body replaced after entry takes the stock lookup.
+        for owner, name, value in ((shard, "weight", shard["weight"] + 0), (language.ShardedEmbedding, "__call__", functools.wraps(stock := language.ShardedEmbedding.__call__)(lambda *args: stock(*args)))):
+            with monkeypatch.context() as patch:
+                patch.setattr(owner, name, value)
+                assert _bits(table(mx.array(rows)), native[0]) and lookups.call_count == 7 * fits
+    built = bound.call_count
+    for call in (("batch",), ("batch", "speculative")):
+        with generation_mode(model, call = call):
+            assert _bits(table(mx.array(rows)), native[0])
+    assert bound.call_count == built and (built > 0) == fits
+    # A shard, then a shard array, then a routing array, replaced between entries rebuilds the plan.
+    with monkeypatch.context() as patch:
+        for i, (owner, key, value) in enumerate(((table, "shards", [copy.copy(other) if other is shard else other for other in table.shards]),
+                                                 (table.shards[0], "weight", table.shards[0]["weight"] + 0), (ngram, "ngram_heads_offsets", ngram.ngram_heads_offsets + 0))):
+            patch.setitem(owner, key, value)
+            with inference.resident_ple_lookup(model):
+                assert _bits(table(mx.array(rows)), native[0]) and lookups.call_count == (10 + i) * fits and bound.call_count == (2 + i) * built
+    with pytest.raises(KeyError), inference.resident_ple_lookup(model):
+        with inference.resident_ple_lookup(model):
+            pass
+        assert _bits(table(mx.array(rows)), native[0]) and lookups.call_count == 13 * fits
+        raise KeyError
+    assert type(table) is language.ShardedEmbedding
+
+
+@pytest.mark.parametrize("layout", ["strided", "dtypes", "tiny", "rows"])  # fail at binding, compiling (one-row shards bind constant scales), comparing
+def test_resident_ple_lookup_serves_the_stock_rows_of_a_layout_it_cannot_read(qwen4, monkeypatch, layout):
+    from unsloth_zoo.mlx import inference
+    model = _qwen4_model(heads_per_ngram = 2, ngram_vocab_size_base = 2, make_ngram_vocab_size_divisible_by = 1, split_ngram_parts = 17)[0] if layout == "tiny" else qwen4[0]
+    ngram = next(module for _, module in model.language_model.named_modules() if type(module).__name__ == "Qwen4ExpNGramEmbedding")
+    for shard, name, cast in [(shard, *patch) for shard in ngram.ngram_embedding.shards for patch in {"strided": [("weight", None)], "dtypes": [("scales", mx.float16), ("biases", mx.float32)]}.get(layout, [])]:
+        monkeypatch.setitem(shard, name, shard[name].astype(cast) if cast else mx.concatenate([shard[name]] * 2, axis = 1)[:, : shard[name].shape[1]])
+    native, gpu = ngram.ngram_embedding(rows := (ngram.ngram_heads_offsets + ngram.ngram_heads_vocab_sizes - 1)[None]), inference._ple_lookup
+    monkeypatch.setattr(inference, "_ple_lookup", lookups := Mock(wraps = (lambda *args: gpu(*args) + 1) if layout == "rows" else gpu))
+    monkeypatch.setattr(inference, "_PLE_LOOKUP_VERDICTS", {})
+    with inference.resident_ple_lookup(model):
+        assert _bits(ngram.ngram_embedding(rows), native) and _bits(ngram.ngram_embedding(rows), native)
+    assert lookups.call_count == (layout != "strided")
 
 
 @pytest.mark.parametrize("tensor_units", [False, True])

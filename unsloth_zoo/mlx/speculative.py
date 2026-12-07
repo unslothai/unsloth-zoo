@@ -3450,7 +3450,7 @@ def _warm_batched_verify(model, batch_size: int, max_width: int | None, fast_ver
 
 _WARM_ROUNDS_PROMPT = 64
 _WARM_DRAFT_CONTEXT_MAX = 4096
-_MIN_SIZED_TREE = 3   # two rows cannot fork, and the fused verify block starts at three
+_MIN_SIZED_TREE = 3   # two rows cannot fork
 
 
 def _verify_work(rows: int, tile: int, sparse: bool, tensor_units: bool, exact_rows: int) -> float:
