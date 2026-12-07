@@ -12117,7 +12117,10 @@ def _lane_rows(module, x, bindings, *, packed = False, prepared = None, draft_he
     """`module`'s projection of x on the lane kernel where `row_invariant_lane_projections` covers it, or None."""
     if (packed and module.__dict__.get("_repack_small_rows") and isinstance(x, mx.array)
             and x.ndim > 1 and x.shape[-1] and x.shape[-2] <= 8
-            and module._uses_small_rows(rows := x.size // x.shape[-1])):
+            and module._uses_small_rows(rows := x.size // x.shape[-1])
+            # Small-row readers match one-row calls only within tolerance: not under native or singleton scopes.
+            and not getattr(_LANE_STATE, "native", False)
+            and (rows == 1 or not module.__dict__.get("_unsloth_singleton_scopes"))):
         return module._small_row_forward(x, rows)
     if (getattr(_LANE_STATE, "native", False) or not draft_head and (
             not module.__dict__.get("_unsloth_lane_qmm") or
