@@ -1560,8 +1560,7 @@ def _count(name, amount = 1):
 
 
 def _current_tile():
-    # (start, rows) of the sequence tile running now (tiling_registry runs an MoE block once per row tile);
-    # None outside one. Looked up, never imported: routing replay must not pull in the tiling engine.
+    # Looked up, never imported: routing replay must not pull in the tiling engine.
     if torch.compiler.is_compiling():
         return None
     tiling = sys.modules.get("unsloth_zoo.sequence_tiling")
@@ -1569,8 +1568,7 @@ def _current_tile():
 
 
 def _tile_rows(replay, weights, n):
-    """The rows of the running tile from per-token replay rows (and rollout weights): a tiled MoE block
-    calls its router once per tile, on n of the forward's rows."""
+    """The running tile's rows of the replay (a tiled MoE block calls its router once per tile)."""
     span = _current_tile()
     if replay is None or span is None or n == replay.shape[0] \
             or span[1] != replay.shape[0] or span[0] + n > replay.shape[0]:
@@ -1595,7 +1593,6 @@ def _r2_put(key, routed):
             or span[0] + routed.shape[0] > total:
         _STATE.r2_capture[key] = routed.clone()
         return
-    # A tiled MoE block: assemble the forward's rows tile by tile.
     full = _STATE.r2_capture.get(key, None)
     if full is None or full.shape != (total, routed.shape[-1]):
         full = torch.full((total, routed.shape[-1]), -1, dtype = routed.dtype, device = routed.device)
@@ -1967,7 +1964,7 @@ def _visit_key(layer_index):
     visit = _STATE.visits.get(layer_index, 0)
     span = _current_tile()
     if span is not None and span[0] > 0 and visit > 0:
-        # A later tile of the same visit (a tiled MoE block calls its router once per tile).
+        # A later tile of the same visit.
         return (visit - 1) * (_STATE.num_layers or 0) + layer_index
     _STATE.visits[layer_index] = visit + 1
     return visit * (_STATE.num_layers or 0) + layer_index

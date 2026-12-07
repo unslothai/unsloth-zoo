@@ -43,8 +43,7 @@ def _torch_checkpoint_fn():
 pass
 
 
-# (start, rows) of the tile running now, in the flattened rows of the tiled input; None outside a tile.
-# Read by per-token state kept outside the tile (MoE routing replay); set eagerly, also in a tile's recompute.
+# (start, rows) of the running tile in the flattened rows, None outside one; also set in its recompute.
 _CURRENT_TILE = [None]
 
 

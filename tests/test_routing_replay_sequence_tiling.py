@@ -166,8 +166,7 @@ def test_r3_tiled_forward_and_grad_match_untiled(r3, checkpointing):
 
 
 def test_r3_tiled_no_decoder_checkpointing_survives_interleaved_forward(r3):
-    # Tiles checkpoint even without decoder checkpointing: a no-grad forward of other rows between the
-    # forward and its backward must not change the tiles' recompute.
+    # A no-grad forward between the forward and its backward must not change the tiles' recompute.
     prompt, completion = [5, 6, 7], [30, 31, 32, 33]
     ids = prompt + completion
     natural = _natural_ids(_model(), ids)
