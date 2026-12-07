@@ -780,7 +780,7 @@ def test_offloaded_experts_take_the_nax_expert_routes(tmp_path, monkeypatch, int
 
     if not nax.nax_available():
         # Stock gather_qmm stands in for both NAX kernels, so the scope logic also runs before M5.
-        def stand_in(x, w, scales, biases, indices, bits, token_rows = None):
+        def stand_in(x, w, scales, biases, indices, bits, token_rows = None, **kwargs):
             rows = x if token_rows is None else x[token_rows]
             return mx.gather_qmm(rows[:, None], w, scales, biases, rhs_indices = indices, transpose = True,
                                  group_size = x.shape[-1] // scales.shape[-1], bits = bits,
@@ -805,7 +805,7 @@ def test_offloaded_experts_take_the_nax_expert_routes(tmp_path, monkeypatch, int
     tables = []
     name = "int8_gather_qmm" if int8 else "sorted_gather_qmm"
     kernel = getattr(nax, name)
-    monkeypatch.setattr(nax, name, lambda *a: tables.append(a[1].shape[0]) or kernel(*a))
+    monkeypatch.setattr(nax, name, lambda *a, **kw: tables.append(a[1].shape[0]) or kernel(*a, **kw))
     monkeypatch.setattr(nax, "kernel_probe_passed", lambda *args: True)
     monkeypatch.setattr(nax, "_SORTED_GATHER_ROWS", {4: (4, 1000)})
     monkeypatch.setattr(nax, "_INT8_PREFILL_EXPERT_ROWS", {4: (4, 4)})

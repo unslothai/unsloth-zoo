@@ -112,6 +112,8 @@ def _pins_stay_in_their_test(monkeypatch):
     yield
     for state in pinned:
         state.pop(inference._FAST_VERIFY_PIN, None)
+        state.pop(inference._FAST_VERIFY_RETIRED, None)
+        state.pop(inference._FAST_VERIFY_CALLER, None)
 
 
 @pytest.fixture(scope = "module")
@@ -711,7 +713,7 @@ def test_each_verify_rows_kernel_has_its_own_probe_building_only_that_kernel(mon
     from unsloth_zoo.mlx import matmul
     probed = []
     monkeypatch.setattr(matmul, "_probe_qmv_rows", lambda *kernel: probed.append(kernel))
-    kernels = list(itertools.product((mx.bfloat16, mx.float16), (32, 64, 128), (4, 5, 6, 8)))
+    kernels = list(itertools.product((mx.bfloat16, mx.float16), (32, 64, 128), (2, 3, 4, 5, 6, 8)))
     keys = set()
     for kernel in kernels:
         key, function = matmul.qmv_rows_probe(*kernel)
@@ -719,7 +721,7 @@ def test_each_verify_rows_kernel_has_its_own_probe_building_only_that_kernel(mon
         getattr(matmul, function)()
         assert key.startswith(matmul.QMV_ROWS_PROBE_KEY + ":") and probed[-1] == kernel
     assert len(keys) == len(kernels) == len(probed)
-    for name in ("probe_qmv_rows_bfloat16_64_3", "probe_qmv_rows_float32_64_4", "probe_qmv_rows_float16_48_4"):
+    for name in ("probe_qmv_rows_bfloat16_64_7", "probe_qmv_rows_float32_64_4", "probe_qmv_rows_float16_48_4"):
         with pytest.raises(AttributeError):
             getattr(matmul, name)
 
@@ -1576,7 +1578,7 @@ def test_load_warms_the_tree_widths_of_a_target_whose_rows_match_their_paths(qwe
     S.warm_speculative_rounds(model)
     sized = drafter.tree_budget
     assert warmed == [(4, 4), (8, 8)] and not any(sized.samples.values())
-    assert (sized._prices is None) is inference.nax._nax_gpu()
+    assert (sized._prices is None) is inference._verify_nax_gpu()
     with _tree_mode(model, monkeypatch):
         controller = _script(("draft", 7))
         S.DraftController.__init__(controller, max_depth = drafter.trained_depth)
@@ -2074,7 +2076,7 @@ def test_pathsum_tree_budget_keeps_the_widths_that_match(pathsum_engine, monkeyp
     monkeypatch.setattr(S, "_warm_tree_transitions", transitions)
     monkeypatch.setattr(I, "_LANE_LOW_ROWS", cutoff)
     warm = Mock(lm = pathsum_engine.lm, _rows = [row], _stream = pathsum_engine._stream)
-    S._warm_trees(warm, drafter, lambda _: 1.0, I.nax._nax_gpu())
+    S._warm_trees(warm, drafter, lambda _: 1.0, I._verify_nax_gpu())
     transitions.assert_called_once_with(warm, (8,), sized)
     assert checked == ([4, 8, 16] if cutoff == 4 else [4, 16])
     assert {call.args[0].tree for call in warm._round.call_args_list} == {8}

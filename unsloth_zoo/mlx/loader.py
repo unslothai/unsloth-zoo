@@ -5049,7 +5049,11 @@ def _patch_mixed_precision_set_dtype(model):
     original_set_dtype = model.set_dtype
 
     def patched_set_dtype(self, dtype):
-        result = original_set_dtype(dtype)
+        repack = sys.modules.get(f"{__package__}.repack")
+        if repack is not None and repack._native_cast is not None and getattr(original_set_dtype, "__func__", None) is repack._native_cast:
+            result = repack._set_dtype(self, dtype)
+        else:
+            result = original_set_dtype(dtype)
 
         try:
             import mlx.core as mx
@@ -11224,6 +11228,10 @@ class FastMLXModel:
                     "Train the language tower only, or use use_dora=False."
                 )
 
+        # Fast Verify's packed projections are not LoRA bases: wrap the stock layouts.
+        repack = sys.modules.get(f"{__package__}.repack")
+        if repack is not None:
+            repack.restore_model(model)
         if is_vlm:
             # Decide, and refuse, before anything is modified.
             _vlm_group_lora(
