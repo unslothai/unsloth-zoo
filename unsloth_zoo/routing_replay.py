@@ -1165,21 +1165,7 @@ def _decoder_pre_hook(module, args, kwargs, parent_input_ids = (), moe_layers = 
         _STATE.visits = {}
     _STATE.record = None
     if torch.is_grad_enabled() and _uses_checkpointing(module):
-        if _STATE.recomputed:
-            _STATE.pending.clear()
-            _STATE.recomputed = False
-        _STATE.record = {}
-        _STATE.pending.append(_STATE.record)
-        _STATE.has_pending = True
-        if len(_STATE.pending) > _MAX_PENDING:
-            del _STATE.pending[:-_MAX_PENDING]
-            if not _STATE.warned_evicted:
-                _STATE.warned_evicted = True
-                warnings.warn(
-                    f"Unsloth: routing replay kept {_MAX_PENDING} checkpointed forwards without a backward; "
-                    "the oldest ones recompute with the trainer's own routing, so their gradients no longer "
-                    "match their forward. Run backward more often (fewer chunks per backward)."
-                )
+        _open_record()
     _STATE.r2_capture = _STATE.r2_meta = None
     use_r2 = False
     if _STATE.r2_on:
@@ -1204,6 +1190,30 @@ def _decoder_pre_hook(module, args, kwargs, parent_input_ids = (), moe_layers = 
         _STATE.r2_capture = {}
         _STATE.r2_meta = (input_ids.detach().to("cpu"), position_ids, attention_mask, r2_new)
     return None
+
+
+def _open_record():
+    if _STATE.recomputed:
+        _STATE.pending.clear()
+        _STATE.recomputed = False
+    _STATE.record = {}
+    _STATE.pending.append(_STATE.record)
+    _STATE.has_pending = True
+    if len(_STATE.pending) > _MAX_PENDING:
+        del _STATE.pending[:-_MAX_PENDING]
+        if not _STATE.warned_evicted:
+            _STATE.warned_evicted = True
+            warnings.warn(
+                f"Unsloth: routing replay kept {_MAX_PENDING} checkpointed forwards without a backward; "
+                "the oldest ones recompute with the trainer's own routing, so their gradients no longer "
+                "match their forward. Run backward more often (fewer chunks per backward)."
+            )
+
+
+def _open_tile_record():
+    # Tiles are checkpointed without decoder checkpointing too: their recompute needs this forward's routes.
+    if _STATE.record is None and _STATE.in_forward and torch.is_grad_enabled() and _current_tile() is not None:
+        _open_record()
 
 
 def _decoder_post_hook(module, args, output):
@@ -1635,6 +1645,7 @@ def _router_hook(layer_index, compact = None):
             weights2 = scores2.gather(-1, ids2.long())
         else:
             weights2 = weights.reshape(ids2.shape)
+        _open_tile_record()
         replay, current_weights = _tile_rows(replay, _STATE.current_weights, ids2.shape[0])
         record_key = _record_key(key)
         signature = None
@@ -1896,6 +1907,7 @@ def _route_fake(ids2, x, layer_input, where, num_experts, replays):
 
 
 def _replayed_routes(ids2, x, layer_input, layer_index, key, compact_index, compact_layers, num_experts):
+    _open_tile_record()
     replay, current_weights = _tile_rows(_STATE.current, _STATE.current_weights, ids2.shape[0])
     record_key = _record_key(key)
     row = key

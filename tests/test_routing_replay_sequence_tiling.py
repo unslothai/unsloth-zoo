@@ -28,7 +28,7 @@ transformers = pytest.importorskip("transformers")
 try:
     from transformers.models.qwen3_moe.modeling_qwen3_moe import Qwen3MoeTopKRouter  # noqa: F401
 except Exception:
-    pytest.skip("needs transformers >= 5 router modules", allow_module_level = True)
+    pytest.skip(reason = "needs transformers >= 5 router modules (Qwen3MoeTopKRouter)", allow_module_level = True)
 
 import unsloth_zoo.routing_replay as rr
 import unsloth_zoo.tiling_registry as tiling
@@ -160,6 +160,37 @@ def test_r3_tiled_forward_and_grad_match_untiled(r3, checkpointing):
     assert torch.equal(routed_plain[:-1].long(), want)
     assert torch.equal(routed_tiled[:-1].long(), want)
     assert replayed > 0
+    torch.testing.assert_close(logits_tiled, logits_plain, rtol = 1e-4, atol = 1e-5)
+    for a, b in zip(grads_tiled, grads_plain):
+        torch.testing.assert_close(a, b, rtol = 1e-4, atol = 1e-5)
+
+
+def test_r3_tiled_no_decoder_checkpointing_survives_interleaved_forward(r3):
+    # Tiles checkpoint even without decoder checkpointing: a no-grad forward of other rows between the
+    # forward and its backward must not change the tiles' recompute.
+    prompt, completion = [5, 6, 7], [30, 31, 32, 33]
+    ids = prompt + completion
+    natural = _natural_ids(_model(), ids)
+    forced = (natural + 3) % NUM_EXPERTS
+    forced[-1] = natural[-1]
+
+    def run(tiled):
+        m = _model()
+        m.train()
+        m.model.embed_tokens.weight.requires_grad_(True)
+        if tiled:
+            _tile(m)
+        rr.reset_routing_replay()
+        _install(m)
+        rr.record_routed_experts([_request(prompt, completion, forced.numpy())])
+        logits = m(input_ids = torch.tensor([ids])).logits
+        with torch.no_grad():
+            m(input_ids = torch.tensor([[9, 10, 11, 12, 13, 14]]))
+        logits.float().pow(2).mean().backward()
+        return logits.detach(), [p.grad.clone() for p in (m.model.embed_tokens.weight, m.model.layers[1].mlp.gate.weight)]
+
+    logits_plain, grads_plain = run(False)
+    logits_tiled, grads_tiled = run(True)
     torch.testing.assert_close(logits_tiled, logits_plain, rtol = 1e-4, atol = 1e-5)
     for a, b in zip(grads_tiled, grads_plain):
         torch.testing.assert_close(a, b, rtol = 1e-4, atol = 1e-5)
