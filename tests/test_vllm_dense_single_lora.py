@@ -182,3 +182,15 @@ def test_shrink_op_matches_each_vllm_signature(monkeypatch, split_k):
     if split_k:
         shrink(x, w, out, *meta[:1], *meta[1:5], *meta[6:], 1.0, split_k_reduction = "kernel")
         assert calls[-1][0] == "shrink" and calls[-1][1]["split_k_reduction"] == "kernel"
+
+
+def test_overflow_on_row_without_lora_stays_zero():
+    mapping, flag = torch.tensor([-1, 0]), torch.tensor([False])
+    x = torch.full((2, 64), 100.0, dtype = torch.float16)
+    out = torch.zeros(1, 2, 4)
+    vllm_utils._dense_lora_shrink(x, [torch.full((1, 1, 4, 64), 100.0, dtype = torch.float16)], out, mapping, flag, 1.0)
+    assert torch.equal(out[0, 0], torch.zeros(4))
+    out[0, 0] = float("nan")
+    y = torch.zeros(2, 8, dtype = torch.float16)
+    vllm_utils._dense_lora_expand(out, [torch.ones(1, 1, 8, 4, dtype = torch.float16)], y, mapping, flag, 0, True)
+    assert torch.equal(y[0], torch.zeros(8, dtype = torch.float16))

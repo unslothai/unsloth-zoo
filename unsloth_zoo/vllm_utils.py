@@ -2577,9 +2577,13 @@ pass
 def _dense_lora_shrink(inputs, lora_a_weights, output_tensor, token_lora_mapping, no_lora_flag_cpu, scaling):
     if inputs.size(0) == 0 or no_lora_flag_cpu.item(): return
     inputs = inputs.contiguous()
-    weights = (token_lora_mapping >= 0).unsqueeze(1).to(torch.float32) * scaling
+    # Select, not multiply: an fp16 product that overflows on a row without a LoRA must still give 0.
+    inactive = (token_lora_mapping < 0).unsqueeze(1)
+    scale = inputs.new_full((inputs.size(0), 1), scaling, dtype = torch.float32)
     for i, weight in enumerate(lora_a_weights):
-        torch.mul(torch.mm(inputs, _dense_lora_weight(weight).t()), weights, out = output_tensor[i])
+        out = output_tensor[i]
+        torch.mul(torch.mm(inputs, _dense_lora_weight(weight).t()), scale, out = out)
+        out.masked_fill_(inactive, 0)
 pass
 
 
@@ -2590,7 +2594,7 @@ def _dense_lora_expand(inputs, lora_b_weights, output_tensor, token_lora_mapping
     for i, weight in enumerate(lora_b_weights):
         weight = _dense_lora_weight(weight)
         size = weight.size(0)
-        x = (inputs[i] * mask).to(weight.dtype)
+        x = inputs[i].masked_fill(~mask, 0).to(weight.dtype)
         out = output_tensor[:, offset:offset + size]
         if add_inputs and out.dtype == weight.dtype:
             out.addmm_(x, weight.t())
