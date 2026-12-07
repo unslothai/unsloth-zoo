@@ -17,6 +17,7 @@
 """GGUF kernels: torch reference bitwise vs gguf-py, Triton dequant bitwise vs the reference, fused GEMV / GEMM /
 grouped GEMM vs an fp64 oracle, compile with no graph breaks, operand checks, kill switches."""
 
+import math
 import os
 
 import pytest
@@ -325,7 +326,12 @@ def test_gemv_vs_fp64_every_dtype(ggml_type, dtype):
         ref = x.double() @ w32.double().t()
         e_got = (got.double() - ref).abs().max().item()
         e_stock = (torch.nn.functional.linear(x, w32.to(dtype)).double() - ref).abs().max().item()
-        assert e_got <= e_stock + 2 * torch.finfo(dtype).eps * ref.abs().max().item(), (N, K, e_got, e_stock)
+        # Output rounding plus fp32 accumulation in another summation order (sqrt(K) eps32 sum|x||w|): rounding alone
+        # fails fp32 TQ2_0 on L4. A miscompiled layout is off by O(|ref|).
+        abs_dot = (x.double().abs() @ w32.double().abs().t()).max().item()
+        tol = (2 * torch.finfo(dtype).eps * ref.abs().max().item()
+               + math.sqrt(K) * torch.finfo(torch.float32).eps * abs_dot)
+        assert e_got <= e_stock + tol, (N, K, e_got, e_stock, tol)
 
 
 @cuda
