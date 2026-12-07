@@ -3147,7 +3147,7 @@ def _cache_layout(entries) -> tuple | None:
     for entry in entries:
         nested = getattr(entry, "caches", None)
         layout.append((
-            type(entry),
+            getattr(type(entry), "_unsloth_deferred_qsa_native", type(entry)),
             getattr(entry, "max_size", None),
             getattr(entry, "keep", None),
             # Batch extends keep the receiving row's codec, so rows must share it.

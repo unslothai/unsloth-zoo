@@ -11209,6 +11209,138 @@ def _dense_simd_fits(layer, x):
     return None
 
 
+class _PendingQSA(NamedTuple):
+    indexer: object
+    xs: list
+    positions: list
+    forward_linear: Callable
+    base_len: int
+    stream: object
+
+
+def _qsa_defer_eligible(indexer, x):
+    proj = indexer.index_qk_proj
+    key_start = indexer.n_heads * indexer.head_dim
+    key_width = indexer.kv_heads * indexer.head_dim
+    return (x.dtype in (mx.bfloat16, mx.float16)
+            and x.shape[-1] % 512 == 0 and key_start % 8 == 0 and key_width % 8 == 0
+            and isinstance(proj, nn.QuantizedLinear)
+            and (type(proj).__call__ is nn.QuantizedLinear.__call__ or type(proj).__call__ in _ONE_ROW_STOCK_CALLS)
+            and not proj.training and not proj.trainable_parameters()
+            and "bias" not in proj and "biases" in proj and proj.mode == "affine"
+            and proj.bits in (4, 8) and proj.group_size in (32, 64)
+            and proj.scales.dtype == x.dtype and proj.biases.dtype == x.dtype
+            and "_unsloth_lane_qmm" not in proj.__dict__ and indexer.kv_heads == 1
+            and proj.weight.shape[0] == key_start + key_width)
+
+
+@contextmanager
+def _on_stream(stream):
+    # mx.stream restores only the entering device's default stream, so a CPU reader would keep the GPU default replaced.
+    previous = mx.default_stream(stream.device)
+    try:
+        with mx.stream(stream):
+            yield
+    finally:
+        mx.set_default_stream(previous)
+
+
+def _flush_qsa_pending(cache):
+    pending = cache.__dict__.pop("_unsloth_qsa_pending", None)
+    base = getattr(type(cache), "_unsloth_deferred_qsa_native", None)
+    if base is not None:
+        cache.__class__ = base
+    if not pending:
+        return
+    indexer, xs, ps, forward_linear, base_len, stream = pending
+    # Project on the deferring decode step's stream, whichever stream reads the state.
+    with _on_stream(stream):
+        key_start = indexer.n_heads * indexer.head_dim
+        key_width = indexer.kv_heads * indexer.head_dim
+        proj = indexer.index_qk_proj
+        xcat = xs[0] if len(xs) == 1 else mx.concatenate(xs, axis = 1)
+        if _qsa_defer_eligible(indexer, xcat):
+            k_end = key_start + key_width
+            # Reshape to (-1, 1, D) so each row runs the same 1-row qmv kernel as eager decode for bitwise parity.
+            raw_keys = mx.quantized_matmul(
+                xcat.reshape(-1, 1, xcat.shape[-1]),
+                proj.weight[key_start:k_end][None],
+                proj.scales[key_start:k_end][None],
+                proj.biases[key_start:k_end][None],
+                transpose = True,
+                group_size = proj.group_size,
+                bits = proj.bits,
+                mode = proj.mode,
+            ).reshape(*xcat.shape[:2], key_width)
+        else:
+            raw_keys = mx.concatenate([forward_linear(proj, xi)[..., key_start:key_start + key_width] for xi in xs], axis = 1)
+        if len(ps) == 1:
+            pos = ps[0]
+        else:
+            max_ndim = max(p.ndim for p in ps)
+            if any(p.ndim != max_ndim for p in ps):
+                planes = next(p.shape[0] for p in ps if p.ndim == max_ndim)
+                ps = [mx.broadcast_to(p[None], (planes, *p.shape)) if p.ndim == 2 else p for p in ps]
+            pos = mx.concatenate(ps, axis = -1)
+        if "index_offset" in cache.__dict__:
+            cache.__dict__["index_offset"] = base_len
+        cache.update_indexer(raw_keys, pos)
+
+
+@functools.cache
+def _deferred_qsa_cache_class(base):
+    def _attr_prop(name):
+        def fget(self):
+            _flush_qsa_pending(self)
+            return getattr(self, name)
+
+        def fset(self, value):
+            _flush_qsa_pending(self)
+            setattr(self, name, value)
+
+        return property(fget, fset)
+
+    def _method(name):
+        def wrapped(self, *args, **kwargs):
+            _flush_qsa_pending(self)
+            return getattr(self, name)(*args, **kwargs)
+
+        return wrapped
+
+    def __copy__(self):
+        _flush_qsa_pending(self)
+        return copy.copy(self)
+
+    def __deepcopy__(self, memo):
+        _flush_qsa_pending(self)
+        return copy.deepcopy(self, memo)
+
+    ns = {
+        "_unsloth_deferred_qsa_native": base,
+        "index_keys": _attr_prop("index_keys"),
+        "index_position_ids": _attr_prop("index_position_ids"),
+        "__copy__": __copy__,
+        "__deepcopy__": __deepcopy__,
+    }
+    for name in ("update_indexer", "trim", "extract", "filter", "to_batch", "finalize",
+                 "prepare", "prefix_cache_restore", "clear_index_blocks"):
+        if hasattr(base, name):
+            ns[name] = _method(name)
+    if isinstance(getattr(base, "state", None), property):
+        def state_get(self):
+            _flush_qsa_pending(self)
+            return getattr(self, "state")
+
+        def state_set(self, value):
+            # Replacing cache state supersedes any unprojected dense-regime inputs.
+            self.__dict__.pop("_unsloth_qsa_pending", None)
+            self.__class__ = base
+            setattr(self, "state", value)
+
+        ns["state"] = property(state_get, state_set)
+    return type(f"_DeferredQSA{base.__name__}", (base,), ns)
+
+
 @functools.cache
 def _exact_verify_class(base, name, *cache_key):
     family = SPECULATIVE_FAMILIES[name]
@@ -11585,6 +11717,39 @@ def _exact_verify_class(base, name, *cache_key):
         # mlx-vlm verifies a sparse-regime block wider than two rows as ordered pairs. Its own selection branch takes the
         # whole block, each row scored, selected and attended as its decode step (one geometry for any row count).
         indexer, length = attention.indexer, x.shape[1] if x.ndim == 3 else 0
+        cache_base = getattr(type(cache), "_unsloth_deferred_qsa_native", type(cache))
+        if (length == 1 and getattr(_VERIFY_STATE, "serving", False)
+                and cache_base in (language.QSAKVCache, language.QSAQuantizedKVCache, language.BatchQSAKVCache)
+                and not (isinstance(mask, str) and mask == "left_padded_decode")
+                and not indexer.training and _verify_bindings_intact(attention_bindings)
+                and _qsa_defer_eligible(indexer, x)
+                and os.environ.get("UNSLOTH_MLX_DEFERRED_QSA_INDEXER", "1") != "0"):
+            pending = cache.__dict__.get("_unsloth_qsa_pending")
+            stream = mx.default_stream(mx.default_device())
+            if pending is not None and (pending.indexer is not indexer or pending.stream != stream):
+                _flush_qsa_pending(cache)
+                pending = None
+            if pending is None:
+                cur_k = cache.__dict__.get("index_keys")
+                base_len = (int(cache.__dict__["index_offset"]) if "index_offset" in cache.__dict__
+                            else (0 if cur_k is None else int(cur_k.shape[1])))
+                cur_len = base_len
+            else:
+                base_len, cur_len = pending.base_len, pending.base_len + len(pending.xs)
+            if (cur_len + 1) // indexer.compress_ratio <= indexer.block_topk:
+                pos = position_ids if position_ids is not None else indexer._default_position_ids(x.shape[0], cache.offset, 1)
+                if pending is None:
+                    cache.__dict__["_unsloth_qsa_pending"] = _PendingQSA(indexer, [x], [pos], self._linear, base_len, stream)
+                    cache.__class__ = _deferred_qsa_cache_class(cache_base)
+                else:
+                    pending.xs.append(x)
+                    pending.positions.append(pos)
+                # Advance index_offset eagerly for length queries; _flush_qsa_pending rewinds to base_len before update_indexer.
+                if "index_offset" in cache.__dict__:
+                    cache.__dict__["index_offset"] = cur_len + 1
+                return self._attention(attention, x, mask, cache, position_ids, None)
+        if "_unsloth_qsa_pending" in getattr(cache, "__dict__", ()):
+            _flush_qsa_pending(cache)
         past = getattr(cache, "index_offset", getattr(cache, "offset", 0))
         native = lambda c: base._qsa_attention(self, attention, x, c, position_ids, mask)
         # A single unquantized cache only: the twin below copies its own state, and a quantized one attends densely.

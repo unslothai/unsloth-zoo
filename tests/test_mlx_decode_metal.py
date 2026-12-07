@@ -1342,6 +1342,74 @@ def test_qsa_trim_keeps_the_blocks_a_repool_rebuilds_bitwise(cache, args, scopes
             _equal(a, b)
 
 
+def _deferred_qsa_lm(seed, hidden_size = 512):
+    mx.random.seed(seed)
+    cfg = Qwen4TextConfig(
+        model_type = "qwen4_exp", hidden_size = hidden_size, num_hidden_layers = 1, num_attention_heads = 2, num_key_value_heads = 1,
+        linear_num_value_heads = 1, linear_num_key_heads = 1, linear_key_head_dim = 16, linear_value_head_dim = 16,
+        linear_conv_kernel_dim = 4, num_experts = 2, num_experts_per_tok = 1, shared_expert_intermediate_size = 16,
+        moe_intermediate_size = 16, rms_norm_eps = 1e-6, vocab_size = 64, max_position_embeddings = 4096, head_dim = 64,
+        full_attention_interval = 1, indexer_n_heads = 2, indexer_head_dim = 32, indexer_budget = 16, rope_parameters = {
+            "type": "default", "mrope_section": [3, 3, 2], "rope_theta": 10000, "partial_rotary_factor": 0.25})
+    lm = qwen4.LanguageModel(cfg)
+    lm.set_dtype(mx.bfloat16)
+    attn = lm.model.layers[0].self_attn
+    attn.indexer.index_qk_proj = nn.QuantizedLinear.from_linear(attn.indexer.index_qk_proj, group_size = 32, bits = 4)
+    lm.eval()
+    return lm, attn
+
+
+@pytest.mark.parametrize("cache_cls, args, batch", [("QSAKVCache", {}, 1), ("BatchQSAKVCache", {"left_padding": [0, 0]}, 2)])
+def test_deferred_qsa_indexer_matches_stock_bitwise_across_flush_and_boundary(monkeypatch, cache_cls, args, batch):
+    lm, attention = _deferred_qsa_lm(19)
+    monkeypatch.setattr(cls := getattr(qwen4, cache_cls), "update_indexer", lambda *a, u = cls.update_indexer, d = (devices := []): d.append(mx.default_device()) or u(*a))
+    indexer, forward = attention.indexer, qwen4._QWEN4_BATCH_INVARIANT_FORWARD
+    steps = indexer.compress_ratio * (indexer.block_topk + 1) + 2
+    xs = [mx.random.normal((batch, 1, 512)).astype(mx.bfloat16) for _ in range(steps)]
+    pos_list = [mx.arange(batch, dtype = mx.int64)[:, None] * 100 + i if i == 0
+                else (mx.arange(4, dtype = mx.int64)[:, None, None] * 1000 + mx.arange(batch, dtype = mx.int64)[None, :, None] * 100 + i)
+                for i in range(steps)]
+    stock_cache, fast_cache = getattr(qwen4, cache_cls)(**args), getattr(qwen4, cache_cls)(**args)
+    stock_outs = [forward._qsa_attention(attention, x, stock_cache, pos, None) for x, pos in zip(xs, pos_list)]
+    monkeypatch.setattr(decode._VERIFY_STATE, "serving", True, raising = False)
+    with decode.exact_batch_invariant_decode(lm):
+        fast_outs = [forward._qsa_attention(attention, x, fast_cache, pos, None) for x, pos in zip(xs[:3], pos_list[:3])]
+        with mx.stream(mx.cpu): assert "_unsloth_qsa_pending" in fast_cache.__dict__ and fast_cache.index_position_ids is not None and all(d == mx.gpu for d in devices)
+        assert "_unsloth_qsa_pending" not in fast_cache.__dict__ and type(fast_cache) is getattr(qwen4, cache_cls)
+        fast_outs += [forward._qsa_attention(attention, x, fast_cache, pos, None) for x, pos in zip(xs[3:], pos_list[3:])]
+    for a, b in zip(stock_outs + [stock_cache.index_keys, stock_cache.index_position_ids], fast_outs + [fast_cache.index_keys, fast_cache.index_position_ids]):
+        _equal(a, b)
+    g0 = mx.default_stream(mx.gpu)
+    with decode.exact_batch_invariant_decode(lm):  # each stream's steps flush on that stream, leaving the reader's defaults alone
+        with mx.stream(mx.new_stream(mx.gpu)): devices.clear(); forward._qsa_attention(attention, xs[0], c := getattr(qwen4, cache_cls)(**args), pos_list[0], None)
+        with mx.stream(mx.cpu):
+            assert forward._qsa_attention(attention, xs[1], c, pos_list[1], None) is not None and devices == [mx.gpu] and mx.default_stream(mx.gpu) == g0
+            assert c.index_keys is not None and devices == [mx.gpu, mx.cpu]
+
+
+def test_deferred_qsa_flushes_before_prepare_and_keeps_the_cache_layout(monkeypatch):
+    from unsloth_zoo.mlx.generate import _cache_layout
+    lm, attention, cache, fwd = *_deferred_qsa_lm(23), qwen4.BatchQSAKVCache([0]), qwen4._QWEN4_BATCH_INVARIANT_FORWARD
+    monkeypatch.setattr(decode._VERIFY_STATE, "serving", True, raising = False)
+    with decode.exact_batch_invariant_decode(lm):
+        fwd._qsa_attention(attention, mx.random.normal((1, 1, 512)).astype(mx.bfloat16), cache, None, None)
+        assert "_unsloth_qsa_pending" in cache.__dict__ and _cache_layout([cache]) == _cache_layout([qwen4.BatchQSAKVCache([0])])
+        cache.prepare(lengths = [1])
+        assert "_unsloth_qsa_pending" not in cache.__dict__
+        lm.set_dtype(mx.float32)
+        c32_s, c32_f, x32 = qwen4.BatchQSAKVCache([0, 0]), qwen4.BatchQSAKVCache([0, 0]), mx.random.normal((2, 1, 512)).astype(mx.float32)
+        fwd._qsa_attention(attention, x32, c32_f, None, None)
+        assert "_unsloth_qsa_pending" not in c32_f.__dict__
+        monkeypatch.setenv("UNSLOTH_MLX_DEFERRED_QSA_INDEXER", "0")
+        fwd._qsa_attention(attention, x32, c32_s, None, None)
+    _equal(c32_f.index_keys, c32_s.index_keys)
+    lm64, attn64, c64 = *_deferred_qsa_lm(29, hidden_size = 64), qwen4.BatchQSAKVCache([0, 0])
+    monkeypatch.delenv("UNSLOTH_MLX_DEFERRED_QSA_INDEXER", raising = False)
+    with decode.exact_batch_invariant_decode(lm64):
+        fwd._qsa_attention(attn64, mx.random.normal((2, 1, 64)).astype(mx.bfloat16), c64, None, None)
+        assert "_unsloth_qsa_pending" not in c64.__dict__
+
+
 def test_qsa_trim_scope_leaves_other_models_drifted_bodies_and_foreign_bindings(monkeypatch):
     attention, stock = _qsa_attention(), qwen4.QSAKVCache.trim
     monkeypatch.setattr(qwen4.QSAKVCache, "trim", stock)
