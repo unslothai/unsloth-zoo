@@ -1424,22 +1424,27 @@ def test_dilated_depthwise_conv_scope_leaves_other_convs_and_a_differing_kernel(
     assert "differs from mx.conv1d" in caplog.text
 
 
-def _ple_table(path, cache_rows = 0, layout = "ranges"):
+def _ple_table(path, cache_rows = 0, layout = "ranges", bits = 4):
     storage = pytest.importorskip("mlx_vlm.models.qwen4_exp.ple_storage")
     prefix, weights = "language_model.model.layers.1.ple.ple_embedding.ngram_embedding.shards", {}
     rng = np.random.default_rng(0)
     with mx.stream(mx.cpu):
         for shard, rows in enumerate((300, 500)):
-            weights[f"{prefix}.{shard}.weight"] = mx.array(rng.integers(0, 1 << 32, (rows, 8), dtype = np.uint32))
+            weights[f"{prefix}.{shard}.weight"] = mx.array(rng.integers(0, 1 << 32, (rows, 2 * bits), dtype = np.uint32))
             for name in ("scales", "biases"):
                 weights[f"{prefix}.{shard}.{name}"] = mx.array(rng.standard_normal((rows, 2), np.float32)).astype(mx.bfloat16)
         mx.save_safetensors(str(path / "model.safetensors"), weights)
     (path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": dict.fromkeys(weights, "model.safetensors")}))
-    (path / "config.json").write_text(json.dumps({"quantization": {"bits": 4, "group_size": 32, "mode": "affine"}}))
-    if layout == "ranges":
-        storage.build_quantized_ple_manifest(path, path / "ple.json")
-    else:
-        storage.materialize_interleaved_ple_store(path, path / "ple.json")
+    (path / "config.json").write_text(json.dumps({"quantization": {"bits": bits, "group_size": 32, "mode": "affine"}}))
+    try:
+        if layout == "ranges":
+            storage.build_quantized_ple_manifest(path, path / "ple.json")
+        else:
+            storage.materialize_interleaved_ple_store(path, path / "ple.json")
+    except ValueError as error:
+        if bits == 4 or "unsupported PLE quantization" not in str(error):
+            raise
+        pytest.skip(f"this mlx-vlm's PLE store does not take {bits}-bit rows: {error}")
     table = storage.QuantizedMMapNGramEmbedding(path / "ple.json", cache_rows = cache_rows)
     return table, SimpleNamespace(named_modules = lambda: [("ple", SimpleNamespace(ngram_embedding = table))])
 
@@ -1467,9 +1472,10 @@ def _same_rows(got, expected):
         assert a.dtype == b.dtype and np.array_equal(a, b)
 
 
+@pytest.mark.parametrize("bits", [4, 8])
 @pytest.mark.parametrize("layout", ["ranges", "interleaved"])
-def test_ple_reads_warm_exactly_the_cold_uncached_rows_and_return_stock_bytes(layout, tmp_path, monkeypatch):
-    table, model = _ple_table(tmp_path, cache_rows = 4, layout = layout)
+def test_ple_reads_warm_exactly_the_cold_uncached_rows_and_return_stock_bytes(layout, bits, tmp_path, monkeypatch):
+    table, model = _ple_table(tmp_path, cache_rows = 4, layout = layout, bits = bits)
     rows = np.array([2, 299, 300, 301, 799])
     table._read_rows(np.array([299, 301]))  # now in the row cache, so not read again
     expected = type(table)(tmp_path / "ple.json")._read_rows(rows)

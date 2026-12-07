@@ -24,6 +24,7 @@ import ast
 import functools
 import copy
 import hashlib
+import importlib.util
 import inspect
 import itertools
 import json
@@ -7166,6 +7167,19 @@ def int8_prefill_available(model):
                                     for module in modules.values()))
 
 
+def _module_path(name):
+    name = name.removeprefix("language_model.")
+    return "model." + name[len("model.language_model."):] if name.startswith("model.language_model.") else name
+
+
+def _layer_quantization(quantization):
+    paths = {}
+    for key, value in quantization.items():
+        if isinstance(value, (dict, bool)):
+            paths.setdefault(_module_path(key), value)
+    return lambda prefix: quantization[prefix] if prefix in quantization else paths.get(_module_path(prefix), quantization)
+
+
 def int8_prefill_checkpoint_available(model_dir):
     """`int8_prefill_available` for the directory of a downloaded MLX checkpoint, judged from its
     config.json and safetensors headers without loading it: reason "not_downloaded" when either is
@@ -7178,6 +7192,7 @@ def int8_prefill_checkpoint_available(model_dir):
     if not (model_dir / "config.json").is_file() or not shards:
         return Int8PrefillStatus(False, "not_downloaded", 0)
     quantization = json.loads((model_dir / "config.json").read_text()).get("quantization") or {}
+    layer_quantization = _layer_quantization(quantization)
     tensors = {}
     for shard in shards:
         with open(shard, "rb") as file:
@@ -7188,10 +7203,7 @@ def int8_prefill_checkpoint_available(model_dir):
             continue
         prefix = name.removesuffix(".scales")
         weight = tensors.get(f"{prefix}.weight")
-        # Per-layer settings are keyed by module path, which mlx-vlm also matches without "language_model.",
-        # and what they leave out takes MLX's defaults rather than the checkpoint-wide setting.
-        layer = next((quantization[key] for key in (prefix, prefix.removeprefix("language_model."))
-                      if key in quantization), quantization)
+        layer = layer_quantization(prefix)
         if weight is None or not isinstance(layer, dict) or scales["dtype"] not in ("BF16", "F16"):
             continue
         bits, shape = layer.get("bits", 4), weight["shape"]
@@ -7860,8 +7872,8 @@ _EXACT_VERIFY_CONTRACT = {
         "Qwen3_5BatchInvariantForward._linears": "1f44efb5714938af",
         "Qwen3_5BatchInvariantForward._layer": "f3f59ff9d0b68a50",
         "Qwen3_5BatchInvariantForward._model": "142df8a42c27c4f7",
-        # 0.7.5 stops the gradient on the routed indices, which inference never reads.
-        "Qwen3_5BatchInvariantForward._feed_forward": ("d1c424074fbf0c21", "b04b66c926777a23"),
+        # 0.7.5 stops the gradient on routed indices; the third hash honours norm_topk_prob.
+        "Qwen3_5BatchInvariantForward._feed_forward": ("d1c424074fbf0c21", "b04b66c926777a23", "ef3a6fe5803fffed"),
         "Qwen3_5BatchInvariantForward._switch_glu": "6aa1f4defb45f54a",
         "_target_verify_linear": "190517e318ba4d7b",
         # 0.7.9 also batches NVFP4 scaled linears, which are not affine, so the slices never take them.
@@ -10316,6 +10328,7 @@ def _exact_verify_class(base, name, *cache_key):
         projections = [getattr(mlp, name, None) for name in ("gate_proj", "up_proj", "down_proj")]
         # The routed object refuses projections it was not built for; only quantized, frozen ones reach it.
         if (experts is None or x.ndim != 3 or not getattr(_VERIFY_STATE, "serving", False)
+                or not getattr(feed_forward, "norm_topk_prob", True)
                 or any(getattr(p, "bits", None) is None or p.trainable_parameters() for p in projections)):
             return base._feed_forward(self, feed_forward, x)
 
@@ -11384,6 +11397,16 @@ def fast_verify_available(model):
     return _fast_verify_status(len(_lane_coverage(model, None)[3]))
 
 
+# Found on disk: importing mlx_vlm has side effects.
+_QWEN4_EXP_LANGUAGE_TYPES = ("qwen4", "qwen4_text", "qwen4_moe_text")
+
+
+def _mlx_vlm_ships(model_type) -> bool:
+    spec = importlib.util.find_spec("mlx_vlm")
+    roots = (spec.submodule_search_locations or ()) if spec is not None else ()
+    return any(Path(root, "models", model_type, "__init__.py").is_file() for root in roots)
+
+
 def fast_verify_checkpoint_available(model_dir):
     """`fast_verify_available` for the directory of a downloaded MLX checkpoint, judged from its config.json and
     safetensors headers without loading it: reason "not_downloaded" when either is missing."""
@@ -11394,11 +11417,16 @@ def fast_verify_checkpoint_available(model_dir):
     if not (model_dir / "config.json").is_file() or not shards:
         return FastVerifyStatus(False, "not_downloaded", 0)
     config = json.loads((model_dir / "config.json").read_text())
-    model_type = str(config.get("model_type"))
-    family = SPECULATIVE_FAMILIES.get(model_type.removesuffix("_moe"))
+    from .utils import MLX_VLM_FAMILY_ALIASES
+
+    model_type = str(config.get("model_type")).lower()
+    family = SPECULATIVE_FAMILIES.get(MLX_VLM_FAMILY_ALIASES.get(model_type, model_type).removesuffix("_moe"))
+    if model_type in _QWEN4_EXP_LANGUAGE_TYPES and _mlx_vlm_ships(model_type):
+        family = SPECULATIVE_FAMILIES.get("qwen4_exp")
     if (family is None or "lanes" not in family.capabilities) and model_type not in LANE_FAMILIES:
         return FastVerifyStatus(False, "no_eligible_projections", 0)
     quantization = config.get("quantization") or {}
+    layer_quantization = _layer_quantization(quantization)
     tensors = {}
     for shard in shards:
         with open(shard, "rb") as file:
@@ -11409,8 +11437,7 @@ def fast_verify_checkpoint_available(model_dir):
         weight = tensors.get(f"{prefix}.weight")
         if prefix == name or weight is None or f"{prefix}.biases" not in tensors or len(weight["shape"]) != 2:
             continue
-        layer = next((quantization[key] for key in (prefix, prefix.removeprefix("language_model."))
-                      if key in quantization), quantization)
+        layer = layer_quantization(prefix)
         if isinstance(layer, dict):
             bits = layer.get("bits", 4)
             projections += matmul.lane_qmm_supported(weight["shape"][0], weight["shape"][1] * 32 // bits,
@@ -13062,7 +13089,7 @@ def fast_qsa_prefill(model, *, _modules = None):
 # read with concurrent preads instead, which release the GIL, and handed to the unchanged gather in place of the
 # memory map reads it would make.
 _PLE_STORAGE = "mlx_vlm.models.qwen4_exp.ple_storage"
-_PLE_READ_CONTRACT = {_PLE_STORAGE: {"QuantizedMMapNGramEmbedding._read_rows": "4a31310895b56550"}}
+_PLE_READ_CONTRACT = {_PLE_STORAGE: {"QuantizedMMapNGramEmbedding._read_rows": ("4a31310895b56550", "41bd6ac6c98520c9")}}
 _PLE_READ_LOCK = RLock()
 _PLE_READ_CLASSES = {}
 _PLE_PENDING = local()  # this thread's reads for the gather it is running

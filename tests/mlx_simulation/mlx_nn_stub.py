@@ -77,6 +77,10 @@ class Module:
         value = vars(self).get(key)
         return isinstance(value, (torch.Tensor, Module, dict, list, tuple))
 
+    def items(self):
+        keys = dict.fromkeys([*(key for key in vars(self) if key in self), *sorted(self._mlx_property_state)])
+        return [(key, getattr(self, key)) for key in keys]
+
     def _track_property_state(self, key, value):
         if isinstance(value, (torch.Tensor, Module, dict, list, tuple)):
             self._mlx_property_state.add(key)
