@@ -1832,7 +1832,8 @@ def _bwd_layout(n_keep, V, H, rows, bpl, budget, need_w, single, align):
 
 @_guarded
 def _logprobs_bwd_impl(hidden, weight, bias, targets, idx, n_keep, lse, ent, g, ge, block_top, lpt, temperature, mul,
-                       div, cap, compute_dtype, need_h, need_w, need_b, rows, score = None):
+                       div, cap, compute_dtype, need_h, need_w, need_b, rows, score = None, row_scale = None):
+    """row_scale [N] (hidden gradient only): g and score values arrive divided by it; grad_h rows are multiplied back."""
     device = weight.device
     N, H = hidden.shape
     V = weight.shape[0]
@@ -1883,6 +1884,8 @@ def _logprobs_bwd_impl(hidden, weight, bias, targets, idx, n_keep, lse, ent, g, 
         topk = block_top.index_select(0, idx) if exact_top else block_top
     if score is not None and n_keep != N:
         score = tuple(x.index_select(0, idx) for x in score)
+    if row_scale is not None and n_keep != N:
+        row_scale = row_scale.index_select(0, idx)
     acc_b = torch.zeros(V, **f32) if need_b else None
 
     def tile_grad(h, a, b, first, last):
@@ -1901,6 +1904,8 @@ def _logprobs_bwd_impl(hidden, weight, bias, targets, idx, n_keep, lse, ent, g, 
         return dz
 
     def put_h(a, b, gh):
+        if row_scale is not None:
+            gh = gh.float() * row_scale[a:b].unsqueeze(1)
         if n_keep == N:
             grad_h[a:b].copy_(gh)
         else:
@@ -2260,10 +2265,19 @@ def _score_bwd_impl(hidden, weight, bias, targets, mask, score_ids, ref, x, idx,
     chain = inv_t * scale
     dz = val * (chain if d is None else d * chain)
     dz = torch.where(write, dz, torch.zeros_like(dz))
+    G = G.squeeze(1).float()
+    row_scale = None
+    if compute_dtype == torch.float16 and need_h and not need_w and not need_b:
+        # fp16 dz = g * p flushes to 0 for small g or p; rescale rows by a power of two (exact) so max is ~16384.
+        bound = torch.maximum(G.abs(), dz.abs().amax(-1).float()) * max(abs(inv_t * scale), 1.0)
+        row_scale = torch.exp2(torch.ceil(torch.log2(bound.clamp_min(1e-30) / 16384.0)))
+        row_scale = torch.where(bound > 0, row_scale, torch.ones_like(row_scale))
+        G = G / row_scale
+        dz = dz / row_scale.to(dz.dtype).unsqueeze(1)
     return _OPS["lp_bwd_impl"](
-        hidden, weight, bias, ref, idx, n_keep, lse, lse.new_empty(0), G.squeeze(1).float(), lse.new_empty(0),
+        hidden, weight, bias, ref, idx, n_keep, lse, lse.new_empty(0), G, lse.new_empty(0),
         block_top, lpt, temperature, mul, div, cap, compute_dtype, need_h, need_w, need_b, rows,
-        score = (ids, dz, write),
+        score = (ids, dz, write), row_scale = row_scale,
     )
 
 
@@ -3392,14 +3406,6 @@ def fused_linear_logprobs(
         K = score_ids.shape[-1]
         if tuple(score_ids.shape[:-1]) != tuple(lead):
             raise ValueError(f"Unsloth: score_ids {tuple(score_ids.shape)} must be targets {tuple(lead)} + [K].")
-        if _FORWARD_GRAD and need_h and not head_grad and _compute_dtype(hidden, weight) == torch.float16:
-            # Frozen fp16 head: the shared backward does not scale dz against fp16 underflow, so score per id.
-            kw = dict(bias = bias, mask = mask, temperature = temperature, logit_scale_multiply = logit_scale_multiply,
-                      logit_scale_divide = logit_scale_divide, logit_softcapping = logit_softcapping,
-                      rows_per_chunk = rows_per_chunk, max_rows_per_chunk = max_rows_per_chunk)
-            ids = score_ids.to(targets.device)
-            return (fused_linear_logprobs(hidden, weight, targets, **kw),
-                    torch.stack([fused_linear_logprobs(hidden, weight, ids[..., k], **kw) for k in range(K)], -1))
         logps, score = getattr(torch.ops.unsloth_zoo, _SCORE_OP)(
             hidden2, weight, bias, targets2, mask2, score_ids.reshape(-1, K).to(device), float(temperature),
             float(logit_scale_multiply or 0.0), float(logit_scale_divide or 0.0), float(logit_softcapping or 0.0),

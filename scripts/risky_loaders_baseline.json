@@ -319,6 +319,14 @@
       "reason": "Fallback when the module is loaded standalone by path (tests): loads Unsloth Zoo's own sibling rocm_build.py, path built from __file__."
     },
     {
+      "file": "unsloth_zoo/rocm_tunableop.py",
+      "rule": "dynamic-import",
+      "sink": "spec_from_file_location",
+      "digest": "c15060a52ddd2abf",
+      "count": 1,
+      "reason": "Fallback when the module is loaded standalone by path (tests): loads Unsloth Zoo's own sibling rocm_build.py, path built from __file__."
+    },
+    {
       "file": "unsloth_zoo/saving_utils.py",
       "rule": "trust-remote-code",
       "sink": "keyword",

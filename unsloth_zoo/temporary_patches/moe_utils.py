@@ -706,9 +706,13 @@ _TRITON_GROUPED_MM_AUTO_ROWS = {
 # ROCm 7.13 / 7.14 it fails the training-shaped probe, so the LoRA GEMMs ran as about 3.8k per-expert mm per step.
 # gfx1151 (Strix Halo) LoRA GEMMs on Triton, Qwen3-30B-A3B layer shape (E 128, top-8), r16, bf16: 1.26x step speed on
 # Linux. Windows (triton-windows) timed 1.76x on one box and 0.94x on another, so auto keeps it on the loop there.
-# Base-sized classes are not timed yet and stay on torch; other ROCm archs keep the loop. =1 forces Triton anywhere.
+# Linux gfx1151 "many" base GEMMs up to 64 rows/expert on Triton: 21% faster step on Qwen3.8-Flash-Next UD-IQ1_S GGUF
+# LoRA (E 512, ~40 rows/expert), same losses. At E 128 / 256 rows/expert the loop wins (Triton fwd 0.66-0.75x), hence
+# the cap. Other base classes and ROCm archs keep the loop. =1 forces Triton anywhere, =0 keeps torch.
+# ROCm auto also needs a K-major base weight (HF's [E, out, in] stack seen as [E, K, N]): gfx1151 bf16 Triton over the
+# loop was 0.83-2.5x there, 0.11-0.58x on an N-major stack, which a backward dX reads, so the op itself checks too.
 _TRITON_GROUPED_MM_AUTO_ROWS_ROCM = {
-    (11, 5): {"lora": -1, "many": 0, "few": 0, "dw": 0, "dw_few": 0},
+    (11, 5): {"lora": -1, "many": 64, "few": 0, "dw": 0, "dw_few": 0},
 }
 _TRITON_GROUPED_MM_CAPABILITY = {}
 _TRITON_GROUPED_MM_POLICY = {}
@@ -805,7 +809,26 @@ def _triton_grouped_mm_wanted(inputs, weight) -> bool:
     E, K, N = weight.shape
     if E == 0 or inputs.shape[1] != K or N == 0:
         return False
+    if _triton_grouped_mm_layout_declines(device, weight):
+        return False
     return _triton_grouped_mm_rows_ok(device, inputs.shape[0], E, K, N)
+
+
+@_assume_constant_result
+def _triton_grouped_mm_needs_k_major(index):
+    """ROCm auto mode: base-sized GEMMs take Triton only on a K-major weight (see _TRITON_GROUPED_MM_AUTO_ROWS_ROCM).
+    Forced (=1) and NVIDIA keep any layout."""
+    mode = (os.environ.get("UNSLOTH_MOE_GROUPED_TRITON") or "auto").strip().lower()
+    return mode == "auto" and not _GROUPED_MM_TRITON_STANDIN and is_rocm_torch(torch)
+
+
+def _triton_grouped_mm_layout_declines(device, weight):
+    """True when the ROCm layout rule keeps this base-sized GEMM on the loop (LoRA-sized GEMMs are not gated)."""
+    E, K, N = weight.shape
+    if _triton_grouped_mm_kind(K, N, E) == "lora" or not _triton_grouped_mm_needs_k_major(device.index):
+        return False
+    # is_contiguous, not a stride compare: traced dynamic-shape backward graphs then see a plain bool.
+    return not weight.transpose(-2, -1).is_contiguous()
 
 
 def _triton_grouped_mm_rows_ok(device, M, E, K, N):
@@ -821,8 +844,21 @@ def _grouped_mm_triton_impl(inputs, weight, offsets):
     from unsloth_zoo.temporary_patches import moe_grouped_fp16 as mg
     if not mg.triton_grouped_available(inputs.device):
         mg.GENERIC_CALLS["fallback"] += 1
-        return _grouped_mm_eager(inputs, weight, offsets).contiguous()
+        return _grouped_mm_eager_all_rows(inputs, weight, offsets)
+    if _triton_grouped_mm_layout_declines(inputs.device, weight) and not _cuda_capturing(inputs.device):
+        # Inside the opaque op so traced graphs never branch on it; a capture keeps the kernel (the loop syncs).
+        return _grouped_mm_eager_all_rows(inputs, weight, offsets)
     return mg.generic_grouped_mm(inputs, weight, offsets)
+
+
+def _grouped_mm_eager_all_rows(inputs, weight, offsets):
+    # The per-expert loop stops at offsets[-1]; the op promises M rows (a dX of fewer rows fails autograd's check).
+    # Autocast off: the op promises inputs' dtype, as the Triton kernel returns.
+    with torch.autocast(device_type = inputs.device.type, enabled = False):
+        out = _grouped_mm_eager(inputs, weight, offsets)
+        if out.shape[0] != inputs.shape[0]:
+            out = torch.cat((out, out.new_zeros((inputs.shape[0] - out.shape[0], out.shape[1]))))
+    return out.contiguous()
 
 
 def _grouped_mm_triton_wgrad_impl(inputs, grad, offsets):
@@ -1494,24 +1530,28 @@ def _moe_base_and_lora(inputs, offsets, weight_provider, recompute, plan, lora, 
 
 def _nf4_fused_base_mm(inputs, offsets, source, proj_type, hidden_dim, model_type, experts_module):
     """UNSLOTH_MOE_NF4_FUSED grouped GEMM on a frozen NF4 stack; None keeps the dequant path."""
-    if os.environ.get("UNSLOTH_MOE_NF4_FUSED", "0") in ("", "0") or not _base_is_recomputable(source):
+    if os.environ.get("UNSLOTH_MOE_NF4_FUSED", None) in ("", "0"):
+        return None   # explicit off: never import the kernel module
+    param = source
+    while hasattr(param, "base_layer"):
+        param = param.base_layer
+    if Params4bit is None or not isinstance(param, Params4bit):
+        return None   # 16-bit / packed stacks: no shape guard or fallback count under the sm120 default
+    if getattr(getattr(param, "quant_state", None), "quant_type", "nf4") != "nf4":
+        return None
+    try:
+        from unsloth_zoo.temporary_patches.moe_nf4_grouped import maybe_nf4_grouped_mm, nf4_auto_fused, nf4_fused_mode
+    except Exception:
+        return None
+    # Unset means the per-device default (fused auto on sm120), not off.
+    if nf4_fused_mode(inputs.device) == "0" or not _base_is_recomputable(source):
         return None
     cache = _expert_cache_module()
     if cache is not None:
-        # The param the dequant path decodes (_get_base_weight unwrapping), in the dtype it will ask for.
-        param = source
-        while hasattr(param, "base_layer"):
-            param = param.base_layer
-        if not isinstance(param, torch.Tensor) and hasattr(param, "weight"):
-            param = param.weight
         if _expert_cache_get(cache, param, inputs.dtype, count = False) is not None:
             return None   # a cached 16-bit stack makes the dequant path's decode free
-    try:
-        from unsloth_zoo.temporary_patches.moe_nf4_grouped import maybe_nf4_grouped_mm, nf4_auto_fused, nf4_fused_mode
-    except ImportError:
-        return None
     if (
-        not torch.compiler.is_compiling() and nf4_fused_mode() == "auto"
+        not torch.compiler.is_compiling() and nf4_fused_mode(inputs.device) == "auto"
         and not nf4_auto_fused(inputs.shape[0], offsets.shape[0], inputs.device)
     ):
         # Eager has no recompile to avoid: above the cap take the regular dequant path, where the LoRA fold and the
@@ -1903,6 +1943,10 @@ def _slice_takes_triton(inputs, weight, plan):
         and _triton_grouped_mm_rows_ok(inputs.device, plan.num_rows, plan.num_experts, K, N)
     ):
         return False
+    # Same ROCm layout rule as _grouped_mm_triton_impl; when traced, the slice op's body applies it.
+    if _triton_grouped_mm_layout_declines(inputs.device, weight) and not torch.compiler.is_compiling() \
+            and not _cuda_capturing(inputs.device):
+        return False
     from unsloth_zoo.temporary_patches import moe_grouped_fp16 as mg
     return mg.triton_grouped_available(inputs.device)
 
@@ -1910,11 +1954,47 @@ def _slice_takes_triton(inputs, weight, plan):
 def _grouped_mm_slice(inputs, weight, offsets, plan):
     """Grouped matmul for a slice of a planned problem; the Triton choice and tiles follow the whole (rows, experts) problem so each slice's result matches it."""
     if _slice_takes_triton(inputs, weight, plan):
+        if torch.compiler.is_compiling() and _GROUPED_MM_SLICE_TRITON_OP is not None:
+            return _GROUPED_MM_SLICE_TRITON_OP(inputs, weight, offsets, plan.num_rows, plan.num_experts)
         from unsloth_zoo.temporary_patches import moe_grouped_fp16 as mg
         return mg.generic_grouped_mm(
             inputs.contiguous(), weight, offsets, config_rows = (plan.num_rows, plan.num_experts),
         )
     return _grouped_mm_eager(inputs, weight, offsets)
+
+
+def _grouped_mm_slice_triton_impl(inputs, weight, offsets, num_rows, num_experts):
+    if _triton_grouped_mm_layout_declines(inputs.device, weight) and not _cuda_capturing(inputs.device):
+        return _grouped_mm_eager_all_rows(inputs, weight, offsets)
+    from unsloth_zoo.temporary_patches import moe_grouped_fp16 as mg
+    return mg.generic_grouped_mm(inputs.contiguous(), weight, offsets, config_rows = (num_rows, num_experts))
+
+
+def _register_grouped_mm_slice_triton_op():
+    """_grouped_mm_slice's Triton branch as an opaque traced op; no autograd formula, as _GroupedMMSelectiveRecompute runs it under no_grad."""
+    if not hasattr(torch, "library") or not hasattr(torch.library, "custom_op"):
+        return None
+    try:
+        return torch.ops.unsloth_zoo.grouped_mm_slice_triton.default
+    except (AttributeError, RuntimeError):
+        pass
+    try:
+        @torch.library.custom_op("unsloth_zoo::grouped_mm_slice_triton", mutates_args = ())
+        def grouped_mm_slice_triton(
+            inputs: torch.Tensor, weight: torch.Tensor, offsets: torch.Tensor, num_rows: int, num_experts: int,
+        ) -> torch.Tensor:
+            return _grouped_mm_slice_triton_impl(inputs, weight, offsets, num_rows, num_experts)
+
+        @grouped_mm_slice_triton.register_fake
+        def _(inputs, weight, offsets, num_rows, num_experts):
+            return inputs.new_empty((inputs.shape[0], weight.shape[-1]))
+
+        return torch.ops.unsloth_zoo.grouped_mm_slice_triton.default
+    except Exception:
+        return None
+
+
+_GROUPED_MM_SLICE_TRITON_OP = _register_grouped_mm_slice_triton_op()
 
 
 def _slice_reads_views(inputs, weight, plan):
@@ -2007,17 +2087,42 @@ def _mxfp4_expert_layout(source, proj_type, hidden_dim, model_type, experts_modu
     return None if transpose_b is None else (param, transpose_b)
 
 
+def _mxfp4_default_max_rows(capability):
+    """Fused MXFP4 GEMM auto cutoff, rows per expert: dequant + cuBLAS wins from 192 on B200, from 768 on sm_120
+    (measured on RTX 5090 only; sm_121 unmeasured)."""
+    return 768 if tuple(capability) == (12, 0) else 192
+
+
+@_assume_constant_result
+def _mxfp4_auto_max_rows(device):
+    """Cutoff for an indexed CUDA device; constant under torch.compile, as the capability dict fills mid-trace."""
+    if is_rocm_torch(torch):
+        return 192
+    return _mxfp4_default_max_rows(_triton_grouped_mm_capability(device.index))
+
+
+def _mxfp4_fused_max_rows(device):
+    value = os.environ.get("UNSLOTH_MXFP4_FUSED_MAX_ROWS")
+    if value is not None:
+        return int(value)
+    if device.type != "cuda":
+        return 192
+    if device.index is None:
+        # Resolved outside the constant call: traced, current_device() is guarded, so a device switch recompiles.
+        device = torch.device("cuda", torch.cuda.current_device())
+    return _mxfp4_auto_max_rows(device)
+
+
 def _mxfp4_fused_enabled(param, dtype, rows = None) -> bool:
-    """UNSLOTH_MXFP4_FUSED_GEMM: auto fuses below UNSLOTH_MXFP4_FUSED_MAX_ROWS (192) rows per expert (dequant plus
-    cuBLAS wins above on B200); 1 always, dequant never, 0 never plus legacy decode path."""
+    """UNSLOTH_MXFP4_FUSED_GEMM: auto fuses below UNSLOTH_MXFP4_FUSED_MAX_ROWS rows per expert (192, 768 on
+    sm_120: _mxfp4_default_max_rows); 1 always, dequant never, 0 never plus legacy decode path."""
     if dtype != torch.bfloat16 or param.device.type != "cuda":
         return False
     mode = os.environ.get("UNSLOTH_MXFP4_FUSED_GEMM", "auto")
     if mode in ("0", "dequant"):
         return False
     if mode != "1" and rows is not None:
-        limit = int(os.environ.get("UNSLOTH_MXFP4_FUSED_MAX_ROWS", "192"))
-        if rows >= limit * param.shape[0]:
+        if rows >= _mxfp4_fused_max_rows(param.device) * param.shape[0]:
             return False
     from unsloth_zoo.mxfp4_gemm import mxfp4_grouped_mm_available
     return mxfp4_grouped_mm_available(param.device)
@@ -6154,6 +6259,7 @@ def forward_native_grouped_mm(
     own_gate_up = None
     fused_inter = None
     selective_plan = None
+    mm1_out_fused = False
     if hasattr(self, "gate_up_proj"):
         model_type = getattr(self, "_unsloth_model_type", None)
         _gate_up_src = self.gate_up_proj
@@ -6173,6 +6279,7 @@ def forward_native_grouped_mm(
             )
         else:
             mm1_out = _nf4_fused_base_mm(permuted_input, offsets, _gate_up_src, "gate_up", hidden_dim, model_type, self)
+            mm1_out_fused = mm1_out is not None
         if _gate_up_layout is None and mm1_out is None:
             _recompute = _moe_recompute_enabled(_gate_up_src, dtype=hidden_states.dtype)
             if _recompute:
@@ -6371,6 +6478,12 @@ def forward_native_grouped_mm(
             mm2_out = _nf4_fused_base_mm(inter, offsets, _down_src, "down", hidden_dim, model_type, self)
         if _down_layout is None and mm2_out is None:
             _recompute = _moe_recompute_enabled(_down_src, dtype=hidden_states.dtype)
+            if _recompute and selective_plan is None and mm1_out_fused:
+                # fused gate_up built no plan
+                selective_plan = _selective_dequant_plan(
+                    (_down_src,), num_tokens_per_expert, inter.shape[0], experts_module = self,
+                    checkpoint_call = checkpoint_call,
+                )
             mm2_out, down_lora = _moe_base_and_lora(
                 inter, offsets, _down_provider, _recompute, selective_plan if _recompute else None, down_lora,
                 _down_src, keep_slot, "down",
@@ -6605,9 +6718,8 @@ def forward_triton_grouped_gemm(
 
     top_k = top_k_index.shape[1]
     compute_dtype = _triton_moe_compute_dtype(self, hidden_states)
-    # The gate_up GEMM reads X in compute_dtype as plain bf16 training does; a float32 X runs in float32, whose default
-    # tile does not fit L4 shared memory; fp16 and the FP32 flags keep float32; LoRA and routing sum keep the caller's
-    # dtype.
+    # The gate_up GEMM and its LoRA read X in compute_dtype as plain bf16 training does; a float32 X runs in float32,
+    # whose default tile does not fit L4 shared memory; fp16 and the FP32 flags keep float32.
     gemm_hidden_states = hidden_states if hidden_states.dtype == compute_dtype else hidden_states.to(compute_dtype)
 
     # Configs fit the operand dtypes and the card's shared memory: re-select eagerly after module.to(); a traced call
@@ -6687,9 +6799,10 @@ def forward_triton_grouped_gemm(
     # _apply_lora_grouped_mm wants pre-permuted input, gathered via gather_indices // top_k (sorted row to token row).
     if gate_up_lora is not None:
         first_weight, second_weight, scaling = gate_up_lora
-        first_weight = first_weight.to(hidden_states.dtype)
-        second_weight = second_weight.to(hidden_states.dtype)
-        permuted_hidden = gather_routed_rows(hidden_states, gather_indices, top_k)
+        # float32 operands make torch._grouped_mm raise, which compiled code cannot fall back from.
+        first_weight = first_weight.to(gemm_hidden_states.dtype)
+        second_weight = second_weight.to(gemm_hidden_states.dtype)
+        permuted_hidden = gather_routed_rows(gemm_hidden_states, gather_indices, top_k)
         gate_up_lora_delta = _apply_lora_grouped_mm(
             permuted_hidden,
             first_weight,
@@ -6788,7 +6901,8 @@ def forward_triton_grouped_gemm(
             second_gemm_output.view(num_tokens, top_k, hidden_dim)
             * top_k_weights_casted[..., None]
         )
-        final_hidden_states = final_hidden_states.sum(dim=1)
+        # CUDA autocast runs sum in float32; transformers' experts return the activation dtype.
+        final_hidden_states = final_hidden_states.sum(dim=1).to(final_hidden_states.dtype)
 
     if is_3d:
         final_hidden_states = final_hidden_states.view(batch_size, seq_len, hidden_dim)

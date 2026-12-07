@@ -53,7 +53,11 @@ def chunk_local_cumsum_scalar_kernel(
     else:
         bos, eos = i_b * T, i_b * T + T
 
-    o_t = i_t * BT + tl.arange(0, BT)
+    # Reverse via reversed indices + forward tl.cumsum (fla 6d9a924): sum - cumsum + s cancels next to a large value.
+    if REVERSE:
+        o_t = i_t * BT + (BT - 1 - tl.arange(0, BT))
+    else:
+        o_t = i_t * BT + tl.arange(0, BT)
     m_t = o_t < T
     if HEAD_FIRST:
         p_s = s + bos*H + i_h*T + o_t
@@ -64,9 +68,6 @@ def chunk_local_cumsum_scalar_kernel(
     # [BT]
     b_s = tl.load(p_s, mask=m_t, other=0.0).to(tl.float32)
     b_o = tl.cumsum(b_s, axis=0)
-    if REVERSE:
-        b_z = tl.sum(b_s, axis=0)
-        b_o = -b_o + b_z[None] + b_s
     if HAS_SCALE:
         b_o *= scale
     tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=m_t)
@@ -174,7 +175,10 @@ def chunk_global_cumsum_scalar_kernel(
     NT = tl.cdiv(T, BT)
     for i_c in range(NT):
         i_t = NT - 1 - i_c if REVERSE else i_c
-        o_t = i_t.to(tl.int64) * BT + tl.arange(0, BT)
+        if REVERSE:  # reversed indices + forward cumsum, no cancellation (upstream fla 6d9a924)
+            o_t = i_t.to(tl.int64) * BT + (BT - 1 - tl.arange(0, BT))
+        else:
+            o_t = i_t.to(tl.int64) * BT + tl.arange(0, BT)
         m_t = o_t < T
         if HEAD_FIRST:
             p_s = s + bos*H + i_h*T + o_t
@@ -185,8 +189,6 @@ def chunk_global_cumsum_scalar_kernel(
         b_s = tl.load(p_s, mask=m_t, other=0.0).to(tl.float32)
         b_o = tl.cumsum(b_s, axis=0)
         b_ss = tl.sum(b_s, 0)
-        if REVERSE:
-            b_o = -b_o + b_ss + b_s
         b_o += b_z
         if i_c >= 0:
             b_z += b_ss

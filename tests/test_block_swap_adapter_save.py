@@ -227,7 +227,7 @@ def test_real_tiers_adapter_save(monkeypatch, tmp_path, tier, bias):
     layers = model.base_model.model.layers
     if tier == "disk":
         per = bs._Block(layers[1], {}, torch.device("cuda", torch.cuda.current_device())).nbytes()
-        monkeypatch.setenv("UNSLOTH_OFFLOAD_HOST_LIMIT", str(2 * disk._round_up(per) + 2 * per + 1024))
+        monkeypatch.setenv("UNSLOTH_OFFLOAD_HOST_LIMIT", str(2 * disk.staging_slot_bytes(per) + 2 * per + 1024))
     counts = {"disk_views": 0, "_region_on": 0}
     for meth in counts:
         orig = getattr(bs._Block, meth)
