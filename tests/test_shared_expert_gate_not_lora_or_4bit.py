@@ -14,8 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Qwen2-MoE / Qwen3-Next shared_expert_gate is Linear(H, 1): auto LoRA gave it an adapter far larger than the layer and
-4-bit loads NF4-quantized it, unlike the router beside it."""
 import re
 
 import pytest
