@@ -1,5 +1,7 @@
 # The token_logps_backward fake must report the strides the real op returns for a non-contiguous
 # lm_head weight / bias, on both the sliced and the chunked backward.
+import sys
+
 import pytest
 import torch
 
@@ -39,8 +41,14 @@ def test_backward_fake_matches_real(sliced_ok, need_bias):
     torch.library.opcheck(pl._token_logps_backward_op._opoverload, args, test_utils = ("test_faketensor",))
 
 
+# Inductor asserts the fake's strides at runtime; aot_eager does not.
+@pytest.mark.parametrize("backend", [
+    "aot_eager",
+    pytest.param("inductor", marks = pytest.mark.skipif(sys.platform != "linux", reason = "CPU Inductor toolchain")),
+])
 @pytest.mark.parametrize("sliced_ok", [True, False])
-def test_compiled_grads_match_eager(sliced_ok):
+def test_compiled_grads_match_eager(sliced_ok, backend, tmp_path, monkeypatch):
+    monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", str(tmp_path))
     hidden, weight, bias, labels, mask = _inputs(torch.float32, True)
 
     def run(fn):
@@ -55,7 +63,8 @@ def test_compiled_grads_match_eager(sliced_ok):
         return pl._token_logps_op(h, w, b, labels, mask, 0, 0.0, 0.0, 0.0, False, False, sliced_ok, False)[0]
 
     eager = run(f)
-    compiled = run(torch.compile(f, backend = "aot_eager", fullgraph = True))
+    torch._dynamo.reset()
+    compiled = run(torch.compile(f, backend = backend, fullgraph = True))
     for a, c in zip(eager, compiled):
         torch.testing.assert_close(c, a)
 

@@ -392,8 +392,8 @@ def _compact_backward(grad_logps, hidden, weight, bias, labels, mask, logps, sav
     return grad_hidden, grad_weight, grad_bias
 
 
-# Bump this versioned op name on every schema change; a compile cache keys custom ops by name.
-_OP_NAMESPACE = "unsloth_zoo_fused_preference_v2"
+# Bump this versioned op name on every schema or fake-stride change; a compile cache keys custom ops by name.
+_OP_NAMESPACE = "unsloth_zoo_fused_preference_v3"
 _HAS_CUSTOM_OP = hasattr(torch, "library") and hasattr(torch.library, "custom_op") \
     and hasattr(torch.library, "register_fake")
 
