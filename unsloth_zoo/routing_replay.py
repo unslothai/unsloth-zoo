@@ -1572,6 +1572,8 @@ def _count(name, amount = 1):
 
 # The tile span a routing op got as arguments (a traced tile sets no Python global at run time).
 _OP_TILE = [None]
+# Set once a model has replay hooks: only then do unrolled tiles publish their traced span.
+_READS_TRACED_TILE = False
 
 
 def _current_tile():
@@ -2261,6 +2263,8 @@ def install_routing_replay(model, llm = None, tokenizer = None):
     )
     decoder.register_forward_hook(_decoder_post_hook, always_call = True)
     model._unsloth_routing_replay_installed = True
+    global _READS_TRACED_TILE
+    _READS_TRACED_TILE = True
     kinds = []
     if routing_replay_requested() and not _STATE.r3_off:
         kinds.append("rollout ids and weights" if _VLLM_WEIGHTS_PACKED else "rollout ids")

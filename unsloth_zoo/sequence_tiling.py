@@ -61,6 +61,13 @@ def traced_tile():
 pass
 
 
+def _publishes_traced_tile():
+    # Only routing replay reads it: the store is a side effect an enclosing checkpoint (a checkpointed layer) rejects.
+    replay = sys.modules.get("unsloth_zoo.routing_replay")
+    return replay is not None and getattr(replay, "_READS_TRACED_TILE", False)
+pass
+
+
 def _run_in_tile(span, fn, *args):
     previous = _CURRENT_TILE[0]
     _CURRENT_TILE[0] = span
@@ -287,14 +294,15 @@ def tiled_call(fn, x, *token_args, n_tiles, needs_rng = True, output_contract = 
     main_buf = None
     tile_ndim = flat.dim()
 
-    traced_previous = _TRACED_TILE[0] if compiling else None
+    publish = compiling and _publishes_traced_tile()
+    traced_previous = _TRACED_TILE[0] if publish else None
     for i, (start, length) in enumerate(bounds):
         x_tile = flat.narrow(dim, start, length)
         args = (x_tile,) + tuple(None if a is None else a.narrow(dim, start, length) for a in token_flat)
         # Traced (unroll), a Python global would only be set at trace time: the traced span goes to the
         # tile's ops as graph values instead (set out here, a checkpointed body must not mutate globals).
         span = None if compiling else (start, rows)
-        if compiling:
+        if publish:
             _TRACED_TILE[0] = (start, rows)
         if grad:
             out = _checkpoint(fn, args, needs_rng, span)
@@ -337,7 +345,7 @@ def tiled_call(fn, x, *token_args, n_tiles, needs_rng = True, output_contract = 
                 pieces[j].append(o)
         pass
     pass
-    if compiling:
+    if publish:
         _TRACED_TILE[0] = traced_previous
 
     results = []
