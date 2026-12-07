@@ -269,14 +269,14 @@ def test_statements_the_fused_call_would_skip_keep_native(anchor, inserted):
     assert edited != source and decode._decode_conv_sites(ast.parse(edited).body[0]) is None
 
 
-def _text_model(vlm, hidden = 256):
+def _text_model(vlm, hidden = 256, head_dim = 32):
     from mlx_lm.models import qwen3_5 as lm35
     from mlx_vlm.models.qwen3_5.config import TextConfig
     config = dict(
         model_type = "qwen3_5", hidden_size = hidden, intermediate_size = 128, num_hidden_layers = 4,
         num_attention_heads = 2, rms_norm_eps = 1e-6, vocab_size = 64, num_key_value_heads = 1,
         max_position_embeddings = 512, linear_num_value_heads = 2, linear_num_key_heads = 1,
-        linear_key_head_dim = 32, linear_value_head_dim = 32, linear_conv_kernel_dim = 4, head_dim = 32,
+        linear_key_head_dim = 32, linear_value_head_dim = 32, linear_conv_kernel_dim = 4, head_dim = head_dim,
         rope_parameters = {"type": "default", "mrope_section": [11, 11, 10], "rope_theta": 100000,
                            "partial_rotary_factor": 0.25},
     )
@@ -1683,10 +1683,13 @@ def _qwen4_rows(rows, dtype = mx.bfloat16):
 _needs_stream = pytest.mark.skipif(decode._qwen4_stream_kernels() is None, reason = "requires the pinned stream plan")
 
 
-def _stream_read(dtype = mx.bfloat16, combine = True, lowrank = 160, hidden_size = 2560):
+def _stream_read(dtype = mx.bfloat16, combine = True, lowrank = 160, hidden_size = 2560, down = (4, 32), up = None, inject = None):
     module = qwen4.Qwen4ExpGatedResidual(SimpleNamespace(hidden_size = hidden_size, hc_count = 4, hc_lowrank = lowrank, rms_norm_eps = 1e-6), use_combine = combine)
     module.update(nn.utils.tree_map(lambda x: mx.random.normal(x.shape) * 0.1, module.parameters()))
-    module.set_dtype(dtype); nn.quantize(module, group_size = 32, bits = 4)
+    module.set_dtype(dtype); up, inject = up or down, inject or down
+    module.input_mix_weight_down = module.input_mix_weight_down.to_quantized(group_size = down[1], bits = down[0])
+    module.input_mix_weight_up = module.input_mix_weight_up.to_quantized(group_size = up[1], bits = up[0])
+    if combine: module.block_inject_weight = module.block_inject_weight.to_quantized(group_size = inject[1], bits = inject[0])
     return module.eval()
 
 
@@ -1965,11 +1968,19 @@ def test_qwen4_decode_scope_stays_native_when_a_pinned_name_is_gone(removed, mon
 
 @_needs_qwen4
 @_needs_stream
+@pytest.mark.parametrize("spec", [
+    dict(hidden_size = 2560, lowrank = 320, down = (4, 32), up = (4, 32), inject = (4, 32)),
+    dict(hidden_size = 2560, lowrank = 320, down = (8, 64), up = (8, 64), inject = (8, 64)),
+    dict(hidden_size = 2048, lowrank = 384, down = (4, 64), up = (8, 128), inject = (8, 64)),
+    dict(hidden_size = 2560, lowrank = 320, down = (3, 64), up = (5, 64), inject = (3, 64)),
+    dict(hidden_size = 2560, lowrank = 320, down = (2, 32), up = (6, 64), inject = (2, 32)),
+])
 @pytest.mark.parametrize("combine,fold,rows", [(True, False, 3), (True, True, 4), (True, True, 9), (False, False, 1)])
-def test_fast_qwen4_hc_rows_fold_and_final_mix(combine, fold, rows, monkeypatch):
-    mx.random.seed(308); module = _stream_read(combine = combine, lowrank = 320)
-    x = mx.random.normal((1, rows, 10240)).astype(mx.bfloat16)
-    branch, weights = [mx.random.normal((1, rows, width)).astype(x.dtype) for width in (2560, 4)]
+def test_fast_qwen4_hc_rows_fold_and_final_mix(spec, combine, fold, rows, monkeypatch):
+    mx.random.seed(308); module = _stream_read(combine = combine, **spec)
+    hidden = spec["hidden_size"]
+    x = mx.random.normal((1, rows, 4 * hidden)).astype(mx.bfloat16)
+    branch, weights = [mx.random.normal((1, rows, width)).astype(x.dtype) for width in (hidden, 4)]
     monkeypatch.setattr(decode, "_QWEN4_FAST_HC_VERDICTS", {})
     with decode.fused_qwen4_decode(module, _modules = [("mlp_hyper_connection", module)]):
         plan = decode._qwen4_fast_hc_plan(module); assert plan is not None
@@ -1979,12 +1990,12 @@ def test_fast_qwen4_hc_rows_fold_and_final_mix(combine, fold, rows, monkeypatch)
         singles = [plan(x[:, i:i + 1], tuple(t[:, i:i + 1] for t in folded) if fold else None) for i in range(rows)]
         if combine:
             _equal(got[1], expected_hidden)
-            normed = decode._qwen4_hc_norm(expected_hidden, module.hc_norm.weight, 2560, module.hc_norm.eps)
-            fp32 = lambda p, x: mx.quantized_matmul(x.astype(mx.float32), p.weight, p.scales.astype(mx.float32), p.biases.astype(mx.float32), transpose = True, group_size = 32, bits = 4)
+            normed = decode._qwen4_hc_norm(expected_hidden, module.hc_norm.weight, hidden, module.hc_norm.eps)
+            fp32 = lambda p, t: mx.quantized_matmul(t.astype(mx.float32), p.weight, p.scales.astype(mx.float32), p.biases.astype(mx.float32), transpose = True, group_size = p.group_size, bits = p.bits)
             projected = fp32(module.block_inject_weight, normed)
             activation = nn.silu(fp32(module.input_mix_weight_down, normed) / 4).astype(x.dtype)
             gates = mx.sigmoid(fp32(module.input_mix_weight_up, activation))
-            mixed = (gates * normed.astype(mx.float32)).reshape(1, rows, 4, 2560).mean(axis = 2)
+            mixed = (gates * normed.astype(mx.float32)).reshape(1, rows, 4, hidden).mean(axis = 2)
             assert bool(mx.allclose(got[0].astype(mx.float32), mixed, atol = 0.01, rtol = 0.02).item())
             assert bool(mx.allclose(got[2].astype(mx.float32), 2 * mx.sigmoid(projected / 4), atol = 0.008, rtol = 0.008).item())
             for part in range(3): _equal(got[part], mx.concatenate([value[part] for value in singles], axis = 1))
@@ -2050,11 +2061,12 @@ def test_fast_qwen4_hc_scope_owns_only_lane_calls(monkeypatch, batch, rows, stre
 
 @_needs_qwen4
 @_needs_stream
-def test_fast_qwen4_hc_failed_probe_keeps_fallback(monkeypatch):
+@pytest.mark.parametrize("bad", [float("nan"), -1.0, 3.0])
+def test_fast_qwen4_hc_failed_probe_keeps_fallback(bad, monkeypatch):
     module = _stream_read(lowrank = 320); x = mx.zeros((1, 3, 10240), mx.bfloat16)
     monkeypatch.setattr(decode, "_QWEN4_FAST_HC_VERDICTS", {})
     with decode.fused_qwen4_decode(module, _modules = [("mlp_hyper_connection", module)]):
-        failed = lambda **kw: [mx.full(shape, float("nan"), dtype) for shape, dtype in zip(kw["output_shapes"], kw["output_dtypes"])]
+        failed = lambda **kw: [mx.full(shape, bad, dtype) for shape, dtype in zip(kw["output_shapes"], kw["output_dtypes"])]
         monkeypatch.setattr(decode, "_qwen4_fast_hc_kernel", lambda: failed)
         plan = decode._qwen4_fast_hc_plan(module)
         assert plan(x, None) is None and plan(x, None) is None
@@ -2063,15 +2075,20 @@ def test_fast_qwen4_hc_failed_probe_keeps_fallback(monkeypatch):
 
 @_needs_qwen4
 @_needs_stream
-@pytest.mark.parametrize("kind", ["training", "dtype", "layout", "quant", "scope"])
+@pytest.mark.parametrize("kind", ["training", "dtype", "layout", "g_align", "lr_align", "quant", "scope", "tgp", "tiles"])
 def test_fast_qwen4_hc_rejects_unsupported_plans(monkeypatch, kind):
-    module = _stream_read(lowrank = 320); modules = [("hc", module)]
+    module = _stream_read(hidden_size = 1280 if kind == "g_align" else 2560, lowrank = {"tgp": 960, "tiles": 192}.get(kind, 320), down = (8, 64) if kind == "tgp" else (4, 32)); modules = [("hc", module)]
     with decode.fused_qwen4_decode(module, _modules = modules):
         if kind == "training": module.train()
         if kind == "dtype": vars(module)["_unsloth_qwen4_decode_plan"] = module._unsloth_qwen4_decode_plan._replace(dtype = mx.float16)
         if kind == "layout": module.hidden_size = 1280
+        if kind == "g_align": vars(module)["_unsloth_qwen4_decode_plan"] = module._unsloth_qwen4_decode_plan._replace(bounded = lambda *a: None)
+        if kind == "lr_align":
+            d = nn.Linear(10240, 328, bias = False); d.set_dtype(mx.bfloat16); module.input_mix_weight_down = d.to_quantized(group_size = 32, bits = 4)
+            u = module.input_mix_weight_up; u.weight, u.scales, u.biases = mx.zeros((10240, 41), mx.uint32), mx.zeros((10240, 10), mx.bfloat16), mx.zeros((10240, 10), mx.bfloat16)
         if kind == "quant": module.input_mix_weight_up.group_size = 64
         if kind == "scope": vars(module).pop("_unsloth_qwen4_decode_plan")
+        if kind == "tiles": assert module._unsloth_qwen4_decode_plan.bounded is not None
         assert decode._qwen4_fast_hc_plan(module) is None
 
 
@@ -2174,3 +2191,179 @@ def test_conv_tail_owners_saved_delegate(shared, method, rebind_base, monkeypatc
             layer.__class__ = type("Delegating", (base,), {method: delegate})
         _equal(layer(x), expected)
         saved.assert_called_once()
+
+
+def _padded_qkv(heads, kv_heads, dim, lengths, dtype = mx.bfloat16):
+    # Keys as BatchKVCache hands them over: the live prefix of a larger buffer, each row left-padded to the longest.
+    size, keys = max(lengths), mx.random.split(mx.random.key(sum(lengths)), 3)
+    buffers = [mx.random.normal((len(lengths), kv_heads, size + 256, dim), key = k).astype(dtype) for k in keys[1:]]
+    queries = mx.random.normal((len(lengths), heads, 1, dim), key = keys[0]).astype(dtype)
+    cache = SimpleNamespace(_qwen3_5_decode_left_padding = [size - n for n in lengths])
+    return queries, buffers[0][..., :size, :], buffers[1][..., :size, :], cache
+
+
+def _counting(monkeypatch, owner, name):
+    calls, original = [], getattr(owner, name)
+    monkeypatch.setattr(owner, name, lambda *a, **k: calls.append(1) or original(*a, **k))
+    return calls
+
+
+# A row under 1024 keys next to one past 8192 has two plans on every GPU family.
+@pytest.mark.parametrize("heads, kv_heads, dim, lengths", [
+    (16, 2, 256, [9000, 700, 5000, 9000]), (24, 4, 256, [700, 40000, 33000, 700]),
+    (16, 4, 128, [9000, 900, 9000]), (16, 2, 256, [8500, 800]), (64, 2, 256, [9000, 9000, 700, 9000]),
+    (16, 2, 96, [9000, 700, 9000]),
+])
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16, mx.float32])
+def test_padded_row_decode_matches_the_gather_fallback_bitwise(heads, kv_heads, dim, lengths, dtype, monkeypatch):
+    queries, keys, values, cache = _padded_qkv(heads, kv_heads, dim, lengths, dtype)
+    plans = {native._qwen3_5_sdpa_vector_plan(n, heads, kv_heads) for n in lengths}
+    assert len(plans) > 1
+    gathers = _counting(monkeypatch, mx, "take")
+    stock = native._qwen3_5_left_padded_attention(queries, keys, values, cache = cache, scale = dim ** -0.5, mask = None)
+    assert gathers
+    with decode.exact_padded_row_decode(_text_model(True)):
+        gathers.clear()
+        out = native._qwen3_5_left_padded_attention(queries, keys, values, cache = cache, scale = dim ** -0.5, mask = None)
+    assert not gathers
+    _equal(out, stock)
+
+
+def test_padded_row_decode_leaves_batches_the_ragged_kernel_serves(monkeypatch):
+    lengths = [30000, 20000, 17000]
+    queries, keys, values, cache = _padded_qkv(16, 2, 256, lengths)
+    assert len({native._qwen3_5_sdpa_vector_plan(n, 16, 2) for n in lengths}) == 1
+    stock = native._qwen3_5_left_padded_attention(queries, keys, values, cache = cache, scale = 0.0625, mask = None)
+    with decode.exact_padded_row_decode(_text_model(True)):
+        rows = _counting(monkeypatch, native, "scaled_dot_product_attention")
+        out = native._qwen3_5_left_padded_attention(queries, keys, values, cache = cache, scale = 0.0625, mask = None)
+    assert not rows
+    _equal(out, stock)
+
+
+# Rows sharing a pad attend in one call on MLX's split kernel (GQA past 32) or unfused (other head dims),
+# where a lone row would come out with different bits.
+@pytest.mark.parametrize("heads, kv_heads, dim", [(80, 2, 128), (66, 2, 128), (16, 2, 192), (16, 2, 160)])
+def test_padded_row_decode_leaves_batch_dependent_attention_native(heads, kv_heads, dim, monkeypatch):
+    queries, keys, values, cache = _padded_qkv(heads, kv_heads, dim, [9000, 9000, 700, 9000])
+    stock = native._qwen3_5_left_padded_attention(queries, keys, values, cache = cache, scale = dim ** -0.5, mask = None)
+    gathers = _counting(monkeypatch, mx, "take")
+    with decode.exact_padded_row_decode(_text_model(True)):
+        out = native._qwen3_5_left_padded_attention(queries, keys, values, cache = cache, scale = dim ** -0.5, mask = None)
+    assert gathers
+    _equal(out, stock)
+
+
+def test_padded_row_decode_leaves_cpu_attention_native(monkeypatch):
+    queries, keys, values, cache = _padded_qkv(16, 2, 64, [9000, 700, 9000], mx.float32)
+    keys, values = (mx.swapaxes(mx.swapaxes(x, 2, 3) * 1, 2, 3) for x in (keys, values))
+    with mx.stream(mx.cpu):
+        stock = native._qwen3_5_left_padded_attention(queries, keys, values, cache = cache, scale = 0.125, mask = None)
+        gathers = _counting(monkeypatch, mx, "take")
+        with decode.exact_padded_row_decode(_text_model(True)):
+            out = native._qwen3_5_left_padded_attention(queries, keys, values, cache = cache, scale = 0.125, mask = None)
+    assert gathers
+    _equal(out, stock)
+
+
+def _padded_decode_step(model, lengths):
+    from mlx_vlm.models.cache import ArraysCache, BatchKVCache
+    size, pads, caches = max(lengths), [max(lengths) - n for n in lengths], []
+    for index, layer in enumerate(model.model.layers):
+        if layer.is_linear:
+            caches.append(ArraysCache(size = 2, left_padding = pads))
+            continue
+        cache, attention = BatchKVCache(pads), layer.self_attn
+        k, v = mx.random.split(mx.random.key(index), 2)
+        shape = (len(lengths), attention.num_key_value_heads, size + 256, attention.head_dim)
+        cache.keys, cache.values = (mx.random.normal(shape, key = key).astype(mx.bfloat16) for key in (k, v))
+        cache._idx, cache.offset = size, mx.array(lengths)
+        caches.append(cache)
+    model._rope_deltas, model._position_ids = mx.zeros((len(lengths), 1), mx.int32), None
+    out = model(mx.array([[3]] * len(lengths)), cache = caches)
+    return getattr(out, "logits", out)
+
+
+def test_padded_row_decode_serves_a_left_padded_language_model_step_bitwise(monkeypatch):
+    model, lengths = _text_model(True, head_dim = 64), [8500, 600, 5000]
+    gathers = _counting(monkeypatch, mx, "take")
+    stock = _padded_decode_step(model, lengths)
+    assert gathers
+    with decode.exact_padded_row_decode(model):
+        gathers.clear()
+        _equal(_padded_decode_step(model, lengths), stock)
+    assert not gathers
+
+
+def test_padded_row_decode_scope_is_reversible_and_steps_aside(monkeypatch):
+    model, stock = _text_model(True), native._qwen3_5_left_padded_attention
+    monkeypatch.setattr(native, "_qwen3_5_left_padded_attention", stock)
+    with decode.exact_padded_row_decode(_model()):
+        assert native._qwen3_5_left_padded_attention is stock
+    monkeypatch.setenv("UNSLOTH_MLX_PADDED_ROW_DECODE", "0")
+    with decode.exact_padded_row_decode(model):
+        assert native._qwen3_5_left_padded_attention is stock
+    monkeypatch.delenv("UNSLOTH_MLX_PADDED_ROW_DECODE")
+    with decode.exact_padded_row_decode(model):
+        route = native._qwen3_5_left_padded_attention
+        assert route is not stock and decode._exact_route_native(route) is stock
+        with decode.exact_padded_row_decode(model):
+            assert native._qwen3_5_left_padded_attention is route
+        assert native._qwen3_5_left_padded_attention is route
+    assert native._qwen3_5_left_padded_attention is stock
+    with decode.exact_padded_row_decode(model):
+        native._qwen3_5_left_padded_attention = foreign = lambda *a, **k: None
+    assert native._qwen3_5_left_padded_attention is foreign
+    native._qwen3_5_left_padded_attention = stock
+    monkeypatch.setattr(native, "_qwen3_5_ragged_decode_attention", lambda *a: None)
+    with decode.exact_padded_row_decode(model):
+        assert native._qwen3_5_left_padded_attention is stock
+    monkeypatch.undo()
+    monkeypatch.delenv("UNSLOTH_MLX_PADDED_ROW_DECODE", raising = False)
+    monkeypatch.setattr(mx.metal, "is_available", lambda: False)
+    with decode.exact_padded_row_decode(model):
+        assert native._qwen3_5_left_padded_attention is stock
+
+
+def test_padded_row_decode_is_a_default_inference_scope():
+    scope, = [s for s in decode.INFERENCE_SCOPES if s.enter is decode.exact_padded_row_decode]
+    assert all(scope.admits(call) for call in (None, frozenset({"batch"}), frozenset({"batch", "vision"})))
+    assert scope.opt_in is None and not scope.fast_verify
+
+
+def test_padded_row_decode_serves_flash_next_through_its_batch_invariant_forward_bitwise(monkeypatch):
+    # Qwen3.8 Flash-Next's attention subclasses Qwen3.5's; past the QSA budget a padded step still attends densely.
+    if qwen4 is None:
+        pytest.skip("mlx-vlm without qwen4_exp")
+    from mlx_vlm.models.cache import ArraysCache
+    config = Qwen4TextConfig(
+        model_type = "qwen4_exp_text", hidden_size = 128, num_hidden_layers = 4, num_attention_heads = 8,
+        linear_num_value_heads = 2, linear_num_key_heads = 2, linear_key_head_dim = 32, linear_value_head_dim = 32,
+        linear_conv_kernel_dim = 4, num_experts = 4, num_experts_per_tok = 2, shared_expert_intermediate_size = 16,
+        moe_intermediate_size = 16, rms_norm_eps = 1e-6, vocab_size = 128, num_key_value_heads = 1,
+        max_position_embeddings = 16384, hc_count = 2, hc_lowrank = 8, head_dim = 64, indexer_head_dim = 32,
+        indexer_budget = 32, ngram_vocab_size_base = 100,
+    )
+    mx.random.seed(0)
+    model = qwen4.LanguageModel(config)
+    model.set_dtype(mx.bfloat16)
+    model.eval()
+    lengths = [600, 8500, 900]
+    size, pads = max(lengths), [max(lengths) - n for n in lengths]
+
+    def step():
+        caches = [ArraysCache(size = 4 if "ple" in layer else 2, left_padding = pads) if layer.is_linear
+                  else qwen4.BatchQSAKVCache(pads) for layer in model.model.layers]
+        ids = mx.array([[0] * p + list(range(1, n + 1)) for p, n in zip(pads, lengths)]) % 127 + 1
+        model(ids, cache = caches, position_ids = mx.broadcast_to(mx.arange(size)[None, None], (3, len(lengths), size)))
+        model._rope_deltas, model._position_ids = mx.zeros((len(lengths), 1), mx.int32), None
+        mx.eval([cache.state for cache in caches])
+        gathers.clear()
+        return model(mx.array([[3]] * len(lengths)), cache = caches).logits
+
+    gathers = _counting(monkeypatch, mx, "take")
+    stock = step()
+    assert gathers
+    with decode.exact_batch_invariant_decode(model), decode.exact_padded_row_decode(model):
+        _equal(step(), stock)
+        assert not gathers

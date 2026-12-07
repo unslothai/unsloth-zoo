@@ -284,8 +284,9 @@ def test_no_pad_id_and_no_mask_still_replays(r2):
 
 
 @pytest.mark.parametrize("env", ["UNSLOTH_GRPO_ROUTING_REPLAY", "UNSLOTH_GRPO_ROUTING_REPLAY_R2"])
-def test_looped_model_refuses_routing_replay(monkeypatch, env):
-    # Inkling-2 style loop: every pass reuses the same layers and routers, so per-layer routes collide.
+def test_looped_model_refuses_rollout_routing_replay(monkeypatch, env):
+    # Inkling-2 style loop: vLLM's capture keeps one row per layer, so the passes' rollout routes collide. R2
+    # records every pass on its own (test_routing_replay_looped.py).
     monkeypatch.delenv("UNSLOTH_GRPO_ROUTING_REPLAY", raising = False)
     monkeypatch.delenv("UNSLOTH_GRPO_ROUTING_REPLAY_R2", raising = False)
     monkeypatch.setenv(env, "1")
@@ -294,9 +295,13 @@ def test_looped_model_refuses_routing_replay(monkeypatch, env):
     assert rr.install_routing_replay(plain, None, SimpleNamespace(pad_token_id = PAD)) == NUM_LAYERS
     looped = _model()
     looped.config.loop_num_passes = 3
-    with pytest.warns(UserWarning, match = "looped model"):
-        assert rr.install_routing_replay(looped, None, SimpleNamespace(pad_token_id = PAD)) == 0
-    assert all(not layer.mlp.gate._forward_hooks for layer in looped.model.layers)
+    if env == "UNSLOTH_GRPO_ROUTING_REPLAY":
+        with pytest.warns(UserWarning, match = "looped model"):
+            assert rr.install_routing_replay(looped, None, SimpleNamespace(pad_token_id = PAD)) == 0
+        assert all(not layer.mlp.gate._forward_hooks for layer in looped.model.layers)
+    else:
+        rr.reset_routing_replay()
+        assert rr.install_routing_replay(looped, None, SimpleNamespace(pad_token_id = PAD)) == NUM_LAYERS
     if env == "UNSLOTH_GRPO_ROUTING_REPLAY":
         monkeypatch.setattr(rr, "_engine_arg_names", lambda: {"enable_return_routed_experts"})
         with pytest.warns(UserWarning, match = "looped model"):

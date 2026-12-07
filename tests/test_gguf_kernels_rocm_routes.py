@@ -15,8 +15,6 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 
-"""CPU checks of the GEMV layout ROCm takes: the one-row Q4_1 GEMV uses the flat layout there (gfx1151 Linux and
-Windows decode its split layout wrongly). NVIDIA keeps the layout it had for every format."""
 
 import pytest
 
@@ -32,10 +30,9 @@ def rocm(request, monkeypatch):
     return request.param
 
 
-def test_q4_1_gemv_layout(rocm):
-    assert O._gemv_split(T.Q4_1) is (not rocm)
-    for t in (T.Q4_0, T.Q5_0, T.Q5_1, T.Q8_0, T.Q4_K, T.Q6_K, T.IQ4_XS):
-        assert O._gemv_split(t) is True, t
+def test_gemv_layout(rocm):
+    for t in GGML_BLOCK:
+        assert O._gemv_split(t) is (not rocm), t
 
 
 def test_cuda_layout_unchanged_for_every_format(monkeypatch):

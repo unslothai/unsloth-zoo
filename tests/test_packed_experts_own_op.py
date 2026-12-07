@@ -624,3 +624,73 @@ def test_op_rebuilds_a_plain_operand_or_other_companions():
     assert not pe._is_the_stack(param, scales.clone(), empty, key, meta)
     assert not pe._is_the_stack(param, scales, scales, key, meta)
     assert not pe._is_the_stack(param, scales, empty, key, meta.replace("toy_shift=i3", "toy_shift=i4"))
+
+
+class _ToySymbolic(_ToyOwnGemm):
+    packed_symbolic_ints = ("toy_shift",)
+
+    def __new__(cls, data, requires_grad = False, toy_shift = 0, toy_name = "x", **kwargs):
+        param = super().__new__(cls, data, requires_grad, toy_shift = toy_shift, toy_name = toy_name, **kwargs)
+        param._toy_tag = torch.empty((param.toy_shift, 0), device = data.device)
+        torch._dynamo.maybe_mark_dynamic(param._toy_tag, 0)
+        return param
+
+    def packed_symbolic_values(self):
+        if torch.compiler.is_compiling():
+            return [self._toy_tag.shape[0]]
+        return [self.toy_shift]
+
+
+def test_symbolic_arguments_are_op_operands_not_meta():
+    param = _toy(_ToySymbolic, shift = 5)
+    meta = pe._own_op_meta(param)
+    assert "toy_shift=@0" in meta and "toy_shift=i" not in meta and "toy_name=sabc" in meta
+    assert pe._own_op_meta(_toy(_ToySymbolic, shift = 7)) == meta
+    scales, _ = param._companions()
+    key, empty = type(param)._unsloth_own_key, scales.new_empty((0,))
+    rebuilt = pe._own_rebuild(key, param.data, scales, empty, meta, [5])
+    assert type(rebuilt) is _ToySymbolic and rebuilt.toy_shift == 5 and rebuilt.toy_name == "abc"
+    assert torch.equal(rebuilt.dequantize(torch.float32), param.dequantize(torch.float32))
+    assert pe._is_the_stack(param, scales, empty, key, meta, [5])
+    assert not pe._is_the_stack(param, scales, empty, key, meta, [6])
+    assert not pe._is_the_stack(param, scales, empty, key, meta, [])
+
+
+@pytest.mark.parametrize("transpose_b", [True, False])
+def test_symbolic_op_passes_opcheck(transpose_b):
+    if not hasattr(torch.library, "opcheck"):
+        pytest.skip("torch.library.opcheck needs torch >= 2.4")
+    assert pe._register_own_op_v2() is not None
+    param = _toy(_ToySymbolic)
+    scales, _ = param._companions()
+    key, meta = type(param)._unsloth_own_key, pe._own_op_meta(param)
+    E, N, K = param.shape
+    x = torch.randn(9, K if transpose_b else N, requires_grad = True)
+    args = (x, param.as_subclass(torch.Tensor), scales, scales.new_empty((0,)), torch.tensor([2, 3, 0, 4]),
+            key, meta, [param.toy_shift], N, K, transpose_b)
+    torch.library.opcheck(torch.ops.unsloth_zoo.packed_experts_own_mm_v2.default, args)
+
+
+@needs_tracing
+@pytest.mark.parametrize("transpose_b", [True, False])
+def test_stacks_differing_in_a_symbolic_argument_share_one_graph(transpose_b):
+    from torch._dynamo.testing import CompileCounterWithBackend
+
+    counts = torch.tensor([2, 3, 0, 4])
+    in_dim = 64 if transpose_b else 32
+    counter = CompileCounterWithBackend("aot_eager")
+    torch._dynamo.reset()
+    compiled = torch.compile(
+        lambda x, param: pe.packed_expert_grouped_linear(x, param, counts, transpose_b), backend = counter
+    )
+    for shift in (3, 5, 7, 9):
+        param = _toy(_ToySymbolic, shift = shift)
+        x = torch.randn(9, in_dim, requires_grad = True)
+        x2 = x.detach().clone().requires_grad_(True)
+        out, ref = compiled(x, param), _reference(x2, param, counts, transpose_b)
+        assert torch.equal(out, ref)
+        g = torch.randn_like(out)
+        out.backward(g)
+        ref.backward(g)
+        assert torch.equal(x.grad, x2.grad)
+    assert counter.frame_count == 1, f"{counter.frame_count} graphs for 4 values of a symbolic argument"

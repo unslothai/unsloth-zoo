@@ -313,7 +313,8 @@ def test_an_mla_model_gets_an_mla_backend_not_nothing(monkeypatch):
     """Only the engine arg survives spawn; dropping it for MLA lets FLASHINFER_MLA come back."""
     source = inspect.getsource(vllm_utils.load_vllm)
     marker = source.index("if _UNSLOTH_FLASHINFER_UNUSABLE:")
-    window = source[marker:marker + 500]
+    # The whole pin block, not a fixed length: branches get added between the pins (#3379).
+    window = source[marker:source.index("enable_flashinfer_autotune", marker)]
     assert '"TRITON_MLA"' in window, "MLA models are left with no durable exclusion"
     assert '"FLASH_ATTN"' in window
     assert window.index("_config_uses_mla(config)") < window.index('"TRITON_MLA"')

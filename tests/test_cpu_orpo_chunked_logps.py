@@ -95,16 +95,6 @@ def _step(trainer, model, forward, backward = True):
     return float(loss.detach()), metrics, grads, len(calls)
 
 
-@pytest.fixture(autouse = True)
-def _restore_accelerate_env():
-    """TrainingArguments exports ACCELERATE_MIXED_PRECISION: a bf16 test would autocast every later trainer."""
-    saved = {k: v for k, v in os.environ.items() if k.startswith("ACCELERATE_")}
-    yield
-    for key in [k for k in os.environ if k.startswith("ACCELERATE_")]:
-        del os.environ[key]
-    os.environ.update(saved)
-
-
 @pytest.mark.parametrize("dtype, bf16, tol, lora, chunk_rows", [
     (torch.float32, False, 1e-5, False, 37), (torch.bfloat16, True, 2e-2, False, None),
     (torch.float32, False, 1e-5, True, 37),
@@ -332,7 +322,6 @@ if dist.get_rank() == 0:
 
 
 def _ddp_step(tmp_path, chunked, model_dir):
-    import socket
     import subprocess
     import sys
     script = tmp_path / "ddp_orpo.py"
@@ -343,9 +332,9 @@ def _ddp_step(tmp_path, chunked, model_dir):
     env = {k: v for k, v in os.environ.items() if not k.startswith("ACCELERATE_")}
     env.update(UNSLOTH_CPU_CHUNKED_PREFERENCE = chunked, CUDA_VISIBLE_DEVICES = "", OMP_NUM_THREADS = "2",
                PYTHONPATH = os.pathsep.join([root, os.environ.get("PYTHONPATH", "")]))
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
+    from _rendezvous_port import free_port
+
+    port = free_port()
     run = subprocess.run([sys.executable, "-m", "torch.distributed.run", "--nproc_per_node", "2",
                           "--master_port", str(port), str(script), model_dir, str(result)],
                          env = env, capture_output = True, text = True, timeout = 900)

@@ -43,6 +43,11 @@ a row records the experts it was routed to. That forward is the one pi_old comes
 no-grad old logprob forward, or the first policy forward when pi_old is taken from it), so the later
 forwards of that row (num_iterations > 1, later minibatches) replay them. Rows R3 has rollout routes
 for keep those.
+
+Looped models (Inkling-2 style, `loop_num_passes` > 1, the same decoder layers and routers run once per
+pass): R2 records and replays each visit of a looped layer on its own (visit v of layer i is row
+v * num_layers + i), counting the visits of every decoder forward; a checkpoint recompute finds its visit by the
+router input it reproduces. R3 needs a vLLM that captures one row per layer visit (vLLM >= 0.35); otherwise R3 stays off.
 """
 
 __all__ = [
@@ -71,6 +76,7 @@ import typing
 import warnings
 from collections import OrderedDict
 from collections.abc import Sequence
+from types import SimpleNamespace
 
 import torch
 import torch.nn.functional as F
@@ -118,9 +124,14 @@ def _pack_routed_weights(topk_ids, topk_weights):
     return torch.cat([topk_ids.to(torch.int32), bits & 0xFFFF, (bits >> 16) & 0xFFFF], dim = -1)
 
 
+def _host_tensor(x):
+    # vLLM captures are numpy: as_tensor would place them on a non-CPU default device (torch.set_default_device).
+    return x if torch.is_tensor(x) else torch.as_tensor(x, device = "cpu")
+
+
 def _unpack_routed_weights(routed, top_k):
     """vLLM's widened capture [..., 3k] -> (ids [..., k], fp32 weights [..., k])."""
-    routed = torch.as_tensor(routed).to(torch.int64)
+    routed = _host_tensor(routed).to(torch.int64)
     ids = routed[..., :top_k]
     bits = (routed[..., top_k : 2 * top_k] & 0xFFFF) | ((routed[..., 2 * top_k :] & 0xFFFF) << 16)
     # int64 -> int32 keeps the low 32 bits, i.e. the fp32 pattern.
@@ -239,17 +250,85 @@ def _config_is_hybrid_attention(config):
 def _loop_passes(config):
     """Passes over the same decoder layers (Inkling-2 style looped models), 1 when not looped."""
     for sub in (config, getattr(config, "text_config", None)):
-        value = getattr(sub, "loop_num_passes", None) if sub is not None else None
-        if isinstance(value, int) and value > 1:
-            return value
+        if sub is None:
+            continue
+        loop = getattr(sub, "loop_config", None)
+        for value in (
+            getattr(sub, "loop_num_passes", None),
+            getattr(sub, "num_loop_passes", None),
+            loop.get("num_passes", None) if isinstance(loop, dict) else None,
+        ):
+            # First set value wins: a serving override of 1 pass must not fall through to loop_config.
+            if isinstance(value, int) and not isinstance(value, bool):
+                return value if value > 1 else 1
     return 1
+
+
+def _loop_core(config):
+    for sub in (config, getattr(config, "text_config", None)):
+        if sub is None:
+            continue
+        start, end = getattr(sub, "loop_layer_index_start", None), getattr(sub, "loop_layer_index_end", None)
+        loop = getattr(sub, "loop_config", None)
+        if (start is None or end is None) and isinstance(loop, dict):
+            start, end = loop.get("core_start", None), loop.get("core_end", None)
+        if isinstance(start, int) and isinstance(end, int) and 0 <= start < end:
+            return range(start, end)
+    return None
+
+
+def _visit_map(config, num_layers = None):
+    """(trainer rows, vLLM rows, vLLM width) per layer visit of a looped model; None unless looped with known layers."""
+    passes, core = _loop_passes(config), _loop_core(config)
+    if passes <= 1 or core is None:
+        return None
+    if num_layers is None:
+        for sub in (getattr(config, "text_config", None), config):
+            num_layers = getattr(sub, "num_hidden_layers", None) if sub is not None else None
+            if isinstance(num_layers, int):
+                break
+    if not isinstance(num_layers, int) or core.stop > num_layers:
+        return None
+    keys, rows = [], []
+    for i in range(num_layers):
+        if i < core.start:
+            visits = [i]
+        elif i >= core.stop:
+            visits = [i + (passes - 1) * len(core)]
+        else:
+            visits = [i + v * len(core) for v in range(passes)]
+        for v, row in enumerate(visits):
+            keys.append(v * num_layers + i)
+            rows.append(row)
+    return torch.tensor(keys, device = "cpu"), torch.tensor(rows, device = "cpu"), num_layers + (passes - 1) * len(core)
+
+
+def _vllm_captures_layer_visits():
+    """True when vLLM sizes its routed-experts capture by num_layer_visits; probes past Unsloth's routing-weights wrapper."""
+    try:
+        from vllm.model_executor.layers.fused_moe import routed_experts_capturer as capturer_module
+        shape_fn = inspect.unwrap(capturer_module._get_routed_experts_shape)
+        model_config = SimpleNamespace(
+            hf_text_config = SimpleNamespace(num_layer_visits = 5),
+            get_total_num_hidden_layers = lambda: 3,
+            get_num_experts = lambda: 4,
+            get_num_experts_per_tok = lambda: 2,
+        )
+        return shape_fn(SimpleNamespace(model_config = model_config))[0] == 5
+    except Exception:
+        return False
+
+
+def _looped_r3_supported(config):
+    return _visit_map(config) is not None and _vllm_captures_layer_visits()
 
 
 def _warn_looped(passes):
     warnings.warn(
-        f"Unsloth: MoE routing replay is off for this looped model (loop_num_passes = {passes}): it keys "
-        "routes by layer, and every pass reuses the same layers and routers, so the passes' routes would "
-        "overwrite each other.",
+        f"Unsloth: rollout routing replay ({ROUTING_REPLAY_ENV}) is off for this looped model (loop_num_passes = "
+        f"{passes}): this vLLM's routed experts capture keeps one row per layer (vLLM >= 0.35 keeps one per layer "
+        f"visit), and every pass reuses the same layers and routers, so the passes' routes would overwrite each other. "
+        f"Old-policy replay ({ROUTING_REPLAY_R2_ENV}=1) records every pass on its own and stays available.",
         stacklevel = 3,
     )
 
@@ -268,7 +347,7 @@ def routing_replay_engine_args(config):
     """Extra vLLM engine args, empty unless requested, supported and the model is MoE."""
     if not routing_replay_requested() or not _config_is_moe(config):
         return {}
-    if _loop_passes(config) > 1:
+    if _loop_passes(config) > 1 and not _looped_r3_supported(config):
         _warn_looped(_loop_passes(config))
         return {}
     if not vllm_supports_routed_experts():
@@ -324,7 +403,8 @@ class _ReplayState:
         # Read in compiled regions instead of the list, whose length would become a Dynamo guard.
         self.has_pending = False
         self.recomputed = False
-        self.layer_inputs = {}
+        # Input addresses of the layer running now. One slot, not a dict keyed by layer: a Dynamo guard per layer.
+        self.layer_input = None
         self.stats = dict(
             recorded = 0,
             forwards = 0,
@@ -339,6 +419,7 @@ class _ReplayState:
         self.changed = None
         self.warned_invalid = False
         self.warned_evicted = False
+        self.warned_visits = False
         # Rollout fp32 routing weights [tokens, layers, k] beside `current` (NaN: none for that row).
         self.current_weights = None
         # R2: old-policy routes recorded by forwards without grad, attended tokens -> int16 rows.
@@ -352,6 +433,11 @@ class _ReplayState:
         self.r2_generating = False
         self.num_layers = None
         self.moe_layers = ()
+        # Looped models: loop passes, and router calls per layer in the current forward.
+        self.passes = 1
+        self.visits = {}
+        self.r3_off = False
+        self.visit_map = None
 
 
 _STATE = _ReplayState()
@@ -410,7 +496,7 @@ def _fill_prefix(rows, full, start, store, weights = None):
         stores += [call[0] for call in reversed(next(reversed(_STATE.generations.values())))]
     merged = rows[:start].clone()
     merged_weights = None if weights is None else weights[:start].clone()
-    seen = torch.zeros(rows.shape[:-1], dtype = torch.bool)[:start]
+    seen = torch.zeros(rows.shape[:-1], dtype = torch.bool, device = rows.device)[:start]
     conflict = seen.clone()
     for candidate in stores:
         for key, earlier in candidate.items():
@@ -427,7 +513,7 @@ def _fill_prefix(rows, full, start, store, weights = None):
                 merged[:m] = torch.where(new.unsqueeze(-1), part, merged[:m])
                 if merged_weights is not None:
                     earlier_weights = getattr(candidate, "weights", {}).get(key, None)
-                    part_weights = torch.full(part.shape, float("nan")) if earlier_weights is None \
+                    part_weights = torch.full(part.shape, float("nan"), device = part.device) if earlier_weights is None \
                         or earlier_weights.shape[1:] != part.shape[1:] else earlier_weights[:m]
                     merged_weights[:m] = torch.where(new.unsqueeze(-1), part_weights, merged_weights[:m])
                 seen[:m] |= new
@@ -469,9 +555,9 @@ def _keep_earlier_turns(rows, wrows, prompt_ids):
     known = ~(earlier < 0).all(dim = -1) | (earlier == _DISPUTED).all(dim = -1)
     rows[:n] = torch.where(known.unsqueeze(-1), earlier, rows[:n])
     if earlier_weights is not None and earlier_weights.shape == earlier.shape and wrows is None:
-        wrows = torch.full(rows.shape, float("nan"), dtype = torch.float32)
+        wrows = torch.full(rows.shape, float("nan"), dtype = torch.float32, device = rows.device)
     if wrows is not None:
-        taken = torch.full(earlier.shape, float("nan"), dtype = torch.float32) \
+        taken = torch.full(earlier.shape, float("nan"), dtype = torch.float32, device = earlier.device) \
             if earlier_weights is None or earlier_weights.shape != earlier.shape else earlier_weights.float()
         wrows[:n] = torch.where(known.unsqueeze(-1), taken, wrows[:n])
     _STATE.stats["earlier_turn_rows"] = _STATE.stats.get("earlier_turn_rows", 0) + int(known.reshape(n, -1).any(-1).sum())
@@ -491,14 +577,14 @@ class _Store(dict):
 
 def _narrow_ids(ids):
     # Checked while still wide: an id past int16 would wrap onto a real expert. Negative ids stay sentinels.
-    ids = torch.as_tensor(ids).long()
+    ids = _host_tensor(ids).long()
     ids = torch.where((ids < 0) | (ids > torch.iinfo(torch.int16).max), torch.full_like(ids, -1), ids)
     return ids.to(torch.int16)
 
 
 def _as_routes(routed):
     """(ids int16, weights fp32 or None) from one vLLM capture."""
-    routed = torch.as_tensor(routed)
+    routed = _host_tensor(routed)
     if _PACKED_TOP_K and routed.dim() >= 1 and routed.shape[-1] == 3 * _PACKED_TOP_K:
         ids, weights = _unpack_routed_weights(routed, _PACKED_TOP_K)
         return _narrow_ids(ids), weights
@@ -551,10 +637,10 @@ def record_routed_experts(request_outputs, pad_token_id = None, prompt_starts = 
                 continue
             full = prompt_ids + list(completion.token_ids)
             # vLLM never forwards the last sampled token, so it has no routing.
-            rows = torch.full((len(full),) + tuple(routed.shape[1:]), -1, dtype = torch.int16)
+            rows = torch.full((len(full),) + tuple(routed.shape[1:]), -1, dtype = torch.int16, device = "cpu")
             wrows = None
             if weights is not None or prompt_weights is not None:
-                wrows = torch.full(rows.shape, float("nan"), dtype = torch.float32)
+                wrows = torch.full(rows.shape, float("nan"), dtype = torch.float32, device = "cpu")
             if split:
                 parts = [(len(prompt_ids), routed, weights)]
                 if prompt_routed is not None and prompt_routed.shape[1:] == routed.shape[1:]:
@@ -631,9 +717,15 @@ def _interior_pad(full, pad):
     return bool(real) and any(t == pad for t in full[real[0] : real[-1] + 1])
 
 
+def _pad_before_last_real(full, pad):
+    """A pad id before the last real token: captures hold no padding, so it was an attended eos."""
+    real = [i for i, t in enumerate(full) if t != pad]
+    return bool(real) and any(t == pad for t in full[: real[-1]])
+
+
 def _lookup_routes(key, exact = False, edge_pads_only = False):
     """(expert id rows, fp32 weight rows or None) for `key`; (None, None) when unrecorded.
-    edge_pads_only: the pad-stripped match may only have dropped leading or trailing pad ids."""
+    edge_pads_only: the pad-stripped match may only have dropped trailing pad ids of the capture."""
     for rollout in reversed(_STATE.generations.values()):
         found = found_weights = None
         missing = False
@@ -647,14 +739,14 @@ def _lookup_routes(key, exact = False, edge_pads_only = False):
             else:
                 full = unpadded.get(key, None)
                 rows = None
-                if full is not None and edge_pads_only and _interior_pad(full, pad):
-                    # The capture attended an interior eos this row lacks: another causal prefix.
+                if full is not None and edge_pads_only and _pad_before_last_real(full, pad):
+                    # The capture attended a leading or interior eos this row lacks: another causal prefix.
                     full = None
                 if full is not None and full not in store:
                     missing |= full in getattr(store, "missing", ())
                     full = None
                 if full is not None:
-                    keep = torch.tensor([t != pad for t in full], dtype = torch.bool)
+                    keep = torch.tensor([t != pad for t in full], dtype = torch.bool, device = "cpu")
                     rows = store[full][keep]
                     weights = getattr(store, "weights", {}).get(full, None)
                     weights = None if weights is None else weights[keep]
@@ -669,6 +761,56 @@ def _lookup_routes(key, exact = False, edge_pads_only = False):
         if missing:
             # Older captures of these tokens came from another policy.
             return None, None
+    return None, None
+
+
+def _prefix_routes(key, exact, edge_pads_only):
+    """Routes for a row vLLM generated only part of (TRL trimmed it) or more than (it ends on an unforwarded tool
+    observation). Routes are causal, so the longest captures sharing the row's start replay the shared rows and
+    the rest stay natural (-1). UNSLOTH_GRPO_ROUTING_REPLAY_PREFIX=0 turns it off."""
+    if not key or os.environ.get("UNSLOTH_GRPO_ROUTING_REPLAY_PREFIX", "1") == "0":
+        return None, None
+    n = len(key)
+    for rollout in reversed(_STATE.generations.values()):
+        best, best_len = {}, 0
+        for store, unpadded, pad in reversed(rollout):
+            # Missing captures count: an unavailable current-policy capture must not fall through to older rollouts.
+            keys = (*store.keys(), *getattr(store, "missing", ())) if (exact or pad is None) else unpadded.keys()
+            for candidate in keys:
+                if candidate == key:
+                    # The exact lookup saw this key and kept it natural (missing or another causal prefix).
+                    return None, None
+                shared = min(len(candidate), n)
+                if shared == 0 or shared < best_len or candidate[:shared] != key[:shared]:
+                    continue
+                if shared > best_len:
+                    best, best_len = {}, shared
+                best[candidate] = None
+        if not best:
+            continue
+        # Siblings sharing the whole row are reconciled like duplicate captures: disagreeing rows stay natural.
+        found = found_weights = None
+        for candidate in best:
+            rows, weights = _lookup_routes(candidate, exact, edge_pads_only)
+            if rows is None or rows.shape[0] != len(candidate):
+                continue
+            rows = rows[:best_len]
+            if found is None:
+                found, found_weights = rows, None if weights is None else weights[:best_len]
+            else:
+                found = _agreed(found, rows)
+        if found is None:
+            return None, None
+        found = found.clamp_min(-1)
+        if best_len < n:
+            tail = (n - best_len,) + tuple(found.shape[1:])
+            found = torch.cat([found, found.new_full(tail, -1)])
+            if found_weights is not None:
+                tail = (n - best_len,) + tuple(found_weights.shape[1:])
+                found_weights = torch.cat([found_weights, found_weights.new_full(tail, float("nan"))])
+        if not torch.compiler.is_compiling():
+            _STATE.stats["prefix_rows"] = _STATE.stats.get("prefix_rows", 0) + best_len
+        return found, found_weights
     return None, None
 
 
@@ -773,6 +915,8 @@ def wrap_vllm_generate(llm):
         except Exception as error:
             warnings.warn(f"Unsloth: routing replay could not set routed_experts_prompt_start: {error}")
         outputs = generate(*args, **kwargs)
+        if _STATE.r3_off:
+            return outputs
         try:
             outputs_list = outputs if isinstance(outputs, (list, tuple)) else [outputs]
             record_routed_experts(outputs_list, prompt_starts = _prompt_starts(args, kwargs, len(outputs_list)))
@@ -805,12 +949,33 @@ def _fit_layers(rows, width, fill):
     if not moe or _STATE.num_layers is None:
         return None
     if rows.shape[1] == len(moe) and width == _STATE.num_layers:
-        out = torch.full((rows.shape[0], width) + tuple(rows.shape[2:]), fill, dtype = rows.dtype)
+        out = torch.full((rows.shape[0], width) + tuple(rows.shape[2:]), fill, dtype = rows.dtype, device = rows.device)
         out[:, moe] = rows
         return out
     if rows.shape[1] == _STATE.num_layers and width == len(moe):
         return rows[:, moe]
     return None
+
+
+def _fit_visits(rows, fill):
+    """vLLM per-visit rows -> visit-major trainer rows; None for another visit count."""
+    if _STATE.visit_map is None or rows.dim() != 3:
+        return rows
+    keys, vllm_rows, width = _STATE.visit_map
+    if rows.shape[1] != width:
+        if not _STATE.warned_visits:
+            _STATE.warned_visits = True
+            warnings.warn(
+                f"Unsloth: routing replay got rollout routes with {rows.shape[1]} layer rows, but this looped model "
+                f"has {width} layer visits; those rows keep the trainer's own routing."
+            )
+        return None
+    out = torch.full(
+        (rows.shape[0], _STATE.num_layers * _STATE.passes) + tuple(rows.shape[2:]), fill,
+        dtype = rows.dtype, device = rows.device,
+    )
+    out[:, keys.to(rows.device)] = rows[:, vllm_rows.to(rows.device)]
+    return out
 
 
 def _r2_new_rollout():
@@ -825,6 +990,14 @@ def _r2_lookup(key, exact):
         return None
     rows = (_STATE.r2_exact if exact else _STATE.r2_unpadded).get(key, None)
     return None if rows is None else torch.from_numpy(rows)
+
+
+def _r3_routes(found):
+    routed, weights = found
+    routed = None if routed is None else _fit_visits(routed, -1)
+    if routed is None:
+        return None, None
+    return routed, None if weights is None else _fit_visits(weights, float("nan"))
 
 
 def _build_replay(input_ids, position_ids, attention_mask = None, use_r2 = False, r2_new = None):
@@ -845,7 +1018,9 @@ def _build_replay(input_ids, position_ids, attention_mask = None, use_r2 = False
     for row, start, end in _segments(ids, position_ids):
         tokens = ids_list[row][start:end]
         routed = weights = None
-        from_r2 = False
+        from_r2 = skip_stripped = False
+        # (key, exact, edge_pads_only, cols) of each R3 miss, for the prefix fallback.
+        tried = []
         # A trustworthy mask names every attended token, so the pad-stripped key may only drop edge pads.
         edge_pads_only = False
         if mask_list is not None:
@@ -853,47 +1028,55 @@ def _build_replay(input_ids, position_ids, attention_mask = None, use_r2 = False
             cols = [start + i for i in range(end - start) if mask_list[row][start + i]]
             if cols:
                 attended = tuple(ids_list[row][c] for c in cols)
-                routed, weights = _lookup_routes(attended, exact = True)
+                routed, weights = _r3_routes(_lookup_routes(attended, exact = True))
+                if routed is None:
+                    tried.append((attended, True, False, cols))
                 if routed is None and use_r2:
                     routed = _r2_lookup(attended, exact = True)
                     from_r2 = routed is not None
                 edge_pads_only = True
-                if routed is None and pad is not None and pad in attended:
-                    # An attended pad id is a real token (pad == eos): dropping it would match
-                    # another history, so a miss keeps the natural routing.
-                    unmatched += len(cols)
-                    if r2_new is not None:
-                        r2_new.append((row, start, end))
-                    continue
+                # An attended pad id is a real token (pad == eos): dropping it would match another history.
+                skip_stripped = routed is None and pad is not None and pad in attended
         elif pad is not None and pad in tokens:
             # Packed segments hold only attended tokens: try the whole history first.
             cols = list(range(start, end))
-            routed, weights = _lookup_routes(tuple(tokens), exact = True)
+            routed, weights = _r3_routes(_lookup_routes(tuple(tokens), exact = True))
+            if routed is None:
+                tried.append((tuple(tokens), True, False, cols))
             if routed is None and use_r2:
                 routed = _r2_lookup(tuple(tokens), exact = True)
                 from_r2 = routed is not None
-        if routed is None:
+        if routed is None and not skip_stripped:
             cols = [start + i for i, t in enumerate(tokens) if pad is None or t != pad]
             if not cols:
                 continue
-            routed, weights = _lookup_routes(_make_key(tokens, pad), edge_pads_only = edge_pads_only)
+            routed, weights = _r3_routes(_lookup_routes(_make_key(tokens, pad), edge_pads_only = edge_pads_only))
+            if routed is None:
+                tried.append((_make_key(tokens, pad), False, edge_pads_only, cols))
             if routed is None and use_r2:
                 routed = _r2_lookup(_make_key(tokens, pad), exact = False)
                 from_r2 = routed is not None
-        if routed is None and r2_new is not None:
-            r2_new.append((row, start, end))
+        if routed is None:
+            # R2 records this row even on a prefix match: its tail rows are this forward's own routing.
+            if r2_new is not None:
+                r2_new.append((row, start, end))
+            for key, exact, edge, key_cols in tried:
+                routed, weights = _r3_routes(_prefix_routes(key, exact, edge))
+                if routed is not None:
+                    cols = key_cols
+                    break
         if routed is None or routed.shape[0] != len(cols):
             unmatched += len(cols)
             continue
         if out is None:
-            out = torch.full((rows * T,) + tuple(routed.shape[1:]), -1, dtype = torch.int16)
+            out = torch.full((rows * T,) + tuple(routed.shape[1:]), -1, dtype = torch.int16, device = "cpu")
             if _VLLM_WEIGHTS_PACKED:
-                out_weights = torch.full(out.shape, float("nan"), dtype = torch.float32)
+                out_weights = torch.full(out.shape, float("nan"), dtype = torch.float32, device = "cpu")
         routed = _fit_layers(routed, out.shape[1], -1) if routed.dim() == 3 and out.dim() == 3 else routed
         if routed is None or routed.shape[1:] != out.shape[1:]:
             unmatched += len(cols)
             continue
-        index = torch.tensor(cols) + row * T
+        index = torch.tensor(cols, device = "cpu") + row * T
         out[index] = routed.to(torch.int16)
         if out_weights is not None and weights is not None:
             weights = _fit_layers(weights, out.shape[1], float("nan")) if weights.dim() == 3 else None
@@ -922,9 +1105,10 @@ def _r2_store_forward():
     ids, position_ids, attention_mask, segments = meta
     rows, T = ids.shape
     k = next(iter(capture.values())).shape[-1]
-    full = torch.full((rows * T, _STATE.num_layers, k), -1, dtype = torch.int16)
+    width = _STATE.num_layers * _STATE.passes
+    full = torch.full((rows * T, width, k), -1, dtype = torch.int16, device = "cpu")
     for layer_index, routed in capture.items():
-        if layer_index < _STATE.num_layers and routed.shape == (rows * T, k):
+        if layer_index < width and routed.shape == (rows * T, k):
             full[:, layer_index] = routed.to("cpu", torch.int16)
     full = full.numpy().copy()  # numpy: forwards under inference_mode make inference tensors
     pad = _STATE.pad_token_id
@@ -976,6 +1160,8 @@ def _decoder_pre_hook(module, args, kwargs, parent_input_ids = (), moe_layers = 
     _count("forwards")
     _STATE.forwarded_since_record = True
     _STATE.in_forward = True
+    if _STATE.passes > 1:
+        _STATE.visits = {}
     _STATE.record = None
     if torch.is_grad_enabled() and _uses_checkpointing(module):
         if _STATE.recomputed:
@@ -1053,7 +1239,7 @@ def _signature_projection(width, device):
     projection = _SIGNATURE_PROJECTIONS.get(key)
     if projection is None:
         generator = torch.Generator().manual_seed(0x5EED)
-        projection = torch.randn(width, 2, generator = generator, dtype = torch.float32).to(device)
+        projection = torch.randn(width, 2, generator = generator, dtype = torch.float32, device = "cpu").to(device)
         _SIGNATURE_PROJECTIONS[key] = projection
     return projection
 
@@ -1090,44 +1276,15 @@ def _input_signature(args, tokens):
 def _recomputed_routes(layer_index, ids2, signature = None, layer_input = None):
     # A router call outside a decoder forward is a checkpoint recompute: pick the recorded forward
     # whose natural routing it reproduces, without a host sync. None when no forward was recorded.
-    if torch.compiler.is_compiling():
-        return _compiled_recomputed_routes(layer_index, ids2, signature, layer_input)
-    if not _STATE.pending:
+    # Compiled routers pick at run time, inside the opaque route op (_route_impl).
+    if torch.compiler.is_compiling() or not _STATE.pending:
         return None
     _STATE.recomputed = True
     return _pick_recorded(layer_index, ids2, signature, layer_input)
 
 
-def _compiled_recomputed_routes(layer_index, ids2, signature, layer_input):
-    # Opaque so Dynamo never guards on the pending list's length (recompile per forward count).
-    if not _STATE.has_pending:
-        return None
-    _STATE.recomputed = True
-    return _RECOMPUTE_OP(ids2, signature, layer_input, layer_index)
-
-
 def _no_weights(ids2):
     return torch.full(ids2.shape, float("nan"), dtype = torch.float32, device = ids2.device)
-
-
-def _recompute_impl(
-    ids2: torch.Tensor, signature: typing.Optional[torch.Tensor],
-    layer_input: typing.Optional[torch.Tensor], layer_index: int,
-) -> typing.Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    if _STATE.pending:
-        # Run time: a non-reentrant recompute stops early, so a traced assignment would never run.
-        _STATE.recomputed = True
-    picked = _pick_recorded(layer_index, ids2, signature, layer_input) if _STATE.pending else _NATURAL
-    if picked is _NATURAL:
-        return (*_natural_impl(ids2), _no_weights(ids2))
-    forced, valid = picked[0], picked[1]
-    weights = picked[2] if len(picked) > 2 else None
-    weights = _no_weights(ids2) if weights is None else weights.to(ids2.device, torch.float32).clone()
-    return forced.long().clone(), valid.reshape(ids2.shape[0], 1).to(ids2.device).clone(), weights
-
-
-def _recompute_fake(ids2, signature, layer_input, layer_index):
-    return (*_natural_fake(ids2), ids2.new_empty(ids2.shape, dtype = torch.float32))
 
 
 def _natural_impl(ids2: torch.Tensor) -> typing.Tuple[torch.Tensor, torch.Tensor]:
@@ -1142,7 +1299,9 @@ def _natural_fake(ids2):
 
 
 def _pick_recorded(layer_index, ids2, signature, layer_input):
-    candidates = [r[layer_index] for r in _STATE.pending if layer_index in r and r[layer_index][1].shape == ids2.shape]
+    # A recompute does not know its loop visit: every visit is a candidate, matched like separate forwards.
+    keys = _visit_keys(layer_index)
+    candidates = [r[key] for r in _STATE.pending for key in keys if key in r and r[key][1].shape == ids2.shape]
     if not candidates:
         # No replay: recompute as it ran; non-reentrant checkpoint rejects extra saved tensors.
         return _NATURAL
@@ -1396,9 +1555,18 @@ def _compact_ids(forced):
 
 def _router_hook(layer_index, compact = None):
     # compact: (MoE index, MoE layer count) for mixed dense/MoE; vLLM 0.21 skips dense layers.
-    def hook(module, args, output):
+    # Compiled, the layer is read from this graph input, never from the ints above. Pinned to the CPU: on meta
+    # the fake op would run instead of the real one, on a GPU every router call syncs.
+    where = torch.tensor(
+        [layer_index, -1 if compact is None else compact[0], -1 if compact is None else compact[1]],
+        dtype = torch.int64, device = "cpu",
+    )
+    # The compiled hook calls the routing ops: register them now, eagerly, for every caller of this factory.
+    _layer_inputs_op()
+
+    def hook(module, args, output, key = layer_index):
         replay = _STATE.current
-        row = layer_index
+        row = key
         if compact is not None and replay is not None and replay.dim() == 3 and replay.shape[1] == compact[1]:
             row = compact[0]
         positions = _split_router_output(output)
@@ -1431,8 +1599,8 @@ def _router_hook(layer_index, compact = None):
         if wants_signature:
             signature = _input_signature(args, ids2.shape[0])
         # Read once and clear; traced with the pre hook, this is the op's runtime output.
-        layer_input = _STATE.layer_inputs.get(layer_index)
-        _STATE.layer_inputs[layer_index] = None
+        layer_input = _STATE.layer_input
+        _STATE.layer_input = None
         if _STATE.in_forward:
             recomputed = None
         elif torch.compiler.is_compiling() and _STATE.has_pending \
@@ -1518,7 +1686,7 @@ def _router_hook(layer_index, compact = None):
             if _STATE.record is not None:
                 _STATE.has_pending = True
                 # A copy: the output ids may alias forced, and MoE blocks can reuse them in place.
-                _STATE.record[layer_index] = (
+                _STATE.record[key] = (
                     _fingerprint(ids2), _compact_ids(forced), valid, signature, layer_input, rollout_weights,
                 )
         else:
@@ -1527,7 +1695,7 @@ def _router_hook(layer_index, compact = None):
             forced = torch.where(valid, forced, ids2.long())
             if mirror:
                 # Recorded too, else an identical replayed forward would donate its forced experts.
-                _STATE.record[layer_index] = (
+                _STATE.record[key] = (
                     _fingerprint(ids2), _compact_ids(forced), valid, signature, layer_input, None,
                 )
         new_weights = _reweight(formula, module, logits2, forced)
@@ -1569,17 +1737,185 @@ def _router_hook(layer_index, compact = None):
         return tuple(output)
 
     def hook_with_r2(module, args, output):
-        result = hook(module, args, output)
+        if torch.compiler.is_compiling() and getattr(module, "_unsloth_replay_formula", None) is not None:
+            return _compiled_router_hook(module, args, output, where)
+        key = layer_index
+        if _STATE.passes > 1:
+            # Outside a forward (a checkpoint recompute) the visit is unknown: no row, the recompute picks it.
+            key = _visit_key(layer_index) if _STATE.in_forward else (_STATE.num_layers or 0) * _STATE.passes
+        result = hook(module, args, output, key)
         if _STATE.r2_capture is not None and _STATE.in_forward:
             # R2: the experts this forward without grad routed to (forced or natural).
             routed = output if result is None else result
             positions = _split_router_output(routed)
             if positions is not None:
                 ids = routed[positions[2]]
-                _STATE.r2_capture[layer_index] = ids.detach().reshape(-1, ids.shape[-1])
+                _STATE.r2_capture[key] = ids.detach().reshape(-1, ids.shape[-1])
         return result
 
     return hook_with_r2
+
+
+_SUM_RENORM = ("probs_renorm", "sigmoid_renorm", "sqrtsoftplus_renorm")
+
+
+def _compiled_router_hook(module, args, output, where):
+    """One graph per grad mode across layers, loop passes and recomputes; per-call state stays in the opaque ops,
+    never a guard. Traced apart, forward and recompute save different tensors, which non-reentrant checkpoint rejects."""
+    positions = _split_router_output(output)
+    if positions is None:
+        return None
+    li, wi, ii, dense = positions
+    logits, weights, ids = output[li], output[wi], output[ii]
+    num_experts = logits.shape[-1]
+    logits2 = logits.reshape(-1, num_experts)
+    ids2 = ids.reshape(-1, ids.shape[-1])
+    if dense:
+        scores2 = weights.reshape(logits2.shape)
+        weights2 = scores2.gather(-1, ids2.long())
+    else:
+        weights2 = weights.reshape(ids2.shape)
+    formula = module._unsloth_replay_formula
+    x = args[0] if args and torch.is_tensor(args[0]) and args[0].is_floating_point() else None
+    layer_input = _STATE.layer_input
+    _STATE.layer_input = None
+    replays = isinstance(formula, str)
+    forced, valid, rollout_weights, key = _ROUTE_OP(
+        ids2, None if x is None else x.detach(), layer_input, where, num_experts, replays,
+    )
+    if not replays:
+        # No formula for this router: natural routing, still counted as a loop visit and captured for R2.
+        output = list(output)
+        output[ii] = _FINISH_OP(ids2, ids2, None, key, False).reshape(ids.shape)
+        return tuple(output)
+    new_weights = _reweight(formula, module, logits2, forced)
+    scale = _replay_scale(module)
+    if scale != 1.0:
+        new_weights = new_weights * scale
+    expert_scale = _expert_scale(module, num_experts)
+    expert_factor = None
+    if expert_scale is not None:
+        expert_factor = expert_scale[forced.clamp(0, num_experts - 1)]
+        new_weights = new_weights * expert_factor
+    if formula in _SUM_RENORM:
+        valid = valid & (new_weights.sum(dim = -1, keepdim = True) > 0)
+        forced = torch.where(valid, forced, ids2.long())
+    weight_rows = None
+    if _VLLM_WEIGHTS_PACKED:
+        # Rollout weights are NaN for rows without them, so those keep the trainer's.
+        new_weights, weight_rows = _apply_rollout_weights(
+            new_weights, rollout_weights, valid, formula.endswith("_renorm"), scale, expert_factor,
+        )
+    new_weights = new_weights.to(weights2.dtype)
+    new_weights = torch.where(valid, new_weights, weights2)
+    # Use the op's output (the routed ids), so a graph never drops the op.
+    routed = _FINISH_OP(forced.to(ids.dtype), ids2, weight_rows, key, True)
+    if dense:
+        new_weights = torch.zeros_like(scores2).scatter(-1, routed.long(), new_weights)
+        new_weights = torch.where(valid, new_weights, scores2)
+    output = list(output)
+    output[ii] = routed.reshape(ids.shape)
+    output[wi] = new_weights.reshape(weights.shape)
+    return tuple(output)
+
+
+def _route_impl(
+    ids2: torch.Tensor, x: typing.Optional[torch.Tensor], layer_input: typing.Optional[torch.Tensor],
+    where: torch.Tensor, num_experts: int, replays: bool,
+) -> typing.Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    layer_index, compact_index, compact_layers = where.tolist()
+    key = layer_index
+    if _STATE.passes > 1:
+        # Outside a forward (a checkpoint recompute) the visit is unknown: no row, the recompute picks it.
+        key = _visit_key(layer_index) if _STATE.in_forward else (_STATE.num_layers or 0) * _STATE.passes
+    picked = _replayed_routes(ids2, x, layer_input, layer_index, key, compact_index, compact_layers, num_experts) \
+        if replays else None
+    if picked is None:
+        forced, valid = _natural_impl(ids2)
+        weights = _no_weights(ids2)
+    else:
+        forced, valid, weights = picked
+        weights = _no_weights(ids2) if weights is None else weights.to(ids2.device, torch.float32)
+    # Fresh tensors: none may alias an input or a record, which Inductor could then reuse in place.
+    return (
+        forced.long().clone(), valid.reshape(ids2.shape[0], 1).to(ids2.device).clone(), weights.clone(),
+        torch.tensor(key, dtype = torch.int64, device = "cpu"),
+    )
+
+
+def _route_fake(ids2, x, layer_input, where, num_experts, replays):
+    return (
+        *_natural_fake(ids2), ids2.new_empty(ids2.shape, dtype = torch.float32),
+        torch.empty((), dtype = torch.int64, device = "cpu"),
+    )
+
+
+def _replayed_routes(ids2, x, layer_input, layer_index, key, compact_index, compact_layers, num_experts):
+    replay = _STATE.current
+    row = key
+    if compact_index >= 0 and replay is not None and replay.dim() == 3 and replay.shape[1] == compact_layers:
+        row = compact_index
+    signature = None
+    if _STATE.pending and (_STATE.record is not None or not _STATE.in_forward) and x is not None:
+        signature = _input_signature((x,), ids2.shape[0])
+    recomputed = None if _STATE.in_forward else _recomputed_routes(layer_index, ids2, signature, layer_input)
+    if recomputed is _NATURAL:
+        return None
+    if recomputed is not None:
+        forced, valid = recomputed[0], recomputed[1]
+        weights = recomputed[2] if len(recomputed) > 2 and _VLLM_WEIGHTS_PACKED else None
+        return torch.where(valid, forced, ids2.long()), valid, weights
+    natural = (
+        replay is None or replay.shape[0] != ids2.shape[0] or row >= replay.shape[1]
+        or replay.shape[2] != ids2.shape[-1]
+    )
+    if natural:
+        if _STATE.record is not None:
+            # Recorded too, else an identical replayed forward would donate its forced experts.
+            forced, valid = _natural_impl(ids2)
+            _STATE.record[key] = (_fingerprint(ids2), _compact_ids(forced), valid, signature, layer_input, None)
+        return None
+    forced = replay[:, row, :].to(ids2.device, non_blocking = True)
+    valid = ((forced >= 0) & (forced < num_experts)).all(dim = -1, keepdim = True)
+    forced = torch.where(valid, forced, ids2.long())
+    weights = None
+    current_weights = _STATE.current_weights
+    if current_weights is not None and current_weights.shape == replay.shape:
+        weights = current_weights[:, row, :].to(ids2.device, non_blocking = True)
+    if _STATE.record is not None:
+        _STATE.has_pending = True
+        _STATE.record[key] = (_fingerprint(ids2), _compact_ids(forced), valid, signature, layer_input, weights)
+    return forced, valid, weights
+
+
+def _finish_impl(
+    routed: torch.Tensor, natural: torch.Tensor, weight_rows: typing.Optional[torch.Tensor],
+    key: torch.Tensor, count: bool,
+) -> torch.Tensor:
+    if count:
+        changed = (routed.long().sort(-1).values != natural.long().sort(-1).values).any(-1).sum()
+        changed = torch.stack([changed, torch.zeros_like(changed) if weight_rows is None else weight_rows.to(changed)])
+        _STATE.changed = changed if _STATE.changed is None else _STATE.changed + changed.to(_STATE.changed.device)
+    if _STATE.r2_capture is not None and _STATE.in_forward:
+        _STATE.r2_capture[int(key)] = routed.detach().reshape(-1, routed.shape[-1]).clone()
+    return routed.clone()
+
+
+def _finish_fake(routed, natural, weight_rows, key, count):
+    return torch.empty_like(routed)
+
+
+def _visit_key(layer_index):
+    # A call past the last pass gets an out of range row: natural routing, never replayed.
+    visit = _STATE.visits.get(layer_index, 0)
+    _STATE.visits[layer_index] = visit + 1
+    return visit * (_STATE.num_layers or 0) + layer_index
+
+
+def _visit_keys(layer_index):
+    if _STATE.passes <= 1 or not _STATE.num_layers:
+        return (layer_index,)
+    return tuple(v * _STATE.num_layers + layer_index for v in range(_STATE.passes))
 
 
 def _input_addresses(tensors):
@@ -1622,25 +1958,28 @@ def _register_op(name, impl, fake):
 _LAYER_INPUTS_OP = None
 _IDENTITY_MASK_OP = None
 _SIGNATURE_OP = None
-_RECOMPUTE_OP = None
 _NATURAL_OP = None
+_ROUTE_OP = None
+_FINISH_OP = None
 
 
 def _layer_inputs_op():
     # data_ptr() is untraceable and fullgraph forbids breaks: opaque ops, registered eagerly. Returning
     # the addresses lets the router hook read them in-graph (not frozen at trace time) and keeps the op
     # alive. Matching is a second op: no CPU kernels for Inductor to compile inside a GPU graph.
-    global _LAYER_INPUTS_OP, _IDENTITY_MASK_OP, _SIGNATURE_OP, _RECOMPUTE_OP, _NATURAL_OP
+    global _LAYER_INPUTS_OP, _IDENTITY_MASK_OP, _SIGNATURE_OP, _NATURAL_OP, _ROUTE_OP, _FINISH_OP
     if _LAYER_INPUTS_OP is None:
         _LAYER_INPUTS_OP = _register_op("routing_replay_input_addresses", _layer_inputs_impl, _layer_inputs_fake)
     if _IDENTITY_MASK_OP is None:
         _IDENTITY_MASK_OP = _register_op("routing_replay_identity_mask", _identity_mask_impl, _identity_mask_fake)
     if _SIGNATURE_OP is None:
         _SIGNATURE_OP = _register_op("routing_replay_input_signature", _signature_impl, _signature_fake)
-    if _RECOMPUTE_OP is None:
-        _RECOMPUTE_OP = _register_op("routing_replay_recomputed_routes", _recompute_impl, _recompute_fake)
     if _NATURAL_OP is None:
         _NATURAL_OP = _register_op("routing_replay_natural_routes", _natural_impl, _natural_fake)
+    if _ROUTE_OP is None:
+        _ROUTE_OP = _register_op("routing_replay_route", _route_impl, _route_fake)
+    if _FINISH_OP is None:
+        _FINISH_OP = _register_op("routing_replay_finish", _finish_impl, _finish_fake)
     return _LAYER_INPUTS_OP
 
 
@@ -1674,7 +2013,7 @@ def _record_layer_inputs(layer_index, args, kwargs):
         addresses = _LAYER_INPUTS_OP(tensors)
     else:
         addresses = _input_addresses(tensors)
-    _STATE.layer_inputs[layer_index] = addresses
+    _STATE.layer_input = addresses
 
 
 def _layer_pre_hook(layer_index):
@@ -1729,10 +2068,14 @@ def install_routing_replay(model, llm = None, tokenizer = None):
     if not (routing_replay_requested() or old_policy_replay_requested()) \
             or getattr(model, "_unsloth_routing_replay_installed", False):
         return 0
-    passes = max(_loop_passes(getattr(m, "config", None)) for m in (model, getattr(model, "get_base_model", lambda: None)()))
-    if passes > 1:
-        _warn_looped(passes)
-        return 0
+    configs = [getattr(m, "config", None) for m in (model, getattr(model, "get_base_model", lambda: None)())]
+    passes = max(_loop_passes(c) for c in configs)
+    looped_r3 = passes > 1 and any(_loop_passes(c) == passes and _looped_r3_supported(c) for c in configs)
+    if passes > 1 and not looped_r3:
+        if routing_replay_requested():
+            _warn_looped(passes)
+        if not old_policy_replay_requested():
+            return 0
     if llm is not None:
         wrap_vllm_generate(llm)
     if tokenizer is not None:
@@ -1762,10 +2105,20 @@ def install_routing_replay(model, llm = None, tokenizer = None):
     dense = len(moe_layers) < len(decoder.layers)
     _STATE.num_layers = len(decoder.layers)
     _STATE.moe_layers = tuple(moe_layers)
+    _STATE.passes = passes
+    _STATE.visits = {}
+    _STATE.r3_off = passes > 1 and not looped_r3
+    _STATE.visit_map = None
+    if looped_r3:
+        config = next(c for c in configs if _loop_passes(c) == passes and _visit_map(c) is not None)
+        _STATE.visit_map = _visit_map(config, len(decoder.layers))
+        _STATE.r3_off = _STATE.visit_map is None
     _STATE.r2_on = old_policy_replay_requested()
     for layer_index, module in routers:
         compact = (moe_layers.index(layer_index), len(moe_layers)) if dense else None
         module.register_forward_hook(_router_hook(layer_index, compact))
+        # Cached now: set lazily inside a compiled hook, the attribute would be a guard (a second graph).
+        _renorm_eps(module)
     _layer_inputs_op()
     for layer_index in moe_layers:
         if layer_index < len(decoder.layers):
@@ -1796,9 +2149,10 @@ def install_routing_replay(model, llm = None, tokenizer = None):
     decoder.register_forward_hook(_decoder_post_hook, always_call = True)
     model._unsloth_routing_replay_installed = True
     kinds = []
-    if routing_replay_requested():
+    if routing_replay_requested() and not _STATE.r3_off:
         kinds.append("rollout ids and weights" if _VLLM_WEIGHTS_PACKED else "rollout ids")
     if _STATE.r2_on:
         kinds.append("old-policy routes (R2)")
-    print(f"Unsloth: MoE routing replay is on for {len(routers)} routers ({', '.join(kinds)}).")
+    looped = f", each of {passes} loop passes on its own" if passes > 1 else ""
+    print(f"Unsloth: MoE routing replay is on for {len(routers)} routers ({', '.join(kinds)}{looped}).")
     return len(routers)

@@ -49,7 +49,7 @@ def _rows(kind):
     return [{"prompt": text(3 + i), "chosen": text(4 + 2 * i), "rejected": text(9 - i)} for i in range(4)]
 
 
-def _trainer(tmp_path, kind, dtype = torch.float32, bf16 = False, lora = True, **config):
+def _trainer(tmp_path, kind, dtype = torch.float32, bf16 = False, lora = True, rows = None, **config):
     from datasets import Dataset
     from unsloth_zoo.cpu import loader
     from unsloth_zoo.cpu.trainer import install_cpu_training_defaults
@@ -65,7 +65,7 @@ def _trainer(tmp_path, kind, dtype = torch.float32, bf16 = False, lora = True, *
     values.update(config)
     fields = {f.name for f in dataclasses.fields(config_cls)}
     args = config_cls(**{k: v for k, v in values.items() if k in fields})
-    trainer = trainer_cls(model = model, ref_model = None, args = args, train_dataset = Dataset.from_list(_rows(kind)),
+    trainer = trainer_cls(model = model, ref_model = None, args = args, train_dataset = Dataset.from_list(rows or _rows(kind)),
                           processing_class = tokenizer)
     return trainer, model, method
 
@@ -117,20 +117,43 @@ def _close(a, b, tol, key):
         assert a == pytest.approx(b, rel = tol, abs = tol, nan_ok = True), key
 
 
-@pytest.fixture(autouse = True)
-def _restore_accelerate_env():
-    """TrainingArguments exports ACCELERATE_MIXED_PRECISION: a bf16 test would autocast every later trainer."""
-    saved = {k: v for k, v in os.environ.items() if k.startswith("ACCELERATE_")}
-    yield
-    for key in [k for k in os.environ if k.startswith("ACCELERATE_")]:
-        del os.environ[key]
-    os.environ.update(saved)
+def _completion_logps(trainer, model, batch):
+    from trl.trainer.utils import flush_left
+    cb = trainer.concatenated_inputs(batch, padding_value = trainer.padding_value)
+    input_ids = torch.cat((cb["prompt_input_ids"], cb["completion_input_ids"]), dim = 1)
+    attention_mask = torch.cat((cb["prompt_attention_mask"], cb["completion_attention_mask"]), dim = 1)
+    completion = torch.cat((torch.zeros_like(cb["prompt_attention_mask"]), cb["completion_attention_mask"]), dim = 1)
+    attention_mask, input_ids, completion = flush_left(attention_mask, input_ids, completion)
+    logits = model(input_ids = input_ids, attention_mask = attention_mask, use_cache = False).logits
+    logps = torch.log_softmax(logits[:, :-1].float(), dim = -1).gather(-1, input_ids[:, 1:, None]).squeeze(-1)
+    return logps, completion[:, 1:].bool()
+
+
+def _trl1_ld_logps(trainer, model, batch):
+    logps, mask = _completion_logps(trainer, model, batch)
+    pos, lens = mask.cumsum(dim = 1), mask.sum(dim = 1)
+    n = lens.shape[0] // 2
+    shared = torch.minimum(lens[:n], lens[n:]).repeat(2).unsqueeze(1)
+    out = (logps * (mask & (pos <= shared))).sum(1) + trainer.args.ld_alpha * (logps * (mask & (pos > shared))).sum(1)
+    return out[:n], out[n:]
+
+
+def _with_trl1_ld(trainer, stock):
+    def forward(model, batch, is_ref_model = False):
+        out = stock(model, batch, is_ref_model = is_ref_model)
+        if trainer.args.ld_alpha is not None and not is_ref_model:
+            out["chosen_logps"], out["rejected_logps"] = _trl1_ld_logps(trainer, model, batch)
+        return out
+    return forward
 
 
 def _compare(trainer, model, method, tol, grad_tol, chunk_rows = None, monkeypatch = None):
     chunked = getattr(trainer, method)
     assert getattr(chunked, "_unsloth_cpu", False), "the chunked CPU forward was not installed"
     stock = getattr(type(trainer), method).__get__(trainer)
+    ld = getattr(trainer.args, "ld_alpha", None) is not None
+    if ld:
+        stock = _with_trl1_ld(trainer, stock)
     if chunk_rows is not None:  # several row chunks with a ragged last one
         monkeypatch.setenv("UNSLOTH_CPU_CE_CHUNK_ELEMENTS", str(chunk_rows * _base_head(model).weight.shape[0]))
     batch = next(iter(trainer.get_train_dataloader()))
@@ -139,7 +162,7 @@ def _compare(trainer, model, method, tol, grad_tol, chunk_rows = None, monkeypat
     with torch.no_grad(), trainer.accelerator.autocast():
         out_c, calls_c = _count_head_calls(model, lambda: chunked(model, batch))
         out_s, calls_s = _count_head_calls(model, lambda: stock(model, batch))
-    assert (calls_c, calls_s) == (0, 2 if method == "forward" and trainer.calculate_KL else 1)
+    assert (calls_c, calls_s) == (0, 2 if (method == "forward" and trainer.calculate_KL) or ld else 1)
     if isinstance(out_s, dict):
         assert out_c.keys() == out_s.keys()
         for key in out_s:
@@ -262,3 +285,39 @@ def test_hooked_head_keeps_trl_scoring(tmp_path):
         handle.remove()
     for key in s:
         _close(c[key], s[key], 1e-6, key)
+
+
+def _ld_rows():
+    # Prompts longer than the completions: an absolute-position LD split scores every completion 0.
+    long = "the a cat dog sat ran on under mat tree big small red blue the a cat dog"
+    return [{"prompt": long, "chosen": "cat sat", "rejected": "dog ran on"},
+            {"prompt": long + " mat", "chosen": "red blue tree", "rejected": "big"}]
+
+
+def test_chunked_ld_dpo_prompt_longer_than_completion(tmp_path):
+    trainer, model, method = _trainer(tmp_path, "DPO", lora = False, rows = _ld_rows(), ld_alpha = 0.5,
+                                      per_device_train_batch_size = 2, max_prompt_length = 32)
+    batch = next(iter(trainer.get_train_dataloader()))
+    assert int(batch["prompt_attention_mask"].sum(1).min()) > int(batch["chosen_attention_mask"].sum(1).max())
+    out = getattr(trainer, method)(model, batch)
+    with torch.no_grad():
+        want_c, want_r = _trl1_ld_logps(trainer, model, batch)
+    _close(out["chosen_logps"], want_c, 1e-5, "chosen_logps")
+    _close(out["rejected_logps"], want_r, 1e-5, "rejected_logps")
+    (out["chosen_logps"] - out["rejected_logps"]).sum().backward()
+    assert float(_base_head(model).weight.grad.abs().sum()) > 0
+
+
+@pytest.mark.parametrize("config", [dict(rpo_alpha = 0.5), dict(loss_type = "sft")], ids = ["rpo", "sft"])
+def test_chunked_nll_keeps_completion_token_id_zero(tmp_path, config):
+    trainer, model, method = _trainer(tmp_path, "DPO", lora = False, **config)
+    batch = next(iter(trainer.get_train_dataloader()))
+    chosen = batch["chosen_input_ids"].clone()
+    real = batch["chosen_attention_mask"].bool()
+    chosen[:, ::2] = torch.where(real[:, ::2], torch.zeros_like(chosen[:, ::2]), chosen[:, ::2])
+    batch = dict(batch, chosen_input_ids = chosen)
+    with torch.no_grad():
+        out = getattr(trainer, method)(model, batch)
+        logps, mask = _completion_logps(trainer, model, batch)
+    n = logps.shape[0] // 2
+    _close(out["nll_loss"], -logps[:n][mask[:n]].mean(), 1e-5, "nll_loss")

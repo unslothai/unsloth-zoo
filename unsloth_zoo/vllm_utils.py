@@ -70,6 +70,9 @@ from .vllm_qwen4_exp import (
     extract_qwen4_exp_model,
     install_qwen4_exp_shared_tensors,
     patch_vllm_qwen4_exp,
+    check_qwen4_moe_speculative,
+    qwen4_moe_vllm_engine_args,
+    _QWEN4_MOE_TO_QWEN4_EXP_ARCH,
 )
 from .empty_model import (
     FP8_MOE_SHARED_BLOCK,
@@ -391,10 +394,11 @@ def _vllm_expert_parallel_engine_args(launch_info, standby, other_engine, max_lo
             f"Unsloth: an expert parallel vLLM engine serves one LoRA adapter at a time (max_loras = 1), got "
             f"max_loras = {max_loras}."
         )
-    if standby:
+    if standby and os.environ.get("UNSLOTH_VLLM_EP_STANDBY", "1") == "0":
+        # Standby frees only the KV cache (the weights are the trainer's), on every rank at the same GRPO step.
         raise NotImplementedError(
-            "Unsloth: an expert parallel vLLM engine does not support standby / sleep mode yet "
-            "(UNSLOTH_VLLM_STANDBY); unset it."
+            "Unsloth: UNSLOTH_VLLM_EP_STANDBY = 0 turns standby off for an expert parallel vLLM engine; "
+            "unset UNSLOTH_VLLM_STANDBY as well."
         )
     from vllm.engine.arg_utils import EngineArgs
     good_keys = inspect.signature(EngineArgs).parameters.keys()
@@ -757,6 +761,52 @@ def _check_tp_outputs_agree(group, outputs):
             "a seed in SamplingParams."
         )
 pass
+
+def _install_single_bos_generate(llm):
+    """Drop one leading BOS string from text prompts so vLLM's own BOS leaves exactly one.
+
+    vLLM tokenizes text with special tokens, so a chat template prompt that already starts with BOS (Llama 3,
+    Gemma) gets two, while the trainer tokenizes it with add_special_tokens = False. UNSLOTH_VLLM_SINGLE_BOS = 0 opts out.
+    """
+    # All Unsloth Zoo code licensed under LGPLv3
+    # LLMEngine (use_engine = True) has add_request / step, no generate.
+    original = getattr(llm, "generate", None)
+    if original is None or getattr(original, "_unsloth_single_bos", False): return llm
+    try:
+        tokenizer = llm.get_tokenizer()
+        bos = getattr(tokenizer, "bos_token", None)
+        bos_id = getattr(tokenizer, "bos_token_id", None)
+        if not isinstance(bos, str) or not bos or bos_id is None: return llm
+        if tokenizer("a").input_ids[:1] != [bos_id]: return llm
+    except Exception:
+        return llm
+
+    def _strip(prompt):
+        if isinstance(prompt, str):
+            return prompt[len(bos):] if prompt.startswith(bos) else prompt
+        if isinstance(prompt, dict) and "prompt_token_ids" not in prompt and isinstance(prompt.get("prompt"), str) \
+                and prompt["prompt"].startswith(bos):
+            prompt = dict(prompt)
+            prompt["prompt"] = prompt["prompt"][len(bos):]
+        return prompt
+
+    @functools.wraps(original)
+    def generate(prompts = None, *args, **kwargs):
+        # add_special_tokens = False means vLLM adds no BOS, so the prompt's own must stay.
+        tok_kwargs = kwargs.get("tokenization_kwargs") or {}
+        if prompts is not None and tok_kwargs.get("add_special_tokens", True) \
+                and os.environ.get("UNSLOTH_VLLM_SINGLE_BOS", "1") != "0":
+            if isinstance(prompts, (str, dict)):
+                prompts = _strip(prompts)
+            elif isinstance(prompts, (list, tuple)) and any(isinstance(x, (str, dict)) for x in prompts):
+                prompts = [_strip(x) for x in prompts]
+        return original(prompts, *args, **kwargs)
+
+    generate._unsloth_single_bos = True
+    llm.generate = generate
+    return llm
+pass
+
 
 def _install_tp_group_generate(llm):
     """Make the tp ranks step on the same requests: one generate over the gathered prompts, sliced back per rank."""
@@ -1543,11 +1593,52 @@ def _stacked_moe_lora_class(model_type):
 pass
 
 
+_STACKED_MOE_LORA_MODEL_TYPES = ("qwen3_moe", "deepseek_v2", "deepseek_v3")
+
+
+def _vllm_moe_lora_layout(config):
+    """(is_3d, gated) of the expert LoRA wrapper vLLM builds for this model, for the memory estimate."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    text_config = getattr(config, "text_config", None) or config
+    model_type = str(getattr(text_config, "model_type", None) or getattr(config, "model_type", None) or "")
+    try:
+        import inspect
+        from vllm.lora.layers import fused_moe as vllm_fused_moe_lora
+    except Exception:
+        return False, True
+    gated = True
+    if model_type.startswith("nemotron_h"):
+        # vLLM builds a single w13 slice for non-gated MoE only once it reads is_act_and_mul.
+        try:
+            gated = "is_act_and_mul" not in inspect.getsource(vllm_fused_moe_lora.FusedMoEWithLoRA.__init__)
+        except Exception:
+            gated = True
+    if not hasattr(vllm_fused_moe_lora, "FusedMoE3DWithLoRA"): return False, gated
+    if model_type.startswith("gemma4"): return True, gated
+    if model_type in _STACKED_MOE_LORA_MODEL_TYPES:
+        # 3D only where patch_vllm_stacked_moe_lora can mark it (transformers >= 5); else the registry's own flag.
+        try:
+            if _stacked_moe_lora_class(model_type) is not None: return True, gated
+        except Exception:
+            pass
+    try:
+        from vllm.model_executor.models.registry import ModelRegistry
+        for arch in (getattr(config, "architectures", None) or getattr(text_config, "architectures", None) or ()):
+            # Qwen4 MoE runs as Qwen4Exp on a vLLM without the Qwen4 MoE architecture (qwen4_moe_vllm_engine_args).
+            cls = ModelRegistry._try_load_model_cls(arch) or \
+                ModelRegistry._try_load_model_cls(_QWEN4_MOE_TO_QWEN4_EXP_ARCH.get(arch, arch))
+            if cls is not None: return getattr(cls, "is_3d_moe_weight", False) is True, gated
+    except Exception:
+        pass
+    return False, gated
+pass
+
+
 def patch_vllm_stacked_moe_lora(config):
     """Set is_3d_moe_weight so vLLM serves the stacked expert adapter; its 2D wrapper cannot (vllm-project/vllm#41754)."""
     # All Unsloth Zoo code licensed under LGPLv3
     model_type = getattr(getattr(config, "text_config", None) or config, "model_type", None)
-    if model_type not in ("qwen3_moe", "deepseek_v2", "deepseek_v3"): return False
+    if model_type not in _STACKED_MOE_LORA_MODEL_TYPES: return False
     try:
         from vllm.lora.layers.fused_moe import FusedMoE3DWithLoRA  # noqa: F401
         cls = _stacked_moe_lora_class(model_type)
@@ -2501,6 +2592,220 @@ def patch_vllm_graph_capture():
 pass
 
 
+_DENSE_LORA_SHRINK_ARGS = (
+    "inputs", "lora_a_weights", "output_tensor", "token_lora_mapping", "token_indices_sorted_by_lora_ids",
+    "num_tokens_per_lora", "lora_token_start_loc", "lora_ids", "no_lora_flag_cpu", "num_active_loras", "scaling",
+)
+_DENSE_LORA_EXPAND_ARGS = (
+    "inputs", "lora_b_weights", "output_tensor", "token_lora_mapping", "token_indices_sorted_by_lora_ids",
+    "num_tokens_per_lora", "lora_token_start_loc", "lora_ids", "no_lora_flag_cpu", "num_active_loras",
+    "offset_start", "add_inputs",
+)
+_DENSE_LORA_STATS = {"dense": 0, "triton": 0}
+_DENSE_LORA_CAPABILITY = {}
+
+
+def _dense_lora_enabled(inputs, weights):
+    """Auto mode only takes the matmul path on pre-Ampere cards (T4, V100), where vLLM's Triton kernels cost more than the base decode step."""
+    mode = os.environ.get("UNSLOTH_VLLM_DENSE_LORA", "auto").strip().lower()
+    if mode in ("0", "false", "off", "no"): return False
+    if not inputs.is_cuda or len(weights) == 0: return False
+    if any(w.size(0) != 1 or w.dtype not in (torch.float16, torch.bfloat16) for w in weights): return False
+    if mode in ("1", "true", "on", "yes"): return True
+    index = inputs.device.index if inputs.device.index is not None else torch.cuda.current_device()
+    capability = _DENSE_LORA_CAPABILITY.get(index)
+    if capability is None:
+        capability = _DENSE_LORA_CAPABILITY[index] = torch.cuda.get_device_capability(index)
+    # ROCm reports gfx versions as capabilities: keep vLLM's kernels there.
+    return torch.version.hip is None and capability[0] < 8
+pass
+
+
+def _dense_lora_weight(weight):
+    return weight.reshape(weight.shape[-2], weight.shape[-1])
+pass
+
+
+_DENSE_LORA_MM_FP32 = [True]
+
+
+def _dense_lora_mm_fp32(a, b):
+    # fp32 output like vLLM's shrink kernel: an fp16 product above 65504 must not become inf before scaling.
+    if a.is_cuda and _DENSE_LORA_MM_FP32[0]:
+        try:
+            return torch.mm(a, b, out_dtype = torch.float32)
+        except torch.cuda.OutOfMemoryError:
+            # OOM says nothing about out_dtype support; the fp32 copies below need more memory.
+            raise
+        except (TypeError, RuntimeError, NotImplementedError):
+            _DENSE_LORA_MM_FP32[0] = False
+    return torch.mm(a.float(), b.float()) if a.dtype == torch.float16 else torch.mm(a, b)
+pass
+
+
+def _dense_lora_shrink(inputs, lora_a_weights, output_tensor, token_lora_mapping, no_lora_flag_cpu, scaling):
+    if inputs.size(0) == 0 or no_lora_flag_cpu.item(): return
+    inputs = inputs.contiguous()
+    # Select, not multiply: an fp16 product that overflows on a row without a LoRA must still give 0.
+    inactive = (token_lora_mapping < 0).unsqueeze(1)
+    scale = inputs.new_full((inputs.size(0), 1), scaling, dtype = torch.float32)
+    for i, weight in enumerate(lora_a_weights):
+        out = output_tensor[i]
+        torch.mul(_dense_lora_mm_fp32(inputs, _dense_lora_weight(weight).t()), scale, out = out)
+        out.masked_fill_(inactive, 0)
+pass
+
+
+def _dense_lora_expand(inputs, lora_b_weights, output_tensor, token_lora_mapping, no_lora_flag_cpu, offset_start, add_inputs):
+    if no_lora_flag_cpu.item(): return
+    mask = (token_lora_mapping >= 0).unsqueeze(1)
+    offset = offset_start
+    for i, weight in enumerate(lora_b_weights):
+        weight = _dense_lora_weight(weight)
+        size = weight.size(0)
+        x = inputs[i].masked_fill(~mask, 0).to(weight.dtype)
+        out = output_tensor[:, offset:offset + size]
+        if add_inputs and out.dtype == weight.dtype:
+            out.addmm_(x, weight.t())
+        elif add_inputs:
+            # fp32 outputs: add the low-precision product, as vLLM's kernel does.
+            out.add_(torch.mm(x, weight.t()))
+        else:
+            out.copy_(torch.where(mask, torch.mm(x, weight.t()), out))
+        offset += size
+    pass
+pass
+
+
+def patch_vllm_dense_single_lora():
+    """Always installed so the compiled graph does not depend on the card; the choice is made inside the op."""
+    try:
+        import vllm.lora.punica_wrapper.punica_gpu as punica_gpu
+        from vllm.lora.ops.triton_ops import lora_shrink_op, lora_expand_op
+    except Exception:
+        return
+    if getattr(punica_gpu, "_unsloth_dense_lora", False): return
+    original_shrink = getattr(lora_shrink_op, "_lora_shrink", None)
+    original_expand = getattr(lora_expand_op, "_lora_expand", None)
+    if original_shrink is None or original_expand is None: return
+    try:
+        shrink_args = tuple(inspect.signature(original_shrink).parameters)
+        expand_args = tuple(inspect.signature(original_expand).parameters)
+    except (TypeError, ValueError):
+        return
+    shrink_split_k = shrink_args == _DENSE_LORA_SHRINK_ARGS + ("split_k_reduction",)
+    if (shrink_args != _DENSE_LORA_SHRINK_ARGS and not shrink_split_k) or expand_args != _DENSE_LORA_EXPAND_ARGS: return
+    # vLLM 0.16 passes num_active_loras as an int; leave those builds unpatched.
+    for fn in (original_shrink, original_expand):
+        if inspect.signature(fn).parameters["num_active_loras"].annotation not in (torch.Tensor, "torch.Tensor"): return
+    try:
+        from vllm.utils.torch_utils import direct_register_custom_op
+    except ImportError:
+        try:
+            from vllm.utils import direct_register_custom_op
+        except ImportError:
+            return
+    try:
+        from vllm import envs as vllm_envs
+        batch_invariant = bool(getattr(vllm_envs, "VLLM_BATCH_INVARIANT", False))
+    except Exception:
+        batch_invariant = False
+
+    def _shrink(args, scaling, extra):
+        inputs, lora_a_weights, output_tensor, token_lora_mapping = args[:4]
+        if (not batch_invariant and extra.get("split_k_reduction", "atomic") == "atomic"
+                and inputs.dtype == lora_a_weights[0].dtype and _dense_lora_enabled(inputs, lora_a_weights)):
+            _DENSE_LORA_STATS["dense"] += 1
+            return _dense_lora_shrink(inputs, lora_a_weights, output_tensor, token_lora_mapping, args[8], scaling)
+        _DENSE_LORA_STATS["triton"] += 1
+        return original_shrink(*args, scaling, **extra)
+    pass
+
+    if shrink_split_k:
+        def unsloth_lora_shrink(
+            inputs: torch.Tensor,
+            lora_a_weights: List[torch.Tensor],
+            output_tensor: torch.Tensor,
+            token_lora_mapping: torch.Tensor,
+            token_indices_sorted_by_lora_ids: torch.Tensor,
+            num_tokens_per_lora: torch.Tensor,
+            lora_token_start_loc: torch.Tensor,
+            lora_ids: torch.Tensor,
+            no_lora_flag_cpu: torch.Tensor,
+            num_active_loras: torch.Tensor,
+            scaling: float,
+            split_k_reduction: str = "atomic",
+        ) -> None:
+            return _shrink((
+                inputs, lora_a_weights, output_tensor, token_lora_mapping, token_indices_sorted_by_lora_ids,
+                num_tokens_per_lora, lora_token_start_loc, lora_ids, no_lora_flag_cpu, num_active_loras,
+            ), scaling, {"split_k_reduction": split_k_reduction})
+    else:
+        def unsloth_lora_shrink(
+            inputs: torch.Tensor,
+            lora_a_weights: List[torch.Tensor],
+            output_tensor: torch.Tensor,
+            token_lora_mapping: torch.Tensor,
+            token_indices_sorted_by_lora_ids: torch.Tensor,
+            num_tokens_per_lora: torch.Tensor,
+            lora_token_start_loc: torch.Tensor,
+            lora_ids: torch.Tensor,
+            no_lora_flag_cpu: torch.Tensor,
+            num_active_loras: torch.Tensor,
+            scaling: float,
+        ) -> None:
+            return _shrink((
+                inputs, lora_a_weights, output_tensor, token_lora_mapping, token_indices_sorted_by_lora_ids,
+                num_tokens_per_lora, lora_token_start_loc, lora_ids, no_lora_flag_cpu, num_active_loras,
+            ), scaling, {})
+    pass
+
+    def unsloth_lora_expand(
+        inputs: torch.Tensor,
+        lora_b_weights: List[torch.Tensor],
+        output_tensor: torch.Tensor,
+        token_lora_mapping: torch.Tensor,
+        token_indices_sorted_by_lora_ids: torch.Tensor,
+        num_tokens_per_lora: torch.Tensor,
+        lora_token_start_loc: torch.Tensor,
+        lora_ids: torch.Tensor,
+        no_lora_flag_cpu: torch.Tensor,
+        num_active_loras: torch.Tensor,
+        offset_start: int = 0,
+        add_inputs: bool = False,
+    ) -> None:
+        if not batch_invariant and _dense_lora_enabled(inputs, lora_b_weights):
+            _DENSE_LORA_STATS["dense"] += 1
+            return _dense_lora_expand(
+                inputs, lora_b_weights, output_tensor, token_lora_mapping, no_lora_flag_cpu, offset_start, add_inputs,
+            )
+        _DENSE_LORA_STATS["triton"] += 1
+        return original_expand(
+            inputs, lora_b_weights, output_tensor, token_lora_mapping, token_indices_sorted_by_lora_ids,
+            num_tokens_per_lora, lora_token_start_loc, lora_ids, no_lora_flag_cpu, num_active_loras,
+            offset_start = offset_start, add_inputs = add_inputs,
+        )
+    pass
+
+    def fake_shrink(*args, **kwargs): return None
+    def fake_expand(*args, **kwargs): return None
+    try:
+        direct_register_custom_op(
+            op_name = "unsloth_lora_shrink", op_func = unsloth_lora_shrink,
+            mutates_args = ["output_tensor"], fake_impl = fake_shrink,
+        )
+        direct_register_custom_op(
+            op_name = "unsloth_lora_expand", op_func = unsloth_lora_expand,
+            mutates_args = ["output_tensor"], fake_impl = fake_expand,
+        )
+        punica_gpu.lora_shrink = torch.ops.vllm.unsloth_lora_shrink
+        punica_gpu.lora_expand = torch.ops.vllm.unsloth_lora_expand
+        punica_gpu._unsloth_dense_lora = True
+    except Exception as e:
+        logger.info(f"Unsloth: Could not install the single-adapter LoRA matmul path in vLLM: {e}")
+pass
+
+
 def patch_vllm_processed_logprobs_fast_path():
     # V1 drops FlashInfer engine-wide under processed_logprobs; V2 only on logprob steps, as here.
     try:
@@ -2747,6 +3052,7 @@ def patch_vllm(debug = True):
         patch_vllm_reset_caches_on_sleep()
         patch_vllm_standby_keep_awake()
     patch_vllm_graph_capture()
+    patch_vllm_dense_single_lora()
     patch_vllm_processed_logprobs_fast_path()
     global LORA_REQUEST_ID
     LORA_REQUEST_ID = 1
@@ -4463,6 +4769,7 @@ def approximate_vllm_memory_usage(
     max_num_batched_tokens = 8192, # chunked prefill budget; sliding-window layers keep window + 2x this
     tensor_parallel_size = 1, # per rank: 1 / tp of the weights, LoRA and KV heads
     expert_parallel_size = 1, # per rank: ceil(E / ep) routed experts and their LoRA (Unsloth's EP engine runs tp = 1)
+    moe_lora_layout = None, # (is_3d, gated) of vLLM's expert LoRA wrapper; None reads it off config and vLLM
 ):
     # All Unsloth Zoo code licensed under LGPLv3
     # Gets approximate max model length and max num sequences
@@ -4514,9 +4821,14 @@ def approximate_vllm_memory_usage(
     mlp_A  = hd * max_lora_rank * 2 + mlp_size * max_lora_rank
     mlp_B  = max_lora_rank * (mlp_size + mlp_size) + max_lora_rank * hd
     if is_moe:
-        # Stacked expert LoRA: A gate_up (E*r, H), down (E*r, I); B (2I, E*r), (H, E*r).
-        mlp_A = local_experts * max_lora_rank * (hd + moe_size)
-        mlp_B = local_experts * max_lora_rank * (moe_size + moe_size + hd)
+        # 2D gated keeps separate gate and up w13 slices; 3D and non-gated keep one.
+        if moe_lora_layout is None:
+            moe_lora_layout = _vllm_moe_lora_layout(config) if enable_lora else (True, True)
+        is_3d, gated = moe_lora_layout
+        w13_slices = 1 if is_3d or not gated else 2
+        w13_out = moe_size * (2 if is_3d or gated else 1)
+        mlp_A = local_experts * max_lora_rank * (hd * w13_slices + moe_size)
+        mlp_B = local_experts * max_lora_rank * (w13_out + hd)
         dense_sizes = [shared_size]
         if _config_get(config, "enable_moe_block", False):
             dense_sizes.append(_config_get(config, "intermediate_size") or 0)
@@ -5785,11 +6097,33 @@ def _flash_attn_is_selectable() -> bool:
             return False
         if getattr(torch.version, "hip", None):
             return False
-        major, minor = torch.cuda.get_device_capability()
+        major, minor = torch.cuda.get_device_capability(get_target_device())
         return (major, minor) >= (8, 0)
     except Exception:
         # Unknown device: do not impose a hard pin we cannot justify.
         return False
+
+
+def _flash_attn_takes_kv_cache_dtype(kv_cache_dtype) -> bool:
+    # vLLM's own check: FA takes FP8 KV only through FA3 on sm_90 or FA4 on sm_100, never sm_89 / sm_12x.
+    try:
+        from vllm.v1.attention.backends.flash_attn import FlashAttentionBackend
+        return bool(FlashAttentionBackend.supports_kv_cache_dtype(kv_cache_dtype))
+    except Exception:
+        return False
+
+
+def _fp8_kv_flashinfer_free_backend(kv_cache_dtype = "fp8"):
+    # FlashInfer-free pin for an FP8 KV cache; TRITON_ATTN reads FP8 KV from sm_89, nothing below does (None).
+    if not _flash_attn_is_selectable():
+        return None
+    try:
+        import torch
+        if tuple(torch.cuda.get_device_capability(get_target_device())) < (8, 9):
+            return None
+    except Exception:
+        return None
+    return "FLASH_ATTN" if _flash_attn_takes_kv_cache_dtype(kv_cache_dtype) else "TRITON_ATTN"
 
 
 def _unblock_flashinfer_import():
@@ -7371,6 +7705,7 @@ def load_vllm(
         ),
         tensor_parallel_size = tensor_parallel_size,
         expert_parallel_size = expert_parallel_size,
+        moe_lora_layout = _vllm_moe_lora_layout(config) if enable_lora else None,
     )
 
     if draft_gb > 0:
@@ -7969,6 +8304,8 @@ def load_vllm(
 
         pre_speculation_sizes = None
         if user_speculative_config is not None:
+            # Before the LoRA depth probe below, which would fail on the same draft with a vaguer error.
+            check_qwen4_moe_speculative(config, user_speculative_config)
             spec_what = "suffix decoding" if user_speculative_config.get("method", None) == "suffix" \
                 else "speculative decoding"
             pre_speculation_sizes = (
@@ -8059,7 +8396,13 @@ def load_vllm(
         if _UNSLOTH_FLASHINFER_UNUSABLE:
             if _config_uses_mla(config):
                 engine_args["attention_backend"] = "TRITON_MLA"
+            elif str(engine_args.get("kv_cache_dtype", "auto")).startswith("fp8") and (
+                fp8_backend := _fp8_kv_flashinfer_free_backend(engine_args["kv_cache_dtype"])
+            ) is not None:
+                engine_args["attention_backend"] = fp8_backend
             elif _flash_attn_is_selectable():
+                # Also an FP8 KV cache below sm_89, which nothing FlashInfer-free reads: vLLM refuses the pin up
+                # front, where no pin would let a spawned worker pick FlashInfer and return_args keep the block.
                 engine_args["attention_backend"] = "FLASH_ATTN"
             # vLLM's switch for the sm90+ warmup's unguarded flashinfer.autotuner import; dropped on older vLLM.
             if "enable_flashinfer_autotune" not in engine_args and "kernel_config" not in engine_args:
@@ -8108,6 +8451,10 @@ def load_vllm(
         engine_args.update(ssm_dtype_args)
         if ssm_dtype_message is not None:
             print(ssm_dtype_message)
+
+        # Not for return_args: `vllm serve` takes no hf_overrides callable.
+        if not return_args:
+            engine_args.update(qwen4_moe_vllm_engine_args(config, model_name, engine_args))
 
         # Read back from engine_args, after the filter above, so the banner can only
         # report what vLLM was given: swap_space left EngineArgs in vLLM 0.18.0.
@@ -8332,6 +8679,7 @@ def load_vllm(
             _external_launcher_attempt_agreed(failed = False)
         # Save maximum requests length since llm.generate fails to partition inputs sometimes
         llm.approx_max_num_seqs = approx_max_num_seqs
+        _install_single_bos_generate(llm)
         if engine_args.get("enable_return_routed_experts", False):
             from .routing_replay import wrap_vllm_generate
             wrap_vllm_generate(llm)
@@ -10397,7 +10745,21 @@ def _merged_rollout_lora_fallback(request, reason):
     )
     if LORA_REQUEST_ID is None: LORA_REQUEST_ID = 1
     with torch.inference_mode():
-        return _build_lora_request(model, request.save_directory, True, LORA_REQUEST_ID, reuse_gathered = True)
+        return _build_lora_request(
+            model, _merged_rollout_config_directory(request), True, LORA_REQUEST_ID, reuse_gathered = True,
+        )
+pass
+
+
+def _merged_rollout_config_directory(request):
+    # Never the load_lora(path) folder: it may be read-only, and a rewrite changes the stamp the request is keyed on.
+    # All Unsloth Zoo code licensed under LGPLv3
+    global _SAVED_ADAPTER_CONFIG_DIRECTORY
+    if not isinstance(request, _SavedAdapterMergedRequest): return request.save_directory
+    if _SAVED_ADAPTER_CONFIG_DIRECTORY is None:
+        import tempfile
+        _SAVED_ADAPTER_CONFIG_DIRECTORY = tempfile.mkdtemp(prefix = "unsloth_saved_adapter_config_")
+    return _SAVED_ADAPTER_CONFIG_DIRECTORY
 pass
 
 
@@ -10414,8 +10776,8 @@ def _merged_rollout_rest_request(request, scope = None):
         raise RuntimeError("Unsloth: the model behind this merged-rollout LoRA request was freed.")
     if LORA_REQUEST_ID is None: LORA_REQUEST_ID = 1
     with torch.inference_mode():
-        rest = _build_lora_request(model, request.save_directory, True, LORA_REQUEST_ID, exclude = state.folded,
-                                   reuse_gathered = True)
+        rest = _build_lora_request(model, _merged_rollout_config_directory(request), True, LORA_REQUEST_ID,
+                                   exclude = state.folded, reuse_gathered = True)
     if scope is not None: scope.requests[key] = rest
     return rest
 pass
@@ -10529,7 +10891,8 @@ def _merged_rollout_call(request, llm, call, cache_was_reset = False):
                 request, "the adapter or base weights changed and the model is no longer eligible"
             ))
         if fresh is not state:
-            return _merged_rollout_call(_MergedLoRARequest(fresh, request.save_directory), llm, call, cache_was_reset)
+            fresh_request = _MergedLoRARequest(fresh, _merged_rollout_config_directory(request))
+            return _merged_rollout_call(fresh_request, llm, call, cache_was_reset)
     pass
     if not cache_was_reset and not _reset_merged_rollout_prefix_cache(llm):
         return call(_merged_rollout_lora_fallback(request, "vLLM did not reset its prefix cache before the fold"))
@@ -10584,6 +10947,7 @@ def _wrap_merged_rollout_call(bound, llm):
     def unsloth_merged_rollout_call(*args, **kwargs):
         with _MERGED_ROLLOUT_LOCK:
             cache_was_reset = _merged_rollout_clean_cache(llm)
+            args, kwargs = _saved_adapter_refresh_call(args, kwargs)
             request = kwargs.get("lora_request", None)
             position = None
             if not _merged_rollout_has_sentinel(request):
@@ -10629,6 +10993,144 @@ def install_merged_rollout_engine_wrapper(llm):
 pass
 
 
+# load_lora(path) of a folder holding exactly the live adapter is served from the fold instead of vLLM LoRA.
+# If the folder stamp or the adapter fingerprint changes before generate, the call falls back to a vLLM LoRA request.
+_SAVED_ADAPTER_MATCH = {}
+_SAVED_ADAPTER_CONFIG_DIRECTORY = None
+
+
+class _SavedAdapterMergedRequest(_MergedLoRARequest):
+    # All Unsloth Zoo code licensed under LGPLv3
+    __slots__ = ("stamp", "versions", "lora_request_id", "path_request")
+
+    def __init__(self, state, save_directory, stamp, versions, lora_request_id):
+        super().__init__(state, save_directory)
+        self.stamp = stamp
+        self.versions = versions
+        self.lora_request_id = lora_request_id
+        self.path_request = None
+    pass
+pass
+
+
+def _saved_adapter_stamp(save_directory):
+    # All Unsloth Zoo code licensed under LGPLv3
+    stamp = []
+    for name in ("adapter_model.safetensors", "adapter_config.json"):
+        try:
+            st = os.stat(os.path.join(save_directory, name))
+        except (OSError, TypeError, ValueError):
+            return None
+        stamp.append((st.st_mtime_ns, st.st_size, st.st_ino))
+    return tuple(stamp)
+pass
+
+
+def _live_lora_versions(model):
+    # All Unsloth Zoo code licensed under LGPLv3
+    params = tuple(
+        (name, id(param), param.data_ptr(), param._version) for name, param in model.named_parameters()
+        if ".lora_A." in name or ".lora_B." in name
+    )
+    scalings = tuple(
+        (name, tuple(module.scaling.items())) for name, module in model.named_modules()
+        if hasattr(module, "lora_A") and isinstance(getattr(module, "scaling", None), dict)
+    )
+    return params, scalings
+pass
+
+
+def _saved_adapter_matches_live(model, save_directory):
+    """save_lora casts to the model dtype, so live tensors are compared after the same cast."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    def norm(value):
+        return None if value in (None, False, {}, []) else value
+    try:
+        adapter = _lora_adapter_name(model)
+        live_config = model.peft_config[adapter]
+        saved_config = get_peft_config(save_directory)
+        for field in ("r", "lora_alpha", "use_rslora", "use_dora", "rank_pattern", "alpha_pattern"):
+            if norm(saved_config.get(field, None)) != norm(getattr(live_config, field, None)): return False
+        # set_scale changes the scaling the fold reads without touching peft_config.
+        for module in model.modules():
+            scaling = getattr(module, "scaling", None)
+            if not hasattr(module, "lora_A") or not isinstance(scaling, dict) or adapter not in scaling: continue
+            r, alpha = module.r[adapter], module.lora_alpha[adapter]
+            want = alpha / math.sqrt(r) if live_config.use_rslora else alpha / r
+            if not math.isclose(scaling[adapter], want, rel_tol = 1e-9): return False
+        saved = _saved_adapter_lora_tensors(save_directory)
+        live = _strip_lora_adapter_name(_lora_state_dict(model), adapter)
+        if len(saved) == 0 or set(saved) != set(live): return False
+        for key, value in saved.items():
+            weight = live[key]
+            if weight.shape != value.shape: return False
+            if not torch.equal(weight.detach().to(value.dtype), value.to(weight.device)): return False
+        return True
+    except Exception:
+        return False
+pass
+
+
+def _saved_adapter_merged_request(model, save_directory, lora_request_id):
+    # All Unsloth Zoo code licensed under LGPLv3
+    if not isinstance(save_directory, (str, os.PathLike)) or not isinstance(model, torch.nn.Module): return None
+    if not getattr(getattr(model, "vllm_engine", None), "_unsloth_merged_rollout_wrapped", False): return None
+    if _lora_is_sharded(model): return None
+    stamp = _saved_adapter_stamp(save_directory)
+    if stamp is None: return None
+    # Same refusal the path request gives for an adapter above the engine's max_lora_rank.
+    _check_lora_rank_fits(model, save_directory)
+    # Fold prepared only after the folder matches: another adapter's folder costs nothing.
+    if not _merged_rollout_enabled(): return None
+    versions = _live_lora_versions(model)
+    key = os.path.abspath(save_directory)
+    cached = _SAVED_ADAPTER_MATCH.get(key)
+    if cached is not None and cached[0] == stamp and cached[1] == versions and cached[2]() is model:
+        match = cached[3]
+    else:
+        with torch.inference_mode(False), torch.no_grad():
+            match = _saved_adapter_matches_live(model, save_directory)
+        _SAVED_ADAPTER_MATCH[key] = (stamp, versions, weakref.ref(model), match)
+    if not match: return None
+    state = prepare_merged_rollout(model)
+    if state is None: return None
+    return _SavedAdapterMergedRequest(state, save_directory, stamp, versions, lora_request_id)
+pass
+
+
+def _saved_adapter_refresh(request):
+    # All Unsloth Zoo code licensed under LGPLv3
+    if isinstance(request, (list, tuple)):
+        if not any(isinstance(x, _SavedAdapterMergedRequest) for x in request): return request
+        fresh = [_saved_adapter_refresh(x) for x in request]
+        return request if all(a is b for a, b in zip(fresh, request)) else type(request)(fresh)
+    if not isinstance(request, _SavedAdapterMergedRequest): return request
+    if request.path_request is not None: return request.path_request
+    model = request.state.model_ref()
+    if model is not None and _saved_adapter_stamp(request.save_directory) == request.stamp \
+        and _live_lora_versions(model) == request.versions:
+        return request
+    if model is None:
+        raise RuntimeError("Unsloth: the model behind this LoRA request was freed.")
+    with torch.inference_mode():
+        request.path_request = _build_lora_request(model, request.save_directory, False, request.lora_request_id)
+    return request.path_request
+pass
+
+
+def _saved_adapter_refresh_call(args, kwargs):
+    # All Unsloth Zoo code licensed under LGPLv3
+    if "lora_request" in kwargs:
+        fresh = _saved_adapter_refresh(kwargs["lora_request"])
+        if fresh is not kwargs["lora_request"]: kwargs = {**kwargs, "lora_request": fresh}
+    for i, x in enumerate(args):
+        if isinstance(x, (_SavedAdapterMergedRequest, list, tuple)):
+            fresh = _saved_adapter_refresh(x)
+            if fresh is not x: args = (*args[:i], fresh, *args[i + 1:])
+    return args, kwargs
+pass
+
+
 @torch.inference_mode
 def load_lora(model, save_directory, load_tensors = False, lora_request_id = None):
 
@@ -10639,6 +11141,11 @@ def load_lora(model, save_directory, load_tensors = False, lora_request_id = Non
     if lora_request_id is None:
         lora_request_id = LORA_REQUEST_ID
 
+    if not load_tensors:
+        request = _saved_adapter_merged_request(model, save_directory, lora_request_id)
+        if request is not None:
+            LORA_REQUEST_ID += 1
+            return request
     scope = _rollout_scope(getattr(model, "vllm_engine", None)) if load_tensors else None
     gathered = load_tensors and _fsdp2_merged_rollout_gather(model, scope)
     state = prepare_merged_rollout(model) if load_tensors else None

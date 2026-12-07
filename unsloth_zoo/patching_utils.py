@@ -219,6 +219,27 @@ def allow_custom_autograd_functions_in_aot_cache():
 pass
 
 
+_DEBUG_ENV_SAVED = {}
+
+
+def _set_debug_env(name, value):
+    import os
+    if name not in _DEBUG_ENV_SAVED:
+        _DEBUG_ENV_SAVED[name] = os.environ.get(name)
+    os.environ[name] = value
+
+
+def _restore_debug_env(name):
+    import os
+    if name not in _DEBUG_ENV_SAVED:
+        return
+    previous = _DEBUG_ENV_SAVED.pop(name)
+    if previous is None:
+        os.environ.pop(name, None)
+    else:
+        os.environ[name] = previous
+
+
 def patch_torch_compile(debug = False, O3 = False, ignore_errors = True):
     # All Unsloth Zoo code licensed under LGPLv3
     assert(type(debug) is bool)
@@ -231,8 +252,8 @@ def patch_torch_compile(debug = False, O3 = False, ignore_errors = True):
 
     if debug:
         DEBUGGING = " with debugging"
-        os.environ["TORCHDYNAMO_VERBOSE"] = "1"
-        os.environ["TORCHINDUCTOR_FORCE_DISABLE_CACHES"] = "1"
+        _set_debug_env("TORCHDYNAMO_VERBOSE", "1")
+        _set_debug_env("TORCHINDUCTOR_FORCE_DISABLE_CACHES", "1")
         # os.environ["TORCH_LOGS"] = "dynamo,graph_breaks,recompiles,graph_code,aot_joint_graph,aot_graphs,compiled_autograd_verbose"
         os.environ["TORCHINDUCTOR_COMPILE_THREADS"] = "1"
         torch._logging.set_logs(
@@ -249,7 +270,7 @@ def patch_torch_compile(debug = False, O3 = False, ignore_errors = True):
         torch._dynamo.config.verbose = True
     else:
         DEBUGGING = ""
-        os.environ.pop("TORCHDYNAMO_VERBOSE", None)
+        _restore_debug_env("TORCHDYNAMO_VERBOSE")
         # Keep _gpu_init's forcing: Inductor's compile workers cannot enumerate a cgroup
         # pinned GPU and raise "Could not find an active GPU backend". A count the user set is kept too,
         # except on Windows, which stays at one worker as determine_compile_threads does.
@@ -264,10 +285,11 @@ def patch_torch_compile(debug = False, O3 = False, ignore_errors = True):
                 import torch._inductor.config as inductor_config
                 from unsloth_zoo.torch_config import set_torch_config
                 set_torch_config(inductor_config, "compile_threads", requested)
-        os.environ.pop("TORCHINDUCTOR_FORCE_DISABLE_CACHES", None)
-        os.environ.pop("TORCH_LOGS", None)
-        torch._logging.set_logs(all = logging.CRITICAL)
-        torch._dynamo.config.verbose = False
+        _restore_debug_env("TORCHINDUCTOR_FORCE_DISABLE_CACHES")
+        if not os.environ.get("TORCH_LOGS", "").strip():
+            torch._logging.set_logs(all = logging.CRITICAL)
+        if os.environ.get("TORCHDYNAMO_VERBOSE", "0").strip().lower() in ("", "0", "false"):
+            torch._dynamo.config.verbose = False
     pass
     try:
         print(f"🦥 Unsloth Zoo will now patch everything{DEBUGGING} to make training faster!")
@@ -873,8 +895,13 @@ def patch_model_and_tokenizer(
     except:
         return model, tokenizer
 
-    # Maybe not all models have a lm_head?
-    try: old_output_embedding = model.get_output_embeddings().weight
+    # Packed heads get a zero-size placeholder: reading .weight would decode the whole head.
+    try:
+        from unsloth_zoo.fused_losses.packed_head import packed_lm_head
+        packed_output = packed_lm_head(model.get_output_embeddings()) is not None
+    except Exception:
+        packed_output = False
+    try: old_output_embedding = torch.zeros(0) if packed_output else model.get_output_embeddings().weight
     except: old_output_embedding = torch.zeros(0)
 
     # DeepSpeed ZeRO-3 partitioned the weights at load (1-D empty placeholders, real shape in ds_shape):

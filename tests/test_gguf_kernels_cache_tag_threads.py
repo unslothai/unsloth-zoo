@@ -43,6 +43,12 @@ _SCRIPT = textwrap.dedent(
     # A stand-in kernel file so the tag is computed without Triton.
     ops._tk = types.SimpleNamespace(__file__ = ops.__file__)
     ops._tag_compile_caches()
+    # Read before any other tagger runs: a later tagger re-publishes the whole tag string and would hide a miss here.
+    first = []
+    thread = threading.Thread(target = lambda: first.append(config.cache_key_tag))
+    thread.start()
+    thread.join()
+    first_env = os.environ.get("TORCH_COMPILE_CACHE_KEY_TAG")
     from unsloth_zoo.inductor_nonowning_inplace import NONOWNING_INPLACE_CACHE_TAG, _tag_inductor_cache
     from unsloth_zoo.torch_config import set_torch_config
     set_torch_config(config, "cache_key_tag", "")
@@ -59,6 +65,8 @@ _SCRIPT = textwrap.dedent(
         "main": config.cache_key_tag,
         "thread": seen[0],
         "env": os.environ.get("TORCH_COMPILE_CACHE_KEY_TAG"),
+        "first_thread": first[0],
+        "first_env": first_env,
     }))
     """
 )
@@ -77,3 +85,6 @@ def test_gguf_cache_tag_reaches_other_threads_and_workers():
     assert "unsloth_zoo_gguf:" in result["main"]
     assert result["thread"] == result["main"]
     assert result["env"] == result["main"]
+    # The GGUF tagger alone must reach other threads and compile workers.
+    assert "unsloth_zoo_gguf:" in result["first_thread"], result
+    assert "unsloth_zoo_gguf:" in (result["first_env"] or ""), result

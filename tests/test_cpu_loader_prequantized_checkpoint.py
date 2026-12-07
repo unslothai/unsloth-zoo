@@ -21,6 +21,8 @@ import json
 import os
 
 import pytest
+import torch
+import types
 
 FP8 = {"quant_method": "fp8", "weight_block_size": [32, 32], "scale_fmt": "ue8m0", "expert_dtype": "fp4"}
 NVFP4 = {"quant_method": "compressed-tensors", "format": "nvfp4-pack-quantized"}
@@ -472,3 +474,90 @@ def test_full_finetuning_never_quantizes_a_caller_config(tmp_path, monkeypatch):
         monkeypatch, _write(tmp_path), load_in_4bit = False, full_finetuning = True,
         quantization_config = transformers.BitsAndBytesConfig(load_in_4bit = True, bnb_4bit_quant_type = "fp4"))
     assert passed is None
+
+
+def test_the_load_mode_that_ran_is_recorded_on_the_model(tmp_path, monkeypatch):
+    """load_in_4bit = True can end up 16-bit on CPU; the model says which mode ran and why."""
+    import torch
+    import transformers
+    from unsloth_zoo.cpu import loader
+    from unsloth_zoo.cpu.runtime import cpu_bnb_4bit_supported
+    if not cpu_bnb_4bit_supported():
+        pytest.skip("bitsandbytes 4-bit does not run on this CPU")
+    config = transformers.Qwen3Config(**dict(
+        _CONFIG, vocab_size = 256, hidden_size = 128, intermediate_size = 256, head_dim = 64,
+        tie_word_embeddings = False,
+    ))
+    torch.manual_seed(0)
+    transformers.Qwen3ForCausalLM(config).to(torch.bfloat16).save_pretrained(tmp_path)
+    monkeypatch.setattr(loader, "available_ram", lambda: 1 << 40)
+    printed = []
+    monkeypatch.setattr(loader, "_print", printed.append)
+    # The load mode is under test, not the tokenizer.
+    tokenizer = type("Tokenizer", (), {"pad_token": "<pad>", "eos_token": "<pad>", "pad_token_id": 0})()
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda *a, **k: tokenizer)
+
+    model, _ = loader.FastCPUModel.from_pretrained(str(tmp_path), load_in_4bit = True, dtype = torch.bfloat16)
+    assert model._unsloth_cpu_load_mode == "16bit" and model._unsloth_cpu_load_in_4bit_requested
+    assert model._unsloth_cpu_4bit_skipped == "fits_in_ram"
+    assert any("16bit because: fits_in_ram" in line for line in printed), printed
+
+    monkeypatch.setenv("UNSLOTH_CPU_LOAD_IN_4BIT", "1")
+    model, _ = loader.FastCPUModel.from_pretrained(str(tmp_path), load_in_4bit = True, dtype = torch.bfloat16)
+    import bitsandbytes as bnb
+    assert any(isinstance(m, bnb.nn.Linear4bit) for m in model.modules())
+    assert model._unsloth_cpu_load_mode == "4bit" and model._unsloth_cpu_4bit_skipped is None
+
+    model, _ = loader.FastCPUModel.from_pretrained(str(tmp_path), load_in_4bit = False, dtype = torch.bfloat16)
+    assert model._unsloth_cpu_load_mode == "16bit" and not model._unsloth_cpu_load_in_4bit_requested
+    assert model._unsloth_cpu_4bit_skipped is None
+
+
+@pytest.mark.parametrize("quant_method, packed_dtype, expected", [
+    ("gguf", torch.uint8, "gguf"),                  # GgufConfig() keeps the blocks packed
+    ("fp8", torch.float8_e4m3fn, "fp8"),
+    ("fp8", None, "16bit"),                         # quantizer left attached over dequantized weights
+    (None, torch.uint8, "16bit"),
+])
+def test_a_kept_quantizer_with_packed_weights_is_not_recorded_as_16bit(quant_method, packed_dtype, expected):
+    from unsloth_zoo.cpu.loader import _cpu_load_mode
+    model = torch.nn.Linear(4, 4)
+    model.register_buffer("mask", torch.ones(2, dtype = torch.bool))
+    if packed_dtype is not None:
+        model.register_buffer("blocks", torch.zeros(8, dtype = torch.uint8).view(packed_dtype))
+    if quant_method is not None:
+        model.hf_quantizer = types.SimpleNamespace(quantization_config = types.SimpleNamespace(quant_method = quant_method))
+    assert _cpu_load_mode(model) == expected
+    model.is_loaded_in_4bit = True
+    assert _cpu_load_mode(model) == "4bit"
+
+
+@pytest.mark.parametrize("launcher", [{"LOCAL_WORLD_SIZE": "2"}, {"WORLD_SIZE": "2"}])
+def test_several_training_processes_keep_4bit_whatever_their_free_ram(tmp_path, monkeypatch, launcher):
+    from unsloth_zoo.cpu import loader
+    path = _write(tmp_path)
+    for name in ("LOCAL_WORLD_SIZE", "WORLD_SIZE", "PMI_SIZE", "OMPI_COMM_WORLD_SIZE", "MV2_COMM_WORLD_SIZE",
+                 "MPI_LOCALNRANKS", "OMPI_COMM_WORLD_LOCAL_SIZE", "MV2_COMM_WORLD_LOCAL_SIZE", "UNSLOTH_CPU_LOAD_IN_4BIT"):
+        monkeypatch.delenv(name, raising = False)
+    import transformers
+    seen, printed = {}, []
+
+    def capture(name, *args, **kwargs):
+        seen.update({k: type(v).__name__ for k, v in kwargs.items()})
+        raise _Captured
+
+    monkeypatch.setattr(transformers.AutoModelForCausalLM, "from_pretrained", capture)
+    monkeypatch.setattr(loader, "cpu_bnb_4bit_supported", lambda: True)
+    monkeypatch.setattr(loader, "_print", printed.append)
+    picked = []
+    for ram in (1 << 40, 1 << 10):
+        monkeypatch.setattr(loader, "available_ram", lambda ram = ram: ram)
+        for key, value in launcher.items():
+            monkeypatch.setenv(key, value)
+        seen.clear()
+        with pytest.raises(_Captured):
+            loader.FastCPUModel.from_pretrained(path, load_in_4bit = True)
+        picked.append(seen.get("quantization_config"))
+    assert picked == ["BitsAndBytesConfig", "BitsAndBytesConfig"], picked
+    assert any("several training processes" in line for line in printed), printed
+    assert not any("loading 16-bit weights instead" in line for line in printed), printed

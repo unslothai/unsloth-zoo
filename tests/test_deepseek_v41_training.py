@@ -23,7 +23,7 @@ import pytest
 import torch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from _dsv41_impl import available  # noqa: E402
+from _dsv41_impl import available, pin_patch_target  # noqa: E402
 
 IMPLS = available()
 pytestmark = pytest.mark.skipif(
@@ -32,8 +32,9 @@ pytestmark = pytest.mark.skipif(
 
 
 @pytest.fixture(params = IMPLS or [None], ids = lambda impl: getattr(impl, "name", "none"))
-def impl(request):
+def impl(request, monkeypatch):
     request.param.register()
+    pin_patch_target(request.param, monkeypatch)
     return request.param
 
 
