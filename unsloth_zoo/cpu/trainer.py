@@ -327,9 +327,9 @@ def _install_compile_gate(trainer):
 
 def _activation_bytes_without_checkpointing(model, batch, length):
     """Upper estimate of activations autograd keeps per batch x length micro-batch without
-    checkpointing: 9 hidden + 3 kv + 4 intermediate per token per layer at the model's element size,
-    which already covers the fp32 RMSNorm upcasts and LoRA inputs (Qwen3 0.6B saves ~0.95x of it in
-    bf16, ~0.8x in fp32); eager or non-SDPA/flash attention adds heads x length^2 fp32 softmax, doubled."""
+    checkpointing: 9 hidden + 3 kv + 4 intermediate per token per layer at the model's element size, plus
+    the logits and their fp32 loss upcast, which checkpointing does not shrink but which share the same RAM;
+    eager or non-SDPA/flash attention adds heads x length^2 fp32 softmax, doubled."""
     config = getattr(model, "config", None)
     text = getattr(config, "get_text_config", lambda: config)()
     hidden = getattr(text, "hidden_size", None)
@@ -344,6 +344,7 @@ def _activation_bytes_without_checkpointing(model, batch, length):
     element = dtype.itemsize if isinstance(dtype, torch.dtype) and dtype.is_floating_point else 4
     element = max(element, 2)
     needed = (9 * hidden + 3 * kv + 4 * intermediate) * element * layers * batch * length
+    needed += (getattr(text, "vocab_size", None) or 0) * (element + 4) * batch * length
     attention = getattr(text, "_attn_implementation", None) or getattr(config, "_attn_implementation", None)
     dropout = 0.0
     for name in ("attention_dropout", "attn_pdrop", "attention_probs_dropout_prob", "attn_dropout"):

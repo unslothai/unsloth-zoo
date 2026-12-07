@@ -299,12 +299,12 @@ def test_frozen_bf16_get_peft_model_restores_bf16_and_forced_storage_stays():
 
 @pytest.mark.parametrize("trainable, expect_off", [(False, True), (True, False)])
 def test_auto_gradient_checkpointing_budget_leaves_room_for_optimizer_states(monkeypatch, trainable, expect_off):
-    """2 x 2048 tokens of a 2 layer fp32 SDPA model keep ~39 MB of activations: 100 MB free turns checkpointing off for
-    LoRA-like training (frozen weights), but full fine-tuning first reserves a gradient and two AdamW moments for its
-    ~4.2M weights (~67 MB), which leaves too little and keeps checkpointing."""
+    """2 x 2048 tokens of a 2 layer fp32 SDPA model with a 32k vocabulary budget ~1037 MiB (~39 MiB activations, the rest
+    logits and their fp32 upcast): 2100 MiB free turns checkpointing off for frozen weights, but full fine-tuning first
+    reserves a gradient and two AdamW moments for its ~4.2M weights (~64 MiB), which leaves too little."""
     from transformers import LlamaConfig, LlamaForCausalLM
     from unsloth_zoo.cpu import trainer
-    monkeypatch.setattr(trainer, "available_ram", lambda: 100 << 20)
+    monkeypatch.setattr(trainer, "available_ram", lambda: 2100 << 20)
     monkeypatch.delenv("UNSLOTH_CPU_AUTO_GC", raising = False)
     monkeypatch.delenv("LOCAL_WORLD_SIZE", raising = False)
     config = LlamaConfig(vocab_size = 32000, hidden_size = 64, intermediate_size = 128, num_hidden_layers = 2,
