@@ -258,6 +258,8 @@ def test_existing_table_is_loaded(tmp_path, monkeypatch):
 
 def test_default_path_keyed_by_versions_and_shapes(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
+    # Windows expands "~" from USERPROFILE, not HOME.
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
     monkeypatch.delenv("UNSLOTH_ROCM_TUNABLEOP_FILE", raising = False)
     def model_with(*shapes, dtype = "torch.bfloat16"):
         m = FakeModel()
