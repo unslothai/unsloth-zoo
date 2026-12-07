@@ -67,4 +67,44 @@ def test_float_attrs_collected_at_install():
     model = JitterMLP()
     R.install_module(model, "rows:4")
     state = model.__dict__["_unsloth_tiling"]
-    assert set(state.float_attrs) == {("", "jitter_noise"), ("up", "scale")}
+    assert set(state.float_attrs) == {("", "jitter_noise", None), ("up", "scale", None)}
+
+
+class Wrapper(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.mlp = JitterMLP()
+
+    def forward(self, x):
+        return self.mlp(x)
+
+
+def test_lora_scaling_tiled_fullgraph_dynamic(monkeypatch):
+    # LoRA's scaling dict holds floats read inside the tile; revalidate (trainer init) collects them.
+    peft = pytest.importorskip("peft")
+    monkeypatch.setenv("UNSLOTH_TILED_COMPILE", "unroll")
+    torch._dynamo.reset()
+    torch.manual_seed(0)
+    model = Wrapper()
+    R.install(model, "rows:4", modules = ["mlp"], verbose = False)
+    model = peft.get_peft_model(model, peft.LoraConfig(target_modules = ["lin", "down"], r = 4, lora_alpha = 8))
+    R.revalidate(model, verbose = False)
+    mlp = model.base_model.model.mlp
+    assert ("down", "scaling", "default") in mlp.__dict__["_unsloth_tiling"].float_attrs
+    for name, p in mlp.named_parameters():
+        if "lora_B" in name:
+            torch.nn.init.normal_(p)
+    ref = copy.deepcopy(mlp)
+    R.uninstall(ref)
+    mlp.train().compile(backend = "aot_eager", fullgraph = True, dynamic = True)
+    for _ in range(2):
+        x = torch.randn(1, 16, 8)
+        torch.testing.assert_close(mlp(x), ref(x), rtol = 1e-5, atol = 1e-6)
+
+
+def test_stale_float_attr_paths_are_skipped():
+    model = JitterMLP()
+    R.install_module(model, "rows:4")
+    state = model.__dict__["_unsloth_tiling"]
+    state.float_attrs += (("gone", "scale", None), ("up", "missing", "default"), ("", "jitter_noise", "k"))
+    R._realize_float_attrs(model, state)

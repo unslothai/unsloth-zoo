@@ -571,22 +571,37 @@ def _engine_contract(contract):
 
 
 def _float_attrs(module):
-    """(submodule path, name) of every plain float attribute under module, collected eagerly at install."""
-    return tuple(
-        (path, name) for path, sub in module.named_modules()
-        for name, value in vars(sub).items() if type(value) is float
-    )
+    """(path, name, key) of each float attribute under module, or float value of a dict attribute (LoRA scaling)."""
+    out = []
+    for path, sub in module.named_modules():
+        for name, value in vars(sub).items():
+            if type(value) is float:
+                out.append((path, name, None))
+            elif type(value) is dict:
+                out.extend((path, name, k) for k, v in value.items() if type(k) is str and type(v) is float)
+    return tuple(out)
 pass
 
 
 def _realize_float_attrs(module, state):
-    """Under torch.compile with dynamic shapes a float module attribute (Mixtral's jitter_noise, a router's
-    scaling factor) becomes a SymFloat. Read first inside a checkpointed tile, Dynamo tries to lift it from the
-    root tracer and fails (lift_tracked_freevar_to_input). Using each one once here, outside the tiles, creates
-    it in the root graph so every tile lifts it like any other input. The names come from install time so the
-    trace does not walk (and guard on) every attribute of the module."""
-    for path, name in getattr(state, "float_attrs", ()):
-        getattr(module.get_submodule(path), name) > 0
+    """With dynamic=True Dynamo makes float module attributes SymFloats; first read inside a checkpointed tile, it
+    asserts (lift_tracked_freevar_to_input). Reading each once here puts it in the root graph. Names are collected at
+    install so the trace does not walk (and guard on) every attribute; a stale path (PEFT wrapped a submodule after
+    install) falls through base_layer, else is skipped."""
+    for path, name, key in getattr(state, "float_attrs", ()):
+        sub = module
+        for part in (path.split(".") if path else []) + [name]:
+            sub = _child(sub, part)
+        if key is not None:
+            sub = sub.get(key) if isinstance(sub, dict) else None
+        if isinstance(sub, float):
+            sub > 0
+pass
+
+
+def _child(obj, name):
+    value = getattr(obj, name, None)
+    return getattr(getattr(obj, "base_layer", None), name, None) if value is None else value
 pass
 
 
