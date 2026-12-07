@@ -249,7 +249,7 @@ def _kernel_mock(monkeypatch, kernel):
     from unsloth_zoo.temporary_patches import moe_grouped_fp16 as MG
 
     def generic(i, w, o, config_rows = None):
-        MG.GENERIC_CALLS["gemm"] += 1        # the real launcher's counter: a side effect dynamo must not trace
+        MG.GENERIC_CALLS["gemm"] += 1
         kernel.append(config_rows)
         return MU._grouped_mm_eager(i, w, o)
 
@@ -258,7 +258,6 @@ def _kernel_mock(monkeypatch, kernel):
 
 @pytest.mark.parametrize("declines, capturing", [(False, False), (True, False), (True, True)])
 def test_slice_op_body_follows_layout_gate(monkeypatch, declines, capturing):
-    """Traced planned slices run the layout gate inside the op, as the full-stack op does (loop unless capturing)."""
     kernel = []
     _kernel_mock(monkeypatch, kernel)
     monkeypatch.setattr(MU, "_triton_grouped_mm_layout_declines", lambda device, weight: declines)
@@ -274,8 +273,6 @@ def test_slice_op_body_follows_layout_gate(monkeypatch, declines, capturing):
 
 @pytest.mark.skipif(not hasattr(torch, "compile"), reason = "needs torch.compile")
 def test_planned_slice_compiles_through_the_opaque_op(monkeypatch):
-    """A planned slice inside the selective recompute traces fullgraph: the Triton launch (and its counters) stays
-    behind an opaque op instead of being traced into the autograd.Function body."""
     kernel = []
     _kernel_mock(monkeypatch, kernel)
     monkeypatch.setattr(MU, "_slice_takes_triton", lambda inputs, weight, plan: True)

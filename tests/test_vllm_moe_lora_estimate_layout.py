@@ -177,8 +177,6 @@ def test_layout_reads_the_registered_class(monkeypatch):
                                               ("deepseek_v3", "DeepseekV3ForCausalLM")])
 @pytest.mark.parametrize("stacked", [True, False])
 def test_stacked_types_follow_the_patch(monkeypatch, model_type, arch, stacked):
-    """transformers 4.x keeps per-expert modules, so patch_vllm_stacked_moe_lora declines, vLLM keeps
-    is_3d_moe_weight False and builds the 2D wrapper; the estimate must charge 2D there."""
     import types
     vllm_cls = type(arch, (), {})
     _fake_vllm(monkeypatch, {arch: vllm_cls})

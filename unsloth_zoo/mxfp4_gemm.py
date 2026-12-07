@@ -840,8 +840,7 @@ def mxfp4_grouped_mm_available(device = None) -> bool:
 
 
 def _probe_context_ok(device):
-    """False inside a graph capture (the probe syncs) or a live dispatch mode (make_fx's proxy mode would record the
-    probe's ops): dequantize this call, probe on the next plain one."""
+    """False inside a graph capture (the probe syncs) or a dispatch mode (make_fx's proxy mode would record the probe's ops)."""
     if getattr(torch._C, "_len_torch_dispatch_stack", lambda: 0)():
         return False
     try:
@@ -1072,7 +1071,7 @@ def _available(device, dtype, tiles):
         _AVAILABLE_DTYPE[key] = True
         return True
     if name is not None and not _probe_context_ok(torch.device(name)):
-        return False  # a capture or a dispatch mode: dequantize this call, probe on the next plain one
+        return False
     if len(key) == 3:
         ok = _available(device, dtype, False) and (
             is_rocm_torch(torch) or torch.cuda.get_device_capability(device) >= (8, 0)
@@ -1082,7 +1081,7 @@ def _available(device, dtype, tiles):
         return ok
     ok = mxfp4_grouped_mm_available(device)
     if not ok and name in _GROUPED_DEFERRED:
-        return False  # the grouped probe was deferred (OOM): no verdict to keep
+        return False
     if ok:
         device = torch.device(device) if device is not None else torch.device("cuda", torch.cuda.current_device())
         try:

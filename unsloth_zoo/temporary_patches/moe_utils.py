@@ -1943,8 +1943,7 @@ def _slice_takes_triton(inputs, weight, plan):
         and _triton_grouped_mm_rows_ok(inputs.device, plan.num_rows, plan.num_experts, K, N)
     ):
         return False
-    # The ROCm layout rule of _grouped_mm_triton_impl, so a planned slice takes the full stack's kernel or loop
-    # (traced, the slice op's body applies it).
+    # Same ROCm layout rule as _grouped_mm_triton_impl; when traced, the slice op's body applies it.
     if _triton_grouped_mm_layout_declines(inputs.device, weight) and not torch.compiler.is_compiling() \
             and not _cuda_capturing(inputs.device):
         return False
@@ -1956,7 +1955,6 @@ def _grouped_mm_slice(inputs, weight, offsets, plan):
     """Grouped matmul for a slice of a planned problem; the Triton choice and tiles follow the whole (rows, experts) problem so each slice's result matches it."""
     if _slice_takes_triton(inputs, weight, plan):
         if torch.compiler.is_compiling() and _GROUPED_MM_SLICE_TRITON_OP is not None:
-            # Opaque when traced, as the full-stack op: dynamo never sees the raw launch, the layout gate runs inside.
             return _GROUPED_MM_SLICE_TRITON_OP(inputs, weight, offsets, plan.num_rows, plan.num_experts)
         from unsloth_zoo.temporary_patches import moe_grouped_fp16 as mg
         return mg.generic_grouped_mm(
@@ -1973,8 +1971,7 @@ def _grouped_mm_slice_triton_impl(inputs, weight, offsets, num_rows, num_experts
 
 
 def _register_grouped_mm_slice_triton_op():
-    """_grouped_mm_slice's Triton branch as an opaque op for traced graphs (forward / dX of a planned slice, run
-    under no_grad by _GroupedMMSelectiveRecompute, so no autograd formula)."""
+    """_grouped_mm_slice's Triton branch as an opaque traced op; no autograd formula, as _GroupedMMSelectiveRecompute runs it under no_grad."""
     if not hasattr(torch, "library") or not hasattr(torch.library, "custom_op"):
         return None
     try:

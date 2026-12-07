@@ -133,8 +133,6 @@ def gemm_env(env, monkeypatch):
 
 @pytest.mark.parametrize("tiles", [True, False])
 def test_gemm_available_under_capture_latches_nothing(gemm_env, tiles):
-    """mxfp4_gemm_available / mxfp4_grouped_gemv_available first called inside a graph capture defer, as the grouped
-    probe does, instead of keeping False for the process."""
     check = mg.mxfp4_gemm_available if tiles else mg.mxfp4_grouped_gemv_available
     device = torch.device("cuda", 0)
     gemm_env["capturing"] = True
