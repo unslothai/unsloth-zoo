@@ -109,3 +109,79 @@ def test_opt_out_and_tokenizers_without_bos(monkeypatch):
     # LLMEngine (add_request / step) has no generate: returned as is
     engine = types.SimpleNamespace(add_request = lambda *a, **k: None, step = lambda: [])
     assert vu._install_single_bos_generate(engine) is engine and not hasattr(engine, "generate")
+
+
+class _RendererLLM(_LLM):
+    """vLLM >= 0.2x: the renderer's completion default decides add_special_tokens; RequestOutput.prompt echoes the text."""
+
+    def __init__(self, tok, default_add):
+        super().__init__(tok)
+        self.renderer = types.SimpleNamespace(
+            default_cmpl_tok_params = types.SimpleNamespace(add_special_tokens = default_add),
+        )
+
+    def generate(self, prompts, sampling_params = None, tokenization_kwargs = None, **kwargs):
+        add = (tokenization_kwargs or {}).get("add_special_tokens", self.renderer.default_cmpl_tok_params.add_special_tokens)
+        single = isinstance(prompts, (str, dict))
+        out = []
+        for p in ([prompts] if single else list(prompts)):
+            text = p["prompt"] if isinstance(p, dict) else p
+            ids = self.tok(text, add_special_tokens = add).input_ids
+            if not ids:
+                raise ValueError("The decoder prompt cannot be empty")
+            self.seen.append(ids)
+            out.append(types.SimpleNamespace(prompt = text, prompt_token_ids = ids))
+        return out
+
+
+def test_renderer_without_special_tokens_keeps_the_prompt_bos():
+    # Gemma 4 IT / PaliGemma style: vLLM already adds no BOS, so stripping would leave none.
+    tok = _Tok(bos = "<bos>")
+    llm = vu._install_single_bos_generate(_RendererLLM(tok, default_add = False))
+    text = "<bos><|turn>user"
+    trainer_ids = tok(text, add_special_tokens = False).input_ids
+    out = llm.generate([text, {"prompt": text, "multi_modal_data": {}}])
+    assert [o.prompt_token_ids for o in out] == [trainer_ids, trainer_ids]
+    assert _bos_count(trainer_ids) == 1
+    # a BOS only prompt is not emptied
+    assert llm.generate("<bos>")[0].prompt_token_ids == [1]
+    # an explicit add_special_tokens = True still gets exactly one BOS
+    ids = llm.generate([text], tokenization_kwargs = {"add_special_tokens": True})[0].prompt_token_ids
+    assert ids == trainer_ids
+
+
+def test_renderer_with_special_tokens_restores_output_prompt_and_takes_any_sequence():
+    import collections
+    tok = _Tok()
+    llm = vu._install_single_bos_generate(_RendererLLM(tok, default_add = True))
+    text = BOS + "<|start_header_id|>user"
+    trainer_ids = tok(text, add_special_tokens = False).input_ids
+    out = llm.generate(collections.UserList([text]))
+    assert out[0].prompt_token_ids == trainer_ids
+    # the caller sees its own prompt text back, as without the wrapper
+    assert out[0].prompt == text
+    assert llm.generate({"prompt": text})[0].prompt == text
+
+
+def test_async_engine_is_left_alone():
+    class _AsyncLLM:
+        def __init__(self):
+            self.tokenizer_calls = 0
+
+        def get_tokenizer(self):
+            self.tokenizer_calls += 1
+            return _Tok()
+
+        async def generate(self, prompt, sampling_params, request_id, **kwargs):
+            yield prompt
+
+    import asyncio, inspect
+    engine = _AsyncLLM()
+    gen = engine.generate
+    assert vu._install_single_bos_generate(engine).generate == gen
+    assert inspect.isasyncgenfunction(engine.generate) and engine.tokenizer_calls == 0
+
+    async def _first():
+        async for out in engine.generate(prompt = BOS + "x", sampling_params = None, request_id = "r1"):
+            return out
+    assert asyncio.run(_first()) == BOS + "x"
