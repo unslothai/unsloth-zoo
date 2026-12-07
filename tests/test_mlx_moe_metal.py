@@ -40,6 +40,11 @@ from unsloth_zoo.mlx.inference import fused_moe_gate_up
 QWEN, GEMMA = fusion._QWEN_ROUTING, fusion._GEMMA_ROUTING
 _requires_tensor = pytest.mark.skipif(not fusion.nax.nax_available(), reason = "requires the tensor reader")
 
+@pytest.fixture(autouse = True)
+def _fresh_plain_moe_verdicts(monkeypatch):
+    monkeypatch.setattr(fusion, "_PLAIN_MOE_VERDICTS", {})   # a forced mismatch must not leak into later tests
+
+
 QUANTIZATIONS = [(8, "affine", 64), (4, "affine", 64), (4, "affine", 32), (6, "affine", 32),
                  (4, "mxfp4", 32), (8, "mxfp8", 32), (4, "nvfp4", 16)]
 
@@ -75,7 +80,7 @@ def _identical(a, b, nan_payload_may_differ = False):
 def _plain_qwen4(width, dtype = mx.bfloat16, quantization = (4, 32), shared_gate = (8, 64), shared = None, router = (8, 64), down = None, **config):
     from mlx_vlm.models.qwen4_exp.language import Qwen4ExpSparseMoeBlock
     if fusion._plain_moe_kernels() is None:
-        pytest.skip("plain MoE kernels require the supported M3 Metal runtime")
+        pytest.skip("plain MoE kernels require MLX 0.32.5 on a supported Apple GPU")
     mx.random.seed(21)
     args = SimpleNamespace(hidden_size = 512, moe_intermediate_size = width, shared_expert_intermediate_size = width,
                            num_experts = 512, num_experts_per_tok = 10, norm_topk_prob = True)
@@ -118,12 +123,75 @@ def test_plain_moe_qwen4_matches_stock_without_gather_graph(hidden, width, packe
             _equal(experts.verify(block, other, lambda: checked.append(1) or other_expected), other_expected)
             assert checked == [1] and built == [1]
         calls = _counting_gather_qmm(monkeypatch)
-        projected, gate_up = [], plan.gate_up
-        plan.gate_up = lambda *, inputs, **kwargs: projected.append(inputs[1]) or gate_up(inputs = inputs, **kwargs)
+        # Verify widths route in their own launch; one row routes inside gate/up.
+        projected, stage = [], "gate_up" if rows == 1 else "route"
+        kernel = getattr(plan, stage)
+        setattr(plan, stage, lambda *, inputs, **kwargs: projected.append(inputs[stage == "gate_up"]) or kernel(inputs = inputs, **kwargs))
         for x, y in zip(inputs[1:], expected[1:]):
             _equal(call(x, y), y)
             _equal(projected.pop(), mx.concatenate([block.gate(x[:, i:i + 1]) for i in range(rows)], axis = 1))
         assert calls == []
+
+
+@pytest.mark.parametrize("rows", [1, 3])
+@pytest.mark.parametrize("matches", [True, False])
+def test_plain_moe_qwen4_reuses_a_settled_check_in_a_later_scope(rows, matches, monkeypatch):
+    block, x = _plain_qwen4(256), mx.ones((1, rows, 512), mx.bfloat16)
+    reference = mx.concatenate([block(x[:, i:i + 1]) for i in range(rows)], axis = 1)
+    checks, run = [], fusion._PlainMoE.run
+    mx.eval(reference)
+    if not matches:
+        monkeypatch.setattr(fusion._PlainMoE, "run", lambda self, x: run(self, x) + 1)
+    monkeypatch.setattr(fusion, "_settled", functools.partial(lambda real, verdict: checks.append(verdict) or real(verdict), fusion._settled))
+    for scope in range(2):
+        with fusion.inference_scopes(block):
+            experts = block._unsloth_moe_routed
+            out = (experts.verify if rows > 1 else experts.plain)(block, x, lambda: reference)
+            plan = experts.verify_plans[rows] if rows > 1 else experts.plain_plan
+            _equal(out, reference)
+            assert plan.verdict is matches and checks == [matches]   # the second scope's plan takes the first's verdict
+    with fusion.inference_scopes(block), monkeypatch.context() as patch:
+        experts = block._unsloth_moe_routed
+        patch.setattr(mx, "default_device", lambda: mx.Device(mx.cpu))   # a native graph on another device rounds its own way
+        _equal((experts.verify if rows > 1 else experts.plain)(block, x, lambda: reference), reference)
+        assert checks == [matches, matches]
+
+
+def test_plain_moe_qwen4_checks_batched_rows_apart_from_a_settled_verify_width():
+    block, x = _plain_qwen4(256), mx.random.normal((3, 1, 512)).astype(mx.bfloat16)
+    reference = mx.concatenate([block(x[i:i + 1]) for i in range(3)])
+    mx.eval(reference)
+    with fusion.inference_scopes(block):
+        experts = block._unsloth_moe_routed
+        _equal(experts.verify(block, x.reshape(1, 3, 512), lambda: reference.reshape(1, 3, 512)), reference.reshape(1, 3, 512))
+        assert experts.verify_plans[3].verdict is True
+    with fusion.inference_scopes(block):
+        experts, off = block._unsloth_moe_routed, reference + 1   # a native graph that disagrees at the batched shape
+        _equal(experts.batch(block, x, lambda: off), off)
+        assert experts.batch_plans[3].verdict is False and experts.batch(block, x, lambda: off) is None
+    with fusion.inference_scopes(block):
+        experts = block._unsloth_moe_routed
+        _equal(experts.batch(block, x[:2], lambda: reference[:2]), reference[:2])
+        assert experts.batch_plans[2].verdict is True
+
+
+@pytest.mark.parametrize("rows", [1, 3])
+def test_plain_moe_qwen4_runs_on_tensor_unit_gpus(rows, monkeypatch):
+    block, x = _plain_qwen4(256), mx.ones((1, rows, 512), mx.bfloat16)
+    reference = mx.concatenate([block(x[:, i:i + 1]) for i in range(rows)], axis = 1)
+    mx.eval(reference)
+    monkeypatch.setattr(fusion, "_simd_matrix_gpu", lambda: False)
+    fusion._plain_moe_kernels.cache_clear()
+    try:
+        with fusion.inference_scopes(block):
+            experts = block._unsloth_moe_routed
+            for p in (experts.mlp.gate_proj, experts.mlp.up_proj, experts.mlp.down_proj):   # as the tensor-unit swap does
+                p.__class__ = type("Swapped", (type(p),), {"_unsloth_nax_qmm_native": fusion._native_type(p)})
+            _equal((experts.verify if rows > 1 else experts.plain)(block, x, lambda: reference), reference)
+            plan = experts.verify_plans[rows] if rows > 1 else experts.plain_plan
+            assert plan is not None and plan.verdict is True
+    finally:
+        fusion._plain_moe_kernels.cache_clear()
 
 
 def test_verify_moe_qwen4_refuses_strided_native_router():
@@ -292,10 +360,11 @@ def test_plain_moe_qwen4_mixed_precision_and_linear_router(spec, rows, monkeypat
     from mlx_vlm.models.qwen4_exp.language import Qwen4ExpBatchInvariantForward
     from unsloth_zoo.mlx.offload import OffloadSwitchGLU
     block, x = _plain_qwen4(**spec), (mx.random.normal((1, rows, spec["hidden_size"])) * 2).astype(mx.bfloat16); x2 = -x
-    if spec["router"] is None and rows == 8:
-        k2 = 1024 if spec["hidden_size"] >= 16 * spec["num_experts"] else 128; w = mx.array(block.gate.weight)
-        w[:, 0] = 1; w[:, k2] = 1; w[:, 64] = (mx.arange(spec["num_experts"]) / spec["num_experts"]).astype(mx.bfloat16)
-        block.gate.weight = w; x2 = mx.zeros_like(x); x2[:, :, 0] = float(1 << 25); x2[:, :, 64] = 1.0; x2[:, :, k2] = -float(1 << 25)
+    if spec["router"] is None and rows in (1, 8):
+        # One row: +-2**25 sit in lanes 0 and 16 of MLX's one-row gemv and cancel at its first shuffle, before lane 1's term joins.
+        k2, small = (64, 4) if rows == 1 else (1024 if spec["hidden_size"] >= 16 * spec["num_experts"] else 128, 64); w = mx.array(block.gate.weight)
+        w[:, 0] = 1; w[:, k2] = 1; w[:, small] = (mx.arange(spec["num_experts"]) / spec["num_experts"]).astype(mx.bfloat16)
+        block.gate.weight = w; x2 = mx.zeros_like(x); x2[:, :, 0] = float(1 << 25); x2[:, :, small] = 1.0; x2[:, :, k2] = -float(1 << 25)
     elif spec["hidden_size"] == 384 and rows == 1:
         g = block.shared_expert_gate; g.weight = mx.zeros_like(g.weight); g.scales = mx.ones_like(g.scales); g.biases = mx.ones_like(g.biases)
         x2 = mx.zeros_like(x); x2[:, :, 0] = float(1 << 25); x2[:, :, 8] = 1.0; x2[:, :, 256] = -float(1 << 25)
@@ -304,6 +373,8 @@ def test_plain_moe_qwen4_mixed_precision_and_linear_router(spec, rows, monkeypat
         experts = block._unsloth_moe_routed; call = lambda t, r: block(t) if rows == 1 else experts.verify(block, t, lambda: r)
         out = call(x, expected); plan = experts.plain_plan if rows == 1 else experts.verify_plans[rows]
         assert plan is not None and plan.verdict is True; _equal(out, expected)
+        # One bf16 row in MLX's one-row gemv layout routes through the plan's router kernel.
+        assert (plan.router_gemv is not None) == (rows == 1 and spec["router"] is None and spec["hidden_size"] < 16 * spec["num_experts"])
         calls = _counting_gather_qmm(monkeypatch); _equal(call(x2, expected2), expected2)
         assert calls == [] and (rows == 1 or not bool(mx.array_equal(out[:, 0], out[:, -1]).item()))
         if spec["router"] is None and rows == 3 and spec["num_experts"] == 512:
@@ -402,6 +473,16 @@ def test_plain_moe_qwen4_refuses_cached_contract_drift(target, name, monkeypatch
         monkeypatch.setattr(holder, name, staticmethod(replacement) if isinstance(raw, staticmethod) else replacement)
         assert fusion._plain_moe_plan(block, experts) is None
         assert not fusion._PlainMoE(block, experts, initial.shared_bindings).shared.check()
+
+
+def test_plain_moe_qwen4_layers_in_one_scope_share_the_binding_walk():
+    model, x = nn.Module(), mx.ones((1, 1, 512), mx.bfloat16)
+    model.layers = [_plain_qwen4(256), _plain_qwen4(256)]
+    with fusion.inference_scopes(model):
+        experts = [layer._unsloth_moe_routed for layer in model.layers]
+        traces = [(mx.eval(e.plain(layer, x, lambda: layer(x))), dict(e.walks))[1] for e, layer in zip(experts, model.layers)]
+        assert all(e.plain_plan for e in experts) and traces[0].keys() == traces[1].keys() and len(traces[1]) == 1
+        assert all(traces[1][k] is v for k, v in traces[0].items())
 
 
 @pytest.mark.parametrize("rows", [1, 3])
