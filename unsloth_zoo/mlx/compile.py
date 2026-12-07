@@ -27,6 +27,7 @@ compile-ready only once explicitly verified.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from bisect import bisect_right
 from functools import lru_cache, partial, wraps
 from pathlib import Path
 from itertools import accumulate
@@ -116,6 +117,10 @@ _VERIFIED_TRAINING_ARCHES: set[str] = {
     "qwen3_omni_moe",
     "qwen3_vl_moe",
     "qwen3_vl",
+    "qwen4_exp",
+    "qwen4",
+    "qwen4_text",
+    "qwen4_moe_text",
     # Ternary Bonsai 2: Qwen3.5's Model with Hadamard-packed linears swapped in.
     "prism_hadamard_qwen35",
 }
@@ -276,6 +281,10 @@ _TRAINING_VERIFIER_HINTS: dict[str, str] = {
     "qwen3_omni_moe": "verify_qwen3_omni_moe",
     "qwen3_vl_moe": "verify_qwen3_vl_moe",
     "qwen3_vl": "verify_qwen3_vl",
+    "qwen4_exp": "verify_qwen4_exp",
+    "qwen4": "verify_qwen4",
+    "qwen4_text": "verify_qwen4_text",
+    "qwen4_moe_text": "verify_qwen4_moe_text",
     "smolvlm": "verify_smolvlm",
 }
 
@@ -631,6 +640,10 @@ def list_compile_patch_primitives() -> tuple[CompilePatchPrimitive, ...]:
         CompilePatchPrimitive(
             name="training_prefill_mode_bypass",
             description="Skip generation-only chunked-prefill bookkeeping while training, where it costs host syncs and mutable state but nothing reads it.",
+        ),
+        CompilePatchPrimitive(
+            name="device_sharded_gather",
+            description="Gather from a row-sharded table on device, masked per shard, instead of picking shards from host-read ids.",
         ),
         CompilePatchPrimitive(
             name="presence_check_bypass",
@@ -1464,6 +1477,14 @@ def _model_repo_training_compile_block_reason(model_or_arch) -> str | None:
     return None
 
 
+def _ple_storage_block_reason(model_or_arch) -> str | None:
+    config = getattr(model_or_arch, "config", None)
+    # Text-only checkpoints (qwen4_moe_text) carry the text config at the top level.
+    text = (config.get("text_config") if isinstance(config, dict) else getattr(config, "text_config", None)) or config
+    storage = text.get("ple_storage") if isinstance(text, dict) else getattr(text, "ple_storage", None)
+    return "per-layer n-gram rows are read from disk on the host (ple_storage)" if storage else None
+
+
 def _normalize_policy_mode(mode: str | None) -> str:
     """Normalize user-facing compile mode aliases to the internal enum."""
 
@@ -1785,7 +1806,8 @@ def resolve_training_compile(
             backend_qualifications=backend_qualifications,
         )
 
-    model_block_reason = _model_repo_training_compile_block_reason(model_or_arch)
+    model_block_reason = (_model_repo_training_compile_block_reason(model_or_arch)
+                          or _ple_storage_block_reason(model_or_arch))
     if model_block_reason is not None:
         return finalize(
             arch_name=arch,
@@ -4834,6 +4856,72 @@ def _install_glm4v_family_compile_patches(arch):
     _PATCHED_ARCHES.add(arch)
 
 
+def prepare_sharded_ngram_tables(model) -> None:
+    try:
+        modules = list(model.modules())
+    except Exception:
+        return
+    for module in modules:
+        table = getattr(module, "ngram_embedding", None)
+        if type(table).__name__ != "ShardedEmbedding" or not hasattr(module, "ngram_heads_offsets"):
+            continue
+        offsets, sizes = module.ngram_heads_offsets.tolist(), module.ngram_heads_vocab_sizes.tolist()
+        vars(table)["_unsloth_column_ranges"] = tuple((o, o + n) for o, n in zip(offsets, sizes))
+
+
+def _device_sharded_gather(table, indices):
+    import mlx.core as mx
+
+    columns = indices.shape[-1]
+    flat = indices.reshape(-1, columns)
+    offsets = table.shard_offsets
+    ranges = vars(table).get("_unsloth_column_ranges")
+    if ranges is None or len(ranges) != columns:
+        ranges = ((0, offsets[-1]),) * columns
+    parts = []
+    for column, (low, high) in enumerate(ranges):
+        ids, total = flat[:, column], None
+        for shard in range(bisect_right(offsets, low) - 1, bisect_right(offsets, high - 1)):
+            local = ids - offsets[shard]
+            hit = (local >= 0) & (local < table.shard_sizes[shard])
+            rows = table.shards[shard](mx.where(hit, local, 0).astype(mx.int32))
+            rows = mx.where(hit[:, None], rows, mx.zeros_like(rows))
+            total = rows if total is None else total + rows
+        parts.append(mx.zeros_like(total) + total)
+    return mx.stack(parts, axis=1).reshape(*indices.shape, table.dims)
+
+
+_QWEN4_NGRAM_ARCHES = ("qwen4_exp", "qwen4_moe_text")
+
+
+def _install_qwen4_exp_compile_patches():
+    """qwen4_exp's n-gram table picks shards from ids read on the host; every training step gathers on device instead."""
+    language = _try_import_module("mlx_vlm.models.qwen4_exp.language")
+    sharded = getattr(language, "ShardedEmbedding", None)
+    if not isinstance(sharded, type):
+        _VERIFIED_TRAINING_ARCHES.difference_update(_QWEN4_NGRAM_ARCHES)
+        _PATCHED_ARCHES.difference_update(_QWEN4_NGRAM_ARCHES)
+        return
+    native = getattr(sharded.__call__, "_unsloth_native", sharded.__call__)
+
+    from .utils import mlx_training_patches_active
+
+    def patched_call(self, indices, *args, **kwargs):
+        # Unsloth Studio may serve oMLX's qwen4_exp here, whose table takes column ranges and may be fused: its own.
+        if args or kwargs or getattr(self, "fused", None) is not None:
+            return native(self, indices, *args, **kwargs)
+        # A frozen reference model (DPO's ref_model) is in eval mode but traced inside the compiled training step.
+        if not (self.training or mlx_training_patches_active()):
+            return native(self, indices)
+        values = _device_sharded_gather(self, indices)
+        scale = getattr(self, "weight_scale", None)
+        return values if scale is None else values * scale
+
+    patched_call._unsloth_native = native
+    _patch_method(sharded, "__call__", patched_call)
+    _PATCHED_ARCHES.update(_QWEN4_NGRAM_ARCHES)
+
+
 def _install_glm5_next_compile_patches():
     """Compile-safe glm5_next tower, video grid and merge (grid as host tuples)."""
 
@@ -7148,6 +7236,13 @@ def list_compile_pattern_bundles() -> tuple[CompilePatternBundle, ...]:
             ),
         ),
         CompilePatternBundle(
+            name="qwen4_exp_ngram_compile",
+            description="qwen4_exp per-layer n-gram table gathered on device while training.",
+            matcher=lambda arch, report: arch in _QWEN4_NGRAM_ARCHES,
+            primitive_names=("device_sharded_gather",),
+            runtime_primitive_names=("qwen4_exp_ngram_compile_runtime",),
+        ),
+        CompilePatternBundle(
             name="glm5_next_vision_compile",
             description="glm5_next vision grid-metadata compile patch set.",
             matcher=lambda arch, report: arch == "glm5_next",
@@ -7267,6 +7362,7 @@ def _runtime_patch_primitive_installers() -> dict[str, Callable[[], None]]:
             _install_glm4v_family_compile_patches, "glm4v_moe"
         ),
         "glm5_next_vision_compile_runtime": _install_glm5_next_compile_patches,
+        "qwen4_exp_ngram_compile_runtime": _install_qwen4_exp_compile_patches,
         "glm_ocr_vision_compile_runtime": _install_glm_ocr_compile_patches,
         "paddleocr_vl_multimodal_runtime": _install_paddleocr_vl_compile_patches,
     }

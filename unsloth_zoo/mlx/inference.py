@@ -23,7 +23,9 @@ QSA indexer blocks kept across cache trims, dilated depthwise convolutions, and 
 import ast
 import functools
 import copy
+import gc
 import hashlib
+import importlib.util
 import inspect
 import itertools
 import json
@@ -38,7 +40,7 @@ import textwrap
 from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 from threading import RLock, local
-from types import FunctionType, ModuleType
+from types import FunctionType, MethodType, ModuleType
 from typing import Callable, NamedTuple
 from weakref import ref
 
@@ -246,12 +248,13 @@ def _simd_matrix_gpu():
 
 
 @functools.cache
-def _staged_submit_window():
+def _staged_submit_window(plain = False):
     if mx.__version__ != "0.32.5":
         return 0
     if not mx.metal.is_available():
         return 0
-    if not _simd_matrix_gpu():
+    # Tensor-unit GPUs hold one-row plain steps only; their speculative forwards keep submitting per layer.
+    if not (_simd_matrix_gpu() or plain and nax._gpu_generation() is not None):
         return 0
     return _STAGED_SUBMIT_ROOTS
 
@@ -1691,7 +1694,8 @@ def _qwen4_decode_kernels():
                 if (sg != 0) return;
                 constexpr int pack_factor = get_pack_factor<IBITS, 32>();
                 constexpr int bytes_per_pack = get_bytes_per_pack<IBITS, 32>();
-                constexpr int values_per_thread = pack_factor * 2;
+                constexpr int packs = IBITS == 2 ? 1 : 2;
+                constexpr int values_per_thread = pack_factor * packs;
                 constexpr int block_size = values_per_thread * 32;
                 constexpr int scale_step_per_thread = IGS / values_per_thread;
                 constexpr int in_vec_size = STREAMS * G;
@@ -1699,7 +1703,7 @@ def _qwen4_decode_kernels():
                 constexpr int in_vec_size_g = in_vec_size / IGS;
                 thread float x_thread[values_per_thread];
                 thread float result[STREAMS] = {0};
-                const device uint8_t* ws = (const device uint8_t*)w_inject + lane * 2 * bytes_per_pack;
+                const device uint8_t* ws = (const device uint8_t*)w_inject + lane * packs * bytes_per_pack;
                 const device T* sc = s_inject + lane / scale_step_per_thread;
                 const device T* bs = b_inject + lane / scale_step_per_thread;
                 const threadgroup T* xp = normed_tg + lane * values_per_thread;
@@ -1725,7 +1729,8 @@ def _qwen4_decode_kernels():
             constexpr int results = 4;
             constexpr int pack_factor = get_pack_factor<BITS, 32>();
             constexpr int bytes_per_pack = get_bytes_per_pack<BITS, 32>();
-            constexpr int values_per_thread = pack_factor * 2;
+            constexpr int packs = BITS == 2 ? 1 : 2;
+            constexpr int values_per_thread = pack_factor * packs;
             constexpr int block_size = values_per_thread * 32;
             constexpr int scale_step_per_thread = GS / values_per_thread;
             constexpr int in_vec_size = STREAMS * G;
@@ -1734,7 +1739,7 @@ def _qwen4_decode_kernels():
             thread float x_thread[values_per_thread];
             thread float result[results] = {0};
             const int out_row = tile * (NSG * results) + sg * results;
-            const device uint8_t* ws = (const device uint8_t*)wd + out_row * in_vec_size_w + lane * 2 * bytes_per_pack;
+            const device uint8_t* ws = (const device uint8_t*)wd + out_row * in_vec_size_w + lane * packs * bytes_per_pack;
             const device T* sc = sd + out_row * in_vec_size_g + lane / scale_step_per_thread;
             const device T* bi = bd + out_row * in_vec_size_g + lane / scale_step_per_thread;
             const threadgroup T* xp = normed_tg + lane * values_per_thread;
@@ -1830,11 +1835,13 @@ def _qwen4_qmv(linear, fast):
     call = type(linear).__call__
     if call is not nn.QuantizedLinear.__call__ and call not in _ONE_ROW_STOCK_CALLS:
         return False
-    if (linear.mode != "affine" or linear.bits not in (4, 8) or "bias" in linear
-            or linear.scales.dtype not in _HALF or linear.biases.dtype != linear.scales.dtype):
+    if (linear.mode != "affine" or linear.bits not in (2, 3, 4, 5, 6, 8) or linear.group_size not in (32, 64, 128)
+            or "bias" in linear or linear.scales.dtype not in _HALF or linear.biases.dtype != linear.scales.dtype):
         return False
     N, K = linear.weight.shape[0], linear.weight.shape[1] * 32 // linear.bits
-    aligned = K % ((32 // linear.bits) * 64) == 0
+    if linear.weight.shape[1] * 32 != K * linear.bits or K % linear.group_size:
+        return False
+    aligned = K % (_values_per_thread("affine", linear.bits) * 32) == 0
     # MLX takes qmv_fast for aligned K, qmv_quad for K of 64 or 128; this route also needs whole 8-row tiles.
     return N % 8 == 0 and (aligned if fast else not aligned and K not in (64, 128))
 
@@ -1855,10 +1862,11 @@ def _qwen4_inject_qmv(linear, streams, width, dtype):
     if call is not nn.QuantizedLinear.__call__ and call not in _ONE_ROW_STOCK_CALLS:
         return False
     # MLX 0.32.5 takes qmv_fast for K in whole fast blocks whatever N is.
-    return (linear.mode == "affine" and linear.bits in (4, 8) and "bias" not in linear
+    return (linear.mode == "affine" and linear.bits in (2, 3, 4, 5, 6, 8) and "bias" not in linear
             and linear.scales.dtype == dtype and linear.biases.dtype == dtype
-            and linear.weight.shape == (streams, width * linear.bits // 32) and streams < 8
-            and linear.group_size in (32, 64, 128) and width % (32 // linear.bits * 64) == 0
+            and width * linear.bits % 32 == 0 and linear.weight.shape == (streams, width * linear.bits // 32)
+            and streams < 8 and linear.group_size in (32, 64, 128) and width % linear.group_size == 0
+            and width % (_values_per_thread("affine", linear.bits) * 32) == 0
             and mx.__version__ == "0.32.5")
 
 
@@ -1884,7 +1892,8 @@ def _qwen4_ordered_down_kernel():
                 threadgroup float* parts) {
                 constexpr int PF = get_pack_factor<BITS, 32>();
                 constexpr int BP = get_bytes_per_pack<BITS, 32>();
-                constexpr int VPT = PF * 2;
+                constexpr int PACKS = BITS == 2 ? 1 : 2;
+                constexpr int VPT = PF * PACKS;
                 constexpr int BLOCK = VPT * 32;
                 constexpr int BLOCKS = K / BLOCK;
                 constexpr int KW = K * BP / PF;
@@ -1896,7 +1905,7 @@ def _qwen4_ordered_down_kernel():
                     for (int r = 0; r < 4; ++r) {
                         if (row0 + r < N) {
                             const device uint8_t* wp = (const device uint8_t*)w + (row0 + r) * KW
-                                + block * BLOCK * BP / PF + lane * 2 * BP;
+                                + block * BLOCK * BP / PF + lane * PACKS * BP;
                             const int qi = (row0 + r) * KG + block * BLOCK / GS + lane / STEP;
                             parts[(block * 4 + r) * 32 + lane] = qdot<float, VPT, BITS>(
                                 wp, xt, float(s[qi]), float(b[qi]), sum);
@@ -1923,8 +1932,8 @@ def _qwen4_ordered_down_kernel():
             const uint lane = thread_index_in_simdgroup;
             const uint sg = simdgroup_index_in_threadgroup;
             constexpr int K = STREAMS * G;
-            constexpr int DB = K / ((32 / BITS) * 64);
-            constexpr int IB = K / ((32 / IBITS) * 64);
+            constexpr int DB = K / (get_pack_factor<BITS, 32>() * (BITS == 2 ? 1 : 2) * 32);
+            constexpr int IB = K / (get_pack_factor<IBITS, 32>() * (IBITS == 2 ? 1 : 2) * 32);
             constexpr int MB = DB > IB ? DB : IB;
             threadgroup float parts[MB * 4 * 32];
             x += token * K;
@@ -1994,7 +2003,7 @@ def _qwen4_stream_down_source(reuse = 1):
     if (tile < LR / 8) {
         constexpr int PF = get_pack_factor<BITS, 32>();
         constexpr int BP = get_bytes_per_pack<BITS, 32>();
-        constexpr int VPT = PF * 2, BLOCK = VPT * 32;
+        constexpr int VPT = PF * (BITS == 2 ? 1 : 2), BLOCK = VPT * 32;
         const int n = tile * 8 + sg;
         float result = 0.0f;
         thread float xt[VPT];
@@ -2010,7 +2019,7 @@ def _qwen4_stream_down_source(reuse = 1):
     } else if (INJECT && sg < STREAMS) {
         constexpr int PF = get_pack_factor<IBITS, 32>();
         constexpr int BP = get_bytes_per_pack<IBITS, 32>();
-        constexpr int VPT = PF * 2, BLOCK = VPT * 32;
+        constexpr int VPT = PF * (IBITS == 2 ? 1 : 2), BLOCK = VPT * 32;
         float result = 0.0f;
         thread float xt[VPT];
         for (int base = 0; base < G; base += BLOCK) {
@@ -2488,8 +2497,8 @@ def _qwen4_fast_hc_kernel():
     const uint token = threadgroup_position_in_grid.y;
     const uint tile = threadgroup_position_in_grid.x;
     const uint worker = thread_position_in_threadgroup.x;
-    constexpr int PACK = 32 / BITS;
-    constexpr int STEP = PACK * 2;
+    constexpr int PF = get_pack_factor<BITS, 32>();
+    constexpr int BP = get_bytes_per_pack<BITS, 32>();
     constexpr int PIECES = LR / STEP;
     constexpr int FEATURES = OUT / STREAMS;
     constexpr int STRIDE = OUT + 1;
@@ -2521,7 +2530,7 @@ def _qwen4_fast_hc_kernel():
         const int k = piece * STEP;
         float values[STEP];
         const float total = load_vector_tg<T, float, STEP, BITS>(activated + k, values);
-        const device uint8_t* codes = (const device uint8_t*)w + row * LR * BITS / 8 + k * BITS / 8;
+        const device uint8_t* codes = (const device uint8_t*)w + row * (LR * BP / PF) + (k / PF) * BP;
         const int group = row * (LR / GS) + k / GS;
         sums[piece * STRIDE + local] = qdot<float, STEP, BITS>(codes, values, float(s[group]), float(b[group]), total);
     }
@@ -2550,25 +2559,51 @@ def _qwen4_fast_hc_plan(module):
     down, up = module.input_mix_weight_down, module.input_mix_weight_up
     inject = "block_inject_weight" in module
     projection = module.block_inject_weight if inject else None
+    g, streams, lr = module.hidden_size, module.hc_count, down.weight.shape[0]
+    affine_bits, affine_groups = (2, 3, 4, 5, 6, 8), (32, 64, 128)
     if (exact is None or exact.bounded is None or module.training or exact.dtype != mx.bfloat16
-            or (module.hidden_size, module.hc_count, down.weight.shape[0]) != (2560, 4, 320)
-            or (down.bits, down.group_size, up.bits, up.group_size) != (4, 32, 4, 32)
-            or inject and not _qwen4_inject_qmv(projection, 4, 10240, mx.bfloat16)
+            or streams != 4 or g % 512 or exact.width != streams * g
+            or down.mode != "affine" or up.mode != "affine"
+            or down.bits not in affine_bits or down.group_size not in affine_groups
+            or up.bits not in affine_bits or up.group_size not in affine_groups
+            or streams * g * down.bits % 32 or down.weight.shape != (lr, streams * g * down.bits // 32)
+            or down.scales.shape != (lr, streams * g // down.group_size)
+            or down.biases.shape != down.scales.shape
+            or lr * up.bits % 32 or up.weight.shape != (streams * g, lr * up.bits // 32)
+            or lr % up.group_size or up.scales.shape != (streams * g, lr // up.group_size)
+            or up.biases.shape != up.scales.shape
+            or inject and (not _qwen4_inject_qmv(projection, streams, streams * g, mx.bfloat16)
+                           or projection.scales.shape != (streams, streams * g // projection.group_size)
+                           or projection.biases.shape != projection.scales.shape)
             or _qwen4_fast_hc_kernel() is None):
         return None
+    pf = _values_per_thread("affine", up.bits, False)
+    step = pf * 2 if lr % (pf * 2) == 0 and up.group_size % (pf * 2) == 0 else pf
+    out, threads = 64, 320
+    # The 4-row down launch has lr // 32 + inject tiles of 256 threads, which must also write every normed value.
+    if lr % step or up.group_size % step or (g * streams) % out or g > 256 * (lr // 32 + inject):
+        return None
+    pieces = lr // step
+    if pieces * (out + 1) * 4 + lr * 2 + out * 4 > 32768:
+        return None
     unused = mx.zeros((8,), mx.bfloat16)
-    constants = [_qwen4_scalar(1.0 / 2560, mx.float32), _qwen4_scalar(module.hc_norm.eps, mx.float32)]
-    template = [("T", mx.bfloat16), ("G", 2560), ("STREAMS", 4), ("LR", 320), ("BITS", 4),
-                ("GS", 32), ("INJECT", inject)]
-    key = (inject, projection.bits if inject else 4, projection.group_size if inject else 32)
+    constants = [_qwen4_scalar(1.0 / g, mx.float32), _qwen4_scalar(module.hc_norm.eps, mx.float32)]
+    base_template = [("T", mx.bfloat16), ("G", g), ("STREAMS", streams), ("LR", lr), ("INJECT", inject)]
+    down_quant = (down.bits, down.group_size)
+    up_quant = (up.bits, up.group_size)
+    inj_quant = (projection.bits, projection.group_size) if inject else None
+    key = (g, streams, lr, down_quant, up_quant, inj_quant)
 
     kernels = _qwen4_stream_kernels()
     mix = _qwen4_fast_hc_kernel()
     norm_down = {1: kernels[0], 2: _qwen4_fast_hc_down(2), 4: _qwen4_fast_hc_down(4)}
     if any(kernel is None for kernel in norm_down.values()):
         return None
-    down_template = [*template, ("IBITS", key[1]), ("IGS", key[2])]
-    up_template = [*template, ("OUT", 64), ("THREADS", 320)]
+    down_template = [*base_template, ("BITS", down.bits), ("GS", down.group_size),
+                     ("IBITS", inj_quant[0] if inject else 4), ("IGS", inj_quant[1] if inject else 32)]
+    up_template = [*base_template, ("BITS", up.bits), ("GS", up.group_size),
+                   ("STEP", step), ("OUT", out), ("THREADS", threads)]
+    tiles = (g * streams) // out
 
     def launch(x, folded):
         rows = x.size // x.shape[-1]
@@ -2577,27 +2612,30 @@ def _qwen4_fast_hc_plan(module):
             return None
         n, d, u = module.hc_norm, module.input_mix_weight_down, module.input_mix_weight_up
         branch, weights, hidden = folded or (unused, unused, x)
-        reuse = 1 if rows < 3 else 2 if rows <= 4 else 4
+        reuse = 4 if rows > 4 else 2 if rows >= 3 else 1
         row_template = [] if reuse == 1 else [("NSG", 8), ("THREADS", 256), ("ROWS", reuse)]
         normed, parts, h = norm_down[reuse](
             inputs = [hidden, branch, weights, n.weight, *constants, d.weight, d.scales, d.biases,
                       *((projection.weight, projection.scales, projection.biases) if inject else (unused,) * 3)],
             template = [*down_template, *row_template, ("FOLD", folded is not None)],
-            grid = (256, 4 * (320 // (8 * reuse) + inject), rows), threadgroup = (256, 1, 1),
-            output_shapes = [x.shape, (rows, 4, 324), x.shape if folded else (1,)],
+            grid = (256, streams * (lr // (8 * reuse) + inject), rows), threadgroup = (256, 1, 1),
+            output_shapes = [x.shape, (rows, streams, lr + streams), x.shape if folded else (1,)],
             output_dtypes = [x.dtype, mx.float32, x.dtype])
         mixed, injection = mix(
             inputs = [parts, normed, u.weight, u.scales, u.biases],
-            template = up_template, grid = (320 * 160, rows, 1),
-            threadgroup = (320, 1, 1), output_shapes = [(*x.shape[:-1], 2560),
-                                                       (*x.shape[:-1], 4) if inject else (1,)],
+            template = up_template, grid = (threads * tiles, rows, 1),
+            threadgroup = (threads, 1, 1), output_shapes = [(*x.shape[:-1], g),
+                                                             (*x.shape[:-1], streams) if inject else (1,)],
             output_dtypes = [x.dtype] * 2)
         output = (mixed, h if folded else x, injection) if inject else mixed
         if verdict_key not in _QWEN4_FAST_HC_VERDICTS:
             _staged_ready()
             try:
                 leaves = output if inject else (output,)
-                good = _settled(all(bool(mx.all(mx.isfinite(value)).item()) for value in leaves))
+                good = _settled(
+                    all(bool(mx.all(mx.isfinite(value)).item()) for value in leaves)
+                    and (not inject or bool(mx.all((injection >= 0) & (injection <= 2)).item()))
+                )
             except (RuntimeError, ValueError) as error:
                 _unless_failed_buffer(error)
                 return None
@@ -2612,12 +2650,12 @@ def _qwen4_fast_hc_plan(module):
 def _qwen4_fast_hc_read(forward, module, x):
     fallback = forward._unsloth_qwen4_fast_hc_native
     plan = vars(module).get("_unsloth_qwen4_fast_hc_plan")
-    rows = x.size // x.shape[-1] if x.ndim == 3 and x.shape[-1] == 10240 else 0
+    exact = vars(module).get("_unsloth_qwen4_decode_plan")
+    rows = x.size // x.shape[-1] if exact is not None and x.ndim == 3 and x.shape[-1] == exact.width else 0
     if (plan is None or not getattr(_VERIFY_STATE, "lane", False) or module.training
             or not module.input_mix_weight_down.__dict__.get("_unsloth_lane_verify_scopes")
             or not 0 < rows <= 9 or x.dtype != mx.bfloat16):
         return fallback(module, x)
-    exact = module._unsloth_qwen4_decode_plan
     pending = _qwen4_pending_inject(x) if exact.fold else None
     folded = ((pending[0], pending[2], pending[1])
               if pending is not None and pending[2].shape[-1] == exact.streams else None)
@@ -5181,6 +5219,19 @@ def _grouped_routed_matches(routed, grouped):
 
 
 _MOE_UNSORTED_ROUTES = 64
+
+
+def _moe_unsorted_routes(routes, num_experts):
+    if routes < _MOE_UNSORTED_ROUTES:
+        return True
+    if routes > _MOE_UNSORTED_ROUTES:
+        return False
+    return routes < 4 * num_experts
+
+
+def _moe_unsorted_max_rows(num_experts, top_k):
+    limit = _MOE_UNSORTED_ROUTES if _moe_unsorted_routes(_MOE_UNSORTED_ROUTES, num_experts) else _MOE_UNSORTED_ROUTES - 1
+    return limit // top_k
 # The switch layer bodies the routed-expert kernels reimplement besides the gate/up contract's.
 _MOE_ROUTED_FUNCTIONS = {"SwiGLU.__call__": "b6e81906a2a7d4c9", "swiglu": "bc9e3d24f39fe8b1"}
 _VERIFY_NORM_CONTRACT = {
@@ -5271,9 +5322,9 @@ METAL_FUNC uint plain_routes(const device T* logits, uint lane, int stop, bool w
 """
 
 _PLAIN_MOE_DOT = r"""
-template <typename T, int BITS, int GS, int K, int N, bool FAST, int ROWS>
-METAL_FUNC void plain_qmv(const device T* x, const device uint* w, const device T* scales,
-                         const device T* biases, int row, uint lane, thread float* result) {
+template <typename T, int BITS, int GS, int K, int N, bool FAST, int ROWS, typename Scales, typename Biases>
+METAL_FUNC void plain_qmv(const device T* x, const device uint* w, Scales scales,
+                         Biases biases, int row, uint lane, thread float* result) {
     constexpr int PF = get_pack_factor<BITS, 32>();
     constexpr int BP = get_bytes_per_pack<BITS, 32>();
     constexpr int VPT = PF * ((FAST && BITS != 2) ? 2 : 1);
@@ -5303,9 +5354,46 @@ METAL_FUNC void plain_qmv(const device T* x, const device uint* w, const device 
 
 
 @functools.cache
+def _plain_moe_router_kernel():
+    # MLX's one-row gemv arithmetic (mlx/backend/metal/kernels/gemv.metal, Copyright © 2023-2024 Apple Inc., MIT) for bf16 router rows.
+    if _plain_moe_kernels() is None:
+        return None
+    try:
+        return mx.fast.metal_kernel(
+            name = "unsloth_plain_moe_router", input_names = ["x", "w"], output_names = ["y"],
+            compile_options = {"math_mode": "safe"}, source = r"""
+            constexpr int TN = 4, blockN = 32 * TN, n_iter = K / blockN;
+            const int out_row = (threadgroup_position_in_grid.x * NSG + simdgroup_index_in_threadgroup) * RR;
+            const device T* mat = w + size_t(out_row) * K;
+            thread float result[RR] = {0};
+            thread T inter[TN];
+            thread float v_coeff[TN];
+            int bn = int(thread_index_in_simdgroup) * TN;
+            for (int i = 0; i < n_iter; ++i) {
+                for (int tn = 0; tn < TN; tn++) v_coeff[tn] = static_cast<float>(x[bn + tn]);
+                int mat_offset = 0;
+                for (int tm = 0; tm < RR; tm++) {
+                    for (int tn = 0; tn < TN; tn++) inter[tn] = mat[mat_offset + bn + tn];
+                    for (int tn = 0; tn < TN; tn++) result[tm] += inter[tn] * v_coeff[tn];
+                    mat_offset += K;
+                }
+                bn += blockN;
+            }
+            for (int tm = 0; tm < RR; tm++) {
+                for (ushort sn = 16; sn >= 1; sn >>= 1) result[tm] += simd_shuffle_down(result[tm], sn);
+            }
+            if (thread_index_in_simdgroup == 0) {
+                for (int tm = 0; tm < RR; tm++) y[out_row + tm] = static_cast<T>(result[tm]);
+            }
+            """)
+    except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
+        return None
+
+
+@functools.cache
 def _plain_moe_kernels(rows = False):
     if (mx.__version__ != "0.32.5" or not mx.metal.is_available()
-            or not _simd_matrix_gpu()):
+            or nax._gpu_generation() is None):
         return None
     try:
         seen = set()
@@ -5315,9 +5403,8 @@ def _plain_moe_kernels(rows = False):
         header += "#define UNSLOTH_AFFINE 1\n" + _QDOT + _ROUTED + _PLAIN_MOE_ROUTING + _PLAIN_MOE_DOT + _SLOTS
         gate_offset = r"""
             uint batch = threadgroup_position_in_grid.z;
-            x += batch * H; logits += batch * E;
-            h += batch * (TOP + 1) * I;
-            indices += batch * TOP; scores += batch * TOP; shared_scale += batch;
+            x += batch * H; routes += batch * TOP;
+            h += batch * (TOP + 1) * I; shared_scale += batch;
             """ if rows else ""
         down_offset = r"""
             uint batch = threadgroup_position_in_grid.z;
@@ -5326,116 +5413,192 @@ def _plain_moe_kernels(rows = False):
             """ if rows else ""
         gate_up = mx.fast.metal_kernel(
             name = "unsloth_verify_moe_route_gate_up" if rows else "unsloth_plain_moe_route_gate_up", ensure_row_contiguous = False,
-            input_names = ["x", "logits", "wg", "sg", "bg", "wu", "su", "bu", "cg", "csg", "cbg", "cu", "csu", "cbu", "gw", "gs", "gb"],
-            output_names = ["h", "indices", "scores", "shared_scale"], header = header,
+            input_names = ["x", "routes" if rows else "logits", "wg", "sg", "bg", "wu", "su", "bu", "cg", "csg", "cbg", "cu", "csu", "cbu", "gw", "gs", "gb"],
+            output_names = ["h", "shared_scale"] if rows else ["h", "indices", "scores", "shared_scale"], header = header,
             compile_options = {"math_mode": "safe"}, source = "#pragma clang fp contract(off) reassociate(off)\n" + gate_offset + r"""
             uint lane = thread_index_in_simdgroup;
             uint simd = simdgroup_index_in_threadgroup;
-            uint row = threadgroup_position_in_grid.x * 16 + simd * 4;
+            uint row = threadgroup_position_in_grid.x * (GSG * GR) + simd * GR;
             uint slot = threadgroup_position_in_grid.y;
             bool common = slot == TOP;
             uint expert = 0;
             if (!common) {
-                expert = plain_routes<T, E, TOP>(logits, lane, slot, row == 0 && slot == 0, indices, scores);
+                ROUTE
             }
-            const device uint* gate_w = common ? cg : wg + expert * wg_strides[0];
-            const device T* gate_s = common ? csg : sg + expert * sg_strides[0];
-            const device T* gate_b = common ? cbg : bg + expert * bg_strides[0];
-            const device uint* up_w = common ? cu : wu + expert * wu_strides[0];
-            const device T* up_s = common ? csu : su + expert * su_strides[0];
-            const device T* up_b = common ? cbu : bu + expert * bu_strides[0];
-            typedef Dots<T, GS, BITS, 4, true> dots;
-            thread float values[8] = {};
-            thread typename dots::Proj projections[2] = {
-                dots::proj((const device uint8_t*)gate_w, (const device uint8_t*)gate_s, (const device uint8_t*)gate_b, H, row, lane),
-                dots::proj((const device uint8_t*)up_w, (const device uint8_t*)up_s, (const device uint8_t*)up_b, H, row, lane)};
-            dots::template run<2>(projections, x, H, lane, values);
+            thread float values[2 * GR] = {};
+            if (common) {
+                typedef Dots<T, CGS, CBITS, GR, CFAST> dots;
+                thread typename dots::Proj projections[2] = {
+                    dots::proj((const device uint8_t*)cg, (const device uint8_t*)csg, (const device uint8_t*)cbg, H, row, lane),
+                    dots::proj((const device uint8_t*)cu, (const device uint8_t*)csu, (const device uint8_t*)cbu, H, row, lane)};
+                dots::template run<2>(projections, x, H, lane, values);
+            } else {
+                typedef Dots<T, GS, BITS, GR, FAST> dots;
+                thread typename dots::Proj projections[2] = {
+                    dots::proj((const device uint8_t*)(wg + expert * wg_strides[0]), (const device uint8_t*)(sg + expert * sg_strides[0]), (const device uint8_t*)(bg + expert * bg_strides[0]), H, row, lane),
+                    dots::proj((const device uint8_t*)(wu + expert * wu_strides[0]), (const device uint8_t*)(su + expert * su_strides[0]), (const device uint8_t*)(bu + expert * bu_strides[0]), H, row, lane)};
+                dots::template run<2>(projections, x, H, lane, values);
+            }
             if (lane == 0) {
-                for (int r = 0; r < 4; ++r) {
-                    T g = T(values[r]), u = T(values[4 + r]);
+                for (int r = 0; r < GR; ++r) {
+                    T g = T(values[r]), u = T(values[GR + r]);
                     T activated = g * Sigmoid{}(g);
                     h[slot * I + row + r] = activated * u;
                 }
             }
             if (common && row == 0) {
                 thread float value[1] = {};
-                plain_qmv<T, GBITS, GGS, H, 1, true, 1>(x, gw, gs, gb, 0, lane, value);
+                plain_qmv<T, GBITS, GGS, H, 1, GFAST, 1>(x, gw, gs, gb, 0, lane, value);
                 if (lane == 0) shared_scale[0] = Sigmoid{}(T(value[0]));
             }
-            """)
+            """.replace("ROUTE", "expert = routes[slot];" if rows else
+                        "expert = plain_routes<T, E, TOP>(logits, lane, slot, row == 0 && slot == 0, indices, scores);"))
+        # Verify rows route once each instead of once per simdgroup.
+        route = mx.fast.metal_kernel(
+            name = "unsloth_verify_moe_route", input_names = ["logits"], output_names = ["indices", "scores"], header = header,
+            compile_options = {"math_mode": "safe"}, source = "#pragma clang fp contract(off) reassociate(off)\n" + r"""
+            uint batch = threadgroup_position_in_grid.y;
+            logits += batch * E; indices += batch * TOP; scores += batch * TOP;
+            plain_routes<T, E, TOP>(logits, thread_index_in_simdgroup, 0, true, indices, scores);
+            """) if rows else None
         down = mx.fast.metal_kernel(
             name = "unsloth_verify_moe_down_combine" if rows else "unsloth_plain_moe_down_combine", ensure_row_contiguous = False,
             input_names = ["h", "indices", "scores", "shared_scale", "w", "s", "b", "cw", "cs", "cb"],
             output_names = ["y"], header = header, compile_options = {"math_mode": "safe"}, source = "#pragma clang fp contract(off) reassociate(off)\n" + down_offset + r"""
             uint lane = thread_index_in_simdgroup;
             uint simd = simdgroup_index_in_threadgroup;
-            uint row = threadgroup_position_in_grid.x * 4;
-            threadgroup T products[(TOP + 1) * 4];
+            uint row = threadgroup_position_in_grid.x * DR;
+            threadgroup T products[(TOP + 1) * DR];
             uint slot = simd;
-                bool common = slot == TOP;
-                uint expert = common ? 0 : indices[slot];
-                thread float value[4] = {};
-                typedef Dots<T, GS, BITS, 4, DFAST> dots;
+            bool common = slot == TOP;
+            uint expert = common ? 0 : indices[slot];
+            thread float value[DR] = {};
+            if (common) {
+                typedef Dots<T, CDGS, CDBITS, DR, CDFAST> dots;
                 thread typename dots::Proj projection = dots::proj(
-                    (const device uint8_t*)(common ? cw : w + expert * w_strides[0]),
-                    (const device uint8_t*)(common ? cs : s + expert * s_strides[0]),
-                    (const device uint8_t*)(common ? cb : b + expert * b_strides[0]), I, row, lane);
+                    (const device uint8_t*)cw, (const device uint8_t*)cs, (const device uint8_t*)cb, I, row, lane);
                 dots::template run<1>(&projection, h + slot * I, I, lane, value);
-                if (lane == 0) {
-                    for (int r = 0; r < 4; ++r) products[slot * 4 + r] = common ? T(value[r]) : T(value[r]) * scores[slot];
-                }
+            } else {
+                typedef Dots<T, DGS, DBITS, DR, DFAST> dots;
+                thread typename dots::Proj projection = dots::proj(
+                    (const device uint8_t*)(w + expert * w_strides[0]),
+                    (const device uint8_t*)(s + expert * s_strides[0]),
+                    (const device uint8_t*)(b + expert * b_strides[0]), I, row, lane);
+                dots::template run<1>(&projection, h + slot * I, I, lane, value);
+            }
+            if (lane == 0) {
+                for (int r = 0; r < DR; ++r) products[slot * DR + r] = common ? T(value[r]) : T(value[r]) * scores[slot];
+            }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (simd == 0 && lane < 4) {
-                y[row + lane] = shared_add(slot_sum<T>(products + lane, 4, TOP), shared_scale[0], products[TOP * 4 + lane]);
+            if (simd == 0 && lane < DR) {
+                y[row + lane] = shared_add(slot_sum<T>(products + lane, DR, TOP), shared_scale[0], products[TOP * DR + lane]);
             }
             """)
-        return gate_up, down
+        return gate_up, down, route
     except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
         return None
 
 
+# (gate/up rows per simdgroup, gate/up simdgroups, down rows per simdgroup); tiling never changes a row's arithmetic.
+_PLAIN_MOE_DECODE_TILES = (2, 2, 1)
+_PLAIN_MOE_VERIFY_TILES = (4, 4, 8)
+# A one-row bf16 router's (simdgroups per threadgroup, experts per simdgroup); None keeps MLX's gemv.
+_PLAIN_MOE_ROUTER_TILES = (8, 1)
 _PLAIN_MOE_CONTRACT = {
     "mlx_vlm.models.qwen4_exp.language": {
         "Qwen4ExpSparseMoeBlock._shared_expert_scale": "ebaed577eec4a7ae",
         "_row_invariant_quantized_projection": "75dc4975ef847716",
     },
+    "mlx.nn.layers.linear": {
+        "Linear.__call__": "370500b0748add3e",
+    },
+    "mlx_vlm.models.exact_speculative_verify": {
+        "exact_speculative_verify_weight": "2652d6d874255898",
+    },
 }
 
 
-def _moe_dispatch_bindings(objects, roots = ("__call__", "__getattribute__", "__getattr__", "__getitem__", "__contains__"), *, follow = True):
+def _followed_code(value):
+    function = value.fget if isinstance(value, property) else getattr(value, "__func__", value)
+    return getattr(function, "__code__", None)
+
+
+def _replayed_walk(records, trace):
+    bindings = []
+    for i, position, name, code in trace[1]:
+        space_key, space = records[i][1][position]
+        if isinstance(space_key, tuple) and name not in space:
+            return None
+        value = space.get(name)
+        if _followed_code(value) is not code:
+            return None
+        bindings.append((space, name, value))
+    if all((name in records[j][0] if item else hasattr(records[j][0], name)) is outcome for j, name, item, outcome in trace[2]):
+        return tuple(bindings)
+    return None
+
+
+def _moe_dispatch_bindings(objects, roots = ("__call__", "__getattribute__", "__getattr__", "__getitem__", "__contains__"), *, follow = True,
+                           walks = None):
     """Bind instance and full-MRO entries reached by native dispatch bodies.
     Attribute discovery is conservative and follows Python helpers and property getters.
     Child mappings contribute stored fields; methods resolve through instance/class dictionaries.
+    `walks` (one scope's table) replays the walk of objects with the same class hierarchies, rechecking every followed
+    body and every attribute and item probe against them; any difference walks again. Probes must be pure lookups.
     """
-    records, found, seen = [], {}, set()
+    records, found, seen = [], {}, {}
     for obj in objects:
         if obj is None or id(obj) in seen:
             continue
-        seen.add(id(obj))
+        seen[id(obj)] = len(records)
         hierarchy = obj.__mro__ if isinstance(obj, type) else type(obj).__mro__
         spaces = [(id(cls), _class_namespace(cls)) for cls in hierarchy]
         if not isinstance(obj, type):
             spaces.append((id(obj), vars(obj)))
             if isinstance(obj, dict):
                 spaces.append(((id(obj), "items"), obj))
-        records.append((obj, spaces))
+        records.append((obj, spaces, hierarchy))
+    key = None
+    if walks is not None:
+        # The trace holds the hierarchies, so the class ids in its key stay unique while it lives.
+        key = (roots, follow, tuple((isinstance(obj, type), tuple(map(id, hierarchy))) for obj, _, hierarchy in records))
+        trace = walks.get(key)
+        if trace is not None:
+            try:
+                bindings = _replayed_walk(records, trace)
+            except Exception:   # a mismatched replay may touch what a full walk would not; that walk decides
+                bindings = None
+            if bindings is not None:
+                return bindings
+    steps, probes = {}, {}
+
+    def probe(j, name, item = False):
+        outcome = name in records[j][0] if item else hasattr(records[j][0], name)
+        if key is not None:
+            probes.setdefault((j, name, item), outcome)
+        return outcome
+
     pending = [(i, name) for i in range(len(records)) for name in roots]
-    seen.clear()
+    seen = set()
     while pending:
         i, name = pending.pop()
         if (i, name) in seen:
             continue
         seen.add((i, name))
-        for key, space in records[i][1]:
-            if isinstance(key, tuple) and name not in space:
+        for position, (space_key, space) in enumerate(records[i][1]):
+            if isinstance(space_key, tuple) and not probe(i, name, True):
                 continue
             value = space.get(name)
-            found[key, name] = (space, name, value)
-            function = value.fget if isinstance(value, property) else getattr(value, "__func__", value)
-            code = getattr(function, "__code__", None)
+            code = _followed_code(value)
+            found[space_key, name] = (space, name, value)
+            if key is not None:
+                steps.setdefault((space_key, name), (i, position, name, code))
             if follow and code is not None:
-                pending.extend((j, attr) for attr in code.co_names for j, (obj, _) in enumerate(records)
-                               if (j, attr) not in seen and hasattr(obj, attr))
+                pending.extend((j, attr) for attr in code.co_names for j in range(len(records))
+                               if (j, attr) not in seen and probe(j, attr))
+    if key is not None:
+        walks[key] = (tuple(hierarchy for _, _, hierarchy in records), tuple(steps.values()),
+                      tuple((j, name, item, outcome) for (j, name, item), outcome in probes.items()))
     return tuple(found.values())
 
 
@@ -5652,6 +5815,10 @@ def _moe_verifier_matches(verifier, experts = None):
             and _bindings_intact(context[2]))
 
 
+# Plan verdicts by (geometry, width) and device: plans end with their scope, verdicts outlive it.
+_PLAIN_MOE_VERDICTS = {}
+
+
 class _PlainMoE:
     def __init__(self, block, experts, bindings, rows = 1):
         self.block, self.mlp = block, experts.mlp
@@ -5662,6 +5829,7 @@ class _PlainMoE:
         self.parents = tuple(parent for parent in self.parents if parent is not None)
         self.classes = tuple((type(p), type(p).__mro__) for p in (*self.projections, *self.parents))
         self.router = block.gate
+        self.router_quantized = isinstance(self.router, nn.QuantizedLinear)
         self.weights_router = _projection_tensors(self.router)
         self.router_class = (type(self.router), type(self.router).__mro__)
         self.objects = (*self.projections, *self.parents, self.router)
@@ -5669,16 +5837,26 @@ class _PlainMoE:
         self.shared = experts.shared or _PlainMoEShared()
         self.weights = tuple(_projection_tensors(p) for p in self.projections)
         self.bindings = _moe_dispatch_bindings((*self.projections, *self.parents, self.router,
-                                                getattr(type(block), "_unsloth_router_native", type(block))))
+                                                getattr(type(block), "_unsloth_router_native", type(block))),
+                                               walks = experts.walks)
         self.bindings += tuple(bindings)
         self.bindings += tuple(
             (p, name, tensor) for p in self.projections for name, tensor in zip(("weight", "scales", "biases"), _projection_tensors(p)))
         self.bindings += ((self.mlp if "activation" in self.mlp else vars(self.mlp), "activation", self.mlp.activation),)
         self.bindings += tuple((vars(block), name, vars(block).get(name)) for name in ("top_k", "num_experts", "norm_topk_prob"))
         self.bindings += tuple((p, "bias", None) for p in (*self.projections, self.router))
-        for projection in (*self.projections, self.router):
+        quantized = (*self.projections, self.router) if self.router_quantized else self.projections
+        for projection in quantized:
             self.bindings += tuple((vars(projection), name, getattr(projection, name)) for name in ("bits", "group_size", "mode"))
-        self.bindings += tuple((self.router, name, tensor) for name, tensor in zip(("weight", "scales", "biases"), _projection_tensors(self.router)))
+        router_names = ("weight", "scales", "biases") if self.router_quantized else ("weight",)
+        self.bindings += tuple((self.router, name, tensor) for name, tensor in zip(router_names, self.weights_router))
+        self._router_verify = None
+        if not self.router_quantized:
+            self.bindings += ((vars(self.router), "_training", False),)
+            esv = sys.modules.get("mlx_vlm.models.exact_speculative_verify")
+            if esv is not None:
+                self._router_verify = getattr(esv, "exact_speculative_verify_weight", None)
+                self.bindings += ((vars(esv), "_EXACT_SPECULATIVE_VERIFY_GEMV", getattr(esv, "_EXACT_SPECULATIVE_VERIFY_GEMV", None)),)
         self.bindings += tuple((parent, name, projection) for parent, names in ((self.mlp, ("gate_proj", "up_proj", "down_proj")),
                                                                               (common, ("gate_proj", "up_proj", "down_proj")))
                                for name in names for projection in (parent[name],))
@@ -5706,17 +5884,29 @@ class _PlainMoE:
         self.hidden = self.mlp.down_proj.weight.shape[1]
         self.width = self.mlp.gate_proj.weight.shape[1]
         self.top_k = block.top_k
-        gate = self.projections[0]
-        shared_gate = self.projections[-1]
-        self.template = [("T", self.dtype), ("BITS", gate.bits), ("GS", gate.group_size),
-                         ("GBITS", shared_gate.bits), ("GGS", shared_gate.group_size), ("H", self.hidden),
-                         ("I", self.width), ("E", block.num_experts), ("TOP", self.top_k), ("DFAST", self.width % 512 == 0)]
         slots = self.top_k + 1   # the routed experts, then the shared one
-        self.first = dict(template = self.template, grid = (32 * (self.width // 16), 4 * slots, 1), threadgroup = (32, 4, 1),
-                          output_shapes = [(slots, self.width), (1, 1, self.top_k), (1, 1, self.top_k), (1, 1, 1)],
+        r_gate, _, r_down, c_gate, _, c_down, shared_gate = self.projections
+        is_fast = lambda p, k: k % (_values_per_thread("affine", p.bits) * 32) == 0
+        common_template = [("T", self.dtype), ("H", self.hidden), ("I", self.width), ("E", block.num_experts), ("TOP", self.top_k)]
+        first_template = [*common_template, ("BITS", r_gate.bits), ("GS", r_gate.group_size), ("FAST", is_fast(r_gate, self.hidden)),
+                          ("CBITS", c_gate.bits), ("CGS", c_gate.group_size), ("CFAST", is_fast(c_gate, self.hidden)),
+                          ("GBITS", shared_gate.bits), ("GGS", shared_gate.group_size), ("GFAST", is_fast(shared_gate, self.hidden))]
+        last_template = [*common_template, ("DBITS", r_down.bits), ("DGS", r_down.group_size), ("DFAST", is_fast(r_down, self.width)),
+                         ("CDBITS", c_down.bits), ("CDGS", c_down.group_size), ("CDFAST", is_fast(c_down, self.width))]
+        self.tiles = (_PLAIN_MOE_DECODE_TILES, _PLAIN_MOE_VERIFY_TILES)
+        router_weight, experts_count = self.weights_router[0], block.num_experts
+        tiles = _PLAIN_MOE_ROUTER_TILES
+        self.router_tiles = (tiles if tiles is not None and not self.router_quantized and router_weight.dtype == self.dtype
+                             and router_weight.shape == (experts_count, self.hidden) and _rows_packed(router_weight)
+                             and 64 < self.hidden < 16 * experts_count and not self.hidden % 128   # MLX's one-row gemv layout
+                             and not experts_count % (tiles[0] * tiles[1]) and _plain_moe_router_kernel() is not None else None)
+        self.first = dict(template = first_template, output_shapes = [(slots, self.width), (1, 1, self.top_k), (1, 1, self.top_k), (1, 1, 1)],
                           output_dtypes = [self.dtype, mx.uint32, self.dtype, self.dtype])
-        self.last = dict(template = self.template, grid = (32 * (self.hidden // 4), slots, 1), threadgroup = (32, slots, 1),
+        self.last = dict(template = last_template, threadgroup = (32, slots, 1),
                          output_shapes = [(1, 1, self.hidden)], output_dtypes = [self.dtype])
+        router_quant = (self.router.bits, self.router.group_size, self.router.mode) if self.router_quantized else None
+        self.geometry = (tuple(self.first["template"]), tuple(self.last["template"]), self.tiles, self.router_tiles, self.class_ids,
+                         *((t.dtype, t.shape) for t in self.weights_router), router_quant)
         routed = tuple(tuple(t[:self.top_k] for t in group) for group in self.weights[:3])
         mx.eval(routed)
         self.first_weights = (*routed[0], *routed[1], *self.weights[3], *self.weights[4], *self.weights[6])
@@ -5733,16 +5923,38 @@ class _PlainMoE:
 
     def configure_rows(self, rows):
         self.shape = (1, rows, self.hidden)
-        self.gate_up, self.down = _plain_moe_kernels(rows > 1)
-        self.router_kernel = mx.quantized_matmul if rows > 1 else None
+        self.key = (self.geometry, rows)
+        self.gate_up, self.down, self.route = _plain_moe_kernels(rows > 1)
+        self.router_kernel = (mx.quantized_matmul if self.router_quantized else None) if rows > 1 else None
+        self.router_verify = (None if self.router_quantized else self._router_verify) if rows > 1 else None
+        self.router_gemv = None
+        if rows == 1 and self.router_tiles is not None:
+            simdgroups, per_simdgroup = self.router_tiles
+            self.router_gemv = dict(template = [("T", self.dtype), ("K", self.hidden), ("NSG", simdgroups), ("RR", per_simdgroup)],
+                                    grid = (32 * self.block.num_experts // (simdgroups * per_simdgroup), simdgroups, 1),
+                                    threadgroup = (32, simdgroups, 1), output_shapes = [(1, 1, self.block.num_experts)],
+                                    output_dtypes = [self.dtype])
         self.router_shape = (rows, 1, self.hidden)
         self.router_output_shape = (1, rows, self.block.num_experts)
-        self.router_args = dict(transpose = True, group_size = self.router.group_size,
-                                bits = self.router.bits, mode = self.router.mode)
-        self.first.update(grid = (*self.first["grid"][:2], rows),
-                          output_shapes = [(self.top_k + 1, self.width) if rows == 1 else (rows, self.top_k + 1, self.width),
-                                           (1, rows, self.top_k), (1, rows, self.top_k), (1, rows, 1)])
-        self.last.update(grid = (*self.last["grid"][:2], rows), output_shapes = [self.shape])
+        self.router_args = (dict(transpose = True, group_size = self.router.group_size,
+                                 bits = self.router.bits, mode = self.router.mode)
+                            if self.router_quantized else None)
+        slots = self.top_k + 1
+        rows_per_simdgroup, simdgroups, down_rows = self.tiles[rows > 1]
+        base = self.geometry[0]
+        self.first.update(template = [*base, ("GR", rows_per_simdgroup), ("GSG", simdgroups)],
+                          grid = (32 * (self.width // (rows_per_simdgroup * simdgroups)), simdgroups * slots, rows),
+                          threadgroup = (32, simdgroups, 1))
+        if rows == 1:
+            self.first.update(output_shapes = [(slots, self.width), (1, 1, self.top_k), (1, 1, self.top_k), (1, 1, 1)],
+                              output_dtypes = [self.dtype, mx.uint32, self.dtype, self.dtype])
+        else:
+            self.first.update(output_shapes = [(rows, slots, self.width), (1, rows, 1)], output_dtypes = [self.dtype] * 2)
+            self.routing = dict(template = [("T", self.dtype), ("E", self.block.num_experts), ("TOP", self.top_k)],
+                                grid = (32, rows, 1), threadgroup = (32, 1, 1),
+                                output_shapes = [(1, rows, self.top_k)] * 2, output_dtypes = [mx.uint32, self.dtype])
+        self.last.update(template = [*self.geometry[1], ("DR", down_rows)], grid = (32 * (self.hidden // down_rows), slots, rows),
+                         output_shapes = [self.shape])
 
     def share(self, shared):
         self.shared = shared
@@ -5750,11 +5962,22 @@ class _PlainMoE:
 
     def run(self, x):
         x = mx.contiguous(x)
-        # Fresh weight batches avoid qmv_wide and stale views after parameter writes.
-        logits = (self.router_kernel(x.reshape(self.router_shape), *(w[None] for w in self.weights_router), **self.router_args)
-                  .reshape(self.router_output_shape)
-                  if self.router_kernel is not None else self.router(x))
-        h, inds, scores, scale = self.gate_up(inputs = [x, logits, *self.first_weights], **self.first)
+        if self.router_kernel is not None:
+            # Fresh weight batches avoid qmv_wide and stale views after parameter writes.
+            logits = self.router_kernel(x.reshape(self.router_shape), *(w[None] for w in self.weights_router), **self.router_args).reshape(self.router_output_shape)
+        elif self.router_verify is not None:
+            logits = self.router_verify(self.weights_router[0], x)
+            if logits is None:
+                logits = mx.concatenate([self.router(x[:, i : i + 1]) for i in range(x.shape[1])], axis = 1)
+        elif self.router_gemv is not None:
+            logits = _plain_moe_router_kernel()(inputs = [x, self.weights_router[0]], **self.router_gemv)[0]
+        else:
+            logits = self.router(x)
+        if self.route is None:
+            h, inds, scores, scale = self.gate_up(inputs = [x, logits, *self.first_weights], **self.first)
+        else:
+            inds, scores = self.route(inputs = [logits], **self.routing)
+            h, scale = self.gate_up(inputs = [x, inds, *self.first_weights], **self.first)
         return self.down(inputs = [h, inds, scores, scale, *self.last_weights], **self.last)[0]
 
     def __call__(self, block, x, native):
@@ -5765,6 +5988,12 @@ class _PlainMoE:
         for disjoint, spaces, bindings in self.absent:
             if not all(map(disjoint, spaces)) and not _bindings_intact(bindings):
                 return None
+        key = None
+        if self.verdict is None:
+            key = (self.key, mx.default_device().type)   # Device itself hashes by identity
+            self.verdict = _PLAIN_MOE_VERDICTS.get(key)
+            if self.verdict is False:
+                return None
         if self.verdict is None:
             _staged_ready()
         try:
@@ -5772,6 +6001,7 @@ class _PlainMoE:
             if self.verdict is None:
                 reference = native()
                 self.verdict = _settled(candidate.dtype == reference.dtype and bool(mx.array_equal(candidate.view(mx.uint16), reference.view(mx.uint16))))
+                _PLAIN_MOE_VERDICTS[key] = self.verdict
                 if not self.verdict:
                     logger.warning("the MoE plan differs from native; the native graph stays in use")
                     return reference
@@ -5786,7 +6016,9 @@ class _PlainMoE:
 def _plain_moe_routes(experts, top_k):
     """Whether the routing kernel covers these: a lane holds experts / 32 logits in runs of four under a 32-bit mask,
     and a threadgroup of 32 threads per slot holds the top_k routed slots and the shared one."""
-    return isinstance(experts, int) and isinstance(top_k, int) and experts % 128 == 0 and 0 < top_k < min(32, experts) and experts <= 1024
+    return (isinstance(experts, int) and isinstance(top_k, int)
+            and not isinstance(experts, bool) and not isinstance(top_k, bool)
+            and experts % 128 == 0 and 0 < top_k < min(32, experts) and experts <= 1024)
 
 
 def _plain_moe_plan(block, experts, rows = 1):
@@ -5798,12 +6030,12 @@ def _plain_moe_plan(block, experts, rows = 1):
     language = sys.modules["mlx_vlm.models.qwen4_exp.language"]
     native = getattr(type(block), "_unsloth_router_native", type(block))
     common = getattr(block, "shared_expert", None)
-    router = _moe_router_class(native)
-    if common is None or router is None:
+    router_cls = _moe_router_class(native)
+    if common is None or router_cls is None:
         return None
     contracts = [_resolved_bindings({**_PLAIN_MOE_CONTRACT, **_DENSE_QMM_CONTRACT}),
                  _shared_expert_bindings(type(common)), experts.bindings, _MOE_PACK_BINDINGS,
-                 _moe_generated_bindings(router[0])]
+                 _moe_generated_bindings(router_cls[0])]
     for obj, base in ((block, native), (experts.mlp, experts.base)):
         if type(obj) is not base:
             contracts.append(_moe_generated_bindings(type(obj)))
@@ -5822,44 +6054,68 @@ def _plain_moe_plan(block, experts, rows = 1):
         return None
     projections = (experts.mlp.gate_proj, experts.mlp.up_proj, experts.mlp.down_proj,
                    common.gate_proj, common.up_proj, common.down_proj)
-    dense = (*projections[3:], block.shared_expert_gate, block.gate)
-    if (any(type(p) is not experts.projection_type for p in projections[:3])
+    dense_quant = (*projections[3:], block.shared_expert_gate)
+    router = block.gate
+    router_quant = isinstance(router, nn.QuantizedLinear)
+    router_linear = isinstance(router, nn.Linear) and not router_quant
+    if (any(_native_type(p) is not experts.projection_type for p in projections[:3])
             or any(not isinstance(p, nn.QuantizedLinear) or (_stock_call(p, rows) is not nn.QuantizedLinear.__call__
-                   and _stock_call(p, rows) not in _ONE_ROW_STOCK_CALLS) for p in dense)):
+                   and _stock_call(p, rows) not in _ONE_ROW_STOCK_CALLS) for p in dense_quant)
+            or not (router_quant or router_linear)
+            or (router_quant and _stock_call(router, rows) is not nn.QuantizedLinear.__call__
+                and _stock_call(router, rows) not in _ONE_ROW_STOCK_CALLS)
+            or (router_linear and _stock_call(router, rows) is not nn.Linear.__call__)):
         return None
-    if any(p.training or getattr(p, "bits", None) != 4 or p.group_size != 32 or p.mode != "affine" or "bias" in p
-           or len(_projection_tensors(p)) != 3 or p.scales.dtype != mx.bfloat16 or p.biases.dtype != mx.bfloat16 for p in projections):
-        return None
-    if (projections[0].scales.dtype != mx.bfloat16 or projections[0].weight.shape[1] % 16
-            or projections[2].weight.shape[1] % 512 or any(not _expert_rows_packed(t) for p in projections[:3] for t in _projection_tensors(p))
-            or any(not _rows_packed(t) for p in projections[3:] for t in _projection_tensors(p))):
+    affine_bits = (2, 3, 4, 5, 6, 8)
+    affine_groups = (32, 64, 128)
+    if (any(p.training or getattr(p, "bits", None) not in affine_bits or p.group_size not in affine_groups
+            or p.mode != "affine" or "bias" in p or len(_projection_tensors(p)) != 3
+            or p.scales.dtype != mx.bfloat16 or p.biases.dtype != mx.bfloat16 for p in projections)
+            or (projections[0].bits, projections[0].group_size) != (projections[1].bits, projections[1].group_size)
+            or (projections[3].bits, projections[3].group_size) != (projections[4].bits, projections[4].group_size)):
         return None
     hidden, width = projections[2].weight.shape[1], projections[0].weight.shape[1]
-    # The shared linear uses native qmv_quad at these widths; routed gathers use ordinary qmv.
-    if width in (64, 128):
+    # Refuse K in (64, 128) for every bit width (shared linears take native qmv_quad there for power-of-two bits).
+    if (any(width % (tile[0] * tile[1]) or hidden % tile[2] for tile in (_PLAIN_MOE_DECODE_TILES, _PLAIN_MOE_VERIFY_TILES))
+            or hidden in (64, 128) or width in (64, 128)
+            or any(not _expert_rows_packed(t) for p in projections[:3] for t in _projection_tensors(p))
+            or any(not _rows_packed(t) for p in projections[3:] for t in _projection_tensors(p))):
         return None
     dimensions = ((hidden, width), (hidden, width), (width, hidden))
     for p, (k, n) in zip(projections[:3], dimensions):
-        if p.weight.shape[0] != block.num_experts or _projection(_projection_tensors(p), "affine", 32, 4, mx.bfloat16, k) != (n, int(k % 512 == 0)):
+        if (k % p.group_size or p.weight.shape[0] != block.num_experts
+                or _projection(_projection_tensors(p), "affine", p.group_size, p.bits, mx.bfloat16, k)[0] != n):
             return None
     for p, (k, n) in zip(projections[3:], dimensions):
-        if _one_row_kernel("affine", 32, 4, mx.bfloat16, k, n, *_projection_tensors(p)) != int(k % 512 == 0):
+        if k % p.group_size or _one_row_kernel("affine", p.group_size, p.bits, mx.bfloat16, k, n, *_projection_tensors(p)) < 0:
             return None
     gate = block.shared_expert_gate
-    if (gate.training or gate.bits != 8 or gate.group_size != 64 or gate.mode != "affine" or "bias" in gate
-            or len(_projection_tensors(gate)) != 3 or not all(_rows_packed(t) for t in _projection_tensors(gate))
-            or not _qwen4_inject_qmv(gate, 1, hidden, mx.bfloat16) or "_shared_expert_scale" in block.__dict__
-            or not isinstance(block.gate, nn.QuantizedLinear) or block.gate.weight.shape[0] != block.num_experts
-            or block.gate.training or "bias" in block.gate or len(_projection_tensors(block.gate)) != 3
-            or block.gate.scales.dtype != mx.bfloat16 or block.gate.biases.dtype != mx.bfloat16):
+    if (gate.training or gate.bits not in affine_bits or gate.group_size not in affine_groups
+            or gate.mode != "affine" or "bias" in gate or len(_projection_tensors(gate)) != 3
+            or not all(_rows_packed(t) for t in _projection_tensors(gate))
+            or hidden % gate.group_size or gate.weight.ndim != 2
+            or not _trailing(gate.weight, mx.uint32, 1, hidden * gate.bits // 32)
+            or not _trailing(gate.scales, mx.bfloat16, 1, hidden // gate.group_size)
+            or not _trailing(gate.biases, mx.bfloat16, 1, hidden // gate.group_size)
+            or "_shared_expert_scale" in block.__dict__
+            or router.training or "bias" in router):
         return None
-    router = block.gate
-    if rows > 1 and (router.bits != 8 or router.group_size != 64 or router.mode != "affine"
-                     or not all(_rows_packed(t) for t in _projection_tensors(router))
-                     or router.weight.dtype != mx.uint32 or router.weight.shape != (block.num_experts, hidden // 4)
-                     or router.scales.shape != (block.num_experts, hidden // 64)
-                     or router.biases.shape != router.scales.shape):
-        return None
+    if router_quant:
+        if (router.bits not in affine_bits or router.group_size not in affine_groups or router.mode != "affine"
+                or len(_projection_tensors(router)) != 3 or hidden % router.group_size
+                or router.weight.dtype != mx.uint32 or router.scales.dtype != mx.bfloat16 or router.biases.dtype != mx.bfloat16
+                or router.weight.shape != (block.num_experts, hidden * router.bits // 32)
+                or router.scales.shape != (block.num_experts, hidden // router.group_size)
+                or router.biases.shape != router.scales.shape
+                or (rows > 1 and not all(_rows_packed(t) for t in _projection_tensors(router)))):
+            return None
+    else:
+        esv = sys.modules.get("mlx_vlm.models.exact_speculative_verify")
+        if (len(_projection_tensors(router)) != 1 or router.weight.dtype != mx.bfloat16
+                or router.weight.shape != (block.num_experts, hidden)
+                or (rows > 1 and (not _rows_packed(router.weight)
+                                  or esv is None or getattr(esv, "exact_speculative_verify_weight", None) is None))):
+            return None
     return _PlainMoE(block, experts, bindings, rows)
 
 
@@ -5877,8 +6133,10 @@ class _RoutedExperts:
         self.plain_enabled = False
         self.verify_enabled = False
         self.verify_plans = {}
+        self.batch_plans = {}
         self.verify_context = None
         self.shared = None
+        self.walks = None
 
     def plain(self, block, x, native):
         if (x.ndim != 3 or x.shape[:2] != (1, 1) or block.training
@@ -5901,23 +6159,41 @@ class _RoutedExperts:
             return None
         if verifier is not None and not _moe_verifier_matches(verifier, self):
             return native()
-        rows = x.shape[1]
-        if rows not in self.verify_plans:
-            try:
-                existing = next((plan for plan in self.verify_plans.values() if plan is not None), None)
-                if existing is not None and any(_stock_call(p, rows) is not _stock_call(p, existing.shape[1])
-                                                for p in existing.projections):
-                    existing = None   # Fast Verify's lane kernel holds this width's projections
-                self.verify_plans[rows] = (existing.for_rows(rows) if existing is not None else
-                                           _plain_moe_plan(block, self, rows))
-            except (RuntimeError, ValueError, TypeError) as error:
-                _unless_failed_buffer(error)
-                self.verify_plans[rows] = None
-        plan = self.verify_plans[rows]
+        plan = self._width_plan(self.verify_plans, block, x.shape[1])
         if plan is None:
             return None  # main's admitted routed path
         output = plan(block, x, native)
         return native() if output is None else output
+
+    def batch(self, block, x, native):
+        # Batched decode rows [B, 1, H]: the verify-width kernels, checked against native at this shape.
+        rows = x.shape[0]
+        if (x.ndim != 3 or x.shape[1] != 1 or not 1 < rows <= _BATCH_FUSED_ROWS or block.training
+                or "_unsloth_speculative_call" in block.__dict__):
+            return None
+        plan = self._width_plan(self.batch_plans, block, rows, batched = True)
+        if plan is None:
+            return None
+        flat = (1, rows, x.shape[-1])
+        output = plan(block, x.reshape(flat), lambda: native().reshape(flat))
+        return None if output is None else output.reshape(x.shape)
+
+    def _width_plan(self, plans, block, rows, batched = False):
+        if rows not in plans:
+            try:
+                existing = next((plan for plan in (*self.verify_plans.values(), *self.batch_plans.values())
+                                 if plan is not None), None)
+                if existing is not None and any(_stock_call(p, rows) is not _stock_call(p, existing.shape[1])
+                                                for p in (*existing.projections, existing.router)):
+                    existing = None   # Fast Verify's lane kernel holds this width's projections
+                plan = existing.for_rows(rows) if existing is not None else _plain_moe_plan(block, self, rows)
+                if plan is not None and batched:
+                    plan.key += ("batch",)
+                plans[rows] = plan
+            except (RuntimeError, ValueError, TypeError) as error:
+                _unless_failed_buffer(error)
+                plans[rows] = None
+        return plans[rows]
 
     def _tensors(self, block, x):
         mlp = block.switch_mlp
@@ -6072,7 +6348,7 @@ class _RoutedExperts:
         tensors = tuple(map(_projection_tensors, (mlp.gate_proj, mlp.up_proj, mlp.down_proj)))
         experts, hidden = mlp.gate_proj.weight.shape[0], mlp.down_proj.weight.shape[1]
         width = mlp.gate_proj.scales.shape[-1] * mlp.gate_proj.group_size
-        most = (_MOE_UNSORTED_ROUTES - 1) // top_k
+        most = _moe_unsorted_max_rows(experts, top_k)
         # At most eight rows also reach the fixed-dimension kernels, which `most` rows miss below top-8.
         for rows in dict.fromkeys((1, max(2, most), max(1, min(8, most)))):
             kx, ki, kw, kg, ks = mx.random.split(mx.random.key(rows), 5)
@@ -6226,7 +6502,8 @@ def _qwen3_5_moe_call(native, scaled_shared, top_k_norm):
         experts = getattr(self, "_unsloth_moe_routed", None)
         # Fold the shared-gate sigmoid into the routing launch only where the routed kernel consumes it.
         gate = None
-        if (experts is not None and x.size // x.shape[-1] * self.top_k < _MOE_UNSORTED_ROUTES
+        num_experts = getattr(self, "num_experts", 0)
+        if (experts is not None and _moe_unsorted_routes(x.size // x.shape[-1] * self.top_k, num_experts)
                 and (not scaled_shared or ("_shared_expert_scale" not in self.__dict__
                                            and _stock_shared_expert_scale(type(self)._shared_expert_scale)))):
             gate = self.shared_expert_gate(x)
@@ -6237,7 +6514,7 @@ def _qwen3_5_moe_call(native, scaled_shared, top_k_norm):
                 return native(self, x)
             routed += (None,)
         inds, scores, shared_scale = routed
-        if shared_scale is not None and experts is not None and inds.size < _MOE_UNSORTED_ROUTES:
+        if shared_scale is not None and experts is not None and _moe_unsorted_routes(inds.size, num_experts):
             out = experts.folded(self, x, inds, scores, shared_scale)
             if out is not None:
                 return out
@@ -6246,7 +6523,7 @@ def _qwen3_5_moe_call(native, scaled_shared, top_k_norm):
             shared_scale = mx.sigmoid(gate)
         elif shared_scale is None:
             shared_scale = self._shared_expert_scale(x) if scaled_shared else mx.sigmoid(self.shared_expert_gate(x))
-        if experts is not None and inds.size < _MOE_UNSORTED_ROUTES:
+        if experts is not None and _moe_unsorted_routes(inds.size, num_experts):
             out = experts(self, x, inds, scores, shared_scale, shared_y)
             if out is not None:
                 return out
@@ -6408,7 +6685,7 @@ def fused_moe_routed_experts(model, *, _modules = None):
     verify blocks, so without either scope the blocks stay native. Training and distributed models keep the native experts, and so does
     every model while UNSLOTH_MLX_ROUTED_EXPERTS=0.
     """
-    changed = []
+    changed, walks = [], {}   # this scope's binding walks, shared by structurally identical layers
     try:
         with _MOE_ROUTER_LOCK:
             modules = _fusion_modules(model, _modules)
@@ -6430,6 +6707,7 @@ def fused_moe_routed_experts(model, *, _modules = None):
                     experts = _moe_routed_experts(module)
                     if experts is None:
                         continue
+                    experts.walks = walks
                     module._unsloth_moe_routed = experts
                     module._unsloth_moe_routed_scopes = 1
                     changed.append(module)
@@ -7070,6 +7348,19 @@ def int8_prefill_available(model):
                                     for module in modules.values()))
 
 
+def _module_path(name):
+    name = name.removeprefix("language_model.")
+    return "model." + name[len("model.language_model."):] if name.startswith("model.language_model.") else name
+
+
+def _layer_quantization(quantization):
+    paths = {}
+    for key, value in quantization.items():
+        if isinstance(value, (dict, bool)):
+            paths.setdefault(_module_path(key), value)
+    return lambda prefix: quantization[prefix] if prefix in quantization else paths.get(_module_path(prefix), quantization)
+
+
 def int8_prefill_checkpoint_available(model_dir):
     """`int8_prefill_available` for the directory of a downloaded MLX checkpoint, judged from its
     config.json and safetensors headers without loading it: reason "not_downloaded" when either is
@@ -7082,6 +7373,7 @@ def int8_prefill_checkpoint_available(model_dir):
     if not (model_dir / "config.json").is_file() or not shards:
         return Int8PrefillStatus(False, "not_downloaded", 0)
     quantization = json.loads((model_dir / "config.json").read_text()).get("quantization") or {}
+    layer_quantization = _layer_quantization(quantization)
     tensors = {}
     for shard in shards:
         with open(shard, "rb") as file:
@@ -7092,10 +7384,7 @@ def int8_prefill_checkpoint_available(model_dir):
             continue
         prefix = name.removesuffix(".scales")
         weight = tensors.get(f"{prefix}.weight")
-        # Per-layer settings are keyed by module path, which mlx-vlm also matches without "language_model.",
-        # and what they leave out takes MLX's defaults rather than the checkpoint-wide setting.
-        layer = next((quantization[key] for key in (prefix, prefix.removeprefix("language_model."))
-                      if key in quantization), quantization)
+        layer = layer_quantization(prefix)
         if weight is None or not isinstance(layer, dict) or scales["dtype"] not in ("BF16", "F16"):
             continue
         bits, shape = layer.get("bits", 4), weight["shape"]
@@ -7764,8 +8053,8 @@ _EXACT_VERIFY_CONTRACT = {
         "Qwen3_5BatchInvariantForward._linears": "1f44efb5714938af",
         "Qwen3_5BatchInvariantForward._layer": "f3f59ff9d0b68a50",
         "Qwen3_5BatchInvariantForward._model": "142df8a42c27c4f7",
-        # 0.7.5 stops the gradient on the routed indices, which inference never reads.
-        "Qwen3_5BatchInvariantForward._feed_forward": ("d1c424074fbf0c21", "b04b66c926777a23"),
+        # 0.7.5 stops the gradient on routed indices; the third hash honours norm_topk_prob.
+        "Qwen3_5BatchInvariantForward._feed_forward": ("d1c424074fbf0c21", "b04b66c926777a23", "ef3a6fe5803fffed"),
         "Qwen3_5BatchInvariantForward._switch_glu": "6aa1f4defb45f54a",
         "_target_verify_linear": "190517e318ba4d7b",
         # 0.7.9 also batches NVFP4 scaled linears, which are not affine, so the slices never take them.
@@ -7865,6 +8154,7 @@ class SpeculativeFamily(NamedTuple):
 
 # mlx-vlm's `optimized_affine_linears` serves 1 < rows <= 8; a wider block leaves its fused verify kernels.
 _VERIFY_FUSED_ROWS = 8
+_BATCH_FUSED_ROWS = 4   # wider batches gain nothing on M3 Max and lose ~1% on M5 Pro
 # Pinned apart, so a drifted attention body leaves only the attention route native.
 _EXACT_ATTENTION_CONTRACT = {"mlx_vlm.models.qwen3_5.speculative_verifier": {
     "Qwen3_5BatchInvariantForward._attention": "0c8e3b361ee34362"}}
@@ -9552,7 +9842,7 @@ def _shared_linear_types():
     # The dense prefill, lane and singleton wrappers only reroute calls; the plan watches the flags they add.
     stock = nn.QuantizedLinear
     bases = (stock, _dense_qmm_class(stock.__call__))
-    return {*(cls for base in bases if base is not None for cls in (
+    return {nn.Linear, *(cls for base in bases if base is not None for cls in (
         base, _lane_module_class(base),
         _singleton_quantized_class(base, "__call__", base.__call__, stock.__call__, nn.QuantizedEmbedding.as_linear)))}
 
@@ -9578,36 +9868,48 @@ class _ScopedMoEFFN:
         self._mod_types = tuple(map(type, modules))
         self._mod_lens = tuple(map(len, modules))
         self._mod_calls = tuple(dict.fromkeys((cls, cls.__call__) for cls in self._mod_types))
-        self.modules = tuple((m, cls, cls.__call__, length)
-                             for m, cls, length in zip(modules, self._mod_types, self._mod_lens))
-        self.bindings = tuple((m, key, value) for m in modules[1:] for key, value in m.items())
-        self.arrays = tuple(value for _, _, value in self.bindings if type(value) is mx.array)
+        watch_dicts, watch_keys, watch_vals, arrays = [], [], [], []
+        for m in modules[1:]:
+            for key, value in m.items():
+                watch_dicts.append(m)
+                watch_keys.append(key)
+                watch_vals.append(value)
+                if type(value) is mx.array:
+                    arrays.append(value)
+        self._bind_count = len(watch_dicts)
+        self.arrays = tuple(arrays)
         self.expert_bindings = block._unsloth_moe_routed.bindings
         self.lane_bindings = getattr(verifier, "_unsloth_lane_bindings", ())
-        self.frozen = tuple((p, frozenset(p._no_grad)) for p in projections)
         self._frozen_dicts = tuple(vars(p) for p in projections)
         self._frozen_keys = ("_no_grad",) * len(projections)
-        self._frozen_sets = tuple(frozen for _, frozen in self.frozen)
+        self._frozen_sets = tuple(frozenset(p._no_grad) for p in projections)
         self.qmv = os.environ.get("UNSLOTH_MLX_VERIFY_QMV_ROWS") != "0"
-        self.settings = tuple(
-            (vars(m), key, vars(m).get(key))
-            for m in modules for key in ("_training", "_unsloth_lane_qmm")
-        ) + tuple(
-            (vars(m), key, vars(m).get(key)) for m, keys in (
-                (norm, ("eps",)), (block, ("top_k", "norm_topk_prob", "_unsloth_moe_routed", "_unsloth_speculative_call")),
-                *((p, ("bits", "group_size", "mode", "_unsloth_tiled_qmm"))
-                  for p in projections),
-            ) for key in keys
-        )
+        for m in modules:
+            ns = vars(m)
+            for key in ("_training", "_unsloth_lane_qmm"):
+                watch_dicts.append(ns)
+                watch_keys.append(key)
+                watch_vals.append(ns.get(key))
+        quantized = tuple(p for p in projections if not isinstance(p, nn.Linear))
+        for m, keys in (
+            (norm, ("eps",)), (block, ("top_k", "norm_topk_prob", "_unsloth_moe_routed", "_unsloth_speculative_call")),
+            *((p, ("bits", "group_size", "mode", "_unsloth_tiled_qmm")) for p in quantized),
+        ):
+            ns = vars(m)
+            for key in keys:
+                watch_dicts.append(ns)
+                watch_keys.append(key)
+                watch_vals.append(ns.get(key))
         if nax_gpu:
-            self.settings += tuple(
-                (vars(p), key, vars(p).get(key)) for p in projections[3:]
-                for key in ("_unsloth_lane_verify_scopes",)
-            )
-        watched = self.bindings + self.settings
-        self._watch_dicts = tuple(ns for ns, _, _ in watched)
-        self._watch_keys = tuple(key for _, key, _ in watched)
-        self._watch_vals = tuple(val for _, _, val in watched)
+            for p in projections[3:]:
+                if not isinstance(p, nn.Linear):
+                    ns = vars(p)
+                    watch_dicts.append(ns)
+                    watch_keys.append("_unsloth_lane_verify_scopes")
+                    watch_vals.append(ns.get("_unsloth_lane_verify_scopes"))
+        self._watch_dicts = tuple(watch_dicts)
+        self._watch_keys = tuple(watch_keys)
+        self._watch_vals = tuple(watch_vals)
         vtype = type(verifier)
         self.methods = tuple((key, getattr(vtype, key))
                              for key in ("_feed_forward", "_linear", "_linears", "_switch_glu"))
@@ -9656,7 +9958,7 @@ class _ScopedMoEFFN:
                 or not all(map(_OP_EQ, map(len, self._mods), self._mod_lens))):
             return False
         if (not all(map(_OP_IS, map(_DICT_GET, self._watch_dicts, self._watch_keys), self._watch_vals))
-                and not (_bindings_intact(self.bindings) and _bindings_intact(self.settings))):
+                and not _bindings_intact(zip(self._watch_dicts, self._watch_keys, self._watch_vals))):
             return False
         return all(map(_OP_EQ, map(_DICT_GET, self._frozen_dicts, self._frozen_keys), self._frozen_sets))
 
@@ -9677,7 +9979,8 @@ class _ScopedMoEFFN:
 
         copies = {id(m): clone(m) for m in self._mods[1:]}
         slots = []
-        for m, key, value in self.bindings:
+        for m, key, value in zip(self._watch_dicts[:self._bind_count], self._watch_keys[:self._bind_count],
+                                 self._watch_vals[:self._bind_count]):
             module = copies[id(m)]
             if type(value) is mx.array:
                 slots.append((module, key))
@@ -9740,10 +10043,15 @@ class _ScopedMoEFFN:
             quants = _projection_quants(routed)
             proj_info = []
             for p in self.projections[3:]:
-                scales = dict.get(p, "scales")
-                gs, bits, mode = p.group_size, p.bits, p.mode
-                k_in = scales.shape[-1] * gs if type(scales) is mx.array else None
-                proj_info.append((p, gs, bits, mode, k_in))
+                if isinstance(p, nn.Linear):
+                    weight = dict.get(p, "weight")
+                    proj_info.append((p, None, None, None,
+                                      (weight.shape, weight.dtype) if type(weight) is mx.array else None))
+                else:
+                    scales = dict.get(p, "scales")
+                    gs, bits, mode = p.group_size, p.bits, p.mode
+                    k_in = scales.shape[-1] * gs if type(scales) is mx.array else None
+                    proj_info.append((p, gs, bits, mode, k_in))
             info = self._routed_info = (tensors, layout_key, routed_tail, tensors_key, quants, tuple(proj_info))
         tensors, layout_key, routed_tail, tensors_key, quants, proj_info = info
         if experts.layout[0] != layout_key:
@@ -9767,14 +10075,19 @@ class _ScopedMoEFFN:
                 return None
         verdicts = _NAX_QMM_VERIFIED
         proj_meta = []
-        for p, gs, bits, mode, k_in in proj_info:
+        for p, gs, bits, mode, meta in proj_info:
+            if gs is None:
+                if meta is None:
+                    return None
+                proj_meta.append(("linear", *meta))
+                continue
             low = _lane_low(p, rows)
             lane = not low and p.__dict__.get("_unsloth_lane_qmm")
             lane_options = dispatch[:2] if lane else None
             if lane:
-                if k_in is None:
+                if meta is None:
                     return None
-                if _lane_plain_ready(p, (1, rows, k_in), rows, k_in, dtype, verdicts) is None:
+                if _lane_plain_ready(p, (1, rows, meta), rows, meta, dtype, verdicts) is None:
                     return None
             proj_meta.append(("plain", low, gs, bits, mode, lane_options))
         static = self._static_key
@@ -9782,7 +10095,8 @@ class _ScopedMoEFFN:
             static = self._static_key = (
                 self.tensor_norm, type(self.verifier), self.methods,
                 tuple((cls, cls.__call__, tuple(m.keys())) for m, cls in zip(self._mods[1:], self._mod_types[1:])),
-                tuple((key, val) for _, key, val in self.settings if key != "_unsloth_moe_routed"),
+                tuple((key, val) for key, val in zip(self._watch_keys[self._bind_count:], self._watch_vals[self._bind_count:])
+                      if key != "_unsloth_moe_routed"),
                 tuple((a.shape, a.dtype) for a in self.arrays),
                 tuple(self._frozen_sets),
                 self.qmv,
@@ -9855,6 +10169,15 @@ def _reads_stored(module, names):
     return all(getattr(module, name, None) is dict.get(module, name) for name in names)
 
 
+def _scoped_router_supported(p, k):
+    if isinstance(p, nn.QuantizedLinear):
+        return not p.training
+    if isinstance(p, nn.Linear):
+        weight = dict.get(p, "weight")
+        return not p.training and "bias" not in p and type(weight) is mx.array and weight.ndim == 2 and weight.shape[1] == k
+    return False
+
+
 def _scoped_moe_ffn(verifier, layer, hidden, *, tensor_norm = False):
     nax_gpu = _verify_nax_gpu()
     max_rows = _VERIFY_GDN_MAX_ROWS if nax_gpu else _VERIFY_FUSED_ROWS
@@ -9882,7 +10205,7 @@ def _scoped_moe_ffn(verifier, layer, hidden, *, tensor_norm = False):
     if type(owner) is not _PackedMoEGateUp or owner.active_scopes <= 0 or owner.metadata[2] != "affine":
         return None
     rows, top_k = hidden.shape[1], block.top_k
-    if top_k <= 0 or not nax_gpu and rows * top_k > _MOE_UNSORTED_ROUTES:
+    if top_k <= 0 or not nax_gpu and not _moe_unsorted_routes(rows * top_k, getattr(block, "num_experts", 0)):
         return None
     slot = "verify_ffn_tensor" if tensor_norm else "verify_ffn"
     plan = vars(owner).get(slot)
@@ -9925,7 +10248,7 @@ def _scoped_moe_ffn(verifier, layer, hidden, *, tensor_norm = False):
                 or p.scales.dtype != hidden.dtype):
             return None
     router = (dict.get(block, "gate"), dict.get(block, "shared_expert_gate"))
-    if any(not isinstance(p, nn.QuantizedLinear) or p.training for p in router):
+    if any(not _scoped_router_supported(p, k) for p in router):
         return None
     plan = _ScopedMoEFFN(verifier, layer, block, norm, (*routed, *router, *shared), tensor_norm = tensor_norm, nax_gpu = nax_gpu)
     if plan._verifier_ok(verifier):
@@ -10054,7 +10377,8 @@ def _exact_verify_class(base, name, *cache_key):
                                                           for name in ("fills", "held", "submit_after", "plain_step"))
         inputs = args[0] if args else kwargs.get("inputs")
         staged_rows = _staged_forward_rows(inputs)
-        submit_after = _staged_submit_window()
+        embeds = args[1] if len(args) > 1 else kwargs.get("inputs_embeds")
+        submit_after = _staged_submit_window(_VERIFY_STATE.plain_decode and staged_rows == 1 and embeds is None)
         if _VERIFY_STATE.plain_decode:
             submit_after = submit_after if staged_rows == 1 else 0
         else:
@@ -10209,7 +10533,8 @@ def _exact_verify_class(base, name, *cache_key):
         experts, mlp = getattr(feed_forward, "_unsloth_moe_routed", None), getattr(feed_forward, "switch_mlp", None)
         if (experts is not None and experts.plain_enabled and getattr(_VERIFY_STATE, "serving", False)
                 and getattr(_VERIFY_STATE, "plain_decode", False)):
-            out = experts.plain(feed_forward, x, lambda: base._feed_forward(self, feed_forward, x))
+            out = (experts.plain if x.shape[0] == 1 else experts.batch)(
+                feed_forward, x, lambda: base._feed_forward(self, feed_forward, x))
             if out is not None:
                 return out
         if (experts is not None and experts.verify_enabled and getattr(_VERIFY_STATE, "serving", False)
@@ -10220,6 +10545,7 @@ def _exact_verify_class(base, name, *cache_key):
         projections = [getattr(mlp, name, None) for name in ("gate_proj", "up_proj", "down_proj")]
         # The routed object refuses projections it was not built for; only quantized, frozen ones reach it.
         if (experts is None or x.ndim != 3 or not getattr(_VERIFY_STATE, "serving", False)
+                or not getattr(feed_forward, "norm_topk_prob", True)
                 or any(getattr(p, "bits", None) is None or p.trainable_parameters() for p in projections)):
             return base._feed_forward(self, feed_forward, x)
 
@@ -11288,6 +11614,16 @@ def fast_verify_available(model):
     return _fast_verify_status(len(_lane_coverage(model, None)[3]))
 
 
+# Found on disk: importing mlx_vlm has side effects.
+_QWEN4_EXP_LANGUAGE_TYPES = ("qwen4", "qwen4_text", "qwen4_moe_text")
+
+
+def _mlx_vlm_ships(model_type) -> bool:
+    spec = importlib.util.find_spec("mlx_vlm")
+    roots = (spec.submodule_search_locations or ()) if spec is not None else ()
+    return any(Path(root, "models", model_type, "__init__.py").is_file() for root in roots)
+
+
 def fast_verify_checkpoint_available(model_dir):
     """`fast_verify_available` for the directory of a downloaded MLX checkpoint, judged from its config.json and
     safetensors headers without loading it: reason "not_downloaded" when either is missing."""
@@ -11298,11 +11634,16 @@ def fast_verify_checkpoint_available(model_dir):
     if not (model_dir / "config.json").is_file() or not shards:
         return FastVerifyStatus(False, "not_downloaded", 0)
     config = json.loads((model_dir / "config.json").read_text())
-    model_type = str(config.get("model_type"))
-    family = SPECULATIVE_FAMILIES.get(model_type.removesuffix("_moe"))
+    from .utils import MLX_VLM_FAMILY_ALIASES
+
+    model_type = str(config.get("model_type")).lower()
+    family = SPECULATIVE_FAMILIES.get(MLX_VLM_FAMILY_ALIASES.get(model_type, model_type).removesuffix("_moe"))
+    if model_type in _QWEN4_EXP_LANGUAGE_TYPES and _mlx_vlm_ships(model_type):
+        family = SPECULATIVE_FAMILIES.get("qwen4_exp")
     if (family is None or "lanes" not in family.capabilities) and model_type not in LANE_FAMILIES:
         return FastVerifyStatus(False, "no_eligible_projections", 0)
     quantization = config.get("quantization") or {}
+    layer_quantization = _layer_quantization(quantization)
     tensors = {}
     for shard in shards:
         with open(shard, "rb") as file:
@@ -11313,8 +11654,7 @@ def fast_verify_checkpoint_available(model_dir):
         weight = tensors.get(f"{prefix}.weight")
         if prefix == name or weight is None or f"{prefix}.biases" not in tensors or len(weight["shape"]) != 2:
             continue
-        layer = next((quantization[key] for key in (prefix, prefix.removeprefix("language_model."))
-                      if key in quantization), quantization)
+        layer = layer_quantization(prefix)
         if isinstance(layer, dict):
             bits = layer.get("bits", 4)
             projections += matmul.lane_qmm_supported(weight["shape"][0], weight["shape"][1] * 32 // bits,
@@ -12966,7 +13306,7 @@ def fast_qsa_prefill(model, *, _modules = None):
 # read with concurrent preads instead, which release the GIL, and handed to the unchanged gather in place of the
 # memory map reads it would make.
 _PLE_STORAGE = "mlx_vlm.models.qwen4_exp.ple_storage"
-_PLE_READ_CONTRACT = {_PLE_STORAGE: {"QuantizedMMapNGramEmbedding._read_rows": "4a31310895b56550"}}
+_PLE_READ_CONTRACT = {_PLE_STORAGE: {"QuantizedMMapNGramEmbedding._read_rows": ("4a31310895b56550", "41bd6ac6c98520c9")}}
 _PLE_READ_LOCK = RLock()
 _PLE_READ_CLASSES = {}
 _PLE_PENDING = local()  # this thread's reads for the gather it is running
@@ -13460,6 +13800,110 @@ def exact_qsa_trim(model, *, _modules = None):
                     _QSA_TRIM_HELD.clear()
 
 
+# The ragged kernel refuses rows whose vector-attention plans differ; the fallback then gathers each pad group's K/V.
+_PADDED_ROW_LANGUAGE = "mlx_vlm.models.qwen3_5.language"
+_PADDED_ROW_CONTRACT = {_PADDED_ROW_LANGUAGE: {"_qwen3_5_left_padded_attention": "df12e7fbee9adf0e",
+                                               "_qwen3_5_ragged_decode_attention": "994d122636b02f49"}}
+_PADDED_ROW_LOCK = RLock()
+_PADDED_ROW_HELD = []  # [open scopes, language module, native, route]
+# Metal GPU shapes verified bitwise per row (CPU attention is unfused): past 32 query heads per KV head MLX may decode on its split kernel, whose
+# key blocks depend on the batch size, and head dims like 192 run unfused, batch-folded matmuls.
+_PADDED_ROW_MAX_GQA = 32
+_PADDED_ROW_HEAD_DIMS = (64, 96, 128, 256)
+# Per-row stock attention beats the ragged kernel only once the shared two-pass plan splits keys this finely.
+_PADDED_ROW_SHARED_BLOCKS = 256
+_PADDED_ROW_VERDICTS = {}
+
+
+def _stock_follows_ragged_plan(queries, keys, values):
+    # Measured at head dim 256 up to GQA 8, where MLX 0.32.5 decodes on its generic vector kernel (never the
+    # GQA-specialised one) with the planner's blocks, unless MLX_SDPA_BLOCKS forces them.
+    return (keys.shape[3] == values.shape[3] == 256 and queries.shape[1] <= 8 * keys.shape[1]
+            and attention.mlx_setting("MLX_SDPA_BLOCKS", 0) <= 0)
+
+
+def _padded_row_route(language, native, bindings):
+    def _qwen3_5_left_padded_attention(queries, keys, values, *, cache, scale, mask):
+        pads = getattr(cache, "_qwen3_5_decode_left_padding", None)
+        if (pads and mx.default_device() == mx.gpu and _bindings_intact(bindings) and not hasattr(cache, "bits")
+                and queries.ndim == keys.ndim == values.ndim == 4 and queries.shape[2] == 1
+                and len(pads) == queries.shape[0] and 0 <= min(pads) and 0 < max(pads) < keys.shape[2]
+                and keys.shape[1] and queries.shape[1] % keys.shape[1] == 0
+                and queries.shape[1] // keys.shape[1] <= _PADDED_ROW_MAX_GQA
+                and queries.shape[3] == keys.shape[3] == values.shape[3] in _PADDED_ROW_HEAD_DIMS):
+            plans = {language._qwen3_5_sdpa_vector_plan(keys.shape[2] - pad, queries.shape[1], keys.shape[1])
+                     for pad in pads}
+            (_, blocks), *rest = plans
+            # The ragged kernel serves a shared plan natively; it is a separate kernel, so check bits once per shape.
+            key = (queries.dtype, keys.dtype, values.dtype, float(scale), queries.shape[1], keys.shape[1],
+                   keys.shape[3], values.shape[3], blocks)
+            if rest or (blocks >= _PADDED_ROW_SHARED_BLOCKS and _PADDED_ROW_VERDICTS.get(key) is not False
+                        and _stock_follows_ragged_plan(queries, keys, values)):
+                # The fallback's per-group call, one row at a time on a view of that row's keys.
+                sdpa = language.scaled_dot_product_attention
+                out = mx.concatenate([sdpa(queries[i : i + 1], keys[i : i + 1, :, pad:], values[i : i + 1, :, pad:],
+                                           cache = None, scale = scale, mask = None)
+                                      for i, pad in enumerate(pads)], axis = 0)
+                if rest or _PADDED_ROW_VERDICTS.get(key):
+                    return out
+                stock = native(queries, keys, values, cache = cache, scale = scale, mask = mask)
+                with _PADDED_ROW_LOCK:
+                    _staged_ready()
+                    try:
+                        verdict = _settled(stock is not None and mx.array_equal(
+                            out.view(mx.uint8), stock.view(mx.uint8)).item())
+                    except (RuntimeError, ValueError) as error:
+                        # Deferred evaluation (e.g. under mx.compile) compared nothing: leave the key unchecked.
+                        _unless_failed_buffer(error)
+                        return stock
+                    # A concurrent first use may have found a mismatch already; never let a match undo it.
+                    _PADDED_ROW_VERDICTS[key] = verdict and _PADDED_ROW_VERDICTS.get(key, True)
+                if verdict:
+                    return out
+                logger.warning("per-row Qwen3.5 decode attention differs from mlx-vlm's ragged kernel for %s; "
+                               "keeping the ragged kernel", key)
+                return stock
+        return native(queries, keys, values, cache = cache, scale = scale, mask = mask)
+
+    _qwen3_5_left_padded_attention._unsloth_exact_route_of = native
+    return _qwen3_5_left_padded_attention
+
+
+@contextmanager
+def exact_padded_row_decode(model, *, _modules = None):
+    """Decode left-padded Qwen3.5 batches whose rows mlx-vlm's ragged kernel refuses one row at a time on a view of its
+    own keys, instead of gathering every pad group's K/V in each layer. Attention is per row, so each row's bits are
+    the fallback's. Long-context batches the ragged kernel serves go per row too, once a first-use check per shape and
+    plan finds the bits equal. `_qwen3_5_left_padded_attention` is rebound process-wide while any scope is open.
+    `UNSLOTH_MLX_PADDED_ROW_DECODE=0` turns this off."""
+    entered = False
+    try:
+        with _PADDED_ROW_LOCK:
+            language = sys.modules.get(_PADDED_ROW_LANGUAGE)
+            layer = getattr(language, "Qwen3_5Attention", None)
+            if (os.environ.get("UNSLOTH_MLX_PADDED_ROW_DECODE", "1") != "0" and layer is not None
+                    and mx.metal.is_available()
+                    and any(isinstance(module, layer) for _, module in _fusion_modules(model, _modules))):
+                if not _PADDED_ROW_HELD and (bindings := _resolved_bindings(_PADDED_ROW_CONTRACT)) is not None:
+                    native = language._qwen3_5_left_padded_attention
+                    route = _padded_row_route(language, native, [b for b in bindings if b[2] is not native])
+                    language._qwen3_5_left_padded_attention = route
+                    _PADDED_ROW_HELD[:] = [0, language, native, route]
+                if _PADDED_ROW_HELD:
+                    _PADDED_ROW_HELD[0] += 1
+                    entered = True
+        yield model
+    finally:
+        with _PADDED_ROW_LOCK:
+            if entered:
+                _PADDED_ROW_HELD[0] -= 1
+                if not _PADDED_ROW_HELD[0]:
+                    _, language, native, route = _PADDED_ROW_HELD
+                    if vars(language).get("_qwen3_5_left_padded_attention") is route:
+                        language._qwen3_5_left_padded_attention = native
+                    _PADDED_ROW_HELD.clear()
+
+
 # MLX takes its depthwise kernel only without dilation, so a dilated depthwise convolution (the Qwen4-Exp
 # PLE short conv) runs as a grouped implicit GEMM with one group per channel.
 _DEPTHWISE_CONV_CONTRACT = {"mlx.nn.layers.convolution": {"Conv1d.__call__": "e6c4e02415104dd1"}}
@@ -13538,6 +13982,206 @@ def _depthwise_conv_eligible(module):
             and weight.ndim == 3 and weight.shape[2] == 1 and weight.dtype in _DEPTHWISE_CONV_DTYPES
             and module.groups == weight.shape[0] and module.stride == 1 and module.padding == 0
             and module.dilation > 1)
+
+
+_CONV_TAIL_CALLS = {
+    # Shared fixed-window cache helper (static and dynamic convolution).
+    "ecc3b07b348927fc": True,
+    "a8dcaa8e79bb6664": True,
+    # Projected B*x written directly to slot zero.
+    "985417297261ab58": False,
+}
+_CONV_TAIL_LOCK = RLock()
+_CONV_TAIL_OWNERS = {}
+
+
+class _ConvTailOwner:
+    __slots__ = ("module", "patched", "count")
+
+    def __init__(self, module, patched):
+        self.module = module
+        self.patched = patched
+        self.count = 0
+
+
+@functools.cache
+def _conv_tail_writer(original, shared):
+    tree = copy.deepcopy(_function_ast(original))
+    tree.args.args.insert(0, ast.arg(arg = "write_tail"))
+    if shared:
+        # Only the wide path calls the updater at the top level.
+        call = next(stmt.value for stmt in tree.body if isinstance(stmt, ast.Expr)
+                    and isinstance(stmt.value, ast.Call) and _source_expression(stmt.value.func) == "_update_conv_cache")
+        call.args[:0] = [call.func, ast.Name(id = "self", ctx = ast.Load())]
+        call.func = ast.Name(id = "write_tail", ctx = ast.Load())
+    else:
+        lengths = next(node for node in ast.walk(tree) if isinstance(node, ast.If)
+                       and _source_expression(node.test) == "cache.lengths is not None")
+        store = lengths.orelse[0]
+        compact = ast.parse("write_tail(self, tail, x)", mode = "eval").body
+        compact.args[1] = store.value
+        store.value = compact
+    return _function_from_ast(original, tree)
+
+
+@functools.cache
+def _conv_tail_update(original):
+    tree = copy.deepcopy(_function_ast(original))
+    tree.args.args[:0] = [ast.arg(arg = "compact"), ast.arg(arg = "layer")]
+    tree.body[-1].value = ast.parse("final if speculating or mask is not None else compact(layer, final, inputs)",
+                                    mode = "eval").body
+    return _function_from_ast(original, tree)
+
+
+def _conv_tail_class(base):
+    call = base.__call__
+    if not isinstance(call, FunctionType) or hasattr(call, "__wrapped__"):
+        return None
+    try:
+        shared = _CONV_TAIL_CALLS.get(_ast_fingerprint(call))
+    except (OSError, TypeError, SyntaxError):
+        return None
+    if shared is None:
+        return None
+    namespace = call.__globals__
+    cache_type = namespace.get("ArraysCache")
+    if not isinstance(cache_type, type):
+        return None
+    name = base.__name__ + ".__call__"
+    functions = {name: _ast_fingerprint(call), base.__name__: None, "ArraysCache": None}
+    if shared:
+        functions.update(_update_conv_cache = "211b874807bacf2b", _next_conv_state = "74c90e905196ad79")
+    else:
+        functions[base.__name__ + "._convolve_projected"] = "01cc6077d4f8c6e9"
+    contract = {
+        call.__module__: functions,
+        cache_type.__module__: {
+            cache_type.__name__ + ".__getitem__": "9a891bb550d96dd2",
+            cache_type.__name__ + ".__setitem__": "b78c7b6d0b6aa031",
+        },
+    }
+    if not shared:
+        contract[cache_type.__module__][cache_type.__name__ + ".advance"] = "f636f00bee827a1f"
+    bindings = _resolved_bindings(contract, report = False)
+    if (not bindings or namespace.get("mx") is not mx
+            or getattr(sys.modules.get(call.__module__), base.__name__, None) is not base
+            or (shared and namespace["_update_conv_cache"].__globals__ is not namespace)):
+        return None
+    method = "__call__" if shared else "_convolve_projected"
+    original = getattr(base, method)
+    adapted = _conv_tail_writer(original, shared)
+    params = tuple(inspect.signature(original).parameters)[1:]
+    cache_arg, mask_arg = params.index("cache"), params.index("mask")
+
+    if shared:
+        update = namespace["_update_conv_cache"]
+        adapted_update = _conv_tail_update(update)
+
+    def owns(self):
+        owner = _CONV_TAIL_OWNERS.get(id(self))
+        return (owner is not None and owner.module is self and type(self) is patched and owner.patched is patched
+                and os.environ.get("UNSLOTH_MLX_COMPACT_CONV_STATE", "1") != "0")
+
+    def dispatch(self, native, *args, **kwargs):
+        if not owns(self):
+            return native(*args, **kwargs)
+        x = args[0] if args else kwargs[params[0]]
+        if x.ndim != 3 or x.shape[1] <= 8 or self.training or not _bindings_intact(bindings):
+            return native(*args, **kwargs)
+        cache = args[cache_arg] if len(args) > cache_arg else kwargs.get("cache")
+        mask = args[mask_arg] if len(args) > mask_arg else kwargs.get("mask")
+        if (type(cache) is not cache_type or mask is not None or cache.lengths is not None
+                or getattr(cache, "is_speculating", False)):
+            return native(*args, **kwargs)
+        if not shared and (args[3] is not None or "advance" in vars(cache)):
+            return native(*args, **kwargs)
+        return adapted(write_tail, self, *args, **kwargs)
+
+    def compact(self, tail, inputs):
+        if type(tail) is not mx.array or tail.ndim != 3:
+            return tail
+        width = tail.shape[1]
+        if (0 < width < inputs.shape[1] and tail.shape == (inputs.shape[0], width, inputs.shape[2])
+                and tail.dtype == (mx.float32 if shared else mx.bfloat16)
+                and inputs.size * tail.itemsize > 16384):
+            with _CONV_TAIL_LOCK:
+                if owns(self) and _bindings_intact(bindings):
+                    return mx.take(tail, mx.arange(width), axis = 1)
+        return tail
+
+    def write_shared(native, self, cache, index, state, inputs, mask):
+        if native is not update:
+            return native(cache, index, state, inputs, mask)
+        return adapted_update(compact, self, cache, index, state, inputs, mask)
+
+    write_tail = write_shared if shared else compact
+
+    def select(self, native):
+        if (type(native) is MethodType and native.__func__ is original and native.__self__ is self
+                and owns(self)):
+            return functools.partial(dispatch, self, native)
+        return native
+
+    def projected_call(self, native, x, mask = None, cache = None, gdn_sink = None):
+        if not owns(self):
+            return native(x, mask, cache, gdn_sink)
+        projected = self.in_proj(x)
+        return self.out_proj(select(self, self._convolve_projected)(projected, mask, cache, gdn_sink))
+
+    class BoundWrapper:
+        def __get__(self, instance, owner):
+            if instance is None:
+                return super(patched, owner).__call__
+            native = super(patched, instance).__call__
+            if shared:
+                return select(instance, native)
+            if (type(native) is MethodType and native.__func__ is call and native.__self__ is instance
+                    and owns(instance)):
+                return functools.partial(projected_call, instance, native)
+            return native
+
+    patched = type("_CompactConvState", (base,), {"__call__": BoundWrapper()})
+    return patched
+
+
+@contextmanager
+def compact_conv_state(model, *, _modules = None):
+    """Give oversized causal-convolution tails their own storage during inference."""
+    if (os.environ.get("UNSLOTH_MLX_COMPACT_CONV_STATE", "1") == "0" or not mx.metal.is_available()
+            or mx.default_device() != mx.gpu or getattr(model, "_unsloth_mlx_distributed_parallel_mode", None)):
+        yield model
+        return
+    changed, classes = [], {}
+    try:
+        with _CONV_TAIL_LOCK:
+            for _, module in _fusion_modules(model, _modules):
+                if not isinstance(module, nn.Module) or module.training:
+                    continue
+                owner = _CONV_TAIL_OWNERS.get(id(module))
+                if owner is None:
+                    if not (hasattr(module, "conv_idx") or hasattr(module, "L_cache")):
+                        continue
+                    base = type(module)
+                    if base not in classes:
+                        classes[base] = _conv_tail_class(base)
+                    patched = classes[base]
+                    if patched is None:
+                        continue
+                    owner = _ConvTailOwner(module, patched)
+                    module.__class__ = patched
+                    _CONV_TAIL_OWNERS[id(module)] = owner
+                if type(module) is owner.patched:
+                    owner.count += 1
+                    changed.append((module, owner))
+        yield model
+    finally:
+        with _CONV_TAIL_LOCK:
+            for module, owner in reversed(changed):
+                owner.count -= 1
+                if owner.count == 0:
+                    if type(module) is owner.patched:
+                        module.__class__ = owner.patched.__base__
+                    del _CONV_TAIL_OWNERS[id(module)]
 
 
 @contextmanager
@@ -13688,7 +14332,9 @@ INFERENCE_SCOPES = [
     InferenceScope(exact_ple_row_reads),
     InferenceScope(resident_ple_lookup),
     InferenceScope(exact_qsa_trim),
+    InferenceScope(exact_padded_row_decode),
     InferenceScope(exact_dilated_depthwise_conv),
+    InferenceScope(compact_conv_state),
 ]
 
 
@@ -13731,8 +14377,8 @@ def inference_scopes(model, call = None, *, int8_prefill = None, ane_prefill = N
 _WARM_PROMPT = 64  # reaches MoE's sorted route (64 routes) and Int8 Prefill (17 rows)
 
 
-def _warm_verify_moe(model):
-    """Compile pipelines without caching a plan or settling any real-input verdict."""
+def _warm_verify_moe(model, **scopes):
+    """Settle each MoE layer geometry's verify-width checks, so none lands in a speculative reply."""
     if (os.environ.get("UNSLOTH_MLX_VERIFY_MOE", "1") == "0"
             or not getattr(model, "_unsloth_speculates", False)):
         return
@@ -13742,7 +14388,7 @@ def _warm_verify_moe(model):
         return
     from .generate import generation_mode
 
-    with generation_mode(model, call = ("batch", "speculative")):
+    with generation_mode(model, call = ("batch", "speculative"), **scopes):
         base = getattr(type(target), "_unsloth_verify_native", None)
         if base is None:
             return
@@ -13750,23 +14396,30 @@ def _warm_verify_moe(model):
                  getattr(_VERIFY_STATE, "plain_decode", False))
         try:
             _VERIFY_STATE.serving, _VERIFY_STATE.plain_decode = True, False
+            settled = set()
             for _, block in model.named_modules():
                 experts = vars(block).get("_unsloth_moe_routed")
                 if experts is None or not experts.verify_enabled:
                     continue
                 try:
                     plan = _plain_moe_plan(block, experts, 2)
-                    if plan is None:
-                        continue
-                    for rows in range(2, _VERIFY_FUSED_ROWS + 1):
-                        variant = plan.for_rows(rows)
-                        x = mx.zeros(variant.shape, variant.dtype)
-                        mx.eval(variant.run(x))
-                        mx.eval(base._feed_forward(target, block, x))
                 except (RuntimeError, ValueError, TypeError) as error:
                     _unless_failed_buffer(error)
-                # Other layer geometries, if any, keep their normal first-use compilation and checks.
-                break
+                    continue
+                if plan is None or plan.geometry in settled:
+                    continue
+                device, widths = mx.default_device().type, range(2, _VERIFY_FUSED_ROWS + 1)
+                for rows in widths:
+                    if ((plan.geometry, rows), device) in _PLAIN_MOE_VERDICTS:
+                        continue
+                    x = mx.random.normal((1, rows, plan.hidden), key = mx.random.key(rows)).astype(plan.dtype)
+                    try:
+                        mx.eval(experts.verify(block, x, lambda: base._feed_forward(target, block, x), target))
+                    except (RuntimeError, ValueError, TypeError) as error:
+                        _unless_failed_buffer(error)
+                if all(experts.verify_plans.get(rows) is None or ((plan.geometry, rows), device) in _PLAIN_MOE_VERDICTS
+                       for rows in widths):
+                    settled.add(plan.geometry)
         finally:
             _VERIFY_STATE.serving, _VERIFY_STATE.plain_decode = outer
 
@@ -13776,12 +14429,11 @@ def warm_inference(model, int8_prefill = None, ane_prefill = None, fast_verify =
     """Generate two greedy tokens from a short prompt, so the first request skips the scopes' kernel builds and
     first-use checks."""
     speculates = getattr(model, "_unsloth_speculates", False)   # set by building a drafter for it
-    with (inference_scopes(model, ("speculative",), int8_prefill = int8_prefill, ane_prefill = ane_prefill, fast_verify = fast_verify)
-          if speculates else nullcontext()):
-        model.generate(mx.arange(1, _WARM_PROMPT + 1)[None], max_tokens = 2, do_sample = False,
-                       int8_prefill = int8_prefill, ane_prefill = ane_prefill, fast_verify = fast_verify)
+    scopes = dict(int8_prefill = int8_prefill, ane_prefill = ane_prefill, fast_verify = fast_verify)
+    with inference_scopes(model, ("speculative",), **scopes) if speculates else nullcontext():
+        model.generate(mx.arange(1, _WARM_PROMPT + 1)[None], max_tokens = 2, do_sample = False, **scopes)
     _warm_qmv_rows(model)
-    _warm_verify_moe(model)
+    _warm_verify_moe(model, **scopes)
     _warm_verify_gdn(model)
     if speculates:
         from .speculative import warm_speculative_rounds
@@ -13791,6 +14443,7 @@ def warm_inference(model, int8_prefill = None, ane_prefill = None, fast_verify =
         from .speculative import _warm_batched_verify
 
         _warm_batched_verify(model, verify_batch_size, verify_max_width, fast_verify)
+    gc.collect()
 
 
 def _warm_verify_gdn(model):

@@ -1743,6 +1743,22 @@ def test_a_qwen4_moe_block_without_norm_topk_prob_reaches_the_plan(monkeypatch):
     assert inference._plain_moe_plan(block, None) is None and reached == [Block]
 
 
+@pytest.mark.parametrize("change", [None, "body", "item", "item_none", "item_set", "bases"])
+def test_moe_dispatch_walk_replays_only_what_a_full_walk_binds(change):
+    inference = pytest.importorskip("unsloth_zoo.mlx.inference")
+    Base = type("Module", (dict,), {"size": 1, "__getattr__": lambda self, k: self[k] if self.get(k) is not None else object.__getattribute__(self, k)})
+    Layer = type("Layer", (type("Mid", (type("Inner", (Base,), {}),), {}),), {"__call__": lambda self: self.extra + self.size})
+    layers, walks = [Layer(extra = None if change == "item_set" else 1.5), Layer(extra = None if change == "item_none" else 2.5)], {}
+    walk = lambda layer, **kw: [(id(s), n, id(v)) for s, n, v in inference._moe_dispatch_bindings((layer,), **kw)]
+    walk(layers[0], walks = walks)
+    vars(layers[1]).update({"__call__": lambda self: self.keys()} if change == "body" else {})
+    layers[1].update({"size": 2} if change == "item" else {})
+    Layer.__bases__ = (Base,) if change == "bases" else Layer.__bases__
+    traces, shared = dict(walks), walk(layers[1], walks = walks)
+    assert shared == walk(layers[1]) and len(walks) == 1 + (change == "bases")
+    assert (walks.keys() == traces.keys() and all(walks[k] is v for k, v in traces.items())) is (change is None)
+
+
 def test_an_unplanned_verify_block_leaves_the_routed_path_to_its_caller():
     inference = pytest.importorskip("unsloth_zoo.mlx.inference")
     mx = pytest.importorskip("mlx.core")
@@ -2499,7 +2515,8 @@ def test_a_prefill_batch_charges_each_row_its_own_prompt_and_not_the_padded_widt
 def test_the_fusion_scopes_tolerate_whatever_named_modules_yields():
     # Non-Module stand-ins: the decode scope must skip them, since reading their dict raises TypeError.
     from unsloth_zoo.mlx.inference import (exact_batch_invariant_decode, exact_dilated_depthwise_conv,
-                                           exact_ple_row_reads, exact_qsa_trim, exact_speculative_verify,
+                                           exact_padded_row_decode, exact_ple_row_reads, exact_qsa_trim,
+                                           exact_speculative_verify,
                                            fused_decode_conv_silu, fused_moe_gate_up, fused_moe_routed_experts,
                                            fused_moe_router, fused_packed_gated_delta, fused_qwen4_decode,
                                            fused_qwen4_prefill, fused_residual_norm, fused_residual_norm_handoff,
@@ -2514,7 +2531,8 @@ def test_the_fusion_scopes_tolerate_whatever_named_modules_yields():
                 fused_moe_router(model), fused_moe_routed_experts(model), fused_residual_norm_handoff(model), \
                 exact_speculative_verify(model), exact_batch_invariant_decode(model), fused_packed_gated_delta(model), \
                 fused_verify_attention(model), exact_ple_row_reads(model), exact_qsa_trim(model), \
-                exact_dilated_depthwise_conv(model), fused_qwen4_prefill(model), fused_qwen4_decode(model):
+                exact_dilated_depthwise_conv(model), fused_qwen4_prefill(model), fused_qwen4_decode(model), \
+                exact_padded_row_decode(model):
             pass
 
 
@@ -2659,14 +2677,17 @@ def test_inference_scopes_pass_int8_prefill_only_where_registered_and_report_or_
 
 
 @pytest.mark.parametrize("int8_prefill,ane_prefill", [(None, None), (True, False)])
-def test_warm_inference_generates_greedily_under_the_prefill_decisions(int8_prefill, ane_prefill):
+def test_warm_inference_generates_greedily_under_the_prefill_decisions(monkeypatch, int8_prefill, ane_prefill):
+    import gc
     from unsloth_zoo.mlx.inference import warm_inference
 
-    calls = []
-    warm_inference(types.SimpleNamespace(generate = lambda prompt, **kwargs: calls.append((prompt.tolist(), kwargs))),
+    calls, events = [], []
+    monkeypatch.setattr(gc, "collect", lambda *args, **kwargs: events.append("gc") or 0)
+    warm_inference(types.SimpleNamespace(generate = lambda prompt, **kwargs: (calls.append((prompt.tolist(), kwargs)), events.append("gen"))),
                    int8_prefill = int8_prefill, ane_prefill = ane_prefill)
     assert calls == [([list(range(1, 65))], {"max_tokens": 2, "do_sample": False, "int8_prefill": int8_prefill,
                                               "ane_prefill": ane_prefill, "fast_verify": None})]
+    assert events == ["gen", "gc"]
 
 
 def test_cache_layout_tells_quantized_packings_apart():
