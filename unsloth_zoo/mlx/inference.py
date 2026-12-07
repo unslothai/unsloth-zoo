@@ -2668,6 +2668,9 @@ def _qwen4_wide_hc_kernels():
         const T nv = T((float(h) * inv) * (1.0f + float(w[k])));
         xs[k] = nv;
         normed[row * K + stream * G + k] = nv;
+        if (PAD_ROWS)
+            for (uint pad = row + PAD_ROWS; pad < 16; pad += PAD_ROWS)
+                normed[pad * K + stream * G + k] = T(0);
         if (FOLD) hidden[row * K + stream * G + k] = h;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2960,15 +2963,14 @@ def _qwen4_tiled_hc_build_kernels():
     return down, up
 
 
-def _qwen4_tiled_hc_project(normed, inj_parts, down, up, inject, kernels):
-    rows = normed.shape[1]
+def _qwen4_tiled_hc_project(normed, inj_parts, down, up, inject, kernels, rows):
     if rows > 8:  # `tile_out`, its `sg * 8 + row` store and the `_QWEN4_TILED_HC_DOWN_SOURCE` reduction hold eight rows
         raise ValueError(f"the tiled Qwen4 HC projection takes at most 8 rows, got {rows}")
     tiled_down, tiled_up = kernels
     rank, width = down.weight.shape[0], normed.shape[-1] // 4
     dims = lambda k, n, cols, is_down: [("K", k), ("WIDTH", n), ("COLUMNS", cols), ("DOWN", is_down)]
     low_rows = tiled_down(
-        inputs = [mx.pad(normed.reshape(rows, 4 * width), [(0, 16 - rows), (0, 0)]),
+        inputs = [normed.reshape(16, 4 * width),
                   down.weight, down.scales, down.biases, rows],
         template = dims(4 * width, rank, 16, True),
         grid = (256 * (rank // 16), 1, 1), threadgroup = (256, 1, 1),
@@ -3055,12 +3057,13 @@ def _qwen4_fast_hc_plan(module):
             normed, inj_parts, h = norm_inj(
                 inputs = [hidden, branch, weights, n.weight, *constants,
                           *((projection.weight, projection.scales, projection.biases) if inject else (unused,) * 3)],
-                template = [*wide_norm_template, ("FOLD", folded is not None)],
+                template = [*wide_norm_template, ("FOLD", folded is not None), ("PAD_ROWS", rows if use_tiled else 0)],
                 grid = (256, streams, rows), threadgroup = (256, 1, 1),
-                output_shapes = [x.shape, (rows, streams, streams) if inject else (1,), x.shape if folded else (1,)],
+                output_shapes = [(1, 16, x.shape[-1]) if use_tiled else x.shape,
+                                 (rows, streams, streams) if inject else (1,), x.shape if folded else (1,)],
                 output_dtypes = [x.dtype, mx.float32, x.dtype])
             if use_tiled:
-                mixed, injection = _qwen4_tiled_hc_project(normed, inj_parts, d, u, inject, tiled)
+                mixed, injection = _qwen4_tiled_hc_project(normed, inj_parts, d, u, inject, tiled, rows)
             else:
                 down_out = mx.quantized_matmul(
                     normed, d.weight, d.scales, d.biases, transpose = True, group_size = d.group_size, bits = d.bits)
@@ -12873,6 +12876,7 @@ def _lane_module_class(base):
 @functools.cache
 def _lane_verify_class(base):
     native = _verifier_native(base)
+    qwen4 = native.__module__ == "mlx_vlm.models.qwen4_exp.language"
     entry = next(family.entry for family in SPECULATIVE_FAMILIES.values()
                  if getattr(sys.modules.get(family.module), family.forward, None) is native)
 
@@ -12882,9 +12886,13 @@ def _lane_verify_class(base):
         _VERIFY_STATE.lane = bool(getattr(language_model, "_unsloth_lane_verify_scopes", 0)) and not language_model.training
         _VERIFY_STATE.lane_low = (_VERIFY_STATE.lane and isinstance(inputs, mx.array) and inputs.ndim == 2
                                   and _lane_low(language_model, inputs.size))
+        operands = matmul.qwen4_verify_operands.set(
+            qwen4 and _VERIFY_STATE.lane and isinstance(inputs, mx.array) and inputs.ndim == 2
+            and inputs.shape[0] == 1 and 5 <= inputs.shape[1] <= 8)
         try:
             return getattr(base, entry)(self, language_model, *args, **kwargs)
         finally:
+            matmul.qwen4_verify_operands.reset(operands)
             _VERIFY_STATE.lane, _VERIFY_STATE.lane_low = outer, outer_low
 
     def linear(self, p, x):

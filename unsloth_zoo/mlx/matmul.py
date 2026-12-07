@@ -22,6 +22,7 @@ import functools
 import hashlib
 import inspect
 import itertools
+import logging
 import math
 import os
 import struct
@@ -35,6 +36,7 @@ from . import nax
 
 packed_launches = ContextVar("packed_launches", default = None)
 fast_lane_verify = ContextVar("fast_lane_verify", default = False)
+qwen4_verify_operands = ContextVar("qwen4_verify_operands", default = False)
 
 
 def record_packed_launch(kernel, *specialization, verdicts = None, keys = ()):
@@ -2072,11 +2074,83 @@ def _lane_sums_launch(M, K, group_size, dtype, split = False):
                              output_dtypes = [mx.float32, *(dtype,) * (2 * split)])
 
 
+_LANE_FUSED_SUMS = """
+#pragma clang fp contract(off) reassociate(off)
+    const uint g = threadgroup_position_in_grid.x;
+    const uint t = thread_position_in_threadgroup.x;
+    threadgroup T values[ROWS * (GS + 1)];
+    for (uint i = t; i < ROWS * GS; i += 64) {
+        const uint row = i / GS, col = i % GS;
+        values[row * (GS + 1) + col] = x[row * K + g * GS + col];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (t < ROWS) {
+        const threadgroup T* row = values + t * (GS + 1);
+        float first = 0.0f, second = 0.0f;
+        for (uint i = 0; i < GS / 2; ++i) {
+            first += float(row[i]);
+            second += float(row[i + GS / 2]);
+        }
+        const float total = first + second;
+        sums[t * (K / GS) + g] = total;
+        sums_hi[t * (K / GS) + g] = T(total);
+        sums_lo[t * (K / GS) + g] = T(total - float(T(total)));
+    }
+    for (uint i = t; i < GS * ROWS; i += 64) {
+        const uint col = i / ROWS, row = i % ROWS;
+        xt[(g * GS + col) * ROWS + row] = values[row * (GS + 1) + col];
+    }
+"""
+
+
+@functools.cache
+def _lane_fused_sums_launch(rows, width, group, dtype):
+    kernel = mx.fast.metal_kernel(
+        name = "unsloth_lane_fused_sums", input_names = ["x"],
+        output_names = ["sums", "sums_hi", "sums_lo", "xt"], source = _LANE_FUSED_SUMS)
+    shape = rows, width // group
+    return functools.partial(
+        kernel, template = [("T", dtype), ("ROWS", rows), ("K", width), ("GS", group)],
+        grid = (64 * (width // group), 1, 1), threadgroup = (64, 1, 1),
+        output_shapes = [shape, shape, shape, (width, rows)],
+        output_dtypes = [mx.float32, dtype, dtype, dtype])
+
+
+_LANE_FUSED_SUMS_VERDICTS = {}
+
+
+def _lane_fused_operands(x, group):
+    from .inference import _settled, _staged_ready
+
+    key = (*x.shape, group, x.dtype)
+    verdict = _LANE_FUSED_SUMS_VERDICTS.get(key)
+    if verdict is False:
+        return None
+    launch = _lane_fused_sums_launch(*key)
+    if verdict:
+        return launch(inputs = [x])
+    if nax._SCOPED_MOE_TRACE.get():
+        return None
+    _staged_ready()
+    reference = (*_lane_sums_launch(*key, True)(inputs = [x]), _lane_tensor_x(x, 8))
+    mx.eval(*reference)
+    try:
+        result = launch(inputs = [x])
+        verdict = _settled(all(_settled_equal(got, expected) for got, expected in zip(result, reference, strict = True)))
+    except (RuntimeError, ValueError) as error:
+        _unless_failed_buffer(error)
+        verdict = False
+    _LANE_FUSED_SUMS_VERDICTS[key] = verdict
+    if not verdict:
+        logging.getLogger(__name__).warning("the fused lane operands differ from separate preparation; using separate preparation")
+    return result if verdict else reference
+
+
 def _lane_qmm_probe_key():
     generators = (
         lane_qmm, lane_qmm_geometry, _lane_launch, _lane_parts, _lane_tensor_launch.__wrapped__, _lane_simd_launch,
         _lane_simd_kernel.__wrapped__, _lane_simd_layout, _lane_simdgroups, _lane_paired_half,
-        _lane_sums_launch.__wrapped__, _lane_tensor_inputs, _lane_tensor_x,
+        _lane_sums_launch.__wrapped__, _lane_fused_sums_launch.__wrapped__, _lane_fused_operands, _lane_tensor_inputs, _lane_tensor_x,
         _lane_staged_codes, _lane_code_reader, _lane_code_geometry, _lane_code_launch.__wrapped__, _lane_code_recheck.__wrapped__,
         _lane_tensor_short_rows, _lane_tensor_geometry, _lane_tensor_kernel, probe_lane_qmm,
         _lane_operand, _lane_column_tiles, _lane_paired, _lane_tensor_units, _lane_tensor_reader, _lane_tensor_simdgroups,
@@ -2092,12 +2166,18 @@ def _lane_qmm_probe_key():
         (LANE_QMM_MAX_ROWS, _LANE_BITS, _LANE_GROUP_SIZES, _LANE_SIMDGROUPS, _LANE_SIMD_ROWS, _LANE_TILED_DEPTH, _LANE_TENSOR_ROWS,
          _LANE_TENSOR_BITS, _LANE_TENSOR_COLUMNS, _LANE_TENSOR_WIDE,
          _LANE_STAGED_GROUPS, _LANE_DEEP_GROUPS, _LANE_WIDE_COLUMNS, _LANE_STAGED_COLUMNS, _LANE_TENSOR_SHORT_ROWS),
-        _LANE_SUMS_SOURCE, _LANE_SUMS_SPLIT, _LANE_CODE_TILE, _LANE_ADJACENT_CODE_TILE, _LANE_GUARDED_CODE_TILE, _LANE_CODE_RECHECK,
+        _LANE_SUMS_SOURCE, _LANE_SUMS_SPLIT, _LANE_FUSED_SUMS, _LANE_CODE_TILE, _LANE_ADJACENT_CODE_TILE,
+        _LANE_GUARDED_CODE_TILE, _LANE_CODE_RECHECK,
     )
     return "lane_qmm:" + hashlib.sha256(repr((sources, templates)).encode()).hexdigest()[:12]
 
 
 def _lane_tensor_inputs(x, group_size, bits, reader, prepared):
+    rows, width = x.shape
+    if (qwen4_verify_operands.get() and bits == 8 and reader == "bias" and prepared is None
+            and 5 <= rows <= 8 and x.dtype == mx.bfloat16 and width // group_size >= 8
+            and (result := _lane_fused_operands(x, group_size)) is not None):
+        return result[-1], result[:3]
     split = reader == "bias"
     if prepared and prepared[0].shape == (x.shape[0], x.shape[1] // group_size):
         if not split and len(prepared) == 1:

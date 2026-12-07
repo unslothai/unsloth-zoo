@@ -8,6 +8,7 @@ import json
 import math
 import os
 import textwrap
+from contextvars import ContextVar
 from types import FunctionType, SimpleNamespace
 
 import numpy as np
@@ -2265,7 +2266,14 @@ def test_fast_qwen4_hc_tiled_rows(rows, combine, monkeypatch):
     x, branch, weights = [mx.random.normal((1, rows, w)).astype(mx.bfloat16) for w in (8192, 2048, 4)]
     fired, outs = [], []
     project = decode._qwen4_tiled_hc_project
-    monkeypatch.setattr(decode, "_qwen4_tiled_hc_project", lambda *args: fired.append(args[0].shape[1]) or project(*args))
+    def padded_project(*args):
+        normed, rows = args[0], args[-1]
+        assert normed.shape == (1, 16, 8192)
+        assert mx.all(normed[:, rows:] == 0).item()
+        fired.append(rows)
+        return project(*args)
+
+    monkeypatch.setattr(decode, "_qwen4_tiled_hc_project", padded_project)
     monkeypatch.setattr(decode, "_QWEN4_FAST_HC_VERDICTS", {})
     with decode.fused_qwen4_decode(module, _modules = [("mlp_hyper_connection", module)]):
         run = decode._qwen4_fast_hc_plan(module)
@@ -2295,12 +2303,12 @@ def test_fast_qwen4_hc_tiled_rows(rows, combine, monkeypatch):
 @_needs_qwen4
 def test_fast_qwen4_hc_tiled_route_gates(monkeypatch):
     with pytest.raises(ValueError, match = "at most 8 rows"):
-        decode._qwen4_tiled_hc_project(mx.zeros((1, 9, 8192), mx.bfloat16), None, None, None, True, None)
+        decode._qwen4_tiled_hc_project(mx.zeros((1, 16, 8192), mx.bfloat16), None, None, None, True, None, 9)
     if not decode.nax.nax_available():
         pytest.skip("requires Metal tensor units")
     mx.random.seed(812)
     fired, project = [], decode._qwen4_tiled_hc_project
-    monkeypatch.setattr(decode, "_qwen4_tiled_hc_project", lambda *args: fired.append(args[0].shape[1]) or project(*args))
+    monkeypatch.setattr(decode, "_qwen4_tiled_hc_project", lambda *args: fired.append(args[-1]) or project(*args))
     monkeypatch.setattr(decode, "_QWEN4_FAST_HC_VERDICTS", {})
     # One request's widths 4-8 take the tiled route; width 3, nine rows, two requests and other quantizations do not.
     for quant, shapes, tiled in (((8, 64), [(1, n) for n in range(3, 10)] + [(2, 4)], [4, 5, 6, 7, 8]), ((4, 64), [(1, 6)], [])):
@@ -2812,3 +2820,32 @@ def test_padded_row_decode_serves_flash_next_through_its_batch_invariant_forward
     with decode.exact_batch_invariant_decode(model), decode.exact_padded_row_decode(model):
         _equal(step(), stock)
         assert not gathers
+
+
+def test_checked_lane_operands_refuse_a_bad_specialization(monkeypatch):
+    m = decode.matmul
+    monkeypatch.setattr(m, "_LANE_FUSED_SUMS_VERDICTS", {})
+    launch, calls = m._lane_fused_sums_launch, []
+    bad = (7, 64)
+
+    def corrupt(rows, width, group, dtype):
+        kernel = launch(rows, width, group, dtype)
+        def run(**kwargs):
+            calls.append((rows, group))
+            *sums, xt = kernel(**kwargs)
+            return [*sums, xt[:, ::-1] if (rows, group) == bad else xt]
+        return run
+
+    monkeypatch.setattr(m, "_lane_fused_sums_launch", corrupt)
+    for rows, group in ((5, 32), (8, 64), (7, 128), (6, 64), bad):
+        values = mx.random.normal((rows, 1024), key = mx.random.key(753))
+        scale = mx.power(2.0, mx.random.randint(-18, 18, values.shape, key = mx.random.key(754)))
+        x = (values * scale).astype(mx.bfloat16)
+        stock, parts = m._lane_tensor_inputs(x, group, 8, "bias", None)
+        with monkeypatch.context() as patch:
+            patch.setattr(m, "qwen4_verify_operands", ContextVar("qwen4_operands", default = True))
+            for inputs, expected in ((x, (stock, *parts)), (x[::-1], (stock[:, ::-1], *(s[::-1] for s in parts)))):
+                xt, sums = m._lane_tensor_inputs(inputs, group, 8, "bias", None)
+                for a, b in zip((xt, *sums), expected, strict = True):
+                    _equal(a, b)
+        assert calls.count((rows, group)) == (1 if (rows, group) == bad else 2)
