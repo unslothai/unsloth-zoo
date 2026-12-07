@@ -2302,22 +2302,33 @@ def _score_bwd_impl(hidden, weight, bias, targets, mask, score_ids, ref, x, idx,
     p_col = torch.where(write, torch.exp(lp_col), torch.zeros_like(lp_col))
     # Tail log T = log(1 - sum_ids p): d/dz_v = p_v / T - p_v off the ids, -p_v on them. The off-id part rides the
     # vocabulary pass as G += -gt (1 / T - 1) (p_v <= T keeps it <= gt); the id part is written directly, so no
-    # 1 / T sized terms cancel. Rows whose tail underflowed (the ids hold all the mass) get no tail gradient.
+    # 1 / T sized terms cancel. Clamped tails (forward floor) get no tail gradient.
     gt = gt.to(device = device, dtype = sd).unsqueeze(1)
-    gt = torch.where((tail.to(sd).unsqueeze(1) > -69.0) & (write & scored).any(-1, keepdim = True), gt,
-                     torch.zeros_like(gt))
+    tl = tail.to(sd).unsqueeze(1)
+    floor = torch.tensor(math.log(torch.finfo(torch.float32).tiny)).item()
+    live = (tail.float() > floor).unsqueeze(1) & (write & scored).any(-1, keepdim = True)
+    # Below e^-69 the off-id p_v flush to 0 against T: those rows take the pass against lse + log T (p_v / T <= 1)
+    # with G scaled by T, unless p_id / T times G would overflow fp32.
+    shift = live & (tl <= -69.0)
+    G_shift = G * torch.exp(tl) + gt * torch.expm1(tl)
+    live = live & (~shift | (G_shift.abs() * torch.exp(-tl) < 1e38))
+    shift = shift & live
+    gt = torch.where(live, gt, torch.zeros_like(gt))
     # Reference column: -g_other - G expm1(log p_ref) avoids cancellation when p ~ 1.
     g_other = torch.where(is_ref, torch.zeros_like(gall), gall).sum(-1, keepdim = True)
     # Written columns replace the vocabulary pass, so they carry their own tail term: -gt p on score ids, the off-id
-    # gt (1 / T - 1) p on a target that is not one of them.
-    t_col = torch.where(scored, -torch.ones_like(p_col), torch.expm1(-tail.to(sd)).unsqueeze(1))
-    val = torch.where(is_ref, -g_other - G * torch.expm1(lp_ref), g_id - G * torch.exp(lp_col)) + gt * t_col * p_col
+    # gt (p / T - p) on a target that is not one of them.
+    t_col = torch.where(scored, -p_col, torch.exp(lp_col - tl) - p_col)
+    val = torch.where(is_ref, -g_other - G * torch.expm1(lp_ref), g_id - G * torch.exp(lp_col)) + gt * t_col
     chain = inv_t * scale
     dz = val * (chain if d is None else d * chain)
     dz = torch.where(write, dz, torch.zeros_like(dz))
     G_base = G.squeeze(1).float()
+    G_shift = (G * torch.exp(tl) + gt * torch.expm1(tl)).squeeze(1).float()
+    shift = shift.squeeze(1)
     gt = gt.squeeze(1).float()
-    G = G_base - gt * torch.expm1(-tail.float())
+    G = torch.where(shift, G_shift, G_base - gt * torch.expm1(-tail.float()))
+    lse = torch.where(shift, lse + tail.to(lse.dtype), lse)
     row_scale = None
     if compute_dtype == torch.float16 and need_h and not need_w and not need_b:
         # fp16 dz = g * p flushes to 0 for small g or p; rescale rows by a power of two (exact) so max is ~16384.

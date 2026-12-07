@@ -291,9 +291,9 @@ def test_score_tail_gradcheck_float64():
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16])
-@pytest.mark.parametrize("boost", [6.0, 18.0, 30.0])
+@pytest.mark.parametrize("boost", [6.0, 18.0, 30.0, 80.0])
 def test_score_tail_matches_fp64_when_ids_hold_nearly_all_mass(dtype, boost):
-    # A confident row (tail mass 7e-2 .. 3e-12): 1 - sum p of fp32 scores cancels (and a clamp at 1 - 1e-7 drops the
+    # A confident row (tail mass 7e-2 .. 1e-34): 1 - sum p of fp32 scores cancels (and a clamp at 1 - 1e-7 drops the
     # gradient); the op's tail keeps the value and the hidden gradient of a 5% teacher tail term.
     V, H, N, K = 4096, 64, 6, 8
     gen = torch.Generator().manual_seed(0)
@@ -319,6 +319,16 @@ def test_score_tail_matches_fp64_when_ids_hold_nearly_all_mass(dtype, boost):
     assert ((tail.double().cpu() - tail_o.detach()).exp() - 1).abs().max() < tol
     err = (hh.grad.double().cpu() - ho.grad).norm() / ho.grad.norm()
     assert err < (1e-5 if dtype == torch.float32 else 3e-3), err
+
+
+def test_score_tail_gradient_below_e_minus_69():
+    hh = torch.tensor([[1.0]], device = DEV, requires_grad = True)
+    ids = torch.tensor([[0]], device = DEV)
+    _, _, tail = fl.fused_linear_logprobs(hh, torch.tensor([[70.0], [0.0]], device = DEV), ids[:, 0], score_ids = ids,
+                                          return_score_tail = True)
+    tail.sum().backward()
+    torch.testing.assert_close(tail.cpu(), torch.tensor([-70.0]))
+    torch.testing.assert_close(hh.grad.cpu(), torch.tensor([[-70.0]]))
 
 
 def test_score_tail_needs_score_ids():
