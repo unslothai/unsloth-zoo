@@ -1817,6 +1817,30 @@ def test_qwen4_stream_kernels_build_on_tensor_unit_gpus_without_fast_verify_hc(m
 
 @_needs_qwen4
 @_needs_stream
+def test_qwen4_stream_down_picks_row_count_reuse_and_stays_batch_invariant(monkeypatch):
+    mx.random.seed(11)
+    module = _stream_read(mx.bfloat16, lowrank = 256, quant = (4, 64))
+    kernels = decode._qwen4_stream_kernels()
+    seen_rows = []
+    def observed(**kw):
+        seen_rows.append(dict(kw["template"])["ROWS"])
+        return kernels[0](**kw)
+    monkeypatch.setattr(decode, "_qwen4_stream_kernels", lambda: (observed, kernels[1]))
+    monkeypatch.setattr(decode, "_QWEN4_STREAM_VERDICTS", {})
+    plan = decode._qwen4_stream_plan(module, mx.zeros((8,), mx.bfloat16), True)
+    x = mx.random.normal((1, 5, 10240)).astype(mx.bfloat16)
+    branch = (mx.random.normal((1, 5, 2560)) * 8).astype(mx.bfloat16)
+    weights = (mx.random.normal((1, 5, 4)) * 2).astype(mx.bfloat16)
+    singles = [plan(module, x[:, i:i + 1], (branch[:, i:i + 1], weights[:, i:i + 1], x[:, i:i + 1])) for i in range(5)]
+    for rows, expected_reuse in ((1, 1), (2, 2), (3, 2), (4, 4), (5, 4)):
+        seen_rows.clear()
+        got = plan(module, x[:, :rows], (branch[:, :rows], weights[:, :rows], x[:, :rows]))
+        assert seen_rows == [expected_reuse]
+        _assert_same(got, tuple(mx.concatenate([s[j] for s in singles[:rows]], axis = 1) for j in range(3)))
+
+
+@_needs_qwen4
+@_needs_stream
 def test_qwen4_stream_scope_uses_admission_and_keeps_native_fallback(monkeypatch):
     module, target = _stream_read(), qwen4._QWEN4_BATCH_INVARIANT_FORWARD
     x = mx.zeros((1, 1, 10240), mx.bfloat16); expected = target._hyper_connection(module, x)
