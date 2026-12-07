@@ -14,9 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-# Triton 3.6 (torch 2.11, the Kaggle image) miscompiles the split one-row GGUF GEMV on CUDA (T4): Q4_0 / Q8_0 / Q2_K
-# rows came back wrong, so a GGUF model's cached decode generated garbage while prefill was right. The one-row GEMV
-# must use the flat layout there; the multi-row GEMV stays split (flat is the wrong one for it on Triton 3.6).
+# Triton 3.6 miscompiles the split one-row GGUF GEMV on CUDA (T4): it must go flat there, the multi-row GEMV stays split.
 
 import importlib
 import json

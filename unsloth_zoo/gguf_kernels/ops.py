@@ -468,9 +468,7 @@ def _mm_launch_tile(x2, packed, ggml_type, out, bias, counts, M, N, K, E, R, tra
 
 
 def _split_gemv_miscompiled():
-    # Triton < 3.7 (torch 2.11 ships 3.6) miscompiles the split one-row GEMV on CUDA too, not only on gfx1151: on a
-    # T4 Q4_0 / Q4_1 / Q8_0 / Q2_K / Q3_K / TQ2_0 rows came back wrong (rel err 1 to 2.5), so cached decode of a
-    # GGUF model generated garbage while prefill (dequantize + cuBLAS) was right. The flat one-row GEMV is exact there.
+    # Triton < 3.7 miscompiles the split one-row GEMV on CUDA too (T4: wrong Q4_0 / Q8_0 / Q2_K rows, garbage decode).
     try:
         major, minor = (int(v) for v in triton.__version__.split(".")[:2])
     except Exception:
@@ -487,7 +485,7 @@ def _gemv_split(ggml_type, one_row = False):
     from unsloth_zoo.rocm_build import is_rocm_torch
     if is_rocm_torch(torch):
         return False
-    # Only the one-row kernel: the multi-row GEMV is right split and wrong flat on Triton 3.6 (T4).
+    # The multi-row GEMV is the reverse on Triton 3.6: right split, wrong flat.
     return not (one_row and _SPLIT_GEMV_MISCOMPILED)
 
 
