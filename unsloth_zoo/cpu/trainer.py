@@ -454,7 +454,7 @@ def _partial_cpu_gradient_checkpointing(model, training_args, estimate, budget):
     if os.environ.get("UNSLOTH_CPU_PARTIAL_GC", "1").strip().lower() in ("0", "false", "no", "off"):
         return False
     needed, loss, layers, kept_input = estimate
-    if not layers or layers < 2 or budget <= 0:
+    if layers < 2 or budget <= 0:
         return False
     from .loader import _non_reentrant_checkpointing_on
     if not _non_reentrant_checkpointing_on(model):

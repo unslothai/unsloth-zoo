@@ -121,7 +121,8 @@ def test_partial_checkpointing_keeps_loss_and_grads_and_skips_recompute(clean_en
     calls = {"full": [0] * layers, "partial": [0] * layers}
     for name, model in (("full", full), ("partial", partial)):
         for index, layer in enumerate(model.model.layers):
-            layer.register_forward_pre_hook(lambda module, inputs, i = index, n = name: calls[n].__setitem__(i, calls[n][i] + 1))
+            # On the MLP: transformers 5.x keeps the decoder layer's own hooks outside the checkpoint.
+            layer.mlp.register_forward_pre_hook(lambda module, inputs, i = index, n = name: calls[n].__setitem__(i, calls[n][i] + 1))
     ids = torch.randint(0, 256, (2, 64), generator = torch.Generator().manual_seed(1))
     results = []
     for model in (full, partial):
