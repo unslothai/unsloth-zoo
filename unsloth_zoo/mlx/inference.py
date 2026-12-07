@@ -7315,7 +7315,7 @@ def _nax_verified_int8_qmm(key, flat, w, scales, biases, group_size, bits, indic
             return None
         ready = vars(owner).get("_unsloth_repacked_int8_ready")
         bounded = ready is not None and ready[1]
-        routed = repack.repacked_prefill_qmm("int8", group_size, bits = bits, check_finite = ready is not None and not bounded,
+        routed = repack.repacked_prefill_qmm("int8", group_size, bits = bits, check_finite = not bounded,
                                           bounded = bounded)(flat, owner.repacked)
         if ready is not None:
             return routed
