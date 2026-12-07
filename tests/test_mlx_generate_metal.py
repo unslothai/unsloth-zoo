@@ -3175,6 +3175,28 @@ def test_vlm_cache_materialization_reuses_cache_buffers(monkeypatch):
         materializer.close()
 
 
+@metal_only
+def test_vlm_cache_materialization_leaves_deferred_qsa_projections_pending(monkeypatch):
+    from mlx_vlm.models.qwen4_exp.language import BatchQSAKVCache
+    from unsloth_zoo.mlx.generate import _VLMCacheMaterializer
+    from unsloth_zoo.mlx.inference import _PendingQSA, _deferred_qsa_cache_class
+    cache = BatchQSAKVCache([0, 0])
+    cache.update_and_fetch(mx.ones((2, 1, 4, 64)), mx.ones((2, 1, 4, 64)))
+    cache.__class__ = _deferred_qsa_cache_class(BatchQSAKVCache)
+    cache._unsloth_qsa_pending = _PendingQSA(None, [None], [None], None, 0, None)
+    generator = types.SimpleNamespace(_cache_eval_interval = 256, _steps_counter = 0, stream = mx.new_stream(mx.gpu),
+                                      _generation_batch = types.SimpleNamespace(prompt_cache = [cache]))
+    generator.next = lambda: generator.__dict__.update(_steps_counter = 256)
+    clears = []
+    monkeypatch.setattr(mx, "clear_cache", lambda: clears.append(1))
+    mat = _VLMCacheMaterializer(generator)
+    mat.next()
+    assert "_unsloth_qsa_pending" in cache.__dict__ and len(mat.pending) == 4
+    mat.pending = []
+    with mx.stream(mx.cpu):  # a CPU caller keeps its GPU default
+        g0 = mx.default_stream(mx.gpu); mat.close(); assert len(clears) == 1 and mx.default_stream(mx.gpu) == g0
+
+
 @real_mlx_only
 @pytest.mark.parametrize("vlm", [False, True], ids = ["text", "vlm"])
 @pytest.mark.parametrize("scope_name", ["nax_quantized_linear", "dense_prefill_linear", "ane_prefill_mlp"])

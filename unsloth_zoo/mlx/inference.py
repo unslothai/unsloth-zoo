@@ -11209,6 +11209,9 @@ def _dense_simd_fits(layer, x):
     return None
 
 
+_QSA_PENDING_MATERIALIZE_LIMIT = 1024
+
+
 class _PendingQSA(NamedTuple):
     indexer: object
     xs: list
@@ -11337,7 +11340,20 @@ def _deferred_qsa_cache_class(base):
             self.__class__ = base
             setattr(self, "state", value)
 
+        def materializer_state(self):
+            pending = self.__dict__.get("_unsloth_qsa_pending")
+            if pending is None or len(pending.xs) >= _QSA_PENDING_MATERIALIZE_LIMIT:
+                return self.state
+            # Swap to base so base.state bypasses the flushing index_* properties; safe on the generator thread between steps.
+            deferred = self.__class__
+            self.__class__ = base
+            try:
+                return self.state
+            finally:
+                self.__class__ = deferred
+
         ns["state"] = property(state_get, state_set)
+        ns["_unsloth_materializer_state"] = materializer_state
     return type(f"_DeferredQSA{base.__name__}", (base,), ns)
 
 

@@ -3951,6 +3951,28 @@ def _next_vlm_batch(generator):
         _PACKED_DECODE_BYTES.reset(token)
 
 
+_MLX_CACHE_CLEAR_MIN_BYTES = 512 * 1024 * 1024
+_MLX_CACHE_CLEAR_FRACTION = 0.25
+_MLX_MEMORY_PRESSURE_FRACTION = 0.9
+
+
+def _should_clear_mlx_cache() -> bool:
+    import mlx.core as mx
+
+    try:
+        limit = mx.device_info().get("max_recommended_working_set_size", 0)
+        if not limit:
+            return True
+        cache_mem = mx.get_cache_memory()
+        if cache_mem < _MLX_CACHE_CLEAR_MIN_BYTES:
+            return False
+        active_mem = mx.get_active_memory()
+        return (cache_mem > limit * _MLX_CACHE_CLEAR_FRACTION
+                or active_mem + cache_mem > limit * _MLX_MEMORY_PRESSURE_FRACTION)
+    except Exception:
+        return True
+
+
 class _VLMCacheMaterializer:
 
     def __init__(self, generator):
@@ -3976,25 +3998,37 @@ class _VLMCacheMaterializer:
             step = self.generator._steps_counter
             if step != before and step % self.interval == 0:
                 batch = self.generator._generation_batch
-                states = batch.cache_states()
+                prompt_cache = getattr(batch, "prompt_cache", None)
+                if prompt_cache:
+                    states = [
+                        entry._unsloth_materializer_state() if hasattr(type(entry), "_unsloth_materializer_state") else entry.state
+                        for entry in prompt_cache if hasattr(type(entry), "state") or "state" in getattr(entry, "__dict__", ())
+                    ]
+                else:
+                    states = batch.cache_states()
                 # Cache lists and array handles can be updated in place on the next step.
                 self.pending = [copy.copy(value) for _, value in tree_flatten(states) if isinstance(value, mx.array)]
                 if self.pending:
                     mx.async_eval(*self.pending)
         return result
 
-    def drain(self):
-        if self.pending:
-            import mlx.core as mx
-            with mx.stream(self.stream):
+    def drain(self, *, clear_cache: bool = False):
+        if not self.pending and not clear_cache:
+            return
+        import mlx.core as mx
+        from .inference import _on_stream
+        ctx = _on_stream(self.stream) if self.stream is not None else ExitStack()
+        with ctx:
+            if self.pending:
                 # Complete the previous flush before releasing cached buffers.
                 mx.eval(*self.pending)
                 self.pending = []
+            if clear_cache or _should_clear_mlx_cache():
                 mx.clear_cache()
 
     def close(self):
         try:
-            self.drain()
+            self.drain(clear_cache = True)
         finally:
             self.pending = []
             if self.interval:
