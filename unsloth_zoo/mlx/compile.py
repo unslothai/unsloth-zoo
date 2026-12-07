@@ -4910,11 +4910,16 @@ def _install_qwen4_exp_compile_patches():
 
     from .utils import mlx_training_patches_active
 
-    def patched_call(self, indices):
+    def patched_call(self, indices, *args, **kwargs):
+        # Unsloth Studio may serve oMLX's qwen4_exp here, whose table takes column ranges and may be fused: its own.
+        if args or kwargs or getattr(self, "fused", None) is not None:
+            return native(self, indices, *args, **kwargs)
         # A frozen reference model (DPO's ref_model) is in eval mode but traced inside the compiled training step.
         if not (self.training or mlx_training_patches_active()):
             return native(self, indices)
-        return _device_sharded_gather(self, indices)
+        values = _device_sharded_gather(self, indices)
+        scale = getattr(self, "weight_scale", None)
+        return values if scale is None else values * scale
 
     patched_call._unsloth_native = native
     _patch_method(sharded, "__call__", patched_call)

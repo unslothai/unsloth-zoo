@@ -3060,6 +3060,22 @@ def test_qwen4_exp_ngram_table_gathers_on_device_while_training_as_upstream(monk
     with pytest.raises(ValueError, match = "eval"):   # inference keeps upstream's host read
         mx.compile(lambda indices: table(indices))(ids)
 
+    # Unsloth Studio may serve oMLX's qwen4_exp instead, whose table takes column ranges and may be fused.
+    from mlx.utils import tree_flatten
+    calls = []
+    class OMLXTable(language.ShardedEmbedding):
+        def __call__(self, indices, column_ranges=None):
+            calls.append(column_ranges)
+            return native(self, indices)
+    monkeypatch.setattr(language, "ShardedEmbedding", OMLXTable)
+    mc._runtime_patch_primitive_installers()["qwen4_exp_ngram_compile_runtime"]()
+    omlx = OMLXTable(100, 8, 7)
+    omlx.load_weights(list(tree_flatten(table.parameters())))
+    omlx.train()
+    assert mx.array_equal(omlx(ids, ranges), expected) and calls == [ranges]
+    omlx.fused = lambda indices: native(table, indices)
+    assert mx.array_equal(omlx(ids), expected) and calls == [ranges, None]
+
     model = type("Model", (), {"__module__": "mlx_vlm.models.qwen4_exp.qwen4_exp"})()
     model.config = SimpleNamespace(model_type="qwen4_moe", text_config=SimpleNamespace(ple_storage=None))
     assert resolve_training_compile(model, policy=MLXVLMCompilePolicy(mode="best_effort")).enabled
