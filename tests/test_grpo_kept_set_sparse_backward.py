@@ -425,8 +425,18 @@ def test_trainable_head_backward_under_autocast(monkeypatch, head_dtype, autocas
         sparse_calls = rr._GRPO_TRUNCATED_SUPPORT_STATS.get("kept_set_sparse_bwd", 0) - before
         assert sparse_calls == (0 if mode == "dense" else 3)
         assert w.grad.dtype == head_dtype
-        grads[mode] = w.grad.float()
-    torch.testing.assert_close(grads["sparse_full"], grads["dense"], atol = 1e-2, rtol = 1e-2)
+        grads[mode] = (h.grad.float(), w.grad.float())
+        # The same forward with the backward outside autocast: the backward GEMMs ignore an active autocast, so
+        # both gradients match it (dh too, which ran in the autocast dtype before).
+        h2 = hidden.to(head_dtype).requires_grad_(True)
+        w2 = head.to(head_dtype).requires_grad_(True)
+        with torch.autocast("cpu", dtype = autocast_dtype, enabled = autocast_forward):
+            out2 = rr.grpo_chunked_hidden_states_logprobs(h2, w2, index, 3, 0.0, 0.0, 0.0, 0.8, support_top_k = 16)
+        out2.float().sum().backward()
+        torch.testing.assert_close(h.grad, h2.grad, atol = 0, rtol = 0)
+        torch.testing.assert_close(w.grad, w2.grad, atol = 0, rtol = 0)
+    torch.testing.assert_close(grads["sparse_full"][0], grads["dense"][0], atol = 1e-2, rtol = 1e-2)
+    torch.testing.assert_close(grads["sparse_full"][1], grads["dense"][1], atol = 1e-2, rtol = 1e-2)
 
 
 class _NewBytesPeak(torch.utils._python_dispatch.TorchDispatchMode):
@@ -458,7 +468,7 @@ class _NewBytesPeak(torch.utils._python_dispatch.TorchDispatchMode):
         self.live -= self.tracked.pop(key, 0)
 
 
-@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
 def test_trainable_head_peak_not_above_dense(monkeypatch, dtype):
     # A union of ~1/6 of a wide head: W[U] gradient rows go in blocks no larger than the R x (V - |U|) logit
     # gradients the dense backward holds, so the sparse peak stays at the dense one.
@@ -483,3 +493,41 @@ def test_trainable_head_peak_not_above_dense(monkeypatch, dtype):
     # Slack: the float32 copy of the chunk's hidden states.
     assert peaks["sparse"] <= peaks["dense"] + rows * Hw * 4 + 4096, peaks
     torch.testing.assert_close(grads["sparse"], grads["dense"], atol = 1e-2 if dtype == torch.bfloat16 else 1e-5, rtol = 1e-3)
+
+
+class _CountOps(torch.utils._python_dispatch.TorchDispatchMode):
+    def __init__(self):
+        super().__init__()
+        self.counts = {}
+
+    def __torch_dispatch__(self, func, types, args = (), kwargs = None):
+        name = str(func.overloadpacket.__name__)
+        self.counts[name] = self.counts.get(name, 0) + 1
+        return func(*args, **(kwargs or {}))
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16])
+def test_trainable_head_frozen_hidden_short_chunk(monkeypatch, dtype):
+    # Only the head trains (no dh), 2-row chunks under a wide head: few head-gradient blocks,
+    # not one per kept id, and the dense gradient.
+    g = torch.Generator().manual_seed(35)
+    Vw, Hw = 3001, 2048
+    hidden = torch.randn(1, 4, Hw, generator = g).to(dtype)
+    head = (torch.randn(Vw, Hw, generator = g) * 0.05).to(dtype)
+    index = torch.randint(0, Vw, (1, 4), generator = g)
+    monkeypatch.delenv("UNSLOTH_GRPO_KEPT_SET_SPARSE_MAX_DENSITY", raising = False)
+    grads = {}
+    for mode in ("dense", "sparse"):
+        monkeypatch.setenv("UNSLOTH_GRPO_KEPT_SET_SPARSE", "0" if mode == "dense" else "1")
+        w = head.clone().requires_grad_(True)
+        before = rr._GRPO_TRUNCATED_SUPPORT_STATS.get("kept_set_sparse_bwd", 0)
+        out = rr.grpo_kept_set_logprobs(hidden, w, index, chunks = 2, support_top_k = 8)
+        loss = out.float().sum()
+        with _CountOps() as ops:
+            loss.backward()
+        assert rr._GRPO_TRUNCATED_SUPPORT_STATS.get("kept_set_sparse_bwd", 0) - before == (2 if mode == "sparse" else 0)
+        if mode == "sparse":
+            # Per chunk: two CSR scatters (kept mask, z) plus one head-gradient block.
+            assert ops.counts.get("index_put_", 0) <= 2 * 3, ops.counts
+        grads[mode] = w.grad.float()
+    torch.testing.assert_close(grads["sparse"], grads["dense"], atol = 1e-3, rtol = 1e-3)

@@ -386,10 +386,15 @@ def _fp32_frozen_storage_pays():
     An emulated x64 Python on Windows on ARM counts as x86 Windows: the upcast was 15.7% of its GRPO step and float32
     storage 11% faster. Apple Silicon: float32 storage made Qwen3-0.6B LoRA steps faster on an M5 Max (6 threads, A/A
     spread 0.3-1.1%): SFT 0.300 -> 0.288 s (-4.2%), DPO 0.722 -> 0.660 s (-8.7%), GRPO 2 x 16 1.527 -> 1.411 s (-7.6%;
-    the rollouts no longer make their fp32 copy and store bf16 back)."""
+    the rollouts no longer make their fp32 copy and store bf16 back). A native arm64 Python on Windows on ARM has no fast
+    bf16 GEMM either (Cobalt 100: bf16 1.4 vs fp32 50 GFLOPS), so every call upcast: float32 storage made Qwen3-0.6B
+    LoRA steps faster at 2 threads (A/A spread under 1%): SFT 3.68 -> 3.31 s (-10%), DPO 9.42 -> 8.65 s (-8%),
+    GRPO 2 x 16 12.76 -> 8.83 s (-31%)."""
     from .runtime import cpu_machine
     machine = cpu_machine()
     if sys.platform == "darwin" and machine in ("arm64", "aarch64"):
+        return True
+    if sys.platform == "win32" and machine in ("arm64", "aarch64"):
         return True
     if machine not in ("amd64", "x86_64"):
         return False
@@ -1337,8 +1342,8 @@ class FastCPUModel:
         if attn_implementation is not None:
             kwargs["attn_implementation"] = attn_implementation
         # fp32 training of a bf16 checkpoint can keep the frozen projections in bf16 (lossless, half their RAM), at the
-        # cost of an upcast per call. Default where fp32 is the default (no native bf16), except on Windows x86,
-        # AVX-512 Linux x86 and Apple Silicon when the fp32 weights fit in a quarter of the free RAM; UNSLOTH_CPU_FROZEN_BF16=1 / 0 forces
+        # cost of an upcast per call. Default where fp32 is the default (no native bf16), except on Windows (x86 and
+        # ARM), AVX-512 Linux x86 and Apple Silicon when the fp32 weights fit in a quarter of the free RAM; UNSLOTH_CPU_FROZEN_BF16=1 / 0 forces
         # it on / off, =training keeps it whatever the RAM and OS (bf16 for training, fp32 for generation where that pays).
         frozen_env = os.environ.get("UNSLOTH_CPU_FROZEN_BF16", "").strip().lower()
         frozen_wanted = _frozen_bf16_wanted(frozen_env)

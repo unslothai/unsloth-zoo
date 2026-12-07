@@ -709,6 +709,8 @@ _TRITON_GROUPED_MM_AUTO_ROWS = {
 # Linux gfx1151 "many" base GEMMs up to 64 rows/expert on Triton: 21% faster step on Qwen3.8-Flash-Next UD-IQ1_S GGUF
 # LoRA (E 512, ~40 rows/expert), same losses. At E 128 / 256 rows/expert the loop wins (Triton fwd 0.66-0.75x), hence
 # the cap. Other base classes and ROCm archs keep the loop. =1 forces Triton anywhere, =0 keeps torch.
+# ROCm auto also needs a K-major base weight (HF's [E, out, in] stack seen as [E, K, N]): gfx1151 bf16 Triton over the
+# loop was 0.83-2.5x there, 0.11-0.58x on an N-major stack, which a backward dX reads, so the op itself checks too.
 _TRITON_GROUPED_MM_AUTO_ROWS_ROCM = {
     (11, 5): {"lora": -1, "many": 64, "few": 0, "dw": 0, "dw_few": 0},
 }
@@ -807,7 +809,26 @@ def _triton_grouped_mm_wanted(inputs, weight) -> bool:
     E, K, N = weight.shape
     if E == 0 or inputs.shape[1] != K or N == 0:
         return False
+    if _triton_grouped_mm_layout_declines(device, weight):
+        return False
     return _triton_grouped_mm_rows_ok(device, inputs.shape[0], E, K, N)
+
+
+@_assume_constant_result
+def _triton_grouped_mm_needs_k_major(index):
+    """ROCm auto mode: base-sized GEMMs take Triton only on a K-major weight (see _TRITON_GROUPED_MM_AUTO_ROWS_ROCM).
+    Forced (=1) and NVIDIA keep any layout."""
+    mode = (os.environ.get("UNSLOTH_MOE_GROUPED_TRITON") or "auto").strip().lower()
+    return mode == "auto" and not _GROUPED_MM_TRITON_STANDIN and is_rocm_torch(torch)
+
+
+def _triton_grouped_mm_layout_declines(device, weight):
+    """True when the ROCm layout rule keeps this base-sized GEMM on the loop (LoRA-sized GEMMs are not gated)."""
+    E, K, N = weight.shape
+    if _triton_grouped_mm_kind(K, N, E) == "lora" or not _triton_grouped_mm_needs_k_major(device.index):
+        return False
+    # is_contiguous, not a stride compare: traced dynamic-shape backward graphs then see a plain bool.
+    return not weight.transpose(-2, -1).is_contiguous()
 
 
 def _triton_grouped_mm_rows_ok(device, M, E, K, N):
@@ -823,8 +844,21 @@ def _grouped_mm_triton_impl(inputs, weight, offsets):
     from unsloth_zoo.temporary_patches import moe_grouped_fp16 as mg
     if not mg.triton_grouped_available(inputs.device):
         mg.GENERIC_CALLS["fallback"] += 1
-        return _grouped_mm_eager(inputs, weight, offsets).contiguous()
+        return _grouped_mm_eager_all_rows(inputs, weight, offsets)
+    if _triton_grouped_mm_layout_declines(inputs.device, weight) and not _cuda_capturing(inputs.device):
+        # Inside the opaque op so traced graphs never branch on it; a capture keeps the kernel (the loop syncs).
+        return _grouped_mm_eager_all_rows(inputs, weight, offsets)
     return mg.generic_grouped_mm(inputs, weight, offsets)
+
+
+def _grouped_mm_eager_all_rows(inputs, weight, offsets):
+    # The per-expert loop stops at offsets[-1]; the op promises M rows (a dX of fewer rows fails autograd's check).
+    # Autocast off: the op promises inputs' dtype, as the Triton kernel returns.
+    with torch.autocast(device_type = inputs.device.type, enabled = False):
+        out = _grouped_mm_eager(inputs, weight, offsets)
+        if out.shape[0] != inputs.shape[0]:
+            out = torch.cat((out, out.new_zeros((inputs.shape[0] - out.shape[0], out.shape[1]))))
+    return out.contiguous()
 
 
 def _grouped_mm_triton_wgrad_impl(inputs, grad, offsets):
@@ -1909,6 +1943,10 @@ def _slice_takes_triton(inputs, weight, plan):
         and _triton_grouped_mm_rows_ok(inputs.device, plan.num_rows, plan.num_experts, K, N)
     ):
         return False
+    # Same ROCm layout rule as _grouped_mm_triton_impl; when traced, the slice op's body applies it.
+    if _triton_grouped_mm_layout_declines(inputs.device, weight) and not torch.compiler.is_compiling() \
+            and not _cuda_capturing(inputs.device):
+        return False
     from unsloth_zoo.temporary_patches import moe_grouped_fp16 as mg
     return mg.triton_grouped_available(inputs.device)
 
@@ -1916,11 +1954,47 @@ def _slice_takes_triton(inputs, weight, plan):
 def _grouped_mm_slice(inputs, weight, offsets, plan):
     """Grouped matmul for a slice of a planned problem; the Triton choice and tiles follow the whole (rows, experts) problem so each slice's result matches it."""
     if _slice_takes_triton(inputs, weight, plan):
+        if torch.compiler.is_compiling() and _GROUPED_MM_SLICE_TRITON_OP is not None:
+            return _GROUPED_MM_SLICE_TRITON_OP(inputs, weight, offsets, plan.num_rows, plan.num_experts)
         from unsloth_zoo.temporary_patches import moe_grouped_fp16 as mg
         return mg.generic_grouped_mm(
             inputs.contiguous(), weight, offsets, config_rows = (plan.num_rows, plan.num_experts),
         )
     return _grouped_mm_eager(inputs, weight, offsets)
+
+
+def _grouped_mm_slice_triton_impl(inputs, weight, offsets, num_rows, num_experts):
+    if _triton_grouped_mm_layout_declines(inputs.device, weight) and not _cuda_capturing(inputs.device):
+        return _grouped_mm_eager_all_rows(inputs, weight, offsets)
+    from unsloth_zoo.temporary_patches import moe_grouped_fp16 as mg
+    return mg.generic_grouped_mm(inputs.contiguous(), weight, offsets, config_rows = (num_rows, num_experts))
+
+
+def _register_grouped_mm_slice_triton_op():
+    """_grouped_mm_slice's Triton branch as an opaque traced op; no autograd formula, as _GroupedMMSelectiveRecompute runs it under no_grad."""
+    if not hasattr(torch, "library") or not hasattr(torch.library, "custom_op"):
+        return None
+    try:
+        return torch.ops.unsloth_zoo.grouped_mm_slice_triton.default
+    except (AttributeError, RuntimeError):
+        pass
+    try:
+        @torch.library.custom_op("unsloth_zoo::grouped_mm_slice_triton", mutates_args = ())
+        def grouped_mm_slice_triton(
+            inputs: torch.Tensor, weight: torch.Tensor, offsets: torch.Tensor, num_rows: int, num_experts: int,
+        ) -> torch.Tensor:
+            return _grouped_mm_slice_triton_impl(inputs, weight, offsets, num_rows, num_experts)
+
+        @grouped_mm_slice_triton.register_fake
+        def _(inputs, weight, offsets, num_rows, num_experts):
+            return inputs.new_empty((inputs.shape[0], weight.shape[-1]))
+
+        return torch.ops.unsloth_zoo.grouped_mm_slice_triton.default
+    except Exception:
+        return None
+
+
+_GROUPED_MM_SLICE_TRITON_OP = _register_grouped_mm_slice_triton_op()
 
 
 def _slice_reads_views(inputs, weight, plan):
@@ -2021,18 +2095,21 @@ def _mxfp4_default_max_rows(capability):
 
 @_assume_constant_result
 def _mxfp4_auto_max_rows(device):
-    """Capability cutoff, constant under torch.compile: tracing the capability cache lookup guards on the dict, which
-    _triton_grouped_mm_max_rows then fills mid-trace (same-frame guard failure, or a recompile on the next call)."""
+    """Cutoff for an indexed CUDA device; constant under torch.compile, as the capability dict fills mid-trace."""
     if is_rocm_torch(torch):
         return 192
-    index = torch.cuda.current_device() if device.index is None else device.index
-    return _mxfp4_default_max_rows(_triton_grouped_mm_capability(index))
+    return _mxfp4_default_max_rows(_triton_grouped_mm_capability(device.index))
 
 
 def _mxfp4_fused_max_rows(device):
     value = os.environ.get("UNSLOTH_MXFP4_FUSED_MAX_ROWS")
     if value is not None:
         return int(value)
+    if device.type != "cuda":
+        return 192
+    if device.index is None:
+        # Resolved outside the constant call: traced, current_device() is guarded, so a device switch recompiles.
+        device = torch.device("cuda", torch.cuda.current_device())
     return _mxfp4_auto_max_rows(device)
 
 

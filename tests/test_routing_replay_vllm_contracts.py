@@ -265,11 +265,11 @@ def test_recompute_records_layer_inputs_when_checkpointing_is_enabled_after_inst
         seen.append(_owner(function))
         return function(*args, **kwargs)
 
-    rr._STATE.layer_inputs.clear()
+    rr._STATE.layer_input = None
     x = torch.ones(1, 3, 32)
     rr._RecordingCheckpoint(checkpoint, 0)(functools.partial(torch.nn.Identity.forward, layer), x)
     assert seen == [layer]
-    assert rr._STATE.layer_inputs[0].tolist() == [x.data_ptr()]
+    assert rr._STATE.layer_input.tolist() == [x.data_ptr()]
 
 
 def test_replayssm_yields_to_routing_replay_on_vllm_031():

@@ -83,33 +83,72 @@ def test_default_table():
         assert mu._mxfp4_default_max_rows(capability) == 192
 
 
-@pytest.fixture
-def cold_sm120(monkeypatch):
-    """Real capability cache, cleared: a cold torch.compile runs the lookup itself."""
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda index = None: (12, 0))
-    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
-    monkeypatch.setattr(mg, "mxfp4_grouped_mm_available", lambda device = None: True)
-    monkeypatch.setattr(mu, "is_rocm_torch", lambda torch_module = None: False)
-    for name in (
-        "UNSLOTH_MXFP4_FUSED_GEMM", "UNSLOTH_MXFP4_FUSED_MAX_ROWS", "UNSLOTH_MOE_GROUPED_TRITON",
-        "UNSLOTH_DISABLE_MOE_TRITON", "UNSLOTH_MOE_GROUPED_TRITON_MAX_ROWS",
-    ):
-        monkeypatch.delenv(name, raising = False)
-    monkeypatch.setattr(mu, "_TRITON_GROUPED_MM_CAPABILITY", {})
-    monkeypatch.setattr(mu, "_TRITON_GROUPED_MM_POLICY", {})
-    torch._dynamo.reset()
-    yield types.SimpleNamespace(device = torch.device("cuda", 0), shape = (E, 64, 2, 16))
-    torch._dynamo.reset()
-
-
-_SAME_FRAME = """
+# Fakes CUDA, Triton and the probe, never the lookups under test; keep the probe eager (traced, it breaks the graph).
+_FAKE_SM120 = """
 import types, torch
 import unsloth_zoo.mxfp4_gemm as mg
 import unsloth_zoo.temporary_patches.moe_utils as mu
-torch.cuda.get_device_capability = lambda index = None: (12, 0)
-torch.cuda.current_device = lambda: 0
-mu.is_rocm_torch = lambda torch_module = None: False
-mg.mxfp4_grouped_mm_available = lambda device = None: True
+STATE = {"device": 0, "probes": 0}
+CAPABILITY = {0: (12, 0), 1: (9, 0)}
+
+
+def capability(index = None):
+    index = getattr(index, "index", index)
+    return CAPABILITY[STATE["device"] if index is None else index]
+
+def eager_probe(device):
+    STATE["probes"] += 1
+    t = torch.randn(4, generator = torch.Generator(device = "cpu").manual_seed(0))
+    return bool(torch.allclose(t, t, atol = float(t.abs().max().item())))
+
+# CUDA present only as mxfp4_gemm sees it: a global torch.cuda.is_available() makes dynamo save the CUDA RNG state.
+fake_cuda = types.SimpleNamespace(**vars(torch.cuda))
+fake_cuda.is_available = lambda: True
+fake_cuda.current_device = lambda: STATE["device"]
+fake_cuda.get_device_capability = capability
+fake_torch = types.SimpleNamespace(**vars(torch))
+fake_torch.cuda = fake_cuda
+fake_torch.autocast = lambda device_type, enabled = True: torch.autocast("cpu", enabled = enabled)
+
+for module, name, value in (
+    (mg, "torch", fake_torch),
+    (torch.cuda, "get_device_capability", capability),
+    (torch.cuda, "current_device", lambda: STATE["device"]),
+    (mu, "is_rocm_torch", lambda torch_module = None: False),
+    (mg, "is_rocm_torch", lambda torch_module = None: False),
+    (mg, "_HAS_TRITON", True),
+    (mg, "_triton_too_old", lambda: False),
+    (mg, "_triton_lowers_dot", lambda capability, version: True),
+    (mg, "_probe", eager_probe),
+    (mg, "_AVAILABLE", {}),
+    (mu, "_TRITON_GROUPED_MM_CAPABILITY", {}),
+    (mu, "_TRITON_GROUPED_MM_POLICY", {}),
+):
+    PATCH(module, name, value)
+"""
+
+_ENV = (
+    "UNSLOTH_MXFP4_FUSED_GEMM", "UNSLOTH_MXFP4_FUSED_MAX_ROWS", "UNSLOTH_MOE_GROUPED_TRITON",
+    "UNSLOTH_DISABLE_MOE_TRITON", "UNSLOTH_MOE_GROUPED_TRITON_MAX_ROWS",
+)
+
+
+@pytest.fixture
+def cold_sm120(monkeypatch):
+    for name in _ENV:
+        monkeypatch.delenv(name, raising = False)
+    scope = {"PATCH": monkeypatch.setattr}
+    exec(_FAKE_SM120, scope)
+    torch._dynamo.reset()
+    yield types.SimpleNamespace(
+        param = types.SimpleNamespace(device = torch.device("cuda", 0), shape = (E, 64, 2, 16)), state = scope["STATE"],
+    )
+    torch._dynamo.reset()
+
+
+_SAME_FRAME = _FAKE_SM120.replace("    PATCH(module, name, value)", "    setattr(module, name, value)") + """
+import sys
+rows = int(sys.argv[1])
 param = types.SimpleNamespace(device = torch.device("cuda", 0), shape = (32, 64, 2, 16))
 
 @torch.compiler.disable
@@ -118,27 +157,41 @@ def probe():
 
 def step(x):
     y = x + 1
-    use_fused = mu._mxfp4_fused_enabled(param, torch.bfloat16, 768 * 32)
+    use_fused = mu._mxfp4_fused_enabled(param, torch.bfloat16, rows * 32)
     limit = mu._triton_grouped_mm_max_rows(0, "lora")
     probe()
     return y * (2 if use_fused else 3) + limit
 
+frames = []
+
+def backend(gm, example_inputs):
+    frames.append(gm)
+    return gm.forward
+
 x = torch.randn(4)
-got = torch.compile(step)(x)
+compiled = torch.compile(step, backend = backend)
+got = compiled(x)
+first = len(frames)
+assert first == 2, f"{first} frames: only probe() may break the graph, the lookups must not"
+assert torch.equal(compiled(x), got)
+assert len(frames) == first, f"recompiled on call 2: {first} -> {len(frames)} frames"
 assert torch.equal(got, step(x))
 print("OK")
 """
 
 
-def test_cold_compile_with_lora_limit_same_frame():
-    # Fresh interpreter: cold capability cache, cutoff + LoRA limit in one frame before a graph break.
+@pytest.mark.parametrize("rows", [256, 768])
+def test_cold_compile_with_lora_limit_same_frame(rows):
+    # Fresh interpreter so the module-level caches start cold.
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     env = dict(os.environ, CUDA_VISIBLE_DEVICES = "", UNSLOTH_IS_PRESENT = "1")
-    for name in (
-        "UNSLOTH_MXFP4_FUSED_GEMM", "UNSLOTH_MXFP4_FUSED_MAX_ROWS", "UNSLOTH_MOE_GROUPED_TRITON",
-        "UNSLOTH_DISABLE_MOE_TRITON", "UNSLOTH_MOE_GROUPED_TRITON_MAX_ROWS", "UNSLOTH_COMPILE_DISABLE",
-    ):
+    env["PYTHONPATH"] = root + os.pathsep + env.get("PYTHONPATH", "")
+    for name in _ENV + ("UNSLOTH_COMPILE_DISABLE",):
         env.pop(name, None)
-    result = subprocess.run([sys.executable, "-c", _SAME_FRAME], env = env, capture_output = True, text = True, timeout = 600)
+    result = subprocess.run(
+        [sys.executable, "-c", _SAME_FRAME, str(rows)], env = env, cwd = root, capture_output = True, text = True,
+        timeout = 600,
+    )
     assert result.returncode == 0 and "OK" in result.stdout, result.stderr[-3000:]
 
 
@@ -152,14 +205,38 @@ def test_cold_compile_does_not_recompile(cold_sm120, rows, dynamic):
         return gm.forward
 
     def step(x):
-        return x * 2 if mu._mxfp4_fused_enabled(cold_sm120, torch.bfloat16, rows * E) else x * 3
+        return x * 2 if mu._mxfp4_fused_enabled(cold_sm120.param, torch.bfloat16, rows * E) else x * 3
 
     compiled = torch.compile(step, backend = backend, fullgraph = True, dynamic = dynamic)
     x = torch.randn(4)
     assert torch.equal(compiled(x), x * (2 if rows < 768 else 3))
     assert torch.equal(compiled(x), x * (2 if rows < 768 else 3))
     assert len(frames) == 1
+    assert cold_sm120.state["probes"] == (1 if rows < 768 else 0)
 
 
 def test_unindexed_device_uses_current_device(cold_sm120):
     assert mu._mxfp4_fused_max_rows(torch.device("cuda")) == mu._mxfp4_fused_max_rows(torch.device("cuda", 0)) == 768
+    cold_sm120.state["device"] = 1
+    assert mu._mxfp4_fused_max_rows(torch.device("cuda")) == 192
+
+
+def test_unindexed_device_switch_recompiles(cold_sm120):
+    compiled = torch.compile(lambda t: t + mu._mxfp4_fused_max_rows(torch.device("cuda")), fullgraph = True)
+    x = torch.zeros(1)
+    assert compiled(x).item() == 768
+    cold_sm120.state["device"] = 1
+    assert compiled(x).item() == 192
+
+
+@pytest.mark.parametrize("device", ["cpu", "meta", "mps"])
+def test_non_cuda_device_keeps_192_without_cuda(monkeypatch, device):
+    monkeypatch.delenv("UNSLOTH_MXFP4_FUSED_MAX_ROWS", raising = False)
+    monkeypatch.setattr(mu, "is_rocm_torch", lambda torch_module = None: False)
+
+    def no_cuda(*args, **kwargs):
+        raise RuntimeError("No CUDA GPUs are available")
+
+    monkeypatch.setattr(torch.cuda, "current_device", no_cuda)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", no_cuda)
+    assert mu._mxfp4_fused_max_rows(torch.device(device)) == 192
