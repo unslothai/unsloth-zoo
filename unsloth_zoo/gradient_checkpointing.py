@@ -28,6 +28,7 @@ import collections
 import heapq
 import threading
 import weakref
+from torch.multiprocessing.reductions import StorageWeakRef
 from .utils import _get_dtype, Version, is_distributed
 from .saved_attention import (
     new_saved_attention_frame,
@@ -1829,6 +1830,21 @@ def _allocated_slots(slots):
 pass
 
 
+def _drop_grown_gpu_slots(slots):
+    """Drop slots grown past the initial size (resize_ never shrinks a storage); the factory re-creates them."""
+    if not isinstance(slots, _PerDeviceSlots):
+        for buffer in _allocated_slots(slots):
+            if hasattr(buffer, "resize_"): buffer.resize_(INITIAL_GPU_BUFFER_SIZE)
+        return
+    grown = [index for index in range(len(slots)) if (buffer := list.__getitem__(slots, index)) is not None
+             and _storage_bytes(buffer) > INITIAL_GPU_BUFFER_SIZE * buffer.element_size()]
+    # Side-stream copies may still read a slot: finish them before its memory can be reused.
+    if grown: _synchronize_used_devices()
+    for index in grown:
+        list.__setitem__(slots, index, None)
+pass
+
+
 def _free_gpu_buffers_b():
     """Release buffer B on every device that has one and turn double buffering off."""
     global GPU_BUFFERS_B
@@ -2158,6 +2174,9 @@ class UnslothCheckpointFunction(torch.autograd.Function):
         # that never takes the offload branch below.
         ctx._saved_metadata = (None, None, None, None, None, None, None,)
         use_gpu_buffer = False
+        # A checkpoint nested in a recompute must not offload: the outer recompute input views GPU_BUFFERS,
+        # which this offload would resize and its backward overwrite; it would also restart OFFLOAD_GENERATION.
+        nested_in_recompute = in_gradient_checkpoint_recompute()
 
         for i, arg in enumerate(args):
             if torch.is_tensor(arg):
@@ -2174,7 +2193,7 @@ class UnslothCheckpointFunction(torch.autograd.Function):
                 # positionally by _bind_checkpoint_kwargs.
                 if arg.requires_grad: ctx._requires_gradient = True
 
-                if i == 0 and arg.requires_grad:
+                if i == 0 and arg.requires_grad and not nested_in_recompute:
                     global FIRST_PASS
                     global LAST_GC_INDEX
                     if FIRST_PASS:
@@ -2301,11 +2320,9 @@ class UnslothCheckpointFunction(torch.autograd.Function):
                         ctx._saved_metadata = (new_size, shape, CPU_INDEX, device_index, MAIN_STREAM, EXTRA_STREAM, buffer_slot,)
                         ctx._saved_dtype = arg.dtype
                         ctx._store_dtype = store_dtype
-                        # Prefetch only follows records made by a top level forward of this graph.
-                        ctx._offload_generation = None if in_gradient_checkpoint_recompute() else OFFLOAD_GENERATION
+                        ctx._offload_generation = OFFLOAD_GENERATION
                         while len(OFFLOAD_SLOT_META) <= CPU_INDEX: OFFLOAD_SLOT_META.append(None)
-                        OFFLOAD_SLOT_META[CPU_INDEX] = None if ctx._offload_generation is None else \
-                            (OFFLOAD_GENERATION, device_index, buffer_slot, new_size, shape, store_dtype)
+                        OFFLOAD_SLOT_META[CPU_INDEX] = (OFFLOAD_GENERATION, device_index, buffer_slot, new_size, shape, store_dtype)
                         ctx._cpu_slot = lease
                         CPU_INDEX += 1
                         tensor_inputs.append(None)
@@ -2533,7 +2550,8 @@ pass
 
 def _new_offload_stats():
     stats = {"pinned": 0, "pageable": 0, "kept": 0, "prefetched": 0, "prefetch_hits": 0, "forwards": 0,
-             "offloaded": 0, "offloaded_bytes": 0, "restored": 0, "restored_bytes": 0, "prefetched_bytes": 0}
+             "offloaded": 0, "offloaded_bytes": 0, "restored": 0, "restored_bytes": 0, "prefetched_bytes": 0,
+             "shared": 0, "shared_bytes": 0}
     for reason in ("small", "expanded", "unified"):
         stats["kept_" + reason] = 0
         stats["kept_" + reason + "_bytes"] = 0
@@ -2549,23 +2567,63 @@ def _release_keepalive(entry, stream = None):
 pass
 
 
+def _offload_share_enabled():
+    """UNSLOTH_GC_OFFLOAD_SHARE=0: copy every saved tensor to the host, also one an earlier checkpoint of the same
+    forward already copied."""
+    return os.environ.get("UNSLOTH_GC_OFFLOAD_SHARE", "1").strip().lower() not in ("0", "false", "no", "off")
+pass
+
+
 class _ForwardOrder(list):
     """Weak refs to one forward's records in pack order. Records hold their own order, so the offloader keeps only
     the newest and an abandoned forward's metadata dies with its records."""
-    __slots__ = ("forward_id", "backward_started", "counted", "__weakref__")
+    __slots__ = ("forward_id", "backward_started", "counted", "host_copies", "__weakref__")
 
     def __init__(self, forward_id = 0):
         super().__init__()
         self.forward_id = forward_id
         self.backward_started = False
         self.counted = False
+        self.host_copies = {}  # _host_copy_key -> (StorageWeakRef, weakref to the record holding the host copy)
+pass
+
+
+def _saved_version(x):
+    # None for tensors without a version counter (inference tensors, some subclasses).
+    try:
+        return x._version
+    except Exception:
+        return None
+pass
+
+
+def _saved_version_error(x, version):
+    if version is None: return None
+    try:
+        current = x._version
+    except Exception:
+        return None
+    if current == version: return None
+    return (
+        "one of the variables needed for gradient computation has been modified by an inplace operation: "
+        f"[{x.dtype} {list(x.shape)}] is at version {current}; expected version {version} instead. "
+        "Hint: a tensor saved by Unsloth's offloaded gradient checkpointing was modified in place "
+        "after the forward pass, so backward would use the new values."
+    )
+pass
+
+
+def _check_saved_version(x, version):
+    error = _saved_version_error(x, version)
+    if error is not None: raise RuntimeError(error)
 pass
 
 
 class _OffloadedActivation:
     """One saved activation: a host copy (`copied` marks the D2H), or still a device tensor."""
     __slots__ = ("device", "host", "copied", "device_tensor", "ready", "ready_stream", "index", "pinned_bytes",
-                 "unpacked", "group", "keepalive", "order", "nbytes", "__weakref__")
+                 "unpacked", "group", "keepalive", "order", "nbytes", "version", "version_error", "shares",
+                 "shareable", "__weakref__")
 
     def __init__(self, device, index, order = None):
         self.order         = order
@@ -2581,6 +2639,10 @@ class _OffloadedActivation:
         self.unpacked      = False
         self.group         = 0     # which hooks() entry (checkpoint call) packed it
         self.keepalive     = None  # its inflight entry: [source, copied, packing stream]
+        self.version       = None  # device_tensor's version when kept by reference (stream mode keep-last)
+        self.version_error = None  # set if it was modified in place before its deferred host copy
+        self.shares        = None  # the record whose host copy this one reads (kept alive with its pinned block)
+        self.shareable     = True  # False for a parameter: its host copy is never reused
 
     def __del__(self):
         try:
@@ -2608,6 +2670,10 @@ class NonReentrantActivationOffloader:
 
     Saved tensors under UNSLOTH_GC_OFFLOAD_MIN_BYTES (default 0, off) and expanded views stay on
     the device. Prefetch and keep-last stay inside the forward a record belongs to.
+
+    A tensor several checkpoints of one forward save (cross-attention states, encoder outputs, a KV
+    shared by later layers) is copied to the host once; the later records read that copy
+    (UNSLOTH_GC_OFFLOAD_SHARE=0 copies it for every checkpoint).
     """
     def __init__(self, stream_mode = None):
         if stream_mode is None:
@@ -2730,12 +2796,55 @@ class NonReentrantActivationOffloader:
 
     def _to_host(self, record, x):
         nbytes = x.numel() * x.element_size()
+        key = self._host_copy_key(x) if record.shareable else None
+        if key is not None and self._share_host_copy(record, key, nbytes): return
         if PINNED_MEMORY_AVAILABLE and not _pinned_memory_disabled():
             with _PINNED_LOCK:  # held through allocation: no double-spent headroom
-                if _reserve_pinned(nbytes) and self._to_pinned(record, x, nbytes): return
+                if _reserve_pinned(nbytes) and self._to_pinned(record, x, nbytes):
+                    self._remember_host_copy(record, key, x)
+                    return
         record.host = self._host_copy(x, non_blocking = False)
         self.stats["pageable"] += 1
         self._count_offload(nbytes)
+        self._remember_host_copy(record, key, x)
+    pass
+
+    def _host_copy_key(self, x):
+        """Identity of x's bytes in this forward, or None (sharing off, no version counter or storage)."""
+        if not _offload_share_enabled(): return None
+        try:
+            ref = StorageWeakRef(x.untyped_storage())
+            # Lazy conj / neg views alias the same bytes with other values.
+            return (
+                ref.cdata, x.data_ptr(), x.storage_offset(), tuple(x.shape), tuple(x.stride()), x.dtype, x._version,
+                x.is_conj(), x.is_neg(),
+            ), ref
+        except Exception:
+            return None
+    pass
+
+    def _share_host_copy(self, record, key, nbytes):
+        """Reuse an earlier record's host copy of the same bytes; False when there is none to reuse."""
+        key, _ = key
+        order = record.order if record.order is not None else self.order
+        entry = order.host_copies.get(key)
+        if entry is None: return False
+        ref, holder = entry[0], entry[1]()
+        # A dead storage cannot share its address while `ref` holds it, so a live match is the same bytes.
+        if holder is None or holder.host is None or ref.expired() or holder.device != record.device:
+            order.host_copies.pop(key, None)
+            return False
+        record.host, record.copied, record.shares = holder.host, holder.copied, holder
+        self.stats["shared"] += 1
+        self.stats["shared_bytes"] += nbytes
+        return True
+    pass
+
+    def _remember_host_copy(self, record, key, x):
+        if key is None or record.host is None: return
+        key, ref = key
+        order = record.order if record.order is not None else self.order
+        order.host_copies[key] = (ref, weakref.ref(record))
     pass
 
     def _count_offload(self, nbytes):
@@ -2800,17 +2909,20 @@ class NonReentrantActivationOffloader:
     pass
 
     def pack(self, x):
+        # Kept by reference: the third item is its version, checked in unpack as torch's SavedVariable does.
         if not x.requires_grad:
-            return None, x
+            return None, x, _saved_version(x)
         if self._on_host(x):
             # Detached like the keep branches below: a CPU op saving its own output would hold itself.
-            return None, x.detach()
+            x = x.detach()
+            return None, x, _saved_version(x)
         # Traced: offload as before (the budget check reads allocator state).
         if self.keep_on_device and x.device.index in self.keep_on_device and not _is_compiling():
             nbytes = x.numel() * x.element_size()
             if _keeps_on_device(x.device.index, nbytes):
                 self._keep("unified", nbytes)
-                return None, x.detach()
+                x = x.detach()
+                return None, x, _saved_version(x)
         if _is_compiling():
             # Traced: no size or storage checks, which would add guards on symbolic shapes.
             return x.device, x.to("cpu", non_blocking = True)
@@ -2819,7 +2931,8 @@ class NonReentrantActivationOffloader:
         if reason is not None:
             self._keep(reason, nbytes)
             # Detached: an op that saves its own output would otherwise hold itself through its grad_fn.
-            return None, x.detach()
+            x = x.detach()
+            return None, x, _saved_version(x)
         if not self._streamable(x):
             self._count_offload(nbytes)
             # The third item marks an eager copy, so unpack counts its restore.
@@ -2828,14 +2941,20 @@ class NonReentrantActivationOffloader:
         record = _OffloadedActivation(x.device, len(order), order)
         record.group = self.group
         record.nbytes = nbytes
+        # Read before the detach below: FSDP2 frees and refills a parameter's storage without a version bump.
+        record.shareable = not isinstance(x, torch.nn.Parameter)
         order.append(weakref.ref(record))
         x = x.detach()
         if self.stream_mode and self.keep_last > 0:
             record.device_tensor = x
+            record.version = _saved_version(x)
             self.stats["kept"] += 1
             if record.index >= self.keep_last:
                 older = order[record.index - self.keep_last]()
                 if older is not None and older.host is None and older.device_tensor is not None:
+                    # Copied now, not at its own pack: a change made in between is raised at unpack.
+                    older.version_error = _saved_version_error(older.device_tensor, older.version)
+                    older.version = None
                     self._to_host(older, older.device_tensor)
                     older.device_tensor = None
                     self.stats["kept"] -= 1
@@ -2896,7 +3015,9 @@ class NonReentrantActivationOffloader:
     def unpack(self, packed):
         if type(packed) is tuple:
             device, x = packed[0], packed[1]
-            if device is None: return x
+            if device is None:
+                if len(packed) == 3: _check_saved_version(x, packed[2])
+                return x
             if len(packed) == 3: self._count_restore(packed[2])
             return x.to(device, non_blocking = True)
         record = packed
@@ -2904,11 +3025,14 @@ class NonReentrantActivationOffloader:
         if order is None: order = self.order
         if not order.backward_started: self._drain()
         order.backward_started = True
+        if record.version_error is not None: raise RuntimeError(record.version_error)
         record.unpacked = True
         device_index = record.device.index
         compute = self._current_stream(device_index)
         if record.device_tensor is not None:
             x = record.device_tensor
+            # Still the forward's tensor (a prefetched reload has no version to check).
+            if record.ready is None: _check_saved_version(x, record.version)
             if record.ready is not None:
                 compute.wait_event(record.ready)
                 # Consumed on another stream than it was allocated on: its free must wait for this one.
@@ -3206,17 +3330,27 @@ def reset_unsloth_gradient_checkpointing_buffers():
         return
 
     _release_pool_pinned(INITIAL_CPU_BUFFER_COUNT)
-    # Reset CPU buffers to initial size; free any added during training
+    # resize_ never shrinks a storage: replace grown slots so their blocks are freed.
+    dropped_pinned = False
     for i in range(len(CPU_BUFFERS)):
-        if i < INITIAL_CPU_BUFFER_COUNT:
-            if CPU_BUFFERS[i] is not None and hasattr(CPU_BUFFERS[i], "resize_"):
-                CPU_BUFFERS[i].resize_(INITIAL_CPU_BUFFER_SIZE)
+        buffer = CPU_BUFFERS[i]
+        if i < INITIAL_CPU_BUFFER_COUNT and buffer is not None and hasattr(buffer, "resize_"):
+            if _storage_bytes(buffer) > INITIAL_CPU_BUFFER_SIZE * buffer.element_size():
+                pinned = getattr(buffer, HOST_PINNED_ATTR, False)
+                if pinned: _release_pinned(_storage_bytes(buffer))
+                dropped_pinned = dropped_pinned or pinned
+                dtype = buffer.dtype
+                CPU_BUFFERS[i] = buffer = None
+                with _no_inference_mode():
+                    CPU_BUFFERS[i] = _new_host_buffer(INITIAL_CPU_BUFFER_SIZE, dtype)
+            else:
+                buffer.resize_(INITIAL_CPU_BUFFER_SIZE)
                 # resize_ keeps the object and its pinning, but re-read rather than assume.
-                _mark_host_buffer(CPU_BUFFERS[i])
-        else:
-            if CPU_BUFFERS[i] is not None and hasattr(CPU_BUFFERS[i], "resize_"):
-                CPU_BUFFERS[i].resize_(0)
+                _mark_host_buffer(buffer)
+        elif i >= INITIAL_CPU_BUFFER_COUNT:
+            dropped_pinned = dropped_pinned or getattr(buffer, HOST_PINNED_ATTR, False)
             CPU_BUFFERS[i] = None
+    buffer = None
     pass
 
     # Trim the list back to initial count if it grew
@@ -3224,10 +3358,7 @@ def reset_unsloth_gradient_checkpointing_buffers():
         del CPU_BUFFERS[INITIAL_CPU_BUFFER_COUNT:]
     pass
 
-    # Reset GPU buffers to initial size
-    for buffer in _allocated_slots(GPU_BUFFERS):
-        if hasattr(buffer, "resize_"):
-            buffer.resize_(INITIAL_GPU_BUFFER_SIZE)
+    _drop_grown_gpu_slots(GPU_BUFFERS)
     pass
 
     # Reset state for a fresh training run
@@ -3249,9 +3380,7 @@ def reset_unsloth_gradient_checkpointing_buffers():
             _free_gpu_buffers_b()
         USE_DOUBLE_BUFFER = False
     elif GPU_BUFFERS_B is not None:
-        for buffer in _allocated_slots(GPU_BUFFERS_B):
-            if hasattr(buffer, "resize_"):
-                buffer.resize_(INITIAL_GPU_BUFFER_SIZE)
+        _drop_grown_gpu_slots(GPU_BUFFERS_B)
         USE_DOUBLE_BUFFER = False
     else:
         try:
@@ -3272,6 +3401,9 @@ def reset_unsloth_gradient_checkpointing_buffers():
     if DEVICE_TYPE == "npu": torch.npu.empty_cache()
     elif DEVICE_TYPE == "xpu": torch.xpu.empty_cache()
     else: torch.cuda.empty_cache()
+    # Freed pinned blocks sit in torch's host cache, still page-locked, until it is emptied.
+    if dropped_pinned:
+        with _PINNED_LOCK: _empty_host_cache()
 pass
 
 

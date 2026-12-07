@@ -55,6 +55,7 @@ QWEN_VL_MERGED_QKV_TYPES = (
     "qwen3_5", "qwen3_5_vision", "qwen3_5_moe", "qwen3_5_moe_vision",
     # Qwen3.8-Flash-Next: the checkpoint's vision_config says qwen4_exp, transformers' default qwen4_exp_vision
     "qwen4_exp", "qwen4_exp_vision",
+    "qwen4_moe", "qwen4_moe_vision",
 )
 
 

@@ -72,12 +72,14 @@ import os
 import struct
 import sys
 import threading
+import time
 import warnings
 import weakref
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
+import numpy as np
 import torch
 import torch.nn as nn
 
@@ -683,6 +685,41 @@ def _available_host_bytes() -> int:
 
 
 _SMALL_TABLE_BYTES = 256 << 20
+_READ_CHUNK_BYTES = 64 << 10
+_READ_POOL = [None, 0]
+_READ_POOL_LOCK = threading.Lock()
+
+
+def _reset_read_pool_in_child():
+    # A forked child inherits dead workers and maybe a lock held by another parent thread.
+    global _READ_POOL_LOCK
+    _READ_POOL_LOCK = threading.Lock()
+    _READ_POOL[:] = [None, 0]
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_read_pool_in_child)
+
+
+def _run_all(pool: ThreadPoolExecutor, fn, items):
+    """Run fn over items on pool, returning only once every submitted item finished, even when a submit raises:
+    callers reuse or unmap the buffers a running item still writes."""
+    futures = []
+    try:
+        for item in items:
+            futures.append(pool.submit(fn, item))
+    finally:
+        wait(futures)
+    for f in futures:
+        f.result()
+
+
+def _read_pool(threads: int) -> ThreadPoolExecutor:
+    with _READ_POOL_LOCK:
+        if _READ_POOL[0] is None or _READ_POOL[1] < threads:
+            # Never shut down a replaced pool: another thread may still be reading it.
+            _READ_POOL[:] = [ThreadPoolExecutor(max_workers=threads, thread_name_prefix="unsloth_frozen_read"), threads]
+        return _READ_POOL[0]
 # Stores resolved to "ram": their prefetched pages are reclaimable page cache, which free RAM does not subtract.
 _RAM_STORES = weakref.WeakSet()
 
@@ -810,6 +847,7 @@ class FrozenTableStore:
             self.reader = "mmap"
         self.pread_threads = pread_threads or int(os.environ.get("UNSLOTH_FROZEN_TABLE_THREADS", "0")) or min(32, (os.cpu_count() or 4) * 2)
         self._pool = None
+        self.read_threads = max(1, int(os.environ.get("UNSLOTH_FROZEN_TABLE_READ_THREADS", "0") or 0) or 32)  # I/O queue depth, not cores
         self._staging: Dict[Tuple[str, torch.device], torch.Tensor] = {}
         self._staging_event = None
         self._staging_lock = threading.Lock()
@@ -879,6 +917,9 @@ class FrozenTableStore:
 
     def close(self):
         _RAM_STORES.discard(self)
+        stop = getattr(self, "_warm_stop", None)
+        if stop is not None:
+            stop.set()
         for p in self.planes.values():
             for s in p.shards:
                 s.view = None
@@ -946,6 +987,96 @@ class FrozenTableStore:
                         n = min(chunk, start + length - off)
                         if _madvise(s.file.mm, off, n, willneed):
                             self.madvise_calls.append((s.file.path, off, n, willneed))
+        if self.mode == "ram":
+            self._warm_page_cache()
+
+    def _warm_page_cache(self):
+        """Read a "ram" table into the page cache sequentially: MADV_WILLNEED is only a hint, ignored on some
+        filesystems (Colab's overlay), so early steps would fault gathered rows in one page at a time.
+        ``UNSLOTH_FROZEN_TABLE_WARM``: ``background`` (default), ``sync`` or ``0`` (MADV_WILLNEED only)."""
+        how = os.environ.get("UNSLOTH_FROZEN_TABLE_WARM", "background").strip().lower()
+        if how in ("0", "off", "false", "none") or not hasattr(os, "pread"):
+            return
+        ranges = []
+        for plane in self.planes.values():
+            for s in plane.shards:
+                if s.rows and s.file.fd is not None:
+                    start, length = _aligned_range(s.offset, s.rows * plane.row_bytes, s.file.size)
+                    ranges.append((s.file, start, length))
+        if not ranges:
+            return
+        try:
+            threads = max(1, int(os.environ.get("UNSLOTH_FROZEN_TABLE_WARM_THREADS", "4") or 4))
+        except ValueError:
+            threads = 4
+        # Own descriptors: close() may release the shared ones (and the numbers be reused) mid read.
+        fds = {}
+        try:
+            for f, _, _ in ranges:
+                if f not in fds:
+                    fds[f] = os.dup(f.fd)
+        except OSError:  # out of descriptors: the warm-up is only an optimisation
+            for fd in fds.values():
+                os.close(fd)
+            return
+        # Each pread allocates a chunk-sized bytes that glibc keeps resident: 16 MiB held ~64 MiB anon per process.
+        chunk = 1024 * 1024
+        jobs = iter([(fds[f], min(chunk, start + length - off), off) for f, start, length in ranges
+                     for off in range(start, start + length, chunk)])
+        self.warm_stats = stats = {"bytes": sum(r[2] for r in ranges), "done": 0, "seconds": None, "how": how}
+        self._warm_stop = stop = threading.Event()
+        weakref.finalize(self, stop.set)
+        lock = threading.Lock()
+
+        def worker():
+            while not stop.is_set():
+                with lock:
+                    job = next(jobs, None)
+                if job is None:
+                    return
+                try:
+                    n = len(os.pread(*job))
+                except OSError:
+                    n = 0
+                with lock:
+                    stats["done"] += n
+
+        def close_fds():
+            for fd in fds.values():
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+        def run():
+            # Daemon workers, not a ThreadPoolExecutor: interpreter exit must not wait for the whole table.
+            t0 = time.perf_counter()
+            started = []
+            try:
+                for _ in range(threads):
+                    w = threading.Thread(target=worker, name="unsloth-table-warm", daemon=True)
+                    w.start()
+                    started.append(w)
+            except Exception as e:   # no thread to spare: demand reads take over (the warm-up is an optimisation)
+                stop.set()
+                stats["error"] = f"{type(e).__name__}: {e}"
+            finally:
+                # Started workers may still be inside pread on these descriptors: close them only after they left.
+                for w in started:
+                    w.join()
+                stop.set()
+                close_fds()
+                stats["seconds"] = time.perf_counter() - t0
+
+        if how == "sync":
+            run()
+            return
+        try:
+            threading.Thread(target=run, name="unsloth-table-warm", daemon=True).start()
+        except Exception as e:
+            stop.set()
+            close_fds()
+            stats["error"] = f"{type(e).__name__}: {e}"
 
     def _materialize(self, device):
         if device is None:
@@ -979,8 +1110,84 @@ class FrozenTableStore:
                 yield s, uniq[a:b] - s.row_start, a, b
 
     def _read_mmap(self, plane: _Plane, uniq: torch.Tensor, out: torch.Tensor):
-        for s, local, a, b in self._segments(plane, uniq):
-            torch.index_select(s.view, 0, local, out=out[a:b])
+        step = max(64, _READ_CHUNK_BYTES // max(1, plane.row_bytes))
+        segments = list(self._segments(plane, uniq))
+        n = min(self.read_threads, sum(-(-(b - a) // step) for _, _, a, b in segments))
+        # Every caller of this store shares read_threads readers (two gathers at once would otherwise double them).
+        # Keyed by pid: a forked child must not inherit slots (or the semaphore's lock) held by parent threads.
+        pid = os.getpid()
+        owned = self.__dict__.get("_read_slots")
+        if owned is None:
+            owned = self.__dict__.setdefault("_read_slots", (pid, threading.BoundedSemaphore(self.read_threads)))
+        if owned[0] != pid:
+            owned = self.__dict__["_read_slots"] = (pid, threading.BoundedSemaphore(self.read_threads))
+        slots = owned[1]
+        # After a worker failed to start, read inline: each failed submit leaves a queued item behind.
+        # numpy.take like the workers: index_select(out=) refuses inference-mode staging outside inference mode.
+        if n <= 1 or (self.mode == "ram" and uniq.numel() <= step) or getattr(self, "_read_submit_failed", False):
+            for s, local, a, b in segments:
+                with slots:
+                    np.take(s.view.numpy(), local.numpy(), axis=0, out=out[a:b].numpy())
+            return
+        tasks = []
+        for s, local, a, b in segments:
+            for lo in range(0, b - a, step):
+                hi = min(lo + step, b - a)
+                tasks.append((s.view, local[lo:hi], out[a + lo: a + hi]))
+        # numpy.take, not index_select: single-threaded and GIL-free; index_select spawned ~1000 OpenMP threads.
+        # Late or submit-failed workers find no tasks left and never write into out after we return.
+        cond = threading.Condition()
+        pending = iter(tasks)
+        state = {"active": 0, "error": None, "closed": False}
+
+        def drain(worker=True):
+            # Only pool workers are counted: the cleanup below runs on the calling thread, so the caller's own reads
+            # are over by then, and a signal (delivered to the caller only) can never strand an uncounted release.
+            while True:
+                with cond:
+                    task = None if state["closed"] or state["error"] is not None else next(pending, None)
+                    if task is None:
+                        return
+                    if worker:
+                        state["active"] += 1
+                try:
+                    with slots:
+                        np.take(task[0].numpy(), task[1].numpy(), axis=0, out=task[2].numpy())
+                except BaseException as exception:
+                    with cond:
+                        if state["error"] is None:
+                            state["error"] = exception
+                finally:
+                    if worker:
+                        with cond:
+                            state["active"] -= 1
+                            cond.notify_all()
+
+        pool = _read_pool(self.read_threads)
+        try:
+            for _ in range(n - 1):
+                try:
+                    pool.submit(drain)
+                except RuntimeError:
+                    self._read_submit_failed = True
+                    break
+            drain(worker=False)
+        finally:
+            # Also on KeyboardInterrupt (in submit, a read or the wait): close the list, then wait out every read
+            # in flight, so nothing writes into out (CUDA's reused pinned staging) once this returns or raises.
+            interrupted = None
+            with cond:
+                state["closed"] = True
+                while state["active"]:
+                    try:
+                        cond.wait()
+                    except BaseException as exception:
+                        interrupted = interrupted or exception
+            error = state["error"]
+        if interrupted is not None:
+            raise interrupted
+        if error is not None:
+            raise error
 
     def _read_pread(self, plane: _Plane, uniq: torch.Tensor, out: torch.Tensor):
         rb = plane.row_bytes
@@ -1020,7 +1227,7 @@ class FrozenTableStore:
         if self._pool is None:
             self._pool = ThreadPoolExecutor(max_workers=self.pread_threads, thread_name_prefix="unsloth_frozen_table")
         step = (len(jobs) + n - 1) // n
-        list(self._pool.map(work, [jobs[i: i + step] for i in range(0, len(jobs), step)]))
+        _run_all(self._pool, work, [jobs[i: i + step] for i in range(0, len(jobs), step)])
 
     def gather_raw_unique(self, uniq_cpu: torch.Tensor, device: torch.device) -> Dict[str, torch.Tensor]:
         """Raw uint8 rows for sorted unique int64 CPU ids, on ``device``."""
@@ -1177,7 +1384,7 @@ class UnslothFrozenTableEmbedding(nn.Module):
         store = self.frozen_table_store
         if store is None:
             return
-        decoded = _decoded_export_name(self)
+        decoded = _decoded_export_name(self, full_save=_FULL_SAVE[0] > 0)
         if decoded:
             # Decoded rows: stored planes would reload unscaled, so a full save writes the decoded table; anything
             # else (adapter save) exports nothing rather than 2x the table in RAM.
@@ -1598,12 +1805,25 @@ def bind_frozen_tables(
             module.bind(store)
             module.checkpoint_suffixes = suffixes
             module.checkpoint_extras = extras
+            # transformers attaches model.hf_quantizer only after the weights are loaded.
+            load_quantizer = quantizer if quantizer is not None else getattr(model, "hf_quantizer", None)
+            # A dequantized FP8 load saves no quantization_config: fp8 shards + weight_scale would reload unscaled.
+            module.full_save_decoded = "weight" if extras and not _fp8_weights_kept(load_quantizer) else None
             after_bind = getattr(module, "after_bind", None)
             if after_bind is not None:
-                # The load's quantizer: transformers attaches model.hf_quantizer only after the weights are loaded.
-                after_bind(model, set(planes), quantizer if quantizer is not None else getattr(model, "hf_quantizer", None))
+                after_bind(model, set(planes), load_quantizer)
             bound[name] = store
     return bound
+
+
+def _fp8_weights_kept(quantizer) -> bool:
+    """True when the load's quantizer keeps FP8 weights, so a save keeps the quantization_config they need."""
+    qc = getattr(quantizer, "quantization_config", None)
+    if qc is None:
+        return False
+    method = getattr(qc, "quant_method", None)
+    method = getattr(method, "value", method)
+    return str(method) == "fp8" and not bool(getattr(qc, "dequantize", False))
 
 
 def _read_small_tensor(loc: "TensorLocation") -> torch.Tensor:
@@ -1726,20 +1946,36 @@ def _check_save_target(model, save_directory):
         )
 
 
-def _decoded_export_name(module) -> Optional[str]:
+def _decoded_export_name(module, full_save: bool = False) -> Optional[str]:
     """State dict name a full save writes decoded rows under, or None to stream the stored planes."""
     decoded = getattr(module, "export_decoded", None)
     store = getattr(module, "frozen_table_store", None)
     if not decoded and store is not None and any(p.st_dtype not in _ST_DTYPES for p in store.planes.values()):
         # GGUF blocks have no safetensors dtype.
         decoded = "weight"
+    if not decoded and full_save:
+        # Stored planes elsewhere (state_dict, DCP), decoded rows in a full save (a dequantized FP8 load).
+        decoded = getattr(module, "full_save_decoded", None)
     return decoded
+
+
+def _stored_export_suffixes(module) -> List[str]:
+    """State dict suffixes the stored planes (and their extras) are exported under outside a full save."""
+    store = module.frozen_table_store
+    export = getattr(module, "export_suffixes", None) or {}
+    out = []
+    for plane in store.planes.values():
+        names = getattr(module, "checkpoint_suffixes", {}).get(plane.name, ())
+        if plane.name in export and len(plane.shards) == 1:
+            names = (export[plane.name],)
+        out += [suffix for suffix, _ in zip(names, plane.shards)]
+    return out + list(getattr(module, "checkpoint_extras", None) or {})
 
 
 def _prepare_full_table_save(model, args, kwargs) -> bool:
     """Whether a full-model save must export decoded tables; a pre-collected ``state_dict`` (Trainer / FSDP)
     gets the missing decoded tables added here."""
-    decoded = [(n, m, k) for n, m in iter_frozen_table_modules(model) if (k := _decoded_export_name(m))]
+    decoded = [(n, m, k) for n, m in iter_frozen_table_modules(model) if (k := _decoded_export_name(m, full_save=True))]
     # An adapter-only save filters state_dict() to the adapters: decoding tables would only allocate them.
     if not decoded or getattr(model, "_hf_peft_config_loaded", False):
         return False
@@ -1748,9 +1984,22 @@ def _prepare_full_table_save(model, args, kwargs) -> bool:
         supplied = args[1]
     if supplied is not None:
         for name, module, suffix in decoded:
-            key = f"{name}.{suffix}" if name else suffix
-            if key not in supplied and module.frozen_table_store is not None:
-                supplied[key] = module._decode_all()
+            store = module.frozen_table_store
+            if store is None:
+                continue
+            prefix = f"{name}." if name else ""
+            key = prefix + suffix
+            # Collected outside the save: the stored planes (an unsharded table's raw rows under `key` too) are
+            # replaced by the decoded rows.
+            stored = set() if getattr(module, "export_decoded", None) else {
+                prefix + s for s in _stored_export_suffixes(module)}
+            raw = {_ST_DTYPES[p.st_dtype][0] for p in store.planes.values() if p.st_dtype in _ST_DTYPES}
+            have = supplied.get(key)
+            if have is not None and not (key in stored and getattr(have, "dtype", None) in raw):
+                continue
+            for k in stored:
+                supplied.pop(k, None)
+            supplied[key] = module._decode_all()
     return True
 
 

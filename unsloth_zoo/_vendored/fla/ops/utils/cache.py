@@ -618,6 +618,9 @@ class CachedAutotuner(Autotuner):
     def __init__(self, fn, arg_names, configs, key, reset_to_zero, restore_value, **kwargs):
         super().__init__(fn, arg_names, configs, key, reset_to_zero, restore_value, **kwargs)
         self.kernel_name = fn.fn.__name__ if hasattr(fn, 'fn') else fn.__name__
+        # Unsloth: Triton < 3.2 stores only key_idx, but run() builds the FLA cache key from the key names.
+        if not hasattr(self, "keys"):
+            self.keys = list(key)
 
         # None-safe pre/post hooks: Triton's defaults crash when a restore_value / reset_to_zero arg
         # is None (idiomatic for optional pointers gated by a tl.constexpr flag).

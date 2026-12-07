@@ -123,8 +123,41 @@ def combo_kernels_supported():
 pass
 
 
+_COMBO_DYNAMIC_REDUCTION = "Dynamic shape on reduction dimension is not supported"
+def _wrap_speedup_by_combo_kernel(original):
+    """Skip a combo-kernel group instead of failing the compile: under determinism (the benchmark is banned), and on
+    torch 2.10 - 2.13 when a member is a persistent reduction over a dynamic size (benchmark codegen raises)."""
+    import torch._inductor.config as inductor_config
+    from torch._inductor.virtualized import V
+
+    @functools.wraps(original)
+    def speedup_by_combo_kernel(self, *args, **kwargs):
+        if getattr(inductor_config, "deterministic", False) and getattr(inductor_config, "benchmark_combo_kernel", False):
+            return False
+        try:
+            graph = V.graph
+            saved = (graph.removed_buffers, graph.inplaced_to_remove)
+        except Exception:
+            graph = None
+        try:
+            return original(self, *args, **kwargs)
+        except RuntimeError as error:
+            if _COMBO_DYNAMIC_REDUCTION not in str(error):
+                raise
+            # < 2.14 benchmark_combo_kernel swaps in copies of these and restores them only on success.
+            if graph is not None:
+                graph.removed_buffers, graph.inplaced_to_remove = saved
+            if UNSLOTH_ENABLE_LOGGING:
+                logger.info(f"Unsloth: Inductor combo kernel skipped (dynamic persistent reduction): {error}")
+            return False
+    speedup_by_combo_kernel._unsloth_deterministic_skip = True
+    speedup_by_combo_kernel._unsloth_dynamic_reduction_skip = True
+    return speedup_by_combo_kernel
+pass
+
+
 def patch_combo_kernel_benchmark_for_deterministic():
-    """Deterministic mode bans the combo-kernel benchmark our options request, so skip grouping. Checked per group: determinism is often enabled after import."""
+    """Checked per group: determinism is often enabled after import."""
     try:
         from torch._inductor.scheduler import Scheduler
     except Exception:
@@ -132,17 +165,9 @@ def patch_combo_kernel_benchmark_for_deterministic():
     original = getattr(Scheduler, "speedup_by_combo_kernel", None)
     if original is None:
         return False
-    if getattr(original, "_unsloth_deterministic_skip", False):
+    if getattr(original, "_unsloth_dynamic_reduction_skip", False):
         return True
-    import torch._inductor.config as inductor_config
-
-    @functools.wraps(original)
-    def speedup_by_combo_kernel(self, *args, **kwargs):
-        if getattr(inductor_config, "deterministic", False) and getattr(inductor_config, "benchmark_combo_kernel", False):
-            return False
-        return original(self, *args, **kwargs)
-    speedup_by_combo_kernel._unsloth_deterministic_skip = True
-    Scheduler.speedup_by_combo_kernel = speedup_by_combo_kernel
+    Scheduler.speedup_by_combo_kernel = _wrap_speedup_by_combo_kernel(original)
     return True
 pass
 
@@ -217,6 +242,25 @@ def _triton_block_ptr_ok():
     return hasattr(tl, "make_block_ptr") and hasattr(tl, "advance")
 pass
 
+# Compile workers the user asked for, read once at import so patch_torch_compile and the options dict agree:
+# UNSLOTH_COMPILE_THREADS, else TORCHINDUCTOR_COMPILE_THREADS. The latter not once vLLM is imported:
+# vllm/env_override.py sets it to "1" unconditionally, which must not drop every vLLM user to one worker.
+_USER_COMPILE_THREADS = (
+    os.environ.get("UNSLOTH_COMPILE_THREADS"),
+    None if "vllm" in sys.modules else os.environ.get("TORCHINDUCTOR_COMPILE_THREADS"),
+)
+
+
+def requested_compile_threads():
+    for value in _USER_COMPILE_THREADS:
+        try:
+            if value is not None and int(value) >= 1:
+                return int(value)
+        except ValueError:
+            pass
+    return None
+pass
+
 @functools.lru_cache(1)
 def determine_compile_threads():
     # See https://github.com/pytorch/pytorch/blob/ab2294d8289a7757a2fc321cdefac88e2b378edf/torch/_inductor/config.py#L771
@@ -228,6 +272,9 @@ def determine_compile_threads():
     # unconditionally at import (vllm/env_override.py), which would drop every vLLM user to
     # a single compile worker.
     if os.environ.get("UNSLOTH_FORCE_SINGLE_COMPILE_WORKER", "0") == "1": return 1
+    # A count the user set (a single worker to debug a stuck compile, fewer on a host short of RAM).
+    requested = requested_compile_threads()
+    if requested is not None: return requested
     # Affinity, as Inductor counts: a taskset / cpuset limited process must not get the host total.
     try:    cpu_count = len(os.sched_getaffinity(0))
     except (AttributeError, OSError): cpu_count = os.cpu_count() or 1

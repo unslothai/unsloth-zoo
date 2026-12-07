@@ -61,6 +61,19 @@ def _gguf_dequantize_config():
     return GgufConfig(dequantize = True)
 
 
+def _cpu_load_mode(model):
+    """"4bit" (bitsandbytes), an attached quantizer's method while its weights stay packed (fp8, gguf), else "16bit"."""
+    if getattr(model, "is_loaded_in_4bit", False):
+        return "4bit"
+    method = getattr(getattr(getattr(model, "hf_quantizer", None), "quantization_config", None), "quant_method", None)
+    if method is None:
+        return "16bit"
+    # A dequantizing quantizer can stay attached (transformers 4.57) over dense weights.
+    packed = any(t.dtype != torch.bool and t.element_size() == 1
+                 for t in itertools.chain(model.parameters(), model.buffers()))
+    return str(getattr(method, "value", method)) if packed else "16bit"
+
+
 # Files a tokenizer builds its vocabulary from (tokenizer_config.json alone gives transformers 5 an empty one).
 _TOKENIZER_VOCAB_FILES = (
     "tokenizer.json", "tokenizer.model", "vocab.json", "vocab.txt", "spiece.model", "sentencepiece.bpe.model",
@@ -221,6 +234,29 @@ def _print(message):
     print(f"Unsloth (CPU): {message}")
 
 
+def _bnb_dict(config):
+    method = config.get("quant_method", "bitsandbytes")
+    return str(getattr(method, "value", method)).lower() == "bitsandbytes"
+
+
+def _bnb_4bit_config(config):
+    """A caller's bitsandbytes 4-bit quantization config (object or dict), else None."""
+    if isinstance(config, dict):
+        if not _bnb_dict(config) or not config.get("load_in_4bit"):
+            return None
+        from transformers import BitsAndBytesConfig
+        return BitsAndBytesConfig.from_dict(dict(config), return_unused_kwargs = False)
+    if type(config).__name__ == "BitsAndBytesConfig" and getattr(config, "load_in_4bit", False):
+        return config
+    return None
+
+
+def _bnb_8bit_config(config):
+    if isinstance(config, dict):
+        return _bnb_dict(config) and bool(config.get("load_in_8bit"))
+    return type(config).__name__ == "BitsAndBytesConfig" and bool(getattr(config, "load_in_8bit", False))
+
+
 def _dense_parameter_count(config, vocab_size = None):
     """Parameters of a dense decoder from its config (embeddings, attention, gated MLP), None when unknown, MoE, or a
     per-layer layout (list widths, per-layer embeddings) the formula does not cover. ``vocab_size`` overrides the
@@ -248,24 +284,93 @@ def _dense_parameter_count(config, vocab_size = None):
         return None
 
 
-def _prefer_16bit_weights(model_name, dtype, token, revision, trust_remote_code, **kwargs):
-    """4-bit on CPU dequantizes every weight in forward, backward and the checkpointed recompute (~12% more CPU time
-    per step on SmolLM2-135M, no lower peak RSS at that size). When the 16-bit weights take at most a quarter of the
-    free RAM, train on them instead. UNSLOTH_CPU_LOAD_IN_4BIT=1 keeps 4-bit. Returns the 16-bit size or None."""
-    if os.environ.get("UNSLOTH_CPU_LOAD_IN_4BIT", "").strip().lower() in ("1", "true", "yes", "on"):
-        return None
+def _16bit_weight_bytes(model_name, dtype, token, revision, trust_remote_code, **kwargs):
+    available = available_ram()
     try:
         from transformers import AutoConfig
         config = AutoConfig.from_pretrained(model_name, token = token, revision = revision,
                                             trust_remote_code = trust_remote_code, **kwargs)
     except Exception:
-        return None
+        return None, available
     count = _dense_parameter_count(config)
-    available = available_ram()
-    if count is None or available is None:
+    return (None if count is None else count * torch.empty((), dtype = dtype).element_size()), available
+
+
+def _prefer_16bit_weights(model_name, dtype, token, revision, trust_remote_code, **kwargs):
+    """4-bit dequantizes every weight (~12% slower on SmolLM2-135M); prefer 16-bit when it fits in 1/4 of free RAM."""
+    if os.environ.get("UNSLOTH_CPU_LOAD_IN_4BIT", "").strip().lower() in ("1", "true", "yes", "on"):
         return None
-    size = count * torch.empty((), dtype = dtype).element_size()
+    size, available = _16bit_weight_bytes(model_name, dtype, token, revision, trust_remote_code, **kwargs)
+    if size is None or available is None:
+        return None
     return size if size * 4 <= available else None
+
+
+def _frozen_bf16_wanted(frozen_env):
+    return frozen_env in ("1", "true", "yes", "on", "training") or (
+        frozen_env not in ("0", "false", "no", "off") and not cpu_bf16_supported()
+    )
+
+
+def _unquantized_load_dtype(model_name, dtype, auto_dtype, frozen_env, config = None, **kwargs):
+    if auto_dtype:
+        stored = _config_dtype(config) if config is not None else _checkpoint_dtype(model_name, **kwargs)
+        # Unknown: transformers reads it off the weights, so None (size unknown, no refusal).
+        return (None if stored is None else dtype if stored == torch.float16 else stored), False
+    if dtype == torch.float32 and _frozen_bf16_wanted(frozen_env) \
+            and _checkpoint_dtype(model_name, **kwargs) == torch.bfloat16:
+        return torch.bfloat16, True
+    return dtype, False
+
+
+def _fallback_weight_bytes(model_name, dtype, frozen_mixed, token, revision, trust_remote_code, /, **kwargs):
+    """Count the built model's weights: the dense formula overestimates non-gated MLPs (OPT, Bloom)."""
+    available = available_ram()
+    try:
+        from transformers import AutoConfig, AutoModelForCausalLM, PretrainedConfig
+        config = kwargs.pop("config", None)
+        if not isinstance(config, PretrainedConfig):
+            config, _ = AutoConfig.from_pretrained(model_name, token = token, revision = revision,
+                                                   trust_remote_code = trust_remote_code, return_unused_kwargs = True,
+                                                   **kwargs)
+        with warnings.catch_warnings(), torch.device("meta"):
+            warnings.simplefilter("ignore")
+            model = AutoModelForCausalLM.from_config(config, trust_remote_code = trust_remote_code)
+    except Exception:
+        return None, available
+    half = set()
+    if frozen_mixed:  # as store_frozen_linears_in_bf16
+        from .ops import _BF16_STORED_PROJECTIONS
+        head = model.get_output_embeddings() if hasattr(model, "get_output_embeddings") else None
+        half = {id(module.weight) for name, module in model.named_modules()
+                if type(module) is torch.nn.Linear and module is not head
+                and name.rsplit(".", 1)[-1] in _BF16_STORED_PROJECTIONS}
+    width = 4 if frozen_mixed else torch.empty((), dtype = dtype).element_size()
+    return sum(p.numel() * (2 if id(p) in half else width) for p in model.parameters()), available
+
+
+def _no_cpu_4bit_message(model_name, dtype, frozen_mixed, token, revision, trust_remote_code, refuse = True, /,
+                         **kwargs):
+    import importlib.util
+    if os.environ.get("UNSLOTH_CPU_LOAD_IN_4BIT", "").strip().lower() in ("0", "false", "no", "off"):
+        why = "UNSLOTH_CPU_LOAD_IN_4BIT=0 turns 4-bit off"
+    else:
+        try:
+            installed = importlib.util.find_spec("bitsandbytes") is not None
+        except (ImportError, ValueError):
+            installed = False
+        why = ("bitsandbytes is not installed (pip install bitsandbytes for 4-bit on CPU)" if not installed
+               else "bitsandbytes 4-bit does not work on this CPU")
+    size, available = (None, None) if not refuse or dtype is None else \
+        _fallback_weight_bytes(model_name, dtype, frozen_mixed, token, revision, trust_remote_code, **kwargs)
+    if size is not None and available is not None and size > available:
+        label = "bfloat16 / float32" if frozen_mixed else str(dtype).replace("torch.", "")
+        raise RuntimeError(
+            f"Unsloth: load_in_4bit = True, but {why}, and the {label} weights of {model_name} "
+            f"({size / 1024 ** 3:.1f} GB) do not fit in the free RAM ({available / 1024 ** 3:.1f} GB). Make 4-bit work, "
+            "pick a smaller model, or pass load_in_4bit = False to load 16-bit weights anyway."
+        )
+    return f"load_in_4bit = True, but {why}; loading 16-bit weights instead."
 
 
 # float32 frozen weights may take at most this share of the free RAM (the rest: activations, LoRA, optimizer).
@@ -281,10 +386,15 @@ def _fp32_frozen_storage_pays():
     An emulated x64 Python on Windows on ARM counts as x86 Windows: the upcast was 15.7% of its GRPO step and float32
     storage 11% faster. Apple Silicon: float32 storage made Qwen3-0.6B LoRA steps faster on an M5 Max (6 threads, A/A
     spread 0.3-1.1%): SFT 0.300 -> 0.288 s (-4.2%), DPO 0.722 -> 0.660 s (-8.7%), GRPO 2 x 16 1.527 -> 1.411 s (-7.6%;
-    the rollouts no longer make their fp32 copy and store bf16 back)."""
+    the rollouts no longer make their fp32 copy and store bf16 back). A native arm64 Python on Windows on ARM has no fast
+    bf16 GEMM either (Cobalt 100: bf16 1.4 vs fp32 50 GFLOPS), so every call upcast: float32 storage made Qwen3-0.6B
+    LoRA steps faster at 2 threads (A/A spread under 1%): SFT 3.68 -> 3.31 s (-10%), DPO 9.42 -> 8.65 s (-8%),
+    GRPO 2 x 16 12.76 -> 8.83 s (-31%)."""
     from .runtime import cpu_machine
     machine = cpu_machine()
     if sys.platform == "darwin" and machine in ("arm64", "aarch64"):
+        return True
+    if sys.platform == "win32" and machine in ("arm64", "aarch64"):
         return True
     if machine not in ("amd64", "x86_64"):
         return False
@@ -327,6 +437,10 @@ def _checkpoint_dtype(model_name, **kwargs):
         config = AutoConfig.from_pretrained(model_name, **kwargs)
     except Exception:
         return None
+    return _config_dtype(config)
+
+
+def _config_dtype(config):
     for cfg in (config, getattr(config, "get_text_config", lambda: config)()):
         value = getattr(cfg, "dtype", None) or getattr(cfg, "torch_dtype", None)
         if isinstance(value, str):
@@ -785,45 +899,72 @@ def _fall_back_to_eager_on_compile_error(layers):
             pass  # a class that cannot be subclassed / reassigned keeps the in-place eager rerun
 
 
+def _python_is_arm64():
+    # cpu_machine, not platform.machine: an emulated x64 Python on Windows on Arm needs the x64 compiler.
+    from .runtime import cpu_machine
+    return cpu_machine() in ("arm64", "aarch64")
+
+
+def _msvc_targets_this_machine(cl):
+    """cl.exe sits in bin\\Host<host>\\<target>: an x64-targeting cl builds kernels an ARM64 Python cannot load."""
+    return not _python_is_arm64() or os.path.basename(os.path.dirname(cl)).lower() == "arm64"
+
+
 def _load_msvc_environment():
-    """Windows: Inductor needs `cl` on PATH (a Developer Prompt); load vcvars64.bat's environment. True if cl is reachable."""
+    """Windows: Inductor needs `cl` on PATH (a Developer Prompt); load the Visual Studio environment for this
+    machine (vcvars64.bat on x64; vcvarsall arm64, else the x64-hosted arm64 cross compiler, on Windows on Arm,
+    where the x64 compiler's objects fail to link: LNK4272 / LNK1120). True if a cl for this machine is reachable."""
     import shutil
     import subprocess
-    if shutil.which("cl"):
+    cl = shutil.which("cl")
+    if cl and _msvc_targets_this_machine(cl):
         return True
+    arm = _python_is_arm64()
     root = os.environ.get("ProgramFiles(x86)") or r"C:\Program Files (x86)"
     vswhere = os.path.join(root, "Microsoft Visual Studio", "Installer", "vswhere.exe")
     if not os.path.isfile(vswhere):
         return False
     hidden = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
+    component = "Microsoft.VisualStudio.Component.VC.Tools." + ("ARM64" if arm else "x86.x64")
     try:
         done = subprocess.run(
-            [vswhere, "-latest", "-products", "*", "-requires", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
-             "-property", "installationPath", "-utf8"],
+            [vswhere, "-latest", "-products", "*", "-requires", component, "-property", "installationPath", "-utf8"],
             capture_output = True, text = True, encoding = "utf-8", errors = "replace", timeout = 60, **hidden,
         )
         install = (done.stdout or "").strip().splitlines()
         if done.returncode != 0 or not install:
             return False
-        vcvars = os.path.join(install[0].strip(), "VC", "Auxiliary", "Build", "vcvars64.bat")
-        if not os.path.isfile(vcvars):
-            return False
-        # /u: UTF-16 `set` output, so non-ASCII PATH entries survive.
-        done = subprocess.run(f'cmd /d /u /s /c ""{vcvars}" >nul 2>&1 && set"', capture_output = True,
-                              timeout = 120, **hidden)
+        build = os.path.join(install[0].strip(), "VC", "Auxiliary", "Build")
+        if arm:
+            calls = [f'"{os.path.join(build, "vcvarsall.bat")}" {target}' for target in ("arm64", "x64_arm64")]
+        else:
+            calls = [f'"{os.path.join(build, "vcvars64.bat")}"']
     except Exception:
         return False
-    if done.returncode != 0:
-        return False
-    env = {}
-    for line in (done.stdout or b"").decode("utf-16-le", errors = "replace").splitlines():
-        key, sep, value = line.partition("=")
-        if sep and key.upper() in ("PATH", "INCLUDE", "LIB", "LIBPATH"):
-            env[key.upper()] = value
-    if "PATH" not in env or "INCLUDE" not in env:
-        return False
-    os.environ.update(env)
-    return bool(shutil.which("cl"))
+    for call in calls:
+        if not os.path.isfile(call.split('"')[1]):
+            continue
+        try:
+            # /u: UTF-16 `set` output, so non-ASCII PATH entries survive. VSCMD_SKIP_SENDTELEMETRY: else vctip.exe
+            # outlives cmd holding our inherited pipes, hanging piped launchers.
+            done = subprocess.run(f'cmd /d /u /s /c "{call} >nul 2>&1 && set"', capture_output = True,
+                                  timeout = 120, env = {**os.environ, "VSCMD_SKIP_SENDTELEMETRY": "1"}, **hidden)
+        except Exception:
+            continue
+        if done.returncode != 0:
+            continue
+        env = {}
+        for line in (done.stdout or b"").decode("utf-16-le", errors = "replace").splitlines():
+            key, sep, value = line.partition("=")
+            if sep and key.upper() in ("PATH", "INCLUDE", "LIB", "LIBPATH"):
+                env[key.upper()] = value
+        if "PATH" not in env or "INCLUDE" not in env:
+            continue
+        found = shutil.which("cl", path = env["PATH"])
+        if found and _msvc_targets_this_machine(found):
+            os.environ.update(env)
+            return True
+    return False
 
 
 @functools.cache
@@ -906,7 +1047,7 @@ def compile_cpu_layers(model, explicit = False):
 
 
 def _cpu_compile_wanted(model):
-    """"explicit" for UNSLOTH_CPU_COMPILE=1, "auto" for the checked dense architectures, None otherwise, on Windows,
+    """"explicit" for UNSLOTH_CPU_COMPILE=1, "auto" for the checked dense architectures, None otherwise, on Windows x64,
     for quantized models or UNSLOTH_CPU_COMPILE=0."""
     value = os.environ.get("UNSLOTH_CPU_COMPILE", "").strip().lower()
     if value in ("1", "true", "yes", "on"):
@@ -929,8 +1070,10 @@ def _cpu_compile_wanted(model):
 
 
 def _windows_host():
-    """MSVC-built compiled layers made LoRA steps slower on Windows, so auto mode stays eager there."""
-    return sys.platform == "win32"
+    """Compiled LoRA steps measured slower on Windows x64 but faster on Windows on Arm, which takes the gate like Linux.
+    cpu_machine() reads the interpreter build: an emulated x64 Python on Arm keeps the x64 rule."""
+    from .runtime import cpu_machine
+    return sys.platform == "win32" and cpu_machine() != "arm64"
 
 
 def _dense_decoder(model, text):
@@ -1032,6 +1175,17 @@ class FastCPUModel:
             raise NotImplementedError("Unsloth (CPU): fast_inference (vLLM) needs a GPU.")
         # A quantization config the caller built is a choice of quantization: never swapped for 16-bit weights.
         user_quantization = kwargs.get("quantization_config", None) is not None
+        # Read before _pop_gpu_loader_kwargs: a gguf_file GgufConfig is not GPU-only.
+        caller_gguf_config = kwargs.get("quantization_config") if kwargs.get("gguf_file") and \
+            type(kwargs.get("quantization_config")).__name__ == "GgufConfig" else None
+        # As on GPU, a caller's bitsandbytes config overrides load_in_4bit / load_in_8bit: its 4-bit one (FP4, own
+        # double quant / skip list) is the load, never the default NF4; 8-bit loads 16-bit on CPU.
+        caller_quantization = kwargs.get("quantization_config")
+        caller_bnb_4bit = _bnb_4bit_config(caller_quantization)
+        if caller_bnb_4bit is not None:
+            load_in_4bit, load_in_8bit = True, False
+        elif _bnb_8bit_config(caller_quantization):
+            load_in_4bit, load_in_8bit = False, True
         # Full finetuning on a native-bf16 CPU: True keeps float32 master weights, False bfloat16 weights; unset (and no
         # dtype) picks float32 when its training state fits in RAM.
         float32_mixed_precision = kwargs.get("float32_mixed_precision", None)
@@ -1059,10 +1213,13 @@ class FastCPUModel:
 
         # 4-bit only where bitsandbytes' CPU backend really runs; full finetuning never quantizes.
         use_4bit = bool(load_in_4bit) and not load_in_8bit and not load_in_16bit and not full_finetuning
+        requested_4bit = use_4bit
+        # Why a requested 4-bit load did not load bitsandbytes 4-bit, recorded on the model.
+        skipped_4bit = None
         if use_4bit and kwargs.get("gguf_file"):
             # transformers refuses a BitsAndBytesConfig beside a GGUF, whose weights are unpacked at load anyway.
             _print("`gguf_file` weights are dequantized at load, so load_in_4bit is ignored.")
-            use_4bit = False
+            use_4bit, skipped_4bit = False, "gguf_file"
         # A saved LoRA checkpoint (notebooks reload "lora_model"): load its base, then the adapter on top,
         # trainable, so training resumes and merged exports see a PeftModel.
         adapter_name = adapter_revision = None
@@ -1087,22 +1244,37 @@ class FastCPUModel:
             if quant_method not in (None, "bitsandbytes"):
                 _print(f"{model_name} is already quantized with {quant_method}; loading it with that "
                        f"quantization config instead of bitsandbytes 4-bit.")
-                use_4bit = False
+                use_4bit, skipped_4bit = False, f"prequantized_{quant_method}"
         if user_quantization and not use_4bit:
             # A caller's BitsAndBytesConfig skips the probe below; still fix the CPU dequant it will use.
             patch_bnb_cpu_dequant_4bit()
         if use_4bit and not cpu_bnb_4bit_supported():
-            _print("bitsandbytes 4-bit does not work on this CPU, loading 16-bit weights instead.")
-            use_4bit = False
+            load_dtype, frozen_mixed = _unquantized_load_dtype(
+                model_name, dtype, auto_dtype, os.environ.get("UNSLOTH_CPU_FROZEN_BF16", "").strip().lower(),
+                config = kwargs.get("config"), token = token, revision = revision,
+                trust_remote_code = trust_remote_code, **probe_kwargs,
+            )
+            # Sized by the load's kwargs; a caller's quantization_config still quantizes, so never refuse on size.
+            _print(_no_cpu_4bit_message(model_name, load_dtype, frozen_mixed, token, revision, trust_remote_code,
+                                        not user_quantization, **kwargs))
+            use_4bit, skipped_4bit = False, "bnb_cpu_unavailable"
         if use_4bit and not user_quantization and kwargs.get("config") is None \
                 and not _PREQUANTIZED_SUFFIX.search(model_name) and quant_method is None:
             # A pre-quantized repo was picked to download less; its 16-bit base would be a new download.
-            size = _prefer_16bit_weights(model_name, dtype, token, revision, trust_remote_code, **probe_kwargs)
+            # One process only: ranks reading their own free RAM could load different weights (DDP then fails).
+            size = None
+            if _multi_process():
+                if os.environ.get("UNSLOTH_CPU_LOAD_IN_4BIT", "").strip().lower() not in ("1", "true", "yes", "on"):
+                    _print("load_in_4bit = True keeps 4-bit (NF4) weights with several training processes: each "
+                           "reads its own free RAM and could pick different weights. load_in_4bit = False loads "
+                           "16-bit weights, which train faster on CPU.")
+            else:
+                size = _prefer_16bit_weights(model_name, dtype, token, revision, trust_remote_code, **probe_kwargs)
             if size is not None:
                 _print(f"load_in_4bit = True, but loading 16-bit weights instead: they fit in RAM "
                        f"({size / 1024 ** 3:.2f} GB of {available_ram() / 1024 ** 3:.0f} GB free) and train faster than "
-                       "4-bit on CPU. Set UNSLOTH_CPU_LOAD_IN_4BIT=1 to keep 4-bit.")
-                use_4bit = False
+                       "4-bit on CPU. Set UNSLOTH_CPU_LOAD_IN_4BIT=1 to keep 4-bit (NF4) weights.")
+                use_4bit, skipped_4bit = False, "fits_in_ram"
         if not use_4bit and _PREQUANTIZED_SUFFIX.search(model_name):
             base = _PREQUANTIZED_SUFFIX.sub("", model_name)
             _print(f"{model_name} is pre-quantized; loading {base} for 16-bit training.")
@@ -1147,7 +1319,9 @@ class FastCPUModel:
                        "and can be 100x slower. LoRA (get_peft_model) or a smaller model fits.")
 
         quantization_config = None
-        if use_4bit and not _PREQUANTIZED_SUFFIX.search(model_name):
+        if use_4bit and caller_bnb_4bit is not None and not _PREQUANTIZED_SUFFIX.search(model_name):
+            quantization_config = caller_bnb_4bit
+        elif use_4bit and not _PREQUANTIZED_SUFFIX.search(model_name):
             from unsloth_zoo.peft_utils import SKIP_QUANTIZATION_MODULES
             quantization_config = BitsAndBytesConfig(
                 load_in_4bit = True,
@@ -1159,7 +1333,8 @@ class FastCPUModel:
             )
 
         if quantization_config is None and kwargs.get("gguf_file"):
-            quantization_config = _gguf_dequantize_config()
+            # Keep a caller's GgufConfig: gguf_packed = True needs packed blocks, not dense weights.
+            quantization_config = caller_gguf_config or _gguf_dequantize_config()
         if quantization_config is not None:
             # Only when set: an explicit None also discards a pre-quantized checkpoint's own config.
             kwargs["quantization_config"] = quantization_config
@@ -1167,13 +1342,11 @@ class FastCPUModel:
         if attn_implementation is not None:
             kwargs["attn_implementation"] = attn_implementation
         # fp32 training of a bf16 checkpoint can keep the frozen projections in bf16 (lossless, half their RAM), at the
-        # cost of an upcast per call. Default where fp32 is the default (no native bf16), except on Windows x86,
-        # AVX-512 Linux x86 and Apple Silicon when the fp32 weights fit in a quarter of the free RAM; UNSLOTH_CPU_FROZEN_BF16=1 / 0 forces
+        # cost of an upcast per call. Default where fp32 is the default (no native bf16), except on Windows (x86 and
+        # ARM), AVX-512 Linux x86 and Apple Silicon when the fp32 weights fit in a quarter of the free RAM; UNSLOTH_CPU_FROZEN_BF16=1 / 0 forces
         # it on / off, =training keeps it whatever the RAM and OS (bf16 for training, fp32 for generation where that pays).
         frozen_env = os.environ.get("UNSLOTH_CPU_FROZEN_BF16", "").strip().lower()
-        frozen_wanted = frozen_env in ("1", "true", "yes", "on", "training") or (
-            frozen_env not in ("0", "false", "no", "off") and not cpu_bf16_supported()
-        )
+        frozen_wanted = _frozen_bf16_wanted(frozen_env)
         frozen_bf16 = (
             frozen_wanted and dtype == torch.float32 and not auto_dtype
             and not use_4bit and not full_finetuning
@@ -1213,7 +1386,7 @@ class FastCPUModel:
                 import gc
                 gc.collect()
                 kwargs.pop("quantization_config", None)
-                use_4bit = False
+                use_4bit, skipped_4bit = False, "bnb_load_failed"
                 model = AutoModelForCausalLM.from_pretrained(model_name, **load_kwargs, **kwargs)
         _drop_reverse_fp8_conversions(model)
         # The load may import a modeling module for the first time (Unsloth's native DeepSeek-V4.1 is imported
@@ -1221,7 +1394,7 @@ class FastCPUModel:
         from . import runtime as _runtime
         _runtime.apply_cpu_security_patches()
         if auto_dtype:
-            dtype = model.dtype
+            dtype = _model_dtype(model)
             if dtype == torch.float16 and not use_4bit:
                 dtype = _resolve_dtype(torch.float16)
                 model = model.to(dtype)
@@ -1249,8 +1422,13 @@ class FastCPUModel:
         except (OSError, ValueError):
             if adapter_name is None or tokenizer_name != adapter_name:
                 raise
-            # An adapter saved without its tokenizer: the base model's.
-            tokenizer = AutoTokenizer.from_pretrained(model_name, **tokenizer_kwargs)
+            # An adapter saved without its tokenizer: the base model's, read from its GGUF when it has no tokenizer files.
+            base_tokenizer_kwargs = tokenizer_kwargs
+            if kwargs.get("gguf_file") and "gguf_file" not in tokenizer_kwargs \
+                    and not _has_tokenizer_files(model_name, revision, token, **probe_kwargs):
+                _print(f"{model_name} has no tokenizer files, so the tokenizer is read from {kwargs['gguf_file']}.")
+                base_tokenizer_kwargs = dict(tokenizer_kwargs, gguf_file = kwargs["gguf_file"])
+            tokenizer = AutoTokenizer.from_pretrained(model_name, **base_tokenizer_kwargs)
         if tokenizer.pad_token is None:
             tokenizer.pad_token = tokenizer.eos_token
         # for_inference / for_training flip its padding side, as the GPU path does.
@@ -1262,6 +1440,10 @@ class FastCPUModel:
             for tensor in itertools.chain(model.parameters(), model.buffers()):
                 if tensor.dtype == torch.bfloat16:
                     tensor.data = tensor.data.float()
+        # Quantizing (or upcasting) read the whole checkpoint through its mmap; the pages no tensor uses stay in RSS.
+        from .runtime import _trim_if_idle, release_checkpoint_pages
+        release_checkpoint_pages(model)
+        _trim_if_idle()
         if frozen_bf16:
             _print(f"{store_frozen_linears_in_bf16(model)} frozen Linear weights kept in bfloat16, computing in float32.")
             # Generation upcasts them back to fp32 unless UNSLOTH_CPU_FROZEN_BF16=1 forced the storage: the per-call
@@ -1272,6 +1454,10 @@ class FastCPUModel:
         _disable_bnb_cpu_weight_packing(model)
         model.max_seq_length = max_seq_length
         model._unsloth_cpu_gradient_checkpointing = use_gradient_checkpointing
+        # load_in_4bit = True can end up 16-bit on CPU (see skipped_4bit).
+        model._unsloth_cpu_load_mode = _cpu_load_mode(model)
+        model._unsloth_cpu_load_in_4bit_requested = requested_4bit
+        model._unsloth_cpu_4bit_skipped = skipped_4bit if requested_4bit and not use_4bit else None
         if full_finetuning:
             for param in model.parameters():
                 param.requires_grad_(True)
@@ -1280,7 +1466,10 @@ class FastCPUModel:
         patch_cpu_router_aux_ga(model)
         _print(
             f"{type(model).__name__} on {torch.get_num_threads()} CPU threads. "
-            f"dtype = {dtype}, 4-bit = {use_4bit}, chunked CE = {chunked}."
+            f"dtype = {dtype}, 4-bit = {use_4bit}"
+            + (f" (load_in_4bit = True asked; {model._unsloth_cpu_load_mode} because: {model._unsloth_cpu_4bit_skipped})"
+               if model._unsloth_cpu_4bit_skipped else "")
+            + f", chunked CE = {chunked}."
         )
         if resize_model_vocab is not None:
             model.resize_token_embeddings(resize_model_vocab)
@@ -1416,10 +1605,10 @@ class FastCPUModel:
         peft_model = get_peft_model(model, config)
         _frozen_bf16_for(peft_model, training = True)  # after PEFT froze the base weights
         if lora_dtype is not None:
-            weights = next((p for p in model.parameters() if p.is_floating_point()), None)
-            if weights is None or weights.dtype != lora_dtype:
+            model_dtype = _model_dtype(model)
+            if model_dtype != lora_dtype:
                 _print(f"lora_dtype = {lora_dtype} needs a model loaded in that dtype (it is "
-                       f"{getattr(weights, 'dtype', None)}), keeping float32 adapters.")
+                       f"{model_dtype}), keeping float32 adapters.")
             else:
                 _cast_lora_adapters(peft_model, lora_dtype)
                 # The trainer upcasts them again if its optimizer cannot round stochastically.
@@ -1751,14 +1940,70 @@ def _unpack_encoding_generate(generate):
     return wrapper
 
 
+_FP8_TABLE_DTYPES = tuple(
+    getattr(torch, name) for name in ("float8_e4m3fn", "float8_e5m2") if hasattr(torch, name)
+)
+
+
+def _scaled_fp8_table(module):
+    """(weight, scale) of a per-tensor scaled fp8 table (transformers' FP8Embedding, Qwen4 n-gram), else None."""
+    weight = getattr(module, "weight", None)
+    scale = getattr(module, "weight_scale", None)
+    if not isinstance(weight, torch.Tensor) or weight.dtype not in _FP8_TABLE_DTYPES:
+        return None
+    if not isinstance(scale, torch.Tensor) or scale.numel() != 1:
+        return None
+    return weight, scale
+
+
+def _dequantized_fp8_table(weight, scale):
+    return weight.detach().to(scale.dtype).mul_(scale.detach())
+
+
+def _is_low_bit_float(dtype):
+    return "float8_" in str(dtype) or "float4_" in str(dtype)
+
+
+def _model_dtype(model):
+    """model.dtype skipping scaled fp8 tables and float8 / float4 storage (an fp8 embed_tokens comes first)."""
+    tables = {id(t) for m in model.modules() if (table := _scaled_fp8_table(m)) is not None for t in table}
+    return next((p.dtype for p in model.parameters()
+                 if p.is_floating_point() and id(p) not in tables and not _is_low_bit_float(p.dtype)),
+                getattr(model, "dtype", None))
+
+
+def _dequantize_fp8_tables(model):
+    """Swap scaled fp8 tables for plain nn.Embedding: the CPU load dropped quantization_config, so fp8 codes on disk
+    would be read back without their scale."""
+    swapped = 0
+    for name, module in list(model.named_modules()):
+        table = _scaled_fp8_table(module)
+        if table is None or not isinstance(module, torch.nn.Embedding):
+            continue
+        weight, scale = table
+        plain = torch.nn.Embedding(
+            module.num_embeddings, module.embedding_dim, padding_idx = module.padding_idx,
+            device = "meta",
+        )
+        plain.weight = torch.nn.Parameter(_dequantized_fp8_table(weight, scale), requires_grad = False)
+        model.set_submodule(name, plain)
+        swapped += 1
+    return swapped
+
+
 def _merged_copy(model, save_method):
     if save_method == "lora":
         return model, True
+    has_tables = any(_scaled_fp8_table(m) is not None for m in model.modules())
     if not hasattr(model, "merge_and_unload"):
         # Full finetuning: nothing to merge, but merged_16bit still means 16-bit weights on disk.
-        if save_method == "merged_16bit" and getattr(model, "dtype", None) == torch.float32:
+        if (save_method == "merged_16bit" and getattr(model, "dtype", None) == torch.float32) or has_tables:
             import copy
-            model = copy.deepcopy(model).to(torch.bfloat16 if cpu_bf16_supported() else torch.float16)
+            model = copy.deepcopy(model)
+            # Before .to(): it would cast the fp8 codes without their scale.
+            _dequantize_fp8_tables(model)
+            if save_method == "merged_16bit" and model.dtype == torch.float32:
+                model = model.to(torch.bfloat16 if cpu_bf16_supported() else torch.float16)
         return model, False
     if getattr(getattr(model, "config", None), "quantization_config", None) is not None or any(
         type(m).__name__ == "Linear4bit" for m in model.modules()
@@ -1769,6 +2014,7 @@ def _merged_copy(model, save_method):
         )
     import copy
     merged = copy.deepcopy(model)
+    _dequantize_fp8_tables(merged)
     for module in merged.modules():
         # bf16-stored frozen weights: merge in fp32 so the merged / GGUF weights are unrounded.
         if isinstance(module, Bf16StoredLinear) and module.weight.dtype == torch.bfloat16:
@@ -1811,6 +2057,9 @@ def _stream_merge_source(model):
             return None
         if isinstance(module, BaseTunerLayer) and not isinstance(module, LoraLayer):
             return None  # IA3, trainable token adapters, other tuners: only merge_and_unload knows their merge
+        if any(getattr(p, "packed_format", None) == "gguf" for p in module._parameters.values()) or \
+                getattr(module, "weight_packed", None) is not None:
+            return None  # packed GGUF: state_dict holds raw blocks; merge dequantizes
         if isinstance(module, LoraLayer):
             if type(module) is not LoraLinear or getattr(module, "merged_adapters", None):
                 return None
@@ -1985,7 +2234,7 @@ def _stream_merged_save(model, save_directory, save_method, max_shard_size = Non
 
     lora = {name: module for name, module in hf.named_modules() if isinstance(module, LoraLayer)}
     bf16_stored = {name.replace(".base_layer", "") for name, module in hf.named_modules() if isinstance(module, Bf16StoredLinear)}
-    model_dtype = hf.dtype
+    model_dtype = _model_dtype(hf)
     target = (torch.bfloat16 if cpu_bf16_supported() else torch.float16) \
         if save_method == "merged_16bit" and model_dtype == torch.float32 else None
     # bf16-stored frozen weights are upcast to fp32 first, as the copying path does (unrounded merge / GGUF staging).
@@ -1997,10 +2246,22 @@ def _stream_merged_save(model, save_directory, save_method, max_shard_size = Non
         if len(shared.get(weight.untyped_storage().data_ptr(), ())) > 1:
             return False  # a LoRA on a tied weight: merge_and_unload edits the shared tensor, keep its semantics
 
+    tables = {name: table for name, module in hf.named_modules()
+              if (table := _scaled_fp8_table(module)) is not None}
     entries, seen = [], set()
     for key, tensor in hf.state_dict(keep_vars = True).items():
         if ".lora_" in key:
             continue
+        owner_key = key.rsplit(".", 1)[0]
+        if owner_key in tables:
+            if key.endswith(".weight_scale"):
+                continue
+            if key.endswith(".weight"):
+                weight, scale = tables[owner_key]
+                table_dtype = target or scale.dtype
+                entries.append((key, (lambda w = weight, s = scale: _dequantized_fp8_table(w, s)), table_dtype,
+                                weight.numel(), tuple(weight.shape)))
+                continue
         out = key.replace(".base_layer.", ".")
         storage = (tensor.untyped_storage().data_ptr(), tensor.storage_offset(), tuple(tensor.shape))
         if storage in seen:

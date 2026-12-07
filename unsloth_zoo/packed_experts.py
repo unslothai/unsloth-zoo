@@ -23,6 +23,8 @@ import os
 
 import torch
 
+from unsloth_zoo.rocm_build import is_rocm_torch
+
 __all__ = [
     "Nvfp4ExpertParam",
     "Mxfp8ExpertParam",
@@ -137,6 +139,44 @@ if _HAS_TRITON:
         )
 
     @triton.jit
+    def _nvfp4_experts_flat_kernel(
+        codes_ptr, scale_ptr, global_ptr, out_ptr, counts_ptr,
+        GROUPS, SCALE_COLS, N, ROWS_PER_PART, PARTS,
+        BLOCK_G: tl.constexpr,  # 16-value scale groups per program
+        USE_COUNTS: tl.constexpr,  # skip experts with no routed tokens
+        MULTIPLY: tl.constexpr,  # global scale multiplies (True) or divides the block scale
+    ):
+        # Row-major output only: one 16-value group = one int64 of codes + one scale byte. Same arithmetic as the tile kernel.
+        start = tl.program_id(0).to(tl.int64) * BLOCK_G
+        if USE_COUNTS:
+            # exit inside one unrouted expert; one division: two vectorise and lose the 32-bit divide fast path
+            per_expert = tl.cast(SCALE_COLS, tl.int64) * N
+            first = start // per_expert
+            if (tl.minimum(start + BLOCK_G, GROUPS) <= (first + 1) * per_expert) & (tl.load(counts_ptr + first) == 0):
+                return
+        gi = start + tl.arange(0, BLOCK_G).to(tl.int64)
+        ok = gi < GROUPS
+        row = gi // SCALE_COLS
+        e = row // N
+        if USE_COUNTS:
+            ok = ok & (tl.load(counts_ptr + e, mask = ok, other = 0) != 0)
+        word = tl.load(codes_ptr + gi, mask = ok, other = 0)
+        shift = (tl.arange(0, 16) * 4).to(tl.int64)
+        code = ((word[:, None] >> shift[None, :]) & 15).to(tl.int32)
+        scale = _e4m3_value(tl.load(scale_ptr + gi, mask = ok, other = 0).to(tl.int32))
+        glob = tl.load(global_ptr + e * PARTS + (row % N) // ROWS_PER_PART, mask = ok, other = 1.0).to(tl.float32)
+        if MULTIPLY:
+            group = scale * glob
+        else:
+            group = tl.math.div_rn(scale, glob)
+        values = _e2m1_value(code) * group[:, None]
+        tl.store(
+            out_ptr + gi[:, None] * 16 + tl.arange(0, 16)[None, :].to(tl.int64),
+            values.to(out_ptr.dtype.element_ty),
+            mask = ok[:, None],
+        )
+
+    @triton.jit
     def _mxfp8_experts_kernel(
         codes_ptr, scale_ptr, out_ptr, counts_ptr,
         N, K, SCALE_COLS,
@@ -221,6 +261,34 @@ def nvfp4_experts_dequantize_torch(codes, scales, global_scale, dtype = torch.bf
     return buf
 
 
+_FLAT_BLOCK_G = 256
+
+
+_FLAT_ARCH_OK = {}
+
+
+def _flat_arch_ok(device):
+    """Flat decode is only timed faster on sm_120 (its integer divisions lose on B200); other GPUs and ROCm keep the tile kernel."""
+    ok = _FLAT_ARCH_OK.get(device.index)
+    if ok is None:
+        ok = _FLAT_ARCH_OK[device.index] = (
+            device.type == "cuda" and not is_rocm_torch(torch)
+            and tuple(torch.cuda.get_device_capability(device)) == (12, 0)
+        )
+    return ok
+
+
+def _flat_decode_ok(codes):
+    if torch.compiler.is_compiling():
+        return False  # data_ptr() is not traceable
+    mode = os.environ.get("UNSLOTH_NVFP4_FLAT_DEQUANT", "").strip().lower()
+    if mode in ("0", "false", "no", "off"):
+        return False
+    if mode not in ("1", "true", "yes", "on") and not _flat_arch_ok(codes.device):
+        return False
+    return codes.is_contiguous() and codes.shape[2] % 8 == 0 and codes.data_ptr() % 8 == 0
+
+
 def nvfp4_experts_dequantize(codes, scales, global_scale, dtype = torch.bfloat16, transpose = False,
                              multiply = False, token_counts = None, out = None):
     """Dense ``(E, N, K)`` (``transpose``: ``(E, K, N)``) stack of packed ``(E, N, K / 2)`` NVFP4 codes; ``token_counts``
@@ -238,13 +306,25 @@ def nvfp4_experts_dequantize(codes, scales, global_scale, dtype = torch.bfloat16
     if E == 0 or N == 0 or K == 0:
         return buf
     counts = _counts_arg(token_counts, E, codes.device)
+    sc = scales.view(torch.uint8) if scales.dtype != torch.uint8 else scales
+    codes = codes.contiguous()
+    if not transpose and _flat_decode_ok(codes):
+        groups = E * N * (K // NVFP4_GROUP)
+        with torch.cuda.device(codes.device):
+            _nvfp4_experts_flat_kernel[(triton.cdiv(groups, _FLAT_BLOCK_G),)](
+                codes.view(torch.int64), sc.contiguous(), global_scale.to(torch.float32).contiguous(), buf,
+                counts if counts is not None else codes,
+                groups, K // NVFP4_GROUP, N, N // parts, parts,
+                BLOCK_G = _FLAT_BLOCK_G, USE_COUNTS = counts is not None, MULTIPLY = bool(multiply),
+                num_warps = 8, enable_fp_fusion = True,
+            )
+        return buf
     s_oe = N * K
     s_or, s_oc = (1, N) if transpose else (K, 1)
     BLOCK_R, BLOCK_C = (32, 64) if transpose else (8, 128)
-    sc = scales.view(torch.uint8) if scales.dtype != torch.uint8 else scales
     with torch.cuda.device(codes.device):
         _nvfp4_experts_kernel[(E, triton.cdiv(N, BLOCK_R), triton.cdiv(half, BLOCK_C))](
-            codes.contiguous(), sc.contiguous(), global_scale.to(torch.float32).contiguous(), buf,
+            codes, sc.contiguous(), global_scale.to(torch.float32).contiguous(), buf,
             counts if counts is not None else codes,
             N, half, K // NVFP4_GROUP, N // parts, parts, s_oe, s_or, s_oc,
             BLOCK_R = BLOCK_R, BLOCK_C = BLOCK_C, USE_COUNTS = counts is not None, MULTIPLY = bool(multiply),
@@ -430,8 +510,9 @@ class _PackedExpertParam(torch.nn.Parameter):
                 "scales would be left stale. Load a state_dict taken from a packed model."
             )
         if src.packed_transposed != self.packed_transposed or src.packed_scales.shape != self.packed_scales.shape \
-                or src._layout() != self._layout():
-            # Same bytes can be different encodings (IQ4_NL vs Q4_0 blocks), so compare _layout() too.
+                or src._layout() != self._layout() or src._global_layout() != self._global_layout():
+            # Same bytes can be different encodings (IQ4_NL vs Q4_0 blocks). A new global mode or shape would leave a
+            # detached snapshot (shares the tensors, keeps its own mode) decoding stale scales.
             raise RuntimeError(f"Unsloth: {self.packed_format} expert stacks with different layouts cannot be copied")
         torch.Tensor.copy_(self, src, non_blocking = non_blocking)
         # Copy in place when possible: a detached snapshot shares these tensors and must see the new scales.
@@ -445,6 +526,10 @@ class _PackedExpertParam(torch.nn.Parameter):
     def _layout(self):
         return {k: v for k, v in self._init_kwargs().items()
                 if k not in ("packed_dtype", "packed_global_mode") and not isinstance(v, torch.Tensor) and v is not None}
+
+    def _global_layout(self):
+        glob = self.packed_global
+        return (self.packed_global_mode, None if glob is None else tuple(glob.shape))
 
     def _evicted(self):
         return self.data.dim() != 3
@@ -789,12 +874,20 @@ class _OwnPackedGroupedLinear(torch.autograd.Function):
 _COMPANIONS = ("packed_scales", "packed_global")
 
 
+def _symbolic_names(param):
+    # Values are passed as the op's `ints` in `packed_symbolic_ints` order; meta holds `@<i>` slots for them.
+    return tuple(getattr(type(param), "packed_symbolic_ints", ()) or ())
+
+
 def _own_op_meta(param):
-    """`name=<tag><value>` pairs of the non-tensor constructor arguments, or None when one cannot be encoded."""
     kwargs = param._init_kwargs()
+    symbolic = _symbolic_names(param)
     parts = []
     for name in sorted(kwargs):
         if name in _COMPANIONS:
+            continue
+        if name in symbolic:
+            parts.append(f"{name}=@{symbolic.index(name)}")
             continue
         value = kwargs[name]
         if isinstance(value, bool):
@@ -835,6 +928,8 @@ def _parse_own_meta(meta):
                 value = getattr(torch, body)
             elif tag == "s":
                 value = body
+            elif tag == "@":
+                value = _SymbolicSlot(int(body))
             else:
                 value = None
             if name == "~glob":
@@ -845,9 +940,20 @@ def _parse_own_meta(meta):
     return parsed
 
 
-def _own_rebuild(key, codes, scales, glob, meta):
+class _SymbolicSlot(int):
+    """A meta value that is the op's `ints[index]`."""
+
+
+def _resolve(kwargs, ints):
+    if not any(type(v) is _SymbolicSlot for v in kwargs.values()):
+        return kwargs
+    return {k: int(ints[v]) if type(v) is _SymbolicSlot else v for k, v in kwargs.items()}
+
+
+def _own_rebuild(key, codes, scales, glob, meta, ints = ()):
     cls = _OWN_CLASSES[key]
     kwargs, has_glob = _parse_own_meta(meta)
+    kwargs = _resolve(kwargs, ints)
     return cls(codes, packed_scales = scales, packed_global = glob if has_glob else None, **kwargs)
 
 
@@ -873,13 +979,29 @@ def _autocast_off(device_type):
         return contextlib.nullcontext()
 
 
-def _own_op_impl(inputs, codes, scales, glob, counts, key, meta, rows, cols, transpose_b):
-    if type(codes) is not torch.Tensor:
-        codes = codes.as_subclass(torch.Tensor)  # an eager call passes the stack itself
+def _is_the_stack(codes, scales, glob, key, meta, ints = ()):
+    """True when ``codes`` is the stack itself with the companions and arguments the op was given."""
+    if type(codes) is not _OWN_CLASSES.get(key) or codes.packed_scales is not scales:
+        return False
+    if (codes.packed_global is not glob) if codes.packed_global is not None else glob.numel():
+        return False
+    symbolic = _symbolic_names(codes)
+    if len(symbolic) != len(ints) or any(int(getattr(codes, n)) != int(v) for n, v in zip(symbolic, ints)):
+        return False
+    return _own_op_meta(codes) == meta
+
+
+def _own_op_impl(inputs, codes, scales, glob, counts, key, meta, rows, cols, transpose_b, ints = ()):
     # Inputs arrive already in the autocast dtype (_own_grouped_linear): an eager call still runs under the caller's
     # autocast and a compiled one does not, so keep it off here for both to compute the same products.
     with torch.no_grad(), _autocast_off(inputs.device.type):
-        param = _own_rebuild(key, codes, scales, glob, meta)
+        if _is_the_stack(codes, scales, glob, key, meta, ints):
+            # Run the stack itself so its cross-call caches (GGUF fp16 lift bounds: one full decode) survive.
+            param = codes
+        else:
+            if type(codes) is not torch.Tensor:
+                codes = codes.as_subclass(torch.Tensor)
+            param = _own_rebuild(key, codes, scales, glob, meta, ints)
         return _own_grouped_impl(inputs, param, counts, transpose_b)
 
 
@@ -943,6 +1065,66 @@ except Exception:  # pragma: no cover
     _OWN_OP = False
 
 
+_OWN_OP_V2 = None
+
+
+def _register_own_op_v2():
+    global _OWN_OP_V2
+    if _OWN_OP_V2 is not None:
+        return _OWN_OP_V2 or None
+    _OWN_OP_V2 = False
+    custom_op = getattr(getattr(torch, "library", None), "custom_op", None)
+    if custom_op is None or not hasattr(torch.library, "register_autograd"):
+        return None
+    try:
+        op = torch.ops.unsloth_zoo.packed_experts_own_mm_v2.default
+    except (AttributeError, RuntimeError):
+        op = None
+    if op is None:
+        try:
+            from typing import List
+
+            @custom_op("unsloth_zoo::packed_experts_own_mm_v2", mutates_args = ())
+            def packed_experts_own_mm_v2(
+                inputs: torch.Tensor, codes: torch.Tensor, scales: torch.Tensor, glob: torch.Tensor,
+                counts: torch.Tensor, key: str, meta: str, ints: List[int], rows: int, cols: int, transpose_b: bool,
+            ) -> torch.Tensor:
+                return _own_op_impl(inputs, codes, scales, glob, counts, key, meta, rows, cols, transpose_b, ints)
+
+            @packed_experts_own_mm_v2.register_fake
+            def _(inputs, codes, scales, glob, counts, key, meta, ints, rows, cols, transpose_b):
+                return inputs.new_empty((inputs.shape[0], rows if transpose_b else cols))
+
+            def _setup(ctx, inputs, output):
+                _, codes, scales, glob, counts, key, meta, ints, rows, cols, transpose_b = inputs
+                ctx.save_for_backward(codes, scales, glob, counts)
+                ctx.key, ctx.meta, ctx.ints = key, meta, ints
+                ctx.rows, ctx.cols, ctx.transpose_b = rows, cols, transpose_b
+
+            def _backward(ctx, grad):
+                codes, scales, glob, counts = ctx.saved_tensors
+                dx = None
+                if ctx.needs_input_grad[0]:
+                    dx = torch.ops.unsloth_zoo.packed_experts_own_mm_v2(
+                        grad.contiguous(), codes, scales, glob, counts, ctx.key, ctx.meta, ctx.ints, ctx.rows,
+                        ctx.cols, not ctx.transpose_b,
+                    )
+                return dx, None, None, None, None, None, None, None, None, None, None
+
+            packed_experts_own_mm_v2.register_autograd(_backward, setup_context = _setup)
+            op = torch.ops.unsloth_zoo.packed_experts_own_mm_v2.default
+        except Exception:
+            return None
+    _OWN_OP_V2 = op
+    return op
+
+
+try:
+    _register_own_op_v2()
+except Exception:  # pragma: no cover
+    _OWN_OP_V2 = False
+
+
 @torch.compiler.disable
 def _companions_eagerly(param):
     return param._companions()
@@ -962,7 +1144,13 @@ def _own_grouped_linear(inputs, param, counts, transpose_b):
     if not torch.compiler.is_compiling():
         PACKED_EXPERT_STATS["calls"] += 1
     counts = counts.to(device = inputs.device)
-    op = _register_own_op() if _own_op_enabled() else None
+    symbolic = _symbolic_names(param)
+    if not _own_op_enabled():
+        op = None
+    elif symbolic:
+        op = _register_own_op_v2()
+    else:
+        op = _register_own_op()
     key = getattr(type(param), "_unsloth_own_key", None)
     autocast_dtype = None if op is None else _autocast_dtype(inputs)
     if autocast_dtype is not None:
@@ -989,6 +1177,10 @@ def _own_grouped_linear(inputs, param, counts, transpose_b):
     # Logical (E, N, K) rows, or (E, K, N) for a transposed stack; the packed rows are (E, N, *).
     shape = param._original_shape
     rows, cols = (shape[2], shape[1]) if param.packed_transposed else (shape[1], shape[2])
+    if symbolic:
+        values = getattr(param, "packed_symbolic_values", None)
+        ints = list(values()) if values is not None else [getattr(param, n) for n in symbolic]
+        return op(inputs, param, scales, glob, counts, key, meta, ints, int(rows), int(cols), bool(transpose_b))
     return op(inputs, param, scales, glob, counts, key, meta, int(rows), int(cols), bool(transpose_b))
 
 
@@ -1296,7 +1488,7 @@ def quantize_moe_expert_stacks(model, fmt, dtype = None, summary = None):
     """RTN-quantize every frozen 16-bit routed-expert stack in place; returns the count (unknown layouts skipped).
 
     ``summary`` (a dict) receives ``converted`` (stacks), ``dense`` ({reason: [stacks, bytes]} for the ones left 16 bit)
-    and ``unrouted`` (experts modules whose NF4 routing raised: put back to 16 bit, not counted)."""
+    and ``unrouted`` (modules whose NF4 routing raised or declined; restored to 16 bit, not counted)."""
     if fmt not in EXPERTS_QUANTIZE_FORMATS:
         raise ValueError(f"Unsloth: unknown expert quantization {fmt!r}")
     replaced = 0
@@ -1330,6 +1522,7 @@ def quantize_moe_expert_stacks(model, fmt, dtype = None, summary = None):
                 keep_dense(f"contraction dim not a multiple of {mult}", experts)
                 continue
         new = {}
+        had_quant_state = "quant_state" in experts.__dict__
         with torch.no_grad():
             for name, param, transposed in plan:
                 compute = dtype or param.dtype
@@ -1343,14 +1536,18 @@ def quantize_moe_expert_stacks(model, fmt, dtype = None, summary = None):
             experts._parameters[name] = value
         if fmt == "nf4":
             try:
-                from unsloth_zoo.temporary_patches.moe_utils_bnb4bit import _route_generic_bnb4bit_experts_class
-                _route_generic_bnb4bit_experts_class(experts)
+                from unsloth_zoo.temporary_patches.moe_utils_bnb4bit import _expert_forward_is_handled
+                failure = None if _expert_forward_is_handled(experts) else "forward not routed for 4-bit stacks"
             except Exception as error:
+                failure = f"{type(error).__name__}: {error}"
+            if failure is not None:
                 # A 4-bit stack under a forward that was not routed for it would compute garbage: keep 16 bit.
                 for name, param, _ in plan:
                     experts._parameters[name] = param
+                if not had_quant_state:
+                    experts.__dict__.pop("quant_state", None)
                 keep_dense("NF4 routing failed", experts)
-                unrouted.append(f"{module_name or type(experts).__name__}: {type(error).__name__}: {error}")
+                unrouted.append(f"{module_name or type(experts).__name__}: {failure}")
                 continue
         replaced += len(new)
     if summary is not None:

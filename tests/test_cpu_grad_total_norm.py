@@ -187,7 +187,20 @@ def test_public_get_total_norm_left_alone_when_wrapped(monkeypatch):
     assert nn_utils.get_total_norm is other
 
 
-def test_accelerator_clip_gets_the_accurate_norm(patched):
+@pytest.fixture
+def fresh_accelerate_state():
+    """Accelerate's state is process-global: start from none and leave none, whatever ran before."""
+    state = pytest.importorskip("accelerate.state")
+    saved = [(cls, dict(cls._shared_state)) for cls in (state.PartialState, state.AcceleratorState)]
+    for cls, _ in saved:
+        cls._shared_state.clear()
+    yield
+    for cls, values in saved:
+        cls._shared_state.clear()
+        cls._shared_state.update(values)
+
+
+def test_accelerator_clip_gets_the_accurate_norm(patched, fresh_accelerate_state):
     accelerate = pytest.importorskip("accelerate")
     accelerator = accelerate.Accelerator(cpu = True)
     params = [torch.nn.Parameter(torch.zeros_like(t)) for t in _grads()]

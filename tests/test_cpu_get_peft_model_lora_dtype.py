@@ -92,6 +92,21 @@ def test_bfloat16_adapters_need_a_bfloat16_model(monkeypatch, capsys):
     assert "keeping float32 adapters" in capsys.readouterr().out
 
 
+def test_bfloat16_adapters_on_a_bfloat16_model_with_an_fp8_table_first(monkeypatch):
+    # An FP8 embedding is the first floating parameter: the model is still bfloat16.
+    fp8 = getattr(torch, "float8_e4m3fn", None)
+    if fp8 is None:
+        pytest.skip(reason = "torch without float8_e4m3fn")
+    monkeypatch.delenv("UNSLOTH_BF16_STOCHASTIC_ROUNDING", raising = False)
+    FastCPUModel, model = _load_bf16()
+    embed = model.get_input_embeddings()
+    embed.weight = torch.nn.Parameter(embed.weight.detach().to(fp8), requires_grad = False)
+    assert next(p for p in model.parameters() if p.is_floating_point()).dtype == fp8
+    peft_model = FastCPUModel.get_peft_model(model, r = 4, lora_alpha = 4, lora_dtype = torch.bfloat16)
+    adapters = _adapters(peft_model)
+    assert adapters and all(p.dtype == torch.bfloat16 for p in adapters)
+
+
 def _train_lora(tmp_path, monkeypatch, optim, steps = 6):
     from transformers import Trainer, TrainingArguments
     from unsloth_zoo.cpu.trainer import install_cpu_training_defaults

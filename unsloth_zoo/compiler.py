@@ -780,7 +780,7 @@ from unsloth_zoo.loss_utils import (
     fused_linear_cross_entropy,
     unsloth_fused_ce_loss,
 )
-from unsloth_zoo.fused_losses.forward_adapter import lm_head_fake_quantize, lm_head_needs_module_forward, unsloth_fused_lm_head_loss
+from unsloth_zoo.fused_losses.forward_adapter import lm_head_fake_quantize, lm_head_needs_module_forward, lm_head_weight_meta, unsloth_fused_lm_head_loss
 from unsloth_zoo.fused_losses.forward_install import _can_fuse_loss, _fuses_model
 from unsloth_zoo.compiler import lm_head_on_old_cuda_arch
 from unsloth_zoo.fused_losses.cross_entropy_loss import unsloth_count_aware_cross_entropy, unsloth_loss_count_kwargs, unsloth_fsdp_unshard
@@ -3223,17 +3223,20 @@ def _unwrap_undecorated_method(func, owner_qualname):
 pass
 
 
-def _def_parameter_names(source):
-    """Parameter names of the first `def` header in source (header only, so a cut-off body still parses)."""
+def _def_parameter_names(source, variadic = False):
+    """Parameter names of the first `def` header, parsed from the header alone so a cut-off body still parses."""
     match = re.search(r"def\s+\w+\s*\([^)]*\)[^:]*:", source)
     if match is None:
-        return ()
+        return None if variadic else ()
     try:
         node = ast.parse(textwrap.dedent(match.group(0)).strip() + " pass").body[0]
     except SyntaxError:
-        return ()
+        return None if variadic else ()
     args = node.args
-    return tuple(a.arg for a in (*args.posonlyargs, *args.args, *args.kwonlyargs))
+    names = tuple(a.arg for a in (*args.posonlyargs, *args.args, *args.kwonlyargs))
+    if variadic:
+        names += tuple(a.arg for a in (args.vararg, args.kwarg) if a is not None)
+    return names
 pass
 
 
@@ -3434,15 +3437,29 @@ def create_standalone_class(
     # again, causing "got multiple values for argument 'use_cache'".
     keys = list(parameters.keys())
     values = list(parameters.values())
+    # Skip *args/**kwargs and defaulted names the stock definition lacks (5.18's PLE forward has no **kwargs; forwarding raised NameError).
+    emitted = (
+        _def_parameter_names(patched_forward_info[1], variadic = True)
+        if patched_forward_info
+        else None
+    )
     forwarding_parts = []
     for j, (key, value) in enumerate(zip(keys, values)):
         value_str = str(value)
+        if value_str.startswith("*") and emitted is not None and key not in emitted:
+            continue
         if value_str.startswith("**"):
             forwarding_parts.append("**" + key)
         elif value_str.startswith("*"):
             forwarding_parts.append("*" + key)
         elif key == "self":
             forwarding_parts.append("self")
+        elif (
+            emitted is not None
+            and cache_value.get(key, key) not in emitted
+            and value.default is not inspect.Parameter.empty
+        ):
+            continue
         else:
             forwarding_parts.append(f"{key}={cache_value.get(key, key)}")
     pass
@@ -3796,8 +3813,8 @@ if n_items is None:
 pass
 
 if labels is not None: unsloth_fsdp_unshard(self.lm_head)
-requires_grad_ = self.lm_head.weight.requires_grad
-requires_grad_ = requires_grad_ or self.lm_head.weight.dtype == torch.float32
+requires_grad_ = lm_head_weight_meta(self.lm_head).requires_grad
+requires_grad_ = requires_grad_ or lm_head_weight_meta(self.lm_head).dtype == torch.float32
 
 __UNSLOTH_TRAINING_STANCE_MARKER__
 if RETURN_HIDDEN_STATES:
@@ -3818,12 +3835,12 @@ elif labels is None:
         logits = logits / (\\4)
         logits = torch.tanh(logits)
         logits = logits * (\\4)
-elif ((\\2) == () and (\\3) == ()) and (UNSLOTH_ENABLE_CCE and HAS_CUT_CROSS_ENTROPY) and not lm_head_on_old_cuda_arch(self.lm_head.weight) and NOT_RETURN_LOGITS and _can_fuse_loss(self.loss_function) and labels is not None and not requires_grad_ and not lm_head_needs_module_forward(self.lm_head) and getattr(self.lm_head, "bias", None) is None:
+elif ((\\2) == () and (\\3) == ()) and (UNSLOTH_ENABLE_CCE and HAS_CUT_CROSS_ENTROPY) and not lm_head_on_old_cuda_arch(lm_head_weight_meta(self.lm_head)) and NOT_RETURN_LOGITS and _can_fuse_loss(self.loss_function) and labels is not None and not requires_grad_ and not lm_head_needs_module_forward(self.lm_head) and getattr(self.lm_head, "bias", None) is None:
     _hidden_states, lm_head_weight = lm_head_fake_quantize(self.lm_head, hidden_states\\1)
     loss = fused_linear_cross_entropy(
         hidden_states      = _hidden_states,
         lm_weight          = lm_head_weight,
-        labels             = labels.to(self.lm_head.weight.device),
+        labels             = labels.to(lm_head_weight_meta(self.lm_head).device),
         num_items_in_batch = n_items,
         logit_softcapping  = None if (\\4) == () else (\\4),
     )
@@ -3898,8 +3915,8 @@ if (\\9) != () and type(\\9) is dict:
     if not torch.is_tensor(explicit_shift_labels): explicit_shift_labels = None
 
 if labels is not None: unsloth_fsdp_unshard(self.lm_head)
-requires_grad_ = self.lm_head.weight.requires_grad
-requires_grad_ = requires_grad_ or self.lm_head.weight.dtype == torch.float32
+requires_grad_ = lm_head_weight_meta(self.lm_head).requires_grad
+requires_grad_ = requires_grad_ or lm_head_weight_meta(self.lm_head).dtype == torch.float32
 
 __UNSLOTH_TRAINING_STANCE_MARKER__
 if RETURN_HIDDEN_STATES:
@@ -3920,12 +3937,12 @@ elif labels is None:
         logits = logits / (\\4)
         logits = torch.tanh(logits)
         logits = logits * (\\4)
-elif ((\\2) == () and (\\3) == ()) and (UNSLOTH_ENABLE_CCE and HAS_CUT_CROSS_ENTROPY) and not lm_head_on_old_cuda_arch(self.lm_head.weight) and NOT_RETURN_LOGITS and _can_fuse_loss(self.loss_function) and labels is not None and not requires_grad_ and not lm_head_needs_module_forward(self.lm_head) and explicit_shift_labels is None and getattr(self.lm_head, "bias", None) is None:
+elif ((\\2) == () and (\\3) == ()) and (UNSLOTH_ENABLE_CCE and HAS_CUT_CROSS_ENTROPY) and not lm_head_on_old_cuda_arch(lm_head_weight_meta(self.lm_head)) and NOT_RETURN_LOGITS and _can_fuse_loss(self.loss_function) and labels is not None and not requires_grad_ and not lm_head_needs_module_forward(self.lm_head) and explicit_shift_labels is None and getattr(self.lm_head, "bias", None) is None:
     _hidden_states, lm_head_weight = lm_head_fake_quantize(self.lm_head, hidden_states\\1)
     loss = fused_linear_cross_entropy(
         hidden_states      = _hidden_states,
         lm_weight          = lm_head_weight,
-        labels             = labels.to(self.lm_head.weight.device),
+        labels             = labels.to(lm_head_weight_meta(self.lm_head).device),
         num_items_in_batch = n_items,
         logit_softcapping  = None if (\\4) == () else (\\4),
     )
@@ -3967,7 +3984,7 @@ elif _can_fuse_loss(self.loss_function) and labels is not None and not NOT_RETUR
         logits = logits / (\\4)
         logits = torch.tanh(logits)
         logits = logits * (\\4)
-    loss = self.loss_function(logits, labels.to(self.lm_head.weight.device), vocab_size=\\8, **\\9)
+    loss = self.loss_function(logits, labels.to(lm_head_weight_meta(self.lm_head).device), vocab_size=\\8, **\\9)
 else:
     logits = self.lm_head(hidden_states\\1)
     if (\\2) != ():
@@ -3978,7 +3995,7 @@ else:
         logits = logits / (\\4)
         logits = torch.tanh(logits)
         logits = logits * (\\4)
-    loss = self.loss_function(\\6, \\7.to(self.lm_head.weight.device), vocab_size=\\8, **\\9__UNSLOTH_NON_CAUSAL__)
+    loss = self.loss_function(\\6, \\7.to(lm_head_weight_meta(self.lm_head).device), vocab_size=\\8, **\\9__UNSLOTH_NON_CAUSAL__)
 """.replace("__DYNAMO__RECOMPILING__", __DYNAMO__RECOMPILING__)
 
 cross_entropy_find_3 = """
@@ -4026,8 +4043,8 @@ if n_items is None:
 pass
 
 if labels is not None: unsloth_fsdp_unshard(self.lm_head)
-requires_grad_ = self.lm_head.weight.requires_grad
-requires_grad_ = requires_grad_ or self.lm_head.weight.dtype == torch.float32
+requires_grad_ = lm_head_weight_meta(self.lm_head).requires_grad
+requires_grad_ = requires_grad_ or lm_head_weight_meta(self.lm_head).dtype == torch.float32
 
 __UNSLOTH_TRAINING_STANCE_MARKER__
 if RETURN_HIDDEN_STATES:
