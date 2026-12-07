@@ -2635,7 +2635,7 @@ def _dense_lora_mm_fp32(a, b):
         try:
             return torch.mm(a, b, out_dtype = torch.float32)
         except torch.cuda.OutOfMemoryError:
-            # Out of memory says nothing about out_dtype support, and the fp32 copies below would need more.
+            # OOM says nothing about out_dtype support; the fp32 copies below need more memory.
             raise
         except (TypeError, RuntimeError, NotImplementedError):
             _DENSE_LORA_MM_FP32[0] = False

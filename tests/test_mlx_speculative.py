@@ -1595,9 +1595,7 @@ def test_a_lone_text_row_gets_its_own_prefill_positions_back():
 
 
 def test_a_cached_prefix_row_keeps_its_primed_positions(monkeypatch):
-    """A row resumed from its prompt cache prefills with explicit position ids (primed from the whole prompt), which
-    the model does not keep, and generate_step clears the model's copy for a drafter: admit must record the primed
-    ones, or a lone resumed row decodes with the layout a departed row left on the model."""
+    """admit records a resumed row's explicit position ids, so a lone row never decodes on a departed row's layout."""
     import sys
     import mlx.core as mx
     from unsloth_zoo.mlx.speculative import DraftController, EngineRow, SpeculativeDraft, SpeculativeEngine, _Row
