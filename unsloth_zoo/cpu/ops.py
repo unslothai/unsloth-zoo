@@ -1216,6 +1216,84 @@ def patch_causal_conv1d_fallback(model):
     return patched
 
 
+class _RMSNormRowStats(torch.autograd.Function):
+    """x * rsqrt(mean(x^2) + eps) in fp32, cast back to x's dtype. Saves the half-precision input and one fp32 rstd per
+    row; eager autograd saves the fp32 upcast of x instead (twice x's bytes, a third of a LoRA step's activations)."""
+
+    @staticmethod
+    def forward(ctx, x, eps):
+        x32 = x.to(torch.float32)
+        rstd = torch.rsqrt(x32.pow(2).mean(-1, keepdim = True) + eps)
+        ctx.save_for_backward(x, rstd)
+        return (x32 * rstd).to(x.dtype)
+
+    @staticmethod
+    def backward(ctx, grad):
+        x, rstd = ctx.saved_tensors
+        xhat = x.to(torch.float32) * rstd
+        grad = grad.to(torch.float32)
+        dot = (grad * xhat).mean(-1, keepdim = True)
+        return ((grad - xhat * dot) * rstd).to(x.dtype), None
+
+
+_RMS_NORM_ROWSTATS_CALLS = [0]
+
+
+def _rms_norm_eps(module):
+    for name in ("variance_epsilon", "eps"):
+        eps = getattr(module, name, None)
+        if isinstance(eps, float):
+            return eps
+    return None
+
+
+def _rms_norm_rowstats_forward(self, hidden_states):
+    weight = self.weight
+    if hidden_states.dtype is not weight.dtype or hidden_states.device.type != "cpu" or not torch.is_grad_enabled() \
+            or torch.compiler.is_compiling() or not (hidden_states.requires_grad or weight.requires_grad):
+        return self._unsloth_eager_rms_norm(hidden_states)
+    _RMS_NORM_ROWSTATS_CALLS[0] += 1
+    return weight * _RMSNormRowStats.apply(hidden_states, self._unsloth_rms_eps)
+
+
+def patch_cpu_rms_norm(model):
+    """Eager bf16 / fp16 training: RMSNorm modules whose forward is exactly weight * (x.float() * rsqrt(mean(x^2) + eps))
+    .to(dtype) (checked bit for bit on the module) save x plus a per-row rstd instead of the fp32 upcast. Gemma's
+    (1 + weight) and fp32 variants fail the check and stay as they are. Compiled layers trace the original forward.
+    UNSLOTH_CPU_RMSNORM_ROWSTATS=0 turns it off."""
+    if os.environ.get("UNSLOTH_CPU_RMSNORM_ROWSTATS", "1").strip().lower() in ("0", "false", "no", "off"):
+        return 0
+    patched = 0
+    for module in model.modules():
+        if "_unsloth_eager_rms_norm" in vars(module) or not type(module).__name__.endswith("RMSNorm"):
+            continue
+        weight = getattr(module, "weight", None)
+        eps = _rms_norm_eps(module)
+        if not isinstance(weight, torch.nn.Parameter) or weight.dim() != 1 or eps is None \
+                or weight.dtype not in (torch.bfloat16, torch.float16) or weight.device.type != "cpu":
+            continue
+        try:
+            with torch.no_grad():
+                gen = torch.Generator().manual_seed(0)
+                x = (torch.randn((3, weight.numel()), generator = gen) * 3).to(weight.dtype)
+                same = torch.equal(module.forward(x), weight * _rms_norm_reference(x, eps))
+        except Exception:
+            same = False
+        if not same:
+            continue
+        module._unsloth_eager_rms_norm = module.forward
+        module._unsloth_rms_eps = eps
+        # A deepcopy (TRL reference models) rebinds the method to the copy.
+        module.forward = types.MethodType(_rms_norm_rowstats_forward, module)
+        patched += 1
+    return patched
+
+
+def _rms_norm_reference(x, eps):
+    x32 = x.to(torch.float32)
+    return (x32 * torch.rsqrt(x32.pow(2).mean(-1, keepdim = True) + eps)).to(x.dtype)
+
+
 def chunked_linear_cross_entropy(hidden, weight, labels, num_items_in_batch = None,
                                  ignore_index = -100, shift_labels = None, chunk_rows = None,
                                  softcap = None, logit_scale = 1.0, head_grad_link = None):

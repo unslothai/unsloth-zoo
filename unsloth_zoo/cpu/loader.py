@@ -37,7 +37,7 @@ from .runtime import available_ram, cpu_bf16_supported, cpu_bnb_4bit_supported, 
 from .fp16_decode import fp16_decode, fp16_decode_wanted, release_fp16_decode
 from .ops import (
     Bf16StoredLinear, _inner_model_name, patch_causal_conv1d_fallback, patch_chunked_causal_lm_loss, set_bf16_stored_dtype,
-    patch_cpu_router_aux_ga,
+    patch_cpu_rms_norm, patch_cpu_router_aux_ga,
     store_frozen_linears_in_bf16,
 )
 
@@ -1450,6 +1450,7 @@ class FastCPUModel:
             # upcast costs decode speed (about 3x per projection at one token), training pays nothing for it.
             model._unsloth_cpu_frozen_bf16 = "forced" if frozen_env in ("1", "true", "yes", "on") else "training"
         patch_causal_conv1d_fallback(model)
+        patch_cpu_rms_norm(model)
         # Also for a checkpoint that ships its own 4-bit quantization_config.
         _disable_bnb_cpu_weight_packing(model)
         model.max_seq_length = max_seq_length
