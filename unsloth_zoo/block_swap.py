@@ -1965,6 +1965,15 @@ class BlockSwap:
                 f"Unsloth: offload_layers cannot fit even the disk tier's staging ring ({ring / 2**30:.2f} GiB, two "
                 f"of the largest swapped layer) in host RAM ({max(budget, 0) / 2**30:.2f} GiB usable). {error}")
         budget -= ring + largest
+        registered = _can_register()
+
+        def host_commit(spilled):
+            # The chunked fallback pads to powers of two: the byte sum can fit here and fail the host recheck.
+            kept = [b for k, b in enumerate(self.blocks) if b.disk is None and k not in vram and k not in spilled]
+            if registered:
+                return sum(b.nbytes() for b in kept)
+            return _chunked_bytes([b.sizes for b in kept])
+
         used, spill = 0, set()
         for k, b in enumerate(self.blocks):
             if b.disk is not None or k in vram:
@@ -1973,12 +1982,15 @@ class BlockSwap:
                 spill.add(k)
             else:
                 used += b.nbytes()
+        if not registered:
+            for k in reversed(movable):
+                if host_commit(spill) <= budget:
+                    break
+                spill.add(k)
         if not spill:
             return False
         spread = _disk_placement(movable, len(spill), self.depth)
-        if spread is not None and sum(self.blocks[k].nbytes() for k in movable if k not in spread) \
-                + sum(b.nbytes() for k, b in enumerate(self.blocks)
-                      if b.disk is None and k not in movable and k not in vram) <= budget:
+        if spread is not None and host_commit(spread) <= budget:
             spill = spread
         index_of = getattr(mod, "checkpoint_index", None)
         owner = getattr(self, "_owner", None)
