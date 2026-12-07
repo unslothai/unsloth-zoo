@@ -295,3 +295,24 @@ def test_frozen_bf16_get_peft_model_restores_bf16_and_forced_storage_stays():
     forced.generate(input_ids = torch.tensor([[1, 2]]), max_new_tokens = 2, do_sample = False, pad_token_id = 0)
     loader.FastCPUModel.for_inference(forced)
     assert _stored_dtypes(forced) == {torch.bfloat16}
+
+
+@pytest.mark.parametrize("trainable, expect_off", [(False, True), (True, False)])
+def test_auto_gradient_checkpointing_budget_leaves_room_for_optimizer_states(monkeypatch, trainable, expect_off):
+    """2 x 2048 tokens of a 2 layer fp32 SDPA model keep ~39 MB of activations: 100 MB free turns checkpointing off for
+    LoRA-like training (frozen weights), but full fine-tuning first reserves a gradient and two AdamW moments for its
+    ~4.2M weights (~67 MB), which leaves too little and keeps checkpointing."""
+    from transformers import LlamaConfig, LlamaForCausalLM
+    from unsloth_zoo.cpu import trainer
+    monkeypatch.setattr(trainer, "available_ram", lambda: 100 << 20)
+    monkeypatch.delenv("UNSLOTH_CPU_AUTO_GC", raising = False)
+    monkeypatch.delenv("LOCAL_WORLD_SIZE", raising = False)
+    config = LlamaConfig(vocab_size = 32000, hidden_size = 64, intermediate_size = 128, num_hidden_layers = 2,
+                         num_attention_heads = 4, num_key_value_heads = 2, attn_implementation = "sdpa")
+    model = LlamaForCausalLM(config)
+    model.requires_grad_(trainable)
+    model._unsloth_cpu_gradient_checkpointing = "unsloth"
+    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs = {"use_reentrant": False})
+    args = _GcArgs(length = 2048, batch = 2)
+    assert bool(trainer._auto_cpu_gradient_checkpointing(model, args)) is expect_off
+    assert args.gradient_checkpointing is (not expect_off)
