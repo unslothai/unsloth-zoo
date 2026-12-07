@@ -536,6 +536,10 @@ def test_a_trimmed_round_verifies_the_width_its_drafts_pay_for(monkeypatch):
     assert controller.draft_cost[7].count == 2 and controller.draft_cost[3].value is None
     costs([(w, 5.0 + 0.1 * (w - 1)) for w in range(1, 9)])
     assert width([0.99, 0.6] + [0.2] * 5) == 4
+    from mlx_simulation import mlx_is_simulated
+
+    if mlx_is_simulated():
+        pytest.skip("the engine round below needs real mlx streams and mlx_vlm.speculative; the controller checks above ran")
     from unsloth_zoo.mlx.speculative import ContextDrafter, ContextRow, mx
     c = DraftController(max_depth = 7, max_copy = 12, min_window = 4, probe_every = 2, probe_backoff = 8)
     c.trims, c.cycle_cost[1], s = True, controller.cycle_cost[1], [RowState(c.new_reply(), remaining = 200)]
