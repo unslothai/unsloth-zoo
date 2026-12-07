@@ -1548,3 +1548,102 @@ def test_initial_tree_finishes_before_first_token_only_when_eligible(monkeypatch
         from unsloth_zoo.mlx import inference as I; evals, pushed, prepped, c_arr = [], [], [], mx.zeros((1,))
         [monkeypatch.setattr(*p, raising=False) for p in ((s.ContextDrafter, "push", lambda self, d, t, h: pushed.append(h)), (I, "draft_tree_accept", lambda tr, tgt: (mx.array([0, 1], mx.int32), mx.array([1, 1], mx.int32))), (I, "tree_commit", lambda tx, c, r: None), (mx, "async_eval", lambda *a: evals.append(a)), (drafter, "tree_budget", None), (drafter, "tree_calibration", None), (drafter, "tree", lambda d, n: SimpleNamespace(tokens=mx.array([5, 6]), rank=mx.array([0, 1]), block=None)), (drafter, "predraft", lambda *a: None), (drafter, "prefetch", lambda *a: None))]
         assert [(evals.clear(), pushed.clear(), prepped.clear(), (ctrl := DraftController(max_depth=7)), ov and setattr(ctrl, "plan", ctrl.plan), _bare_engine(SpeculativeEngine, _rows=[SimpleNamespace(pending=5, emitted=0, finished=done, draft_n=0, draft_n_accepted=0, draft=SimpleNamespace(predrafted=pre), logprobs=lambda l: l, draw=lambda l, e: (mx.array([6, 7], mx.int32), None), take=lambda t, sc: t)], controller=ctrl, drafter=drafter, _stream=mx.default_stream(mx.default_device()), cache=[SimpleNamespace(state=[c_arr])], draft_cache=[SimpleNamespace(state=[c_arr])] if dc else None, _exact=ex, _verify=lambda x: (mx.zeros((1, 2, 8)), mx.ones((1, 2, 4)), SimpleNamespace(abort=lambda: None)), _prepare_next_plan=lambda: prepped.append(1))._tree_round(RoundPlan("round", rows=(RowPlan("draft", 7),), tree=2), [RowState(ctrl._reply_stats())]), (None if pushed[0] is None else pushed[0].shape, any(isinstance(a[0], list) and a[0][0][0] is c_arr for a in evals), len(evals), len(prepped)))[-1] for done, ex, dc, pre, ov in ((False, True, False, object(), False), (True, True, False, object(), False), (False, False, False, None, False), (False, True, True, object(), True))] == [(None, False, 2, 0), (None, True, 3, 0), ((2, 4), True, 3, 0), (None, True, 3, 1)]
+
+
+def test_one_row_steps_position_as_mlx_vlms_decode_step():
+    """One row: delta on the model, no ``rope_deltas`` (three-plane positions drift on Metal). Several rows pass theirs."""
+    from unsloth_zoo.mlx.speculative import SpeculativeEngine
+
+    lm = SimpleNamespace(_rope_deltas = None)
+    engine = _bare_engine(SpeculativeEngine, lm = lm, _mrope = True, _rows = [SimpleNamespace(rope_delta = 0)])
+    assert engine._position_kwargs() == {}
+    assert lm._rope_deltas.tolist() == [[0]]
+    engine._rows = [SimpleNamespace(rope_delta = 0), SimpleNamespace(rope_delta = 5)]
+    kwargs = engine._position_kwargs()
+    assert kwargs["rope_deltas"].tolist() == [[0], [5]]
+    engine._mrope = False
+    assert engine._position_kwargs() == {}
+
+
+def test_a_lone_text_row_gets_its_own_prefill_positions_back():
+    """An image row's prefill leaves 3D position ids on the model; once it leaves, the text row's step must not
+    keep them (qwen3_5 would position the text row in three planes, unlike mlx-vlm's decode step)."""
+    import mlx.core as mx
+    from unsloth_zoo.mlx.speculative import DraftController, EngineRow, SpeculativeDraft, SpeculativeEngine, _Row
+
+    text_positions, image_positions = mx.zeros((1, 4), mx.int32), mx.zeros((3, 1, 6), mx.int32)
+    lm = SimpleNamespace(_rope_deltas = None, _position_ids = text_positions)
+    draft = object.__new__(SpeculativeDraft)
+    draft.drafter = None
+    text = draft._started(lm, EngineRow(None, 1, [1, 2, 3, 4]), SimpleNamespace(hidden_states = None))
+    assert text.rope_positions is text_positions
+    lm._position_ids, lm._rope_deltas = image_positions, mx.array([[-2]])
+    image = draft._started(lm, EngineRow(None, 1, [5, 6, 7]), SimpleNamespace(hidden_states = None))
+    assert image.rope_positions is image_positions and image.rope_delta == -2
+
+    controller = DraftController(max_depth = 2)
+    rows = [_Row(text, controller), _Row(image, controller)]
+    engine = _bare_engine(SpeculativeEngine, lm = lm, _mrope = True, _rows = rows)
+    assert engine._position_kwargs()["rope_deltas"].tolist() == [[0], [-2]]
+    assert lm._position_ids is image_positions
+    engine._rows = rows[:1]
+    assert engine._position_kwargs() == {}
+    assert lm._position_ids is text_positions and lm._rope_deltas.tolist() == [[0]]
+    engine._rows = rows[1:]
+    engine._position_kwargs()
+    assert lm._position_ids is image_positions and lm._rope_deltas.tolist() == [[-2]]
+
+
+def test_a_cached_prefix_row_keeps_its_primed_positions(monkeypatch):
+    """admit records a resumed row's explicit position ids, so a lone row never decodes on a departed row's layout."""
+    import sys
+    import mlx.core as mx
+    from unsloth_zoo.mlx.speculative import DraftController, EngineRow, SpeculativeDraft, SpeculativeEngine, _Row
+
+    lm = SimpleNamespace(_rope_deltas = None, _position_ids = None)
+
+    def generate_step(input_ids, model, pixel_values, mask, draft_model = None, draft_kind = None, **kwargs):
+        # As mlx-vlm: a drafter resets the model's mRoPE state; the model takes explicit positions without storing them.
+        lm._position_ids = None
+        lm._rope_deltas = kwargs.get("rope_deltas", None)
+        out = SimpleNamespace(
+            logits = mx.zeros((1, 1, 8)), hidden_states = None,
+            cross_attention_states = None, encoder_outputs = None,
+        )
+        yield from draft_model.rounds(model, [], input_ids, None, None, out, max_tokens = 4) or ()
+        yield 0, None
+
+    monkeypatch.setitem(sys.modules, "mlx_vlm.generate.ar", SimpleNamespace(generate_step = generate_step))
+    draft = object.__new__(SpeculativeDraft)
+    draft.drafter, draft._admitted, draft._request = None, None, None
+    text_positions, image_positions = mx.zeros((1, 6), mx.int32), mx.zeros((3, 1, 9), mx.int32)
+    text, _ = draft.admit(
+        lm, EngineRow(None, 0, [1, 2, 3, 4, 5, 6]), mx.array([[6]]),
+        position_ids = text_positions, rope_deltas = mx.array([[0]]),
+    )
+    assert text.rope_positions is text_positions
+    image, _ = draft.admit(
+        lm, EngineRow(None, 0, list(range(9))), mx.array([[8]]),
+        position_ids = image_positions, rope_deltas = mx.array([[-2]]),
+    )
+    assert image.rope_positions is image_positions and image.rope_delta == -2
+
+    # A fresh image row's prefill leaves 3D positions; once it leaves, the lone resumed text row gets its 2D ones.
+    lm._position_ids = mx.zeros((3, 1, 5), mx.int32)
+    engine = _bare_engine(SpeculativeEngine, lm = lm, _mrope = True, _rows = [_Row(text, DraftController(max_depth = 2))])
+    assert engine._position_kwargs() == {}
+    assert lm._position_ids is text_positions
+    engine._rows = [_Row(image, DraftController(max_depth = 2))]
+    engine._position_kwargs()
+    assert lm._position_ids is image_positions and lm._rope_deltas.tolist() == [[-2]]
+
+
+def test_a_drafting_rows_step_carries_its_capture_but_no_rope_deltas():
+    """A drafting row's step asks only for the drafter's hidden states."""
+    from unsloth_zoo.mlx.speculative import SpeculativeEngine
+
+    lm = SimpleNamespace(_rope_deltas = None)
+    row = SimpleNamespace(rope_delta = 2, draft = object())
+    engine = _bare_engine(SpeculativeEngine, lm = lm, _mrope = True, _rows = [row])
+    assert engine._kwargs() == {"return_hidden": True}
+    assert lm._rope_deltas.tolist() == [[2]]

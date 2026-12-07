@@ -543,15 +543,26 @@ def _linear_impl(x, packed, ggml_type, shape, bias, trans_b):
     gemv = M == 1 and trans_b
     # float32 activations take the one-row GEMV or dequantize + matmul only: tl.dot rounds them to tf32, and the
     # multi-row GEMV returned wrong rows for them on T4 with Triton 3.6.
-    fused = M > 0 and _fused_ok(x, ggml_type)
+    # Kernels add one bias element per output column; a scalar or per-row bias broadcasts through F.linear.
+    # A (1, ..., N) bias no wider than x is that same column vector: F.linear's output shape does not change.
+    if (
+        bias is not None and 1 < bias.dim() <= x.dim()
+        and bias.shape[-1] == outer and bias.numel() == outer
+    ):
+        bias = bias.reshape(outer)
+    fused = M > 0 and (bias is None or (bias.dim() == 1 and bias.numel() == outer)) and _fused_ok(x, ggml_type)
     half = x.dtype != torch.float32
-    rows = fused and half and not gemv and trans_b and M <= _gemv_rows_max(x.device)
+    rows = (
+        fused and half and not gemv and trans_b and M <= _gemv_rows_max(x.device)
+        and (_FUSED_MAX_ROWS is None or M <= _FUSED_MAX_ROWS)
+    )
     if fused and (gemv or rows or (half and M <= _fused_max_rows(x.device, ggml_type))):
         try:
             x2 = x2.contiguous()
             # The kernels read the bias at unit stride: a strided view (bias[::2]) would add the wrong elements.
+            # Cast to x's dtype as F.linear on the dequantize + matmul route does, so the routes agree.
             if bias is not None:
-                bias = bias.contiguous()
+                bias = _bias_like(bias, x).contiguous()
             out = torch.empty((M, outer), dtype = x.dtype, device = x.device)
             with torch.cuda.device(x.device):
                 if gemv:
@@ -619,6 +630,7 @@ def _linear_setup(ctx, inputs, output):
     ctx.ggml_type = ggml_type
     ctx.shape = list(shape)
     ctx.bias_grad = bias is not None and bias.requires_grad
+    ctx.bias_shape = bias.shape if ctx.bias_grad else None
 
 
 def _linear_backward(ctx, grad):
@@ -626,7 +638,11 @@ def _linear_backward(ctx, grad):
     grad_x = None
     if ctx.needs_input_grad[0]:
         grad_x = _linear_bwd_op(grad.contiguous(), packed, ctx.ggml_type, ctx.shape)
-    grad_b = grad.reshape(-1, grad.shape[-1]).sum(0) if ctx.bias_grad else None
+    grad_b = None
+    if ctx.bias_grad:
+        # A (K,) input with a (1, N) bias gives a (N,) output: restore the dims the broadcast dropped first.
+        grad_b = grad.reshape((1,) * max(0, len(ctx.bias_shape) - grad.dim()) + tuple(grad.shape))
+        grad_b = grad_b.sum_to_size(ctx.bias_shape)
     return grad_x, None, None, None, grad_b
 
 

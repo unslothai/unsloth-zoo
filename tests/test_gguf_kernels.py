@@ -171,10 +171,12 @@ def gemv_rows(monkeypatch):
     real = gguf_ops._gemv_rows_launch
 
     def spy(*a, **k):
-        calls.append(a[5])
-        return real(*a, **k)
+        out = real(*a, **k)
+        calls.append(a[5])  # completed launches only: a launch that raised falls back silently
+        return out
 
     monkeypatch.setattr(gguf_ops, "_gemv_rows_max", lambda device: 16)
+    monkeypatch.setattr(gguf_ops, "_FUSED_MAX_ROWS", None)  # an exported UNSLOTH_GGUF_FUSED_MAX_ROWS caps it
     monkeypatch.setattr(gguf_ops, "_gemv_rows_launch", spy)
     return calls
 
@@ -207,7 +209,7 @@ def test_gemv_rows_vs_fp64(ggml_type, M, gemv_rows):
         assert e_got.max() <= e_stock.max() + torch.finfo(dtype).eps * ref_b.abs().max().item()
         # rows in another order give the same rows bitwise: no cross-row leakage, row masks right
         assert torch.equal(gguf_linear(x.flip(0), packed, ggml_type, (N, K)).flip(0), got), seed
-    assert gemv_rows and all(m >= 2 for m in gemv_rows)
+    assert gemv_rows == [M] * 9
 
 
 @cuda

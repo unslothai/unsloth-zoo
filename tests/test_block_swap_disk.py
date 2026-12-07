@@ -240,11 +240,61 @@ def test_plan_disk_budgets_this_ranks_share_of_host_ram(monkeypatch, world):
     monkeypatch.setattr(_disk, "host_limit_bytes", lambda: None)
     monkeypatch.setattr(_disk, "_shared_spill", lambda nbytes: None)
     monkeypatch.setattr(_disk, "_round_up", lambda n: n)
+    monkeypatch.setattr(_disk, "staging_slot_bytes", lambda n: n)
     monkeypatch.setenv("LOCAL_WORLD_SIZE", str(world))
     monkeypatch.setenv("UNSLOTH_OFFLOAD_DISK_PLACEMENT", "tail")
+    # Registered arena: the host commit is the plain byte sum (the chunked fallback is covered below).
+    monkeypatch.setattr(_mod, "_can_register", lambda: True)
     assert BlockSwap._plan_disk(stub, "refused") is True
     # 12 blocks of free RAM (world 1) or 6 (world 2), less the staging ring (2) and a block of lag (1).
     assert len(stub._to_spill) == 10 - (12 // world - 3)
+
+
+def _plan_disk_unregistered(monkeypatch, sizes_mib, limit_mib, placement, register = False):
+    """_plan_disk with cudaHostRegister off (the chunked fallback) unless `register`: (spill set, host commit of the
+    kept blocks, the plan's budget), in MiB."""
+    from types import SimpleNamespace
+    mib = 1 << 20
+    blocks = [SimpleNamespace(disk = None, sizes = {"cpu": n * mib}, params = [object()],
+                              nbytes = (lambda n = n: n * mib)) for n in sizes_mib]
+    stub = SimpleNamespace(blocks = blocks, _host_credit = [0] * len(blocks), depth = 1)
+    monkeypatch.setattr(_mod, "_host_free", lambda: (64 << 30, 32 << 30))
+    monkeypatch.setattr(_mod, "_can_register", lambda: register)
+    monkeypatch.setattr(_disk, "disk_tier_reason", lambda: None)
+    monkeypatch.setattr(_disk, "host_limit_bytes", lambda: limit_mib * mib)
+    monkeypatch.setattr(_disk, "_shared_spill", lambda nbytes: None)
+    monkeypatch.setattr(_disk, "_round_up", lambda n: n)
+    monkeypatch.delenv("LOCAL_WORLD_SIZE", raising = False)
+    monkeypatch.setenv("UNSLOTH_OFFLOAD_DISK_PLACEMENT", placement)
+    assert BlockSwap._plan_disk(stub, "refused") is True
+    kept = [b.sizes for k, b in enumerate(blocks) if k not in stub._to_spill]
+    # Staging ring (two of the largest) and a largest block of release lag come off the limit first.
+    budget = limit_mib - 3 * max(sizes_mib)
+    return stub._to_spill, _mod._chunked_bytes(kept) // mib, budget
+
+
+@pytest.mark.parametrize("placement", ["tail", "spread"])
+def test_plan_disk_fits_the_chunked_host_commit(monkeypatch, placement):
+    """Without cudaHostRegister the host walk commits power-of-two chunks: the plan must fit those, not the byte
+    sum, or the host recheck refuses the plan it just made."""
+    # 420 MiB layers, 1740 MiB of budget: four fit by bytes (1680 MiB) but commit 2048 MiB; three commit 1536.
+    spill, commit, budget = _plan_disk_unregistered(monkeypatch, [420] * 8, 3000, placement)
+    assert (len(spill), commit, budget) == (5, 1536, 1740)
+
+
+@pytest.mark.parametrize("placement", ["tail", "spread"])
+def test_plan_disk_checks_the_spread_placement_by_its_chunked_commit(monkeypatch, placement):
+    # Five 160 MiB blocks, then two of 300 MiB, at a 1528 MiB limit: by bytes four spills fit, but the tail
+    # (blocks 0-2 kept) commits 768 MiB and the spread placement (1, 3, 5 kept) 1024 MiB, both over 628 MiB.
+    spill, commit, budget = _plan_disk_unregistered(monkeypatch, [160] * 5 + [300] * 2, 1528, placement)
+    assert len(spill) == 5 and commit == 512 and budget == 628
+
+
+@pytest.mark.parametrize("placement", ["tail", "spread"])
+def test_plan_disk_registered_keeps_the_byte_sum_plan(monkeypatch, placement):
+    # A registered arena commits the plain byte sum: no extra spill for chunk padding (four 420 MiB layers fit 1740).
+    spill, _, budget = _plan_disk_unregistered(monkeypatch, [420] * 8, 3000, placement, register = True)
+    assert (len(spill), budget) == (4, 1740)
 
 
 # GPU -------------------------------------------------------------------------------------------------------------
@@ -320,7 +370,7 @@ def _layer_bytes(layers):
 def _limit_for(layers, ram_layers):
     """A host limit that holds the disk tier's staging ring plus `ram_layers` swapped layers."""
     per = _layer_bytes(layers)
-    return 2 * _disk._round_up(per) + per + ram_layers * per + 1024
+    return 2 * _disk.staging_slot_bytes(per) + per + ram_layers * per + 1024
 
 
 @_cuda

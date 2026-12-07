@@ -322,7 +322,6 @@ if dist.get_rank() == 0:
 
 
 def _ddp_step(tmp_path, chunked, model_dir):
-    import socket
     import subprocess
     import sys
     script = tmp_path / "ddp_orpo.py"
@@ -333,9 +332,9 @@ def _ddp_step(tmp_path, chunked, model_dir):
     env = {k: v for k, v in os.environ.items() if not k.startswith("ACCELERATE_")}
     env.update(UNSLOTH_CPU_CHUNKED_PREFERENCE = chunked, CUDA_VISIBLE_DEVICES = "", OMP_NUM_THREADS = "2",
                PYTHONPATH = os.pathsep.join([root, os.environ.get("PYTHONPATH", "")]))
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
+    from _rendezvous_port import free_port
+
+    port = free_port()
     run = subprocess.run([sys.executable, "-m", "torch.distributed.run", "--nproc_per_node", "2",
                           "--master_port", str(port), str(script), model_dir, str(result)],
                          env = env, capture_output = True, text = True, timeout = 900)

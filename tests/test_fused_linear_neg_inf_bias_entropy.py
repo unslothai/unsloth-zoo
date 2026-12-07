@@ -161,3 +161,41 @@ def test_masked_target_gives_neg_inf_logp_and_finite_entropy(monkeypatch, split_
     _close(ent, ref_ent, 2e-4, "entropy")
     (logp[~masked].sum() + ent.sum()).backward()
     assert torch.isfinite(h.grad).all()
+
+
+@TRITON
+@pytest.mark.parametrize("train_head", [False, True])
+@pytest.mark.parametrize("T", [1.0, 0.7])
+def test_single_pass_forward_with_all_neg_inf_first_block(monkeypatch, train_head, T):
+    # Single pass, no vocab split: the whole first 4096-column block is -inf, so the running max stays -inf after it.
+    monkeypatch.setattr(fl, "_SPLIT_COLS", 0)
+    N, H, V = 23, 32, 4103
+    g = torch.Generator().manual_seed(7)
+    for dtype in _dtypes():
+        h = torch.randn(N, H, generator = g).to("cuda", dtype).requires_grad_(True)
+        w = (torch.randn(V, H, generator = g) * H**-0.5 * 2).to("cuda", dtype).requires_grad_(train_head)
+        b = torch.randn(V, generator = g) * 0.1
+        b[: V - 7] = NEG
+        b = b.to("cuda", dtype)
+        t = torch.randint(V - 7, V, (N,), generator = g).to("cuda")
+        coef = torch.randn(N, generator = g).to("cuda")
+        before = fl.CALLS["torch"]
+        logp, ent = fused_linear_logprobs(h, w, t, bias = b, temperature = T, return_entropy = True,
+                                          rows_per_chunk = 8)
+        assert fl.CALLS["torch"] == before, "the Triton kernels did not run"
+        assert torch.isfinite(ent).all(), f"{dtype}: entropy {ent}"
+        assert torch.isfinite(logp).all(), f"{dtype}: logp {logp}"
+        ref_lp, ref_ent, keep = _oracle(h.detach(), w.detach(), b, t, T)
+        _close(logp, ref_lp, _tol(dtype), f"logp {dtype}")
+        _close(ent, ref_ent, _tol(dtype), f"entropy {dtype}")
+        (logp.sum() + (ent * coef).sum()).backward()
+        hd = h.detach().double().requires_grad_(True)
+        wd = w.detach().double().requires_grad_(train_head)
+        rl, re, _ = _oracle(hd, wd, b, t, T)
+        (rl.sum() + (re * coef.double()).sum()).backward()
+        assert torch.isfinite(h.grad).all(), f"{dtype}: hidden grad has NaN / inf"
+        _close(h.grad, hd.grad, 4 * _tol(dtype), f"hidden grad {dtype}")
+        if train_head:
+            assert torch.isfinite(w.grad).all(), f"{dtype}: head grad has NaN / inf"
+            assert (w.grad[~keep[0]] == 0).all(), f"{dtype}: masked head rows got a gradient"
+            _close(w.grad, wd.grad, 4 * _tol(dtype), f"head grad {dtype}")

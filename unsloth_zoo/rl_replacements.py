@@ -819,7 +819,7 @@ def _kept_set_chunk_forward(z, chunk_index, support):
 
 
 class _KeptSetLogprobs(torch.autograd.Function):
-    # Saves only per-row stats and the kept set: CSR ids with the forward's z there (frozen head, sparse), else a
+    # Saves only per-row stats and the kept set: CSR ids with the forward's z there (sparse), else a
     # 1-bit mask and the backward recomputes the logits. The kept set is detached.
     @staticmethod
     def forward(ctx, hidden_states, lm_head, lm_head_bias, index, bounds, transforms, support, fp32_out = False):
@@ -832,9 +832,9 @@ class _KeptSetLogprobs(torch.autograd.Function):
             cache_enabled = torch.is_autocast_cache_enabled(),
         )
         logps, lses, kept = [], [], []
-        # A trainable (or tied, trainable) head needs the full grad_head: dense. Else CSR ids for a W[ids] backward.
+        # CSR ids for a W[ids] backward (a trainable head's grad lands on those rows only); a trainable bias stays dense.
         max_density = 0.0 if _kept_set_is_compiling() else _kept_set_sparse_max_density()
-        sparse = max_density > 0.0 and not any(ctx.needs_input_grad[1:3])
+        sparse = max_density > 0.0 and not ctx.needs_input_grad[2]
         for a, b in zip(bounds[:-1], bounds[1:]):
             logits = _kept_set_logits(hidden_states[a:b], lm_head, lm_head_bias, fp32_out)
             z = _kept_set_transform(logits, *transforms)
@@ -892,6 +892,7 @@ class _KeptSetLogprobs(torch.autograd.Function):
         grad_bias = torch.zeros(lm_head_bias.shape, dtype = torch.float32, device = device) if need_bias else None
         head = None
         mm_out_dtype = hasattr(torch.ops.aten.mm, "dtype") and device.type == "cuda"
+        from unsloth_zoo.rocm_build import is_rocm_torch
 
         def mm_float32(a, b):
             nonlocal mm_out_dtype
@@ -904,134 +905,170 @@ class _KeptSetLogprobs(torch.autograd.Function):
                     mm_out_dtype = False
             return torch.mm(a.float(), b.float())
 
-        for (a, b), saved in zip(zip(ctx.bounds[:-1], ctx.bounds[1:]), kept_chunks):
-            chunk_hidden_states = hidden_states[a:b]
-            chunk_index = index[a:b].to(device)
-            # Columns outside the kept set get zero gradient, so the backward only needs the forward's z at the
-            # kept ids (saved) and W[kept ids]: dh = g_U @ W[U] over the chunk's union U of kept ids.
-            ids = None
-            z = logits = keep = packed = None
-            rows = b - a
-            if saved[0] == "csr":
-                counts, cols, z_vals, raw_vals, logits_dtype = saved[1:]
-                ids, local = torch.unique(cols, sorted = True, return_inverse = True)
-                width = ids.numel()
-                # W[U] (+ its cast) and the R x |U| buffers must cost less than the R x V buffers they replace:
-                # a short chunk under a wide head can pass the density cutoff and still gather more than that.
-                head_bytes = width * lm_head.shape[1] * lm_head.element_size()
-                if lm_head.dtype != logits_dtype and not ctx.fp32_out:
-                    head_bytes += width * lm_head.shape[1] * torch.empty((), dtype = logits_dtype).element_size()
-                per_logit = z_vals.element_size() + 1 + torch.empty((), dtype = logits_dtype).element_size() \
-                    + (raw_vals.element_size() if raw_vals is not None else 0)
-                if width > ctx.max_density * ctx.vocab or head_bytes + rows * width * per_logit > rows * ctx.vocab * per_logit:
-                    # Full width, from the saved z: no logits GEMM, the dense dh GEMM.
-                    ids, local, width = None, cols.long(), ctx.vocab
-                row_of = torch.repeat_interleave(
-                    torch.arange(rows, device = device), counts.to(device), output_size = cols.numel(),
-                )
-                keep = torch.zeros((rows, width), dtype = torch.bool, device = device)
-                keep[row_of, local] = True
-                # Entries outside the kept set are masked out of p below; 0 keeps them finite.
-                z = torch.zeros((rows, width), dtype = z_vals.dtype, device = device)
-                z[row_of, local] = z_vals
-                if raw_vals is not None:
-                    logits = torch.zeros((rows, width), dtype = raw_vals.dtype, device = device)
-                    logits[row_of, local] = raw_vals
-                if ids is not None:
-                    # The target is always kept, so it is in U.
-                    chunk_index = torch.searchsorted(ids, chunk_index.to(ids.dtype))
-                del row_of, local, counts, cols, z_vals, raw_vals
-            else:
-                packed = saved[1]
-            del saved
-            if not _kept_set_is_compiling():
-                stat = "kept_set_sparse_bwd" if ids is not None else "kept_set_dense_bwd"
-                _GRPO_TRUNCATED_SUPPORT_STATS[stat] = _GRPO_TRUNCATED_SUPPORT_STATS.get(stat, 0) + 1
-            if z is None:
-                with torch.no_grad(), torch.autocast(**ctx.autocast_kwargs):
-                    logits = _kept_set_logits(chunk_hidden_states, lm_head, lm_head_bias, ctx.fp32_out)
-                z = _kept_set_transform(logits, scale_multiply, scale_divide, softcapping, 1.0)
-                if temperature != 1.0:
-                    z = z / temperature
-                logits_dtype = logits.dtype
-            if softcapping != 0.0:
-                # The softcap derivative in float32 (autograd took it in the matmul dtype).
-                x = logits.to(torch.promote_types(logits.dtype, torch.float32))
-                if scale_multiply != 0.0:
-                    x = x * scale_multiply
-                if scale_divide != 0.0:
-                    x = x / scale_divide
-                tanh = torch.tanh(x / softcapping)
-                del x
-            del logits
-            if packed is not None:
-                keep = _unpack_bool_rows(packed, ctx.vocab)
-                del packed
-            # d logp / dz_j = 1[j = t] - p_j over the kept set (0 outside it); the target's 1 - p_t = -expm1(logp).
-            p = torch.exp(z.sub_(lses[a:b].unsqueeze(-1))).masked_fill_(~keep, 0.0)
-            del keep, z
-            g = grad_logps[a:b].unsqueeze(-1)
-            grad_z = p.mul_(-g)
-            del p
-            grad_z.scatter_(-1, chunk_index.unsqueeze(-1), -torch.expm1(logps[a:b]).unsqueeze(-1) * g)
-            if temperature != 1.0:
-                grad_z = grad_z / temperature
-            if softcapping != 0.0:
-                grad_z = grad_z * (1.0 - tanh * tanh)
-                del tanh
-            if scale_divide != 0.0:
-                grad_z = grad_z / scale_divide
-            if scale_multiply != 0.0:
-                grad_z = grad_z * scale_multiply
-            # float32-out logits of a 16-bit head: the gradient GEMMs run in the head dtype with float32 output, float16
-            # rescaled so small logit gradients survive the cast (half_logit_grad).
-            grad_scale = None
-            if ctx.fp32_out:
-                from unsloth_zoo.fused_losses.chunked_logprob import half_logit_grad
-                grad_logits, grad_scale = half_logit_grad(grad_z, lm_head.dtype)
-            else:
-                grad_logits = grad_z.to(logits_dtype)
-            del grad_z
-            if ids is not None:
-                # Gathered only now, after the probability / derivative buffers are gone.
-                head = lm_head.index_select(0, ids.long())
-                if head.dtype != grad_logits.dtype:
-                    head = head.to(grad_logits.dtype)
-                half_to_float32 = grad_logits.dtype == torch.float16
-            elif head is None:
-                head = lm_head if lm_head.dtype == grad_logits.dtype else lm_head.to(grad_logits.dtype)
-                half_to_float32 = grad_logits.dtype == torch.float16
-            if need_hidden:
-                if grad_scale is not None:
-                    grad_chunk = mm_float32(grad_logits, head) * grad_scale
-                elif half_to_float32 and hidden_states.dtype != torch.float16:
-                    grad_chunk = mm_float32(grad_logits, head)
-                else:
-                    grad_chunk = grad_logits @ head
-                grad_hidden[a:b] = grad_chunk.to(device = hidden_states.device, dtype = hidden_states.dtype)
-                del grad_chunk
-            if need_head:
-                x = chunk_hidden_states.to(device = device, dtype = grad_logits.dtype)
-                if grad_head is None:
-                    same_dtype = lm_head.dtype == grad_logits.dtype and not half_to_float32
-                    grad_head = torch.zeros(
-                        lm_head.shape, device = device,
-                        dtype = grad_logits.dtype if same_dtype else torch.float32,
+        # Explicit-dtype GEMMs: a backward run inside an active autocast must not downcast them (the logits
+        # recompute re-enters the forward's autocast itself).
+        with torch.autocast(device_type = device.type, enabled = False):
+            for (a, b), saved in zip(zip(ctx.bounds[:-1], ctx.bounds[1:]), kept_chunks):
+                chunk_hidden_states = hidden_states[a:b]
+                chunk_index = index[a:b].to(device)
+                # Columns outside the kept set get zero gradient, so the backward only needs the forward's z at the
+                # kept ids (saved) and W[kept ids]: dh = g_U @ W[U] over the chunk's union U of kept ids.
+                ids = None
+                z = logits = keep = packed = None
+                rows = b - a
+                if saved[0] == "csr":
+                    counts, cols, z_vals, raw_vals, logits_dtype = saved[1:]
+                    ids, local = torch.unique(cols, sorted = True, return_inverse = True)
+                    width = ids.numel()
+                    # W[U] (+ its cast) and the R x |U| buffers must cost less than the R x V buffers they replace:
+                    # a short chunk under a wide head can pass the density cutoff and still gather more than that.
+                    logit_size = torch.empty((), dtype = logits_dtype).element_size()
+                    head_bytes = 0
+                    if need_hidden:
+                        head_bytes = width * lm_head.shape[1] * lm_head.element_size()
+                        if lm_head.dtype != logits_dtype and not ctx.fp32_out:
+                            head_bytes += width * lm_head.shape[1] * logit_size
+                    per_logit = z_vals.element_size() + 1 + logit_size \
+                        + (raw_vals.element_size() if raw_vals is not None else 0)
+                    if width > ctx.max_density * ctx.vocab or head_bytes + rows * width * per_logit > rows * ctx.vocab * per_logit:
+                        # Full width, from the saved z: no logits GEMM, the dense dh GEMM.
+                        ids, local, width = None, cols.long(), ctx.vocab
+                    row_of = torch.repeat_interleave(
+                        torch.arange(rows, device = device), counts.to(device), output_size = cols.numel(),
                     )
-                if grad_scale is not None:
-                    grad_head.add_(mm_float32(grad_logits.t(), x) * grad_scale)
-                elif grad_head.dtype == grad_logits.dtype:
-                    grad_head.addmm_(grad_logits.t(), x)
-                elif half_to_float32:
-                    grad_head.add_(mm_float32(grad_logits.t(), x))
+                    keep = torch.zeros((rows, width), dtype = torch.bool, device = device)
+                    keep[row_of, local] = True
+                    # Entries outside the kept set are masked out of p below; 0 keeps them finite.
+                    z = torch.zeros((rows, width), dtype = z_vals.dtype, device = device)
+                    z[row_of, local] = z_vals
+                    if raw_vals is not None:
+                        logits = torch.zeros((rows, width), dtype = raw_vals.dtype, device = device)
+                        logits[row_of, local] = raw_vals
+                    if ids is not None:
+                        # The target is always kept, so it is in U.
+                        chunk_index = torch.searchsorted(ids, chunk_index.to(ids.dtype))
+                    del row_of, local, counts, cols, z_vals, raw_vals
                 else:
-                    grad_head.add_(grad_logits.t() @ x)
-            if need_bias:
-                # A trainable bias forces the packed (dense) route in forward.
-                grad_bias.add_(grad_logits.to(torch.float32).sum(0) * (1.0 if grad_scale is None else grad_scale))
-            del grad_logits
-            if ids is not None:
-                head = None
+                    packed = saved[1]
+                del saved
+                if not _kept_set_is_compiling():
+                    stat = "kept_set_sparse_bwd" if ids is not None else "kept_set_dense_bwd"
+                    _GRPO_TRUNCATED_SUPPORT_STATS[stat] = _GRPO_TRUNCATED_SUPPORT_STATS.get(stat, 0) + 1
+                if z is None:
+                    with torch.no_grad(), torch.autocast(**ctx.autocast_kwargs):
+                        logits = _kept_set_logits(chunk_hidden_states, lm_head, lm_head_bias, ctx.fp32_out)
+                    z = _kept_set_transform(logits, scale_multiply, scale_divide, softcapping, 1.0)
+                    if temperature != 1.0:
+                        z = z / temperature
+                    logits_dtype = logits.dtype
+                if softcapping != 0.0:
+                    # The softcap derivative in float32 (autograd took it in the matmul dtype).
+                    x = logits.to(torch.promote_types(logits.dtype, torch.float32))
+                    if scale_multiply != 0.0:
+                        x = x * scale_multiply
+                    if scale_divide != 0.0:
+                        x = x / scale_divide
+                    tanh = torch.tanh(x / softcapping)
+                    del x
+                del logits
+                if packed is not None:
+                    keep = _unpack_bool_rows(packed, ctx.vocab)
+                    del packed
+                # d logp / dz_j = 1[j = t] - p_j over the kept set (0 outside it); the target's 1 - p_t = -expm1(logp).
+                p = torch.exp(z.sub_(lses[a:b].unsqueeze(-1))).masked_fill_(~keep, 0.0)
+                del keep, z
+                g = grad_logps[a:b].unsqueeze(-1)
+                grad_z = p.mul_(-g)
+                del p
+                grad_z.scatter_(-1, chunk_index.unsqueeze(-1), -torch.expm1(logps[a:b]).unsqueeze(-1) * g)
+                if temperature != 1.0:
+                    grad_z = grad_z / temperature
+                if softcapping != 0.0:
+                    grad_z = grad_z * (1.0 - tanh * tanh)
+                    del tanh
+                if scale_divide != 0.0:
+                    grad_z = grad_z / scale_divide
+                if scale_multiply != 0.0:
+                    grad_z = grad_z * scale_multiply
+                # float32-out logits of a 16-bit head: the gradient GEMMs run in the head dtype with float32 output, float16
+                # rescaled so small logit gradients survive the cast (half_logit_grad).
+                grad_scale = None
+                if ctx.fp32_out:
+                    from unsloth_zoo.fused_losses.chunked_logprob import half_logit_grad
+                    grad_logits, grad_scale = half_logit_grad(grad_z, lm_head.dtype)
+                else:
+                    grad_logits = grad_z.to(logits_dtype)
+                del grad_z
+                if ids is not None:
+                    # Gathered only for dh, after the probability / derivative buffers are gone.
+                    head = None
+                    if need_hidden:
+                        head = lm_head.index_select(0, ids.long())
+                        if head.dtype != grad_logits.dtype:
+                            head = head.to(grad_logits.dtype)
+                    half_to_float32 = grad_logits.dtype == torch.float16
+                elif head is None:
+                    head = lm_head if lm_head.dtype == grad_logits.dtype else lm_head.to(grad_logits.dtype)
+                    half_to_float32 = grad_logits.dtype == torch.float16
+                if need_hidden:
+                    if grad_scale is not None:
+                        grad_chunk = mm_float32(grad_logits, head) * grad_scale
+                    elif half_to_float32 and hidden_states.dtype != torch.float16:
+                        grad_chunk = mm_float32(grad_logits, head)
+                    else:
+                        grad_chunk = grad_logits @ head
+                    grad_hidden[a:b] = grad_chunk.to(device = hidden_states.device, dtype = hidden_states.dtype)
+                    del grad_chunk
+                if ids is not None:
+                    head = None
+                if need_head:
+                    x = chunk_hidden_states.to(device = device, dtype = grad_logits.dtype)
+                    if grad_head is None:
+                        same_dtype = lm_head.dtype == grad_logits.dtype and not half_to_float32
+                        grad_head = torch.zeros(
+                            lm_head.shape, device = device,
+                            dtype = grad_logits.dtype if same_dtype else torch.float32,
+                        )
+                    if ids is not None:
+                        # dW[U] += g_U^T @ x on gathered row blocks (ids unique: one index_put_ per row), each block no
+                        # larger than the R x (V - |U|) logit gradients the dense backward holds.
+                        width, hidden_size = ids.numel(), x.shape[1]
+                        upcast = grad_head.dtype != grad_logits.dtype or grad_scale is not None
+                        per_id = grad_head.element_size() * (2 * hidden_size + rows if upcast else hidden_size)
+                        room = rows * (ctx.vocab - width) * grad_logits.element_size()
+                        # At least 256 rows per block (a few MiB at most): a short chunk under a wide head would
+                        # otherwise loop one row at a time.
+                        block = min(width, max(256, room // per_id))
+                        # ROCm's half-in / float32-out GEMM is a slow fallback: upcast the block there instead.
+                        out_dtype_ok = mm_out_dtype and not is_rocm_torch(torch)
+                        x_mm = x.float() if upcast and not out_dtype_ok else x
+                        for start in range(0, width, block):
+                            rows_at = (ids[start : start + block].long(),)
+                            g_t = grad_logits[:, start : start + block].t()
+                            update = grad_head[rows_at]
+                            if upcast:
+                                step = mm_float32(g_t, x_mm) if out_dtype_ok else torch.mm(g_t.float(), x_mm)
+                                if grad_scale is not None:
+                                    step.mul_(grad_scale)
+                                update.add_(step)
+                                del step
+                            else:
+                                update.addmm_(g_t, x_mm)
+                            grad_head.index_put_(rows_at, update)
+                            del rows_at, g_t, update
+                        del x_mm
+                    elif grad_scale is not None:
+                        grad_head.add_(mm_float32(grad_logits.t(), x) * grad_scale)
+                    elif grad_head.dtype == grad_logits.dtype:
+                        grad_head.addmm_(grad_logits.t(), x)
+                    elif half_to_float32:
+                        grad_head.add_(mm_float32(grad_logits.t(), x))
+                    else:
+                        grad_head.add_(grad_logits.t() @ x)
+                if need_bias:
+                    # A trainable bias forces the packed (dense) route in forward.
+                    grad_bias.add_(grad_logits.to(torch.float32).sum(0) * (1.0 if grad_scale is None else grad_scale))
+                del grad_logits
         if need_head:
             grad_head = grad_head.to(lm_head.dtype)
         if need_bias:
@@ -2612,6 +2649,10 @@ def grpo_truncated_support_kwargs(trainer):
         return {}
     support = grpo_sampling_support(trainer)
     excluded = _grpo_engine_excluded_ids(trainer)
+    if excluded is not None and (support is None or grpo_rollout_logprobs_untruncated(trainer)) \
+            and _grpo_excluded_only_placeholders(trainer):
+        # Placeholder ids alone keep the fused full-vocabulary scorer; their mass is in the IS ratio.
+        excluded = None
     if support is None and excluded is None:
         return {}
     if grpo_rollout_logprobs_untruncated(trainer):
@@ -2744,14 +2785,31 @@ def _grpo_rollout_logprobs_processed(trainer):
 pass
 
 
+def _grpo_rollout_llm(trainer):
+    llm = getattr(trainer, "llm", None)
+    if llm is None:
+        llm = getattr(getattr(trainer, "vllm_generation", None), "llm", None)
+    return llm
+pass
+
+
+def _grpo_excluded_only_placeholders(trainer):
+    """True when every engine-masked id is a multimodal placeholder (vllm_utils._suppress_vllm_unsampleable_ids)."""
+    llm = _grpo_rollout_llm(trainer)
+    record = getattr(llm, "_unsloth_padded_vocab_bias", None) if llm is not None else None
+    placeholders = getattr(llm, "_unsloth_placeholder_ids", None) if llm is not None else None
+    if not record or not placeholders:
+        return False
+    return set(record[0]) <= set(placeholders)
+pass
+
+
 def _grpo_engine_excluded_ids(trainer):
     """Token ids the rollout engine never samples because Unsloth biases them to -inf on every
     request (vllm_utils.suppress_vllm_padded_vocab, add_new_tokens(pad_to_multiple_of = ...)
     alignment rows), as a long tensor; None if the engine generating the rollouts has none.
     vLLM applies logit_bias before truncation, so its processed logprobs leave these rows out."""
-    llm = getattr(trainer, "llm", None)
-    if llm is None:
-        llm = getattr(getattr(trainer, "vllm_generation", None), "llm", None)
+    llm = _grpo_rollout_llm(trainer)
     record = getattr(llm, "_unsloth_padded_vocab_bias", None) if llm is not None else None
     if not record:
         return None
@@ -3883,11 +3941,16 @@ def grpo_score_centering_k(trainer, loss_kwargs, rollout_logps_as_old = False, k
     if not k:
         return 0
     reason = None
+    # Hints name every setting still needed: UNTRUNCATED_LOGPROBS=0 alone lands on automatic kept-set scoring.
+    is_correction = getattr(trainer, "use_vllm", False) and loss_kwargs.get("vllm_importance_sampling_correction", False)
+    bypass_hint = "" if rollout_logps_as_old or not is_correction else " and UNSLOTH_GRPO_ROLLOUT_LOGPROBS_AS_OLD=1"
     if kept_set_scoring:
-        reason = ("needs full-vocabulary trainer logprobs, but kept-set scoring is on (truncated vLLM sampling)")
+        reason = ("needs full-vocabulary trainer logprobs, but kept-set scoring is on (truncated vLLM sampling; "
+                  f"set UNSLOTH_GRPO_TRUNCATED_SUPPORT=0{bypass_hint}, or sample without top_k / top_p / min_p)")
     elif grpo_rollout_logprobs_untruncated(trainer) and grpo_sampling_support(trainer) is not None:
         reason = ("needs the sampler's own logprobs, but this vLLM engine returns them from before "
-                  "top_k / top_p / min_p (set UNSLOTH_VLLM_UNTRUNCATED_LOGPROBS=0, or sample without those filters)")
+                  "top_k / top_p / min_p (set UNSLOTH_VLLM_UNTRUNCATED_LOGPROBS=0 and "
+                  f"UNSLOTH_GRPO_TRUNCATED_SUPPORT=0{bypass_hint}, or sample without those filters)")
     elif not rollout_logps_as_old and getattr(trainer, "use_vllm", False) \
             and loss_kwargs.get("vllm_importance_sampling_correction", False):
         reason = ("with the vLLM importance-sampling correction needs bypass mode "

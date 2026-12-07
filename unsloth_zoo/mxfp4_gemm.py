@@ -822,28 +822,84 @@ def mxfp4_grouped_mm_available(device = None) -> bool:
     """Whether the fused kernel compiles on ``device`` and matches dequantize + matmul on a probe."""
     if not _HAS_TRITON or not torch.cuda.is_available() or _triton_too_old():
         return False
-    device = torch.device(device) if device is not None else torch.device("cuda", torch.cuda.current_device())
+    device = torch.device(device) if device is not None else torch.device("cuda")
     if device.type != "cuda":
         return False
+    if device.index is None:
+        device = torch.device("cuda", torch.cuda.current_device())
     if not is_rocm_torch(torch) and not _triton_lowers_dot(
         torch.cuda.get_device_capability(device), triton.__version__,
     ):
         return False
     key = str(device)
+    from unsloth_zoo.mxfp4_dequant import _tracing
+    if _tracing():
+        # Traced, the _AVAILABLE read and the probe break the graph: probe outside the trace, bake in the verdict.
+        return _grouped_mm_available_outside_trace(key)
+    return _grouped_mm_available_eager(device, key)
+
+
+def _probe_context_ok(device):
+    """False inside a graph capture (the probe syncs) or a dispatch mode (make_fx's proxy mode would record the probe's ops)."""
+    if getattr(torch._C, "_len_torch_dispatch_stack", lambda: 0)():
+        return False
+    try:
+        with torch.cuda.device(device):
+            return not torch.cuda.is_current_stream_capturing()
+    except Exception:
+        return True
+
+
+# Devices whose last eager grouped probe was deferred (capture, dispatch mode, OOM): callers must not latch False.
+_GROUPED_DEFERRED = set()
+
+
+def _grouped_mm_available_eager(device, key):
     if key in _AVAILABLE:
         return _AVAILABLE[key]
+    if not _probe_context_ok(device):
+        _GROUPED_DEFERRED.add(key)
+        return False
     ok = False
     try:
         with torch.autocast(device.type, enabled = False), torch.no_grad():
             ok = _probe(device)
     except torch.cuda.OutOfMemoryError:
+        _GROUPED_DEFERRED.add(key)
         return False  # transient: dequantize this call, probe again on the next one
     except Exception as exception:
         import warnings
         warnings.warn(f"Unsloth: fused MXFP4 grouped GEMM unavailable ({exception}); dequantizing instead.")
         ok = False
+    _GROUPED_DEFERRED.discard(key)
     _AVAILABLE[key] = ok
     return ok
+
+
+def _grouped_mm_available_in_trace(key):
+    """The verdict a traced graph bakes in; only a passing probe is kept, the next eager call repeats a failed one
+    and warns."""
+    if key in _AVAILABLE:
+        return _AVAILABLE[key]
+    if not _probe_context_ok(torch.device(key)):
+        return False
+    device = torch.device(key)
+    try:
+        with torch.autocast(device.type, enabled = False), torch.no_grad():
+            ok = _probe(device)
+    except Exception:
+        return False
+    if ok:
+        _AVAILABLE[key] = True
+    return ok
+
+
+def _make_grouped_mm_available_outside_trace():
+    from unsloth_zoo.mxfp4_dequant import _outside_trace
+    return _outside_trace(_grouped_mm_available_in_trace)
+
+
+_grouped_mm_available_outside_trace = _make_grouped_mm_available_outside_trace()
 
 
 def _probe(device):
@@ -955,6 +1011,8 @@ def _available_in_trace(name, dtype, tiles, mode):
     key = (name, dtype) + (("tiles",) if tiles and mode != "1" else ())
     try:
         device = torch.device(name) if name is not None else torch.device("cuda", torch.cuda.current_device())
+        if not _probe_context_ok(device):
+            return False
         ok = mxfp4_grouped_mm_available(device)
         if ok:
             with torch.autocast(device.type, enabled = False), torch.no_grad():
@@ -994,7 +1052,8 @@ def _available(device, dtype, tiles):
     if mode in ("0", "dequant"):
         return False
     # Keyed by the resolved GPU, so an unindexed device cannot reuse another GPU's answer.
-    name = None if device is None else str(device)
+    # torch.device(): an int index becomes "cuda:N".
+    name = None if device is None else str(torch.device(device))
     if name in (None, "cuda") and torch.cuda.is_available():
         device = torch.device("cuda", torch.cuda.current_device())
         name = str(device)
@@ -1012,13 +1071,18 @@ def _available(device, dtype, tiles):
     if _TRACE_AVAILABLE.get(key) is True:
         _AVAILABLE_DTYPE[key] = True
         return True
+    if name is not None and not _probe_context_ok(torch.device(name)):
+        return False
     if len(key) == 3:
         ok = _available(device, dtype, False) and (
             is_rocm_torch(torch) or torch.cuda.get_device_capability(device) >= (8, 0)
         )
-        _AVAILABLE_DTYPE[key] = ok
+        if key[:2] in _AVAILABLE_DTYPE:
+            _AVAILABLE_DTYPE[key] = ok
         return ok
     ok = mxfp4_grouped_mm_available(device)
+    if not ok and name in _GROUPED_DEFERRED:
+        return False
     if ok:
         device = torch.device(device) if device is not None else torch.device("cuda", torch.cuda.current_device())
         try:

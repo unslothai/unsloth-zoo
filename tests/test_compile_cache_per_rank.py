@@ -3,7 +3,6 @@
 import importlib.util
 import json
 import os
-import socket
 import subprocess
 import sys
 import textwrap
@@ -84,10 +83,9 @@ def _env(tmp_path, run, rank, extra = None):
 
 
 def _run_pp(tmp_path, child, run, extra = None):
-    sock = socket.socket()
-    sock.bind(("127.0.0.1", 0))
-    port = str(sock.getsockname()[1])
-    sock.close()
+    from _rendezvous_port import free_port
+
+    port = str(free_port())
     procs, outs = [], []
     for rank in (0, 1):
         out = tmp_path / f"pp_{run}_{rank}.json"
