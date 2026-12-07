@@ -763,26 +763,23 @@ def _check_tp_outputs_agree(group, outputs):
 pass
 
 def _install_single_bos_generate(llm):
-    """Text prompts that already start with the BOS string (a chat template's) do not get a second BOS from vLLM.
+    """Drop one leading BOS string from text prompts so vLLM's own BOS leaves exactly one.
 
-    vLLM tokenizes a text prompt with special tokens, so a Llama 3 chat formatted prompt starts with two BOS ids
-    while the trainer tokenizes it with add_special_tokens = False. The rollout then conditions on a different
-    prefix than the policy forward that scores it (per-token logprob gaps above 1 on Llama 3.1 8B). One leading
-    BOS string is removed from such prompts so vLLM's own BOS restores exactly one. Token id prompts are untouched.
-    UNSLOTH_VLLM_SINGLE_BOS = 0 opts out.
+    vLLM tokenizes text with special tokens, so a chat template prompt that already starts with BOS (Llama 3,
+    Gemma) gets two, while the trainer tokenizes it with add_special_tokens = False. UNSLOTH_VLLM_SINGLE_BOS = 0 opts out.
     """
     # All Unsloth Zoo code licensed under LGPLv3
-    if llm is None or getattr(llm.generate, "_unsloth_single_bos", False): return llm
+    # LLMEngine (use_engine = True) has add_request / step, no generate.
+    original = getattr(llm, "generate", None)
+    if original is None or getattr(original, "_unsloth_single_bos", False): return llm
     try:
         tokenizer = llm.get_tokenizer()
         bos = getattr(tokenizer, "bos_token", None)
         bos_id = getattr(tokenizer, "bos_token_id", None)
         if not isinstance(bos, str) or not bos or bos_id is None: return llm
-        # Only a tokenizer that prepends BOS by itself doubles it.
         if tokenizer("a").input_ids[:1] != [bos_id]: return llm
     except Exception:
         return llm
-    original = llm.generate
 
     def _strip(prompt):
         if isinstance(prompt, str):
@@ -795,7 +792,10 @@ def _install_single_bos_generate(llm):
 
     @functools.wraps(original)
     def generate(prompts = None, *args, **kwargs):
-        if prompts is not None and os.environ.get("UNSLOTH_VLLM_SINGLE_BOS", "1") != "0":
+        # add_special_tokens = False means vLLM adds no BOS, so the prompt's own must stay.
+        tok_kwargs = kwargs.get("tokenization_kwargs") or {}
+        if prompts is not None and tok_kwargs.get("add_special_tokens", True) \
+                and os.environ.get("UNSLOTH_VLLM_SINGLE_BOS", "1") != "0":
             if isinstance(prompts, (str, dict)):
                 prompts = _strip(prompts)
             elif isinstance(prompts, (list, tuple)) and any(isinstance(x, (str, dict)) for x in prompts):

@@ -50,14 +50,15 @@ class _LLM:
     def get_tokenizer(self):
         return self.tok
 
-    def generate(self, prompts, sampling_params = None, **kwargs):
+    def generate(self, prompts, sampling_params = None, tokenization_kwargs = None, **kwargs):
+        add = (tokenization_kwargs or {}).get("add_special_tokens", True)
         single = isinstance(prompts, (str, dict))
         out = []
         for p in ([prompts] if single else prompts):
             if isinstance(p, dict) and "prompt_token_ids" in p:
                 ids = list(p["prompt_token_ids"])
             else:
-                ids = self.tok(p["prompt"] if isinstance(p, dict) else p).input_ids
+                ids = self.tok(p["prompt"] if isinstance(p, dict) else p, add_special_tokens = add).input_ids
             self.seen.append(ids)
             out.append(types.SimpleNamespace(prompt_token_ids = ids))
         return out
@@ -89,6 +90,8 @@ def test_unchanged_inputs():
     assert llm.generate([{"prompt_token_ids": [1, 1, 5]}])[0].prompt_token_ids == [1, 1, 5]
     # an explicit double BOS in the text keeps two
     assert _bos_count(llm.generate([BOS + BOS + "x"])[0].prompt_token_ids) == 2
+    # caller already turned vLLM's BOS off: the prompt's BOS stays
+    assert llm.generate([BOS + "x"], tokenization_kwargs = {"add_special_tokens": False})[0].prompt_token_ids == [1, ord("x")]
 
 
 def test_opt_out_and_tokenizers_without_bos(monkeypatch):
@@ -103,3 +106,6 @@ def test_opt_out_and_tokenizers_without_bos(monkeypatch):
         assert vu._install_single_bos_generate(raw).generate == gen
     # idempotent
     assert vu._install_single_bos_generate(llm).generate is llm.generate
+    # LLMEngine (add_request / step) has no generate: returned as is
+    engine = types.SimpleNamespace(add_request = lambda *a, **k: None, step = lambda: [])
+    assert vu._install_single_bos_generate(engine) is engine and not hasattr(engine, "generate")
