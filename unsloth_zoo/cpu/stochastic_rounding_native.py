@@ -607,9 +607,7 @@ def _build_windows(path):
 
 
 def _cxx_standards():
-    """-std flags to try in order. torch 2.12+ headers need C++20 (its own cpp_extension builds with -std=c++20), so
-    a C++17 attempt there only fails after parsing them: two failed compiles (with and without -march) that took
-    longer than the build itself. Older torch keeps C++17 first."""
+    """torch 2.12+ headers need C++20 (as its cpp_extension uses), so a C++17 attempt only costs failed compiles."""
     try:
         major, minor = (int(x) for x in torch.__version__.split(".")[:2])
     except ValueError:
