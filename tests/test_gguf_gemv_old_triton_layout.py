@@ -16,7 +16,6 @@
 
 # Triton 3.6 miscompiles the split one-row GGUF GEMV on CUDA (T4): it must go flat there, the multi-row GEMV stays split.
 
-import importlib
 import json
 import os
 import subprocess
