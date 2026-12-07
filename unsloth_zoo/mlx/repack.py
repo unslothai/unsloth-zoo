@@ -5604,13 +5604,15 @@ def _restore_live(module):
 if _native_save is not None and _native_load is not None:
     @functools.wraps(_native_save)
     def _save_weights(module, *args, **kwargs):
-        _restore_live(module)
-        return _native_save(module, *args, **kwargs)
+        with conversion_lock:
+            _restore_live(module)
+            return _native_save(module, *args, **kwargs)
 
     @functools.wraps(_native_load)
     def _load_weights(module, *args, **kwargs):
-        _restore_live(module)
-        return _native_load(module, *args, **kwargs)
+        with conversion_lock:
+            _restore_live(module)
+            return _native_load(module, *args, **kwargs)
 
     nn.Module.save_weights = _save_weights
     nn.Module.load_weights = _load_weights
