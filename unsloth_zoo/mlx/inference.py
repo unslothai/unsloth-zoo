@@ -10256,9 +10256,9 @@ class _ScopedMoEFFN:
                 proj_meta.append(("packed", small, bool(vars(p).get("_unsloth_repacked_prefill_covered")), lane_options))
                 continue
             if lane:
-                if meta is None:
+                if k_in is None:
                     return None
-                if _lane_plain_ready(p, (1, rows, meta), rows, meta, dtype, verdicts) is None:
+                if _lane_plain_ready(p, (1, rows, k_in), rows, k_in, dtype, verdicts) is None:
                     return None
             proj_meta.append(("plain", low, gs, bits, mode, lane_options))
         static = self._static_key
