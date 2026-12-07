@@ -14,13 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Opaque backward for transformers' grouped_mm fallback op.
-
-transformers 5.3 to 5.22 registers `transformers::grouped_mm_fallback` (used under torch.compile for non-bf16 weights,
-and eagerly on GPUs without grouped_mm such as T4) with a Python backward looping over `offs.tolist()`. AOTAutograd
-traces that loop, so a fullgraph training compile fails with GuardOnDataDependentSymNode (Eq(u0, 0)) and a
-non-fullgraph one silently runs the whole frame eagerly. transformers 5.23 moved the loop into its own custom op;
-this backports that."""
+"""Opaque backward for transformers' grouped_mm fallback: its offs.tolist() loop breaks fullgraph torch.compile."""
 
 import torch
 
@@ -35,7 +29,7 @@ def _fallback_backward_impl(input, weight, offs, grad_output):
     grad_input = torch.zeros_like(input)
     grad_weight = torch.zeros_like(weight)
     start = 0
-    for i, end in enumerate(offs.tolist()):  # one host sync for the whole loop
+    for i, end in enumerate(offs.tolist()):
         if start == end:
             continue
         torch.mm(grad_output[start:end], weight[i].T, out = grad_input[start:end])
@@ -72,7 +66,6 @@ pass
 
 
 def patch_transformers_grouped_mm_fallback_backward():
-    """Returns True when the fallback op's backward is (now) opaque, False when there is nothing to patch."""
     if _PATCHED[0]:
         return True
     try:
@@ -80,9 +73,9 @@ def patch_transformers_grouped_mm_fallback_backward():
     except Exception:
         pass
     if not _has_op("transformers", "grouped_mm_fallback"):
-        return False  # transformers without the fallback op
+        return False
     if _has_op("transformers", "grouped_mm_fallback_backward"):
-        return False  # transformers >= 5.23 already has an opaque backward
+        return False  # transformers >= 5.23 ships an opaque backward
     try:
         if not _has_op("unsloth_zoo", "grouped_mm_fallback_backward"):
             torch.library.custom_op(

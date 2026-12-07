@@ -1,7 +1,4 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""transformers 5.3 to 5.22 registers `transformers::grouped_mm_fallback` with a Python backward looping over
-`offs.tolist()`: a compiled backward fails under fullgraph and falls back to eager otherwise. With the patch the
-backward is opaque and compiled training must match eager."""
 import pytest
 import torch
 
@@ -52,7 +49,6 @@ def fallback_op():
     if _has("transformers", "grouped_mm_fallback_backward"):
         pytest.skip(reason = "transformers >= 5.23 already ships an opaque grouped_mm fallback backward")
     if not _has("transformers", "grouped_mm_fallback"):
-        # Replica of the transformers 5.3 - 5.22 registration, for transformers without the op.
         torch.library.custom_op(
             "transformers::grouped_mm_fallback", _fwd_impl, mutates_args = (),
             schema = "(Tensor input, Tensor weight, Tensor offs) -> Tensor",
@@ -63,7 +59,7 @@ def fallback_op():
         patch_transformers_grouped_mm_fallback_backward,
     )
     assert patch_transformers_grouped_mm_fallback_backward() is True
-    assert patch_transformers_grouped_mm_fallback_backward() is True  # idempotent
+    assert patch_transformers_grouped_mm_fallback_backward() is True
     return torch.ops.transformers.grouped_mm_fallback
 
 
@@ -90,8 +86,8 @@ def test_compiled_backward_matches_eager(fallback_op, backend, fullgraph, dynami
     for step, n in enumerate((24, 24, 40)):
         x = torch.randn(n, H, requires_grad = True)
         expert_ids = torch.randint(0, E, (n,))
-        expert_ids[: n // 4] = 1  # expert 3 may get zero rows: the empty-group branch must work traced too
-        expert_ids[expert_ids == 3] = 2
+        expert_ids[: n // 4] = 1
+        expert_ids[expert_ids == 3] = 2  # expert 3 stays empty: exercises the empty-group branch under trace
         grads = []
         for fn in (_experts, compiled):
             for t in (x, w_up, w_down):
@@ -102,7 +98,7 @@ def test_compiled_backward_matches_eager(fallback_op, backend, fullgraph, dynami
             torch.testing.assert_close(b, a, rtol = 1e-5, atol = 1e-6)
     counters = torch._dynamo.utils.counters
     assert sum(counters["graph_break"].values()) == 0
-    # Unpatched, a non-fullgraph compile reports no graph break but compiles nothing (whole frame runs eagerly).
+    # guards against a non-fullgraph compile that silently runs the whole frame eagerly
     assert counters["stats"]["unique_graphs"] >= 1
     assert counters["frames"]["total"] == counters["frames"]["ok"]
 
