@@ -327,8 +327,9 @@ def _install_compile_gate(trainer):
 
 def _activation_bytes_without_checkpointing(model, batch, length):
     """Upper estimate of activations autograd keeps per batch x length micro-batch without
-    checkpointing: 9 hidden + 3 kv + 4 intermediate per token per layer, doubled for fp32 upcasts
-    and LoRA; eager or non-SDPA/flash attention adds heads x length^2 fp32 softmax, also doubled."""
+    checkpointing: 9 hidden + 3 kv + 4 intermediate per token per layer at the model's element size,
+    which already covers the fp32 RMSNorm upcasts and LoRA inputs (Qwen3 0.6B saves ~0.95x of it in
+    bf16, ~0.8x in fp32); eager or non-SDPA/flash attention adds heads x length^2 fp32 softmax, doubled."""
     config = getattr(model, "config", None)
     text = getattr(config, "get_text_config", lambda: config)()
     hidden = getattr(text, "hidden_size", None)
@@ -342,7 +343,7 @@ def _activation_bytes_without_checkpointing(model, batch, length):
     dtype = _model_dtype(model)
     element = dtype.itemsize if isinstance(dtype, torch.dtype) and dtype.is_floating_point else 4
     element = max(element, 2)
-    needed = 2 * (9 * hidden + 3 * kv + 4 * intermediate) * element * layers * batch * length
+    needed = (9 * hidden + 3 * kv + 4 * intermediate) * element * layers * batch * length
     attention = getattr(text, "_attn_implementation", None) or getattr(config, "_attn_implementation", None)
     dropout = 0.0
     for name in ("attention_dropout", "attn_pdrop", "attention_probs_dropout_prob", "attn_dropout"):
@@ -371,7 +372,8 @@ def _args_checkpointing_off(training_args):
 def _auto_cpu_gradient_checkpointing(model, training_args):
     """use_gradient_checkpointing = "unsloth" on CPU means offloading to host RAM, which is where activations already
     live, so it is plain recomputation (one more forward per step). When the activations of a full micro-batch fit in
-    a quarter of the free RAM, train without it. True / False from the user, or UNSLOTH_CPU_AUTO_GC=0, keep theirs."""
+    half of the RAM left free after gradients and AdamW states of the trainable weights, train without it.
+    True / False from the user, or UNSLOTH_CPU_AUTO_GC=0, keep theirs."""
     if not isinstance(model, torch.nn.Module) or not _args_checkpointing(training_args):
         return None
     choice = getattr(model, "_unsloth_cpu_gradient_checkpointing", None)
@@ -394,7 +396,13 @@ def _auto_cpu_gradient_checkpointing(model, training_args):
         ranks = max(1, int(os.environ.get("LOCAL_WORLD_SIZE", "1")))
     except ValueError:
         pass
-    if needed * ranks > available // 4:
+    # Not yet allocated at this point: a gradient (plus an autocast copy) at the weight's size and two fp32
+    # AdamW moments per trainable weight; full fine-tuning pays gigabytes here, LoRA next to nothing.
+    states = 0
+    for parameter in model.parameters():
+        if parameter.requires_grad:
+            states += parameter.numel() * (2 * parameter.element_size() + 8)
+    if needed * ranks > (available - states * ranks) // 2:
         return False
     _args_checkpointing_off(training_args)
     if _is_activation_checkpointing(model) and hasattr(model, "gradient_checkpointing_disable"):
