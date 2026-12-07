@@ -13663,7 +13663,9 @@ def _ple_lookup_class(base):
         def __call__(self, indices):
             heads, bindings, key = self.__dict__["_unsloth_ple_lookup"]
             verdict = _PLE_LOOKUP_VERDICTS.get(key)
-            if verdict is False or not indices.size or indices.shape[-1] != len(heads) or not _bindings_intact(bindings):
+            # The lookup is a Metal kernel; a CPU stream keeps the stock gather and leaves the verdict open.
+            if (verdict is False or not indices.size or indices.shape[-1] != len(heads) or mx.default_device() != mx.gpu
+                    or not _bindings_intact(bindings)):
                 return base.__call__(self, indices)
             if verdict:
                 return _ple_lookup(self, heads, indices)
