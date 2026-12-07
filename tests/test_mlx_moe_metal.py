@@ -1082,7 +1082,7 @@ def test_shared_norm_layout_follows_active_tensor_readers(monkeypatch):
         p.set_dtype(hidden.dtype)
         p._unsloth_lane_qmm = True
         setattr(layer.mlp.shared_expert, name, p)
-    routes = [fusion._small_m_runtime_key(fusion._LANE_QMM_ROUTE, 7, group, 1536, group, 8, hidden.dtype) for group in (128, 64)]
+    routes = [fusion._small_m_runtime_key(fusion._LANE_QMM_ROUTE, 7, group, 1536, group, 8, hidden.dtype, False) for group in (128, 64)]
     monkeypatch.setattr(fusion, "_NAX_QMM_VERIFIED", {routes[1]: False})
     residual = functools.partial(fusion._lane_residual_normalized, layer.post_attention_layernorm, hidden, hidden)
     with patch.object(fusion, "_lane_norm_launch", side_effect = AssertionError), residual(*layout()):
