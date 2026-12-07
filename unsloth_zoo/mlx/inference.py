@@ -13402,6 +13402,16 @@ _PADDED_ROW_HELD = []  # [open scopes, language module, native, route]
 # key blocks depend on the batch size, and head dims like 192 run unfused, batch-folded matmuls.
 _PADDED_ROW_MAX_GQA = 32
 _PADDED_ROW_HEAD_DIMS = (64, 96, 128, 256)
+# Per-row stock attention beats the ragged kernel only once the shared two-pass plan splits keys this finely.
+_PADDED_ROW_SHARED_BLOCKS = 256
+_PADDED_ROW_VERDICTS = {}
+
+
+def _stock_follows_ragged_plan(queries, keys, values):
+    # Measured at head dim 256 up to GQA 8, where MLX 0.32.5 decodes on its generic vector kernel (never the
+    # GQA-specialised one) with the planner's blocks, unless MLX_SDPA_BLOCKS forces them.
+    return (keys.shape[3] == values.shape[3] == 256 and queries.shape[1] <= 8 * keys.shape[1]
+            and attention.mlx_setting("MLX_SDPA_BLOCKS", 0) <= 0)
 
 
 def _padded_row_route(language, native, bindings):
@@ -13412,14 +13422,39 @@ def _padded_row_route(language, native, bindings):
                 and len(pads) == queries.shape[0] and 0 <= min(pads) and 0 < max(pads) < keys.shape[2]
                 and keys.shape[1] and queries.shape[1] % keys.shape[1] == 0
                 and queries.shape[1] // keys.shape[1] <= _PADDED_ROW_MAX_GQA
-                and queries.shape[3] == keys.shape[3] == values.shape[3] in _PADDED_ROW_HEAD_DIMS
-                and len({language._qwen3_5_sdpa_vector_plan(keys.shape[2] - pad, queries.shape[1], keys.shape[1])
-                         for pad in pads}) > 1):
-            # The fallback's per-group call, one row at a time on a view of that row's keys.
-            sdpa = language.scaled_dot_product_attention
-            return mx.concatenate([sdpa(queries[i : i + 1], keys[i : i + 1, :, pad:], values[i : i + 1, :, pad:],
-                                        cache = None, scale = scale, mask = None)
-                                   for i, pad in enumerate(pads)], axis = 0)
+                and queries.shape[3] == keys.shape[3] == values.shape[3] in _PADDED_ROW_HEAD_DIMS):
+            plans = {language._qwen3_5_sdpa_vector_plan(keys.shape[2] - pad, queries.shape[1], keys.shape[1])
+                     for pad in pads}
+            (_, blocks), *rest = plans
+            # The ragged kernel serves a shared plan natively; it is a separate kernel, so check bits once per shape.
+            key = (queries.dtype, keys.dtype, values.dtype, float(scale), queries.shape[1], keys.shape[1],
+                   keys.shape[3], values.shape[3], blocks)
+            if rest or (blocks >= _PADDED_ROW_SHARED_BLOCKS and _PADDED_ROW_VERDICTS.get(key) is not False
+                        and _stock_follows_ragged_plan(queries, keys, values)):
+                # The fallback's per-group call, one row at a time on a view of that row's keys.
+                sdpa = language.scaled_dot_product_attention
+                out = mx.concatenate([sdpa(queries[i : i + 1], keys[i : i + 1, :, pad:], values[i : i + 1, :, pad:],
+                                           cache = None, scale = scale, mask = None)
+                                      for i, pad in enumerate(pads)], axis = 0)
+                if rest or _PADDED_ROW_VERDICTS.get(key):
+                    return out
+                stock = native(queries, keys, values, cache = cache, scale = scale, mask = mask)
+                with _PADDED_ROW_LOCK:
+                    _staged_ready()
+                    try:
+                        verdict = _settled(stock is not None and mx.array_equal(
+                            out.view(mx.uint8), stock.view(mx.uint8)).item())
+                    except (RuntimeError, ValueError) as error:
+                        # Deferred evaluation (e.g. under mx.compile) compared nothing: leave the key unchecked.
+                        _unless_failed_buffer(error)
+                        return stock
+                    # A concurrent first use may have found a mismatch already; never let a match undo it.
+                    _PADDED_ROW_VERDICTS[key] = verdict and _PADDED_ROW_VERDICTS.get(key, True)
+                if verdict:
+                    return out
+                logger.warning("per-row Qwen3.5 decode attention differs from mlx-vlm's ragged kernel for %s; "
+                               "keeping the ragged kernel", key)
+                return stock
         return native(queries, keys, values, cache = cache, scale = scale, mask = mask)
 
     _qwen3_5_left_padded_attention._unsloth_exact_route_of = native
@@ -13430,7 +13465,8 @@ def _padded_row_route(language, native, bindings):
 def exact_padded_row_decode(model, *, _modules = None):
     """Decode left-padded Qwen3.5 batches whose rows mlx-vlm's ragged kernel refuses one row at a time on a view of its
     own keys, instead of gathering every pad group's K/V in each layer. Attention is per row, so each row's bits are
-    the fallback's. `_qwen3_5_left_padded_attention` is rebound process-wide while any scope is open.
+    the fallback's. Long-context batches the ragged kernel serves go per row too, once a first-use check per shape and
+    plan finds the bits equal. `_qwen3_5_left_padded_attention` is rebound process-wide while any scope is open.
     `UNSLOTH_MLX_PADDED_ROW_DECODE=0` turns this off."""
     entered = False
     try:
