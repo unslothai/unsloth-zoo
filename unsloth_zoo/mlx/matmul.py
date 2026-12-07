@@ -1836,7 +1836,7 @@ def _lane_tensor_kernel(geometry, Ns, K, group_size, bits, dtype, output_dtype, 
             loop = loop.replace("* 16 * 32];", "* 8 * 32];")
             reduce = _LANE_PACKED_SHORT_REDUCE
     kernel = mx.fast.metal_kernel(name = "_".join(map(str, ("unsloth_lane_tensor_qmm", name, _LANE_METAL_TYPES[dtype],
-                                                            _LANE_METAL_TYPES[output_dtype], *constants.values(), *Ns[1:]))),
+                                                            _LANE_METAL_TYPES[output_dtype], *constants.values(), *(Ns if len(Ns) > 1 else ())))),
                                   input_names = ["x", *weights, *(("sums", "sums_hi", "sums_lo") if reader == "bias" else ("sums",))],
                                   output_names = outputs, header = header,
                                   source = _LANE_PREAMBLE + (prelude or _LANE_TENSOR_ONE) + head + loop
@@ -2045,7 +2045,7 @@ def _lane_simd_kernel(M, Ns, K, group_size, bits, dtype, output_dtype, groups, l
     inputs = ["table", "sums"] if table else ["x"]
     kernel = mx.fast.metal_kernel(name = "_".join(map(str, ("unsloth_lane_qmm", kind, *(["pairs32"] if pairs32 else []),
                                                             *(["twogroups"] if two_groups else []),
-                                                            *types.values(), *constants.values(), *Ns[1:], *((M,) if table else ())))),
+                                                            *types.values(), *constants.values(), *(Ns if len(Ns) > 1 else ()), *((M,) if table else ())))),
                                   input_names = [*inputs, *weights, *(["skip"] if residual else [])], output_names = outputs,
                                   header = parts, source = header + (prelude or _LANE_SIMD_ONE) + prologue + loop + epilogue)
     return functools.partial(kernel, grid = (32 * simdgroups, sum(Ns) // (8 * column_tiles), -(-M // rows)),

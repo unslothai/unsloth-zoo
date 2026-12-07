@@ -7005,6 +7005,8 @@ def _nax_verified_int8_qmm(key, flat, w, scales, biases, group_size, bits, indic
     verified = verdicts.get(key)
     if owner is None and verified is False:
         return None
+    pending = _INT8_PREFILL_CHECKS.get()
+    deferred = len(pending) if isinstance(pending, list) else None
     if owner is not None:
         if not repack.repacked_int8_ready(owner):
             return None
@@ -7026,6 +7028,10 @@ def _nax_verified_int8_qmm(key, flat, w, scales, biases, group_size, bits, indic
             w, scales, biases = owner.borrow()
         _staged_ready()
         try:
+            # An activation the int8 kernel cannot represent says nothing about the kernel.
+            if deferred is not None and len(pending) > deferred and not _int8_checks_pass(pending[deferred:]):
+                del pending[deferred:]
+                return None
             verified = _settled(_nax_int8_qmm_matches_native(rows, w, scales, biases, group_size, bits, routed,
                                                              indices))
         except (RuntimeError, ValueError) as error:
@@ -8093,9 +8099,14 @@ def singleton_quantized_decode(model, *, _modules = None):
                              else nn.QuantizedLinear if isinstance(module, nn.QuantizedLinear) else None)
                     if stock is None or module.training:
                         continue
+                    if isinstance(module, repack.RepackedLinear):
+                        # Packed projections split singleton rows themselves; a class swap breaks their exact-type checks.
+                        module._unsloth_singleton_scopes = 1
+                        changed.append(module)
+                        continue
                     method = "as_linear" if stock is nn.QuantizedEmbedding else "__call__"
                     original = getattr(base, method)
-                    if base not in (stock, repack.RepackedLinear) and original not in _ONE_ROW_STOCK_CALLS:
+                    if base is not stock and original not in _ONE_ROW_STOCK_CALLS:
                         continue
                     swapped = _singleton_quantized_class(base, method, original,
                                                         nn.QuantizedLinear.__call__, nn.QuantizedEmbedding.as_linear)

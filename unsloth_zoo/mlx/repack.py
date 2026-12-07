@@ -61,7 +61,8 @@ def track_tile(tile):
 
 
 def has_tiles():
-    return bool(_tiles)
+    # A replayed model.state write can drop every tracked tile while packed modules stay live.
+    return bool(_tiles or _live)
 
 
 def stock_dtypes(metadata):
@@ -176,7 +177,7 @@ def copy_projection(projection, memo, omit):
 
 
 def restore_model(model):
-    if _tiles and hasattr(model, "named_modules"):
+    if has_tiles() and hasattr(model, "named_modules"):
         for _, module in model.named_modules():
             _restore(module)
 
@@ -3699,6 +3700,8 @@ class RepackedLinear(RepackedAffineProjection, nn.QuantizedLinear):
                          _unsloth_nax_qmm_route = nax_class._unsloth_nax_qmm_route,
                          _unsloth_nax_qmm_rows = dict.__getitem__(projection, "_unsloth_nax_qmm_rows"))
         state.update(vars(self))
+        # Stock and packed lane readers share the readiness signature, not the verdict behind it.
+        state.pop("_unsloth_lane_qmm_ready", None)
         dict.clear(projection)
         dict.update(projection, self)
         projection._no_grad = FrozenFields(projection, self._repacked_key)
@@ -3716,6 +3719,7 @@ class RepackedLinear(RepackedAffineProjection, nn.QuantizedLinear):
                 self._adopt_scoped(projection)
             else:
                 vars(projection).update(vars(self))
+                vars(projection).pop("_unsloth_lane_qmm_ready", None)
                 dict.__setitem__(projection, self._repacked_key, self.repacked)
                 for name in _FIELDS:
                     dict.__delitem__(projection, name)
@@ -3922,6 +3926,8 @@ class RepackedLinear(RepackedAffineProjection, nn.QuantizedLinear):
                                       _tile_format(changes["repacked"].shape, self.group_size, self.bits)[3] != self.dtype):
                 vars(self).pop("_repack_small_rows", None)
                 vars(self).pop("_repack_profile", None)
+            if "weight" in changes:
+                vars(self).pop("_unsloth_lane_qmm_ready", None)
             if "repacked" in changes:
                 track_tile(changes["repacked"])
             dict.update(self, changes)
@@ -4076,6 +4082,7 @@ class RepackedLinear(RepackedAffineProjection, nn.QuantizedLinear):
             state = vars(self)
             if (state.get("_repack_small_rows") and type(x) is mx.array and x.ndim and x.shape[-1]
                     and self._uses_small_rows(rows := x.size // x.shape[-1]) and self._direct(x)
+                    and (rows == 1 or not state.get("_unsloth_singleton_scopes"))
                     and mx.quantized_matmul is _native_qmm and nn.QuantizedLinear.__call__ is serving.native):
                 return self._small_row_forward(x, rows)
             previous = state.get("_call_fields")
