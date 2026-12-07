@@ -1848,11 +1848,12 @@ def _logprobs_bwd_impl(hidden, weight, bias, targets, idx, n_keep, lse, ent, g, 
     bias = bias.contiguous() if bias is not None else None
     if n_keep == 0:
         return (torch.zeros((N, H), device = device, dtype = hidden.dtype) if need_h else hidden.new_empty(0),
-                torch.zeros_like(weight) if need_w else hidden.new_empty(0),
+                torch.zeros(weight.shape, device = device, dtype = weight.dtype) if need_w else hidden.new_empty(0),
                 torch.zeros(V, device = device, dtype = bias.dtype) if need_b else hidden.new_empty(0))
     grad_h = (torch.empty if n_keep == N else torch.zeros)((N, H), device = device, dtype = hidden.dtype) \
         if need_h else hidden.new_empty(0)
-    grad_w = torch.empty_like(weight) if need_w else hidden.new_empty(0)
+    # Contiguous, as the fake kernel reports: empty_like would keep a transposed head's strides.
+    grad_w = torch.empty(weight.shape, device = device, dtype = weight.dtype) if need_w else hidden.new_empty(0)
     grad_b = torch.zeros(V, device = device, dtype = bias.dtype) if need_b else hidden.new_empty(0)
     fp32_logits, _ = _logits_mode(device, compute_dtype)
     if compute_dtype not in _HALF or not _RECOMPUTE_FP32:
