@@ -2,6 +2,7 @@
 
 import contextlib
 import copy
+import functools
 import importlib
 import itertools
 import json
@@ -1607,7 +1608,7 @@ def _verify_call(lm, cache, block):
     return run, lm(block, cache = run, speculative_verify = True, **_captured(lm))
 
 
-@pytest.mark.parametrize("width", [3, 5])
+@pytest.mark.parametrize("width", [2, 5])
 def test_a_taped_verify_block_commits_what_stock_commits_for_every_row(qwen_4bit, monkeypatch, width):
     from mlx_vlm.models.cache import make_prompt_cache
     from unsloth_zoo.mlx import inference
@@ -1638,7 +1639,7 @@ def test_a_taped_verify_block_commits_what_stock_commits_for_every_row(qwen_4bit
             out.gdn_states.commit(width + 1)
         out.gdn_states.commit(iter(keeps[0]))
         assert _same(native[0], _state(out, run))
-        run, out = _verify_call(lm, cache, block[:, :2])
+        run, out = _verify_call(lm, cache, block[:, :1])
         assert "_unsloth_tapes" not in vars(out.gdn_states)
         out.gdn_states.abort()
         assert all(_same(expected, _verified(lm, cache, block, keep)) for keep, expected in zip(keeps, native))
@@ -1797,13 +1798,13 @@ def test_warm_inference_builds_the_pipeline_a_verify_block_launches(qwen_4bit, q
     monkeypatch.setattr(model, "_unsloth_speculates", True, raising = False)
     inference.warm_inference(model)
     with inference.exact_speculative_verify(model):
-        widths = range(3, inference._VERIFY_GDN_MAX_ROWS + 1)
+        widths = range(2, inference._VERIFY_GDN_MAX_ROWS + 1)
         assert sorted(key[0] for key in inference._VERIFY_GDN_VERDICTS) == list(widths)
         assert all(inference._VERIFY_GDN_VERDICTS.values()) and set(launched) == warmed
         assert sorted((key[0], key[-2]) for key in inference._VERIFY_GDN_FOLDS) == [(a, b) for a in widths for b in widths]
         assert not any(key[-1] for key in inference._VERIFY_GDN_FOLDS)
         assert all(inference._VERIFY_GDN_FOLDS.values())
-        for width in (3, 8):
+        for width in (2, 3, 8):
             launched.clear()
             work = inference.first_use_work()
             _verified(model.language_model, cache, mx.array([ids[0][24 : 24 + width]]), 0)
@@ -1858,7 +1859,7 @@ def test_warm_inference_builds_the_pipeline_a_verify_block_launches(qwen_4bit, q
     inference.warm_inference(qwen4[0])
     assert {entry[-2:] for entry in launched} == {(True, True)}
     settled = {key[0]: verdict for key, verdict in inference._VERIFY_GDN_VERDICTS.items() if key[-2]}
-    assert sorted(settled) == list(range(3, inference._VERIFY_GDN_MAX_ROWS + 1)) and all(settled.values())
+    assert sorted(settled) == list(range(2, inference._VERIFY_GDN_MAX_ROWS + 1)) and all(settled.values())
 
 
 def test_the_fused_verify_block_takes_gpu_blocks_only(qwen_4bit):
@@ -1866,8 +1867,8 @@ def test_the_fused_verify_block_takes_gpu_blocks_only(qwen_4bit):
     model, _, _ = qwen_4bit
     lm = model.language_model
     layer = next(layer.linear_attn for layer in lm.model.layers if layer.is_linear)
-    cache = type("Window", (), {"history_capacity": 3, "__getitem__": lambda self, index: None})()
-    inputs = mx.zeros((1, 3, lm.args.hidden_size), mx.bfloat16)
+    cache = type("Window", (), {"history_capacity": 2, "__getitem__": lambda self, index: None})()
+    inputs = mx.zeros((1, 2, lm.args.hidden_size), mx.bfloat16)
     assert _verify_gdn_fits(layer, inputs, None, cache)
     device = mx.default_device()
     mx.set_default_device(mx.cpu)
@@ -1877,7 +1878,7 @@ def test_the_fused_verify_block_takes_gpu_blocks_only(qwen_4bit):
         mx.set_default_device(device)
 
 
-@pytest.mark.parametrize("length", [3, 9])
+@pytest.mark.parametrize("length", [2, 9])
 @pytest.mark.parametrize("gate", [None, "sigmoid", "silu"])  # Qwen3.5's, or qwen4_exp's L2 q/k norm with either gate
 def test_the_fused_verify_block_matches_the_verifiers_ops_with_grouped_value_heads(length, gate):
     import mlx.nn as nn
@@ -2424,6 +2425,75 @@ def test_qwen4_decode_steps_run_gated_delta_on_the_fused_block_bit_for_bit(qwen4
     assert list(inference._DECODE_GDN_VERDICTS.values()) == [False] and "fused gated-delta decode step differs" in caplog.text
 
 
+@pytest.mark.parametrize("parts", [4, 128, 129])  # releases split in 128, where most heads span the nine shards that fit
+def test_resident_ple_lookup_reads_the_stock_rows_on_the_gpu_bit_for_bit(qwen4, monkeypatch, parts):
+    import numpy as np
+    from mlx_vlm.models.cache import make_prompt_cache
+    from mlx_vlm.models.qwen4_exp import language
+    from unsloth_zoo.mlx import inference
+    from unsloth_zoo.mlx.generate import generation_mode
+    model, ids = qwen4 if parts == 4 else _qwen4_model(split_ngram_parts = parts)
+    ngram = next(module for _, module in model.language_model.named_modules() if isinstance(module, language.Qwen4ExpNGramEmbedding))
+    table, starts, sizes, lm = ngram.ngram_embedding, np.asarray(ngram.ngram_heads_offsets), np.asarray(ngram.ngram_heads_vocab_sizes), model.language_model
+    spans = np.diff(np.searchsorted(table.shard_offsets, np.stack([starts, starts + sizes - 1]), side = "right"), axis = 0)[0] + 1
+    assert spans.max() == {4: 2, 128: 9, 129: 10}[parts]
+    fits = spans.max() <= 9
+    # A later head's ids on both sides of a shard edge, the second row past it dequantizing to -0.0.
+    head, edge = next((h, e) for e in table.shard_offsets[1:-1] for h in range(1, len(starts)) if starts[h] < e < starts[h] + sizes[h])
+    shard = table.shards[table.shard_offsets.index(edge)]
+    for name in ("scales", "biases"):
+        monkeypatch.setitem(shard, name, mx.where(mx.arange(shard[name].shape[0])[:, None] == 1, -0.0, shard[name]))
+    rows = starts + np.random.default_rng(0).integers(0, sizes, (2, 3, len(starts)))
+    rows[0, :, head] = edge - 1, edge, edge + 1
+    rows[1, :2, spans.argmax()] = starts[spans.argmax()], starts[spans.argmax()] + sizes[spans.argmax()] - 1
+    def forward(width):
+        lm(mx.array([ids[0][:20]]), cache = (cache := make_prompt_cache(lm)))
+        return lm(mx.array([ids[0][20 : 20 + width]]), cache = cache).logits
+    native, lookups = [table(mx.array(rows)), *map(forward, (1, 5, 16))], Mock(wraps = inference._ple_lookup)
+    monkeypatch.setattr(inference, "_ple_lookup", lookups)
+    monkeypatch.setattr(inference, "_ple_bound_rows", bound := Mock(wraps = inference._ple_bound_rows))
+    with inference.singleton_quantized_decode(model), inference.resident_ple_lookup(model):
+        assert vars(shard).get("_unsloth_singleton_scopes") and all(map(_bits, native, [table(mx.array(rows)), *map(forward, (1, 5, 16))])) and lookups.call_count == 7 * fits
+        # A shard array or a pinned body replaced after entry takes the stock lookup.
+        for owner, name, value in ((shard, "weight", shard["weight"] + 0), (language.ShardedEmbedding, "__call__", functools.wraps(stock := language.ShardedEmbedding.__call__)(lambda *args: stock(*args)))):
+            with monkeypatch.context() as patch:
+                patch.setattr(owner, name, value)
+                assert _bits(table(mx.array(rows)), native[0]) and lookups.call_count == 7 * fits
+    built = bound.call_count
+    for call in (("batch",), ("batch", "speculative")):
+        with generation_mode(model, call = call):
+            assert _bits(table(mx.array(rows)), native[0])
+    assert bound.call_count == built and (built > 0) == fits
+    # A shard, then a shard array, then a routing array, replaced between entries rebuilds the plan.
+    with monkeypatch.context() as patch:
+        for i, (owner, key, value) in enumerate(((table, "shards", [copy.copy(other) if other is shard else other for other in table.shards]),
+                                                 (table.shards[0], "weight", table.shards[0]["weight"] + 0), (ngram, "ngram_heads_offsets", ngram.ngram_heads_offsets + 0))):
+            patch.setitem(owner, key, value)
+            with inference.resident_ple_lookup(model):
+                assert _bits(table(mx.array(rows)), native[0]) and lookups.call_count == (10 + i) * fits and bound.call_count == (2 + i) * built
+    with pytest.raises(KeyError), inference.resident_ple_lookup(model):
+        with inference.resident_ple_lookup(model):
+            pass
+        assert _bits(table(mx.array(rows)), native[0]) and lookups.call_count == 13 * fits
+        raise KeyError
+    assert type(table) is language.ShardedEmbedding
+
+
+@pytest.mark.parametrize("layout", ["strided", "dtypes", "tiny", "rows"])  # fail at binding, compiling (one-row shards bind constant scales), comparing
+def test_resident_ple_lookup_serves_the_stock_rows_of_a_layout_it_cannot_read(qwen4, monkeypatch, layout):
+    from unsloth_zoo.mlx import inference
+    model = _qwen4_model(heads_per_ngram = 2, ngram_vocab_size_base = 2, make_ngram_vocab_size_divisible_by = 1, split_ngram_parts = 17)[0] if layout == "tiny" else qwen4[0]
+    ngram = next(module for _, module in model.language_model.named_modules() if type(module).__name__ == "Qwen4ExpNGramEmbedding")
+    for shard, name, cast in [(shard, *patch) for shard in ngram.ngram_embedding.shards for patch in {"strided": [("weight", None)], "dtypes": [("scales", mx.float16), ("biases", mx.float32)]}.get(layout, [])]:
+        monkeypatch.setitem(shard, name, shard[name].astype(cast) if cast else mx.concatenate([shard[name]] * 2, axis = 1)[:, : shard[name].shape[1]])
+    native, gpu = ngram.ngram_embedding(rows := (ngram.ngram_heads_offsets + ngram.ngram_heads_vocab_sizes - 1)[None]), inference._ple_lookup
+    monkeypatch.setattr(inference, "_ple_lookup", lookups := Mock(wraps = (lambda *args: gpu(*args) + 1) if layout == "rows" else gpu))
+    monkeypatch.setattr(inference, "_PLE_LOOKUP_VERDICTS", {})
+    with inference.resident_ple_lookup(model):
+        assert _bits(ngram.ngram_embedding(rows), native) and _bits(ngram.ngram_embedding(rows), native)
+    assert lookups.call_count == (layout != "strided")
+
+
 @pytest.mark.parametrize("tensor_units", [False, True])
 def test_staged_submit_window_holds_plain_steps_on_tensor_unit_gpus(monkeypatch, tensor_units):
     from unsloth_zoo.mlx import inference
@@ -2718,9 +2788,8 @@ def test_mtp_rounds_match_solo_decoding(qwen_mtp, monkeypatch):
         assert _run(model, ids, 96, _script(("draft", 3), ("copy", 4)), greedy, drafter = _drafter(model))[0] == solo
     assert len(submitted) > 2 * unscoped + len(model.language_model.model.layers)
     built = _drafter(model)
-    assert built._shortlist is None
-    assert built.weight_bytes == sum(a.nbytes for _, a in tree_flatten(built.model.parameters()))
-    monkeypatch.setattr(_ShortlistHead, "prepare", lambda self: pytest.fail("a native head allocated a duplicate table"))
+    assert isinstance(built._shortlist, _ShortlistHead) and built._shortlist.columns == model.language_model.args.hidden_size
+    assert built.weight_bytes == sum(a.nbytes for _, a in tree_flatten(built.model.parameters())) + built._shortlist.nbytes
     (out,), drafted, _ = _run(model, ids[:1], 96, DraftController(max_depth = 4, max_copy = 16), greedy, drafter = built)
     assert out == solo[0] and drafted[0][1] > 0
 
@@ -2743,7 +2812,11 @@ def test_the_shortlist_head_takes_the_tables_own_best_of_its_coarse_copys_few(mo
         best = mx.take_along_axis(few, mx.argmax(mx.take_along_axis(logits, few, axis = -1), axis = -1, keepdims = True), axis = -1)
         assert head(hidden).tolist() == best.squeeze(-1).tolist() != mx.argmax(coarse, axis = -1).tolist()
     assert speculative._ShortlistHead.of(lm(packed(dense), False)).nbytes == speculative._ShortlistHead.of(lm(dense, False)).nbytes
-    assert all(speculative._ShortlistHead.of(lm(uncovered, False)) is None for uncovered in (nn.Linear(64, 512, bias = False), nn.Linear(192, 512), narrow, packed(narrow), nn.Linear(192, 8, bias = False), nn.QuantizedLinear(192, 512, bias = False, bits = 2)))
+    mixed = packed(dense)
+    mixed.scales = mixed.scales.astype(mx.bfloat16)
+    (head := speculative._ShortlistHead.of(lm(mixed, False))).prepare()
+    assert head.nbytes == sum(a.nbytes for a in head._scan)
+    assert all(speculative._ShortlistHead.of(lm(uncovered, False)) is None for uncovered in (nn.QuantizedLinear(64, 512, bias = False, bits = 4), nn.Linear(192, 512), narrow, packed(narrow), nn.Linear(192, 8, bias = False), nn.QuantizedLinear(192, 512, bias = False, bits = 2)))
 
 
 @pytest.mark.parametrize("max_lag", [128, 4])
@@ -2855,6 +2928,181 @@ def test_a_head_whose_overrides_name_its_checkpoint_paths_is_built_at_its_stored
     assert [(module.bits, module.group_size) for module in modules] == [(4, 64), (8, 64), (8, 64), (4, 64), (8, 128), (4, 64)]
     assert built.keys() == {key.removeprefix("mtp.") for key in tensors}
     assert all(mx.array_equal(built[key.removeprefix("mtp.")], value) for key, value in tensors.items())
+
+
+def _qwen4_moe_config(model):
+    args = model.language_model.args
+    pinned = {k: getattr(args, k) for k in ("indexer_head_dim", "split_ngram_parts", "output_gate_type", "rope_parameters")}
+    vision = dict(model_type = "qwen4_moe_vision", depth = 1, hidden_size = 64, num_heads = 2, intermediate_size = 128, out_hidden_size = 512,
+                  patch_size = model.config.vision_config.patch_size)
+    return {"model_type": "qwen4_moe", "text_config": {**QWEN4_TEXT, **pinned, "model_type": "qwen4_moe_text"}, "vision_config": vision}
+
+
+def test_a_qwen4_moe_checkpoint_loads_and_drafts_as_qwen4_exp(qwen4, tmp_path, monkeypatch):
+    import inspect
+    import mlx.nn as nn
+    from mlx.utils import tree_flatten
+    from mlx_vlm import utils as vlm_utils
+    from mlx_vlm.models import qwen4_exp
+    from mlx_vlm.speculative.drafters import mtp_split, qwen4_exp_mtp
+    from transformers import AutoProcessor
+    from unsloth_zoo.mlx import loader
+    from unsloth_zoo.mlx.speculative import _Qwen4HeadDrafter, companion_drafter, has_native_mtp_head, native_mtp_drafter
+    if "qwen4_moe" in vlm_utils.MODEL_REMAPPING and "qwen4_moe" not in loader._MLX_VLM_FAMILY_ALIASES_CHECKED:
+        pytest.skip("mlx-vlm maps qwen4_moe itself")
+    native = importlib.util.find_spec("mlx_vlm.models.qwen4_moe") is not None
+    drafter_cls = importlib.import_module("mlx_vlm.speculative.drafters.qwen4_exp_mtp.qwen4_exp_mtp").Qwen4ExpMTPDraftModel
+    for package in ("qwen4_moe", "qwen4_moe_text"):   # registers its processor on first import, so before the snapshot
+        with contextlib.suppress(ImportError):
+            importlib.import_module(f"mlx_vlm.models.{package}")
+    for owner, name in ((qwen4_exp.VisionModel, "__init__"), (AutoProcessor, "from_pretrained"), (drafter_cls, "validate_target_compatibility")):
+        monkeypatch.setattr(owner, name, inspect.getattr_static(owner, name))
+    monkeypatch.setattr(mtp_split, "MTP_SPLITTERS", {k: v for k, v in mtp_split.MTP_SPLITTERS.items() if not k.startswith("qwen4_moe")})
+    monkeypatch.setattr(loader, "_MLX_VLM_FAMILY_ALIASES_CHECKED", set())
+    monkeypatch.setattr(vlm_utils, "MODEL_REMAPPING", {k: v for k, v in vlm_utils.MODEL_REMAPPING.items() if k != "qwen4_moe"})
+    alias = loader._alias_mlx_vlm_family
+    monkeypatch.setattr(loader, "_alias_mlx_vlm_family", lambda *args: False)
+    loader._ensure_mlx_vlm_family_alias("qwen4_moe")
+    assert "qwen4_moe" not in loader._MLX_VLM_FAMILY_ALIASES_CHECKED
+    monkeypatch.setattr(loader, "_alias_mlx_vlm_family", alias)
+    model, ids = qwen4
+    default = {"group_size": 32, "bits": 4, "mode": "affine"}
+    head = qwen4_exp_mtp.Model(qwen4_exp_mtp.ModelConfig.from_dict({"text_config": QWEN4_TEXT}))
+    nn.quantize(head, group_size = 32, bits = 4, class_predicate = lambda name, layer: hasattr(layer, "to_quantized") and not name.endswith("mlp.gate"))
+    target = dict(tree_flatten(model.parameters()))
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), {**target, **{f"mtp.{k}": v for k, v in tree_flatten(head.parameters())}},
+                        metadata = {"format": "mlx"})
+    modules = dict(model.named_modules())
+    wide = {path: {"group_size": modules[path].group_size, "bits": modules[path].bits, "mode": "affine"}
+            for path in (key.removesuffix(".scales") for key in target if key.endswith(".scales")) if modules[path].bits != 4}
+    (tmp_path / "config.json").write_text(json.dumps({**_qwen4_moe_config(model), "quantization": {**default, **wide}}))
+    if not native:
+        with pytest.raises(ValueError):
+            vlm_utils.load_model(tmp_path)
+    assert has_native_mtp_head(tmp_path)   # read before any load, as Unsloth Studio does; sets up the alias
+    loaded = vlm_utils.load_model(tmp_path)
+    assert loaded.config.model_type == "qwen4_moe" and loaded.language_model.args.model_type == "qwen4_moe_text"
+    assert loaded.vision_tower.model_type == "qwen4_moe_vision"
+    params = dict(tree_flatten(loaded.parameters()))
+    assert params.keys() == target.keys() and all(mx.array_equal(params[k], v) and params[k].dtype == v.dtype for k, v in target.items())
+    prompt = mx.array([ids[0]])
+    assert mx.array_equal(loaded.language_model(prompt).logits, model.language_model(prompt).logits)
+    drafter = native_mtp_drafter(tmp_path, loaded)
+    assert type(drafter) is _Qwen4HeadDrafter
+    built, expected = dict(tree_flatten(drafter.model.parameters())), dict(tree_flatten(head.parameters()))
+    assert built.keys() == expected.keys() and all(mx.array_equal(built[k], v) for k, v in expected.items())
+
+    monkeypatch.setattr(loader, "_MLX_VLM_FAMILY_ALIASES_CHECKED", set())
+    monkeypatch.setattr(mtp_split, "MTP_SPLITTERS", {k: v for k, v in mtp_split.MTP_SPLITTERS.items() if not k.startswith("qwen4_moe")})
+    monkeypatch.setattr(vlm_utils, "MODEL_REMAPPING", {k: v for k, v in vlm_utils.MODEL_REMAPPING.items() if k != "qwen4_moe"})
+    patched = inspect.getattr_static(drafter_cls, "validate_target_compatibility")
+    assert type(companion_drafter(tmp_path, loaded)) is _Qwen4HeadDrafter
+    assert inspect.getattr_static(drafter_cls, "validate_target_compatibility") is patched
+    monkeypatch.setattr(loader, "_MLX_VLM_FAMILY_ALIASES_CHECKED", set())
+    monkeypatch.setattr(mtp_split, "MTP_SPLITTERS", {k: v for k, v in mtp_split.MTP_SPLITTERS.items() if not k.startswith("qwen4_moe")})
+    loader._ensure_mlx_vlm_family_alias("qwen4_moe_text")
+    assert "qwen4_moe_text" in mtp_split.MTP_SPLITTERS
+
+
+def test_a_cold_prequantized_qwen4_moe_load_routes_by_its_alias(tmp_path, monkeypatch):
+    import inspect
+    from mlx_vlm import utils as vlm_utils
+    from mlx_vlm.models import qwen4_exp
+    from mlx_vlm.speculative.drafters import mtp_split, qwen4_exp_mtp
+    from transformers import AutoProcessor
+    from unsloth_zoo.mlx import loader
+    if importlib.util.find_spec("mlx_vlm.models.qwen4_moe") is not None:
+        pytest.skip("mlx-vlm has qwen4_moe itself")
+    drafter_cls = qwen4_exp_mtp.qwen4_exp_mtp.Qwen4ExpMTPDraftModel
+    for owner, name in ((qwen4_exp.VisionModel, "__init__"), (AutoProcessor, "from_pretrained"), (drafter_cls, "validate_target_compatibility")):
+        monkeypatch.setattr(owner, name, inspect.getattr_static(owner, name))
+    monkeypatch.setattr(mtp_split, "MTP_SPLITTERS", dict(mtp_split.MTP_SPLITTERS))
+    monkeypatch.setattr(loader, "_MLX_VLM_FAMILY_ALIASES_CHECKED", set())
+    monkeypatch.setattr(vlm_utils, "MODEL_REMAPPING", {k: v for k, v in vlm_utils.MODEL_REMAPPING.items() if k != "qwen4_moe"})
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "qwen4_moe", "text_config": QWEN4_TEXT,
+        "vision_config": {"model_type": "qwen4_moe_vision"}, "quantization_config": {"quant_method": "gptq", "bits": 4}}))
+    with pytest.raises(NotImplementedError, match = "mlx-vlm"):   # the mlx-vlm path cannot restore a dequantized load
+        loader.FastMLXModel.from_pretrained(str(tmp_path), text_only = True)
+
+
+@pytest.mark.parametrize("model_type", ["qwen4_moe", "qwen4_moe_text"])
+def test_a_qwen4_moe_checkpoint_in_mlx_lm_layout_loads_as_the_model_it_was_converted_from(qwen4, tmp_path, monkeypatch, model_type):
+    import inspect
+    import mlx.nn as nn
+    from mlx.utils import tree_flatten
+    from mlx_vlm import utils as vlm_utils
+    from mlx_vlm.models import qwen4_exp
+    from mlx_vlm.speculative.drafters import mtp_split, qwen4_exp_mtp
+    from unsloth_zoo.mlx import loader, utils as zoo_utils
+    from unsloth_zoo.mlx.offload import offload_ple
+    from unsloth_zoo.mlx.speculative import _Qwen4HeadDrafter, native_mtp_drafter
+    drafter_cls = qwen4_exp_mtp.qwen4_exp_mtp.Qwen4ExpMTPDraftModel
+    from transformers import AutoProcessor
+    for package in ("qwen4_moe", "qwen4_moe_text"):   # registers its processor on first import, so before the snapshot
+        with contextlib.suppress(ImportError):
+            importlib.import_module(f"mlx_vlm.models.{package}")
+    for owner, name in ((qwen4_exp.VisionModel, "__init__"), (AutoProcessor, "from_pretrained"), (drafter_cls, "validate_target_compatibility")):
+        monkeypatch.setattr(owner, name, inspect.getattr_static(owner, name))
+    monkeypatch.setattr(vlm_utils, "MODEL_REMAPPING", dict(vlm_utils.MODEL_REMAPPING))
+    monkeypatch.setattr(mtp_split, "MTP_SPLITTERS", {k: v for k, v in mtp_split.MTP_SPLITTERS.items() if not k.startswith("qwen4_moe")})
+    monkeypatch.setattr(loader, "_MLX_VLM_FAMILY_ALIASES_CHECKED", set())
+    loader._ensure_mlx_vlm_family_alias(model_type)
+    if model_type == "qwen4_moe_text" and importlib.util.find_spec("mlx_vlm.models.qwen4_moe_text") is None:
+        pytest.skip("mlx-vlm has no qwen4_moe_text")
+    cls = loader._resolve_mlx_vlm_model_class(model_type)
+    sanitize = inspect.getattr_static(cls, "sanitize")
+    monkeypatch.setattr(cls, "sanitize", getattr(sanitize, "__wrapped__", sanitize))
+    model, ids = qwen4
+    folded = ("q_layernorm.weight", "k_layernorm.weight", "q_norm.weight", "k_norm.weight", "hc_norm.weight",
+              "norm_key.weight", "norm_query.weight", "norm_conv.weight")
+    lm = {k: v.astype(mx.float32) + 1 if k.endswith(folded) else v
+          for k, v in tree_flatten(model.language_model.parameters())}
+    spec = lambda m: {"group_size": m.group_size, "bits": m.bits, "mode": "affine"}
+    quantization = {"group_size": 64, "bits": 6, "mode": "affine"}
+    for path, module in model.language_model.named_modules():
+        parts = ("weight", "scales", "biases")
+        if hasattr(module, "bits") and ".shards." not in path and not path.endswith("block_inject_weight"):
+            quantization[path] = spec(module)
+        if "block_inject_weight" in module:
+            for part in parts:
+                down, inject = f"{path}.input_mix_weight_down.{part}", f"{path}.block_inject_weight.{part}"
+                lm[down] = mx.concatenate([lm[down], lm.pop(inject)])
+        if path.endswith("ple_embedding"):
+            for constant in ("layer_multipliers", "ngram_heads_vocab_sizes", "ngram_heads_offsets"):
+                del lm[f"{path}.{constant}"]
+            shards = range(len(module.ngram_embedding.shards))
+            table = {part: mx.concatenate([lm.pop(f"{path}.ngram_embedding.shards.{i}.{part}") for i in shards]) for part in parts}
+            sizes, offsets = module.ngram_heads_vocab_sizes.tolist(), module.ngram_heads_offsets.tolist()
+            assert len(sizes) > 1 and table["weight"].shape[0] >= sum(sizes)   # mlx-vlm pads its joined table
+            for head, (start, size) in enumerate(zip(offsets, sizes)):
+                lm.update({f"{path}.ngram_embedding.{head}.{part}": table[part][start:start + size] for part in parts})
+                quantization[f"{path}.ngram_embedding.{head}"] = spec(module.ngram_embedding.shards[0])
+    # An MTP head grafted on as-is (HF layout): its own block_inject_weight must not read as a non-mlx-lm trunk.
+    head = qwen4_exp_mtp.Model(qwen4_exp_mtp.ModelConfig.from_dict({"text_config": QWEN4_TEXT}))
+    nn.quantize(head, group_size = 32, bits = 4, class_predicate = lambda name, layer: hasattr(layer, "to_quantized") and not name.endswith("mlp.gate"))
+    prefix = "model.mtp." if model_type == "qwen4_moe" else "language_model.mtp."
+    mtp = {f"{prefix}{k}": v for k, v in tree_flatten(head.parameters())}
+    assert any(".block_inject_weight." in k for k in mtp)
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), {**lm, **mtp}, metadata = {"format": "mlx"})
+    # mlx-vlm resolves the family case-insensitively and keeps the config's spelling.
+    config = {**_qwen4_moe_config(model), "model_type": "Qwen4_moe"} if model_type == "qwen4_moe" else _qwen4_moe_config(model)["text_config"]
+    (tmp_path / "config.json").write_text(json.dumps({**config, "quantization": quantization}))
+    with pytest.raises(Exception):
+        vlm_utils.load_model(tmp_path)
+    loader._ensure_qwen4_mlx_lm_layout(model_type)
+    loaded = vlm_utils.load_model(tmp_path)
+    loader._ensure_qwen4_mlx_lm_layout(model_type)
+    assert cls.sanitize.__wrapped__ is getattr(sanitize, "__wrapped__", sanitize)
+    assert zoo_utils._mlx_measure_norm_offsets(lambda probe: zoo_utils._mlx_sanitize_probe(loaded, probe), {**lm, **mtp}) == {}
+    prompt, expected = mx.array([ids[0]]), model.language_model(mx.array([ids[0]])).logits
+    assert mx.allclose(loaded.language_model(prompt).logits, expected, atol = 2e-2, rtol = 2e-2)
+    norms = {k: v for k, v in tree_flatten(model.language_model.parameters()) if k.endswith(folded)}
+    params = dict(tree_flatten(loaded.language_model.parameters()))
+    assert len({k.rsplit(".", 2)[-2] for k in norms}) == len(folded) and all(mx.allclose(v, params[k], atol = 1e-2) for k, v in norms.items())
+    report = offload_ple(loaded, str(tmp_path), 1.0)
+    assert report["tables"] > 0 and report["skipped"] == []
+    assert mx.allclose(loaded.language_model(prompt).logits, expected, atol = 2e-2, rtol = 2e-2)
+    assert type(native_mtp_drafter(tmp_path, loaded)) is _Qwen4HeadDrafter
 
 
 GLM5_TEXT = dict(model_type = "glm5_next_text", hidden_size = 256, num_hidden_layers = 4, num_nextn_predict_layers = 1, vocab_size = 512,
@@ -4063,6 +4311,7 @@ def test_a_drafter_pins_fast_verify_for_its_target(qwen_4bit, monkeypatch, pinne
 
 
 def test_fast_verify_available_reports_what_the_lane_kernel_takes(qwen_4bit, monkeypatch, tmp_path):
+    import subprocess, sys
     from unsloth_zoo.mlx import inference, matmul, nax
     if not matmul.lane_qmm_available():
         pytest.skip("the lane kernel needs an Apple GPU")
@@ -4083,7 +4332,14 @@ def test_fast_verify_available_reports_what_the_lane_kernel_takes(qwen_4bit, mon
     tensors = {**row(136, 16), **row(132, 16), **row(8, 16)}   # 132 outputs are no multiple of 8
     assert checkpoint(dict(model_type = "qwen3_5_moe", quantization = quantization), tensors) == (True, "", 2)
     assert checkpoint(dict(model_type = "gemma4", quantization = quantization), tensors) == (False, "no_eligible_projections", 0)
+    text, prefixed = {f"model.{k}": v for k, v in tensors.items()}, dict(mode = "mxfp4", **{"model.language_model.p136": quantization})
+    assert checkpoint(dict(model_type = "qwen3_5_moe", quantization = prefixed), text) == (True, "", 1)
+    checkpoint(dict(model_type = "qwen4", quantization = quantization), tensors)
+    cold = subprocess.run([sys.executable, "-c", f"import sys; from unsloth_zoo.mlx import inference; print(inference.fast_verify_checkpoint_available({str(tmp_path)!r}).available, 'mlx_vlm' in sys.modules)"], capture_output = True, text = True, check = True)
+    assert cold.stdout.split()[-2:] == [str(importlib.util.find_spec("mlx_vlm.models.qwen4") is not None), "False"]
     assert checkpoint(dict(model_type = "inkling2_loop", quantization = quantization), tensors) == (True, "", 2)
+    for model_type in ("qwen4_exp", "qwen4_moe", "Qwen4_Moe", *[t for t in ("qwen4", "Qwen4_Text", "qwen4_moe_text") if importlib.util.find_spec(f"mlx_vlm.models.{t.lower()}")]):
+        assert checkpoint(dict(model_type = model_type, quantization = quantization), tensors) == (True, "", 2)
     if importlib.util.find_spec("mlx_vlm.models.inkling2") is not None:
         assert all(hasattr(importlib.import_module(name), "LanguageModel") for name in set(inference.LANE_FAMILIES.values()))
     with monkeypatch.context() as patch:

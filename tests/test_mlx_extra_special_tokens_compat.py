@@ -237,3 +237,33 @@ def test_temporary_patch_exposes_original_init_for_probe(
 
     assert hasattr(base_init.__init__, "_unsloth_original_init")
     assert _tokenizer_supports_list_extra_special_tokens() is False
+
+
+def test_materialize_serves_tokenizer_compat_beside_a_remote_code_tokenizer(tmp_path):
+    from unsloth_zoo.mlx.loader import _materialize_mlx_vlm_config_override
+    source_dir = tmp_path / "snapshot"
+    compat = source_dir / "tokenizer-compat"
+    compat.mkdir(parents=True)
+    config_data = {"model_type": "qwen4_moe"}
+    (source_dir / "config.json").write_text(json.dumps(config_data))
+    remote = {"tokenizer_class": "Qwen4Tokenizer", "auto_map": {"AutoTokenizer": ["tokenization_qwen4.Qwen4Tokenizer", None]}}
+    (source_dir / "tokenizer_config.json").write_text(json.dumps(remote))
+    files = {"tokenizer.json": '{"model": {}}', "chat_template.jinja": "{{ messages }}",
+             "tokenizer_config.json": json.dumps({"tokenizer_class": "TokenizersBackend", "extra_special_tokens": ["<|im_end|>"]})}
+    for name, text in files.items():
+        (compat / name).write_text(text)
+    (compat / "config.json").write_text(json.dumps({"model_type": "tokenizer_export"}))
+
+    load_path, returned_config = _materialize_mlx_vlm_config_override(str(source_dir), config_data)
+    view = Path(load_path)
+    assert load_path != str(source_dir) and returned_config is config_data
+    assert {name: (view / name).read_text() for name in files} == files
+    assert (view / "config.json").resolve() == (source_dir / "config.json").resolve()
+    load_path, _ = _materialize_mlx_vlm_config_override(str(source_dir), config_data, normalize_tokenizer_config=True,
+                                                        supports_list_extra_special_tokens=False)
+    patched = json.loads((Path(load_path) / "tokenizer_config.json").read_text())
+    assert patched["tokenizer_class"] == "TokenizersBackend" and patched["extra_special_tokens"] == {}
+    assert json.loads((source_dir / "tokenizer_config.json").read_text()) == remote
+
+    (source_dir / "tokenizer.json").write_text('{"own": true}')
+    assert _materialize_mlx_vlm_config_override(str(source_dir), config_data) == (str(source_dir), config_data)

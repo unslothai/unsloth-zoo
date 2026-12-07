@@ -53,7 +53,7 @@ def _ulps(actual, expected):
 def _stub_warm(monkeypatch, model):
     model.generate = lambda *a, **kw: None
     for name in ("_warm_qmv_rows", "_warm_verify_moe", "_warm_verify_gdn"):
-        monkeypatch.setattr(inference, name, lambda m, **scopes: None)
+        monkeypatch.setattr(inference, name, lambda m: None)
 
 
 def _qlinear(k, n, *, bits=4, group_size=64, bias=False, dtype=mx.bfloat16, freeze=False):
@@ -909,6 +909,26 @@ def test_repacked_batched_verify_uses_sequence_width(monkeypatch, bits):
         assert mx.array_equal(prefill[0], expected).item()
     else:
         assert prefill is None
+
+
+def test_native_checkpoints_restore_stock_layouts(monkeypatch, tmp_path):
+    original = []
+    model, head, _ = _setup_compact_head(monkeypatch, fast_verify=True, env="0", capture=original)
+    assert repack.read_record(head) is not None
+    path = str(tmp_path / "model.safetensors")
+    model.save_weights(path)
+    assert type(head) is nn.QuantizedLinear
+    saved = mx.load(path)
+    assert {k for k in saved if k.startswith("language_model.lm_head.")} == {
+        f"language_model.lm_head.{name}" for name in repack.STOCK_FIELDS}
+    for name, data in zip(repack.STOCK_FIELDS, original, strict=True):
+        assert np.array_equal(np.array(saved[f"language_model.lm_head.{name}"].view(mx.uint8)), data)
+    fresh, fresh_head, _ = _setup_compact_head(monkeypatch, fast_verify=True, env="0")
+    assert repack.read_record(fresh_head) is not None
+    fresh.load_weights(path)
+    assert type(fresh_head) is nn.QuantizedLinear
+    for name, data in zip(repack.STOCK_FIELDS, original, strict=True):
+        assert np.array_equal(np.array(fresh_head[name].view(mx.uint8)), data)
 
 
 def test_frozen_repacked_record_input_vjp(monkeypatch):

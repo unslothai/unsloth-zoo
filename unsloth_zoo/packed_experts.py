@@ -23,6 +23,8 @@ import os
 
 import torch
 
+from unsloth_zoo.rocm_build import is_rocm_torch
+
 __all__ = [
     "Nvfp4ExpertParam",
     "Mxfp8ExpertParam",
@@ -137,6 +139,44 @@ if _HAS_TRITON:
         )
 
     @triton.jit
+    def _nvfp4_experts_flat_kernel(
+        codes_ptr, scale_ptr, global_ptr, out_ptr, counts_ptr,
+        GROUPS, SCALE_COLS, N, ROWS_PER_PART, PARTS,
+        BLOCK_G: tl.constexpr,  # 16-value scale groups per program
+        USE_COUNTS: tl.constexpr,  # skip experts with no routed tokens
+        MULTIPLY: tl.constexpr,  # global scale multiplies (True) or divides the block scale
+    ):
+        # Row-major output only: one 16-value group = one int64 of codes + one scale byte. Same arithmetic as the tile kernel.
+        start = tl.program_id(0).to(tl.int64) * BLOCK_G
+        if USE_COUNTS:
+            # exit inside one unrouted expert; one division: two vectorise and lose the 32-bit divide fast path
+            per_expert = tl.cast(SCALE_COLS, tl.int64) * N
+            first = start // per_expert
+            if (tl.minimum(start + BLOCK_G, GROUPS) <= (first + 1) * per_expert) & (tl.load(counts_ptr + first) == 0):
+                return
+        gi = start + tl.arange(0, BLOCK_G).to(tl.int64)
+        ok = gi < GROUPS
+        row = gi // SCALE_COLS
+        e = row // N
+        if USE_COUNTS:
+            ok = ok & (tl.load(counts_ptr + e, mask = ok, other = 0) != 0)
+        word = tl.load(codes_ptr + gi, mask = ok, other = 0)
+        shift = (tl.arange(0, 16) * 4).to(tl.int64)
+        code = ((word[:, None] >> shift[None, :]) & 15).to(tl.int32)
+        scale = _e4m3_value(tl.load(scale_ptr + gi, mask = ok, other = 0).to(tl.int32))
+        glob = tl.load(global_ptr + e * PARTS + (row % N) // ROWS_PER_PART, mask = ok, other = 1.0).to(tl.float32)
+        if MULTIPLY:
+            group = scale * glob
+        else:
+            group = tl.math.div_rn(scale, glob)
+        values = _e2m1_value(code) * group[:, None]
+        tl.store(
+            out_ptr + gi[:, None] * 16 + tl.arange(0, 16)[None, :].to(tl.int64),
+            values.to(out_ptr.dtype.element_ty),
+            mask = ok[:, None],
+        )
+
+    @triton.jit
     def _mxfp8_experts_kernel(
         codes_ptr, scale_ptr, out_ptr, counts_ptr,
         N, K, SCALE_COLS,
@@ -221,6 +261,34 @@ def nvfp4_experts_dequantize_torch(codes, scales, global_scale, dtype = torch.bf
     return buf
 
 
+_FLAT_BLOCK_G = 256
+
+
+_FLAT_ARCH_OK = {}
+
+
+def _flat_arch_ok(device):
+    """Flat decode is only timed faster on sm_120 (its integer divisions lose on B200); other GPUs and ROCm keep the tile kernel."""
+    ok = _FLAT_ARCH_OK.get(device.index)
+    if ok is None:
+        ok = _FLAT_ARCH_OK[device.index] = (
+            device.type == "cuda" and not is_rocm_torch(torch)
+            and tuple(torch.cuda.get_device_capability(device)) == (12, 0)
+        )
+    return ok
+
+
+def _flat_decode_ok(codes):
+    if torch.compiler.is_compiling():
+        return False  # data_ptr() is not traceable
+    mode = os.environ.get("UNSLOTH_NVFP4_FLAT_DEQUANT", "").strip().lower()
+    if mode in ("0", "false", "no", "off"):
+        return False
+    if mode not in ("1", "true", "yes", "on") and not _flat_arch_ok(codes.device):
+        return False
+    return codes.is_contiguous() and codes.shape[2] % 8 == 0 and codes.data_ptr() % 8 == 0
+
+
 def nvfp4_experts_dequantize(codes, scales, global_scale, dtype = torch.bfloat16, transpose = False,
                              multiply = False, token_counts = None, out = None):
     """Dense ``(E, N, K)`` (``transpose``: ``(E, K, N)``) stack of packed ``(E, N, K / 2)`` NVFP4 codes; ``token_counts``
@@ -238,13 +306,25 @@ def nvfp4_experts_dequantize(codes, scales, global_scale, dtype = torch.bfloat16
     if E == 0 or N == 0 or K == 0:
         return buf
     counts = _counts_arg(token_counts, E, codes.device)
+    sc = scales.view(torch.uint8) if scales.dtype != torch.uint8 else scales
+    codes = codes.contiguous()
+    if not transpose and _flat_decode_ok(codes):
+        groups = E * N * (K // NVFP4_GROUP)
+        with torch.cuda.device(codes.device):
+            _nvfp4_experts_flat_kernel[(triton.cdiv(groups, _FLAT_BLOCK_G),)](
+                codes.view(torch.int64), sc.contiguous(), global_scale.to(torch.float32).contiguous(), buf,
+                counts if counts is not None else codes,
+                groups, K // NVFP4_GROUP, N, N // parts, parts,
+                BLOCK_G = _FLAT_BLOCK_G, USE_COUNTS = counts is not None, MULTIPLY = bool(multiply),
+                num_warps = 8, enable_fp_fusion = True,
+            )
+        return buf
     s_oe = N * K
     s_or, s_oc = (1, N) if transpose else (K, 1)
     BLOCK_R, BLOCK_C = (32, 64) if transpose else (8, 128)
-    sc = scales.view(torch.uint8) if scales.dtype != torch.uint8 else scales
     with torch.cuda.device(codes.device):
         _nvfp4_experts_kernel[(E, triton.cdiv(N, BLOCK_R), triton.cdiv(half, BLOCK_C))](
-            codes.contiguous(), sc.contiguous(), global_scale.to(torch.float32).contiguous(), buf,
+            codes, sc.contiguous(), global_scale.to(torch.float32).contiguous(), buf,
             counts if counts is not None else codes,
             N, half, K // NVFP4_GROUP, N // parts, parts, s_oe, s_or, s_oc,
             BLOCK_R = BLOCK_R, BLOCK_C = BLOCK_C, USE_COUNTS = counts is not None, MULTIPLY = bool(multiply),

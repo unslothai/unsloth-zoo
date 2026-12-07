@@ -12,7 +12,12 @@ from triton.tools.tensor_descriptor import TensorDescriptor
 
 # Modified by Unsloth: package-absolute import of the vendored attn_gym.
 from unsloth_zoo._vendored.attn_gym._backends.triton.tune import TritonTuner
-from unsloth_zoo._vendored.attn_gym._backends.triton.utils import can_use_tma, ptr_offset, requires_int64_offsets
+from unsloth_zoo._vendored.attn_gym._backends.triton.utils import (
+    can_use_tma,
+    ptr_offset,
+    query_map_offset_dtype,
+    requires_int64_offsets,
+)
 
 from .forward import ROPE_REQUIREMENTS
 from .primitives import (
@@ -678,6 +683,52 @@ def _index_query_map_keys(
     tl.store(sort_keys_ptr + row * TOPK + slots, tl.where(valid, indices, -1), slots < TOPK)
 
 
+# Modified by Unsloth: CUDA torch.sort rejects dimensions over INT_MAX; chunk bounds temporaries.
+_SORT_MAX_ELEMENTS = 2**31 - 1
+_REVERSE_MAP_CHUNK = 2**27
+
+
+# Modified by Unsloth: reverse map for rows longer than one torch.sort call accepts.
+def _build_index_query_map_chunked(
+    sort_keys: torch.Tensor,
+    sparse_seq_len: int,
+    topk: int,
+    offset_dtype: torch.dtype,
+    chunk: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Two-pass stable counting placement: same CSR offsets and per-block query lists as a
+    stable sort. Buckets: 0 unused (negative), key + 1 in pool, sparse_seq_len + 1 out of pool."""
+    batch, total = sort_keys.shape
+    device = sort_keys.device
+    bucket_ids = torch.arange(sparse_seq_len + 3, device=device, dtype=sort_keys.dtype)
+
+    def sorted_chunk(row, start):
+        keys = row[start : start + chunk].clamp(-1, sparse_seq_len) + 1
+        sorted_keys, order = torch.sort(keys, stable=True)
+        starts = torch.searchsorted(sorted_keys, bucket_ids)
+        return sorted_keys, order, starts
+
+    selected_queries = torch.empty((batch, total), device=device, dtype=torch.int32)
+    block_offsets = torch.empty((batch, sparse_seq_len + 1), device=device, dtype=offset_dtype)
+    for b in range(batch):
+        row = sort_keys[b]
+        selected_row = selected_queries[b]
+        counts = torch.zeros(sparse_seq_len + 2, device=device, dtype=torch.int64)
+        for start in range(0, total, chunk):
+            starts = sorted_chunk(row, start)[2]
+            counts += starts[1:] - starts[:-1]
+        cursor = torch.cumsum(counts, 0) - counts
+        block_offsets[b].copy_(cursor[1:])
+        for start in range(0, total, chunk):
+            sorted_keys, order, starts = sorted_chunk(row, start)
+            ranks = torch.arange(order.numel(), device=device) - starts[sorted_keys]
+            selected_row[cursor[sorted_keys] + ranks] = torch.div(
+                order + start, topk, rounding_mode="floor"
+            ).to(torch.int32)
+            cursor += starts[1:] - starts[:-1]
+    return selected_queries, block_offsets
+
+
 def _build_index_query_map(
     kv_indices: torch.Tensor,
     sparse_seq_len: int,
@@ -686,10 +737,13 @@ def _build_index_query_map(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Invert raw query-major selections into global block-major query lists (CSR format)."""
     batch, seq_len, topk = kv_indices.shape
+    # Modified by Unsloth: the CSR offsets reach seq_len * topk, so they widen to int64 at
+    # 2**31 entries (Qwen4 QSA pads topk 2051 to 4096: about 524k tokens) instead of wrapping.
+    offset_dtype = query_map_offset_dtype(seq_len, topk)
     if seq_len == 0 or topk == 0:
         selected_queries = torch.empty(batch, 0, device=kv_indices.device, dtype=torch.int32)
         block_offsets = torch.zeros(
-            batch, sparse_seq_len + 1, device=kv_indices.device, dtype=torch.int32
+            batch, sparse_seq_len + 1, device=kv_indices.device, dtype=offset_dtype
         )
         return selected_queries, block_offsets
 
@@ -713,6 +767,11 @@ def _build_index_query_map(
         )
     else:
         sort_keys = kv_indices.flatten(1)
+    # Modified by Unsloth: rows past INT_MAX (where offsets widen) cannot go through torch.sort.
+    if sort_keys.shape[-1] > _SORT_MAX_ELEMENTS:
+        return _build_index_query_map_chunked(
+            sort_keys, sparse_seq_len, topk, offset_dtype, _REVERSE_MAP_CHUNK
+        )
     sorted_indices, sorted_entries = torch.sort(sort_keys, dim=-1)
     selected_queries = torch.div(sorted_entries, topk, rounding_mode="floor").to(torch.int32)
     block_ids = torch.arange(
@@ -720,7 +779,7 @@ def _build_index_query_map(
     )
     block_ids = block_ids.unsqueeze(0).expand(batch, -1).contiguous()
     # Searching [0, sparse_seq_len] excludes negative and out-of-pool entries in either mode.
-    block_offsets = torch.searchsorted(sorted_indices, block_ids).to(torch.int32)
+    block_offsets = torch.searchsorted(sorted_indices, block_ids).to(offset_dtype)
     return selected_queries.contiguous(), block_offsets.contiguous()
 
 

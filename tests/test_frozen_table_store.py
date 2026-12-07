@@ -20,6 +20,7 @@ import json
 import mmap
 import os
 import sys
+import threading
 
 import pytest
 import torch
@@ -1381,3 +1382,235 @@ def test_forked_child_gets_a_free_read_pool_lock(monkeypatch):
     finally:
         fts._READ_POOL_LOCK.release()
     assert os.waitpid(pid, 0)[1] == 0
+
+
+def _disk_store(tmp_path, monkeypatch, threads):
+    monkeypatch.setenv("UNSLOTH_FROZEN_TABLE_READ_THREADS", str(threads))
+    monkeypatch.setattr(fts, "_READ_CHUNK_BYTES", 1)
+    full = torch.randn(4096, 40).to(torch.bfloat16)
+    index, names = _write_sharded(tmp_path, list(torch.split(full, [2048, 2048])))
+    store = FrozenTableStore.from_checkpoint(index, {"weight": names}, mode="disk", reader="mmap")
+    return store, store.planes["weight"], full
+
+
+def test_mmap_read_worker_start_failure_reads_inline_and_leaves_no_late_writer(tmp_path, monkeypatch):
+    # CPython queues a work item before starting its thread, so submit() can raise after the item became runnable.
+    store, plane, full = _disk_store(tmp_path, monkeypatch, 4)
+    queued = []
+
+    class FailingPool:
+        def submit(self, fn, *args):
+            queued.append((fn, args))
+            raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(fts, "_read_pool", lambda n: FailingPool())
+    ids = torch.arange(0, 4096, 3)
+    out = torch.empty((ids.numel(), plane.row_bytes), dtype=torch.uint8)
+    store._read_mmap(plane, ids, out)
+    assert torch.equal(out.view(torch.bfloat16), full[ids])
+    assert len(queued) == 1
+    out.fill_(7)
+    for fn, args in queued:
+        fn(*args)
+    assert bool((out == 7).all())
+    store.close()
+
+
+def test_mmap_read_concurrency_never_exceeds_the_stores_thread_count(tmp_path, monkeypatch):
+    import time
+
+    fts._read_pool(8)
+    store, plane, full = _disk_store(tmp_path, monkeypatch, 2)
+    lock, live, peak = threading.Lock(), [0], [0]
+    real_take = fts.np.take
+
+    def take(*args, **kwargs):
+        with lock:
+            live[0] += 1
+            peak[0] = max(peak[0], live[0])
+        time.sleep(0.002)
+        try:
+            return real_take(*args, **kwargs)
+        finally:
+            with lock:
+                live[0] -= 1
+
+    monkeypatch.setattr(fts.np, "take", take)
+    ids = torch.arange(4096)
+    out = torch.empty((ids.numel(), plane.row_bytes), dtype=torch.uint8)
+    store._read_mmap(plane, ids, out)
+    assert torch.equal(out.view(torch.bfloat16), full[ids])
+    assert 1 <= peak[0] <= 2
+    store.close()
+
+
+def test_mmap_read_error_joins_every_reader_before_raising(tmp_path, monkeypatch):
+    store, plane, full = _disk_store(tmp_path, monkeypatch, 4)
+    real_take = fts.np.take
+    calls = [0]
+
+    def take(*args, **kwargs):
+        calls[0] += 1
+        if calls[0] == 3:
+            raise OSError("injected read failure")
+        return real_take(*args, **kwargs)
+
+    monkeypatch.setattr(fts.np, "take", take)
+    ids = torch.arange(4096)
+    out = torch.empty((ids.numel(), plane.row_bytes), dtype=torch.uint8)
+    with pytest.raises(OSError, match="injected"):
+        store._read_mmap(plane, ids, out)
+    monkeypatch.setattr(fts.np, "take", real_take)
+    store.close()
+
+
+def test_mmap_read_interrupted_submit_waits_out_the_running_reader(tmp_path, monkeypatch):
+    # KeyboardInterrupt while submit() starts the second worker (the item is already queued): the read raises only
+    # after the running reader finished, and the queued reader writes nothing afterwards.
+    from concurrent.futures import ThreadPoolExecutor
+
+    store, plane, full = _disk_store(tmp_path, monkeypatch, 4)
+    executor = ThreadPoolExecutor(max_workers = 4)
+    held, release = threading.Event(), threading.Event()
+    real_take = fts.np.take
+
+    def take(array, ids, **kwargs):
+        if threading.current_thread() is not threading.main_thread() and not held.is_set():
+            held.set()
+            assert release.wait(10)
+        return real_take(array, ids, **kwargs)
+
+    class InterruptingPool:
+        calls = 0
+
+        def submit(self, fn, *args):
+            InterruptingPool.calls += 1
+            future = executor.submit(fn, *args)
+            if InterruptingPool.calls == 2:
+                assert held.wait(10)
+                threading.Timer(0.2, release.set).start()
+                raise KeyboardInterrupt
+            return future
+
+    monkeypatch.setattr(fts.np, "take", take)
+    monkeypatch.setattr(fts, "_read_pool", lambda n: InterruptingPool())
+    ids = torch.arange(4096)
+    out = torch.empty((ids.numel(), plane.row_bytes), dtype = torch.uint8)
+    with pytest.raises(KeyboardInterrupt):
+        store._read_mmap(plane, ids, out)
+    assert release.is_set()  # the held reader had finished before the interrupt propagated
+    out.fill_(7)
+    executor.shutdown(wait = True)  # the queued reader runs now
+    assert bool((out == 7).all())
+    store.close()
+
+
+def test_mmap_reads_inline_after_a_worker_failed_to_start(tmp_path, monkeypatch):
+    store, plane, full = _disk_store(tmp_path, monkeypatch, 4)
+    submits = []
+
+    class FailingPool:
+        def submit(self, fn, *args):
+            submits.append(fn)
+            raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(fts, "_read_pool", lambda n: FailingPool())
+    ids = torch.arange(0, 4096, 3)
+    out = torch.empty((ids.numel(), plane.row_bytes), dtype = torch.uint8)
+    for _ in range(3):
+        store._read_mmap(plane, ids, out)
+        assert torch.equal(out.view(torch.bfloat16), full[ids])
+    assert len(submits) == 1  # no work item queued per lookup once a start failed
+    store.close()
+
+
+def test_mmap_reads_into_inference_mode_staging_after_a_failed_worker_start(tmp_path, monkeypatch):
+    # CUDA's pinned staging can be created under inference_mode and reused under no_grad: the inline reads after a
+    # failed start must write it like the workers do.
+    store, plane, full = _disk_store(tmp_path, monkeypatch, 4)
+
+    class FailingPool:
+        def submit(self, fn, *args):
+            raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(fts, "_read_pool", lambda n: FailingPool())
+    ids = torch.arange(0, 4096, 3)
+    with torch.inference_mode():
+        out = torch.empty((ids.numel(), plane.row_bytes), dtype = torch.uint8)
+        store._read_mmap(plane, ids, out)
+    with torch.no_grad():
+        store._read_mmap(plane, ids, out)
+    assert torch.equal(out.view(torch.bfloat16), full[ids])
+    store.close()
+
+
+def test_mmap_read_concurrency_holds_across_concurrent_callers(tmp_path, monkeypatch):
+    import time
+
+    fts._read_pool(8)
+    store, plane, full = _disk_store(tmp_path, monkeypatch, 2)
+    lock, live, peak = threading.Lock(), [0], [0]
+    real_take = fts.np.take
+
+    def take(*args, **kwargs):
+        with lock:
+            live[0] += 1
+            peak[0] = max(peak[0], live[0])
+        time.sleep(0.002)
+        try:
+            return real_take(*args, **kwargs)
+        finally:
+            with lock:
+                live[0] -= 1
+
+    monkeypatch.setattr(fts.np, "take", take)
+    ids = torch.arange(4096)
+    outs = [torch.empty((ids.numel(), plane.row_bytes), dtype = torch.uint8) for _ in range(2)]
+    callers = [threading.Thread(target = store._read_mmap, args = (plane, ids, o)) for o in outs]
+    for t in callers:
+        t.start()
+    for t in callers:
+        t.join()
+    for o in outs:
+        assert torch.equal(o.view(torch.bfloat16), full[ids])
+    assert 1 <= peak[0] <= 2, peak[0]
+    store.close()
+
+
+def test_threaded_pread_lookup_returns_the_rows(tmp_path):
+    # The threaded pread path waits on its futures: guards the import it needs.
+    full = torch.randn(4096, 40).to(torch.bfloat16)
+    index, names = _write_sharded(tmp_path, list(torch.split(full, [2048, 2048])))
+    store = FrozenTableStore.from_checkpoint(index, {"weight": names}, mode="disk", reader="pread", pread_threads=2)
+    plane = store.planes["weight"]
+    ids = torch.arange(0, 4096, 2)
+    out = torch.empty((ids.numel(), plane.row_bytes), dtype=torch.uint8)
+    store._read_pread(plane, ids, out)
+    assert torch.equal(out.view(torch.bfloat16), full[ids])
+    store.close()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="fork with torch is Linux only")
+def test_forked_child_does_not_inherit_held_read_slots(tmp_path, monkeypatch):
+    full = torch.randn(5000, 40).to(torch.bfloat16)
+    index, names = _write_sharded(tmp_path, [full])
+    monkeypatch.setenv("UNSLOTH_FROZEN_TABLE_READ_THREADS", "8")
+    store = FrozenTableStore.from_checkpoint(index, {"weight": names}, mode="disk")
+    ids = torch.randint(0, 5000, (4, 900))
+    assert torch.equal(store.gather(ids), full[ids])
+    slots = store._read_slots
+    slots = slots[1] if isinstance(slots, tuple) else slots
+    for _ in range(store.read_threads):  # parent readers mid-read at fork time
+        slots.acquire()
+    try:
+        pid = os.fork()
+        if pid == 0:
+            import faulthandler
+            faulthandler.dump_traceback_later(10, exit=True)
+            torch.set_num_threads(1)
+            os._exit(0 if torch.equal(store.gather(ids), full[ids]) else 1)
+        assert os.waitpid(pid, 0)[1] == 0
+    finally:
+        for _ in range(store.read_threads):
+            slots.release()
+    store.close()

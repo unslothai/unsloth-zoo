@@ -3849,7 +3849,7 @@ def _stub_warm(monkeypatch, model):
     model.generate = lambda *a, **k: None
     monkeypatch.setattr(inference, "inference_scopes", lambda *a, **k: contextlib.nullcontext())
     for name in ("_warm_qmv_rows", "_warm_verify_moe", "_warm_verify_gdn"):
-        monkeypatch.setattr(inference, name, lambda model, **scopes: None)
+        monkeypatch.setattr(inference, name, lambda model: None)
 
 
 def _qlinear(k, n, *, bias = False, bits = 4, group_size = 64, dtype = mx.bfloat16, freeze = False):

@@ -218,6 +218,22 @@
       "file": "unsloth_zoo/mlx/loader.py",
       "rule": "dynamic-import",
       "sink": "import_module",
+      "digest": "61a17d41e0c9c013",
+      "count": 1,
+      "reason": "Bounded to the installed mlx_vlm package and a fixed set: base is a value of MLX_VLM_FAMILY_ALIASES (currently only qwen4_exp), so this imports mlx_vlm.speculative.drafters.qwen4_exp_mtp.qwen4_exp_mtp only."
+    },
+    {
+      "file": "unsloth_zoo/mlx/loader.py",
+      "rule": "dynamic-import",
+      "sink": "import_module",
+      "digest": "91d591a279572493",
+      "count": 1,
+      "reason": "Bounded to the installed mlx_vlm package and a fixed set: base is a value of MLX_VLM_FAMILY_ALIASES (unsloth_zoo/mlx/utils.py, currently only qwen4_exp), looked up from the checkpoint's model_type; a model_type outside that table returns before this import."
+    },
+    {
+      "file": "unsloth_zoo/mlx/loader.py",
+      "rule": "dynamic-import",
+      "sink": "import_module",
       "digest": "a0573ba00a682ea0",
       "count": 3,
       "reason": "Prefix-bounded to the installed mlx_lm / mlx_vlm package: a model's model_type can only select one of that package's own modules (#1083 removed the unbounded form)."
@@ -320,6 +336,14 @@
     },
     {
       "file": "unsloth_zoo/rocm_blas.py",
+      "rule": "dynamic-import",
+      "sink": "spec_from_file_location",
+      "digest": "c15060a52ddd2abf",
+      "count": 1,
+      "reason": "Fallback when the module is loaded standalone by path (tests): loads Unsloth Zoo's own sibling rocm_build.py, path built from __file__."
+    },
+    {
+      "file": "unsloth_zoo/rocm_tunableop.py",
       "rule": "dynamic-import",
       "sink": "spec_from_file_location",
       "digest": "c15060a52ddd2abf",

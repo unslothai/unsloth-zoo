@@ -386,10 +386,15 @@ def _fp32_frozen_storage_pays():
     An emulated x64 Python on Windows on ARM counts as x86 Windows: the upcast was 15.7% of its GRPO step and float32
     storage 11% faster. Apple Silicon: float32 storage made Qwen3-0.6B LoRA steps faster on an M5 Max (6 threads, A/A
     spread 0.3-1.1%): SFT 0.300 -> 0.288 s (-4.2%), DPO 0.722 -> 0.660 s (-8.7%), GRPO 2 x 16 1.527 -> 1.411 s (-7.6%;
-    the rollouts no longer make their fp32 copy and store bf16 back)."""
+    the rollouts no longer make their fp32 copy and store bf16 back). A native arm64 Python on Windows on ARM has no fast
+    bf16 GEMM either (Cobalt 100: bf16 1.4 vs fp32 50 GFLOPS), so every call upcast: float32 storage made Qwen3-0.6B
+    LoRA steps faster at 2 threads (A/A spread under 1%): SFT 3.68 -> 3.31 s (-10%), DPO 9.42 -> 8.65 s (-8%),
+    GRPO 2 x 16 12.76 -> 8.83 s (-31%)."""
     from .runtime import cpu_machine
     machine = cpu_machine()
     if sys.platform == "darwin" and machine in ("arm64", "aarch64"):
+        return True
+    if sys.platform == "win32" and machine in ("arm64", "aarch64"):
         return True
     if machine not in ("amd64", "x86_64"):
         return False
@@ -1337,8 +1342,8 @@ class FastCPUModel:
         if attn_implementation is not None:
             kwargs["attn_implementation"] = attn_implementation
         # fp32 training of a bf16 checkpoint can keep the frozen projections in bf16 (lossless, half their RAM), at the
-        # cost of an upcast per call. Default where fp32 is the default (no native bf16), except on Windows x86,
-        # AVX-512 Linux x86 and Apple Silicon when the fp32 weights fit in a quarter of the free RAM; UNSLOTH_CPU_FROZEN_BF16=1 / 0 forces
+        # cost of an upcast per call. Default where fp32 is the default (no native bf16), except on Windows (x86 and
+        # ARM), AVX-512 Linux x86 and Apple Silicon when the fp32 weights fit in a quarter of the free RAM; UNSLOTH_CPU_FROZEN_BF16=1 / 0 forces
         # it on / off, =training keeps it whatever the RAM and OS (bf16 for training, fp32 for generation where that pays).
         frozen_env = os.environ.get("UNSLOTH_CPU_FROZEN_BF16", "").strip().lower()
         frozen_wanted = _frozen_bf16_wanted(frozen_env)
@@ -1389,7 +1394,7 @@ class FastCPUModel:
         from . import runtime as _runtime
         _runtime.apply_cpu_security_patches()
         if auto_dtype:
-            dtype = model.dtype
+            dtype = _model_dtype(model)
             if dtype == torch.float16 and not use_4bit:
                 dtype = _resolve_dtype(torch.float16)
                 model = model.to(dtype)
@@ -1600,10 +1605,10 @@ class FastCPUModel:
         peft_model = get_peft_model(model, config)
         _frozen_bf16_for(peft_model, training = True)  # after PEFT froze the base weights
         if lora_dtype is not None:
-            weights = next((p for p in model.parameters() if p.is_floating_point()), None)
-            if weights is None or weights.dtype != lora_dtype:
+            model_dtype = _model_dtype(model)
+            if model_dtype != lora_dtype:
                 _print(f"lora_dtype = {lora_dtype} needs a model loaded in that dtype (it is "
-                       f"{getattr(weights, 'dtype', None)}), keeping float32 adapters.")
+                       f"{model_dtype}), keeping float32 adapters.")
             else:
                 _cast_lora_adapters(peft_model, lora_dtype)
                 # The trainer upcasts them again if its optimizer cannot round stochastically.
@@ -1935,14 +1940,70 @@ def _unpack_encoding_generate(generate):
     return wrapper
 
 
+_FP8_TABLE_DTYPES = tuple(
+    getattr(torch, name) for name in ("float8_e4m3fn", "float8_e5m2") if hasattr(torch, name)
+)
+
+
+def _scaled_fp8_table(module):
+    """(weight, scale) of a per-tensor scaled fp8 table (transformers' FP8Embedding, Qwen4 n-gram), else None."""
+    weight = getattr(module, "weight", None)
+    scale = getattr(module, "weight_scale", None)
+    if not isinstance(weight, torch.Tensor) or weight.dtype not in _FP8_TABLE_DTYPES:
+        return None
+    if not isinstance(scale, torch.Tensor) or scale.numel() != 1:
+        return None
+    return weight, scale
+
+
+def _dequantized_fp8_table(weight, scale):
+    return weight.detach().to(scale.dtype).mul_(scale.detach())
+
+
+def _is_low_bit_float(dtype):
+    return "float8_" in str(dtype) or "float4_" in str(dtype)
+
+
+def _model_dtype(model):
+    """model.dtype skipping scaled fp8 tables and float8 / float4 storage (an fp8 embed_tokens comes first)."""
+    tables = {id(t) for m in model.modules() if (table := _scaled_fp8_table(m)) is not None for t in table}
+    return next((p.dtype for p in model.parameters()
+                 if p.is_floating_point() and id(p) not in tables and not _is_low_bit_float(p.dtype)),
+                getattr(model, "dtype", None))
+
+
+def _dequantize_fp8_tables(model):
+    """Swap scaled fp8 tables for plain nn.Embedding: the CPU load dropped quantization_config, so fp8 codes on disk
+    would be read back without their scale."""
+    swapped = 0
+    for name, module in list(model.named_modules()):
+        table = _scaled_fp8_table(module)
+        if table is None or not isinstance(module, torch.nn.Embedding):
+            continue
+        weight, scale = table
+        plain = torch.nn.Embedding(
+            module.num_embeddings, module.embedding_dim, padding_idx = module.padding_idx,
+            device = "meta",
+        )
+        plain.weight = torch.nn.Parameter(_dequantized_fp8_table(weight, scale), requires_grad = False)
+        model.set_submodule(name, plain)
+        swapped += 1
+    return swapped
+
+
 def _merged_copy(model, save_method):
     if save_method == "lora":
         return model, True
+    has_tables = any(_scaled_fp8_table(m) is not None for m in model.modules())
     if not hasattr(model, "merge_and_unload"):
         # Full finetuning: nothing to merge, but merged_16bit still means 16-bit weights on disk.
-        if save_method == "merged_16bit" and getattr(model, "dtype", None) == torch.float32:
+        if (save_method == "merged_16bit" and getattr(model, "dtype", None) == torch.float32) or has_tables:
             import copy
-            model = copy.deepcopy(model).to(torch.bfloat16 if cpu_bf16_supported() else torch.float16)
+            model = copy.deepcopy(model)
+            # Before .to(): it would cast the fp8 codes without their scale.
+            _dequantize_fp8_tables(model)
+            if save_method == "merged_16bit" and model.dtype == torch.float32:
+                model = model.to(torch.bfloat16 if cpu_bf16_supported() else torch.float16)
         return model, False
     if getattr(getattr(model, "config", None), "quantization_config", None) is not None or any(
         type(m).__name__ == "Linear4bit" for m in model.modules()
@@ -1953,6 +2014,7 @@ def _merged_copy(model, save_method):
         )
     import copy
     merged = copy.deepcopy(model)
+    _dequantize_fp8_tables(merged)
     for module in merged.modules():
         # bf16-stored frozen weights: merge in fp32 so the merged / GGUF weights are unrounded.
         if isinstance(module, Bf16StoredLinear) and module.weight.dtype == torch.bfloat16:
@@ -2172,7 +2234,7 @@ def _stream_merged_save(model, save_directory, save_method, max_shard_size = Non
 
     lora = {name: module for name, module in hf.named_modules() if isinstance(module, LoraLayer)}
     bf16_stored = {name.replace(".base_layer", "") for name, module in hf.named_modules() if isinstance(module, Bf16StoredLinear)}
-    model_dtype = hf.dtype
+    model_dtype = _model_dtype(hf)
     target = (torch.bfloat16 if cpu_bf16_supported() else torch.float16) \
         if save_method == "merged_16bit" and model_dtype == torch.float32 else None
     # bf16-stored frozen weights are upcast to fp32 first, as the copying path does (unrounded merge / GGUF staging).
@@ -2184,10 +2246,22 @@ def _stream_merged_save(model, save_directory, save_method, max_shard_size = Non
         if len(shared.get(weight.untyped_storage().data_ptr(), ())) > 1:
             return False  # a LoRA on a tied weight: merge_and_unload edits the shared tensor, keep its semantics
 
+    tables = {name: table for name, module in hf.named_modules()
+              if (table := _scaled_fp8_table(module)) is not None}
     entries, seen = [], set()
     for key, tensor in hf.state_dict(keep_vars = True).items():
         if ".lora_" in key:
             continue
+        owner_key = key.rsplit(".", 1)[0]
+        if owner_key in tables:
+            if key.endswith(".weight_scale"):
+                continue
+            if key.endswith(".weight"):
+                weight, scale = tables[owner_key]
+                table_dtype = target or scale.dtype
+                entries.append((key, (lambda w = weight, s = scale: _dequantized_fp8_table(w, s)), table_dtype,
+                                weight.numel(), tuple(weight.shape)))
+                continue
         out = key.replace(".base_layer.", ".")
         storage = (tensor.untyped_storage().data_ptr(), tensor.storage_offset(), tuple(tensor.shape))
         if storage in seen:
