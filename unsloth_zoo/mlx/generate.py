@@ -3939,15 +3939,92 @@ _VLM_CACHE_EVAL_INTERVAL = 256
 _PACKED_DECODE_BYTES = ContextVar("packed_decode_bytes", default = None)
 
 
+_TERMINAL_STEP_FINGERPRINT = "d5ab35a07f7873e5"
+_TERMINAL_FILTER_FINGERPRINT = "5329f247b92dfaa5"
+_TERMINAL_NEXT_FINGERPRINT = "a94c038ecde181d9"
+
+
+@functools.cache
+def _terminal_vlm_batch_supported(batch_cls) -> bool:
+    if getattr(batch_cls, "__name__", "") != "GenerationBatch":
+        return False
+    from .inference import _ast_fingerprint
+
+    methods = (
+        (getattr(batch_cls, "_step", None), _TERMINAL_STEP_FINGERPRINT),
+        (getattr(batch_cls, "filter", None), _TERMINAL_FILTER_FINGERPRINT),
+        (getattr(batch_cls, "next", None), _TERMINAL_NEXT_FINGERPRINT),
+    )
+    try:
+        return all(
+            fn is not None and not hasattr(fn, "__wrapped__") and _ast_fingerprint(fn) == fp
+            for fn, fp in methods
+        )
+    except (OSError, TypeError, SyntaxError, AttributeError):
+        return False
+
+
+def _is_terminal_vlm_batch(generator, batch) -> bool:
+    if (batch is None or not _terminal_vlm_batch_supported(type(batch))
+            or getattr(batch, "is_speculative", False) or getattr(generator, "apc_manager", None) is not None
+            or getattr(batch, "_unsloth_retiring", None)):
+        return False
+    uids = getattr(batch, "uids", ())
+    num_tokens, max_tokens = getattr(batch, "_num_tokens", None), getattr(batch, "max_tokens", None)
+    if (not uids or getattr(batch, "_next_tokens", None) is None
+            or num_tokens is None or max_tokens is None or len(num_tokens) != len(uids) or len(max_tokens) != len(uids)
+            or any(getattr(batch, "thinking_budget_criteria", None) or ())
+            or "_step" in batch.__dict__ or "filter" in batch.__dict__):
+        return False
+    return all(isinstance(m, int) and m > 0 and n + 1 >= m for n, m in zip(num_tokens, max_tokens))
+
+
 def _next_vlm_batch(generator):
     batch = getattr(generator, "_generation_batch", None)
     resident = (1 <= len(getattr(batch, "uids", ())) <= 4 and not getattr(batch, "is_speculative", False)
                 and getattr(generator, "_prompt_batch", None) is None
                 and not getattr(generator, "_unprocessed_sequences", ()))
     token = _PACKED_DECODE_BYTES.set(0 if resident else None)
+    terminal = _is_terminal_vlm_batch(generator, batch)
+    if terminal:
+        import mlx.core as mx
+
+        def _terminal_step():
+            batch._current_tokens = batch._next_tokens
+            batch._current_lps = batch._next_lps
+            inputs = batch._current_tokens
+            prev_top_idx, prev_top_lp = batch._next_top_idx, batch._next_top_lp
+            batch._next_tokens = batch._next_lps = batch._next_top_idx = batch._next_top_lp = None
+            if batch._current_lps is not None:
+                to_eval = [inputs, batch._current_lps]
+                if prev_top_idx is not None:
+                    to_eval.extend([prev_top_idx, prev_top_lp])
+                mx.eval(*to_eval)
+                return (inputs.tolist(), batch._current_lps.tolist(),
+                        prev_top_idx.tolist() if prev_top_idx is not None else None,
+                        prev_top_lp.tolist() if prev_top_lp is not None else None)
+            mx.eval(inputs)
+            return inputs.tolist(), None, None, None
+
+        def _terminal_filter(keep):
+            if not keep:
+                # Skip upstream filter's _eval_pending_state() when emptying so deferred cache projections stay un-flushed.
+                batch.uids, batch.max_tokens, batch._num_tokens = [], [], []
+                batch.prompt_cache.clear()
+                batch._current_tokens = batch._current_lps = batch._next_tokens = batch._next_lps = None
+                batch._next_top_idx = batch._next_top_lp = batch._rope_deltas = None
+                batch.token_context, batch.logits_processors, batch.thinking_budget_criteria = [], [], []
+                return
+            return type(batch).filter(batch, keep)
+
+        batch._step = _terminal_step
+        batch.filter = _terminal_filter
     try:
         return generator.next()
     finally:
+        if terminal:
+            batch.__dict__.pop("_step", None)
+            batch.__dict__.pop("filter", None)
         _PACKED_DECODE_BYTES.reset(token)
 
 
