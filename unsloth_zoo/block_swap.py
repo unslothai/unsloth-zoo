@@ -3613,6 +3613,21 @@ def _flash_attention_backward(device = None):
         return False
 
 
+def _largest_layer_value(text, name):
+    """getattr(text, name, None); a per-layer attribute (Gemma-4 head_dim), whose global read raises
+    AmbiguousGlobalPerLayerAttributeError on transformers >= 5.15, gives its largest layer's value."""
+    try:
+        return getattr(text, name, None)
+    except Exception:
+        try:
+            # No truthiness test: the per-layer view's __len__ can raise.
+            layers = getattr(text, "per_layer_config", None)
+            values = [getattr(layer, name, None) for layer in (layers if layers is not None else ())]
+        except Exception:
+            return None
+        return max((v for v in values if v), default = None)
+
+
 # Same table as unsloth's _residual_width.py. Unlisted families count hc_mult / hc_count only beside another
 # hyper-connection field: a lone hc_count may mean something else.
 _STREAM_FAMILIES = (("qwen4", "hc_count"), ("deepseek_v41", "hc_mult"), ("glm5_next", "hc_mult"))
@@ -3648,8 +3663,8 @@ def estimate_training_reserve_bytes(config, seq_len, batch_size = 1, extra_bytes
     if flash_attention is None:
         flash_attention = _flash_attention_backward(device)
     if flash_attention:
-        heads = getattr(text, "num_attention_heads", None) or 0
-        head_dim = getattr(text, "head_dim", None) or (int(hidden) // heads if heads else 0)
+        heads = _largest_layer_value(text, "num_attention_heads") or 0
+        head_dim = _largest_layer_value(text, "head_dim") or (int(hidden) // heads if heads else 0)
         activations += tokens * int(heads) * int(head_dim) * _FLASH_BACKWARD_BYTES_PER_QUERY_CHANNEL
     logits = min(tokens, int(logit_rows)) * int(vocab) * 4
     base = max(activations, logits) + int(extra_bytes)
