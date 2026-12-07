@@ -235,8 +235,6 @@ def test_scores_share_the_vocabulary_pass_rounding():
 
 @pytest.mark.parametrize("gscale", [1.0, 1e-4, 1e-7])
 def test_frozen_fp16_head_single_pass_small_grads(gscale):
-    # One score op (no per-id passes); half dz is row scaled, so 1 / tokens sized gradients and tiny probabilities
-    # reach the fp64 oracle at least as closely as K + 1 separate logprob passes.
     V, H, N, K = 2048, 64, 6, 8
     gen = torch.Generator().manual_seed(0)
     h16 = torch.randn(N, H, generator = gen).half()
@@ -265,7 +263,6 @@ def test_frozen_fp16_head_single_pass_small_grads(gscale):
     n0 = fl.CALLS["score_logprobs"]
     e_single = err(True)
     assert fl.CALLS["score_logprobs"] == n0 + 1
-    # Floor: the oracle itself rounded to the fp16 gradient dtype (1e-7 gradients are fp16 subnormals).
     floor = ((ho.grad.half().double() - ho.grad).norm() / ho.grad.norm()).item()
     assert e_single <= floor + 1e-3, (e_single, floor)
     assert e_single <= err(False) * 1.05
