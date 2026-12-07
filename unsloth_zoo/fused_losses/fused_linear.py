@@ -3173,7 +3173,7 @@ def _compute_dtype(hidden, weight):
 
 
 def _dense_head(weight):
-    """Dequantize a TorchAO head weight (no custom-op dispatch); activation quantization stays in the module forward."""
+    """Dequantize a TorchAO head weight; activation quantization stays in the module forward."""
     base_cls = getattr(sys.modules.get("torchao.utils"), "TorchAOBaseTensor", None)
     if base_cls is not None and isinstance(weight, base_cls):
         return weight.dequantize()
