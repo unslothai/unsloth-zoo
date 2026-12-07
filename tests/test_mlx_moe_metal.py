@@ -556,10 +556,12 @@ def test_verify_moe_qwen4_takes_fast_verify_blocks_unless_lanes_hold_them(low, t
             p.__class__ = fusion._lane_module_class(type(p))
         experts = block._unsloth_moe_routed
         assert (fusion._plain_moe_plan(block, experts, 3) is not None) == bool(low)
-        for rows in (3, 5):   # a plan admitted within the threshold is not reused past it
+        # Without tensor units verify itself leaves Fast Verify widths up to 8 to the plan.
+        wide = bool(low) and fusion._simd_matrix_gpu()
+        for rows in (3, 5):   # otherwise a plan admitted within the threshold is not reused past it
             out = experts.verify(block, inputs[rows], lambda: references[rows])
-            assert out is None if not (low and rows == 3) else _equal(out, references[rows]) is None
-        assert [experts.verify_plans[rows] is not None for rows in (3, 5)] == [bool(low), False]
+            assert out is None if not (low and (rows == 3 or wide)) else _equal(out, references[rows]) is None
+        assert [experts.verify_plans[rows] is not None for rows in (3, 5)] == [bool(low), wide]
 
 
 @pytest.mark.parametrize("width", [64, 128])
@@ -1314,7 +1316,7 @@ def test_scoped_moe_ffn_matches_eager_and_expires(monkeypatch, tensor, rows, bit
         block.shared_expert = common
         common.gate_proj.__class__ = fusion._lane_module_class(nn.QuantizedLinear)
         assert select(hidden[:, :5]) is not None
-        assert not (not tensor and not toggle and rows == 7) or ((x8 := mx.concatenate([hidden, hidden[:, :1]], axis = 1)) is not None and all((fusion._moe_gate_up_pack(block.switch_mlp).__dict__.pop("verify_ffn", None), monkeypatch.setattr(block, "top_k", tk), (select(bx) is not None) is ok)[-1] for bx, tk, ok in ((hidden, 9, True), (x8, 8, True), (hidden[:, :5], 13, False))) and (lambda s16: (with_s := contextlib.ExitStack(), with_s.enter_context(_routed_speculative(s16.mlp)), with_s.enter_context(fused_moe_gate_up(s16.mlp)), ok16 := (fusion._scoped_moe_ffn(verifier, s16, hidden) is not None and fusion._scoped_moe_ffn(verifier, s16, x8) is None and s16.mlp._unsloth_moe_routed._probe(mx.bfloat16, 8) is True), with_s.close(), ok16)[-1])(_moe_layer(16, (bits, "affine", group_size), decoder = True)))
+        assert not (not tensor and not toggle and rows == 7) or ((x8 := mx.concatenate([hidden, hidden[:, :1]], axis = 1)) is not None and all((vars(fusion._moe_gate_up_pack(block.switch_mlp, active = False)).pop("verify_ffn", None), monkeypatch.setattr(block, "top_k", tk), (select(bx) is not None) is ok)[-1] for bx, tk, ok in ((hidden, 9, True), (x8, 8, True), (hidden[:, :5], 13, False))) and (lambda s16: (with_s := contextlib.ExitStack(), with_s.enter_context(_routed_speculative(s16.mlp)), with_s.enter_context(fused_moe_gate_up(s16.mlp)), ok16 := (fusion._scoped_moe_ffn(verifier, s16, hidden) is not None and fusion._scoped_moe_ffn(verifier, s16, x8) is None and s16.mlp._unsloth_moe_routed._probe(mx.bfloat16, 8) is True), with_s.close(), ok16)[-1])(_moe_layer(16, (bits, "affine", group_size), decoder = True)))
 
 
 @pytest.mark.parametrize("scoped", [False, True])
@@ -1356,7 +1358,7 @@ def test_scoped_moe_ffn_shares_compiled_graph_and_promotes_lane_ready(monkeypatc
                 assert list(reopened.graphs.values()) == [shared_graph] and not reopened.matches(verifier, layer_b)
         for mutate, block_admit in (((lambda c, g: c.setitem(g, "weight", g.weight * 2), False), (lambda c, g: c.setitem(g, "bias", mx.zeros((g.weight.shape[0],), mx.bfloat16)), True), (lambda c, g: c.setattr(g, "__class__", type("Sub", (nn.Linear,), {})), False), (lambda c, g: c.setattr(g, "_no_grad", set()), False), (lambda c, g: c.setattr(g, "_training", True), True)) if linear_gate else ()):
             with monkeypatch.context() as ctx:
-                assert len(fusion._SCOPED_MOE_FFN_GRAPHS) == 1 and ("linear", layer_b.mlp.gate.weight.shape, mx.bfloat16) in reopened._graph_key(hidden)[-1] and (mutate(ctx, layer_b.mlp.gate) is None) and not reopened.matches(verifier, layer_b) and (not block_admit or (ctx.delitem(vars(fusion._moe_gate_up_pack(layer_b.mlp.switch_mlp)), "verify_ffn_tensor" if tensor else "verify_ffn"), select(layer_b) is None)[1])
+                assert len(fusion._SCOPED_MOE_FFN_GRAPHS) == 1 and ("linear", layer_b.mlp.gate.weight.shape, mx.bfloat16) in reopened._graph_key(hidden)[-1] and (mutate(ctx, layer_b.mlp.gate) is None) and not reopened.matches(verifier, layer_b) and (not block_admit or (ctx.delitem(vars(fusion._moe_gate_up_pack(layer_b.mlp.switch_mlp, active = False)), "verify_ffn_tensor" if tensor else "verify_ffn"), select(layer_b) is None)[1])
     layer_b.post_attention_layernorm.eps = 0.3
     with _routed_speculative(layer_b.mlp), fused_moe_gate_up(layer_b.mlp):
         _equal((changed := select(layer_b))(hidden, residual), changed.finish(hidden, residual))
@@ -2302,7 +2304,10 @@ def test_scoped_moe_ffn_rejects_a_restored_packed_projection(monkeypatch, bits):
         _equal(plan(x, x), plan.finish(x, x))
         assert list(plan.graphs.values()) == [fusion._SCOPED_MOE_FFN_GRAPHS[plan._graph_key(x)]]
         owner._to_stock()
-        assert select() is None
+        assert not plan.matches(verifier, layer)
+        # A changed norm layout builds afresh at once; an unchanged one declines the stale plan first.
         restored = select()
+        assert restored is not plan
+        restored = restored or select()
         _equal(restored(x, x), restored.finish(x, x))
         assert next(iter(restored.graphs.values())) is not next(iter(plan.graphs.values()))

@@ -3427,8 +3427,8 @@ def _lane_norm_fits(layer, x):
 @functools.lru_cache(maxsize = 512)
 def _lane_norm_layout(geometry, rows, width, dtype, fast):
     widths, split = {}, set()
-    for columns, gs, bits in geometry:
-        reader = matmul.lane_qmm_geometry(rows, columns, width, gs, bits = bits, dtype = dtype, packed = False)[1]
+    for columns, gs, bits, packed in geometry:
+        reader = "packed" if packed else matmul.lane_qmm_geometry(rows, columns, width, gs, bits = bits, dtype = dtype, packed = False)[1]
         if reader != "simd":
             widths[gs] = widths.get(gs, 0) + columns
             if reader == "bias":
@@ -3441,11 +3441,15 @@ def _lane_norm_readers(projections, x):
     geometry = []
     shape, dtype = x.shape, x.dtype
     for p in projections:
-        if isinstance(p, nn.QuantizedLinear) and not p.training and vars(p).get("_unsloth_lane_qmm"):
+        if isinstance(p, repack.RepackedLinear):
+            # Repacked tiles take the norm's sums at their own group size; compact records only at 64.
+            if not p.training and (p.group_size == 64 or not isinstance(p, repack.RepackedRecordLinear)):
+                geometry.append((p.logical_shape[0], p.group_size, p.bits, True))
+        elif isinstance(p, nn.QuantizedLinear) and not p.training and vars(p).get("_unsloth_lane_qmm"):
             w = dict.get(p, "weight")
             if (type(w) is mx.array and w.ndim == 2
                     and _lane_plain_ready(p, shape, shape[1], shape[-1], dtype, _NAX_QMM_VERIFIED) is not None):
-                geometry.append((w.shape[0], p.group_size, p.bits))
+                geometry.append((w.shape[0], p.group_size, p.bits, False))
     return _lane_norm_layout(tuple(geometry), shape[1], shape[-1], dtype, matmul.fast_lane_verify.get())
 
 
@@ -6265,6 +6269,18 @@ def _plain_moe_plan(block, experts, rows = 1):
     return _PlainMoE(block, experts, bindings, rows)
 
 
+@contextmanager
+def _plain_moe_verify_rows():
+    outer = getattr(_LANE_STATE, "low_rows", None)
+    if 0 < _LANE_LOW_ROWS and _simd_matrix_gpu():
+        # Without tensor units the plan's launches beat Fast Verify's lanes on its block's dense projections.
+        _LANE_STATE.low_rows = _VERIFY_FUSED_ROWS
+    try:
+        yield
+    finally:
+        _LANE_STATE.low_rows = outer
+
+
 class _RoutedExperts:
     """A sparse block's routed experts on the decode kernels, for unsorted routes outside the short-block band."""
 
@@ -6280,6 +6296,7 @@ class _RoutedExperts:
         self.verify_enabled = False
         self.verify_plans = {}
         self.batch_plans = {}
+        self.plan_classes, self.plan_sets = None, {}
         self.verify_context = None
         self.shared = None
         self.walks = None
@@ -6305,11 +6322,12 @@ class _RoutedExperts:
             return None
         if verifier is not None and not _moe_verifier_matches(verifier, self):
             return native()
-        plan = self._width_plan(self.verify_plans, block, x.shape[1])
-        if plan is None:
-            return None  # main's admitted routed path
-        output = plan(block, x, native)
-        return native() if output is None else output
+        with _plain_moe_verify_rows():
+            plan = self._width_plan(block, x.shape[1])
+            if plan is None:
+                return None  # main's admitted routed path
+            output = plan(block, x, native)
+            return native() if output is None else output
 
     def batch(self, block, x, native):
         # Batched decode rows [B, 1, H]: the verify-width kernels, checked against native at this shape.
@@ -6317,21 +6335,32 @@ class _RoutedExperts:
         if (x.ndim != 3 or x.shape[1] != 1 or not 1 < rows <= _BATCH_FUSED_ROWS or block.training
                 or "_unsloth_speculative_call" in block.__dict__):
             return None
-        plan = self._width_plan(self.batch_plans, block, rows, batched = True)
+        plan = self._width_plan(block, rows, batched = True)
         if plan is None:
             return None
         flat = (1, rows, x.shape[-1])
         output = plan(block, x.reshape(flat), lambda: native().reshape(flat))
         return None if output is None else output.reshape(x.shape)
 
-    def _width_plan(self, plans, block, rows, batched = False):
+    def _width_plan(self, block, rows, batched = False):
+        # Fast Verify swaps the dense projections' classes in and out; plans of other classes would only decline.
+        common = getattr(block, "shared_expert", None)
+        classes = tuple(type(getattr(owner, name, None)) for owner, name in (
+            (block, "gate"), (block, "shared_expert_gate"), *((common, n) for n in ("gate_proj", "up_proj", "down_proj"))))
+        if classes != self.plan_classes:
+            self.plan_sets[self.plan_classes] = (self.verify_plans, self.batch_plans)
+            self.verify_plans, self.batch_plans = self.plan_sets.pop(classes, ({}, {}))
+            self.plan_classes = classes
+        plans = self.batch_plans if batched else self.verify_plans
         if rows not in plans:
             try:
                 existing = next((plan for plan in (*self.verify_plans.values(), *self.batch_plans.values())
                                  if plan is not None), None)
-                if existing is not None and any(_stock_call(p, rows) is not _stock_call(p, existing.shape[1])
-                                                for p in (*existing.projections, existing.router)):
-                    existing = None   # Fast Verify's lane kernel holds this width's projections
+                # As a fresh build would: Fast Verify's lane kernel may hold this width's projections.
+                stock = (nn.QuantizedLinear.__call__, nn.Linear.__call__, *_ONE_ROW_STOCK_CALLS)
+                if existing is not None and any(_stock_call(p, rows) not in stock
+                                                for p in (*existing.projections[3:], existing.router)):
+                    existing = None
                 plan = existing.for_rows(rows) if existing is not None else _plain_moe_plan(block, self, rows)
                 if plan is not None and batched:
                     plan.key += ("batch",)
@@ -7026,6 +7055,8 @@ def _same_arrays(entry, w, scales, biases):
 
 
 def _lane_plain_ready(module, shape, M, K, dtype, verdicts):
+    if _lane_low(module, M):   # before any warm entry: a verify scope may raise the low-row width
+        return None
     shape_key = _lane_ready_shape(shape, module, dtype)
     w, scales, biases = _DICT_GET(module, "weight"), _DICT_GET(module, "scales"), _DICT_GET(module, "biases")
     md = module.__dict__
@@ -7040,7 +7071,7 @@ def _lane_plain_ready(module, shape, M, K, dtype, verdicts):
         if (len(prev) > 9 and _same_arrays(prev, w, scales, biases)
                 and dtype == prev[8] and K == prev[10] and md.get("group_size") == prev[5]
                 and md.get("bits") == prev[6] and md.get("mode") == prev[7]):
-            if not 1 <= M <= matmul.LANE_QMM_MAX_ROWS or _lane_low(module, M):
+            if not 1 <= M <= matmul.LANE_QMM_MAX_ROWS:
                 return None
             key = _small_m_runtime_key(_LANE_QMM_ROUTE, M, prev[9], K, prev[5], prev[6], dtype, False)
             if verdicts.get(key) is not True:
@@ -7057,7 +7088,7 @@ def _lane_plain_ready(module, shape, M, K, dtype, verdicts):
             return None
         rmap[shape_key] = (ready[0], sig, ref(w), ref(scales), ref(biases), group_size, bits, mode, dtype, w.shape[0], K)
         return w, scales, biases
-    if not 1 <= M <= matmul.LANE_QMM_MAX_ROWS or _lane_low(module, M):
+    if not 1 <= M <= matmul.LANE_QMM_MAX_ROWS:
         return None
     N = w.shape[0]
     if (not matmul.lane_qmm_supported(N, K, group_size, bits, mode)
@@ -12061,7 +12092,8 @@ _LANE_LOW_ROWS = int(os.environ.get("UNSLOTH_MLX_FAST_VERIFY_LOW_ROWS", "4"))
 
 
 def _lane_exact_width(rows):
-    return rows <= _LANE_LOW_ROWS
+    low = getattr(_LANE_STATE, "low_rows", None)
+    return rows <= (_LANE_LOW_ROWS if low is None else low)
 
 
 def _lane_low(module, rows):
@@ -12133,6 +12165,8 @@ def _lane_linear(module, x, bindings, native, *, packed = False):
 def _verify_lane(p, x, bindings):
     if getattr(_VERIFY_STATE, "lane", False) and x.ndim == 3:
         has_repacked = bool(repack._live)
+        if not has_repacked and x.shape[-1] and _lane_low(p, x.size // x.shape[-1]):
+            return None
         if has_repacked and (record := repack.read_record(p)) is not None:
             prepared = _lane_norm_operands(x, 64) if record.group_size == 64 else None
             return record.project(x, verify = not getattr(_LANE_STATE, "native", False),
@@ -12161,7 +12195,10 @@ def _verify_lane(p, x, bindings):
 
 
 def _verify_lanes(ps, x, bindings):
-    return _lane_projections(ps, x, bindings) if getattr(_VERIFY_STATE, "lane", False) else {}
+    if (not getattr(_VERIFY_STATE, "lane", False) or (not repack._live and type(x) is mx.array and x.ndim == 3 and x.shape[-1]
+            and _lane_exact_width(x.size // x.shape[-1]) and all(p.__dict__.get("_unsloth_lane_verify_scopes") for p in ps))):
+        return {}
+    return _lane_projections(ps, x, bindings)
 
 
 @functools.cache
@@ -12201,7 +12238,7 @@ def _lane_projections(ps, x, bindings):
     groups, compact = {}, {}
     verdicts = _packing_cache(_NAX_QMM_VERIFIED)
     has_repacked = bool(repack._live)
-    if not has_repacked and M <= _LANE_LOW_ROWS and all(p.__dict__.get("_unsloth_lane_verify_scopes") for p in ps):
+    if not has_repacked and _lane_exact_width(M) and all(p.__dict__.get("_unsloth_lane_verify_scopes") for p in ps):
         return {}
     checks = getattr(_VERIFY_STATE, "verify_checks", None)
     nax_on = _verify_nax_available()
@@ -15490,7 +15527,8 @@ def _warm_verify_moe(model, **scopes):
                 if experts is None or not experts.verify_enabled:
                     continue
                 try:
-                    plan = _plain_moe_plan(block, experts, 2)
+                    with _plain_moe_verify_rows():
+                        plan = _plain_moe_plan(block, experts, 2)
                 except (RuntimeError, ValueError, TypeError) as error:
                     _unless_failed_buffer(error)
                     continue
