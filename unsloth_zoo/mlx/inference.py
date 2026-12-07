@@ -3385,7 +3385,7 @@ def _lane_norm_fits(layer, x):
 def _lane_norm_layout(geometry, rows, width, dtype, fast):
     widths, split = {}, set()
     for columns, gs, bits in geometry:
-        reader = matmul.lane_qmm_geometry(rows, columns, width, gs, bits = bits, dtype = dtype)[1]
+        reader = matmul.lane_qmm_geometry(rows, columns, width, gs, bits = bits, dtype = dtype, packed = False)[1]
         if reader != "simd":
             widths[gs] = widths.get(gs, 0) + columns
             if reader == "bias":
