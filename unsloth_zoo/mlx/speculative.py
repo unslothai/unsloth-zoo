@@ -1732,7 +1732,8 @@ class SpeculativeEngine:
         from .inference import layer_taps_served
 
         supports = getattr(self.lm, "_supports_batch_invariant_decode", None)
-        taps = getattr(drafter, "features", None) is not None and _capture(drafter).get("capture_layer_ids")
+        # Only DFlash prefill requests the taps; EAGLE-3 keeps the stock forward's capture.
+        taps = isinstance(drafter, ContextDrafter) and _capture(drafter).get("capture_layer_ids")
         self._invariant = (call is _language_call("qwen4_exp") and callable(supports) and supports()
                            and callable(getattr(self.lm, "speculative_verify_logits", None))
                            and (getattr(drafter, "features", None) is None or bool(taps) and layer_taps_served(self.lm)))
