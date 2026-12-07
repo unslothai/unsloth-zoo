@@ -2205,11 +2205,9 @@ def _score_dupes(ids, valid, gall = None):
 
 
 def _score_tail(hidden, weight, bias, ids, inset, inv_t, scale, cap, compute_dtype, half_logits = False, rows = 0):
-    """log(1 - sum p) over the distinct score ids (inset), as -softplus(logsumexp of the ids - logsumexp of the other
-    logits): 1 - sum p of the ids' log-probs cancels once the ids hold nearly all the mass, and logsumexp(others) -
-    logsumexp(all) cancels once they hold little. Logits round as the vocabulary pass does (half_logits), so the
-    backward's p / T stays normalized. One extra vocabulary GEMM, row chunked within rows and the memory budget; 0 for
-    rows without ids."""
+    """log(1 - sum p) over the distinct score ids (inset) as -softplus(lse(ids) - lse(others)), which cancels neither
+    when the ids hold nearly all the mass nor little of it. Logits round as the vocabulary pass does (half_logits) so
+    the backward's p / T stays normalized; 0 for rows without ids."""
     N = hidden.shape[0]
     V = weight.shape[0]
     out = torch.zeros(N, device = weight.device, dtype = _stat_dtype(compute_dtype))
@@ -2252,10 +2250,8 @@ def _score_logits(hidden, weight, bias, ids, compute_dtype, half_logits):
 
 
 def _score_overwrite(dz, ids, vals, write, first, last):
-    # A plain scatter, not x - x or an amin/amax pair: the pass's dz at an id can overflow to inf (half dz, or p / T
-    # of the shifted tail) and be NaN (inf times a saturated softcap's 0), and inf - inf or amin(NaN, .) stays NaN.
-    # Written ids are distinct per row; the rest (duplicates, out of tile) repeat the row's first written (column,
-    # value), or column 0's own value without one, so equal indices always carry equal values.
+    # Plain scatter: dz at an id can be inf or NaN (half dz, shifted tail, saturated softcap), which x - x and
+    # amin/amax keep. Unwritten entries repeat the row's first written (column, value): equal indices, equal values.
     loc = ids - first
     ok = write & (loc >= 0) & (loc < last - first)
     loc = loc.clamp(0, last - first - 1)
