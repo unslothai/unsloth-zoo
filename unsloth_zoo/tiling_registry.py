@@ -514,6 +514,7 @@ class _TileState:
         self.op_ok = False
         self.op_owner = None
         self.op_tensors = None
+        self.float_attrs = ()
 
     def __getstate__(self):
         # Weakrefs do not pickle; an unpickled copy is not registered, so it takes the per-tile route.
@@ -569,8 +570,30 @@ def _engine_contract(contract):
     return None if set(contract) <= {"rows", "rows_flat"} else contract
 
 
+def _float_attrs(module):
+    """(submodule path, name) of every plain float attribute under module, collected eagerly at install."""
+    return tuple(
+        (path, name) for path, sub in module.named_modules()
+        for name, value in vars(sub).items() if type(value) is float
+    )
+pass
+
+
+def _realize_float_attrs(module, state):
+    """Under torch.compile with dynamic shapes a float module attribute (Mixtral's jitter_noise, a router's
+    scaling factor) becomes a SymFloat. Read first inside a checkpointed tile, Dynamo tries to lift it from the
+    root tracer and fails (lift_tracked_freevar_to_input). Using each one once here, outside the tiles, creates
+    it in the root graph so every tile lifts it like any other input. The names come from install time so the
+    trace does not walk (and guard on) every attribute of the module."""
+    for path, name in getattr(state, "float_attrs", ()):
+        getattr(module.get_submodule(path), name) > 0
+pass
+
+
 def _run_tiled(module, state, x, n_tiles, compile_tile = False):
     contract = state.spec.output_contract
+    if _is_compiling() and not compile_tile:
+        _realize_float_attrs(module, state)
     lead = x.shape[:-1]
     x2 = x.reshape(-1, x.shape[-1])
     fn = functools.partial(_tile_fn, module, x.dim() >= 3, tuple(contract))
@@ -1033,6 +1056,7 @@ def _attach(module, spec, plan, budget_cache):
     budget = _budget(_device(module), budget_cache) if free_budget else 0.0
     state = d["_unsloth_tiling"] = _TileState(spec, plan, hidden, _infer_intermediate(module, hidden), nbytes, budget)
     state.in_widths = _input_widths(module)
+    state.float_attrs = _float_attrs(module)
     _random_verdict(module)
     state.op_ok = _op_eligible(module, spec, hidden) and _op_ready() and _op_uses_every_parameter(module, hidden)
     if state.op_ok:
