@@ -2230,6 +2230,7 @@ def test_fast_qwen4_hc_wide_rows_fold_and_reverse(spec, combine, fold, rows, mon
     branch, weights = [mx.random.normal((1, rows, w)).astype(x.dtype) for w in (hidden, 4)]
     monkeypatch.setattr(decode, "_QWEN4_FAST_HC_VERDICTS", {})
     monkeypatch.setattr(decode.nax, "_nax_gpu", lambda: rows < 10)
+    monkeypatch.setattr(decode, "_qwen4_tiled_hc_kernels", lambda: None)  # the stock wide kernel, which tiled rows replace on tensor units
     with decode.fused_qwen4_decode(module, _modules = [("mlp_hyper_connection", module)]):
         plan = decode._qwen4_fast_hc_plan(module); assert plan is not None
         folded = (branch, weights, x) if fold else None
@@ -2247,6 +2248,69 @@ def test_fast_qwen4_hc_wide_rows_fold_and_reverse(spec, combine, fold, rows, mon
             _equal(got[1], expected_hidden); _equal(rev[1][:, ::-1], got[1]); _equal(rev[2][:, ::-1], got[2])
             assert bool(mx.allclose(got[2].astype(mx.float32), 2 * mx.sigmoid(fp32(module.block_inject_weight, normed) / 4), atol = 0.008, rtol = 0.008).item())
             assert bool(mx.all((got[2] >= 0) & (got[2] <= 2)).item())
+
+
+@_needs_qwen4
+@pytest.mark.parametrize("rows,combine", [(4, True), (8, True), (5, False)])
+def test_fast_qwen4_hc_tiled_rows(rows, combine, monkeypatch):
+    if not decode.nax.nax_available():
+        pytest.skip("requires Metal tensor units")
+    assert decode._qwen4_tiled_hc_kernels() is not None
+    with monkeypatch.context() as disabled:
+        disabled.setenv("UNSLOTH_MLX_NAX", "0")
+        assert decode._qwen4_tiled_hc_kernels() is None
+    mx.random.seed(811)
+    module = _stream_read(combine = combine, hidden_size = 2048, lowrank = 256,
+                          down = (8, 64), up = (8, 64), inject = (8, 64))
+    x, branch, weights = [mx.random.normal((1, rows, w)).astype(mx.bfloat16) for w in (8192, 2048, 4)]
+    fired, outs = [], []
+    project = decode._qwen4_tiled_hc_project
+    monkeypatch.setattr(decode, "_qwen4_tiled_hc_project", lambda *args: fired.append(args[0].shape[1]) or project(*args))
+    monkeypatch.setattr(decode, "_QWEN4_FAST_HC_VERDICTS", {})
+    with decode.fused_qwen4_decode(module, _modules = [("mlp_hyper_connection", module)]):
+        run = decode._qwen4_fast_hc_plan(module)
+        for block, residual, gates in ((x, branch, weights), (x[:, ::-1], branch[:, ::-1], weights[:, ::-1])):
+            out = run(block, (residual, gates, block) if combine else None)
+            outs.append(out if combine else (out,))
+            hidden = qwen4.Qwen4ExpBatchInvariantForward._inject(residual, block, gates) if combine else block
+            normed = decode._qwen4_hc_norm(hidden, module.hc_norm.weight, 2048, module.hc_norm.eps).astype(mx.float32)
+            def affine(p, value):
+                return mx.quantized_matmul(value, p.weight, p.scales.astype(mx.float32), p.biases.astype(mx.float32),
+                                           transpose = True, group_size = 64, bits = 8)
+            up = affine(module.input_mix_weight_up, nn.silu(affine(module.input_mix_weight_down, normed) / 4))
+            expected = (normed * mx.sigmoid(up)).reshape(1, rows, 4, 2048).mean(axis = 2)
+            mixed = out[0] if combine else out
+            assert mixed.shape == (1, rows, 2048)
+            assert mx.allclose(mixed.astype(mx.float32), expected, atol = 0.015, rtol = 0.02).item()
+            if combine:
+                _equal(out[1], hidden)
+                inject = 2 * mx.sigmoid(affine(module.block_inject_weight, normed) / 4)
+                assert out[2].shape == (1, rows, 4)
+                assert mx.allclose(out[2].astype(mx.float32), inject, atol = 0.008, rtol = 0.008).item()
+    assert fired == [rows, rows]
+    for got, rev in zip(*outs):
+        _equal(rev[:, ::-1], got)
+
+
+@_needs_qwen4
+def test_fast_qwen4_hc_tiled_route_gates(monkeypatch):
+    with pytest.raises(ValueError, match = "at most 8 rows"):
+        decode._qwen4_tiled_hc_project(mx.zeros((1, 9, 8192), mx.bfloat16), None, None, None, True, None)
+    if not decode.nax.nax_available():
+        pytest.skip("requires Metal tensor units")
+    mx.random.seed(812)
+    fired, project = [], decode._qwen4_tiled_hc_project
+    monkeypatch.setattr(decode, "_qwen4_tiled_hc_project", lambda *args: fired.append(args[0].shape[1]) or project(*args))
+    monkeypatch.setattr(decode, "_QWEN4_FAST_HC_VERDICTS", {})
+    # One request's widths 4-8 take the tiled route; width 3, nine rows, two requests and other quantizations do not.
+    for quant, shapes, tiled in (((8, 64), [(1, n) for n in range(3, 10)] + [(2, 4)], [4, 5, 6, 7, 8]), ((4, 64), [(1, 6)], [])):
+        module = _stream_read(hidden_size = 2048, lowrank = 256, quant = quant)
+        fired.clear()
+        with decode.fused_qwen4_decode(module, _modules = [("mlp_hyper_connection", module)]):
+            run = decode._qwen4_fast_hc_plan(module)
+            for batch, rows in shapes:
+                run(mx.random.normal((batch, rows, 8192)).astype(mx.bfloat16), None)
+        assert fired == tiled
 
 
 @pytest.mark.parametrize("failure", ["wrong_anchor", "launch", "eval", "stale"])
