@@ -72,6 +72,7 @@ import inspect
 import math
 import os
 import re
+import sys
 import typing
 import warnings
 from collections import OrderedDict
@@ -1164,21 +1165,7 @@ def _decoder_pre_hook(module, args, kwargs, parent_input_ids = (), moe_layers = 
         _STATE.visits = {}
     _STATE.record = None
     if torch.is_grad_enabled() and _uses_checkpointing(module):
-        if _STATE.recomputed:
-            _STATE.pending.clear()
-            _STATE.recomputed = False
-        _STATE.record = {}
-        _STATE.pending.append(_STATE.record)
-        _STATE.has_pending = True
-        if len(_STATE.pending) > _MAX_PENDING:
-            del _STATE.pending[:-_MAX_PENDING]
-            if not _STATE.warned_evicted:
-                _STATE.warned_evicted = True
-                warnings.warn(
-                    f"Unsloth: routing replay kept {_MAX_PENDING} checkpointed forwards without a backward; "
-                    "the oldest ones recompute with the trainer's own routing, so their gradients no longer "
-                    "match their forward. Run backward more often (fewer chunks per backward)."
-                )
+        _open_record()
     _STATE.r2_capture = _STATE.r2_meta = None
     use_r2 = False
     if _STATE.r2_on:
@@ -1203,6 +1190,30 @@ def _decoder_pre_hook(module, args, kwargs, parent_input_ids = (), moe_layers = 
         _STATE.r2_capture = {}
         _STATE.r2_meta = (input_ids.detach().to("cpu"), position_ids, attention_mask, r2_new)
     return None
+
+
+def _open_record():
+    if _STATE.recomputed:
+        _STATE.pending.clear()
+        _STATE.recomputed = False
+    _STATE.record = {}
+    _STATE.pending.append(_STATE.record)
+    _STATE.has_pending = True
+    if len(_STATE.pending) > _MAX_PENDING:
+        del _STATE.pending[:-_MAX_PENDING]
+        if not _STATE.warned_evicted:
+            _STATE.warned_evicted = True
+            warnings.warn(
+                f"Unsloth: routing replay kept {_MAX_PENDING} checkpointed forwards without a backward; "
+                "the oldest ones recompute with the trainer's own routing, so their gradients no longer "
+                "match their forward. Run backward more often (fewer chunks per backward)."
+            )
+
+
+def _open_tile_record():
+    # Tiles are checkpointed without decoder checkpointing too: their recompute needs this forward's routes.
+    if _STATE.record is None and _STATE.in_forward and torch.is_grad_enabled() and _current_tile() is not None:
+        _open_record()
 
 
 def _decoder_post_hook(module, args, output):
@@ -1300,7 +1311,7 @@ def _natural_fake(ids2):
 
 def _pick_recorded(layer_index, ids2, signature, layer_input):
     # A recompute does not know its loop visit: every visit is a candidate, matched like separate forwards.
-    keys = _visit_keys(layer_index)
+    keys = tuple(_record_key(key) for key in _visit_keys(layer_index))
     candidates = [r[key] for r in _STATE.pending for key in keys if key in r and r[key][1].shape == ids2.shape]
     if not candidates:
         # No replay: recompute as it ran; non-reentrant checkpoint rejects extra saved tensors.
@@ -1548,6 +1559,47 @@ def _count(name, amount = 1):
         _STATE.stats[name] += amount
 
 
+def _current_tile():
+    # Looked up, never imported: routing replay must not pull in the tiling engine.
+    if torch.compiler.is_compiling():
+        return None
+    tiling = sys.modules.get("unsloth_zoo.sequence_tiling")
+    return None if tiling is None else tiling.current_tile()
+
+
+def _tile_rows(replay, weights, n):
+    """The running tile's rows of the replay (a tiled MoE block calls its router once per tile)."""
+    span = _current_tile()
+    if replay is None or span is None or n == replay.shape[0] \
+            or span[1] != replay.shape[0] or span[0] + n > replay.shape[0]:
+        return replay, weights
+    if weights is not None and weights.shape == replay.shape:
+        weights = weights[span[0] : span[0] + n]
+    return replay[span[0] : span[0] + n], weights
+
+
+def _record_key(key):
+    # One record per tile: a recompute runs inside the same tile, so it looks up the same key.
+    span = _current_tile()
+    return key if span is None else (key, span[0])
+
+
+def _r2_put(key, routed):
+    routed = routed.detach().reshape(-1, routed.shape[-1])
+    span = _current_tile()
+    meta = _STATE.r2_meta
+    total = None if meta is None else meta[0].numel()
+    if span is None or total is None or span[1] != total or routed.shape[0] == total \
+            or span[0] + routed.shape[0] > total:
+        _STATE.r2_capture[key] = routed.clone()
+        return
+    full = _STATE.r2_capture.get(key, None)
+    if full is None or full.shape != (total, routed.shape[-1]):
+        full = torch.full((total, routed.shape[-1]), -1, dtype = routed.dtype, device = routed.device)
+        _STATE.r2_capture[key] = full
+    full[span[0] : span[0] + routed.shape[0]] = routed
+
+
 def _compact_ids(forced):
     # A fresh tensor, never a view of the router's output.
     return forced.to(torch.int16) if forced.dtype != torch.int16 else forced.clone()
@@ -1590,6 +1642,9 @@ def _router_hook(layer_index, compact = None):
             weights2 = scores2.gather(-1, ids2.long())
         else:
             weights2 = weights.reshape(ids2.shape)
+        _open_tile_record()
+        replay, current_weights = _tile_rows(replay, _STATE.current_weights, ids2.shape[0])
+        record_key = _record_key(key)
         signature = None
         if torch.compiler.is_compiling():
             # The flag, not the list: its length would become a guard. An open record is pending.
@@ -1680,13 +1735,12 @@ def _router_hook(layer_index, compact = None):
             # Any id outside this layer's experts keeps the row natural; clamping would force a real expert.
             valid = ((forced >= 0) & (forced < num_experts)).all(dim = -1, keepdim = True)
             forced = torch.where(valid, forced, ids2.long())
-            current_weights = _STATE.current_weights
             if current_weights is not None and current_weights.shape == replay.shape:
                 rollout_weights = current_weights[:, row, :].to(ids2.device, non_blocking = True)
             if _STATE.record is not None:
                 _STATE.has_pending = True
                 # A copy: the output ids may alias forced, and MoE blocks can reuse them in place.
-                _STATE.record[key] = (
+                _STATE.record[record_key] = (
                     _fingerprint(ids2), _compact_ids(forced), valid, signature, layer_input, rollout_weights,
                 )
         else:
@@ -1695,7 +1749,7 @@ def _router_hook(layer_index, compact = None):
             forced = torch.where(valid, forced, ids2.long())
             if mirror:
                 # Recorded too, else an identical replayed forward would donate its forced experts.
-                _STATE.record[key] = (
+                _STATE.record[record_key] = (
                     _fingerprint(ids2), _compact_ids(forced), valid, signature, layer_input, None,
                 )
         new_weights = _reweight(formula, module, logits2, forced)
@@ -1749,8 +1803,7 @@ def _router_hook(layer_index, compact = None):
             routed = output if result is None else result
             positions = _split_router_output(routed)
             if positions is not None:
-                ids = routed[positions[2]]
-                _STATE.r2_capture[key] = ids.detach().reshape(-1, ids.shape[-1])
+                _r2_put(key, routed[positions[2]])
         return result
 
     return hook_with_r2
@@ -1851,7 +1904,9 @@ def _route_fake(ids2, x, layer_input, where, num_experts, replays):
 
 
 def _replayed_routes(ids2, x, layer_input, layer_index, key, compact_index, compact_layers, num_experts):
-    replay = _STATE.current
+    _open_tile_record()
+    replay, current_weights = _tile_rows(_STATE.current, _STATE.current_weights, ids2.shape[0])
+    record_key = _record_key(key)
     row = key
     if compact_index >= 0 and replay is not None and replay.dim() == 3 and replay.shape[1] == compact_layers:
         row = compact_index
@@ -1873,18 +1928,17 @@ def _replayed_routes(ids2, x, layer_input, layer_index, key, compact_index, comp
         if _STATE.record is not None:
             # Recorded too, else an identical replayed forward would donate its forced experts.
             forced, valid = _natural_impl(ids2)
-            _STATE.record[key] = (_fingerprint(ids2), _compact_ids(forced), valid, signature, layer_input, None)
+            _STATE.record[record_key] = (_fingerprint(ids2), _compact_ids(forced), valid, signature, layer_input, None)
         return None
     forced = replay[:, row, :].to(ids2.device, non_blocking = True)
     valid = ((forced >= 0) & (forced < num_experts)).all(dim = -1, keepdim = True)
     forced = torch.where(valid, forced, ids2.long())
     weights = None
-    current_weights = _STATE.current_weights
     if current_weights is not None and current_weights.shape == replay.shape:
         weights = current_weights[:, row, :].to(ids2.device, non_blocking = True)
     if _STATE.record is not None:
         _STATE.has_pending = True
-        _STATE.record[key] = (_fingerprint(ids2), _compact_ids(forced), valid, signature, layer_input, weights)
+        _STATE.record[record_key] = (_fingerprint(ids2), _compact_ids(forced), valid, signature, layer_input, weights)
     return forced, valid, weights
 
 
@@ -1897,7 +1951,7 @@ def _finish_impl(
         changed = torch.stack([changed, torch.zeros_like(changed) if weight_rows is None else weight_rows.to(changed)])
         _STATE.changed = changed if _STATE.changed is None else _STATE.changed + changed.to(_STATE.changed.device)
     if _STATE.r2_capture is not None and _STATE.in_forward:
-        _STATE.r2_capture[int(key)] = routed.detach().reshape(-1, routed.shape[-1]).clone()
+        _r2_put(int(key), routed)
     return routed.clone()
 
 
@@ -1908,6 +1962,10 @@ def _finish_fake(routed, natural, weight_rows, key, count):
 def _visit_key(layer_index):
     # A call past the last pass gets an out of range row: natural routing, never replayed.
     visit = _STATE.visits.get(layer_index, 0)
+    span = _current_tile()
+    if span is not None and span[0] > 0 and visit > 0:
+        # A later tile of the same visit.
+        return (visit - 1) * (_STATE.num_layers or 0) + layer_index
     _STATE.visits[layer_index] = visit + 1
     return visit * (_STATE.num_layers or 0) + layer_index
 

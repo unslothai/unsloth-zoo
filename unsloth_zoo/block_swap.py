@@ -3598,8 +3598,21 @@ def _text_config(config):
     return next(c for c in candidates if c is not None)
 
 
-# Measured 42 on Llama-3.1-8B 4-bit with Unsloth checkpointing, rounded up.
+# Measured 42 on Llama-3.1-8B 4-bit with Unsloth checkpointing, rounded up; a whole Qwen3-8B 4-bit LoRA step on a T4
+# (third step, state kept between steps included) measured 48-50.
 _ACTIVATION_BYTES_PER_TOKEN_HIDDEN = 48
+# sm80+ flash attention backward workspaces (fp32 dq, GQA-expanded dk / dv): Qwen3-8B on L4 / A100 measured 62-66
+# B/token/hidden vs the T4's 48-50.
+_FLASH_BACKWARD_BYTES_PER_QUERY_CHANNEL = 16
+
+
+def _flash_attention_backward(device = None):
+    try:
+        return torch.cuda.is_available() and torch.cuda.get_device_capability(device)[0] >= 8
+    except Exception:
+        return False
+
+
 # Same table as unsloth's _residual_width.py. Unlisted families count hc_mult / hc_count only beside another
 # hyper-connection field: a lone hc_count may mean something else.
 _STREAM_FAMILIES = (("qwen4", "hc_count"), ("deepseek_v41", "hc_mult"), ("glm5_next", "hc_mult"))
@@ -3620,8 +3633,11 @@ def residual_streams(text):
 
 
 def estimate_training_reserve_bytes(config, seq_len, batch_size = 1, extra_bytes = 0,
-                                    logit_rows = 2048, safety_bytes = 256 << 20, fragmentation = 1 / 16):
-    """Activations + fp32 logits (`logit_rows` rows) + `extra_bytes`, plus `fragmentation` for split allocator blocks."""
+                                    logit_rows = 2048, safety_bytes = 256 << 20, fragmentation = 1 / 16,
+                                    flash_attention = None, device = None):
+    """max(activations, fp32 logits of `logit_rows` rows) + `extra_bytes`, plus `fragmentation` for split allocator
+    blocks. The loss runs at the end of forward and the activation peak is in backward, so they never coexist.
+    `flash_attention` (None: whether `device` is sm80+) adds the flash attention backward workspaces."""
     text = _text_config(config)
     hidden = (getattr(text, "hidden_size", None) or getattr(text, "n_embd", None)
               or getattr(text, "d_model", None) or 0)
@@ -3629,8 +3645,14 @@ def estimate_training_reserve_bytes(config, seq_len, batch_size = 1, extra_bytes
     tokens = max(1, int(seq_len)) * max(1, int(batch_size))
     # Checkpointed layer inputs are hidden * streams wide (Qwen4-35B-A3B measured 140-235 B/token/hidden at 32K-128K).
     activations = tokens * int(hidden) * residual_streams(text) * _ACTIVATION_BYTES_PER_TOKEN_HIDDEN
+    if flash_attention is None:
+        flash_attention = _flash_attention_backward(device)
+    if flash_attention:
+        heads = getattr(text, "num_attention_heads", None) or 0
+        head_dim = getattr(text, "head_dim", None) or (int(hidden) // heads if heads else 0)
+        activations += tokens * int(heads) * int(head_dim) * _FLASH_BACKWARD_BYTES_PER_QUERY_CHANNEL
     logits = min(tokens, int(logit_rows)) * int(vocab) * 4
-    base = activations + logits + int(extra_bytes)
+    base = max(activations, logits) + int(extra_bytes)
     return int(base + base * fragmentation + int(safety_bytes))
 
 

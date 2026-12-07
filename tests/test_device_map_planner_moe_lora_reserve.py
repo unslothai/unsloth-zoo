@@ -148,7 +148,7 @@ def test_explicit_reserve_has_no_basis(t4_moe):
 
 
 def test_long_context_plans_for_dense_lora_when_expert_lora_fits_no_count(t4_moe, monkeypatch):
-    # At 8K tokens rank-16 LoRA on every expert stack (4.0 GiB of state) plus the activations fits no count on the
+    # At 24K tokens rank-16 LoRA on every expert stack (4.0 GiB of state) plus the activations fits no count on the
     # T4, so the load used to refuse even though adapters on the attention / dense linears train there. The plan now
     # falls back to the dense-linear reserve and says what the expert stacks would need.
     monkeypatch.setenv("UNSLOTH_OFFLOAD_SHARED_SLOTS", "0")
@@ -159,12 +159,12 @@ def test_long_context_plans_for_dense_lora_when_expert_lora_fits_no_count(t4_moe
     dense = lora_param_count(layers, 16, expert_stacks = False)
     assert 0 < dense < full // 10
     with pytest.raises(DeviceMapInfeasible):
-        plan_block_swap(seq_len = 8192, reserve_bytes = estimate_training_reserve_bytes(
-            model.config, 8192, 1, extra_bytes = full * 10 + full // 32), **kw)
-    plan = plan_block_swap(seq_len = 8192, **kw)
+        plan_block_swap(seq_len = 24576, reserve_bytes = estimate_training_reserve_bytes(
+            model.config, 24576, 1, extra_bytes = full * 10 + full // 32), **kw)
+    plan = plan_block_swap(seq_len = 24576, **kw)
     assert 0 < plan.layers < plan.total_layers
     assert plan.reserve_bytes == estimate_training_reserve_bytes(
-        model.config, 8192, 1, extra_bytes = dense * 10 + dense // 32
+        model.config, 24576, 1, extra_bytes = dense * 10 + dense // 32
     )
     assert "dense linears" in plan.describe().splitlines()[0]
     assert any("on every expert stack would need" in n for n in plan.notes)
@@ -223,3 +223,12 @@ def test_host_cap_counts_the_input_embedding(t4_moe, monkeypatch):
     capped = plan_block_swap(seq_len = 512, max_host_bytes = _GiB // 2, **kw)
     assert capped.layers == 0 and not capped.offload_embedding
     assert "dense linears" in capped.describe().splitlines()[0]
+
+
+def test_reserve_reads_the_planned_cards_architecture(t4_moe, monkeypatch):
+    import unsloth_zoo.block_swap as bs
+    model, kw = t4_moe
+    seen = []
+    monkeypatch.setattr(bs, "_flash_attention_backward", lambda device = None: seen.append(device) or False)
+    plan_block_swap(seq_len = 1024, **kw)
+    assert seen and set(seen) == {min(int(k) for k in kw["max_memory"])}

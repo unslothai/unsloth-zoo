@@ -1862,7 +1862,8 @@ def test_fast_lane_reader_is_scoped_to_speculative_verify():
 
 
 @apple_gpu_only
-def test_tree_probe_rejects_corrupted_logits():
+@pytest.mark.parametrize("held", [True, False])
+def test_tree_probe_rejects_corrupted_logits(held):
     from unsloth_zoo.mlx import inference
     pending, width = 42, 16
     split = width // 2 + 1
@@ -1872,19 +1873,26 @@ def test_tree_probe_rejects_corrupted_logits():
         call = ("fork" if tree.back[split].item() == 0 else "chain") if tree is not None else (
             "straight" if tokens[0, 1].item() == pending + 1 else "branch")
         offset = mx.where(tokens == pending + split - 1, 0, tokens - pending)
-        logits = mx.stack((mx.where(offset == split + 1, 100, 1 + offset / 128), mx.full(tokens.shape, 0.5)), axis = -1)
+        values = mx.where(offset == split + 1, 100, 1 + offset / 128)[..., None]
+        logits = mx.where(mx.arange(32) == tokens[..., None] % 32, 200, values)   # each token its own winner
         if call == damaged:
-            if kind == "swap":
-                logits[0, row] = logits[0, row, ::-1]
-            else:
+            if kind == "dtype":
                 logits = logits.view(mx.int32)
+            elif kind == "order":
+                logits = mx.roll(logits, 1, axis = 1)
+            else:
+                logits[0, row] = logits[0, row, ::-1] if kind == "swap" else logits[0, row] * 1.01
         return logits, None, types.SimpleNamespace(abort = lambda: None)
 
-    engine = types.SimpleNamespace(_rows = [types.SimpleNamespace(pending = pending)], _stream = mx.default_stream(mx.gpu), _verify = verify)
+    lm = nn.Module()
+    if held:
+        lm.__dict__.update(_unsloth_invariant_attention = 1, _unsloth_invariant_bindings = [])
+    engine = types.SimpleNamespace(lm = lm, _rows = [types.SimpleNamespace(pending = pending)], _stream = mx.default_stream(mx.gpu), _verify = verify)
     for damaged, row in (("", 0), ("straight", 1), ("chain", 1), ("fork", 0), ("fork", split - 1),
                          ("fork", split), ("branch", 1), ("fork", width - 1), ("branch", width - split)):
-        for kind in ("swap", "dtype"):
-            assert inference.tree_verify_matches(engine, width) == (not damaged), (damaged, row, kind)
+        for kind in ("swap", "dtype", "drift", "order"):
+            rounds = kind == "drift" and not held   # off the invariant hold, a row may round keeping its argmax
+            assert inference.tree_verify_matches(engine, width) == (not damaged or rounds), (damaged, row, kind)
 
 
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])

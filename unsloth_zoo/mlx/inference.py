@@ -39,11 +39,12 @@ import sys
 import textwrap
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
+from dataclasses import dataclass
 from pathlib import Path
 from threading import RLock, local
 from types import FunctionType, MethodType, ModuleType
 from typing import Callable, NamedTuple
-from weakref import ref
+from weakref import finalize, ref
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -8489,7 +8490,8 @@ class SpeculativeFamily(NamedTuple):
     `gdn_contract` holds and `gdn_qk_eps(normalize)` gives each layer's q/k epsilon from the forward's normalization.
     `capabilities` maps the further optimizations its arithmetic admits, "attention", "lanes",
     "invariant_attention" (its one-token decode attention body), "verify_norm" and "verify_ffn" (the fused norm and
-    feed-forward of its pinned layer body), to the bodies each pins apart (the lanes' own contract is the kernel's); `causal_mask(attention, cache, length)` tells when a verify
+    feed-forward of its pinned layer body), "layer_taps" (`layer_taps` captures, mirroring the pinned capture body),
+    to the bodies each pins apart (the lanes' own contract is the kernel's); `causal_mask(attention, cache, length)` tells when a verify
     block's mask array is its causal mask."""
     language: str
     target: str
@@ -8533,6 +8535,156 @@ _VERIFY_LOCK = RLock()
 _VERIFY_VERDICTS = {}
 # The verifier is one object per process: whether a call is served is kept per thread, not on it.
 _VERIFY_STATE = local()
+# mlx-vlm's Qwen4 layer capture, which the forward's taps mirror: a layer's output mixed down by the final mixer.
+_QWEN4_TAPS_CONTRACT = {"mlx_vlm.models.qwen4_exp.language": {"Qwen4ExpModel.__call__": "bb8b36bfca046961"}}
+
+
+class _LayerTaps(NamedTuple):
+    slots: dict
+    reads: list
+    hidden: list
+
+
+@dataclass(slots = True)
+class _TapRequest:
+    language: ref
+    layer_ids: tuple
+    owner: ref
+    outer: "_TapRequest | None"
+    read: str
+    recording: dict
+    recorded: list
+    released: bool = False
+
+
+def _tap_reads(language_model, layer_ids, read):
+    """(layer, module reading its tap) in layer order: "mixer" is mlx-vlm's final mixer; "next" the next layer's attention read."""
+    layers, mixer = language_model.model.layers, language_model.model.hyper_connection_mixer
+    return [(i, layers[i + 1].attn_hyper_connection if read == "next" and i + 1 < len(layers) else mixer)
+            for i in sorted(set(layer_ids))]
+
+
+@functools.cache
+def _tap_recording_class(base):
+    def __call__(self, hidden_states, *args, **kwargs):
+        request = _live_tap_request()
+        if request is not None and (slot := request.recording.get(id(self))) is not None:
+            request.recorded[slot] = self.attn_hyper_connection(hidden_states)[0]
+        return base.__call__(self, hidden_states, *args, **kwargs)
+
+    return type(base.__name__, (base,), {"__call__": __call__, "_unsloth_tap_recording_native": base})
+
+
+def _hold_tap_recording(layers, hold):
+    with _VERIFY_LOCK:
+        for layer in layers:
+            held = vars(layer).pop("_unsloth_tap_recording", 0) + (1 if hold else -1)
+            if hold and held == 1:
+                layer.__class__ = _tap_recording_class(type(layer))
+            elif not held:
+                layer.__class__ = type(layer)._unsloth_tap_recording_native
+            if held:
+                vars(layer)["_unsloth_tap_recording"] = held
+
+
+def _live_tap_request():
+    """This thread's innermost unreleased request: a released one gives way to the one it nests in."""
+    request = getattr(_VERIFY_STATE, "tap_request", None)
+    while request is not None and request.released:
+        request = request.outer
+    return request
+
+
+def _release_tap_request(request):
+    with _VERIFY_LOCK:
+        if not request.released and request.recording and (language := request.language()) is not None:
+            _hold_tap_recording([layer for layer in language.model.layers if id(layer) in request.recording], False)
+        request.released, request.recorded[:] = True, [None] * len(request.recorded)
+
+
+def _drop_tap_requests(request, kept = ()):
+    while request is not None and not any(request is held for held in kept):
+        _release_tap_request(request)
+        request = request.outer
+
+
+def layer_taps_served(language_model) -> bool:
+    """Whether a batch-invariant forward of `language_model` run now fills `layer_taps`."""
+    for family in SPECULATIVE_FAMILIES.values():
+        language = sys.modules.get(family.language)
+        if "layer_taps" in family.capabilities and type(language_model).__call__ is getattr(getattr(language, "LanguageModel", None), "__call__", None):
+            target = getattr(language, family.target, None)
+            bindings = getattr(type(target), "_unsloth_layer_taps", None)
+            supports = getattr(language_model, "_supports_batch_invariant_decode", None)
+            return bool(getattr(language_model, "_unsloth_verify_scopes", 0) and not language_model.training and getattr(target, "_unsloth_verify_scopes", 0)
+                        and bindings is not None and _verify_bindings_intact(bindings) and callable(supports) and supports())
+    return False
+
+
+def request_layer_taps(language_model, layer_ids, owner, read = "mixer") -> None:
+    """Until `release_layer_taps(owner)` or `owner` dies, this thread's one-row calls of `language_model`, whose captures
+    mlx-vlm's batch-invariant forward drops, return the taps of `layer_ids` as their hidden states, and its standard
+    forward records the taps `recorded_layer_taps` returns."""
+    recording = {}
+    # Outside the verify scopes decode reads mlx-vlm's captures, so the whole prefill keeps them too.
+    read = read if layer_taps_served(language_model) else "mixer"
+    if read != "mixer":
+        layers, mixer = language_model.model.layers, language_model.model.hyper_connection_mixer
+        recording = {id(layers[i + 1]): n for n, (i, module) in enumerate(_tap_reads(language_model, layer_ids, read)) if module is not mixer}
+        _hold_tap_recording([layer for layer in layers if id(layer) in recording], True)
+    request = _TapRequest(ref(language_model), tuple(layer_ids), ref(owner), getattr(_VERIFY_STATE, "tap_request", None),
+                          read, recording, [None] * len(set(layer_ids)))
+    finalize(owner, _release_tap_request, request)   # also when no scope on its thread drops it
+    _VERIFY_STATE.tap_request = request
+
+
+def release_layer_taps(owner) -> None:
+    request = top = getattr(_VERIFY_STATE, "tap_request", None)
+    while request is not None and (request.released or request.owner() is owner):
+        request = request.outer
+    _drop_tap_requests(top, (request,))
+    _VERIFY_STATE.tap_request = request
+
+
+def recorded_layer_taps(owner, captured):
+    """`owner`'s taps recorded by the standard forward since the last call, the rest from `captured`; None if any is missing."""
+    request = _live_tap_request()
+    if request is None or request.owner() is not owner or not request.recording:
+        return None
+    recorded, request.recorded[:] = list(request.recorded), [None] * len(request.recorded)
+    if len(captured or ()) != len(recorded) or any(recorded[n] is None or recorded[n].shape != captured[n].shape
+                                                   for n in request.recording.values()):
+        return None
+    return [tap if tap is not None else native for tap, native in zip(recorded, captured)]
+
+
+@contextmanager
+def layer_tap_requests():
+    """Drops the requests made inside, so a prefill that raised before its finish leaves none behind."""
+    outer = entered = getattr(_VERIFY_STATE, "tap_request", None)
+    kept = []
+    while entered is not None:
+        kept.append(entered)
+        entered = entered.outer
+    try:
+        yield
+    finally:
+        _drop_tap_requests(getattr(_VERIFY_STATE, "tap_request", None), kept)
+        _VERIFY_STATE.tap_request = outer
+
+
+@contextmanager
+def layer_taps(language_model, layer_ids, read = "mixer"):
+    """Yields one entry per `layer_ids` layer, in layer order (as mlx-vlm captures), filled with its `read` tap by a
+    batch-invariant forward run inside the verify scopes; entries of layers no such forward ran stay None."""
+    layers, reads = language_model.model.layers, _tap_reads(language_model, layer_ids, read)
+    taps = _LayerTaps({id(layers[i]): n for n, (i, _) in enumerate(reads)}, [module for _, module in reads], [None] * len(reads))
+    outer = getattr(_VERIFY_STATE, "layer_taps", None)
+    _VERIFY_STATE.layer_taps = taps
+    try:
+        yield taps.hidden
+    finally:
+        _VERIFY_STATE.layer_taps = outer
 
 
 def _moe_verify_key(block, x, projections, options):
@@ -9455,8 +9607,28 @@ class _TreeRows:
         return self._cache.update_and_fetch(keys, values)
 
 
-def _tree_attention(queries, keys, values, scale, tree):
-    return _verify_invariant_attention(queries.shape[2])(queries, keys, values, scale, tree.depth, tree.path)
+def _tree_attention(queries, keys, values, scale, tree, invariant):
+    if invariant:
+        return _verify_invariant_attention(queries.shape[2])(queries, keys, values, scale, tree.depth, tree.path)
+    length, gqa, mask = queries.shape[2], queries.shape[1] // keys.shape[1], _tree_mask(tree, keys.shape[2])
+    prefix = keys.shape[2] - length
+    # The row chunks `_native_causal_attention` takes where it chunks a chain block; elsewhere launches differ.
+    chunks = _causal_chunks(gqa, queries.shape[-1], prefix, length, min(8, 32 // gqa), attention.mlx_setting("MLX_SDPA_BLOCKS", 0))
+    return mx.concatenate([mx.fast.scaled_dot_product_attention(
+        queries[:, :, start : start + rows], keys[:, :, : prefix + start + rows], values[:, :, : prefix + start + rows],
+        scale = scale, mask = mask[start : start + rows, : prefix + start + rows]) for start, rows in chunks], axis = 2)
+
+
+def _tree_mask(tree, length):
+    cached = _VERIFY_STATE.tree_mask
+    if cached is not None and cached[0] is tree and cached[1] == length:
+        return cached[2]
+    rows = tree.depth.size
+    taken = mx.arange(tree.path.shape[1])[None] <= tree.depth[:, None]
+    ancestors = mx.any((tree.path[..., None] == mx.arange(rows)) & taken[..., None], axis = 1)
+    mask = mx.concatenate([mx.ones((rows, length - rows), mx.bool_), ancestors], axis = 1)
+    _VERIFY_STATE.tree_mask = (tree, length, mask)
+    return mask
 
 
 def _verify_gdn_fits(layer, inputs, mask, cache):
@@ -9611,6 +9783,8 @@ def _verify_gdn(self, layer, inputs, cache, route, with_states, qk_eps, l2 = Fal
                     replay = functools.partial(with_states, q, k, v, a, b, layer.A_log, layer.dt_bias, advanced,
                                                use_kernel = True, state_steps = 0)
                     _VERIFY_STATE.tapes.append(_VerifyTape(cache, 1, replay, None, folds = True, has_final = not pathsum))
+                    if tree is not None:
+                        _VERIFY_STATE.tree_layers.add(id(cache))
                     return y, final, mx.broadcast_to(final[:, None], (batch, steps, *final.shape[1:]))
                 output, _ = cache.update_recurrent(1, length, update)
                 if hasattr(cache, "advance"):
@@ -9651,6 +9825,8 @@ def _verify_gdn(self, layer, inputs, cache, route, with_states, qk_eps, l2 = Fal
             replay = functools.partial(with_states, q, k, v, a, b, layer.A_log, layer.dt_bias, entry,
                                        use_kernel = True, state_steps = 0)
             _VERIFY_STATE.tapes.append(_VerifyTape(cache, 1, replay, None, folds = True, has_final = not pathsum))
+            if tree is not None:
+                _VERIFY_STATE.tree_layers.add(id(cache))
             return y, final, mx.broadcast_to(final[:, None], (batch, steps, *final.shape[1:]))
         output, _ = cache.update_recurrent(1, length, update)
     elif tree is not None:
@@ -10848,8 +11024,8 @@ def _exact_verify_class(base, name, *cache_key):
 
     def verify(self, language_model, inputs, *, cache = None, **kwargs):
         outer, outer_tapes = getattr(_VERIFY_STATE, "serving", False), getattr(_VERIFY_STATE, "tapes", None)
-        outer_checks = getattr(_VERIFY_STATE, "verify_checks", None)
-        _VERIFY_STATE.verify_checks = {}
+        outer_checks, outer_layers = getattr(_VERIFY_STATE, "verify_checks", None), getattr(_VERIFY_STATE, "tree_layers", None)
+        _VERIFY_STATE.verify_checks, _VERIFY_STATE.tree_layers = {}, set()
         _VERIFY_STATE.serving = bool(getattr(language_model, "_unsloth_verify_scopes", 0)
                                      and not language_model.training and _verify_bindings_intact(bindings))
         _VERIFY_STATE.tapes = [] if _VERIFY_STATE.serving and taped is not None and _verify_bindings_intact(tape_bindings) else None
@@ -10858,6 +11034,11 @@ def _exact_verify_class(base, name, *cache_key):
                                      and vars(language_model).get("_unsloth_pathsum_verify"))
         try:
             output = base.verify(self, language_model, inputs, cache = cache, **kwargs)
+            # Each layer's tree branch records its cache; a layer that took any other path verified the block as a chain.
+            if (getattr(_VERIFY_STATE, "tree", None) is not None
+                    and any(id(entry) not in _VERIFY_STATE.tree_layers for entry in cache or ())):
+                output.gdn_states.abort()
+                raise RuntimeError("a layer verified a draft tree's block as a chain")
             if getattr(_VERIFY_STATE, "tree_head", None) is not None and output.hidden_states:
                 rows = _VERIFY_STATE.tree.depth.size  # a layer captured before the block narrowed holds every row
                 output.hidden_states = [h if h.shape[1] == rows else h[:, :rows] for h in output.hidden_states]
@@ -10867,7 +11048,7 @@ def _exact_verify_class(base, name, *cache_key):
                 transaction._unsloth_tapes = _VERIFY_STATE.tapes
             return output
         finally:
-            _VERIFY_STATE.verify_checks = outer_checks
+            _VERIFY_STATE.verify_checks, _VERIFY_STATE.tree_layers = outer_checks, outer_layers
             _VERIFY_STATE.pathsum = outer_pathsum
             _VERIFY_STATE.serving, _VERIFY_STATE.tapes = outer, outer_tapes
 
@@ -11067,6 +11248,36 @@ def _exact_verify_class(base, name, *cache_key):
                "_feed_forward": routed_feed_forward, "_unsloth_verify_native": base}
     if family.submit_layers:
         methods["_layer"] = submitted_layer
+    tap_pins = family.capabilities.get("layer_taps")
+    tap_bindings = None if tap_pins is None else _resolved_bindings(tap_pins)
+    if tap_bindings is not None:
+        layer_body = methods.get("_layer")
+        methods["_unsloth_layer_taps"] = tap_bindings
+
+        def tapped_layer(self, layer, hidden, *args):
+            hidden = (layer_body or base._layer)(self, layer, hidden, *args)
+            taps = getattr(_VERIFY_STATE, "layer_taps", None)
+            if taps is not None and (slot := taps.slots.get(id(layer))) is not None:
+                read = self._hyper_connection(taps.reads[slot], hidden)
+                taps.hidden[slot] = read[0] if isinstance(read, tuple) else read
+            return hidden
+
+        methods["_layer"] = tapped_layer
+        if entry == "__call__":
+            entry_body = methods[entry]
+
+            def tapped_entry(self, language_model, *args, **kwargs):
+                request = _live_tap_request()
+                if (request is None or getattr(_VERIFY_STATE, "layer_taps", None) is not None
+                        or request.language() is not language_model or not _verify_bindings_intact(tap_bindings)):
+                    return entry_body(self, language_model, *args, **kwargs)
+                with layer_taps(language_model, request.layer_ids, request.read) as taps:
+                    output = entry_body(self, language_model, *args, **kwargs)
+                if all(tap is not None for tap in taps):
+                    output.hidden_states = list(taps)
+                return output
+
+            methods[entry] = tapped_entry
     if held_model is not None:
         methods["_model"] = held_model
         if getattr(base, "_ple", None) is not None:
@@ -11083,17 +11294,16 @@ def _exact_verify_class(base, name, *cache_key):
         # The native two-row call launches for both rows' keys, so pairs the rows below can mask come here.
         pair = isinstance(mask, str) and mask == "causal" or isinstance(mask, mx.array) and mask.ndim >= 4
         # A layer `row_invariant_attention` holds attends one-row blocks as its decode steps do.
-        invariant = _invariant_attention_held(attention)
+        invariant, tree = _invariant_attention_held(attention), getattr(_VERIFY_STATE, "tree", None)
         if (not getattr(_VERIFY_STATE, "serving", False) or x.ndim != 3 or x.shape[1] < 2 and not invariant
                 or x.shape[1] == 2 and not pair or not _verify_bindings_intact(attention_bindings)):
             return base._attention(self, attention, x, mask, cache, position_ids, position_embeddings)
         batch, length, _ = x.shape
         causal = isinstance(mask, mx.array) and family.causal_mask is not None and family.causal_mask(attention, cache, length)
         q_proj_output, keys, values = self._linears((attention.q_proj, attention.k_proj, attention.v_proj), x)
-        tree = getattr(_VERIFY_STATE, "tree", None)
         if tree is not None:
-            if not invariant or position_embeddings is not None or not isinstance(cache.offset, int):
-                raise RuntimeError("a draft tree attends on `row_invariant_attention` with one row's rotary positions")
+            if position_embeddings is not None or not isinstance(cache.offset, int):
+                raise RuntimeError("a draft tree attends with one row's rotary positions")
             # Each row at its one-token decode's position: the block's first, any rope delta in it, plus its depth.
             position_ids = _tree_position_ids(tree.depth, cache.offset, position_ids)
         queries, keys, values, gate, mask = attention._prepare_projected_qkv(
@@ -11102,7 +11312,8 @@ def _exact_verify_class(base, name, *cache_key):
         if padded:
             mask = None
         if tree is not None:
-            output = _tree_attention(queries, keys, values, attention.scale, tree)
+            output = _tree_attention(queries, keys, values, attention.scale, tree, invariant)
+            _VERIFY_STATE.tree_layers.add(id(cache))
             return self._linear(attention.o_proj, output.transpose(0, 2, 1, 3).reshape(batch, length, -1) * mx.sigmoid(gate))
         output = _invariant_attention(queries, keys, values, attention.scale, cache, "causal" if causal else mask,
                                       attend = _verify_invariant_attention(length)) if invariant else None
@@ -11221,7 +11432,9 @@ def _exact_forwards(model, forwards, modules):
                                     if experts.plain_plan is not None:
                                         experts.plain_plan.share(shared)
                         owners.append(module)
-        yield model
+        # The scopes bound a generation: a prefill that raised before its finish leaves no tap request past them.
+        with layer_tap_requests():
+            yield model
     finally:
         with _VERIFY_LOCK:
             for owner in owners + verifiers:
@@ -12569,18 +12782,17 @@ _TREE_VERIFY_CONTRACT = {
 
 @contextmanager
 def row_invariant_tree_verify(model, *, _modules = None):
-    """Enable draft-tree verification with row-invariant attention after warm-up admits its widths."""
+    """Enable draft-tree verification, its widths admitted at warm-up by `tree_verify_matches`."""
     changed = []
     try:
         with _VERIFY_LOCK:
             for family in SPECULATIVE_FAMILIES.values():
-                pins = family.capabilities.get("tree_verify")
+                # Trees stay off where the verifier's attention their branch runs in does not resolve.
+                parts = (family.capabilities.get("tree_verify"), family.capabilities.get("attention"), family.contract)
                 call = getattr(getattr(sys.modules.get(family.language), "LanguageModel", None), "__call__", None)
-                if pins is None or call is None or _resolved_bindings(pins) is None:
+                if call is None or None in parts or any(_resolved_bindings(p) is None for p in parts):
                     continue
                 modules = list(_fusion_modules(model, _modules))
-                if not any(isinstance(m, nn.Module) and "_unsloth_invariant_attention" in m.__dict__ for _, m in modules):
-                    continue
                 for module in {id(module): module for _, module in modules if getattr(type(module), "__call__", None) is call}.values():
                     module.__dict__["_unsloth_tree_verify"] = module.__dict__.get("_unsloth_tree_verify", 0) + 1
                     changed.append(module)
@@ -13112,6 +13324,10 @@ class PredraftCache:
         held = min(cache.offset, cache.keys.shape[2])
         return cache.keys[..., :held, :], cache.values[..., :held, :]
 
+    def positions(self, held: int) -> mx.array:
+        written, slots = getattr(self.cache, "_idx", held), mx.arange(held)
+        return self.cache.offset - written + slots - held * (slots >= written)
+
     def append(self, rows: int):
         """Write the first ``rows`` verified rows' keys and values, as the block drafted from them would have."""
         keys, values = self.rows
@@ -13195,7 +13411,19 @@ def _predraft_class(base):
         keys = mx.concatenate([prop_keys, ctx_keys], axis = 2)
         values = mx.concatenate([prop_values, ctx_values], axis = 2)
         mask = mx.concatenate([mx.ones((L,), mx.bool_), cache.valid])
-        if held and _draft_attention_on() and attention.draft_attention_supported(queries, old_keys, old_values, keys, values):
+        if self.is_causal:
+            # By position, as the native mask reads a cache in temporal order: each query sees the window up to itself.
+            at = mx.concatenate([cache.position + mx.arange(L), cache.cache.offset + mx.arange(S)])
+            if held:
+                keys, values = mx.concatenate([old_keys, keys], axis = 2), mx.concatenate([old_values, values], axis = 2)
+                at = mx.concatenate([cache.positions(held), at])
+            behind = cache.position + mx.arange(L)[:, None] - at[None]
+            mask = (behind >= 0) & mx.concatenate([mx.ones((held + L,), mx.bool_), cache.valid])[None]
+            if self.is_sliding:
+                mask = mask & (behind < self.sliding_window)
+            o = mx.fast.scaled_dot_product_attention(queries, keys, values, scale = self.scale, mask = mask[None, None],
+                                                     sinks = self.attention_sink_bias)
+        elif held and _draft_attention_on() and attention.draft_attention_supported(queries, old_keys, old_values, keys, values):
             o = attention.draft_attention(queries, old_keys, old_values, keys, values, mask, self.attention_sink_bias, self.scale)
         else:
             if held:
@@ -13221,10 +13449,12 @@ def predraft_attention(model) -> int:
 
     attentions = [getattr(layer, "self_attn", None) for layer in getattr(model, "layers", ())]
     native = [getattr(type(a), "_unsloth_predraft_native", type(a)) for a in attentions]
-    # A causal layer's mask counts positions by key index, which the masked rows would shift.
-    if not attentions or any(base is not module.DFlashAttention or a.is_causal for a, base in zip(attentions, native)):
+    if not attentions or any(base is not module.DFlashAttention for base in native):
         return 0
     if any(type(cache) not in (KVCache, RotatingKVCache) for cache in model.make_cache()):
+        return 0
+    from mlx_vlm.models.rope_utils import SuScaledRoPE
+    if isinstance(getattr(model, "rope", None), SuScaledRoPE):   # its frequencies follow the rows rotated, rejected ones included
         return 0
     bindings = _resolved_bindings(_NAX_QMM_CONTRACT)
     for attention in attentions:
@@ -13714,18 +13944,19 @@ def _tree_position_ids(depth, offset, positions):
 
 @contextmanager
 def tree_verify(block, size = None):
-    """While open, the forward built verifies its block as `block`'s tree: each row is its path's one-token decode.
+    """While open, the forward built verifies its block as `block`'s tree: each row is its path's one-token decode, or
+    to rounding its path's chain verify where no attention holds `row_invariant_attention`.
     Given `size`, of rows in taking order it verifies the first `size()`, asked once its first `_TREE_HEAD_LAYERS` layers
     are submitted over the whole block: the GPU runs those while `size` waits for the lattice instead of idling."""
     outer = getattr(_VERIFY_STATE, "tree", None), getattr(_VERIFY_STATE, "tree_head", None)
-    outer_positions = getattr(_VERIFY_STATE, "tree_positions", None)
+    outer_cached = tuple(getattr(_VERIFY_STATE, name, None) for name in ("tree_positions", "tree_mask", "tree_layers"))
     _VERIFY_STATE.tree, _VERIFY_STATE.tree_head = block, None if size is None else [_TREE_HEAD_LAYERS, size]
-    _VERIFY_STATE.tree_positions = None
+    _VERIFY_STATE.tree_positions, _VERIFY_STATE.tree_mask, _VERIFY_STATE.tree_layers = None, None, set()
     try:
         yield
     finally:
         _VERIFY_STATE.tree, _VERIFY_STATE.tree_head = outer
-        _VERIFY_STATE.tree_positions = outer_positions
+        _VERIFY_STATE.tree_positions, _VERIFY_STATE.tree_mask, _VERIFY_STATE.tree_layers = outer_cached
 
 
 def _tree_head_rows(hidden, cache):
@@ -13782,11 +14013,16 @@ def tree_commit(transaction, caches, path):
             entry.offset = prefix + length
 
 
+def _tree_rows_exact(language_model):
+    return any(_invariant_attention_held(module) for _, module in language_model.named_modules())
+
+
 def tree_verify_matches(engine, width = 4) -> bool:
     """Whether, on `engine`'s live caches, a chain-shaped tree verifies as the chain does and a forked tree's rows as their
-    paths' chains do, bit for bit. Every verify here is undone."""
+    paths' chains do: bit for bit under `row_invariant_attention`, else by each row's argmax. Every verify here is undone."""
     pending = engine._rows[0].pending
     tokens = [pending, *((pending + i) % 1000 for i in range(1, width))]
+    exact = _tree_rows_exact(engine.lm)
 
     def verify(rows, block = None):
         with mx.stream(engine._stream), tree_verify(block) if block is not None else nullcontext():
@@ -13798,7 +14034,11 @@ def tree_verify_matches(engine, width = 4) -> bool:
         return logits[0]
 
     def same(x, y):
-        return x.shape == y.shape and x.dtype == y.dtype and mx.array_equal(x.view(mx.uint8), y.view(mx.uint8)).item()
+        if x.shape != y.shape or x.dtype != y.dtype:
+            return False
+        if exact:
+            return mx.array_equal(x.view(mx.uint8), y.view(mx.uint8)).item()
+        return mx.array_equal(mx.argmax(x, axis = -1), mx.argmax(y, axis = -1)).item()
     rows, path = _gdn_chain_path(width)
     none = mx.full((width,), -1, mx.int32)
     chain = TreeBlock(rows, path, none, none)
@@ -15120,7 +15360,8 @@ SPECULATIVE_FAMILIES = {
         module = "mlx_vlm.models.qwen4_exp.language", forward = "Qwen4ExpBatchInvariantForward",
         entry = "__call__", submit_layers = False, contract = _QWEN4_FORWARD_CONTRACT,
         gdn_layer = "Qwen4ExpGatedDeltaNet", gdn_norm = "Qwen4ExpRMSNormGated", gdn_contract = _QWEN4_VERIFY_GDN_CONTRACT,
-        gdn_qk_eps = _qwen4_qk_eps, gdn_l2 = True, capabilities = {"attention": _QWEN4_ATTENTION_CONTRACT, "lanes": {}},
+        gdn_qk_eps = _qwen4_qk_eps, gdn_l2 = True, capabilities = {"attention": _QWEN4_ATTENTION_CONTRACT, "lanes": {},
+                                                                   "layer_taps": _QWEN4_TAPS_CONTRACT},
         causal_mask = _qwen4_causal_mask),
 }
 # Model type -> language module whose speculative calls take lane projections with no exact verifier (Gemma 4 measured slower).

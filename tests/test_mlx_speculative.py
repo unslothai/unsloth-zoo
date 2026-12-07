@@ -511,7 +511,7 @@ def test_timings_resist_one_off_work():
     assert [controller._measured_parts(RoundPlan("round", rows = (RowPlan("draft", depth),)), rows) for depth in (1, 3, 7)] == [True, False, False]
 
 
-def test_a_trimmed_round_verifies_the_width_its_drafts_pay_for():
+def test_a_trimmed_round_verifies_the_width_its_drafts_pay_for(monkeypatch):
     controller = DraftController(max_depth = 7, can_copy = False, full_every = 4)
     def costs(values):
         curve = controller.cycle_cost[1] = _CycleCosts()
@@ -536,6 +536,26 @@ def test_a_trimmed_round_verifies_the_width_its_drafts_pay_for():
     assert controller.draft_cost[7].count == 2 and controller.draft_cost[3].value is None
     costs([(w, 5.0 + 0.1 * (w - 1)) for w in range(1, 9)])
     assert width([0.99, 0.6] + [0.2] * 5) == 4
+    from unsloth_zoo.mlx.speculative import ContextDrafter, ContextRow, mx
+    c = DraftController(max_depth = 7, max_copy = 12, min_window = 4, probe_every = 2, probe_backoff = 8)
+    c.trims, c.cycle_cost[1], s = True, controller.cycle_cost[1], [RowState(c.new_reply(), remaining = 200)]
+    assert c.plan(s).kind == "plain" and [c.record_plain(s, 4, 0.058, 0.0145) for _ in range(2)]
+    c.verify_cost.update({1: {w: _Ema(0.02 + 0.002 * w, 5) for w in range(2, 9)}, 2: {11: _Ema(0.04, 5)}})
+    c.draft_cost[7], c.steps, c._next_probe, c._credit, c._measured_at[(1, "plain")] = _Ema(0.005, 5), 100.0, 0.0, 1.0, 100.0
+    assert [(c.__dict__.update(_probe = p, _probe_left = 2 if p else 0) or (c.plan(s), c._probe_left)) for p in (None, (1, "round", 4))] == [(RoundPlan("round", rows = (RowPlan("draft", 7),), split = True, trim = True), 0)] * 2
+    s2, mixed = [RowState(c.new_reply(), remaining = 200), RowState(c.new_reply(), copy_available = 10, remaining = 200)], RoundPlan("round", rows = (RowPlan("draft", 3), RowPlan("copy", 10)), split = True)
+    assert c._row_seconds(mixed.rows[0], s2[0]) == pytest.approx(0.005) and c.round_seconds(mixed, s2) == pytest.approx(0.045) and c._measured_parts(mixed, s2)
+    sizes, committed, drafter = [], [], object.__new__(ContextDrafter)
+    drafter.__dict__.update(max_lag = 64, max_depth = 7, trained_depth = 7, extended_depth = 7, _selector = SimpleNamespace(), confidences = True, confidence = [], predraft_rows = 0, _draft = lambda p, ctx, ca, sz, sp, dt: sizes.append(sz) or mx.arange(10, 9 + sz, dtype = mx.int32)[None])
+    r = [SimpleNamespace(pending = 1 + i, tokens = [], emitted = 0, finished = False, draft_n = 0, draft_n_accepted = 0, draft = ContextRow([]) if i == 0 else None, proposer = SimpleNamespace(propose = lambda _t, n: list(range(50, 50 + n))), logprobs = lambda l, *_a: l, draw = lambda l, _e, t = tgt: (mx.array(t[: l.shape[0]], mx.int32), None), take = lambda tk, _sc: list(tk)) for i, tgt in enumerate(([10, 11, 12, 99], [*range(50, 60), 88]))]
+    drafter.push(r[0].draft, [1], mx.zeros((1, 4)))
+    emitted = _bare_engine(SpeculativeEngine, controller = c, drafter = drafter, _rows = r, _cache = [], _stream = mx.default_stream(mx.default_device()), _verify = lambda x: (mx.zeros((2, x.shape[1], 4)), mx.zeros((2, x.shape[1], 4)), SimpleNamespace(validate = lambda _a: None, commit = committed.append)), _observe_extension = lambda *_a: None, _prepare_next_plan = lambda: None, _time_cycle = lambda *_a: None)._round(mixed, s2)
+    c.record_round(RoundPlan("round", rows = (RowPlan("draft", 2), RowPlan("draft", 5)), split = True), s2, [1, 1], seconds = 0.06, draft_seconds = 0.01)
+    c.draft_acceptance[:], s[0].stats.draft[:], c.verify_cost[1], c._current, c._next_probe, s[0].stats.probe_at["draft"] = [_Ema(0.1, 50) for _ in range(7)], [_Ema(0.1, 50) for _ in range(7)], {w: _Ema(0.03 + 0.005 * w, 5) for w in range(2, 9)}, (1, "plain"), 1000, s[0].stats.tokens
+    d2, d7 = (c._regret(RoundPlan("round", rows = (RowPlan("draft", d),)), RoundPlan("plain", 4), s) for d in (2, 7))
+    assert sizes == [8, 8] and emitted == [[10, 11, 12, 99], [*range(50, 60), 88]] and [row.draft_n_accepted for row in r] == [3, 10] and committed == [[4, 11]] and c.draft_cost[7].count == 7 and c.draft_cost[3].value is None and c.draft_cost[2].value is None and d2 < (d2 + d7) / 2 < d7 and [(setattr(c, "_credit", cr) or (c.plan(s), dict(c._probing_sources))) for cr in ((d2 + d7) / 2, d7 + 1e-3)] == [(RoundPlan("plain", 4), {}), (RoundPlan("round", rows = (RowPlan("draft", 7),), split = True, trim = True), {0: "draft"})] and [SpeculativeEngine(SimpleNamespace(language_model = SimpleNamespace()), DraftController(max_depth = 3, fixed_depth = f), drafter).controller.draft_depth(2) for f in (False, True)] == [7, 2] and DraftController(max_depth = 7).draft_depth(3) == 3
+    waited, done, live = [], SimpleNamespace(finished = True, draft = SimpleNamespace(prefetched = "unread")), SimpleNamespace(finished = False, draft = SimpleNamespace(prefetched = "next", prefetched_confidence = "sure"))
+    assert monkeypatch.setattr(mx, "eval", lambda *arrays: waited.append(arrays)) is None and [_bare_engine(SpeculativeEngine, controller = SimpleNamespace(trims = True, observe_cycle = lambda *_a: None), _rows = rows)._time_cycle(None, s, [], 0.0, False) for rows in ([done], [done, live], [live, done])] == [None] * 3 and waited == [([], "next", "sure")] * 2
 
 
 def test_drafter_confidences_are_calibrated_against_acceptance():

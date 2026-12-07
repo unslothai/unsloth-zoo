@@ -336,3 +336,96 @@ def test_score_tail_needs_score_ids():
     with pytest.raises(ValueError):
         fl.fused_linear_logprobs(h, torch.randn(8, 4, device = DEV), torch.zeros(2, dtype = torch.long, device = DEV),
                                  return_score_tail = True)
+
+
+def _tail_oracle(h, w, ids, T = 1.0, cap = 0.0, gt = 1.0):
+    ho = h.detach().double().cpu().requires_grad_()
+    x = ho @ w.detach().double().cpu().t()
+    z = (cap * torch.tanh(x / cap) if cap else x) / T
+    lp = torch.log_softmax(z, -1)
+    tail = lp.scatter(-1, ids.cpu(), -math.inf).logsumexp(-1)
+    (tail * gt).sum().backward()
+    return tail.detach(), ho.grad
+
+
+@pytest.mark.parametrize("dtype, T, cap, gt, x", [
+    (torch.float32, 0.1, 10.0, -5.0, ((200.0, 200.0), (200.0, 200.0), (1.5, 0.0), (0.0, 0.0))),
+    (torch.float16, 0.7, 30.0, -0.05, ((200.0, 200.0), (200.0, 200.0), (-200.0, 0.0), (-200.0, -200.0))),
+])
+def test_score_tail_saturated_softcap_grad_is_finite(dtype, T, cap, gt, x):
+    # Shifted tail (T ~ e^-86): the pass's dz at a non-reference id overflows to inf, times the saturated softcap's
+    # d = 0 is NaN, which the id overwrite must still replace.
+    h = torch.ones(1, 2, dtype = dtype)
+    w = torch.tensor(x, dtype = dtype)
+    ids = torch.tensor([[0, 1]])
+    hh = h.to(DEV).requires_grad_()
+    _, _, tail = fl.fused_linear_logprobs(hh, w.to(DEV), ids[:, 0].to(DEV), score_ids = ids.to(DEV), temperature = T,
+                                          logit_softcapping = cap, return_score_tail = True)
+    (tail * gt).sum().backward()
+    tail_o, grad_o = _tail_oracle(h, w, ids, T, cap, gt)
+    assert torch.isfinite(hh.grad).all(), hh.grad
+    torch.testing.assert_close(hh.grad.double().cpu(), grad_o, rtol = 2e-2, atol = 1e-6)
+
+
+@pytest.mark.parametrize("default_dtype", [torch.bfloat16])
+def test_score_tail_clamped_rows_ignore_default_dtype(default_dtype):
+    # A clamped tail (all of the vocabulary in the ids) has no gradient; the clamp test must not round the fp32
+    # floor through the default dtype.
+    hh = torch.tensor([[1.0]], device = DEV, requires_grad = True)
+    ids = torch.tensor([[0, 1]], device = DEV)
+    old = torch.get_default_dtype()
+    torch.set_default_dtype(default_dtype)
+    try:
+        _, _, tail = fl.fused_linear_logprobs(hh, torch.tensor([[1.0], [0.0]], device = DEV), ids[:, 0],
+                                              score_ids = ids, return_score_tail = True)
+        tail.sum().backward()
+    finally:
+        torch.set_default_dtype(old)
+    torch.testing.assert_close(hh.grad.cpu(), torch.zeros(1, 1))
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_score_tail_grad_matches_fp64_with_half_logits(dtype):
+    # bf16 rounds the id logit 80.24 to 80: the tail must share the pass's logit rounding, or the off-id p / T is
+    # off by exp(0.24).
+    h = torch.ones(1, 2, dtype = dtype)
+    w = torch.tensor([[80.0, 0.24], [0.0, 0.0], [0.0, -1.0]], dtype = dtype)
+    ids = torch.tensor([[0]])
+    hh = h.to(DEV).requires_grad_()
+    _, _, tail = fl.fused_linear_logprobs(hh, w.to(DEV), ids[:, 0].to(DEV), score_ids = ids.to(DEV),
+                                          return_score_tail = True)
+    tail.sum().backward()
+    _, grad_o = _tail_oracle(h, w, ids)
+    torch.testing.assert_close(hh.grad.double().cpu(), grad_o, rtol = 1e-2, atol = 1e-3)
+
+
+@pytest.mark.parametrize("x0", [19.81579, 19.76974])
+def test_score_tail_small_id_mass_at_large_logits(x0):
+    # z ~ 1000 with p_ids 1e-4 / 1e-5: logsumexp(others) - logsumexp(all) cancels in fp32.
+    h = torch.tensor([[1.0, 0.0]])
+    w = torch.tensor([[x0, 0.0], [20.0, 0.0]])
+    ids = torch.tensor([[0]])
+    hh = h.to(DEV).requires_grad_()
+    _, _, tail = fl.fused_linear_logprobs(hh, w.to(DEV), ids[:, 0].to(DEV), score_ids = ids.to(DEV),
+                                          temperature = 0.02, return_score_tail = True)
+    tail.sum().backward()
+    tail_o, grad_o = _tail_oracle(h, w, ids, 0.02)
+    torch.testing.assert_close(tail.double().cpu(), tail_o, rtol = 1e-3, atol = 0)
+    torch.testing.assert_close(hh.grad.double().cpu(), grad_o, rtol = 2e-2, atol = 0)
+
+
+def test_score_tail_honours_rows_per_chunk(monkeypatch):
+    rows_seen = []
+    mm = fl._mm_fp32
+
+    def spy(a, b, out = None):
+        rows_seen.append(a.shape[0])
+        return mm(a, b, out)
+
+    monkeypatch.setattr(fl, "_mm_fp32", spy)
+    g = torch.Generator().manual_seed(3)
+    h = torch.randn(40, 8, generator = g).to(DEV)
+    w = torch.randn(64, 8, generator = g).to(DEV)
+    ids = torch.randint(0, 64, (40, 3), generator = g).to(DEV)
+    fl.fused_linear_logprobs(h, w, ids[:, 0], score_ids = ids, return_score_tail = True, rows_per_chunk = 4)
+    assert rows_seen and max(rows_seen) <= 4, rows_seen
