@@ -14,7 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Opaque backward for transformers' grouped_mm fallback: its offs.tolist() loop breaks fullgraph torch.compile."""
+"""Opaque backward for the grouped_mm fallback op of transformers 5.3-5.22 (5.23+ ships one): its offs.tolist() loop breaks torch.compile."""
 
 import torch
 
