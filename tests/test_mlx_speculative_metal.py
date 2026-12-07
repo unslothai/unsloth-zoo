@@ -8,7 +8,7 @@ import itertools
 import json
 import threading
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -2628,6 +2628,32 @@ def test_resident_ple_lookup_reads_the_stock_rows_on_the_gpu_bit_for_bit(qwen4, 
         assert _bits(table(mx.array(rows)), native[0]) and lookups.call_count == 13 * fits
         raise KeyError
     assert type(table) is language.ShardedEmbedding
+
+
+def test_resident_ple_lookup_accepts_the_training_wrapper_in_eval(qwen4, monkeypatch):
+    from mlx_vlm.models.qwen4_exp import language
+    from unsloth_zoo.mlx import compile as mc, inference, utils
+
+    model, _ = qwen4
+    ngram = next(module for _, module in model.named_modules() if isinstance(module, language.Qwen4ExpNGramEmbedding))
+    table = ngram.ngram_embedding
+    rows = mx.stack((ngram.ngram_heads_offsets, ngram.ngram_heads_offsets + ngram.ngram_heads_vocab_sizes - 1))
+    expected = table(rows)
+    monkeypatch.setattr(language.ShardedEmbedding, "__call__", language.ShardedEmbedding.__call__)
+    monkeypatch.setattr(mc, "_PATCHED_ARCHES", mc._PATCHED_ARCHES.copy())
+    monkeypatch.setattr(mc, "_PATCH_BINDINGS", mc._PATCH_BINDINGS.copy())
+    mc._install_qwen4_exp_compile_patches()
+    monkeypatch.setattr(inference, "_ple_lookup", gpu := Mock(wraps = inference._ple_lookup))
+    monkeypatch.setattr(mc, "_device_sharded_gather", train := Mock(wraps = mc._device_sharded_gather))
+    with inference.resident_ple_lookup(model):
+        assert _bits(table(rows), expected) and gpu.call_count == 1
+        active = utils._MLX_TRAINING_ACTIVE_DEPTH.set(1)
+        try:
+            assert _bits(table(rows), expected) and train.call_count == 1 and gpu.call_count == 1
+        finally:
+            utils._MLX_TRAINING_ACTIVE_DEPTH.reset(active)
+        with patch.object(language.ShardedEmbedding.__call__, "_unsloth_native", lambda *_: expected):
+            assert _bits(table(rows), expected) and gpu.call_count == 1
 
 
 @pytest.mark.parametrize("layout", ["strided", "dtypes", "tiny", "rows"])  # fail at binding, compiling (one-row shards bind constant scales), comparing
