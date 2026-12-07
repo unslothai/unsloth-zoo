@@ -137,7 +137,8 @@ def _sliced_backward(ctx, hidden, weight, bias, labels, lse, logps, grad_logps):
         torch.zeros((n_rows, hidden_size), dtype = acc_dtype, device = weight.device)
         if need_hidden else None
     )
-    grad_weight = torch.empty_like(weight)
+    # Contiguous like _chunked_backward and the fake kernel: empty_like would keep a transposed head's strides.
+    grad_weight = weight.new_empty(weight.shape)
     grad_bias = (
         torch.zeros(bias.shape, dtype = acc_dtype, device = bias.device)
         if (need_bias and bias is not None) else None
@@ -448,8 +449,9 @@ if _HAS_CUSTOM_OP:
                                    need_hidden, need_weight, need_bias):
         return (
             torch.empty_like(hidden) if need_hidden else hidden.new_empty(0),
-            torch.empty_like(weight) if need_weight else weight.new_empty(0),
-            torch.empty_like(bias) if (need_bias and bias is not None) else weight.new_empty(0),
+            # Both real backwards return contiguous head / bias gradients, whatever the input strides.
+            weight.new_empty(weight.shape) if need_weight else weight.new_empty(0),
+            bias.new_empty(bias.shape) if (need_bias and bias is not None) else weight.new_empty(0),
         )
 
     def _token_logps_setup_context(ctx, inputs, output):
