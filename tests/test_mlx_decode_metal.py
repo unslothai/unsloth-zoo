@@ -2253,6 +2253,29 @@ def test_padded_row_decode_keeps_a_concurrent_mismatch_verdict(monkeypatch):
     assert decode._PADDED_ROW_VERDICTS == {key: False}
 
 
+def test_padded_row_decode_leaves_a_deferred_check_unrecorded(monkeypatch):
+    # A check that could not evaluate compared nothing, so the next eager call must still run it.
+    lengths = [30000, 20000, 17000]
+    monkeypatch.setattr(native, "_qwen3_5_sdpa_vector_plan", lambda *_: ("two_pass", 256))
+    queries, keys, values, cache = _padded_qkv(16, 2, 256, lengths)
+    monkeypatch.setattr(decode, "_PADDED_ROW_VERDICTS", {})
+    stock = native._qwen3_5_left_padded_attention(queries, keys, values, cache = cache, scale = 0.0625, mask = None)
+    settled = decode._settled
+
+    def deferred(verdict):
+        raise ValueError("[eval] Attempting to eval an array during function transformations")
+
+    with decode.exact_padded_row_decode(_text_model(True)):
+        monkeypatch.setattr(decode, "_settled", deferred)
+        _equal(native._qwen3_5_left_padded_attention(queries, keys, values, cache = cache, scale = 0.0625,
+                                                     mask = None), stock)
+        assert not decode._PADDED_ROW_VERDICTS
+        monkeypatch.setattr(decode, "_settled", settled)
+        _equal(native._qwen3_5_left_padded_attention(queries, keys, values, cache = cache, scale = 0.0625,
+                                                     mask = None), stock)
+    assert len(decode._PADDED_ROW_VERDICTS) == 1
+
+
 def test_padded_row_decode_checks_each_dtype_mix_and_scale_on_its_own(monkeypatch):
     # Mixed dtypes make the ragged kernel defer to the gather fallback, so their verdict says nothing about it.
     monkeypatch.setattr(decode, "_PADDED_ROW_VERDICTS", {})

@@ -13445,8 +13445,9 @@ def _padded_row_route(language, native, bindings):
                         verdict = _settled(stock is not None and mx.array_equal(
                             out.view(mx.uint8), stock.view(mx.uint8)).item())
                     except (RuntimeError, ValueError) as error:
+                        # Deferred evaluation (e.g. under mx.compile) compared nothing: leave the key unchecked.
                         _unless_failed_buffer(error)
-                        verdict = False
+                        return stock
                     # A concurrent first use may have found a mismatch already; never let a match undo it.
                     _PADDED_ROW_VERDICTS[key] = verdict and _PADDED_ROW_VERDICTS.get(key, True)
                 if verdict:
