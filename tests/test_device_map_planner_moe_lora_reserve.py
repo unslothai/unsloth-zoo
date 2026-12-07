@@ -223,3 +223,12 @@ def test_host_cap_counts_the_input_embedding(t4_moe, monkeypatch):
     capped = plan_block_swap(seq_len = 512, max_host_bytes = _GiB // 2, **kw)
     assert capped.layers == 0 and not capped.offload_embedding
     assert "dense linears" in capped.describe().splitlines()[0]
+
+
+def test_reserve_reads_the_planned_cards_architecture(t4_moe, monkeypatch):
+    import unsloth_zoo.block_swap as bs
+    model, kw = t4_moe
+    seen = []
+    monkeypatch.setattr(bs, "_flash_attention_backward", lambda device = None: seen.append(device) or False)
+    plan_block_swap(seq_len = 1024, **kw)
+    assert seen and set(seen) == {min(int(k) for k in kw["max_memory"])}
