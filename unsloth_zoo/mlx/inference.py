@@ -158,8 +158,13 @@ def _binding_target(namespace, name, function):
     if installed is not None:
         native, route, code = installed
         return native if function is native or (function is route and route.__code__ is code) else None
+    return _exact_route_native(function) or function
+
+
+def _exact_route_native(function):
+    """The native a route marked `_unsloth_exact_route_of` runs unchanged; a wrapper's own __wrapped__ gives it away."""
     native = getattr(function, "_unsloth_exact_route_of", None)
-    return function if native is None or hasattr(function, "__wrapped__") else native
+    return None if native is None or hasattr(function, "__wrapped__") else native
 
 
 _OP_IS = operator.is_
@@ -6201,11 +6206,14 @@ def _plain_moe_plan(block, experts, rows = 1):
     router_quant = isinstance(router, nn.QuantizedLinear)
     router_linear = isinstance(router, nn.Linear) and not router_quant
     if (any(_native_type(p) is not experts.projection_type for p in projections[:3])
-            or any(not isinstance(p, nn.QuantizedLinear) or (_stock_call(p, rows) is not nn.QuantizedLinear.__call__
-                   and _stock_call(p, rows) not in _ONE_ROW_STOCK_CALLS) for p in dense_quant)
+            # Packed tiles unpack a fresh stock weight per read, which neither binds nor stays resident.
+            or any(not isinstance(p, nn.QuantizedLinear) or isinstance(p, repack.RepackedProjection)
+                   or (_stock_call(p, rows) is not nn.QuantizedLinear.__call__
+                       and _stock_call(p, rows) not in _ONE_ROW_STOCK_CALLS) for p in dense_quant)
             or not (router_quant or router_linear)
-            or (router_quant and _stock_call(router, rows) is not nn.QuantizedLinear.__call__
-                and _stock_call(router, rows) not in _ONE_ROW_STOCK_CALLS)
+            or (router_quant and (isinstance(router, repack.RepackedProjection)
+                                  or _stock_call(router, rows) is not nn.QuantizedLinear.__call__
+                                  and _stock_call(router, rows) not in _ONE_ROW_STOCK_CALLS))
             or (router_linear and _stock_call(router, rows) is not nn.Linear.__call__)):
         return None
     affine_bits = (2, 3, 4, 5, 6, 8)
