@@ -32,6 +32,7 @@ __all__ = [
 import functools
 import math
 import os
+import sys
 import threading
 import warnings
 import weakref
@@ -3104,6 +3105,15 @@ def _compute_dtype(hidden, weight):
     return hidden.dtype
 
 
+def _dense_head(weight):
+    """A TorchAO quantized head weight (QAT convert) has no dispatch for these custom ops: dequantize it. Weight only;
+    unsloth_fused_ce_loss sends such a head through its own forward, which also quantizes the activations."""
+    base_cls = getattr(sys.modules.get("torchao.utils"), "TorchAOBaseTensor", None)
+    if base_cls is not None and isinstance(weight, base_cls):
+        return weight.dequantize()
+    return weight
+
+
 def _requires_grad(x):
     return x is not None and x.requires_grad
 
@@ -3326,6 +3336,7 @@ def fused_linear_cross_entropy(
 
     The gradient is taken in forward (no recompute). `scaling` (fp16 GradScaler) multiplies stored gradients;
     backward divides it out. A zero or missing divisor or scaling counts as 1."""
+    weight = _dense_head(weight)
     device = weight.device
     hidden2 = hidden.reshape(-1, hidden.shape[-1]).to(device)
     targets2 = targets.reshape(-1).to(device)
@@ -3386,6 +3397,7 @@ def fused_linear_logprobs(
     is_top1_half_logits, as TRL <= 1.14; else fp32 as TRL 1.15).
 
     ``score_ids`` [..., K] (-1 pads): also returns ``score_logps`` [..., K], normalized as logps (0 where invalid)."""
+    weight = _dense_head(weight)
     device = weight.device
     lead = targets.shape
     hidden2 = hidden.reshape(-1, hidden.shape[-1]).to(device)
@@ -3467,6 +3479,7 @@ def fused_linear_jsd(
 
     ``candidate_k`` (opt-in; changes the objective): JSD of both distributions renormalized over each row's teacher
     top-``candidate_k`` ids; the student scores only those K head rows. ``candidate_k`` = vocab size: full JSD."""
+    student_weight, teacher_weight = _dense_head(student_weight), _dense_head(teacher_weight)
     beta = float(beta)
     temperature = float(temperature)
     if not 0.0 <= beta <= 1.0:
