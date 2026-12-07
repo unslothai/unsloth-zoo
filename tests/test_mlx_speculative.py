@@ -559,7 +559,11 @@ def test_a_trimmed_round_verifies_the_width_its_drafts_pay_for(monkeypatch):
     d2, d7 = (c._regret(RoundPlan("round", rows = (RowPlan("draft", d),)), RoundPlan("plain", 4), s) for d in (2, 7))
     assert sizes == [8, 8] and emitted == [[10, 11, 12, 99], [*range(50, 60), 88]] and [row.draft_n_accepted for row in r] == [3, 10] and committed == [[4, 11]] and c.draft_cost[7].count == 7 and c.draft_cost[3].value is None and c.draft_cost[2].value is None and d2 < (d2 + d7) / 2 < d7 and [(setattr(c, "_credit", cr) or (c.plan(s), dict(c._probing_sources))) for cr in ((d2 + d7) / 2, d7 + 1e-3)] == [(RoundPlan("plain", 4), {}), (RoundPlan("round", rows = (RowPlan("draft", 7),), split = True, trim = True), {0: "draft"})] and [SpeculativeEngine(SimpleNamespace(language_model = SimpleNamespace()), DraftController(max_depth = 3, fixed_depth = f), drafter).controller.draft_depth(2) for f in (False, True)] == [7, 2] and DraftController(max_depth = 7).draft_depth(3) == 3
     waited, done, live = [], SimpleNamespace(finished = True, draft = SimpleNamespace(prefetched = "unread")), SimpleNamespace(finished = False, draft = SimpleNamespace(prefetched = "next", prefetched_confidence = "sure"))
-    assert monkeypatch.setattr(mx, "eval", lambda *arrays: waited.append(arrays)) is None and [_bare_engine(SpeculativeEngine, controller = SimpleNamespace(trims = True, observe_cycle = lambda *_a: None), _rows = rows)._time_cycle(None, s, [], 0.0, False) for rows in ([done], [done, live], [live, done])] == [None] * 3 and waited == [([], "next", "sure")] * 2
+    monkeypatch.setattr(mx, "eval", lambda *arrays: waited.append(arrays))
+    for rows, trim in (([done], True), ([done, live], True), ([live, done], True), ([live], False)):
+        e = _bare_engine(SpeculativeEngine, controller = SimpleNamespace(trims = True, observe_cycle = lambda *_a: None), _rows = rows)
+        e._time_cycle(RoundPlan("round", rows = (RowPlan("draft", 7),), trim = trim), s, [], 0.0, False)
+    assert waited == [([], "next", "sure")] * 2
 
 
 def test_drafter_confidences_are_calibrated_against_acceptance():

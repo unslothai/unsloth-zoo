@@ -9142,13 +9142,16 @@ def _committed_lengths(lengths):
 
 
 @contextmanager
-def _defer_gdn_replay(store):
+def _defer_gdn_replay(store, retained = None):
     outer = getattr(_VERIFY_STATE, "deferred", None)
+    outer_retained = getattr(_VERIFY_STATE, "retained", None)
     _VERIFY_STATE.deferred = store
+    _VERIFY_STATE.retained = retained
     try:
         yield
     finally:
         _VERIFY_STATE.deferred = outer
+        _VERIFY_STATE.retained = outer_retained
 
 
 def _materialize_deferred(cache, store = None):
@@ -9257,7 +9260,9 @@ def _fast_commit_taped_single(transaction, tapes, keep):
         if adv > keep:
             cache.trim(adv - keep)
     store = getattr(_VERIFY_STATE, "deferred", None)
-    retained = mx.array([keep], mx.uint32) if keep > 0 else None
+    retained = getattr(_VERIFY_STATE, "retained", None)
+    if retained is None and keep > 0:
+        retained = mx.array([keep], mx.uint32)
     rows = [keep]
     for entry, spec, total, (_, source, width), (_, _, final), (_, index, replay, mask, folds, has_final) in plans:
         initial_state = spec["initial_state"]
@@ -12206,6 +12211,71 @@ def draft_tree_accept(tree, target):
     return tuple(_draft_tree_kernels()[1](
         inputs = [tree.tokens, tree.parent, target.astype(mx.int32), tree.tokens.size], grid = (1, 1, 1), threadgroup = (1, 1, 1),
         output_shapes = [tree.tokens.shape, (2,)], output_dtypes = [mx.int32, mx.int32]))
+
+
+@functools.cache
+def _draft_chain_accept_kernel():
+    return mx.fast.metal_kernel(
+        name = "unsloth_draft_chain_accept",
+        input_names = ["drafts", "target", "length", "nonce"],
+        output_names = ["retained", "anchor", "echo"],
+        source = """
+            uint n = 0;
+            while (n < length && uint(drafts[n]) == target[n]) ++n;
+            retained[0] = n + 1;
+            anchor[0] = target[n];
+            threadgroup_barrier(mem_flags::mem_device);
+            echo[0] = nonce;
+        """)
+
+
+def _draft_chain_accept(drafts, target, length, nonce = 0):
+    return _draft_chain_accept_kernel()(
+        inputs = [drafts, target, length, mx.array(nonce, mx.uint32)], grid = (1, 1, 1), threadgroup = (1, 1, 1),
+        output_shapes = [(1,), (1,), (1,)], output_dtypes = [mx.uint32, target.dtype, mx.uint32])
+
+
+_DRAFT_CHAIN_VERDICTS = {}
+_DRAFT_CHAIN_OFF = False
+
+
+def _checked_draft_chain_accept(drafts, target, length, score = None, predraft = None):
+    global _DRAFT_CHAIN_OFF
+    if _DRAFT_CHAIN_OFF or mx.default_device() != mx.gpu:
+        return None
+    # MLX binds kernel inputs under eight elements as `constant`, which compiles a separate kernel
+    key = drafts.dtype, target.dtype, drafts.size < 8, target.size < 8
+    first = key not in _DRAFT_CHAIN_VERDICTS
+    if first:
+        mx.eval(drafts, target, *([] if score is None else [score]))
+        chosen = target.tolist()
+        count = next((i for i, (a, b) in enumerate(zip(drafts.tolist()[0][:length], chosen)) if a != b), length)
+    else:
+        mx.async_eval(target, *([] if score is None else [score]))
+    try:
+        nonce = int.from_bytes(os.urandom(4), "little")
+        retained, anchor, echo = _draft_chain_accept(drafts, target, length, nonce)
+        if first:
+            mx.eval(retained, anchor, echo)
+            if not _settled((retained.item(), anchor.item()) == (count + 1, chosen[count])):
+                raise ValueError("accepted prefix or anchor differs from the host result")
+        if predraft is not None:
+            mx.async_eval(retained, anchor)
+            predraft(retained, anchor)
+        if not first:
+            mx.eval(retained, anchor, echo)
+        # MLX can report a failed buffer's outputs as available; a stale echo exposes it and synchronize raises its error
+        if echo.item() != nonce:
+            mx.synchronize()
+            raise ValueError("the acceptance kernel did not complete")
+    except (RuntimeError, ValueError) as error:
+        _unless_failed_buffer(error)
+        _DRAFT_CHAIN_OFF = True
+        logger.warning("the device draft-chain acceptance failed (%s); using host acceptance", error)
+        return None
+    if first:
+        _DRAFT_CHAIN_VERDICTS[key] = True
+    return retained, anchor
 
 
 # mlx-vlm 0.8.0 moved the layer body into `_forward` and skips rotary on `no_rope_layers`.

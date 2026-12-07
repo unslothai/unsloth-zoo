@@ -2217,6 +2217,56 @@ def test_fast_qwen4_hc_wide_rows_fold_and_reverse(spec, combine, fold, rows, mon
             assert bool(mx.all((got[2] >= 0) & (got[2] <= 2)).item())
 
 
+@pytest.mark.parametrize("failure", ["wrong_anchor", "launch", "eval", "stale"])
+def test_draft_chain_verdict_disables_after_a_failure(monkeypatch, failure):
+    monkeypatch.setattr(decode, "_DRAFT_CHAIN_VERDICTS", {})
+    monkeypatch.setattr(decode, "_DRAFT_CHAIN_OFF", False)
+    draft, target = mx.array([[3, 7, 5]]), mx.array([3, 7, 4, 8], mx.uint32)
+    accept = decode._draft_chain_accept
+    raw_eval = mx.eval
+    calls = []
+
+    def bad(drafts, chosen, length, nonce):
+        calls.append(length)
+        if failure == "launch":
+            raise RuntimeError("Metal library failed to build")
+        retained, anchor, echo = accept(drafts, chosen, length, nonce)
+        if failure == "eval":
+            def reject(*outputs):
+                if any(x is retained for x in outputs):
+                    raise RuntimeError(decode._FAILED_BUFFER)
+                return raw_eval(*outputs)
+            monkeypatch.setattr(mx, "eval", reject)
+        return retained, anchor + (failure == "wrong_anchor"), echo + (failure == "stale")
+
+    if failure in ("eval", "stale"):
+        retained, anchor = decode._checked_draft_chain_accept(draft, target, 3)
+        assert (retained.item(), anchor.item()) == (3, 4)
+    monkeypatch.setattr(decode, "_draft_chain_accept", bad)
+    if failure == "eval":
+        with pytest.raises(RuntimeError, match = "Command buffer"):
+            decode._checked_draft_chain_accept(draft, target, 3)
+        return
+    assert decode._checked_draft_chain_accept(draft, target, 3) is decode._checked_draft_chain_accept(draft[:, ::-1], target[::-1], 2) is None and calls == [3]
+
+
+def test_draft_chain_accept_matches_the_prefix_and_retained_position(monkeypatch):
+    monkeypatch.setattr(decode, "_DRAFT_CHAIN_VERDICTS", {})
+    draft = mx.array([[83, 19, 24, 24, 37, 5, 6, 7]], mx.int32)
+    for proposed, chosen, length, expected in (
+        (draft[:, :5], [2, 19, 24, 24, 37, 71], 5, (1, 2)),
+        (draft[:, :5], [83, 19, 72, 24, 37, 71], 5, (3, 72)),
+        (draft[:, 4::-1], [37, 24, 24, 19, 83, 41], 5, (6, 41)),
+        (draft[:, 4::-1], [37, 24, 24], 2, (3, 24)),
+        (draft[:, :7], [83, 19, 24, 24, 37, 5, 6, 9], 7, (8, 9)),
+        (draft, [83, 19, 24, 24, 37, 5, 6, 7, 9], 8, (9, 9)),
+    ):
+        retained, anchor = decode._checked_draft_chain_accept(proposed, mx.array(chosen, mx.uint32), length)
+        assert (retained.item(), anchor.item(), retained.dtype, anchor.dtype) == (*expected, mx.uint32, mx.uint32)
+    assert len(decode._DRAFT_CHAIN_VERDICTS) == 3
+    with mx.stream(mx.cpu): assert decode._checked_draft_chain_accept(draft[:, :5], mx.array([2, 19], mx.uint32), 1) is None and not decode._DRAFT_CHAIN_OFF
+
+
 @_needs_qwen4
 @_needs_wide_hc
 def test_fast_qwen4_hc_wide_crossover_and_gating(monkeypatch):
