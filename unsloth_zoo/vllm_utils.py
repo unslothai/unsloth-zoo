@@ -762,6 +762,52 @@ def _check_tp_outputs_agree(group, outputs):
         )
 pass
 
+def _install_single_bos_generate(llm):
+    """Text prompts that already start with the BOS string (a chat template's) do not get a second BOS from vLLM.
+
+    vLLM tokenizes a text prompt with special tokens, so a Llama 3 chat formatted prompt starts with two BOS ids
+    while the trainer tokenizes it with add_special_tokens = False. The rollout then conditions on a different
+    prefix than the policy forward that scores it (per-token logprob gaps above 1 on Llama 3.1 8B). One leading
+    BOS string is removed from such prompts so vLLM's own BOS restores exactly one. Token id prompts are untouched.
+    UNSLOTH_VLLM_SINGLE_BOS = 0 opts out.
+    """
+    # All Unsloth Zoo code licensed under LGPLv3
+    if llm is None or getattr(llm.generate, "_unsloth_single_bos", False): return llm
+    try:
+        tokenizer = llm.get_tokenizer()
+        bos = getattr(tokenizer, "bos_token", None)
+        bos_id = getattr(tokenizer, "bos_token_id", None)
+        if not isinstance(bos, str) or not bos or bos_id is None: return llm
+        # Only a tokenizer that prepends BOS by itself doubles it.
+        if tokenizer("a").input_ids[:1] != [bos_id]: return llm
+    except Exception:
+        return llm
+    original = llm.generate
+
+    def _strip(prompt):
+        if isinstance(prompt, str):
+            return prompt[len(bos):] if prompt.startswith(bos) else prompt
+        if isinstance(prompt, dict) and "prompt_token_ids" not in prompt and isinstance(prompt.get("prompt"), str) \
+                and prompt["prompt"].startswith(bos):
+            prompt = dict(prompt)
+            prompt["prompt"] = prompt["prompt"][len(bos):]
+        return prompt
+
+    @functools.wraps(original)
+    def generate(prompts = None, *args, **kwargs):
+        if prompts is not None and os.environ.get("UNSLOTH_VLLM_SINGLE_BOS", "1") != "0":
+            if isinstance(prompts, (str, dict)):
+                prompts = _strip(prompts)
+            elif isinstance(prompts, (list, tuple)) and any(isinstance(x, (str, dict)) for x in prompts):
+                prompts = [_strip(x) for x in prompts]
+        return original(prompts, *args, **kwargs)
+
+    generate._unsloth_single_bos = True
+    llm.generate = generate
+    return llm
+pass
+
+
 def _install_tp_group_generate(llm):
     """Make the tp ranks step on the same requests: one generate over the gathered prompts, sliced back per rank."""
     # All Unsloth Zoo code licensed under LGPLv3
@@ -8412,6 +8458,7 @@ def load_vllm(
             _external_launcher_attempt_agreed(failed = False)
         # Save maximum requests length since llm.generate fails to partition inputs sometimes
         llm.approx_max_num_seqs = approx_max_num_seqs
+        _install_single_bos_generate(llm)
         if engine_args.get("enable_return_routed_experts", False):
             from .routing_replay import wrap_vllm_generate
             wrap_vllm_generate(llm)
