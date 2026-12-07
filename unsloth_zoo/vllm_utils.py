@@ -772,7 +772,7 @@ def _install_single_bos_generate(llm):
     # LLMEngine (use_engine = True) has add_request / step, no generate.
     original = getattr(llm, "generate", None)
     if original is None or getattr(original, "_unsloth_single_bos", False): return llm
-    # AsyncLLM (use_async = True): an async generator taking prompt =, left as is.
+    # AsyncLLM.generate (async generator taking prompt =): left as is.
     if inspect.iscoroutinefunction(original) or inspect.isasyncgenfunction(original): return llm
     from collections.abc import Sequence
     try:
@@ -794,8 +794,7 @@ def _install_single_bos_generate(llm):
         return prompt
 
     def _engine_adds_bos():
-        # vLLM's completion default: multimodal processors (Gemma 4 IT, PaliGemma, ...) turn
-        # add_special_tokens off because their chat template already carries BOS.
+        # Multimodal processors (Gemma 4 IT, PaliGemma) default add_special_tokens off: their template carries BOS.
         try:
             renderer = getattr(llm, "renderer", None)
             if renderer is None: renderer = getattr(getattr(llm, "llm_engine", None), "renderer", None)
@@ -826,7 +825,7 @@ def _install_single_bos_generate(llm):
         else:
             return original(prompts, *args, **kwargs)
         outputs = original(prompts, *args, **kwargs)
-        # RequestOutput.prompt echoes the text vLLM saw: give the caller back its own prompt.
+        # RequestOutput.prompt: give the caller back its own text.
         if isinstance(outputs, list) and len(outputs) == len(before):
             for output, b, a in zip(outputs, before, after):
                 b, a = _text(b), _text(a)
