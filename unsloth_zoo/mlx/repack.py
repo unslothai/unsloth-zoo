@@ -5589,3 +5589,28 @@ from . import inference
 
 if _native_cast is not None and getattr(nn.Module, "set_dtype", None) is _native_cast:
     nn.Module.set_dtype = _set_dtype
+
+_native_save = getattr(nn.Module, "save_weights", None)
+_native_load = getattr(nn.Module, "load_weights", None)
+
+
+def _restore_live(module):
+    if (_tiles or _live) and hasattr(module, "named_modules"):
+        for _, child in module.named_modules():
+            _restore(child)
+
+
+# Fast Verify layouts are not a checkpoint format: native saves and loads see stock keys.
+if _native_save is not None and _native_load is not None:
+    @functools.wraps(_native_save)
+    def _save_weights(module, *args, **kwargs):
+        _restore_live(module)
+        return _native_save(module, *args, **kwargs)
+
+    @functools.wraps(_native_load)
+    def _load_weights(module, *args, **kwargs):
+        _restore_live(module)
+        return _native_load(module, *args, **kwargs)
+
+    nn.Module.save_weights = _save_weights
+    nn.Module.load_weights = _load_weights
