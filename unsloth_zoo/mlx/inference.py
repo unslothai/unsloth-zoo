@@ -38,7 +38,7 @@ import textwrap
 from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 from threading import RLock, local
-from types import FunctionType, ModuleType
+from types import FunctionType, MethodType, ModuleType
 from typing import Callable, NamedTuple
 from weakref import ref
 
@@ -13576,6 +13576,206 @@ def _depthwise_conv_eligible(module):
             and module.dilation > 1)
 
 
+_CONV_TAIL_CALLS = {
+    # Shared fixed-window cache helper (static and dynamic convolution).
+    "ecc3b07b348927fc": True,
+    "a8dcaa8e79bb6664": True,
+    # Projected B*x written directly to slot zero.
+    "985417297261ab58": False,
+}
+_CONV_TAIL_LOCK = RLock()
+_CONV_TAIL_OWNERS = {}
+
+
+class _ConvTailOwner:
+    __slots__ = ("module", "patched", "count")
+
+    def __init__(self, module, patched):
+        self.module = module
+        self.patched = patched
+        self.count = 0
+
+
+@functools.cache
+def _conv_tail_writer(original, shared):
+    tree = copy.deepcopy(_function_ast(original))
+    tree.args.args.insert(0, ast.arg(arg = "write_tail"))
+    if shared:
+        # Only the wide path calls the updater at the top level.
+        call = next(stmt.value for stmt in tree.body if isinstance(stmt, ast.Expr)
+                    and isinstance(stmt.value, ast.Call) and _source_expression(stmt.value.func) == "_update_conv_cache")
+        call.args[:0] = [call.func, ast.Name(id = "self", ctx = ast.Load())]
+        call.func = ast.Name(id = "write_tail", ctx = ast.Load())
+    else:
+        lengths = next(node for node in ast.walk(tree) if isinstance(node, ast.If)
+                       and _source_expression(node.test) == "cache.lengths is not None")
+        store = lengths.orelse[0]
+        compact = ast.parse("write_tail(self, tail, x)", mode = "eval").body
+        compact.args[1] = store.value
+        store.value = compact
+    return _function_from_ast(original, tree)
+
+
+@functools.cache
+def _conv_tail_update(original):
+    tree = copy.deepcopy(_function_ast(original))
+    tree.args.args[:0] = [ast.arg(arg = "compact"), ast.arg(arg = "layer")]
+    tree.body[-1].value = ast.parse("final if speculating or mask is not None else compact(layer, final, inputs)",
+                                    mode = "eval").body
+    return _function_from_ast(original, tree)
+
+
+def _conv_tail_class(base):
+    call = base.__call__
+    if not isinstance(call, FunctionType) or hasattr(call, "__wrapped__"):
+        return None
+    try:
+        shared = _CONV_TAIL_CALLS.get(_ast_fingerprint(call))
+    except (OSError, TypeError, SyntaxError):
+        return None
+    if shared is None:
+        return None
+    namespace = call.__globals__
+    cache_type = namespace.get("ArraysCache")
+    if not isinstance(cache_type, type):
+        return None
+    name = base.__name__ + ".__call__"
+    functions = {name: _ast_fingerprint(call), base.__name__: None, "ArraysCache": None}
+    if shared:
+        functions.update(_update_conv_cache = "211b874807bacf2b", _next_conv_state = "74c90e905196ad79")
+    else:
+        functions[base.__name__ + "._convolve_projected"] = "01cc6077d4f8c6e9"
+    contract = {
+        call.__module__: functions,
+        cache_type.__module__: {
+            cache_type.__name__ + ".__getitem__": "9a891bb550d96dd2",
+            cache_type.__name__ + ".__setitem__": "b78c7b6d0b6aa031",
+        },
+    }
+    if not shared:
+        contract[cache_type.__module__][cache_type.__name__ + ".advance"] = "f636f00bee827a1f"
+    bindings = _resolved_bindings(contract, report = False)
+    if (not bindings or namespace.get("mx") is not mx
+            or getattr(sys.modules.get(call.__module__), base.__name__, None) is not base
+            or (shared and namespace["_update_conv_cache"].__globals__ is not namespace)):
+        return None
+    method = "__call__" if shared else "_convolve_projected"
+    original = getattr(base, method)
+    adapted = _conv_tail_writer(original, shared)
+    params = tuple(inspect.signature(original).parameters)[1:]
+    cache_arg, mask_arg = params.index("cache"), params.index("mask")
+
+    if shared:
+        update = namespace["_update_conv_cache"]
+        adapted_update = _conv_tail_update(update)
+
+    def owns(self):
+        owner = _CONV_TAIL_OWNERS.get(id(self))
+        return (owner is not None and owner.module is self and type(self) is patched and owner.patched is patched
+                and os.environ.get("UNSLOTH_MLX_COMPACT_CONV_STATE", "1") != "0")
+
+    def dispatch(self, native, *args, **kwargs):
+        if not owns(self):
+            return native(*args, **kwargs)
+        x = args[0] if args else kwargs[params[0]]
+        if x.ndim != 3 or x.shape[1] <= 8 or self.training or not _bindings_intact(bindings):
+            return native(*args, **kwargs)
+        cache = args[cache_arg] if len(args) > cache_arg else kwargs.get("cache")
+        mask = args[mask_arg] if len(args) > mask_arg else kwargs.get("mask")
+        if (type(cache) is not cache_type or mask is not None or cache.lengths is not None
+                or getattr(cache, "is_speculating", False)):
+            return native(*args, **kwargs)
+        if not shared and (args[3] is not None or "advance" in vars(cache)):
+            return native(*args, **kwargs)
+        return adapted(write_tail, self, *args, **kwargs)
+
+    def compact(self, tail, inputs):
+        if type(tail) is not mx.array or tail.ndim != 3:
+            return tail
+        width = tail.shape[1]
+        if (0 < width < inputs.shape[1] and tail.shape == (inputs.shape[0], width, inputs.shape[2])
+                and tail.dtype == (mx.float32 if shared else mx.bfloat16)
+                and inputs.size * tail.itemsize > 16384):
+            with _CONV_TAIL_LOCK:
+                if owns(self) and _bindings_intact(bindings):
+                    return mx.take(tail, mx.arange(width), axis = 1)
+        return tail
+
+    def write_shared(native, self, cache, index, state, inputs, mask):
+        if native is not update:
+            return native(cache, index, state, inputs, mask)
+        return adapted_update(compact, self, cache, index, state, inputs, mask)
+
+    write_tail = write_shared if shared else compact
+
+    def select(self, native):
+        if (type(native) is MethodType and native.__func__ is original and native.__self__ is self
+                and owns(self)):
+            return functools.partial(dispatch, self, native)
+        return native
+
+    def projected_call(self, native, x, mask = None, cache = None, gdn_sink = None):
+        if not owns(self):
+            return native(x, mask, cache, gdn_sink)
+        projected = self.in_proj(x)
+        return self.out_proj(select(self, self._convolve_projected)(projected, mask, cache, gdn_sink))
+
+    class BoundWrapper:
+        def __get__(self, instance, owner):
+            if instance is None:
+                return super(patched, owner).__call__
+            native = super(patched, instance).__call__
+            if shared:
+                return select(instance, native)
+            if (type(native) is MethodType and native.__func__ is call and native.__self__ is instance
+                    and owns(instance)):
+                return functools.partial(projected_call, instance, native)
+            return native
+
+    patched = type("_CompactConvState", (base,), {"__call__": BoundWrapper()})
+    return patched
+
+
+@contextmanager
+def compact_conv_state(model, *, _modules = None):
+    """Give oversized causal-convolution tails their own storage during inference."""
+    if (os.environ.get("UNSLOTH_MLX_COMPACT_CONV_STATE", "1") == "0" or not mx.metal.is_available()
+            or mx.default_device() != mx.gpu or getattr(model, "_unsloth_mlx_distributed_parallel_mode", None)):
+        yield model
+        return
+    changed, classes = [], {}
+    try:
+        with _CONV_TAIL_LOCK:
+            for _, module in _fusion_modules(model, _modules):
+                if not isinstance(module, nn.Module) or module.training:
+                    continue
+                owner = _CONV_TAIL_OWNERS.get(id(module))
+                if owner is None:
+                    if not (hasattr(module, "conv_idx") or hasattr(module, "L_cache")):
+                        continue
+                    base = type(module)
+                    if base not in classes:
+                        classes[base] = _conv_tail_class(base)
+                    patched = classes[base]
+                    if patched is None:
+                        continue
+                    owner = _ConvTailOwner(module, patched)
+                    module.__class__ = patched
+                    _CONV_TAIL_OWNERS[id(module)] = owner
+                if type(module) is owner.patched:
+                    owner.count += 1
+                    changed.append((module, owner))
+        yield model
+    finally:
+        with _CONV_TAIL_LOCK:
+            for module, owner in reversed(changed):
+                owner.count -= 1
+                if owner.count == 0:
+                    if type(module) is owner.patched:
+                        module.__class__ = owner.patched.__base__
+                    del _CONV_TAIL_OWNERS[id(module)]
+
+
 @contextmanager
 def exact_dilated_depthwise_conv(model, *, _modules = None):
     """Run dilated depthwise `nn.Conv1d` layers on a depthwise kernel, bit-identical to `mx.conv1d`.
@@ -13725,6 +13925,7 @@ INFERENCE_SCOPES = [
     InferenceScope(exact_qsa_trim),
     InferenceScope(exact_padded_row_decode),
     InferenceScope(exact_dilated_depthwise_conv),
+    InferenceScope(compact_conv_state),
 ]
 
 
