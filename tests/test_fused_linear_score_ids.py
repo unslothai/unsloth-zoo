@@ -266,3 +266,73 @@ def test_frozen_fp16_head_single_pass_small_grads(gscale):
     floor = ((ho.grad.half().double() - ho.grad).norm() / ho.grad.norm()).item()
     assert e_single <= floor + 1e-3, (e_single, floor)
     assert e_single <= err(False) * 1.05
+
+
+def test_score_tail_gradcheck_float64():
+    g = torch.Generator().manual_seed(9)
+    h = torch.randn(5, 6, generator = g, dtype = torch.float64).to(DEV).requires_grad_()
+    w = (torch.randn(13, 6, generator = g, dtype = torch.float64) * 0.5).to(DEV).requires_grad_()
+    b = (torch.randn(13, generator = g, dtype = torch.float64) * 0.5).to(DEV).requires_grad_()
+    t = torch.tensor([1, 2, -100, 4, 5], device = DEV)
+    ids = torch.tensor([[1, 1, 3], [0, -1, 12], [5, 6, 7], [4, 4, 4], [2, 9, -1]], device = DEV)
+
+    def f(h, w, b):
+        return fl.fused_linear_logprobs(h, w, t, bias = b, score_ids = ids, temperature = 0.8, logit_softcapping = 3.0,
+                                        return_score_tail = True)
+
+    assert torch.autograd.gradcheck(f, (h, w, b), eps = 1e-3, atol = 2e-3, rtol = 2e-3)
+    m, s, tail = f(h, w, b)
+    z = torch.tanh((h @ w.t() + b) / 3.0) * 3.0 / 0.8
+    lp = torch.log_softmax(z, -1)
+    for r in range(5):
+        keep = sorted({int(i) for i in ids[r] if i >= 0})
+        ref = torch.log1p(-lp[r, keep].exp().sum()) if keep else torch.zeros((), dtype = torch.float64)
+        torch.testing.assert_close(tail[r].double(), ref.detach(), rtol = 1e-5, atol = 1e-6)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16])
+@pytest.mark.parametrize("boost", [6.0, 18.0, 30.0, 80.0])
+def test_score_tail_matches_fp64_when_ids_hold_nearly_all_mass(dtype, boost):
+    # A confident row (tail mass 7e-2 .. 1e-34): 1 - sum p of fp32 scores cancels (and a clamp at 1 - 1e-7 drops the
+    # gradient); the op's tail keeps the value and the hidden gradient of a 5% teacher tail term.
+    V, H, N, K = 4096, 64, 6, 8
+    gen = torch.Generator().manual_seed(0)
+    h = torch.randn(N, H, generator = gen)
+    w = torch.randn(V, H, generator = gen) * 0.3
+    w[(h @ w.t()).argmax(-1)] += h * boost / h.norm(dim = -1, keepdim = True) ** 2
+    h, w = h.to(dtype), w.to(dtype)
+    ids = (h.double() @ w.double().t()).topk(K, -1).indices
+    ids[0, -1] = -1
+    pt = torch.full((N, K + 1), 0.95 / K, dtype = torch.float64)
+    pt[:, -1] = 0.05
+    ho = h.double().requires_grad_()
+    lp = torch.log_softmax(ho @ w.double().t(), -1)
+    tail_o = lp.masked_fill(torch.zeros_like(lp, dtype = torch.bool).scatter(-1, ids.clamp_min(0), ids >= 0), -math.inf
+                            ).logsumexp(-1)
+    sc_o = torch.where(ids >= 0, lp.gather(-1, ids.clamp_min(0)), torch.zeros((), dtype = torch.float64))
+    (-(pt * torch.cat([sc_o, tail_o[:, None]], -1)).sum()).backward()
+    hh = h.to(DEV).requires_grad_()
+    _, s, tail = fl.fused_linear_logprobs(hh, w.to(DEV), ids[:, 0].to(DEV), score_ids = ids.to(DEV),
+                                          return_score_tail = True)
+    (-(pt.to(DEV) * torch.cat([s.double(), tail.double()[:, None]], -1)).sum()).backward()
+    tol = 1e-4 if dtype == torch.float32 else 3e-2
+    assert ((tail.double().cpu() - tail_o.detach()).exp() - 1).abs().max() < tol
+    err = (hh.grad.double().cpu() - ho.grad).norm() / ho.grad.norm()
+    assert err < (1e-5 if dtype == torch.float32 else 3e-3), err
+
+
+def test_score_tail_gradient_below_e_minus_69():
+    hh = torch.tensor([[1.0]], device = DEV, requires_grad = True)
+    ids = torch.tensor([[0]], device = DEV)
+    _, _, tail = fl.fused_linear_logprobs(hh, torch.tensor([[70.0], [0.0]], device = DEV), ids[:, 0], score_ids = ids,
+                                          return_score_tail = True)
+    tail.sum().backward()
+    torch.testing.assert_close(tail.cpu(), torch.tensor([-70.0]))
+    torch.testing.assert_close(hh.grad.cpu(), torch.tensor([[-70.0]]))
+
+
+def test_score_tail_needs_score_ids():
+    h = torch.randn(2, 4, device = DEV)
+    with pytest.raises(ValueError):
+        fl.fused_linear_logprobs(h, torch.randn(8, 4, device = DEV), torch.zeros(2, dtype = torch.long, device = DEV),
+                                 return_score_tail = True)
