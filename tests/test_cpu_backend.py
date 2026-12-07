@@ -1245,6 +1245,16 @@ def test_gguf_on_a_cpu_without_native_bf16_is_not_rounded_through_fp16(monkeypat
     assert staged["dtype"] == "float32"
 
 
+@pytest.mark.parametrize("save_method", ["lora", "LoRA"])
+def test_gguf_lora_save_method_is_refused_before_the_merge(monkeypatch, tmp_path, save_method):
+    from unsloth_zoo.cpu import loader
+    merged = []
+    monkeypatch.setattr(loader, "_save_merged", lambda *a, **k: merged.append(1))
+    with pytest.raises(NotImplementedError, match = "save_method"):
+        loader.save_pretrained_gguf(None, str(tmp_path / "m"), save_method = save_method)
+    assert merged == [] and not (tmp_path / "m").exists()
+
+
 @pytest.mark.parametrize("softcap, temperature, scale, bias", [(None, 1.0, 1.0, False), (30.0, 0.7, 0.5, True)])
 def test_cpu_fused_lm_head_matches_an_fp64_reference(softcap, temperature, scale, bias):
     """The torch twin of TRL's fused LM head kernel: log-probs, extras and gradients."""
