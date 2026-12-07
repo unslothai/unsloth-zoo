@@ -302,6 +302,7 @@ def test_frozen_bf16_get_peft_model_restores_bf16_and_forced_storage_stays():
     (True, 430, False, True), (True, 430, True, False),      # chunked CE: one chunk of logits
     (False, 430, False, False),                              # same RAM without the chunked CE keeps checkpointing
     ("smoothed", 430, False, False),                         # label smoothing pops labels: full logits again
+    ("hooked_head", 430, False, False),                      # a hooked (e.g. adapted) head runs the stock forward
 ])
 def test_auto_gradient_checkpointing_budget_leaves_room_for_optimizer_states(monkeypatch, chunked, ram_mib, trainable,
                                                                               expect_off):
@@ -319,6 +320,8 @@ def test_auto_gradient_checkpointing_budget_leaves_room_for_optimizer_states(mon
     model = LlamaForCausalLM(config)
     model.requires_grad_(trainable)
     model._unsloth_cpu_chunked_ce = bool(chunked)
+    if chunked == "hooked_head":
+        model.lm_head.register_forward_hook(lambda module, args, output: output)
     model._unsloth_cpu_gradient_checkpointing = "unsloth"
     model.gradient_checkpointing_enable(gradient_checkpointing_kwargs = {"use_reentrant": False})
     args = _GcArgs(length = 2048, batch = 2)

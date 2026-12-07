@@ -394,10 +394,12 @@ def _auto_cpu_gradient_checkpointing(model, training_args, custom_loss = False):
     batch = getattr(training_args, "per_device_train_batch_size", None) or 1
     if not isinstance(length, int) or length <= 0:
         return None
-    # The chunked CE runs only for SFT's nll loss; label smoothing or a compute_loss_func pops labels (full logits).
+    # The chunked CE runs only for SFT's nll loss on a head it can read; label smoothing or a compute_loss_func pops
+    # labels (full logits).
+    from .ops import chunked_ce_head_ready
     chunked = not custom_loss and not (getattr(training_args, "label_smoothing_factor", 0) or 0) and \
         str(_name(getattr(training_args, "loss_type", None) or "nll")) == "nll" and any(
-        candidate is not None and vars(candidate).get("_unsloth_cpu_chunked_ce", False)
+        candidate is not None and vars(candidate).get("_unsloth_cpu_chunked_ce", False) and chunked_ce_head_ready(candidate)
         for candidate in (model, getattr(model, "base_model", None), getattr(getattr(model, "base_model", None), "model", None)))
     needed = _activation_bytes_without_checkpointing(model, batch, length, chunked)
     available = available_ram()
