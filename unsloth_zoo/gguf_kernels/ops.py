@@ -477,8 +477,7 @@ def _split_gemv_miscompiled():
 
 
 _SPLIT_GEMV_MISCOMPILED = _HAS_TRITON and _split_gemv_miscompiled()
-# Only these formats come out wrong split on Triton < 3.7 (T4 on 3.4 / 3.5 / 3.6, L4 on 3.6). The other K-quants,
-# IQ and FP formats stay right split, and flat would cost them one-row GEMV time (L4: Q4_K 1.41x, Q6_K 1.18x).
+# The only formats wrong split on Triton < 3.7 (T4, L4); flat slows the rest (L4 one-row GEMV: Q4_K 1.41x).
 _SPLIT_GEMV_MISCOMPILED_TYPES = frozenset((T.Q4_0, T.Q4_1, T.Q8_0, T.Q2_K, T.Q3_K, T.TQ2_0))
 
 

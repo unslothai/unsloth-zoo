@@ -81,7 +81,6 @@ def test_triton_36_one_row_gemv_is_flat():
 
 
 def test_triton_36_keeps_split_for_formats_it_compiles_right():
-    # Right split on Triton 3.6; flat only slows their decode.
     for name, seen in _layouts("3.6.0").items():
         if name not in _FLAT:
             assert seen == {"gemv": True, "rows": True}, (name, seen)
