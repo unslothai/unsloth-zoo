@@ -61,8 +61,7 @@ _OP_NS = "unsloth_zoo"
 
 
 # UNSLOTH_MOE_NF4_FUSED unset: "auto" up to this many rows per expert, per capability (exact, then major), only where
-# a whole training step measured faster, else off. A100 (8, 0) lost at 64 rows; L4 (8, 9) won: Inkling-2-Mini QLoRA
-# step -22%, peak -1.3 GB.
+# a whole training step measured faster (A100 (8, 0) lost at 64 rows), else off.
 DEFAULT_AUTO_MAX_ROWS_BY_MAJOR = {12: 64}
 DEFAULT_AUTO_MAX_ROWS_BY_CAPABILITY = {(8, 9): 64}
 

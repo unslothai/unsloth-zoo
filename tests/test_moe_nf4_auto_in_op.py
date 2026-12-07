@@ -152,8 +152,7 @@ def _cap(monkeypatch, cap):
 
 
 def test_default_mode_is_auto_only_on_sm120_and_sm89(monkeypatch):
-    """UNSLOTH_MOE_NF4_FUSED unset: fused auto (64 rows per expert) only on sm120 / sm121 and sm89, measured on a whole
-    step; sm80 / sm86 / sm90 / sm100 stay on dequant."""
+    """UNSLOTH_MOE_NF4_FUSED unset: fused auto (64 rows per expert) only on sm120 / sm121 and sm89."""
     monkeypatch.delenv("UNSLOTH_MOE_NF4_FUSED", raising = False)
     monkeypatch.delenv("UNSLOTH_MOE_NF4_AUTO_MAX_ROWS", raising = False)
     monkeypatch.setattr(ng, "is_rocm_torch", lambda t = None: False)
