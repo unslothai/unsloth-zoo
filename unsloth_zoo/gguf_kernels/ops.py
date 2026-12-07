@@ -467,11 +467,26 @@ def _mm_launch_tile(x2, packed, ggml_type, out, bias, counts, M, N, K, E, R, tra
     return out
 
 
-def _gemv_split(ggml_type):
+def _split_gemv_miscompiled():
+    # Triton < 3.7 miscompiles the split one-row GEMV on CUDA too (T4: wrong Q4_0 / Q8_0 / Q2_K rows, garbage decode).
+    try:
+        major, minor = (int(v) for v in triton.__version__.split(".")[:2])
+    except Exception:
+        return False
+    return (major, minor) < (3, 7)
+
+
+_SPLIT_GEMV_MISCOMPILED = _HAS_TRITON and _split_gemv_miscompiled()
+
+
+def _gemv_split(ggml_type, one_row = False):
     if ggml_type in _NO_SPLIT_GEMV:
         return False
     from unsloth_zoo.rocm_build import is_rocm_torch
-    return not is_rocm_torch(torch)
+    if is_rocm_torch(torch):
+        return False
+    # The multi-row GEMV is the reverse on Triton 3.6: right split, wrong flat.
+    return not (one_row and _SPLIT_GEMV_MISCOMPILED)
 
 
 def _gemv_launch(x1, packed, ggml_type, out, bias, N, K):
@@ -482,7 +497,7 @@ def _gemv_launch(x1, packed, ggml_type, out, bias, N, K):
     _tk.gemv_kernel[grid](
         x1, packed, out, x1 if bias is None else bias, _table(x1.device), N, K, ggml_row_bytes(ggml_type, K),
         TYPE = ggml_type, QK = qk, BS = bs, HAS_BIAS = bias is not None,
-        BLOCK_N = BLOCK_N, NB = NB, SPLIT = _gemv_split(ggml_type), num_warps = 4,
+        BLOCK_N = BLOCK_N, NB = NB, SPLIT = _gemv_split(ggml_type, one_row = True), num_warps = 4,
         enable_fp_fusion = True,
     )
     return out
