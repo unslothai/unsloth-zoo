@@ -14,10 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Qwen4 QSA: the chunked top-k indexer must not pin the compiled attention to one sequence length.
-
-Packed GRPO rows change length every step. Tracing the row-block loop specialized the length, so the compiled
-attention recompiled (about 10 s each) for every new packed length."""
 import os
 
 import pytest
@@ -40,7 +36,7 @@ def _select_topk_indices(scores, budget):
 def _inputs(seq, generator):
     q = torch.randn(1, seq, 2, HEAD_DIM, generator = generator)
     k = torch.randn(1, -(-seq // GROUP), HEAD_DIM, generator = generator)
-    # Two packed documents: the cumulative counts jump at the second document's start.
+    # Two packed documents: cumulative counts jump at the second one's start.
     split = seq // 3
     counts = torch.cat([torch.arange(split + 1), torch.arange(split + 2, seq + 2)])[None]
     return q, k, counts
@@ -66,13 +62,11 @@ def test_chunked_indexer_keeps_sequence_length_dynamic():
         assert torch.equal(compiled(q, k, counts), _attention(q, k, counts))
         frames.append(counter.frame_count)
     torch._dynamo.reset()
-    # The first length compiles; every later packed length reuses it.
     assert frames[1:] == [frames[0]] * 3, frames
 
 
 @pytest.mark.parametrize("seq", [63, 64, 65, 200])
 def test_chunked_indexer_matches_one_block(seq):
-    # Row blocks give the same indices as scoring every query row at once.
     q, k, counts = _inputs(seq, torch.Generator().manual_seed(seq))
     chunked = zoo._qsa_topk_select_rows(q, k, counts, BUDGET, GROUP, HEAD_DIM, ROWS, _select_topk_indices)
     whole = zoo._qsa_topk_select_rows(q, k, counts, BUDGET, GROUP, HEAD_DIM, seq, _select_topk_indices)
