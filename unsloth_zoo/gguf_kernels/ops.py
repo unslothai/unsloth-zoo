@@ -477,6 +477,9 @@ def _split_gemv_miscompiled():
 
 
 _SPLIT_GEMV_MISCOMPILED = _HAS_TRITON and _split_gemv_miscompiled()
+# Only these formats come out wrong split on Triton < 3.7 (T4 on 3.4 / 3.5 / 3.6, L4 on 3.6). The other K-quants,
+# IQ and FP formats stay right split, and flat would cost them one-row GEMV time (L4: Q4_K 1.41x, Q6_K 1.18x).
+_SPLIT_GEMV_MISCOMPILED_TYPES = frozenset((T.Q4_0, T.Q4_1, T.Q8_0, T.Q2_K, T.Q3_K, T.TQ2_0))
 
 
 def _gemv_split(ggml_type, one_row = False):
@@ -486,7 +489,7 @@ def _gemv_split(ggml_type, one_row = False):
     if is_rocm_torch(torch):
         return False
     # The multi-row GEMV is the reverse on Triton 3.6: right split, wrong flat.
-    return not (one_row and _SPLIT_GEMV_MISCOMPILED)
+    return not (one_row and _SPLIT_GEMV_MISCOMPILED and ggml_type in _SPLIT_GEMV_MISCOMPILED_TYPES)
 
 
 def _gemv_launch(x1, packed, ggml_type, out, bias, N, K):

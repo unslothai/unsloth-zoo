@@ -71,7 +71,15 @@ def _layouts(triton_version):
 
 def test_triton_36_one_row_gemv_is_flat():
     for name, seen in _layouts("3.6.0").items():
-        assert seen == {"gemv": False, "rows": True}, (name, seen)
+        if name in ("Q4_0", "Q8_0", "Q2_K"):
+            assert seen == {"gemv": False, "rows": True}, (name, seen)
+
+
+def test_triton_36_keeps_split_for_formats_it_compiles_right():
+    # Q4_K and IQ1_S are right split on Triton 3.6; flat only slows their decode.
+    for name, seen in _layouts("3.6.0").items():
+        if name in ("Q4_K", "IQ1_S"):
+            assert seen == {"gemv": True, "rows": True}, (name, seen)
 
 
 def test_newer_triton_keeps_split_gemv():
