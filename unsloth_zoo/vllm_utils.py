@@ -2554,7 +2554,7 @@ _DENSE_LORA_CAPABILITY = {}
 
 
 def _dense_lora_enabled(inputs, weights):
-    """True when the LoRA kernels can run as plain matmuls. Auto mode limits this to pre-Ampere cards (T4, V100), where vLLM's Triton kernels cost more than the base decode step."""
+    """Auto mode only takes the matmul path on pre-Ampere cards (T4, V100), where vLLM's Triton kernels cost more than the base decode step."""
     mode = os.environ.get("UNSLOTH_VLLM_DENSE_LORA", "auto").strip().lower()
     if mode in ("0", "false", "off", "no"): return False
     if not inputs.is_cuda or len(weights) == 0: return False
@@ -2623,7 +2623,7 @@ pass
 
 
 def patch_vllm_dense_single_lora():
-    """Swap vLLM's single-slot LoRA shrink/expand for matmuls. Always installed so the compiled graph does not depend on the card; the choice is made inside the op."""
+    """Always installed so the compiled graph does not depend on the card; the choice is made inside the op."""
     try:
         import vllm.lora.punica_wrapper.punica_gpu as punica_gpu
         from vllm.lora.ops.triton_ops import lora_shrink_op, lora_expand_op
@@ -2638,10 +2638,9 @@ def patch_vllm_dense_single_lora():
         expand_args = tuple(inspect.signature(original_expand).parameters)
     except (TypeError, ValueError):
         return
-    # Other vLLM signatures keep their own kernels.
     shrink_split_k = shrink_args == _DENSE_LORA_SHRINK_ARGS + ("split_k_reduction",)
     if (shrink_args != _DENSE_LORA_SHRINK_ARGS and not shrink_split_k) or expand_args != _DENSE_LORA_EXPAND_ARGS: return
-    # vLLM 0.16 passes num_active_loras as an int; the ops below take the later CPU tensor.
+    # vLLM 0.16 passes num_active_loras as an int; leave those builds unpatched.
     for fn in (original_shrink, original_expand):
         if inspect.signature(fn).parameters["num_active_loras"].annotation not in (torch.Tensor, "torch.Tensor"): return
     try:
