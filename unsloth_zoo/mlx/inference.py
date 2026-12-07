@@ -13561,6 +13561,74 @@ def exact_qsa_trim(model, *, _modules = None):
                     _QSA_TRIM_HELD.clear()
 
 
+# The ragged kernel refuses rows whose vector-attention plans differ; the fallback then gathers each pad group's K/V.
+_PADDED_ROW_LANGUAGE = "mlx_vlm.models.qwen3_5.language"
+_PADDED_ROW_CONTRACT = {_PADDED_ROW_LANGUAGE: {"_qwen3_5_left_padded_attention": "df12e7fbee9adf0e",
+                                               "_qwen3_5_ragged_decode_attention": "994d122636b02f49"}}
+_PADDED_ROW_LOCK = RLock()
+_PADDED_ROW_HELD = []  # [open scopes, language module, native, route]
+# Metal GPU shapes verified bitwise per row (CPU attention is unfused): past 32 query heads per KV head MLX may decode on its split kernel, whose
+# key blocks depend on the batch size, and head dims like 192 run unfused, batch-folded matmuls.
+_PADDED_ROW_MAX_GQA = 32
+_PADDED_ROW_HEAD_DIMS = (64, 96, 128, 256)
+
+
+def _padded_row_route(language, native, bindings):
+    def _qwen3_5_left_padded_attention(queries, keys, values, *, cache, scale, mask):
+        pads = getattr(cache, "_qwen3_5_decode_left_padding", None)
+        if (pads and mx.default_device() == mx.gpu and _bindings_intact(bindings) and not hasattr(cache, "bits")
+                and queries.ndim == keys.ndim == values.ndim == 4 and queries.shape[2] == 1
+                and len(pads) == queries.shape[0] and 0 <= min(pads) and 0 < max(pads) < keys.shape[2]
+                and keys.shape[1] and queries.shape[1] % keys.shape[1] == 0
+                and queries.shape[1] // keys.shape[1] <= _PADDED_ROW_MAX_GQA
+                and queries.shape[3] == keys.shape[3] == values.shape[3] in _PADDED_ROW_HEAD_DIMS
+                and len({language._qwen3_5_sdpa_vector_plan(keys.shape[2] - pad, queries.shape[1], keys.shape[1])
+                         for pad in pads}) > 1):
+            # The fallback's per-group call, one row at a time on a view of that row's keys.
+            sdpa = language.scaled_dot_product_attention
+            return mx.concatenate([sdpa(queries[i : i + 1], keys[i : i + 1, :, pad:], values[i : i + 1, :, pad:],
+                                        cache = None, scale = scale, mask = None)
+                                   for i, pad in enumerate(pads)], axis = 0)
+        return native(queries, keys, values, cache = cache, scale = scale, mask = mask)
+
+    _qwen3_5_left_padded_attention._unsloth_exact_route_of = native
+    return _qwen3_5_left_padded_attention
+
+
+@contextmanager
+def exact_padded_row_decode(model, *, _modules = None):
+    """Decode left-padded Qwen3.5 batches whose rows mlx-vlm's ragged kernel refuses one row at a time on a view of its
+    own keys, instead of gathering every pad group's K/V in each layer. Attention is per row, so each row's bits are
+    the fallback's. `_qwen3_5_left_padded_attention` is rebound process-wide while any scope is open.
+    `UNSLOTH_MLX_PADDED_ROW_DECODE=0` turns this off."""
+    entered = False
+    try:
+        with _PADDED_ROW_LOCK:
+            language = sys.modules.get(_PADDED_ROW_LANGUAGE)
+            layer = getattr(language, "Qwen3_5Attention", None)
+            if (os.environ.get("UNSLOTH_MLX_PADDED_ROW_DECODE", "1") != "0" and layer is not None
+                    and mx.metal.is_available()
+                    and any(isinstance(module, layer) for _, module in _fusion_modules(model, _modules))):
+                if not _PADDED_ROW_HELD and (bindings := _resolved_bindings(_PADDED_ROW_CONTRACT)) is not None:
+                    native = language._qwen3_5_left_padded_attention
+                    route = _padded_row_route(language, native, [b for b in bindings if b[2] is not native])
+                    language._qwen3_5_left_padded_attention = route
+                    _PADDED_ROW_HELD[:] = [0, language, native, route]
+                if _PADDED_ROW_HELD:
+                    _PADDED_ROW_HELD[0] += 1
+                    entered = True
+        yield model
+    finally:
+        with _PADDED_ROW_LOCK:
+            if entered:
+                _PADDED_ROW_HELD[0] -= 1
+                if not _PADDED_ROW_HELD[0]:
+                    _, language, native, route = _PADDED_ROW_HELD
+                    if vars(language).get("_qwen3_5_left_padded_attention") is route:
+                        language._qwen3_5_left_padded_attention = native
+                    _PADDED_ROW_HELD.clear()
+
+
 # MLX takes its depthwise kernel only without dilation, so a dilated depthwise convolution (the Qwen4-Exp
 # PLE short conv) runs as a grouped implicit GEMM with one group per channel.
 _DEPTHWISE_CONV_CONTRACT = {"mlx.nn.layers.convolution": {"Conv1d.__call__": "e6c4e02415104dd1"}}
@@ -13788,6 +13856,7 @@ INFERENCE_SCOPES = [
     InferenceScope(fused_decode_attention),
     InferenceScope(exact_ple_row_reads),
     InferenceScope(exact_qsa_trim),
+    InferenceScope(exact_padded_row_decode),
     InferenceScope(exact_dilated_depthwise_conv),
 ]
 
