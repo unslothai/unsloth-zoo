@@ -2578,7 +2578,8 @@ def _qwen4_fast_hc_plan(module):
     pf = _values_per_thread("affine", up.bits, False)
     step = pf * 2 if lr % (pf * 2) == 0 and up.group_size % (pf * 2) == 0 else pf
     out, threads = 64, 320
-    if lr % step or up.group_size % step or (g * streams) % out:
+    # The 4-row down launch has lr // 32 + inject tiles of 256 threads, which must also write every normed value.
+    if lr % step or up.group_size % step or (g * streams) % out or g > 256 * (lr // 32 + inject):
         return None
     pieces = lr // step
     if pieces * (out + 1) * 4 + lr * 2 + out * 4 > 32768:

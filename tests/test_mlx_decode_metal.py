@@ -2075,9 +2075,9 @@ def test_fast_qwen4_hc_failed_probe_keeps_fallback(bad, monkeypatch):
 
 @_needs_qwen4
 @_needs_stream
-@pytest.mark.parametrize("kind", ["training", "dtype", "layout", "g_align", "lr_align", "quant", "scope", "tgp"])
+@pytest.mark.parametrize("kind", ["training", "dtype", "layout", "g_align", "lr_align", "quant", "scope", "tgp", "tiles"])
 def test_fast_qwen4_hc_rejects_unsupported_plans(monkeypatch, kind):
-    module = _stream_read(hidden_size = 1280 if kind == "g_align" else 2560, lowrank = 960 if kind == "tgp" else 320, down = (8, 64) if kind == "tgp" else (4, 32)); modules = [("hc", module)]
+    module = _stream_read(hidden_size = 1280 if kind == "g_align" else 2560, lowrank = {"tgp": 960, "tiles": 192}.get(kind, 320), down = (8, 64) if kind == "tgp" else (4, 32)); modules = [("hc", module)]
     with decode.fused_qwen4_decode(module, _modules = modules):
         if kind == "training": module.train()
         if kind == "dtype": vars(module)["_unsloth_qwen4_decode_plan"] = module._unsloth_qwen4_decode_plan._replace(dtype = mx.float16)
@@ -2088,6 +2088,7 @@ def test_fast_qwen4_hc_rejects_unsupported_plans(monkeypatch, kind):
             u = module.input_mix_weight_up; u.weight, u.scales, u.biases = mx.zeros((10240, 41), mx.uint32), mx.zeros((10240, 10), mx.bfloat16), mx.zeros((10240, 10), mx.bfloat16)
         if kind == "quant": module.input_mix_weight_up.group_size = 64
         if kind == "scope": vars(module).pop("_unsloth_qwen4_decode_plan")
+        if kind == "tiles": assert module._unsloth_qwen4_decode_plan.bounded is not None
         assert decode._qwen4_fast_hc_plan(module) is None
 
 
