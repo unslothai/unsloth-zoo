@@ -11228,6 +11228,10 @@ class FastMLXModel:
                     "Train the language tower only, or use use_dora=False."
                 )
 
+        # Fast Verify's packed projections are not LoRA bases: wrap the stock layouts.
+        repack = sys.modules.get(f"{__package__}.repack")
+        if repack is not None:
+            repack.restore_model(model)
         if is_vlm:
             # Decide, and refuse, before anything is modified.
             _vlm_group_lora(
