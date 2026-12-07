@@ -101,8 +101,8 @@ def test_placeholders_masked_to_neg_inf_on_every_request():
     llm.llm_engine.engine_core.add_request(_Request(_Params({3: 2.0})))
     bias = llm.llm_engine.engine_core.seen[0].sampling_params.logit_bias
     assert bias == {3: 2.0, IMAGE: float("-inf"), VIDEO: float("-inf")}
-    # GRPO support scoring (_grpo_engine_excluded_ids) reads this record.
     assert llm._unsloth_padded_vocab_bias == ((IMAGE, VIDEO), float("-inf"))
+    assert llm._unsloth_placeholder_ids == (IMAGE, VIDEO)
 
 
 def test_placeholders_masked_in_compute_logits_under_speculative_decoding():

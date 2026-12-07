@@ -6769,7 +6769,11 @@ def _suppress_vllm_unsampleable_ids(llm, config, speculative = False):
     if not padded_ids and not placeholder_ids:
         return llm
     try:
-        return suppress_vllm_padded_vocab(llm, list(padded_ids) + placeholder_ids, speculative = speculative)
+        llm = suppress_vllm_padded_vocab(llm, list(padded_ids) + placeholder_ids, speculative = speculative)
+        if placeholder_ids:
+            # GRPO keeps the fused full-vocabulary scorer when these are the only masked ids.
+            llm._unsloth_placeholder_ids = tuple(placeholder_ids)
+        return llm
     except RuntimeError:
         if padded_ids:
             raise
