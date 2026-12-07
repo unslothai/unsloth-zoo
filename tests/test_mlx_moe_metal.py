@@ -1580,6 +1580,22 @@ def test_verify_blocks_run_their_routed_experts_on_the_decode_kernels_bitwise(mo
         _identical(verifier._feed_forward(block, xs[0]), native()._feed_forward(block, xs[0]))
 
 
+def test_verify_blocks_leave_unnormalized_top_k_routing_to_mlx_vlm(monkeypatch):
+    from mlx_vlm.models.qwen3_5.speculative_verifier import Qwen3_5BatchInvariantForward as native
+    x = mx.random.normal((1, 5, 512)).astype(mx.bfloat16)
+    verifier = fusion._exact_verify_class(native, "qwen3_5", *(vars(native).get(name) for name in fusion._VERIFY_METHODS))()
+    monkeypatch.setattr(fusion, "_VERIFY_VERDICTS", {})
+    monkeypatch.setattr(fusion._VERIFY_STATE, "serving", True, raising = False)
+    # A normalized block of the same geometry admits the routed path first; its verdict must not carry over.
+    for normalize in (True, False):
+        block = _expert_block(vlm_qwen, (8, "affine", 64), mx.bfloat16)
+        block.norm_topk_prob = normalize
+        with fusion.fused_moe_routed_experts(block):
+            for _ in range(2):
+                _identical(verifier._feed_forward(block, x), native()._feed_forward(block, x))
+    assert fusion._VERIFY_VERDICTS and all(fusion._VERIFY_VERDICTS.values())
+
+
 def _fold_block(native, bits, group_size, dtype = mx.bfloat16):
     block = _expert_block(native, (bits, "affine", group_size), dtype)
     # the shared expert quantized as the routes are

@@ -1947,6 +1947,9 @@ def _slice_takes_triton(inputs, weight, plan):
     if _triton_grouped_mm_layout_declines(inputs.device, weight) and not torch.compiler.is_compiling() \
             and not _cuda_capturing(inputs.device):
         return False
+    if torch.compiler.is_compiling():
+        # The self-check launches kernels and syncs: evaluate it outside the trace.
+        return _triton_grouped_self_check_passed(inputs.device.type, inputs.device.index)
     from unsloth_zoo.temporary_patches import moe_grouped_fp16 as mg
     return mg.triton_grouped_available(inputs.device)
 
@@ -2001,7 +2004,8 @@ def _slice_reads_views(inputs, weight, plan):
     # Views match the copy's bits only on Triton and the sm90/sm100 grouped GEMMs (behind the view probe); a per-expert
     # cuBLAS loop differs since a transposed operand takes another kernel (T4 fp16 K 5760: 3x max error).
     if _slice_takes_triton(inputs, weight, plan):
-        return True
+        # Traced, a ROCm layout decline passes the gate but the op body loops: copy, as eager does.
+        return not (torch.compiler.is_compiling() and _triton_grouped_mm_layout_declines(inputs.device, weight))
     device = inputs.device
     if device.type != "cuda" or is_rocm_torch(torch):
         return False

@@ -24,6 +24,7 @@ import ast
 import functools
 import copy
 import hashlib
+import importlib.util
 import inspect
 import itertools
 import json
@@ -38,7 +39,7 @@ import textwrap
 from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 from threading import RLock, local
-from types import FunctionType, ModuleType
+from types import FunctionType, MethodType, ModuleType
 from typing import Callable, NamedTuple
 from weakref import ref
 
@@ -7369,6 +7370,19 @@ def int8_prefill_available(model):
                                     for module in modules.values()))
 
 
+def _module_path(name):
+    name = name.removeprefix("language_model.")
+    return "model." + name[len("model.language_model."):] if name.startswith("model.language_model.") else name
+
+
+def _layer_quantization(quantization):
+    paths = {}
+    for key, value in quantization.items():
+        if isinstance(value, (dict, bool)):
+            paths.setdefault(_module_path(key), value)
+    return lambda prefix: quantization[prefix] if prefix in quantization else paths.get(_module_path(prefix), quantization)
+
+
 def int8_prefill_checkpoint_available(model_dir):
     """`int8_prefill_available` for the directory of a downloaded MLX checkpoint, judged from its
     config.json and safetensors headers without loading it: reason "not_downloaded" when either is
@@ -7381,6 +7395,7 @@ def int8_prefill_checkpoint_available(model_dir):
     if not (model_dir / "config.json").is_file() or not shards:
         return Int8PrefillStatus(False, "not_downloaded", 0)
     quantization = json.loads((model_dir / "config.json").read_text()).get("quantization") or {}
+    layer_quantization = _layer_quantization(quantization)
     tensors = {}
     for shard in shards:
         with open(shard, "rb") as file:
@@ -7391,10 +7406,7 @@ def int8_prefill_checkpoint_available(model_dir):
             continue
         prefix = name.removesuffix(".scales")
         weight = tensors.get(f"{prefix}.weight")
-        # Per-layer settings are keyed by module path, which mlx-vlm also matches without "language_model.",
-        # and what they leave out takes MLX's defaults rather than the checkpoint-wide setting.
-        layer = next((quantization[key] for key in (prefix, prefix.removeprefix("language_model."))
-                      if key in quantization), quantization)
+        layer = layer_quantization(prefix)
         if weight is None or not isinstance(layer, dict) or scales["dtype"] not in ("BF16", "F16"):
             continue
         bits, shape = layer.get("bits", 4), weight["shape"]
@@ -8063,8 +8075,8 @@ _EXACT_VERIFY_CONTRACT = {
         "Qwen3_5BatchInvariantForward._linears": "1f44efb5714938af",
         "Qwen3_5BatchInvariantForward._layer": "f3f59ff9d0b68a50",
         "Qwen3_5BatchInvariantForward._model": "142df8a42c27c4f7",
-        # 0.7.5 stops the gradient on the routed indices, which inference never reads.
-        "Qwen3_5BatchInvariantForward._feed_forward": ("d1c424074fbf0c21", "b04b66c926777a23"),
+        # 0.7.5 stops the gradient on routed indices; the third hash honours norm_topk_prob.
+        "Qwen3_5BatchInvariantForward._feed_forward": ("d1c424074fbf0c21", "b04b66c926777a23", "ef3a6fe5803fffed"),
         "Qwen3_5BatchInvariantForward._switch_glu": "6aa1f4defb45f54a",
         "_target_verify_linear": "190517e318ba4d7b",
         # 0.7.9 also batches NVFP4 scaled linears, which are not affine, so the slices never take them.
@@ -10519,6 +10531,7 @@ def _exact_verify_class(base, name, *cache_key):
         projections = [getattr(mlp, name, None) for name in ("gate_proj", "up_proj", "down_proj")]
         # The routed object refuses projections it was not built for; only quantized, frozen ones reach it.
         if (experts is None or x.ndim != 3 or not getattr(_VERIFY_STATE, "serving", False)
+                or not getattr(feed_forward, "norm_topk_prob", True)
                 or any(getattr(p, "bits", None) is None or p.trainable_parameters() for p in projections)):
             return base._feed_forward(self, feed_forward, x)
 
@@ -11587,6 +11600,16 @@ def fast_verify_available(model):
     return _fast_verify_status(len(_lane_coverage(model, None)[3]))
 
 
+# Found on disk: importing mlx_vlm has side effects.
+_QWEN4_EXP_LANGUAGE_TYPES = ("qwen4", "qwen4_text", "qwen4_moe_text")
+
+
+def _mlx_vlm_ships(model_type) -> bool:
+    spec = importlib.util.find_spec("mlx_vlm")
+    roots = (spec.submodule_search_locations or ()) if spec is not None else ()
+    return any(Path(root, "models", model_type, "__init__.py").is_file() for root in roots)
+
+
 def fast_verify_checkpoint_available(model_dir):
     """`fast_verify_available` for the directory of a downloaded MLX checkpoint, judged from its config.json and
     safetensors headers without loading it: reason "not_downloaded" when either is missing."""
@@ -11597,11 +11620,16 @@ def fast_verify_checkpoint_available(model_dir):
     if not (model_dir / "config.json").is_file() or not shards:
         return FastVerifyStatus(False, "not_downloaded", 0)
     config = json.loads((model_dir / "config.json").read_text())
-    model_type = str(config.get("model_type"))
-    family = SPECULATIVE_FAMILIES.get(model_type.removesuffix("_moe"))
+    from .utils import MLX_VLM_FAMILY_ALIASES
+
+    model_type = str(config.get("model_type")).lower()
+    family = SPECULATIVE_FAMILIES.get(MLX_VLM_FAMILY_ALIASES.get(model_type, model_type).removesuffix("_moe"))
+    if model_type in _QWEN4_EXP_LANGUAGE_TYPES and _mlx_vlm_ships(model_type):
+        family = SPECULATIVE_FAMILIES.get("qwen4_exp")
     if (family is None or "lanes" not in family.capabilities) and model_type not in LANE_FAMILIES:
         return FastVerifyStatus(False, "no_eligible_projections", 0)
     quantization = config.get("quantization") or {}
+    layer_quantization = _layer_quantization(quantization)
     tensors = {}
     for shard in shards:
         with open(shard, "rb") as file:
@@ -11612,8 +11640,7 @@ def fast_verify_checkpoint_available(model_dir):
         weight = tensors.get(f"{prefix}.weight")
         if prefix == name or weight is None or f"{prefix}.biases" not in tensors or len(weight["shape"]) != 2:
             continue
-        layer = next((quantization[key] for key in (prefix, prefix.removeprefix("language_model."))
-                      if key in quantization), quantization)
+        layer = layer_quantization(prefix)
         if isinstance(layer, dict):
             bits = layer.get("bits", 4)
             projections += matmul.lane_qmm_supported(weight["shape"][0], weight["shape"][1] * 32 // bits,
@@ -13265,7 +13292,7 @@ def fast_qsa_prefill(model, *, _modules = None):
 # read with concurrent preads instead, which release the GIL, and handed to the unchanged gather in place of the
 # memory map reads it would make.
 _PLE_STORAGE = "mlx_vlm.models.qwen4_exp.ple_storage"
-_PLE_READ_CONTRACT = {_PLE_STORAGE: {"QuantizedMMapNGramEmbedding._read_rows": "4a31310895b56550"}}
+_PLE_READ_CONTRACT = {_PLE_STORAGE: {"QuantizedMMapNGramEmbedding._read_rows": ("4a31310895b56550", "41bd6ac6c98520c9")}}
 _PLE_READ_LOCK = RLock()
 _PLE_READ_CLASSES = {}
 _PLE_PENDING = local()  # this thread's reads for the gather it is running
@@ -13605,6 +13632,16 @@ _PADDED_ROW_HELD = []  # [open scopes, language module, native, route]
 # key blocks depend on the batch size, and head dims like 192 run unfused, batch-folded matmuls.
 _PADDED_ROW_MAX_GQA = 32
 _PADDED_ROW_HEAD_DIMS = (64, 96, 128, 256)
+# Per-row stock attention beats the ragged kernel only once the shared two-pass plan splits keys this finely.
+_PADDED_ROW_SHARED_BLOCKS = 256
+_PADDED_ROW_VERDICTS = {}
+
+
+def _stock_follows_ragged_plan(queries, keys, values):
+    # Measured at head dim 256 up to GQA 8, where MLX 0.32.5 decodes on its generic vector kernel (never the
+    # GQA-specialised one) with the planner's blocks, unless MLX_SDPA_BLOCKS forces them.
+    return (keys.shape[3] == values.shape[3] == 256 and queries.shape[1] <= 8 * keys.shape[1]
+            and attention.mlx_setting("MLX_SDPA_BLOCKS", 0) <= 0)
 
 
 def _padded_row_route(language, native, bindings):
@@ -13615,14 +13652,39 @@ def _padded_row_route(language, native, bindings):
                 and len(pads) == queries.shape[0] and 0 <= min(pads) and 0 < max(pads) < keys.shape[2]
                 and keys.shape[1] and queries.shape[1] % keys.shape[1] == 0
                 and queries.shape[1] // keys.shape[1] <= _PADDED_ROW_MAX_GQA
-                and queries.shape[3] == keys.shape[3] == values.shape[3] in _PADDED_ROW_HEAD_DIMS
-                and len({language._qwen3_5_sdpa_vector_plan(keys.shape[2] - pad, queries.shape[1], keys.shape[1])
-                         for pad in pads}) > 1):
-            # The fallback's per-group call, one row at a time on a view of that row's keys.
-            sdpa = language.scaled_dot_product_attention
-            return mx.concatenate([sdpa(queries[i : i + 1], keys[i : i + 1, :, pad:], values[i : i + 1, :, pad:],
-                                        cache = None, scale = scale, mask = None)
-                                   for i, pad in enumerate(pads)], axis = 0)
+                and queries.shape[3] == keys.shape[3] == values.shape[3] in _PADDED_ROW_HEAD_DIMS):
+            plans = {language._qwen3_5_sdpa_vector_plan(keys.shape[2] - pad, queries.shape[1], keys.shape[1])
+                     for pad in pads}
+            (_, blocks), *rest = plans
+            # The ragged kernel serves a shared plan natively; it is a separate kernel, so check bits once per shape.
+            key = (queries.dtype, keys.dtype, values.dtype, float(scale), queries.shape[1], keys.shape[1],
+                   keys.shape[3], values.shape[3], blocks)
+            if rest or (blocks >= _PADDED_ROW_SHARED_BLOCKS and _PADDED_ROW_VERDICTS.get(key) is not False
+                        and _stock_follows_ragged_plan(queries, keys, values)):
+                # The fallback's per-group call, one row at a time on a view of that row's keys.
+                sdpa = language.scaled_dot_product_attention
+                out = mx.concatenate([sdpa(queries[i : i + 1], keys[i : i + 1, :, pad:], values[i : i + 1, :, pad:],
+                                           cache = None, scale = scale, mask = None)
+                                      for i, pad in enumerate(pads)], axis = 0)
+                if rest or _PADDED_ROW_VERDICTS.get(key):
+                    return out
+                stock = native(queries, keys, values, cache = cache, scale = scale, mask = mask)
+                with _PADDED_ROW_LOCK:
+                    _staged_ready()
+                    try:
+                        verdict = _settled(stock is not None and mx.array_equal(
+                            out.view(mx.uint8), stock.view(mx.uint8)).item())
+                    except (RuntimeError, ValueError) as error:
+                        # Deferred evaluation (e.g. under mx.compile) compared nothing: leave the key unchecked.
+                        _unless_failed_buffer(error)
+                        return stock
+                    # A concurrent first use may have found a mismatch already; never let a match undo it.
+                    _PADDED_ROW_VERDICTS[key] = verdict and _PADDED_ROW_VERDICTS.get(key, True)
+                if verdict:
+                    return out
+                logger.warning("per-row Qwen3.5 decode attention differs from mlx-vlm's ragged kernel for %s; "
+                               "keeping the ragged kernel", key)
+                return stock
         return native(queries, keys, values, cache = cache, scale = scale, mask = mask)
 
     _qwen3_5_left_padded_attention._unsloth_exact_route_of = native
@@ -13633,7 +13695,8 @@ def _padded_row_route(language, native, bindings):
 def exact_padded_row_decode(model, *, _modules = None):
     """Decode left-padded Qwen3.5 batches whose rows mlx-vlm's ragged kernel refuses one row at a time on a view of its
     own keys, instead of gathering every pad group's K/V in each layer. Attention is per row, so each row's bits are
-    the fallback's. `_qwen3_5_left_padded_attention` is rebound process-wide while any scope is open.
+    the fallback's. Long-context batches the ragged kernel serves go per row too, once a first-use check per shape and
+    plan finds the bits equal. `_qwen3_5_left_padded_attention` is rebound process-wide while any scope is open.
     `UNSLOTH_MLX_PADDED_ROW_DECODE=0` turns this off."""
     entered = False
     try:
@@ -13741,6 +13804,206 @@ def _depthwise_conv_eligible(module):
             and weight.ndim == 3 and weight.shape[2] == 1 and weight.dtype in _DEPTHWISE_CONV_DTYPES
             and module.groups == weight.shape[0] and module.stride == 1 and module.padding == 0
             and module.dilation > 1)
+
+
+_CONV_TAIL_CALLS = {
+    # Shared fixed-window cache helper (static and dynamic convolution).
+    "ecc3b07b348927fc": True,
+    "a8dcaa8e79bb6664": True,
+    # Projected B*x written directly to slot zero.
+    "985417297261ab58": False,
+}
+_CONV_TAIL_LOCK = RLock()
+_CONV_TAIL_OWNERS = {}
+
+
+class _ConvTailOwner:
+    __slots__ = ("module", "patched", "count")
+
+    def __init__(self, module, patched):
+        self.module = module
+        self.patched = patched
+        self.count = 0
+
+
+@functools.cache
+def _conv_tail_writer(original, shared):
+    tree = copy.deepcopy(_function_ast(original))
+    tree.args.args.insert(0, ast.arg(arg = "write_tail"))
+    if shared:
+        # Only the wide path calls the updater at the top level.
+        call = next(stmt.value for stmt in tree.body if isinstance(stmt, ast.Expr)
+                    and isinstance(stmt.value, ast.Call) and _source_expression(stmt.value.func) == "_update_conv_cache")
+        call.args[:0] = [call.func, ast.Name(id = "self", ctx = ast.Load())]
+        call.func = ast.Name(id = "write_tail", ctx = ast.Load())
+    else:
+        lengths = next(node for node in ast.walk(tree) if isinstance(node, ast.If)
+                       and _source_expression(node.test) == "cache.lengths is not None")
+        store = lengths.orelse[0]
+        compact = ast.parse("write_tail(self, tail, x)", mode = "eval").body
+        compact.args[1] = store.value
+        store.value = compact
+    return _function_from_ast(original, tree)
+
+
+@functools.cache
+def _conv_tail_update(original):
+    tree = copy.deepcopy(_function_ast(original))
+    tree.args.args[:0] = [ast.arg(arg = "compact"), ast.arg(arg = "layer")]
+    tree.body[-1].value = ast.parse("final if speculating or mask is not None else compact(layer, final, inputs)",
+                                    mode = "eval").body
+    return _function_from_ast(original, tree)
+
+
+def _conv_tail_class(base):
+    call = base.__call__
+    if not isinstance(call, FunctionType) or hasattr(call, "__wrapped__"):
+        return None
+    try:
+        shared = _CONV_TAIL_CALLS.get(_ast_fingerprint(call))
+    except (OSError, TypeError, SyntaxError):
+        return None
+    if shared is None:
+        return None
+    namespace = call.__globals__
+    cache_type = namespace.get("ArraysCache")
+    if not isinstance(cache_type, type):
+        return None
+    name = base.__name__ + ".__call__"
+    functions = {name: _ast_fingerprint(call), base.__name__: None, "ArraysCache": None}
+    if shared:
+        functions.update(_update_conv_cache = "211b874807bacf2b", _next_conv_state = "74c90e905196ad79")
+    else:
+        functions[base.__name__ + "._convolve_projected"] = "01cc6077d4f8c6e9"
+    contract = {
+        call.__module__: functions,
+        cache_type.__module__: {
+            cache_type.__name__ + ".__getitem__": "9a891bb550d96dd2",
+            cache_type.__name__ + ".__setitem__": "b78c7b6d0b6aa031",
+        },
+    }
+    if not shared:
+        contract[cache_type.__module__][cache_type.__name__ + ".advance"] = "f636f00bee827a1f"
+    bindings = _resolved_bindings(contract, report = False)
+    if (not bindings or namespace.get("mx") is not mx
+            or getattr(sys.modules.get(call.__module__), base.__name__, None) is not base
+            or (shared and namespace["_update_conv_cache"].__globals__ is not namespace)):
+        return None
+    method = "__call__" if shared else "_convolve_projected"
+    original = getattr(base, method)
+    adapted = _conv_tail_writer(original, shared)
+    params = tuple(inspect.signature(original).parameters)[1:]
+    cache_arg, mask_arg = params.index("cache"), params.index("mask")
+
+    if shared:
+        update = namespace["_update_conv_cache"]
+        adapted_update = _conv_tail_update(update)
+
+    def owns(self):
+        owner = _CONV_TAIL_OWNERS.get(id(self))
+        return (owner is not None and owner.module is self and type(self) is patched and owner.patched is patched
+                and os.environ.get("UNSLOTH_MLX_COMPACT_CONV_STATE", "1") != "0")
+
+    def dispatch(self, native, *args, **kwargs):
+        if not owns(self):
+            return native(*args, **kwargs)
+        x = args[0] if args else kwargs[params[0]]
+        if x.ndim != 3 or x.shape[1] <= 8 or self.training or not _bindings_intact(bindings):
+            return native(*args, **kwargs)
+        cache = args[cache_arg] if len(args) > cache_arg else kwargs.get("cache")
+        mask = args[mask_arg] if len(args) > mask_arg else kwargs.get("mask")
+        if (type(cache) is not cache_type or mask is not None or cache.lengths is not None
+                or getattr(cache, "is_speculating", False)):
+            return native(*args, **kwargs)
+        if not shared and (args[3] is not None or "advance" in vars(cache)):
+            return native(*args, **kwargs)
+        return adapted(write_tail, self, *args, **kwargs)
+
+    def compact(self, tail, inputs):
+        if type(tail) is not mx.array or tail.ndim != 3:
+            return tail
+        width = tail.shape[1]
+        if (0 < width < inputs.shape[1] and tail.shape == (inputs.shape[0], width, inputs.shape[2])
+                and tail.dtype == (mx.float32 if shared else mx.bfloat16)
+                and inputs.size * tail.itemsize > 16384):
+            with _CONV_TAIL_LOCK:
+                if owns(self) and _bindings_intact(bindings):
+                    return mx.take(tail, mx.arange(width), axis = 1)
+        return tail
+
+    def write_shared(native, self, cache, index, state, inputs, mask):
+        if native is not update:
+            return native(cache, index, state, inputs, mask)
+        return adapted_update(compact, self, cache, index, state, inputs, mask)
+
+    write_tail = write_shared if shared else compact
+
+    def select(self, native):
+        if (type(native) is MethodType and native.__func__ is original and native.__self__ is self
+                and owns(self)):
+            return functools.partial(dispatch, self, native)
+        return native
+
+    def projected_call(self, native, x, mask = None, cache = None, gdn_sink = None):
+        if not owns(self):
+            return native(x, mask, cache, gdn_sink)
+        projected = self.in_proj(x)
+        return self.out_proj(select(self, self._convolve_projected)(projected, mask, cache, gdn_sink))
+
+    class BoundWrapper:
+        def __get__(self, instance, owner):
+            if instance is None:
+                return super(patched, owner).__call__
+            native = super(patched, instance).__call__
+            if shared:
+                return select(instance, native)
+            if (type(native) is MethodType and native.__func__ is call and native.__self__ is instance
+                    and owns(instance)):
+                return functools.partial(projected_call, instance, native)
+            return native
+
+    patched = type("_CompactConvState", (base,), {"__call__": BoundWrapper()})
+    return patched
+
+
+@contextmanager
+def compact_conv_state(model, *, _modules = None):
+    """Give oversized causal-convolution tails their own storage during inference."""
+    if (os.environ.get("UNSLOTH_MLX_COMPACT_CONV_STATE", "1") == "0" or not mx.metal.is_available()
+            or mx.default_device() != mx.gpu or getattr(model, "_unsloth_mlx_distributed_parallel_mode", None)):
+        yield model
+        return
+    changed, classes = [], {}
+    try:
+        with _CONV_TAIL_LOCK:
+            for _, module in _fusion_modules(model, _modules):
+                if not isinstance(module, nn.Module) or module.training:
+                    continue
+                owner = _CONV_TAIL_OWNERS.get(id(module))
+                if owner is None:
+                    if not (hasattr(module, "conv_idx") or hasattr(module, "L_cache")):
+                        continue
+                    base = type(module)
+                    if base not in classes:
+                        classes[base] = _conv_tail_class(base)
+                    patched = classes[base]
+                    if patched is None:
+                        continue
+                    owner = _ConvTailOwner(module, patched)
+                    module.__class__ = patched
+                    _CONV_TAIL_OWNERS[id(module)] = owner
+                if type(module) is owner.patched:
+                    owner.count += 1
+                    changed.append((module, owner))
+        yield model
+    finally:
+        with _CONV_TAIL_LOCK:
+            for module, owner in reversed(changed):
+                owner.count -= 1
+                if owner.count == 0:
+                    if type(module) is owner.patched:
+                        module.__class__ = owner.patched.__base__
+                    del _CONV_TAIL_OWNERS[id(module)]
 
 
 @contextmanager
@@ -13892,6 +14155,7 @@ INFERENCE_SCOPES = [
     InferenceScope(exact_qsa_trim),
     InferenceScope(exact_padded_row_decode),
     InferenceScope(exact_dilated_depthwise_conv),
+    InferenceScope(compact_conv_state),
 ]
 
 
