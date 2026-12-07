@@ -10745,7 +10745,21 @@ def _merged_rollout_lora_fallback(request, reason):
     )
     if LORA_REQUEST_ID is None: LORA_REQUEST_ID = 1
     with torch.inference_mode():
-        return _build_lora_request(model, request.save_directory, True, LORA_REQUEST_ID, reuse_gathered = True)
+        return _build_lora_request(
+            model, _merged_rollout_config_directory(request), True, LORA_REQUEST_ID, reuse_gathered = True,
+        )
+pass
+
+
+def _merged_rollout_config_directory(request):
+    # Never the load_lora(path) folder: it may be read-only, and a rewrite changes the stamp the request is keyed on.
+    # All Unsloth Zoo code licensed under LGPLv3
+    global _SAVED_ADAPTER_CONFIG_DIRECTORY
+    if not isinstance(request, _SavedAdapterMergedRequest): return request.save_directory
+    if _SAVED_ADAPTER_CONFIG_DIRECTORY is None:
+        import tempfile
+        _SAVED_ADAPTER_CONFIG_DIRECTORY = tempfile.mkdtemp(prefix = "unsloth_saved_adapter_config_")
+    return _SAVED_ADAPTER_CONFIG_DIRECTORY
 pass
 
 
@@ -10762,8 +10776,8 @@ def _merged_rollout_rest_request(request, scope = None):
         raise RuntimeError("Unsloth: the model behind this merged-rollout LoRA request was freed.")
     if LORA_REQUEST_ID is None: LORA_REQUEST_ID = 1
     with torch.inference_mode():
-        rest = _build_lora_request(model, request.save_directory, True, LORA_REQUEST_ID, exclude = state.folded,
-                                   reuse_gathered = True)
+        rest = _build_lora_request(model, _merged_rollout_config_directory(request), True, LORA_REQUEST_ID,
+                                   exclude = state.folded, reuse_gathered = True)
     if scope is not None: scope.requests[key] = rest
     return rest
 pass
@@ -10877,7 +10891,8 @@ def _merged_rollout_call(request, llm, call, cache_was_reset = False):
                 request, "the adapter or base weights changed and the model is no longer eligible"
             ))
         if fresh is not state:
-            return _merged_rollout_call(_MergedLoRARequest(fresh, request.save_directory), llm, call, cache_was_reset)
+            fresh_request = _MergedLoRARequest(fresh, _merged_rollout_config_directory(request))
+            return _merged_rollout_call(fresh_request, llm, call, cache_was_reset)
     pass
     if not cache_was_reset and not _reset_merged_rollout_prefix_cache(llm):
         return call(_merged_rollout_lora_fallback(request, "vLLM did not reset its prefix cache before the fold"))
@@ -10981,6 +10996,7 @@ pass
 # load_lora(path) of a folder holding exactly the live adapter is served from the fold instead of vLLM LoRA.
 # If the folder stamp or the adapter fingerprint changes before generate, the call falls back to a vLLM LoRA request.
 _SAVED_ADAPTER_MATCH = {}
+_SAVED_ADAPTER_CONFIG_DIRECTORY = None
 
 
 class _SavedAdapterMergedRequest(_MergedLoRARequest):
@@ -11064,8 +11080,8 @@ def _saved_adapter_merged_request(model, save_directory, lora_request_id):
     if stamp is None: return None
     # Same refusal the path request gives for an adapter above the engine's max_lora_rank.
     _check_lora_rank_fits(model, save_directory)
-    state = prepare_merged_rollout(model)
-    if state is None: return None
+    # Fold prepared only after the folder matches: another adapter's folder costs nothing.
+    if not _merged_rollout_enabled(): return None
     versions = _live_lora_versions(model)
     key = os.path.abspath(save_directory)
     cached = _SAVED_ADAPTER_MATCH.get(key)
@@ -11076,6 +11092,8 @@ def _saved_adapter_merged_request(model, save_directory, lora_request_id):
             match = _saved_adapter_matches_live(model, save_directory)
         _SAVED_ADAPTER_MATCH[key] = (stamp, versions, weakref.ref(model), match)
     if not match: return None
+    state = prepare_merged_rollout(model)
+    if state is None: return None
     return _SavedAdapterMergedRequest(state, save_directory, stamp, versions, lora_request_id)
 pass
 
