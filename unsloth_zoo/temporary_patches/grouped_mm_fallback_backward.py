@@ -16,12 +16,11 @@
 
 """Opaque backward for transformers' grouped_mm fallback op.
 
-transformers 5.5 to 5.23 wraps its per-expert grouped matmul loop in the custom op `transformers::grouped_mm_fallback`
-(used under torch.compile for non-bf16 weights, and eagerly on GPUs without grouped_mm such as T4), but registers a
-plain Python backward that loops over `offs.tolist()`. AOTAutograd traces that loop into the backward graph, so a
-fullgraph compile of a training step fails with GuardOnDataDependentSymNode (Eq(u0, 0)), and a non-fullgraph compile
-breaks the graph inside the block. Newer transformers moves the backward loop into its own custom op; this backports
-that by registering an opaque backward op and pointing the fallback op's autograd at it."""
+transformers 5.3 to 5.22 registers `transformers::grouped_mm_fallback` (used under torch.compile for non-bf16 weights,
+and eagerly on GPUs without grouped_mm such as T4) with a Python backward looping over `offs.tolist()`. AOTAutograd
+traces that loop, so a fullgraph training compile fails with GuardOnDataDependentSymNode (Eq(u0, 0)) and a
+non-fullgraph one silently runs the whole frame eagerly. transformers 5.23 moved the loop into its own custom op;
+this backports that."""
 
 import torch
 
@@ -83,7 +82,7 @@ def patch_transformers_grouped_mm_fallback_backward():
     if not _has_op("transformers", "grouped_mm_fallback"):
         return False  # transformers without the fallback op
     if _has_op("transformers", "grouped_mm_fallback_backward"):
-        return False  # transformers >= 5.24 already has an opaque backward
+        return False  # transformers >= 5.23 already has an opaque backward
     try:
         if not _has_op("unsloth_zoo", "grouped_mm_fallback_backward"):
             torch.library.custom_op(

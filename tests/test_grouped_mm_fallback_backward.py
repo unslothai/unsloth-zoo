@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""transformers 5.5 to 5.23 registers `transformers::grouped_mm_fallback` with a Python backward that loops over
-`offs.tolist()`. Traced into a compiled backward it fails (GuardOnDataDependentSymNode) under fullgraph and breaks
-the graph otherwise. The patch gives the op an opaque backward; compiled training must then match eager."""
+"""transformers 5.3 to 5.22 registers `transformers::grouped_mm_fallback` with a Python backward looping over
+`offs.tolist()`: a compiled backward fails under fullgraph and falls back to eager otherwise. With the patch the
+backward is opaque and compiled training must match eager."""
 import pytest
 import torch
 
@@ -27,7 +27,6 @@ def _setup(ctx, inputs, output):
 
 
 def _python_backward(ctx, grad_output):
-    # transformers 5.18's backward: a Python loop over the offsets, traced by AOTAutograd.
     input, weight = ctx.saved_tensors
     grad_input, grad_weight = torch.zeros_like(input), torch.zeros_like(weight)
     start = 0
@@ -51,9 +50,9 @@ def fallback_op():
     except Exception:
         pass
     if _has("transformers", "grouped_mm_fallback_backward"):
-        pytest.skip("this transformers already has an opaque grouped_mm fallback backward")
+        pytest.skip(reason = "transformers >= 5.23 already ships an opaque grouped_mm fallback backward")
     if not _has("transformers", "grouped_mm_fallback"):
-        # Replica of the transformers 5.5 - 5.23 registration, for transformers versions without the op.
+        # Replica of the transformers 5.3 - 5.22 registration, for transformers without the op.
         torch.library.custom_op(
             "transformers::grouped_mm_fallback", _fwd_impl, mutates_args = (),
             schema = "(Tensor input, Tensor weight, Tensor offs) -> Tensor",
@@ -103,6 +102,9 @@ def test_compiled_backward_matches_eager(fallback_op, backend, fullgraph, dynami
             torch.testing.assert_close(b, a, rtol = 1e-5, atol = 1e-6)
     counters = torch._dynamo.utils.counters
     assert sum(counters["graph_break"].values()) == 0
+    # Unpatched, a non-fullgraph compile reports no graph break but compiles nothing (whole frame runs eagerly).
+    assert counters["stats"]["unique_graphs"] >= 1
+    assert counters["frames"]["total"] == counters["frames"]["ok"]
 
 
 def test_patch_points_backward_at_opaque_op(fallback_op):
