@@ -1563,6 +1563,35 @@ def test_detached_quantization_record_matches_a_kept_load(mode, override):
 
 
 
+def test_detached_quantization_record_skips_a_weight_its_module_reads():
+    from unsloth_zoo.mlx import loader
+
+    class _Speech(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.proj, self.out = nn.Linear(64, 64), nn.Linear(64, 64)
+
+        def __call__(self, x):
+            return self.out(x)[: self.proj.weight.shape[0]]
+
+    def build():
+        model = _ToyVLM()
+        model.tts = _Speech()
+        return model
+
+    spec = loader._MLXQuantizationSpec(enabled=True, bits=4, group_size=64, mode="affine")
+    kept, dropped = build(), build()
+    kept, _ = loader._apply_mlx_quantization(kept, {}, spec, is_vlm=True)
+    kept_map = {
+        path: entry for path, entry in loader._effective_mlx_quantization_map(kept).items() if path.startswith("tts")
+    }
+    detached = loader._detach_vision_modules(dropped)
+    loader._record_detached_quantization(dropped, detached, spec, None)
+    assert loader._settle_detached_vision(dropped, detached) > 0
+    assert list(kept_map) == ["tts.out"]
+    assert dropped._unsloth_released_quantization_map == kept_map
+
+
 @pytest.mark.parametrize("mode", ["affine", "nf4_dense"])
 @pytest.mark.parametrize("override", ["none", "selects"])
 def test_detached_quantization_record_matches_a_forced_requantize(mode, override):
@@ -4740,6 +4769,37 @@ def test_connectors_between_a_tower_and_the_decoder_are_not_quantized():
     # A text model's own layers of the same names are still quantized.
     text = mlx_loader._compose_mlx_quant_predicate(object(), mlx_loader._MLXQuantizationSpec(), is_vlm=False)
     assert all(text(path, object()) for path in kept)
+
+
+def test_a_linear_whose_weight_an_ancestor_reads_is_not_quantized():
+    import unsloth_zoo.mlx.loader as mlx_loader
+
+    class _Router(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.linear = nn.Linear(4, 2)
+
+        def __call__(self, x):
+            return x.astype(mx.float32) @ self.linear.weight.astype(mx.float32).T
+
+    class _Layer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.self_attn = _module_tree(q_proj=nn.Linear(4, 4), o_proj=nn.Linear(4, 4))
+            self.mlp = _module_tree(gate=_Router(), down_proj=nn.Linear(4, 4))
+
+        def __call__(self, x):
+            return x.astype(self.self_attn.o_proj.weight.dtype)
+
+    model = _module_tree(layers=[_Layer(), _Layer()])
+    for spec in (
+        mlx_loader._MLXQuantizationSpec(),
+        mlx_loader._MLXQuantizationSpec(quantize_embeddings=True),
+        mlx_loader._MLXQuantizationSpec(quantize_modules=("mlp", "self_attn")),
+    ):
+        predicate = mlx_loader._compose_mlx_quant_predicate(model, spec, is_vlm=False)
+        quantized = {path for path, module in model.named_modules() if isinstance(module, nn.Linear) and predicate(path, module)}
+        assert quantized == {f"layers.{i}.{leaf}" for i in (0, 1) for leaf in ("self_attn.q_proj", "mlp.down_proj")}, spec
 
 
 def _module_tree(base=nn.Module, **children):
