@@ -514,6 +514,7 @@ class _TileState:
         self.op_ok = False
         self.op_owner = None
         self.op_tensors = None
+        self.float_attrs = ()
 
     def __getstate__(self):
         # Weakrefs do not pickle; an unpickled copy is not registered, so it takes the per-tile route.
@@ -569,8 +570,45 @@ def _engine_contract(contract):
     return None if set(contract) <= {"rows", "rows_flat"} else contract
 
 
+def _float_attrs(module):
+    """(path, name, key) of each float attribute under module, or float value of a dict attribute (LoRA scaling)."""
+    out = []
+    for path, sub in module.named_modules():
+        for name, value in vars(sub).items():
+            if type(value) is float:
+                out.append((path, name, None))
+            elif type(value) is dict:
+                out.extend((path, name, k) for k, v in value.items() if type(k) is str and type(v) is float)
+    return tuple(out)
+pass
+
+
+def _realize_float_attrs(module, state):
+    """With dynamic=True Dynamo makes float module attributes SymFloats; first read inside a checkpointed tile, it
+    asserts (lift_tracked_freevar_to_input). Reading each once here puts it in the root graph. Names are collected at
+    install so the trace does not walk (and guard on) every attribute; a stale path (PEFT wrapped a submodule after
+    install) falls through base_layer, else is skipped."""
+    for path, name, key in getattr(state, "float_attrs", ()):
+        sub = module
+        for part in (path.split(".") if path else []) + [name]:
+            sub = _child(sub, part)
+        if key is not None:
+            sub = sub.get(key) if isinstance(sub, dict) else None
+        if isinstance(sub, float):
+            sub > 0
+pass
+
+
+def _child(obj, name):
+    value = getattr(obj, name, None)
+    return getattr(getattr(obj, "base_layer", None), name, None) if value is None else value
+pass
+
+
 def _run_tiled(module, state, x, n_tiles, compile_tile = False):
     contract = state.spec.output_contract
+    if _is_compiling() and not compile_tile:
+        _realize_float_attrs(module, state)
     lead = x.shape[:-1]
     x2 = x.reshape(-1, x.shape[-1])
     fn = functools.partial(_tile_fn, module, x.dim() >= 3, tuple(contract))
@@ -1033,6 +1071,7 @@ def _attach(module, spec, plan, budget_cache):
     budget = _budget(_device(module), budget_cache) if free_budget else 0.0
     state = d["_unsloth_tiling"] = _TileState(spec, plan, hidden, _infer_intermediate(module, hidden), nbytes, budget)
     state.in_widths = _input_widths(module)
+    state.float_attrs = _float_attrs(module)
     _random_verdict(module)
     state.op_ok = _op_eligible(module, spec, hidden) and _op_ready() and _op_uses_every_parameter(module, hidden)
     if state.op_ok:
