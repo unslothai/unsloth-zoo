@@ -82,9 +82,9 @@ def _experts(x, w_up, w_down, expert_ids, op):
 def test_compiled_backward_matches_eager(fallback_op, backend, fullgraph, dynamic):
     torch._dynamo.reset()
     torch.manual_seed(0)
-    E, H, I = 4, 8, 16
-    w_up = torch.randn(E, H, I, requires_grad = True)
-    w_down = torch.randn(E, I, H, requires_grad = True)
+    E, H, D = 4, 8, 16
+    w_up = torch.randn(E, H, D, requires_grad = True)
+    w_down = torch.randn(E, D, H, requires_grad = True)
     compiled = torch.compile(_experts, backend = backend, fullgraph = fullgraph, dynamic = dynamic)
     torch._dynamo.utils.counters.clear()
     for step, n in enumerate((24, 24, 40)):
