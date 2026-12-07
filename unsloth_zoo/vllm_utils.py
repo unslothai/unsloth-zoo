@@ -1568,7 +1568,13 @@ def _vllm_moe_lora_layout(config):
         except Exception:
             gated = True
     if not hasattr(vllm_fused_moe_lora, "FusedMoE3DWithLoRA"): return False, gated
-    if model_type in _STACKED_MOE_LORA_MODEL_TYPES or model_type.startswith("gemma4"): return True, gated
+    if model_type.startswith("gemma4"): return True, gated
+    if model_type in _STACKED_MOE_LORA_MODEL_TYPES:
+        # 3D only where patch_vllm_stacked_moe_lora can mark it (transformers >= 5); else the registry's own flag.
+        try:
+            if _stacked_moe_lora_class(model_type) is not None: return True, gated
+        except Exception:
+            pass
     try:
         from vllm.model_executor.models.registry import ModelRegistry
         for arch in (getattr(config, "architectures", None) or getattr(text_config, "architectures", None) or ()):
