@@ -200,3 +200,10 @@ def test_overflow_on_row_without_lora_stays_zero():
 def test_int_num_active_loras_keeps_vllm_ops(monkeypatch):
     _, ops = _install_with_fake_vllm(monkeypatch, False, active_type = "int")
     assert ops == {}
+
+
+def test_shrink_keeps_fp32_range_for_fp16_products():
+    x = torch.full((1, 64), 100.0, dtype = torch.float16)
+    out = torch.zeros(1, 1, 4)
+    vllm_utils._dense_lora_shrink(x, [torch.full((1, 1, 4, 64), 100.0, dtype = torch.float16)], out, torch.tensor([0]), torch.tensor([False]), 0.01)
+    assert torch.equal(out[0, 0], torch.full((4,), 6400.0))

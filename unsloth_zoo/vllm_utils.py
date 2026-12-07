@@ -2574,6 +2574,20 @@ def _dense_lora_weight(weight):
 pass
 
 
+_DENSE_LORA_MM_FP32 = [True]
+
+
+def _dense_lora_mm_fp32(a, b):
+    # fp32 output like vLLM's shrink kernel: an fp16 product above 65504 must not become inf before scaling.
+    if a.is_cuda and _DENSE_LORA_MM_FP32[0]:
+        try:
+            return torch.mm(a, b, out_dtype = torch.float32)
+        except (TypeError, RuntimeError, NotImplementedError):
+            _DENSE_LORA_MM_FP32[0] = False
+    return torch.mm(a.float(), b.float()) if a.dtype == torch.float16 else torch.mm(a, b)
+pass
+
+
 def _dense_lora_shrink(inputs, lora_a_weights, output_tensor, token_lora_mapping, no_lora_flag_cpu, scaling):
     if inputs.size(0) == 0 or no_lora_flag_cpu.item(): return
     inputs = inputs.contiguous()
@@ -2582,7 +2596,7 @@ def _dense_lora_shrink(inputs, lora_a_weights, output_tensor, token_lora_mapping
     scale = inputs.new_full((inputs.size(0), 1), scaling, dtype = torch.float32)
     for i, weight in enumerate(lora_a_weights):
         out = output_tensor[i]
-        torch.mul(torch.mm(inputs, _dense_lora_weight(weight).t()), scale, out = out)
+        torch.mul(_dense_lora_mm_fp32(inputs, _dense_lora_weight(weight).t()), scale, out = out)
         out.masked_fill_(inactive, 0)
 pass
 
