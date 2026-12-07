@@ -297,20 +297,27 @@ def test_frozen_bf16_get_peft_model_restores_bf16_and_forced_storage_stays():
     assert _stored_dtypes(forced) == {torch.bfloat16}
 
 
-@pytest.mark.parametrize("trainable, expect_off", [(False, True), (True, False)])
-def test_auto_gradient_checkpointing_budget_leaves_room_for_optimizer_states(monkeypatch, trainable, expect_off):
-    """2 x 2048 tokens of a 2 layer fp32 SDPA model with a 32k vocabulary budget ~1037 MiB (~39 MiB activations, the rest
-    logits and their fp32 upcast): 2100 MiB free turns checkpointing off for frozen weights, but full fine-tuning first
-    reserves a gradient and two AdamW moments for its ~4.2M weights (~64 MiB), which leaves too little."""
+@pytest.mark.parametrize("chunked, ram_mib, trainable, expect_off", [
+    (False, 4180, False, True), (False, 4180, True, False),  # stock CE: full logits budgeted
+    (True, 430, False, True), (True, 430, True, False),      # chunked CE: one chunk of logits
+    (False, 430, False, False),                              # same RAM without the chunked CE keeps checkpointing
+])
+def test_auto_gradient_checkpointing_budget_leaves_room_for_optimizer_states(monkeypatch, chunked, ram_mib, trainable,
+                                                                              expect_off):
+    """2 x 2048 tokens of a 2 layer fp32 SDPA model with a 32k vocabulary budget ~78 MiB of activations plus ~1996 MiB
+    of stock CE logits (~124 MiB as one CE chunk). Full fine-tuning first reserves a gradient and two AdamW moments for
+    its ~4.2M weights (~64 MiB), which leaves too little at the same free RAM."""
     from transformers import LlamaConfig, LlamaForCausalLM
     from unsloth_zoo.cpu import trainer
-    monkeypatch.setattr(trainer, "available_ram", lambda: 2100 << 20)
+    monkeypatch.setattr(trainer, "available_ram", lambda: ram_mib << 20)
     monkeypatch.delenv("UNSLOTH_CPU_AUTO_GC", raising = False)
     monkeypatch.delenv("LOCAL_WORLD_SIZE", raising = False)
+    monkeypatch.delenv("UNSLOTH_CPU_CE_CHUNK_ELEMENTS", raising = False)
     config = LlamaConfig(vocab_size = 32000, hidden_size = 64, intermediate_size = 128, num_hidden_layers = 2,
                          num_attention_heads = 4, num_key_value_heads = 2, attn_implementation = "sdpa")
     model = LlamaForCausalLM(config)
     model.requires_grad_(trainable)
+    model._unsloth_cpu_chunked_ce = chunked
     model._unsloth_cpu_gradient_checkpointing = "unsloth"
     model.gradient_checkpointing_enable(gradient_checkpointing_kwargs = {"use_reentrant": False})
     args = _GcArgs(length = 2048, batch = 2)
