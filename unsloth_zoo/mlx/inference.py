@@ -2501,15 +2501,16 @@ def _qwen4_decode_read(forward, module, x):
         # The stream read rounds unlike mlx-vlm's, so it serves every width or a wide verify drifts from decode.
         output = plan.bounded(module, x, folded)
         if output is not None:
-            return output
+            return _record_layer_tap(module, output)
     down = module.input_mix_weight_down
     # Projections Fast Verify holds keep its arithmetic, except in the stream read, which never calls them.
     lane = down.__dict__.get("_unsloth_lane_qmm") and not _lane_low(down, rows)
     if lane or rows >= _QWEN4_PREFILL_MIN_ROWS:
         return native(forward, module, x)
-    return _qwen4_verified((*plan.key, folded is not None, rows), lambda: plan.launch(module, x, folded),
-                           lambda: _qwen4_row_reads(lambda row: native(forward, module, row), x),
-                           "decode hyper-connection read")
+    output = _qwen4_verified((*plan.key, folded is not None, rows), lambda: plan.launch(module, x, folded),
+                             lambda: _qwen4_row_reads(lambda row: native(forward, module, row), x),
+                             "decode hyper-connection read")
+    return _record_layer_tap(module, output)
 
 
 def _qwen4_row_reads(read, x):
@@ -2555,17 +2556,18 @@ def fused_qwen4_decode(model, *, _modules = None):
                     and mx.default_device() == mx.gpu and _qwen4_decode_kernels() is not None):
                 if _QWEN4_DECODE_BINDINGS[0] is None or not _bindings_intact(_QWEN4_DECODE_BINDINGS[0]):
                     _QWEN4_DECODE_BINDINGS[0] = _qwen4_bindings(_QWEN4_DECODE_CONTRACT)
-                # exact_batch_invariant_decode's sliced `_linear` matched by code object (functools.wraps copies names).
+                # Match the scoped verifier's own wrappers by code identity.
                 native_class = getattr(type(target), "_unsloth_verify_native", type(target))
                 linear = getattr(getattr(target, "_linear", None), "__func__", None)
-                sliced = next(c for c in _exact_verify_class.__wrapped__.__code__.co_consts
-                              if getattr(c, "co_name", None) == "sliced_linear")
+                read = getattr(type(target), "_hyper_connection", None)
+                wrappers = {getattr(code, "co_name", None): code for code in _exact_verify_class.__wrapped__.__code__.co_consts}
+                native_read = language.Qwen4ExpBatchInvariantForward._hyper_connection
                 stock = (_QWEN4_DECODE_BINDINGS[0] is not None and linear is not None
-                         and getattr(type(target), "_hyper_connection", None)
-                         is language.Qwen4ExpBatchInvariantForward._hyper_connection
+                         and getattr(native_class, "_hyper_connection", None) is native_read
+                         and (read is native_read or getattr(read, "__code__", None) is wrappers["tapped_hyper_connection"])
                          and getattr(type(target), "_inject", None) is language.Qwen4ExpBatchInvariantForward._inject
                          and getattr(native_class, "_linear", None) is language.Qwen3_5BatchInvariantForward._linear
-                         and (linear is native_class._linear or getattr(linear, "__code__", None) is sliced))
+                         and (linear is native_class._linear or getattr(linear, "__code__", None) is wrappers["sliced_linear"]))
                 seen = set()
                 for name, module in _fusion_modules(model, _modules) if stock else ():
                     if id(module) in seen or not isinstance(module, language.Qwen4ExpGatedResidual):
@@ -3126,7 +3128,7 @@ def _qwen4_fast_hc_read(forward, module, x):
     if output is None:
         return fallback(module, x)
     _QWEN4_LAST_INJECT.slot = None
-    return output
+    return _record_layer_tap(module, output)
 
 
 @contextmanager
@@ -8983,6 +8985,14 @@ class _LayerTaps(NamedTuple):
     slots: dict
     reads: list
     hidden: list
+    ordinary: dict
+
+
+def _record_layer_tap(module, output):
+    taps = getattr(_VERIFY_STATE, "layer_taps", None)
+    if taps is not None and (slot := taps.ordinary.get(id(module))) is not None:
+        taps.hidden[slot] = output[0] if isinstance(output, tuple) else output
+    return output
 
 
 @dataclass(slots = True)
@@ -9118,7 +9128,14 @@ def layer_taps(language_model, layer_ids, read = "mixer"):
     """Yields one entry per `layer_ids` layer, in layer order (as mlx-vlm captures), filled with its `read` tap by a
     batch-invariant forward run inside the verify scopes; entries of layers no such forward ran stay None."""
     layers, reads = language_model.model.layers, _tap_reads(language_model, layer_ids, read)
-    taps = _LayerTaps({id(layers[i]): n for n, (i, _) in enumerate(reads)}, [module for _, module in reads], [None] * len(reads))
+    slots, ordinary = {}, {}
+    for n, (i, module) in enumerate(reads):
+        # PLE changes the next layer's input before its attention read.
+        if i + 1 == len(layers) or read == "next" and "ple" not in layers[i + 1]:
+            ordinary[id(module)] = n
+        else:
+            slots[id(layers[i])] = n
+    taps = _LayerTaps(slots, [module for _, module in reads], [None] * len(reads), ordinary)
     outer = getattr(_VERIFY_STATE, "layer_taps", None)
     _VERIFY_STATE.layer_taps = taps
     try:
@@ -11718,7 +11735,11 @@ def _exact_verify_class(base, name, *cache_key):
                 taps.hidden[slot] = read[0] if isinstance(read, tuple) else read
             return hidden
 
+        def tapped_hyper_connection(self, module, hidden):
+            return _record_layer_tap(module, base._hyper_connection(self, module, hidden))
+
         methods["_layer"] = tapped_layer
+        methods["_hyper_connection"] = tapped_hyper_connection
         if entry == "__call__":
             entry_body = methods[entry]
 

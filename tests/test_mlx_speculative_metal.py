@@ -2796,6 +2796,7 @@ def test_qwen4_rounds_verify_and_commit_ragged_rows_as_their_own_decode_steps(qw
 @pytest.mark.parametrize("read", ["next", "mixer"])
 def test_a_qwen4_dflash_drafter_reads_its_layer_taps_off_the_decode_and_verify_forward(qwen4, monkeypatch, read):
     from mlx_vlm.models.cache import make_prompt_cache
+    from mlx_vlm.models.qwen4_exp.language import _QWEN4_BATCH_INVARIANT_FORWARD as forward
     from unsloth_zoo.mlx import inference, speculative as S
     from mlx.utils import tree_flatten
     from unsloth_zoo.mlx.generate import SamplingParams
@@ -2818,11 +2819,20 @@ def test_a_qwen4_dflash_drafter_reads_its_layer_taps_off_the_decode_and_verify_f
     prefill = S._prompt_tail_prefill(getattr(ar.SpeculativePrefill, "unsloth_upstream", ar.SpeculativePrefill))
     one_row = lambda **kwargs: lm(mx.array([[block[0]]]), cache = _clone(cache), **kwargs).hidden_states
     with inference.exact_batch_invariant_decode(model):
+        with patch.object(inference, "_qwen4_decode_plan", return_value = object()), inference.fused_qwen4_decode(model):
+            assert getattr(forward._hyper_connection, "func", None) is inference._qwen4_decode_read
         engine = S.SpeculativeEngine(model, _rounds_only(), drafter)
         assert engine._invariant and engine._taps == taps
         engine.add(S.EngineRow(cache = _clone(cache), pending = block[0], prompt = prompt, sampling = SamplingParams(), max_tokens = 32))
         engine._rows[0].draft = object()  # a drafting row, so verify returns the drafter's features
-        verified, hidden, transaction = engine._verify(mx.array([block]))
+        with patch.object(forward, "_hyper_connection", Mock(wraps = forward._hyper_connection)) as hc:
+            verified, hidden, transaction = engine._verify(mx.array([block]))
+        reads = [id(call.args[0]) for call in hc.call_args_list]
+        layers = lm.model.layers
+        assert reads.count(id(lm.model.hyper_connection_mixer)) == (len(taps) if read == "mixer" else 1)
+        if read == "next":
+            for layer in (layers[i + 1] for i in taps if i + 1 < len(layers)):
+                assert reads.count(id(layer.attn_hyper_connection)) == 1 + ("ple" in layer)
         transaction.abort()
         _, _, step = engine._step(mx.array([[block[0]]]))
         # mlx-vlm sends prefill's last token alone to this forward, which drops the captures it asks for.
