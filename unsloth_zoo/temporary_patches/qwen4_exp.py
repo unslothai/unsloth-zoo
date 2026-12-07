@@ -1017,8 +1017,9 @@ def _qsa_topk_rows(batch, seq, heads, groups):
     return max(64, _TOPK_SCORE_BYTES // per_row)
 
 
+@torch.compiler.disable
 def _qsa_topk_select_rows(q, k, attention_mask, budget, group_size, head_dim, rows, select_topk_indices):
-    """Stock `select_compression_indices` over query row blocks; packed sequence starts need the full-length cummax."""
+    """Full-length cummax for packed sequence starts; Dynamo-disabled: row-block tracing recompiles per new length."""
     import math
     attention_mask = torch.atleast_2d(attention_mask)
     seq = q.shape[1]
