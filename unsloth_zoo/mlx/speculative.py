@@ -2384,6 +2384,10 @@ class SpeculativeDraft:
         for _ in ar.generate_step(input_ids, model, pixel_values, mask, draft_model = self, draft_kind = self.draft_kind, **kwargs):
             pass
         admitted, self._admitted = self._admitted, None
+        # Cached-prefix rows pass primed positions as kwargs, which the model never stores.
+        positions = kwargs.get("position_ids", None)
+        if admitted is not None and admitted[0].rope_positions is None and positions is not None:
+            admitted = (replace(admitted[0], rope_positions = positions), admitted[1])
         return admitted
 
     def rounds(self, model, prompt_cache, input_ids, first_token, logprobs, last_outputs, *, max_tokens, **_):
