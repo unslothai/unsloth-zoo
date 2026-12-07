@@ -371,10 +371,11 @@ def test_plain_moe_qwen4_mixed_precision_and_linear_router(spec, rows, monkeypat
     from mlx_vlm.models.qwen4_exp.language import Qwen4ExpBatchInvariantForward
     from unsloth_zoo.mlx.offload import OffloadSwitchGLU
     block, x = _plain_qwen4(**spec), (mx.random.normal((1, rows, spec["hidden_size"])) * 2).astype(mx.bfloat16); x2 = -x
-    if spec["router"] is None and rows == 8:
-        k2 = 1024 if spec["hidden_size"] >= 16 * spec["num_experts"] else 128; w = mx.array(block.gate.weight)
-        w[:, 0] = 1; w[:, k2] = 1; w[:, 64] = (mx.arange(spec["num_experts"]) / spec["num_experts"]).astype(mx.bfloat16)
-        block.gate.weight = w; x2 = mx.zeros_like(x); x2[:, :, 0] = float(1 << 25); x2[:, :, 64] = 1.0; x2[:, :, k2] = -float(1 << 25)
+    if spec["router"] is None and rows in (1, 8):
+        # One row: +-2**25 sit in lanes 0 and 16 of MLX's one-row gemv and cancel at its first shuffle, before lane 1's term joins.
+        k2, small = (64, 4) if rows == 1 else (1024 if spec["hidden_size"] >= 16 * spec["num_experts"] else 128, 64); w = mx.array(block.gate.weight)
+        w[:, 0] = 1; w[:, k2] = 1; w[:, small] = (mx.arange(spec["num_experts"]) / spec["num_experts"]).astype(mx.bfloat16)
+        block.gate.weight = w; x2 = mx.zeros_like(x); x2[:, :, 0] = float(1 << 25); x2[:, :, small] = 1.0; x2[:, :, k2] = -float(1 << 25)
     elif spec["hidden_size"] == 384 and rows == 1:
         g = block.shared_expert_gate; g.weight = mx.zeros_like(g.weight); g.scales = mx.ones_like(g.scales); g.biases = mx.ones_like(g.biases)
         x2 = mx.zeros_like(x); x2[:, :, 0] = float(1 << 25); x2[:, :, 8] = 1.0; x2[:, :, 256] = -float(1 << 25)
@@ -383,6 +384,8 @@ def test_plain_moe_qwen4_mixed_precision_and_linear_router(spec, rows, monkeypat
         experts = block._unsloth_moe_routed; call = lambda t, r: block(t) if rows == 1 else experts.verify(block, t, lambda: r)
         out = call(x, expected); plan = experts.plain_plan if rows == 1 else experts.verify_plans[rows]
         assert plan is not None and plan.verdict is True; _equal(out, expected)
+        # One bf16 row in MLX's one-row gemv layout routes through the plan's router kernel.
+        assert (plan.router_gemv is not None) == (rows == 1 and spec["router"] is None and spec["hidden_size"] < 16 * spec["num_experts"])
         calls = _counting_gather_qmm(monkeypatch); _equal(call(x2, expected2), expected2)
         assert calls == [] and (rows == 1 or not bool(mx.array_equal(out[:, 0], out[:, -1]).item()))
         if spec["router"] is None and rows == 3 and spec["num_experts"] == 512:

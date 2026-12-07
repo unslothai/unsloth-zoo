@@ -2361,13 +2361,26 @@ def test_qwen4_decode_steps_run_gated_delta_on_the_fused_block_bit_for_bit(qwen4
     assert list(inference._DECODE_GDN_VERDICTS.values()) == [False] and "fused gated-delta decode step differs" in caplog.text
 
 
+@pytest.mark.parametrize("tensor_units", [False, True])
+def test_staged_submit_window_holds_plain_steps_on_tensor_unit_gpus(monkeypatch, tensor_units):
+    from unsloth_zoo.mlx import inference
+    window = inference._staged_submit_window.__wrapped__
+    monkeypatch.setattr(inference.nax, "_nax_gpu", lambda: False)
+    if window(False) == 0:
+        pytest.skip("the submit window needs MLX 0.32.5 on a known Apple GPU")
+    monkeypatch.setattr(inference.nax, "_nax_gpu", lambda: tensor_units)
+    assert window(True) == inference._STAGED_SUBMIT_ROOTS
+    assert window(False) == (0 if tensor_units else inference._STAGED_SUBMIT_ROOTS)
+
+
 @pytest.mark.parametrize("experts", [False, True])  # experts on disk read their routes on the host mid-forward
 @pytest.mark.parametrize("verify, after", [(0, 0), (0, 40), (3, 0), (3, 40), (5, 40)])
 def test_qwen4_decode_steps_read_disk_ple_rows_after_the_forward_bit_for_bit(qwen4, tmp_path, monkeypatch, experts, verify, after):
     from mlx.utils import tree_flatten
     from mlx_vlm.models.cache import make_prompt_cache
     from unsloth_zoo.mlx import inference, offload
-    monkeypatch.setattr(inference, "_staged_submit_window", lambda: after)
+    windows = []   # one-row plain steps ask for the window that tensor-unit GPUs also hold
+    monkeypatch.setattr(inference, "_staged_submit_window", lambda plain = False: windows.append(plain) or after)
     model, ids = qwen4
     lm, sites = model.language_model, list(offload.ple_sites(model))
     glus = list(offload.expert_sites(model)) if experts else []
@@ -2432,7 +2445,9 @@ def test_qwen4_decode_steps_read_disk_ple_rows_after_the_forward_bit_for_bit(qwe
             assert (len(staged) >= 4 if not verify or after else not staged) and not pending
             assert any(x.shape[1] == verify for x in staged) == (0 < verify <= 4 and bool(after))
             assert _same(tree_flatten(ids_submitted), tree_flatten([x.astype(mx.int64).reshape(-1) for x in staged]))
-            assert _same(tree_flatten(roots), tree_flatten(unstaged))
+            assert _same(tree_flatten(roots), tree_flatten(unstaged)) and set(windows) == {not verify}
+            if not verify:   # rows built from given embeddings keep the window closed
+                windows.clear(); lm(mx.array([ids[0][24:25]]), lm.model.embed_tokens(mx.array([ids[0][24:25]])), cache = _clone(cache)); assert windows == [False]
         assert not inference._STAGED_ROWS_OFF
         # A check settling while rows wait unread may have evaluated them unfilled: staging turns off for good.
         offload.STAGED_FILLS.fills = [lambda: None]
