@@ -35,6 +35,8 @@ rocm_build.is_rocm_torch = lambda torch_mod = None: False
 from unsloth_zoo.gguf_kernels import ops as O
 from unsloth_zoo.gguf_kernels import GGMLType as T
 
+FLAT = ("Q4_0", "Q4_1", "Q8_0", "Q2_K", "Q3_K", "TQ2_0")
+SPLIT = ("Q4_K", "Q5_K", "Q6_K", "IQ1_S", "IQ4_XS")
 seen = {}
 def kernel(name):
     class K:
@@ -46,7 +48,7 @@ def kernel(name):
 O._tk = types.SimpleNamespace(gemv_kernel = kernel("gemv"), gemv_rows_kernel = kernel("rows"))
 O._table = lambda device: torch.zeros(1, dtype = torch.int8)
 out = {}
-for name in ("Q4_0", "Q8_0", "Q2_K", "Q4_K", "IQ1_S"):
+for name in FLAT + SPLIT:
     t = getattr(T, name)
     seen.clear()
     x = torch.zeros(1, 256, dtype = torch.float16)
@@ -56,6 +58,9 @@ for name in ("Q4_0", "Q8_0", "Q2_K", "Q4_K", "IQ1_S"):
     out[name] = dict(seen)
 print(json.dumps(out))
 """
+
+
+_FLAT = ("Q4_0", "Q4_1", "Q8_0", "Q2_K", "Q3_K", "TQ2_0")
 
 
 def _layouts(triton_version):
@@ -71,7 +76,14 @@ def _layouts(triton_version):
 
 def test_triton_36_one_row_gemv_is_flat():
     for name, seen in _layouts("3.6.0").items():
-        assert seen == {"gemv": False, "rows": True}, (name, seen)
+        if name in _FLAT:
+            assert seen == {"gemv": False, "rows": True}, (name, seen)
+
+
+def test_triton_36_keeps_split_for_formats_it_compiles_right():
+    for name, seen in _layouts("3.6.0").items():
+        if name not in _FLAT:
+            assert seen == {"gemv": True, "rows": True}, (name, seen)
 
 
 def test_newer_triton_keeps_split_gemv():
