@@ -3000,14 +3000,14 @@ def plan_block_swap(
     if reserve_bytes is None:
         lora_params = lora_param_count(layers, lora_rank)
         reserve_bytes = estimate_training_reserve_bytes(
-            config, seq_len, batch_size, extra_bytes = _lora_training_bytes(lora_params)
+            config, seq_len, batch_size, extra_bytes = _lora_training_bytes(lora_params), device = devices[0]
         )
         reserve_basis = f"LoRA rank {lora_rank} with adamw_8bit"
         # MoE fallback when LoRA on every expert stack fits no count: dense-linear adapters (low-VRAM MoE recipe).
         dense_params = lora_param_count(layers, lora_rank, expert_stacks = False)
         if dense_params < lora_params:
             dense_reserve = estimate_training_reserve_bytes(
-                config, seq_len, batch_size, extra_bytes = _lora_training_bytes(dense_params)
+                config, seq_len, batch_size, extra_bytes = _lora_training_bytes(dense_params), device = devices[0]
             )
         reserve_note = len(notes)
         notes.append(

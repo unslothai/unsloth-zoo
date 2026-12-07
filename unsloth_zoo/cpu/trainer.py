@@ -325,10 +325,12 @@ def _install_compile_gate(trainer):
     return True
 
 
-def _activation_bytes_without_checkpointing(model, batch, length):
-    """Upper estimate of activations autograd keeps per batch x length micro-batch without
-    checkpointing: 9 hidden + 3 kv + 4 intermediate per token per layer, doubled for fp32 upcasts
-    and LoRA; eager or non-SDPA/flash attention adds heads x length^2 fp32 softmax, also doubled."""
+def _activation_bytes_without_checkpointing(model, batch, length, chunked = False):
+    """Upper estimate of RAM one batch x length micro-batch needs without checkpointing: 9 hidden + 3 kv +
+    4 intermediate per token per layer, doubled for fp32 upcasts and LoRA (Qwen3 0.6B LoRA frees 1.3-1.8x
+    the undoubled figure); plus the loss, which checkpointing does not shrink: one chunk of fp32 logits with
+    the chunked CE, else full logits with their fp32 upcast, log-softmax and gradient. Eager or
+    non-SDPA/flash attention adds heads x length^2 fp32 softmax, doubled."""
     config = getattr(model, "config", None)
     text = getattr(config, "get_text_config", lambda: config)()
     hidden = getattr(text, "hidden_size", None)
@@ -343,6 +345,12 @@ def _activation_bytes_without_checkpointing(model, batch, length):
     element = dtype.itemsize if isinstance(dtype, torch.dtype) and dtype.is_floating_point else 4
     element = max(element, 2)
     needed = 2 * (9 * hidden + 3 * kv + 4 * intermediate) * element * layers * batch * length
+    vocab = getattr(text, "vocab_size", None) or 0
+    if chunked:
+        rows = max(16, int(os.environ.get("UNSLOTH_CPU_CE_CHUNK_ELEMENTS", 16 * 1024 * 1024)) // max(1, vocab))
+        needed += min(rows, batch * length) * vocab * (4 + element)
+    else:
+        needed += batch * length * vocab * (element + 12)
     attention = getattr(text, "_attn_implementation", None) or getattr(config, "_attn_implementation", None)
     dropout = 0.0
     for name in ("attention_dropout", "attn_pdrop", "attention_probs_dropout_prob", "attn_dropout"):
@@ -368,10 +376,11 @@ def _args_checkpointing_off(training_args):
         training_args.activation_checkpointing = False
 
 
-def _auto_cpu_gradient_checkpointing(model, training_args):
+def _auto_cpu_gradient_checkpointing(model, training_args, custom_loss = False):
     """use_gradient_checkpointing = "unsloth" on CPU means offloading to host RAM, which is where activations already
     live, so it is plain recomputation (one more forward per step). When the activations of a full micro-batch fit in
-    a quarter of the free RAM, train without it. True / False from the user, or UNSLOTH_CPU_AUTO_GC=0, keep theirs."""
+    half of the RAM left free after gradients and AdamW states of the trainable weights, train without it.
+    True / False from the user, or UNSLOTH_CPU_AUTO_GC=0, keep theirs."""
     if not isinstance(model, torch.nn.Module) or not _args_checkpointing(training_args):
         return None
     choice = getattr(model, "_unsloth_cpu_gradient_checkpointing", None)
@@ -385,7 +394,14 @@ def _auto_cpu_gradient_checkpointing(model, training_args):
     batch = getattr(training_args, "per_device_train_batch_size", None) or 1
     if not isinstance(length, int) or length <= 0:
         return None
-    needed = _activation_bytes_without_checkpointing(model, batch, length)
+    # The chunked CE runs only for SFT's nll loss on a head it can read; label smoothing or a compute_loss_func pops
+    # labels (full logits).
+    from .ops import chunked_ce_head_ready
+    chunked = not custom_loss and not (getattr(training_args, "label_smoothing_factor", 0) or 0) and \
+        str(_name(getattr(training_args, "loss_type", None) or "nll")) == "nll" and any(
+        candidate is not None and vars(candidate).get("_unsloth_cpu_chunked_ce", False) and chunked_ce_head_ready(candidate)
+        for candidate in (model, getattr(model, "base_model", None), getattr(getattr(model, "base_model", None), "model", None)))
+    needed = _activation_bytes_without_checkpointing(model, batch, length, chunked)
     available = available_ram()
     if needed is None or available is None:
         return None
@@ -394,7 +410,12 @@ def _auto_cpu_gradient_checkpointing(model, training_args):
         ranks = max(1, int(os.environ.get("LOCAL_WORLD_SIZE", "1")))
     except ValueError:
         pass
-    if needed * ranks > available // 4:
+    # Not yet allocated: a gradient plus autocast copy and two fp32 AdamW moments per trainable weight.
+    states = 0
+    for parameter in model.parameters():
+        if parameter.requires_grad:
+            states += parameter.numel() * (2 * parameter.element_size() + 8)
+    if needed * ranks > (available - states * ranks) // 2:
         return False
     _args_checkpointing_off(training_args)
     if _is_activation_checkpointing(model) and hasattr(model, "gradient_checkpointing_disable"):
@@ -1095,7 +1116,8 @@ def _make_cpu_sft_trainer(base):
             training_args = kwargs.get("args", args[1] if len(args) > 1 else None)
             if training_args is not None:
                 _check_cpu_packing(kwargs.get("model", args[0] if args else None), training_args)
-                _auto_cpu_gradient_checkpointing(kwargs.get("model", args[0] if args else None), training_args)
+                _auto_cpu_gradient_checkpointing(kwargs.get("model", args[0] if args else None), training_args,
+                                                 kwargs.get("compute_loss_func") is not None)
             num_proc = getattr(training_args, "dataset_num_proc", None)
             serial = isinstance(num_proc, int) and not isinstance(num_proc, bool) and 0 <= num_proc <= 1
             if serial:

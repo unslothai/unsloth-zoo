@@ -1416,6 +1416,14 @@ def _logits_to_keep_as_index(model, input_ids, inputs_embeds, logits_to_keep):
     return torch.arange(length - logits_to_keep, length, device = tokens.device)
 
 
+def chunked_ce_head_ready(model):
+    """Whether the patched forward's chunked CE can run on this model's current head (else it returns full logits)."""
+    head = model.get_output_embeddings() if hasattr(model, "get_output_embeddings") else None
+    if _plain_head_weight(head) is None and _packed_head(head) is None:
+        return False
+    return _lm_head_transform(model) is not None
+
+
 def patch_chunked_causal_lm_loss(model):
     """Routes training forwards with labels through chunked_linear_cross_entropy, per instance; logits come back None,
     so unsloth_zoo.cpu.trainer makes TRL skip logits-only metrics. Returns True when installed."""
