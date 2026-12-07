@@ -772,6 +772,9 @@ def _install_single_bos_generate(llm):
     # LLMEngine (use_engine = True) has add_request / step, no generate.
     original = getattr(llm, "generate", None)
     if original is None or getattr(original, "_unsloth_single_bos", False): return llm
+    # AsyncLLM.generate (async generator taking prompt =): left as is.
+    if inspect.iscoroutinefunction(original) or inspect.isasyncgenfunction(original): return llm
+    from collections.abc import Sequence
     try:
         tokenizer = llm.get_tokenizer()
         bos = getattr(tokenizer, "bos_token", None)
@@ -790,17 +793,46 @@ def _install_single_bos_generate(llm):
             prompt["prompt"] = prompt["prompt"][len(bos):]
         return prompt
 
+    def _engine_adds_bos():
+        # Multimodal processors (Gemma 4 IT, PaliGemma) default add_special_tokens off: their template carries BOS.
+        try:
+            renderer = getattr(llm, "renderer", None)
+            if renderer is None: renderer = getattr(getattr(llm, "llm_engine", None), "renderer", None)
+            add = getattr(getattr(renderer, "default_cmpl_tok_params", None), "add_special_tokens", True)
+            return add if isinstance(add, bool) else True
+        except Exception:
+            return True
+
+    def _text(prompt):
+        if isinstance(prompt, dict): prompt = prompt.get("prompt")
+        return prompt if isinstance(prompt, str) else None
+
     @functools.wraps(original)
     def generate(prompts = None, *args, **kwargs):
         # add_special_tokens = False means vLLM adds no BOS, so the prompt's own must stay.
         tok_kwargs = kwargs.get("tokenization_kwargs") or {}
-        if prompts is not None and tok_kwargs.get("add_special_tokens", True) \
-                and os.environ.get("UNSLOTH_VLLM_SINGLE_BOS", "1") != "0":
-            if isinstance(prompts, (str, dict)):
-                prompts = _strip(prompts)
-            elif isinstance(prompts, (list, tuple)) and any(isinstance(x, (str, dict)) for x in prompts):
-                prompts = [_strip(x) for x in prompts]
-        return original(prompts, *args, **kwargs)
+        if prompts is None or os.environ.get("UNSLOTH_VLLM_SINGLE_BOS", "1") == "0" \
+                or not tok_kwargs.get("add_special_tokens", _engine_adds_bos()):
+            return original(prompts, *args, **kwargs)
+        if isinstance(prompts, (str, dict)):
+            before = [prompts]
+            prompts = _strip(prompts)
+            after = [prompts]
+        elif isinstance(prompts, Sequence) and not isinstance(prompts, (str, bytes)) \
+                and any(isinstance(x, (str, dict)) for x in prompts):
+            before = list(prompts)
+            prompts = after = [_strip(x) for x in before]
+        else:
+            return original(prompts, *args, **kwargs)
+        outputs = original(prompts, *args, **kwargs)
+        # RequestOutput.prompt: give the caller back its own text.
+        if isinstance(outputs, list) and len(outputs) == len(before):
+            for output, b, a in zip(outputs, before, after):
+                b, a = _text(b), _text(a)
+                if b is not None and b != a and getattr(output, "prompt", None) == a:
+                    try: output.prompt = b
+                    except Exception: pass
+        return outputs
 
     generate._unsloth_single_bos = True
     llm.generate = generate
@@ -6727,6 +6759,64 @@ def _padded_vocab_ids(config):
 pass
 
 
+# Config fields naming the token a processor expands into an image / video / audio span. The model never emits them,
+# but vLLM samples every row; one in a completion makes the training forward count more placeholders than features.
+_MULTIMODAL_PLACEHOLDER_FIELDS = (
+    "image_token_id", "image_token_index", "video_token_id", "video_token_index", "audio_token_id", "audio_token_index",
+)
+
+
+def _multimodal_placeholder_ids(config):
+    """Sorted multimodal placeholder token ids a VLM config names (top level or text config), inside the text vocab."""
+    holders = [config]
+    get_text_config = getattr(config, "get_text_config", None)
+    try:
+        text_config = get_text_config() if callable(get_text_config) else None
+    except Exception:
+        text_config = None
+    if text_config is not None and text_config is not config:
+        holders.append(text_config)
+    vocab_size = None
+    for holder in reversed(holders):
+        value = getattr(holder, "vocab_size", None)
+        if type(value) is int and value > 0:
+            vocab_size = value
+            break
+    ids = set()
+    for holder in holders:
+        for name in _MULTIMODAL_PLACEHOLDER_FIELDS:
+            value = getattr(holder, name, None)
+            if type(value) is int and value >= 0 and (vocab_size is None or value < vocab_size):
+                ids.add(value)
+    return sorted(ids)
+pass
+
+
+def _suppress_vllm_unsampleable_ids(llm, config, speculative = False):
+    """Mask padded vocabulary rows and multimodal placeholder ids to -inf in a loaded engine. Placeholders alone never
+    fail the load: an engine that cannot mask them under speculation keeps them sampleable, with a message."""
+    padded_ids = _padded_vocab_ids(config)
+    seen = set(padded_ids)
+    placeholder_ids = [i for i in _multimodal_placeholder_ids(config) if i not in seen]
+    if not padded_ids and not placeholder_ids:
+        return llm
+    try:
+        llm = suppress_vllm_padded_vocab(llm, list(padded_ids) + placeholder_ids, speculative = speculative)
+        if placeholder_ids:
+            # GRPO keeps the fused full-vocabulary scorer when these are the only masked ids.
+            llm._unsloth_placeholder_ids = tuple(placeholder_ids)
+        return llm
+    except RuntimeError:
+        if padded_ids:
+            raise
+        print(
+            f"Unsloth: this vLLM engine cannot mask the multimodal placeholder ids {placeholder_ids} under "
+            "speculative decoding, so a rollout could sample one."
+        )
+        return llm
+pass
+
+
 def suppress_vllm_padded_vocab(llm, padded_ids, speculative = False):
     """vLLM samples every row of config.vocab_size and ignores generation_config.suppress_tokens,
     so alignment rows from add_new_tokens(pad_to_multiple_of = ...) could be emitted as ids no
@@ -8686,11 +8776,9 @@ def load_vllm(
         if _score_centering_k() > 0:
             from .score_centering import wrap_vllm_generate_topk
             wrap_vllm_generate_topk(llm, _score_centering_k())
-        padded_ids = _padded_vocab_ids(config)
-        if padded_ids:
-            suppress_vllm_padded_vocab(
-                llm, padded_ids, speculative = engine_args.get("speculative_config", None) is not None,
-            )
+        _suppress_vllm_unsampleable_ids(
+            llm, config, speculative = engine_args.get("speculative_config", None) is not None,
+        )
         if expert_parallel:
             llm._unsloth_expert_parallel = int(engine_args["data_parallel_size"])
             _keep_loras_in_ep_dummy_batches(llm)

@@ -2650,12 +2650,14 @@ class _ShortlistHead:
         # Width and size are the same for a quantized table and for the unquantized stand-in a load is sized from.
         sides = weight if bits is None else table.scales
         width = sides.shape[1] * (1 if bits is None else table.group_size)
-        if width <= _SHORTLIST_COLUMNS or width % _SHORTLIST_GROUP:
+        if width % _SHORTLIST_GROUP or sides.shape[0] <= _SHORTLIST_KEEP:
             return None
-        if sides.shape[0] <= _SHORTLIST_KEEP:
+        # A full-width copy pays only below half the table's code bits (a 4-bit head gains nothing); sizing's stand-in keeps it.
+        if width <= _SHORTLIST_COLUMNS and bits is not None and bits <= 2 * _SHORTLIST_BITS:
             return None
         columns = min(width, _SHORTLIST_COLUMNS)
-        return cls(table, columns, sides.shape[0] * (columns // _SHORTLIST_GROUP) * (_SHORTLIST_GROUP * _SHORTLIST_BITS // 8 + 2 * sides.dtype.size))
+        rows = sides.dtype if bits is None else mx.result_type(sides.dtype, table.biases.dtype)
+        return cls(table, columns, sides.shape[0] * (columns // _SHORTLIST_GROUP) * (_SHORTLIST_GROUP * _SHORTLIST_BITS // 8 + 2 * rows.size))
 
     def _rows(self, rows) -> mx.array:
         table = self.table
@@ -3772,7 +3774,11 @@ def companion_drafter(model_path: str | Path, target: nn.Module, *, lazy: bool =
     from mlx_vlm.speculative.drafters import load_drafter, validate_drafter_compatibility
     from mlx_vlm.speculative.drafters.mtp_split import get_mtp_splitter
     from mlx_vlm.utils import get_model_path
+    from .loader import _ensure_mlx_vlm_family_alias
 
+    source_config = json.loads((get_model_path(str(model_path)) / "config.json").read_text())
+    for model_type in (source_config.get("model_type"), getattr(getattr(target, "config", None), "model_type", None)):
+        _ensure_mlx_vlm_family_alias(model_type)
     # Loaded lazily whatever ``lazy`` is, so quantizing reads the full-precision weights only as it goes; mlx-vlm
     # reads a head out of a whole model's checkpoint eagerly, so only a drafter's own checkpoint is quantized.
     with _dflash2_exports(target) as causal:
@@ -3781,7 +3787,7 @@ def companion_drafter(model_path: str | Path, target: nn.Module, *, lazy: bool =
         model.config.is_causal = True
         for layer in model.layers:
             layer.self_attn.is_causal = True
-    quantize = get_mtp_splitter(source_config = json.loads((get_model_path(str(model_path)) / "config.json").read_text())) is None
+    quantize = get_mtp_splitter(source_config = source_config) is None
     if kind not in ("dflash", "eagle3", "mtp"):
         raise ValueError(f"{kind} companion drafters are not supported")
     validate_drafter_compatibility(target, model, kind)
@@ -3826,6 +3832,9 @@ def _native_mtp_head(path: Path) -> tuple | None:
         source_config = json.loads((path / "config.json").read_text())
     except (OSError, ValueError):
         return None
+    from .loader import _ensure_mlx_vlm_family_alias
+
+    _ensure_mlx_vlm_family_alias(source_config.get("model_type"))
     splitter = get_mtp_splitter(source_config = source_config)
     if splitter is None:
         return None

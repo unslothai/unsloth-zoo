@@ -1104,26 +1104,17 @@ def test_a_single_cold_plain_sample_is_confirmed_before_comparing_draft_rates():
     assert controller.plan(rows).kind == "plain"
 
 
-@pytest.mark.parametrize("width", [64, 1024, 2048, 2112])
-def test_full_width_draft_projection_uses_the_native_table(width):
+@pytest.mark.parametrize("bits, width, columns", [(4, 2048, None), (5, 2048, 2048), (8, 2048, 2048), (None, 1024, 1024), (4, 2112, 2048)])
+def test_a_full_width_draft_table_takes_the_shortlist_only_where_its_codes_are_under_half(bits, width, columns):
     import mlx.core as mx
+    import mlx.nn as nn
     from unsloth_zoo.mlx.speculative import _ShortlistHead
 
     if not hasattr(mx.float32, "size"):
         pytest.skip("CPU simulation lacks MLX dtype metadata")
-
-    class Table:
-        def __contains__(self, name):
-            return name in vars(self)
-
-    table = Table()
-    table.weight = mx.zeros((512, width))
-    model = SimpleNamespace(args = SimpleNamespace(tie_word_embeddings = False), lm_head = table)
-    head = _ShortlistHead.of(model)
-    if width <= 2048:
-        assert head is None
-    else:
-        assert head is not None and head.columns == 2048 and head.nbytes < table.weight.nbytes
+    table = nn.Linear(width, 512, bias = False) if bits is None else nn.QuantizedLinear(width, 512, bias = False, bits = bits)
+    head = _ShortlistHead.of(SimpleNamespace(args = SimpleNamespace(tie_word_embeddings = False), lm_head = table))
+    assert (None if head is None else head.columns) == columns
 
 
 def test_shortlist_construction_is_not_learned_as_recurring_draft_work(monkeypatch):

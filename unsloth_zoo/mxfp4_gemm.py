@@ -1052,7 +1052,10 @@ def _available(device, dtype, tiles):
     if mode in ("0", "dequant"):
         return False
     # Keyed by the resolved GPU, so an unindexed device cannot reuse another GPU's answer.
-    name = None if device is None else str(device)
+    # An int index is a CUDA ordinal ("cuda:N"); torch.device(int) asks the accelerator API, which raises on CPU torch.
+    if isinstance(device, int):
+        device = torch.device("cuda", device)
+    name = None if device is None else str(torch.device(device))
     if name in (None, "cuda") and torch.cuda.is_available():
         device = torch.device("cuda", torch.cuda.current_device())
         name = str(device)

@@ -2649,6 +2649,10 @@ def grpo_truncated_support_kwargs(trainer):
         return {}
     support = grpo_sampling_support(trainer)
     excluded = _grpo_engine_excluded_ids(trainer)
+    if excluded is not None and (support is None or grpo_rollout_logprobs_untruncated(trainer)) \
+            and _grpo_excluded_only_placeholders(trainer):
+        # Placeholder ids alone keep the fused full-vocabulary scorer; their mass is in the IS ratio.
+        excluded = None
     if support is None and excluded is None:
         return {}
     if grpo_rollout_logprobs_untruncated(trainer):
@@ -2781,14 +2785,31 @@ def _grpo_rollout_logprobs_processed(trainer):
 pass
 
 
+def _grpo_rollout_llm(trainer):
+    llm = getattr(trainer, "llm", None)
+    if llm is None:
+        llm = getattr(getattr(trainer, "vllm_generation", None), "llm", None)
+    return llm
+pass
+
+
+def _grpo_excluded_only_placeholders(trainer):
+    """True when every engine-masked id is a multimodal placeholder (vllm_utils._suppress_vllm_unsampleable_ids)."""
+    llm = _grpo_rollout_llm(trainer)
+    record = getattr(llm, "_unsloth_padded_vocab_bias", None) if llm is not None else None
+    placeholders = getattr(llm, "_unsloth_placeholder_ids", None) if llm is not None else None
+    if not record or not placeholders:
+        return False
+    return set(record[0]) <= set(placeholders)
+pass
+
+
 def _grpo_engine_excluded_ids(trainer):
     """Token ids the rollout engine never samples because Unsloth biases them to -inf on every
     request (vllm_utils.suppress_vllm_padded_vocab, add_new_tokens(pad_to_multiple_of = ...)
     alignment rows), as a long tensor; None if the engine generating the rollouts has none.
     vLLM applies logit_bias before truncation, so its processed logprobs leave these rows out."""
-    llm = getattr(trainer, "llm", None)
-    if llm is None:
-        llm = getattr(getattr(trainer, "vllm_generation", None), "llm", None)
+    llm = _grpo_rollout_llm(trainer)
     record = getattr(llm, "_unsloth_padded_vocab_bias", None) if llm is not None else None
     if not record:
         return None
