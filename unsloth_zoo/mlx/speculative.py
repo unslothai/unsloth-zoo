@@ -3513,7 +3513,7 @@ def _built(wrapper, model: nn.Module, target: nn.Module, *, lazy: bool = False, 
 
 def _build_pinned(wrapper, model, target, lazy, quantize, kwargs):
     quantized = any(key.endswith(".scales") for key, _ in tree_flatten(model.parameters()))
-    if quantize and wrapper in (MTPDrafter, ContextDrafter) and not quantized and (bits := int(os.environ.get("UNSLOTH_MLX_DRAFTER_BITS", "4"))):
+    if quantize and wrapper in (MTPDrafter, _Qwen4HeadDrafter, ContextDrafter) and not quantized and (bits := int(os.environ.get("UNSLOTH_MLX_DRAFTER_BITS", "4"))):
         # At 4 bits these drafters accept within ~2% of bf16 at under a third of the memory, and verification keeps
         # the output exact either way. A checkpoint that quantized its drafter chose what to leave in full precision.
         nn.quantize(model, group_size = 64, bits = bits, class_predicate = lambda name, layer: (
@@ -4032,4 +4032,7 @@ def native_mtp_drafter(model_path: str | Path, target: nn.Module, *, lazy: bool 
 
     if DRAFTER_KIND_BY_MODEL_TYPE.get(splitter.output_model_type) == "dflash":
         return _built(ContextDrafter, model, target, lazy = lazy, fast_verify = fast_verify, **kwargs)
+    if (quantization is None and splitter.output_model_type == "qwen4_exp_mtp" and target is not None
+            and any(key.endswith(".scales") for key, _ in tree_flatten(target.parameters()))):
+        kwargs.setdefault("quantize", True)
     return _head_drafter(model, target, lazy = lazy, fast_verify = fast_verify, **kwargs)
