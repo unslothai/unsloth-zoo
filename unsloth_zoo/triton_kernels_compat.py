@@ -380,8 +380,7 @@ def mxfp4_ogs_weight(blocks, scales):
         return weight, backend.precision(scale)
 
 
-# ROCm archs where matmul_ogs with MXFP4 weights was measured correct (rel err <= 0.008 vs dequant) and faster
-# (GPT-OSS-20B experts: decode 5-30x, fwd+bwd 1.5-2.2x on Triton 3.6 / 3.9); other ROCm archs keep the dequant path.
+# ROCm archs where MXFP4 matmul_ogs was measured correct and faster than dequant; others keep the dequant path.
 _ROCM_MATMUL_OGS_ARCHS = frozenset({"gfx1151"})
 
 
