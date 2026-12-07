@@ -186,6 +186,10 @@ jobs:
         # dropping from three to two, eligibility refusals and scope restoration.
         run: python -m pytest tests/test_mlx_moe_metal.py -v -rs
 
+      - name: tests/test_mlx_repack_metal.py
+        # Fast Verify lane-tile and compact-record repacking: bit-exact round trips, reader parity and restore paths.
+        run: python -m pytest tests/test_mlx_repack_metal.py -v -rs
+
       - name: tests/test_mlx_decode_metal.py
         # The recurrent decode conv/SiLU kernel: bit-exactness against the native
         # reduction and rounding, the prefill/decode split, restoration, and every
