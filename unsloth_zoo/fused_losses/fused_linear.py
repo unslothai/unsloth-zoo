@@ -2205,26 +2205,31 @@ def _score_dupes(ids, valid, gall = None):
     return g_id, write, scored
 
 
-def _score_tail(hidden, weight, bias, ids, inset, inv_t, scale, cap, compute_dtype):
-    """log(1 - sum p) over the distinct score ids (inset), as logsumexp of the other logits - logsumexp of all, from
-    fp32-output logits: 1 - sum p of the ids' log-probs cancels once the ids hold nearly all the mass (the ids'
-    logit rounding exceeds the tail). One extra vocabulary GEMM, row chunked; 0 for rows without ids."""
+def _score_tail(hidden, weight, bias, ids, inset, inv_t, scale, cap, compute_dtype, half_logits = False, rows = 0):
+    """log(1 - sum p) over the distinct score ids (inset) as -softplus(lse(ids) - lse(others)), which cancels neither
+    when the ids hold nearly all the mass nor little of it. Logits round as the vocabulary pass does (half_logits) so
+    the backward's p / T stays normalized; 0 for rows without ids."""
     N = hidden.shape[0]
     V = weight.shape[0]
     out = torch.zeros(N, device = weight.device, dtype = _stat_dtype(compute_dtype))
     w = weight.to(compute_dtype).t()
-    step = max(1, min(N, (1 << 26) // max(V, 1)))
+    # ~4 live [step, V] fp32 temporaries (logits, transform, exp).
+    step = max(1, min(N, (1 << 26) // max(V, 1), _budget_bytes(weight.device) // (16 * max(V, 1))))
+    if rows != 0:
+        step = max(1, min(step, abs(rows)))
     with torch.autocast(weight.device.type, enabled = False):
         for a in range(0, N, step):
             b = min(a + step, N)
             x = _mm_fp32(hidden[a:b].to(compute_dtype), w)
+            if half_logits:
+                x = x.to(compute_dtype).to(out.dtype)
             if bias is not None:
                 x = x + bias.to(x.dtype)
             z = _torch_transform(x, scale, cap)[0] * inv_t
-            lse = torch.logsumexp(z, -1)
+            lse_in = torch.where(inset[a:b], z.gather(1, ids[a:b]), -math.inf).logsumexp(-1)
             hit = torch.where(inset[a:b], -math.inf, math.inf).to(z.dtype)
             z.scatter_reduce_(1, ids[a:b], hit, "amin")
-            out[a:b] = torch.logsumexp(z, -1) - lse
+            out[a:b] = -torch.nn.functional.softplus(lse_in - torch.logsumexp(z, -1))
     return out.clamp_min(math.log(torch.finfo(torch.float32).tiny))
 
 
@@ -2246,13 +2251,17 @@ def _score_logits(hidden, weight, bias, ids, compute_dtype, half_logits):
 
 
 def _score_overwrite(dz, ids, vals, write, first, last):
-    # amin/amax overwrite, not x - x: a half dz can overflow to inf, and inf - inf is NaN. Out-of-tile writes no-op.
+    # Plain scatter: dz at an id can be inf or NaN (half dz, shifted tail, saturated softcap), which x - x and
+    # amin/amax keep. Unwritten entries repeat the row's first written (column, value): equal indices, equal values.
     loc = ids - first
     ok = write & (loc >= 0) & (loc < last - first)
     loc = loc.clamp(0, last - first - 1)
-    inf = torch.full((), math.inf, device = dz.device, dtype = dz.dtype)
-    dz.scatter_reduce_(1, loc, torch.where(ok, -inf, inf), "amin")
-    dz.scatter_reduce_(1, loc, torch.where(ok, vals.to(dz.dtype), -inf), "amax")
+    vals = vals.to(dz.dtype)
+    j = ok.to(torch.uint8).argmax(-1, keepdim = True)
+    has = ok.any(-1, keepdim = True)
+    loc_j = torch.where(has, loc.gather(1, j), torch.zeros_like(j))
+    val_j = torch.where(has, vals.gather(1, j), dz[:, :1])
+    dz.scatter_(1, torch.where(ok, loc, loc_j), torch.where(ok, vals, val_j))
 
 
 def _score_impl(hidden, weight, bias, targets, mask, score_ids, temperature, mul, div, cap, compute_dtype,
@@ -2264,8 +2273,8 @@ def _score_impl(hidden, weight, bias, targets, mask, score_ids, temperature, mul
     fp32_logits, exact_mode = _logits_mode(device, compute_dtype)
     if need_any and not _RECOMPUTE_FP32:
         fp32_logits = False
-    x = _score_logits(hidden, weight, bias, ids, compute_dtype,
-                      compute_dtype in _HALF and not fp32_logits and not exact_mode)
+    half_logits = compute_dtype in _HALF and not fp32_logits and not exact_mode
+    x = _score_logits(hidden, weight, bias, ids, compute_dtype, half_logits)
     z = _torch_transform(x, scale, cap_)[0] * inv_t
     pick = torch.where(valid, z, torch.full_like(z, -math.inf)).argmax(-1, keepdim = True)
     ref = torch.where(valid.any(-1), ids.gather(1, pick).squeeze(1), torch.full_like(ids[:, 0], -1))
@@ -2276,7 +2285,8 @@ def _score_impl(hidden, weight, bias, targets, mask, score_ids, temperature, mul
     lp = torch.where(valid, logps.to(z.dtype).unsqueeze(1) + (z - z.gather(1, pick)), torch.zeros_like(z))
     if want_tail:
         _, write, scored = _score_dupes(ids, valid)
-        tail = _score_tail(hidden, weight, bias, ids, write & scored, inv_t, scale, cap, compute_dtype).float()
+        tail = _score_tail(hidden, weight, bias, ids, write & scored, inv_t, scale, cap, compute_dtype, half_logits,
+                           rows).float()
     else:
         tail = torch.zeros_like(lse)
     lp = lp.float()
@@ -2307,7 +2317,8 @@ def _score_bwd_impl(hidden, weight, bias, targets, mask, score_ids, ref, x, idx,
     # 1 / T sized terms cancel. Clamped tails (forward floor) get no tail gradient.
     gt = gt.to(device = device, dtype = sd).unsqueeze(1)
     tl = tail.to(sd).unsqueeze(1)
-    floor = torch.tensor(math.log(torch.finfo(torch.float32).tiny)).item()
+    # The fp32 value of the forward clamp, whatever the default dtype / device.
+    floor = torch.tensor(math.log(torch.finfo(torch.float32).tiny), dtype = torch.float32, device = "cpu").item()
     live = (tail.float() > floor).unsqueeze(1) & (write & scored).any(-1, keepdim = True)
     # Below e^-69 the off-id p_v flush to 0 against T: those rows take the pass against lse + log T (p_v / T <= 1)
     # with G scaled by T, unless p_id / T times G would overflow fp32.
