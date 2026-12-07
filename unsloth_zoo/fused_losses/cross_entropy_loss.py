@@ -911,8 +911,6 @@ def _warn_module_head(reason):
 
 
 def quantized_head_weight(lm_head):
-    """True when a head weight is a TorchAO quantized tensor (QAT convert, quantize_): the fused kernels take a dense
-    weight, and only the head's own forward applies the scheme's activation quantization."""
     if not isinstance(lm_head, torch.nn.Module):
         return False
     # torchao is imported by whoever quantized the head; never import it here.
@@ -926,8 +924,6 @@ def quantized_head_weight(lm_head):
 
 
 def lm_head_needs_module_forward(lm_head):
-    """True when only lm_head.forward() gives the right logits: a live PEFT adapter anywhere in the head, or a
-    quantized (converted) head weight."""
     # A packed head has no dense weight for the fused paths to read.
     if packed_lm_head(lm_head) is not None:
         return True

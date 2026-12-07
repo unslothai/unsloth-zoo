@@ -3106,8 +3106,7 @@ def _compute_dtype(hidden, weight):
 
 
 def _dense_head(weight):
-    """A TorchAO quantized head weight (QAT convert) has no dispatch for these custom ops: dequantize it. Weight only;
-    unsloth_fused_ce_loss sends such a head through its own forward, which also quantizes the activations."""
+    """Dequantize a TorchAO head weight (no custom-op dispatch); activation quantization stays in the module forward."""
     base_cls = getattr(sys.modules.get("torchao.utils"), "TorchAOBaseTensor", None)
     if base_cls is not None and isinstance(weight, base_cls):
         return weight.dequantize()

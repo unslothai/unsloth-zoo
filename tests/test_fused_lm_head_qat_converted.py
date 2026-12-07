@@ -14,9 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""A labelled forward after QAT convert: the lm_head weight is a TorchAO quantized tensor, which the fused CE custom
-ops cannot dispatch. The loss must take the head's own forward and match the converted model's real logits (CPU)."""
-
 import pytest
 import torch
 import torch.nn.functional as F
@@ -72,7 +69,7 @@ def test_converted_head_labelled_forward(scheme):
     assert isinstance(head.weight, TorchAOBaseTensor)
     assert lm_head_needs_module_forward(head)
     with torch.no_grad():
-        loss = _fused_loss(head, hidden, labels)  # NotImplementedError before the fix
+        loss = _fused_loss(head, hidden, labels)  # Regression: fused ops raised NotImplementedError for this head.
         ref = _stock_loss(head, hidden, labels)
     torch.testing.assert_close(loss, ref, rtol = 1e-5, atol = 1e-5)
     # Convert numerics are the fake quant numerics, up to rounding.
@@ -102,7 +99,7 @@ def test_fused_ops_dequantize_quantized_weight():
 
 @pytest.mark.parametrize("peft_lora", [False, True])
 def test_per_tensor_activation_scale_keeps_ignored_rows(peft_lora):
-    # A per-tensor activation scale reads every row, including ignored ones (the last row after the shift).
+    # Per-tensor activation scale reads ignored rows too (the last hidden row is dropped by the shift).
     from torchao.quantization import Int8DynamicActivationInt8WeightConfig
     from torchao.quantization.granularity import PerTensor
 
