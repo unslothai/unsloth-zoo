@@ -419,7 +419,7 @@ def test_lazy_weights_env_leaves_the_load_lazy(tmp_path, monkeypatch):
 def test_a_full_fine_tune_never_trains_integer_leaves():
     from mlx.utils import tree_flatten
     table = nn.Embedding(4, 2)
-    table.offsets, table.mask = mx.array([0, 3], mx.int64), mx.array([True, False])   # Qwen4's n-gram constants are int64
+    table.offsets, table.mask = mx.array([0, 3], mx.int64), mx.array([True, False])
     model = nn.Sequential(nn.Linear(2, 2), table)
     _finish_load(model, None)
     assert sorted(k for k, _ in tree_flatten(model.trainable_parameters())) == ["layers.0.bias", "layers.0.weight", "layers.1.weight"]
@@ -1526,9 +1526,9 @@ def test_offload_inventory(tmp_path):
     table = mx.zeros((32, 8), mx.bfloat16)
     mx.save_safetensors(str(tmp_path / "extra.safetensors"), {
         "language_model.model.embed_tokens_per_layer.weight": table,
-        "model.layers.1.ple_embedding.ngram_embedding.0.weight": table,  # mlx-lm's per-head n-gram table
+        "model.layers.1.ple_embedding.ngram_embedding.0.weight": table,
         "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight": table[:16],
-        **{f"model.language_model.layers.2.ple.ple_embedding.ngram_embedding.{k}": table[:16] for k in ("shard_0.weight", "weight_scale")},  # FP8
+        **{f"model.language_model.layers.2.ple.ple_embedding.ngram_embedding.{k}": table[:16] for k in ("shard_0.weight", "weight_scale")},
         "language_model.layers.1.engram.embed.weight": table,  # mlx-vlm maps it, never resident
         # the drafter head is never offloaded
         **{f"mtp.layers.0.switch_mlp.{p}.{f}": table for p in ("gate_proj", "up_proj", "down_proj") for f in ("weight", "scales")},

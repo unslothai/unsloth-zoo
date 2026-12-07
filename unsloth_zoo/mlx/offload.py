@@ -504,8 +504,7 @@ def ple_sites(model):
 
 
 def _checkpoint_name(store, name):
-    """Checkpoint name for a parameter: its MLX name, the Hugging Face layout (text layout for a text checkpoint mlx-vlm wraps,
-    mlx-lm's one n-gram table per head), or an `experts.` stack (omlx)."""
+    """Checkpoint name for a parameter in its MLX, Hugging Face or mlx-lm (one n-gram table per head) layout, or omlx's `experts.` stack."""
     if name in store.specs:
         return name
     prefix = "language_model.model."

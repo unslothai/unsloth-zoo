@@ -593,7 +593,6 @@ def test_vlm_prompt_patch_matches_published_model_type_case_insensitively(monkey
         "model_type": "NemotronH_Nano_Omni_Reasoning_V3",
     }, "Transcribe this audio.", num_audios=1)
     assert rendered == "configured"
-    # An aliased family mlx-vlm does not list takes its base's formats.
     assert prompt_utils.apply_chat_template(object(), {"model_type": "qwen4_moe"}, "Describe it.") == "configured"
     assert calls == [(configured, "Transcribe this audio.", 1), ("qwen4_exp", "Describe it.", 0)]
 

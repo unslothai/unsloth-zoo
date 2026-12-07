@@ -2730,7 +2730,6 @@ def test_a_head_whose_overrides_name_its_checkpoint_paths_is_built_at_its_stored
 
 
 def _qwen4_moe_config(model):
-    """The `qwen4` fixture as a qwen4_moe checkpoint states it; mlx-vlm's own qwen4_moe defaults these differently."""
     args = model.language_model.args
     pinned = {k: getattr(args, k) for k in ("indexer_head_dim", "split_ngram_parts", "output_gate_type", "rope_parameters")}
     vision = dict(model_type = "qwen4_moe_vision", depth = 1, hidden_size = 64, num_heads = 2, intermediate_size = 128, out_hidden_size = 512,
@@ -2750,7 +2749,6 @@ def test_a_qwen4_moe_checkpoint_loads_and_drafts_as_qwen4_exp(qwen4, tmp_path, m
     from unsloth_zoo.mlx.speculative import _Qwen4HeadDrafter, companion_drafter, has_native_mtp_head, native_mtp_drafter
     if "qwen4_moe" in vlm_utils.MODEL_REMAPPING and "qwen4_moe" not in loader._MLX_VLM_FAMILY_ALIASES_CHECKED:
         pytest.skip("mlx-vlm maps qwen4_moe itself")
-    # mlx-vlm's own qwen4_moe (when present) loads the checkpoint, but registers no MTP drafter for it.
     native = importlib.util.find_spec("mlx_vlm.models.qwen4_moe") is not None
     drafter_cls = importlib.import_module("mlx_vlm.speculative.drafters.qwen4_exp_mtp.qwen4_exp_mtp").Qwen4ExpMTPDraftModel
     for package in ("qwen4_moe", "qwen4_moe_text"):   # registers its processor on first import, so before the snapshot
@@ -2762,7 +2760,7 @@ def test_a_qwen4_moe_checkpoint_loads_and_drafts_as_qwen4_exp(qwen4, tmp_path, m
     monkeypatch.setattr(loader, "_MLX_VLM_FAMILY_ALIASES_CHECKED", set())
     monkeypatch.setattr(vlm_utils, "MODEL_REMAPPING", {k: v for k, v in vlm_utils.MODEL_REMAPPING.items() if k != "qwen4_moe"})
     alias = loader._alias_mlx_vlm_family
-    monkeypatch.setattr(loader, "_alias_mlx_vlm_family", lambda *args: False)   # mlx-vlm not importable: a later call retries
+    monkeypatch.setattr(loader, "_alias_mlx_vlm_family", lambda *args: False)
     loader._ensure_mlx_vlm_family_alias("qwen4_moe")
     assert "qwen4_moe" not in loader._MLX_VLM_FAMILY_ALIASES_CHECKED
     monkeypatch.setattr(loader, "_alias_mlx_vlm_family", alias)
@@ -2793,12 +2791,11 @@ def test_a_qwen4_moe_checkpoint_loads_and_drafts_as_qwen4_exp(qwen4, tmp_path, m
     built, expected = dict(tree_flatten(drafter.model.parameters())), dict(tree_flatten(head.parameters()))
     assert built.keys() == expected.keys() and all(mx.array_equal(built[k], v) for k, v in expected.items())
 
-    # A companion drafter sets up the alias itself, nothing is wrapped twice, and a text-only checkpoint's type aliases too.
     monkeypatch.setattr(loader, "_MLX_VLM_FAMILY_ALIASES_CHECKED", set())
     monkeypatch.setattr(mtp_split, "MTP_SPLITTERS", {k: v for k, v in mtp_split.MTP_SPLITTERS.items() if not k.startswith("qwen4_moe")})
     monkeypatch.setattr(vlm_utils, "MODEL_REMAPPING", {k: v for k, v in vlm_utils.MODEL_REMAPPING.items() if k != "qwen4_moe"})
     patched = inspect.getattr_static(drafter_cls, "validate_target_compatibility")
-    assert type(companion_drafter(tmp_path, loaded)) is _Qwen4HeadDrafter   # mlx-vlm checks a companion's target by name
+    assert type(companion_drafter(tmp_path, loaded)) is _Qwen4HeadDrafter
     assert inspect.getattr_static(drafter_cls, "validate_target_compatibility") is patched
     monkeypatch.setattr(loader, "_MLX_VLM_FAMILY_ALIASES_CHECKED", set())
     monkeypatch.setattr(mtp_split, "MTP_SPLITTERS", {k: v for k, v in mtp_split.MTP_SPLITTERS.items() if not k.startswith("qwen4_moe")})
@@ -2815,7 +2812,6 @@ def test_a_cold_prequantized_qwen4_moe_load_routes_by_its_alias(tmp_path, monkey
     from unsloth_zoo.mlx import loader
     if importlib.util.find_spec("mlx_vlm.models.qwen4_moe") is not None:
         pytest.skip("mlx-vlm has qwen4_moe itself")
-    # Leave the alias's process-wide state as it was for the tests after this one.
     drafter_cls = qwen4_exp_mtp.qwen4_exp_mtp.Qwen4ExpMTPDraftModel
     for owner, name in ((qwen4_exp.VisionModel, "__init__"), (AutoProcessor, "from_pretrained"), (drafter_cls, "validate_target_compatibility")):
         monkeypatch.setattr(owner, name, inspect.getattr_static(owner, name))
@@ -2839,7 +2835,6 @@ def test_a_qwen4_moe_checkpoint_in_mlx_lm_layout_loads_as_the_model_it_was_conve
     from unsloth_zoo.mlx import loader, utils as zoo_utils
     from unsloth_zoo.mlx.offload import offload_ple
     from unsloth_zoo.mlx.speculative import _Qwen4HeadDrafter, native_mtp_drafter
-    # Leave the alias's process-wide state as it was for the tests after this one.
     drafter_cls = qwen4_exp_mtp.qwen4_exp_mtp.Qwen4ExpMTPDraftModel
     from transformers import AutoProcessor
     for package in ("qwen4_moe", "qwen4_moe_text"):   # registers its processor on first import, so before the snapshot
@@ -2857,12 +2852,10 @@ def test_a_qwen4_moe_checkpoint_in_mlx_lm_layout_loads_as_the_model_it_was_conve
     sanitize = inspect.getattr_static(cls, "sanitize")
     monkeypatch.setattr(cls, "sanitize", getattr(sanitize, "__wrapped__", sanitize))
     model, ids = qwen4
-    # mlx-lm's layout: no language_model prefix, folded norms, block_inject_weight merged, one n-gram table per head.
     folded = ("q_layernorm.weight", "k_layernorm.weight", "q_norm.weight", "k_norm.weight", "hc_norm.weight",
-              "norm_key.weight", "norm_query.weight", "norm_conv.weight")   # mlx-lm's _FOLD_ONE
+              "norm_key.weight", "norm_query.weight", "norm_conv.weight")
     lm = {k: v.astype(mx.float32) + 1 if k.endswith(folded) else v
           for k, v in tree_flatten(model.language_model.parameters())}
-    # mlx-lm names every quantized module under its own path; one read under another name gets a default none uses.
     spec = lambda m: {"group_size": m.group_size, "bits": m.bits, "mode": "affine"}
     quantization = {"group_size": 64, "bits": 6, "mode": "affine"}
     for path, module in model.language_model.named_modules():
@@ -2874,7 +2867,7 @@ def test_a_qwen4_moe_checkpoint_in_mlx_lm_layout_loads_as_the_model_it_was_conve
                 down, inject = f"{path}.input_mix_weight_down.{part}", f"{path}.block_inject_weight.{part}"
                 lm[down] = mx.concatenate([lm[down], lm.pop(inject)])
         if path.endswith("ple_embedding"):
-            for constant in ("layer_multipliers", "ngram_heads_vocab_sizes", "ngram_heads_offsets"):   # mlx-lm drops them
+            for constant in ("layer_multipliers", "ngram_heads_vocab_sizes", "ngram_heads_offsets"):
                 del lm[f"{path}.{constant}"]
             shards = range(len(module.ngram_embedding.shards))
             table = {part: mx.concatenate([lm.pop(f"{path}.ngram_embedding.shards.{i}.{part}") for i in shards]) for part in parts}
@@ -2886,7 +2879,7 @@ def test_a_qwen4_moe_checkpoint_in_mlx_lm_layout_loads_as_the_model_it_was_conve
     # An MTP head grafted on as-is (HF layout): its own block_inject_weight must not read as a non-mlx-lm trunk.
     head = qwen4_exp_mtp.Model(qwen4_exp_mtp.ModelConfig.from_dict({"text_config": QWEN4_TEXT}))
     nn.quantize(head, group_size = 32, bits = 4, class_predicate = lambda name, layer: hasattr(layer, "to_quantized") and not name.endswith("mlp.gate"))
-    prefix = "model.mtp." if model_type == "qwen4_moe" else "language_model.mtp."   # mlx-vlm's drafter reads either
+    prefix = "model.mtp." if model_type == "qwen4_moe" else "language_model.mtp."
     mtp = {f"{prefix}{k}": v for k, v in tree_flatten(head.parameters())}
     assert any(".block_inject_weight." in k for k in mtp)
     mx.save_safetensors(str(tmp_path / "model.safetensors"), {**lm, **mtp}, metadata = {"format": "mlx"})
@@ -2897,16 +2890,14 @@ def test_a_qwen4_moe_checkpoint_in_mlx_lm_layout_loads_as_the_model_it_was_conve
         vlm_utils.load_model(tmp_path)
     loader._ensure_qwen4_mlx_lm_layout(model_type)
     loaded = vlm_utils.load_model(tmp_path)
-    loader._ensure_qwen4_mlx_lm_layout(model_type)   # wraps once
+    loader._ensure_qwen4_mlx_lm_layout(model_type)
     assert cls.sanitize.__wrapped__ is getattr(sanitize, "__wrapped__", sanitize)
-    # The GGUF export's norm-offset probe sees upstream's sanitize, which shifts nothing here.
     assert zoo_utils._mlx_measure_norm_offsets(lambda probe: zoo_utils._mlx_sanitize_probe(loaded, probe), {**lm, **mtp}) == {}
     prompt, expected = mx.array([ids[0]]), model.language_model(mx.array([ids[0]])).logits
     assert mx.allclose(loaded.language_model(prompt).logits, expected, atol = 2e-2, rtol = 2e-2)
-    norms = {k: v for k, v in tree_flatten(model.language_model.parameters()) if k.endswith(folded)}   # a short prompt skips the indexer's
+    norms = {k: v for k, v in tree_flatten(model.language_model.parameters()) if k.endswith(folded)}
     params = dict(tree_flatten(loaded.language_model.parameters()))
     assert len({k.rsplit(".", 2)[-2] for k in norms}) == len(folded) and all(mx.allclose(v, params[k], atol = 1e-2) for k, v in norms.items())
-    # mlx-lm's per-head n-gram tables are read back from the checkpoint when offloaded.
     report = offload_ple(loaded, str(tmp_path), 1.0)
     assert report["tables"] > 0 and report["skipped"] == []
     assert mx.allclose(loaded.language_model(prompt).logits, expected, atol = 2e-2, rtol = 2e-2)
@@ -4141,8 +4132,8 @@ def test_fast_verify_available_reports_what_the_lane_kernel_takes(qwen_4bit, mon
     assert checkpoint(dict(model_type = "qwen3_5_moe", quantization = quantization), tensors) == (True, "", 2)
     assert checkpoint(dict(model_type = "gemma4", quantization = quantization), tensors) == (False, "no_eligible_projections", 0)
     text, prefixed = {f"model.{k}": v for k, v in tensors.items()}, dict(mode = "mxfp4", **{"model.language_model.p136": quantization})
-    assert checkpoint(dict(model_type = "qwen3_5_moe", quantization = prefixed), text) == (True, "", 1)   # one module, two prefixes
-    checkpoint(dict(model_type = "qwen4", quantization = quantization), tensors)   # a cold check imports nothing of mlx-vlm
+    assert checkpoint(dict(model_type = "qwen3_5_moe", quantization = prefixed), text) == (True, "", 1)
+    checkpoint(dict(model_type = "qwen4", quantization = quantization), tensors)
     cold = subprocess.run([sys.executable, "-c", f"import sys; from unsloth_zoo.mlx import inference; print(inference.fast_verify_checkpoint_available({str(tmp_path)!r}).available, 'mlx_vlm' in sys.modules)"], capture_output = True, text = True, check = True)
     assert cold.stdout.split()[-2:] == [str(importlib.util.find_spec("mlx_vlm.models.qwen4") is not None), "False"]
     assert checkpoint(dict(model_type = "inkling2_loop", quantization = quantization), tensors) == (True, "", 2)

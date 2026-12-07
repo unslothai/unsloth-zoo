@@ -362,7 +362,6 @@ def test_a_linear_whose_weight_an_ancestor_reads_stays_unadapted_and_only_that_o
             self.o_proj = nn.Linear(HIDDEN, HIDDEN)
 
         def __call__(self, x):
-            # A grandchild's shape alone is read only on a sharded path (MiniMax M3), a child's is not.
             return x.astype(self.self_attn.o_proj.weight.dtype)[:self.cross_attn.o_proj.weight.shape[0]] \
                 + self.o_proj.weight.shape[0]
 

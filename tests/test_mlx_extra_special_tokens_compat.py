@@ -252,7 +252,7 @@ def test_materialize_serves_tokenizer_compat_beside_a_remote_code_tokenizer(tmp_
              "tokenizer_config.json": json.dumps({"tokenizer_class": "TokenizersBackend", "extra_special_tokens": ["<|im_end|>"]})}
     for name, text in files.items():
         (compat / name).write_text(text)
-    (compat / "config.json").write_text(json.dumps({"model_type": "tokenizer_export"}))   # only tokenizer files overlay
+    (compat / "config.json").write_text(json.dumps({"model_type": "tokenizer_export"}))
 
     load_path, returned_config = _materialize_mlx_vlm_config_override(str(source_dir), config_data)
     view = Path(load_path)
@@ -265,5 +265,5 @@ def test_materialize_serves_tokenizer_compat_beside_a_remote_code_tokenizer(tmp_
     assert patched["tokenizer_class"] == "TokenizersBackend" and patched["extra_special_tokens"] == {}
     assert json.loads((source_dir / "tokenizer_config.json").read_text()) == remote
 
-    (source_dir / "tokenizer.json").write_text('{"own": true}')   # a checkpoint's own fast tokenizer wins
+    (source_dir / "tokenizer.json").write_text('{"own": true}')
     assert _materialize_mlx_vlm_config_override(str(source_dir), config_data) == (str(source_dir), config_data)

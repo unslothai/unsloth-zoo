@@ -7077,7 +7077,6 @@ def _module_path(name):
 
 
 def _layer_quantization(quantization):
-    """Tensor prefix -> per-layer setting, matched by module path however the checkpoint prefixes it, as mlx-vlm does."""
     paths = {}
     for key, value in quantization.items():
         if isinstance(value, (dict, bool)):
@@ -7776,7 +7775,7 @@ _EXACT_VERIFY_CONTRACT = {
         "Qwen3_5BatchInvariantForward._linears": "1f44efb5714938af",
         "Qwen3_5BatchInvariantForward._layer": "f3f59ff9d0b68a50",
         "Qwen3_5BatchInvariantForward._model": "142df8a42c27c4f7",
-        # 0.7.5 stops the gradient on routed indices inference never reads; the third honours norm_topk_prob (False: top-k scores not renormalized).
+        # 0.7.5 stops the gradient on routed indices; the third hash honours norm_topk_prob.
         "Qwen3_5BatchInvariantForward._feed_forward": ("d1c424074fbf0c21", "b04b66c926777a23", "ef3a6fe5803fffed"),
         "Qwen3_5BatchInvariantForward._switch_glu": "6aa1f4defb45f54a",
         "_target_verify_linear": "190517e318ba4d7b",
@@ -11301,7 +11300,7 @@ def fast_verify_available(model):
     return _fast_verify_status(len(_lane_coverage(model, None)[3]))
 
 
-# mlx-vlm's own Qwen4 families build on qwen4_exp's language model; found on disk, as importing mlx_vlm has side effects.
+# Found on disk: importing mlx_vlm has side effects.
 _QWEN4_EXP_LANGUAGE_TYPES = ("qwen4", "qwen4_text", "qwen4_moe_text")
 
 
@@ -12993,7 +12992,6 @@ def fast_qsa_prefill(model, *, _modules = None):
 # read with concurrent preads instead, which release the GIL, and handed to the unchanged gather in place of the
 # memory map reads it would make.
 _PLE_STORAGE = "mlx_vlm.models.qwen4_exp.ple_storage"
-# The second body sizes packed rows by the manifest's bit width; this reads whole rows by stride either way.
 _PLE_READ_CONTRACT = {_PLE_STORAGE: {"QuantizedMMapNGramEmbedding._read_rows": ("4a31310895b56550", "41bd6ac6c98520c9")}}
 _PLE_READ_LOCK = RLock()
 _PLE_READ_CLASSES = {}

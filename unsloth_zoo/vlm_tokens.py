@@ -63,14 +63,14 @@ IMAGE_TOKENS = [
     "<|media_content|>",  # Kimi K2.5 / K2.7
     "<|media_pad|>",      # Kimi K2.5 / K2.7 (one per image, expanded by the model)
     "<|media_end|>",      # Kimi K2.5 / K2.7 (end media)
-    "<im_start>",         # Molmo (begin image)
-    "<im_end>",           # Molmo (end image)
-    "<im_patch>",         # Molmo
-    "<im_col>",           # Molmo (end of a patch row)
-    "<low_res_im_start>", # Molmo (begin low-resolution view)
-    "<im_low>",           # Molmo (low-resolution patch)
-    "<frame_start>",      # Molmo (begin video frame)
-    "<frame_end>",        # Molmo (end video frame)
+    "<im_start>",
+    "<im_end>",
+    "<im_patch>",
+    "<im_col>",
+    "<low_res_im_start>",
+    "<im_low>",
+    "<frame_start>",
+    "<frame_end>",
 ]
 
 AUDIO_TOKENS = [

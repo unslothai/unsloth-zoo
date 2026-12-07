@@ -3455,7 +3455,6 @@ def test_hadamard_packed_qwen3_5_trains_through_the_qwen3_5_compile_and_position
 def test_mlx_vlm_qwen4_families_are_registered_for_compiled_training_and_qwen_positions():
     import unsloth_zoo.mlx.compile as mc
     from unsloth_zoo.mlx.utils import _VLM_QWEN_FRAME_SPLIT_MODEL_TYPES, _VLM_QWEN_POSITION_MODEL_TYPES
-    # qwen4_moe builds qwen4_exp's classes; the rest are mlx-vlm's own Qwen4 architectures, only the MoE one with n-grams.
     qwen4 = {"qwen4_exp", "qwen4", "qwen4_text", "qwen4_moe_text"}
     assert qwen4 <= mc._VERIFIED_TRAINING_ARCHES
     bundle = next(b for b in mc.list_compile_pattern_bundles() if b.name == "qwen4_exp_ngram_compile")

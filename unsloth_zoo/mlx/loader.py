@@ -1453,8 +1453,7 @@ _TOKENIZER_SIDECAR_FILES = ("tokenizer.json", "tokenizer_config.json", "special_
 
 
 def _tokenizer_compat_sidecars(local_path):
-    """Tokenizer files under `tokenizer-compat/` of a checkpoint with no root tokenizer.json; Qwen4 ships its remote-code
-    tiktoken tokenizer that way, beside a fast tokenizer and Jinja chat template for loaders without remote code."""
+    """Tokenizer files in `tokenizer-compat/`, which Qwen4 ships for loaders without remote code; used when there is no root tokenizer.json."""
     compat = os.path.join(local_path, "tokenizer-compat")
     if os.path.isfile(os.path.join(local_path, "tokenizer.json")) or not os.path.isfile(os.path.join(compat, "tokenizer.json")):
         return {}
@@ -3834,14 +3833,10 @@ _MLX_VLM_FAMILY_ALIAS_LOCK = threading.RLock()
 
 
 def _ensure_mlx_vlm_family_alias(model_type) -> None:
-    """Serve an aliased family (`utils.MLX_VLM_FAMILY_ALIASES`) from its base when the installed mlx-vlm lacks it, and its
-    MTP drafter whenever mlx-vlm registers none for it.
-
-    Models resolve through `MODEL_REMAPPING`; the vision tower, processor routing, MTP splitters and the drafter's target
-    check name model types literally, so they get the alias too. Configs keep their own model_type."""
+    """Alias a family mlx-vlm lacks to its base, under every name lookups use literally; configs keep their own model_type."""
     from .utils import MLX_VLM_FAMILY_ALIASES
 
-    model_type = str(model_type or "").lower().removesuffix("_text")   # a text-only sibling takes its family's alias
+    model_type = str(model_type or "").lower().removesuffix("_text")
     base = MLX_VLM_FAMILY_ALIASES.get(model_type)
     if base is None or model_type in _MLX_VLM_FAMILY_ALIASES_CHECKED:
         return
@@ -3853,7 +3848,6 @@ def _ensure_mlx_vlm_family_alias(model_type) -> None:
 
 
 def _alias_mlx_vlm_family(model_type, base) -> bool:
-    """False when mlx-vlm or the base family could not be imported, so a later call retries."""
     try:
         from importlib.util import find_spec
         from mlx_vlm import utils as vlm_utils
@@ -3916,21 +3910,18 @@ _QWEN4_LM_FOLDED_NORMS = ("q_layernorm.weight", "k_layernorm.weight", "q_norm.we
                           "hc_norm.weight", "norm_key.weight", "norm_query.weight", "norm_conv.weight")
 _QWEN4_NGRAM_CONSTANTS = ("layer_multipliers", "ngram_heads_vocab_sizes", "ngram_heads_offsets")
 _QWEN4_LM_NGRAM_HEAD = re.compile(r"\.ngram_embedding\.(\d+)\.")
-# Outside the language model, so layout checks skip them. The vision tower passes through; a grafted MTP head is
-# dropped as mlx-vlm 0.8.3 drops it (0.8.1 / 0.8.2 drop only "mtp."), its drafter reading the checkpoint itself.
+# Outside the language model, so layout checks skip them; mlx-vlm 0.8.3 drops a grafted MTP head, whose drafter reads the checkpoint.
 _QWEN4_VISION_PREFIXES = ("vision_tower.", "model.visual.")
 _QWEN4_MTP_PREFIXES = ("mtp.", "model.mtp.", "language_model.mtp.")
 
 
 def _is_qwen4_mlx_lm_layout(weights) -> bool:
-    # mlx-lm drops the language_model prefix and merges block_inject_weight into input_mix_weight_down.
     trunk = [k for k in weights if not k.startswith(_QWEN4_VISION_PREFIXES + _QWEN4_MTP_PREFIXES)]
     return (any(k.startswith("model.layers.") for k in trunk)
             and not any(k.startswith(("language_model.", "model.language_model.")) or ".block_inject_weight." in k for k in trunk))
 
 
 def _from_qwen4_mlx_lm_layout(model, weights):
-    """Renames, unfolds and splits mlx-lm's qwen4_exp layout into mlx-vlm's, the n-gram tables staying one per head."""
     import mlx.core as mx
 
     out, derived = {}, []
@@ -3957,7 +3948,6 @@ def _from_qwen4_mlx_lm_layout(model, weights):
                     out[f"{path}.block_inject_weight.{part}"] = merged[rows:]
                     derived += (out[f"{down}.{part}"], out[f"{path}.block_inject_weight.{part}"])
         if name.endswith("ple_embedding"):
-            # mlx-lm dropped these after checking them against the config they are built from.
             for constant in _QWEN4_NGRAM_CONSTANTS:
                 out[f"{path}.{constant}"] = getattr(module, constant)
     # Lazy, these share one command buffer reading the whole checkpoint, which can outlast the Metal watchdog.
@@ -3966,7 +3956,6 @@ def _from_qwen4_mlx_lm_layout(model, weights):
 
 
 def _bind_qwen4_per_head_ngram_tables(model, weights, required) -> bool:
-    """Sizes the n-gram shards as the checkpoint's one table per head, so no table is copied."""
     from itertools import accumulate
     import mlx.nn as nn
 
@@ -3984,7 +3973,6 @@ def _bind_qwen4_per_head_ngram_tables(model, weights, required) -> bool:
                 raise ValueError(f"Unsloth: language_model.{name} n-gram tables do not match the configured head sizes")
             continue
         bound = True
-        # Sanitize is replayed on a loaded model, whose tables are already bound.
         if table.shard_sizes != tuple(sizes):
             table.shard_sizes = tuple(sizes)
             table.shards = [nn.Embedding(size, table.dims) for size in sizes]
@@ -3993,7 +3981,6 @@ def _bind_qwen4_per_head_ngram_tables(model, weights, required) -> bool:
 
 
 def _qwen4_injects_packed_like_mix_down(weights) -> set:
-    """block_inject_weight modules packed as their input_mix_weight_down, as when split from mlx-lm's merged tensor."""
     found = set()
     for key in weights:
         if not key.endswith(".block_inject_weight.scales"):
@@ -4021,9 +4008,7 @@ def _qwen4_mlx_lm_quantization_paths(path, injects, bound) -> tuple:
 
 
 def _keep_qwen4_ngram_tables_resident(model_type) -> None:
-    """mlx-vlm 0.8.3's qwen4_exp sanitize swaps float n-gram tables for rows read on the host from the checkpoint;
-    training, runtime quantization, full fine-tuning and every sanitize replay read the tables as parameters, so
-    they stay resident, as before 0.8.3."""
+    """Keep qwen4's n-gram tables as parameters: mlx-vlm 0.8.3 would swap them for host reads that training and quantization cannot use."""
     if not str(model_type or "").lower().startswith("qwen4"):
         return
     try:
@@ -4035,7 +4020,6 @@ def _keep_qwen4_ngram_tables_resident(model_type) -> None:
 
 
 def _ensure_qwen4_mlx_lm_layout(model_type) -> None:
-    """Let mlx-vlm's Qwen4-MoE read mlx-lm's layout; marked as Unsloth Studio's `mlx_qwen4_moe` patch, so only one wraps."""
     if str(model_type or "").lower() not in _QWEN4_MOE_MODEL_TYPES:
         return
     cls = _resolve_mlx_vlm_model_class(model_type)
@@ -4045,7 +4029,6 @@ def _ensure_qwen4_mlx_lm_layout(model_type) -> None:
 
     @wraps(original)
     def sanitize(self, weights):
-        # Stand-ins replayed without the model's modules only rename.
         if (str(getattr(self.config, "model_type", "") or "").lower() in _QWEN4_MOE_MODEL_TYPES
                 and getattr(self, "language_model", None) is not None):
             # The GGUF export's norm-offset probe must see only upstream's sanitize, not this unfolding.
@@ -4278,8 +4261,7 @@ def _freeze_text_only_full_finetune(model) -> None:
 
 
 def _freeze_integer_leaves(model) -> None:
-    """Integer and bool arrays (Qwen4's n-gram hash constants) take no gradient; a full fine-tune's optimizer would
-    still cast them to float and break the lookups they index."""
+    """Integer and bool arrays take no gradient; an optimizer casting them to float would break the lookups they index."""
     import mlx.core as mx
     import mlx.nn as nn
 
@@ -8897,8 +8879,6 @@ def _attribute_chain(node):
 
 
 def _weights_read_in_call(cls):
-    """Descendant paths whose `.weight` a `__call__` in cls's MRO reads directly, as ERNIE 5.5's HCA compressor reads
-    its projections' and Ergo's decoder layer reads `self_attn.o_proj`'s."""
     names = _WEIGHT_READERS.get(cls)
     if names is None:
         names = set()
@@ -8921,7 +8901,6 @@ def _weights_read_in_call(cls):
 
 
 def _adaptable(root, path):
-    """False when an ancestor's `__call__` reads the linear's weight directly, which an adapter or quantization breaks."""
     parts = str(path).split(".")
     for split in range(len(parts)):
         owner = _navigate(root, ".".join(parts[:split])) if split else root

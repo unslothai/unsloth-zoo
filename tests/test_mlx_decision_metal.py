@@ -861,7 +861,7 @@ def test_trainer_follows_the_evaluation_and_logging_schedule_it_is_given(checkpo
 
 def test_clef_full_fine_tune_trains_the_decoder_but_not_the_output_embedding(clef, monkeypatch):
     clef[0].model.vision_tower = Linear(2, 2)
-    clef[0].model.language_model.model.layers[0].mlp.offsets = mx.array([0, 3], mx.int64)   # as Qwen4's n-gram constants
+    clef[0].model.language_model.model.layers[0].mlp.offsets = mx.array([0, 3], mx.int64)
     network, checkpointed = clef_training_network(clef[0], full_finetuning = True, gradient_checkpointing = False), []
     monkeypatch.setattr("unsloth_zoo.mlx.utils.apply_gradient_checkpointing", checkpointed.append)
     with network.training_run():

@@ -117,7 +117,6 @@ _VERIFIED_TRAINING_ARCHES: set[str] = {
     "qwen3_omni_moe",
     "qwen3_vl_moe",
     "qwen3_vl",
-    # Also serves Qwen4-MoE checkpoints, which load as qwen4_exp; the others are mlx-vlm's own Qwen4 families.
     "qwen4_exp",
     "qwen4",
     "qwen4_text",
@@ -4858,7 +4857,6 @@ def _install_glm4v_family_compile_patches(arch):
 
 
 def prepare_sharded_ngram_tables(model) -> None:
-    """Record each qwen4_exp n-gram table's per-head id ranges on the host, before training traces or runs them."""
     try:
         modules = list(model.modules())
     except Exception:
@@ -4872,7 +4870,6 @@ def prepare_sharded_ngram_tables(model) -> None:
 
 
 def _device_sharded_gather(table, indices):
-    """ShardedEmbedding's gather on device: each column sums its id range's shards, masked, onto zeros as upstream does."""
     import mlx.core as mx
 
     columns = indices.shape[-1]
@@ -4894,7 +4891,6 @@ def _device_sharded_gather(table, indices):
     return mx.stack(parts, axis=1).reshape(*indices.shape, table.dims)
 
 
-# The MoE families whose decoder (and n-gram table) is qwen4_exp's; dense qwen4 / qwen4_text have no table.
 _QWEN4_NGRAM_ARCHES = ("qwen4_exp", "qwen4_moe_text")
 
 

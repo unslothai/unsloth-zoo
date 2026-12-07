@@ -468,7 +468,6 @@ def test_stack_named_backbone_beside_the_head_yields_hidden_states():
 
 
 def test_a_backbone_requiring_every_argument_and_returning_captures_yields_hidden_states():
-    # MiniCPM5 shape: every argument is required, and the captured layers come back beside the hidden states.
     from unsloth_zoo.mlx import utils as U
 
     nn = U.nn
@@ -489,7 +488,6 @@ def test_a_backbone_requiring_every_argument_and_returning_captures_yields_hidde
     lm = _LM()
     assert U._forward_text_hidden_states(lm, "ids") == ("ids", None, None, None, None)
     assert U._forward_text_hidden_states(lm, "ids", inputs_embeds="merged") == ("ids", None, None, "merged", None)
-    # An mRoPE prefill adds positions without dropping what the caller passed.
     lm._position_ids, lm.args = None, {"rope_parameters": {"mrope_section": [2, 1, 1]}}
     ids = U.mx.zeros((1, 3), dtype=U.mx.int32)
     _, cache, capture, _, positions = U._forward_text_hidden_states(lm, ids, capture_layers=[1])

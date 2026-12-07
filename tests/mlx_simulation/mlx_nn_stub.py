@@ -78,7 +78,6 @@ class Module:
         return isinstance(value, (torch.Tensor, Module, dict, list, tuple))
 
     def items(self):
-        """Mirror MLX's dict-backed module state."""
         keys = dict.fromkeys([*(key for key in vars(self) if key in self), *sorted(self._mlx_property_state)])
         return [(key, getattr(self, key)) for key in keys]
 

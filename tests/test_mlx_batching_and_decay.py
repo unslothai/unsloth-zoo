@@ -3006,13 +3006,12 @@ def test_vision_preference_plan_is_excluded_from_eager_fallback_refetch():
 
 
 def test_qwen4_ngram_tables_stay_resident(monkeypatch):
-    """mlx-vlm 0.8.3 swaps float n-gram tables for host reads of the checkpoint; zoo keeps them parameters."""
     storage = pytest.importorskip("mlx_vlm.models.qwen4_exp.ple_storage")
     if not hasattr(storage, "offload_ngram_embeddings"):
         pytest.skip("this mlx-vlm keeps n-gram tables as parameters")
     from unsloth_zoo.mlx import loader
 
-    def offload(model, weights, sources):   # stands in for upstream's, which an earlier load may have replaced
+    def offload(model, weights, sources):
         raise AssertionError("n-gram tables offloaded")
     monkeypatch.setattr(storage, "offload_ngram_embeddings", offload)
     loader._materialize_mlx_vlm_config_override(None, {"model_type": "qwen3_5"})
@@ -3024,7 +3023,6 @@ def test_qwen4_ngram_tables_stay_resident(monkeypatch):
 
 
 def test_qwen4_exp_ngram_table_gathers_on_device_while_training_as_upstream(monkeypatch):
-    """qwen4_exp's n-gram table reads ids on the host, which mx.compile refuses; training gathers on device, bit for bit."""
     _skip_if_mlx_core_was_replaced()
     from types import SimpleNamespace
     language = pytest.importorskip("mlx_vlm.models.qwen4_exp.language")
@@ -3035,7 +3033,6 @@ def test_qwen4_exp_ngram_table_gathers_on_device_while_training_as_upstream(monk
     monkeypatch.setattr(language.ShardedEmbedding, "__call__", native)
     monkeypatch.setattr(mc, "_PATCHED_ARCHES", set(mc._PATCHED_ARCHES))
     mx.random.seed(0)
-    # Uneven shards; one head's ids start mid-shard and another's span several shards.
     table = language.ShardedEmbedding(100, 8, 7)
     mx.eval(table.parameters())   # unevaluated init would be fused into the compiled gather and rounded differently
     ranges = ((0, 31), (31, 70), (70, 100))
@@ -3051,13 +3048,13 @@ def test_qwen4_exp_ngram_table_gathers_on_device_while_training_as_upstream(monk
     mc._runtime_patch_primitive_installers()["qwen4_exp_ngram_compile_runtime"]()
     table.train()
     gathered = mx.compile(lambda indices: table(indices))
-    for _ in range(2):   # with each head's ranges, then over every shard
+    for _ in range(2):
         actual = gathered(ids)
         assert actual.dtype == expected.dtype and mx.array_equal(actual, expected)
         vars(table).pop("_unsloth_column_ranges", None)
         gathered = mx.compile(lambda indices: table(indices))
     table.eval()
-    with pytest.raises(ValueError, match = "eval"):   # inference keeps upstream's host read
+    with pytest.raises(ValueError, match = "eval"):
         mx.compile(lambda indices: table(indices))(ids)
 
     # Unsloth Studio may serve oMLX's qwen4_exp instead, whose table takes column ranges and may be fused.
@@ -3079,7 +3076,7 @@ def test_qwen4_exp_ngram_table_gathers_on_device_while_training_as_upstream(monk
     model = type("Model", (), {"__module__": "mlx_vlm.models.qwen4_exp.qwen4_exp"})()
     model.config = SimpleNamespace(model_type="qwen4_moe", text_config=SimpleNamespace(ple_storage=None))
     assert resolve_training_compile(model, policy=MLXVLMCompilePolicy(mode="best_effort")).enabled
-    model.config.text_config.ple_storage = {"manifest": "ple/manifest.json"}   # disk rows go through NumPy
+    model.config.text_config.ple_storage = {"manifest": "ple/manifest.json"}
     assert not resolve_training_compile(model, policy=MLXVLMCompilePolicy(mode="best_effort")).enabled
-    model.config = SimpleNamespace(model_type="qwen4_moe_text", ple_storage={"manifest": "ple/manifest.json"})   # text-only: flat config
+    model.config = SimpleNamespace(model_type="qwen4_moe_text", ple_storage={"manifest": "ple/manifest.json"})
     assert not resolve_training_compile(model, policy=MLXVLMCompilePolicy(mode="best_effort")).enabled

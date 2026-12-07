@@ -2021,7 +2021,6 @@ def _forward_text_hidden_states(model, inputs, inputs_embeds=None, **kwargs):
         if inputs_embeds is not None:
             backbone_kwargs[embed_kwarg] = inputs_embeds
         hidden = backbone(inputs, **backbone_kwargs)
-        # MiniCPM5's backbone also returns the hidden states its speculative drafter captures.
         return hidden[0] if isinstance(hidden, tuple) else hidden
 
     if not _has_direct_hidden_stack(model):
@@ -3612,8 +3611,7 @@ def _filter_backbone_kwargs(backbone, kwargs):
     if "image_mask" in params and "image_mask" not in kwargs:
         kwargs = dict(kwargs)
         kwargs["image_mask"] = kwargs.pop("visual_pos_masks", None)
-    # Arguments after the tokens that a backbone requires but this call has no value for, such as MiniCPM5's cache
-    # and capture_layers, take None, their meaning when absent.
+    # Required backbone arguments this call lacks (MiniCPM5's cache, capture_layers) take None.
     required = [
         name for name, param in list(params.items())[1:]
         if param.default is inspect.Parameter.empty and name not in kwargs
@@ -3906,8 +3904,6 @@ def _normalize_grid_thw(grid_thw):
     return tuple(normalized)
 
 
-# Qwen4-MoE is Qwen4-Exp under another name (identical modeling code and weight names); an mlx-vlm without the alias
-# serves it from the base family (loader._ensure_mlx_vlm_family_alias).
 MLX_VLM_FAMILY_ALIASES = {"qwen4_moe": "qwen4_exp"}
 
 
@@ -4384,7 +4380,6 @@ _VLM_WIDTH_PADDABLE_KEYS = {
 # Width-derived arrays generated AFTER width finalization (sequence axis last).
 _VLM_WIDTH_GENERATED_KEYS = ("position_ids",)
 # Model types whose position ids the position phase builds and rebuilds after planned padding; elsewhere ids are processor-authored, so the batch declines.
-# As mlx-vlm's get_rope_index for these families (qwen3_5_moe / qwen4_exp / qwen4 / qwen4_moe / prism_hadamard_qwen35 reuse qwen3_5's).
 _VLM_QWEN_FRAME_SPLIT_MODEL_TYPES = frozenset({
     "qwen3_vl", "qwen3_vl_moe", "qwen3_5", "qwen3_5_moe", "qwen4_exp", "qwen4", "qwen4_moe", "prism_hadamard_qwen35",
 })
