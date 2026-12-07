@@ -135,7 +135,7 @@ def test_layout_follows_the_installed_vllm():
     try:
         from vllm.lora.layers import fused_moe
     except Exception as e:
-        pytest.skip(f"vLLM does not import here: {e}")
+        pytest.skip(reason = f"vLLM is installed but does not import here: {e}")
     has_3d = hasattr(fused_moe, "FusedMoE3DWithLoRA")
     try:
         stacked = vllm_utils._stacked_moe_lora_class("qwen3_moe") is not None
