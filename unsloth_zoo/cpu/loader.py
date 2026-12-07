@@ -1655,6 +1655,17 @@ class FastCPUModel:
             return model
         # The caller's projection names, before any remap: they decide whether stacked experts are trained too.
         requested_targets = _DEFAULT_TARGET_MODULES if target_modules is None else target_modules
+        finetune_last_n_layers = kwargs.pop("finetune_last_n_layers", None)
+        if finetune_last_n_layers is not None and layers_to_transform is None:
+            # As on GPU: adapters on the last n blocks only (n clamped to 1 .. total).
+            config = model.config
+            total = next((
+                value for source in (config, getattr(config, "text_config", None)) for key in
+                ("num_hidden_layers", "n_layer", "n_layers", "num_layers")
+                if isinstance(value := getattr(source, key, None), int) and value > 0
+            ), None)
+            if total:
+                layers_to_transform = list(range(total - max(1, min(int(finetune_last_n_layers), total)), total))
         # A model built by the caller (not through from_pretrained) may have imported its modeling module since.
         from . import runtime as _runtime
         _runtime.apply_cpu_security_patches()

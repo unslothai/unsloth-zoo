@@ -80,6 +80,30 @@ def test_integer_zero_is_off_as_on_gpu():
     assert type(model).__name__ == "Qwen3ForCausalLM"
 
 
+def _adapted_layers(model):
+    return {int(name.split(".layers.")[1].split(".")[0]) for name, _ in model.named_parameters() if ".lora_A." in name}
+
+
+@pytest.mark.parametrize(
+    "kwargs, expected",
+    [
+        ({"finetune_last_n_layers": 1}, {3}),
+        ({"finetune_last_n_layers": 2}, {2, 3}),
+        ({"finetune_last_n_layers": 99}, {0, 1, 2, 3}),
+        ({"finetune_last_n_layers": 1, "layers_to_transform": [0]}, {0}),
+        ({"finetune_last_n_layers": None}, {0, 1, 2, 3}),
+    ],
+)
+def test_get_peft_model_finetune_last_n_layers(kwargs, expected):
+    from transformers import LlamaConfig, LlamaForCausalLM
+
+    model = LlamaForCausalLM(LlamaConfig(
+        vocab_size = 32, hidden_size = 16, intermediate_size = 32, num_hidden_layers = 4, num_attention_heads = 2,
+    ))
+    model = _loader().FastCPUModel.get_peft_model(model, r = 4, use_gradient_checkpointing = False, **kwargs)
+    assert _adapted_layers(model) == expected
+
+
 @pytest.mark.parametrize("return_logits", [False, True])
 def test_return_logits_keeps_the_full_logit_loss(return_logits):
     model, _ = _loader().FastCPUModel.from_pretrained(
