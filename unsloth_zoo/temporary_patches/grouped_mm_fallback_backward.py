@@ -75,7 +75,7 @@ def patch_transformers_grouped_mm_fallback_backward():
     if not _has_op("transformers", "grouped_mm_fallback"):
         return False
     if _has_op("transformers", "grouped_mm_fallback_backward"):
-        return False  # transformers >= 5.23 ships an opaque backward
+        return False
     try:
         if not _has_op("unsloth_zoo", "grouped_mm_fallback_backward"):
             torch.library.custom_op(
