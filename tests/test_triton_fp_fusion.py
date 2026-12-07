@@ -228,6 +228,9 @@ def _launch_sites():
                 name = ast.get_source_segment(src, node.func.value)
                 if name in _NOT_LAUNCHES.get(rel, ()):
                     continue
+                # A Triton launch always passes its tensors: `ref[2]()` (a weakref read out of a tuple) is not one.
+                if not node.args and not node.keywords:
+                    continue
                 if _forwards_options(node, func_of.get(id(node)), options) or _interpreter_only(
                     tests_of.get(id(node), [])
                 ):
