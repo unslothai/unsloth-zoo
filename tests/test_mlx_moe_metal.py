@@ -1132,6 +1132,7 @@ def test_scoped_moe_ffn_matches_eager_and_expires(monkeypatch, tensor, rows, bit
                 assert select(hidden) is None and not fusion._lane_norm_fits(layer, hidden)
                 assert fusion._scoped_moe_ffn(verifier, layer, hidden) is None
         plan = select(hidden)
+        assert not any(hasattr(plan, name) for name in ("modules", "bindings", "settings", "frozen"))
         assert select(hidden) is plan and plan.graphs and all(type(graph) is not FunctionType for graph in plan.graphs.values())
         assert select(hidden[:, :4]) is None and (tensor or toggle or rows == 5 or select(hidden[:, :5]) is None)
         modified = hidden * 0.5 + 0.25
@@ -1195,22 +1196,27 @@ def test_scoped_moe_ffn_matches_eager_and_expires(monkeypatch, tensor, rows, bit
         block.shared_expert = common
         common.gate_proj.__class__ = fusion._lane_module_class(nn.QuantizedLinear)
         assert select(hidden[:, :5]) is not None
+        assert not (not tensor and not toggle and rows == 7) or ((x8 := mx.concatenate([hidden, hidden[:, :1]], axis = 1)) is not None and all((vars(block.switch_mlp)["_unsloth_moe_gate_up"].__dict__.pop("verify_ffn", None), monkeypatch.setattr(block, "top_k", tk), (select(bx) is not None) is ok)[-1] for bx, tk, ok in ((hidden, 9, True), (x8, 8, True), (hidden[:, :5], 13, False))) and (lambda s16: (with_s := contextlib.ExitStack(), with_s.enter_context(_routed_speculative(s16.mlp)), with_s.enter_context(fused_moe_gate_up(s16.mlp)), ok16 := (fusion._scoped_moe_ffn(verifier, s16, hidden) is not None and fusion._scoped_moe_ffn(verifier, s16, x8) is None and s16.mlp._unsloth_moe_routed._probe(mx.bfloat16, 8) is True), with_s.close(), ok16)[-1])(_moe_layer(16, (bits, "affine", group_size), decoder = True)))
 
 
 @pytest.mark.parametrize("scoped", [False, True])
-@pytest.mark.parametrize("tensor, gate_up", [(False, (4, "affine", 64)), (False, (2, "affine", 32)), pytest.param(True, (4, "affine", 64), marks = _requires_tensor)])
-def test_scoped_moe_ffn_shares_compiled_graph_and_promotes_lane_ready(monkeypatch, tensor, gate_up, scoped):
+@pytest.mark.parametrize("tensor, gate_up, rows, linear_gate", [(False, (4, "affine", 64), 7, False), (False, (2, "affine", 32), 8, False), (False, (4, "affine", 64), 5, True), (False, (4, "affine", 64), 8, True), pytest.param(True, (4, "affine", 64), 8, False, marks = _requires_tensor), pytest.param(True, (4, "affine", 64), 12, True, marks = _requires_tensor)])
+def test_scoped_moe_ffn_shares_compiled_graph_and_promotes_lane_ready(monkeypatch, tensor, gate_up, rows, linear_gate, scoped):
     layer_a, layer_b = _moe_layer(32 if tensor else 48, gate_up), _moe_layer(32 if tensor else 48, gate_up)
+    for p in ((layer_a.mlp, layer_b.mlp) if linear_gate else ()):
+        p.gate = nn.Linear(1536, 32 if tensor else 48, bias = False)
+        p.gate.set_dtype(mx.bfloat16) or p.gate.eval().freeze()
+        rows == 5 and (setattr(p.shared_expert.gate_proj, "__class__", fusion._lane_module_class(nn.QuantizedLinear)), setattr(p.shared_expert.gate_proj, "_unsloth_lane_verify_scopes", 1), setattr(p.shared_expert.gate_proj, "_unsloth_lane_qmm", True))
     vars(layer_a.mlp.shared_expert.gate_proj)["_derived_weight"] = (derived := mx.contiguous(layer_a.mlp.shared_expert.gate_proj.weight[None]),)
-    vars(layer_a.mlp.gate)["_unsloth_lane_qmm_ready"] = {(0,): (7, None, *(layer_a.mlp.gate[f] for f in ("weight", "scales", "biases")))}
+    vars(layer_a.mlp.shared_expert_gate)["_unsloth_lane_qmm_ready"] = {(0,): (7, None, *(layer_a.mlp.shared_expert_gate[f] for f in ("weight", "scales", "biases")))}
     layer_b.post_attention_layernorm.weight *= 0.5
-    for p in (layer_b.mlp.switch_mlp.down_proj, layer_b.mlp.shared_expert.down_proj, layer_b.mlp.gate):
+    for p in (layer_b.mlp.switch_mlp.down_proj, layer_b.mlp.shared_expert.down_proj, layer_b.mlp.shared_expert_gate):
         p.scales *= 0.5
     scopes = contextlib.ExitStack()
     [scopes.enter_context(scope(layer)) for scope in (fusion.dense_prefill_linear, fusion.singleton_quantized_decode) if scoped for layer in (layer_a, layer_b)]
     monkeypatch.setattr(fusion, "_SCOPED_MOE_FFN_GRAPHS", {})
     verifier, _ = _scoped_verifier(monkeypatch, "scoped_moe_ffn_share_test", nax = tensor)
-    hidden, residual = [mx.random.normal((1, 8 if tensor or gate_up[0] == 2 else 7, 1536)).astype(mx.bfloat16) for _ in range(2)]
+    hidden, residual = [mx.random.normal((1, rows, 1536)).astype(mx.bfloat16) for _ in range(2)]
     select = lambda layer: fusion._scoped_moe_ffn(verifier, layer, hidden, tensor_norm = tensor)
     with _routed_speculative(layer_a.mlp), _routed_speculative(layer_b.mlp), fused_moe_gate_up(layer_a.mlp), fused_moe_gate_up(layer_b.mlp):
         plan_a = select(layer_a)
@@ -1228,8 +1234,11 @@ def test_scoped_moe_ffn_shares_compiled_graph_and_promotes_lane_ready(monkeypatc
             out_reopened = reopened(hidden, residual)
         _equal(out_reopened, reopened.finish(hidden, residual))
         for flag in ("_unsloth_tiled_qmm",):   # each route-choosing prefill flag is in the key
-            with patch.dict(vars(layer_b.mlp.gate), {flag: not vars(layer_b.mlp.gate).get(flag)}):
+            with patch.dict(vars(layer_b.mlp.shared_expert_gate), {flag: not vars(layer_b.mlp.shared_expert_gate).get(flag)}):
                 assert list(reopened.graphs.values()) == [shared_graph] and not reopened.matches(verifier, layer_b)
+        for mutate, block_admit in (((lambda c, g: c.setitem(g, "weight", g.weight * 2), False), (lambda c, g: c.setitem(g, "bias", mx.zeros((g.weight.shape[0],), mx.bfloat16)), True), (lambda c, g: c.setattr(g, "__class__", type("Sub", (nn.Linear,), {})), False), (lambda c, g: c.setattr(g, "_no_grad", set()), False), (lambda c, g: c.setattr(g, "_training", True), True)) if linear_gate else ()):
+            with monkeypatch.context() as ctx:
+                assert len(fusion._SCOPED_MOE_FFN_GRAPHS) == 1 and ("linear", layer_b.mlp.gate.weight.shape, mx.bfloat16) in reopened._graph_key(hidden)[-1] and (mutate(ctx, layer_b.mlp.gate) is None) and not reopened.matches(verifier, layer_b) and (not block_admit or (ctx.delitem(vars(vars(layer_b.mlp.switch_mlp)["_unsloth_moe_gate_up"]), "verify_ffn_tensor" if tensor else "verify_ffn"), select(layer_b) is None)[1])
     layer_b.post_attention_layernorm.eps = 0.3
     with _routed_speculative(layer_b.mlp), fused_moe_gate_up(layer_b.mlp):
         _equal((changed := select(layer_b))(hidden, residual), changed.finish(hidden, residual))
@@ -1424,8 +1433,8 @@ def test_short_moe_fixed_dimensions_match_scalar_readers(monkeypatch, bits):
                                                   ((8, "affine", 64), (768, 768))])
 def test_routed_experts_run_on_the_decode_kernels_bitwise(native, dtype, quantization, widths, monkeypatch):
     block = _expert_block(native, quantization, dtype, widths)
-    # decode rows, the last row alone, and the first sorted width, whose 64 routes stay native
-    xs = [mx.random.normal((rows, 1, widths[0])).astype(dtype) for rows in (1, 7, 8)]
+    # decode rows, the last row alone, 64 routes admitted unsorted (E=32), and 72 routes staying native
+    xs = [mx.random.normal((rows, 1, widths[0])).astype(dtype) for rows in (1, 7, 8, 9)]
     xs.insert(2, xs[1][6:])
     expected = [block(x) for x in xs]
     gathers = _counting_gather_qmm(monkeypatch)
@@ -1439,7 +1448,8 @@ def test_routed_experts_run_on_the_decode_kernels_bitwise(native, dtype, quantiz
             for x, out in zip(xs, expected):
                 gathers.clear()
                 _identical(block(x), out)
-                assert bool(gathers) is (routed not in scopes or x.shape[0] == 8)
+                assert bool(gathers) is (routed not in scopes or x.shape[0] > 8)
+            assert not (scopes == (router, routed) and quantization == (4, "affine", 32) and dtype == mx.bfloat16) or xs[3].shape[0] == 8 and all((monkeypatch.setattr(block, "top_k", tk), monkeypatch.setattr(block, "num_experts", ne), mx.eval(block(bx)), gathers.clear(), mx.eval(block(bx)), (not gathers) is ok)[-1] for bx, tk, ne, ok in ((xs[1], 9, 32, True), (xs[3], 8, 16, False), (xs[1][:5], 13, 32, False))) and (monkeypatch.setattr(block, "top_k", 8) is None) and (monkeypatch.setattr(block, "num_experts", 32) is None)
         assert "_unsloth_moe_routed" not in block.__dict__
 
 
@@ -1821,8 +1831,8 @@ def test_shared_expert_gate_sigmoid_rides_on_the_routing_launch(case, monkeypatc
     block = _expert_block(lm_qwen if case == "lm" else vlm_qwen, (8, "affine", 64), mx.bfloat16)
     if case == "vlm_override":
         block.__class__ = _ScaledShared
-    # decode rows, and the first sorted width, which the routed-experts kernel leaves native
-    xs = [mx.random.normal((rows, 1, 512)).astype(mx.bfloat16) for rows in (1, 7, 8)]
+    # decode rows, 64 routes admitted unsorted (E=32), and 72 routes staying native
+    xs = [mx.random.normal((rows, 1, 512)).astype(mx.bfloat16) for rows in (1, 7, 8, 9)]
     expected = [block(x) for x in xs]
     launches, run, skewed = [], fusion._run_moe_router, [case == "sigmoid_disagrees"]
 
@@ -1839,7 +1849,7 @@ def test_shared_expert_gate_sigmoid_rides_on_the_routing_launch(case, monkeypatc
             for x, out in zip(xs, expected):
                 launches.clear()
                 _identical(block(x), out)
-                assert launches == [case in ("lm", "vlm") and x.shape[0] < 8]
+                assert launches == [case in ("lm", "vlm") and x.shape[0] <= 8]
             skewed[0] = True  # past the probe, the folded scale is what scales the shared expert
             assert mx.array_equal(block(xs[0]), expected[0]).item() is (case not in ("lm", "vlm"))
     finally:

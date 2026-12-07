@@ -2661,14 +2661,17 @@ def test_inference_scopes_pass_int8_prefill_only_where_registered_and_report_or_
 
 
 @pytest.mark.parametrize("int8_prefill,ane_prefill", [(None, None), (True, False)])
-def test_warm_inference_generates_greedily_under_the_prefill_decisions(int8_prefill, ane_prefill):
+def test_warm_inference_generates_greedily_under_the_prefill_decisions(monkeypatch, int8_prefill, ane_prefill):
+    import gc
     from unsloth_zoo.mlx.inference import warm_inference
 
-    calls = []
-    warm_inference(types.SimpleNamespace(generate = lambda prompt, **kwargs: calls.append((prompt.tolist(), kwargs))),
+    calls, events = [], []
+    monkeypatch.setattr(gc, "collect", lambda *args, **kwargs: events.append("gc") or 0)
+    warm_inference(types.SimpleNamespace(generate = lambda prompt, **kwargs: (calls.append((prompt.tolist(), kwargs)), events.append("gen"))),
                    int8_prefill = int8_prefill, ane_prefill = ane_prefill)
     assert calls == [([list(range(1, 65))], {"max_tokens": 2, "do_sample": False, "int8_prefill": int8_prefill,
                                               "ane_prefill": ane_prefill, "fast_verify": None})]
+    assert events == ["gen", "gc"]
 
 
 def test_cache_layout_tells_quantized_packings_apart():
