@@ -376,7 +376,7 @@ def _args_checkpointing_off(training_args):
         training_args.activation_checkpointing = False
 
 
-def _auto_cpu_gradient_checkpointing(model, training_args):
+def _auto_cpu_gradient_checkpointing(model, training_args, custom_loss = False):
     """use_gradient_checkpointing = "unsloth" on CPU means offloading to host RAM, which is where activations already
     live, so it is plain recomputation (one more forward per step). When the activations of a full micro-batch fit in
     half of the RAM left free after gradients and AdamW states of the trainable weights, train without it.
@@ -394,8 +394,9 @@ def _auto_cpu_gradient_checkpointing(model, training_args):
     batch = getattr(training_args, "per_device_train_batch_size", None) or 1
     if not isinstance(length, int) or length <= 0:
         return None
-    # The chunked CE runs only for SFT's nll loss (_patch_sft_compute_loss).
-    chunked = str(_name(getattr(training_args, "loss_type", None) or "nll")) == "nll" and any(
+    # The chunked CE runs only for SFT's nll loss; label smoothing or a compute_loss_func pops labels (full logits).
+    chunked = not custom_loss and not (getattr(training_args, "label_smoothing_factor", 0) or 0) and \
+        str(_name(getattr(training_args, "loss_type", None) or "nll")) == "nll" and any(
         candidate is not None and vars(candidate).get("_unsloth_cpu_chunked_ce", False)
         for candidate in (model, getattr(model, "base_model", None), getattr(getattr(model, "base_model", None), "model", None)))
     needed = _activation_bytes_without_checkpointing(model, batch, length, chunked)
@@ -1113,7 +1114,8 @@ def _make_cpu_sft_trainer(base):
             training_args = kwargs.get("args", args[1] if len(args) > 1 else None)
             if training_args is not None:
                 _check_cpu_packing(kwargs.get("model", args[0] if args else None), training_args)
-                _auto_cpu_gradient_checkpointing(kwargs.get("model", args[0] if args else None), training_args)
+                _auto_cpu_gradient_checkpointing(kwargs.get("model", args[0] if args else None), training_args,
+                                                 kwargs.get("compute_loss_func") is not None)
             num_proc = getattr(training_args, "dataset_num_proc", None)
             serial = isinstance(num_proc, int) and not isinstance(num_proc, bool) and 0 <= num_proc <= 1
             if serial:

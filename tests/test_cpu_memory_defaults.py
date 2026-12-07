@@ -301,6 +301,7 @@ def test_frozen_bf16_get_peft_model_restores_bf16_and_forced_storage_stays():
     (False, 4180, False, True), (False, 4180, True, False),  # stock CE: full logits budgeted
     (True, 430, False, True), (True, 430, True, False),      # chunked CE: one chunk of logits
     (False, 430, False, False),                              # same RAM without the chunked CE keeps checkpointing
+    ("smoothed", 430, False, False),                         # label smoothing pops labels: full logits again
 ])
 def test_auto_gradient_checkpointing_budget_leaves_room_for_optimizer_states(monkeypatch, chunked, ram_mib, trainable,
                                                                               expect_off):
@@ -317,9 +318,10 @@ def test_auto_gradient_checkpointing_budget_leaves_room_for_optimizer_states(mon
                          num_attention_heads = 4, num_key_value_heads = 2, attn_implementation = "sdpa")
     model = LlamaForCausalLM(config)
     model.requires_grad_(trainable)
-    model._unsloth_cpu_chunked_ce = chunked
+    model._unsloth_cpu_chunked_ce = bool(chunked)
     model._unsloth_cpu_gradient_checkpointing = "unsloth"
     model.gradient_checkpointing_enable(gradient_checkpointing_kwargs = {"use_reentrant": False})
     args = _GcArgs(length = 2048, batch = 2)
+    args.label_smoothing_factor = 0.1 if chunked == "smoothed" else 0.0
     assert bool(trainer._auto_cpu_gradient_checkpointing(model, args)) is expect_off
     assert args.gradient_checkpointing is (not expect_off)
