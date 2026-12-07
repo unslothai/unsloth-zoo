@@ -354,6 +354,11 @@ def test_staged_region_is_freed_without_a_gc_pass(tmp_path):
     gc.disable()
     try:
         assert _fetch(tier, region, size)[1] is not None
+        # A resolved future's worker still holds its work item (and the region's bound read) until the next
+        # loop turn, so join the readers first: only a reference cycle may keep the region alive past here.
+        tier.pool.shutdown(wait = True)
+        for pool, _ in tier.pools.values():
+            pool.shutdown(wait = True)
         ref = weakref.ref(region)
         del region
         assert ref() is None

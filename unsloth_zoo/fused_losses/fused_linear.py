@@ -2320,8 +2320,7 @@ def _score_bwd_impl(hidden, weight, bias, targets, mask, score_ids, ref, x, idx,
     G = G_base - gt * torch.expm1(-tail.float())
     row_scale = None
     if compute_dtype == torch.float16 and need_h and not need_w and not need_b:
-        # Half dz = g * p flushes to 0 for small g (1 / tokens) and p: as the forward-grad u, lift each row's dz to
-        # ~16384 by a power of two (exact) and divide grad_h rows back after the fp32-accumulated GEMM.
+        # fp16 dz = g * p flushes to 0 for small g or p; rescale rows by a power of two (exact) so max is ~16384.
         bound = torch.maximum(G_base.abs() + gt.abs(), dz.abs().amax(-1).float()) * max(abs(inv_t * scale), 1.0)
         row_scale = torch.exp2(torch.ceil(torch.log2(bound.clamp_min(1e-30) / 16384.0)))
         row_scale = torch.where(bound > 0, row_scale, torch.ones_like(row_scale))

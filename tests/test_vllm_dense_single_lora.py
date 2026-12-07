@@ -207,3 +207,24 @@ def test_shrink_keeps_fp32_range_for_fp16_products():
     out = torch.zeros(1, 1, 4)
     vllm_utils._dense_lora_shrink(x, [torch.full((1, 1, 4, 64), 100.0, dtype = torch.float16)], out, torch.tensor([0]), torch.tensor([False]), 0.01)
     assert torch.equal(out[0, 0], torch.full((4,), 6400.0))
+
+
+def test_out_of_memory_keeps_fp32_output_matmul(monkeypatch):
+    """An OOM inside the out_dtype matmul propagates, and later calls still use it (no process-wide fallback)."""
+    calls = []
+
+    class _Cuda(torch.Tensor):
+        is_cuda = True
+
+    def mm(a, b, **kwargs):
+        calls.append(kwargs)
+        if kwargs: raise torch.cuda.OutOfMemoryError("CUDA out of memory.")
+        return a.float() @ b.float()
+
+    monkeypatch.setattr(vllm_utils, "_DENSE_LORA_MM_FP32", [True])
+    monkeypatch.setattr(vllm_utils.torch, "mm", mm)
+    a = torch.ones(2, 4, dtype = torch.float16).as_subclass(_Cuda)
+    with pytest.raises(torch.cuda.OutOfMemoryError):
+        vllm_utils._dense_lora_mm_fp32(a, torch.ones(4, 3, dtype = torch.float16))
+    assert calls == [{"out_dtype": torch.float32}]
+    assert vllm_utils._DENSE_LORA_MM_FP32 == [True]
