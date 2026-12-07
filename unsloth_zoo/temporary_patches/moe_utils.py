@@ -1943,7 +1943,7 @@ def _slice_takes_triton(inputs, weight, plan):
         and _triton_grouped_mm_rows_ok(inputs.device, plan.num_rows, plan.num_experts, K, N)
     ):
         return False
-    # The ROCm layout rule of _grouped_mm_triton_impl, so a planned slice takes the full stack's kernel or loop.
+    # Same ROCm layout rule as _grouped_mm_triton_impl; when traced, the slice op's body applies it.
     if _triton_grouped_mm_layout_declines(inputs.device, weight) and not torch.compiler.is_compiling() \
             and not _cuda_capturing(inputs.device):
         return False
@@ -1954,11 +1954,47 @@ def _slice_takes_triton(inputs, weight, plan):
 def _grouped_mm_slice(inputs, weight, offsets, plan):
     """Grouped matmul for a slice of a planned problem; the Triton choice and tiles follow the whole (rows, experts) problem so each slice's result matches it."""
     if _slice_takes_triton(inputs, weight, plan):
+        if torch.compiler.is_compiling() and _GROUPED_MM_SLICE_TRITON_OP is not None:
+            return _GROUPED_MM_SLICE_TRITON_OP(inputs, weight, offsets, plan.num_rows, plan.num_experts)
         from unsloth_zoo.temporary_patches import moe_grouped_fp16 as mg
         return mg.generic_grouped_mm(
             inputs.contiguous(), weight, offsets, config_rows = (plan.num_rows, plan.num_experts),
         )
     return _grouped_mm_eager(inputs, weight, offsets)
+
+
+def _grouped_mm_slice_triton_impl(inputs, weight, offsets, num_rows, num_experts):
+    if _triton_grouped_mm_layout_declines(inputs.device, weight) and not _cuda_capturing(inputs.device):
+        return _grouped_mm_eager_all_rows(inputs, weight, offsets)
+    from unsloth_zoo.temporary_patches import moe_grouped_fp16 as mg
+    return mg.generic_grouped_mm(inputs.contiguous(), weight, offsets, config_rows = (num_rows, num_experts))
+
+
+def _register_grouped_mm_slice_triton_op():
+    """_grouped_mm_slice's Triton branch as an opaque traced op; no autograd formula, as _GroupedMMSelectiveRecompute runs it under no_grad."""
+    if not hasattr(torch, "library") or not hasattr(torch.library, "custom_op"):
+        return None
+    try:
+        return torch.ops.unsloth_zoo.grouped_mm_slice_triton.default
+    except (AttributeError, RuntimeError):
+        pass
+    try:
+        @torch.library.custom_op("unsloth_zoo::grouped_mm_slice_triton", mutates_args = ())
+        def grouped_mm_slice_triton(
+            inputs: torch.Tensor, weight: torch.Tensor, offsets: torch.Tensor, num_rows: int, num_experts: int,
+        ) -> torch.Tensor:
+            return _grouped_mm_slice_triton_impl(inputs, weight, offsets, num_rows, num_experts)
+
+        @grouped_mm_slice_triton.register_fake
+        def _(inputs, weight, offsets, num_rows, num_experts):
+            return inputs.new_empty((inputs.shape[0], weight.shape[-1]))
+
+        return torch.ops.unsloth_zoo.grouped_mm_slice_triton.default
+    except Exception:
+        return None
+
+
+_GROUPED_MM_SLICE_TRITON_OP = _register_grouped_mm_slice_triton_op()
 
 
 def _slice_reads_views(inputs, weight, plan):

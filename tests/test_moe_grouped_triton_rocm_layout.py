@@ -243,3 +243,56 @@ def test_rocm_declined_layout_captures():
     eager = MU._grouped_mm_triton_impl(x, w, offs)
     assert out.abs().sum() > 0
     torch.testing.assert_close(out.float(), eager.float(), rtol = 2e-2, atol = 2e-1)
+
+
+def _kernel_mock(monkeypatch, kernel):
+    from unsloth_zoo.temporary_patches import moe_grouped_fp16 as MG
+
+    def generic(i, w, o, config_rows = None):
+        MG.GENERIC_CALLS["gemm"] += 1
+        kernel.append(config_rows)
+        return MU._grouped_mm_eager(i, w, o)
+
+    monkeypatch.setattr(MG, "generic_grouped_mm", generic)
+
+
+@pytest.mark.parametrize("declines, capturing", [(False, False), (True, False), (True, True)])
+def test_slice_op_body_follows_layout_gate(monkeypatch, declines, capturing):
+    kernel = []
+    _kernel_mock(monkeypatch, kernel)
+    monkeypatch.setattr(MU, "_triton_grouped_mm_layout_declines", lambda device, weight: declines)
+    monkeypatch.setattr(MU, "_cuda_capturing", lambda device: capturing)
+    offs = torch.tensor([3, 3, 8, 10], dtype = torch.int32)
+    w = torch.randn(4, 40, 48)
+    x = torch.randn(10, 40)
+    out = MU._grouped_mm_slice_triton_impl(x, w, offs, 640, 64)
+    ref = torch.cat([x[s:e] @ w[i] for i, (s, e) in enumerate(zip([0, 3, 3, 8], [3, 3, 8, 10]))])
+    torch.testing.assert_close(out, ref)
+    assert kernel == ([] if declines and not capturing else [(640, 64)])
+
+
+@pytest.mark.skipif(not hasattr(torch, "compile"), reason = "needs torch.compile")
+def test_planned_slice_compiles_through_the_opaque_op(monkeypatch):
+    kernel = []
+    _kernel_mock(monkeypatch, kernel)
+    monkeypatch.setattr(MU, "_slice_takes_triton", lambda inputs, weight, plan: True)
+    monkeypatch.setattr(MU, "_slice_reads_views", lambda inputs, weight, plan: True)
+    monkeypatch.setattr(MU, "_triton_grouped_mm_layout_declines", lambda device, weight: False)
+    monkeypatch.setattr(MU, "_cuda_capturing", lambda device: False)
+    E = 4
+    w = torch.randn(E, 40, 48)
+    counts = torch.tensor([3, 0, 5, 2])
+    offs = torch.cumsum(counts, 0).to(torch.int32)
+    plan = MU._SelectiveDequantPlan(E, 10, [(slice(0, E), 0, 10, offs)])
+    x = torch.randn(10, 40, requires_grad = True)
+
+    def f(x):
+        return MU._GroupedMMSelectiveRecompute.apply(x, lambda experts: w[experts], plan)
+
+    torch._dynamo.reset()
+    out = torch.compile(f, backend = "eager", fullgraph = True)(x)
+    out.sum().backward()
+    ref = torch.cat([x[s:e] @ w[i] for i, (s, e) in enumerate(zip([0, 3, 3, 8], [3, 3, 8, 10]))])
+    torch.testing.assert_close(out, ref.detach())
+    assert kernel and all(rows == (10, E) for rows in kernel)
+    torch._dynamo.reset()

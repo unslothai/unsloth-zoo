@@ -132,10 +132,17 @@ def test_default_estimate_charges_each_expert_at_vllms_2d_size(monkeypatch):
 
 @pytest.mark.skipif(importlib.util.find_spec("vllm") is None, reason = "needs vLLM to read its LoRA wrappers")
 def test_layout_follows_the_installed_vllm():
-    from vllm.lora.layers import fused_moe
+    try:
+        from vllm.lora.layers import fused_moe
+    except Exception as e:
+        pytest.skip(reason = f"vLLM is installed but does not import here: {e}")
     has_3d = hasattr(fused_moe, "FusedMoE3DWithLoRA")
-    # patch_vllm_stacked_moe_lora marks Qwen3-MoE as 3D whenever vLLM has the 3D wrapper.
-    assert vllm_utils._vllm_moe_lora_layout(_qwen3_30b_a3b()) == (has_3d, True)
+    try:
+        stacked = vllm_utils._stacked_moe_lora_class("qwen3_moe") is not None
+    except Exception:
+        stacked = False
+    # patch_vllm_stacked_moe_lora marks Qwen3-MoE as 3D only when transformers stacks the experts.
+    assert vllm_utils._vllm_moe_lora_layout(_qwen3_30b_a3b()) == (has_3d and stacked, True)
     assert vllm_utils._vllm_moe_lora_layout(_qwen2_moe()) == (False, True)
 
 
@@ -163,3 +170,24 @@ def test_layout_reads_the_registered_class(monkeypatch):
     assert vllm_utils._vllm_moe_lora_layout(plain) == (False, True)
     unknown = types.SimpleNamespace(model_type = "plain_moe", architectures = ["Unknown"])
     assert vllm_utils._vllm_moe_lora_layout(unknown) == (False, True)
+
+
+@pytest.mark.parametrize("model_type, arch", [("qwen3_moe", "Qwen3MoeForCausalLM"),
+                                              ("deepseek_v2", "DeepseekV2ForCausalLM"),
+                                              ("deepseek_v3", "DeepseekV3ForCausalLM")])
+@pytest.mark.parametrize("stacked", [True, False])
+def test_stacked_types_follow_the_patch(monkeypatch, model_type, arch, stacked):
+    import types
+    vllm_cls = type(arch, (), {})
+    _fake_vllm(monkeypatch, {arch: vllm_cls})
+
+    def stacked_class(name):
+        if not stacked:
+            raise ImportError("transformers has no stacked experts class")
+        return vllm_cls
+
+    monkeypatch.setattr(vllm_utils, "_stacked_moe_lora_class", stacked_class)
+    config = types.SimpleNamespace(model_type = model_type, architectures = [arch])
+    assert vllm_utils.patch_vllm_stacked_moe_lora(config) is stacked
+    assert getattr(vllm_cls, "is_3d_moe_weight", False) is stacked
+    assert vllm_utils._vllm_moe_lora_layout(config) == (stacked, True)
