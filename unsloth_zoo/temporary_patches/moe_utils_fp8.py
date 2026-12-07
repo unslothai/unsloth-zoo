@@ -1230,6 +1230,9 @@ def _fp8_dequant_blockwise(W_fp8: torch.Tensor, scale_inv: torch.Tensor, block_s
     if scale_inv.dtype == torch.uint8:
         # MXFP8 (compressed-tensors mxfp8-quantized): e8m0 exponent bytes, scale = 2 ** (byte - 127), one per 32.
         scale_inv = (scale_inv.to(torch.float32) - 127.0).exp2()
+    elif scale_inv.dtype == getattr(torch, "float8_e8m0fnu", None):
+        # e8m0 scales: exact powers of two; upcast, never compute in the 1-byte dtype.
+        scale_inv = scale_inv.to(torch.float32)
     out_dtype = scale_inv.dtype if scale_inv.dtype.is_floating_point else torch.float32
     W = W_fp8.to(out_dtype)
     if scale_inv.numel() == 1:

@@ -240,6 +240,25 @@ def test_an_unloaded_stack_is_reported():
         module.finalize()
 
 
+@pytest.mark.parametrize("last", range(4))
+def test_finalize_packed_waits_for_every_raw_tensor(last):
+    module = Mxfp4StackedExperts(E, H, I, _Situ(), True, device = "meta")
+    names = ["gate_up_blocks", "gate_up_scales", "down_blocks", "down_scales"]
+    names.append(names.pop(last))
+    for name in names:
+        assert module.finalize_packed() is module
+        assert sorted(module._parameters) == sorted(names), name
+        shape = module._parameters[name].shape
+        param = nn.Parameter(torch.zeros(shape, dtype = torch.uint8), requires_grad = False)
+        param._is_hf_initialized = True  # as transformers' set_param_for_module marks a loaded tensor
+        module._parameters[name] = param
+    assert module.finalize_packed() is module
+    assert sorted(module._parameters) == ["down_proj", "gate_up_proj"]
+    for param in (module.gate_up_proj, module.down_proj):
+        assert isinstance(param, Mxfp4ExpertParam) and param._is_hf_initialized
+    assert module.finalize_packed() is module
+
+
 class _Block(nn.Module):
     def __init__(self, experts):
         super().__init__()

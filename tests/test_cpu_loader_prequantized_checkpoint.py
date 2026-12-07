@@ -530,3 +530,34 @@ def test_a_kept_quantizer_with_packed_weights_is_not_recorded_as_16bit(quant_met
     assert _cpu_load_mode(model) == expected
     model.is_loaded_in_4bit = True
     assert _cpu_load_mode(model) == "4bit"
+
+
+@pytest.mark.parametrize("launcher", [{"LOCAL_WORLD_SIZE": "2"}, {"WORLD_SIZE": "2"}])
+def test_several_training_processes_keep_4bit_whatever_their_free_ram(tmp_path, monkeypatch, launcher):
+    from unsloth_zoo.cpu import loader
+    path = _write(tmp_path)
+    for name in ("LOCAL_WORLD_SIZE", "WORLD_SIZE", "PMI_SIZE", "OMPI_COMM_WORLD_SIZE", "MV2_COMM_WORLD_SIZE",
+                 "MPI_LOCALNRANKS", "OMPI_COMM_WORLD_LOCAL_SIZE", "MV2_COMM_WORLD_LOCAL_SIZE", "UNSLOTH_CPU_LOAD_IN_4BIT"):
+        monkeypatch.delenv(name, raising = False)
+    import transformers
+    seen, printed = {}, []
+
+    def capture(name, *args, **kwargs):
+        seen.update({k: type(v).__name__ for k, v in kwargs.items()})
+        raise _Captured
+
+    monkeypatch.setattr(transformers.AutoModelForCausalLM, "from_pretrained", capture)
+    monkeypatch.setattr(loader, "cpu_bnb_4bit_supported", lambda: True)
+    monkeypatch.setattr(loader, "_print", printed.append)
+    picked = []
+    for ram in (1 << 40, 1 << 10):
+        monkeypatch.setattr(loader, "available_ram", lambda ram = ram: ram)
+        for key, value in launcher.items():
+            monkeypatch.setenv(key, value)
+        seen.clear()
+        with pytest.raises(_Captured):
+            loader.FastCPUModel.from_pretrained(path, load_in_4bit = True)
+        picked.append(seen.get("quantization_config"))
+    assert picked == ["BitsAndBytesConfig", "BitsAndBytesConfig"], picked
+    assert any("several training processes" in line for line in printed), printed
+    assert not any("loading 16-bit weights instead" in line for line in printed), printed

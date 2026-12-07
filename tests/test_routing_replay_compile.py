@@ -56,7 +56,8 @@ def test_replayed_router_does_not_recompile_every_call(replay):
     x = torch.tensor([[1.0, 2.0, 3.0, 4.0]])
     router(x)  # eager call picks and caches the weight formula
     torch._dynamo.reset()
-    compiled = torch.compile(router, backend = "eager")
+    # fullgraph: newer torch falls back to eager on a missing op instead of raising.
+    compiled = torch.compile(router, backend = "eager", fullgraph = True)
     frames = []
     for _ in range(4):
         before = torch._dynamo.utils.counters["stats"]["unique_graphs"]

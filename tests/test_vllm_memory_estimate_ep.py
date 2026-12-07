@@ -92,7 +92,8 @@ def test_uneven_split_charges_the_largest_rank(monkeypatch):
 
 
 def test_expert_lora_buffers_split_too(monkeypatch):
-    kwargs = dict(account_for_gradients = False, cuda_graph_overhead = False, gpu_memory_utilization = 1.0)
+    kwargs = dict(account_for_gradients = False, cuda_graph_overhead = False, gpu_memory_utilization = 1.0,
+                  moe_lora_layout = (True, True))
     lora_gap = lambda ep: _estimate(ep, monkeypatch, **kwargs)[3] - \
         _estimate(ep, monkeypatch, enable_lora = False, **kwargs)[3]
     c = _qwen3_30b_a3b()

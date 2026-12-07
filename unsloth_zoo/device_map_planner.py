@@ -803,17 +803,228 @@ def _mxfp4_scale_bytes(model: nn.Module, hf_quantizer: Any = None) -> tuple[dict
 
 
 def _finish_sizes(model: nn.Module, hf_quantizer: Any, sizes: dict[str, int]) -> dict[str, int]:
-    """Tied head charged once, and the MXFP4 scales transformers 5 attaches only at load charged to their module."""
+    """Tied head charged once, load-time MXFP4 scales charged to their module, packed expert stacks at their bytes."""
     sizes = _drop_tied_head_bytes(model, sizes)
     _, missing = _mxfp4_scale_bytes(model, hf_quantizer)
-    if missing:
+    packed = _packed_stack_bytes(model)
+    if missing or packed:
         sizes = dict(sizes)
-        for name, nbytes in missing.items():
+        changes = dict(missing)
+        params = dict(model.named_parameters())
+        for name, (nbytes, _) in packed.items():
+            p = params.get(name)
+            before = sizes.get(name, p.numel() * p.element_size() if p is not None else nbytes)
+            changes[name] = changes.get(name, 0) + nbytes - before
+        for name, nbytes in changes.items():
             parts = name.split(".")[:-1]
             for i in range(len(parts) + 1):
                 key = ".".join(parts[:i])
-                sizes[key] = sizes.get(key, 0) + nbytes
+                sizes[key] = max(0, sizes.get(key, 0) + nbytes)
+            if name in sizes:
+                sizes[name] = max(0, sizes[name] + nbytes)
     return sizes
+
+
+# Unsloth's packed expert loader (unsloth/models/packed_expert_loader.py) keeps per-expert NVFP4 / MXFP8 codes and
+# scales where the transformers 5 meta model holds 16-bit 3-D stacks; these mirror its checks so the plan charges
+# what the load allocates.
+_PACKED_STACKS_ATTR = "_unsloth_packed_stack_bytes"
+_PACKED_EXPERT_KEY = re.compile(
+    r"^(?P<prefix>.+)\.experts\.(?P<idx>\d+)\.(?P<proj>[A-Za-z0-9_]+)\."
+    r"(?P<suffix>weight_packed|weight_scale_2|weight_scale|weight_global_scale|weight)$"
+)
+_SAFETENSORS_BYTES = {"U8": 1, "I8": 1, "F8_E4M3": 1, "F8_E5M2": 1, "F16": 2, "BF16": 2, "F32": 4, "I32": 4, "I64": 8}
+
+
+def _packed_stack_bytes(model: nn.Module) -> dict[str, tuple[int, int]]:
+    """``{stack param name: (bytes, bytes kept on the card when its layer swaps)}`` set by
+    :func:`attach_packed_expert_sizes`, else empty."""
+    return getattr(model, "__dict__", {}).get(_PACKED_STACKS_ATTR) or {}
+
+
+def _packed_experts_enabled() -> bool:
+    """unsloth's ``packed_experts_enabled``."""
+    if os.environ.get("UNSLOTH_ENABLE_FULL_FINETUNING", "0") == "1":
+        return False
+    return os.environ.get("UNSLOTH_PACKED_EXPERTS", "1").strip().lower() not in ("0", "false", "off", "no")
+
+
+def _packed_loader_installed() -> bool:
+    """Whether unsloth's packed expert loader patched the quantizer; without it (planner used alone, or an unsloth
+    that predates the loader) the experts load in 16 bit."""
+    try:
+        from transformers.quantizers.quantizer_compressed_tensors import CompressedTensorsHfQuantizer
+    except Exception:
+        return False
+    hook = getattr(CompressedTensorsHfQuantizer, "_process_model_before_weight_loading", None)
+    return bool(getattr(hook, "_unsloth_packed_experts", False))
+
+
+def _fused_expert_stacks(model: nn.Module) -> list:
+    out = []
+    for name, module in model.named_modules():
+        gu, dn = module._parameters.get("gate_up_proj"), module._parameters.get("down_proj")
+        if gu is not None and dn is not None and gu.dim() == 3 and dn.dim() == 3:
+            out.append((name, module, gu, dn))
+    return out
+
+
+def _safetensors_header_entries(model_name_or_path: str, hub_kwargs: Mapping[str, Any]) -> list[tuple[str, str, tuple]]:
+    """``[(key, dtype, shape)]`` from the safetensors headers only: a local folder, the hub cache when offline, else
+    ranged Hub reads."""
+    import glob
+    import json
+    import struct
+
+    subfolder = hub_kwargs.get("subfolder") or ""
+
+    def read(paths):
+        out = []
+        for path in paths:
+            with open(path, "rb") as f:
+                header = json.loads(f.read(struct.unpack("<Q", f.read(8))[0]))
+            out.extend((k, v["dtype"], tuple(v["shape"])) for k, v in header.items() if k != "__metadata__")
+        return out
+
+    if os.path.isdir(model_name_or_path):
+        return read(sorted(glob.glob(os.path.join(model_name_or_path, subfolder, "*.safetensors"))))
+    from huggingface_hub import constants
+    offline = bool(hub_kwargs.get("local_files_only")) or bool(getattr(constants, "HF_HUB_OFFLINE", False))
+    if offline or subfolder:
+        from huggingface_hub import snapshot_download
+        root = snapshot_download(
+            model_name_or_path, revision = hub_kwargs.get("revision"), cache_dir = hub_kwargs.get("cache_dir"),
+            token = hub_kwargs.get("token"), allow_patterns = [os.path.join(subfolder, "*.safetensors")],
+            local_files_only = True,
+        )
+        return read(sorted(glob.glob(os.path.join(root, subfolder, "*.safetensors"))))
+    from huggingface_hub import get_safetensors_metadata
+    meta = get_safetensors_metadata(model_name_or_path, revision = hub_kwargs.get("revision"),
+                                    token = hub_kwargs.get("token"))
+    return [(k, str(info.dtype).upper(), tuple(info.shape))
+            for file_meta in meta.files_metadata.values() for k, info in file_meta.tensors.items()]
+
+
+def _packed_expert_format(entries: Mapping[tuple, tuple]) -> str | None:
+    """unsloth packed_expert_loader._format_of: nvfp4, nvfp4_modelopt or mxfp8 when every projection agrees."""
+    by_proj: dict = {}
+    for (idx, proj, suffix), (dtype, shape) in entries.items():
+        by_proj.setdefault((idx, proj), {})[suffix] = (dtype, shape)
+    kinds = set()
+    for parts in by_proj.values():
+        dt = {k: v[0] for k, v in parts.items()}
+        if dt.get("weight_packed") == "U8" and dt.get("weight_scale") == "F8_E4M3" and "weight_global_scale" in dt:
+            kinds.add("nvfp4")
+        elif dt.get("weight") == "U8" and "weight_scale_2" in dt and dt.get("weight_scale") == "F8_E4M3":
+            kinds.add("nvfp4_modelopt")
+        elif dt.get("weight") == "F8_E4M3" and dt.get("weight_scale") == "U8":
+            shape, sshape = parts["weight"][1], parts["weight_scale"][1]
+            ok = len(shape) == 2 and tuple(sshape) == (shape[0], shape[1] // 32)
+            kinds.add("mxfp8" if ok else "other")
+        else:
+            kinds.add("other")
+    return kinds.pop() if len(kinds) == 1 and "other" not in kinds else None
+
+
+def _match_expert_prefix(module_name: str, prefixes: Sequence[str]) -> str | None:
+    """unsloth packed_expert_loader._match_prefix."""
+    if not module_name.endswith(".experts"):
+        return None
+    parts = module_name[: -len(".experts")].split(".")
+    for i in range(len(parts)):
+        tail = ".".join(parts[i:])
+        hits = [p for p in prefixes if p == tail or p.endswith("." + tail)]
+        if len(hits) == 1:
+            return hits[0]
+        if hits:
+            return None
+    return None
+
+
+def packed_expert_stack_bytes(
+    model: nn.Module, hf_quantizer: Any, entries: Sequence[tuple[str, str, tuple]]
+) -> dict[str, tuple[int, int]]:
+    """``{stack param name: (bytes, bytes kept on the card when its layer swaps)}`` for the stacks the packed expert
+    loader keeps packed, from the checkpoint's ``(key, dtype, shape)`` headers. All or nothing, as the loader."""
+    if hf_quantizer is None or type(hf_quantizer).__name__ != "CompressedTensorsHfQuantizer":
+        return {}
+    if getattr(getattr(hf_quantizer, "quantization_config", None), "dequantize", False) or not _packed_experts_enabled():
+        return {}
+    try:
+        import transformers.core_model_loading  # noqa: F401
+        from .packed_experts import stack_rows_are_transposed
+    except Exception:
+        return {}
+    fused = _fused_expert_stacks(model)
+    if not fused:
+        return {}
+    found: dict = {}
+    for key, dtype, shape in entries:
+        m = _PACKED_EXPERT_KEY.match(key)
+        if m is not None:
+            found.setdefault(m["prefix"], {})[(int(m["idx"]), m["proj"], m["suffix"])] = (dtype, tuple(shape))
+    out, formats, prefixes = {}, set(), set()
+    for name, module, gu, dn in fused:
+        prefix = _match_expert_prefix(name, list(found))
+        if prefix is None or prefix in prefixes:
+            return {}
+        prefixes.add(prefix)
+        fmt = _packed_expert_format(found[prefix])
+        try:
+            orient = (stack_rows_are_transposed(module, "gate_up_proj", "gate_up"),
+                      stack_rows_are_transposed(module, "down_proj", "down"))
+        except Exception:
+            return {}
+        if fmt is None or not isinstance(orient[0], bool) or orient[0] is not orient[1]:
+            return {}
+        E, two_i, H = (gu.shape[0], gu.shape[2], gu.shape[1]) if orient[0] else tuple(gu.shape)
+        want_down = (E, two_i // 2, H) if orient[0] else (E, H, two_i // 2)
+        if tuple(dn.shape) != want_down or {idx for idx, _, _ in found[prefix]} != set(range(E)):
+            return {}
+        formats.add(fmt)
+        code = "weight_packed" if fmt == "nvfp4" else "weight"
+        glob_key = {"nvfp4": "weight_global_scale", "nvfp4_modelopt": "weight_scale_2"}.get(fmt)
+        codes = kept = 0
+        for (_, _, suffix), (dtype, shape) in found[prefix].items():
+            nbytes = _SAFETENSORS_BYTES.get(dtype, 1)
+            for d in shape:
+                nbytes *= d
+            if suffix == code:
+                codes += nbytes
+            elif suffix == "weight_scale" or suffix == glob_key:
+                kept += nbytes  # block_swap._STACK_COMPANIONS stay resident
+        total = gu.numel() + dn.numel()
+        # The codes must cover both stacks exactly: a missing projection or a reshaped one is not what the loader fills.
+        if codes * (1 if fmt == "mxfp8" else 2) != total:
+            return {}
+        for leaf, p in (("gate_up_proj", gu), ("down_proj", dn)):
+            share = p.numel() / total
+            out[f"{name}.{leaf}" if name else leaf] = (int((codes + kept) * share), int(kept * share))
+    return out if len(formats) == 1 else {}
+
+
+def attach_packed_expert_sizes(
+    model: nn.Module, hf_quantizer: Any, model_name_or_path: str | None, hub_kwargs: Mapping[str, Any] | None = None
+) -> dict[str, tuple[int, int]]:
+    """Record the packed expert stacks on the meta model so every size taken from it charges their packed bytes.
+    Any failure leaves them at 16 bit, an over-estimate."""
+    if model_name_or_path is None or hf_quantizer is None:
+        return {}
+    if type(hf_quantizer).__name__ != "CompressedTensorsHfQuantizer" or not _packed_experts_enabled():
+        return {}
+    # Before any header read: a dense model or a missing loader would only pay a Hub round trip for nothing.
+    if not _fused_expert_stacks(model) or not _packed_loader_installed():
+        return {}
+    try:
+        out = packed_expert_stack_bytes(
+            model, hf_quantizer, _safetensors_header_entries(str(model_name_or_path), hub_kwargs or {}),
+        )
+    except Exception as exc:
+        logging.getLogger(__name__).debug("packed expert sizing skipped: %s", exc)
+        out = {}
+    if out:
+        model.__dict__[_PACKED_STACKS_ATTR] = out
+    return out
 
 
 def _drop_tied_head_bytes(model: nn.Module, sizes: dict[str, int]) -> dict[str, int]:
@@ -2390,6 +2601,10 @@ def build_meta_model(
             )
         except Exception:
             pass
+        attach_packed_expert_sizes(
+            model, hf_quantizer, model_name_or_path,
+            {k: from_pretrained_kwargs[k] for k in _HUB_KWARGS + ("subfolder",) if k in from_pretrained_kwargs},
+        )
     return model, hf_quantizer, config
 
 
@@ -2697,6 +2912,7 @@ def plan_block_swap(
     offload_embedding: bool = False,
     placement: str = "tail",
     trust_remote_code: bool = False,
+    max_host_bytes: int | None = None,
     **config_kwargs: Any,
 ) -> BlockSwapPlan:
     """How many trailing decoder layers to keep in host RAM so training fits.
@@ -2716,6 +2932,9 @@ def plan_block_swap(
     (``extra_input_embeddings``) move with it, streamed to host during the load.
 
     ``placement``: which layers the count names (``block_swap.swap_indices``).
+
+    ``max_host_bytes``: host RAM the swapped layers may take when no disk tier backs them (packed GGUF loads); a
+    count over it is refused here, before any weight loads.
 
     Raises :class:`DeviceMapInfeasible` when even one resident layer does not fit.
     """
@@ -2759,9 +2978,11 @@ def plan_block_swap(
     first_name = {}
     for k, p in model.named_parameters():
         first_name.setdefault(id(p), k)
-    # MXFP4 scales stay resident when their layer swaps: neither freed nor held in a slot.
+    # MXFP4 and packed expert scales stay resident when their layer swaps: neither freed nor held in a slot.
     counted, missing = _mxfp4_scale_bytes(model, hf_quantizer)
     scales = {**counted, **missing}
+    for name, (_, kept_on_card) in _packed_stack_bytes(model).items():
+        scales[name] = scales.get(name, 0) + kept_on_card
     layer_scales = [sum(v for k, v in scales.items() if k.startswith(n + ".")) for n in names]
     layer_bytes = [
         max(0, sizes.get(n, 0)
@@ -2775,12 +2996,20 @@ def plan_block_swap(
     L = len(layers)
 
     reserve_basis = ""
+    dense_reserve = None
     if reserve_bytes is None:
         lora_params = lora_param_count(layers, lora_rank)
         reserve_bytes = estimate_training_reserve_bytes(
             config, seq_len, batch_size, extra_bytes = _lora_training_bytes(lora_params)
         )
         reserve_basis = f"LoRA rank {lora_rank} with adamw_8bit"
+        # MoE fallback when LoRA on every expert stack fits no count: dense-linear adapters (low-VRAM MoE recipe).
+        dense_params = lora_param_count(layers, lora_rank, expert_stacks = False)
+        if dense_params < lora_params:
+            dense_reserve = estimate_training_reserve_bytes(
+                config, seq_len, batch_size, extra_bytes = _lora_training_bytes(dense_params)
+            )
+        reserve_note = len(notes)
         notes.append(
             f"the reserve assumes LoRA rank {lora_rank} on every linear and expert stack, trained with adamw_8bit "
             f"(Unsloth's default optimizer); a 32-bit AdamW needs {lora_params * 10 / _GiB:.2f} GiB more: "
@@ -2856,12 +3085,15 @@ def plan_block_swap(
                 return True, plan
         return False, None
 
-    ok, plan = fits(0)
-    n = 0
-    if not ok and (embedding or streamed):
-        use_embedding = True
+    def search(allow_embedding = True):
+        nonlocal use_embedding
+        use_embedding = False
         ok, plan = fits(0)
-    if not ok:
+        if not ok and allow_embedding and (embedding or streamed):
+            use_embedding = True
+            ok, plan = fits(0)
+        if ok:
+            return 0, plan
         # Identical layers: feasibility only improves as more leave the cards, so bisect on the count.
         lo, hi = 1, L - 1
         ok_hi, plan_hi = fits(hi)
@@ -2885,11 +3117,71 @@ def plan_block_swap(
                     lo = mid + 1
         else:
             # Spread picks for n and n + 1 are not nested: mixed layers can fit at n but not at n + 1.
+            # Under a host cap the first card fit may hold more host RAM than a later count: take the first under it.
+            first = None
             for m in range(lo, hi):
                 ok_m, plan_m = fits(m)
-                if ok_m:
-                    n, plan = m, plan_m
-                    break
+                if not ok_m:
+                    continue
+                first = first or (m, plan_m)
+                if not over_host(m):
+                    return m, plan_m
+            if first is not None and over_host(n):
+                n, plan = first
+        return n, plan
+
+    def host_bytes(n):
+        return sum(swapped(n)) + (embedding + streamed if use_embedding else 0)
+
+    def over_host(n):
+        return max_host_bytes is not None and host_bytes(n) > max_host_bytes
+
+    def capped_search():
+        # The embedding is tried first; under a host cap it may need to stay on the card while layers move instead.
+        nonlocal use_embedding
+        n, plan = search()
+        if use_embedding and over_host(n):
+            try:
+                n2, plan2 = search(allow_embedding = False)
+                if not over_host(n2):
+                    return n2, plan2
+            except DeviceMapInfeasible:
+                pass
+            use_embedding = True
+        return n, plan
+
+    try:
+        n, plan = capped_search()
+        full_error = None
+    except DeviceMapInfeasible as error:
+        n, plan, full_error = 0, None, error
+    if (full_error is not None or over_host(n)) and dense_reserve is not None and dense_reserve < reserve_bytes:
+        expert_bytes = reserve_bytes - dense_reserve
+        reserve_bytes = dense_reserve
+        reserve_basis = f"LoRA rank {lora_rank} with adamw_8bit on the dense linears"
+        notes[reserve_note] = (
+            f"the reserve assumes LoRA rank {lora_rank} on the attention / dense linears, trained with adamw_8bit "
+            f"(Unsloth's default optimizer); a 32-bit AdamW needs {dense_params * 10 / _GiB:.2f} GiB more: "
+            "pass reserve_bytes or a fixed layer count"
+        )
+        notes.append(
+            f"LoRA on every expert stack would need {expert_bytes / _GiB:.2f} GiB more, which no layer count frees "
+            + ("on this card" if full_error is not None else "within the host RAM the offload may use")
+            + ": planned for adapters on the attention / dense linears only. Adapters on the expert stacks as well "
+            "will not fit at this sequence length."
+        )
+        n, plan = capped_search()
+    elif full_error is not None:
+        raise full_error
+    if over_host(n):
+        moved = f"{n} of {L} decoder layers" + (" and the input embedding" if use_embedding else "")
+        raise DeviceMapInfeasible(
+            f"offload_layers = 'auto' needs {moved} ({host_bytes(n) / _GiB:.2f} GiB) in host RAM "
+            f"to keep {reserve_bytes / _GiB:.2f} GiB free for training"
+            + (f" ({reserve_basis})" if reserve_basis else "")
+            + f", but only {max_host_bytes / _GiB:.2f} GiB of host RAM is available for them. Lower max_seq_length "
+            "or the batch size, or free host RAM."
+        )
     if plan is not None and dropped:
         plan.device_map = unmap_dropped_modules(plan.device_map, model, dropped)
     return BlockSwapPlan(

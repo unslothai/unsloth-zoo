@@ -24,7 +24,8 @@
 
 CUDA (and ROCm) run Triton kernels: a fused GEMV for one row, a fused dequant-in-GEMM tile kernel for few rows
 (and every grouped call). Below sm80 dense calls skip the tile kernel; grouped calls dequantize in chunks outside
-CUDA graph capture. Kill switches: ``UNSLOTH_GGUF_TRITON=0``, ``UNSLOTH_GGUF_FUSED=0``, ``UNSLOTH_GGUF_PRE_SM80_FUSED=1``."""
+CUDA graph capture; a multi-row GEMV takes 2 to 8 rows. Kill switches: ``UNSLOTH_GGUF_TRITON=0``,
+``UNSLOTH_GGUF_FUSED=0``, ``UNSLOTH_GGUF_PRE_SM80_FUSED=1``, ``UNSLOTH_GGUF_GEMV_ROWS=0`` (or a row cap)."""
 
 import os
 from typing import List, Optional
@@ -59,9 +60,7 @@ _PASSTHROUGH = {T.F32: torch.float32, T.F16: torch.float16, T.BF16: torch.bfloat
 _SPLIT_MM = frozenset((T.IQ2_XXS, T.IQ3_XXS, T.IQ4_XS, T.Q3_K, T.Q6_K))
 # The GEMV and dequantize kernels index group fields per group for every format.
 _NO_SPLIT_GEMV = frozenset()
-# ROCm (gfx1151, Triton 3.6): the split-group GEMV gets Q4_1 wrong for one row of x (about 700x the error of
-# dequantize + matmul) while its flat layout and every other format match, so Q4_1 takes the flat GEMV there.
-_ROCM_FLAT_GEMV = frozenset((T.Q4_1,))
+# gfx1151, Triton 3.6: split GEMV is wrong at some shapes for Q4_0/Q4_1/Q8_0/Q2_K, so ROCm uses flat for every format.
 # Rows of x up to which the fused tile kernel beats Triton dequantize + cuBLAS (dense weights), from A100 / L4 runs
 # at 17408 x 5120: on HBM datacenter parts (A100 / H100 / B200: sm80, sm90, sm100) dequantize + cuBLAS is cheap, so
 # 256-value formats leave the fused path above 8 rows and the rest above 16; elsewhere (T4 / L4 / consumer cards)
@@ -144,6 +143,23 @@ def _tensor_core_dot(index):
 
 def _fma_dot(device):
     return not _tensor_core_dot(device.index or 0) and not _env_on("UNSLOTH_GGUF_PRE_SM80_FUSED", "0")
+
+
+# Below sm80 only: tl.dot is CUDA-core FMA there. On L4 (sm89) this GEMV was 6% slower at 8 GRPO generations.
+# Never on ROCm: gfx1151 (Triton 3.6) returned wrong rows for float32 x and for Q4_1 at 2-4 rows.
+_GEMV_ROWS_ENV = os.environ.get("UNSLOTH_GGUF_GEMV_ROWS")
+_GEMV_ROWS_MAX = 8
+
+
+def _gemv_rows_max(device):
+    if is_rocm_torch():
+        return 0
+    if _GEMV_ROWS_ENV is not None and _GEMV_ROWS_ENV.strip():
+        try:
+            return max(int(_GEMV_ROWS_ENV), 0)
+        except ValueError:
+            pass
+    return _GEMV_ROWS_MAX if _fma_dot(device) else 0
 
 
 def _fused_max_rows(device, ggml_type):
@@ -454,10 +470,8 @@ def _mm_launch_tile(x2, packed, ggml_type, out, bias, counts, M, N, K, E, R, tra
 def _gemv_split(ggml_type):
     if ggml_type in _NO_SPLIT_GEMV:
         return False
-    if ggml_type in _ROCM_FLAT_GEMV:
-        from unsloth_zoo.rocm_build import is_rocm_torch
-        return not is_rocm_torch(torch)
-    return True
+    from unsloth_zoo.rocm_build import is_rocm_torch
+    return not is_rocm_torch(torch)
 
 
 def _gemv_launch(x1, packed, ggml_type, out, bias, N, K):
@@ -469,6 +483,24 @@ def _gemv_launch(x1, packed, ggml_type, out, bias, N, K):
         x1, packed, out, x1 if bias is None else bias, _table(x1.device), N, K, ggml_row_bytes(ggml_type, K),
         TYPE = ggml_type, QK = qk, BS = bs, HAS_BIAS = bias is not None,
         BLOCK_N = BLOCK_N, NB = NB, SPLIT = _gemv_split(ggml_type), num_warps = 4,
+        enable_fp_fusion = True,
+    )
+    return out
+
+
+_GEMV_ROWS_CFG = {4: (4, 4, 512, 4), 8: (8, 4, 256, 4)}
+
+
+def _gemv_rows_launch(x2, packed, ggml_type, out, bias, M, N, K):
+    qk, bs = GGML_BLOCK[ggml_type]
+    ROWS, BLOCK_N, values, warps = _GEMV_ROWS_CFG[4 if M <= 4 else 8]
+    values = values if qk >= 256 else min(values, 256)
+    grid = (-(-N // BLOCK_N), -(-M // ROWS))
+    _tk.gemv_rows_kernel[grid](
+        x2, packed, out, x2 if bias is None else bias, _table(x2.device), M, N, K, ggml_row_bytes(ggml_type, K),
+        x2.stride(0), out.stride(0),
+        TYPE = ggml_type, QK = qk, BS = bs, HAS_BIAS = bias is not None,
+        ROWS = ROWS, BLOCK_N = BLOCK_N, NB = max(1, values // qk), SPLIT = _gemv_split(ggml_type), num_warps = warps,
         enable_fp_fusion = True,
     )
     return out
@@ -509,17 +541,34 @@ def _linear_impl(x, packed, ggml_type, shape, bias, trans_b):
     x2 = x.reshape(-1, inner)
     M = x2.shape[0]
     gemv = M == 1 and trans_b
-    # tl.dot rounds float32 inputs to tf32: float32 activations use the GEMV or dequantize + matmul only.
-    if M > 0 and _fused_ok(x, ggml_type) and (gemv or (M <= _fused_max_rows(x.device, ggml_type) and x.dtype != torch.float32)):
+    # float32 activations take the one-row GEMV or dequantize + matmul only: tl.dot rounds them to tf32, and the
+    # multi-row GEMV returned wrong rows for them on T4 with Triton 3.6.
+    # Kernels add one bias element per output column; a scalar or per-row bias broadcasts through F.linear.
+    # A (1, ..., N) bias no wider than x is that same column vector: F.linear's output shape does not change.
+    if (
+        bias is not None and 1 < bias.dim() <= x.dim()
+        and bias.shape[-1] == outer and bias.numel() == outer
+    ):
+        bias = bias.reshape(outer)
+    fused = M > 0 and (bias is None or (bias.dim() == 1 and bias.numel() == outer)) and _fused_ok(x, ggml_type)
+    half = x.dtype != torch.float32
+    rows = (
+        fused and half and not gemv and trans_b and M <= _gemv_rows_max(x.device)
+        and (_FUSED_MAX_ROWS is None or M <= _FUSED_MAX_ROWS)
+    )
+    if fused and (gemv or rows or (half and M <= _fused_max_rows(x.device, ggml_type))):
         try:
             x2 = x2.contiguous()
             # The kernels read the bias at unit stride: a strided view (bias[::2]) would add the wrong elements.
+            # Cast to x's dtype as F.linear on the dequantize + matmul route does, so the routes agree.
             if bias is not None:
-                bias = bias.contiguous()
+                bias = _bias_like(bias, x).contiguous()
             out = torch.empty((M, outer), dtype = x.dtype, device = x.device)
             with torch.cuda.device(x.device):
                 if gemv:
                     _gemv_launch(x2, packed, ggml_type, out, bias, N, K)
+                elif rows:
+                    _gemv_rows_launch(x2, packed, ggml_type, out, bias, M, N, K)
                 else:
                     _mm_launch(x2, packed, ggml_type, out, bias, None, M, outer, inner, 1, N, trans_b, False)
             return out.reshape(*lead, outer)
@@ -581,6 +630,7 @@ def _linear_setup(ctx, inputs, output):
     ctx.ggml_type = ggml_type
     ctx.shape = list(shape)
     ctx.bias_grad = bias is not None and bias.requires_grad
+    ctx.bias_shape = bias.shape if ctx.bias_grad else None
 
 
 def _linear_backward(ctx, grad):
@@ -588,7 +638,11 @@ def _linear_backward(ctx, grad):
     grad_x = None
     if ctx.needs_input_grad[0]:
         grad_x = _linear_bwd_op(grad.contiguous(), packed, ctx.ggml_type, ctx.shape)
-    grad_b = grad.reshape(-1, grad.shape[-1]).sum(0) if ctx.bias_grad else None
+    grad_b = None
+    if ctx.bias_grad:
+        # A (K,) input with a (1, N) bias gives a (N,) output: restore the dims the broadcast dropped first.
+        grad_b = grad.reshape((1,) * max(0, len(ctx.bias_shape) - grad.dim()) + tuple(grad.shape))
+        grad_b = grad_b.sum_to_size(ctx.bias_shape)
     return grad_x, None, None, None, grad_b
 
 
