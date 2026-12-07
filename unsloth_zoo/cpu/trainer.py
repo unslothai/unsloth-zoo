@@ -325,7 +325,7 @@ def _install_compile_gate(trainer):
     return True
 
 
-def _activation_bytes_without_checkpointing(model, batch, length, chunked = False):
+def _activation_bytes_without_checkpointing(model, batch, length, chunked = False, parts = False):
     """Upper estimate of RAM one batch x length micro-batch needs without checkpointing: 9 hidden + 3 kv +
     4 intermediate per token per layer, doubled for fp32 upcasts and LoRA (Qwen3 0.6B LoRA frees 1.3-1.8x
     the undoubled figure); plus the loss, which checkpointing does not shrink: one chunk of fp32 logits with
@@ -348,9 +348,10 @@ def _activation_bytes_without_checkpointing(model, batch, length, chunked = Fals
     vocab = getattr(text, "vocab_size", None) or 0
     if chunked:
         rows = max(16, int(os.environ.get("UNSLOTH_CPU_CE_CHUNK_ELEMENTS", 16 * 1024 * 1024)) // max(1, vocab))
-        needed += min(rows, batch * length) * vocab * (4 + element)
+        loss = min(rows, batch * length) * vocab * (4 + element)
     else:
-        needed += batch * length * vocab * (element + 12)
+        loss = batch * length * vocab * (element + 12)
+    needed += loss
     attention = getattr(text, "_attn_implementation", None) or getattr(config, "_attn_implementation", None)
     dropout = 0.0
     for name in ("attention_dropout", "attn_pdrop", "attention_probs_dropout_prob", "attn_dropout"):
@@ -362,6 +363,9 @@ def _activation_bytes_without_checkpointing(model, batch, length, chunked = Fals
     quadratic = isinstance(attention, str) and not any(fast in attention for fast in ("sdpa", "flash", "flex"))
     if quadratic or dropout > 0:
         needed += 2 * (4 + element) * heads * layers * batch * length * length
+    if parts:
+        # (total, loss part, layers, bytes a checkpointed layer still keeps: its input hidden state)
+        return needed, loss, layers, hidden * element * batch * length
     return needed
 
 
@@ -401,10 +405,11 @@ def _auto_cpu_gradient_checkpointing(model, training_args, custom_loss = False):
         str(_name(getattr(training_args, "loss_type", None) or "nll")) == "nll" and any(
         candidate is not None and vars(candidate).get("_unsloth_cpu_chunked_ce", False) and chunked_ce_head_ready(candidate)
         for candidate in (model, getattr(model, "base_model", None), getattr(getattr(model, "base_model", None), "model", None)))
-    needed = _activation_bytes_without_checkpointing(model, batch, length, chunked)
+    estimate = _activation_bytes_without_checkpointing(model, batch, length, chunked, parts = True)
     available = available_ram()
-    if needed is None or available is None:
+    if estimate is None or available is None:
         return None
+    needed = estimate[0]
     ranks = 1
     try:
         ranks = max(1, int(os.environ.get("LOCAL_WORLD_SIZE", "1")))
@@ -416,7 +421,7 @@ def _auto_cpu_gradient_checkpointing(model, training_args, custom_loss = False):
         if parameter.requires_grad:
             states += parameter.numel() * (2 * parameter.element_size() + 8)
     if needed * ranks > (available - states * ranks) // 2:
-        return False
+        return _partial_cpu_gradient_checkpointing(model, training_args, estimate, (available - states * ranks) // 2 // ranks)
     _args_checkpointing_off(training_args)
     if _is_activation_checkpointing(model) and hasattr(model, "gradient_checkpointing_disable"):
         # PEFT forwards this to the transformers model; input require-grads hooks stay (a no-op without checkpointing).
@@ -425,6 +430,55 @@ def _auto_cpu_gradient_checkpointing(model, training_args, custom_loss = False):
           f"({available / 1024 ** 3:.0f} GB free), so gradient checkpointing is off (one less forward per step). "
           "Pass use_gradient_checkpointing = True or set UNSLOTH_CPU_AUTO_GC=0 to keep it.")
     return True
+
+
+def _checkpointed_decoder_layers(model, count):
+    """The decoder layers that checkpoint themselves (transformers GradientCheckpointingLayer), in order, or None
+    when they are not exactly the text config's num_hidden_layers (vision towers, custom loops, older models)."""
+    try:
+        from transformers.modeling_layers import GradientCheckpointingLayer
+    except Exception:
+        return None
+    found = [module for module in model.modules() if isinstance(module, GradientCheckpointingLayer)]
+    if len(found) != count or not all(getattr(module, "gradient_checkpointing", False) for module in found):
+        return None
+    return found
+
+
+def _partial_cpu_gradient_checkpointing(model, training_args, estimate, budget):
+    """Not every layer's activations fit: recompute only as many decoder layers as needed instead of all of them.
+    Each layer left out of checkpointing keeps its activations (the per-layer share of the estimate) and saves its
+    recomputation in backward; a checkpointed layer still keeps its input. One layer's recomputed activations and
+    the loss are budgeted on top. Returns False (checkpointing stays on, wholly or partly).
+    UNSLOTH_CPU_PARTIAL_GC=0 checkpoints every layer."""
+    if os.environ.get("UNSLOTH_CPU_PARTIAL_GC", "1").strip().lower() in ("0", "false", "no", "off"):
+        return False
+    needed, loss, layers, kept_input = estimate
+    if not layers or layers < 2 or budget <= 0:
+        return False
+    from .loader import _non_reentrant_checkpointing_on
+    if not _non_reentrant_checkpointing_on(model):
+        return False  # reentrant checkpointing needs the trainer's input require-grads setup: leave it alone
+    per_layer = (needed - loss) / layers
+    if per_layer <= kept_input:
+        return False
+    room = budget - loss - layers * kept_input - per_layer
+    eager = min(layers - 1, int(room // (per_layer - kept_input)))
+    if eager < 1:
+        return False
+    found = _checkpointed_decoder_layers(model, layers)
+    if found is None:
+        return False
+    # The last layers run backward first; which layers are left out does not change the peak.
+    for module in found[layers - eager:]:
+        module.gradient_checkpointing = False
+    # The trainer would re-enable checkpointing on every layer at train(); the layers keep their own setting.
+    _args_checkpointing_off(training_args)
+    model._unsloth_cpu_partial_checkpointing = (layers - eager, layers)
+    print(f"Unsloth (CPU): activations for every layer (~{needed / 1024 ** 3:.2f} GB) do not fit in RAM, so gradient "
+          f"checkpointing recomputes {layers - eager} of {layers} layers (one less forward on the other {eager}). "
+          "Set UNSLOTH_CPU_PARTIAL_GC=0 to checkpoint every layer.")
+    return False
 
 
 def _patch_post_init(cls):
