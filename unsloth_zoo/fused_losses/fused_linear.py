@@ -32,6 +32,7 @@ __all__ = [
 import functools
 import math
 import os
+import sys
 import threading
 import warnings
 import weakref
@@ -3172,6 +3173,14 @@ def _compute_dtype(hidden, weight):
     return hidden.dtype
 
 
+def _dense_head(weight):
+    """Dequantize a TorchAO head weight; activation quantization stays in the module forward."""
+    base_cls = getattr(sys.modules.get("torchao.utils"), "TorchAOBaseTensor", None)
+    if base_cls is not None and isinstance(weight, base_cls):
+        return weight.dequantize()
+    return weight
+
+
 def _requires_grad(x):
     return x is not None and x.requires_grad
 
@@ -3394,6 +3403,7 @@ def fused_linear_cross_entropy(
 
     The gradient is taken in forward (no recompute). `scaling` (fp16 GradScaler) multiplies stored gradients;
     backward divides it out. A zero or missing divisor or scaling counts as 1."""
+    weight = _dense_head(weight)
     device = weight.device
     hidden2 = hidden.reshape(-1, hidden.shape[-1]).to(device)
     targets2 = targets.reshape(-1).to(device)
@@ -3458,6 +3468,7 @@ def fused_linear_logprobs(
     ``return_score_tail``: also returns log(1 - sum of the distinct score ids' p) [...] (a top-K tail bucket; 0 for rows
     without ids), summed over the other vocabulary ids (one extra GEMM) with its own gradient, so it stays accurate
     when the ids hold nearly all the mass."""
+    weight = _dense_head(weight)
     device = weight.device
     lead = targets.shape
     hidden2 = hidden.reshape(-1, hidden.shape[-1]).to(device)
@@ -3542,6 +3553,7 @@ def fused_linear_jsd(
 
     ``candidate_k`` (opt-in; changes the objective): JSD of both distributions renormalized over each row's teacher
     top-``candidate_k`` ids; the student scores only those K head rows. ``candidate_k`` = vocab size: full JSD."""
+    student_weight, teacher_weight = _dense_head(student_weight), _dense_head(teacher_weight)
     beta = float(beta)
     temperature = float(temperature)
     if not 0.0 <= beta <= 1.0:

@@ -357,3 +357,19 @@ def test_padded_rows_only_count_where_the_engine_suppresses_them(sampler, monkey
     assert rr.grpo_truncated_support_kwargs(t) == {}
     assert rr.grpo_truncated_support_kwargs(t) == {}
     assert caplog.text.count("64 padded vocabulary rows suppressed") == 1
+
+
+def test_multimodal_placeholders_alone_keep_the_full_vocabulary_scorer(sampler):
+    sampler("0.11.2")
+    image, video = 100, 101
+    trainer = _padded_engine_trainer([image, video], top_p = 1.0)
+    trainer.llm._unsloth_placeholder_ids = (image, video)
+    assert rr.grpo_truncated_support_kwargs(trainer) == {}
+    # Truncation already scores the kept set, so the placeholders join it.
+    trainer = _padded_engine_trainer([image, video], top_k = 30, top_p = 1.0)
+    trainer.llm._unsloth_placeholder_ids = (image, video)
+    assert rr.grpo_truncated_support_kwargs(trainer)["support_excluded_ids"].tolist() == [image, video]
+    # Padded rows beside them: one mask, as before.
+    trainer = _padded_engine_trainer([61, 62, image], top_p = 1.0)
+    trainer.llm._unsloth_placeholder_ids = (image,)
+    assert rr.grpo_truncated_support_kwargs(trainer)["support_excluded_ids"].tolist() == [61, 62, image]

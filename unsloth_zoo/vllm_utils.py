@@ -6759,6 +6759,64 @@ def _padded_vocab_ids(config):
 pass
 
 
+# Config fields naming the token a processor expands into an image / video / audio span. The model never emits them,
+# but vLLM samples every row; one in a completion makes the training forward count more placeholders than features.
+_MULTIMODAL_PLACEHOLDER_FIELDS = (
+    "image_token_id", "image_token_index", "video_token_id", "video_token_index", "audio_token_id", "audio_token_index",
+)
+
+
+def _multimodal_placeholder_ids(config):
+    """Sorted multimodal placeholder token ids a VLM config names (top level or text config), inside the text vocab."""
+    holders = [config]
+    get_text_config = getattr(config, "get_text_config", None)
+    try:
+        text_config = get_text_config() if callable(get_text_config) else None
+    except Exception:
+        text_config = None
+    if text_config is not None and text_config is not config:
+        holders.append(text_config)
+    vocab_size = None
+    for holder in reversed(holders):
+        value = getattr(holder, "vocab_size", None)
+        if type(value) is int and value > 0:
+            vocab_size = value
+            break
+    ids = set()
+    for holder in holders:
+        for name in _MULTIMODAL_PLACEHOLDER_FIELDS:
+            value = getattr(holder, name, None)
+            if type(value) is int and value >= 0 and (vocab_size is None or value < vocab_size):
+                ids.add(value)
+    return sorted(ids)
+pass
+
+
+def _suppress_vllm_unsampleable_ids(llm, config, speculative = False):
+    """Mask padded vocabulary rows and multimodal placeholder ids to -inf in a loaded engine. Placeholders alone never
+    fail the load: an engine that cannot mask them under speculation keeps them sampleable, with a message."""
+    padded_ids = _padded_vocab_ids(config)
+    seen = set(padded_ids)
+    placeholder_ids = [i for i in _multimodal_placeholder_ids(config) if i not in seen]
+    if not padded_ids and not placeholder_ids:
+        return llm
+    try:
+        llm = suppress_vllm_padded_vocab(llm, list(padded_ids) + placeholder_ids, speculative = speculative)
+        if placeholder_ids:
+            # GRPO keeps the fused full-vocabulary scorer when these are the only masked ids.
+            llm._unsloth_placeholder_ids = tuple(placeholder_ids)
+        return llm
+    except RuntimeError:
+        if padded_ids:
+            raise
+        print(
+            f"Unsloth: this vLLM engine cannot mask the multimodal placeholder ids {placeholder_ids} under "
+            "speculative decoding, so a rollout could sample one."
+        )
+        return llm
+pass
+
+
 def suppress_vllm_padded_vocab(llm, padded_ids, speculative = False):
     """vLLM samples every row of config.vocab_size and ignores generation_config.suppress_tokens,
     so alignment rows from add_new_tokens(pad_to_multiple_of = ...) could be emitted as ids no
@@ -8718,11 +8776,9 @@ def load_vllm(
         if _score_centering_k() > 0:
             from .score_centering import wrap_vllm_generate_topk
             wrap_vllm_generate_topk(llm, _score_centering_k())
-        padded_ids = _padded_vocab_ids(config)
-        if padded_ids:
-            suppress_vllm_padded_vocab(
-                llm, padded_ids, speculative = engine_args.get("speculative_config", None) is not None,
-            )
+        _suppress_vllm_unsampleable_ids(
+            llm, config, speculative = engine_args.get("speculative_config", None) is not None,
+        )
         if expert_parallel:
             llm._unsloth_expert_parallel = int(engine_args["data_parallel_size"])
             _keep_loras_in_ep_dummy_batches(llm)

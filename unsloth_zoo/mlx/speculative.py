@@ -2577,12 +2577,14 @@ class _ShortlistHead:
         # Width and size are the same for a quantized table and for the unquantized stand-in a load is sized from.
         sides = weight if bits is None else table.scales
         width = sides.shape[1] * (1 if bits is None else table.group_size)
-        if width <= _SHORTLIST_COLUMNS or width % _SHORTLIST_GROUP:
+        if width % _SHORTLIST_GROUP or sides.shape[0] <= _SHORTLIST_KEEP:
             return None
-        if sides.shape[0] <= _SHORTLIST_KEEP:
+        # A full-width copy pays only below half the table's code bits (a 4-bit head gains nothing); sizing's stand-in keeps it.
+        if width <= _SHORTLIST_COLUMNS and bits is not None and bits <= 2 * _SHORTLIST_BITS:
             return None
         columns = min(width, _SHORTLIST_COLUMNS)
-        return cls(table, columns, sides.shape[0] * (columns // _SHORTLIST_GROUP) * (_SHORTLIST_GROUP * _SHORTLIST_BITS // 8 + 2 * sides.dtype.size))
+        rows = sides.dtype if bits is None else mx.result_type(sides.dtype, table.biases.dtype)
+        return cls(table, columns, sides.shape[0] * (columns // _SHORTLIST_GROUP) * (_SHORTLIST_GROUP * _SHORTLIST_BITS // 8 + 2 * rows.size))
 
     def _rows(self, rows) -> mx.array:
         table = self.table
@@ -3516,7 +3518,7 @@ def _warm_batched_verify(model, batch_size: int, max_width: int | None, fast_ver
 
 _WARM_ROUNDS_PROMPT = 64
 _WARM_DRAFT_CONTEXT_MAX = 4096
-_MIN_SIZED_TREE = 3   # two rows cannot fork, and the fused verify block starts at three
+_MIN_SIZED_TREE = 3   # two rows cannot fork
 
 
 def _verify_work(rows: int, tile: int, sparse: bool, tensor_units: bool, exact_rows: int) -> float:
