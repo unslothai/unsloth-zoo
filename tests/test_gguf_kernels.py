@@ -326,10 +326,8 @@ def test_gemv_vs_fp64_every_dtype(ggml_type, dtype):
         ref = x.double() @ w32.double().t()
         e_got = (got.double() - ref).abs().max().item()
         e_stock = (torch.nn.functional.linear(x, w32.to(dtype)).double() - ref).abs().max().item()
-        # Allowance: output rounding in dtype (2 eps |ref|) plus the fp32 accumulation error of a K-term dot product in
-        # another summation order, sqrt(K) eps32 sum|x||w| (the random-rounding estimate; the worst case is K eps32).
-        # The rounding term alone is too tight in fp32 when |ref| is far below sum|x||w|: TQ2_0 at N=16 on L4 lands at
-        # 9.8e-8 against 8.9e-8 on every Triton version and layout. A miscompiled layout is off by O(|ref|).
+        # Output rounding plus fp32 accumulation in another summation order (sqrt(K) eps32 sum|x||w|): rounding alone
+        # fails fp32 TQ2_0 on L4. A miscompiled layout is off by O(|ref|).
         abs_dot = (x.double().abs() @ w32.double().abs().t()).max().item()
         tol = (2 * torch.finfo(dtype).eps * ref.abs().max().item()
                + math.sqrt(K) * torch.finfo(torch.float32).eps * abs_dot)
