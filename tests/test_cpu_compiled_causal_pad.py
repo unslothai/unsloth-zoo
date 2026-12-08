@@ -100,6 +100,12 @@ def test_hook_declines(ops, monkeypatch, case):
     assert ops.COMPILED_CAUSAL_PAD_ENGAGED[0] == 0
 
 
+def test_bidirectional_layers_decline(ops):
+    model = _tiny()
+    model.model.layers[0].self_attn.is_causal = False
+    assert not ops.drop_right_pad_mask_before_compiled_layers(model.model)
+
+
 def test_arange_positions_still_engage(ops):
     ids, mask, labels = _batch(600, (600, 571))
     model = _tiny()

@@ -960,6 +960,9 @@ def drop_right_pad_mask_before_compiled_layers(decoder):
     if not _causal_pad_wanted() or not isinstance(decoder, torch.nn.Module) or \
             getattr(decoder, "_unsloth_compiled_causal_pad", None) is not None:
         return False
+    # A bidirectional layer would attend padding keys once the mask is gone.
+    if any(getattr(module, "is_causal", True) is False for module in decoder.modules()):
+        return False
     config = getattr(decoder, "config", None)
 
     def hook(module, args, kwargs):
