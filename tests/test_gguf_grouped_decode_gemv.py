@@ -69,12 +69,18 @@ def _bits_equal(a, b):
 
 
 @cuda
+@pytest.mark.parametrize("host_sched", [False, True], ids = ["kernel_sched", "host_sched"])
 @pytest.mark.parametrize("dtype", ["half", torch.float32], ids = ["half", "fp32"])
 @pytest.mark.parametrize("ggml_type", TYPES, ids = _id)
-def test_decode_gemv_rows_are_the_one_row_gemv(ggml_type, dtype, monkeypatch):
+def test_decode_gemv_rows_are_the_one_row_gemv(ggml_type, dtype, host_sched, monkeypatch):
+    if not host_sched and gguf_ops._old_triton():
+        pytest.skip("Triton < 3.3 always takes the host schedule")
+    gguf_ops._dot_lowers(torch.cuda.current_device())  # cache it with the real Triton version first
+    monkeypatch.setattr(gguf_ops, "_OLD_TRITON", host_sched)
     monkeypatch.setenv("UNSLOTH_GGUF_GROUPED_GEMV", "1")
     dtype = _half() if dtype == "half" else dtype
-    E, N, K = 16, 44, _row_length(ggml_type)
+    # E not a power of two (padded expert lanes), N not a multiple of the 4 output columns per program
+    E, N, K = 17, 45, _row_length(ggml_type)
     packed = random_packed(ggml_type, E * N, K, seed = 3, special = False).reshape(E, N, -1).cuda()
     rows, counts = _decode_routing(E, 2, 4, seed = 1)
     counts = counts.cuda()

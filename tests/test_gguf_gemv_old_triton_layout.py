@@ -14,7 +14,8 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-# Triton 3.6 miscompiles the split one-row GGUF GEMV on CUDA (T4): it must go flat there, the multi-row GEMV stays split.
+# Triton 3.6 miscompiles the split one-row GGUF GEMV on CUDA (T4): it must go flat there (the grouped decode GEMV with
+# it), the multi-row GEMV stays split.
 
 import json
 import os
@@ -45,7 +46,7 @@ def kernel(name):
                 seen[name] = kwargs["SPLIT"]
             return launch
     return K()
-O._tk = types.SimpleNamespace(gemv_kernel = kernel("gemv"), gemv_rows_kernel = kernel("rows"))
+O._tk = types.SimpleNamespace(gemv_kernel = kernel("gemv"), gemv_rows_kernel = kernel("rows"), gemv_grouped_kernel = kernel("grouped"))
 O._table = lambda device: torch.zeros(1, dtype = torch.int8)
 out = {}
 for name in FLAT + SPLIT:
@@ -55,6 +56,8 @@ for name in FLAT + SPLIT:
     y = torch.zeros(1, 8, dtype = torch.float16)
     O._gemv_launch(x, None, t, y, None, 8, 256)
     O._gemv_rows_launch(torch.zeros(3, 256, dtype = torch.float16), None, t, torch.zeros(3, 8, dtype = torch.float16), None, 3, 8, 256)
+    O._gemv_grouped_launch(torch.zeros(2, 256, dtype = torch.float16), None, t, torch.zeros(2, 8, dtype = torch.float16),
+                           torch.tensor([1, 0, 1, 0], dtype = torch.int32), 2, 8, 256, 4)
     out[name] = dict(seen)
 print(json.dumps(out))
 """
@@ -77,16 +80,16 @@ def _layouts(triton_version):
 def test_triton_36_one_row_gemv_is_flat():
     for name, seen in _layouts("3.6.0").items():
         if name in _FLAT:
-            assert seen == {"gemv": False, "rows": True}, (name, seen)
+            assert seen == {"gemv": False, "rows": True, "grouped": False}, (name, seen)
 
 
 def test_triton_36_keeps_split_for_formats_it_compiles_right():
     for name, seen in _layouts("3.6.0").items():
         if name not in _FLAT:
-            assert seen == {"gemv": True, "rows": True}, (name, seen)
+            assert seen == {"gemv": True, "rows": True, "grouped": True}, (name, seen)
 
 
 def test_newer_triton_keeps_split_gemv():
     for version in ("3.7.0", "3.8.0"):
         for name, seen in _layouts(version).items():
-            assert seen == {"gemv": True, "rows": True}, (version, name, seen)
+            assert seen == {"gemv": True, "rows": True, "grouped": True}, (version, name, seen)
