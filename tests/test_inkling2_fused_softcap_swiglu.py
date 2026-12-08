@@ -352,3 +352,32 @@ def test_gate_probe_from_the_standalone_cache_copy(tmp_path):
         assert cached._inkling2_gate_probe(experts, _gate_up(torch.float32), (GATE_CAP, UP_CAP))
     finally:
         sys.modules.pop(name, None)
+
+
+def test_autodiff_transforms_keep_the_eager_activation():
+    import torch.autograd.forward_ad as fwAD
+
+    assert not moe_utils._autodiff_transform_active()
+    seen = []
+
+    def f(x):
+        seen.append(moe_utils._autodiff_transform_active())
+        return x.sum()
+
+    torch.func.grad(f)(torch.ones(2))
+    with fwAD.dual_level():
+        seen.append(moe_utils._autodiff_transform_active())
+    assert seen == [True, True]
+
+
+def test_compiled_dispatch_needs_a_passed_self_check():
+    args = (torch.device("cuda", 7), torch.float16, sw.ACT_INKLING_SOFTCAP, False, GATE_CAP, UP_CAP)
+    key = ("self_check", "cuda:7", torch.float16, sw.ACT_INKLING_SOFTCAP, False, GATE_CAP, UP_CAP)
+    assert not sw.fused_swiglu_self_check_passed(*args)
+    sw._CACHE[key] = False
+    try:
+        assert not sw.fused_swiglu_self_check_passed(*args)
+        sw._CACHE[key] = True
+        assert sw.fused_swiglu_self_check_passed(*args)
+    finally:
+        sw._CACHE.pop(key, None)

@@ -6296,14 +6296,29 @@ def _inkling2_softcap_caps(module):
 _INKLING2_PROBE = {}
 
 
+def _cache_delegate(cls):
+    # Compiled-cache classes forward to a module level `<Class>_forward`; replacing it must re-probe.
+    return getattr(sys.modules.get(cls.__module__), f"{cls.__name__}_forward", None)
+
+
+def _autodiff_transform_active() -> bool:
+    # The fused autograd Function has no setup_context / jvp: torch.func and forward-mode AD stay eager.
+    active = getattr(torch._C, "_are_functorch_transforms_active", None)
+    if active is not None and active():
+        return True
+    return getattr(torch.autograd.forward_ad, "_current_level", -1) >= 0
+
+
 def _inkling2_gate_probe(module, gate_up, caps) -> bool:
     """module._apply_gate equals the fused kernel's eager reference bit for bit on this device / dtype, so a class
     level patch or a changed upstream formula keeps the eager path. Cached per class set and caps."""
     act_fn = module._modules["act_fn"]
+    act_cls = type(act_fn)
     gate_cap, up_cap = type(act_fn._modules["gate_softcap"]), type(act_fn._modules["up_softcap"])
     key = (
-        type(module), type(act_fn), gate_cap, up_cap, caps, gate_up.dtype, str(gate_up.device),
-        type(module)._apply_gate, type(act_fn).forward, gate_cap.forward, up_cap.forward,
+        type(module), act_cls, gate_cap, up_cap, caps, gate_up.dtype, str(gate_up.device),
+        type(module)._apply_gate, act_cls.forward, gate_cap.forward, up_cap.forward,
+        _cache_delegate(act_cls), _cache_delegate(gate_cap), _cache_delegate(up_cap),
     )
     hit = _INKLING2_PROBE.get(key)
     if hit is not None:
@@ -6349,9 +6364,12 @@ def _fused_inkling2_softcap_gate(module, gate_up):
         return None
     act = _sw.ACT_INKLING_SOFTCAP
     eager_rounding = not torch.compiler.is_compiling()
+    if eager_rounding and _autodiff_transform_active():
+        return None
     if not _inkling2_gate_probe(module, gate_up, caps):
         return None
-    if eager_rounding and not _sw.fused_swiglu_self_check(gate_up.device, gate_up.dtype, act, False, caps[0], caps[1]):
+    check = _sw.fused_swiglu_self_check if eager_rounding else _sw.fused_swiglu_self_check_passed
+    if not check(gate_up.device, gate_up.dtype, act, False, caps[0], caps[1]):
         return None
     return _sw.moe_fused_swiglu(gate_up, act, False, caps[0], caps[1], eager_rounding)
 
