@@ -1257,7 +1257,7 @@ def _qsa_topk_sparse_ok(module, hidden_states, input_shape, kwargs, position_emb
     return None
 
 
-# Exact only while every document fits the indexer budget: the top-k then keeps all of a query's visible groups.
+# Exact only while each document fits the indexer budget (top-k then keeps every visible group).
 QWEN4_QSA_DOC_FLEX_STATS = {"flex": 0, "masks": 0, "over_budget": 0, "fallback": 0}
 _DOC_FLEX_BLOCK = 128
 _DOC_FLEX_ATTR = "_unsloth_qsa_doc_flex"
@@ -1321,9 +1321,8 @@ def _qsa_document_block_mask(documents):
     partial_count, partial_index = _pack(any_visible & ~full, n)
     full_count, full_index = _pack(full & any_visible, n)
 
-    # No holes in a document: each query sees [its document's first token, q]; padding queries see nothing.
+    # Fast mask needs hole-free documents (checked below) and non-decreasing ids (running max = previous document).
     positions = torch.arange(n * block, device = documents.device).expand(b, -1)
-    # Valid ids never decrease along a row: the running max is the previous valid token's document.
     previous = torch.cat([ids.new_full((b, 1), -2), ids.cummax(dim = 1)[0][:, :-1]], dim = 1)
     starts = torch.where((ids != previous) & (ids >= 0), positions, 0).cummax(dim = 1)[0]
     seen = (ids >= 0).int().cumsum(dim = 1)
@@ -1366,7 +1365,6 @@ def _qsa_doc_flex_entry(counts, seq, ratio, budget):
 
 @torch.compiler.disable
 def _qsa_doc_flex_ok(module, hidden_states, attention_mask, kwargs):
-    """True when flex can run this call (also builds and caches its document mask)."""
     mode = _qsa_doc_flex_mode()
     if mode == "0" or kwargs.get("output_attentions") or getattr(module.config, "output_attentions", False):
         return False
@@ -1415,7 +1413,7 @@ def _qsa_doc_flex_attend(module, query, key, value, attention_mask, scaling):
         attention_mask, seq, module.indexer.compress_ratio, module.indexer.token_budget)
     mode = _qsa_doc_flex_mode()
     if query.device.type == "cpu" and torch.is_grad_enabled() and any(t.requires_grad for t in (query, key, value)):
-        # CPU flex has no backward: CPU training takes the dense SDPA fallback.
+        # CPU flex has no backward: CPU training falls back to dense SDPA.
         return _doc_dense_attention(query, key, value, documents, scaling).transpose(1, 2)
     flex, options = _doc_flex_function(query, mode)
     extra = {} if options is None else {"kernel_options": options}
@@ -1445,7 +1443,7 @@ def qwen4_topk_attention_forward(self, hidden_states, position_embeddings, atten
     if cache is None:
         cache = kwargs.pop("past_key_values", None)
     input_shape = hidden_states.shape[:-1]
-    # Dense-causal rows skip this check: calling it would graph-break once per layer.
+    # Dense-causal rows skip this check: calling it graph-breaks once per layer.
     if (cache is None and kwargs.get("unsloth_qsa_dense_causal") is not True
             and _qsa_doc_flex_ok(self, hidden_states, attention_mask, kwargs)):
         hidden_shape = (*input_shape, -1, self.head_dim)
