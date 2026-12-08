@@ -371,12 +371,13 @@ def test_compile_gate_record_round_trip(monkeypatch, tmp_path):
     monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", str(tmp_path))
     path = trainer._compile_record_path()
     if path is None:
-        pytest.skip("Inductor does not cache compiled graphs in this torch")
+        pytest.skip(reason = "no FX graph cache in this torch, so there is nothing for a record to describe")
     assert os.path.dirname(path) == str(tmp_path)
     model = _tiny(transformers.LlamaForCausalLM, transformers.LlamaConfig)
     other = _tiny(transformers.LlamaForCausalLM, transformers.LlamaConfig, num_hidden_layers = 3)
     key = trainer._compile_key(model, 512)
     assert key != trainer._compile_key(model, 1024) and key != trainer._compile_key(other, 512)
+    assert trainer._compile_key(model, 512, 1) != trainer._compile_key(model, 512, 2)
     assert trainer._read_compile_record(path, key) is None
     trainer._write_compile_record(path, key, {"cost_s": 14.0, "cold": True, "saving": 0.19})
     record = trainer._read_compile_record(path, key)
@@ -397,26 +398,45 @@ def test_compile_gate_record_round_trip(monkeypatch, tmp_path):
     with open(path, "w") as file:
         file.write("not json")
     assert trainer._read_compile_record(path, key) is None
+    if hasattr(getattr(torch.compiler, "config", None), "force_disable_caches"):
+        with torch.compiler.config.patch(force_disable_caches = True):
+            assert trainer._compile_record_path() is None  # nothing reusable: every compile is cold
 
 
 def test_compile_gate_measures_and_records(monkeypatch, tmp_path):
     """After compiling, the gate times the compiled steps and records cost and saving for the next run."""
-    from unsloth_zoo.cpu import loader, trainer
+    from unsloth_zoo.cpu import trainer
     monkeypatch.delenv("UNSLOTH_CPU_COMPILE_COST_MODEL", raising = False)
     monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", str(tmp_path / "inductor"))
     if trainer._compile_record_path() is None:
-        pytest.skip("Inductor does not cache compiled graphs in this torch")
+        pytest.skip(reason = "no FX graph cache in this torch, so there is nothing for a record to describe")
     # Graph counts read at each step begin (and each step end once compiled): three eager steps, then two steps that
     # add graphs (first compile, one dynamic-shape recompile), then steady compiled steps.
     graphs = iter([0, 0, 0, 0, 1, 1, 2] + [2] * 100)
     monkeypatch.setattr(trainer, "_graph_count", lambda: next(graphs))
-    compiled, model = _gate_run(monkeypatch, tmp_path, max_steps = trainer._COMPILE_DECIDE_STEP + 2 + trainer._COMPILE_RECORD_STEPS, cost = 0)
+    monkeypatch.setattr(trainer, "_layers_compiled", lambda model: still_compiled)
+    path = trainer._compile_record_path()
+    max_steps = trainer._COMPILE_DECIDE_STEP + 2 + trainer._COMPILE_RECORD_STEPS
+    still_compiled = False  # the loader fell back to eager after a compile error: nothing to record
+    compiled, model = _gate_run(monkeypatch, tmp_path, max_steps = max_steps, cost = 0)
+    assert compiled == [model] and not os.path.exists(path)
+    graphs = iter([0, 0, 0, 0, 1, 1, 2] + [2] * 100)
+    still_compiled = True
+    compiled, model = _gate_run(monkeypatch, tmp_path, max_steps = max_steps, cost = 0)
     assert compiled == [model]
-    import json
-    with open(trainer._compile_record_path()) as file:
+    with open(path) as file:
         records = json.load(file)
     (entry,) = records.values()
     assert entry["cold"] is True and entry["cost_s"] >= 0 and isinstance(entry["saving"], float)
+
+
+def test_compile_gate_kill_switch_decides_at_step_two(monkeypatch, tmp_path):
+    """UNSLOTH_CPU_COMPILE_COST_MODEL=0 keeps the old decision after step 2."""
+    from unsloth_zoo.cpu import trainer
+    seen = []
+    monkeypatch.setattr(trainer, "_compile_worth_it", lambda seconds, left, *a: seen.append(left) or (False, 0, 0))
+    _gate_run(monkeypatch, tmp_path, max_steps = 4, cost = 0, min_steps = 100)
+    assert seen == [2]
 
 
 def test_compile_gate_not_installed_when_overridden(monkeypatch):
