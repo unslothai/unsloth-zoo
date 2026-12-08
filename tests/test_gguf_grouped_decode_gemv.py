@@ -25,7 +25,10 @@ from unsloth_zoo.gguf_kernels import GGML_BLOCK, GGML_TYPE_NAMES, GGMLType as T,
 from unsloth_zoo.gguf_kernels import ops as gguf_ops
 from unsloth_zoo.gguf_kernels.testing import random_packed
 
-cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason = "needs CUDA")
+cuda = pytest.mark.skipif(
+    not (gguf_ops.gguf_kernels_available() and gguf_ops._dot_lowers(torch.cuda.current_device())),
+    reason = "needs CUDA and the Triton GGUF kernels",
+)
 TYPES = [T.Q4_K, T.Q5_K, T.Q6_K, T.Q8_0, T.Q4_0, T.Q2_K, T.Q3_K, T.IQ4_XS, T.IQ2_XXS, T.MXFP4, T.NVFP4]
 
 
