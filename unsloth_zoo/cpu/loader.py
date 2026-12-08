@@ -630,6 +630,8 @@ def _compile_layers(model):
     for layer in layers:
         layer.compile(dynamic = dynamic)
     _fall_back_to_eager_on_compile_error(layers)
+    from .ops import drop_right_pad_mask_before_compiled_layers
+    drop_right_pad_mask_before_compiled_layers(getattr(model, name))
     return len(layers)
 
 
