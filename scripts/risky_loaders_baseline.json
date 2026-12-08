@@ -383,6 +383,14 @@
       "reason": "Lazy re-export: the submodule name comes from this package's own fixed name -> submodule table, never from user input."
     },
     {
+      "file": "unsloth_zoo/speculative/losses.py",
+      "rule": "dynamic-import",
+      "sink": "spec_from_file_location",
+      "digest": "c4fdc697067fdff1",
+      "count": 1,
+      "reason": "Fallback when losses.py is loaded on its own (tests/test_speculative_losses.py): loads its sibling soft_ce.py by a fixed name resolved from __file__; no caller-controlled path."
+    },
+    {
       "file": "unsloth_zoo/speculative/nextn.py",
       "rule": "dynamic-import",
       "sink": "import_module",
