@@ -10325,7 +10325,6 @@ def _lora_state_dict(model, reuse_gathered = False):
         return {k: v for k, v in state_dict.items() if ".lora_A." in k or ".lora_B." in k}
     if not _lora_is_sharded(model):
         return lora_items(_lora_modules_state_dict(model))
-    from torch.distributed.tensor import DTensor
     _merged_rollout_log_once(
         "Unsloth: native FSDP2 gathers the LoRA adapters across ranks for save_lora / load_lora, "
         "so every rank must call them (a call on rank 0 alone waits for the others)."
@@ -10343,10 +10342,12 @@ def _lora_state_dict(model, reuse_gathered = False):
                 )
             return dict(cached[1])
     # Not model.state_dict(): it packs every bnb QuantState (a host sync per 4-bit layer). FSDP2's pre-save hook is on lora_A / lora_B, so it still runs.
+    # One all_gather per (process group, device) bucket instead of one per lora_A / lora_B: bitwise the same.
+    from .coalesced_gather import coalesced_full_tensors
     with torch.inference_mode(False), torch.no_grad():
+        items = lora_items(_lora_modules_state_dict(model))
         gathered = {
-            k: (v.full_tensor() if isinstance(v, DTensor) else v).detach()
-            for k, v in lora_items(_lora_modules_state_dict(model)).items()
+            k: v.detach() for k, v in zip(items.keys(), coalesced_full_tensors(items.values()))
         }
     if cache:
         for name, module in model.named_modules():
