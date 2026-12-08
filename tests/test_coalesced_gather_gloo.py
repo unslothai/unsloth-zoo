@@ -109,9 +109,22 @@ meta = DTensor.from_local(torch.empty(3, 7, device = "meta"), mesh, [Shard(0)], 
 calls[0] = 0
 m = cg.coalesced_full_tensors([meta])[0]
 res["meta"] = [calls[0], m.is_meta and tuple(m.shape) == (3 * W, 7)]
+# Each tensor fits a bucket, two do not: one collective per tensor, still bitwise.
+many = [torch.randn(8, 8) for _ in range(4)]
+os.environ["UNSLOTH_COALESCED_GATHER_BUCKET_MB"] = "0.0005"
+calls[0] = 0
+r = cg.coalesced_full_tensors([distribute_tensor(x, mesh, [Shard(0)]) for x in many])
+os.environ.pop("UNSLOTH_COALESCED_GATHER_BUCKET_MB")
+res["multi_bucket"] = [calls[0], all(torch.equal(a, b) for a, b in zip(r, many))]
+class Sub(torch.Tensor):
+    pass
+sub_full = torch.randn(4 * W, 3)
+sd = DTensor.from_local(sub_full.chunk(W)[rank].clone().as_subclass(Sub), mesh, [Shard(0)], run_check = False)
+calls[0] = 0
+r = cg.coalesced_full_tensors([sd], fallback = lambda t: "fallback")
+res["subclass_calls"] = [calls[0], r[0]]
 res["sharded"] = sum(1 for d in dts if d.placements[0].is_shard())
 if W == 4:
-    from torch.distributed.tensor.placement_types import _StridedShard
     m2 = init_device_mesh("cpu", (2, 2), mesh_dim_names = ("dp", "tp"))
     a, b = torch.randn(10, 6), torch.randn(5, 4).bfloat16()
     two = [distribute_tensor(a, m2, [Replicate(), Shard(0)]), distribute_tensor(b, m2, [Shard(1), Replicate()]),
@@ -234,7 +247,9 @@ def test_coalesced_full_tensors_bitwise_one_collective(tmp_path, ranks):
         assert res["tiny_buckets"] == 0 and res["tiny_equal"], res  # over the bucket cap: per-tensor full_tensor()
         assert res["bad_bucket_env"] == [True, True, True], res  # unparsable cap: default 32 MiB
         assert res["grad"] == [0, True], res  # grad mode + requires_grad: differentiable full_tensor()
+        assert res["multi_bucket"] == [4, True], res
         assert res["meta"] == [0, True], res  # meta shards: full_tensor()
+        assert res["subclass_calls"] == [0, "fallback"], res  # tensor subclass shards: the caller's fallback
         assert res["killswitch"] == 0 and res["killswitch_equal"], res  # UNSLOTH_COALESCED_GATHER=0: full_tensor()
         if ranks == 4:
             # tp group and dp group: one each; Shard on both mesh dims falls back to full_tensor().
