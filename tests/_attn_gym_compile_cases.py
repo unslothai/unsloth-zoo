@@ -93,6 +93,21 @@ def fused_gather_attn(query, local_kv, sparse_kv, kv_indices, attention_sink, *,
 
 
 @contextlib.contextmanager
+def preserved_determinism():
+    """Restore the deterministic flag, warn_only and Inductor's own deterministic setting."""
+    import torch._inductor.config as inductor_config
+
+    previous = (torch.are_deterministic_algorithms_enabled(), torch.is_deterministic_algorithms_warn_only_enabled())
+    inductor = getattr(inductor_config, "deterministic", None)
+    try:
+        yield
+    finally:
+        torch.use_deterministic_algorithms(previous[0], warn_only = previous[1])
+        if inductor is not None:
+            inductor_config.deterministic = inductor
+
+
+@contextlib.contextmanager
 def forced_int64(enabled = True):
     """Make every launch pick its USE_INT64_OFFSETS specialization."""
     names = []
@@ -131,7 +146,6 @@ def run_case(heads, head_dim, window, rope_dim, packed, dtype, tma, deterministi
         sparse_rope = torch.randn(batch, 1, seq, rope_dim, generator = g).to(dtype).expand(-1, heads, -1, -1)
         rope = dict(query_rope = query_rope, sparse_rope = sparse_rope, local_rope = sparse_rope if window else None)
     old_tma = (forward.can_use_tma, backward.can_use_tma)
-    old_det = torch.are_deterministic_algorithms_enabled()
     forward.can_use_tma = backward.can_use_tma = (lambda t: tma)
     old_env = os.environ.get("UNSLOTH_ATTN_GYM_AUTOTUNE")
     os.environ["UNSLOTH_ATTN_GYM_AUTOTUNE"] = "0"
@@ -140,13 +154,13 @@ def run_case(heads, head_dim, window, rope_dim, packed, dtype, tma, deterministi
             query, sparse_kv, local_kv, kv_indices, sink, cu, cu, window, head_dim ** -0.5, **rope,
         )
         selected, offsets = backward._build_index_query_map(kv_indices, seq, cu, cu)
-        torch.use_deterministic_algorithms(deterministic, warn_only = True)
-        backward._launch_backward(
-            query, sparse_kv, local_kv, kv_indices, selected, offsets, sink, cu, cu,
-            output, lse, torch.randn_like(output), window, True, head_dim ** -0.5, **rope,
-        )
+        with preserved_determinism():
+            torch.use_deterministic_algorithms(deterministic, warn_only = True)
+            backward._launch_backward(
+                query, sparse_kv, local_kv, kv_indices, selected, offsets, sink, cu, cu,
+                output, lse, torch.randn_like(output), window, True, head_dim ** -0.5, **rope,
+            )
     finally:
-        torch.use_deterministic_algorithms(old_det)
         forward.can_use_tma, backward.can_use_tma = old_tma
         if old_env is None:
             os.environ.pop("UNSLOTH_ATTN_GYM_AUTOTUNE", None)

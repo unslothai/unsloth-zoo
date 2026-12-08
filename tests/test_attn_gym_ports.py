@@ -255,8 +255,7 @@ def test_deterministic_mode_pins_the_first_config(monkeypatch):
     tuner = tune.TritonTuner(Kernel(), configs, key = lambda args: ("k",))
     monkeypatch.setenv("UNSLOTH_ATTN_GYM_AUTOTUNE", "1")
     monkeypatch.setattr(triton.testing, "do_bench", lambda fn, **kw: (fn(), 2.0 if launched[-1] == 16 else 1.0)[1])
-    deterministic = torch.are_deterministic_algorithms_enabled()
-    try:
+    with compile_cases.preserved_determinism():
         torch.use_deterministic_algorithms(True)
         tuner[(1,)](x = 0)
         assert launched == [16]   # untimed: first config, one launch
@@ -264,8 +263,6 @@ def test_deterministic_mode_pins_the_first_config(monkeypatch):
         launched.clear()
         tuner[(1,)](x = 0)
         assert launched[-1] == 32   # timed winner, its own cache entry
-    finally:
-        torch.use_deterministic_algorithms(deterministic)
 
 
 def test_zoo_gather_call_zero_heads(monkeypatch):
@@ -314,8 +311,7 @@ def test_shared_forward_without_grad_is_not_split(layout, monkeypatch):
     if layout == "expanded_kv":
         sparse = sparse.expand(batch, heads, seq, head_dim)
     elif layout == "zero_width_rope":
-        pair = lambda latent: types.SimpleNamespace(latent = latent, rope = latent.new_empty(*latent.shape[:-1], 0))
-        query, sparse = pair(query), pair(sparse)
+        query, sparse = (types.SimpleNamespace(latent = t, rope = t.new_empty(*t.shape[:-1], 0)) for t in (query, sparse))
     indices = torch.randint(-1, seq, (batch, seq, topk), generator = g, dtype = torch.int32)
     monkeypatch.setenv("UNSLOTH_ATTN_GYM_AUTOTUNE", "0")
     with torch.no_grad(), address_width.compile_only() as compiled, compile_cases.cpu_ops():
@@ -343,3 +339,14 @@ def test_bare_shared_training_without_window_is_not_split(monkeypatch):
     grids = compiled["__grids__"]
     assert len([name for name, _ in grids if name.startswith("_gather_attn_fwd")]) == 1
     assert not [(name, grid) for name, grid in grids if grid[1] > 65535 or grid[2] > 65535]
+
+
+@pytest.mark.parametrize("major, heads, expected", [(10, 4, True), (11, 1, True), (12, 4, False), (12, 16, True)])
+def test_small_head_shared_schedule_capabilities(major, heads, expected, monkeypatch):
+    """Fewer than 16 heads take the shared schedule only on 10.x / 11.x (SM12x shared memory fits no D=512 config)."""
+    from unsloth_zoo._vendored.attn_gym.sparse.gather_attn.impl.triton.primitives import can_use_shared_kv_schedule
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: (major, 0))
+    query = torch.zeros(1, heads, 2, 512, dtype = torch.bfloat16)
+    sparse = torch.zeros(1, 1, 2, 512, dtype = torch.bfloat16)
+    assert can_use_shared_kv_schedule(query, sparse, None, 0) is expected
