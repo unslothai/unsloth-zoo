@@ -162,3 +162,14 @@ def test_zero_probability_teacher_tokens_match_kl_div():
     ref = F.kl_div(F.log_softmax(x, -1), F.softmax(t, -1), reduction = "sum")
     loss, _ = soft_ce.fused_soft_kl(x.clone().requires_grad_(), t)
     assert torch.isfinite(loss) and loss.item() == pytest.approx(ref.item(), rel = 1e-5)
+
+
+@cuda
+def test_large_student_teacher_offset_keeps_fp32_accuracy():
+    g = torch.Generator(device = "cuda").manual_seed(2)
+    x = torch.randn(4, 5000, generator = g, device = "cuda") - 500
+    t = torch.randn(4, 5000, generator = g, device = "cuda") + 500
+    ref, _, _ = _fp64(x, t)
+    base, _ = _torch_path(x, t)
+    loss, _ = soft_ce.fused_soft_kl(x.clone().requires_grad_(), t)
+    assert abs(loss.item() - ref.item()) <= 4 * abs(base.item() - ref.item()) + 1e-5 * ref.abs().item()

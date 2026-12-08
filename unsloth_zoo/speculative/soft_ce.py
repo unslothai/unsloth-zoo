@@ -63,7 +63,8 @@ if triton is not None:
         s_x = tl.sum(tl.exp(x - m_x), 0)
         e_t = tl.exp(t - m_t)
         s_t = tl.sum(e_t, 0)
-        d = tl.sum(tl.where(mask & (e_t > 0.0), e_t * (t - x), 0.0), 0)
+        # d = sum e_t * ((t - m_t) - (x - m_x)): shifted by both maxima, so a large student / teacher offset cancels
+        d = tl.sum(tl.where(mask & (e_t > 0.0), e_t * ((t - m_t) - (x - m_x)), 0.0), 0)
         for start in range(BLOCK, V, BLOCK):
             cols = start + offs
             mask = cols < V
@@ -79,14 +80,17 @@ if triton is not None:
             s_x = s_x * tl.exp(m_x - n_x) + tl.sum(tl.exp(x - n_x), 0)
             c_t = tl.exp(m_t - n_t)
             e_t = tl.exp(t - n_t)
+            d = (d + s_t * ((m_t - n_t) - (m_x - n_x))) * c_t
+            d += tl.sum(tl.where(mask & (e_t > 0.0), e_t * ((t - n_t) - (x - n_x)), 0.0), 0)
             s_t = s_t * c_t + tl.sum(e_t, 0)
-            d = d * c_t + tl.sum(tl.where(mask & (e_t > 0.0), e_t * (t - x), 0.0), 0)
             m_x = n_x
             m_t = n_t
-        lse_x = m_x + tl.log(s_x)
-        lse_t = m_t + tl.log(s_t)
-        # KL = E_p[t - x] - lse_t + lse_x
-        tl.store(LOSS + row, d / s_t - lse_t + lse_x)
+        log_s_x = tl.log(s_x)
+        log_s_t = tl.log(s_t)
+        lse_x = m_x + log_s_x
+        lse_t = m_t + log_s_t
+        # KL = E_p[(t - m_t) - (x - m_x)] - log s_t + log s_x
+        tl.store(LOSS + row, d / s_t - log_s_t + log_s_x)
         tl.store(LSE_X + row, lse_x)
         tl.store(LSE_T + row, lse_t)
         tl.store(HIT + row, (a_x == a_t).to(tl.int8))
