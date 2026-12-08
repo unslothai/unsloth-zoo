@@ -91,19 +91,37 @@ class _Op(SimpleNamespace):
 
 
 def _parse(ttir):
-    """Map each SSA value to its defining op (name, operands, result type, raw text)."""
+    """Map each SSA value to its defining op (name, operands, result type, raw text).
+
+    MLIR numbers values per region, so sibling regions (scf.if / else, consecutive loops, reduce bodies)
+    reuse names: each definition gets a unique key, and operands resolve through the enclosing regions."""
     defs = {}
-    dup = set()
+    scopes = [{}]
+    counts = {}
 
     def define(name, op):
-        if name in defs:
-            dup.add(name)
-        defs[name] = op
+        n = counts.get(name, 0)
+        counts[name] = n + 1
+        key = name if n == 0 else f"{name}~{n}"
+        scopes[-1][name] = key
+        defs[key] = op
+
+    def resolve(name):
+        for scope in reversed(scopes):
+            if name in scope:
+                return scope[name]
+        return name
 
     for raw in ttir.splitlines():
         line = _strip_loc(raw).strip()
+        if line.startswith("}"):
+            if len(scopes) > 1:
+                scopes.pop()
+        opens = line.endswith("{")
         fm = _FUNC.search(line)
         if fm:
+            if opens:
+                scopes.append({})
             for name, typ in _ARG.findall(fm.group(1)):
                 define(name, _Op(name="arg", operands=[], type=typ, text=line))
             continue
@@ -116,6 +134,8 @@ def _parse(ttir):
         if not m and line.startswith("scf.for "):
             m = _DEF.match("%__loop" + str(len(defs)) + " = " + line)
         if not m:
+            if opens:
+                scopes.append({})
             continue
         name, count, opname, rest = m.groups()
         # Result type: the text after the last " : " (and after "->" for casts / splats).
@@ -128,21 +148,25 @@ def _parse(ttir):
         if opname == "scf.for":
             fm2 = _FOR.search(line)
             iv, lb, ub, step = fm2.groups()
+            bounds = [resolve(v) for v in (lb, ub, step)]
             iv_type = line.rsplit(" : ", 1)[-1].rstrip(" {")
-            define(iv, _Op(name="scf.for.iv", operands=[lb, ub, step], type=iv_type, text=line))
-            for arg in re.findall(r"(%[\w.$-]+)\s*=", line.split("iter_args", 1)[-1]) if "iter_args" in line else []:
-                define(arg, _Op(name="iterarg", operands=[], type="", text=line))
             results = int(count) if count else 1
             for i in range(results):
                 define(f"{name}#{i}", _Op(name="loopresult", operands=[], type="", text=line))
             define(name, _Op(name="loopresult", operands=[], type="", text=line))
+            # The induction variable and iter_args live in the loop body's region.
+            scopes.append({})
+            define(iv, _Op(name="scf.for.iv", operands=bounds, type=iv_type, text=line))
+            for arg in re.findall(r"(%[\w.$-]+)\s*=", line.split("iter_args", 1)[-1]) if "iter_args" in line else []:
+                define(arg, _Op(name="iterarg", operands=[], type="", text=line))
             continue
+        operands = [resolve(v) for v in _VALUE.findall(operand_text)]
         if count:
             for i in range(int(count)):
-                define(f"{name}#{i}", _Op(name=opname, operands=_VALUE.findall(operand_text), type=typ, text=line))
-        define(name, _Op(name=opname, operands=_VALUE.findall(operand_text), type=typ, text=line))
-    for name in dup:
-        defs[name] = _Op(name="ambiguous", operands=[], type=defs[name].type, text=defs[name].text)
+                define(f"{name}#{i}", _Op(name=opname, operands=operands, type=typ, text=line))
+        define(name, _Op(name=opname, operands=operands, type=typ, text=line))
+        if opens:
+            scopes.append({})
     return defs
 
 
@@ -226,6 +250,11 @@ class _Ranges:
                 if b[0] < 0 or b[1] > 62:
                     return (I64[0] * 2, I64[1] * 2)
                 return _mul(self.value(o[0]), (2 ** b[0], 2 ** b[1]))
+            if n in ("arith.divui", "arith.remui", "arith.minui", "arith.maxui"):
+                # Unsigned: the signed bounds below hold only when both operands are nonnegative.
+                a, b = self.value(o[0]), self.value(o[1])
+                if a[0] < 0 or b[0] < 0:
+                    return full
             if n in ("arith.divsi", "arith.floordivsi", "arith.ceildivsi", "arith.divui"):
                 a, b = self.value(o[0]), self.value(o[1])
                 if b[0] >= 1:
@@ -288,7 +317,7 @@ def narrow_products(ttir):
             lo, hi = ranges.math(name)
             if lo < I32[0] or hi > I32[1]:
                 found[op.text] = (lo, hi)
-        if op.name in ("tt.load", "arg", "blockarg", "iterarg", "loopresult", "ambiguous"):
+        if op.name in ("tt.load", "arg", "blockarg", "iterarg", "loopresult"):
             continue
         stack.extend(op.operands)
     return sorted(found.items())

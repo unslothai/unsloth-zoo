@@ -135,6 +135,14 @@ def test_ttir_checker_flags_narrow_products():
         tl.store(x_ptr + tl.load(idx_ptr + r) * 512 + r, 1.0)
 
     @triton.jit
+    def branch_stride(x_ptr, s, flag, BLOCK: tl.constexpr):
+        # Sibling regions reuse SSA names; both wrapping products must still be found.
+        if flag > 0:
+            tl.store(x_ptr + tl.program_id(0) * s + tl.arange(0, BLOCK), 1.0)
+        else:
+            tl.store(x_ptr + (tl.program_id(0) + 1) * s + tl.arange(0, BLOCK), 2.0)
+
+    @triton.jit
     def safe(x_ptr, s, BLOCK: tl.constexpr):
         offs = tl.program_id(1).to(tl.int64) * s + tl.arange(0, BLOCK)
         for i in tl.range(0, 4):
@@ -146,9 +154,11 @@ def test_ttir_checker_flags_narrow_products():
         runtime_stride[(1,)](x, 5, BLOCK = 128)
         grid_x_tile[(1,)](x, BLOCK = 128)
         loaded_index[(1,)](x, torch.zeros(128, dtype = torch.int32), BLOCK = 128)
+        branch_stride[(1,)](x, 5, 3, BLOCK = 128)
         safe[(1,)](x, 5, BLOCK = 128)
     for name in ("runtime_stride", "grid_x_tile", "loaded_index"):
         assert address_width.narrow_products(compiled[name][0]), name
+    assert len(address_width.narrow_products(compiled["branch_stride"][0])) == 2
     assert address_width.narrow_products(compiled["safe"][0]) == []
 
 
@@ -175,8 +185,9 @@ def test_int64_specializations_have_no_narrow_products():
 @pytest.mark.parametrize("heads, head_dim, dtype", [
     (16, 64, torch.float32),    # generic schedule: grid Y = batch * heads
     (8, 64, torch.bfloat16),    # shared schedule: grid Y = batch
+    (1, 64, torch.bfloat16),    # shared schedule, batch itself past the limit without slabs
 ])
-def test_grid_yz_split(heads, head_dim, dtype):
+def test_grid_yz_split(heads, head_dim, dtype, monkeypatch):
     batch = 65535 // heads + 2
     seq, topk = 2, 16
     g = torch.Generator().manual_seed(0)
@@ -184,20 +195,28 @@ def test_grid_yz_split(heads, head_dim, dtype):
     sparse = torch.randn(batch, 1, seq, head_dim, generator = g).to(dtype).requires_grad_()
     indices = torch.randint(-1, seq, (batch, seq, topk), generator = g, dtype = torch.int32)
     sink = torch.zeros(heads, requires_grad = True)
-    os.environ["UNSLOTH_ATTN_GYM_AUTOTUNE"] = "0"
-    try:
-        with address_width.compile_only() as compiled, compile_cases.cpu_ops():
-            out = compile_cases.fused_gather_attn(query, None, sparse, indices, sink, sliding_window_size = 0,
-                                                  scale = head_dim ** -0.5)
-            out.float().sum().backward()
-    finally:
-        os.environ.pop("UNSLOTH_ATTN_GYM_AUTOTUNE", None)
+    monkeypatch.setenv("UNSLOTH_ATTN_GYM_AUTOTUNE", "0")
+    with address_width.compile_only() as compiled, compile_cases.cpu_ops():
+        out = compile_cases.fused_gather_attn(query, None, sparse, indices, sink, sliding_window_size = 0,
+                                              scale = head_dim ** -0.5)
+        out.float().sum().backward()
     grids = compiled["__grids__"]
-    assert grids
+    forward_launches = [name for name, _ in grids if name.startswith("_gather_attn_fwd")]
+    assert len(forward_launches) == 2, forward_launches   # two slabs
     too_big = [(name, grid) for name, grid in grids if grid[1] > 65535 or grid[2] > 65535]
     assert not too_big, too_big[:4]
     assert out.shape == (batch, heads, seq, head_dim)
     assert query.grad.shape == query.shape and sparse.grad.shape == sparse.shape and sink.grad.shape == sink.shape
+
+
+def test_more_heads_than_grid_limit_is_rejected():
+    from unsloth_zoo._vendored.attn_gym.sparse.gather_attn.impl import gather_attn
+
+    query = torch.zeros(1, 65536, 1, 16, dtype = torch.bfloat16)
+    sparse = torch.zeros(1, 1, 1, 16, dtype = torch.bfloat16)
+    with pytest.raises(ValueError, match = "65535 query heads"):
+        gather_attn(query, None, sparse, torch.zeros(1, 1, 1, dtype = torch.int32), None, None, None, 0, True,
+                    scale = 0.25, backend = "triton")
 
 
 def test_zoo_gather_call_passes_heads_unpadded(monkeypatch):
