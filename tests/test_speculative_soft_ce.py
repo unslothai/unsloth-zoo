@@ -116,10 +116,10 @@ def test_chunked_lm_loss_kl_div_fused_equals_torch(monkeypatch):
     labels = torch.randint(0, V, (N,), generator = g, device = "cuda")
     labels[::7] = -100
     out = {}
+    orig = losses._soft_ce._SoftKLSum.apply
     for flag in ("0", "1"):
         monkeypatch.setenv("UNSLOTH_FUSED_SOFT_KL", flag)
         calls = []
-        orig = losses._soft_ce._SoftKLSum.apply
         monkeypatch.setattr(losses._soft_ce._SoftKLSum, "apply", lambda *a: calls.append(1) or orig(*a))
         h = h0.clone().requires_grad_()
         loss, n, c = losses.chunked_lm_loss(h, w, labels, "kl_div", teacher_hidden = th, chunk_size = 64)

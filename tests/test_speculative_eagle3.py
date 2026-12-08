@@ -460,17 +460,20 @@ def test_fused_soft_kl_matches_the_torch_loss_and_gradients(monkeypatch):
     import copy
     from unsloth_zoo.speculative import soft_ce
     from unsloth_zoo.speculative.capture import resolve_text_parts
-    target = _target().cuda()
+    target = _target()
+    base = _drafter(target).train()
+    target = target.cuda()
+    base = base.cuda()
+    base.set_embeddings(target.model.embed_tokens.weight)
     lm = resolve_text_parts(target)["lm_head"].weight
     ids = torch.randint(0, VOCAB, (2, 24), device = "cuda")
     mask = torch.ones_like(ids)
     mask[1, 18:] = 0
-    base = _drafter(target).train().cuda()
     results = []
+    orig = soft_ce._SoftKLSum.apply
     for flag in ("0", "1"):
         monkeypatch.setenv("UNSLOTH_FUSED_SOFT_KL", flag)
         calls = []
-        orig = soft_ce._SoftKLSum.apply
         monkeypatch.setattr(soft_ce._SoftKLSum, "apply", lambda *a: calls.append(1) or orig(*a))
         drafter = copy.deepcopy(base)
         aux, cap = _aux(target, drafter, ids, mask)
