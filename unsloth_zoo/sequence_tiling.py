@@ -19,6 +19,7 @@
 import functools
 import os
 import sys
+import threading
 import types
 
 import torch
@@ -124,20 +125,41 @@ def _routing_tls():
 pass
 
 
-class _TakenKept(dict):
-    """A routing frame's kept base outputs while a tile runs: a take gets a copy (the LoRA fold writes into it) and
-    the original is noted for the tile's next recompute."""
+_TILE_TAKES = threading.local()
 
-    def __init__(self, kept):
-        super().__init__(kept)
-        self.taken = {}
 
-    def pop(self, key, *default):
-        value = super().pop(key, *default)
-        if not isinstance(value, torch.Tensor):
-            return value
-        self.taken[key] = value
-        return value.clone()
+def tile_kept_take(frame, key, tensor):
+    """KeepSlot.take's kept base output inside a tile: noted for that tile's recompute (and any enclosing tile's), and
+    handed out as a copy, since the LoRA fold writes into the base it gets."""
+    noted = False
+    for owner, taken in getattr(_TILE_TAKES, "stack", ()):
+        if owner is frame:
+            taken[key] = tensor
+            noted = True
+    return tensor.clone() if noted else tensor
+pass
+
+
+def _note_takes(frame):
+    if frame is None or not frame.replaying:
+        return None
+    if not hasattr(_TILE_TAKES, "stack"):
+        _TILE_TAKES.stack = []
+    entry = (frame, {})
+    _TILE_TAKES.stack.append(entry)
+    return entry
+pass
+
+
+def _end_takes(entry):
+    if entry is None:
+        return {}
+    stack = _TILE_TAKES.stack
+    for i in range(len(stack) - 1, -1, -1):
+        if stack[i] is entry:
+            del stack[i]
+            break
+    return entry[1]
 pass
 
 
@@ -155,24 +177,22 @@ def _pin_routing(routing):
         frame = getattr(tls, "frame", None)
         cursors = None if frame is None else (frame.replaying, frame.cursor, frame.selection_cursor)
         routing[0] = [frame, getattr(tls, "suspended", False), cursors, None]
-        if not (frame is not None and frame.replaying and frame.kept):
-            return None
-        frame.kept = _TakenKept(frame.kept)
-        return routing, frame
+        entry = _note_takes(frame)
+        return None if entry is None else (routing, entry)
     frame, suspended, cursors, consumed = routing[0]
     previous = (getattr(tls, "frame", None), getattr(tls, "suspended", False))
     tls.frame, tls.suspended = frame, suspended
-    frame_previous, added = None, ()
+    frame_previous, added, entry = None, {}, None
     if frame is not None:
         frame_previous = (frame.replaying, frame.cursor, frame.selection_cursor, frame.current)
         frame.replaying, frame.cursor, frame.selection_cursor = cursors
         frame.current = None
         if consumed:
             # The forward took these, so the recompute would rebuild them from its own (maybe rounded) inputs.
-            added = [key for key in consumed if key not in frame.kept]
-            frame.kept = _TakenKept(frame.kept)
-            dict.update(frame.kept, ((key, consumed[key]) for key in added))
-    return previous, frame, frame_previous, added
+            added = {key: value for key, value in consumed.items() if key not in frame.kept}
+            frame.kept.update(added)
+            entry = _note_takes(frame)
+    return previous, frame, frame_previous, added, entry
 pass
 
 
@@ -180,20 +200,18 @@ def _unpin_routing(pinned):
     if pinned is None:
         return
     if len(pinned) == 2:
-        routing, frame = pinned
-        kept = frame.kept
-        frame.kept = dict(kept)
-        routing[0][3] = dict(kept.taken) if isinstance(kept, _TakenKept) and kept.taken else None
+        routing, entry = pinned
+        routing[0][3] = _end_takes(entry) or None
         return
-    (tls_frame, tls_suspended), frame, frame_previous, added = pinned
+    (tls_frame, tls_suspended), frame, frame_previous, added, entry = pinned
+    _end_takes(entry)
     tls = _routing_tls()
     tls.frame, tls.suspended = tls_frame, tls_suspended
     if frame is not None:
         frame.replaying, frame.cursor, frame.selection_cursor, frame.current = frame_previous
-        if added:
-            frame.kept = dict(frame.kept)
-            for key in added:
-                frame.kept.pop(key, None)   # left over when the recompute stopped early
+        for key, value in added.items():
+            if frame.kept.get(key) is value:
+                del frame.kept[key]   # left over when the recompute stopped early
 pass
 
 

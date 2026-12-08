@@ -148,6 +148,34 @@ def test_tile_recompute_reuses_the_kept_base_outputs(monkeypatch, device, checkp
         _close(g, r, dtype)
 
 
+@pytest.mark.parametrize("checkpointer", CHECKPOINTERS)
+def test_nested_tiles_keep_the_kept_base_outputs(monkeypatch, checkpointer):
+    # An inner tiled MoE inside an outer tile: both recomputes must read the kept outputs their forwards took.
+    dtype = H._setup(monkeypatch, "cpu")
+    monkeypatch.setenv("UNSLOTH_MOE_GC_KEEP_BASE", "1")
+    monkeypatch.setenv("UNSLOTH_MOE_GC_KEEP_BASE_MB", "1024")
+    store = KB.KeepSlot.store
+    monkeypatch.setattr(KB.KeepSlot, "store", lambda self, proj, t: store(self, proj, t * (1 + 2**-4)))
+
+    def run(tiles):
+        l1, l2 = H._layers("cpu", dtype, n = 2)
+        x = H._x("cpu", dtype, T = 64).requires_grad_(True)
+
+        def block(hh):
+            return tiled_call(l2, l1(hh), n_tiles = tiles) if tiles > 1 else l2(l1(hh))
+
+        fn = (lambda hh: tiled_call(block, hh, n_tiles = tiles)) if tiles > 1 else block
+        (checkpointer.apply(fn, x).float() ** 2).mean().backward()
+        return [x.grad] + [p.grad for p in (*l1.parameters(), *l2.parameters()) if p.requires_grad]
+
+    untiled = run(1)
+    KB.KEEP_BASE_STATS.clear()
+    tiled = run(2)
+    assert KB.KEEP_BASE_STATS.get("stored", 0) > 0 and not KB.KEEP_BASE_STATS.get("missing"), dict(KB.KEEP_BASE_STATS)
+    for g, r in zip(tiled, untiled):
+        _close(g, r, dtype)
+
+
 @pytest.mark.skipif(not H._CUDA, reason = "the LoRA fold needs CUDA Triton grouped GEMM")
 @pytest.mark.parametrize("checkpointer", CHECKPOINTERS)
 def test_tile_recompute_with_lora_fold_onto_the_kept_base(monkeypatch, checkpointer):
