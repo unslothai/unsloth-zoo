@@ -14,19 +14,10 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""DTensor.full_tensor() for many small tensors with one all_gather per (process group, device) bucket.
-
-Many sharded LoRA tensors gathered one by one cost one collective each (hundreds per weight sync). Here
-the local shards of every eligible tensor are packed as bytes into one flat buffer per bucket, gathered
-with a single all_gather_into_tensor, and each whole tensor is rebuilt from the per-rank slices. The
-result is bitwise equal to full_tensor(): only bytes move. Uneven Shard(d) splits (torch.chunk sizes)
-are padded to the chunk size on the wire and trimmed on rebuild.
-
-Eligible: a DTensor whose placements are Replicate except at most one plain Shard(d). Everything else
-(Partial, _StridedShard, two sharded mesh dims) takes the per-tensor full_tensor() path. Eligibility only
-reads metadata every rank shares, so all ranks issue the same collectives in the same order.
-UNSLOTH_COALESCED_GATHER=0 turns the coalescing off; UNSLOTH_COALESCED_GATHER_BUCKET_MB caps one bucket
-(default 256 MiB of gathered bytes)."""
+"""DTensor.full_tensor() for many tensors with one byte all_gather per (process group, device) bucket, bitwise
+equal to the per-tensor path. Only DTensors that are Replicate except at most one plain Shard(d) are coalesced
+(decided from metadata every rank shares, so ranks issue the same collectives); others use full_tensor().
+UNSLOTH_COALESCED_GATHER=0 disables it; UNSLOTH_COALESCED_GATHER_BUCKET_MB caps a bucket (default 256)."""
 
 __all__ = ["coalesced_full_tensors"]
 
@@ -34,7 +25,7 @@ import os
 
 import torch
 
-_ALIGN = 16  # bytes: every segment starts aligned, so a byte slice views back as any dtype
+_ALIGN = 16  # segment start alignment, so a byte slice views back as any dtype
 
 
 def _enabled():
@@ -50,7 +41,7 @@ def _bucket_bytes():
 
 
 def _plan(t):
-    """(group, world, coordinate, shard dim or None) for an eligible DTensor, else None."""
+    """(group, world, coordinate, shard dim or None), or None if not coalescible."""
     from torch.distributed.tensor import Replicate, Shard
     mesh = t.device_mesh
     shard = None
@@ -76,9 +67,8 @@ def _chunk(n, world):
 
 
 def coalesced_full_tensors(tensors, fallback = None):
-    """[t.full_tensor() if DTensor else t for t in tensors], with the gathers coalesced. Collective:
-    every rank of every involved mesh must call it with the same list (shapes, dtypes, placements).
-    fallback(t) replaces t.full_tensor() for a tensor that is not coalesced."""
+    """[t.full_tensor() if DTensor else t for t in tensors]. Collective: every rank must pass the same list
+    (shapes, dtypes, placements). fallback(t) replaces full_tensor() for tensors not coalesced."""
     tensors = list(tensors)
     try:
         from torch.distributed.tensor import DTensor
@@ -98,7 +88,7 @@ def coalesced_full_tensors(tensors, fallback = None):
             slow.append(i)
             continue
         group, world, coord, dim = plan
-        if dim is None:  # fully replicated: every rank already holds the whole tensor
+        if dim is None:  # replicated
             out[i] = t.to_local()
             continue
         shape = list(t.shape)
