@@ -155,13 +155,12 @@ def test_partial_checkpointing_decided_again_by_each_trainer(clean_env, second_f
     first = _GcArgs()
     trainer._auto_cpu_gradient_checkpointing(model, first)
     assert _flags(model) == [True] * 3 + [False] * 3 and first.gradient_checkpointing is False
-    # A second trainer gets a fresh config with checkpointing on: it must not fall back to every layer silently.
     _budget_ram(clean_env, model, _GcArgs(), second_fit)
     second = _GcArgs()
     trainer._auto_cpu_gradient_checkpointing(model, second)
     if second_fit:
         assert _flags(model) == [True] * 3 + [False] * 3 and second.gradient_checkpointing is False
-    else:  # no room for any eager layer now: every layer checkpoints and the trainer keeps it on
+    else:
         assert _flags(model) == [True] * layers and second.gradient_checkpointing is True
         assert not hasattr(model, "_unsloth_cpu_partial_checkpointing")
 

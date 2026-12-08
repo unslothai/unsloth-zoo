@@ -387,7 +387,7 @@ def _auto_cpu_gradient_checkpointing(model, training_args, custom_loss = False):
     True / False from the user, or UNSLOTH_CPU_AUTO_GC=0, keep theirs."""
     if not isinstance(model, torch.nn.Module) or not _args_checkpointing(training_args):
         return None
-    # Each trainer decides partial checkpointing for its own lengths: start from every layer again.
+    # Each trainer decides partial checkpointing for its own lengths.
     restore_partial_checkpointing(model)
     if (getattr(training_args, "gradient_checkpointing_kwargs", None) or {}).get("selective"):
         return None  # TRL's selective checkpointing wraps every layer and needs gradient_checkpointing kept on
@@ -459,7 +459,7 @@ def restore_partial_checkpointing(model):
     except AttributeError:
         pass
     if not _is_activation_checkpointing(model):
-        return  # checkpointing was switched off since: nothing to restore
+        return
     try:
         from transformers.modeling_layers import GradientCheckpointingLayer
     except Exception:

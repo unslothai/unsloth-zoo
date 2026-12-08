@@ -1626,7 +1626,6 @@ class FastCPUModel:
         # None keeps whatever from_pretrained / get_peft_model set up; an explicit value switches it.
         if use_gradient_checkpointing is not None and hasattr(model, "gradient_checkpointing_enable"):
             model._unsloth_cpu_gradient_checkpointing = use_gradient_checkpointing
-            # A trainer's partial selection is undone: True checkpoints every layer again.
             from .trainer import restore_partial_checkpointing
             restore_partial_checkpointing(model)
             if use_gradient_checkpointing:
