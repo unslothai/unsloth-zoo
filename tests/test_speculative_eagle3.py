@@ -455,6 +455,39 @@ def test_embedding_on_another_device_lands_on_the_drafter():
     assert torch.equal(out.cpu(), target.model.embed_tokens.weight[[1, 2, 3]][None].to(out.dtype))
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason = "needs a GPU for the fused soft KL kernel")
+def test_fused_soft_kl_matches_the_torch_loss_and_gradients(monkeypatch):
+    import copy
+    from unsloth_zoo.speculative import soft_ce
+    from unsloth_zoo.speculative.capture import resolve_text_parts
+    target = _target().cuda()
+    lm = resolve_text_parts(target)["lm_head"].weight
+    ids = torch.randint(0, VOCAB, (2, 24), device = "cuda")
+    mask = torch.ones_like(ids)
+    mask[1, 18:] = 0
+    base = _drafter(target).train().cuda()
+    results = []
+    for flag in ("0", "1"):
+        monkeypatch.setenv("UNSLOTH_FUSED_SOFT_KL", flag)
+        calls = []
+        orig = soft_ce._SoftKLSum.apply
+        monkeypatch.setattr(soft_ce._SoftKLSum, "apply", lambda *a: calls.append(1) or orig(*a))
+        drafter = copy.deepcopy(base)
+        aux, cap = _aux(target, drafter, ids, mask)
+        hidden = drafter.forward_train(aux, ids, mask, 3, return_hidden = True)
+        loss, stats = eagle3_chunked_loss(drafter, hidden, cap["final"][:, 1:], lm, mask[:, 1:].bool(), chunk_rows = 7)
+        loss.backward()
+        grads = {n: p.grad.clone() for n, p in drafter.named_parameters() if p.grad is not None}
+        results.append((loss.detach(), stats, grads, len(calls)))
+    (l0, s0, g0, c0), (l1, s1, g1, c1) = results
+    assert c0 == 0 and c1 > 0
+    assert torch.allclose(l0, l1, rtol = 1e-5, atol = 1e-6)
+    assert s0["count"] == s1["count"] and s0["acc"] == s1["acc"]
+    assert g0.keys() == g1.keys() and g0
+    for name in g0:
+        assert torch.allclose(g0[name], g1[name], rtol = 1e-4, atol = 1e-6), name
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason = "needs a GPU to keep the target lm_head on another device")
 def test_chunked_loss_with_the_target_lm_head_on_another_device():
     target = _target()
