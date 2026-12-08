@@ -1,0 +1,149 @@
+# Unsloth Zoo - Utilities for Unsloth
+# Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as published
+# by the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+"""A weight passed into a non-reentrant checkpoint (a chunked loss's lm_head weight under full finetuning) stays on
+the device: its module keeps it there anyway, so a host copy per chunk only costs PCIe and pinned memory."""
+import contextlib
+
+import pytest
+import torch
+import torch.utils.checkpoint as ckpt
+
+
+class _Stream:
+    def wait_event(self, event): pass
+    def wait_stream(self, other): pass
+
+
+class _Event:
+    def record(self, stream = None): pass
+    def query(self): return True
+
+
+_COMPUTE = _Stream()
+
+
+@pytest.fixture
+def G(monkeypatch):
+    monkeypatch.setenv("UNSLOTH_ALLOW_CPU", "1")
+    for name in ("UNSLOTH_GC_OFFLOAD_BACKEND", "UNSLOTH_GC_STREAM_KEEP_LAST", "UNSLOTH_GC_PINNED_MAX_GB",
+                 "UNSLOTH_GC_OFFLOAD_PARAMS"):
+        monkeypatch.delenv(name, raising = False)
+    monkeypatch.setenv("UNSLOTH_GC_OFFLOAD_MIN_BYTES", "0")
+    monkeypatch.setenv("UNSLOTH_GC_MAX_INFLIGHT_COPIES", "1")
+    try:
+        from unsloth_zoo import gradient_checkpointing as G
+    except ImportError as e:
+        pytest.skip(f"unsloth_zoo import unavailable: {e}")
+    monkeypatch.setattr(G, "_reserve_pinned", lambda nbytes: True)
+    monkeypatch.setattr(G, "_release_pinned", lambda nbytes: None)
+    monkeypatch.setattr(G, "PINNED_MEMORY_AVAILABLE", True)
+    return G
+
+
+def _offloader(G, stream_mode = False):
+    class Fake(G.NonReentrantActivationOffloader):
+        """CPU tensors play the device; records which tensors were copied to the "host"."""
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.copied = []
+
+        def _on_host(self, x): return x.numel() == 0
+        def _streamable(self, x): return True
+        def _new_stream(self, device_index): return _Stream()
+        def _current_stream(self, device_index): return _COMPUTE
+        def _stream_ctx(self, stream): return contextlib.nullcontext()
+        def _new_event(self): return _Event()
+        def _record_stream(self, x, stream): pass
+
+        def _host_copy(self, x, non_blocking = True):
+            self.copied.append(x)
+            return x.detach().clone()
+
+        def _device_copy(self, host, device): return host.clone()
+        def _empty_on_device(self, host, device): return torch.empty_like(host)
+
+    return Fake(stream_mode = stream_mode)
+
+
+def _param_storages(module):
+    return {p.untyped_storage().data_ptr() for p in module.parameters()}
+
+
+def _chunked_loss(head, hidden, checkpoint, transpose):
+    def chunk(h, w):
+        w = w if transpose else w.t()
+        return (h.float() @ w.float()).logsumexp(-1).sum()
+    weight = head.weight.t() if transpose else head.weight
+    return sum(checkpoint(chunk, hidden[i : i + 4], weight) for i in range(0, hidden.shape[0], 4))
+
+
+def _run(G, offloader, transpose):
+    torch.manual_seed(0)
+    body = torch.nn.Sequential(torch.nn.Linear(16, 32), torch.nn.GELU(), torch.nn.Linear(32, 16))
+    head = torch.nn.Linear(16, 64, bias = False)
+    x = torch.randn(16, 16)
+
+    def checkpoint(fn, *args):
+        if offloader is None:
+            return ckpt.checkpoint(fn, *args, use_reentrant = False)
+        with offloader.hooks():
+            return ckpt.checkpoint(fn, *args, use_reentrant = False)
+
+    hidden = checkpoint(body, x)
+    _chunked_loss(head, hidden, checkpoint, transpose).backward()
+    grads = [p.grad.clone() for p in (*body.parameters(), *head.parameters())]
+    return grads, _param_storages(body) | _param_storages(head), head.weight.numel() * head.weight.element_size()
+
+
+@pytest.mark.parametrize("transpose", [False, True], ids = ["weight", "weight_t_view"])
+@pytest.mark.parametrize("stream_mode", [False, True], ids = ["default", "stream"])
+def test_parameter_inputs_stay_on_device(G, transpose, stream_mode):
+    reference, _, _ = _run(G, None, transpose)
+    offloader = _offloader(G, stream_mode)
+    grads, storages, weight_bytes = _run(G, offloader, transpose)
+    copied = [t for t in offloader.copied if t.untyped_storage().data_ptr() in storages]
+    assert copied == [], f"{len(copied)} parameter-backed saved tensors were copied to the host"
+    stats = offloader.stats
+    assert stats["kept_param"] == 4 and stats["kept_param_bytes"] == 4 * weight_bytes
+    # The activations still go: the 4 hidden chunks.
+    assert stats["offloaded"] + stats["kept"] == 4
+    for a, b in zip(grads, reference):
+        assert torch.equal(a, b)
+
+
+def test_kill_switch_offloads_parameters(G, monkeypatch):
+    monkeypatch.setenv("UNSLOTH_GC_OFFLOAD_PARAMS", "1")
+    reference, _, _ = _run(G, None, False)
+    offloader = _offloader(G)
+    grads, storages, _ = _run(G, offloader, False)
+    assert sum(t.untyped_storage().data_ptr() in storages for t in offloader.copied) == 4
+    assert offloader.stats["kept_param"] == 0
+    for a, b in zip(grads, reference):
+        assert torch.equal(a, b)
+
+
+def test_layer_checkpoint_never_sees_weights(G):
+    """The layer path (weights captured by the module, not passed in) saves only the layer input: unchanged."""
+    offloader = _offloader(G)
+    _, _, _ = _run(G, offloader, False)
+    assert offloader.stats["offloaded"] == 4 and offloader.stats["kept_param"] == 4
+    assert G.get_activation_offload_stats()["kept_param"] >= 4
+
+
+def test_imports_this_tree(G):
+    import os
+    assert os.path.dirname(os.path.dirname(os.path.abspath(G.__file__))) == os.path.dirname(os.path.dirname(os.path.abspath(__file__)))

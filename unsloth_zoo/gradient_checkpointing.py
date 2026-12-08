@@ -2552,7 +2552,7 @@ def _new_offload_stats():
     stats = {"pinned": 0, "pageable": 0, "kept": 0, "prefetched": 0, "prefetch_hits": 0, "forwards": 0,
              "offloaded": 0, "offloaded_bytes": 0, "restored": 0, "restored_bytes": 0, "prefetched_bytes": 0,
              "shared": 0, "shared_bytes": 0}
-    for reason in ("small", "expanded", "unified"):
+    for reason in ("small", "expanded", "unified", "param"):
         stats["kept_" + reason] = 0
         stats["kept_" + reason + "_bytes"] = 0
     return stats
@@ -2571,6 +2571,21 @@ def _offload_share_enabled():
     """UNSLOTH_GC_OFFLOAD_SHARE=0: copy every saved tensor to the host, also one an earlier checkpoint of the same
     forward already copied."""
     return os.environ.get("UNSLOTH_GC_OFFLOAD_SHARE", "1").strip().lower() not in ("0", "false", "no", "off")
+pass
+
+
+def _offload_params_enabled():
+    """UNSLOTH_GC_OFFLOAD_PARAMS=1: also copy parameters (and views of them) a checkpoint saves to the host."""
+    return os.environ.get("UNSLOTH_GC_OFFLOAD_PARAMS", "0").strip().lower() in ("1", "true", "yes", "on")
+pass
+
+
+def _is_parameter_backed(x):
+    """x is a parameter or a view of one (weight.t(), a row slice): its owner keeps the bytes alive on the device,
+    so a host copy frees nothing. Under FSDP2 they are the unsharded storage reshard() frees and refills."""
+    if isinstance(x, torch.nn.Parameter): return True
+    base = getattr(x, "_base", None)
+    return base is not None and isinstance(base, torch.nn.Parameter)
 pass
 
 
@@ -2669,7 +2684,9 @@ class NonReentrantActivationOffloader:
     recomputes. Costs up to one more layer's checkpoint inputs of VRAM each way.
 
     Saved tensors under UNSLOTH_GC_OFFLOAD_MIN_BYTES (default 0, off) and expanded views stay on
-    the device. Prefetch and keep-last stay inside the forward a record belongs to.
+    the device. Prefetch and keep-last stay inside the forward a record belongs to. Parameters and views of them
+    (a weight passed into a checkpointed loss chunk) stay too, since their module keeps them on the device anyway
+    (UNSLOTH_GC_OFFLOAD_PARAMS=1 copies them).
 
     A tensor several checkpoints of one forward save (cross-attention states, encoder outputs, a KV
     shared by later layers) is copied to the host once; the later records read that copy
@@ -2693,6 +2710,7 @@ class NonReentrantActivationOffloader:
         except ValueError:
             self.max_inflight = default_inflight
         self.min_bytes = _env_nonnegative_int("UNSLOTH_GC_OFFLOAD_MIN_BYTES", GC_OFFLOAD_MIN_BYTES)
+        self.offload_params = _offload_params_enabled()
         # Device indices on unified memory: their saved inputs stay put (see _keep_on_device_indices).
         self.keep_on_device = _keep_on_device_indices()
         self.inflight = {}
@@ -2739,6 +2757,10 @@ class NonReentrantActivationOffloader:
     def _keep_reason(self, x, nbytes):
         if nbytes < self.min_bytes:
             return "small"
+        # A weight passed into a checkpoint (a chunked loss's lm_head weight): full finetuning only, as frozen
+        # weights never reach here (requires_grad False).
+        if not self.offload_params and _is_parameter_backed(x):
+            return "param"
         # Expanded views only: a host copy would materialise every repeat. Other views are offloaded, as
         # they may be the last owner of a larger allocation.
         try:
@@ -3114,7 +3136,7 @@ def get_activation_offload_stats(reset = False):
     """
     All Unsloth Zoo code licensed under LGPLv3
     Counters summed over every live non-reentrant offloader: tensors and bytes offloaded / restored, prefetches
-    and their hits, and what stayed on the device and why (kept_small, kept_expanded).
+    and their hits, and what stayed on the device and why (kept_small, kept_expanded, kept_param).
     "forwards": owned = every model forward, unowned = once per inferred forward.
     `reset = True` zeroes them after reading.
     """
