@@ -3614,21 +3614,32 @@ def _flash_attention_backward(device = None):
 
 
 def _config_get(config, name, default = None):
-    """unsloth_zoo.utils._config_get, copied since this module loads standalone: getattr, except a per-layer
-    (Gemma-4) attribute raising AmbiguousGlobalPerLayerAttributeError gives its max."""
+    """Copy of unsloth_zoo.utils._config_get (this module loads standalone). getattr, but a per-layer attribute of a
+    heterogeneous config (Gemma-4 head_dim) gives its largest layer's value: transformers >= 5.15 raises on the
+    global read, or returns one layer's value under allow_global_per_layer_attribute_access."""
     try:
-        value = getattr(config, name)
+        value, per_layer = getattr(config, name), False
     except AttributeError:
-        return default
+        value, per_layer = None, False
     except Exception:
+        value, per_layer = None, True
+    if not per_layer:
         try:
-            per_layer = getattr(config, "per_layer_config", None)
-            per_layer = list(per_layer) if per_layer is not None else []
-            values = [v for v in (getattr(layer, name, None) for layer in per_layer) if v is not None]
-            return max(values) if values else default
+            per_layer = name in (getattr(config, "per_layer_attributes", None) or ())
         except Exception:
-            return default
-    return default if value is None else value
+            per_layer = False
+    values = [] if value is None else [value]
+    if per_layer:
+        try:
+            layers = getattr(config, "per_layer_config", None)
+            layers = list(layers) if layers is not None else []
+            values += [v for v in (getattr(layer, name, None) for layer in layers) if v is not None]
+        except Exception:
+            pass
+    try:
+        return max(values) if values else default
+    except Exception:
+        return default if value is None else value
 
 
 # Same table as unsloth's _residual_width.py. Unlisted families count hc_mult / hc_count only beside another

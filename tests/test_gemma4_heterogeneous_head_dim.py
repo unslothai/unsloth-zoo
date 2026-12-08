@@ -105,3 +105,27 @@ def test_per_layer_head_dim_estimators_read_the_largest_layer():
     model = torch.nn.Linear(2, 2)
     model.config = config
     assert cpu_trainer._activation_bytes_without_checkpointing(model, 1, 8) > 0
+
+
+def test_global_access_still_reads_the_largest_layer():
+    from unsloth_zoo.utils import _config_get
+
+    config = _gemma4_text_config()
+    if not getattr(config, "per_layer_attributes", None):
+        pytest.skip("transformers before 5.15 has no per-layer configs")
+    config.allow_global_per_layer_attribute_access = True
+    assert config.head_dim == 256
+    assert _config_get(config, "head_dim") == 512
+
+
+def test_cpu_estimate_counts_double_wide_mlps():
+    def estimate(**kwargs):
+        model = torch.nn.Linear(2, 2)
+        model.config = _Layer(hidden_size = 64, num_hidden_layers = 4, intermediate_size = 128, vocab_size = 32,
+                              num_attention_heads = 4, num_key_value_heads = 4, head_dim = 16, **kwargs)
+        return cpu_trainer._activation_bytes_without_checkpointing(model, 1, 8)
+
+    narrow = estimate()
+    wide = estimate(use_double_wide_mlp = True, num_kv_shared_layers = 2)
+    assert wide - narrow == 2 * 4 * 128 * 2 * 4 * 1 * 8   # 2 x 4 x intermediate x wide layers x element x tokens
+    assert estimate(use_double_wide_mlp = False, num_kv_shared_layers = 2) == narrow
