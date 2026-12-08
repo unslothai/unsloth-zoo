@@ -1057,6 +1057,7 @@ _PACKED_FLEX_MASK_ENV = "UNSLOTH_FLEX_PACKED_MASK"
 PACKED_FLEX_MASK_STATS = {"built": 0}
 
 
+@functools.lru_cache(maxsize = None)
 def _from_kv_blocks_takes_seq_lengths():
     try:
         from torch.nn.attention.flex_attention import BlockMask

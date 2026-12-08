@@ -19,7 +19,7 @@ import inspect
 
 import pytest
 import torch
-import transformers.masking_utils as masking_utils
+masking_utils = pytest.importorskip("transformers.masking_utils")
 
 flex = pytest.importorskip("torch.nn.attention.flex_attention")
 
@@ -28,7 +28,7 @@ from unsloth_zoo.temporary_patches.misc import patch_transformers_masks  # noqa:
 from unsloth_zoo.flex_attention.packed_mask import packed_causal_block_mask  # noqa: E402
 
 if not misc._from_kv_blocks_takes_seq_lengths():
-    pytest.skip("BlockMask.from_kv_blocks has no seq_lengths", allow_module_level = True)
+    pytest.skip("torch too old: BlockMask.from_kv_blocks has no seq_lengths, so the patch keeps transformers' builder", allow_module_level = True)
 
 
 @pytest.fixture(scope = "module")
