@@ -2050,7 +2050,7 @@ def _qwen4_stream_header():
     return header
 
 
-def _qwen4_stream_down_source(reuse = 1):
+def _qwen4_stream_down_source(reuse = 1, store_normed = True):
     source = """
     const uint row = threadgroup_position_in_grid.z;
     const uint stream = threadgroup_position_in_grid.y % STREAMS;
@@ -2088,11 +2088,14 @@ def _qwen4_stream_down_source(reuse = 1):
     float total = 0.0f;
     for (int i = 0; i < 8; ++i) total += part[i];
     const float inv = metal::precise::rsqrt(total * inv_n + eps);
+    if (STORE_INV) {
+        if (tile == 0 && t == 0) inv_rms[row * STREAMS + stream] = inv;
+    }
     for (int i = 0; i < PER; ++i) {
         const uint k = t + i * 256;
         const N y = N((v[i] * inv) * (1.0f + wv[i]));
         xs[k] = y;
-        if (uint(i) % NTILES == tile) normed[base + k] = y;
+        if (STORE_NORMED && uint(i) % NTILES == tile) normed[base + k] = y;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tile < LR / 8) {
@@ -2128,6 +2131,13 @@ def _qwen4_stream_down_source(reuse = 1):
         if (lane == 0) parts[(row * STREAMS + stream) * PR + LR + sg] = result;
     }
 """
+    if store_normed:
+        source = (source.replace("    if (STORE_INV) {\n        if (tile == 0 && t == 0) inv_rms[row * STREAMS + stream] = inv;\n    }\n", "")
+                  .replace("STORE_NORMED && ", ""))
+    else:
+        source = (source.replace("    if (STORE_INV) {\n        if (tile == 0 && t == 0) inv_rms[row * STREAMS + stream] = inv;\n    }\n",
+                                 "    if (tile == 0 && t == 0) inv_rms[row * STREAMS + stream] = inv;\n")
+                  .replace("        if (STORE_NORMED && uint(i) % NTILES == tile) normed[base + k] = y;\n", ""))
     if reuse == 1:
         return source
     source = (source.replace("G / 256", "G / THREADS").replace("i * 256", "i * THREADS")
@@ -2164,13 +2174,13 @@ def _qwen4_stream_kernels():
         down = mx.fast.metal_kernel(
             name = "unsloth_qwen4_stream_norm_down",
             input_names = ["x", "branch", "weights", "w", "inv_n", "eps", "wd", "sd", "bd", "wi", "si", "bi"],
-            output_names = ["normed", "parts", "hidden"], header = header, compile_options = _QWEN4_SAFE_MATH,
-            source = pragma + _qwen4_stream_down_source(reuse = _QWEN4_STREAM_DOWN_ROWS))
+            output_names = ["inv_rms", "parts", "hidden"], header = header, compile_options = _QWEN4_SAFE_MATH,
+            source = pragma + _qwen4_stream_down_source(reuse = _QWEN4_STREAM_DOWN_ROWS, store_normed = False))
         up = mx.fast.metal_kernel(
             name = "unsloth_qwen4_stream_up_mix",
-            input_names = ["parts", "normed", "wu", "su", "bu"],
+            input_names = ["parts", "hidden", "w", "inv_rms", "wu", "su", "bu"],
             output_names = ["out", "inj"], header = header, compile_options = _QWEN4_SAFE_MATH,
-            # Normalized streams, activation, up projection, gates and mix stay fp32; each output rounds once.
+            # Stream norm, activation, up projection, gates and mix stay fp32; each output rounds once.
             source = pragma + """
             const uint token = threadgroup_position_in_grid.y;
 
@@ -2191,7 +2201,8 @@ def _qwen4_stream_kernels():
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            normed += token * STREAMS * G;
+            hidden += token * STREAMS * G;
+            inv_rms += token * STREAMS;
             out += token * G;
             const uint lane = thread_index_in_simdgroup;
             const uint h = simdgroup_index_in_threadgroup % STREAMS;
@@ -2243,8 +2254,11 @@ def _qwen4_stream_kernels():
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (h == 0 && lane < R) {
                 float total = 0.0f;
-                for (uint s = 0; s < STREAMS; ++s)
-                    total += float(normed[s * G + i0 + lane]) / (1.0f + metal::precise::exp(-up[m][s][lane]));
+                for (uint s = 0; s < STREAMS; ++s) {
+                    const uint idx = s * G + i0 + lane;
+                    const float n = (float(hidden[idx]) * inv_rms[s]) * (1.0f + float(w[idx]));
+                    total += n / (1.0f + metal::precise::exp(-up[m][s][lane]));
+                }
                 out[i0 + lane] = T(total / float(STREAMS));
             }
             """)
@@ -2316,15 +2330,18 @@ def _qwen4_stream_plan(module, unused, inject):
         # Fewer outputs per simdgroup keeps threadgroups busy at 1-3 rows; 4+ rows amortize norm work.
         down_rows = 1 if rows == 1 else (narrow if rows <= 3 else reuse)
         down_tmpl, grid_y = down_cfg[(is_folded, down_rows)]
-        normed, parts, hidden = kernels[0](
+        inv_rms, parts, hidden = kernels[0](
             inputs = [h, branch, weights, *down_tail],
             template = down_tmpl,
             grid = (256, grid_y, rows), threadgroup = (256, 1, 1),
-            output_shapes = [x.shape, (rows, streams, lr + streams), x.shape if is_folded else (1,)],
+            output_shapes = [(rows, streams), (rows, streams, lr + streams), x.shape if is_folded else (1,)],
             output_dtypes = down_dtypes)
+        stream_in = hidden if is_folded else x
         if key not in _QWEN4_STREAM_VERDICTS:
             _staged_ready()
             try:
+                normed = ((stream_in.reshape(rows, streams, g).astype(mx.float32) * inv_rms[..., None])
+                          * (1.0 + norm.weight.reshape(1, streams, g).astype(mx.float32))).reshape(x.shape)
                 good = _settled(_qwen4_stream_matches(module, normed, parts))
             except (RuntimeError, ValueError) as error:
                 _unless_failed_buffer(error)
@@ -2333,11 +2350,11 @@ def _qwen4_stream_plan(module, unused, inject):
             if not good:
                 return None
         mixed, injection = kernels[1](
-            inputs = [parts, normed, *up_tail], template = up_template,
+            inputs = [parts, stream_in, norm.weight, inv_rms, *up_tail], template = up_template,
             grid = (up_gx, rows, 1), threadgroup = up_tg,
             output_shapes = [(*x.shape[:-1], g), (*x.shape[:-1], streams) if inject else (1,)],
             output_dtypes = up_dtypes)
-        return (mixed, hidden if is_folded else x, injection) if inject else mixed
+        return (mixed, stream_in, injection) if inject else mixed
 
     return launch
 

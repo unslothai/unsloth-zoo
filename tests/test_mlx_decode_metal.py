@@ -1732,17 +1732,21 @@ def test_qwen4_stream_reads_keep_row_and_fold_arithmetic(dtype, fold, rows, lowr
         injected = forward._inject(branch, x, weights) if fold else x
         actual = forward._hyper_connection(module, injected)
     assert (actual[1] is not injected) == fold
-    normed, parts, hidden = seen[0]
+    inv_rms, parts, hidden = seen[0]
     expected_hidden = qwen4.Qwen4ExpBatchInvariantForward._inject(branch, x, weights) if fold else x
     _equal(actual[1], expected_hidden)
+    assert inv_rms.shape == (rows, 4) and inv_rms.dtype == mx.float32
+    normed = ((expected_hidden.reshape(rows, 4, 2560).astype(mx.float32) * inv_rms[..., None])
+              * (1.0 + module.hc_norm.weight.reshape(1, 4, 2560).astype(mx.float32))).reshape(x.shape)
     assert decode._qwen4_stream_matches(module, normed, parts)
     dense = lambda linear: np.array(mx.dequantize(
         linear.weight, linear.scales.astype(mx.float32), linear.biases.astype(mx.float32),
         group_size = linear.group_size, bits = linear.bits), np.float64).T
     h = np.array(expected_hidden.astype(mx.float32), np.float64).reshape(rows, 4, 2560)
     norm_weight = np.array(module.hc_norm.weight.astype(mx.float32), np.float64).reshape(4, 2560)
-    streams = h / np.sqrt((h * h).mean(-1, keepdims = True) + module.hc_norm.eps) * (1 + norm_weight)
-    np.testing.assert_allclose(np.array(normed, np.float64).reshape(streams.shape), streams, rtol = 1e-5, atol = 1e-30)
+    expected_inv = 1.0 / np.sqrt((h * h).mean(-1) + module.hc_norm.eps)
+    np.testing.assert_allclose(np.array(inv_rms, np.float64), expected_inv, rtol = 1e-5, atol = 1e-30)
+    streams = h * expected_inv[..., None] * (1 + norm_weight)
     flat = streams.reshape(rows, -1)
     down = flat @ dense(module.input_mix_weight_down) / 4
     up = (down / (1 + np.exp(-down))) @ dense(module.input_mix_weight_up)
