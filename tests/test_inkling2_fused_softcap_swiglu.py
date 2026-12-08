@@ -541,3 +541,14 @@ def test_lazily_negated_grad_keeps_its_sign():
     assert sw.FUSED_SWIGLU_CALLS[1] == calls + 1
     (ge,) = torch.autograd.grad(_eager_own_gate(experts, x), x, grad.resolve_neg())
     assert _bits_equal(g, ge)
+
+
+@cuda
+def test_lazily_negated_gate_up_keeps_its_sign():
+    x = torch._neg_view(_gate_up(torch.float16, device = "cuda"))
+    assert x.is_neg() and sw.fused_swiglu_supported(x)
+    grad = torch.randn(x.shape[0], x.shape[1] // 2, device = "cuda").half()
+    cfg = (sw.ACT_INKLING_SOFTCAP, False, GATE_CAP, UP_CAP, True)
+    xr = x.resolve_neg()
+    assert _bits_equal(sw._launch_fwd(x, *cfg), sw._launch_fwd(xr, *cfg))
+    assert _bits_equal(sw._launch_bwd(grad, x, *cfg), sw._launch_bwd(grad, xr, *cfg))

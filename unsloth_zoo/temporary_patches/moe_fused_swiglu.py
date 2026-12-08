@@ -401,6 +401,7 @@ def _as_2d(t, width):
 
 
 def _launch_fwd(gate_up, act, interleaved, alpha, limit, eager_rounding):
+    gate_up = gate_up.resolve_neg()  # Triton reads raw memory: a neg bit would be lost
     two_i = gate_up.shape[-1]
     N = two_i // 2
     out = torch.empty((*gate_up.shape[:-1], N), dtype = gate_up.dtype, device = gate_up.device)
@@ -421,6 +422,7 @@ def _launch_fwd(gate_up, act, interleaved, alpha, limit, eager_rounding):
 
 
 def _launch_bwd(grad, gate_up, act, interleaved, alpha, limit, eager_rounding):
+    gate_up = gate_up.resolve_neg()
     two_i = gate_up.shape[-1]
     N = two_i // 2
     d_gate_up = torch.empty(gate_up.shape, dtype = gate_up.dtype, device = gate_up.device)
@@ -428,7 +430,6 @@ def _launch_bwd(grad, gate_up, act, interleaved, alpha, limit, eager_rounding):
     M = gu.shape[0]
     if M == 0 or N == 0:
         return d_gate_up
-    # resolve_neg: Triton reads raw memory, so a lazily negated grad (neg bit set) would lose its sign.
     grad = grad.to(gate_up.dtype).resolve_neg()
     dy = _as_2d(grad, N)
     dgu = d_gate_up.view(M, two_i)
