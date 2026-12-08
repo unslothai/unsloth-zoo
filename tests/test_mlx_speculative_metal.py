@@ -4875,3 +4875,24 @@ def test_fused_gdn_reads_split_windows():
         reference = inference._verify_gdn_block(joined, *args)
         split = inference._verify_gdn_block(window, *args)
         assert all(mx.array_equal(x, y).item() for x, y in zip(reference, split, strict = True))
+
+
+def test_fast_verify_resident_ple_dequantizes_the_selected_shard_rows(qwen4, monkeypatch):
+    from unsloth_zoo.mlx import inference as I
+
+    model, _ = qwen4
+    ngram = next(m for _, m in model.named_modules() if type(m).__name__ == "Qwen4ExpNGramEmbedding")
+    table, start, size = ngram.ngram_embedding, ngram.ngram_heads_offsets, ngram.ngram_heads_vocab_sizes
+    assert start[0].item() == 0
+    shard = table.shards[0]
+    for name in ("scales", "biases"):
+        monkeypatch.setitem(shard, name, mx.where(mx.arange(shard[name].shape[0])[:, None] == 0, -0.0, shard[name]))
+    rows = mx.stack([start, start + size - 1, start + size // 3, start + size // 2])[None]
+    expected = table(rows)
+    monkeypatch.setattr(I, "_PLE_LOOKUP_VERDICTS", {})
+    monkeypatch.setattr(I, "_ple_lookup_decoded", compiled := Mock(wraps = I._ple_lookup_decoded))
+    with I.resident_ple_lookup(model):
+        assert _bits(table(rows), expected) and compiled.call_count == 0
+        monkeypatch.setattr(I._VERIFY_STATE, "lane", True, raising = False)
+        assert _bits(table(rows), expected) and _bits(table(rows[:, ::-1]), expected[:, ::-1])
+        assert compiled.call_count == 2
