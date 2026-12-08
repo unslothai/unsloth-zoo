@@ -6211,7 +6211,8 @@ def _transformers_inkling2_class(class_name):
 def _matches_transformers_inkling2(klass, attr) -> bool:
     """klass.attr runs transformers' own Inkling 2 code: the stock class, or a copy of it (Unsloth's compiled module
     cache re-emits the class with forward delegating to a module level `<Class>_forward` of the same source)."""
-    key = (klass, attr)
+    mine = getattr(klass, attr, None)
+    key = (klass, attr, mine)  # the live function too: a class level patch after warmup re-checks
     hit = _INKLING2_STOCK_SOURCE.get(key)
     if hit is not None:
         return hit
@@ -6221,7 +6222,6 @@ def _matches_transformers_inkling2(klass, attr) -> bool:
     try:
         stock_class = _transformers_inkling2_class(klass.__name__)
         stock = getattr(stock_class, attr, None) if stock_class is not None else None
-        mine = getattr(klass, attr, None)
         if stock is not None and mine is not None:
             if mine is stock:
                 ok = True
@@ -6300,9 +6300,10 @@ def _inkling2_gate_probe(module, gate_up, caps) -> bool:
     """module._apply_gate equals the fused kernel's eager reference bit for bit on this device / dtype, so a class
     level patch or a changed upstream formula keeps the eager path. Cached per class set and caps."""
     act_fn = module._modules["act_fn"]
+    gate_cap, up_cap = type(act_fn._modules["gate_softcap"]), type(act_fn._modules["up_softcap"])
     key = (
-        type(module), type(act_fn), type(act_fn._modules["gate_softcap"]), type(act_fn._modules["up_softcap"]),
-        caps, gate_up.dtype, str(gate_up.device),
+        type(module), type(act_fn), gate_cap, up_cap, caps, gate_up.dtype, str(gate_up.device),
+        type(module)._apply_gate, type(act_fn).forward, gate_cap.forward, up_cap.forward,
     )
     hit = _INKLING2_PROBE.get(key)
     if hit is not None:

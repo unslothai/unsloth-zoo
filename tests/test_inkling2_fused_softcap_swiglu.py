@@ -168,7 +168,7 @@ def test_gate_probe_rejects_a_changed_formula(dtype, monkeypatch):
     moe_utils._INKLING2_PROBE.clear()
     assert moe_utils._inkling2_gate_probe(experts, x, (GATE_CAP, UP_CAP))
 
-    moe_utils._INKLING2_PROBE.clear()
+    # No cache clear: patching after warmup must still be seen.
     monkeypatch.setattr(Inkling2LoopSoftcap, "forward", lambda self, h: torch.tanh(h) * self.softcap)
     try:
         assert not moe_utils._inkling2_gate_probe(experts, x, (GATE_CAP, UP_CAP))
