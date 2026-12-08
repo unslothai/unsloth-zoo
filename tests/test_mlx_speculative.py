@@ -868,12 +868,19 @@ def test_only_the_verify_forward_is_built_as_a_verify_block():
     # _verify's from .inference import resolves via sys.modules; the package attribute can go stale after shim tests purge and restore unsloth_zoo.mlx.
     inference = importlib.import_module("unsloth_zoo.mlx.inference")
 
+    import mlx.core as mx
+
+    raised = hasattr(mx, "config") and mx.metal.is_available()
+    before = (budget := importlib.import_module("unsloth_zoo.mlx.speculative")._mlx_buffer_mb if raised else lambda: None)()
     marked = lambda: getattr(inference._VERIFY_STATE, "attention", False)
     seen = []
     engine = _bare_engine(SpeculativeEngine, _kwargs = dict, _hidden = lambda out: None)
-    engine._verify_forward = lambda lm, inputs, cache: seen.append(marked()) or (type("Out", (), {"logits": None}), None)
+    engine._verify_forward = lambda lm, inputs, cache: seen.append((marked(), budget())) or (type("Out", (), {"logits": None}), None)
     engine._verify(None)
-    assert seen == [True] and not marked()
+    if raised:
+        with mx.config.scoped_update(MLX_MAX_MB_PER_BUFFER = 512):
+            engine._verify(None)
+    assert seen == ([(True, max(before, 256)), (True, 512)] if raised else [(True, None)]) and not marked() and budget() == before
 
 
 @pytest.mark.parametrize("family, marked", [("inkling2", True), ("qwen3_5", False)])

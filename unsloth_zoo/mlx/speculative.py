@@ -1709,6 +1709,29 @@ def _initial_tree_rows(model, controller, drafter, row):
     return rows
 
 
+# Wide verifies bind whole expert banks; mlx counts their full extent and would split each layer's command buffer.
+_VERIFY_BUFFER_MB = 256
+# mlx's own Metal default by architecture suffix; mx.config caches whatever default its first read passes.
+_MLX_BUFFER_MB = {"s": 50, "d": 50}
+
+
+def _mlx_buffer_mb():
+    from .attention import mlx_setting
+
+    architecture = str(mx.device_info(mx.gpu).get("architecture", ""))
+    return mlx_setting("MLX_MAX_MB_PER_BUFFER", _MLX_BUFFER_MB.get(architecture[-1:], 40))
+
+
+def _verify_buffer_budget():
+    if not (hasattr(getattr(mx, "config", None), "scoped_update") and mx.metal.is_available()):
+        return nullcontext()
+    try:
+        current = _mlx_buffer_mb()
+    except (RuntimeError, ValueError):   # Metal built in but no reachable GPU
+        return nullcontext()
+    return mx.config.scoped_update(MLX_MAX_MB_PER_BUFFER = max(current, _VERIFY_BUFFER_MB))
+
+
 class SpeculativeEngine:
     """Rows join and leave only between steps, each holding one pending token; caches hold the rest."""
 
@@ -2024,15 +2047,16 @@ class SpeculativeEngine:
         return mx.concatenate([token for token, _ in drawn]), scores, self._hidden(out)
 
     def _verify(self, inputs: mx.array):
-        if getattr(self.lm, "_unsloth_lane_verify_scopes", 0) and inputs.size > 8 and not self.lm.training:
-            from .matmul import fast_lane_verify
+        with _verify_buffer_budget():
+            if getattr(self.lm, "_unsloth_lane_verify_scopes", 0) and inputs.size > 8 and not self.lm.training:
+                from .matmul import fast_lane_verify
 
-            scope = fast_lane_verify.set(True)
-            try:
-                return self._verify_block(inputs)
-            finally:
-                fast_lane_verify.reset(scope)
-        return self._verify_block(inputs)
+                scope = fast_lane_verify.set(True)
+                try:
+                    return self._verify_block(inputs)
+                finally:
+                    fast_lane_verify.reset(scope)
+            return self._verify_block(inputs)
 
     def _verify_block(self, inputs: mx.array):
         if self._exact:
