@@ -66,8 +66,8 @@ def patched():
 def _packed_logits(model, docs, mode, monkeypatch):
     monkeypatch.setenv("UNSLOTH_QWEN4_QSA_DOC_FLEX", mode)
     ids = torch.cat(docs)[None]
-    cu = torch.tensor([0] + [len(d) for d in docs]).cumsum(0).int()
-    pos = torch.cat([torch.arange(len(d)) for d in docs])[None]
+    cu = torch.tensor([0] + [len(d) for d in docs]).cumsum(0).int().to(ids.device)
+    pos = torch.cat([torch.arange(len(d)) for d in docs])[None].to(ids.device)
     return model(input_ids = ids, position_ids = pos, cu_seq_lens_q = cu, use_cache = False).logits[0]
 
 
