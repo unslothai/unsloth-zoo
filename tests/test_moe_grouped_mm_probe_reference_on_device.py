@@ -14,10 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""The grouped_mm training probe checks the kernel against references computed on the probed device in float32,
-never a float64 host matmul: the host BLAS of AMD's ROCm torch wheels raises SIGILL on CPUs without AVX2, which
-killed every MoE-patched load there. A wrong kernel is still refused. CPU only."""
-
 import pytest
 import torch
 

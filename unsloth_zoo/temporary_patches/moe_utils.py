@@ -2512,8 +2512,7 @@ def _grouped_mm_trains_on(device):
             y = torch._grouped_mm(x_d, w_d, offs = offs)
             dx, dw = torch.autograd.grad(y, (x_d, w_d), dy.to(device = device, dtype = dtype))
             spans = list(zip([0] + ends[:-1], ends))
-            # References on the probed device in float32, exact for these small integers (TF32 too): a CPU matmul goes
-            # through the host BLAS, which in AMD's ROCm torch wheels raises SIGILL on CPUs without AVX2 and kills the load.
+            # float32 on the probed device: host-BLAS CPU matmuls SIGILL on AMD ROCm wheels when the CPU lacks AVX2.
             x, w, dy = (t.to(device = device, dtype = torch.float32) for t in (x, w, dy))
             want = (
                 ("forward", y, torch.cat([x[s:e] @ w[g] for g, (s, e) in enumerate(spans)])),
