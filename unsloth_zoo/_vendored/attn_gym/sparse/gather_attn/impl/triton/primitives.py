@@ -38,19 +38,26 @@ def can_use_shared_kv_schedule(
             rope is not None
             and rope.dtype == torch.bfloat16
             and rope.shape[-1] == query_rope.shape[-1]
-            and rope.stride(1) == 0
+            # Modified by Unsloth: a singleton KV head counts as shared whatever its stride.
+            and (rope.shape[1] == 1 or rope.stride(1) == 0)
             for rope in rope_tensors
         )
     )
     return (
         torch.cuda.get_device_capability(query.device)[0] >= 10
         and query.dtype == torch.bfloat16
-        and sparse_kv.stride(1) == 0
+        and (sparse_kv.shape[1] == 1 or sparse_kv.stride(1) == 0)
         and query.stride(-1) == 1
         and sparse_kv.stride(-1) == 1
         # Without a window the kernels never read local KV, so it may be absent.
-        and (sliding_window_size == 0 or (local_kv.stride(1) == 0 and local_kv.stride(-1) == 1))
-        and 16 <= heads <= 128
+        and (
+            sliding_window_size == 0
+            or ((local_kv.shape[1] == 1 or local_kv.stride(1) == 0) and local_kv.stride(-1) == 1)
+        )
+        # Modified by Unsloth: 1-128 heads, bare and paired. The forward and dQ head tiles are
+        # at least 16 rows (masked past H) and the dK/dV kernels mask heads, so fewer heads no
+        # longer need zero-padded queries from the caller.
+        and 1 <= heads <= 128
         and head_dim % 16 == 0
         and (head_dim <= 128 or head_dim == 512)
         and rope_ok

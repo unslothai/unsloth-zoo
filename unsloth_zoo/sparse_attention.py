@@ -28,7 +28,7 @@ compressed rows `compress_idxs + seq_len`. It lets the gather kernel read the wi
 
 Backends, first eligible wins (UNSLOTH_SPARSE_ATTN_BACKEND=gather|flex|torch forces one):
   gather  attention-gym gather_attn Triton fwd + bwd (vendored, unsloth_zoo/_vendored/attn_gym), its shared-KV
-          schedule only: capability >= 10, bf16, head_dim <= 128 or 512, heads padded to 16 (not ROCm).
+          schedule only: capability >= 10, bf16, head_dim <= 128 or 512, 1-128 heads (not ROCm).
   triton  Unsloth's index-gather kernel (unsloth_zoo/sparse_mqa_kernel.py): every other CUDA part, fp16 / bf16 (bf16 on
           sm80+), head_dim a power of two up to 512; tiled gather, online softmax, fp32 atomics for dKV.
   flex    torch flex_attention over a membership block mask, sink applied exactly from the logsumexp; eager only,
@@ -145,7 +145,7 @@ def _gather_eligible(q, window = 0):
     load. Its other Triton kernels unroll tl.static_range(TOPK) one row at a time (TOPK a compile key; a TOPK of
     515 compiled for over 6 minutes on B200), so those never run here. Mirrors attn-gym's
     can_use_shared_kv_schedule (capability >= 10, read from q's device; bf16, head_dim <= 128 or 512, window <= 2048,
-    heads padded up to 16, at most 128), narrowed to datacenter Blackwell (capability 10.x / 11.x, the parts it was
+    1 to 128 heads, the kernels masking head rows past H), narrowed to datacenter Blackwell (capability 10.x / 11.x, the parts it was
     written and validated for). sm120 (RTX PRO 6000 / G4 / RTX 50xx: mma.sync, no tcgen05, ~100 KB shared memory)
     and everything below sm100 (T4 / A100 / L4) take the Unsloth Triton kernel instead (sparse_mqa_kernel: one
     compiled variant per head_dim, configs sized to the part's shared memory), never the torch path."""
@@ -443,25 +443,17 @@ def sparse_attn_reference(q, kv, attn_sink, topk_idxs, softmax_scale):
     return torch.cat(outs, dim = 1)
 
 
-_MIN_SHARED_HEADS = 16
-
-
 def _single_kv_head(kv):
     return None if kv is None else kv.unsqueeze(1)
 
 
 def _gather_call(q, local_kv, sparse_kv, idxs, attn_sink, softmax_scale, window):
-    """q [b, s, h, d]; KV [b, n, d] expanded over heads with stride 0 (the shared schedule's layout); fewer than 16
-    heads are padded with zero queries and a -inf sink (their outputs are dropped, their gradients are zero)."""
-    b, s, h, d = q.shape
+    """q [b, s, h, d]; KV [b, n, d] as one shared KV head (the shared schedule's layout). Any 1..128 heads run as
+    given: the kernels round their head tile up to 16 rows and mask the rest, so no zero-padded queries."""
     if attn_sink is None:
-        sink = torch.full((h,), float("-inf"), device = q.device, dtype = torch.float32)
+        sink = torch.full((q.shape[2],), float("-inf"), device = q.device, dtype = torch.float32)
     else:
         sink = attn_sink.float()
-    heads = max(h, _MIN_SHARED_HEADS)
-    if heads != h:
-        q = torch.cat([q, q.new_zeros((b, s, heads - h, d))], dim = 2)
-        sink = torch.cat([sink, sink.new_full((heads - h,), float("-inf"))])
     # TOPK is a constexpr + tuner key and DeepSeek's width varies with length: pad with -1 slots to a power of two
     # (>= 16). Eager only: traced, bit_length would guard on every exact width.
     k = idxs.shape[-1]
@@ -474,7 +466,7 @@ def _gather_call(q, local_kv, sparse_kv, idxs, attn_sink, softmax_scale, window)
         q.transpose(1, 2), _single_kv_head(local_kv), _single_kv_head(sparse_kv), idxs, sink,
         sliding_window_size = int(window), scale = float(softmax_scale),
     )
-    return out.transpose(1, 2)[:, :, :h].contiguous()
+    return out.transpose(1, 2).contiguous()
 
 
 def _sparse_attn_gather(q, kv, attn_sink, topk_idxs, softmax_scale):
