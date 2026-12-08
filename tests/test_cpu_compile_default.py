@@ -411,6 +411,8 @@ def test_compile_gate_record_round_trip(monkeypatch, tmp_path):
     assert trainer._compile_worth_it(2.4, 18, model, warm)[2] == 3.0
     slower = {"cost_s": 3.0, "cold": False, "saving": -0.05}  # measured slower compiled: stays eager however long
     assert trainer._compile_worth_it(2.4, 10_000, model, slower)[0] is False
+    monkeypatch.setenv("UNSLOTH_CPU_COMPILE_COST_S", "")  # an empty override does not hide the record
+    assert trainer._compile_worth_it(2.4, 18, model, record)[0]
     monkeypatch.setenv("UNSLOTH_CPU_COMPILE_COST_S", "100")  # explicit overrides still win over a record
     assert trainer._compile_worth_it(2.4, 18, model, record)[0] is False
     monkeypatch.delenv("UNSLOTH_CPU_COMPILE_COST_S")

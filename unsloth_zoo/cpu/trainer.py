@@ -20,6 +20,7 @@ __all__ = ["install_cpu_training_defaults", "normalize_cpu_training_arguments", 
 
 import functools
 import json
+import math
 import os
 
 import torch
@@ -261,13 +262,21 @@ def _env_float(name, default):
         return default
 
 
+def _env_set(name):
+    """An override that parses: an empty or invalid value does not hide a measured record."""
+    try:
+        return math.isfinite(float(os.environ[name]))
+    except (KeyError, ValueError):
+        return False
+
+
 def _cost_model():
     return os.environ.get("UNSLOTH_CPU_COMPILE_COST_MODEL", "1").strip().lower() not in ("0", "false", "no", "off")
 
 
 def _compile_saving(model = None):
     """Fused elementwise work grows with hidden, matmuls with hidden squared, so the saving shrinks with width."""
-    if "UNSLOTH_CPU_COMPILE_SAVING" in os.environ:
+    if _env_set("UNSLOTH_CPU_COMPILE_SAVING"):
         return _env_float("UNSLOTH_CPU_COMPILE_SAVING", _COMPILE_SAVING)
     config = getattr(model, "config", None)
     text = getattr(config, "get_text_config", lambda: config)()
@@ -334,8 +343,8 @@ def _read_compile_record(path, key):
         from filelock import FileLock
         with FileLock(path + ".lock", timeout = 10), open(path, "r", encoding = "utf-8") as file:  # Windows replace
             entry = json.load(file).get(key)
-        if isinstance(entry, dict) and isinstance(entry.get("cost_s"), (int, float)) and \
-                isinstance(entry.get("saving"), (int, float)):
+        if isinstance(entry, dict) and all(
+                type(entry.get(name)) in (int, float) and math.isfinite(entry[name]) for name in ("cost_s", "saving")):
             return entry
     except Exception:
         pass
@@ -379,11 +388,11 @@ def _compile_worth_it(eager_step_seconds, steps_left, model = None, record = Non
     """(compile?, seconds saved, compile cost estimate); env overrides beat the record, which beats defaults."""
     if not _cost_model():
         record = None
-    if "UNSLOTH_CPU_COMPILE_COST_S" in os.environ or record is None:
+    if _env_set("UNSLOTH_CPU_COMPILE_COST_S") or record is None:
         cost = _env_float("UNSLOTH_CPU_COMPILE_COST_S", _compile_cold_seconds())
     else:
         cost = max(0.0, float(record["cost_s"])) * (_COMPILE_WARM_FRACTION if record.get("cold") else 1.0)
-    if "UNSLOTH_CPU_COMPILE_SAVING" in os.environ or record is None:
+    if _env_set("UNSLOTH_CPU_COMPILE_SAVING") or record is None:
         saving = _compile_saving(model)
     else:
         saving = min(0.5, float(record["saving"]))
@@ -483,7 +492,8 @@ def _install_compile_gate(trainer):
             if self.started is None:
                 return
             self._step_end(state)
-            self.ended, self.end_graphs, self.end_compile = time.perf_counter(), _graph_count(), _dynamo_compile_seconds()
+            if self.steps is not None:
+                self.ended, self.end_graphs, self.end_compile = time.perf_counter(), _graph_count(), _dynamo_compile_seconds()
 
         def _step_end(self, state):
             seconds = time.perf_counter() - self.started
