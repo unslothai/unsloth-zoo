@@ -269,6 +269,7 @@ def _host(monkeypatch, apple):
     (30.0, 0, False),     # nothing left
 ])
 def test_compile_gate_arithmetic(monkeypatch, step_s, steps_left, expected):
+    monkeypatch.delenv("UNSLOTH_CPU_COMPILE_COST_MODEL", raising = False)
     from unsloth_zoo.cpu import trainer
     _host(monkeypatch, apple = False)
     monkeypatch.delenv("UNSLOTH_CPU_COMPILE_COST_S", raising = False)
@@ -290,6 +291,7 @@ def test_compile_gate_arithmetic(monkeypatch, step_s, steps_left, expected):
     (0.76, 298, False, False),    # off Apple Silicon: 45 s
 ])
 def test_compile_gate_apple_silicon_cost(monkeypatch, step_s, steps_left, apple, expected):
+    monkeypatch.delenv("UNSLOTH_CPU_COMPILE_COST_MODEL", raising = False)
     from unsloth_zoo.cpu import trainer
     monkeypatch.delenv("UNSLOTH_CPU_COMPILE_COST_S", raising = False)
     monkeypatch.delenv("UNSLOTH_CPU_COMPILE_SAVING", raising = False)
@@ -301,6 +303,7 @@ def test_compile_gate_apple_silicon_cost(monkeypatch, step_s, steps_left, apple,
 
 
 def test_compile_gate_saving_shrinks_with_width(monkeypatch):
+    monkeypatch.delenv("UNSLOTH_CPU_COMPILE_COST_MODEL", raising = False)
     from types import SimpleNamespace
     from unsloth_zoo.cpu import trainer
     _host(monkeypatch, apple = False)
@@ -324,6 +327,8 @@ def _gate_run(monkeypatch, tmp_path, max_steps, cost, min_steps = 0, slow_steps 
     monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", str(tmp_path / "inductor"))
     if min_steps:
         monkeypatch.setenv("UNSLOTH_CPU_COMPILE_COST_MODEL", "0")
+    else:
+        monkeypatch.delenv("UNSLOTH_CPU_COMPILE_COST_MODEL", raising = False)
     monkeypatch.delenv("UNSLOTH_CPU_COMPILE", raising = False)
     monkeypatch.setattr(loader, "_windows_host", lambda: False)  # the gate itself is what is tested
     monkeypatch.setenv("UNSLOTH_CPU_COMPILE_COST_S", str(cost))

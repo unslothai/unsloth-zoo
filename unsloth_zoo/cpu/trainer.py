@@ -302,8 +302,9 @@ def _compile_record_path():
         return None
 
 
-def _compile_key(model, seq_len = None, batch = None, autocast = None):
-    """Same model shape, adapters, dtype, batch shape, torch and host: the cached kernels a compile would reuse."""
+def _compile_key(model, seq_len = None, batch = None, autocast = None, layout = None):
+    """Same model shape, adapters, dtypes, checkpointing, batch layout, torch and host: the cached kernels a compile
+    would reuse."""
     import platform
     import sys
     config = getattr(model, "config", None)
@@ -311,16 +312,18 @@ def _compile_key(model, seq_len = None, batch = None, autocast = None):
     parts = [getattr(text, name, None) for name in ("model_type", "hidden_size", "intermediate_size",
                                                      "num_hidden_layers", "num_attention_heads", "num_key_value_heads")]
     try:
-        dtype = next(model.parameters()).dtype
-    except Exception:
-        dtype = None
-    try:
         import hashlib
-        names = ",".join(f"{n}:{tuple(p.shape)}" for n, p in model.named_parameters() if p.requires_grad)
+        dtype = ",".join(sorted({str(p.dtype) for p in model.parameters()}))  # frozen bf16 storage included
+        names = ",".join(f"{n}:{tuple(p.shape)}:{p.dtype}" for n, p in model.named_parameters() if p.requires_grad)
         trainable = hashlib.sha1(names.encode()).hexdigest()[:12]  # LoRA rank and targets
     except Exception:
-        trainable = None
-    parts += [str(dtype), autocast, os.environ.get("UNSLOTH_CPU_COMPILE_DYNAMIC", "1"), trainable, seq_len, batch, torch.__version__, sys.platform, platform.machine(), torch.get_num_threads()]
+        dtype = trainable = None
+    try:
+        checkpointed = sum(1 for m in model.modules() if getattr(m, "gradient_checkpointing", False)) or \
+            _is_activation_checkpointing(model)
+    except Exception:
+        checkpointed = None
+    parts += [dtype, checkpointed, layout, autocast, os.environ.get("UNSLOTH_CPU_COMPILE_DYNAMIC", "1"), trainable, seq_len, batch, torch.__version__, sys.platform, platform.machine(), torch.get_num_threads()]
     return "|".join(str(part) for part in parts)
 
 
@@ -328,7 +331,8 @@ def _read_compile_record(path, key):
     if path is None:
         return None
     try:
-        with open(path, "r", encoding = "utf-8") as file:
+        from filelock import FileLock
+        with FileLock(path + ".lock", timeout = 10), open(path, "r", encoding = "utf-8") as file:  # Windows replace
             entry = json.load(file).get(key)
         if isinstance(entry, dict) and isinstance(entry.get("cost_s"), (int, float)) and \
                 isinstance(entry.get("saving"), (int, float)):
@@ -360,9 +364,13 @@ def _write_compile_record(path, key, entry):
             else:
                 records[key] = entry
             fd, temporary = tempfile.mkstemp(dir = folder, prefix = ".unsloth_cpu_compile_")
-            with os.fdopen(fd, "w", encoding = "utf-8") as file:
-                json.dump(records, file)
-            os.replace(temporary, path)
+            try:
+                with os.fdopen(fd, "w", encoding = "utf-8") as file:
+                    json.dump(records, file)
+                os.replace(temporary, path)
+            finally:
+                if os.path.exists(temporary):
+                    os.unlink(temporary)
     except Exception:
         pass
 
@@ -434,6 +442,7 @@ def _install_compile_gate(trainer):
     seq_len = getattr(args, "max_length", None) or getattr(args, "max_seq_length", None) or \
         getattr(target, "max_seq_length", None)
     batch = getattr(args, "per_device_train_batch_size", None)
+    layout = "packed" if getattr(args, "packing", False) else "padding_free" if getattr(args, "padding_free", False) else None
     autocast = "bf16" if getattr(args, "bf16", False) else "fp16" if getattr(args, "fp16", False) else None
     decide_step = _COMPILE_DECIDE_STEP if _cost_model() else 2
 
@@ -452,6 +461,10 @@ def _install_compile_gate(trainer):
             self.end_graphs = 0
             self.end_compile = None
             self.between_graphs = False
+            self.seen = 0  # steps of this train() call: a resumed run starts at a later global_step
+
+        def on_train_begin(self, args, state, control, **kwargs):
+            self.seen, self.eager, self.started = 0, [], None
 
         def on_step_begin(self, args, state, control, **kwargs):
             self.graphs = _graph_count()
@@ -460,8 +473,8 @@ def _install_compile_gate(trainer):
             if self.steps is not None and self.ended is not None and self.graphs > self.end_graphs:
                 compiled = _dynamo_compile_seconds()
                 gap = self.started - self.ended
-                if compiled is not None and self.end_compile is not None:
-                    gap = min(gap, max(0.0, compiled - self.end_compile))  # compiler time, not the evaluation itself
+                if compiled is not None and self.end_compile is not None and compiled > self.end_compile:
+                    gap = min(gap, compiled - self.end_compile)  # compiler time, not the evaluation itself
                 self.setup_seconds += gap
                 self.between_graphs = True
 
@@ -473,29 +486,31 @@ def _install_compile_gate(trainer):
 
         def _step_end(self, state):
             seconds = time.perf_counter() - self.started
+            self.seen += 1
             if self.steps is not None:
                 self._measure(seconds, _graph_count() > self.graphs)
                 return
-            if state.global_step < 2 or not vars(target).get("_unsloth_cpu_compile_pending", False):
+            if self.seen < 2 or not vars(target).get("_unsloth_cpu_compile_pending", False):
                 return
             # The fastest timed eager step: noise only makes the saving look smaller, never larger.
             self.eager.append(seconds)
-            if state.global_step < decide_step and state.global_step < (state.max_steps or 0) - 1:
+            if self.seen < decide_step and state.global_step < (state.max_steps or 0) - 1:
                 return
             seconds = min(self.eager)
             target._unsloth_cpu_compile_pending = False
             steps_left = (state.max_steps or 0) - state.global_step
             record = None
             if _cost_model():
-                self.path, self.key = _compile_record_path(), _compile_key(target, seq_len, batch, autocast)
+                self.path, self.key = _compile_record_path(), _compile_key(target, seq_len, batch, autocast, layout)
                 record = _read_compile_record(self.path, self.key)
                 self.cold = record is None
             worth, saved, cost = _compile_worth_it(seconds, steps_left, target, record)
             if worth:
                 from .loader import compile_cpu_layers
-                self.fx_counts, started = _fx_cache_counts(), time.perf_counter()
+                started = time.perf_counter()
                 if compile_cpu_layers(target) and self.path is not None:
                     self.setup_seconds = time.perf_counter() - started  # toolchain probe
+                    self.fx_counts = _fx_cache_counts()  # the model's own graphs, not the probe kernel
                     self.eager_seconds, self.steps = seconds, []
             elif steps_left < (1 if _cost_model() else _COMPILE_MIN_STEPS):
                 print(f"Unsloth (CPU): staying eager: {steps_left} steps left is too short to repay torch.compile. "
@@ -529,12 +544,13 @@ def _install_compile_gate(trainer):
                 if previous is None:
                     return
                 cost, cold = float(previous["cost_s"]), bool(previous.get("cold"))
+            saving = round(saving, 4)
             if saving <= 0:
                 # Too few samples to trust a slowdown (eager and compiled steps may see other lengths): forget the
                 # record so the defaults decide, as without one.
                 _write_compile_record(self.path, self.key, None)
                 return
-            _write_compile_record(self.path, self.key, {"cost_s": round(cost, 2), "cold": cold, "saving": round(saving, 4),
+            _write_compile_record(self.path, self.key, {"cost_s": round(cost, 2), "cold": cold, "saving": saving,
                                                         "eager_s": round(self.eager_seconds, 4), "compiled_s": round(step, 4)})
 
     trainer.add_callback(_UnslothCPUCompileGate())
