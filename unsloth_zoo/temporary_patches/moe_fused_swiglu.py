@@ -566,12 +566,6 @@ def _detached(t):
     return t.detach()
 
 
-def fused_swiglu_self_check_passed(device, dtype, act, interleaved, alpha = 1.702, limit = 7.0) -> bool:
-    """The cached self-check verdict, False if it never ran (compiled frames cannot run the probe)."""
-    key = ("self_check", str(device), dtype, int(act), bool(interleaved), float(alpha), float(limit))
-    return _CACHE.get(key) is True
-
-
 def fused_swiglu_self_check(device, dtype, act, interleaved, alpha = 1.702, limit = 7.0) -> bool:
     """Cached bitwise probe of fused fwd + bwd vs eager autograd; eager ATen bits change across torch releases."""
     key = ("self_check", str(device), dtype, int(act), bool(interleaved), float(alpha), float(limit))

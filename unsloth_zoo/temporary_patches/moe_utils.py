@@ -6208,6 +6208,14 @@ def _transformers_inkling2_class(class_name):
     return getattr(module, class_name, None)
 
 
+def _defined_in_class_module(klass, func) -> bool:
+    code = getattr(func, "__code__", None)
+    module_file = getattr(sys.modules.get(klass.__module__), "__file__", None)
+    if code is None or not module_file:
+        return False
+    return os.path.realpath(code.co_filename) == os.path.realpath(module_file)
+
+
 def _matches_transformers_inkling2(klass, attr) -> bool:
     """klass.attr runs transformers' own Inkling 2 code: the stock class, or a copy of it (Unsloth's compiled module
     cache re-emits the class with forward delegating to a module level `<Class>_forward` of the same source)."""
@@ -6224,7 +6232,8 @@ def _matches_transformers_inkling2(klass, attr) -> bool:
         stock = getattr(stock_class, attr, None) if stock_class is not None else None
         if stock is not None and mine is not None:
             if mine is stock:
-                ok = True
+                # Live class attribute: an in-place class patch defined elsewhere fails the file check.
+                ok = _defined_in_class_module(klass, mine)
             else:
                 expected = _normalized_function_source(stock)
                 got = _normalized_function_source(mine)
@@ -6301,6 +6310,15 @@ def _cache_delegate(cls):
     return getattr(sys.modules.get(cls.__module__), f"{cls.__name__}_forward", None)
 
 
+def _proxy_tracing() -> bool:
+    # make_fx records torch.empty but not the raw Triton write.
+    try:
+        from torch.fx.experimental.proxy_tensor import get_proxy_mode
+    except Exception:
+        return False
+    return get_proxy_mode() is not None
+
+
 def _autodiff_transform_active() -> bool:
     # The fused autograd Function has no setup_context / jvp: torch.func and forward-mode AD stay eager.
     active = getattr(torch._C, "_are_functorch_transforms_active", None)
@@ -6362,16 +6380,15 @@ def _fused_inkling2_softcap_gate(module, gate_up):
     caps = _inkling2_softcap_caps(module)
     if caps is None:
         return None
-    act = _sw.ACT_INKLING_SOFTCAP
-    eager_rounding = not torch.compiler.is_compiling()
-    if eager_rounding and _autodiff_transform_active():
+    # Eager frames only: compiled frames, torch.func / forward AD and FX tracing keep the stock activation.
+    if torch.compiler.is_compiling() or _autodiff_transform_active() or _proxy_tracing():
         return None
     if not _inkling2_gate_probe(module, gate_up, caps):
         return None
-    check = _sw.fused_swiglu_self_check if eager_rounding else _sw.fused_swiglu_self_check_passed
-    if not check(gate_up.device, gate_up.dtype, act, False, caps[0], caps[1]):
+    act = _sw.ACT_INKLING_SOFTCAP
+    if not _sw.fused_swiglu_self_check(gate_up.device, gate_up.dtype, act, False, caps[0], caps[1]):
         return None
-    return _sw.moe_fused_swiglu(gate_up, act, False, caps[0], caps[1], eager_rounding)
+    return _sw.moe_fused_swiglu(gate_up, act, False, caps[0], caps[1], True)
 
 
 def _apply_own_gate(module, gate_up):

@@ -370,14 +370,24 @@ def test_autodiff_transforms_keep_the_eager_activation():
     assert seen == [True, True]
 
 
-def test_compiled_dispatch_needs_a_passed_self_check():
-    args = (torch.device("cuda", 7), torch.float16, sw.ACT_INKLING_SOFTCAP, False, GATE_CAP, UP_CAP)
-    key = ("self_check", "cuda:7", torch.float16, sw.ACT_INKLING_SOFTCAP, False, GATE_CAP, UP_CAP)
-    assert not sw.fused_swiglu_self_check_passed(*args)
-    sw._CACHE[key] = False
-    try:
-        assert not sw.fused_swiglu_self_check_passed(*args)
-        sw._CACHE[key] = True
-        assert sw.fused_swiglu_self_check_passed(*args)
-    finally:
-        sw._CACHE.pop(key, None)
+
+def test_fx_tracing_and_compiled_frames_keep_the_eager_activation():
+    from torch.fx.experimental.proxy_tensor import make_fx
+
+    seen = []
+    make_fx(lambda x: seen.append(moe_utils._proxy_tracing()) or x * 2, tracing_mode = "real")(torch.ones(2))
+    assert seen == [True] and not moe_utils._proxy_tracing()
+
+
+def test_in_place_class_patch_from_another_file_is_declined(monkeypatch):
+    from transformers.models.inkling2_loop.modeling_inkling2_loop import Inkling2LoopSoftcappedSwiGLU
+
+    experts = _experts(True)
+    assert moe_utils._inkling2_softcap_caps(experts) == (GATE_CAP, UP_CAP)
+    original = Inkling2LoopSoftcappedSwiGLU.forward
+
+    def detached_gate(self, gate, up):
+        return original(self, gate.detach(), up)
+
+    monkeypatch.setattr(Inkling2LoopSoftcappedSwiGLU, "forward", detached_gate)
+    assert moe_utils._inkling2_softcap_caps(experts) is None
