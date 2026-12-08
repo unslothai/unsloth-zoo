@@ -319,7 +319,7 @@ def test_compile_gate_saving_shrinks_with_width(monkeypatch):
     assert trainer._compile_saving(model(4096)) == pytest.approx(0.2)
 
 
-def _gate_run(monkeypatch, tmp_path, max_steps, cost, min_steps = 0, slow_steps = None):
+def _gate_run(monkeypatch, tmp_path, max_steps, cost, min_steps = 0, slow = None, tracker = None):
     from datasets import Dataset
     from transformers import TrainingArguments
     from unsloth_zoo.cpu import loader, trainer
@@ -344,15 +344,16 @@ def _gate_run(monkeypatch, tmp_path, max_steps, cost, min_steps = 0, slow_steps 
                              report_to = "none", use_cpu = True, save_strategy = "no", logging_strategy = "no")
     t = Trainer(model = model, args = args, train_dataset = data)
     assert trainer._install_compile_gate(t) is True
-    if slow_steps:
+    if slow or tracker is not None:
         import time
         from transformers import TrainerCallback
 
-        class _Slow(TrainerCallback):  # inside the gate's timed window: the first steps look slower
+        class _Steps(TrainerCallback):  # runs after the gate's step begin: inside its timed window
             def on_step_begin(self, args, state, control, **kwargs):
-                if slow_steps[0] <= state.global_step < slow_steps[1]:
-                    time.sleep(1.0)
-        t.add_callback(_Slow())
+                if tracker is not None:
+                    tracker["step"] = state.global_step + 1
+                time.sleep((slow or {}).get(state.global_step + 1, 0))
+        t.add_callback(_Steps())
     t.train()
     return compiled, model
 
@@ -433,37 +434,39 @@ def test_compile_gate_measures_and_records(monkeypatch, tmp_path):
     monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", str(tmp_path / "inductor"))
     if trainer._compile_record_path() is None:
         pytest.skip(reason = "no FX graph cache in this torch, so there is nothing for a record to describe")
-    # Graph counts read at each step begin (and each step end once compiled): three eager steps, then two steps that
-    # add graphs (first compile, one dynamic-shape recompile), then steady compiled steps.
-    graphs = iter([0, 0, 0, 0, 1, 1, 2] + [2] * 100)
-    monkeypatch.setattr(trainer, "_graph_count", lambda: next(graphs))
+    # Graphs after each step: three eager steps, then two steps that add graphs (first compile, one dynamic-shape
+    # recompile), then steady compiled steps. The eager steps and the compiling steps are made slow.
+    tracker = {"step": 0}
+    monkeypatch.setattr(trainer, "_graph_count", lambda: min(2, max(0, tracker["step"] - 3)))
     monkeypatch.setattr(trainer, "_layers_compiled", lambda model: still_compiled)
     path = trainer._compile_record_path()
     max_steps = trainer._COMPILE_DECIDE_STEP + 2 + trainer._COMPILE_RECORD_STEPS
-    eager = trainer._COMPILE_DECIDE_STEP
+    slow = {2: 1.0, 3: 1.0, 4: 2.0, 5: 2.0}
+
+    def run(**kwargs):
+        tracker["step"] = 0
+        return _gate_run(monkeypatch, tmp_path, max_steps = max_steps, cost = 0, tracker = tracker, **kwargs)
     still_compiled = False  # the loader fell back to eager after a compile error: nothing to record
-    compiled, model = _gate_run(monkeypatch, tmp_path, max_steps = max_steps, cost = 0, slow_steps = (0, eager))
+    compiled, model = run(slow = slow)
     assert compiled == [model] and not os.path.exists(path)
-    graphs = iter([0, 0, 0, 0, 1, 1, 2] + [2] * 100)
     still_compiled = True
-    compiled, model = _gate_run(monkeypatch, tmp_path, max_steps = max_steps, cost = 0, slow_steps = (0, eager))
+    compiled, model = run(slow = slow)
     assert compiled == [model]
     with open(path) as file:
         records = json.load(file)
     (entry,) = records.values()
-    assert entry["cold"] is True and entry["cost_s"] >= 0 and entry["saving"] > 0
+    assert entry["cold"] is True and entry["cost_s"] >= 3.0 and entry["saving"] > 0  # two compiling steps of ~2 s
     # Same process again: Dynamo reuses its graphs (none added), so the recorded compile cost is kept, not zeroed.
     monkeypatch.setattr(trainer, "_graph_count", lambda: 2)
     monkeypatch.setenv("UNSLOTH_CPU_COMPILE_SAVING", "0.5")  # whatever the first run measured
     _write_compile_record = trainer._write_compile_record
     written = []
     monkeypatch.setattr(trainer, "_write_compile_record", lambda *a: written.append(a[2]) or _write_compile_record(*a))
-    _gate_run(monkeypatch, tmp_path, max_steps = max_steps, cost = 0, slow_steps = (0, eager))
+    run(slow = {2: 1.0, 3: 1.0})
     assert written and written[0]["cost_s"] == entry["cost_s"] and written[0]["cold"] is entry["cold"]
     # A measured slowdown is not persisted: the record goes and the defaults decide the next run.
-    graphs = iter([0, 0, 0, 0, 1, 1, 2] + [2] * 100)
-    monkeypatch.setattr(trainer, "_graph_count", lambda: next(graphs))
-    _gate_run(monkeypatch, tmp_path, max_steps = max_steps, cost = 0, slow_steps = (eager, max_steps))
+    monkeypatch.setattr(trainer, "_graph_count", lambda: min(2, max(0, tracker["step"] - 3)))
+    run(slow = {step: 1.0 for step in range(4, max_steps + 1)})
     with open(path) as file:
         assert json.load(file) == {}
 

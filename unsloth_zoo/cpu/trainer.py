@@ -549,12 +549,14 @@ def _install_compile_gate(trainer):
             saving = 1.0 - step / self.eager_seconds if self.eager_seconds > 0 else 0.0
             hits, misses = (now - before for now, before in zip(_fx_cache_counts(), self.fx_counts))
             cold = misses > 0 if hits + misses else self.cold  # what Inductor actually rebuilt
-            if not self.between_graphs and not any(new for _, new in measured):
-                # Dynamo reused this process's graphs: a fresh process would still compile, keep its cost.
+            if not any(new for _, new in measured):
+                # Dynamo reused this process's training graphs: a fresh process would still compile them, so keep the
+                # recorded cost (an evaluation compiling alone measures only part of it).
                 previous = _read_compile_record(self.path, self.key)
-                if previous is None:
+                if previous is not None:
+                    cost, cold = float(previous["cost_s"]), bool(previous.get("cold"))
+                elif not self.between_graphs:
                     return
-                cost, cold = float(previous["cost_s"]), bool(previous.get("cold"))
             saving = round(saving, 4)
             if saving <= 0:
                 # Too few samples to trust a slowdown (eager and compiled steps may see other lengths): forget the
