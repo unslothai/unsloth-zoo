@@ -344,12 +344,11 @@ def _activation_bytes_without_checkpointing(model, batch, length, chunked = Fals
     dtype = _model_dtype(model)
     element = dtype.itemsize if isinstance(dtype, torch.dtype) and dtype.is_floating_point else 4
     element = max(element, 2)
-    # Gemma-4: KV-shared layers with use_double_wide_mlp build their MLP twice as wide.
-    wide = 0
-    if _config_get(text, "use_double_wide_mlp"):
-        wide = min(layers, int(_config_get(text, "num_kv_shared_layers") or 0))
-    per_token = (9 * hidden + 3 * kv + 4 * intermediate) * layers + 4 * intermediate * wide
-    needed = 2 * per_token * element * batch * length
+    # Gemma-4: KV-shared layers with use_double_wide_mlp build their MLP twice as wide. Every layer is charged at
+    # the widest, since the partial checkpointing planner splits the estimate evenly across layers.
+    if _config_get(text, "use_double_wide_mlp") and _config_get(text, "num_kv_shared_layers"):
+        intermediate *= 2
+    needed = 2 * (9 * hidden + 3 * kv + 4 * intermediate) * element * layers * batch * length
     vocab = getattr(text, "vocab_size", None) or 0
     if chunked:
         rows = max(16, int(os.environ.get("UNSLOTH_CPU_CE_CHUNK_ELEMENTS", 16 * 1024 * 1024)) // max(1, vocab))

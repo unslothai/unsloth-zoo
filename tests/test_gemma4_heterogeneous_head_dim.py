@@ -127,5 +127,5 @@ def test_cpu_estimate_counts_double_wide_mlps():
 
     narrow = estimate()
     wide = estimate(use_double_wide_mlp = True, num_kv_shared_layers = 2)
-    assert wide - narrow == 2 * 4 * 128 * 2 * 4 * 1 * 8   # 2 x 4 x intermediate x wide layers x element x tokens
+    assert wide - narrow == 2 * 4 * 128 * 4 * 4 * 1 * 8   # 2 x 4 x intermediate x layers x element x tokens
     assert estimate(use_double_wide_mlp = False, num_kv_shared_layers = 2) == narrow
