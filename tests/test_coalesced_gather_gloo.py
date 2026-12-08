@@ -32,7 +32,7 @@ _HELPER_WORKER = """
 import importlib.util, json, os, sys
 import torch
 import torch.distributed as dist
-from torch.distributed.device_mesh import init_device_mesh
+from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
 from torch.distributed.tensor import DTensor, Replicate, Shard, distribute_tensor
 spec = importlib.util.spec_from_file_location("cg", sys.argv[2])
 cg = importlib.util.module_from_spec(spec)
@@ -76,6 +76,12 @@ res["one"] = calls[0]
 res["equal"] = all(o.dtype == f.dtype and o.shape == f.shape and o.is_contiguous() and torch.equal(raw(o), raw(f))
                    for o, f in zip(out, fulls))
 res["plain_passthrough"] = out[-1] is inputs[-1]
+rp = torch.nn.Parameter(distribute_tensor(torch.randn(3, 2), mesh, [Replicate()]), requires_grad = False)
+res["replicated_plain"] = type(cg.coalesced_full_tensors([rp])[0]) is torch.Tensor
+mm = DeviceMesh("meta", list(range(W)), _init_backend = False)
+mt = DTensor.from_local(torch.empty(2, 3, device = "meta"), mm, [Shard(0)], run_check = False,
+                        shape = (2 * W, 3), stride = (3, 1))
+res["meta_mesh"] = cg.coalesced_full_tensors([mt], fallback = lambda t: "fallback")[0]
 with torch.autocast("cpu", dtype = torch.float16):
     amp = cg.coalesced_full_tensors(inputs)
 res["autocast_equal"] = all(o.dtype == f.dtype and torch.equal(raw(o), raw(f)) for o, f in zip(amp, fulls))
@@ -151,7 +157,6 @@ if W == 4:
     res["mesh2d"] = [torch.equal(r[0], a), torch.equal(r[1], b), torch.equal(r[2], a)]
     res["mesh2d_calls"] = calls[0]
     # A mesh over ranks 0-1 only: ranks 2-3 are outside it and take full_tensor().
-    from torch.distributed.device_mesh import DeviceMesh
     sub = DeviceMesh("cpu", [0, 1])
     c = torch.randn(7, 3)
     d = distribute_tensor(c, sub, [Shard(0)])
@@ -259,6 +264,7 @@ def _run(tmp_path, worker, ranks, *args):
 def test_coalesced_full_tensors_bitwise_one_collective(tmp_path, ranks):
     helper = str(_ROOT / "unsloth_zoo" / "coalesced_gather.py")
     for res in _run(tmp_path, _HELPER_WORKER, ranks, helper):
+        assert res["replicated_plain"] and res["meta_mesh"] == "fallback", res
         assert res["equal"] and res["plain_passthrough"] and res["autocast_equal"], res
         assert res["one"] == 1, res  # every dtype and shard dim in one bucket
         assert res["tiny_buckets"] == 0 and res["tiny_equal"], res  # over the bucket cap: per-tensor full_tensor()
