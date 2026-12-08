@@ -440,7 +440,7 @@ def _install_compile_gate(trainer):
     from transformers import TrainerCallback
     args = getattr(trainer, "args", None)
     seq_len = getattr(args, "max_length", None) or getattr(args, "max_seq_length", None) or \
-        getattr(target, "max_seq_length", None)
+        getattr(getattr(trainer, "model", None), "max_seq_length", None) or getattr(target, "max_seq_length", None)
     batch = getattr(args, "per_device_train_batch_size", None)
     layout = "packed" if getattr(args, "packing", False) else "padding_free" if getattr(args, "padding_free", False) else None
     autocast = "bf16" if getattr(args, "bf16", False) else "fp16" if getattr(args, "fp16", False) else None
@@ -464,7 +464,8 @@ def _install_compile_gate(trainer):
             self.seen = 0  # steps of this train() call: a resumed run starts at a later global_step
 
         def on_train_begin(self, args, state, control, **kwargs):
-            self.seen, self.eager, self.started = 0, [], None
+            self.seen, self.eager, self.started, self.ended, self.steps = 0, [], None, None, None
+            self.between_graphs, self.setup_seconds = False, 0.0
 
         def on_step_begin(self, args, state, control, **kwargs):
             self.graphs = _graph_count()
