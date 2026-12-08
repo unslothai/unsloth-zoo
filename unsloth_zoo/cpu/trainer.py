@@ -397,7 +397,9 @@ def _activation_bytes_without_checkpointing(model, batch, length, chunked = Fals
     # Eager attention and SDPA with dropout (CPU math path) keep B x H x L x L for backward.
     quadratic = isinstance(attention, str) and not any(fast in attention for fast in ("sdpa", "flash", "flex"))
     if quadratic or dropout > 0:
-        needed += 2 * (4 + element) * heads * layers * batch * length * length
+        scores = 2 * (4 + element) * heads * batch * length * length
+        needed += scores * layers
+        widest += scores
     if parts:
         # (total, loss part, layers, bytes a checkpointed layer still keeps: its input hidden state, widest layer)
         return needed, loss, layers, hidden * element * batch * length, widest

@@ -154,3 +154,12 @@ def test_layer_values_win_over_an_unused_global_value():
 
     assert _config_get(GlobalAccess(), "head_dim") == 256
     assert vllm_utils._vllm_flashinfer_head_size_ok(GlobalAccess()) is True
+
+
+def test_widest_layer_includes_eager_attention_scores():
+    model = torch.nn.Linear(2, 2)
+    model.config = _Layer(hidden_size = 64, num_hidden_layers = 4, intermediate_size = 128, vocab_size = 32,
+                          num_attention_heads = 4, num_key_value_heads = 4, head_dim = 16,
+                          _attn_implementation = "eager")
+    needed, loss, layers, kept, widest = cpu_trainer._activation_bytes_without_checkpointing(model, 1, 8, parts = True)
+    assert widest * layers == needed - loss   # uniform layers: the widest is the even share, scores included
