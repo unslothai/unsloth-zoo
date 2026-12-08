@@ -89,6 +89,8 @@ modifications =
       pass 65535 take the output-owned kernels instead.
     - triton/backward.py: shared-KV per-head sparse-KV partials run in head chunks
       of at most 1 GiB, reduced in FP32, when all heads would not fit that budget.
+    - triton/backward.py _index_query_map_keys puts query positions and selection
+      tiles together on grid X, so packed selections past 65535 tiles launch.
     - impl/__init__.py: shared-KV calls split batches only past 65535 batch elements
       when every launch puts only the batch on grid Y (forward-only calls, and bare
       inputs without a window at latent width != 512).

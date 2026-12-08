@@ -720,13 +720,16 @@ def _index_query_map_keys(
 ):
     """Form packed global sort keys without changing attention's document-local indices."""
     strides = offset_strides((stride_b, stride_s, stride_k), USE_INT64_OFFSETS)
-    query_position = tl.program_id(0)
-    tile = tl.program_id(1)
-    batch = tl.program_id(2)
+    # Modified by Unsloth: query positions and selection tiles share grid X (grid Y stops at
+    # 65535, which ceil(TOPK / BLOCK_K) can pass).
+    num_tiles: tl.constexpr = (TOPK + BLOCK_K - 1) // BLOCK_K
+    program = tl.program_id(0)
+    batch = tl.program_id(1)
     if USE_INT64_OFFSETS:
-        query_position = query_position.to(tl.int64)
-        tile = tile.to(tl.int64)
+        program = program.to(tl.int64)
         batch = batch.to(tl.int64)
+    query_position = program // num_tiles
+    tile = program % num_tiles
     row = batch * S + query_position
     slots = tile * BLOCK_K + tl.arange(0, BLOCK_K)
     _, _, candidate_start, candidate_end = load_document_bounds(
@@ -809,7 +812,7 @@ def _build_index_query_map(
     if cu_seqlens is not None:
         # This workspace belongs only to the reverse map, not the attention inputs or tape.
         sort_keys = kv_indices.new_empty((batch, seq_len * topk))
-        _index_query_map_keys[(seq_len, triton.cdiv(topk, 256), batch)](
+        _index_query_map_keys[(seq_len * triton.cdiv(topk, 256), batch)](
             kv_indices,
             sort_keys,
             cu_seqlens,
