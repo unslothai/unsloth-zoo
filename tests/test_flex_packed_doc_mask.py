@@ -14,6 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+import functools
 import inspect
 
 import pytest
@@ -181,12 +182,35 @@ def test_other_implementations_untouched(patched):
     assert misc.PACKED_FLEX_MASK_STATS["built"] == before
 
 
-def test_tile_block_mask_narrow_grid_keeps_from_kv_blocks_q_lists():
-    from unsloth_zoo.flex_attention.sparse_blocks import tile_block_mask
+def test_tile_block_mask_narrow_grid_keeps_from_kv_blocks_q_lists(monkeypatch):
+    from torch.nn.attention.flex_attention import BlockMask
+    from unsloth_zoo.flex_attention.sparse_blocks import _pack_ascending, tile_block_mask
     visible = torch.ones(1, 1, 3, 2, dtype = torch.bool)
     full = torch.zeros_like(visible)
-    mask = tile_block_mask(visible, full, lambda b, h, q, k: q >= k, 384, 384, block_size = 128)
-    assert mask.q_num_blocks.shape[-1] == 3
+    mask_mod = lambda b, h, q, k: q >= k
+    calls = []
+    original = BlockMask.from_kv_blocks.__func__
+
+    # wraps: tile_block_mask reads from_kv_blocks' signature to pick its path.
+    @functools.wraps(original)
+    def spy(cls, *args, **kwargs):
+        calls.append(kwargs.get("compute_q_blocks", True))
+        return original(cls, *args, **kwargs)
+
+    monkeypatch.setattr(BlockMask, "from_kv_blocks", classmethod(spy))
+    mask = tile_block_mask(visible, full, mask_mod, 384, 384, block_size = 128)
+    # A map off the 3x3 grid takes from_kv_blocks with its own q transpose, not the precomputed q lists.
+    assert calls == [True], calls
+    monkeypatch.undo()
+    # Compared with from_kv_blocks itself, not a fixed width: torch 2.10 sizes the q lists by the map (2 kv
+    # columns), newer torch by the sequence grid (3).
+    kv_num, kv_ids = _pack_ascending(visible & ~full)
+    full_num, full_ids = _pack_ascending(full)
+    ref = BlockMask.from_kv_blocks(
+        kv_num, kv_ids, full_num, full_ids, BLOCK_SIZE = 128, mask_mod = mask_mod, seq_lengths = (384, 384),
+    )
+    assert torch.equal(mask.q_num_blocks, ref.q_num_blocks)
+    assert torch.equal(mask.q_indices, ref.q_indices)
 
 
 def test_tile_block_mask_narrow_full_map():
