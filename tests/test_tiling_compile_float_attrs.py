@@ -108,3 +108,34 @@ def test_stale_float_attr_paths_are_skipped():
     state = model.__dict__["_unsloth_tiling"]
     state.float_attrs += (("gone", "scale", None), ("up", "missing", "default"), ("", "jitter_noise", "k"))
     R._realize_float_attrs(model, state)
+
+
+class UnusedFloatMLP(JitterMLP):
+    def __init__(self):
+        super().__init__()
+        self.metric = 0.0  # written every step, never read by forward
+
+
+@pytest.mark.parametrize("dynamic", [False, None])
+@pytest.mark.parametrize("grad", [True, False])
+def test_unused_float_attr_adds_no_recompile(monkeypatch, dynamic, grad):
+    # Floats only become SymFloats when the compile can make them dynamic; elsewhere realizing every collected
+    # float would guard on values forward never reads (dynamic=False then recompiles on each change).
+    monkeypatch.setenv("UNSLOTH_TILED_COMPILE", "unroll")
+    torch._dynamo.reset()
+    torch.manual_seed(0)
+    model = UnusedFloatMLP().train()
+    R.install_module(model, "rows:4")
+    assert ("", "metric", None) in model.__dict__["_unsloth_tiling"].float_attrs
+    model.compile(backend = "aot_eager", fullgraph = True, dynamic = dynamic)
+    torch._dynamo.utils.counters.clear()
+    x = torch.randn(1, 16, 8)
+    with torch.set_grad_enabled(grad):
+        for step in range(4):
+            model.metric = float(step)
+            model(x)
+    if dynamic is False or not grad:
+        assert torch._dynamo.utils.counters["stats"]["unique_graphs"] == 1
+    else:
+        # dynamic=None: the first change makes the float dynamic, then it stays one graph.
+        assert torch._dynamo.utils.counters["stats"]["unique_graphs"] <= 2

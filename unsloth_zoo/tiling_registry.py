@@ -599,6 +599,18 @@ def _realize_float_attrs(module, state):
 pass
 
 
+def _floats_may_be_symbolic():
+    """Only grad-enabled tiles are checkpointed, and only a compile that can make floats dynamic creates SymFloats.
+    Elsewhere reading every collected float would only add guards (dynamic=False recompiles on an unused one)."""
+    if not torch.is_grad_enabled():
+        return False
+    config = torch._dynamo.config
+    if getattr(config, "specialize_float", False):
+        return False
+    return not (config.assume_static_by_default and not config.automatic_dynamic_shapes)
+pass
+
+
 def _child(obj, name):
     value = getattr(obj, name, None)
     return getattr(getattr(obj, "base_layer", None), name, None) if value is None else value
@@ -607,7 +619,7 @@ pass
 
 def _run_tiled(module, state, x, n_tiles, compile_tile = False):
     contract = state.spec.output_contract
-    if _is_compiling() and not compile_tile:
+    if _is_compiling() and not compile_tile and _floats_may_be_symbolic():
         _realize_float_attrs(module, state)
     lead = x.shape[:-1]
     x2 = x.reshape(-1, x.shape[-1])
