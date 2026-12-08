@@ -1018,6 +1018,7 @@ def _qsa_topk_rows(batch, seq, heads, groups):
 
 
 @torch.compiler.disable
+@torch.no_grad()
 def _qsa_topk_select_rows(q, k, attention_mask, budget, group_size, head_dim, rows, select_topk_indices):
     """Full-length cummax for packed sequence starts; Dynamo-disabled: row-block tracing recompiles per new length."""
     import math
@@ -1071,26 +1072,28 @@ def qwen4_topk_indexer_forward(self, hidden_states, position_embeddings, attenti
         return reference(self, hidden_states, position_embeddings, attention_mask, cache=cache, **kwargs)
     if not torch.compiler.is_compiling():
         QWEN4_QSA_TOPK_STATS["chunked"] += 1
-    rope = modeling.apply_rotary_pos_emb
-    hidden_shape = (batch_size, seq_length, -1, self.index_head_dim)
-    group_size = self.compress_ratio
-    cos, sin = position_embeddings
-    qk = self.index_qk_proj(hidden_states)
-    q, k = torch.split(
-        qk, [self.index_n_heads * self.index_head_dim, self.index_kv_heads * self.index_head_dim], dim=-1
-    )
-    q = self.q_layernorm(q.reshape(*hidden_shape))
-    q = rope(q, cos=cos, sin=sin, unsqueeze_dim=2)
-    k = k.reshape(*hidden_shape).squeeze(2)
-    rope_dim = cos.shape[-1]
-    states = torch.cat((k, cos.expand(batch_size, -1, -1), sin.expand(batch_size, -1, -1)), dim=-1)
-    groups, _tail = modeling.prepare_compression_groups(states, attention_mask, group_size=group_size, tail=None)
-    keys, cos_groups, sin_groups = groups.split([self.index_head_dim, rope_dim, rope_dim], dim=-1)
-    k = self.k_layernorm(keys.float().mean(dim=2).to(k.dtype))
-    k = rope(k.unsqueeze(2), cos=cos_groups[:, :, 0], sin=sin_groups[:, :, 0], unsqueeze_dim=2).squeeze(2)
-    return _qsa_topk_select_rows(
-        q, k, attention_mask, self.token_budget, group_size, self.index_head_dim, rows, modeling.select_topk_indices
-    )
+    # Integer indices only: the indexer gets no gradient, so build no autograd graph or saved tensors.
+    with torch.no_grad():
+        rope = modeling.apply_rotary_pos_emb
+        hidden_shape = (batch_size, seq_length, -1, self.index_head_dim)
+        group_size = self.compress_ratio
+        cos, sin = position_embeddings
+        qk = self.index_qk_proj(hidden_states)
+        q, k = torch.split(
+            qk, [self.index_n_heads * self.index_head_dim, self.index_kv_heads * self.index_head_dim], dim=-1
+        )
+        q = self.q_layernorm(q.reshape(*hidden_shape))
+        q = rope(q, cos=cos, sin=sin, unsqueeze_dim=2)
+        k = k.reshape(*hidden_shape).squeeze(2)
+        rope_dim = cos.shape[-1]
+        states = torch.cat((k, cos.expand(batch_size, -1, -1), sin.expand(batch_size, -1, -1)), dim=-1)
+        groups, _tail = modeling.prepare_compression_groups(states, attention_mask, group_size=group_size, tail=None)
+        keys, cos_groups, sin_groups = groups.split([self.index_head_dim, rope_dim, rope_dim], dim=-1)
+        k = self.k_layernorm(keys.float().mean(dim=2).to(k.dtype))
+        k = rope(k.unsqueeze(2), cos=cos_groups[:, :, 0], sin=sin_groups[:, :, 0], unsqueeze_dim=2).squeeze(2)
+        return _qsa_topk_select_rows(
+            q, k, attention_mask, self.token_budget, group_size, self.index_head_dim, rows, modeling.select_topk_indices
+        )
 
 
 @torch.compiler.disable
