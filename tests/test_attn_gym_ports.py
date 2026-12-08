@@ -300,14 +300,22 @@ def test_wide_selection_avoids_atomic_grid_z(monkeypatch):
     assert not [(name, grid) for name, grid in grids if grid[1] > 65535 or grid[2] > 65535]
 
 
-def test_shared_forward_without_grad_is_not_split(monkeypatch):
+@pytest.mark.parametrize("layout", ["single_head", "zero_width_rope", "expanded_kv"])
+def test_shared_forward_without_grad_is_not_split(layout, monkeypatch):
     """Forward-only shared-KV calls put only the batch on grid Y, so batch * heads past 65535 runs in one launch
-    (no slab outputs to concatenate)."""
+    (no slab outputs to concatenate), also for zero-width RoPE and stride-zero KV expanded across heads."""
+    import types
+
     heads, head_dim, seq, topk = 8, 64, 2, 16
     batch = 65535 // heads + 2
     g = torch.Generator().manual_seed(0)
     query = torch.randn(batch, heads, seq, head_dim, generator = g).bfloat16()
     sparse = torch.randn(batch, 1, seq, head_dim, generator = g).bfloat16()
+    if layout == "expanded_kv":
+        sparse = sparse.expand(batch, heads, seq, head_dim)
+    elif layout == "zero_width_rope":
+        pair = lambda latent: types.SimpleNamespace(latent = latent, rope = latent.new_empty(*latent.shape[:-1], 0))
+        query, sparse = pair(query), pair(sparse)
     indices = torch.randint(-1, seq, (batch, seq, topk), generator = g, dtype = torch.int32)
     monkeypatch.setenv("UNSLOTH_ATTN_GYM_AUTOTUNE", "0")
     with torch.no_grad(), address_width.compile_only() as compiled, compile_cases.cpu_ops():

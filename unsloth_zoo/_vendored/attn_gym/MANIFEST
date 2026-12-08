@@ -93,7 +93,8 @@ modifications =
       tiles together on grid X, so packed selections past 65535 tiles launch.
     - impl/__init__.py: shared-KV calls split batches only past 65535 batch elements
       when every launch puts only the batch on grid Y (forward-only calls, and bare
-      inputs without a window at latent width != 512).
+      inputs without a window at latent width != 512). Zero-width RoPE counts as absent
+      and forward-only stride-zero KV keeps one launch, as in the forward launcher.
 
 file_count = 18 python modules + this MANIFEST + LICENSE
 

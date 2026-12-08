@@ -171,19 +171,19 @@ def gather_attn(
     # The shared-KV forward puts only the batch on grid Y, and so does its backward for bare
     # inputs without a window at latent width != 512 (dQ, atomic and CSR sparse-KV kernels).
     # Windows, RoPE and width 512 backward launch per-head kernels with batch * heads there.
+    # The check mirrors the forward launcher: zero-width RoPE counts as absent, and a forward
+    # takes the shared schedule for stride-zero KV even without share_kv.
     grid_y_unit = heads
-    if triton_work and share_kv and batch * heads > grid_yz_limit:
+    if triton_work and (share_kv or not requires_grad) and batch * heads > grid_yz_limit:
         from unsloth_zoo._vendored.attn_gym.sparse.gather_attn.impl.triton.primitives import (
             can_use_shared_kv_schedule,
         )
 
-        bare_backward = (
-            not sliding_window_size
-            and (query_rope is None or query_rope.shape[-1] == 0)
-            and query.shape[-1] != 512
-        )
+        no_rope = query_rope is None or query_rope.shape[-1] == 0
+        ropes = (None, None, None) if no_rope else (query_rope, sparse_rope, local_rope)
+        bare_backward = share_kv and not sliding_window_size and no_rope and query.shape[-1] != 512
         if (not requires_grad or bare_backward) and can_use_shared_kv_schedule(
-            query, sparse_kv, local_kv, sliding_window_size, query_rope, sparse_rope, local_rope
+            query, sparse_kv, local_kv, sliding_window_size, *ropes
         ):
             grid_y_unit = 1
     if not triton_work or batch * grid_y_unit <= grid_yz_limit:
