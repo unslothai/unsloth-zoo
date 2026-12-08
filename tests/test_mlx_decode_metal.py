@@ -2252,8 +2252,9 @@ def test_fast_qwen4_hc_wide_rows_fold_and_reverse(spec, combine, fold, rows, mon
 
 
 @_needs_qwen4
-@pytest.mark.parametrize("rows,combine", [(3, True), (3, False), (4, True), (8, True), (5, False)])
-def test_fast_qwen4_hc_tiled_rows(rows, combine, monkeypatch):
+# Width 3072 gives each fused tile a 768-wide K slice, two passes of its normalize loop.
+@pytest.mark.parametrize("rows,combine,g", [(3, True, 2048), (3, False, 2048), (4, True, 2048), (8, True, 2048), (5, False, 2048), (6, True, 3072)])
+def test_fast_qwen4_hc_tiled_rows(rows, combine, g, monkeypatch):
     if not decode.nax.nax_available():
         pytest.skip("requires Metal tensor units")
     assert decode._qwen4_tiled_hc_kernels() is not None
@@ -2261,34 +2262,32 @@ def test_fast_qwen4_hc_tiled_rows(rows, combine, monkeypatch):
         disabled.setenv("UNSLOTH_MLX_NAX", "0")
         assert decode._qwen4_tiled_hc_kernels() is None
     mx.random.seed(811)
-    module = _stream_read(combine = combine, hidden_size = 2048, lowrank = 256,
+    module = _stream_read(combine = combine, hidden_size = g, lowrank = 256,
                           down = (8, 64), up = (8, 64), inject = (8, 64))
-    x, branch, weights = [mx.random.normal((1, rows, w)).astype(mx.bfloat16) for w in (8192, 2048, 4)]
+    x, branch, weights = [mx.random.normal((1, rows, w)).astype(mx.bfloat16) for w in (4 * g, g, 4)]
     fired, outs = [], []
-    project = decode._qwen4_tiled_hc_project
-    def padded_project(*args):
-        normed, rows = args[0], args[-1]
-        assert normed.shape == (1, 8 if rows <= 4 else 16, 8192)
-        assert mx.all(normed[:, rows:] == 0).item()
-        fired.append(rows)
-        return project(*args)
+    project = decode._qwen4_tiled_hc_fused_project
+    def counted_project(x, *args):
+        fired.append(x.size // x.shape[-1])
+        return project(x, *args)
 
-    monkeypatch.setattr(decode, "_qwen4_tiled_hc_project", padded_project)
+    monkeypatch.setattr(decode, "_qwen4_tiled_hc_fused_project", counted_project)
     monkeypatch.setattr(decode, "_QWEN4_FAST_HC_VERDICTS", {})
     with decode.fused_qwen4_decode(module, _modules = [("mlp_hyper_connection", module)]):
         run = decode._qwen4_fast_hc_plan(module)
         for block, residual, gates in ((x, branch, weights), (x[:, ::-1], branch[:, ::-1], weights[:, ::-1])):
-            out = run(block, (residual, gates, block) if combine else None)
+            # The folded residual comes from the tuple, not from the read's own input.
+            out = run(mx.zeros_like(block) if combine else block, (residual, gates, block) if combine else None)
             outs.append(out if combine else (out,))
             hidden = qwen4.Qwen4ExpBatchInvariantForward._inject(residual, block, gates) if combine else block
-            normed = decode._qwen4_hc_norm(hidden, module.hc_norm.weight, 2048, module.hc_norm.eps).astype(mx.float32)
+            normed = decode._qwen4_hc_norm(hidden, module.hc_norm.weight, g, module.hc_norm.eps).astype(mx.float32)
             def affine(p, value):
                 return mx.quantized_matmul(value, p.weight, p.scales.astype(mx.float32), p.biases.astype(mx.float32),
                                            transpose = True, group_size = 64, bits = 8)
             up = affine(module.input_mix_weight_up, nn.silu(affine(module.input_mix_weight_down, normed) / 4))
-            expected = (normed * mx.sigmoid(up)).reshape(1, rows, 4, 2048).mean(axis = 2)
+            expected = (normed * mx.sigmoid(up)).reshape(1, rows, 4, g).mean(axis = 2)
             mixed = out[0] if combine else out
-            assert mixed.shape == (1, rows, 2048)
+            assert mixed.shape == (1, rows, g)
             assert mx.allclose(mixed.astype(mx.float32), expected, atol = 0.015, rtol = 0.02).item()
             if combine:
                 _equal(out[1], hidden)
@@ -2298,7 +2297,7 @@ def test_fast_qwen4_hc_tiled_rows(rows, combine, monkeypatch):
         if rows <= 4:
             with monkeypatch.context() as original:
                 original.setattr(decode, "_qwen4_tiled_hc_padded_rows", lambda rows: 16)
-                original.setattr(decode, "_qwen4_tiled_hc_project", project)
+                original.setattr(decode, "_qwen4_tiled_hc_fused_project", project)
                 baseline = run(x, (branch, weights, x) if combine else None)
             for got, expected in zip(outs[0], baseline if combine else (baseline,), strict = True):
                 _equal(got, expected)
@@ -2323,20 +2322,43 @@ def test_tiled_hc_down_weights_follow_source_replacement():
 def test_fast_qwen4_hc_tiled_route_gates(monkeypatch):
     with pytest.raises(ValueError, match = "at most 8 rows"):
         decode._qwen4_tiled_hc_project(mx.zeros((1, 16, 8192), mx.bfloat16), None, None, None, True, None, 9)
+    with pytest.raises(ValueError, match = "at most 8 rows"):
+        decode._qwen4_tiled_hc_fused_project(mx.zeros((1, 9, 8192), mx.bfloat16), None, None, None, None, None, None, None)
     if not decode.nax.nax_available():
         pytest.skip("requires Metal tensor units")
     mx.random.seed(812)
-    fired, project = [], decode._qwen4_tiled_hc_project
-    monkeypatch.setattr(decode, "_qwen4_tiled_hc_project", lambda *args: fired.append(args[-1]) or project(*args))
+    fired, fused, three = [], decode._qwen4_tiled_hc_fused_project, decode._qwen4_tiled_hc_project
+    monkeypatch.setattr(decode, "_qwen4_tiled_hc_fused_project", lambda x, *args: fired.append(("fused", x.shape[1])) or fused(x, *args))
+    monkeypatch.setattr(decode, "_qwen4_tiled_hc_project", lambda *args: fired.append(("three", args[-1])) or three(*args))
     monkeypatch.setattr(decode, "_QWEN4_FAST_HC_VERDICTS", {})
-    for quant, shapes, tiled in (((8, 64), [(1, n) for n in (2, *range(4, 10))] + [(2, 4)], [4, 5, 6, 7, 8]), ((4, 64), [(1, 6)], [])):
-        module = _stream_read(hidden_size = 2048, lowrank = 256, quant = quant)
+    cases = (
+        (dict(quant = (8, 64)), [(1, n) for n in (2, *range(4, 10))] + [(2, 4)], [("fused", n) for n in range(4, 9)]),
+        (dict(quant = (4, 64)), [(1, 6)], []),
+        (dict(down = (8, 64), up = (8, 64), inject = (4, 64)), [(1, 4)], [("three", 4)]),  # fused injection is 8-bit
+        (dict(quant = (8, 64), lowrank = 384), [(1, 4)], [("three", 4)]),  # 24 tiles split K across streams
+        (dict(quant = (8, 64), norm = mx.float32), [(1, 4)], [("three", 4)]),  # the fused tile reads a bf16 norm
+    )
+    for spec, shapes, routes in cases:
+        module = _stream_read(hidden_size = 2048, **{"lowrank": 256, **{k: v for k, v in spec.items() if k != "norm"}})
+        if "norm" in spec:
+            module.hc_norm.weight = module.hc_norm.weight.astype(spec["norm"])
         fired.clear()
         with decode.fused_qwen4_decode(module, _modules = [("mlp_hyper_connection", module)]):
             run = decode._qwen4_fast_hc_plan(module)
             for batch, rows in shapes:
-                run(mx.random.normal((batch, rows, 8192)).astype(mx.bfloat16), None)
-        assert fired == tiled
+                entered = len(fired)
+                out = run(mx.random.normal((batch, rows, 8192)).astype(mx.bfloat16), None)
+                assert len(fired) == entered or out is not None
+        assert fired == routes
+    # A failed fused probe must not disable the three-launch route for the same shape.
+    monkeypatch.setattr(decode, "_QWEN4_FAST_HC_VERDICTS", {})
+    monkeypatch.setattr(decode, "_qwen4_tiled_hc_fused_project", lambda *args: tuple(v if v is None else v * mx.nan for v in fused(*args)))
+    module = _stream_read(hidden_size = 2048, lowrank = 256, quant = (8, 64))
+    with decode.fused_qwen4_decode(module, _modules = [("mlp_hyper_connection", module)]):
+        run = decode._qwen4_fast_hc_plan(module)
+        for norm, failed in ((mx.bfloat16, True), (mx.float32, False)):  # the norm dtype is read at each launch
+            module.hc_norm.weight = module.hc_norm.weight.astype(norm)
+            assert (run(mx.random.normal((1, 4, 8192)).astype(mx.bfloat16), None) is None) == failed
 
 
 @pytest.mark.parametrize("failure", ["wrong_anchor", "launch", "eval", "stale"])

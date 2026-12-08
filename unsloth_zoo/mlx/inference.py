@@ -2953,10 +2953,192 @@ _QWEN4_TILED_HC_UP_SOURCE = _QWEN4_TILED_HC_SOURCE + """
         const uint row = tid / 4, stream = tid % 4;
         float sum = 0.0f;
         #pragma unroll
-        for (uint h = 0; h < 4; ++h) sum += inj_parts[(row * 4 + h) * 4 + stream];
+        for (uint h = 0; h < PARTS; ++h) sum += inj_parts[(row * PARTS + h) * 4 + stream];
         inject[tid] = bfloat(2.0f / (1.0f + fast::exp(-sum * 0.25f)));
     }
 """
+
+
+# The down tile with the RMS norm, residual fold and injection folded in. Each group of DOWN_SPLITS / 4 simdgroups
+# reads one stream of the folded bf16 residual h: it accumulates sum(h^2) and stages bf16(h * (1 + w)) as the matrix
+# input, so each stream's FP32 partial is scaled by its 1 / rms after the K loop (the matrix input is rounded before
+# that scale; `normed` keeps bf16(h * inv * (1 + w))). Tile t then writes normed, hidden and injection partials for
+# its own K / tiles slice.
+_QWEN4_TILED_HC_NORM_DOWN_SOURCE = """
+    #pragma clang fp contract(off) reassociate(off)
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint tid = thread_index_in_threadgroup;
+    const uint row_in_lane = (lane >> 2 & 4) | (lane >> 1 & 3);
+    const uint col_in_lane = ((lane >> 2 & 2) | (lane & 1)) * 4;
+    const uint rows = active_rows;
+    const uint tile = threadgroup_position_in_grid.x;
+    constexpr uint THREADS = 32 * DOWN_SPLITS, SPS = DOWN_SPLITS / 4, TILES = WIDTH / COLUMNS, SLICE = K / TILES;
+    constexpr uint groups = K / 64, stream_groups = G / 64;
+    const uint stream = sg / SPS;
+    const auto metadata_at = [&](uint j, uint g) { return (tile * groups + g) * COLUMNS + row_in_lane + j * 8; };
+    const auto fold = [&](uint r, uint k) {
+        return FOLD ? bfloat(x[r * K + k] + bfloat(branch[r * G + k % G] * weights[r * 4 + k / G])) : x[r * K + k];
+    };
+
+    // An 8-row fragment holds every active row; the activations are still padded to TILE_ROWS for the up tile.
+    constexpr uint fragment_cols = COLUMNS;
+    constexpr auto descriptor = matmul2d_descriptor(
+        8, fragment_cols, 16, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<descriptor, execution_simdgroup> mm;
+    auto rhs = mm.template get_right_input_cooperative_tensor<bfloat, half, float>();
+    threadgroup bfloat staged[DOWN_SPLITS][8 * 64];
+    threadgroup bfloat* buf = staged[sg];
+    auto lhs = [&](uint k) {
+        return tensor(buf + k, extents<int, 16, 8>{}, array<int, 2>{1, 64});
+    };
+    auto result = mm.template get_destination_cooperative_tensor<decltype(lhs(0)), decltype(rhs), float>();
+    #pragma unroll
+    for (uint i = 0; i < fragment_cols / 2; ++i) result[i] = 0.0f;
+
+    // Lane l stages row l / 8 (+ 4) and K offsets (l % 8) * 8 .. + 8 of each 64-wide group.
+    const uint row_sub = lane / 8, kq = (lane % 8) * 8;
+    bfloat4 xr[2][2], br[2][2], wr[2];
+    float gate[2], squares[2] = {};
+    #pragma unroll
+    for (uint p = 0; p < 2; ++p) {
+        const uint r = row_sub + 4 * p;
+        gate[p] = FOLD && r < rows ? float(weights[r * 4 + stream]) : 0.0f;
+    }
+    const auto load = [&](uint g) {
+        const uint k0 = g * 64 + kq;
+        wr[0] = *(const device bfloat4*)(w + k0);
+        wr[1] = *(const device bfloat4*)(w + k0 + 4);
+        #pragma unroll
+        for (uint p = 0; p < 2; ++p) {
+            const uint r = row_sub + 4 * p;
+            if (r < rows) {
+                xr[p][0] = *(const device bfloat4*)(x + r * K + k0);
+                xr[p][1] = *(const device bfloat4*)(x + r * K + k0 + 4);
+                if (FOLD) {
+                    br[p][0] = *(const device bfloat4*)(branch + r * G + k0 % G);
+                    br[p][1] = *(const device bfloat4*)(branch + r * G + k0 % G + 4);
+                }
+            }
+        }
+    };
+    const uint first_group = stream * stream_groups + sg % SPS;
+    load(first_group);
+    #pragma clang loop unroll(disable)
+    for (uint g = first_group; g < (stream + 1) * stream_groups; g += SPS) {
+        float scale[4], bias[4];
+        #pragma unroll
+        for (uint j = 0; j < fragment_cols / 8; ++j) {
+            const uint offset = metadata_at(j, g);
+            scale[j] = float(scales[offset]);
+            bias[j] = float(biases[offset]);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (uint p = 0; p < 2; ++p) {
+            const uint r = row_sub + 4 * p;
+            bfloat4 out[2] = {bfloat4(0), bfloat4(0)};
+            if (r < rows) {
+                #pragma unroll
+                for (uint h = 0; h < 2; ++h) {
+                    #pragma unroll
+                    for (uint i = 0; i < 4; ++i) {
+                        const float v = float(FOLD ? bfloat(xr[p][h][i] + bfloat(br[p][h][i] * bfloat(gate[p]))) : xr[p][h][i]);
+                        squares[p] = v * v + squares[p];
+                        out[h][i] = bfloat(v * (1.0f + float(wr[h][i])));
+                    }
+                }
+            }
+            *(threadgroup bfloat4*)(buf + r * 64 + kq) = out[0];
+            *(threadgroup bfloat4*)(buf + r * 64 + kq + 4) = out[1];
+        }
+        if (g + SPS < (stream + 1) * stream_groups) load(g + SPS);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (uint k = 0; k < 64; k += 16) {
+            #pragma unroll
+            for (uint j = 0; j < fragment_cols / 8; ++j) {
+                const uchar4 q = as_type<uchar4>(codes[metadata_at(j, g) * 16 + (k + col_in_lane) / 4]);
+                #pragma unroll
+                for (uint i = 0; i < 4; ++i) rhs[4 * j + i] = half(fma(float(q[i]), scale[j], bias[j]));
+            }
+            auto a = lhs(k);
+            mm.run(a, rhs, result);
+        }
+    }
+
+    threadgroup float tile_out[DOWN_SPLITS * COLUMNS * 8];
+    threadgroup float square_parts[DOWN_SPLITS][8];
+    threadgroup float inv[4][8];
+    #pragma unroll
+    for (uint i = 0; i < 8 * fragment_cols / 32; ++i) {
+        const uint e = (i / 4) * 8 + i % 4;
+        const uint row = row_in_lane + 8 * (e >> 2 & 1);
+        const uint col = col_in_lane + 16 * (e >> 3) + (e & 3);
+        if (row < rows && col < COLUMNS) tile_out[(sg * 8 + row) * COLUMNS + col] = result[e];
+    }
+    #pragma unroll
+    for (uint p = 0; p < 2; ++p) {
+        float s = squares[p];
+        #pragma unroll
+        for (ushort d = 1; d < 8; d <<= 1) s += simd_shuffle_xor(s, d);
+        if (lane % 8 == 0) square_parts[sg][row_sub + 4 * p] = s;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 32) {
+        float total = 0.0f;
+        for (uint part = 0; part < SPS; ++part) total += square_parts[tid / 8 * SPS + part][tid % 8];
+        inv[tid / 8][tid % 8] = metal::precise::rsqrt(total * inv_n + eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint i = tid; i < rows * COLUMNS; i += THREADS) {
+        float sum = 0.0f;
+        #pragma unroll
+        for (uint part = 0; part < DOWN_SPLITS; ++part)
+            sum += tile_out[part * 8 * COLUMNS + i] * inv[part / SPS][i / COLUMNS];
+        const float low = float(bfloat(sum)) * 0.25f;
+        activated[i / COLUMNS * WIDTH + tile * COLUMNS + i % COLUMNS] = bfloat(low / (1.0f + fast::exp(-low)));
+    }
+    for (uint i = rows * COLUMNS + tid; i < TILE_ROWS * COLUMNS; i += THREADS)
+        activated[i / COLUMNS * WIDTH + tile * COLUMNS + i % COLUMNS] = bfloat(0);
+
+    threadgroup float dots[DOWN_SPLITS][8 * 4];
+    const uint first = tile * SLICE;
+    for (uint r = 0; r < rows; ++r) {
+        float dot[4] = {};
+        for (uint k = first + tid; k < first + SLICE; k += THREADS) {
+            const bfloat h = fold(r, k);
+            const bfloat nv = bfloat((float(h) * inv[first / G][r]) * (1.0f + float(w[k])));
+            normed[r * K + k] = nv;
+            if (FOLD) hidden[r * K + k] = h;
+            if (INJECT) {
+                const float v = float(nv);
+                #pragma unroll
+                for (uint j = 0; j < 4; ++j) {
+                    const uint g = j * (K / IGS) + k / IGS;
+                    dot[j] += v * fma(float(((const device uint8_t*)wi)[j * K + k]), float(si[g]), float(bi[g]));
+                }
+            }
+        }
+        if (INJECT) {
+            #pragma unroll
+            for (uint j = 0; j < 4; ++j) {
+                const float d = simd_sum(dot[j]);
+                if (lane == 0) dots[sg][r * 4 + j] = d;
+            }
+        }
+    }
+    if (INJECT) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < rows * 4) {
+            float total = 0.0f;
+            for (uint part = 0; part < DOWN_SPLITS; ++part) total += dots[part][tid];
+            inj_parts[(tid / 4 * TILES + tile) * 4 + tid % 4] = total;
+        }
+    }
+"""
+_QWEN4_TILED_HC_FUSED_SPLITS = 16
 
 
 def _qwen4_tiled_hc_kernels():
@@ -2975,7 +3157,13 @@ def _qwen4_tiled_hc_build_kernels():
         name = "unsloth_qwen4_hc_tiled_up", header = header, source = _QWEN4_TILED_HC_UP_SOURCE,
         input_names = [*inputs, "normed", "inj_parts"], output_names = ["mixed", "inject"],
     )
-    return down, up
+    fused = mx.fast.metal_kernel(
+        name = "unsloth_qwen4_hc_tiled_norm_down", header = header, source = _QWEN4_TILED_HC_NORM_DOWN_SOURCE,
+        input_names = ["x", "branch", "weights", "w", "inv_n", "eps", "codes", "scales", "biases",
+                       "wi", "si", "bi", "active_rows"],
+        output_names = ["activated", "normed", "inj_parts", "hidden"],
+    )
+    return down, up, fused
 
 
 def _qwen4_tiled_hc_down_operands(down):
@@ -2994,28 +3182,68 @@ def _qwen4_tiled_hc_down_operands(down):
     return packed
 
 
-def _qwen4_tiled_hc_project(normed, inj_parts, down, up, inject, kernels, rows):
-    if rows > 8:  # `tile_out`, its `sg * 8 + row` store and the `_QWEN4_TILED_HC_DOWN_SOURCE` reduction hold eight rows
-        raise ValueError(f"the tiled Qwen4 HC projection takes at most 8 rows, got {rows}")
-    tiled_down, tiled_up = kernels
-    rank, width = down.weight.shape[0], normed.shape[-1] // 4
-    padded_rows = normed.shape[1]
-    dims = lambda k, n, cols, is_down: [
-        ("K", k), ("WIDTH", n), ("COLUMNS", cols), ("DOWN", is_down), ("TILE_ROWS", padded_rows),
-    ]
-    low_rows = tiled_down(
-        inputs = [normed.reshape(padded_rows, 4 * width), *_qwen4_tiled_hc_down_operands(down), rows],
-        template = dims(4 * width, rank, _QWEN4_TILED_HC_DOWN_COLUMNS, True),
-        grid = (256 * (rank // _QWEN4_TILED_HC_DOWN_COLUMNS), 1, 1), threadgroup = (256, 1, 1),
-        output_shapes = [(padded_rows, rank)], output_dtypes = [mx.bfloat16],
-    )[0]
-    return tiled_up(
+def _qwen4_tiled_hc_up(low_rows, normed, inj_parts, up, inject, kernels, rows, padded_rows, parts):
+    rank, width = low_rows.shape[-1], normed.shape[-1] // 4
+    return kernels[1](
         inputs = [low_rows, up.weight, up.scales, up.biases, rows, normed, inj_parts],
-        template = [*dims(rank, width, 32, False), ("INJECT", inject)],
+        template = [("K", rank), ("WIDTH", width), ("COLUMNS", 32), ("DOWN", False), ("TILE_ROWS", padded_rows),
+                    ("INJECT", inject), ("PARTS", parts)],
         grid = (128 * (width // 32), 1, 1), threadgroup = (128, 1, 1),
         output_shapes = [(1, rows, width), (1, rows, 4) if inject else (1,)],
         output_dtypes = [mx.bfloat16, mx.bfloat16],
     )
+
+
+def _qwen4_tiled_hc_project(normed, inj_parts, down, up, inject, kernels, rows):
+    if rows > 8:  # `tile_out`, its `sg * 8 + row` store and the `_QWEN4_TILED_HC_DOWN_SOURCE` reduction hold eight rows
+        raise ValueError(f"the tiled Qwen4 HC projection takes at most 8 rows, got {rows}")
+    rank, width = down.weight.shape[0], normed.shape[-1] // 4
+    padded_rows = normed.shape[1]
+    low_rows = kernels[0](
+        inputs = [normed.reshape(padded_rows, 4 * width), *_qwen4_tiled_hc_down_operands(down), rows],
+        template = [("K", 4 * width), ("WIDTH", rank), ("COLUMNS", _QWEN4_TILED_HC_DOWN_COLUMNS), ("DOWN", True),
+                    ("TILE_ROWS", padded_rows)],
+        grid = (256 * (rank // _QWEN4_TILED_HC_DOWN_COLUMNS), 1, 1), threadgroup = (256, 1, 1),
+        output_shapes = [(padded_rows, rank)], output_dtypes = [mx.bfloat16],
+    )[0]
+    return _qwen4_tiled_hc_up(low_rows, normed, inj_parts, up, inject, kernels, rows, padded_rows, 4)
+
+
+def _qwen4_tiled_hc_fused_fits(width, rank):
+    """Whether `_qwen4_tiled_hc_fused_project` takes a hidden width and low rank: each tile's K slice must stay inside one stream."""
+    tiles, k = rank // _QWEN4_TILED_HC_DOWN_COLUMNS, 4 * width
+    return rank % _QWEN4_TILED_HC_DOWN_COLUMNS == 0 and k % tiles == 0 and width % (k // tiles) == 0 and width % 256 == 0
+
+
+def _qwen4_tiled_hc_fused_project(x, folded, norm, constants, down, up, injection, kernels):
+    """Norm, residual fold, down projection, up projection and mix for up to 8 tiled rows in two launches.
+
+    `folded` is (branch, weights) or None; `injection` the 8-bit block injection projection or None. Returns the
+    mixed rows, the folded hidden rows (None without `folded`) and the injection gates (None without `injection`).
+    """
+    rows, k = x.size // x.shape[-1], x.shape[-1]
+    if rows > 8:  # the fused tile stages one 8-row fragment
+        raise ValueError(f"the tiled Qwen4 HC projection takes at most 8 rows, got {rows}")
+    rank, width = down.weight.shape[0], k // 4
+    padded_rows, tiles = _qwen4_tiled_hc_padded_rows(rows), rank // _QWEN4_TILED_HC_DOWN_COLUMNS
+    if not _qwen4_tiled_hc_fused_fits(width, rank):
+        raise ValueError(f"a tile's K slice must stay inside one stream, got width {width} and rank {rank}")
+    unused = mx.zeros((8,), mx.bfloat16)
+    branch, weights = folded or (unused, unused)
+    inject = injection is not None
+    wi, si, bi = (injection.weight, injection.scales, injection.biases) if inject else (unused,) * 3
+    low_rows, normed, inj_parts, hidden = kernels[2](
+        inputs = [x, branch, weights, norm, *constants, *_qwen4_tiled_hc_down_operands(down), wi, si, bi, rows],
+        template = [("G", width), ("K", k), ("WIDTH", rank), ("COLUMNS", _QWEN4_TILED_HC_DOWN_COLUMNS), ("TILE_ROWS", padded_rows),
+                    ("DOWN_SPLITS", _QWEN4_TILED_HC_FUSED_SPLITS), ("FOLD", folded is not None), ("INJECT", inject),
+                    ("IGS", injection.group_size if inject else 64)],
+        grid = (32 * _QWEN4_TILED_HC_FUSED_SPLITS * tiles, 1, 1), threadgroup = (32 * _QWEN4_TILED_HC_FUSED_SPLITS, 1, 1),
+        output_shapes = [(padded_rows, rank), (1, rows, k), (rows, tiles, 4) if inject else (1,),
+                         (1, rows, k) if folded is not None else (1,)],
+        output_dtypes = [mx.bfloat16, mx.bfloat16, mx.float32, mx.bfloat16],
+    )
+    mixed, gates = _qwen4_tiled_hc_up(low_rows, normed, inj_parts, up, inject, kernels, rows, padded_rows, tiles)
+    return mixed, hidden if folded is not None else None, gates if inject else None
 
 
 def _qwen4_fast_hc_plan(module):
@@ -3052,6 +3280,7 @@ def _qwen4_fast_hc_plan(module):
     wide = (_qwen4_wide_hc_kernels() if lr % 32 == 0 and 32 * lr + 6144 <= 32768 else None)
     tiled = (_qwen4_tiled_hc_kernels() if wide is not None
              and (down.bits, down.group_size, up.bits, up.group_size) == (8, 64, 8, 64) else None)
+    fused = tiled is not None and _qwen4_tiled_hc_fused_fits(g, lr) and (not inject or projection.bits == 8)
     if not narrow and wide is None:
         return None
     wide_min = _QWEN4_FAST_HC_WIDE_MIN_NAX if nax._nax_gpu() else _QWEN4_FAST_HC_WIDE_MIN_SIMD
@@ -3079,12 +3308,18 @@ def _qwen4_fast_hc_plan(module):
         use_wide = wide is not None and wide_min <= rows <= _QWEN4_FAST_HC_MAX_ROWS
         if not (use_tiled or use_wide) and (not narrow or rows > 9):
             return None
-        verdict_key = (*key, rows, folded is not None, use_wide, use_tiled)
+        n, d, u = module.hc_norm, module.input_mix_weight_down, module.input_mix_weight_up
+        # The fused tile reads the norm weight and folded branch as bf16 vectors.
+        use_fused = (use_tiled and fused and n.weight.dtype == mx.bfloat16
+                     and (folded is None or folded[0].dtype == mx.bfloat16))
+        verdict_key = (*key, rows, folded is not None, use_wide, use_tiled, use_fused)
         if _QWEN4_FAST_HC_VERDICTS.get(verdict_key) is False:
             return None
-        n, d, u = module.hc_norm, module.input_mix_weight_down, module.input_mix_weight_up
         branch, weights, hidden = folded or (unused, unused, x)
-        if use_tiled or use_wide:
+        if use_fused:
+            mixed, h, injection = _qwen4_tiled_hc_fused_project(
+                hidden, folded[:2] if folded else None, n.weight, constants, d, u, projection if inject else None, tiled)
+        elif use_tiled or use_wide:
             norm_inj, up_mat = wide
             padded_rows = _qwen4_tiled_hc_padded_rows(rows) if use_tiled else 0
             bm = 2 if rows > 8 else 1
