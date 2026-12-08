@@ -1314,10 +1314,11 @@ def _topk_forward_matches(function, markers):
 
 
 _TOPK_INDEXER_MARKERS = (
-    "prepare_compression_groups(states, attention_mask, group_size=group_size, tail=tail)",
+    # 5.27 appends `, **kwargs` to both calls; the helpers do not read it.
+    "prepare_compression_groups(states, attention_mask, group_size=group_size, tail=tail",
     "scores = torch.matmul(q.float(), k.transpose(-1, -2).float().unsqueeze(1))",
     "scores = scores.relu().sum(dim=-2) / math.sqrt(self.index_head_dim)",
-    "return select_compression_indices(scores, attention_mask, self.token_budget, group_size=group_size)",
+    "return select_compression_indices(scores, attention_mask, self.token_budget, group_size=group_size",
 )
 _TOPK_ATTENTION_MARKERS = (
     "self.indexer(", "torch.chunk(", "self.head_dim * 2", "self.q_norm(", "self.k_norm(",
