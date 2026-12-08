@@ -161,7 +161,7 @@ class _SoftKLSum(torch.autograd.Function):
             _soft_kl_fwd_kernel[(N,)](
                 student, teacher, loss, lse_x, lse_t, hit,
                 student.stride(0), teacher.stride(0), V,
-                BLOCK = block, num_warps = warps,
+                BLOCK = block, num_warps = warps, enable_fp_fusion = True,
             )
         ctx.save_for_backward(student, teacher, lse_x, lse_t)
         ctx.mark_non_differentiable(hit)
@@ -178,7 +178,7 @@ class _SoftKLSum(torch.autograd.Function):
             _soft_kl_bwd_kernel[(N,)](
                 student, teacher, lse_x, lse_t, grad_loss,
                 student.stride(0), teacher.stride(0), V,
-                BLOCK = block, num_warps = warps,
+                BLOCK = block, num_warps = warps, enable_fp_fusion = True,
             )
         return student, None
 
