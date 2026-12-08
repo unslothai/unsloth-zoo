@@ -375,8 +375,8 @@ def test_fx_tracing_and_compiled_frames_keep_the_eager_activation():
     from torch.fx.experimental.proxy_tensor import make_fx
 
     seen = []
-    make_fx(lambda x: seen.append(moe_utils._proxy_tracing()) or x * 2, tracing_mode = "real")(torch.ones(2))
-    assert seen == [True] and not moe_utils._proxy_tracing()
+    make_fx(lambda x: seen.append(moe_utils._dispatch_mode_active()) or x * 2, tracing_mode = "real")(torch.ones(2))
+    assert seen == [True] and not moe_utils._dispatch_mode_active()
 
 
 def test_in_place_class_patch_from_another_file_is_declined(monkeypatch):
@@ -483,3 +483,61 @@ def test_jit_tracing_keeps_the_eager_activation(monkeypatch):
     x = _gate_up(torch.float32)
     traced = torch.jit.trace(lambda t: moe_utils._apply_own_gate(experts, t), (x,), check_trace = False)
     assert _bits_equal(traced(x), _eager_own_gate(experts, x))
+
+
+def test_selective_checkpoint_keeps_the_eager_activation(monkeypatch):
+    # The cold probes mutate a tensor an aten.mul save policy would cache, failing the recompute.
+    from torch.utils.checkpoint import checkpoint, create_selective_checkpoint_contexts
+
+    patch_inkling2_moe_experts()
+    experts = _experts(True)
+    monkeypatch.setattr(moe_utils._MOE_FUSED_SWIGLU, "fused_swiglu_supported", lambda g: True)
+    monkeypatch.setattr(moe_utils._MOE_FUSED_SWIGLU, "fused_swiglu_self_check", lambda *a: False)
+    moe_utils._INKLING2_PROBE.clear()
+    x = torch.randn(3, 96, requires_grad = True)
+
+    def context():
+        return create_selective_checkpoint_contexts([torch.ops.aten.mul.Tensor])
+
+    y = checkpoint(lambda t: moe_utils._apply_own_gate(experts, t), x, use_reentrant = False, context_fn = context)
+    (g,) = torch.autograd.grad(y.sum(), x)
+    (ge,) = torch.autograd.grad(_eager_own_gate(experts, x).sum(), x)
+    assert _bits_equal(g, ge)
+
+
+def test_backward_traced_by_make_fx_uses_the_reference(monkeypatch):
+    # Forward ran eagerly; make_fx tracing only the backward must not record the raw kernel's empty output.
+    from torch.fx.experimental.proxy_tensor import make_fx
+
+    monkeypatch.setattr(sw, "_fwd_impl", lambda gu, *cfg: sw.moe_swiglu_reference(gu, *cfg).contiguous())
+    monkeypatch.setattr(sw, "_bwd_impl", lambda grad, gu, *cfg: torch.empty_like(gu))
+    x = _gate_up(torch.float32, rows = 4).requires_grad_()
+    y = sw._FusedSwiGLU.apply(x, sw.ACT_INKLING_SOFTCAP, False, GATE_CAP, UP_CAP, True)
+    grad = torch.randn(y.shape)
+    gm = make_fx(lambda g: torch.autograd.grad(y, x, g, retain_graph = True)[0])(grad)
+    want = sw.moe_swiglu_backward_reference(grad, x.detach(), sw.ACT_INKLING_SOFTCAP, False, GATE_CAP, UP_CAP)
+    assert _bits_equal(gm(grad), want)
+
+
+def test_interleaved_backward_reference_zero_sign_matches_eager():
+    x = torch.tensor([[0.25, 0.25]], dtype = torch.float16, requires_grad = True)
+    grad = torch.tensor([[-(2.0 ** -24)]], dtype = torch.float16)
+    gate, up = x[..., ::2].float(), x[..., 1::2].float()
+    y = (torch.tanh(gate / GATE_CAP) * GATE_CAP * torch.sigmoid(gate) * (torch.tanh(up / UP_CAP) * UP_CAP)).half()
+    (ge,) = torch.autograd.grad(y, x, grad)
+    got = sw.moe_swiglu_backward_reference(grad, x.detach(), sw.ACT_INKLING_SOFTCAP, True, GATE_CAP, UP_CAP)
+    assert _bits_equal(got, ge)
+
+
+@cuda
+def test_lazily_negated_grad_keeps_its_sign():
+    patch_inkling2_moe_experts()
+    experts = _experts(True).cuda()
+    x = _gate_up(torch.float16, device = "cuda").requires_grad_()
+    grad = torch._neg_view(torch.randn(x.shape[0], x.shape[1] // 2, device = "cuda").half())
+    assert grad.is_neg()
+    calls = sw.FUSED_SWIGLU_CALLS[1]
+    (g,) = torch.autograd.grad(moe_utils._apply_own_gate(experts, x), x, grad)
+    assert sw.FUSED_SWIGLU_CALLS[1] == calls + 1
+    (ge,) = torch.autograd.grad(_eager_own_gate(experts, x), x, grad.resolve_neg())
+    assert _bits_equal(g, ge)

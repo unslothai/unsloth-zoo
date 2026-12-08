@@ -174,12 +174,12 @@ def _inkling_softcap_backward_reference(grad, gate_up, interleaved, gate_cap, up
     d_sg = d_p * a
     d_gate = torch.ops.aten.tanh_backward(d_a * gate_cap, tg) / gate_cap + torch.ops.aten.sigmoid_backward(d_sg, sg)
     d_up = torch.ops.aten.tanh_backward(d_b * up_cap, tu) / up_cap
+    dtype = gate_up.dtype
     if interleaved:
-        d = torch.stack((d_gate, d_up), dim = -1).flatten(-2)
-        d = d + torch.zeros((), dtype = d.dtype, device = d.device)
-    else:
-        d = torch.cat((d_gate, d_up), dim = -1)
-    return d.to(gate_up.dtype)
+        # Eager casts each slice's grad, then sums the two strided scatters: -0.0 + 0.0 is +0.0.
+        d = torch.stack((d_gate.to(dtype), d_up.to(dtype)), dim = -1).flatten(-2)
+        return d + torch.zeros((), dtype = dtype, device = d.device)
+    return torch.cat((d_gate, d_up), dim = -1).to(dtype)
 
 
 def moe_swiglu_backward_reference(grad, gate_up, act = ACT_SILU, interleaved = False, alpha = 1.702, limit = 7.0, eager_rounding = True):
@@ -428,8 +428,8 @@ def _launch_bwd(grad, gate_up, act, interleaved, alpha, limit, eager_rounding):
     M = gu.shape[0]
     if M == 0 or N == 0:
         return d_gate_up
-    if grad.dtype != gate_up.dtype:
-        grad = grad.to(gate_up.dtype)
+    # resolve_neg: Triton reads raw memory, so a lazily negated grad (neg bit set) would lose its sign.
+    grad = grad.to(gate_up.dtype).resolve_neg()
     dy = _as_2d(grad, N)
     dgu = d_gate_up.view(M, two_i)
     g_max, u_max, u_min = _clamp_grad_boundaries()
@@ -492,7 +492,11 @@ class _FusedSwiGLU(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad):
         (gate_up,) = ctx.saved_tensors
-        if torch.is_grad_enabled() or _functorch_active(grad):  # create_graph / batched grads: PyTorch replay
+        # create_graph; for Inkling also batched grads (a pointerless BatchedTensor) and dispatch modes (make_fx would
+        # record the empty output, not the raw Triton write): PyTorch replay.
+        if torch.is_grad_enabled() or (
+            ctx.cfg[0] == ACT_INKLING_SOFTCAP and (_functorch_active(grad) or torch._C._len_torch_dispatch_stack() > 0)
+        ):
             d = moe_swiglu_backward_reference(grad, gate_up, *ctx.cfg)
         else:
             d = _bwd_impl(grad, gate_up, *ctx.cfg)

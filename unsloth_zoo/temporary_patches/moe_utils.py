@@ -6329,13 +6329,9 @@ def _cache_delegate(cls):
     return getattr(sys.modules.get(cls.__module__), f"{cls.__name__}_forward", None)
 
 
-def _proxy_tracing() -> bool:
-    # make_fx records torch.empty but not the raw Triton write.
-    try:
-        from torch.fx.experimental.proxy_tensor import get_proxy_mode
-    except Exception:
-        return False
-    return get_proxy_mode() is not None
+def _dispatch_mode_active() -> bool:
+    # make_fx / FakeTensor / selective checkpoint modes: they see neither the raw Triton write nor the probes' mutations.
+    return torch._C._len_torch_dispatch_stack() > 0
 
 
 def _autodiff_transform_active() -> bool:
@@ -6396,8 +6392,8 @@ def _fused_inkling2_softcap_gate(module, gate_up):
         return None
     if _sw is None or not hasattr(_sw, "ACT_INKLING_SOFTCAP") or not _sw.fused_swiglu_supported(gate_up):
         return None
-    # Eager frames only: compiled frames, JIT / FX tracing and torch.func / forward AD keep the stock activation.
-    if torch.compiler.is_compiling() or torch.jit.is_tracing() or _autodiff_transform_active() or _proxy_tracing():
+    # Eager frames only: compiled frames, JIT tracing, dispatch modes and torch.func / forward AD keep the stock activation.
+    if torch.compiler.is_compiling() or torch.jit.is_tracing() or _autodiff_transform_active() or _dispatch_mode_active():
         return None
     caps = _inkling2_softcap_caps(module)
     if caps is None:
