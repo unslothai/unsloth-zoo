@@ -19364,6 +19364,8 @@ def save_merged_model(model, tokenizer, path, dequantize=False,
     from mlx.utils import tree_unflatten
 
     refuse_released_vision(model, "saving")
+    if (repack := sys.modules.get(f"{__package__}.repack")) is not None:
+        repack.restore_model(model)   # Fast Verify layouts are not a checkpoint format
     path = Path(path)
     path.mkdir(parents=True, exist_ok=True)
     restore_after_save = None

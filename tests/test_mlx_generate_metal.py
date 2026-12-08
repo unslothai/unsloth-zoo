@@ -1,7 +1,9 @@
 import contextlib
 from contextvars import ContextVar
 import re
+import sys
 import types
+from unittest.mock import patch
 
 import pytest
 try:
@@ -1737,12 +1739,12 @@ def test_lane_qmm_rows_do_not_depend_on_the_call_and_stay_within_fp32_reordering
                 assert built[seen:] and not any("_twogroups_" in name for name in built[seen:]), built[seen:]
                 assert mx.array_equal(mx.view(one, mx.uint16), mx.view(two, mx.uint16)).item(), (N, M, groups)
         for start, M in ((0, 1), (3, 1), (5, 6), (9, 16), (0, 17), (15, 17), (31, 1)):
-            seen, launched = len(built), len(lane_metal_launches)
+            launched = len(lane_metal_launches)
             part = matmul.lane_qmm(x[start:start + M], w, scales, biases, group_size, bits)
             assert mx.array_equal(mx.view(part, mx.uint16), mx.view(full[start:start + M], mx.uint16)).item(), (N, start, M)
-            if group_size == 32 and bits in (3, 5, 6) and M == 6:
-                assert any("_pairs32_" in name for name in built[seen:]) == (not nax.nax_available())
-                if N == 192 and not nax.nax_available():
+            if group_size == 32 and bits in (3, 5, 6) and M in (6, 16, 17):
+                assert any("_pairs32_" in name for name, _, _ in lane_metal_launches[launched:]) == (M <= 16 and not nax.nax_available())
+                if N == 192 and M <= 16 and not nax.nax_available():
                     assert [grid[1] for _, grid, _ in lane_metal_launches[launched:]] == [N // 32]
         with mx.stream(mx.cpu):
             weight = mx.dequantize(w, scales.astype(mx.float32), biases.astype(mx.float32), group_size = group_size,
@@ -1775,7 +1777,7 @@ def test_staged_affine_lane_keeps_each_rows_bits(monkeypatch, bits, N, K, group_
     order = [(7 * i + 5) % 32 for i in range(32)]
     full = lane(x)
     for m in range(1, 33):
-        assert matmul.lane_qmm_geometry(m, N, K, group_size, bits = bits, dtype = dtype)[1] == "codes"
+        assert matmul.lane_qmm_geometry(m, N, K, group_size, bits = bits, dtype = dtype, packed = False)[1] == "codes"
         part = lane(mx.contiguous(x[order[:m]]))
         assert mx.array_equal(part.view(mx.uint32), full[order[:m]].view(mx.uint32)).item(), m
     other = tuple(mx.contiguous(mx.concatenate((a, a[:32]))[::-1]) for a in w)
@@ -1805,7 +1807,7 @@ def test_fast_verify_stages_deep_code_lanes(monkeypatch, bits):
     from unsloth_zoo.mlx import inference, matmul
     n, k, dtype = 2048, 4096, mx.bfloat16
     geometry = lambda m, columns = n, inner = k: matmul.lane_qmm_geometry(
-        m, columns, inner, 64, bits = bits, dtype = dtype)[1]
+        m, columns, inner, 64, bits = bits, dtype = dtype, packed = False)[1]
     assert geometry(16) == "simd"
     weights = tuple(_quantized(n, k, 64, dtype, bits, seed = seed) for seed in (bits, bits + 1))
     x = mx.random.normal((16, k), key = mx.random.key(126)).astype(dtype)
@@ -1860,7 +1862,8 @@ def test_fast_lane_reader_is_scoped_to_speculative_verify():
 
 
 @apple_gpu_only
-def test_tree_probe_rejects_corrupted_logits():
+@pytest.mark.parametrize("held", [True, False])
+def test_tree_probe_rejects_corrupted_logits(held):
     from unsloth_zoo.mlx import inference
     pending, width = 42, 16
     split = width // 2 + 1
@@ -1870,19 +1873,26 @@ def test_tree_probe_rejects_corrupted_logits():
         call = ("fork" if tree.back[split].item() == 0 else "chain") if tree is not None else (
             "straight" if tokens[0, 1].item() == pending + 1 else "branch")
         offset = mx.where(tokens == pending + split - 1, 0, tokens - pending)
-        logits = mx.stack((mx.where(offset == split + 1, 100, 1 + offset / 128), mx.full(tokens.shape, 0.5)), axis = -1)
+        values = mx.where(offset == split + 1, 100, 1 + offset / 128)[..., None]
+        logits = mx.where(mx.arange(32) == tokens[..., None] % 32, 200, values)   # each token its own winner
         if call == damaged:
-            if kind == "swap":
-                logits[0, row] = logits[0, row, ::-1]
-            else:
+            if kind == "dtype":
                 logits = logits.view(mx.int32)
+            elif kind == "order":
+                logits = mx.roll(logits, 1, axis = 1)
+            else:
+                logits[0, row] = logits[0, row, ::-1] if kind == "swap" else logits[0, row] * 1.01
         return logits, None, types.SimpleNamespace(abort = lambda: None)
 
-    engine = types.SimpleNamespace(_rows = [types.SimpleNamespace(pending = pending)], _stream = mx.default_stream(mx.gpu), _verify = verify)
+    lm = nn.Module()
+    if held:
+        lm.__dict__.update(_unsloth_invariant_attention = 1, _unsloth_invariant_bindings = [])
+    engine = types.SimpleNamespace(lm = lm, _rows = [types.SimpleNamespace(pending = pending)], _stream = mx.default_stream(mx.gpu), _verify = verify)
     for damaged, row in (("", 0), ("straight", 1), ("chain", 1), ("fork", 0), ("fork", split - 1),
                          ("fork", split), ("branch", 1), ("fork", width - 1), ("branch", width - split)):
-        for kind in ("swap", "dtype"):
-            assert inference.tree_verify_matches(engine, width) == (not damaged), (damaged, row, kind)
+        for kind in ("swap", "dtype", "drift", "order"):
+            rounds = kind == "drift" and not held   # off the invariant hold, a row may round keeping its argmax
+            assert inference.tree_verify_matches(engine, width) == (not damaged or rounds), (damaged, row, kind)
 
 
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
@@ -2163,11 +2173,11 @@ def test_dense_simd_normalization_publishes_lane_operands_for_its_output(monkeyp
     simd = matmul._lane_simd_dense
     monkeypatch.setattr(matmul, "_lane_simd_dense", lambda *a, **kw: calls.append(kw) or simd(*a, **kw))
     other = 128 if group_size == 64 else 64
-    with inference._dense_simd_normalized(norm, x, residual, group_size = other) as (_, normalized):
+    with inference._dense_simd_normalized(norm, x, residual, layout = (other, 4)) as (_, normalized):
         if width % other == 0:
             got = inference._lane_projections(ps, normalized, bindings)
             assert not calls and _same_bits([got[i] for i in got], [reference[i] for i in got])
-    with inference._dense_simd_normalized(norm, x, residual, group_size = group_size) as (skip, normalized):
+    with inference._dense_simd_normalized(norm, x, residual, layout = (group_size, 4)) as (skip, normalized):
         assert _same_bits((skip, normalized), (merged, expected))
         got = inference._lane_projections(ps, normalized, bindings)
         # Only one K split shares a table launch: the split orders each output's sums.
@@ -2181,7 +2191,7 @@ def test_dense_simd_normalization_publishes_lane_operands_for_its_output(monkeyp
         raw = mx.random.normal((1, max(rows, 5), min(width, 4096)), key = mx.random.key(14)).astype(x.dtype)
         previous = inference._lane_rows(p, raw, bindings)
         monkeypatch.setattr(inference._VERIFY_STATE, "lane", True, raising = False)
-        assert _same_bits([inference._verify_lane(p, raw, bindings)], [previous]) and len(calls) == shared + 1 and not calls[-1]
+        assert _same_bits([inference._verify_lane(p, raw, bindings)], [previous]) and calls[shared:] == [dict(bits=4, operands=None)]
     assert getattr(inference._VERIFY_STATE, "dense_simd_norm", None) is None
     def native_only(activation, extra):
         with inference._dense_simd_normalized(norm, activation, extra) as (skip, normalized):
@@ -2235,6 +2245,55 @@ def test_dense_simd_swiglu_down_rounds_before_adding_residual(monkeypatch, width
     monkeypatch.setattr(inference, "_dense_simd_down",
                         lambda *a, **kw: down(*a, **kw) + (kw["bits"] == bits and a[3][1].shape[-1] == probed))
     pytest.raises(AssertionError, inference.probe_dense_simd_tables)
+
+
+@apple_gpu_only
+@pytest.mark.parametrize("readers, post, down, launches", [   # launches: (on the table, dense without one)
+    ([(4, 64, 1024), (5, 64, 512), (5, 64, 48)], (4, 64), 5, (1, 0)),   # a lone 4-bit reader of a layer whose down is not
+    ([(3, 64, 512), (3, 64, 48), (3, 64, 48)], (3, 64), 3, (1, 0)),
+    ([(2, 64, 512), (4, 64, 256)], (2, 128), 2, (1, 1)),   # paired at 2 and 4 bits hold different runs
+    ([(4, 64, 512), (2, 64, 256)], (2, 128), 2, (1, 0)),
+    ([(5, 32, 512), (6, 32, 256), (2, 32, 48)], (6, 32), 8, (2, 0))])
+def test_dense_simd_norm_tables_follow_their_widest_readers(monkeypatch, readers, post, down, launches, lane_metal_launches):
+    from unsloth_zoo.mlx import inference as inf, matmul
+    monkeypatch.setattr(inf.nax, "nax_available", lambda: False)
+    width, bindings = 2048, inf._resolved_bindings(inf._NAX_QMM_CONTRACT)
+    def lane(bits, group_size, n, k = width):
+        p = nn.QuantizedLinear(k, n, False, group_size, bits).eval()
+        p.__class__, p._unsloth_lane_qmm = inf._lane_module_class(nn.QuantizedLinear), True
+        return p
+    layout = lambda p: (p.group_size, inf._dense_simd_half(p.group_size, p.bits))
+    norm, layer, layer.linear_attn, layer.mlp, layer.is_linear = nn.RMSNorm(width), nn.Module(), nn.Module(), nn.Module(), True
+    norm.weight = mx.random.normal((width,), key = mx.random.key(3)).astype(mx.bfloat16)
+    x, residual = mx.random.normal((2, 1, 7, width), key = mx.random.key(5)).astype(mx.bfloat16)
+    ps = [lane(*reader) for reader in readers]
+    dict.update(layer.linear_attn, zip(inf._DENSE_NORM_READERS["linear_attn"], ps))
+    post = layer.mlp.gate_proj = layer.mlp.up_proj = lane(*post, 512)
+    layer.mlp.down_proj = lane(down, 128, width, 512)
+    layer.eval().set_dtype(mx.bfloat16)
+    *reference, residual_ref = [inf._lane_rows(p, norm(x + residual if p is post else x), bindings) for p in (*ps, post)]
+    inf._lane_rows(layer.mlp.down_proj, x[..., :512], bindings)
+    monkeypatch.setattr(inf, "_VERIFY_STATE", types.SimpleNamespace(serving = True, lane = True))
+    tables = inf._dense_simd_fits(layer, x)
+    monkeypatch.setattr(inf, "_dense_simd_tables_available", lambda gs: gs != 128)
+    refused = inf._dense_simd_fits(layer, x)
+    assert tables == (layout(ps[0]), layout(post), 128) and refused == (layout(ps[0]), None if post.group_size == 128 else layout(post), None)
+    args = layer.mlp.down_proj, x[..., :512], residual[..., :512], x, bindings
+    seen = len(lane_metal_launches)
+    assert tables.swiglu_down(*args) is not None and refused.swiglu_down(*args) is None
+    assert sum("_residual_" in name for name, _, _ in lane_metal_launches[seen:]) == 1
+    calls, simd, lane_rows = [], matmul._lane_simd_dense, inf._lane_rows
+    monkeypatch.setattr(matmul, "_lane_simd_dense", lambda *a, **kw: calls.append(kw["operands"] is not None) or simd(*a, **kw))
+    monkeypatch.setattr(inf, "_lane_rows", lambda p, *a, **kw: pytest.fail("table result discarded")
+                        if p is post or any(p is q for q in ps if layout(q) == tables[0]) else lane_rows(p, *a, **kw))
+    with inf._dense_simd_normalized(norm, x, layout = tables[0]) as (_, y):
+        got = inf._lane_projections(ps, y, bindings)
+        assert _same_bits([got[i] if i in got else inf._verify_lane(p, y, bindings) for i, p in enumerate(ps)], reference)
+    assert (calls.count(True), calls.count(False)) == launches
+    with inf._dense_simd_normalized(norm, x, residual, layout = tables[1]) as (_, y):
+        assert _same_bits([inf._verify_lane(post, y, bindings)], [residual_ref]) and calls[-1]
+    monkeypatch.setattr(inf.nax, "nax_available", lambda: True)
+    assert inf._dense_simd_fits(layer, x) is None   # NAX tables follow a 4-bit down projection only
 
 
 @apple_gpu_only
@@ -2330,8 +2389,9 @@ def test_lane_norm_operands_match_stock_and_feed_verify_readers(monkeypatch, spl
 
 
 @nax_only
-@pytest.mark.parametrize("width", [640, 2048, 4096])
-def test_lane_residual_norm_matches_rounded_sum(width):
+@pytest.mark.parametrize("width", [640, 2048, 4096, 5120, 8192])
+@pytest.mark.parametrize("gs", [32, 64, 128])
+def test_lane_residual_norm_matches_rounded_sum(width, gs):
     from unittest.mock import patch
     from unsloth_zoo.mlx import inference, matmul
     norm = nn.RMSNorm(width)
@@ -2342,15 +2402,25 @@ def test_lane_residual_norm_matches_rounded_sum(width):
         expected, reference = norm(rounded), ()
         if rounded.dtype == mx.bfloat16:
             flat = expected.reshape(-1, width)
-            sums = matmul._lane_sums_launch(flat.shape[0], width, 64, flat.dtype, True)(inputs = [flat])
+            sums = matmul._lane_sums_launch(flat.shape[0], width, gs, flat.dtype, True)(inputs = [flat])
             reference = (*sums, matmul._lane_tensor_x(flat, 8))
         with (patch.object(inference, "_lane_norm_launch", wraps = inference._lane_norm_launch) as launch,
-              inference._lane_residual_normalized(norm, x, skip) as (merged, result)):
+              inference._lane_residual_normalized(norm, x, skip, gs) as (merged, result)):
             operands = inference._lane_norm_operands(result) or ()
             assert len(operands) == len(reference) and _same_bits(operands, reference)
             assert _same_bits([merged, result], [rounded, expected])
         if skip is res:
-            launch.assert_called_once_with(x.shape[1], width, True, True)
+            with inference._lane_normalized(norm, x, group_size = gs) as y:
+                flat, prepared = y.reshape(-1, width), inference._lane_norm_operands(y)
+                assert _same_bits([y], [norm(x)])
+                for bits in (4, 5):
+                    with patch.object(matmul, "_lane_sums_launch", side_effect = AssertionError):
+                        _, kept = matmul._lane_tensor_inputs(flat, gs, bits, "codes_guarded", prepared)
+                        assert kept[0] is prepared[0]
+                other = 64 if gs != 64 else 128
+                _, recomputed = matmul._lane_tensor_inputs(flat, other, 5, "codes_guarded", prepared)
+                assert recomputed[0].shape == (flat.shape[0], width // other)
+            launch.assert_called_once_with(x.shape[1], width, True, True, gs)
         else:
             launch.assert_not_called()
 
@@ -3234,8 +3304,8 @@ def test_nax_int8_prefill_routes_dense_and_expert_calls_from_their_row_minimum(m
     calls = []
     for name in ("int8_qmm", "int8_gather_qmm"):
         kernel = getattr(nax, name)
-        monkeypatch.setattr(nax, name, lambda *a, kernel = kernel, name = name: calls.append(
-            ("gather" if "gather" in name else "dense", a[0].shape[0], a[1].shape[-2])) or kernel(*a))
+        monkeypatch.setattr(nax, name, lambda *a, kernel = kernel, name = name, **kw: calls.append(
+            ("gather" if "gather" in name else "dense", a[0].shape[0], a[1].shape[-2])) or kernel(*a, **kw))
     monkeypatch.setattr(nax, "nax_available", lambda: True)
     monkeypatch.setattr(nax, "kernel_probe_passed", lambda *args: True)
     _int8_prefill_dense_from_64_rows(monkeypatch)
@@ -3293,7 +3363,7 @@ def test_nax_int8_prefill_packs_moe_gate_and_up_in_either_scope_order(monkeypatc
     model = _QuantizedMoE()
     calls = []
     kernel = nax.int8_gather_qmm
-    monkeypatch.setattr(nax, "int8_gather_qmm", lambda *a: calls.append(a[0].shape[0]) or kernel(*a))
+    monkeypatch.setattr(nax, "int8_gather_qmm", lambda *a, **kw: calls.append(a[0].shape[0]) or kernel(*a, **kw))
     monkeypatch.setattr(nax, "nax_available", lambda: True)
     monkeypatch.setattr(nax, "kernel_probe_passed", lambda *args: True)
     # Per-token rows only: the gate and up projections route once packed.
@@ -3361,7 +3431,7 @@ def test_nax_int8_prefill_first_use_check_rejects_a_wrong_kernel(monkeypatch):
 
     model = _QuantizedMoE()
     kernel = nax.int8_qmm
-    monkeypatch.setattr(nax, "int8_qmm", lambda *args: kernel(*args) * 1.05)
+    monkeypatch.setattr(nax, "int8_qmm", lambda *args, **kw: kernel(*args, **kw) * 1.05)
     monkeypatch.setattr(nax, "nax_available", lambda: True)
     monkeypatch.setattr(nax, "kernel_probe_passed", lambda *args: True)
     _int8_prefill_dense_from_64_rows(monkeypatch)
@@ -3540,6 +3610,13 @@ def test_nax_sorted_gather_stays_off_unmeasured_widths(monkeypatch):
 def test_nax_int8_prefill_probes_gate_their_own_route(monkeypatch):
     from unsloth_zoo.mlx import inference, nax
 
+    def probe_kernel(group_size, bits, _gather):
+        return lambda x, w, scales, biases, *indices: (
+            nax._stock_qmm(x, w, scales, biases, group_size, bits, *indices), (mx.array(len(indices) != rejected),))
+    for rejected in range(3):
+        with patch.object(nax, "_differentiable_qmm", probe_kernel), pytest.raises(AssertionError, match="launch declined"):
+            nax.probe_int8_qmm()
+
     model = _QuantizedMoE()
     monkeypatch.setattr(nax, "nax_available", lambda: True)
     monkeypatch.setattr(nax, "_gpu_generation", lambda: 17)
@@ -3694,12 +3771,12 @@ def test_generation_mode_discovers_fusion_modules_once_per_entry(monkeypatch):
 
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
 @pytest.mark.parametrize("group_size", [32, 64, 128])
-@pytest.mark.parametrize("bits", [4, 5, 6, 8])
+@pytest.mark.parametrize("bits", [2, 3, 4, 5, 6, 8])
 @metal_only
 def test_qmv_rows_gives_each_row_its_one_row_stock_bits(bits, group_size, dtype):
     from unsloth_zoo.mlx import matmul
 
-    K = 3 * (512 if bits in (4, 5) else 256)  # three of qmv_fast's K steps
+    K = 3 * (512 if bits in (2, 3, 4, 5) else 256)  # three of qmv_fast's K steps
     # 520 and 544 outputs launch two and eight simdgroups per threadgroup (staged: two and four).
     for N in (520, 544):
         w, scales, biases = _quantized(N, K, group_size, dtype, bits, seed = group_size)
@@ -3712,10 +3789,10 @@ def test_qmv_rows_gives_each_row_its_one_row_stock_bits(bits, group_size, dtype)
                 y = matmul.qmv_rows(x, w, scales, biases, group_size, bits, *matmul.qmv_rows_args(x, bits, kind))
                 assert mx.array_equal(mx.view(y, mx.uint16), mx.view(alone, mx.uint16)).item(), (N, M, kind)
     for args in ((520, 768, 64, 6, "affine"), (8, 256, 32, 8, "affine"), (520, 1024, 32, 4, "affine"),
-                 (520, 512, 128, 5, "affine")):
+                 (520, 512, 128, 5, "affine"), (520, 1024, 64, 3, "affine")):
         assert matmul.qmv_rows_supported(*args)
     for args in ((516, 768, 64, 6, "affine"), (520, 640, 64, 6, "affine"), (520, 768, 64, 4, "affine"),
-                 (520, 768, 16, 6, "affine"), (520, 1024, 64, 3, "affine"), (520, 768, 64, 8, "mxfp8")):
+                 (520, 768, 16, 6, "affine"), (520, 768, 64, 3, "affine"), (520, 768, 64, 8, "mxfp8")):
         assert not matmul.qmv_rows_supported(*args)
 
 
@@ -3768,3 +3845,1418 @@ def test_g32_lane_readers_check_first_use_independently(monkeypatch, rejected):
     p.set_dtype(mx.bfloat16)
     result = [inference._nax_small_m_qmm(p, mx.ones((m, 2048), mx.bfloat16), (), inference._LANE_QMM_ROUTE, (1, 7)) for m in (1, 5, 4, 7)]
     assert [y is not None for y in result] == [rejected == 5, rejected == 1] * 2
+
+
+
+
+if _HAS_REAL_MLX:
+    from unsloth_zoo.mlx import generate, inference, loader, matmul, nax, repack
+
+
+def _stub_warm(monkeypatch, model):
+    model.generate = lambda *a, **k: None
+    monkeypatch.setattr(inference, "inference_scopes", lambda *a, **k: contextlib.nullcontext())
+    for name in ("_warm_qmv_rows", "_warm_verify_moe", "_warm_verify_gdn"):
+        monkeypatch.setattr(inference, name, lambda model, **_: None)
+
+
+def _qlinear(k, n, *, bias = False, bits = 4, group_size = 64, dtype = mx.bfloat16, freeze = False):
+    p = nn.QuantizedLinear(k, n, bias = bias, group_size = group_size, bits = bits)
+    p.set_dtype(dtype)
+    return p.eval().freeze() if freeze else p.eval()
+
+
+@metal_only
+def test_warm_inference_and_target_packable_gate_on_fast_verify_decision(monkeypatch):
+    monkeypatch.delenv("UNSLOTH_MLX_FAST_VERIFY", raising = False)
+    monkeypatch.setattr(nax, "nax_available", lambda: True)
+    monkeypatch.setattr(inference, "_lane_kernel_on", lambda: True)
+    monkeypatch.setattr("unsloth_zoo.mlx.speculative.warm_speculative_rounds", lambda model: None)
+    model, seen = nn.Module().eval(), []
+    real_repack = repack.repack_target
+    _stub_warm(monkeypatch, model)
+    for speculates in (False, True):
+        order = []
+        model._unsloth_speculates = speculates
+        def check_generate(*a, **k):
+            assert order == [model]   # packing runs before the first generation
+        model.generate = check_generate
+        monkeypatch.setattr(repack, "repack_target", order.append)
+        inference.warm_inference(model, int8_prefill = True, fast_verify = True)
+    model.generate = lambda *a, **k: None
+    monkeypatch.setattr(repack, "repack_target", lambda target: seen.append(repack._target_repackable(target)))
+    assert not repack._target_repackable(model) and [inference.warm_inference(model, fast_verify = fv) for fv in (None, False)] == [None, None]
+    monkeypatch.setenv("UNSLOTH_MLX_FAST_VERIFY", "1")
+    assert repack._target_repackable(model) and inference.warm_inference(model, fast_verify = False) is None and seen == []
+    monkeypatch.delenv("UNSLOTH_MLX_FAST_VERIFY", raising = False)
+    inference.warm_inference(model, fast_verify = True)
+    assert seen == [True] and not repack._target_repackable(model) and inference.pin_fast_verify(model, True) and seen == [True, True]
+    cov = []
+    monkeypatch.setattr(repack, "repack_target", real_repack)
+    monkeypatch.setattr(inference, "_lane_coverage", lambda m, *a: cov.append(m) or (None, None, [m], []))
+    loaded = nn.Module().eval()
+    loaded.generate = lambda *a, **k: None
+    assert inference.pin_fast_verify(loaded, True)
+    inference.warm_inference(loaded)
+    assert len(cov) == 1
+
+
+@nax_only
+@pytest.mark.parametrize("int8_prefill", [False, True])
+def test_warm_inference_packs_inside_prefill_scopes(monkeypatch, int8_prefill):
+    monkeypatch.setattr(repack, "_calibrate_tile", lambda *args, **kwargs: 0)
+    monkeypatch.setattr(repack, "cached", lambda key, run, *args: run())
+    monkeypatch.setattr(repack, "worth_repacking", lambda *_: True)
+    model = nn.Module()
+    model.model, layer = nn.Module(), nn.Module()
+    layer.mlp = nn.Module()
+    layer.mlp.up_proj = nn.QuantizedLinear(1024, 4096, group_size = 64, bits = 4)
+    layer.mlp.gate_proj = nn.QuantizedLinear(1024, 4096, group_size = 64, bits = 4)
+    model.model.layers = [layer]
+    model.set_dtype(mx.bfloat16)
+    model.eval().freeze()
+    p = layer.mlp.up_proj
+    monkeypatch.setattr(inference, "_lane_coverage", lambda *a: (None, None, [model], [p]))
+    x = mx.random.normal((1, 17 if int8_prefill else 8, 1024), key = mx.random.key(3)).astype(mx.bfloat16)
+    def generate(*args, **kwargs):
+        assert layer.mlp.up_proj is p and isinstance(p, repack.RepackedLinear)
+        assert vars(p).get("_unsloth_repacked_nax_call") is scoped_call
+        assert getattr(p, "_unsloth_nax_int8_prefill_rows", 0) == (17 if int8_prefill else 0)
+        assert _same_bits([p(x)], [expected])
+    model.generate = generate
+    with inference.nax_quantized_linear(model, int8_prefill), inference.ane_prefill_mlp(model, False):
+        assert (type(p) is not nn.QuantizedLinear) is int8_prefill
+        scoped_call = type(p).__call__ if int8_prefill else None
+        fields = ("weight", "scales", "biases")
+        held = [sys.getrefcount(p[f]) for f in fields]
+        expected = p(x)
+        mx.eval(expected)
+        assert [sys.getrefcount(p[f]) for f in fields] == held   # ready entries never pin weights, which packing needs
+        p.update({f: mx.array(p[f]) for f in fields})   # same-signature replacements refresh the entry
+        assert _same_bits([p(x)], [expected])
+        p.scales += mx.array(0, mx.float32)   # in place: identity holds, the layout does not
+        assert p(x).dtype == mx.float32
+        p.scales = p.scales.astype(mx.bfloat16)
+        with inference.nax_quantized_linear(model, not int8_prefill):
+            inference.warm_inference(model, int8_prefill = int8_prefill, fast_verify = True)
+        generate()
+    assert isinstance(p, repack.RepackedLinear) and "_unsloth_repacked_nax_call" not in vars(p)
+    assert "_unsloth_nax_int8_prefill_rows" not in vars(p) and "_unsloth_nax_qmm_rows" not in p and type(layer.mlp.gate_proj) is nn.QuantizedLinear
+
+
+@pytest.mark.parametrize("dtype,tiny,bounded", [
+    (mx.float16, False, False), (mx.bfloat16, False, True), (mx.bfloat16, True, True), (mx.bfloat16, True, False),
+])
+@nax_only
+def test_repacked_int8_prefill_retries_with_original_cache(dtype, tiny, bounded, monkeypatch):
+    from mlx_vlm.generate.ar import PromptProcessingBatch
+    from mlx_vlm.models.cache import ArraysCache, BatchKVCache
+    k = 1024
+    shape = (k, k // 64)
+    bias = 2.0 ** 33 if tiny and not bounded else 1
+    stock = (mx.zeros((k, k // 8), mx.uint32), mx.full(shape, 0.0625, dtype), mx.full(shape, bias, dtype))
+    model = nn.Module()
+    model.head = head = repack.RepackedLinear(matmul.lane_pack(*stock, 64), dtype)
+    model.eval()
+    monkeypatch.setattr(inference, "_NAX_INT8_QMM_VERIFIED", {})
+    repack.prepare_repacked_int8(head, stock)
+    assert vars(head)["_unsloth_repacked_int8_ready"][1] is bounded
+    band = mx.where(mx.arange(k) % 64 == 0, 64, 63.9375) if dtype == mx.float16 else mx.full((k,), 2.0 ** 33)
+    x = mx.broadcast_to(band.astype(dtype), (37, k))
+    if tiny:
+        x = mx.zeros_like(x)
+        x[-3, -128:-64], x[-2, -64:], x[-1, -64:] = 2.0 ** -129, 2.0 ** -120, 2.0 ** -121
+        _, _, _, _, valid = nax._int8_quantize_activations(x, 64, 4, bounded=bounded)
+        assert mx.all(valid, axis=1).tolist() == [True] * 34 + [False] * 3
+    recurrent, kv = ArraysCache(1), BatchKVCache([0])
+    recurrent[0] = mx.array([7], dtype)
+    kv.update_and_fetch(mx.ones((1, 1, 1, 1), dtype), mx.ones((1, 1, 1, 1), dtype))
+    calls = []
+    def forward(_, *, cache, inputs_embeds, **kwargs):
+        calls.append(cache[0][0][0].item())
+        with patch.object(mx, "eval", wraps=mx.eval) as wait, patch.object(mx, "synchronize", wraps=mx.synchronize) as sync:
+            result = head(inputs_embeds[0])
+            key = head(inputs_embeds[0])[-1, -1].reshape(1, 1, 1, 1)
+        if len(calls) == 1:
+            assert not wait.called and not sync.called
+        cache[0][0][0] = result[-1, -1]
+        cache[1].update_and_fetch(key, key)
+        return result[None]
+    expected = mx.quantized_matmul(x, *stock, transpose=True, group_size=64, bits=4)
+    batch = generate._row_prefill_batch_class(PromptProcessingBatch)(
+        forward, uids=[0], input_ids=[[0] * 38], max_tokens=[1],
+        inputs_embeds=mx.concatenate([x, x[:1]])[None], prompt_kwargs={}, warm_cache=[recurrent, kv],
+        right_pad_per_row=[0], suffix_lens=[37])
+    with inference.nax_quantized_linear(model, int8_prefill=True), patch.object(
+            inference, "_int8_checks_pass", wraps=inference._int8_checks_pass) as check:
+        assert batch.prompt_step() == len(x)
+        assert check.call_count == 1 and len(check.call_args.args[0]) == 2
+    with inference.nax_quantized_linear(model, int8_prefill=True):
+        assert mx.array_equal(head(x), expected).item()
+    assert calls == [7, 7] and mx.array_equal(batch._finished_prompt_logits[0], expected[-1]).item()
+    assert kv._idx == 2 and kv.keys[0, 0, 0, 0].item() == 1
+    assert recurrent[0][0].item() == kv.keys[0, 0, 1, 0].item() == expected[-1, -1].item()
+    with inference.nax_quantized_linear(model, int8_prefill=True):
+        traced = mx.compile(lambda value: head(value))
+        for _ in range(2):
+            y = generate._checked_int8_prefill(lambda *, cache: traced(x), cache=[])
+            assert mx.array_equal(y, expected).item()
+        runs = []
+        with patch.object(inference, "_int8_checks_pass", wraps=inference._int8_checks_pass) as check:
+            mx.eval(generate._checked_int8_prefill(lambda *, cache: runs.append(1) or head(mx.ones_like(x)), cache=[]))
+        assert runs == [1] and check.call_count == 1
+
+
+def _packed_pair(n = 64, dtype = mx.bfloat16, bias = False, k = 512, bits = 4, group_size = 64):
+    p = nn.QuantizedLinear(k, n, bias = bias, group_size = group_size, bits = bits)
+    p.set_dtype(dtype)
+    if bias:
+        p.bias = mx.linspace(-0.5, 0.5, n).astype(dtype)
+    p.eval().freeze()
+    tile = matmul.lane_pack(p.weight, p.scales, p.biases, group_size, bits = bits)
+    return p, repack.RepackedLinear(tile, dtype, p.get("bias"), group_size = group_size, bits = bits)
+
+
+@metal_only
+@pytest.mark.parametrize("bits", [4, 8])
+@pytest.mark.parametrize("inline", [True, False])
+def test_repacked_one_row_replacement_and_derivatives(monkeypatch, inline, bits):
+    monkeypatch.setattr("unsloth_zoo.mlx.nax.nax_available", lambda: inline)
+    p, q = _packed_pair(bias = True, bits = bits)
+    other, replacement = _packed_pair(bias = True, bits = bits)
+    x = mx.random.normal((1, 1, 512)).astype(p.scales.dtype)
+    assert _same_bits([p(x)], [q(x)])
+    assert inference._code_shape(q) == p.weight.shape   # verdict keys see the stock code shape at every width
+    dict.__setitem__(q, "repacked", replacement.repacked)
+    assert _same_bits([other(x)], [q(x)])
+    q.update({"repacked": replacement.repacked})
+    assert _same_bits([other(x)], [q(x)])
+    def derivatives(model, v):
+        y, dy = mx.jvp(model, [v], [v * 2])
+        return (*y, *dy, mx.grad(lambda z: model(z)[..., 3].sum())(v))
+    for dtype in (mx.bfloat16, mx.float16):
+        other.set_dtype(dtype)
+        q.set_dtype(dtype)
+        assert q.dtype == dtype and _same_bits(derivatives(other, x.astype(dtype)), derivatives(q, x.astype(dtype)))
+    def widen():
+        q.set_dtype(mx.float32)
+        return q.scales
+    cast = mx.compile(widen, inputs = q.state, outputs = q.state)
+    for _ in range(2):
+        q.set_dtype(mx.float16)
+        assert cast().dtype == q.dtype == mx.float32
+
+
+@metal_only
+def test_repacked_decode_submits_a_prefix(monkeypatch):
+    p, q = _packed_pair()
+    x = mx.ones((1, 1, 512), q.dtype)
+    batch = types.SimpleNamespace(uids = [1])
+    generator = types.SimpleNamespace(_generation_batch = batch, next = lambda: (q._one_row(x), q(x), q(x), q(x)))
+    monkeypatch.setattr(repack, "_DECODE_SUBMIT_BYTES", 2 * q.repacked.nbytes)
+    with patch.object(mx, "async_eval", wraps = mx.async_eval) as submit:
+        values = generate._next_vlm_batch(generator)
+        assert _same_bits(values, [p(x)] * 4) and [id(c.args[0]) for c in submit.call_args_list] == [id(values[1]), id(values[3])]
+    pending = generate._PACKED_DECODE_BYTES
+    token = pending.set(123)
+    try:
+        for rows, speculative, prompt, queued in (
+            *((rows, False, None, ()) for rows in (0, 1, 2, 3, 4, 5, 8)),
+            (2, True, None, ()), (3, False, object(), ()), (4, False, None, (1,)),
+        ):
+            batch.uids, batch.is_speculative = list(range(rows)), speculative
+            generator._prompt_batch, generator._unprocessed_sequences = prompt, queued
+            generator.next = pending.get
+            assert generate._next_vlm_batch(generator) == (0 if 1 <= rows <= 4 and not (speculative or prompt or queued) else None)
+            assert pending.get() == 123
+    finally:
+        pending.reset(token)
+
+
+@metal_only
+def test_repacked_root_casts_and_logical_read():
+    root = nn.Module()
+    with patch.object(nn.Module, "set_dtype", repack._native_cast):
+        loader._patch_mixed_precision_set_dtype(root)
+    stock, root.a = _packed_pair(bias = True)
+    _, root.b = _packed_pair(96)
+    root.w = mx.array([1.0])
+    assert set(root.a) == {"repacked", "bias"} and not root.a.trainable_parameters()
+    read = root.a.__getitem__
+    with patch.object(mx, "eval", side_effect = MemoryError):
+        root.set_dtype(mx.float16)
+        with pytest.raises(MemoryError):
+            mx.eval(root.parameters())
+    assert root.a.dtype == root.b.dtype == root.w.dtype == mx.float16
+    stock.set_dtype(mx.float16)
+    for model in (root, stock):
+        def widen():
+            model.set_dtype(mx.float32)
+            return model.a.scales if model is root else model.scales
+        scales = mx.compile(widen, inputs = model.state, outputs = model.state)()
+        assert scales.dtype == mx.float32
+    assert _same_bits(root.a.borrow(), (stock.weight, stock.scales, stock.biases))
+    with patch.object(mx, "eval", side_effect = MemoryError):
+        root.a.set_dtype(mx.float32, predicate = None)
+    assert type(root.a) is nn.QuantizedLinear and read("weight") is root.a.weight and list(root.a) == list(stock)
+    _, q = _packed_pair(bias = True)
+    q.gain = mx.ones(1)
+    assert type(q) is nn.QuantizedLinear and list(q) == [*stock, "gain"]
+
+
+@metal_only
+@pytest.mark.parametrize("child", ["_private", "proj"])
+def test_stock_cast_predicates_can_rendezvous(monkeypatch, child):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier, Event
+    monkeypatch.setattr(repack, "_live", type(repack._live)())
+    roots = [nn.Module(), nn.Module()]
+    for root in roots:
+        root.w = mx.array([1.0])
+        setattr(root, child, _packed_pair()[1])
+    def cast(root, dtype, predicate):
+        with mx.stream(mx.new_stream(mx.gpu)):
+            root.set_dtype(dtype, predicate)
+            mx.eval(root.parameters())
+    with ThreadPoolExecutor(2) as pool:
+        barrier = Barrier(2, timeout = 3)
+        list(pool.map(lambda r: cast(r, mx.float16, lambda d: barrier.wait() >= 0 and d != mx.uint32), roots))
+        assert all(r.w.dtype == mx.float16 for r in roots)
+        if child == "proj":
+            assert all(r.proj.dtype == mx.float16 for r in roots)
+            entered, finished = Event(), Event()
+            def reject(d):
+                if d == mx.uint32:
+                    entered.set()
+                    finished.wait(0.75)
+                return False
+            first = pool.submit(cast, roots[0].proj, mx.float32, reject)
+            assert entered.wait(3)
+            pool.submit(cast, roots[0].proj, mx.bfloat16, lambda d: d != mx.uint32).result(5)
+            finished.set()
+            first.result(5)
+            assert roots[0].proj.dtype == mx.bfloat16
+    for root in roots:
+        del root[child]
+    assert not repack._live
+    monkeypatch.setattr(repack, "_cast_repacked", lambda *args: pytest.fail("inactive hook walked the root"))
+    root.set_dtype(mx.float32)
+
+
+@metal_only
+def test_repacked_lane_uses_stock_first_use_verdict(monkeypatch):
+    mx.random.seed(17)
+    p, q = _packed_pair(1024, mx.float16, k = 2048)
+    x = mx.random.normal((8, 2048), key = mx.random.key(7)).astype(q.dtype)
+    native = p(x)
+    assert not _same_bits([native], [matmul.lane_qmm(x, p.weight, p.scales, p.biases, 64, 4)])
+    p.__class__ = inference._lane_module_class(nn.QuantizedLinear)
+    p._unsloth_lane_qmm = q._unsloth_lane_qmm = p._unsloth_lane_verify_scopes = q._unsloth_lane_verify_scopes = 1
+    monkeypatch.setattr(inference, "_NAX_QMM_VERIFIED", {})
+    assert _same_bits([mx.compile(q)(x)], [mx.compile(p)(x)]) and not inference._NAX_QMM_VERIFIED
+    with monkeypatch.context() as patch:
+        patch.setattr(matmul, "lane_qmm_supported", lambda *args: False)
+        assert _same_bits([q(x)], [native]) and not inference._NAX_QMM_VERIFIED
+    monkeypatch.setattr(inference, "_nax_qmm_matches_native", lambda *args: False)
+    assert _same_bits([p(x), q(x)], [native, native])
+    key = inference._small_m_runtime_key(inference._LANE_QMM_ROUTE, len(x), *q.logical_shape, q.group_size,
+                                         q.bits, x.dtype, False)
+    assert inference._NAX_QMM_VERIFIED == {key: False}
+    q._unsloth_repacked_prefill_covered = True
+    with monkeypatch.context() as refused:
+        refused.setattr(matmul, "lane_packed_simd_qmms", lambda *a, **kw: pytest.fail("overrode the refusal"))
+        refused.setattr(matmul, "_lane_tensor_launch", lambda *a, **kw: pytest.fail("overrode the refusal"))
+        assert inference._lane_rows(q, x, q._lane_bindings, packed = True) is None and _same_bits([q(x)], [native])
+    with monkeypatch.context() as patch:
+        patch.setenv("UNSLOTH_MLX_VERIFY_QMV_ROWS", "0")
+        patch.setattr(matmul, "qmv_rows", lambda *args, **kwargs: pytest.fail("disabled exact reader"))
+        assert _same_bits([q(x[:1])], [p(x[:1])])
+    call = nn.QuantizedLinear.__call__
+    monkeypatch.setattr(nn.QuantizedLinear, "__call__", lambda self, v: call(self, v) * 2)
+    assert _same_bits([q(x[:m]) for m in (1, 8)], [p(x[:m]) for m in (1, 8)])
+
+
+@metal_only
+@pytest.mark.parametrize("reader", ["staged", "batched", "lane", "joint", "qmv", "one-row", "dense", "int8"])
+def test_repacked_launches_honor_stock_refusal(monkeypatch, reader):
+    n, k, dtype = 2048, 2048, mx.bfloat16
+    p, q = _packed_pair(n, dtype, True, k)
+    tile = q.repacked
+    m = {"staged": 1024, "batched": 1024, "dense": 1024, "joint": 16, "qmv": 3, "one-row": 1}.get(reader, 8)
+    x = mx.ones((m, k), dtype)
+    fail = lambda *a, **kw: pytest.fail(f"launched refused {reader} reader")
+    if reader in ("staged", "batched"):
+        monkeypatch.setattr(repack, "_REPACKED_STAGED_VERIFIED", {(m, n, k, 64, 4, dtype): False})
+        monkeypatch.setattr(repack, "_repacked_staged_kernel", fail)
+        if reader == "batched":
+            assert repack.repacked_batched_qmm(mx.concatenate([x, x]), tile, m) is None
+        else:
+            monkeypatch.setattr(repack, "native_qmm_staged", lambda *a: True)
+            monkeypatch.setattr(repack, "_REPACKED_QMM_VERIFIED", {(n, k, 64, dtype, 4): True})
+            q._unsloth_repacked_prefill_covered = True
+            family = (n, k, 4, 64, "affine", dtype, mx.uint32, dtype, dtype)
+            monkeypatch.setattr(inference, "_DENSE_QMM_VERIFIED", {family: False})
+            bindings = inference._resolved_bindings(inference._DENSE_QMM_CONTRACT)
+            assert _same_bits([inference._dense_linear(q, x, bindings, repack.RepackedLinear._native)],
+                              [inference._dense_linear(p, x, bindings, type(p).__call__)])
+    elif reader in ("lane", "joint"):
+        route = inference._LANE_QMM_ROUTE
+        if reader == "joint":
+            monkeypatch.setattr(nax, "nax_available", lambda: True)
+        width = n // 2 if reader == "joint" else n
+        key = inference._small_m_runtime_key(route, m, width, k, 64, 4, dtype, False)
+        monkeypatch.setattr(inference, "_NAX_QMM_VERIFIED", {key: False})
+        if reader == "lane":
+            for name in ("_lane_tensor_launch", "lane_packed_simd_qmms"):
+                monkeypatch.setattr(matmul, name, fail)
+            assert matmul.lane_packed_qmms(x, [tile], 64) is None
+        else:
+            s = _qlinear(k, 48, dtype = dtype)
+            _, z = _packed_pair(width, dtype, False, k)
+            scalar = (s.weight, s.scales, s.biases)
+            monkeypatch.setattr(matmul, "_gdn_input_qmm_kernel", fail)
+            assert matmul.joint_gdn_inputs(x, (tile, z.repacked), (scalar, scalar)) is None
+    elif reader in ("qmv", "one-row"):
+        monkeypatch.setattr(inference, "_QMV_ROWS_LAYOUTS", {})
+        read = repack.repacked_one_row(64)
+        if reader == "one-row":
+            mx.eval(read(x, tile))
+        monkeypatch.setitem(inference._QMV_ROWS_LAYOUTS, (dtype, 64, 4, p.weight.shape), False)
+        if reader == "qmv":
+            monkeypatch.setattr(matmul, "_qmv_rows_kernel", fail)
+            assert matmul.qmv_rows(x, tile, None, None, 64, 4) is None
+        else:
+            native = mx.quantized_matmul(x, p.weight, p.scales, p.biases, transpose = True, group_size = 64, bits = 4)
+            launches = set()
+            token = matmul.packed_launches.set(launches)
+            try:
+                assert _same_bits([read(x, tile)], [native])
+            finally:
+                matmul.packed_launches.reset(token)
+            assert (matmul._packed_native_qmv_kernel, dtype) in launches
+    elif reader == "dense":
+        family = (n, k, 4, 64, "affine", dtype, mx.uint32, dtype, dtype)
+        monkeypatch.setattr(inference, "_DENSE_QMM_VERIFIED", {family: False})
+        monkeypatch.setattr(matmul, "_packed_dequantize_kernel", fail)
+        assert matmul.packed_dequantize(tile, 64, dtype, dense_key = (inference._dense_qmm_rows(m, n, k), *family)) is None
+    else:
+        monkeypatch.setattr(inference, "_NAX_INT8_QMM_VERIFIED", {("dense", n, k, 64, 4, dtype): False})
+        monkeypatch.setattr(nax, "_int8_qmm", fail)
+        assert repack.repacked_prefill_qmm("int8", 64)(x, tile) is None
+
+
+@metal_only
+def test_repacked_split_bias_gradient(monkeypatch):
+    p, q = _packed_pair(64, mx.float16, True, 2048)
+    p.__class__ = inference._lane_module_class(nn.QuantizedLinear)
+    p._unsloth_lane_qmm = q._unsloth_lane_qmm = p._unsloth_lane_verify_scopes = q._unsloth_lane_verify_scopes = 1
+    x = mx.random.normal((2, 19, 2048), key = mx.random.key(7)).astype(q.dtype)
+    cot = mx.zeros((38, 64), q.dtype)
+    cot[0, 0], cot[32, 0], cot[33, 0] = 4096, -4096, 1
+    def bias_grad(layer):
+        layer.unfreeze(keys = "bias")
+        return nn.value_and_grad(layer, lambda: (layer(x) * cot.reshape(2, 19, 64)).sum())()[1]["bias"]
+    for v in (x[:1, :1], x[:1, :4], x):
+        assert _same_bits([q(v)], [p(v)])
+    assert _same_bits([bias_grad(p), bias_grad(q)], [mx.zeros_like(p.bias)] * 2)
+    product = inference._nax_small_m_qmm
+    for reject, launched in ((True, []), (False, [])):
+        def exit_scope(layer, block, *args):
+            launched.append(block.shape[0])
+            if reject:
+                return None
+            y = product(layer, block, *args)
+            del layer.__dict__["_unsloth_lane_qmm"]
+            return y
+        monkeypatch.setattr(inference, "_nax_small_m_qmm", exit_scope)
+        assert _same_bits([p(x), q(x)], [nn.QuantizedLinear.__call__(p, x)] * 2)
+        assert launched == ([32, 6] * 2 if reject else [32, 32])
+
+
+@nax_only
+@pytest.mark.parametrize("scope, rows, reader", [("plain", 184, "repacked_staged_qmm"), ("plain", 128, "repacked_staged_qmm"),
+                                                 ("plain", 64, None), ("prefill", 1024, "repacked_staged_qmm"),
+                                                 ("int8", 184, "_int8_qmm"), ("plain_batched", 184, "repacked_staged_qmm")])
+@pytest.mark.parametrize("dtype, bits", [(mx.float16, 4), (mx.bfloat16, 4), (mx.bfloat16, 8)])
+def test_repacked_wide_readers_and_derivatives(monkeypatch, scope, rows, reader, dtype, bits):
+    monkeypatch.setattr(repack, "_REPACKED_QMM_VERIFIED", {})
+    monkeypatch.setattr(repack, "_REPACKED_STAGED_VERIFIED", {})
+    for name in ("_DENSE_QMM_VERIFIED", "_NAX_INT8_QMM_VERIFIED"):
+        monkeypatch.setattr(inference, name, {})
+    p, q = _packed_pair(2048, dtype, True, 2048, bits)
+    batch = 2 if scope == "plain_batched" else 1
+    model, (x, c) = nn.Module(), (mx.random.normal((batch, rows, 2048), key = mx.random.key(i)).astype(q.dtype) for i in (1, 2))
+    model.stock, model.tile = p, q
+    source = nax if reader == "_int8_qmm" else repack if reader == "repacked_staged_qmm" else matmul
+    with contextlib.ExitStack() as scopes:
+        if not scope.startswith("plain"):
+            scopes.enter_context(inference.nax_quantized_linear(model, scope == "int8"))
+            scopes.enter_context(inference.dense_prefill_linear(model))
+        mx.eval(q(x))   # settles first-use checks; split-K and batched calls never reach the stand-in
+        assert reader or not repack._REPACKED_QMM_VERIFIED
+        with patch.object(matmul, "lane_unpack", wraps = matmul.lane_unpack) as borrows:
+            assert _same_bits([q(x)], [p(x)]) and borrows.call_count == (reader is None)
+        derivatives = []
+        for layer in (p, q):
+            with patch.object(source, reader or "lane_unpack", wraps = getattr(source, reader or "lane_unpack")) as read:
+                derivatives.append(mx.grad(lambda v: (layer(v) * c).astype(mx.float32).sum())(x))
+                try:
+                    derivatives.append(mx.jvp(layer, [x], [c])[1][0])
+                except (ValueError, RuntimeError) as error:
+                    assert "jvp" in str(error).lower()
+                    derivatives.append(None)
+            assert read.called or layer is p
+    vjp_only = scope == "int8"
+    assert _same_bits(derivatives[:1], derivatives[2:3]) and (derivatives[1] is None) == vjp_only
+    assert derivatives[1] is derivatives[3] is None or _same_bits(derivatives[1:2], derivatives[3:])
+
+
+@metal_only
+def test_stock_probe_comparisons_raise_a_failed_command_buffer(monkeypatch):
+    def failed():
+        raise RuntimeError(matmul._FAILED_BUFFER)
+    a = mx.arange(8).astype(mx.bfloat16)
+    monkeypatch.setattr(mx, "synchronize", failed)
+    assert matmul._settled_equal(a, a) and repack._same(a, a)   # a match needs no synchronize
+    for compare in (matmul._settled_equal, repack._same):
+        with pytest.raises(RuntimeError, match = "Command buffer execution failed"):
+            compare(a, a + 1)
+    if mx.__version__ == "0.32.5":
+        monkeypatch.setattr(repack, "_stock_split_budget", lambda: 96)
+        assert repack._native_qmm_splits(64, 2048, 2048, 64) == -2
+        assert repack._native_qmm_splits(192, 2048, 2048, 64) == 1
+
+
+@nax_only
+@pytest.mark.skipif(mx.__version__ != "0.32.5", reason = "MLX 0.32.5 offset dispatch")
+def test_repacked_staged_first_use_rejects_an_offset_mismatch(monkeypatch):
+    import numpy as np
+    _, tile = _packed_pair(2048, k = 2048)
+    x = mx.random.normal((320, 2048), key = mx.random.key(31)).astype(tile.dtype)
+    monkeypatch.setattr(repack, "_REPACKED_QMM_VERIFIED", {})
+    launch, calls = repack.repacked_staged_qmm, []
+    def checked(values, *args, **kwargs):
+        calls.append(values)
+        result = launch(values, *args, **kwargs)
+        return result + 1 if len(calls) == 2 else result
+    monkeypatch.setattr(repack, "repacked_staged_qmm", checked)
+    assert not repack.repacked_qmm_ready(tile, x)
+    assert len(calls) == 2 and _same_bits(calls, [x, x])
+    assert [np.asarray(v.view(mx.uint16), copy = False).ctypes.data % 16 for v in calls] == [0, 2]
+    assert not repack.repacked_qmm_ready(tile, x)
+    assert len(calls) == 2
+
+
+@nax_only
+@pytest.mark.parametrize("bits", [4, 8])
+@pytest.mark.parametrize("n,k,rows", [(5120, 6144, 5), (5120, 6144, 6), (5120, 6144, 8), (5120, 6144, 13), (8256, 2048, 32),
+                                      (2048, 2048, 8)],
+                         ids = ["vector", "byte-code-nax", "wide", "split", "unsplit", "no-short-batched-sample"])
+def test_repacked_short_prefill_keeps_native_bits(monkeypatch, n, k, rows, bits):
+    monkeypatch.setattr(repack, "_verified", {})
+    if n == k == 2048:
+        monkeypatch.setattr(repack, "prefill_prepare", lambda p, x, w, prepare = repack.prefill_prepare: prepare(p, x[:62], w))
+    stock = _qlinear(k, n, bias = True, bits = bits, freeze = True)
+    tile = repack.RepackedLinear.from_stock(stock)
+    x = mx.random.normal((1, rows, k), key = mx.random.key(rows)).astype(mx.bfloat16)
+    batch_borrow = n != 8256
+    borrow = batch_borrow and (bits == 4 or rows > 5)   # MLX reads 4-5 byte-code rows with qmv_wide
+    with patch.object(matmul, "lane_unpack", wraps = matmul.lane_unpack) as unpack:
+        assert _same_bits([tile(x)], [stock(x)]) and unpack.call_count == borrow
+        batched = mx.concatenate([x, x + 0.25], axis = 0)
+        assert _same_bits([tile(batched)], [stock(batched)]) and unpack.call_count == borrow + batch_borrow
+        repack._verified.clear()
+        assert _same_bits([tile(x)], [stock(x)]) and unpack.call_count == borrow + batch_borrow + 1
+
+
+@nax_only
+def test_repacked_prefill_checks_the_staged_route_on_unaligned_inputs(monkeypatch):
+    import numpy as np
+    stock = _qlinear(2048, 8192, freeze = True)
+    tile = repack.RepackedLinear.from_stock(stock)
+    staged = {rows for rows in range(2, 65) if repack._prefill_route(rows, 8192, 2048) == 1}
+    if tile is None or not staged:
+        pytest.skip("no staged prefill route for this shape")
+    for cache in ("_verified", "_checked_until", "_batched_verified"):
+        monkeypatch.setattr(repack, cache, {})
+    launch = repack.repacked_staged_qmm
+    def unaligned_differs(values, *args, **kwargs):
+        y = launch(values, *args, **kwargs)
+        return y + 1 if np.asarray(values.view(mx.uint16), copy = False).ctypes.data % 16 else y
+    monkeypatch.setattr(repack, "repacked_staged_qmm", unaligned_differs)
+    repack.prefill_prepare(tile, mx.random.normal((64, 2048), key = mx.random.key(1)).astype(mx.bfloat16),
+                           (stock.weight, stock.scales, stock.biases))
+    verified = repack._verified[repack.prefill_key(tile, mx.bfloat16)]
+    assert verified and not verified & staged
+
+
+@nax_only
+def test_repacked_routes_follow_stock_dispatch_probes(monkeypatch):
+    stock = lambda x, weights: mx.quantized_matmul(x, *weights, transpose = True, group_size = 64, bits = 4)
+    weights = lambda n, k, bits=4: mx.quantize(
+        mx.random.uniform(shape = (n, k), key = mx.random.key(n + k)).astype(mx.bfloat16), group_size = 64, bits = bits)
+    with monkeypatch.context() as unprobed:
+        unprobed.setattr(repack, "_VECTOR_LIMITS", [])
+        unprobed.setattr(repack.nax, "nax_available", lambda: False)
+        assert repack._prefill_route(2, 5120, 6144) == -1
+    assert repack._prefill_route(2, 5120, 6144) == 0 and repack._prefill_route(2, 5120, 5120) == 0
+    with monkeypatch.context() as byte_only:
+        byte_only.setattr(repack, "_resident_wide", lambda *a: pytest.fail("4-bit reader on 8-bit codes"))
+        inputs = mx.random.normal((2, 1, 5120), key = mx.random.key(4)).astype(mx.bfloat16)
+        mx.eval(repack._prefill_project(inputs, matmul.lane_pack(*weights(5120, 5120, 8), 64, bits = 8), 8))
+    # Other shapes of each size class leave qmv_wide at the probed limit (an odd group count keeps stock off qmv_nax).
+    for size in (2048, 4096, 8192):
+        w = weights(size, size - 64)
+        tile, x = matmul.lane_pack(*w, 64), mx.random.normal((64, size - 64), key = mx.random.key(size)).astype(mx.bfloat16)
+        limit = repack._vector_limit(size, size - 64)
+        assert [_same_bits([repack._wide_product(x[:rows], tile)], [stock(x[:rows], w)])
+                for rows in (limit - 1, limit)] == [True, False], size
+    # Stock scales the probed budget with K up to 256 threadgroups: it splits up to most tiles and runs unsplit past it.
+    for k in (4096, 8192):
+        x = mx.random.normal((64, k), key = mx.random.key(k)).astype(mx.bfloat16)
+        most = min(256, repack._stock_split_budget() * (k // 2048)) // 2
+        for tiles in (most, most + 1):
+            w = weights(64 * tiles, k)
+            unsplit = _same_bits([repack.repacked_staged_qmm(x, matmul.lane_pack(*w, 64), 64, 4, record = False)], [stock(x, w)])
+            assert unsplit == (repack._native_qmm_splits(64, 64 * tiles, k, 64) == 1) == (tiles > most), (k, tiles)
+
+
+@nax_only
+def test_repacked_batched_singletons(monkeypatch):
+    assert "wrow + ulong(g) * (32 * group_size * bits / 8 + 64 * int(sizeof(T)))" in repack._prefill_header(True)
+    assert "rows + ulong(batch) * Tm * K, y + ulong(batch) * Tm * N" in repack._PREFILL_BATCH_WIDE
+    mx.random.seed(17)
+    stock = _qlinear(5120, 5120, freeze = True)
+    tile = repack.RepackedLinear.from_stock(stock)
+    x = mx.random.normal((2, 2, 2, 5120), key = mx.random.key(13)).astype(mx.bfloat16)
+    strided = x[:, :, 1:2]
+    contiguous = mx.contiguous(strided)
+    assert not _same_bits([stock(strided)], [stock(contiguous)])
+    with patch.object(matmul, "lane_unpack", wraps = matmul.lane_unpack) as borrows:
+        with monkeypatch.context() as resident:
+            resident.setattr(tile, "_storage_lock", None)
+            for sample in (strided[:1].reshape(2, 1, 5120), contiguous[:1], strided[:1]):
+                assert _same_bits([tile(sample)], [stock(sample)])
+            cache = repack._compiled_project
+            assert cache((5120, 5120)) is not cache((6144, 5120))
+            cache.cache_clear()
+            repack._resident_routes.cache_clear()
+            tile._publish_serving()
+            resident.setattr(repack, "_DECODE_SUBMIT_BYTES", tile.repacked.nbytes)
+            wide = x.reshape(8, 1, 5120)
+            gaps = x.reshape(4, 2, 5120)[:, :1]
+            with (patch.object(repack, "_resident_wide", wraps = repack._resident_wide) as shared,
+                  patch.object(repack, "_batch_wide", wraps = repack._batch_wide) as generic,
+                  patch.object(mx, "async_eval", wraps = mx.async_eval) as submit):
+                resident_rows = (2, 3)
+                for rows in resident_rows:
+                    batch = types.SimpleNamespace(uids = list(range(rows)))
+                    sample = gaps[:rows]
+                    for inputs in (sample, mx.contiguous(sample), mx.broadcast_to(sample[:1], sample.shape)):
+                        generator = types.SimpleNamespace(_generation_batch = batch, next = lambda: tile(inputs))
+                        assert _same_bits([generate._next_vlm_batch(generator)], [stock(inputs)])
+                assert [call.args[0].shape[0] for call in shared.call_args_list] == list(resident_rows)
+                assert not generic.call_count and submit.call_count == 3 * len(resident_rows)
+        assert not borrows.called
+        model = nn.Module()
+        model.stock, model.tile = stock, tile
+        with inference.nax_quantized_linear(model, False):
+            assert _same_bits([tile(wide)], [stock(wide)])
+        assert borrows.call_count == 1
+        for sample in (strided.reshape(4, 1, 5120), contiguous, strided, -wide):
+            assert _same_bits([tile(sample)], [stock(sample)])
+        assert borrows.call_count == 5
+    codes = mx.zeros((32, 64), mx.uint32)
+    scales = mx.full((32, 8), 2.0 ** 110, mx.bfloat16)
+    weights = codes, scales, mx.ones_like(scales)
+    k = mx.arange(512)
+    row = (2.0 ** 30 * ((k == 0).astype(mx.float32) - (k == 256)) + (k == 128)).astype(mx.bfloat16)
+    inputs = mx.stack([row, -row])[:, None]
+    expected = mx.quantized_matmul(inputs, *weights, transpose = True, group_size = 64, bits = 4)
+    assert _same_bits([repack._prefill_project(inputs, matmul.lane_pack(*weights, 64), 4)], [expected])
+
+
+@nax_only
+@pytest.mark.skipif(mx.__version__ != "0.32.5", reason = "MLX 0.32.5 local NAX dispatch")
+def test_repacked_strided_batch_uses_local_wide_reader(monkeypatch):
+    stock = _qlinear(2048, 4096, freeze = True)
+    tile = repack.RepackedLinear.from_stock(stock)
+    assert tile is not None
+    x = mx.random.normal((17, 9, 2048), key = mx.random.key(19)).astype(tile.dtype)[:, :8]
+    n, k = tile.logical_shape
+    monkeypatch.setitem(repack._batched_verified, repack.prefill_key(tile, tile.dtype), False)
+    assert repack._prefill_route(8, n, k) == -1 and repack.prefill_ready(tile, x)
+    wide = [repack._prefill_product(rows, tile.repacked, 0, 4) for rows in x]
+    with (patch.object(repack, "_batch_wide", wraps = repack._batch_wide) as read,
+          patch.object(matmul, "lane_unpack", wraps = matmul.lane_unpack) as borrow):
+        got = tile(x)
+        assert _same_bits([got], [mx.stack(wide)]) and not borrow.called
+        read.assert_called_once()
+        assert read.call_args.args[3:5] == (False, True)
+    assert _same_bits([got], [stock(x)])
+    columns = mx.random.normal((17, 8, 4096), key = mx.random.key(13)).astype(tile.dtype)[..., ::2]
+    assert repack.prefill_ready(tile, columns)
+    assert _same_bits([tile(columns)], [stock(columns)])
+
+
+@nax_only
+def test_repacked_conversion_warms_and_covers_staged_prefill(monkeypatch):
+    monkeypatch.setattr(repack, "_REPACKED_QMM_VERIFIED", {})
+    monkeypatch.setattr(repack, "_REPACKED_STAGED_VERIFIED", {})
+    convert = repack.RepackedLinear.from_stock
+    p = _qlinear(2048, 8192)
+    with patch.object(matmul, "lane_unpack", wraps = matmul.lane_unpack) as unpack:
+        q = convert(p)
+        assert q is not None and unpack.call_count == 1
+    x = mx.random.normal((1024, 2048), key = mx.random.key(9)).astype(q.dtype)
+    with patch.object(matmul, "lane_unpack", wraps = matmul.lane_unpack) as unpack:
+        assert _same_bits([q(x)], [p(x)]) and not unpack.called
+    p = _qlinear(2048, 2048)
+    monkeypatch.setattr(repack, "_REPACKED_QMM_VERIFIED", {})
+    with patch.object(repack, "_verify_projection", wraps = repack._verify_projection) as verify:
+        assert convert(p, require_prefill = True) is None
+    assert verify.call_count == 1 and type(p) is nn.QuantizedLinear and set(p) == {"weight", "scales", "biases"}
+    q = convert(p)
+    assert q is not None
+    x = mx.random.normal((1, 4096, 2048), key = mx.random.key(9)).astype(p.scales.dtype)
+    assert all(_same_bits([q(x[:, :m])], [p(x[:, :m])]) for m in (1, 8, 33, 64, 65, 96, 128, 129, 256, 4096))
+    with patch.object(repack.matmul, "lane_unpack", wraps = repack.matmul.lane_unpack) as unpack:
+        assert _same_bits([q(x)], [p(x)]) and not unpack.called
+
+
+@nax_only
+@pytest.mark.parametrize("bits", [4, 8])
+@pytest.mark.parametrize("corrupt", ["lane_unpack", "lane_packed_qmms", "qmv_rows", "packed_native_qmv", "verifier",
+                                     "packed_dequantize", "staged", "int8"])
+def test_repacked_per_weight_verification(monkeypatch, corrupt, bits):
+    from mlx.utils import tree_map
+    p, _ = _packed_pair(2048, k = 2048, bits = bits) if corrupt == "staged" else _packed_pair(bits = bits)
+    assert repack.RepackedLinear.from_stock(p) is not None
+    p.gain = mx.ones(1)
+    assert repack.RepackedLinear.from_stock(p.freeze()) is None
+    del p["gain"]
+    if corrupt == "verifier":
+        kernel = repack._verify_kernel
+        monkeypatch.setattr(repack, "_verify_kernel", lambda *a: lambda **k: [y + 1 for y in kernel(*a)(**k)])
+    elif corrupt in ("staged", "int8"):
+        reader = repack.repacked_prefill_qmm
+        monkeypatch.setattr(repack, "repacked_prefill_qmm",
+                            lambda r, g, **kw: (lambda x, t: reader(r, g, **kw)(x, t) + 1)
+                            if r == corrupt else reader(r, g, **kw))
+    else:
+        original = getattr(repack.matmul, corrupt)
+        monkeypatch.setattr(repack.matmul, corrupt, lambda *a, **kw: tree_map(lambda x: x + 1, original(*a, **kw)))
+    assert repack.RepackedLinear.from_stock(p) is None
+
+
+@nax_only
+@pytest.mark.parametrize("bits", [4, 8])
+@pytest.mark.parametrize("group_size", [32, 64, 128])
+def test_repacked_lane_loaded_codes_repeat_the_stock_layout_reader(bits, group_size):
+    keys = mx.random.split(mx.random.key(bits + group_size), 3)
+    k = 16 * group_size
+    x = mx.random.normal((32, k), key = keys[0]).astype(mx.bfloat16)
+    w, scales, biases = mx.quantize(mx.random.normal((96, k), key = keys[1]).astype(x.dtype), group_size = group_size, bits = bits)
+    tile = matmul.lane_pack(w, scales, biases, group_size, bits = bits)
+    for m in (5, 8, 9, 16, 17, 32):
+        y = matmul.lane_packed_qmms(x[:m], [tile], group_size, bits = bits, record = False)[0]
+        assert _same_bits([y], [matmul.lane_packed_reference(x[:m], w, scales, biases, group_size, bits)])
+        if (bits, group_size) == (4, 64):   # the float sums, before any rounding to the activations' type
+            y = matmul.lane_packed_qmms(x[:m], [tile], 64, output_dtype = mx.float32, record = False)[0]
+            assert _same_bits([y], [matmul.lane_qmm(x[:m], w, scales, biases, 64, 4, output_dtype = mx.float32)])
+    if bits == 8:
+        assert matmul.lane_packable(1024, 5120, 64, 8, "affine", mx.bfloat16)
+        assert not matmul.lane_packable(1024, 5120, 64, 8, "affine", mx.float16)
+        assert matmul._lane_packed_simdgroups(5120, 64, 8) == 8 < matmul._lane_tensor_simdgroups(5120, 64, 8)
+        p = _qlinear(5120, 1024, bits = 8, group_size = group_size)
+        q = repack.RepackedLinear.from_stock(p)
+        assert q is not None
+        x8 = mx.random.normal((32, 5120), key = mx.random.key(3)).astype(q.dtype)
+        t8 = q.repacked.reshape(1024, -1)
+        rows = {m: matmul.lane_packed_qmms(x8[:m], [t8], group_size, bits = 8, record = False)[0] for m in (5, 8, 9, 16, 17, 32)}
+        for m, y in rows.items():
+            assert _same_bits([y], [matmul.lane_packed_reference(x8[:m], p.weight, p.scales, p.biases, group_size, 8)])
+            assert _same_bits([y], [rows[32][:m]])
+
+
+@nax_only
+def test_repacked_probe_checks_each_launch(monkeypatch):
+    with patch.object(matmul, "lane_qmm", wraps = matmul.lane_qmm) as stock:
+        matmul.probe_lane_qmm()
+    assert {5, 6, 7, 8}.issubset(call.args[0].shape[0] for call in stock.call_args_list)
+    with (patch.object(matmul, "lane_packed_qmms", wraps = matmul.lane_packed_qmms) as launched,
+          patch.object(matmul, "qmv_rows", wraps = matmul.qmv_rows) as qmv):
+        matmul.probe_lane_packed()
+    checks = {(x.shape[0], x.dtype, w.shape[0], "prepared" if inputs else "staged" if staged else "inline")
+              for (x, w, scales, _, _, _, inputs, staged), _ in qmv.call_args_list if scales is None}
+    assert checks == {(m, d, n, kind) for kind in matmul.QMV_ROWS_KINDS for n in (64, 96)
+                      for d in (mx.bfloat16, mx.float16) for m in (1, 4, matmul.QMV_ROWS_MAX, matmul.QMV_ROWS_STAGED_MAX)
+                      if m <= matmul.qmv_rows_most(kind)}
+    p, q = _packed_pair()
+    bindings = inference._resolved_bindings(inference._NAX_QMM_CONTRACT)
+    monkeypatch.setattr(inference, "_NAX_QMM_VERIFIED", {})
+    monkeypatch.setattr(inference, "_nax_qmm_matches_native", lambda x, *args: x.shape[0] != 6)
+    for projection, tile in ((q, q.repacked), (p, None)):
+        for rows in (5, 6, 7, 8):
+            x = mx.random.normal((1, rows, 512), key = mx.random.key(rows)).astype(q.dtype)
+            got = inference._nax_small_m_qmm(projection, x, bindings, inference._LANE_QMM_ROUTE, (1, 32), tile)
+            assert (got is not None) == (rows != 6)
+    assert len(inference._NAX_QMM_VERIFIED) == 8
+    monkeypatch.setattr(matmul.nax, "kernel_probe_passed", lambda *args: False)
+    monkeypatch.setattr(matmul, "lane_pack", lambda *args: pytest.fail("probe declined"))
+    assert type(q).from_stock(p) is None
+    seen = {(len(call.args[1]), call.args[0].dtype, call.args[0].shape[0]) for call in launched.call_args_list}
+    assert seen == {(n, dtype, m) for n in (1, 2) for dtype in (mx.bfloat16, mx.float16) for m in (5, 6, 7, 8, 9, 16, 17, matmul.LANE_QMM_MAX_ROWS)}
+    with patch.object(mx.fast, "metal_kernel", side_effect = lambda **kernel: lambda **_: kernel["source"]):
+        assert "constexpr int M = 16;" in matmul._lane_tensor_launch.__wrapped__(16, (64,), 512, 64, 4, p.scales.dtype, p.scales.dtype, 8, "packed")()
+        for reader, bits in (("packed", 4), ("scales", 4), ("bias", 8)):
+            for rows in (3, 4, 5, 7, 8, 9):
+                source = matmul._lane_tensor_launch.__wrapped__(rows, (64,), 1024, 64, bits, q.dtype, q.dtype, 16, reader)()
+                assert (f"constexpr int M = {rows};" in source) == (5 <= rows <= 8)
+                assert (matmul._LANE_PACKED_SHORT_REDUCE in source) == (reader == "packed" and 5 <= rows <= 8)
+
+
+@metal_only
+@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
+def test_repacked_native_verifier_reads_each_operand(monkeypatch, dtype):
+    from mlx_vlm.models.qwen3_5.speculative_verifier import Qwen3_5BatchInvariantForward
+    from mlx_vlm.models.qwen4_exp.language import _QWEN4_BATCH_INVARIANT_FORWARD
+    pairs = [_packed_pair(n, dtype) for n in (64, 96, 128)]
+    single = _packed_pair(128, dtype, True)   # a biased projection never joins mlx-vlm's grouped launch
+    assert repack.install_verify()
+    stock = [p for p, _ in pairs]
+    mixed = [[q if i != j else p for i, (p, q) in enumerate(pairs)] for j in (1, 0)]
+    monkeypatch.setattr(repack.RepackedLinear, "borrow", lambda *args: pytest.fail("restored a native verifier operand"))
+    for verify in (Qwen3_5BatchInvariantForward(), _QWEN4_BATCH_INVARIANT_FORWARD):
+        for b in (1, 2):
+            for t in (1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 32, 38):
+                x = mx.random.normal((b, t, 512), key = mx.random.key(t)).astype(dtype)
+                for converted in mixed:
+                    assert _same_bits(verify._linears(converted, x), verify._linears(stock, x)), (b, t)
+                assert _same_bits([verify._linear(single[1], x)], [verify._linear(single[0], x)]), (b, t)
+    if dtype == mx.bfloat16:
+        monkeypatch.setenv("UNSLOTH_MLX_VERIFY_QMV_ROWS", "0")
+        x = mx.random.normal((1, 3, 512), key = mx.random.key(17)).astype(dtype)
+        (k, _), (v, _), (p, q) = pairs
+        with repack._serving_verifier(None, q._lane_bindings) as verify:
+            expected = verify._linears((p, k, v), x)
+            with patch.object(repack, "_verify_kernel", wraps = repack._verify_kernel) as launch:
+                observed = verify._linears((q, k, v), x)
+            assert [call.args[2] for call in launch.call_args_list] == [(128,)]
+        assert _same_bits(observed, expected)
+
+
+@metal_only
+def test_repacked_one_row_gdn_group(monkeypatch):
+    from mlx_vlm.models.qwen4_exp.language import _QWEN4_BATCH_INVARIANT_FORWARD as verify
+    assert repack.install_verify()
+    (p, q), (k, r) = _packed_pair(96, mx.float16), _packed_pair(64, mx.float16)
+    b, a = (_qlinear(512, n, dtype = mx.float16, freeze = True) for n in (16, 8))
+    x = mx.random.normal((1, 1, 512)).astype(mx.float16)
+    expected = verify._linears((p, k, b, a), x)
+    assert "_fused_decode_linears" in p and (not _nax_available() or repack.RepackedLinear.from_stock(p) is not None)
+    monkeypatch.setattr(repack.RepackedLinear, "borrow", lambda *args: pytest.fail("restored a one-row operand"))
+    for group in ((q, k, b, a), (p, r, b, a), (q, r, b, a)):
+        out = verify._linears(group, x)
+        assert len(out) == 4 and _same_bits(out, expected) and not any("_fused_decode_linears" in m for m in group)
+    b.bias = mx.ones(16, mx.float16)   # mlx-vlm declines the biased group: each member runs its own call
+    assert _same_bits(verify._linears((q, r, b, a), x), verify._linears((p, k, b, a), x))
+
+
+@metal_only
+def test_repacked_exact_verify_consumers(monkeypatch):
+    from mlx_vlm.models.qwen3_5.speculative_verifier import Qwen3_5BatchInvariantForward
+    from mlx_vlm.models import quantized_verifier as verifier
+    assert repack.install_verify()
+    with monkeypatch.context() as m:   # a class built before the packed eligibility is installed
+        m.setattr(verifier, "_can_optimized_affine_linear", verifier._can_optimized_affine_linear._unsloth_exact_route_of)
+        verify = inference._exact_verify_class(Qwen3_5BatchInvariantForward, "qwen3_5", "packed")()
+    for name in ("serving", "plain_decode"):
+        monkeypatch.setattr(inference._VERIFY_STATE, name, name == "serving", raising = False)
+    monkeypatch.setattr(inference, "_VERIFY_VERDICTS", {})
+    (p, q), (k, r) = _packed_pair(64, mx.float16, True, 1024), _packed_pair(96, mx.float16, k = 1024)
+    assert inference._qmv_rows_kernel(q) is not None
+    unpack = matmul.lane_unpack
+    monkeypatch.setattr(matmul, "lane_unpack", lambda *a: pytest.fail("restored a verify operand"))
+    for env, t in (("1", 5), ("0", 3), ("0", 16)):
+        monkeypatch.setenv("UNSLOTH_MLX_VERIFY_QMV_ROWS", env)
+        x = mx.random.normal((2, t, 1024), key = mx.random.key(t)).astype(q.dtype)
+        assert _same_bits([verify._linear(q, x), *verify._linears((q, r), x)],
+                          [verify._linear(p, x), *verify._linears((p, k), x)]), t
+    # Ineligible rows keep singleton arithmetic, including the packed fallback.
+    monkeypatch.setattr(verifier, "_can_optimized_affine_linear", lambda linear, x: False)
+    with patch.object(matmul, "lane_unpack", wraps = unpack) as restore:
+        assert _same_bits([verify._linear(q, x)], [verify._linear(p, x)]) and not restore.called
+
+
+@metal_only
+def test_repacked_generation_scopes(monkeypatch):
+    p, q = _packed_pair(2048, mx.float16, k = 2048)
+    model = nn.Module()
+    model.stock, model.tile = p, q
+    x = mx.random.normal((3, 1, 2048)).astype(q.dtype)
+    with inference.dense_prefill_linear(model), inference.singleton_quantized_decode(model):
+        assert vars(q).get("_unsloth_dense_qmm_scopes") and vars(q).get("_unsloth_singleton_scopes")
+        with patch.object(matmul, "lane_unpack", lambda *a: pytest.fail("restored a singleton operand")):
+            assert _same_bits([q(x)], [p(x)])
+    assert not vars(q).get("_unsloth_dense_qmm_scopes") and not vars(q).get("_unsloth_singleton_scopes")
+    with inference.nax_quantized_linear(model, True), inference.dense_prefill_linear(model):
+        assert ("_unsloth_nax_qmm_route" in vars(type(p))) == ("_unsloth_repacked_nax_call" in vars(q))
+        for rows in (1, 3, 17, 128, 1024):
+            x = mx.random.normal((1, rows, 2048), key = mx.random.key(rows)).astype(q.dtype)
+            assert inference.prefill_route(p, rows) == inference.prefill_route(q, rows)
+            with patch.object(matmul, "lane_unpack", wraps = matmul.lane_unpack) as restore:
+                assert _same_bits([q(x)], [p(x)])
+                assert restore.call_count <= (rows != 1)   # a multi-row call may borrow once
+    assert type(q).__name__ == "RepackedLinear" and set(q) == {"repacked"}
+    assert not {"_unsloth_repacked_nax_call", "_unsloth_nax_qmm_route", "_unsloth_nax_qmm_rows"} & set(vars(q))
+
+
+@metal_only
+def test_repacked_lane_splits_and_shared_launches(monkeypatch):
+    p, q = _packed_pair(64, mx.float16, k = 1024)
+    k, _ = _packed_pair(96, mx.float16, k = 1024)
+    k.__class__ = p.__class__ = inference._lane_module_class(nn.QuantizedLinear)
+    for m in (p, q, k):
+        m._unsloth_lane_qmm = m._unsloth_lane_verify_scopes = 1
+    bindings = inference._resolved_bindings(inference._NAX_QMM_CONTRACT)
+    # 32+8 served, a 32+1 split declined whole by its low-row tail, and 40 rows in one slice left native:
+    # a declined call is stock's on one borrow.
+    for shape, launches in (((5, 8), 2), ((3, 11), 1), ((1, 40), 0)):
+        x = mx.random.normal((*shape, 1024), key = mx.random.key(shape[1])).astype(q.dtype)
+        with (patch.object(matmul, "lane_packed_qmms", wraps = matmul.lane_packed_qmms) as lane,
+              patch.object(matmul, "lane_unpack", wraps = matmul.lane_unpack) as borrows):
+            assert _same_bits([q(x)], [p(x)]) and lane.call_count == launches
+            assert borrows.call_count == (launches != 2)
+    x = mx.random.normal((1, 8, 1024), key = mx.random.key(3)).astype(q.dtype)
+    monkeypatch.setattr(matmul, "lane_unpack", lambda *a: pytest.fail("restored a lane operand"))
+    stock = [m(x) for m in (p, k, k)]
+    assert _same_bits([q(x)], stock[:1])
+    shared = inference._lane_projections((q, k, k), x, bindings)
+    assert sorted(shared) == [0, 1, 2] and _same_bits([shared[i] for i in range(3)], stock)
+    assert _same_bits(list(inference._lane_projections((p, k, k), x, bindings).values()), stock)
+
+
+@nax_only
+@pytest.mark.parametrize("isolated", [False, True])
+def test_drafter_packing_checks_context_readers_and_restores_lane_dispatch(isolated):
+    from mlx_vlm.speculative.drafters.dflash2.dflash2 import DFlash2DraftModel
+    from unsloth_zoo.mlx import speculative
+    model = DFlash2DraftModel.__new__(DFlash2DraftModel)
+    nn.Module.__init__(model)
+    class Attention(nn.Module):
+        def _project_kv(self, x):
+            """Project the context for the two readers."""
+            return self.q_proj(x), self.k_proj(x)
+    model.layers = [layer := nn.Module()]
+    layer.self_attn, layer.mlp = Attention(), nn.Module()
+    for name in ("k_proj", "v_proj", "q_proj", "o_proj"):
+        n, k = {"k_proj": (8192, 2048), "q_proj": (1280, 2048)}.get(name, (1280, 4096))
+        layer.self_attn[name] = projection = nn.QuantizedLinear(k, n, group_size = 64, bits = 4, bias = False)
+        projection.set_dtype(mx.float16 if name == "o_proj" else mx.bfloat16)
+    layer.mlp.gate_proj = nn.QuantizedLinear(2048, 512, group_size = 64, bits = 4, bias = False)  # packs whatever its size
+    layer.mlp.gate_proj.set_dtype(mx.bfloat16)
+    model.config = types.SimpleNamespace(target_layer_ids = (), block_size = 3)
+    model.candidate_selector = None
+    target = nn.Module().eval()
+    vars(target)[inference._FAST_VERIFY_PIN] = True
+    with contextlib.ExitStack() as patches:
+        patches.enter_context(patch.object(DFlash2DraftModel, "bind"))
+        verify = patches.enter_context(patch.object(repack, "_verify_calls", wraps = repack._verify_calls))
+        if isolated:
+            # Isolate the context verdict from the projection and target-verifier admission checks.
+            patches.enter_context(patch.object(repack, "_verify_projection", return_value = True))
+            patches.enter_context(patch.object(repack, "_verify_verifier", return_value = True))
+        speculative._build_pinned(speculative.ContextDrafter, model, target, False, False, {})
+    context_calls = [call for call in verify.call_args_list if getattr(call.args[0], "func", None) is Attention._project_kv]
+    if isolated:
+        call, = context_calls
+        candidate, reference = (partial.args[0] for partial in call.args[:2])
+        assert type(candidate.k_proj) is repack.RepackedLinear and isinstance(reference.k_proj, nn.QuantizedLinear)
+        assert type(reference.k_proj) is not repack.RepackedLinear and call.kwargs["reference_first"]
+        names = {"k_proj", "v_proj"}
+        assert layer.self_attn.k_proj._unsloth_repacked_prefill_covered
+    else:
+        names = {"v_proj"}
+    assert {name for name, p in layer.self_attn.items() if type(p) is repack.RepackedLinear} == names
+    assert type(layer.mlp.gate_proj) is repack.RepackedLinear
+    q = layer.self_attn.v_proj
+    data = mx.random.normal((1, 16, 4096)).astype(mx.bfloat16)
+    before = q(data)
+    model.train().eval()
+    assert type(q) is inference._lane_module_class(nn.QuantizedLinear)
+    assert set(q) == {"weight", "scales", "biases"} and _same_bits([q(data)], [before])
+
+
+@nax_only
+def test_repacked_admission_leaves_stock_verdicts_unchanged(monkeypatch):
+    for name in ("_verified", "_checked_until", "_batched_verified", "_serving_verified"):
+        monkeypatch.setattr(repack, name, type(getattr(repack, name))())
+    monkeypatch.setattr(repack, "_REPACKED_QMM_VERIFIED", {})
+    monkeypatch.setattr(repack, "_REPACKED_STAGED_VERIFIED", {("existing",): False})
+    stock, _ = _packed_pair(2048, k = 2048)
+    caches = ("_NAX_QMM_VERIFIED", "_VERIFY_VERDICTS", "_QMV_ROWS_LAYOUTS", "_DENSE_QMM_VERIFIED")
+    for name in caches:
+        monkeypatch.setattr(inference, name, {("existing",): False})
+    convert = repack.RepackedLinear.from_stock
+    assert convert(stock, require_prefill = True) is None
+    verify = repack._verify_verifier
+    def refuse(*args):
+        verify(*args)
+        return False
+    with contextlib.ExitStack() as patches:
+        synthetic = patches.enter_context(patch.object(inference, "_nax_qmm_matches_native", return_value = True))
+        patches.enter_context(patch.object(repack, "_verify_projection", return_value = True))
+        patches.enter_context(patch.object(repack, "_verify_verifier", side_effect = refuse))
+        q = convert(stock, require_prefill = True)
+    assert any(c.args[0].shape[0] == 6 and c.args[1] is stock.weight for c in synthetic.call_args_list)
+    assert q is None
+    q = convert(stock)
+    assert q is not None
+    assert all(getattr(inference, name) == {("existing",): False} for name in caches)
+    assert repack._REPACKED_STAGED_VERIFIED == {("existing",): False}
+    live = mx.ones((1, 6, 2048), dtype = q.dtype)
+    with patch.object(inference, "_nax_qmm_matches_native", return_value = False) as check:
+        cold = repack._lane_shadow(stock, target = True)
+        assert inference._lane_rows(cold, live, q._lane_bindings) is None
+        assert check.call_count == 1 and check.call_args.args[1] is stock.weight
+    import numpy as np
+    rows = mx.ones((1, 8, 2048), stock.scales.dtype)
+    key = (stock.scales.dtype, stock.group_size, stock.bits)
+    monkeypatch.setattr(inference, "_NAX_QMM_VERIFIED", {})
+    monkeypatch.setattr(inference, "_QMV_ROWS_LAYOUTS", {(*key, stock.weight.shape): True})
+    def snapshot():
+        state = {k: v.copy() if isinstance(v, (dict, set, list)) else v for k, v in vars(stock).items()}
+        leaves = [(k, id(v), np.asarray(v.view(mx.uint8)).tobytes()) if isinstance(v, mx.array) else (k, v)
+                  for k, v in stock.items()]
+        return type(stock), state, leaves
+    stock.__class__ = inference._lane_module_class(nn.QuantizedLinear)
+    stock._unsloth_lane_qmm = stock._unsloth_lane_verify_scopes = 1
+    with patch.object(inference, "_nax_qmm_matches_native", return_value = True):
+        mx.eval(stock(rows))
+        assert inference._lane_ready_key(stock, rows) in vars(stock)["_unsloth_lane_qmm_ready"]
+        before, work, verdicts = snapshot(), inference.first_use_work(), inference._NAX_QMM_VERIFIED.copy()
+        shadow = repack._shadow(stock)
+        def reference(x):
+            assert inference._qmv_rows_kernel(shadow) == key
+            return shadow(x)
+        assert repack._verify_calls(lambda x: None, reference, ((rows[:, :6], None),), reference_first = True) is None
+        assert inference._lane_ready_key(shadow, rows[:, :6]) in vars(shadow)["_unsloth_lane_qmm_ready"]
+        assert snapshot() == before and inference.first_use_work() == work
+        assert inference._NAX_QMM_VERIFIED == verdicts and inference._QMV_ROWS_LAYOUTS == {(*key, stock.weight.shape): True}
+
+
+@nax_only
+@pytest.mark.parametrize("scopes", ["dense", "nax", "singleton", "lane"])
+def test_pin_packing_preserves_open_dense_scopes(monkeypatch, scopes):
+    monkeypatch.setattr(repack, "_calibrate_tile", lambda *args, **kwargs: 0)
+    monkeypatch.setattr(repack, "cached", lambda key, run, *args: run())
+    monkeypatch.setattr(repack, "worth_repacking", lambda *_: True)
+    model, layer = nn.Module(), nn.Module()
+    model.model, layer.self_attn, layer.mlp = nn.Module(), nn.Module(), nn.Module()
+    model.model.layers = [layer]
+    layer.mlp.switch_mlp = nn.Identity()
+    stock, _ = _packed_pair(2048, k = 2048)
+    layer.self_attn.q_proj = stock
+    model.eval().freeze()
+    monkeypatch.setattr(inference, "_lane_coverage", lambda *a: (None, None, [model], [stock]))
+    monkeypatch.setattr(repack, "_REPACKED_QMM_VERIFIED", {})
+    monkeypatch.setattr(repack, "_serving_verified", set())
+    x = mx.random.normal((2, 1, 2048), key = mx.random.key(2)).astype(mx.bfloat16)
+    singletons = mx.concatenate([stock(v[None]) for v in x])
+    mx.eval(singletons)
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(inference.nax_quantized_linear(model, scopes == "nax"))
+        stack.enter_context(inference.dense_prefill_linear(model))
+        names = ["_unsloth_dense_qmm_scopes"]
+        if scopes == "nax":
+            names.append("_unsloth_nax_qmm_scopes")
+        if scopes in ("singleton", "lane"):
+            stack.enter_context(inference.singleton_quantized_decode(model))
+            names.append("_unsloth_singleton_scopes")
+        if scopes == "lane":
+            stack.enter_context(inference.row_invariant_lane_projections(model))
+            names.append("_unsloth_lane_verify_scopes")
+        flags = {name: vars(stock)[name] for name in names}
+        assert type(stock) is not nn.QuantizedLinear
+        assert inference.pin_fast_verify(model, True)
+        assert layer.self_attn.q_proj is stock and type(stock) is repack.RepackedLinear
+        assert all(vars(stock).get(k) == v for k, v in flags.items())
+        if scopes == "singleton":
+            with inference.singleton_quantized_decode(model):
+                assert type(stock) is repack.RepackedLinear
+                assert vars(stock)["_unsloth_singleton_scopes"] == 2
+            assert type(stock) is repack.RepackedLinear
+            assert vars(stock)["_unsloth_singleton_scopes"] == 1
+            assert _same_bits([stock(x)], [singletons])
+        if scopes == "nax":
+            assert vars(stock)["_unsloth_repacked_nax_call"] is not None
+    assert layer.self_attn.q_proj is stock and type(stock) is repack.RepackedLinear
+    assert not (flags.keys() | {"_unsloth_repacked_nax_call"}) & vars(stock).keys()
+
+
+@nax_only
+@pytest.mark.parametrize("bits", [4, 8])
+@pytest.mark.parametrize("rows", [1, 2, 3, 15, 16])
+def test_repacked_vocabulary_matches_stock_coarse_and_indexed(monkeypatch, rows, bits):
+    monkeypatch.setattr(inference, "_HEAD_SCAN_BASE", 512)
+    monkeypatch.setattr(inference, "_HEAD_SCAN_BLOCK", 256)
+    p, tile = _packed_pair(2048, k = 512, bits = bits)
+    x = mx.random.normal((rows, 512), key = mx.random.key(rows)).astype(p.scales.dtype)
+    for scan in (None, inference._HeadScan(2048, [769])):
+        shape = (2048, 512, mx.bfloat16)
+        expected = inference._sparse_head_candidates(p, x, shape, scan)
+        with patch.object(matmul, "packed_head_candidates", wraps = matmul.packed_head_candidates) as coarse:
+            got = inference._sparse_head_candidates(tile, x, shape, scan)
+        assert coarse.call_count == 1
+        assert _same_bits(got, expected)
+        with inference.dense_prefill_linear(nn.Sequential(p)):
+            assert type(p) is not nn.QuantizedLinear
+            assert inference._sparse_head_shape(p) == shape
+            assert _same_bits(inference._sparse_head_candidates(p, x, shape, scan), expected)
+
+
+@nax_only
+@pytest.mark.parametrize("rows,rejected", [(6, False), (6, True), (16, False)])
+def test_repacked_vocabulary_keeps_target_logits_in_fp32(rows, rejected):
+    stock, tile = _packed_pair(64, k = 512)
+    x = mx.random.normal((1, rows, 512), key = mx.random.key(5)).astype(mx.bfloat16)
+    if rows == 6:
+        tile._repack_small_rows = 1 << rows
+    assert x.shape not in vars(tile).get("_unsloth_lane_qmm_ready", {})
+    tile._unsloth_lane_qmm = True
+    head = inference._TargetHeadFP32(tile, ())
+    key = lambda m, tiled: inference._small_m_runtime_key(inference._LANE_QMM_ROUTE, m, 64, 512, 64, 4, x.dtype, tiled)
+    with (patch.dict(inference._NAX_QMM_VERIFIED, {key(rows, True): False, key(rows, False): True} if rejected else {}, clear=True),
+          patch.object(matmul, "lane_packed_qmms", wraps = matmul.lane_packed_qmms) as packed_read):
+        logits = head(x)
+    assert packed_read.call_count == 1 and packed_read.call_args.kwargs["output_dtype"] == mx.float32
+    expected = matmul.lane_qmm(x[0], stock.weight, stock.scales, stock.biases, 64, 4, output_dtype = mx.float32)
+    assert logits.dtype == mx.float32 and _same_bits([logits[0]], [expected])
+    if rows == 16:
+        assert key(16, False) != key(9, False)
+        with patch.dict(inference._NAX_QMM_VERIFIED, {key(16, True): False, key(16, False): True, key(9, False): False}, clear = True):
+            served, refused = head(x), head(x[:, :9])
+        assert served.dtype == mx.float32 and _same_bits([served[0]], [expected])
+        assert _same_bits([refused], [stock(x[:, :9])])
+    tile._to_stock()
+    assert _same_bits([head(x)[0]], [expected])
+    if rows == 16:
+        assert _same_bits([head(x[:, :9])[0]], [expected[:9]])
+
+
+@nax_only
+@pytest.mark.parametrize("rows", [1, 6, 9])
+def test_repacked_vocabulary_argmax_matches_native_without_a_weight_borrow(rows):
+    from mlx_vlm.speculative.ops import linear
+    stock, tile = _packed_pair(96, k = 5120)
+    assert repack.install_verify_argmax()
+    x = mx.random.normal((2, rows, 5120), key = mx.random.key(23)).astype(mx.bfloat16)
+    words = mx.array([0x55555555, 0, -1], mx.int32)
+    mask = mx.where((mx.arange(2 * rows) % 2)[:, None], words, ~words)
+    for tokens in (None, mask):
+        want = linear._target_verify_optimized_affine_argmax(linear = stock, x = x, token_mask = tokens)
+        with patch.object(matmul, "lane_unpack", side_effect = AssertionError("restored vocabulary weights")):
+            got = linear._target_verify_optimized_affine_argmax(linear = tile, x = x, token_mask = tokens)
+            assert mx.array_equal(got, want).item()
+
+
+@nax_only
+def test_repacked_vocabulary_restores_the_shared_projection_once(monkeypatch):
+    from mlx_vlm.speculative.drafters.dflash2.dflash2 import DFlash2DraftModel
+    target = nn.Module()
+    companion = DFlash2DraftModel.__new__(DFlash2DraftModel)
+    nn.Module.__init__(companion)
+    companion.config = types.SimpleNamespace(output_multiplier = 1.0, final_logit_softcapping = None, mask_token_id = 0)
+    _, tile = _packed_pair(18432, k = 1024)
+    target.lm_head = companion.lm_head = tile
+    target._unsloth_drafter_leases = 1
+    vars(target)[inference._FAST_VERIFY_PIN] = True
+    target.eval()
+    companion.eval()
+    assert inference.share_drafter_vocabulary(companion, target)
+    head = target.lm_head
+    assert type(head) is repack.RepackedLinear
+    assert target.lm_head is companion.lm_head
+    fallback = nn.Module()
+    fallback.lm_head = head
+    assert inference.lane_drafter_head(fallback, head)
+    assert fallback.lm_head is not head and fallback.lm_head.repacked is head.repacked
+    target._unsloth_drafter_leases += 1
+    second = DFlash2DraftModel.__new__(DFlash2DraftModel)
+    nn.Module.__init__(second)
+    second.lm_head = head
+    with monkeypatch.context() as switches:
+        switches.setenv("UNSLOTH_MLX_VERIFY_QMV_ROWS", "0")
+        assert inference.share_drafter_vocabulary(second, target) and second.lm_head is target.lm_head is head
+    x = mx.random.normal((1, 2, 1024), key = mx.random.key(41)).astype(mx.bfloat16)
+    head._unsloth_lane_verify_scopes = 1
+    with patch.object(repack.matmul, "lane_packed_qmms", wraps = repack.matmul.lane_packed_qmms) as lane:
+        mx.eval(companion._logits(x))
+        assert lane.call_count == 1
+    shape = inference._sparse_head_shape(head)
+    assert inference._sparse_head_candidates(head, mx.zeros((1, matmul.LANE_QMM_MAX_ROWS + 1, 1024), mx.bfloat16), shape) is None
+    with patch.dict(vars(head), _storage_lock=None), repack.publication_lock: assert inference._nax_qmm_shape(head, inference._LANE_QMM_ROUTE) == (18432, 1024)
+    with patch.object(nax, "nax_available", return_value=False): assert matmul.lane_packed_qmms(x[0], [matmul.lane_pack(*mx.quantize(mx.zeros((64, 1024), mx.bfloat16), 32, 4), 32)], 32, record=False) is None
+    target.set_dtype(mx.float16)
+    assert head.dtype == mx.float16 and inference._sparse_head_candidates(head, x, shape) is None
+    companion._hidden = lambda *_: mx.concatenate([x[:, :1], x], axis = 1)
+    companion.candidate_selector = types.SimpleNamespace(top_k = 2, select = lambda hidden, logits, *args: mx.argmax(logits, axis = -1))
+    draft = inference._SparseDrafter(companion, target, companion.draft_block, ())
+    expected = nn.QuantizedLinear.__call__(head, x)
+    assert _same_bits([companion._logits(x)], [expected])
+    with (patch.object(draft, "head_shape", return_value = shape) as admit,
+          patch.object(draft, "_eligible", return_value = True)):
+        assert mx.array_equal(draft(1, x, [], 3, None), mx.argmax(expected, axis = -1)).item()
+        admit.return_value = None
+        with patch.object(inference, "draft_tree", side_effect = lambda _, h, a, ids, values, *rest: (ids, values)):
+            ids, values = draft.tree(1, x, [], 3, 3)
+        top = mx.argsort(expected, axis = -1)[..., -2:]
+        assert mx.array_equal(mx.sort(ids, axis = -1), mx.sort(top, axis = -1)).item()
+        assert _same_bits([values], [mx.take_along_axis(expected, ids, axis = -1)])
+    new = DFlash2DraftModel.__new__(DFlash2DraftModel)
+    nn.Module.__init__(new)
+    new.lm_head = target.lm_head
+    assert not inference.share_drafter_vocabulary(new, target)
+    repack.restore_model(target)
+    assert type(target.lm_head) is nn.QuantizedLinear and target.lm_head is companion.lm_head
+    assert inference._sparse_head_candidates(head, x, shape) is None
+    assert all(target.lm_head.get(k) is companion.lm_head.get(k) for k in ("weight", "scales", "biases"))
+
+
+@nax_only
+@pytest.mark.parametrize("rows, width, wide, thin", [
+    (16, 5120, (10240, 6144), (48, 48)), (16, 3072, (320, 224), (16, 80)), (15, 3072, (320, 224), (16, 80)),
+])
+def test_joint_gdn_inputs_preserve_packed_and_scalar_reader_bits(monkeypatch, rows, width, wide, thin):
+    _, packed = map(list, zip(*(_packed_pair(n, k = width) for n in wide)))
+    q, z = (p.repacked for p in packed)
+    narrow = [_qlinear(width, n) for n in thin]
+    scalar = [tuple(p[name] for name in ("weight", "scales", "biases")) for p in narrow]
+    x = mx.random.normal((rows, width), key = mx.random.key(47)).astype(mx.bfloat16)
+    bindings = inference._resolved_bindings(inference._NAX_QMM_CONTRACT)
+    for p in [*packed, *narrow]:
+        p._unsloth_lane_qmm = p._unsloth_lane_verify_scopes = 1
+    for ps in ([*packed, *narrow], [*packed, *reversed(narrow)]):
+        expected = [inference._lane_rows(p, x[None], bindings, packed = i < 2) for i, p in enumerate(ps)]
+        if rows == matmul._LANE_TENSOR_ROWS:
+            with patch.object(matmul, "lane_qmms", side_effect = AssertionError("used the separate stock launch")):
+                got = inference._lane_projections(ps, x[None], bindings)
+            assert sorted(got) == list(range(4)) and _same_bits(got.values(), expected)
+        else:
+            operands = [tuple(p[k] for k in ("weight", "scales", "biases")) for p in ps[2:]]
+            got = matmul.joint_gdn_inputs(x, (q, z), operands)
+            assert got is not None and _same_bits(got, [y[0] for y in expected])
+    w, scales, biases = scalar[1]
+    assert matmul.joint_gdn_inputs(x[None], (q, z), scalar) is None
+    assert matmul.joint_gdn_inputs(mx.zeros((17, width), x.dtype), (q, z), scalar) is None
+    assert matmul.joint_gdn_inputs(x, (q, z), (scalar[0], (w, scales.astype(mx.float32), biases))) is None
+    assert matmul.joint_gdn_inputs(x, (q.view(mx.int32), z), scalar) is None
+
+
+@metal_only
+def test_repacked_simd_readers_and_cache_writers_check_their_source(monkeypatch):
+    # The probe's int8 check builds MetalPerformancePrimitives kernels, which paravirtual GPUs and pre-26.2 wheels cannot.
+    if _apple_gpu() and matmul.nax._stock_nax_kernels():
+        with monkeypatch.context() as simd_only:
+            simd_only.setattr(matmul.nax, "nax_available", lambda: False)
+            with patch.object(matmul, "lane_packed_simd_qmms", wraps = matmul.lane_packed_simd_qmms) as simd:
+                matmul.probe_lane_packed()
+            assert simd.call_count
+    p, q = _packed_pair(64, mx.float16, k = 1024)
+    x = mx.random.normal((1, 1024), key = mx.random.key(1)).astype(q.dtype)
+    with patch.object(matmul, "lane_unpack", side_effect = AssertionError("restored a one-row operand")):
+        assert _same_bits([q(x)], [p(x)])
+    assert inference._qmv_rows_kernel(p) is not None and all(type(r) is not mx.array for r in p._unsloth_qmv_rows[0])
+    compile_rows = matmul.compile_qmv_rows
+    # A cast publishing new storage while the verdict is settled: the captured source is dropped.
+    monkeypatch.setattr(matmul, "compile_qmv_rows", lambda *a: (q._to_stock(), compile_rows(*a)))
+    inference._QMV_ROWS_LAYOUTS.clear()
+    inference._qmv_rows_kernel(q)
+    assert type(q) is nn.QuantizedLinear and "_unsloth_qmv_rows" not in vars(q)
+    same = repack.same_source
+    monkeypatch.setattr(repack, "same_source", lambda m, a: (m.__setitem__("scales", m.scales * 2), same(m, a))[1])
+    inference._batched_weights(p)
+    assert "_unsloth_batched_weights" not in vars(p)
+
+
+@metal_only
+@pytest.mark.parametrize("active", [False, True])
+@pytest.mark.parametrize("rejected", [False, True])
+def test_repacked_publication_respects_stock_dtype_cast(monkeypatch, active, rejected):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    stock, tile = _packed_pair()
+    root = nn.Module()
+    root.proj = stock
+    monkeypatch.setattr(nax, "kernel_probe_passed", lambda *args: True)
+    monkeypatch.setattr(repack.matmul, "lane_packable", lambda *args: True)
+    sampled, publish, casting, finish = (Event() for _ in range(4))
+    def from_stock(cls, projection):
+        sampled.set()
+        assert publish.wait(5)
+        return None if rejected else tile
+    def predicate(dtype):
+        casting.set()
+        assert finish.wait(5)
+        return dtype == mx.bfloat16
+    monkeypatch.setattr(repack.RepackedLinear, "from_stock", classmethod(from_stock))
+    owners = {id(array): 1 for array in repack.source_arrays(stock)}
+    def pack():
+        with repack.conversion_lock:
+            repack._repack_draft_group(root, ("proj",), {id(stock)}, owners, lambda _: True)
+    with ThreadPoolExecutor(2) as pool:
+        packing = pool.submit(pack)
+        try:
+            assert sampled.wait(5)
+            cast = pool.submit(root.set_dtype, mx.float16, predicate)
+            assert casting.wait(5)
+            if not active:
+                finish.set()
+                cast.result(5)
+            publish.set()
+            packing.result(5)
+        finally:
+            publish.set()
+            finish.set()
+        cast.result(5)
+    assert root.proj is stock and stock.scales.dtype == mx.float16
+    assert "_unsloth_pack_rejected" not in vars(stock)
+
+
+@metal_only
+@pytest.mark.parametrize("reader", ["operand", "one_row"])
+def test_repacked_verifier_checks_type_after_locking(reader):
+    stock, tile = _packed_pair()
+    lock = tile._storage_lock
+    @contextlib.contextmanager
+    def restore():
+        tile._storage_lock = lock
+        tile._to_stock()
+        with lock:
+            yield
+    tile._storage_lock = restore()
+    if reader == "operand":
+        assert repack._verify_operand(tile) is tile
+    else:
+        x = mx.ones((1, 1, 512), stock.scales.dtype)
+        assert _same_bits([type(tile)._one_row(tile, x)], [stock(x)])
+    assert type(tile) is nn.QuantizedLinear
+
+
+@metal_only
+@pytest.mark.parametrize("operation", ["eval", "predicate"])
+def test_repacked_lock_order(operation):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    _, tile = _packed_pair()
+    probe = nn.Module().train(operation == "eval")
+    reading, saving = Event(), Event()
+    lock = tile._storage_lock if operation == "eval" else tile._dtype_lock
+    def change_mode():
+        reading.set()
+        assert saving.wait(5)
+        probe.train(operation != "eval")
+        return False
+    def read():
+        if operation == "eval":
+            with lock:
+                change_mode()
+        else:
+            tile.set_dtype(mx.float16, lambda _: change_mode())
+    def save():
+        with repack.conversion_lock:
+            saving.set()
+            assert reading.wait(5)
+            assert lock.acquire(timeout = 2), "conversion waited on a projection holding the lower lock"
+            lock.release()
+    with ThreadPoolExecutor(2) as pool:
+        reader, saver = pool.submit(read), pool.submit(save)
+        saver.result(6)
+        reader.result(6)
+    assert probe.training == (operation == "predicate")
+
+
+@metal_only
+@pytest.mark.parametrize("group_size", [32, 64, 128])
+def test_repacked_qmv_rows_keeps_checked_snapshot(monkeypatch, group_size):
+    stock, tile = _packed_pair(bias = True, group_size = group_size)
+    x = mx.random.normal((1, 5, 512), key = mx.random.key(0)).astype(mx.bfloat16)
+    expected = mx.concatenate([stock(x[:, i:i + 1]) for i in range(x.shape[1])], axis = 1)
+    monkeypatch.setattr(inference._VERIFY_STATE, "serving", True, raising = False)
+    monkeypatch.setenv("UNSLOTH_MLX_VERIFY_QMV_ROWS", "1")
+    original = inference._qmv_rows_kernel
+    def check_then_cast(p, weight):
+        kernel = original(p, weight)
+        assert kernel == (mx.bfloat16, group_size, 4)
+        p.set_dtype(mx.float16)
+        return kernel
+    monkeypatch.setattr(inference, "_qmv_rows_kernel", check_then_cast)
+    actual = inference._verify_qmv_rows(lambda: pytest.fail("expected the packed kernel"), (tile,), x)
+    assert tile.dtype == mx.float16 and _same_bits([actual], [expected])
+
+
+@metal_only
+@pytest.mark.parametrize("write", ["cast", "restore"])
+def test_repacked_resident_call_keeps_serving_snapshot(monkeypatch, write):
+    from concurrent.futures import ThreadPoolExecutor
+    from dataclasses import replace
+    from threading import Event
+    monkeypatch.setattr(nax, "nax_available", lambda: False)
+    stock, tile = _packed_pair(bias = True)
+    x = mx.ones((1, 1, 512), mx.bfloat16)
+    expected = stock(x)
+    state = tile._resident
+    mx.eval(expected, x, state.bias)
+    start, proceed = Event(), Event()
+    def launch(x, weight):
+        start.set()
+        assert proceed.wait(5)
+        return state.routes[1](x, weight)
+    tile._resident = replace(state, routes = (None, launch, *state.routes[2:]))
+    call = tile.__call__
+    def read():
+        with mx.stream(mx.new_stream(mx.gpu)):
+            result = call(x)
+            mx.eval(result)
+            return result
+    with ThreadPoolExecutor(1) as pool, repack.conversion_lock, tile._dtype_lock, tile._storage_lock:
+        in_flight = pool.submit(read)
+        try:
+            assert start.wait(2), "resident reader waited on projection storage"
+            if write == "cast":
+                tile.set_dtype(mx.float16)
+                stock.set_dtype(mx.float16)
+                assert tile._resident.generation > state.generation and tile._resident.dtype == mx.float16
+            else:
+                tile._to_stock()
+            tile.bias = stock.bias = mx.ones_like(stock.bias)
+        finally:
+            proceed.set()
+    assert _same_bits([in_flight.result()], [expected])
+    if write == "restore":
+        monkeypatch.setattr(tile, "_storage_lock", None)
+    assert _same_bits([call(x.astype(stock.scales.dtype))], [stock(x.astype(stock.scales.dtype))])
+    if write == "cast":
+        assert tile._resident.bias is tile.bias
+    else:
+        assert tile._resident is None
+
+
+@metal_only
+@pytest.mark.parametrize("boundary", ["train", "unfreeze", "scales"])
+def test_repacked_inference_boundary(boundary):
+    stock, packed = _packed_pair(bias = True)
+    root = nn.Module()
+    root.layers = [nn.Module(), packed]
+    x = mx.ones((1, 512), stock.scales.dtype)
+    if boundary == "train":
+        root.train()
+        assert packed.training
+    else:
+        keys = "scales" if boundary == "scales" else None
+        root.unfreeze(keys = keys)
+        stock.unfreeze(keys = keys)
+        assert set(packed.trainable_parameters()) == set(stock.trainable_parameters())
+    assert type(packed) is nn.QuantizedLinear and list(packed) == list(stock)
+    assert _same_bits([*packed.values(), packed(x)], [*stock.values(), stock(x)])

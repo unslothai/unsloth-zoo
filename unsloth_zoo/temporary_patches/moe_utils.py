@@ -2512,6 +2512,8 @@ def _grouped_mm_trains_on(device):
             y = torch._grouped_mm(x_d, w_d, offs = offs)
             dx, dw = torch.autograd.grad(y, (x_d, w_d), dy.to(device = device, dtype = dtype))
             spans = list(zip([0] + ends[:-1], ends))
+            # float32 on the probed device: host-BLAS CPU matmuls SIGILL on AMD ROCm wheels when the CPU lacks AVX2.
+            x, w, dy = (t.to(device = device, dtype = torch.float32) for t in (x, w, dy))
             want = (
                 ("forward", y, torch.cat([x[s:e] @ w[g] for g, (s, e) in enumerate(spans)])),
                 ("dX", dx, torch.cat([dy[s:e] @ w[g].T for g, (s, e) in enumerate(spans)])),
@@ -2521,7 +2523,7 @@ def _grouped_mm_trains_on(device):
                 # The exact answers are small integers (at most 192, exact in bf16 / fp16), so a wrong kernel misses
                 # by 1 or more. A correct one can still carry fp32 accumulation residue: gfx1151's grouped_mm gives
                 # 2**-19 where the answer is 0. Half a unit tells the two apart; `not <=` also rejects a NaN.
-                if got.shape != ref.shape or not float((got.detach().double().cpu() - ref).abs().max()) <= 0.5:
+                if got.shape != ref.shape or not float((got.detach().float() - ref).abs().max()) <= 0.5:
                     raise RuntimeError(f"{name} differs from per-expert matmuls")
         return None
     except torch.OutOfMemoryError:

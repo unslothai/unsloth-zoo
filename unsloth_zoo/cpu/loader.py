@@ -630,6 +630,8 @@ def _compile_layers(model):
     for layer in layers:
         layer.compile(dynamic = dynamic)
     _fall_back_to_eager_on_compile_error(layers)
+    from .ops import drop_right_pad_mask_before_compiled_layers
+    drop_right_pad_mask_before_compiled_layers(getattr(model, name))
     return len(layers)
 
 
@@ -1626,6 +1628,8 @@ class FastCPUModel:
         # None keeps whatever from_pretrained / get_peft_model set up; an explicit value switches it.
         if use_gradient_checkpointing is not None and hasattr(model, "gradient_checkpointing_enable"):
             model._unsloth_cpu_gradient_checkpointing = use_gradient_checkpointing
+            from .trainer import restore_partial_checkpointing
+            restore_partial_checkpointing(model)
             if use_gradient_checkpointing:
                 if not _non_reentrant_checkpointing_on(model):
                     model.gradient_checkpointing_enable(gradient_checkpointing_kwargs = {"use_reentrant": False})

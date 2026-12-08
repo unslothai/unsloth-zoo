@@ -47,9 +47,11 @@ def test_residual_streams(config, streams):
 
 def test_reserve_activations_scale_with_streams():
     seq = 16384
-    one = estimate_training_reserve_bytes(_cfg("llama"), seq, logit_rows = 0, safety_bytes = 0, fragmentation = 0)
+    one = estimate_training_reserve_bytes(_cfg("llama"), seq, logit_rows = 0, safety_bytes = 0, fragmentation = 0,
+        flash_attention = False)
     four = estimate_training_reserve_bytes(
-        _cfg("qwen4_moe_text", hc_count = 4), seq, logit_rows = 0, safety_bytes = 0, fragmentation = 0
+        _cfg("qwen4_moe_text", hc_count = 4), seq, logit_rows = 0, safety_bytes = 0, fragmentation = 0,
+        flash_attention = False,
     )
     assert one == seq * 2048 * 48
     assert four == 4 * one

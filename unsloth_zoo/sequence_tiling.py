@@ -43,13 +43,48 @@ def _torch_checkpoint_fn():
 pass
 
 
+# (start, rows) of the running tile in the flattened rows, None outside one; also set in its recompute.
+_CURRENT_TILE = [None]
+
+
+def current_tile():
+    return _CURRENT_TILE[0]
+pass
+
+
+# Traced (unroll) tiles: (start, rows) as traced values, read at trace time by code that passes them to an op.
+_TRACED_TILE = [None]
+
+
+def traced_tile():
+    return _TRACED_TILE[0]
+pass
+
+
+def _publishes_traced_tile():
+    # Only routing replay reads it: the store is a side effect an enclosing checkpoint (a checkpointed layer) rejects.
+    replay = sys.modules.get("unsloth_zoo.routing_replay")
+    return replay is not None and getattr(replay, "_READS_TRACED_TILE", False)
+pass
+
+
+def _run_in_tile(span, fn, *args):
+    previous = _CURRENT_TILE[0]
+    _CURRENT_TILE[0] = span
+    try:
+        return fn(*args)
+    finally:
+        _CURRENT_TILE[0] = previous
+pass
+
+
 def _owned(fn, x, *args):
     """Runs on a copy of the rows: a fused LoRA MLP with inplace=True writes dX into the shared input."""
     return fn(x.clone(), *args)
 pass
 
 
-def _checkpoint(fn, args, preserve_rng_state):
+def _checkpoint(fn, args, preserve_rng_state, span = None):
     # Inductor min-cut fails on checkpointed one-row tiles (torch 2.14+); skip checkpoint.
     if _is_compiling() and args[0].numel() <= args[0].shape[-1]:
         return _owned(fn, *args)
@@ -62,7 +97,7 @@ def _checkpoint(fn, args, preserve_rng_state):
     flag = _block_inline_flag()
     return _torch_checkpoint_fn()(
         functools.partial(_replay_tile, body, _tile_gc_flag(), choice = [None],
-                          inline = None if flag is None else flag[0]), *args,
+                          inline = None if flag is None else flag[0], span = span), *args,
         use_reentrant = False, preserve_rng_state = preserve_rng_state,
     )
 pass
@@ -89,7 +124,7 @@ def _tile_gc_flag():
 pass
 
 
-def _replay_tile(fn, gc_flag, *args, choice = None, inline = None):
+def _replay_tile(fn, gc_flag, *args, choice = None, inline = None, span = None):
     """Forward and recompute must read the same in_gradient_checkpoint_recompute(); else CheckpointError."""
     tls = _gc_tls() if gc_flag is not None else None
     previous = getattr(tls, "active", False) if tls is not None else None
@@ -99,6 +134,8 @@ def _replay_tile(fn, gc_flag, *args, choice = None, inline = None):
     inline_previous = flag[0] if flag is not None else None
     if flag is not None:
         flag[0] = inline
+    tile_previous = _CURRENT_TILE[0]
+    _CURRENT_TILE[0] = span
     try:
         body = fn.args[0] if isinstance(fn, functools.partial) and fn.func is _owned and fn.args else None
         if isinstance(body, _TileBody):
@@ -113,6 +150,7 @@ def _replay_tile(fn, gc_flag, *args, choice = None, inline = None):
             raise exc.with_traceback(None)
         raise
     finally:
+        _CURRENT_TILE[0] = tile_previous
         if tls is not None:
             tls.active = previous
         if flag is not None:
@@ -256,13 +294,22 @@ def tiled_call(fn, x, *token_args, n_tiles, needs_rng = True, output_contract = 
     main_buf = None
     tile_ndim = flat.dim()
 
+    publish = compiling and _publishes_traced_tile()
+    traced_previous = _TRACED_TILE[0] if publish else None
     for i, (start, length) in enumerate(bounds):
         x_tile = flat.narrow(dim, start, length)
         args = (x_tile,) + tuple(None if a is None else a.narrow(dim, start, length) for a in token_flat)
+        # Traced (unroll), a Python global would only be set at trace time: the traced span goes to the
+        # tile's ops as graph values instead (set out here, a checkpointed body must not mutate globals).
+        span = None if compiling else (start, rows)
+        if publish:
+            _TRACED_TILE[0] = (start, rows)
         if grad:
-            out = _checkpoint(fn, args, needs_rng)
-        else:
+            out = _checkpoint(fn, args, needs_rng, span)
+        elif span is None:
             out = fn(*args)
+        else:
+            out = _run_in_tile(span, fn, *args)
         if is_tuple is None:
             is_tuple = isinstance(out, (tuple, list))
             outs0 = tuple(out) if is_tuple else (out,)
@@ -298,6 +345,8 @@ def tiled_call(fn, x, *token_args, n_tiles, needs_rng = True, output_contract = 
                 pieces[j].append(o)
         pass
     pass
+    if publish:
+        _TRACED_TILE[0] = traced_previous
 
     results = []
     for j, c in enumerate(contract):

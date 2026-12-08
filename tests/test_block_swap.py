@@ -20,6 +20,8 @@ loaded from file since import unsloth_zoo needs unsloth, and conftest stubs torc
 import importlib.util
 import os
 
+import pytest
+
 import types
 
 import torch
@@ -789,13 +791,18 @@ def test_enter_leave_follow_explicit_indices():
 
 def test_reserve_estimate_scales_with_tokens():
     from types import SimpleNamespace
+    import functools
     cfg = SimpleNamespace(hidden_size = 4096, vocab_size = 128256)
-    one = estimate_training_reserve_bytes(cfg, 2048, safety_bytes = 0, fragmentation = 0)
-    four = estimate_training_reserve_bytes(cfg, 2048, batch_size = 4, safety_bytes = 0, fragmentation = 0)
-    # Activations scale with tokens; logits are capped at 2048 rows.
-    assert four - one == 3 * 2048 * 4096 * 48
-    assert estimate_training_reserve_bytes(cfg, 2048, extra_bytes = 7, safety_bytes = 0, fragmentation = 0) == one + 7
-    assert estimate_training_reserve_bytes(cfg, 2048, safety_bytes = 0) == one + one // 16
+    est = functools.partial(estimate_training_reserve_bytes, flash_attention = False)
+    one = est(cfg, 2048, safety_bytes = 0, fragmentation = 0)
+    four = est(cfg, 2048, batch_size = 4, safety_bytes = 0, fragmentation = 0)
+    eight = est(cfg, 2048, batch_size = 8, safety_bytes = 0, fragmentation = 0)
+    # Logits (capped at 2048 rows) and activations never peak together; past the logits activations scale with tokens.
+    assert one == 2048 * 128256 * 4
+    assert four == 4 * 2048 * 4096 * 48
+    assert eight - four == 4 * 2048 * 4096 * 48
+    assert est(cfg, 2048, extra_bytes = 7, safety_bytes = 0, fragmentation = 0) == one + 7
+    assert est(cfg, 2048, safety_bytes = 0) == one + one // 16
 
 
 def test_pool_bytes_shares_one_pool_across_layouts_unless_disabled(monkeypatch):
@@ -2943,3 +2950,36 @@ def test_swapped_layer_on_another_card_gets_its_buffers_there():
     if torch.cuda.device_count() < 2:
         __import__("pytest").skip("needs 2 GPUs")
     _permuted_swap_forward("cuda:0", "cuda:1")
+
+
+# Qwen3-8B 4-bit, LoRA r16 (43,646,976 fp32 params under adamw_8bit: grad 4 + moments 2 bytes), 2048-token rows,
+# Unsloth checkpointing. Measured step peak (reserved, above the loaded model, third step) and the free memory the
+# trainer saw after the load. T4 = sm75 (no flash attention), L4 = sm89.
+_QWEN3_8B = dict(hidden_size = 4096, vocab_size = 151936, num_attention_heads = 32, head_dim = 128)
+_LORA_EXTRA = 43_646_976 * (4 + 2)
+
+
+def _qwen3_reserve_gib(batch, flash):
+    from types import SimpleNamespace
+    return estimate_training_reserve_bytes(SimpleNamespace(**_QWEN3_8B), 2048, batch_size = batch,
+                                           extra_bytes = _LORA_EXTRA, flash_attention = flash) / 2**30
+
+
+@pytest.mark.parametrize("batch, flash, measured_gib, usable_gib", [
+    (8, False, 3.33, 7.315),    # T4, offload off
+    (16, False, 6.36, 7.315),   # T4, offload off fits at 92.6% of the card: "auto" must swap nothing
+    (16, True, 8.30, 14.686),   # L4, offload off
+    (24, True, 12.77, 14.686),  # L4, offload off fits at 90%
+])
+def test_reserve_covers_measured_steps_and_fitting_runs_swap_nothing(batch, flash, measured_gib, usable_gib):
+    reserve = _qwen3_reserve_gib(batch, flash)
+    assert measured_gib <= reserve <= measured_gib * 1.25
+    # usable >= reserve is what makes offload_layers = "auto" keep every layer on the card.
+    assert reserve <= usable_gib
+
+
+def test_reserve_flags_l4_batch_32_that_does_not_fit():
+    # L4 batch 32: offload off ran out of memory; with 13 layers + the embedding swapped the third step still peaked
+    # past the card. The old estimate (14.92 GiB) sat under the 14.69 GiB free, so too little was swapped.
+    reserve = _qwen3_reserve_gib(32, True)
+    assert reserve > 14.686 + 2.0
