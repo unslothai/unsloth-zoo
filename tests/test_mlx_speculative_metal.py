@@ -2488,6 +2488,87 @@ def test_qwen4_decode_steps_run_gated_delta_on_the_fused_block_bit_for_bit(qwen4
     assert list(inference._DECODE_GDN_VERDICTS.values()) == [False] and "fused gated-delta decode step differs" in caplog.text
 
 
+def test_exact_verify_class_cache_tracks_late_imports_and_contract_patches(qwen4, monkeypatch):
+    import sys
+    from mlx_vlm.models.cache import make_prompt_cache
+    from mlx_vlm.models.qwen3_5 import speculative_verifier as q35_verifier
+    from mlx_vlm.models.qwen4_exp import language as q4_lang
+    from unsloth_zoo.mlx import inference
+    model, ids = qwen4
+    lm = model.language_model
+    cache = make_prompt_cache(lm)
+    lm(mx.array([ids[0][:24]]), cache = cache)
+
+    saved_cs = sys.modules.get("mlx_vlm.speculative.cache_state")
+    saved_gd = sys.modules.get("mlx_vlm.models.qwen3_5.gated_delta")
+    with monkeypatch.context() as patch:
+        patch.delitem(sys.modules, "mlx_vlm.speculative.cache_state", raising = False)
+        with inference.exact_batch_invariant_decode(model):
+            cls_no_cs = type(q4_lang._QWEN4_BATCH_INVARIANT_FORWARD)
+            assert "mlx_vlm.speculative.cache_state" not in sys.modules
+        patch.delitem(sys.modules, "mlx_vlm.models.qwen3_5.gated_delta", raising = False)
+        with inference.exact_batch_invariant_decode(model):
+            cls_missing = type(q4_lang._QWEN4_BATCH_INVARIANT_FORWARD)
+            assert "_gated_delta" not in vars(cls_missing)
+    assert sys.modules.get("mlx_vlm.speculative.cache_state") is saved_cs
+    assert sys.modules.get("mlx_vlm.models.qwen3_5.gated_delta") is saved_gd
+    with inference.exact_batch_invariant_decode(model):
+        assert type(q4_lang._QWEN4_BATCH_INVARIANT_FORWARD) not in (cls_no_cs, cls_missing)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(q35_verifier, "gated_delta_update", lambda *a, **kw: None)
+        with inference.exact_batch_invariant_decode(model):
+            cls_alias = type(q4_lang._QWEN4_BATCH_INVARIANT_FORWARD)
+            assert "_gated_delta" not in vars(cls_alias)
+    with inference.exact_batch_invariant_decode(model):
+        cls_restored = type(q4_lang._QWEN4_BATCH_INVARIANT_FORWARD)
+        assert cls_restored is not cls_alias and "_gated_delta" in vars(cls_restored)
+
+    orig_norm = q35_verifier.Qwen3_5BatchInvariantForward.__dict__["_normalize_gated_delta_qk"]
+    raw_fn = orig_norm.__func__
+    alt_norm = staticmethod(type(raw_fn)(raw_fn.__code__, raw_fn.__globals__, raw_fn.__name__, raw_fn.__defaults__, raw_fn.__closure__))
+    with monkeypatch.context() as patch:
+        patch.setattr(q35_verifier.Qwen3_5BatchInvariantForward, "_normalize_gated_delta_qk", alt_norm)
+        with inference.exact_batch_invariant_decode(model):
+            cls_before = type(q4_lang._QWEN4_BATCH_INVARIANT_FORWARD)
+    monkeypatch.setattr(inference, "_DECODE_GDN_VERDICTS", {})
+    monkeypatch.setattr(inference, "_VERIFY_GDN_VERDICTS", {})
+    monkeypatch.setattr(inference, "_TAPE_VERDICTS", {})
+    with inference.exact_batch_invariant_decode(model):
+        cls_after = type(q4_lang._QWEN4_BATCH_INVARIANT_FORWARD)
+        assert cls_after is not cls_before and "_gated_delta" in vars(cls_after)
+        run = _clone(cache)
+        lm(mx.array([[ids[0][24]]]), cache = run)
+        assert list(inference._DECODE_GDN_VERDICTS.values()) == [True]
+        _, _, tx, _ = lm.speculative_verify_logits(mx.array([ids[0][25:29]]), run, lambda lg: lg)
+        tx.abort()
+        assert len(inference._VERIFY_GDN_VERDICTS) == 1 and all(inference._VERIFY_GDN_VERDICTS.values())
+    info = inference._exact_verify_class.cache_info()
+    for _ in range(2):  # each QSA scope entry installs a new selection route
+        with inference.fused_qsa_attention(model), inference.exact_batch_invariant_decode(model):
+            assert inference._exact_route_native(q4_lang.Qwen4ExpQSAIndexer.select_from_projected) is not None
+    after = inference._exact_verify_class.cache_info()
+    assert after.misses == info.misses and after.hits >= info.hits + 2
+
+    mask = q4_lang._create_qwen3_5_attention_mask
+
+    class Adapter:  # equal stand-ins still have to reach the held copy
+        __eq__, __hash__ = lambda self, other: True, lambda self: 0
+        __call__ = lambda self, *args: mask(*args)
+    with monkeypatch.context() as patch:
+        for _ in range(2):
+            patch.setattr(q4_lang, "_create_qwen3_5_attention_mask", Adapter())
+            with inference.exact_batch_invariant_decode(model):
+                held = vars(type(q4_lang._QWEN4_BATCH_INVARIANT_FORWARD))["_model"]
+                assert held.__globals__["_create_qwen3_5_attention_mask"] is q4_lang._create_qwen3_5_attention_mask
+    with inference.exact_batch_invariant_decode(model):
+        plain = type(q4_lang._QWEN4_BATCH_INVARIANT_FORWARD)
+    with monkeypatch.context() as patch:
+        patch.setattr(q35_verifier, "hasattr", hasattr, raising = False)  # a global the taped gated delta reads
+        with inference.exact_batch_invariant_decode(model):
+            assert type(q4_lang._QWEN4_BATCH_INVARIANT_FORWARD) is not plain
+
+
 @pytest.mark.parametrize("parts", [4, 128, 129])  # releases split in 128, where most heads span the nine shards that fit
 def test_resident_ple_lookup_reads_the_stock_rows_on_the_gpu_bit_for_bit(qwen4, monkeypatch, parts):
     import numpy as np
