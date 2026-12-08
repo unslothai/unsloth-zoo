@@ -131,3 +131,21 @@ def test_tiled_nf4_moe_inside_unsloth_checkpoint(monkeypatch, checkpointer):
     _close(loss, ref_loss, dtype)
     for g, r in zip(grads, ref_grads):
         _close(g, r, dtype)
+
+
+@pytest.mark.parametrize("checkpointer", CHECKPOINTERS)
+def test_tile_recompute_reuses_the_kept_base_outputs(monkeypatch, checkpointer):
+    # Kept base outputs nudged off what a recompute gives (as bf16-offloaded inputs do): the tiled backward must read
+    # the kept ones in its recompute too, exactly as the untiled checkpoint's replay does.
+    dtype = H._setup(monkeypatch, "cpu")
+    monkeypatch.setenv("UNSLOTH_MOE_GC_KEEP_BASE", "1")
+    monkeypatch.setenv("UNSLOTH_MOE_GC_KEEP_BASE_MB", "1024")
+    store = KB.KeepSlot.store
+    monkeypatch.setattr(KB.KeepSlot, "store", lambda self, proj, t: store(self, proj, t * (1 + 2**-4)))
+    _, untiled = _run("cpu", dtype, 1, checkpointer)
+    KB.KEEP_BASE_STATS.clear()
+    _, tiled = _run("cpu", dtype, 2, checkpointer)
+    stats = dict(KB.KEEP_BASE_STATS)
+    assert stats.get("stored", 0) > 0 and not stats.get("missing"), stats
+    for g, r in zip(tiled, untiled):
+        _close(g, r, dtype)

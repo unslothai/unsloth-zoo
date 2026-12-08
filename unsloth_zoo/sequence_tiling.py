@@ -128,37 +128,49 @@ def _pin_routing(routing):
     """Tile forward and recompute must route alike, else CheckpointError (MoE routing replay saves more tensors).
 
     A tile's forward can run inside an Unsloth checkpoint replay, whose routing frame hands it the first pass's
-    routing, while its recompute runs later in backward, after that scope closed. The first call notes the routing
-    frame and its cursors; each later call (a recompute, one per backward) restores them for its run.
-    Returns the state to put back, or None."""
+    routing and kept base expert outputs, while its recompute runs later in backward, after that scope closed. The
+    first call notes the routing frame, its cursors and the kept outputs it takes; each later call (a recompute, one
+    per backward) restores them for its run. Returns the state to put back, or None."""
     tls = _routing_tls() if routing is not None else None
     if tls is None:
         return None
     if routing[0] is None:
         frame = getattr(tls, "frame", None)
         cursors = None if frame is None else (frame.replaying, frame.cursor, frame.selection_cursor)
-        routing[0] = (frame, getattr(tls, "suspended", False), cursors)
-        return None
-    frame, suspended, cursors = routing[0]
+        routing[0] = [frame, getattr(tls, "suspended", False), cursors, None]
+        kept = getattr(frame, "kept", None)
+        return (routing, frame, dict(kept)) if kept and frame.replaying else None
+    frame, suspended, cursors, consumed = routing[0]
     previous = (getattr(tls, "frame", None), getattr(tls, "suspended", False))
     tls.frame, tls.suspended = frame, suspended
-    frame_previous = None
+    frame_previous, added = None, ()
     if frame is not None:
         frame_previous = (frame.replaying, frame.cursor, frame.selection_cursor, frame.current)
         frame.replaying, frame.cursor, frame.selection_cursor = cursors
         frame.current = None
-    return previous, frame, frame_previous
+        if consumed:
+            # The forward popped these, so the recompute would rebuild them from its own (maybe rounded) inputs.
+            added = [key for key in consumed if key not in frame.kept]
+            frame.kept.update((key, consumed[key]) for key in added)
+    return previous, frame, frame_previous, added
 pass
 
 
 def _unpin_routing(pinned):
     if pinned is None:
         return
-    (tls_frame, tls_suspended), frame, frame_previous = pinned
+    if len(pinned) == 3:
+        routing, frame, before = pinned
+        consumed = {key: value for key, value in before.items() if key not in frame.kept}
+        routing[0][3] = consumed or None
+        return
+    (tls_frame, tls_suspended), frame, frame_previous, added = pinned
     tls = _routing_tls()
     tls.frame, tls.suspended = tls_frame, tls_suspended
     if frame is not None:
         frame.replaying, frame.cursor, frame.selection_cursor, frame.current = frame_previous
+        for key in added:
+            frame.kept.pop(key, None)   # left over when the recompute stopped early
 pass
 
 
