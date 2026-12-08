@@ -281,7 +281,7 @@ def test_fusable_declines_under_modes_transforms_and_views():
     assert not soft_ce._fusable(x, torch._neg_view(t))
     seen = []
     torch.func.vmap(lambda a: seen.append(soft_ce._fusable(x, t)) or a)(torch.zeros(2))
-    torch.jit.trace(lambda a: seen.append(soft_ce._fusable(x, t)) or a * 1, torch.zeros(2))
+    torch.jit.trace(lambda a: seen.append(soft_ce._fusable(x, t)) or a * 1, torch.zeros(2), check_trace = False)
     assert seen == [False, False]
 
 
@@ -295,15 +295,18 @@ def _ref64(student, teacher):
 
 
 @kernel
-@pytest.mark.parametrize("case", ["teacher_block0_masked", "both_block0_masked", "student_block0_masked_off_support",
-                                  "bf16_spread"])
+@pytest.mark.parametrize("case", ["teacher_block0_masked", "two_blocks_masked", "both_block0_masked",
+                                  "student_block0_masked_off_support", "bf16_spread"])
 def test_masked_or_extreme_first_block_stays_finite(monkeypatch, case):
     g = torch.Generator(device = _DEV).manual_seed(4)
-    V = 5000
+    V = 9000 if case == "two_blocks_masked" else 5000
     x = torch.randn(2, V, generator = g, device = _DEV)
     t = torch.randn(2, V, generator = g, device = _DEV)
     if case == "teacher_block0_masked":
         t[:, :4096] = float("-inf")
+    elif case == "two_blocks_masked":
+        t[:, :8192] = float("-inf")
+        x[:, :8192] = float("-inf")
     elif case == "both_block0_masked":
         t[:, :4096] = float("-inf")
         x[:, :4096] = float("-inf")
@@ -343,3 +346,15 @@ def test_second_backward_or_shared_logits_raise_instead_of_corrupting(monkeypatc
     loss = 0.1 * (logits ** 2).sum() + _apply(monkeypatch, logits, t)[0]
     with pytest.raises(RuntimeError, match = "modified by an inplace operation"):
         loss.backward()
+
+
+@kernel
+def test_student_masked_under_teacher_support_is_inf_not_nan(monkeypatch):
+    # KL is +inf when the teacher puts mass where the student logit is -inf; torch says inf, never NaN.
+    g = torch.Generator(device = _DEV).manual_seed(6)
+    x = torch.randn(2, 9000, generator = g, device = _DEV)
+    t = torch.randn(2, 9000, generator = g, device = _DEV)
+    x[:, :8192] = float("-inf")
+    ref = F.kl_div(F.log_softmax(x, -1), F.softmax(t, -1), reduction = "sum")
+    loss, _ = _apply(monkeypatch, x.clone().requires_grad_(), t)
+    assert torch.isposinf(ref) and torch.isposinf(loss)
