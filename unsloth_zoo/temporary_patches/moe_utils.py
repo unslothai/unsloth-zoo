@@ -6251,12 +6251,9 @@ def _matches_transformers_inkling2(klass, attr) -> bool:
         stock_class = _transformers_inkling2_class(klass.__name__)
         stock = getattr(stock_class, attr, None) if stock_class is not None else None
         if stock is not None and mine is not None:
-            if mine is stock:
-                # Live class attribute: an in-place class patch defined elsewhere fails the file check.
-                ok = _defined_in_class_module(klass, mine) and (
-                    delegate is None or _defined_in_class_module(klass, delegate)
-                )
-            else:
+            # Every wrapper layer from the class's file / torch.compile / Unsloth: a grad-mode or user wrapper fails.
+            ok = _defined_in_class_module(klass, mine) and (delegate is None or _defined_in_class_module(klass, delegate))
+            if ok and mine is not stock:
                 expected = _normalized_function_source(stock)
                 got = _normalized_function_source(mine)
                 if attr == "forward" and got is not None and f"{klass.__name__}_forward(" in got:
@@ -6399,11 +6396,11 @@ def _fused_inkling2_softcap_gate(module, gate_up):
         return None
     if _sw is None or not hasattr(_sw, "ACT_INKLING_SOFTCAP") or not _sw.fused_swiglu_supported(gate_up):
         return None
+    # Eager frames only: compiled frames, JIT / FX tracing and torch.func / forward AD keep the stock activation.
+    if torch.compiler.is_compiling() or torch.jit.is_tracing() or _autodiff_transform_active() or _proxy_tracing():
+        return None
     caps = _inkling2_softcap_caps(module)
     if caps is None:
-        return None
-    # Eager frames only: compiled frames, torch.func / forward AD and FX tracing keep the stock activation.
-    if torch.compiler.is_compiling() or _autodiff_transform_active() or _proxy_tracing():
         return None
     if not _inkling2_gate_probe(module, gate_up, caps):
         return None

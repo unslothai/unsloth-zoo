@@ -464,3 +464,22 @@ def test_is_grads_batched_keeps_fusion_enabled():
     (ge,) = torch.autograd.grad(_eager_own_gate(experts, x), x, grads, is_grads_batched = True)
     assert _bits_equal(g, ge)
     assert not sw._STATE["failed"]
+
+
+def test_grad_mode_wrapped_cache_delegate_is_declined(tmp_path, monkeypatch):
+    module = _cache_module(tmp_path, "unsloth_compiled_module_inkling2_loop_test_nograd")
+    experts = _experts(True)
+    experts.act_fn = module.Inkling2LoopSoftcappedSwiGLU(GATE_CAP, UP_CAP)
+    assert moe_utils._inkling2_softcap_caps(experts) == (GATE_CAP, UP_CAP)
+    monkeypatch.setattr(module, "Inkling2LoopSoftcap_forward", torch.no_grad()(module.Inkling2LoopSoftcap_forward))
+    assert moe_utils._inkling2_softcap_caps(experts) is None
+
+
+def test_jit_tracing_keeps_the_eager_activation(monkeypatch):
+    patch_inkling2_moe_experts()
+    experts = _experts(True)
+    monkeypatch.setattr(moe_utils, "_inkling2_softcap_caps", lambda m: pytest.fail("fused path entered while tracing"))
+    monkeypatch.setattr(moe_utils._MOE_FUSED_SWIGLU, "fused_swiglu_supported", lambda g: True)
+    x = _gate_up(torch.float32)
+    traced = torch.jit.trace(lambda t: moe_utils._apply_own_gate(experts, t), (x,), check_trace = False)
+    assert _bits_equal(traced(x), _eager_own_gate(experts, x))
