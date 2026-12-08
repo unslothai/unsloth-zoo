@@ -6198,13 +6198,14 @@ def _normalized_function_source(func):
 
 
 def _transformers_inkling2_class(class_name):
-    import importlib
-
-    module = "inkling2_loop" if class_name.startswith("Inkling2Loop") else "inkling2"
     try:
-        return getattr(importlib.import_module(f"transformers.models.{module}.modeling_{module}"), class_name, None)
+        if class_name.startswith("Inkling2Loop"):
+            from transformers.models.inkling2_loop import modeling_inkling2_loop as module
+        else:
+            from transformers.models.inkling2 import modeling_inkling2 as module
     except Exception:
         return None
+    return getattr(module, class_name, None)
 
 
 def _matches_transformers_inkling2(klass, attr) -> bool:
@@ -6347,9 +6348,9 @@ def _fused_inkling2_softcap_gate(module, gate_up):
         return None
     act = _sw.ACT_INKLING_SOFTCAP
     eager_rounding = not torch.compiler.is_compiling()
-    if eager_rounding and not _sw.fused_swiglu_self_check(gate_up.device, gate_up.dtype, act, False, caps[0], caps[1]):
-        return None
     if not _inkling2_gate_probe(module, gate_up, caps):
+        return None
+    if eager_rounding and not _sw.fused_swiglu_self_check(gate_up.device, gate_up.dtype, act, False, caps[0], caps[1]):
         return None
     return _sw.moe_fused_swiglu(gate_up, act, False, caps[0], caps[1], eager_rounding)
 
