@@ -4395,23 +4395,43 @@ def grpo_host_lengths_to_device(lengths, device):
 pass
 
 
-def grpo_packing_bins(lengths, cap):
+def grpo_packing_bins(lengths, cap, padded = False):
     """Contiguous row ranges [(lo, hi), ...] whose real tokens each fit one packed forward of at most `cap` tokens
     (one padded [batch_size, L] mini-batch's). Greedy, so it never needs more forwards than the padded loop's
-    mini-batches. None when one row alone does not fit (the padded loop runs instead)."""
+    mini-batches. None when one row alone does not fit (the padded loop runs instead).
+    padded=True: the model re-pads a packed forward to one row per document (_unsloth_packed_rows_per_document),
+    so a bin costs its non-empty rows times its longest row."""
     limit = int(cap)
-    bins, lo, total = [], 0, 0
+    bins, lo, total, rows, longest = [], 0, 0, 0, 0
     for i, n in enumerate(lengths):
         n = int(n)
         if n > limit:
             return None
-        if total + n > limit and i > lo:
+        if padded:
+            cost = (rows + (n > 0)) * max(longest, n)
+        else:
+            cost = total + n
+        if cost > limit and i > lo:
             bins.append((lo, i))
-            lo, total = i, 0
+            lo, total, rows, longest = i, 0, 0, 0
         total += n
+        rows += n > 0
+        longest = max(longest, n)
     if lo < len(lengths):
         bins.append((lo, len(lengths)))
     return bins
+pass
+
+
+def grpo_packing_forward_tokens(lengths, bins, padded = False):
+    """Tokens of the largest packed forward over `bins`: the size the trusted envelope, the unsafe mark and an OOM
+    refer to. padded=True: documents times the longest one (the model re-pads per document)."""
+    largest = 0
+    for lo, hi in bins:
+        part = [int(n) for n in lengths[lo:hi] if int(n) > 0]
+        if part:
+            largest = max(largest, len(part) * max(part) if padded else sum(part))
+    return largest
 pass
 
 
@@ -5485,20 +5505,27 @@ def grpo_accumulated_loss(
                 _pack_T = sum(_pack_nz_cpu)
                 _pack_W = logits_to_keep + max_left_pad
                 _pack_maxseg = max(_pack_nz_cpu) if _pack_nz_cpu else 0
-                # sliding-window models lose the per-sequence local window in a packed stream
+                # sliding-window models lose the per-sequence local window in a packed stream, unless the model
+                # splits packed rows into one row per document itself (Unsloth's DeepSeek-V4.1)
                 _pack_sw = getattr(getattr(unwrapped_model, "config", None), "sliding_window", None)
-                _pack_sw_ok = not (isinstance(_pack_sw, int) and _pack_sw > 0 and _pack_maxseg > _pack_sw)
+                _pack_sw_ok = getattr(unwrapped_model, "_unsloth_packed_rows_per_document", False) is True or not (
+                    isinstance(_pack_sw, int) and _pack_sw > 0 and _pack_maxseg > _pack_sw
+                )
                 _pack_unsafe = getattr(unwrapped_model, "_unsloth_seq_packing_grad_unsafe_T", None)
                 # One packed forward per bin of whole rows, each within one padded [batch_size, L] mini-batch's
                 # tokens (the chunked loop's cap): a batch that fits is one bin, as before, and a larger one packs
                 # in a few bins instead of falling back to the padded loop. None: one row alone does not fit.
-                from unsloth_zoo.rl_replacements import grpo_packing_bins, grpo_packing_multirow_counts
-                _pack_bins = grpo_packing_bins(_pack_lengths_cpu, batch_size * _pack_L)
+                from unsloth_zoo.rl_replacements import (
+                    grpo_packing_bins, grpo_packing_forward_tokens, grpo_packing_multirow_counts,
+                )
+                # The model re-pads each packed forward to one row per document: bins and sizes count that.
+                _pack_per_doc = getattr(unwrapped_model, "_unsloth_packed_rows_per_document", False) is True
+                _pack_bins = grpo_packing_bins(_pack_lengths_cpu, batch_size * _pack_L, padded = _pack_per_doc)
                 _pack_capped = _pack_bins is None
-                if _pack_bins is not None and len(_pack_bins) > 1:
-                    # From here on _pack_T is the longest packed forward's tokens: the length the trusted envelope,
+                if _pack_bins is not None and (_pack_per_doc or len(_pack_bins) > 1):
+                    # From here on _pack_T is the largest packed forward's tokens: the length the trusted envelope,
                     # the unsafe mark and an OOM refer to.
-                    _pack_T = max(sum(_pack_lengths_cpu[_b_lo:_b_hi]) for _b_lo, _b_hi in _pack_bins)
+                    _pack_T = grpo_packing_forward_tokens(_pack_lengths_cpu, _pack_bins, padded = _pack_per_doc)
                 # skip the whole packed forward for a known-unsafe length region (a prior moderate mismatch or a
                 # packed OOM), before the flatten and the active-row read, so a capped batch costs one sync
                 _pack_capped = _pack_capped or (_pack_unsafe is not None and _pack_T >= _pack_unsafe)
