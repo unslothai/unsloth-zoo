@@ -161,7 +161,7 @@ def test_other_attention_routers_and_indexer_stand_ins_are_left_alone(patched, m
     assert not zoo._qsa_doc_flex_ok(attention, hidden, counts, {})
 
 
-@pytest.mark.parametrize("seed", range(4))
+@pytest.mark.parametrize("seed", range(6))
 def test_block_mask_is_exact_document_causal(seed):
     g = torch.Generator().manual_seed(seed)
     b, s = 2, 300 + 37 * seed
@@ -173,6 +173,8 @@ def test_block_mask_is_exact_document_causal(seed):
             documents[row, pos: pos + n] = doc
             pos += n + int(torch.randint(0, 3, (1,), generator = g))
             doc += 1
+    if seed >= 4:
+        documents[:, 150:153] = -1      # a hole inside a document: the document-id mask_mod takes over
     block_mask = zoo._qsa_document_block_mask(documents)
     positions = torch.arange(s)
     want = (documents[:, :, None] == documents[:, None, :]) & (documents[:, None, :] >= 0) & (

@@ -1328,9 +1328,23 @@ def _qsa_document_block_mask(documents):
     partial_count, partial_index = _pack(any_visible & ~full, n)
     full_count, full_index = _pack(full & any_visible, n)
 
-    def mask_mod(b_idx, h_idx, q_idx, kv_idx):
-        doc = ids[b_idx, kv_idx]
-        return (ids[b_idx, q_idx] == doc) & (q_idx >= kv_idx) & (doc >= 0)
+    # Documents without holes (packed rows, left / right padding): each query sees [first token of its document, q],
+    # one query-side read per element. Padding queries get an empty interval.
+    positions = torch.arange(n * block, device = documents.device).expand(b, -1)
+    # Valid ids never decrease along a row: the running max is the previous valid token's document.
+    previous = torch.cat([ids.new_full((b, 1), -2), ids.cummax(dim = 1)[0][:, :-1]], dim = 1)
+    starts = torch.where((ids != previous) & (ids >= 0), positions, 0).cummax(dim = 1)[0]
+    seen = (ids >= 0).int().cumsum(dim = 1)
+    before = torch.where(starts > 0, seen.gather(1, (starts - 1).clamp_min(0)), 0)
+    if bool(((seen - before == positions - starts + 1) | (ids < 0)).all()):
+        starts = torch.where(ids >= 0, starts, positions + 1)
+
+        def mask_mod(b_idx, h_idx, q_idx, kv_idx):
+            return (kv_idx >= starts[b_idx, q_idx]) & (q_idx >= kv_idx)
+    else:
+        def mask_mod(b_idx, h_idx, q_idx, kv_idx):
+            doc = ids[b_idx, kv_idx]
+            return (ids[b_idx, q_idx] == doc) & (q_idx >= kv_idx) & (doc >= 0)
 
     return BlockMask.from_kv_blocks(
         partial_count, partial_index, full_count, full_index,
