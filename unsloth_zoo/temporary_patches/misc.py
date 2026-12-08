@@ -1066,6 +1066,16 @@ def _from_kv_blocks_takes_seq_lengths():
         return False
 
 
+def _starts_at_zero(cache_position):
+    # The scalar read syncs: never under CUDA graph capture; make_fx and similar tracers raise, so decline.
+    try:
+        if cache_position.is_cuda and torch.cuda.is_current_stream_capturing():
+            return False
+        return int(cache_position[0]) == 0
+    except Exception:
+        return False
+
+
 def _packed_flex_causal_mask(signature, args, kwargs, masking_utils):
     if signature is None or _is_tracing_masks():
         return None
@@ -1109,7 +1119,7 @@ def _packed_flex_causal_mask(signature, args, kwargs, masking_utils):
     cache_position = arguments.get("cache_position", None)
     if cache_position is not None and (
         not isinstance(cache_position, torch.Tensor) or cache_position.ndim != 1
-        or cache_position.numel() != q_length or int(cache_position[0]) != 0
+        or cache_position.numel() != q_length or not _starts_at_zero(cache_position)
     ):   # flex reads cache_position[0] as a query offset even without a cache
         return None
     try:
