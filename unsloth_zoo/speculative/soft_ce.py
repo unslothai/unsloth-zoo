@@ -48,7 +48,7 @@ if triton is not None:
     def _soft_kl_fwd_kernel(
         X, T, LOSS, LSE_X, LSE_T, HIT,
         stride_x, stride_t, V,
-        BLOCK: tl.constexpr,
+        BLOCK: tl.constexpr,  # vocab columns per loop step (power of two)
     ):
         row = tl.program_id(0).to(tl.int64)
         x_ptr = X + row * stride_x
@@ -99,7 +99,7 @@ if triton is not None:
     def _soft_kl_bwd_kernel(
         X, T, LSE_X, LSE_T, GRAD,
         stride_x, stride_t, V,
-        BLOCK: tl.constexpr,
+        BLOCK: tl.constexpr,  # vocab columns per loop step (power of two)
     ):
         row = tl.program_id(0).to(tl.int64)
         x_ptr = X + row * stride_x
