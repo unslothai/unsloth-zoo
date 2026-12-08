@@ -1260,16 +1260,211 @@ def _qsa_topk_sparse_ok(module, hidden_states, input_shape, kwargs, position_emb
     return None
 
 
+# Exact only while each document fits the indexer budget (top-k then keeps every visible group).
+QWEN4_QSA_DOC_FLEX_STATS = {"flex": 0, "masks": 0, "over_budget": 0, "fallback": 0}
+_DOC_FLEX_BLOCK = 128
+_DOC_FLEX_ATTR = "_unsloth_qsa_doc_flex"
+_DOC_FLEX_FAILED = {}
+
+
+def _qsa_doc_flex_mode():
+    value = os.environ.get("UNSLOTH_QWEN4_QSA_DOC_FLEX", "1").strip().lower()
+    return "0" if value in ("0", "false", "off", "no") else ("force" if value == "force" else "1")
+
+
+def _qsa_doc_flex_device_ok(query_like, mode):
+    if mode == "force":
+        return True
+    from unsloth_zoo.sparse_attention import _flex_eligible
+    key = (query_like.device.type, query_like.device.index, query_like.dtype, query_like.shape[-1])
+    return key not in _DOC_FLEX_FAILED and _flex_eligible(query_like)
+
+
+def _qsa_document_ids(counts, seq, ratio, budget):
+    if not isinstance(counts, torch.Tensor) or counts.dim() not in (1, 2) or counts.is_floating_point():
+        return None
+    counts = torch.atleast_2d(counts)
+    if counts.shape[-1] < seq + 1:
+        return None
+    counts = counts[:, -(seq + 1):].long()
+    increments = counts.diff(dim = 1)
+    valid = increments > 0
+    query_counts = counts[:, 1:].masked_fill(~valid, 0)
+    jumps = increments > 1
+    sequence_starts = torch.where(jumps, query_counts - 1, 0).cummax(dim = 1)[0]
+    visible_groups = query_counts // ratio - sequence_starts // ratio
+    unaligned = (sequence_starts % ratio != 0) & valid
+    over = (visible_groups.masked_fill(~valid, 0).amax() > budget // ratio) | unaligned.any() | (increments < 0).any()
+    if bool(over):
+        return None
+    documents = jumps.int().cumsum(dim = 1, dtype = torch.int32)
+    return torch.where(valid, documents, -1)
+
+
+def _qsa_document_block_mask(documents):
+    from torch.nn.attention.flex_attention import BlockMask
+    from unsloth_zoo.sparse_attention import _pack
+
+    block = _DOC_FLEX_BLOCK
+    b, s = documents.shape
+    n = -(-s // block)
+    ids = torch.nn.functional.pad(documents, (0, n * block - s), value = -1)
+    tiles = ids.view(b, n, block)
+    valid = tiles >= 0
+    big = torch.iinfo(torch.int32).max
+    low = torch.where(valid, tiles, big).amin(dim = -1)
+    high = torch.where(valid, tiles, -1).amax(dim = -1)
+    some = valid.any(dim = -1)
+    whole = valid.all(dim = -1) & (low == high)
+    q_low, q_high, k_low, k_high = low[:, :, None], high[:, :, None], low[:, None, :], high[:, None, :]
+    rows = torch.arange(n, device = documents.device)
+    lower = rows[None, :, None] >= rows[None, None, :]
+    any_visible = lower & some[:, :, None] & some[:, None, :] & (q_low <= k_high) & (k_low <= q_high)
+    full = (rows[None, :, None] > rows[None, None, :]) & whole[:, :, None] & whole[:, None, :] & (q_low == k_low)
+    partial_count, partial_index = _pack(any_visible & ~full, n)
+    full_count, full_index = _pack(full & any_visible, n)
+
+    # Fast mask needs hole-free documents (checked below) and non-decreasing ids (running max = previous document).
+    positions = torch.arange(n * block, device = documents.device).expand(b, -1)
+    previous = torch.cat([ids.new_full((b, 1), -2), ids.cummax(dim = 1)[0][:, :-1]], dim = 1)
+    starts = torch.where((ids != previous) & (ids >= 0), positions, 0).cummax(dim = 1)[0]
+    seen = (ids >= 0).int().cumsum(dim = 1)
+    before = torch.where(starts > 0, seen.gather(1, (starts - 1).clamp_min(0)), 0)
+    if bool(((seen - before == positions - starts + 1) | (ids < 0)).all()):
+        starts = torch.where(ids >= 0, starts, positions + 1)
+
+        def mask_mod(b_idx, h_idx, q_idx, kv_idx):
+            return (kv_idx >= starts[b_idx, q_idx]) & (q_idx >= kv_idx)
+    else:
+        def mask_mod(b_idx, h_idx, q_idx, kv_idx):
+            doc = ids[b_idx, kv_idx]
+            return (ids[b_idx, q_idx] == doc) & (q_idx >= kv_idx) & (doc >= 0)
+
+    return BlockMask.from_kv_blocks(
+        partial_count, partial_index, full_count, full_index,
+        BLOCK_SIZE = block, mask_mod = mask_mod, seq_lengths = (s, s),
+    )
+
+
+def _qsa_doc_flex_entry(counts, seq, ratio, budget):
+    key = (seq, ratio, budget, counts.device, None if counts.is_inference() else counts._version)
+    cached = getattr(counts, _DOC_FLEX_ATTR, None)
+    if cached is not None and key[-1] is not None and cached[0] == key:
+        return cached[1]
+    documents = _qsa_document_ids(counts, seq, ratio, budget)
+    entry = None
+    if documents is None:
+        QWEN4_QSA_DOC_FLEX_STATS["over_budget"] += 1
+    else:
+        entry = (documents, _qsa_document_block_mask(documents))
+        QWEN4_QSA_DOC_FLEX_STATS["masks"] += 1
+    if key[-1] is not None:
+        try:
+            setattr(counts, _DOC_FLEX_ATTR, (key, entry))
+        except Exception:
+            pass
+    return entry
+
+
+@torch.compiler.disable
+def _qsa_doc_flex_ok(module, hidden_states, attention_mask, kwargs):
+    mode = _qsa_doc_flex_mode()
+    if mode == "0" or kwargs.get("output_attentions") or getattr(module.config, "output_attentions", False):
+        return False
+    if kwargs.get("unsloth_qsa_dense_causal") is True:
+        return False   # plain causal rows: SDPA's fused is_causal kernels are faster
+    if getattr(module.config, "_attn_implementation", "sdpa") not in ("sdpa", "eager"):
+        return False
+    indexer = getattr(module, "indexer", None)
+    if not isinstance(indexer, torch.nn.Module) or (module.training and module.attention_dropout):
+        return False
+    ratio, budget = getattr(indexer, "compress_ratio", None), getattr(indexer, "token_budget", None)
+    if type(ratio) is not int or type(budget) is not int or ratio <= 0 or not isinstance(attention_mask, torch.Tensor):
+        return False
+    batch, seq = hidden_states.shape[:2]
+    if attention_mask.dim() == 2 and attention_mask.shape[0] != batch or attention_mask.dim() == 1 and batch != 1:
+        return False
+    query_like = hidden_states.new_empty((1, 1, 1, module.head_dim))
+    if not _qsa_doc_flex_device_ok(query_like, mode):
+        return False
+    return _qsa_doc_flex_entry(attention_mask, seq, ratio, budget) is not None
+
+
+def _doc_flex_function(query, mode):
+    if query.device.type == "cpu" and mode == "force":
+        from torch.nn.attention.flex_attention import flex_attention
+        return flex_attention, None
+    from unsloth_zoo.sparse_attention import _compiled_flex, _flex_kernel_options
+    return _compiled_flex(), _flex_kernel_options(query)
+
+
+def _doc_dense_attention(query, key, value, documents, scaling):
+    s = query.shape[2]
+    positions = torch.arange(s, device = query.device)
+    visible = (documents[:, :, None] == documents[:, None, :]) & (documents[:, None, :] >= 0)
+    visible = (visible & (positions[:, None] >= positions[None, :]))[:, None]
+    groups = query.shape[1] // key.shape[1]
+    key, value = key.repeat_interleave(groups, dim = 1), value.repeat_interleave(groups, dim = 1)
+    out = torch.nn.functional.scaled_dot_product_attention(query, key, value, attn_mask = visible, scale = scaling)
+    return out.masked_fill(~visible.any(dim = -1, keepdim = True), 0)
+
+
+@torch.compiler.disable
+def _qsa_doc_flex_attend(module, query, key, value, attention_mask, scaling):
+    seq = query.shape[2]
+    documents, block_mask = _qsa_doc_flex_entry(
+        attention_mask, seq, module.indexer.compress_ratio, module.indexer.token_budget)
+    mode = _qsa_doc_flex_mode()
+    if query.device.type == "cpu" and torch.is_grad_enabled() and any(t.requires_grad for t in (query, key, value)):
+        # CPU flex has no backward: CPU training falls back to dense SDPA.
+        return _doc_dense_attention(query, key, value, documents, scaling).transpose(1, 2)
+    flex, options = _doc_flex_function(query, mode)
+    extra = {} if options is None else {"kernel_options": options}
+    try:
+        out = flex(query, key, value, block_mask = block_mask, scale = float(scaling),
+                   enable_gqa = key.shape[1] != query.shape[1], **extra)
+        QWEN4_QSA_DOC_FLEX_STATS["flex"] += 1
+    except Exception as error:
+        if mode == "force" or isinstance(error, torch.OutOfMemoryError) or (
+                query.is_cuda and torch.cuda.is_current_stream_capturing()):
+            raise
+        _DOC_FLEX_FAILED[(query.device.type, query.device.index, query.dtype, query.shape[-1])] = repr(error)[:500]
+        QWEN4_QSA_DOC_FLEX_STATS["fallback"] += 1
+        logger.warning(f"Unsloth: Qwen4 document flex attention failed, using SDPA: {error}")
+        out = _doc_dense_attention(query, key, value, documents, scaling)
+    return out.transpose(1, 2)
+
+
 def qwen4_topk_attention_forward(self, hidden_states, position_embeddings, attention_mask=None, cache=None, **kwargs):
     # Compiler copies this source into its cache: use only `torch`, `self`, the arguments, the lazy imports.
     from unsloth_zoo.temporary_patches.qwen4_exp import (
         _topk_reference, _qsa_topk_sparse_ok, _qsa_topk_sparse_attend, QWEN4_QSA_TOPK_STATS,
+        _qsa_doc_flex_ok, _qsa_doc_flex_attend,
     )
     import sys
     reference = _topk_reference(self, "attention")
     if cache is None:
         cache = kwargs.pop("past_key_values", None)
     input_shape = hidden_states.shape[:-1]
+    # Dense-causal rows skip this check: calling it graph-breaks once per layer.
+    if (cache is None and kwargs.get("unsloth_qsa_dense_causal") is not True
+            and _qsa_doc_flex_ok(self, hidden_states, attention_mask, kwargs)):
+        hidden_shape = (*input_shape, -1, self.head_dim)
+        query_states, gate = torch.chunk(self.q_proj(hidden_states).view(*input_shape, -1, self.head_dim * 2), 2, dim=-1)
+        gate = gate.reshape(*input_shape, -1)
+        query_states = self.q_norm(query_states.view(hidden_shape)).transpose(1, 2)
+        key_states = self.k_norm(self.k_proj(hidden_states).view(hidden_shape)).transpose(1, 2)
+        value_states = self.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
+        cos, sin = position_embeddings
+        rope = sys.modules[reference.__module__].apply_rotary_pos_emb
+        query_states, key_states = rope(query_states, key_states, cos, sin)
+        if query_states.dtype != value_states.dtype:
+            query_states = query_states.to(value_states.dtype)
+            key_states = key_states.to(value_states.dtype)
+        attn_output = _qsa_doc_flex_attend(self, query_states, key_states, value_states, attention_mask, self.scaling)
+        attn_output = attn_output.reshape(*input_shape, -1).contiguous()
+        attn_output = (attn_output * torch.sigmoid(gate)).to(value_states.dtype)
+        return self.o_proj(attn_output), None
     if (
         cache is not None
         or input_shape[-1] <= self.indexer.token_budget + self.indexer.compress_ratio
