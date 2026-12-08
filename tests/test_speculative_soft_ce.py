@@ -37,7 +37,7 @@ def _load(name):
 soft_ce = _load("soft_ce")
 losses = _load("losses")
 cuda = pytest.mark.skipif(
-    not torch.cuda.is_available() or soft_ce.triton is None or torch.version.hip is not None,
+    not torch.cuda.is_available() or soft_ce.triton is None or soft_ce._rocm(),
     reason = "needs CUDA + Triton",
 )
 
@@ -78,9 +78,14 @@ def test_cpu_and_kill_switch_fall_back(monkeypatch):
         assert soft_ce.fused_soft_kl(x.cuda(), x.cuda()) is None
 
 
-def test_rocm_keeps_the_torch_path(monkeypatch):
-    monkeypatch.setattr(torch.version, "hip", "6.4", raising = False)
-    assert not soft_ce.fused_soft_kl_enabled()
+@pytest.mark.parametrize("hip,version,enabled", [
+    (None, "2.11.0+cu130", True), ("6.4", "2.11.0+rocm6.4", False), (None, "2.11.0+rocm7.14.0", False),
+])
+def test_rocm_keeps_the_torch_path(monkeypatch, hip, version, enabled):
+    monkeypatch.setattr(soft_ce, "triton", soft_ce.triton or object())
+    monkeypatch.setattr(torch.version, "hip", hip, raising = False)
+    monkeypatch.setattr(torch, "__version__", version)
+    assert soft_ce.fused_soft_kl_enabled() is enabled
 
 
 @cuda
@@ -173,3 +178,25 @@ def test_large_student_teacher_offset_keeps_fp32_accuracy():
     base, _ = _torch_path(x, t)
     loss, _ = soft_ce.fused_soft_kl(x.clone().requires_grad_(), t)
     assert abs(loss.item() - ref.item()) <= 4 * abs(base.item() - ref.item()) + 1e-5 * ref.abs().item()
+
+
+def test_standalone_load_detects_rocm_without_the_package(tmp_path):
+    # Without the package the ROCm check must still run (rocm_build.py by path), not switch the fused path off.
+    import subprocess
+    import sys
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, "unsloth_zoo", "speculative", "soft_ce.py")
+    script = tmp_path / "probe.py"
+    script.write_text(
+        "import importlib.util, sys, types\n"
+        f"spec = importlib.util.spec_from_file_location('_sc', {os.path.abspath(path)!r})\n"
+        "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)\n"
+        "cuda = types.SimpleNamespace(version = types.SimpleNamespace(hip = None), __version__ = '2.11.0+cu130')\n"
+        "rocm = types.SimpleNamespace(version = types.SimpleNamespace(hip = None), __version__ = '2.11.0+rocm7.13.0')\n"
+        "print(m._is_rocm_torch(cuda), m._is_rocm_torch(rocm), 'unsloth_zoo' in sys.modules)\n",
+        encoding = "utf-8",
+    )
+    root = os.path.abspath(os.path.join(os.path.dirname(path), os.pardir, os.pardir))
+    env = {**os.environ, "PYTHONPATH": root}  # the package is importable, yet a standalone load must not import it
+    out = subprocess.run([sys.executable, str(script)], capture_output = True, text = True, check = True, env = env,
+                         cwd = str(tmp_path))
+    assert out.stdout.split() == ["False", "True", "False"]

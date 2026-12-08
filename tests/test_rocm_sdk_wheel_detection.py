@@ -180,6 +180,7 @@ _GUARDED = (
     "unsloth_zoo/saved_attention.py",
     "unsloth_zoo/score_centering.py",
     "unsloth_zoo/sparse_mqa_kernel.py",
+    "unsloth_zoo/speculative/soft_ce.py",
     "unsloth_zoo/temporary_patches/fla_vendor.py",
     "unsloth_zoo/temporary_patches/gdn_causal_conv1d.py",
     "unsloth_zoo/temporary_patches/gpt_oss_fused_glue.py",

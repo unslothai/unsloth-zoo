@@ -35,10 +35,33 @@ except ImportError:  # CPU only installs
     triton = None
 
 
+def _load_is_rocm_torch():
+    if __package__:  # imported as unsloth_zoo.speculative.soft_ce
+        from unsloth_zoo.rocm_build import is_rocm_torch
+        return is_rocm_torch
+    # Loaded on its own: importing the package would run its __init__, so load rocm_build.py (no imports) by path.
+    import importlib.util
+    path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "rocm_build.py")
+    try:
+        spec = importlib.util.spec_from_file_location("_speculative_rocm_build", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+    except Exception:  # cannot rule ROCm out: keep the torch path
+        return lambda torch_mod: True
+    return module.is_rocm_torch
+
+
+_is_rocm_torch = _load_is_rocm_torch()
+
+
+def _rocm():
+    return _is_rocm_torch(torch)
+
+
 def fused_soft_kl_enabled():
     return (
-        triton is not None and torch.version.hip is None
-        and os.environ.get("UNSLOTH_FUSED_SOFT_KL", "1") != "0"
+        triton is not None and os.environ.get("UNSLOTH_FUSED_SOFT_KL", "1") != "0"
+        and not _rocm()
     )
 
 
