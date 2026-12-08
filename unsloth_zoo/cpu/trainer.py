@@ -315,7 +315,9 @@ def _compile_key(model, seq_len = None, batch = None, autocast = None):
     except Exception:
         dtype = None
     try:
-        trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)  # LoRA rank and targets
+        import hashlib
+        names = ",".join(f"{n}:{tuple(p.shape)}" for n, p in model.named_parameters() if p.requires_grad)
+        trainable = hashlib.sha1(names.encode()).hexdigest()[:12]  # LoRA rank and targets
     except Exception:
         trainable = None
     parts += [str(dtype), autocast, os.environ.get("UNSLOTH_CPU_COMPILE_DYNAMIC", "1"), trainable, seq_len, batch, torch.__version__, sys.platform, platform.machine(), torch.get_num_threads()]
@@ -353,7 +355,10 @@ def _write_compile_record(path, key, entry):
                 pass
             if not isinstance(records, dict):
                 records = {}
-            records[key] = entry
+            if entry is None:
+                records.pop(key, None)
+            else:
+                records[key] = entry
             fd, temporary = tempfile.mkstemp(dir = folder, prefix = ".unsloth_cpu_compile_")
             with os.fdopen(fd, "w", encoding = "utf-8") as file:
                 json.dump(records, file)
@@ -402,6 +407,14 @@ def _fx_cache_counts():
         return 0, 0
 
 
+def _dynamo_compile_seconds():
+    try:
+        from torch._dynamo.utils import compilation_time_metrics
+        return float(sum(compilation_time_metrics.get("_compile.compile_inner", ())))
+    except Exception:
+        return None
+
+
 def _layers_compiled(model):
     """False once the loader dropped the layers back to eager after a compile error."""
     from .loader import _inner_model_name
@@ -437,21 +450,26 @@ def _install_compile_gate(trainer):
             self.path = self.key = None
             self.ended = None
             self.end_graphs = 0
+            self.end_compile = None
             self.between_graphs = False
 
         def on_step_begin(self, args, state, control, **kwargs):
             self.graphs = _graph_count()
             self.started = time.perf_counter()
-            # An evaluation between steps compiles too: its whole gap counts as compile cost.
+            # An evaluation between steps compiles too.
             if self.steps is not None and self.ended is not None and self.graphs > self.end_graphs:
-                self.setup_seconds += self.started - self.ended
+                compiled = _dynamo_compile_seconds()
+                gap = self.started - self.ended
+                if compiled is not None and self.end_compile is not None:
+                    gap = min(gap, max(0.0, compiled - self.end_compile))  # compiler time, not the evaluation itself
+                self.setup_seconds += gap
                 self.between_graphs = True
 
         def on_step_end(self, args, state, control, **kwargs):
             if self.started is None:
                 return
             self._step_end(state)
-            self.ended, self.end_graphs = time.perf_counter(), _graph_count()
+            self.ended, self.end_graphs, self.end_compile = time.perf_counter(), _graph_count(), _dynamo_compile_seconds()
 
         def _step_end(self, state):
             seconds = time.perf_counter() - self.started
@@ -511,6 +529,11 @@ def _install_compile_gate(trainer):
                 if previous is None:
                     return
                 cost, cold = float(previous["cost_s"]), bool(previous.get("cold"))
+            if saving <= 0:
+                # Too few samples to trust a slowdown (eager and compiled steps may see other lengths): forget the
+                # record so the defaults decide, as without one.
+                _write_compile_record(self.path, self.key, None)
+                return
             _write_compile_record(self.path, self.key, {"cost_s": round(cost, 2), "cold": cold, "saving": round(saving, 4),
                                                         "eager_s": round(self.eager_seconds, 4), "compiled_s": round(step, 4)})
 
