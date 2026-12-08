@@ -277,3 +277,24 @@ def test_zoo_gather_call_zero_heads(monkeypatch):
     out = sa._sparse_attn_gather(q, kv, None, torch.zeros(1, 3, 1, dtype = torch.int32), 0.125)
     out.float().sum().backward()
     assert out.shape == q.shape and torch.equal(kv.grad, torch.zeros_like(kv))
+
+
+def test_wide_selection_avoids_atomic_grid_z(monkeypatch):
+    """Head tiles x selection tiles on the atomic sparse-KV grid Z can pass 65535 for very wide top-k; those
+    selections take the output-owned kernels (grid Z = head tiles)."""
+    heads, head_dim, seq, topk = 1, 64, 2, 16 * 65536
+    g = torch.Generator().manual_seed(0)
+    query = torch.randn(1, heads, seq, head_dim, generator = g).bfloat16().requires_grad_()
+    sparse = torch.randn(1, 1, 64, head_dim, generator = g).bfloat16().requires_grad_()
+    indices = torch.full((1, seq, topk), -1, dtype = torch.int32)
+    indices[..., :8] = torch.arange(8, dtype = torch.int32)
+    monkeypatch.setenv("UNSLOTH_ATTN_GYM_AUTOTUNE", "0")
+    with address_width.compile_only() as compiled, compile_cases.cpu_ops():
+        out = compile_cases.fused_gather_attn(query, None, sparse, indices, None, sliding_window_size = 0,
+                                              scale = head_dim ** -0.5)
+        out.float().sum().backward()
+    grids = compiled["__grids__"]
+    names = {name for name, _ in grids}
+    assert "_gather_attn_bwd_dsparse_kv_shared_atomic" not in names, names
+    assert "_gather_attn_bwd_dsparse_kv_shared" in names, names
+    assert not [(name, grid) for name, grid in grids if grid[1] > 65535 or grid[2] > 65535]

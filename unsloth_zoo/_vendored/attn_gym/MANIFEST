@@ -85,6 +85,8 @@ modifications =
     - primitives.py cat_vectors / cat_rows replace tl.cat(..., dim=0) in the dK/dV
       kernels (backward.py, shared_backward.py) with order-preserving join,
       permute and reshape: tl.cat's dim keyword needs Triton >= 3.7.
+    - triton/backward.py: shared-KV selections whose atomic sparse-KV grid Z would
+      pass 65535 take the output-owned kernels instead.
 
 file_count = 18 python modules + this MANIFEST + LICENSE
 

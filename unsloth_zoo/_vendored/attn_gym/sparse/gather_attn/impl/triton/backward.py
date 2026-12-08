@@ -1159,8 +1159,13 @@ def _launch_backward(
         grad_sparse_kv = sparse_kv.new_zeros((batch, kv_heads, sparse_seq_len, head_dim))
         if sparse_rope is not None:
             grad_sparse_rope = sparse_rope.new_zeros((batch, kv_heads, sparse_seq_len, rope_dim))
-    # Modified by Unsloth: key-only RoPE also takes the deterministic branch below.
-    elif use_shared_schedule and not torch.are_deterministic_algorithms_enabled():
+    # Modified by Unsloth: key-only RoPE also takes the deterministic branch below, and so do
+    # selections whose atomic grid Z (head tiles x selection tiles, tiles >= 16) passes CUDA's 65535.
+    elif (
+        use_shared_schedule
+        and not torch.are_deterministic_algorithms_enabled()
+        and triton.cdiv(heads, 16) * triton.cdiv(topk, 16) <= 65535
+    ):
         grad_sparse_kv_fp32 = torch.zeros(
             batch, 1, sparse_seq_len, head_dim, device=sparse_kv.device, dtype=torch.float32
         )
@@ -1213,8 +1218,8 @@ def _launch_backward(
         if rope_dim:
             grad_sparse_rope = grad_sparse_rope_fp32.to(sparse_rope.dtype)
     else:
-        if rope_dim and (selected_queries is None or block_offsets is None):
-            # Modified by Unsloth: the paired forward does not save the reverse map.
+        if selected_queries is None or block_offsets is None:
+            # Modified by Unsloth: forwards that chose the atomic schedule do not save the reverse map.
             selected_queries, block_offsets = _build_index_query_map(
                 kv_indices, sparse_seq_len, cu_seqlens, cu_seqlens_k
             )
