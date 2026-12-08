@@ -173,3 +173,23 @@ def test_large_student_teacher_offset_keeps_fp32_accuracy():
     base, _ = _torch_path(x, t)
     loss, _ = soft_ce.fused_soft_kl(x.clone().requires_grad_(), t)
     assert abs(loss.item() - ref.item()) <= 4 * abs(base.item() - ref.item()) + 1e-5 * ref.abs().item()
+
+
+def test_standalone_load_detects_rocm_without_the_package(tmp_path):
+    # Without the package the ROCm check must still run (rocm_build.py by path), not switch the fused path off.
+    import subprocess
+    import sys
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, "unsloth_zoo", "speculative", "soft_ce.py")
+    script = tmp_path / "probe.py"
+    script.write_text(
+        "import importlib.util, sys, types\n"
+        "sys.modules['unsloth_zoo'] = None\n"
+        f"spec = importlib.util.spec_from_file_location('_sc', {os.path.abspath(path)!r})\n"
+        "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)\n"
+        "cuda = types.SimpleNamespace(version = types.SimpleNamespace(hip = None), __version__ = '2.11.0+cu130')\n"
+        "rocm = types.SimpleNamespace(version = types.SimpleNamespace(hip = None), __version__ = '2.11.0+rocm7.13.0')\n"
+        "print(m._is_rocm_torch(cuda), m._is_rocm_torch(rocm))\n",
+        encoding = "utf-8",
+    )
+    out = subprocess.run([sys.executable, "-I", str(script)], capture_output = True, text = True, check = True)
+    assert out.stdout.split() == ["False", "True"]
