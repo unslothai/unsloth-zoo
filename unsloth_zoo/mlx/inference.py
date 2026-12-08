@@ -2622,7 +2622,7 @@ _QWEN4_FAST_HC_VERDICTS = {}
 _QWEN4_FAST_HC_MAX_ROWS = 16
 _QWEN4_FAST_HC_WIDE_MIN_NAX = 6
 _QWEN4_FAST_HC_WIDE_MIN_SIMD = 10
-_QWEN4_TILED_HC_ROWS = (4, 5, 6, 7, 8)
+_QWEN4_TILED_HC_ROWS = (3, 4, 5, 6, 7, 8)
 
 
 @functools.cache
@@ -2857,7 +2857,9 @@ _QWEN4_TILED_HC_DOWN_COLUMNS = 16
 
 
 def _qwen4_tiled_hc_padded_rows(rows):
-    return 8 if rows == 4 else 16
+    if rows <= 4:
+        return 8
+    return 16
 
 
 _QWEN4_TILED_HC_SOURCE = """

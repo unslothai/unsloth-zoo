@@ -2252,7 +2252,7 @@ def test_fast_qwen4_hc_wide_rows_fold_and_reverse(spec, combine, fold, rows, mon
 
 
 @_needs_qwen4
-@pytest.mark.parametrize("rows,combine", [(4, True), (8, True), (5, False)])
+@pytest.mark.parametrize("rows,combine", [(3, True), (3, False), (4, True), (8, True), (5, False)])
 def test_fast_qwen4_hc_tiled_rows(rows, combine, monkeypatch):
     if not decode.nax.nax_available():
         pytest.skip("requires Metal tensor units")
