@@ -6170,8 +6170,135 @@ def _moe_fp32_reference(module) -> bool:
     return bool(_module_flag(module, "_unsloth_moe_fp32_reference", False))
 
 
+_INKLING2_SOFTCAP_EXPERTS = ("Inkling2Experts", "Inkling2LoopExperts")
+_INKLING2_STOCK_SOURCE = {}
+
+
+def _normalized_function_source(func):
+    """func's source without decorators, the def's name, indentation or blank lines; None if unreadable."""
+    import inspect
+    import re
+    import textwrap
+
+    for _ in range(10):
+        inner = getattr(func, "_unsloth_undisabled", None) or getattr(func, "__wrapped__", None)
+        if inner is None or inner is func:
+            break
+        func = inner
+    try:
+        lines = textwrap.dedent(inspect.getsource(func)).splitlines()
+    except Exception:
+        return None
+    while lines and lines[0].lstrip().startswith("@"):
+        lines.pop(0)
+    if not lines:
+        return None
+    lines[0] = re.sub(r"^def\s+\w+\s*\(", "def f(", lines[0])
+    return "\n".join(line.rstrip() for line in lines if line.strip())
+
+
+def _transformers_inkling2_class(class_name):
+    import importlib
+
+    module = "inkling2_loop" if class_name.startswith("Inkling2Loop") else "inkling2"
+    try:
+        return getattr(importlib.import_module(f"transformers.models.{module}.modeling_{module}"), class_name, None)
+    except Exception:
+        return None
+
+
+def _matches_transformers_inkling2(klass, attr) -> bool:
+    """klass.attr runs transformers' own Inkling 2 code: the stock class, or a copy of it (Unsloth's compiled module
+    cache re-emits the class with forward delegating to a module level `<Class>_forward` of the same source)."""
+    key = (klass, attr)
+    hit = _INKLING2_STOCK_SOURCE.get(key)
+    if hit is not None:
+        return hit
+    ok = False
+    try:
+        stock_class = _transformers_inkling2_class(klass.__name__)
+        stock = getattr(stock_class, attr, None) if stock_class is not None else None
+        mine = getattr(klass, attr, None)
+        if stock is not None and mine is not None:
+            if mine is stock:
+                ok = True
+            else:
+                expected = _normalized_function_source(stock)
+                got = _normalized_function_source(mine)
+                if attr == "forward" and got is not None and f"{klass.__name__}_forward(" in got:
+                    body = [line.strip() for line in got.splitlines()[1:]]
+                    target = getattr(sys.modules.get(getattr(mine, "__module__", None)), f"{klass.__name__}_forward", None)
+                    if len(body) == 1 and body[0].startswith("return ") and target is not None:
+                        got = _normalized_function_source(target)
+                ok = expected is not None and got == expected
+    except Exception:
+        ok = False
+    _INKLING2_STOCK_SOURCE[key] = ok
+    return ok
+
+
+def _unhooked(module) -> bool:
+    return "forward" not in module.__dict__ and not module._forward_hooks and not module._forward_pre_hooks
+
+
+def _inkling2_softcap_caps(module):
+    """(gate cap, up cap) when module._apply_gate is transformers' Inkling 2 chunk + softcapped SwiGLU, untouched;
+    else None. Hot path: the source checks are cached per class, the rest are plain dict reads."""
+    klass = type(module)
+    if klass.__name__ not in _INKLING2_SOFTCAP_EXPERTS or "_apply_gate" in module.__dict__:
+        return None
+    if not _matches_transformers_inkling2(klass, "_apply_gate"):
+        return None
+    act_fn = module._modules.get("act_fn")
+    if (
+        act_fn is None
+        or not type(act_fn).__name__.endswith("SoftcappedSwiGLU")
+        or not _unhooked(act_fn)
+        or not _matches_transformers_inkling2(type(act_fn), "forward")
+    ):
+        return None
+    caps = []
+    for name in ("gate_softcap", "up_softcap"):
+        cap = act_fn._modules.get(name)
+        if (
+            cap is None
+            or not type(cap).__name__.endswith("Softcap")
+            or not _unhooked(cap)
+            or not _matches_transformers_inkling2(type(cap), "forward")
+        ):
+            return None
+        value = cap.__dict__.get("softcap")
+        if type(value) not in (int, float) or not value:
+            return None
+        caps.append(float(value))
+    from torch.nn.modules import module as _torch_module
+    if _torch_module._global_forward_hooks or _torch_module._global_forward_pre_hooks:
+        return None
+    return caps[0], caps[1]
+
+
+def _fused_inkling2_softcap_gate(module, gate_up):
+    """Inkling 2's softcapped SwiGLU as one Triton kernel each way (bit-identical to its fp32 eager chain), or None."""
+    _sw = _MOE_FUSED_SWIGLU
+    if _sw is None or not hasattr(_sw, "ACT_INKLING_SOFTCAP") or not _sw.fused_swiglu_supported(gate_up):
+        return None
+    caps = _inkling2_softcap_caps(module)
+    if caps is None:
+        return None
+    act = _sw.ACT_INKLING_SOFTCAP
+    eager_rounding = not torch.compiler.is_compiling()
+    if eager_rounding and not _sw.fused_swiglu_self_check(gate_up.device, gate_up.dtype, act, False, caps[0], caps[1]):
+        return None
+    return _sw.moe_fused_swiglu(gate_up, act, False, caps[0], caps[1], eager_rounding)
+
+
 def _apply_own_gate(module, gate_up):
     """module._apply_gate, in fp32 for fp32-reference experts (one rounding back to the activation dtype)."""
+    # Inkling 2's activation already computes in fp32 and rounds once, so the fused kernel serves both cases: it
+    # replaces about ten fp32 elementwise kernels per call (and as many in backward) with one.
+    fused = _fused_inkling2_softcap_gate(module, gate_up)
+    if fused is not None:
+        return fused
     if _moe_fp32_reference(module):
         return module._apply_gate(gate_up.float()).to(gate_up.dtype)
     return module._apply_gate(gate_up)

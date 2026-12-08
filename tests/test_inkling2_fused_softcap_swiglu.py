@@ -1,0 +1,272 @@
+# Unsloth Zoo - Utilities for Unsloth
+# Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as published
+# by the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+"""Inkling 2's softcapped SwiGLU on the fused MoE SwiGLU kernel: the eager references match transformers' module bit
+for bit (CPU), only an untouched stock activation is routed there, and on CUDA the kernel reproduces the eager
+_apply_own_gate path bit for bit, forward and backward."""
+
+import pytest
+import torch
+
+pytest.importorskip("transformers.models.inkling2_loop.modeling_inkling2_loop")
+
+from unsloth_zoo.temporary_patches import moe_fused_swiglu as sw  # noqa: E402
+from unsloth_zoo.temporary_patches import moe_utils  # noqa: E402
+from unsloth_zoo.temporary_patches.inkling2 import patch_inkling2_moe_experts  # noqa: E402
+
+GATE_CAP, UP_CAP = 4.0, 25.0
+
+
+def _experts(loop, dtype = torch.float32, inter = 48):
+    if loop:
+        from transformers.models.inkling2_loop.configuration_inkling2_loop import Inkling2LoopTextConfig as Cfg
+        from transformers.models.inkling2_loop.modeling_inkling2_loop import Inkling2LoopExperts as Experts
+    else:
+        from transformers.models.inkling2.configuration_inkling2 import Inkling2TextConfig as Cfg
+        from transformers.models.inkling2.modeling_inkling2 import Inkling2Experts as Experts
+    cfg = Cfg(hidden_size = 32, moe_intermediate_size = inter, n_routed_experts = 4, num_experts_per_tok = 2,
+              num_hidden_layers = 6, mlp_gate_softcap = GATE_CAP, mlp_up_softcap = UP_CAP)  # fmt: skip
+    return Experts(cfg).to(dtype)
+
+
+def _bits_equal(a, b):
+    return sw._bits_equal(a, b)
+
+
+def _eager_own_gate(experts, gate_up):
+    # What _apply_own_gate ran before: fp32-reference experts call _apply_gate on fp32 and round once.
+    return experts._apply_gate(gate_up.float()).to(gate_up.dtype)
+
+
+def _gate_up(dtype, rows = 37, inter = 48, scale = 6.0, device = "cpu"):
+    g = torch.Generator().manual_seed(rows)
+    x = torch.randn(rows, 2 * inter, generator = g) * scale
+    x[0, :8] = torch.tensor([0.0, -0.0, GATE_CAP, -GATE_CAP, UP_CAP, -UP_CAP, 1e4, -1e4])
+    return x.to(dtype).to(device)
+
+
+@pytest.mark.parametrize("loop", [True, False])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+def test_references_match_transformers_module_bitwise(loop, dtype):
+    experts = _experts(loop)
+    x = _gate_up(dtype)
+    grad = (torch.randn(x.shape[0], x.shape[1] // 2, generator = torch.Generator().manual_seed(7)) * 0.3).to(dtype)
+
+    xe = x.clone().requires_grad_()
+    ye = _eager_own_gate(experts, xe)
+    (ge,) = torch.autograd.grad(ye, xe, grad)
+
+    yr = sw.moe_swiglu_reference(x, sw.ACT_INKLING_SOFTCAP, False, GATE_CAP, UP_CAP)
+    gr = sw.moe_swiglu_backward_reference(grad, x, sw.ACT_INKLING_SOFTCAP, False, GATE_CAP, UP_CAP)
+    assert _bits_equal(ye, yr)
+    assert _bits_equal(ge, gr)
+
+
+def test_backward_reference_is_differentiable():
+    # create_graph=True replays the reference; it must stay on the graph.
+    x = _gate_up(torch.float32, rows = 5).requires_grad_()
+    grad = torch.randn(5, 48, requires_grad = True)
+    d = sw.moe_swiglu_backward_reference(grad, x, sw.ACT_INKLING_SOFTCAP, False, GATE_CAP, UP_CAP)
+    assert d.requires_grad
+    (gg,) = torch.autograd.grad(d.sum(), grad)
+    assert torch.isfinite(gg).all()
+
+
+@pytest.mark.parametrize("loop", [True, False])
+def test_caps_read_from_stock_activation(loop):
+    patch_inkling2_moe_experts()
+    experts = _experts(loop)
+    assert moe_utils._inkling2_softcap_caps(experts) == (GATE_CAP, UP_CAP)
+
+
+def test_caps_declined_when_activation_is_changed():
+    experts = _experts(True)
+    act = experts.act_fn
+
+    act.forward = lambda gate, up: gate * up
+    assert moe_utils._inkling2_softcap_caps(experts) is None
+    del act.forward
+
+    handle = act.register_forward_hook(lambda m, i, o: o)
+    assert moe_utils._inkling2_softcap_caps(experts) is None
+    handle.remove()
+
+    handle = act.gate_softcap.register_forward_pre_hook(lambda m, i: None)
+    assert moe_utils._inkling2_softcap_caps(experts) is None
+    handle.remove()
+
+    experts._apply_gate = lambda gate_up: gate_up
+    assert moe_utils._inkling2_softcap_caps(experts) is None
+    del experts._apply_gate
+
+    handle = torch.nn.modules.module.register_module_forward_hook(lambda m, i, o: o)
+    try:
+        assert moe_utils._inkling2_softcap_caps(experts) is None
+    finally:
+        handle.remove()
+
+    assert moe_utils._inkling2_softcap_caps(experts) == (GATE_CAP, UP_CAP)
+
+
+def test_subclass_with_own_apply_gate_is_declined():
+    from transformers.models.inkling2_loop.modeling_inkling2_loop import Inkling2LoopExperts
+
+    class Custom(Inkling2LoopExperts):
+        def _apply_gate(self, gate_up):
+            gate, up = gate_up.chunk(2, dim = -1)
+            return gate * up
+
+    experts = _experts(True)
+    experts.__class__ = Custom
+    assert moe_utils._inkling2_softcap_caps(experts) is None
+
+
+def test_cpu_keeps_the_eager_activation():
+    patch_inkling2_moe_experts()
+    experts = _experts(True)
+    x = _gate_up(torch.float32)
+    before = list(sw.FUSED_SWIGLU_CALLS)
+    assert _bits_equal(moe_utils._apply_own_gate(experts, x), _eager_own_gate(experts, x))
+    assert sw.FUSED_SWIGLU_CALLS == before
+
+
+cuda = pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None or sw.triton is None,
+    reason = "NVIDIA CUDA + Triton required",
+)
+
+
+def _cuda_dtypes():
+    out = [torch.float16, torch.float32]
+    if torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 8:
+        out.append(torch.bfloat16)
+    return out
+
+
+@cuda
+@pytest.mark.parametrize("loop", [True, False])
+@pytest.mark.parametrize("dtype", _cuda_dtypes())
+@pytest.mark.parametrize("rows", [1, 37, 1456])
+def test_fused_own_gate_bitwise_vs_eager(loop, dtype, rows):
+    patch_inkling2_moe_experts()
+    inter = 1152 if rows == 1456 else 48
+    experts = _experts(loop, inter = inter).cuda()
+    assert sw.fused_swiglu_self_check(torch.device("cuda"), dtype, sw.ACT_INKLING_SOFTCAP, False, GATE_CAP, UP_CAP)
+    x = _gate_up(dtype, rows = rows, inter = inter, device = "cuda")
+    grad = (torch.randn(rows, inter, device = "cuda") * 0.05).to(dtype)
+
+    xe = x.clone().requires_grad_()
+    ye = _eager_own_gate(experts, xe)
+    (ge,) = torch.autograd.grad(ye, xe, grad)
+
+    calls = list(sw.FUSED_SWIGLU_CALLS)
+    xf = x.clone().requires_grad_()
+    yf = moe_utils._apply_own_gate(experts, xf)
+    (gf,) = torch.autograd.grad(yf, xf, grad)
+    assert sw.FUSED_SWIGLU_CALLS[0] == calls[0] + 1 and sw.FUSED_SWIGLU_CALLS[1] == calls[1] + 1
+    assert _bits_equal(ye, yf)
+    assert _bits_equal(ge, gf)
+
+
+@cuda
+def test_fused_reads_a_row_strided_view():
+    # The grouped GEMM's gate_up can be a row slice of a wider buffer.
+    patch_inkling2_moe_experts()
+    experts = _experts(True).cuda()
+    wide = _gate_up(torch.float16, rows = 64, inter = 56, device = "cuda")
+    x = wide[:, :96]
+    assert not x.is_contiguous()
+    assert _bits_equal(moe_utils._apply_own_gate(experts, x), _eager_own_gate(experts, x))
+
+
+@cuda
+def test_disabled_env_keeps_the_eager_activation(monkeypatch):
+    patch_inkling2_moe_experts()
+    experts = _experts(True).cuda()
+    monkeypatch.setenv("UNSLOTH_MOE_FUSED_SWIGLU", "0")
+    sw.refresh_fused_swiglu_enabled()
+    try:
+        x = _gate_up(torch.float16, device = "cuda")
+        before = list(sw.FUSED_SWIGLU_CALLS)
+        assert _bits_equal(moe_utils._apply_own_gate(experts, x), _eager_own_gate(experts, x))
+        assert sw.FUSED_SWIGLU_CALLS == before
+    finally:
+        monkeypatch.delenv("UNSLOTH_MOE_FUSED_SWIGLU")
+        sw.refresh_fused_swiglu_enabled()
+
+
+_CACHE_MODULE = '''
+import torch
+from torch import nn
+from unsloth_zoo.temporary_patches.utils import torch_compiler_disable_unless_decode
+
+
+@torch_compiler_disable_unless_decode
+def Inkling2LoopSoftcap_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    return torch.tanh(hidden_states / self.softcap) * self.softcap
+
+
+class Inkling2LoopSoftcap(nn.Module):
+    def __init__(self, softcap: float):
+        super().__init__()
+        self.softcap = softcap
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        return Inkling2LoopSoftcap_forward(self, hidden_states=hidden_states)
+
+
+@torch_compiler_disable_unless_decode
+def Inkling2LoopSoftcappedSwiGLU_forward(self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+    input_dtype = gate.dtype
+    gate, up = gate.float(), up.float()
+    return (self.gate_softcap(gate) * torch.sigmoid(gate) * self.up_softcap(up)).to(input_dtype){tweak}
+
+
+class Inkling2LoopSoftcappedSwiGLU(nn.Module):
+    def __init__(self, gate_cap, up_cap):
+        super().__init__()
+        self.gate_softcap = Inkling2LoopSoftcap(gate_cap)
+        self.up_softcap = Inkling2LoopSoftcap(up_cap)
+
+    def forward(self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+        return Inkling2LoopSoftcappedSwiGLU_forward(self, gate=gate, up=up)
+'''
+
+
+def _cache_module(tmp_path, name, tweak = ""):
+    import importlib.util
+
+    path = tmp_path / f"{name}.py"
+    path.write_text(_CACHE_MODULE.replace("{tweak}", tweak))
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    import sys
+
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.parametrize("tweak, routed", [("", True), (" * 2", False)])
+def test_compiled_cache_copy_is_recognised_only_when_unchanged(tmp_path, tweak, routed):
+    # Unsloth's compiled module cache re-emits the classes; forward delegates to `<Class>_forward` of the same source.
+    module = _cache_module(tmp_path, f"unsloth_compiled_module_inkling2_loop_test_{int(routed)}", tweak)
+    experts = _experts(True)
+    experts.act_fn = module.Inkling2LoopSoftcappedSwiGLU(GATE_CAP, UP_CAP)
+    assert (moe_utils._inkling2_softcap_caps(experts) == (GATE_CAP, UP_CAP)) is routed
+    if routed:
+        x = _gate_up(torch.float32)
+        assert _bits_equal(experts._apply_gate(x), sw.moe_swiglu_reference(x, sw.ACT_INKLING_SOFTCAP, False, GATE_CAP, UP_CAP))
