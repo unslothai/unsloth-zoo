@@ -378,6 +378,9 @@ def test_compile_gate_record_round_trip(monkeypatch, tmp_path):
     key = trainer._compile_key(model, 512)
     assert key != trainer._compile_key(model, 1024) and key != trainer._compile_key(other, 512)
     assert trainer._compile_key(model, 512, 1) != trainer._compile_key(model, 512, 2)
+    frozen = _tiny(transformers.LlamaForCausalLM, transformers.LlamaConfig)
+    next(frozen.parameters()).requires_grad_(False)  # another adapter rank / target set trains other weights
+    assert trainer._compile_key(frozen, 512) != key
     assert trainer._read_compile_record(path, key) is None
     trainer._write_compile_record(path, key, {"cost_s": 14.0, "cold": True, "saving": 0.19})
     record = trainer._read_compile_record(path, key)
@@ -428,6 +431,14 @@ def test_compile_gate_measures_and_records(monkeypatch, tmp_path):
         records = json.load(file)
     (entry,) = records.values()
     assert entry["cold"] is True and entry["cost_s"] >= 0 and isinstance(entry["saving"], float)
+    # Same process again: Dynamo reuses its graphs (none added), so the recorded compile cost is kept, not zeroed.
+    monkeypatch.setattr(trainer, "_graph_count", lambda: 2)
+    monkeypatch.setenv("UNSLOTH_CPU_COMPILE_SAVING", "0.5")  # whatever the first run measured
+    _write_compile_record = trainer._write_compile_record
+    written = []
+    monkeypatch.setattr(trainer, "_write_compile_record", lambda *a: written.append(a[2]) or _write_compile_record(*a))
+    _gate_run(monkeypatch, tmp_path, max_steps = max_steps, cost = 0)
+    assert written and written[0]["cost_s"] == entry["cost_s"] and written[0]["cold"] is entry["cold"]
 
 
 def test_compile_gate_kill_switch_decides_at_step_two(monkeypatch, tmp_path):

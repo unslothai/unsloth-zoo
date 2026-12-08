@@ -303,7 +303,7 @@ def _compile_record_path():
 
 
 def _compile_key(model, seq_len = None, batch = None):
-    """Same model shape, dtype, batch shape, torch and host: the cached kernels a compile would reuse."""
+    """Same model shape, adapters, dtype, batch shape, torch and host: the cached kernels a compile would reuse."""
     import platform
     import sys
     config = getattr(model, "config", None)
@@ -314,7 +314,11 @@ def _compile_key(model, seq_len = None, batch = None):
         dtype = next(model.parameters()).dtype
     except Exception:
         dtype = None
-    parts += [str(dtype), seq_len, batch, torch.__version__, sys.platform, platform.machine(), torch.get_num_threads()]
+    try:
+        trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)  # LoRA rank and targets
+    except Exception:
+        trainable = None
+    parts += [str(dtype), trainable, seq_len, batch, torch.__version__, sys.platform, platform.machine(), torch.get_num_threads()]
     return "|".join(str(part) for part in parts)
 
 
@@ -337,21 +341,23 @@ def _write_compile_record(path, key, entry):
         return
     try:
         import tempfile
-        records = {}
-        try:
-            with open(path, "r", encoding = "utf-8") as file:
-                records = json.load(file)
-            if not isinstance(records, dict):
-                records = {}
-        except Exception:
-            pass
-        records[key] = entry
+        from filelock import FileLock
         folder = os.path.dirname(path)
         os.makedirs(folder, exist_ok = True)
-        fd, temporary = tempfile.mkstemp(dir = folder, prefix = ".unsloth_cpu_compile_")
-        with os.fdopen(fd, "w", encoding = "utf-8") as file:
-            json.dump(records, file)
-        os.replace(temporary, path)
+        with FileLock(path + ".lock", timeout = 10):  # concurrent runs sharing the cache dir keep each other's keys
+            records = {}
+            try:
+                with open(path, "r", encoding = "utf-8") as file:
+                    records = json.load(file)
+            except Exception:
+                pass
+            if not isinstance(records, dict):
+                records = {}
+            records[key] = entry
+            fd, temporary = tempfile.mkstemp(dir = folder, prefix = ".unsloth_cpu_compile_")
+            with os.fdopen(fd, "w", encoding = "utf-8") as file:
+                json.dump(records, file)
+            os.replace(temporary, path)
     except Exception:
         pass
 
@@ -428,14 +434,25 @@ def _install_compile_gate(trainer):
             self.fx_counts = (0, 0)
             self.steps = None  # [(seconds, new graphs)] of the compiled steps, while measuring
             self.path = self.key = None
+            self.ended = None
+            self.end_graphs = 0
+            self.between_graphs = False
 
         def on_step_begin(self, args, state, control, **kwargs):
             self.graphs = _graph_count()
             self.started = time.perf_counter()
+            # An evaluation between steps compiles too: its whole gap counts as compile cost.
+            if self.steps is not None and self.ended is not None and self.graphs > self.end_graphs:
+                self.setup_seconds += self.started - self.ended
+                self.between_graphs = True
 
         def on_step_end(self, args, state, control, **kwargs):
             if self.started is None:
                 return
+            self._step_end(state)
+            self.ended, self.end_graphs = time.perf_counter(), _graph_count()
+
+        def _step_end(self, state):
             seconds = time.perf_counter() - self.started
             if self.steps is not None:
                 self._measure(seconds, _graph_count() > self.graphs)
@@ -487,6 +504,12 @@ def _install_compile_gate(trainer):
             saving = 1.0 - step / self.eager_seconds if self.eager_seconds > 0 else 0.0
             hits, misses = (now - before for now, before in zip(_fx_cache_counts(), self.fx_counts))
             cold = misses > 0 if hits + misses else self.cold  # what Inductor actually rebuilt
+            if not self.between_graphs and not any(new for _, new in measured):
+                # Dynamo reused this process's graphs: a fresh process would still compile, keep its cost.
+                previous = _read_compile_record(self.path, self.key)
+                if previous is None:
+                    return
+                cost, cold = float(previous["cost_s"]), bool(previous.get("cold"))
             _write_compile_record(self.path, self.key, {"cost_s": round(cost, 2), "cold": cold, "saving": round(saving, 4),
                                                         "eager_s": round(self.eager_seconds, 4), "compiled_s": round(step, 4)})
 
