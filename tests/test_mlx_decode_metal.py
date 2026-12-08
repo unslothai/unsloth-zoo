@@ -1687,50 +1687,67 @@ def _qwen4_rows(rows, dtype = mx.bfloat16):
 
 
 _needs_stream = pytest.mark.skipif(decode._qwen4_stream_kernels() is None, reason = "requires the pinned stream plan")
+_needs_fast_hc = pytest.mark.skipif(decode._qwen4_fast_hc_kernel() is None, reason = "requires Fast Verify's fused read")
+_needs_wide_hc = pytest.mark.skipif(decode._qwen4_wide_hc_kernels() is None, reason = "requires wide Fast Verify HC")
 
 
-def _stream_read(dtype = mx.bfloat16, combine = True, lowrank = 160, hidden_size = 2560, down = (4, 32), up = None, inject = None):
+def _stream_read(dtype = mx.bfloat16, combine = True, lowrank = 160, hidden_size = 2560, down = (4, 32), up = None, inject = None, quant = None):
     module = qwen4.Qwen4ExpGatedResidual(SimpleNamespace(hidden_size = hidden_size, hc_count = 4, hc_lowrank = lowrank, rms_norm_eps = 1e-6), use_combine = combine)
     module.update(nn.utils.tree_map(lambda x: mx.random.normal(x.shape) * 0.1, module.parameters()))
-    module.set_dtype(dtype); up, inject = up or down, inject or down
+    module.set_dtype(dtype); down = quant or down; up, inject = up or down, inject or down
     module.input_mix_weight_down = module.input_mix_weight_down.to_quantized(group_size = down[1], bits = down[0])
     module.input_mix_weight_up = module.input_mix_weight_up.to_quantized(group_size = up[1], bits = up[0])
     if combine: module.block_inject_weight = module.block_inject_weight.to_quantized(group_size = inject[1], bits = inject[0])
     return module.eval()
 
 
+def _rounds_once(actual, exact, scale):
+    # Each output is its dtype's nearest value to the exact read, up to fp32 arithmetic on terms of size `scale`.
+    got = np.array(actual.astype(mx.float32), np.float64).reshape(exact.shape)
+    nearest = np.array(mx.array(exact.astype(np.float32)).astype(actual.dtype).astype(mx.float32), np.float64)
+    assert np.all(np.abs(got - exact) <= np.abs(nearest - exact) + 1e-5 * scale + 1e-30)
+
+
 @_needs_qwen4
 @_needs_stream
-@pytest.mark.parametrize("dtype, fold, rows", [(mx.bfloat16, False, 3), (mx.bfloat16, True, 9), (mx.float16, False, 9), (mx.float16, True, 3)])
-def test_qwen4_stream_reads_keep_row_and_fold_arithmetic(dtype, fold, rows, monkeypatch):
+# (8, 64) with lowrank 256 is a whole qmv_fast block for the up projection.
+@pytest.mark.parametrize("dtype, fold, rows, lowrank, quant", [
+    (mx.bfloat16, False, 3, 160, (4, 32)), (mx.bfloat16, True, 9, 160, (4, 32)), (mx.float16, False, 9, 160, (4, 32)),
+    (mx.float16, True, 3, 160, (4, 32)), (mx.bfloat16, False, 9, 256, (8, 64)), (mx.bfloat16, True, 33, 160, (4, 32)),
+    (mx.bfloat16, False, 33, 160, (4, 32))])
+def test_qwen4_stream_reads_keep_row_and_fold_arithmetic(dtype, fold, rows, lowrank, quant, monkeypatch):
     mx.random.seed(82)
-    module = _stream_read(dtype); kernels = decode._qwen4_stream_kernels(); seen = []
+    module = _stream_read(dtype, lowrank = lowrank, quant = quant); kernels = decode._qwen4_stream_kernels(); seen = []
     monkeypatch.setattr(decode, "_QWEN4_STREAM_VERDICTS", {})
     def observed(**kw):
         out = kernels[0](**kw); seen.append(out); return out
     monkeypatch.setattr(decode, "_qwen4_stream_kernels", lambda: (observed, kernels[1]))
     x = mx.random.normal((1, rows, 10240)).astype(dtype)
+    if lowrank == 256:
+        x = _qwen4_spread_row(27, dtype, 1.5, rows, 10240)
     branch, weights = (mx.random.normal((1, rows, 2560)) * 30).astype(dtype), (mx.random.normal((1, rows, 4)) * 2).astype(dtype)
     plan = decode._qwen4_decode_plan(qwen4, module, fold)
-    if fold:
-        forward = qwen4._QWEN4_BATCH_INVARIANT_FORWARD
-        with decode.fused_qwen4_decode(module, _modules = [("mlp_hyper_connection", module)]):
-            injected = forward._inject(branch, x, weights)
-            actual = forward._hyper_connection(module, injected)
-        assert actual[1] is not injected
-    else:
-        actual = plan.bounded(module, x, None)
+    forward = qwen4._QWEN4_BATCH_INVARIANT_FORWARD
+    with decode.fused_qwen4_decode(module, _modules = [("mlp_hyper_connection", module)]):
+        injected = forward._inject(branch, x, weights) if fold else x
+        actual = forward._hyper_connection(module, injected)
+    assert (actual[1] is not injected) == fold
     normed, parts, hidden = seen[0]
     expected_hidden = qwen4.Qwen4ExpBatchInvariantForward._inject(branch, x, weights) if fold else x
-    _equal(normed, decode._qwen4_hc_norm(expected_hidden, module.hc_norm.weight, 2560, module.hc_norm.eps))
     _equal(actual[1], expected_hidden)
     assert decode._qwen4_stream_matches(module, normed, parts)
-    summed = parts[:, 0] + parts[:, 1] + parts[:, 2] + parts[:, 3]
-    activate, mix, gate = qwen4._qwen4_hyper_pointwise(4, 2560)
-    act = activate(summed[:, :160].astype(dtype))
-    up = mx.concatenate([module.input_mix_weight_up(act[i:i + 1]) for i in range(rows)]).reshape(x.shape)
-    _equal(actual[0], mix(up, normed))
-    _equal(actual[2], gate(summed[:, 160:].astype(dtype)).reshape(actual[2].shape))
+    dense = lambda linear: np.array(mx.dequantize(
+        linear.weight, linear.scales.astype(mx.float32), linear.biases.astype(mx.float32),
+        group_size = linear.group_size, bits = linear.bits), np.float64).T
+    h = np.array(expected_hidden.astype(mx.float32), np.float64).reshape(rows, 4, 2560)
+    norm_weight = np.array(module.hc_norm.weight.astype(mx.float32), np.float64).reshape(4, 2560)
+    streams = h / np.sqrt((h * h).mean(-1, keepdims = True) + module.hc_norm.eps) * (1 + norm_weight)
+    np.testing.assert_allclose(np.array(normed, np.float64).reshape(streams.shape), streams, rtol = 1e-5, atol = 1e-30)
+    flat = streams.reshape(rows, -1)
+    down = flat @ dense(module.input_mix_weight_down) / 4
+    up = (down / (1 + np.exp(-down))) @ dense(module.input_mix_weight_up)
+    _rounds_once(actual[0], (streams / (1 + np.exp(-up)).reshape(rows, 4, 2560)).mean(1), np.abs(streams).mean(1))
+    _rounds_once(actual[2], 2 / (1 + np.exp(-(flat @ dense(module.block_inject_weight)) / 4)), 2)
     singles = [plan.bounded(module, x[:, i:i + 1], (branch[:, i:i + 1], weights[:, i:i + 1], x[:, i:i + 1]) if fold else None) for i in range(rows)]
     _assert_same(actual, tuple(mx.concatenate([out[j] for out in singles], axis = 1) for j in range(3)))
 
@@ -1765,7 +1782,37 @@ def test_qwen4_stream_mixer_admits_exactly_enough_norm_strips(monkeypatch):
     assert actual.shape == (1, 1, 3072) and actual.dtype == mx.bfloat16
     _equal(actual, mx.zeros_like(actual))
     insufficient = _stream_read(combine = False, lowrank = 64, hidden_size = 3072)
-    assert decode._qwen4_stream_plan(insufficient, (None, None, None), False) is None
+    assert decode._qwen4_stream_plan(insufficient, None, False) is None
+
+
+@_needs_qwen4
+@_needs_stream
+def test_qwen4_stream_mixer_declines_activations_past_threadgroup_memory(monkeypatch):
+    monkeypatch.setattr(decode, "_QWEN4_STREAM_VERDICTS", {})
+    fits = _stream_read(combine = False, lowrank = 8128, hidden_size = 1536)
+    actual = decode._qwen4_stream_plan(fits, mx.zeros((8,), mx.bfloat16), False)(fits, mx.zeros((1, 1, 6144), mx.bfloat16), None)
+    _equal(actual, mx.zeros((1, 1, 1536), mx.bfloat16))
+    assert decode._qwen4_stream_plan(_stream_read(combine = False, lowrank = 8160, hidden_size = 1536), None, False) is None
+
+
+@pytest.mark.skipif(mx.__version__ != "0.32.5" or not mx.metal.is_available() or decode.nax._gpu_generation() is None,
+                    reason = "requires the pinned MLX on a known GPU")
+def test_qwen4_stream_kernels_build_on_tensor_unit_gpus_without_fast_verify_hc(monkeypatch):
+    cached = (decode._qwen4_stream_kernels, decode._qwen4_fast_hc_kernel, decode._qwen4_fast_hc_down)
+    if decode._simd_matrix_gpu():
+        assert decode._qwen4_fast_hc_kernel() is not None and decode._qwen4_fast_hc_down(2) is not None
+    monkeypatch.setattr(decode, "_simd_matrix_gpu", lambda: False)
+    for fn in cached:
+        fn.cache_clear()
+    try:
+        assert decode._qwen4_stream_kernels() is not None
+        assert decode._qwen4_fast_hc_kernel() is None and decode._qwen4_fast_hc_down(2) is None
+        monkeypatch.setattr(decode.nax, "_gpu_generation", lambda: None)
+        decode._qwen4_stream_kernels.cache_clear()
+        assert decode._qwen4_stream_kernels() is None
+    finally:
+        for fn in cached:
+            fn.cache_clear()
 
 
 @_needs_qwen4
@@ -1783,11 +1830,11 @@ def test_qwen4_stream_scope_uses_admission_and_keeps_native_fallback(monkeypatch
             assert (actual is expected) is admitted
 
 
-def _qwen4_spread_row(key, dtype, spread):
+def _qwen4_spread_row(key, dtype, spread, rows = 1, width = 5120):
     # Values over a wide range, so a projection summed in another order rounds differently (keys found by search).
     k1, k2, k3 = mx.random.split(mx.random.key(key), 3)
-    scale = mx.exp(2 * mx.random.normal((1, 1, 1), key = k2) + spread * mx.random.normal((1, 1, 5120), key = k3))
-    return (mx.random.normal((1, 1, 5120), key = k1) * scale).astype(dtype)
+    scale = mx.exp(2 * mx.random.normal((1, rows, 1), key = k2) + spread * mx.random.normal((1, rows, width), key = k3))
+    return (mx.random.normal((1, rows, width), key = k1) * scale).astype(dtype)
 
 
 def _logged_decode_kernels(monkeypatch, log, shift = 0):
@@ -1803,7 +1850,8 @@ def _logged_decode_kernels(monkeypatch, log, shift = 0):
 
 @_needs_qwen4
 @pytest.mark.parametrize("dtype, bits, group_size, lowrank, combine", [
-    (mx.bfloat16, 4, 32, 160, True), (mx.float16, 8, 64, 192, True), (mx.float16, 8, 64, 192, False)])
+    (mx.bfloat16, 4, 32, 160, True), (mx.float16, 8, 64, 192, True), (mx.float16, 8, 64, 192, False),
+    (mx.bfloat16, 8, 64, 256, True), (mx.bfloat16, 4, 32, 512, True)])   # up projections MLX runs as qmv_fast
 def test_qwen4_decode_read_matches_mlx_vlm_bitwise(dtype, bits, group_size, lowrank, combine, monkeypatch):
     mx.random.seed(0)
     module, forward = _qwen4_read(combine, lowrank, bits, group_size, dtype), qwen4._QWEN4_BATCH_INVARIANT_FORWARD
@@ -1886,10 +1934,10 @@ def test_qwen4_ordered_decode_projects_each_row_and_partial_tile_bitwise(dtype, 
 
 @_needs_qwen4
 @pytest.mark.parametrize("reason", [
-    "switch", "body", "patched", "outside", "differs", "aligned", "quad", "child", "override", "linear",
-    "foreign", "late", "rebound", "lora", "dtype", "verified", "relinear", "lane", "dense", "ordered"])
+    "switch", "body", "patched", "outside", "differs", "quad", "child", "override", "linear",
+    "foreign", "late", "rebound", "lora", "dtype", "verified", "relinear", "dense", "ordered"])
 def test_qwen4_decode_read_steps_aside(reason, monkeypatch, caplog):
-    module = _qwen4_read(lowrank = {"aligned": 512, "quad": 128}.get(reason, 160))
+    module = _qwen4_read(lowrank = {"quad": 128}.get(reason, 160))
     other, forward = _qwen4_read(), qwen4._QWEN4_BATCH_INVARIANT_FORWARD
     x = _qwen4_rows(1, mx.float16 if reason == "dtype" else mx.bfloat16)   # "dtype": not the plan's
     if reason == "body":
@@ -1909,8 +1957,6 @@ def test_qwen4_decode_read_steps_aside(reason, monkeypatch, caplog):
             "__call__": lambda self, x: nn.QuantizedLinear.__call__(self, x) * 2})
     elif reason == "linear":
         monkeypatch.setitem(vars(forward), "_linear", lambda linear, h: linear(h) * 2)
-    elif reason == "lane":
-        monkeypatch.setitem(vars(module.input_mix_weight_down), "_unsloth_lane_qmm", True)
     elif reason == "dense":   # an unquantized inject projection keeps its own launch
         module.block_inject_weight = nn.Linear(4 * 1280, 4, bias = False)
         module.block_inject_weight.set_dtype(mx.bfloat16)
@@ -1950,10 +1996,35 @@ def test_qwen4_decode_read_steps_aside(reason, monkeypatch, caplog):
             _assert_same(forward._hyper_connection(target, x), expected)
     left = vars(forward).pop("_hyper_connection", None) if reason == "late" else vars(forward).get("_hyper_connection")
     assert left is (foreign if reason in ("foreign", "late") else None)
-    assert hooked == (reason in ("outside", "differs", "late", "dtype", "verified", "lane", "dense", "ordered"))
+    assert hooked == (reason in ("outside", "differs", "late", "dtype", "verified", "dense", "ordered"))
     assert len(log) == {"differs": 2, "verified": 4, "dense": 4, "ordered": 4}.get(reason, 0)
     assert ("differs from the version" in caplog.text) == (reason in ("body", "patched", "rebound"))
     assert caplog.text.count("differs from mlx-vlm's") == (reason == "differs")
+
+
+@_needs_qwen4
+@_needs_stream
+@pytest.mark.parametrize("bounded", [True, False])
+def test_qwen4_stream_read_serves_rows_a_fast_verify_lane_holds(bounded, monkeypatch):
+    mx.random.seed(0)
+    module, forward, kernels, seen = _stream_read(), qwen4._QWEN4_BATCH_INVARIANT_FORWARD, decode._qwen4_stream_kernels(), []
+    x = mx.random.normal((1, 6, 10240)).astype(mx.bfloat16)
+    expected = forward._hyper_connection(module, x)
+    for name, value in (("_QWEN4_STREAM_VERDICTS", {}), ("_QWEN4_PREFILL_VERDICTS", {}),
+                        ("_qwen4_stream_kernels", lambda: (kernels[0], lambda **kw: seen.append(1) or kernels[1](**kw)))):
+        monkeypatch.setattr(decode, name, value)
+    if not bounded:
+        monkeypatch.setattr(decode, "_qwen4_stream_matches", lambda *a: False)
+    log = []
+    _logged_decode_kernels(monkeypatch, log)
+    with decode.fused_qwen4_decode(module, _modules = [("attn_hyper_connection", module)]):
+        for key in ("_unsloth_lane_qmm", "_unsloth_lane_verify_scopes"):
+            monkeypatch.setitem(vars(module.input_mix_weight_down), key, 1)
+        actual = forward._hyper_connection(module, x)
+        launched = bool(seen)
+        singles = [forward._hyper_connection(module, x[:, i:i + 1]) for i in range(6)] if bounded else None
+    _assert_same(actual, tuple(mx.concatenate([o[j] for o in singles], 1) for j in range(3)) if bounded else expected)
+    assert launched == bounded and not log
 
 
 @_needs_qwen4
@@ -1973,7 +2044,7 @@ def test_qwen4_decode_scope_stays_native_when_a_pinned_name_is_gone(removed, mon
 
 
 @_needs_qwen4
-@_needs_stream
+@_needs_fast_hc
 @pytest.mark.parametrize("spec", [
     dict(hidden_size = 2560, lowrank = 320, down = (4, 32), up = (4, 32), inject = (4, 32)),
     dict(hidden_size = 2560, lowrank = 320, down = (8, 64), up = (8, 64), inject = (8, 64)),
@@ -2014,7 +2085,7 @@ def test_fast_qwen4_hc_rows_fold_and_final_mix(spec, combine, fold, rows, monkey
 
 
 @_needs_qwen4
-@_needs_stream
+@_needs_fast_hc
 @pytest.mark.parametrize("batch,rows,streams", [(1, 1, 4), (1, 3, 4), (1, 3, 2), (4, 1, 2)])
 def test_fast_qwen4_hc_scope_owns_only_lane_calls(monkeypatch, batch, rows, streams):
     module = _stream_read(lowrank = 320); forward = qwen4._QWEN4_BATCH_INVARIANT_FORWARD
@@ -2066,7 +2137,7 @@ def test_fast_qwen4_hc_scope_owns_only_lane_calls(monkeypatch, batch, rows, stre
 
 
 @_needs_qwen4
-@_needs_stream
+@_needs_fast_hc
 @pytest.mark.parametrize("bad", [float("nan"), -1.0, 3.0])
 def test_fast_qwen4_hc_failed_probe_keeps_fallback(bad, monkeypatch):
     module = _stream_read(lowrank = 320); x = mx.zeros((1, 3, 10240), mx.bfloat16)
@@ -2080,7 +2151,7 @@ def test_fast_qwen4_hc_failed_probe_keeps_fallback(bad, monkeypatch):
 
 
 @_needs_qwen4
-@_needs_stream
+@_needs_fast_hc
 @pytest.mark.parametrize("kind", ["training", "dtype", "layout", "g_align", "lr_align", "quant", "scope", "tgp", "tiles"])
 def test_fast_qwen4_hc_rejects_unsupported_plans(monkeypatch, kind):
     module = _stream_read(hidden_size = 1280 if kind == "g_align" else 2560, lowrank = {"tgp": 960, "tiles": 192}.get(kind, 320), down = (8, 64) if kind == "tgp" else (4, 32)); modules = [("hc", module)]
@@ -2094,12 +2165,14 @@ def test_fast_qwen4_hc_rejects_unsupported_plans(monkeypatch, kind):
             u = module.input_mix_weight_up; u.weight, u.scales, u.biases = mx.zeros((10240, 41), mx.uint32), mx.zeros((10240, 10), mx.bfloat16), mx.zeros((10240, 10), mx.bfloat16)
         if kind == "quant": module.input_mix_weight_up.group_size = 64
         if kind == "scope": vars(module).pop("_unsloth_qwen4_decode_plan")
-        if kind == "tiles": assert module._unsloth_qwen4_decode_plan.bounded is not None
+        if kind == "tiles":
+            assert module._unsloth_qwen4_decode_plan.bounded is not None
+            monkeypatch.setattr(decode, "_qwen4_wide_hc_kernels", lambda: None)
         assert decode._qwen4_fast_hc_plan(module) is None
 
 
 @_needs_qwen4
-@_needs_stream
+@_needs_fast_hc
 @pytest.mark.parametrize("shape,dtype", [((1, 0, 10240), mx.bfloat16), ((1, 10, 10240), mx.bfloat16), ((1, 1, 5120), mx.bfloat16), ((1, 10240), mx.bfloat16), ((1, 1, 10240), mx.float16)])
 def test_fast_qwen4_hc_unexpected_inputs_keep_native(monkeypatch, shape, dtype):
     down = SimpleNamespace(_unsloth_lane_verify_scopes = 1)
@@ -2107,6 +2180,92 @@ def test_fast_qwen4_hc_unexpected_inputs_keep_native(monkeypatch, shape, dtype):
     forward = SimpleNamespace(_unsloth_qwen4_fast_hc_native = lambda *a: "native")
     monkeypatch.setattr(decode._VERIFY_STATE, "lane", True, raising = False)
     assert decode._qwen4_fast_hc_read(forward, module, mx.zeros(shape, dtype)) == "native"
+
+
+@_needs_qwen4
+@_needs_wide_hc
+@pytest.mark.parametrize("spec", [
+    dict(hidden_size = 2560, lowrank = 320, down = (4, 32), up = (4, 32), inject = (4, 32)),
+    dict(hidden_size = 2560, lowrank = 320, down = (8, 64), up = (8, 64), inject = (8, 64)),
+    dict(hidden_size = 2048, lowrank = 384, down = (4, 64), up = (8, 128), inject = (4, 64)),
+    dict(hidden_size = 2560, lowrank = 320, down = (3, 64), up = (5, 64), inject = (3, 64)),
+    dict(hidden_size = 2560, lowrank = 320, down = (2, 32), up = (6, 64), inject = (2, 32)),
+])
+@pytest.mark.parametrize("combine,fold,rows", [(True, False, 6), (True, True, 8), (True, True, 10), (True, False, 16), (False, False, 10)])
+def test_fast_qwen4_hc_wide_rows_fold_and_reverse(spec, combine, fold, rows, monkeypatch):
+    mx.random.seed(409); module = _stream_read(combine = combine, **spec); hidden = spec["hidden_size"]
+    x = mx.random.normal((1, rows, 4 * hidden)).astype(mx.bfloat16)
+    branch, weights = [mx.random.normal((1, rows, w)).astype(x.dtype) for w in (hidden, 4)]
+    monkeypatch.setattr(decode, "_QWEN4_FAST_HC_VERDICTS", {})
+    monkeypatch.setattr(decode.nax, "_nax_gpu", lambda: rows < 10)
+    with decode.fused_qwen4_decode(module, _modules = [("mlp_hyper_connection", module)]):
+        plan = decode._qwen4_fast_hc_plan(module); assert plan is not None
+        folded = (branch, weights, x) if fold else None
+        got, rev = plan(x, folded), plan(x[:, ::-1], tuple(t[:, ::-1] for t in folded) if fold else None)
+        expected_hidden = qwen4.Qwen4ExpBatchInvariantForward._inject(branch, x, weights) if fold else x
+        normed = decode._qwen4_hc_norm(expected_hidden, module.hc_norm.weight, hidden, module.hc_norm.eps)
+        fp32 = lambda p, t: mx.quantized_matmul(t.astype(mx.float32), p.weight, p.scales.astype(mx.float32), p.biases.astype(mx.float32), transpose = True, group_size = p.group_size, bits = p.bits)
+        mixed = (mx.sigmoid(fp32(module.input_mix_weight_up, nn.silu(fp32(module.input_mix_weight_down, normed) / 4).astype(x.dtype))) * normed.astype(mx.float32)).reshape(1, rows, 4, hidden).mean(axis = 2)
+        gm, rm = (got[0], rev[0]) if combine else (got, rev)
+        assert bool(mx.all(mx.isfinite(gm)).item()) and bool(mx.all(mx.isfinite(rm)).item())
+        assert bool(mx.allclose(gm.astype(mx.float32), mixed, atol = 0.015, rtol = 0.02).item())
+        assert bool(mx.allclose(rm[:, ::-1].astype(mx.float32), gm.astype(mx.float32), atol = 0.015, rtol = 0.02).item())
+        assert not bool(mx.array_equal(gm[:, 0], gm[:, -1]).item()) and not bool(mx.array_equal(gm[:, 1], gm[:, -2]).item())
+        if combine:
+            _equal(got[1], expected_hidden); _equal(rev[1][:, ::-1], got[1]); _equal(rev[2][:, ::-1], got[2])
+            assert bool(mx.allclose(got[2].astype(mx.float32), 2 * mx.sigmoid(fp32(module.block_inject_weight, normed) / 4), atol = 0.008, rtol = 0.008).item())
+            assert bool(mx.all((got[2] >= 0) & (got[2] <= 2)).item())
+
+
+@_needs_qwen4
+@_needs_wide_hc
+def test_fast_qwen4_hc_wide_crossover_and_gating(monkeypatch):
+    mx.random.seed(410); module = _stream_read(lowrank = 320); forward = qwen4._QWEN4_BATCH_INVARIANT_FORWARD
+    module.input_mix_weight_down._unsloth_lane_verify_scopes = 1; modules = [("mlp_hyper_connection", module)]
+    monkeypatch.setattr(decode, "_QWEN4_FAST_HC_VERDICTS", {}); monkeypatch.setattr(decode, "_fast_verify_held", lambda m: True)
+    real_norm, real_up = decode._qwen4_wide_hc_kernels(); calls = []
+    spy_up = lambda **kw: (calls.append(dict(kw["template"])["ROWS_TOTAL"]), real_up(**kw))[1]
+    monkeypatch.setattr(decode, "_qwen4_wide_hc_kernels", lambda: (real_norm, spy_up))
+    with decode.fused_qwen4_decode(module, _modules = modules):
+        with monkeypatch.context() as p:
+            p.setattr(decode.nax, "_nax_gpu", lambda: True); p.setattr(decode, "_qwen4_fast_hc_kernel", lambda: None)
+            with decode.fast_qwen4_hc(module, _modules = modules):
+                orig = module._unsloth_qwen4_fast_hc_plan; assert (orig._min_rows, orig._max_rows) == (6, 16)
+                entered = []; spy = lambda x, f: (entered.append(x.size // x.shape[-1]), orig(x, f))[1]
+                spy._min_rows, spy._max_rows = orig._min_rows, orig._max_rows; vars(module)["_unsloth_qwen4_fast_hc_plan"] = spy
+                p.setattr(decode._VERIFY_STATE, "lane", False, raising = False)
+                forward._hyper_connection(module, mx.random.normal((1, 8, 10240)).astype(mx.bfloat16))
+                p.setattr(decode._VERIFY_STATE, "lane", True, raising = False)
+                for n in (5, 17): forward._hyper_connection(module, mx.random.normal((1, n, 10240)).astype(mx.bfloat16))
+                assert entered == [] and calls == []
+                for n in (6, 16): forward._hyper_connection(module, mx.random.normal((1, n, 10240)).astype(mx.bfloat16))
+                assert entered == [6, 16] and calls == [6, 16]
+            p.setattr(decode, "_qwen4_wide_hc_kernels", lambda: None); assert decode._qwen4_fast_hc_plan(module) is None
+        calls.clear()
+        with monkeypatch.context() as p:
+            p.setattr(decode.nax, "_nax_gpu", lambda: False)
+            if decode._qwen4_fast_hc_kernel() is not None:
+                with decode.fast_qwen4_hc(module, _modules = modules):
+                    assert (module._unsloth_qwen4_fast_hc_plan._min_rows, module._unsloth_qwen4_fast_hc_plan._max_rows) == (1, 16)
+                    p.setattr(decode._VERIFY_STATE, "lane", True, raising = False)
+                    forward._hyper_connection(module, mx.random.normal((1, 9, 10240)).astype(mx.bfloat16))
+                    assert calls == []
+                    x2 = mx.random.normal((2, 5, 10240)).astype(mx.bfloat16); got2 = forward._hyper_connection(module, x2)
+                    assert calls == [10] and got2[0].shape == (2, 5, 2560)
+                    _equal(got2[0].reshape(1, 10, 2560), forward._hyper_connection(module, x2.reshape(1, 10, 10240))[0])
+        for bad in (float("nan"), -1.0, 3.0):
+            with monkeypatch.context() as p:
+                p.setattr(decode, "_QWEN4_FAST_HC_VERDICTS", {}); p.setattr(decode.nax, "_nax_gpu", lambda: True)
+                p.setattr(decode, "_qwen4_fast_hc_kernel", lambda: None); hits = [0]
+                fail_up = lambda **kw: (hits.__setitem__(0, hits[0] + 1), [mx.full(s, bad, d) for s, d in zip(kw["output_shapes"], kw["output_dtypes"])])[1]
+                p.setattr(decode, "_qwen4_wide_hc_kernels", lambda: (real_norm, fail_up))
+                plan = decode._qwen4_fast_hc_plan(module); x6 = mx.zeros((1, 6, 10240), mx.bfloat16)
+                assert plan(x6, None) is None and plan(x6, None) is None and hits[0] == 1 and list(decode._QWEN4_FAST_HC_VERDICTS.values()) == [False]
+    big = _stream_read(lowrank = 896, down = (8, 64), up = (8, 64), inject = (8, 64))
+    with decode.fused_qwen4_decode(big, _modules = [("hc", big)]):
+        with monkeypatch.context() as p:
+            p.setattr(decode.nax, "_nax_gpu", lambda: True); p.setattr(decode, "_qwen4_fast_hc_kernel", lambda: None)
+            assert decode._qwen4_fast_hc_plan(big) is None
 
 
 @pytest.mark.parametrize("shared", [True, False])
