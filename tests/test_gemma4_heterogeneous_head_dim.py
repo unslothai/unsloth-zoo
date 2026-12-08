@@ -127,5 +127,30 @@ def test_cpu_estimate_counts_double_wide_mlps():
 
     narrow = estimate()
     wide = estimate(use_double_wide_mlp = True, num_kv_shared_layers = 2)
-    assert wide - narrow == 2 * 4 * 128 * 4 * 4 * 1 * 8   # 2 x 4 x intermediate x layers x element x tokens
+    assert wide - narrow == 2 * 4 * 128 * 2 * 4 * 1 * 8   # 2 x 4 x intermediate x wide layers x element x tokens
     assert estimate(use_double_wide_mlp = False, num_kv_shared_layers = 2) == narrow
+
+
+def test_cpu_estimate_pairs_kv_heads_with_their_layer_head_dim():
+    model = torch.nn.Linear(2, 2)
+    # Legacy Gemma-4 fields: sliding layers 4 kv heads x 16, the full-attention layer 1 kv head x 32 (k_eq_v).
+    model.config = _Layer(hidden_size = 64, num_hidden_layers = 2, intermediate_size = 128, vocab_size = 32,
+                          num_attention_heads = 4, num_key_value_heads = 4, head_dim = 16, global_head_dim = 32,
+                          num_global_key_value_heads = 1, attention_k_eq_v = True,
+                          layer_types = ["sliding_attention", "full_attention"])
+    needed, loss, layers, kept, widest = cpu_trainer._activation_bytes_without_checkpointing(model, 1, 8, parts = True)
+    per_layer = [9 * 64 + 3 * 4 * 16 + 4 * 128, 9 * 64 + 3 * 1 * 32 + 4 * 128]
+    assert needed - loss == 2 * sum(per_layer) * 4 * 8
+    assert widest == 2 * max(per_layer) * 4 * 8
+
+
+def test_layer_values_win_over_an_unused_global_value():
+    from unsloth_zoo.utils import _config_get
+
+    class GlobalAccess:   # allow_global_per_layer_attribute_access: the global read succeeds
+        head_dim = 512
+        per_layer_attributes = {"head_dim"}
+        per_layer_config = [_Layer(head_dim = 128), _Layer(head_dim = 256)]
+
+    assert _config_get(GlobalAccess(), "head_dim") == 256
+    assert vllm_utils._vllm_flashinfer_head_size_ok(GlobalAccess()) is True

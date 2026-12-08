@@ -42,9 +42,8 @@ def _model(layers = 8, reentrant = False):
 
 def _layer_bytes(model, args):
     from unsloth_zoo.cpu import trainer
-    needed, loss, layers, kept = trainer._activation_bytes_without_checkpointing(
+    return trainer._activation_bytes_without_checkpointing(
         model, args.per_device_train_batch_size, args.max_length, True, parts = True)
-    return needed, loss, layers, kept, (needed - loss) / layers
 
 
 def _states(model):

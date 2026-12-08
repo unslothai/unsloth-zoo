@@ -325,6 +325,41 @@ def _install_compile_gate(trainer):
     return True
 
 
+def _layer_widths(text, hidden, heads, layers):
+    """(kv width, MLP width) per decoder layer, as transformers builds them: per-layer configs (transformers >= 5.15
+    Gemma-4), else Gemma-4's global_head_dim / num_global_key_value_heads on full-attention layers; Gemma-4 KV-shared
+    layers with use_double_wide_mlp have a twice as wide MLP."""
+    intermediate = _config_get(text, "intermediate_size") or 4 * hidden
+    head_dim = _config_get(text, "head_dim") or hidden // heads
+    kv_heads = _config_get(text, "num_key_value_heads") or heads
+    try:
+        per_layer = list(text.per_layer_config) if getattr(text, "per_layer_attributes", None) else None
+        if per_layer is not None and len(per_layer) != layers:
+            per_layer = None
+    except Exception:
+        per_layer = None
+    try:
+        layer_types = list(getattr(text, "layer_types", None) or ())
+    except Exception:
+        layer_types = []
+    global_head_dim = _config_get(text, "global_head_dim")
+    global_kv_heads = _config_get(text, "num_global_key_value_heads") if _config_get(text, "attention_k_eq_v") else None
+    shared = int(_config_get(text, "num_kv_shared_layers") or 0) if _config_get(text, "use_double_wide_mlp") else 0
+    widths = []
+    for i in range(layers):
+        if per_layer is not None:
+            layer = per_layer[i]
+            dim = getattr(layer, "head_dim", None) or head_dim
+            kv = getattr(layer, "num_key_value_heads", None) or kv_heads
+        else:
+            full = i < len(layer_types) and layer_types[i] == "full_attention"
+            dim = (global_head_dim if full and global_head_dim else None) or head_dim
+            kv = (global_kv_heads if full and global_kv_heads else None) or kv_heads
+        mlp = intermediate * (2 if shared and i >= layers - shared else 1)
+        widths.append((int(kv) * int(dim), int(mlp)))
+    return widths
+
+
 def _activation_bytes_without_checkpointing(model, batch, length, chunked = False, parts = False):
     """Upper estimate of RAM one batch x length micro-batch needs without checkpointing: 9 hidden + 3 kv +
     4 intermediate per token per layer, doubled for fp32 upcasts and LoRA (Qwen3 0.6B LoRA frees 1.3-1.8x
@@ -337,18 +372,14 @@ def _activation_bytes_without_checkpointing(model, batch, length, chunked = Fals
     layers = getattr(text, "num_hidden_layers", None)
     if not hidden or not layers:
         return None
-    intermediate = _config_get(text, "intermediate_size") or 4 * hidden
     heads = _config_get(text, "num_attention_heads") or 1
-    kv = (_config_get(text, "num_key_value_heads") or heads) * (_config_get(text, "head_dim") or hidden // heads)
+    widths = [9 * hidden + 3 * kv + 4 * mlp for kv, mlp in _layer_widths(text, hidden, heads, layers)]
     from .loader import _model_dtype
     dtype = _model_dtype(model)
     element = dtype.itemsize if isinstance(dtype, torch.dtype) and dtype.is_floating_point else 4
     element = max(element, 2)
-    # Gemma-4: KV-shared layers with use_double_wide_mlp build their MLP twice as wide. Every layer is charged at
-    # the widest, since the partial checkpointing planner splits the estimate evenly across layers.
-    if _config_get(text, "use_double_wide_mlp") and _config_get(text, "num_kv_shared_layers"):
-        intermediate *= 2
-    needed = 2 * (9 * hidden + 3 * kv + 4 * intermediate) * element * layers * batch * length
+    needed = 2 * sum(widths) * element * batch * length
+    widest = 2 * max(widths) * element * batch * length
     vocab = getattr(text, "vocab_size", None) or 0
     if chunked:
         rows = max(16, int(os.environ.get("UNSLOTH_CPU_CE_CHUNK_ELEMENTS", 16 * 1024 * 1024)) // max(1, vocab))
@@ -368,8 +399,8 @@ def _activation_bytes_without_checkpointing(model, batch, length, chunked = Fals
     if quadratic or dropout > 0:
         needed += 2 * (4 + element) * heads * layers * batch * length * length
     if parts:
-        # (total, loss part, layers, bytes a checkpointed layer still keeps: its input hidden state)
-        return needed, loss, layers, hidden * element * batch * length
+        # (total, loss part, layers, bytes a checkpointed layer still keeps: its input hidden state, widest layer)
+        return needed, loss, layers, hidden * element * batch * length, widest
     return needed
 
 
@@ -457,13 +488,12 @@ def _partial_cpu_gradient_checkpointing(model, training_args, estimate, budget):
     UNSLOTH_CPU_PARTIAL_GC=0 checkpoints every layer."""
     if os.environ.get("UNSLOTH_CPU_PARTIAL_GC", "1").strip().lower() in ("0", "false", "no", "off"):
         return False
-    needed, loss, layers, kept_input = estimate
+    needed, loss, layers, kept_input, per_layer = estimate
     if layers < 2 or budget <= 0:
         return False
     from .loader import _non_reentrant_checkpointing_on
     if not _non_reentrant_checkpointing_on(model):
         return False  # reentrant checkpointing needs the trainer's input require-grads setup: leave it alone
-    per_layer = (needed - loss) / layers
     if per_layer <= kept_input:
         return False
     room = budget - loss - layers * kept_input - per_layer

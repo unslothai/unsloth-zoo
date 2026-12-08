@@ -211,14 +211,16 @@ def _config_get(config, name, default = None):
             per_layer = name in (getattr(config, "per_layer_attributes", None) or ())
         except Exception:
             per_layer = False
-    values = [] if value is None else [value]
+    values = []
     if per_layer:
         try:
             layers = getattr(config, "per_layer_config", None)
             layers = list(layers) if layers is not None else []
-            values += [v for v in (getattr(layer, name, None) for layer in layers) if v is not None]
+            values = [v for v in (getattr(layer, name, None) for layer in layers) if v is not None]
         except Exception:
-            pass
+            values = []
+    if not values and value is not None:   # the global value only when no layer gives one
+        values = [value]
     try:
         return max(values) if values else default
     except Exception:
