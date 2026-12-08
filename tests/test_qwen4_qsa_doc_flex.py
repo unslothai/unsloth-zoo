@@ -14,9 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Qwen4 top-k QSA: packed / padded rows whose documents fit the indexer budget attend through one document
-BlockMask per batch (flex), matching the stock indexer + dense mask path and each document run alone (fp32)."""
-
 import os
 
 import pytest
@@ -88,8 +85,8 @@ def test_packed_documents_within_budget_use_one_flex_mask(patched, monkeypatch):
         stock = _packed_logits(model, docs, "0", monkeypatch)
         stats = dict(zoo.QWEN4_QSA_DOC_FLEX_STATS)
         flex = _packed_logits(model, docs, "force", monkeypatch)
-    assert zoo.QWEN4_QSA_DOC_FLEX_STATS["flex"] - stats["flex"] == 2      # both indexed layers
-    assert zoo.QWEN4_QSA_DOC_FLEX_STATS["masks"] - stats["masks"] == 1    # one mask per batch
+    assert zoo.QWEN4_QSA_DOC_FLEX_STATS["flex"] - stats["flex"] == 2
+    assert zoo.QWEN4_QSA_DOC_FLEX_STATS["masks"] - stats["masks"] == 1
     torch.testing.assert_close(stock, per_doc, atol = 2e-5, rtol = 1e-5)
     torch.testing.assert_close(flex, per_doc, atol = 2e-5, rtol = 1e-5)
 
@@ -126,8 +123,8 @@ def test_padded_rows_match_stock(patched, monkeypatch):
     g = torch.Generator().manual_seed(2)
     ids = torch.randint(1, 97, (3, 30), generator = g)
     mask = torch.ones(3, 30, dtype = torch.long)
-    mask[0, :9] = 0          # left padding
-    mask[1, 25:] = 0         # right padding
+    mask[0, :9] = 0
+    mask[1, 25:] = 0
     out = {}
     with torch.no_grad():
         for mode in ("0", "force"):
@@ -161,7 +158,7 @@ def test_other_attention_routers_and_indexer_stand_ins_are_left_alone(patched, m
     monkeypatch.setenv("UNSLOTH_QWEN4_QSA_DOC_FLEX", "force")
     assert zoo._qsa_doc_flex_ok(attention, hidden, counts, {})
     assert not zoo._qsa_doc_flex_ok(attention, hidden, counts, {"unsloth_qsa_dense_causal": True})
-    assert not zoo._qsa_doc_flex_ok(attention, hidden, counts[None, None], {})        # 4-D / other masks
+    assert not zoo._qsa_doc_flex_ok(attention, hidden, counts[None, None], {})
     attention.__dict__["indexer"] = type("Stand", (), {"compress_ratio": RATIO, "token_budget": 1 << 40})()
     try:
         assert not zoo._qsa_doc_flex_ok(attention, hidden, counts, {})
@@ -204,16 +201,16 @@ def test_block_mask_is_exact_document_causal(seed):
             pos += n + int(torch.randint(0, 3, (1,), generator = g))
             doc += 1
     if seed >= 4:
-        documents[:, 150:153] = -1      # a hole inside a document: the document-id mask_mod takes over
+        documents[:, 150:153] = -1
     block_mask = zoo._qsa_document_block_mask(documents)
     positions = torch.arange(s)
     want = (documents[:, :, None] == documents[:, None, :]) & (documents[:, None, :] >= 0) & (
         positions[:, None] >= positions[None, :])
-    dense = block_mask.to_dense()[:, 0].bool()             # [b, nq, nk] block visibility
+    dense = block_mask.to_dense()[:, 0].bool()
     n = dense.shape[-1]
     padded = torch.nn.functional.pad(want, (0, n * 128 - s, 0, n * 128 - s)).view(b, n, 128, n, 128)
     needed = padded.any(dim = 4).any(dim = 2)
-    assert bool((dense | ~needed).all())                    # every visible pair lies in a listed block
+    assert bool((dense | ~needed).all())
     q = torch.randn(b, 2, s, 8, generator = g)
     k, v = torch.randn(b, 1, s, 8, generator = g), torch.randn(b, 1, s, 8, generator = g)
     out = flex_attention.flex_attention(q, k, v, block_mask = block_mask, enable_gqa = True)

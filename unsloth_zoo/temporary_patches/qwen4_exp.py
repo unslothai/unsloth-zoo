@@ -1257,11 +1257,7 @@ def _qsa_topk_sparse_ok(module, hidden_states, input_shape, kwargs, position_emb
     return None
 
 
-# Packed (or padded) rows whose every document fits the indexer budget: the top-k keeps every complete group of the
-# query's own document plus its unfinished tail, so the selection is exactly document-causal. Such calls skip the
-# indexer and attend through flex_attention with one document BlockMask per batch, cached on the counts tensor all
-# indexed layers share (no [s, s] mask, no per-layer membership table, symbolic lengths). Kill switch
-# UNSLOTH_QWEN4_QSA_DOC_FLEX=0; "force" also takes CPU / fp32 (eager flex, tests).
+# Exact only while every document fits the indexer budget: the top-k then keeps all of a query's visible groups.
 QWEN4_QSA_DOC_FLEX_STATS = {"flex": 0, "masks": 0, "over_budget": 0, "fallback": 0}
 _DOC_FLEX_BLOCK = 128
 _DOC_FLEX_ATTR = "_unsloth_qsa_doc_flex"
@@ -1282,8 +1278,6 @@ def _qsa_doc_flex_device_ok(query_like, mode):
 
 
 def _qsa_document_ids(counts, seq, ratio, budget):
-    """Per-token document ids [b, s] (-1 = padding) from the indexer's cumulative counts, or None when some query
-    would see more complete groups than the budget keeps, or a document does not start on a group boundary."""
     if not isinstance(counts, torch.Tensor) or counts.dim() not in (1, 2) or counts.is_floating_point():
         return None
     counts = torch.atleast_2d(counts)
@@ -1298,14 +1292,13 @@ def _qsa_document_ids(counts, seq, ratio, budget):
     visible_groups = query_counts // ratio - sequence_starts // ratio
     unaligned = (sequence_starts % ratio != 0) & valid
     over = (visible_groups.masked_fill(~valid, 0).amax() > budget // ratio) | unaligned.any() | (increments < 0).any()
-    if bool(over):   # one host sync per batch: the result is cached on the counts tensor
+    if bool(over):
         return None
     documents = jumps.int().cumsum(dim = 1, dtype = torch.int32)
     return torch.where(valid, documents, -1)
 
 
 def _qsa_document_block_mask(documents):
-    """Causal-within-document BlockMask over [b, s] document ids (-1 never visible); kv indices ascending."""
     from torch.nn.attention.flex_attention import BlockMask
     from unsloth_zoo.sparse_attention import _pack
 
@@ -1328,8 +1321,7 @@ def _qsa_document_block_mask(documents):
     partial_count, partial_index = _pack(any_visible & ~full, n)
     full_count, full_index = _pack(full & any_visible, n)
 
-    # Documents without holes (packed rows, left / right padding): each query sees [first token of its document, q],
-    # one query-side read per element. Padding queries get an empty interval.
+    # No holes in a document: each query sees [its document's first token, q]; padding queries see nothing.
     positions = torch.arange(n * block, device = documents.device).expand(b, -1)
     # Valid ids never decrease along a row: the running max is the previous valid token's document.
     previous = torch.cat([ids.new_full((b, 1), -2), ids.cummax(dim = 1)[0][:, :-1]], dim = 1)
@@ -1353,7 +1345,6 @@ def _qsa_document_block_mask(documents):
 
 
 def _qsa_doc_flex_entry(counts, seq, ratio, budget):
-    """(documents, block_mask) cached on the counts tensor, or None (over budget / not a counts mask)."""
     key = (seq, ratio, budget, counts.device, None if counts.is_inference() else counts._version)
     cached = getattr(counts, _DOC_FLEX_ATTR, None)
     if cached is not None and key[-1] is not None and cached[0] == key:
@@ -1375,14 +1366,14 @@ def _qsa_doc_flex_entry(counts, seq, ratio, budget):
 
 @torch.compiler.disable
 def _qsa_doc_flex_ok(module, hidden_states, attention_mask, kwargs):
-    """True when this indexed-attention call is document-causal and flex can run it (mask built and cached)."""
+    """True when flex can run this call (also builds and caches its document mask)."""
     mode = _qsa_doc_flex_mode()
     if mode == "0" or kwargs.get("output_attentions") or getattr(module.config, "output_attentions", False):
         return False
     if kwargs.get("unsloth_qsa_dense_causal") is True:
         return False   # plain causal rows: SDPA's fused is_causal kernels are faster
     if getattr(module.config, "_attn_implementation", "sdpa") not in ("sdpa", "eager"):
-        return False   # PrefixGrouper and other routers keep their own attention
+        return False
     indexer = getattr(module, "indexer", None)
     if not isinstance(indexer, torch.nn.Module) or (module.training and module.attention_dropout):
         return False
@@ -1407,7 +1398,6 @@ def _doc_flex_function(query, mode):
 
 
 def _doc_dense_attention(query, key, value, documents, scaling):
-    """SDPA over the same document-causal mask; used only after flex failed on this device."""
     s = query.shape[2]
     positions = torch.arange(s, device = query.device)
     visible = (documents[:, :, None] == documents[:, None, :]) & (documents[:, None, :] >= 0)
@@ -1420,13 +1410,12 @@ def _doc_dense_attention(query, key, value, documents, scaling):
 
 @torch.compiler.disable
 def _qsa_doc_flex_attend(module, query, key, value, attention_mask, scaling):
-    """query [b, hq, s, d], key / value [b, hk, s, d] -> [b, s, hq, d] over the cached document BlockMask."""
     seq = query.shape[2]
     documents, block_mask = _qsa_doc_flex_entry(
         attention_mask, seq, module.indexer.compress_ratio, module.indexer.token_budget)
     mode = _qsa_doc_flex_mode()
     if query.device.type == "cpu" and torch.is_grad_enabled() and any(t.requires_grad for t in (query, key, value)):
-        # Forced CPU runs only: CPU flex has no backward.
+        # CPU flex has no backward: CPU training takes the dense SDPA fallback.
         return _doc_dense_attention(query, key, value, documents, scaling).transpose(1, 2)
     flex, options = _doc_flex_function(query, mode)
     extra = {} if options is None else {"kernel_options": options}
@@ -1456,7 +1445,7 @@ def qwen4_topk_attention_forward(self, hidden_states, position_embeddings, atten
     if cache is None:
         cache = kwargs.pop("past_key_values", None)
     input_shape = hidden_states.shape[:-1]
-    # Plain causal rows (the dense SDPA flag) never reach the Dynamo-disabled check: a graph break per layer otherwise.
+    # Dense-causal rows skip this check: calling it would graph-break once per layer.
     if (cache is None and kwargs.get("unsloth_qsa_dense_causal") is not True
             and _qsa_doc_flex_ok(self, hidden_states, attention_mask, kwargs)):
         hidden_shape = (*input_shape, -1, self.head_dim)
