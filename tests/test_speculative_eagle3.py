@@ -455,10 +455,14 @@ def test_embedding_on_another_device_lands_on_the_drafter():
     assert torch.equal(out.cpu(), target.model.embed_tokens.weight[[1, 2, 3]][None].to(out.dtype))
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason = "needs a GPU for the fused soft KL kernel")
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None, reason = "needs a CUDA GPU for the fused soft KL kernel"
+)
 def test_fused_soft_kl_matches_the_torch_loss_and_gradients(monkeypatch):
     import copy
     from unsloth_zoo.speculative import soft_ce
+    if soft_ce.triton is None:
+        pytest.skip("needs Triton for the fused soft KL kernel")
     from unsloth_zoo.speculative.capture import resolve_text_parts
     target = _target()
     base = _drafter(target).train()

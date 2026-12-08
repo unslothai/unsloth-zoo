@@ -36,7 +36,19 @@ def _load(name):
 
 soft_ce = _load("soft_ce")
 losses = _load("losses")
-cuda = pytest.mark.skipif(not torch.cuda.is_available() or soft_ce.triton is None, reason = "needs CUDA + Triton")
+cuda = pytest.mark.skipif(
+    not torch.cuda.is_available() or soft_ce.triton is None or torch.version.hip is not None,
+    reason = "needs CUDA + Triton",
+)
+
+
+def _dtype_ok(*dtypes):
+    return torch.bfloat16 not in dtypes or torch.cuda.get_device_capability()[0] >= 8
+
+
+@pytest.fixture(autouse = True)
+def _fused_on(monkeypatch):
+    monkeypatch.delenv("UNSLOTH_FUSED_SOFT_KL", raising = False)
 
 
 def _fp64(student, teacher):
@@ -66,7 +78,7 @@ def test_cpu_and_kill_switch_fall_back(monkeypatch):
         assert soft_ce.fused_soft_kl(x.cuda(), x.cuda()) is None
 
 
-def test_rocm_keeps_the_torch_path_and_its_chunk_budget(monkeypatch):
+def test_rocm_keeps_the_torch_path(monkeypatch):
     monkeypatch.setattr(torch.version, "hip", "6.4", raising = False)
     assert not soft_ce.fused_soft_kl_enabled()
 
@@ -76,6 +88,10 @@ def test_rocm_keeps_the_torch_path_and_its_chunk_budget(monkeypatch):
 @pytest.mark.parametrize("sdtype,tdtype", [(torch.float32, torch.bfloat16), (torch.bfloat16, torch.bfloat16),
                                            (torch.float16, torch.float32), (torch.float32, torch.float32)])
 def test_fused_matches_fp64_as_well_as_torch(rows, V, sdtype, tdtype):
+    if not _dtype_ok(sdtype, tdtype):
+        assert soft_ce.fused_soft_kl(torch.zeros(1, 2, device = "cuda", dtype = sdtype),
+                                     torch.zeros(1, 2, device = "cuda", dtype = tdtype)) is None
+        return
     g = torch.Generator(device = "cuda").manual_seed(rows * 7 + V)
     student = (4 * torch.randn(rows, V, generator = g, device = "cuda")).to(sdtype)
     teacher = (4 * torch.randn(rows, V, generator = g, device = "cuda")).to(tdtype)
@@ -135,3 +151,14 @@ def test_chunked_lm_loss_kl_div_fused_equals_torch(monkeypatch):
     assert out["0"][1:3] == out["1"][1:3]
     assert out["1"][0] == pytest.approx(out["0"][0], rel = 1e-5)
     assert torch.allclose(out["1"][3], out["0"][3], rtol = 1e-4, atol = 1e-7)
+
+
+@cuda
+def test_zero_probability_teacher_tokens_match_kl_div():
+    g = torch.Generator(device = "cuda").manual_seed(1)
+    x = torch.randn(3, 5000, generator = g, device = "cuda")
+    t = torch.randn(3, 5000, generator = g, device = "cuda")
+    t[:, ::3] = float("-inf")
+    ref = F.kl_div(F.log_softmax(x, -1), F.softmax(t, -1), reduction = "sum")
+    loss, _ = soft_ce.fused_soft_kl(x.clone().requires_grad_(), t)
+    assert torch.isfinite(loss) and loss.item() == pytest.approx(ref.item(), rel = 1e-5)

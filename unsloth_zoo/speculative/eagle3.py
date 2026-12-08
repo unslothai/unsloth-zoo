@@ -564,6 +564,7 @@ def eagle3_chunked_loss(drafter, step_hidden, final_hidden, lm_head_weight, loss
             if fused is not None:
                 return fused
         logp = F.log_softmax(logits.float(), dim = -1)
+        del logits
         with torch.no_grad():
             teacher = teacher.to(logp.dtype)
             if teacher_logit_softcap is not None:

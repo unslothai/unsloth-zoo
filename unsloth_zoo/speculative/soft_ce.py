@@ -63,7 +63,7 @@ if triton is not None:
         s_x = tl.sum(tl.exp(x - m_x), 0)
         e_t = tl.exp(t - m_t)
         s_t = tl.sum(e_t, 0)
-        d = tl.sum(tl.where(mask, e_t * (t - x), 0.0), 0)
+        d = tl.sum(tl.where(mask & (e_t > 0.0), e_t * (t - x), 0.0), 0)
         for start in range(BLOCK, V, BLOCK):
             cols = start + offs
             mask = cols < V
@@ -80,7 +80,7 @@ if triton is not None:
             c_t = tl.exp(m_t - n_t)
             e_t = tl.exp(t - n_t)
             s_t = s_t * c_t + tl.sum(e_t, 0)
-            d = d * c_t + tl.sum(tl.where(mask, e_t * (t - x), 0.0), 0)
+            d = d * c_t + tl.sum(tl.where(mask & (e_t > 0.0), e_t * (t - x), 0.0), 0)
             m_x = n_x
             m_t = n_t
         lse_x = m_x + tl.log(s_x)
@@ -141,6 +141,7 @@ class _SoftKLSum(torch.autograd.Function):
         return loss.sum(), hit
 
     @staticmethod
+    @torch.autograd.function.once_differentiable
     def backward(ctx, grad_loss, grad_hit):
         student, teacher, lse_x, lse_t = ctx.saved_tensors
         N, V = student.shape
@@ -155,15 +156,25 @@ class _SoftKLSum(torch.autograd.Function):
         return student, None
 
 
+_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
+
+
 def _fusable(student, teacher):
-    return (
+    if not (
         student.is_cuda and teacher.device == student.device
         and student.dim() == 2 and teacher.shape == student.shape
         and student.shape[0] > 0 and student.shape[1] > 0
         and student.stride(-1) == 1 and teacher.stride(-1) == 1
-        and student.dtype in (torch.float32, torch.bfloat16, torch.float16)
-        and teacher.dtype in (torch.float32, torch.bfloat16, torch.float16)
-    )
+        # backward writes the gradient over the student rows: they must not overlap each other or the teacher
+        and (student.shape[0] == 1 or student.stride(0) >= student.shape[1])
+        and student.untyped_storage().data_ptr() != teacher.untyped_storage().data_ptr()
+        and student.dtype in _DTYPES and teacher.dtype in _DTYPES
+    ):
+        return False
+    # Triton emits bf16 conversions ptxas rejects below sm_80 (T4 fails to compile).
+    if torch.bfloat16 in (student.dtype, teacher.dtype):
+        return torch.cuda.get_device_capability(student.device)[0] >= 8
+    return True
 
 
 @torch._dynamo.disable
