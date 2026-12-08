@@ -1613,11 +1613,12 @@ def attach_tower_input_hooks(model: nn.Module) -> list[str]:
 def _offload_refusal(hf_quantizer: Any) -> str:
     """Why the plan refuses to spill: the bitsandbytes reason only for a bitsandbytes load (a packed GGUF or 16-bit
     model was told it was a 4-bit one)."""
-    method = getattr(getattr(hf_quantizer, "quantization_config", None), "quant_method", None)
+    config = getattr(hf_quantizer, "quantization_config", None)
+    method = getattr(config, "quant_method", None)
     method = str(getattr(method, "value", method) or "")
     name = type(hf_quantizer).__name__.lower()
     if method == "bitsandbytes" or name.startswith("bnb"):
-        bits = "8-bit" if "8bit" in name else "4-bit"
+        bits = "8-bit" if "8bit" in name or getattr(config, "load_in_8bit", False) is True else "4-bit"
         return f"Refusing to offload to CPU/disk: bitsandbytes cannot load a partially offloaded {bits} model."
     return "Refusing to offload to CPU/disk: this map keeps every weight on a GPU."
 
