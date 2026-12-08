@@ -1456,7 +1456,9 @@ def qwen4_topk_attention_forward(self, hidden_states, position_embeddings, atten
     if cache is None:
         cache = kwargs.pop("past_key_values", None)
     input_shape = hidden_states.shape[:-1]
-    if cache is None and _qsa_doc_flex_ok(self, hidden_states, attention_mask, kwargs):
+    # Plain causal rows (the dense SDPA flag) never reach the Dynamo-disabled check: a graph break per layer otherwise.
+    if (cache is None and kwargs.get("unsloth_qsa_dense_causal") is not True
+            and _qsa_doc_flex_ok(self, hidden_states, attention_mask, kwargs)):
         hidden_shape = (*input_shape, -1, self.head_dim)
         query_states, gate = torch.chunk(self.q_proj(hidden_states).view(*input_shape, -1, self.head_dim * 2), 2, dim=-1)
         gate = gate.reshape(*input_shape, -1)

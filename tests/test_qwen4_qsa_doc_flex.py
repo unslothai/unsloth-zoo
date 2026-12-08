@@ -161,6 +161,21 @@ def test_other_attention_routers_and_indexer_stand_ins_are_left_alone(patched, m
     assert not zoo._qsa_doc_flex_ok(attention, hidden, counts, {})
 
 
+def test_dense_causal_rows_skip_the_compiler_disabled_check(patched, monkeypatch):
+    model = _model(layers = 1)
+    attention = model.model.layers[0].self_attn
+    calls = []
+    monkeypatch.setattr(zoo, "_qsa_doc_flex_ok", lambda *a, **k: calls.append(1) or False)
+    hidden = torch.randn(1, 12, 64)
+    position_ids = torch.arange(12).view(1, 1, -1).expand(3, 1, -1)
+    rope = model.model.rotary_emb(hidden, position_ids)
+    with torch.no_grad():
+        attention(hidden, rope, attention_mask = torch.arange(13), unsloth_qsa_dense_causal = True)
+        assert calls == []
+        attention(hidden, rope, attention_mask = torch.arange(13))
+    assert calls == [1]
+
+
 @pytest.mark.parametrize("seed", range(6))
 def test_block_mask_is_exact_document_causal(seed):
     g = torch.Generator().manual_seed(seed)
