@@ -4395,20 +4395,28 @@ def grpo_host_lengths_to_device(lengths, device):
 pass
 
 
-def grpo_packing_bins(lengths, cap):
+def grpo_packing_bins(lengths, cap, padded = False):
     """Contiguous row ranges [(lo, hi), ...] whose real tokens each fit one packed forward of at most `cap` tokens
     (one padded [batch_size, L] mini-batch's). Greedy, so it never needs more forwards than the padded loop's
-    mini-batches. None when one row alone does not fit (the padded loop runs instead)."""
+    mini-batches. None when one row alone does not fit (the padded loop runs instead).
+    padded=True: the model re-pads a packed forward to one row per document (_unsloth_packed_rows_per_document),
+    so a bin costs its non-empty rows times its longest row."""
     limit = int(cap)
-    bins, lo, total = [], 0, 0
+    bins, lo, total, rows, longest = [], 0, 0, 0, 0
     for i, n in enumerate(lengths):
         n = int(n)
         if n > limit:
             return None
-        if total + n > limit and i > lo:
+        if padded:
+            cost = (rows + (n > 0)) * max(longest, n)
+        else:
+            cost = total + n
+        if cost > limit and i > lo:
             bins.append((lo, i))
-            lo, total = i, 0
+            lo, total, rows, longest = i, 0, 0, 0
         total += n
+        rows += n > 0
+        longest = max(longest, n)
     if lo < len(lengths):
         bins.append((lo, len(lengths)))
     return bins
@@ -5496,7 +5504,10 @@ def grpo_accumulated_loss(
                 # tokens (the chunked loop's cap): a batch that fits is one bin, as before, and a larger one packs
                 # in a few bins instead of falling back to the padded loop. None: one row alone does not fit.
                 from unsloth_zoo.rl_replacements import grpo_packing_bins, grpo_packing_multirow_counts
-                _pack_bins = grpo_packing_bins(_pack_lengths_cpu, batch_size * _pack_L)
+                _pack_bins = grpo_packing_bins(
+                    _pack_lengths_cpu, batch_size * _pack_L,
+                    padded = getattr(unwrapped_model, "_unsloth_packed_rows_per_document", False) is True,
+                )
                 _pack_capped = _pack_bins is None
                 if _pack_bins is not None and len(_pack_bins) > 1:
                     # From here on _pack_T is the longest packed forward's tokens: the length the trusted envelope,

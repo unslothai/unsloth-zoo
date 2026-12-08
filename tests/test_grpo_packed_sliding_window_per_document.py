@@ -61,3 +61,19 @@ def test_sliding_window_still_caps_ordinary_models():
 
 def test_models_that_split_rows_per_document_skip_the_cap():
     assert _gate()(_model(128, per_document = True), 300) is True
+
+
+def test_per_document_bins_cap_the_repadded_tokens():
+    # The model re-pads a bin to (documents, longest): one long row beside short ones must not share a forward
+    # sized for the flattened sum.
+    lengths = [2000, 250, 250, 250, 250, 250, 250, 250]
+    assert rr.grpo_packing_bins(lengths, 4096) == [(0, 8)]
+    bins = rr.grpo_packing_bins(lengths, 4096, padded = True)
+    assert bins == [(0, 2), (2, 8)]
+    for lo, hi in bins:
+        live = [n for n in lengths[lo:hi] if n > 0]
+        assert len(live) * max(live) <= 4096
+    # empty rows add no document
+    assert rr.grpo_packing_bins([2000, 0, 0, 2000], 4000, padded = True) == [(0, 4)]
+    assert rr.grpo_packing_bins([4097], 4096, padded = True) is None
+    assert rr.grpo_packing_bins([], 4096, padded = True) == []
