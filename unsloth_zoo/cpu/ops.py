@@ -942,7 +942,7 @@ def _right_padded_rows(mask):
 
 
 def _full_causal_sdpa(config):
-    if config is None or getattr(config, "_attn_implementation", None) != "sdpa":
+    if config is None or getattr(config, "_attn_implementation", None) != "sdpa" or not getattr(config, "is_causal", True):
         return False
     layer_types = getattr(config, "layer_types", None)
     if layer_types is not None:

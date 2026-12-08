@@ -106,6 +106,15 @@ def test_bidirectional_layers_decline(ops):
     assert not ops.drop_right_pad_mask_before_compiled_layers(model.model)
 
 
+def test_bidirectional_config_declines(ops):
+    ids, mask, labels = _batch(600, (600, 571))
+    model = _tiny()
+    model.config.is_causal = False
+    assert ops.drop_right_pad_mask_before_compiled_layers(model.model)
+    model(input_ids = ids, attention_mask = mask, labels = labels)
+    assert ops.COMPILED_CAUSAL_PAD_ENGAGED[0] == 0
+
+
 def test_arange_positions_still_engage(ops):
     ids, mask, labels = _batch(600, (600, 571))
     model = _tiny()
