@@ -183,7 +183,7 @@ def test_int64_specializations_have_no_narrow_products():
 
 @pytest.mark.parametrize("heads, head_dim, dtype", [
     (16, 64, torch.float32),    # generic schedule: grid Y = batch * heads
-    (8, 64, torch.bfloat16),    # shared schedule: grid Y = batch
+    (8, 512, torch.bfloat16),   # shared schedule at width 512: deterministic backward puts batch * heads on grid Y
     (1, 64, torch.bfloat16),    # shared schedule, batch itself past the limit without slabs
 ])
 def test_grid_yz_split(heads, head_dim, dtype, monkeypatch):
@@ -316,3 +316,22 @@ def test_shared_forward_without_grad_is_not_split(monkeypatch):
     launches = [grid for name, grid in compiled["__grids__"] if name.startswith("_gather_attn_fwd")]
     assert len(launches) == 1 and launches[0][1] == batch, launches
     assert out.shape == (batch, heads, seq, head_dim)
+
+
+def test_bare_shared_training_without_window_is_not_split(monkeypatch):
+    """Bare shared-KV inputs without a window (latent width != 512) keep the batch alone on grid Y in forward and
+    backward, so batch * heads past 65535 needs no slabs."""
+    heads, head_dim, seq, topk = 8, 64, 2, 16
+    batch = 65535 // heads + 2
+    g = torch.Generator().manual_seed(0)
+    query = torch.randn(batch, heads, seq, head_dim, generator = g).bfloat16().requires_grad_()
+    sparse = torch.randn(batch, 1, seq, head_dim, generator = g).bfloat16().requires_grad_()
+    indices = torch.randint(-1, seq, (batch, seq, topk), generator = g, dtype = torch.int32)
+    monkeypatch.setenv("UNSLOTH_ATTN_GYM_AUTOTUNE", "0")
+    with address_width.compile_only() as compiled, compile_cases.cpu_ops():
+        out = compile_cases.fused_gather_attn(query, None, sparse, indices, torch.zeros(heads),
+                                              sliding_window_size = 0, scale = head_dim ** -0.5)
+        out.float().sum().backward()
+    grids = compiled["__grids__"]
+    assert len([name for name, _ in grids if name.startswith("_gather_attn_fwd")]) == 1
+    assert not [(name, grid) for name, grid in grids if grid[1] > 65535 or grid[2] > 65535]
