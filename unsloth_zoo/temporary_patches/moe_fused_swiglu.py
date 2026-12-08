@@ -176,6 +176,7 @@ def _inkling_softcap_backward_reference(grad, gate_up, interleaved, gate_cap, up
     d_up = torch.ops.aten.tanh_backward(d_b * up_cap, tu) / up_cap
     if interleaved:
         d = torch.stack((d_gate, d_up), dim = -1).flatten(-2)
+        d = d + torch.zeros((), dtype = d.dtype, device = d.device)
     else:
         d = torch.cat((d_gate, d_up), dim = -1)
     return d.to(gate_up.dtype)
@@ -373,8 +374,10 @@ def _inverses(act, alpha, limit):
     key = ("inv", float(alpha), float(limit))
     hit = _CACHE.get(key)
     if hit is None:
-        one = torch.ones((), dtype = torch.float32)
-        hit = _CACHE[key] = tuple(float(one / torch.tensor(float(c), dtype = torch.float32)) for c in (alpha, limit))
+        one = torch.ones((), dtype = torch.float32, device = "cpu")
+        hit = _CACHE[key] = tuple(
+            float(one / torch.tensor(float(c), dtype = torch.float32, device = "cpu")) for c in (alpha, limit)
+        )
     return hit
 
 

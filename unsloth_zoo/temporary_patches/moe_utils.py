@@ -6214,6 +6214,8 @@ def _matches_transformers_inkling2(klass, attr) -> bool:
     hit = _INKLING2_STOCK_SOURCE.get(key)
     if hit is not None:
         return hit
+    if torch.compiler.is_compiling():
+        return False  # inspect / importlib are untraceable; the first eager call fills the cache
     ok = False
     try:
         stock_class = _transformers_inkling2_class(klass.__name__)
@@ -6238,7 +6240,21 @@ def _matches_transformers_inkling2(klass, attr) -> bool:
 
 
 def _unhooked(module) -> bool:
-    return "forward" not in module.__dict__ and not module._forward_hooks and not module._forward_pre_hooks
+    return (
+        "forward" not in module.__dict__
+        and not module._forward_hooks
+        and not module._forward_pre_hooks
+        and not module._backward_hooks
+        and not module._backward_pre_hooks
+    )
+
+
+def _global_module_hooks() -> bool:
+    m = torch.nn.modules.module
+    return bool(
+        m._global_forward_hooks or m._global_forward_pre_hooks or m._global_backward_hooks
+        or m._global_backward_pre_hooks
+    )
 
 
 def _inkling2_softcap_caps(module):
@@ -6268,13 +6284,46 @@ def _inkling2_softcap_caps(module):
         ):
             return None
         value = cap.__dict__.get("softcap")
-        if type(value) not in (int, float) or not value:
+        if type(value) not in (int, float) or not value or not math.isfinite(value):
             return None
         caps.append(float(value))
-    from torch.nn.modules import module as _torch_module
-    if _torch_module._global_forward_hooks or _torch_module._global_forward_pre_hooks:
+    if _global_module_hooks():
         return None
     return caps[0], caps[1]
+
+
+_INKLING2_PROBE = {}
+
+
+def _inkling2_gate_probe(module, gate_up, caps) -> bool:
+    """module._apply_gate equals the fused kernel's eager reference bit for bit on this device / dtype, so a class
+    level patch or a changed upstream formula keeps the eager path. Cached per class set and caps."""
+    act_fn = module._modules["act_fn"]
+    key = (
+        type(module), type(act_fn), type(act_fn._modules["gate_softcap"]), type(act_fn._modules["up_softcap"]),
+        caps, gate_up.dtype, str(gate_up.device),
+    )
+    hit = _INKLING2_PROBE.get(key)
+    if hit is not None:
+        return hit
+    if torch.compiler.is_compiling() or (gate_up.is_cuda and torch.cuda.is_current_stream_capturing()):
+        return False
+    ok = False
+    try:
+        with torch.inference_mode(False), torch.no_grad():
+            gen = torch.Generator(device = gate_up.device).manual_seed(1234)
+            x = torch.randn(4, 64, device = gate_up.device, generator = gen, dtype = torch.float32) * 8
+            special = torch.tensor([caps[0], -caps[0], caps[1], -caps[1], 0.0, -0.0, 60.0, -60.0], device = x.device)
+            x[0, : special.numel()] = special
+            x[1, -special.numel():] = special
+            x = x.to(gate_up.dtype)
+            got = module._apply_gate(x)
+            want = _MOE_FUSED_SWIGLU.moe_swiglu_reference(x, _MOE_FUSED_SWIGLU.ACT_INKLING_SOFTCAP, False, *caps)
+            ok = _MOE_FUSED_SWIGLU._bits_equal(got, want)
+    except Exception:
+        ok = False
+    _INKLING2_PROBE[key] = ok
+    return ok
 
 
 def _fused_inkling2_softcap_gate(module, gate_up):
@@ -6290,6 +6339,8 @@ def _fused_inkling2_softcap_gate(module, gate_up):
     act = _sw.ACT_INKLING_SOFTCAP
     eager_rounding = not torch.compiler.is_compiling()
     if eager_rounding and not _sw.fused_swiglu_self_check(gate_up.device, gate_up.dtype, act, False, caps[0], caps[1]):
+        return None
+    if not _inkling2_gate_probe(module, gate_up, caps):
         return None
     return _sw.moe_fused_swiglu(gate_up, act, False, caps[0], caps[1], eager_rounding)
 

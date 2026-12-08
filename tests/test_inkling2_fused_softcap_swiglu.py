@@ -134,6 +134,48 @@ def test_subclass_with_own_apply_gate_is_declined():
     assert moe_utils._inkling2_softcap_caps(experts) is None
 
 
+def test_caps_declined_with_backward_hooks_or_non_finite_cap():
+    experts = _experts(True)
+    act = experts.act_fn
+
+    handle = act.up_softcap.register_full_backward_hook(lambda m, gi, go: None)
+    assert moe_utils._inkling2_softcap_caps(experts) is None
+    handle.remove()
+
+    handle = act.register_full_backward_pre_hook(lambda m, go: None)
+    assert moe_utils._inkling2_softcap_caps(experts) is None
+    handle.remove()
+
+    handle = torch.nn.modules.module.register_module_full_backward_hook(lambda m, gi, go: None)
+    try:
+        assert moe_utils._inkling2_softcap_caps(experts) is None
+    finally:
+        handle.remove()
+
+    act.gate_softcap.softcap = float("nan")
+    assert moe_utils._inkling2_softcap_caps(experts) is None
+    act.gate_softcap.softcap = GATE_CAP
+    assert moe_utils._inkling2_softcap_caps(experts) == (GATE_CAP, UP_CAP)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_gate_probe_rejects_a_changed_formula(dtype, monkeypatch):
+    # A class level patch keeps the class identity (the source check passes): the output probe catches it.
+    from transformers.models.inkling2_loop.modeling_inkling2_loop import Inkling2LoopSoftcap
+
+    experts = _experts(True)
+    x = _gate_up(dtype)
+    moe_utils._INKLING2_PROBE.clear()
+    assert moe_utils._inkling2_gate_probe(experts, x, (GATE_CAP, UP_CAP))
+
+    moe_utils._INKLING2_PROBE.clear()
+    monkeypatch.setattr(Inkling2LoopSoftcap, "forward", lambda self, h: torch.tanh(h) * self.softcap)
+    try:
+        assert not moe_utils._inkling2_gate_probe(experts, x, (GATE_CAP, UP_CAP))
+    finally:
+        moe_utils._INKLING2_PROBE.clear()
+
+
 def test_cpu_keeps_the_eager_activation():
     patch_inkling2_moe_experts()
     experts = _experts(True)
