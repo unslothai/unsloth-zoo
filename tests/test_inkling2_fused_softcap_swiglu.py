@@ -391,3 +391,53 @@ def test_in_place_class_patch_from_another_file_is_declined(monkeypatch):
 
     monkeypatch.setattr(Inkling2LoopSoftcappedSwiGLU, "forward", detached_gate)
     assert moe_utils._inkling2_softcap_caps(experts) is None
+
+
+@pytest.mark.parametrize(
+    "decorator", ["@torch_compiler_disable_unless_decode", "@torch_compile_with_fallback(fullgraph = True, dynamic = True)"],
+)
+def test_installed_cache_classes_accepted_and_replaced_helper_declined(tmp_path, monkeypatch, decorator):
+    # unsloth_compile_transformers installs the cache classes into the transformers module, so they are "stock".
+    from transformers.models.inkling2_loop import modeling_inkling2_loop as modeling
+
+    tag = "a" if decorator.startswith("@torch_compiler") else "b"
+    module = _cache_module(tmp_path, f"unsloth_compiled_module_inkling2_loop_installed_{tag}", softcap_decorator = decorator)
+    experts = _experts(True)
+    for name in ("Inkling2LoopSoftcap", "Inkling2LoopSoftcappedSwiGLU"):
+        monkeypatch.setattr(modeling, name, getattr(module, name))
+    experts.act_fn = module.Inkling2LoopSoftcappedSwiGLU(GATE_CAP, UP_CAP)
+    assert moe_utils._inkling2_softcap_caps(experts) == (GATE_CAP, UP_CAP)
+
+    original = module.Inkling2LoopSoftcappedSwiGLU_forward
+
+    def detached_gate(self, gate, up):
+        return original(self, gate = gate.detach(), up = up)
+
+    monkeypatch.setattr(module, "Inkling2LoopSoftcappedSwiGLU_forward", detached_gate)
+    assert moe_utils._inkling2_softcap_caps(experts) is None
+
+
+def test_batched_grads_take_the_reference_backward():
+    seen = []
+
+    def f(x):
+        seen.append(sw._functorch_active())
+        return x.sum()
+
+    torch.func.grad(f)(torch.ones(2))
+    assert seen == [True] and not sw._functorch_active()
+
+
+@cuda
+def test_is_grads_batched_keeps_fusion_enabled():
+    patch_inkling2_moe_experts()
+    experts = _experts(True).cuda()
+    x = _gate_up(torch.float16, device = "cuda").requires_grad_()
+    calls = list(sw.FUSED_SWIGLU_CALLS)
+    y = moe_utils._apply_own_gate(experts, x)
+    assert sw.FUSED_SWIGLU_CALLS[0] == calls[0] + 1
+    grads = torch.randn(3, *y.shape, device = "cuda", dtype = y.dtype)
+    (g,) = torch.autograd.grad(y, x, grads, is_grads_batched = True)
+    (ge,) = torch.autograd.grad(_eager_own_gate(experts, x), x, grads, is_grads_batched = True)
+    assert _bits_equal(g, ge)
+    assert not sw._STATE["failed"]

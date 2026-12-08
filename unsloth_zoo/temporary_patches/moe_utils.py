@@ -6209,18 +6209,34 @@ def _transformers_inkling2_class(class_name):
 
 
 def _defined_in_class_module(klass, func) -> bool:
-    code = getattr(func, "__code__", None)
+    """func (and every wrapper layer around it) comes from klass's own file, or from torch / unsloth_zoo decorators."""
     module_file = getattr(sys.modules.get(klass.__module__), "__file__", None)
-    if code is None or not module_file:
+    if not module_file:
         return False
-    return os.path.realpath(code.co_filename) == os.path.realpath(module_file)
+    module_file = os.path.realpath(module_file)
+    trusted = tuple(os.path.dirname(os.path.realpath(m.__file__)) + os.sep for m in (torch, sys.modules["unsloth_zoo"]))
+    for _ in range(10):
+        code = getattr(func, "__code__", None)
+        if code is None:
+            return False
+        path = os.path.realpath(code.co_filename)
+        if path == module_file:
+            return True
+        if not path.startswith(trusted):
+            return False
+        inner = getattr(func, "_unsloth_undisabled", None) or getattr(func, "__wrapped__", None)
+        if inner is None or inner is func:
+            return False
+        func = inner
+    return False
 
 
 def _matches_transformers_inkling2(klass, attr) -> bool:
     """klass.attr runs transformers' own Inkling 2 code: the stock class, or a copy of it (Unsloth's compiled module
     cache re-emits the class with forward delegating to a module level `<Class>_forward` of the same source)."""
     mine = getattr(klass, attr, None)
-    key = (klass, attr, mine)  # the live function too: a class level patch after warmup re-checks
+    delegate = _cache_delegate(klass) if attr == "forward" else None
+    key = (klass, attr, mine, delegate)  # live functions too: a patch after warmup re-checks
     hit = _INKLING2_STOCK_SOURCE.get(key)
     if hit is not None:
         return hit
@@ -6233,7 +6249,9 @@ def _matches_transformers_inkling2(klass, attr) -> bool:
         if stock is not None and mine is not None:
             if mine is stock:
                 # Live class attribute: an in-place class patch defined elsewhere fails the file check.
-                ok = _defined_in_class_module(klass, mine)
+                ok = _defined_in_class_module(klass, mine) and (
+                    delegate is None or _defined_in_class_module(klass, delegate)
+                )
             else:
                 expected = _normalized_function_source(stock)
                 got = _normalized_function_source(mine)
