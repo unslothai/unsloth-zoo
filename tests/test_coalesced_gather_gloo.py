@@ -123,6 +123,23 @@ sd = DTensor.from_local(sub_full.chunk(W)[rank].clone().as_subclass(Sub), mesh, 
 calls[0] = 0
 r = cg.coalesced_full_tensors([sd], fallback = lambda t: "fallback")
 res["subclass_calls"] = [calls[0], r[0]]
+class NoView(torch.Tensor):
+    block = False
+    @classmethod
+    def __torch_function__(cls, func, types, args = (), kwargs = None):
+        if NoView.block and func in (torch.Tensor.view_as, torch.Tensor.view):
+            raise NotImplementedError("no view")
+        return super().__torch_function__(func, types, args, kwargs or {})
+nv = DTensor.from_local(torch.randn(2, 3).as_subclass(NoView), mesh, [Shard(0)], run_check = False,
+                        shape = (2 * W, 3), stride = (3, 1))
+NoView.block = True  # to_local() now raises, like wrapper subclasses without aten.view
+nv_out = []
+for ks in ("1", "0"):
+    os.environ["UNSLOTH_COALESCED_GATHER"] = ks
+    nv_out += cg.coalesced_full_tensors([nv], fallback = lambda t: "fallback")
+os.environ.pop("UNSLOTH_COALESCED_GATHER")
+NoView.block = False
+res["noview"] = nv_out
 res["sharded"] = sum(1 for d in dts if d.placements[0].is_shard())
 if W == 4:
     m2 = init_device_mesh("cpu", (2, 2), mesh_dim_names = ("dp", "tp"))
@@ -249,6 +266,7 @@ def test_coalesced_full_tensors_bitwise_one_collective(tmp_path, ranks):
         assert res["grad"] == [0, True], res  # grad mode + requires_grad: differentiable full_tensor()
         assert res["multi_bucket"] == [4, True], res
         assert res["meta"] == [0, True], res  # meta shards: full_tensor()
+        assert res["noview"] == ["fallback", "fallback"], res  # no to_local() before routing a subclass
         assert res["subclass_calls"] == [0, "fallback"], res  # tensor subclass shards: the caller's fallback
         assert res["killswitch"] == 0 and res["killswitch_equal"], res  # UNSLOTH_COALESCED_GATHER=0: full_tensor()
         if ranks == 4:

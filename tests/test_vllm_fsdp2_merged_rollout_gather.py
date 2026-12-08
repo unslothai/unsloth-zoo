@@ -236,7 +236,8 @@ def test_fsdp2_merged_rollout_gathered_adapters(tmp_path):
     script.write_text(_WORKER)
     env = dict(os.environ, CUDA_VISIBLE_DEVICES = "", UNSLOTH_ALLOW_CPU = "1",
                PYTHONPATH = os.pathsep.join([str(_ROOT), os.environ.get("PYTHONPATH", "")]))
-    env.pop("UNSLOTH_FSDP2_MERGED_ROLLOUT", None)
+    for key in ("UNSLOTH_FSDP2_MERGED_ROLLOUT", "UNSLOTH_COALESCED_GATHER", "UNSLOTH_COALESCED_GATHER_BUCKET_MB"):
+        env.pop(key, None)
     cmd = [sys.executable, "-m", "torch.distributed.run", "--nnodes", "1", "--nproc-per-node", "2",
            "--master-addr", "127.0.0.1", "--master-port", str(_free_port()), str(script)]
     r = subprocess.run(cmd, env = env, capture_output = True, text = True, timeout = 300, cwd = tmp_path)
