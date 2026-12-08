@@ -19,6 +19,9 @@ import inspect
 
 import pytest
 
+import torch
+
+import unsloth_zoo.cpu.trainer as cpu_trainer
 import unsloth_zoo.empty_model as empty_model
 import unsloth_zoo.vllm_utils as vllm_utils
 
@@ -42,3 +45,11 @@ def test_no_bare_global_head_dim_read_in_the_vllm_path():
         source = inspect.getsource(getattr(module, name))
         assert 'getattr(causal_config, "head_dim"' not in source, name
         assert 'getattr(_text_config, "head_dim"' not in source, name
+
+
+def test_per_layer_head_dim_estimators_read_the_largest_layer():
+    config = _gemma4_text_config()
+    assert vllm_utils._vllm_flashinfer_head_size_ok(config) is False   # 512 is outside FlashInfer's sizes
+    model = torch.nn.Linear(2, 2)
+    model.config = config
+    assert cpu_trainer._activation_bytes_without_checkpointing(model, 1, 8) > 0

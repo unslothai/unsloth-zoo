@@ -23,7 +23,7 @@ import json
 import os
 
 import torch
-from unsloth_zoo.utils import is_activation_checkpointing as _is_activation_checkpointing
+from unsloth_zoo.utils import is_activation_checkpointing as _is_activation_checkpointing, _config_get
 
 from .runtime import available_ram, cpu_bf16_supported, cpu_fp16_supported
 
@@ -339,7 +339,7 @@ def _activation_bytes_without_checkpointing(model, batch, length, chunked = Fals
         return None
     intermediate = getattr(text, "intermediate_size", None) or 4 * hidden
     heads = getattr(text, "num_attention_heads", None) or 1
-    kv = (getattr(text, "num_key_value_heads", None) or heads) * (getattr(text, "head_dim", None) or hidden // heads)
+    kv = (_config_get(text, "num_key_value_heads") or heads) * (_config_get(text, "head_dim") or hidden // heads)
     from .loader import _model_dtype
     dtype = _model_dtype(model)
     element = dtype.itemsize if isinstance(dtype, torch.dtype) and dtype.is_floating_point else 4

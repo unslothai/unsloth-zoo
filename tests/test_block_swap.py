@@ -2986,17 +2986,16 @@ def test_reserve_flags_l4_batch_32_that_does_not_fit():
 
 
 def test_reserve_reads_a_per_layer_head_dim():
-    # transformers >= 5.15 raises on a Gemma-4 text config's global head_dim (sliding 256, full 512).
-    Gemma4TextConfig = getattr(pytest.importorskip("transformers"), "Gemma4TextConfig", None)
-    if Gemma4TextConfig is None:
-        pytest.skip("needs transformers with Gemma-4")
-    text = Gemma4TextConfig(hidden_size = 1536, num_attention_heads = 8, num_key_value_heads = 1, head_dim = 256,
-                            global_head_dim = 512, num_hidden_layers = 4, vocab_size = 1024)
-    try:
-        head_dim = text.head_dim
-    except Exception:
-        head_dim = 512   # per-layer: the largest layer's
+    # transformers >= 5.15 raises on a Gemma-4 text config's global head_dim (sliding 256, full 512); older ones
+    # return the sliding 256. Either way the flash workspace term must use the full-attention 512.
+    transformers = pytest.importorskip("transformers")
+    if not hasattr(transformers, "Gemma4TextConfig"):
+        pytest.skip("this transformers has no Gemma4TextConfig")
+    text = transformers.Gemma4TextConfig(hidden_size = 1536, num_attention_heads = 8, num_key_value_heads = 1,
+                                         head_dim = 256, global_head_dim = 512, num_hidden_layers = 4,
+                                         vocab_size = 1024)
     kwargs = {"logit_rows": 0, "safety_bytes": 0, "fragmentation": 0}
     flash = estimate_training_reserve_bytes(text, 128, flash_attention = True, **kwargs)
     no_flash = estimate_training_reserve_bytes(text, 128, flash_attention = False, **kwargs)
-    assert flash - no_flash == 128 * 8 * head_dim * _mod._FLASH_BACKWARD_BYTES_PER_QUERY_CHANNEL
+    assert flash - no_flash == 128 * 8 * 512 * _mod._FLASH_BACKWARD_BYTES_PER_QUERY_CHANNEL
+

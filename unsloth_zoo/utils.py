@@ -194,6 +194,26 @@ pass
 
 
 import functools
+
+
+def _config_get(config, name, default = None):
+    """getattr; a per-layer (Gemma-4) attribute raising AmbiguousGlobalPerLayerAttributeError gives its max."""
+    try:
+        value = getattr(config, name)
+    except AttributeError:
+        return default
+    except Exception:
+        try:
+            per_layer = getattr(config, "per_layer_config", None)
+            per_layer = list(per_layer) if per_layer is not None else []
+            values = [v for v in (getattr(layer, name, None) for layer in per_layer) if v is not None]
+        except Exception:
+            values = []
+        return max(values) if values else default
+    return default if value is None else value
+pass
+
+
 # ROCm on Windows ships a torch.distributed stub missing these attributes
 # (https://github.com/ROCm/TheRock/issues/3284), so only the stub takes the AttributeError path.
 try:
