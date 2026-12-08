@@ -37,8 +37,8 @@ except ImportError:  # CPU only installs
 
 def _load_is_rocm_torch():
     try:
-        from unsloth_zoo.rocm_build import is_rocm_torch
-    except ImportError:  # loaded on its own, without the package: rocm_build.py imports nothing, load it by path
+        from ..rocm_build import is_rocm_torch  # relative: a standalone load must not run the package __init__
+    except ImportError:  # loaded on its own: rocm_build.py imports nothing, load it by path
         import importlib.util
         path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "rocm_build.py")
         try:
