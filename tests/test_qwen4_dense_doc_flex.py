@@ -166,6 +166,11 @@ def compiled_owner(patched, monkeypatch):
     compiled_module = types.ModuleType("unsloth_compiled_module_qwen4")
     compiled_module.torch_compile_options = {"dce": True}
     monkeypatch.setitem(sys.modules, "unsloth_compiled_module_qwen4", compiled_module)
+    # A forward the compiler rebound from its cache file.
+    compiled_module.__file__ = "/cache/unsloth_compiled_module_qwen4.py"
+    namespace = {}
+    exec(compile("def forward(self):\n    pass\n", compiled_module.__file__, "exec"), namespace)
+    monkeypatch.setattr(modeling, "_UnslothRebound", type("X", (), {"forward": namespace["forward"]}), raising = False)
     monkeypatch.setattr(zoo_utils, "torch_compile_with_fallback", fake_compile)
     monkeypatch.setattr(zoo, "_TOPK_COMPILED_INDEXER", {})
     return wrapped, calls
@@ -221,3 +226,15 @@ def test_dense_qwen4_outer_compile_traces_the_stock_indexer(compiled_owner, monk
     monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
     assert zoo._topk_compiled_indexer(None, reference) is reference
     assert not wrapped and not zoo._TOPK_COMPILED_INDEXER
+
+
+def test_dense_qwen4_compile_disabled_keeps_the_eager_indexer(compiled_owner, monkeypatch):
+    wrapped, calls = compiled_owner
+    reference = zoo._TOPK_REFERENCE[("Qwen4TextQSAIndexer", "indexer")]
+    monkeypatch.setenv("UNSLOTH_COMPILE_DISABLE", "1")
+    assert zoo._topk_compiled_indexer(None, reference) is reference
+    monkeypatch.delenv("UNSLOTH_COMPILE_DISABLE")
+    # unsloth_compile_transformers(disable=True): generated module present, nothing installed.
+    monkeypatch.delattr(modeling, "_UnslothRebound")
+    assert zoo._topk_compiled_indexer(None, reference) is reference
+    assert not wrapped
