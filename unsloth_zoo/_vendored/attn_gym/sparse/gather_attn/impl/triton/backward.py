@@ -685,6 +685,9 @@ _BWD_DLOCAL_KV_TMA = TritonTuner(
     # The fixed tile changes the winner, so it is part of the key.
     key=tuning_key("query_desc", "H", "D", "WINDOW", "HAS_CU_SEQLENS", "BLOCK_M", "BLOCK_N"),
 )
+# Modified by Unsloth: byte budget for one chunk of per-head sparse-KV partial gradients.
+_PARTIALS_BUDGET = 1 << 30
+
 _BWD_DSPARSE_KV = TritonTuner(
     _gather_attn_bwd_dsparse_kv,
     [
@@ -1224,8 +1227,6 @@ def _launch_backward(
                 kv_indices, sparse_seq_len, cu_seqlens, cu_seqlens_k
             )
         assert selected_queries is not None and block_offsets is not None
-        rope_args = {}
-        grad_sparse_rope_partials = None
         # The shared CSR schedule flattens heads x query rows into a large D-wide tile.
         # Use the per-head output-owned kernel for deterministic D=512 gradients instead;
         # it also owns the RoPE gradients.
@@ -1242,66 +1243,113 @@ def _launch_backward(
                 triton.cdiv(heads, meta["BLOCK_H"]),
             )
         else:
-            grad_sparse_kv_partials = torch.empty(
-                sparse_kv.shape,
-                device=sparse_kv.device,
-                # Per-head RoPE partials are summed over heads in FP32 before rounding.
-                dtype=torch.float32 if rope_dim else sparse_kv.dtype,
-            )
-            rope_args = {"ROPE_DIM": 0}
-            if rope_dim:
-                grad_sparse_rope_partials = torch.empty(
-                    sparse_rope.shape, device=sparse_rope.device, dtype=torch.float32
-                )
-                rope_args = dict(
-                    query_rope_ptr=query_rope,
-                    sparse_rope_ptr=sparse_rope,
-                    grad_sparse_rope_ptr=grad_sparse_rope_partials,
+            sparse_kernel = _BWD_DSPARSE_KV
+            sparse_grid = None
+
+        def launch_sparse(h0, h1, grad_partials, grad_rope_partials):
+            # Heads h0:h1 (all of them for the shared CSR kernel); output and grad_output share
+            # the query strides, and the KV operands are broadcast across heads.
+            args = {}
+            if grad_rope_partials is not None:
+                args = dict(
+                    query_rope_ptr=query_rope[:, h0:h1],
+                    sparse_rope_ptr=sparse_rope[:, h0:h1],
+                    grad_sparse_rope_ptr=grad_rope_partials,
                     QUERY_ROPE_STRIDES=query_rope.stride(),
                     SPARSE_ROPE_STRIDES=sparse_rope.stride(),
-                    GRAD_SPARSE_ROPE_STRIDES=grad_sparse_rope_partials.stride(),
+                    GRAD_SPARSE_ROPE_STRIDES=grad_rope_partials.stride(),
                     ROPE_DIM=rope_dim,
                 )
-            sparse_kernel = _BWD_DSPARSE_KV
-            sparse_grid = (sparse_seq_len, batch * heads)
-
-        sparse_kernel[sparse_grid](
-            query,
-            sparse_kv,
-            selected_queries,
-            block_offsets,
-            output,
-            grad_output,
-            lse,
-            grad_sparse_kv_partials,
-            QUERY_STRIDES=query.stride(),
-            SPARSE_KV_STRIDES=sparse_kv.stride(),
-            SELECTED_QUERIES_STRIDES=selected_queries.stride(),
-            BLOCK_OFFSETS_STRIDES=block_offsets.stride(),
-            LSE_STRIDES=lse.stride(),
-            GRAD_SPARSE_KV_STRIDES=grad_sparse_kv_partials.stride(),
-            H=heads,
-            S=seq_len,
-            D=head_dim,
-            SPARSE_SEQ_LEN=sparse_seq_len,
-            TOPK=topk,
-            SCALE=scale,
-            USE_INT64_OFFSETS=use_int64_offsets
-            or requires_int64_offsets(
-                grad_sparse_kv_partials, grad_sparse_rope_partials, selected_queries, block_offsets
-            ),
-            BLOCK_D=block_d,
-            **rope_args,
-        )
-        grad_sparse_kv = (
-            grad_sparse_kv_partials.sum(dim=1, keepdim=True)
-            if share_kv
-            else grad_sparse_kv_partials
-        ).to(sparse_kv.dtype)
-        if rope_dim:
-            grad_sparse_rope = grad_sparse_rope_partials.sum(dim=1, keepdim=True).to(
-                sparse_rope.dtype
+            elif sparse_kernel is _BWD_DSPARSE_KV:
+                args = {"ROPE_DIM": 0}
+            grid = sparse_grid if sparse_grid is not None else (sparse_seq_len, batch * (h1 - h0))
+            sparse_kernel[grid](
+                query[:, h0:h1],
+                sparse_kv[:, h0:h1],
+                selected_queries,
+                block_offsets,
+                output[:, h0:h1],
+                grad_output[:, h0:h1],
+                lse[:, h0:h1],
+                grad_partials,
+                QUERY_STRIDES=query.stride(),
+                SPARSE_KV_STRIDES=sparse_kv.stride(),
+                SELECTED_QUERIES_STRIDES=selected_queries.stride(),
+                BLOCK_OFFSETS_STRIDES=block_offsets.stride(),
+                LSE_STRIDES=lse.stride(),
+                GRAD_SPARSE_KV_STRIDES=grad_partials.stride(),
+                H=h1 - h0,
+                S=seq_len,
+                D=head_dim,
+                SPARSE_SEQ_LEN=sparse_seq_len,
+                TOPK=topk,
+                SCALE=scale,
+                USE_INT64_OFFSETS=use_int64_offsets
+                or requires_int64_offsets(
+                    grad_partials, grad_rope_partials, selected_queries, block_offsets
+                ),
+                BLOCK_D=block_d,
+                **args,
             )
+
+        if sparse_grid is not None:
+            launch_sparse(0, heads, grad_sparse_kv_partials, None)
+            grad_sparse_kv = (
+                grad_sparse_kv_partials.sum(dim=1, keepdim=True)
+                if share_kv
+                else grad_sparse_kv_partials
+            )
+        else:
+            # Modified by Unsloth: per-head partials (FP32 with RoPE, summed before rounding). Under
+            # shared KV they run in head chunks of at most _PARTIALS_BUDGET bytes, reduced in FP32,
+            # so long contexts at many heads do not allocate heads x sparse rows x width at once.
+            partial_dtype = torch.float32 if rope_dim else sparse_kv.dtype
+            row_bytes = batch * sparse_seq_len * (
+                head_dim * torch.empty((), dtype=partial_dtype).element_size() + rope_dim * 4
+            )
+            chunk = heads if not share_kv else max(1, min(heads, _PARTIALS_BUDGET // max(row_bytes, 1)))
+
+            def partials(h0, h1):
+                kv = torch.empty(
+                    (batch, h1 - h0, sparse_seq_len, head_dim),
+                    device=sparse_kv.device,
+                    dtype=partial_dtype,
+                )
+                rope = None
+                if rope_dim:
+                    rope = torch.empty(
+                        (batch, h1 - h0, sparse_seq_len, rope_dim),
+                        device=sparse_rope.device,
+                        dtype=torch.float32,
+                    )
+                launch_sparse(h0, h1, kv, rope)
+                return kv, rope
+
+            if chunk == heads:
+                kv, rope = partials(0, heads)
+                grad_sparse_kv = kv.sum(dim=1, keepdim=True) if share_kv else kv
+                if rope_dim:
+                    grad_sparse_rope = rope.sum(dim=1, keepdim=True).to(sparse_rope.dtype)
+            else:
+                grad_sparse_kv = torch.zeros(
+                    (batch, 1, sparse_seq_len, head_dim), device=sparse_kv.device, dtype=torch.float32
+                )
+                grad_rope_fp32 = (
+                    torch.zeros(
+                        (batch, 1, sparse_seq_len, rope_dim), device=sparse_kv.device, dtype=torch.float32
+                    )
+                    if rope_dim
+                    else None
+                )
+                for h0 in range(0, heads, chunk):
+                    kv, rope = partials(h0, min(heads, h0 + chunk))
+                    grad_sparse_kv += kv.sum(dim=1, keepdim=True, dtype=torch.float32)
+                    if rope_dim:
+                        grad_rope_fp32 += rope.sum(dim=1, keepdim=True)
+                    del kv, rope
+                if rope_dim:
+                    grad_sparse_rope = grad_rope_fp32.to(sparse_rope.dtype)
+        grad_sparse_kv = grad_sparse_kv.to(sparse_kv.dtype)
 
     if share_kv and window:
         grad_local_kv = grad_local_kv.sum(dim=1, keepdim=True)

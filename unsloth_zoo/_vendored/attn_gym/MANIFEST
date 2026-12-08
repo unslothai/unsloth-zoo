@@ -87,6 +87,10 @@ modifications =
       permute and reshape: tl.cat's dim keyword needs Triton >= 3.7.
     - triton/backward.py: shared-KV selections whose atomic sparse-KV grid Z would
       pass 65535 take the output-owned kernels instead.
+    - triton/backward.py: shared-KV per-head sparse-KV partials run in head chunks
+      of at most 1 GiB, reduced in FP32, when all heads would not fit that budget.
+    - impl/__init__.py: forward-only shared-KV calls split batches only past 65535
+      batch elements (the shared forward puts only the batch on grid Y).
 
 file_count = 18 python modules + this MANIFEST + LICENSE
 

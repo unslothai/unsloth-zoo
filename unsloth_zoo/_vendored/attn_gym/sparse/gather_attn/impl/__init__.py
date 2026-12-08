@@ -168,12 +168,21 @@ def gather_attn(
         )
         return output, lse
 
-    if not triton_work or batch * heads <= grid_yz_limit:
+    # Without gradients the shared-KV forward puts only the batch on grid Y.
+    grid_y_unit = heads
+    if triton_work and not requires_grad and share_kv and batch * heads > grid_yz_limit:
+        from .triton.primitives import can_use_shared_kv_schedule
+
+        if can_use_shared_kv_schedule(
+            query, sparse_kv, local_kv, sliding_window_size, query_rope, sparse_rope, local_rope
+        ):
+            grid_y_unit = 1
+    if not triton_work or batch * grid_y_unit <= grid_yz_limit:
         return run(batched, shared)
 
     # Split every batched operand once, so backward concatenates the slab gradients. The sink
     # is shared by all slabs: its slab gradients accumulate in FP32 before the caller's cast.
-    max_batch = grid_yz_limit // heads
+    max_batch = grid_yz_limit // grid_y_unit
     sink, cu_q, cu_k = shared
     shared = (None if sink is None else sink.float(), cu_q, cu_k)
     slabs = zip(*(repeat(None) if x is None else x.split(max_batch) for x in batched))

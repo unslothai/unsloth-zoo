@@ -298,3 +298,21 @@ def test_wide_selection_avoids_atomic_grid_z(monkeypatch):
     assert "_gather_attn_bwd_dsparse_kv_shared_atomic" not in names, names
     assert "_gather_attn_bwd_dsparse_kv_shared" in names, names
     assert not [(name, grid) for name, grid in grids if grid[1] > 65535 or grid[2] > 65535]
+
+
+def test_shared_forward_without_grad_is_not_split(monkeypatch):
+    """Forward-only shared-KV calls put only the batch on grid Y, so batch * heads past 65535 runs in one launch
+    (no slab outputs to concatenate)."""
+    heads, head_dim, seq, topk = 8, 64, 2, 16
+    batch = 65535 // heads + 2
+    g = torch.Generator().manual_seed(0)
+    query = torch.randn(batch, heads, seq, head_dim, generator = g).bfloat16()
+    sparse = torch.randn(batch, 1, seq, head_dim, generator = g).bfloat16()
+    indices = torch.randint(-1, seq, (batch, seq, topk), generator = g, dtype = torch.int32)
+    monkeypatch.setenv("UNSLOTH_ATTN_GYM_AUTOTUNE", "0")
+    with torch.no_grad(), address_width.compile_only() as compiled, compile_cases.cpu_ops():
+        out = compile_cases.fused_gather_attn(query, None, sparse, indices, torch.zeros(heads),
+                                              sliding_window_size = 0, scale = head_dim ** -0.5)
+    launches = [grid for name, grid in compiled["__grids__"] if name.startswith("_gather_attn_fwd")]
+    assert len(launches) == 1 and launches[0][1] == batch, launches
+    assert out.shape == (batch, heads, seq, head_dim)
