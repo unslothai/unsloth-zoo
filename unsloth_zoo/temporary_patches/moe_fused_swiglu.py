@@ -567,7 +567,12 @@ def _functorch_active(grad = None):
 def torch_mode_active() -> bool:
     # Dispatch modes (make_fx, FakeTensor, selective checkpoint) and function modes (pre-dispatch make_fx, op overrides,
     # torch.device): they see neither the raw Triton write nor its fp32 math.
-    return torch._C._len_torch_dispatch_stack() > 0 or torch._C._len_torch_function_stack() > 0
+    pre_dispatch = getattr(torch._ops, "_len_torch_dispatch_stack_pre_dispatch", None)
+    return (
+        torch._C._len_torch_dispatch_stack() > 0
+        or torch._C._len_torch_function_stack() > 0
+        or (pre_dispatch is not None and pre_dispatch() > 0)
+    )
 
 
 def _bits_equal(a, b):

@@ -510,7 +510,7 @@ def test_backward_traced_by_make_fx_uses_the_reference(monkeypatch):
     from torch.fx.experimental.proxy_tensor import make_fx
 
     monkeypatch.setattr(sw, "_fwd_impl", lambda gu, *cfg: sw.moe_swiglu_reference(gu, *cfg).contiguous())
-    monkeypatch.setattr(sw, "_bwd_impl", lambda grad, gu, *cfg: torch.empty_like(gu))
+    monkeypatch.setattr(sw, "_bwd_impl", lambda grad, gu, *cfg: torch.full_like(gu, 123.0))
     x = _gate_up(torch.float32, rows = 4).requires_grad_()
     y = sw._FusedSwiGLU.apply(x, sw.ACT_INKLING_SOFTCAP, False, GATE_CAP, UP_CAP, True)
     grad = torch.randn(y.shape)
