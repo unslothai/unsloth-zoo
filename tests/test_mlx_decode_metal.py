@@ -2268,7 +2268,7 @@ def test_fast_qwen4_hc_tiled_rows(rows, combine, monkeypatch):
     project = decode._qwen4_tiled_hc_project
     def padded_project(*args):
         normed, rows = args[0], args[-1]
-        assert normed.shape == (1, 16, 8192)
+        assert normed.shape == (1, 8 if rows <= 4 else 16, 8192)
         assert mx.all(normed[:, rows:] == 0).item()
         fired.append(rows)
         return project(*args)
@@ -2295,6 +2295,13 @@ def test_fast_qwen4_hc_tiled_rows(rows, combine, monkeypatch):
                 inject = 2 * mx.sigmoid(affine(module.block_inject_weight, normed) / 4)
                 assert out[2].shape == (1, rows, 4)
                 assert mx.allclose(out[2].astype(mx.float32), inject, atol = 0.008, rtol = 0.008).item()
+        if rows <= 4:
+            with monkeypatch.context() as original:
+                original.setattr(decode, "_qwen4_tiled_hc_padded_rows", lambda rows: 16)
+                original.setattr(decode, "_qwen4_tiled_hc_project", project)
+                baseline = run(x, (branch, weights, x) if combine else None)
+            for got, expected in zip(outs[0], baseline if combine else (baseline,), strict = True):
+                _equal(got, expected)
     assert fired == [rows, rows]
     for got, rev in zip(*outs):
         _equal(rev[:, ::-1], got)
@@ -2322,8 +2329,7 @@ def test_fast_qwen4_hc_tiled_route_gates(monkeypatch):
     fired, project = [], decode._qwen4_tiled_hc_project
     monkeypatch.setattr(decode, "_qwen4_tiled_hc_project", lambda *args: fired.append(args[-1]) or project(*args))
     monkeypatch.setattr(decode, "_QWEN4_FAST_HC_VERDICTS", {})
-    # One request's widths 4-8 take the tiled route; width 3, nine rows, two requests and other quantizations do not.
-    for quant, shapes, tiled in (((8, 64), [(1, n) for n in range(3, 10)] + [(2, 4)], [4, 5, 6, 7, 8]), ((4, 64), [(1, 6)], [])):
+    for quant, shapes, tiled in (((8, 64), [(1, n) for n in (2, *range(4, 10))] + [(2, 4)], [4, 5, 6, 7, 8]), ((4, 64), [(1, 6)], [])):
         module = _stream_read(hidden_size = 2048, lowrank = 256, quant = quant)
         fired.clear()
         with decode.fused_qwen4_decode(module, _modules = [("mlp_hyper_connection", module)]):

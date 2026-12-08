@@ -2668,8 +2668,8 @@ def _qwen4_wide_hc_kernels():
         const T nv = T((float(h) * inv) * (1.0f + float(w[k])));
         xs[k] = nv;
         normed[row * K + stream * G + k] = nv;
-        if (PAD_ROWS)
-            for (uint pad = row + PAD_ROWS; pad < 16; pad += PAD_ROWS)
+        if (TILE_ROWS)
+            for (uint pad = row + PAD_ROWS; pad < TILE_ROWS; pad += PAD_ROWS)
                 normed[pad * K + stream * G + k] = T(0);
         if (FOLD) hidden[row * K + stream * G + k] = h;
     }
@@ -2856,6 +2856,10 @@ def _qwen4_fast_hc_kernel():
 _QWEN4_TILED_HC_DOWN_COLUMNS = 16
 
 
+def _qwen4_tiled_hc_padded_rows(rows):
+    return 8 if rows == 4 else 16
+
+
 _QWEN4_TILED_HC_SOURCE = """
     const uint lane = thread_index_in_simdgroup;
     const uint sg = simdgroup_index_in_threadgroup;
@@ -2871,22 +2875,23 @@ _QWEN4_TILED_HC_SOURCE = """
     };
     const uint first_group = DOWN ? sg : 0;
 
+    constexpr uint fragment_cols = DOWN && TILE_ROWS == 8 ? COLUMNS : 32;
     constexpr auto descriptor = matmul2d_descriptor(
-        16, 32, 16, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+        TILE_ROWS, fragment_cols, 16, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<descriptor, execution_simdgroup> mm;
     auto rhs = mm.template get_right_input_cooperative_tensor<bfloat, half, float>();
     auto lhs = [&](uint offset) {
-        return tensor((device bfloat*)x + offset, extents<int, 16, 16>{}, array<int, 2>{1, K});
+        return tensor((device bfloat*)x + offset, extents<int, 16, TILE_ROWS>{}, array<int, 2>{1, K});
     };
     auto result = mm.template get_destination_cooperative_tensor<decltype(lhs(0)), decltype(rhs), float>();
     #pragma unroll
-    for (uint i = 0; i < 16; ++i) result[i] = 0.0f;
+    for (uint i = 0; i < fragment_cols / 2; ++i) result[i] = 0.0f;
 
     #pragma clang loop unroll(disable)
     for (uint g = first_group; g < groups; g += splits) {
         float scale[4], bias[4];
         #pragma unroll
-        for (uint j = 0; j < 4; ++j) {
+        for (uint j = 0; j < fragment_cols / 8; ++j) {
             const uint offset = metadata_at(j, g);
             scale[j] = j * 8 < COLUMNS ? float(scales[offset]) : 0;
             bias[j] = j * 8 < COLUMNS ? float(biases[offset]) : 0;
@@ -2894,7 +2899,7 @@ _QWEN4_TILED_HC_SOURCE = """
         #pragma unroll
         for (uint k = 0; k < 64; k += 16) {
             #pragma unroll
-            for (uint j = 0; j < 4; ++j) {
+            for (uint j = 0; j < fragment_cols / 8; ++j) {
                 const uint word = j * 8 < COLUMNS ? codes[metadata_at(j, g) * 16 + (k + col_in_lane) / 4] : 0;
                 const uchar4 q = as_type<uchar4>(word);
                 #pragma unroll
@@ -2907,7 +2912,9 @@ _QWEN4_TILED_HC_SOURCE = """
     threadgroup float tile_out[(DOWN ? 8 * COLUMNS : 4 * 32) * 8];
     const uint row_stride = COLUMNS;
     #pragma unroll
-    for (uint e = 0; e < 16; ++e) {
+    for (uint i = 0; i < TILE_ROWS * fragment_cols / 32; ++i) {
+        // The 8-row fragment keeps the column blocks at their 16-row offsets.
+        const uint e = TILE_ROWS == 8 ? (i / 4) * 8 + i % 4 : i;
         const uint row = row_in_lane + 8 * (e >> 2 & 1);
         const uint col = col_in_lane + 16 * (e >> 3) + (e & 3);
         if (row < rows && col < COLUMNS) tile_out[(sg * 8 + row) * row_stride + col] = result[e];
@@ -2923,7 +2930,7 @@ _QWEN4_TILED_HC_DOWN_SOURCE = _QWEN4_TILED_HC_SOURCE + """
         const float low = float(bfloat(sum)) * 0.25f;
         activated[i / COLUMNS * WIDTH + first_col + i % COLUMNS] = bfloat(low / (1.0f + fast::exp(-low)));
     }
-    for (uint i = rows * COLUMNS + thread_index_in_threadgroup; i < 16 * COLUMNS; i += 256)
+    for (uint i = rows * COLUMNS + thread_index_in_threadgroup; i < TILE_ROWS * COLUMNS; i += 256)
         activated[i / COLUMNS * WIDTH + first_col + i % COLUMNS] = bfloat(0);
 """
 
@@ -2990,12 +2997,15 @@ def _qwen4_tiled_hc_project(normed, inj_parts, down, up, inject, kernels, rows):
         raise ValueError(f"the tiled Qwen4 HC projection takes at most 8 rows, got {rows}")
     tiled_down, tiled_up = kernels
     rank, width = down.weight.shape[0], normed.shape[-1] // 4
-    dims = lambda k, n, cols, is_down: [("K", k), ("WIDTH", n), ("COLUMNS", cols), ("DOWN", is_down)]
+    padded_rows = normed.shape[1]
+    dims = lambda k, n, cols, is_down: [
+        ("K", k), ("WIDTH", n), ("COLUMNS", cols), ("DOWN", is_down), ("TILE_ROWS", padded_rows),
+    ]
     low_rows = tiled_down(
-        inputs = [normed.reshape(16, 4 * width), *_qwen4_tiled_hc_down_operands(down), rows],
+        inputs = [normed.reshape(padded_rows, 4 * width), *_qwen4_tiled_hc_down_operands(down), rows],
         template = dims(4 * width, rank, _QWEN4_TILED_HC_DOWN_COLUMNS, True),
         grid = (256 * (rank // _QWEN4_TILED_HC_DOWN_COLUMNS), 1, 1), threadgroup = (256, 1, 1),
-        output_shapes = [(16, rank)], output_dtypes = [mx.bfloat16],
+        output_shapes = [(padded_rows, rank)], output_dtypes = [mx.bfloat16],
     )[0]
     return tiled_up(
         inputs = [low_rows, up.weight, up.scales, up.biases, rows, normed, inj_parts],
@@ -3074,13 +3084,14 @@ def _qwen4_fast_hc_plan(module):
         branch, weights, hidden = folded or (unused, unused, x)
         if use_tiled or use_wide:
             norm_inj, up_mat = wide
+            padded_rows = _qwen4_tiled_hc_padded_rows(rows) if use_tiled else 0
             bm = 2 if rows > 8 else 1
             normed, inj_parts, h = norm_inj(
                 inputs = [hidden, branch, weights, n.weight, *constants,
                           *((projection.weight, projection.scales, projection.biases) if inject else (unused,) * 3)],
-                template = [*wide_norm_template, ("FOLD", folded is not None), ("PAD_ROWS", rows if use_tiled else 0)],
+                template = [*wide_norm_template, ("FOLD", folded is not None), ("PAD_ROWS", rows if use_tiled else 1), ("TILE_ROWS", padded_rows)],
                 grid = (256, streams, rows), threadgroup = (256, 1, 1),
-                output_shapes = [(1, 16, x.shape[-1]) if use_tiled else x.shape,
+                output_shapes = [(1, padded_rows, x.shape[-1]) if use_tiled else x.shape,
                                  (rows, streams, streams) if inject else (1,), x.shape if folded else (1,)],
                 output_dtypes = [x.dtype, mx.float32, x.dtype])
             if use_tiled:
