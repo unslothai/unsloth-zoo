@@ -124,6 +124,23 @@ def _routing_tls():
 pass
 
 
+class _TakenKept(dict):
+    """A routing frame's kept base outputs while a tile runs: a take gets a copy (the LoRA fold writes into it) and
+    the original is noted for the tile's next recompute."""
+
+    def __init__(self, kept):
+        super().__init__(kept)
+        self.taken = {}
+
+    def pop(self, key, *default):
+        value = super().pop(key, *default)
+        if not isinstance(value, torch.Tensor):
+            return value
+        self.taken[key] = value
+        return value.clone()
+pass
+
+
 def _pin_routing(routing):
     """Tile forward and recompute must route alike, else CheckpointError (MoE routing replay saves more tensors).
 
@@ -138,8 +155,10 @@ def _pin_routing(routing):
         frame = getattr(tls, "frame", None)
         cursors = None if frame is None else (frame.replaying, frame.cursor, frame.selection_cursor)
         routing[0] = [frame, getattr(tls, "suspended", False), cursors, None]
-        kept = getattr(frame, "kept", None)
-        return (routing, frame, dict(kept)) if kept and frame.replaying else None
+        if not (frame is not None and frame.replaying and frame.kept):
+            return None
+        frame.kept = _TakenKept(frame.kept)
+        return routing, frame
     frame, suspended, cursors, consumed = routing[0]
     previous = (getattr(tls, "frame", None), getattr(tls, "suspended", False))
     tls.frame, tls.suspended = frame, suspended
@@ -149,9 +168,10 @@ def _pin_routing(routing):
         frame.replaying, frame.cursor, frame.selection_cursor = cursors
         frame.current = None
         if consumed:
-            # The forward popped these, so the recompute would rebuild them from its own (maybe rounded) inputs.
+            # The forward took these, so the recompute would rebuild them from its own (maybe rounded) inputs.
             added = [key for key in consumed if key not in frame.kept]
-            frame.kept.update((key, consumed[key]) for key in added)
+            frame.kept = _TakenKept(frame.kept)
+            dict.update(frame.kept, ((key, consumed[key]) for key in added))
     return previous, frame, frame_previous, added
 pass
 
@@ -159,18 +179,21 @@ pass
 def _unpin_routing(pinned):
     if pinned is None:
         return
-    if len(pinned) == 3:
-        routing, frame, before = pinned
-        consumed = {key: value for key, value in before.items() if key not in frame.kept}
-        routing[0][3] = consumed or None
+    if len(pinned) == 2:
+        routing, frame = pinned
+        kept = frame.kept
+        frame.kept = dict(kept)
+        routing[0][3] = dict(kept.taken) if isinstance(kept, _TakenKept) and kept.taken else None
         return
     (tls_frame, tls_suspended), frame, frame_previous, added = pinned
     tls = _routing_tls()
     tls.frame, tls.suspended = tls_frame, tls_suspended
     if frame is not None:
         frame.replaying, frame.cursor, frame.selection_cursor, frame.current = frame_previous
-        for key in added:
-            frame.kept.pop(key, None)   # left over when the recompute stopped early
+        if added:
+            frame.kept = dict(frame.kept)
+            for key in added:
+                frame.kept.pop(key, None)   # left over when the recompute stopped early
 pass
 
 

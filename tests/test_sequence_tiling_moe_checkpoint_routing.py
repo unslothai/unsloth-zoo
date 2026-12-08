@@ -29,6 +29,8 @@ import test_moe_gc_torch_checkpoint as H  # noqa: E402
 import unsloth_zoo.gradient_checkpointing as GC  # noqa: E402
 from unsloth_zoo.sequence_tiling import tiled_call  # noqa: E402
 from unsloth_zoo.temporary_patches import moe_gc_keep_base as KB  # noqa: E402
+from unsloth_zoo.temporary_patches import moe_lora_fold as LF  # noqa: E402
+from unsloth_zoo.temporary_patches import moe_grouped_fp16 as MG  # noqa: E402
 from unsloth_zoo.temporary_patches import moe_utils as MU  # noqa: E402
 
 CHECKPOINTERS = [GC.Unsloth_Gradient_Checkpointer, GC.Unsloth_Offloaded_Gradient_Checkpointer]
@@ -129,17 +131,40 @@ def test_tiled_nf4_moe_inside_unsloth_checkpoint(monkeypatch, checkpointer):
 
 
 @pytest.mark.parametrize("checkpointer", CHECKPOINTERS)
-def test_tile_recompute_reuses_the_kept_base_outputs(monkeypatch, checkpointer):
+@pytest.mark.parametrize("device", H.DEVICES)
+def test_tile_recompute_reuses_the_kept_base_outputs(monkeypatch, device, checkpointer):
     # Kept outputs nudged off a recompute's (as bf16-offloaded inputs do): the tile recompute must read them too.
-    dtype = H._setup(monkeypatch, "cpu")
+    dtype = H._setup(monkeypatch, device)
     monkeypatch.setenv("UNSLOTH_MOE_GC_KEEP_BASE", "1")
     monkeypatch.setenv("UNSLOTH_MOE_GC_KEEP_BASE_MB", "1024")
     store = KB.KeepSlot.store
     monkeypatch.setattr(KB.KeepSlot, "store", lambda self, proj, t: store(self, proj, t * (1 + 2**-4)))
-    _, untiled = _run("cpu", dtype, 1, checkpointer)
+    _, untiled = _run(device, dtype, 1, checkpointer)
     KB.KEEP_BASE_STATS.clear()
-    _, tiled = _run("cpu", dtype, 2, checkpointer)
+    _, tiled = _run(device, dtype, 2, checkpointer)
     stats = dict(KB.KEEP_BASE_STATS)
     assert stats.get("stored", 0) > 0 and not stats.get("missing"), stats
     for g, r in zip(tiled, untiled):
         _close(g, r, dtype)
+
+
+@pytest.mark.skipif(not H._CUDA, reason = "the LoRA fold needs CUDA Triton grouped GEMM")
+@pytest.mark.parametrize("checkpointer", CHECKPOINTERS)
+def test_tile_recompute_with_lora_fold_onto_the_kept_base(monkeypatch, checkpointer):
+    # The replay folds LoRA into the base it takes, in place: the recompute must start from the untouched kept base.
+    dtype = H._setup(monkeypatch, "cuda")
+    monkeypatch.setenv("UNSLOTH_MOE_GROUPED_TRITON", "1")
+    monkeypatch.setenv("UNSLOTH_MOE_LORA_FOLD", "1")
+    monkeypatch.setenv("UNSLOTH_MOE_GC_KEEP_BASE", "1")
+    monkeypatch.setenv("UNSLOTH_MOE_GC_KEEP_BASE_MB", "1024")
+    MU._TRITON_GROUPED_MM_POLICY.clear()
+    if torch.cuda.get_device_capability() < (8, 0) or not MG.triton_grouped_available(torch.device("cuda")):
+        pytest.skip("Triton grouped GEMM unavailable")
+    _, untiled = _run("cuda", dtype, 1, checkpointer)
+    folds = LF.LORA_FOLD_STATS["accumulate"]
+    KB.KEEP_BASE_STATS.clear()
+    _, tiled = _run("cuda", dtype, 2, checkpointer)
+    assert LF.LORA_FOLD_STATS["accumulate"] > folds and not KB.KEEP_BASE_STATS.get("missing"), dict(KB.KEEP_BASE_STATS)
+    worst = max(((g.double() - r.double()).norm() / r.double().norm().clamp_min(1e-12)).item()
+                for g, r in zip(tiled, untiled))
+    assert worst < 2e-2, worst   # bf16 fold rounding ~3e-3; folding LoRA twice gave 0.17
