@@ -13,6 +13,8 @@ from unsloth_zoo._vendored.attn_gym._backends.triton.tune import TritonTuner
 from unsloth_zoo._vendored.attn_gym._backends.triton.utils import ptr_offset
 
 from .primitives import (
+    cat_rows,
+    cat_vectors,
     load_document_bounds,
     offset_strides,
     prune_wide_backward_configs,
@@ -560,8 +562,8 @@ def _gather_attn_bwd_dsparse_kv_shared(
         delta = tl.sum(grad_output.to(tl.float32) * output.to(tl.float32), axis=1)
         probabilities = tl.where(flat_row_mask, tl.exp(scores - lse), 0.0)
         grad_scores = probabilities * (grad_probabilities - delta)
-        combined_weights = tl.cat(probabilities, grad_scores * SCALE, dim=0)
-        combined_values = tl.cat(grad_output, query, dim=0)
+        combined_weights = cat_vectors(probabilities, grad_scores * SCALE)
+        combined_values = cat_rows(grad_output, query)
         combined_weight_tile = tl.where(
             dot_rows[:, None] == 0,
             combined_weights[None, :],
