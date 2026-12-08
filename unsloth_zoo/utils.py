@@ -194,6 +194,40 @@ pass
 
 
 import functools
+
+
+def _config_get(config, name, default = None):
+    """getattr, but a per-layer attribute of a heterogeneous config (Gemma-4 head_dim) gives its largest layer's
+    value: transformers >= 5.15 raises on the global read, or returns one layer's value under
+    allow_global_per_layer_attribute_access."""
+    try:
+        value, per_layer = getattr(config, name), False
+    except AttributeError:
+        value, per_layer = None, False
+    except Exception:
+        value, per_layer = None, True
+    if not per_layer:
+        try:
+            per_layer = name in (getattr(config, "per_layer_attributes", None) or ())
+        except Exception:
+            per_layer = False
+    values = []
+    if per_layer:
+        try:
+            layers = getattr(config, "per_layer_config", None)
+            layers = list(layers) if layers is not None else []
+            values = [v for v in (getattr(layer, name, None) for layer in layers) if v is not None]
+        except Exception:
+            values = []
+    if not values and value is not None:   # the global value only when no layer gives one
+        values = [value]
+    try:
+        return max(values) if values else default
+    except Exception:
+        return default if value is None else value
+pass
+
+
 # ROCm on Windows ships a torch.distributed stub missing these attributes
 # (https://github.com/ROCm/TheRock/issues/3284), so only the stub takes the AttributeError path.
 try:

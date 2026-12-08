@@ -634,7 +634,7 @@ def test_grouped_schedules(ggml_type, host_sched, monkeypatch):
         ref = torch.bmm(x.double().unsqueeze(1), w32.double()[rows].transpose(1, 2)).squeeze(1)
         stock = torch.bmm(x.unsqueeze(1), w32.to(dtype)[rows].transpose(1, 2)).squeeze(1)
         assert torch.isfinite(y).all() and (guard == 7.0).all()
-        if gguf_ops._fma_dot(x.device):
+        if gguf_ops._fma_dot(x.device) and not gguf_ops._grouped_gemv_ok(x, ggml_type, x.shape[0], E, True):
             # pre-sm80 = dequantize + one torch matmul per expert: exact; the bmm margin flaked on fp16 NVFP4
             ends = torch.cumsum(counts.long(), 0).tolist()
             want = torch.cat([x[e1 - c:e1] @ w32.to(dtype)[e].t() for e, (c, e1) in enumerate(zip(counts_l, ends)) if c])

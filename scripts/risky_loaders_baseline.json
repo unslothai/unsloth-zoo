@@ -383,12 +383,28 @@
       "reason": "Lazy re-export: the submodule name comes from this package's own fixed name -> submodule table, never from user input."
     },
     {
+      "file": "unsloth_zoo/speculative/losses.py",
+      "rule": "dynamic-import",
+      "sink": "spec_from_file_location",
+      "digest": "c4fdc697067fdff1",
+      "count": 1,
+      "reason": "Fallback when losses.py is loaded on its own (tests/test_speculative_losses.py): loads its sibling soft_ce.py by a fixed name resolved from __file__; no caller-controlled path."
+    },
+    {
       "file": "unsloth_zoo/speculative/nextn.py",
       "rule": "dynamic-import",
       "sink": "import_module",
       "digest": "09d04a1e91d8e06e",
       "count": 1,
       "reason": "Imports transformers.models.<m>.modeling_<m> where <m> is the MTPFamily.module literal from the in-repo registry (mtp_families.py), never from a checkpoint or user input."
+    },
+    {
+      "file": "unsloth_zoo/speculative/soft_ce.py",
+      "rule": "dynamic-import",
+      "sink": "spec_from_file_location",
+      "digest": "a129f641825f92ac",
+      "count": 1,
+      "reason": "Fallback when soft_ce.py is loaded on its own (tests/test_speculative_soft_ce.py, losses.py standalone): loads the package's rocm_build.py by a fixed name resolved from __file__; no caller-controlled path."
     },
     {
       "file": "unsloth_zoo/temporary_patches/ernie4_5_moe.py",

@@ -547,7 +547,7 @@ _FWD_TMA = TritonTuner(
 # FP32 D=256 skips the middle tile: it fits shared memory but needs 576 tensor-memory columns.
 ROPE_REQUIREMENTS = (
     "Triton gather_attn supports key-only RoPE tensors only on the Blackwell shared-KV "
-    "schedule: BF16, shared KV, 16-128 heads, latent width <= 128 or 512, RoPE width 16, 32, "
+    "schedule: BF16, shared KV, 1-128 heads, latent width <= 128 or 512, RoPE width 16, 32, "
     "64, or 128, with sparse RoPE (and local RoPE under a window) broadcast across heads."
 )
 
@@ -614,10 +614,12 @@ def _launch_forward(
         query, sparse_kv, local_kv, sliding_window_size, query_rope, sparse_rope, local_rope
     ):
         # A smaller head tile keeps D=512 accumulators within Blackwell's resources.
-        block_h = (
+        # Modified by Unsloth: at least 16 head rows (tl.dot's minimum M); rows past H are masked.
+        block_h = max(
+            16,
             triton.next_power_of_2(heads)
             if head_dim <= 128
-            else min(32, triton.next_power_of_2(heads))
+            else min(32, triton.next_power_of_2(heads)),
         )
         block_k = max(16, min(64, triton.next_power_of_2(topk)))
         _FWD_SHARED[(seq_len, batch, triton.cdiv(heads, block_h))](

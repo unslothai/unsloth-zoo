@@ -1053,6 +1053,97 @@ def _maskless_causal_arguments(signature, args, kwargs):
     return arguments
 
 
+_PACKED_FLEX_MASK_ENV = "UNSLOTH_FLEX_PACKED_MASK"
+PACKED_FLEX_MASK_STATS = {"built": 0}
+
+
+@functools.lru_cache(maxsize = None)
+def _from_kv_blocks_takes_seq_lengths():
+    try:
+        from torch.nn.attention.flex_attention import BlockMask
+        return "seq_lengths" in inspect.signature(BlockMask.from_kv_blocks).parameters
+    except Exception:
+        return False
+
+
+def _is_proxy_tracing():
+    try:
+        from torch.fx.experimental.proxy_tensor import get_proxy_mode
+        return get_proxy_mode() is not None
+    except Exception:
+        return False
+
+
+def _starts_at_zero(cache_position):
+    # int() syncs: decline under CUDA graph capture, and under tracers like make_fx that raise.
+    try:
+        if cache_position.is_cuda and torch.cuda.is_current_stream_capturing():
+            return False
+        return int(cache_position[0]) == 0
+    except Exception:
+        return False
+
+
+def _packed_flex_causal_mask(signature, args, kwargs, masking_utils):
+    if signature is None or _is_tracing_masks() or _is_proxy_tracing():
+        return None
+    if os.environ.get(_PACKED_FLEX_MASK_ENV, "1") == "0":
+        return None
+    parameters = signature.parameters
+    if "past_key_values" in kwargs and "cache" in parameters:
+        kwargs = dict(kwargs)
+        kwargs.setdefault("cache", kwargs.pop("past_key_values"))
+    try:
+        bound = signature.bind(*args, **kwargs)
+    except TypeError:
+        return None
+    arguments = dict(bound.arguments)
+    for name, parameter in parameters.items():
+        if name in arguments and parameter.kind is inspect.Parameter.VAR_KEYWORD:
+            arguments.update(arguments.pop(name))
+        elif name in arguments and parameter.kind is inspect.Parameter.VAR_POSITIONAL:
+            if arguments.pop(name):
+                return None
+    for name, value in arguments.items():
+        if value is not None and name not in _PLAIN_CAUSAL_MASK_ARGUMENTS:
+            return None
+    config = arguments.get("config", None)
+    if getattr(config, "_attn_implementation", None) != "flex_attention" or getattr(config, "is_causal", True) is not True:
+        return None
+    if arguments.get("attention_mask", None) is not None:
+        return None
+    if arguments.get("past_key_values", None) is not None or arguments.get("cache", None) is not None:
+        return None
+    embeds = arguments.get("inputs_embeds", arguments.get("input_embeds", None))
+    position_ids = arguments.get("position_ids", None)
+    if not isinstance(embeds, torch.Tensor) or embeds.ndim != 3 or not isinstance(position_ids, torch.Tensor):
+        return None
+    batch_size, q_length = embeds.shape[0], embeds.shape[1]
+    if (
+        position_ids.ndim != 2 or position_ids.dtype not in (torch.int32, torch.int64) or position_ids.shape[-1] != q_length
+        or position_ids.shape[0] not in (1, batch_size) or q_length < 1 or batch_size < 1
+    ):
+        return None
+    cache_position = arguments.get("cache_position", None)
+    if cache_position is not None and (
+        not isinstance(cache_position, torch.Tensor) or cache_position.ndim != 1
+        or cache_position.numel() != q_length or not _starts_at_zero(cache_position)
+    ):   # flex reads cache_position[0] as a query offset even without a cache
+        return None
+    try:
+        if masking_utils.ALL_MASK_ATTENTION_FUNCTIONS["flex_attention"] is not masking_utils.flex_attention_mask:
+            return None
+    except Exception:
+        return None
+    if not _from_kv_blocks_takes_seq_lengths():
+        return None
+    from unsloth_zoo.flex_attention.packed_mask import packed_causal_block_mask
+    position_ids = position_ids.to(embeds.device).expand(batch_size, -1)
+    mask = packed_causal_block_mask(position_ids)
+    PACKED_FLEX_MASK_STATS["built"] += 1
+    return mask
+
+
 def _warm_mask_device_cache(cache, mask, device):
     if device not in cache:
         cache[device] = mask.to(device, non_blocking = True)
@@ -1163,7 +1254,7 @@ def patch_transformers_masks():
             return False
         return getattr(mask_interface, "_unsloth_eager_mask_builder", False) is True
 
-    def wrap(f, original, prepared_mask_shortcut = True, maskless_causal = False):
+    def wrap(f, original, prepared_mask_shortcut = True, maskless_causal = False, packed_flex = False):
         # `input_embeds` <= 5.1 vs `inputs_embeds` 5.2+ (transformers#43916); `cache_position` gone in 5.9 (#45884): read the signature, not the version.
         try:
             signature = inspect.signature(original)
@@ -1214,6 +1305,10 @@ def patch_transformers_masks():
                     if mask is None:
                         CAUSAL_MASK_SKIP_STATS["skipped"] += 1
                     return mask
+            if packed_flex:
+                mask = _packed_flex_causal_mask(signature, args, kwargs, masking_utils)
+                if mask is not None:
+                    return mask
             if not torch.compiler.is_compiling() and _eager_mask_interface(args, kwargs):
                 return original(*args, **kwargs)
             return f(*args, **kwargs)
@@ -1226,7 +1321,7 @@ def patch_transformers_masks():
     masking_utils._unsloth_original_create_causal_mask = original_create_causal_mask
     masking_utils._unsloth_original_create_sliding_window_causal_mask = original_create_sliding_window_causal_mask
     masking_utils.create_causal_mask = wrap(
-        compiled_create_causal_mask, original_create_causal_mask, maskless_causal = True,
+        compiled_create_causal_mask, original_create_causal_mask, maskless_causal = True, packed_flex = True,
     )
     masking_utils.create_sliding_window_causal_mask = wrap(
         compiled_create_sliding_window_causal_mask, original_create_sliding_window_causal_mask

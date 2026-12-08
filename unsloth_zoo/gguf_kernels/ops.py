@@ -24,8 +24,9 @@
 
 CUDA (and ROCm) run Triton kernels: a fused GEMV for one row, a fused dequant-in-GEMM tile kernel for few rows
 (and every grouped call). Below sm80 dense calls skip the tile kernel; grouped calls dequantize in chunks outside
-CUDA graph capture; a multi-row GEMV takes 2 to 8 rows. Kill switches: ``UNSLOTH_GGUF_TRITON=0``,
-``UNSLOTH_GGUF_FUSED=0``, ``UNSLOTH_GGUF_PRE_SM80_FUSED=1``, ``UNSLOTH_GGUF_GEMV_ROWS=0`` (or a row cap)."""
+CUDA graph capture; a multi-row GEMV takes 2 to 8 rows; there grouped decode (at most one row per two experts) runs
+a grouped one-row GEMV. Kill switches: ``UNSLOTH_GGUF_TRITON=0``, ``UNSLOTH_GGUF_FUSED=0``,
+``UNSLOTH_GGUF_PRE_SM80_FUSED=1``, ``UNSLOTH_GGUF_GEMV_ROWS=0`` (or a row cap), ``UNSLOTH_GGUF_GROUPED_GEMV=0``."""
 
 import os
 from typing import List, Optional
@@ -722,6 +723,37 @@ def _no_host_sync(device):
     return False
 
 
+def _grouped_gemv_ok(x, ggml_type, M, E, trans_b):
+    """Decode: at most one row per two experts (as the MXFP4 grouped GEMV) runs one program per routed row instead of
+    the host-synced dequantize fallback (or, captured, the FMA tile kernel): T4 Qwen3-30B-A3B expert shapes 2-5x eager,
+    15-35x captured. Below sm80 only: on L4 the tile kernel is already bandwidth bound at one row per expert and the
+    GEMV was 0.5-1.7x. UNSLOTH_GGUF_GROUPED_GEMV=0 disables it, =1 takes it on every CUDA / ROCm device."""
+    if not (trans_b and 2 * M <= E):
+        return False
+    mode = os.environ.get("UNSLOTH_GGUF_GROUPED_GEMV", "auto").strip().lower()
+    if mode in ("0", "false", "no", "off"):
+        return False
+    if not _fused_ok(x, ggml_type):
+        return False
+    return mode in ("1", "true", "yes", "on") or _fma_dot(x.device)
+
+
+def _gemv_grouped_launch(x2, packed, ggml_type, out, counts, M, N, K, E):
+    qk, bs = GGML_BLOCK[ggml_type]
+    # The one-row GEMV's tile (4 rows x 512 values per step), so each row is that kernel's product.
+    BLOCK_N, NB = 4, max(1, 512 // qk)
+    # Triton < 3.3 (and gfx1151 Triton 3.2) scan a replicated layout wrongly: row ends from torch, still on device.
+    sched = torch.cumsum(counts, 0).to(torch.int32) if (_OLD_TRITON or is_rocm_torch()) else None
+    _tk.gemv_grouped_kernel[(M, -(-N // BLOCK_N))](
+        x2, packed, out, counts, counts if sched is None else sched, _table(x2.device),
+        M, N, K, E, ggml_row_bytes(ggml_type, K), x2.stride(0), out.stride(0),
+        TYPE = ggml_type, QK = qk, BS = bs, E_POW2 = 1 << max(E - 1, 0).bit_length(), HOST_SCHED = sched is not None,
+        BLOCK_N = BLOCK_N, NB = NB, SPLIT = _gemv_split(ggml_type, one_row = True), num_warps = 4,
+        enable_fp_fusion = True,
+    )
+    return out
+
+
 def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b):
     E, N, K = shape
     inner, outer = (K, N) if trans_b else (N, K)
@@ -729,6 +761,15 @@ def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b):
     out = torch.empty((M, outer), dtype = x.dtype, device = x.device)
     if M == 0:
         return out
+    if _grouped_gemv_ok(x, ggml_type, M, E, trans_b):
+        try:
+            with torch.cuda.device(x.device):
+                return _gemv_grouped_launch(x.contiguous(), packed, ggml_type, out, counts.to(torch.int32).contiguous(),
+                                            M, N, K, E)
+        except Exception as err:
+            if not _launch_ok(err):
+                raise
+            _warn_fallback("grouped GEMV", err)
     # FMA tile kernel only under CUDA graph capture (no host counts): the fallback would decode every expert.
     fused = _fused_ok(x, ggml_type) and x.dtype != torch.float32
     if fused and _fma_dot(x.device):
