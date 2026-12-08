@@ -54,8 +54,8 @@ def test_right_padded_rows(ops):
     _, mask, _ = _batch(600, (600, 571))
     assert ops._right_padded_rows(mask)
     assert ops._right_padded_rows(mask.bool())
-    assert not ops._right_padded_rows(mask.flip(-1))  # left padding
-    assert not ops._right_padded_rows(mask[:, :512])  # under the key-block threshold
+    assert not ops._right_padded_rows(mask.flip(-1))
+    assert not ops._right_padded_rows(mask[:, :512])
     hole = mask.clone(); hole[0, 10] = 0
     assert not ops._right_padded_rows(hole)
     empty = mask.clone(); empty[1] = 0
@@ -68,7 +68,7 @@ def test_hook_drops_mask_with_identical_loss_and_grads(ops):
     reference = _step(_tiny(), ids, mask, labels)
     model = _tiny()
     assert ops.drop_right_pad_mask_before_compiled_layers(model.model)
-    assert not ops.drop_right_pad_mask_before_compiled_layers(model.model)  # one hook per decoder
+    assert not ops.drop_right_pad_mask_before_compiled_layers(model.model)
     result = _step(model, ids, mask, labels)
     assert ops.COMPILED_CAUSAL_PAD_ENGAGED[0] == 1
     torch.testing.assert_close(result[0], reference[0], rtol = 1e-6, atol = 1e-6)

@@ -932,7 +932,7 @@ COMPILED_CAUSAL_PAD_ENGAGED = [0]
 
 
 def _right_padded_rows(mask):
-    """True when the [batch, length] padding mask keeps a non-empty prefix of every row (right padding, no holes)."""
+    """[batch, length] mask keeps a non-empty prefix of every row."""
     if not (isinstance(mask, torch.Tensor) and mask.dim() == 2 and mask.device.type == "cpu"
             and mask.shape[-1] >= _CAUSAL_PAD_MIN_KEYS) or mask.is_floating_point():
         return False
@@ -942,7 +942,6 @@ def _right_padded_rows(mask):
 
 
 def _full_causal_sdpa(config):
-    """Every layer is full causal SDPA, so a right-padded batch differs from is_causal only on its padded rows."""
     if config is None or getattr(config, "_attn_implementation", None) != "sdpa":
         return False
     layer_types = getattr(config, "layer_types", None)
@@ -952,11 +951,8 @@ def _full_causal_sdpa(config):
 
 
 def drop_right_pad_mask_before_compiled_layers(decoder):
-    """Compiled decoder layers never see the causal right-pad verdict (it would guard on dynamic lengths), so their
-    attention keeps the [batch, 1, length, length] mask and computes every key block above the diagonal. Checked
-    once per forward on the eager decoder instead: a right-padded training batch drops its padding mask, so the
-    layers run is_causal exactly like the eager path. Padded rows carry no loss, as for the eager path.
-    UNSLOTH_CPU_SDPA_CAUSAL_PAD=0 disables both."""
+    """Compiled layers skip the per-call right-pad check (it would guard dynamic lengths), so the eager decoder drops
+    a right-padded training mask once per forward: is_causal, padded rows carry no loss. UNSLOTH_CPU_SDPA_CAUSAL_PAD=0 disables."""
     if not _causal_pad_wanted() or not isinstance(decoder, torch.nn.Module) or \
             getattr(decoder, "_unsloth_compiled_causal_pad", None) is not None:
         return False
