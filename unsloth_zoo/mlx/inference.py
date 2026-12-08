@@ -10433,9 +10433,12 @@ def _verify_qmv_rows(native, linears, x):
         weight = source[0]
         if kernel not in launches:
             most, kind = matmul.qmv_rows_plan(rows.shape[0], bits, _verify_nax_gpu())
-            stops = list(itertools.accumulate(matmul.qmv_rows_sizes(rows.shape[0], most)))
-            launches[kernel] = [(part, matmul.qmv_rows_args(part, bits, kind))
-                                for part in (rows[a:b] for a, b in zip([0, *stops], stops))]
+            if rows.shape[0] <= most:
+                launches[kernel] = ((rows, matmul.qmv_rows_args(rows, bits, kind)),)
+            else:
+                stops = list(itertools.accumulate(matmul.qmv_rows_sizes(rows.shape[0], most)))
+                launches[kernel] = [(part, matmul.qmv_rows_args(part, bits, kind))
+                                    for part in (rows[a:b] for a, b in zip([0, *stops], stops))]
         if len(weight) == 1:
             tile, = weight
             weight = tile.reshape(tile.shape[0], -1), None, None

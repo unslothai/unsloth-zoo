@@ -3788,6 +3788,9 @@ def test_qmv_rows_gives_each_row_its_one_row_stock_bits(bits, group_size, dtype)
             for kind in (kind for kind in matmul.QMV_ROWS_KINDS if M <= matmul.qmv_rows_most(kind)):
                 y = matmul.qmv_rows(x, w, scales, biases, group_size, bits, *matmul.qmv_rows_args(x, bits, kind))
                 assert mx.array_equal(mx.view(y, mx.uint16), mx.view(alone, mx.uint16)).item(), (N, M, kind)
+    hits = matmul._qmv_rows_launch.cache_info().hits
+    matmul.qmv_rows(x[:1], w, scales, biases, group_size, bits)
+    assert matmul._qmv_rows_launch.cache_info().hits == hits + 1  # launch geometry is worked out once per shape
     for args in ((520, 768, 64, 6, "affine"), (8, 256, 32, 8, "affine"), (520, 1024, 32, 4, "affine"),
                  (520, 512, 128, 5, "affine"), (520, 1024, 64, 3, "affine")):
         assert matmul.qmv_rows_supported(*args)
@@ -5192,6 +5195,7 @@ def test_repacked_qmv_rows_keeps_checked_snapshot(monkeypatch, group_size):
         p.set_dtype(mx.float16)
         return kernel
     monkeypatch.setattr(inference, "_qmv_rows_kernel", check_then_cast)
+    monkeypatch.setattr(inference.matmul, "qmv_rows_sizes", lambda *a: pytest.fail("rows that fit one launch are not split"))
     actual = inference._verify_qmv_rows(lambda: pytest.fail("expected the packed kernel"), (tile,), x)
     assert tile.dtype == mx.float16 and _same_bits([actual], [expected])
 

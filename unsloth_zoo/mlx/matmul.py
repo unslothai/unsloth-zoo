@@ -579,19 +579,23 @@ def qmv_rows(x, w, scales, biases, group_size, bits, inputs = None, staged = Fal
     """Each row of x as `quantized_matmul(row, w, ..., transpose=True)`, x having at most `qmv_rows_most(kind)`
     rows; `inputs`, its `qmv_rows_inputs`, are read rather than formed per output, and `staged` forms them once per
     threadgroup instead. Without scales, w is `lane_pack`'s layout of the weight."""
-    leading = x.shape[:-1]
-    M, N = math.prod(leading), w.shape[0]
-    groups = -(-M // QMV_ROWS_MAX)
     kind = "prepared" if inputs is not None else "staged" if staged else "inline"
-    simdgroups = (4 if N % 16 == 0 else 2) if staged else (8 if N % 32 == 0 else 4 if N % 16 == 0 else 2)
-    if scales is None and record and not _packed_qmv_allowed(kind, x, N, group_size, bits):
+    if scales is None and record and not _packed_qmv_allowed(kind, x, w.shape[0], group_size, bits):
         return None
     return _qmv_rows_kernel(kind, scales is None)(
         inputs = [*([x] if inputs is None else inputs), w, *(() if scales is None else (scales, biases))],
-        template = [("T", x.dtype), ("M", M), ("ROWS", -(-M // groups)), ("GROUPS", groups), ("GS", group_size),
-                    ("BITS", bits)],
-        grid = (32, N // 4 * groups, 1), threadgroup = (32, simdgroups, 1),
-        output_shapes = [(*leading, N)], output_dtypes = [x.dtype])[0]
+        **_qmv_rows_launch(x.shape[:-1], w.shape[0], x.dtype, group_size, bits, staged))[0]
+
+
+@functools.lru_cache(maxsize = 256)
+def _qmv_rows_launch(leading, N, dtype, group_size, bits, staged):
+    M = math.prod(leading)
+    groups = -(-M // QMV_ROWS_MAX)
+    simdgroups = (4 if N % 16 == 0 else 2) if staged else (8 if N % 32 == 0 else 4 if N % 16 == 0 else 2)
+    return dict(template = [("T", dtype), ("M", M), ("ROWS", -(-M // groups)), ("GROUPS", groups), ("GS", group_size),
+                            ("BITS", bits)],
+                grid = (32, N // 4 * groups, 1), threadgroup = (32, simdgroups, 1),
+                output_shapes = [(*leading, N)], output_dtypes = [dtype])
 
 
 
