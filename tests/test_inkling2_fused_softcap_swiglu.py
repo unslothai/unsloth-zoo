@@ -332,3 +332,23 @@ def test_gate_probe_runs_a_compiled_cache_act_fn_eagerly(tmp_path):
     finally:
         moe_utils._INKLING2_PROBE.clear()
     assert torch._dynamo.utils.counters["stats"]["unique_graphs"] == frames
+
+
+def test_gate_probe_from_the_standalone_cache_copy(tmp_path):
+    # unsloth_compiled_cache loads moe_utils.py as a top-level module, so relative imports there fail.
+    import importlib.util
+    import shutil
+    import sys
+
+    path = tmp_path / "moe_utils.py"
+    shutil.copyfile(moe_utils.__file__, path)
+    name = "unsloth_cached_moe_utils_inkling_probe_test"
+    spec = importlib.util.spec_from_file_location(name, path)
+    cached = importlib.util.module_from_spec(spec)
+    sys.modules[name] = cached
+    try:
+        spec.loader.exec_module(cached)
+        experts = _experts(True)
+        assert cached._inkling2_gate_probe(experts, _gate_up(torch.float32), (GATE_CAP, UP_CAP))
+    finally:
+        sys.modules.pop(name, None)

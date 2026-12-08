@@ -6312,7 +6312,7 @@ def _inkling2_gate_probe(module, gate_up, caps) -> bool:
     with device_ctx:
         if gate_up.is_cuda and torch.cuda.is_current_stream_capturing():
             return False
-    from .utils import unsloth_eager_decode
+    from unsloth_zoo.temporary_patches.utils import unsloth_eager_decode
 
     ok = False
     try:
