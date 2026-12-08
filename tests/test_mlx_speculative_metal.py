@@ -2252,6 +2252,9 @@ def _decoded(lm, prompt, steps, block):
 def test_only_a_speculative_qwen4_batch_runs_narrow_projections_row_by_row(qwen4, monkeypatch):
     from mlx_vlm.models.cache import make_prompt_cache
     from unsloth_zoo.mlx import inference
+    operands = tuple(mx.zeros((1, 1, n), dtype) for n, dtype in ((4, mx.uint32), (1, mx.bfloat16), (1, mx.bfloat16)))
+    assert all(a.shape[0] == 8 for a in inference._verify_row_weight_views(operands, 8, mx.bfloat16))
+    assert inference._verify_row_weight_views(operands, 8, mx.float32) is operands
     (model, ids), rows, kernel = qwen4, [], inference._verify_rows_alone
     lm = model.language_model
     monkeypatch.setattr(inference, "_verify_rows_alone", lambda *a: rows.append(a) or kernel(*a))

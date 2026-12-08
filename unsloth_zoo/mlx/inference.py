@@ -9005,6 +9005,15 @@ def _code_shape(p):
     )
 
 
+def _verify_row_weight_views(operands, rows, dtype):
+    weight, scales, biases = operands
+    if weight.shape[-2] != 1 or scales.dtype != dtype or biases is not None and biases.dtype != dtype:
+        return operands
+    # MLX's broadcast zeroes the singleton matrix-row stride, so qmv copies each operand.
+    return tuple(None if a is None else mx.as_strided(a, (rows, *a.shape[-2:]), (0, a.shape[-1], 1))
+                 for a in operands)
+
+
 def _verify_rows_alone(linear, x):
     K = x.shape[-1]
 
@@ -9016,7 +9025,7 @@ def _verify_rows_alone(linear, x):
             if p is not None and p._direct(x) and mx.quantized_matmul is repack._native_qmm:
                 y = p._qmv(x)
                 return y + p["bias"] if "bias" in p else y
-        weight, scales, biases = _batched_weights(linear)
+        weight, scales, biases = _verify_row_weight_views(_batched_weights(linear), x.size // K, x.dtype)
         y = mx.quantized_matmul(x.reshape(-1, 1, K), weight, scales = scales, biases = biases, transpose = True,
                                 group_size = linear.group_size, bits = linear.bits, mode = linear.mode)
         y = y.reshape(*x.shape[:-1], -1)
