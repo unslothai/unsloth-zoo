@@ -261,8 +261,8 @@ def _host(monkeypatch, apple):
 
 
 @pytest.mark.parametrize("step_s, steps_left, expected", [
-    (8.0, 58, False),     # Qwen3-0.6B notebook (60 steps): under the 100-step floor, whatever the saving
-    (30.0, 98, False),    # slow steps still stay eager under the floor (84 s "saved" > 45 s)
+    (8.0, 58, False),     # Qwen3-0.6B notebook (60 steps): 32 s saved < 45 s
+    (30.0, 98, True),     # slow steps repay the cold compile within 98 steps: 206 s saved > 45 s
     (1.5, 400, False),    # Qwen3-0.6B on a 2 vCPU runner: 42 s saved < 45 s
     (1.5, 500, True),     # 52.5 s saved
     (2.0, 28, False),     # a 30-step smoke test
@@ -276,13 +276,15 @@ def test_compile_gate_arithmetic(monkeypatch, step_s, steps_left, expected):
     worth, saved, cost = trainer._compile_worth_it(step_s, steps_left)
     assert worth is expected and cost == 45.0 and saved == pytest.approx(0.07 * step_s * max(0, steps_left))
     monkeypatch.setenv("UNSLOTH_CPU_COMPILE_COST_S", "10")
+    assert trainer._compile_worth_it(step_s, steps_left)[0] is (0.07 * step_s * steps_left > 10)
+    monkeypatch.setenv("UNSLOTH_CPU_COMPILE_COST_MODEL", "0")  # kill switch: the fixed 100-step floor again
     assert trainer._compile_worth_it(step_s, steps_left)[0] is (steps_left >= 100 and 0.07 * step_s * steps_left > 10)
 
 
 @pytest.mark.parametrize("step_s, steps_left, apple, expected", [
     (0.76, 298, True, True),      # Qwen3-0.6B, M5 Max: compile measured faster
     (0.38, 298, True, True),      # Gemma 3 270M: 7.9 s saved > 7 s
-    (0.76, 58, True, False),      # under the 100-step floor
+    (0.76, 58, True, False),      # 3.1 s saved < 7 s
     (0.38, 58, True, False),
     (0.38, 200, True, False),     # 5.3 s saved < 7 s
     (0.76, 298, False, False),    # off Apple Silicon: 45 s
@@ -319,6 +321,9 @@ def _gate_run(monkeypatch, tmp_path, max_steps, cost, min_steps = 0):
     from transformers import TrainingArguments
     from unsloth_zoo.cpu import loader, trainer
     monkeypatch.setattr(trainer, "_COMPILE_MIN_STEPS", min_steps)
+    monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", str(tmp_path / "inductor"))
+    if min_steps:
+        monkeypatch.setenv("UNSLOTH_CPU_COMPILE_COST_MODEL", "0")
     monkeypatch.delenv("UNSLOTH_CPU_COMPILE", raising = False)
     monkeypatch.setattr(loader, "_windows_host", lambda: False)  # the gate itself is what is tested
     monkeypatch.setenv("UNSLOTH_CPU_COMPILE_COST_S", str(cost))
@@ -353,6 +358,65 @@ def test_compile_gate_floor_keeps_short_run_eager_even_when_free(monkeypatch, tm
 def test_compile_gate_long_enough_run_compiles(monkeypatch, tmp_path):
     compiled, model = _gate_run(monkeypatch, tmp_path, max_steps = 4, cost = 0)
     assert compiled == [model]
+
+
+def test_compile_gate_record_round_trip(monkeypatch, tmp_path):
+    """A record written next to the Inductor cache replaces the default cost and saving for the same model only."""
+    import transformers
+    from unsloth_zoo.cpu import trainer
+    _host(monkeypatch, apple = False)
+    monkeypatch.delenv("UNSLOTH_CPU_COMPILE_COST_S", raising = False)
+    monkeypatch.delenv("UNSLOTH_CPU_COMPILE_SAVING", raising = False)
+    monkeypatch.delenv("UNSLOTH_CPU_COMPILE_COST_MODEL", raising = False)
+    monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", str(tmp_path))
+    path = trainer._compile_record_path()
+    if path is None:
+        pytest.skip("Inductor does not cache compiled graphs in this torch")
+    assert os.path.dirname(path) == str(tmp_path)
+    model = _tiny(transformers.LlamaForCausalLM, transformers.LlamaConfig)
+    other = _tiny(transformers.LlamaForCausalLM, transformers.LlamaConfig, num_hidden_layers = 3)
+    key = trainer._compile_key(model, 512)
+    assert key != trainer._compile_key(model, 1024) and key != trainer._compile_key(other, 512)
+    assert trainer._read_compile_record(path, key) is None
+    trainer._write_compile_record(path, key, {"cost_s": 14.0, "cold": True, "saving": 0.19})
+    record = trainer._read_compile_record(path, key)
+    assert record["cost_s"] == 14.0 and trainer._read_compile_record(path, trainer._compile_key(other, 512)) is None
+    # 20-step run at 2.4 s / step: 18 steps left save 8.2 s; the cached kernels make it a ~4.2 s warm compile.
+    worth, saved, cost = trainer._compile_worth_it(2.4, 18, model, record)
+    assert worth and cost == pytest.approx(14.0 * trainer._COMPILE_WARM_FRACTION) and saved == pytest.approx(0.19 * 2.4 * 18)
+    assert trainer._compile_worth_it(2.4, 18, model, None)[0] is False  # no record: the 45 s default
+    warm = {"cost_s": 3.0, "cold": False, "saving": 0.19}
+    assert trainer._compile_worth_it(2.4, 18, model, warm)[2] == 3.0
+    slower = {"cost_s": 3.0, "cold": False, "saving": -0.05}  # measured slower compiled: stays eager however long
+    assert trainer._compile_worth_it(2.4, 10_000, model, slower)[0] is False
+    monkeypatch.setenv("UNSLOTH_CPU_COMPILE_COST_S", "100")  # explicit overrides still win over a record
+    assert trainer._compile_worth_it(2.4, 18, model, record)[0] is False
+    monkeypatch.delenv("UNSLOTH_CPU_COMPILE_COST_S")
+    monkeypatch.setenv("UNSLOTH_CPU_COMPILE_COST_MODEL", "0")  # kill switch: records ignored, floor back
+    assert trainer._compile_worth_it(2.4, 18, model, record)[0] is False
+    with open(path, "w") as file:
+        file.write("not json")
+    assert trainer._read_compile_record(path, key) is None
+
+
+def test_compile_gate_measures_and_records(monkeypatch, tmp_path):
+    """After compiling, the gate times the compiled steps and records cost and saving for the next run."""
+    from unsloth_zoo.cpu import loader, trainer
+    monkeypatch.delenv("UNSLOTH_CPU_COMPILE_COST_MODEL", raising = False)
+    monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", str(tmp_path / "inductor"))
+    if trainer._compile_record_path() is None:
+        pytest.skip("Inductor does not cache compiled graphs in this torch")
+    # Graph counts read at each step begin (and each step end once compiled): three eager steps, then two steps that
+    # add graphs (first compile, one dynamic-shape recompile), then steady compiled steps.
+    graphs = iter([0, 0, 0, 0, 1, 1, 2] + [2] * 100)
+    monkeypatch.setattr(trainer, "_graph_count", lambda: next(graphs))
+    compiled, model = _gate_run(monkeypatch, tmp_path, max_steps = trainer._COMPILE_DECIDE_STEP + 2 + trainer._COMPILE_RECORD_STEPS, cost = 0)
+    assert compiled == [model]
+    import json
+    with open(trainer._compile_record_path()) as file:
+        records = json.load(file)
+    (entry,) = records.values()
+    assert entry["cold"] is True and entry["cost_s"] >= 0 and isinstance(entry["saving"], float)
 
 
 def test_compile_gate_not_installed_when_overridden(monkeypatch):

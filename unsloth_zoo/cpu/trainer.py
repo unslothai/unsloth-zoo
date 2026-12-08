@@ -222,9 +222,13 @@ def _check_cpu_packing(model, training_args):
     return False
 
 
-# Auto mode compiles only if the steps left repay the cold compile. Calibrated on 2-4 vCPU GitHub runners
-# (SFT LoRA): cost over twice the worst measured cold compile, saving at the low end of the measured range.
-# UNSLOTH_CPU_COMPILE_COST_S / UNSLOTH_CPU_COMPILE_SAVING override.
+# Auto mode compiles only if the steps left repay the compile. With no record for this model on this host the cold
+# compile cost is a default calibrated on 2-4 vCPU GitHub runners (SFT LoRA): over twice the worst measured cold
+# compile, and the saving the low end of the measured range. Each compiled run then records what its compile cost and
+# saved in the Inductor cache dir, next to the cached kernels it describes: a later run of the same model reuses those
+# kernels (a warm compile, a few seconds) and decides on the measured cost and saving instead.
+# UNSLOTH_CPU_COMPILE_COST_S / UNSLOTH_CPU_COMPILE_SAVING override; UNSLOTH_CPU_COMPILE_COST_MODEL=0 restores the
+# fixed rule (defaults only, nothing recorded, runs under _COMPILE_MIN_STEPS stay eager).
 _COMPILE_COLD_SECONDS = 45.0
 
 
@@ -238,10 +242,19 @@ _COMPILE_SAVING = 0.07  # scaled by _COMPILE_SAVING_HIDDEN / hidden above it
 _COMPILE_SAVING_HIDDEN = 1024
 
 
-_COMPILE_MIN_STEPS = 100  # short runs (notebook defaults of 60 steps, smoke tests) always stay eager
+_COMPILE_MIN_STEPS = 100  # only with UNSLOTH_CPU_COMPILE_COST_MODEL=0
 
 
-_COMPILE_DECIDE_STEP = 2  # step 1 also pays for dataloader / allocator warm-up
+_COMPILE_DECIDE_STEP = 3  # step 1 also pays for dataloader / allocator warm-up; steps 2.. are timed eager steps
+
+
+_COMPILE_RECORD = "unsloth_cpu_compile.json"
+
+
+_COMPILE_RECORD_STEPS = 6  # compiled steps after the last new graph before the record is written
+
+
+_COMPILE_WARM_FRACTION = 0.3  # of a recorded cold compile, for the first run that finds its kernels cached
 
 
 def _env_float(name, default):
@@ -249,6 +262,10 @@ def _env_float(name, default):
         return float(os.environ.get(name, default))
     except ValueError:
         return default
+
+
+def _cost_model():
+    return os.environ.get("UNSLOTH_CPU_COMPILE_COST_MODEL", "1").strip().lower() not in ("0", "false", "no", "off")
 
 
 def _compile_saving(model = None):
@@ -273,11 +290,92 @@ def _compile_cold_seconds():
     return _COMPILE_COLD_SECONDS_APPLE if _apple_silicon() else _COMPILE_COLD_SECONDS
 
 
-def _compile_worth_it(eager_step_seconds, steps_left, model = None):
-    """(compile?, seconds saved, cold compile estimate)."""
-    cost = _env_float("UNSLOTH_CPU_COMPILE_COST_S", _compile_cold_seconds())
-    saved = max(0, steps_left) * eager_step_seconds * _compile_saving(model)
-    return steps_left >= _COMPILE_MIN_STEPS and saved > cost, saved, cost
+def _compile_record_path():
+    """The record sits in the Inductor cache dir, so clearing the kernel cache clears it too. None when Inductor
+    does not cache compiled graphs here (every compile is cold) or the dir cannot be resolved."""
+    try:
+        import torch._inductor.config as inductor_config
+        if not getattr(inductor_config, "fx_graph_cache", False):
+            return None
+        try:
+            from torch._inductor.runtime.cache_dir_utils import cache_dir
+        except ImportError:
+            from torch._inductor.utils import cache_dir
+        return os.path.join(cache_dir(), _COMPILE_RECORD)
+    except Exception:
+        return None
+
+
+def _compile_key(model, seq_len = None):
+    """Same model shape, dtype, sequence length, torch and host: the cached kernels a compile would reuse."""
+    import platform
+    import sys
+    config = getattr(model, "config", None)
+    text = getattr(config, "get_text_config", lambda: config)()
+    parts = [getattr(text, name, None) for name in ("model_type", "hidden_size", "intermediate_size",
+                                                     "num_hidden_layers", "num_attention_heads", "num_key_value_heads")]
+    try:
+        dtype = next(model.parameters()).dtype
+    except Exception:
+        dtype = None
+    parts += [str(dtype), seq_len, torch.__version__, sys.platform, platform.machine(), torch.get_num_threads()]
+    return "|".join(str(part) for part in parts)
+
+
+def _read_compile_record(path, key):
+    if path is None:
+        return None
+    try:
+        with open(path, "r", encoding = "utf-8") as file:
+            entry = json.load(file).get(key)
+        if isinstance(entry, dict) and isinstance(entry.get("cost_s"), (int, float)) and \
+                isinstance(entry.get("saving"), (int, float)):
+            return entry
+    except Exception:
+        pass
+    return None
+
+
+def _write_compile_record(path, key, entry):
+    if path is None:
+        return
+    try:
+        import tempfile
+        records = {}
+        try:
+            with open(path, "r", encoding = "utf-8") as file:
+                records = json.load(file)
+            if not isinstance(records, dict):
+                records = {}
+        except Exception:
+            pass
+        records[key] = entry
+        folder = os.path.dirname(path)
+        os.makedirs(folder, exist_ok = True)
+        fd, temporary = tempfile.mkstemp(dir = folder, prefix = ".unsloth_cpu_compile_")
+        with os.fdopen(fd, "w", encoding = "utf-8") as file:
+            json.dump(records, file)
+        os.replace(temporary, path)
+    except Exception:
+        pass
+
+
+def _compile_worth_it(eager_step_seconds, steps_left, model = None, record = None):
+    """(compile?, seconds saved, compile cost estimate). A record measured on this host for this model replaces the
+    default cost and saving; explicit UNSLOTH_CPU_COMPILE_COST_S / UNSLOTH_CPU_COMPILE_SAVING still win."""
+    if not _cost_model():
+        record = None
+    if "UNSLOTH_CPU_COMPILE_COST_S" in os.environ or record is None:
+        cost = _env_float("UNSLOTH_CPU_COMPILE_COST_S", _compile_cold_seconds())
+    else:
+        cost = max(0.0, float(record["cost_s"])) * (_COMPILE_WARM_FRACTION if record.get("cold") else 1.0)
+    if "UNSLOTH_CPU_COMPILE_SAVING" in os.environ or record is None:
+        saving = _compile_saving(model)
+    else:
+        saving = min(0.5, float(record["saving"]))
+    saved = max(0, steps_left) * eager_step_seconds * saving
+    floor = 1 if _cost_model() else _COMPILE_MIN_STEPS
+    return steps_left >= floor and saved > cost, saved, cost
 
 
 def _compile_target(model):
@@ -287,39 +385,88 @@ def _compile_target(model):
     return None
 
 
+def _graph_count():
+    try:
+        from torch._dynamo.utils import counters
+        return int(counters["stats"]["unique_graphs"])
+    except Exception:
+        return 0
+
+
 def _install_compile_gate(trainer):
-    """Auto CPU compile: time an eager step, then compile from the next step only if the rest of the run repays it."""
+    """Auto CPU compile: time an eager step, then compile from the next step only if the rest of the run repays it.
+    After compiling, time the compiled steps and record the compile cost and saving for the next run."""
     target = _compile_target(getattr(trainer, "model", None))
     if target is None:
         return None
     import time
     from transformers import TrainerCallback
+    args = getattr(trainer, "args", None)
+    seq_len = getattr(args, "max_length", None) or getattr(args, "max_seq_length", None) or \
+        getattr(target, "max_seq_length", None)
 
     class _UnslothCPUCompileGate(TrainerCallback):
         def __init__(self):
             self.started = None
+            self.graphs = 0
+            self.eager_seconds = None
+            self.eager = []
+            self.cold = True
+            self.steps = None  # [(seconds, new graphs)] of the compiled steps, while measuring
+            self.path = self.key = None
 
         def on_step_begin(self, args, state, control, **kwargs):
+            self.graphs = _graph_count()
             self.started = time.perf_counter()
 
         def on_step_end(self, args, state, control, **kwargs):
-            if self.started is None or state.global_step < _COMPILE_DECIDE_STEP or \
-                    not vars(target).get("_unsloth_cpu_compile_pending", False):
+            if self.started is None:
                 return
             seconds = time.perf_counter() - self.started
+            if self.steps is not None:
+                self._measure(seconds, _graph_count() > self.graphs)
+                return
+            if state.global_step < 2 or not vars(target).get("_unsloth_cpu_compile_pending", False):
+                return
+            # The fastest timed eager step: noise only makes the saving look smaller, never larger.
+            self.eager.append(seconds)
+            if state.global_step < _COMPILE_DECIDE_STEP and state.global_step < (state.max_steps or 0) - 1:
+                return
+            seconds = min(self.eager)
             target._unsloth_cpu_compile_pending = False
             steps_left = (state.max_steps or 0) - state.global_step
-            worth, saved, cost = _compile_worth_it(seconds, steps_left, target)
+            record = None
+            if _cost_model():
+                self.path, self.key = _compile_record_path(), _compile_key(target, seq_len)
+                record = _read_compile_record(self.path, self.key)
+                self.cold = record is None
+            worth, saved, cost = _compile_worth_it(seconds, steps_left, target, record)
             if worth:
                 from .loader import compile_cpu_layers
-                compile_cpu_layers(target)
-            elif steps_left < _COMPILE_MIN_STEPS:
+                if compile_cpu_layers(target) and self.path is not None:
+                    self.eager_seconds, self.steps = seconds, []
+            elif steps_left < (1 if _cost_model() else _COMPILE_MIN_STEPS):
                 print(f"Unsloth (CPU): staying eager: {steps_left} steps left is too short to repay torch.compile. "
                       "UNSLOTH_CPU_COMPILE=1 compiles anyway.")
             else:
                 print(f"Unsloth (CPU): staying eager: {steps_left} steps left at {seconds:.1f} s would save about "
-                      f"{saved:.0f} s with torch.compile, under its ~{cost:.0f} s cold compile. "
+                      f"{saved:.0f} s with torch.compile, under its ~{cost:.0f} s compile. "
                       "UNSLOTH_CPU_COMPILE=1 compiles anyway.")
+
+        def _measure(self, seconds, new_graphs):
+            """Compile cost = time the compiling steps took over a steady compiled step; saving = steady compiled
+            step against the timed eager step. Written once enough steady compiled steps follow the last compile."""
+            self.steps.append((seconds, new_graphs))
+            last = max((i for i, (_, new) in enumerate(self.steps) if new), default = -1)
+            steady = sorted(s for s, new in self.steps[last + 1:])
+            if len(steady) < _COMPILE_RECORD_STEPS:
+                return
+            step = steady[len(steady) // 2]
+            cost = sum(max(0.0, s - step) for s, new in self.steps if new)
+            saving = 1.0 - step / self.eager_seconds if self.eager_seconds > 0 else 0.0
+            _write_compile_record(self.path, self.key, {"cost_s": round(cost, 2), "cold": self.cold, "saving": round(saving, 4),
+                                                        "eager_s": round(self.eager_seconds, 4), "compiled_s": round(step, 4)})
+            self.steps = None
 
     trainer.add_callback(_UnslothCPUCompileGate())
     return True
