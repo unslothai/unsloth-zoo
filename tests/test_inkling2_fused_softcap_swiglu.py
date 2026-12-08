@@ -375,8 +375,8 @@ def test_fx_tracing_and_compiled_frames_keep_the_eager_activation():
     from torch.fx.experimental.proxy_tensor import make_fx
 
     seen = []
-    make_fx(lambda x: seen.append(moe_utils._dispatch_mode_active()) or x * 2, tracing_mode = "real")(torch.ones(2))
-    assert seen == [True] and not moe_utils._dispatch_mode_active()
+    make_fx(lambda x: seen.append(sw.torch_mode_active()) or x * 2, tracing_mode = "real")(torch.ones(2))
+    assert seen == [True] and not sw.torch_mode_active()
 
 
 def test_in_place_class_patch_from_another_file_is_declined(monkeypatch):
@@ -514,9 +514,10 @@ def test_backward_traced_by_make_fx_uses_the_reference(monkeypatch):
     x = _gate_up(torch.float32, rows = 4).requires_grad_()
     y = sw._FusedSwiGLU.apply(x, sw.ACT_INKLING_SOFTCAP, False, GATE_CAP, UP_CAP, True)
     grad = torch.randn(y.shape)
-    gm = make_fx(lambda g: torch.autograd.grad(y, x, g, retain_graph = True)[0])(grad)
     want = sw.moe_swiglu_backward_reference(grad, x.detach(), sw.ACT_INKLING_SOFTCAP, False, GATE_CAP, UP_CAP)
-    assert _bits_equal(gm(grad), want)
+    for pre_dispatch in (False, True):
+        gm = make_fx(lambda g: torch.autograd.grad(y, x, g, retain_graph = True)[0], pre_dispatch = pre_dispatch)(grad)
+        assert _bits_equal(gm(grad), want)
 
 
 def test_interleaved_backward_reference_zero_sign_matches_eager():
@@ -571,3 +572,50 @@ def test_fx_symbolic_trace_keeps_the_eager_activation():
     gm = torch.fx.GraphModule(Gate(), tracer.trace(Gate()))
     x = _gate_up(torch.float32)
     assert _bits_equal(gm(x), _eager_own_gate(experts, x))
+
+
+def _routed_experts(monkeypatch):
+    # CPU stand-in for the launch: a marker output shows whether the fused route was taken.
+    patch_inkling2_moe_experts()
+    experts = _experts(True)
+    monkeypatch.setattr(sw, "fused_swiglu_supported", lambda g: True)
+    monkeypatch.setattr(sw, "fused_swiglu_self_check", lambda *a: True)
+    monkeypatch.setattr(sw, "moe_fused_swiglu", lambda gu, *a: torch.full((*gu.shape[:-1], gu.shape[-1] // 2), 7.0))
+    x = torch.ones(3, 96)
+    assert (moe_utils._apply_own_gate(experts, x) == 7).all()  # warmed and routed
+    return experts, x
+
+
+def test_torch_function_mode_keeps_the_eager_activation(monkeypatch):
+    from torch.overrides import TorchFunctionMode
+
+    class DoubleSigmoid(TorchFunctionMode):
+        def __torch_function__(self, func, types, args = (), kwargs = None):
+            out = func(*args, **(kwargs or {}))
+            return out * 2 if func is torch.sigmoid else out
+
+    experts, x = _routed_experts(monkeypatch)
+    with DoubleSigmoid():
+        got = moe_utils._apply_own_gate(experts, x)
+        want = _eager_own_gate(experts, x)
+    assert _bits_equal(got, want)
+
+
+def test_module_compile_keeps_the_eager_activation(monkeypatch):
+    experts, x = _routed_experts(monkeypatch)
+    experts.act_fn.compile(backend = lambda gm, inputs: gm)
+    assert not (moe_utils._apply_own_gate(experts, x) == 7).all()
+
+
+def test_unhashable_callable_override_is_declined(monkeypatch):
+    from transformers.models.inkling2_loop.modeling_inkling2_loop import Inkling2LoopExperts
+
+    class Gate:
+        __hash__ = None
+
+        def __call__(self, gate_up):
+            return gate_up[..., : gate_up.shape[-1] // 2]
+
+    experts, x = _routed_experts(monkeypatch)
+    monkeypatch.setattr(Inkling2LoopExperts, "_apply_gate", Gate())
+    assert moe_utils._inkling2_softcap_caps(experts) is None

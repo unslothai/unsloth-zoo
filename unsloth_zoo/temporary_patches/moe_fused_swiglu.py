@@ -493,10 +493,10 @@ class _FusedSwiGLU(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad):
         (gate_up,) = ctx.saved_tensors
-        # create_graph; for Inkling also batched grads (a pointerless BatchedTensor) and dispatch modes (make_fx would
+        # create_graph; for Inkling also batched grads (a pointerless BatchedTensor) and torch modes (make_fx would
         # record the empty output, not the raw Triton write): PyTorch replay.
         if torch.is_grad_enabled() or (
-            ctx.cfg[0] == ACT_INKLING_SOFTCAP and (_functorch_active(grad) or torch._C._len_torch_dispatch_stack() > 0)
+            ctx.cfg[0] == ACT_INKLING_SOFTCAP and (_functorch_active(grad) or torch_mode_active())
         ):
             d = moe_swiglu_backward_reference(grad, gate_up, *ctx.cfg)
         else:
@@ -562,6 +562,12 @@ def _functorch_active(grad = None):
         return True
     legacy = getattr(torch._C._functorch, "is_legacy_batchedtensor", None)
     return grad is not None and legacy is not None and legacy(grad)
+
+
+def torch_mode_active() -> bool:
+    # Dispatch modes (make_fx, FakeTensor, selective checkpoint) and function modes (pre-dispatch make_fx, op overrides,
+    # torch.device): they see neither the raw Triton write nor its fp32 math.
+    return torch._C._len_torch_dispatch_stack() > 0 or torch._C._len_torch_function_stack() > 0
 
 
 def _bits_equal(a, b):

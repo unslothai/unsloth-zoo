@@ -6240,6 +6240,8 @@ def _matches_transformers_inkling2(klass, attr) -> bool:
     cache re-emits the class with forward delegating to a module level `<Class>_forward` of the same source)."""
     mine = getattr(klass, attr, None)
     delegate = _cache_delegate(klass) if attr == "forward" else None
+    if not inspect.isfunction(mine) or not (delegate is None or inspect.isfunction(delegate)):
+        return False  # also keeps unhashable callables out of the cache key
     key = (klass, attr, mine, delegate)  # live functions too: a patch after warmup re-checks
     hit = _INKLING2_STOCK_SOURCE.get(key)
     if hit is not None:
@@ -6271,6 +6273,7 @@ def _matches_transformers_inkling2(klass, attr) -> bool:
 def _unhooked(module) -> bool:
     return (
         "forward" not in module.__dict__
+        and getattr(module, "_compiled_call_impl", None) is None  # Module.compile()
         and not module._forward_hooks
         and not module._forward_pre_hooks
         and not module._backward_hooks
@@ -6327,11 +6330,6 @@ _INKLING2_PROBE = {}
 def _cache_delegate(cls):
     # Compiled-cache classes forward to a module level `<Class>_forward`; replacing it must re-probe.
     return getattr(sys.modules.get(cls.__module__), f"{cls.__name__}_forward", None)
-
-
-def _dispatch_mode_active() -> bool:
-    # make_fx / FakeTensor / selective checkpoint modes: they see neither the raw Triton write nor the probes' mutations.
-    return torch._C._len_torch_dispatch_stack() > 0
 
 
 def _autodiff_transform_active() -> bool:
@@ -6392,8 +6390,8 @@ def _fused_inkling2_softcap_gate(module, gate_up):
         return None
     if type(gate_up) is not torch.Tensor or _sw is None or not _sw.fused_swiglu_supported(gate_up):  # FX Proxy too
         return None
-    # Eager frames only: compiled frames, JIT tracing, dispatch modes and torch.func / forward AD keep the stock activation.
-    if torch.compiler.is_compiling() or torch.jit.is_tracing() or _autodiff_transform_active() or _dispatch_mode_active():
+    # Eager frames only: compiled frames, JIT tracing, torch modes and torch.func / forward AD keep the stock activation.
+    if torch.compiler.is_compiling() or torch.jit.is_tracing() or _autodiff_transform_active() or _sw.torch_mode_active():
         return None
     caps = _inkling2_softcap_caps(module)
     if caps is None:
