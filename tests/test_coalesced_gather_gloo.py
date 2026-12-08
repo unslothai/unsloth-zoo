@@ -76,6 +76,9 @@ res["one"] = calls[0]
 res["equal"] = all(o.dtype == f.dtype and o.shape == f.shape and o.is_contiguous() and torch.equal(raw(o), raw(f))
                    for o, f in zip(out, fulls))
 res["plain_passthrough"] = out[-1] is inputs[-1]
+with torch.autocast("cpu", dtype = torch.float16):
+    amp = cg.coalesced_full_tensors(inputs)
+res["autocast_equal"] = all(o.dtype == f.dtype and torch.equal(raw(o), raw(f)) for o, f in zip(amp, fulls))
 # gloo has no float8 collectives, so per-tensor full_tensor() cases skip fp8.
 no_fp8 = [(d, f) for d, f in zip(dts, fulls) if f.element_size() > 1]
 os.environ["UNSLOTH_COALESCED_GATHER_BUCKET_MB"] = "0.00001"
@@ -211,7 +214,7 @@ def _run(tmp_path, worker, ranks, *args):
 def test_coalesced_full_tensors_bitwise_one_collective(tmp_path, ranks):
     helper = str(_ROOT / "unsloth_zoo" / "coalesced_gather.py")
     for res in _run(tmp_path, _HELPER_WORKER, ranks, helper):
-        assert res["equal"] and res["plain_passthrough"], res
+        assert res["equal"] and res["plain_passthrough"] and res["autocast_equal"], res
         assert res["one"] == 1, res  # every dtype and shard dim in one bucket
         # Over the bucket cap: per-tensor full_tensor(); only the zero-byte (0, 4) tensor still fits a bucket.
         assert res["tiny_buckets"] == 1 and res["tiny_equal"], res
