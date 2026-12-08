@@ -928,6 +928,61 @@ def patch_cpu_sdpa_causal_right_pad():
     return True
 
 
+COMPILED_CAUSAL_PAD_ENGAGED = [0]
+
+
+def _right_padded_rows(mask):
+    """True when the [batch, length] padding mask keeps a non-empty prefix of every row (right padding, no holes)."""
+    if not (isinstance(mask, torch.Tensor) and mask.dim() == 2 and mask.device.type == "cpu"
+            and mask.shape[-1] >= _CAUSAL_PAD_MIN_KEYS) or mask.is_floating_point():
+        return False
+    valid = mask.bool()
+    lengths = valid.sum(-1)
+    return bool((lengths > 0).all()) and torch.equal(valid, torch.arange(mask.shape[-1]) < lengths[:, None])
+
+
+def _full_causal_sdpa(config):
+    """Every layer is full causal SDPA, so a right-padded batch differs from is_causal only on its padded rows."""
+    if config is None or getattr(config, "_attn_implementation", None) != "sdpa":
+        return False
+    layer_types = getattr(config, "layer_types", None)
+    if layer_types is not None:
+        return all(kind == "full_attention" for kind in layer_types)
+    return not (getattr(config, "sliding_window", None) and getattr(config, "use_sliding_window", True))
+
+
+def drop_right_pad_mask_before_compiled_layers(decoder):
+    """Compiled decoder layers never see the causal right-pad verdict (it would guard on dynamic lengths), so their
+    attention keeps the [batch, 1, length, length] mask and computes every key block above the diagonal. Checked
+    once per forward on the eager decoder instead: a right-padded training batch drops its padding mask, so the
+    layers run is_causal exactly like the eager path. Padded rows carry no loss, as for the eager path.
+    UNSLOTH_CPU_SDPA_CAUSAL_PAD=0 disables both."""
+    if not _causal_pad_wanted() or not isinstance(decoder, torch.nn.Module) or \
+            getattr(decoder, "_unsloth_compiled_causal_pad", None) is not None:
+        return False
+    config = getattr(decoder, "config", None)
+
+    def hook(module, args, kwargs):
+        if args or not module.training or not torch.is_grad_enabled() or torch.compiler.is_compiling():
+            return None
+        mask = kwargs.get("attention_mask", None)
+        if mask is None or isinstance(mask, dict) or kwargs.get("use_cache") or \
+                any(kwargs.get(name, None) is not None for name in ("past_key_values", "cache_position", "token_type_ids")):
+            return None
+        if not _full_causal_sdpa(config) or not _right_padded_rows(mask):
+            return None
+        position_ids = kwargs.get("position_ids", None)
+        if position_ids is not None and not torch.equal(
+                position_ids, torch.arange(mask.shape[-1], device = position_ids.device).expand_as(position_ids)):
+            return None
+        COMPILED_CAUSAL_PAD_ENGAGED[0] += 1
+        kwargs["attention_mask"] = None
+        return args, kwargs
+
+    decoder._unsloth_compiled_causal_pad = decoder.register_forward_pre_hook(hook, with_kwargs = True)
+    return True
+
+
 # torch's CPU 2-norm of one float32 tensor sums every square into float32 partials: on a 151936 x 1024 embedding
 # gradient it is 2% off the float64 norm (6e-5 at 3072 x 1024) and runs at ~10 GB/s. One float32 norm per row (a
 # row is at most a few thousand elements) combined in float64 is accurate to 1e-9 and reads the gradient faster.
