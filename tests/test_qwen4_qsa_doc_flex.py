@@ -192,3 +192,33 @@ def test_block_mask_is_exact_document_causal(seed):
     rows = want.any(-1)[:, None, :, None].expand_as(ref)
     torch.testing.assert_close(out[rows], ref[rows], atol = 1e-5, rtol = 1e-5)
     assert bool((out[~rows] == 0).all())
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason = "needs a CUDA / ROCm GPU")
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_gpu_packed_flex_matches_stock_forward_and_backward(patched, monkeypatch, dtype):
+    if dtype == torch.bfloat16 and not torch.cuda.is_bf16_supported():
+        pytest.skip("no bf16")
+    from unsloth_zoo.sparse_attention import _flex_eligible
+    model = _model().to("cuda", dtype).train()
+    probe = torch.empty((1, 1, 1, 16), device = "cuda", dtype = torch.bfloat16)
+    mode = "force" if dtype == torch.float32 else "1"
+    if mode == "1" and not _flex_eligible(probe):
+        pytest.skip("flex not eligible on this GPU")
+    docs = [d.cuda() for d in _docs([BUDGET + RATIO - 1, 7, 20, 1, BUDGET, 13], seed = 5)]
+    results = {}
+    for arm in ("0", mode, mode):                    # stock, then flex twice (second call reuses the compile)
+        model.zero_grad()
+        stats = dict(zoo.QWEN4_QSA_DOC_FLEX_STATS)
+        logits = _packed_logits(model, docs, arm, monkeypatch)
+        logits.float().logsumexp(-1).sum().backward()
+        grads = torch.cat([p.grad.flatten().float() for n, p in model.named_parameters()
+                           if p.grad is not None and "self_attn" in n and "indexer" not in n])
+        flex_calls = zoo.QWEN4_QSA_DOC_FLEX_STATS["flex"] - stats["flex"]
+        results[arm] = (logits.float(), grads, flex_calls)
+    assert results["0"][2] == 0 and results[mode][2] == 2
+    assert zoo.QWEN4_QSA_DOC_FLEX_STATS["fallback"] == 0
+    atol = 2e-4 if dtype == torch.float32 else 6e-2
+    torch.testing.assert_close(results[mode][0], results["0"][0], atol = atol, rtol = 1e-3 if atol < 1e-3 else 5e-2)
+    cos = torch.nn.functional.cosine_similarity(results[mode][1], results["0"][1], dim = 0)
+    assert cos > (0.99999 if dtype == torch.float32 else 0.995), cos
