@@ -473,12 +473,37 @@ def _install_compile_gate(trainer):
             self.end_compile = None
             self.between_graphs = False
             self.seen = 0  # steps of this train() call: a resumed run starts at a later global_step
+            self.tokens = 0  # input positions this step: batches of other lengths compare per token
+            self.hook = None
 
         def on_train_begin(self, args, state, control, **kwargs):
             self.seen, self.eager, self.started, self.ended, self.steps = 0, [], None, None, None
             self.between_graphs, self.setup_seconds = False, 0.0
+            if self.hook is None and vars(target).get("_unsloth_cpu_compile_pending", False):
+                try:
+                    self.hook = target.register_forward_pre_hook(self._count, with_kwargs = True)
+                except Exception:
+                    self.hook = None
+
+        def on_train_end(self, args, state, control, **kwargs):
+            self._unhook()
+
+        def _unhook(self):
+            if self.hook is not None:
+                self.hook.remove()
+                self.hook = None
+
+        def _count(self, module, args, kwargs):
+            x = kwargs.get("input_ids")
+            if x is None:
+                x = kwargs.get("inputs_embeds")
+            if x is None and args:
+                x = args[0]
+            if isinstance(x, torch.Tensor) and x.dim() >= 2:
+                self.tokens += x.shape[0] * x.shape[1]
 
         def on_step_begin(self, args, state, control, **kwargs):
+            self.tokens = 0
             self.graphs = _graph_count()
             self.started = time.perf_counter()
             # An evaluation between steps compiles too.
@@ -501,15 +526,17 @@ def _install_compile_gate(trainer):
             seconds = time.perf_counter() - self.started
             self.seen += 1
             if self.steps is not None:
-                self._measure(seconds, _graph_count() > self.graphs)
+                self._measure(seconds, _graph_count() > self.graphs, self.tokens)
                 return
             if (self.seen if _cost_model() else state.global_step) < 2 or not vars(target).get("_unsloth_cpu_compile_pending", False):
                 return
             # The fastest timed eager step: noise only makes the saving look smaller, never larger.
-            self.eager.append(seconds)
-            if self.seen < decide_step and state.global_step < (state.max_steps or 0) - 1:
+            self.eager.append((seconds, self.tokens))
+            if (self.seen if _cost_model() else state.global_step) < decide_step and state.global_step < (state.max_steps or 0) - 1:
                 return
-            seconds = min(self.eager)
+            seconds = min(s for s, _ in self.eager)
+            # Seconds per input position of the fastest eager step; None when the batch size was not seen.
+            rate = min((s / t for s, t in self.eager if t > 0), default = None)
             target._unsloth_cpu_compile_pending = False
             steps_left = (state.max_steps or 0) - state.global_step
             record = None
@@ -521,11 +548,15 @@ def _install_compile_gate(trainer):
             if worth:
                 from .loader import compile_cpu_layers
                 started = time.perf_counter()
-                if compile_cpu_layers(target) and self.path is not None:
+                if compile_cpu_layers(target) and self.path is not None and rate is not None:
                     self.setup_seconds = time.perf_counter() - started  # toolchain probe
                     self.fx_counts = _fx_cache_counts()  # the model's own graphs, not the probe kernel
-                    self.eager_seconds, self.steps = seconds, []
-            elif steps_left < (1 if _cost_model() else _COMPILE_MIN_STEPS):
+                    self.eager_seconds, self.steps = rate, []
+            if self.steps is None:
+                self._unhook()
+            if worth:
+                return
+            if steps_left < (1 if _cost_model() else _COMPILE_MIN_STEPS):
                 print(f"Unsloth (CPU): staying eager: {steps_left} steps left is too short to repay torch.compile. "
                       "UNSLOTH_CPU_COMPILE=1 compiles anyway.")
             elif record is not None and saved <= 0:
@@ -536,22 +567,28 @@ def _install_compile_gate(trainer):
                       f"{saved:.0f} s with torch.compile, under its ~{cost:.0f} s compile. "
                       "UNSLOTH_CPU_COMPILE=1 compiles anyway.")
 
-        def _measure(self, seconds, new_graphs):
-            """Cost = compiling steps over the steady compiled median; saving = that median vs the eager step."""
-            self.steps.append((seconds, new_graphs))
-            last = max((i for i, (_, new) in enumerate(self.steps) if new), default = -1)
-            steady = sorted(s for s, new in self.steps[last + 1:])
+        def _measure(self, seconds, new_graphs, tokens):
+            """Per input position: cost = compiling steps over the steady compiled median, saving = that median
+            vs the fastest eager step."""
+            if tokens <= 0:
+                self.steps = None
+                self._unhook()
+                return
+            self.steps.append((seconds, new_graphs, tokens))
+            last = max((i for i, (_, new, _) in enumerate(self.steps) if new), default = -1)
+            steady = sorted(s / t for s, new, t in self.steps[last + 1:])
             if len(steady) < _COMPILE_RECORD_STEPS:
                 return
             self.steps, measured = None, self.steps
+            self._unhook()
             if not _layers_compiled(target):
                 return
             step = steady[len(steady) // 2]
-            cost = self.setup_seconds + sum(max(0.0, s - step) for s, new in measured if new)
+            cost = self.setup_seconds + sum(max(0.0, s - step * t) for s, new, t in measured if new)
             saving = 1.0 - step / self.eager_seconds if self.eager_seconds > 0 else 0.0
             hits, misses = (now - before for now, before in zip(_fx_cache_counts(), self.fx_counts))
             cold = misses > 0 if hits + misses else self.cold  # what Inductor actually rebuilt
-            if not any(new for _, new in measured):
+            if not any(new for _, new, _ in measured):
                 # Dynamo reused this process's training graphs: a fresh process would still compile them, so keep the
                 # recorded cost (an evaluation compiling alone measures only part of it).
                 previous = _read_compile_record(self.path, self.key)
@@ -566,7 +603,8 @@ def _install_compile_gate(trainer):
                 _write_compile_record(self.path, self.key, None)
                 return
             _write_compile_record(self.path, self.key, {"cost_s": round(cost, 2), "cold": cold, "saving": saving,
-                                                        "eager_s": round(self.eager_seconds, 4), "compiled_s": round(step, 4)})
+                                                        "eager_us_per_token": round(1e6 * self.eager_seconds, 2),
+                                                        "compiled_us_per_token": round(1e6 * step, 2)})
 
     trainer.add_callback(_UnslothCPUCompileGate())
     return True

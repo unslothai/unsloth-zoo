@@ -460,6 +460,7 @@ def test_compile_gate_measures_and_records(monkeypatch, tmp_path):
         records = json.load(file)
     (entry,) = records.values()
     assert entry["cold"] is True and entry["cost_s"] >= 3.0 and entry["saving"] > 0  # two compiling steps of ~2 s
+    assert entry["eager_us_per_token"] > entry["compiled_us_per_token"] > 0  # per token: batch lengths may differ
     # Same process again: Dynamo reuses its graphs (none added), so the recorded compile cost is kept, not zeroed.
     monkeypatch.setattr(trainer, "_graph_count", lambda: 2)
     monkeypatch.setenv("UNSLOTH_CPU_COMPILE_SAVING", "0.5")  # whatever the first run measured
