@@ -5485,9 +5485,12 @@ def grpo_accumulated_loss(
                 _pack_T = sum(_pack_nz_cpu)
                 _pack_W = logits_to_keep + max_left_pad
                 _pack_maxseg = max(_pack_nz_cpu) if _pack_nz_cpu else 0
-                # sliding-window models lose the per-sequence local window in a packed stream
+                # sliding-window models lose the per-sequence local window in a packed stream, unless the model
+                # splits packed rows into one row per document itself (Unsloth's DeepSeek-V4.1)
                 _pack_sw = getattr(getattr(unwrapped_model, "config", None), "sliding_window", None)
-                _pack_sw_ok = not (isinstance(_pack_sw, int) and _pack_sw > 0 and _pack_maxseg > _pack_sw)
+                _pack_sw_ok = getattr(unwrapped_model, "_unsloth_packed_rows_per_document", False) is True or not (
+                    isinstance(_pack_sw, int) and _pack_sw > 0 and _pack_maxseg > _pack_sw
+                )
                 _pack_unsafe = getattr(unwrapped_model, "_unsloth_seq_packing_grad_unsafe_T", None)
                 # One packed forward per bin of whole rows, each within one padded [batch_size, L] mini-batch's
                 # tokens (the chunked loop's cap): a batch that fits is one bin, as before, and a larger one packs
