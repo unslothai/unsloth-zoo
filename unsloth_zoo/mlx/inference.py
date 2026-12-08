@@ -11209,8 +11209,96 @@ def _dense_simd_fits(layer, x):
     return None
 
 
+class _SameBinding:
+    """Compares by identity and holds its value, so an equal stand-in or a reused id never matches."""
+    __slots__ = ("value",)
+
+    def __init__(self, value):
+        self.value = value
+
+    def __eq__(self, other):
+        return type(other) is _SameBinding and other.value is self.value
+
+    def __hash__(self):
+        return id(self.value)
+
+
+def _global_reads(function):
+    """The globals `function` reads, which a copy made from its globals keeps."""
+    names = getattr(getattr(function, "__code__", None), "co_names", ())
+    return tuple((name, _SameBinding(function.__globals__.get(name))) for name in names)
+
+
+def _exact_verify_state_key(base, name):
+    family = SPECULATIVE_FAMILIES[name]
+    contracts = [
+        family.contract,
+        _VERIFY_TAPE_CONTRACT if family.entry == "verify" else _CACHE_TAPE_CONTRACT,
+        family.gdn_contract,
+        family.capabilities.get("verify_norm"),
+        family.capabilities.get("verify_ffn"),
+        family.capabilities.get("layer_taps"),
+        family.capabilities.get("attention"),
+        _QWEN4_FORWARD_CONTRACT,
+    ]
+    if family.entry == "__call__":
+        contracts.extend((_DECODE_GDN_CONTRACT, _STAGED_ROWS_CONTRACT))
+    if family.capabilities.get("verify_ffn") is not None:
+        contracts.extend((_CONV_SILU_CONTRACT, _NAX_QMM_CONTRACT))
+    verifier = sys.modules.get("mlx_vlm.models.quantized_verifier")
+    sv = sys.modules.get("mlx_vlm.models.qwen3_5.speculative_verifier")
+    forward = getattr(sv, "Qwen3_5BatchInvariantForward", None)
+    kernels = sys.modules.get("mlx_vlm.models.qwen3_5.gated_delta")
+    gated_delta = getattr(base, "_gated_delta", None)
+    model_body = getattr(base, "_model", None)
+    language = sys.modules.get(family.language)
+    state = [
+        os.environ.get("UNSLOTH_MLX_FUSED_GDN_VERIFY") != "0",
+        os.environ.get("UNSLOTH_MLX_STAGED_PLE_ROWS") != "0",
+        verifier,
+        _SameBinding(getattr(verifier, "_can_optimized_affine_linear", None)),
+        sv,
+        _SameBinding(forward),
+        _SameBinding(getattr(forward, "_layer", None)),
+        _SameBinding(getattr(forward, "_gated_delta", None)),
+        kernels,
+        _SameBinding(getattr(kernels, "gated_delta_update", None)),
+        _SameBinding(getattr(kernels, "gated_delta_update_with_states", None)),
+        _SameBinding(gated_delta),
+        _global_reads(gated_delta),
+        _SameBinding(getattr(base, "_normalize_gated_delta_qk", None)),
+        _SameBinding(model_body),
+        _global_reads(model_body),
+        getattr(base, "_ple", None) is not None,
+        language,
+        _SameBinding(getattr(language, "Qwen4ExpBatchInvariantForward", None)),
+    ]
+    seen = set()
+    for contract in contracts:
+        if not contract:
+            continue
+        for mod_name, names in contract.items():
+            mod = sys.modules.get(mod_name)
+            for path in names:
+                key = (mod_name, path)
+                if key in seen:
+                    continue
+                seen.add(key)
+                if mod is None:
+                    state.append(None)
+                    continue
+                owner, _, attr = path.rpartition(".")
+                holder = _resolve_dotted(mod, owner) if owner else mod
+                ns = _class_namespace(holder) if isinstance(holder, type) else getattr(holder, "__dict__", None)
+                raw = None if ns is None else ns.get(attr)
+                # A scope route is rebuilt on each entry, so key on the native it stands for.
+                target = raw if isinstance(raw, staticmethod) else _binding_target(ns, attr, getattr(holder, attr, None))
+                state.append((mod, _SameBinding(target)))
+    return tuple(state)
+
+
 @functools.cache
-def _exact_verify_class(base, name, *cache_key):
+def _build_exact_verify_class(base, name, *cache_key):
     family = SPECULATIVE_FAMILIES[name]
     entry = family.entry
     bindings = _resolved_bindings(family.contract)
@@ -11636,6 +11724,15 @@ def _exact_verify_class(base, name, *cache_key):
 
     return _moe_verifier_class(type(f"_ScopedVerify{base.__name__}", (base,),
                 {**methods, "_attention": block_attention, "_qsa_attention": block_qsa_attention}))
+
+
+def _exact_verify_class(base, name, *cache_key):
+    return _build_exact_verify_class(base, name, *cache_key, *_exact_verify_state_key(base, name))
+
+
+_exact_verify_class.__wrapped__ = _build_exact_verify_class.__wrapped__
+_exact_verify_class.cache_info = _build_exact_verify_class.cache_info
+_exact_verify_class.cache_clear = _build_exact_verify_class.cache_clear
 
 
 @contextmanager
