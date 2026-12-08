@@ -9876,11 +9876,17 @@ def _truncate_vlm_arrays_by_side(input_ids, attention_mask, side, max_seq_length
     """Truncate VLM PC arrays from the same side as CUDA."""
     if max_seq_length is None or max_seq_length <= 0 or input_ids.shape[1] <= max_seq_length:
         return input_ids, attention_mask, extras
-    sl = slice(-max_seq_length, None) if side == "left" else slice(0, max_seq_length)
+    if side == "left":
+        # Keep each row's start like CUDA's _left_truncation_index; [-max_seq_length:] cut the prompt.
+        starts = input_ids.shape[1] - np.maximum(attention_mask.sum(axis=1), max_seq_length)
+        idx = starts[:, None] + np.arange(max_seq_length)
+        take = lambda value: np.take_along_axis(value, idx, axis=1)
+    else:
+        take = lambda value: value[:, :max_seq_length]
     return (
-        input_ids[:, sl],
-        attention_mask[:, sl],
-        {key: value[:, sl] for key, value in extras.items()},
+        take(input_ids),
+        take(attention_mask),
+        {key: take(value) for key, value in extras.items()},
     )
 
 
