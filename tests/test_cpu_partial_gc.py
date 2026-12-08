@@ -135,3 +135,55 @@ def test_partial_checkpointing_keeps_loss_and_grads_and_skips_recompute(clean_en
         assert torch.equal(grad, results[1][1][name]), name
     assert calls["full"] == [2] * layers
     assert calls["partial"] == [2] * 4 + [1] * 4
+
+
+def _budget_ram(clean_env, model, args, fit_layers):
+    from unsloth_zoo.cpu import trainer
+    needed, loss, layers, kept, per_layer = _layer_bytes(model, args)
+    budget = loss + layers * kept + per_layer + fit_layers * (per_layer - kept)
+    if fit_layers >= 1:
+        budget += 1024
+    clean_env.setattr(trainer, "available_ram", lambda: int(2 * budget) + _states(model))
+    return layers
+
+
+@pytest.mark.parametrize("second_fit", [3, 0])
+def test_partial_checkpointing_decided_again_by_each_trainer(clean_env, second_fit):
+    from unsloth_zoo.cpu import trainer
+    model = _model(layers = 6)
+    layers = _budget_ram(clean_env, model, _GcArgs(), 3)
+    first = _GcArgs()
+    trainer._auto_cpu_gradient_checkpointing(model, first)
+    assert _flags(model) == [True] * 3 + [False] * 3 and first.gradient_checkpointing is False
+    # A second trainer gets a fresh config with checkpointing on: it must not fall back to every layer silently.
+    _budget_ram(clean_env, model, _GcArgs(), second_fit)
+    second = _GcArgs()
+    trainer._auto_cpu_gradient_checkpointing(model, second)
+    if second_fit:
+        assert _flags(model) == [True] * 3 + [False] * 3 and second.gradient_checkpointing is False
+    else:  # no room for any eager layer now: every layer checkpoints and the trainer keeps it on
+        assert _flags(model) == [True] * layers and second.gradient_checkpointing is True
+        assert not hasattr(model, "_unsloth_cpu_partial_checkpointing")
+
+
+def test_for_training_true_checkpoints_every_layer_after_partial(clean_env):
+    from unsloth_zoo.cpu import trainer
+    from unsloth_zoo.cpu.loader import FastCPUModel
+    model = _model(layers = 6)
+    _budget_ram(clean_env, model, _GcArgs(), 3)
+    trainer._auto_cpu_gradient_checkpointing(model, _GcArgs())
+    assert False in _flags(model)
+    FastCPUModel.for_training(model, use_gradient_checkpointing = True)
+    assert _flags(model) == [True] * 6
+    assert not hasattr(model, "_unsloth_cpu_partial_checkpointing")
+
+
+def test_selective_checkpointing_keeps_trainer_checkpointing_on(clean_env):
+    # TRL's selective activation checkpointing raises when gradient_checkpointing was switched off.
+    from unsloth_zoo.cpu import trainer
+    model = _model(layers = 6)
+    args = _GcArgs()
+    args.gradient_checkpointing_kwargs = {"selective": True}
+    _budget_ram(clean_env, model, args, 3)
+    assert trainer._auto_cpu_gradient_checkpointing(model, args) is None
+    assert _flags(model) == [True] * 6 and args.gradient_checkpointing is True
