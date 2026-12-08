@@ -1,0 +1,133 @@
+# Unsloth Zoo - Utilities for Unsloth
+# Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as published
+# by the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+"""Sequence tiling inside Unsloth's gradient checkpoint on an MoE block. The tiles' own (torch, non-reentrant)
+checkpoints run their forward inside Unsloth's replay, where the routing frame hands back the first pass's routing,
+and their recompute later in backward, after that scope closed. Both must route alike: before, the forward blended
+the replayed routing (more saved tensors) and the recompute did not, so backward raised CheckpointError
+("A different number of tensors was saved"). CPU runnable (grouped_mm on CPU); CUDA too when available."""
+
+import os
+import sys
+
+import pytest
+import torch
+
+sys.path.insert(0, os.path.dirname(__file__))
+import test_moe_gc_torch_checkpoint as H  # noqa: E402
+
+import unsloth_zoo.gradient_checkpointing as GC  # noqa: E402
+from unsloth_zoo.sequence_tiling import tiled_call  # noqa: E402
+from unsloth_zoo.temporary_patches import moe_gc_keep_base as KB  # noqa: E402
+from unsloth_zoo.temporary_patches import moe_utils as MU  # noqa: E402
+
+CHECKPOINTERS = [GC.Unsloth_Gradient_Checkpointer, GC.Unsloth_Offloaded_Gradient_Checkpointer]
+
+
+@pytest.fixture(autouse = True)
+def _clean(monkeypatch):
+    for name in H._ENV + ("UNSLOTH_MOE_DEQUANT_MAX_MB", "UNSLOTH_MOE_DEQUANT_CHUNK_EXPERTS"):
+        monkeypatch.delenv(name, raising = False)
+    monkeypatch.setenv("UNSLOTH_MOE_SELECTIVE_DEQUANT", "0")
+    monkeypatch.setenv("UNSLOTH_MOE_LORA_FOLD", "0")
+    monkeypatch.setenv("UNSLOTH_MOE_NF4_FUSED", "0")
+    monkeypatch.setenv("UNSLOTH_MOE_BACKEND", "grouped_mm")
+    monkeypatch.setattr(MU, "_SELECTED_MOE_BACKEND", None)
+    MU._TRITON_GROUPED_MM_POLICY.clear()
+    KB.KEEP_BASE_STATS.clear()
+    KB._ORDER.clear()
+    GC.MOE_GC_ROUTING_STATS.clear()
+    H.Layer.reroute = None
+    yield
+    H.Layer.reroute = None
+    MU._TRITON_GROUPED_MM_POLICY.clear()
+    assert getattr(GC._GC_ROUTING_TLS, "frame", None) is None
+    assert not getattr(GC._GC_ROUTING_TLS, "suspended", False)
+
+
+def _run(device, dtype, tiles, checkpointer, nf4 = False, backwards = 1):
+    layers = H._layers(device, dtype, n = 2, nf4 = nf4)
+    x = H._x(device, dtype, T = 64).requires_grad_(True)
+    h = x
+    for layer in layers:
+        fn = (lambda hh, layer = layer: tiled_call(layer, hh, n_tiles = tiles)) if tiles > 1 else layer
+        h = checkpointer.apply(fn, h) if checkpointer is not None else fn(h)
+    loss = (h.float() ** 2).mean()
+    for i in range(backwards):
+        loss.backward(retain_graph = i + 1 < backwards)
+    grads = [x.grad] + [p.grad for p in layers.parameters() if p.requires_grad]
+    return loss.detach(), [g.detach().clone() for g in grads]
+
+
+def _close(a, b, dtype):
+    tol = dict(rtol = 1e-5, atol = 1e-6) if dtype == torch.float32 else dict(rtol = 2e-2, atol = 2e-3)
+    torch.testing.assert_close(a, b, **tol)
+
+
+@pytest.mark.parametrize("keep_base", ["1", "0"])
+@pytest.mark.parametrize("checkpointer", CHECKPOINTERS)
+@pytest.mark.parametrize("device", H.DEVICES)
+def test_tiled_moe_inside_unsloth_checkpoint_backward_matches_untiled(monkeypatch, device, checkpointer, keep_base):
+    dtype = H._setup(monkeypatch, device)
+    monkeypatch.setenv("UNSLOTH_MOE_GC_KEEP_BASE", keep_base)
+    ref_loss, ref_grads = _run(device, dtype, 1, None)
+    GC.MOE_GC_ROUTING_STATS.clear()
+    loss, grads = _run(device, dtype, 2, checkpointer)
+    stats = dict(GC.MOE_GC_ROUTING_STATS)
+    _close(loss, ref_loss, dtype)
+    assert len(grads) == len(ref_grads)
+    for g, r in zip(grads, ref_grads):
+        _close(g, r, dtype)
+    # 2 layers x 2 tiles stored by Unsloth's no-grad pass; reused by each tile's forward and its recompute.
+    assert stats.get("stored") == 4 and stats.get("reused") == 8, stats
+    assert not stats.get("mismatch") and not stats.get("unmatched"), stats
+
+
+@pytest.mark.parametrize("checkpointer", CHECKPOINTERS)
+def test_tile_recompute_keeps_the_first_pass_routing(monkeypatch, checkpointer):
+    # Backward-only rerouting. A flipped slot order is the same expert set, so the replayed routing gives exactly
+    # the plain run's gradients; a shifted set takes no router gradient, as the untiled checkpoint does.
+    dtype = H._setup(monkeypatch, "cpu")
+    _, plain = _run("cpu", dtype, 1, None)
+    H.Layer.reroute = "flip"
+    _, flipped = _run("cpu", dtype, 2, checkpointer)
+    for g, r in zip(flipped, plain):
+        _close(g, r, dtype)
+    H.Layer.reroute = "shift"
+    _, untiled = _run("cpu", dtype, 1, checkpointer)
+    _, tiled = _run("cpu", dtype, 2, checkpointer)
+    for g, r in zip(tiled, untiled):
+        _close(g, r, dtype)
+
+
+def test_second_backward_with_retained_graph(monkeypatch):
+    dtype = H._setup(monkeypatch, "cpu")
+    _, once = _run("cpu", dtype, 2, GC.Unsloth_Gradient_Checkpointer)
+    _, twice = _run("cpu", dtype, 2, GC.Unsloth_Gradient_Checkpointer, backwards = 2)
+    for a, b in zip(twice, once):
+        _close(a, 2 * b, dtype)
+
+
+@pytest.mark.skipif(not H._CUDA, reason = "needs CUDA grouped_mm and bitsandbytes")
+@pytest.mark.parametrize("checkpointer", CHECKPOINTERS)
+def test_tiled_nf4_moe_inside_unsloth_checkpoint(monkeypatch, checkpointer):
+    pytest.importorskip("bitsandbytes")
+    dtype = H._setup(monkeypatch, "cuda")
+    ref_loss, ref_grads = _run("cuda", dtype, 1, None, nf4 = True)
+    loss, grads = _run("cuda", dtype, 2, checkpointer, nf4 = True)
+    _close(loss, ref_loss, dtype)
+    for g, r in zip(grads, ref_grads):
+        _close(g, r, dtype)

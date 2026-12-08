@@ -97,7 +97,7 @@ def _checkpoint(fn, args, preserve_rng_state, span = None):
     flag = _block_inline_flag()
     return _torch_checkpoint_fn()(
         functools.partial(_replay_tile, body, _tile_gc_flag(), choice = [None],
-                          inline = None if flag is None else flag[0], span = span), *args,
+                          inline = None if flag is None else flag[0], span = span, routing = [None]), *args,
         use_reentrant = False, preserve_rng_state = preserve_rng_state,
     )
 pass
@@ -118,14 +118,60 @@ def _gc_tls():
 pass
 
 
+def _routing_tls():
+    """Looked up, never imported, as _block_inline_flag."""
+    return getattr(sys.modules.get("unsloth_zoo.gradient_checkpointing"), "_GC_ROUTING_TLS", None)
+pass
+
+
+def _pin_routing(routing):
+    """Tile forward and recompute must route alike, else CheckpointError (MoE routing replay saves more tensors).
+
+    A tile's forward can run inside an Unsloth checkpoint replay, whose routing frame hands it the first pass's
+    routing, while its recompute runs later in backward, after that scope closed. The first call notes the routing
+    frame and its cursors; each later call (a recompute, one per backward) restores them for its run.
+    Returns the state to put back, or None."""
+    tls = _routing_tls() if routing is not None else None
+    if tls is None:
+        return None
+    if routing[0] is None:
+        frame = getattr(tls, "frame", None)
+        cursors = None if frame is None else (frame.replaying, frame.cursor, frame.selection_cursor)
+        routing[0] = (frame, getattr(tls, "suspended", False), cursors)
+        return None
+    frame, suspended, cursors = routing[0]
+    previous = (getattr(tls, "frame", None), getattr(tls, "suspended", False))
+    tls.frame, tls.suspended = frame, suspended
+    frame_previous = None
+    if frame is not None:
+        frame_previous = (frame.replaying, frame.cursor, frame.selection_cursor, frame.current)
+        frame.replaying, frame.cursor, frame.selection_cursor = cursors
+        frame.current = None
+    return previous, frame, frame_previous
+pass
+
+
+def _unpin_routing(pinned):
+    if pinned is None:
+        return
+    (tls_frame, tls_suspended), frame, frame_previous = pinned
+    tls = _routing_tls()
+    tls.frame, tls.suspended = tls_frame, tls_suspended
+    if frame is not None:
+        frame.replaying, frame.cursor, frame.selection_cursor, frame.current = frame_previous
+pass
+
+
 def _tile_gc_flag():
     # Runs must read 'not in a checkpoint recompute'; per-tile pinning raised eager peak on G4.
     return None if _gc_tls() is None else False
 pass
 
 
-def _replay_tile(fn, gc_flag, *args, choice = None, inline = None, span = None):
-    """Forward and recompute must read the same in_gradient_checkpoint_recompute(); else CheckpointError."""
+def _replay_tile(fn, gc_flag, *args, choice = None, inline = None, span = None, routing = None):
+    """Forward and recompute must read the same in_gradient_checkpoint_recompute() and MoE routing frame; else
+    CheckpointError."""
+    pinned = _pin_routing(routing)
     tls = _gc_tls() if gc_flag is not None else None
     previous = getattr(tls, "active", False) if tls is not None else None
     if tls is not None:
@@ -151,6 +197,7 @@ def _replay_tile(fn, gc_flag, *args, choice = None, inline = None, span = None):
         raise
     finally:
         _CURRENT_TILE[0] = tile_previous
+        _unpin_routing(pinned)
         if tls is not None:
             tls.active = previous
         if flag is not None:
