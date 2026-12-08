@@ -1066,6 +1066,14 @@ def _from_kv_blocks_takes_seq_lengths():
         return False
 
 
+def _is_proxy_tracing():
+    try:
+        from torch.fx.experimental.proxy_tensor import get_proxy_mode
+        return get_proxy_mode() is not None
+    except Exception:
+        return False
+
+
 def _starts_at_zero(cache_position):
     # int() syncs: decline under CUDA graph capture, and under tracers like make_fx that raise.
     try:
@@ -1077,7 +1085,7 @@ def _starts_at_zero(cache_position):
 
 
 def _packed_flex_causal_mask(signature, args, kwargs, masking_utils):
-    if signature is None or _is_tracing_masks():
+    if signature is None or _is_tracing_masks() or _is_proxy_tracing():
         return None
     if os.environ.get(_PACKED_FLEX_MASK_ENV, "1") == "0":
         return None
