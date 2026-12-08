@@ -321,6 +321,10 @@ def test_padding_mask_width_is_not_marked_dynamic_on_rocm(rocm, monkeypatch):
     import inspect
     if "q_length" not in inspect.signature(original).parameters:
         pytest.skip("the padding mask_mod patch covers the transformers 5.x mask API only")
+    # The patch also registers its wrapper in the class-level mask registry; monkeypatch only restores the
+    # module attribute, so restore the registry too or later files see a registry / attribute mismatch.
+    mapping = type(masking_utils.ALL_MASK_ATTENTION_FUNCTIONS)._global_mapping
+    monkeypatch.setitem(mapping, "flex_attention", mapping["flex_attention"])
 
     def run(hip):
         monkeypatch.setattr(torch.version, "hip", hip, raising = False)

@@ -16,6 +16,7 @@
 
 import functools
 import inspect
+import os
 
 import pytest
 import torch
@@ -41,6 +42,24 @@ def patched():
 def eager_block_mask(monkeypatch):
     original = flex.create_block_mask
     monkeypatch.setattr(masking_utils, "create_block_mask", lambda *a, **k: original(*a, **{**k, "_compile": False}))
+    # The packed builder only engages while the registry holds masking_utils.flex_attention_mask; a file
+    # sharing this xdist worker may have left another wrapper registered, so establish it here.
+    monkeypatch.setitem(
+        type(masking_utils.ALL_MASK_ATTENTION_FUNCTIONS)._global_mapping, "flex_attention", masking_utils.flex_attention_mask,
+    )
+    monkeypatch.delenv("UNSLOTH_FLEX_PACKED_MASK", raising = False)
+
+
+def _declining_gates():
+    registered = masking_utils.ALL_MASK_ATTENTION_FUNCTIONS["flex_attention"]
+    return {
+        "registry is masking_utils.flex_attention_mask": registered is masking_utils.flex_attention_mask,
+        "create_causal_mask is Unsloth's wrapper": getattr(masking_utils.create_causal_mask, "__qualname__", "").endswith(
+            "return_attention_mask"),
+        "tracing": misc._is_tracing_masks(),
+        "proxy tracing": misc._is_proxy_tracing(),
+        "UNSLOTH_FLEX_PACKED_MASK": os.environ.get(misc._PACKED_FLEX_MASK_ENV),
+    }
 
 
 def _config(implementation = "flex_attention"):
@@ -121,7 +140,7 @@ def test_patched_create_causal_mask_uses_it_for_packed_rows(patched, case):
     position_ids = CASES[case]
     before = misc.PACKED_FLEX_MASK_STATS["built"]
     ours = patched.create_causal_mask(config = _config(), **_kwargs(position_ids))
-    assert misc.PACKED_FLEX_MASK_STATS["built"] == before + 1
+    assert misc.PACKED_FLEX_MASK_STATS["built"] == before + 1, f"packed builder declined: {_declining_gates()}"
     reference = patched._unsloth_original_create_causal_mask(config = _config(), **_kwargs(position_ids))
     _assert_same(ours, reference)
 
