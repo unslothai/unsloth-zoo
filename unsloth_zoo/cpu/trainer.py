@@ -400,8 +400,17 @@ def _compile_worth_it(eager_step_seconds, steps_left, model = None, record = Non
     else:
         saving = min(0.5, float(record["saving"]))
     saved = max(0, steps_left) * eager_step_seconds * saving
-    floor = 1 if _cost_model() else _COMPILE_MIN_STEPS
-    return steps_left >= floor and saved > cost, saved, cost
+    return steps_left >= _compile_min_steps(record) and saved > cost, saved, cost
+
+
+def _compile_min_steps(record = None):
+    """Apple's 7 s default holds on M5 Max only (M1 cold compiles in 16-38 s and saves ~0): without a record or
+    an explicit cost, Apple Silicon keeps the 100-step floor."""
+    if not _cost_model():
+        return _COMPILE_MIN_STEPS
+    if record is None and not _env_set("UNSLOTH_CPU_COMPILE_COST_S") and _apple_silicon():
+        return _COMPILE_MIN_STEPS
+    return 1
 
 
 def _compile_target(model):
@@ -558,7 +567,7 @@ def _install_compile_gate(trainer):
                 self._unhook()
             if worth:
                 return
-            if steps_left < (1 if _cost_model() else _COMPILE_MIN_STEPS):
+            if steps_left < _compile_min_steps(record):
                 print(f"Unsloth (CPU): staying eager: {steps_left} steps left is too short to repay torch.compile. "
                       "UNSLOTH_CPU_COMPILE=1 compiles anyway.")
             elif record is not None and saved <= 0:

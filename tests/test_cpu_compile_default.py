@@ -302,6 +302,27 @@ def test_compile_gate_apple_silicon_cost(monkeypatch, step_s, steps_left, apple,
     assert trainer._compile_worth_it(step_s, steps_left)[0] is False
 
 
+@pytest.mark.parametrize("apple, record, cost_env, kill, expected", [
+    (True, False, None, False, False),    # Apple, nothing measured: the 100-step floor keeps 20 steps eager
+    (True, False, "bad", False, False),   # an unparseable override is no override
+    (True, True, None, False, True),      # a measured record decides
+    (True, False, "1", False, True),      # so does an explicit cost
+    (False, True, None, True, False),     # kill switch: the floor everywhere
+    (False, True, None, False, True),     # off Apple: no floor
+])
+def test_compile_gate_apple_floor_until_measured(monkeypatch, apple, record, cost_env, kill, expected):
+    from unsloth_zoo.cpu import trainer
+    for name in ("UNSLOTH_CPU_COMPILE_COST_MODEL", "UNSLOTH_CPU_COMPILE_COST_S", "UNSLOTH_CPU_COMPILE_SAVING"):
+        monkeypatch.delenv(name, raising = False)
+    if cost_env is not None:
+        monkeypatch.setenv("UNSLOTH_CPU_COMPILE_COST_S", cost_env)
+    if kill:
+        monkeypatch.setenv("UNSLOTH_CPU_COMPILE_COST_MODEL", "0")
+    _host(monkeypatch, apple)
+    record = {"cost_s": 1.0, "cold": False, "saving": 0.07} if record else None
+    assert trainer._compile_worth_it(10.0, 20, record = record)[0] is expected  # 14 s saved beats a 1-7 s cost
+
+
 def test_compile_gate_saving_shrinks_with_width(monkeypatch):
     monkeypatch.delenv("UNSLOTH_CPU_COMPILE_COST_MODEL", raising = False)
     from types import SimpleNamespace
