@@ -2712,6 +2712,14 @@ class _ShortlistHead:
         best, exact = self._candidates(hidden)
         return mx.take_along_axis(best, mx.argmax(exact, axis = -1, keepdims = True), axis = -1).squeeze(-1)
 
+    def vocabulary_argmax(self, hidden: mx.array) -> mx.array:
+        """``argmax(self.logits(hidden))`` without the vocabulary-wide row: lowest id among ties, 0 for an all ``-inf`` row."""
+        best, exact = self._candidates(hidden)
+        ids = best.astype(mx.uint32)
+        top = mx.max(exact, axis = -1, keepdims = True)
+        lowest = mx.min(mx.where((exact == top) | mx.isnan(exact), ids, mx.array(0xFFFFFFFF, mx.uint32)), axis = -1)
+        return mx.where((top == -mx.inf).squeeze(-1), mx.zeros_like(lowest), lowest)
+
     def logits(self, hidden: mx.array) -> mx.array:
         """The table's logits at the candidates and -inf elsewhere, for a head that takes the argmax of its vocabulary head."""
         best, exact = self._candidates(hidden)
@@ -2959,6 +2967,65 @@ class HeadRow:
         return getattr(self.head, "_seed_token", None) is not None or bool(self.tokens)
 
 
+_SHORTLIST_HEAD_CONTRACT = {
+    "mlx_vlm.speculative.drafters.mtp_base": {
+        "AutoregressiveMTPDraftModel._set_seed_from_hidden": "910fcc24485f4661",
+        "AutoregressiveMTPDraftModel.draft_block": "3e8498155f0e7edd",
+    },
+}
+
+
+def _greedy_shortlist(head: nn.Module) -> _ShortlistHead | None:
+    fn = getattr(head, "_lm_head_fn", None)
+    owner = getattr(fn, "__self__", None)
+    return owner if isinstance(owner, _ShortlistHead) and getattr(fn, "__func__", None) is _ShortlistHead.logits else None
+
+
+@functools.cache
+def _shortlist_head_class(cls: type) -> type:
+    pinned = (cls._set_seed_from_hidden, cls.draft_block)
+
+    class _DirectGreedyShortlistHead(cls):
+        def _set_seed_from_hidden(self, hidden: mx.array, sampler, greedy: bool) -> None:
+            if greedy and (cls._set_seed_from_hidden, cls.draft_block) == pinned and (shortlist := _greedy_shortlist(self)) is not None:
+                self._seed_token = shortlist.vocabulary_argmax(hidden)
+                self._seed_hidden = hidden
+                return
+            super()._set_seed_from_hidden(hidden, sampler, greedy)
+
+        def draft_block(self, last_bonus, hidden: mx.array, cache, block_size: int, sampler,
+                        token_dtype: mx.Dtype = mx.int32, greedy: bool = False) -> mx.array:
+            if not greedy or (cls._set_seed_from_hidden, cls.draft_block) != pinned or (shortlist := _greedy_shortlist(self)) is None:
+                return super().draft_block(last_bonus, hidden, cache, block_size, sampler, token_dtype = token_dtype, greedy = greedy)
+            if self._input_embed is None:
+                raise RuntimeError("bind(target_model) must be called before draft_block() so the drafter can use the target embeddings and LM head.")
+            tok = mx.array([[last_bonus]], dtype = token_dtype) if isinstance(last_bonus, int) else last_bonus[:, None].astype(token_dtype)
+            h_prev, tokens, self._round_appended = hidden, [], 0
+            if self._seed_token is not None and self._seed_hidden is not None:
+                tok, h_prev = self._seed_token.astype(token_dtype), self._seed_hidden
+                tokens.append(tok)
+                self._seed_token = self._seed_hidden = None
+            while len(tokens) < block_size - 1:
+                logits_hidden, h_prev = self._forward_tokens(tok, h_prev, token_dtype)
+                self._round_appended += 1
+                tok = shortlist.vocabulary_argmax(logits_hidden)
+                tokens.append(tok)
+            self._draft_round += 1
+            return mx.concatenate(tokens, axis = 1)
+    return _DirectGreedyShortlistHead
+
+
+def _enable_direct_shortlist(head: nn.Module) -> None:
+    from .inference import _resolved_bindings
+
+    if _resolved_bindings(_SHORTLIST_HEAD_CONTRACT) is None:
+        return
+    base = sys.modules["mlx_vlm.speculative.drafters.mtp_base"].AutoregressiveMTPDraftModel
+    cls = type(head)
+    if cls._set_seed_from_hidden is base._set_seed_from_hidden and cls.draft_block is base.draft_block:
+        head.__class__ = _shortlist_head_class(cls)
+
+
 class HeadDrafter:
     """Heads keep draft state on the module, so each reply drafts with its own shallow copy."""
 
@@ -2979,6 +3046,7 @@ class HeadDrafter:
         if self._shortlist is not None:
             self._shortlist.prepare()
             head._lm_head_fn = self._shortlist.logits
+            _enable_direct_shortlist(head)
 
     def start(self, prompt: Sequence[int], hidden: mx.array | None, pending: int) -> tuple[HeadRow, list]:
         head = copy.copy(self.model)
