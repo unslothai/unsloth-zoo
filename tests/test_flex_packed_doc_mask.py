@@ -187,3 +187,11 @@ def test_tile_block_mask_narrow_grid_keeps_from_kv_blocks_q_lists():
     full = torch.zeros_like(visible)
     mask = tile_block_mask(visible, full, lambda b, h, q, k: q >= k, 384, 384, block_size = 128)
     assert mask.q_num_blocks.shape[-1] == 3
+
+
+def test_tile_block_mask_narrow_full_map():
+    from unsloth_zoo.flex_attention.sparse_blocks import tile_block_mask
+    visible = torch.tensor([[True, False], [True, False]])[None, None]
+    full = torch.tensor([[False], [True]])[None, None]
+    mask = tile_block_mask(visible, full, lambda b, h, q, k: q >= k, 256, 256, block_size = 128)
+    assert mask.full_kv_num_blocks.tolist() == [[[0, 1]]]

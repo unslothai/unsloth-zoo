@@ -169,16 +169,22 @@ def _from_kv_blocks_skips_q_blocks():
 def tile_block_mask(any_tiles, all_tiles, mask_mod, q_len, kv_len, block_size = _TILE):
     from torch.nn.attention.flex_attention import BlockMask
     partial = any_tiles & ~all_tiles
-    # Avoids from_kv_blocks' own q transpose (a dense scatter per list), which dominated short builds.
-    kv_num, kv_ids = _pack_ascending(torch.stack((partial, all_tiles)))
     grid = (-(-q_len // block_size), -(-kv_len // block_size))
-    if torch.compiler.is_compiling() or not _from_kv_blocks_skips_q_blocks() or tuple(any_tiles.shape[-2:]) != grid:
+    if (
+        torch.compiler.is_compiling() or not _from_kv_blocks_skips_q_blocks()
+        or partial.shape != all_tiles.shape or tuple(partial.shape[-2:]) != grid
+    ):
+        kv_num, kv_ids = _pack_ascending(partial)
+        full_num, full_ids = _pack_ascending(all_tiles)
         return BlockMask.from_kv_blocks(
-            kv_num[0], kv_ids[0], kv_num[1], kv_ids[1],
+            kv_num, kv_ids, full_num, full_ids,
             BLOCK_SIZE = block_size, mask_mod = mask_mod, seq_lengths = (q_len, kv_len),
         )
+    # Avoids from_kv_blocks' own q transpose (a dense scatter per list), which dominated short builds.
+    both = torch.stack((partial, all_tiles))
+    kv_num, kv_ids = _pack_ascending(both)
     # .contiguous() as in _transpose_ordered: else flex compiles a non-bit-identical dK/dV kernel.
-    q_num, q_ids = _pack_ascending(torch.stack((partial, all_tiles)).transpose(-2, -1).contiguous())
+    q_num, q_ids = _pack_ascending(both.transpose(-2, -1).contiguous())
     mask = BlockMask.from_kv_blocks(
         kv_num[0], kv_ids[0], kv_num[1], kv_ids[1],
         BLOCK_SIZE = block_size, mask_mod = mask_mod, seq_lengths = (q_len, kv_len), compute_q_blocks = False,
