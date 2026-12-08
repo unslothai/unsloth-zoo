@@ -6306,11 +6306,18 @@ def _inkling2_gate_probe(module, gate_up, caps) -> bool:
     hit = _INKLING2_PROBE.get(key)
     if hit is not None:
         return hit
-    if torch.compiler.is_compiling() or (gate_up.is_cuda and torch.cuda.is_current_stream_capturing()):
+    if torch.compiler.is_compiling():
         return False
+    device_ctx = torch.cuda.device(gate_up.device) if gate_up.is_cuda else contextlib.nullcontext()
+    with device_ctx:
+        if gate_up.is_cuda and torch.cuda.is_current_stream_capturing():
+            return False
+    from .utils import unsloth_eager_decode
+
     ok = False
     try:
-        with torch.inference_mode(False), torch.no_grad():
+        # Eager decode: a compiled-cache act_fn runs its eager body, so Inductor's rounding cannot fail the probe.
+        with torch.inference_mode(False), torch.no_grad(), device_ctx, unsloth_eager_decode():
             gen = torch.Generator(device = gate_up.device).manual_seed(1234)
             x = torch.randn(4, 64, device = gate_up.device, generator = gen, dtype = torch.float32) * 8
             special = torch.tensor([caps[0], -caps[0], caps[1], -caps[1], 0.0, -0.0, 60.0, -60.0], device = x.device)
@@ -6320,6 +6327,8 @@ def _inkling2_gate_probe(module, gate_up, caps) -> bool:
             got = module._apply_gate(x)
             want = _MOE_FUSED_SWIGLU.moe_swiglu_reference(x, _MOE_FUSED_SWIGLU.ACT_INKLING_SOFTCAP, False, *caps)
             ok = _MOE_FUSED_SWIGLU._bits_equal(got, want)
+    except torch.cuda.OutOfMemoryError:
+        raise
     except Exception:
         ok = False
     _INKLING2_PROBE[key] = ok

@@ -253,10 +253,10 @@ def test_disabled_env_keeps_the_eager_activation(monkeypatch):
 _CACHE_MODULE = '''
 import torch
 from torch import nn
-from unsloth_zoo.temporary_patches.utils import torch_compiler_disable_unless_decode
+from unsloth_zoo.temporary_patches.utils import torch_compiler_disable_unless_decode, torch_compile_with_fallback
 
 
-@torch_compiler_disable_unless_decode
+{softcap_decorator}
 def Inkling2LoopSoftcap_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
     return torch.tanh(hidden_states / self.softcap) * self.softcap
 
@@ -288,11 +288,11 @@ class Inkling2LoopSoftcappedSwiGLU(nn.Module):
 '''
 
 
-def _cache_module(tmp_path, name, tweak = ""):
+def _cache_module(tmp_path, name, tweak = "", softcap_decorator = "@torch_compiler_disable_unless_decode"):
     import importlib.util
 
     path = tmp_path / f"{name}.py"
-    path.write_text(_CACHE_MODULE.replace("{tweak}", tweak))
+    path.write_text(_CACHE_MODULE.replace("{tweak}", tweak).replace("{softcap_decorator}", softcap_decorator))
     spec = importlib.util.spec_from_file_location(name, path)
     module = importlib.util.module_from_spec(spec)
     import sys
@@ -312,3 +312,23 @@ def test_compiled_cache_copy_is_recognised_only_when_unchanged(tmp_path, tweak, 
     if routed:
         x = _gate_up(torch.float32)
         assert _bits_equal(experts._apply_gate(x), sw.moe_swiglu_reference(x, sw.ACT_INKLING_SOFTCAP, False, GATE_CAP, UP_CAP))
+
+
+def test_gate_probe_runs_a_compiled_cache_act_fn_eagerly(tmp_path):
+    # The cache wraps act_fn pieces in torch.compile: the probe must compare their eager body, without compiling.
+    module = _cache_module(
+        tmp_path, "unsloth_compiled_module_inkling2_loop_test_compiled",
+        softcap_decorator = "@torch_compile_with_fallback(fullgraph = True, dynamic = True)",
+    )
+    experts = _experts(True)
+    experts.act_fn = module.Inkling2LoopSoftcappedSwiGLU(GATE_CAP, UP_CAP)
+    caps = moe_utils._inkling2_softcap_caps(experts)
+    assert caps == (GATE_CAP, UP_CAP)
+    torch._dynamo.reset()
+    frames = torch._dynamo.utils.counters["stats"]["unique_graphs"]
+    moe_utils._INKLING2_PROBE.clear()
+    try:
+        assert moe_utils._inkling2_gate_probe(experts, _gate_up(torch.float32), caps)
+    finally:
+        moe_utils._INKLING2_PROBE.clear()
+    assert torch._dynamo.utils.counters["stats"]["unique_graphs"] == frames
