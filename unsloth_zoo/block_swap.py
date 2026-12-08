@@ -3613,6 +3613,37 @@ def _flash_attention_backward(device = None):
         return False
 
 
+def _config_get(config, name, default = None):
+    """Copy of unsloth_zoo.utils._config_get (this module loads standalone). getattr, but a per-layer attribute of a
+    heterogeneous config (Gemma-4 head_dim) gives its largest layer's value: transformers >= 5.15 raises on the
+    global read, or returns one layer's value under allow_global_per_layer_attribute_access."""
+    try:
+        value, per_layer = getattr(config, name), False
+    except AttributeError:
+        value, per_layer = None, False
+    except Exception:
+        value, per_layer = None, True
+    if not per_layer:
+        try:
+            per_layer = name in (getattr(config, "per_layer_attributes", None) or ())
+        except Exception:
+            per_layer = False
+    values = []
+    if per_layer:
+        try:
+            layers = getattr(config, "per_layer_config", None)
+            layers = list(layers) if layers is not None else []
+            values = [v for v in (getattr(layer, name, None) for layer in layers) if v is not None]
+        except Exception:
+            values = []
+    if not values and value is not None:   # the global value only when no layer gives one
+        values = [value]
+    try:
+        return max(values) if values else default
+    except Exception:
+        return default if value is None else value
+
+
 # Same table as unsloth's _residual_width.py. Unlisted families count hc_mult / hc_count only beside another
 # hyper-connection field: a lone hc_count may mean something else.
 _STREAM_FAMILIES = (("qwen4", "hc_count"), ("deepseek_v41", "hc_mult"), ("glm5_next", "hc_mult"))
@@ -3648,8 +3679,10 @@ def estimate_training_reserve_bytes(config, seq_len, batch_size = 1, extra_bytes
     if flash_attention is None:
         flash_attention = _flash_attention_backward(device)
     if flash_attention:
-        heads = getattr(text, "num_attention_heads", None) or 0
-        head_dim = getattr(text, "head_dim", None) or (int(hidden) // heads if heads else 0)
+        heads = _config_get(text, "num_attention_heads") or 0
+        head_dim = _config_get(text, "head_dim") or (int(hidden) // heads if heads else 0)
+        # Gemma-4 full-attention layers before transformers 5.15, where the global head_dim is the sliding one.
+        head_dim = max(int(head_dim), int(_config_get(text, "global_head_dim") or 0))
         activations += tokens * int(heads) * int(head_dim) * _FLASH_BACKWARD_BYTES_PER_QUERY_CHANNEL
     logits = min(tokens, int(logit_rows)) * int(vocab) * 4
     base = max(activations, logits) + int(extra_bytes)

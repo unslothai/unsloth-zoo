@@ -61,7 +61,7 @@ import inspect
 import textwrap
 import types
 from functools import partial
-from .utils import _get_dtype, get_quant_type, Version
+from .utils import _get_dtype, get_quant_type, Version, _config_get
 from ._gc_passes import collect_garbage
 from .empty_model import *
 from .vllm_qwen4_exp import (
@@ -4658,24 +4658,6 @@ def vllm_weights_memory_usage(config, load_in_4bit = False, load_in_8bit = False
 pass
 
 
-def _config_get(config, name, default = None):
-    """getattr; a per-layer (Gemma-4) attribute raising AmbiguousGlobalPerLayerAttributeError gives its max."""
-    try:
-        value = getattr(config, name)
-    except AttributeError:
-        return default
-    except Exception:
-        try:
-            per_layer = getattr(config, "per_layer_config", None)
-            per_layer = list(per_layer) if per_layer is not None else []
-            values = [v for v in (getattr(layer, name, None) for layer in per_layer) if v is not None]
-        except Exception:
-            values = []
-        return max(values) if values else default
-    return default if value is None else value
-pass
-
-
 def vision_max_num_seqs(
     approx_max_num_seqs,
     max_num_seqs,
@@ -5135,17 +5117,22 @@ def _vllm_flashinfer_head_size_ok(config) -> bool:
         return False  # MLA: vLLM sizes the cache from kv_lora_rank + qk_rope_head_dim
     sizes = set()
     # Same order as vLLM 0.11.2 ModelConfig.get_head_size: head_dim, hidden_size_per_head (PLaMo2), then the division.
-    head_dim = getattr(text_config, "head_dim", None) or getattr(text_config, "hidden_size_per_head", None)
+    head_dim = _config_get(text_config, "head_dim") or getattr(text_config, "hidden_size_per_head", None)
     if getattr(text_config, "model_type", None) == "zamba2":
         head_dim = getattr(text_config, "attention_head_dim", None) or head_dim
     if not head_dim:
         hidden = getattr(text_config, "hidden_size", None)
-        heads = getattr(text_config, "num_attention_heads", None)
+        heads = _config_get(text_config, "num_attention_heads")
         if not hidden or not heads:
             return False
         head_dim = hidden // heads
     sizes.add(head_dim)
-    global_head_dim = getattr(text_config, "global_head_dim", None)  # Gemma-4 full-attention layers
+    try:  # _config_get keeps only the largest per-layer value; every layer's head size must fit
+        per_layer = getattr(text_config, "per_layer_config", None)
+        sizes.update(v for v in (getattr(layer, "head_dim", None) for layer in (list(per_layer) if per_layer is not None else ())) if v)
+    except Exception:
+        pass
+    global_head_dim = _config_get(text_config, "global_head_dim")  # Gemma-4 full-attention layers
     if global_head_dim:
         sizes.add(global_head_dim)
     return all(isinstance(x, int) and x in _VLLM_FLASHINFER_HEAD_SIZES for x in sizes)
