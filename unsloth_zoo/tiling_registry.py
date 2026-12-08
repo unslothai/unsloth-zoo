@@ -599,18 +599,29 @@ def _realize_float_attrs(module, state):
 pass
 
 
-# torch < 2.8 never makes module float attributes SymFloats, so reading them there only adds value guards.
-_TORCH_SYMBOLIC_FLOAT_ATTRS = tuple(int(v) for v in re.findall(r"\d+", torch.__version__)[:2]) >= (2, 8)
+# torch >= 2.8 makes a float attribute a SymFloat only when the compile can make it dynamic (dynamic=True, or
+# dynamic=None once it changed). Before 2.8 any float that changed between calls becomes one, whatever `dynamic` is.
+_TORCH_FLOAT_DYNAMIC_FOLLOWS_CONFIG = tuple(int(v) for v in re.findall(r"\d+", torch.__version__)[:2]) >= (2, 8)
 
 
+@torch._dynamo.assume_constant_result
 def _floats_may_be_symbolic():
     """Only grad-enabled tiles are checkpointed, and only a compile that can make floats dynamic creates SymFloats.
-    Elsewhere reading every collected float would only add guards (dynamic=False recompiles on an unused one)."""
-    if not _TORCH_SYMBOLIC_FLOAT_ATTRS or not torch.is_grad_enabled():
+    Elsewhere reading every collected float would only add guards (dynamic=False recompiles on an unused one).
+    Dynamo calls this at trace time and keeps the result as a constant: tracing the config reads instead adds
+    dozens of guards per compiled block, and torch < 2.8 cannot trace them at all. Grad mode is guarded anyway, and
+    a config change only matters once a float changes, which recompiles and asks again."""
+    if not torch.is_grad_enabled():
         return False
     config = torch._dynamo.config
     if getattr(config, "specialize_float", False):
         return False
+    # Dynamo specializes every float while Inductor cudagraphs are on.
+    inductor_config = getattr(getattr(torch, "_inductor", None), "config", None)
+    if getattr(getattr(inductor_config, "triton", None), "cudagraphs", False):
+        return False
+    if not _TORCH_FLOAT_DYNAMIC_FOLLOWS_CONFIG:
+        return True
     return not (config.assume_static_by_default and not config.automatic_dynamic_shapes)
 pass
 
