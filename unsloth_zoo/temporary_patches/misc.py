@@ -1112,7 +1112,7 @@ def _packed_flex_causal_mask(signature, args, kwargs, masking_utils):
         return None
     batch_size, q_length = embeds.shape[0], embeds.shape[1]
     if (
-        position_ids.ndim != 2 or position_ids.is_floating_point() or position_ids.shape[-1] != q_length
+        position_ids.ndim != 2 or position_ids.dtype not in (torch.int32, torch.int64) or position_ids.shape[-1] != q_length
         or position_ids.shape[0] not in (1, batch_size) or q_length < 1
     ):
         return None
