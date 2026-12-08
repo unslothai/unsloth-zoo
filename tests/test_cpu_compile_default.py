@@ -395,8 +395,12 @@ def test_compile_gate_record_round_trip(monkeypatch, tmp_path):
     assert trainer._compile_key(model, 512, 1) != trainer._compile_key(model, 512, 2)
     assert trainer._compile_key(model, 512, 1, "bf16") != trainer._compile_key(model, 512, 1)
     monkeypatch.setenv("UNSLOTH_CPU_COMPILE_DYNAMIC", "0")
-    assert trainer._compile_key(model, 512) != key
+    assert trainer._compile_record_path() is None  # static shapes recompile per length: nothing to predict
     monkeypatch.delenv("UNSLOTH_CPU_COMPILE_DYNAMIC")
+    attention = model.config._attn_implementation
+    model.config._attn_implementation = "sdpa" if attention == "eager" else "eager"
+    assert trainer._compile_key(model, 512) != key
+    model.config._attn_implementation = attention
     frozen = _tiny(transformers.LlamaForCausalLM, transformers.LlamaConfig)
     next(frozen.parameters()).requires_grad_(False)  # another adapter rank / target set trains other weights
     assert trainer._compile_key(frozen, 512) != key

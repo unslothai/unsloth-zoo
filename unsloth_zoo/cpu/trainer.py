@@ -302,6 +302,8 @@ def _compile_record_path():
         import torch._inductor.config as inductor_config
         if not getattr(inductor_config, "fx_graph_cache", False) or getattr(inductor_config, "force_disable_caches", False):
             return None
+        if os.environ.get("UNSLOTH_CPU_COMPILE_DYNAMIC", "1") != "1":
+            return None  # static shapes: every new batch length compiles, a record cannot predict that
         try:
             from torch._inductor.runtime.cache_dir_utils import cache_dir
         except ImportError:
@@ -332,7 +334,7 @@ def _compile_key(model, seq_len = None, batch = None, autocast = None, layout = 
             _is_activation_checkpointing(model)
     except Exception:
         checkpointed = None
-    parts += [dtype, checkpointed, layout, autocast, os.environ.get("UNSLOTH_CPU_COMPILE_DYNAMIC", "1"), trainable, seq_len, batch, torch.__version__, sys.platform, platform.machine(), torch.get_num_threads()]
+    parts += [dtype, checkpointed, layout, autocast, getattr(text, "_attn_implementation", None), trainable, seq_len, batch, torch.__version__, sys.platform, platform.machine(), torch.get_num_threads()]
     return "|".join(str(part) for part in parts)
 
 
@@ -501,7 +503,7 @@ def _install_compile_gate(trainer):
             if self.steps is not None:
                 self._measure(seconds, _graph_count() > self.graphs)
                 return
-            if self.seen < 2 or not vars(target).get("_unsloth_cpu_compile_pending", False):
+            if (self.seen if _cost_model() else state.global_step) < 2 or not vars(target).get("_unsloth_cpu_compile_pending", False):
                 return
             # The fastest timed eager step: noise only makes the saving look smaller, never larger.
             self.eager.append(seconds)
