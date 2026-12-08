@@ -1679,6 +1679,7 @@ _QWEN4_DECODE_CONTRACT = {
         "Qwen4ExpRMSNorm": None,
         "Qwen4ExpBatchInvariantForward._hyper_connection": "0b22ede797c90e60",
         "Qwen4ExpBatchInvariantForward._inject": "e05cbb2d38af4834",
+        "_qwen4_inject": "c10145b754c19ce1",
         "Qwen4ExpRMSNorm.__call__": "b47a270c1b0eade5",
     },
     "mlx_vlm.models.qwen3_5.speculative_verifier": {
@@ -2419,8 +2420,38 @@ def _qwen4_decode_plan(language, module, fold = False):
 _QWEN4_LAST_INJECT = local()
 
 
+@functools.cache
+def _qwen4_inject_kernel():
+    return mx.fast.metal_kernel(
+        name = "unsloth_qwen4_residual_inject", input_names = ["branch", "hyper", "weights"], output_names = ["out"],
+        compile_options = {"math_mode": "safe"}, source = """
+        #pragma clang fp contract(off) reassociate(off)
+        const uint col = thread_position_in_grid.x;
+        const uint stream = thread_position_in_grid.y;
+        const uint row = thread_position_in_grid.z;
+        const uint idx = (row * STREAMS + stream) * D + col;
+        const T scaled = T(branch[row * D + col] * weights[row * STREAMS + stream]);
+        out[idx] = T(hyper[idx] + scaled);
+    """)
+
+
 def _qwen4_decode_inject(forward, branch, hyper_input, injection_weights):
-    out = type(forward)._inject(branch, hyper_input, injection_weights)
+    if (getattr(_VERIFY_STATE, "lane", False) and branch.ndim == hyper_input.ndim == injection_weights.ndim == 3
+            and branch.shape[0] == 1 and 2 <= branch.shape[1] <= _VERIFY_FUSED_ROWS
+            and branch.shape[-1] > 0 and injection_weights.shape[-1] > 0
+            and branch.dtype == hyper_input.dtype == injection_weights.dtype == mx.bfloat16
+            and branch.shape[:2] == hyper_input.shape[:2] == injection_weights.shape[:2]
+            and branch.shape[-1] * injection_weights.shape[-1] == hyper_input.shape[-1]
+            and mx.default_device() == mx.gpu):
+        _, rows, width = branch.shape
+        streams = injection_weights.shape[-1]
+        out = _qwen4_inject_kernel()(
+            inputs = [branch, hyper_input, injection_weights],
+            template = [("T", branch.dtype), ("D", width), ("STREAMS", streams)],
+            grid = (width, streams, rows), threadgroup = (min(128, width), 1, 1),
+            output_shapes = [hyper_input.shape], output_dtypes = [hyper_input.dtype])[0]
+    else:
+        out = type(forward)._inject(branch, hyper_input, injection_weights)
     _QWEN4_LAST_INJECT.slot = (out, branch, hyper_input, injection_weights)
     return out
 

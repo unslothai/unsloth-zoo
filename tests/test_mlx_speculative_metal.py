@@ -4896,3 +4896,16 @@ def test_fast_verify_resident_ple_dequantizes_the_selected_shard_rows(qwen4, mon
         monkeypatch.setattr(I._VERIFY_STATE, "lane", True, raising = False)
         assert _bits(table(rows), expected) and _bits(table(rows[:, ::-1]), expected[:, ::-1])
         assert compiled.call_count == 2
+
+
+def test_fast_verify_residual_inject_keeps_the_rounded_product_and_pending_inputs(monkeypatch):
+    import mlx_vlm.models.qwen4_exp.language as language
+    from unsloth_zoo.mlx import inference as I
+    branch, hidden, weights = (mx.random.normal(shape, key = mx.random.key(seed)).astype(mx.bfloat16) for seed, shape in enumerate(((1, 4, 32), (1, 4, 128), (1, 4, 4))))
+    monkeypatch.setattr(I, "_qwen4_inject_kernel", fused := Mock(wraps = I._qwen4_inject_kernel))
+    monkeypatch.setattr(I._QWEN4_LAST_INJECT, "slot", None, raising = False)
+    monkeypatch.setattr(I._VERIFY_STATE, "lane", True, raising = False)
+    assert _bits(output := I._qwen4_decode_inject(language._QWEN4_BATCH_INVARIANT_FORWARD, branch, hidden, weights), language._qwen4_inject(branch, hidden, weights)) and fused.call_count == 1
+    assert all(a is b for a, b in zip(I._qwen4_pending_inject(output), (branch, hidden, weights))) and I._resolved_bindings(I._QWEN4_DECODE_CONTRACT, report = False) is not None
+    monkeypatch.setattr(language, "_qwen4_inject", lambda *args: args[1])
+    assert I._resolved_bindings(I._QWEN4_DECODE_CONTRACT, report = False) is None
