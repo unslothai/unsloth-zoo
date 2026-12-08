@@ -387,6 +387,10 @@ def _auto_cpu_gradient_checkpointing(model, training_args, custom_loss = False):
     True / False from the user, or UNSLOTH_CPU_AUTO_GC=0, keep theirs."""
     if not isinstance(model, torch.nn.Module) or not _args_checkpointing(training_args):
         return None
+    # Each trainer decides partial checkpointing for its own lengths.
+    restore_partial_checkpointing(model)
+    if (getattr(training_args, "gradient_checkpointing_kwargs", None) or {}).get("selective"):
+        return None  # TRL's selective checkpointing wraps every layer and needs gradient_checkpointing kept on
     choice = getattr(model, "_unsloth_cpu_gradient_checkpointing", None)
     if choice is False:
         # TRL's SFTConfig turns checkpointing on by default, which would override use_gradient_checkpointing = False.
@@ -443,6 +447,27 @@ def _checkpointed_decoder_layers(model, count):
     if len(found) != count or not all(getattr(module, "gradient_checkpointing", False) for module in found):
         return None
     return found
+
+
+def restore_partial_checkpointing(model):
+    """Checkpoint again the decoder layers a previous partial selection left out (see below)."""
+    span = getattr(model, "_unsloth_cpu_partial_checkpointing", None)
+    if span is None:
+        return
+    try:
+        del model._unsloth_cpu_partial_checkpointing
+    except AttributeError:
+        pass
+    if not _is_activation_checkpointing(model):
+        return
+    try:
+        from transformers.modeling_layers import GradientCheckpointingLayer
+    except Exception:
+        return
+    found = [module for module in model.modules() if isinstance(module, GradientCheckpointingLayer)]
+    if len(found) == span[1]:
+        for module in found[span[0]:]:
+            module.gradient_checkpointing = True
 
 
 def _partial_cpu_gradient_checkpointing(model, training_args, estimate, budget):
