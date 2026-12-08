@@ -492,7 +492,7 @@ class _FusedSwiGLU(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad):
         (gate_up,) = ctx.saved_tensors
-        if torch.is_grad_enabled() or _functorch_active():  # create_graph / batched grads: PyTorch replay
+        if torch.is_grad_enabled() or _functorch_active(grad):  # create_graph / batched grads: PyTorch replay
             d = moe_swiglu_backward_reference(grad, gate_up, *ctx.cfg)
         else:
             d = _bwd_impl(grad, gate_up, *ctx.cfg)
@@ -550,10 +550,13 @@ def _register_ops():
 _FUSED_SWIGLU_OP = _register_ops() if triton is not None else None
 
 
-def _functorch_active():
-    # is_grads_batched vmaps backward: Triton cannot take a BatchedTensor's pointer.
+def _functorch_active(grad = None):
+    # torch.func transforms, or is_grads_batched's legacy BatchedTensor: Triton cannot take its pointer.
     active = getattr(torch._C, "_are_functorch_transforms_active", None)
-    return active is not None and active()
+    if active is not None and active():
+        return True
+    legacy = getattr(torch._C._functorch, "is_legacy_batchedtensor", None)
+    return grad is not None and legacy is not None and legacy(grad)
 
 
 def _bits_equal(a, b):

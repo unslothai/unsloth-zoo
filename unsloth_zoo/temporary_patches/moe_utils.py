@@ -6209,12 +6209,16 @@ def _transformers_inkling2_class(class_name):
 
 
 def _defined_in_class_module(klass, func) -> bool:
-    """func (and every wrapper layer around it) comes from klass's own file, or from torch / unsloth_zoo decorators."""
+    """func (and every wrapper layer around it) comes from klass's own file, or from torch.compile / unsloth_zoo."""
     module_file = getattr(sys.modules.get(klass.__module__), "__file__", None)
     if not module_file:
         return False
     module_file = os.path.realpath(module_file)
-    trusted = tuple(os.path.dirname(os.path.realpath(m.__file__)) + os.sep for m in (torch, sys.modules["unsloth_zoo"]))
+    # Only torch.compile's frame wrapper and Unsloth's decorators: a grad-mode decorator would change gradients.
+    trusted = (
+        os.path.join(os.path.dirname(os.path.realpath(torch.__file__)), "_dynamo") + os.sep,
+        os.path.dirname(os.path.realpath(sys.modules["unsloth_zoo"].__file__)) + os.sep,
+    )
     for _ in range(10):
         code = getattr(func, "__code__", None)
         if code is None:

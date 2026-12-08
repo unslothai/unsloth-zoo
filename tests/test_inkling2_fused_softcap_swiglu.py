@@ -427,6 +427,29 @@ def test_batched_grads_take_the_reference_backward():
     torch.func.grad(f)(torch.ones(2))
     assert seen == [True] and not sw._functorch_active()
 
+    class Probe(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, x):
+            return x * 2
+
+        @staticmethod
+        def backward(ctx, grad):
+            seen.append(sw._functorch_active(grad))
+            return grad * 2
+
+    x = torch.ones(2, requires_grad = True)
+    torch.autograd.grad(Probe.apply(x), x, torch.ones(3, 2), is_grads_batched = True)
+    assert seen[-1] is True
+
+
+def test_grad_mode_decorated_override_is_declined(monkeypatch):
+    from transformers.models.inkling2_loop.modeling_inkling2_loop import Inkling2LoopSoftcap
+
+    experts = _experts(True)
+    assert moe_utils._inkling2_softcap_caps(experts) == (GATE_CAP, UP_CAP)
+    monkeypatch.setattr(Inkling2LoopSoftcap, "forward", torch.no_grad()(Inkling2LoopSoftcap.forward))
+    assert moe_utils._inkling2_softcap_caps(experts) is None
+
 
 @cuda
 def test_is_grads_batched_keeps_fusion_enabled():
