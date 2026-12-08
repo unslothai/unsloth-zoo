@@ -378,6 +378,10 @@ def test_compile_gate_record_round_trip(monkeypatch, tmp_path):
     key = trainer._compile_key(model, 512)
     assert key != trainer._compile_key(model, 1024) and key != trainer._compile_key(other, 512)
     assert trainer._compile_key(model, 512, 1) != trainer._compile_key(model, 512, 2)
+    assert trainer._compile_key(model, 512, 1, "bf16") != trainer._compile_key(model, 512, 1)
+    monkeypatch.setenv("UNSLOTH_CPU_COMPILE_DYNAMIC", "0")
+    assert trainer._compile_key(model, 512) != key
+    monkeypatch.delenv("UNSLOTH_CPU_COMPILE_DYNAMIC")
     frozen = _tiny(transformers.LlamaForCausalLM, transformers.LlamaConfig)
     next(frozen.parameters()).requires_grad_(False)  # another adapter rank / target set trains other weights
     assert trainer._compile_key(frozen, 512) != key

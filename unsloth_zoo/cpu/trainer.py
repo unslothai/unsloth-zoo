@@ -302,7 +302,7 @@ def _compile_record_path():
         return None
 
 
-def _compile_key(model, seq_len = None, batch = None):
+def _compile_key(model, seq_len = None, batch = None, autocast = None):
     """Same model shape, adapters, dtype, batch shape, torch and host: the cached kernels a compile would reuse."""
     import platform
     import sys
@@ -318,7 +318,7 @@ def _compile_key(model, seq_len = None, batch = None):
         trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)  # LoRA rank and targets
     except Exception:
         trainable = None
-    parts += [str(dtype), trainable, seq_len, batch, torch.__version__, sys.platform, platform.machine(), torch.get_num_threads()]
+    parts += [str(dtype), autocast, os.environ.get("UNSLOTH_CPU_COMPILE_DYNAMIC", "1"), trainable, seq_len, batch, torch.__version__, sys.platform, platform.machine(), torch.get_num_threads()]
     return "|".join(str(part) for part in parts)
 
 
@@ -421,6 +421,7 @@ def _install_compile_gate(trainer):
     seq_len = getattr(args, "max_length", None) or getattr(args, "max_seq_length", None) or \
         getattr(target, "max_seq_length", None)
     batch = getattr(args, "per_device_train_batch_size", None)
+    autocast = "bf16" if getattr(args, "bf16", False) else "fp16" if getattr(args, "fp16", False) else None
     decide_step = _COMPILE_DECIDE_STEP if _cost_model() else 2
 
     class _UnslothCPUCompileGate(TrainerCallback):
@@ -468,7 +469,7 @@ def _install_compile_gate(trainer):
             steps_left = (state.max_steps or 0) - state.global_step
             record = None
             if _cost_model():
-                self.path, self.key = _compile_record_path(), _compile_key(target, seq_len, batch)
+                self.path, self.key = _compile_record_path(), _compile_key(target, seq_len, batch, autocast)
                 record = _read_compile_record(self.path, self.key)
                 self.cold = record is None
             worth, saved, cost = _compile_worth_it(seconds, steps_left, target, record)
