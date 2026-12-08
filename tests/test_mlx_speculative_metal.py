@@ -2490,7 +2490,7 @@ def test_qwen4_decode_steps_run_gated_delta_on_the_fused_block_bit_for_bit(qwen4
 
 def test_exact_verify_class_cache_tracks_late_imports_and_contract_patches(qwen4, monkeypatch):
     import sys
-    from mlx_vlm.models.cache import make_prompt_cache
+    from mlx_vlm.models.cache import ArraysCache, make_prompt_cache
     from mlx_vlm.models.qwen3_5 import speculative_verifier as q35_verifier
     from mlx_vlm.models.qwen4_exp import language as q4_lang
     from unsloth_zoo.mlx import inference
@@ -2567,6 +2567,13 @@ def test_exact_verify_class_cache_tracks_late_imports_and_contract_patches(qwen4
         patch.setattr(q35_verifier, "hasattr", hasattr, raising = False)  # a global the taped gated delta reads
         with inference.exact_batch_invariant_decode(model):
             assert type(q4_lang._QWEN4_BATCH_INVARIANT_FORWARD) is not plain
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ArraysCache, "record_speculative_window", lambda *args: None)
+        with inference.exact_batch_invariant_decode(model):
+            patched = type(q4_lang._QWEN4_BATCH_INVARIANT_FORWARD)
+    with inference.exact_batch_invariant_decode(model):
+        assert type(q4_lang._QWEN4_BATCH_INVARIANT_FORWARD) is not patched
 
 
 @pytest.mark.parametrize("parts", [4, 128, 129])  # releases split in 128, where most heads span the nine shards that fit
@@ -4750,3 +4757,25 @@ def test_deferred_gdn_replay_skips_eager_graph_and_preserves_abort_and_zero_comm
         t_rot._rotating = {0: SimpleNamespace(validate = lambda _: None, commit = lambda *_: None)}; fast_res.clear(); replay_calls.clear()
         t_rot.commit([2])
         assert fast_res == [False] and replay_calls == [[2]]
+
+
+def test_fused_gdn_reads_split_windows():
+    from unsloth_zoo.mlx import inference
+
+    rows, taps, heads, dim = 5, 4, 2, 128
+    key_heads = 1
+    channels = (2 * key_heads + heads) * dim
+    mx.random.seed(1406)
+    prefix, current = (mx.random.normal((1, n, channels)).astype(mx.bfloat16) for n in (taps - 1, rows))
+    weight = mx.random.normal((channels, taps)).astype(mx.bfloat16)
+    z = mx.random.normal((1, rows, heads, dim)).astype(mx.bfloat16)
+    a, b = (mx.random.normal((1, rows, heads)).astype(mx.bfloat16) for _ in range(2))
+    a_log, dt = mx.zeros((heads,), mx.float32), mx.zeros((heads,), mx.bfloat16)
+    norm, state = mx.ones((dim,), mx.bfloat16), mx.zeros((1, heads, dim, dim), mx.float32)
+    for inputs in (current, current[:, ::-1]):
+        joined = mx.concatenate((prefix, inputs), axis = 1)
+        window = inference._GDNConvWindow(prefix, inputs)
+        args = (weight, a, b, a_log, dt, z, norm, 1e-6, 1e-6, state, key_heads)
+        reference = inference._verify_gdn_block(joined, *args)
+        split = inference._verify_gdn_block(window, *args)
+        assert all(mx.array_equal(x, y).item() for x, y in zip(reference, split, strict = True))
