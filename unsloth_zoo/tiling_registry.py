@@ -599,10 +599,14 @@ def _realize_float_attrs(module, state):
 pass
 
 
+# torch < 2.8 never makes module float attributes SymFloats, so reading them there only adds value guards.
+_TORCH_SYMBOLIC_FLOAT_ATTRS = tuple(int(v) for v in re.findall(r"\d+", torch.__version__)[:2]) >= (2, 8)
+
+
 def _floats_may_be_symbolic():
     """Only grad-enabled tiles are checkpointed, and only a compile that can make floats dynamic creates SymFloats.
     Elsewhere reading every collected float would only add guards (dynamic=False recompiles on an unused one)."""
-    if not torch.is_grad_enabled():
+    if not _TORCH_SYMBOLIC_FLOAT_ATTRS or not torch.is_grad_enabled():
         return False
     config = torch._dynamo.config
     if getattr(config, "specialize_float", False):
