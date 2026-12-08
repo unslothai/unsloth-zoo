@@ -858,22 +858,37 @@ _DECODE_STEP_SOURCE = """
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // mx.fast.rms_norm without a weight (rms_single_row), then the scalar head scale.
+    // Q/K head norm: L2 norm (qwen4_exp) or mx.fast.rms_norm without a weight, then the scalar head scale.
     if (sg < 2) {
         threadgroup T* x = sg == 0 ? qs : ks;
-        T scale = sg == 0 ? q_scale[0] : k_scale[0];
-        float thread_x[4];
-        float acc = 0;
-        for (int i = 0; i < 4; i++) {
-            thread_x[i] = x[lane * 4 + i];
-            acc += thread_x[i] * thread_x[i];
-        }
-        acc = simd_sum(acc);
-        acc = simd_sum(lane == 0 ? acc : 0.0f);
-        float inv = metal::precise::rsqrt(acc / Dk + qk_eps[0]);
-        for (int i = 0; i < 4; i++) {
-            T normed = static_cast<T>(1) * static_cast<T>(thread_x[i] * inv);
-            x[lane * 4 + i] = Multiply()(scale, normed);
+        if (QK_L2) {
+            T vals[4];
+            T total = static_cast<T>(0);
+            for (int i = 0; i < 4; i++) {
+                vals[i] = x[lane * 4 + i];
+                total = Add()(Square()(vals[i]), total);
+            }
+            total = simd_sum(total);
+            T inv = Rsqrt()(Add()(total, static_cast<T>(qk_eps[0])));
+            for (int i = 0; i < 4; i++) {
+                T normed = Multiply()(vals[i], inv);
+                x[lane * 4 + i] = sg == 0 ? Multiply()(normed, q_scale[0]) : normed;
+            }
+        } else {
+            T scale = sg == 0 ? q_scale[0] : k_scale[0];
+            float thread_x[4];
+            float acc = 0;
+            for (int i = 0; i < 4; i++) {
+                thread_x[i] = x[lane * 4 + i];
+                acc += thread_x[i] * thread_x[i];
+            }
+            acc = simd_sum(acc);
+            acc = simd_sum(lane == 0 ? acc : 0.0f);
+            float inv = metal::precise::rsqrt(acc / Dk + qk_eps[0]);
+            for (int i = 0; i < 4; i++) {
+                T normed = static_cast<T>(1) * static_cast<T>(thread_x[i] * inv);
+                x[lane * 4 + i] = Multiply()(scale, normed);
+            }
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -931,8 +946,8 @@ _DECODE_STEP_SOURCE = """
     for (uint d = tid; d < Dv; d += NT) {
         T normed = norm_weight[d] * static_cast<T>(static_cast<float>(ys[d]) * inv_norm[0]);
         float zf = static_cast<float>(z[n * Dv + d]);
-        float silu = Multiply()(zf, Sigmoid()(zf));
-        y[n * Dv + d] = static_cast<T>(Multiply()(silu, static_cast<float>(normed)));
+        float gate = SIGMOID_GATE ? Sigmoid()(zf) : Multiply()(zf, Sigmoid()(zf));
+        y[n * Dv + d] = static_cast<T>(Multiply()(gate, static_cast<float>(normed)));
     }
 """
 # Simdgroups per value head; each carries Dv / 16 state rows. Layers run one after another in a decode step, so
@@ -965,15 +980,19 @@ def _decode_step_scalars(head_dim, dtype, qk_eps, eps):
     return scalars
 
 
-def _decode_step(conv_state, qkv, weight, a, b, A_log, dt_bias, z, norm_weight, qk_eps, eps, state, key_heads):
+def _decode_step(conv_state, qkv, weight, a, b, A_log, dt_bias, z, norm_weight, qk_eps, eps, state, key_heads,
+                 l2 = False, sigmoid = False):
     B, value_heads, Dv, Dk = state.shape
     dtype = qkv.dtype
     q_scale, k_scale, qk_norm_eps, norm_eps = _decode_step_scalars(Dk, dtype, qk_eps, eps)
+    if l2:
+        q_scale = k_scale
     return _decode_step_kernel()(
         inputs = [conv_state, qkv, weight, a, b, A_log, dt_bias, z, norm_weight, q_scale, k_scale, qk_norm_eps,
                   norm_eps, state],
         template = [("T", dtype), ("PT", a.dtype if a.dtype == dt_bias.dtype else mx.float32), ("K", weight.shape[0]),
-                    ("Hk", key_heads), ("Hv", value_heads), ("Dk", Dk), ("Dv", Dv), ("TY", _DECODE_STEP_ROWS)],
+                    ("Hk", key_heads), ("Hv", value_heads), ("Dk", Dk), ("Dv", Dv), ("TY", _DECODE_STEP_ROWS),
+                    ("QK_L2", l2), ("SIGMOID_GATE", sigmoid)],
         grid = (32, _DECODE_STEP_ROWS, B * value_heads), threadgroup = (32, _DECODE_STEP_ROWS, 1),
         output_shapes = [(B, weight.shape[0], qkv.shape[-1]), (B, 1, value_heads, Dv), state.shape],
         output_dtypes = [dtype, dtype, state.dtype],
@@ -10115,36 +10134,51 @@ _STAGED_ROWS_OFF = []
 
 def _decode_gdn(self, base, layer, inputs, mask, cache, qk_eps, l2):
     """The forward's `_gated_delta` for a one-row decode step `_decode_gdn_fits` took: its convolution through gated
-    norm on the fused block kernel, once the first step of its layout matched the native method's output and state
-    bit for bit. Writes the cache as the native method does."""
+    norm on the lean single-row decode kernel, once the first step of its layout matched the native method's window,
+    output and state bit for bit. Writes the cache as the native method does."""
     batch, K, Dv = inputs.shape[0], layer.conv_kernel_size, layer.head_v_dim
     sigmoid = getattr(layer.norm, "activation", None) == "sigmoid"
     key = (batch, layer.num_k_heads, layer.num_v_heads, K, inputs.dtype, layer.A_log.dtype, layer.dt_bias.dtype,
            qk_eps, layer.norm.eps, l2, sigmoid)
     verdict = _DECODE_GDN_VERDICTS.get(key)
-    if verdict is False:
+    if verdict is False or _decode_step_kernel() is None:
         return base._gated_delta(self, layer, inputs, mask, cache)
-    initial = cache[1]
+    conv_state, initial = cache[0], cache[1]
     mixed_qkv, z, b, a = self._linears((layer.in_proj_qkv, layer.in_proj_z, layer.in_proj_b, layer.in_proj_a), inputs)
-    conv_input = mx.concatenate([cache[0], mixed_qkv], axis = 1)
 
     def fused():
-        if not all(t.dtype == inputs.dtype for t in (z, a, b)):
+        if not all(t.dtype == inputs.dtype for t in (mixed_qkv, z, a, b)):
             return None
-        return _verify_gdn_block(
-            conv_input, layer.conv1d.weight.reshape(layer.conv_dim, K), a, b, layer.A_log, layer.dt_bias,
-            z.reshape(batch, 1, -1, Dv), layer.norm.weight, qk_eps, layer.norm.eps, initial, layer.num_k_heads,
-            l2 = l2, sigmoid = sigmoid)[:2]
+        raw_w = layer.conv1d.weight
+        cached = layer.__dict__.get("_unsloth_decode_gdn_weight")
+        if cached is None or cached[0] is not raw_w:
+            cached = (raw_w, mx.contiguous(raw_w.reshape(layer.conv_dim, K).T))
+            layer.__dict__["_unsloth_decode_gdn_weight"] = cached
+        return _decode_step(
+            conv_state, mixed_qkv, cached[1], a, b, layer.A_log, layer.dt_bias, z.reshape(batch, 1, -1, Dv),
+            layer.norm.weight, qk_eps, layer.norm.eps, initial, layer.num_k_heads, l2 = l2, sigmoid = sigmoid)
 
     if verdict is None:
-        output = base._gated_delta(self, layer, inputs, mask, cache)
+        raw_ref, owner = [], self
+
+        class _Tap:
+            def __getattr__(_, attr):
+                return getattr(owner, attr)
+
+            def _linear(_, linear, x):
+                if linear is layer.out_proj:
+                    raw_ref.append(x)
+                return owner._linear(linear, x)
+
+        output = base._gated_delta(_Tap(), layer, inputs, mask, cache)
         candidate = fused()
         _staged_ready()
         try:
-            verdict = _settled(candidate is not None and all(
+            window_ref = mx.concatenate([conv_state, mixed_qkv], axis = 1)
+            verdict = _settled(candidate is not None and len(raw_ref) == 1 and all(
                 x.dtype == y.dtype and x.shape == y.shape and mx.array_equal(x.view(mx.uint8), y.view(mx.uint8)).item()
-                for x, y in zip((self._linear(layer.out_proj, candidate[0].reshape(batch, 1, -1)), candidate[1]),
-                                (output, cache[1]))))
+                for x, y in zip((candidate[0], candidate[1].reshape(batch, 1, -1), candidate[2]),
+                                (window_ref, raw_ref[0], cache[1]))))
         except (RuntimeError, ValueError) as error:
             _unless_failed_buffer(error)
             return output  # inside a function transformation, which cannot evaluate; checked later
@@ -10156,8 +10190,8 @@ def _decode_gdn(self, base, layer, inputs, mask, cache, qk_eps, l2):
     served = fused()
     if served is None:
         return base._gated_delta(self, layer, inputs, mask, cache)
-    y, state = served
-    cache.update_window(0, conv_input, K - 1, lengths = cache.lengths)
+    window, y, state = served
+    cache.update_window(0, window, K - 1, lengths = cache.lengths)
     cache.update_recurrent(1, 1, lambda entry, steps: (y, state))
     if hasattr(cache, "advance"):
         cache.advance(1)

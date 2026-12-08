@@ -2473,19 +2473,29 @@ def test_qwen4_decode_steps_run_gated_delta_on_the_fused_block_bit_for_bit(qwen4
         run = _clone(cache)
         logits = [lm(mx.array([[token]]), cache = run).logits for token in ids[0][24:28]]
         return _state(SimpleNamespace(logits = logits, hidden_states = None), run)
-    native, block_fn, steps = decoded(), inference._verify_gdn_block, []
+    native, step_fn, steps = decoded(), inference._decode_step, []
     monkeypatch.setattr(inference, "_DECODE_GDN_VERDICTS", {})
-    monkeypatch.setattr(inference, "_verify_gdn_block", lambda *args, **variant: steps.append(args[0].shape) or block_fn(*args, **variant))
+    monkeypatch.setattr(inference, "_decode_step", lambda *args, **variant: steps.append((args[0].shape, variant)) or step_fn(*args, **variant))
     with inference.exact_batch_invariant_decode(model):
         assert _same(native, decoded())
-    # The first layer checks the fused step against the native one, then every layer of every step runs it.
-    assert list(inference._DECODE_GDN_VERDICTS.values()) == [True] and len(steps) == 4 * linear and steps[0][1] == 4
-    # A fused step that differs keeps the native one for good.
+    assert list(inference._DECODE_GDN_VERDICTS.values()) == [True] and len(steps) == 4 * linear
+    assert steps[0] == ((1, 3, steps[0][0][2]), {"l2": True, "sigmoid": True})
+    bcache, n = make_prompt_cache(model.language_model), min(len(ids[0]), len(ids[1])) - 2
+    lm(mx.array([ids[0][:n], ids[1][:n]]), cache = bcache)
+    bstep = lambda: (lambda r: _state(SimpleNamespace(logits = [lm(mx.array([[ids[0][n]], [ids[1][n]]]), cache = r).logits], hidden_states = None), r))(_clone(bcache))
+    bnative = bstep()
+    with inference.exact_batch_invariant_decode(model):
+        assert _same(bnative, bstep()) and steps[-1][0][0] == 2
+    first_lin = next(layer.linear_attn for layer in lm.layers if layer.is_linear)
     monkeypatch.setattr(inference, "_DECODE_GDN_VERDICTS", {})
-    monkeypatch.setattr(inference, "_verify_gdn_block", lambda *args, **variant: (lambda y, *rest: (y + 1, *rest))(*block_fn(*args, **variant)))
-    with caplog.at_level("WARNING"), inference.exact_batch_invariant_decode(model):
-        assert _same(native, decoded())
+    monkeypatch.setattr(inference, "_decode_step", lambda *args, **variant: (lambda w, y, s: (w, y + 1, s))(*step_fn(*args, **variant)))
+    with monkeypatch.context() as zero_out:
+        zero_out.setattr(first_lin, "out_proj", lambda x: mx.zeros((*x.shape[:-1], lm.args.hidden_size), x.dtype))
+        with caplog.at_level("WARNING"), inference.exact_batch_invariant_decode(model):
+            lm(mx.array([[ids[0][24]]]), cache = _clone(cache))
     assert list(inference._DECODE_GDN_VERDICTS.values()) == [False] and "fused gated-delta decode step differs" in caplog.text
+    with inference.exact_batch_invariant_decode(model):
+        assert _same(native, decoded())
 
 
 @pytest.mark.parametrize("parts", [4, 128, 129])  # releases split in 128, where most heads span the nine shards that fit
