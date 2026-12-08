@@ -150,6 +150,8 @@ def test_decode_gemv_cuda_graph_replays_new_routing(ggml_type, monkeypatch):
         out = gguf_grouped_mm(x, packed, ggml_type, (E, N, K), counts)
     assert calls["gemv"] == 1 and calls["dequant"] == 0
     monkeypatch.undo()
+    # undo() also dropped the switch: the eager reference must take the GEMV too
+    monkeypatch.setenv("UNSLOTH_GGUF_GROUPED_GEMV", "1")
     for seed in range(1, 4):
         _, c = _decode_routing(E, 2, 8, seed = seed)
         counts.copy_(c)
