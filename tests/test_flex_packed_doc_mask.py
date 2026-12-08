@@ -85,7 +85,7 @@ def _assert_same(ours, reference, elementwise = True):
                  "full_q_num_blocks", "full_q_indices"):
         assert getattr(ours, name).is_contiguous(), name
     assert torch.equal(ours.full_q_num_blocks, reference.full_q_num_blocks)
-    # Compare whole index tensors: flex reads past the counts, so the unused tail must match too.
+    # Whole tensors, not just the counted prefix: flex reads past the counts.
     for name in ("kv_indices", "full_kv_indices", "q_indices", "full_q_indices"):
         assert torch.equal(getattr(ours, name), getattr(reference, name)), name
     assert tuple(ours.seq_lengths) == tuple(reference.seq_lengths)

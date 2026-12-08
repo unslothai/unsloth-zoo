@@ -13,7 +13,7 @@
 #
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""Causal flex BlockMask for unpadded, cacheless packed position_ids, equal to transformers' result without create_block_mask (per-element mask_mod eval: quadratic, Dynamo compiles)."""
+"""Causal BlockMask for unpadded, cacheless packed position_ids, equal to transformers' result without create_block_mask's per-element mask_mod eval (quadratic, Dynamo compiles)."""
 
 import functools
 
@@ -42,7 +42,7 @@ def packed_causal_block_mask(position_ids, block_size = _BLOCK):
     documents = new_document.cumsum(-1)
     starts = torch.where(new_document, torch.arange(s, device = device), 0).cummax(dim = 1)[0]
 
-    # Documents never decrease, so a tile's first / last token bound its documents; the padded last tile is never whole.
+    # Documents never decrease: a tile's first/last token bound its documents; the padded tail tile is never whole.
     tail = n * block_size - s
     if tail:
         documents = torch.cat((documents, documents[:, -1:].expand(b, tail)), dim = -1)
@@ -53,7 +53,7 @@ def packed_causal_block_mask(position_ids, block_size = _BLOCK):
         whole[:, -1] = False
     rows = torch.arange(n, device = device)
     lower = rows[:, None] >= rows[None, :]
-    # kv tile j <= q tile i is visible iff a document spans both, i.e. high[j] >= low[i].
+    # Visible iff a document spans both tiles: high[j] >= low[i].
     visible = lower & (high[:, None, :] >= low[:, :, None])
     same = whole[:, :, None] & whole[:, None, :] & (low[:, :, None] == low[:, None, :])
     full = same & (rows[:, None] > rows[None, :])

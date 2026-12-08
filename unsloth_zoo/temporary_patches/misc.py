@@ -1067,7 +1067,7 @@ def _from_kv_blocks_takes_seq_lengths():
 
 
 def _starts_at_zero(cache_position):
-    # The scalar read syncs: never under CUDA graph capture; make_fx and similar tracers raise, so decline.
+    # int() syncs: decline under CUDA graph capture, and under tracers like make_fx that raise.
     try:
         if cache_position.is_cuda and torch.cuda.is_current_stream_capturing():
             return False
