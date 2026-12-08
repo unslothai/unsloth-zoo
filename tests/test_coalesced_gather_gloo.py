@@ -100,6 +100,10 @@ off = cg.coalesced_full_tensors([d for d, _ in no_fp8])
 res["killswitch"] = calls[0]
 res["killswitch_equal"] = all(torch.equal(o, f) for o, (_, f) in zip(off, no_fp8))
 os.environ.pop("UNSLOTH_COALESCED_GATHER")
+g = distribute_tensor(torch.randn(6, 3), mesh, [Shard(0)]).requires_grad_()
+calls[0] = 0
+cg.coalesced_full_tensors([g])[0].sum().backward()
+res["grad"] = [calls[0], g.grad is not None and torch.equal(g.grad.full_tensor(), torch.ones(6, 3))]
 res["sharded"] = sum(1 for d in dts if d.placements[0].is_shard())
 if W == 4:
     from torch.distributed.tensor.placement_types import _StridedShard
@@ -224,6 +228,7 @@ def test_coalesced_full_tensors_bitwise_one_collective(tmp_path, ranks):
         assert res["one"] == 1, res  # every dtype and shard dim in one bucket
         assert res["tiny_buckets"] == 0 and res["tiny_equal"], res  # over the bucket cap: per-tensor full_tensor()
         assert res["bad_bucket_env"] == [True, True, True], res  # unparsable cap: default 256 MiB
+        assert res["grad"] == [0, True], res  # grad mode + requires_grad: differentiable full_tensor()
         assert res["killswitch"] == 0 and res["killswitch_equal"], res  # UNSLOTH_COALESCED_GATHER=0: full_tensor()
         if ranks == 4:
             # tp group and dp group: one each; Shard on both mesh dims falls back to full_tensor().
