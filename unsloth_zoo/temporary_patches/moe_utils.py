@@ -6280,6 +6280,8 @@ def _inkling2_softcap_caps(module):
 def _fused_inkling2_softcap_gate(module, gate_up):
     """Inkling 2's softcapped SwiGLU as one Triton kernel each way (bit-identical to its fp32 eager chain), or None."""
     _sw = _MOE_FUSED_SWIGLU
+    if type(module).__name__ not in _INKLING2_SOFTCAP_EXPERTS:
+        return None
     if _sw is None or not hasattr(_sw, "ACT_INKLING_SOFTCAP") or not _sw.fused_swiglu_supported(gate_up):
         return None
     caps = _inkling2_softcap_caps(module)
@@ -6294,8 +6296,7 @@ def _fused_inkling2_softcap_gate(module, gate_up):
 
 def _apply_own_gate(module, gate_up):
     """module._apply_gate, in fp32 for fp32-reference experts (one rounding back to the activation dtype)."""
-    # Inkling 2's activation already computes in fp32 and rounds once, so the fused kernel serves both cases: it
-    # replaces about ten fp32 elementwise kernels per call (and as many in backward) with one.
+    # Inkling 2 already computes in fp32 and rounds once, so the fused kernel also serves fp32-reference experts.
     fused = _fused_inkling2_softcap_gate(module, gate_up)
     if fused is not None:
         return fused
