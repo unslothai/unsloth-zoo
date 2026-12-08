@@ -77,3 +77,47 @@ def test_per_document_bins_cap_the_repadded_tokens():
     assert rr.grpo_packing_bins([2000, 0, 0, 2000], 4000, padded = True) == [(0, 4)]
     assert rr.grpo_packing_bins([4097], 4096, padded = True) is None
     assert rr.grpo_packing_bins([], 4096, padded = True) == []
+
+
+def test_per_document_forward_tokens_count_the_repadding():
+    lengths = [2000, 250, 250, 250, 250, 250, 250, 250]
+    assert rr.grpo_packing_forward_tokens(lengths, [(0, 8)]) == 3750
+    assert rr.grpo_packing_forward_tokens(lengths, [(0, 8)], padded = True) == 16000
+    assert rr.grpo_packing_forward_tokens(lengths, [(0, 2), (2, 8)], padded = True) == 4000
+    assert rr.grpo_packing_forward_tokens([0, 0], [(0, 2)], padded = True) == 0
+
+
+def _bin_plan():
+    """The grad path's bin plan as written: flag -> bins -> _pack_T."""
+    tree = ast.parse(inspect.getsource(rr))
+    body = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            if node.targets[0].id in ("_pack_per_doc", "_pack_bins") and node.targets[0].id not in [
+                b.targets[0].id for b in body if isinstance(b, ast.Assign)
+            ]:
+                body.append(node)
+        if isinstance(node, ast.If) and "_pack_per_doc" in ast.unparse(node.test):
+            body.append(node)
+    assert len(body) == 3
+    code = compile(ast.Module(body = body, type_ignores = []), "plan", "exec")
+
+    def run(model, lengths, cap):
+        scope = {
+            "unwrapped_model": model, "_pack_lengths_cpu": lengths, "batch_size": 1, "_pack_L": cap,
+            "_pack_T": sum(lengths), "grpo_packing_bins": rr.grpo_packing_bins,
+            "grpo_packing_forward_tokens": rr.grpo_packing_forward_tokens,
+        }
+        exec(code, {}, scope)
+        return scope["_pack_bins"], scope["_pack_T"]
+
+    return run
+
+
+def test_grad_path_bins_and_sizes_flagged_models_by_repadded_tokens():
+    plan = _bin_plan()
+    lengths = [2000, 250, 250, 250, 250, 250, 250, 250]
+    assert plan(_model(128), lengths, 4096) == ([(0, 8)], 3750)
+    assert plan(_model(128, per_document = True), lengths, 4096) == ([(0, 2), (2, 8)], 4000)
+    # one bin: _pack_T is still the re-padded size, so an OOM / envelope mark compares like with like
+    assert plan(_model(128, per_document = True), [8, 3, 3, 3], 64) == ([(0, 4)], 32)
