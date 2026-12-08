@@ -120,6 +120,12 @@ if W == 4:
     r = cg.coalesced_full_tensors([d])[0]
     res["submesh"] = torch.equal(r, c) if rank < 2 else tuple(r.shape) == tuple(d.full_tensor().shape)
     res["submesh_calls"] = calls[0]
+    # A mesh axis listing ranks out of process-group order: packing would swap rows, so per tensor.
+    flipped = DeviceMesh("cpu", list(range(W))[::-1])
+    e = torch.randn(8, 4)
+    calls[0] = 0
+    r = cg.coalesced_full_tensors([distribute_tensor(e, flipped, [Shard(0)])])[0]
+    res["flipped"] = [calls[0], torch.equal(r, e)]
 res["rank"] = rank
 json.dump(res, open(os.path.join(sys.argv[1], "rank%d.json" % rank), "w"))
 dist.destroy_process_group()
@@ -216,13 +222,13 @@ def test_coalesced_full_tensors_bitwise_one_collective(tmp_path, ranks):
     for res in _run(tmp_path, _HELPER_WORKER, ranks, helper):
         assert res["equal"] and res["plain_passthrough"] and res["autocast_equal"], res
         assert res["one"] == 1, res  # every dtype and shard dim in one bucket
-        # Over the bucket cap: per-tensor full_tensor(); only the zero-byte (0, 4) tensor still fits a bucket.
-        assert res["tiny_buckets"] == 1 and res["tiny_equal"], res
+        assert res["tiny_buckets"] == 0 and res["tiny_equal"], res  # over the bucket cap: per-tensor full_tensor()
         assert res["bad_bucket_env"] == [True, True, True], res  # unparsable cap: default 256 MiB
         assert res["killswitch"] == 0 and res["killswitch_equal"], res  # UNSLOTH_COALESCED_GATHER=0: full_tensor()
         if ranks == 4:
             # tp group and dp group: one each; Shard on both mesh dims falls back to full_tensor().
             assert res["mesh2d"] == [True, True, True] and res["mesh2d_calls"] == 2, res
+            assert res["flipped"] == [0, True], res
             assert res["submesh"] and res["submesh_calls"] == (1 if res["rank"] < 2 else 0), res
 
 
