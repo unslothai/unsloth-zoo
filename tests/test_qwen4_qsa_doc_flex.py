@@ -34,9 +34,9 @@ from unsloth_zoo.temporary_patches import qwen4_exp as zoo  # noqa: E402
 BUDGET, RATIO = 32, 4
 
 
-def _model(layers = 2):
+def _model(layers = 2, family = "Qwen4Moe"):
     import transformers as T
-    config = T.Qwen4MoeTextConfig(
+    config = getattr(T, f"{family}TextConfig")(
         vocab_size = 97, hidden_size = 64, num_hidden_layers = layers, layer_types = ["indexed_attention"] * layers,
         num_attention_heads = 4, num_key_value_heads = 2, head_dim = 16, max_position_embeddings = 512,
         moe_intermediate_size = 32, shared_expert_intermediate_size = 32, num_experts = 4, num_experts_per_tok = 2,
@@ -47,7 +47,7 @@ def _model(layers = 2):
         tie_word_embeddings = False, attn_implementation = "sdpa",
     )
     torch.manual_seed(0)
-    model = T.Qwen4MoeForCausalLM(config).float().eval()
+    model = getattr(T, f"{family}ForCausalLM")(config).float().eval()
     with torch.no_grad():
         for p in model.parameters():
             if p.dim() > 1:
@@ -91,6 +91,21 @@ def test_packed_documents_within_budget_use_one_flex_mask(patched, monkeypatch):
     assert zoo.QWEN4_QSA_DOC_FLEX_STATS["flex"] - stats["flex"] == 2      # both indexed layers
     assert zoo.QWEN4_QSA_DOC_FLEX_STATS["masks"] - stats["masks"] == 1    # one mask per batch
     torch.testing.assert_close(stock, per_doc, atol = 2e-5, rtol = 1e-5)
+    torch.testing.assert_close(flex, per_doc, atol = 2e-5, rtol = 1e-5)
+
+
+def test_flash_next_qwen4_exp_packs_on_flex(monkeypatch):
+    exp = pytest.importorskip("transformers.models.qwen4_exp.modeling_qwen4_exp")
+    zoo._patch_qwen4_topk_qsa(exp, "Qwen4Exp")
+    if exp.Qwen4ExpTextAttention.forward is not zoo.qwen4_topk_attention_forward:
+        pytest.skip("top-k QSA forward not patched for qwen4_exp")
+    model = _model(family = "Qwen4Exp")
+    docs = _docs([BUDGET + RATIO - 1, 7, 20, BUDGET], seed = 7)
+    with torch.no_grad():
+        per_doc = _doc_logits(model, docs)
+        stats = zoo.QWEN4_QSA_DOC_FLEX_STATS["flex"]
+        flex = _packed_logits(model, docs, "force", monkeypatch)
+    assert zoo.QWEN4_QSA_DOC_FLEX_STATS["flex"] - stats == 2
     torch.testing.assert_close(flex, per_doc, atol = 2e-5, rtol = 1e-5)
 
 
