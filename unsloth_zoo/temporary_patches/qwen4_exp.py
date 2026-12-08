@@ -21,6 +21,7 @@ the per-query loop; ~102 GB PLE table streamed unless UNSLOTH_FROZEN_TABLE=gpu""
 __all__ = ["patch_qwen4_exp", "patch_qwen4_exp_frozen_table"]
 
 import os
+import sys
 import weakref
 
 import torch
@@ -1063,11 +1064,45 @@ def _qsa_topk_select_rows(q, k, attention_mask, budget, group_size, head_dim, ro
     return torch.cat(out, dim=1)
 
 
+_TOPK_COMPILED_INDEXER = {}
+QWEN4_QSA_INDEXER_COMPILE_STATS = {"compiled": 0, "eager": 0}
+
+
+def _topk_compiled_indexer(module, reference):
+    """The stock indexer forward, compiled the way Unsloth compiles an unpatched indexer class.
+
+    Unsloth's compiler wraps the stock QSAIndexer.forward in torch_compile_with_fallback, but this patched forward is
+    emitted as is, so every call it hands back to the stock forward (each prefill and decode step of generate, which
+    pass a cache) ran it eagerly: dense Qwen4 generate was 5-8% slower. Only a family Unsloth's compiler compiled (its
+    generated module holds `torch_compile_options`) gets the compiled copy, with the same options; uncompiled models
+    keep the eager forward. UNSLOTH_QWEN4_QSA_COMPILED_INDEXER=0 disables."""
+    # transformers.models.<family>.modeling_<family> -> unsloth_compiled_module_<family>. The instance's class can be
+    # the stock one (block compile rebinds forwards in place), so its module does not name the compiled module.
+    family = str(getattr(reference, "__module__", "")).split(".")
+    owner = f"unsloth_compiled_module_{family[-2]}" if len(family) >= 2 else ""
+    options = getattr(sys.modules.get(owner), "torch_compile_options", None)
+    if not isinstance(options, dict) or os.environ.get(
+        "UNSLOTH_QWEN4_QSA_COMPILED_INDEXER", "1"
+    ).strip().lower() in ("0", "false", "off", "no"):
+        if not torch.compiler.is_compiling():
+            QWEN4_QSA_INDEXER_COMPILE_STATS["eager"] += 1
+        return reference
+    key = (reference, owner)
+    compiled = _TOPK_COMPILED_INDEXER.get(key)
+    if compiled is None:
+        from .utils import torch_compile_with_fallback
+        compiled = torch_compile_with_fallback(fullgraph = False, dynamic = True, options = options)(reference)
+        _TOPK_COMPILED_INDEXER[key] = compiled
+    if not torch.compiler.is_compiling():
+        QWEN4_QSA_INDEXER_COMPILE_STATS["compiled"] += 1
+    return compiled
+
+
 def qwen4_topk_indexer_forward(self, hidden_states, position_embeddings, attention_mask, cache=None, **kwargs):
     # Compiler copies this source into its cache: use only `torch`, `self`, the arguments, the lazy imports.
     import sys
     from unsloth_zoo.temporary_patches.qwen4_exp import (
-        _topk_reference, _qsa_topk_rows, _qsa_topk_select_rows, QWEN4_QSA_TOPK_STATS,
+        _topk_reference, _qsa_topk_rows, _qsa_topk_select_rows, QWEN4_QSA_TOPK_STATS, _topk_compiled_indexer,
     )
     reference = _topk_reference(self, "indexer")
     batch_size, seq_length, _ = hidden_states.shape
@@ -1075,6 +1110,7 @@ def qwen4_topk_indexer_forward(self, hidden_states, position_embeddings, attenti
     rows = 0 if cache is not None else _qsa_topk_rows(batch_size, seq_length, self.index_n_heads, groups_total)
     modeling = sys.modules.get(reference.__module__)
     if rows == 0 or modeling is None or not hasattr(modeling, "prepare_compression_groups"):
+        reference = _topk_compiled_indexer(self, reference)
         return reference(self, hidden_states, position_embeddings, attention_mask, cache=cache, **kwargs)
     if not torch.compiler.is_compiling():
         QWEN4_QSA_TOPK_STATS["chunked"] += 1

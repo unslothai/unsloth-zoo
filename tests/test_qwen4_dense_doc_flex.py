@@ -141,3 +141,77 @@ def test_dense_qwen4_padded_rows_match_stock(patched, monkeypatch):
             out[mode] = model(input_ids = ids, attention_mask = mask, use_cache = False).logits
     keep = mask.bool()
     torch.testing.assert_close(out["force"][keep], out["0"][keep], atol = 2e-5, rtol = 1e-5)
+
+
+
+@pytest.fixture
+def compiled_owner(patched, monkeypatch):
+    """Stand in for Unsloth's compiled module (unsloth_compiled_module_qwen4 holds `torch_compile_options`); the
+    compile decorator records what it wraps and counts the calls instead of compiling."""
+    import unsloth_zoo.temporary_patches.utils as zoo_utils
+    wrapped, calls = [], [0]
+
+    def fake_compile(fullgraph = False, **kwargs):
+        assert fullgraph is False and kwargs.get("dynamic") is True and kwargs.get("options") == {"dce": True}
+
+        def decorate(function):
+            wrapped.append(function)
+
+            def compiled(*args, **kw):
+                calls[0] += 1
+                return function(*args, **kw)
+            return compiled
+        return decorate
+
+    import sys
+    import types
+    compiled_module = types.ModuleType("unsloth_compiled_module_qwen4")
+    compiled_module.torch_compile_options = {"dce": True}
+    monkeypatch.setitem(sys.modules, "unsloth_compiled_module_qwen4", compiled_module)
+    monkeypatch.setattr(zoo_utils, "torch_compile_with_fallback", fake_compile)
+    monkeypatch.setattr(zoo, "_TOPK_COMPILED_INDEXER", {})
+    return wrapped, calls
+
+
+def _generate(model, ids, steps = 6):
+    with torch.no_grad():
+        return model.generate(input_ids = ids, attention_mask = torch.ones_like(ids), max_new_tokens = steps,
+                              min_new_tokens = steps, do_sample = False, output_logits = True,
+                              return_dict_in_generate = True)
+
+
+def test_dense_qwen4_cached_indexer_calls_run_the_compiled_stock_forward(compiled_owner, monkeypatch):
+    wrapped, calls = compiled_owner
+    model = _model()
+    ids = torch.stack(_docs([12, 12], seed = 4))
+    monkeypatch.setenv("UNSLOTH_QWEN4_QSA_COMPILED_INDEXER", "0")
+    eager = _generate(model, ids)
+    assert calls[0] == 0 and not wrapped
+    monkeypatch.delenv("UNSLOTH_QWEN4_QSA_COMPILED_INDEXER")
+    compiled = _generate(model, ids)
+    # Prefill plus every decode step, in each layer, went through one compiled copy of the stock indexer.
+    assert calls[0] == model.config.num_hidden_layers * 6
+    assert wrapped == [zoo._TOPK_REFERENCE[("Qwen4TextQSAIndexer", "indexer")]]
+    torch.testing.assert_close(compiled.sequences, eager.sequences, atol = 0, rtol = 0)
+    for a, b in zip(compiled.logits, eager.logits):
+        torch.testing.assert_close(a, b, atol = 0, rtol = 0)
+
+
+def test_dense_qwen4_packed_documents_do_not_reach_the_indexer(compiled_owner, monkeypatch):
+    wrapped, calls = compiled_owner
+    model = _model()
+    with torch.no_grad():
+        stats = dict(zoo.QWEN4_QSA_DOC_FLEX_STATS)
+        _packed_logits(model, _docs([20, 9], seed = 5), "force", monkeypatch)
+    assert zoo.QWEN4_QSA_DOC_FLEX_STATS["flex"] > stats["flex"]
+    assert calls[0] == 0 and not wrapped
+
+
+def test_dense_qwen4_uncompiled_owner_keeps_the_eager_indexer(patched, monkeypatch):
+    import sys
+    monkeypatch.delitem(sys.modules, "unsloth_compiled_module_qwen4", raising = False)
+    monkeypatch.setattr(zoo, "_TOPK_COMPILED_INDEXER", {})
+    indexer = _model(layers = 1).model.layers[0].self_attn.indexer
+    reference = zoo._TOPK_REFERENCE[("Qwen4TextQSAIndexer", "indexer")]
+    assert zoo._topk_compiled_indexer(indexer, reference) is reference
+    assert not zoo._TOPK_COMPILED_INDEXER
