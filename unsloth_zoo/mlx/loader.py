@@ -11045,8 +11045,9 @@ class FastMLXModel:
         projector (train_projector=True); no-op when loaded with full_finetuning=True."""
         _warn_block_swap(kwargs)
         _refuse_offloaded(model, "LoRA training", needs_vision=False)
+        # {} is the GPU default and means no LoftQ.
         loftq_config = kwargs.pop("loftq_config", None)
-        if loftq_config is not None:
+        if loftq_config:
             raise NotImplementedError(
                 "Unsloth: loftq_config is not supported for MLX LoRA yet."
             )
