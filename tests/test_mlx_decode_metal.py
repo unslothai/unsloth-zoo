@@ -2301,6 +2301,18 @@ def test_fast_qwen4_hc_tiled_rows(rows, combine, monkeypatch):
 
 
 @_needs_qwen4
+def test_tiled_hc_down_weights_follow_source_replacement():
+    down = nn.QuantizedLinear(256, 32, bias = False, group_size = 64, bits = 8)
+    packed = decode._qwen4_tiled_hc_down_operands(down)
+    assert decode._qwen4_tiled_hc_down_operands(down) is packed
+    _equal(packed[0][1, 3, 3], down.weight[19, 48:64])
+    down.biases = down.biases + 1
+    refreshed = decode._qwen4_tiled_hc_down_operands(down)
+    assert refreshed is not packed
+    _equal(refreshed[2][1, 3, 3:4], down.biases[19:20, 3])
+
+
+@_needs_qwen4
 def test_fast_qwen4_hc_tiled_route_gates(monkeypatch):
     with pytest.raises(ValueError, match = "at most 8 rows"):
         decode._qwen4_tiled_hc_project(mx.zeros((1, 16, 8192), mx.bfloat16), None, None, None, True, None, 9)

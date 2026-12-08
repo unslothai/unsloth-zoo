@@ -2853,6 +2853,9 @@ def _qwen4_fast_hc_kernel():
         return None
 
 
+_QWEN4_TILED_HC_DOWN_COLUMNS = 16
+
+
 _QWEN4_TILED_HC_SOURCE = """
     const uint lane = thread_index_in_simdgroup;
     const uint sg = simdgroup_index_in_threadgroup;
@@ -2862,6 +2865,10 @@ _QWEN4_TILED_HC_SOURCE = """
     const uint tile = threadgroup_position_in_grid.x;
     const uint first_col = DOWN ? tile * COLUMNS : tile * 32 + sg * WIDTH;
     constexpr uint groups = K / 64, splits = DOWN ? 8 : 1;
+    const auto metadata_at = [&](uint j, uint g) {
+        const uint col = row_in_lane + j * 8;
+        return DOWN ? (tile * groups + g) * COLUMNS + col : (first_col + col) * groups + g;
+    };
     const uint first_group = DOWN ? sg : 0;
 
     constexpr auto descriptor = matmul2d_descriptor(
@@ -2880,16 +2887,15 @@ _QWEN4_TILED_HC_SOURCE = """
         float scale[4], bias[4];
         #pragma unroll
         for (uint j = 0; j < 4; ++j) {
-            const uint col = first_col + row_in_lane + j * 8;
-            scale[j] = j * 8 < COLUMNS ? float(scales[col * groups + g]) : 0;
-            bias[j] = j * 8 < COLUMNS ? float(biases[col * groups + g]) : 0;
+            const uint offset = metadata_at(j, g);
+            scale[j] = j * 8 < COLUMNS ? float(scales[offset]) : 0;
+            bias[j] = j * 8 < COLUMNS ? float(biases[offset]) : 0;
         }
         #pragma unroll
         for (uint k = 0; k < 64; k += 16) {
             #pragma unroll
             for (uint j = 0; j < 4; ++j) {
-                const uint col = first_col + row_in_lane + j * 8;
-                const uint word = j * 8 < COLUMNS ? codes[(col * K + g * 64 + k + col_in_lane) / 4] : 0;
+                const uint word = j * 8 < COLUMNS ? codes[metadata_at(j, g) * 16 + (k + col_in_lane) / 4] : 0;
                 const uchar4 q = as_type<uchar4>(word);
                 #pragma unroll
                 for (uint i = 0; i < 4; ++i) rhs[4 * j + i] = half(fma(float(q[i]), scale[j], bias[j]));
@@ -2963,6 +2969,22 @@ def _qwen4_tiled_hc_build_kernels():
     return down, up
 
 
+def _qwen4_tiled_hc_down_operands(down):
+    operands = down.weight, down.scales, down.biases
+    held = vars(down).get("_unsloth_hc_down_operands")
+    if held is not None and all(a is b for a, b in zip(operands, held[0])):
+        return held[1]
+    weight, scales, biases = operands
+    groups = scales.shape[-1]
+    packed = (
+        mx.contiguous(weight.reshape(-1, _QWEN4_TILED_HC_DOWN_COLUMNS, groups, 16).transpose(0, 2, 1, 3)),
+        mx.contiguous(scales.reshape(-1, _QWEN4_TILED_HC_DOWN_COLUMNS, groups).transpose(0, 2, 1)),
+        mx.contiguous(biases.reshape(-1, _QWEN4_TILED_HC_DOWN_COLUMNS, groups).transpose(0, 2, 1)),
+    )
+    vars(down)["_unsloth_hc_down_operands"] = operands, packed
+    return packed
+
+
 def _qwen4_tiled_hc_project(normed, inj_parts, down, up, inject, kernels, rows):
     if rows > 8:  # `tile_out`, its `sg * 8 + row` store and the `_QWEN4_TILED_HC_DOWN_SOURCE` reduction hold eight rows
         raise ValueError(f"the tiled Qwen4 HC projection takes at most 8 rows, got {rows}")
@@ -2970,10 +2992,9 @@ def _qwen4_tiled_hc_project(normed, inj_parts, down, up, inject, kernels, rows):
     rank, width = down.weight.shape[0], normed.shape[-1] // 4
     dims = lambda k, n, cols, is_down: [("K", k), ("WIDTH", n), ("COLUMNS", cols), ("DOWN", is_down)]
     low_rows = tiled_down(
-        inputs = [normed.reshape(16, 4 * width),
-                  down.weight, down.scales, down.biases, rows],
-        template = dims(4 * width, rank, 16, True),
-        grid = (256 * (rank // 16), 1, 1), threadgroup = (256, 1, 1),
+        inputs = [normed.reshape(16, 4 * width), *_qwen4_tiled_hc_down_operands(down), rows],
+        template = dims(4 * width, rank, _QWEN4_TILED_HC_DOWN_COLUMNS, True),
+        grid = (256 * (rank // _QWEN4_TILED_HC_DOWN_COLUMNS), 1, 1), threadgroup = (256, 1, 1),
         output_shapes = [(16, rank)], output_dtypes = [mx.bfloat16],
     )[0]
     return tiled_up(
