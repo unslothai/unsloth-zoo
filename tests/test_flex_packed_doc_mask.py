@@ -179,3 +179,11 @@ def test_other_implementations_untouched(patched):
     mask = patched.create_causal_mask(config = _config("sdpa"), **_kwargs(position_ids))
     assert not isinstance(mask, flex.BlockMask)
     assert misc.PACKED_FLEX_MASK_STATS["built"] == before
+
+
+def test_tile_block_mask_narrow_grid_keeps_from_kv_blocks_q_lists():
+    from unsloth_zoo.flex_attention.sparse_blocks import tile_block_mask
+    visible = torch.ones(1, 1, 3, 2, dtype = torch.bool)
+    full = torch.zeros_like(visible)
+    mask = tile_block_mask(visible, full, lambda b, h, q, k: q >= k, 384, 384, block_size = 128)
+    assert mask.q_num_blocks.shape[-1] == 3

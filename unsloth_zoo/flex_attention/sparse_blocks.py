@@ -171,7 +171,8 @@ def tile_block_mask(any_tiles, all_tiles, mask_mod, q_len, kv_len, block_size = 
     partial = any_tiles & ~all_tiles
     # Avoids from_kv_blocks' own q transpose (a dense scatter per list), which dominated short builds.
     kv_num, kv_ids = _pack_ascending(torch.stack((partial, all_tiles)))
-    if torch.compiler.is_compiling() or not _from_kv_blocks_skips_q_blocks():
+    grid = (-(-q_len // block_size), -(-kv_len // block_size))
+    if torch.compiler.is_compiling() or not _from_kv_blocks_skips_q_blocks() or tuple(any_tiles.shape[-2:]) != grid:
         return BlockMask.from_kv_blocks(
             kv_num[0], kv_ids[0], kv_num[1], kv_ids[1],
             BLOCK_SIZE = block_size, mask_mod = mask_mod, seq_lengths = (q_len, kv_len),
