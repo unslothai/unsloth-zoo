@@ -266,3 +266,14 @@ def test_deterministic_mode_pins_the_first_config(monkeypatch):
         assert launched[-1] == 32   # timed winner, its own cache entry
     finally:
         torch.use_deterministic_algorithms(deterministic)
+
+
+def test_zoo_gather_call_zero_heads(monkeypatch):
+    from unsloth_zoo import sparse_attention as sa
+
+    monkeypatch.setattr(sa, "_gather_fn", lambda: pytest.fail("gather_attn launched for zero heads"))
+    q = torch.randn(1, 3, 0, 64, dtype = torch.bfloat16, requires_grad = True)
+    kv = torch.randn(1, 5, 64, dtype = torch.bfloat16, requires_grad = True)
+    out = sa._sparse_attn_gather(q, kv, None, torch.zeros(1, 3, 1, dtype = torch.int32), 0.125)
+    out.float().sum().backward()
+    assert out.shape == q.shape and torch.equal(kv.grad, torch.zeros_like(kv))

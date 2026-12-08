@@ -450,6 +450,9 @@ def _single_kv_head(kv):
 def _gather_call(q, local_kv, sparse_kv, idxs, attn_sink, softmax_scale, window):
     """q [b, s, h, d]; KV [b, n, d] as one shared KV head (the shared schedule's layout). Any 1..128 heads run as
     given: the kernels round their head tile up to 16 rows and mask the rest, so no zero-padded queries."""
+    if q.shape[2] == 0:
+        # gather_attn rejects empty dimensions (the padding to 16 used to hide this).
+        return _connected_zeros(q, local_kv, sparse_kv, attn_sink)
     if attn_sink is None:
         sink = torch.full((q.shape[2],), float("-inf"), device = q.device, dtype = torch.float32)
     else:
