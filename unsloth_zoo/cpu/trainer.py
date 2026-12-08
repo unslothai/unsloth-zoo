@@ -326,7 +326,8 @@ def _compile_key(model, seq_len = None, batch = None, autocast = None, layout = 
         import hashlib
         dtype = ",".join(sorted({str(p.dtype) for p in model.parameters()}))  # frozen bf16 storage included
         names = ",".join(f"{n}:{tuple(p.shape)}:{p.dtype}" for n, p in model.named_parameters() if p.requires_grad)
-        trainable = hashlib.sha1(names.encode()).hexdigest()[:12]  # LoRA rank and targets
+        names += "|" + ",".join(sorted({str(m.p) for m in model.modules() if isinstance(m, torch.nn.Dropout)}))
+        trainable = hashlib.sha1(names.encode()).hexdigest()[:12]  # LoRA rank, targets and dropout
     except Exception:
         dtype = trainable = None
     try:
@@ -456,6 +457,7 @@ def _install_compile_gate(trainer):
     layout = "packed" if getattr(args, "packing", False) else "padding_free" if getattr(args, "padding_free", False) else None
     autocast = "bf16" if getattr(args, "bf16", False) else "fp16" if getattr(args, "fp16", False) else None
     decide_step = _COMPILE_DECIDE_STEP if _cost_model() else 2
+    evaluates = str(getattr(getattr(args, "eval_strategy", None), "value", getattr(args, "eval_strategy", "no"))) != "no"
 
     class _UnslothCPUCompileGate(TrainerCallback):
         def __init__(self):
@@ -535,12 +537,12 @@ def _install_compile_gate(trainer):
             if (self.seen if _cost_model() else state.global_step) < decide_step and state.global_step < (state.max_steps or 0) - 1:
                 return
             seconds = min(s for s, _ in self.eager)
-            # Seconds per input position of the fastest eager step; None when the batch size was not seen.
-            rate = min((s / t for s, t in self.eager if t > 0), default = None)
+            # The fastest eager step per input position, and its size; None when the batch size was not seen.
+            rate = min(((s / t, t) for s, t in self.eager if t > 0), default = None)
             target._unsloth_cpu_compile_pending = False
             steps_left = (state.max_steps or 0) - state.global_step
             record = None
-            if _cost_model():
+            if _cost_model() and not evaluates:  # evaluation compiles its own graphs at times no window can catch
                 self.path, self.key = _compile_record_path(), _compile_key(target, seq_len, batch, autocast, layout)
                 record = _read_compile_record(self.path, self.key)
                 self.cold = record is None
@@ -576,16 +578,21 @@ def _install_compile_gate(trainer):
                 return
             self.steps.append((seconds, new_graphs, tokens))
             last = max((i for i, (_, new, _) in enumerate(self.steps) if new), default = -1)
-            steady = sorted(s / t for s, new, t in self.steps[last + 1:])
+            steady = self.steps[last + 1:]
             if len(steady) < _COMPILE_RECORD_STEPS:
                 return
             self.steps, measured = None, self.steps
             self._unhook()
             if not _layers_compiled(target):
                 return
-            step = steady[len(steady) // 2]
+            eager_rate, eager_tokens = self.eager_seconds
+            # Per-step overheads do not scale with tokens: compare only steps near the eager step's size.
+            similar = sorted(s / t for s, _, t in steady if 0.8 * eager_tokens <= t <= 1.25 * eager_tokens)
+            if len(similar) < _COMPILE_RECORD_STEPS // 2:
+                return
+            step = similar[len(similar) // 2]
             cost = self.setup_seconds + sum(max(0.0, s - step * t) for s, new, t in measured if new)
-            saving = 1.0 - step / self.eager_seconds if self.eager_seconds > 0 else 0.0
+            saving = 1.0 - step / eager_rate if eager_rate > 0 else 0.0
             hits, misses = (now - before for now, before in zip(_fx_cache_counts(), self.fx_counts))
             cold = misses > 0 if hits + misses else self.cold  # what Inductor actually rebuilt
             if not any(new for _, new, _ in measured):
@@ -603,7 +610,7 @@ def _install_compile_gate(trainer):
                 _write_compile_record(self.path, self.key, None)
                 return
             _write_compile_record(self.path, self.key, {"cost_s": round(cost, 2), "cold": cold, "saving": saving,
-                                                        "eager_us_per_token": round(1e6 * self.eager_seconds, 2),
+                                                        "eager_us_per_token": round(1e6 * eager_rate, 2),
                                                         "compiled_us_per_token": round(1e6 * step, 2)})
 
     trainer.add_callback(_UnslothCPUCompileGate())

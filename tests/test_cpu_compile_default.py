@@ -404,6 +404,9 @@ def test_compile_gate_record_round_trip(monkeypatch, tmp_path):
     frozen = _tiny(transformers.LlamaForCausalLM, transformers.LlamaConfig)
     next(frozen.parameters()).requires_grad_(False)  # another adapter rank / target set trains other weights
     assert trainer._compile_key(frozen, 512) != key
+    dropped = _tiny(transformers.LlamaForCausalLM, transformers.LlamaConfig)
+    dropped.model.layers[0].dropout = torch.nn.Dropout(0.1)  # another lora_dropout rebuilds the graphs
+    assert trainer._compile_key(dropped, 512) != key
     assert trainer._read_compile_record(path, key) is None
     trainer._write_compile_record(path, key, {"cost_s": 14.0, "cold": True, "saving": 0.19})
     record = trainer._read_compile_record(path, key)
