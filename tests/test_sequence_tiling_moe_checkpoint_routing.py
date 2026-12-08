@@ -14,11 +14,8 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Sequence tiling inside Unsloth's gradient checkpoint on an MoE block. The tiles' own (torch, non-reentrant)
-checkpoints run their forward inside Unsloth's replay, where the routing frame hands back the first pass's routing,
-and their recompute later in backward, after that scope closed. Both must route alike: before, the forward blended
-the replayed routing (more saved tensors) and the recompute did not, so backward raised CheckpointError
-("A different number of tensors was saved"). CPU runnable (grouped_mm on CPU); CUDA too when available."""
+"""Tiled MoE inside Unsloth's checkpoint: tile forward (in the replay) and recompute (after it) route alike,
+else CheckpointError ("A different number of tensors was saved")."""
 
 import os
 import sys
@@ -91,15 +88,13 @@ def test_tiled_moe_inside_unsloth_checkpoint_backward_matches_untiled(monkeypatc
     assert len(grads) == len(ref_grads)
     for g, r in zip(grads, ref_grads):
         _close(g, r, dtype)
-    # 2 layers x 2 tiles stored by Unsloth's no-grad pass; reused by each tile's forward and its recompute.
     assert stats.get("stored") == 4 and stats.get("reused") == 8, stats
     assert not stats.get("mismatch") and not stats.get("unmatched"), stats
 
 
 @pytest.mark.parametrize("checkpointer", CHECKPOINTERS)
 def test_tile_recompute_keeps_the_first_pass_routing(monkeypatch, checkpointer):
-    # Backward-only rerouting. A flipped slot order is the same expert set, so the replayed routing gives exactly
-    # the plain run's gradients; a shifted set takes no router gradient, as the untiled checkpoint does.
+    # Backward-only rerouting: flipped slots keep the plain run's grads; a shifted set matches the untiled checkpoint.
     dtype = H._setup(monkeypatch, "cpu")
     _, plain = _run("cpu", dtype, 1, None)
     H.Layer.reroute = "flip"
@@ -135,8 +130,7 @@ def test_tiled_nf4_moe_inside_unsloth_checkpoint(monkeypatch, checkpointer):
 
 @pytest.mark.parametrize("checkpointer", CHECKPOINTERS)
 def test_tile_recompute_reuses_the_kept_base_outputs(monkeypatch, checkpointer):
-    # Kept base outputs nudged off what a recompute gives (as bf16-offloaded inputs do): the tiled backward must read
-    # the kept ones in its recompute too, exactly as the untiled checkpoint's replay does.
+    # Kept outputs nudged off a recompute's (as bf16-offloaded inputs do): the tile recompute must read them too.
     dtype = H._setup(monkeypatch, "cpu")
     monkeypatch.setenv("UNSLOTH_MOE_GC_KEEP_BASE", "1")
     monkeypatch.setenv("UNSLOTH_MOE_GC_KEEP_BASE_MB", "1024")
