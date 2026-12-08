@@ -66,6 +66,11 @@ def test_cpu_and_kill_switch_fall_back(monkeypatch):
         assert soft_ce.fused_soft_kl(x.cuda(), x.cuda()) is None
 
 
+def test_rocm_keeps_the_torch_path_and_its_chunk_budget(monkeypatch):
+    monkeypatch.setattr(torch.version, "hip", "6.4", raising = False)
+    assert not soft_ce.fused_soft_kl_enabled()
+
+
 @cuda
 @pytest.mark.parametrize("rows,V", [(1, 1), (5, 7), (33, 4097), (64, 32000), (17, 151936)])
 @pytest.mark.parametrize("sdtype,tdtype", [(torch.float32, torch.bfloat16), (torch.bfloat16, torch.bfloat16),
@@ -100,8 +105,9 @@ def test_fused_matches_fp64_as_well_as_torch(rows, V, sdtype, tdtype):
 def test_first_maximal_index_counts_as_the_argmax():
     x = torch.zeros(2, 9000, device = "cuda")
     t = torch.zeros(2, 9000, device = "cuda")
-    x[0, [10, 5000]] = 3.0; t[0, 10] = 3.0     # tie in student, first index agrees
-    x[1, [10, 5000]] = 3.0; t[1, 5000] = 3.0   # tie in student, teacher picks the later one
+    x[:, [10, 5000]] = 3.0  # tie in the student: argmax is index 10
+    t[0, 10] = 3.0
+    t[1, 5000] = 3.0
     _, hits = soft_ce.fused_soft_kl(x.clone().requires_grad_(), t)
     assert int(hits) == int((x.argmax(-1) == t.argmax(-1)).sum()) == 1
 

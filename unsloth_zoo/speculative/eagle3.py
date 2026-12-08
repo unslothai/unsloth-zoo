@@ -557,15 +557,15 @@ def eagle3_chunked_loss(drafter, step_hidden, final_hidden, lm_head_weight, loss
 
     def chunk_kl(h, th):
         logits = drafter.logits(h)
+        with torch.no_grad():
+            teacher = F.linear(th.to(weight.dtype), weight)
         if teacher_logit_softcap is None:
-            with torch.no_grad():
-                teacher = F.linear(th.to(weight.dtype), weight)
             fused = fused_soft_kl(logits, teacher)
             if fused is not None:
                 return fused
         logp = F.log_softmax(logits.float(), dim = -1)
         with torch.no_grad():
-            teacher = F.linear(th.to(weight.dtype), weight).to(logp.dtype)
+            teacher = teacher.to(logp.dtype)
             if teacher_logit_softcap is not None:
                 teacher = teacher_logit_softcap * torch.tanh(teacher / teacher_logit_softcap)
             p = F.softmax(teacher.float(), dim = -1)

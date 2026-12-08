@@ -36,7 +36,10 @@ except ImportError:  # CPU only installs
 
 
 def fused_soft_kl_enabled():
-    return triton is not None and os.environ.get("UNSLOTH_FUSED_SOFT_KL", "1") != "0"
+    return (
+        triton is not None and torch.version.hip is None
+        and os.environ.get("UNSLOTH_FUSED_SOFT_KL", "1") != "0"
+    )
 
 
 if triton is not None:
@@ -160,7 +163,6 @@ def _fusable(student, teacher):
         and student.stride(-1) == 1 and teacher.stride(-1) == 1
         and student.dtype in (torch.float32, torch.bfloat16, torch.float16)
         and teacher.dtype in (torch.float32, torch.bfloat16, torch.float16)
-        and torch.version.hip is None
     )
 
 
