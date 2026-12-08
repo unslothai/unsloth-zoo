@@ -10163,6 +10163,286 @@ def _decode_gdn(self, base, layer, inputs, mask, cache, qk_eps, l2):
         cache.advance(1)
         self._helpers()._qwen3_5_advance_lengths_info(cache, 1)
     return self._linear(layer.out_proj, y.reshape(batch, 1, -1))
+
+
+_PREP_QK_SOURCE = """
+    const uint lane = thread_index_in_simdgroup;
+    const int h = threadgroup_position_in_grid.x;
+    const int bl = threadgroup_position_in_grid.y;
+    const int b = bl / L;
+    const int t = bl % L;
+    const bool is_q = h < QH;
+    const device T* x = is_q ? q_proj + ((bl * QH + h) * 2) * D : k_proj + (bl * KH + (h - QH)) * D;
+    const device WT* w = is_q ? q_w : k_w;
+    constexpr int BLOCKS = D / 128;
+    float vals[BLOCKS * 4];
+    float total = 0.0f;
+    for (int bi = 0; bi < BLOCKS; ++bi) {
+        int base = bi * 128 + int(lane) * 4;
+        for (int i = 0; i < 4; ++i) {
+            float v = float(x[base + i]);
+            vals[bi * 4 + i] = v;
+            total = (v * v) + total;
+        }
+    }
+    total = simd_sum(total);
+    const float inv = metal::precise::rsqrt(total * (1.0f / float(D)) + eps[0]);
+
+    constexpr int HALF = ROT / 2;
+    threadgroup T rot_buf[ROT];
+    device T* out = is_q ? q_out + ((b * QH + h) * L + t) * D : k_out + ((b * KH + (h - QH)) * L + t) * D;
+    for (int bi = 0; bi < BLOCKS; ++bi) {
+        int base = bi * 128 + int(lane) * 4;
+        for (int i = 0; i < 4; ++i) {
+            int d = base + i;
+            T n = T((vals[bi * 4 + i] * inv) * (1.0f + float(w[d])));
+            if (d < ROT) {
+                rot_buf[d] = n;
+            } else {
+                out[d] = n;
+            }
+        }
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (int slot = int(lane); slot < HALF; slot += 32) {
+        int axis = POS3 ? int(selector[slot]) : 0;
+        float p = float(POS3 ? pos[(axis * B + b) * L + t] : pos[b * L + t]);
+        float theta = p * float(inv_freq[slot]);
+        float c = metal::cos(theta);
+        float s = metal::sin(theta);
+        float x0 = float(rot_buf[slot]);
+        float x1 = float(rot_buf[slot + HALF]);
+        out[slot] = T(x0 * c - x1 * s);
+        out[slot + HALF] = T(x1 * c + x0 * s);
+    }
+"""
+
+_PREP_QK_CONTRACT = {
+    "mlx_vlm.models.qwen4_exp.language": {
+        "Qwen4ExpRMSNorm": None,
+        "Qwen4ExpRMSNorm.__call__": "b47a270c1b0eade5",
+        "_qwen4_rms_norm": None,
+    },
+    "mlx_vlm.models.qwen3_5.language": {
+        "Qwen3_5Attention._prepare_projected_qkv": "19c238671719839f",
+    },
+    "mlx_vlm.models.rope_utils": {
+        "MRoPERotaryEmbedding.apply_rotary": "490e8870541d8cab",
+        "_mrope_apply_kernel": None,
+    },
+}
+_PREP_QK_VERDICTS = {}
+_FUSED_LINEARS_VERDICTS = {}
+
+
+@functools.cache
+def _prep_qk_kernel():
+    try:
+        return mx.metal.is_available() and mx.fast.metal_kernel(
+            name = "unsloth_qwen4_prep_qk",
+            input_names = ["q_proj", "k_proj", "q_w", "k_w", "eps", "pos", "inv_freq", "selector"],
+            output_names = ["q_out", "k_out"],
+            compile_options = {"math_mode": "safe"},
+            source = _PREP_QK_SOURCE,
+        ) or None
+    except (AttributeError, TypeError):
+        return None
+
+
+@functools.lru_cache(maxsize = 32)
+def _prep_qk_eps(eps):
+    arr = mx.array([eps], mx.float32)
+    mx.eval(arr)
+    return arr
+
+
+def _fused_decode_linears(linears, x, native_fn = None):
+    if (not getattr(_VERIFY_STATE, "serving", False) or x.ndim != 3 or x.shape[:2] != (1, 1)
+            or not 2 <= len(linears) <= 3 or os.environ.get("UNSLOTH_MLX_FUSED_QWEN4_ATTN", "1") == "0"):
+        return None
+    first = linears[0]
+    if not all(isinstance(linear, nn.QuantizedLinear)
+               and (type(linear).__call__ is nn.QuantizedLinear.__call__ or type(linear).__call__ in _ONE_ROW_STOCK_CALLS)
+               and "bias" not in linear and linear.biases is not None
+               and linear.bits == first.bits and linear.group_size == first.group_size and linear.mode == first.mode
+               and linear.weight.shape[1] == first.weight.shape[1] and linear.weight.shape[0] % 8 == 0
+               and linear.scales.dtype == x.dtype and linear.biases.dtype == x.dtype
+               and not linear.trainable_parameters() for linear in linears):
+        return None
+    key = (len(linears), tuple(type(linear) for linear in linears), x.dtype, x.shape[-1],
+           tuple(linear.weight.shape[0] for linear in linears), first.bits, first.group_size, first.mode)
+    verdict = _FUSED_LINEARS_VERDICTS.get(key)
+    if verdict is False:
+        return None
+
+    def run_fused():
+        cache_key = tuple((id(linear.weight), id(linear.scales), id(linear.biases)) for linear in linears)
+        cached = first.__dict__.get("_unsloth_fused_decode_linears")
+        if cached is None or cached[0] != cache_key:
+            weights = mx.concatenate([linear.weight for linear in linears], axis = 0)
+            scales = mx.concatenate([linear.scales for linear in linears], axis = 0)
+            biases = mx.concatenate([linear.biases for linear in linears], axis = 0)
+            splits, offset = [], 0
+            for linear in linears[:-1]:
+                offset += linear.weight.shape[0]
+                splits.append(offset)
+            mx.eval(weights, scales, biases)  # an allocation failure lands here, where the stock projections take over
+            cached = (cache_key, weights, scales, biases, splits)
+            first.__dict__["_unsloth_fused_decode_linears"] = cached
+        _, weights, scales, biases, splits = cached
+        output = mx.quantized_matmul(
+            x, weights, scales = scales, biases = biases, transpose = True,
+            group_size = first.group_size, bits = first.bits, mode = first.mode)
+        return tuple(mx.split(output, splits, axis = -1))
+
+    if verdict is None:
+        reference = tuple(linear(x) for linear in linears) if native_fn is None else native_fn()
+        try:
+            candidate = run_fused()
+        except (RuntimeError, ValueError, TypeError) as error:
+            _unless_failed_buffer(error)
+            _FUSED_LINEARS_VERDICTS[key] = False
+            logger.warning("fused decode linears failed for %s (%s); stock projections stay in use", key, error)
+            return reference
+        _staged_ready()
+        try:
+            verdict = _settled(
+                len(candidate) == len(reference)
+                and all(a.dtype == b.dtype and a.shape == b.shape
+                        and mx.array_equal(a.view(mx.uint8), b.view(mx.uint8)).item()
+                        for a, b in zip(candidate, reference)))
+        except (RuntimeError, ValueError) as error:
+            _unless_failed_buffer(error)
+            return reference
+        _FUSED_LINEARS_VERDICTS[key] = verdict
+        if not verdict:
+            logger.warning("fused decode linears differ from stock projections for %s; stock projections stay in use", key)
+        return reference
+    try:
+        return run_fused()
+    except (RuntimeError, ValueError, TypeError) as error:
+        _unless_failed_buffer(error)
+        _FUSED_LINEARS_VERDICTS[key] = False
+        logger.warning("fused decode linears failed for %s (%s); stock projections stay in use", key, error)
+        return None
+
+
+@functools.cache
+def _class_methods(cls):
+    return frozenset(name for klass in cls.__mro__ for name, value in vars(klass).items() if callable(value))
+
+
+def _prep_qk_fits(attention, rms_norm_cls, x, mask, cache, position_ids, position_embeddings):
+    if (rms_norm_cls is None or position_embeddings is not None or cache is None or attention.training
+            or not (mask is None or isinstance(mask, str)) or x.ndim != 3 or x.dtype not in (mx.bfloat16, mx.float16)
+            or os.environ.get("UNSLOTH_MLX_FUSED_QWEN4_ATTN", "1") == "0" or _prep_qk_kernel() is None
+            or "_prepare_projected_qkv" in vars(attention)
+            or getattr(type(attention), "_prepare_projected_qkv", None) is not getattr(
+                getattr(sys.modules.get("mlx_vlm.models.qwen3_5.language"), "Qwen3_5Attention", None), "_prepare_projected_qkv", None)):
+        return False
+    checks = getattr(_VERIFY_STATE, "verify_checks", None)
+    if checks is not None:
+        is_gpu = checks.get("is_gpu")
+        if is_gpu is None:
+            is_gpu = checks["is_gpu"] = (mx.default_device() == mx.gpu)
+        if not is_gpu:
+            return False
+    elif mx.default_device() != mx.gpu:
+        return False
+    B, L, _ = x.shape
+    D = attention.head_dim
+    if not (128 <= D <= 512 and D % 128 == 0):
+        return False
+    q_norm, k_norm, rotary = attention.q_norm, attention.k_norm, attention.rotary_emb
+    if (type(q_norm) is not rms_norm_cls or type(k_norm) is not rms_norm_cls
+            or q_norm.group_size is not None or k_norm.group_size is not None or q_norm.eps != k_norm.eps
+            or q_norm.weight.shape != (D,) or k_norm.weight.shape != (D,)
+            or q_norm.weight.dtype != k_norm.weight.dtype or q_norm.weight.dtype not in _GDN_PARAM_DTYPES):
+        return False
+    if (type(rotary) is not getattr(sys.modules.get("mlx_vlm.models.qwen3_5.language"), "Qwen3_5RotaryEmbedding", None)
+            or not _class_methods(type(rotary)).isdisjoint(vars(rotary))
+            or type(rotary).apply_rotary is not getattr(getattr(sys.modules.get("mlx_vlm.models.rope_utils"), "MRoPERotaryEmbedding", None), "apply_rotary", None)
+            or not getattr(rotary, "fused_apply", False) or getattr(rotary, "pairing", None) != "half_split"
+            or getattr(rotary, "attention_scaling", 1.0) != 1.0 or rotary.position_selector is None
+            or not (0 < rotary.dim <= D and rotary.dim % 2 == 0) or rotary.inv_freq.shape != (rotary.dim // 2,)):
+        return False
+    if position_ids is None:
+        return isinstance(cache.offset, (int, mx.array))
+    return isinstance(position_ids, mx.array) and position_ids.shape in ((B, L), (3, B, L))
+
+
+def _prep_qk_positions(cache, position_ids, B, L):
+    if position_ids is None:
+        cache_offset = cache.offset
+        if isinstance(cache_offset, mx.array) and cache_offset.ndim > 0:
+            offsets = mx.maximum(cache_offset[:B], 0)
+            return offsets[:, None] + mx.arange(L, dtype = offsets.dtype)[None, :], False
+        off = int(cache_offset.item()) if isinstance(cache_offset, mx.array) else cache_offset
+        if not isinstance(off, int):
+            return None
+        if B == 1 and L == 1:
+            return mx.array([[off]], mx.int32), False
+        return mx.broadcast_to(mx.arange(off, off + L, dtype = mx.int32)[None, :], (B, L)), False
+    if position_ids.shape == (B, L):
+        return position_ids, False
+    if position_ids.shape == (3, B, L):
+        return position_ids, True
+    return None
+
+
+def _prepare_qkv_fused(attention, q_proj_output, keys, values, cache, position_ids):
+    B, L = q_proj_output.shape[:2]
+    QH, KH, D = attention.num_attention_heads, attention.num_key_value_heads, attention.head_dim
+    dtype, rotary = q_proj_output.dtype, attention.rotary_emb
+    if (q_proj_output.shape != (B, L, QH * 2 * D) or keys.shape != (B, L, KH * D)
+            or keys.dtype != dtype or values.shape != (B, L, KH * D)):
+        return None
+    pos_info = _prep_qk_positions(cache, position_ids, B, L)
+    if pos_info is None:
+        return None
+    pos_arr, pos3 = pos_info
+    key = (B, L, QH, KH, D, rotary.dim, dtype, attention.q_norm.weight.dtype, attention.q_norm.eps, pos3)
+    verdict = _PREP_QK_VERDICTS.get(key)
+    if verdict is False:
+        return None
+
+    def run():
+        return _prep_qk_kernel()(
+            inputs = [q_proj_output, keys, attention.q_norm.weight, attention.k_norm.weight,
+                      _prep_qk_eps(attention.q_norm.eps), pos_arr, rotary.inv_freq, rotary.position_selector],
+            template = [("T", dtype), ("WT", attention.q_norm.weight.dtype), ("B", B), ("L", L),
+                        ("QH", QH), ("KH", KH), ("D", D), ("ROT", rotary.dim), ("POS3", pos3)],
+            grid = (32 * (QH + KH), B * L, 1), threadgroup = (32, 1, 1),
+            output_shapes = [(B, QH, L, D), (B, KH, L, D)], output_dtypes = [dtype, dtype])
+
+    values_t = values.reshape(B, L, KH, D).transpose(0, 2, 1, 3)
+    if verdict is None:
+        q_ref, gate = mx.split(q_proj_output.reshape(B, L, QH, -1), 2, axis = -1)
+        gate = gate.reshape(B, L, -1)
+        q_ref = attention.q_norm(q_ref).transpose(0, 2, 1, 3)
+        k_ref = attention.k_norm(keys.reshape(B, L, KH, -1)).transpose(0, 2, 1, 3)
+        pids_ref = position_ids if position_ids is not None else mx.tile(mx.expand_dims(pos_arr, axis = 0), (3, 1, 1))
+        q_ref, k_ref = rotary.apply_rotary(q_ref, k_ref, pids_ref, unsqueeze_dim = 1)
+        cand_q, cand_k = run()
+        _staged_ready()
+        try:
+            verdict = _settled(all(
+                a.dtype == b.dtype and a.shape == b.shape and mx.array_equal(a.view(mx.uint8), b.view(mx.uint8)).item()
+                for a, b in ((cand_q, q_ref), (cand_k, k_ref))))
+        except (RuntimeError, ValueError) as error:
+            _unless_failed_buffer(error)
+            k_out, v_out = cache.update_and_fetch(k_ref, values_t)
+            return q_ref, k_out, v_out, gate
+        _PREP_QK_VERDICTS[key] = verdict
+        if not verdict:
+            logger.warning("the fused Qwen4 QK prep kernel differs from native for %s; native ops stay in use", key)
+        k_out, v_out = cache.update_and_fetch(k_ref, values_t)
+        return q_ref, k_out, v_out, gate
+
+    queries, keys_rot = run()
+    gate = q_proj_output.reshape(B, L, QH, 2, D)[:, :, :, 1, :].reshape(B, L, -1)
+    keys_out, values_out = cache.update_and_fetch(keys_rot, values_t)
+    return queries, keys_out, values_out, gate
 # MLX 0.32.3's sdpa_vector_2pass_1 and _2 over a causal block of rows, each row's arithmetic and
 # order the one-row call's: key i goes to block i % BLOCKS, and a row skips the keys past its own.
 # Each simdgroup carries two rows, so a K/V load serves both; the row pairs of a threadgroup share it through L1.
@@ -11245,6 +11525,8 @@ def _exact_verify_state_key(base, name):
         contracts.extend((_DECODE_GDN_CONTRACT, _STAGED_ROWS_CONTRACT))
     if family.capabilities.get("verify_ffn") is not None:
         contracts.extend((_CONV_SILU_CONTRACT, _NAX_QMM_CONTRACT))
+    if family.capabilities.get("attention") is not None:
+        contracts.append(_PREP_QK_CONTRACT)
     verifier = sys.modules.get("mlx_vlm.models.quantized_verifier")
     sv = sys.modules.get("mlx_vlm.models.qwen3_5.speculative_verifier")
     forward = getattr(sv, "Qwen3_5BatchInvariantForward", None)
@@ -11272,6 +11554,7 @@ def _exact_verify_state_key(base, name):
         getattr(base, "_ple", None) is not None,
         language,
         _SameBinding(getattr(language, "Qwen4ExpBatchInvariantForward", None)),
+        _SameBinding(getattr(language, "Qwen4ExpRMSNorm", None)),
     ]
     seen = set()
     for contract in contracts:
@@ -11479,6 +11762,9 @@ def _build_exact_verify_class(base, name, *cache_key):
 
     def sliced_linears(self, linears, x):
         if x.size == x.shape[-1]:
+            fused = _fused_decode_linears(linears, x, lambda: base._linears(self, linears, x))
+            if fused is not None:
+                return fused
             return base._linears(self, linears, x)
         if (all(isinstance(p, (nn.Linear, nn.QuantizedLinear)) and not isinstance(p, repack.RepackedRecordLinear)
                 for p in linears) and any(_verify_gathers(p, x, eligible) for p in linears)):
@@ -11620,12 +11906,20 @@ def _build_exact_verify_class(base, name, *cache_key):
     if attention_bindings is None or module is None:
         return _moe_verifier_class(type(f"_ScopedVerify{base.__name__}", (base,), methods))
 
+    language = sys.modules.get(family.language)
+    qwen4_rms_norm = getattr(language, "Qwen4ExpRMSNorm", None)
+    prep_qk_bindings = _resolved_bindings(_PREP_QK_CONTRACT) if qwen4_rms_norm is not None else None
+
     def block_attention(self, attention, x, mask, cache, position_ids, position_embeddings):
         # The native two-row call launches for both rows' keys, so pairs the rows below can mask come here.
         pair = isinstance(mask, str) and mask == "causal" or isinstance(mask, mx.array) and mask.ndim >= 4
         # A layer `row_invariant_attention` holds attends one-row blocks as its decode steps do.
         invariant, tree = _invariant_attention_held(attention), getattr(_VERIFY_STATE, "tree", None)
-        if (not getattr(_VERIFY_STATE, "serving", False) or x.ndim != 3 or x.shape[1] < 2 and not invariant
+        prep_qk = (tree is None and prep_qk_bindings is not None
+                   and _prep_qk_fits(attention, qwen4_rms_norm, x, mask, cache, position_ids, position_embeddings)
+                   and _verify_bindings_intact(prep_qk_bindings))
+        if (not getattr(_VERIFY_STATE, "serving", False) or x.ndim != 3
+                or x.shape[1] < 2 and not invariant and not prep_qk
                 or x.shape[1] == 2 and not pair or not _verify_bindings_intact(attention_bindings)):
             return base._attention(self, attention, x, mask, cache, position_ids, position_embeddings)
         batch, length, _ = x.shape
@@ -11636,8 +11930,12 @@ def _build_exact_verify_class(base, name, *cache_key):
                 raise RuntimeError("a draft tree attends with one row's rotary positions")
             # Each row at its one-token decode's position: the block's first, any rope delta in it, plus its depth.
             position_ids = _tree_position_ids(tree.depth, cache.offset, position_ids)
-        queries, keys, values, gate, mask = attention._prepare_projected_qkv(
-            q_proj_output, keys, values, cache if tree is None else _TreeRows(cache), position_ids, position_embeddings, mask)
+        prepared = _prepare_qkv_fused(attention, q_proj_output, keys, values, cache, position_ids) if prep_qk else None
+        if prepared is not None:
+            queries, keys, values, gate = prepared
+        else:
+            queries, keys, values, gate, mask = attention._prepare_projected_qkv(
+                q_proj_output, keys, values, cache if tree is None else _TreeRows(cache), position_ids, position_embeddings, mask)
         padded = isinstance(mask, str) and mask == "left_padded_decode"
         if padded:
             mask = None
@@ -11665,7 +11963,6 @@ def _build_exact_verify_class(base, name, *cache_key):
         output = output.transpose(0, 2, 1, 3).reshape(batch, length, -1)
         return self._linear(attention.o_proj, output * mx.sigmoid(gate))
 
-    language = sys.modules.get(family.language)
     if f"{family.forward}._qsa_attention" not in pins.get(family.language, {}) or language is None:
         return type(f"_ScopedVerify{base.__name__}", (base,), {**methods, "_attention": block_attention})
 
