@@ -552,3 +552,22 @@ def test_lazily_negated_gate_up_keeps_its_sign():
     xr = x.resolve_neg()
     assert _bits_equal(sw._launch_fwd(x, *cfg), sw._launch_fwd(xr, *cfg))
     assert _bits_equal(sw._launch_bwd(grad, x, *cfg), sw._launch_bwd(grad, xr, *cfg))
+
+
+def test_fx_symbolic_trace_keeps_the_eager_activation():
+    patch_inkling2_moe_experts()
+    experts = _experts(True)
+
+    class Gate(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.experts = experts
+
+        def forward(self, t):
+            return moe_utils._apply_own_gate(self.experts, t)
+
+    tracer = torch.fx.Tracer()
+    tracer.is_leaf_module = lambda m, name: False
+    gm = torch.fx.GraphModule(Gate(), tracer.trace(Gate()))
+    x = _gate_up(torch.float32)
+    assert _bits_equal(gm(x), _eager_own_gate(experts, x))

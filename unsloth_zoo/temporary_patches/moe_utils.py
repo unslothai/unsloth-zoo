@@ -6390,7 +6390,7 @@ def _fused_inkling2_softcap_gate(module, gate_up):
     _sw = _MOE_FUSED_SWIGLU
     if type(module).__name__ not in _INKLING2_SOFTCAP_EXPERTS:
         return None
-    if _sw is None or not hasattr(_sw, "ACT_INKLING_SOFTCAP") or not _sw.fused_swiglu_supported(gate_up):
+    if type(gate_up) is not torch.Tensor or _sw is None or not _sw.fused_swiglu_supported(gate_up):  # FX Proxy too
         return None
     # Eager frames only: compiled frames, JIT tracing, dispatch modes and torch.func / forward AD keep the stock activation.
     if torch.compiler.is_compiling() or torch.jit.is_tracing() or _autodiff_transform_active() or _dispatch_mode_active():
