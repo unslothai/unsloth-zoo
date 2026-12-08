@@ -156,10 +156,15 @@ def test_declines_keep_transformers_builder(patched, monkeypatch):
     monkeypatch.setattr(masking_utils, "create_block_mask", lambda *a, **k: seen.append(1) or eager(*a, **k))
     patched.create_causal_mask(config = _config(), **_kwargs(position_ids, attention_mask = torch.ones(1, 160, dtype = torch.long)))
     patched.create_causal_mask(config = _config(), **_kwargs(position_ids, and_mask_function = lambda b, h, q, k: q >= 0))
+    if "cache_position" in inspect.signature(masking_utils._unsloth_original_create_causal_mask).parameters:
+        patched.create_causal_mask(config = _config(), **_kwargs(position_ids, cache_position = torch.arange(1, 161)))
+        expected = 4
+    else:
+        expected = 3
     monkeypatch.setenv("UNSLOTH_FLEX_PACKED_MASK", "0")
     patched.create_causal_mask(config = _config(), **_kwargs(position_ids))
     assert misc.PACKED_FLEX_MASK_STATS["built"] == before
-    assert len(seen) == 3
+    assert len(seen) == expected
 
 
 def test_other_implementations_untouched(patched):

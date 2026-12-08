@@ -1107,7 +1107,10 @@ def _packed_flex_causal_mask(signature, args, kwargs, masking_utils):
     ):
         return None
     cache_position = arguments.get("cache_position", None)
-    if cache_position is not None and (not isinstance(cache_position, torch.Tensor) or cache_position.numel() != q_length):
+    if cache_position is not None and (
+        not isinstance(cache_position, torch.Tensor) or cache_position.ndim != 1
+        or cache_position.numel() != q_length or int(cache_position[0]) != 0
+    ):   # flex reads cache_position[0] as a query offset even without a cache
         return None
     try:
         if masking_utils.ALL_MASK_ATTENTION_FUNCTIONS["flex_attention"] is not masking_utils.flex_attention_mask:
