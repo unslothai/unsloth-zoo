@@ -158,6 +158,13 @@ def test_refusal_names_bitsandbytes_only_for_a_bitsandbytes_load():
         quantization_config = type("Config", (), {"quant_method": "bitsandbytes", "load_in_8bit": True})()
 
     assert "partially offloaded 8-bit model" in refusal(ConfigOnly())
+
+    class Fp32CpuOffload:
+        quantization_config = type(
+            "Config", (), {"quant_method": "bitsandbytes", "llm_int8_enable_fp32_cpu_offload": True},
+        )()
+
+    assert "bitsandbytes" not in refusal(Fp32CpuOffload())
     for hf_quantizer in (None, PackedSizes()):
         message = refusal(hf_quantizer)
         assert "bitsandbytes" not in message and "4-bit" not in message

@@ -1617,7 +1617,8 @@ def _offload_refusal(hf_quantizer: Any) -> str:
     method = getattr(config, "quant_method", None)
     method = str(getattr(method, "value", method) or "")
     name = type(hf_quantizer).__name__.lower()
-    if method == "bitsandbytes" or name.startswith("bnb"):
+    offload = getattr(config, "llm_int8_enable_fp32_cpu_offload", False) is True
+    if (method == "bitsandbytes" or name.startswith("bnb")) and not offload:
         bits = "8-bit" if "8bit" in name or getattr(config, "load_in_8bit", False) is True else "4-bit"
         return f"Refusing to offload to CPU/disk: bitsandbytes cannot load a partially offloaded {bits} model."
     return "Refusing to offload to CPU/disk: this map keeps every weight on a GPU."
