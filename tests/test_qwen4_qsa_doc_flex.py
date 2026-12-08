@@ -1,0 +1,192 @@
+# Unsloth Zoo - Utilities for Unsloth
+# Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as published
+# by the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+"""Qwen4 top-k QSA: packed / padded rows whose documents fit the indexer budget attend through one document
+BlockMask per batch (flex), matching the stock indexer + dense mask path and each document run alone (fp32)."""
+
+import os
+
+import pytest
+import torch
+
+os.environ.setdefault("UNSLOTH_IS_PRESENT", "1")
+
+modeling = pytest.importorskip("transformers.models.qwen4_moe.modeling_qwen4_moe")
+if not hasattr(modeling, "select_compression_indices"):
+    pytest.skip("needs transformers >= 5.26 top-k QSA", allow_module_level = True)
+flex_attention = pytest.importorskip("torch.nn.attention.flex_attention")
+
+from unsloth_zoo.temporary_patches import qwen4_exp as zoo  # noqa: E402
+
+BUDGET, RATIO = 32, 4
+
+
+def _model(layers = 2):
+    import transformers as T
+    config = T.Qwen4MoeTextConfig(
+        vocab_size = 97, hidden_size = 64, num_hidden_layers = layers, layer_types = ["indexed_attention"] * layers,
+        num_attention_heads = 4, num_key_value_heads = 2, head_dim = 16, max_position_embeddings = 512,
+        moe_intermediate_size = 32, shared_expert_intermediate_size = 32, num_experts = 4, num_experts_per_tok = 2,
+        indexer_n_heads = 2, indexer_kv_heads = 1, indexer_head_dim = 16, indexer_budget = BUDGET,
+        indexer_compress_ratio = RATIO, ple_layer_ids = [], hc_count = 2, hc_lowrank = 8,
+        rope_parameters = dict(rope_type = "default", rope_theta = 10000.0, partial_rotary_factor = 0.5,
+                               mrope_section = [2, 1, 1], mrope_interleaved = True),
+        tie_word_embeddings = False, attn_implementation = "sdpa",
+    )
+    torch.manual_seed(0)
+    model = T.Qwen4MoeForCausalLM(config).float().eval()
+    with torch.no_grad():
+        for p in model.parameters():
+            if p.dim() > 1:
+                p.normal_(0, 0.1)
+    return model
+
+
+@pytest.fixture(scope = "module")
+def patched():
+    zoo._patch_qwen4_topk_qsa(modeling, "Qwen4Moe")
+    if modeling.Qwen4MoeTextAttention.forward is not zoo.qwen4_topk_attention_forward:
+        pytest.skip("top-k QSA forward not patched on this transformers")
+    return modeling
+
+
+def _packed_logits(model, docs, mode, monkeypatch):
+    monkeypatch.setenv("UNSLOTH_QWEN4_QSA_DOC_FLEX", mode)
+    ids = torch.cat(docs)[None]
+    cu = torch.tensor([0] + [len(d) for d in docs]).cumsum(0).int()
+    pos = torch.cat([torch.arange(len(d)) for d in docs])[None]
+    return model(input_ids = ids, position_ids = pos, cu_seq_lens_q = cu, use_cache = False).logits[0]
+
+
+def _doc_logits(model, docs):
+    return torch.cat([model(input_ids = d[None], use_cache = False).logits[0] for d in docs])
+
+
+def _docs(lengths, seed = 0):
+    g = torch.Generator().manual_seed(seed)
+    return [torch.randint(1, 97, (n,), generator = g) for n in lengths]
+
+
+def test_packed_documents_within_budget_use_one_flex_mask(patched, monkeypatch):
+    model = _model()
+    docs = _docs([BUDGET + RATIO - 1, 7, 20, 1, BUDGET])
+    with torch.no_grad():
+        per_doc = _doc_logits(model, docs)
+        stock = _packed_logits(model, docs, "0", monkeypatch)
+        stats = dict(zoo.QWEN4_QSA_DOC_FLEX_STATS)
+        flex = _packed_logits(model, docs, "force", monkeypatch)
+    assert zoo.QWEN4_QSA_DOC_FLEX_STATS["flex"] - stats["flex"] == 2      # both indexed layers
+    assert zoo.QWEN4_QSA_DOC_FLEX_STATS["masks"] - stats["masks"] == 1    # one mask per batch
+    torch.testing.assert_close(stock, per_doc, atol = 2e-5, rtol = 1e-5)
+    torch.testing.assert_close(flex, per_doc, atol = 2e-5, rtol = 1e-5)
+
+
+def test_document_over_budget_keeps_the_indexer(patched, monkeypatch):
+    model = _model()
+    docs = _docs([BUDGET + RATIO, 9], seed = 1)
+    with torch.no_grad():
+        stats = dict(zoo.QWEN4_QSA_DOC_FLEX_STATS)
+        flex = _packed_logits(model, docs, "force", monkeypatch)
+        stock = _packed_logits(model, docs, "0", monkeypatch)
+    assert zoo.QWEN4_QSA_DOC_FLEX_STATS["flex"] == stats["flex"]
+    assert zoo.QWEN4_QSA_DOC_FLEX_STATS["over_budget"] > stats["over_budget"]
+    torch.testing.assert_close(flex, stock, atol = 0, rtol = 0)
+
+
+def test_padded_rows_match_stock(patched, monkeypatch):
+    model = _model()
+    g = torch.Generator().manual_seed(2)
+    ids = torch.randint(1, 97, (3, 30), generator = g)
+    mask = torch.ones(3, 30, dtype = torch.long)
+    mask[0, :9] = 0          # left padding
+    mask[1, 25:] = 0         # right padding
+    out = {}
+    with torch.no_grad():
+        for mode in ("0", "force"):
+            monkeypatch.setenv("UNSLOTH_QWEN4_QSA_DOC_FLEX", mode)
+            stats = zoo.QWEN4_QSA_DOC_FLEX_STATS["flex"]
+            out[mode] = model(input_ids = ids, attention_mask = mask, use_cache = False).logits
+            assert (zoo.QWEN4_QSA_DOC_FLEX_STATS["flex"] > stats) == (mode == "force")
+    keep = mask.bool()
+    torch.testing.assert_close(out["force"][keep], out["0"][keep], atol = 2e-5, rtol = 1e-5)
+
+
+def test_packed_gradients_match_stock(patched, monkeypatch):
+    model = _model().train()
+    docs = _docs([20, 13, 31], seed = 3)
+    grads = {}
+    for mode in ("0", "force"):
+        model.zero_grad()
+        _packed_logits(model, docs, mode, monkeypatch).float().logsumexp(-1).sum().backward()
+        grads[mode] = {n: p.grad.clone() for n, p in model.named_parameters()
+                       if p.grad is not None and "self_attn" in n and "indexer" not in n}
+    assert grads["0"].keys() == grads["force"].keys() and grads["0"]
+    for name in grads["0"]:
+        torch.testing.assert_close(grads["force"][name], grads["0"][name], atol = 1e-5, rtol = 1e-4)
+
+
+def test_other_attention_routers_and_indexer_stand_ins_are_left_alone(patched, monkeypatch):
+    model = _model(layers = 1)
+    attention = model.model.layers[0].self_attn
+    counts = torch.arange(-4, 21)
+    hidden = torch.zeros(1, 20, 64)
+    monkeypatch.setenv("UNSLOTH_QWEN4_QSA_DOC_FLEX", "force")
+    assert zoo._qsa_doc_flex_ok(attention, hidden, counts, {})
+    assert not zoo._qsa_doc_flex_ok(attention, hidden, counts, {"unsloth_qsa_dense_causal": True})
+    assert not zoo._qsa_doc_flex_ok(attention, hidden, counts[None, None], {})        # 4-D / other masks
+    attention.__dict__["indexer"] = type("Stand", (), {"compress_ratio": RATIO, "token_budget": 1 << 40})()
+    try:
+        assert not zoo._qsa_doc_flex_ok(attention, hidden, counts, {})
+    finally:
+        attention.__dict__.pop("indexer")
+    attention.config._attn_implementation = "other_router"
+    try:
+        assert not zoo._qsa_doc_flex_ok(attention, hidden, counts, {})
+    finally:
+        attention.config._attn_implementation = "sdpa"
+    monkeypatch.setenv("UNSLOTH_QWEN4_QSA_DOC_FLEX", "0")
+    assert not zoo._qsa_doc_flex_ok(attention, hidden, counts, {})
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_block_mask_is_exact_document_causal(seed):
+    g = torch.Generator().manual_seed(seed)
+    b, s = 2, 300 + 37 * seed
+    documents = torch.full((b, s), -1, dtype = torch.int32)
+    for row in range(b):
+        pos, doc = int(torch.randint(0, 20, (1,), generator = g)), 0
+        while pos < s - 5:
+            n = int(torch.randint(1, 160, (1,), generator = g))
+            documents[row, pos: pos + n] = doc
+            pos += n + int(torch.randint(0, 3, (1,), generator = g))
+            doc += 1
+    block_mask = zoo._qsa_document_block_mask(documents)
+    positions = torch.arange(s)
+    want = (documents[:, :, None] == documents[:, None, :]) & (documents[:, None, :] >= 0) & (
+        positions[:, None] >= positions[None, :])
+    dense = block_mask.to_dense()[:, 0].bool()             # [b, nq, nk] block visibility
+    n = dense.shape[-1]
+    padded = torch.nn.functional.pad(want, (0, n * 128 - s, 0, n * 128 - s)).view(b, n, 128, n, 128)
+    needed = padded.any(dim = 4).any(dim = 2)
+    assert bool((dense | ~needed).all())                    # every visible pair lies in a listed block
+    q = torch.randn(b, 2, s, 8, generator = g)
+    k, v = torch.randn(b, 1, s, 8, generator = g), torch.randn(b, 1, s, 8, generator = g)
+    out = flex_attention.flex_attention(q, k, v, block_mask = block_mask, enable_gqa = True)
+    ref = torch.nn.functional.scaled_dot_product_attention(
+        q, k.expand(b, 2, s, 8), v.expand(b, 2, s, 8), attn_mask = want[:, None])
+    rows = want.any(-1)[:, None, :, None].expand_as(ref)
+    torch.testing.assert_close(out[rows], ref[rows], atol = 1e-5, rtol = 1e-5)
+    assert bool((out[~rows] == 0).all())
