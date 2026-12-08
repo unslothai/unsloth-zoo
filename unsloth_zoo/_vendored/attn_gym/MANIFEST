@@ -79,6 +79,12 @@ modifications =
     - triton/backward.py _gather_attn_bwd_dlocal_kv_tma forms its tile starts at
       the offset width (int64 when selected) and narrows only tensor-map
       coordinates to int32.
+    - _backends/triton/tune.py: under torch.use_deterministic_algorithms the tuner
+      pins the first config that launches (keyed apart from timed winners), so
+      tile sizes and accumulation order do not vary between processes.
+    - primitives.py cat_vectors / cat_rows replace tl.cat(..., dim=0) in the dK/dV
+      kernels (backward.py, shared_backward.py) with order-preserving join,
+      permute and reshape: tl.cat's dim keyword needs Triton >= 3.7.
 
 file_count = 18 python modules + this MANIFEST + LICENSE
 

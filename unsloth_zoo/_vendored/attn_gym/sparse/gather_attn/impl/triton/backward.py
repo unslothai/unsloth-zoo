@@ -20,6 +20,8 @@ from unsloth_zoo._vendored.attn_gym._backends.triton.utils import (
 
 from .forward import ROPE_REQUIREMENTS
 from .primitives import (
+    cat_rows,
+    cat_vectors,
     TileConfig,
     can_use_shared_kv_schedule,
     causal_window_mask,
@@ -631,8 +633,8 @@ def _gather_attn_bwd_dsparse_kv(
         delta = tl.sum(grad_output.to(tl.float32) * output.to(tl.float32), axis=1)
         probabilities = tl.where(query_mask, tl.exp(scores - lse), 0.0)
         grad_scores = probabilities * (grad_probabilities - delta)
-        combined_weights = tl.cat(probabilities, grad_scores * SCALE, dim=0)
-        combined_values = tl.cat(grad_output, query, dim=0)
+        combined_weights = cat_vectors(probabilities, grad_scores * SCALE)
+        combined_values = cat_rows(grad_output, query)
         combined_weight_tile = tl.where(
             dot_rows[:, None] == 0,
             combined_weights[None, :],

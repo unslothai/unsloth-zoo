@@ -38,8 +38,7 @@ import unsloth_zoo  # noqa: F401
 
 triton = pytest.importorskip("triton")
 # Version, not hasattr: unsloth_zoo's Triton stub (MLX / no-GPU hosts, reports 3.0.0) answers any attribute.
-# The vendored dK/dV kernel's tl.cat(..., dim = 0) compiles from Triton 3.7 (3.5 / 3.6 reject the keyword), and the
-# 3.5 / 3.6 interpreters cannot run these kernels either.
+# The Triton 3.5 / 3.6 interpreters cannot run these kernels (compiled on a B200 they run there too).
 if tuple(int(x) for x in triton.__version__.split(".")[:2]) < (3, 7):
     pytest.skip("these vendored gather_attn checks need Triton >= 3.7", allow_module_level = True)
 
@@ -236,3 +235,34 @@ def test_zoo_gather_call_passes_heads_unpadded(monkeypatch):
     out = sa._sparse_attn_gather(q, kv, torch.zeros(4), idxs, 0.125)
     assert seen == [((2, 4, 5, 64), (4,))]
     assert out.shape == q.shape and out.is_contiguous()
+
+
+def test_deterministic_mode_pins_the_first_config(monkeypatch):
+    """Timing can pick a different tile config per process, which changes the accumulation order; deterministic
+    algorithms pin the first config that launches and keep it apart from timing-picked winners."""
+    import triton.testing
+    from unsloth_zoo._vendored.attn_gym._backends.triton import tune
+
+    launched = []
+
+    class Kernel:
+        arg_names = ["x"]
+
+        def __getitem__(self, grid):
+            return lambda **kwargs: launched.append(kwargs["BLOCK"])
+
+    configs = [triton.Config({"BLOCK": 16}), triton.Config({"BLOCK": 32})]
+    tuner = tune.TritonTuner(Kernel(), configs, key = lambda args: ("k",))
+    monkeypatch.setenv("UNSLOTH_ATTN_GYM_AUTOTUNE", "1")
+    monkeypatch.setattr(triton.testing, "do_bench", lambda fn, **kw: (fn(), 2.0 if launched[-1] == 16 else 1.0)[1])
+    deterministic = torch.are_deterministic_algorithms_enabled()
+    try:
+        torch.use_deterministic_algorithms(True)
+        tuner[(1,)](x = 0)
+        assert launched == [16]   # untimed: first config, one launch
+        torch.use_deterministic_algorithms(False)
+        launched.clear()
+        tuner[(1,)](x = 0)
+        assert launched[-1] == 32   # timed winner, its own cache entry
+    finally:
+        torch.use_deterministic_algorithms(deterministic)

@@ -142,6 +142,18 @@ def prune_wide_backward_configs(configs, args):
     ]
 
 
+# Modified by Unsloth: tl.cat(a, b, dim=0) in order. tl.cat's dim keyword needs Triton >= 3.7; join, permute and
+# reshape keep the same row order on every Triton the vendored kernels support (>= 3.5).
+@triton.jit
+def cat_vectors(a, b):
+    return tl.reshape(tl.permute(tl.join(a, b), (1, 0)), (2 * a.shape[0],))
+
+
+@triton.jit
+def cat_rows(a, b):
+    return tl.reshape(tl.permute(tl.join(a, b), (2, 0, 1)), (2 * a.shape[0], a.shape[1]))
+
+
 @triton.jit
 def offset_strides(strides, USE_INT64_OFFSETS: tl.constexpr):
     """Select address width before multiplying runtime strides and indices."""
