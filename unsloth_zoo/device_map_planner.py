@@ -1610,6 +1610,18 @@ def attach_tower_input_hooks(model: nn.Module) -> list[str]:
         return []
 
 
+def _offload_refusal(hf_quantizer: Any) -> str:
+    """Why the plan refuses to spill: the bitsandbytes reason only for a bitsandbytes load (a packed GGUF or 16-bit
+    model was told it was a 4-bit one)."""
+    method = getattr(getattr(hf_quantizer, "quantization_config", None), "quant_method", None)
+    method = str(getattr(method, "value", method) or "")
+    name = type(hf_quantizer).__name__.lower()
+    if method == "bitsandbytes" or name.startswith("bnb"):
+        bits = "8-bit" if "8bit" in name else "4-bit"
+        return f"Refusing to offload to CPU/disk: bitsandbytes cannot load a partially offloaded {bits} model."
+    return "Refusing to offload to CPU/disk: this map keeps every weight on a GPU."
+
+
 def _usable_devices(max_memory: Mapping[Any, Any] | None) -> list[int]:
     if max_memory is not None:
         devs = sorted(int(k) for k in max_memory if isinstance(k, int) or str(k).isdigit())
@@ -2339,8 +2351,8 @@ def plan_device_map(
                 if runtime_of else ""
             )
             + "Reduce rows_per_chunk, reduce retained_rows (run the log-softmax under "
-            "no_grad), use a smaller quantisation, or add a GPU. Refusing to offload "
-            "to CPU/disk: bitsandbytes cannot load a partially offloaded 4-bit model."
+            "no_grad), use a smaller quantisation, or add a GPU. "
+            + _offload_refusal(hf_quantizer)
         )
 
     assign, weight_bytes, budgets, reserve_kept = result

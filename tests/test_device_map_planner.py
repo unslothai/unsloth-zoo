@@ -127,6 +127,38 @@ def test_refuses_instead_of_spilling_when_it_cannot_fit():
         )
 
 
+
+def test_refusal_names_bitsandbytes_only_for_a_bitsandbytes_load():
+    """A packed GGUF or 16-bit load that does not fit was told bitsandbytes cannot offload its 4-bit model."""
+    model = _meta(hidden = 256, vocab = 4096, layers = 16)
+
+    class Bnb4BitHfQuantizer:
+        pass
+
+    class Bnb8BitHfQuantizer:
+        pass
+
+    class PackedSizes:
+        def param_element_size(self, model, name, param):
+            return 0.5
+
+    def refusal(hf_quantizer):
+        with pytest.raises(DeviceMapInfeasible) as error:
+            plan_device_map(
+                model,
+                max_memory = {0: "1MiB", 1: "1MiB"},
+                headroom_bytes = 8 * _GiB,
+                hf_quantizer = hf_quantizer,
+            )
+        return str(error.value)
+
+    assert "partially offloaded 4-bit model" in refusal(Bnb4BitHfQuantizer())
+    assert "partially offloaded 8-bit model" in refusal(Bnb8BitHfQuantizer())
+    for hf_quantizer in (None, PackedSizes()):
+        message = refusal(hf_quantizer)
+        assert "bitsandbytes" not in message and "4-bit" not in message
+        assert "Refusing to offload to CPU/disk" in message
+
 def test_quantised_sizes_use_the_storage_dtype():
     """Meta Params4bit keep the unpacked float32 size, so sizes must use the storage dtype."""
     pytest.importorskip("accelerate")
