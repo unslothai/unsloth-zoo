@@ -573,7 +573,7 @@ def _is_transformers_indexer_forward(function):
         pass
     code = getattr(function, "__code__", None)
     filename = str(getattr(code, "co_filename", "")).replace("\\", "/")
-    return "/transformers/models/qwen4_exp/" in filename or "/transformers/models/qwen4_moe/" in filename
+    return any(f"/transformers/models/{family}/" in filename for family in ("qwen4_exp", "qwen4_moe", "qwen4"))
 
 
 def _reference_returns_float_mask(function):
@@ -721,8 +721,9 @@ def patch_qwen4_exp_frozen_table(modeling=None, prefix="Qwen4Exp"):
 
 
 def patch_qwen4_exp():
-    # qwen4_moe (Qwen4-35B-A3B) is a copy of qwen4_exp under Qwen4Moe* names, not a subclass.
-    for load, prefix in ((_qwen4_exp_modeling, "Qwen4Exp"), (_qwen4_moe_modeling, "Qwen4Moe")):
+    # qwen4_moe (Qwen4-35B-A3B) is a copy of qwen4_exp under Qwen4Moe* names, not a subclass. Dense Qwen4 shares the
+    # same top-k QSA attention (no PLE, no MoE), so packed rows get the same document flex mask.
+    for load, prefix in ((_qwen4_exp_modeling, "Qwen4Exp"), (_qwen4_moe_modeling, "Qwen4Moe"), (_qwen4_modeling, "Qwen4")):
         try:
             modeling = load()
         except Exception:
@@ -737,6 +738,11 @@ def _qwen4_exp_modeling():
 
 def _qwen4_moe_modeling():
     import transformers.models.qwen4_moe.modeling_qwen4_moe as modeling
+    return modeling
+
+
+def _qwen4_modeling():
+    import transformers.models.qwen4.modeling_qwen4 as modeling
     return modeling
 
 
