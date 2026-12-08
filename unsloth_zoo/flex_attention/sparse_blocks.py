@@ -151,7 +151,7 @@ def _pack_ascending(selected):
     n_kv = selected.shape[-1]
     ar = torch.arange(n_kv, device = selected.device, dtype = torch.int32)
     num = selected.sum(dim = -1, dtype = torch.int32)
-    # Stable: the unselected tail is ascending too, the exact lists create_block_mask builds.
+    # Stable: keeps the unselected tail ascending, as create_block_mask's lists are.
     ids = torch.where(selected, ar, n_kv).argsort(dim = -1, stable = True).to(torch.int32)
     return num, ids
 
@@ -169,15 +169,14 @@ def _from_kv_blocks_skips_q_blocks():
 def tile_block_mask(any_tiles, all_tiles, mask_mod, q_len, kv_len, block_size = _TILE):
     from torch.nn.attention.flex_attention import BlockMask
     partial = any_tiles & ~all_tiles
-    # Partial and full lists packed together (one argsort each way): from_kv_blocks' own q transpose goes through
-    # a dense scatter per list and dominated the build at short lengths. Same ascending lists as _transpose_ordered.
+    # One argsort packs partial and full lists: from_kv_blocks' own q transpose (a dense scatter per list) dominated short builds.
     kv_num, kv_ids = _pack_ascending(torch.stack((partial, all_tiles)))
     if torch.compiler.is_compiling() or not _from_kv_blocks_skips_q_blocks():
         return BlockMask.from_kv_blocks(
             kv_num[0], kv_ids[0], kv_num[1], kv_ids[1],
             BLOCK_SIZE = block_size, mask_mod = mask_mod, seq_lengths = (q_len, kv_len),
         )
-    # Contiguous like _transpose_ordered's output: flex compiles a different (not bit-identical) dK / dV kernel otherwise.
+    # .contiguous() as in _transpose_ordered: otherwise flex compiles a different, not bit-identical dK/dV kernel.
     q_num, q_ids = _pack_ascending(torch.stack((partial, all_tiles)).transpose(-2, -1).contiguous())
     mask = BlockMask.from_kv_blocks(
         kv_num[0], kv_ids[0], kv_num[1], kv_ids[1],

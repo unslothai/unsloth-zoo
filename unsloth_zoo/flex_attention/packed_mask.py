@@ -13,13 +13,7 @@
 #
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""Document-causal flex BlockMask for packed rows, built from position_ids without create_block_mask.
-
-transformers builds the packed causal flex mask with create_block_mask(_compile = True), which evaluates the mask_mod
-over every (q, kv) element: one Dynamo compile on the first batch (12-15 s on an L4 / A100), another past 2**31
-elements (9-10 s at 64K), and a warm cost growing with the square of the length (36-50 ms at 64K). Documents are contiguous runs
-of position_ids, so the tile layout follows from per-tile first / last document ids in a few small tensor ops, and the
-element mask is an interval: kv in [first token of q's document, q]."""
+"""Causal flex BlockMask for unpadded, cacheless packed position_ids, equal to transformers' result without create_block_mask (per-element mask_mod eval: quadratic, Dynamo compiles)."""
 
 import functools
 
@@ -39,8 +33,6 @@ def _warm_device(cache, tensor, device):
 
 
 def packed_causal_block_mask(position_ids, block_size = _BLOCK):
-    """BlockMask equal to transformers' flex create_causal_mask for packed position_ids [b, s] (no padding, no cache):
-    causal within each document, where a document starts wherever position_ids does not grow by exactly 1."""
     from .sparse_blocks import tile_block_mask
 
     b, s = position_ids.shape
@@ -50,8 +42,7 @@ def packed_causal_block_mask(position_ids, block_size = _BLOCK):
     documents = new_document.cumsum(-1)
     starts = torch.where(new_document, torch.arange(s, device = device), 0).cummax(dim = 1)[0]
 
-    # Documents never decrease, so a tile's first / last document are its first / last token's; the partial
-    # last tile repeats its last document and is never whole.
+    # Documents never decrease, so a tile's first / last token bound its documents; the padded last tile is never whole.
     tail = n * block_size - s
     if tail:
         documents = torch.cat((documents, documents[:, -1:].expand(b, tail)), dim = -1)
@@ -62,7 +53,7 @@ def packed_causal_block_mask(position_ids, block_size = _BLOCK):
         whole[:, -1] = False
     rows = torch.arange(n, device = device)
     lower = rows[:, None] >= rows[None, :]
-    # kv tile j <= q tile i is visible iff a document spans both (high[j] >= low[i] means high[j] == low[i]).
+    # kv tile j <= q tile i is visible iff a document spans both, i.e. high[j] >= low[i].
     visible = lower & (high[:, None, :] >= low[:, :, None])
     same = whole[:, :, None] & whole[:, None, :] & (low[:, :, None] == low[:, None, :])
     full = same & (rows[:, None] > rows[None, :])

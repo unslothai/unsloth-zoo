@@ -14,7 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Packed flex create_causal_mask: the position_ids BlockMask equals transformers' create_block_mask one."""
 import inspect
 
 import pytest
@@ -39,7 +38,6 @@ def patched():
 
 @pytest.fixture(autouse = True)
 def eager_block_mask(monkeypatch):
-    # Reference: transformers' own builder with create_block_mask run eagerly (same result, no CPU compile).
     original = flex.create_block_mask
     monkeypatch.setattr(masking_utils, "create_block_mask", lambda *a, **k: original(*a, **{**k, "_compile": False}))
 
@@ -87,7 +85,7 @@ def _assert_same(ours, reference, elementwise = True):
                  "full_q_num_blocks", "full_q_indices"):
         assert getattr(ours, name).is_contiguous(), name
     assert torch.equal(ours.full_q_num_blocks, reference.full_q_num_blocks)
-    # Whole index tensors, unused tail included: flex reads past the counts, so only identical lists give identical bits.
+    # Compare whole index tensors: flex reads past the counts, so the unused tail must match too.
     for name in ("kv_indices", "full_kv_indices", "q_indices", "full_q_indices"):
         assert torch.equal(getattr(ours, name), getattr(reference, name)), name
     assert tuple(ours.seq_lengths) == tuple(reference.seq_lengths)
@@ -119,7 +117,6 @@ def test_builder_matches_transformers(patched, case):
 
 @pytest.mark.parametrize("case", [2, 3, 4, 5])
 def test_patched_create_causal_mask_uses_it_for_packed_rows(patched, case):
-    # Single-document rows (cases 0, 1, 6) stay on the maskless causal skip.
     position_ids = CASES[case]
     before = misc.PACKED_FLEX_MASK_STATS["built"]
     ours = patched.create_causal_mask(config = _config(), **_kwargs(position_ids))
@@ -157,7 +154,6 @@ def test_declines_keep_transformers_builder(patched, monkeypatch):
     seen = []
     eager = masking_utils.create_block_mask
     monkeypatch.setattr(masking_utils, "create_block_mask", lambda *a, **k: seen.append(1) or eager(*a, **k))
-    # A padding mask, an and_mask_function and the kill switch all keep transformers' builder.
     patched.create_causal_mask(config = _config(), **_kwargs(position_ids, attention_mask = torch.ones(1, 160, dtype = torch.long)))
     patched.create_causal_mask(config = _config(), **_kwargs(position_ids, and_mask_function = lambda b, h, q, k: q >= 0))
     monkeypatch.setenv("UNSLOTH_FLEX_PACKED_MASK", "0")

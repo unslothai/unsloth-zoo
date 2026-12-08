@@ -1067,8 +1067,6 @@ def _from_kv_blocks_takes_seq_lengths():
 
 
 def _packed_flex_causal_mask(signature, args, kwargs, masking_utils):
-    """create_causal_mask's flex BlockMask for an unpadded, cacheless batch, built from position_ids without
-    create_block_mask (exact same tiles and elements), else None. UNSLOTH_FLEX_PACKED_MASK=0 disables."""
     if signature is None or _is_tracing_masks():
         return None
     if os.environ.get(_PACKED_FLEX_MASK_ENV, "1") == "0":
@@ -1088,7 +1086,6 @@ def _packed_flex_causal_mask(signature, args, kwargs, masking_utils):
         elif name in arguments and parameter.kind is inspect.Parameter.VAR_POSITIONAL:
             if arguments.pop(name):
                 return None
-    # Only the plain causal arguments: or / and mask functions, block_sequence_ids and the like keep transformers'.
     for name, value in arguments.items():
         if value is not None and name not in _PLAIN_CAUSAL_MASK_ARGUMENTS:
             return None
@@ -1112,7 +1109,7 @@ def _packed_flex_causal_mask(signature, args, kwargs, masking_utils):
     cache_position = arguments.get("cache_position", None)
     if cache_position is not None and (not isinstance(cache_position, torch.Tensor) or cache_position.numel() != q_length):
         return None
-    try:   # a registered custom flex mask interface keeps its own builder
+    try:
         if masking_utils.ALL_MASK_ATTENTION_FUNCTIONS["flex_attention"] is not masking_utils.flex_attention_mask:
             return None
     except Exception:
