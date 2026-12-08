@@ -8,7 +8,7 @@ import itertools
 import json
 import threading
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -2314,6 +2314,21 @@ def test_batched_qwen4_decode_rows_run_the_plain_moe_bit_for_bit(monkeypatch):
         plans = [layer.mlp._unsloth_moe_routed.batch_plans.get(2) for layer in lm.layers]
         assert all(plan is not None and plan.verdict is True for plan in plans)
     assert mx.array_equal(mx.concatenate(alone).view(mx.uint16), batched.view(mx.uint16))
+
+
+@pytest.mark.parametrize("width, seqs, tree, trim, simd, scopes, training, outer, mode, raised", [(4, 1, 0, 0, 1, 1, 0, 0, 2, 1), (5, 1, 0, 0, 1, 1, 0, 0, 0, 0), (2, 2, 0, 0, 1, 1, 0, 0, 2, 1), (3, 2, 0, 0, 1, 1, 0, 0, 0, 0), (2, 1, 2, 0, 1, 1, 0, 0, 0, 0), (3, 1, 0, 1, 1, 1, 0, 0, 0, 1), (4, 1, 0, 0, 0, 1, 0, 0, 0, 0),
+                                                                                                     (4, 1, 0, 0, 1, 0, 0, 0, 0, 0), (4, 1, 0, 0, 1, 2, 0, 0, 0, 1), (4, 1, 0, 0, 1, 3, 0, 0, 0, 0), (4, 1, 0, 0, 1, 1, 1, 0, 0, 0), (4, 1, 0, 0, 1, 1, 0, 1000, 0, 1), (4, 1, 0, 0, 1, 1, 0, 0, 1, 1)])
+def test_narrow_fast_verify_rounds_take_larger_command_buffers_on_simd_matrix_gpus(width, seqs, tree, trim, simd, scopes, training, outer, mode, raised):
+    # Fast Verify is asked for and covering, but runs only under the lane scope as installed (scopes 1, 2) at step time, whatever the drafter's flag (set only without it); an adaptive round drafts 8 wide and is trimmed to `width`; mode 0 swaps a cache entry in the verify, 1 raises in it, 2 accepts and fails in the commit.
+    I, S, seen = importlib.import_module("unsloth_zoo.mlx.inference"), importlib.import_module("unsloth_zoo.mlx.speculative"), []
+    limits, plan = lambda: tuple(map(S._mlx_buffer_setting, ("MLX_MAX_OPS_PER_BUFFER", "MLX_MAX_MB_PER_BUFFER"))), S.RoundPlan("round", rows = (S.RowPlan("draft", 7),), trim = True) if trim else S.RoundPlan("round", rows = (S.RowPlan("copy", width - 1),) * seqs, tree = tree)
+    controller, drafter = type("C", (S.DraftController,), {"plan": lambda self, *a: plan, "trim": lambda self, *a: S.RoundPlan("round", rows = (S.RowPlan("draft", width - 1),))})(max_depth = 7), SimpleNamespace(catch_up = lambda *a: None, draft = lambda *a: mx.zeros((1, 7), mx.int32), settle = lambda *a: None, fast_verify = scopes in (0, 3))
+    with patch.object(I, "fast_verify_requested", lambda m: True), patch.object(I, "fast_verify_covers", lambda m: True): engine = S.SpeculativeEngine(SimpleNamespace(training = training, _unsloth_lane_verify_scopes = int(scopes in (1, 3))), controller, drafter); engine.lm._unsloth_lane_verify_scopes = int(scopes in (1, 2))
+    engine.__dict__.update(_cache = [None], _batch_rounds = True, _rows = [SimpleNamespace(uid = i, finished = False, pending = 1, tokens = [1], draft = SimpleNamespace(prefetched = 1), proposer = SimpleNamespace(propose = lambda t, n: [2] * n), emitted = 0, draft_n = 0, draft_n_accepted = 0, logprobs = lambda *a: None, draw = lambda *a: (mx.full((8,), 2), None), take = lambda *a: []) for i in range(seqs)],
+                           _states = lambda **k: [], _extend = lambda p, s: p, _tree_plan = lambda p, s: p, _tree_round = lambda p, s: None, _plain = lambda *a: iter(()), _verify = lambda inputs: seen.append((inputs.size, limits())) or (1 / 0 if mode == 1 else mode == 0 and engine._cache.__setitem__(0, object())) or
+                           (mx.zeros(inputs.shape + (1,)), None, SimpleNamespace(abort = lambda: mode or seen.append(limits()), validate = lambda p: None, commit = lambda p: seen.append(limits()) or 1 / 0)))
+    with patch.object(I, "_simd_matrix_gpu", lambda: simd), mx.config.scoped_update(MLX_MAX_OPS_PER_BUFFER = outer, MLX_MAX_MB_PER_BUFFER = outer) if outer else contextlib.nullcontext(): before = (limits(), pytest.raises(ZeroDivisionError, list, engine.step()) if mode else list(engine.step()), limits())
+    assert before[0] == before[2] and engine._round_budget is None and seen == [(width * seqs, limit := tuple(max(x, 400) for x in before[0]) if raised else before[0]), limit][: 0 if tree else 2 - (mode == 1)]
 
 
 @pytest.mark.parametrize("simd_matrix", [True, False])

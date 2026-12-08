@@ -30,7 +30,7 @@ import re
 import sys
 import time
 import weakref
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from collections import deque
 from dataclasses import dataclass, field, replace
 from itertools import combinations, product
@@ -1711,31 +1711,46 @@ def _initial_tree_rows(model, controller, drafter, row):
 
 # Wide verifies bind whole expert banks; mlx counts their full extent and would split each layer's command buffer.
 _VERIFY_BUFFER_MB = 256
-# mlx's own Metal default by architecture suffix; mx.config caches whatever default its first read passes.
-_MLX_BUFFER_MB = {"s": 50, "d": 50}
+# Narrow Fast Verify rounds on SIMD-group GPUs are host-bound; fewer command buffers cut their encoding time.
+_SIMD_ROUND_ROWS, _SIMD_ROUND_BUFFER = 4, 400
+# mlx's own Metal defaults by architecture suffix; mx.config caches whatever default its first read passes.
+_MLX_BUFFER_DEFAULTS = {"MLX_MAX_OPS_PER_BUFFER": {"p": 20, "s": 50, "d": 50}, "MLX_MAX_MB_PER_BUFFER": {"s": 50, "d": 50}}
 
 
-def _mlx_buffer_mb():
+def _mlx_buffer_setting(name):
     from .attention import mlx_setting
 
     architecture = str(mx.device_info(mx.gpu).get("architecture", ""))
-    return mlx_setting("MLX_MAX_MB_PER_BUFFER", _MLX_BUFFER_MB.get(architecture[-1:], 40))
+    return mlx_setting(name, _MLX_BUFFER_DEFAULTS[name].get(architecture[-1:], 40))
 
 
-def _verify_buffer_budget():
+def _buffer_budget(**floors):
     if not (hasattr(getattr(mx, "config", None), "scoped_update") and mx.metal.is_available()):
         return nullcontext()
     try:
-        current = _mlx_buffer_mb()
+        raised = {name: max(_mlx_buffer_setting(name), floor) for name, floor in floors.items()}
     except (RuntimeError, ValueError):   # Metal built in but no reachable GPU
         return nullcontext()
-    return mx.config.scoped_update(MLX_MAX_MB_PER_BUFFER = max(current, _VERIFY_BUFFER_MB))
+    return mx.config.scoped_update(**raised)
+
+
+def _verify_buffer_budget():
+    return _buffer_budget(MLX_MAX_MB_PER_BUFFER = _VERIFY_BUFFER_MB)
+
+
+def _round_buffer_budget(fast_verify, rows):
+    from .inference import _simd_matrix_gpu
+
+    if not (fast_verify and rows <= _SIMD_ROUND_ROWS and _simd_matrix_gpu()):
+        return nullcontext()
+    return _buffer_budget(MLX_MAX_OPS_PER_BUFFER = _SIMD_ROUND_BUFFER, MLX_MAX_MB_PER_BUFFER = _SIMD_ROUND_BUFFER)
 
 
 class SpeculativeEngine:
     """Rows join and leave only between steps, each holding one pending token; caches hold the rest."""
 
     _taps: list[int] | None = None
+    _round_budget: ExitStack | None = None
 
     def __init__(self, model, controller: DraftController, drafter = None, logprobs: bool = False):
         from mlx_vlm.speculative.common import generation_stream, verify_forward
@@ -1874,7 +1889,12 @@ class SpeculativeEngine:
             self._extension_streak = False
             self._materialize_deferred()
         try:
-            emitted = self._round(plan, states) if plan.kind == "round" else None
+            with ExitStack() as budget:
+                self._round_budget = budget
+                try:
+                    emitted = self._round(plan, states) if plan.kind == "round" else None
+                finally:
+                    self._round_budget = None
             for taken in [emitted] if emitted is not None else self._plain(max(1, plan.length), states, waiting):
                 for row, tokens in zip(self._rows, taken):
                     if tokens or emitted is not None:
@@ -1924,6 +1944,14 @@ class SpeculativeEngine:
         if states[0].remaining is not None:
             depth = min(depth, states[0].remaining - 1)
         return (trained, depth) if depth > trained and self.drafter.extension_serves(self._rows[0].draft, depth) else None
+
+    def _size_round_budget(self, rows: int):
+        # Sized once the verify's rows are known: an adaptive round is planned wide and trimmed after drafting.
+        budget, self._round_budget = self._round_budget, None
+        if budget is not None:
+            # Fast Verify's routes run wherever its scope is installed, as `_verify` reads it; a failed probe installs none.
+            lane = getattr(self.lm, "_unsloth_lane_verify_scopes", 0) and not self.lm.training
+            budget.enter_context(_round_buffer_budget(lane, rows))
 
     def _verify_scope(self, plan: RoundPlan):
         from .inference import deeper_causal_verify
@@ -2289,6 +2317,7 @@ class SpeculativeEngine:
                     drafting = mx.array([[spec.length if spec.source == "draft" else 0] for spec in plan.rows])
                     padded = mx.pad(drafts[:, : width - 1], [(0, 0), (0, max(width - 1 - draft_depth, 0))])
                     inputs = mx.concatenate([inputs[:, :1], mx.where(columns < drafting, padded, inputs[:, 1:])], axis = 1)
+        self._size_round_budget(inputs.shape[0] * inputs.shape[1])
         entries = list(self._cache)
         with mx.stream(self._stream), _defer_gdn_replay(deferred), self._verify_scope(plan):
             logits, hidden, transaction = self._verify(inputs)

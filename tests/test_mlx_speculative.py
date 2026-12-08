@@ -871,7 +871,7 @@ def test_only_the_verify_forward_is_built_as_a_verify_block():
     import mlx.core as mx
 
     raised = hasattr(mx, "config") and mx.metal.is_available()
-    before = (budget := importlib.import_module("unsloth_zoo.mlx.speculative")._mlx_buffer_mb if raised else lambda: None)()
+    before = (budget := (lambda: importlib.import_module("unsloth_zoo.mlx.speculative")._mlx_buffer_setting("MLX_MAX_MB_PER_BUFFER")) if raised else lambda: None)()
     marked = lambda: getattr(inference._VERIFY_STATE, "attention", False)
     seen = []
     engine = _bare_engine(SpeculativeEngine, _kwargs = dict, _hidden = lambda out: None)
