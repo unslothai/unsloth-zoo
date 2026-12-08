@@ -337,8 +337,8 @@ def _activation_bytes_without_checkpointing(model, batch, length, chunked = Fals
     layers = getattr(text, "num_hidden_layers", None)
     if not hidden or not layers:
         return None
-    intermediate = getattr(text, "intermediate_size", None) or 4 * hidden
-    heads = getattr(text, "num_attention_heads", None) or 1
+    intermediate = _config_get(text, "intermediate_size") or 4 * hidden
+    heads = _config_get(text, "num_attention_heads") or 1
     kv = (_config_get(text, "num_key_value_heads") or heads) * (_config_get(text, "head_dim") or hidden // heads)
     from .loader import _model_dtype
     dtype = _model_dtype(model)
@@ -356,7 +356,7 @@ def _activation_bytes_without_checkpointing(model, batch, length, chunked = Fals
     dropout = 0.0
     for name in ("attention_dropout", "attn_pdrop", "attention_probs_dropout_prob", "attn_dropout"):
         try:
-            dropout = max(dropout, float(getattr(text, name, 0.0) or 0.0))
+            dropout = max(dropout, float(_config_get(text, name, 0.0) or 0.0))
         except (TypeError, ValueError):
             pass
     # Eager attention and SDPA with dropout (CPU math path) keep B x H x L x L for backward.

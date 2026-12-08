@@ -207,9 +207,9 @@ def _config_get(config, name, default = None):
             per_layer = getattr(config, "per_layer_config", None)
             per_layer = list(per_layer) if per_layer is not None else []
             values = [v for v in (getattr(layer, name, None) for layer in per_layer) if v is not None]
+            return max(values) if values else default
         except Exception:
-            values = []
-        return max(values) if values else default
+            return default
     return default if value is None else value
 pass
 

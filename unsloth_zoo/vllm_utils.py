@@ -5122,12 +5122,17 @@ def _vllm_flashinfer_head_size_ok(config) -> bool:
         head_dim = getattr(text_config, "attention_head_dim", None) or head_dim
     if not head_dim:
         hidden = getattr(text_config, "hidden_size", None)
-        heads = getattr(text_config, "num_attention_heads", None)
+        heads = _config_get(text_config, "num_attention_heads")
         if not hidden or not heads:
             return False
         head_dim = hidden // heads
     sizes.add(head_dim)
-    global_head_dim = getattr(text_config, "global_head_dim", None)  # Gemma-4 full-attention layers
+    try:  # _config_get keeps only the largest per-layer value; every layer's head size must fit
+        per_layer = getattr(text_config, "per_layer_config", None)
+        sizes.update(v for v in (getattr(layer, "head_dim", None) for layer in (list(per_layer) if per_layer is not None else ())) if v)
+    except Exception:
+        pass
+    global_head_dim = _config_get(text_config, "global_head_dim")  # Gemma-4 full-attention layers
     if global_head_dim:
         sizes.add(global_head_dim)
     return all(isinstance(x, int) and x in _VLLM_FLASHINFER_HEAD_SIZES for x in sizes)
