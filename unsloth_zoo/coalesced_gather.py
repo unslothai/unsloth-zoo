@@ -34,16 +34,17 @@ def _enabled():
 
 def _bucket_bytes():
     try:
-        mb = float(os.environ.get("UNSLOTH_COALESCED_GATHER_BUCKET_MB", "256"))
-    except ValueError:
-        mb = 256.0
-    return max(int(mb * (1 << 20)), 1)
+        return max(int(float(os.environ.get("UNSLOTH_COALESCED_GATHER_BUCKET_MB", "256")) * (1 << 20)), 1)
+    except (ValueError, OverflowError):
+        return 256 << 20
 
 
 def _plan(t):
     """(group, world, coordinate, shard dim or None), or None if not coalescible."""
     from torch.distributed.tensor import Replicate, Shard
     mesh = t.device_mesh
+    if mesh.get_coordinate() is None:  # this rank is outside the mesh
+        return None
     shard = None
     for i, placement in enumerate(t.placements):
         if type(placement) is Replicate:
@@ -98,10 +99,13 @@ def coalesced_full_tensors(tensors, fallback = None):
         for s in padded:
             nbytes *= s
         seg = -(-nbytes // _ALIGN) * _ALIGN
+        if seg * world > limit:  # larger than a bucket: gathered alone, no extra send / recv copies
+            slow.append(i)
+            continue
         device = t.to_local().device
         key = (id(group), device)
         open_ = buckets.setdefault(key, [])
-        if not open_ or (open_[-1]["row"] + seg) * world > limit and open_[-1]["items"]:
+        if not open_ or (open_[-1]["row"] + seg) * world > limit:
             open_.append({"group": group, "world": world, "coord": coord, "device": device, "row": 0, "items": []})
         bucket = open_[-1]
         bucket["items"].append((i, t, dim, padded, bucket["row"], nbytes))

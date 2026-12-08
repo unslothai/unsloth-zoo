@@ -76,15 +76,23 @@ res["one"] = calls[0]
 res["equal"] = all(o.dtype == f.dtype and o.shape == f.shape and o.is_contiguous() and torch.equal(raw(o), raw(f))
                    for o, f in zip(out, fulls))
 res["plain_passthrough"] = out[-1] is inputs[-1]
+# gloo has no float8 collectives, so per-tensor full_tensor() cases skip fp8.
+no_fp8 = [(d, f) for d, f in zip(dts, fulls) if f.element_size() > 1]
 os.environ["UNSLOTH_COALESCED_GATHER_BUCKET_MB"] = "0.00001"
 calls[0] = 0
-small = cg.coalesced_full_tensors(inputs)
+small = cg.coalesced_full_tensors([d for d, _ in no_fp8])
 res["tiny_buckets"] = calls[0]
-res["tiny_equal"] = all(torch.equal(raw(a), raw(b)) for a, b in zip(small[:-1], fulls))
+res["tiny_equal"] = all(torch.equal(raw(a), raw(f)) for a, (_, f) in zip(small, no_fp8))
+bad = []
+for v in ("inf", "nan", "x"):
+    os.environ["UNSLOTH_COALESCED_GATHER_BUCKET_MB"] = v
+    calls[0] = 0
+    r = cg.coalesced_full_tensors(inputs)
+    bad.append(calls[0] == 1 and all(torch.equal(raw(a), raw(b)) for a, b in zip(r[:-1], fulls)))
+res["bad_bucket_env"] = bad
 os.environ.pop("UNSLOTH_COALESCED_GATHER_BUCKET_MB")
 os.environ["UNSLOTH_COALESCED_GATHER"] = "0"
 calls[0] = 0
-no_fp8 = [(d, f) for d, f in zip(dts, fulls) if f.element_size() > 1]
 off = cg.coalesced_full_tensors([d for d, _ in no_fp8])
 res["killswitch"] = calls[0]
 res["killswitch_equal"] = all(torch.equal(o, f) for o, (_, f) in zip(off, no_fp8))
@@ -100,6 +108,16 @@ if W == 4:
     r = cg.coalesced_full_tensors(two)
     res["mesh2d"] = [torch.equal(r[0], a), torch.equal(r[1], b), torch.equal(r[2], a)]
     res["mesh2d_calls"] = calls[0]
+    # A mesh over ranks 0-1 only: ranks 2-3 are outside it and take full_tensor().
+    from torch.distributed.device_mesh import DeviceMesh
+    sub = DeviceMesh("cpu", [0, 1])
+    c = torch.randn(7, 3)
+    d = distribute_tensor(c, sub, [Shard(0)])
+    calls[0] = 0
+    r = cg.coalesced_full_tensors([d])[0]
+    res["submesh"] = torch.equal(r, c) if rank < 2 else tuple(r.shape) == tuple(d.full_tensor().shape)
+    res["submesh_calls"] = calls[0]
+res["rank"] = rank
 json.dump(res, open(os.path.join(sys.argv[1], "rank%d.json" % rank), "w"))
 dist.destroy_process_group()
 """
@@ -195,11 +213,14 @@ def test_coalesced_full_tensors_bitwise_one_collective(tmp_path, ranks):
     for res in _run(tmp_path, _HELPER_WORKER, ranks, helper):
         assert res["equal"] and res["plain_passthrough"], res
         assert res["one"] == 1, res  # every dtype and shard dim in one bucket
-        assert res["tiny_buckets"] == res["sharded"] and res["tiny_equal"], res  # bucket cap: one per tensor
+        # Over the bucket cap: per-tensor full_tensor(); only the zero-byte (0, 4) tensor still fits a bucket.
+        assert res["tiny_buckets"] == 1 and res["tiny_equal"], res
+        assert res["bad_bucket_env"] == [True, True, True], res  # unparsable cap: default 256 MiB
         assert res["killswitch"] == 0 and res["killswitch_equal"], res  # UNSLOTH_COALESCED_GATHER=0: full_tensor()
         if ranks == 4:
             # tp group and dp group: one each; Shard on both mesh dims falls back to full_tensor().
             assert res["mesh2d"] == [True, True, True] and res["mesh2d_calls"] == 2, res
+            assert res["submesh"] and res["submesh_calls"] == (1 if res["rank"] < 2 else 0), res
 
 
 def test_fsdp2_lora_state_dict_coalesced(tmp_path):
