@@ -722,8 +722,7 @@ def patch_qwen4_exp_frozen_table(modeling=None, prefix="Qwen4Exp"):
 
 
 def patch_qwen4_exp():
-    # qwen4_moe (Qwen4-35B-A3B) is a copy of qwen4_exp under Qwen4Moe* names, not a subclass. Dense Qwen4 shares the
-    # same top-k QSA attention (no PLE, no MoE), so packed rows get the same document flex mask.
+    # qwen4_moe and dense qwen4 copy qwen4_exp's top-k QSA attention under their own names, not as subclasses.
     for load, prefix in ((_qwen4_exp_modeling, "Qwen4Exp"), (_qwen4_moe_modeling, "Qwen4Moe"), (_qwen4_modeling, "Qwen4")):
         try:
             modeling = load()
@@ -1069,23 +1068,21 @@ QWEN4_QSA_INDEXER_COMPILE_STATS = {"compiled": 0, "eager": 0}
 
 
 def _topk_compiled_indexer(module, reference):
-    """The stock indexer forward, compiled the way Unsloth compiles an unpatched indexer class.
+    """Stock indexer forward compiled with the options of the family's Unsloth compiled module, if one exists.
 
-    Unsloth's compiler wraps the stock QSAIndexer.forward in torch_compile_with_fallback, but this patched forward is
-    emitted as is, so every call it hands back to the stock forward (each prefill and decode step of generate, which
-    pass a cache) ran it eagerly: dense Qwen4 generate was 5-8% slower. Only a family Unsloth's compiler compiled (its
-    generated module holds `torch_compile_options`) gets the compiled copy, with the same options; uncompiled models
-    keep the eager forward. UNSLOTH_QWEN4_QSA_COMPILED_INDEXER=0 disables."""
-    # transformers.models.<family>.modeling_<family> -> unsloth_compiled_module_<family>. The instance's class can be
-    # the stock one (block compile rebinds forwards in place), so its module does not name the compiled module.
+    The compiler emits the patched forward uncompiled, so calls handed back to the stock forward ran eagerly.
+    UNSLOTH_QWEN4_QSA_COMPILED_INDEXER=0 disables."""
+    # An outer compile already traces the stock forward.
+    if torch.compiler.is_compiling():
+        return reference
+    # Named from the reference, not the instance: block compile can leave the stock class in place.
     family = str(getattr(reference, "__module__", "")).split(".")
     owner = f"unsloth_compiled_module_{family[-2]}" if len(family) >= 2 else ""
     options = getattr(sys.modules.get(owner), "torch_compile_options", None)
     if not isinstance(options, dict) or os.environ.get(
         "UNSLOTH_QWEN4_QSA_COMPILED_INDEXER", "1"
     ).strip().lower() in ("0", "false", "off", "no"):
-        if not torch.compiler.is_compiling():
-            QWEN4_QSA_INDEXER_COMPILE_STATS["eager"] += 1
+        QWEN4_QSA_INDEXER_COMPILE_STATS["eager"] += 1
         return reference
     key = (reference, owner)
     compiled = _TOPK_COMPILED_INDEXER.get(key)
@@ -1093,8 +1090,7 @@ def _topk_compiled_indexer(module, reference):
         from .utils import torch_compile_with_fallback
         compiled = torch_compile_with_fallback(fullgraph = False, dynamic = True, options = options)(reference)
         _TOPK_COMPILED_INDEXER[key] = compiled
-    if not torch.compiler.is_compiling():
-        QWEN4_QSA_INDEXER_COMPILE_STATS["compiled"] += 1
+    QWEN4_QSA_INDEXER_COMPILE_STATS["compiled"] += 1
     return compiled
 
 

@@ -143,11 +143,9 @@ def test_dense_qwen4_padded_rows_match_stock(patched, monkeypatch):
     torch.testing.assert_close(out["force"][keep], out["0"][keep], atol = 2e-5, rtol = 1e-5)
 
 
-
 @pytest.fixture
 def compiled_owner(patched, monkeypatch):
-    """Stand in for Unsloth's compiled module (unsloth_compiled_module_qwen4 holds `torch_compile_options`); the
-    compile decorator records what it wraps and counts the calls instead of compiling."""
+    """Fake unsloth_compiled_module_qwen4; the compile decorator records and counts instead of compiling."""
     import unsloth_zoo.temporary_patches.utils as zoo_utils
     wrapped, calls = [], [0]
 
@@ -215,3 +213,11 @@ def test_dense_qwen4_uncompiled_owner_keeps_the_eager_indexer(patched, monkeypat
     reference = zoo._TOPK_REFERENCE[("Qwen4TextQSAIndexer", "indexer")]
     assert zoo._topk_compiled_indexer(indexer, reference) is reference
     assert not zoo._TOPK_COMPILED_INDEXER
+
+
+def test_dense_qwen4_outer_compile_traces_the_stock_indexer(compiled_owner, monkeypatch):
+    wrapped, calls = compiled_owner
+    reference = zoo._TOPK_REFERENCE[("Qwen4TextQSAIndexer", "indexer")]
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    assert zoo._topk_compiled_indexer(None, reference) is reference
+    assert not wrapped and not zoo._TOPK_COMPILED_INDEXER
