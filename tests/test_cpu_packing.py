@@ -41,8 +41,10 @@ def test_cpu_packing_supported_and_opt_out(monkeypatch):
     from unsloth_zoo.cpu import trainer
     trainer.cpu_packing_supported.cache_clear()
     from transformers import masking_utils
+    from packaging.version import Version
+    torch_2_6 = Version(torch.__version__.split("+")[0]) >= Version("2.6.0")
     expected = hasattr(masking_utils, "find_packed_sequence_indices") and \
-        getattr(masking_utils, "_is_torch_greater_or_equal_than_2_6", False)
+        getattr(masking_utils, "_is_torch_greater_or_equal_than_2_6", torch_2_6)
     assert trainer.cpu_packing_supported() == expected
     monkeypatch.setenv("UNSLOTH_CPU_PACKING", "0")
     trainer.cpu_packing_supported.cache_clear()
@@ -57,6 +59,27 @@ def test_cpu_packing_supported_and_opt_out(monkeypatch):
         assert (args.packing, args.padding_free, args.eval_packing) == (False, False, False)
     finally:
         monkeypatch.delenv("UNSLOTH_CPU_PACKING")
+        trainer.cpu_packing_supported.cache_clear()
+
+
+def test_packing_supported_without_the_torch_flag(monkeypatch):
+    """transformers 5.x dropped masking_utils._is_torch_greater_or_equal_than_2_6 (it requires torch >= 2.6): its
+    absence must not turn CPU packing / padding_free off, only an explicit False flag or an old torch may."""
+    from unsloth_zoo.cpu import trainer
+    from transformers import masking_utils
+    from packaging.version import Version
+    if not hasattr(masking_utils, "find_packed_sequence_indices"):
+        pytest.skip("transformers without packed sequence masks")
+    torch_2_6 = Version(torch.__version__.split("+")[0]) >= Version("2.6.0")
+    try:
+        monkeypatch.delattr(masking_utils, "_is_torch_greater_or_equal_than_2_6", raising = False)
+        trainer.cpu_packing_supported.cache_clear()
+        assert trainer.cpu_packing_supported() is torch_2_6
+        monkeypatch.setattr(masking_utils, "_is_torch_greater_or_equal_than_2_6", False, raising = False)
+        trainer.cpu_packing_supported.cache_clear()
+        assert trainer.cpu_packing_supported() is False
+    finally:
+        monkeypatch.undo()
         trainer.cpu_packing_supported.cache_clear()
 
 

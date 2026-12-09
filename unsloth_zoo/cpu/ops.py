@@ -928,6 +928,106 @@ def patch_cpu_sdpa_causal_right_pad():
     return True
 
 
+SDPA_PACKED_ENGAGED = [0]
+
+
+def _packed_wanted():
+    return os.environ.get("UNSLOTH_CPU_SDPA_PACKED", "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+def _packed_causal_segments(mask, q_len, k_len):
+    """Document lengths per batch row when mask is exactly a block-diagonal causal mask with at least two blocks in
+    some row (packing / padding-free batches: transformers builds it from position_ids resets), else None."""
+    if torch.compiler.is_compiling():
+        return None
+    if not (isinstance(mask, torch.Tensor) and mask.dtype == torch.bool and mask.dim() == 4 and mask.device.type == "cpu"
+            and q_len == k_len and q_len > 1 and mask.shape[1] == 1
+            and mask.shape[-2] == q_len and mask.shape[-1] == k_len) or isinstance(mask, torch.fx.Proxy):
+        return None
+    cache = not mask.is_inference()
+    stamp = getattr(mask, "_unsloth_packed_segments", None) if cache else None
+    if stamp is not None and stamp[0] == _CAUSAL_PAD_EPOCH[0]:
+        return stamp[1]
+    segments = []
+    positions = torch.arange(q_len)
+    causal = None
+    for row in mask[:, 0]:
+        # A row's first visible key is its document's first token; a document starts where a row sees only keys
+        # from itself onwards. Any other pattern (padding, sliding windows, prefixes) fails the equality below.
+        first = row.to(torch.uint8).argmax(-1)
+        starts = first == positions
+        if not bool(starts[0]):
+            segments = None
+            break
+        seg = starts.cumsum(0)
+        if causal is None:
+            causal = torch.ones(q_len, k_len, dtype = torch.bool).tril_()
+        if not torch.equal(row, (seg[:, None] == seg[None, :]) & causal):
+            segments = None
+            break
+        bounds = starts.nonzero().squeeze(-1).tolist() + [q_len]
+        segments.append([b - a for a, b in zip(bounds[:-1], bounds[1:])])
+    if segments is not None and max(len(x) for x in segments) < 2:
+        segments = None  # one document per row: plain causal, nothing to skip
+    if cache:
+        try:
+            mask._unsloth_packed_segments = (_CAUSAL_PAD_EPOCH[0], segments)
+        except Exception:
+            pass
+    return segments
+
+
+def patch_cpu_sdpa_packed_documents():
+    """Packed / padding-free CPU attention one document at a time with is_causal.
+
+    A packed row reaches SDPA as one [T, T] block-diagonal causal mask, and torch's CPU flash kernel computes every
+    query-key block of it, masked or not: a 2048-token row of 9 documents does ~9x the attention work it needs, and the
+    causal half of each document is not skipped either. Each document's slice of query / key / value is attended on
+    its own as plain causal attention, the outputs concatenated back in order; the result is the same attention up to
+    the kernel's summation order. Engages only on a mask that is exactly block-diagonal causal (checked once per mask)
+    and in eager mode; UNSLOTH_CPU_SDPA_PACKED=0 disables it."""
+    if not _packed_wanted():
+        return False
+    try:
+        from transformers.integrations import sdpa_attention
+        from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+        original = ALL_ATTENTION_FUNCTIONS["sdpa"]
+    except Exception:
+        return False
+    if getattr(original, "_unsloth_cpu_packed", False):
+        return True
+
+    @functools.wraps(original)
+    def sdpa_attention_forward(module, query, key, value, attention_mask, *args, **kwargs):
+        segments = None
+        if (isinstance(query, torch.Tensor) and isinstance(key, torch.Tensor) and isinstance(value, torch.Tensor)
+                and query.device.type == "cpu" and not args and kwargs.get("is_causal", None) in (None, True)
+                and getattr(module, "is_causal", True) and kwargs.get("position_bias", None) is None
+                and kwargs.get("cache", None) is None and not kwargs.get("dropout", 0.0)
+                and query.shape[0] == key.shape[0] == value.shape[0]):
+            segments = _packed_causal_segments(attention_mask, query.shape[-2], key.shape[-2])
+        if segments is None or len(segments) != query.shape[0]:  # a broadcast mask row would drop batch rows
+            return original(module, query, key, value, attention_mask, *args, **kwargs)
+        SDPA_PACKED_ENGAGED[0] += 1
+        rows = []
+        for b, lengths in enumerate(segments):
+            parts = (x[b:b + 1].split(lengths, dim = 2) for x in (query, key, value))
+            rows.append(torch.cat([original(module, q, k, v, None, **kwargs)[0] for q, k, v in zip(*parts)], dim = 1))
+        return (rows[0] if len(rows) == 1 else torch.cat(rows, dim = 0)), None
+
+    sdpa_attention_forward._unsloth_cpu_packed = True
+    if not _CAUSAL_PAD_STEP_HOOK:
+        try:
+            from torch.optim.optimizer import register_optimizer_step_post_hook
+            _CAUSAL_PAD_STEP_HOOK.append(register_optimizer_step_post_hook(invalidate_causal_pad_verdicts))
+        except Exception:
+            pass
+    ALL_ATTENTION_FUNCTIONS["sdpa"] = sdpa_attention_forward
+    if getattr(sdpa_attention, "sdpa_attention_forward", None) is original:
+        sdpa_attention.sdpa_attention_forward = sdpa_attention_forward
+    return True
+
+
 COMPILED_CAUSAL_PAD_ENGAGED = [0]
 
 

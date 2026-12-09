@@ -1,0 +1,204 @@
+# Unsloth Zoo - Utilities for Unsloth
+# Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as published
+# by the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+import pytest
+import torch
+import torch._dynamo.testing
+import torch.nn.functional as F
+
+
+@pytest.fixture
+def mapping(monkeypatch):
+    from transformers.integrations import sdpa_attention
+    from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS, AttentionInterface
+    from unsloth_zoo.cpu import ops
+    original = AttentionInterface._global_mapping["sdpa"]
+    monkeypatch.setattr(ALL_ATTENTION_FUNCTIONS, "_local_mapping",
+                        {k: v for k, v in ALL_ATTENTION_FUNCTIONS._local_mapping.items() if k != "sdpa"})
+    monkeypatch.setitem(AttentionInterface._global_mapping, "sdpa", original)
+    monkeypatch.setattr(sdpa_attention, "sdpa_attention_forward", original)
+    monkeypatch.setattr(ops, "SDPA_PACKED_ENGAGED", [0])
+    monkeypatch.setattr(ops, "_CAUSAL_PAD_EPOCH", [0], raising = False)
+    monkeypatch.delenv("UNSLOTH_CPU_SDPA_PACKED", raising = False)
+    return ALL_ATTENTION_FUNCTIONS, original
+
+
+class _Attn(torch.nn.Module):
+    num_key_value_groups = 2
+    is_causal = True
+
+
+def _packed_mask(rows):
+    """[B, 1, T, T] block-diagonal causal mask, one list of document lengths per row."""
+    seq = sum(rows[0])
+    causal = torch.ones(seq, seq, dtype = torch.bool).tril()
+    out = []
+    for lengths in rows:
+        seg = torch.repeat_interleave(torch.arange(len(lengths)), torch.tensor(lengths))
+        out.append((seg[:, None] == seg[None, :]) & causal)
+    return torch.stack(out)[:, None]
+
+
+def _qkv(batch, seq, dtype = torch.float32):
+    g = torch.Generator().manual_seed(0)
+    return tuple(torch.randn(batch, h, seq, 32, generator = g).to(dtype).requires_grad_() for h in (4, 2, 2))
+
+
+def test_segment_detection():
+    from unsloth_zoo.cpu import ops
+    detect = ops._packed_causal_segments
+    assert detect(_packed_mask([[5, 9, 1, 17]]), 32, 32) == [[5, 9, 1, 17]]
+    assert detect(_packed_mask([[16, 16], [3, 29]]), 32, 32) == [[16, 16], [3, 29]]
+    # One document in every row is plain causal attention: nothing to skip.
+    assert detect(_packed_mask([[32], [32]]), 32, 32) is None
+    mask = _packed_mask([[10, 22]])
+    hole = mask.clone(); hole[0, 0, 20, 12] = False
+    assert detect(hole, 32, 32) is None
+    window = mask.clone(); window[0, 0, 31, 10:12] = False  # sliding window inside the second document
+    assert detect(window, 32, 32) is None
+    leak = mask.clone(); leak[0, 0, 15, 3] = True  # attends across documents
+    assert detect(leak, 32, 32) is None
+    padded = mask.clone(); padded[0, 0, :, 28:] = False  # padding keys at the end
+    assert detect(padded, 32, 32) is None
+    assert detect(mask.float(), 32, 32) is None
+    assert detect(mask[:, :, -1:], 1, 32) is None
+    # A stamped verdict does not outlive an explicit invalidation.
+    stamped = _packed_mask([[10, 22]])
+    assert detect(stamped, 32, 32) == [[10, 22]]
+    stamped[0, 0, 15, 3] = True
+    assert detect(stamped, 32, 32) == [[10, 22]]
+    ops.invalidate_causal_pad_verdicts()
+    assert detect(stamped, 32, 32) is None
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_same_attention_per_document(mapping, dtype):
+    from unsloth_zoo.cpu import ops
+    table, original = mapping
+    rows = [[40, 7, 81, 1, 31], [100, 60]]
+    seq = 160
+    mask = _packed_mask(rows)
+    calls = []
+
+    def spy(q, k, v, attn_mask = None, is_causal = False, **kw):
+        calls.append((q.shape[-2], attn_mask is None, is_causal))
+        return spy.real(q, k, v, attn_mask = attn_mask, is_causal = is_causal, **kw)
+    spy.real = F.scaled_dot_product_attention
+    go = torch.randn(2, seq, 4, 32, generator = torch.Generator().manual_seed(1)).to(dtype)
+    outs = []
+    for patched in (False, True):
+        if patched:
+            assert ops.patch_cpu_sdpa_packed_documents() is True
+        q, k, v = _qkv(2, seq, dtype)
+        torch.nn.functional.scaled_dot_product_attention = spy
+        try:
+            o, w = table["sdpa"](_Attn(), q, k, v, mask, dropout = 0.0, scaling = None)
+        finally:
+            torch.nn.functional.scaled_dot_product_attention = spy.real
+        assert w is None and o.shape == (2, seq, 4, 32)
+        o.backward(go)
+        outs.append((o, q.grad, k.grad, v.grad))
+    assert calls[0] == (seq, False, False)
+    assert calls[1:] == [(n, True, n > 1) for lengths in rows for n in lengths]  # one query: no mask needed
+    assert ops.SDPA_PACKED_ENGAGED[0] == 1
+    tol = 1e-5 if dtype == torch.float32 else 2e-2
+    for a, b in zip(*outs):
+        assert float((a.float() - b.float()).abs().max() / a.float().abs().max()) < tol
+
+
+def test_kill_switch_and_unpacked_masks(mapping, monkeypatch):
+    from unsloth_zoo.cpu import ops
+    table, original = mapping
+    monkeypatch.setenv("UNSLOTH_CPU_SDPA_PACKED", "0")
+    assert ops.patch_cpu_sdpa_packed_documents() is False and table["sdpa"] is original
+    monkeypatch.delenv("UNSLOTH_CPU_SDPA_PACKED")
+    assert ops.patch_cpu_sdpa_packed_documents() is True
+    wrapped = table["sdpa"]
+    assert wrapped is not original and ops.patch_cpu_sdpa_packed_documents() is True and table["sdpa"] is wrapped
+    with torch.no_grad():
+        q, k, v = _qkv(2, 32)
+        # Right padding, one document per row, a mask broadcast over the batch, and is_causal = False all stay put.
+        pad = _packed_mask([[32], [32]]).clone(); pad[1, 0, :, 20:] = False
+        wrapped(_Attn(), q, k, v, pad, dropout = 0.0, scaling = None)
+        wrapped(_Attn(), q, k, v, _packed_mask([[16, 16]]), dropout = 0.0, scaling = None)
+        wrapped(_Attn(), q, k, v, _packed_mask([[16, 16], [8, 24]]), dropout = 0.0, scaling = None, is_causal = False)
+        q, k, v = _qkv(1, 32)
+        wrapped(_Attn(), q, k, v, _packed_mask([[16, 16]]), dropout = 0.1, scaling = None)
+    assert ops.SDPA_PACKED_ENGAGED[0] == 0
+
+
+def test_compiled_calls_keep_the_mask(mapping):
+    from unsloth_zoo.cpu import ops
+    table, original = mapping
+    assert ops.patch_cpu_sdpa_packed_documents() is True
+    wrapped = table["sdpa"]
+    counter = torch._dynamo.testing.CompileCounter()
+
+    def attention(q, k, v, mask):
+        return wrapped(_Attn(), q, k, v, mask, dropout = 0.0, scaling = None)[0]
+
+    compiled = torch.compile(attention, backend = counter, fullgraph = True)
+    torch._dynamo.reset()
+    try:
+        mask = _packed_mask([[10, 22]])
+        q, k, v = (t.detach() for t in _qkv(1, 32))
+        with torch.no_grad():
+            out = compiled(q, k, v, mask)
+            ref = original(_Attn(), q, k, v, mask, dropout = 0.0, scaling = None)[0]
+        assert torch.allclose(out, ref, atol = 1e-5, rtol = 1e-5)
+    finally:
+        torch._dynamo.reset()
+    assert counter.frame_count == 1
+    assert ops.SDPA_PACKED_ENGAGED[0] == 0
+
+
+def test_packed_training_step_matches(mapping):
+    from transformers import Qwen3Config, Qwen3ForCausalLM
+    from unsloth_zoo.cpu import ops
+    table, original = mapping
+    cfg = Qwen3Config(vocab_size = 128, hidden_size = 64, intermediate_size = 128, num_hidden_layers = 2,
+                      num_attention_heads = 4, num_key_value_heads = 2, head_dim = 16, max_position_embeddings = 1024)
+    cfg._attn_implementation = "sdpa"
+    lengths = [37, 5, 120, 64]
+    ids = torch.randint(0, 128, (1, sum(lengths)), generator = torch.Generator().manual_seed(2))
+    position_ids = torch.cat([torch.arange(n) for n in lengths])[None]
+    results = []
+    for patched in (False, True):
+        if patched:
+            assert ops.patch_cpu_sdpa_packed_documents() is True
+        torch.manual_seed(0)
+        model = Qwen3ForCausalLM(cfg).train()
+        out = model(input_ids = ids, position_ids = position_ids, labels = ids, use_cache = False)
+        out.loss.backward()
+        results.append((out.loss.detach(), torch.cat([p.grad.flatten() for p in model.parameters()])))
+    # transformers turned the position_ids resets into a block-diagonal mask, which the patch split per document.
+    assert ops.SDPA_PACKED_ENGAGED[0] == cfg.num_hidden_layers
+    (l0, g0), (l1, g1) = results
+    assert abs(float(l0 - l1)) < 1e-5
+    assert float((g0 - g1).abs().max() / g0.abs().max()) < 1e-4
+
+
+def test_cpu_training_defaults_install_it(mapping, monkeypatch):
+    from unsloth_zoo.cpu import ops, trainer
+    seen = []
+    monkeypatch.setattr(ops, "patch_cpu_sdpa_packed_documents", lambda: seen.append(1) or True)
+    monkeypatch.setattr(trainer, "fit_cpu_threads", lambda: None, raising = False)
+    import unsloth_zoo.cpu.runtime as runtime
+    monkeypatch.setattr(runtime, "fit_cpu_threads", lambda: None)
+    try:
+        trainer.install_cpu_training_defaults()
+    except Exception:
+        pass
+    assert seen == [1]
