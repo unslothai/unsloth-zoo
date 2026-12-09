@@ -4002,10 +4002,12 @@ def test_grpo_loss_gradient_and_metrics_match_unsloth_cuda(loss_type, level, bet
     ("luspo", "sequence", "token_mask", (0.5, 2.0), "scored"), ("vespo", "token", "token_mask", (0.5, 2.0), "scored"),
     ("reinforce", "token", "geometric_truncate", (0.5, 2.0), "aligned"), ("dapo", "token", "token_mask", (0.5, 2.0), "aligned"),  # noqa: E501
 ])
-def test_grpo_rollout_weights_match_unsloth_cuda(loss_type, level, mode, clip, old):
+@pytest.mark.parametrize("rs", [None, ("token_k3,seq_mean_k1", "0.3,0.75_1.45")])  # verl rollout rejection, rows rejected in part and whole
+def test_grpo_rollout_weights_match_unsloth_cuda(loss_type, level, mode, clip, old, rs):
     import numpy as np, torch, mlx.core as mx  # noqa: E401
-    from unsloth_zoo.rl_replacements import grpo_compute_loss, grpo_rollout_old_fill_unscored
-    from unsloth_zoo.mlx.grpo import GRPOObjective, _reduce, grpo_terms
+    from unsloth_zoo.rl_replacements import grpo_compute_loss, grpo_parse_rollout_rs, grpo_rollout_old_fill_unscored
+    from unsloth_zoo.mlx.grpo import GRPOObjective, _reduce, grpo_rollout_rs_keep, grpo_stats, grpo_terms
+    from unsloth_zoo.mlx.grpo_objectives import parse_rollout_rs
     gamma = pytest.importorskip("trl", minversion="1.0") and pytest.importorskip("trl.trainer.grpo_trainer").GRPOTrainer.get_gamma_weights if loss_type == "vespo" else None  # noqa: E501
     g = torch.Generator().manual_seed(1)
     rows, width, k, spg, items = 4, 6, 2, 3, 17.0
@@ -4019,17 +4021,42 @@ def test_grpo_rollout_weights_match_unsloth_cuda(loss_type, level, mode, clip, o
     filled, unscored = grpo_rollout_old_fill_unscored(pi_old, new) if old == "bypass" else (pi_old, None)
     weights = dict(vllm_importance_sampling_mode=mode, vllm_importance_sampling_clip_min=clip[0], vllm_importance_sampling_clip_max=clip[1])  # noqa: E501
     cuda = dict(rollout_logps_as_old=True) if old == "bypass" else dict(use_vllm=True, vllm_importance_sampling_correction=True)  # noqa: E501
-    loss, *_ = grpo_compute_loss(
+    loss, _, cuda_kl, *_ = grpo_compute_loss(
         ref, leaf, filled, filled.masked_fill(unscored, math.nan) if old == "bypass" else rollout, torch.zeros(rows, width, dtype=torch.long), mask, 0.04, adv,  # noqa: E501
         loss_type=loss_type, epsilon_low=0.2, epsilon_high=eps_high, delta=3.0, importance_sampling_level=level, max_completion_length=8,  # noqa: E501
-        num_items_in_batch=items, current_gradient_accumulation_steps=k, steps_per_generation=spg, get_gamma_weights=gamma, sampler_kl_coef=0.3 * (old == "bypass"), **weights, **cuda)  # noqa: E501
+        num_items_in_batch=items, current_gradient_accumulation_steps=k, steps_per_generation=spg, get_gamma_weights=gamma, sampler_kl_coef=0.3 * (old == "bypass"), rollout_rs=rs and grpo_parse_rollout_rs(*rs), **weights, **cuda)  # noqa: E501
     loss.backward()
-    objective = GRPOObjective(loss_type, 0.04, 0.2, eps_high, 3.0, level, max_completion_length=8, rollout_logps_as_old=old == "bypass", importance_sampling_correction=True, rollout_metrics=True, sampler_kl_coef=0.3 * (old == "bypass"), **weights)  # noqa: E501
+    objective = GRPOObjective(loss_type, 0.04, 0.2, eps_high, 3.0, level, max_completion_length=8, rollout_logps_as_old=old == "bypass", importance_sampling_correction=True, rollout_metrics=True, sampler_kl_coef=0.3 * (old == "bypass"), rollout_rs=rs and parse_rollout_rs(*rs), **weights)  # noqa: E501
     A, M, O, R, S = (mx.array(t.detach().numpy()) for t in (adv, mask, pi_old, ref, rollout))
-    terms = lambda values: grpo_terms(objective, values, A, M, old=None if old == "aligned" else O, ref=R, sampling=S + float(old == "bypass"))[0]  # bypass batches ignore it  # noqa: E501, E731
+    keep = lambda values: grpo_rollout_rs_keep(objective, values, M, None if old == "aligned" else O, S + float(old == "bypass"))  # noqa: E731
+    terms = lambda values: grpo_terms(objective, values, A, M, old=None if old == "aligned" else O, ref=R, sampling=S + float(old == "bypass"), rs_keep=keep(values))[0]  # bypass batches ignore it  # noqa: E501, E731
     scaled = lambda values: _reduce(objective, terms(values), M, mx.array([float(spg), items]))  # noqa: E731
     assert np.isfinite(loss.item()) and scaled(mx.array(new.numpy())).item() == pytest.approx(k * loss.item(), rel=1e-5, abs=1e-7)  # noqa: E501
     assert np.allclose(np.array(mx.grad(scaled)(mx.array(new.numpy()))), k * leaf.grad.numpy(), rtol=1e-4, atol=1e-7)
+    assert rs is None or 0 < np.array(keep(mx.array(new.numpy()))).mean() < 1
+    run = lambda kept: grpo_terms(objective, mx.array(new.numpy()), A, M, old=None if old == "aligned" else O, ref=R, sampling=S + float(old == "bypass"), rs_keep=kept)  # noqa: E501, E731
+    (_, kl, coef_1, rollout), full = run(keep(mx.array(new.numpy()))), run(None)[3]
+    assert grpo_stats(objective, kl, coef_1, A, M)[0].item() == pytest.approx(cuda_kl.item(), rel=1e-5)
+    assert (rollout is None) == (full is None) and (rs is None or full is None or np.array_equal(np.array(rollout[2]), np.where(np.array(keep(mx.array(new.numpy()))), np.array(full[2]), 0)))  # rejected tokens weigh 0 in the metrics  # noqa: E501
+
+
+def test_grpo_rollout_rejection_parses_and_warns_as_unsloth_cuda(monkeypatch):
+    from unsloth_zoo.rl_replacements import grpo_parse_rollout_rs
+    from unsloth_zoo.mlx.grpo import GRPOObjective, grpo_objective, make_grpo_loss_fn
+    from unsloth_zoo.mlx.grpo_objectives import parse_rollout_rs
+    from unsloth_zoo.mlx.trainer import MLXGRPOConfig
+    for spec in (("", ""), ("token_k3, seq_mean_k1,token_k3", "2.0, 0.5_1.5"), ("seq_max_k2", "3"), ("seq_sum_k1", "4")):
+        assert parse_rollout_rs(*spec) == grpo_parse_rollout_rs(*spec)
+    for spec in (("token_k4", "1"), ("token_k3", ""), ("token_k3,seq_mean_k1", "1,2,3"), ("seq_mean_k1", "2_1"), ("token_k2", "0.5_1"), ("token_k3", "-1")):  # noqa: E501
+        pytest.raises(ValueError, parse_rollout_rs, *spec)
+    monkeypatch.setenv("UNSLOTH_GRPO_ROLLOUT_RS", "token_k3"), monkeypatch.setenv("UNSLOTH_GRPO_ROLLOUT_RS_THRESHOLD", "2")
+    assert grpo_objective(MLXGRPOConfig(loss_type="grpo")).rollout_rs == (rs := (("token_k3", None, 2.0),))
+    with pytest.warns(UserWarning, match="ROLLOUT_RS needs"):  # the plan recorded no rollout log-probs
+        make_grpo_loss_fn(GRPOObjective("grpo", rollout_rs=rs, rollout_logps_as_old=False))
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        make_grpo_loss_fn(GRPOObjective("grpo", rollout_rs=rs, rollout_logps_as_old=True))
+    assert not [w for w in caught if "ROLLOUT_RS" in str(w.message)]
 
 
 @pytest.mark.parametrize("old,mode,clip,level", [

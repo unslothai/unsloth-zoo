@@ -273,9 +273,10 @@ def high_entropy_mask(entropies, mask, quantile):
     return ((entropies * mask >= threshold) & (mask > 0)).astype(mx.float32)
 
 
-def entropy_terms(objective, entropies, mask, weights=None):
+def entropy_terms(objective, entropies, mask, weights=None, keep=None):
     """(policy-term mask or None, bonus) over rows of nonzero sample weight; the bonus is TRL >= 1.10's -entropy_coef
-    times the mean entropy of the tokens the policy term acts on, k times CUDA Unsloth's micro-step bonus."""
+    times the mean entropy of the tokens the policy term acts on, k times CUDA Unsloth's micro-step bonus; tokens
+    rollout rejection drops (not keep) leave the bonus but not its count."""
     if weights is not None:
         mask = mask * (weights > 0)[:, None]
     entropy_mask = None
@@ -284,7 +285,71 @@ def entropy_terms(objective, entropies, mask, weights=None):
         mask = mask * entropy_mask
     if objective.entropy_coef == 0.0:
         return entropy_mask, _scalar(0.0)
-    return entropy_mask, -objective.entropy_coef * (entropies * mask).sum() / mx.maximum(mask.sum(), _scalar(1.0))
+    kept = mask if keep is None else mask * keep
+    return entropy_mask, -objective.entropy_coef * (entropies * kept).sum() / mx.maximum(mask.sum(), _scalar(1.0))
+
+
+ROLLOUT_RS_OPTIONS = (
+    "token_k1", "token_k2", "token_k3", "seq_sum_k1", "seq_sum_k2", "seq_sum_k3",
+    "seq_mean_k1", "seq_mean_k2", "seq_mean_k3", "seq_max_k2", "seq_max_k3",
+)
+
+
+def parse_rollout_rs(options, thresholds):
+    """CUDA Unsloth's grpo_parse_rollout_rs: (option, lower_log, upper) tuples, or None when no option is given."""
+    names = []
+    for name in str(options or "").split(","):
+        name = name.strip()
+        if name and name not in ROLLOUT_RS_OPTIONS:
+            raise ValueError(f"Unsloth: unknown rollout rejection option {name}; choose from {ROLLOUT_RS_OPTIONS}.")
+        if name and name not in names:
+            names.append(name)
+    if not names:
+        return None
+    if not str(thresholds or "").strip():
+        raise ValueError("Unsloth: UNSLOTH_GRPO_ROLLOUT_RS needs UNSLOTH_GRPO_ROLLOUT_RS_THRESHOLD.")
+    specs = [spec.strip() for spec in str(thresholds).split(",") if spec.strip()]
+    if len(specs) not in (1, len(names)):
+        raise ValueError(f"Unsloth: give one rollout rejection threshold or {len(names)}, got {len(specs)}.")
+    parsed = []
+    for name, spec in zip(names, specs * len(names) if len(specs) == 1 else specs):
+        if name.endswith("k1"):
+            lower, upper = (float(x) for x in spec.split("_", 1)) if "_" in spec else (1.0 / float(spec), float(spec))
+            if not 0 < lower <= upper < math.inf:
+                raise ValueError(
+                    f"Unsloth: rollout rejection bounds for {name} must be finite with 0 < lower <= upper, got {spec}."
+                )
+            parsed.append((name, math.log(lower), math.log(upper)))
+        elif "_" in spec:
+            raise ValueError(f"Unsloth: {name} takes a single upper bound, got {spec}.")
+        elif not 0 < float(spec) < math.inf:
+            raise ValueError(
+                f"Unsloth: rollout rejection threshold for {name} must be positive and finite, got {spec}."
+            )
+        else:
+            parsed.append((name, None, float(spec)))
+    return tuple(parsed)
+
+
+def rollout_rs_keep(log_ratio, mask, rollout_rs):
+    """CUDA Unsloth's grpo_rollout_rs_keep: the tokens every rejection option passes (verl's rollout_rs)."""
+    valid = mask > 0
+    log_ratio = mx.clip(mx.where(valid & ~mx.isnan(log_ratio), log_ratio, _scalar(0.0)), -20.0, 20.0)
+    weight = valid.astype(mx.float32)
+    keep = mx.ones_like(log_ratio) > 0
+    for option, lower, upper in rollout_rs:
+        stat = -log_ratio if option.endswith("k1") else 0.5 * log_ratio * log_ratio if option.endswith("k2") else (
+            mx.expm1(log_ratio) - log_ratio
+        )
+        stat = stat * weight
+        if option.startswith("seq_sum"):
+            stat = stat.sum(-1, keepdims=True)
+        elif option.startswith("seq_mean"):
+            stat = stat.sum(-1, keepdims=True) / mx.maximum(weight.sum(-1, keepdims=True), _scalar(1.0))
+        elif option.startswith("seq_max"):
+            stat = stat.max(-1, keepdims=True)
+        keep = keep & ((stat <= upper) if lower is None else (stat >= lower) & (stat <= upper))
+    return keep
 
 
 def reduce_policy_loss(objective, masked, mask, normalizers):

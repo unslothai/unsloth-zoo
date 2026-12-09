@@ -38,7 +38,8 @@ from .generate import GenerationDefaults, GenerationRequest, SamplingParams
 from .grpo_objectives import (
     CLIP_METRICS, GRPO_LOSS_TYPES, IMPORTANCE_SAMPLING_MODES, ROLLOUT_MISMATCH_SUMS, SCORE_CENTERING_SUMS,
     TOKEN_NORMALIZED_LOSS_TYPES, clamp, entropy_terms, importance_weights, loss_metric_names, loss_metric_values,
-    policy_term, reduce_policy_loss, rollout_mismatch_metrics, rollout_mismatch_sums, sampler_kl,
+    parse_rollout_rs, policy_term, reduce_policy_loss, rollout_mismatch_metrics, rollout_mismatch_sums, rollout_rs_keep,
+    sampler_kl,
     score_centering_correction, score_centering_metrics, score_centering_sums, token_entropies,
 )
 from .preference import (
@@ -117,6 +118,7 @@ class GRPOObjective:
     score_centering: int = 0  # the sampler head size k, 0 = off
     use_bias_correction_kl: bool = False
     off_policy_mask_threshold: float | None = None
+    rollout_rs: tuple | None = None
 
     @property
     def scores_entropy(self):
@@ -439,10 +441,29 @@ def _masked_mean(values, mask):
     return (values * mask).sum() / mx.maximum(mask.sum(), mx.array(1.0))
 
 
-def grpo_terms(objective, new, advantages, mask, *, old=None, ref=None, sampling=None, entropy_mask=None, correction=None):
+def grpo_rollout_rs_keep(objective, new, mask, old=None, sampling=None):
+    """CUDA Unsloth's rollout rejection keep mask: on pi_theta / pi_rollout under the bypass, else pi_old / sampler."""
+    if objective.rollout_rs is None:
+        return None
+    new = mx.stop_gradient(new)
+    if isinstance(old, tuple):
+        old = mx.where(old[1], old[0], new)
+    if objective.rollout_logps_as_old and old is not None:  # an unscored rollout token takes ratio 1
+        log_ratio = mx.where(mx.isfinite(old), new - old, mx.array(0.0, mx.float32))
+    elif objective.importance_sampling_correction and sampling is not None:
+        log_ratio = (new if old is None else old) - sampling
+    else:
+        return None
+    return rollout_rs_keep(log_ratio, mask, objective.rollout_rs)
+
+
+def grpo_terms(
+    objective, new, advantages, mask, *, old=None, ref=None, sampling=None, entropy_mask=None, correction=None,
+    rs_keep=None,
+):
     """Unsloth's ``grpo_compute_loss`` per-token loss, KL and importance weight, and the rollout mismatch metrics'
     inputs when they are on; sampling holds the sampler's own log-probs when the rollout engine reported them,
-    correction REINFORCE's per-token score centering term."""
+    correction REINFORCE's per-token score centering term, rs_keep grpo_rollout_rs_keep's mask."""
     keep = mask > 0
     zero = mx.array(0.0, mx.float32)
     new = mx.where(keep, new, zero)
@@ -459,8 +480,12 @@ def grpo_terms(objective, new, advantages, mask, *, old=None, ref=None, sampling
         old = mx.where(unscored, mx.stop_gradient(new), old)
         marked = mx.where(unscored, mx.array(math.nan, mx.float32), old)
         token_log_ratio = log_ratio = clamp(new - old, -20.0, 20.0)
+    ratio_mask = mask
+    if rs_keep is not None:  # a rejected token leaves the ratio, and a sequence ratio's mean
+        token_log_ratio = log_ratio = mx.where(rs_keep, log_ratio, zero)
+        ratio_mask = mask * rs_keep
     if objective.importance_sampling_level == "sequence":
-        log_ratio = ((log_ratio * mask).sum(-1) / mx.maximum(mask.sum(-1), mx.array(1.0)))[:, None]
+        log_ratio = ((log_ratio * ratio_mask).sum(-1) / mx.maximum(ratio_mask.sum(-1), mx.array(1.0)))[:, None]
     coef_1 = mx.exp(log_ratio)
     weights = lambda log_ratio: importance_weights(  # noqa: E731
         log_ratio, mask, objective.vllm_importance_sampling_mode,
@@ -471,14 +496,19 @@ def grpo_terms(objective, new, advantages, mask, *, old=None, ref=None, sampling
         reinforce_weight = weights(mx.stop_gradient(new) - old)
     elif objective.importance_sampling_correction and sampling is not None and not bypass:
         importance = weights((mx.stop_gradient(new) if old is None else old) - sampling)
-    per_token = policy_term(objective, new, coef_1, token_log_ratio, advantages, mask, reinforce_weight, importance)
+        if rs_keep is not None:
+            importance = mx.where(rs_keep, importance, zero)
+    per_token = policy_term(
+        objective, new, coef_1, token_log_ratio, advantages, ratio_mask, reinforce_weight, importance,
+    )
     rollout = None
     if objective.rollout_metrics and importance is not None:
         rollout = (mx.stop_gradient(new) if old is None else old, sampling, importance, dict(
             clip_min=objective.vllm_importance_sampling_clip_min, clip_max=objective.vllm_importance_sampling_clip_max,
         ))
     elif objective.rollout_metrics and bypass and coef_1.shape == mask.shape:  # as CUDA: none for a sequence ratio
-        rollout = (mx.stop_gradient(new) - marked, mx.zeros_like(old), mx.stop_gradient(coef_1), dict(
+        ratio = mx.stop_gradient(coef_1) if rs_keep is None else mx.where(rs_keep, mx.stop_gradient(coef_1), zero)
+        rollout = (mx.stop_gradient(new) - marked, mx.zeros_like(old), ratio, dict(
             logps=False, buckets=(mx.stop_gradient(new), marked), scored=keep & ~unscored,
         ))
     if correction is not None:  # after the IS weight: a token it rejects keeps its centering term
@@ -505,6 +535,9 @@ def grpo_terms(objective, new, advantages, mask, *, old=None, ref=None, sampling
         per_token = per_token + objective.sampler_kl_coef * sampler_kl(
             objective, new, marked if bypass else old if sampling is None else sampling, mask,
         )
+    if rs_keep is not None:  # every loss term and the KL metric; their normalizers keep the token
+        per_token = mx.where(rs_keep, per_token, zero)
+        kl = mx.where(rs_keep, kl, zero) if objective.beta != 0.0 else kl
     return per_token, kl, coef_1, rollout
 
 
@@ -572,6 +605,12 @@ def make_grpo_loss_fn(objective, *, scorer=None, report_logps=False, differentia
     """GRPO loss over a micro-batch (tokens, lengths, normalizers, advantages, kept, old_logps or (them, whether they are known), ref_logps, cce_indices, sample weights, shared prompt ids, the sampler's own log-probs, the sampler's top-k (ids, log-probs)); kept zeroes rows TRL masks as truncated; report_logps pairs the stats with the per-token log-probs."""
     entropy = (objective.entropy_coef != 0.0) if objective.scores_entropy else None
     scorer = None if entropy is not None or objective.score_centering else scorer  # these need the full logits
+    if differentiated and objective.rollout_rs and not (objective.rollout_logps_as_old or objective.importance_sampling_correction):  # noqa: E501
+        warnings.warn(
+            "Unsloth MLX GRPO: UNSLOTH_GRPO_ROLLOUT_RS needs rollout log-probs, as pi_old (rollout_logprobs_as_old) or "
+            "for importance sampling correction, and these rollouts record neither; it is ignored, as on CUDA Unsloth.",
+            stacklevel=2,
+        )
     logps = grpo_logps(objective.temperature, scorer, differentiated=differentiated, entropy=entropy)
 
     def loss_fn(
@@ -584,13 +623,16 @@ def make_grpo_loss_fn(objective, *, scorer=None, report_logps=False, differentia
         if entropy is not None:
             new, entropies = new
         mask = _response_mask(_preference_ids(batch)[:, 1:], lengths) * kept[:, None].astype(mx.float32)
-        entropy_mask, bonus = (None, 0.0) if entropies is None else entropy_terms(objective, entropies, mask, weights)
+        keep = grpo_rollout_rs_keep(objective, new, mask, old, sampling)
+        entropy_mask, bonus = (None, 0.0) if entropies is None else entropy_terms(
+            objective, entropies, mask, weights, keep,
+        )
         correction = centering = None
         if head is not None:
             correction, centering = grpo_score_centering(objective, train_head, head, mask, bypass=objective.rollout_logps_as_old and old is not None)
         per_token, kl, coef_1, rollout = grpo_terms(
             objective, new, advantages, mask, old=old, ref=ref, sampling=sampling, entropy_mask=entropy_mask,
-            correction=correction,
+            correction=correction, rs_keep=keep,
         )
         loss = _reduce(objective, per_token, mask, normalizers, weights) + bonus
         stats = grpo_stats(objective, kl, coef_1, advantages, mask, entropies)
@@ -2072,6 +2114,9 @@ def grpo_objective(config, *, rollout_logps_as_old=False, importance_sampling=Fa
         entropy_coef=0.0 if getattr(config, "use_adaptive_entropy", False) else float(config.entropy_coef or 0.0),
         use_bias_correction_kl=bool(getattr(config, "use_bias_correction_kl", False)),
         off_policy_mask_threshold=_optional_float(getattr(config, "off_policy_mask_threshold", None)),
+        rollout_rs=parse_rollout_rs(
+            os.environ.get("UNSLOTH_GRPO_ROLLOUT_RS", ""), os.environ.get("UNSLOTH_GRPO_ROLLOUT_RS_THRESHOLD", ""),
+        ),
         rollout_logps_as_old=rollout_logps_as_old, importance_sampling_correction=importance_sampling,
         score_centering=score_centering,
         # Requested only where they could be reported: a token-level bypass, or IS correction (never under the bypass).
