@@ -5877,3 +5877,33 @@ def test_falling_back_from_xet_still_keeps_unknown_errors_inside_the_guard(monke
     _unknown_on_http(monkeypatch)
     with pytest.raises(xf.DownloadStallError):
         xf.snapshot_download_with_xet_fallback(DL_REPO, token = None)
+
+
+def test_remote_entry_not_found_keeps_its_type_across_spawn():
+    """huggingface_hub 1.x raises RemoteEntryNotFoundError (an EntryNotFoundError) for a remote 404. Re-raised from the
+    child it must still match ``except EntryNotFoundError``, which callers use to move on to the next filename."""
+    errors = pytest.importorskip("huggingface_hub.errors")
+    if not hasattr(errors, "RemoteEntryNotFoundError"):
+        pytest.skip("huggingface_hub < 1.0 raises EntryNotFoundError itself")
+    assert "RemoteEntryNotFoundError" in xf._DETERMINISTIC_ERROR_NAMES
+    with pytest.raises(errors.EntryNotFoundError) as info:
+        xf._raise_child_error(
+            "RemoteEntryNotFoundError: 404 Client Error.\n\nEntry Not Found for url: https://huggingface.co/o/r/resolve/main/x"
+        )
+    assert type(info.value) is errors.RemoteEntryNotFoundError
+    assert "Entry Not Found" in str(info.value)
+    assert xf._is_retryable_download_error(info.value, on_xet = True) is False
+
+
+def test_every_hub_not_found_error_keeps_its_type_across_spawn():
+    """Each Hub 'not found' error the installed huggingface_hub defines resolves back to its own class."""
+    errors = pytest.importorskip("huggingface_hub.errors")
+    names = [
+        n for n in ("RepositoryNotFoundError", "RevisionNotFoundError", "EntryNotFoundError",
+                    "RemoteEntryNotFoundError", "LocalEntryNotFoundError", "GatedRepoError")
+        if hasattr(errors, n)
+    ]
+    for name in names:
+        with pytest.raises(getattr(errors, name)) as info:
+            xf._raise_child_error(f"{name}: 404 for url https://huggingface.co/o/r")
+        assert type(info.value).__name__ == name

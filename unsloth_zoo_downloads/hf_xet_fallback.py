@@ -1604,6 +1604,9 @@ _DETERMINISTIC_ERROR_NAMES = frozenset({
     "RepositoryNotFoundError",
     "RevisionNotFoundError",
     "EntryNotFoundError",
+    # huggingface_hub 1.x raises this EntryNotFoundError subclass for a remote 404; unlisted, it came back as a bare
+    # RuntimeError and a caller's `except EntryNotFoundError` (try the next filename) never fired
+    "RemoteEntryNotFoundError",
     "GatedRepoError",
     "DisabledRepoError",
     "LocalEntryNotFoundError",
