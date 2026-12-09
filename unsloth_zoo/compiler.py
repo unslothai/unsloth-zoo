@@ -5277,16 +5277,19 @@ def lora_forward(result, lora_A, lora_B, dropout, x, scaling):
     # by _cast_input_dtype when autocast is disabled
     target_dtype = result.dtype
     if (torch_lora_ktail_devices or torch_lora_ktail_force) and torch_lora_ktail_pad(x):
+        no_addmm = torch_lora_no_compiled_addmm and torch_is_compiling()
         output = torch_lora_ktail_forward(
             result,
             dropout(x).to(target_dtype),
             lora_A.weight.to(target_dtype),
             lora_B.weight.to(target_dtype),
             scaling,
+            no_addmm,
         )
         bias = lora_B.bias
         if bias is not None:
-            output = torch_add(output, bias.to(target_dtype), alpha = scaling)
+            bias = bias.to(target_dtype)
+            output = output + scaling * bias if no_addmm else torch_add(output, bias, alpha = scaling)
         return output
     xA = dropout(x).to(target_dtype) @ lora_A.weight.to(target_dtype).t()
     if torch_lora_no_compiled_addmm and torch_is_compiling():

@@ -178,3 +178,71 @@ def test_compiled_lora_forward_has_no_graph_break(force, on):
 
     explained = torch._dynamo.explain(step)(x)
     assert explained.graph_break_count == 0, [r.reason for r in explained.break_reasons]
+
+
+def test_gate_skips_unreadable_device(monkeypatch):
+    def props(i):
+        if i == 0:
+            raise RuntimeError("unreadable")
+        return types.SimpleNamespace(gcnArchName = "gfx1201")
+
+    monkeypatch.setattr(kt, "KTAIL_OFF", False)
+    monkeypatch.setattr(torch.version, "hip", "7.13.0")
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", props)
+    assert kt._gfx12_device_indices() == frozenset({1})
+
+
+@pytest.mark.parametrize("no_compiled_addmm", [False, True])
+def test_padded_path_honours_no_compiled_addmm(force, no_compiled_addmm):
+    # torch 2.8 / 2.9 inductor miscompiles a traced addmm(alpha, beta) LoRA epilogue (unsloth#3271).
+    force(True)
+    namespace = {"torch": torch}
+    exec(compiler.COMPILED_LORA_FORWARD, namespace)
+    namespace["torch_lora_no_compiled_addmm"] = no_compiled_addmm
+    fn = namespace["lora_forward"]
+    lora_A, lora_B, x, W, cot = _case(torch.float32, True)
+    graphs = []
+
+    def backend(gm, example_inputs):
+        graphs.append(gm)
+        return gm.forward
+
+    torch._dynamo.reset()
+    out = torch.compile(fn, backend = backend)(x @ W.t(), lora_A, lora_B, torch.nn.Identity(), x, 0.5)
+    # The autograd.Function forward is a nested subgraph of autograd_function_apply.
+    subs = [m for gm in graphs for m in gm.modules() if isinstance(m, torch.fx.GraphModule)]
+    ops = {str(n.target) for m in subs for n in m.graph.nodes if n.op in ("call_function", "call_method")}
+    assert any("addmm" in o for o in ops) is (not no_compiled_addmm), ops
+    eager, _, _ = _run(force(True), torch.float32, True)
+    assert _rel(out.detach(), eager) < 1e-6
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason = "needs a GPU (ROCm or CUDA)")
+@pytest.mark.parametrize("compiled", [False, True])
+def test_padded_on_gpu_bf16(force, compiled):
+    # Real device GEMMs at a LoRA-sized shape: the padded arm is no further from fp64 than the unpadded one.
+    torch.manual_seed(0)
+    T, D, r, O = 78, 1024, 16, 2048
+    lora_A = torch.nn.Linear(D, r, bias = False, device = "cuda", dtype = torch.bfloat16)
+    lora_B = torch.nn.Linear(r, O, bias = True, device = "cuda", dtype = torch.bfloat16)
+    torch.nn.init.normal_(lora_B.weight, std = 0.05)
+    x = torch.randn(T, D, device = "cuda", dtype = torch.bfloat16, requires_grad = True)
+    result = torch.randn(T, O, device = "cuda", dtype = torch.bfloat16)
+    cot = torch.randn(T, O, device = "cuda", dtype = torch.bfloat16)
+    params = (x, lora_A.weight, lora_B.weight, lora_B.bias)
+    xd, A, B, b = (p.detach().double().requires_grad_(True) for p in params)
+    ref = result.double() + 0.5 * ((xd @ A.t()) @ B.t() + b)
+    want = torch.autograd.grad(ref, (xd, A, B, b), cot.double())
+    errs = {}
+    for on in (False, True):
+        fn = force(on)
+        if compiled:
+            torch._dynamo.reset()
+            fn = torch.compile(fn)
+        out = fn(result, lora_A, lora_B, torch.nn.Identity(), x, 0.5)
+        grads = torch.autograd.grad(out, params, cot)
+        assert all(torch.isfinite(g).all() for g in grads)
+        errs[on] = [_rel(out, ref)] + [_rel(g, w) for g, w in zip(grads, want)]
+    for padded, plain in zip(errs[True], errs[False]):
+        assert padded <= 2 * plain + 1e-3, errs
