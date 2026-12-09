@@ -51,7 +51,7 @@ def _loss_fn(monkeypatch, route, student, teacher, beta, chunk, temperature, seq
         max_seq_length = seq, gkd_skip_memory_preflight = True, **options,
     )
     fn = distill.build_gkd_loss_fn(
-        teacher, args, vocab_size = 1, batch_size = 1, resident_bytes = 0, system_bytes = 1 << 50,
+        teacher, args, vocab_size = 256, batch_size = 1, resident_bytes = 0, system_bytes = 1 << 50,
         student_model = student, teacher_policy = policy,
     )
     assert fn._unsloth_gkd_hidden_route is route
@@ -135,6 +135,20 @@ def test_base_teacher_is_the_adapter_off_student(monkeypatch, route):
     expected = distill.generalized_jsd_loss(student(batch[:, :-1]), base, _labels(lengths, 12), chunk_size = 0).item()
     loss = _step(_loss_fn(monkeypatch, route, student, None, 0.5, 4, 1.0, 12, policy), student, batch, lengths)[0]
     assert loss > 1e-4 and loss == pytest.approx(expected, abs = 1e-5)
+
+
+def test_candidate_k_is_the_jsd_over_the_teachers_top_k(monkeypatch):
+    student, teacher = _model(256, False, 0), _model(256, False, 1)
+    batch, lengths = mx.random.randint(0, 256, (3, 40)), mx.array([[5, 40], [12, 27], [1, 9]])
+    logits = teacher(batch[:, :-1])
+    top = lambda x: mx.take_along_axis(x, mx.argsort(-logits, axis = -1)[..., :k], axis = -1)  # noqa: E731
+    oracle = lambda m: distill.generalized_jsd_loss(top(m(batch[:, :-1])), top(logits), _labels(lengths, 40))  # noqa: E731
+    for route, k in ((True, 7), (False, 7), (True, 300)):  # over the vocabulary is all of it
+        want, want_grads = nn.value_and_grad(student, oracle)(student)
+        fn = _loss_fn(monkeypatch, route, student, teacher, 0.5, 8, 1.0, 40, gkd_candidate_k = k)
+        loss, _, grads, _ = _step(fn, student, batch, lengths)
+        assert loss == pytest.approx(want.item(), rel = 1e-5) and all(
+            mx.abs(g - grads[k]).max().item() <= 1e-4 * mx.abs(g).max().item() + 1e-9 for k, g in tree_flatten(want_grads))
 
 
 def test_hidden_route_lowers_the_peak(monkeypatch):

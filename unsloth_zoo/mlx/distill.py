@@ -85,9 +85,15 @@ def _jsd_per_position(student_logits, teacher_logits, beta, temperature):
 
 
 @functools.lru_cache(maxsize = None)
-def _jsd_chunk_kernel(beta, temperature):
+def _jsd_chunk_kernel(beta, temperature, candidate_k = None):
     @mx.compile
     def chunk_value_and_grad(student_logits, teacher_logits, weights):
+        full = student_logits
+        if candidate_k:
+            # Both distributions renormalized over the teacher's top-K ids, from the gathered logits themselves.
+            ids = mx.argpartition(-teacher_logits, kth = candidate_k - 1, axis = -1)[..., :candidate_k]
+            student_logits = mx.take_along_axis(student_logits, ids, axis = -1)
+            teacher_logits = mx.take_along_axis(teacher_logits, ids, axis = -1)
         student_log_probs = nn.log_softmax(student_logits.astype(mx.float32) / temperature, axis=-1)
         teacher_log_probs = nn.log_softmax(teacher_logits.astype(mx.float32) / temperature, axis=-1)
         p = mx.exp(student_log_probs)
@@ -114,9 +120,12 @@ def _jsd_chunk_kernel(beta, temperature):
         value = (per_token.sum(axis=-1) * weights).sum()
         # Most entries times weights / temperature are below float16's smallest step (6e-8), so there _scale_grad applies
         # both in the vjp, together with the loss scale that lifts them.
-        if student_logits.dtype != mx.float16:
+        if full.dtype != mx.float16:
             grad = grad * (weights.astype(mx.float32) / temperature)[..., None]
-        return value, grad.astype(student_logits.dtype)
+        grad = grad.astype(full.dtype)
+        if candidate_k:
+            grad = mx.put_along_axis(mx.zeros_like(full), ids, grad, axis = -1)
+        return value, grad
 
     return chunk_value_and_grad
 
@@ -133,9 +142,9 @@ def _spans(chunk_size, sequence_length):
 
 
 @functools.lru_cache(maxsize = None)
-def _chunked_jsd_sum(beta, temperature, chunk_size):
+def _chunked_jsd_sum(beta, temperature, chunk_size, candidate_k = None):
     """Analytic gradient: autodiff would keep every chunk's log-probs alive."""
-    chunk_value_and_grad = _jsd_chunk_kernel(beta, temperature)
+    chunk_value_and_grad = _jsd_chunk_kernel(beta, temperature, candidate_k)
 
     @mx.custom_function
     def forward(student_logits, teacher_logits, weights):
@@ -255,8 +264,8 @@ def _project_back(grad, head, spec):
 
 
 @functools.lru_cache(maxsize = None)
-def _hidden_chunked_jsd_sum(beta, temperature, chunk_size, student, teacher):
-    chunk_value_and_grad = _jsd_chunk_kernel(beta, temperature)
+def _hidden_chunked_jsd_sum(beta, temperature, chunk_size, student, teacher, candidate_k = None):
+    chunk_value_and_grad = _jsd_chunk_kernel(beta, temperature, candidate_k)
 
     @mx.custom_function
     def forward(student_hidden, teacher_hidden, weights, student_head, teacher_head):
@@ -306,17 +315,28 @@ def generalized_jsd_loss(
     beta = 0.5,
     temperature = 1.0,
     chunk_size = DEFAULT_CHUNK_SIZE,
+    candidate_k = None,
 ):
     """MLX port of TRL's GKDTrainer.generalized_jsd_loss: beta 0 is forward KL, 1 reverse KL; mean over non -100
     positions (TRL's labels=None batchmean divides by batch size); chunk_size positions at a time (0 is unchunked);
-    teacher logits are constants."""
+    teacher logits are constants; candidate_k K compares both distributions renormalized over each position's
+    teacher top-K ids."""
     if labels is None:
         mask = mx.ones(student_logits.shape[:2])
     else:
         mask = (labels != -100)
     weights = mask.astype(mx.float32) / mx.maximum(mask.sum(), 1)
-    loss_sum = _chunked_jsd_sum(float(beta), float(temperature), int(chunk_size or 0))
+    loss_sum = _chunked_jsd_sum(float(beta), float(temperature), int(chunk_size or 0), _candidate_k(candidate_k))
     return loss_sum(student_logits, teacher_logits, weights)[0]
+
+
+def _candidate_k(candidate_k, vocab_size = None):
+    if candidate_k is None:
+        return None
+    if isinstance(candidate_k, bool) or not float(candidate_k).is_integer() or int(candidate_k) < 1:
+        raise ValueError(f"Unsloth: gkd_candidate_k must be a positive integer or None, got {candidate_k!r}.")
+    count = int(candidate_k)
+    return count if vocab_size is None else min(count, vocab_size)
 
 
 def _is_chunked(chunk_size, sequence_length):
@@ -541,6 +561,7 @@ def build_gkd_loss_fn(teacher_model, args, vocab_size, batch_size,
     temperature = float(getattr(args, "gkd_temperature", 1.0))
     chunk_size = int(getattr(args, "gkd_chunk_size", DEFAULT_CHUNK_SIZE))
     validate_gkd_config(beta, temperature, getattr(args, "gkd_lmbda", 0.0))
+    candidate_k = _candidate_k(getattr(args, "gkd_candidate_k", None), vocab_size)
 
     # <= max_seq_length - 1 positions; a one-chunk batch runs unchunked: budget the costlier.
     sequence_length = max(1, int(getattr(args, "max_seq_length", 512)) - 1)
@@ -581,7 +602,7 @@ def build_gkd_loss_fn(teacher_model, args, vocab_size, batch_size,
             student_hidden, student_head = _head_inputs(model, hidden_route[0], inputs)
             teacher_hidden = mx.stop_gradient(teacher_hidden)
             teacher_head = tuple(mx.stop_gradient(a) for a in teacher_head)
-            loss_sum = _hidden_chunked_jsd_sum(beta, temperature, chunk_size, *hidden_route)
+            loss_sum = _hidden_chunked_jsd_sum(beta, temperature, chunk_size, *hidden_route, candidate_k)
             loss = loss_sum(student_hidden, teacher_hidden, weights, student_head, teacher_head)[0]
             return loss, mask.sum()
         shifted_labels = mx.where(mask, mx.zeros_like(inputs), mx.full(inputs.shape, -100))
@@ -590,7 +611,7 @@ def build_gkd_loss_fn(teacher_model, args, vocab_size, batch_size,
         student_logits = _model_logits(model(inputs))
         loss = generalized_jsd_loss(
             student_logits, teacher_logits, shifted_labels,
-            beta = beta, temperature = temperature, chunk_size = chunk_size,
+            beta = beta, temperature = temperature, chunk_size = chunk_size, candidate_k = candidate_k,
         )
         return loss, mask.sum()
 

@@ -1540,6 +1540,7 @@ _MLX_CONFIG_OPTIONAL_COPY_FIELDS = (
     "loss_type",
     "padding_free",
     "fp16_loss_scaling",
+    "gkd_candidate_k",
 )
 
 
@@ -1670,6 +1671,8 @@ class MLXTrainingConfig:
     padding_free: bool | None = None
     # Appended LAST (positional binding).
     fp16_loss_scaling: bool | None = None
+    # GKD over each position's teacher top-K ids, both distributions renormalized over them; None is the full JSD.
+    gkd_candidate_k: int | None = None
 
     def __init__(self, *args, **kwargs):
         config_fields = [field for field in fields(type(self)) if field.init]
@@ -5899,7 +5902,9 @@ class MLXTrainer:
                 f"Unsloth: GKD off-policy distillation from "
                 + ("the base model (adapters off)" if _teacher_policy is not None
                    else str(args.teacher_model_name_or_path))
-                + f" (beta={args.gkd_beta}, temperature={args.gkd_temperature})."
+                + f" (beta={args.gkd_beta}, temperature={args.gkd_temperature}"
+                + (f", over the teacher's top {args.gkd_candidate_k} tokens" if args.gkd_candidate_k else "")
+                + ")."
             )
         elif is_vlm:
             processor = self._resolve_vlm_processor()
