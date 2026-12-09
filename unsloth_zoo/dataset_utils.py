@@ -911,9 +911,10 @@ def _forged_marker_rule(processor, tokenizer, special_ids, added_tokens, candida
     An opener qualifies only when it is a special token and no real occurrence of it in rendered
     probe conversations follows ordinary text; templates that open a turn after text (Mistral's
     "[/INST]" after the user message) keep their current behaviour. No chat template, no check.
+    Only special tokens anchor a turn: Qwen3's "</think>" and "<tool_response>" are plain added tokens.
     """
     try:
-        anchors = set(special_ids) | set(added_tokens)
+        anchors = set(special_ids)
         openers = {i for i in candidates if i is not None and i in anchors}
         render_tok = processor if getattr(processor, "chat_template", None) is not None else tokenizer
         if not openers or getattr(render_tok, "chat_template", None) is None: return (), frozenset(), None
@@ -1140,6 +1141,7 @@ def train_on_responses_only(
         boundary_first | {Q_first},
     )
     forged_tool_pairs = tuple((o, c) for o, c, _ in tool_result_ids)
+    forged_stop_ids = frozenset(inner_stop_ids) | frozenset(forged_openers)
     forged_blank = {}
 
     def _forged_positions(row):
@@ -1150,7 +1152,6 @@ def train_on_responses_only(
                 try: i = row.index(opener, i + 1)
                 except ValueError: break
                 hits.append(i)
-        if not hits: return ()
         forged = set()
         for i in hits:
             k = i - 1
@@ -1172,7 +1173,8 @@ def train_on_responses_only(
             for start, limit in zip(starts, starts[1:] + [len(row)]):
                 try: end = row.index(closer, start + 1, limit)
                 except ValueError: continue
-                forged.update(i for i in hits if start < i < end)
+                # A closed tool result is the tool's text: no turn starts or ends inside it.
+                forged.update(i for i in range(start + 1, end) if row[i] in forged_stop_ids)
         return forged
 
     torch_Tensor = torch.Tensor
@@ -1235,7 +1237,7 @@ def train_on_responses_only(
         return {"labels": torch.tensor(out, dtype = torch.int64) if use_tensors else out}
     pass
 
-    def _train_on_rows(examples):
+    def _train_on_rows(examples, check_forged = True):
         input_ids_ = examples["input_ids"]
         use_tensors = False
         if type(input_ids_) is torch_Tensor:
@@ -1266,7 +1268,8 @@ def train_on_responses_only(
             labels = [-100] * n
             # Spans are found on a copy with forged markers made plain; labels copy the real ids.
             source_ids = input_ids
-            if forged_openers:
+            forged = ()
+            if forged_openers and check_forged:
                 forged = _forged_positions(input_ids if type(input_ids) is list else list(input_ids))
                 if forged:
                     input_ids = list(input_ids)
@@ -1392,6 +1395,13 @@ def train_on_responses_only(
             # spans[-1:] is [] when no assistant turn was found, so such samples
             # stay fully masked at -100.
             apply_spans = spans[-1:] if last_response_only else spans
+            if forged and not apply_spans:
+                # No reply left once markers are made plain: the row is not in the template's own
+                # format (hand-written turns without closers), so it keeps the plain marker matching.
+                retry = {"input_ids": [list(source_ids)]}
+                if old_labels is not None: retry["labels"] = [list(old_labels)]
+                all_labels.append(_train_on_rows(retry, False)["labels"][0])
+                continue
             for assistant_k, user_j in apply_spans:
                 if not use_old_labels:
                     labels[assistant_k : user_j] = source_ids[assistant_k : user_j]

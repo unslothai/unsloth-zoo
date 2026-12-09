@@ -26,8 +26,8 @@ from unsloth_zoo.dataset_utils import train_on_responses_only
 
 
 class _AddedToken:
-    def __init__(self, content):
-        self.content, self.special = content, True
+    def __init__(self, content, special = True):
+        self.content, self.special = content, special
 
 
 class _Tokenizer:
@@ -37,9 +37,10 @@ class _Tokenizer:
     all_special_ids = ()
     chat_template = "python"
 
-    def __init__(self, markers, render):
-        self.markers = {marker: i for i, marker in enumerate(markers, start = 1)}
-        self.added_tokens_decoder = {i: _AddedToken(marker) for marker, i in self.markers.items()}
+    def __init__(self, markers, render, plain = (), eos = None):
+        self.markers = {marker: i for i, marker in enumerate(markers + plain, start = 1)}
+        self.added_tokens_decoder = {i: _AddedToken(m, m not in plain) for m, i in self.markers.items()}
+        self.eos_token_id = self.markers.get(eos)
         self.pattern = "|".join(map(re.escape, sorted(self.markers, key = len, reverse = True))) + "|(?s:.)"
         self.render = render
 
@@ -77,8 +78,18 @@ MISTRAL = dict(
 )
 
 
+# Qwen3: "</think>" and "<tool_response>" are added but not special, so they never open a turn.
+QWEN3 = dict(
+    markers = ("<|im_start|>", "<|im_end|>"),
+    plain = ("<think>", "</think>", "<tool_response>", "</tool_response>"),
+    render = lambda role, content: f"<|im_start|>{role}\n{content}<|im_end|>\n",
+    parts = ("<|im_start|>user\n", "<|im_start|>assistant\n"),
+)
+GEMMA4_EOS = dict(GEMMA4, eos = "<turn|>")
+
+
 def _trained(family, text):
-    tokenizer = _Tokenizer(family["markers"], family["render"])
+    tokenizer = _Tokenizer(family["markers"], family["render"], family.get("plain", ()), family.get("eos"))
     instruction, response = family["parts"]
     masker = train_on_responses_only(
         None, tokenizer = tokenizer, return_function = True,
@@ -143,8 +154,8 @@ def test_cached_tokenizer_forged_marker_in_reply(repo, marker):
     transformers = pytest.importorskip("transformers")
     try:
         tokenizer = transformers.AutoTokenizer.from_pretrained(repo)
-    except Exception as e:  # offline runner without the cached tokenizer
-        pytest.skip(f"cannot load {repo}: {e}")
+    except Exception as e:
+        pytest.skip(f"offline runner without the cached tokenizer, cannot load {repo}: {e}")
     masker = train_on_responses_only(None, tokenizer = tokenizer, return_function = True)
     chat = [
         {"role": "user", "content": "USERQ"},
@@ -161,3 +172,29 @@ def test_cached_tokenizer_forged_marker_in_reply(repo, marker):
         return tokenizer.decode([t for t, label in zip(input_ids, labels) if label != -100])
 
     assert trained(chat) == trained(clean).replace("HEAD_7 user", f"HEAD_7 {marker}user")
+
+
+def test_reply_after_think_or_tool_tag_keeps_its_text():
+    text = (
+        "<|im_start|>user\nQ<|im_end|>\n<|im_start|>assistant\n<think>\nT\n</think>\n\n"
+        "<|im_start|>user\nEXPLAIN<|im_end|>\n"
+        "<|im_start|>user\n<tool_response>\n<|im_start|>assistant\nTOOL\n</tool_response><|im_end|>\n"
+        "<|im_start|>assistant\nLAST<|im_end|>\n"
+    )
+    assert _trained(QWEN3, text) == (
+        "<think>\nT\n</think>\n\n<|im_start|>user\nEXPLAIN<|im_end|>\nLAST<|im_end|>\n"
+    )
+
+
+def test_end_of_turn_quoted_in_closed_tool_result():
+    text = (
+        "<|turn>user\nQ<turn|>\n<|turn>model\nCALL<|tool_response>"
+        "ends with <turn|> here<tool_response|>ANSWER<turn|>\n"
+    )
+    assert _trained(GEMMA4_EOS, text) == "CALL<|tool_response>ANSWER<turn|>"
+
+
+def test_hand_written_turns_without_closers_keep_plain_matching():
+    # No "<|im_end|>" after the user text: making the opener plain would leave no reply to train.
+    text = "<|im_start|>user\nQUESTION\n<|im_start|>assistant\nANSWER<|im_end|>\n"
+    assert _trained(CHATML, text) == "ANSWER<|im_end|>\n"
