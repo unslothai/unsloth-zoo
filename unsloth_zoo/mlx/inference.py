@@ -15702,6 +15702,14 @@ def _qsa_select_route(native, bindings):
     direct_bindings = [*bindings, *plan[1]] if plan is not None else None
 
     def select_from_projected(self, qk, cache, position_ids):
+        if cache is None or qk.shape[1] == 1:  # a rollback trims only a multi-row block
+            return select(self, qk, cache, position_ids)
+        blocks, ratio = getattr(cache, "index_block_keys", None), getattr(cache, "index_block_ratio", None)
+        selection = select(self, qk, cache, position_ids)
+        _note_pooled_prefix(self, cache, qk.shape[0], blocks, ratio)
+        return selection
+
+    def select(self, qk, cache, position_ids):
         if plan is not None:
             if self.training or not _bindings_intact(direct_bindings):
                 return native(self, qk, cache, position_ids)
@@ -16555,14 +16563,29 @@ _QSA_TRIM_LOCK = RLock()
 _QSA_TRIM_HELD = []  # [open scopes, [(cache class, native trim, route)]]
 
 
+def _note_pooled_prefix(indexer, cache, batch, blocks, ratio):
+    """Record the cached blocks a multi-row select extended, so a trim back inside them keeps them instead of
+    slicing the select's lazy concatenation."""
+    pooled = getattr(cache, "index_block_keys", None)
+    # The pinned select reuses cached blocks as a prefix under exactly these conditions (and drops them under left padding).
+    if (isinstance(blocks, mx.array) and isinstance(pooled, mx.array) and blocks.ndim == pooled.ndim == 4
+            and blocks.dtype == pooled.dtype and blocks.shape[0] == batch and blocks.shape[1] == 1
+            and blocks.shape[-1] == indexer.head_dim and blocks.shape[2] <= pooled.shape[2] and ratio == indexer.compress_ratio):
+        cache.__dict__["_unsloth_pooled_prefix"] = (pooled, blocks)
+    else:
+        cache.__dict__.pop("_unsloth_pooled_prefix", None)
+
+
 def _qsa_trim_route(native, bindings):
     def trim(self, n):
-        blocks, ratio = self.index_block_keys, self.index_block_ratio
+        blocks, ratio, noted = self.index_block_keys, self.index_block_ratio, self.__dict__.pop("_unsloth_pooled_prefix", None)
         trimmed = native(self, n)
         if blocks is not None and ratio and self.index_keys is not None and _bindings_intact(bindings):
             # A block below the kept complete-block count pools only keys the trim left in place.
-            length = getattr(self, "index_offset", self.index_keys.shape[1])
-            self.index_block_keys, self.index_block_ratio = blocks[:, :, : length // ratio], ratio
+            kept = getattr(self, "index_offset", self.index_keys.shape[1]) // ratio
+            if noted is not None and noted[0] is blocks and kept <= noted[1].shape[2]:
+                blocks = noted[1]
+            self.index_block_keys, self.index_block_ratio = blocks if blocks.shape[2] == kept else blocks[:, :, :kept], ratio
         return trimmed
 
     return trim

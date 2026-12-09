@@ -1336,9 +1336,11 @@ def test_qsa_trim_keeps_the_blocks_a_repool_rebuilds_bitwise(cache, args, scopes
             stack.enter_context(getattr(decode, scope)(attention))
         assert (qwen4.Qwen4ExpQSAIndexer.select_from_projected is select) == (len(scopes) == 1)
         kept = _speculative_rounds(attention, getattr(qwen4, cache)(**args))
+    # With the select route, a trim back to the pre-verify count keeps those blocks, not a slice of the verify's.
+    assert (kept[4] is kept[1]) == (len(scopes) > 1)
     for index, (a, b) in enumerate(zip(stock, kept)):
         if index % 3 == 1 and index > 1:  # just after a trim: stock drops every block, the scope keeps a prefix
-            assert a is None and b.shape[2] > 0
+            assert a is None and b.shape[2] == (15, 16, 17, 17, 18)[index // 3 - 1]  # every complete block kept
         else:
             _equal(a, b)
 
