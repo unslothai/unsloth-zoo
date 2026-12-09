@@ -2548,10 +2548,105 @@ def _env_nonnegative_int(name, default):
 pass
 
 
+# UNSLOTH_ACTIVATION_FP8=1 (lossy, off by default): offloaded bf16 / fp16 activations go to the host as e4m3 codes;
+# the fp32 block scales stay on the device so the host copy is exactly half and pinned blocks halve too.
+_FP8_BLOCK = 128
+_FP8_MAX = 448.0
+_FP8_SOURCE_DTYPES = (torch.bfloat16, torch.float16)
+_FP8_MIN_NUMEL = 1 << 16
+_FP8_CHUNK_BLOCKS = 1 << 15  # 4M elements per pass bounds the fp32 temporaries
+_FP8_POS_INF = 0x7F  # float8_e4m3fn has no infinity: its two NaN codes carry +Inf / -Inf
+_FP8_NEG_INF = 0xFF
+_FP8_CAPABLE = {}
+
+
+def _activation_fp8_enabled():
+    return os.environ.get("UNSLOTH_ACTIVATION_FP8", "0").strip().lower() in ("1", "true", "yes", "on")
+pass
+
+
+def _fp8_device_capable(device):
+    """CUDA sm89+ (Ada, Hopper, Blackwell) on the operand's own device; never ROCm (its fp8 is fnuz)."""
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    capable = _FP8_CAPABLE.get(index)
+    if capable is None:
+        try:
+            capable = hasattr(torch, "float8_e4m3fn") and torch.version.hip is None and \
+                torch.cuda.get_device_capability(index) >= (8, 9)
+        except Exception:
+            capable = False
+        _FP8_CAPABLE[index] = capable
+    return capable
+pass
+
+
+def _fp8_blocks(numel):
+    return -(-numel // _FP8_BLOCK)
+pass
+
+
+def quantize_fp8_blockwise(x):
+    """
+    All Unsloth Zoo code licensed under LGPLv3
+    bf16 / fp16 tensor -> (codes, scales): ceil(n / 128) * 128 float8_e4m3fn codes as uint8 and one fp32
+    scale (block amax / 448) per 128 elements. +Inf / -Inf are kept exactly (codes 0x7F / 0xFF, left out of
+    the amax); a block holding a NaN gets a NaN scale, so it decodes to NaN.
+    """
+    flat = x.detach().reshape(-1)
+    numel = flat.numel()
+    blocks = _fp8_blocks(numel)
+    padded = blocks * _FP8_BLOCK
+    out = torch.empty(padded, dtype = torch.uint8, device = x.device)
+    codes = out.view(blocks, _FP8_BLOCK)
+    scales = torch.empty(blocks, dtype = torch.float32, device = x.device)
+    tiny = torch.finfo(torch.float32).tiny
+    for start in range(0, blocks, _FP8_CHUNK_BLOCKS):
+        end = min(start + _FP8_CHUNK_BLOCKS, blocks)
+        values = flat[start * _FP8_BLOCK : end * _FP8_BLOCK].float()
+        if values.numel() != (end - start) * _FP8_BLOCK:
+            values = torch.nn.functional.pad(values, (0, (end - start) * _FP8_BLOCK - values.numel()))
+        values = values.view(end - start, _FP8_BLOCK)
+        amax = values.abs().nan_to_num_(nan = float("nan"), posinf = 0.0).amax(1)  # NaN propagates into amax
+        scale = (amax / _FP8_MAX).clamp_min_(tiny)
+        scales[start:end] = scale
+        q = (values / scale.unsqueeze(1)).clamp_(-_FP8_MAX, _FP8_MAX).to(torch.float8_e4m3fn).view(torch.uint8)
+        q = torch.where(values == float("inf"), _FP8_POS_INF, q)
+        q = torch.where(values == float("-inf"), _FP8_NEG_INF, q)
+        codes[start:end] = q
+    return out, scales
+pass
+
+
+def dequantize_fp8_blockwise(codes, scales, shape, dtype):
+    """
+    All Unsloth Zoo code licensed under LGPLv3
+    Inverse of quantize_fp8_blockwise: a contiguous `dtype` tensor of `shape` on the codes' device.
+    """
+    numel = 1
+    for size in shape: numel *= size
+    blocks = _fp8_blocks(numel)
+    padded = blocks * _FP8_BLOCK
+    codes = codes.view(blocks, _FP8_BLOCK)
+    scales = scales.to(codes.device, non_blocking = True)
+    out = torch.empty(padded, dtype = dtype, device = codes.device)
+    out_blocks = out.view(blocks, _FP8_BLOCK)
+    for start in range(0, blocks, _FP8_CHUNK_BLOCKS):
+        end = min(start + _FP8_CHUNK_BLOCKS, blocks)
+        raw = codes[start:end]
+        values = raw.view(torch.float8_e4m3fn).float() * scales[start:end].unsqueeze(1)
+        values = torch.where(raw == _FP8_POS_INF, float("inf"), values)
+        values = torch.where(raw == _FP8_NEG_INF, float("-inf"), values)
+        # A NaN block's codes are all NaN codes, which would otherwise read back as infinities.
+        values = torch.where(scales[start:end].isnan().unsqueeze(1), float("nan"), values)
+        out_blocks[start:end] = values
+    return out[:numel].view(shape)
+pass
+
+
 def _new_offload_stats():
     stats = {"pinned": 0, "pageable": 0, "kept": 0, "prefetched": 0, "prefetch_hits": 0, "forwards": 0,
              "offloaded": 0, "offloaded_bytes": 0, "restored": 0, "restored_bytes": 0, "prefetched_bytes": 0,
-             "shared": 0, "shared_bytes": 0}
+             "shared": 0, "shared_bytes": 0, "fp8": 0, "fp8_saved_bytes": 0, "fp8_scale_bytes": 0}
     for reason in ("small", "expanded", "unified", "param"):
         stats["kept_" + reason] = 0
         stats["kept_" + reason + "_bytes"] = 0
@@ -2649,7 +2744,7 @@ class _OffloadedActivation:
     """One saved activation: a host copy (`copied` marks the D2H), or still a device tensor."""
     __slots__ = ("device", "host", "copied", "device_tensor", "ready", "ready_stream", "index", "pinned_bytes",
                  "unpacked", "group", "keepalive", "order", "nbytes", "version", "version_error", "shares",
-                 "shareable", "resident", "visited", "__weakref__")
+                 "shareable", "resident", "visited", "fp8", "param", "__weakref__")
 
     def __init__(self, device, index, order = None):
         self.order         = order
@@ -2671,6 +2766,8 @@ class _OffloadedActivation:
         self.shareable     = True  # False for a parameter: its host copy is never reused
         self.resident      = False # a parameter kept on the device: ordered like the rest, never copied
         self.visited       = False # resident: the prefetch a copied one would have had was already queued
+        self.fp8           = None  # (device scales, shape, dtype) when the host copy holds fp8 codes
+        self.param         = False # a parameter or a view of one: its host copy is never quantized
 
     def __del__(self):
         try:
@@ -2725,6 +2822,7 @@ class NonReentrantActivationOffloader:
             self.max_inflight = default_inflight
         self.min_bytes = _env_nonnegative_int("UNSLOTH_GC_OFFLOAD_MIN_BYTES", GC_OFFLOAD_MIN_BYTES)
         self.offload_params = _offload_params_enabled()
+        self.fp8 = _activation_fp8_enabled()
         # Device indices on unified memory: their saved inputs stay put (see _keep_on_device_indices).
         self.keep_on_device = _keep_on_device_indices()
         self.inflight = {}
@@ -2830,10 +2928,28 @@ class NonReentrantActivationOffloader:
     def _empty_on_device(self, host, device):
         return torch.empty_like(host, device = device)
 
+    def _fp8_capable(self, x):
+        return _fp8_device_capable(x.device)
+
+    def _fp8_eligible(self, x):
+        return self.fp8 and x.dtype in _FP8_SOURCE_DTYPES and x.numel() >= _FP8_MIN_NUMEL and \
+            x.is_contiguous() and self._fp8_capable(x)
+
     def _to_host(self, record, x):
         nbytes = x.numel() * x.element_size()
         key = self._host_copy_key(x) if record.shareable else None
         if key is not None and self._share_host_copy(record, key, nbytes): return
+        if not record.param and self._fp8_eligible(x):
+            # Quantized on the compute stream; only the 1 byte per element codes are copied below. Keep-last
+            # eviction can run on another stream than x's, so x's free must wait for the quantize.
+            self._record_stream(x, self._current_stream(x.device.index))
+            shape, dtype = tuple(x.shape), x.dtype
+            x, scales = quantize_fp8_blockwise(x)
+            record.fp8 = (scales, shape, dtype)
+            self.stats["fp8"] += 1
+            self.stats["fp8_saved_bytes"] += nbytes - x.numel()
+            self.stats["fp8_scale_bytes"] += scales.numel() * 4
+            nbytes = x.numel()
         if PINNED_MEMORY_AVAILABLE and not _pinned_memory_disabled():
             with _PINNED_LOCK:  # held through allocation: no double-spent headroom
                 if _reserve_pinned(nbytes) and self._to_pinned(record, x, nbytes):
@@ -2870,7 +2986,7 @@ class NonReentrantActivationOffloader:
         if holder is None or holder.host is None or ref.expired() or holder.device != record.device:
             order.host_copies.pop(key, None)
             return False
-        record.host, record.copied, record.shares = holder.host, holder.copied, holder
+        record.host, record.copied, record.shares, record.fp8 = holder.host, holder.copied, holder, holder.fp8
         self.stats["shared"] += 1
         self.stats["shared_bytes"] += nbytes
         return True
@@ -2982,6 +3098,7 @@ class NonReentrantActivationOffloader:
         record.nbytes = nbytes
         # Read before the detach below: FSDP2 frees and refills a parameter's storage without a version bump.
         record.shareable = not isinstance(x, torch.nn.Parameter)
+        record.param = _is_parameter_backed(x)
         order.append(weakref.ref(record))
         x = x.detach()
         if resident:
@@ -3104,12 +3221,20 @@ class NonReentrantActivationOffloader:
                 record.device_tensor, record.ready, record.ready_stream = None, None, None
                 self.stats["prefetch_hits"] += 1
                 self._count_restore(record.nbytes)
+                if record.fp8 is not None: x = self._dequantize(record, x, compute)
         else:
             if record.copied is not None: compute.wait_event(record.copied)
             x = self._device_copy(record.host, record.device)
             self._count_restore(record.nbytes)
+            if record.fp8 is not None: x = self._dequantize(record, x, compute)
         if self.stream_mode: self._prefetch(self._prefetch_target(record.index, record.group, order), order)
         return x
+    pass
+
+    def _dequantize(self, record, codes, compute):
+        # The scales were allocated on the packing stream; a no-op when that is `compute`.
+        self._record_stream(record.fp8[0], compute)
+        return dequantize_fp8_blockwise(codes, *record.fp8)
     pass
 
     def _count_restore(self, nbytes):
