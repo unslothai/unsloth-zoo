@@ -31,7 +31,7 @@ pytestmark = pytest.mark.skipif(not hasattr(torch, "float8_e4m3fn"), reason = "t
 def G(monkeypatch):
     monkeypatch.setenv("UNSLOTH_ALLOW_CPU", "1")
     for name in ("UNSLOTH_GC_OFFLOAD_BACKEND", "UNSLOTH_GC_STREAM_KEEP_LAST", "UNSLOTH_GC_MAX_INFLIGHT_COPIES",
-                 "UNSLOTH_GC_PINNED_MAX_GB", "UNSLOTH_ACTIVATION_FP8"):
+                 "UNSLOTH_GC_PINNED_MAX_GB", "UNSLOTH_ACTIVATION_FP8", "UNSLOTH_GC_OFFLOAD_PARAMS"):
         monkeypatch.delenv(name, raising = False)
     monkeypatch.setenv("UNSLOTH_GC_OFFLOAD_MIN_BYTES", "0")
     from unsloth_zoo import gradient_checkpointing as G
@@ -183,6 +183,20 @@ def test_int_tensor_never_quantized(G, monkeypatch):
     assert not off._fp8_eligible(torch.zeros(1 << 17, dtype = torch.float32))
     assert not off._fp8_eligible(torch.zeros(512, 512, dtype = torch.bfloat16).t())  # non contiguous
     assert off._fp8_eligible(torch.zeros(1 << 17, dtype = torch.bfloat16))
+
+
+def test_offloaded_parameters_never_quantized(G, monkeypatch):
+    # UNSLOTH_GC_OFFLOAD_PARAMS=1 (or FSDP2 / ZeRO-3) copies saved weights to the host: they stay exact.
+    monkeypatch.setenv("UNSLOTH_ACTIVATION_FP8", "1")
+    monkeypatch.setenv("UNSLOTH_GC_OFFLOAD_PARAMS", "1")
+    off = _fake_offloader(G)
+    weight = torch.nn.Parameter(torch.randn(512, 256, dtype = torch.bfloat16))
+    activation = torch.randn(512, 256, dtype = torch.bfloat16, requires_grad = True) * 1
+    records = [off.pack(t) for t in (weight, weight.t(), activation)]
+    assert [r.fp8 is not None for r in records] == [False, False, True]
+    assert off.stats["fp8"] == 1 and off.stats["offloaded"] == 3
+    assert torch.equal(off.unpack(records[0]), weight.detach())
+    assert torch.equal(off.unpack(records[1]), weight.detach().t())
 
 
 @pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability() < (8, 9),

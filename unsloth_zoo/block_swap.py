@@ -1740,8 +1740,12 @@ class BlockSwap:
             else:
                 # The Linux registered arena is pageable and fills block by block as it is written.
                 commits = list(itertools.accumulate(sizes))
+            credits = self._host_credit
+            if getattr(self, "_spill_first", False):
+                # Spilled before packing starts: their originals are freed up front (on_host), not along the walk.
+                credits = [0 if k in self._to_spill else c for k, c in enumerate(credits)]
             # A block's worth of margin over the walk, for release lag; never above committing everything.
-            walk = _HostWalk(commits, self._host_credit, max(sizes, default = 0))
+            walk = _HostWalk(commits, credits, max(sizes, default = 0))
             need = commits[-1] if commits else 0
             return sizes, walk, need, walk.pending(-1), need - sum(sizes)
 
@@ -1775,8 +1779,20 @@ class BlockSwap:
                 if not self._plan_disk(e):
                     raise
                 self._compress, self._decoders, self._encode_scratch = False, {}, 0
-                sizes, self._host_walk, need, peak, slack = host_walk()
-                self._host_own = _check_host_fit(sizes + [self._staging_bytes()], on_host = need - peak, slack = slack)
+                self._spill_first = True
+                while True:
+                    sizes, self._host_walk, need, peak, slack = host_walk()
+                    freed = sum(self._host_credit[k] for k in self._to_spill if k < len(self._host_credit))
+                    try:
+                        self._host_own = _check_host_fit(sizes + [self._staging_bytes()],
+                                                         on_host = need - peak + freed, slack = slack)
+                        break
+                    except ValueError:
+                        more = [k for k, b in enumerate(self.blocks) if b.disk is None and k not in self._to_spill
+                                and k not in self._vram and len(b.sizes) == 1 and b.params]
+                        if not more:
+                            raise
+                        self._to_spill = set(self._to_spill) | {more[-1]}
         except Exception:
             self._decoders = {}
             _end_host_session()
@@ -1830,7 +1846,13 @@ class BlockSwap:
                 # taken out of free RAM would be counted twice.
                 if not self._compress and self._disk_decoders and _host_codec_with_disk():
                     self._compress_beside_disk(fit_with)
+                # The recheck counted these blocks' originals as freed: free them before the ring takes its RAM.
+                self._prespill()
                 self._disk_tier = _disk().DiskTier(self._largest_disk_block(), slots = 2)
+                for k in self._prespilled:
+                    self.blocks[k].tier = self._disk_tier
+                if self._prespilled and getattr(self, "_host_own", None) is not None:
+                    _publish_host_pending(self._host_walk.pending(-1))
             self._pack()
             # After packing freed the originals, so setup never holds both on the card.
             for b in self.blocks:
@@ -2328,11 +2350,31 @@ class BlockSwap:
                 _PINNED_MEMORY_AVAILABLE = False
         return True
 
-    def _to_disk(self, k, b):
+    def _prespill(self):
+        self._prespilled = set()
+        if not getattr(self, "_spill_first", False):
+            return
+        for k in sorted(self._to_spill):
+            b = self.blocks[k]
+            # Encoding assembles a raw copy of the block before its original goes: raw unless that fits now.
+            room = host_offload_budget_bytes() if self._disk_decoders and b.disk_compressible() else None
+            if self._to_disk(k, b, publish = False, encode = room is None or room >= b.nbytes()):
+                self._prespilled.add(k)
+        # Published once spilled: per block, a later block's pending would hide the kept blocks still to come.
+        if any(self._host_credit[k] for k in self._prespilled if k < len(self._host_credit)):
+            _trim_host_heap()
+        if getattr(self, "_host_own", None) is not None and getattr(self, "_host_walk", None) is not None:
+            # The staging ring is still to come: allocated right after this, then the walk alone stays pending.
+            _publish_host_pending(self._host_walk.pending(-1) + self._staging_bytes())
+
+    def _to_disk(self, k, b, publish = True, encode = True):
         """Packing step of a disk-tier block: spill it unless spilled at load, then release it."""
         if not self._on_disk(k):
             return False
-        dec = self._disk_decoders.get(torch.device(next(iter(b.sizes)))) if self._disk_decoders and b.sizes else None
+        if k in getattr(self, "_prespilled", ()):
+            return True
+        dec = (self._disk_decoders.get(torch.device(next(iter(b.sizes))))
+               if encode and self._disk_decoders and b.sizes else None)
         if b.disk is None:
             b.spill(encode_device = dec.device if dec is not None else None, index = self._ckpt_index)
         elif dec is not None:
@@ -2341,7 +2383,8 @@ class BlockSwap:
             b.decoders = self._disk_decoders
         b.tier = self._disk_tier
         self._release(b)
-        self._publish_packed(k)
+        if publish:
+            self._publish_packed(k)
         return True
 
     def _rekey(self, b):

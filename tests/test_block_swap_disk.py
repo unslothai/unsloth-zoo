@@ -297,6 +297,29 @@ def test_plan_disk_registered_keeps_the_byte_sum_plan(monkeypatch, placement):
     assert (len(spill), budget) == (4, 1740)
 
 
+@pytest.mark.parametrize("room, encoded", [(None, [0, 1]), (3 << 20, [0, 1]), (1 << 20, [])])
+def test_prespill_encodes_only_when_the_raw_scratch_fits_and_keeps_the_ring_pending(monkeypatch, room, encoded):
+    """Encoding a pre-spilled block first assembles a raw copy of it while its original is still resident: raw
+    unless host RAM holds that copy now. Until the ring is allocated its bytes stay in this rank's reservation."""
+    from types import SimpleNamespace
+    mib = 1 << 20
+    blocks = [SimpleNamespace(nbytes = lambda: 2 * mib, disk_compressible = lambda: True) for _ in range(2)]
+    calls, published = [], []
+
+    def to_disk(k, b, publish = True, encode = True):
+        calls.append((k, publish, encode))
+        return True
+    stub = SimpleNamespace(_spill_first = True, _to_spill = {0, 1}, blocks = blocks, _disk_decoders = {"cuda": 1},
+                           _to_disk = to_disk, _host_credit = [0, 0], _host_own = 0,
+                           _host_walk = SimpleNamespace(pending = lambda k: 5 * mib), _staging_bytes = lambda: 4 * mib)
+    monkeypatch.setattr(_mod, "host_offload_budget_bytes", lambda: room)
+    monkeypatch.setattr(_mod, "_publish_host_pending", published.append)
+    BlockSwap._prespill(stub)
+    assert stub._prespilled == {0, 1} and all(not publish for _, publish, _ in calls)
+    assert [k for k, _, encode in calls if encode] == encoded
+    assert published == [9 * mib]
+
+
 # GPU -------------------------------------------------------------------------------------------------------------
 
 class _Layer(nn.Module):
@@ -481,6 +504,45 @@ def test_load_time_spill_then_install(monkeypatch):
         p.requires_grad_("lora_" in name)
     sw = BlockSwap(layers, state.indices, prefetch_depth = 1, placement = "tail")
     assert sw.stats()["disk_layers"] >= len(state.disk)
+    _equal(ref, _train(layers))
+    sw.remove()
+
+
+@_cuda
+def test_install_spills_host_layers_before_packing_them(monkeypatch):
+    base = _stack()
+    ref = _train(copy.deepcopy(base))
+    layers = copy.deepcopy(base)
+    for p in layers.parameters():
+        p.requires_grad_(False)
+    state = _mod._HostLoad(9, "tail")
+    state.layers, state.indices = layers, _mod.swap_indices(len(layers), 9, "tail")
+    for i in state.indices:
+        state.evict(i)
+    assert not state.disk and all(layers[i].base.weight.device.type == "cpu" for i in state.indices)
+    for name, p in layers.named_parameters():
+        p.requires_grad_("lora_" in name)
+    monkeypatch.setenv("UNSLOTH_OFFLOAD_HOST_LIMIT", str(_limit_for(base, 2)))
+    # The staging ring is allocated only once the pre-spilled originals are gone.
+    order = []
+    real_tier, real_prespill = _disk.DiskTier, BlockSwap._prespill
+
+    def tier(*args, **kwargs):
+        order.append("ring")
+        return real_tier(*args, **kwargs)
+
+    def prespill(self):
+        real_prespill(self)
+        order.append(("prespill", sorted(k for k in self._prespilled if self.blocks[k].disk is not None)))
+    monkeypatch.setattr(_disk, "DiskTier", tier)
+    monkeypatch.setattr(BlockSwap, "_prespill", prespill)
+    sw = BlockSwap(layers, state.indices, prefetch_depth = 1, placement = "spread")
+    assert sw._spill_first and sw._prespilled and sw._prespilled == set(sw._to_spill)
+    assert order == [("prespill", sorted(sw._prespilled)), "ring"], order
+    assert all(sw.blocks[k].disk is not None and sw.blocks[k].tier is sw._disk_tier for k in sw._prespilled)
+    credit = sw._host_credit
+    assert any(credit[k] for k in sw._prespilled)
+    assert sw._host_walk.released[-1] == sum(c for k, c in enumerate(credit) if k not in sw._prespilled)
     _equal(ref, _train(layers))
     sw.remove()
 
