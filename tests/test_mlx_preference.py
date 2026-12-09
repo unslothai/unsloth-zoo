@@ -3659,6 +3659,7 @@ def test_a_vision_plan_reads_its_images_back_instead_of_holding_them(tmp_path):
     ("dpo", vision_row(video_url="clip.mp4"), "does not place"),
     ("dpo", vision_row(images=None, image=__import__("PIL.Image").Image.new("RGB", (4, 4)), prompt=[{"role": "user", "content": [{"type": "video", "video": __import__("numpy").zeros((2, 3, 8, 8), "uint8")}]}]), "does not place"),  # noqa: E501
     ("dpo", vision_row(videos=[__import__("numpy").zeros((2, 3, 8, 8), "uint8")]), "does not place"),  # no video part
+    ("dpo", vision_row(prompt=[{"role": "user", "content": [{"type": "video", "video": __import__("numpy").zeros((2, 3, 8, 8), "uint8")}]}]), "does not place"),  # noqa: E501
     ("dpo", vision_row(prompt=[{"role": "user", "content": [{"type": "video"}]}]), "or video should in content"),
     ("dpo", vision_row(chosen=[{"role": "assistant", "content": [{"type": "input_video", "input_video": "c.mp4"}]}]), "belong to the prompt"),
     ("dpo", vision_row(rejected=[{"role": "assistant", "content": [{"type": "image"}]}]),
