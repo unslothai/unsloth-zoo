@@ -1144,6 +1144,20 @@ def _packed_flex_causal_mask(signature, args, kwargs, masking_utils):
     return mask
 
 
+def _align_position_ids_to_embeds(kwargs, input_embeds):
+    # transformers moves a 2D attention_mask to inputs_embeds.device but not position_ids, which the
+    # packed-sequence mask is built from (and, from 5.2x, indexed directly by remap_positions_for_packed_sequence).
+    # On a device_map split the two can differ (Gemma 4's embedding on the second card, the batch on the first),
+    # and padding-free training failed with "indices should be either on cpu or on the same device".
+    position_ids = kwargs.get("position_ids", None)
+    if (
+        isinstance(position_ids, torch.Tensor)
+        and isinstance(input_embeds, torch.Tensor)
+        and position_ids.device != input_embeds.device
+    ):
+        kwargs["position_ids"] = position_ids.to(input_embeds.device)
+
+
 def _warm_mask_device_cache(cache, mask, device):
     if device not in cache:
         cache[device] = mask.to(device, non_blocking = True)
@@ -1283,6 +1297,7 @@ def patch_transformers_masks():
             if _mask_built_for_plain_model():
                 return original(*args, **kwargs)
             input_embeds = kwargs.get("inputs_embeds", kwargs.get("input_embeds", None))
+            _align_position_ids_to_embeds(kwargs, input_embeds)
             if (
                 prepared_mask_shortcut
                 and input_embeds is not None
