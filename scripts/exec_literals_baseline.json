@@ -483,6 +483,20 @@
       "reason": "Installs the UMT5ForConditionalGeneration.forward compiled from an AST this file built from transformers source, with one literal test swapped."
     },
     {
+      "file": "unsloth_zoo/temporary_patches/vl_video_rope_index.py",
+      "sink": "compile",
+      "digest": "f1af1c5e8f8a6539",
+      "count": 1,
+      "reason": "compiles the installed transformers get_rope_index source (inspect.getsource of the class's own method), changed only by one fixed literal replacement in _rewrite_get_rope_index_source; no user input reaches it"
+    },
+    {
+      "file": "unsloth_zoo/temporary_patches/vl_video_rope_index.py",
+      "sink": "exec",
+      "digest": "2b512993290abfda",
+      "count": 1,
+      "reason": "runs that same rewritten transformers get_rope_index source in the transformers module's namespace; the source comes from the installed package and one fixed literal replacement"
+    },
+    {
       "file": "unsloth_zoo/vllm_gdn_replayssm.py",
       "sink": "compile",
       "digest": "9934852d2076b955",
