@@ -128,8 +128,8 @@ def chunked_lm_loss(
     # A chunk holds ~2 (ce) or ~6 (teacher losses) fp32 [rows, V] tensors: keep that near the budget.
     # The fused kl_div keeps only the fp32 logits plus the teacher logits.
     fused_kl = (
-        loss_type == "kl_div" and hidden.is_cuda and lm_head_weight.dtype in _soft_ce._DTYPES
-        and _soft_ce.fused_soft_kl_enabled()
+        loss_type == "kl_div" and lm_head_weight.dtype in _soft_ce._DTYPES
+        and _soft_ce.fused_soft_kl_may_run(hidden)
     )
     per_row = lm_head_weight.shape[0] * 4 * (2 if loss_type == "ce" else (3 if fused_kl else 6))
     chunk_size = max(1, min(chunk_size, LOGITS_BUDGET_BYTES // per_row))

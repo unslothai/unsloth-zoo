@@ -26,7 +26,7 @@ import os
 
 import torch
 
-__all__ = ["fused_soft_kl", "fused_soft_kl_enabled"]
+__all__ = ["fused_soft_kl", "fused_soft_kl_enabled", "fused_soft_kl_may_run"]
 
 try:
     import triton
@@ -77,17 +77,20 @@ if triton is not None:
         x_ptr = X + row * stride_x
         t_ptr = T + row * stride_t
         offs = tl.arange(0, BLOCK)
-        # Running maxima start from the first block so no -inf - -inf appears.
+        # A row whose first block is all -inf (masked / top-k teacher) has a -inf running maximum: shift by 0
+        # instead so no -inf - -inf appears, and rescale by 0 (not exp(-inf - n)) once a finite maximum shows up.
         mask = offs < V
         x = tl.load(x_ptr + offs, mask = mask, other = float("-inf")).to(tl.float32)
         t = tl.load(t_ptr + offs, mask = mask, other = float("-inf")).to(tl.float32)
         m_x, a_x = tl.max(x, 0, return_indices = True, return_indices_tie_break_left = True)
         m_t, a_t = tl.max(t, 0, return_indices = True, return_indices_tie_break_left = True)
-        s_x = tl.sum(tl.exp(x - m_x), 0)
-        e_t = tl.exp(t - m_t)
+        z_x = tl.where(m_x == float("-inf"), 0.0, m_x)
+        z_t = tl.where(m_t == float("-inf"), 0.0, m_t)
+        s_x = tl.sum(tl.exp(x - z_x), 0)
+        e_t = tl.exp(t - z_t)
         s_t = tl.sum(e_t, 0)
         # d = sum e_t * ((t - m_t) - (x - m_x)): shifted by both maxima, so a large student / teacher offset cancels
-        d = tl.sum(tl.where(mask & (e_t > 0.0), e_t * ((t - m_t) - (x - m_x)), 0.0), 0)
+        d = tl.sum(tl.where(mask & (e_t > 0.0), e_t * ((t - z_t) - (x - z_x)), 0.0), 0)
         for start in range(BLOCK, V, BLOCK):
             cols = start + offs
             mask = cols < V
@@ -100,18 +103,24 @@ if triton is not None:
             a_t = tl.where(b_t > m_t, start + i_t, a_t)
             n_x = tl.maximum(m_x, b_x)
             n_t = tl.maximum(m_t, b_t)
-            s_x = s_x * tl.exp(m_x - n_x) + tl.sum(tl.exp(x - n_x), 0)
-            c_t = tl.exp(m_t - n_t)
-            e_t = tl.exp(t - n_t)
-            d = (d + s_t * ((m_t - n_t) - (m_x - n_x))) * c_t
-            d += tl.sum(tl.where(mask & (e_t > 0.0), e_t * ((t - n_t) - (x - n_x)), 0.0), 0)
+            z_x = tl.where(n_x == float("-inf"), 0.0, n_x)
+            z_t = tl.where(n_t == float("-inf"), 0.0, n_t)
+            # An empty running sum (-inf maximum) rescales by 0; m - n may overflow to -inf, exp still gives 0.
+            c_x = tl.where(m_x == float("-inf"), 0.0, tl.exp(m_x - n_x))
+            c_t = tl.where(m_t == float("-inf"), 0.0, tl.exp(m_t - n_t))
+            dm_x = tl.where(m_x == float("-inf"), 0.0, m_x - n_x)
+            s_x = s_x * c_x + tl.sum(tl.exp(x - z_x), 0)
+            e_t = tl.exp(t - z_t)
+            # c_t > 0 bounds m_t - n_t; mass that underflowed to 0 contributes 0 (no 0 * inf).
+            d = tl.where(c_t > 0.0, (d + s_t * ((m_t - n_t) - dm_x)) * c_t, 0.0)
+            d += tl.sum(tl.where(mask & (e_t > 0.0), e_t * ((t - z_t) - (x - z_x)), 0.0), 0)
             s_t = s_t * c_t + tl.sum(e_t, 0)
             m_x = n_x
             m_t = n_t
         log_s_x = tl.log(s_x)
         log_s_t = tl.log(s_t)
-        lse_x = m_x + log_s_x
-        lse_t = m_t + log_s_t
+        lse_x = z_x + log_s_x
+        lse_t = z_t + log_s_t
         # KL = E_p[(t - m_t) - (x - m_x)] - log s_t + log s_x
         tl.store(LOSS + row, d / s_t - log_s_t + log_s_x)
         tl.store(LSE_X + row, lse_x)
@@ -180,15 +189,59 @@ class _SoftKLSum(torch.autograd.Function):
                 student.stride(0), teacher.stride(0), V,
                 BLOCK = block, num_warps = warps, enable_fp_fusion = True,
             )
+        # The raw write is invisible to autograd: bump the version so a second backward (retain_graph) or another op
+        # that saved these logits raises. Saved-tensor hooks (checkpoint, save_on_cpu) skip that check.
+        _increment_version(student)
         return student, None
 
 
 _DTYPES = (torch.float32, torch.bfloat16, torch.float16)
 
 
+# make_fx, export and FakeTensorMode use their own dispatch-mode slots. Plain user modes (FlopCounterMode, loggers)
+# keep the kernel: a mode active in forward but not in checkpoint recompute would otherwise switch backends mid step.
+_MODE_KEYS = getattr(torch._C, "_TorchDispatchModeKey", None)
+_INFRA_MODES = tuple(_MODE_KEYS.__members__.values()) if _MODE_KEYS is not None else ()
+# make_fx(pre_dispatch=True) and export keep their proxy mode in a pre-dispatch slot shared by all threads; only
+# read it when this thread has the PreDispatch key on.
+_pre_dispatch_mode = getattr(torch._ops, "_get_dispatch_mode_pre_dispatch", None)
+_PRE_DISPATCH_KEY = getattr(torch._C.DispatchKey, "PreDispatch", None)
+if _PRE_DISPATCH_KEY is None:
+    _pre_dispatch_mode = None
+_PRE_DISPATCH_KEYS = tuple(getattr(_MODE_KEYS, k) for k in ("PROXY", "FUNCTIONAL") if hasattr(_MODE_KEYS, k)) \
+    if _pre_dispatch_mode is not None else ()
+_increment_version = (
+    getattr(torch.autograd.graph, "increment_version", None) or torch._C._autograd._unsafe_increment_version
+)
+# is_compiling() is process wide on recent torch: a compile in another thread would flip this thread's backend.
+_is_compiling = (
+    getattr(torch.compiler, "is_dynamo_compiling", None) or getattr(torch.compiler, "is_compiling", None)
+    or torch._dynamo.is_compiling
+)
+
+
+def _traced():
+    """A tracer or transform is recording this call: the raw Triton reads and writes would bypass it."""
+    if torch.jit.is_tracing():
+        return True
+    if any(torch._C._get_dispatch_mode(k) is not None for k in _INFRA_MODES):
+        return True
+    if _PRE_DISPATCH_KEYS and torch._C._dispatch_tls_is_dispatch_key_included(_PRE_DISPATCH_KEY) and any(
+        _pre_dispatch_mode(k) is not None for k in _PRE_DISPATCH_KEYS
+    ):
+        return True
+    return torch._C._functorch.maybe_current_level() is not None
+
+
+def _plain(t):
+    # The kernels read raw storage: subclasses (FakeTensor, DTensor, ...) and negative / conjugate view bits are lost.
+    return type(t) in (torch.Tensor, torch.nn.Parameter) and not (t.is_neg() or t.is_conj())
+
+
 def _fusable(student, teacher):
     if not (
-        student.is_cuda and teacher.device == student.device
+        _plain(student) and _plain(teacher) and not _traced()
+        and student.is_cuda and teacher.device == student.device
         and student.dim() == 2 and teacher.shape == student.shape
         and student.shape[0] > 0 and student.shape[1] > 0
         and student.stride(-1) == 1 and teacher.stride(-1) == 1
@@ -205,12 +258,23 @@ def _fusable(student, teacher):
 
 
 @torch._dynamo.disable
-def fused_soft_kl(student, teacher):
-    """(sum over rows of KL(softmax(teacher) || softmax(student)) in fp32, number of rows whose argmax agree), or
-    None when the fused kernel cannot run (callers keep their torch path). `student` [rows, V] must be a fresh logits
-    tensor nothing else saves: backward reuses its storage for the gradient. `teacher` is treated as a constant."""
-    teacher = teacher.detach()
+def _fused_soft_kl(student, teacher):
     if not (fused_soft_kl_enabled() and _fusable(student, teacher)):
         return None
     loss, hit = _SoftKLSum.apply(student, teacher)
     return loss, hit.sum()
+
+
+def fused_soft_kl(student, teacher):
+    """(sum over rows of KL(softmax(teacher) || softmax(student)) in fp32, number of rows whose argmax agree), or
+    None when the fused kernel cannot run (callers keep their torch path). `student` [rows, V] must be a fresh logits
+    tensor nothing else saves: backward reuses its storage for the gradient. `teacher` is treated as a constant."""
+    if not fused_soft_kl_may_run(student):
+        return None
+    return _fused_soft_kl(student, teacher.detach())
+
+
+def fused_soft_kl_may_run(student):
+    """False when fused_soft_kl will return None whatever the teacher. Decided before the dynamo-disabled call, so
+    compiled callers, the kill switch and CPU / ROCm trace their torch path with no graph break."""
+    return not _is_compiling() and fused_soft_kl_enabled() and student.is_cuda
