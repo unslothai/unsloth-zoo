@@ -190,7 +190,7 @@ class _SoftKLSum(torch.autograd.Function):
                 BLOCK = block, num_warps = warps, enable_fp_fusion = True,
             )
         # The raw write is invisible to autograd: bump the version so a second backward (retain_graph) or another op
-        # that saved these logits raises instead of reading the gradient as logits.
+        # that saved these logits raises. Saved-tensor hooks (checkpoint, save_on_cpu) skip that check.
         _increment_version(student)
         return student, None
 
