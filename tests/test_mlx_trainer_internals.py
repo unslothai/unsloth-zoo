@@ -929,6 +929,8 @@ def test_mlx_training_config_exposes_completion_only_loss():
         MLXTrainingConfig(assistant_only_loss=True)
     ) is True
     assert _text_assistant_only_loss_arg(MLXTrainingConfig()) is False
+    assert [_text_assistant_only_loss_arg(MLXTrainingConfig(assistant_only_loss=True, gkd_lmbda=0.5, teacher_model_name_or_path=teacher))
+            for teacher in (None, "base")] == [True, "after_generation_prompt"]  # only on-policy GKD masks to the prompt
 
 
 @pytest.mark.parametrize("value", [True, False, 0, 257, 1.5, "32"])
@@ -1956,6 +1958,15 @@ def test_text_assistant_only_loss_masks_non_assistant_tokens(dataset, extra_kwar
 
     assert batch.tolist() == [[10, 1, 20, 2, 3]]
     assert labels.tolist() == [[-100, -100, -100, 2, 3]]
+
+
+def test_on_policy_gkd_supervises_only_after_the_last_generation_prompt():
+    from unsloth_zoo.mlx.utils import ASSISTANT_ONLY_AFTER_GENERATION_PROMPT, create_batches
+    turns = [{"role": r, "content": c} for r, c in (("user", "1"), ("assistant", "2"), ("user", "4"), ("assistant", "5 6"))]
+    row = {"messages": turns, "tools": "[]", "chat_template_kwargs": {"add_generation_prompt": False}}  # the joint render's own
+    labels = create_batches(dataset=[row], tokenizer=_AssistantMaskTokenizer(), batch_size=1, max_seq_length=16,
+                            assistant_only_loss=ASSISTANT_ONLY_AFTER_GENERATION_PROMPT, completion_only_loss=False)[0][2]
+    assert labels.tolist() == [[-100] * 7 + [5, 6]]  # as TRL's GKD collator, which renders messages[:-1] as the prompt
 
 
 @pytest.mark.parametrize(

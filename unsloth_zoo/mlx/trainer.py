@@ -511,6 +511,7 @@ def _mlx_declared_iterable_length(dataset):
 
 from unsloth_zoo.datasets_video_reader import patch_datasets_missing_video_reader
 from .utils import (
+    ASSISTANT_ONLY_AFTER_GENERATION_PROMPT,
     compile_step,
     live_state,
     _config_get,
@@ -845,6 +846,9 @@ def _text_completion_only_loss_arg(args):
 
 
 def _text_assistant_only_loss_arg(args):
+    if (getattr(args, "assistant_only_loss", False) and getattr(args, "teacher_model_name_or_path", None)
+            and getattr(args, "gkd_lmbda", 0)):  # on-policy GKD
+        return ASSISTANT_ONLY_AFTER_GENERATION_PROMPT
     return bool(getattr(args, "assistant_only_loss", False))
 
 
