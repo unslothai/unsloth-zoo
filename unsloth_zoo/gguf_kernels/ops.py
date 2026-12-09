@@ -834,9 +834,12 @@ def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b):
 _GROUPED_TORCH_MM_FAILED = set()
 # Above the fused row cap: decode fixed expert chunks and run Unsloth's Triton grouped GEMM over each chunk's expert window,
 # the rows found on the device from counts: no counts.tolist() host sync, no per-chunk index upload, no torch._grouped_mm
-# (on sm_120 a bf16 per-expert mm loop that syncs on the offsets). UNSLOTH_GGUF_GROUPED_DEVICE: auto = sm_12x (measured),
+# (on sm_120 a bf16 per-expert mm loop that syncs on the offsets). UNSLOTH_GGUF_GROUPED_DEVICE: auto = the archs below,
 # 1 = any CUDA device with tensor-core tl.dot whose Triton grouped GEMM self-checks, 0 = the host-counts chunk loop.
-# sm90 / sm100 keep torch's native grouped GEMM, below sm80 the mm loop (Triton has no MMA there), ROCm the fused kernel.
+# Qwen4-35B-A3B expert shapes (E 256), 8 to 1024 rows per expert, device / host-counts time per call: A100 0.43-0.72,
+# L4 0.68-0.97 (A/A 0.89-1.10). sm86 / sm87 are unmeasured; sm90 / sm100 keep torch's native grouped GEMM, below sm80
+# the mm loop (Triton has no MMA there), ROCm the fused kernel.
+_DEVICE_CHUNK_ARCHS = frozenset(((8, 0), (8, 9)))
 _DEVICE_CHUNKS_FAILED = set()
 _DEVICE_CHUNKS_DEFAULT = {}
 GROUPED_DEVICE_CHUNK_STATS = {"calls": 0, "chunks": 0}
@@ -854,7 +857,8 @@ def _device_chunks_ok(x):
     if mode not in ("1", "true", "yes", "on"):
         on = _DEVICE_CHUNKS_DEFAULT.get(index)
         if on is None:
-            on = _DEVICE_CHUNKS_DEFAULT[index] = torch.cuda.get_device_capability(index)[0] == 12
+            cap = tuple(torch.cuda.get_device_capability(index))
+            on = _DEVICE_CHUNKS_DEFAULT[index] = cap[0] == 12 or cap in _DEVICE_CHUNK_ARCHS
         if not on:
             return False
     try:

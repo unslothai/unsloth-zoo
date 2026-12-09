@@ -49,10 +49,10 @@ def _fake_cuda_x(monkeypatch, cap, rocm = False, dtype = torch.bfloat16):
     return X()
 
 
-@pytest.mark.parametrize("cap, want", [((12, 0), True), ((12, 1), True), ((8, 9), False), ((8, 6), False), ((8, 0), False),
-                                       ((9, 0), False), ((10, 0), False), ((7, 5), False)])
+@pytest.mark.parametrize("cap, want", [((12, 0), True), ((12, 1), True), ((8, 9), True), ((8, 0), True), ((8, 6), False),
+                                       ((8, 7), False), ((9, 0), False), ((10, 0), False), ((7, 5), False)])
 def test_default_archs(cap, want, fresh, monkeypatch):
-    # sm90 / sm100 keep torch's native grouped GEMM, below sm80 the mm loop; the rest unchanged until measured.
+    # sm90 / sm100 keep torch's native grouped GEMM, below sm80 the mm loop; sm86 / sm87 unchanged until measured.
     assert gguf_ops._device_chunks_ok(_fake_cuda_x(monkeypatch, cap)) is want
 
 
