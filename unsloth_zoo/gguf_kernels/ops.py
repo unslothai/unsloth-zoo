@@ -787,6 +787,16 @@ def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b):
             _warn_fallback("grouped GEMM", err)
     per = max(1, _GROUPED_CHUNK_ELEMS // max(N * K, 1))
     packed = packed.reshape(E, N, -1)
+    # A capture keeps its own branch below (the Triton grouped GEMM self-checks on first use, which a capture forbids).
+    if not _no_host_sync(x.device) and _device_chunks_ok(x):
+        try:
+            with torch.cuda.device(x.device):
+                return _grouped_device_chunks(x, packed, ggml_type, (E, N, K), counts, trans_b, out, per)
+        except Exception as err:
+            if not _launch_ok(err):
+                raise
+            _DEVICE_CHUNKS_FAILED.add(x.device.index)
+            _warn_fallback("grouped GEMM over device-side chunks", err)
     if _no_host_sync(x.device):
         # Inside a CUDA graph capture (or a decode step planned for one) the expert bounds stay on the device.
         ends = torch.cumsum(counts.to(torch.int64), 0)
@@ -822,6 +832,60 @@ def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b):
 
 
 _GROUPED_TORCH_MM_FAILED = set()
+# Above the fused row cap: decode fixed expert chunks and run Unsloth's Triton grouped GEMM over each chunk's expert window,
+# the rows found on the device from counts: no counts.tolist() host sync, no per-chunk index upload, no torch._grouped_mm
+# (on sm_120 a bf16 per-expert mm loop that syncs on the offsets). UNSLOTH_GGUF_GROUPED_DEVICE: auto = sm_12x (measured),
+# 1 = any CUDA device with tensor-core tl.dot whose Triton grouped GEMM self-checks, 0 = the host-counts chunk loop.
+# sm90 / sm100 keep torch's native grouped GEMM, below sm80 the mm loop (Triton has no MMA there), ROCm the fused kernel.
+_DEVICE_CHUNKS_FAILED = set()
+_DEVICE_CHUNKS_DEFAULT = {}
+GROUPED_DEVICE_CHUNK_STATS = {"calls": 0, "chunks": 0}
+
+
+def _device_chunks_ok(x):
+    if not x.is_cuda or x.dtype not in (torch.bfloat16, torch.float16) or is_rocm_torch():
+        return False
+    mode = os.environ.get("UNSLOTH_GGUF_GROUPED_DEVICE", "auto").strip().lower()
+    if mode in ("0", "false", "no", "off") or not _env_on("UNSLOTH_GGUF_TRITON"):
+        return False
+    index = x.device.index if x.device.index is not None else torch.cuda.current_device()
+    if index in _DEVICE_CHUNKS_FAILED or not _tensor_core_dot(index):
+        return False
+    if mode not in ("1", "true", "yes", "on"):
+        on = _DEVICE_CHUNKS_DEFAULT.get(index)
+        if on is None:
+            on = _DEVICE_CHUNKS_DEFAULT[index] = torch.cuda.get_device_capability(index)[0] == 12
+        if not on:
+            return False
+    try:
+        from unsloth_zoo.temporary_patches import moe_grouped_fp16 as mg
+    except Exception:
+        return False
+    return mg.triton_grouped_available(x.device)
+
+
+def _grouped_device_chunks(x, packed, ggml_type, shape, counts, trans_b, out, per):
+    """Chunked fallback without host reads: experts [e0, e1) decode together and one Triton grouped GEMM writes their
+    rows, found on the device from ``counts`` (every other row is left alone). Empty experts in a chunk still decode."""
+    from unsloth_zoo.temporary_patches import moe_grouped_fp16 as mg
+    E, N, K = shape
+    inner, outer = (K, N) if trans_b else (N, K)
+    M = x.shape[0]
+    x = x.contiguous()
+    counts = counts.to(torch.int32).contiguous()
+    # Tiles for the whole call's rows per expert, so every window launches the same kernel.
+    config = mg.generic_gemm_config(M, E, outer, inner, x.device, x.dtype)
+    for e0 in range(0, E, per):
+        e1 = min(E, e0 + per)
+        w = _dequantize_impl(packed[e0:e1], ggml_type, (e1 - e0, N, K), x.dtype)
+        # w[e] is (N, K): read transposed for x @ W^T, as is for x @ W.
+        mg.grouped_gemm(x, w, counts, x.dtype, b_trans = trans_b, e_lo = e0, e_hi = e1, num_experts = E, out = out,
+                        config = config, backend = "triton")
+        GROUPED_DEVICE_CHUNK_STATS["chunks"] += 1
+        # Free before the next decode allocates, else two chunks are alive at once.
+        del w
+    GROUPED_DEVICE_CHUNK_STATS["calls"] += 1
+    return out
 
 
 def _expert_index(experts, device):
