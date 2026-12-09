@@ -14,8 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Block gradient checkpointing for diffusers, transformers or plain nn.Module models; every_n_blocks follows
-transformers' every_n_layers (blocks 0, N, 2N); imports only torch."""
+"""Block checkpointing for diffusers, transformers or nn.Module; blocks 0, N, 2N; torch only."""
 
 import contextlib
 import functools
@@ -23,6 +22,7 @@ import inspect
 import weakref
 
 import torch
+from unsloth_zoo.utils import is_activation_checkpointing as _is_activation_checkpointing
 import torch.utils.checkpoint
 
 __all__ = [
@@ -57,8 +57,7 @@ def _stamp_order(model):
 
 
 def _owner(function):
-    # transformers 5.23+ checkpoints `partial(forward, self, **kwargs)`: the plain function is shared by every layer of
-    # a class, so the layer is the partial's first argument.
+    # transformers 5.23+ checkpoints partial(forward, self); plain forward is shared per class.
     module = None
     while isinstance(function, functools.partial):
         if module is None and function.args and isinstance(function.args[0], torch.nn.Module):
@@ -71,8 +70,7 @@ def _owner(function):
 
 
 class _TorchCheckpoint:
-    # Looked up per call: Unsloth's LLM shims force reentrant/offloaded recompute, so their stashed pristine checkpoint
-    # wins; a class, since diffusers/transformers store it on the model and it must pickle.
+    # Per-call lookup: Unsloth's pristine checkpoint wins; a class since it must pickle.
     __slots__ = ("use_reentrant",)
 
     def __init__(self, use_reentrant):
@@ -109,8 +107,7 @@ class _EveryN:
 
 
 def every_n_checkpoint_function(every_n_blocks = 1, use_reentrant = False, checkpoint_function = None):
-    """Checkpoints every Nth distinct caller in first-call order; counting callers rather than a class list also covers
-    blocks like SDXL ResnetBlock2D missing from _repeated_blocks."""
+    """Every Nth distinct caller (first-call order), so blocks outside _repeated_blocks count."""
     base = checkpoint_function or _TorchCheckpoint(use_reentrant)
     every_n_blocks = max(1, int(every_n_blocks))
     return base if every_n_blocks == 1 else _EveryN(every_n_blocks, base)
@@ -157,8 +154,11 @@ def _recompute_body(block, inner, *args, **kwargs):
     if block.__dict__.get(_FORWARD):
         return inner(*args, **kwargs)
     with_kwargs = block._forward_pre_hooks_with_kwargs
-    for hook_id, hook in _hooks(block, "forward_pre_hooks"):
-        hook(block, args, kwargs) if hook_id in with_kwargs else hook(block, args)
+    pre_hooks = tuple(_hooks(block, "forward_pre_hooks"))
+    # Forward ran pre-hooks before the RNG stash; isolate their draws so replay can't shift the body's dropout.
+    with _isolated_rng(args, kwargs) if pre_hooks else contextlib.nullcontext():
+        for hook_id, hook in pre_hooks:
+            hook(block, args, kwargs) if hook_id in with_kwargs else hook(block, args)
     output = inner(*args, **kwargs)
     from torch.nn.modules import module
 
@@ -167,6 +167,16 @@ def _recompute_body(block, inner, *args, **kwargs):
     for hook_id, hook in _hooks(block, "forward_hooks"):
         hook(block, args, kwargs, output) if hook_id in with_kwargs else hook(block, args, output)
     return output
+
+
+def _isolated_rng(args, kwargs):
+    # Forks the devices torch's checkpoint forks; skipped under compile, which can't fork and runs no hooks.
+    if torch.compiler.is_compiling():
+        return contextlib.nullcontext()
+    flat = (*args, *kwargs.values())
+    device_type = torch.utils.checkpoint._infer_device_type(*flat)
+    devices, _ = torch.utils.checkpoint.get_device_states(*flat)
+    return torch.random.fork_rng(devices = devices, device_type = device_type)
 
 
 class _CheckpointedForward:
@@ -229,9 +239,8 @@ def _wrap_blocks(model, every_n_blocks, use_reentrant, checkpoint_function):
 
 
 def enable_block_gradient_checkpointing(model, every_n_blocks = 1, use_reentrant = False, checkpoint_function = None):
-    """Checkpoints repeated blocks and returns the path used (diffusers, transformers or modules); idempotent.
-    Non-reentrant by default: supports kwargs and no-grad inputs; reentrant recompute of bnb 4-bit LoRA linears can
-    hit an illegal memory access on FLUX."""
+    """Checkpoints repeated blocks, returns the path used; idempotent. Non-reentrant default
+    (kwargs, no-grad inputs); reentrant bnb 4-bit LoRA can hit illegal memory access on FLUX."""
     every_n_blocks = max(1, int(every_n_blocks))
     function = every_n_checkpoint_function(every_n_blocks, use_reentrant, checkpoint_function)
     _stamp_order(model)
@@ -244,7 +253,7 @@ def enable_block_gradient_checkpointing(model, every_n_blocks = 1, use_reentrant
         setter, "gradient_checkpointing_func"
     ):
         # Enable once (it wires PEFT input grads; repeats stack embedding hooks), then the setter installs our function.
-        if getattr(model, "is_gradient_checkpointing", False) is not True:
+        if _is_activation_checkpointing(model) is not True:
             model.gradient_checkpointing_enable(gradient_checkpointing_kwargs = {"use_reentrant": use_reentrant})
         setter(enable = True, gradient_checkpointing_func = function)
         return "transformers"

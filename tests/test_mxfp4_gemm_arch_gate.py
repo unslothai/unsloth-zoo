@@ -12,6 +12,7 @@ import torch
 import unsloth_zoo.mxfp4_gemm as mg
 import unsloth_zoo.mxfp4_stacked_experts as mse
 from unsloth_zoo.mxfp4_dequant import Mxfp4ExpertParam
+from _torch_version_tag import drop_rocm_tag  # noqa: E402
 
 
 @pytest.fixture(autouse = True)
@@ -30,6 +31,13 @@ def gpu(monkeypatch):
         })
         monkeypatch.setattr(torch.cuda, "get_device_capability", lambda index = None: capability)
         monkeypatch.setattr(torch.version, "hip", hip)
+        if not hip:
+            drop_rocm_tag(monkeypatch, torch)
+        # A traced call answers through _available_in_trace, which would run the real kernel self-check on a host
+        # that has a GPU (under the faked capability, hip version and capture state above: the ROCm runner's
+        # process died there). The verdict under test is the arch gate, so the self-check passes by fiat.
+        monkeypatch.setattr(mg, "mxfp4_grouped_mm_available", lambda device = None: True)
+        monkeypatch.setattr(mg, "_probe_dense", lambda device, dtype: True)
         monkeypatch.delenv("UNSLOTH_MXFP4_FUSED_GEMM", raising = False)
         return torch.device("cuda", 0)
     return make
@@ -197,7 +205,8 @@ def test_stacked_experts_on_sm75_see_a_capture_on_the_operand_gpu(gpu, monkeypat
     assert not mse._fused(inputs, param, False)
 
 
-@pytest.mark.parametrize("version,probed", [("3.0.0", False), ("3.1.0", True), ("3.9.1", True)])
+@pytest.mark.parametrize("version,probed", [("3.0.0", False), ("3.1.0", False), ("3.2.0", False), ("3.3.0", True),
+                                             ("3.9.1", True)])
 def test_triton_3_0_never_compiles_the_probe(monkeypatch, version, probed):
     # Triton 3.0 (torch 2.4) aborts the process inside the probe's compile, so it must never run there.
     if not mg._HAS_TRITON:
@@ -206,6 +215,8 @@ def test_triton_3_0_never_compiles_the_probe(monkeypatch, version, probed):
     monkeypatch.setattr(mg.triton, "__version__", version)
     monkeypatch.setattr(mg, "_AVAILABLE", {})
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    # Triton 3.1 / 3.2 abort the process compiling the kernels too (_triton_lowers_dot needs 3.3 on every arch).
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device = None: (9, 0))
     monkeypatch.setattr(mg, "_probe", lambda device: calls.append(device) or True)
     assert mg.mxfp4_grouped_mm_available(torch.device("cuda", 0)) is probed
     assert bool(calls) is probed

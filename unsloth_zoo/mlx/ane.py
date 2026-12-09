@@ -14,9 +14,8 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Private AppleNeuralEngine runtime via ctypes, undocumented and may change per macOS; fp16 tensors
-in IOSurfaces; raises AneError rather than guessing; only full row tiles take the split; opt-in
-UNSLOTH_MLX_ANE_PREFILL=1."""
+"""Private AppleNeuralEngine runtime (undocumented, may change per macOS); fp16 IOSurface tensors;
+raises AneError, never guesses; only full row tiles split; opt-in UNSLOTH_MLX_ANE_PREFILL=1."""
 
 import collections
 import concurrent.futures
@@ -228,8 +227,7 @@ class Program:
                 raise AneError("the runtime rejected the program description")
             identifier = ctypes.string_at(rt.call(rt.call(model, "hexStringIdentifier"), "UTF8String")).decode()
             self.directory = os.path.join(os.environ.get("TMPDIR", "/tmp"), identifier)
-            # A compiled program is served from this directory, which identical programs in other processes share:
-            # each marks it, cached or not, and the last one removes it.
+            # Shared by identical programs; each marks it, and the last one removes it.
             with _directory_lock(self.directory):
                 self.cached = self._compiled(model)
                 self.marker = self._mark() if self.cached else self._compile(model, mil, weights)
@@ -539,19 +537,42 @@ def _projections(mlp):
     return tuple(getattr(mlp, name, None) for name in ("gate_proj", "up_proj", "down_proj"))
 
 
+def _logical_shape(p):
+    from . import repack
+
+    if (record := repack.read_record(p)) is not None:
+        return record.shape[:2]
+
+    with repack.read_repacked(p) as owner:
+        if owner is not None:
+            return owner.logical_shape
+    return p.weight.shape[0], p.scales.shape[1] * p.group_size
+
+
+def _dtype(p):
+    from . import repack
+
+    if (record := repack.read_record(p)) is not None:
+        return record.shape[2]
+
+    with repack.read_repacked(p) as owner:
+        return owner.dtype if owner is not None else p.scales.dtype
+
+
 def _eligible(mlp):
+    from .repack import RepackedRecordLinear
+
     gate, up, down = _projections(mlp)
     # Subclasses too: the dense-prefill and NAX scopes swap the projections' classes while they are entered.
-    if mlp.training or not all(isinstance(p, nn.QuantizedLinear) for p in (gate, up, down)):
+    if mlp.training or not all(isinstance(p, (nn.QuantizedLinear, RepackedRecordLinear)) for p in (gate, up, down)):
         return False
     if any("bias" in p or getattr(p, "mode", "affine") != "affine" for p in (gate, up, down)):
         return False
     # Bits may differ (mixed-precision checkpoints raise single projections): each is requantized on its own.
     if len({p.group_size for p in (gate, up, down)}) != 1:
         return False
-    channels, hidden = gate.weight.shape[0], gate.scales.shape[1] * gate.group_size
-    return (up.weight.shape[0] == channels and down.weight.shape[0] == hidden
-            and down.scales.shape[1] * down.group_size == channels and channels % _ALIGN == 0)
+    channels, hidden = _logical_shape(gate)
+    return (_logical_shape(up)[0] == channels and _logical_shape(down) == (hidden, channels) and channels % _ALIGN == 0)
 
 
 def _bits(mlp):
@@ -560,18 +581,34 @@ def _bits(mlp):
 
 def _mlp_shape(mlp):
     gate = _projections(mlp)[0]
-    return gate.scales.shape[1] * gate.group_size, gate.weight.shape[0]
+    return _logical_shape(gate)[::-1]
 
 
 def _computes_swiglu(mlp):
     """The module's own call is exactly down(silu(gate(x)) * up(x)), checked bit for bit on its own projections."""
     gate, up, down = _projections(mlp)
-    x = mx.random.normal((1, 8, gate.scales.shape[1] * gate.group_size), key = mx.random.key(0)).astype(gate.scales.dtype)
+    x = mx.random.normal((1, 8, _logical_shape(gate)[1]), key = mx.random.key(0)).astype(_dtype(gate))
     return mx.array_equal(mlp(x), down(nn.silu(gate(x)) * up(x))).item()
 
 
-def _dequantized(p):
-    return mx.dequantize(p.weight, p.scales, p.biases, group_size = p.group_size, bits = p.bits).astype(mx.float32)
+def _dequantized(source, rows = None, columns = None):
+    _, weight = source
+    group, bits = weight.group_size, weight.bits
+    rows = slice(0, weight.arrays[0].shape[0]) if rows is None else rows
+    if weight.encoding is not None:
+        from .repack import repacked_dequantize_slice
+
+        tile, = weight.arrays
+        if columns is None:
+            k = tile.size * tile.itemsize // (tile.shape[0] * (group * bits // 8 + 4)) * group
+            columns = slice(0, k)
+        return repacked_dequantize_slice(tile, group, bits, weight.encoding, weight.dtype, rows, columns).astype(mx.float32)
+    w, s, b = weight.arrays
+    columns = slice(0, s.shape[1] * group) if columns is None else columns
+    first, last = columns.start // group, -(-columns.stop // group)
+    w = w[rows, first * group * bits // 32:last * group * bits // 32]
+    dequantized = mx.dequantize(w, s[rows, first:last], b[rows, first:last], group_size = group, bits = bits)
+    return dequantized[:, columns.start - first * group:columns.stop - first * group].astype(mx.float32)
 
 
 def _int8_rows(w):
@@ -584,18 +621,20 @@ def _down_slabs(k):
     return next(n for n in range(1, k // _ALIGN + 1) if k % n == 0 and k // n <= _DOWN_SLAB)
 
 
-def _bank_program(layers, tile):
-    """MIL and weights of one program whose procedure i computes layer i's slice, for `layers` [(mlp, k)]."""
+def _bank_program(layers, tile, sources):
     blob = Blob()
-    return mil_program([_slice(blob, i, mlp, k, tile) for i, (mlp, k) in enumerate(layers)]), blob.bytes()
+    procedures = [_slice(blob, i, source, k, tile) for i, ((_, k), source) in enumerate(zip(layers, sources))]
+    return mil_program(procedures), blob.bytes()
 
 
-def _slice(blob, index, mlp, k, tile):
+def _slice(blob, index, source, k, tile):
     """Procedure index: down[:, :k] @ (silu(gate[:k] @ x) * up[:k] @ x), x [1, hidden, 1, tile]"""
-    gate, up, down = map(_dequantized, _projections(mlp))
-    hidden = down.shape[0]
+    gate, up, down = source
+    hidden = down[1].arrays[0].shape[0]
     fn = Function(f"procedure{index:03d}", x = f"tensor<fp16, [1, {hidden}, 1, {tile}]>")
-    gate_up = fn.conv1x1("x", fn.int8_weight(blob, *_int8_rows(mx.concatenate([gate[:k], up[:k]]))), 2 * k, tile)
+    top = [_dequantized(part, rows = slice(0, k)) for part in (gate, up)]
+    gate_up = fn.conv1x1("x", fn.int8_weight(blob, *_int8_rows(mx.concatenate(top))), 2 * k, tile)
+    del top
     g, u = fn.slice_channels(gate_up, 0, k, tile), fn.slice_channels(gate_up, k, k, tile)
     shape = (1, k, 1, tile)
     # silu(g) = g * (1 + tanh(g / 2)) / 2: the Neural Engine's tanh is more accurate than its sigmoid.
@@ -607,7 +646,8 @@ def _slice(blob, index, mlp, k, tile):
     slabs = _down_slabs(k)
     width, total = k // slabs, None
     for i in range(slabs):
-        weight = fn.int8_weight(blob, *_int8_rows(down[:, i * width:(i + 1) * width]))
+        slab = _dequantized(down, columns = slice(i * width, (i + 1) * width))
+        weight = fn.int8_weight(blob, *_int8_rows(slab))
         part = fn.conv1x1(fn.slice_channels(act, i * width, width, tile), weight, hidden, tile)
         total = part if total is None else fn.op("add", (1, hidden, 1, tile), x = total, y = part)
     y = fn.op("mul", (1, hidden, 1, tile), x = total, y = fn.const("fp16", repr(1 / _ACT_SCALE)))
@@ -615,9 +655,8 @@ def _slice(blob, index, mlp, k, tile):
 
 
 def _split_bytes(mlp, k):
-    """Memory a split adds to the checkpoint's: what the Neural Engine wires for its int8 weights, outside the process,
-    while prefill runs. The GPU remainders are views of the checkpoint's tensors."""
-    return _WIRED_FACTOR * 3 * k * _projections(mlp)[2].weight.shape[0]
+    """Bytes the Neural Engine wires for int8 weights off-process; GPU remainders are views."""
+    return _WIRED_FACTOR * 3 * k * _logical_shape(_projections(mlp)[2])[0]
 
 
 class _VMStatistics(ctypes.Structure):
@@ -651,7 +690,7 @@ def _pressure_level():
 
 
 def _working_set():
-    info = mx.device_info() if hasattr(mx, "device_info") else mx.metal.device_info()
+    info = mx.device_info()
     return 0.85 * info["memory_size"]
 
 
@@ -667,9 +706,8 @@ class _Attached:
 
 
 def _relieve(group):
-    """Release programs from the end of `group` when memory runs short: enough to bring active memory plus what the
-    Neural Engine wires back under the working set, or all of them at critical pressure. Running any procedure wires a
-    whole program, including those of layers that have detached, so programs are what is priced and released."""
+    """Release programs from `group`'s end until active plus Neural Engine wired memory fits the
+    working set, or all at critical pressure; programs are wired whole, detached layers too."""
     level = _pressure_level()
     attached = [m for m in map(lambda ref: ref(), group.mlps)
                 if m is not None and getattr(m.__dict__.get(_STATE), "group", None) is group]
@@ -691,19 +729,72 @@ def _relieve(group):
                    "prepare_ane_prefill(model) runs again", total - len(attached), total, freed / 2**30)
 
 
-def _remainder(p, rows = None, columns = None):
-    """A QuantizedLinear over rows [rows:] or input columns [columns:] of `p`'s quantized tensors."""
-    weight, scales, biases = p.weight, p.scales, p.biases
+def _remainder(source, rows = None, columns = None):
+    _, weight = source
+    if any(a is None for a in weight.arrays):
+        raise AneError("the source of the prepared split changed")
+    if weight.encoding is not None:
+        return _PackedRemainder(weight, rows, columns)
+    codes, scales, biases = weight.arrays
     if rows is not None:
-        weight, scales, biases = weight[rows:], scales[rows:], biases[rows:]
+        codes, scales, biases = codes[rows:], scales[rows:], biases[rows:]
     if columns is not None:
         # Strided views: the matmul copies them per call, a temporary instead of a resident copy per layer.
-        groups = columns // p.group_size
-        weight, scales, biases = weight[:, columns * p.bits // 32:], scales[:, groups:], biases[:, groups:]
+        groups = columns // weight.group_size
+        codes, scales, biases = codes[:, columns * weight.bits // 32:], scales[:, groups:], biases[:, groups:]
+    return _piece(weight, codes, scales, biases)
+
+
+def _piece(p, weight, scales, biases):
     piece = nn.QuantizedLinear(p.group_size, 1, bias = False, group_size = p.group_size, bits = p.bits)
     piece.weight, piece.scales, piece.biases = weight, scales, biases
     piece.freeze()
     return piece.eval()   # the prefill routes skip training modules
+
+
+class _PackedRemainder:
+    def __init__(self, weight, rows, columns):
+        self.bits, self.group_size = weight.bits, weight.group_size
+        self.encoding, self.dtype = weight.encoding, weight.dtype
+        self.rows, self.columns = rows or 0, columns or 0
+
+    def __call__(self, x, tile, int8 = False, *, checks = None):
+        from . import inference, nax, repack
+
+        if tile is None:
+            raise AneError("the packed source of the prepared split changed")
+        tile = tile[self.rows:]
+        if x.dtype != self.dtype:
+            x = x.astype(mx.result_type(x, self.dtype))
+        n, k = tile.shape[0], x.shape[1]
+        if (int8 and x.dtype == self.encoding and (low := nax.int8_prefill_min_rows(n, k)) and len(x) >= low
+                and nax.int8_qmm_supported(n, k, self.group_size, self.bits, "affine")):
+            result = repack._repacked_int8_qmm(x, tile, self.group_size, self.bits, check_finite = True)
+            y = inference._checked_int8_result(result, checks = checks)
+            if y is not None:
+                return y
+        y = repack.sliced_qmm(x, tile, k + self.columns, self.group_size, self.bits, self.encoding)
+        if y is None:
+            raise AneError("the packed GPU remainder could not match stock dispatch")
+        return y
+
+
+def _sources(mlp):
+    from . import repack
+
+    return tuple((p, repack.capture_source(p)) for p in _projections(mlp))
+
+
+def _weak_source(p, weight):
+    return weakref.ref(p), weight._replace(arrays=tuple(weakref.ref(a) for a in weight.arrays))
+
+
+_BANKS = weakref.WeakSet()
+
+
+def prepared_source(p):
+    with _LOCK:
+        return any(id(p) in bank.source_ids for bank in _BANKS if bank.users)
 
 
 class _Surfaces:
@@ -715,12 +806,30 @@ class _Bank:
     """One program per run of layers, since the system loads at most 127; unloads with its last split."""
 
     def __init__(self, layers, tile):
-        source, before = _bank_program(layers, tile), _wired_bytes()
+        from .repack import publication_lock
+        with publication_lock:
+            sources = [_sources(mlp) for mlp, _ in layers]
+        self.sources = [tuple(_weak_source(*group) for group in layer) for layer in sources]
+        self.source_ids = {id(group[0]) for layer in sources for group in layer}
+        source, before = _bank_program(layers, tile, sources), _wired_bytes()
         self.program = Program(*source)
         after = _wired_bytes()
         self.wired = None if before is None or after is None else after - before
-        self.bytes = sum(3 * k * _projections(mlp)[2].weight.shape[0] for mlp, k in layers)
+        self.bytes = sum(3 * k * source[2][1].arrays[0].shape[0] for (_, k), source in zip(layers, sources))
         self.users = 0
+        _BANKS.add(self)
+
+    def matches(self, mlp, procedure):
+        from .repack import publication_lock
+
+        with publication_lock:
+            projections = _projections(mlp)
+            if any(owner() is not p for p, (owner, _) in zip(projections, self.sources[procedure])):
+                return False
+            current = _sources(mlp)
+        return all(owner() is p and weight[1:] == snapshot[1:] and len(weight.arrays) == len(snapshot.arrays)
+                   and all(ref() is a for ref, a in zip(snapshot.arrays, weight.arrays))
+                   for (p, weight), (owner, snapshot) in zip(current, self.sources[procedure]))
 
     def release(self):
         self.users -= 1
@@ -730,23 +839,28 @@ class _Bank:
 
 class _Split:
     def __init__(self, mlp, k, tile, surfaces, bank = None, procedure = 0):
-        gate, up, down = _projections(mlp)
-        self.k, self.tile, self.hidden, self.surfaces = k, tile, down.weight.shape[0], surfaces
         self.bank = bank or _Bank([(mlp, k)], tile)
-        self.bank.users += 1
+        self.procedure = procedure
+        gate, up, down = self.sources
+        self.rest = (_remainder(gate, rows = k), _remainder(up, rows = k), _remainder(down, columns = k))
+        self.k, self.tile, self.hidden, self.surfaces = k, tile, down[1].arrays[0].shape[0], surfaces
         self.program = self.bank.program
         self.request = self.program.request([surfaces.input], [surfaces.output], procedure)
-        self.rest = (_remainder(gate, rows = k), _remainder(up, rows = k), _remainder(down, columns = k))
-        mx.eval([p.parameters() for p in self.rest])
-        self.sources = tuple((p, p.weight, p.scales, p.biases) for p in (gate, up, down))
+        self.bank.users += 1
+        self.packed_rest = any(isinstance(p, _PackedRemainder) for p in self.rest)
+        mx.eval([p.parameters() for p in self.rest if not isinstance(p, _PackedRemainder)])
         self.failed, self.pad_from, self.group = False, tile, None
         self.route = None
+
+    @property
+    def sources(self):
+        return tuple((owner(), weight._replace(arrays=tuple(ref() for ref in weight.arrays)))
+                     for owner, weight in self.bank.sources[self.procedure])
 
     def serves(self, mlp):
         """Whether `mlp` still has the projections and quantized tensors this split was built from."""
         # The object first: an adapter's replacement may have no quantized tensors at all.
-        return all(p is q and p.weight is w and p.scales is s and p.biases is b
-                   for p, (q, w, s, b) in zip(_projections(mlp), self.sources))
+        return self.bank.matches(mlp, self.procedure)
 
     def close(self):
         self.bank.release()
@@ -762,15 +876,35 @@ class _Split:
             _ABANDONED.append(self)
             raise
 
-    def __call__(self, x):
+    def _packed_gpu(self, x, routes = (), checks = None):
+        tiles = [source[1].arrays[0] for source in self.sources]
+
+        def project(i, value):
+            p = self.rest[i]
+            if isinstance(p, _PackedRemainder):
+                return p(value, tiles[i], checks is not None and routes[i] == "int8", checks = checks)
+            return p(value)
+
+        return project(2, nn.silu(project(0, x)) * project(1, x))
+
+    def __call__(self, x, route = None):
         """One tile: x [tile, hidden] -> [tile, hidden]."""
+        from .inference import _int8_checks_pass
+
         planes = mx.contiguous(x.T.astype(mx.float16))
         mx.eval(planes)
         self.surfaces.input.write(planes)
-        gate, up, down = self.rest
-        y = down(nn.silu(gate(x)) * up(x))
-        mx.async_eval(y)
+        routes = (route or self.route or "").split("/")
+        checks = [] if self.packed_rest and "int8" in routes else None
+        if self.packed_rest:
+            y = self._packed_gpu(x, routes, checks)
+        else:
+            gate, up, down = self.rest
+            y = down(nn.silu(gate(x)) * up(x))
+        mx.async_eval(y, *(checks or ()))
         self.evaluate()
+        if checks and not _int8_checks_pass(checks):
+            y = self._packed_gpu(x)
         partial = mx.array(self.surfaces.output.array(np.float16, (self.hidden, self.tile)))
         if not mx.all(mx.isfinite(partial)).item():
             raise AneError("the Neural Engine produced a non-finite partial output")
@@ -783,6 +917,10 @@ def _split_call(base):
             return routed(self, x)
 
     def routed(self, x):
+        from .inference import _INT8_PREFILL_CHECKS
+
+        if _INT8_PREFILL_CHECKS.get() is False:
+            return base.__call__(self, x)
         split = self.__dict__.get(_STATE)
         if split is not None and not split.serves(self):   # e.g. an adapter replaced a projection
             self.__dict__.pop(_STATE, None)
@@ -805,10 +943,10 @@ def _split_call(base):
         tail = rows - tiles * split.tile
         padded = tail >= split.pad_from
         try:
-            parts = [split(flat[i * split.tile:(i + 1) * split.tile]) for i in range(tiles)]
+            parts = [split(flat[i * split.tile:(i + 1) * split.tile], route) for i in range(tiles)]
             if padded:   # the MLP is token-local, so zero rows cannot change the tail's own
                 rest = mx.concatenate([flat[tiles * split.tile:], mx.zeros((split.tile - tail, x.shape[-1]), x.dtype)])
-                parts.append(split(rest)[:tail])
+                parts.append(split(rest, route)[:tail])
         except (AneError, concurrent.futures.TimeoutError) as error:
             split.failed = True
             logger.warning("Neural Engine prefill split failed (%s); this layer uses the GPU from now on", error)
@@ -828,15 +966,21 @@ def _split_class(base):
 
 
 def _machine_key(mlp, tile, route):
+    from .repack import RepackedAffineProjection
+
     gate, up, down = _projections(mlp)
+    packed = tuple(i for i, p in enumerate((gate, up, down)) if isinstance(p, RepackedAffineProjection))
+    dtypes = tuple(map(_dtype, (gate, up, down)))
+    dtype = dtypes[0] if dtypes[0] == dtypes[1] == dtypes[2] else "/".join(map(str, dtypes))
     try:
         chip = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output = True, text = True,
                               timeout = 5).stdout.strip()
     except (OSError, subprocess.SubprocessError):
         chip = platform.machine()
     build = platform.mac_ver()[0]
-    return (f"{chip}|macOS {build}|mlx {mx.__version__}|{down.weight.shape[0]}x{gate.weight.shape[0]}|"
-            f"q{gate.bits}/{up.bits}/{down.bits}g{gate.group_size}|{gate.scales.dtype}|tile {tile}|{route}|v{_CACHE_VERSION}")
+    return (f"{chip}|macOS {build}|mlx {mx.__version__}|{_logical_shape(down)[0]}x{_logical_shape(gate)[0]}|"
+            f"q{gate.bits}/{up.bits}/{down.bits}g{gate.group_size}|{dtype}|tile {tile}|{route}|v{_CACHE_VERSION}"
+            + (f"|packed {packed}" if packed else ""))
 
 
 def _load_cache():
@@ -888,10 +1032,9 @@ def _route(mlp, tile):
 
 
 def _rerouted(now, tuned):
-    """Whether the share no longer fits the GPU routes: a projection now takes a faster route than the one it was tuned
-    on, or Int8 Prefill is off for a share tuned against int8 remainders. A slower route otherwise (a retired dense
-    shape, or no route scope held) only lowers the GPU time the split beats."""
-    rank = {"stock": 0, "tiled": 1, "dense": 1, "int8": 2}
+    """Whether the share no longer fits the GPU routes: a projection takes a faster route than
+    tuned, or Int8 Prefill is off for an int8-tuned share; slower routes only lower GPU time."""
+    rank = {"stock": 0, "tiled": 1, "dense": 1, "staged": 1, "compact": 1, "int8": 2}
     return (any(rank[a] > rank[b] for a, b in zip(now.split("/"), tuned.split("/")))
             or _int8(tuned) and not _int8(now))
 
@@ -912,12 +1055,18 @@ def _generation_routes(model):
 def _remainder_routes(model, splits):
     """With Int8 Prefill on, give the splits' GPU remainders the generation's prefill routes: they are outside the
     parameter tree, so its scopes never reach them. Off, they stay stock, which measured faster beside dense."""
-    modules = tuple(("", p) for split in splits if _int8(split.route) for p in split.rest)
-    if not modules:
+    with _gpu_routes(model, [p for s in splits if _int8(s.route) for p in s.rest if not isinstance(p, _PackedRemainder)]):
+        yield
+
+
+@contextmanager
+def _gpu_routes(model, projections):
+    if not projections:
         yield
         return
     from .inference import dense_prefill_linear, nax_quantized_linear
 
+    modules = tuple(("", p) for p in projections)
     with nax_quantized_linear(model, _modules = modules), dense_prefill_linear(model, _modules = modules):
         yield
 
@@ -926,8 +1075,8 @@ def _calibrate(model, mlp, tile, surfaces):
     """(share, GPU ms, split ms, split at that share) for one tile: a tile costs about max(g (1 - s), a s), lowest at
     s = g / (g + a); the chosen share is timed end to end since both units share memory bandwidth."""
     gate = _projections(mlp)[0]
-    channels, hidden = gate.weight.shape[0], gate.scales.shape[1] * gate.group_size
-    x = (mx.random.normal((tile, hidden), key = mx.random.key(1)) * 0.5).astype(gate.scales.dtype)
+    channels, hidden = _logical_shape(gate)
+    x = (mx.random.normal((tile, hidden), key = mx.random.key(1)) * 0.5).astype(_dtype(gate))
     gpu = _median_ms(lambda: mlp(x[None]))   # on the GPU route prepare holds
     probe = _Split(mlp, _aligned(channels, 0.5), tile, surfaces)
 
@@ -959,9 +1108,8 @@ def _candidates(model):
 
 
 def prepare_ane_prefill(model, *, tile = _TILE, share = None):
-    """Compile a Neural Engine split per dense SwiGLU MLP, attached only if at least 5% faster than
-    GPU; default share (Neural Engine channel fraction) is calibrated on the first layer of the
-    most common quantization and cached per machine, macOS build, MLX version and shape."""
+    """Split dense SwiGLU MLPs onto the ANE if 5%+ faster than GPU; default share (channel fraction)
+    calibrated on 1st layer of most common quant; cached per machine, macOS, MLX, shape."""
     started = time.perf_counter()
     try:
         status = _prepare(model, tile, share)
@@ -992,6 +1140,8 @@ def _prepare(model, tile, share):
         # Calibrate on the most common quantization: one share serves every layer.
         bits = collections.Counter(_bits(m) for m in mlps).most_common(1)[0][0]
         probe = next(m for m in mlps if _bits(m) == bits)
+        # Repack warm-up leaves reusable GPU buffers that compete with ANE's wired memory.
+        mx.clear_cache()
         surfaces = _Surfaces(shape[0], tile)
         route = _route(probe, tile)
         key, first = _machine_key(probe, tile, route), None
@@ -1035,10 +1185,22 @@ def _prepare(model, tile, share):
             for start in range(0, len(mlps), per_bank):
                 layers = mlps[start:start + per_bank]
                 bank = _Bank([(mlp, k) for mlp in layers], tile)
-                for procedure, mlp in enumerate(layers):
-                    mlp.__dict__[_STATE] = split = _Split(mlp, k, tile, surfaces, bank, procedure)
-                    split.pad_from, split.route = pad_from, _route(mlp, tile)
-                    attached.append(mlp)
+                pending = []
+                try:
+                    for procedure, mlp in enumerate(layers):
+                        split = _Split(mlp, k, tile, surfaces, bank, procedure)
+                        pending.append(split)
+                        split.pad_from, split.route = pad_from, _route(mlp, tile)
+                    from .repack import publication_lock
+                    with publication_lock:
+                        if all(split.serves(mlp) for mlp, split in zip(layers, pending)):
+                            for mlp, split in zip(layers, pending):
+                                mlp.__dict__[_STATE] = split
+                                attached.append(mlp)
+                            pending.clear()
+                finally:
+                    for split in pending:
+                        split.close()
         except AneError as error:
             logger.warning("Neural Engine prefill stopped after %d of %d layers: %s", len(attached), len(mlps), error)
         # One group per model, so a second prepare's layers and the earlier ones share one shortfall.
@@ -1133,9 +1295,8 @@ def ane_prefill_checkpoint_available(model_dir):
 
 @contextmanager
 def ane_prefill_mlp(model, ane_prefill = None, *, _modules = None):
-    """Prefill tiles take the Neural Engine split (approximate int8); UNSLOTH_MLX_ANE_PREFILL=1
-    enables it; partial tiles are padded only when calibration measured that faster; short tiles,
-    training and a failed split keep the native module."""
+    """Prefill tiles use Neural Engine split (approx. int8) when UNSLOTH_MLX_ANE_PREFILL=1; partial
+    tiles pad only if calibrated faster; short tiles, training, failed splits stay native."""
     changed, tracked = [], hasattr(model, "__dict__")
     try:
         with _LOCK:

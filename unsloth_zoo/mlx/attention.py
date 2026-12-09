@@ -19,6 +19,7 @@ once the `[B, HQ, L, S]` scores the runtimes materialize would cost more than th
 Qwen Sparse Attention (QSA) in mlx-vlm's qwen4_exp."""
 import functools
 import hashlib
+import itertools
 import math
 import os
 import re
@@ -51,11 +52,15 @@ def dequantizing_is_smaller(queries, q_keys, q_values, group_size):
     return scores > copy + padding
 
 
-# Shapes of the calls mlx fuses, per ScaledDotProductAttention::has_fused_kernel and use_fallback (mlx 0.32.3);
+# Shapes of the calls mlx fuses, per ScaledDotProductAttention::has_fused_kernel and use_fallback (mlx 0.32.5);
 # elsewhere mlx builds the scores anyway, so a copy would add cost rather than replace it.
 _FUSED_FULL_HEAD_DIMS = frozenset((64, 72, 80, 96, 128))
 _FUSED_VECTOR_HEAD_DIMS = frozenset((64, 96, 128, 256))
+# mlx's sdpa_split serves 33 to 128 stacked query rows at these head dims (the vector kernels hold 32).
+_SPLIT_VECTOR_HEAD_DIMS = frozenset((64, 96, 128, 192, 256))
 _SPLIT_MIN_QUERIES = 1024
+# On NAX, half-precision head_dim 256 also fuses from this many queries once batch x heads fills the machine.
+_HALF_D256_MIN_QUERIES, _HALF_D256_MIN_HEADS = 512, 8
 _D512_MIN_QUERY_BLOCKS = 1024
 # mlx also fuses square causal head_dim 256 prefill this long; on NAX the split covers it.
 _SQUARE_D256_MIN_QUERIES = 2048
@@ -66,10 +71,15 @@ def _atoi(value):
     return int(match.group()) if match else 0
 
 
-@functools.cache
+def mlx_setting(name, default):
+    # mlx 0.32.5 reads its settings through mx.config, which caches `default` on first read: pass mlx's own.
+    if hasattr(mx, "config"):
+        return mx.config.get(name, default)
+    return _atoi(os.environ.get(name, str(default)))
+
+
 def _tf32_enabled():
-    # mlx reads MLX_ENABLE_TF32 once, through atoi.
-    return _atoi(os.environ.get("MLX_ENABLE_TF32", "1")) != 0
+    return mlx_setting("MLX_ENABLE_TF32", 1) != 0
 
 
 def _stock_runs_nax():
@@ -86,34 +96,47 @@ def _full_kernel_exists(queries, q_keys, head_dim, value_dim, dtype, mask):
     causal = isinstance(mask, str) and mask == "causal"
     if causal and L > S:
         return False
-    split = L >= _SPLIT_MIN_QUERIES and (_tf32_enabled() or dtype != mx.float32) and _stock_runs_nax()
+    nax = (causal or isinstance(mask, mx.array)) and (_tf32_enabled() or dtype != mx.float32) and _stock_runs_nax()
     if head_dim == value_dim == 256:
-        if split and (causal or isinstance(mask, mx.array)):
+        if nax and (L >= _SPLIT_MIN_QUERIES or dtype in (mx.bfloat16, mx.float16) and L >= _HALF_D256_MIN_QUERIES
+                    and B * HQ >= _HALF_D256_MIN_HEADS):
             return True
         return dtype != mx.float32 and causal and L >= _SQUARE_D256_MIN_QUERIES and L == S
     if head_dim == value_dim == 512:
-        return split and causal and B * HQ * -(-L // 32) >= _D512_MIN_QUERY_BLOCKS
+        return nax and L >= _SPLIT_MIN_QUERIES and B * HQ * -(-L // 32) >= _D512_MIN_QUERY_BLOCKS
     return ((head_dim == value_dim and head_dim in _FUSED_FULL_HEAD_DIMS)
             or (head_dim, value_dim) == (96, 64))
 
 
-def _vector_kernel_exists(queries, q_keys, head_dim, value_dim, mask):
-    L, S = queries.shape[-2], q_keys[0].shape[-2]
-    gqa = queries.shape[-3] // q_keys[0].shape[-3]
-    if L > S or L * gqa > 32:
+def _vector_kernel_exists(queries, q_keys, head_dim, value_dim, dtype, mask):
+    L, S, HKV = queries.shape[-2], q_keys[0].shape[-2], q_keys[0].shape[-3]
+    gqa = queries.shape[-3] // HKV
+    if L > S:
         return False
+    if L * gqa > 32:
+        return (L * gqa <= 128 and head_dim == value_dim and head_dim in _SPLIT_VECTOR_HEAD_DIMS and S >= 128
+                and not isinstance(mask, mx.array)
+                and (HKV > 1 or _stock_runs_nax() and (_tf32_enabled() or dtype != mx.float32)))
     if head_dim == value_dim == 512:
-        # mlx reads MLX_SDPA_D512_MIN_KL on every call; 0 also lifts the other defaults.
-        min_keys = _atoi(os.environ.get("MLX_SDPA_D512_MIN_KL", "1024"))
+        # 0 also lifts the other defaults.
+        min_keys = mlx_setting("MLX_SDPA_D512_MIN_KL", 1024)
         return S >= min_keys and (min_keys == 0
                                   or (L == 1 and gqa == 8 and not isinstance(mask, mx.array)))
     return ((head_dim == value_dim and head_dim in _FUSED_VECTOR_HEAD_DIMS)
             or (head_dim, value_dim) in ((192, 128), (96, 64)))
 
 
+def _mask_reaches_fused_heads(mask, shape):
+    # mlx right-aligns masks to [B, HQ, L, S], runtimes read a 3-D mask's axis 0 as batch: fuse unambiguous ones only.
+    lead = mask.shape[:-2]
+    return (len(lead) == 1 and lead[0] == 1) or (len(lead) == 2 and lead[0] in (1, shape[0]) and lead[1] in (1, shape[1]))
+
+
 def fused_kernel_exists(queries, q_keys, q_values, group_size, mask=None):
     """Whether mlx will really fuse this call."""
     dtype = _result_dtype(queries, q_keys, q_values)
+    if isinstance(mask, mx.array) and mask.ndim > 2 and not _mask_reaches_fused_heads(mask, queries.shape):
+        return False
     if isinstance(mask, mx.array) and mx.issubdtype(mask.dtype, mx.floating):
         # The fused kernel rejects such a mask; the runtime widens the scores instead.
         if mx.result_type(mask.dtype, dtype) != dtype:
@@ -122,7 +145,7 @@ def fused_kernel_exists(queries, q_keys, q_values, group_size, mask=None):
     value_dim = q_values[1].shape[-1] * group_size
     if queries.shape[-2] > 8:
         return _full_kernel_exists(queries, q_keys, head_dim, value_dim, dtype, mask)
-    return _vector_kernel_exists(queries, q_keys, head_dim, value_dim, mask)
+    return _vector_kernel_exists(queries, q_keys, head_dim, value_dim, dtype, mask)
 
 
 # mlx builds full `[B, HQ, L, S]` scores for these causal calls; below the floors that is small and faster.
@@ -174,47 +197,6 @@ def runtime_fuses(queries, q_keys, q_values, group_size, mask=None):
             or _forces_fused(*route) or _blocks_d512_scores(*route))
 
 
-@functools.cache
-def _thread_limited_gpu():
-    # M1/M2, and paravirtual GPUs (`air64_v*`), which hit the same limits on GitHub's M1 runners.
-    from . import nax
-
-    return nax._gpu_generation() in (13, 14) or nax._gpu_architecture().startswith("air64")
-
-
-def _over_vector_thread_limit(q, k, v, mask):
-    # mlx 0.32.4's non-causal fp16 d256 two-pass kernel allows 28 of its 32 simdgroups on M1/M2 (ml-explore/mlx#4719).
-    if not (q.dtype == mx.float16 and q.ndim == 4 and q.shape[-1] == k.shape[-1] == v.shape[-1] == 256
-            and 1 < q.shape[-2] <= min(8, k.shape[-2]) and k.shape[-3] > 0 and not isinstance(mask, str)):
-        return False
-    if isinstance(mask, mx.array) and mask.ndim >= 2 and mask.shape[-2] not in (1, q.shape[-2]):
-        return False
-    return 28 < q.shape[-3] // k.shape[-3] * q.shape[-2] <= 32
-
-
-def _one_pass_d512_over_thread_limit(q, k, v, mask):
-    # mlx 0.32.4's one-pass fp16/fp32 d512 kernel, used below 4096 keys, cannot launch 1024 threads on M1/M2 (ml-explore/mlx#4708).
-    if not (q.dtype in (mx.float16, mx.float32) and q.ndim == 4 and q.shape[-1] == k.shape[-1] == v.shape[-1] == 512
-            and q.shape[-2] == 1 and k.shape[-3] > 0 and (mask is None or isinstance(mask, str))):
-        return False
-    S, min_keys = k.shape[-2], _atoi(os.environ.get("MLX_SDPA_D512_MIN_KL", "1024"))
-    # At 0 mlx fuses array-masked calls too, so the all-true mask the caller adds would not avoid the kernel.
-    if q.shape[-3] // k.shape[-3] != 8 or not 0 < min_keys <= S < 4096:
-        return False
-    from . import nax
-
-    return nax._gpu_architecture()[-1:] not in ("d", "s") or S < 1024
-
-
-def _split_query_rows(stock, q, k, v, scale, mask, sinks):
-    # Both halves keep the full call's key-partition plan, so every row equals the unsplit result.
-    half = (q.shape[-2] + 1) // 2
-    per_row = isinstance(mask, mx.array) and mask.ndim >= 2 and mask.shape[-2] > 1
-    return mx.concatenate([
-        stock(q[..., rows, :], k, v, scale=scale, mask=mask[..., rows, :] if per_row else mask, sinks=sinks)
-        for rows in (slice(None, half), slice(half, None))], axis=-2)
-
-
 def fused_sdpa_over(stock):
     """Wrap `mx.fast.scaled_dot_product_attention`; training keeps mlx's own dispatch."""
     @functools.wraps(stock)
@@ -233,12 +215,6 @@ def fused_sdpa_over(stock):
             mask = original
             if isinstance(mask, mx.array) and mask.shape[-2] != q.shape[-2]:
                 mask = mask[..., -q.shape[-2]:, :]
-        if not kwargs and _thread_limited_gpu():
-            if _over_vector_thread_limit(q, k, v, mask):
-                return _split_query_rows(stock, q, k, v, scale, mask, sinks)
-            if _one_pass_d512_over_thread_limit(q, k, v, mask):
-                # mlx has no fused head-dim-512 kernel for an array mask, so an all-true one takes its unfused attention.
-                mask = mx.ones((1, 1, 1, 1), dtype=mx.bool_)
         if (sinks is None and not kwargs and q.dtype == k.dtype == v.dtype
                 and _forces_fused(q, k.shape[-2], k.shape[-1], v.shape[-1], q.dtype, mask)
                 and not mlx_training_patches_active()):
@@ -1176,6 +1152,21 @@ _INVARIANT_SOURCE = """
         o.store(tensor(partials + base * D + s * PD, dextents<int, 2>{PD, min(FM, rows - f0)}, array<int, 2>{1, splits * D}));
     }
 """
+# Scaling by 2^15 keeps weights down to 2^-29 normal; unscaled partial sums near 2^113 can then overflow FP32.
+_INVARIANT_HALF_SOURCE = (_INVARIANT_SOURCE
+    .replace("threadgroup float sp[FM * S];", "threadgroup float sp[FM * S];\n    threadgroup half weights[FM * S];")
+    .replace("tensor(sp,", "tensor(weights,")
+    .replace("row[j * 32 + lane] = x[j];", "weights[r * S + j * 32 + lane] = half(x[j] * 0x1p15f);")
+    .replace("pv_op.run(pf, vf, o);", """pv_op.run(pf, vf, o);
+        _Pragma("unroll") for (int i = 0; i < o.get_capacity(); ++i) if (o.is_valid_element(i)) o[i] *= 0x1p-15f;"""))
+
+# Each SIMD group owns its score rows and reads them before reusing their storage for half weights.
+_INVARIANT_HALF_WIDE_SOURCE = (_INVARIANT_HALF_SOURCE
+    .replace("threadgroup half weights[FM * S];", "threadgroup half* weights = (threadgroup half*)sp;")
+    .replace("tensor(weights, dextents<int, 2>{S, FM}, array<int, 2>{1, S}",
+             "tensor(weights, dextents<int, 2>{S, FM}, array<int, 2>{1, 2 * S}")
+    .replace("weights[r * S +", "weights[2 * r * S +"))
+
 # Rows are head-major, (b, KV head, query head of its group, position): `out`'s own row order.
 _INVARIANT_REDUCE = """
     const int d = thread_position_in_threadgroup.x;
@@ -1240,14 +1231,19 @@ _INVARIANT_HEADER = """
 INVARIANT_KEYS = 256
 INVARIANT_PROBE_KEY = "invariant_attention:" + hashlib.sha256(
     (_INVARIANT_SOURCE + _INVARIANT_TAIL + _INVARIANT_HEADER + _INVARIANT_REDUCE + str(INVARIANT_KEYS)).encode()).hexdigest()[:12]
+INVARIANT_HALF_PROBE_KEY = "invariant_attention_half_gdn:" + hashlib.sha256(
+    (_INVARIANT_HALF_SOURCE + _INVARIANT_HALF_WIDE_SOURCE + _INVARIANT_TAIL + _INVARIANT_HEADER
+     + _INVARIANT_REDUCE + str(INVARIANT_KEYS)).encode()).hexdigest()[:12]
 
 
 @functools.cache
-def _invariant_kernels():
+def _invariant_kernels(half_weights = False, wide = False):
     from .nax import _QMM_HEADER
-    return (mx.fast.metal_kernel(name = "unsloth_invariant_attention", input_names = ["q", "k", "v", "scale", "depth"],
+    source = _INVARIANT_HALF_WIDE_SOURCE if wide else _INVARIANT_HALF_SOURCE if half_weights else _INVARIANT_SOURCE
+    return (mx.fast.metal_kernel(name = "unsloth_invariant_attention" + "_half" * half_weights + "_wide" * wide,
+                                 input_names = ["q", "k", "v", "scale", "depth"],
                                  output_names = ["partials", "stats"], header = _QMM_HEADER + _INVARIANT_HEADER,
-                                 source = _INVARIANT_SOURCE, ensure_row_contiguous = False),
+                                 source = source, ensure_row_contiguous = False),
             mx.fast.metal_kernel(name = "unsloth_invariant_attention_tail", input_names = ["q", "k", "v", "scale", "depth", "path"],
                                  output_names = ["tail", "tail_stats"], header = _INVARIANT_HEADER, source = _INVARIANT_TAIL,
                                  ensure_row_contiguous = False),
@@ -1288,16 +1284,18 @@ def _invariant_depths(rows):
 _INVARIANT_NO_PATH = mx.zeros((1, 1), mx.int32)
 
 
-def invariant_attention(queries, keys, values, scale, depth = None, path = None):
+def invariant_attention(queries, keys, values, scale, depth = None, path = None, *, half_weights = False):
     """Causal attention of a block's last rows over `keys` (row i sees the first N - L + i + 1), each row's bits those
     of its own one-row call. Given a draft tree's `depth` per row and each row's `path` from the anchor (block rows
     [L, A]), a row at depth d sees the prefix and its path instead: its bits are its path's chain's."""
     B, H, L, D = queries.shape
     kv_heads, N = keys.shape[1], keys.shape[2]
     G, frag = H // kv_heads, _invariant_frag()
-    rows, splits = L * G, -(-N // INVARIANT_KEYS)
-    first, tail, second = _invariant_kernels()
     tree = depth is not None
+    if half_weights and tree and L == 16 and frag == 16:
+        frag = 32
+    rows, splits = L * G, -(-N // INVARIANT_KEYS)
+    first, tail, second = _invariant_kernels(True, True) if frag == 32 else _invariant_kernels(half_weights)
     depth = depth if tree else _invariant_depths(L)
     partials, stats = first(
         inputs = [mx.contiguous(queries), keys, values, scale, depth],
@@ -1313,6 +1311,9 @@ def invariant_attention(queries, keys, values, scale, depth = None, path = None)
     return second(inputs = [partials, stats, tails, tail_stats, depth, L, N], template = [("T", queries.dtype), ("D", D), ("S", INVARIANT_KEYS)],
                   grid = (D, B * kv_heads * rows, 1), threadgroup = (D, 1, 1),
                   output_shapes = [queries.shape], output_dtypes = [queries.dtype])[0]
+
+
+invariant_half_attention = functools.partial(invariant_attention, half_weights = True)
 
 
 # A DFlash drafter layer's attention: every block row reads the whole held window in place, split as above, then the
@@ -1427,11 +1428,17 @@ def probe_draft_attention():
             assert error <= 0.02 * mx.abs(want.astype(mx.float32)).max().item(), (n, error)
 
 
-def probe_invariant_attention():
+def probe_invariant_half_attention():
+    probe_invariant_attention(invariant_half_attention, itertools.product(((24, 4, 256), (16, 2, 256)), (mx.bfloat16, mx.float16)),
+                              wide_tree = True)
+
+
+def probe_invariant_attention(invariant_attention = invariant_attention, cases = (
+    ((24, 4, 256), mx.bfloat16), ((16, 2, 256), mx.float16), ((32, 8, 128), mx.bfloat16), ((16, 4, 64), mx.bfloat16), ((12, 12, 128), mx.bfloat16)),
+    *, wide_tree = False):
     """Every row of causal blocks, on both sides of key split boundaries and through cache-like views, bit for bit its
     one-row call; each output within 2% of fp32 attention's largest."""
-    for (H, KV, D), dtype in [((24, 4, 256), mx.bfloat16), ((16, 2, 256), mx.float16), ((32, 8, 128), mx.bfloat16),
-                              ((16, 4, 64), mx.bfloat16), ((12, 12, 128), mx.bfloat16)]:
+    for (H, KV, D), dtype in cases:
         k, v = (mx.random.normal((1, KV, 1024, D), key = mx.random.key(D + i)).astype(dtype) for i in (0, 1))
         for prefix, L in ((0, 1), (254, 5), (511, 17), (760, 2), (1007, 17)):
             q = mx.random.normal((1, H, L, D), key = mx.random.key(prefix + L)).astype(dtype)
@@ -1449,6 +1456,8 @@ def probe_invariant_attention():
             assert error <= 0.02 * mx.abs(want).max().item(), (H, KV, D, prefix, L, error)
         # A tree's rows, across a tile and a split boundary: each its own path's chain, whatever its block holds.
         parents = [-1, 0, 1, 1, 3, 0, 5, 6]
+        if wide_tree:
+            parents.extend([4, 5, 7, 9, 8, 0, 13, 6])
         depth, paths = [], []
         for parent in parents:
             depth.append(0 if parent < 0 else depth[parent] + 1)

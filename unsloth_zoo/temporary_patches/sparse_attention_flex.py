@@ -39,8 +39,7 @@ from unsloth_zoo.flex_attention.sparse import probe_flex_backward, sparse_indexe
 
 # family -> modeling module, bound at patch time
 _MODELING = {}
-# Maps family to its within-budget indexer forward (exact skip, else upstream) and class name to family; module level,
-# since Unsloth's compiler rebuilds the classes from source.
+# Module level since the compiler rebuilds classes; within budget: exact skip, else upstream.
 _INNER_INDEXER = {}
 _DSA_FAMILY = {"DeepseekV32Indexer": "deepseek_v32", "GlmMoeDsaIndexer": "glm_moe_dsa"}
 
@@ -63,11 +62,8 @@ def _indexer_base(cls, model_type, skip_forward, skip_installer):
 
 
 def _source_has(function, needles):
-    try:
-        source = inspect.getsource(function)
-    except Exception:
-        return False
-    return all(n in source for n in needles)
+    source = _skip._source(function)
+    return bool(source) and all(n in source for n in needles)
 
 
 def _dsa_min_keys():
@@ -102,8 +98,7 @@ def _flex_or_none(kind, label, fn, query, key, value, *args):
         probe_flex_backward(_sb._failure_key(kind, query, key, value), fn, args)
         return fn(*args)
     except Exception as error:
-        # Under CUDA graph capture a failure has already invalidated the graph and the dense path cannot rescue it; the
-        # shape class is not at fault, so nothing is latched.
+        # Under CUDA graph capture the graph is invalid; re-raise, shape class is not at fault.
         if query.is_cuda and torch.cuda.is_current_stream_capturing():
             raise
         _sb.record_failure(kind, query, key, value, error)
@@ -238,9 +233,10 @@ def patch_minimax_m3_sparse_flex():
         unsloth_minimax_m3_indexer_forward = unsloth_minimax_m3_indexer_forward,
     )
 
-    def forward(self, hidden_states, position_embeddings, attention_mask, past_key_values = None, **kwargs):
+    def forward(self, hidden_states, position_embeddings, attention_mask, past_key_values = None, cache = None, **kwargs):
         return unsloth_minimax_m3_sparse_attention_forward(
-            self, hidden_states, position_embeddings, attention_mask, past_key_values, **kwargs
+            self, hidden_states, position_embeddings, attention_mask,
+            past_key_values if cache is None else cache, **kwargs
         )
 
     def indexer_forward(self, hidden_states, position_embeddings, past_key_values, position_ids):
@@ -289,7 +285,7 @@ def unsloth_dsa_indexer_forward(self, hidden_states, q_resid, position_embedding
         )
     # Within the budget: the exact skip (or upstream when the skip is off / not installed).
     return _INNER_INDEXER[family](
-        self, hidden_states, q_resid, position_embeddings, attention_mask, position_ids, past_key_values = past_key_values,
+        self, hidden_states, q_resid, position_embeddings, attention_mask, position_ids, past_key_values,
     )
 
 
@@ -409,12 +405,12 @@ def _patch_dsa_family(family, attn_name, indexer_name, attention_forward):
         or not hasattr(m, "apply_rotary_pos_emb_interleave")
         or not _source_has(attn.forward, _DSA_ATTN_NEEDLES)
         or not _source_has(base[0], _DSA_INDEXER_NEEDLES)
-        or _DSA_INDEXER_ROPE[family] + "(q_rot, k_rot, cos, sin, unsqueeze_dim=2)" not in inspect.getsource(base[0])
+        or _DSA_INDEXER_ROPE[family] + "(q_rot, k_rot, cos, sin, unsqueeze_dim=2)" not in _skip._source(base[0])
     ):
         if UNSLOTH_ENABLE_LOGGING:
             logger.info(f"Unsloth: {family} attention source differs from the supported layout; sparse flex not installed.")
         return False
-    source = inspect.getsource(attn.forward)
+    source = _skip._source(attn.forward)
     expanded, latent = _DSA_CACHE_EXPANDED in source, _DSA_CACHE_LATENT in source
     if expanded == latent:
         return False
@@ -426,18 +422,23 @@ def _patch_dsa_family(family, attn_name, indexer_name, attention_forward):
         unsloth_dsa_indexer_forward = unsloth_dsa_indexer_forward,
     )
     if family == "deepseek_v32":
-        def forward(self, hidden_states, position_embeddings, attention_mask, past_key_values = None, position_ids = None, **kwargs):
+        def forward(self, hidden_states, position_embeddings, attention_mask, past_key_values = None, position_ids = None, cache = None, **kwargs):
             return unsloth_deepseek_v32_sparse_attention_forward(
-                self, hidden_states, position_embeddings, attention_mask, past_key_values, position_ids, **kwargs
+                self, hidden_states, position_embeddings, attention_mask,
+                past_key_values if cache is None else cache, position_ids, **kwargs
             )
     else:
-        def forward(self, hidden_states, position_embeddings, attention_mask, past_key_values = None, position_ids = None, prev_topk_indices = None, **kwargs):
+        def forward(self, hidden_states, position_embeddings, attention_mask, past_key_values = None, position_ids = None, prev_topk_indices = None, cache = None, **kwargs):
             return unsloth_glm_moe_dsa_sparse_attention_forward(
-                self, hidden_states, position_embeddings, attention_mask, past_key_values, position_ids, prev_topk_indices, **kwargs
+                self, hidden_states, position_embeddings, attention_mask,
+                past_key_values if cache is None else cache, position_ids, prev_topk_indices, **kwargs
             )
 
-    def indexer_forward(self, hidden_states, q_resid, position_embeddings, attention_mask, position_ids = None, past_key_values = None):
-        return unsloth_dsa_indexer_forward(self, hidden_states, q_resid, position_embeddings, attention_mask, position_ids, past_key_values)
+    def indexer_forward(self, hidden_states, q_resid, position_embeddings, attention_mask, position_ids = None, past_key_values = None, cache = None):
+        return unsloth_dsa_indexer_forward(
+            self, hidden_states, q_resid, position_embeddings, attention_mask, position_ids,
+            past_key_values if cache is None else cache,
+        )
 
     indexer._unsloth_original_forward, indexer._unsloth_inner_forward = base
     _INNER_INDEXER[family] = base[1]

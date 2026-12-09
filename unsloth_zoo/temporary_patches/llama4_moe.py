@@ -15,6 +15,8 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """Route Llama-4 MoE (Scout, Maverick) through Unsloth's grouped expert path instead of dense bmm over every expert."""
+import os
+
 import torch
 
 from .common import TEMPORARY_PATCHES, UNSLOTH_ENABLE_LOGGING
@@ -51,15 +53,55 @@ def _llama4_moe_lora_extractor(wrapper, weight_A, weight_B, scaling, num_experts
     )
 
 
+_LLAMA4_DENSE_PER_EXPERT = os.environ.get("UNSLOTH_LLAMA4_DENSE_PER_EXPERT", "0") == "1"
+
+
+def _llama4_experts_map_zero_to_zero(experts):
+    # A bias (base or LoRA) makes expert(0) != 0, which the dense path adds for every unrouted token.
+    for expert in experts._modules.values():
+        for proj in expert._modules.values():
+            base = proj._modules.get("base_layer", proj)
+            if base._parameters.get("bias") is not None or any(proj.__dict__.get("lora_bias", {}).values()):
+                return False
+    return True
+
+
+def _llama4_per_expert_routed(experts, hidden_states, router_scores):
+    token_idx, expert_idx = (router_scores != 0).nonzero(as_tuple = True)
+    order = torch.argsort(expert_idx, stable = True)
+    token_idx = token_idx[order]
+    expert_idx = expert_idx[order]
+    counts = torch.bincount(expert_idx, minlength = len(experts)).tolist()
+    routed_in = hidden_states[token_idx] * router_scores[token_idx, expert_idx].unsqueeze(-1)
+    routed_out = None
+    start = 0
+    for e, n in enumerate(counts):
+        # Zero-row experts still run so DDP sees no unused parameters.
+        y = experts[e](routed_in[start : start + n])
+        if routed_out is None:
+            routed_out = hidden_states.new_zeros(hidden_states.shape[0], y.shape[-1], dtype = y.dtype)
+        routed_out.index_add_(0, token_idx[start : start + n], y)
+        start += n
+    return routed_out
+
+
 @torch.compiler.disable
 def Llama4TextMoe_forward(self, hidden_states):
     experts = self.experts
     # LoRA on the stacks wraps the experts in PEFT's ParamWrapper; the flag lives on the base class.
     base = experts.get_base_layer() if hasattr(experts, "get_base_layer") else experts
     if not getattr(type(base), "_unsloth_already_patched", False):
-        # Pre-quantized per-expert checkpoints get SequentialLlama4TextExperts (hidden states only): run dense routing.
         hidden_states = hidden_states.reshape(-1, self.hidden_dim)
         router_scores, router_logits = self.router(hidden_states)
+        if (
+            not _LLAMA4_DENSE_PER_EXPERT
+            and isinstance(experts, torch.nn.ModuleList)
+            and len(experts) == router_scores.shape[1]
+            and _llama4_experts_map_zero_to_zero(experts)
+        ):
+            out = self.shared_expert(hidden_states)
+            out.add_(_llama4_per_expert_routed(experts, hidden_states, router_scores))
+            return out, router_logits
         routed_in = hidden_states.repeat(router_scores.shape[1], 1)
         routed_in = routed_in * router_scores.transpose(0, 1).reshape(-1, 1)
         routed_out = self.experts(routed_in)

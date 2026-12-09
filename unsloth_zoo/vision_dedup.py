@@ -30,7 +30,6 @@ import functools
 import inspect
 import logging
 import os
-import weakref
 
 import torch
 
@@ -78,8 +77,7 @@ class _BlockExpand(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad):
         grad_src = grad.new_zeros(ctx.src_shape)
-        # Half-precision copies are summed in fp32 and rounded once: a running fp16 sum overflows on partial
-        # sums (40000 + 40000 - 40000 - 40000 gave inf) that the unwrapped tower accumulates without.
+        # Half copies sum in fp32: partial fp16 sums overflow (40000+40000-40000-40000 is inf)
         wide = torch.float32 if grad.dtype in (torch.float16, torch.bfloat16) else grad.dtype
         for s0, length, copies in ctx.blocks:
             acc = grad[copies[0] : copies[0] + length]
@@ -232,10 +230,8 @@ def _flat_tensors(obj, out):
 
 
 def _outputs_mismatch(a, b, inverse):
-    """None if ``a`` has the layout of full encode ``b``, else the reason.
-
-    Structural, not tight: compiled towers vary ~12% with batch size, distinct images ~50%.
-    """
+    """None if ``a`` has the layout of full encode ``b``, else the reason; the check is structural,
+    not tight (compiled towers vary ~12% with batch size, distinct images ~50%)."""
     ta, tb = _flat_tensors(a, []), _flat_tensors(b, [])
     if len(ta) != len(tb):
         return f"{len(ta)} tensors vs {len(tb)}"
@@ -280,17 +276,15 @@ except Exception:
 
 
 def _sharded_parameters(module):
-    # FSDP2 (DTensor) or ZeRO-3 (ds_id) parameters all-gather on every forward. Sharding happens inside
-    # train(), after install: fully_shard replaces the Parameter objects, so the answer is cached against
-    # the first parameter's identity and re-read once it changes.
-    first = next(module.parameters(), None)
-    cached = module.__dict__.get("_unsloth_image_dedup_sharded", None)
-    if cached is not None and cached[0]() is first:
-        return cached[1]
+    # FSDP2 (DTensor) or ZeRO-3 (ds_id) params all-gather each forward; sharding can start after
+    # install and cover only a child, so only a sharded answer, which never reverts, is cached.
+    if module.__dict__.get("_unsloth_image_dedup_sharded", False):
+        return True
     value = any(
         hasattr(p, "ds_id") or (_DTensor is not None and isinstance(p, _DTensor)) for p in module.parameters()
     )
-    module.__dict__["_unsloth_image_dedup_sharded"] = (weakref.ref(first) if first is not None else (lambda: None), value)
+    if value:
+        module.__dict__["_unsloth_image_dedup_sharded"] = True
     return value
 
 
@@ -306,8 +300,7 @@ def _zero3(module):
 
 
 def _collective(module):
-    # FSDP2 (Unsloth's resharding layout or any DTensor-sharded tower) and ZeRO-3 towers all-gather per
-    # forward; a rank-local self-check or fallback forward would hang the other ranks.
+    # FSDP2/ZeRO-3 towers all-gather per forward; rank-local self-checks/fallbacks hang peers.
     if _zero3(module):
         return True
     try:
@@ -436,7 +429,6 @@ def _make_wrapper(module, original):
             _fallback(module, f"unmappable output: {e}")
             return original(*args, **kwargs)
         if not module.__dict__.get(_VERIFIED, False) and os.environ.get("UNSLOTH_GRPO_IMAGE_DEDUP_VERIFY", "1") != "0":
-            # First use per module: self-check the mapping against a full encode.
             with torch.no_grad():
                 full = original(*args, **kwargs)
             reason = _outputs_mismatch(mapped, full, inverse)

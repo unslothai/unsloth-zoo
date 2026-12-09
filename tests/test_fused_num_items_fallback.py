@@ -156,6 +156,22 @@ def test_kwargless_vlm_fallback_branches_get_the_count():
         assert starred == ["unsloth_loss_count_kwargs(self.loss_function, n_items)"], ast.unparse(call)
 
 
+def _bind_generated_helpers(node, env):
+    """Bind each free name of a generated expression the test did not set to the helper the generated module imports
+    (compiler._disabled_sdpa_code), so a template that starts calling another helper is run, not a NameError."""
+    from unsloth_zoo import compiler
+
+    header = {}
+    imports = [
+        node for node in ast.walk(ast.parse(compiler._disabled_sdpa_code))
+        if isinstance(node, ast.ImportFrom) and (node.module or "").startswith("unsloth_zoo")
+    ]
+    exec(compile(ast.Module(body = imports, type_ignores = []), "<header>", "exec"), header)
+    for name in {n.id for n in ast.walk(node) if isinstance(n, ast.Name)} - set(env) - set(dir(__builtins__)):
+        assert name in header, f"generated code calls {name}, which the generated module never imports"
+        env[name] = header[name]
+
+
 def test_non_causal_fallback_runs_a_loss_without_the_count_parameter():
     new, ok = apply_fused_lm_head(QWEN3_VL_5_16_1, "Qwen3VLForConditionalGeneration")
     non_causal = _loss_function_calls(new)[1]
@@ -175,6 +191,7 @@ def test_non_causal_fallback_runs_a_loss_without_the_count_parameter():
                    unsloth_loss_count_kwargs = unsloth_loss_count_kwargs)
         env["self"].lm_head = types.SimpleNamespace(weight = types.SimpleNamespace(device = "cpu"))
         env["self"].config = types.SimpleNamespace(text_config = types.SimpleNamespace(vocab_size = 1))
+        _bind_generated_helpers(call, env)
         eval(compile(ast.fix_missing_locations(call), "<call>", "eval"), env)
         assert seen.get("called")
     assert "n_items              = n_items" in new

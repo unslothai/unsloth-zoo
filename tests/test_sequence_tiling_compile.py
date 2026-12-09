@@ -21,6 +21,8 @@ import sys
 
 import pytest
 import torch
+from _torch_config_patch import patch_torch_config
+from _cpu_compiler_skip import skip_without_cpu_inductor
 import torch.nn.functional as F
 
 sys.path.insert(0, os.path.dirname(__file__))
@@ -87,6 +89,8 @@ def _loss(out):
 
 
 def _sweep(fn, params, backend, dynamic, seqs = SEQS, x_grad = True):
+    if backend == "inductor":
+        skip_without_cpu_inductor()  # CPU tensors compile through C++ Inductor
     from torch._dynamo.utils import counters
     torch._dynamo.reset()
     counters.clear()
@@ -174,6 +178,8 @@ def test_with_unsloth_checkpoint_shim(backend, shim, monkeypatch):
 
 @pytest.mark.parametrize("backend", ["eager", "aot_eager", "inductor"])
 def test_compiled_tiles_recompute(backend):
+    if backend == "inductor":
+        skip_without_cpu_inductor()  # CPU tensors compile through C++ Inductor
     torch.manual_seed(0)
     m = lora_mlp(inter = 512)
     x = torch.randn(1, 8192, H)
@@ -228,6 +234,7 @@ def _expert(x, w):
 def test_inner_compiled_function_recompute_uses_the_same_graph(n_tiles):
     torch._dynamo.reset()
     torch.manual_seed(0)
+    skip_without_cpu_inductor()  # CPU tensors compile through C++ Inductor
     m = _CompiledExpertMoE(torch.compile(_expert, backend = "inductor"))
     ref = copy.deepcopy(m)
     ref.expert_fn = _expert
@@ -298,6 +305,7 @@ def test_user_compile_keeps_the_unrolled_fullgraph(monkeypatch):
 
 
 def test_compiled_tile_body_is_one_graph_for_every_tile_and_layer(monkeypatch):
+    skip_without_cpu_inductor()  # UNSLOTH_TILED_COMPILE=compile_tile compiles the tile body through C++ Inductor
     from torch._dynamo.utils import counters
     from unsloth_zoo import sequence_tiling as ST
 
@@ -348,12 +356,12 @@ def test_lengths_inside_one_bucket_share_one_graph(dynamic):
     assert cnt.inner.frame_count <= allowed, cnt.inner.frame_count
 
 
-def test_many_tiled_classes_stay_under_the_recompile_limit(monkeypatch):
+def test_many_tiled_classes_stay_under_the_recompile_limit(monkeypatch, request):
     from unsloth_zoo import tiling_registry as R
     monkeypatch.setenv("UNSLOTH_TILED_COMPILE", "compile_tile")
     for name in ("recompile_limit", "cache_size_limit"):
         if hasattr(torch._dynamo.config, name):
-            monkeypatch.setattr(torch._dynamo.config, name, 8)
+            patch_torch_config(request, torch._dynamo.config, name, 8)
     torch._dynamo.reset()
     classes = []
     for k in range(10):
@@ -394,3 +402,23 @@ def test_many_tiled_classes_stay_under_the_recompile_limit(monkeypatch):
     torch.testing.assert_close(y, run(xr))
     for m in mods:
         R._detach(m)
+
+
+
+def test_unrolled_tiles_inside_a_checkpointed_layer_compile_without_routing_replay(monkeypatch):
+    # A checkpointed layer around unrolled tiles rejects any global store; routing replay off must not add one.
+    from torch.utils.checkpoint import checkpoint
+    import unsloth_zoo.routing_replay as rr
+
+    monkeypatch.setenv("UNSLOTH_TILED_COMPILE", "unroll")
+    monkeypatch.setattr(rr, "_READS_TRACED_TILE", False, raising = False)
+    torch._dynamo.reset()
+
+    def layer(x):
+        return checkpoint(lambda h: tiled_call(torch.sin, h, n_tiles = 2) * 2, x, use_reentrant = False)
+
+    x = torch.randn(1, 6, 4, requires_grad = True)
+    out = torch.compile(layer, backend = "aot_eager", fullgraph = True)(x)
+    out.sum().backward()
+    torch.testing.assert_close(out, torch.sin(x) * 2)
+    torch.testing.assert_close(x.grad, 2 * torch.cos(x))

@@ -22,9 +22,19 @@ from fla.ops.utils.constant import RCP_LN2
 from fla.ops.utils.op import exp2
 from fla.utils import IS_NVIDIA_HOPPER, IS_NVIDIA_SM100, LONG_INDEXING_THRESHOLD, TRITON_ABOVE_3_4_0, autotune_cache_kwargs, check_shared_mem
 
-BK_LIST = [32, 64] if check_shared_mem() else [16, 32]
+BK_LIST = [32, 64, 128] if check_shared_mem('ampere') else ([32, 64] if check_shared_mem() else [16, 32])
 BV_LIST = [64, 128] if check_shared_mem('ampere') else [16, 32]
 NUM_WARPS = [2, 4] if IS_NVIDIA_HOPPER else [2, 4, 8]
+
+
+def _prune_wy_bwd_configs(configs, nargs, **kwargs):
+    args = {**(nargs or {}), **kwargs}
+    max_bk = max(min(BK_LIST), triton.next_power_of_2(args['K']))
+    max_bv = max(min(BV_LIST), triton.next_power_of_2(args['V']))
+    return [
+        c for c in configs
+        if c.kwargs['BK'] <= max_bk and c.kwargs['BV'] <= max_bv
+    ]
 
 
 @triton.heuristics({
@@ -117,6 +127,7 @@ def chunk_kda_bwd_kernel_dAv(
     tl.store(p_dA, b_dA.to(p_dA.dtype.element_ty), mask=m_dA)
 
 
+# Unsloth: synced from fla 717820a without USE_GRAPH (see MANIFEST).
 @triton.heuristics({
     'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
 })
@@ -126,14 +137,18 @@ def chunk_kda_bwd_kernel_dAv(
         for BK in BK_LIST
         for BV in BV_LIST
         for num_warps in NUM_WARPS
-        for num_stages in [2, 3, 4]
+        for num_stages in [1, 2, 3, 4]
+        if not (num_stages == 1 and not (BK == 64 and BV == 128 and num_warps == 4))
         if not (IS_NVIDIA_HOPPER and BK == 32 and num_warps == 4)
         # Unsloth: backported from fla PR #1109. On SM100 with Triton 3.3 the BK=32
         # configs with 4 or 8 warps hit an illegal memory access while autotuning.
         # Narrowed by Unsloth to Triton < 3.4: B200 runs them cleanly on 3.4.0 to 3.7.1.
         if not (IS_NVIDIA_SM100 and not TRITON_ABOVE_3_4_0 and BK == 32 and num_warps != 2)
+        if not (BK == 128 and (num_warps < 4 or num_stages > 3 or (BV == 128 and num_stages > 2)))
     ],
-    key=['BT', 'HV', 'STATE_V_FIRST'],
+    key=['BT', 'HV', 'STATE_V_FIRST', 'K', 'V'],
+    prune_configs_by={'early_config_prune': _prune_wy_bwd_configs},
+    restore_value=['dv'],
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=['T'])
@@ -159,23 +174,24 @@ def chunk_kda_bwd_kernel_wy_dqkg_fused(
     chunk_indices,
     scale,
     T,
-    H: tl.constexpr,  # heads
-    HV: tl.constexpr,  # value heads
-    K: tl.constexpr,  # key hd
-    V: tl.constexpr,  # value hd
-    BT: tl.constexpr,  # chunk size along T
-    BK: tl.constexpr,  # block along K
-    BV: tl.constexpr,  # block along V
-    STATE_V_FIRST: tl.constexpr,  # state layout is [V, K]
-    IS_VARLEN: tl.constexpr,  # cu_seqlens given
+    H: tl.constexpr,
+    HV: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    BT: tl.constexpr,
+    BK: tl.constexpr,
+    BV: tl.constexpr,
+    STATE_V_FIRST: tl.constexpr,
+    IS_VARLEN: tl.constexpr,
 ):
-    i_t, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1)
+    i_t, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
     i_b, i_hv = i_bh // HV, i_bh % HV
     i_h = i_hv // (HV // H)
 
     if IS_VARLEN:
         i_tg = i_t.to(tl.int64)
-        i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64)
+        i_n = tl.load(chunk_indices + i_t * 2).to(tl.int32)
+        i_t = tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64)
         bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
         T = (eos - bos).to(tl.int32)
         NT = tl.cdiv(T, BT)
@@ -210,111 +226,172 @@ def chunk_kda_bwd_kernel_wy_dqkg_fused(
     b_beta = tl.load(p_beta, mask=m_t, other=0.0)
 
     o_A = tl.arange(0, BT)
-    m_AT = (o_A[:, None] < BT) & m_t[None, :]
-    p_A = A + o_A[:, None] + o_t[None, :] * (HV * BT)
-    b_A = tl.load(p_A, mask=m_AT, other=0.0)
+    m_A = m_t[:, None] & (o_A[None, :] < BT)
+    p_A = A + o_t[:, None] * (HV * BT) + o_A[None, :]
+    b_A = tl.load(p_A, mask=m_A, other=0.0)
+    b_A = tl.where(o_t[:, None] >= o_t[None, :], b_A, 0.0)
+    b_A = tl.trans(b_A).to(dv.dtype.element_ty)
 
-    b_dA = tl.zeros([BT, BT], dtype=tl.float32)
-    b_db = tl.zeros([BT], dtype=tl.float32)
+    if V <= BV:
+        o_v = tl.arange(0, BV)
+        m_v = o_v < V
+        m_tv = m_t[:, None] & m_v[None, :]
+        p_v = v + o_t[:, None] * (HV*V) + o_v[None, :]
+        p_v_new = v_new + o_t[:, None] * (HV*V) + o_v[None, :]
+        p_dv = dv + o_t[:, None] * (HV*V) + o_v[None, :]
+        p_dv2 = dv2 + o_t[:, None] * (HV*V) + o_v[None, :]
+        # [BT, BV]
+        b_v = tl.load(p_v, mask=m_tv, other=0.0)
+        b_v_new = tl.load(p_v_new, mask=m_tv, other=0.0)
+        b_dv = tl.load(p_dv, mask=m_tv, other=0.0)
+
+        b_dvb = tl.dot(b_A, b_dv)
+        b_dv2 = b_dvb * b_beta[:, None]
+        tl.store(p_dv2, b_dv2.to(p_dv2.dtype.element_ty), mask=m_tv)
+        b_db = tl.sum(b_dvb * b_v, 1)
+        b_dvb = b_dvb.to(b_v_new.dtype)
+        b_dA = tl.dot(b_dvb, tl.trans(b_v_new))
+    else:
+        b_dA = tl.zeros([BT, BT], dtype=tl.float32)
+        b_db = tl.zeros([BT], dtype=tl.float32)
+
+        for i_v in range(tl.cdiv(V, BV)):
+            o_v = i_v * BV + tl.arange(0, BV)
+            m_v = o_v < V
+            m_tv = m_t[:, None] & m_v[None, :]
+            p_v = v + o_t[:, None] * (HV*V) + o_v[None, :]
+            p_v_new = v_new + o_t[:, None] * (HV*V) + o_v[None, :]
+            p_dv = dv + o_t[:, None] * (HV*V) + o_v[None, :]
+            p_dv2 = dv2 + o_t[:, None] * (HV*V) + o_v[None, :]
+            # [BT, BV]
+            b_v = tl.load(p_v, mask=m_tv, other=0.0)
+            b_v_new = tl.load(p_v_new, mask=m_tv, other=0.0)
+            b_dv = tl.load(p_dv, mask=m_tv, other=0.0)
+
+            b_dvb = tl.dot(b_A, b_dv)
+            b_dv2 = b_dvb * b_beta[:, None]
+            tl.store(p_dv2, b_dv2.to(p_dv2.dtype.element_ty), mask=m_tv)
+            b_db += tl.sum(b_dvb * b_v, 1)
+            b_dvb = b_dvb.to(b_v_new.dtype)
+            b_dA = tl.dot(b_dvb, tl.trans(b_v_new), b_dA)
+
+            # reuse the dead dv buffer to pass dvb = T^T @ dv to the K-loop
+            tl.store(p_dv, b_dvb.to(p_dv.dtype.element_ty), mask=m_tv)
+
+    b_dA = tl.where((o_t[:, None] > o_t[None, :]) & (m_t[:, None] & m_t), -b_dA, 0.0)
+    p_dA = dA + o_t[:, None] * (HV * BT) + o_A[None, :]
+    tl.store(p_dA, b_dA.to(p_dA.dtype.element_ty), mask=m_A)
+    if V <= BV:
+        p_do = do + o_t[:, None] * (HV*V) + o_v[None, :]
+        b_do = tl.load(p_do, mask=m_tv, other=0.0)
+    else:
+        tl.debug_barrier()
 
     for i_k in range(tl.cdiv(K, BK)):
         o_k = i_k * BK + tl.arange(0, BK)
         m_k = o_k < K
         m_tk = m_t[:, None] & m_k[None, :]
 
-        p_k = k + o_t[:, None] * (H*K) + o_k[None, :]
-        p_g = g + o_t[:, None] * (HV*K) + o_k[None, :]
-        b_k = tl.load(p_k, mask=m_tk, other=0.0)
-        b_g = tl.load(p_g, mask=m_tk, other=0.0).to(tl.float32)
-
-        p_gn = g + (min(T, i_t * BT + BT) - 1).to(tl.int64) * HV*K + o_k
-        b_gn = tl.load(p_gn, mask=m_k, other=0).to(tl.float32)
-
-        b_dq = tl.zeros([BT, BK], dtype=tl.float32)
-        b_dk = tl.zeros([BT, BK], dtype=tl.float32)
-        b_dw = tl.zeros([BT, BK], dtype=tl.float32)
-        b_dgk = tl.zeros([BK], dtype=tl.float32)
-
-        for i_v in range(tl.cdiv(V, BV)):
-            o_v = i_v * BV + tl.arange(0, BV)
-            m_tv = m_t[:, None] & (o_v[None, :] < V)
-            m_h = (o_v[:, None] < V) & m_k[None, :]
-            p_v_new = v_new + o_t[:, None] * (HV*V) + o_v[None, :]
-            p_do = do + o_t[:, None] * (HV*V) + o_v[None, :]
+        if V <= BV:
             if STATE_V_FIRST:
+                m_h = m_v[:, None] & m_k[None, :]
                 p_h = h + o_v[:, None] * K + o_k[None, :]
                 p_dh = dh + o_v[:, None] * K + o_k[None, :]
+                # [BV, BK]
+                b_h = tl.load(p_h, mask=m_h, other=0.0)
+                b_dh = tl.load(p_dh, mask=m_h, other=0.0)
+                b_dq = tl.dot(b_do, b_h.to(b_do.dtype))
+                b_dkgb = tl.dot(b_dvb, b_h.to(b_v_new.dtype))
+                b_dk = tl.dot(b_v_new, b_dh.to(b_v_new.dtype))
+                b_dgk = tl.sum(b_h.to(tl.float32) * b_dh.to(tl.float32), axis=0)
             else:
-                p_h = h + o_v[:, None] + o_k[None, :] * V
-                p_dh = dh + o_v[:, None] + o_k[None, :] * V
-            p_dv = dv + o_t[:, None] * (HV*V) + o_v[None, :]
-            # [BT, BV]
-            b_v_new = tl.load(p_v_new, mask=m_tv, other=0.0)
-            b_do = tl.load(p_do, mask=m_tv, other=0.0)
-            # [BV, BK]
-            b_h = tl.load(p_h, mask=m_h, other=0.0)
-            b_dh = tl.load(p_dh, mask=m_h, other=0.0)
-            # [BT, BV]
-            b_dv = tl.load(p_dv, mask=m_tv, other=0.0)
+                m_h = m_k[:, None] & m_v[None, :]
+                p_h = h + o_k[:, None] * V + o_v[None, :]
+                p_dh = dh + o_k[:, None] * V + o_v[None, :]
+                # [BK, BV] -> [BV, BK]
+                b_h = tl.load(p_h, mask=m_h, other=0.0)
+                b_dh = tl.load(p_dh, mask=m_h, other=0.0)
+                b_ht = tl.trans(b_h)
+                b_dht = tl.trans(b_dh)
+                b_dq = tl.dot(b_do, b_ht.to(b_do.dtype))
+                b_dkgb = tl.dot(b_dvb, b_ht.to(b_v_new.dtype))
+                b_dk = tl.dot(b_v_new, b_dht.to(b_v_new.dtype))
+                b_dgk = tl.sum(b_h.to(tl.float32) * b_dh.to(tl.float32), axis=1)
+        else:
+            b_dq = tl.zeros([BT, BK], dtype=tl.float32)
+            b_dk = tl.zeros([BT, BK], dtype=tl.float32)
+            b_dkgb = tl.zeros([BT, BK], dtype=tl.float32)
+            b_dgk = tl.zeros([BK], dtype=tl.float32)
 
-            b_dgk += tl.sum(b_h * b_dh, axis=0)
-            b_dq += tl.dot(b_do, b_h.to(b_do.dtype))
-            b_dk += tl.dot(b_v_new, b_dh.to(b_v_new.dtype))
-            b_dw += tl.dot(b_dv.to(b_v_new.dtype), b_h.to(b_v_new.dtype))
-            tl.debug_barrier()  # DO NOT REMOVE THIS LINE!
-            if i_k == 0:
-                p_v = v + o_t[:, None] * (HV*V) + o_v[None, :]
-                p_dv2 = dv2 + o_t[:, None] * (HV*V) + o_v[None, :]
-
-                b_v = tl.load(p_v, mask=m_tv, other=0.0)
-
-                b_dA += tl.dot(b_dv, tl.trans(b_v))
-
-                b_dvb = tl.dot(b_A, b_dv)
-                b_dv2 = b_dvb * b_beta[:, None]
-                b_db += tl.sum(b_dvb * b_v, 1)
-
-                tl.store(p_dv2, b_dv2.to(p_dv2.dtype.element_ty), mask=m_tv)
-
-        b_gk_exp = exp2(b_g)
-        b_gb = b_gk_exp * b_beta[:, None]
-        b_dgk *= exp2(b_gn)
-        b_dq = b_dq * b_gk_exp * scale
-        b_dk = b_dk * tl.where(m_t[:, None], exp2(b_gn[None, :] - b_g), 0)
-
-        b_kg = b_k * b_gk_exp
-
-        b_dw = -b_dw.to(b_A.dtype)
-        b_dA += tl.dot(b_dw, tl.trans(b_kg.to(b_A.dtype)))
-
-        b_dkgb = tl.dot(b_A, b_dw)
-        b_db += tl.sum(b_dkgb * b_kg, 1)
+            for i_v in range(tl.cdiv(V, BV)):
+                o_v = i_v * BV + tl.arange(0, BV)
+                m_v = o_v < V
+                m_tv = m_t[:, None] & m_v[None, :]
+                p_v_new = v_new + o_t[:, None] * (HV*V) + o_v[None, :]
+                p_do = do + o_t[:, None] * (HV*V) + o_v[None, :]
+                p_dv = dv + o_t[:, None] * (HV*V) + o_v[None, :]
+                # [BT, BV]
+                b_v_new = tl.load(p_v_new, mask=m_tv, other=0.0)
+                b_do = tl.load(p_do, mask=m_tv, other=0.0)
+                b_dvb = tl.load(p_dv, mask=m_tv, other=0.0)
+                if STATE_V_FIRST:
+                    m_h = m_v[:, None] & m_k[None, :]
+                    p_h = h + o_v[:, None] * K + o_k[None, :]
+                    p_dh = dh + o_v[:, None] * K + o_k[None, :]
+                    # [BV, BK]
+                    b_h = tl.load(p_h, mask=m_h, other=0.0)
+                    b_dh = tl.load(p_dh, mask=m_h, other=0.0)
+                    b_dq = tl.dot(b_do, b_h.to(b_do.dtype), b_dq)
+                    b_dkgb = tl.dot(b_dvb.to(b_v_new.dtype), b_h.to(b_v_new.dtype), b_dkgb)
+                    b_dk = tl.dot(b_v_new, b_dh.to(b_v_new.dtype), b_dk)
+                    b_dgk += tl.sum(b_h.to(tl.float32) * b_dh.to(tl.float32), axis=0)
+                else:
+                    m_h = m_k[:, None] & m_v[None, :]
+                    p_h = h + o_k[:, None] * V + o_v[None, :]
+                    p_dh = dh + o_k[:, None] * V + o_v[None, :]
+                    # [BK, BV] -> [BV, BK]
+                    b_h = tl.load(p_h, mask=m_h, other=0.0)
+                    b_dh = tl.load(p_dh, mask=m_h, other=0.0)
+                    b_ht = tl.trans(b_h)
+                    b_dht = tl.trans(b_dh)
+                    b_dq = tl.dot(b_do, b_ht.to(b_do.dtype), b_dq)
+                    b_dkgb = tl.dot(b_dvb.to(b_v_new.dtype), b_ht.to(b_v_new.dtype), b_dkgb)
+                    b_dk = tl.dot(b_v_new, b_dht.to(b_v_new.dtype), b_dk)
+                    b_dgk += tl.sum(b_h.to(tl.float32) * b_dh.to(tl.float32), axis=1)
 
         p_q = q + o_t[:, None] * (H*K) + o_k[None, :]
+        p_k = k + o_t[:, None] * (H*K) + o_k[None, :]
+        p_g = g + o_t[:, None] * (HV*K) + o_k[None, :]
+        p_gn = g + (min(T, i_t * BT + BT) - 1).to(tl.int64) * HV*K + o_k
         b_q = tl.load(p_q, mask=m_tk, other=0.0)
-        b_kdk = b_k * b_dk
-        b_dgk += tl.sum(b_kdk, axis=0)
-        b_dg = b_q * b_dq - b_kdk + m_last[:, None] * b_dgk + b_kg * b_dkgb * b_beta[:, None]
-        b_dk = b_dk + b_dkgb * b_gb
+        b_k = tl.load(p_k, mask=m_tk, other=0.0)
+        b_g = tl.load(p_g, mask=m_tk, other=0.0).to(tl.float32)
+        b_gn = tl.load(p_gn, mask=m_k, other=0.0).to(tl.float32)
 
+        b_gk_exp = exp2(b_g)
+        b_dq = b_dq * b_gk_exp * scale
         p_dq = dq + o_t[:, None] * (HV*K) + o_k[None, :]
-        p_dk = dk + o_t[:, None] * (HV*K) + o_k[None, :]
-        p_dg = dg + o_t[:, None] * (HV*K) + o_k[None, :]
         tl.store(p_dq, b_dq.to(p_dq.dtype.element_ty), mask=m_tk)
-        tl.store(p_dk, b_dk.to(p_dk.dtype.element_ty), mask=m_tk)
+
+        b_dg = b_q * b_dq
+        b_dk = b_dk * tl.where(m_t[:, None], exp2(b_gn[None, :] - b_g), 0.0)
+        b_kdk = b_k * b_dk
+        b_dgk = b_dgk * exp2(b_gn) + tl.sum(b_kdk, axis=0)
+        b_dg = b_dg - b_kdk + m_last[:, None] * b_dgk
+
+        b_kg = b_k * b_gk_exp
+        b_db -= tl.sum(b_dkgb * b_kg, 1)
+        b_dg = b_dg - b_kg * b_dkgb * b_beta[:, None]
+        p_dg = dg + o_t[:, None] * (HV*K) + o_k[None, :]
         tl.store(p_dg, b_dg.to(p_dg.dtype.element_ty), mask=m_tk)
 
-    m_A = (o_t[:, None] > o_t[None, :]) & (m_t[:, None] & m_t)
-    b_dA = tl.where(m_A, b_dA * b_beta[None, :], 0)
-    b_dA = tl.dot(b_dA.to(b_A.dtype), b_A)
-    b_dA = tl.dot(b_A, b_dA.to(b_A.dtype))
-    b_dA = tl.where(m_A, -b_dA, 0)
+        b_dk = b_dk - b_dkgb * (b_gk_exp * b_beta[:, None])
+        p_dk = dk + o_t[:, None] * (HV*K) + o_k[None, :]
+        tl.store(p_dk, b_dk.to(p_dk.dtype.element_ty), mask=m_tk)
 
-    m_dA = m_t[:, None] & (o_A[None, :] < BT)
-    p_dA = dA + o_t[:, None] * (HV * BT) + o_A[None, :]
     p_db = db + o_t * HV
-    tl.store(p_dA, b_dA.to(p_dA.dtype.element_ty), mask=m_dA)
     tl.store(p_db, b_db.to(p_db.dtype.element_ty), mask=m_t)
+
 
 
 def chunk_kda_bwd_dAv(

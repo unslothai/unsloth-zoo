@@ -46,6 +46,11 @@ import types
 
 # fp32 bounds assume IEEE fp32 matmuls; mlx reads this once, and its own test suite disables TF32 the same way.
 os.environ["MLX_ENABLE_TF32"] = "0"
+# A test worker runs thousands of unrelated workloads in one process. glibc heap reuse (fit_cpu_allocator, set by
+# install_cpu_training_defaults and on `import unsloth` on CPU) never trims or mmaps, so every size a test ever
+# freed stays resident and the worker grows far past any one test's peak: 11.9 GB against 3.5 GB over this suite,
+# which runs a 16 GB CI runner out of memory. tests/test_cpu_heap_reuse.py checks the allocator in subprocesses.
+os.environ.setdefault("UNSLOTH_CPU_HEAP_REUSE", "0")
 
 
 def _has_real_accelerator() -> bool:
@@ -184,6 +189,8 @@ def _patch_torch_cuda_for_import() -> None:
             total_memory = 80 * 1024 ** 3
             multi_processor_count = 108
             name = "stub"
+            # Inductor's cache key reads gcnArchName whenever torch.version.cuda is None (CPU wheels included).
+            gcnArchName = "stub"
         torch.cuda.get_device_properties = lambda *a, **k: _StubDeviceProps()  # type: ignore[assignment]
     except Exception:
         pass
@@ -237,8 +244,7 @@ def _apply_upstream_import_fixes_for_tests() -> None:
 _apply_upstream_import_fixes_for_tests()
 
 
-# Isolate Xet health state: the ladder persists per-machine verdicts beside the HF cache, so simulated failures would
-# demote the real machine and later tests would start on HTTP.
+# Xet verdicts persist beside HF cache; fake failures would demote the real machine to HTTP.
 
 import pytest as _pytest
 
@@ -264,8 +270,7 @@ def _isolate_xet_health_state(tmp_path_factory, monkeypatch):
 import os as _os
 
 _HIDDEN_STATES_FLAG = "UNSLOTH_RETURN_HIDDEN_STATES"
-# Library code writes these process-wide (get_transformers_model_type records UNSLOTH_MODEL_NAME), and later tests
-# read them: the Gemma 3 patches skip or repatch by model name, and subprocess tests inherit the environment.
+# Library code sets these process-wide; Gemma 3 patches and subprocess tests read them later.
 _RESTORED_ENV = (_HIDDEN_STATES_FLAG, "UNSLOTH_MODEL_NAME")
 
 
@@ -280,20 +285,84 @@ def _restore_hidden_states_flag():
             _os.environ[name] = value
 
 
+# TrainingArguments(bf16=True) exports ACCELERATE_MIXED_PRECISION process-wide; reset it per test or later fp32 trainers get autocast.
+_SESSION_ACCELERATE_ENV = {k: v for k, v in _os.environ.items() if k.startswith("ACCELERATE_")}
+
+
+def _reset_accelerate_env():
+    for key in [k for k in _os.environ if k.startswith("ACCELERATE_")]:
+        del _os.environ[key]
+    _os.environ.update(_SESSION_ACCELERATE_ENV)
+
+
+@_pytest.fixture(autouse = True)
+def _isolate_accelerate_env():
+    _reset_accelerate_env()
+    yield
+    _reset_accelerate_env()
+
+
+@_pytest.fixture(autouse = True)
+def _isolate_model_marker_requirement():
+    """import unsloth (GPU backend) calls require_model_marker(), which makes the fused forward and the mask patch
+    skip every model not passed to mark_model (#2768). One test importing unsloth would leave that on for its xdist
+    worker, and later tests on plain models would silently take the stock path. Each test starts with zoo's own
+    default (off) and gets back whatever it found."""
+    marker = sys.modules.get("unsloth_zoo.model_marker")
+    if marker is None:
+        try:
+            from unsloth_zoo import model_marker as marker
+        except Exception:
+            yield
+            return
+    before = marker.model_marker_required()
+    marker.require_model_marker(False)
+    yield
+    marker.require_model_marker(before)
+
+
 _MOE_UTILS = "unsloth_zoo.temporary_patches.moe_utils"
 
 
 @_pytest.fixture(autouse = True)
 def _restore_selected_moe_backend():
-    """select_moe_backend() caches its pick for the process. A test that forces UNSLOTH_MOE_BACKEND=grouped_mm or
-    spoofs a CUDA card hands that pick to later tests on the same worker, and on a CPU runner their MoE forward then
-    raises 'torch._grouped_mm is not supported'."""
+    """Cached per process, so forcing UNSLOTH_MOE_BACKEND or CUDA spoofing leaks to CPU tests."""
     module = sys.modules.get(_MOE_UTILS)
     before = getattr(module, "_SELECTED_MOE_BACKEND", None)
     yield
     module = sys.modules.get(_MOE_UTILS)
     if module is not None and hasattr(module, "_SELECTED_MOE_BACKEND"):
         module._SELECTED_MOE_BACKEND = before
+
+
+_PATCH_UTILS = "unsloth_zoo.temporary_patches.utils"
+# Per-step state: a checkpointed compiled forward + backward with no optimizer step after it (most model tests) leaves
+# the packed marker set and its labels compiled-ok / pending eager, as it should mid-step. Nothing ends that step in a
+# test, so on the same xdist worker a later eager-fallback test saw a live compiled pack (_give_up re-raised instead of
+# falling back) or applied the previous test's pending latches.
+_STEP_MARKERS = ("_PACKED_COMPILED_IN_CHECKPOINT", "_RAISED_INSIDE_CHECKPOINT")
+_STEP_LABEL_SETS = ("_COMPILED_OK_LABELS", "_PENDING_EAGER_LABELS")
+
+
+def _end_the_step():
+    module = sys.modules.get(_PATCH_UTILS)
+    if module is None:
+        return
+    for name in _STEP_MARKERS:
+        if hasattr(module, name):
+            setattr(module, name, False)
+    for name in _STEP_LABEL_SETS:
+        labels = getattr(module, name, None)
+        if isinstance(labels, set):
+            labels.clear()
+
+
+@_pytest.fixture(autouse = True)
+def _each_test_starts_a_new_step():
+    """Each test starts at a step boundary, as apply_pending_eager_fallbacks() leaves it, and ends its own step."""
+    _end_the_step()
+    yield
+    _end_the_step()
 
 
 # UNSLOTH_COMPILE_DISABLE only stops torch.compile, but since PR/issue 1866 fused losses and maybe_compile honour it
@@ -314,6 +383,16 @@ _COMPILE_SWITCH_MODULES = (
 
 
 @_pytest.fixture
+def triton_moe_on_cpu(monkeypatch):
+    """Let forward_triton_grouped_gemm take its Triton branch with CPU tensors. Tests that fake the grouped-GEMM kernels
+    (or stop at the autotune step) check that branch's own logic on CPU CI; without this the device gate (#2864) sends
+    CPU tensors to the eager loop and they test something else, or nothing."""
+    from unsloth_zoo.temporary_patches import moe_utils
+
+    monkeypatch.setattr(moe_utils, "_triton_moe_tensors_on_gpu", lambda module, hidden_states: True)
+
+
+@_pytest.fixture
 def compile_enabled(monkeypatch):
     _enable_compile(monkeypatch)
 
@@ -322,8 +401,7 @@ def _enable_compile(monkeypatch):
     import importlib
     import sys
 
-    # Import first under the caller's environment: a module first imported after the switch is cleared would freeze its
-    # flags compile-on, and monkeypatch would restore those values.
+    # Import modules first: if imported after the switch is cleared, flags freeze compile-on.
     for name in _COMPILE_SWITCH_MODULES:
         importlib.import_module(name)
     monkeypatch.delenv("UNSLOTH_COMPILE_DISABLE", raising = False)
@@ -333,11 +411,18 @@ def _enable_compile(monkeypatch):
         for flag, enabled in _COMPILE_SWITCH_FLAGS.items():
             if isinstance(getattr(module, flag, None), bool):
                 monkeypatch.setattr(module, flag, enabled)
+    # common picks its compile wrappers once at import: under the switch they are frozen as noop.
+    import functools
+    common = sys.modules["unsloth_zoo.temporary_patches.common"]
+    if common._torch_compile is common.noop:
+        options = common.torch_compile_options
+        monkeypatch.setattr(common, "torch_compile", functools.partial(common._compile_or_fall_back, options = options))
+        monkeypatch.setattr(common, "_raw_torch_compile", functools.partial(common.torch.compile, options = options))
+        monkeypatch.setattr(common, "_torch_compile", functools.partial(common._compile_or_fall_back))
 
 
-# A sys.modules swap left unrestored breaks later imports in the same process (test_vllm_to_hf_conversion's
-# bitsandbytes.functional stub broke QuantState under -n 4); the check watches only names swapped, since reloads are
-# legitimate; fix with monkeypatch.setitem.
+# A sys.modules swap left unrestored breaks later imports (bitsandbytes.functional stub, -n 4); only
+# swapped names are checked, since reloads are legitimate; use monkeypatch.setitem.
 _GUARDED_MODULES = ("bitsandbytes", "bitsandbytes.functional", "bitsandbytes.nn")
 
 # Top-level moe_utils resolves only via a compile-cache dir on sys.path; flagged only from pytest temp dirs, since a
@@ -351,8 +436,7 @@ def _is_from_pytest_tmp(mod):
     path = getattr(mod, "__file__", None)
     if not path:
         return False
-    # Match the pytest-of-<user> path element tmp_path_factory always creates, not the basetemp config: --basetemp
-    # overrides it, xdist gives each worker its own, and stale entries can outlive the fixture.
+    # Match the pytest-of-<user> element tmp_path_factory makes, not the --basetemp config.
     return any(
         part.startswith("pytest-of-") for part in pathlib.Path(path).parts
     )
@@ -365,9 +449,8 @@ def _is_module_stub(mod):
 
 
 def _is_unsloth_stub(mod):
-    """unsloth_zoo's bitsandbytes stub (stubs/bitsandbytes_stub.py, used where no wheel exists) is process-wide and
-    deliberate, so the first test importing bitsandbytes.nn is not a polluter; all stub modules carry
-    IS_UNSLOTH_STUB, finder-minted ones included."""
+    """unsloth_zoo's bitsandbytes stub (stubs/bitsandbytes_stub.py) is process-wide by design, so it
+    is not a leak; all stub modules carry IS_UNSLOTH_STUB, finder-minted ones included."""
     return bool(getattr(mod, "IS_UNSLOTH_STUB", False))
 
 
@@ -378,14 +461,53 @@ def pytest_runtest_setup(item):
         n: _sys.modules.get(n)
         for n in _GUARDED_MODULES + _GUARDED_BARE_MODULES
     })
+    setattr(item, _CHECKPOINT_SNAPSHOT_KEY, _checkpoint_snapshot())
+
+
+# patch_unsloth_*_gradient_checkpointing swap process-wide; each test restores its checkpoint.
+_CHECKPOINT_SNAPSHOT_KEY = "_unsloth_checkpoint_snapshot"
+_CHECKPOINT_ATTRS = (
+    "checkpoint", "CheckpointFunction", "_old_checkpoint", "_old_CheckpointFunction", "_unsloth_pristine_checkpoint",
+)
+
+
+def _checkpoint_snapshot():
+    import sys as _sys
+
+    ckpt = _sys.modules.get("torch.utils.checkpoint")
+    modeling_utils = _sys.modules.get("transformers.modeling_utils")
+    return (
+        {n: getattr(ckpt, n, _MISSING) for n in _CHECKPOINT_ATTRS} if ckpt is not None else None,
+        getattr(modeling_utils, "checkpoint", _MISSING) if modeling_utils is not None else _MISSING,
+    )
+
+
+def _restore_checkpoint(snapshot):
+    import sys as _sys
+
+    before, before_mu = snapshot
+    ckpt = _sys.modules.get("torch.utils.checkpoint")
+    if before is not None and ckpt is not None:
+        for name, value in before.items():
+            if value is _MISSING:
+                if hasattr(ckpt, name):
+                    delattr(ckpt, name)
+            elif getattr(ckpt, name, _MISSING) is not value:
+                setattr(ckpt, name, value)
+    modeling_utils = _sys.modules.get("transformers.modeling_utils")
+    if before_mu is not _MISSING and modeling_utils is not None and getattr(modeling_utils, "checkpoint", None) is not before_mu:
+        modeling_utils.checkpoint = before_mu
 
 
 @_pytest.hookimpl(trylast = True)
 def pytest_runtest_teardown(item, nextitem):
-    """Leak check runs as a trylast teardown hook, not an autouse fixture: fixtures tear down in reverse setup order, so
-    a fixture check ran before monkeypatch restored sys.modules and flagged correct tests."""
+    """Trylast hook, not a fixture: teardown runs after monkeypatch restores sys.modules."""
     import sys as _sys
 
+    # After every fixture, including monkeypatch, has finalized, so its own undo of these attributes is not disturbed.
+    snapshot = getattr(item, _CHECKPOINT_SNAPSHOT_KEY, None)
+    if snapshot is not None:
+        _restore_checkpoint(snapshot)
     before = getattr(item, _MODULE_SNAPSHOT_KEY, None)
     if before is None:
         return
@@ -395,14 +517,12 @@ def pytest_runtest_teardown(item, nextitem):
         if now is was:
             continue
         if name in _GUARDED_BARE_MODULES:
-            # See _GUARDED_BARE_MODULES: for these the import itself can be the swap, so the exemption below does not
-            # apply; narrowed to copies that go stale and mislead later tests.
+            # The import may itself be the swap; no exemption, flag only stale copies.
             if _is_from_pytest_tmp(now):
                 leaked.append(name)
             continue
         if was is None and (not _is_module_stub(now) or _is_unsloth_stub(now)):
-            # Nothing was there before and the test imported the real package or the zoo's bitsandbytes stub; that is an
-            # import, not a swap, and flagging it would fail every test touching it.
+            # Nothing was there before: an import of the real package or zoo stub, not a swap.
             continue
         leaked.append(name)
     if leaked:
@@ -420,9 +540,8 @@ def pytest_runtest_teardown(item, nextitem):
         )
 
 
-# With real mlx installed, it and the torch-backed shim would share sys.modules, making results depend on collection
-# order (unslothai/unsloth PR/issue 8138); each module runs under its own mlx modules, restored afterwards; inert
-# without real mlx.
+# Real mlx would share sys.modules with the torch shim, so results depend on collection order
+# (unslothai/unsloth PR/issue 8138); each module gets its own mlx modules; inert without real mlx.
 _PLATFORM_ATTRS = ("system", "machine", "_orig_system_for_mlx_shim", "_orig_machine_for_mlx_shim")
 _MISSING = object()
 
@@ -556,3 +675,10 @@ class _MlxModuleWorlds:
 def pytest_configure(config):
     if importlib.util.find_spec("mlx") is not None:
         config.pluginmanager.register(_MlxModuleWorlds(), "unsloth-mlx-module-worlds")
+
+
+@_pytest.fixture(autouse = True)
+def _cpu_backend_compiles_only_when_asked(monkeypatch):
+    """Tests turn CPU compile off unless set: a build per test would dominate the suite."""
+    if "UNSLOTH_CPU_COMPILE" not in _os.environ:
+        monkeypatch.setenv("UNSLOTH_CPU_COMPILE", "0")

@@ -988,8 +988,7 @@ def test_mlx_trainer_distributed_state_uses_cached_group(monkeypatch):
     }
 
 
-@pytest.mark.parametrize("accepts_backend", [True, False])
-def test_mlx_trainer_distributed_state_selects_jaccl_backend(monkeypatch, accepts_backend):
+def test_mlx_trainer_distributed_state_selects_jaccl_backend(monkeypatch):
     import unsloth_zoo.mlx.trainer as trainer_mod
 
     class FakeWorld:
@@ -999,8 +998,6 @@ def test_mlx_trainer_distributed_state_selects_jaccl_backend(monkeypatch, accept
     calls = []
     def fake_init(**kwargs):
         calls.append(kwargs)
-        if kwargs and not accepts_backend:
-            raise TypeError("init() got an unexpected keyword argument 'backend'")
         return FakeWorld()
 
     monkeypatch.setenv("MLX_JACCL_COORDINATOR", "127.0.0.1:12345")
@@ -1011,10 +1008,7 @@ def test_mlx_trainer_distributed_state_selects_jaccl_backend(monkeypatch, accept
     assert trainer.distributed_world is trainer.distributed_world
     assert trainer.distributed_rank == 1
     assert trainer.distributed_world_size == 2
-    if accepts_backend:
-        assert calls == [{"backend": "jaccl"}]
-    else:
-        assert calls == [{"backend": "jaccl"}, {}]
+    assert calls == [{"backend": "jaccl"}]
 
 
 def test_distributed_text_batches_use_tokenizer_pad_without_global_rng():
@@ -3458,6 +3452,15 @@ def test_hadamard_packed_qwen3_5_trains_through_the_qwen3_5_compile_and_position
     assert "prism_hadamard_qwen35" in _VLM_QWEN_POSITION_MODEL_TYPES
 
 
+def test_mlx_vlm_qwen4_families_are_registered_for_compiled_training_and_qwen_positions():
+    import unsloth_zoo.mlx.compile as mc
+    from unsloth_zoo.mlx.utils import _VLM_QWEN_FRAME_SPLIT_MODEL_TYPES, _VLM_QWEN_POSITION_MODEL_TYPES
+    qwen4 = {"qwen4_exp", "qwen4", "qwen4_text", "qwen4_moe_text"}
+    assert qwen4 <= mc._VERIFIED_TRAINING_ARCHES
+    bundle = next(b for b in mc.list_compile_pattern_bundles() if b.name == "qwen4_exp_ngram_compile")
+    assert {arch for arch in qwen4 | {"qwen4_moe", "qwen3_5"} if bundle.matcher(arch, None)} == {"qwen4_exp", "qwen4_moe_text"}
+    assert {"qwen4", "qwen4_moe"} <= _VLM_QWEN_POSITION_MODEL_TYPES & _VLM_QWEN_FRAME_SPLIT_MODEL_TYPES
+
 def test_qwen3_visual_window_preserves_batched_row_ownership():
     import mlx.core as mx
     import unsloth_zoo.mlx.compile as mc
@@ -3528,12 +3531,6 @@ def test_qwen3_visual_window_preserves_batched_row_ownership():
     )
     assert window_masks.tolist() == [[1, 1], [0, 1]]
     assert window_embeds[0].tolist() == [[10], [11], [21]]
-
-    def drops_deepstack(self):
-        deepstack_visual_embeds = mx.eval([])
-        return deepstack_visual_embeds
-
-    assert mc._qwen3_drops_deepstack_after_eval(drops_deepstack)
 
     language_calls = []
 
@@ -3662,14 +3659,8 @@ def test_qwen_video_tensor_adapter_is_exact_and_composable():
         if pixel_values is None:
             return grid_thw, mask, mx.eval([])
 
-    staged = mc._qwen3_batch_embedding_adapter(
-        staged_legacy, replace_visual_inference=True
-    )
+    staged = mc._qwen3_batch_embedding_adapter(staged_legacy)
     assert mc._qwen_video_tensor_adapter(staged) is not staged
-    replacing = mc._qwen3_batch_embedding_adapter(
-        staged_legacy, fixed, replace_visual_inference=True
-    )
-    assert mc._qwen_video_tensor_adapter(replacing) is replacing
 
 
 def test_qwen_installers_bind_exact_release_owners(monkeypatch):
@@ -3790,37 +3781,6 @@ def test_vlm_compile_patches_preserve_current_upstream_contracts(monkeypatch):
     assert mc._gemma3n_cache_offset([types.SimpleNamespace(offset=mx.array([650, 700]), _idx=188)]) == 700
 
 
-def test_legacy_llava_prefill_adapter_is_signature_gated(monkeypatch):
-    import unsloth_zoo.mlx.compile as mc
-
-    calls = []
-
-    def strict(self, inputs, cache=None):
-        calls.append((inputs, cache))
-        return "strict"
-
-    class LegacyLanguage:
-        __call__ = strict
-
-    module = types.SimpleNamespace(LanguageModel=LegacyLanguage)
-    monkeypatch.setattr(mc.importlib, "import_module", lambda name: module)
-    mc._install_legacy_llava_prefill_patch()
-    inputs = object()
-    assert LegacyLanguage()(inputs, cache="cache", n_to_process=4) == "strict"
-    assert calls == [(inputs, "cache")]
-    assert LegacyLanguage.__call__.__wrapped__ is strict
-    assert mc._legacy_vlm_prefill_kwargs_adapter(LegacyLanguage.__call__) is LegacyLanguage.__call__
-    def explicit(self, inputs, n_to_process=None):
-        return n_to_process
-
-    @mc.wraps(strict)
-    def permissive(self, *args, **kwargs):
-        return kwargs
-    assert mc._legacy_vlm_prefill_kwargs_adapter(explicit) is explicit
-    assert mc._legacy_vlm_prefill_kwargs_adapter(permissive) is permissive
-    monkeypatch.setattr(mc.importlib, "import_module", lambda name: (_ for _ in ()).throw(RuntimeError))
-    mc._install_legacy_llava_prefill_patch()
-
 def test_quantized_cce_uses_layer_mode_and_affine_bias_guard():
     import inspect
     import unsloth_zoo.mlx.utils as mlx_utils
@@ -3899,11 +3859,6 @@ def test_gemma4_unified_installer_survives_an_mlx_vlm_without_it(monkeypatch):
 
     monkeypatch.setattr(mc, "_PATCHED_ARCHES", set())
     monkeypatch.setattr(mc, "_try_import_module", lambda name: None)
-    mc._install_gemma4_unified_compile_patches()
-    assert "gemma4_unified" not in mc._PATCHED_ARCHES
-
-    module = types.SimpleNamespace(Model=type("Model", (), {}), _compact_prefix_rows=None)
-    monkeypatch.setattr(mc, "_try_import_module", lambda name: module)
     mc._install_gemma4_unified_compile_patches()
     assert "gemma4_unified" not in mc._PATCHED_ARCHES
 

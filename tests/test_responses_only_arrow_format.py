@@ -38,6 +38,15 @@ NO_RESPONSE = [USER_ID, 10, 11, 12]
 MIXED = [list(ROW), NO_RESPONSE, list(ROW), NO_RESPONSE, list(ROW)]
 
 
+@pytest.fixture(autouse = True)
+def _fixed_memory(monkeypatch):
+    """The tests compare every Unsloth line of two runs. Worker sizing reads free RAM and warns once per process when
+    it is short (`tokenizing in-process`), so on a tight runner only the first run printed it. Pin the reading."""
+    from unsloth_zoo import dataset_num_proc
+
+    monkeypatch.setattr(dataset_num_proc, "_available_memory_gb", lambda: 64.0)
+
+
 def _rows(rows):
     return Dataset.from_dict({
         "input_ids": rows,

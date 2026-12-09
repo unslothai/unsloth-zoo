@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import inspect
+import types
 import re
 import warnings
 
@@ -805,6 +806,33 @@ def test_vlm_gemma4_images_reach_the_processor_unshrunk():
     assert _resolve_vlm_image_size(None, {"vision_config": {}}, sized) == 448
 
 
+def test_vlm_image_size_skips_encoder_tile_size():
+    from types import SimpleNamespace
+
+    from unsloth_zoo.mlx.utils import _resolve_vlm_image_size
+
+    inkling2_cfg = {"vision_config": {"native_patch_size": 20, "adapter_merge_size": 2}}
+    inkling2_proc = SimpleNamespace(image_processor=SimpleNamespace(size={"height": 40, "width": 40}))
+    assert _resolve_vlm_image_size(None, inkling2_cfg, inkling2_proc) == 512
+    sub_tile_proc = SimpleNamespace(image_processor=SimpleNamespace(size={"height": 20, "width": 20}))
+    assert _resolve_vlm_image_size(None, inkling2_cfg, sub_tile_proc) == 512
+
+    inkling1_cfg = SimpleNamespace(vision_config=SimpleNamespace(patch_size=40))
+    inkling1_proc = SimpleNamespace(
+        image_processor=SimpleNamespace(size={"height": 40, "width": 40}, patch_size=40)
+    )
+    assert _resolve_vlm_image_size(None, inkling1_cfg, inkling1_proc) == 512
+
+    ip_only_proc = SimpleNamespace(image_processor=SimpleNamespace(size=40, patch_size=40))
+    assert _resolve_vlm_image_size(None, {"vision_config": {}}, ip_only_proc) == 512
+
+    small_cfg = {"vision_config": {"patch_size": 14, "spatial_merge_size": 2}}
+    tile_merged_proc = SimpleNamespace(image_processor=SimpleNamespace(size={"height": 28, "width": 28}))
+    assert _resolve_vlm_image_size(None, small_cfg, tile_merged_proc) == 512
+    small_proc = SimpleNamespace(image_processor=SimpleNamespace(size={"height": 224, "width": 224}))
+    assert _resolve_vlm_image_size(None, small_cfg, small_proc) == 224
+
+
 def test_vlm_processor_inputs_retries_duplicate_add_special_tokens():
     from unsloth_zoo.mlx.utils import _processor_vlm_inputs
 
@@ -943,6 +971,103 @@ def test_deepseek_ocr_loader_patches_removed_llama_flash_attention(monkeypatch):
 
     assert llama_module.LlamaFlashAttention2 is llama_module.LlamaAttention
     assert import_utils.is_torch_fx_available() is False
+
+
+def test_deepseek_ocr_loader_patch_tolerates_torch_free_transformers(monkeypatch):
+    import sys
+    import types
+
+    from unsloth_zoo.mlx.loader import _patch_deepseek_ocr_transformers_import_compat
+
+    class TorchFreeLlama(types.ModuleType):
+        def __getattr__(self, name):
+            raise ImportError(f"{name} requires the PyTorch library")
+
+    package = types.ModuleType("transformers.models.llama")
+    package.modeling_llama = TorchFreeLlama("transformers.models.llama.modeling_llama")
+    monkeypatch.setitem(sys.modules, "transformers.models.llama", package)
+    import transformers.utils.import_utils as import_utils
+    monkeypatch.delattr(import_utils, "is_torch_fx_available", raising=False)
+
+    _patch_deepseek_ocr_transformers_import_compat("deepseek_vl_v2")
+
+    assert import_utils.is_torch_fx_available() is False
+
+
+def test_mlx_vlm_loads_install_the_torch_free_image_processor_lookup():
+    from unsloth_zoo.mlx import loader
+
+    source = inspect.getsource(loader.FastMLXModel.from_pretrained)
+    patch = source.index("_patch_torch_free_image_processor_lookup()")
+    assert patch < source.index("if want_runtime_quant:\n                print(")
+
+
+def test_torch_free_image_processor_lookup_resolves_mis_tagged_pil_class(monkeypatch):
+    import sys
+    import types
+
+    from transformers.models.auto import image_processing_auto
+    from transformers.utils.import_utils import DummyObject
+
+    from unsloth_zoo.mlx.loader import _patch_torch_free_image_processor_lookup
+
+    class Placeholder(metaclass=DummyObject):
+        _backends = ["torch", "torchvision"]
+
+    pil_class = type("FakeVlmImageProcessorPil", (), {})
+    kept = type("KeptImageProcessorPil", (), {})
+    package = types.ModuleType("transformers.models.fakevlm")
+    package._class_to_module = {"FakeVlmImageProcessorPil": "image_processing_pil_fakevlm"}
+    submodule = types.ModuleType("transformers.models.fakevlm.image_processing_pil_fakevlm")
+    submodule.FakeVlmImageProcessorPil = pil_class
+    monkeypatch.setitem(sys.modules, package.__name__, package)
+    monkeypatch.setitem(sys.modules, submodule.__name__, submodule)
+    monkeypatch.setitem(
+        vars(image_processing_auto)["IMAGE_PROCESSOR_MAPPING_NAMES"],
+        "fakevlm",
+        {"torchvision": "FakeVlmImageProcessor", "pil": "FakeVlmImageProcessorPil"},
+    )
+    # Transformers 4 shape: a (slow, fast) tuple, which the lookup must step over.
+    monkeypatch.setitem(
+        vars(image_processing_auto)["IMAGE_PROCESSOR_MAPPING_NAMES"],
+        "oldvlm",
+        ("OldVlmImageProcessor", "OldVlmImageProcessorFast"),
+    )
+    resolved = {"FakeVlmImageProcessorPil": Placeholder, "FakeVlmImageProcessor": Placeholder, "KeptImageProcessorPil": kept}
+    monkeypatch.setattr(image_processing_auto, "get_image_processor_class_from_name", resolved.get)
+
+    _patch_torch_free_image_processor_lookup()
+    lookup = image_processing_auto.get_image_processor_class_from_name
+    _patch_torch_free_image_processor_lookup()
+
+    assert image_processing_auto.get_image_processor_class_from_name is lookup
+    assert lookup("FakeVlmImageProcessorPil") is pil_class
+    assert lookup("FakeVlmImageProcessor") is Placeholder
+    assert lookup("KeptImageProcessorPil") is kept
+    assert lookup("Missing") is None
+
+
+def test_torch_free_image_processor_lookup_ignores_lazy_placeholder_attribute(monkeypatch):
+    import transformers.models.auto as auto_package
+    from transformers.models.auto import image_processing_auto
+    from transformers.utils.import_utils import DummyObject
+
+    from unsloth_zoo.mlx.loader import _patch_torch_free_image_processor_lookup
+
+    # Torch-free, the package attribute is a placeholder until the real submodule is imported.
+    class Placeholder(metaclass=DummyObject):
+        _backends = ["torch", "torchvision"]
+
+    monkeypatch.setattr(auto_package, "image_processing_auto", Placeholder)
+    monkeypatch.setattr(
+        image_processing_auto,
+        "get_image_processor_class_from_name",
+        image_processing_auto.get_image_processor_class_from_name,
+    )
+
+    _patch_torch_free_image_processor_lookup()
+
+    assert image_processing_auto.get_image_processor_class_from_name._unsloth_torch_free
 
 
 def test_deepseek_rendering_repairs_missing_image_token():
@@ -1312,11 +1437,191 @@ def test_released_vision_keeps_audio_and_refuses_a_whole_save():
     with pytest.raises(ValueError, match="drop_vision_weights"):
         utils.save_merged_model(model, None, "unused")
     with pytest.raises(ValueError, match="drop_vision_weights"):
-        utils.save_lora_adapters(model, "unused")
-    with pytest.raises(ValueError, match="drop_vision_weights"):
-        loader._mlx_save_pretrained_merged(model, "unused")
+        loader._mlx_save_pretrained_merged(model, "unused", types.SimpleNamespace())
     with pytest.raises(ValueError, match="drop_vision_weights"):
         loader._mlx_save_pretrained_gguf(model, "unused")
+    model._unsloth_full_finetuning = True
+    with pytest.raises(ValueError, match="drop_vision_weights"):
+        loader.FastMLXModel.get_peft_model(model)
+
+
+@pytest.mark.parametrize("flag", ["train_vision", "finetune_vision_layers", "train_projector"])
+def test_released_vision_refuses_vision_lora(flag):
+    from unsloth_zoo.mlx import loader
+
+    model = _ToyVLM()
+    assert loader.release_vision_weights(model) > 0
+    with pytest.raises(ValueError, match=f"{flag}=True.*drop_vision_weights"):
+        loader.FastMLXModel.get_peft_model(model, **{flag: True})
+
+
+def test_released_vision_adapter_keeps_the_full_base_quantization_map():
+    from unsloth_zoo.mlx import loader, utils
+
+    def quantized_vlm():
+        model = _ToyVLM()
+        model.language_model = nn.QuantizedEmbedding(16, 64, group_size=64, bits=4)
+        model.vision_tower[1] = nn.QuantizedLinear(64, 64, group_size=64, bits=8)
+        return model
+
+    kept, dropped = quantized_vlm(), quantized_vlm()
+    packed = {"vision_tower.0": {"bits": 8, "group_size": 32, "mode": "mxfp8"}}
+    kept._config = {"quantization": packed}
+    dropped._unsloth_packed_quantization = packed
+    assert loader.release_vision_weights(dropped) > 0
+    kept_map = utils._enrich_mlx_adapter_config(kept, {})["base_resolved_quantization_map"]
+    saved = utils._enrich_mlx_adapter_config(dropped, {})
+    assert saved["base_resolved_quantization_map"] == kept_map
+    assert kept_map["vision_tower.1"]["bits"] == 8 and kept_map["vision_tower.0"]["mode"] == "mxfp8"
+    for base in (kept, dropped):
+        loader._validate_mlx_adapter_base(base, saved)
+    loader._validate_mlx_adapter_base(dropped, {"base_resolved_quantization_map": kept_map})
+
+
+def test_released_vision_saves_lora_adapters(tmp_path):
+    import json
+    from mlx_lm.tuner.lora import LoRALinear
+    from unsloth_zoo.mlx import loader, utils
+
+    model = _ToyVLM()
+    assert loader.release_vision_weights(model) > 0
+    model.head = LoRALinear.from_base(nn.Linear(7, 7), r=2)
+    utils.save_lora_adapters(model, tmp_path, adapter_config={"fine_tune_type": "lora"})
+    assert "head.lora_a" in mx.load(str(tmp_path / "adapters.safetensors"))
+    assert json.loads((tmp_path / "adapter_config.json").read_text())["fine_tune_type"] == "lora"
+    tokenizer = types.SimpleNamespace(save_pretrained=lambda path: None)
+    loader._mlx_save_pretrained_merged(model, tmp_path / "via_merged", tokenizer, save_method="lora")
+    assert (tmp_path / "via_merged" / "adapters.safetensors").exists()
+
+
+@pytest.mark.parametrize("state", ["vision LoRA", "frozen reloaded projector", "trained projector"])
+def test_released_adapter_state_refuses_an_adapter_save(tmp_path, state):
+    from mlx_lm.tuner.lora import LoRALinear
+    from unsloth_zoo.mlx import loader, utils
+
+    model = _ToyVLM()
+    if state == "vision LoRA":
+        model.vision_tower[0] = LoRALinear.from_base(model.vision_tower[0], r=2)
+    elif state == "frozen reloaded projector":
+        model._unsloth_reloaded_parameter_keys = {"multi_modal_projector.weight"}
+        model.freeze()
+    else:
+        from mlx_lm.tuner.lora import LoRAEmbedding
+
+        model.language_model = LoRAEmbedding.from_base(model.language_model, r=2)
+        model.freeze()
+        model.unfreeze(keys=["lora_a", "lora_b"], strict=False)
+        model.multi_modal_projector.unfreeze()
+    assert loader.release_vision_weights(model) > 0
+    model.head = LoRALinear.from_base(nn.Linear(7, 7), r=2)
+    for save in (utils.save_lora_adapters, utils.save_trainable_adapters):
+        with pytest.raises(ValueError, match="adapter state trained on them"):
+            save(model, tmp_path)
+
+
+_DETACHED_QUANT_OVERRIDES = {
+    "none": None,
+    "selects": lambda path, module: path.endswith("1"),
+    "dict": lambda path, module: {"bits": 8, "mode": "mxfp8"} if path.endswith("2") else True,
+    "input, no width": lambda path, module: {"mode": "nvfp4", "quantize_input": True} if path.endswith("0") else True,
+    "input, width": lambda path, module: (
+        {"mode": "nvfp4", "bits": 4, "group_size": 16, "quantize_input": True} if path.endswith("0") else True
+    ),
+}
+
+
+@pytest.mark.parametrize("mode", ["affine", "nf4_dense"])
+@pytest.mark.parametrize("override", list(_DETACHED_QUANT_OVERRIDES))
+def test_detached_quantization_record_matches_a_kept_load(mode, override):
+    from unsloth_zoo.mlx import loader
+
+    def build():
+        model = _ToyVLM()
+        model.tts = nn.Sequential(
+            nn.Linear(128, 128, bias=False), nn.Linear(64, 64), nn.Linear(256, 64, bias=False),
+            nn.Linear(48, 64), nn.LayerNorm(64),
+        )
+        return model
+
+    spec = loader._MLXQuantizationSpec(enabled=True, bits=2 if mode == "nf4_dense" else 4, group_size=64, mode=mode)
+    predicate = _DETACHED_QUANT_OVERRIDES[override]
+    kept, dropped = build(), build()
+    kept, _ = loader._apply_mlx_quantization(kept, {}, spec, is_vlm=True, user_predicate=predicate)
+    kept_map = {
+        path: entry for path, entry in loader._effective_mlx_quantization_map(kept).items() if path.startswith("tts")
+    }
+    detached = loader._detach_vision_modules(dropped)
+    mx.random.seed(0)
+    loader._record_detached_quantization(dropped, detached, spec, predicate)
+    drawn = mx.random.uniform(shape=(2,))
+    mx.random.seed(0)
+    assert mx.array_equal(drawn, mx.random.uniform(shape=(2,))).item()
+    assert [type(layer) for layer in detached["tts"].layers] == [type(layer) for layer in build().tts.layers]
+    assert loader._settle_detached_vision(dropped, detached) > 0
+    assert kept_map
+    assert dropped._unsloth_released_quantization_map == kept_map
+
+
+
+def test_detached_quantization_record_skips_a_weight_its_module_reads():
+    from unsloth_zoo.mlx import loader
+
+    class _Speech(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.proj, self.out = nn.Linear(64, 64), nn.Linear(64, 64)
+
+        def __call__(self, x):
+            return self.out(x)[: self.proj.weight.shape[0]]
+
+    def build():
+        model = _ToyVLM()
+        model.tts = _Speech()
+        return model
+
+    spec = loader._MLXQuantizationSpec(enabled=True, bits=4, group_size=64, mode="affine")
+    kept, dropped = build(), build()
+    kept, _ = loader._apply_mlx_quantization(kept, {}, spec, is_vlm=True)
+    kept_map = {
+        path: entry for path, entry in loader._effective_mlx_quantization_map(kept).items() if path.startswith("tts")
+    }
+    detached = loader._detach_vision_modules(dropped)
+    loader._record_detached_quantization(dropped, detached, spec, None)
+    assert loader._settle_detached_vision(dropped, detached) > 0
+    assert list(kept_map) == ["tts.out"]
+    assert dropped._unsloth_released_quantization_map == kept_map
+
+
+@pytest.mark.parametrize("mode", ["affine", "nf4_dense"])
+@pytest.mark.parametrize("override", ["none", "selects"])
+def test_detached_quantization_record_matches_a_forced_requantize(mode, override):
+    from unsloth_zoo.mlx import loader
+
+    def build():
+        model = _ToyVLM()
+        model.tts = nn.Sequential(
+            nn.QuantizedLinear(128, 64, group_size=64, bits=8), nn.QuantizedLinear(256, 64, group_size=32, bits=4),
+            nn.Linear(64, 64),
+        )
+        return model
+
+    packed = {"tts.layers.0": {"bits": 8, "group_size": 64}, "tts.layers.1": {"bits": 4, "group_size": 32}}
+    spec = loader._MLXQuantizationSpec(
+        enabled=True, bits=2 if mode == "nf4_dense" else 4, group_size=64, mode=mode, force_requantize=True,
+    )
+    predicate = _DETACHED_QUANT_OVERRIDES[override]
+    kept, dropped = build(), build()
+    kept, _ = loader._apply_mlx_quantization(kept, {"quantization": dict(packed)}, spec, is_vlm=True, user_predicate=predicate)
+    kept_map = {
+        path: entry for path, entry in loader._effective_mlx_quantization_map(kept).items() if path.startswith("tts")
+    }
+    dropped._unsloth_packed_quantization = packed
+    detached = loader._detach_vision_modules(dropped)
+    loader._record_detached_quantization(dropped, detached, spec, predicate)
+    assert [type(layer) for layer in detached["tts"].layers] == [type(layer) for layer in build().tts.layers]
+    assert loader._settle_detached_vision(dropped, detached) > 0
+    released = {path: entry for path, entry in dropped._unsloth_released_quantization_map.items() if path.startswith("tts")}
+    assert loader._normalize_quantization_map(released) == loader._normalize_quantization_map(kept_map)
 
 
 def test_vision_kept_for_text_gets_the_load_dtype():
@@ -2423,7 +2728,7 @@ def test_embed_scale_lifts_only_gemma3n_plain_tokens(model_type, scaled):
 
 
 def _baseline_scale_model(model_type, hidden_size=16):
-    """Models mlx-vlm 0.4.4, the floor this package declares: its __call__ re-embeds ids and drops supplied
+    """Models mlx-vlm 0.4.4, whose __call__ re-embeds ids and drops supplied
     inputs_embeds, losing the sqrt(hidden_size) scale the ids path applies; 0.5.0+ forwards them."""
     from types import SimpleNamespace
 
@@ -2756,107 +3061,6 @@ def test_paligemma_token_types_do_not_cross_between_concurrent_callers():
     for name, mark in marks.items():
         assert _Model.seen[name] is mark, f"{name} saw another caller's batch"
     assert _paligemma_pending_token_types() is None
-
-
-# --- gemma3n: AltUp correction at batch sizes above one ---------------------
-
-
-def _broken_altup(mx_, hidden=4, inputs=3):
-    """A stand-in shaped like the AltUp whose correction assumes a batch of one."""
-    from types import SimpleNamespace
-
-    class _Coefs:  # callable like the real nn.Linear, with a weight to clip
-        weight = mx_.zeros((inputs, hidden), dtype=mx_.float32)
-
-        def __call__(self, modalities):
-            return mx_.zeros((*modalities.shape[:-1], inputs), dtype=mx_.float32)
-
-    class _Altup:
-        config = SimpleNamespace(hidden_size=hidden, altup_num_inputs=inputs,
-                                 altup_coef_clip=None, altup_active_idx=0)
-        correction_coefs = _Coefs()
-
-        def compute_router_modalities(self, x):
-            return x
-
-        def correct(self, predictions, activated):
-            all_coefs = mx_.ones((*activated.shape[:-1], inputs), dtype=mx_.float32)
-            innovation = activated - predictions[self.config.altup_active_idx]
-            # The batch axis is treated as though it were last.
-            all_coefs = all_coefs.transpose(2, 1, 0)
-            corrected = innovation[None] * all_coefs[:, None]
-            corrected += predictions
-            return corrected.astype(activated.dtype)
-
-    return _Altup
-
-
-def test_gemma3n_altup_correction_survives_a_batch_larger_than_one():
-    """Upstream transposes its coefficients as though the batch axis were last, which only broadcasts correctly when the batch is one."""
-    from types import SimpleNamespace
-    from unsloth_zoo.mlx.loader import (
-        _VLM_MODEL_FIXUPS, _altup_correct_handles_batch, _fix_gemma3n_altup_batch,
-    )
-
-    assert _fix_gemma3n_altup_batch in _VLM_MODEL_FIXUPS
-
-    mx_ = _utils_mx()
-    # Distinct batch and sequence, or transposing the two would look the same.
-    hidden, inputs, seq, rows = 4, 3, 5, 2
-    cls = _broken_altup(mx_, hidden, inputs)
-    altup = cls()
-    assert not _altup_correct_handles_batch(altup), "fixture should start broken"
-
-    upstream_correct = cls.correct
-    model = SimpleNamespace(language_model=SimpleNamespace(
-        model=SimpleNamespace(layers=[SimpleNamespace(altup=altup)])))
-    assert _fix_gemma3n_altup_batch(model)
-    assert _altup_correct_handles_batch(altup)
-
-    # Rows are independent, so a batch must equal the rows corrected separately.
-    rng = np.random.default_rng(0)
-    activated = mx_.array(
-        rng.normal(size=(rows, seq, hidden)).astype(np.float32))
-    # Non-zero, or subtracting the active prediction would not be observable.
-    predictions = mx_.array(
-        rng.normal(size=(inputs, rows, seq, hidden)).astype(np.float32))
-    both = np.asarray(altup.correct(predictions, activated))
-    assert both.shape == (inputs, rows, seq, hidden)
-    for row in range(rows):
-        one = np.asarray(altup.correct(
-            predictions[:, row:row + 1], activated[row:row + 1]))
-        assert np.allclose(both[:, row:row + 1], one, atol=1e-5), \
-            f"row {row} differs when corrected in a batch"
-
-    # Formula stays upstream's; at batch one, where upstream is right, the replacement must reproduce it.
-    one_act, one_pred = activated[:1], predictions[:, :1]
-    assert np.allclose(np.asarray(altup.correct(one_pred, one_act)),
-                       np.asarray(upstream_correct(altup, one_pred, one_act)),
-                       atol=1e-6), "the replacement changed the correction itself"
-
-
-def test_gemma3n_altup_patch_declines_a_release_that_is_already_correct():
-    """Upstream repaired this in 0.5.0, so the backport must leave it alone."""
-    from types import SimpleNamespace
-    from unsloth_zoo.mlx.loader import (
-        _altup_correct_handles_batch, _fix_gemma3n_altup_batch,
-    )
-
-    mx_ = _utils_mx()
-    cls = _broken_altup(mx_)
-
-    def fixed(self, predictions, activated):
-        all_coefs = (self.correction_coefs(activated) + 1.0)
-        all_coefs = all_coefs.transpose(2, 0, 1)[..., None]
-        return (activated - predictions[0])[None] * all_coefs + predictions
-
-    cls.correct = fixed
-    altup = cls()
-    assert _altup_correct_handles_batch(altup)
-    model = SimpleNamespace(language_model=SimpleNamespace(
-        model=SimpleNamespace(layers=[SimpleNamespace(altup=altup)])))
-    assert not _fix_gemma3n_altup_batch(model)
-    assert cls.correct is fixed, "an already-correct release must be left alone"
 
 
 class _FakeGemmaAudioProcessor(_ConversationalPromptCompletionProcessor):
@@ -4567,6 +4771,37 @@ def test_connectors_between_a_tower_and_the_decoder_are_not_quantized():
     assert all(text(path, object()) for path in kept)
 
 
+def test_a_linear_whose_weight_an_ancestor_reads_is_not_quantized():
+    import unsloth_zoo.mlx.loader as mlx_loader
+
+    class _Router(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.linear = nn.Linear(4, 2)
+
+        def __call__(self, x):
+            return x.astype(mx.float32) @ self.linear.weight.astype(mx.float32).T
+
+    class _Layer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.self_attn = _module_tree(q_proj=nn.Linear(4, 4), o_proj=nn.Linear(4, 4))
+            self.mlp = _module_tree(gate=_Router(), down_proj=nn.Linear(4, 4))
+
+        def __call__(self, x):
+            return x.astype(self.self_attn.o_proj.weight.dtype)
+
+    model = _module_tree(layers=[_Layer(), _Layer()])
+    for spec in (
+        mlx_loader._MLXQuantizationSpec(),
+        mlx_loader._MLXQuantizationSpec(quantize_embeddings=True),
+        mlx_loader._MLXQuantizationSpec(quantize_modules=("mlp", "self_attn")),
+    ):
+        predicate = mlx_loader._compose_mlx_quant_predicate(model, spec, is_vlm=False)
+        quantized = {path for path, module in model.named_modules() if isinstance(module, nn.Linear) and predicate(path, module)}
+        assert quantized == {f"layers.{i}.{leaf}" for i in (0, 1) for leaf in ("self_attn.q_proj", "mlp.down_proj")}, spec
+
+
 def _module_tree(base=nn.Module, **children):
     module = base()
     for name, child in children.items():
@@ -6073,7 +6308,7 @@ def test_vlm_rendering_keeps_image_order_without_stringifying_parts(tmp_path, mo
 def test_decoder_containers_support_lora(layout, count, use_dora):
     from types import SimpleNamespace as NS
     import mlx.nn as nn
-    from unsloth_zoo.mlx.loader import linear_to_lora_layers, _fix_gemma3n_altup_batch
+    from unsloth_zoo.mlx.loader import linear_to_lora_layers
     from unsloth_zoo.mlx.utils import _get_transformer_layers
     stack = nn.Module()
     stack.layers = [nn.Module(), nn.Module()]
@@ -6082,7 +6317,6 @@ def test_decoder_containers_support_lora(layout, count, use_dora):
     root = {"nested": NS(model=NS(layers=stack)), "decoder": NS(layers=range(2), model=NS(decoder=stack)),
             "view": NS(model=stack)}[layout]
     assert _get_transformer_layers(root) is stack.layers
-    assert not _fix_gemma3n_altup_batch(NS(language_model=root))
     assert linear_to_lora_layers(root, count, dict(keys=["proj"], rank=2, scale=2, dropout=0, use_dora=use_dora)) == count
     assert [hasattr(layer.proj, "lora_a") for layer in stack.layers] == [count == 2, True]
 

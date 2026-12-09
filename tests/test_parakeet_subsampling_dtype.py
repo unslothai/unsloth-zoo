@@ -81,11 +81,11 @@ def test_subsampling_runs_16_bit_and_matches_bitwise(unsloth_conv_wrapper):
     _hook(module)  # idempotent: one hook, not two
     assert len(module._forward_pre_hooks) == 1
     got, after = _run(module, features, mask)
-    assert set(before) == {torch.float32}
+    # the wrapper already returns 16 bit under autocast
+    assert set(before) == {torch.bfloat16}
     assert set(after) == {torch.bfloat16}
     assert got.dtype == expected.dtype
     assert torch.equal(got, expected)
-    # keyword call path
     with torch.no_grad(), torch.autocast("cpu", dtype = torch.bfloat16):
         assert torch.equal(module(input_features = features, attention_mask = mask), expected)
 

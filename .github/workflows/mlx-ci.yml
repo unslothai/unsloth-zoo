@@ -53,7 +53,7 @@ jobs:
     steps:
       # harden-runner block-mode is Linux-only; stay in audit on macOS for parity.
       - name: Harden runner (audit)
-        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a  # v2.22.4
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c  # v2.23.0
         with:
           egress-policy: audit
 
@@ -107,7 +107,6 @@ jobs:
         # silently remove the very check that is supposed to tell us whether the
         # next release is safe to adopt.
         #
-        # Also past mlx-vlm's <=0.8.0 ceiling (and transformers with it): non-gating.
         if: matrix.mlx == 'latest'
         run: |
           pip install --upgrade mlx mlx-lm mlx-vlm
@@ -165,6 +164,9 @@ jobs:
         # so without this step its Metal-only cases are never executed anywhere.
         run: python -m pytest tests/test_mlx_runtime_cce_compile.py -v -rs
 
+      - name: tests/test_mlx_gkd_hidden_route.py
+        run: python -m pytest tests/test_mlx_gkd_hidden_route.py -v -rs
+
       - name: tests/test_mlx_generate.py
         # Batched-generation logic that needs no Metal but does need the mlx-vlm
         # import: release-protocol handling, prompt-kwarg splitting, stop-string
@@ -183,6 +185,10 @@ jobs:
         # dropping from three to two, eligibility refusals and scope restoration.
         run: python -m pytest tests/test_mlx_moe_metal.py -v -rs
 
+      - name: tests/test_mlx_repack_metal.py
+        # Fast Verify lane-tile and compact-record repacking: bit-exact round trips, reader parity and restore paths.
+        run: python -m pytest tests/test_mlx_repack_metal.py -v -rs
+
       - name: tests/test_mlx_decode_metal.py
         # The recurrent decode conv/SiLU kernel: bit-exactness against the native
         # reduction and rounding, the prefill/decode split, restoration, and every
@@ -195,9 +201,9 @@ jobs:
         # experts from the checkpoint, bit-exact against the stock modules.
         run: python -m pytest tests/test_mlx_load_residency_metal.py -v -rs
 
-      - name: tests/test_mlx_speculative_metal.py (qwen4_exp)
-        # Only the random qwen4_exp cases: the rest load bf16 checkpoints this runner cannot hold.
-        run: python -m pytest tests/test_mlx_speculative_metal.py -k qwen4 -v -rs
+      - name: tests/test_mlx_speculative_metal.py (qwen4_exp, FP verify rows)
+        # Only the random-weight cases: the rest load bf16 checkpoints this runner cannot hold.
+        run: python -m pytest tests/test_mlx_speculative_metal.py -k "qwen4 or fp_verify_rows or nvfp4_verify_rows" -v -rs
 
       - name: tests/test_mlx_generate_metal.py
         # Batched generation on real models: batched-vs-sequential greedy

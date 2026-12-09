@@ -37,6 +37,7 @@
 import importlib.util
 import logging
 import os
+from contextlib import nullcontext
 from functools import partial
 
 import torch
@@ -82,13 +83,11 @@ def _native_modeling():
 
 
 # Checkpointed layer runs (first forward + recompute), for tests and engagement checks.
-REPLAY_STATS = {"runs": 0, "compressor_lora": 0}
+REPLAY_STATS = {"runs": 0, "compressor_lora": 0, "indexer": 0}
 
 
 def prepare_compiled_checkpoint():
-    """Set specialize_float so checkpoint recompute saves the same tensors as forward (unspecialized
-    floats reorder LoRA saves); set once at load before anything compiles, since Dynamo guards
-    config and per-call toggling recompiles"""
+    """Set specialize_float at load, before compiling: unspecialized floats reorder LoRA saves."""
     dynamo_config = getattr(getattr(torch, "_dynamo", None), "config", None)
     if dynamo_config is None or not hasattr(dynamo_config, "specialize_float"):
         return False
@@ -147,7 +146,12 @@ def patch_deepseek_v41_gradient_checkpointing():
         return
     layer_cls = getattr(modeling, "DeepseekV41DecoderLayer", None)
     pretrained_cls = getattr(modeling, "DeepseekV41PreTrainedModel", None)
-    if layer_cls is None or pretrained_cls is None or getattr(layer_cls.__call__, "_unsloth_patched", False):
+    if layer_cls is None or pretrained_cls is None:
+        return
+    if getattr(layer_cls.__call__, "_unsloth_patched", False):
+        # A compiled cache keeps the decoder layer but replaces the indexer class after this first ran: wrap the new
+        # one too (its post_compile run), else every recompute scores the indexer again.
+        _replay_indexer_selection(getattr(modeling, "DeepseekV41Indexer", None))
         return
     try:
         from transformers.modeling_layers import GradientCheckpointingLayer
@@ -161,13 +165,16 @@ def patch_deepseek_v41_gradient_checkpointing():
         return
     base_call = GradientCheckpointingLayer.__call__
 
-    def __call__(self, *args, **kwargs):
+    def stateful_call(*args, **kwargs):
         shared = kwargs.get("shared")
         # The native module passes a DeepseekV41GroupState (not a dict, so FSDP2 cannot rebuild it); replay copies it alike.
-        stateful = isinstance(shared, dict) or all(
+        return shared is not None and (isinstance(shared, dict) or all(
             callable(getattr(shared, name, None)) for name in ("copy", "clear", "update", "items")
-        )
-        if not (self.gradient_checkpointing and self.training) or shared is None or not stateful:
+        ))
+
+    def __call__(self, *args, **kwargs):
+        shared = kwargs.get("shared")
+        if not (self.gradient_checkpointing and self.training) or not stateful_call(*args, **kwargs):
             with _compressor_lora(self):
                 return base_call(self, *args, **kwargs)
         _warm_triton_moe_configs(self, args[0] if args else kwargs.get("hidden_states"))
@@ -182,9 +189,13 @@ def patch_deepseek_v41_gradient_checkpointing():
         if kwargs.get("use_cache"):
             kwargs["use_cache"] = False
         if not getattr(self, "_can_checkpoint_with_cache", False):
-            for key in ("past_key_values", "layer_past"):
+            for key in ("cache", "past_key_values", "layer_past"):
                 if kwargs.get(key) is not None:
                     kwargs[key] = None
+
+        # The first run is the forward, later ones the recompute: the indexer's top-k is replayed, not re-scored.
+        frame, scope = _selection_frame()
+        passes = [0]
 
         def run(*inner_args, **inner_kwargs):
             REPLAY_STATS["runs"] += 1
@@ -193,8 +204,10 @@ def patch_deepseek_v41_gradient_checkpointing():
             # transformers 5.23+ checkpoints `forward` itself: leaving the flag on would double-checkpoint and lose the group state.
             previous = self.gradient_checkpointing
             self.gradient_checkpointing = False
+            replaying = passes[0] > 0
+            passes[0] += 1
             try:
-                with _compressor_lora(self):
+                with _compressor_lora(self), scope(frame, replaying):
                     return torch.nn.Module.__call__(self, *inner_args, **inner_kwargs)
             finally:
                 self.gradient_checkpointing = previous
@@ -207,10 +220,13 @@ def patch_deepseek_v41_gradient_checkpointing():
         shared.update(replay)
         return out
 
+    _replay_indexer_selection(getattr(modeling, "DeepseekV41Indexer", None))
     # The port's own compressor, before a compiled cache replaces the class in the modeling module.
     _pooled_reads_weight(getattr(modeling, "DeepseekV41Compressor", None))
     _ORIGINAL_COMPRESSOR.append(getattr(modeling, "DeepseekV41Compressor", None))
     __call__._unsloth_patched = True
+    # Read by block_swap_layer_major: such calls always checkpoint non-reentrantly.
+    __call__._unsloth_non_reentrant_call = lambda args, kwargs: stateful_call(*args, **kwargs)
     layer_cls.__call__ = __call__
     pretrained_cls.supports_gradient_checkpointing = True
     # transformers#49249 copied the old flag onto each subclass at creation; only the new name still inherits.
@@ -222,10 +238,85 @@ pass
 TEMPORARY_PATCHES.append(patch_deepseek_v41_gradient_checkpointing)
 
 
+def _no_selection_scope(frame, replay):
+    return nullcontext()
+
+
+def _gc_module():
+    """unsloth_zoo.gradient_checkpointing when it has the selection replay, else None (imported once)."""
+    if not _GC_MODULE:
+        try:
+            from unsloth_zoo import gradient_checkpointing as gc_module
+            if not hasattr(gc_module, "checkpoint_replayed_selection"):
+                gc_module = None
+        except Exception:
+            gc_module = None
+        _GC_MODULE.append(gc_module)
+    return _GC_MODULE[0]
+
+
+_GC_MODULE = []
+
+
+def _selection_frame():
+    """(frame, scope) for one checkpointed layer call: gradient_checkpointing's routing frame and scope, so a no-grad
+    selection op inside the layer (the indexer) runs once and its recompute reads the first pass. (None, no-op) when
+    no backward follows, UNSLOTH_GC_REPLAY_SELECTION=0, or that module is unavailable."""
+    if not torch.is_grad_enabled() or os.environ.get("UNSLOTH_GC_REPLAY_SELECTION", "1") == "0":
+        return None, _no_selection_scope
+    gc_module = _gc_module()
+    if gc_module is None:
+        return None, _no_selection_scope
+    return gc_module.CheckpointRoutingFrame(), gc_module._checkpoint_routing_scope
+
+
+def _replay_indexer_selection(indexer_cls):
+    """The indexer is a no-grad top-k of the layer input (an fp32 score GEMM per query chunk): under a checkpoint the
+    recompute returns the first pass's indices and replays its writes to `shared` (indexer keys, candidate blocks)."""
+    import inspect
+
+    if indexer_cls is None or getattr(indexer_cls.forward, "_unsloth_selection_replay", False):
+        return
+    original = indexer_cls.forward
+    try:
+        signature = inspect.signature(original)
+    except (TypeError, ValueError):
+        return
+    if "shared" not in signature.parameters:
+        return
+
+    def forward(self, *args, **kwargs):
+        gc_module = None if torch.compiler.is_compiling() else _gc_module()
+        if gc_module is None or getattr(gc_module._GC_ROUTING_TLS, "frame", None) is None:
+            return original(self, *args, **kwargs)
+        try:
+            shared = signature.bind(self, *args, **kwargs).arguments.get("shared")
+        except TypeError:
+            shared = None
+        if not (callable(getattr(shared, "items", None)) and callable(getattr(shared, "update", None))):
+            return original(self, *args, **kwargs)
+
+        def select():
+            before = dict(shared.items())
+            out = original(self, *args, **kwargs)
+            REPLAY_STATS["indexer"] += 1
+            return out, {k: v for k, v in shared.items() if before.get(k, _MISSING) is not v}
+
+        out, written = gc_module.checkpoint_replayed_selection(("deepseek_v41_indexer", id(self)), select)
+        shared.update(written)
+        return out
+
+    forward._unsloth_selection_replay = True
+    forward._unsloth_original = original
+    forward.__doc__ = original.__doc__
+    indexer_cls.forward = forward
+
+
+_MISSING = object()
+
+
 def _non_reentrant_checkpoint(layer = None):
-    """The non-reentrant checkpoint for this layer: Unsloth's wrapper when the model bound one (it offloads the saved
-    inputs for use_gradient_checkpointing = "unsloth" and forces use_reentrant = False), else torch's own, also when
-    Unsloth's smart (reentrant) checkpointing replaced torch.utils.checkpoint.checkpoint."""
+    """Unsloth's layer wrapper if bound (forces use_reentrant=False), else torch's, even if patched."""
     import torch.utils.checkpoint as ckpt
     bound = getattr(layer, "_gradient_checkpointing_func", None) or ckpt.checkpoint
     bound = getattr(bound, "func", bound)  # functools.partial(checkpoint, **gradient_checkpointing_kwargs)
@@ -276,9 +367,8 @@ pass
 TEMPORARY_PATCHES.append(patch_deepseek_v41_fake_quant_ste)
 
 
-# Grouped LoRA for o_a_proj (when unsloth grouped LoRA is not registered): A [r,in_g], B
-# [G*out_g,r], delta=B@A keeps base shape; group g rows of B act on group g input; plain PEFT
-# B(A(x)) is [..,G,G*out_g], cannot add
+# Grouped LoRA for o_a_proj (if unsloth's is absent): A [r,in_g], B [G*out_g,r], delta=B@A keeps
+# base shape; group g rows of B act on group g input; PEFT B(A(x)) is [..,G,G*out_g], cannot add.
 _GROUPED_LORA_CLS = None
 
 
@@ -449,9 +539,8 @@ pass
 TEMPORARY_PATCHES.append(patch_deepseek_v41_config_aliases)
 
 
-# Pooled (ratio > 1) compressor reads .weight, so LoRA on kv_proj/gate_proj is skipped; the decoder
-# layer swaps in merged W + scaling*B@A views (fp32, no LoRA dropout), since the compiled cache
-# replaces the compressor and attention classes
+# Pooled (ratio > 1) compressor reads .weight, skipping LoRA on kv_proj/gate_proj; decoder layer
+# swaps in merged W+scaling*B@A views (fp32, no LoRA dropout) as compiled cache replaces classes.
 class _MergedLoraWeight:
     __slots__ = ("module",)
 
@@ -473,8 +562,7 @@ class _MergedLoraWeight:
         return torch.nn.functional.linear(x, self.merged_weight().to(x.dtype))
 
     def __getattr__(self, name):
-        # Not a property: an AttributeError inside a property would fall back to __getattr__ and hand out the
-        # base weight silently.
+        # Not a property: AttributeError falls to __getattr__, silently giving base weight.
         if name == "weight":
             return self.merged_weight()
         return getattr(self.module, name)
@@ -611,8 +699,7 @@ def _frozen_engram(modeling, key, emb):
 
 
 def make_deepseek_v41_engram_table(layer_key, num_embeddings, head_dim, block_size = 32, dtype = None):
-    """Parameter-free engram table for the native DeepSeek-V4.1, so sharding, meta init, optimizers and DCP never see
-    it. The frozen table load hook binds it to the checkpoint after ``from_pretrained``."""
+    """Parameter-free, so sharding, meta init, optimizers and DCP never see it; bound at load."""
     import types
     from unsloth_zoo.frozen_table_store import install_frozen_table_load_hook
     if not install_frozen_table_load_hook():

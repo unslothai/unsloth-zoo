@@ -14,11 +14,11 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""model.push_to_hub_merged(repo_id) on MLX must upload the current model, not a save an earlier push left behind.
-
-mlx/loader.py and mlx/utils.py import mlx, so the two functions are read with ast and run against fakes."""
+"""model.push_to_hub_merged(repo_id) on MLX must upload the current model, not a save left behind by
+an earlier push; mlx/loader.py and mlx/utils.py import mlx, so they are read with ast."""
 
 import ast
+import os
 import sys
 import types
 from pathlib import Path
@@ -56,6 +56,8 @@ def _wire(monkeypatch, tmp_path):
     hub.HfApi = Api
     monkeypatch.setitem(sys.modules, "huggingface_hub", hub)
     utils_ns = {
+        "os": os,
+        "_MODEL_SIDECAR_SUFFIXES": (".json", ".jinja", ".model", ".txt", ".py"),
         "Path": Path,
         "save_merged_model": save_merged_model,
         "_ensure_hub_repo_visibility": lambda api, repo_id, private: None,

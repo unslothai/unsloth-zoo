@@ -14,15 +14,23 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Qwen4Exp QSA cached decode: decoding through the cache (block keys cached, selected K / V rows gathered) must give
-the full-prefix recompute's logits, and every step must keep the reference indexer's tokens on the same inputs and
-cache exactly the reference's pooled block keys. Covers prompts below / at / above the budget, blocks completing
-inside multi-token steps, left-padded batches, a LoRA adapter on and off, eager masks, fp16 / bf16, the kill switch,
-and that a block pooled before all its tokens are written (SGLang #46125) is caught."""
+"""Cached QSA decode matches the recompute's logits; catches early pooling (SGLang #46125)."""
 
 import os
 
 import pytest
+
+def _qsa_selects_topk():
+    try:
+        import transformers.models.qwen4_exp.modeling_qwen4_exp as modeling
+    except Exception:
+        return False
+    return hasattr(modeling, "select_compression_indices")
+
+
+# These paths re-implement the selection-mask QSA of transformers 5.22 - 5.25; on the top-k one (5.26+) Unsloth leaves
+# the indexer and attention stock (test_qwen4_exp_transformers_5_26.py).
+pytestmark = pytest.mark.skipif(_qsa_selects_topk(), reason = "transformers' QSA selects top-k blocks; left stock")
 import torch
 
 os.environ.setdefault("UNSLOTH_IS_PRESENT", "1")
@@ -162,8 +170,7 @@ def _reference_block_keys(indexer, raw, full_cos, full_sin, start, n_blocks):
 
 
 def _install_checker(monkeypatch, record):
-    """Around every cached-decode step: the selection must equal the reference indexer's on the same inputs, and the
-    cached block keys must equal the reference's pooling of the complete blocks."""
+    """Each cached step must match the reference indexer's selection and complete-block keys."""
     real = _REAL_CACHED_DECODE
 
     def checked(module, hidden_states, position_embeddings, attention_mask, past_key_values, kwargs):
@@ -469,8 +476,7 @@ def test_interior_gap_selection_equals_the_reference(patched):
 
 
 def test_mask_outside_the_padding_shape_keeps_the_reference_on_cpu(patched):
-    # A 2-token step whose first row sees slot 3 but whose last row does not (a caller-built 4D mask): no cached
-    # selection can serve both rows, so a host-resident mask takes the reference before any cache write.
+    # A host 4D mask whose rows disagree on slot 3 takes the reference before any cache write.
     from transformers.cache_utils import DynamicCache
     model = _model()
     module = model.model.layers[1].self_attn
@@ -494,8 +500,7 @@ def test_mask_outside_the_padding_shape_keeps_the_reference_on_cpu(patched):
 
 
 def test_inference_mode_then_no_grad_decode(patched):
-    # The mismatch counter is created on the first cached step; under inference_mode it must not become an
-    # inference tensor, or a later cached step under plain no_grad raises on counter.add_().
+    # Counter must not become an inference tensor under inference_mode; no_grad add_() raises.
     zoo.QWEN4_EXP_CACHED_DECODE_MISMATCH.clear()
     model = _model()
     ids, mask, prompt = _batch([30, 30], 40)

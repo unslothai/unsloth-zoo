@@ -30,9 +30,7 @@ import pytest
 mx = pytest.importorskip("mlx.core")
 nn = pytest.importorskip("mlx.nn")
 
-# importorskip is not enough: most test_mlx_*.py files leave the torch-backed tests/mlx_simulation stub in sys.modules,
-# so mlx.core may be the stub; these tests need real mlx >= 0.32.1 semantics, such as a mx.random.state sentinel
-# refusing item assignment.
+# Other tests' stub defeats importorskip; mlx>=0.32.1 mx.random.state refuses item assignment.
 if "mlx_simulation" in (getattr(mx, "__file__", "") or ""):
     pytest.skip("mlx.core is the tests/mlx_simulation stub, not real MLX",
                 allow_module_level = True)
@@ -82,16 +80,7 @@ def _forget_reported_key_problems():
 
 @contextlib.contextmanager
 def _shadowing_random_state(replacement):
-    """Swap ``mx.random.state`` for a stand-in and put the original back.
-
-    Which "back" depends on the mlx version, and getting it wrong poisons the
-    rest of the pytest process rather than failing here. mlx >= 0.31.2 serves
-    ``state`` from a module ``__getattr__``, so the shadow must be deleted or it
-    hides the hook for the whole run; mlx < 0.31.2 keeps it as a real module
-    attribute, so deleting it removes the PRNG state itself and every later read
-    raises AttributeError, which ``_mlx_rng_key`` turns into None. pyproject
-    declares ``mlx>=0.22.0``, so both eras are in support.
-    """
+    """Swap in a stand-in, then delete it (mlx serves ``state`` from ``__getattr__``; a set-back attribute would hide that hook) or restore a real attribute."""
     sentinel = object()
     original = mx.random.__dict__.get("state", sentinel)
     setattr(mx.random, "state", replacement)
@@ -142,7 +131,6 @@ def test_restore_reproduces_the_draws_that_followed_the_capture():
 
 
 def test_restore_works_where_the_state_refuses_item_assignment():
-    """A stand-in shaped like mlx 0.32.1 (no __setitem__) pins the restore contract on any installed mlx, including ones where state is still a list."""
     expected = _draw_after_seed(_SPLIT_KEY_SEED)
 
     mx.random.seed(1)
@@ -167,7 +155,6 @@ def test_capture_reads_nothing_where_the_state_is_not_indexable():
 
 
 def test_shadowing_the_state_does_not_outlive_the_test():
-    """Regression guard: on mlx < 0.31.2 an unshadow by delattr deletes the PRNG state for the rest of the process."""
     before = _mlx_rng_key()
     assert before is not None
 
@@ -192,8 +179,7 @@ def test_restore_reinterprets_signed_words(words):
     (2**32, 0), (0, 2**32), (2**62, 1), (-(2**31) - 1, 0), (0, -(2**40)),
 ])
 def test_words_that_are_not_32_bit_are_declined_not_truncated(words):
-    """Declining beats masking: (2**32, 0) masks to (0, 0), a plausible wrong key that makes a diverging compile
-    fallback look rewound; declining is loud and callers already handle it."""
+    """Declining beats masking: (2**32, 0) masks to (0, 0), a plausible wrong key."""
     _restore_mlx_rng_key((0, 0))
     before = _mlx_rng_key()
 
@@ -201,8 +187,7 @@ def test_words_that_are_not_32_bit_are_declined_not_truncated(words):
         with pytest.warns(RuntimeWarning, match = "not a 32-bit word"):
             assert _mlx_rng_key() is None
 
-    # Restore is total: bad words must give a no-op and a warning, never a raise into a finally or a wrong key; cleared
-    # first so the restore path reports on its own.
+    # Bad words warn and no-op, never raise or yield a wrong key; report set cleared first.
     _reported_unrewindable_keys.clear()
     with pytest.warns(RuntimeWarning, match = "not a 32-bit word"):
         _restore_mlx_rng_key(words)
@@ -214,8 +199,7 @@ def test_words_that_are_not_32_bit_are_declined_not_truncated(words):
     ((1, 2, 3), False),
 ])
 def test_warnings_as_errors_does_not_turn_declining_into_raising(state, expect_words):
-    """With PYTHONWARNINGS=error the RuntimeWarning must not become an exception, since callers read the key before
-    their try and would abort training or preprocessing."""
+    """With PYTHONWARNINGS=error, declining must not raise; callers read it before their try."""
     dtype = mx.int64 if len(state) == 2 else mx.uint32
     with warnings.catch_warnings():
         warnings.simplefilter("error", RuntimeWarning)
@@ -429,8 +413,7 @@ def test_a_runtime_compile_failure_trains_eagerly_on_the_pre_trace_state(tmp_pat
 
 
 def test_every_compile_fallback_rewinds_the_rng_before_retrying_eagerly():
-    """The DDP retry needs a distributed group no unit test can raise, so it is pinned on the AST, not substring counts:
-    harmless refactors pass, misplaced restores fail."""
+    """The DDP retry needs a group no unit test can raise, so restores are pinned on the AST."""
     import ast
     import inspect
     import textwrap
@@ -482,8 +465,7 @@ def test_every_compile_fallback_rewinds_the_rng_before_retrying_eagerly():
 
 
 def test_an_unsupported_key_is_reported_once_not_once_per_step():
-    """Trainer captures run per batch: the message embeds the offending word so the warnings registry cannot dedupe it,
-    and stderr has no registry, so dedup is manual."""
+    """Dedup is manual: the word in the message defeats the registry; stderr has no registry."""
     seen = []
     with warnings.catch_warnings(record = True) as caught:
         warnings.simplefilter("always")

@@ -58,7 +58,6 @@ from .utils import (
     _restore_mlx_rng_key,
     _processor_vlm_inputs,
     _right_pad_vlm_rows,
-    _row_contiguous_cross_entropy,
     _to_mx_vlm_batch,
     _vlm_batch_family,
     _vlm_family_divergence,
@@ -117,6 +116,46 @@ def _is_conversational_prompt(prompt):
         isinstance(prompt, list) and bool(prompt)
         and isinstance(prompt[0], dict) and "role" in prompt[0] and "content" in prompt[0]
     )
+
+
+class _VLLMRollout:
+    """A vLLM completion for cut_completion: vLLM keeps its stop token in token_ids, so only an EOS ends it untruncated."""
+
+    finish_reason = None
+
+    def __init__(self, completion):
+        self.token_ids = list(completion.token_ids)
+
+
+# GRPOConfig owns these, so vllm_sampling_params never overrides them (CUDA Unsloth's rule).
+_VLLM_CONFIG_OWNED = ("seed", "n", "temperature", "max_tokens", "logprobs")
+
+
+def vllm_rollout_params(sampling, eos_id, vllm_sampling_params=None):
+    """SamplingParams kwargs for GRPO rollouts: the config's sampling, then the fields vllm_sampling_params sets
+    (``_set_kwargs``, else what differs from vLLM's defaults) except those GRPOConfig owns."""
+    import inspect
+
+    params = dict(
+        temperature=sampling.temperature, top_p=sampling.top_p, top_k=sampling.top_k or -1,
+        min_p=sampling.min_p or 0.0, repetition_penalty=sampling.repetition_penalty, stop_token_ids=[eos_id],
+    )
+    if vllm_sampling_params is not None:
+        kind = type(vllm_sampling_params)
+        names = inspect.signature(kind).parameters
+        overrides = getattr(vllm_sampling_params, "_set_kwargs", None)
+        if overrides is None:
+            default = kind()
+            overrides = {
+                name: getattr(vllm_sampling_params, name) for name in names
+                if not name.startswith("_") and hasattr(vllm_sampling_params, name)
+                and getattr(vllm_sampling_params, name) != getattr(default, name, None)
+            }
+        params.update((name, value) for name, value in overrides.items()
+                      if name in names and name not in _VLLM_CONFIG_OWNED)
+    if params["top_p"] == 0:  # keeps only the most likely token (HF's min_tokens_to_keep=1); vLLM wants 0 < top_p <= 1
+        params.update(top_p=1.0, top_k=1)
+    return params
 
 
 def cut_completion(token_ids, finish_reason, *, eos_id, pad_id):
@@ -232,7 +271,7 @@ def completion_logps(model, batch, temperature):
     targets = _preference_ids(batch)[:, 1:]
     # An image placeholder may lie outside the head (Mllama's) or be negative (Phi-3 Vision); none is scored.
     targets = mx.where((targets >= 0) & (targets < logits.shape[-1]), targets, 0)
-    return -_row_contiguous_cross_entropy(logits, targets, reduction="none").reshape(targets.shape)
+    return -nn.losses.cross_entropy(logits, targets, reduction="none").reshape(targets.shape)
 
 
 def _shared_prefix_hidden(model, batch, prefix):
@@ -925,7 +964,7 @@ class GRPOBatchPlan:
     def bind(
         self, model, reward_funcs, *, trainer_state, reward_weights=None,
         reference_policy=None, rollout_context=None, keep_completions=False, scorer=None,
-        step_compiled=None,
+        step_compiled=None, vllm_params=None,
     ):
         """Attach the policy, rewards and reference; trainer_state reaches reward functions and counts prompt and
         completion tokens as TRL does; keep_completions holds the latest texts; scorer is the loss's runtime CCE, so
@@ -943,6 +982,7 @@ class GRPOBatchPlan:
         self._reference_policy = reference_policy
         self._trainer_state = trainer_state
         self._rollout_context = rollout_context or nullcontext
+        self._vllm_params = vllm_params
         self._keep_completions = keep_completions
         self._logps = grpo_logps(self.score_temperature, scorer, differentiated=False)
         self._reference_logps = grpo_logps(self.score_temperature, _reference_scorer(
@@ -1233,6 +1273,8 @@ class GRPOBatchPlan:
         # Read again each generation and held only for it: the plan keeps no pixels.
         encoded = {prompt: self._reencode(prompt, row) for prompt, row in read.items()} if self.vision else {}
         images = any(inputs is not None for *_, inputs in encoded.values())
+        if self._vllm_params is not None and not images:
+            return self._finish_generation(visit, prompts, read, encoded, self._generate_vllm(visit, prompts))
         engine = None if images else generate_module.text_engine_model(self._model)
         text = engine is not None
         requests = [
@@ -1266,6 +1308,33 @@ class GRPOBatchPlan:
                 (getattr(self._processor, "tokenizer", self._processor) if text else self._processor) or self._tokenizer,
                 requests, defaults=defaults,
             )
+        return self._finish_generation(visit, prompts, read, encoded, results)
+
+    def _generate_vllm(self, visit, prompts):
+        """Rollouts from the model's vLLM engine with a snapshot of the live adapter."""
+        from vllm import SamplingParams as VLLMSamplingParams
+
+        from .vllm_utils import load_lora, release_lora
+
+        request = load_lora(self._model, load_tensors=True)
+        params = [
+            VLLMSamplingParams(
+                **self._vllm_params, max_tokens=self._max_tokens[prompt],
+                seed=_derived_seed(self.seed, visit, 0, row),
+            )
+            for row, prompt in enumerate(prompts)
+        ]
+        try:
+            with self._rollout_context():  # an in-process engine runs its MLX layers on this thread
+                outputs = self._model.vllm_engine.generate(
+                    [{"prompt_token_ids": list(self._prompt_ids[prompt])} for prompt in prompts],
+                    params, lora_request=request, use_tqdm=False,
+                )
+        finally:
+            release_lora(self._model, request)
+        return [_VLLMRollout(output.outputs[0]) for output in outputs]
+
+    def _finish_generation(self, visit, prompts, read, encoded, results):
         cut = [
             cut_completion(result.token_ids, result.finish_reason, eos_id=self.eos_id, pad_id=self.pad_id)
             for result in results
@@ -1974,8 +2043,6 @@ def _resolve_prefix_grouper(config):
 
 def resolve_grpo_config(config):
     """CUDA Unsloth's GRPOConfig rewrites, then TRL 0.24's ``__post_init__``."""
-    if config.use_vllm:
-        raise ValueError("Unsloth MLX GRPO: use_vllm needs vLLM; MLX samples with its own engine.")
     if config.use_liger_loss:
         raise ValueError("Unsloth MLX GRPO: use_liger_loss selects a CUDA kernel.")
     default_loss_type = config.loss_type is None
