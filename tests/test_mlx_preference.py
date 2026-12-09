@@ -3998,7 +3998,7 @@ def test_grpo_loss_gradient_and_metrics_match_unsloth_cuda(loss_type, level, bet
 ])
 def test_grpo_rollout_weights_match_unsloth_cuda(loss_type, level, mode, clip, old):
     import numpy as np, torch, mlx.core as mx  # noqa: E401
-    from unsloth_zoo.rl_replacements import grpo_compute_loss
+    from unsloth_zoo.rl_replacements import grpo_compute_loss, grpo_rollout_old_fill_unscored
     from unsloth_zoo.mlx.grpo import GRPOObjective, _reduce, grpo_terms
     gamma = pytest.importorskip("trl", minversion="1.0") and pytest.importorskip("trl.trainer.grpo_trainer").GRPOTrainer.get_gamma_weights if loss_type == "vespo" else None  # noqa: E501
     g = torch.Generator().manual_seed(1)
@@ -4007,16 +4007,18 @@ def test_grpo_rollout_weights_match_unsloth_cuda(loss_type, level, mode, clip, o
     rollout, ref, eps_high = new + rollout, new + ref, 1.1 if loss_type == "cispo" else 0.28
     rollout[1, 1], rollout[1, 3], rollout[2, 2] = new[1, 1] - 100, new[1, 3] + 30, new[2, 2] - 0.9  # past exp's range, below -20, a row over the cap  # noqa: E501
     mask, adv, leaf = (torch.rand(rows, width, generator=g) > 0.3).float(), torch.randn(rows, generator=g), new.clone().requires_grad_()  # noqa: E501
-    mask[:, 0] = mask[1, 1] = mask[1, 3] = mask[2, 2] = 1
-    pi_old = {"bypass": rollout, "scored": new + 0.2 * torch.randn(rows, width, generator=g), "aligned": new}[old]
+    mask[:, 0] = mask[1, 1] = mask[1, 3] = mask[2, 2] = mask[0, 2] = mask[3, 1] = 1
+    pi_old = {"bypass": rollout.clone(), "scored": new + 0.2 * torch.randn(rows, width, generator=g), "aligned": new}[old]
+    pi_old[0, 2], pi_old[3, 1] = (math.nan, -math.inf) if old == "bypass" else (pi_old[0, 2], pi_old[3, 1])  # unscored: ratio 1, no sampler KL  # noqa: E501
+    filled, unscored = grpo_rollout_old_fill_unscored(pi_old, new) if old == "bypass" else (pi_old, None)
     weights = dict(vllm_importance_sampling_mode=mode, vllm_importance_sampling_clip_min=clip[0], vllm_importance_sampling_clip_max=clip[1])  # noqa: E501
     cuda = dict(rollout_logps_as_old=True) if old == "bypass" else dict(use_vllm=True, vllm_importance_sampling_correction=True)  # noqa: E501
     loss, *_ = grpo_compute_loss(
-        ref, leaf, pi_old, None if old == "bypass" else rollout, torch.zeros(rows, width, dtype=torch.long), mask, 0.04, adv,
+        ref, leaf, filled, filled.masked_fill(unscored, math.nan) if old == "bypass" else rollout, torch.zeros(rows, width, dtype=torch.long), mask, 0.04, adv,  # noqa: E501
         loss_type=loss_type, epsilon_low=0.2, epsilon_high=eps_high, delta=3.0, importance_sampling_level=level, max_completion_length=8,  # noqa: E501
-        num_items_in_batch=items, current_gradient_accumulation_steps=k, steps_per_generation=spg, get_gamma_weights=gamma, **weights, **cuda)  # noqa: E501
+        num_items_in_batch=items, current_gradient_accumulation_steps=k, steps_per_generation=spg, get_gamma_weights=gamma, sampler_kl_coef=0.3 * (old == "bypass"), **weights, **cuda)  # noqa: E501
     loss.backward()
-    objective = GRPOObjective(loss_type, 0.04, 0.2, eps_high, 3.0, level, max_completion_length=8, rollout_logps_as_old=old == "bypass", importance_sampling_correction=True, rollout_metrics=True, **weights)  # noqa: E501
+    objective = GRPOObjective(loss_type, 0.04, 0.2, eps_high, 3.0, level, max_completion_length=8, rollout_logps_as_old=old == "bypass", importance_sampling_correction=True, rollout_metrics=True, sampler_kl_coef=0.3 * (old == "bypass"), **weights)  # noqa: E501
     A, M, O, R, S = (mx.array(t.detach().numpy()) for t in (adv, mask, pi_old, ref, rollout))
     terms = lambda values: grpo_terms(objective, values, A, M, old=None if old == "aligned" else O, ref=R, sampling=S + float(old == "bypass"))[0]  # bypass batches ignore it  # noqa: E501, E731
     scaled = lambda values: _reduce(objective, terms(values), M, mx.array([float(spg), items]))  # noqa: E731

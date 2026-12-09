@@ -56,11 +56,12 @@ def vespo_gamma_weights(advantages, log_ratio, mask, objective, importance=None)
 
 
 def rollout_mismatch_sums(
-    old, sampling, mask, weights, clip_min=None, clip_max=None, logps=True, entropies=None, buckets=None,
+    old, sampling, mask, weights, clip_min=None, clip_max=None, logps=True, entropies=None, buckets=None, scored=None,
 ):
     """CUDA Unsloth's grpo_rollout_mismatch_stats and grpo_rollout_bucket_stats (of buckets, else old and sampling) as
     float32 sums without the max / min fields, then 1; chi2 is centred (expm1) and the weights' second moment kept raw
-    and about 1, for float32. logps=False takes a log ratio and zeros (no ppl fields)."""
+    and about 1, for float32. logps=False takes a log ratio and zeros (no ppl fields); scored narrows the bucket and
+    entropy tokens. Exponents stop at 88, float32's exp range (CUDA's 670 is float64's)."""
     zero, keep = _scalar(0.0), (mask > 0) & ~mx.isnan(old - sampling)
     maskd = keep.astype(mx.float32)
     log_ratio = mx.clip(mx.where(keep, old - sampling, zero), -670.0, 670.0)
@@ -71,7 +72,7 @@ def rollout_mismatch_sums(
     row_log_ratio = log_ratio.sum(-1)
     chi2 = lambda x: mx.expm1(2.0 * mx.clip(x, -20.0, 20.0))  # noqa: E731
     sums = [
-        maskd.sum(), -log_ratio.sum(), (mx.where(keep, mx.expm1(log_ratio) - log_ratio, zero)).sum(),
+        maskd.sum(), -log_ratio.sum(), (mx.where(keep, mx.expm1(mx.minimum(log_ratio, 88.0)) - log_ratio, zero)).sum(),
         w.sum(), (w * w).sum(), mx.where(keep, (w - 1) ** 2, zero).sum(), rejected.sum(), rows.sum(),
         ((rejected.sum(-1) > 0) * rows).sum(), mx.where(keep, chi2(log_ratio), zero).sum(),
         (chi2(row_log_ratio) * rows).sum(), (chi2(row_log_ratio / per_row) * rows).sum(),
@@ -79,8 +80,8 @@ def rollout_mismatch_sums(
     if logps:
         train, rollout = (mx.where(keep, mx.clip(x, -670.0, 670.0), zero).sum(-1) / per_row for x in (old, sampling))
         diff = rollout - train
-        sums += [rows.sum(), *((f(x) * rows).sum() for x in (train, rollout) for f in (lambda x: mx.exp(-x), lambda x: -x)),
-                 (diff * rows).sum(), (mx.abs(diff) * rows).sum(), (mx.exp(mx.minimum(diff, 670.0)) * rows).sum()]
+        sums += [rows.sum(), *((f(x) * rows).sum() for x in (train, rollout) for f in (lambda x: mx.exp(mx.minimum(-x, 88.0)), lambda x: -x)),  # noqa: E501
+                 (diff * rows).sum(), (mx.abs(diff) * rows).sum(), (mx.exp(mx.minimum(diff, 88.0)) * rows).sum()]
     else:
         sums += [zero] * 8
     if clip_max is not None and clip_max > 0:
@@ -91,14 +92,15 @@ def rollout_mismatch_sums(
         sums += [zero] * 3
     sums.append(((old != sampling) & keep).sum())
     train, rollout = (old, sampling) if buckets is None else buckets
-    finite = (mask > 0) & ~mx.isnan(train) & ~mx.isinf(train) & ~mx.isnan(rollout) & ~mx.isinf(rollout)
+    scored = mask > 0 if scored is None else scored
+    finite = scored & ~mx.isnan(train) & ~mx.isinf(train) & ~mx.isnan(rollout) & ~mx.isinf(rollout)
     p = mx.where(finite, mx.exp(rollout), zero)
     gap = mx.where(finite, mx.abs(train - rollout), zero)
     for inside in (finite & (p > 0.9), finite & (p <= 0.9) & (p >= 0.1), finite & (p < 0.1)):
         sums += [inside.sum(), mx.where(inside, gap, zero).sum()]
     sums += [mx.where(finite, -train, zero).sum(), mx.where(finite, -rollout, zero).sum()]
     if entropies is not None:
-        scored = (mask > 0) & ~mx.isnan(entropies) & ~mx.isinf(entropies)
+        scored = scored & ~mx.isnan(entropies) & ~mx.isinf(entropies)
         sums += [scored.sum(), mx.where(scored, entropies, zero).sum()]
     else:
         sums += [zero] * 2

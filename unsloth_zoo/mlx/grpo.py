@@ -432,7 +432,7 @@ def _scored_as_step(logps, step_compiled):
 
 
 def _masked_mean(values, mask):
-    if values.shape[1] == 1:
+    if values.shape[1] == 1 and mask.shape[1] != 1:
         return values.mean()
     return (values * mask).sum() / mx.maximum(mask.sum(), mx.array(1.0))
 
@@ -452,7 +452,11 @@ def grpo_terms(objective, new, advantages, mask, *, old=None, ref=None, sampling
     token_log_ratio = log_ratio = new - (mx.stop_gradient(new) if old is None else old)
     bypass = objective.rollout_logps_as_old and old is not None
     if bypass:  # pi_theta / pi_rollout can pass float32 exp's range
-        token_log_ratio = log_ratio = clamp(log_ratio, -20.0, 20.0)
+        # A token the rollout left unscored takes ratio 1 and is left out of the sampler KL and the metrics, as CUDA.
+        unscored = ~mx.isfinite(old)
+        old = mx.where(unscored, mx.stop_gradient(new), old)
+        marked = mx.where(unscored, mx.array(math.nan, mx.float32), old)
+        token_log_ratio = log_ratio = clamp(new - old, -20.0, 20.0)
     if objective.importance_sampling_level == "sequence":
         log_ratio = ((log_ratio * mask).sum(-1) / mx.maximum(mask.sum(-1), mx.array(1.0)))[:, None]
     coef_1 = mx.exp(log_ratio)
@@ -472,8 +476,8 @@ def grpo_terms(objective, new, advantages, mask, *, old=None, ref=None, sampling
             clip_min=objective.vllm_importance_sampling_clip_min, clip_max=objective.vllm_importance_sampling_clip_max,
         ))
     elif objective.rollout_metrics and bypass and coef_1.shape == mask.shape:  # as CUDA: none for a sequence ratio
-        rollout = (mx.stop_gradient(new) - old, mx.zeros_like(old), mx.stop_gradient(coef_1), dict(
-            logps=False, buckets=(mx.stop_gradient(new), old),
+        rollout = (mx.stop_gradient(new) - marked, mx.zeros_like(old), mx.stop_gradient(coef_1), dict(
+            logps=False, buckets=(mx.stop_gradient(new), marked), scored=keep & ~unscored,
         ))
     if correction is not None:  # after the IS weight: a token it rejects keeps its centering term
         per_token = per_token + advantages * correction
@@ -488,7 +492,7 @@ def grpo_terms(objective, new, advantages, mask, *, old=None, ref=None, sampling
     if objective.sampler_kl_coef != 0.0:
         # Not IS-weighted: the tokens were drawn from the sampler (pi_old, or the policy, without its log-probs).
         per_token = per_token + objective.sampler_kl_coef * sampler_kl(
-            objective, new, old if sampling is None else sampling, mask,
+            objective, new, marked if bypass else old if sampling is None else sampling, mask,
         )
     return per_token, kl, coef_1, rollout
 
@@ -524,7 +528,7 @@ def grpo_rollout_stats(rollout, mask, entropies=None):
 def grpo_stats(objective, kl, coef_1, advantages, mask, entropies=None):
     """Metric values over the loss's own mask: a truncated row TRL masked counts no tokens."""
     rows = mask.sum(-1)
-    if kl.shape[1] == 1:
+    if kl.shape[1] == 1 and mask.shape[1] != 1:
         mean_kl = kl.mean()
     else:
         row_kl = (kl * mask).sum(-1) / mx.maximum(rows, mx.array(1.0))
