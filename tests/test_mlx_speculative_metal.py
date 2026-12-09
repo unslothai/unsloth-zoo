@@ -3189,6 +3189,32 @@ def test_qwen4_tree_rows_verify_and_commit_as_their_paths_chains(qwen4, monkeypa
             _qwen4_verified(lm, _clone(cache), tokens, block)
 
 
+def test_a_qwen4_draft_tree_preps_its_queries_and_keys_in_one_kernel(qwen4, monkeypatch):
+    from mlx_vlm.models.cache import make_prompt_cache
+    from unsloth_zoo.mlx import inference, speculative as S
+    (model, ids), lm, width = qwen4, qwen4[0].language_model, 5
+    monkeypatch.setattr(inference, "_VERIFY_GDN_VERDICTS", {})
+    monkeypatch.setattr(inference, "_PREP_QK_VERDICTS", {})
+    cache, kernel, rows = make_prompt_cache(lm), inference._prep_qk_kernel(), []
+    lm(mx.array([ids[0][:30]]), cache = cache)
+    monkeypatch.setattr(inference, "_prep_qk_kernel", lambda: lambda **kw: rows.append(kw["output_shapes"][0][2]) or kernel(**kw))
+    with _tree_mode(model, monkeypatch, held = False):
+        engine = S.SpeculativeEngine(model, _rounds_only())
+        engine.add(S.EngineRow(cache = _clone(cache), pending = ids[0][30], prompt = ids[0][:30]))
+        assert inference.tree_verify_matches(engine, width)
+        (block, _), tokens = _tree_block(QWEN4_TREES[width]), ids[1][:width]
+        with monkeypatch.context() as patch:
+            patch.setattr(inference, "_PREP_QK_VERIFY_MIN_ROWS", 99)
+            stock, transaction = _qwen4_verified(lm, _clone(cache), tokens, block)
+        transaction.abort()
+        rows.clear()
+        for _ in range(2):   # the first use checks the kernel against mlx-vlm's prep, the second serves it
+            logits, transaction = _qwen4_verified(lm, _clone(cache), tokens, block)
+            transaction.abort()
+            assert _bits(logits, stock)
+    assert rows == [width] * 2 * sum(not layer.is_linear for layer in lm.layers)
+
+
 def test_load_warms_a_qwen4_drafters_tree_widths_but_not_sized_trees(qwen4, monkeypatch):
     from unsloth_zoo.mlx import inference, speculative as S
     model = qwen4[0]
