@@ -3028,7 +3028,7 @@ def forward_moe_backend_post_expert_norm(self, backend, hidden_states, top_k_ind
     rows = hidden_states.repeat_interleave(top_k, dim = 0) if top_k != 1 else hidden_states
     expert_ids = top_k_index.reshape(-1)
     unit_weights = torch.ones_like(top_k_weights).reshape(-1, 1)
-    proj_out = backend(self, rows, expert_ids.unsqueeze(-1), unit_weights, _expert_rows = True)
+    proj_out = backend(self, rows, expert_ids.unsqueeze(-1), unit_weights)
     # transformers 5.26+ call the class's _apply_post_expert_norm; earlier releases call its post_expert_norm module.
     apply_norm = getattr(self, "_apply_post_expert_norm", None)
     proj_out = apply_norm(proj_out, expert_ids) if apply_norm is not None else self.post_expert_norm(proj_out)
@@ -3042,33 +3042,43 @@ def forward_moe_backend(
     hidden_states: torch.Tensor,
     top_k_index: torch.Tensor,
     top_k_weights: torch.Tensor,
-    _expert_rows: bool = False,
 ) -> torch.Tensor:
     """Dispatch MoE forward to the selected backend (keeps model-specific patches minimal)."""
     # This Unsloth Zoo code section is licensed under AGPL3
 
+    # Same parameters as the experts forward it replaces: patch_function refuses a count mismatch.
     # Absolute imports: this function is also copied into
     # unsloth_compiled_cache/moe_utils.py where relative imports of sibling
     # helpers don't resolve (only the dispatcher is copied).
-    # Keep `except ImportError` around ONLY the import; runtime errors in the
-    # bnb4bit/fp8 path must propagate, not fall through to a crashing backend.
     # Under Unsloth gradient checkpointing the backward replay takes the routing the first
     # (no-grad) pass used: the two passes run differently compiled graphs that can round a
     # router input across a top-k boundary.
-    # _expert_rows: the per-(token, expert) rows of forward_moe_backend_post_expert_norm, routed already.
-    if not _expert_rows:
-        moe_checkpoint_routing = None
-        try:
-            from unsloth_zoo.gradient_checkpointing import moe_checkpoint_routing
-        except ImportError:
-            pass
-        if moe_checkpoint_routing is not None:
-            top_k_index, top_k_weights = moe_checkpoint_routing(self, top_k_index, top_k_weights)
-        if getattr(self, "has_post_expert_norm", False):
-            from unsloth_zoo.temporary_patches.moe_utils import forward_moe_backend_post_expert_norm
-            return forward_moe_backend_post_expert_norm(
-                self, forward_moe_backend, hidden_states, top_k_index, top_k_weights
-            )
+    moe_checkpoint_routing = None
+    try:
+        from unsloth_zoo.gradient_checkpointing import moe_checkpoint_routing
+    except ImportError:
+        pass
+    if moe_checkpoint_routing is not None:
+        top_k_index, top_k_weights = moe_checkpoint_routing(self, top_k_index, top_k_weights)
+    if getattr(self, "has_post_expert_norm", False):
+        from unsloth_zoo.temporary_patches.moe_utils import forward_moe_backend_post_expert_norm
+        return forward_moe_backend_post_expert_norm(
+            self, forward_moe_backend_rows, hidden_states, top_k_index, top_k_weights
+        )
+    return forward_moe_backend_rows(self, hidden_states, top_k_index, top_k_weights)
+
+
+def forward_moe_backend_rows(
+    self,
+    hidden_states: torch.Tensor,
+    top_k_index: torch.Tensor,
+    top_k_weights: torch.Tensor,
+) -> torch.Tensor:
+    """forward_moe_backend after routing: also the per-(token, expert) rows of forward_moe_backend_post_expert_norm."""
+    # This Unsloth Zoo code section is licensed under AGPL3
+
+    # Keep `except ImportError` around ONLY the import; runtime errors in the
+    # bnb4bit/fp8 path must propagate, not fall through to a crashing backend.
 
     # Absolute import as above: the copy in the compiled module has no module globals.
     from unsloth_zoo.temporary_patches.moe_utils import _moe_uses_new_packed_expert_weights
