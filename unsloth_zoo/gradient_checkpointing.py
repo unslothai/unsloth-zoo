@@ -2548,11 +2548,8 @@ def _env_nonnegative_int(name, default):
 pass
 
 
-# UNSLOTH_ACTIVATION_FP8=1: offloaded bf16 / fp16 saved activations travel and sit on the host as
-# float8_e4m3fn codes (1 byte per element instead of 2); their fp32 scales, one per 128 consecutive elements
-# (1/64 of the original bytes), stay on the device. Kept apart, the host copy is exactly half the bytes, so
-# torch's power of two pinned blocks halve too. Lossy (3 mantissa bits), so off by default. fp32 and
-# integer tensors are never touched.
+# UNSLOTH_ACTIVATION_FP8=1 (lossy, off by default): offloaded bf16 / fp16 activations go to the host as e4m3 codes;
+# the fp32 block scales stay on the device so the host copy is exactly half and pinned blocks halve too.
 _FP8_BLOCK = 128
 _FP8_MAX = 448.0
 _FP8_SOURCE_DTYPES = (torch.bfloat16, torch.float16)
