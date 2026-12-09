@@ -341,16 +341,17 @@ def test_head_chunk_is_a_power_of_two_within_budget():
     from unsloth_zoo._vendored.attn_gym.sparse.gather_attn.impl.triton import backward
 
     budget = backward._PARTIALS_BUDGET
-    seen = set()
-    for heads in (12, 64, 128):
+    for heads in (12, 64, 96, 128):
+        seen = set()
         for seq in range(1024, 65537, 256):
             row_bytes = seq * (512 + 64) * 4   # DeepSeek-V4 width 512 + RoPE 64, FP32 partials
             chunk = backward._head_chunk(heads, row_bytes)
             assert 1 <= chunk <= heads
             assert chunk == heads or (chunk & (chunk - 1) == 0 and chunk * row_bytes <= budget), (heads, seq, chunk)
-            if heads == 128:
-                seen.update({chunk, heads % chunk} - {0})
-    assert len(seen) <= 8, sorted(seen)   # 128 heads: 1, 2, 4, ..., 128
+            seen.update({chunk, heads % chunk} - {0})
+        assert len(seen) <= 2 * heads.bit_length(), (heads, sorted(seen))
+        if heads == 96:   # the remainder of a 64-head chunk is 32, still a power of two
+            assert seen <= {1, 2, 4, 8, 16, 32, 64, 96}, sorted(seen)
 
 
 @pytest.mark.parametrize("layout", ["single_head", "zero_width_rope", "expanded_kv"])
