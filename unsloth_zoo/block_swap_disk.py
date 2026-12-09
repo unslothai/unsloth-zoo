@@ -30,8 +30,8 @@ a fused or transposed tensor) are then spilled. The spill stays the default wher
 0.5% faster per step on a disk-bound run. Packed GGUF loads (gguf_packed = True) index .gguf files the same way and
 read them in place first (a spill would only duplicate the packed blocks). A fetch reads each layer's file span,
 aligned, straight into its staging slot, and the card copies take each tensor from its offset there (GGUF data is
-only 32-byte aligned, so reading tensor by tensor would need a bounce buffer and a second host copy). Buffered reads
-(layered filesystems) keep their pages cached while the file fits free RAM twice over.
+only 32-byte aligned, so reading tensor by tensor would need a bounce buffer and a second host copy).
+Buffered reads (layered filesystems) keep their pages cached while the file fits free RAM twice over.
 UNSLOTH_OFFLOAD_DISK_INPLACE=1 reads in place whenever possible, =buffered the same without O_DIRECT, =0 never.
 """
 
@@ -1542,6 +1542,57 @@ class CheckpointIndex:
                 return None
         return out
 
+    def _common_rows(self, f, offset, flat, row):
+        if self._scratch is None:
+            self._scratch = (torch.empty(_VERIFY_CHUNK, dtype = torch.uint8),
+                             torch.empty(_VERIFY_CHUNK, dtype = torch.uint8))
+        disk, host = self._scratch
+        done, total, step = 0, flat.numel(), min(row, _VERIFY_CHUNK)
+        while done < total:
+            k = min(step, total - done)
+            f.read_into(offset + done, disk[:k])
+            piece = flat[done:done + k]
+            if piece.device.type != "cpu":
+                host[:k].copy_(piece)
+                piece = host[:k]
+            self.verified_bytes += k
+            diff = torch.ne(disk[:k], piece)
+            if bool(diff.any()):
+                return (done + int(diff.to(torch.uint8).argmax())) // row * row
+            done += k
+            step = _VERIFY_CHUNK
+        return total
+
+    def match_rows(self, flat, row):
+        n = flat.numel()
+        if row <= 0 or n % row or n < _FP_BYTES:
+            return None
+        fp = self._fingerprints()
+        key = torch.empty(_FP_BYTES, dtype = torch.uint8)
+        pos, out, cursors = 0, [], {}
+        while pos < n:
+            cands = [(c[0], c[1], c[2], k) for k, c in cursors.items() if c[1] < c[2]]
+            if n - pos >= _FP_BYTES:
+                key.copy_(flat[pos:pos + _FP_BYTES])
+                for f, off, m in fp.get(key.numpy().tobytes(), ())[:_MAX_CANDIDATES]:
+                    if (id(f), off) not in cursors:
+                        cands.append((f, off, off + m, (id(f), off)))
+            best = None
+            for f, off, end, k in cands:
+                got = self._common_rows(f, off, flat[pos:pos + min(end - off, n - pos)], row)
+                if got and (best is None or got > best[2]):
+                    best = (f, off, got, end, k)
+            if best is None:
+                return None
+            f, off, got, end, k = best
+            cursors[k] = (f, off + got, end)
+            if out and out[-1][0] is f and out[-1][1] + out[-1][2] == off and out[-1][3] + out[-1][2] == pos:
+                out[-1] = (f, out[-1][1], out[-1][2] + got, out[-1][3])
+            else:
+                out.append((f, off, got, pos))
+            pos += got
+        return out
+
     def release_scratch(self):
         self._scratch = None
 
@@ -1692,7 +1743,11 @@ def inplace_region(index, params, layout, region_bytes):
         data = p.data
         ext = None
         if data.numel() and data.is_contiguous() and data.device.type != "meta":
-            ext = index.match(data.detach().reshape(-1).view(torch.uint8))
+            flat = data.detach().reshape(-1).view(torch.uint8)
+            ext = index.match(flat)
+            if ext is None and getattr(index, "gguf", False) and data.dtype == torch.uint8 and data.dim() >= 2:
+                # Packed GGUF blocks the load reassembled by rows (gate and up fused per expert): still in the file.
+                ext = index.match_rows(flat, data.shape[-1])
         if ext is None:
             missing.append((p, off))
             continue
