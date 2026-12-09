@@ -32,6 +32,12 @@ from unsloth_zoo.temporary_patches.moe_experts_interface import (
 from unsloth_zoo.temporary_patches.moe_utils import forward_moe_backend
 
 
+def _transformers_default_experts():
+    # transformers 5.27 resolves an unset experts implementation to "auto"; earlier releases to "grouped_mm".
+    from transformers.integrations.moe import ExpertsInterface
+    return "auto" if "auto" in getattr(ExpertsInterface, "_global_mapping", {}) else "grouped_mm"
+
+
 @pytest.fixture(autouse = True)
 def _restore_transformers_experts_state():
     from transformers.integrations.moe import ALL_EXPERTS_FUNCTIONS
@@ -150,13 +156,13 @@ def test_expert_parallel_keeps_transformers_default():
         _grouped_mm_can_dispatch = lambda: True,
         config = types.SimpleNamespace(distributed_config = types.SimpleNamespace(enable_expert_parallel = True)),
     )
-    assert getter(ep, None) == "grouped_mm"
+    assert getter(ep, None) == _transformers_default_experts()
     no_ep = types.SimpleNamespace(
         _grouped_mm_can_dispatch = lambda: True,
         config = types.SimpleNamespace(distributed_config = types.SimpleNamespace(enable_expert_parallel = False)),
     )
     assert getter(no_ep, None) == UNSLOTH_EXPERTS_IMPLEMENTATION
-    assert getter(ep, UNSLOTH_EXPERTS_IMPLEMENTATION) == "grouped_mm"
+    assert getter(ep, UNSLOTH_EXPERTS_IMPLEMENTATION) == _transformers_default_experts()
 
 
 def test_fallback_uses_the_eager_forward_without_grouped_mm(monkeypatch):
@@ -260,7 +266,7 @@ def test_fp4_experts_keep_transformers_dispatchers(monkeypatch):
     getter = PreTrainedModel.get_correct_experts_implementation
     fp4 = types.SimpleNamespace(_grouped_mm_can_dispatch = lambda: True, config = types.SimpleNamespace(expert_dtype = "fp4"))
     fp8_model = types.SimpleNamespace(_grouped_mm_can_dispatch = lambda: True, config = types.SimpleNamespace(expert_dtype = "fp8"))
-    assert getter(fp4, None) == "grouped_mm"
+    assert getter(fp4, None) == _transformers_default_experts()
     assert getter(fp8_model, None) == UNSLOTH_EXPERTS_IMPLEMENTATION
 
     moe_utils_fp8.patch_fp8_experts_interface()
@@ -299,8 +305,8 @@ def test_expert_parallel_reaches_the_nested_text_model():
     outer.distributed_config = types.SimpleNamespace(enable_expert_parallel = True)
     nested = types.SimpleNamespace(_grouped_mm_can_dispatch = lambda: True, config = text)
     assert getter(nested, None) == UNSLOTH_EXPERTS_IMPLEMENTATION
-    assert getter(types.SimpleNamespace(_grouped_mm_can_dispatch = lambda: True, config = outer), None) == "grouped_mm"
-    assert getter(nested, None) == "grouped_mm"
+    assert getter(types.SimpleNamespace(_grouped_mm_can_dispatch = lambda: True, config = outer), None) == _transformers_default_experts()
+    assert getter(nested, None) == _transformers_default_experts()
     assert "unsloth" not in str(text.to_dict())
     other = types.SimpleNamespace(_grouped_mm_can_dispatch = lambda: True, config = PretrainedConfig())
     assert getter(other, None) == UNSLOTH_EXPERTS_IMPLEMENTATION
