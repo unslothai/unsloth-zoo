@@ -14,10 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""The chunked grouped GGUF fallback (pre-sm80 training, sm86 / sm89, failed torch grouped GEMM) writes each expert's
-product into its rows of the output (mm out=) instead of an indexed copy: same values as the indexed loop, bit for bit,
-and UNSLOTH_GGUF_GROUPED_MM_OUT=0 restores the indexed loop. Default ("auto"): CUDA below sm80 only."""
-
 import pytest
 import torch
 
@@ -94,7 +90,6 @@ def test_mm_out_declines_autograd_tracked_inputs(monkeypatch):
 
 
 def test_mm_out_backward_through_the_op(monkeypatch):
-    # dX of gguf_grouped_mm is the transposed grouped product: it takes the same in place path.
     E, N, K = 5, 16, 256
     monkeypatch.setenv("UNSLOTH_GGUF_GROUPED_MM_OUT", "1")
     x, packed, counts = _case(E, N, K, [4, 0, 2, 3, 1], True, torch.float32, seed = 3)
@@ -121,7 +116,6 @@ def test_mm_out_default_is_pre_sm80_cuda_only(setting, cap, want, monkeypatch):
         monkeypatch.setenv("UNSLOTH_GGUF_GROUPED_MM_OUT", setting)
     monkeypatch.setattr(gguf_ops, "_tensor_core_dot", lambda index: cap[0] >= 8)
     assert gguf_ops._grouped_mm_out_on(torch.device("cuda", 0)) is want
-    # CPU follows the setting only when forced on.
     assert gguf_ops._grouped_mm_out_on(torch.device("cpu")) is (setting == "1")
 
 
@@ -129,7 +123,7 @@ def test_mm_out_default_is_pre_sm80_cuda_only(setting, cap, want, monkeypatch):
 @pytest.mark.parametrize("ggml_type", [T.Q4_K, T.IQ1_S, T.Q3_K, T.Q8_0], ids = lambda t: GGML_TYPE_NAMES[int(t)])
 @pytest.mark.parametrize("transpose_b", [True, False], ids = ["fwd", "dx"])
 def test_mm_out_cuda_bitwise_vs_indexed_loop(ggml_type, transpose_b, monkeypatch):
-    # Force the host-counts fallback on every GPU (sm80+ would otherwise take the fused / torch grouped kernels).
+    # Force the host-counts fallback on every GPU; sm80+ would otherwise take the fused / torch kernels.
     monkeypatch.setattr(gguf_ops, "_fused_ok", lambda *a, **k: False)
     monkeypatch.setattr(gguf_ops, "_native_grouped_gemm", lambda index: False)
     dtype = torch.bfloat16 if torch.cuda.get_device_capability()[0] >= 8 else torch.float16

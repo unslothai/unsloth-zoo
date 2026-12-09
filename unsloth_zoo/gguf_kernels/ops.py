@@ -834,13 +834,8 @@ def _grouped_mm_out_on(device):
 
 
 def _chunk_expert_mm(x, w, chunk, trans_b, out):
-    """Per-expert products of a decoded chunk written in place: the row and weight views come from one split / unbind
-    per chunk and each product lands in its rows of ``out`` (mm out=), so an expert costs one dispatch and no copy
-    (the indexed ``out[start:end] = x @ w`` issued slice + matmul + copy_, about 160K device copies per training step
-    of a 256-expert model). Same cuBLAS product per expert, so the result is unchanged. Qwen3.5/4-35B-A3B expert
-    shapes on a T4: 1.6-2.0x per call at 2048 tokens, 1.1-1.5x at 8192; on L4 (only long rows reach this loop there) a
-    tie, so by default below sm80 only. UNSLOTH_GGUF_GROUPED_MM_OUT=0 keeps the indexed loop everywhere, =1 takes this on every device. False
-    also for inputs autograd tracks (out= is not differentiable)."""
+    """Write each expert's product into its rows of ``out`` (mm out=), bit-identical to the indexed loop. Returns False to decline
+    (autograd-tracked inputs: out= is not differentiable). On by default only on CUDA below sm80 (1.1-2.0x on T4, a tie on L4)."""
     if not _grouped_mm_out_on(x.device):
         return False
     if torch.is_grad_enabled() and (x.requires_grad or w.requires_grad):
