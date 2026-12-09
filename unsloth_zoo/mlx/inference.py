@@ -2062,7 +2062,7 @@ def _qwen4_stream_down_source(reuse = 1, store_normed = True):
     threadgroup float part[8];
     const size_t base = (size_t)row * K + (size_t)stream * G;
     const device T* xp = x + base;
-    const device T* wp = w + (size_t)stream * G;
+    const auto wp = w + (size_t)stream * G;
     float wv[PER], v[PER];
     for (int i = 0; i < PER; ++i) wv[i] = float(wp[t + i * 256]);
     float ss = 0.0f;
