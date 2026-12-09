@@ -1,8 +1,21 @@
-# SPDX-License-Identifier: AGPL-3.0-only
-# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
+# Unsloth Zoo - Utilities for Unsloth
+# Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as published
+# by the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """Qwen2-VL / Qwen2.5-VL / Ernie-4.5-VL get_rope_index: text after a multi-frame video must start at
-the video's max position + 1 (transformers 5.5+ advanced by max(h, w) // merge instead)."""
+the video's max position + 1 (transformers 5.5.4 - 5.26 advance by max(h, w) // merge instead)."""
 
 import importlib
 import inspect
@@ -37,11 +50,19 @@ def _load(model_type):
         modeling = importlib.import_module(f"transformers.models.{model_type}.modeling_{model_type}")
         configuration = importlib.import_module(f"transformers.models.{model_type}.configuration_{model_type}")
     except ImportError:
-        pytest.skip(f"{model_type} not in this transformers")
+        pytest.skip(reason = f"{model_type} is not in this transformers")
     model_class = next((getattr(modeling, n) for n in class_names if hasattr(modeling, n)), None)
     if model_class is None or "get_rope_index" not in model_class.__dict__:
-        pytest.skip(f"{model_type} get_rope_index not in this transformers")
+        pytest.skip(reason = f"{model_type} has no get_rope_index in this transformers")
     _apply_patch()
+    try:
+        from unsloth_zoo.temporary_patches.vl_video_rope_index import _temporal_positions_advance
+    except ImportError:  # merge base: no gate, every class counts as per-frame
+        def _temporal_positions_advance(model_class):
+            return True
+    if hasattr(model_class, "get_vision_position_ids") and not _temporal_positions_advance(model_class):
+        assert not getattr(model_class.get_rope_index, "_unsloth_vl_video_rope_index", False)
+        pytest.skip(reason = "transformers 5.3 - 5.5.4 give a video one temporal position; patch stays off")
     config = next(getattr(configuration, n) for n in config_names if hasattr(configuration, n))()
     stub = model_class.__new__(model_class)
     object.__setattr__(stub, "config", config)  # no nn.Module init: get_rope_index only reads config
@@ -98,7 +119,8 @@ def _assert_blocks_follow(position_ids, types):
             blocks.append((types[start], start, i))
             start = i
     for kind, s, e in blocks:
-        if s == 0: continue
+        if s == 0:
+            continue
         prev_max = int(position_ids[:, :s].max())
         assert int(position_ids[:, s:e].min()) == prev_max + 1, (kind, s, position_ids[:, s:e].min(), prev_max)
         if kind == 0:
@@ -169,3 +191,25 @@ def test_patch_is_idempotent():
     first = model_class.get_rope_index
     _apply_patch()
     assert model_class.get_rope_index is first
+
+
+def test_patch_skips_collapsed_temporal_positions():
+    """transformers 5.3 - 5.5.4 give all frames one temporal position: keep the stock advance there."""
+    from unsloth_zoo.temporary_patches.vl_video_rope_index import _temporal_positions_advance
+
+    class Collapsed:
+        def get_vision_position_ids(self, start_position, grid_thw, temp_merge_size = 1, spatial_merge_size = 1, time_interval = 1, device = None):
+            n = int(grid_thw.prod())
+            return torch.full((3, n), start_position * time_interval)
+
+    class PerFrame:
+        def get_vision_position_ids(self, start_position, grid_thw, temp_merge_size = 1, spatial_merge_size = 1, time_interval = 1, device = None):
+            t = torch.arange(int(grid_thw[0])).repeat_interleave(int(grid_thw[1] * grid_thw[2]))
+            return torch.stack([t + start_position, t * 0 + start_position, t * 0 + start_position])
+
+    class Missing:
+        pass
+
+    assert not _temporal_positions_advance(Collapsed)
+    assert _temporal_positions_advance(PerFrame)
+    assert not _temporal_positions_advance(Missing)
