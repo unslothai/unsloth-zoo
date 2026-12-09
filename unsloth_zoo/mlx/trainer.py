@@ -632,6 +632,10 @@ from .grpo import (
     create_grpo_batch_plan,
     create_grpo_eval_plan,
     format_completions,
+    grpo_distillation_coef,
+    grpo_distillation_sampler_problem,
+    grpo_distillation_teacher,
+    grpo_distillation_terminal_ids,
     grpo_layout_options,
     grpo_objective,
     grpo_retained_rs,
@@ -1796,6 +1800,9 @@ class MLXTrainingConfig:
             "alpha",
             "shared_prompt_forward",
             "shared_prompt_min_token_ratio",
+            "unsloth_distillation_coef",
+            "unsloth_distillation_teacher",
+            "unsloth_distillation_terminal_tokens",
         }
         _field_names = {field.name for field in config_fields}
         copied_all_fields = (_field_names - _appended_fields) <= set(provided)
@@ -1980,6 +1987,11 @@ class MLXGRPOConfig(MLXTrainingConfig):
     entropy_coef_max: float = field(default=1.0, kw_only=True)
     entropy_coef_delta: float = field(default=0.005, kw_only=True)
     entropy_target: float = field(default=0.2, kw_only=True)
+    # Adds -coef * (log q - log p_teacher) to each sampled token's advantage, as CUDA Unsloth.
+    unsloth_distillation_coef: float = field(default=0.0, kw_only=True)
+    unsloth_distillation_teacher: str | None = field(default="base", kw_only=True)
+    # Stop tokens scored as one action, e.g. "<|im_end|>,<|endoftext|>"; a list of tokens or ids also works.
+    unsloth_distillation_terminal_tokens: str | None = field(default=None, kw_only=True)
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -5979,6 +5991,8 @@ class MLXTrainer:
         _resume_step = 0
         _resume_loss_scale = None
         _reference = None
+        # The adapter-off GRPO teacher must see the base before a checkpoint hydrates the model.
+        _grpo_teacher = self._grpo_teacher_scorer(model) if preference_kind == "grpo" else None
         _sync_reference = self._syncs_reference(args)
         _sync_every = int(args.ref_model_sync_steps) if _sync_reference else 0
         _sync_alpha = float(args.ref_model_mixup_alpha) if _sync_reference else 0.0
@@ -6270,6 +6284,7 @@ class MLXTrainer:
                 step_compiled=lambda: _use_compile,
                 vllm_params=self._grpo_vllm_params(batches),
                 loss_metrics=loss_fn._unsloth_preference_metrics,
+                distillation=self._grpo_distillation(batches, _grpo_teacher),
             )
 
         _compiled_loss_fn = getattr(loss_fn, "_unsloth_compiled_loss_fn", None)
@@ -6988,6 +7003,7 @@ class MLXTrainer:
                             **self._grpo_vision_options(),
                             **(getattr(self, "_grpo_rollout_settings", None)
                                or self._grpo_rollout_options(args, objective.score_centering, objective.truncated_support)),
+                            token_advantages=bool(grpo_distillation_coef(args)),
                         )
                         plan.bind(
                             model, self.reward_funcs, trainer_state=self.state,
@@ -6998,6 +7014,7 @@ class MLXTrainer:
                             scorer=loss_fn._unsloth_grpo_scorer,
                             vllm_params=self._grpo_vllm_params(plan),
                             loss_metrics=loss_fn._unsloth_preference_metrics,
+                            distillation=self._grpo_distillation(plan, _grpo_teacher),
                         )
                         return plan
                     prompt_sink = (
@@ -9498,10 +9515,14 @@ class MLXGRPOTrainer(MLXTrainer):
     config_class = MLXGRPOConfig
     preference_kind = "grpo"
 
-    def __init__(self, *args, reward_funcs, reward_processing_classes=None, **kwargs):
-        self.reward_funcs = grpo_reward_funcs(reward_funcs, reward_processing_classes)
+    def __init__(self, *args, reward_funcs=None, reward_processing_classes=None, teacher_model=None, **kwargs):
+        self.reward_funcs = grpo_reward_funcs(reward_funcs, reward_processing_classes) if reward_funcs not in (None, [], ()) else []
         super().__init__(*args, **kwargs)
         args = self.args
+        if not self.reward_funcs and not grpo_distillation_coef(args):  # a teacher alone trains, as in TRL
+            raise ValueError("Unsloth MLX GRPO: reward_funcs needs at least one reward function.")
+        self._grpo_teacher_model = self._grpo_distillation_teacher(args, teacher_model)
+        self._grpo_terminal_ids = grpo_distillation_terminal_ids(args, self.tokenizer)
         eval_batch_size = args.per_device_eval_batch_size or args.per_device_train_batch_size
         if self.eval_dataset is not None and eval_batch_size % args.num_generations:
             raise ValueError(
@@ -9558,6 +9579,60 @@ class MLXGRPOTrainer(MLXTrainer):
 
     def _uses_reference(self, args):
         return float(args.beta) != 0.0
+
+    def _grpo_distillation_teacher(self, args, teacher_model):
+        """Validate the on-policy distillation options; returns the separate teacher, None for the adapter-off base."""
+        if not grpo_distillation_coef(args):
+            if teacher_model is not None:
+                raise ValueError("Unsloth: GRPOTrainer got a teacher_model but unsloth_distillation_coef is 0.")
+            return None
+        if self._is_vlm:
+            raise NotImplementedError("Unsloth: GRPO on-policy distillation supports text models only.")
+        from .distill import _model_logits, assert_tokenizers_compatible, is_adapter_off_teacher
+
+        if teacher_model is None:  # the config field is read only without an explicit teacher, as on CUDA
+            teacher_model = getattr(args, "unsloth_distillation_teacher", None) or "base"
+        if isinstance(teacher_model, str):
+            if is_adapter_off_teacher(teacher_model):
+                return None
+            raise ValueError(
+                "Unsloth: unsloth_distillation_teacher takes 'base' (the adapter-off base model). Pass any other "
+                "teacher as a loaded model: GRPOTrainer(..., teacher_model = teacher)."
+            )
+        if teacher_model is self.model:
+            raise ValueError("Unsloth MLX: GRPOTrainer's teacher_model is the model being trained; use 'base'.")
+        teacher_model.eval()
+        teacher_model.freeze()
+        probe = mx.zeros((1, 8), dtype=mx.int32)
+        # The loader attaches the tokenizer it loaded; without one the check compares logit widths only.
+        assert_tokenizers_compatible(
+            self.tokenizer, getattr(teacher_model, "_tokenizer", None),
+            _model_logits(self.model(probe)).shape[-1], _model_logits(teacher_model(probe)).shape[-1],
+        )
+        return teacher_model
+
+    def _grpo_teacher_scorer(self, model):
+        """The teacher's log-prob scorer, or None when distillation is off."""
+        if not grpo_distillation_coef(self.args):
+            return None
+        if self._grpo_teacher_model is not None:
+            return grpo_distillation_teacher(teacher_model=self._grpo_teacher_model)
+        from .distill import adapter_off_teacher
+
+        policy = adapter_off_teacher(
+            model, neftune=[self._neftune_emb] if getattr(self, "_neftune_emb", None) is not None else [], who="GRPO",
+        )
+        return grpo_distillation_teacher(teacher_policy=policy)
+
+    def _grpo_distillation(self, plan, teacher):
+        """(coef, teacher scorer, terminal ids) for plan.bind, or None when distillation is off."""
+        if teacher is None:
+            return None
+        terminal = self._grpo_terminal_ids
+        problem = grpo_distillation_sampler_problem(self.args, plan, vllm=self._grpo_vllm, terminal=terminal)
+        if problem is not None:
+            raise ValueError(problem)
+        return grpo_distillation_coef(self.args), teacher, terminal
 
     def _grpo_vllm_params(self, plan):
         if not getattr(self, "_grpo_vllm", False):
@@ -9633,6 +9708,7 @@ class MLXGRPOTrainer(MLXTrainer):
             ),
             # =1 scores every old log-prob in a forward of its own, whose dropout or NEFTune noise moves a first ratio off 1.
             first_pass_old_logps=not grpo_scores_old_apart(),
+            token_advantages=bool(grpo_distillation_coef(args)),
         )
         grpo_warn_full_vocabulary_scoring(args, plan)
         # A resumed run generates at once, so its widths are planned from there.
