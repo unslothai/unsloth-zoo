@@ -579,6 +579,13 @@ if not _SKIP_GPU_INIT and not _IS_CPU_BACKEND:
     _keep_newest_blackwell_ptxas()
     del _keep_newest_blackwell_ptxas
 
+    try:
+        from .triton_autotune_lock import install_autotune_lock as _install_autotune_lock
+        _install_autotune_lock()
+        del _install_autotune_lock
+    except Exception:
+        pass
+
     from unsloth_zoo.temporary_patches import (
         encode_conversations_with_harmony,
     )
