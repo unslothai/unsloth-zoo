@@ -889,6 +889,58 @@ def rank_zero_first_prepare(prepare):
 pass
 
 
+_FORGED_PROBE_CHATS = (
+    [
+        {"role": "user", "content": "Hi there"},
+        {"role": "assistant", "content": "Hello friend"},
+        {"role": "user", "content": "And again"},
+        {"role": "assistant", "content": "Sure thing"},
+    ],
+    [
+        {"role": "system", "content": "Be brief"},
+        {"role": "user", "content": "Hi there"},
+        {"role": "assistant", "content": "Hello friend"},
+        {"role": "user", "content": "And again"},
+        {"role": "assistant", "content": "Sure thing"},
+    ],
+)
+
+def _forged_marker_rule(processor, tokenizer, special_ids, added_tokens, candidates, stop_ids):
+    """(openers, anchor ids, filler id) for the forged-marker check in train_on_responses_only.
+
+    An opener qualifies only when it is a special token and no real occurrence of it in rendered
+    probe conversations follows ordinary text; templates that open a turn after text (Mistral's
+    "[/INST]" after the user message) keep their current behaviour. No chat template, no check.
+    """
+    try:
+        anchors = set(special_ids) | set(added_tokens)
+        openers = {i for i in candidates if i is not None and i in anchors}
+        render_tok = processor if getattr(processor, "chat_template", None) is not None else tokenizer
+        if not openers or getattr(render_tok, "chat_template", None) is None: return (), frozenset(), None
+        filler = next((i for i in tokenizer(" .", add_special_tokens = False).input_ids[::-1]
+                       if i not in anchors and i not in stop_ids), None)
+        if filler is None: return (), frozenset(), None
+        rendered = 0
+        for chat in _FORGED_PROBE_CHATS:
+            try:
+                text = render_tok.apply_chat_template(chat, tokenize = False)
+            except Exception:
+                continue
+            if not isinstance(text, str): continue
+            row = list(tokenizer(text, add_special_tokens = False).input_ids)
+            rendered += 1
+            for i, token in enumerate(row):
+                if token not in openers: continue
+                k = i - 1
+                while k >= 0 and row[k] not in anchors and not tokenizer.decode([row[k]]).strip(): k -= 1
+                if k >= 0 and row[k] not in anchors: openers.discard(token)
+        if not rendered or not openers: return (), frozenset(), None
+        return tuple(sorted(openers)), frozenset(anchors), filler
+    except Exception:
+        return (), frozenset(), None
+pass
+
+
 def train_on_responses_only(
     trainer,
     instruction_part  = None,
@@ -1078,6 +1130,51 @@ def train_on_responses_only(
         if opener in token_ids and closer in token_ids
     ]
 
+    # Message text can hold a marker string ("<|im_start|>" in a user message, "<|turn>user" quoted in a
+    # tool output) that tokenizes to the real special id and would end the reply there. A template opens
+    # a turn at the row start or right after a special token (blanks between allowed), never after
+    # ordinary text and never inside a closed tool result; checked per opener on rendered probes below.
+    forged_openers, forged_anchor_ids, forged_filler = _forged_marker_rule(
+        processor, tokenizer, special_ids, added_tokens,
+        {A_first, Q_first} | ({message_start[0]} if message_start else set()),
+        boundary_first | {Q_first},
+    )
+    forged_tool_pairs = tuple((o, c) for o, c, _ in tool_result_ids)
+    forged_blank = {}
+
+    def _forged_positions(row):
+        hits = []
+        for opener in forged_openers:
+            i = -1
+            while True:
+                try: i = row.index(opener, i + 1)
+                except ValueError: break
+                hits.append(i)
+        if not hits: return ()
+        forged = set()
+        for i in hits:
+            k = i - 1
+            while k >= 0:
+                token = row[k]
+                if token in forged_anchor_ids: break
+                blank = forged_blank.get(token)
+                if blank is None:
+                    try: blank = not tokenizer.decode([token]).strip()
+                    except Exception: blank = False
+                    forged_blank[token] = blank
+                if not blank:
+                    forged.add(i)
+                    break
+                k -= 1
+        for opener, closer in forged_tool_pairs:
+            if opener not in row: continue
+            starts = [i for i, t in enumerate(row) if t == opener]
+            for start, limit in zip(starts, starts[1:] + [len(row)]):
+                try: end = row.index(closer, start + 1, limit)
+                except ValueError: continue
+                forged.update(i for i in hits if start < i < end)
+        return forged
+
     torch_Tensor = torch.Tensor
     torch_int64  = torch.int64
 
@@ -1167,6 +1264,13 @@ def train_on_responses_only(
         for input_ids, old_labels in zip(input_ids_, labels_):
             n = len(input_ids)
             labels = [-100] * n
+            # Spans are found on a copy with forged markers made plain; labels copy the real ids.
+            source_ids = input_ids
+            if forged_openers:
+                forged = _forged_positions(input_ids if type(input_ids) is list else list(input_ids))
+                if forged:
+                    input_ids = list(input_ids)
+                    for i in forged: input_ids[i] = forged_filler
 
             use_old_labels = False
             if old_labels is not None:
@@ -1290,7 +1394,7 @@ def train_on_responses_only(
             apply_spans = spans[-1:] if last_response_only else spans
             for assistant_k, user_j in apply_spans:
                 if not use_old_labels:
-                    labels[assistant_k : user_j] = input_ids [assistant_k : user_j]
+                    labels[assistant_k : user_j] = source_ids[assistant_k : user_j]
                 else:
                     labels[assistant_k : user_j] = old_labels[assistant_k : user_j]
 
@@ -1310,6 +1414,7 @@ def train_on_responses_only(
                         except ValueError: stop = limit
                     labels[first : stop] = [-100] * (stop - first)
 
+            input_ids = source_ids
             # Outside kept spans labels are already -100, so masking everywhere is safe.
             if mask_out_lookup:
                 if mask_out_firsts is None:
