@@ -1424,7 +1424,6 @@ def _experts_are_expert_parallel(module) -> bool:
 
 
 # FP8Experts keeps the config's key, so the default "unsloth" must resolve here too.
-# transformers 5.27+ defaults to "auto" (grouped_mm or batched_mm per call).
 _UNSLOTH_FP8_EXPERTS_KEYS = ("grouped_mm", "batched_mm", "deepgemm", "unsloth", "auto")
 # Wrapped only where transformers registers them: adding "auto" to an older registry would make it a valid name.
 _FP8_EXPERTS_KEYS_IF_REGISTERED = ("auto",)

@@ -33,7 +33,6 @@ from unsloth_zoo.temporary_patches.moe_utils import forward_moe_backend
 
 
 def _transformers_default_experts():
-    # transformers 5.27 resolves an unset experts implementation to "auto"; earlier releases to "grouped_mm".
     from transformers.integrations.moe import ExpertsInterface
     return "auto" if "auto" in getattr(ExpertsInterface, "_global_mapping", {}) else "grouped_mm"
 

@@ -67,7 +67,6 @@ def test_lora_on_fp4_experts_with_the_default_experts_implementation():
     patch_peft_param_wrapper_fp4_expert_shape()
     model = _tiny_deepseek_v4_fp4()
     implementation = model.config._experts_implementation
-    # FP4-packed experts keep transformers' own default ("grouped_mm" before 5.27, "auto" from 5.27).
     assert implementation in ("grouped_mm", "auto"), implementation
     experts = _pack_experts_as_fp4(model.model.layers[0].mlp.experts)
     lora = LoraConfig(r = 4, target_modules = [], target_parameters = ["mlp.experts.gate_up_proj", "mlp.experts.down_proj"])

@@ -534,7 +534,6 @@ def patch_experts_interface():
                 )
                 requested_experts = None
             return original(self, requested_experts)
-        # FP4-packed experts keep transformers' default: "grouped_mm" (or "eager") before 5.27, "auto" from 5.27.
         if requested_experts is None and not _packs_fp4_experts(self):
             _warm_moe_backend(self)
             return UNSLOTH_EXPERTS_IMPLEMENTATION
