@@ -3101,12 +3101,14 @@ def test_qwen4_tree_rows_verify_and_commit_as_their_paths_chains(qwen4, monkeypa
     with _tree_mode(model, monkeypatch, held = False):
         engine = S.SpeculativeEngine(model, _rounds_only())
         engine.add(S.EngineRow(cache = _clone(cache), pending = ids[0][30], prompt = ids[0][:30]))
+        monkeypatch.setattr(inference, "_PLE_HASH_VERDICTS", {})
         for width, parents in QWEN4_TREES.items():
             assert inference.tree_verify_matches(engine, width), width
             (block, paths), tokens = _tree_block(parents), [*ids[1][:width]]
             tokens[1] = 1   # an end of sequence on the spine, in a branch row's neighbours but not its history
             logits, transaction = _qwen4_verified(lm, _clone(cache), tokens, block)
             transaction.abort()
+            assert inference._PLE_HASH_VERDICTS[next(key for key in inference._PLE_HASH_VERDICTS if key[0] == (width, 1))], width
             for row, path in enumerate(paths):
                 # A row is its path's row in a chain block as wide, the rows after it filler, to the kernels' noise.
                 chain, transaction = _qwen4_verified(lm, _clone(cache), [tokens[i] for i in path] + ids[0][: width - len(path)])

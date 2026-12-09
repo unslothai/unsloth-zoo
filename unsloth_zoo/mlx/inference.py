@@ -10497,6 +10497,9 @@ class _TreePLE:
         history = mx.concatenate([context, ids], axis = 1)
         cache.update_window(3, history, ngram.context_len)
         paths = mx.take(history[0], _path_window(self._tree, ngram.context_len + 1), axis = 0)
+        hashed = _tree_ple_hashed(ngram, paths)
+        if hashed is not None:
+            return hashed
         rows = ngram(paths[:, -1:], _PathHistory(paths[:, :-1]))
         return rows.reshape(1, *rows.shape[::2])
 
@@ -16588,16 +16591,19 @@ def _checked_ple_hash(base, module, ids, prefix):
     return None
 
 
-@functools.cache
-def _ple_hash_class(base):
+def _ple_hash_ready(module):
     from .utils import mlx_training_patches_active
 
+    active = vars(module).get("_unsloth_ple_hash")
+    return (active is not None and not module.training and not mlx_training_patches_active() and module.ngram_embedding is active[0]
+            and getattr(_VERIFY_STATE, "serving", False) and mx.default_device() == mx.gpu and _bindings_intact(active[1]))
+
+
+@functools.cache
+def _ple_hash_class(base):
     def __call__(self, input_ids, cache):
-        active = vars(self).get("_unsloth_ple_hash")
-        if (active is None or self.training or mlx_training_patches_active() or self.ngram_embedding is not active[0]
-                or cache is None or input_ids.ndim != 2 or input_ids.shape[0] != 1 or not 4 <= input_ids.shape[1] <= 8
-                or not getattr(_VERIFY_STATE, "serving", False) or mx.default_device() != mx.gpu
-                or not _bindings_intact(active[1])):
+        if (cache is None or input_ids.ndim != 2 or input_ids.shape[0] != 1 or not 4 <= input_ids.shape[1] <= 8
+                or not _ple_hash_ready(self)):
             return base.__call__(self, input_ids, cache)
         ctx = self.context_len
         prefix = cache[3]
@@ -16614,6 +16620,14 @@ def _ple_hash_class(base):
         return embeddings.reshape(*embeddings.shape[:-2], -1)
 
     return type(f"_GpuHash{base.__name__}", (base,), {"__call__": __call__})
+
+
+def _tree_ple_hashed(ngram, paths):
+    """A draft tree's n-gram rows, each hashing its own path history (`paths`, a row per tree row), in one fused hash."""
+    result = _checked_ple_hash(type(ngram).__base__, ngram, paths[:, -1:], paths[:, :-1]) if _ple_hash_ready(ngram) else None
+    if result is None:
+        return None
+    return ngram.ngram_embedding(result[1].reshape(1, paths.shape[0], -1)).reshape(1, paths.shape[0], -1)
 
 
 @contextmanager
