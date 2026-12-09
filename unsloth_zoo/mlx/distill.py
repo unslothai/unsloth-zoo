@@ -19,6 +19,7 @@
 # Bound at import: a deferred `import mlx.core` would resolve to the tests/mlx_simulation stub once that has replaced sys.modules["mlx.core"].
 import functools
 import os
+from contextlib import nullcontext
 from typing import NamedTuple
 
 import mlx.core as mx
@@ -470,6 +471,38 @@ def validate_gkd_config(gkd_beta, gkd_temperature, gkd_lmbda):
     return True
 
 
+ADAPTER_OFF_TEACHER = "base"
+
+
+def is_adapter_off_teacher(name):
+    """True for ``"base"``, the student's own base weights with its adapters off (a local folder named base is ``"./base"``)."""
+    return isinstance(name, str) and name.strip().lower() == ADAPTER_OFF_TEACHER
+
+
+def adapter_off_teacher(model, neftune=(), who="GKD"):
+    """The student with its LoRA adapters (and NEFTune) off, as a ``ReferencePolicy`` to score the teacher under."""
+    import warnings
+
+    from .preference import build_reference_policy
+    from .utils import iter_mlx_lora_modules
+
+    if next(iter(iter_mlx_lora_modules(model)), None) is None:
+        raise ValueError(
+            f"Unsloth: the {who} teacher 'base' is the student's base model with its LoRA adapters off, "
+            "but this model has no adapters. Load the student with LoRA, or pass a separate teacher."
+        )
+    try:
+        with warnings.catch_warnings():
+            # A loaded adapter's delta is exactly what the base teacher leaves out.
+            warnings.filterwarnings("ignore", message=r".*already carries a delta.*")
+            policy, _ = build_reference_policy(
+                model, reference_free=False, resume_provenance=None, neftune=neftune, objective_name=who,
+            )
+    except ValueError as error:
+        raise ValueError(f"Unsloth: the {who} teacher 'base' cannot recover the base model. {error}") from error
+    return policy
+
+
 def load_teacher(model_name_or_path):
     """Load a teacher in eval mode (mlx_lm.load already sets it; explicit so dropout-bearing teachers stay deterministic) and freeze it."""
     from mlx.utils import tree_flatten
@@ -502,7 +535,8 @@ def load_teacher(model_name_or_path):
 
 
 def build_gkd_loss_fn(teacher_model, args, vocab_size, batch_size,
-                      resident_bytes, system_bytes, student_model = None):
+                      resident_bytes, system_bytes, student_model = None, teacher_policy = None):
+    """``teacher_policy``: score the teacher as the student under it (the adapter-off base); ``teacher_model`` is then unused."""
     beta = float(getattr(args, "gkd_beta", 0.5))
     temperature = float(getattr(args, "gkd_temperature", 1.0))
     chunk_size = int(getattr(args, "gkd_chunk_size", DEFAULT_CHUNK_SIZE))
@@ -525,9 +559,13 @@ def build_gkd_loss_fn(teacher_model, args, vocab_size, batch_size,
 
     hidden_route = None
     if student_model is not None:
-        student_spec, teacher_spec = _gkd_head_spec(student_model), _gkd_head_spec(teacher_model)
+        student_spec = _gkd_head_spec(student_model)
+        teacher_spec = student_spec if teacher_policy is not None else _gkd_head_spec(teacher_model)
         if student_spec is not None and teacher_spec is not None:
             hidden_route = (student_spec, teacher_spec._replace(trainable = False))
+
+    def teacher_of(model):
+        return teacher_policy.activate(model) if teacher_policy is not None else nullcontext(teacher_model)
 
     def loss_fn(model, batch, lengths, labels=None):
         # Same positions as make_baseline_loss_fn: lengths window AND labels != -100.
@@ -538,16 +576,18 @@ def build_gkd_loss_fn(teacher_model, args, vocab_size, batch_size,
             mask = mx.logical_and(mask, _normalize_cce_label_dtype(labels[:, 1:]) != -100)
         if hidden_route is not None:
             weights = mask.astype(mx.float32) / mx.maximum(mask.sum(), 1)
+            with teacher_of(model) as teacher:
+                teacher_hidden, teacher_head = _head_inputs(teacher, hidden_route[1], inputs)
             student_hidden, student_head = _head_inputs(model, hidden_route[0], inputs)
-            teacher_hidden, teacher_head = _head_inputs(teacher_model, hidden_route[1], inputs)
             teacher_hidden = mx.stop_gradient(teacher_hidden)
             teacher_head = tuple(mx.stop_gradient(a) for a in teacher_head)
             loss_sum = _hidden_chunked_jsd_sum(beta, temperature, chunk_size, *hidden_route)
             loss = loss_sum(student_hidden, teacher_hidden, weights, student_head, teacher_head)[0]
             return loss, mask.sum()
         shifted_labels = mx.where(mask, mx.zeros_like(inputs), mx.full(inputs.shape, -100))
+        with teacher_of(model) as teacher:
+            teacher_logits = mx.stop_gradient(_model_logits(teacher(inputs)))
         student_logits = _model_logits(model(inputs))
-        teacher_logits = mx.stop_gradient(_model_logits(teacher_model(inputs)))
         loss = generalized_jsd_loss(
             student_logits, teacher_logits, shifted_labels,
             beta = beta, temperature = temperature, chunk_size = chunk_size,

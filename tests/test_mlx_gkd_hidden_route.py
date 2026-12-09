@@ -27,7 +27,8 @@ from mlx_simulation import mlx_is_simulated  # noqa: E402
 if mlx_is_simulated():
     pytest.skip(reason = "needs real MLX, the torch shim is installed", allow_module_level = True)
 
-from mlx.utils import tree_flatten  # noqa: E402
+from mlx.utils import tree_flatten, tree_unflatten  # noqa: E402
+from mlx_lm.tuner.utils import linear_to_lora_layers  # noqa: E402
 
 from unsloth_zoo.mlx import distill  # noqa: E402
 
@@ -43,15 +44,15 @@ def _model(vocab, tied, seed, hidden = 64):
     return model
 
 
-def _loss_fn(monkeypatch, route, student, teacher, beta, chunk, temperature, seq):
+def _loss_fn(monkeypatch, route, student, teacher, beta, chunk, temperature, seq, policy = None, **options):
     monkeypatch.setenv(distill.HIDDEN_HEAD_ENV, "1" if route else "0")
     args = types.SimpleNamespace(
         gkd_beta = beta, gkd_temperature = temperature, gkd_chunk_size = chunk,
-        max_seq_length = seq, gkd_skip_memory_preflight = True,
+        max_seq_length = seq, gkd_skip_memory_preflight = True, **options,
     )
     fn = distill.build_gkd_loss_fn(
         teacher, args, vocab_size = 1, batch_size = 1, resident_bytes = 0, system_bytes = 1 << 50,
-        student_model = student,
+        student_model = student, teacher_policy = policy,
     )
     assert fn._unsloth_gkd_hidden_route is route
     return fn
@@ -112,6 +113,28 @@ def test_float16_student_gets_the_float32_gradient(monkeypatch, route):
     want, got = (dict(tree_flatten(g)) for g in grads)
     for name, grad in want.items():
         assert mx.linalg.norm(got[name] - grad).item() < 0.02 * mx.linalg.norm(grad).item(), name
+
+
+def _labels(lengths, width):
+    return mx.where((mx.arange(1, width) >= lengths[:, :1]) & (mx.arange(1, width) < lengths[:, 1:]), 0, -100)
+
+
+@pytest.mark.parametrize("route", [True, False])
+def test_base_teacher_is_the_adapter_off_student(monkeypatch, route):
+    student = _model(64, True, 0)
+    student.freeze()
+    linear_to_lora_layers(student, 2, {"rank": 4, "scale": 2.0, "dropout": 0.0, "keys": ["self_attn.q_proj"]})
+    policy = distill.adapter_off_teacher(student)
+    batch, lengths = mx.random.randint(1, 64, (2, 12)), mx.array([[4, 12], [6, 10]])
+    # A fresh adapter is the base itself: forward KL gives exactly zero loss and gradient.
+    loss, _, grads, _ = _step(_loss_fn(monkeypatch, route, student, None, 0.0, 4, 1.0, 12, policy), student, batch, lengths)
+    assert loss == 0.0 and all(mx.all(g == 0).item() for g in grads.values())
+    student.update(tree_unflatten([(k, 0.05 * mx.random.normal(g.shape)) for k, g in grads.items() if k.endswith("lora_b")]))
+    with policy.activate(student) as teacher:
+        base = teacher(batch[:, :-1])
+    expected = distill.generalized_jsd_loss(student(batch[:, :-1]), base, _labels(lengths, 12), chunk_size = 0).item()
+    loss = _step(_loss_fn(monkeypatch, route, student, None, 0.5, 4, 1.0, 12, policy), student, batch, lengths)[0]
+    assert loss > 1e-4 and loss == pytest.approx(expected, abs = 1e-5)
 
 
 def test_hidden_route_lowers_the_peak(monkeypatch):
