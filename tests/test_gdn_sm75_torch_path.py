@@ -168,10 +168,7 @@ def test_packed_rows_compile_fullgraph_across_document_counts():
 
 @pytest.mark.parametrize("packed", [False, True])
 def test_inductor_backward_column_slices_across_lengths(packed):
-    """float16 q / k / v as column slices of one fused [B, T, D] activation (the conv output, as transformers splits
-    it), compiled by Inductor with dynamic lengths. A preserve-format float32 copy of such a slice had a fake batch
-    stride the Inductor buffer did not, so the backward was compiled for the first dynamic length's strides and the
-    next length failed its input stride asserts."""
+    """q / k / v as column slices of one fused activation: one dynamic Inductor graph serves every length."""
     torch._dynamo.reset()
     H, K, V = 2, 16, 16
     D = 2 * H * K + H * V

@@ -144,9 +144,7 @@ def _chunked(q, k, v, g, beta, scale, initial_state, output_final_state, mm_dtyp
     pad = N * C - T
     # float32 math (float64 inputs keep float64: the oracle tests run the same code exactly).
     acc = torch.float64 if q.dtype == torch.float64 else torch.float32
-    # Dense copies: a preserve-format copy of a column slice (q / k / v of the fused conv output) keeps a fake batch
-    # stride Inductor's buffer does not, so AOTAutograd compiles the backward for the first length's concrete strides
-    # and the next length fails the backward's input stride asserts.
+    # Dense copies: a preserve-format copy of a fused-conv column slice pins the compiled backward to one length's strides.
     q, k, v = (x.transpose(1, 2).to(acc, memory_format = torch.contiguous_format) for x in (q, k, v))
     beta, g = (x.transpose(1, 2).to(acc, memory_format = torch.contiguous_format) for x in (beta, g))
     if pad:
