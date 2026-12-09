@@ -670,8 +670,75 @@ def _config_ties_word_embeddings(config):
     return True
 
 
-def convert_mlx_dir_to_peft(src, dst, module_types=None):
-    """Convert an mlx-lm adapter directory to a PEFT LoRA directory."""
+# mlx-vlm keeps a vision-language model's text decoder at `language_model.model.layers.N`, while transformers keeps it
+# at the prefix below (read from each family's modeling file); the names inside a decoder layer match. Families not
+# listed here are refused rather than guessed, since a wrong prefix gives an adapter that binds to nothing.
+_MLX_VLM_TEXT_PREFIX = "language_model.model."
+_MLX_VLM_TEXT_STACK = re.compile(r"^language_model\.model\.layers\.\d+\.")
+_VLM_TEXT_DECODER_PEFT_PREFIX = {
+    "gemma3": "model.language_model.",
+    "gemma3n": "model.language_model.",
+    "gemma4": "model.language_model.",
+    "llava": "model.language_model.",
+    "mistral3": "model.language_model.",
+    "paligemma": "model.language_model.",
+    "qwen2_vl": "model.language_model.",
+    "qwen2_5_vl": "model.language_model.",
+    "qwen3_vl": "model.language_model.",
+    "qwen3_vl_moe": "model.language_model.",
+    "qwen3_5": "model.language_model.",
+    "qwen3_5_moe": "model.language_model.",
+    "llama4": "language_model.model.",
+}
+_NON_TEXT_TOWER_PREFIXES = (
+    "vision_tower.", "vision_model.", "visual.", "audio_tower.", "audio_model.",
+    "multi_modal_projector.", "mm_projector.", "embed_vision.", "embed_audio.",
+    "vision_adapter.", "vision_projection.",
+)
+
+
+def _vlm_text_decoder_prefix(model_type):
+    return _VLM_TEXT_DECODER_PEFT_PREFIX.get(str(model_type or "").lower())
+
+
+def _peft_module_path(path, module_types=None, model_type=None):
+    """Map an MLX adapter module path to its transformers path; returns (peft_path, None) or (None, reason)."""
+    if _MLX_VLM_TEXT_STACK.match(path):
+        prefix = _vlm_text_decoder_prefix(model_type)
+        if prefix is None:
+            return None, (
+                "text decoder of an mlx-vlm model whose transformers module "
+                f"layout is not mapped for PEFT export (model_type="
+                f"{model_type!r}); save this adapter in MLX format instead"
+            )
+        return prefix + path[len(_MLX_VLM_TEXT_PREFIX):], None
+    if (module_types or {}).get(path) is not None or re.match(
+        r"^model\.layers\.\d+\.", path
+    ) is not None:
+        return path, None
+    if path.startswith(_NON_TEXT_TOWER_PREFIXES):
+        return None, (
+            "LoRA on a vision/audio tower or projector; PEFT and GGUF LoRA "
+            "export only cover the text decoder, so retrain with "
+            "finetune_vision_layers=False or save this adapter in MLX format"
+        )
+    return None, (
+        "outside a Hugging-Face-mirroring transformer stack, so PEFT "
+        "export could emit an adapter that binds to nothing — save "
+        "this adapter in MLX format instead"
+    )
+
+
+def _peft_full_state_path(path, model_type=None):
+    prefix = _vlm_text_decoder_prefix(model_type)
+    if prefix is not None and path.startswith(_MLX_VLM_TEXT_PREFIX):
+        return prefix + path[len(_MLX_VLM_TEXT_PREFIX):]
+    return path
+
+
+def convert_mlx_dir_to_peft(src, dst, module_types=None, model_type=None):
+    """Convert an mlx-lm / mlx-vlm adapter directory to a PEFT LoRA directory; model_type maps an mlx-vlm text
+    decoder (`language_model.model.layers.N`) to the transformers module path of the same family."""
     for _path, _kind in (module_types or {}).items():
         if _kind != "linear":
             raise ValueError(
@@ -702,6 +769,7 @@ def convert_mlx_dir_to_peft(src, dst, module_types=None):
     _validate_full_state_origins(fs_origins)
     tensors = load_file(os.path.join(src, MLX_WEIGHTS_FILE))
     pairs = {}
+    peft_names = {}
     rejected = {}
     full_state_out = {}
     for key, tensor in tensors.items():
@@ -737,15 +805,11 @@ def convert_mlx_dir_to_peft(src, dst, module_types=None):
             )
             continue
         path = m.group(1)
-        if (module_types or {}).get(path) is None and re.match(
-            r"^model\.layers\.\d+\.", path
-        ) is None:
-            rejected[key] = (
-                "outside a Hugging-Face-mirroring transformer stack, so PEFT "
-                "export could emit an adapter that binds to nothing — save "
-                "this adapter in MLX format instead"
-            )
+        peft_path, why = _peft_module_path(path, module_types, model_type)
+        if peft_path is None:
+            rejected[key] = why
             continue
+        peft_names[path] = peft_path
         pairs.setdefault(path, {})[m.group(2)] = tensor
     for path, pair in list(pairs.items()):
         if "a" not in pair or "b" not in pair:
@@ -791,15 +855,16 @@ def convert_mlx_dir_to_peft(src, dst, module_types=None):
     for path in sorted(pairs):
         a, b = pairs[path]["a"], pairs[path]["b"]
         rank = _lora_pair_rank(path, a, b, 1)
-        out[f"{_PEFT_PREFIX}{path}.lora_A.weight"] = transpose(a)
-        out[f"{_PEFT_PREFIX}{path}.lora_B.weight"] = transpose(b)
+        hf_path = peft_names[path]
+        out[f"{_PEFT_PREFIX}{hf_path}.lora_A.weight"] = transpose(a)
+        out[f"{_PEFT_PREFIX}{hf_path}.lora_B.weight"] = transpose(b)
         if "m_vec" in pairs[path]:
             _mv = pairs[path]["m_vec"]
             _check_dora_magnitude(path, _mv, int(b.shape[1]))
-            out[f"{_PEFT_PREFIX}{path}.lora_magnitude_vector"] = _mv
-        ranks[path] = rank
+            out[f"{_PEFT_PREFIX}{hf_path}.lora_magnitude_vector"] = _mv
+        ranks[hf_path] = rank
         scale = float(scale_map.get(path, global_scale))
-        alphas[path] = scale * rank
+        alphas[hf_path] = scale * rank
     from collections import Counter
     ref_rank = Counter(ranks.values()).most_common(1)[0][0]
     ref_alpha = Counter(alphas.values()).most_common(1)[0][0]
@@ -839,18 +904,22 @@ def convert_mlx_dir_to_peft(src, dst, module_types=None):
         p for p, origin in fs_origins.items() if origin == "modules_to_save"
     )
     if _m2s_list:
-        peft_cfg["modules_to_save"] = _m2s_list
+        peft_cfg["modules_to_save"] = [
+            _peft_full_state_path(p, model_type) for p in _m2s_list
+        ]
     for _p, _entries in sorted(full_state_out.items()):
         _wrapped = _p in pairs
+        _hp = _peft_full_state_path(_p, model_type)
         for _tname, _tensor in sorted(_entries.items()):
             if _wrapped:
-                out[f"{_PEFT_PREFIX}{_p}.base_layer.{_tname}"] = _tensor
+                out[f"{_PEFT_PREFIX}{_hp}.base_layer.{_tname}"] = _tensor
             else:
-                out[f"{_PEFT_PREFIX}{_p}.{_tname}"] = _tensor
+                out[f"{_PEFT_PREFIX}{_hp}.{_tname}"] = _tensor
     return _publish_adapter_dir(dst, PEFT_WEIGHTS_FILE, out, peft_cfg, save_file)
 
 
-def export_peft_adapter(src, dst, *, base_config=None, module_types=None):
+def export_peft_adapter(src, dst, *, base_config=None, module_types=None,
+                        model_type=None):
     """Public wrapper: convert an mlx-lm adapter directory to PEFT format."""
     if base_config is not None and _config_ties_word_embeddings(base_config):
         try:
@@ -867,4 +936,8 @@ def export_peft_adapter(src, dst, *, base_config=None, module_types=None):
             raise ValueError(
                 f"Unsloth MLX: {_m2s_emb} carry {_TIED_FULL_STATE_REASON}."
             )
-    return convert_mlx_dir_to_peft(src, dst, module_types=module_types)
+    if model_type is None and isinstance(base_config, dict):
+        model_type = base_config.get("model_type")
+    return convert_mlx_dir_to_peft(
+        src, dst, module_types=module_types, model_type=model_type,
+    )
