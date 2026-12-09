@@ -223,13 +223,13 @@ def test_padded_path_honours_no_compiled_addmm(force, no_compiled_addmm):
 def test_padded_on_gpu_bf16(force, compiled):
     # Real device GEMMs at a LoRA-sized shape: the padded arm is no further from fp64 than the unpadded one.
     torch.manual_seed(0)
-    T, D, r, O = 78, 1024, 16, 2048
+    T, D, r, N = 78, 1024, 16, 2048
     lora_A = torch.nn.Linear(D, r, bias = False, device = "cuda", dtype = torch.bfloat16)
-    lora_B = torch.nn.Linear(r, O, bias = True, device = "cuda", dtype = torch.bfloat16)
+    lora_B = torch.nn.Linear(r, N, bias = True, device = "cuda", dtype = torch.bfloat16)
     torch.nn.init.normal_(lora_B.weight, std = 0.05)
     x = torch.randn(T, D, device = "cuda", dtype = torch.bfloat16, requires_grad = True)
-    result = torch.randn(T, O, device = "cuda", dtype = torch.bfloat16)
-    cot = torch.randn(T, O, device = "cuda", dtype = torch.bfloat16)
+    result = torch.randn(T, N, device = "cuda", dtype = torch.bfloat16)
+    cot = torch.randn(T, N, device = "cuda", dtype = torch.bfloat16)
     params = (x, lora_A.weight, lora_B.weight, lora_B.bias)
     xd, A, B, b = (p.detach().double().requires_grad_(True) for p in params)
     ref = result.double() + 0.5 * ((xd @ A.t()) @ B.t() + b)
