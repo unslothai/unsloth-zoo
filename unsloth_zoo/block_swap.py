@@ -1775,8 +1775,23 @@ class BlockSwap:
                 if not self._plan_disk(e):
                     raise
                 self._compress, self._decoders, self._encode_scratch = False, {}, 0
-                sizes, self._host_walk, need, peak, slack = host_walk()
-                self._host_own = _check_host_fit(sizes + [self._staging_bytes()], on_host = need - peak, slack = slack)
+                # The blocks planned for disk spill before any kept block packs (_pack), so the host RAM their
+                # originals hold comes back first. Recheck with the same measure; while it still refuses, one more
+                # host block goes to disk (the last kept in sweep order), until none is left to move.
+                self._spill_first = True
+                while True:
+                    sizes, self._host_walk, need, peak, slack = host_walk()
+                    freed = sum(self._host_credit[k] for k in self._to_spill if k < len(self._host_credit))
+                    try:
+                        self._host_own = _check_host_fit(sizes + [self._staging_bytes()],
+                                                         on_host = need - peak + freed, slack = slack)
+                        break
+                    except ValueError:
+                        more = [k for k, b in enumerate(self.blocks) if b.disk is None and k not in self._to_spill
+                                and k not in self._vram and len(b.sizes) == 1 and b.params]
+                        if not more:
+                            raise
+                        self._to_spill = set(self._to_spill) | {more[-1]}
         except Exception:
             self._decoders = {}
             _end_host_session()
@@ -2224,6 +2239,12 @@ class BlockSwap:
             self._release(b)
             # Not published: the host walk counts VRAM-tier blocks as zero bytes and assumes every block through
             # the published index is packed, which host blocks before it are not yet.
+        if getattr(self, "_spill_first", False):
+            # Host RAM refused the install: the planned disk blocks free their host originals before packing.
+            self._prespilled = set()
+            for k in sorted(self._to_spill):
+                if self._to_disk(k, self.blocks[k]):
+                    self._prespilled.add(k)
         # Block by block, releasing each original as soon as it is packed: never two host copies of the tail.
         if self._pack_registered():
             return
@@ -2332,6 +2353,8 @@ class BlockSwap:
         """Packing step of a disk-tier block: spill it unless spilled at load, then release it."""
         if not self._on_disk(k):
             return False
+        if k in getattr(self, "_prespilled", ()):
+            return True
         dec = self._disk_decoders.get(torch.device(next(iter(b.sizes)))) if self._disk_decoders and b.sizes else None
         if b.disk is None:
             b.spill(encode_device = dec.device if dec is not None else None, index = self._ckpt_index)
