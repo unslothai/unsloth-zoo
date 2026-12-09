@@ -22,6 +22,7 @@ __all__ = [
 ]
 
 import functools
+import itertools
 import importlib
 import inspect
 import math
@@ -977,6 +978,36 @@ def _packed_causal_segments(mask, q_len, k_len):
     return segments
 
 
+# Documents are attended at a length rounded up to this: torch's CPU flash kernel is ~3x slower on lengths off a
+# multiple of 32 (bf16, 101-300 tokens, Xeon 8559C), and every new length grows the heap (1.6 GB over 200 lengths).
+_PACKED_LENGTH_MULTIPLE = 64
+
+
+def _packed_documents_attention(original, module, query, key, value, segments, kwargs):
+    """Each document's rows of query / key / value attended as causal attention, outputs [B, T, H, D] in order.
+
+    A document of n tokens is attended at n rounded up to _PACKED_LENGTH_MULTIPLE by taking the following tokens of
+    the row (or zero padding past its end) as extra trailing queries and keys: under is_causal the first n queries never
+    see a later key, so their outputs are the document's own; the extra outputs are dropped and get no gradient."""
+    q_len = query.shape[-2]
+    multiple = _PACKED_LENGTH_MULTIPLE
+    rows = []
+    for b, lengths in enumerate(segments):
+        q, k, v = (x[b:b + 1] for x in (query, key, value))
+        reach = max(start + -(-n // multiple) * multiple
+                    for start, n in zip(itertools.accumulate([0] + lengths[:-1]), lengths))
+        if reach > q_len:
+            q, k, v = (F.pad(x, (0, 0, 0, reach - q_len)) for x in (q, k, v))
+        outs, start = [], 0
+        for n in lengths:
+            end = start + -(-n // multiple) * multiple
+            out = original(module, q[:, :, start:end], k[:, :, start:end], v[:, :, start:end], None, **kwargs)[0]
+            outs.append(out[:, :n])
+            start += n
+        rows.append(torch.cat(outs, dim = 1))
+    return rows[0] if len(rows) == 1 else torch.cat(rows, dim = 0)
+
+
 def patch_cpu_sdpa_packed_documents():
     """Packed / padding-free CPU attention one document at a time with is_causal.
 
@@ -1009,11 +1040,7 @@ def patch_cpu_sdpa_packed_documents():
         if segments is None or len(segments) != query.shape[0]:  # a broadcast mask row would drop batch rows
             return original(module, query, key, value, attention_mask, *args, **kwargs)
         SDPA_PACKED_ENGAGED[0] += 1
-        rows = []
-        for b, lengths in enumerate(segments):
-            parts = (x[b:b + 1].split(lengths, dim = 2) for x in (query, key, value))
-            rows.append(torch.cat([original(module, q, k, v, None, **kwargs)[0] for q, k, v in zip(*parts)], dim = 1))
-        return (rows[0] if len(rows) == 1 else torch.cat(rows, dim = 0)), None
+        return _packed_documents_attention(original, module, query, key, value, segments, kwargs), None
 
     sdpa_attention_forward._unsloth_cpu_packed = True
     if not _CAUSAL_PAD_STEP_HOOK:

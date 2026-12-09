@@ -111,7 +111,8 @@ def test_same_attention_per_document(mapping, dtype):
         o.backward(go)
         outs.append((o, q.grad, k.grad, v.grad))
     assert calls[0] == (seq, False, False)
-    assert calls[1:] == [(n, True, n > 1) for lengths in rows for n in lengths]  # one query: no mask needed
+    # Each document runs causal at its length rounded up to 64 (the row's next tokens, or zero padding past its end).
+    assert calls[1:] == [(-(-n // 64) * 64, True, True) for lengths in rows for n in lengths]
     assert ops.SDPA_PACKED_ENGAGED[0] == 1
     tol = 1e-5 if dtype == torch.float32 else 2e-2
     for a, b in zip(*outs):
