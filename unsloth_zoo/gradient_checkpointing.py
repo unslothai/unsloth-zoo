@@ -2603,7 +2603,7 @@ pass
 class _ForwardOrder(list):
     """Weak refs to one forward's records in pack order. Records hold their own order, so the offloader keeps only
     the newest and an abandoned forward's metadata dies with its records."""
-    __slots__ = ("forward_id", "backward_started", "counted", "host_copies", "__weakref__")
+    __slots__ = ("forward_id", "backward_started", "counted", "host_copies", "keep_slots", "__weakref__")
 
     def __init__(self, forward_id = 0):
         super().__init__()
@@ -2611,6 +2611,7 @@ class _ForwardOrder(list):
         self.backward_started = False
         self.counted = False
         self.host_copies = {}  # _host_copy_key -> (StorageWeakRef, weakref to the record holding the host copy)
+        self.keep_slots = []   # stream keep-last window: a record's index, or None for a parameter kept on the device
 pass
 
 
@@ -2964,6 +2965,12 @@ class NonReentrantActivationOffloader:
         reason = self._keep_reason(x, nbytes)
         if reason is not None:
             self._keep(reason, nbytes)
+            if reason == "param" and self.stream_mode and self.keep_last > 0:
+                # A copied parameter took a keep-last slot and pushed the activation before it to the host: keep
+                # doing that, else the last chunk of a checkpointed loss pins the whole hidden state until backward.
+                order = self._current_order()
+                order.keep_slots.append(None)
+                self._evict_keep_last(order)
             # Detached: an op that saves its own output would otherwise hold itself through its grad_fn.
             x = x.detach()
             return None, x, _saved_version(x)
@@ -2983,18 +2990,25 @@ class NonReentrantActivationOffloader:
             record.device_tensor = x
             record.version = _saved_version(x)
             self.stats["kept"] += 1
-            if record.index >= self.keep_last:
-                older = order[record.index - self.keep_last]()
-                if older is not None and older.host is None and older.device_tensor is not None:
-                    # Copied now, not at its own pack: a change made in between is raised at unpack.
-                    older.version_error = _saved_version_error(older.device_tensor, older.version)
-                    older.version = None
-                    self._to_host(older, older.device_tensor)
-                    older.device_tensor = None
-                    self.stats["kept"] -= 1
+            order.keep_slots.append(record.index)
+            self._evict_keep_last(order)
         else:
             self._to_host(record, x)
         return record
+    pass
+
+    def _evict_keep_last(self, order):
+        """Copy the record keep_last slots before the newest one to the host if it is still on the device."""
+        slot = len(order.keep_slots) - 1 - self.keep_last
+        if slot < 0 or order.keep_slots[slot] is None: return
+        older = order[order.keep_slots[slot]]()
+        if older is not None and older.host is None and older.device_tensor is not None:
+            # Copied now, not at its own pack: a change made in between is raised at unpack.
+            older.version_error = _saved_version_error(older.device_tensor, older.version)
+            older.version = None
+            self._to_host(older, older.device_tensor)
+            older.device_tensor = None
+            self.stats["kept"] -= 1
     pass
 
     def _prefetch(self, index, order = None):

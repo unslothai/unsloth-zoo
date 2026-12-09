@@ -125,6 +125,28 @@ def test_parameter_inputs_stay_on_device(G, transpose, stream_mode):
         assert torch.equal(a, b)
 
 
+@pytest.mark.parametrize("keep_last", [1, 2, 3])
+def test_stream_kept_parameter_still_advances_keep_last(G, monkeypatch, keep_last):
+    """Stream mode: the weight used to take a keep-last slot and push the hidden chunk before it to the host. Kept
+    on the device, it still must, else the last chunk view pins the whole hidden state until backward."""
+    monkeypatch.setenv("UNSLOTH_GC_STREAM_KEEP_LAST", str(keep_last))
+    hidden = torch.randn(16, 16, requires_grad = True) * 2
+    weight = torch.nn.Parameter(torch.randn(8, 16))
+
+    def chunks_on_device(offloader):
+        records, alive = [], []  # alive: a dead newest record would start a new forward
+        for i in range(0, 16, 4):
+            records.append(offloader.pack(hidden[i : i + 4]))
+            alive.append(offloader.pack(weight))
+        return [i for i, r in enumerate(records) if r.device_tensor is not None]
+
+    kept = chunks_on_device(_offloader(G, stream_mode = True))
+    monkeypatch.setenv("UNSLOTH_GC_OFFLOAD_PARAMS", "1")
+    copied = chunks_on_device(_offloader(G, stream_mode = True))
+    # Copied, the window's last keep_last slots alternate weight, chunk, weight, ...: keep_last // 2 chunks stay.
+    assert kept == copied and len(kept) == keep_last // 2
+
+
 def test_kill_switch_offloads_parameters(G, monkeypatch):
     monkeypatch.setenv("UNSLOTH_GC_OFFLOAD_PARAMS", "1")
     reference, _, _ = _run(G, None, False)
