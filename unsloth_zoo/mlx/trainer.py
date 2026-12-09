@@ -660,6 +660,7 @@ from .grpo import (
     grpo_reward_funcs,
     grpo_sample_weighting,
     grpo_sampling,
+    grpo_score_centering_k,
     grpo_stochastic_forward,
     make_grpo_cce_loss_fn,
     make_grpo_eval_fn,
@@ -6399,6 +6400,7 @@ class MLXTrainer:
                 objective = grpo_objective(
                     args, rollout_logps_as_old=batches.rollout_old,
                     importance_sampling=bool(args.vllm_importance_sampling_correction) and batches.sampler_logps,
+                    score_centering=batches.sampler_head,
                 )
                 if _reference is None:
                     _reference = self._build_reference(model, resume_provenance=None)
@@ -7293,6 +7295,7 @@ class MLXTrainer:
                             sample_weighting=grpo_sample_weighting(args), **self._grpo_vision_options(),
                             rollout_logprobs_as_old=args.rollout_logprobs_as_old and not self._grpo_vllm,
                             sampler_logprobs=self._grpo_reads_sampler(args),
+                            sampler_head=objective.score_centering,  # the training loss's own decision
                         )
                         plan.bind(
                             model, self.reward_funcs, trainer_state=self.state,
@@ -10317,6 +10320,8 @@ class MLXGRPOTrainer(MLXTrainer):
                 "Unsloth MLX GRPO: prompts are ordered as TRL's RepeatSampler orders "
                 "them; set shuffle_dataset=False for dataset order."
             )
+        vision = self._grpo_vision_options()
+        centering = grpo_score_centering_k(args, vllm=self._grpo_vllm, processor=vision.get("processor"))
         plan = create_grpo_batch_plan(
             dataset, self.tokenizer, num_generations=args.num_generations,
             batch_size=args.per_device_train_batch_size,
@@ -10332,18 +10337,19 @@ class MLXGRPOTrainer(MLXTrainer):
             # vLLM rollouts return no MLX log-prob arrays.
             rollout_logprobs_as_old=args.rollout_logprobs_as_old and not self._grpo_vllm,
             sampler_logprobs=self._grpo_reads_sampler(args),
+            sampler_head=centering,
             # A noisy training forward would score pi_old with the step's own noise draw.
             score_old_logps=bool(args.vllm_importance_sampling_correction) and (
                 grpo_stochastic_forward(self.model, args) or os.environ.get("UNSLOTH_GRPO_SCORE_OLD_LOGPS", "0") == "1"
             ),
-            **self._grpo_vision_options(), **grpo_layout_options(
+            **vision, **grpo_layout_options(
                 grpo_objective(args), distributed=getattr(self, "distributed_world_size", 1) > 1,
             ),
             sample_weighting=grpo_sample_weighting(args),
             prefix_grouping=grpo_prefix_grouping(
                 args, distributed=getattr(self, "distributed_world_size", 1) > 1, model=self.model,
                 announced=vars(self).setdefault("_grpo_prefix_announced", set()),
-                hint=self.is_main_process,
+                hint=self.is_main_process, score_centering=centering,
             ),
             # =1 scores every old log-prob in a forward of its own, whose dropout or NEFTune noise moves a first ratio off 1.
             first_pass_old_logps=os.environ.get("UNSLOTH_GRPO_SCORE_OLD_LOGPS", "0") != "1",

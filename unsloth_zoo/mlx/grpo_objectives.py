@@ -171,6 +171,46 @@ def importance_weights(log_ratio, mask, mode, low, high):
     return mx.stop_gradient(mx.where((weights >= low) & (weights <= high), weights, _scalar(0.0)))
 
 
+SCORE_CENTERING_SUMS = 5
+
+
+def score_centering_correction(train_head, sampler_head, head_mask, weight, eps=1e-6):
+    """CUDA Unsloth's score centering (arXiv 2609.20807) per token: sum_H sg[q w(p / q) - alpha p] log p with
+    alpha = rho w(1 / rho), rho = (1 - q(H)) / (1 - p(H)), weight mapping log ratios to IS weights; and its sums."""
+    zero = _scalar(0.0)
+    head_mask = head_mask & mx.isfinite(train_head)  # a masked vocabulary entry (-inf logit) is no head member
+    train = mx.where(head_mask, train_head, zero)
+    p = mx.where(head_mask, mx.exp(mx.stop_gradient(train)), zero)
+    # A non-finite sampler entry has no sampler mass and adds no q w; its trainer mass stays, as CUDA's.
+    q_valid = head_mask & mx.isfinite(sampler_head)
+    sampler = mx.where(q_valid, sampler_head, zero)
+    q = mx.where(q_valid, mx.exp(sampler), zero)
+    p_mass, q_mass = p.sum(-1), q.sum(-1)
+    rho = mx.maximum(1 - q_mass, eps) / mx.maximum(1 - p_mass, eps)
+    alpha = rho * weight(-mx.log(rho))
+    q_weighted = mx.where(q_valid, q * weight(mx.stop_gradient(train) - sampler), zero)
+    residual = mx.where(head_mask, q_weighted - alpha[..., None] * p, zero)
+    return (residual * train).sum(-1), q_mass, p_mass
+
+
+def score_centering_sums(correction, q_mass, p_mass, head_mask, mask):
+    matched = head_mask.any(-1).astype(mx.float32)
+    return mx.stop_gradient(mx.stack([
+        mask.sum(), matched.sum(), (correction * matched).sum(), (q_mass * matched).sum(), (p_mass * matched).sum(),
+    ]).astype(mx.float32))
+
+
+def score_centering_metrics(sums):
+    """CUDA Unsloth's score_centering/* metrics from pooled score_centering_sums."""
+    tokens, matched, correction, q_mass, p_mass = (float(x) for x in sums)
+    return {
+        "score_centering/matched_token_frac": matched / max(tokens, 1.0),
+        "score_centering/correction_mean": correction / max(matched, 1.0),
+        "score_centering/sampler_head_mass": q_mass / max(matched, 1.0),
+        "score_centering/train_head_mass": p_mass / max(matched, 1.0),
+    }
+
+
 def policy_term(objective, new, coef_1, log_ratio, advantages, mask, reinforce_weight=None, importance=None):
     """Per-token policy loss of objective.loss_type; coef_1 is the (token or sequence) importance weight, log_ratio
     its per-token log, advantages [rows, 1]; importance holds the rollout importance weights, which VESPO reads in its

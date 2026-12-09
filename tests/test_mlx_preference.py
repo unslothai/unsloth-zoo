@@ -4069,6 +4069,43 @@ def test_grpo_rollout_mismatch_metrics_match_unsloth_cuda(monkeypatch, tmp_path,
     assert grpo_layout_options(objective) == {"group_by_length": True, "skip_zero_advantage": True, "forward_zero_advantage": True}  # noqa: E501
 
 
+@pytest.mark.parametrize("mode,clip", [(None, None), ("token_truncate", (0.0, 2.0)), ("token_mask", (0.9, 1.1)), ("sequence_mask", (0.5, None))])  # noqa: E501
+def test_grpo_score_centering_matches_unsloth_cuda(mode, clip):
+    import numpy as np, torch, mlx.core as mx, unsloth_zoo.rl_replacements as cuda  # noqa: E401
+    from unsloth_zoo.mlx.grpo import GRPOObjective, _reduce, grpo_score_centering, grpo_terms
+    from unsloth_zoo.mlx.grpo_objectives import score_centering_metrics
+    g, (rows, width, k, vocab) = torch.Generator().manual_seed(5), (3, 5, 4, 9)
+    logits = torch.randn(rows, width, vocab, generator=g) * 2
+    ids = torch.rand(rows, width, vocab, generator=g).argsort(-1)[..., :k]  # distinct per row and position
+    ids[0, 1, 3], ids[1, 4] = -1, -1  # a missing slot; a scored token without a head
+    gather = lambda t: torch.log_softmax(t, -1).gather(-1, ids.clamp(min=0))  # noqa: E731
+    head, sampler_head = gather(logits).requires_grad_(), gather(logits + 0.7 * torch.randn(logits.shape, generator=g))
+    sampler_head[2, 3, 0] = -math.inf  # outside the sampler's support: no q w, p still counted
+    sampler_head[1, 2] = head.data[1, 2] = torch.tensor([0.4, 0.3, 0.2, 0.1]).log()  # both tails within float32 noise of 0
+    head.data[2, 0, 1], sampler_head[0, 1, 0] = -math.inf, math.nan  # a masked vocabulary entry; a non-finite sampler entry
+    sampler_head[1, 1, 0] = head.data[1, 1, 0] - 25  # a head log ratio past the +-20 bound
+    new, mask, adv = torch.randn(rows, width, generator=g) * 0.3 - 1, (torch.rand(rows, width, generator=g) > 0.2).float(), torch.tensor([1.0, -0.5, 2.0])  # noqa: E501
+    mask[0, 1] = mask[2, 3] = mask[2, 0] = mask[1, 4] = mask[1, 1] = 1
+    old, leaf = new + 0.3 * torch.randn(rows, width, generator=g), new.clone().requires_grad_()
+    weights = {} if mode is None else dict(vllm_importance_sampling_mode=mode, vllm_importance_sampling_clip_min=clip[0], vllm_importance_sampling_clip_max=clip[1])  # noqa: E501
+    trainer = types.SimpleNamespace(_metrics={"train": {}, "eval": {}})
+    correction = cuda.grpo_score_centering_term(trainer, weights, [head], ids, sampler_head, mask, rollout_logps_as_old=mode is not None)  # noqa: E501
+    entropy_mask = (torch.rand(rows, width, generator=g) > 0.3) & mask.bool()  # applied after the centering term, as CUDA
+    loss, *_ = cuda.grpo_compute_loss(old, leaf, old, None, torch.zeros(rows, width, dtype=torch.long), mask, 0.0, adv, loss_type="reinforce", max_completion_length=8, num_items_in_batch=10.0, current_gradient_accumulation_steps=2, score_centering_correction=correction, entropy_mask=entropy_mask, **weights, **(dict(rollout_logps_as_old=True) if mode else {}))  # noqa: E501
+    loss.backward()
+    objective = GRPOObjective("reinforce", 0.0, rollout_logps_as_old=mode is not None, score_centering=k, **weights)
+    I, Q, A, M, O, E = (mx.array(t.detach().numpy()) for t in (ids.int(), sampler_head, adv, mask, old, entropy_mask.float()))
+
+    def scaled(values, train_head):
+        correction, _ = grpo_score_centering(objective, train_head, (I, Q), M, bypass=mode is not None)
+        return _reduce(objective, grpo_terms(objective, values, A, M, old=O, correction=correction, entropy_mask=E)[0], M, mx.array([1.0, 10.0]))  # noqa: E501
+    N, H = mx.array(new.numpy()), mx.array(head.detach().numpy())
+    assert scaled(N, H).item() == pytest.approx(2 * loss.item(), rel=1e-5, abs=1e-7) and np.abs(head.grad.numpy()).max() > 0
+    assert all(np.allclose(np.array(ours), 2 * theirs.grad.numpy(), rtol=1e-4, atol=1e-7) for ours, theirs in zip(mx.grad(scaled, argnums=(0, 1))(N, H), (leaf, head)))  # noqa: E501
+    sums = np.array(grpo_score_centering(objective, H, (I, Q), M, bypass=mode is not None)[1])
+    assert score_centering_metrics(sums) == pytest.approx({name: values[0] for name, values in trainer._metrics["train"].items()}, rel=1e-5, abs=1e-7)  # noqa: E501
+
+
 @pytest.mark.parametrize("weights", [[1.5e-4, 1e-4], [1 + 1e-4, 1 - 1e-4]])  # far below 1, and near it
 def test_grpo_rollout_weight_spread_survives_float32(weights):
     import numpy as np, torch, mlx.core as mx, unsloth_zoo.rl_replacements as cuda  # noqa: E401
@@ -4136,7 +4173,8 @@ def test_grpo_objective_and_metrics_follow_the_config_and_loss_type():
 def test_grpo_loss_and_metrics_leave_out_truncated_rows():
     import numpy as np
     import mlx.core as mx
-    from unsloth_zoo.mlx.grpo import GRPOObjective, completion_logps, grpo_metric_values, make_grpo_loss_fn
+    from unsloth_zoo.mlx.grpo import GRPOObjective, _response_mask, completion_logps, grpo_metric_values, grpo_score_centering, make_grpo_loss_fn  # noqa: E501
+    from unsloth_zoo.mlx.grpo_objectives import score_centering_metrics
 
     class Model:
         def __call__(self, ids):
@@ -4155,8 +4193,22 @@ def test_grpo_loss_and_metrics_leave_out_truncated_rows():
     logits = np.array(Model()(batch[:, :-1])) / 0.7
     expected = logits - np.log(np.exp(logits).sum(-1, keepdims=True))
     assert np.allclose(np.array(completion_logps(Model(), batch, 0.7, True)[1]), -(np.exp(expected) * expected).sum(-1), atol=1e-5)  # noqa: E501
+    head = mx.array([[[2, 0], [1, -1], [0, 2]], [[1, 2], [2, 1], [0, 1]]])  # the full row's log-probs at each id
+    assert np.allclose(np.array(completion_logps(Model(), batch, 0.7, True, head)[1]), np.take_along_axis(expected, np.maximum(np.array(head), 0), -1), atol=1e-5)  # noqa: E501
     expected = np.take_along_axis(expected, np.array(batch[:, 1:])[..., None], -1)[..., 0]
     assert np.allclose(np.array(completion_logps(Model(), batch, 0.7)), expected, atol=1e-5)
+    centered = GRPOObjective("reinforce", beta=0.0, temperature=0.7, score_centering=2)  # the head's term on the loss, its sums on the stats  # noqa: E501
+    train_head = completion_logps(Model(), batch, 0.7, None, head)[1]
+    term, sums = grpo_score_centering(centered, train_head, (head, train_head - 0.5), _response_mask(batch[:, 1:], lengths), bypass=False)  # noqa: E501
+    out, plain = (make_grpo_loss_fn(centered)(Model(), batch, lengths, normalizers, advantages, mx.array([1, 1]), None, None, None, None, None, None, h) for h in ((head, train_head - 0.5), None))  # noqa: E501
+    assert out[0].item() == pytest.approx(plain[0].item() + (advantages[:, None] * term * _response_mask(batch[:, 1:], lengths)).sum().item() / 2, abs=1e-6) and abs(term).max() > 0.01 and np.array_equal(np.array(out[2][-5:]), np.array(sums))  # noqa: E501
+    assert {k: v for k, v in make_grpo_loss_fn(centered)._unsloth_preference_report(np.array(out[2])).items() if k.startswith("score_centering/")} == score_centering_metrics(np.array(sums)) and make_grpo_loss_fn(centered, scorer=object())._unsloth_grpo_scorer is None  # noqa: E501
+    bypass, old = GRPOObjective("reinforce", beta=0.0, temperature=0.7, score_centering=2, rollout_logps_as_old=True), completion_logps(Model(), batch, 0.7) - 0.3  # noqa: E501
+    with_head, without = (make_grpo_loss_fn(bypass)(Model(), batch, lengths, normalizers, advantages, mx.array([1, 1]), old, None, None, None, None, None, h)[0].item() for h in ((head, train_head - 0.5), None))  # noqa: E501
+    term_b = grpo_score_centering(bypass, train_head, (head, train_head - 0.5), _response_mask(batch[:, 1:], lengths), bypass=True)[0]  # the head weighted as the sampled token  # noqa: E501
+    assert with_head - without == pytest.approx((advantages[:, None] * term_b * _response_mask(batch[:, 1:], lengths)).sum().item() / 2, abs=1e-6) and not np.allclose(np.array(term_b), np.array(term), atol=1e-3)  # noqa: E501
+    report = (paired := make_grpo_loss_fn(GRPOObjective("reinforce", beta=0.0, rollout_metrics=True, score_centering=2)))._unsloth_preference_report(np.concatenate([np.ones(paired._unsloth_preference_stats_width - 5), np.array(sums)]))  # rollout sums, then centering's  # noqa: E501
+    assert {k: v for k, v in report.items() if k.startswith("score_centering/")} == score_centering_metrics(np.array(sums)) and report["sampling/rollout_kl_k1/mean"] == 1.0  # noqa: E501
     kl = make_grpo_loss_fn(GRPOObjective("dapo", beta=0.0, temperature=0.7, sampler_kl_coef=1.0))  # k1 = -1 a token against the sampler below, not pi_old
     assert kl(Model(), batch, lengths, normalizers, advantages, mx.array([1, 1]), mx.array(expected, mx.float32), sampling=mx.array(expected, mx.float32) - 1.0)[0].item() == pytest.approx(both[0].item() - 2 * 4 / 5, abs=1e-5)  # noqa: E501
     entropic = make_grpo_loss_fn(GRPOObjective("dapo", beta=0.0, temperature=0.7, entropy_coef=0.1))(Model(), batch, lengths, normalizers, advantages, mx.array([1, 1]))  # noqa: E501
@@ -4575,7 +4627,7 @@ def test_grpo_shared_prompt_rows_skip_the_processor():
     vars(plan).update(
         _prefix=True, num_generations=2, _prefix_tokr=1.0, _processor=object(), _model_config={"image_token_id": 9},
         batch_size=4, steps_per_generation=1, _anchor=0, _repeats=1, _families=None, _shape_plan=None,
-        _cce_bounds=None, max_seq_length=512, pad_id=0, _inputs=inputs, _features=None, sampler_logps=False,
+        _cce_bounds=None, max_seq_length=512, pad_id=0, _inputs=inputs, _features=None, sampler_logps=False, sampler_head=0,
     )
     # Two groups of two rows: 70 prompt tokens each, then 3 to 6 completion tokens.
     sequences = [tuple(range(10 + 100 * (row // 2), 80 + 100 * (row // 2))) + (5,) * (3 + row) for row in range(4)]
@@ -5012,11 +5064,13 @@ def test_grpo_plan_drops_the_previous_generation_before_generating_the_next(monk
 
 
 def test_grpo_old_logps_come_from_the_rollout_only_when_asked_and_sampled_unfiltered_as_scored(monkeypatch, tmp_path):
+    import numpy as np
     from unsloth_zoo.mlx import generate as generate_module, grpo
     seen, sampled = [], [-0.5, -0.25, -0.125]  # a stopped row also scores its EOS
     monkeypatch.setattr(generate_module, "generate_batch", lambda model, tokenizer, requests, defaults=None: seen.append(defaults) or [
-        types.SimpleNamespace(token_ids=[1, 1], finish_reason="stop" if row % 2 else "length",
-                              logprob_array=grpo.mx.array(sampled[:2 + row % 2])) for row in range(len(requests))])
+        types.SimpleNamespace(token_ids=[1, 1], finish_reason="stop" if row % 2 else "length", logprob_array=grpo.mx.array(sampled[:2 + row % 2]),  # noqa: E501
+                              logprob_head=(grpo.mx.array(head(2 + row % 2, len(requests[row].prompt_token_ids))), grpo.mx.array(head(2 + row % 2, len(requests[row].prompt_token_ids)), grpo.mx.float32) * -0.5)) for row in range(len(requests))])  # noqa: E501
+    head = lambda n, prompt: [[100 * prompt + 10 * n + t, -1 * (t == 0)] for t in range(n)]  # each row's own: its prompt and length  # noqa: E501, E731
     build = lambda sampling={}, **kwargs: grpo.create_grpo_batch_plan(
         [{"prompt": "a" * (index + 1)} for index in range(2)], DecodingTokenizer(), num_generations=2, batch_size=2,
         steps_per_generation=2, num_iterations=2, sampling=grpo.GRPOSampling(max_tokens=3, **sampling), max_seq_length=8,
@@ -5045,6 +5099,25 @@ def test_grpo_old_logps_come_from_the_rollout_only_when_asked_and_sampled_unfilt
     assert all(row[start - 1:end - 1] == sampled[:end - start] for row, (start, end) in zip(sampling.tolist(), lengths.tolist()))
     assert not build(sampler_logprobs=True).sampler_logps and evaluate(rollout_logprobs_as_old=False, sampler_logprobs=True, sampling=grpo.GRPOSampling(max_tokens=3)).sampler_logps  # noqa: E501
     with pytest.warns(UserWarning, match="sampler KL compares"): assert not build(rollout_logprobs_as_old=False, sampler_logprobs=True, sampling={"top_p": 0.9}).sampler_logps  # noqa: E501, E701
+    # Score centering carries each row's sampler head, laid out as its log-probs, and forwards every micro-step.
+    (plan := build(grad_accum=4, rollout_logprobs_as_old=False, sampler_head=2)).bind(lambda ids: pytest.fail("scored by a forward"), [lambda completions, **_: [0.0] * len(completions)], trainer_state=types.SimpleNamespace(num_input_tokens_seen=0))  # noqa: E501
+    (_, lengths, *_, sampling, (ids, logps)), family = plan[1], plan.batch_family(1)  # past the generation's first micro-batch
+    assert sampling is None and family[-2:] == (None, (((2, "sequence-1", 2), "int32"), ((2, "sequence-1", 2), "float32"))) and seen[-1].logprob_top_k == 2 and seen[-1].logits_warp is not None and plan.forward_zero_advantage  # noqa: E501
+    assert all(row[start - 1:end - 1] == head(end - start, start) and row[:start - 1] == [[-1, -1]] * (start - 1) and np.allclose(values[start - 1:end - 1], np.array(head(end - start, start)) * -0.5) for row, values, (start, end) in zip(ids.tolist(), np.array(logps), lengths.tolist()))  # noqa: E501
+    with pytest.warns(UserWarning, match="score centering needs"): assert not build(rollout_logprobs_as_old=False, sampler_head=2, sampling={"top_p": 0.9}).sampler_head  # noqa: E501, E701
+    assert evaluate(rollout_logprobs_as_old=False, sampler_head=2, sampling=grpo.GRPOSampling(max_tokens=3)).sampler_head == 2 and build().sampler_head == 0 and not build().forward_zero_advantage  # noqa: E501
+    reinforce = lambda **kw: _grpo_config(tmp_path, loss_type="reinforce", **kw)  # noqa: E731
+    monkeypatch.delenv("UNSLOTH_GRPO_ROLLOUT_LOGPROBS_AS_OLD", raising=False)
+    for value, k in (("0", 0), ("on", 32), ("+7", 7)):
+        monkeypatch.setenv("UNSLOTH_GRPO_SCORE_CENTERING", value)
+        assert grpo.grpo_score_centering_k(reinforce()) == k and grpo.grpo_score_centering_k(reinforce(vllm_importance_sampling_correction=True, rollout_logprobs_as_old=True)) == k  # noqa: E501
+    with pytest.warns(UserWarning, match="score centering scores the full logits"): assert not grpo.grpo_prefix_grouping(reinforce(prefix_grouper=True), score_centering=k)  # noqa: E501, E701
+    refused = reinforce(prefix_grouper=True, per_device_train_batch_size=8, num_generations=4, gradient_accumulation_steps=1, steps_per_generation=1, top_p=0.9)  # noqa: E501
+    assert grpo.grpo_prefix_grouping(refused, score_centering=grpo.grpo_score_centering_k(refused, warn=False))  # a refused request decides nothing  # noqa: E501
+    for config, kw in ((_grpo_config(tmp_path), {}), (reinforce(), dict(vllm=True)), (reinforce(vllm_importance_sampling_correction=True), {}), (reinforce(top_p=0.9), {}), (reinforce(), dict(processor=object()))):  # noqa: E501
+        with pytest.warns(UserWarning, match="score centering"): assert grpo.grpo_score_centering_k(config, **kw) == 0  # noqa: E701
+    with pytest.raises(ValueError, match="head size k >= 2"): grpo.grpo_score_centering_k(monkeypatch.setenv("UNSLOTH_GRPO_SCORE_CENTERING", "-3") or reinforce())  # noqa: E501, E701
+    monkeypatch.delenv("UNSLOTH_GRPO_SCORE_CENTERING")
     monkeypatch.setenv("UNSLOTH_GRPO_ROLLOUT_LOGPROBS_AS_OLD", "1")
     assert _grpo_config(tmp_path).rollout_logprobs_as_old and not _grpo_config(tmp_path, rollout_logprobs_as_old=False).rollout_logprobs_as_old
     with pytest.warns(UserWarning, match="off for loss_type='vespo'"):
