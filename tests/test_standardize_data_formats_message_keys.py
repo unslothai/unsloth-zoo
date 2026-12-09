@@ -14,9 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""A message with more or fewer than two text fields raises an error that names the fields it found,
-instead of a bare AssertionError with no message (follow-up to unsloth-zoo#2567)."""
-
 import pytest
 from datasets import Dataset
 
