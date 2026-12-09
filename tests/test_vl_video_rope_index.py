@@ -14,9 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Qwen2-VL / Qwen2.5-VL / Ernie-4.5-VL get_rope_index: text after a multi-frame video must start at
-the video's max position + 1 (transformers 5.5.4 - 5.26 advance by max(h, w) // merge instead)."""
-
 import importlib
 import inspect
 import os
@@ -31,7 +28,6 @@ TEXT_ID = 10
 MODELS = {
     "qwen2_5_vl": (("Qwen2_5_VLModel",), ("Qwen2_5_VLConfig",)),
     "qwen2_vl": (("Qwen2VLModel",), ("Qwen2VLConfig",)),
-    # Renamed after transformers 5.0.
     "ernie4_5_vl_moe": (("Ernie4_5_VLMoeModel", "Ernie4_5_VL_MoeModel"), ("Ernie4_5_VLMoeConfig", "Ernie4_5_VL_MoeConfig")),
 }
 
@@ -57,7 +53,7 @@ def _load(model_type):
     _apply_patch()
     try:
         from unsloth_zoo.temporary_patches.vl_video_rope_index import _temporal_positions_advance
-    except ImportError:  # merge base: no gate, every class counts as per-frame
+    except ImportError:
         def _temporal_positions_advance(model_class):
             return True
     if hasattr(model_class, "get_vision_position_ids") and not _temporal_positions_advance(model_class):
@@ -70,7 +66,6 @@ def _load(model_type):
 
 
 def _build(config, segments):
-    """segments: ("text", n) | ("image", (t, h, w)) | ("video", (t, h, w)); returns kwargs for get_rope_index."""
     vcfg = config.vision_config
     merge = vcfg.spatial_merge_size
     t_merge = getattr(vcfg, "temporal_merge_size", 1)
@@ -106,13 +101,12 @@ def _build(config, segments):
 def _rope(fn, stub, config, segments):
     kwargs, types = _build(config, segments)
     params = inspect.signature(fn).parameters
-    kwargs = {k: v for k, v in kwargs.items() if k in params}  # <= 5.0 has no mm_token_type_ids
+    kwargs = {k: v for k, v in kwargs.items() if k in params}
     position_ids, deltas = fn(stub, **kwargs)
     return position_ids[:, 0], deltas, types
 
 
 def _assert_blocks_follow(position_ids, types):
-    """Each block (text run, image, video) starts right after everything before it."""
     blocks, start = [], 0
     for i in range(1, len(types) + 1):
         if i == len(types) or types[i] != types[start]:
@@ -128,9 +122,8 @@ def _assert_blocks_follow(position_ids, types):
             assert torch.equal(position_ids[:, s:e], expected.expand(3, -1))
 
 
-# grid_thw as the processors emit it; spatial merge 2 -> Qwen: 4 x 4 x 4 tokens, Ernie (temporal merge 2): 2 x 4 x 4.
 VIDEO = ("video", (4, 8, 8))
-LONG_VIDEO = ("video", (16, 4, 4))  # many frames, small frames: overlaps on Ernie too
+LONG_VIDEO = ("video", (16, 4, 4))
 IMAGE = ("image", (1, 8, 8))
 
 
@@ -182,7 +175,6 @@ def test_patch_skips_source_without_needle():
     buggy = fixed_upstream.replace("current_pos = vision_position_ids.max() + 1", _BUGGY_ADVANCE)
     rewritten = _rewrite_get_rope_index_source(buggy)
     assert rewritten is not None and _FIXED_ADVANCE in rewritten and _BUGGY_ADVANCE not in rewritten
-    # Needle present but positions bound under another name: leave it alone.
     assert _rewrite_get_rope_index_source(buggy.replace("vision_position_ids =", "pos =")) is None
 
 
@@ -194,7 +186,6 @@ def test_patch_is_idempotent():
 
 
 def test_patch_skips_collapsed_temporal_positions():
-    """transformers 5.3 - 5.5.4 give all frames one temporal position: keep the stock advance there."""
     from unsloth_zoo.temporary_patches.vl_video_rope_index import _temporal_positions_advance
 
     class Collapsed:

@@ -14,14 +14,9 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-# transformers 5.3 changed how get_rope_index advances past a vision block to
-# `current_pos += max(h, w) // spatial_merge_size`. For a multi-frame video the
-# temporal ids reach (t - 1) * interval, so the text after the video reuses
-# positions inside the video's range. transformers <= 5.0 advanced to the vision
-# block's max position + 1. We restore that; for images (t = 1) both agree.
-# Load-time source rewrite only: a transformers without the line is left alone.
-# 5.3 - 5.5.4 give every frame one temporal position (start * time_interval), so
-# there the stock advance is kept (Qwen2.5-VL images would move otherwise).
+# transformers 5.3+ advance past a vision block by max(h, w) // merge, so text after a multi-frame video
+# overlaps its positions. Restore the <= 5.0 advance (max position + 1), except in 5.3 - 5.5.4, where frames
+# share one temporal position and the stock advance must stay (Qwen2.5-VL images would move).
 
 import inspect
 import linecache
@@ -35,7 +30,7 @@ __all__ = ["patch_vl_video_rope_index"]
 _BUGGY_ADVANCE = "current_pos += max(grid_thw[1], grid_thw[2]) // spatial_merge_size"
 _FIXED_ADVANCE = "current_pos = int(vision_position_ids.max()) + 1"
 
-# (modeling module, candidate classes defining get_rope_index; Ernie was renamed after 5.0)
+# Ernie was renamed after transformers 5.0.
 _TARGETS = (
     ("transformers.models.qwen2_vl.modeling_qwen2_vl", ("Qwen2VLModel",)),
     ("transformers.models.qwen2_5_vl.modeling_qwen2_5_vl", ("Qwen2_5_VLModel",)),
@@ -44,18 +39,15 @@ _TARGETS = (
 
 
 def _rewrite_get_rope_index_source(source):
-    """Returns the fixed source, or None when the buggy advance is absent."""
     source = textwrap.dedent(source)
     if _BUGGY_ADVANCE not in source:
         return None
-    # Only rewrite when the vision block's positions are bound to the name we read.
     if "vision_position_ids = self.get_vision_position_ids(" not in source:
         return None
     return source.replace(_BUGGY_ADVANCE, _FIXED_ADVANCE)
 
 
 def _temporal_positions_advance(model_class):
-    """True when get_vision_position_ids gives later frames later temporal positions."""
     try:
         import torch
         get_ids = getattr(model_class, "get_vision_position_ids")
@@ -100,7 +92,6 @@ def _patch_class(module, class_name):
         fixed = _build_fixed_get_rope_index(module, model_class, original)
     except Exception as e:
         return raise_error(f"{class_name}.get_rope_index", e)
-    # None = transformers without the 5.5+ advance (older, or already fixed upstream).
     if fixed is None:
         return
     fixed._unsloth_vl_video_rope_index = True
