@@ -36,9 +36,9 @@ from mlx.utils import tree_flatten
 from . import generate as generate_module
 from .generate import GenerationDefaults, GenerationRequest, SamplingParams
 from .grpo_objectives import (
-    CLIP_METRICS, GRPO_LOSS_TYPES, IMPORTANCE_SAMPLING_MODES, TOKEN_NORMALIZED_LOSS_TYPES, clamp, entropy_terms,
-    importance_weights, loss_metric_names, loss_metric_values, policy_term, reduce_policy_loss, sampler_kl,
-    token_entropies,
+    CLIP_METRICS, GRPO_LOSS_TYPES, IMPORTANCE_SAMPLING_MODES, ROLLOUT_MISMATCH_SUMS, TOKEN_NORMALIZED_LOSS_TYPES, clamp,
+    entropy_terms, importance_weights, loss_metric_names, loss_metric_values, policy_term, reduce_policy_loss,
+    rollout_mismatch_metrics, rollout_mismatch_sums, sampler_kl, token_entropies,
 )
 from .preference import (
     PromptVideo, _VLM_TOKEN_SPAN_KEYS, _chat_template, _make_preference_cce_scorer, _media_inputs, _preference_ids,
@@ -109,6 +109,7 @@ class GRPOObjective:
     entropy_coef: float = 0.0
     rollout_logps_as_old: bool = False
     importance_sampling_correction: bool = False
+    rollout_metrics: bool = False
     vllm_importance_sampling_mode: str = "token_truncate"
     vllm_importance_sampling_clip_min: float | None = 0.0
     vllm_importance_sampling_clip_max: float | None = 2.0
@@ -432,8 +433,8 @@ def _masked_mean(values, mask):
 
 
 def grpo_terms(objective, new, advantages, mask, *, old=None, ref=None, sampling=None, entropy_mask=None):
-    """Unsloth's ``grpo_compute_loss`` per-token loss, KL and importance weight; sampling holds the sampler's own
-    log-probs when the rollout engine reported them."""
+    """Unsloth's ``grpo_compute_loss`` per-token loss, KL and importance weight, and the rollout mismatch metrics'
+    inputs when they are on; sampling holds the sampler's own log-probs when the rollout engine reported them."""
     keep = mask > 0
     zero = mx.array(0.0, mx.float32)
     new = mx.where(keep, new, zero)
@@ -459,6 +460,15 @@ def grpo_terms(objective, new, advantages, mask, *, old=None, ref=None, sampling
     elif objective.importance_sampling_correction and sampling is not None and not bypass:
         importance = weights((mx.stop_gradient(new) if old is None else old) - sampling)
     per_token = policy_term(objective, new, coef_1, token_log_ratio, advantages, mask, reinforce_weight, importance)
+    rollout = None
+    if objective.rollout_metrics and importance is not None:
+        rollout = (mx.stop_gradient(new) if old is None else old, sampling, importance, dict(
+            clip_min=objective.vllm_importance_sampling_clip_min, clip_max=objective.vllm_importance_sampling_clip_max,
+        ))
+    elif objective.rollout_metrics and bypass and coef_1.shape == mask.shape:  # as CUDA: none for a sequence ratio
+        rollout = (mx.stop_gradient(new) - old, mx.zeros_like(old), mx.stop_gradient(coef_1), dict(
+            logps=False, buckets=(mx.stop_gradient(new), old),
+        ))
     if entropy_mask is not None:
         per_token = per_token * entropy_mask
     if objective.beta != 0.0:
@@ -472,7 +482,7 @@ def grpo_terms(objective, new, advantages, mask, *, old=None, ref=None, sampling
         per_token = per_token + objective.sampler_kl_coef * sampler_kl(
             objective, new, old if sampling is None else sampling, mask,
         )
-    return per_token, kl, coef_1
+    return per_token, kl, coef_1, rollout
 
 
 def _reduce(objective, per_token, mask, normalizers, weights=None):
@@ -482,6 +492,13 @@ def _reduce(objective, per_token, mask, normalizers, weights=None):
     if weights is not None:
         return normalizers[0] * (masked * weights[:, None]).sum()
     return reduce_policy_loss(objective, masked, mask, normalizers)
+
+
+def grpo_rollout_stats(rollout, mask, entropies=None):
+    if rollout is None:
+        return mx.zeros((ROLLOUT_MISMATCH_SUMS,), mx.float32)
+    old, sampling, weights, options = rollout
+    return rollout_mismatch_sums(old, sampling, mask, weights, entropies=entropies, **options)
 
 
 def grpo_stats(objective, kl, coef_1, advantages, mask, entropies=None):
@@ -531,18 +548,23 @@ def make_grpo_loss_fn(objective, *, scorer=None, report_logps=False, differentia
             new, entropies = new
         mask = _response_mask(_preference_ids(batch)[:, 1:], lengths) * kept[:, None].astype(mx.float32)
         entropy_mask, bonus = (None, 0.0) if entropies is None else entropy_terms(objective, entropies, mask, weights)
-        per_token, kl, coef_1 = grpo_terms(
+        per_token, kl, coef_1, rollout = grpo_terms(
             objective, new, advantages, mask, old=old, ref=ref, sampling=sampling, entropy_mask=entropy_mask,
         )
         loss = _reduce(objective, per_token, mask, normalizers, weights) + bonus
         stats = grpo_stats(objective, kl, coef_1, advantages, mask, entropies)
+        if objective.rollout_metrics:  # summed sufficient statistics after the means' count, pooled before dividing
+            stats = mx.concatenate([stats, grpo_rollout_stats(rollout, mask, entropies)])
         return loss, mx.array(1, dtype=mx.int32), (stats, mx.stop_gradient(new)) if report_logps else stats
 
     names = grpo_metric_names(objective)
     loss_fn._unsloth_supervised_tokens = _supervised_tokens
     loss_fn._unsloth_preference_metrics = names
-    loss_fn._unsloth_preference_stats_width = len(names) + 1
-    loss_fn._unsloth_preference_report = lambda summed: grpo_metric_values(summed, names)
+    loss_fn._unsloth_preference_stats_width = len(names) + 1 + ROLLOUT_MISMATCH_SUMS * objective.rollout_metrics
+    loss_fn._unsloth_preference_report = lambda summed: {
+        **grpo_metric_values(summed, names),
+        **(rollout_mismatch_metrics(summed[len(names) + 1:]) if objective.rollout_metrics else {}),
+    }
     loss_fn._unsloth_cce_compaction = bool(getattr(scorer, "compaction", False))
     loss_fn._unsloth_grpo_scorer = scorer
     if scorer is not None:
@@ -1003,7 +1025,8 @@ class GRPOBatchPlan:
         sampling, score_temperature, scale_rewards, mask_truncated_completions,
         with_old_logps, with_reference, max_seq_length, seed, counts_tokens=True,
         processor=None, model_config=None, vision=False, rollout_old=False, group_by_length=False, layout_block=1,
-        skip_zero_advantage=False, sample_weighting=None, media_signatures=None, prefix_grouping=False,
+        skip_zero_advantage=False, forward_zero_advantage=False, sample_weighting=None, media_signatures=None,
+        prefix_grouping=False,
         first_pass_slots=0, sampler_logps=False,
     ):
         self._dataset = dataset
@@ -1034,6 +1057,7 @@ class GRPOBatchPlan:
         self.counts_tokens = counts_tokens
         self.group_by_length = group_by_length
         self.skip_zero_advantage = skip_zero_advantage
+        self.forward_zero_advantage = forward_zero_advantage
         self.sample_weighting = sample_weighting
         self._prefix = prefix_grouping
         self._prefix_tokr = float(os.environ.get("UNSLOTH_GRPO_PREFIX_GROUPER_TOKR", "1.3"))
@@ -1524,7 +1548,8 @@ class GRPOBatchPlan:
             # The loss's stats for such rows: no KL, no clipping, and their masked completion lengths.
             skipped = {
                 slot: self._skipped_stats((lengths * kept)[rows].mean())
-                for slot, rows in enumerate(np.split(order, len(order) // self.batch_size)) if dead[rows].all()
+                for slot, rows in enumerate(np.split(order, len(order) // self.batch_size))
+                if dead[rows].all() and not self.forward_zero_advantage
             }
             self._record("frac_rows_skipped", len(skipped) * self.batch_size / len(order))
         sequences = [
@@ -1787,7 +1812,8 @@ def create_grpo_batch_plan(
     num_iterations, grad_accum, sampling, max_seq_length, score_temperature=None, scale_rewards="group",
     mask_truncated_completions=False, with_reference=False, max_prompt_length=None,
     shuffle=True, seed=None, num_batches=None, num_epochs=None, processor=None, model_config=None,
-    group_by_length=False, skip_zero_advantage=False, sample_weighting=None, prefix_grouping=False,
+    group_by_length=False, skip_zero_advantage=False, forward_zero_advantage=False, sample_weighting=None,
+    prefix_grouping=False,
     first_pass_old_logps=False,
     rollout_logprobs_as_old=False, sampler_logprobs=False, score_old_logps=False,
 ):
@@ -1851,7 +1877,8 @@ def create_grpo_batch_plan(
         max_seq_length=max_seq_length, seed=_normalize_seed(seed),
         processor=processor, model_config=model_config, vision=vision, rollout_old=rollout_old,
         group_by_length=group_by_length, layout_block=math.gcd(steps_per_generation, grad_accum),
-        skip_zero_advantage=skip_zero_advantage, sample_weighting=sample_weighting, media_signatures=signatures,
+        skip_zero_advantage=skip_zero_advantage, forward_zero_advantage=forward_zero_advantage,
+        sample_weighting=sample_weighting, media_signatures=signatures,
         prefix_grouping=prefix_grouping, first_pass_slots=first_pass,
         sampler_logps=sampler_logps,
     )
@@ -1951,6 +1978,11 @@ def grpo_objective(config, *, rollout_logps_as_old=False, importance_sampling=Fa
         sampler_kl_estimator=config.unsloth_sampler_kl_estimator or "k1",
         top_entropy_quantile=float(config.top_entropy_quantile), entropy_coef=float(config.entropy_coef or 0.0),
         rollout_logps_as_old=rollout_logps_as_old, importance_sampling_correction=importance_sampling,
+        # Requested only where they could be reported: a token-level bypass, or IS correction (never under the bypass).
+        rollout_metrics=os.environ.get("UNSLOTH_GRPO_ROLLOUT_METRICS", "0") == "1" and bool(
+            config.importance_sampling_level == "token" if getattr(config, "rollout_logprobs_as_old", None)
+            else getattr(config, "vllm_importance_sampling_correction", None)
+        ),
     )
     if objective.reads_importance_sampling:  # a run that reads no weight never parses their settings
         objective = dataclasses.replace(objective, **grpo_importance_sampling(config))
@@ -2002,6 +2034,8 @@ def grpo_layout_options(objective, *, distributed=False):
     return {
         "group_by_length": regroup,
         "skip_zero_advantage": not distributed and objective.beta == 0 and objective.sampler_kl_coef == 0 and regroup,
+        # The metrics' sums need every micro-step: the same layout, without skipping a forward.
+        "forward_zero_advantage": objective.rollout_metrics,
     }
 
 

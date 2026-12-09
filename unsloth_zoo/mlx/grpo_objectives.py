@@ -55,6 +55,104 @@ def vespo_gamma_weights(advantages, log_ratio, mask, objective, importance=None)
     return mx.stop_gradient(mx.where(mx.isnan(phi) | mx.isinf(phi), _scalar(0.0), phi))
 
 
+def rollout_mismatch_sums(
+    old, sampling, mask, weights, clip_min=None, clip_max=None, logps=True, entropies=None, buckets=None,
+):
+    """CUDA Unsloth's grpo_rollout_mismatch_stats and grpo_rollout_bucket_stats (of buckets, else old and sampling) as
+    float32 sums without the max / min fields, then 1; chi2 is centred (expm1) and the weights' second moment kept raw
+    and about 1, for float32. logps=False takes a log ratio and zeros (no ppl fields)."""
+    zero, keep = _scalar(0.0), (mask > 0) & ~mx.isnan(old - sampling)
+    maskd = keep.astype(mx.float32)
+    log_ratio = mx.clip(mx.where(keep, old - sampling, zero), -670.0, 670.0)
+    w = mx.where(keep, mx.broadcast_to(weights, mask.shape), zero)
+    rejected = ((w == 0) & keep).astype(mx.float32)
+    counts = maskd.sum(-1)
+    rows, per_row = (counts > 0).astype(mx.float32), mx.maximum(counts, _scalar(1.0))
+    row_log_ratio = log_ratio.sum(-1)
+    chi2 = lambda x: mx.expm1(2.0 * mx.clip(x, -20.0, 20.0))  # noqa: E731
+    sums = [
+        maskd.sum(), -log_ratio.sum(), (mx.where(keep, mx.expm1(log_ratio) - log_ratio, zero)).sum(),
+        w.sum(), (w * w).sum(), mx.where(keep, (w - 1) ** 2, zero).sum(), rejected.sum(), rows.sum(),
+        ((rejected.sum(-1) > 0) * rows).sum(), mx.where(keep, chi2(log_ratio), zero).sum(),
+        (chi2(row_log_ratio) * rows).sum(), (chi2(row_log_ratio / per_row) * rows).sum(),
+    ]
+    if logps:
+        train, rollout = (mx.where(keep, mx.clip(x, -670.0, 670.0), zero).sum(-1) / per_row for x in (old, sampling))
+        diff = rollout - train
+        sums += [rows.sum(), *((f(x) * rows).sum() for x in (train, rollout) for f in (lambda x: mx.exp(-x), lambda x: -x)),
+                 (diff * rows).sum(), (mx.abs(diff) * rows).sum(), (mx.exp(mx.minimum(diff, 670.0)) * rows).sum()]
+    else:
+        sums += [zero] * 8
+    if clip_max is not None and clip_max > 0:
+        upper = math.log(clip_max)
+        lower = -upper if clip_min is None else (math.log(clip_min) if clip_min > 0 else -math.inf)
+        sums += [((log_ratio > upper) & keep).sum(), ((log_ratio < lower) & keep).sum(), maskd.sum()]
+    else:
+        sums += [zero] * 3
+    sums.append(((old != sampling) & keep).sum())
+    train, rollout = (old, sampling) if buckets is None else buckets
+    finite = (mask > 0) & ~mx.isnan(train) & ~mx.isinf(train) & ~mx.isnan(rollout) & ~mx.isinf(rollout)
+    p = mx.where(finite, mx.exp(rollout), zero)
+    gap = mx.where(finite, mx.abs(train - rollout), zero)
+    for inside in (finite & (p > 0.9), finite & (p <= 0.9) & (p >= 0.1), finite & (p < 0.1)):
+        sums += [inside.sum(), mx.where(inside, gap, zero).sum()]
+    sums += [mx.where(finite, -train, zero).sum(), mx.where(finite, -rollout, zero).sum()]
+    if entropies is not None:
+        scored = (mask > 0) & ~mx.isnan(entropies) & ~mx.isinf(entropies)
+        sums += [scored.sum(), mx.where(scored, entropies, zero).sum()]
+    else:
+        sums += [zero] * 2
+    sums.append(_scalar(1.0))
+    return mx.stop_gradient(mx.stack([mx.array(x).astype(mx.float32) for x in sums]))
+
+
+ROLLOUT_MISMATCH_SUMS = 35
+_ROLLOUT_BUCKETS = ("p_gt_0.9", "p_0.1_0.9", "p_lt_0.1")
+
+
+def rollout_mismatch_metrics(sums):
+    """CUDA Unsloth's grpo_rollout_mismatch_metrics and grpo_rollout_bucket_metrics from pooled sums; none when no
+    micro-step had inputs."""
+    s = [float(x) for x in sums]
+    n, k1, k3, w1, w2, c2, rejected, rows, rejected_rows = s[:9]
+    if s[34] <= 0:
+        return {}
+    metrics = {
+        "sampling/rollout_kl_k1/mean": k1 / max(n, 1.0), "sampling/rollout_kl_k3/mean": k3 / max(n, 1.0),
+        "sampling/importance_sampling_ess": w1 * w1 / (n * w2) if n > 0 and w2 > 0 else 0.0,
+        "sampling/importance_sampling_rejected_frac": rejected / max(n, 1.0),
+        "sampling/importance_sampling_rejected_seq_frac": rejected_rows / max(rows, 1.0),
+    }
+    if n > 0:
+        # The second moment nearer the weights; pooled float32 sums still blur a spread under ~1e-3 of the mean.
+        mean = w1 / n
+        variance = c2 / n - (mean - 1) ** 2 if mean > 0.5 else w2 / n - mean * mean
+        metrics.update({
+            "sampling/rollout_chi2_token": s[9] / n, "sampling/importance_sampling_weight/mean": mean,
+            "sampling/importance_sampling_weight/std": math.sqrt(max(variance, 0.0)) if n > 1 else 0.0,
+            "sampling/rollout_logprobs_mismatch_count": s[23],
+        })
+    if rows > 0:
+        metrics["sampling/rollout_chi2_seq"], metrics["sampling/rollout_chi2_seq_geometric"] = s[10] / rows, s[11] / rows
+    if s[12] > 0:
+        names = ("training_ppl", "training_log_ppl", "rollout_ppl", "rollout_log_ppl", "log_ppl_diff/mean",
+                 "log_ppl_diff/abs_mean", "ppl_ratio")
+        metrics.update({f"sampling/{name}": value / s[12] for name, value in zip(names, s[13:20])})
+    if s[22] > 0:
+        metrics["sampling/importance_sampling_ratio_fraction_high"] = s[20] / s[22]
+        metrics["sampling/importance_sampling_ratio_fraction_low"] = s[21] / s[22]
+    counts = s[24:30:2]
+    tokens = sum(counts)
+    for name, count, gap in zip(_ROLLOUT_BUCKETS, counts, s[25:30:2]):
+        metrics[f"sampling/logp_abs_diff/{name}"] = gap / count if count > 0 else 0.0
+        metrics[f"sampling/token_frac/{name}"] = count / tokens if tokens > 0 else 0.0
+    metrics["sampling/policy_nll/mean"] = s[30] / tokens if tokens > 0 else 0.0
+    metrics["sampling/rollout_nll/mean"] = s[31] / tokens if tokens > 0 else 0.0
+    if s[32] > 0:
+        metrics["sampling/policy_entropy/mean"] = s[33] / s[32]
+    return metrics
+
+
 def importance_weights(log_ratio, mask, mode, low, high):
     """CUDA Unsloth's rollout importance weights: per-token log ratios summed (sequence) or averaged (geometric) over
     the mask, exp bounded to exp(+-20), then clipped (*_truncate) or zeroed (*_mask) outside [low, high]; no gradient."""
