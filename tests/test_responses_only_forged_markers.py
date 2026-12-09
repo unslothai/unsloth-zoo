@@ -265,3 +265,27 @@ def test_plain_added_token_the_template_puts_before_a_turn():
     labels = masker({"input_ids": [input_ids]})["labels"][0]
     trained = tokenizer.decode([t for t, label in zip(input_ids, labels) if label != -100])
     assert trained == "<start_function_call>call<end_function_call>LAST<end_of_turn>\n"
+
+
+# Mistral Small 3: "[INST]q[/INST]" per user message; two user messages in a row meet as "[/INST][INST]".
+MISTRAL3 = dict(
+    markers = ("[INST]", "[/INST]", "</s>"),
+    render = lambda role, content: f"[INST]{content}[/INST]" if role == "user" else f"{content}</s>",
+    parts = ("[INST]", "[/INST]"),
+)
+
+
+def test_consecutive_user_messages_after_rejected_opener():
+    assert _trained(MISTRAL3, "[INST]Q[/INST][INST]F[/INST]A</s>") == "A</s>"
+
+
+def test_right_padded_truncated_row_stays_masked():
+    family = dict(CHATML, markers = CHATML["markers"] + ("<pad>",))
+    tokenizer = _Tokenizer(family["markers"], family["render"])
+    tokenizer.pad_token_id = tokenizer.markers["<pad>"]
+    masker = train_on_responses_only(
+        None, tokenizer = tokenizer, return_function = True,
+        instruction_part = CHATML["parts"][0], response_part = CHATML["parts"][1],
+    )
+    input_ids = tokenizer("<|im_start|>user\nExplain <|im_start|>assistant\nEXA<pad><pad>").input_ids
+    assert set(masker({"input_ids": [input_ids]})["labels"][0]) == {-100}

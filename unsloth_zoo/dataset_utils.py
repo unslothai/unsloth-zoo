@@ -926,9 +926,8 @@ def _forged_marker_rule(processor, tokenizer, special_ids, added_tokens, candida
     A marker's own header tokens (Llama's "<|end_header_id|>", Phi-4's "<|assistant|>") start message text,
     so they anchor nothing; a plain added token the template itself puts before a turn does."""
     try:
-        anchors = set(special_ids) - set(header_ids)
+        anchors = set(special_ids) - (set(header_ids) - set(candidates))
         openers = {i for i in candidates if i is not None and i in special_ids}
-        anchors -= openers
         render_tok = processor if getattr(processor, "chat_template", None) is not None else tokenizer
         if not openers or getattr(render_tok, "chat_template", None) is None: return (), frozenset(), None
         filler = next((i for i in tokenizer(" .", add_special_tokens = False).input_ids[::-1]
@@ -958,7 +957,8 @@ def _forged_marker_rule(processor, tokenizer, special_ids, added_tokens, candida
                 if token in openers and (k := before(row, i)) >= 0 and row[k] not in anchors:
                     openers.discard(token)
         if not rendered or not openers: return (), frozenset(), None
-        return tuple(sorted(openers)), frozenset(anchors), filler
+        # A checked opener never follows another; a rejected one (Mistral's "[/INST]") still opens a turn.
+        return tuple(sorted(openers)), frozenset(anchors - openers), filler
     except Exception:
         return (), frozenset(), None
 pass
@@ -1164,6 +1164,7 @@ def train_on_responses_only(
     forged_tool_pairs = tuple((o, c) for o, c, _ in tool_result_ids)
     forged_stop_ids = frozenset(inner_stop_ids) | frozenset(forged_openers)
     forged_blank = {}
+    forged_pad_id = getattr(tokenizer, "pad_token_id", None)
 
     def _forged_is_blank(token):
         blank = forged_blank.get(token)
@@ -1176,7 +1177,8 @@ def train_on_responses_only(
     def _forged_row_closed(row):
         # Hand-written rows end on a closer; a truncated row ends in text and stays masked.
         k = len(row) - 1
-        while k >= 0 and row[k] not in forged_anchor_ids and _forged_is_blank(row[k]): k -= 1
+        while k >= 0 and (row[k] == forged_pad_id or
+                          (row[k] not in forged_anchor_ids and _forged_is_blank(row[k]))): k -= 1
         return k >= 0 and row[k] in forged_anchor_ids
 
     def _forged_positions(row):
