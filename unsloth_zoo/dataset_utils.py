@@ -1164,6 +1164,7 @@ def train_on_responses_only(
     forged_tool_pairs = tuple((o, c) for o, c, _ in tool_result_ids)
     # Gemma serializes tool strings between escape tokens: a closer inside one is quoted text.
     tool_escape_id = token_ids.get('<|"|>', token_ids.get("<escape>"))
+    tool_call_closers = {token_ids[t] for t in ("<tool_call|>", "<end_function_call>") if t in token_ids}
 
     def _tool_close(row, start, opener, closer):
         # Fast path: the first closer, when nothing between it and the opener can be quoted or structural.
@@ -1172,18 +1173,21 @@ def train_on_responses_only(
         if first is not None:
             segment = row[start + 1 : first]
             if (tool_escape_id is None or segment.count(tool_escape_id) % 2 == 0) and \
+                _tool_after_brace(row[first - 1]) and \
                 opener not in segment and not any(o in segment for o in forged_openers):
                 return first
-        # A closer outside quotes ends the result; a turn or result opener outside quotes means the
-        # candidate was typed text. With unbalanced escapes (one typed in the result) the closer after
-        # the result's "}" is the fallback, until the next turn opener.
+        # The template closes a result right after its "}". Such a closer outside quotes ends it; one
+        # inside (quotes left unbalanced by an escape typed in the result) is kept until a later closer
+        # or turn shows nothing better follows. A turn or result opener outside quotes = typed text.
         inside, braced = False, None
         for i in range(start + 1, len(row)):
             token = row[i]
             if token == tool_escape_id: inside = not inside
             elif token == closer:
-                if not inside: return i
-                if braced is None and _tool_after_brace(row[i - 1]): braced = i
+                if _tool_after_brace(row[i - 1]):
+                    if not inside: return i
+                    if braced is None: braced = i
+                elif braced is not None: break
             elif token in forged_openers or token == opener:
                 if not inside or braced is not None: break
         return braced
@@ -1199,6 +1203,10 @@ def train_on_responses_only(
                 except ValueError: break
                 pos = start + 1
                 k = start + 1
+                # The template writes a result right after the model's call (or the previous result).
+                b = start - 1
+                while b >= 0 and row[b] not in forged_anchor_ids and _forged_is_blank(row[b]): b -= 1
+                if b < 0 or row[b] not in tool_call_closers and row[b] != closer: continue
                 while k < n_row and row[k] not in forged_anchor_ids and _forged_is_blank(row[k]): k += 1
                 # A turn right after the opener: the call went unanswered (results start "response:").
                 if k < n_row and row[k] in forged_openers: continue

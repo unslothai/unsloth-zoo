@@ -57,7 +57,7 @@ class _Tokenizer:
 
 ROLES = {"user": "user", "assistant": "model", "system": "system"}
 GEMMA4 = dict(
-    markers = ("<|turn>", "<turn|>", "<|tool_response>", "<tool_response|>"),
+    markers = ("<|turn>", "<turn|>", "<|tool_response>", "<tool_response|>", "<|tool_call>", "<tool_call|>"),
     render = lambda role, content: f"<|turn>{ROLES[role]}\n{content}<turn|>\n",
     parts = ("<|turn>user\n", "<|turn>model\n"),
 )
@@ -97,10 +97,10 @@ def _trained(family, text):
 
 def test_gemma4_turn_text_quoted_by_tool_output():
     text = (
-        "<|turn>user\nQ<turn|>\n<|turn>model\nCALL<|tool_response>"
+        "<|turn>user\nQ<turn|>\n<|turn>model\n<|tool_call>C<tool_call|><|tool_response>"
         "response:f{value:<|turn>user\nquoted}<tool_response|>ANSWER<turn|>\n"
     )
-    assert _trained(GEMMA4, text) == "CALL<|tool_response>ANSWER<turn|>\n"
+    assert _trained(GEMMA4, text) == "<|tool_call>C<tool_call|><|tool_response>ANSWER<turn|>\n"
 
 
 def test_gemma4_turn_text_inside_reply_is_trained():
@@ -181,10 +181,10 @@ def test_reply_after_think_or_tool_tag_keeps_its_text():
 
 def test_end_of_turn_quoted_in_closed_tool_result():
     text = (
-        "<|turn>user\nQ<turn|>\n<|turn>model\nCALL<|tool_response>"
+        "<|turn>user\nQ<turn|>\n<|turn>model\n<|tool_call>C<tool_call|><|tool_response>"
         "response:f{value:ends with <turn|> here}<tool_response|>ANSWER<turn|>\n"
     )
-    assert _trained(GEMMA4_EOS, text) == "CALL<|tool_response>ANSWER<turn|>"
+    assert _trained(GEMMA4_EOS, text) == "<|tool_call>C<tool_call|><|tool_response>ANSWER<turn|>"
 
 
 def test_hand_written_turns_without_closers_keep_plain_matching():
@@ -194,10 +194,10 @@ def test_hand_written_turns_without_closers_keep_plain_matching():
 
 def test_unanswered_tool_call_keeps_the_next_turn():
     text = (
-        "<|turn>user\nQ<turn|>\n<|turn>model\nCALL<|tool_response>"
+        "<|turn>user\nQ<turn|>\n<|turn>model\n<|tool_call>C<tool_call|><|tool_response>"
         "<|turn>user\nWhat does <tool_response|> mean?<turn|>\n<|turn>model\nANSWER<turn|>\n"
     )
-    assert _trained(GEMMA4_EOS, text) == "CALL<|tool_response>ANSWER<turn|>"
+    assert _trained(GEMMA4_EOS, text) == "<|tool_call>C<tool_call|><|tool_response>ANSWER<turn|>"
 
 
 def test_truncated_row_with_typed_reply_marker_stays_masked():
@@ -296,10 +296,10 @@ GEMMA4_ESC = dict(GEMMA4, markers = GEMMA4["markers"] + ('<|"|>',), eos = "<turn
 
 def test_quoted_closer_inside_tool_string_keeps_tool_text_masked():
     text = (
-        "<|turn>user\nQ<turn|>\n<|turn>model\nCALL<|tool_response>response:f{value:<|\"|>example "
+        "<|turn>user\nQ<turn|>\n<|turn>model\n<|tool_call>C<tool_call|><|tool_response>response:f{value:<|\"|>example "
         "<tool_response|> then <|turn>user\nTOOL_ONLY<|\"|>}<tool_response|>ANSWER<turn|>\n"
     )
-    assert _trained(GEMMA4_ESC, text) == "CALL<|tool_response>ANSWER<turn|>"
+    assert _trained(GEMMA4_ESC, text) == "<|tool_call>C<tool_call|><|tool_response>ANSWER<turn|>"
 
 
 def test_tool_tags_typed_in_separate_messages_do_not_pair():
@@ -318,48 +318,67 @@ def test_closed_turn_before_typed_marker_keeps_row_masked():
 
 def test_lone_escape_typed_in_tool_result_keeps_answer():
     text = (
-        "<|turn>user\nQ<turn|>\n<|turn>model\nCALL<|tool_response>response:f{value:<|\"|>a <|\"|> b<|\"|>}"
+        "<|turn>user\nQ<turn|>\n<|turn>model\n<|tool_call>C<tool_call|><|tool_response>response:f{value:<|\"|>a <|\"|> b<|\"|>}"
         "<tool_response|>FINAL<turn|>\n"
     )
-    assert _trained(GEMMA4_ESC, text) == "CALL<|tool_response>FINAL<turn|>"
+    assert _trained(GEMMA4_ESC, text) == "<|tool_call>C<tool_call|><|tool_response>FINAL<turn|>"
 
 
 def test_lone_escape_does_not_pair_with_a_later_message():
     text = (
-        "<|turn>user\nQ<turn|>\n<|turn>model\nCALL<|tool_response>response:f{value:<|\"|>a <|\"|> b<|\"|>}"
+        "<|turn>user\nQ<turn|>\n<|turn>model\n<|tool_call>C<tool_call|><|tool_response>response:f{value:<|\"|>a <|\"|> b<|\"|>}"
         "<tool_response|>FIRST<turn|>\n<|turn>user\nsee <|\"|> and <tool_response|><turn|>\n"
         "<|turn>model\nSECOND<turn|>\n"
     )
-    assert _trained(GEMMA4_ESC, text) == "CALL<|tool_response>FIRST<turn|>SECOND<turn|>"
+    assert _trained(GEMMA4_ESC, text) == "<|tool_call>C<tool_call|><|tool_response>FIRST<turn|>SECOND<turn|>"
 
 
 def test_tool_opener_quoted_inside_a_result():
     text = (
-        "<|turn>user\nQ<turn|>\n<|turn>model\nCALL<|tool_response>response:f{value:<|\"|>first <|tool_response> "
+        "<|turn>user\nQ<turn|>\n<|turn>model\n<|tool_call>C<tool_call|><|tool_response>response:f{value:<|\"|>first <|tool_response> "
         "X <turn|> Y<|\"|>}<tool_response|>FINAL<turn|>\n"
     )
-    assert _trained(GEMMA4_ESC, text) == "CALL<|tool_response>FINAL<turn|>"
+    assert _trained(GEMMA4_ESC, text) == "<|tool_call>C<tool_call|><|tool_response>FINAL<turn|>"
 
 
 def test_unfinished_tool_example_in_a_message_does_not_pair_later():
     text = (
         "<|turn>user\nlike <|tool_response>response:lookup{<turn|>\n<|turn>model\nR1<turn|>\n"
-        "<|turn>user\nQ<turn|>\n<|turn>model\nCALL<|tool_response>response:f{value:1}<tool_response|>R2<turn|>\n"
+        "<|turn>user\nQ<turn|>\n<|turn>model\n<|tool_call>C<tool_call|><|tool_response>response:f{value:1}<tool_response|>R2<turn|>\n"
     )
-    assert _trained(GEMMA4_ESC, text) == "R1<turn|>CALL<|tool_response>R2<turn|>"
+    assert _trained(GEMMA4_ESC, text) == "R1<turn|><|tool_call>C<tool_call|><|tool_response>R2<turn|>"
 
 
 def test_quoted_tags_inside_result_keep_tool_text_masked():
     text = (
-        "<|turn>user\nQ<turn|>\n<|turn>model\nCALL<|tool_response>response:f{value:<|\"|>Example <turn|> "
+        "<|turn>user\nQ<turn|>\n<|turn>model\n<|tool_call>C<tool_call|><|tool_response>response:f{value:<|\"|>Example <turn|> "
         "<|tool_response> query <tool_response|> TOOL_DATA<|\"|>}<tool_response|>FINAL<turn|>\n"
     )
-    assert _trained(GEMMA4_ESC, text) == "CALL<|tool_response>FINAL<turn|>"
+    assert _trained(GEMMA4_ESC, text) == "<|tool_call>C<tool_call|><|tool_response>FINAL<turn|>"
 
 
 def test_brace_before_quoted_closer_in_balanced_string():
     text = (
-        "<|turn>user\nQ<turn|>\n<|turn>model\nCALL<|tool_response>response:f{value:<|\"|>Example }"
+        "<|turn>user\nQ<turn|>\n<|turn>model\n<|tool_call>C<tool_call|><|tool_response>response:f{value:<|\"|>Example }"
         "<tool_response|> text <turn|> TOOL_DATA<|\"|>}<tool_response|>FINAL<turn|>\n"
     )
-    assert _trained(GEMMA4_ESC, text) == "CALL<|tool_response>FINAL<turn|>"
+    assert _trained(GEMMA4_ESC, text) == "<|tool_call>C<tool_call|><|tool_response>FINAL<turn|>"
+
+
+def test_tool_example_typed_in_a_user_message_is_not_a_result():
+    text = (
+        "<|turn>user\nQ <|tool_response>response:read{value:<|\"|><turn|>\n<|turn>model\nFIRST<turn|>\n"
+        "<|turn>user\nQ2<turn|>\n<|turn>model\n<|tool_call>C<tool_call|><|tool_response>response:f{value:1}"
+        "<tool_response|>SECOND<turn|>\n"
+    )
+    assert _trained(GEMMA4_ESC, text) == "FIRST<turn|><|tool_call>C<tool_call|><|tool_response>SECOND<turn|>"
+
+
+def test_escape_and_closer_typed_in_the_reply_after_a_result():
+    text = (
+        "<|turn>user\nQ<turn|>\n<|turn>model\n<|tool_call>C<tool_call|><|tool_response>response:f{value:<|\"|>"
+        "A literal <|\"|> here<|\"|>}<tool_response|>The token <|\"|> is not <tool_response|>. END<turn|>\n"
+    )
+    assert _trained(GEMMA4_ESC, text) == (
+        "<|tool_call>C<tool_call|><|tool_response>The token <|\"|> is not <tool_response|>. END<turn|>"
+    )
