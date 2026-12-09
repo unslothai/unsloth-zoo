@@ -1307,11 +1307,11 @@ def _tree_drafter(model):
     return drafter
 
 
-def _tree_engine(model, monkeypatch, rows = 6):
+def _tree_engine(model, monkeypatch, rows = 6, cycle = (("draft", 4), ("plain", 3), ("draft", 4), ("copy", 4))):
     """A scored engine whose trees hold the target's continuation on a later branch, and the paths it commits."""
     from unsloth_zoo.mlx import inference, speculative as S
     drafter = _tree_drafter(model)
-    engine = S.SpeculativeEngine(model, _script(("draft", 4), ("plain", 3), ("draft", 4), ("copy", 4)), drafter, logprobs = True)
+    engine = S.SpeculativeEngine(model, _script(*cycle), drafter, logprobs = True)
     engine.controller.max_depth = drafter.trained_depth   # a controller capped below it keeps its chain
     reference, commits, commit = [], [], inference.tree_commit
     drafter._tree = lambda anchor, context, cache, width, scan = None: _crafted_tree(
@@ -3149,10 +3149,11 @@ def test_qwen4_tree_rounds_keep_the_reply_and_each_committed_paths_history(qwen4
     from unsloth_zoo.mlx.generate import SamplingParams
     (model, ids), lm = qwen4, qwen4[0].language_model
     ple, qsa = next(i for i, layer in enumerate(lm.model.layers) if "ple" in layer), [i for i, layer in enumerate(lm.model.layers) if not layer.is_linear]
+    monkeypatch.setattr(inference, "_VERIFY_GDN_FOLDS", {})
     with _tree_mode(model, monkeypatch, held = False):
         _qwen4_trees_settled(model, ids[1], 8)
         expected = _solo(model, ids[0], 64, SamplingParams())
-        engine, reference, commits = _tree_engine(model, monkeypatch, rows = 8)
+        engine, reference, commits = _tree_engine(model, monkeypatch, rows = 8, cycle = (("draft", 4), ("draft", 4), ("plain", 3)))
         reference += expected
         sequence, commit, held = ids[0] + expected, inference.tree_commit, []
 
@@ -3165,6 +3166,8 @@ def test_qwen4_tree_rounds_keep_the_reply_and_each_committed_paths_history(qwen4
         tokens, _ = _scored_reply(model, ids, engine, 64)
     assert tokens == expected and held and all(held)
     assert sum(path != list(range(len(path))) for path in commits) >= 4
+    folds = [verdict for key, verdict in inference._VERIFY_GDN_FOLDS.items() if key[-1] is True]   # a tree after a tree
+    assert folds and all(folds)
 
 
 def test_a_qwen4_tree_reaching_the_indexers_sparse_start_verifies_as_a_chain(qwen4, monkeypatch):
@@ -5228,6 +5231,11 @@ def test_fused_gdn_reads_split_windows():
         reference = inference._verify_gdn_block(joined, *args)
         split = inference._verify_gdn_block(window, *args)
         assert all(mx.array_equal(x, y).item() for x, y in zip(reference, split, strict = True))
+        tree = _tree_block([-1, 0, 1, 0, 3])[0]
+        pending = (*reference[3:5], a, b, mx.array([3], mx.uint32), mx.array([0, 3, 4], mx.int32))
+        for folded in (False, True):
+            block = functools.partial(inference._verify_gdn_folded_block, pending = pending) if folded else inference._verify_gdn_block
+            assert all(mx.array_equal(x, y).item() for x, y in zip(block(joined, *args, tree = tree), block(window, *args, tree = tree), strict = True))
 
 
 def test_fast_verify_resident_ple_dequantizes_the_selected_shard_rows(qwen4, monkeypatch):

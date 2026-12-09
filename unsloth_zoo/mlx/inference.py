@@ -10291,17 +10291,24 @@ def _verify_gdn_kernel(fold = False, split = False):
 
 
 @functools.cache
-def _verify_gdn_tree_kernel(fold = False, pathsum = False):
+def _verify_gdn_tree_kernel(fold = False, pathsum = False, split = False):
     header = nax._mlx_kernel_header("unary_ops.h") + nax._mlx_kernel_header("binary_ops.h")
+    source = ((_VERIFY_GDN_PATHSUM_FOLD_SOURCE if fold else _VERIFY_GDN_PATHSUM_SOURCE) if pathsum else
+              (_VERIFY_GDN_TREE_FOLD_SOURCE if fold else _VERIFY_GDN_TREE_SOURCE))
+    if split:
+        address = ("conv_input[(int(tap) < int(K - 1) - depth[t] ? tap + depth[t] : "
+                   "K - 1 + path[t * path_shape[1] + depth[t] + tap - (K - 1)]) * C + c]")
+        assert source.count(address) == 1
+        # The path width is a template constant here: its shape buffer would take the folded kernel past 31 buffers.
+        source = source.replace(address, "(int(tap) < int(K - 1) - depth[t] ? prefix[(tap + depth[t]) * C + c] : "
+                                         "conv_input[path[t * PW + depth[t] + tap - (K - 1)] * C + c])")
     return mx.fast.metal_kernel(
-        name = "unsloth_gated_delta_verify_tree" + "_pathsum" * pathsum + "_folded" * fold,
-        input_names = ["conv_input", "conv_weight", "a", "b", "A_log", "dt_bias", "z", "norm_weight", "q_scale",
+        name = "unsloth_gated_delta_verify_tree" + "_pathsum" * pathsum + "_folded" * fold + "_split" * split,
+        input_names = ["conv_input", *(["prefix"] if split else []), "conv_weight", "a", "b", "A_log", "dt_bias", "z", "norm_weight", "q_scale",
                        "k_scale", "qk_eps", "norm_eps", "state_in", "length", "depth", "path", *(() if pathsum else ("fork", "back")),
                        *(("pending_k", "pending_v", "pending_a", "pending_b", "retained", "pending_path") if fold else ())],
         output_names = ["y", *(() if pathsum else ("state_out",)), "q_out", "k_out", "v_out", *(("advanced",) if fold else ())], header = header,
-        compile_options = {"math_mode": "safe"}, source = (
-            (_VERIFY_GDN_PATHSUM_FOLD_SOURCE if fold else _VERIFY_GDN_PATHSUM_SOURCE) if pathsum else
-            (_VERIFY_GDN_TREE_FOLD_SOURCE if fold else _VERIFY_GDN_TREE_SOURCE)))
+        compile_options = {"math_mode": "safe"}, source = source)
 
 
 @functools.cache
@@ -10325,7 +10332,7 @@ def _verify_gdn_launch(conv_input, weight, a, b, A_log, dt_bias, z, norm_weight,
         rows = _gdn_chain_path(L) if tree is None else (tree.depth, tree.path)
     else:
         kernel = (_verify_gdn_kernel(bool(pending), isinstance(conv_input, _GDNConvWindow))
-                  if tree is None else _verify_gdn_tree_kernel(bool(pending)))
+                  if tree is None else _verify_gdn_tree_kernel(bool(pending), split = isinstance(conv_input, _GDNConvWindow)))
         rows = () if tree is None else tree
     final_shape = [] if pathsum else [state.shape]
     conv_operands = ((conv_input.current, conv_input.prefix) if isinstance(conv_input, _GDNConvWindow)
@@ -10335,7 +10342,8 @@ def _verify_gdn_launch(conv_input, weight, a, b, A_log, dt_bias, z, norm_weight,
                   state, L, *rows, *pending],
         template = [("T", dtype), ("PT", a.dtype if a.dtype == dt_bias.dtype else mx.float32), ("K", weight.shape[1]),
                     ("LMAX", _VERIFY_GDN_MAX_ROWS), ("Hk", key_heads), ("Hv", value_heads), ("Dk", Dk), ("Dv", Dv),
-                    ("TY", _VERIFY_GDN_ROWS), ("QK_L2", l2), ("SIGMOID_GATE", sigmoid)],
+                    ("TY", _VERIFY_GDN_ROWS), ("QK_L2", l2), ("SIGMOID_GATE", sigmoid),
+                    *([("PW", tree.path.shape[1])] if tree is not None and len(conv_operands) == 2 else [])],
         grid = (32, _VERIFY_GDN_ROWS, B * value_heads), threadgroup = (32, _VERIFY_GDN_ROWS, 1),
         output_shapes = [z.shape, *final_shape, (B, L, key_heads, Dk), (B, L, key_heads, Dk), z.shape, *extra],
         output_dtypes = [dtype, *(state.dtype for _ in final_shape), dtype, dtype, dtype, *(state.dtype for _ in extra)],
@@ -10668,7 +10676,7 @@ def _verify_gdn(self, layer, inputs, cache, route, with_states, qk_eps, l2 = Fal
                and layer.A_log.dtype == layer.dt_bias.dtype == dtype == inputs.dtype and not l2 and not sigmoid)
     lengths = cache.lengths
     channels = 2 * Hk * layer.head_k_dim + layer.num_v_heads * Dv
-    split = (split_window and batch == 1 and length >= K - 1 and tree is None and not pathsum
+    split = (split_window and batch == 1 and length >= K - 1 and not pathsum
              and lengths is None and conv_state.shape == (batch, K - 1, channels)
              and mixed_qkv.shape == (batch, length, channels) and conv_state.dtype == mixed_qkv.dtype)
     conv_input = (_GDNConvWindow(conv_state, mixed_qkv) if split
@@ -12632,7 +12640,6 @@ def _build_exact_verify_class(base, name, *cache_key):
             qk_eps = qk_eps_of(layer)
             if qk_eps is not None:
                 split_window = (split_window_bindings is not None and type(cache) is arrays_cache
-                                and not getattr(_VERIFY_STATE, "unsplit_window", False)
                                 and _GDN_WINDOW_NAMES.isdisjoint(vars(cache))
                                 and _verify_bindings_intact(split_window_bindings))
                 return _verify_gdn(self, layer, inputs, cache, route, kernels.gated_delta_update_with_states,
@@ -15672,8 +15679,14 @@ def tree_commit(transaction, caches, path):
             cache._unsloth_pending_path = path_info
     for cache, slot, source, width in windows:
         if width not in taps:   # built on the host, once: as arrays per layer they were most of the commit's GPU ops
-            taps[width] = mx.array([*range(width), *(row + width for row in path)][-width:], mx.int32)
-        cache[slot] = mx.take(source, taps[width], axis = 1)
+            order = [*range(width), *(row + width for row in path)][-width:]
+            taps[width] = (mx.array(order, mx.int32), [i for i in order if i < width], mx.array([i - width for i in order if i >= width], mx.int32))
+        whole, early, late = taps[width]
+        if isinstance(source, _GDNConvWindow):   # a path shorter than the window keeps the prefix's last rows
+            tail = mx.take(source.current, late, axis = 1)
+            cache[slot] = mx.concatenate([source.prefix[:, early[0]:], tail], axis = 1) if early else tail
+        else:
+            cache[slot] = mx.take(source, whole, axis = 1)
     for entry, block, index in zip(caches, blocks, indexed):
         if block is not None:
             prefix, length = entry.offset, len(path)
@@ -15696,13 +15709,8 @@ def tree_verify_matches(engine, width = 4) -> bool:
     exact = _tree_rows_exact(engine.lm)
 
     def verify(rows, block = None):
-        # Unsplit, as a tree's gated delta layers take it: this settles the fused block's check for the tree's geometry.
-        outer, _VERIFY_STATE.unsplit_window = getattr(_VERIFY_STATE, "unsplit_window", False), True
-        try:
-            with mx.stream(engine._stream), tree_verify(block) if block is not None else nullcontext():
-                logits, _, transaction = engine._verify(mx.array([rows], mx.int32))
-        finally:
-            _VERIFY_STATE.unsplit_window = outer
+        with mx.stream(engine._stream), tree_verify(block) if block is not None else nullcontext():
+            logits, _, transaction = engine._verify(mx.array([rows], mx.int32))
         try:
             mx.eval(logits)
         finally:
