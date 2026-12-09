@@ -2975,7 +2975,8 @@ class NonReentrantActivationOffloader:
                 if self.stream_mode and self.keep_last > 0:
                     order.keep_slots.append(None)
                     self._evict_keep_last(order)
-                return None, x, _saved_version(x), order
+                # Its place among the records and its checkpoint, for the prefetch its unpack queues.
+                return None, x, _saved_version(x), order, len(order), self.group
             return None, x, _saved_version(x)
         if not self._streamable(x):
             self._count_offload(nbytes)
@@ -3071,10 +3072,11 @@ class NonReentrantActivationOffloader:
             device, x = packed[0], packed[1]
             if device is None:
                 if len(packed) >= 3: _check_saved_version(x, packed[2])
-                if len(packed) == 4:
+                if len(packed) == 6:
                     order = packed[3]
                     if not order.backward_started: self._drain()
                     order.backward_started = True
+                    if self.stream_mode: self._prefetch(self._prefetch_target(packed[4], packed[5], order), order)
                 return x
             if len(packed) == 3: self._count_restore(packed[2])
             return x.to(device, non_blocking = True)

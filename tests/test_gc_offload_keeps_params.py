@@ -188,6 +188,20 @@ def test_kept_parameter_unpack_closes_its_forward(G, stream_mode):
     assert offloader.stats["forwards"] == 4
 
 
+def test_weight_only_checkpoint_still_prefetches(G):
+    """Stream mode: a weight-only checkpoint after an activation checkpoint pushes that activation to the host (its
+    keep-last slot), so its unpack must queue the activation's reload, as the copied weight's record did."""
+    offloader = _offloader(G, stream_mode = True)
+    weight = torch.nn.Parameter(torch.randn(8, 16))
+    x = torch.randn(8, 16, requires_grad = True)
+    with offloader.hooks():
+        h = ckpt.checkpoint(lambda a: a.sin() * 2, x, use_reentrant = False)
+    with offloader.hooks():
+        reg = ckpt.checkpoint(lambda w: w.square().sum(), weight, use_reentrant = False)
+    (h.sum() + reg).backward()
+    assert offloader.stats["prefetched"] == 1
+
+
 def test_kill_switch_offloads_parameters(G, monkeypatch):
     monkeypatch.setenv("UNSLOTH_GC_OFFLOAD_PARAMS", "1")
     reference, _, _ = _run(G, None, False)
