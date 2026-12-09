@@ -339,3 +339,27 @@ def test_tool_opener_quoted_inside_a_result():
         "X <turn|> Y<|\"|>}<tool_response|>FINAL<turn|>\n"
     )
     assert _trained(GEMMA4_ESC, text) == "CALL<|tool_response>FINAL<turn|>"
+
+
+def test_unfinished_tool_example_in_a_message_does_not_pair_later():
+    text = (
+        "<|turn>user\nlike <|tool_response>response:lookup{<turn|>\n<|turn>model\nR1<turn|>\n"
+        "<|turn>user\nQ<turn|>\n<|turn>model\nCALL<|tool_response>response:f{value:1}<tool_response|>R2<turn|>\n"
+    )
+    assert _trained(GEMMA4_ESC, text) == "R1<turn|>CALL<|tool_response>R2<turn|>"
+
+
+def test_quoted_tags_inside_result_keep_tool_text_masked():
+    text = (
+        "<|turn>user\nQ<turn|>\n<|turn>model\nCALL<|tool_response>response:f{value:<|\"|>Example <turn|> "
+        "<|tool_response> query <tool_response|> TOOL_DATA<|\"|>}<tool_response|>FINAL<turn|>\n"
+    )
+    assert _trained(GEMMA4_ESC, text) == "CALL<|tool_response>FINAL<turn|>"
+
+
+def test_brace_before_quoted_closer_in_balanced_string():
+    text = (
+        "<|turn>user\nQ<turn|>\n<|turn>model\nCALL<|tool_response>response:f{value:<|\"|>Example }"
+        "<tool_response|> text <turn|> TOOL_DATA<|\"|>}<tool_response|>FINAL<turn|>\n"
+    )
+    assert _trained(GEMMA4_ESC, text) == "CALL<|tool_response>FINAL<turn|>"

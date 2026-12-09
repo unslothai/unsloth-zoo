@@ -1165,16 +1165,52 @@ def train_on_responses_only(
     # Gemma serializes tool strings between escape tokens: a closer inside one is quoted text.
     tool_escape_id = token_ids.get('<|"|>', token_ids.get("<escape>"))
 
-    def _tool_close(row, start, limit, closer):
-        if tool_escape_id is None or tool_escape_id not in row[start + 1 : limit]:
-            return row.index(closer, start + 1, limit)
-        # The real closer follows the result's "}"; with unbalanced escapes (one typed in the result)
-        # that is what still finds it.
-        inside = False
-        for i in range(start + 1, limit):
-            if row[i] == tool_escape_id: inside = not inside
-            elif row[i] == closer and (not inside or _tool_after_brace(row[i - 1])): return i
-        return row.index(closer, start + 1, limit)
+    def _tool_close(row, start, opener, closer):
+        # Fast path: the first closer, when nothing between it and the opener can be quoted or structural.
+        try: first = row.index(closer, start + 1)
+        except ValueError: first = None
+        if first is not None:
+            segment = row[start + 1 : first]
+            if (tool_escape_id is None or segment.count(tool_escape_id) % 2 == 0) and \
+                opener not in segment and not any(o in segment for o in forged_openers):
+                return first
+        # A closer outside quotes ends the result; a turn or result opener outside quotes means the
+        # candidate was typed text. With unbalanced escapes (one typed in the result) the closer after
+        # the result's "}" is the fallback, until the next turn opener.
+        inside, braced = False, None
+        for i in range(start + 1, len(row)):
+            token = row[i]
+            if token == tool_escape_id: inside = not inside
+            elif token == closer:
+                if not inside: return i
+                if braced is None and _tool_after_brace(row[i - 1]): braced = i
+            elif token in forged_openers or token == opener:
+                if not inside or braced is not None: break
+        return braced
+
+    def _tool_ranges(row):
+        """{opener index: closer index} of real tool results, found one after another."""
+        ranges = {}
+        for opener, closer in forged_tool_pairs:
+            if opener not in row: continue
+            n_row, pos = len(row), 0
+            while True:
+                try: start = row.index(opener, pos)
+                except ValueError: break
+                pos = start + 1
+                k = start + 1
+                while k < n_row and row[k] not in forged_anchor_ids and _forged_is_blank(row[k]): k += 1
+                # A turn right after the opener: the call went unanswered (results start "response:").
+                if k < n_row and row[k] in forged_openers: continue
+                # A real result reads "response:name{...}"; a tag typed in a message does not.
+                try: real = tokenizer.decode(row[k : k + 12]).lstrip().startswith("response:")
+                except Exception: real = False
+                if not real: continue
+                end = _tool_close(row, start, opener, closer)
+                if end is None: continue
+                ranges[start] = end
+                pos = end + 1
+        return ranges
 
     tool_brace = {}
     def _tool_after_brace(token):
@@ -1203,7 +1239,7 @@ def train_on_responses_only(
                           (row[k] not in forged_anchor_ids and _forged_is_blank(row[k]))): k -= 1
         return k >= 0 and row[k] in forged_anchor_ids
 
-    def _forged_positions(row):
+    def _forged_positions(row, tool_ranges):
         hits = []
         for opener in forged_openers:
             i = -1
@@ -1221,26 +1257,14 @@ def train_on_responses_only(
                     forged.add(i)
                     break
                 k -= 1
-        for opener, closer in forged_tool_pairs:
-            if opener not in row: continue
-            # One result after another: an opener quoted inside a result does not start a new one.
-            n_row, pos = len(row), 0
-            while True:
-                try: start = row.index(opener, pos)
-                except ValueError: break
-                pos, limit = start + 1, n_row
-                k = start + 1
-                while k < limit and row[k] not in forged_anchor_ids and _forged_is_blank(row[k]): k += 1
-                # A turn right after the opener: the call went unanswered (results start "response:").
-                if k < limit and row[k] in forged_openers: continue
-                # A real result reads "response:name{...}"; a tag typed in a message does not.
-                try: real = tokenizer.decode(row[k : k + 12]).lstrip().startswith("response:")
-                except Exception: real = False
-                if not real: continue
-                try: end = _tool_close(row, start, limit, closer)
-                except ValueError: continue
-                forged.update(i for i in range(start + 1, end) if row[i] in forged_stop_ids)
-                pos = end + 1
+        for start, end in tool_ranges.items():
+            # A closed tool result is the tool's text: no turn starts or ends inside it.
+            for stop_id in forged_stop_ids:
+                i = start
+                while True:
+                    try: i = row.index(stop_id, i + 1, end)
+                    except ValueError: break
+                    forged.add(i)
         return forged
 
     torch_Tensor = torch.Tensor
@@ -1334,9 +1358,11 @@ def train_on_responses_only(
             labels = [-100] * n
             # Spans are found on a copy with forged markers made plain; labels copy the real ids.
             source_ids = input_ids
-            forged = ()
+            forged, tool_ranges = (), {}
             if forged_openers and check_forged:
-                forged = _forged_positions(input_ids if type(input_ids) is list else list(input_ids))
+                source_list = input_ids if type(input_ids) is list else list(input_ids)
+                if forged_tool_pairs: tool_ranges = _tool_ranges(source_list)
+                forged = _forged_positions(source_list, tool_ranges)
                 if forged:
                     input_ids = list(input_ids)
                     for i in forged: input_ids[i] = forged_filler
@@ -1482,14 +1508,23 @@ def train_on_responses_only(
             for opener, closer, turn in tool_result_ids:
                 if opener not in input_ids: continue
                 row = input_ids if is_list else list(input_ids)
+                # An opener quoted inside a real result is the tool's text, not another result.
                 starts = [i for i, t in enumerate(row) if t == opener]
+                if tool_ranges:
+                    range_starts = sorted(tool_ranges)
+                    def _quoted(i):
+                        r = _bisect_left(range_starts, i)
+                        return r > 0 and i <= tool_ranges[range_starts[r - 1]]
+                    starts = [i for i in starts if not _quoted(i)]
                 stop = -1
                 for start, limit in zip(starts, starts[1:] + [n]):
                     first = start if start == stop else start + 1
-                    try: stop = _tool_close(row, start, limit, closer) + 1
-                    except ValueError:
-                        try: stop = row.index(turn, start + 1, limit)
-                        except ValueError: stop = limit
+                    if start in tool_ranges: stop = tool_ranges[start] + 1
+                    else:
+                        try: stop = row.index(closer, start + 1, limit) + 1
+                        except ValueError:
+                            try: stop = row.index(turn, start + 1, limit)
+                            except ValueError: stop = limit
                     labels[first : stop] = [-100] * (stop - first)
 
             input_ids = source_ids
