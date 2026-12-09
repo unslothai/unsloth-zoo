@@ -506,7 +506,6 @@ def test_concurrent_direct_refusals_fall_back_without_closing_under_other_reader
 
 
 def _experts(n_experts = 4, rows = 32, cols = 512, seed = 0):
-    """GGUF expert stacks (E, rows, row_bytes): gate and up of one layer, and down."""
     return {name: _q4k(n_experts * rows, cols, seed + k).view(n_experts, rows, -1)
             for k, name in enumerate(("gate", "up", "down"))}
 
@@ -519,7 +518,6 @@ def _expert_tensors(experts):
 
 @_tier
 def test_expert_stacks_fused_by_rows_are_read_in_place(tmp_path):
-    """The load fuses gate and up per expert (gate's rows, then up's): every byte is in the file, in 2E pieces."""
     experts = _experts()
     _write_gguf(str(tmp_path / "m.gguf"), _expert_tensors(experts))
     index = _disk.checkpoint_index(_Named(str(tmp_path), "m.gguf"))
@@ -554,7 +552,6 @@ def test_rows_the_file_does_not_hold_fall_back_to_the_spill(tmp_path):
     _write_gguf(str(tmp_path / "m.gguf"), _expert_tensors(experts))
     index = _disk.checkpoint_index(_Named(str(tmp_path), "m.gguf"))
     fused = torch.cat([experts["gate"], experts["up"]], dim = 1).contiguous()
-    # Rows reordered inside an expert (a permutation the load applied) and one byte changed.
     permuted = torch.cat([experts["up"], experts["gate"].flip(1)], dim = 1).contiguous()
     changed = fused.clone()
     changed[2, 40, 7] ^= 1

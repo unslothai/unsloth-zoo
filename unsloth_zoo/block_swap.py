@@ -1779,9 +1779,6 @@ class BlockSwap:
                 if not self._plan_disk(e):
                     raise
                 self._compress, self._decoders, self._encode_scratch = False, {}, 0
-                # The blocks planned for disk spill before any kept block packs (_pack), so the host RAM their
-                # originals hold comes back first. Recheck with the same measure; while it still refuses, one more
-                # host block goes to disk (the last kept in sweep order), until none is left to move.
                 self._spill_first = True
                 while True:
                     sizes, self._host_walk, need, peak, slack = host_walk()
@@ -2352,7 +2349,6 @@ class BlockSwap:
         return True
 
     def _prespill(self):
-        """Host RAM refused the install: the planned disk blocks free their host originals before anything else."""
         self._prespilled = set()
         if not getattr(self, "_spill_first", False):
             return

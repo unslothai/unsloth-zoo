@@ -14,9 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""The SSD tier only takes what host RAM cannot: a safetensors load with offload_layers keeps every offloaded layer
-in host RAM while it fits (no spill file, no checkpoint reader), and under a cap only the overflow goes to disk."""
-
 import importlib.util
 import os
 import sys

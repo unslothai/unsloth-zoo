@@ -487,8 +487,6 @@ def test_load_time_spill_then_install(monkeypatch):
 
 @_cuda
 def test_install_spills_host_layers_before_packing_them(monkeypatch):
-    """Layers a load left in host RAM that the install sends to disk spill before any kept layer packs: the host
-    walk counts their originals as freed up front, not again along the sweep, and training stays bitwise."""
     base = _stack()
     ref = _train(copy.deepcopy(base))
     layers = copy.deepcopy(base)
@@ -502,7 +500,6 @@ def test_install_spills_host_layers_before_packing_them(monkeypatch):
     for name, p in layers.named_parameters():
         p.requires_grad_("lora_" in name)
     monkeypatch.setenv("UNSLOTH_OFFLOAD_HOST_LIMIT", str(_limit_for(base, 2)))
-    # The staging ring is allocated only once the pre-spilled originals are gone.
     ring_at = []
     real_tier = _disk.DiskTier
 

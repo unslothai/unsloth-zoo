@@ -30,8 +30,8 @@ a fused or transposed tensor) are then spilled. The spill stays the default wher
 0.5% faster per step on a disk-bound run. Packed GGUF loads (gguf_packed = True) index .gguf files the same way and
 read them in place first (a spill would only duplicate the packed blocks). A fetch reads each layer's file span,
 aligned, straight into its staging slot, and the card copies take each tensor from its offset there (GGUF data is
-only 32-byte aligned, so reading tensor by tensor would need a bounce buffer and a second host copy). A stack the load
-assembled by rows (gate and up experts fused per expert) maps as pieces of the file's tensors (match_rows). Buffered reads
+only 32-byte aligned, so reading tensor by tensor would need a bounce buffer and a second host copy).
+Buffered reads
 (layered filesystems) keep their pages cached while the file fits free RAM twice over.
 UNSLOTH_OFFLOAD_DISK_INPLACE=1 reads in place whenever possible, =buffered the same without O_DIRECT, =0 never.
 """
@@ -1544,8 +1544,6 @@ class CheckpointIndex:
         return out
 
     def _common_rows(self, f, offset, flat, row):
-        """How many leading bytes of uint8 `flat` equal the file's from `offset`, cut to whole rows of `row` bytes.
-        One row is compared first, so a wrong candidate costs one row read."""
         if self._scratch is None:
             self._scratch = (torch.empty(_VERIFY_CHUNK, dtype = torch.uint8),
                              torch.empty(_VERIFY_CHUNK, dtype = torch.uint8))
@@ -1567,9 +1565,6 @@ class CheckpointIndex:
         return total
 
     def match_rows(self, flat, row):
-        """Like match, for a weight the loader assembled from row ranges of several tensors, such as an expert stack
-        fused from gate and up (per expert: gate's rows, then up's). Each piece is whole rows of `row` bytes and starts
-        at a tensor's start or where an earlier piece of the same tensor stopped; every byte is verified."""
         n = flat.numel()
         if row <= 0 or n % row or n < _FP_BYTES:
             return None
@@ -1577,7 +1572,6 @@ class CheckpointIndex:
         key = torch.empty(_FP_BYTES, dtype = torch.uint8)
         pos, out, cursors = 0, [], {}
         while pos < n:
-            # Open tensors first (their next rows), then tensors starting with these bytes.
             cands = [(c[0], c[1], c[2], k) for k, c in cursors.items() if c[1] < c[2]]
             if n - pos >= _FP_BYTES:
                 key.copy_(flat[pos:pos + _FP_BYTES])
