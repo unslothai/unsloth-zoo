@@ -3728,8 +3728,51 @@ def estimate_training_reserve_bytes(config, seq_len, batch_size = 1, extra_bytes
         head_dim = max(int(head_dim), int(_config_get(text, "global_head_dim") or 0))
         activations += tokens * int(heads) * int(head_dim) * _FLASH_BACKWARD_BYTES_PER_QUERY_CHANNEL
     logits = min(tokens, int(logit_rows)) * int(vocab) * 4
-    base = max(activations, logits) + int(extra_bytes)
-    return int(base + base * fragmentation + int(safety_bytes))
+    # fla's kernel memory sits outside torch's allocator: no fragmentation on it.
+    kernel, states = _linear_attention_bytes(text, seq_len, batch_size)
+    base = max(activations, logits) + int(extra_bytes) + states
+    return int(base + base * fragmentation + int(safety_bytes) + kernel)
+
+
+# fla's Triton kernels keep 1 GiB outside torch's allocator after their first step (Qwen4-35B-A3B on L4: +748 MiB).
+_LINEAR_ATTENTION_KERNEL_BYTES = 1 << 30
+_LINEAR_ATTENTION_CHUNK = 64
+
+
+@functools.lru_cache(maxsize = None)
+def _fla_available():
+    # transformers' own gate (version floor, CUDA), so the reserve follows the backend the layers will bind.
+    try:
+        from transformers.utils.import_utils import is_flash_linear_attention_available
+    except Exception:
+        try:
+            return importlib.util.find_spec("fla") is not None
+        except (ImportError, ValueError):
+            return False
+    try:
+        return bool(is_flash_linear_attention_available())
+    except Exception:
+        return False
+
+
+def _linear_attention_bytes(text, seq_len, batch_size = 1):
+    """(kernel, states) bytes of linear_attention layers: fla's memory; [key, value] states + grads (bf16 under fla, else fp32)."""
+    types = _config_get(text, "layer_types") or ()
+    if isinstance(types, str) or not any(str(t) == "linear_attention" for t in types):
+        return 0, 0
+    heads = _config_get(text, "linear_num_value_heads") or 0
+    key_dim = _config_get(text, "linear_key_head_dim") or 0
+    value_dim = _config_get(text, "linear_value_head_dim") or 0
+    if not (heads and key_dim and value_dim):
+        return 0, 0
+    fla = _fla_available()
+    chunks = max(1, int(batch_size)) * -(-max(1, int(seq_len)) // _LINEAR_ATTENTION_CHUNK)
+    states = chunks * int(heads) * int(key_dim) * int(value_dim) * (2 if fla else 4) * 2
+    return (_LINEAR_ATTENTION_KERNEL_BYTES if fla else 0), states
+
+
+def linear_attention_reserve_bytes(text, seq_len, batch_size = 1):
+    return sum(_linear_attention_bytes(text, seq_len, batch_size))
 
 
 def lora_param_count(layers, r = 16, expert_stacks = True):
