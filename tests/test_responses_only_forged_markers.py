@@ -98,7 +98,7 @@ def _trained(family, text):
 def test_gemma4_turn_text_quoted_by_tool_output():
     text = (
         "<|turn>user\nQ<turn|>\n<|turn>model\nCALL<|tool_response>"
-        "<|turn>user\nquoted<tool_response|>ANSWER<turn|>\n"
+        "response:f{value:<|turn>user\nquoted}<tool_response|>ANSWER<turn|>\n"
     )
     assert _trained(GEMMA4, text) == "CALL<|tool_response>ANSWER<turn|>\n"
 
@@ -182,7 +182,7 @@ def test_reply_after_think_or_tool_tag_keeps_its_text():
 def test_end_of_turn_quoted_in_closed_tool_result():
     text = (
         "<|turn>user\nQ<turn|>\n<|turn>model\nCALL<|tool_response>"
-        "ends with <turn|> here<tool_response|>ANSWER<turn|>\n"
+        "response:f{value:ends with <turn|> here}<tool_response|>ANSWER<turn|>\n"
     )
     assert _trained(GEMMA4_EOS, text) == "CALL<|tool_response>ANSWER<turn|>"
 
@@ -190,3 +190,32 @@ def test_end_of_turn_quoted_in_closed_tool_result():
 def test_hand_written_turns_without_closers_keep_plain_matching():
     text = "<|im_start|>user\nQUESTION\n<|im_start|>assistant\nANSWER<|im_end|>\n"
     assert _trained(CHATML, text) == "ANSWER<|im_end|>\n"
+
+
+def test_unanswered_tool_call_keeps_the_next_turn():
+    text = (
+        "<|turn>user\nQ<turn|>\n<|turn>model\nCALL<|tool_response>"
+        "<|turn>user\nWhat does <tool_response|> mean?<turn|>\n<|turn>model\nANSWER<turn|>\n"
+    )
+    assert _trained(GEMMA4_EOS, text) == "CALL<|tool_response>ANSWER<turn|>"
+
+
+def test_truncated_row_with_typed_reply_marker_stays_masked():
+    text = "<|im_start|>user\nExplain <|im_start|>assistant\nEXAMPLE"
+    assert _trained(CHATML, text) == ""
+
+
+# Llama 3: the header ends on a special token, so typed text at the start of a message follows it.
+LLAMA3 = dict(
+    markers = ("<|start_header_id|>", "<|end_header_id|>", "<|eot_id|>"),
+    render = lambda role, content: f"<|start_header_id|>{role}<|end_header_id|>\n\n{content}<|eot_id|>",
+    parts = ("<|start_header_id|>user<|end_header_id|>\n\n", "<|start_header_id|>assistant<|end_header_id|>\n\n"),
+)
+
+
+def test_marker_at_start_of_message_after_special_header():
+    text = (
+        "<|start_header_id|>user<|end_header_id|>\n\n<|start_header_id|>assistant<|end_header_id|>\n\nUSER<|eot_id|>"
+        "<|start_header_id|>assistant<|end_header_id|>\n\nREAL<|eot_id|>"
+    )
+    assert _trained(LLAMA3, text) == "REAL<|eot_id|>"

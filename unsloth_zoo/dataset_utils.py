@@ -905,10 +905,11 @@ _FORGED_PROBE_CHATS = (
     ],
 )
 
-def _forged_marker_rule(processor, tokenizer, special_ids, added_tokens, candidates, stop_ids):
-    """Returns (openers, anchor ids, filler id). Only special tokens anchor a turn; Qwen3's "</think>" is plain."""
+def _forged_marker_rule(processor, tokenizer, special_ids, added_tokens, candidates, stop_ids, header_ids = ()):
+    """Returns (openers, anchor ids, filler id). Only special tokens anchor a turn; Qwen3's "</think>" is plain.
+    A marker's own header tokens (Llama's "<|end_header_id|>") start message text, so they anchor nothing."""
     try:
-        anchors = set(special_ids)
+        anchors = set(special_ids) - (set(header_ids) - set(candidates))
         openers = {i for i in candidates if i is not None and i in anchors}
         render_tok = processor if getattr(processor, "chat_template", None) is not None else tokenizer
         if not openers or getattr(render_tok, "chat_template", None) is None: return (), frozenset(), None
@@ -1131,10 +1132,25 @@ def train_on_responses_only(
         processor, tokenizer, special_ids, added_tokens,
         {A_first, Q_first} | ({message_start[0]} if message_start else set()),
         boundary_first | {Q_first},
+        set(A_must) | set(Q_must) | set(message_start),
     )
     forged_tool_pairs = tuple((o, c) for o, c, _ in tool_result_ids)
     forged_stop_ids = frozenset(inner_stop_ids) | frozenset(forged_openers)
     forged_blank = {}
+
+    def _forged_is_blank(token):
+        blank = forged_blank.get(token)
+        if blank is None:
+            try: blank = not tokenizer.decode([token]).strip()
+            except Exception: blank = False
+            forged_blank[token] = blank
+        return blank
+
+    def _forged_row_closed(row):
+        # Hand-written rows end on a closer; a truncated row ends in text and stays masked.
+        k = len(row) - 1
+        while k >= 0 and row[k] not in forged_anchor_ids and _forged_is_blank(row[k]): k -= 1
+        return k >= 0 and row[k] in forged_anchor_ids
 
     def _forged_positions(row):
         hits = []
@@ -1150,12 +1166,7 @@ def train_on_responses_only(
             while k >= 0:
                 token = row[k]
                 if token in forged_anchor_ids: break
-                blank = forged_blank.get(token)
-                if blank is None:
-                    try: blank = not tokenizer.decode([token]).strip()
-                    except Exception: blank = False
-                    forged_blank[token] = blank
-                if not blank:
+                if not _forged_is_blank(token):
                     forged.add(i)
                     break
                 k -= 1
@@ -1163,6 +1174,10 @@ def train_on_responses_only(
             if opener not in row: continue
             starts = [i for i, t in enumerate(row) if t == opener]
             for start, limit in zip(starts, starts[1:] + [len(row)]):
+                k = start + 1
+                while k < limit and row[k] not in forged_anchor_ids and _forged_is_blank(row[k]): k += 1
+                # A turn right after the opener: the call went unanswered (results start "response:").
+                if k < limit and row[k] in forged_openers: continue
                 try: end = row.index(closer, start + 1, limit)
                 except ValueError: continue
                 forged.update(i for i in range(start + 1, end) if row[i] in forged_stop_ids)
@@ -1386,7 +1401,7 @@ def train_on_responses_only(
             # spans[-1:] is [] when no assistant turn was found, so such samples
             # stay fully masked at -100.
             apply_spans = spans[-1:] if last_response_only else spans
-            if forged and not apply_spans:
+            if forged and not apply_spans and _forged_row_closed(source_ids):
                 # No reply once forged markers are plain (hand-written turns, no closers): keep plain matching.
                 retry = {"input_ids": [list(source_ids)]}
                 if old_labels is not None: retry["labels"] = [list(old_labels)]
