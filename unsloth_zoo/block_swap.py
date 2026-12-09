@@ -1740,8 +1740,12 @@ class BlockSwap:
             else:
                 # The Linux registered arena is pageable and fills block by block as it is written.
                 commits = list(itertools.accumulate(sizes))
+            credits = self._host_credit
+            if getattr(self, "_spill_first", False):
+                # Spilled before packing starts: their originals are freed up front (on_host), not along the walk.
+                credits = [0 if k in self._to_spill else c for k, c in enumerate(credits)]
             # A block's worth of margin over the walk, for release lag; never above committing everything.
-            walk = _HostWalk(commits, self._host_credit, max(sizes, default = 0))
+            walk = _HostWalk(commits, credits, max(sizes, default = 0))
             need = commits[-1] if commits else 0
             return sizes, walk, need, walk.pending(-1), need - sum(sizes)
 
@@ -2243,8 +2247,13 @@ class BlockSwap:
             # Host RAM refused the install: the planned disk blocks free their host originals before packing.
             self._prespilled = set()
             for k in sorted(self._to_spill):
-                if self._to_disk(k, self.blocks[k]):
+                if self._to_disk(k, self.blocks[k], publish = False):
                     self._prespilled.add(k)
+            # Published once spilled: per block, a later block's pending would hide the kept blocks still to come.
+            if any(self._host_credit[k] for k in self._prespilled if k < len(self._host_credit)):
+                _trim_host_heap()
+            if getattr(self, "_host_own", None) is not None and getattr(self, "_host_walk", None) is not None:
+                _publish_host_pending(self._host_walk.pending(-1))
         # Block by block, releasing each original as soon as it is packed: never two host copies of the tail.
         if self._pack_registered():
             return
@@ -2349,7 +2358,7 @@ class BlockSwap:
                 _PINNED_MEMORY_AVAILABLE = False
         return True
 
-    def _to_disk(self, k, b):
+    def _to_disk(self, k, b, publish = True):
         """Packing step of a disk-tier block: spill it unless spilled at load, then release it."""
         if not self._on_disk(k):
             return False
@@ -2364,7 +2373,8 @@ class BlockSwap:
             b.decoders = self._disk_decoders
         b.tier = self._disk_tier
         self._release(b)
-        self._publish_packed(k)
+        if publish:
+            self._publish_packed(k)
         return True
 
     def _rekey(self, b):

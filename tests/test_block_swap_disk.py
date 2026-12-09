@@ -486,6 +486,33 @@ def test_load_time_spill_then_install(monkeypatch):
 
 
 @_cuda
+def test_install_spills_host_layers_before_packing_them(monkeypatch):
+    """Layers a load left in host RAM that the install sends to disk spill before any kept layer packs: the host
+    walk counts their originals as freed up front, not again along the sweep, and training stays bitwise."""
+    base = _stack()
+    ref = _train(copy.deepcopy(base))
+    layers = copy.deepcopy(base)
+    for p in layers.parameters():
+        p.requires_grad_(False)
+    state = _mod._HostLoad(9, "tail")
+    state.layers, state.indices = layers, _mod.swap_indices(len(layers), 9, "tail")
+    for i in state.indices:
+        state.evict(i)
+    assert not state.disk and all(layers[i].base.weight.device.type == "cpu" for i in state.indices)
+    for name, p in layers.named_parameters():
+        p.requires_grad_("lora_" in name)
+    monkeypatch.setenv("UNSLOTH_OFFLOAD_HOST_LIMIT", str(_limit_for(base, 2)))
+    sw = BlockSwap(layers, state.indices, prefetch_depth = 1, placement = "spread")
+    assert sw._spill_first and sw._prespilled and sw._prespilled == set(sw._to_spill)
+    assert all(sw.blocks[k].disk is not None for k in sw._prespilled)
+    credit = sw._host_credit
+    assert any(credit[k] for k in sw._prespilled)
+    assert sw._host_walk.released[-1] == sum(c for k, c in enumerate(credit) if k not in sw._prespilled)
+    _equal(ref, _train(layers))
+    sw.remove()
+
+
+@_cuda
 def test_load_time_spill_keeps_small_1d_weights_in_ram_for_a_later_cast(monkeypatch):
     """A norm upcast to float32 after the load-time spill (a model's post-load dtype fixups) trains like the same
     cast on an all-RAM copy: small 1-D weights are never spilled, so the cast is an ordinary in-memory one."""
