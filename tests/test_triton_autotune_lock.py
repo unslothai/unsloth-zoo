@@ -104,7 +104,7 @@ def test_unserialized_autotuner_races():
 
     errors, _ = _race(Unlocked)
     if not errors["a"]:
-        pytest.skip("this Triton no longer shares nargs across threads")
+        pytest.skip(reason="the installed Triton no longer keeps per-call args on the Autotuner instance, so there is no race to show")
     assert isinstance(errors["a"][0], TypeError)
 
 
@@ -171,7 +171,10 @@ class _Tensorish:
 
 def test_hot_path_launches_like_triton_without_touching_nargs():
     _load_lock_module().install_autotune_lock()
-    bench = lambda fn, quantiles=None, **_: (fn(), [1.0, 1.0, 1.0])[1]
+    def bench(fn, quantiles=None, **_):
+        fn()
+        return [1.0, 1.0, 1.0]
+
     ref, new = _tuner(_original_autotuner(), bench), _tuner(Autotuner, bench)
     launches = {}
     x = _Tensorish("torch.float16")
@@ -243,7 +246,9 @@ def test_pre_hook_config_and_unknown_triton_take_the_lock(monkeypatch):
     module = _load_lock_module()
     module.install_autotune_lock()
     seen = []
-    bench = lambda fn, quantiles=None, **_: [1.0, 1.0, 1.0]
+    def bench(fn, quantiles=None, **_):
+        return [1.0, 1.0, 1.0]
+
     tuner = _tuner(Autotuner, bench, pre_hook=lambda nargs: seen.append(dict(nargs)))
     tuner.run(object(), 64)
     seen.clear()
