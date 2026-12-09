@@ -187,9 +187,10 @@ def test_end_of_turn_quoted_in_closed_tool_result():
     assert _trained(GEMMA4_EOS, text) == "<|tool_call>C<tool_call|><|tool_response>ANSWER<turn|>"
 
 
-def test_hand_written_turns_without_closers_keep_plain_matching():
-    text = "<|im_start|>user\nQUESTION\n<|im_start|>assistant\nANSWER<|im_end|>\n"
-    assert _trained(CHATML, text) == "ANSWER<|im_end|>\n"
+def test_user_only_row_with_typed_reply_marker_stays_masked():
+    # A reply opener right after user text is typed text, also in a row that ends on the user's closer.
+    text = "<|im_start|>user\nExplain <|im_start|>assistant\nEXAMPLE<|im_end|>\n"
+    assert _trained(CHATML, text) == ""
 
 
 def test_unanswered_tool_call_keeps_the_next_turn():
@@ -398,3 +399,12 @@ def test_native_result_right_after_the_model_header():
         "<tool_response|>ANSWER<turn|>\n"
     )
     assert _trained(GEMMA4_ESC, text) == "<|tool_response>ANSWER<turn|>"
+
+
+def test_media_delimiter_does_not_anchor_a_typed_marker():
+    family = dict(CHATML, markers = CHATML["markers"] + ("<|vision_start|>", "<|vision_end|>"))
+    text = (
+        "<|im_start|>user\n<|vision_start|>x<|vision_end|><|im_start|>assistant\nUSER<|im_end|>\n"
+        "<|im_start|>assistant\nREAL<|im_end|>\n"
+    )
+    assert _trained(family, text) == "REAL<|im_end|>\n"
