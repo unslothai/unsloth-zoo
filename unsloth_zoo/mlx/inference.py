@@ -10101,16 +10101,28 @@ _VERIFY_GDN_FOLD_SOURCE = (
     .replace("        for (uint t = 0; t < L; ++t) {\n", _VERIFY_GDN_PENDING_STEPS[1:] + "        for (uint t = 0; t < L; ++t) {\n"))
 # A draft tree's block (`TreeBlock`, row 0 the anchor, rows in preorder): each row's taps follow its path through the
 # conv window and the block, and the recurrence runs on from its parent's state, kept where a row has several children.
+# Which rows keep or restore a state, and in which slot, sit in registers read once: no index load on the serial scan.
+_VERIFY_GDN_TREE_SLOTS = """    uint keeps = 0, restores = 0;
+    ulong keep_slot = 0, restore_slot = 0;
+    for (uint t = 0; t < L; ++t) {
+        keeps |= uint(fork[t] >= 0) << t;
+        restores |= uint(back[t] >= 0) << t;
+        keep_slot |= ulong(max(fork[t], 0)) << (3 * t);
+        restore_slot |= ulong(max(back[t], 0)) << (3 * t);
+    }
+"""
 _VERIFY_GDN_TREE_SOURCE = (
     _VERIFY_GDN_SOURCE.replace(
         "conv_input[(row * (K - 1 + L) + t + tap) * C + c]",
         "conv_input[(int(tap) < int(K - 1) - depth[t] ? tap + depth[t] : K - 1 + path[t * path_shape[1] + depth[t] + tap - (K - 1)]) * C + c]")
+    .replace("    threadgroup T ys[LMAX * Dv];\n", "    threadgroup T ys[LMAX * Dv];\n" + _VERIFY_GDN_TREE_SLOTS)
     .replace("        for (uint t = 0; t < L; ++t) {\n            float kv_mem = 0.0f;",
              "        float forks[8][4];\n        for (uint t = 0; t < L; ++t) {\n"
-             "            if (back[t] >= 0) for (int i = 0; i < 4; ++i) state[i] = forks[back[t]][i];\n            float kv_mem = 0.0f;")
+             "            if ((restores >> t) & 1u) for (int i = 0; i < 4; ++i) state[i] = forks[(restore_slot >> (3 * t)) & 7][i];\n"
+             "            float kv_mem = 0.0f;")
     .replace("                ys[t * Dv + dv] = static_cast<T>(out);\n            }\n",
              "                ys[t * Dv + dv] = static_cast<T>(out);\n            }\n"
-             "            if (fork[t] >= 0) for (int i = 0; i < 4; ++i) forks[fork[t]][i] = state[i];\n"))
+             "            if ((keeps >> t) & 1u) for (int i = 0; i < 4; ++i) forks[(keep_slot >> (3 * t)) & 7][i] = state[i];\n"))
 _VERIFY_GDN_TREE_FOLD_SOURCE = (
     _VERIFY_GDN_TREE_SOURCE.replace("    threadgroup T beta[LMAX];\n", "    threadgroup T beta[LMAX];" + _VERIFY_GDN_PENDING_LOADS.replace(
         "    const uint PL = pending_length;\n", "").replace("row * PL + i / Dk", "pending_path[i / Dk]").replace(

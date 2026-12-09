@@ -3092,7 +3092,7 @@ def test_a_qwen4_mask_is_causal_only_while_no_row_passes_the_indexer_top_k(qwen4
 
 
 # Per width, a tree whose branch rows' parents, grandparents and convolution taps are not their neighbours in the block.
-QWEN4_TREES = {3: [-1, 0, 0], 4: [-1, 0, 1, 0], 5: [-1, 0, 1, 0, 3], 6: [-1, 0, 1, 2, 0, 4], 7: [-1, 0, 1, 0, 3, 4, 5],
+QWEN4_TREES = {3: [-1, 0, 0], 4: [-1, 0, 1, 0], 5: [-1, 0, 1, 1, 0], 6: [-1, 0, 1, 2, 0, 4], 7: [-1, 0, 1, 0, 3, 4, 5],
                8: [-1, 0, 1, 0, 3, 4, 5, 6]}
 
 
@@ -5321,6 +5321,9 @@ def test_fused_gdn_reads_split_windows():
         assert all(mx.array_equal(x, y).item() for x, y in zip(reference, split, strict = True))
         tree = _tree_block([-1, 0, 1, 0, 3])[0]
         pending = (*reference[3:5], a, b, mx.array([3], mx.uint32), mx.array([0, 3, 4], mx.int32))
+        # The recurrence's serial row loop reads no tree index from memory.
+        assert not any(name in source.split("for (uint dv = sg;")[1] for name in ("back[", "fork[")
+                       for source in (inference._VERIFY_GDN_TREE_SOURCE, inference._VERIFY_GDN_TREE_FOLD_SOURCE))
         for folded in (False, True):
             block = functools.partial(inference._verify_gdn_folded_block, pending = pending) if folded else inference._verify_gdn_block
             assert all(mx.array_equal(x, y).item() for x, y in zip(block(joined, *args, tree = tree), block(window, *args, tree = tree), strict = True))
