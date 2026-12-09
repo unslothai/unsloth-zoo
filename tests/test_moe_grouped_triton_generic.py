@@ -125,7 +125,7 @@ _AUTO = {
     (12, 0): {"lora": -1, "many": 2048, "mid": 1024, "few": 256, "dw": 256, "dw_few": 64},
     (12, 1): {"lora": -1, "many": 2048, "mid": 256, "few": 256, "dw": 64, "dw_few": 64},
     (8, 9): {"lora": -1, "many": 1024, "mid": 2048, "few": 32, "dw": 0, "dw_few": 0},
-    (8, 6): {"lora": -1, "many": 32, "mid": 32, "few": 32, "dw": 0, "dw_few": 0},
+    (8, 6): {"lora": -1, "many": 1024, "mid": 32, "few": 32, "dw": 0, "dw_few": 0},
     (7, 5): {"lora": 128, "many": 0, "mid": 0, "few": 0, "dw": 0, "dw_few": 0},
 }
 
@@ -254,9 +254,9 @@ def test_gate_rows_threshold_and_operands(monkeypatch):
     assert at(32 * E, weight = big) and not at(32 * E + 1, weight = big)
     assert at(1024 * 64, weight = many) and not at(1024 * 64 + 1, weight = many)
     assert at(100000 * E, weight = lora)
-    _mock_cap((8, 6), index)                                      # unmeasured: sm89's former 32-row limits
+    _mock_cap((8, 6), index)                                      # many calibrated up to 1024 on RTX 3050 Ti; mid/few stay 32
     assert at(32 * E) and not at(32 * E + 1)
-    assert at(32 * 64, weight = many) and not at(32 * 64 + 1, weight = many)
+    assert at(1024 * 64, weight = many) and not at(1024 * 64 + 1, weight = many)
     assert at(100000 * E, weight = lora)
     _mock_cap((7, 5), index)                                      # T4: LoRA only, rows counted at rank 16
     assert not at(1) and not at(1, weight = many)
