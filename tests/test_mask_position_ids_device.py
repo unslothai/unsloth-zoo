@@ -14,13 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""The patched mask builders see position_ids on inputs_embeds' device.
-
-transformers moves a 2D attention_mask to inputs_embeds.device but not position_ids, which the packed-sequence
-mask is built from. On a device_map split (Gemma 4 with its embedding on the second card) the batch's
-position_ids stay on the first card, and padding-free training failed in the mask builder with "indices should
-be either on cpu or on the same device as the indexed tensor". `meta` stands in for the second card.
-"""
+"""Patched mask builders get position_ids on inputs_embeds' device (`meta` stands in for a second GPU)."""
 import inspect
 
 import pytest
@@ -35,6 +29,11 @@ def patched():
     patch_transformers_masks()
     assert hasattr(masking_utils, "_unsloth_original_create_causal_mask")
     return masking_utils
+
+
+def _extra(params, n):
+    # transformers < 5.9 requires cache_position.
+    return {"cache_position": torch.arange(n)} if "cache_position" in params else {}
 
 
 def _config():
@@ -53,7 +52,7 @@ def test_packed_position_ids_follow_the_embeds_device(patched, builder, monkeypa
         return None
 
     monkeypatch.setattr(masking_utils, "find_packed_sequence_indices", spy)
-    # The maskless-causal shortcut reads position_ids values, which a meta tensor cannot give.
+    # The maskless-causal shortcut reads position_ids values; a meta tensor has none.
     monkeypatch.setenv("UNSLOTH_SKIP_CAUSAL_MASK", "0")
     params = inspect.signature(getattr(masking_utils, "_unsloth_original_" + builder)).parameters
     name = "inputs_embeds" if "inputs_embeds" in params else "input_embeds"
@@ -64,11 +63,11 @@ def test_packed_position_ids_follow_the_embeds_device(patched, builder, monkeypa
     # Two packed sequences: positions reset at index 3.
     position_ids = torch.tensor([[0, 1, 2, 0, 1, 2]])
     getattr(patched, builder)(
-        config = config, attention_mask = None, past_key_values = None, position_ids = position_ids, **{name: embeds},
+        config = config, attention_mask = None, past_key_values = None, position_ids = position_ids,
+        **{name: embeds}, **_extra(params, 6),
     )
     assert seen, "the packed-sequence path did not run"
     assert all(device.type == "meta" for device in seen), seen
-    # The caller's tensor is not moved in place.
     assert position_ids.device.type == "cpu"
 
 
@@ -85,6 +84,6 @@ def test_same_device_position_ids_are_passed_through(patched, monkeypatch):
     position_ids = torch.tensor([[0, 1, 2, 0, 1, 2]])
     patched.create_causal_mask(
         config = _config(), attention_mask = None, past_key_values = None, position_ids = position_ids,
-        **{name: torch.zeros(1, 6, 8)},
+        **{name: torch.zeros(1, 6, 8)}, **_extra(params, 6),
     )
     assert seen and all(p is position_ids or p.data_ptr() == position_ids.data_ptr() for p in seen)
