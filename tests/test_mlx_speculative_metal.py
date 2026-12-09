@@ -2781,12 +2781,15 @@ def test_resident_ple_lookup_reads_the_stock_rows_on_the_gpu_bit_for_bit(qwen4, 
             patch.setattr(inference, "_PLE_LOOKUP_VERDICTS", {})
             patch.setattr(inference, "_ple_lookup_kernel", kernels := Mock(wraps = inference._ple_lookup_kernel))
             assert _bits(table(mx.array(rows[:1])), native[0][:1]) and _bits(table(mx.array(rows[:1])), native[0][:1])
-            assert [call.args[2] for call in kernels.call_args_list] == [True, True] and list(inference._PLE_LOOKUP_VERDICTS.values()) == [True]
+            assert [call.args[1] for call in kernels.call_args_list] == [True, True] and list(inference._PLE_LOOKUP_VERDICTS.values()) == [True]
+            # A lane layout whose dequantized rows failed their check reads the packed rows instead.
+            inference._PLE_LOOKUP_VERDICTS.update({key: False for key in inference._PLE_LOOKUP_VERDICTS})
+            assert _bits(table(mx.array(rows[:1])), native[0][:1]) and lookups.call_count == 8
         # A shard array or a pinned body replaced after entry takes the stock lookup.
         for owner, name, value in ((shard, "weight", shard["weight"] + 0), (language.ShardedEmbedding, "__call__", functools.wraps(stock := language.ShardedEmbedding.__call__)(lambda *args: stock(*args)))):
             with monkeypatch.context() as patch:
                 patch.setattr(owner, name, value)
-                assert _bits(table(mx.array(rows)), native[0]) and lookups.call_count == 7
+                assert _bits(table(mx.array(rows)), native[0]) and lookups.call_count == 8
     built = bound.call_count
     for call in (("batch",), ("batch", "speculative")):
         with generation_mode(model, call = call):
@@ -2798,11 +2801,11 @@ def test_resident_ple_lookup_reads_the_stock_rows_on_the_gpu_bit_for_bit(qwen4, 
                                                  (table.shards[0], "weight", table.shards[0]["weight"] + 0), (ngram, "ngram_heads_offsets", ngram.ngram_heads_offsets + 0))):
             patch.setitem(owner, key, value)
             with inference.resident_ple_lookup(model):
-                assert _bits(table(mx.array(rows)), native[0]) and lookups.call_count == (10 + i) and bound.call_count == (2 + i) * built
+                assert _bits(table(mx.array(rows)), native[0]) and lookups.call_count == (11 + i) and bound.call_count == (2 + i) * built
     with pytest.raises(KeyError), inference.resident_ple_lookup(model):
         with inference.resident_ple_lookup(model):
             pass
-        assert _bits(table(mx.array(rows)), native[0]) and lookups.call_count == 13
+        assert _bits(table(mx.array(rows)), native[0]) and lookups.call_count == 14
         raise KeyError
     assert type(table) is language.ShardedEmbedding
 
@@ -2859,19 +2862,18 @@ def test_ple_verify_hash_and_strided_lookup_match_causal_history(qwen4, monkeypa
     assert list(inference._PLE_HASH_VERDICTS.values()) == ([True, True] if fault is None else [True, False])
     if fault is not None:
         return
-    assert lookup.call_count == 2 * ngram.ngram_heads and all(call.args[1] for call in lookup.call_args_list)
-    table, gpu = ngram.ngram_embedding, inference._ple_lookup
+    # One launch per lookup reads every head, at any row count and id order.
+    assert [call.args[1:] for call in lookup.call_args_list] == [(), ()]
+    table = ngram.ngram_embedding
     rows = (ngram.ngram_heads_offsets + mx.arange(5)[:, None])[None]
     stock = table(rows)
     inference._PLE_LOOKUP_VERDICTS.clear()
-    kernel = Mock(side_effect = lambda *args: gpu(*args) + int(args[-1]))
-    monkeypatch.setattr(inference, "_ple_lookup", kernel)
     with inference.resident_ple_lookup(model):
         assert _bits(table(rows[:, :1]), stock[:, :1])
         assert _bits(table(rows), stock)
         assert _bits(table(rows[:, ::-1]), stock[:, ::-1])
         assert _bits(table(rows[:, -1:]), stock[:, -1:])
-    assert [call.args[-1] for call in kernel.call_args_list] == [False, True, False]
+    assert lookup.call_count == 6 and list(inference._PLE_LOOKUP_VERDICTS.values()) == [True]
 
 
 def test_resident_ple_lookup_accepts_the_training_wrapper_in_eval(qwen4, monkeypatch):
