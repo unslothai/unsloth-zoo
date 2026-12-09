@@ -116,9 +116,51 @@ def test_non_positive_or_non_finite_temperature_rejected(temperature):
         _distill().validate_gkd_config(0.5, temperature, 0.0)
 
 
-def test_on_policy_lmbda_rejected_with_reason():
-    with pytest.raises(ValueError, match="generation inside the training loop"):
-        _distill().validate_gkd_config(0.5, 1.0, 0.5)
+@pytest.mark.parametrize("options", [{"lmbda": 0.5}, {"gkd_lmbda": 0.5, "teacher_model_name_or_path": "base"}])
+def test_on_policy_gkd_refuses_masks_that_split_an_answer(options):
+    import types
+    from unsloth_zoo.mlx.trainer import train_on_responses_only
+
+    trainer = types.SimpleNamespace(args=types.SimpleNamespace(**options), tokenizer=None)
+    with pytest.raises(ValueError, match="mask_out_tokens splits an answer"):
+        train_on_responses_only(trainer, "u", "a", mask_out_tokens=["x"])
+
+
+def test_on_policy_gkd_regenerates_each_rows_last_completion(monkeypatch):
+    import types
+    import mlx.core as mx
+    import numpy as np
+    from unsloth_zoo.mlx import generate
+
+    prompts, generated, distill = [], [40, 0], _distill()
+    monkeypatch.setattr(generate, "generate_batch", lambda model, tokenizer, requests, defaults: [
+        prompts.append(r.prompt_token_ids) or types.SimpleNamespace(token_ids=generated, finish_reason="stop")
+        for r in requests] if defaults.prefill_batch_size <= defaults.completion_batch_size else None)  # as mlx-vlm
+    sampler = lambda lmbda, pad=0: distill.make_gkd_on_policy_sampler(None, types.SimpleNamespace(  # noqa: E731
+        eos_token_id=2, pad_token_id=pad), types.SimpleNamespace(gkd_lmbda=lmbda, gkd_temperature=1.0, seed=0))
+    # Row 0's earlier turn stays in its prompt; row 1 is supervised from its offset; row 2 is padding.
+    ids = mx.array([[1, 5, 6, 7, 8, 9, 10, 11], [1, 12, 13, 14, 15, 16, 0, 0], [0] * 8])
+    labels = mx.array([[-100, -100, 6, -100, -100, 9, 10, 11], [-100, -100, -100, 14, 15, 16, -100, -100], [-100] * 8])
+    batch, sampled = sampler(1.0)((ids, mx.array([[0, 8], [3, 6], [0, 0]]), labels), 7)
+    new_ids, new_lengths, new_labels = (np.array(x).tolist() for x in batch)
+    assert sampled and prompts == [[1, 5, 6, 7, 8], [1, 12, 13]] and new_lengths == [[0, 8], [0, 6], [0, 0]]
+    assert new_ids[1] == [1, 12, 13, 40, 0, 2, 0, 0]  # 40, a generated pad id, then EOS
+    assert new_labels[:2] == [[-100] * 5 + [40, -100, 2], [-100] * 3 + [40, -100, 2, -100, -100]]
+    row = (ids[1:2], mx.array([[3, 6]]), labels[1:2])
+    assert 70 < sum(sampler(0.5)(row, step)[1] for step in range(200)) < 130
+    # Without a pad id nothing generated is masked; an immediate stop on the pad id leaves the dataset row.
+    assert np.array(sampler(1.0, None)(row, 0)[0][2]).tolist() == [[-100] * 3 + [40, 0, 2]]
+    generated.clear()
+    assert sampler(1.0, 2)(row, 0)[0] is row
+    for no_prompt in (None, ids[:1, :4]):  # trained on whole rows, by offset or by labels
+        with pytest.raises(ValueError, match="no prompt"):
+            sampler(1.0)((ids[:1, :4], mx.array([[0, 4]]), no_prompt), 0)
+    for offset, one_token_prompt in ((1, None), (0, mx.array([[-100, 5, 6, 7]]))):  # by offset or by labels
+        prompts.clear()
+        sampler(1.0)((ids[:1, :4], mx.array([[offset, 4]]), one_token_prompt), 0)
+        assert prompts == [[1]]
+    with pytest.raises(ValueError, match="gkd_lmbda must be in"):
+        distill.validate_gkd_config(0.5, 1.0, 1.5)
 
 
 def test_preflight_allows_batch2_seq512():

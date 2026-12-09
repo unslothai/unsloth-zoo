@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""Off-policy knowledge distillation (GKD) for the MLX trainer: a frozen teacher scores the student's batch and the student trains on TRL's generalized JSD."""
+"""Knowledge distillation (GKD) for the MLX trainer: a frozen teacher scores the student's batch, or with gkd_lmbda the
+student's own completions, and the student trains on TRL's generalized JSD."""
 
 # Bound at import: a deferred `import mlx.core` would resolve to the tests/mlx_simulation stub once that has replaced sys.modules["mlx.core"].
 import functools
 import os
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from typing import NamedTuple
 
 import mlx.core as mx
@@ -486,15 +487,112 @@ def validate_gkd_config(gkd_beta, gkd_temperature, gkd_lmbda):
         raise ValueError(
             f"Unsloth: gkd_temperature must be finite and > 0, got {gkd_temperature}."
         )
-    if gkd_lmbda:
+    if not (0.0 <= gkd_lmbda <= 1.0):
         raise ValueError(
-            f"Unsloth: gkd_lmbda={gkd_lmbda} selects on-policy distillation, where "
-            "the student generates and the teacher scores its samples. That needs "
-            "generation inside the training loop, which the MLX trainer does not "
-            "have. Only off-policy KD (gkd_lmbda=0, teacher scores your dataset) "
-            "is supported."
+            f"Unsloth: gkd_lmbda must be in [0, 1], got {gkd_lmbda}. It is the chance a step trains on the "
+            "student's own completions instead of the dataset's."
         )
     return True
+
+
+def _last_supervised_start(labels, start, end):
+    """Start of the last run of supervised positions in [start, end): the completion TRL's GKD regenerates."""
+    position = end
+    while position > start and labels[position - 1] == -100:
+        position -= 1
+    if position == start:
+        return None
+    while position > start and labels[position - 1] != -100:
+        position -= 1
+    return position
+
+
+def make_gkd_on_policy_sampler(model, tokenizer, args, rollout_context = nullcontext):
+    """TRL GKDTrainer.training_step's on-policy branch: with probability gkd_lmbda, a micro-batch's completions are
+    replaced by the student's own, sampled at gkd_temperature for up to gkd_max_new_tokens from each row's prompt (the
+    tokens before its last supervised span); the draw is seeded per micro-step. Returns (batch, whether it sampled)."""
+    import numpy as np
+
+    from . import generate as generate_module
+    from .generate import GenerationDefaults, GenerationRequest, SamplingParams
+    from .grpo import _derived_seed, cut_completion
+
+    lmbda = float(getattr(args, "gkd_lmbda", 0.0))
+    temperature = float(getattr(args, "gkd_temperature", 1.0))
+    max_new_tokens = int(getattr(args, "gkd_max_new_tokens", 128))
+    max_seq_length = int(getattr(args, "max_seq_length", 512))
+    seed = int(getattr(args, "seed", 0) or 0)
+    if max_new_tokens < 1:
+        raise ValueError(f"Unsloth: gkd_max_new_tokens must be a positive integer, got {max_new_tokens}.")
+    eos_id = int(tokenizer.eos_token_id)
+    pad_id = getattr(tokenizer, "pad_token_id", None)
+    pad_id = None if pad_id is None else int(pad_id)
+    fill_id = eos_id if pad_id is None else pad_id
+
+    def sample(batch, visit):
+        if np.random.default_rng([seed, int(visit), 0x6B6B64]).random() >= lmbda:
+            return batch, False
+        ids, lengths, labels = batch
+        ids, lengths = np.array(ids), np.array(lengths)
+        labels = None if labels is None else np.array(labels)
+        prompts = []
+        for row in range(ids.shape[0]):
+            offset, length = int(lengths[row, 0]), int(lengths[row, 1])
+            if length == 0:
+                prompts.append(None)
+                continue
+            if labels is None:
+                boundary = offset if 0 < offset < length else None
+            else:
+                boundary = _last_supervised_start(labels[row], max(offset, 1), length)
+                if boundary == 1 and labels[row, 0] != -100:
+                    boundary = None  # supervised from its first token: there is no prompt
+            if boundary is None:
+                raise ValueError(
+                    "Unsloth: on-policy GKD (gkd_lmbda > 0) samples each row's completion from its prompt, but a "
+                    "row has no prompt before its supervised tokens. Use a prompt/completion or conversational "
+                    "dataset trained on completions only."
+                )
+            prompts.append(ids[row, :boundary].tolist())
+        live = [row for row, prompt in enumerate(prompts) if prompt is not None and len(prompt) < max_seq_length]
+        requests = [
+            GenerationRequest(
+                prompt_token_ids=prompts[row], max_tokens=min(max_new_tokens, max_seq_length - len(prompts[row])),
+                sampling=SamplingParams(temperature=temperature, seed=_derived_seed(seed, visit, row)),
+            )
+            for row in live
+        ]
+        completions = {}
+        if requests:
+            with rollout_context():
+                results = generate_module.generate_batch(model, tokenizer, requests, defaults=GenerationDefaults(
+                    stop_token_ids=(eos_id,), token_ids_only=True, completion_batch_size=len(requests),
+                    prefill_batch_size=min(len(requests), GenerationDefaults.prefill_batch_size),  # mlx-vlm needs <=
+                ))
+            for row, result in zip(live, results):
+                completions[row] = cut_completion(result.token_ids, result.finish_reason, eos_id=eos_id, pad_id=fill_id)[0]
+        rows = [
+            [] if prompt is None else prompt + completions.get(row, [])
+            for row, prompt in enumerate(prompts)
+        ]
+        width = max(2, max(len(row) for row in rows))
+        new_ids = np.full((len(rows), width), fill_id, dtype=np.int32)
+        new_labels = np.full((len(rows), width), -100, dtype=np.int32)
+        new_lengths = np.zeros((len(rows), 2), dtype=np.int32)
+        for row, (tokens, prompt) in enumerate(zip(rows, prompts)):
+            new_ids[row, :len(tokens)] = tokens
+            new_lengths[row, 1] = len(tokens)
+            if prompt is not None:
+                completion = np.array(tokens[len(prompt):], dtype=np.int32)
+                if pad_id is not None:  # TRL masks the generated pad ids, when the tokenizer has one
+                    completion = np.where(completion == pad_id, -100, completion)
+                new_labels[row, len(prompt):len(tokens)] = completion
+        if not (new_labels != -100).any():
+            # Nothing sampled is supervised (each row stopped at once on the pad id, or had no room): keep the dataset rows.
+            return batch, False
+        return (mx.array(new_ids), mx.array(new_lengths), mx.array(new_labels)), True
+
+    return sample
 
 
 ADAPTER_OFF_TEACHER = "base"

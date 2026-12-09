@@ -1558,6 +1558,7 @@ _MLX_CONFIG_OPTIONAL_COPY_FIELDS = (
     "padding_free",
     "fp16_loss_scaling",
     "gkd_candidate_k",
+    "gkd_max_new_tokens",
 )
 
 
@@ -1689,6 +1690,8 @@ class MLXTrainingConfig:
     fp16_loss_scaling: bool | None = None
     # Renormalize both distributions over each position's teacher top-K ids.
     gkd_candidate_k: int | None = None
+    # TRL GKDConfig.max_new_tokens: the longest completion an on-policy (gkd_lmbda) step samples.
+    gkd_max_new_tokens: int = 128
 
     def __init__(self, *args, **kwargs):
         config_fields = [field for field in fields(type(self)) if field.init]
@@ -5704,6 +5707,7 @@ class MLXTrainer:
         )
         _teacher_policy = None
         _vlm_ignore_token_ids = None
+        _gkd_on_policy = None
 
         if preference_kind:
             if getattr(args, "teacher_model_name_or_path", None):
@@ -5716,7 +5720,7 @@ class MLXTrainer:
             import psutil as _psutil
             from .distill import (
                 _model_logits, adapter_off_teacher, assert_tokenizers_compatible, build_gkd_loss_fn,
-                is_adapter_off_teacher, load_teacher,
+                is_adapter_off_teacher, load_teacher, make_gkd_on_policy_sampler,
             )
             if is_vlm:
                 raise ValueError(
@@ -5759,11 +5763,24 @@ class MLXTrainer:
                 teacher_policy = _teacher_policy,
             )
             use_cce = False
+            if args.gkd_lmbda:
+                if distributed_world_size > 1 or args.packing:
+                    raise ValueError(
+                        "Unsloth: on-policy GKD (gkd_lmbda > 0) samples each row from its own prompt, which MLX "
+                        "supports for single-process training without packing."
+                    )
+                _gkd_on_policy = make_gkd_on_policy_sampler(
+                    model, self.tokenizer, args, rollout_context=_training_patches_paused,
+                )
             source = "the base model (adapters off)" if _teacher_policy is not None else args.teacher_model_name_or_path
             top_k = getattr(args, "gkd_candidate_k", None)
             selection = f", over the teacher's top {top_k} tokens" if top_k and int(top_k) < _teacher_vocab else ""
+            mode = (
+                f"with on-policy student samples on {args.gkd_lmbda:.0%} of steps (up to {args.gkd_max_new_tokens} new tokens), teacher"
+                if args.gkd_lmbda else "off-policy distillation from"
+            )
             _main_print(
-                f"Unsloth: GKD off-policy distillation from {source} "
+                f"Unsloth: GKD {mode} {source} "
                 f"(beta={args.gkd_beta}, temperature={args.gkd_temperature}{selection})."
             )
         elif is_vlm:
@@ -8191,10 +8208,18 @@ class MLXTrainer:
                 _compile_fallback_reason = "audio_inputs"
                 if _stream_policy is not None:
                     _stream_policy.armed = False
+            _sampled = False
+            if _gkd_on_policy is not None:  # before the stream registry, which must not count a replaced batch's shape
+                batch_data, _sampled = _gkd_on_policy(batch_data, it)
+                if _sampled and _use_compile and _effective_compile_mode(compile_policy, _compile_decision) == "strict":
+                    raise RuntimeError(
+                        "Unsloth: strict mx.compile cannot run on-policy GKD's sampled batches, whose widths "
+                        "are outside the compile plan; use compile_mode='best_effort'."
+                    )
             if _stream_registry is not None:
                 _stream_trip = self._admit_stream_batch(
                     _stream_registry,
-                    batch_data if _use_compile and _compile_scope in (
+                    batch_data if _use_compile and not _sampled and _compile_scope in (
                         FULL_STEP_SCOPE, DDP_LOCAL_GRAD_SCOPE,
                     ) else None,
                     _compile_scope,
@@ -8251,6 +8276,8 @@ class MLXTrainer:
                         *_extra_compile_state,
                     ]
 
+            if _sampled and _use_compile:
+                _stream_eager_batch = True
             _step_fn_for_batch = step_fn
             if _stream_eager_batch:
                 _step_fn_for_batch = (
@@ -10205,6 +10232,14 @@ def train_on_responses_only(
         train_on_responses_only as _hf_train_on_responses_only,
     )
 
+    config = getattr(trainer, "args", None)
+    samples = getattr(config, "lmbda", 0) or (
+        getattr(config, "teacher_model_name_or_path", None) and getattr(config, "gkd_lmbda", 0))
+    if mask_out_tokens and samples and not return_function:
+        raise ValueError(
+            "Unsloth: mask_out_tokens splits an answer, and on-policy distillation samples after its last masked token: "
+            "the student would read the rest of the reference answer as its prompt. Drop mask_out_tokens or set lmbda to 0."
+        )
     _source = tokenizer
     if _source is None and trainer is not None:
         _source = trainer.tokenizer
