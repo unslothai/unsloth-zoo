@@ -370,9 +370,7 @@ def compile_only(capability = 100, shared_memory = 232448):
     def run(self, *args, grid, warmup, **kwargs):
         if self not in device_caches and hasattr(self, "device_caches"):
             device_caches[self] = dict(self.device_caches)
-            # Start from an empty cache so the binder is rebuilt for the fake target: a device-0 entry
-            # left by an earlier real launch would compile for the real GPU and its kernel dicts would
-            # pick up this block's specializations.
+            # Clear so the binder is rebuilt for the fake target, not reused from a real-GPU device-0 entry.
             self.device_caches.clear()
         launch_grid = grid(dict(zip(self.arg_names, args), **kwargs)) if callable(grid) else grid
         grids.append((self.fn.__name__, tuple(launch_grid) + (1,) * (3 - len(launch_grid))))

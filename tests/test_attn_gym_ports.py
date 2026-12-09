@@ -410,9 +410,6 @@ def test_small_head_shared_schedule_capabilities(major, heads, expected, monkeyp
 
 
 def test_compile_only_ignores_and_keeps_an_earlier_device_cache():
-    # On a CUDA host a real launch can fill a kernel's device-0 cache before compile_only runs (the
-    # int64_offsets tests sort first). compile_only must compile for its fake target anyway and
-    # hand the earlier cache back untouched. An sm80 compile_only stands in for the real launch.
     import triton.language as tl
 
     @triton.jit
