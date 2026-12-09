@@ -88,6 +88,7 @@ class _LoRAKTail(torch.autograd.Function):
         x, A, B, xA = ctx.saved_tensors
         # Backward runs outside autocast: redo the forward's casts (xA has the compute dtype).
         dt = xA.dtype
+        d_result = grad
         grad, x, A, B = grad.to(dt), x.to(dt), A.to(dt), B.to(dt)
         s = ctx.scaling
         need_result, need_x, need_A, need_B = ctx.needs_input_grad[:4]
@@ -95,7 +96,7 @@ class _LoRAKTail(torch.autograd.Function):
         d_B = tokens_mm(grad.t(), xA, s) if need_B else None
         d_A = tokens_mm(d_xA.t(), x) if need_A else None
         d_x = d_xA @ A if need_x else None
-        return (grad if need_result else None), d_x, d_A, d_B, None, None
+        return (d_result if need_result else None), d_x, d_A, d_B, None, None
 
 
 def lora_ktail_forward(result, xd, A, B, scaling, no_addmm = False):
