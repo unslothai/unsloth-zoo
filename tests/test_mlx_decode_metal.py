@@ -2342,7 +2342,9 @@ def test_fast_qwen4_hc_tiled_rows(rows, combine, g, monkeypatch):
     project = decode._qwen4_tiled_hc_fused_project
     def counted_project(x, *args):
         fired.append(x.size // x.shape[-1])
-        return project(x, *args)
+        with monkeypatch.context() as no_fill:
+            no_fill.setattr(mx, "zeros", lambda *_, **__: pytest.fail("a fused HC read built its own unused operand"))
+            return project(x, *args)
 
     monkeypatch.setattr(decode, "_qwen4_tiled_hc_fused_project", counted_project)
     monkeypatch.setattr(decode, "_QWEN4_FAST_HC_VERDICTS", {})
