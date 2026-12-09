@@ -22,7 +22,6 @@ __all__ = [
 ]
 
 import functools
-import itertools
 import importlib
 import inspect
 import math
@@ -983,27 +982,47 @@ def _packed_causal_segments(mask, q_len, k_len):
 _PACKED_LENGTH_MULTIPLE = 64
 
 
-def _packed_documents_attention(original, module, query, key, value, segments, kwargs):
-    """Each document's rows of query / key / value attended as causal attention, outputs [B, T, H, D] in order.
+def _packed_spans(lengths, multiple = None):
+    """[start, end, n_docs] per call: a document of >= multiple tokens alone, consecutive shorter ones merged until
+    the run reaches multiple (one call per tiny document costs more than the whole masked row)."""
+    multiple = multiple or _PACKED_LENGTH_MULTIPLE
+    spans, pos = [], 0
+    for n in lengths:
+        last = spans[-1] if spans else None
+        if n < multiple and last is not None and last[1] - last[0] < multiple:
+            last[1] += n
+            last[2] += 1
+        else:
+            spans.append([pos, pos + n, 1])
+        pos += n
+    return spans
 
-    A document of n tokens is attended at n rounded up to _PACKED_LENGTH_MULTIPLE by taking the following tokens of
-    the row (or zero padding past its end) as extra trailing queries and keys: under is_causal the first n queries never
-    see a later key, so their outputs are the document's own; the extra outputs are dropped and get no gradient."""
+
+def _packed_documents_attention(original, module, query, key, value, mask, plans, kwargs):
+    """Each span's rows of query / key / value attended on their own, outputs [B, T, H, D] in order.
+
+    A one-document span of n tokens runs is_causal at n rounded up to _PACKED_LENGTH_MULTIPLE, taking the row's next
+    tokens (or zero padding past its end) as extra trailing queries and keys that the first n queries never see. A
+    merged span runs with its block of the mask, also rounded up when the row has the tokens. Extra outputs are dropped."""
     q_len = query.shape[-2]
     multiple = _PACKED_LENGTH_MULTIPLE
     rows = []
-    for b, lengths in enumerate(segments):
+    for b, spans in enumerate(plans):
         q, k, v = (x[b:b + 1] for x in (query, key, value))
-        reach = max(start + -(-n // multiple) * multiple
-                    for start, n in zip(itertools.accumulate([0] + lengths[:-1]), lengths))
+        reach = max((start + -(-(end - start) // multiple) * multiple for start, end, docs in spans if docs == 1),
+                    default = 0)
         if reach > q_len:
             q, k, v = (F.pad(x, (0, 0, 0, reach - q_len)) for x in (q, k, v))
-        outs, start = [], 0
-        for n in lengths:
-            end = start + -(-n // multiple) * multiple
-            out = original(module, q[:, :, start:end], k[:, :, start:end], v[:, :, start:end], None, **kwargs)[0]
-            outs.append(out[:, :n])
-            start += n
+        outs = []
+        for start, end, docs in spans:
+            stop = start + -(-(end - start) // multiple) * multiple
+            if docs == 1:
+                block = None
+            else:
+                stop = stop if stop <= q_len else end
+                block = mask[b:b + 1, :, start:stop, start:stop]
+            out = original(module, q[:, :, start:stop], k[:, :, start:stop], v[:, :, start:stop], block, **kwargs)[0]
+            outs.append(out[:, :end - start])
         rows.append(torch.cat(outs, dim = 1))
     return rows[0] if len(rows) == 1 else torch.cat(rows, dim = 0)
 
@@ -1037,10 +1056,15 @@ def patch_cpu_sdpa_packed_documents():
                 and kwargs.get("cache", None) is None and not kwargs.get("dropout", 0.0)
                 and query.shape[0] == key.shape[0] == value.shape[0]):
             segments = _packed_causal_segments(attention_mask, query.shape[-2], key.shape[-2])
-        if segments is None or len(segments) != query.shape[0]:  # a broadcast mask row would drop batch rows
+        plans = None
+        if segments is not None and len(segments) == query.shape[0]:  # a broadcast mask row would drop batch rows
+            plans = [_packed_spans(lengths) for lengths in segments]
+            if all(len(spans) == 1 for spans in plans):
+                plans = None
+        if plans is None:
             return original(module, query, key, value, attention_mask, *args, **kwargs)
         SDPA_PACKED_ENGAGED[0] += 1
-        return _packed_documents_attention(original, module, query, key, value, segments, kwargs), None
+        return _packed_documents_attention(original, module, query, key, value, attention_mask, plans, kwargs), None
 
     sdpa_attention_forward._unsloth_cpu_packed = True
     if not _CAUSAL_PAD_STEP_HOOK:

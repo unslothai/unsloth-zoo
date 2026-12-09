@@ -64,13 +64,17 @@ def test_segment_detection():
     # One document in every row is plain causal attention: nothing to skip.
     assert detect(_packed_mask([[32], [32]]), 32, 32) is None
     mask = _packed_mask([[10, 22]])
-    hole = mask.clone(); hole[0, 0, 20, 12] = False
+    hole = mask.clone()
+    hole[0, 0, 20, 12] = False
     assert detect(hole, 32, 32) is None
-    window = mask.clone(); window[0, 0, 31, 10:12] = False  # sliding window inside the second document
+    window = mask.clone()
+    window[0, 0, 31, 10:12] = False  # sliding window inside the second document
     assert detect(window, 32, 32) is None
-    leak = mask.clone(); leak[0, 0, 15, 3] = True  # attends across documents
+    leak = mask.clone()
+    leak[0, 0, 15, 3] = True  # attends across documents
     assert detect(leak, 32, 32) is None
-    padded = mask.clone(); padded[0, 0, :, 28:] = False  # padding keys at the end
+    padded = mask.clone()
+    padded[0, 0, :, 28:] = False  # padding keys at the end
     assert detect(padded, 32, 32) is None
     assert detect(mask.float(), 32, 32) is None
     assert detect(mask[:, :, -1:], 1, 32) is None
@@ -111,12 +115,41 @@ def test_same_attention_per_document(mapping, dtype):
         o.backward(go)
         outs.append((o, q.grad, k.grad, v.grad))
     assert calls[0] == (seq, False, False)
-    # Each document runs causal at its length rounded up to 64 (the row's next tokens, or zero padding past its end).
-    assert calls[1:] == [(-(-n // 64) * 64, True, True) for lengths in rows for n in lengths]
+    # Long documents run causal at their length rounded up to 64 (the row's next tokens, or zero padding past its end);
+    # runs of short ones share one call with their block of the mask.
+    assert calls[1:] == [(64, False, False), (128, True, True), (32, False, False), (128, True, True), (64, True, True)]
     assert ops.SDPA_PACKED_ENGAGED[0] == 1
     tol = 1e-5 if dtype == torch.float32 else 2e-2
     for a, b in zip(*outs):
         assert float((a.float() - b.float()).abs().max() / a.float().abs().max()) < tol
+
+
+def test_short_documents_share_calls():
+    from unsloth_zoo.cpu import ops
+    assert ops._packed_spans([40, 7, 81, 1, 31]) == [[0, 47, 2], [47, 128, 1], [128, 160, 2]]
+    assert ops._packed_spans([1] * 130) == [[0, 64, 64], [64, 128, 64], [128, 130, 2]]
+    assert ops._packed_spans([10, 200, 3, 3, 100]) == [[0, 10, 1], [10, 210, 1], [210, 216, 2], [216, 316, 1]]
+    assert ops._packed_spans([5, 9, 1, 17]) == [[0, 32, 4]]
+
+
+@pytest.mark.parametrize("rows", [[[1] * 160], [[3, 5, 2] * 20 + [60], [7] * 30 + [50]], [[5, 9, 1, 17] * 5]])
+def test_many_short_documents(mapping, rows):
+    from unsloth_zoo.cpu import ops
+    table, original = mapping
+    seq = sum(rows[0])
+    mask = _packed_mask(rows)
+    go = torch.randn(len(rows), seq, 4, 32, generator = torch.Generator().manual_seed(1))
+    outs = []
+    for patched in (False, True):
+        if patched:
+            assert ops.patch_cpu_sdpa_packed_documents() is True
+        q, k, v = _qkv(len(rows), seq)
+        o = table["sdpa"](_Attn(), q, k, v, mask, dropout = 0.0, scaling = None)[0]
+        o.backward(go)
+        outs.append((o, q.grad, k.grad, v.grad))
+    assert ops.SDPA_PACKED_ENGAGED[0] == 1
+    for a, b in zip(*outs):
+        assert torch.isfinite(b).all() and float((a - b).abs().max() / a.abs().max()) < 1e-5
 
 
 def test_kill_switch_and_unpacked_masks(mapping, monkeypatch):
@@ -131,7 +164,8 @@ def test_kill_switch_and_unpacked_masks(mapping, monkeypatch):
     with torch.no_grad():
         q, k, v = _qkv(2, 32)
         # Right padding, one document per row, a mask broadcast over the batch, and is_causal = False all stay put.
-        pad = _packed_mask([[32], [32]]).clone(); pad[1, 0, :, 20:] = False
+        pad = _packed_mask([[32], [32]]).clone()
+        pad[1, 0, :, 20:] = False
         wrapped(_Attn(), q, k, v, pad, dropout = 0.0, scaling = None)
         wrapped(_Attn(), q, k, v, _packed_mask([[16, 16]]), dropout = 0.0, scaling = None)
         wrapped(_Attn(), q, k, v, _packed_mask([[16, 16], [8, 24]]), dropout = 0.0, scaling = None, is_causal = False)
