@@ -41,7 +41,6 @@ class _Attn(torch.nn.Module):
 
 
 def _packed_mask(rows):
-    """[B, 1, T, T] block-diagonal causal mask, one list of document lengths per row."""
     seq = sum(rows[0])
     causal = torch.ones(seq, seq, dtype = torch.bool).tril()
     out = []
@@ -61,20 +60,19 @@ def test_segment_detection():
     detect = ops._packed_causal_segments
     assert detect(_packed_mask([[5, 9, 1, 17]]), 32, 32) == [[5, 9, 1, 17]]
     assert detect(_packed_mask([[16, 16], [3, 29]]), 32, 32) == [[16, 16], [3, 29]]
-    # One document in every row is plain causal attention: nothing to skip.
     assert detect(_packed_mask([[32], [32]]), 32, 32) is None
     mask = _packed_mask([[10, 22]])
     hole = mask.clone()
     hole[0, 0, 20, 12] = False
     assert detect(hole, 32, 32) is None
     window = mask.clone()
-    window[0, 0, 31, 10:12] = False  # sliding window inside the second document
+    window[0, 0, 31, 10:12] = False
     assert detect(window, 32, 32) is None
     leak = mask.clone()
-    leak[0, 0, 15, 3] = True  # attends across documents
+    leak[0, 0, 15, 3] = True
     assert detect(leak, 32, 32) is None
     padded = mask.clone()
-    padded[0, 0, :, 28:] = False  # padding keys at the end
+    padded[0, 0, :, 28:] = False
     assert detect(padded, 32, 32) is None
     assert detect(mask.float(), 32, 32) is None
     assert detect(mask[:, :, -1:], 1, 32) is None
@@ -115,8 +113,7 @@ def test_same_attention_per_document(mapping, dtype):
         o.backward(go)
         outs.append((o, q.grad, k.grad, v.grad))
     assert calls[0] == (seq, False, False)
-    # Long documents run causal at their length rounded up to 64 (the row's next tokens, or zero padding past its end);
-    # runs of short ones share one call with their block of the mask.
+    # Long documents run causal at their length rounded up to 64; short runs share one masked call.
     assert calls[1:] == [(64, False, False), (128, True, True), (32, False, False), (128, True, True), (64, True, True)]
     assert ops.SDPA_PACKED_ENGAGED[0] == 1
     tol = 1e-5 if dtype == torch.float32 else 2e-2
@@ -163,7 +160,6 @@ def test_kill_switch_and_unpacked_masks(mapping, monkeypatch):
     assert wrapped is not original and ops.patch_cpu_sdpa_packed_documents() is True and table["sdpa"] is wrapped
     with torch.no_grad():
         q, k, v = _qkv(2, 32)
-        # Right padding, one document per row, a mask broadcast over the batch, and is_causal = False all stay put.
         pad = _packed_mask([[32], [32]]).clone()
         pad[1, 0, :, 20:] = False
         wrapped(_Attn(), q, k, v, pad, dropout = 0.0, scaling = None)
@@ -218,7 +214,6 @@ def test_packed_training_step_matches(mapping):
         out = model(input_ids = ids, position_ids = position_ids, labels = ids, use_cache = False)
         out.loss.backward()
         results.append((out.loss.detach(), torch.cat([p.grad.flatten() for p in model.parameters()])))
-    # transformers turned the position_ids resets into a block-diagonal mask, which the patch split per document.
     assert ops.SDPA_PACKED_ENGAGED[0] == cfg.num_hidden_layers
     (l0, g0), (l1, g1) = results
     assert abs(float(l0 - l1)) < 1e-5

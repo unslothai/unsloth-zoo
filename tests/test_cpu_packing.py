@@ -63,8 +63,7 @@ def test_cpu_packing_supported_and_opt_out(monkeypatch):
 
 
 def test_packing_supported_without_the_torch_flag(monkeypatch):
-    """transformers 5.x dropped masking_utils._is_torch_greater_or_equal_than_2_6 (it requires torch >= 2.6): its
-    absence must not turn CPU packing / padding_free off, only an explicit False flag or an old torch may."""
+    """Missing flag (transformers 5.x dropped it) falls back to torch >= 2.6 rather than disabling packing."""
     from unsloth_zoo.cpu import trainer
     from transformers import masking_utils
     from packaging.version import Version

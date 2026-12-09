@@ -936,8 +936,7 @@ def _packed_wanted():
 
 
 def _packed_causal_segments(mask, q_len, k_len):
-    """Document lengths per batch row when mask is exactly a block-diagonal causal mask with at least two blocks in
-    some row (packing / padding-free batches: transformers builds it from position_ids resets), else None."""
+    """Per-row document lengths for an exact block-diagonal causal mask with >= 2 blocks in some row, else None."""
     if torch.compiler.is_compiling():
         return None
     if not (isinstance(mask, torch.Tensor) and mask.dtype == torch.bool and mask.dim() == 4 and mask.device.type == "cpu"
@@ -952,8 +951,7 @@ def _packed_causal_segments(mask, q_len, k_len):
     positions = torch.arange(q_len)
     causal = None
     for row in mask[:, 0]:
-        # A row's first visible key is its document's first token; a document starts where a row sees only keys
-        # from itself onwards. Any other pattern (padding, sliding windows, prefixes) fails the equality below.
+        # Document starts where the first visible key is the position itself; the equality below rejects anything else.
         first = row.to(torch.uint8).argmax(-1)
         starts = first == positions
         if not bool(starts[0]):
@@ -968,7 +966,7 @@ def _packed_causal_segments(mask, q_len, k_len):
         bounds = starts.nonzero().squeeze(-1).tolist() + [q_len]
         segments.append([b - a for a, b in zip(bounds[:-1], bounds[1:])])
     if segments is not None and max(len(x) for x in segments) < 2:
-        segments = None  # one document per row: plain causal, nothing to skip
+        segments = None
     if cache:
         try:
             mask._unsloth_packed_segments = (_CAUSAL_PAD_EPOCH[0], segments)
@@ -977,14 +975,12 @@ def _packed_causal_segments(mask, q_len, k_len):
     return segments
 
 
-# Documents are attended at a length rounded up to this: torch's CPU flash kernel is ~3x slower on lengths off a
-# multiple of 32 (bf16, 101-300 tokens, Xeon 8559C), and every new length grows the heap (1.6 GB over 200 lengths).
+# Round attended lengths to this: CPU flash attention is ~3x slower off multiples of 32; new lengths grow the heap.
 _PACKED_LENGTH_MULTIPLE = 64
 
 
 def _packed_spans(lengths, multiple = None):
-    """[start, end, n_docs] per call: a document of >= multiple tokens alone, consecutive shorter ones merged until
-    the run reaches multiple (one call per tiny document costs more than the whole masked row)."""
+    """[start, end, n_docs] per call: short docs merge up to multiple (per-doc calls cost more than the masked row)."""
     multiple = multiple or _PACKED_LENGTH_MULTIPLE
     spans, pos = [], 0
     for n in lengths:
@@ -999,11 +995,7 @@ def _packed_spans(lengths, multiple = None):
 
 
 def _packed_documents_attention(original, module, query, key, value, mask, plans, kwargs):
-    """Each span's rows of query / key / value attended on their own, outputs [B, T, H, D] in order.
-
-    A one-document span of n tokens runs is_causal at n rounded up to _PACKED_LENGTH_MULTIPLE, taking the row's next
-    tokens (or zero padding past its end) as extra trailing queries and keys that the first n queries never see. A
-    merged span runs with its block of the mask, also rounded up when the row has the tokens. Extra outputs are dropped."""
+    """Per-span attention; a rounded-up one-doc span's extra trailing keys are causally hidden from its real queries."""
     q_len = query.shape[-2]
     multiple = _PACKED_LENGTH_MULTIPLE
     rows = []
@@ -1028,14 +1020,7 @@ def _packed_documents_attention(original, module, query, key, value, mask, plans
 
 
 def patch_cpu_sdpa_packed_documents():
-    """Packed / padding-free CPU attention one document at a time with is_causal.
-
-    A packed row reaches SDPA as one [T, T] block-diagonal causal mask, and torch's CPU flash kernel computes every
-    query-key block of it, masked or not: a 2048-token row of 9 documents does ~9x the attention work it needs, and the
-    causal half of each document is not skipped either. Each document's slice of query / key / value is attended on
-    its own as plain causal attention, the outputs concatenated back in order; the result is the same attention up to
-    the kernel's summation order. Engages only on a mask that is exactly block-diagonal causal (checked once per mask)
-    and in eager mode; UNSLOTH_CPU_SDPA_PACKED=0 disables it."""
+    """Per-document is_causal for packed rows: CPU flash computes every block of a block-diagonal mask, masked or not."""
     if not _packed_wanted():
         return False
     try:

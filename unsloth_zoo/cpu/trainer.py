@@ -150,7 +150,6 @@ def cpu_packing_supported():
         from transformers import masking_utils
         if not hasattr(masking_utils, "find_packed_sequence_indices"):
             return False
-        # Older transformers gate the packed mask on this flag; newer ones dropped it (they require torch >= 2.6).
         torch_2_6 = getattr(masking_utils, "_is_torch_greater_or_equal_than_2_6", None)
         if torch_2_6 is None:
             from packaging.version import Version
