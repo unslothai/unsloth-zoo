@@ -811,7 +811,7 @@ def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b):
         else:
             blocks = packed.index_select(0, torch.tensor([e for e, _, _ in chunk], device = packed.device))
         w = _dequantize_impl(blocks, ggml_type, (len(chunk), N, K), x.dtype)
-        if not _chunk_grouped_mm(x, w, chunk, trans_b, out):
+        if not _chunk_grouped_mm(x, w, chunk, trans_b, out) and not _chunk_expert_mm(x, w, chunk, trans_b, out):
             for i, (_, start, end) in enumerate(chunk):
                 we = w[i]
                 out[start:end] = x[start:end] @ (we.t() if trans_b else we)
@@ -822,6 +822,35 @@ def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b):
 
 
 _GROUPED_TORCH_MM_FAILED = set()
+
+
+def _grouped_mm_out_on(device):
+    mode = os.environ.get("UNSLOTH_GGUF_GROUPED_MM_OUT", "auto").strip().lower()
+    if mode in ("0", "false", "no", "off"):
+        return False
+    if mode in ("1", "true", "yes", "on"):
+        return True
+    return device.type == "cuda" and not _tensor_core_dot(device.index if device.index is not None else torch.cuda.current_device())
+
+
+def _chunk_expert_mm(x, w, chunk, trans_b, out):
+    """Per-expert products of a decoded chunk written in place: the row and weight views come from one split / unbind
+    per chunk and each product lands in its rows of ``out`` (mm out=), so an expert costs one dispatch and no copy
+    (the indexed ``out[start:end] = x @ w`` issued slice + matmul + copy_, about 160K device copies per training step
+    of a 256-expert model). Same cuBLAS product per expert, so the result is unchanged. Qwen3.5/4-35B-A3B expert
+    shapes on a T4: 1.6-2.0x per call at 2048 tokens, 1.1-1.5x at 8192; on L4 (only long rows reach this loop there) a
+    tie, so by default below sm80 only. UNSLOTH_GGUF_GROUPED_MM_OUT=0 keeps the indexed loop everywhere, =1 takes this on every device. False
+    also for inputs autograd tracks (out= is not differentiable)."""
+    if not _grouped_mm_out_on(x.device):
+        return False
+    if torch.is_grad_enabled() and (x.requires_grad or w.requires_grad):
+        return False
+    s0, s1 = chunk[0][1], chunk[-1][2]
+    sizes = [end - start for _, start, end in chunk]
+    weights = (w.transpose(-2, -1) if trans_b else w).unbind(0)
+    for xe, we, oe in zip(x[s0:s1].split(sizes), weights, out[s0:s1].split(sizes)):
+        torch.mm(xe, we, out = oe)
+    return True
 
 
 def _chunk_grouped_mm(x, w, chunk, trans_b, out):
