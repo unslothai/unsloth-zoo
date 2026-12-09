@@ -14,9 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Experts declaring has_post_expert_norm (Muse Spark) normalize each expert's output before the
-routing weights: the 'unsloth' experts implementation must match eager with and without expert LoRA."""
-
 import copy
 
 import pytest
@@ -135,8 +132,7 @@ def test_experts_without_the_flag_skip_the_post_norm_route(backend, monkeypatch)
     monkeypatch.setattr(MU, "forward_moe_backend_post_expert_norm", _never, raising = False)
     out = MU.forward_moe_backend(experts, hidden, top_k_index, top_k_weights)
     torch.testing.assert_close(out, expected, rtol = 0, atol = 0)
-    # The skipped norm is what separates the routes: an unnormed eager reference matches.
-    if hasattr(type(experts), "_apply_post_expert_norm"):  # transformers 5.26+
+    if hasattr(type(experts), "_apply_post_expert_norm"):
         monkeypatch.setattr(type(experts), "_apply_post_expert_norm", lambda self, proj_out, expert_ids: proj_out)
     else:
         monkeypatch.setattr(experts, "post_expert_norm", torch.nn.Identity())

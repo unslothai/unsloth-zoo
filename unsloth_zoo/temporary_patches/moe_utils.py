@@ -3022,8 +3022,7 @@ def _moe_uses_new_packed_expert_weights(module) -> bool:
 
 
 def forward_moe_backend_post_expert_norm(self, backend, hidden_states, top_k_index, top_k_weights):
-    """Experts declaring has_post_expert_norm (Muse Spark) normalize each expert's output before the routing
-    weights scale it, so the backend runs one row per (token, expert) at weight 1 and the weighting happens here."""
+    """Post-norm route: the expert-output norm precedes the routing weights, so the backend runs unit-weight rows."""
     # This Unsloth Zoo code section is licensed under AGPL3
     num_tokens, top_k = top_k_index.shape
     rows = hidden_states.repeat_interleave(top_k, dim = 0) if top_k != 1 else hidden_states
@@ -3066,7 +3065,6 @@ def forward_moe_backend(
         if moe_checkpoint_routing is not None:
             top_k_index, top_k_weights = moe_checkpoint_routing(self, top_k_index, top_k_weights)
         if getattr(self, "has_post_expert_norm", False):
-            # Absolute import as below; forward_moe_backend is this copy's own dispatcher.
             from unsloth_zoo.temporary_patches.moe_utils import forward_moe_backend_post_expert_norm
             return forward_moe_backend_post_expert_norm(
                 self, forward_moe_backend, hidden_states, top_k_index, top_k_weights
