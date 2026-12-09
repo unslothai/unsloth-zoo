@@ -1976,6 +1976,20 @@ def test_pathsum_admission_requires_both_variant_probes(monkeypatch):
         assert I._pathsum_verify_supported(language) == (not extra or getattr(extra[0], "mode", None) == "affine")
 
 
+def test_tree_pathsum_probe_rejects_a_kernel_off_float32(monkeypatch):
+    from unsloth_zoo.mlx import inference as I
+    I._probe_tree_pathsum_fp32()
+    step = "w[i] = (w[i] - static_cast<float>(ks[p * Dk + lane * 4 + i]) * coefficient[j]) * decay[p];"
+    assert I._VERIFY_GDN_PATHSUM_SOURCE.count(step) == 1
+    # One skipped decay step: chain and tree rows err alike, so only the float32 reference tells.
+    monkeypatch.setattr(I, "_VERIFY_GDN_PATHSUM_SOURCE", I._VERIFY_GDN_PATHSUM_SOURCE.replace(step, step.replace("* decay[p]", "* (j == d ? 1.0f : decay[p])")))
+    I._verify_gdn_tree_kernel.cache_clear()
+    try:
+        with pytest.raises(AssertionError):
+            I._probe_tree_pathsum_fp32()
+    finally:
+        I._verify_gdn_tree_kernel.cache_clear()
+
 def test_pathsum_tree_matches_query_per_group(monkeypatch):
     from functools import partial
     from unsloth_zoo.mlx import inference as I
@@ -1996,7 +2010,7 @@ def test_pathsum_tree_matches_query_per_group(monkeypatch):
             launch["output_shapes"], launch["output_dtypes"] = launch["output_shapes"][:-1], launch["output_dtypes"][:-1]
         assert all(_bits(x, y) for x, y in zip(got[:-1] if fold else got, reference(**launch), strict = True))
         return got
-    monkeypatch.setattr(I, "_verify_gdn_tree_kernel", lambda fold = False, pathsum = False: partial(compare, build(fold, True), fold) if pathsum else build(fold))
+    monkeypatch.setattr(I, "_verify_gdn_tree_kernel", lambda fold = False, pathsum = False, split = False: partial(compare, build(fold, True), fold) if pathsum else build(fold))
     I.probe_gdn_pathsum()
 
 
@@ -3098,6 +3112,8 @@ def test_qwen4_tree_rows_verify_and_commit_as_their_paths_chains(qwen4, monkeypa
     monkeypatch.setattr(inference, "_VERIFY_GDN_VERDICTS", {})
     cache = make_prompt_cache(lm)
     lm(mx.array([ids[0][:30]]), cache = cache)
+    built, kernel = [], inference._verify_gdn_tree_kernel
+    spy = lambda fold, pathsum = False, split = False: built.append(pathsum) or kernel(fold, pathsum, split = split)
     with _tree_mode(model, monkeypatch, held = False):
         engine = S.SpeculativeEngine(model, _rounds_only())
         engine.add(S.EngineRow(cache = _clone(cache), pending = ids[0][30], prompt = ids[0][:30]))
@@ -3109,28 +3125,42 @@ def test_qwen4_tree_rows_verify_and_commit_as_their_paths_chains(qwen4, monkeypa
                                                              else (-out[0], *out[1:]))(verify(inputs)))
             assert not inference._tree_rows_exact(lm) and inference.tree_verify_matches(engine, 8)
             patch.setattr(lm, "_unsloth_lane_verify_scopes", 0)
-            assert not inference.tree_verify_matches(engine, 8)
+            patch.setattr(inference, "_verify_gdn_tree_kernel", spy)
+            assert not inference.tree_verify_matches(engine, 8) and built and not any(built)
         for width, parents in QWEN4_TREES.items():
             assert inference.tree_verify_matches(engine, width), width
             (block, paths), tokens = _tree_block(parents), [*ids[1][:width]]
             tokens[1] = 1   # an end of sequence on the spine, in a branch row's neighbours but not its history
-            logits, transaction = _qwen4_verified(lm, _clone(cache), tokens, block)
+            built.clear()
+            with monkeypatch.context() as patch:
+                patch.setattr(inference, "_verify_gdn_tree_kernel", spy)
+                logits, transaction = _qwen4_verified(lm, _clone(cache), tokens, block)
+            assert built and all(built), width
             transaction.abort()
             assert inference._PLE_HASH_VERDICTS[next(key for key in inference._PLE_HASH_VERDICTS if key[0] == (width, 1))], width
-            for row, path in enumerate(paths):
-                # A row is its path's row in a chain block as wide, the rows after it filler, to the kernels' noise.
-                chain, transaction = _qwen4_verified(lm, _clone(cache), [tokens[i] for i in path] + ids[0][: width - len(path)])
-                transaction.abort()
-                assert _path_row(logits[row], chain[len(path) - 1], False) and mx.allclose(logits[row], chain[len(path) - 1], atol = 0.01).item(), (width, row)
             kept = paths[-1]
             siblings, transaction = _qwen4_verified(lm, _clone(cache), [t if i in kept else t + 1 for i, t in enumerate(tokens)], block)
             transaction.abort()
             assert _bits(siblings[mx.array(kept)], logits[mx.array(kept)]), width
-            # A path off the block's front, and a prefix of it, keep the state committing the path as a chain keeps.
+            # Off the path-sum kernel, a chain-shaped tree verifies as the chain; its probe checks that kernel against FP32.
+            chained = _tree_block([-1, *range(width - 1)])[0]
+            with monkeypatch.context() as patch:
+                patch.setattr(inference, "_tree_pathsum_ready", lambda: False)
+                scanned, transaction = _qwen4_verified(lm, _clone(cache), tokens, chained)
+                transaction.abort()
+            assert _bits(scanned, _qwen4_verified(lm, _clone(cache), tokens)[0]), width
+            for row, path in enumerate(paths):
+                # A row is its path's row in a chain-shaped tree as wide, the rows after it filler: bit for bit at the
+                # same block row, else to the attention chunks' rounding.
+                chain, transaction = _qwen4_verified(lm, _clone(cache), [tokens[i] for i in path] + ids[0][: width - len(path)], chained)
+                transaction.abort()
+                same = _bits if row == len(path) - 1 else lambda x, y: mx.allclose(x, y, atol = 0.01).item()
+                assert same(logits[row], chain[len(path) - 1]), (width, row)
+            # A path off the block's front, and a prefix of it, keep the state committing the path as a chain-shaped tree keeps.
             for path in (kept, kept[:2]):
                 run, chain = _clone(cache), _clone(cache)
                 inference.tree_commit(_qwen4_verified(lm, run, tokens, block)[1], run, path)
-                _qwen4_verified(lm, chain, [tokens[i] for i in path])[1].commit([len(path)])
+                _qwen4_verified(lm, chain, [tokens[i] for i in path] + ids[0][: width - len(path)], chained)[1].commit([len(path)])
                 assert _qwen4_held_alike(run, chain, 0.02), (width, path)
                 assert mx.allclose(_qwen4_verified(lm, run, ids[0][31:35])[0], _qwen4_verified(lm, chain, ids[0][31:35])[0], atol = 0.05).item()
         # Without its gated delta tapes a tree's commit could not replay its path, so the verify refuses.
@@ -3160,6 +3190,8 @@ def test_qwen4_tree_rounds_keep_the_reply_and_each_committed_paths_history(qwen4
     (model, ids), lm = qwen4, qwen4[0].language_model
     ple, qsa = next(i for i, layer in enumerate(lm.model.layers) if "ple" in layer), [i for i, layer in enumerate(lm.model.layers) if not layer.is_linear]
     monkeypatch.setattr(inference, "_VERIFY_GDN_FOLDS", {})
+    # Path-sum tree rows round apart from plain decoding, so the reply is compared on the scan.
+    monkeypatch.setattr(inference, "_tree_pathsum_ready", lambda: False)
     with _tree_mode(model, monkeypatch, held = False):
         _qwen4_trees_settled(model, ids[1], 8)
         expected = _solo(model, ids[0], 64, SamplingParams())

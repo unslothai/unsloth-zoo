@@ -10328,7 +10328,7 @@ def _verify_gdn_launch(conv_input, weight, a, b, A_log, dt_bias, z, norm_weight,
         q_scale = k_scale
     extra = [state.shape] if pending else []
     if pathsum:
-        kernel = _verify_gdn_tree_kernel(bool(pending), True)
+        kernel = _verify_gdn_tree_kernel(bool(pending), True, split = isinstance(conv_input, _GDNConvWindow))
         rows = _gdn_chain_path(L) if tree is None else (tree.depth, tree.path)
     else:
         kernel = (_verify_gdn_kernel(bool(pending), isinstance(conv_input, _GDNConvWindow))
@@ -10370,7 +10370,7 @@ _PATHSUM_PROBE_KEY = "gdn_pathsum_fold_v2:" + hashlib.sha256(
     (_VERIFY_GDN_PATHSUM_SOURCE + _VERIFY_GDN_PATHSUM_FOLD_SOURCE).encode()).hexdigest()[:12]
 
 
-def probe_gdn_pathsum():
+def probe_gdn_pathsum(l2 = False, sigmoid = False):
     D, K, L, Hk = 128, 4, 16, 16
     paths = [[*range(i + 1)] if i < 8 else [0, *range(8, i + 1)] for i in range(L)]
     tree = TreeBlock(mx.array([len(p) - 1 for p in paths], mx.int32),
@@ -10383,12 +10383,13 @@ def probe_gdn_pathsum():
         state = 0.1 * rand(5, 1, Hv, D, D).astype(mx.float32)
         gates, bias, norm = rand(6, Hv), rand(7, Hv), rand(8, D)
 
-        def block(rows, tree = None, pathsum = True, entry = state, pending = None):
-            taps = mx.array([*range(K - 1), *(K - 1 + i for i in rows)])
-            args = (conv[:, taps], weight, a[:, rows], b[:, rows], gates, bias, z[:, rows], norm, 1e-6, 1e-6, entry, Hk)
+        def block(rows, tree = None, pathsum = True, entry = state, pending = None, window = False):
+            taps = conv[:, mx.array([*range(K - 1), *(K - 1 + i for i in rows)])]
+            taps = _GDNConvWindow(taps[:, : K - 1], taps[:, K - 1 :]) if window else taps
+            args = (taps, weight, a[:, rows], b[:, rows], gates, bias, z[:, rows], norm, 1e-6, 1e-6, entry, Hk)
             if pending is None:
-                return _verify_gdn_block(*args, tree = tree, pathsum = pathsum)
-            return _verify_gdn_folded_block(*args, tree = tree, pathsum = pathsum, pending = pending)
+                return _verify_gdn_block(*args, tree = tree, pathsum = pathsum, l2 = l2, sigmoid = sigmoid)
+            return _verify_gdn_folded_block(*args, tree = tree, pathsum = pathsum, pending = pending, l2 = l2, sigmoid = sigmoid)
 
         rows = list(range(L))
         chain, stock = block(rows), block(rows, pathsum = False)
@@ -10407,6 +10408,65 @@ def probe_gdn_pathsum():
         folded = block(rows, tree, pending = (*pending, retained, path))
         assert mx.array_equal(advanced.view(mx.uint8), folded[-1].view(mx.uint8)).item()
         assert mx.array_equal(block(rows, tree, entry = advanced)[0].view(mx.uint8), folded[0].view(mx.uint8)).item()
+        if l2:
+            assert mx.array_equal(block(rows, tree, window = True)[0].view(mx.uint8), fork).item()
+            assert all(mx.array_equal(x.view(mx.uint8), y.view(mx.uint8)).item() for x, y in zip(
+                block(rows, tree, pending = (*pending, retained, path), window = True), folded))
+
+
+# Under Fast Verify, qwen4_exp's draft trees verify on the path-sum kernel: its chains keep the scan.
+_TREE_PATHSUM_PROBE_KEY = "gdn_tree_pathsum_v2:" + _PATHSUM_PROBE_KEY.split(":")[1]
+
+
+def _probe_tree_pathsum_fp32():
+    # A broken kernel lands orders of magnitude off float32 ops, where the scan's own error is its output rounding.
+    from mlx_vlm.models.qwen3_5.gated_delta import gated_delta_update_with_states
+    from mlx_vlm.models.qwen4_exp.language import _qwen4_normalize_gated_delta_qk
+    D, K, Hk, f32 = 128, 4, 16, lambda x: x.astype(mx.float32)
+    for parents, dtype, Hv in itertools.product(([-1, *range(7), 0, *range(8, 15)], [-1, 0, 0, 1, 1, 2, 3, 3]),
+                                                (mx.bfloat16, mx.float16), (32, 48)):
+        paths = []
+        for row, parent in enumerate(parents):
+            paths.append((paths[parent] if parent >= 0 else []) + [row])
+        L, C = len(parents), (2 * Hk + Hv) * D
+        rand = lambda seed, *shape: mx.random.normal(shape, key = mx.random.key(seed)).astype(dtype)
+        conv, weight = rand(0, 1, K - 1 + L, C), rand(1, C, K)
+        a, b, z = rand(2, 1, L, Hv), rand(3, 1, L, Hv), rand(4, 1, L, Hv, D)
+        state = 0.1 * rand(5, 1, Hv, D, D).astype(mx.float32)
+        gates, bias, norm = rand(6, Hv), rand(7, Hv), rand(8, D)
+
+        def taps(rows):
+            return conv[:, mx.array([*range(K - 1), *(K - 1 + i for i in rows)])]
+
+        def scan(rows):
+            return _verify_gdn_block(taps(rows), weight, a[:, rows], b[:, rows], gates, bias, z[:, rows], norm, 1e-6, 1e-6,
+                                     state, Hk, l2 = True, sigmoid = True)[0][:, -1]
+
+        def reference(rows):
+            x = nn.silu(mx.conv1d(f32(taps(rows)), f32(weight)[..., None], groups = C))
+            q, k, v = [y.reshape(1, len(rows), h, D) for y, h in zip(mx.split(x, [Hk * D, 2 * Hk * D], -1), (Hk, Hk, Hv))]
+            q, k = _qwen4_normalize_gated_delta_qk(q, k)
+            out = gated_delta_update_with_states(q, k, v, f32(a)[:, rows], f32(b)[:, rows], f32(gates), f32(bias), state,
+                                                 use_kernel = False, state_steps = 0)[0]
+            return (mx.fast.rms_norm(out, f32(norm), 1e-6) * mx.sigmoid(f32(z)[:, rows]))[:, -1]
+
+        tree = TreeBlock(mx.array([len(p) - 1 for p in paths], mx.int32), mx.array([p + [0] * (L - len(p)) for p in paths], mx.int32), None, None)
+        pathsum = _verify_gdn_block(taps(range(L)), weight, a, b, gates, bias, z, norm, 1e-6, 1e-6, state, Hk,
+                                    l2 = True, sigmoid = True, tree = tree, pathsum = True)[0]
+        ref = mx.stack([reference(p) for p in paths], axis = 1)
+        error = lambda y: mx.abs(f32(y) - ref).max().item()
+        scale, scanned = mx.abs(ref).max().item(), error(mx.stack([scan(p) for p in paths], axis = 1))
+        assert scanned <= scale / 32 and error(pathsum) <= max(4 * scanned, scale / 256)
+
+
+def probe_gdn_tree_pathsum():
+    probe_gdn_pathsum(l2 = True, sigmoid = True)
+    _probe_tree_pathsum_fp32()
+
+
+@functools.cache
+def _tree_pathsum_ready():
+    return nax.kernel_probe_passed(_TREE_PATHSUM_PROBE_KEY, __name__, "probe_gdn_tree_pathsum", mx.metal.is_available)
 
 
 def _pathsum_head_layout(key_heads, value_heads):
@@ -10675,11 +10735,14 @@ def _verify_gdn(self, layer, inputs, cache, route, with_states, qk_eps, l2 = Fal
     tree = getattr(_VERIFY_STATE, "tree", None)
     sigmoid = getattr(layer.norm, "activation", None) == "sigmoid"
     fits = all(t.dtype == dtype for t in (z, a, b)) and a.shape == b.shape == (batch, length, layer.num_v_heads)
-    pathsum = (_pathsum_rows(length) and K == 4 and _pathsum_head_layout(Hk, layer.num_v_heads)
-               and layer.A_log.dtype == layer.dt_bias.dtype == dtype == inputs.dtype and not l2 and not sigmoid)
+    pathsum_fits = (K == 4 and _pathsum_head_layout(Hk, layer.num_v_heads)
+                    and layer.A_log.dtype == layer.dt_bias.dtype == dtype == inputs.dtype)
+    tree_pathsum = (pathsum_fits and tree is not None and l2 and sigmoid and getattr(_VERIFY_STATE, "lane", False)
+                    and not getattr(_VERIFY_STATE, "lane_low", False) and _tree_pathsum_ready())
+    pathsum = tree_pathsum or pathsum_fits and _pathsum_rows(length) and not l2 and not sigmoid
     lengths = cache.lengths
     channels = 2 * Hk * layer.head_k_dim + layer.num_v_heads * Dv
-    split = (split_window and batch == 1 and length >= K - 1 and not pathsum
+    split = (split_window and batch == 1 and length >= K - 1 and (not pathsum or tree_pathsum)
              and lengths is None and conv_state.shape == (batch, K - 1, channels)
              and mixed_qkv.shape == (batch, length, channels) and conv_state.dtype == mixed_qkv.dtype)
     conv_input = (_GDNConvWindow(conv_state, mixed_qkv) if split
