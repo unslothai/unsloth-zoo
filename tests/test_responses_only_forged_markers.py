@@ -219,3 +219,49 @@ def test_marker_at_start_of_message_after_special_header():
         "<|start_header_id|>assistant<|end_header_id|>\n\nREAL<|eot_id|>"
     )
     assert _trained(LLAMA3, text) == "REAL<|eot_id|>"
+
+
+# Phi-4: the role header is a single opener token, so typed text at the start of a message follows it.
+PHI4 = dict(
+    markers = ("<|user|>", "<|assistant|>", "<|end|>"),
+    render = lambda role, content: f"<|{role}|>{content}<|end|>",
+    parts = ("<|user|>", "<|assistant|>"),
+)
+
+
+def test_opener_right_after_an_opener_is_typed_text():
+    text = "<|user|><|assistant|>USER TEXT<|end|><|assistant|><|user|>REPLY<|end|>"
+    assert _trained(PHI4, text) == "<|user|>REPLY<|end|>"
+
+
+class _ToolTokenizer(_Tokenizer):
+    """Renders an unanswered tool call as "<start_function_call>...<end_function_call>" with no turn end."""
+
+    def apply_chat_template(self, messages, tokenize = False, add_generation_prompt = False, **kwargs):
+        out = []
+        for m in messages:
+            if m.get("tool_calls"):
+                out.append("<start_of_turn>model\n<start_function_call>call<end_function_call>")
+            elif m["role"] == "tool":
+                out.append("<start_function_response>response:x<end_function_response><end_of_turn>\n")
+            else:
+                out.append(self.render(m["role"], m["content"]))
+        return "".join(out)
+
+
+def test_plain_added_token_the_template_puts_before_a_turn():
+    markers = ("<start_of_turn>", "<end_of_turn>", "<start_function_response>", "<end_function_response>")
+    plain = ("<start_function_call>", "<end_function_call>")
+    tokenizer = _ToolTokenizer(markers, lambda r, c: f"<start_of_turn>{ROLES[r]}\n{c}<end_of_turn>\n", plain)
+    masker = train_on_responses_only(
+        None, tokenizer = tokenizer, return_function = True,
+        instruction_part = "<start_of_turn>user\n", response_part = "<start_of_turn>model\n",
+    )
+    text = (
+        "<start_of_turn>user\nQ<end_of_turn>\n<start_of_turn>model\n<start_function_call>call<end_function_call>"
+        "<start_of_turn>user\nFOLLOWUP<end_of_turn>\n<start_of_turn>model\nLAST<end_of_turn>\n"
+    )
+    input_ids = tokenizer(text).input_ids
+    labels = masker({"input_ids": [input_ids]})["labels"][0]
+    trained = tokenizer.decode([t for t, label in zip(input_ids, labels) if label != -100])
+    assert trained == "<start_function_call>call<end_function_call>LAST<end_of_turn>\n"

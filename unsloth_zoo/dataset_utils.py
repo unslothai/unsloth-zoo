@@ -904,32 +904,59 @@ _FORGED_PROBE_CHATS = (
         {"role": "assistant", "content": "Sure thing"},
     ],
 )
+_FORGED_PROBE_TOOLS = [{"type": "function", "function": {
+    "name": "get_time", "description": "Current time",
+    "parameters": {"type": "object", "properties": {"zone": {"type": "string"}}, "required": ["zone"]},
+}}]
+_FORGED_PROBE_CALL = {"role": "assistant", "content": "", "tool_calls": [{
+    "type": "function", "id": "call00001", "function": {"name": "get_time", "arguments": {"zone": "UTC"}},
+}]}
+# Tool turns show which plain added tokens a template puts before a turn (FunctionGemma's "<end_function_call>").
+_FORGED_PROBE_TOOL_CHATS = (
+    [{"role": "user", "content": "Hi there"}, _FORGED_PROBE_CALL, {"role": "user", "content": "And again"},
+     {"role": "assistant", "content": "Sure thing"}],
+    [{"role": "user", "content": "Hi there"}, _FORGED_PROBE_CALL,
+     {"role": "tool", "tool_call_id": "call00001", "name": "get_time", "content": "noon"},
+     {"role": "assistant", "content": "Sure thing"}, {"role": "user", "content": "And again"},
+     {"role": "assistant", "content": "Sure thing"}],
+)
 
 def _forged_marker_rule(processor, tokenizer, special_ids, added_tokens, candidates, stop_ids, header_ids = ()):
     """Returns (openers, anchor ids, filler id). Only special tokens anchor a turn; Qwen3's "</think>" is plain.
-    A marker's own header tokens (Llama's "<|end_header_id|>") start message text, so they anchor nothing."""
+    A marker's own header tokens (Llama's "<|end_header_id|>", Phi-4's "<|assistant|>") start message text,
+    so they anchor nothing; a plain added token the template itself puts before a turn does."""
     try:
-        anchors = set(special_ids) - (set(header_ids) - set(candidates))
-        openers = {i for i in candidates if i is not None and i in anchors}
+        anchors = set(special_ids) - set(header_ids)
+        openers = {i for i in candidates if i is not None and i in special_ids}
+        anchors -= openers
         render_tok = processor if getattr(processor, "chat_template", None) is not None else tokenizer
         if not openers or getattr(render_tok, "chat_template", None) is None: return (), frozenset(), None
         filler = next((i for i in tokenizer(" .", add_special_tokens = False).input_ids[::-1]
                        if i not in anchors and i not in stop_ids), None)
         if filler is None: return (), frozenset(), None
-        rendered = 0
-        for chat in _FORGED_PROBE_CHATS:
+        rows, rendered = [], 0
+        for chat in _FORGED_PROBE_CHATS + _FORGED_PROBE_TOOL_CHATS:
+            kwargs = {} if chat in _FORGED_PROBE_CHATS else {"tools": _FORGED_PROBE_TOOLS}
             try:
-                text = render_tok.apply_chat_template(chat, tokenize = False)
+                text = render_tok.apply_chat_template(chat, tokenize = False, **kwargs)
             except Exception:
                 continue
             if not isinstance(text, str): continue
-            row = list(tokenizer(text, add_special_tokens = False).input_ids)
-            rendered += 1
+            rows.append(list(tokenizer(text, add_special_tokens = False).input_ids))
+            rendered += chat in _FORGED_PROBE_CHATS
+        def before(row, i):
+            k = i - 1
+            while k >= 0 and row[k] not in anchors and not tokenizer.decode([row[k]]).strip(): k -= 1
+            return k
+        for row in rows:
             for i, token in enumerate(row):
-                if token not in openers: continue
-                k = i - 1
-                while k >= 0 and row[k] not in anchors and not tokenizer.decode([row[k]]).strip(): k -= 1
-                if k >= 0 and row[k] not in anchors: openers.discard(token)
+                if token in openers and (k := before(row, i)) >= 0 and \
+                    row[k] in added_tokens and row[k] not in openers:
+                    anchors.add(row[k])
+        for row in rows:
+            for i, token in enumerate(row):
+                if token in openers and (k := before(row, i)) >= 0 and row[k] not in anchors:
+                    openers.discard(token)
         if not rendered or not openers: return (), frozenset(), None
         return tuple(sorted(openers)), frozenset(anchors), filler
     except Exception:
