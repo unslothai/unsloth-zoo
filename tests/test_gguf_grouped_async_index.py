@@ -14,10 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""The chunked grouped GGUF fallback uploads each chunk's routed-expert index from pinned memory with a non-blocking
-copy, so a chunk that skips an empty expert no longer synchronizes the stream. Same index, same output;
-UNSLOTH_GGUF_GROUPED_ASYNC_INDEX=0 restores the pageable (synchronizing) upload."""
-
 import warnings
 
 import pytest
@@ -59,7 +55,6 @@ def test_expert_index_cpu(setting, monkeypatch):
 
 @pytest.mark.parametrize("transpose_b", [True, False], ids = ["fwd", "dx"])
 def test_chunks_with_empty_experts_take_the_index(transpose_b, monkeypatch):
-    # One chunk of 7 experts with two empty ones: index_select over the routed experts, and the product is right.
     E, N, K = 7, 16, 256
     x, packed, counts = _case(E, N, K, [3, 0, 5, 1, 0, 9, 2], transpose_b, torch.float32)
     seen = []
@@ -81,7 +76,6 @@ def _sync_warnings(fn):
         finally:
             torch.cuda.set_sync_debug_mode("default")
     torch.cuda.synchronize()
-    # Only the per-operation report: the first use of the debug mode also warns that it is a prototype.
     return out, sum("called a synchronizing cuda operation" in str(w.message).lower() for w in caught)
 
 
@@ -100,7 +94,7 @@ def test_expert_index_cuda_does_not_sync(monkeypatch):
 @pytest.mark.parametrize("ggml_type", [T.Q4_K, T.IQ1_S, T.Q3_K], ids = lambda t: GGML_TYPE_NAMES[int(t)])
 @pytest.mark.parametrize("transpose_b", [True, False], ids = ["fwd", "dx"])
 def test_grouped_fallback_bitwise_and_one_sync_per_call(ggml_type, transpose_b, monkeypatch):
-    # Host-counts chunked fallback on every GPU; pre-sm80 decodes chunk by chunk (no one-expert path on main).
+    # Pin the host-counts chunked fallback: fused and native grouped kernels are disabled.
     monkeypatch.setattr(gguf_ops, "_fused_ok", lambda *a, **k: False)
     monkeypatch.setattr(gguf_ops, "_native_grouped_gemm", lambda index: False)
     dtype = torch.bfloat16 if torch.cuda.get_device_capability()[0] >= 8 else torch.float16
@@ -110,7 +104,7 @@ def test_grouped_fallback_bitwise_and_one_sync_per_call(ggml_type, transpose_b, 
     for e in (2, 7, 11):
         counts[e] = 0
     x, packed, counts_t = _case(E, N, K, counts, transpose_b, dtype, ggml_type = ggml_type, device = "cuda")
-    monkeypatch.setattr(gguf_ops, "_GROUPED_CHUNK_ELEMS", 5 * N * K)  # chunks [0 1 3 4 5] [6 8 9 10 12] [13 14 15]
+    monkeypatch.setattr(gguf_ops, "_GROUPED_CHUNK_ELEMS", 5 * N * K)
     run = lambda: gguf_grouped_mm(x, packed, ggml_type, (E, N, K), counts_t, transpose_b = transpose_b)
     run()
     monkeypatch.delenv("UNSLOTH_GGUF_GROUPED_ASYNC_INDEX", raising = False)
@@ -118,7 +112,7 @@ def test_grouped_fallback_bitwise_and_one_sync_per_call(ggml_type, transpose_b, 
     monkeypatch.setenv("UNSLOTH_GGUF_GROUPED_ASYNC_INDEX", "0")
     base, syncs_base = _sync_warnings(run)
     assert torch.equal(got, base)
-    # Only the host counts sync is left; the pageable index uploads added one per chunk that skips an expert.
+    # One sync is the host counts read; the pageable baseline adds one per chunk that skips an expert (chunks [0 1 3 4 5] and [6 8 9 10 12]).
     assert syncs_head == 1 and syncs_base == 1 + 2, (syncs_head, syncs_base)
     ref = _reference(x, packed, ggml_type, (E, N, K), counts_t, transpose_b)
     assert float((got.cpu().double() - ref).abs().max()) <= 1e-2 * float(ref.abs().max())

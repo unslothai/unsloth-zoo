@@ -825,11 +825,7 @@ _GROUPED_TORCH_MM_FAILED = set()
 
 
 def _expert_index(experts, device):
-    """Device index of a chunk's routed experts (a chunk skips the empty ones, so in training nearly every chunk needs
-    one). From pinned memory with a non-blocking copy, so the host does not wait for the stream to drain: a pageable
-    upload synchronizes, and at 4-5 chunks per grouped call that was about 4.3K stream syncs per Qwen4-35B-A3B T4
-    training step, each one stopping the host from queueing ahead of the GPU. The caching host allocator keeps the
-    pinned block until the copy has run. UNSLOTH_GGUF_GROUPED_ASYNC_INDEX=0 restores the pageable upload."""
+    """Pinned, non-blocking upload (no per-chunk stream sync); the caching host allocator holds the block until the copy runs."""
     if device.type == "cuda" and _env_on("UNSLOTH_GGUF_GROUPED_ASYNC_INDEX"):
         return torch.tensor(experts, dtype = torch.int64, pin_memory = True).to(device, non_blocking = True)
     return torch.tensor(experts, dtype = torch.int64, device = device)
