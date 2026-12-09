@@ -306,7 +306,7 @@ def test_patch_is_idempotent_and_keeps_the_reference():
 def test_patch_installs_on_this_transformers(family):
     """A changed upstream layout skips the patch silently: catch that here, per family."""
     if not _has(family):
-        pytest.skip(f"transformers without {family}, or older than 5.17")
+        pytest.skip(reason=f"transformers without {family}, or older than 5.17")
     modeling = importlib.import_module(f"transformers.models.{family}.modeling_{family}")
     classes = {
         "deepseek_v32": ("DeepseekV32Indexer",),
