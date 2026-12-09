@@ -79,6 +79,15 @@ def test_pip_location_is_matched_against_this_interpreter():
     assert llama_cpp._pip_is_for_running_python("pip 24.0\n")
 
 
+def test_user_site_pip_is_foreign_when_user_site_is_disabled(monkeypatch):
+    import site
+    user_site = site.getusersitepackages()
+    monkeypatch.setattr(site, "ENABLE_USER_SITE", False)
+    assert not llama_cpp._pip_is_for_running_python(_version_line(user_site))
+    monkeypatch.setattr(site, "ENABLE_USER_SITE", True)
+    assert llama_cpp._pip_is_for_running_python(_version_line(user_site))
+
+
 def test_system_pip_is_not_picked_for_a_venv_without_pip(uv_venv_without_uv):
     uv_venv_without_uv.ensurepip_ok = True
     assert llama_cpp.check_pip() == llama_cpp._RUNNING_PIP

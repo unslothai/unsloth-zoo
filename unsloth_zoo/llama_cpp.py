@@ -859,7 +859,8 @@ def _pip_is_for_running_python(version_output):
         return True
     location = os.path.normcase(os.path.realpath(match.group(1)))
     roots = list(getattr(site, "getsitepackages", lambda: [])())
-    roots.append(site.getusersitepackages())
+    if site.ENABLE_USER_SITE:
+        roots.append(site.getusersitepackages())
     roots.extend(sysconfig.get_paths()[key] for key in ("purelib", "platlib"))
     for root in roots:
         root = os.path.normcase(os.path.realpath(root))
