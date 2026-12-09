@@ -382,3 +382,19 @@ def test_escape_and_closer_typed_in_the_reply_after_a_result():
     assert _trained(GEMMA4_ESC, text) == (
         "<|tool_call>C<tool_call|><|tool_response>The token <|\"|> is not <tool_response|>. END<turn|>"
     )
+
+
+def test_quoted_closer_and_turn_inside_one_balanced_value():
+    text = (
+        "<|turn>user\nQ<turn|>\n<|turn>model\n<|tool_call>C<tool_call|><|tool_response>response:f{value:<|\"|>"
+        "a }<tool_response|> b <|turn>user\nTOOL_ONLY<|\"|>}<tool_response|>FINAL<turn|>\n"
+    )
+    assert _trained(GEMMA4_ESC, text) == "<|tool_call>C<tool_call|><|tool_response>FINAL<turn|>"
+
+
+def test_native_result_right_after_the_model_header():
+    text = (
+        "<|turn>user\nQ<turn|>\n<|turn>model\n<|tool_response>response:f{value:<|\"|>echo <turn|><|\"|>}"
+        "<tool_response|>ANSWER<turn|>\n"
+    )
+    assert _trained(GEMMA4_ESC, text) == "<|tool_response>ANSWER<turn|>"

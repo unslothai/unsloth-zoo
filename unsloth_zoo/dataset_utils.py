@@ -1176,21 +1176,21 @@ def train_on_responses_only(
                 _tool_after_brace(row[first - 1]) and \
                 opener not in segment and not any(o in segment for o in forged_openers):
                 return first
-        # The template closes a result right after its "}". Such a closer outside quotes ends it; one
-        # inside (quotes left unbalanced by an escape typed in the result) is kept until a later closer
-        # or turn shows nothing better follows. A turn or result opener outside quotes = typed text.
-        inside, braced = False, None
+        # The template closes a result right after its "}": the first such closer outside quotes, before
+        # any turn or result opener outside quotes. Quotes left unbalanced (an escape typed in the
+        # result) never get there; then the first closer after a "}" is the result's own.
+        inside = False
         for i in range(start + 1, len(row)):
             token = row[i]
             if token == tool_escape_id: inside = not inside
-            elif token == closer:
-                if _tool_after_brace(row[i - 1]):
-                    if not inside: return i
-                    if braced is None: braced = i
-                elif braced is not None: break
-            elif token in forged_openers or token == opener:
-                if not inside or braced is not None: break
-        return braced
+            elif inside: continue
+            elif token == closer and _tool_after_brace(row[i - 1]): return i
+            elif token in forged_openers or token == opener: break
+        if tool_escape_id is None: return None
+        for j in range(start + 1, len(row)):
+            if row[j] == closer and _tool_after_brace(row[j - 1]):
+                return j if row[start + 1 : j].count(tool_escape_id) % 2 else None
+        return None
 
     def _tool_ranges(row):
         """{opener index: closer index} of real tool results, found one after another."""
@@ -1206,7 +1206,10 @@ def train_on_responses_only(
                 # The template writes a result right after the model's call (or the previous result).
                 b = start - 1
                 while b >= 0 and row[b] not in forged_anchor_ids and _forged_is_blank(row[b]): b -= 1
-                if b < 0 or row[b] not in tool_call_closers and row[b] != closer: continue
+                # Native results on the assistant message follow the model's own header.
+                if (b < 0 or row[b] not in tool_call_closers and row[b] != closer) and \
+                    row[max(start - len_A_must, 0) : start] != A_must and \
+                    (b < 0 or row[max(b + 1 - len_A_must, 0) : b + 1] != A_must): continue
                 while k < n_row and row[k] not in forged_anchor_ids and _forged_is_blank(row[k]): k += 1
                 # A turn right after the opener: the call went unanswered (results start "response:").
                 if k < n_row and row[k] in forged_openers: continue
