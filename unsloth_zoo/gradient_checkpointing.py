@@ -2965,14 +2965,17 @@ class NonReentrantActivationOffloader:
         reason = self._keep_reason(x, nbytes)
         if reason is not None:
             self._keep(reason, nbytes)
-            if reason == "param" and self.stream_mode and self.keep_last > 0:
-                # A copied parameter took a keep-last slot and pushed the activation before it to the host: keep
-                # doing that, else the last chunk of a checkpointed loss pins the whole hidden state until backward.
-                order = self._current_order()
-                order.keep_slots.append(None)
-                self._evict_keep_last(order)
             # Detached: an op that saves its own output would otherwise hold itself through its grad_fn.
             x = x.detach()
+            if reason == "param" and self._streamable(x):
+                # Bookkept like the record a copied parameter got: it takes a keep-last slot (pushing the activation
+                # before it to the host, else a checkpointed loss's last chunk pins the hidden state until backward)
+                # and its unpack marks the forward as in backward.
+                order = self._current_order()
+                if self.stream_mode and self.keep_last > 0:
+                    order.keep_slots.append(None)
+                    self._evict_keep_last(order)
+                return None, x, _saved_version(x), order
             return None, x, _saved_version(x)
         if not self._streamable(x):
             self._count_offload(nbytes)
@@ -3067,7 +3070,11 @@ class NonReentrantActivationOffloader:
         if type(packed) is tuple:
             device, x = packed[0], packed[1]
             if device is None:
-                if len(packed) == 3: _check_saved_version(x, packed[2])
+                if len(packed) >= 3: _check_saved_version(x, packed[2])
+                if len(packed) == 4:
+                    order = packed[3]
+                    if not order.backward_started: self._drain()
+                    order.backward_started = True
                 return x
             if len(packed) == 3: self._count_restore(packed[2])
             return x.to(device, non_blocking = True)

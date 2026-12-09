@@ -171,6 +171,23 @@ def test_expanded_parameter_view_stays_expanded(G):
     assert record.device_tensor is not None and kept is not None
 
 
+@pytest.mark.parametrize("stream_mode", [False, True], ids = ["default", "stream"])
+def test_kept_parameter_unpack_closes_its_forward(G, stream_mode):
+    """Backward through a weight-only checkpoint marks its forward as in backward, as the copied record did: the
+    next checkpoint starts a new forward instead of evicting into the old one."""
+    offloader = _offloader(G, stream_mode = stream_mode)
+    weight = torch.nn.Parameter(torch.randn(8, 16))
+    for step in range(3):
+        with offloader.hooks():
+            out = ckpt.checkpoint(lambda w: w.square().sum(), weight, use_reentrant = False)
+        out.backward()
+        assert offloader.order.backward_started
+    hidden = torch.randn(8, 16, requires_grad = True) * 2
+    record = offloader.pack(hidden)
+    assert record.order is offloader.order and not offloader.order.backward_started
+    assert offloader.stats["forwards"] == 4
+
+
 def test_kill_switch_offloads_parameters(G, monkeypatch):
     monkeypatch.setenv("UNSLOTH_GC_OFFLOAD_PARAMS", "1")
     reference, _, _ = _run(G, None, False)
