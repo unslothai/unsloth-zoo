@@ -879,7 +879,8 @@ def test_only_the_same_bytes_are_shared(G, fake):
     # Parameters stay on the device; copied (UNSLOTH_GC_OFFLOAD_PARAMS=1) they never share: FSDP2 frees and refills
     # their storage without a version bump.
     weight = torch.nn.Parameter(torch.randn(4, 16))
-    assert type(offloader.pack(weight)) is tuple and offloader.stats["kept_param"] == 1
+    kept = offloader.pack(weight)
+    assert kept.resident and kept.host is None and offloader.stats["kept_param"] == 1
     offloader.offload_params = True
     assert offloader.pack(weight).host is not offloader.pack(weight).host
     assert offloader.stats["shared"] == 2

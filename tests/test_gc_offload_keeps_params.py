@@ -148,7 +148,7 @@ def test_stream_kept_parameter_still_advances_keep_last(G, monkeypatch, keep_las
 
 
 def test_parameter_only_checkpoints_keep_bounded_state(G):
-    """A checkpoint saving only a weight packs no record, so its forward never resets: the window stays bounded."""
+    """Weight-only checkpoints: each backward ends its forward, so the order never grows across steps."""
     offloader = _offloader(G, stream_mode = True)
     weight = torch.nn.Parameter(torch.randn(8, 16))
     for _ in range(1024):
@@ -156,7 +156,7 @@ def test_parameter_only_checkpoints_keep_bounded_state(G):
         with offloader.hooks():
             ckpt_out = ckpt.checkpoint(lambda w: w.square().sum(), weight, use_reentrant = False)
         ckpt_out.backward()
-    assert len(offloader.order.keep_slots) <= offloader.keep_last + 1
+    assert len(offloader.order) <= 1 and offloader.stats["forwards"] == 1024
     assert offloader.stats["kept_param"] == 1024
 
 
@@ -200,6 +200,55 @@ def test_weight_only_checkpoint_still_prefetches(G):
         reg = ckpt.checkpoint(lambda w: w.square().sum(), weight, use_reentrant = False)
     (h.sum() + reg).backward()
     assert offloader.stats["prefetched"] == 1
+
+
+def _reload_trace(G, monkeypatch, copy_params):
+    """Stream mode, keep_last 1, one hooks() context around (activation, weight, weight) checkpoints: when (in
+    unpacks done) the activation comes back to the device during backward."""
+    monkeypatch.setenv("UNSLOTH_GC_OFFLOAD_PARAMS", "1" if copy_params else "0")
+    offloader = _offloader(G, stream_mode = True)
+    events, unpacks = [], [0]
+    device_copy, empty_on_device, unpack = offloader._device_copy, offloader._empty_on_device, offloader.unpack
+
+    def traced(fn, kind):
+        def wrapped(host, device):
+            if host.shape == (8, 16): events.append((kind, unpacks[0]))
+            return fn(host, device)
+        return wrapped
+
+    def traced_unpack(packed):
+        unpacks[0] += 1
+        return unpack(packed)
+
+    offloader._device_copy = traced(device_copy, "reload")
+    offloader._empty_on_device = traced(empty_on_device, "prefetch")
+    offloader.unpack = traced_unpack
+    w1, w2 = torch.nn.Parameter(torch.randn(4, 16)), torch.nn.Parameter(torch.randn(4, 16))
+    x = torch.randn(8, 16, requires_grad = True)
+    with torch.autograd.graph.saved_tensors_hooks(offloader.pack, offloader.unpack):
+        h = ckpt.checkpoint(lambda a: a.sin() * 2, x, use_reentrant = False)
+        r1 = ckpt.checkpoint(lambda w: w.square().sum(), w1, use_reentrant = False)
+        r2 = ckpt.checkpoint(lambda w: w.cos().sum(), w2, use_reentrant = False)
+    (h.sum() + r1 + r2).backward()
+    return events
+
+
+def test_activation_reload_timing_matches_copied_parameters(G, monkeypatch):
+    """A kept weight sits in the order where its copy did: prefetch never jumps over it to reload an activation
+    early (a reload ahead of a later checkpoint's recompute can push that recompute out of memory)."""
+    assert _reload_trace(G, monkeypatch, False) == _reload_trace(G, monkeypatch, True)
+
+
+def test_live_kept_parameter_keeps_its_forward(G):
+    """Unowned offloader: a forward ends when its newest record dies. A live kept weight is the newest record, so
+    dropping an earlier auxiliary checkpoint's record does not start a new forward (which would split sharing)."""
+    offloader = _offloader(G)
+    aux = offloader.pack(torch.randn(8, 16, requires_grad = True) * 2)
+    weight = offloader.pack(torch.nn.Parameter(torch.randn(8, 16)))
+    order = offloader.order
+    del aux
+    offloader.pack(torch.randn(8, 16, requires_grad = True) * 2)
+    assert offloader.order is order and weight.order is order
 
 
 def test_kill_switch_offloads_parameters(G, monkeypatch):

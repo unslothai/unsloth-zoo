@@ -2603,7 +2603,7 @@ pass
 class _ForwardOrder(list):
     """Weak refs to one forward's records in pack order. Records hold their own order, so the offloader keeps only
     the newest and an abandoned forward's metadata dies with its records."""
-    __slots__ = ("forward_id", "backward_started", "counted", "host_copies", "keep_slots", "__weakref__")
+    __slots__ = ("forward_id", "backward_started", "counted", "host_copies", "__weakref__")
 
     def __init__(self, forward_id = 0):
         super().__init__()
@@ -2611,7 +2611,6 @@ class _ForwardOrder(list):
         self.backward_started = False
         self.counted = False
         self.host_copies = {}  # _host_copy_key -> (StorageWeakRef, weakref to the record holding the host copy)
-        self.keep_slots = []   # stream keep-last window: a record's index, or None for a parameter kept on the device
 pass
 
 
@@ -2650,7 +2649,7 @@ class _OffloadedActivation:
     """One saved activation: a host copy (`copied` marks the D2H), or still a device tensor."""
     __slots__ = ("device", "host", "copied", "device_tensor", "ready", "ready_stream", "index", "pinned_bytes",
                  "unpacked", "group", "keepalive", "order", "nbytes", "version", "version_error", "shares",
-                 "shareable", "__weakref__")
+                 "shareable", "resident", "__weakref__")
 
     def __init__(self, device, index, order = None):
         self.order         = order
@@ -2670,6 +2669,7 @@ class _OffloadedActivation:
         self.version_error = None  # set if it was modified in place before its deferred host copy
         self.shares        = None  # the record whose host copy this one reads (kept alive with its pinned block)
         self.shareable     = True  # False for a parameter: its host copy is never reused
+        self.resident      = False # a parameter kept on the device: ordered like the rest, never copied
 
     def __del__(self):
         try:
@@ -2963,22 +2963,15 @@ class NonReentrantActivationOffloader:
             return x.device, x.to("cpu", non_blocking = True)
         nbytes = x.numel() * x.element_size()
         reason = self._keep_reason(x, nbytes)
-        if reason is not None:
+        # A parameter kept on the device still gets the record a copied one did, so keep-last eviction, prefetch,
+        # and the end of a forward see the same order; the record just never goes to the host.
+        resident = reason == "param" and self._streamable(x)
+        if reason is not None and not resident:
             self._keep(reason, nbytes)
             # Detached: an op that saves its own output would otherwise hold itself through its grad_fn.
             x = x.detach()
-            if reason == "param" and self._streamable(x):
-                # Bookkept like the record a copied parameter got: it takes a keep-last slot (pushing the activation
-                # before it to the host, else a checkpointed loss's last chunk pins the hidden state until backward)
-                # and its unpack marks the forward as in backward.
-                order = self._current_order()
-                if self.stream_mode and self.keep_last > 0:
-                    order.keep_slots.append(None)
-                    self._evict_keep_last(order)
-                # Its place among the records and its checkpoint, for the prefetch its unpack queues.
-                return None, x, _saved_version(x), order, len(order), self.group
             return None, x, _saved_version(x)
-        if not self._streamable(x):
+        if not resident and not self._streamable(x):
             self._count_offload(nbytes)
             # The third item marks an eager copy, so unpack counts its restore.
             return x.device, x.to("cpu", non_blocking = True), nbytes
@@ -2990,26 +2983,27 @@ class NonReentrantActivationOffloader:
         record.shareable = not isinstance(x, torch.nn.Parameter)
         order.append(weakref.ref(record))
         x = x.detach()
-        if self.stream_mode and self.keep_last > 0:
+        if resident:
+            self._keep("param", nbytes)
+            record.resident = True
+            record.device_tensor = x
+            record.version = _saved_version(x)
+            if self.stream_mode and self.keep_last > 0: self._evict_keep_last(order, record.index)
+        elif self.stream_mode and self.keep_last > 0:
             record.device_tensor = x
             record.version = _saved_version(x)
             self.stats["kept"] += 1
-            order.keep_slots.append(record.index)
-            self._evict_keep_last(order)
+            self._evict_keep_last(order, record.index)
         else:
             self._to_host(record, x)
         return record
     pass
 
-    def _evict_keep_last(self, order):
-        """Copy the record keep_last slots before the newest one to the host if it is still on the device."""
-        slots = order.keep_slots
-        # Only the last keep_last + 1 slots are ever read: a forward of parameter-only checkpoints never resets.
-        if len(slots) > self.keep_last + 1: del slots[: len(slots) - self.keep_last - 1]
-        slot = len(slots) - 1 - self.keep_last
-        if slot < 0 or slots[slot] is None: return
-        older = order[slots[slot]]()
-        if older is not None and older.host is None and older.device_tensor is not None:
+    def _evict_keep_last(self, order, index):
+        """Copy the record keep_last places before `index` to the host if it is still on the device."""
+        if index < self.keep_last: return
+        older = order[index - self.keep_last]()
+        if older is not None and not older.resident and older.host is None and older.device_tensor is not None:
             # Copied now, not at its own pack: a change made in between is raised at unpack.
             older.version_error = _saved_version_error(older.device_tensor, older.version)
             older.version = None
@@ -3046,6 +3040,10 @@ class NonReentrantActivationOffloader:
         self.stats["prefetched_bytes"] += record.nbytes
     pass
 
+    def _in_keep_last(self, record, order):
+        return self.stream_mode and self.keep_last > 0 and record.index >= len(order) - self.keep_last
+    pass
+
     def _prefetch_target(self, index, group, order = None):
         """The newest record before `index` still to be reloaded. A checkpoint with several saved
         inputs unpacks them back to back: skipping its own handed out inputs and the ones already
@@ -3063,6 +3061,9 @@ class NonReentrantActivationOffloader:
             )):
                 return -1
             if record is None or not (record.unpacked or record.device_tensor is not None): break
+            # A resident parameter is where a copied one would wait on the host (outside the keep-last window):
+            # nothing to reload, and nothing older either, as its reload would have been the one queued.
+            if record.resident and not record.unpacked and not self._in_keep_last(record, order): return -1
             index -= 1
         return index
     pass
@@ -3071,12 +3072,7 @@ class NonReentrantActivationOffloader:
         if type(packed) is tuple:
             device, x = packed[0], packed[1]
             if device is None:
-                if len(packed) >= 3: _check_saved_version(x, packed[2])
-                if len(packed) == 6:
-                    order = packed[3]
-                    if not order.backward_started: self._drain()
-                    order.backward_started = True
-                    if self.stream_mode: self._prefetch(self._prefetch_target(packed[4], packed[5], order), order)
+                if len(packed) == 3: _check_saved_version(x, packed[2])
                 return x
             if len(packed) == 3: self._count_restore(packed[2])
             return x.to(device, non_blocking = True)
