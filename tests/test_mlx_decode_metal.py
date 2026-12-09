@@ -1711,13 +1711,17 @@ def _rounds_once(actual, exact, scale):
 @_needs_qwen4
 @_needs_stream
 # (8, 64) with lowrank 256 is a whole qmv_fast block for the up projection.
-@pytest.mark.parametrize("dtype, fold, rows, lowrank, quant", [
-    (mx.bfloat16, False, 3, 160, (4, 32)), (mx.bfloat16, True, 9, 160, (4, 32)), (mx.float16, False, 9, 160, (4, 32)),
-    (mx.float16, True, 3, 160, (4, 32)), (mx.bfloat16, False, 9, 256, (8, 64)), (mx.bfloat16, True, 33, 160, (4, 32)),
-    (mx.bfloat16, False, 33, 160, (4, 32))])
-def test_qwen4_stream_reads_keep_row_and_fold_arithmetic(dtype, fold, rows, lowrank, quant, monkeypatch):
+# norm32 keeps hc_norm.weight in fp32 beside half-precision projections.
+@pytest.mark.parametrize("dtype, fold, rows, lowrank, quant, norm32", [
+    (mx.bfloat16, False, 3, 160, (4, 32), False), (mx.bfloat16, True, 9, 160, (4, 32), False),
+    (mx.float16, False, 9, 160, (4, 32), False), (mx.float16, True, 3, 160, (4, 32), False),
+    (mx.bfloat16, False, 9, 256, (8, 64), False), (mx.bfloat16, True, 33, 160, (4, 32), False),
+    (mx.bfloat16, False, 33, 160, (4, 32), False), (mx.bfloat16, True, 3, 160, (4, 32), True)])
+def test_qwen4_stream_reads_keep_row_and_fold_arithmetic(dtype, fold, rows, lowrank, quant, norm32, monkeypatch):
     mx.random.seed(82)
     module = _stream_read(dtype, lowrank = lowrank, quant = quant); kernels = decode._qwen4_stream_kernels(); seen = []
+    if norm32:
+        module.hc_norm.weight = mx.random.normal(module.hc_norm.weight.shape) * 0.1
     monkeypatch.setattr(decode, "_QWEN4_STREAM_VERDICTS", {})
     def observed(**kw):
         out = kernels[0](**kw); seen.append(out); return out
