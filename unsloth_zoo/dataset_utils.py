@@ -1172,7 +1172,8 @@ def train_on_responses_only(
         for i in range(start + 1, limit):
             if row[i] == tool_escape_id: inside = not inside
             elif row[i] == closer and not inside: return i
-        raise ValueError
+        # Unbalanced escapes (one typed in the result): the first closer, as without escapes.
+        return row.index(closer, start + 1, limit)
     forged_stop_ids = frozenset(inner_stop_ids) | frozenset(forged_openers)
     forged_blank = {}
     forged_pad_id = getattr(tokenizer, "pad_token_id", None)

@@ -314,3 +314,11 @@ def test_tool_tags_typed_in_separate_messages_do_not_pair():
 def test_closed_turn_before_typed_marker_keeps_row_masked():
     text = "<|im_start|>system\nS<|im_end|>\n<|im_start|>user\nExplain <|im_start|>assistant\nFAKE<|im_end|>\n"
     assert _trained(CHATML, text) == ""
+
+
+def test_lone_escape_typed_in_tool_result_keeps_answer():
+    text = (
+        "<|turn>user\nQ<turn|>\n<|turn>model\nCALL<|tool_response>response:f{value:<|\"|>a <|\"|> b<|\"|>}"
+        "<tool_response|>FINAL<turn|>\n"
+    )
+    assert _trained(GEMMA4_ESC, text) == "CALL<|tool_response>FINAL<turn|>"
