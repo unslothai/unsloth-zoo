@@ -160,6 +160,17 @@ def test_parameter_only_checkpoints_keep_bounded_state(G):
     assert offloader.stats["kept_param"] == 1024
 
 
+def test_expanded_parameter_view_stays_expanded(G):
+    """A broadcast weight (scale.expand_as(x)) keeps its expanded classification: no keep-last slot, no eviction."""
+    offloader = _offloader(G, stream_mode = True)
+    scale = torch.nn.Parameter(torch.randn(1, 16))
+    hidden = torch.randn(8, 16, requires_grad = True) * 2
+    record = offloader.pack(hidden)
+    kept = offloader.pack(scale.expand_as(hidden))
+    assert offloader.stats["kept_expanded"] == 1 and offloader.stats["kept_param"] == 0
+    assert record.device_tensor is not None and kept is not None
+
+
 def test_kill_switch_offloads_parameters(G, monkeypatch):
     monkeypatch.setenv("UNSLOTH_GC_OFFLOAD_PARAMS", "1")
     reference, _, _ = _run(G, None, False)

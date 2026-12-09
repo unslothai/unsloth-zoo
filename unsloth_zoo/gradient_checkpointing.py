@@ -2770,18 +2770,18 @@ class NonReentrantActivationOffloader:
     def _keep_reason(self, x, nbytes):
         if nbytes < self.min_bytes:
             return "small"
-        # A weight passed into a checkpoint (a chunked loss's lm_head weight): full finetuning only, as frozen
-        # weights never reach here (requires_grad False).
-        if not self.offload_params and _is_parameter_backed(x) and not _params_may_be_freed():
-            return "param"
         # Expanded views only: a host copy would materialise every repeat. Other views are offloaded, as
         # they may be the last owner of a larger allocation.
         try:
             storage_bytes = x.untyped_storage().nbytes()
         except Exception:
-            return None
-        if storage_bytes < nbytes:
+            storage_bytes = None
+        if storage_bytes is not None and storage_bytes < nbytes:
             return "expanded"
+        # A weight passed into a checkpoint (a chunked loss's lm_head weight): full finetuning only, as frozen
+        # weights never reach here (requires_grad False).
+        if not self.offload_params and _is_parameter_backed(x) and not _params_may_be_freed():
+            return "param"
         return None
     pass
 
