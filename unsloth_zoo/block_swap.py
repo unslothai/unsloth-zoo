@@ -2207,10 +2207,8 @@ class BlockSwap:
         return used
 
     def promote_disk_to_vram(self, budgets):
-        """Serve disk-tier layers from card memory the trainer does not need: each one moved saves two reads from the
-        drive per micro-batch (a fetch becomes a copy on the card). `budgets` maps a card to the bytes it may give.
-        Only raw blocks move (an encoded one keeps the disk tier's decoders); the rest keep their tier. Returns (layers,
-        bytes) moved."""
+        """Serve raw disk-tier layers from spare card memory (`budgets`: card -> bytes it may give); encoded ones keep
+        the disk tier's decoders. Returns (layers, bytes) moved."""
         tier = getattr(self, "_disk_tier", None)
         if tier is None or not budgets:
             return 0, 0

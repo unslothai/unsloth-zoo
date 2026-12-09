@@ -14,10 +14,8 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""A model larger than the card keeps its load-time offload plan after get_peft_model, and the card memory the
-attached adapters leave unused takes disk-tier layers (promote_disk_to_vram): each moved layer is no longer read
-from the drive twice per micro-batch. GPU tests count disk layers and reads, and compare training, state_dict and
-remove() bitwise with no swap and with every disk layer left on disk."""
+"""promote_disk_to_vram: disk-tier layers move into spare card memory; training, state_dict and remove() stay
+bitwise equal to no swap and to an unpromoted swap, and disk reads drop."""
 
 import copy
 import importlib.util
@@ -226,7 +224,7 @@ def test_compressed_disk_layers_stay_on_disk(monkeypatch):
     disk = [b for b in sw.blocks if b.disk is not None]
     if not any(b.compressed() for b in disk):
         sw.remove()
-        pytest.skip("the disk codec did not engage here")
+        pytest.skip(reason = "no Triton disk codec on this host, so every disk layer is raw and this case has nothing to check")
     assert sw.promote_disk_to_vram({"cuda": 100 * _per(base)}) == (sum(not b.compressed() for b in disk),
                                                                    sum(b.nbytes() for b in disk if not b.compressed()))
     sw.remove()
