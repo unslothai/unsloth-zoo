@@ -39,11 +39,14 @@ def clamp(values, low, high):
     return mx.where((values >= low) & (values <= high), values, mx.clip(values, low, high))
 
 
-def vespo_gamma_weights(advantages, log_ratio, mask, objective):
+def vespo_gamma_weights(advantages, log_ratio, mask, objective, importance=None):
     """TRL's get_gamma_weights: phi(w) = exp(lambda + k log w - lambda w) of each row's ratio w = prod_t pi/pi_old,
-    k and lambda by the advantage's sign; no gradient."""
+    times the rollout importance weights when given, k and lambda by the advantage's sign; no gradient."""
     lower = math.log(1e-8)
-    log_w = mx.clip((mx.clip(log_ratio, -20.0, 20.0) * mask).sum(-1, keepdims=True), lower, 20.0)
+    log_w = (mx.clip(log_ratio, -20.0, 20.0) * mask).sum(-1, keepdims=True)
+    if importance is not None:
+        log_w = log_w + (mx.clip(mx.log(importance), lower, 20.0) * mask).sum(-1, keepdims=True)
+    log_w = mx.clip(log_w, lower, 20.0)
     nonneg = advantages >= 0
     k = mx.where(nonneg, _scalar(objective.vespo_k_pos), _scalar(objective.vespo_k_neg))
     lam = mx.maximum(mx.where(nonneg, _scalar(objective.vespo_lambda_pos), _scalar(objective.vespo_lambda_neg)),
@@ -55,7 +58,9 @@ def vespo_gamma_weights(advantages, log_ratio, mask, objective):
 def importance_weights(log_ratio, mask, mode, low, high):
     """CUDA Unsloth's rollout importance weights: per-token log ratios summed (sequence) or averaged (geometric) over
     the mask, exp bounded to exp(+-20), then clipped (*_truncate) or zeroed (*_mask) outside [low, high]; no gradient."""
-    log_w = mx.where(mx.isnan(log_ratio), _scalar(0.0), log_ratio * mask)
+    # torch.nan_to_num as CUDA Unsloth: masked NaNs to 0, infinities to float32's limits so opposite ones cancel.
+    log_w = mx.clip(log_ratio * mask, -3.4028234663852886e38, 3.4028234663852886e38)
+    log_w = mx.where(mx.isnan(log_w), _scalar(0.0), log_w)
     if not mode.startswith("token"):
         log_w = log_w.sum(-1, keepdims=True)
         if mode.startswith("geometric"):
@@ -68,10 +73,13 @@ def importance_weights(log_ratio, mask, mode, low, high):
     return mx.stop_gradient(mx.where((weights >= low) & (weights <= high), weights, _scalar(0.0)))
 
 
-def policy_term(objective, new, coef_1, log_ratio, advantages, mask, reinforce_weight=None):
+def policy_term(objective, new, coef_1, log_ratio, advantages, mask, reinforce_weight=None, importance=None):
     """Per-token policy loss of objective.loss_type; coef_1 is the (token or sequence) importance weight, log_ratio
-    its per-token log, advantages [rows, 1]."""
+    its per-token log, advantages [rows, 1]; importance holds the rollout importance weights, which VESPO reads in its
+    gamma weights, REINFORCE as its weight, and the others multiply."""
     loss_type = objective.loss_type
+    if importance is not None and loss_type not in ("vespo", "reinforce"):
+        return policy_term(objective, new, coef_1, log_ratio, advantages, mask) * importance
     if loss_type in CLIPPED_LOSS_TYPES:
         coef_2 = clamp(coef_1, 1 - objective.epsilon, 1 + objective.epsilon_high)
         capped = coef_1 if objective.delta is None else clamp(coef_1, -math.inf, objective.delta)
@@ -84,9 +92,12 @@ def policy_term(objective, new, coef_1, log_ratio, advantages, mask, reinforce_w
         )
         return -mx.sigmoid(temperatures * (coef_1 - 1)) * 4 / temperatures * advantages
     if loss_type == "vespo":
-        return -vespo_gamma_weights(advantages, log_ratio, mask, objective) * advantages * new * mask
+        if importance is not None:  # a masked-out token leaves the row's weight and the loss, as CUDA Unsloth
+            mask, importance = mask * (importance > 0), mx.where(importance > 0, importance, _scalar(1.0))
+        return -vespo_gamma_weights(advantages, log_ratio, mask, objective, importance) * advantages * new * mask
     if loss_type == "reinforce":
-        return -advantages * new if reinforce_weight is None else -reinforce_weight * advantages * new
+        weight = importance if reinforce_weight is None else reinforce_weight
+        return -advantages * new if weight is None else -weight * advantages * new
     raise ValueError(f"Unsloth MLX GRPO: unknown loss_type {loss_type!r}.")
 
 

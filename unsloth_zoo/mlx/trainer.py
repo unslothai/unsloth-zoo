@@ -660,6 +660,7 @@ from .grpo import (
     grpo_reward_funcs,
     grpo_sample_weighting,
     grpo_sampling,
+    grpo_stochastic_forward,
     make_grpo_cce_loss_fn,
     make_grpo_eval_fn,
     make_grpo_loss_fn,
@@ -1767,6 +1768,7 @@ class MLXTrainingConfig:
             "loss_aggregation",
             "prefix_grouper",
             "rollout_logprobs_as_old",
+            "vllm_importance_sampling_correction",
             "vllm_importance_sampling_mode",
             "vllm_importance_sampling_cap",
             "vllm_importance_sampling_clip_min",
@@ -1964,7 +1966,9 @@ class MLXGRPOConfig(MLXTrainingConfig):
     # Shared-prompt training forward (CUDA Unsloth's PrefixGrouper); None reads UNSLOTH_GRPO_PREFIX_GROUPER, off if unset.
     prefix_grouper: bool | None = field(default=None, kw_only=True)
     rollout_logprobs_as_old: bool | None = field(default=None, kw_only=True)
-    # Weights under rollout_logprobs_as_old (loss_type="reinforce"); None mode is token_truncate, as CUDA Unsloth.
+    # Importance sampling correction against the MLX engine's own sampler: opt-in (None is off), unlike TRL's vLLM default.
+    # The mode and clips below weight it, and REINFORCE under rollout_logprobs_as_old; None mode is token_truncate.
+    vllm_importance_sampling_correction: bool | None = field(default=None, kw_only=True)
     vllm_importance_sampling_mode: str | None = field(default=None, kw_only=True)
     vllm_importance_sampling_cap: float | None = field(default=2.0, kw_only=True)
     vllm_importance_sampling_clip_min: float | None = field(default=None, kw_only=True)
@@ -6392,7 +6396,10 @@ class MLXTrainer:
                     f"loss_type={objective.loss_types[0]})."
                 )
             elif preference_kind == "grpo":
-                objective = grpo_objective(args, rollout_logps_as_old=batches.rollout_old)
+                objective = grpo_objective(
+                    args, rollout_logps_as_old=batches.rollout_old,
+                    importance_sampling=bool(args.vllm_importance_sampling_correction) and batches.sampler_logps,
+                )
                 if _reference is None:
                     _reference = self._build_reference(model, resume_provenance=None)
                 reference_policy, provenance = _reference
@@ -7285,7 +7292,7 @@ class MLXTrainer:
                             max_prompt_length=args.max_prompt_length, seed=args.seed,
                             sample_weighting=grpo_sample_weighting(args), **self._grpo_vision_options(),
                             rollout_logprobs_as_old=args.rollout_logprobs_as_old and not self._grpo_vllm,
-                            sampler_logprobs=grpo_objective(args).sampler_kl_coef != 0.0 and not self._grpo_vllm,
+                            sampler_logprobs=self._grpo_reads_sampler(args),
                         )
                         plan.bind(
                             model, self.reward_funcs, trainer_state=self.state,
@@ -10259,11 +10266,11 @@ class MLXGRPOTrainer(MLXTrainer):
                 "differs from the one being trained and GRPO samples on MLX."
             )
         self._grpo_vllm = engine is not None and adapted and shared
-        if self._grpo_vllm and grpo_objective(args).sampler_kl_coef:
+        if self._grpo_vllm and (grpo_objective(args).sampler_kl_coef or args.vllm_importance_sampling_correction):
             import warnings
             warnings.warn(
-                "Unsloth MLX GRPO: vLLM's sampling log-probs are not captured, so the sampler KL compares the policy "
-                "with pi_old, or with itself when no old log-probs are scored.",
+                "Unsloth MLX GRPO: vLLM's sampling log-probs are not captured, so importance sampling correction is "
+                "off and the sampler KL compares the policy with pi_old, or with itself when no old log-probs are scored.",
                 stacklevel=2,
             )
         max_tokens = grpo_sampling(args).max_tokens
@@ -10299,6 +10306,10 @@ class MLXGRPOTrainer(MLXTrainer):
         options.pop("image_size", None)  # TRL's GRPO hands the processor its images as given
         return options
 
+    def _grpo_reads_sampler(self, args):
+        reads = grpo_objective(args).sampler_kl_coef != 0.0 or bool(args.vllm_importance_sampling_correction)
+        return reads and not self._grpo_vllm  # vLLM rollouts return no MLX log-prob arrays
+
     def _create_grpo_plan(self, dataset, num_batches, num_epochs):
         args = self.args
         if args.dataset_order != "default" or args.preserve_dataset_order:
@@ -10320,7 +10331,11 @@ class MLXGRPOTrainer(MLXTrainer):
             seed=args.seed, num_batches=num_batches, num_epochs=num_epochs,
             # vLLM rollouts return no MLX log-prob arrays.
             rollout_logprobs_as_old=args.rollout_logprobs_as_old and not self._grpo_vllm,
-            sampler_logprobs=grpo_objective(args).sampler_kl_coef != 0.0 and not self._grpo_vllm,
+            sampler_logprobs=self._grpo_reads_sampler(args),
+            # A noisy training forward would score pi_old with the step's own noise draw.
+            score_old_logps=bool(args.vllm_importance_sampling_correction) and (
+                grpo_stochastic_forward(self.model, args) or os.environ.get("UNSLOTH_GRPO_SCORE_OLD_LOGPS", "0") == "1"
+            ),
             **self._grpo_vision_options(), **grpo_layout_options(
                 grpo_objective(args), distributed=getattr(self, "distributed_world_size", 1) > 1,
             ),

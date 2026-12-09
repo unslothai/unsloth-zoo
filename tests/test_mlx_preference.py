@@ -3985,16 +3985,22 @@ def test_grpo_loss_gradient_and_metrics_match_unsloth_cuda(loss_type, level, bet
 
 
 
-@pytest.mark.parametrize("loss_type,level,mode,clip", [
-    *((loss_type, "token", "token_truncate", (0.0, 2.0)) for loss_type in ("grpo", "bnpo", "dr_grpo", "dapo", "cispo", "sapo")),  # noqa: E501
-    ("grpo", "sequence", "token_truncate", (0.0, 2.0)), ("luspo", "sequence", "token_truncate", (0.0, 2.0)),
-    *(("reinforce", "token", f"{level}_{kind}", {"geometric_mask": (None, 2.0), "sequence_mask": (0.5, None)}.get(f"{level}_{kind}", (0.5, 2.0)))  # noqa: E501
+@pytest.mark.parametrize("loss_type,level,mode,clip,old", [
+    *((loss_type, "token", "token_truncate", (0.0, 2.0), "bypass") for loss_type in ("grpo", "bnpo", "dr_grpo", "dapo", "cispo", "sapo")),  # noqa: E501
+    ("grpo", "sequence", "token_truncate", (0.0, 2.0), "bypass"), ("luspo", "sequence", "token_truncate", (0.0, 2.0), "bypass"),  # noqa: E501
+    *(("reinforce", "token", f"{level}_{kind}", {"geometric_mask": (None, 2.0), "sequence_mask": (0.5, None)}.get(f"{level}_{kind}", (0.5, 2.0)), "bypass")  # noqa: E501
       for level in ("token", "sequence", "geometric") for kind in ("truncate", "mask")),
+    # Importance sampling correction against the sampler, with pi_old scored, or the step's own on aligned schedules.
+    *(("grpo", "token", mode, (0.5, 2.0), "scored") for mode in ("token_mask", "sequence_truncate", "sequence_mask", "geometric_mask")),  # noqa: E501
+    *((loss_type, "token", "token_truncate", (0.0, 2.0), "scored") for loss_type in ("dapo", "cispo", "sapo", "reinforce", "vespo")),  # noqa: E501
+    ("luspo", "sequence", "token_mask", (0.5, 2.0), "scored"), ("vespo", "token", "token_mask", (0.5, 2.0), "scored"),
+    ("reinforce", "token", "geometric_truncate", (0.5, 2.0), "aligned"), ("dapo", "token", "token_mask", (0.5, 2.0), "aligned"),  # noqa: E501
 ])
-def test_grpo_rollout_bypass_matches_unsloth_cuda(loss_type, level, mode, clip):
+def test_grpo_rollout_weights_match_unsloth_cuda(loss_type, level, mode, clip, old):
     import numpy as np, torch, mlx.core as mx  # noqa: E401
     from unsloth_zoo.rl_replacements import grpo_compute_loss
     from unsloth_zoo.mlx.grpo import GRPOObjective, _reduce, grpo_terms
+    gamma = pytest.importorskip("trl", minversion="1.0") and pytest.importorskip("trl.trainer.grpo_trainer").GRPOTrainer.get_gamma_weights if loss_type == "vespo" else None  # noqa: E501
     g = torch.Generator().manual_seed(1)
     rows, width, k, spg, items = 4, 6, 2, 3, 17.0
     new, (rollout, ref) = torch.randn(rows, width, generator=g) * 0.3 - 2, torch.randn(2, rows, width, generator=g) * 0.5
@@ -4002,15 +4008,18 @@ def test_grpo_rollout_bypass_matches_unsloth_cuda(loss_type, level, mode, clip):
     rollout[1, 1], rollout[1, 3], rollout[2, 2] = new[1, 1] - 100, new[1, 3] + 30, new[2, 2] - 0.9  # past exp's range, below -20, a row over the cap  # noqa: E501
     mask, adv, leaf = (torch.rand(rows, width, generator=g) > 0.3).float(), torch.randn(rows, generator=g), new.clone().requires_grad_()  # noqa: E501
     mask[:, 0] = mask[1, 1] = mask[1, 3] = mask[2, 2] = 1
-    weights = dict(rollout_logps_as_old=True, vllm_importance_sampling_mode=mode, vllm_importance_sampling_clip_min=clip[0], vllm_importance_sampling_clip_max=clip[1])  # noqa: E501
+    pi_old = {"bypass": rollout, "scored": new + 0.2 * torch.randn(rows, width, generator=g), "aligned": new}[old]
+    weights = dict(vllm_importance_sampling_mode=mode, vllm_importance_sampling_clip_min=clip[0], vllm_importance_sampling_clip_max=clip[1])  # noqa: E501
+    cuda = dict(rollout_logps_as_old=True) if old == "bypass" else dict(use_vllm=True, vllm_importance_sampling_correction=True)  # noqa: E501
     loss, *_ = grpo_compute_loss(
-        ref, leaf, rollout, None, torch.zeros(rows, width, dtype=torch.long), mask, 0.04, adv, loss_type=loss_type,
-        epsilon_low=0.2, epsilon_high=eps_high, delta=3.0, importance_sampling_level=level, max_completion_length=8,
-        num_items_in_batch=items, current_gradient_accumulation_steps=k, steps_per_generation=spg, **weights)
+        ref, leaf, pi_old, None if old == "bypass" else rollout, torch.zeros(rows, width, dtype=torch.long), mask, 0.04, adv,
+        loss_type=loss_type, epsilon_low=0.2, epsilon_high=eps_high, delta=3.0, importance_sampling_level=level, max_completion_length=8,  # noqa: E501
+        num_items_in_batch=items, current_gradient_accumulation_steps=k, steps_per_generation=spg, get_gamma_weights=gamma, **weights, **cuda)  # noqa: E501
     loss.backward()
-    objective = GRPOObjective(loss_type, 0.04, 0.2, eps_high, 3.0, level, max_completion_length=8, **weights)
-    A, M, O, R = (mx.array(t.detach().numpy()) for t in (adv, mask, rollout, ref))
-    scaled = lambda values: _reduce(objective, grpo_terms(objective, values, A, M, old=O, ref=R)[0], M, mx.array([float(spg), items]))  # noqa: E501, E731
+    objective = GRPOObjective(loss_type, 0.04, 0.2, eps_high, 3.0, level, max_completion_length=8, rollout_logps_as_old=old == "bypass", importance_sampling_correction=True, **weights)  # noqa: E501
+    A, M, O, R, S = (mx.array(t.detach().numpy()) for t in (adv, mask, pi_old, ref, rollout))
+    terms = lambda values: grpo_terms(objective, values, A, M, old=None if old == "aligned" else O, ref=R, sampling=S + float(old == "bypass"))[0]  # bypass batches ignore it  # noqa: E501, E731
+    scaled = lambda values: _reduce(objective, terms(values), M, mx.array([float(spg), items]))  # noqa: E731
     assert np.isfinite(loss.item()) and scaled(mx.array(new.numpy())).item() == pytest.approx(k * loss.item(), rel=1e-5, abs=1e-7)  # noqa: E501
     assert np.allclose(np.array(mx.grad(scaled)(mx.array(new.numpy()))), k * leaf.grad.numpy(), rtol=1e-4, atol=1e-7)
 
@@ -4019,9 +4028,11 @@ def test_grpo_rollout_bypass_resolves_delta_and_importance_sampling_as_cuda(monk
     from unsloth_zoo.mlx.grpo import grpo_objective
     config = _grpo_config(tmp_path, loss_type="reinforce")
     bounds = lambda: (lambda o: (o.delta, o.vllm_importance_sampling_mode, o.vllm_importance_sampling_clip_min, o.vllm_importance_sampling_clip_max))(grpo_objective(config, rollout_logps_as_old=True))  # noqa: E501, E731
-    assert grpo_objective(config).delta is None and bounds() == (3.0, "token_truncate", 0.0, 2.0)
+    assert grpo_objective(config).delta is None is grpo_objective(config, importance_sampling=True).delta and bounds() == (3.0, "token_truncate", 0.0, 2.0)  # noqa: E501
+    import numpy as np, mlx.core as mx, unsloth_zoo.mlx.grpo_objectives as objectives  # noqa: E401
+    assert np.allclose(np.array(objectives.importance_weights(mx.array([[0.5, math.inf], [math.inf, -math.inf]]), mx.array([[1.0, 0.0], [1.0, 1.0]]), "sequence_mask", 0.5, 2.0)), [[math.exp(0.5)], [1.0]])  # an infinity masked out, or cancelled, as CUDA  # noqa: E501
     config.vllm_importance_sampling_clip_max, config.vllm_importance_sampling_mode, config.delta = 4.0, "sequence_mask", 1.5
-    assert bounds() == (1.5, "sequence_mask", None, 4.0)
+    assert bounds() == (1.5, "sequence_mask", None, 4.0) and (lambda o: (o.vllm_importance_sampling_mode, o.vllm_importance_sampling_clip_max))(grpo_objective(config, importance_sampling=True)) == ("sequence_mask", 4.0)  # noqa: E501
     monkeypatch.setenv("UNSLOTH_GRPO_VLLM_IS_MODE", "sequence"), monkeypatch.setenv("UNSLOTH_GRPO_VLLM_IS_CLIP", "_")
     assert grpo_objective(config).vllm_importance_sampling_mode == "token_truncate"  # unread, so neither parsed nor checked
     with pytest.raises(ValueError, match="unknown vLLM importance sampling mode"): bounds()  # noqa: E701
@@ -4029,6 +4040,8 @@ def test_grpo_rollout_bypass_resolves_delta_and_importance_sampling_as_cuda(monk
     assert bounds() == (1.5, "token_mask", 0.9, None)
     monkeypatch.delenv("UNSLOTH_GRPO_VLLM_IS_CLIP"), setattr(config, "vllm_importance_sampling_clip_min", 4.5)
     with pytest.raises(ValueError, match="must increase"): bounds()  # noqa: E701
+    from unsloth_zoo.mlx.grpo import GRPOObjective
+    with pytest.raises(ValueError, match="VESPO loss requires"): GRPOObjective("vespo", importance_sampling_correction=True, vllm_importance_sampling_mode="sequence_mask")  # noqa: E501, E701
 
 
 def test_grpo_entropy_mask_takes_torch_quantile():
@@ -4960,6 +4973,12 @@ def test_grpo_old_logps_come_from_the_rollout_only_when_asked_and_sampled_unfilt
     assert seen[0].logprob_arrays and seen[0].logits_warp is not None
     aligned = build(grad_accum=4)  # old log-probs would be the step's own: the bypass still applies
     assert aligned.rollout_old and aligned.with_old_logps and not build(first_pass_old_logps=True)._first_pass_slots
+    noisy = lambda **kwargs: build(grad_accum=4, rollout_logprobs_as_old=False, sampler_logprobs=True, score_old_logps=True, first_pass_old_logps=True, **kwargs)  # noqa: E501, E731
+    assert noisy().with_old_logps and not noisy()._first_pass_slots and not build(grad_accum=4, rollout_logprobs_as_old=False).with_old_logps  # noqa: E501
+    with pytest.warns(UserWarning, match="correction is off"): assert not noisy(sampling={"top_p": 0.9}).with_old_logps  # nothing to correct  # noqa: E501, E701
+    assert grpo.grpo_stochastic_forward(None, types.SimpleNamespace(neftune_noise_alpha=5.0)) and not grpo.grpo_stochastic_forward(_tiny_model(lora=True), types.SimpleNamespace())  # noqa: E501
+    from unsloth_zoo.mlx.utils import iter_mlx_lora_modules
+    assert (lora := _tiny_model(lora=True)) and [setattr(module, "dropout", types.SimpleNamespace(_p_1=0.9)) for _, module in iter_mlx_lora_modules(lora)] and grpo.grpo_stochastic_forward(lora, types.SimpleNamespace()) and not grpo.grpo_stochastic_forward(lora, types.SimpleNamespace(disable_dropout=True))  # noqa: E501
     evaluate = lambda **kwargs: grpo.create_grpo_eval_plan([{"prompt": "a"}] * 2, DecodingTokenizer(), num_generations=2, batch_size=2, max_seq_length=8, **{"rollout_logprobs_as_old": True, **kwargs})  # noqa: E501, E731
     assert (eligible := evaluate(sampling=grpo.GRPOSampling(max_tokens=3))).rollout_old and eligible.with_old_logps and evaluate(sampling=grpo.GRPOSampling(max_tokens=3, top_p=0.9)).with_old_logps is False  # noqa: E501
     # A sampler KL without the bypass carries the sampler's log-probs in a trailing slot instead.

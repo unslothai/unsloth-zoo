@@ -108,6 +108,7 @@ class GRPOObjective:
     top_entropy_quantile: float = 1.0
     entropy_coef: float = 0.0
     rollout_logps_as_old: bool = False
+    importance_sampling_correction: bool = False
     vllm_importance_sampling_mode: str = "token_truncate"
     vllm_importance_sampling_clip_min: float | None = 0.0
     vllm_importance_sampling_clip_max: float | None = 2.0
@@ -152,10 +153,15 @@ class GRPOObjective:
                 raise ValueError(f"Unsloth MLX GRPO: the importance sampling clip bounds ({low}, {high}) must increase.")
             if low is None and high is None and mode.endswith("_truncate"):
                 raise ValueError(f"Unsloth MLX GRPO: {mode} needs an importance sampling clip bound.")
+            if self.importance_sampling_correction and self.loss_type == "vespo" and not mode.startswith("token_"):
+                raise ValueError(
+                    "Unsloth MLX GRPO: VESPO loss requires vllm_importance_sampling_mode to be 'token_truncate' or "
+                    f"'token_mask', as on CUDA Unsloth. Got: {mode}."
+                )
 
     @property
     def reads_importance_sampling(self):
-        return self.rollout_logps_as_old and self.loss_type == "reinforce"
+        return self.importance_sampling_correction or (self.rollout_logps_as_old and self.loss_type == "reinforce")
 
 
 def _is_conversational_prompt(prompt):
@@ -443,13 +449,16 @@ def grpo_terms(objective, new, advantages, mask, *, old=None, ref=None, sampling
     if objective.importance_sampling_level == "sequence":
         log_ratio = ((log_ratio * mask).sum(-1) / mx.maximum(mask.sum(-1), mx.array(1.0)))[:, None]
     coef_1 = mx.exp(log_ratio)
-    reinforce_weight = None
+    weights = lambda log_ratio: importance_weights(  # noqa: E731
+        log_ratio, mask, objective.vllm_importance_sampling_mode,
+        objective.vllm_importance_sampling_clip_min, objective.vllm_importance_sampling_clip_max,
+    )
+    reinforce_weight = importance = None
     if bypass and objective.loss_type == "reinforce":
-        reinforce_weight = importance_weights(
-            mx.stop_gradient(new) - old, mask, objective.vllm_importance_sampling_mode,
-            objective.vllm_importance_sampling_clip_min, objective.vllm_importance_sampling_clip_max,
-        )
-    per_token = policy_term(objective, new, coef_1, token_log_ratio, advantages, mask, reinforce_weight)
+        reinforce_weight = weights(mx.stop_gradient(new) - old)
+    elif objective.importance_sampling_correction and sampling is not None and not bypass:
+        importance = weights((mx.stop_gradient(new) if old is None else old) - sampling)
+    per_token = policy_term(objective, new, coef_1, token_log_ratio, advantages, mask, reinforce_weight, importance)
     if entropy_mask is not None:
         per_token = per_token * entropy_mask
     if objective.beta != 0.0:
@@ -1780,7 +1789,7 @@ def create_grpo_batch_plan(
     shuffle=True, seed=None, num_batches=None, num_epochs=None, processor=None, model_config=None,
     group_by_length=False, skip_zero_advantage=False, sample_weighting=None, prefix_grouping=False,
     first_pass_old_logps=False,
-    rollout_logprobs_as_old=False, sampler_logprobs=False,
+    rollout_logprobs_as_old=False, sampler_logprobs=False, score_old_logps=False,
 ):
     """Encode prompts once; TRL RepeatSampler schedule; batch_size counts completions;
     group_by_length sorts rows by length within each optimizer step; skip_zero_advantage puts
@@ -1805,11 +1814,13 @@ def create_grpo_batch_plan(
             "with no top-k, top-p, min-p or repetition penalty; pi_old is the trainer's own instead.",
             stacklevel=2,
         )
-    # Bypass batches take pi_old from the rollout whatever the schedule, as CUDA Unsloth.
-    with_old_logps = grad_accum % repeats != 0 or rollout_old
+    sampler_logps = _sampler_logps(sampler_logprobs, rollout_old, sampling, score_temperature, processor)
+    score_old_logps = score_old_logps and sampler_logps  # only where the correction it serves is on
+    # Bypass batches take pi_old from the rollout whatever the schedule, as CUDA Unsloth; score_old_logps scores it apart.
+    with_old_logps = grad_accum % repeats != 0 or rollout_old or score_old_logps
     # Accumulation windows restart with generations (at the start, a resume, each epoch), so a generation opens a
     # multiple of gcd(repeats, grad_accum) micro-steps into its window, and that many of its micro-steps precede an update.
-    first_pass = math.gcd(repeats, grad_accum) if first_pass_old_logps and with_old_logps and not rollout_old else 0
+    first_pass = math.gcd(repeats, grad_accum) if first_pass_old_logps and with_old_logps and not (rollout_old or score_old_logps) else 0
     order = _RepeatSamplerOrder(len(prompt_ids), _normalize_seed(seed), shuffle)
 
     def batches_for_epoch(epoch):
@@ -1842,7 +1853,7 @@ def create_grpo_batch_plan(
         group_by_length=group_by_length, layout_block=math.gcd(steps_per_generation, grad_accum),
         skip_zero_advantage=skip_zero_advantage, sample_weighting=sample_weighting, media_signatures=signatures,
         prefix_grouping=prefix_grouping, first_pass_slots=first_pass,
-        sampler_logps=_sampler_logps(sampler_logprobs, rollout_old, sampling, score_temperature, processor),
+        sampler_logps=sampler_logps,
     )
 
 
@@ -1856,8 +1867,8 @@ def _sampler_logps(requested, rollout_old, sampling, score_temperature, processo
     if warn:
         warnings.warn(
             "Unsloth MLX GRPO: the sampler's own log-probs need tokenizer-only rollouts sampled at the scoring "
-            "temperature with no top-k, top-p, min-p or repetition penalty; the sampler KL compares the policy with "
-            "pi_old instead, or with itself where no old log-probs are scored.",
+            "temperature with no top-k, top-p, min-p or repetition penalty; importance sampling correction is off, "
+            "and the sampler KL compares the policy with pi_old, or with itself where no old log-probs are scored.",
             stacklevel=3,
         )
     return False
@@ -1927,8 +1938,8 @@ def grpo_sampling(config):
     )
 
 
-def grpo_objective(config, *, rollout_logps_as_old=False):
-    """rollout_logps_as_old is the batch plan's decision, not the config's request."""
+def grpo_objective(config, *, rollout_logps_as_old=False, importance_sampling=False):
+    """rollout_logps_as_old and importance_sampling are the batch plan's decisions, not the config's requests."""
     # TRL scores at the configured temperature whatever generation_kwargs sample at.
     objective = GRPOObjective(
         loss_type=config.loss_type, beta=float(config.beta), epsilon=config.epsilon,
@@ -1939,7 +1950,7 @@ def grpo_objective(config, *, rollout_logps_as_old=False):
         sampler_kl_coef=float(config.unsloth_sampler_kl_coef or 0.0),
         sampler_kl_estimator=config.unsloth_sampler_kl_estimator or "k1",
         top_entropy_quantile=float(config.top_entropy_quantile), entropy_coef=float(config.entropy_coef or 0.0),
-        rollout_logps_as_old=rollout_logps_as_old,
+        rollout_logps_as_old=rollout_logps_as_old, importance_sampling_correction=importance_sampling,
     )
     if objective.reads_importance_sampling:  # a run that reads no weight never parses their settings
         objective = dataclasses.replace(objective, **grpo_importance_sampling(config))
@@ -2049,6 +2060,18 @@ _PREFIX_VLM_HINT = (
 _PREFIX_MODEL_TYPES = ("llama", "qwen2", "qwen3")
 # mlx-vlm stacks whose caches the shared-prompt forward covers: qwen3_5's linear attention, gemma4's windows, K/V.
 _PREFIX_VLM_MODEL_TYPES = ("qwen3_5", "gemma4")
+
+
+def grpo_stochastic_forward(model, config):
+    """Whether a training forward draws noise: active LoRA dropout or NEFTune."""
+    from . import utils
+
+    if float(getattr(config, "neftune_noise_alpha", 0.0) or 0.0) > 0:
+        return True
+    return not getattr(config, "disable_dropout", False) and any(
+        utils._get_mlx_dropout_probability(getattr(module, "dropout", None)) > 0
+        for _, module in utils.iter_mlx_lora_modules(model)
+    )
 
 
 def grpo_prefix_problem(model, scorer, max_seq_length, *, dropout_disabled=False):
