@@ -14,9 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""A chat-template marker typed inside message text ("<|im_start|>" in a user message, "<|turn>user"
-quoted by a tool output) tokenizes to the real special id. train_on_responses_only must not treat it as
-a turn boundary, and must keep its labels unchanged for every row without one."""
+"""Chat-template markers typed in message text tokenize to special ids; they must not split turns."""
 
 import re
 
@@ -31,8 +29,6 @@ class _AddedToken:
 
 
 class _Tokenizer:
-    """One id per marker, one id per other character; renders chats with a Python template."""
-
     bos_token_id = eos_token_id = None
     all_special_ids = ()
     chat_template = "python"
@@ -70,7 +66,6 @@ CHATML = dict(
     render = lambda role, content: f"<|im_start|>{role}\n{content}<|im_end|>\n",
     parts = ("<|im_start|>user\n", "<|im_start|>assistant\n"),
 )
-# The reply marker follows the user's text: every real "[/INST]" would look forged, so no check runs.
 MISTRAL = dict(
     markers = ("[INST]", "[/INST]", "</s>"),
     render = lambda role, content: f"[INST] {content}" if role == "user" else f"[/INST] {content}</s>",
@@ -78,7 +73,6 @@ MISTRAL = dict(
 )
 
 
-# Qwen3: "</think>" and "<tool_response>" are added but not special, so they never open a turn.
 QWEN3 = dict(
     markers = ("<|im_start|>", "<|im_end|>"),
     plain = ("<think>", "</think>", "<tool_response>", "</tool_response>"),
@@ -138,8 +132,7 @@ def test_clean_rows_unchanged(family):
 
 
 def test_reply_marker_after_text_keeps_current_labels():
-    # Every real "[/INST]" follows the user's text, so it is never treated as forged: a typed one
-    # still splits the turn as before. "[INST]" follows "</s>" or the row start, so it is checked.
+    # "[/INST]" follows user text, so it is never checked; "[INST]" after " A " is forged and stays in the reply.
     text = "[INST] Q[/INST]x[/INST] A [INST]y</s>"
     assert _trained(MISTRAL, text) == "x A [INST]y</s>"
 
@@ -195,6 +188,5 @@ def test_end_of_turn_quoted_in_closed_tool_result():
 
 
 def test_hand_written_turns_without_closers_keep_plain_matching():
-    # No "<|im_end|>" after the user text: making the opener plain would leave no reply to train.
     text = "<|im_start|>user\nQUESTION\n<|im_start|>assistant\nANSWER<|im_end|>\n"
     assert _trained(CHATML, text) == "ANSWER<|im_end|>\n"

@@ -906,13 +906,7 @@ _FORGED_PROBE_CHATS = (
 )
 
 def _forged_marker_rule(processor, tokenizer, special_ids, added_tokens, candidates, stop_ids):
-    """(openers, anchor ids, filler id) for the forged-marker check in train_on_responses_only.
-
-    An opener qualifies only when it is a special token and no real occurrence of it in rendered
-    probe conversations follows ordinary text; templates that open a turn after text (Mistral's
-    "[/INST]" after the user message) keep their current behaviour. No chat template, no check.
-    Only special tokens anchor a turn: Qwen3's "</think>" and "<tool_response>" are plain added tokens.
-    """
+    """Returns (openers, anchor ids, filler id). Only special tokens anchor a turn; Qwen3's "</think>" is plain."""
     try:
         anchors = set(special_ids)
         openers = {i for i in candidates if i is not None and i in anchors}
@@ -1131,10 +1125,8 @@ def train_on_responses_only(
         if opener in token_ids and closer in token_ids
     ]
 
-    # Message text can hold a marker string ("<|im_start|>" in a user message, "<|turn>user" quoted in a
-    # tool output) that tokenizes to the real special id and would end the reply there. A template opens
-    # a turn at the row start or right after a special token (blanks between allowed), never after
-    # ordinary text and never inside a closed tool result; checked per opener on rendered probes below.
+    # Typed marker text tokenizes to the real special id and would end the reply early. A turn opens
+    # only at row start or after a special token (blanks ok), never after text or inside a closed tool result.
     forged_openers, forged_anchor_ids, forged_filler = _forged_marker_rule(
         processor, tokenizer, special_ids, added_tokens,
         {A_first, Q_first} | ({message_start[0]} if message_start else set()),
@@ -1173,7 +1165,6 @@ def train_on_responses_only(
             for start, limit in zip(starts, starts[1:] + [len(row)]):
                 try: end = row.index(closer, start + 1, limit)
                 except ValueError: continue
-                # A closed tool result is the tool's text: no turn starts or ends inside it.
                 forged.update(i for i in range(start + 1, end) if row[i] in forged_stop_ids)
         return forged
 
@@ -1396,8 +1387,7 @@ def train_on_responses_only(
             # stay fully masked at -100.
             apply_spans = spans[-1:] if last_response_only else spans
             if forged and not apply_spans:
-                # No reply left once markers are made plain: the row is not in the template's own
-                # format (hand-written turns without closers), so it keeps the plain marker matching.
+                # No reply once forged markers are plain (hand-written turns, no closers): keep plain matching.
                 retry = {"input_ids": [list(source_ids)]}
                 if old_labels is not None: retry["labels"] = [list(old_labels)]
                 all_labels.append(_train_on_rows(retry, False)["labels"][0])
