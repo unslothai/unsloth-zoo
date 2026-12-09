@@ -16185,8 +16185,8 @@ def exact_ple_row_reads(model, *, _modules = None):
 
 
 # mlx-vlm's resident sharded n-gram table reads its ids on the host at every lookup to pick shards, and a gather from a
-# whole shard ends the command buffer at MLX's per-buffer input cap. Each head's ids stay in its own run of shards, so
-# a kernel per head picks the row's shard on the GPU through views of the shards' first rows, which alias their buffers.
+# whole shard ends the command buffer at MLX's per-buffer input cap. The shards are packed into runs a kernel can bind
+# at once, which picks each row's run on the GPU through views of the runs' first rows, which alias their buffers.
 _PLE_LANGUAGE = "mlx_vlm.models.qwen4_exp.language"
 _PLE_LOOKUP_CONTRACT = {_PLE_LANGUAGE: {"ShardedEmbedding.__call__": "da51d8f347b76e88",
                                         # Each head's ids are its offset plus a remainder of its size.
@@ -16196,7 +16196,7 @@ _PLE_LOOKUP_TRAINING_CONTRACT = {_PLE_LANGUAGE: {
     "ShardedEmbedding.__call__": "c8c9453d1604423c",
     "ShardedEmbedding.__call__._unsloth_native": _PLE_LOOKUP_CONTRACT[_PLE_LANGUAGE]["ShardedEmbedding.__call__"],
 }}
-_PLE_WINDOW = (31 - 4) // 3  # Metal's 31 buffer slots: three per shard, the ids and the three outputs
+_PLE_WINDOW = (31 - 4) // 3  # Metal's 31 buffer slots: three per run of shards, the ids and the three outputs
 _PLE_LOOKUP_LOCK = RLock()
 _PLE_LOOKUP_CLASSES = {}
 _PLE_LOOKUP_VERDICTS = {}
@@ -16211,6 +16211,7 @@ def _ple_lookup_kernel(window, strided = False, decoded = False):
     last = window - 1
     row_axis = "y" if decoded else "x"
     if decoded:
+        index = "n * HEADS + thread_position_in_grid.z"  # every head in one launch
         outputs = ["values"]
         store = """
             const uint col = thread_position_in_grid.x;
@@ -16218,7 +16219,7 @@ def _ple_lookup_kernel(window, strided = False, decoded = False):
             const uint q = (word >> ((col * BITS) % 32)) & ((1u << BITS) - 1);
             const int64_t group = local * GROUPS + col / GS;
             const T v = q * s[group] + b[group];
-            values[n * DIMS + col] = T(0) + v;
+            values[(n * HEADS + thread_position_in_grid.z) * DIMS + col] = T(0) + v;
         """
     else:
         outputs = ["packed", "scales", "biases"]
@@ -16244,13 +16245,47 @@ def _ple_lookup_kernel(window, strided = False, decoded = False):
         """)
 
 
+def _ple_address(x):
+    return np.frombuffer(memoryview(x), np.uint8).ctypes.data  # refuses a strided array
+
+
 def _ple_bound_rows(a):
     # MLX counts an input's own bytes toward its per-buffer cap, and binds one under eight elements as `constant`,
-    # which the kernel's `device` pointers cannot take. The kernel reads the shard past the view.
+    # which the kernel's `device` pointers cannot take. The kernel reads the run past the view.
     view = a[: max(1, -(-8 // a.shape[-1]))]
     mx.eval(view)
-    address = lambda x: np.frombuffer(memoryview(x), np.uint8).ctypes.data  # refuses a strided array
-    return view if address(a) == address(view) else a
+    return view if _ple_address(a) == _ple_address(view) else a
+
+
+def _ple_packed(arrays):
+    try:
+        start = _ple_address(arrays[0])
+        return all(_ple_address(a) == start + offset for a, offset in zip(arrays, np.cumsum([0] + [a.nbytes for a in arrays[:-1]])))
+    except (BufferError, ValueError):
+        return False
+
+
+def _ple_runs(shards):
+    """The first shard of each run of `shards` packed into at most `_PLE_WINDOW` runs, each field of a run one array its
+    shards view, or None if a run outgrows a Metal buffer. Packing a run at a time holds at most one run's fields twice."""
+    per, limit = -(-len(shards) // _PLE_WINDOW), mx.device_info().get("max_buffer_length", 0)
+    firsts = range(0, len(shards), per)
+    runs = [shards[first : first + per] for first in firsts]
+    if any(sum(shard[name].nbytes for shard in run) > limit for run in runs for name in _PLE_FIELDS):
+        return None
+    for run in runs:
+        for name in _PLE_FIELDS:
+            arrays = [shard[name] for shard in run]
+            if len(run) == 1 or _ple_packed(arrays):
+                continue
+            whole, ends = mx.concatenate(arrays), np.cumsum([0] + [a.shape[0] for a in arrays]).tolist()
+            del arrays
+            for shard, start, end in zip(run, ends, ends[1:]):
+                shard[name] = whole[start:end]
+            mx.eval([shard[name] for shard in run])
+            del whole
+            mx.clear_cache()
+    return list(firsts)
 
 
 def _ple_lookup_plan(ngram, table, bindings):
@@ -16262,16 +16297,16 @@ def _ple_lookup_plan(ngram, table, bindings):
     if offsets[-1] > np.iinfo(np.int32).max or not stock(shards[0]) or shards[0].mode != "affine" or shards[0].get("biases") is None or any(
             layout(shard) != layout(shards[0]) for shard in shards):
         return None
-    starts, sizes = np.asarray(ngram.ngram_heads_offsets), np.asarray(ngram.ngram_heads_vocab_sizes)
-    windows = (np.searchsorted(offsets, np.stack([starts, starts + sizes - 1], axis = 1), side = "right") - 1).tolist()
-    if any(last - first >= _PLE_WINDOW for first, last in windows):
-        return None
     # Binding the views evaluates every shard, so the plan is kept while the table holds the same shards and arrays.
     cached = table.__dict__.get("_unsloth_ple_plan")
     if cached and len(cached[0]) == len(shards) and all(map(operator.is_, cached[0], shards)) and _bindings_intact(cached[1][1]):
         return cached[1]
-    heads = [([(f"O{k}", offset) for k, offset in enumerate(offsets[first : last + 2].tolist())],
-              [_ple_bound_rows(shards[k][name]) for name in _PLE_FIELDS for k in range(first, last + 1)]) for first, last in windows]
+    firsts = _ple_runs(shards)
+    if firsts is None:
+        return None
+    runs = ([(f"O{k}", offset) for k, offset in enumerate(offsets[[*firsts, -1]].tolist())],
+            [_ple_bound_rows(shards[first][name]) for name in _PLE_FIELDS for first in firsts])
+    heads = [runs] * len(ngram.ngram_heads_offsets)
     # A shard or routing array replaced after this plan was built would leave the views reading the old one.
     plan = heads, [*bindings, *((ngram, name, ngram[name]) for name in ("ngram_heads_offsets", "ngram_heads_vocab_sizes")),
                    *((shard, name, shard[name]) for shard in shards for name in _PLE_FIELDS)], (
@@ -16281,17 +16316,16 @@ def _ple_lookup_plan(ngram, table, bindings):
 
 
 def _ple_lookup_decoded(table, heads, indices, strided):
-    shard, flat = table.shards[0], indices.reshape(-1, indices.shape[-1])
+    shard, flat, (offsets, views) = table.shards[0], indices.reshape(-1, indices.shape[-1]), heads[0]
     words, groups, dtype = shard.weight.shape[-1], shard.scales.shape[-1], shard.scales.dtype
     n, h = flat.shape
     dims = table.dims
-    rows = [_ple_lookup_kernel(len(views) // 3, True, True)(
+    rows = _ple_lookup_kernel(len(views) // 3, True, True)(
         inputs = [flat, *views], template = [("T", dtype), ("WORDS", words), ("GROUPS", groups), ("BITS", shard.bits),
-                    ("GS", shard.group_size), ("DIMS", dims), ("HEADS", h), ("HEAD", head), *offsets],
-        grid = (dims, n, 1), threadgroup = (min(128, dims), 1, 1),
-        output_shapes = [(n, dims)], output_dtypes = [dtype])[0]
-        for head, (offsets, views) in enumerate(heads)]
-    return mx.stack(rows, axis = 1).reshape(*indices.shape, dims)
+                    ("GS", shard.group_size), ("DIMS", dims), ("HEADS", h), *offsets],
+        grid = (dims, n, h), threadgroup = (min(128, dims), 1, 1),
+        output_shapes = [(n * h, dims)], output_dtypes = [dtype])[0]
+    return rows.reshape(*indices.shape, dims)
 
 
 def _ple_lookup(table, heads, indices, strided):

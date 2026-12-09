@@ -2743,7 +2743,7 @@ def test_qwen4_attention_fuses_qkv_and_prep_qk_bit_for_bit(monkeypatch, caplog):
     assert inference._PREP_QK_VERDICTS == warm_qk
 
 
-@pytest.mark.parametrize("parts", [4, 128, 129])  # releases split in 128, where most heads span the nine shards that fit
+@pytest.mark.parametrize("parts", [4, 128, 129])  # releases split in 128; past nine shards they are packed into nine runs
 def test_resident_ple_lookup_reads_the_stock_rows_on_the_gpu_bit_for_bit(qwen4, monkeypatch, parts):
     import numpy as np
     from mlx_vlm.models.cache import make_prompt_cache
@@ -2755,9 +2755,9 @@ def test_resident_ple_lookup_reads_the_stock_rows_on_the_gpu_bit_for_bit(qwen4, 
     table, starts, sizes, lm = ngram.ngram_embedding, np.asarray(ngram.ngram_heads_offsets), np.asarray(ngram.ngram_heads_vocab_sizes), model.language_model
     spans = np.diff(np.searchsorted(table.shard_offsets, np.stack([starts, starts + sizes - 1]), side = "right"), axis = 0)[0] + 1
     assert spans.max() == {4: 2, 128: 9, 129: 10}[parts]
-    fits = spans.max() <= 9
-    # A later head's ids on both sides of a shard edge, the second row past it dequantizing to -0.0.
-    head, edge = next((h, e) for e in table.shard_offsets[1:-1] for h in range(1, len(starts)) if starts[h] < e < starts[h] + sizes[h])
+    per = -(-parts // inference._PLE_WINDOW)
+    # A later head's ids on both sides of a run edge, the second row past it dequantizing to -0.0.
+    head, edge = next((h, e) for e in table.shard_offsets[per:-1:per] for h in range(1, len(starts)) if starts[h] < e < starts[h] + sizes[h])
     shard = table.shards[table.shard_offsets.index(edge)]
     for name in ("scales", "biases"):
         monkeypatch.setitem(shard, name, mx.where(mx.arange(shard[name].shape[0])[:, None] == 1, -0.0, shard[name]))
@@ -2771,28 +2771,38 @@ def test_resident_ple_lookup_reads_the_stock_rows_on_the_gpu_bit_for_bit(qwen4, 
     monkeypatch.setattr(inference, "_ple_lookup", lookups)
     monkeypatch.setattr(inference, "_ple_bound_rows", bound := Mock(wraps = inference._ple_bound_rows))
     with inference.singleton_quantized_decode(model), inference.resident_ple_lookup(model):
-        assert vars(shard).get("_unsloth_singleton_scopes") and all(map(_bits, native, [table(mx.array(rows)), *map(forward, (1, 5, 16))])) and lookups.call_count == 7 * fits
+        assert vars(shard).get("_unsloth_singleton_scopes") and all(map(_bits, native, [table(mx.array(rows)), *map(forward, (1, 5, 16))])) and lookups.call_count == 7
+        # Each run's shards view one array per field, so the table is held once.
+        runs = [table.shards[first : first + per] for first in range(0, parts, per)]
+        assert len(runs) <= inference._PLE_WINDOW and all(inference._ple_packed([s[name] for s in run]) for run in runs for name in inference._PLE_FIELDS)
+        # Fast Verify's lane lookup dequantizes every head's rows, across the run edge, in one launch.
+        with monkeypatch.context() as patch:
+            patch.setattr(inference._VERIFY_STATE, "lane", True, raising = False)
+            patch.setattr(inference, "_PLE_LOOKUP_VERDICTS", {})
+            patch.setattr(inference, "_ple_lookup_kernel", kernels := Mock(wraps = inference._ple_lookup_kernel))
+            assert _bits(table(mx.array(rows[:1])), native[0][:1]) and _bits(table(mx.array(rows[:1])), native[0][:1])
+            assert [call.args[2] for call in kernels.call_args_list] == [True, True] and list(inference._PLE_LOOKUP_VERDICTS.values()) == [True]
         # A shard array or a pinned body replaced after entry takes the stock lookup.
         for owner, name, value in ((shard, "weight", shard["weight"] + 0), (language.ShardedEmbedding, "__call__", functools.wraps(stock := language.ShardedEmbedding.__call__)(lambda *args: stock(*args)))):
             with monkeypatch.context() as patch:
                 patch.setattr(owner, name, value)
-                assert _bits(table(mx.array(rows)), native[0]) and lookups.call_count == 7 * fits
+                assert _bits(table(mx.array(rows)), native[0]) and lookups.call_count == 7
     built = bound.call_count
     for call in (("batch",), ("batch", "speculative")):
         with generation_mode(model, call = call):
             assert _bits(table(mx.array(rows)), native[0])
-    assert bound.call_count == built and (built > 0) == fits
+    assert bound.call_count == built and built > 0
     # A shard, then a shard array, then a routing array, replaced between entries rebuilds the plan.
     with monkeypatch.context() as patch:
         for i, (owner, key, value) in enumerate(((table, "shards", [copy.copy(other) if other is shard else other for other in table.shards]),
                                                  (table.shards[0], "weight", table.shards[0]["weight"] + 0), (ngram, "ngram_heads_offsets", ngram.ngram_heads_offsets + 0))):
             patch.setitem(owner, key, value)
             with inference.resident_ple_lookup(model):
-                assert _bits(table(mx.array(rows)), native[0]) and lookups.call_count == (10 + i) * fits and bound.call_count == (2 + i) * built
+                assert _bits(table(mx.array(rows)), native[0]) and lookups.call_count == (10 + i) and bound.call_count == (2 + i) * built
     with pytest.raises(KeyError), inference.resident_ple_lookup(model):
         with inference.resident_ple_lookup(model):
             pass
-        assert _bits(table(mx.array(rows)), native[0]) and lookups.call_count == 13 * fits
+        assert _bits(table(mx.array(rows)), native[0]) and lookups.call_count == 13
         raise KeyError
     assert type(table) is language.ShardedEmbedding
 
