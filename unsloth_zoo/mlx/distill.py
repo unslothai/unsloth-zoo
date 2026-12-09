@@ -410,6 +410,124 @@ def _assert_vocab_mappings_match(student_tokenizer, teacher_tokenizer):
     return [f"added tokens at ids {differ[:5]}"] if differ else []
 
 
+def _backend(tokenizer):
+    return getattr(tokenizer, "backend_tokenizer", None)
+
+
+def backend_encoded(tokenizer, text):
+    """The fast tokenizer's whole encoding: it keeps the truncation and padding of its last ``tokenizer(...)`` call."""
+    backend = _backend(tokenizer)
+    backend.no_truncation()
+    backend.no_padding()
+    return backend.encode(text, add_special_tokens = False)
+
+
+def _byte_level(backend):
+    return "ByteLevel" in repr(backend.pre_tokenizer) or "ByteLevel" in repr(backend.decoder)
+
+
+def supports_byte_offsets(tokenizer):
+    """TRL's rule: ByteLevel BPE, or byte-fallback BPE whose decoder keeps the leading space (not ``Strip``)."""
+    backend = _backend(tokenizer)
+    if backend is None:
+        return False
+    if _byte_level(backend):
+        return True
+    model = backend.model
+    return type(model).__name__ == "BPE" and bool(getattr(model, "byte_fallback", False)) \
+        and "Strip" not in repr(backend.decoder)
+
+
+def _piece_bytes(piece, byte_level):
+    if piece is None:  # an id the model has beyond its tokenizer, which decodes to nothing
+        return 0
+    if byte_level:
+        return len(piece)
+    if len(piece) == 6 and piece.startswith("<0x") and piece.endswith(">"):
+        return 1
+    return len(piece.replace("\u2581", " ").encode("utf-8"))
+
+
+@functools.lru_cache(maxsize = 1)
+def _byte_level_decoder():
+    bs = list(range(ord("!"), ord("~") + 1)) + list(range(0xA1, 0xAD)) + list(range(0xAE, 0x100))
+    cs, n = bs[:], 0
+    for b in range(256):
+        if b not in bs:
+            bs.append(b)
+            cs.append(256 + n)
+            n += 1
+    return {chr(c): b for b, c in zip(bs, cs)}
+
+
+def _normalize_byte_offsets(offsets, tokens, text_bytes, byte_level):
+    # Port of TRL's normalization: split spans several pieces share, then trim a byte-level piece's leading space.
+    offsets, i = list(offsets), 0
+    while i < len(offsets):
+        j = i + 1
+        while j < len(offsets) and offsets[j] == offsets[i]:
+            j += 1
+        if j - i > 1:
+            start, end = offsets[i]
+            lengths = [_piece_bytes(t, byte_level) for t in tokens[i:j]]
+            if sum(lengths) == end - start:
+                for k, length in enumerate(lengths, start = i):
+                    offsets[k] = (start, start + length)
+                    start += length
+        i = j
+    decoder, out, cursor = _byte_level_decoder(), [], 0
+    for idx, (start, end) in enumerate(offsets):
+        if start == end:
+            out.append((cursor, cursor))
+            continue
+        piece_len = None
+        if byte_level and all(ch in decoder for ch in tokens[idx]):
+            piece = [decoder[ch] for ch in tokens[idx]]
+            if piece and piece[0] == ord(" ") and text_bytes[start:start + 1] != b" ":
+                piece = piece[1:]
+            piece_len = len(piece)
+        following = offsets[idx + 1][0] if idx + 1 < len(offsets) else None
+        if piece_len is not None and (start < cursor or (following is not None and following < end)
+                                      or piece_len == end - start):
+            if max(start, cursor) + piece_len <= end:
+                start = max(start, cursor)
+                end = start + piece_len
+        if start < cursor or end < start:
+            raise ValueError("Unsloth: the tokenizer produced overlapping byte offsets that could not be normalized.")
+        out.append((start, end))
+        cursor = end
+    return out
+
+
+def encode_with_byte_offsets(tokenizer, text):
+    """``(ids, byte offsets)`` of ``text`` without special tokens, as TRL derives them from the fast tokenizer."""
+    enc = backend_encoded(tokenizer, text)
+    table = [0]
+    for ch in text:
+        table.append(table[-1] + len(ch.encode("utf-8")))
+    offsets = [(table[start], table[end]) for start, end in enc.offsets]
+    return enc.ids, _normalize_byte_offsets(offsets, enc.tokens, text.encode("utf-8"), _byte_level(_backend(tokenizer)))
+
+
+def chatml_row(tokenizer, messages, max_length = None, prompt_text = None):
+    """TRL's DataCollatorForChatML on one messages row: ``(ids, prompt length)``. The prompt ends at the first token
+    starting at or past ``messages[:-1]`` rendered with the generation prompt (its token count without byte offsets);
+    rows over ``max_length`` keep their last tokens."""
+    if prompt_text is None:
+        prompt_text = tokenizer.apply_chat_template(messages[:-1], add_generation_prompt = True, tokenize = False)
+    text = tokenizer.apply_chat_template(messages, add_generation_prompt = False, tokenize = False)
+    if supports_byte_offsets(tokenizer):
+        ids, offsets = encode_with_byte_offsets(tokenizer, text)
+        bound = len(prompt_text.encode("utf-8"))
+        cut = next((i for i, (start, _) in enumerate(offsets) if start >= bound), len(ids))
+    else:
+        ids = list(tokenizer.encode(text, add_special_tokens = False))
+        cut = len(tokenizer.encode(prompt_text, add_special_tokens = False))
+    if max_length is not None and len(ids) > max_length:
+        cut, ids = max(0, cut - (len(ids) - max_length)), ids[-max_length:]
+    return [int(t) for t in ids], cut
+
+
 def estimate_distillation_peak_bytes(batch_size, sequence_length, vocab_size,
                                      resident_bytes, chunked = True,
                                      bytes_per_element = 4):
@@ -525,6 +643,7 @@ class GKDSpec(NamedTuple):
     skip_memory_preflight: bool = False
     max_seq_length: int = 512
     seed: int = 0
+    seq_kd: bool = False  # on steps the student does not sample, the teacher writes the completions
 
 
 def gkd_spec(args):
@@ -562,10 +681,31 @@ def _last_supervised_start(labels, start, end):
     return position
 
 
-def make_gkd_on_policy_sampler(model, tokenizer, args, rollout_context = nullcontext):
+def teacher_context(teacher_model, teacher_policy):
+    """model -> context manager yielding the teacher: the adapter-off student under ``teacher_policy``, else the model."""
+    @contextmanager
+    def teacher_of(model):
+        if teacher_policy is None:
+            yield teacher_model
+            return
+        with teacher_policy.activate(model) as teacher:
+            training = [m for m in teacher.modules() if m.training]
+            try:
+                for module in training:
+                    module._set_training_mode(False)
+                yield teacher
+            finally:
+                for module in training:
+                    module._set_training_mode(True)
+
+    return teacher_of
+
+
+def make_gkd_on_policy_sampler(model, tokenizer, args, rollout_context = nullcontext, teacher_of = None):
     """TRL GKDTrainer's on-policy branch: with probability lmbda, a micro-batch's completions are replaced by the
-    student's own, sampled from each row's prompt (the tokens before its last supervised span) as the spec's sampling
-    says, through the first of the tokenizer's EOS ids; the draw is seeded per micro-step. Returns (batch, sampled)."""
+    student's own (else, with seq_kd, by the teacher's), sampled from each row's prompt (the tokens before its last
+    supervised span) as the spec says, through the first of the tokenizer's EOS ids; the draw is seeded per
+    micro-step. Returns (batch, sampled)."""
     import numpy as np
 
     from . import generate as generate_module
@@ -581,7 +721,11 @@ def make_gkd_on_policy_sampler(model, tokenizer, args, rollout_context = nullcon
     fill_id = eos_id if pad_id is None else int(pad_id)
 
     def sample(batch, visit):
-        if np.random.default_rng([seed, int(visit), 0x6B6B64]).random() >= lmbda:
+        if np.random.default_rng([seed, int(visit), 0x6B6B64]).random() < lmbda:
+            writer = nullcontext(model)
+        elif spec.seq_kd and teacher_of is not None:
+            writer = teacher_of(model)
+        else:
             return batch, False
         ids, lengths, labels = batch
         ids, lengths = np.array(ids), np.array(lengths)
@@ -600,7 +744,7 @@ def make_gkd_on_policy_sampler(model, tokenizer, args, rollout_context = nullcon
                     boundary = None  # supervised from its first token: there is no prompt
             if boundary is None:
                 raise ValueError(
-                    "Unsloth: on-policy GKD (gkd_lmbda > 0) samples each row's completion from its prompt, but a "
+                    "Unsloth: GKD's sampled completions (lmbda > 0 or seq_kd) come from each row's prompt, but a "
                     "row has no prompt before its supervised tokens. Use a prompt/completion or conversational "
                     "dataset trained on completions only."
                 )
@@ -616,8 +760,8 @@ def make_gkd_on_policy_sampler(model, tokenizer, args, rollout_context = nullcon
         ]
         completions = {}
         if requests:
-            with rollout_context():
-                results = generate_module.generate_batch(model, tokenizer, requests, defaults=GenerationDefaults(
+            with rollout_context(), writer as writing_model:
+                results = generate_module.generate_batch(writing_model, tokenizer, requests, defaults=GenerationDefaults(
                     stop_token_ids=stop_ids, token_ids_only=True, completion_batch_size=len(requests),
                     logits_warp=_rollout_sampling(sampling, ())[1],
                     prefill_batch_size=min(len(requests), GenerationDefaults.prefill_batch_size),  # mlx-vlm needs <=
@@ -674,7 +818,32 @@ def adapter_off_teacher(model, neftune=(), who="GKD"):
     return policy
 
 
-def load_teacher(model_name_or_path):
+_TEACHER_INIT_IGNORED = ("attn_implementation", "device_map", "low_cpu_mem_usage", "use_cache")
+
+
+def teacher_load_kwargs(init_kwargs = None, revision = None):
+    """mlx_lm.load options for TRL's teacher_model_init_kwargs / teacher_model_revision: revision and dtype map;
+    torch placement options are ignored with a warning; anything else (quantization_config, remote code) refuses."""
+    import warnings
+
+    init_kwargs = dict(init_kwargs or {})
+    revision = init_kwargs.pop("revision", None) or revision
+    dtype = init_kwargs.pop("dtype", init_kwargs.pop("torch_dtype", None))
+    ignored = sorted(key for key in init_kwargs if key in _TEACHER_INIT_IGNORED)
+    unsupported = sorted(set(init_kwargs) - set(ignored) - {"trust_remote_code"})
+    if unsupported or init_kwargs.get("trust_remote_code"):
+        raise ValueError(
+            f"Unsloth MLX: teacher_model_init_kwargs {unsupported or ['trust_remote_code']} have no MLX meaning; "
+            "MLX teachers take revision and dtype, and never run repository code."
+        )
+    if ignored:
+        warnings.warn(f"Unsloth MLX: teacher_model_init_kwargs {ignored} are torch placement options; ignored.", stacklevel=2)
+    if dtype not in (None, "auto", "float16", "bfloat16", "float32"):
+        raise ValueError(f"Unsloth MLX: teacher dtype {dtype!r} must be auto, float16, bfloat16 or float32.")
+    return {"revision": revision, "dtype": None if dtype in (None, "auto") else dtype}
+
+
+def load_teacher(model_name_or_path, revision = None, dtype = None):
     """Load a teacher in eval mode (mlx_lm.load already sets it; explicit so dropout-bearing teachers stay deterministic) and freeze it."""
     from mlx.utils import tree_flatten
     from mlx_lm import load
@@ -692,10 +861,12 @@ def load_teacher(model_name_or_path):
     _ensure_qwen3_5_mtp_norm_sanitize()
     token = _MLX_MODEL_FILE_TRUST.set(False)
     try:
-        path = str(_mlx_download(model_name_or_path))
+        path = str(_mlx_download(model_name_or_path, revision=revision))
         teacher, teacher_tokenizer = load(path, model_config=_mlx_lm_config_backfill(model_name_or_path, path, {}))
     finally:
         _MLX_MODEL_FILE_TRUST.reset(token)
+    if dtype is not None:
+        teacher.set_dtype(getattr(mx, dtype))
     teacher.eval()
     teacher.freeze()
     trainable = tree_flatten(teacher.trainable_parameters())
@@ -737,20 +908,7 @@ def build_gkd_loss_fn(teacher_model, args, vocab_size, batch_size,
         if student_spec is not None and teacher_spec is not None:
             hidden_route = (student_spec, teacher_spec._replace(trainable = False))
 
-    @contextmanager
-    def teacher_of(model):
-        if teacher_policy is None:
-            yield teacher_model
-            return
-        with teacher_policy.activate(model) as teacher:
-            training = [m for m in teacher.modules() if m.training]
-            try:
-                for module in training:
-                    module._set_training_mode(False)
-                yield teacher
-            finally:
-                for module in training:
-                    module._set_training_mode(True)
+    teacher_of = teacher_context(teacher_model, teacher_policy)
 
     def loss_fn(model, batch, lengths, labels=None):
         # Same positions as make_baseline_loss_fn: lengths window AND labels != -100.

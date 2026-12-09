@@ -929,8 +929,12 @@ def test_mlx_training_config_exposes_completion_only_loss():
         MLXTrainingConfig(assistant_only_loss=True)
     ) is True
     assert _text_assistant_only_loss_arg(MLXTrainingConfig()) is False
-    assert [_text_assistant_only_loss_arg(MLXTrainingConfig(assistant_only_loss=True, gkd_lmbda=0.5, teacher_model_name_or_path=teacher))
-            for teacher in (None, "base")] == [True, "after_generation_prompt"]  # only on-policy GKD masks to the prompt
+    from types import SimpleNamespace
+    from unsloth_zoo.mlx.trainer import MLXTrainer
+    configs = [MLXTrainingConfig(assistant_only_loss=True, gkd_lmbda=0.5, teacher_model_name_or_path=teacher)
+               for teacher in (None, "base")]
+    assert [_text_assistant_only_loss_arg(c, MLXTrainer._distillation_spec(SimpleNamespace(args=c))) for c in configs] \
+        == [True, "after_generation_prompt"]  # only on-policy GKD masks to the prompt
 
 
 @pytest.mark.parametrize("value", [True, False, 0, 257, 1.5, "32"])
@@ -1967,6 +1971,19 @@ def test_on_policy_gkd_supervises_only_after_the_last_generation_prompt():
     labels = create_batches(dataset=[row], tokenizer=_AssistantMaskTokenizer(), batch_size=1, max_seq_length=16,
                             assistant_only_loss=ASSISTANT_ONLY_AFTER_GENERATION_PROMPT, completion_only_loss=False)[0][2]
     assert labels.tolist() == [[-100] * 7 + [5, 6]]  # as TRL's GKD collator, which renders messages[:-1] as the prompt
+
+
+def test_an_answer_that_merges_into_the_generation_prompt_is_still_found():
+    from unsloth_zoo.mlx.utils import ASSISTANT_ONLY_AFTER_GENERATION_PROMPT, create_batches
+
+    class Merging(_AssistantMaskTokenizer):  # the prompt ends in 19, which becomes 20 before an answer
+        def apply_chat_template(self, *args, add_generation_prompt=False, **kwargs):
+            return super().apply_chat_template(*args, **kwargs) + [19] if add_generation_prompt else super().apply_chat_template(*args, **kwargs)
+
+    turns = [{"role": r, "content": c} for r, c in (("user", "1"), ("assistant", "2"), ("user", "4"), ("assistant", "5 6"))]
+    labels = create_batches(dataset=[{"messages": turns}], tokenizer=Merging(), batch_size=1, max_seq_length=16,
+                            assistant_only_loss=ASSISTANT_ONLY_AFTER_GENERATION_PROMPT, completion_only_loss=False)[0][2]
+    assert labels.tolist() == [[-100] * 7 + [5, 6]]
 
 
 @pytest.mark.parametrize(

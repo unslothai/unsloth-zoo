@@ -3,6 +3,8 @@
 
 """Preflight figures: Qwen2.5-0.5B student, 3B teacher, vocab 151936, 16 GB Mac."""
 
+import types
+
 import pytest
 
 GB = 1024 ** 3
@@ -116,7 +118,7 @@ def test_non_positive_or_non_finite_temperature_rejected(temperature):
         _distill().validate_gkd_config(0.5, temperature, 0.0)
 
 
-@pytest.mark.parametrize("options", [{"lmbda": 0.5}, {"gkd_lmbda": 0.5, "teacher_model_name_or_path": "base"}])
+@pytest.mark.parametrize("options", [{"lmbda": 0.5}, {"gkd_lmbda": 0.5, "teacher_model_name_or_path": "base"}, {"lmbda": 0, "seq_kd": True}])
 def test_on_policy_gkd_refuses_masks_that_split_an_answer(options):
     import types
     from unsloth_zoo.mlx.trainer import train_on_responses_only
@@ -135,7 +137,7 @@ def test_on_policy_gkd_regenerates_each_rows_last_completion(monkeypatch):
 
     prompts, generated, seen, finish, distill = [], [40, 0], {}, types.SimpleNamespace(reason="stop"), _distill()
     def fake(model, tokenizer, requests, defaults):
-        seen.update(defaults=defaults, requests=requests)
+        seen.update(defaults=defaults, requests=requests, model=model)
         assert defaults.prefill_batch_size <= defaults.completion_batch_size  # as mlx-vlm
         return [prompts.append(r.prompt_token_ids) or types.SimpleNamespace(
             token_ids=list(generated), finish_reason=finish.reason, stop_token_id=7 if finish.reason == "stop" else None)
@@ -173,6 +175,12 @@ def test_on_policy_gkd_regenerates_each_rows_last_completion(monkeypatch):
     distill.make_gkd_on_policy_sampler(None, tokenizer, spec._replace(sampling=GRPOSampling(max_tokens=4, top_p=0.9)))(row, 0)
     assert seen["requests"][0].logits_processors is None and seen["defaults"].logits_warp is not None and seen["requests"][0].max_tokens == 4
     assert distill.gkd_spec(types.SimpleNamespace(gkd_lmbda=0.0, gkd_max_new_tokens=0)).lmbda == 0  # never samples
+    # seq_kd: steps the student does not sample are written by the teacher.
+    teacher_of = lambda model: __import__("contextlib").nullcontext("teacher")  # noqa: E731
+    for lmbda, writer in ((0.0, "teacher"), (1.0, "student")):
+        distill.make_gkd_on_policy_sampler("student", tokenizer, spec._replace(lmbda=lmbda, seq_kd=True), teacher_of=teacher_of)(row, 0)
+        assert seen["model"] == writer
+    assert distill.make_gkd_on_policy_sampler("student", tokenizer, spec._replace(lmbda=0.0))(row, 0)[0] is row
     for no_prompt in (None, ids[:1, :4]):  # trained on whole rows, by offset or by labels
         with pytest.raises(ValueError, match="no prompt"):
             sampler(1.0)((ids[:1, :4], mx.array([[0, 4]]), no_prompt), 0)
@@ -330,3 +338,75 @@ def test_evaluate_reports_gkd_loss_without_perplexity():
     assert loss == pytest.approx(0.2)
     assert ppl is None
     assert "eval_perplexity" not in trainer._last_eval_metrics
+
+
+def test_gkd_trainer_takes_trl_names_and_defaults(monkeypatch):
+    from unsloth_zoo.mlx.trainer import MLXGKDConfig, MLXGKDTrainer, _chatml_rows
+
+    distill = _distill()
+    config = MLXGKDConfig(output_dir="/tmp/gkd", seq_kd=True)
+    assert (config.temperature, config.lmbda, config.beta, config.max_new_tokens, config.disable_dropout) == (0.9, 0.5, 0.5, 128, True)
+    assert (config.max_length, config.learning_rate) == (1024, 2e-5)
+    assert MLXGKDConfig(teacher_model_init_kwargs='\n{"dtype": "bfloat16"}').teacher_model_init_kwargs == {"dtype": "bfloat16"}
+    parse = __import__("transformers").HfArgumentParser(MLXGKDConfig).parse_args_into_dataclasses  # a CLI passes JSON
+    assert parse(["--output_dir", "o", "--teacher_model_init_kwargs", '{"dtype": "bfloat16"}'])[0].teacher_model_init_kwargs == {"dtype": "bfloat16"}
+    padded = {"input_ids": [0, 7, 8, 9], "attention_mask": [0, 1, 1, 1]}
+    one = types.SimpleNamespace(encode=lambda *_, **__: [7])  # the prompt's length counts from the first token seen
+    marked = [{**padded, "completion_mask": [0, 0, 1, 1]}, {**padded, "labels": [-100, -100, 8, 9]}, {**padded, "prompt": "a"}]
+    assert _chatml_rows(marked, one) == [{"input_ids": [7, 8, 9], "labels": [-100, 8, 9]}] * 3 and _chatml_rows([padded], None) == [{"input_ids": [7, 8, 9]}]
+    assert _chatml_rows([{**padded, "assistant_masks": [0, 0, 1, 1]}], None) == [{"input_ids": [7, 8, 9], "assistant_masks": [0, 1, 1]}]
+    masked = [{"input_ids": [7, 8, 9], "completion_mask": [0, 1, 1], "labels": held} for held in (None, [7, 8, -100], [-100, 8, 9], [-100, -100, 9])]
+    for rows in (masked, __import__("datasets").Dataset.from_list(masked)):
+        assert [row["labels"] for row in _chatml_rows(rows, None)] == [[-100, 8, 9]] * 3 + [[-100, -100, 9]]
+    plain = types.SimpleNamespace(encode=lambda text, add_special_tokens: [1] * len(text))  # as mlx-lm's (not callable)
+    assert _chatml_rows([{"input_ids": [7, 8, 9], "prompt": "ab", **held} for held in ({}, {"completion_mask": None}, {"labels": None}, {"labels": [7, 8, -100]})], plain) == [
+        {"input_ids": [7, 8, 9], "labels": [-100, -100, 9]}] * 4  # the boundary from the tokenized prompt, as TRL's collator
+    spec = MLXGKDTrainer._distillation_spec(types.SimpleNamespace(args=config))
+    assert (spec.loss_temperature, spec.sampling.temperature, spec.lmbda, spec.beta, spec.seq_kd) == (1.0, 0.9, 0.5, 0.5, True)
+    for size in (0, -1):  # unchunked, as on the SFT config path
+        unchunked = MLXGKDConfig(output_dir="/tmp/gkd", gkd_chunk_size=size)
+        assert MLXGKDTrainer._distillation_spec(types.SimpleNamespace(args=unchunked)).chunk_size == distill.gkd_spec(unchunked).chunk_size == 0
+    with pytest.raises(ValueError, match="lmbda and beta in"):
+        MLXGKDTrainer._distillation_spec(types.SimpleNamespace(args=MLXGKDConfig(output_dir="/tmp/gkd", lmbda=2.0)))
+    # "ab" alone is one token, but "abcd" encodes as a|bc|d: TRL cuts at the first token starting past the prompt's
+    # bytes (2), where the prompt's token count (1) would supervise "bc".
+    from tokenizers import Tokenizer, decoders, models, pre_tokenizers
+    from transformers import PreTrainedTokenizerFast
+    vocab = {ch: i for i, ch in enumerate(["a", "b", "c", "d", "bc", "ab"])}
+    backend = Tokenizer(models.BPE(vocab, [("b", "c"), ("a", "b")]))
+    backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False)
+    backend.decoder = decoders.ByteLevel()
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend)
+    tokenizer.chat_template = "{% for m in messages %}{{ m['content'] }}{% endfor %}"
+    turn = [{"role": "user", "content": "ab"}, {"role": "assistant", "content": "cd"}]
+    tokenizer("abcd", truncation=True, max_length=1)  # which the backend remembers
+    assert _chatml_rows([{"messages": turn}], tokenizer) == [{"input_ids": [0, 4, 3], "labels": [-100, -100, 3]}]
+    assert _chatml_rows([{"messages": turn, "original_prompt_text": "a"}], tokenizer)[0]["labels"] == [-100, 4, 3]  # TRL's prompt
+    assert _chatml_rows([{"messages": turn}], tokenizer, 2) == [{"input_ids": [4, 3], "labels": [-100, 3]}]
+    shouted = MLXGKDConfig(output_dir="/tmp/gkd", chat_template="{% for m in messages %}{{ m['content'] }}a{% endfor %}")
+    staged = MLXGKDTrainer(__import__("mlx.nn").nn.Module(), tokenizer, [{"messages": turn}], args=shouted, teacher_model=object()).train_dataset
+    assert list(staged) == [{"input_ids": [5, 0, 2, 3, 0], "labels": [-100, -100, 2, 3, 0]}]  # the config's template
+    with pytest.raises(ValueError, match="no MLX meaning"):  # at construction, before a tracker records it
+        MLXGKDTrainer(__import__("mlx.nn").nn.Module(), tokenizer, [{"messages": turn}], args=MLXGKDConfig(teacher_model_init_kwargs={"token": "x"}), teacher_model="t")
+    tokenizer.chat_template = "{% for m in messages %}{{ m['content'] }}{% endfor %}"
+    assert distill.teacher_load_kwargs({"torch_dtype": "bfloat16", "revision": "r"}) == {"revision": "r", "dtype": "bfloat16"}
+    with pytest.warns(UserWarning, match="attn_implementation"):
+        assert distill.teacher_load_kwargs({"attn_implementation": "sdpa"}, "main") == {"revision": "main", "dtype": None}
+    for refused in ({"quantization_config": {}}, {"trust_remote_code": True}, {"dtype": "int8"}):
+        with pytest.raises(ValueError):
+            distill.teacher_load_kwargs(refused)
+
+
+def test_distillation_rows_with_media_are_refused():
+    from unsloth_zoo.mlx.trainer import _chatml_rows
+
+    asked = [{"role": "user", "content": [{"type": "image", "image": "a"}, {"type": "text", "text": "what"}]}]
+    clip = [{"role": "user", "content": [{"type": "audio", "audio": "a"}]}]
+    table = __import__("datasets").Dataset.from_list
+    for row in ({"messages": asked}, {"messages": clip}, {"prompt": asked, "completion": "b"}, {"prompt": "a", "video": "a"},
+                {"input_ids": [1, 2], "labels": [-100, 2], "images": ["a"]}, {"input_ids": [1, 2], "pixel_values": 0}):
+        for data in ([row], table([row])):
+            with pytest.raises(ValueError, match="holds images"):
+                _chatml_rows(data, None)
+    pair = {"prompt": "a", "completion": "b"}
+    assert list(_chatml_rows(table([pair]), None)) == _chatml_rows([pair], None) == [pair]

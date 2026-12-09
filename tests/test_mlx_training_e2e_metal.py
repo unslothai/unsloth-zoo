@@ -5188,7 +5188,8 @@ def _pf_configure(trainer, model, batches, enabled, loss, teacher=None, world_si
     trainer._distributed_initialized, trainer._distributed_world = True, None
     trainer._distributed_rank, trainer._distributed_world_size = (0 if main else 1), world_size
     trainer._distributed_is_main_process = main
-    args = types.SimpleNamespace(padding_free=enabled, teacher_model_name_or_path=teacher, neftune_noise_alpha=neftune)
+    trainer.args = args = types.SimpleNamespace(padding_free=enabled, teacher_model_name_or_path=teacher, neftune_noise_alpha=neftune)
+    trainer.model = model
     return trainer._configure_padding_free(args=args, model=model, batches=batches, loss_fn=loss, is_vlm=vlm,
                                            world_size=world_size, main_print=print if main else lambda *args: None)
 
