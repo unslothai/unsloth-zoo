@@ -40,7 +40,7 @@ PARENT = {"q_proj": "self_attn", "k_proj": "self_attn", "v_proj": "self_attn",
 def _meta_model(model_type, arch, num_layers=2):
     from transformers import CONFIG_MAPPING
     if not hasattr(transformers, arch) or model_type not in CONFIG_MAPPING:
-        pytest.skip(f"{arch} is not in this transformers")
+        pytest.skip(reason=f"{arch} is not in this transformers version, so there is no reference layout to compare against")
     cfg = CONFIG_MAPPING[model_type]()
     text = getattr(cfg, "text_config", None) or cfg
     text.num_hidden_layers = num_layers
@@ -49,11 +49,14 @@ def _meta_model(model_type, arch, num_layers=2):
             setattr(text, attr, list(getattr(text, attr))[:num_layers])
     if hasattr(text, "num_kv_shared_layers"):
         text.num_kv_shared_layers = 0
+    # transformers 4.57 Qwen3-VL rotary reads rope_scaling["mrope_section"] but its default config leaves it None.
+    if model_type.startswith("qwen3_vl") and getattr(text, "rope_scaling", {}) is None:
+        text.rope_scaling = {"rope_type": "default", "mrope_section": [24, 20, 20]}
     try:
         with torch.device("meta"):
             return getattr(transformers, arch)._from_config(cfg)
     except ImportError as exc:  # e.g. Gemma 3n's default vision tower needs timm
-        pytest.skip(f"{arch}: {exc}".strip())
+        pytest.skip(reason=f"{arch} cannot be built here (optional dependency missing): {exc}".strip())
 
 
 def _write_mlx_adapter(path, tensors, scale=2.0):
@@ -201,3 +204,32 @@ def test_unmapped_vlm_family_refuses_with_model_type(tmp_path):
     for model_type in (None, "some_unmapped_vlm"):
         with pytest.raises(ValueError, match=f"model_type={model_type!r}"):
             convert_mlx_dir_to_peft(src, str(tmp_path / f"peft_{model_type}"), model_type=model_type)
+
+
+@pytest.mark.parametrize("model_type,head", [("gemma4", "lm_head"), ("llama4", "language_model.lm_head")])
+def test_vlm_modules_to_save_follow_transformers_paths(tmp_path, model_type, head):
+    tensors = {
+        "language_model.model.layers.0.self_attn.q_proj.lora_a": torch.zeros(8, RANK),
+        "language_model.model.layers.0.self_attn.q_proj.lora_b": torch.zeros(RANK, 8),
+        "language_model.model.embed_tokens.weight": torch.ones(16, 8),
+        "language_model.lm_head.weight": torch.ones(16, 8),
+    }
+    src = str(tmp_path / "mlx")
+    _write_mlx_adapter(src, tensors)
+    with open(os.path.join(src, "adapter_config.json")) as f:
+        cfg = json.load(f)
+    cfg["full_state_modules"] = {
+        "language_model.model.embed_tokens": "modules_to_save",
+        "language_model.lm_head": "modules_to_save",
+    }
+    with open(os.path.join(src, "adapter_config.json"), "w") as f:
+        json.dump(cfg, f)
+    dst = str(tmp_path / "peft")
+    convert_mlx_dir_to_peft(src, dst, model_type=model_type)
+    text = peft_interop._VLM_TEXT_DECODER_PEFT_PREFIX[model_type]
+    with open(os.path.join(dst, "adapter_config.json")) as f:
+        peft_cfg = json.load(f)
+    assert sorted(peft_cfg["modules_to_save"]) == sorted([head, f"{text}embed_tokens"])
+    out = safetensors_torch.load_file(os.path.join(dst, "adapter_model.safetensors"))
+    assert f"base_model.model.{head}.weight" in out
+    assert f"base_model.model.{text}embed_tokens.weight" in out

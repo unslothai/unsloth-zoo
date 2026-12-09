@@ -733,6 +733,9 @@ def _peft_full_state_path(path, model_type=None):
     prefix = _vlm_text_decoder_prefix(model_type)
     if prefix is not None and path.startswith(_MLX_VLM_TEXT_PREFIX):
         return prefix + path[len(_MLX_VLM_TEXT_PREFIX):]
+    # mlx-vlm nests the output head under language_model; these transformers families keep it at the top level.
+    if prefix == "model.language_model." and path.startswith("language_model.lm_head"):
+        return path[len("language_model."):]
     return path
 
 
