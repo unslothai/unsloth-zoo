@@ -6393,6 +6393,11 @@ def _fused_inkling2_softcap_gate(module, gate_up):
     # Eager frames only: compiled frames, JIT tracing, torch modes and torch.func / forward AD keep the stock activation.
     if torch.compiler.is_compiling() or torch.jit.is_tracing() or _autodiff_transform_active() or _sw.torch_mode_active():
         return None
+    from unsloth_zoo.temporary_patches.utils import _in_non_reentrant_checkpoint
+
+    # A mode active only around backward would send the recompute eager, mismatching the fused forward's saved tensors.
+    if _in_non_reentrant_checkpoint() is True:
+        return None
     caps = _inkling2_softcap_caps(module)
     if caps is None:
         return None

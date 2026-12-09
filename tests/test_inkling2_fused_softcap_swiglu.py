@@ -619,3 +619,17 @@ def test_unhashable_callable_override_is_declined(monkeypatch):
     experts, x = _routed_experts(monkeypatch)
     monkeypatch.setattr(Inkling2LoopExperts, "_apply_gate", Gate())
     assert moe_utils._inkling2_softcap_caps(experts) is None
+
+
+def test_non_reentrant_checkpoint_with_backward_only_mode(monkeypatch):
+    from torch.utils.checkpoint import checkpoint
+    from torch.utils.flop_counter import FlopCounterMode
+
+    experts, _ = _routed_experts(monkeypatch)
+    monkeypatch.setattr(sw, "moe_fused_swiglu", lambda gu, *a: gu[..., : gu.shape[-1] // 2] * 1.0)
+    x = torch.randn(37, 96, requires_grad = True)
+    y = checkpoint(lambda t: moe_utils._apply_own_gate(experts, t), x, use_reentrant = False)
+    with FlopCounterMode(display = False):
+        (g,) = torch.autograd.grad(y.sum(), x)
+    (ge,) = torch.autograd.grad(_eager_own_gate(experts, x).sum(), x)
+    assert _bits_equal(g, ge)
