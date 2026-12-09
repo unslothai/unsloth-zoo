@@ -268,7 +268,6 @@ jobs:
       - name: pytest CPU gates (two process lanes)
         id: cpu-gates
         # Under the job's 25: a hung test fails this step, and the next step still prints the lane logs.
-        # 20, not 15: the step peaked at 12.4 min (83% of 15) on 2026-12-08 as the suite grew.
         timeout-minutes: 20
         # Deterministic, CPU-pure, sub-second files executed as a gate.
         # test_mlx_finetune_last_n_layers was born broken in #669 and stayed
