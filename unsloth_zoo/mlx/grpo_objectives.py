@@ -27,6 +27,7 @@ GRPO_LOSS_TYPES = (*CLIPPED_LOSS_TYPES, "cispo", "sapo", "vespo", "reinforce")
 TOKEN_NORMALIZED_LOSS_TYPES = ("dapo", "cispo", "vespo")
 CLIP_METRICS = ("clip_ratio/low_mean", "clip_ratio/high_mean", "clip_ratio/region_mean")
 _FP32_MIN = -3.4028234663852886e38
+IMPORTANCE_SAMPLING_MODES = tuple(f"{level}_{kind}" for level in ("token", "sequence", "geometric") for kind in ("truncate", "mask"))
 
 
 def _scalar(value):
@@ -51,7 +52,23 @@ def vespo_gamma_weights(advantages, log_ratio, mask, objective):
     return mx.stop_gradient(mx.where(mx.isnan(phi) | mx.isinf(phi), _scalar(0.0), phi))
 
 
-def policy_term(objective, new, coef_1, log_ratio, advantages, mask):
+def importance_weights(log_ratio, mask, mode, low, high):
+    """CUDA Unsloth's rollout importance weights: per-token log ratios summed (sequence) or averaged (geometric) over
+    the mask, exp bounded to exp(+-20), then clipped (*_truncate) or zeroed (*_mask) outside [low, high]; no gradient."""
+    log_w = mx.where(mx.isnan(log_ratio), _scalar(0.0), log_ratio * mask)
+    if not mode.startswith("token"):
+        log_w = log_w.sum(-1, keepdims=True)
+        if mode.startswith("geometric"):
+            log_w = log_w / mx.maximum(mask.sum(-1, keepdims=True), _scalar(1.0))
+    weights = mx.exp(mx.clip(log_w, -20.0, 20.0))
+    low = -math.inf if low is None else low
+    high = math.inf if high is None else high
+    if mode.endswith("truncate"):
+        return mx.stop_gradient(mx.clip(weights, low, high))
+    return mx.stop_gradient(mx.where((weights >= low) & (weights <= high), weights, _scalar(0.0)))
+
+
+def policy_term(objective, new, coef_1, log_ratio, advantages, mask, reinforce_weight=None):
     """Per-token policy loss of objective.loss_type; coef_1 is the (token or sequence) importance weight, log_ratio
     its per-token log, advantages [rows, 1]."""
     loss_type = objective.loss_type
@@ -69,7 +86,7 @@ def policy_term(objective, new, coef_1, log_ratio, advantages, mask):
     if loss_type == "vespo":
         return -vespo_gamma_weights(advantages, log_ratio, mask, objective) * advantages * new * mask
     if loss_type == "reinforce":
-        return -advantages * new
+        return -advantages * new if reinforce_weight is None else -reinforce_weight * advantages * new
     raise ValueError(f"Unsloth MLX GRPO: unknown loss_type {loss_type!r}.")
 
 

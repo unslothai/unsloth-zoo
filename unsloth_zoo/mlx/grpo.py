@@ -18,6 +18,7 @@
 patches it on CUDA (unsloth_zoo.rl_replacements.grpo_compute_loss)."""
 
 import copy
+import dataclasses
 import hashlib
 import math
 import os
@@ -35,8 +36,9 @@ from mlx.utils import tree_flatten
 from . import generate as generate_module
 from .generate import GenerationDefaults, GenerationRequest, SamplingParams
 from .grpo_objectives import (
-    CLIP_METRICS, GRPO_LOSS_TYPES, TOKEN_NORMALIZED_LOSS_TYPES, clamp, entropy_terms, loss_metric_names,
-    loss_metric_values, policy_term, reduce_policy_loss, sampler_kl, token_entropies,
+    CLIP_METRICS, GRPO_LOSS_TYPES, IMPORTANCE_SAMPLING_MODES, TOKEN_NORMALIZED_LOSS_TYPES, clamp, entropy_terms,
+    importance_weights, loss_metric_names, loss_metric_values, policy_term, reduce_policy_loss, sampler_kl,
+    token_entropies,
 )
 from .preference import (
     PromptVideo, _VLM_TOKEN_SPAN_KEYS, _chat_template, _make_preference_cce_scorer, _media_inputs, _preference_ids,
@@ -105,6 +107,10 @@ class GRPOObjective:
     sampler_kl_estimator: str = "k1"
     top_entropy_quantile: float = 1.0
     entropy_coef: float = 0.0
+    rollout_logps_as_old: bool = False
+    vllm_importance_sampling_mode: str = "token_truncate"
+    vllm_importance_sampling_clip_min: float | None = 0.0
+    vllm_importance_sampling_clip_max: float | None = 2.0
 
     @property
     def scores_entropy(self):
@@ -136,6 +142,20 @@ class GRPOObjective:
             raise ValueError(
                 f"Unsloth MLX GRPO: top_entropy_quantile must be in [0, 1], not {self.top_entropy_quantile!r}."
             )
+        # Checked only where a weight reads them, as CUDA Unsloth does.
+        if self.reads_importance_sampling:
+            mode, low, high = (self.vllm_importance_sampling_mode, self.vllm_importance_sampling_clip_min,
+                               self.vllm_importance_sampling_clip_max)
+            if mode not in IMPORTANCE_SAMPLING_MODES:
+                raise ValueError(f"Unsloth MLX GRPO: unknown vLLM importance sampling mode {mode!r}.")
+            if low is not None and high is not None and low >= high:
+                raise ValueError(f"Unsloth MLX GRPO: the importance sampling clip bounds ({low}, {high}) must increase.")
+            if low is None and high is None and mode.endswith("_truncate"):
+                raise ValueError(f"Unsloth MLX GRPO: {mode} needs an importance sampling clip bound.")
+
+    @property
+    def reads_importance_sampling(self):
+        return self.rollout_logps_as_old and self.loss_type == "reinforce"
 
 
 def _is_conversational_prompt(prompt):
@@ -417,10 +437,19 @@ def grpo_terms(objective, new, advantages, mask, *, old=None, ref=None, sampling
     ref = None if ref is None else mx.where(keep, ref, zero)
     advantages = advantages[:, None]
     token_log_ratio = log_ratio = new - (mx.stop_gradient(new) if old is None else old)
+    bypass = objective.rollout_logps_as_old and old is not None
+    if bypass:  # pi_theta / pi_rollout can pass float32 exp's range
+        token_log_ratio = log_ratio = clamp(log_ratio, -20.0, 20.0)
     if objective.importance_sampling_level == "sequence":
         log_ratio = ((log_ratio * mask).sum(-1) / mx.maximum(mask.sum(-1), mx.array(1.0)))[:, None]
     coef_1 = mx.exp(log_ratio)
-    per_token = policy_term(objective, new, coef_1, token_log_ratio, advantages, mask)
+    reinforce_weight = None
+    if bypass and objective.loss_type == "reinforce":
+        reinforce_weight = importance_weights(
+            mx.stop_gradient(new) - old, mask, objective.vllm_importance_sampling_mode,
+            objective.vllm_importance_sampling_clip_min, objective.vllm_importance_sampling_clip_max,
+        )
+    per_token = policy_term(objective, new, coef_1, token_log_ratio, advantages, mask, reinforce_weight)
     if entropy_mask is not None:
         per_token = per_token * entropy_mask
     if objective.beta != 0.0:
@@ -1761,10 +1790,19 @@ def create_grpo_batch_plan(
         )
     chunk = batch_size * steps_per_generation // num_generations
     repeats = steps_per_generation * num_iterations
-    with_old_logps = grad_accum % repeats != 0
+    score_temperature = sampling.temperature if score_temperature is None else score_temperature
+    rollout_old = bool(rollout_logprobs_as_old) and _rollout_logps_untruncated(sampling, score_temperature, processor)
+    if rollout_logprobs_as_old and not rollout_old:
+        warnings.warn(
+            "Unsloth MLX GRPO: rollout_logprobs_as_old needs tokenizer-only rollouts sampled at the scoring temperature "
+            "with no top-k, top-p, min-p or repetition penalty; pi_old is the trainer's own instead.",
+            stacklevel=2,
+        )
+    # Bypass batches take pi_old from the rollout whatever the schedule, as CUDA Unsloth.
+    with_old_logps = grad_accum % repeats != 0 or rollout_old
     # Accumulation windows restart with generations (at the start, a resume, each epoch), so a generation opens a
     # multiple of gcd(repeats, grad_accum) micro-steps into its window, and that many of its micro-steps precede an update.
-    first_pass = math.gcd(repeats, grad_accum) if first_pass_old_logps and with_old_logps else 0
+    first_pass = math.gcd(repeats, grad_accum) if first_pass_old_logps and with_old_logps and not rollout_old else 0
     order = _RepeatSamplerOrder(len(prompt_ids), _normalize_seed(seed), shuffle)
 
     def batches_for_epoch(epoch):
@@ -1779,17 +1817,6 @@ def create_grpo_batch_plan(
         batches_for_epoch, num_batches=num_batches, num_epochs=num_epochs,
         grad_accum=grad_accum,
     )
-    score_temperature = sampling.temperature if score_temperature is None else score_temperature
-    with_old_logps = grad_accum % repeats != 0
-    rollout_old = bool(rollout_logprobs_as_old) and with_old_logps
-    filtered = sampling.top_p < 1.0 or bool(sampling.top_k) or bool(sampling.min_p) or sampling.repetition_penalty != 1.0
-    if rollout_old and (processor is not None or filtered or sampling.temperature != score_temperature):
-        warnings.warn(
-            "Unsloth MLX GRPO: rollout_logprobs_as_old needs tokenizer-only rollouts sampled at the scoring temperature "
-            "with no top-k, top-p, min-p or repetition penalty; old log-probs are scored by a forward instead.",
-            stacklevel=2,
-        )
-        rollout_old = False
     if not cycle_length:
         raise ValueError(
             f"Unsloth MLX GRPO: the dataset has {len(prompt_ids)} prompt(s), fewer "
@@ -1812,10 +1839,17 @@ def create_grpo_batch_plan(
 
 
 
+def _rollout_logps_untruncated(sampling, score_temperature, processor):
+    """Whether the MLX engine's rollout log-probs are the sampler's untruncated log_softmax(logits / T)."""
+    filtered = sampling.top_p < 1.0 or bool(sampling.top_k) or bool(sampling.min_p) or sampling.repetition_penalty != 1.0
+    return processor is None and not filtered and sampling.temperature == score_temperature
+
+
 def create_grpo_eval_plan(
     dataset, tokenizer, *, num_generations, batch_size, sampling, max_seq_length,
     score_temperature=None, scale_rewards="group", mask_truncated_completions=False,
     with_reference=False, max_prompt_length=None, seed=None, processor=None, model_config=None, sample_weighting=None,
+    rollout_logprobs_as_old=False,
 ):
     """TRL's eval RepeatSampler order, one generation per batch_size completions (last batch may be short), on its own
     seed stream without advancing num_input_tokens_seen; sample_weighting is training's, so eval_loss scores it."""
@@ -1828,16 +1862,18 @@ def create_grpo_eval_plan(
     order = _RepeatSamplerOrder(len(prompt_ids), seed, True)(0)
     chunk = batch_size // num_generations
     schedule = tuple(tuple(order[start:start + chunk]) for start in range(0, len(order), chunk))
+    score_temperature = sampling.temperature if score_temperature is None else score_temperature
+    # Training's own decision on the same sampling: eval scores the loss training optimizes.
+    rollout_old = bool(rollout_logprobs_as_old) and _rollout_logps_untruncated(sampling, score_temperature, processor)
     return GRPOBatchPlan(
         dataset, tokenizer, prompt_ids, max_tokens, schedule,
         cycle_length=len(schedule), num_generations=num_generations,
         batch_size=batch_size, steps_per_generation=1, num_iterations=1,
-        sampling=sampling,
-        score_temperature=sampling.temperature if score_temperature is None else score_temperature,
+        sampling=sampling, score_temperature=score_temperature,
         scale_rewards=scale_rewards, mask_truncated_completions=mask_truncated_completions,
-        with_old_logps=False, with_reference=with_reference, max_seq_length=max_seq_length,
+        with_old_logps=rollout_old, with_reference=with_reference, max_seq_length=max_seq_length,
         seed=_derived_seed(seed, 1), counts_tokens=False, sample_weighting=sample_weighting,
-        processor=processor, model_config=model_config, vision=vision,
+        processor=processor, model_config=model_config, vision=vision, rollout_old=rollout_old,
     )
 
 _GENERATION_KWARGS = (
@@ -1866,9 +1902,10 @@ def grpo_sampling(config):
     )
 
 
-def grpo_objective(config):
+def grpo_objective(config, *, rollout_logps_as_old=False):
+    """rollout_logps_as_old is the batch plan's decision, not the config's request."""
     # TRL scores at the configured temperature whatever generation_kwargs sample at.
-    return GRPOObjective(
+    objective = GRPOObjective(
         loss_type=config.loss_type, beta=float(config.beta), epsilon=config.epsilon,
         epsilon_high=config.epsilon_high, delta=config.delta,
         importance_sampling_level=config.importance_sampling_level,
@@ -1877,7 +1914,43 @@ def grpo_objective(config):
         sampler_kl_coef=float(config.unsloth_sampler_kl_coef or 0.0),
         sampler_kl_estimator=config.unsloth_sampler_kl_estimator or "k1",
         top_entropy_quantile=float(config.top_entropy_quantile), entropy_coef=float(config.entropy_coef or 0.0),
+        rollout_logps_as_old=rollout_logps_as_old,
     )
+    if objective.reads_importance_sampling:  # a run that reads no weight never parses their settings
+        objective = dataclasses.replace(objective, **grpo_importance_sampling(config))
+    if rollout_logps_as_old and objective.delta is None:  # verl's dual clip (clip_ratio_c = 3.0), as CUDA Unsloth
+        objective = dataclasses.replace(objective, delta=3.0)
+    return objective
+
+
+def grpo_importance_sampling(config):
+    """CUDA Unsloth's importance-sampling mode and clip bounds: TRL's cap bounds (0, cap) when clip_max is unset;
+    UNSLOTH_GRPO_VLLM_IS_MODE and UNSLOTH_GRPO_VLLM_IS_CLIP ("lower_upper", either side empty) override."""
+    mode = (os.environ.get("UNSLOTH_GRPO_VLLM_IS_MODE", "") or getattr(config, "vllm_importance_sampling_mode", None)
+            or "token_truncate")
+    low = getattr(config, "vllm_importance_sampling_clip_min", None)
+    high = getattr(config, "vllm_importance_sampling_clip_max", None)
+    cap = getattr(config, "vllm_importance_sampling_cap", 2.0)
+    if high is None and cap is not None:
+        low, high = 0.0, cap
+    spec = os.environ.get("UNSLOTH_GRPO_VLLM_IS_CLIP", "")
+    if spec:
+        if "_" not in spec:
+            raise ValueError(
+                f"Unsloth MLX GRPO: UNSLOTH_GRPO_VLLM_IS_CLIP must be 'lower_upper' (either side may be empty, "
+                f"e.g. '_{spec}' for an upper cap), got {spec!r}."
+            )
+        low, _, high = spec.partition("_")
+        low = float(low) if low.strip() else None
+        high = float(high) if high.strip() else None
+        if (low is not None and not 0 <= low < math.inf) or (high is not None and not 0 < high < math.inf):
+            raise ValueError(f"Unsloth MLX GRPO: UNSLOTH_GRPO_VLLM_IS_CLIP needs a finite lower >= 0 and upper > 0, got {spec!r}.")
+        if low is not None and high is not None and low >= high:
+            raise ValueError(f"Unsloth MLX GRPO: UNSLOTH_GRPO_VLLM_IS_CLIP lower bound must be below the upper bound in {spec!r}.")
+    return {
+        "vllm_importance_sampling_mode": mode,
+        "vllm_importance_sampling_clip_min": low, "vllm_importance_sampling_clip_max": high,
+    }
 
 
 _SAPO_VESPO_FIELDS = (
@@ -2120,9 +2193,8 @@ def _resolve_scalerl_options(config):
             stacklevel=4,
         )
         config.zero_variance_exclude = False
-    for name in ("UNSLOTH_GRPO_TRUNCATED_SUPPORT", "UNSLOTH_GRPO_VLLM_IS_MODE"):
-        if os.environ.get(name, "").strip() not in ("", "0"):
-            warnings.warn(f"Unsloth MLX GRPO: {name} is not supported on MLX and is ignored.", stacklevel=4)
+    if os.environ.get("UNSLOTH_GRPO_TRUNCATED_SUPPORT", "").strip() not in ("", "0"):
+        warnings.warn("Unsloth MLX GRPO: UNSLOTH_GRPO_TRUNCATED_SUPPORT is not supported on MLX and is ignored.", stacklevel=4)
 
 
 def _resolve_prefix_grouper(config):

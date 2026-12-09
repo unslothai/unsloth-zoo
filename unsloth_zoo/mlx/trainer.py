@@ -1767,6 +1767,10 @@ class MLXTrainingConfig:
             "loss_aggregation",
             "prefix_grouper",
             "rollout_logprobs_as_old",
+            "vllm_importance_sampling_mode",
+            "vllm_importance_sampling_cap",
+            "vllm_importance_sampling_clip_min",
+            "vllm_importance_sampling_clip_max",
             "sapo_temperature_pos",
             "sapo_temperature_neg",
             "vespo_k_pos",
@@ -1960,6 +1964,11 @@ class MLXGRPOConfig(MLXTrainingConfig):
     # Shared-prompt training forward (CUDA Unsloth's PrefixGrouper); None reads UNSLOTH_GRPO_PREFIX_GROUPER, off if unset.
     prefix_grouper: bool | None = field(default=None, kw_only=True)
     rollout_logprobs_as_old: bool | None = field(default=None, kw_only=True)
+    # Weights under rollout_logprobs_as_old (loss_type="reinforce"); None mode is token_truncate, as CUDA Unsloth.
+    vllm_importance_sampling_mode: str | None = field(default=None, kw_only=True)
+    vllm_importance_sampling_cap: float | None = field(default=2.0, kw_only=True)
+    vllm_importance_sampling_clip_min: float | None = field(default=None, kw_only=True)
+    vllm_importance_sampling_clip_max: float | None = field(default=None, kw_only=True)
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -6383,7 +6392,7 @@ class MLXTrainer:
                     f"loss_type={objective.loss_types[0]})."
                 )
             elif preference_kind == "grpo":
-                objective = grpo_objective(args)
+                objective = grpo_objective(args, rollout_logps_as_old=batches.rollout_old)
                 if _reference is None:
                     _reference = self._build_reference(model, resume_provenance=None)
                 reference_policy, provenance = _reference
@@ -7275,6 +7284,7 @@ class MLXTrainer:
                             with_reference=self._uses_reference(args),
                             max_prompt_length=args.max_prompt_length, seed=args.seed,
                             sample_weighting=grpo_sample_weighting(args), **self._grpo_vision_options(),
+                            rollout_logprobs_as_old=args.rollout_logprobs_as_old and not self._grpo_vllm,
                         )
                         plan.bind(
                             model, self.reward_funcs, trainer_state=self.state,

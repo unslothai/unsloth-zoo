@@ -355,3 +355,4 @@ def test_grpo_clamps_pass_the_gradient_at_their_bounds_as_torch_does():
     # A sampler log ratio of exactly -20 and +20 keeps k1's gradient, -coef per token.
     sampler = GRPOObjective("dapo", 0.0, sampler_kl_coef=0.1)
     assert grad(sampler, sampling=mx.array([[19.0, -22.0]])) == grad(sampler, sampling=mx.array([[18.0, -21.0]]))
+    assert grad(GRPOObjective("sapo", 0.0, rollout_logps_as_old=True), old=mx.array([[19.0, -2.0]]))[0][0] != 0.0  # bypass ratio -20
