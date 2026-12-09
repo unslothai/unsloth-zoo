@@ -4089,6 +4089,8 @@ def test_grpo_loss_and_metrics_leave_out_truncated_rows():
     assert np.allclose(np.array(completion_logps(Model(), batch, 0.7, True)[1]), -(np.exp(expected) * expected).sum(-1), atol=1e-5)  # noqa: E501
     expected = np.take_along_axis(expected, np.array(batch[:, 1:])[..., None], -1)[..., 0]
     assert np.allclose(np.array(completion_logps(Model(), batch, 0.7)), expected, atol=1e-5)
+    kl = make_grpo_loss_fn(GRPOObjective("dapo", beta=0.0, temperature=0.7, sampler_kl_coef=1.0))  # k1 = -1 a token against the sampler below, not pi_old
+    assert kl(Model(), batch, lengths, normalizers, advantages, mx.array([1, 1]), mx.array(expected, mx.float32), sampling=mx.array(expected, mx.float32) - 1.0)[0].item() == pytest.approx(both[0].item() - 2 * 4 / 5, abs=1e-5)  # noqa: E501
     entropic = make_grpo_loss_fn(GRPOObjective("dapo", beta=0.0, temperature=0.7, entropy_coef=0.1))(Model(), batch, lengths, normalizers, advantages, mx.array([1, 1]))  # noqa: E501
     assert entropic[0].item() == pytest.approx(both[0].item() - 0.1 * entropic[2][-2].item(), abs=1e-6)  # minus coef * metric
 
@@ -4503,7 +4505,7 @@ def test_grpo_shared_prompt_rows_skip_the_processor():
     vars(plan).update(
         _prefix=True, num_generations=2, _prefix_tokr=1.0, _processor=object(), _model_config={"image_token_id": 9},
         batch_size=4, steps_per_generation=1, _anchor=0, _repeats=1, _families=None, _shape_plan=None,
-        _cce_bounds=None, max_seq_length=512, pad_id=0, _inputs=inputs, _features=None,
+        _cce_bounds=None, max_seq_length=512, pad_id=0, _inputs=inputs, _features=None, sampler_logps=False,
     )
     # Two groups of two rows: 70 prompt tokens each, then 3 to 6 completion tokens.
     sequences = [tuple(range(10 + 100 * (row // 2), 80 + 100 * (row // 2))) + (5,) * (3 + row) for row in range(4)]
@@ -4948,7 +4950,7 @@ def test_grpo_old_logps_come_from_the_rollout_only_when_asked_and_sampled_unfilt
     build = lambda sampling={}, **kwargs: grpo.create_grpo_batch_plan(
         [{"prompt": "a" * (index + 1)} for index in range(2)], DecodingTokenizer(), num_generations=2, batch_size=2,
         steps_per_generation=2, num_iterations=2, sampling=grpo.GRPOSampling(max_tokens=3, **sampling), max_seq_length=8,
-        shuffle=False, num_batches=4, rollout_logprobs_as_old=True, **{"grad_accum": 1, **kwargs})
+        shuffle=False, num_batches=4, **{"grad_accum": 1, "rollout_logprobs_as_old": True, **kwargs})
     for case in ({"score_temperature": 0.7}, {"processor": _grpo_vision_processor()}, *({"sampling": dict([filter])} for filter in (("top_k", 1), ("top_p", 0.9), ("min_p", 0.1), ("repetition_penalty", 1.1)))):
         with pytest.warns(UserWarning, match="scoring temperature"): assert build(**case).rollout_old is False  # noqa: E701
     (plan := build()).bind(lambda ids: pytest.fail("scored by a forward"), [lambda completions, **_: [0.0] * len(completions)], trainer_state=types.SimpleNamespace(num_input_tokens_seen=0))  # noqa: E501
@@ -4958,8 +4960,15 @@ def test_grpo_old_logps_come_from_the_rollout_only_when_asked_and_sampled_unfilt
     assert seen[0].logprob_arrays and seen[0].logits_warp is not None
     aligned = build(grad_accum=4)  # old log-probs would be the step's own: the bypass still applies
     assert aligned.rollout_old and aligned.with_old_logps and not build(first_pass_old_logps=True)._first_pass_slots
-    evaluate = lambda **kwargs: grpo.create_grpo_eval_plan([{"prompt": "a"}] * 2, DecodingTokenizer(), num_generations=2, batch_size=2, max_seq_length=8, rollout_logprobs_as_old=True, **kwargs)  # noqa: E501, E731
+    evaluate = lambda **kwargs: grpo.create_grpo_eval_plan([{"prompt": "a"}] * 2, DecodingTokenizer(), num_generations=2, batch_size=2, max_seq_length=8, **{"rollout_logprobs_as_old": True, **kwargs})  # noqa: E501, E731
     assert (eligible := evaluate(sampling=grpo.GRPOSampling(max_tokens=3))).rollout_old and eligible.with_old_logps and evaluate(sampling=grpo.GRPOSampling(max_tokens=3, top_p=0.9)).with_old_logps is False  # noqa: E501
+    # A sampler KL without the bypass carries the sampler's log-probs in a trailing slot instead.
+    (plan := build(grad_accum=4, rollout_logprobs_as_old=False, sampler_logprobs=True)).bind(lambda ids: pytest.fail("scored by a forward"), [lambda completions, **_: [0.0] * len(completions)], trainer_state=types.SimpleNamespace(num_input_tokens_seen=0))  # noqa: E501
+    (_, lengths, *_, old, _, _, _, _, sampling), family = plan[0], plan.batch_family(0)
+    assert old is None and family[-1] == ((2, "sequence-1"), "float32") and seen[-1].logprob_arrays and seen[-1].logits_warp is not None  # noqa: E501
+    assert all(row[start - 1:end - 1] == sampled[:end - start] for row, (start, end) in zip(sampling.tolist(), lengths.tolist()))
+    assert not build(sampler_logprobs=True).sampler_logps and evaluate(rollout_logprobs_as_old=False, sampler_logprobs=True, sampling=grpo.GRPOSampling(max_tokens=3)).sampler_logps  # noqa: E501
+    with pytest.warns(UserWarning, match="sampler KL compares"): assert not build(rollout_logprobs_as_old=False, sampler_logprobs=True, sampling={"top_p": 0.9}).sampler_logps  # noqa: E501, E701
     monkeypatch.setenv("UNSLOTH_GRPO_ROLLOUT_LOGPROBS_AS_OLD", "1")
     assert _grpo_config(tmp_path).rollout_logprobs_as_old and not _grpo_config(tmp_path, rollout_logprobs_as_old=False).rollout_logprobs_as_old
     with pytest.warns(UserWarning, match="off for loss_type='vespo'"):
@@ -5448,7 +5457,7 @@ def test_the_grpo_trainer_trains_logs_and_syncs_as_trl(tmp_path, monkeypatch, ca
                         reward_weights=[2.0], max_completion_length=40,
                         scale_rewards="batch", shuffle_dataset=False, seed=5, top_k=7,
                         generation_kwargs={"temperature": 0.5})
-    args.include_num_input_tokens_seen = True  # the loop's own count must stay off
+    args.include_num_input_tokens_seen, args.unsloth_sampler_kl_coef = True, "0.0"  # zero as the loss reads it: no capture  # the loop's own count must stay off
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         trainer = MLXGRPOTrainer(_tiny_model(lora=model == "lora", tail=model == "full"),
@@ -5488,7 +5497,7 @@ def test_the_grpo_trainer_trains_logs_and_syncs_as_trl(tmp_path, monkeypatch, ca
     assert report.action in ("exact", "bucket") and report.raw_widths == 2  # rungs 32 and 64
     assert logged[0]["reward"] == 2.0 and plans[0]["sampling"].top_k == 7
     # TRL samples at generation_kwargs' temperature but scores at args.temperature.
-    assert (plans[0]["sampling"].temperature, plans[0]["score_temperature"], plans[0]["rollout_logprobs_as_old"]) == (0.5, 1.0, False)  # noqa: E501
+    assert (plans[0]["sampling"].temperature, plans[0]["score_temperature"], plans[0]["rollout_logprobs_as_old"], plans[0]["sampler_logprobs"]) == (0.5, 1.0, False, False)  # noqa: E501
     assert (plans[0]["scale_rewards"], plans[0]["shuffle"], plans[0]["seed"], plans[0]["with_reference"], plans[0]["group_by_length"]) == (  # noqa: E501
         "batch", False, 5, beta != 0, False)  # bnpo keeps its random grouping
 

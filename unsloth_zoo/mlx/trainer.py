@@ -7285,6 +7285,7 @@ class MLXTrainer:
                             max_prompt_length=args.max_prompt_length, seed=args.seed,
                             sample_weighting=grpo_sample_weighting(args), **self._grpo_vision_options(),
                             rollout_logprobs_as_old=args.rollout_logprobs_as_old and not self._grpo_vllm,
+                            sampler_logprobs=grpo_objective(args).sampler_kl_coef != 0.0 and not self._grpo_vllm,
                         )
                         plan.bind(
                             model, self.reward_funcs, trainer_state=self.state,
@@ -10258,7 +10259,7 @@ class MLXGRPOTrainer(MLXTrainer):
                 "differs from the one being trained and GRPO samples on MLX."
             )
         self._grpo_vllm = engine is not None and adapted and shared
-        if self._grpo_vllm and args.unsloth_sampler_kl_coef:
+        if self._grpo_vllm and grpo_objective(args).sampler_kl_coef:
             import warnings
             warnings.warn(
                 "Unsloth MLX GRPO: vLLM's sampling log-probs are not captured, so the sampler KL compares the policy "
@@ -10319,6 +10320,7 @@ class MLXGRPOTrainer(MLXTrainer):
             seed=args.seed, num_batches=num_batches, num_epochs=num_epochs,
             # vLLM rollouts return no MLX log-prob arrays.
             rollout_logprobs_as_old=args.rollout_logprobs_as_old and not self._grpo_vllm,
+            sampler_logprobs=grpo_objective(args).sampler_kl_coef != 0.0 and not self._grpo_vllm,
             **self._grpo_vision_options(), **grpo_layout_options(
                 grpo_objective(args), distributed=getattr(self, "distributed_world_size", 1) > 1,
             ),

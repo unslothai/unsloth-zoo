@@ -508,14 +508,14 @@ def grpo_metric_values(summed, names=GRPO_LOSS_METRICS):
 
 
 def make_grpo_loss_fn(objective, *, scorer=None, report_logps=False, differentiated=True):
-    """GRPO loss over a micro-batch (tokens, lengths, normalizers, advantages, kept, old_logps or (them, whether they are known), ref_logps, cce_indices, sample weights, shared prompt ids); kept zeroes rows TRL masks as truncated; report_logps pairs the stats with the per-token log-probs."""
+    """GRPO loss over a micro-batch (tokens, lengths, normalizers, advantages, kept, old_logps or (them, whether they are known), ref_logps, cce_indices, sample weights, shared prompt ids, the sampler's own log-probs); kept zeroes rows TRL masks as truncated; report_logps pairs the stats with the per-token log-probs."""
     entropy = (objective.entropy_coef != 0.0) if objective.scores_entropy else None
     scorer = None if entropy is not None else scorer  # entropies need the full logits
     logps = grpo_logps(objective.temperature, scorer, differentiated=differentiated, entropy=entropy)
 
     def loss_fn(
         model, batch, lengths, normalizers, advantages, kept, old=None, ref=None, cce_indices=None, weights=None,
-        prefix=None,
+        prefix=None, sampling=None,
     ):
         new, entropies = logps(model, batch, lengths, cce_indices, prefix), None
         if entropy is not None:
@@ -523,7 +523,7 @@ def make_grpo_loss_fn(objective, *, scorer=None, report_logps=False, differentia
         mask = _response_mask(_preference_ids(batch)[:, 1:], lengths) * kept[:, None].astype(mx.float32)
         entropy_mask, bonus = (None, 0.0) if entropies is None else entropy_terms(objective, entropies, mask, weights)
         per_token, kl, coef_1 = grpo_terms(
-            objective, new, advantages, mask, old=old, ref=ref, entropy_mask=entropy_mask,
+            objective, new, advantages, mask, old=old, ref=ref, sampling=sampling, entropy_mask=entropy_mask,
         )
         loss = _reduce(objective, per_token, mask, normalizers, weights) + bonus
         stats = grpo_stats(objective, kl, coef_1, advantages, mask, entropies)
@@ -980,6 +980,7 @@ class _Generation:
     eager: bool = False
     features: list | None = None
     vision_inputs: dict | None = None  # (first row, width) -> that micro-batch's vision inputs
+    sampling: list | None = None  # the rollout's own log-probs, laid out as old ones
 
 
 class GRPOBatchPlan:
@@ -994,7 +995,7 @@ class GRPOBatchPlan:
         with_old_logps, with_reference, max_seq_length, seed, counts_tokens=True,
         processor=None, model_config=None, vision=False, rollout_old=False, group_by_length=False, layout_block=1,
         skip_zero_advantage=False, sample_weighting=None, media_signatures=None, prefix_grouping=False,
-        first_pass_slots=0,
+        first_pass_slots=0, sampler_logps=False,
     ):
         self._dataset = dataset
         self._first_pass_slots = first_pass_slots
@@ -1017,6 +1018,7 @@ class GRPOBatchPlan:
         self.mask_truncated_completions = mask_truncated_completions
         self.with_old_logps = with_old_logps
         self.rollout_old = rollout_old
+        self.sampler_logps = sampler_logps
         self.with_reference = with_reference
         self.max_seq_length = max_seq_length
         self.seed = seed
@@ -1393,8 +1395,8 @@ class GRPOBatchPlan:
         share = rows >= len(requests) and not (native and _length_dependent_ropes(self._model))
         defaults = GenerationDefaults(
             max_tokens=self.sampling.max_tokens, stop_token_ids=(self.eos_id,),
-            logits_warp=_rollout_sampling(self.sampling, (), self.rollout_old)[1], batched_draws=True,
-            logprob_arrays=self.rollout_old,
+            logits_warp=_rollout_sampling(self.sampling, (), self.rollout_old or self.sampler_logps)[1], batched_draws=True,
+            logprob_arrays=self.rollout_old or self.sampler_logps,
             token_ids_only=True,  # completions are decoded once, after the cut
             completion_batch_size=rows, share_prompt_prefill=share,
             # Rows prefilled already start decoding at once; full prompts keep the ordinary prefill width.
@@ -1438,7 +1440,7 @@ class GRPOBatchPlan:
             for result in results
         ]
         completion_ids = [ids for ids, _ in cut]
-        rollout = self._rollout_logps(prompts, results, completion_ids) if self.rollout_old else None
+        rollout = self._rollout_logps(prompts, results, completion_ids) if self.rollout_old or self.sampler_logps else None
         truncated = np.array([flag for _, flag in cut], dtype=bool)
         rows = [read[prompt] for prompt in prompts]
         texts = [self._decode(ids) for ids in completion_ids]
@@ -1534,7 +1536,7 @@ class GRPOBatchPlan:
         old = ref = None
         self._eager_generation = eager
         try:
-            if rollout is not None:
+            if self.rollout_old:
                 old = [rollout[row] for row in order]
             elif self.with_old_logps:
                 old = self._score(
@@ -1558,6 +1560,7 @@ class GRPOBatchPlan:
             advantages=advantages[order], kept=kept[order].astype(np.int32), old=old, ref=ref,
             generation_tokens=int((lengths * kept).sum()), media=media, skipped=skipped,
             weights=None if weights is None else weights[order], eager=eager, features=self._features, vision_inputs=held,
+            sampling=[rollout[row] for row in order] if self.sampler_logps else None,
         )
 
     def _skipped_stats(self, completion_length):
@@ -1613,6 +1616,8 @@ class GRPOBatchPlan:
         )
         if self.sample_weighting is not None:
             family = (*family, ((rows,), "float32"))
+        if self.sampler_logps:
+            family = (*family, held)
         return family if self._families is None else (*family, self._families[index])
 
     def set_shape_plan(self, shape_plan):
@@ -1677,6 +1682,8 @@ class GRPOBatchPlan:
         indices = self._cce_indices(lengths, width)
         weights = generation.weights
         weights = None if weights is None else mx.array(weights[position:position + self.batch_size])
+        if self.sampler_logps:
+            return (*materialized, indices, weights, prefix if self._prefix else None, held(generation.sampling))
         if self._prefix:
             return (*materialized, indices, weights, prefix)
         if weights is not None:
@@ -1773,7 +1780,7 @@ def create_grpo_batch_plan(
     shuffle=True, seed=None, num_batches=None, num_epochs=None, processor=None, model_config=None,
     group_by_length=False, skip_zero_advantage=False, sample_weighting=None, prefix_grouping=False,
     first_pass_old_logps=False,
-    rollout_logprobs_as_old=False,
+    rollout_logprobs_as_old=False, sampler_logprobs=False,
 ):
     """Encode prompts once; TRL RepeatSampler schedule; batch_size counts completions;
     group_by_length sorts rows by length within each optimizer step; skip_zero_advantage puts
@@ -1835,8 +1842,25 @@ def create_grpo_batch_plan(
         group_by_length=group_by_length, layout_block=math.gcd(steps_per_generation, grad_accum),
         skip_zero_advantage=skip_zero_advantage, sample_weighting=sample_weighting, media_signatures=signatures,
         prefix_grouping=prefix_grouping, first_pass_slots=first_pass,
+        sampler_logps=_sampler_logps(sampler_logprobs, rollout_old, sampling, score_temperature, processor),
     )
 
+
+
+def _sampler_logps(requested, rollout_old, sampling, score_temperature, processor, warn=True):
+    """Whether rollouts record the sampler's log-probs apart from pi_old: requested, eligible, and not the bypass's."""
+    if not requested or rollout_old:
+        return False
+    if _rollout_logps_untruncated(sampling, score_temperature, processor):
+        return True
+    if warn:
+        warnings.warn(
+            "Unsloth MLX GRPO: the sampler's own log-probs need tokenizer-only rollouts sampled at the scoring "
+            "temperature with no top-k, top-p, min-p or repetition penalty; the sampler KL compares the policy with "
+            "pi_old instead, or with itself where no old log-probs are scored.",
+            stacklevel=3,
+        )
+    return False
 
 
 def _rollout_logps_untruncated(sampling, score_temperature, processor):
@@ -1849,7 +1873,7 @@ def create_grpo_eval_plan(
     dataset, tokenizer, *, num_generations, batch_size, sampling, max_seq_length,
     score_temperature=None, scale_rewards="group", mask_truncated_completions=False,
     with_reference=False, max_prompt_length=None, seed=None, processor=None, model_config=None, sample_weighting=None,
-    rollout_logprobs_as_old=False,
+    rollout_logprobs_as_old=False, sampler_logprobs=False,
 ):
     """TRL's eval RepeatSampler order, one generation per batch_size completions (last batch may be short), on its own
     seed stream without advancing num_input_tokens_seen; sample_weighting is training's, so eval_loss scores it."""
@@ -1874,6 +1898,7 @@ def create_grpo_eval_plan(
         with_old_logps=rollout_old, with_reference=with_reference, max_seq_length=max_seq_length,
         seed=_derived_seed(seed, 1), counts_tokens=False, sample_weighting=sample_weighting,
         processor=processor, model_config=model_config, vision=vision, rollout_old=rollout_old,
+        sampler_logps=_sampler_logps(sampler_logprobs, rollout_old, sampling, score_temperature, processor, warn=False),
     )
 
 _GENERATION_KWARGS = (
