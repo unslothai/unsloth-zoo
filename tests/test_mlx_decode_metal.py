@@ -2940,30 +2940,34 @@ def test_padded_row_decode_serves_flash_next_through_its_batch_invariant_forward
         assert not gathers
 
 
-def test_checked_lane_operands_refuse_a_bad_specialization(monkeypatch):
+def test_folded_lane_projection_matches_separate_preparation(monkeypatch):
+    if not decode.nax.nax_available():
+        pytest.skip("requires Metal tensor units")
     m = decode.matmul
-    monkeypatch.setattr(m, "_LANE_FUSED_SUMS_VERDICTS", {})
-    launch, calls = m._lane_fused_sums_launch, []
+    monkeypatch.setattr(m, "_LANE_FOLD_VERDICTS", {})
+    launch, calls = m._lane_tensor_launch, []
     bad = (7, 64)
 
-    def corrupt(rows, width, group, dtype):
-        kernel = launch(rows, width, group, dtype)
-        def run(**kwargs):
-            calls.append((rows, group))
-            *sums, xt = kernel(**kwargs)
-            return [*sums, xt[:, ::-1] if (rows, group) == bad else xt]
-        return run
+    def corrupt(M, Ns, K, group_size, *args, fold = False, **kwargs):
+        kernel = launch(M, Ns, K, group_size, *args, fold = fold, **kwargs)
+        def run(**inputs):
+            calls.append((M, group_size))
+            ys = kernel(**inputs)
+            return [y[::-1] for y in ys] if (M, group_size) == bad else ys
+        return run if fold else kernel
 
-    monkeypatch.setattr(m, "_lane_fused_sums_launch", corrupt)
-    for rows, group in ((5, 32), (8, 64), (7, 128), (6, 64), bad):
+    monkeypatch.setattr(m, "_lane_tensor_launch", corrupt)
+    for rows, group in ((5, 32), (8, 64), (6, 128), bad):
         values = mx.random.normal((rows, 1024), key = mx.random.key(753))
         scale = mx.power(2.0, mx.random.randint(-18, 18, values.shape, key = mx.random.key(754)))
         x = (values * scale).astype(mx.bfloat16)
-        stock, parts = m._lane_tensor_inputs(x, group, 8, "bias", None)
+        weights = [mx.quantize(mx.random.normal((n, 1024), key = mx.random.key(n)).astype(mx.bfloat16), group, 8) for n in (64, 96)]
+        stock = m.lane_qmms(x, weights, group, 8)
         with monkeypatch.context() as patch:
             patch.setattr(m, "qwen4_verify_operands", ContextVar("qwen4_operands", default = True))
-            for inputs, expected in ((x, (stock, *parts)), (x[::-1], (stock[:, ::-1], *(s[::-1] for s in parts)))):
-                xt, sums = m._lane_tensor_inputs(inputs, group, 8, "bias", None)
-                for a, b in zip((xt, *sums), expected, strict = True):
-                    _equal(a, b)
-        assert calls.count((rows, group)) == (1 if (rows, group) == bad else 2)
+            for inputs, order in ((x, slice(None)), (x[::-1], slice(None, None, -1))):
+                for got, expected in zip(m.lane_qmms(inputs, weights, group, 8), stock, strict = True):
+                    _equal(got, expected[order])
+            _equal(m.lane_qmm(x, *weights[0], group, 8), stock[0])
+        assert m._LANE_FOLD_VERDICTS[(rows, (64, 96), 1024, group, mx.bfloat16, 1024 // group)] is ((rows, group) != bad)
+        assert calls.count((rows, group)) == (2 if (rows, group) == bad else 3)
