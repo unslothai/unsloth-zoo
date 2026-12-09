@@ -11013,6 +11013,7 @@ _PREP_QK_CONTRACT = {
 }
 _PREP_QK_VERDICTS = {}
 _FUSED_LINEARS_CACHE = "_unsloth_fused_decode_linears"
+_PREP_QK_VERIFY_MIN_ROWS = 3
 _FUSED_LINEARS_VERDICTS = {}
 
 
@@ -12885,15 +12886,20 @@ def _build_exact_verify_class(base, name, *cache_key):
         pair = isinstance(mask, str) and mask == "causal" or isinstance(mask, mx.array) and mask.ndim >= 4
         # A layer `row_invariant_attention` holds attends one-row blocks as its decode steps do.
         invariant, tree = _invariant_attention_held(attention), getattr(_VERIFY_STATE, "tree", None)
+        # A Fast Verify block whose mask the indexer built causal preps its queries and keys as a causal block does.
+        causal_lane = (getattr(_VERIFY_STATE, "lane", False) and isinstance(mask, mx.array) and x.ndim == 3
+                       and x.shape[1] >= _PREP_QK_VERIFY_MIN_ROWS and family.causal_mask is not None
+                       and family.causal_mask(attention, cache, x.shape[1]))
         prep_qk = (tree is None and prep_qk_bindings is not None
-                   and _prep_qk_fits(attention, qwen4_rms_norm, x, mask, cache, position_ids, position_embeddings)
+                   and _prep_qk_fits(attention, qwen4_rms_norm, x, "causal" if causal_lane else mask, cache, position_ids,
+                                     position_embeddings)
                    and _verify_bindings_intact(prep_qk_bindings))
         if (not getattr(_VERIFY_STATE, "serving", False) or x.ndim != 3
                 or x.shape[1] < 2 and not invariant and not prep_qk
                 or x.shape[1] == 2 and not pair or not _verify_bindings_intact(attention_bindings)):
             return base._attention(self, attention, x, mask, cache, position_ids, position_embeddings)
         batch, length, _ = x.shape
-        causal = isinstance(mask, mx.array) and family.causal_mask is not None and family.causal_mask(attention, cache, length)
+        causal = causal_lane or isinstance(mask, mx.array) and family.causal_mask is not None and family.causal_mask(attention, cache, length)
         q_proj_output, keys, values = self._linears((attention.q_proj, attention.k_proj, attention.v_proj), x)
         if tree is not None:
             if position_embeddings is not None or not isinstance(cache.offset, int):
