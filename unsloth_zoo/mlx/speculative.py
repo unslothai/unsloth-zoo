@@ -3727,6 +3727,9 @@ def _build_pinned(wrapper, model, target, lazy, quantize, kwargs):
             else:
                 drafter.sized_trees = True
                 drafter.tree_widths = tuple(range(_MIN_SIZED_TREE, drafter.trained_depth + 2))
+        elif (drafter.fast_verify and isinstance(drafter._draft, _SparseDrafter) and fast_verify_covers(target)
+                and type(language).__call__ is _language_call("qwen4_exp")):
+            drafter.tree_widths = (drafter.trained_depth + 1,)
         if (isinstance(drafter._draft, _MarkovTreeDrafter) and fast_verify_covers(target)
                 and not any(hasattr(module, "switch_mlp") for _, module in target.named_modules())):
             # The block's width verifies at the chain's cost; wider trees cross the next row tile and cost more than they gain.
@@ -3866,7 +3869,8 @@ def _warm_trees(engine: SpeculativeEngine, drafter: ContextDrafter, work: Callab
         # Without tensor units the exact widths can cost more than wider tiled verify.
         drafter.tree_budget = SizedTreeBudget(prior_work, frontier = not tensor_units, settle_each_reply = not tensor_units)
     else:
-        drafter.tree_budget = TreeBudget({n: work(n) for n in widths}, {trained + 1: work(trained + 1)}, trained + 1)
+        chains = range(2, trained + 2) if engine._invariant else (trained + 1,)
+        drafter.tree_budget = TreeBudget({n: work(n) for n in widths}, {n: work(n) for n in chains}, trained + 1)
 
 
 def _warm_draft_depths(drafter: ContextDrafter, prompt: list[int], hidden: mx.array, pending: int,

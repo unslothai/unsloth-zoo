@@ -3255,9 +3255,9 @@ def test_load_warms_a_qwen4_drafters_tree_widths_but_not_sized_trees(qwen4, monk
     drafter._tree = lambda anchor, context, cache, width, scan = None: _crafted_tree(drafter, anchor, list(range(2, 9)), width, context, cache)
     S.warm_speculative_rounds(model)
     assert drafter.sized_trees and drafter.tree_budget is None
-    drafter.sized_trees, drafter.tree_widths = False, (8,)
+    drafter, drafter._tree = monkeypatch.setattr(inference, "predraft_attention", lambda model: 0) or _tree_drafter(model), drafter._tree
     S.warm_speculative_rounds(model)
-    assert list(drafter.tree_budget.tree_work) == [8]
+    assert drafter.tree_widths == (8,) and list(drafter.tree_budget.tree_work) == [8] and list(drafter.tree_budget.chain_work) == list(range(2, 9))
 
 
 def test_qwen4_tree_rounds_keep_the_reply_and_each_committed_paths_history(qwen4, monkeypatch):
