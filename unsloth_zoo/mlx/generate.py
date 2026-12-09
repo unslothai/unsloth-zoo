@@ -189,6 +189,8 @@ class GenerationDefaults:
     logits_warp: Callable[[Any], Any] | None = None
     batched_draws: bool = False
     share_prompt_prefill: bool = False
+    # With logprob_arrays, each recorded log-prob's row's k best entries (GenerationResult.logprob_head).
+    logprob_top_k: int = 0
 
     def __post_init__(self):
         _validate_positive_int(self.max_tokens, "defaults.max_tokens")
@@ -205,6 +207,10 @@ class GenerationDefaults:
             self.completion_batch_size,
             "defaults.completion_batch_size",
         )
+        if not (isinstance(self.logprob_top_k, Integral) and not isinstance(self.logprob_top_k, bool) and self.logprob_top_k == 0):
+            _validate_positive_int(self.logprob_top_k, "defaults.logprob_top_k")
+            if not self.logprob_arrays:
+                raise ValueError("defaults.logprob_top_k needs logprob_arrays.")
         if self.max_kv_size is not None:
             _validate_positive_int(self.max_kv_size, "defaults.max_kv_size")
         if self.prefill_step_size is not None:
@@ -358,6 +364,8 @@ class GenerationResult:
     draft_tokens: int = 0
     accepted_draft_tokens: int = 0
     logprob_array: Any = None
+    # (ids, log-probs), [len(logprob_array), k], in no order; id -1 / -inf where the vocabulary is narrower than k.
+    logprob_head: Any = None
 
 
 def _validate_positive_int(value: Any, name: str):
@@ -2019,7 +2027,8 @@ class _PendingResult:
             cached_token_count=self.cached_token_count,
             draft_tokens=self.draft_tokens,
             accepted_draft_tokens=self.accepted_draft_tokens,
-            logprob_array=_stacked(self.logprob_values),
+            logprob_array=_stacked([value[0] if isinstance(value, tuple) else value for value in self.logprob_values]),
+            logprob_head=_stacked_head(self.logprob_values),
         )
 
 
@@ -2029,6 +2038,12 @@ def _stacked(values):
     import mlx.core as mx
 
     return mx.stack(values)
+
+
+def _stacked_head(values):
+    if not values or not isinstance(values[0], tuple):
+        return None
+    return _stacked([value[1] for value in values]), _stacked([value[2] for value in values])
 
 
 def _encode_prompt(tokenizer, request: GenerationRequest) -> list[int]:
@@ -2378,8 +2393,19 @@ class _TextBatchSession:
         if not live:
             return {}
         picked = mx.stack([response.logprobs[int(response.token)] for response in live])
-        mx.async_eval(picked)
-        return {response.uid: picked[row] for row, response in enumerate(live)}
+        k = self.adapter.defaults.logprob_top_k
+        if not k:
+            mx.async_eval(picked)
+            return {response.uid: picked[row] for row, response in enumerate(live)}
+        rows = mx.stack([response.logprobs for response in live])
+        width = min(k, rows.shape[-1])
+        ids = mx.argpartition(-rows, kth=width - 1, axis=-1)[:, :width].astype(mx.int32)
+        head = mx.take_along_axis(rows, ids, axis=-1)
+        if width < k:
+            ids = mx.concatenate([ids, mx.full((len(live), k - width), -1, mx.int32)], axis=-1)
+            head = mx.concatenate([head, mx.full((len(live), k - width), -mx.inf, head.dtype)], axis=-1)
+        mx.async_eval(picked, ids, head)
+        return {response.uid: (picked[row], ids[row], head[row]) for row, response in enumerate(live)}
 
     def close(self):
         self._progress.clear()

@@ -405,7 +405,7 @@ def test_token_ids_only_rows_skip_text_and_host_reads_and_keep_logprobs_on_devic
         def next_generated(self):
             events = super().next_generated()
             for event in events:
-                event.token, event.logprobs = self.steps, mx.array([-9.0, -0.1, -0.2, -0.3]) * (event.uid - 100)
+                event.token, event.logprobs = self.steps, mx.array([-0.05 if self.steps == event.uid - 100 == 1 else -9.0 - self.steps, -0.1, -0.2, -0.3]) * (event.uid - 100)
                 event.finish_reason = event.finish_reason and finish
             return events
     def rows(**defaults):
@@ -419,8 +419,18 @@ def test_token_ids_only_rows_skip_text_and_host_reads_and_keep_logprobs_on_devic
     monkeypatch.setattr(_CharTokenizer, "detokenizer", property(lambda _: pytest.fail("detokenized")))
     ids_only = rows(token_ids_only=True, logprob_arrays=True)
     for scale, (ids, text) in enumerate(zip(ids_only, plain), 1):  # each row its own log-probs, a stopping id's too
-        assert (ids.token_ids, ids.text, ids.logprobs, len(text.logprobs), ids.logprob_array.tolist()) == (text.token_ids, "", [], 3 - (finish == "stop"), pytest.approx([-0.1 * scale, -0.2 * scale, -0.3 * scale]))  # noqa: E501
+        assert (ids.token_ids, ids.text, ids.logprobs, len(text.logprobs), ids.logprob_array.tolist(), ids.logprob_head) == (text.token_ids, "", [], 3 - (finish == "stop"), pytest.approx([-0.1 * scale, -0.2 * scale, -0.3 * scale]), None)  # noqa: E501
     with pytest.raises(ValueError, match="token_ids_only"): GenerationDefaults(token_ids_only=True, stop_strings=("x",))  # noqa: E701
+    if importlib.import_module("mlx_simulation").mlx_is_simulated():  # the shim leaves argpartition out; a sort is one
+        monkeypatch.setattr(mx, "argpartition", lambda a, kth, axis: mx.argsort(a, axis=axis), raising=False)
+    for k in (2, 6):  # each row's and step's own best k; past the vocabulary, -1 / -inf
+        for scale, (head, row) in enumerate(zip(rows(token_ids_only=True, logprob_arrays=True, logprob_top_k=k), ids_only), 1):
+            ids = [[-1, -1, 0, 1, 2, 3]] * 3 if k == 6 else [[0, 1] if scale == 1 else [1, 2], [1, 2], [1, 2]]
+            values = [{-1: -float("inf"), 0: (-0.05 if step == scale == 1 else -9.0 - step) * scale, 1: -0.1 * scale, 2: -0.2 * scale, 3: -0.3 * scale} for step in (1, 2, 3)]
+            pairs = [sorted(zip(*token)) for token in zip(head.logprob_head[0].tolist(), head.logprob_head[1].tolist())]
+            assert (head.token_ids, head.logprob_array.tolist(), pairs) == (row.token_ids, pytest.approx(row.logprob_array.tolist()), [[(i, pytest.approx(value[i])) for i in step] for step, value in zip(ids, values)])  # each log-prob's own step, a stopping id's too  # noqa: E501
+    with pytest.raises(ValueError, match="needs logprob_arrays"): GenerationDefaults(logprob_top_k=2)  # noqa: E701
+    with pytest.raises(TypeError, match="logprob_top_k"): GenerationDefaults(logprob_top_k=None)  # noqa: E701
 
 
 def test_metal_limit_snapshots_leave_a_held_wired_limit_alone(monkeypatch):
