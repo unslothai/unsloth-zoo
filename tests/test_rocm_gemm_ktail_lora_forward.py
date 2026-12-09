@@ -246,3 +246,18 @@ def test_padded_on_gpu_bf16(force, compiled):
         errs[on] = [_rel(out, ref)] + [_rel(g, w) for g, w in zip(grads, want)]
     for padded, plain in zip(errs[True], errs[False]):
         assert padded <= 2 * plain + 1e-3, errs
+
+
+def test_padded_backward_outside_autocast(force):
+    # fp32 result + params, forward under bf16 autocast, backward outside it: the padded arm trains like the template.
+    torch.manual_seed(0)
+    lora_A, lora_B, x, W, cot = _case(torch.float32, True)
+    grads = {}
+    for on in (False, True):
+        fn = force(on)
+        with torch.autocast("cpu", dtype = torch.bfloat16):
+            out = fn((x @ W.t()).float(), lora_A, lora_B, torch.nn.Identity(), x, 0.5)
+        grads[on] = torch.autograd.grad(out.float(), (x, lora_A.weight, lora_B.weight, lora_B.bias), cot)
+    for a, b in zip(grads[True], grads[False]):
+        assert a.dtype == b.dtype == torch.float32
+        assert _rel(a, b) < 2e-2

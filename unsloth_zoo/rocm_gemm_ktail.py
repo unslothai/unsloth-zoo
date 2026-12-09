@@ -97,6 +97,9 @@ class _LoRAKTail(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad):
         x, A, B, xA = ctx.saved_tensors
+        # Backward runs outside autocast: redo the forward's casts (xA has the compute dtype).
+        dt = xA.dtype
+        grad, x, A, B = grad.to(dt), x.to(dt), A.to(dt), B.to(dt)
         s = ctx.scaling
         need_result, need_x, need_A, need_B = ctx.needs_input_grad[:4]
         d_xA = torch.mm(grad, B).mul_(s)
