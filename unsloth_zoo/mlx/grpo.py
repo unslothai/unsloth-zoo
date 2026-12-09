@@ -508,18 +508,18 @@ def _grpo_images(row):
     return tuple(cell) if isinstance(cell, (list, tuple)) else (cell,)
 
 
-def _grpo_prompt_has_video(row):
+def _grpo_prompt_has_parts(row, part_types=_VIDEO_PART_TYPES):
     prompt = row.get("prompt")
     return _is_conversational_prompt(prompt) and any(
-        isinstance(part, dict) and part.get("type") in _VIDEO_PART_TYPES
-        for message in prompt if isinstance(message.get("content"), list)
+        isinstance(part, dict) and part.get("type") in part_types
+        for message in _normalize_mlx_messages(prompt, is_vlm=True) if isinstance(message.get("content"), list)
         for part in message["content"]
     )
 
 
 def _grpo_videos(row, processor):
     """The prompt's clips, decoded: as CUDA Unsloth's video GRPO, they come from the prompt's video parts."""
-    if not _grpo_prompt_has_video(row):
+    if not _grpo_prompt_has_parts(row):
         return ()
     messages = _normalize_mlx_messages(row["prompt"], is_vlm=True)
     _, videos, video_kwargs = _extract_vlm_media({}, messages, None, size_factor=_vlm_size_factor(processor))
@@ -589,7 +589,7 @@ def _encode_grpo_prompt(tokenizer, row, processor=None, vision=False):
         tokenizer, row, num_images=len(images) if vision else None, processor=processor,
     )
     videos = _grpo_videos(row, processor) if vision else ()
-    if images and videos:
+    if videos and (images or _grpo_prompt_has_parts(row, ("image", "image_url", "input_image"))):
         # Rollouts embed without explicit positions, so the Qwen embedders would encode only the images.
         raise ValueError("Unsloth MLX GRPO: a prompt cannot hold both images and clips yet, as on CUDA.")
     images = (*images, *videos)
@@ -1382,7 +1382,9 @@ class GRPOBatchPlan:
         self._metrics["num_tokens"] = [self._trainer_state.num_input_tokens_seen]
         # TRL's placeholders reach the reward functions: it structures the prompts in place.
         reward_prompts, completions = reward_prompts_and_completions([
-            _trl_multimodal_messages(read[prompt]["prompt"], len(encoded[prompt][2]))
+            _trl_multimodal_messages(
+                read[prompt]["prompt"], sum(not isinstance(item, PromptVideo) for item in encoded[prompt][2]),
+            )
             if encoded and _is_conversational_prompt(read[prompt]["prompt"]) else read[prompt]["prompt"]
             for prompt in prompts
         ], texts)
@@ -1638,7 +1640,7 @@ def _encode_grpo_prompts(
     if vision is None:
         first = dataset[0] if len(dataset) else None
         vision = processor is not None and isinstance(first, Mapping) and (
-            bool({"image", "images"} & set(first)) or _grpo_prompt_has_video(first)
+            bool({"image", "images"} & set(first)) or _grpo_prompt_has_parts(first)
         )
     prompt_ids, max_tokens, signatures = [], [], []
     long_prompts = capped = 0
@@ -1649,7 +1651,7 @@ def _encode_grpo_prompts(
             raise ValueError(
                 f"Unsloth MLX GRPO: dataset row {index} has no prompt column."
             )
-        if processor is not None and not vision and (_grpo_images(row) or _grpo_prompt_has_video(row)):
+        if processor is not None and not vision and (_grpo_images(row) or _grpo_prompt_has_parts(row)):
             raise ValueError(
                 f"Unsloth MLX GRPO: dataset row {index} carries images or clips, but the first row has "
                 "neither an `image` or `images` field nor a video part, which decides whether a dataset "

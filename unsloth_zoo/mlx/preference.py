@@ -22,6 +22,7 @@ import numpy as np
 from unsloth_zoo.mlx.cce.runtime_cce import _apply_softcap, _chunk_matmul, _resolve_chunk_size
 from .utils import (
     _RAW_INPUT_IDS_FOR_LABELS,
+    _VIDEO_PART_TYPES,
     _VLM_POSITION_GENERATING_MODEL_TYPES,
     _VLM_RELOCATABLE_SIDECAR_KEYS,
     _VLM_WIDTH_GENERATED_KEYS,
@@ -831,7 +832,14 @@ def _vision_prompt_images(row, image_size, size_factor=None):
         PromptVideo(frames, rates[i] if len(rates) == len(videos) else None)
         for i, frames in enumerate(videos)
     ))
-    if (filled(row, *_IMAGE_KEYS) and not images) or (filled(row, *_VIDEO_KEYS) and not videos) or (
+    placed_video = any(
+        isinstance(part, dict) and part.get("type") in _VIDEO_PART_TYPES
+        for message in messages if isinstance(message.get("content"), list)
+        for part in message["content"]
+    )
+    if (filled(row, *_IMAGE_KEYS) and not images) or (videos and not placed_video) or (
+        filled(row, *_VIDEO_KEYS) and not videos
+    ) or (
         not media and _row_has_images([row[key] for key in fields])
     ):
         raise ValueError(
