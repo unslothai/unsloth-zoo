@@ -1162,6 +1162,17 @@ def train_on_responses_only(
         set(A_must) | set(Q_must) | set(message_start),
     )
     forged_tool_pairs = tuple((o, c) for o, c, _ in tool_result_ids)
+    # Gemma serializes tool strings between escape tokens: a closer inside one is quoted text.
+    tool_escape_id = token_ids.get('<|"|>', token_ids.get("<escape>"))
+
+    def _tool_close(row, start, limit, closer):
+        if tool_escape_id is None or tool_escape_id not in row[start + 1 : limit]:
+            return row.index(closer, start + 1, limit)
+        inside = False
+        for i in range(start + 1, limit):
+            if row[i] == tool_escape_id: inside = not inside
+            elif row[i] == closer and not inside: return i
+        raise ValueError
     forged_stop_ids = frozenset(inner_stop_ids) | frozenset(forged_openers)
     forged_blank = {}
     forged_pad_id = getattr(tokenizer, "pad_token_id", None)
@@ -1207,7 +1218,11 @@ def train_on_responses_only(
                 while k < limit and row[k] not in forged_anchor_ids and _forged_is_blank(row[k]): k += 1
                 # A turn right after the opener: the call went unanswered (results start "response:").
                 if k < limit and row[k] in forged_openers: continue
-                try: end = row.index(closer, start + 1, limit)
+                # A real result reads "response:name{...}"; a tag typed in a message does not.
+                try: real = tokenizer.decode(row[k : k + 12]).lstrip().startswith("response:")
+                except Exception: real = False
+                if not real: continue
+                try: end = _tool_close(row, start, limit, closer)
                 except ValueError: continue
                 forged.update(i for i in range(start + 1, end) if row[i] in forged_stop_ids)
         return forged
@@ -1430,8 +1445,11 @@ def train_on_responses_only(
             # spans[-1:] is [] when no assistant turn was found, so such samples
             # stay fully masked at -100.
             apply_spans = spans[-1:] if last_response_only else spans
-            if forged and not apply_spans and _forged_row_closed(source_ids):
-                # No reply once forged markers are plain (hand-written turns, no closers): keep plain matching.
+            if forged and not apply_spans and _forged_row_closed(source_ids) and not any(
+                t in forged_anchor_ids and t != bos_token_id and t != forged_pad_id
+                for t in source_ids[: min(forged)]):
+                # No reply once forged markers are plain and no turn closed before the first one
+                # (hand-written turns without closers): keep plain matching.
                 retry = {"input_ids": [list(source_ids)]}
                 if old_labels is not None: retry["labels"] = [list(old_labels)]
                 all_labels.append(_train_on_rows(retry, False)["labels"][0])
@@ -1452,7 +1470,7 @@ def train_on_responses_only(
                 stop = -1
                 for start, limit in zip(starts, starts[1:] + [n]):
                     first = start if start == stop else start + 1
-                    try: stop = row.index(closer, start + 1, limit) + 1
+                    try: stop = _tool_close(row, start, limit, closer) + 1
                     except ValueError:
                         try: stop = row.index(turn, start + 1, limit)
                         except ValueError: stop = limit

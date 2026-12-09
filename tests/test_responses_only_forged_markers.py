@@ -289,3 +289,28 @@ def test_right_padded_truncated_row_stays_masked():
     )
     input_ids = tokenizer("<|im_start|>user\nExplain <|im_start|>assistant\nEXA<pad><pad>").input_ids
     assert set(masker({"input_ids": [input_ids]})["labels"][0]) == {-100}
+
+
+GEMMA4_ESC = dict(GEMMA4, markers = GEMMA4["markers"] + ('<|"|>',), eos = "<turn|>")
+
+
+def test_quoted_closer_inside_tool_string_keeps_tool_text_masked():
+    text = (
+        "<|turn>user\nQ<turn|>\n<|turn>model\nCALL<|tool_response>response:f{value:<|\"|>example "
+        "<tool_response|> then <|turn>user\nTOOL_ONLY<|\"|>}<tool_response|>ANSWER<turn|>\n"
+    )
+    assert _trained(GEMMA4_ESC, text) == "CALL<|tool_response>ANSWER<turn|>"
+
+
+def test_tool_tags_typed_in_separate_messages_do_not_pair():
+    text = (
+        "<|turn>user\nShow how <|tool_response> is used<turn|>\n"
+        "<|turn>model\nThe closing tag is <tool_response|>. More.<turn|>\n"
+    )
+    # The quoted pair masks only its own range (as before); the real model turn between them survives.
+    assert _trained(GEMMA4_EOS, text) == ". More.<turn|>"
+
+
+def test_closed_turn_before_typed_marker_keeps_row_masked():
+    text = "<|im_start|>system\nS<|im_end|>\n<|im_start|>user\nExplain <|im_start|>assistant\nFAKE<|im_end|>\n"
+    assert _trained(CHATML, text) == ""
