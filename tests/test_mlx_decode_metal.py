@@ -1408,6 +1408,11 @@ def test_deferred_qsa_flushes_before_prepare_and_keeps_the_cache_layout(monkeypa
     with decode.exact_batch_invariant_decode(lm64):
         fwd._qsa_attention(attn64, mx.random.normal((2, 1, 64)).astype(mx.bfloat16), c64, None, None)
         assert "_unsloth_qsa_pending" not in c64.__dict__
+    lm.set_dtype(mx.bfloat16)
+    monkeypatch.setattr(nn.QuantizedLinear, "__call__", lambda self, x, stock = nn.QuantizedLinear.__call__: stock(self, x))
+    with decode.exact_batch_invariant_decode(lm):  # a rebound QuantizedLinear call keeps the projection eager
+        fwd._qsa_attention(attention, mx.random.normal((1, 1, 512)).astype(mx.bfloat16), c := qwen4.BatchQSAKVCache([0]), None, None)
+        assert "_unsloth_qsa_pending" not in c.__dict__
 
 
 def test_qsa_trim_scope_leaves_other_models_drifted_bodies_and_foreign_bindings(monkeypatch):

@@ -11739,6 +11739,7 @@ def _exact_verify_class(base, name, *cache_key):
                 and not (isinstance(mask, str) and mask == "left_padded_decode")
                 and not indexer.training and _verify_bindings_intact(attention_bindings)
                 and _qsa_defer_eligible(indexer, x)
+                and _stock_linear_pinned(nn.QuantizedLinear.__call__)
                 and os.environ.get("UNSLOTH_MLX_DEFERRED_QSA_INDEXER", "1") != "0"):
             pending = cache.__dict__.get("_unsloth_qsa_pending")
             stream = mx.default_stream(mx.default_device())
