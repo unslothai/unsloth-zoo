@@ -2585,13 +2585,88 @@ def _fp8_blocks(numel):
 pass
 
 
-def quantize_fp8_blockwise(x):
-    """
-    All Unsloth Zoo code licensed under LGPLv3
-    bf16 / fp16 tensor -> (codes, scales): ceil(n / 128) * 128 float8_e4m3fn codes as uint8 and one fp32
-    scale (block amax / 448) per 128 elements. +Inf / -Inf are kept exactly (codes 0x7F / 0xFF, left out of
-    the amax); a block holding a NaN gets a NaN scale, so it decodes to NaN.
-    """
+_FP8_TRITON_QUANT_ENABLED = os.environ.get("UNSLOTH_ACTIVATION_FP8_TRITON_QUANT", "1") != "0"
+_FP8_TRITON_DEQUANT_ENABLED = os.environ.get("UNSLOTH_ACTIVATION_FP8_TRITON_DEQUANT", "1") != "0"
+_FP8_TRITON_KERNELS = None
+
+
+def _get_fp8_triton_kernels():
+    global _FP8_TRITON_KERNELS
+    if _FP8_TRITON_KERNELS is not None:
+        return _FP8_TRITON_KERNELS
+    try:
+        import triton
+        import triton.language as tl
+    except Exception:
+        _FP8_TRITON_KERNELS = False
+        return False
+
+    @triton.jit
+    def _quantize_fp8_blockwise_kernel(
+        x_ptr, codes_ptr, scales_ptr, numel, n_blocks,
+        TINY_F32: tl.constexpr, FP8_MAX: tl.constexpr,  # fp32 tiny floor / e4m3 max 448.0
+        BLOCK_ROWS: tl.constexpr, BLOCK_COLS: tl.constexpr,  # blocks per program / elements per block (128)
+    ):
+        pid = tl.program_id(0).to(tl.int64)
+        rows = pid * BLOCK_ROWS + tl.arange(0, BLOCK_ROWS).to(tl.int64)
+        row_mask = rows < n_blocks
+        cols = tl.arange(0, BLOCK_COLS).to(tl.int64)
+        offs = rows[:, None] * BLOCK_COLS + cols[None, :]
+        in_mask = offs < numel
+        v = tl.load(x_ptr + offs, mask = in_mask, other = 0.0).to(tl.float32)
+
+        is_nan = v != v
+        is_pos_inf = v == float("inf")
+        is_neg_inf = v == float("-inf")
+        is_inf = is_pos_inf | is_neg_inf
+        has_nan = tl.sum(is_nan.to(tl.int32), axis = 1) > 0
+        abs_fin = tl.where(is_inf | is_nan, 0.0, tl.abs(v))
+        amax = tl.max(abs_fin, axis = 1)
+        scale = tl.maximum(amax * (1.0 / FP8_MAX), TINY_F32)
+        scale = tl.where(has_nan, float("nan"), scale)
+        tl.store(scales_ptr + rows, scale, mask = row_mask)
+
+        q_f = tl.minimum(tl.maximum(tl.div_rn(v, scale[:, None]), -FP8_MAX), FP8_MAX)
+        q_f = tl.where(has_nan[:, None], float("nan"), q_f)
+        # SM89+ hardware RTNE FP8 E4M3FN conversion matches PyTorch CUDA c10::Float8_e4m3fn bit-for-bit.
+        q_u16 = tl.inline_asm_elementwise(
+            asm = "cvt.rn.satfinite.e4m3x2.f32 $0, $1, $1;",
+            constraints = "=h,f",
+            args = [q_f],
+            dtype = tl.uint16,
+            is_pure = True,
+            pack = 1,
+        )
+        q_u8 = (q_u16 & 0xFF).to(tl.uint8)
+        q_u8 = tl.where(is_pos_inf, 0x7F, q_u8)
+        q_u8 = tl.where(is_neg_inf, 0xFF, q_u8)
+        tl.store(codes_ptr + offs, q_u8, mask = row_mask[:, None])
+
+    @triton.jit
+    def _dequantize_fp8_blockwise_kernel(
+        codes_ptr, scales_ptr, out_ptr, numel, n_blocks,
+        BLOCK_ROWS: tl.constexpr, BLOCK_COLS: tl.constexpr,  # blocks per program / elements per block (128)
+    ):
+        pid = tl.program_id(0).to(tl.int64)
+        rows = pid * BLOCK_ROWS + tl.arange(0, BLOCK_ROWS).to(tl.int64)
+        row_mask = rows < n_blocks
+        cols = tl.arange(0, BLOCK_COLS).to(tl.int64)
+        offs = rows[:, None] * BLOCK_COLS + cols[None, :]
+        out_mask = offs < numel
+
+        raw = tl.load(codes_ptr + offs, mask = out_mask, other = 0)
+        sc = tl.load(scales_ptr + rows, mask = row_mask, other = 1.0)
+        val = raw.to(tl.float8e4nv, bitcast = True).to(tl.float32) * sc[:, None]
+        val = tl.where(raw == 0x7F, float("inf"), val)
+        val = tl.where(raw == 0xFF, float("-inf"), val)
+        val = tl.where(sc[:, None] != sc[:, None], float("nan"), val)
+        tl.store(out_ptr + offs, val.to(out_ptr.dtype.element_ty), mask = out_mask)
+
+    _FP8_TRITON_KERNELS = (triton, _quantize_fp8_blockwise_kernel, _dequantize_fp8_blockwise_kernel)
+    return _FP8_TRITON_KERNELS
+
+
+def _quantize_fp8_blockwise_eager(x):
     flat = x.detach().reshape(-1)
     numel = flat.numel()
     blocks = _fp8_blocks(numel)
@@ -2614,14 +2689,40 @@ def quantize_fp8_blockwise(x):
         q = torch.where(values == float("-inf"), _FP8_NEG_INF, q)
         codes[start:end] = q
     return out, scales
+
+
+def quantize_fp8_blockwise(x):
+    """
+    All Unsloth Zoo code licensed under LGPLv3
+    bf16 / fp16 tensor -> (codes, scales): ceil(n / 128) * 128 float8_e4m3fn codes as uint8 and one fp32
+    scale (block amax / 448) per 128 elements. +Inf / -Inf are kept exactly (codes 0x7F / 0xFF, left out of
+    the amax); a block holding a NaN gets a NaN scale, so it decodes to NaN.
+    """
+    if _FP8_TRITON_QUANT_ENABLED and x.is_cuda and not is_hip() and _fp8_device_capable(x.device):
+        kernels = _get_fp8_triton_kernels()
+        if kernels:
+            triton, q_kernel, _ = kernels
+            flat = x.detach().contiguous().reshape(-1)
+            numel = flat.numel()
+            blocks = _fp8_blocks(numel)
+            padded = blocks * _FP8_BLOCK
+            out = torch.empty(padded, dtype = torch.uint8, device = x.device)
+            scales = torch.empty(blocks, dtype = torch.float32, device = x.device)
+            if blocks > 0:
+                BLOCK_ROWS = 8
+                with torch.cuda.device(x.device):
+                    q_kernel[(triton.cdiv(blocks, BLOCK_ROWS),)](
+                        flat, out, scales, numel, blocks,
+                        TINY_F32 = torch.finfo(torch.float32).tiny, FP8_MAX = float(_FP8_MAX),
+                        BLOCK_ROWS = BLOCK_ROWS, BLOCK_COLS = _FP8_BLOCK,
+                        num_warps = 4, enable_fp_fusion = True,
+                    )
+            return out, scales
+    return _quantize_fp8_blockwise_eager(x)
 pass
 
 
-def dequantize_fp8_blockwise(codes, scales, shape, dtype):
-    """
-    All Unsloth Zoo code licensed under LGPLv3
-    Inverse of quantize_fp8_blockwise: a contiguous `dtype` tensor of `shape` on the codes' device.
-    """
+def _dequantize_fp8_blockwise_eager(codes, scales, shape, dtype):
     numel = 1
     for size in shape: numel *= size
     blocks = _fp8_blocks(numel)
@@ -2640,6 +2741,33 @@ def dequantize_fp8_blockwise(codes, scales, shape, dtype):
         values = torch.where(scales[start:end].isnan().unsqueeze(1), float("nan"), values)
         out_blocks[start:end] = values
     return out[:numel].view(shape)
+
+
+def dequantize_fp8_blockwise(codes, scales, shape, dtype):
+    """
+    All Unsloth Zoo code licensed under LGPLv3
+    Inverse of quantize_fp8_blockwise: a contiguous `dtype` tensor of `shape` on the codes' device.
+    """
+    if _FP8_TRITON_DEQUANT_ENABLED and codes.is_cuda and not is_hip() and _fp8_device_capable(codes.device):
+        kernels = _get_fp8_triton_kernels()
+        if kernels:
+            triton, _, dq_kernel = kernels
+            numel = 1
+            for size in shape: numel *= size
+            blocks = _fp8_blocks(numel)
+            codes_flat = codes.contiguous().reshape(-1)
+            scales_dev = scales.to(codes.device, non_blocking = True).contiguous()
+            out = torch.empty(numel, dtype = dtype, device = codes.device)
+            if blocks > 0:
+                BLOCK_ROWS = 8
+                with torch.cuda.device(codes.device):
+                    dq_kernel[(triton.cdiv(blocks, BLOCK_ROWS),)](
+                        codes_flat, scales_dev, out, numel, blocks,
+                        BLOCK_ROWS = BLOCK_ROWS, BLOCK_COLS = _FP8_BLOCK,
+                        num_warps = 4, enable_fp_fusion = True,
+                    )
+            return out.view(shape)
+    return _dequantize_fp8_blockwise_eager(codes, scales, shape, dtype)
 pass
 
 
