@@ -1851,6 +1851,8 @@ class BlockSwap:
                 self._disk_tier = _disk().DiskTier(self._largest_disk_block(), slots = 2)
                 for k in self._prespilled:
                     self.blocks[k].tier = self._disk_tier
+                if self._prespilled and getattr(self, "_host_own", None) is not None:
+                    _publish_host_pending(self._host_walk.pending(-1))
             self._pack()
             # After packing freed the originals, so setup never holds both on the card.
             for b in self.blocks:
@@ -2353,21 +2355,26 @@ class BlockSwap:
         if not getattr(self, "_spill_first", False):
             return
         for k in sorted(self._to_spill):
-            if self._to_disk(k, self.blocks[k], publish = False):
+            b = self.blocks[k]
+            # Encoding assembles a raw copy of the block before its original goes: raw unless that fits now.
+            room = host_offload_budget_bytes() if self._disk_decoders and b.disk_compressible() else None
+            if self._to_disk(k, b, publish = False, encode = room is None or room >= b.nbytes()):
                 self._prespilled.add(k)
         # Published once spilled: per block, a later block's pending would hide the kept blocks still to come.
         if any(self._host_credit[k] for k in self._prespilled if k < len(self._host_credit)):
             _trim_host_heap()
         if getattr(self, "_host_own", None) is not None and getattr(self, "_host_walk", None) is not None:
-            _publish_host_pending(self._host_walk.pending(-1))
+            # The staging ring is still to come: allocated right after this, then the walk alone stays pending.
+            _publish_host_pending(self._host_walk.pending(-1) + self._staging_bytes())
 
-    def _to_disk(self, k, b, publish = True):
+    def _to_disk(self, k, b, publish = True, encode = True):
         """Packing step of a disk-tier block: spill it unless spilled at load, then release it."""
         if not self._on_disk(k):
             return False
         if k in getattr(self, "_prespilled", ()):
             return True
-        dec = self._disk_decoders.get(torch.device(next(iter(b.sizes)))) if self._disk_decoders and b.sizes else None
+        dec = (self._disk_decoders.get(torch.device(next(iter(b.sizes))))
+               if encode and self._disk_decoders and b.sizes else None)
         if b.disk is None:
             b.spill(encode_device = dec.device if dec is not None else None, index = self._ckpt_index)
         elif dec is not None:

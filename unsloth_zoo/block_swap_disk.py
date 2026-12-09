@@ -31,8 +31,7 @@ a fused or transposed tensor) are then spilled. The spill stays the default wher
 read them in place first (a spill would only duplicate the packed blocks). A fetch reads each layer's file span,
 aligned, straight into its staging slot, and the card copies take each tensor from its offset there (GGUF data is
 only 32-byte aligned, so reading tensor by tensor would need a bounce buffer and a second host copy).
-Buffered reads
-(layered filesystems) keep their pages cached while the file fits free RAM twice over.
+Buffered reads (layered filesystems) keep their pages cached while the file fits free RAM twice over.
 UNSLOTH_OFFLOAD_DISK_INPLACE=1 reads in place whenever possible, =buffered the same without O_DIRECT, =0 never.
 """
 

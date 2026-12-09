@@ -297,6 +297,29 @@ def test_plan_disk_registered_keeps_the_byte_sum_plan(monkeypatch, placement):
     assert (len(spill), budget) == (4, 1740)
 
 
+@pytest.mark.parametrize("room, encoded", [(None, [0, 1]), (3 << 20, [0, 1]), (1 << 20, [])])
+def test_prespill_encodes_only_when_the_raw_scratch_fits_and_keeps_the_ring_pending(monkeypatch, room, encoded):
+    """Encoding a pre-spilled block first assembles a raw copy of it while its original is still resident: raw
+    unless host RAM holds that copy now. Until the ring is allocated its bytes stay in this rank's reservation."""
+    from types import SimpleNamespace
+    mib = 1 << 20
+    blocks = [SimpleNamespace(nbytes = lambda: 2 * mib, disk_compressible = lambda: True) for _ in range(2)]
+    calls, published = [], []
+
+    def to_disk(k, b, publish = True, encode = True):
+        calls.append((k, publish, encode))
+        return True
+    stub = SimpleNamespace(_spill_first = True, _to_spill = {0, 1}, blocks = blocks, _disk_decoders = {"cuda": 1},
+                           _to_disk = to_disk, _host_credit = [0, 0], _host_own = 0,
+                           _host_walk = SimpleNamespace(pending = lambda k: 5 * mib), _staging_bytes = lambda: 4 * mib)
+    monkeypatch.setattr(_mod, "host_offload_budget_bytes", lambda: room)
+    monkeypatch.setattr(_mod, "_publish_host_pending", published.append)
+    BlockSwap._prespill(stub)
+    assert stub._prespilled == {0, 1} and all(not publish for _, publish, _ in calls)
+    assert [k for k, _, encode in calls if encode] == encoded
+    assert published == [9 * mib]
+
+
 # GPU -------------------------------------------------------------------------------------------------------------
 
 class _Layer(nn.Module):
