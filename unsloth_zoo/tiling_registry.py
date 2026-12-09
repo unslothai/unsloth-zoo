@@ -514,6 +514,7 @@ class _TileState:
         self.op_ok = False
         self.op_owner = None
         self.op_tensors = None
+        self.float_attrs = ()
 
     def __getstate__(self):
         # Weakrefs do not pickle; an unpickled copy is not registered, so it takes the per-tile route.
@@ -569,8 +570,72 @@ def _engine_contract(contract):
     return None if set(contract) <= {"rows", "rows_flat"} else contract
 
 
+def _float_attrs(module):
+    """(path, name, key) of each float attribute under module, or float value of a dict attribute (LoRA scaling)."""
+    out = []
+    for path, sub in module.named_modules():
+        for name, value in vars(sub).items():
+            if type(value) is float:
+                out.append((path, name, None))
+            elif type(value) is dict:
+                out.extend((path, name, k) for k, v in value.items() if type(k) is str and type(v) is float)
+    return tuple(out)
+pass
+
+
+def _realize_float_attrs(module, state):
+    """With dynamic=True Dynamo makes float module attributes SymFloats; first read inside a checkpointed tile, it
+    asserts (lift_tracked_freevar_to_input). Reading each once here puts it in the root graph. Names are collected at
+    install so the trace does not walk (and guard on) every attribute; a stale path (PEFT wrapped a submodule after
+    install) falls through base_layer, else is skipped."""
+    for path, name, key in getattr(state, "float_attrs", ()):
+        sub = module
+        for part in (path.split(".") if path else []) + [name]:
+            sub = _child(sub, part)
+        if key is not None:
+            sub = sub.get(key) if isinstance(sub, dict) else None
+        if isinstance(sub, float):
+            sub > 0
+pass
+
+
+# torch >= 2.8 makes a float attribute a SymFloat only when the compile can make it dynamic (dynamic=True, or
+# dynamic=None once it changed). Before 2.8 any float that changed between calls becomes one, whatever `dynamic` is.
+_TORCH_FLOAT_DYNAMIC_FOLLOWS_CONFIG = tuple(int(v) for v in re.findall(r"\d+", torch.__version__)[:2]) >= (2, 8)
+
+
+@torch._dynamo.assume_constant_result
+def _floats_may_be_symbolic():
+    """Only grad-enabled tiles are checkpointed, and only a compile that can make floats dynamic creates SymFloats.
+    Elsewhere reading every collected float would only add guards (dynamic=False recompiles on an unused one).
+    Dynamo calls this at trace time and keeps the result as a constant: tracing the config reads instead adds
+    dozens of guards per compiled block, and torch < 2.8 cannot trace them at all. Grad mode is guarded anyway, and
+    a config change only matters once a float changes, which recompiles and asks again."""
+    if not torch.is_grad_enabled():
+        return False
+    config = torch._dynamo.config
+    if getattr(config, "specialize_float", False):
+        return False
+    # Dynamo specializes every float while Inductor cudagraphs are on.
+    inductor_config = getattr(getattr(torch, "_inductor", None), "config", None)
+    if getattr(getattr(inductor_config, "triton", None), "cudagraphs", False):
+        return False
+    if not _TORCH_FLOAT_DYNAMIC_FOLLOWS_CONFIG:
+        return True
+    return not (config.assume_static_by_default and not config.automatic_dynamic_shapes)
+pass
+
+
+def _child(obj, name):
+    value = getattr(obj, name, None)
+    return getattr(getattr(obj, "base_layer", None), name, None) if value is None else value
+pass
+
+
 def _run_tiled(module, state, x, n_tiles, compile_tile = False):
     contract = state.spec.output_contract
+    if _is_compiling() and not compile_tile and _floats_may_be_symbolic():
+        _realize_float_attrs(module, state)
     lead = x.shape[:-1]
     x2 = x.reshape(-1, x.shape[-1])
     fn = functools.partial(_tile_fn, module, x.dim() >= 3, tuple(contract))
@@ -1033,6 +1098,7 @@ def _attach(module, spec, plan, budget_cache):
     budget = _budget(_device(module), budget_cache) if free_budget else 0.0
     state = d["_unsloth_tiling"] = _TileState(spec, plan, hidden, _infer_intermediate(module, hidden), nbytes, budget)
     state.in_widths = _input_widths(module)
+    state.float_attrs = _float_attrs(module)
     _random_verdict(module)
     state.op_ok = _op_eligible(module, spec, hidden) and _op_ready() and _op_uses_every_parameter(module, hidden)
     if state.op_ok:

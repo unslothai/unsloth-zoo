@@ -284,8 +284,9 @@ def test_no_pad_id_and_no_mask_still_replays(r2):
 
 
 @pytest.mark.parametrize("env", ["UNSLOTH_GRPO_ROUTING_REPLAY", "UNSLOTH_GRPO_ROUTING_REPLAY_R2"])
-def test_looped_model_refuses_routing_replay(monkeypatch, env):
-    # Inkling-2 style loop: every pass reuses the same layers and routers, so per-layer routes collide.
+def test_looped_model_refuses_rollout_routing_replay(monkeypatch, env):
+    # Inkling-2 style loop: vLLM's capture keeps one row per layer, so the passes' rollout routes collide. R2
+    # records every pass on its own (test_routing_replay_looped.py).
     monkeypatch.delenv("UNSLOTH_GRPO_ROUTING_REPLAY", raising = False)
     monkeypatch.delenv("UNSLOTH_GRPO_ROUTING_REPLAY_R2", raising = False)
     monkeypatch.setenv(env, "1")
@@ -294,9 +295,13 @@ def test_looped_model_refuses_routing_replay(monkeypatch, env):
     assert rr.install_routing_replay(plain, None, SimpleNamespace(pad_token_id = PAD)) == NUM_LAYERS
     looped = _model()
     looped.config.loop_num_passes = 3
-    with pytest.warns(UserWarning, match = "looped model"):
-        assert rr.install_routing_replay(looped, None, SimpleNamespace(pad_token_id = PAD)) == 0
-    assert all(not layer.mlp.gate._forward_hooks for layer in looped.model.layers)
+    if env == "UNSLOTH_GRPO_ROUTING_REPLAY":
+        with pytest.warns(UserWarning, match = "looped model"):
+            assert rr.install_routing_replay(looped, None, SimpleNamespace(pad_token_id = PAD)) == 0
+        assert all(not layer.mlp.gate._forward_hooks for layer in looped.model.layers)
+    else:
+        rr.reset_routing_replay()
+        assert rr.install_routing_replay(looped, None, SimpleNamespace(pad_token_id = PAD)) == NUM_LAYERS
     if env == "UNSLOTH_GRPO_ROUTING_REPLAY":
         monkeypatch.setattr(rr, "_engine_arg_names", lambda: {"enable_return_routed_experts"})
         with pytest.warns(UserWarning, match = "looped model"):
@@ -331,3 +336,21 @@ def test_pi_old_forward_and_its_replay_share_one_checkpointed_backward(r2, prime
 
     for got, want in zip(run(True), run(False)):
         torch.testing.assert_close(got, want, rtol = 1e-4, atol = 1e-6)
+
+
+@pytest.mark.parametrize("masked", [True, False])
+def test_attended_eos_row_is_not_replayed_to_the_row_without_it(r2, masked):
+    # pad == eos: [7, EOS, 9] attends its eos, so [7, 9] is another sequence and keeps natural routing.
+    model = _model()
+    _install(model)
+    _rollout(model)
+    with_eos = torch.tensor([[7, PAD, 9]])
+    with torch.no_grad():
+        model(input_ids = with_eos, attention_mask = torch.ones_like(with_eos) if masked else None)
+    assert rr.routing_replay_stats()["r2_recorded"] == 1
+    without = torch.tensor([[7, 9]])
+    model(input_ids = without, attention_mask = torch.ones_like(without) if masked else None)
+    assert rr.routing_replay_stats().get("r2_replayed_tokens", 0) == 0
+    # The recorded row itself still replays.
+    model(input_ids = with_eos, attention_mask = torch.ones_like(with_eos) if masked else None)
+    assert rr.routing_replay_stats().get("r2_replayed_tokens", 0) == with_eos.numel()

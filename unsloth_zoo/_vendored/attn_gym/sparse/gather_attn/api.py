@@ -343,10 +343,10 @@ def gather_attn(
             attention probabilities; False saves them in forward instead (BF16,
             tokens x heads x keys, with backend padding). Triton always recomputes
             and ignores this option. Deterministic mode selects Triton automatically,
-            but nonempty paired RoPE has no strict deterministic backward there.
+            including paired RoPE backward (Modified by Unsloth).
             Explicit backend requests are honored; execution failures are never
             retried on another backend. Nonempty options are invalid with
-            Impl.REFERENCE. Bare and zero-width paired shared-KV Triton backward
+            Impl.REFERENCE. Shared-KV Triton backward, including paired RoPE,
             supports deterministic accumulation when deterministic algorithms are
             enabled; otherwise it may use nondeterministic atomics.
 

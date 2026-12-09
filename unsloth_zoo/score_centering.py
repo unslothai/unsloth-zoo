@@ -46,11 +46,15 @@ __all__ = [
 ]
 
 import functools
+import hashlib
+import itertools
 import math
+import operator
 import os
 import warnings
 from collections import OrderedDict
 
+import numpy
 import torch
 
 SCORE_CENTERING_ENV = "UNSLOTH_GRPO_SCORE_CENTERING"
@@ -60,6 +64,8 @@ _MAX_ROLLOUTS = 2
 # Generate calls one rollout takes before a new one starts (tool turns, chunked generation). With no training
 # lookup in between (centering refused, plain inference) the store would otherwise grow without bound.
 _MAX_RECORD_CALLS = 32
+_GET_LOGPROB = operator.attrgetter("logprob")
+_GET_RANK = operator.attrgetter("rank")
 
 
 def score_centering_top_k():
@@ -122,7 +128,8 @@ def score_centering_correction(train_head_logps, sampler_head_logps, weight_fn, 
         rho = (1 - q_mass).clamp_min(eps) / (1 - p_mass).clamp_min(eps)
         alpha = rho * weight_fn(1.0 / rho)
         log_ratio = torch.where(q_valid, train_head_logps - sampler_head_logps, 0.0)
-        head_weights = weight_fn(log_ratio.exp())
+        # Bounded like the sampled token's weight: a floor-only rule keeps exp overflow (inf), and q = 0 * inf is NaN.
+        head_weights = weight_fn(log_ratio.clamp(min = -20.0, max = 20.0).exp())
         # q = 0 (outside the sampler's support) contributes nothing, even against an unbounded weight.
         residual = torch.where(q_valid, q * head_weights, 0.0) - alpha.unsqueeze(-1) * p
         residual = torch.where(head_mask, residual, 0.0)
@@ -245,7 +252,7 @@ class _TopKState:
         self.calls_in_rollout = 0
         # Set when the loss does not use centering: the generate wrapper then neither asks for k logprobs nor records.
         self.paused = False
-        self.stats = dict(recorded = 0, rows_matched = 0, rows_unmatched = 0, tokens_short_head = 0)
+        self.stats = dict(recorded = 0, rows_matched = 0, rows_unmatched = 0, tokens_short_head = 0, records_ambiguous = 0)
         self.warned_unmatched = False
 
 
@@ -290,51 +297,204 @@ def _position_head(position, k):
     return [e[1] for e in entries[:k]], [e[2] for e in entries[:k]]
 
 
-def record_rollout_topk(request_outputs, k):
-    """Store vLLM's top-k head per generated token of every finished completion. Returns rows stored."""
-    store = {}
-    for request_output in request_outputs:
+def _is_flat_logprobs(positions):
+    return all(hasattr(positions, name) for name in ("start_indices", "end_indices", "token_ids", "logprobs", "ranks"))
+
+
+def _flatten_positions(positions, n):
+    if n == 0:
+        return [], [], [], []
+    if _is_flat_logprobs(positions):
+        starts, ends = positions.start_indices, positions.end_indices
+        a, b = starts[0], ends[n - 1]
+        lengths = [e - s for s, e in zip(starts[:n], ends[:n])]
+        if min(lengths) < 0 or starts[1:n] != ends[:n - 1]:
+            raise ValueError("non-contiguous FlatLogprobs")
+        return positions.token_ids[a:b], positions.logprobs[a:b], positions.ranks[a:b], lengths
+    selected = [positions[j] or {} for j in range(n)]
+    values = list(itertools.chain.from_iterable(position.values() for position in selected))
+    token_ids = list(itertools.chain.from_iterable(selected))
+    # A missing rank raises here: record_rollout_topk falls back to the per-position path (getattr default None).
+    return (token_ids, list(map(_GET_LOGPROB, values)), list(map(_GET_RANK, values)),
+            [len(position) for position in selected])
+
+
+def _completion_head(positions, n_tokens, k):
+    """Vectorized _completion_head_reference: (ids [n_tokens, k], -1 = missing; logps; count of positions with < k entries)."""
+    n = min(n_tokens, len(positions))
+    ids = numpy.full((n_tokens, k), -1, dtype = numpy.int32)
+    logps = numpy.full((n_tokens, k), -numpy.inf, dtype = numpy.float32)
+    if n == 0:
+        return torch.from_numpy(ids), torch.from_numpy(logps), 0
+    token_ids, logprobs, ranks, lengths = _flatten_positions(positions, n)
+    if None in ranks:
+        # rank None never joins the head; k + 1 drops it the same way.
+        ranks = [k + 1 if r is None else r for r in ranks]
+    tok = numpy.array(token_ids, dtype = numpy.int64)
+    if tok.size == 0:
+        return torch.from_numpy(ids), torch.from_numpy(logps), n
+    rank = numpy.array(ranks, dtype = numpy.int64)
+    lp = numpy.array(logprobs, dtype = numpy.float64).astype(numpy.float32)
+    pos = numpy.repeat(numpy.arange(n, dtype = numpy.int64), numpy.array(lengths, dtype = numpy.int64))
+    if tok.shape != rank.shape or tok.shape != lp.shape or tok.shape != pos.shape:
+        raise ValueError("ragged logprob fields")
+    width = int(tok.max()) + 1
+    if int(tok.min()) < 0 or width * n >= 1 << 62:
+        raise ValueError("token ids out of range")
+    # Last entry per (position, id), as a dict built in order keeps.
+    key = pos * width + tok
+    order = numpy.argsort(key, kind = "stable")
+    key = key[order]
+    last = numpy.ones(key.shape, dtype = bool)
+    last[:-1] = key[1:] != key[:-1]
+    keep = order[last]
+    keep = keep[rank[keep] <= k]
+    if keep.size == 0:
+        return torch.from_numpy(ids), torch.from_numpy(logps), n
+    tok, rank, lp, pos = tok[keep], rank[keep], lp[keep], pos[keep]
+    # Ids are unique per position, so (position, rank, id) packs into one key with no ties.
+    rank = rank - int(rank.min())
+    span = int(rank.max()) + 1
+    if width * span * n >= 1 << 62:
+        raise ValueError("ranks out of range")
+    order = numpy.argsort((pos * span + rank) * width + tok)
+    tok, lp, pos = tok[order], lp[order], pos[order]
+    counts = numpy.bincount(pos, minlength = n)
+    slot = numpy.arange(pos.size, dtype = numpy.int64) - (numpy.cumsum(counts) - counts)[pos]
+    head = slot < k
+    pos, slot = pos[head], slot[head]
+    ids[pos, slot] = tok[head]
+    logps[pos, slot] = lp[head]
+    short = int((counts < k).sum())
+    return torch.from_numpy(ids), torch.from_numpy(logps), short
+
+
+def _completion_head_reference(positions, n_tokens, k):
+    n = min(n_tokens, len(positions))
+    ids = torch.full((n_tokens, k), -1, dtype = torch.int32)
+    logps = torch.full((n_tokens, k), -math.inf, dtype = torch.float32)
+    short = 0
+    for j in range(n):
+        position = positions[j]
+        if position is None:
+            short += 1
+            continue
+        head_ids, head_logps = _position_head(position, k)
+        m = len(head_ids)
+        if m < k:
+            short += 1
+        if m:
+            ids[j, :m] = torch.tensor(head_ids, dtype = torch.int32)
+            logps[j, :m] = torch.tensor(head_logps, dtype = torch.float32)
+    return ids, logps, short
+
+
+def _hash_multimodal(h, value):
+    if isinstance(value, dict):
+        for key in sorted(value, key = str):
+            h.update(repr(key).encode())
+            _hash_multimodal(h, value[key])
+    elif isinstance(value, (list, tuple)):
+        h.update(f"[{len(value)}".encode())
+        for item in value:
+            _hash_multimodal(h, item)
+    elif value is None or isinstance(value, (str, bytes, int, float, bool)):
+        h.update(repr(value).encode())
+    elif torch.is_tensor(value):
+        t = value.detach().cpu().contiguous()
+        h.update(repr((t.dtype, tuple(t.shape))).encode())
+        h.update(t.reshape(-1).view(torch.uint8).numpy().tobytes())
+    elif hasattr(value, "tobytes"):
+        h.update(repr((type(value).__name__, getattr(value, "mode", None), getattr(value, "size", None),
+                       getattr(value, "shape", None), str(getattr(value, "dtype", None)))).encode())
+        h.update(value.tobytes())
+    else:
+        # Unknown types: keyed by identity, so distinct live objects never match.
+        h.update(repr(("object", id(value))).encode())
+
+
+def _multimodal_contexts(prompts, n):
+    """One fingerprint per request (None = text-only); None if the prompts don't match n outputs."""
+    if isinstance(prompts, dict):
+        prompts = [prompts]
+    if not isinstance(prompts, (list, tuple)) or len(prompts) != n:
+        return None
+    contexts = []
+    for prompt in prompts:
+        data = prompt.get("multi_modal_data", None) if isinstance(prompt, dict) else None
+        if not data:
+            contexts.append(None)
+            continue
+        try:
+            h = hashlib.blake2b(digest_size = 16)
+            _hash_multimodal(h, data)
+            contexts.append(h.digest())
+        except Exception:
+            contexts.append(object())
+    return contexts
+
+
+def record_rollout_topk(request_outputs, k, contexts = None):
+    """Store vLLM's top-k head per token; returns rows stored. Keys seen under two contexts are dropped."""
+    store, store_contexts, ambiguous = {}, {}, set()
+    for i, request_output in enumerate(request_outputs):
         prompt_ids = list(getattr(request_output, "prompt_token_ids", None) or [])
+        context = contexts[i] if contexts is not None and i < len(contexts) else None
+        if context is None and getattr(request_output, "multi_modal_placeholders", None):
+            # Placeholders without inputs (older vLLM): fresh context, so repeated keys are ambiguous.
+            context = object()
         for completion in getattr(request_output, "outputs", None) or []:
             positions = getattr(completion, "logprobs", None)
             token_ids = list(getattr(completion, "token_ids", None) or [])
             if positions is None or len(token_ids) == 0:
                 continue
             n = min(len(token_ids), len(positions))
-            ids = torch.full((len(token_ids), k), -1, dtype = torch.int32)
-            logps = torch.full((len(token_ids), k), -math.inf, dtype = torch.float32)
-            short = 0
-            for j in range(n):
-                position = positions[j]
-                if position is None:
-                    short += 1
-                    continue
-                head_ids, head_logps = _position_head(position, k)
-                m = len(head_ids)
-                if m < k:
-                    short += 1
-                if m:
-                    ids[j, :m] = torch.tensor(head_ids, dtype = torch.int32)
-                    logps[j, :m] = torch.tensor(head_logps, dtype = torch.float32)
+            try:
+                ids, logps, short = _completion_head(positions, len(token_ids), k)
+            except Exception:
+                ids, logps, short = _completion_head_reference(positions, len(token_ids), k)
             _STATE.stats["tokens_short_head"] += short + (len(token_ids) - n)
             # Keyed by every token; lookups drop pad ids on both sides (a pad id can be a real EOS).
-            store[tuple(prompt_ids + token_ids)] = (ids, logps)
+            key = tuple(prompt_ids + token_ids)
+            if key in store and store_contexts[key] != context:
+                ambiguous.add(key)
+            store[key] = (ids, logps)
+            store_contexts[key] = context
             _STATE.stats["recorded"] += 1
+    stored = len(store)
     if store:
         # A training lookup closes the rollout; generate calls before the next one join it.
         if _STATE.consumed_since_record or not _STATE.rollouts or _STATE.calls_in_rollout >= _MAX_RECORD_CALLS:
             _STATE.rollout_id += 1
-            _STATE.rollouts[_STATE.rollout_id] = {"raw": {}, "index": {}, "prompts": {}}
+            _STATE.rollouts[_STATE.rollout_id] = {"raw": {}, "index": {}, "prompts": {}, "contexts": {}, "ambiguous": set()}
             _STATE.consumed_since_record = False
             _STATE.calls_in_rollout = 0
         _STATE.calls_in_rollout += 1
         rollout = next(reversed(_STATE.rollouts.values()))
+        seen = rollout["contexts"]
+        for key, context in store_contexts.items():
+            if key in seen and seen[key] != context:
+                ambiguous.add(key)
+            seen[key] = context
+        _STATE.stats["records_ambiguous"] += len(ambiguous - rollout["ambiguous"])
+        rollout["ambiguous"] |= ambiguous
         rollout["raw"].update(store)
+        for key in store:
+            if key in rollout["ambiguous"]:
+                del rollout["raw"][key]
+                stored -= 1
+        # Lookups fall back to older rollouts; drop ambiguous keys there too.
+        for older in _STATE.rollouts.values():
+            if older is not rollout and not ambiguous.isdisjoint(older["raw"]):
+                for key in ambiguous:
+                    older["raw"].pop(key, None)
+                older["index"].clear()
+                older["prompts"].clear()
         rollout["index"].clear()
         rollout["prompts"].clear()
         while len(_STATE.rollouts) > _MAX_ROLLOUTS:
             _STATE.rollouts.popitem(last = False)
-    return len(store)
+    return stored
 
 
 def _raise_logprobs(params, k):
@@ -359,6 +519,69 @@ def _lower_logprobs(params, asked, k):
             p.logprobs = before
 
 
+def _request_flat_logprobs(params, asked, k):
+    """Set flat_logprobs for requests wanting fewer than k logprobs, but never with prompt_logprobs (those would come back flat)."""
+    items = params if isinstance(params, (list, tuple)) else [params]
+    flipped = []
+    for p, before in zip(items, asked):
+        if before is False or (before is not None and before >= k):
+            continue
+        if getattr(p, "flat_logprobs", None) is not False or getattr(p, "prompt_logprobs", None) is not None:
+            continue
+        try:
+            p.flat_logprobs = True
+        except Exception:
+            continue
+        flipped.append(p)
+    return flipped
+
+
+def _cut_flat(positions, token_ids, asked):
+    """_as_requested without building every Logprob: each id keeps its last entry, at the slot of its first."""
+    import sys
+    Logprob = getattr(sys.modules[type(positions).__module__], "Logprob")
+    L = len(positions)
+    n = min(L, len(token_ids))
+    out = [{} for _ in range(n)]
+    if n:
+        starts, ends = positions.start_indices, positions.end_indices
+        a, b = starts[0], ends[n - 1]
+        lengths = [e - s for s, e in zip(starts[:n], ends[:n])]
+        if min(lengths) < 0 or starts[1:n] != ends[:n - 1]:
+            raise ValueError("non-contiguous FlatLogprobs")
+        if b > a:
+            # One slice per column: vLLM's numpy-backed columns convert per element on index reads.
+            flat_ids, flat_logps, flat_ranks = positions.token_ids[a:b], positions.logprobs[a:b], positions.ranks[a:b]
+            decoded = getattr(positions, "decoded_tokens", None)
+            decoded = [None] * (b - a) if decoded is None else decoded[a:b]
+            # A rank None entry is kept only as the sampled token.
+            ranks = [asked + 1 if r is None else r for r in flat_ranks] if None in flat_ranks else flat_ranks
+            tok = numpy.array(flat_ids, dtype = numpy.int64)
+            rank = numpy.array(ranks, dtype = numpy.int64)
+            pos = numpy.repeat(numpy.arange(n, dtype = numpy.int64), numpy.array(lengths, dtype = numpy.int64))
+            sampled = numpy.array([int(t) for t in token_ids[:n]], dtype = numpy.int64)
+            width = int(max(int(tok.max()), int(sampled.max()))) + 1
+            if int(tok.min()) < 0 or int(sampled.min()) < 0 or width * n >= 1 << 62 or rank.shape != tok.shape:
+                raise ValueError("token ids out of range")
+            key = pos * width + tok
+            order = numpy.argsort(key, kind = "stable")
+            key = key[order]
+            first_of = numpy.ones(key.shape, dtype = bool)
+            first_of[1:] = key[1:] != key[:-1]
+            last_of = numpy.ones(key.shape, dtype = bool)
+            last_of[:-1] = key[1:] != key[:-1]
+            first, last = order[first_of], order[last_of]
+            keep = (tok[last] == sampled[pos[last]]) | (rank[last] <= asked)
+            first, last = first[keep], last[keep]
+            by_first = numpy.argsort(first)
+            first, last = first[by_first], last[by_first]
+            for j, f, e in zip(pos[first].tolist(), first.tolist(), last.tolist()):
+                out[j][flat_ids[f]] = Logprob(logprob = flat_logps[e], rank = flat_ranks[e], decoded_token = decoded[e])
+    for j in range(n, L):
+        out.append(positions[j])
+    return out
+
+
 def _as_requested(completion, asked):
     """Keep only the sampled token plus ranks <= asked: TRL >= 1.x reads rank-sorted entry 0 as the sampled logprob."""
     positions = getattr(completion, "logprobs", None)
@@ -368,6 +591,12 @@ def _as_requested(completion, asked):
         completion.logprobs = None
         return
     token_ids = list(getattr(completion, "token_ids", None) or [])
+    if _is_flat_logprobs(positions):
+        try:
+            completion.logprobs = _cut_flat(positions, token_ids, asked)
+            return
+        except Exception:
+            pass
     cut = []
     for j, position in enumerate(positions):
         if position is None or j >= len(token_ids):
@@ -430,16 +659,21 @@ def wrap_vllm_generate_topk(llm, k):
             params = kwargs["sampling_params"]
         elif len(args) > 1:
             params = args[1]
+        flipped = []
         if params is not None:
             asked = _raise_logprobs(params, k)
+            flipped = _request_flat_logprobs(params, asked, k)
+        prompts = kwargs["prompts"] if "prompts" in kwargs else (args[0] if args else None)
         try:
             outputs = generate(*args, **kwargs)
         finally:
             if params is not None:
                 _lower_logprobs(params, asked, k)
+            for p in flipped:
+                p.flat_logprobs = False
         outputs_list = outputs if isinstance(outputs, (list, tuple)) else [outputs]
         try:
-            record_rollout_topk(outputs_list, k)
+            record_rollout_topk(outputs_list, k, _multimodal_contexts(prompts, len(outputs_list)))
         except Exception as error:
             warnings.warn(f"Unsloth: score centering could not record the sampler top-k head: {error}")
         try:
@@ -449,6 +683,21 @@ def wrap_vllm_generate_topk(llm, k):
                 "Unsloth: score centering could not cut vLLM's logprobs back to the sampled token, so TRL may "
                 f"read the top-1 token's logprob as the sampled one: {error}"
             )
+        if flipped:
+            items = params if isinstance(params, (list, tuple)) else [params]
+            flipped_ids = {id(p) for p in flipped}
+            for i, request_output in enumerate(outputs_list):
+                if len(items) == 1:
+                    owner = items[0]
+                elif len(items) == len(outputs_list):
+                    owner = items[i]
+                else:
+                    break
+                if id(owner) not in flipped_ids:
+                    continue
+                for completion in getattr(request_output, "outputs", None) or []:
+                    if _is_flat_logprobs(getattr(completion, "logprobs", None)):
+                        completion.logprobs = list(completion.logprobs)
         return outputs
 
     generate_with_topk_record._unsloth_score_centering = True

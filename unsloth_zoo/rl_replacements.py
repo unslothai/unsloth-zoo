@@ -436,7 +436,8 @@ def chunked_hidden_states_selective_log_softmax_recompute(
             logsumexp = torch.logaddexp(lse_others, selected)
             if with_entropy:
                 # -sum(p * log p) on log p = z - logsumexp: logsumexp - sum(p * z) cancels badly.
-                log_p = logits - logsumexp.unsqueeze(-1)
+                # -inf logit: p = 0 times a clamped log p is 0, not NaN.
+                log_p = (logits - logsumexp.unsqueeze(-1)).clamp(min = torch.finfo(torch.float32).min)
                 entropy = -(torch.exp(log_p) * log_p).sum(-1)
             else:
                 entropy = torch.zeros_like(logsumexp)
@@ -464,7 +465,7 @@ def chunked_hidden_states_selective_log_softmax_recompute(
             z = z.to(torch.float32)
             if temperature != 1.0:
                 z = z / temperature
-            log_p = z - logsumexp.unsqueeze(-1)
+            log_p = (z - logsumexp.unsqueeze(-1)).clamp(min = torch.finfo(torch.float32).min)
             p = torch.exp(log_p)
             # d logp / dz = onehot - p with the target's 1 - p_t = -expm1(logp) (onehot - p rounds it to 0 for a
             # confident target), d H / dz = -p * (log p + H). A fused one-hot, not scatter_add.
@@ -818,7 +819,7 @@ def _kept_set_chunk_forward(z, chunk_index, support):
 
 
 class _KeptSetLogprobs(torch.autograd.Function):
-    # Saves only per-row stats and the kept set: CSR ids with the forward's z there (frozen head, sparse), else a
+    # Saves only per-row stats and the kept set: CSR ids with the forward's z there (sparse), else a
     # 1-bit mask and the backward recomputes the logits. The kept set is detached.
     @staticmethod
     def forward(ctx, hidden_states, lm_head, lm_head_bias, index, bounds, transforms, support, fp32_out = False):
@@ -831,9 +832,9 @@ class _KeptSetLogprobs(torch.autograd.Function):
             cache_enabled = torch.is_autocast_cache_enabled(),
         )
         logps, lses, kept = [], [], []
-        # A trainable (or tied, trainable) head needs the full grad_head: dense. Else CSR ids for a W[ids] backward.
+        # CSR ids for a W[ids] backward (a trainable head's grad lands on those rows only); a trainable bias stays dense.
         max_density = 0.0 if _kept_set_is_compiling() else _kept_set_sparse_max_density()
-        sparse = max_density > 0.0 and not any(ctx.needs_input_grad[1:3])
+        sparse = max_density > 0.0 and not ctx.needs_input_grad[2]
         for a, b in zip(bounds[:-1], bounds[1:]):
             logits = _kept_set_logits(hidden_states[a:b], lm_head, lm_head_bias, fp32_out)
             z = _kept_set_transform(logits, *transforms)
@@ -891,6 +892,7 @@ class _KeptSetLogprobs(torch.autograd.Function):
         grad_bias = torch.zeros(lm_head_bias.shape, dtype = torch.float32, device = device) if need_bias else None
         head = None
         mm_out_dtype = hasattr(torch.ops.aten.mm, "dtype") and device.type == "cuda"
+        from unsloth_zoo.rocm_build import is_rocm_torch
 
         def mm_float32(a, b):
             nonlocal mm_out_dtype
@@ -903,134 +905,170 @@ class _KeptSetLogprobs(torch.autograd.Function):
                     mm_out_dtype = False
             return torch.mm(a.float(), b.float())
 
-        for (a, b), saved in zip(zip(ctx.bounds[:-1], ctx.bounds[1:]), kept_chunks):
-            chunk_hidden_states = hidden_states[a:b]
-            chunk_index = index[a:b].to(device)
-            # Columns outside the kept set get zero gradient, so the backward only needs the forward's z at the
-            # kept ids (saved) and W[kept ids]: dh = g_U @ W[U] over the chunk's union U of kept ids.
-            ids = None
-            z = logits = keep = packed = None
-            rows = b - a
-            if saved[0] == "csr":
-                counts, cols, z_vals, raw_vals, logits_dtype = saved[1:]
-                ids, local = torch.unique(cols, sorted = True, return_inverse = True)
-                width = ids.numel()
-                # W[U] (+ its cast) and the R x |U| buffers must cost less than the R x V buffers they replace:
-                # a short chunk under a wide head can pass the density cutoff and still gather more than that.
-                head_bytes = width * lm_head.shape[1] * lm_head.element_size()
-                if lm_head.dtype != logits_dtype and not ctx.fp32_out:
-                    head_bytes += width * lm_head.shape[1] * torch.empty((), dtype = logits_dtype).element_size()
-                per_logit = z_vals.element_size() + 1 + torch.empty((), dtype = logits_dtype).element_size() \
-                    + (raw_vals.element_size() if raw_vals is not None else 0)
-                if width > ctx.max_density * ctx.vocab or head_bytes + rows * width * per_logit > rows * ctx.vocab * per_logit:
-                    # Full width, from the saved z: no logits GEMM, the dense dh GEMM.
-                    ids, local, width = None, cols.long(), ctx.vocab
-                row_of = torch.repeat_interleave(
-                    torch.arange(rows, device = device), counts.to(device), output_size = cols.numel(),
-                )
-                keep = torch.zeros((rows, width), dtype = torch.bool, device = device)
-                keep[row_of, local] = True
-                # Entries outside the kept set are masked out of p below; 0 keeps them finite.
-                z = torch.zeros((rows, width), dtype = z_vals.dtype, device = device)
-                z[row_of, local] = z_vals
-                if raw_vals is not None:
-                    logits = torch.zeros((rows, width), dtype = raw_vals.dtype, device = device)
-                    logits[row_of, local] = raw_vals
-                if ids is not None:
-                    # The target is always kept, so it is in U.
-                    chunk_index = torch.searchsorted(ids, chunk_index.to(ids.dtype))
-                del row_of, local, counts, cols, z_vals, raw_vals
-            else:
-                packed = saved[1]
-            del saved
-            if not _kept_set_is_compiling():
-                stat = "kept_set_sparse_bwd" if ids is not None else "kept_set_dense_bwd"
-                _GRPO_TRUNCATED_SUPPORT_STATS[stat] = _GRPO_TRUNCATED_SUPPORT_STATS.get(stat, 0) + 1
-            if z is None:
-                with torch.no_grad(), torch.autocast(**ctx.autocast_kwargs):
-                    logits = _kept_set_logits(chunk_hidden_states, lm_head, lm_head_bias, ctx.fp32_out)
-                z = _kept_set_transform(logits, scale_multiply, scale_divide, softcapping, 1.0)
-                if temperature != 1.0:
-                    z = z / temperature
-                logits_dtype = logits.dtype
-            if softcapping != 0.0:
-                # The softcap derivative in float32 (autograd took it in the matmul dtype).
-                x = logits.to(torch.promote_types(logits.dtype, torch.float32))
-                if scale_multiply != 0.0:
-                    x = x * scale_multiply
-                if scale_divide != 0.0:
-                    x = x / scale_divide
-                tanh = torch.tanh(x / softcapping)
-                del x
-            del logits
-            if packed is not None:
-                keep = _unpack_bool_rows(packed, ctx.vocab)
-                del packed
-            # d logp / dz_j = 1[j = t] - p_j over the kept set (0 outside it); the target's 1 - p_t = -expm1(logp).
-            p = torch.exp(z.sub_(lses[a:b].unsqueeze(-1))).masked_fill_(~keep, 0.0)
-            del keep, z
-            g = grad_logps[a:b].unsqueeze(-1)
-            grad_z = p.mul_(-g)
-            del p
-            grad_z.scatter_(-1, chunk_index.unsqueeze(-1), -torch.expm1(logps[a:b]).unsqueeze(-1) * g)
-            if temperature != 1.0:
-                grad_z = grad_z / temperature
-            if softcapping != 0.0:
-                grad_z = grad_z * (1.0 - tanh * tanh)
-                del tanh
-            if scale_divide != 0.0:
-                grad_z = grad_z / scale_divide
-            if scale_multiply != 0.0:
-                grad_z = grad_z * scale_multiply
-            # float32-out logits of a 16-bit head: the gradient GEMMs run in the head dtype with float32 output, float16
-            # rescaled so small logit gradients survive the cast (half_logit_grad).
-            grad_scale = None
-            if ctx.fp32_out:
-                from unsloth_zoo.fused_losses.chunked_logprob import half_logit_grad
-                grad_logits, grad_scale = half_logit_grad(grad_z, lm_head.dtype)
-            else:
-                grad_logits = grad_z.to(logits_dtype)
-            del grad_z
-            if ids is not None:
-                # Gathered only now, after the probability / derivative buffers are gone.
-                head = lm_head.index_select(0, ids.long())
-                if head.dtype != grad_logits.dtype:
-                    head = head.to(grad_logits.dtype)
-                half_to_float32 = grad_logits.dtype == torch.float16
-            elif head is None:
-                head = lm_head if lm_head.dtype == grad_logits.dtype else lm_head.to(grad_logits.dtype)
-                half_to_float32 = grad_logits.dtype == torch.float16
-            if need_hidden:
-                if grad_scale is not None:
-                    grad_chunk = mm_float32(grad_logits, head) * grad_scale
-                elif half_to_float32 and hidden_states.dtype != torch.float16:
-                    grad_chunk = mm_float32(grad_logits, head)
-                else:
-                    grad_chunk = grad_logits @ head
-                grad_hidden[a:b] = grad_chunk.to(device = hidden_states.device, dtype = hidden_states.dtype)
-                del grad_chunk
-            if need_head:
-                x = chunk_hidden_states.to(device = device, dtype = grad_logits.dtype)
-                if grad_head is None:
-                    same_dtype = lm_head.dtype == grad_logits.dtype and not half_to_float32
-                    grad_head = torch.zeros(
-                        lm_head.shape, device = device,
-                        dtype = grad_logits.dtype if same_dtype else torch.float32,
+        # Explicit-dtype GEMMs: a backward run inside an active autocast must not downcast them (the logits
+        # recompute re-enters the forward's autocast itself).
+        with torch.autocast(device_type = device.type, enabled = False):
+            for (a, b), saved in zip(zip(ctx.bounds[:-1], ctx.bounds[1:]), kept_chunks):
+                chunk_hidden_states = hidden_states[a:b]
+                chunk_index = index[a:b].to(device)
+                # Columns outside the kept set get zero gradient, so the backward only needs the forward's z at the
+                # kept ids (saved) and W[kept ids]: dh = g_U @ W[U] over the chunk's union U of kept ids.
+                ids = None
+                z = logits = keep = packed = None
+                rows = b - a
+                if saved[0] == "csr":
+                    counts, cols, z_vals, raw_vals, logits_dtype = saved[1:]
+                    ids, local = torch.unique(cols, sorted = True, return_inverse = True)
+                    width = ids.numel()
+                    # W[U] (+ its cast) and the R x |U| buffers must cost less than the R x V buffers they replace:
+                    # a short chunk under a wide head can pass the density cutoff and still gather more than that.
+                    logit_size = torch.empty((), dtype = logits_dtype).element_size()
+                    head_bytes = 0
+                    if need_hidden:
+                        head_bytes = width * lm_head.shape[1] * lm_head.element_size()
+                        if lm_head.dtype != logits_dtype and not ctx.fp32_out:
+                            head_bytes += width * lm_head.shape[1] * logit_size
+                    per_logit = z_vals.element_size() + 1 + logit_size \
+                        + (raw_vals.element_size() if raw_vals is not None else 0)
+                    if width > ctx.max_density * ctx.vocab or head_bytes + rows * width * per_logit > rows * ctx.vocab * per_logit:
+                        # Full width, from the saved z: no logits GEMM, the dense dh GEMM.
+                        ids, local, width = None, cols.long(), ctx.vocab
+                    row_of = torch.repeat_interleave(
+                        torch.arange(rows, device = device), counts.to(device), output_size = cols.numel(),
                     )
-                if grad_scale is not None:
-                    grad_head.add_(mm_float32(grad_logits.t(), x) * grad_scale)
-                elif grad_head.dtype == grad_logits.dtype:
-                    grad_head.addmm_(grad_logits.t(), x)
-                elif half_to_float32:
-                    grad_head.add_(mm_float32(grad_logits.t(), x))
+                    keep = torch.zeros((rows, width), dtype = torch.bool, device = device)
+                    keep[row_of, local] = True
+                    # Entries outside the kept set are masked out of p below; 0 keeps them finite.
+                    z = torch.zeros((rows, width), dtype = z_vals.dtype, device = device)
+                    z[row_of, local] = z_vals
+                    if raw_vals is not None:
+                        logits = torch.zeros((rows, width), dtype = raw_vals.dtype, device = device)
+                        logits[row_of, local] = raw_vals
+                    if ids is not None:
+                        # The target is always kept, so it is in U.
+                        chunk_index = torch.searchsorted(ids, chunk_index.to(ids.dtype))
+                    del row_of, local, counts, cols, z_vals, raw_vals
                 else:
-                    grad_head.add_(grad_logits.t() @ x)
-            if need_bias:
-                # A trainable bias forces the packed (dense) route in forward.
-                grad_bias.add_(grad_logits.to(torch.float32).sum(0) * (1.0 if grad_scale is None else grad_scale))
-            del grad_logits
-            if ids is not None:
-                head = None
+                    packed = saved[1]
+                del saved
+                if not _kept_set_is_compiling():
+                    stat = "kept_set_sparse_bwd" if ids is not None else "kept_set_dense_bwd"
+                    _GRPO_TRUNCATED_SUPPORT_STATS[stat] = _GRPO_TRUNCATED_SUPPORT_STATS.get(stat, 0) + 1
+                if z is None:
+                    with torch.no_grad(), torch.autocast(**ctx.autocast_kwargs):
+                        logits = _kept_set_logits(chunk_hidden_states, lm_head, lm_head_bias, ctx.fp32_out)
+                    z = _kept_set_transform(logits, scale_multiply, scale_divide, softcapping, 1.0)
+                    if temperature != 1.0:
+                        z = z / temperature
+                    logits_dtype = logits.dtype
+                if softcapping != 0.0:
+                    # The softcap derivative in float32 (autograd took it in the matmul dtype).
+                    x = logits.to(torch.promote_types(logits.dtype, torch.float32))
+                    if scale_multiply != 0.0:
+                        x = x * scale_multiply
+                    if scale_divide != 0.0:
+                        x = x / scale_divide
+                    tanh = torch.tanh(x / softcapping)
+                    del x
+                del logits
+                if packed is not None:
+                    keep = _unpack_bool_rows(packed, ctx.vocab)
+                    del packed
+                # d logp / dz_j = 1[j = t] - p_j over the kept set (0 outside it); the target's 1 - p_t = -expm1(logp).
+                p = torch.exp(z.sub_(lses[a:b].unsqueeze(-1))).masked_fill_(~keep, 0.0)
+                del keep, z
+                g = grad_logps[a:b].unsqueeze(-1)
+                grad_z = p.mul_(-g)
+                del p
+                grad_z.scatter_(-1, chunk_index.unsqueeze(-1), -torch.expm1(logps[a:b]).unsqueeze(-1) * g)
+                if temperature != 1.0:
+                    grad_z = grad_z / temperature
+                if softcapping != 0.0:
+                    grad_z = grad_z * (1.0 - tanh * tanh)
+                    del tanh
+                if scale_divide != 0.0:
+                    grad_z = grad_z / scale_divide
+                if scale_multiply != 0.0:
+                    grad_z = grad_z * scale_multiply
+                # float32-out logits of a 16-bit head: the gradient GEMMs run in the head dtype with float32 output, float16
+                # rescaled so small logit gradients survive the cast (half_logit_grad).
+                grad_scale = None
+                if ctx.fp32_out:
+                    from unsloth_zoo.fused_losses.chunked_logprob import half_logit_grad
+                    grad_logits, grad_scale = half_logit_grad(grad_z, lm_head.dtype)
+                else:
+                    grad_logits = grad_z.to(logits_dtype)
+                del grad_z
+                if ids is not None:
+                    # Gathered only for dh, after the probability / derivative buffers are gone.
+                    head = None
+                    if need_hidden:
+                        head = lm_head.index_select(0, ids.long())
+                        if head.dtype != grad_logits.dtype:
+                            head = head.to(grad_logits.dtype)
+                    half_to_float32 = grad_logits.dtype == torch.float16
+                elif head is None:
+                    head = lm_head if lm_head.dtype == grad_logits.dtype else lm_head.to(grad_logits.dtype)
+                    half_to_float32 = grad_logits.dtype == torch.float16
+                if need_hidden:
+                    if grad_scale is not None:
+                        grad_chunk = mm_float32(grad_logits, head) * grad_scale
+                    elif half_to_float32 and hidden_states.dtype != torch.float16:
+                        grad_chunk = mm_float32(grad_logits, head)
+                    else:
+                        grad_chunk = grad_logits @ head
+                    grad_hidden[a:b] = grad_chunk.to(device = hidden_states.device, dtype = hidden_states.dtype)
+                    del grad_chunk
+                if ids is not None:
+                    head = None
+                if need_head:
+                    x = chunk_hidden_states.to(device = device, dtype = grad_logits.dtype)
+                    if grad_head is None:
+                        same_dtype = lm_head.dtype == grad_logits.dtype and not half_to_float32
+                        grad_head = torch.zeros(
+                            lm_head.shape, device = device,
+                            dtype = grad_logits.dtype if same_dtype else torch.float32,
+                        )
+                    if ids is not None:
+                        # dW[U] += g_U^T @ x on gathered row blocks (ids unique: one index_put_ per row), each block no
+                        # larger than the R x (V - |U|) logit gradients the dense backward holds.
+                        width, hidden_size = ids.numel(), x.shape[1]
+                        upcast = grad_head.dtype != grad_logits.dtype or grad_scale is not None
+                        per_id = grad_head.element_size() * (2 * hidden_size + rows if upcast else hidden_size)
+                        room = rows * (ctx.vocab - width) * grad_logits.element_size()
+                        # At least 256 rows per block (a few MiB at most): a short chunk under a wide head would
+                        # otherwise loop one row at a time.
+                        block = min(width, max(256, room // per_id))
+                        # ROCm's half-in / float32-out GEMM is a slow fallback: upcast the block there instead.
+                        out_dtype_ok = mm_out_dtype and not is_rocm_torch(torch)
+                        x_mm = x.float() if upcast and not out_dtype_ok else x
+                        for start in range(0, width, block):
+                            rows_at = (ids[start : start + block].long(),)
+                            g_t = grad_logits[:, start : start + block].t()
+                            update = grad_head[rows_at]
+                            if upcast:
+                                step = mm_float32(g_t, x_mm) if out_dtype_ok else torch.mm(g_t.float(), x_mm)
+                                if grad_scale is not None:
+                                    step.mul_(grad_scale)
+                                update.add_(step)
+                                del step
+                            else:
+                                update.addmm_(g_t, x_mm)
+                            grad_head.index_put_(rows_at, update)
+                            del rows_at, g_t, update
+                        del x_mm
+                    elif grad_scale is not None:
+                        grad_head.add_(mm_float32(grad_logits.t(), x) * grad_scale)
+                    elif grad_head.dtype == grad_logits.dtype:
+                        grad_head.addmm_(grad_logits.t(), x)
+                    elif half_to_float32:
+                        grad_head.add_(mm_float32(grad_logits.t(), x))
+                    else:
+                        grad_head.add_(grad_logits.t() @ x)
+                if need_bias:
+                    # A trainable bias forces the packed (dense) route in forward.
+                    grad_bias.add_(grad_logits.to(torch.float32).sum(0) * (1.0 if grad_scale is None else grad_scale))
+                del grad_logits
         if need_head:
             grad_head = grad_head.to(lm_head.dtype)
         if need_bias:
@@ -1741,7 +1779,9 @@ def grpo_compute_loss(
         kl_i = torch.expm1(kl_log_ratio) - kl_log_ratio
         # TRL #8664: pre-clamp non-detached per-token ratio at any level, before the loss_type dispatch.
         if use_bias_correction_kl:
-            kl_i = kl_i * (coef_1 if importance_sampling_level == "token" else torch.exp(ratio_log_ratio))
+            # Sequence coef_1 is the mean; clamp the per-token exp (past ~88 nats inf * 0 backprops nan).
+            kl_i = kl_i * (coef_1 if importance_sampling_level == "token"
+                           else torch.exp(torch.clamp(ratio_log_ratio, min = -20.0, max = 20.0)))
         # Clamp after correction so a saturated KL also stops the ratio's gradient.
         kl_i = torch.clamp(kl_i, min = -10.0, max = 10.0)
     else:
@@ -1771,21 +1811,24 @@ def grpo_compute_loss(
     elif loss_type == "vespo":
         if get_gamma_weights is None:
             raise Exception("vespo is only available in TRL 1.0.0+")
-        # rollout_rs rejected tokens leave the sequence weight (verl response_mask *= keep): neutral IS factor.
+        # TRL >= 1.18 vespo_mask = mask * (ratio > 0); the neutral IS factor keeps TRL < 1.18 (unmasked log IS sum) equal.
+        vespo_mask = ratio_mask
         vespo_is_ratio = importance_sampling_ratio
-        if rs_keep is not None and importance_sampling_ratio is not None and importance_sampling_ratio.shape == rs_keep.shape:
-            vespo_is_ratio = torch.where(rs_keep, importance_sampling_ratio, 1.0)
+        if importance_sampling_ratio is not None:
+            vespo_keep = importance_sampling_ratio > 0
+            vespo_mask = ratio_mask * vespo_keep.to(ratio_mask.dtype)
+            vespo_is_ratio = torch.where(vespo_keep, importance_sampling_ratio, 1.0)
         phi_seq = get_gamma_weights(
             advantages=advantages,
             log_ratio_per_token=ratio_log_ratio,
-            mask=ratio_mask,
+            mask=vespo_mask,
             importance_sampling_ratio=vespo_is_ratio,
             k_pos=vespo_k_pos,
             lambda_pos=vespo_lambda_pos,
             k_neg=vespo_k_neg,
             lambda_neg=vespo_lambda_neg,
         )
-        loss_i = -phi_seq * advantages * new
+        loss_i = -phi_seq * advantages * new * vespo_mask
     elif loss_type == "reinforce":
         # verl compute_policy_loss_reinforce: -sg[w] * A * log pi, no PPO clip. In bypass mode
         # (rollout logps as pi_old) w is built here from pi_theta / pi_rollout with the configured
@@ -1794,12 +1837,12 @@ def grpo_compute_loss(
         with torch.no_grad():
             if kwargs.get("rollout_logps_as_old", False) and old is not None:
                 reinforce_log_w = torch.nan_to_num((new.detach() - old) * mask, nan = 0.0)
-                reinforce_log_w = torch.clamp(reinforce_log_w, min = -20.0, max = 20.0)
+                # Aggregate first, then bound (verl: exp(clamp(masked_sum(log_ratio)))), like the vLLM IS ratio above.
                 if vllm_importance_sampling_mode in ["sequence_mask", "sequence_truncate"]:
-                    reinforce_log_w = torch.clamp(reinforce_log_w.sum(dim = -1, keepdim = True), min = -20.0, max = 20.0)
+                    reinforce_log_w = reinforce_log_w.sum(dim = -1, keepdim = True)
                 elif vllm_importance_sampling_mode in ["geometric_mask", "geometric_truncate"]:
                     reinforce_log_w = reinforce_log_w.sum(dim = -1, keepdim = True) / mask.sum(dim = -1, keepdim = True).clamp(min = 1.0)
-                reinforce_w = torch.exp(reinforce_log_w)
+                reinforce_w = torch.exp(torch.clamp(reinforce_log_w, min = -20.0, max = 20.0))
                 if vllm_importance_sampling_mode in ["token_truncate", "sequence_truncate", "geometric_truncate"]:
                     reinforce_w = torch.clamp(reinforce_w, min = vllm_importance_sampling_clip_min, max = vllm_importance_sampling_clip_max)
                 else:
@@ -2182,6 +2225,72 @@ pass
 RL_REPLACEMENTS["UnslothGRPOEntropyBonus"] = UnslothGRPOEntropyBonus
 
 
+_FP32_MIN = torch.finfo(torch.float32).min
+
+
+def _raw_entropy_rows(flat, temperature, clamp):
+    # Rows go in slices so the fp32 copies stay near 64M elements. clamp: a -inf logit has p = 0, and 0 times its
+    # log p clamped to the fp32 minimum is 0, not 0 * -inf = NaN. Off by default: it costs a pass over every slice.
+    out = torch.empty(flat.shape[0], dtype = torch.float32, device = flat.device)
+    step = max(1, (1 << 26) // max(int(flat.shape[-1]), 1))
+    for lo in range(0, flat.shape[0], step):
+        log_p = torch.log_softmax(flat[lo : lo + step].to(torch.float32) / temperature, dim = -1)
+        if clamp:
+            log_p.clamp_(min = _FP32_MIN)
+        out[lo : lo + step] = -(log_p.exp() * log_p).sum(-1)
+        del log_p
+    return out
+pass
+
+
+def grpo_raw_entropy_rows(flat, temperature):
+    """Entropy per row of softmax(flat / temperature); a NaN row (a -inf logit) is redone with the clamp, so finite
+    logits keep the unclamped bits and cost. Compiled, the clamp fuses and always runs."""
+    if torch.compiler.is_compiling():
+        return _raw_entropy_rows(flat, temperature, True), True
+    out = _raw_entropy_rows(flat, temperature, False)
+    if bool(torch.isnan(out).any()):
+        return _raw_entropy_rows(flat, temperature, True), True
+    return out, False
+pass
+
+
+class _RawLogitsEntropy(torch.autograd.Function):
+    """Per-row entropy of softmax(logits / temperature); backward recomputes the softmax instead of saving it."""
+
+    @staticmethod
+    def forward(ctx, logits, temperature):
+        V = logits.shape[-1]
+        out, ctx.clamp = grpo_raw_entropy_rows(logits.reshape(-1, V), temperature)
+        ctx.save_for_backward(logits, out)
+        ctx.temperature = temperature
+        return out.reshape(logits.shape[:-1])
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        logits, out = ctx.saved_tensors
+        temperature = ctx.temperature
+        V = logits.shape[-1]
+        flat = logits.reshape(-1, V)
+        grad = grad_output.reshape(-1).to(torch.float32)
+        grad_logits = torch.empty_like(flat)
+        step = max(1, (1 << 26) // max(int(V), 1))
+        for lo in range(0, flat.shape[0], step):
+            log_p = torch.log_softmax(flat[lo : lo + step].to(torch.float32) / temperature, dim = -1)
+            if ctx.clamp:
+                log_p.clamp_(min = _FP32_MIN)
+            scale = (grad[lo : lo + step] / -temperature).unsqueeze(-1)
+            grad_logits[lo : lo + step] = (log_p.exp() * (log_p + out[lo : lo + step].unsqueeze(-1)) * scale).to(grad_logits.dtype)
+            del log_p
+        return grad_logits.reshape(logits.shape), None
+pass
+
+
+def grpo_raw_logits_entropy(logits, temperature):
+    return _RawLogitsEntropy.apply(logits, float(temperature))
+pass
+
+
 def grpo_entropy_bonus_weights(completion_mask, entropy_mask, entropy_coef, loss_kwargs, trl_version = None, training = True):
     """Per-token weights w with sum(w * entropies) == -entropy_coef * TRL's entropy_loss.
 
@@ -2540,6 +2649,10 @@ def grpo_truncated_support_kwargs(trainer):
         return {}
     support = grpo_sampling_support(trainer)
     excluded = _grpo_engine_excluded_ids(trainer)
+    if excluded is not None and (support is None or grpo_rollout_logprobs_untruncated(trainer)) \
+            and _grpo_excluded_only_placeholders(trainer):
+        # Placeholder ids alone keep the fused full-vocabulary scorer; their mass is in the IS ratio.
+        excluded = None
     if support is None and excluded is None:
         return {}
     if grpo_rollout_logprobs_untruncated(trainer):
@@ -2672,14 +2785,31 @@ def _grpo_rollout_logprobs_processed(trainer):
 pass
 
 
+def _grpo_rollout_llm(trainer):
+    llm = getattr(trainer, "llm", None)
+    if llm is None:
+        llm = getattr(getattr(trainer, "vllm_generation", None), "llm", None)
+    return llm
+pass
+
+
+def _grpo_excluded_only_placeholders(trainer):
+    """True when every engine-masked id is a multimodal placeholder (vllm_utils._suppress_vllm_unsampleable_ids)."""
+    llm = _grpo_rollout_llm(trainer)
+    record = getattr(llm, "_unsloth_padded_vocab_bias", None) if llm is not None else None
+    placeholders = getattr(llm, "_unsloth_placeholder_ids", None) if llm is not None else None
+    if not record or not placeholders:
+        return False
+    return set(record[0]) <= set(placeholders)
+pass
+
+
 def _grpo_engine_excluded_ids(trainer):
     """Token ids the rollout engine never samples because Unsloth biases them to -inf on every
     request (vllm_utils.suppress_vllm_padded_vocab, add_new_tokens(pad_to_multiple_of = ...)
     alignment rows), as a long tensor; None if the engine generating the rollouts has none.
     vLLM applies logit_bias before truncation, so its processed logprobs leave these rows out."""
-    llm = getattr(trainer, "llm", None)
-    if llm is None:
-        llm = getattr(getattr(trainer, "vllm_generation", None), "llm", None)
+    llm = _grpo_rollout_llm(trainer)
     record = getattr(llm, "_unsloth_padded_vocab_bias", None) if llm is not None else None
     if not record:
         return None
@@ -3811,15 +3941,25 @@ def grpo_score_centering_k(trainer, loss_kwargs, rollout_logps_as_old = False, k
     if not k:
         return 0
     reason = None
+    # Hints name every setting still needed: UNTRUNCATED_LOGPROBS=0 alone lands on automatic kept-set scoring.
+    is_correction = getattr(trainer, "use_vllm", False) and loss_kwargs.get("vllm_importance_sampling_correction", False)
+    bypass_hint = "" if rollout_logps_as_old or not is_correction else " and UNSLOTH_GRPO_ROLLOUT_LOGPROBS_AS_OLD=1"
     if kept_set_scoring:
-        reason = ("needs full-vocabulary trainer logprobs, but kept-set scoring is on (truncated vLLM sampling)")
+        reason = ("needs full-vocabulary trainer logprobs, but kept-set scoring is on (truncated vLLM sampling; "
+                  f"set UNSLOTH_GRPO_TRUNCATED_SUPPORT=0{bypass_hint}, or sample without top_k / top_p / min_p)")
     elif grpo_rollout_logprobs_untruncated(trainer) and grpo_sampling_support(trainer) is not None:
         reason = ("needs the sampler's own logprobs, but this vLLM engine returns them from before "
-                  "top_k / top_p / min_p (set UNSLOTH_VLLM_UNTRUNCATED_LOGPROBS=0, or sample without those filters)")
+                  "top_k / top_p / min_p (set UNSLOTH_VLLM_UNTRUNCATED_LOGPROBS=0 and "
+                  f"UNSLOTH_GRPO_TRUNCATED_SUPPORT=0{bypass_hint}, or sample without those filters)")
     elif not rollout_logps_as_old and getattr(trainer, "use_vllm", False) \
             and loss_kwargs.get("vllm_importance_sampling_correction", False):
         reason = ("with the vLLM importance-sampling correction needs bypass mode "
                   "(UNSLOTH_GRPO_ROLLOUT_LOGPROBS_AS_OLD=1), so the head and the sampled token share one weight")
+    if reason is None and getattr(trainer, "use_vllm", False):
+        blockers = grpo_truncated_support_blockers(trainer)
+        if blockers:
+            reason = ("needs the vLLM sampler's q to be the policy's own distribution, but the rollouts use "
+                      + ", ".join(blockers))
     if reason is None:
         return k
     if not getattr(trainer, "_unsloth_score_centering_off_warned", False):
@@ -4255,23 +4395,43 @@ def grpo_host_lengths_to_device(lengths, device):
 pass
 
 
-def grpo_packing_bins(lengths, cap):
+def grpo_packing_bins(lengths, cap, padded = False):
     """Contiguous row ranges [(lo, hi), ...] whose real tokens each fit one packed forward of at most `cap` tokens
     (one padded [batch_size, L] mini-batch's). Greedy, so it never needs more forwards than the padded loop's
-    mini-batches. None when one row alone does not fit (the padded loop runs instead)."""
+    mini-batches. None when one row alone does not fit (the padded loop runs instead).
+    padded=True: the model re-pads a packed forward to one row per document (_unsloth_packed_rows_per_document),
+    so a bin costs its non-empty rows times its longest row."""
     limit = int(cap)
-    bins, lo, total = [], 0, 0
+    bins, lo, total, rows, longest = [], 0, 0, 0, 0
     for i, n in enumerate(lengths):
         n = int(n)
         if n > limit:
             return None
-        if total + n > limit and i > lo:
+        if padded:
+            cost = (rows + (n > 0)) * max(longest, n)
+        else:
+            cost = total + n
+        if cost > limit and i > lo:
             bins.append((lo, i))
-            lo, total = i, 0
+            lo, total, rows, longest = i, 0, 0, 0
         total += n
+        rows += n > 0
+        longest = max(longest, n)
     if lo < len(lengths):
         bins.append((lo, len(lengths)))
     return bins
+pass
+
+
+def grpo_packing_forward_tokens(lengths, bins, padded = False):
+    """Tokens of the largest packed forward over `bins`: the size the trusted envelope, the unsafe mark and an OOM
+    refer to. padded=True: documents times the longest one (the model re-pads per document)."""
+    largest = 0
+    for lo, hi in bins:
+        part = [int(n) for n in lengths[lo:hi] if int(n) > 0]
+        if part:
+            largest = max(largest, len(part) * max(part) if padded else sum(part))
+    return largest
 pass
 
 
@@ -4769,6 +4929,17 @@ def grpo_accumulated_loss(
                     input_ids, logits_to_keep, _sc_k, trainer.processing_class.pad_token_id,
                 )
         if not _sc_k and os.environ.get("UNSLOTH_GRPO_SCORE_CENTERING", "0").strip().lower() not in ("", "0", "false", "off", "no"):
+            if not (kwargs.get("loss_type", "grpo") == "reinforce" and getattr(trainer, "use_vllm", False)) \
+                    and not getattr(trainer, "_unsloth_score_centering_off_warned", False):
+                # grpo_score_centering_k already warns for its own refusals; only uncalled runs warn here.
+                from unsloth_zoo.log import logger as _zoo_logger
+                _zoo_logger.warning(
+                    "Unsloth: UNSLOTH_GRPO_SCORE_CENTERING is set, but score centering needs loss_type = "
+                    f"\"reinforce\" with vLLM rollouts (use_vllm = True); this run has loss_type = "
+                    f"{kwargs.get('loss_type', 'grpo')!r}, use_vllm = {getattr(trainer, 'use_vllm', False)}. "
+                    "Score centering is off for this run."
+                )
+                trainer._unsloth_score_centering_off_warned = True
             # Centering is off for this loss: stop the generate wrapper recording heads nobody reads.
             from unsloth_zoo.score_centering import pause_score_centering_record as _sc_pause
             _sc_pause()
@@ -5049,18 +5220,13 @@ def grpo_accumulated_loss(
         def _raw_logits_entropies(logits):
             # The forward already scaled / softcapped these; same temperature as the logprobs.
             if _entropy_bonus_on:
-                log_p = torch.log_softmax(logits.to(torch.float32) / temperature, dim = -1)
-                return -(log_p.exp() * log_p).sum(-1)
-            # Mask only (top_entropy_quantile): TRL scores entropies under no_grad, so no graph is kept,
-            # and rows go in slices so the fp32 copies stay near 64M elements, not the whole [B, T, V].
+                # Recomputed in backward: autograd would keep two fp32 [rows, V] tensors for the bonus gradient.
+                from unsloth_zoo.rl_replacements import grpo_raw_logits_entropy
+                return grpo_raw_logits_entropy(logits, temperature)
+            # Mask only (top_entropy_quantile): TRL scores entropies under no_grad, so no graph is kept.
+            from unsloth_zoo.rl_replacements import grpo_raw_entropy_rows
             with torch.no_grad():
-                flat = logits.reshape(-1, logits.shape[-1])
-                out = torch.empty(flat.shape[0], dtype = torch.float32, device = logits.device)
-                step = max(1, (1 << 26) // max(int(flat.shape[-1]), 1))
-                for lo in range(0, flat.shape[0], step):
-                    log_p = torch.log_softmax(flat[lo : lo + step].to(torch.float32) / temperature, dim = -1)
-                    out[lo : lo + step] = -(log_p.exp() * log_p).sum(-1)
-                    del log_p
+                out = grpo_raw_entropy_rows(logits.reshape(-1, logits.shape[-1]), temperature)[0]
                 return out.reshape(logits.shape[:-1])
 
         import math
@@ -5125,8 +5291,8 @@ def grpo_accumulated_loss(
                     _pg_funcs = ()
             grpo_accumulated_loss._pg_funcs = _pg_funcs
         # Skip PG under vLLM (fast_inference=True): rollout dominates the step, so the
-        # saving is small and the first-use self-verify is net overhead.
-        _pg_engage = bool(_pg_funcs) and not getattr(trainer, "use_vllm", False) and not _need_entropy
+        # saving is small, first-use self-verify is net overhead. Entropy stays on PG: target head rows match packed.
+        _pg_engage = bool(_pg_funcs) and not getattr(trainer, "use_vllm", False)
         # Collective forwards (sharded FSDP2): PG's layout and verify forward are rank-local, so ranks would
         # run different forward counts. Its own line: unsloth rewrites the one above.
         _pg_engage = _pg_engage and not _collective_forwards
@@ -5147,6 +5313,7 @@ def grpo_accumulated_loss(
         # (prefix grad once = sum of G repeats, identical math). Off/failed/unverified ->
         # full-row packed path runs as before.
         _pg_result = None
+        _pg_entropies = None
         _pg_use = False
         _pg_skip_pack = False
         _pg_num_gen = getattr(trainer, "num_generations", None)
@@ -5338,20 +5505,27 @@ def grpo_accumulated_loss(
                 _pack_T = sum(_pack_nz_cpu)
                 _pack_W = logits_to_keep + max_left_pad
                 _pack_maxseg = max(_pack_nz_cpu) if _pack_nz_cpu else 0
-                # sliding-window models lose the per-sequence local window in a packed stream
+                # sliding-window models lose the per-sequence local window in a packed stream, unless the model
+                # splits packed rows into one row per document itself (Unsloth's DeepSeek-V4.1)
                 _pack_sw = getattr(getattr(unwrapped_model, "config", None), "sliding_window", None)
-                _pack_sw_ok = not (isinstance(_pack_sw, int) and _pack_sw > 0 and _pack_maxseg > _pack_sw)
+                _pack_sw_ok = getattr(unwrapped_model, "_unsloth_packed_rows_per_document", False) is True or not (
+                    isinstance(_pack_sw, int) and _pack_sw > 0 and _pack_maxseg > _pack_sw
+                )
                 _pack_unsafe = getattr(unwrapped_model, "_unsloth_seq_packing_grad_unsafe_T", None)
                 # One packed forward per bin of whole rows, each within one padded [batch_size, L] mini-batch's
                 # tokens (the chunked loop's cap): a batch that fits is one bin, as before, and a larger one packs
                 # in a few bins instead of falling back to the padded loop. None: one row alone does not fit.
-                from unsloth_zoo.rl_replacements import grpo_packing_bins, grpo_packing_multirow_counts
-                _pack_bins = grpo_packing_bins(_pack_lengths_cpu, batch_size * _pack_L)
+                from unsloth_zoo.rl_replacements import (
+                    grpo_packing_bins, grpo_packing_forward_tokens, grpo_packing_multirow_counts,
+                )
+                # The model re-pads each packed forward to one row per document: bins and sizes count that.
+                _pack_per_doc = getattr(unwrapped_model, "_unsloth_packed_rows_per_document", False) is True
+                _pack_bins = grpo_packing_bins(_pack_lengths_cpu, batch_size * _pack_L, padded = _pack_per_doc)
                 _pack_capped = _pack_bins is None
-                if _pack_bins is not None and len(_pack_bins) > 1:
-                    # From here on _pack_T is the longest packed forward's tokens: the length the trusted envelope,
+                if _pack_bins is not None and (_pack_per_doc or len(_pack_bins) > 1):
+                    # From here on _pack_T is the largest packed forward's tokens: the length the trusted envelope,
                     # the unsafe mark and an OOM refer to.
-                    _pack_T = max(sum(_pack_lengths_cpu[_b_lo:_b_hi]) for _b_lo, _b_hi in _pack_bins)
+                    _pack_T = grpo_packing_forward_tokens(_pack_lengths_cpu, _pack_bins, padded = _pack_per_doc)
                 # skip the whole packed forward for a known-unsafe length region (a prior moderate mismatch or a
                 # packed OOM), before the flatten and the active-row read, so a capped batch costs one sync
                 _pack_capped = _pack_capped or (_pack_unsafe is not None and _pack_T >= _pack_unsafe)
@@ -5600,8 +5774,9 @@ def grpo_accumulated_loss(
         # ---- PrefixGrouper resolution + first-use self-verify (grad) ----
         # Verify runs under no_grad, then a separate grad forward builds new_logprobs,
         # so no inference tensors are saved for backward.
-        def _pg_grad_forward(defer = False):
+        def _pg_grad_forward(defer = False, entropy = False):
             _pg_chunks = max(1, total_rows * multiplier)
+            _pg_raw = False
             with autocaster:
                 _h = unwrapped_model(
                     input_ids = _pg_layout.flat_ids,
@@ -5620,12 +5795,13 @@ def grpo_accumulated_loss(
                 # that same signature, which skips the lm_head matmul and the scale /
                 # softcap the forward already applied.
                 if _h.shape[-1] != lm_head.shape[1]:
+                    _pg_raw = True
                     def _pg_fn(_pg_h, _pg_lm, _pg_ids, _pg_n, _pg_lsm, _pg_lsd, _pg_lsc, _pg_t):
                         return chunked_selective_log_softmax(
                             _pg_h, _pg_ids, temperature = _pg_t, chunks = _pg_n,
                         )
                 else:
-                    _fp32_bind()
+                    _fp32_bind(entropy)
                     if defer:
                         # The loss scores these rows: (placeholder log-probs, (hidden, ids, slots)), as extract_logps
                         _pg_lay = _pg_layout
@@ -5641,11 +5817,30 @@ def grpo_accumulated_loss(
                     if lm_head_bias is not None:
                         from functools import partial
                         _pg_fn = partial(_pg_fn, lm_head_bias = lm_head_bias)
-                _pg_lp = _pg_layout.extract_logps(
-                    _h, lm_head, _pg_fn,
-                    _pg_chunks, logit_scale_multiply, logit_scale_divide,
-                    logit_softcapping, temperature,
-                )  # [total_rows, W] with grad
+                if entropy:
+                    _pg_lay = _pg_layout
+                    _pg_dev = _h.device
+                    _pg_ph = _h[0, _pg_lay.tgt_pred.to(_pg_dev), :].unsqueeze(0)
+                    _pg_ids = _pg_lay.flat_ids[0, _pg_lay.tgt_flat].to(_pg_dev).unsqueeze(0)
+                    if _pg_raw:
+                        _pg_sel = chunked_selective_log_softmax(
+                            _pg_ph, _pg_ids, temperature = temperature, chunks = _pg_chunks,
+                        )
+                        _pg_en = _raw_logits_entropies(_pg_ph)
+                    else:
+                        _pg_sel, _pg_en = _hidden_logps_and_entropies(_pg_ph, _pg_ids, _pg_chunks)
+                    _pg_dest = _pg_lay.tgt_rows.to(_pg_dev) * _pg_lay.L + _pg_lay.tgt_cols.to(_pg_dev)
+                    _pg_grid = lambda v: torch.zeros(  # noqa: E731
+                        _pg_lay.total_rows * _pg_lay.L, dtype = torch.float32, device = _pg_dev,
+                    ).index_put((_pg_dest,), v[0].to(torch.float32)).view(_pg_lay.total_rows, _pg_lay.L)[:, -_pg_lay.W:]
+                    _pg_lp = (_pg_grid(_pg_sel), _pg_grid(_pg_en))
+                    _pg_ph = _pg_sel = _pg_en = None
+                else:
+                    _pg_lp = _pg_layout.extract_logps(
+                        _h, lm_head, _pg_fn,
+                        _pg_chunks, logit_scale_multiply, logit_scale_divide,
+                        logit_softcapping, temperature,
+                    )
                 # GPT-OSS offload race guard
                 device_synchronize()
                 return _pg_lp
@@ -5701,13 +5896,21 @@ def grpo_accumulated_loss(
                     # free the packed graph BEFORE the grad forward: holding both can OOM when
                     # PG alone would fit, and on PG failure the padded loop recomputes anyway.
                     _pack_hidden = _pack_sel = _pack_result = None
+                    _pack_ent = _pack_entropies = None
                     _pg_phase_verify = False   # packed freed: an OOM below is PG-alone
-                    _pg_result = _pg_grad_forward(defer = _fused_route)
+                    _pg_result = _pg_grad_forward(defer = _fused_route, entropy = _need_entropy)
                     if isinstance(_pg_result, tuple):
-                        _pg_result, _fused_pg = _pg_result
+                        # 2nd item: entropies, or (fused route) deferred lm_head inputs; the 1st is then a placeholder.
+                        _pg_result, _pg_second = _pg_result
+                        if torch.is_tensor(_pg_second):
+                            _pg_entropies = _pg_second
+                        else:
+                            _fused_pg = _pg_second
+                        _pg_second = None
                     _pg_use = True
             except Exception as _pg_err2:
                 _pg_use = False
+                _pg_result = _pg_entropies = None
                 os.environ["UNSLOTH_RETURN_HIDDEN_STATES"] = "1"
                 # untrust this signature so the next batch runs the packed path again
                 _pg_v = getattr(unwrapped_model, "_unsloth_prefix_grouper_grad_verified", None)
@@ -5728,6 +5931,9 @@ def grpo_accumulated_loss(
 
         if _pg_use and _pg_result is not None:
             new_logprobs = _pg_result            # PrefixGrouper verified -> skip the loop
+            if _pg_entropies is not None:
+                all_entropies_list = [_pg_entropies]
+            _pg_entropies = None
             zipped_inputs = []
         elif _pack_use and _pack_result is not None:
             new_logprobs = _pack_result          # verified -> skip the loop

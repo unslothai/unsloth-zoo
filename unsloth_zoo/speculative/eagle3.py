@@ -46,6 +46,7 @@ from transformers import Trainer, TrainingArguments
 
 from .trainer import token_average_scale
 from .capture import effective_lm_head_weight, resolve_text_parts, run_frozen_target
+from .soft_ce import fused_soft_kl, fused_soft_kl_may_run
 
 # Target text model_types where llama.cpp exposes layer inputs (t_layer_inp) and vLLM 0.31 implements SupportsEagle3;
 # Mistral converts to llama.cpp's llama arch.
@@ -555,9 +556,21 @@ def eagle3_chunked_loss(drafter, step_hidden, final_hidden, lm_head_weight, loss
     weight = weight.to(drafter.fc.weight.device)
 
     def chunk_kl(h, th):
-        logp = F.log_softmax(drafter.logits(h).float(), dim = -1)
+        logits = drafter.logits(h)
+        teacher = None
+        if teacher_logit_softcap is None and fused_soft_kl_may_run(logits):
+            with torch.no_grad():
+                teacher = F.linear(th.to(weight.dtype), weight)
+            fused = fused_soft_kl(logits, teacher)
+            if fused is not None:
+                return fused
+        logp = F.log_softmax(logits.float(), dim = -1)
+        del logits
         with torch.no_grad():
-            teacher = F.linear(th.to(weight.dtype), weight).to(logp.dtype)
+            # The torch path frees the raw logits before the teacher logits exist (lower peak memory).
+            if teacher is None:
+                teacher = F.linear(th.to(weight.dtype), weight)
+            teacher = teacher.to(logp.dtype)
             if teacher_logit_softcap is not None:
                 teacher = teacher_logit_softcap * torch.tanh(teacher / teacher_logit_softcap)
             p = F.softmax(teacher.float(), dim = -1)

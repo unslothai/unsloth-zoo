@@ -151,20 +151,47 @@ def _pack_ascending(selected):
     n_kv = selected.shape[-1]
     ar = torch.arange(n_kv, device = selected.device, dtype = torch.int32)
     num = selected.sum(dim = -1, dtype = torch.int32)
-    ids = torch.where(selected, ar, n_kv).argsort(dim = -1).to(torch.int32)
+    # Stable: unselected tail stays ascending, as in create_block_mask's lists.
+    ids = torch.where(selected, ar, n_kv).argsort(dim = -1, stable = True).to(torch.int32)
     return num, ids
 
 
-def tile_block_mask(any_tiles, all_tiles, mask_mod, q_len, kv_len):
+@functools.lru_cache(maxsize = None)
+def _from_kv_blocks_skips_q_blocks():
+    import inspect
     from torch.nn.attention.flex_attention import BlockMask
-    full = all_tiles
+    try:
+        return "compute_q_blocks" in inspect.signature(BlockMask.from_kv_blocks).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def tile_block_mask(any_tiles, all_tiles, mask_mod, q_len, kv_len, block_size = _TILE):
+    from torch.nn.attention.flex_attention import BlockMask
     partial = any_tiles & ~all_tiles
-    kv_num, kv_ids = _pack_ascending(partial)
-    full_num, full_ids = _pack_ascending(full)
-    return BlockMask.from_kv_blocks(
-        kv_num, kv_ids, full_num, full_ids,
-        BLOCK_SIZE = _TILE, mask_mod = mask_mod, seq_lengths = (q_len, kv_len),
+    grid = (-(-q_len // block_size), -(-kv_len // block_size))
+    if (
+        torch.compiler.is_compiling() or not _from_kv_blocks_skips_q_blocks()
+        or partial.shape != all_tiles.shape or tuple(partial.shape[-2:]) != grid
+    ):
+        kv_num, kv_ids = _pack_ascending(partial)
+        full_num, full_ids = _pack_ascending(all_tiles)
+        return BlockMask.from_kv_blocks(
+            kv_num, kv_ids, full_num, full_ids,
+            BLOCK_SIZE = block_size, mask_mod = mask_mod, seq_lengths = (q_len, kv_len),
+        )
+    # Avoids from_kv_blocks' own q transpose (a dense scatter per list), which dominated short builds.
+    both = torch.stack((partial, all_tiles))
+    kv_num, kv_ids = _pack_ascending(both)
+    # .contiguous() as in _transpose_ordered: else flex compiles a non-bit-identical dK/dV kernel.
+    q_num, q_ids = _pack_ascending(both.transpose(-2, -1).contiguous())
+    mask = BlockMask.from_kv_blocks(
+        kv_num[0], kv_ids[0], kv_num[1], kv_ids[1],
+        BLOCK_SIZE = block_size, mask_mod = mask_mod, seq_lengths = (q_len, kv_len), compute_q_blocks = False,
     )
+    mask.q_num_blocks, mask.q_indices = q_num[0], q_ids[0]
+    mask.full_q_num_blocks, mask.full_q_indices = q_num[1], q_ids[1]
+    return mask
 
 
 def _pad_to(x, dim, size, value):

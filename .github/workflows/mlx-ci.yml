@@ -107,7 +107,6 @@ jobs:
         # silently remove the very check that is supposed to tell us whether the
         # next release is safe to adopt.
         #
-        # Also past mlx-vlm's <=0.8.1 ceiling (and transformers with it): non-gating.
         if: matrix.mlx == 'latest'
         run: |
           pip install --upgrade mlx mlx-lm mlx-vlm
@@ -185,6 +184,10 @@ jobs:
         # so runs nowhere: bit-exactness per quantization mode, the gather count
         # dropping from three to two, eligibility refusals and scope restoration.
         run: python -m pytest tests/test_mlx_moe_metal.py -v -rs
+
+      - name: tests/test_mlx_repack_metal.py
+        # Fast Verify lane-tile and compact-record repacking: bit-exact round trips, reader parity and restore paths.
+        run: python -m pytest tests/test_mlx_repack_metal.py -v -rs
 
       - name: tests/test_mlx_decode_metal.py
         # The recurrent decode conv/SiLU kernel: bit-exactness against the native

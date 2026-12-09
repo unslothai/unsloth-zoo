@@ -706,9 +706,13 @@ _TRITON_GROUPED_MM_AUTO_ROWS = {
 # ROCm 7.13 / 7.14 it fails the training-shaped probe, so the LoRA GEMMs ran as about 3.8k per-expert mm per step.
 # gfx1151 (Strix Halo) LoRA GEMMs on Triton, Qwen3-30B-A3B layer shape (E 128, top-8), r16, bf16: 1.26x step speed on
 # Linux. Windows (triton-windows) timed 1.76x on one box and 0.94x on another, so auto keeps it on the loop there.
-# Base-sized classes are not timed yet and stay on torch; other ROCm archs keep the loop. =1 forces Triton anywhere.
+# Linux gfx1151 "many" base GEMMs up to 64 rows/expert on Triton: 21% faster step on Qwen3.8-Flash-Next UD-IQ1_S GGUF
+# LoRA (E 512, ~40 rows/expert), same losses. At E 128 / 256 rows/expert the loop wins (Triton fwd 0.66-0.75x), hence
+# the cap. Other base classes and ROCm archs keep the loop. =1 forces Triton anywhere, =0 keeps torch.
+# ROCm auto also needs a K-major base weight (HF's [E, out, in] stack seen as [E, K, N]): gfx1151 bf16 Triton over the
+# loop was 0.83-2.5x there, 0.11-0.58x on an N-major stack, which a backward dX reads, so the op itself checks too.
 _TRITON_GROUPED_MM_AUTO_ROWS_ROCM = {
-    (11, 5): {"lora": -1, "many": 0, "few": 0, "dw": 0, "dw_few": 0},
+    (11, 5): {"lora": -1, "many": 64, "few": 0, "dw": 0, "dw_few": 0},
 }
 _TRITON_GROUPED_MM_CAPABILITY = {}
 _TRITON_GROUPED_MM_POLICY = {}
@@ -805,7 +809,26 @@ def _triton_grouped_mm_wanted(inputs, weight) -> bool:
     E, K, N = weight.shape
     if E == 0 or inputs.shape[1] != K or N == 0:
         return False
+    if _triton_grouped_mm_layout_declines(device, weight):
+        return False
     return _triton_grouped_mm_rows_ok(device, inputs.shape[0], E, K, N)
+
+
+@_assume_constant_result
+def _triton_grouped_mm_needs_k_major(index):
+    """ROCm auto mode: base-sized GEMMs take Triton only on a K-major weight (see _TRITON_GROUPED_MM_AUTO_ROWS_ROCM).
+    Forced (=1) and NVIDIA keep any layout."""
+    mode = (os.environ.get("UNSLOTH_MOE_GROUPED_TRITON") or "auto").strip().lower()
+    return mode == "auto" and not _GROUPED_MM_TRITON_STANDIN and is_rocm_torch(torch)
+
+
+def _triton_grouped_mm_layout_declines(device, weight):
+    """True when the ROCm layout rule keeps this base-sized GEMM on the loop (LoRA-sized GEMMs are not gated)."""
+    E, K, N = weight.shape
+    if _triton_grouped_mm_kind(K, N, E) == "lora" or not _triton_grouped_mm_needs_k_major(device.index):
+        return False
+    # is_contiguous, not a stride compare: traced dynamic-shape backward graphs then see a plain bool.
+    return not weight.transpose(-2, -1).is_contiguous()
 
 
 def _triton_grouped_mm_rows_ok(device, M, E, K, N):
@@ -821,8 +844,21 @@ def _grouped_mm_triton_impl(inputs, weight, offsets):
     from unsloth_zoo.temporary_patches import moe_grouped_fp16 as mg
     if not mg.triton_grouped_available(inputs.device):
         mg.GENERIC_CALLS["fallback"] += 1
-        return _grouped_mm_eager(inputs, weight, offsets).contiguous()
+        return _grouped_mm_eager_all_rows(inputs, weight, offsets)
+    if _triton_grouped_mm_layout_declines(inputs.device, weight) and not _cuda_capturing(inputs.device):
+        # Inside the opaque op so traced graphs never branch on it; a capture keeps the kernel (the loop syncs).
+        return _grouped_mm_eager_all_rows(inputs, weight, offsets)
     return mg.generic_grouped_mm(inputs, weight, offsets)
+
+
+def _grouped_mm_eager_all_rows(inputs, weight, offsets):
+    # The per-expert loop stops at offsets[-1]; the op promises M rows (a dX of fewer rows fails autograd's check).
+    # Autocast off: the op promises inputs' dtype, as the Triton kernel returns.
+    with torch.autocast(device_type = inputs.device.type, enabled = False):
+        out = _grouped_mm_eager(inputs, weight, offsets)
+        if out.shape[0] != inputs.shape[0]:
+            out = torch.cat((out, out.new_zeros((inputs.shape[0] - out.shape[0], out.shape[1]))))
+    return out.contiguous()
 
 
 def _grouped_mm_triton_wgrad_impl(inputs, grad, offsets):
@@ -1494,24 +1530,28 @@ def _moe_base_and_lora(inputs, offsets, weight_provider, recompute, plan, lora, 
 
 def _nf4_fused_base_mm(inputs, offsets, source, proj_type, hidden_dim, model_type, experts_module):
     """UNSLOTH_MOE_NF4_FUSED grouped GEMM on a frozen NF4 stack; None keeps the dequant path."""
-    if os.environ.get("UNSLOTH_MOE_NF4_FUSED", "0") in ("", "0") or not _base_is_recomputable(source):
+    if os.environ.get("UNSLOTH_MOE_NF4_FUSED", None) in ("", "0"):
+        return None   # explicit off: never import the kernel module
+    param = source
+    while hasattr(param, "base_layer"):
+        param = param.base_layer
+    if Params4bit is None or not isinstance(param, Params4bit):
+        return None   # 16-bit / packed stacks: no shape guard or fallback count under the sm120 default
+    if getattr(getattr(param, "quant_state", None), "quant_type", "nf4") != "nf4":
+        return None
+    try:
+        from unsloth_zoo.temporary_patches.moe_nf4_grouped import maybe_nf4_grouped_mm, nf4_auto_fused, nf4_fused_mode
+    except Exception:
+        return None
+    # Unset means the per-device default (fused auto on sm120), not off.
+    if nf4_fused_mode(inputs.device) == "0" or not _base_is_recomputable(source):
         return None
     cache = _expert_cache_module()
     if cache is not None:
-        # The param the dequant path decodes (_get_base_weight unwrapping), in the dtype it will ask for.
-        param = source
-        while hasattr(param, "base_layer"):
-            param = param.base_layer
-        if not isinstance(param, torch.Tensor) and hasattr(param, "weight"):
-            param = param.weight
         if _expert_cache_get(cache, param, inputs.dtype, count = False) is not None:
             return None   # a cached 16-bit stack makes the dequant path's decode free
-    try:
-        from unsloth_zoo.temporary_patches.moe_nf4_grouped import maybe_nf4_grouped_mm, nf4_auto_fused, nf4_fused_mode
-    except ImportError:
-        return None
     if (
-        not torch.compiler.is_compiling() and nf4_fused_mode() == "auto"
+        not torch.compiler.is_compiling() and nf4_fused_mode(inputs.device) == "auto"
         and not nf4_auto_fused(inputs.shape[0], offsets.shape[0], inputs.device)
     ):
         # Eager has no recompile to avoid: above the cap take the regular dequant path, where the LoRA fold and the
@@ -1903,6 +1943,13 @@ def _slice_takes_triton(inputs, weight, plan):
         and _triton_grouped_mm_rows_ok(inputs.device, plan.num_rows, plan.num_experts, K, N)
     ):
         return False
+    # Same ROCm layout rule as _grouped_mm_triton_impl; when traced, the slice op's body applies it.
+    if _triton_grouped_mm_layout_declines(inputs.device, weight) and not torch.compiler.is_compiling() \
+            and not _cuda_capturing(inputs.device):
+        return False
+    if torch.compiler.is_compiling():
+        # The self-check launches kernels and syncs: evaluate it outside the trace.
+        return _triton_grouped_self_check_passed(inputs.device.type, inputs.device.index)
     from unsloth_zoo.temporary_patches import moe_grouped_fp16 as mg
     return mg.triton_grouped_available(inputs.device)
 
@@ -1910,6 +1957,8 @@ def _slice_takes_triton(inputs, weight, plan):
 def _grouped_mm_slice(inputs, weight, offsets, plan):
     """Grouped matmul for a slice of a planned problem; the Triton choice and tiles follow the whole (rows, experts) problem so each slice's result matches it."""
     if _slice_takes_triton(inputs, weight, plan):
+        if torch.compiler.is_compiling() and _GROUPED_MM_SLICE_TRITON_OP is not None:
+            return _GROUPED_MM_SLICE_TRITON_OP(inputs, weight, offsets, plan.num_rows, plan.num_experts)
         from unsloth_zoo.temporary_patches import moe_grouped_fp16 as mg
         return mg.generic_grouped_mm(
             inputs.contiguous(), weight, offsets, config_rows = (plan.num_rows, plan.num_experts),
@@ -1917,11 +1966,46 @@ def _grouped_mm_slice(inputs, weight, offsets, plan):
     return _grouped_mm_eager(inputs, weight, offsets)
 
 
+def _grouped_mm_slice_triton_impl(inputs, weight, offsets, num_rows, num_experts):
+    if _triton_grouped_mm_layout_declines(inputs.device, weight) and not _cuda_capturing(inputs.device):
+        return _grouped_mm_eager_all_rows(inputs, weight, offsets)
+    from unsloth_zoo.temporary_patches import moe_grouped_fp16 as mg
+    return mg.generic_grouped_mm(inputs.contiguous(), weight, offsets, config_rows = (num_rows, num_experts))
+
+
+def _register_grouped_mm_slice_triton_op():
+    """_grouped_mm_slice's Triton branch as an opaque traced op; no autograd formula, as _GroupedMMSelectiveRecompute runs it under no_grad."""
+    if not hasattr(torch, "library") or not hasattr(torch.library, "custom_op"):
+        return None
+    try:
+        return torch.ops.unsloth_zoo.grouped_mm_slice_triton.default
+    except (AttributeError, RuntimeError):
+        pass
+    try:
+        @torch.library.custom_op("unsloth_zoo::grouped_mm_slice_triton", mutates_args = ())
+        def grouped_mm_slice_triton(
+            inputs: torch.Tensor, weight: torch.Tensor, offsets: torch.Tensor, num_rows: int, num_experts: int,
+        ) -> torch.Tensor:
+            return _grouped_mm_slice_triton_impl(inputs, weight, offsets, num_rows, num_experts)
+
+        @grouped_mm_slice_triton.register_fake
+        def _(inputs, weight, offsets, num_rows, num_experts):
+            return inputs.new_empty((inputs.shape[0], weight.shape[-1]))
+
+        return torch.ops.unsloth_zoo.grouped_mm_slice_triton.default
+    except Exception:
+        return None
+
+
+_GROUPED_MM_SLICE_TRITON_OP = _register_grouped_mm_slice_triton_op()
+
+
 def _slice_reads_views(inputs, weight, plan):
     # Views match the copy's bits only on Triton and the sm90/sm100 grouped GEMMs (behind the view probe); a per-expert
     # cuBLAS loop differs since a transposed operand takes another kernel (T4 fp16 K 5760: 3x max error).
     if _slice_takes_triton(inputs, weight, plan):
-        return True
+        # Traced, a ROCm layout decline passes the gate but the op body loops: copy, as eager does.
+        return not (torch.compiler.is_compiling() and _triton_grouped_mm_layout_declines(inputs.device, weight))
     device = inputs.device
     if device.type != "cuda" or is_rocm_torch(torch):
         return False
@@ -1983,7 +2067,11 @@ def _mxfp4_expert_layout(source, proj_type, hidden_dim, model_type, experts_modu
     if not is_packed_expert_param(param) or param.requires_grad:
         return None
     transposed = packed_param_transposed(param)
-    cache = experts_module.__dict__.setdefault("_unsloth_mxfp4_layout", {})
+    # getattr / setattr, not __dict__.setdefault: dynamo cannot trace a module __dict__ method (a graph break per layer).
+    cache = getattr(experts_module, "_unsloth_mxfp4_layout", None)
+    if cache is None:
+        cache = {}
+        experts_module._unsloth_mxfp4_layout = cache
     key = (proj_type, hidden_dim, model_type, transposed, tuple(param._original_shape), type(param).__name__)
     if key not in cache:
         # preprocess_weight on a meta stand-in: identity or a transpose view, anything else is unsupported.
@@ -2003,17 +2091,42 @@ def _mxfp4_expert_layout(source, proj_type, hidden_dim, model_type, experts_modu
     return None if transpose_b is None else (param, transpose_b)
 
 
+def _mxfp4_default_max_rows(capability):
+    """Fused MXFP4 GEMM auto cutoff, rows per expert: dequant + cuBLAS wins from 192 on B200, from 768 on sm_120
+    (measured on RTX 5090 only; sm_121 unmeasured)."""
+    return 768 if tuple(capability) == (12, 0) else 192
+
+
+@_assume_constant_result
+def _mxfp4_auto_max_rows(device):
+    """Cutoff for an indexed CUDA device; constant under torch.compile, as the capability dict fills mid-trace."""
+    if is_rocm_torch(torch):
+        return 192
+    return _mxfp4_default_max_rows(_triton_grouped_mm_capability(device.index))
+
+
+def _mxfp4_fused_max_rows(device):
+    value = os.environ.get("UNSLOTH_MXFP4_FUSED_MAX_ROWS")
+    if value is not None:
+        return int(value)
+    if device.type != "cuda":
+        return 192
+    if device.index is None:
+        # Resolved outside the constant call: traced, current_device() is guarded, so a device switch recompiles.
+        device = torch.device("cuda", torch.cuda.current_device())
+    return _mxfp4_auto_max_rows(device)
+
+
 def _mxfp4_fused_enabled(param, dtype, rows = None) -> bool:
-    """UNSLOTH_MXFP4_FUSED_GEMM: auto fuses below UNSLOTH_MXFP4_FUSED_MAX_ROWS (192) rows per expert (dequant plus
-    cuBLAS wins above on B200); 1 always, dequant never, 0 never plus legacy decode path."""
+    """UNSLOTH_MXFP4_FUSED_GEMM: auto fuses below UNSLOTH_MXFP4_FUSED_MAX_ROWS rows per expert (192, 768 on
+    sm_120: _mxfp4_default_max_rows); 1 always, dequant never, 0 never plus legacy decode path."""
     if dtype != torch.bfloat16 or param.device.type != "cuda":
         return False
     mode = os.environ.get("UNSLOTH_MXFP4_FUSED_GEMM", "auto")
     if mode in ("0", "dequant"):
         return False
     if mode != "1" and rows is not None:
-        limit = int(os.environ.get("UNSLOTH_MXFP4_FUSED_MAX_ROWS", "192"))
-        if rows >= limit * param.shape[0]:
+        if rows >= _mxfp4_fused_max_rows(param.device) * param.shape[0]:
             return False
     from unsloth_zoo.mxfp4_gemm import mxfp4_grouped_mm_available
     return mxfp4_grouped_mm_available(param.device)
@@ -2399,6 +2512,8 @@ def _grouped_mm_trains_on(device):
             y = torch._grouped_mm(x_d, w_d, offs = offs)
             dx, dw = torch.autograd.grad(y, (x_d, w_d), dy.to(device = device, dtype = dtype))
             spans = list(zip([0] + ends[:-1], ends))
+            # float32 on the probed device: host-BLAS CPU matmuls SIGILL on AMD ROCm wheels when the CPU lacks AVX2.
+            x, w, dy = (t.to(device = device, dtype = torch.float32) for t in (x, w, dy))
             want = (
                 ("forward", y, torch.cat([x[s:e] @ w[g] for g, (s, e) in enumerate(spans)])),
                 ("dX", dx, torch.cat([dy[s:e] @ w[g].T for g, (s, e) in enumerate(spans)])),
@@ -2408,7 +2523,7 @@ def _grouped_mm_trains_on(device):
                 # The exact answers are small integers (at most 192, exact in bf16 / fp16), so a wrong kernel misses
                 # by 1 or more. A correct one can still carry fp32 accumulation residue: gfx1151's grouped_mm gives
                 # 2**-19 where the answer is 0. Half a unit tells the two apart; `not <=` also rejects a NaN.
-                if got.shape != ref.shape or not float((got.detach().double().cpu() - ref).abs().max()) <= 0.5:
+                if got.shape != ref.shape or not float((got.detach().float() - ref).abs().max()) <= 0.5:
                     raise RuntimeError(f"{name} differs from per-expert matmuls")
         return None
     except torch.OutOfMemoryError:
@@ -2844,7 +2959,12 @@ def moe_compute_dtype(hidden_states):
         return dtype
     device_type = hidden_states.device.type
     try:
-        if device_type != "meta" and torch.amp.is_autocast_available(device_type) and torch.is_autocast_enabled(device_type):
+        # is_autocast_available is untraceable on torch <= 2.11 (a graph break per MoE layer); traced devices have autocast.
+        if (
+            device_type != "meta"
+            and (torch.compiler.is_compiling() or torch.amp.is_autocast_available(device_type))
+            and torch.is_autocast_enabled(device_type)
+        ):
             autocast_dtype = torch.get_autocast_dtype(device_type)
             if autocast_dtype in (torch.bfloat16, torch.float16):
                 return autocast_dtype
@@ -6052,8 +6172,251 @@ def _moe_fp32_reference(module) -> bool:
     return bool(_module_flag(module, "_unsloth_moe_fp32_reference", False))
 
 
+_INKLING2_SOFTCAP_EXPERTS = ("Inkling2Experts", "Inkling2LoopExperts")
+_INKLING2_STOCK_SOURCE = {}
+
+
+def _normalized_function_source(func):
+    """func's source without decorators, the def's name, indentation or blank lines; None if unreadable."""
+    import inspect
+    import re
+    import textwrap
+
+    for _ in range(10):
+        inner = getattr(func, "_unsloth_undisabled", None) or getattr(func, "__wrapped__", None)
+        if inner is None or inner is func:
+            break
+        func = inner
+    try:
+        lines = textwrap.dedent(inspect.getsource(func)).splitlines()
+    except Exception:
+        return None
+    while lines and lines[0].lstrip().startswith("@"):
+        lines.pop(0)
+    if not lines:
+        return None
+    lines[0] = re.sub(r"^def\s+\w+\s*\(", "def f(", lines[0])
+    return "\n".join(line.rstrip() for line in lines if line.strip())
+
+
+def _transformers_inkling2_class(class_name):
+    try:
+        if class_name.startswith("Inkling2Loop"):
+            from transformers.models.inkling2_loop import modeling_inkling2_loop as module
+        else:
+            from transformers.models.inkling2 import modeling_inkling2 as module
+    except Exception:
+        return None
+    return getattr(module, class_name, None)
+
+
+def _defined_in_class_module(klass, func) -> bool:
+    """func (and every wrapper layer around it) comes from klass's own file, or from torch.compile / unsloth_zoo."""
+    module_file = getattr(sys.modules.get(klass.__module__), "__file__", None)
+    if not module_file:
+        return False
+    module_file = os.path.realpath(module_file)
+    # Only torch.compile's frame wrapper and Unsloth's decorators: a grad-mode decorator would change gradients.
+    trusted = (
+        os.path.join(os.path.dirname(os.path.realpath(torch.__file__)), "_dynamo") + os.sep,
+        os.path.dirname(os.path.realpath(sys.modules["unsloth_zoo"].__file__)) + os.sep,
+    )
+    for _ in range(10):
+        code = getattr(func, "__code__", None)
+        if code is None:
+            return False
+        path = os.path.realpath(code.co_filename)
+        if path == module_file:
+            return True
+        if not path.startswith(trusted):
+            return False
+        inner = getattr(func, "_unsloth_undisabled", None) or getattr(func, "__wrapped__", None)
+        if inner is None or inner is func:
+            return False
+        func = inner
+    return False
+
+
+def _matches_transformers_inkling2(klass, attr) -> bool:
+    """klass.attr runs transformers' own Inkling 2 code: the stock class, or a copy of it (Unsloth's compiled module
+    cache re-emits the class with forward delegating to a module level `<Class>_forward` of the same source)."""
+    mine = getattr(klass, attr, None)
+    delegate = _cache_delegate(klass) if attr == "forward" else None
+    if not inspect.isfunction(mine) or not (delegate is None or inspect.isfunction(delegate)):
+        return False  # also keeps unhashable callables out of the cache key
+    key = (klass, attr, mine, delegate)  # live functions too: a patch after warmup re-checks
+    hit = _INKLING2_STOCK_SOURCE.get(key)
+    if hit is not None:
+        return hit
+    if torch.compiler.is_compiling():
+        return False  # inspect / importlib are untraceable; the first eager call fills the cache
+    ok = False
+    try:
+        stock_class = _transformers_inkling2_class(klass.__name__)
+        stock = getattr(stock_class, attr, None) if stock_class is not None else None
+        if stock is not None and mine is not None:
+            # Every wrapper layer from the class's file / torch.compile / Unsloth: a grad-mode or user wrapper fails.
+            ok = _defined_in_class_module(klass, mine) and (delegate is None or _defined_in_class_module(klass, delegate))
+            if ok and mine is not stock:
+                expected = _normalized_function_source(stock)
+                got = _normalized_function_source(mine)
+                if attr == "forward" and got is not None and f"{klass.__name__}_forward(" in got:
+                    body = [line.strip() for line in got.splitlines()[1:]]
+                    target = getattr(sys.modules.get(getattr(mine, "__module__", None)), f"{klass.__name__}_forward", None)
+                    if len(body) == 1 and body[0].startswith("return ") and target is not None:
+                        got = _normalized_function_source(target)
+                ok = expected is not None and got == expected
+    except Exception:
+        ok = False
+    _INKLING2_STOCK_SOURCE[key] = ok
+    return ok
+
+
+def _unhooked(module) -> bool:
+    return (
+        "forward" not in module.__dict__
+        and getattr(module, "_compiled_call_impl", None) is None  # Module.compile()
+        and not module._forward_hooks
+        and not module._forward_pre_hooks
+        and not module._backward_hooks
+        and not module._backward_pre_hooks
+    )
+
+
+def _global_module_hooks() -> bool:
+    m = torch.nn.modules.module
+    return bool(
+        m._global_forward_hooks or m._global_forward_pre_hooks or m._global_backward_hooks
+        or m._global_backward_pre_hooks
+    )
+
+
+def _inkling2_softcap_caps(module):
+    """(gate cap, up cap) when module._apply_gate is transformers' Inkling 2 chunk + softcapped SwiGLU, untouched;
+    else None. Hot path: the source checks are cached per class, the rest are plain dict reads."""
+    klass = type(module)
+    if klass.__name__ not in _INKLING2_SOFTCAP_EXPERTS or "_apply_gate" in module.__dict__:
+        return None
+    if not _matches_transformers_inkling2(klass, "_apply_gate"):
+        return None
+    act_fn = module._modules.get("act_fn")
+    if (
+        act_fn is None
+        or not type(act_fn).__name__.endswith("SoftcappedSwiGLU")
+        or not _unhooked(act_fn)
+        or not _matches_transformers_inkling2(type(act_fn), "forward")
+    ):
+        return None
+    caps = []
+    for name in ("gate_softcap", "up_softcap"):
+        cap = act_fn._modules.get(name)
+        if (
+            cap is None
+            or not type(cap).__name__.endswith("Softcap")
+            or not _unhooked(cap)
+            or not _matches_transformers_inkling2(type(cap), "forward")
+        ):
+            return None
+        value = cap.__dict__.get("softcap")
+        if type(value) not in (int, float) or not value or not math.isfinite(value):
+            return None
+        caps.append(float(value))
+    if _global_module_hooks():
+        return None
+    return caps[0], caps[1]
+
+
+_INKLING2_PROBE = {}
+
+
+def _cache_delegate(cls):
+    # Compiled-cache classes forward to a module level `<Class>_forward`; replacing it must re-probe.
+    return getattr(sys.modules.get(cls.__module__), f"{cls.__name__}_forward", None)
+
+
+def _autodiff_transform_active() -> bool:
+    # The fused autograd Function has no setup_context / jvp: torch.func and forward-mode AD stay eager.
+    active = getattr(torch._C, "_are_functorch_transforms_active", None)
+    if active is not None and active():
+        return True
+    return getattr(torch.autograd.forward_ad, "_current_level", -1) >= 0
+
+
+def _inkling2_gate_probe(module, gate_up, caps) -> bool:
+    """module._apply_gate equals the fused kernel's eager reference bit for bit on this device / dtype, so a class
+    level patch or a changed upstream formula keeps the eager path. Cached per class set and caps."""
+    act_fn = module._modules["act_fn"]
+    act_cls = type(act_fn)
+    gate_cap, up_cap = type(act_fn._modules["gate_softcap"]), type(act_fn._modules["up_softcap"])
+    key = (
+        type(module), act_cls, gate_cap, up_cap, caps, gate_up.dtype, str(gate_up.device),
+        type(module)._apply_gate, act_cls.forward, gate_cap.forward, up_cap.forward,
+        _cache_delegate(act_cls), _cache_delegate(gate_cap), _cache_delegate(up_cap),
+    )
+    hit = _INKLING2_PROBE.get(key)
+    if hit is not None:
+        return hit
+    if torch.compiler.is_compiling():
+        return False
+    device_ctx = torch.cuda.device(gate_up.device) if gate_up.is_cuda else contextlib.nullcontext()
+    with device_ctx:
+        if gate_up.is_cuda and torch.cuda.is_current_stream_capturing():
+            return False
+    from unsloth_zoo.temporary_patches.utils import unsloth_eager_decode
+
+    ok = False
+    try:
+        # Eager decode: a compiled-cache act_fn runs its eager body, so Inductor's rounding cannot fail the probe.
+        with torch.inference_mode(False), torch.no_grad(), device_ctx, unsloth_eager_decode():
+            gen = torch.Generator(device = gate_up.device).manual_seed(1234)
+            x = torch.randn(4, 64, device = gate_up.device, generator = gen, dtype = torch.float32) * 8
+            special = torch.tensor([caps[0], -caps[0], caps[1], -caps[1], 0.0, -0.0, 60.0, -60.0], device = x.device)
+            x[0, : special.numel()] = special
+            x[1, -special.numel():] = special
+            x = x.to(gate_up.dtype)
+            got = module._apply_gate(x)
+            want = _MOE_FUSED_SWIGLU.moe_swiglu_reference(x, _MOE_FUSED_SWIGLU.ACT_INKLING_SOFTCAP, False, *caps)
+            ok = _MOE_FUSED_SWIGLU._bits_equal(got, want)
+    except torch.cuda.OutOfMemoryError:
+        raise
+    except Exception:
+        ok = False
+    _INKLING2_PROBE[key] = ok
+    return ok
+
+
+def _fused_inkling2_softcap_gate(module, gate_up):
+    """Inkling 2's softcapped SwiGLU as one Triton kernel each way (bit-identical to its fp32 eager chain), or None."""
+    _sw = _MOE_FUSED_SWIGLU
+    if type(module).__name__ not in _INKLING2_SOFTCAP_EXPERTS:
+        return None
+    if type(gate_up) is not torch.Tensor or _sw is None or not _sw.fused_swiglu_supported(gate_up):  # FX Proxy too
+        return None
+    # Eager frames only: compiled frames, JIT tracing, torch modes and torch.func / forward AD keep the stock activation.
+    if torch.compiler.is_compiling() or torch.jit.is_tracing() or _autodiff_transform_active() or _sw.torch_mode_active():
+        return None
+    from unsloth_zoo.temporary_patches.utils import _in_non_reentrant_checkpoint
+
+    # A mode active only around backward would send the recompute eager, mismatching the fused forward's saved tensors.
+    if _in_non_reentrant_checkpoint() is True:
+        return None
+    caps = _inkling2_softcap_caps(module)
+    if caps is None:
+        return None
+    if not _inkling2_gate_probe(module, gate_up, caps):
+        return None
+    act = _sw.ACT_INKLING_SOFTCAP
+    if not _sw.fused_swiglu_self_check(gate_up.device, gate_up.dtype, act, False, caps[0], caps[1]):
+        return None
+    return _sw.moe_fused_swiglu(gate_up, act, False, caps[0], caps[1], True)
+
+
 def _apply_own_gate(module, gate_up):
     """module._apply_gate, in fp32 for fp32-reference experts (one rounding back to the activation dtype)."""
+    # Inkling 2 already computes in fp32 and rounds once, so the fused kernel also serves fp32-reference experts.
+    fused = _fused_inkling2_softcap_gate(module, gate_up)
+    if fused is not None:
+        return fused
     if _moe_fp32_reference(module):
         return module._apply_gate(gate_up.float()).to(gate_up.dtype)
     return module._apply_gate(gate_up)
@@ -6145,6 +6508,7 @@ def forward_native_grouped_mm(
     own_gate_up = None
     fused_inter = None
     selective_plan = None
+    mm1_out_fused = False
     if hasattr(self, "gate_up_proj"):
         model_type = getattr(self, "_unsloth_model_type", None)
         _gate_up_src = self.gate_up_proj
@@ -6164,6 +6528,7 @@ def forward_native_grouped_mm(
             )
         else:
             mm1_out = _nf4_fused_base_mm(permuted_input, offsets, _gate_up_src, "gate_up", hidden_dim, model_type, self)
+            mm1_out_fused = mm1_out is not None
         if _gate_up_layout is None and mm1_out is None:
             _recompute = _moe_recompute_enabled(_gate_up_src, dtype=hidden_states.dtype)
             if _recompute:
@@ -6362,6 +6727,12 @@ def forward_native_grouped_mm(
             mm2_out = _nf4_fused_base_mm(inter, offsets, _down_src, "down", hidden_dim, model_type, self)
         if _down_layout is None and mm2_out is None:
             _recompute = _moe_recompute_enabled(_down_src, dtype=hidden_states.dtype)
+            if _recompute and selective_plan is None and mm1_out_fused:
+                # fused gate_up built no plan
+                selective_plan = _selective_dequant_plan(
+                    (_down_src,), num_tokens_per_expert, inter.shape[0], experts_module = self,
+                    checkpoint_call = checkpoint_call,
+                )
             mm2_out, down_lora = _moe_base_and_lora(
                 inter, offsets, _down_provider, _recompute, selective_plan if _recompute else None, down_lora,
                 _down_src, keep_slot, "down",
@@ -6596,9 +6967,8 @@ def forward_triton_grouped_gemm(
 
     top_k = top_k_index.shape[1]
     compute_dtype = _triton_moe_compute_dtype(self, hidden_states)
-    # The gate_up GEMM reads X in compute_dtype as plain bf16 training does; a float32 X runs in float32, whose default
-    # tile does not fit L4 shared memory; fp16 and the FP32 flags keep float32; LoRA and routing sum keep the caller's
-    # dtype.
+    # The gate_up GEMM and its LoRA read X in compute_dtype as plain bf16 training does; a float32 X runs in float32,
+    # whose default tile does not fit L4 shared memory; fp16 and the FP32 flags keep float32.
     gemm_hidden_states = hidden_states if hidden_states.dtype == compute_dtype else hidden_states.to(compute_dtype)
 
     # Configs fit the operand dtypes and the card's shared memory: re-select eagerly after module.to(); a traced call
@@ -6678,9 +7048,10 @@ def forward_triton_grouped_gemm(
     # _apply_lora_grouped_mm wants pre-permuted input, gathered via gather_indices // top_k (sorted row to token row).
     if gate_up_lora is not None:
         first_weight, second_weight, scaling = gate_up_lora
-        first_weight = first_weight.to(hidden_states.dtype)
-        second_weight = second_weight.to(hidden_states.dtype)
-        permuted_hidden = gather_routed_rows(hidden_states, gather_indices, top_k)
+        # float32 operands make torch._grouped_mm raise, which compiled code cannot fall back from.
+        first_weight = first_weight.to(gemm_hidden_states.dtype)
+        second_weight = second_weight.to(gemm_hidden_states.dtype)
+        permuted_hidden = gather_routed_rows(gemm_hidden_states, gather_indices, top_k)
         gate_up_lora_delta = _apply_lora_grouped_mm(
             permuted_hidden,
             first_weight,
@@ -6779,7 +7150,8 @@ def forward_triton_grouped_gemm(
             second_gemm_output.view(num_tokens, top_k, hidden_dim)
             * top_k_weights_casted[..., None]
         )
-        final_hidden_states = final_hidden_states.sum(dim=1)
+        # CUDA autocast runs sum in float32; transformers' experts return the activation dtype.
+        final_hidden_states = final_hidden_states.sum(dim=1).to(final_hidden_states.dtype)
 
     if is_3d:
         final_hidden_states = final_hidden_states.view(batch_size, seq_len, hidden_dim)

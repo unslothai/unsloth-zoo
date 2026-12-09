@@ -218,6 +218,22 @@
       "file": "unsloth_zoo/mlx/loader.py",
       "rule": "dynamic-import",
       "sink": "import_module",
+      "digest": "61a17d41e0c9c013",
+      "count": 1,
+      "reason": "Bounded to the installed mlx_vlm package and a fixed set: base is a value of MLX_VLM_FAMILY_ALIASES (currently only qwen4_exp), so this imports mlx_vlm.speculative.drafters.qwen4_exp_mtp.qwen4_exp_mtp only."
+    },
+    {
+      "file": "unsloth_zoo/mlx/loader.py",
+      "rule": "dynamic-import",
+      "sink": "import_module",
+      "digest": "91d591a279572493",
+      "count": 1,
+      "reason": "Bounded to the installed mlx_vlm package and a fixed set: base is a value of MLX_VLM_FAMILY_ALIASES (unsloth_zoo/mlx/utils.py, currently only qwen4_exp), looked up from the checkpoint's model_type; a model_type outside that table returns before this import."
+    },
+    {
+      "file": "unsloth_zoo/mlx/loader.py",
+      "rule": "dynamic-import",
+      "sink": "import_module",
       "digest": "a0573ba00a682ea0",
       "count": 3,
       "reason": "Prefix-bounded to the installed mlx_lm / mlx_vlm package: a model's model_type can only select one of that package's own modules (#1083 removed the unbounded form)."
@@ -237,6 +253,14 @@
       "digest": "fea2047581ef8e72",
       "count": 1,
       "reason": "Module name comes from a fixed tuple or table in this file, not from a model, request or download."
+    },
+    {
+      "file": "unsloth_zoo/mlx/repack.py",
+      "rule": "dynamic-import",
+      "sink": "import_module",
+      "digest": "d747f1ae3c906d6d",
+      "count": 1,
+      "reason": "Module name comes from inference.SPECULATIVE_FAMILIES, a literal table of mlx_vlm model modules, not from a model, request or download."
     },
     {
       "file": "unsloth_zoo/mlx/runtime.py",
@@ -319,6 +343,14 @@
       "reason": "Fallback when the module is loaded standalone by path (tests): loads Unsloth Zoo's own sibling rocm_build.py, path built from __file__."
     },
     {
+      "file": "unsloth_zoo/rocm_tunableop.py",
+      "rule": "dynamic-import",
+      "sink": "spec_from_file_location",
+      "digest": "c15060a52ddd2abf",
+      "count": 1,
+      "reason": "Fallback when the module is loaded standalone by path (tests): loads Unsloth Zoo's own sibling rocm_build.py, path built from __file__."
+    },
+    {
       "file": "unsloth_zoo/saving_utils.py",
       "rule": "trust-remote-code",
       "sink": "keyword",
@@ -351,12 +383,28 @@
       "reason": "Lazy re-export: the submodule name comes from this package's own fixed name -> submodule table, never from user input."
     },
     {
+      "file": "unsloth_zoo/speculative/losses.py",
+      "rule": "dynamic-import",
+      "sink": "spec_from_file_location",
+      "digest": "c4fdc697067fdff1",
+      "count": 1,
+      "reason": "Fallback when losses.py is loaded on its own (tests/test_speculative_losses.py): loads its sibling soft_ce.py by a fixed name resolved from __file__; no caller-controlled path."
+    },
+    {
       "file": "unsloth_zoo/speculative/nextn.py",
       "rule": "dynamic-import",
       "sink": "import_module",
       "digest": "09d04a1e91d8e06e",
       "count": 1,
       "reason": "Imports transformers.models.<m>.modeling_<m> where <m> is the MTPFamily.module literal from the in-repo registry (mtp_families.py), never from a checkpoint or user input."
+    },
+    {
+      "file": "unsloth_zoo/speculative/soft_ce.py",
+      "rule": "dynamic-import",
+      "sink": "spec_from_file_location",
+      "digest": "a129f641825f92ac",
+      "count": 1,
+      "reason": "Fallback when soft_ce.py is loaded on its own (tests/test_speculative_soft_ce.py, losses.py standalone): loads the package's rocm_build.py by a fixed name resolved from __file__; no caller-controlled path."
     },
     {
       "file": "unsloth_zoo/temporary_patches/ernie4_5_moe.py",

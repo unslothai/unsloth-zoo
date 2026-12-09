@@ -30,6 +30,8 @@ def _dequantize_path(monkeypatch):
     # These pin the dequantize + grouped GEMM path bitwise; the fused decode-in-GEMM path is covered by
     # test_packed_experts_fused.py.
     monkeypatch.setenv("UNSLOTH_PACKED_EXPERTS_FUSED", "0")
+    # The dense arm folds the LoRA into its Triton base GEMM (sm80+); the packed arm does not: equal only up to rounding.
+    monkeypatch.setenv("UNSLOTH_MOE_LORA_FOLD", "0")
 
 
 @pytest.fixture
@@ -154,6 +156,29 @@ def test_packed_lora_step_bitwise_vs_dense(monkeypatch, grouped_mm_device, fmt):
 
 
 @pytest.mark.parametrize("fmt", ["nvfp4", "mxfp8"])
+def test_packed_lora_step_close_to_dense_with_the_lora_fold(monkeypatch, grouped_mm_device, fmt):
+    from unsloth_zoo.temporary_patches import moe_lora_fold as lf
+
+    monkeypatch.setenv("UNSLOTH_MOE_LORA_FOLD", "1")
+    packed_model, dense_model = _pair(fmt, grouped_mm_device)
+    x, idx, w = _route(grouped_mm_device)
+    out_p, grads_p = _train_step(packed_model, x, idx, w)
+    before = dict(lf.LORA_FOLD_STATS)
+    out_d, grads_d = _train_step(dense_model, x, idx, w)
+    folded = {k: lf.LORA_FOLD_STATS[k] - before[k] for k in ("fold", "backward", "declined")}
+    assert set(grads_p) == set(grads_d) and len(grads_p) == 5
+    for name, got, want in [("out", out_p, out_d)] + [(n, grads_p[n], grads_d[n]) for n in grads_p]:
+        got, want = got.float(), want.float()
+        # Both sides finite: an infinite reference would pass the bound below as inf <= inf.
+        assert torch.isfinite(got).all() and torch.isfinite(want).all(), name
+        assert (got - want).abs().max() <= 2e-2 * want.abs().max(), name
+    if folded["fold"] == 0:
+        # Fold declined (CPU, T4, H100, B200 defaults): closeness held but this is not a fold result.
+        pytest.skip(reason=f"the dense LoRA fold declined on this device ({folded}); compared separated LoRA only")
+    assert folded["fold"] >= 2 and folded["backward"] >= 2, folded
+
+
+@pytest.mark.parametrize("fmt", ["nvfp4", "mxfp8"])
 def test_no_grad_and_no_lora_forward(grouped_mm_device, fmt):
     packed_model, dense_model = _pair(fmt, grouped_mm_device, lora = False)
     x, idx, w = _route(grouped_mm_device)
@@ -182,6 +207,26 @@ def test_shape_helpers_see_the_logical_stack():
     assert mu._moe_uses_new_packed_expert_weights(experts)
     layout = mu._mxfp4_expert_layout(experts.gate_up_proj, "gate_up", 64, None, experts)
     assert layout is not None and layout[1] is True   # Qwen (E, out, in): the GEMM operand is the rows' transpose
+
+
+def test_layout_and_compute_dtype_trace_without_a_graph_break():
+    """Both run per MoE layer in a compiled block; an untraceable builtin there breaks the graph at every layer."""
+    gate_up, down = _stacks("nvfp4", "cpu", 4, 64, 32, torch.bfloat16)
+    experts = _QwenExperts(gate_up, down, 4, 64, 32)
+    eager = mu._mxfp4_expert_layout(experts.gate_up_proj, "gate_up", 64, None, experts)
+
+    def step(x):
+        layout = mu._mxfp4_expert_layout(experts.gate_up_proj, "gate_up", 64, None, experts)
+        return x.to(mu.moe_compute_dtype(x)) * (2 if layout[1] else 3)
+
+    # torch 2.6 breaks once on the first trace of is_packed_expert_param (base too); the cached trace is clean.
+    for fresh in (True, False) if mu._torch_version_tuple() >= (2, 7) else (False,):
+        if fresh:
+            experts.__dict__.pop("_unsloth_mxfp4_layout", None)
+        torch._dynamo.reset()
+        explained = torch._dynamo.explain(step)(torch.ones(2, 64))
+        assert explained.graph_break_count == 0, [str(b.reason)[:200] for b in explained.break_reasons]
+    assert mu._mxfp4_expert_layout(experts.gate_up_proj, "gate_up", 64, None, experts) == eager
 
 
 @pytest.mark.parametrize("fmt", ["nvfp4", "mxfp8"])

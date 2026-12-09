@@ -38,19 +38,28 @@ def can_use_shared_kv_schedule(
             rope is not None
             and rope.dtype == torch.bfloat16
             and rope.shape[-1] == query_rope.shape[-1]
-            and rope.stride(1) == 0
+            # Modified by Unsloth: a singleton KV head counts as shared whatever its stride.
+            and (rope.shape[1] == 1 or rope.stride(1) == 0)
             for rope in rope_tensors
         )
     )
+    major = torch.cuda.get_device_capability(query.device)[0]
     return (
-        torch.cuda.get_device_capability(query.device)[0] >= 10
+        major >= 10
         and query.dtype == torch.bfloat16
-        and sparse_kv.stride(1) == 0
+        and (sparse_kv.shape[1] == 1 or sparse_kv.stride(1) == 0)
         and query.stride(-1) == 1
         and sparse_kv.stride(-1) == 1
         # Without a window the kernels never read local KV, so it may be absent.
-        and (sliding_window_size == 0 or (local_kv.stride(1) == 0 and local_kv.stride(-1) == 1))
-        and 16 <= heads <= 128
+        and (
+            sliding_window_size == 0
+            or ((local_kv.shape[1] == 1 or local_kv.stride(1) == 0) and local_kv.stride(-1) == 1)
+        )
+        # Modified by Unsloth: 1-128 heads, bare and paired. The forward and dQ head tiles are
+        # at least 16 rows (masked past H) and the dK/dV kernels mask heads, so fewer heads no
+        # longer need zero-padded queries from the caller. Fewer than 16 heads only on 10.x / 11.x:
+        # SM12x's 99 KiB shared memory per block fits no width-512 forward config.
+        and (16 if major >= 12 else 1) <= heads <= 128
         and head_dim % 16 == 0
         and (head_dim <= 128 or head_dim == 512)
         and rope_ok
@@ -133,6 +142,18 @@ def prune_wide_backward_configs(configs, args):
         and config.num_stages == 1
         and all(size <= 16 for size in config.kwargs.values())
     ]
+
+
+# Modified by Unsloth: tl.cat(a, b, dim=0) in order. tl.cat's dim keyword needs Triton >= 3.7; join, permute and
+# reshape keep the same row order on every Triton the vendored kernels support (>= 3.5).
+@triton.jit
+def cat_vectors(a, b):
+    return tl.reshape(tl.permute(tl.join(a, b), (1, 0)), (2 * a.shape[0],))
+
+
+@triton.jit
+def cat_rows(a, b):
+    return tl.reshape(tl.permute(tl.join(a, b), (2, 0, 1)), (2 * a.shape[0], a.shape[1]))
 
 
 @triton.jit

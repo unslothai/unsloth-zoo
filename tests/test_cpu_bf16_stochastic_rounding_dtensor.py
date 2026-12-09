@@ -15,7 +15,6 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import os
-import socket
 import traceback
 
 import pytest
@@ -34,9 +33,9 @@ LR = 1e-3  # below half a bf16 spacing at 1.0: round-to-nearest never moves a 1.
 
 
 def _port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    from _rendezvous_port import free_port
+
+    return free_port()
 
 
 def _init(rank, world, port):

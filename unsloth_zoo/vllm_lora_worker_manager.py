@@ -112,6 +112,52 @@ def _tensors_vllm_may_scale(tensors, lora_dtype):
     return {name: tensor.clone() if aliased(name, tensor) else tensor for name, tensor in tensors.items()}
 pass
 
+LORA_HOST_OFFLOAD_STATS = {"adapters": 0, "bytes": 0}
+
+
+def _on_accelerator(tensor):
+    return tensor.device.type not in ("cpu", "meta")
+
+
+def _host_offload_lora_model(lora_model):
+    """Move an activated adapter to host memory: vLLM serves it from its slot buffers and rereads it only on slot
+    reuse, so in-memory lora_tensors would stay a second GPU copy. UNSLOTH_VLLM_LORA_HOST_OFFLOAD=0 keeps it."""
+    if lora_model is None or os.environ.get("UNSLOTH_VLLM_LORA_HOST_OFFLOAD", "1") == "0": return 0
+    moved = 0
+    def host(t):
+        nonlocal moved
+        if isinstance(t, torch.Tensor) and _on_accelerator(t):
+            moved += t.numel() * t.element_size()
+            return t.to("cpu", copy = True)
+        if isinstance(t, list): return [host(x) for x in t]
+        if isinstance(t, tuple): return tuple(host(x) for x in t)
+        return t
+    for layer in list(getattr(lora_model, "loras", {}).values()):
+        for attr in ("lora_a", "lora_b", "embeddings_tensor", "weight", "bias"):
+            if hasattr(layer, attr):
+                value = getattr(layer, attr)
+                new = host(value)
+                if new is not value: setattr(layer, attr, new)
+    if moved:
+        LORA_HOST_OFFLOAD_STATS["adapters"] += 1
+        LORA_HOST_OFFLOAD_STATS["bytes"] += moved
+    return moved
+pass
+
+
+def _activate_and_offload(adapter_manager, adapter_id):
+    result = adapter_manager.activate_adapter(adapter_id)
+    # False = already active: the LRU manager calls this every scheduler step, so skip the walk.
+    if not result: return result
+    try:
+        registered = getattr(adapter_manager, "_registered_adapters", None)
+        lora_model = registered.get(adapter_id) if registered is not None else None
+        _host_offload_lora_model(lora_model)
+    except Exception as exc:
+        logger.debug(f"Unsloth: kept LoRA adapter {adapter_id} on its device ({type(exc).__name__}: {exc})")
+    return result
+pass
+
 def _call_create_lora_manager(model, vllm_config, **kwargs):
     sig = inspect.signature(create_lora_manager)
     if "vllm_config" in sig.parameters:
@@ -328,13 +374,13 @@ class WorkerLoRAManager(AbstractWorkerManager):
             return add_adapter_worker(adapter_request, self.list_adapters,
                                       self._load_adapter,
                                       self._adapter_manager.add_adapter,
-                                      self._adapter_manager.activate_adapter)
+                                      functools.partial(_activate_and_offload, self._adapter_manager))
         else:
             if adapter_request.adapter_id in self.list_adapters():
                 return False
             loaded_adapter = self._load_adapter(adapter_request)
             loaded = self._adapter_manager.add_adapter(loaded_adapter)
-            self._adapter_manager.activate_adapter(loaded_adapter.id)
+            _activate_and_offload(self._adapter_manager, loaded_adapter.id)
             return loaded
 
     def remove_adapter(self, adapter_id: int) -> bool:
@@ -477,5 +523,5 @@ class LRUCacheWorkerLoRAManager(WorkerLoRAManager):
             # update its position in the caches
             loaded = self._adapter_manager.get_adapter(
                 lora_request.lora_int_id) is not None
-        self._adapter_manager.activate_adapter(lora_request.lora_int_id)
+        _activate_and_offload(self._adapter_manager, lora_request.lora_int_id)
         return loaded

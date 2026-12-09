@@ -24,7 +24,9 @@
 
 CUDA (and ROCm) run Triton kernels: a fused GEMV for one row, a fused dequant-in-GEMM tile kernel for few rows
 (and every grouped call). Below sm80 dense calls skip the tile kernel; grouped calls dequantize in chunks outside
-CUDA graph capture. Kill switches: ``UNSLOTH_GGUF_TRITON=0``, ``UNSLOTH_GGUF_FUSED=0``, ``UNSLOTH_GGUF_PRE_SM80_FUSED=1``."""
+CUDA graph capture; a multi-row GEMV takes 2 to 8 rows; there grouped decode (at most one row per two experts) runs
+a grouped one-row GEMV. Kill switches: ``UNSLOTH_GGUF_TRITON=0``, ``UNSLOTH_GGUF_FUSED=0``,
+``UNSLOTH_GGUF_PRE_SM80_FUSED=1``, ``UNSLOTH_GGUF_GEMV_ROWS=0`` (or a row cap), ``UNSLOTH_GGUF_GROUPED_GEMV=0``."""
 
 import os
 from typing import List, Optional
@@ -59,9 +61,7 @@ _PASSTHROUGH = {T.F32: torch.float32, T.F16: torch.float16, T.BF16: torch.bfloat
 _SPLIT_MM = frozenset((T.IQ2_XXS, T.IQ3_XXS, T.IQ4_XS, T.Q3_K, T.Q6_K))
 # The GEMV and dequantize kernels index group fields per group for every format.
 _NO_SPLIT_GEMV = frozenset()
-# ROCm (gfx1151, Triton 3.6): the split-group GEMV gets Q4_1 wrong for one row of x (about 700x the error of
-# dequantize + matmul) while its flat layout and every other format match, so Q4_1 takes the flat GEMV there.
-_ROCM_FLAT_GEMV = frozenset((T.Q4_1,))
+# gfx1151, Triton 3.6: split GEMV is wrong at some shapes for Q4_0/Q4_1/Q8_0/Q2_K, so ROCm uses flat for every format.
 # Rows of x up to which the fused tile kernel beats Triton dequantize + cuBLAS (dense weights), from A100 / L4 runs
 # at 17408 x 5120: on HBM datacenter parts (A100 / H100 / B200: sm80, sm90, sm100) dequantize + cuBLAS is cheap, so
 # 256-value formats leave the fused path above 8 rows and the rest above 16; elsewhere (T4 / L4 / consumer cards)
@@ -89,6 +89,49 @@ _PRE_SM80_MAX_ROWS = 0
 _TENSOR_CORE_DOT = {}
 # Grouped-fallback chunk budget in values (128 MB in 16-bit).
 _GROUPED_CHUNK_ELEMS = 1 << 26
+# Rows per expert (M / E) above which a grouped call leaves the fused tile kernel (it re-decodes each weight tile
+# per BLOCK_M rows) for the chunked dequantize + 16-bit GEMM fallback. Crossovers from Qwen3-30B-A3B expert-shape
+# sweeps on A100 / L4 / RTX PRO 6000 (PR #3211); ROCm unmeasured, keeps the fused kernel.
+# UNSLOTH_GGUF_GROUPED_MAX_ROWS overrides.
+_GROUPED_MAX_ROWS_ENV = os.environ.get("UNSLOTH_GGUF_GROUPED_MAX_ROWS")
+_GROUPED_ROW_CAPS = {}
+# (other 256-value blocks, Q6_K, smaller blocks)
+_GROUPED_CAP_HBM = (192, 96, 32)
+_GROUPED_CAP_SM120 = (224, 96, 64)
+_GROUPED_CAP_OTHER = (160, 96, 64)
+_NATIVE_GROUPED_GEMM = {}
+
+
+def _grouped_row_cap(device, ggml_type):
+    if _GROUPED_MAX_ROWS_ENV:
+        try:
+            return max(int(_GROUPED_MAX_ROWS_ENV), 0)
+        except ValueError:
+            pass
+    key = (device.index or 0, ggml_type)
+    cap = _GROUPED_ROW_CAPS.get(key)
+    if cap is None:
+        cap = _GROUPED_ROW_CAPS[key] = _default_grouped_row_cap(device.index or 0, ggml_type)
+    return cap
+
+
+def _default_grouped_row_cap(index, ggml_type):
+    if is_rocm_torch():
+        return 1 << 30
+    cap = torch.cuda.get_device_capability(index)
+    caps = _GROUPED_CAP_HBM if cap in _HBM_ARCHS else _GROUPED_CAP_SM120 if cap[0] >= 12 else _GROUPED_CAP_OTHER
+    if ggml_type == T.Q6_K:
+        return caps[1]
+    return caps[0] if GGML_BLOCK[ggml_type][0] >= 256 else caps[2]
+
+
+def _native_grouped_gemm(index):
+    """Grouped GEMM per decoded chunk on HBM parts and sm90+; on sm86 / sm89 the per-expert cuBLAS loop was as fast."""
+    ok = _NATIVE_GROUPED_GEMM.get(index)
+    if ok is None:
+        cap = torch.cuda.get_device_capability(index)
+        ok = _NATIVE_GROUPED_GEMM[index] = not is_rocm_torch() and (cap in _HBM_ARCHS or cap[0] >= 9)
+    return ok
 
 
 @torch.compiler.assume_constant_result
@@ -101,6 +144,23 @@ def _tensor_core_dot(index):
 
 def _fma_dot(device):
     return not _tensor_core_dot(device.index or 0) and not _env_on("UNSLOTH_GGUF_PRE_SM80_FUSED", "0")
+
+
+# Below sm80 only: tl.dot is CUDA-core FMA there. On L4 (sm89) this GEMV was 6% slower at 8 GRPO generations.
+# Never on ROCm: gfx1151 (Triton 3.6) returned wrong rows for float32 x and for Q4_1 at 2-4 rows.
+_GEMV_ROWS_ENV = os.environ.get("UNSLOTH_GGUF_GEMV_ROWS")
+_GEMV_ROWS_MAX = 8
+
+
+def _gemv_rows_max(device):
+    if is_rocm_torch():
+        return 0
+    if _GEMV_ROWS_ENV is not None and _GEMV_ROWS_ENV.strip():
+        try:
+            return max(int(_GEMV_ROWS_ENV), 0)
+        except ValueError:
+            pass
+    return _GEMV_ROWS_MAX if _fma_dot(device) else 0
 
 
 def _fused_max_rows(device, ggml_type):
@@ -242,8 +302,14 @@ def _tag_compile_caches():
             return
         with open(_tk.__file__, "rb") as f:
             tag = "unsloth_zoo_gguf:" + hashlib.sha256(f.read()).hexdigest()[:16]
-        if tag not in (config.cache_key_tag or ""):
-            config.cache_key_tag = f"{config.cache_key_tag}|{tag}" if config.cache_key_tag else tag
+        # Comma-separated like the other Unsloth tags.
+        tags = [t for t in (config.cache_key_tag or "").split(",") if t]
+        if tag not in tags:
+            # Plain assignment is per thread on torch >= 2.12; autograd's backward thread would miss it.
+            from unsloth_zoo.torch_config import set_torch_config
+            set_torch_config(config, "cache_key_tag", ",".join(tags + [tag]))
+        # Inductor compile workers read the tag from the environment at startup.
+        os.environ["TORCH_COMPILE_CACHE_KEY_TAG"] = config.cache_key_tag
     except Exception:
         pass
 
@@ -402,13 +468,28 @@ def _mm_launch_tile(x2, packed, ggml_type, out, bias, counts, M, N, K, E, R, tra
     return out
 
 
-def _gemv_split(ggml_type):
+def _split_gemv_miscompiled():
+    # Triton < 3.7 miscompiles the split one-row GEMV on CUDA too (T4: wrong Q4_0 / Q8_0 / Q2_K rows, garbage decode).
+    try:
+        major, minor = (int(v) for v in triton.__version__.split(".")[:2])
+    except Exception:
+        return False
+    return (major, minor) < (3, 7)
+
+
+_SPLIT_GEMV_MISCOMPILED = _HAS_TRITON and _split_gemv_miscompiled()
+# The only formats wrong split on Triton < 3.7 (T4, L4); flat slows the rest (L4 one-row GEMV: Q4_K 1.41x).
+_SPLIT_GEMV_MISCOMPILED_TYPES = frozenset((T.Q4_0, T.Q4_1, T.Q8_0, T.Q2_K, T.Q3_K, T.TQ2_0))
+
+
+def _gemv_split(ggml_type, one_row = False):
     if ggml_type in _NO_SPLIT_GEMV:
         return False
-    if ggml_type in _ROCM_FLAT_GEMV:
-        from unsloth_zoo.rocm_build import is_rocm_torch
-        return not is_rocm_torch(torch)
-    return True
+    from unsloth_zoo.rocm_build import is_rocm_torch
+    if is_rocm_torch(torch):
+        return False
+    # The multi-row GEMV is the reverse on Triton 3.6: right split, wrong flat.
+    return not (one_row and _SPLIT_GEMV_MISCOMPILED and ggml_type in _SPLIT_GEMV_MISCOMPILED_TYPES)
 
 
 def _gemv_launch(x1, packed, ggml_type, out, bias, N, K):
@@ -419,7 +500,25 @@ def _gemv_launch(x1, packed, ggml_type, out, bias, N, K):
     _tk.gemv_kernel[grid](
         x1, packed, out, x1 if bias is None else bias, _table(x1.device), N, K, ggml_row_bytes(ggml_type, K),
         TYPE = ggml_type, QK = qk, BS = bs, HAS_BIAS = bias is not None,
-        BLOCK_N = BLOCK_N, NB = NB, SPLIT = _gemv_split(ggml_type), num_warps = 4,
+        BLOCK_N = BLOCK_N, NB = NB, SPLIT = _gemv_split(ggml_type, one_row = True), num_warps = 4,
+        enable_fp_fusion = True,
+    )
+    return out
+
+
+_GEMV_ROWS_CFG = {4: (4, 4, 512, 4), 8: (8, 4, 256, 4)}
+
+
+def _gemv_rows_launch(x2, packed, ggml_type, out, bias, M, N, K):
+    qk, bs = GGML_BLOCK[ggml_type]
+    ROWS, BLOCK_N, values, warps = _GEMV_ROWS_CFG[4 if M <= 4 else 8]
+    values = values if qk >= 256 else min(values, 256)
+    grid = (-(-N // BLOCK_N), -(-M // ROWS))
+    _tk.gemv_rows_kernel[grid](
+        x2, packed, out, x2 if bias is None else bias, _table(x2.device), M, N, K, ggml_row_bytes(ggml_type, K),
+        x2.stride(0), out.stride(0),
+        TYPE = ggml_type, QK = qk, BS = bs, HAS_BIAS = bias is not None,
+        ROWS = ROWS, BLOCK_N = BLOCK_N, NB = max(1, values // qk), SPLIT = _gemv_split(ggml_type), num_warps = warps,
         enable_fp_fusion = True,
     )
     return out
@@ -460,14 +559,34 @@ def _linear_impl(x, packed, ggml_type, shape, bias, trans_b):
     x2 = x.reshape(-1, inner)
     M = x2.shape[0]
     gemv = M == 1 and trans_b
-    # tl.dot rounds float32 inputs to tf32: float32 activations use the GEMV or dequantize + matmul only.
-    if M > 0 and _fused_ok(x, ggml_type) and (gemv or (M <= _fused_max_rows(x.device, ggml_type) and x.dtype != torch.float32)):
+    # float32 activations take the one-row GEMV or dequantize + matmul only: tl.dot rounds them to tf32, and the
+    # multi-row GEMV returned wrong rows for them on T4 with Triton 3.6.
+    # Kernels add one bias element per output column; a scalar or per-row bias broadcasts through F.linear.
+    # A (1, ..., N) bias no wider than x is that same column vector: F.linear's output shape does not change.
+    if (
+        bias is not None and 1 < bias.dim() <= x.dim()
+        and bias.shape[-1] == outer and bias.numel() == outer
+    ):
+        bias = bias.reshape(outer)
+    fused = M > 0 and (bias is None or (bias.dim() == 1 and bias.numel() == outer)) and _fused_ok(x, ggml_type)
+    half = x.dtype != torch.float32
+    rows = (
+        fused and half and not gemv and trans_b and M <= _gemv_rows_max(x.device)
+        and (_FUSED_MAX_ROWS is None or M <= _FUSED_MAX_ROWS)
+    )
+    if fused and (gemv or rows or (half and M <= _fused_max_rows(x.device, ggml_type))):
         try:
             x2 = x2.contiguous()
+            # The kernels read the bias at unit stride: a strided view (bias[::2]) would add the wrong elements.
+            # Cast to x's dtype as F.linear on the dequantize + matmul route does, so the routes agree.
+            if bias is not None:
+                bias = _bias_like(bias, x).contiguous()
             out = torch.empty((M, outer), dtype = x.dtype, device = x.device)
             with torch.cuda.device(x.device):
                 if gemv:
                     _gemv_launch(x2, packed, ggml_type, out, bias, N, K)
+                elif rows:
+                    _gemv_rows_launch(x2, packed, ggml_type, out, bias, M, N, K)
                 else:
                     _mm_launch(x2, packed, ggml_type, out, bias, None, M, outer, inner, 1, N, trans_b, False)
             return out.reshape(*lead, outer)
@@ -529,6 +648,7 @@ def _linear_setup(ctx, inputs, output):
     ctx.ggml_type = ggml_type
     ctx.shape = list(shape)
     ctx.bias_grad = bias is not None and bias.requires_grad
+    ctx.bias_shape = bias.shape if ctx.bias_grad else None
 
 
 def _linear_backward(ctx, grad):
@@ -536,7 +656,11 @@ def _linear_backward(ctx, grad):
     grad_x = None
     if ctx.needs_input_grad[0]:
         grad_x = _linear_bwd_op(grad.contiguous(), packed, ctx.ggml_type, ctx.shape)
-    grad_b = grad.reshape(-1, grad.shape[-1]).sum(0) if ctx.bias_grad else None
+    grad_b = None
+    if ctx.bias_grad:
+        # A (K,) input with a (1, N) bias gives a (N,) output: restore the dims the broadcast dropped first.
+        grad_b = grad.reshape((1,) * max(0, len(ctx.bias_shape) - grad.dim()) + tuple(grad.shape))
+        grad_b = grad_b.sum_to_size(ctx.bias_shape)
     return grad_x, None, None, None, grad_b
 
 
@@ -599,6 +723,37 @@ def _no_host_sync(device):
     return False
 
 
+def _grouped_gemv_ok(x, ggml_type, M, E, trans_b):
+    """Decode: at most one row per two experts (as the MXFP4 grouped GEMV) runs one program per routed row instead of
+    the host-synced dequantize fallback (or, captured, the FMA tile kernel): T4 Qwen3-30B-A3B expert shapes 2-5x eager,
+    15-35x captured. Below sm80 only: on L4 the tile kernel is already bandwidth bound at one row per expert and the
+    GEMV was 0.5-1.7x. UNSLOTH_GGUF_GROUPED_GEMV=0 disables it, =1 takes it on every CUDA / ROCm device."""
+    if not (trans_b and 2 * M <= E):
+        return False
+    mode = os.environ.get("UNSLOTH_GGUF_GROUPED_GEMV", "auto").strip().lower()
+    if mode in ("0", "false", "no", "off"):
+        return False
+    if not _fused_ok(x, ggml_type):
+        return False
+    return mode in ("1", "true", "yes", "on") or _fma_dot(x.device)
+
+
+def _gemv_grouped_launch(x2, packed, ggml_type, out, counts, M, N, K, E):
+    qk, bs = GGML_BLOCK[ggml_type]
+    # The one-row GEMV's tile (4 rows x 512 values per step), so each row is that kernel's product.
+    BLOCK_N, NB = 4, max(1, 512 // qk)
+    # Triton < 3.3 (and gfx1151 Triton 3.2) scan a replicated layout wrongly: row ends from torch, still on device.
+    sched = torch.cumsum(counts, 0).to(torch.int32) if (_OLD_TRITON or is_rocm_torch()) else None
+    _tk.gemv_grouped_kernel[(M, -(-N // BLOCK_N))](
+        x2, packed, out, counts, counts if sched is None else sched, _table(x2.device),
+        M, N, K, E, ggml_row_bytes(ggml_type, K), x2.stride(0), out.stride(0),
+        TYPE = ggml_type, QK = qk, BS = bs, E_POW2 = 1 << max(E - 1, 0).bit_length(), HOST_SCHED = sched is not None,
+        BLOCK_N = BLOCK_N, NB = NB, SPLIT = _gemv_split(ggml_type, one_row = True), num_warps = 4,
+        enable_fp_fusion = True,
+    )
+    return out
+
+
 def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b):
     E, N, K = shape
     inner, outer = (K, N) if trans_b else (N, K)
@@ -606,10 +761,21 @@ def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b):
     out = torch.empty((M, outer), dtype = x.dtype, device = x.device)
     if M == 0:
         return out
+    if _grouped_gemv_ok(x, ggml_type, M, E, trans_b):
+        try:
+            with torch.cuda.device(x.device):
+                return _gemv_grouped_launch(x.contiguous(), packed, ggml_type, out, counts.to(torch.int32).contiguous(),
+                                            M, N, K, E)
+        except Exception as err:
+            if not _launch_ok(err):
+                raise
+            _warn_fallback("grouped GEMV", err)
     # FMA tile kernel only under CUDA graph capture (no host counts): the fallback would decode every expert.
     fused = _fused_ok(x, ggml_type) and x.dtype != torch.float32
     if fused and _fma_dot(x.device):
         fused = _no_host_sync(x.device)
+    elif fused and M > _grouped_row_cap(x.device, ggml_type) * E and not _no_host_sync(x.device):
+        fused = False
     if fused:
         try:
             with torch.cuda.device(x.device):
@@ -632,6 +798,8 @@ def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b):
                 we = w[e - e0]
                 keep = (row >= ends[e] - counts[e]) & (row < ends[e])
                 out = torch.where(keep, x @ (we.t() if trans_b else we), out)
+            # Free before the next decode allocates, else two chunks are alive at once.
+            del w, we
         return out
     ends = torch.cumsum(counts.to(torch.int64), 0).tolist()
     spans = [(e, ends[e - 1] if e else 0, end) for e, end in enumerate(ends) if end > (ends[e - 1] if e else 0)]
@@ -643,10 +811,45 @@ def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b):
         else:
             blocks = packed.index_select(0, torch.tensor([e for e, _, _ in chunk], device = packed.device))
         w = _dequantize_impl(blocks, ggml_type, (len(chunk), N, K), x.dtype)
-        for i, (_, start, end) in enumerate(chunk):
-            we = w[i]
-            out[start:end] = x[start:end] @ (we.t() if trans_b else we)
+        if not _chunk_grouped_mm(x, w, chunk, trans_b, out):
+            for i, (_, start, end) in enumerate(chunk):
+                we = w[i]
+                out[start:end] = x[start:end] @ (we.t() if trans_b else we)
+            del we
+        # Free before the next decode allocates, else two chunks are alive at once.
+        del w, blocks
     return out
+
+
+_GROUPED_TORCH_MM_FAILED = set()
+
+
+def _chunk_grouped_mm(x, w, chunk, trans_b, out):
+    """One grouped GEMM over a decoded chunk; False tells the caller to loop over experts instead."""
+    if not x.is_cuda or x.dtype not in (torch.bfloat16, torch.float16) or not _env_on("UNSLOTH_GGUF_GROUPED_TORCH_MM"):
+        return False
+    if not _native_grouped_gemm(x.device.index or 0):
+        return False
+    if x.device.index in _GROUPED_TORCH_MM_FAILED:
+        return False
+    try:
+        from unsloth_zoo.temporary_patches.moe_utils import _grouped_mm_with_backward_fix
+    except Exception:
+        _GROUPED_TORCH_MM_FAILED.add(x.device.index)
+        return False
+    s0, s1 = chunk[0][1], chunk[-1][2]
+    offsets = torch.tensor([end - s0 for _, _, end in chunk], dtype = torch.int32, device = x.device)
+    # weight[e] is (in, out): the decoded (N, K) rows read transposed for x @ W^T, as they are for x @ W.
+    weight = w.transpose(-2, -1) if trans_b else w
+    try:
+        out[s0:s1] = _grouped_mm_with_backward_fix(x[s0:s1], weight, offsets)
+    except Exception as err:
+        if not _launch_ok(err):
+            raise
+        _GROUPED_TORCH_MM_FAILED.add(x.device.index)
+        _warn_fallback("grouped GEMM over a decoded chunk", err)
+        return False
+    return True
 
 
 @torch.library.custom_op("unsloth_zoo::gguf_grouped_mm", mutates_args = ())

@@ -20,10 +20,11 @@ __all__ = ["install_cpu_training_defaults", "normalize_cpu_training_arguments", 
 
 import functools
 import json
+import math
 import os
 
 import torch
-from unsloth_zoo.utils import is_activation_checkpointing as _is_activation_checkpointing
+from unsloth_zoo.utils import is_activation_checkpointing as _is_activation_checkpointing, _config_get
 
 from .runtime import available_ram, cpu_bf16_supported, cpu_fp16_supported
 
@@ -189,7 +190,8 @@ def _packed_examples_isolated(model):
         # Relative to the logits' own scale (no floor: small-logit models must not get an absolute pass) and to the
         # compute dtype: fp32 rounding between the packed and separate shapes stays near 1e-6, attending across
         # examples moves the second example's logits by a sizeable fraction of their scale.
-        compute = next((p.dtype for p in model.parameters() if p.is_floating_point()), torch.float32)
+        from .loader import _model_dtype
+        compute = _model_dtype(model) or torch.float32
         tolerance = 1e-3 if compute in (torch.float32, torch.float64) else 2e-2
         scale = separate.abs().amax().clamp(min = torch.finfo(torch.float32).tiny)
         return bool(torch.isfinite(packed).all()) and float((packed - separate).abs().amax() / scale) < tolerance
@@ -221,9 +223,10 @@ def _check_cpu_packing(model, training_args):
     return False
 
 
-# Auto mode compiles only if the steps left repay the cold compile. Calibrated on 2-4 vCPU GitHub runners
-# (SFT LoRA): cost over twice the worst measured cold compile, saving at the low end of the measured range.
-# UNSLOTH_CPU_COMPILE_COST_S / UNSLOTH_CPU_COMPILE_SAVING override.
+# Auto mode compiles only if the steps left repay the compile. No record for this model on this host: defaults
+# calibrated on 2-4 vCPU GitHub runners (SFT LoRA). Compiled runs record their measured cost and saving in the
+# Inductor cache dir, which later runs (reusing those kernels) decide on instead. UNSLOTH_CPU_COMPILE_COST_S /
+# UNSLOTH_CPU_COMPILE_SAVING override; UNSLOTH_CPU_COMPILE_COST_MODEL=0 restores the fixed rule.
 _COMPILE_COLD_SECONDS = 45.0
 
 
@@ -237,10 +240,19 @@ _COMPILE_SAVING = 0.07  # scaled by _COMPILE_SAVING_HIDDEN / hidden above it
 _COMPILE_SAVING_HIDDEN = 1024
 
 
-_COMPILE_MIN_STEPS = 100  # short runs (notebook defaults of 60 steps, smoke tests) always stay eager
+_COMPILE_MIN_STEPS = 100  # only with UNSLOTH_CPU_COMPILE_COST_MODEL=0
 
 
-_COMPILE_DECIDE_STEP = 2  # step 1 also pays for dataloader / allocator warm-up
+_COMPILE_DECIDE_STEP = 3  # step 1 also pays for dataloader / allocator warm-up; steps 2.. are timed eager steps
+
+
+_COMPILE_RECORD = "unsloth_cpu_compile.json"
+
+
+_COMPILE_RECORD_STEPS = 6  # compiled steps after the last new graph before the record is written
+
+
+_COMPILE_WARM_FRACTION = 0.3  # of a recorded cold compile, for the first run that finds its kernels cached
 
 
 def _env_float(name, default):
@@ -250,9 +262,21 @@ def _env_float(name, default):
         return default
 
 
+def _env_set(name):
+    """An override that parses: an empty or invalid value does not hide a measured record."""
+    try:
+        return math.isfinite(float(os.environ[name]))
+    except (KeyError, ValueError):
+        return False
+
+
+def _cost_model():
+    return os.environ.get("UNSLOTH_CPU_COMPILE_COST_MODEL", "1").strip().lower() not in ("0", "false", "no", "off")
+
+
 def _compile_saving(model = None):
     """Fused elementwise work grows with hidden, matmuls with hidden squared, so the saving shrinks with width."""
-    if "UNSLOTH_CPU_COMPILE_SAVING" in os.environ:
+    if _env_set("UNSLOTH_CPU_COMPILE_SAVING"):
         return _env_float("UNSLOTH_CPU_COMPILE_SAVING", _COMPILE_SAVING)
     config = getattr(model, "config", None)
     text = getattr(config, "get_text_config", lambda: config)()
@@ -272,11 +296,121 @@ def _compile_cold_seconds():
     return _COMPILE_COLD_SECONDS_APPLE if _apple_silicon() else _COMPILE_COLD_SECONDS
 
 
-def _compile_worth_it(eager_step_seconds, steps_left, model = None):
-    """(compile?, seconds saved, cold compile estimate)."""
-    cost = _env_float("UNSLOTH_CPU_COMPILE_COST_S", _compile_cold_seconds())
-    saved = max(0, steps_left) * eager_step_seconds * _compile_saving(model)
-    return steps_left >= _COMPILE_MIN_STEPS and saved > cost, saved, cost
+def _compile_record_path():
+    """In the Inductor cache dir, so clearing the kernels clears it. None without an FX graph cache."""
+    try:
+        import torch._inductor.config as inductor_config
+        if not getattr(inductor_config, "fx_graph_cache", False) or getattr(inductor_config, "force_disable_caches", False):
+            return None
+        if os.environ.get("UNSLOTH_CPU_COMPILE_DYNAMIC", "1") != "1":
+            return None  # static shapes: every new batch length compiles, a record cannot predict that
+        try:
+            from torch._inductor.runtime.cache_dir_utils import cache_dir
+        except ImportError:
+            from torch._inductor.utils import cache_dir
+        return os.path.join(cache_dir(), _COMPILE_RECORD)
+    except Exception:
+        return None
+
+
+def _compile_key(model, seq_len = None, batch = None, autocast = None, layout = None):
+    """Same model shape, adapters, dtypes, checkpointing, batch layout, torch and host: the cached kernels a compile
+    would reuse."""
+    import platform
+    import sys
+    config = getattr(model, "config", None)
+    text = getattr(config, "get_text_config", lambda: config)()
+    parts = [getattr(text, name, None) for name in ("model_type", "hidden_size", "intermediate_size",
+                                                     "num_hidden_layers", "num_attention_heads", "num_key_value_heads")]
+    try:
+        import hashlib
+        dtype = ",".join(sorted({str(p.dtype) for p in model.parameters()}))  # frozen bf16 storage included
+        names = ",".join(f"{n}:{tuple(p.shape)}:{p.dtype}" for n, p in model.named_parameters() if p.requires_grad)
+        names += "|" + ",".join(sorted({str(m.p) for m in model.modules() if isinstance(m, torch.nn.Dropout)}))
+        trainable = hashlib.sha1(names.encode()).hexdigest()[:12]  # LoRA rank, targets and dropout
+    except Exception:
+        dtype = trainable = None
+    try:
+        checkpointed = sum(1 for m in model.modules() if getattr(m, "gradient_checkpointing", False)) or \
+            _is_activation_checkpointing(model)
+    except Exception:
+        checkpointed = None
+    parts += [dtype, checkpointed, layout, autocast, getattr(text, "_attn_implementation", None), trainable, seq_len, batch, torch.__version__, sys.platform, platform.machine(), torch.get_num_threads()]
+    return "|".join(str(part) for part in parts)
+
+
+def _read_compile_record(path, key):
+    if path is None:
+        return None
+    try:
+        from filelock import FileLock
+        with FileLock(path + ".lock", timeout = 10), open(path, "r", encoding = "utf-8") as file:  # Windows replace
+            entry = json.load(file).get(key)
+        if isinstance(entry, dict) and all(
+                type(entry.get(name)) in (int, float) and math.isfinite(entry[name]) for name in ("cost_s", "saving")):
+            return entry
+    except Exception:
+        pass
+    return None
+
+
+def _write_compile_record(path, key, entry):
+    if path is None:
+        return
+    try:
+        import tempfile
+        from filelock import FileLock
+        folder = os.path.dirname(path)
+        os.makedirs(folder, exist_ok = True)
+        with FileLock(path + ".lock", timeout = 10):  # concurrent runs sharing the cache dir keep each other's keys
+            records = {}
+            try:
+                with open(path, "r", encoding = "utf-8") as file:
+                    records = json.load(file)
+            except Exception:
+                pass
+            if not isinstance(records, dict):
+                records = {}
+            if entry is None:
+                records.pop(key, None)
+            else:
+                records[key] = entry
+            fd, temporary = tempfile.mkstemp(dir = folder, prefix = ".unsloth_cpu_compile_")
+            try:
+                with os.fdopen(fd, "w", encoding = "utf-8") as file:
+                    json.dump(records, file)
+                os.replace(temporary, path)
+            finally:
+                if os.path.exists(temporary):
+                    os.unlink(temporary)
+    except Exception:
+        pass
+
+
+def _compile_worth_it(eager_step_seconds, steps_left, model = None, record = None):
+    """(compile?, seconds saved, compile cost estimate); env overrides beat the record, which beats defaults."""
+    if not _cost_model():
+        record = None
+    if _env_set("UNSLOTH_CPU_COMPILE_COST_S") or record is None:
+        cost = _env_float("UNSLOTH_CPU_COMPILE_COST_S", _compile_cold_seconds())
+    else:
+        cost = max(0.0, float(record["cost_s"])) * (_COMPILE_WARM_FRACTION if record.get("cold") else 1.0)
+    if _env_set("UNSLOTH_CPU_COMPILE_SAVING") or record is None:
+        saving = _compile_saving(model)
+    else:
+        saving = min(0.5, float(record["saving"]))
+    saved = max(0, steps_left) * eager_step_seconds * saving
+    return steps_left >= _compile_min_steps(record) and saved > cost, saved, cost
+
+
+def _compile_min_steps(record = None):
+    """Apple's 7 s default holds on M5 Max only (M1 cold compiles in 16-38 s and saves ~0): without a record or
+    an explicit cost, Apple Silicon keeps the 100-step floor."""
+    if not _cost_model():
+        return _COMPILE_MIN_STEPS
+    if record is None and not _env_set("UNSLOTH_CPU_COMPILE_COST_S") and _apple_silicon():
+        return _COMPILE_MIN_STEPS
+    return 1
 
 
 def _compile_target(model):
@@ -286,74 +420,290 @@ def _compile_target(model):
     return None
 
 
+def _graph_count():
+    try:
+        from torch._dynamo.utils import counters
+        return int(counters["stats"]["unique_graphs"])
+    except Exception:
+        return 0
+
+
+def _fx_cache_counts():
+    try:
+        from torch._dynamo.utils import counters
+        return int(counters["inductor"]["fxgraph_cache_hit"]), int(counters["inductor"]["fxgraph_cache_miss"])
+    except Exception:
+        return 0, 0
+
+
+def _dynamo_compile_seconds():
+    try:
+        from torch._dynamo.utils import compilation_time_metrics
+        return float(sum(compilation_time_metrics.get("_compile.compile_inner", ())))
+    except Exception:
+        return None
+
+
+def _layers_compiled(model):
+    """False once the loader dropped the layers back to eager after a compile error."""
+    from .loader import _inner_model_name
+    name = _inner_model_name(model)
+    layers = getattr(getattr(model, name, None), "layers", None) if name is not None else None
+    return bool(layers) and all(getattr(layer, "_compiled_call_impl", None) is not None for layer in layers)
+
+
 def _install_compile_gate(trainer):
-    """Auto CPU compile: time an eager step, then compile from the next step only if the rest of the run repays it."""
+    """Auto CPU compile: time eager steps, compile only if the rest of the run repays it, then record the result."""
     target = _compile_target(getattr(trainer, "model", None))
     if target is None:
         return None
     import time
     from transformers import TrainerCallback
+    args = getattr(trainer, "args", None)
+    seq_len = getattr(args, "max_length", None) or getattr(args, "max_seq_length", None) or \
+        getattr(getattr(trainer, "model", None), "max_seq_length", None) or getattr(target, "max_seq_length", None)
+    batch = getattr(args, "per_device_train_batch_size", None)
+    layout = "packed" if getattr(args, "packing", False) else "padding_free" if getattr(args, "padding_free", False) else None
+    autocast = "bf16" if getattr(args, "bf16", False) else "fp16" if getattr(args, "fp16", False) else None
+    decide_step = _COMPILE_DECIDE_STEP if _cost_model() else 2
+    evaluates = str(getattr(getattr(args, "eval_strategy", None), "value", getattr(args, "eval_strategy", "no"))) != "no"
 
     class _UnslothCPUCompileGate(TrainerCallback):
         def __init__(self):
             self.started = None
+            self.graphs = 0
+            self.eager_seconds = None
+            self.eager = []
+            self.cold = True
+            self.setup_seconds = 0.0
+            self.fx_counts = (0, 0)
+            self.steps = None  # [(seconds, new graphs)] of the compiled steps, while measuring
+            self.path = self.key = None
+            self.ended = None
+            self.end_graphs = 0
+            self.end_compile = None
+            self.between_graphs = False
+            self.seen = 0  # steps of this train() call: a resumed run starts at a later global_step
+            self.tokens = 0  # input positions this step: batches of other lengths compare per token
+            self.hook = None
+
+        def on_train_begin(self, args, state, control, **kwargs):
+            self.seen, self.eager, self.started, self.ended, self.steps = 0, [], None, None, None
+            self.between_graphs, self.setup_seconds = False, 0.0
+            if self.hook is None and vars(target).get("_unsloth_cpu_compile_pending", False):
+                try:
+                    self.hook = target.register_forward_pre_hook(self._count, with_kwargs = True)
+                except Exception:
+                    self.hook = None
+
+        def on_train_end(self, args, state, control, **kwargs):
+            self._unhook()
+
+        def _unhook(self):
+            if self.hook is not None:
+                self.hook.remove()
+                self.hook = None
+
+        def _count(self, module, args, kwargs):
+            x = kwargs.get("input_ids")
+            if x is None:
+                x = kwargs.get("inputs_embeds")
+            if x is None and args:
+                x = args[0]
+            if isinstance(x, torch.Tensor) and x.dim() >= 2:
+                self.tokens += x.shape[0] * x.shape[1]
 
         def on_step_begin(self, args, state, control, **kwargs):
+            self.tokens = 0
+            self.graphs = _graph_count()
             self.started = time.perf_counter()
+            # An evaluation between steps compiles too.
+            if self.steps is not None and self.ended is not None and self.graphs > self.end_graphs:
+                compiled = _dynamo_compile_seconds()
+                gap = self.started - self.ended
+                if compiled is not None and self.end_compile is not None and compiled > self.end_compile:
+                    gap = min(gap, compiled - self.end_compile)  # compiler time, not the evaluation itself
+                self.setup_seconds += gap
+                self.between_graphs = True
 
         def on_step_end(self, args, state, control, **kwargs):
-            if self.started is None or state.global_step < _COMPILE_DECIDE_STEP or \
-                    not vars(target).get("_unsloth_cpu_compile_pending", False):
+            if self.started is None:
                 return
+            self._step_end(state)
+            if self.steps is not None:
+                self.ended, self.end_graphs, self.end_compile = time.perf_counter(), _graph_count(), _dynamo_compile_seconds()
+
+        def _step_end(self, state):
             seconds = time.perf_counter() - self.started
+            self.seen += 1
+            if self.steps is not None:
+                self._measure(seconds, _graph_count() > self.graphs, self.tokens)
+                return
+            if (self.seen if _cost_model() else state.global_step) < 2 or not vars(target).get("_unsloth_cpu_compile_pending", False):
+                return
+            # The fastest timed eager step: noise only makes the saving look smaller, never larger.
+            self.eager.append((seconds, self.tokens))
+            if (self.seen if _cost_model() else state.global_step) < decide_step and state.global_step < (state.max_steps or 0) - 1:
+                return
+            seconds = min(s for s, _ in self.eager)
+            # The fastest eager step per input position, and its size; None when the batch size was not seen.
+            rate = min(((s / t, t) for s, t in self.eager if t > 0), default = None)
             target._unsloth_cpu_compile_pending = False
             steps_left = (state.max_steps or 0) - state.global_step
-            worth, saved, cost = _compile_worth_it(seconds, steps_left, target)
+            record = None
+            if _cost_model() and not evaluates:  # evaluation compiles its own graphs at times no window can catch
+                self.path, self.key = _compile_record_path(), _compile_key(target, seq_len, batch, autocast, layout)
+                record = _read_compile_record(self.path, self.key)
+                self.cold = record is None
+            worth, saved, cost = _compile_worth_it(seconds, steps_left, target, record)
             if worth:
                 from .loader import compile_cpu_layers
-                compile_cpu_layers(target)
-            elif steps_left < _COMPILE_MIN_STEPS:
+                started = time.perf_counter()
+                if compile_cpu_layers(target) and self.path is not None and rate is not None:
+                    self.setup_seconds = time.perf_counter() - started  # toolchain probe
+                    self.fx_counts = _fx_cache_counts()  # the model's own graphs, not the probe kernel
+                    self.eager_seconds, self.steps = rate, []
+            if self.steps is None:
+                self._unhook()
+            if worth:
+                return
+            if steps_left < _compile_min_steps(record):
                 print(f"Unsloth (CPU): staying eager: {steps_left} steps left is too short to repay torch.compile. "
+                      "UNSLOTH_CPU_COMPILE=1 compiles anyway.")
+            elif record is not None and saved <= 0:
+                print("Unsloth (CPU): staying eager: torch.compile measured no faster for this model on this host. "
                       "UNSLOTH_CPU_COMPILE=1 compiles anyway.")
             else:
                 print(f"Unsloth (CPU): staying eager: {steps_left} steps left at {seconds:.1f} s would save about "
-                      f"{saved:.0f} s with torch.compile, under its ~{cost:.0f} s cold compile. "
+                      f"{saved:.0f} s with torch.compile, under its ~{cost:.0f} s compile. "
                       "UNSLOTH_CPU_COMPILE=1 compiles anyway.")
+
+        def _measure(self, seconds, new_graphs, tokens):
+            """Per input position: cost = compiling steps over the steady compiled median, saving = that median
+            vs the fastest eager step."""
+            if tokens <= 0:
+                self.steps = None
+                self._unhook()
+                return
+            self.steps.append((seconds, new_graphs, tokens))
+            last = max((i for i, (_, new, _) in enumerate(self.steps) if new), default = -1)
+            steady = self.steps[last + 1:]
+            if len(steady) < _COMPILE_RECORD_STEPS:
+                return
+            self.steps, measured = None, self.steps
+            self._unhook()
+            if not _layers_compiled(target):
+                return
+            eager_rate, eager_tokens = self.eager_seconds
+            # Per-step overheads do not scale with tokens: compare only steps near the eager step's size.
+            similar = sorted(s / t for s, _, t in steady if 0.8 * eager_tokens <= t <= 1.25 * eager_tokens)
+            if len(similar) < _COMPILE_RECORD_STEPS // 2:
+                return
+            step = similar[len(similar) // 2]
+            cost = self.setup_seconds + sum(max(0.0, s - step * t) for s, new, t in measured if new)
+            saving = 1.0 - step / eager_rate if eager_rate > 0 else 0.0
+            hits, misses = (now - before for now, before in zip(_fx_cache_counts(), self.fx_counts))
+            cold = misses > 0 if hits + misses else self.cold  # what Inductor actually rebuilt
+            if not any(new for _, new, _ in measured):
+                # Dynamo reused this process's training graphs: a fresh process would still compile them, so keep the
+                # recorded cost (an evaluation compiling alone measures only part of it).
+                previous = _read_compile_record(self.path, self.key)
+                if previous is not None:
+                    cost, cold = float(previous["cost_s"]), bool(previous.get("cold"))
+                elif not self.between_graphs:
+                    return
+            saving = round(saving, 4)
+            if saving <= 0:
+                # Too few samples to trust a slowdown (eager and compiled steps may see other lengths): forget the
+                # record so the defaults decide, as without one.
+                _write_compile_record(self.path, self.key, None)
+                return
+            _write_compile_record(self.path, self.key, {"cost_s": round(cost, 2), "cold": cold, "saving": saving,
+                                                        "eager_us_per_token": round(1e6 * eager_rate, 2),
+                                                        "compiled_us_per_token": round(1e6 * step, 2)})
 
     trainer.add_callback(_UnslothCPUCompileGate())
     return True
 
 
-def _activation_bytes_without_checkpointing(model, batch, length):
-    """Upper estimate of activations autograd keeps per batch x length micro-batch without
-    checkpointing: 9 hidden + 3 kv + 4 intermediate per token per layer, doubled for fp32 upcasts
-    and LoRA; eager or non-SDPA/flash attention adds heads x length^2 fp32 softmax, also doubled."""
+def _layer_widths(text, hidden, heads, layers):
+    """(kv width, MLP width) per decoder layer, as transformers builds them: per-layer configs (transformers >= 5.15
+    Gemma-4), else Gemma-4's global_head_dim / num_global_key_value_heads on full-attention layers; Gemma-4 KV-shared
+    layers with use_double_wide_mlp have a twice as wide MLP."""
+    intermediate = _config_get(text, "intermediate_size") or 4 * hidden
+    head_dim = _config_get(text, "head_dim") or hidden // heads
+    kv_heads = _config_get(text, "num_key_value_heads") or heads
+    try:
+        per_layer = list(text.per_layer_config) if getattr(text, "per_layer_attributes", None) else None
+        if per_layer is not None and len(per_layer) != layers:
+            per_layer = None
+    except Exception:
+        per_layer = None
+    try:
+        layer_types = list(getattr(text, "layer_types", None) or ())
+    except Exception:
+        layer_types = []
+    global_head_dim = _config_get(text, "global_head_dim")
+    global_kv_heads = _config_get(text, "num_global_key_value_heads") if _config_get(text, "attention_k_eq_v") else None
+    shared = int(_config_get(text, "num_kv_shared_layers") or 0) if _config_get(text, "use_double_wide_mlp") else 0
+    widths = []
+    for i in range(layers):
+        if per_layer is not None:
+            layer = per_layer[i]
+            dim = getattr(layer, "head_dim", None) or head_dim
+            kv = getattr(layer, "num_key_value_heads", None) or kv_heads
+        else:
+            full = i < len(layer_types) and layer_types[i] == "full_attention"
+            dim = (global_head_dim if full and global_head_dim else None) or head_dim
+            kv = (global_kv_heads if full and global_kv_heads else None) or kv_heads
+        mlp = intermediate * (2 if shared and i >= layers - shared else 1)
+        widths.append((int(kv) * int(dim), int(mlp)))
+    return widths
+
+
+def _activation_bytes_without_checkpointing(model, batch, length, chunked = False, parts = False):
+    """Upper estimate of RAM one batch x length micro-batch needs without checkpointing: 9 hidden + 3 kv +
+    4 intermediate per token per layer, doubled for fp32 upcasts and LoRA (Qwen3 0.6B LoRA frees 1.3-1.8x
+    the undoubled figure); plus the loss, which checkpointing does not shrink: one chunk of fp32 logits with
+    the chunked CE, else full logits with their fp32 upcast, log-softmax and gradient. Eager or
+    non-SDPA/flash attention adds heads x length^2 fp32 softmax, doubled."""
     config = getattr(model, "config", None)
     text = getattr(config, "get_text_config", lambda: config)()
     hidden = getattr(text, "hidden_size", None)
     layers = getattr(text, "num_hidden_layers", None)
     if not hidden or not layers:
         return None
-    intermediate = getattr(text, "intermediate_size", None) or 4 * hidden
-    heads = getattr(text, "num_attention_heads", None) or 1
-    kv = (getattr(text, "num_key_value_heads", None) or heads) * (getattr(text, "head_dim", None) or hidden // heads)
-    try:
-        element = next(p for p in model.parameters() if p.is_floating_point()).element_size()
-    except StopIteration:
-        element = 4
+    heads = _config_get(text, "num_attention_heads") or 1
+    widths = [9 * hidden + 3 * kv + 4 * mlp for kv, mlp in _layer_widths(text, hidden, heads, layers)]
+    from .loader import _model_dtype
+    dtype = _model_dtype(model)
+    element = dtype.itemsize if isinstance(dtype, torch.dtype) and dtype.is_floating_point else 4
     element = max(element, 2)
-    needed = 2 * (9 * hidden + 3 * kv + 4 * intermediate) * element * layers * batch * length
+    needed = 2 * sum(widths) * element * batch * length
+    widest = 2 * max(widths) * element * batch * length
+    vocab = getattr(text, "vocab_size", None) or 0
+    if chunked:
+        rows = max(16, int(os.environ.get("UNSLOTH_CPU_CE_CHUNK_ELEMENTS", 16 * 1024 * 1024)) // max(1, vocab))
+        loss = min(rows, batch * length) * vocab * (4 + element)
+    else:
+        loss = batch * length * vocab * (element + 12)
+    needed += loss
     attention = getattr(text, "_attn_implementation", None) or getattr(config, "_attn_implementation", None)
     dropout = 0.0
     for name in ("attention_dropout", "attn_pdrop", "attention_probs_dropout_prob", "attn_dropout"):
         try:
-            dropout = max(dropout, float(getattr(text, name, 0.0) or 0.0))
+            dropout = max(dropout, float(_config_get(text, name, 0.0) or 0.0))
         except (TypeError, ValueError):
             pass
     # Eager attention and SDPA with dropout (CPU math path) keep B x H x L x L for backward.
     quadratic = isinstance(attention, str) and not any(fast in attention for fast in ("sdpa", "flash", "flex"))
     if quadratic or dropout > 0:
-        needed += 2 * (4 + element) * heads * layers * batch * length * length
+        scores = 2 * (4 + element) * heads * batch * length * length
+        needed += scores * layers
+        widest += scores
+    if parts:
+        # (total, loss part, layers, bytes a checkpointed layer still keeps: its input hidden state, widest layer)
+        return needed, loss, layers, hidden * element * batch * length, widest
     return needed
 
 
@@ -368,12 +718,17 @@ def _args_checkpointing_off(training_args):
         training_args.activation_checkpointing = False
 
 
-def _auto_cpu_gradient_checkpointing(model, training_args):
+def _auto_cpu_gradient_checkpointing(model, training_args, custom_loss = False):
     """use_gradient_checkpointing = "unsloth" on CPU means offloading to host RAM, which is where activations already
     live, so it is plain recomputation (one more forward per step). When the activations of a full micro-batch fit in
-    a quarter of the free RAM, train without it. True / False from the user, or UNSLOTH_CPU_AUTO_GC=0, keep theirs."""
+    half of the RAM left free after gradients and AdamW states of the trainable weights, train without it.
+    True / False from the user, or UNSLOTH_CPU_AUTO_GC=0, keep theirs."""
     if not isinstance(model, torch.nn.Module) or not _args_checkpointing(training_args):
         return None
+    # Each trainer decides partial checkpointing for its own lengths.
+    restore_partial_checkpointing(model)
+    if (getattr(training_args, "gradient_checkpointing_kwargs", None) or {}).get("selective"):
+        return None  # TRL's selective checkpointing wraps every layer and needs gradient_checkpointing kept on
     choice = getattr(model, "_unsloth_cpu_gradient_checkpointing", None)
     if choice is False:
         # TRL's SFTConfig turns checkpointing on by default, which would override use_gradient_checkpointing = False.
@@ -385,17 +740,30 @@ def _auto_cpu_gradient_checkpointing(model, training_args):
     batch = getattr(training_args, "per_device_train_batch_size", None) or 1
     if not isinstance(length, int) or length <= 0:
         return None
-    needed = _activation_bytes_without_checkpointing(model, batch, length)
+    # The chunked CE runs only for SFT's nll loss on a head it can read; label smoothing or a compute_loss_func pops
+    # labels (full logits).
+    from .ops import chunked_ce_head_ready
+    chunked = not custom_loss and not (getattr(training_args, "label_smoothing_factor", 0) or 0) and \
+        str(_name(getattr(training_args, "loss_type", None) or "nll")) == "nll" and any(
+        candidate is not None and vars(candidate).get("_unsloth_cpu_chunked_ce", False) and chunked_ce_head_ready(candidate)
+        for candidate in (model, getattr(model, "base_model", None), getattr(getattr(model, "base_model", None), "model", None)))
+    estimate = _activation_bytes_without_checkpointing(model, batch, length, chunked, parts = True)
     available = available_ram()
-    if needed is None or available is None:
+    if estimate is None or available is None:
         return None
+    needed = estimate[0]
     ranks = 1
     try:
         ranks = max(1, int(os.environ.get("LOCAL_WORLD_SIZE", "1")))
     except ValueError:
         pass
-    if needed * ranks > available // 4:
-        return False
+    # Not yet allocated: a gradient plus autocast copy and two fp32 AdamW moments per trainable weight.
+    states = 0
+    for parameter in model.parameters():
+        if parameter.requires_grad:
+            states += parameter.numel() * (2 * parameter.element_size() + 8)
+    if needed * ranks > (available - states * ranks) // 2:
+        return _partial_cpu_gradient_checkpointing(model, training_args, estimate, (available - states * ranks) // 2 // ranks)
     _args_checkpointing_off(training_args)
     if _is_activation_checkpointing(model) and hasattr(model, "gradient_checkpointing_disable"):
         # PEFT forwards this to the transformers model; input require-grads hooks stay (a no-op without checkpointing).
@@ -404,6 +772,75 @@ def _auto_cpu_gradient_checkpointing(model, training_args):
           f"({available / 1024 ** 3:.0f} GB free), so gradient checkpointing is off (one less forward per step). "
           "Pass use_gradient_checkpointing = True or set UNSLOTH_CPU_AUTO_GC=0 to keep it.")
     return True
+
+
+def _checkpointed_decoder_layers(model, count):
+    """The decoder layers that checkpoint themselves (transformers GradientCheckpointingLayer), in order, or None
+    when they are not exactly the text config's num_hidden_layers (vision towers, custom loops, older models)."""
+    try:
+        from transformers.modeling_layers import GradientCheckpointingLayer
+    except Exception:
+        return None
+    found = [module for module in model.modules() if isinstance(module, GradientCheckpointingLayer)]
+    if len(found) != count or not all(getattr(module, "gradient_checkpointing", False) for module in found):
+        return None
+    return found
+
+
+def restore_partial_checkpointing(model):
+    """Checkpoint again the decoder layers a previous partial selection left out (see below)."""
+    span = getattr(model, "_unsloth_cpu_partial_checkpointing", None)
+    if span is None:
+        return
+    try:
+        del model._unsloth_cpu_partial_checkpointing
+    except AttributeError:
+        pass
+    if not _is_activation_checkpointing(model):
+        return
+    try:
+        from transformers.modeling_layers import GradientCheckpointingLayer
+    except Exception:
+        return
+    found = [module for module in model.modules() if isinstance(module, GradientCheckpointingLayer)]
+    if len(found) == span[1]:
+        for module in found[span[0]:]:
+            module.gradient_checkpointing = True
+
+
+def _partial_cpu_gradient_checkpointing(model, training_args, estimate, budget):
+    """Not every layer's activations fit: recompute only as many decoder layers as needed instead of all of them.
+    Each layer left out of checkpointing keeps its activations (the per-layer share of the estimate) and saves its
+    recomputation in backward; a checkpointed layer still keeps its input. One layer's recomputed activations and
+    the loss are budgeted on top. Returns False (checkpointing stays on, wholly or partly).
+    UNSLOTH_CPU_PARTIAL_GC=0 checkpoints every layer."""
+    if os.environ.get("UNSLOTH_CPU_PARTIAL_GC", "1").strip().lower() in ("0", "false", "no", "off"):
+        return False
+    needed, loss, layers, kept_input, per_layer = estimate
+    if layers < 2 or budget <= 0:
+        return False
+    from .loader import _non_reentrant_checkpointing_on
+    if not _non_reentrant_checkpointing_on(model):
+        return False  # reentrant checkpointing needs the trainer's input require-grads setup: leave it alone
+    if per_layer <= kept_input:
+        return False
+    room = budget - loss - layers * kept_input - per_layer
+    eager = min(layers - 1, int(room // (per_layer - kept_input)))
+    if eager < 1:
+        return False
+    found = _checkpointed_decoder_layers(model, layers)
+    if found is None:
+        return False
+    # The last layers run backward first; which layers are left out does not change the peak.
+    for module in found[layers - eager:]:
+        module.gradient_checkpointing = False
+    # The trainer would re-enable checkpointing on every layer at train(); the layers keep their own setting.
+    _args_checkpointing_off(training_args)
+    model._unsloth_cpu_partial_checkpointing = (layers - eager, layers)
+    print(f"Unsloth (CPU): activations for every layer (~{needed / 1024 ** 3:.2f} GB) do not fit in RAM, so gradient "
+          f"checkpointing recomputes {layers - eager} of {layers} layers (one less forward on the other {eager}). "
+          "Set UNSLOTH_CPU_PARTIAL_GC=0 to checkpoint every layer.")
+    return False
 
 
 def _patch_post_init(cls):
@@ -791,22 +1228,22 @@ def _dpo_chunked_forward(trainer, original):
                     torch.exp(all_weights[:num_examples] + all_weights[num_examples:]), max = 1)
         loss_type = trainer.loss_type
         if trainer.args.rpo_alpha is not None or "sft" in loss_type:
-            # F.cross_entropy(chosen logits[:, :-1], chosen labels[:, :-1], ignore_index = 0)
-            chosen_labels = labels[:num_examples, :-1]
-            keep = chosen_labels != 0
+            # Completion-mask mean (TRL 1.x sft); legacy ignore_index = 0 dropped real completion tokens with id 0.
+            keep = loss_mask[:num_examples, :-1]
             output["nll_loss"] = -token_logps[:num_examples, :-1][keep].sum() / keep.sum()
         if "ipo" in loss_type:
             all_logps = all_logps / loss_mask.sum(-1)
         ld_alpha = getattr(trainer.args, "ld_alpha", None)
         if ld_alpha is not None and not is_ref_model:
-            completion_lengths = loss_mask.sum(dim = 1)
-            public_lengths = torch.min(completion_lengths[:num_examples], completion_lengths[num_examples:])
-            public_lengths = torch.cat([public_lengths, public_lengths], dim = 0)
-            position_ids = torch.arange(per_token_logps.size(1), device = per_token_logps.device).expand_as(per_token_logps)
-            ld_mask = position_ids < public_lengths.unsqueeze(1)
-            mask = position_ids < completion_lengths.unsqueeze(1)
-            front_logps = (per_token_logps * (ld_mask & mask).float()).sum(dim = 1)
-            rear_logps = (per_token_logps * (~ld_mask & mask).float()).sum(dim = 1)
+            # LD-DPO split counts from the first completion token (TRL 1.x), not absolute sequence position.
+            comp_mask = loss_mask[:, :-1]
+            comp_pos = comp_mask.cumsum(dim = 1)
+            comp_lens = comp_mask.sum(dim = 1)
+            public_lengths = torch.minimum(comp_lens[:num_examples], comp_lens[num_examples:])
+            public_lengths = torch.cat([public_lengths, public_lengths], dim = 0).unsqueeze(1)
+            ld_logps = per_token_logps[:, 1:]
+            front_logps = (ld_logps * (comp_mask & (comp_pos <= public_lengths))).sum(dim = 1)
+            rear_logps = (ld_logps * (comp_mask & (comp_pos > public_lengths))).sum(dim = 1)
             all_logps = front_logps + ld_alpha * rear_logps
         output["chosen_logps"] = all_logps[:num_examples]
         output["rejected_logps"] = all_logps[num_examples:]
@@ -905,6 +1342,25 @@ def _install_chunked_preference_forward(trainer):
     return True
 
 
+_PACKED_HEAD_TRAINER_MODULES = ("trl.trainer.sft_trainer", "trl.trainer.iterative_sft_trainer")
+
+
+def _densify_packed_heads(trainer):
+    """Preference, distillation and RL trainers need a dense lm_head: packed, it falls back to full logits or whole decodes."""
+    owner = next((c for c in type(trainer).__mro__ if (c.__module__ or "").startswith("trl.")), None)
+    if owner is None or owner.__module__ in _PACKED_HEAD_TRAINER_MODULES:
+        return 0
+    decoded = 0
+    for name in ("model", "ref_model", "teacher_model"):
+        model = vars(trainer).get(name)
+        get_head = getattr(model, "get_output_embeddings", None)
+        head = get_head() if callable(get_head) else None
+        densify = getattr(head, "unsloth_densify", None)
+        if callable(densify) and getattr(head, "_unsloth_packed_lm_head", False):
+            decoded += bool(densify(reason = f"the {owner.__name__} loss scores a dense lm_head"))
+    return decoded
+
+
 def _patch_cpu_preference_trainers(trainer_cls):
     """Trainer.__init__ builds the accelerator once per trainer: the hook that sees every TRL trainer instance without
     importing trl.experimental (which warns on import)."""
@@ -915,6 +1371,7 @@ def _patch_cpu_preference_trainers(trainer_cls):
     @functools.wraps(original)
     def create_accelerator_and_postprocess(self, *args, **kwargs):
         result = original(self, *args, **kwargs)
+        _densify_packed_heads(self)
         try:
             _install_chunked_preference_forward(self)
         except Exception:
@@ -937,7 +1394,10 @@ def _count_sft_tokens(trainer, model, inputs):
         if mask is not None:
             trainer._total_train_tokens += trainer.accelerator.gather_for_metrics(mask.sum()).sum().item()
         elif inputs.get("position_ids", None) is not None:
-            trainer._total_train_tokens += inputs["position_ids"].size(1)
+            # Padding-free rows: gathered as TRL does; size(-1) also covers 3D mrope ids.
+            position_ids = inputs["position_ids"]
+            local = torch.tensor(position_ids.size(-1), device = position_ids.device)
+            trainer._total_train_tokens += trainer.accelerator.gather_for_metrics(local).sum().item()
     metrics[mode]["num_tokens"] = [trainer._total_train_tokens]
 
 
@@ -968,10 +1428,12 @@ def _patch_sft_compute_loss(sft_trainer_cls):
         # Only this SFT step turns the chunked loss on; DPO / KTO / ORPO and plain forwards keep logits.
         inputs["use_cache"] = False
         chunked._unsloth_cpu_chunked_ce_active = True
+        chunked._unsloth_cpu_grad_scaler = getattr(getattr(self, "accelerator", None), "scaler", None)
         try:
             result = Trainer.compute_loss(self, model, inputs, return_outputs = return_outputs, num_items_in_batch = num_items_in_batch)
         finally:
             chunked._unsloth_cpu_chunked_ce_active = False
+            chunked._unsloth_cpu_grad_scaler = None
         _count_sft_tokens(self, model, inputs)
         return result
 
@@ -1070,7 +1532,8 @@ def _make_cpu_sft_trainer(base):
             training_args = kwargs.get("args", args[1] if len(args) > 1 else None)
             if training_args is not None:
                 _check_cpu_packing(kwargs.get("model", args[0] if args else None), training_args)
-                _auto_cpu_gradient_checkpointing(kwargs.get("model", args[0] if args else None), training_args)
+                _auto_cpu_gradient_checkpointing(kwargs.get("model", args[0] if args else None), training_args,
+                                                 kwargs.get("compute_loss_func") is not None)
             num_proc = getattr(training_args, "dataset_num_proc", None)
             serial = isinstance(num_proc, int) and not isinstance(num_proc, bool) and 0 <= num_proc <= 1
             if serial:

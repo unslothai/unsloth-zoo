@@ -127,6 +127,50 @@ def test_refuses_instead_of_spilling_when_it_cannot_fit():
         )
 
 
+def test_refusal_names_bitsandbytes_only_for_a_bitsandbytes_load():
+    """A packed GGUF or 16-bit load that does not fit was told bitsandbytes cannot offload its 4-bit model."""
+    model = _meta(hidden = 256, vocab = 4096, layers = 16)
+
+    class Bnb4BitHfQuantizer:
+        pass
+
+    class Bnb8BitHfQuantizer:
+        pass
+
+    class PackedSizes:
+        def param_element_size(self, model, name, param):
+            return 0.5
+
+    def refusal(hf_quantizer):
+        with pytest.raises(DeviceMapInfeasible) as error:
+            plan_device_map(
+                model,
+                max_memory = {0: "1MiB", 1: "1MiB"},
+                headroom_bytes = 8 * _GiB,
+                hf_quantizer = hf_quantizer,
+            )
+        return str(error.value)
+
+    assert "partially offloaded 4-bit model" in refusal(Bnb4BitHfQuantizer())
+    assert "partially offloaded 8-bit model" in refusal(Bnb8BitHfQuantizer())
+
+    class ConfigOnly:
+        quantization_config = type("Config", (), {"quant_method": "bitsandbytes", "load_in_8bit": True})()
+
+    assert "partially offloaded 8-bit model" in refusal(ConfigOnly())
+
+    class Fp32CpuOffload:
+        quantization_config = type(
+            "Config", (), {"quant_method": "bitsandbytes", "llm_int8_enable_fp32_cpu_offload": True},
+        )()
+
+    assert "bitsandbytes" not in refusal(Fp32CpuOffload())
+    for hf_quantizer in (None, PackedSizes()):
+        message = refusal(hf_quantizer)
+        assert "bitsandbytes" not in message and "4-bit" not in message
+        assert "Refusing to offload to CPU/disk" in message
+
+
 def test_quantised_sizes_use_the_storage_dtype():
     """Meta Params4bit keep the unpacked float32 size, so sizes must use the storage dtype."""
     pytest.importorskip("accelerate")
@@ -1789,6 +1833,42 @@ def test_block_swap_plan_moves_the_embedding_before_any_layer():
     plan = plan_block_swap(model = model, max_memory = {0: total + reserve - short},
                            reserve_bytes = reserve, offload_embedding = True)
     assert plan.offload_embedding and (plan.layers - 3) * layer >= 2 * layer > (plan.layers - 4) * layer
+
+
+def test_block_swap_plan_keeps_the_embedding_when_it_is_over_the_host_cap():
+    from unsloth_zoo.device_map_planner import plan_block_swap
+    model, total, layer = _swap_sizes()
+    embed = 512 * 64 * 4
+    kw = dict(model = model, max_memory = {0: total + embed - embed // 2}, reserve_bytes = embed, offload_embedding = True)
+    unbounded = plan_block_swap(**kw)
+    assert unbounded.offload_embedding and unbounded.layers == 0
+    plain = plan_block_swap(**{**kw, "offload_embedding": False})
+    assert 0 < plain.swapped_bytes < embed
+    capped = plan_block_swap(**kw, max_host_bytes = plain.swapped_bytes)
+    assert not capped.offload_embedding and capped.layers == plain.layers
+    with pytest.raises(DeviceMapInfeasible, match = "host RAM"):
+        plan_block_swap(**kw, max_host_bytes = plain.swapped_bytes - 1)
+
+
+def test_block_swap_spread_plan_takes_a_later_count_under_the_host_cap(monkeypatch):
+    # Spread picks are not nested: 4 swapped layers take two 2.5 MiB ones, 5 take only 0.25 MiB ones.
+    from unsloth_zoo.device_map_planner import plan_block_swap
+    monkeypatch.setenv("UNSLOTH_OFFLOAD_SHARED_SLOTS", "1")
+
+    class _Wide(nn.Module):
+        def __init__(self, rows):
+            super().__init__()
+            self.w = nn.Parameter(torch.empty(rows, 256))
+
+    model = _meta(layers = 20)
+    with torch.device("meta"):
+        for i in range(20):
+            model.layers[i] = _Wide(2560 if i in (4, 9, 14) else 256)
+    kw = dict(model = model, max_memory = {0: _compute_module_sizes(model)[""] - (1 << 18)}, reserve_bytes = 0,
+              placement = "spread", safety_bytes = 0, headroom_bytes = 0)
+    assert plan_block_swap(**kw).layers == 4
+    capped = plan_block_swap(**kw, max_host_bytes = 6 << 20)
+    assert capped.layers == 5 and capped.swapped_bytes <= 6 << 20
 
 
 def test_block_swap_plan_fits_the_pool_before_the_embedding_moves():

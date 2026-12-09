@@ -402,3 +402,23 @@ def test_many_tiled_classes_stay_under_the_recompile_limit(monkeypatch, request)
     torch.testing.assert_close(y, run(xr))
     for m in mods:
         R._detach(m)
+
+
+
+def test_unrolled_tiles_inside_a_checkpointed_layer_compile_without_routing_replay(monkeypatch):
+    # A checkpointed layer around unrolled tiles rejects any global store; routing replay off must not add one.
+    from torch.utils.checkpoint import checkpoint
+    import unsloth_zoo.routing_replay as rr
+
+    monkeypatch.setenv("UNSLOTH_TILED_COMPILE", "unroll")
+    monkeypatch.setattr(rr, "_READS_TRACED_TILE", False, raising = False)
+    torch._dynamo.reset()
+
+    def layer(x):
+        return checkpoint(lambda h: tiled_call(torch.sin, h, n_tiles = 2) * 2, x, use_reentrant = False)
+
+    x = torch.randn(1, 6, 4, requires_grad = True)
+    out = torch.compile(layer, backend = "aot_eager", fullgraph = True)(x)
+    out.sum().backward()
+    torch.testing.assert_close(out, torch.sin(x) * 2)
+    torch.testing.assert_close(x.grad, 2 * torch.cos(x))

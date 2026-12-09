@@ -33,7 +33,7 @@ CASES = {
     "temporary_patches/moe_fused_swiglu.py": {"_swiglu_fwd_kernel": ("M",), "_swiglu_bwd_kernel": ("M",)},
     "temporary_patches/moe_nf4_grouped.py": {"_nf4_grouped_kernel": ("M", "M_HINT")},
     "gpt_oss_decode_fused.py": {"_sink_scale_kernel": ("Q", "sl_b", "sl_h")},
-    "gguf_kernels/triton_kernels.py": {"mm_kernel": ("M",)},
+    "gguf_kernels/triton_kernels.py": {"mm_kernel": ("M",), "gemv_rows_kernel": ("M",), "gemv_grouped_kernel": ("M",)},
 }
 
 # Sizes that must keep Triton's % 16 hint: they mask a contiguous axis, so dropping it loses vectorised loads.
@@ -44,6 +44,8 @@ KEEP_SPECIALIZED = {
     "gguf_kernels/triton_kernels.py": {
         "mm_kernel": ("N", "K", "row_bytes", "stride_xm", "stride_om"),
         "gemv_kernel": ("N", "K", "row_bytes"),
+        "gemv_rows_kernel": ("N", "K", "row_bytes", "stride_xm", "stride_om"),
+        "gemv_grouped_kernel": ("N", "K", "row_bytes", "stride_xm", "stride_om"),
         "dequantize_kernel": ("K", "row_bytes"),
     },
 }

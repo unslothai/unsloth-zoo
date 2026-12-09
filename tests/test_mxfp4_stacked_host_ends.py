@@ -69,6 +69,51 @@ def test_multi_chunk_layer_reads_the_expert_ends_once(monkeypatch):
     assert torch.equal(out, want_out) and torch.equal(grad, want_grad)
 
 
+@pytest.mark.parametrize("hooks", ["none", "detach", "offload"])
+def test_saved_tensor_hooks_keep_one_read_per_layer(monkeypatch, hooks):
+    reads = []
+    real_tolist = torch.Tensor.tolist
+
+    def counting_tolist(self):
+        reads.append(1)
+        return real_tolist(self)
+
+    def grouped(inputs, param, counts, ends, transpose, host_ends = None):
+        assert mse._read_host_ends(counts, host_ends) == [2, 2, 5, 6]
+        return inputs * 2
+
+    monkeypatch.setattr(mse, "is_mxfp4_expert_param", lambda param: True)
+    monkeypatch.setattr(mse, "_grouped", grouped)
+    monkeypatch.setattr(torch.Tensor, "tolist", counting_tolist)
+    pack, unpack = {
+        "none": (lambda t: t, lambda t: t),
+        "detach": (lambda t: t.detach(), lambda t: t),
+        "offload": (lambda t: t.to("cpu", copy = True), lambda t: t.clone()),
+    }[hooks]
+    counts = torch.tensor([2, 0, 3, 1])
+    x = torch.randn(6, 4, requires_grad = True)
+    with torch.autograd.graph.saved_tensors_hooks(pack, unpack):
+        host_ends = mse._HostEnds(counts)
+        gate_up = mse.mxfp4_grouped_linear(x, None, counts, None, host_ends)
+        out = mse.mxfp4_grouped_linear(gate_up, None, counts, None, host_ends)
+    out.sum().backward()
+    assert len(reads) == 1
+    assert torch.equal(x.grad, torch.full_like(x, 4))
+
+
+def test_host_ends_do_not_keep_the_counts_alive():
+    import gc
+    import weakref
+    counts = torch.tensor([2, 0, 3, 1])
+    cache = mse._HostEnds(counts)
+    assert cache.read(counts) == [2, 2, 5, 6]
+    alive = weakref.ref(counts)
+    del counts
+    gc.collect()
+    assert alive() is None
+    assert cache.read(torch.tensor([1, 1, 1, 1])) == [1, 2, 3, 4]
+
+
 def test_host_ends_never_serve_other_counts():
     counts = torch.tensor([2, 0, 3, 1])
     cache = mse._HostEnds(counts)

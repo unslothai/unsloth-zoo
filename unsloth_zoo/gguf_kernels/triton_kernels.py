@@ -25,7 +25,7 @@ import triton.language as tl
 
 from .formats import GGMLType as _T, TABLE_OFFSETS as _OFF
 
-__all__ = ["dequantize_kernel", "gemv_kernel", "mm_kernel"]
+__all__ = ["dequantize_kernel", "gemv_grouped_kernel", "gemv_kernel", "gemv_rows_kernel", "mm_kernel"]
 
 _Q4_0 = tl.constexpr(_T.Q4_0)
 _Q4_1 = tl.constexpr(_T.Q4_1)
@@ -392,8 +392,81 @@ def gemv_kernel(
     tl.store(OUT + rows, out.to(OUT.dtype.element_ty), mask = rmask)
 
 
-# M (rows of x per call) only bounds the row masks and the grouped schedule, never a contiguous axis: kept runtime,
-# so prompt lengths / packed batches do not compile one variant per M % 16 / M == 1 class.
+@triton.jit(do_not_specialize = ["M"])
+def gemv_grouped_kernel(
+    X, P, OUT, COUNTS, SCHED, tab, M, N, K, E, row_bytes, stride_xm, stride_om,
+    TYPE: tl.constexpr,  # ggml type id (GGMLType), selects the block decoder
+    QK: tl.constexpr,  # values per ggml block
+    BS: tl.constexpr,  # bytes per ggml block
+    E_POW2: tl.constexpr,  # E rounded up to a power of two, for the per-expert arange
+    HOST_SCHED: tl.constexpr,  # expert row ends come precomputed in SCHED (Triton < 3.3)
+    BLOCK_N: tl.constexpr,  # output columns per program
+    NB: tl.constexpr,  # ggml blocks per tile along the value axis
+    SPLIT: tl.constexpr,  # decode in 8-value groups (group fields load once per 8 values), else one group per block
+):
+    """out[m, n] = sum_k x[m, k] * W[e(m)][n, k], one row of x per program (rows sorted by expert, COUNTS[e] rows
+    each). Decode routes about one row per expert: no tile rows are padded. Per row the same loop and reduction as
+    gemv_kernel, so each row is bitwise that kernel's product with its expert's weight."""
+    m = tl.program_id(0)
+    e_offs = tl.arange(0, E_POW2)
+    if HOST_SCHED:
+        ends = tl.load(SCHED + e_offs, mask = e_offs < E, other = 1 << 30)
+    else:
+        ends = tl.cumsum(tl.load(COUNTS + e_offs, mask = e_offs < E, other = 0), 0)
+    e = tl.sum((ends <= m).to(tl.int32), 0)
+    if e >= E:
+        return
+    rows = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
+    rmask = rows < N
+    Pe = P + e.to(tl.int64) * N * row_bytes
+    x_row = X + m.to(tl.int64) * stride_xm
+    nblk = K // QK
+    G: tl.constexpr = QK // 8 if (QK >= 8 and SPLIT) else 1
+    acc = tl.zeros((BLOCK_N, NB, G, QK // G), dtype = tl.float32)
+    for blk0 in range(0, nblk, NB):
+        cols = _cols(blk0, QK, NB, SPLIT)
+        x = tl.load(x_row + cols, mask = cols < K, other = 0.0).to(tl.float32)
+        w = _tile3(Pe, rows, blk0, rmask, row_bytes, nblk, tab, TYPE, QK, BS, NB, SPLIT)
+        acc += w * x
+    # one reduction over a 2-D view (see gemv_kernel)
+    out = tl.sum(tl.reshape(acc, (BLOCK_N, NB * QK)), axis = 1)
+    tl.store(OUT + m.to(tl.int64) * stride_om + rows, out.to(OUT.dtype.element_ty), mask = rmask)
+
+
+@triton.jit(do_not_specialize = ["M"])
+def gemv_rows_kernel(
+    X, P, OUT, BIAS, tab, M, N, K, row_bytes, stride_xm, stride_om,
+    TYPE: tl.constexpr,  # ggml type id (GGMLType), selects the block decoder
+    QK: tl.constexpr,  # values per ggml block
+    BS: tl.constexpr,  # bytes per ggml block
+    HAS_BIAS: tl.constexpr,  # add BIAS to the output
+    ROWS: tl.constexpr,  # input rows per program, 4 or 8 (M itself stays a runtime argument)
+    BLOCK_N: tl.constexpr,  # output columns per program
+    NB: tl.constexpr,  # ggml blocks per tile along the value axis
+    SPLIT: tl.constexpr,  # decode in 8-value groups (group fields load once per 8 values), else one group per block
+):
+    cols_n = tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
+    nmask = cols_n < N
+    m = tl.program_id(1).to(tl.int64) * ROWS + tl.arange(0, ROWS)
+    mmask = m < M
+    nblk = K // QK
+    G: tl.constexpr = QK // 8 if (QK >= 8 and SPLIT) else 1
+    # Rows past M read row M - 1 (never stored), so x needs only the column mask.
+    x_rows = X + tl.minimum(m, M - 1)[:, None, None, None, None] * stride_xm
+    acc = tl.zeros((ROWS, BLOCK_N, NB, G, QK // G), dtype = tl.float32)
+    for blk0 in range(0, nblk, NB):
+        cols = _cols(blk0, QK, NB, SPLIT)
+        x = tl.load(x_rows + cols[None], mask = (cols < K)[None], other = 0.0)
+        w = _tile3(P, cols_n, blk0, nmask, row_bytes, nblk, tab, TYPE, QK, BS, NB, SPLIT)
+        acc += w[None] * x.to(tl.float32)
+    # one reduction over a 2-D view (see gemv_kernel)
+    out = tl.reshape(tl.sum(tl.reshape(acc, (ROWS * BLOCK_N, NB * QK)), axis = 1), (ROWS, BLOCK_N))
+    if HAS_BIAS:
+        out += tl.load(BIAS + cols_n, mask = nmask, other = 0.0).to(tl.float32)[None, :]
+    tl.store(OUT + m[:, None] * stride_om + cols_n[None, :], out.to(OUT.dtype.element_ty),
+             mask = mmask[:, None] & nmask[None, :])
+
+
 @triton.jit(do_not_specialize = ["M"])
 def mm_kernel(
     X, P, OUT, BIAS, COUNTS, SCHED, tab,
