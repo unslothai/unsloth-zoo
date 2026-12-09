@@ -3698,9 +3698,17 @@ _LINEAR_ATTENTION_CHUNK = 64
 
 @functools.lru_cache(maxsize = None)
 def _fla_available():
+    # transformers' own gate (version floor, CUDA), so the reserve follows the backend the layers will bind.
     try:
-        return importlib.util.find_spec("fla") is not None
-    except (ImportError, ValueError):
+        from transformers.utils.import_utils import is_flash_linear_attention_available
+    except Exception:
+        try:
+            return importlib.util.find_spec("fla") is not None
+        except (ImportError, ValueError):
+            return False
+    try:
+        return bool(is_flash_linear_attention_available())
+    except Exception:
         return False
 
 
