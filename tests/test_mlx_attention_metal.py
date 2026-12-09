@@ -176,6 +176,21 @@ def test_a_geometry_with_no_fused_kernel_never_leaves_the_runtime(D, Dv, group_s
     assert dequantizing_is_smaller(_queries(1, 32, 65536, D), *cache, group_size) is True
 
 
+def test_an_absent_sink_still_fuses_and_a_sink_stays_on_the_runtime():
+    """mlx-vlm 0.8.4 passes `sinks` on every call; only a real sink logit has no fused equivalent."""
+    cache, taken = _cache(1, 8, 512, 128, 4), []
+
+    def unfused(queries, q_keys, q_values, scale, mask, group_size=64, bits=8, sinks=None):
+        taken.append(sinks)
+        return mx.zeros(queries.shape)
+
+    wrapped, queries = quantized_sdpa_over(unfused), _queries(1, 32, 83, 128)
+    sink = mx.zeros((32,), mx.bfloat16)
+    for sinks in (None, sink):
+        mx.eval(wrapped(queries, *cache, 128 ** -0.5, mask="causal", group_size=GS, bits=4, sinks=sinks))
+    assert len(taken) == 1 and taken[0] is sink
+
+
 @pytest.mark.parametrize("case,expected", [
     ({}, True),
     ({"L": 1023}, True),   # half precision from 512 queries once batch x heads reaches 8

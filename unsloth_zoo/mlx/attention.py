@@ -269,8 +269,9 @@ def quantized_sdpa_over(unfused):
     @functools.wraps(unfused)
     def quantized_sdpa(queries, q_keys, q_values, scale, mask=None, group_size=64, bits=8,
                        **kwargs):
-        # An argument this wrapper predates has no fused equivalent: delegate, never drop it.
-        if (not kwargs
+        # An argument this wrapper predates has no fused equivalent: delegate, never drop it. mlx-vlm 0.8.4 passes
+        # `sinks` on every call, so an absent one (None) still fuses.
+        if (set(kwargs) <= {"sinks"} and kwargs.get("sinks") is None
                 and runtime_fuses(queries, q_keys, q_values, group_size, mask)
                 and dequantizing_is_smaller(queries, q_keys, q_values, group_size)):
             return dequantized_sdpa(queries, q_keys, q_values, scale, mask,
