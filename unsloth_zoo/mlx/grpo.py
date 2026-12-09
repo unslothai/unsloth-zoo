@@ -115,6 +115,8 @@ class GRPOObjective:
     vllm_importance_sampling_clip_min: float | None = 0.0
     vllm_importance_sampling_clip_max: float | None = 2.0
     score_centering: int = 0  # the sampler head size k, 0 = off
+    use_bias_correction_kl: bool = False
+    off_policy_mask_threshold: float | None = None
 
     @property
     def scores_entropy(self):
@@ -483,9 +485,18 @@ def grpo_terms(objective, new, advantages, mask, *, old=None, ref=None, sampling
         per_token = per_token + advantages * correction
     if entropy_mask is not None:
         per_token = per_token * entropy_mask
+    if objective.off_policy_mask_threshold is not None:  # TRL's get_off_policy_mask: NaN carries no evidence
+        behaviour = marked if bypass else sampling if sampling is not None else old if old is not None else new
+        gap = mx.stop_gradient(behaviour - new)
+        gap = mx.where(keep & ~mx.isnan(gap), gap, zero).sum(-1, keepdims=True) / mx.maximum(mask.sum(-1, keepdims=True), mx.array(1.0))
+        per_token = per_token * ((advantages >= 0) | (gap <= objective.off_policy_mask_threshold))
     if objective.beta != 0.0:
-        log_ratio = mx.clip(ref - new, -20.0, 20.0)
-        kl = clamp(mx.expm1(log_ratio) - log_ratio, -10.0, 10.0)
+        log_ratio = clamp(ref - new, -20.0, 20.0)
+        kl = mx.expm1(log_ratio) - log_ratio
+        if objective.use_bias_correction_kl:
+            sequence = objective.importance_sampling_level == "sequence"
+            kl = kl * (mx.exp(clamp(token_log_ratio, -20.0, 20.0)) if sequence else coef_1)
+        kl = clamp(kl, -10.0, 10.0)
         per_token = per_token + objective.beta * kl
     else:
         kl = mx.zeros((new.shape[0], 1) if coef_1.shape[1] == 1 else new.shape, mx.float32)
@@ -1990,11 +2001,11 @@ def _rollout_logps_untruncated(sampling, score_temperature, processor):
 def create_grpo_eval_plan(
     dataset, tokenizer, *, num_generations, batch_size, sampling, max_seq_length,
     score_temperature=None, scale_rewards="group", mask_truncated_completions=False,
-    with_reference=False, max_prompt_length=None, seed=None, processor=None, model_config=None, sample_weighting=None,
+    with_reference=False, max_prompt_length=None, seed=None, processor=None, model_config=None,
     rollout_logprobs_as_old=False, sampler_logprobs=False, sampler_head=0,
 ):
     """TRL's eval RepeatSampler order, one generation per batch_size completions (last batch may be short), on its own
-    seed stream without advancing num_input_tokens_seen; sample_weighting is training's, so eval_loss scores it."""
+    seed stream without advancing num_input_tokens_seen; no ScaleRL sample weights, as CUDA Unsloth weights training only."""
     if processor is not None:
         tokenizer = _get_processor_tokenizer(processor)
     prompt_ids, max_tokens, vision, _ = _encode_grpo_prompts(
@@ -2014,7 +2025,7 @@ def create_grpo_eval_plan(
         sampling=sampling, score_temperature=score_temperature,
         scale_rewards=scale_rewards, mask_truncated_completions=mask_truncated_completions,
         with_old_logps=rollout_old, with_reference=with_reference, max_seq_length=max_seq_length,
-        seed=_derived_seed(seed, 1), counts_tokens=False, sample_weighting=sample_weighting,
+        seed=_derived_seed(seed, 1), counts_tokens=False,
         processor=processor, model_config=model_config, vision=vision, rollout_old=rollout_old,
         sampler_logps=_sampler_logps(sampler_logprobs, rollout_old, sampling, score_temperature, processor, warn=False),
         sampler_head=_sampler_head(sampler_head, sampling, score_temperature, processor, warn=False),
@@ -2057,7 +2068,10 @@ def grpo_objective(config, *, rollout_logps_as_old=False, importance_sampling=Fa
         **{name: float(getattr(config, name)) for name in _SAPO_VESPO_FIELDS},
         sampler_kl_coef=float(config.unsloth_sampler_kl_coef or 0.0),
         sampler_kl_estimator=config.unsloth_sampler_kl_estimator or "k1",
-        top_entropy_quantile=float(config.top_entropy_quantile), entropy_coef=float(config.entropy_coef or 0.0),
+        top_entropy_quantile=float(config.top_entropy_quantile),
+        entropy_coef=0.0 if getattr(config, "use_adaptive_entropy", False) else float(config.entropy_coef or 0.0),
+        use_bias_correction_kl=bool(getattr(config, "use_bias_correction_kl", False)),
+        off_policy_mask_threshold=_optional_float(getattr(config, "off_policy_mask_threshold", None)),
         rollout_logps_as_old=rollout_logps_as_old, importance_sampling_correction=importance_sampling,
         score_centering=score_centering,
         # Requested only where they could be reported: a token-level bypass, or IS correction (never under the bypass).
@@ -2158,7 +2172,7 @@ def grpo_prefix_grouping(config, *, distributed=False, model=None, announced=Non
     batch_size, size = config.per_device_train_batch_size, config.num_generations
     checks = (
         (config.loss_type == "bnpo", "loss_type='bnpo' normalizes each micro-batch by its own tokens"),
-        (config.top_entropy_quantile < 1 or config.entropy_coef, "entropies are scored on the full logits"),
+        (grpo_objective(config).scores_entropy, "entropies are scored on the full logits"),
         (score_centering, "score centering scores the full logits"),
         (batch_size % size, f"per_device_train_batch_size={batch_size} holds no whole groups of num_generations={size}"),
         (config.gradient_accumulation_steps % config.steps_per_generation,
@@ -2403,10 +2417,29 @@ def _resolve_prefix_grouper(config):
             )
 
 
+def _optional_float(value):
+    return None if value is None else float(value)
+
+
+def grpo_scores_old_apart():
+    """pi_old scored in a forward of its own: UNSLOTH_GRPO_SCORE_OLD_LOGPS=1, or CUDA's UNSLOTH_GRPO_OLD_LOGPS_FROM_POLICY=0."""
+    return (
+        os.environ.get("UNSLOTH_GRPO_SCORE_OLD_LOGPS", "0") == "1"
+        or os.environ.get("UNSLOTH_GRPO_OLD_LOGPS_FROM_POLICY", "1") == "0"
+    )
+
+
 def resolve_grpo_config(config):
     """CUDA Unsloth's GRPOConfig rewrites, then TRL 0.24's ``__post_init__``."""
     if config.use_liger_loss:
         raise ValueError("Unsloth MLX GRPO: use_liger_loss selects a CUDA kernel.")
+    if getattr(config, "use_adaptive_entropy", False):
+        ignored = (f"entropy_coef={config.entropy_coef}, " if config.entropy_coef else "") + "use_adaptive_entropy=True"
+        warnings.warn(
+            f"Unsloth MLX GRPO: GRPOConfig option(s) {ignored} are not supported and are ignored (training proceeds "
+            "as standard GRPO), as on CUDA Unsloth.",
+            stacklevel=3,
+        )
     default_loss_type = config.loss_type is None
     if default_loss_type:
         config.loss_type = "dapo"

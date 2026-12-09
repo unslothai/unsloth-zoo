@@ -3913,17 +3913,23 @@ def test_cpo_trains_and_evaluates_text_rows_on_a_vision_language_model(monkeypat
 # Sampler KL: each estimator against the policy itself (no pi_old), pi_old, and rollout log-probs.
 @pytest.mark.parametrize("sampler_kl,entropy", [(kl, entropy) for kl in (None, "k1", "k3") for entropy in (None, (0.5, 0.05))])  # noqa: E501
 @pytest.mark.parametrize("loss_type", ["grpo", "bnpo", "dr_grpo", "dapo", "cispo", "sapo", "vespo", "luspo", "reinforce"])  # noqa: E501
-@pytest.mark.parametrize("level,beta,with_old,delta", [
-    ("token", 0.0, False, None), ("token", 0.04, True, 1.3), ("sequence", 0.04, True, None),
+@pytest.mark.parametrize("level,beta,with_old,delta,trl1", [  # trl1: bias-corrected KL, off-policy mask threshold
+    ("token", 0.0, False, None, None), ("token", 0.04, True, 1.3, None), ("sequence", 0.04, True, None, None),
+    ("token", 0.04, True, None, -0.1), ("sequence", 0.04, True, None, 0.0),  # row 0: dropped on its sampler gap; kept unless NaN counts
 ])
-def test_grpo_loss_gradient_and_metrics_match_unsloth_cuda(loss_type, level, beta, with_old, delta, sampler_kl, entropy):
+def test_grpo_loss_gradient_and_metrics_match_unsloth_cuda(loss_type, level, beta, with_old, delta, trl1, sampler_kl, entropy):  # noqa: E501
+    import inspect
     import numpy as np
     import torch
     import mlx.core as mx
     from unsloth_zoo.rl_replacements import grpo_compute_loss, grpo_entropy_bonus_weights
     from unsloth_zoo.mlx.grpo import GRPOObjective, _reduce, entropy_terms, grpo_metric_names, grpo_stats, grpo_terms
 
-    gamma_weights = None
+    gamma_weights, mlx_trl1 = None, dict(use_bias_correction_kl=True, off_policy_mask_threshold=trl1) if trl1 is not None else {}  # noqa: E501
+    helper = getattr(pytest.importorskip("trl.trainer.grpo_trainer").GRPOTrainer, "get_off_policy_mask", None) if trl1 is not None else None  # noqa: E501
+    if trl1 is not None and (helper is None or "nan_to_num" not in inspect.getsource(helper)):
+        pytest.skip("this TRL's get_off_policy_mask is missing or counts NaN tokens")
+    cuda_trl1 = dict(mlx_trl1, get_off_policy_mask=helper) if mlx_trl1 else {}
     if loss_type == "vespo":  # CUDA Unsloth's VESPO calls TRL >= 1.0's weights
         pytest.importorskip("trl", minversion="1.0")
         from trl.trainer.grpo_trainer import GRPOTrainer
@@ -3956,11 +3962,11 @@ def test_grpo_loss_gradient_and_metrics_match_unsloth_cuda(loss_type, level, bet
         ref, leaf, old if with_old else None, sampling, torch.zeros(rows, width, dtype=torch.long),
         mask, beta, adv, loss_type=loss_type, epsilon_low=0.2, epsilon_high=eps_high, delta=delta,
         importance_sampling_level=level, max_completion_length=8, num_items_in_batch=items,
-        current_gradient_accumulation_steps=k, steps_per_generation=spg, get_gamma_weights=gamma_weights, entropy_mask=entropy_mask, **custom,  # noqa: E501
+        current_gradient_accumulation_steps=k, steps_per_generation=spg, get_gamma_weights=gamma_weights, entropy_mask=entropy_mask, **custom, **cuda_trl1,  # noqa: E501
     )
     loss = loss + (ent * grpo_entropy_bonus_weights(mask, entropy_mask, entropy_coef, dict(loss_type=loss_type, current_gradient_accumulation_steps=k), trl_version="1.18.2")).sum()  # noqa: E501
     loss.backward()
-    objective = GRPOObjective(loss_type, beta, 0.2, eps_high, delta, level, max_completion_length=8, top_entropy_quantile=quantile, entropy_coef=entropy_coef, **custom)  # noqa: E501
+    objective = GRPOObjective(loss_type, beta, 0.2, eps_high, delta, level, max_completion_length=8, top_entropy_quantile=quantile, entropy_coef=entropy_coef, **custom, **mlx_trl1)  # noqa: E501
     as_mx = lambda t: mx.array(t.detach().numpy())  # noqa: E731
     A, M, O, R = as_mx(adv), as_mx(mask), as_mx(old) if with_old else None, as_mx(ref)
     S, E = None if sampling is None else as_mx(sampling), as_mx(ent)
@@ -4149,15 +4155,27 @@ def test_grpo_entropy_mask_takes_torch_quantile():
         assert high_entropy_mask(mx.array(ent.numpy()), mx.array(mask.numpy()), q).tolist() == top(ent, mask, q)
 
 
+
+def test_grpo_scores_old_logps_apart_under_either_env_name(monkeypatch):
+    from unsloth_zoo.mlx.grpo import grpo_scores_old_apart
+
+    for name, value in (("UNSLOTH_GRPO_SCORE_OLD_LOGPS", "1"), ("UNSLOTH_GRPO_OLD_LOGPS_FROM_POLICY", "0")):
+        monkeypatch.delenv("UNSLOTH_GRPO_SCORE_OLD_LOGPS", raising=False), monkeypatch.delenv("UNSLOTH_GRPO_OLD_LOGPS_FROM_POLICY", raising=False)  # noqa: E501
+        assert not grpo_scores_old_apart() and not monkeypatch.setenv(name, value) and grpo_scores_old_apart()
+
 def test_grpo_objective_and_metrics_follow_the_config_and_loss_type():
     import numpy as np
     import mlx.core as mx
     from unsloth_zoo.mlx.grpo import _reduce, grpo_metric_names, grpo_objective, grpo_terms, make_grpo_loss_fn
-    from unsloth_zoo.mlx.trainer import MLXGRPOConfig
+    from unsloth_zoo.mlx.trainer import MLXGRPOConfig, MLXGRPOTrainer
 
     fields = dict(sapo_temperature_pos=0.9, sapo_temperature_neg=1.2, vespo_k_pos=1.5, vespo_lambda_pos=2.5,
                   vespo_k_neg=2.5, vespo_lambda_neg=1.5, unsloth_sampler_kl_coef=0.2, unsloth_sampler_kl_estimator="k3", top_entropy_quantile=0.5, entropy_coef=0.1)  # noqa: E501
     objective = grpo_objective(MLXGRPOConfig(loss_type="vespo", **fields))
+    trl1 = grpo_objective(MLXGRPOConfig(**fields, use_adaptive_entropy=True, use_bias_correction_kl=True, off_policy_mask_threshold=1))
+    assert (trl1.entropy_coef, trl1.use_bias_correction_kl, trl1.off_policy_mask_threshold) == (0.0, True, 1.0)
+    reads = lambda centering: MLXGRPOTrainer._grpo_reads_sampler(types.SimpleNamespace(_grpo_vllm=False), MLXGRPOConfig(loss_type="reinforce", off_policy_mask_threshold=0.1), centering)  # noqa: E501, E731
+    assert reads(32) and not reads(0)  # the mask reads log-probs centering records, and requests none of its own
     assert {name: getattr(objective, name.replace("unsloth_", "")) for name in fields} == fields
     assert grpo_metric_names(objective) == ("kl", "completion_length", "entropy")
     cispo = grpo_objective(MLXGRPOConfig(loss_type="cispo"))
@@ -4444,6 +4462,7 @@ def test_the_grpo_trainer_counts_a_skipped_micro_step_as_a_trained_one(tmp_path,
     skipping = run()
     assert skipping[2] == ([0.5] if opening else [0.5, 1.0]) and skipping[3] == (2 if opening else 1)
     assert plans[0].sample_weighting[1] and len(plans) == 1 + (not opening) and all(plan._cce_bounds for plan in plans) and all(_dense_scorer.calls)  # noqa: E501
+    assert all(plan.sample_weighting is None for plan in plans[1:])  # ScaleRL weights training only, as CUDA Unsloth
     monkeypatch.setattr(GRPOBatchPlan, "skipped_stats", lambda self, index: None)
     full = run()
     assert full[3] == 4 and len(skipping[0]) == len(full[0]) == 2 - opening and np.abs(full[0][0]).max() > 0 and bool(full[0][-1].any()) == opening  # noqa: E501
@@ -4499,6 +4518,7 @@ def test_grpo_prefix_grouping_gates_layouts_and_models(monkeypatch, capsys):
     monkeypatch.delenv("UNSLOTH_GRPO_PREFIX_GROUPER", raising=False)
     config = lambda **kw: MLXGRPOConfig(**{"loss_type": "dapo", "num_generations": 2, "per_device_train_batch_size": 2, "gradient_accumulation_steps": 2, "prefix_grouper": True, **kw})  # noqa: E501, E731
     assert MLXGRPOConfig(loss_type="dapo").prefix_grouper is False and grpo_prefix_grouping(config()) and grpo_prefix_grouping(config(num_iterations=2))  # noqa: E501
+    assert grpo_prefix_grouping(config(entropy_coef=0.1, use_adaptive_entropy=True))  # the ignored bonus scores no entropy
     refused = [config(loss_type="bnpo"), config(num_generations=4, steps_per_generation=2), config(steps_per_generation=4), config(neftune_noise_alpha=5.0), config(entropy_coef=0.1), config(top_entropy_quantile=0.5)]  # noqa: E501
     with pytest.warns(UserWarning, match="prefix_grouper is off"):
         assert not any(grpo_prefix_grouping(c) for c in refused) and not grpo_prefix_grouping(config(), distributed=True)
@@ -5375,6 +5395,7 @@ def test_grpo_vision_compile_plans_stable_families_for_verified_arches(monkeypat
     ({"loss_type": "luspo", "importance_sampling_level": "sequence"}, {}, None),
     ({"loss_type": "luspo", "importance_sampling_level": "sequence", "loss_aggregation": "prompt", "zero_variance_exclude": True}, dict(loss_aggregation="token", zero_variance_exclude=False), "does not support loss_type='luspo'"),  # noqa: E501
     ({"top_entropy_quantile": 0.5}, {}, None),
+    ({"use_adaptive_entropy": True, "entropy_coef": 0.1, "beta": 0.0}, dict(use_bias_correction_kl=False), "entropy_coef=0.1, use_adaptive_entropy=True are not supported"),  # noqa: E501
     ({"loss_type": "vespo", "rollout_logprobs_as_old": True}, dict(rollout_logprobs_as_old=False), "off for loss_type='vespo'"),  # noqa: E501
     ({"loss_type": "cispo", "epsilon_high": 5.0, "rollout_logprobs_as_old": True}, dict(rollout_logprobs_as_old=True), None),  # noqa: E501
 ])
@@ -5703,10 +5724,6 @@ def test_grpo_evaluation_follows_trl_eval_sampler(monkeypatch):
     list(plan)  # a second evaluation samples again, from the same seeds, none a training rollout's
     assert len(calls) == 6 and calls[3][0].sampling.seed == calls[0][0].sampling.seed != _derived_seed(7, 0, 0, 0)
     assert make_grpo_eval_fn(GRPOObjective(beta=0.0))(TinyModel(), *batches[2][:5])[1].item() == 2  # weighted by rows
-    weighted = create_grpo_eval_plan(dataset, DecodingTokenizer(), num_generations=2, batch_size=4, sample_weighting=(True, True),
-                                     sampling=GRPOSampling(max_tokens=3), max_seq_length=16, seed=7)
-    weighted.bind(TinyModel(), [lambda completions, **_: [float(len(c)) for c in completions]], trainer_state=state)
-    assert all(len(batch) > len(plain) and batch[-1].shape == (len(batch[0]),) for batch, plain in zip(weighted, batches))  # ScaleRL weights, as training
 
 
 def test_the_grpo_trainer_evaluates_without_changing_its_training_run(tmp_path, monkeypatch, capsys):

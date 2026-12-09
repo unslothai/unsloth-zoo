@@ -661,6 +661,7 @@ from .grpo import (
     grpo_sample_weighting,
     grpo_sampling,
     grpo_score_centering_k,
+    grpo_scores_old_apart,
     grpo_stochastic_forward,
     make_grpo_cce_loss_fn,
     make_grpo_eval_fn,
@@ -1783,6 +1784,13 @@ class MLXTrainingConfig:
             "unsloth_sampler_kl_coef",
             "unsloth_sampler_kl_estimator",
             "entropy_coef",
+            "use_bias_correction_kl",
+            "off_policy_mask_threshold",
+            "use_adaptive_entropy",
+            "entropy_coef_min",
+            "entropy_coef_max",
+            "entropy_coef_delta",
+            "entropy_target",
             "cpo_alpha",
             "simpo_gamma",
             "alpha",
@@ -1974,6 +1982,14 @@ class MLXGRPOConfig(MLXTrainingConfig):
     vllm_importance_sampling_cap: float | None = field(default=2.0, kw_only=True)
     vllm_importance_sampling_clip_min: float | None = field(default=None, kw_only=True)
     vllm_importance_sampling_clip_max: float | None = field(default=None, kw_only=True)
+    # TRL 1.x: bias-corrected KL defaults off here (the TRL 0.24 contract); adaptive entropy is accepted and ignored.
+    use_bias_correction_kl: bool = field(default=False, kw_only=True)
+    off_policy_mask_threshold: float | None = field(default=None, kw_only=True)
+    use_adaptive_entropy: bool = field(default=False, kw_only=True)
+    entropy_coef_min: float = field(default=0.0, kw_only=True)
+    entropy_coef_max: float = field(default=1.0, kw_only=True)
+    entropy_coef_delta: float = field(default=0.005, kw_only=True)
+    entropy_target: float = field(default=0.2, kw_only=True)
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -7292,9 +7308,9 @@ class MLXTrainer:
                             mask_truncated_completions=args.mask_truncated_completions,
                             with_reference=self._uses_reference(args),
                             max_prompt_length=args.max_prompt_length, seed=args.seed,
-                            sample_weighting=grpo_sample_weighting(args), **self._grpo_vision_options(),
+                            **self._grpo_vision_options(),
                             rollout_logprobs_as_old=args.rollout_logprobs_as_old and not self._grpo_vllm,
-                            sampler_logprobs=self._grpo_reads_sampler(args),
+                            sampler_logprobs=self._grpo_reads_sampler(args, objective.score_centering),
                             sampler_head=objective.score_centering,  # the training loss's own decision
                         )
                         plan.bind(
@@ -10309,8 +10325,11 @@ class MLXGRPOTrainer(MLXTrainer):
         options.pop("image_size", None)  # TRL's GRPO hands the processor its images as given
         return options
 
-    def _grpo_reads_sampler(self, args):
-        reads = grpo_objective(args).sampler_kl_coef != 0.0 or bool(args.vllm_importance_sampling_correction)
+    def _grpo_reads_sampler(self, args, centering=0):
+        objective = grpo_objective(args)
+        reads = objective.sampler_kl_coef != 0.0 or bool(args.vllm_importance_sampling_correction)
+        # The off-policy mask reads the native engine's log-probs only where centering already records them.
+        reads = reads or bool(centering) and objective.off_policy_mask_threshold is not None
         return reads and not self._grpo_vllm  # vLLM rollouts return no MLX log-prob arrays
 
     def _create_grpo_plan(self, dataset, num_batches, num_epochs):
@@ -10336,11 +10355,11 @@ class MLXGRPOTrainer(MLXTrainer):
             seed=args.seed, num_batches=num_batches, num_epochs=num_epochs,
             # vLLM rollouts return no MLX log-prob arrays.
             rollout_logprobs_as_old=args.rollout_logprobs_as_old and not self._grpo_vllm,
-            sampler_logprobs=self._grpo_reads_sampler(args),
+            sampler_logprobs=self._grpo_reads_sampler(args, centering),
             sampler_head=centering,
             # A noisy training forward would score pi_old with the step's own noise draw.
             score_old_logps=bool(args.vllm_importance_sampling_correction) and (
-                grpo_stochastic_forward(self.model, args) or os.environ.get("UNSLOTH_GRPO_SCORE_OLD_LOGPS", "0") == "1"
+                grpo_stochastic_forward(self.model, args) or grpo_scores_old_apart()
             ),
             **vision, **grpo_layout_options(
                 grpo_objective(args), distributed=getattr(self, "distributed_world_size", 1) > 1,
@@ -10352,7 +10371,7 @@ class MLXGRPOTrainer(MLXTrainer):
                 hint=self.is_main_process, score_centering=centering,
             ),
             # =1 scores every old log-prob in a forward of its own, whose dropout or NEFTune noise moves a first ratio off 1.
-            first_pass_old_logps=os.environ.get("UNSLOTH_GRPO_SCORE_OLD_LOGPS", "0") != "1",
+            first_pass_old_logps=not grpo_scores_old_apart(),
         )
         # A resumed run generates at once, so its widths are planned from there.
         resume = getattr(self, "_resume_from_checkpoint", None)
