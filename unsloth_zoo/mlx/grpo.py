@@ -34,6 +34,10 @@ from mlx.utils import tree_flatten
 
 from . import generate as generate_module
 from .generate import GenerationDefaults, GenerationRequest, SamplingParams
+from .grpo_objectives import (
+    CLIP_METRICS, GRPO_LOSS_TYPES, TOKEN_NORMALIZED_LOSS_TYPES, clamp, loss_metric_names, loss_metric_values,
+    policy_term, reduce_policy_loss, sampler_kl,
+)
 from .preference import (
     PromptVideo, _VLM_TOKEN_SPAN_KEYS, _chat_template, _make_preference_cce_scorer, _media_inputs, _preference_ids,
     _preference_logits, _reference_scorer, _response_mask, _supervised_tokens,
@@ -74,18 +78,11 @@ from .utils import (
 )
 
 
-GRPO_LOSS_TYPES = ("grpo", "bnpo", "dr_grpo", "dapo")
 GRPO_SCALE_REWARDS = ("group", "batch", "none")
 
-# One value per micro-step, averaged over the micro-steps since the last log.
-GRPO_LOSS_METRICS = (
-    "kl",
-    "completion_length",
-    "clip_ratio/low_mean",
-    "clip_ratio/high_mean",
-    "clip_ratio/region_mean",
-)
-GRPO_STATS_WIDTH = len(GRPO_LOSS_METRICS) + 1
+# One value per micro-step, averaged over the micro-steps since the last log: these, then the loss type's own.
+GRPO_BASE_METRICS = ("kl", "completion_length")
+GRPO_LOSS_METRICS = (*GRPO_BASE_METRICS, *CLIP_METRICS)
 
 
 @dataclass(frozen=True)
@@ -98,12 +95,20 @@ class GRPOObjective:
     importance_sampling_level: str = "token"
     temperature: float = 1.0
     max_completion_length: int = 256
+    sapo_temperature_pos: float = 1.0
+    sapo_temperature_neg: float = 1.05
+    vespo_k_pos: float = 2.0
+    vespo_lambda_pos: float = 3.0
+    vespo_k_neg: float = 3.0
+    vespo_lambda_neg: float = 2.0
+    sampler_kl_coef: float = 0.0
+    sampler_kl_estimator: str = "k1"
 
     def __post_init__(self):
         if self.loss_type not in GRPO_LOSS_TYPES:
             raise ValueError(
                 f"Unsloth MLX GRPO: loss_type={self.loss_type!r} is not one of "
-                f"{', '.join(GRPO_LOSS_TYPES)}, the loss types TRL 0.24 supports."
+                f"{', '.join(GRPO_LOSS_TYPES)}, the loss types CUDA Unsloth supports."
             )
         if self.importance_sampling_level not in ("token", "sequence"):
             raise ValueError(
@@ -112,6 +117,15 @@ class GRPOObjective:
             )
         if self.epsilon_high is None:
             object.__setattr__(self, "epsilon_high", self.epsilon)
+        if self.sampler_kl_estimator not in ("k1", "k3"):
+            raise ValueError(
+                "Unsloth MLX GRPO: unsloth_sampler_kl_estimator must be 'k1' or 'k3', "
+                f"not {self.sampler_kl_estimator!r}."
+            )
+        if not 0.0 <= self.sampler_kl_coef < math.inf:
+            raise ValueError(
+                f"Unsloth MLX GRPO: unsloth_sampler_kl_coef must be a finite float >= 0, not {self.sampler_kl_coef!r}."
+            )
 
 
 def _is_conversational_prompt(prompt):
@@ -375,8 +389,9 @@ def _masked_mean(values, mask):
     return (values * mask).sum() / mx.maximum(mask.sum(), mx.array(1.0))
 
 
-def grpo_terms(objective, new, advantages, mask, *, old=None, ref=None):
-    """Unsloth's ``grpo_compute_loss`` per-token loss, KL and importance weight."""
+def grpo_terms(objective, new, advantages, mask, *, old=None, ref=None, sampling=None):
+    """Unsloth's ``grpo_compute_loss`` per-token loss, KL and importance weight; sampling holds the sampler's own
+    log-probs when the rollout engine reported them."""
     keep = mask > 0
     zero = mx.array(0.0, mx.float32)
     new = mx.where(keep, new, zero)
@@ -385,36 +400,32 @@ def grpo_terms(objective, new, advantages, mask, *, old=None, ref=None):
     old = None if old is None else mx.where(keep, old, zero)
     ref = None if ref is None else mx.where(keep, ref, zero)
     advantages = advantages[:, None]
-    log_ratio = new - (mx.stop_gradient(new) if old is None else old)
+    token_log_ratio = log_ratio = new - (mx.stop_gradient(new) if old is None else old)
     if objective.importance_sampling_level == "sequence":
         log_ratio = ((log_ratio * mask).sum(-1) / mx.maximum(mask.sum(-1), mx.array(1.0)))[:, None]
     coef_1 = mx.exp(log_ratio)
-    coef_2 = mx.clip(coef_1, 1 - objective.epsilon, 1 + objective.epsilon_high)
-    capped = coef_1 if objective.delta is None else mx.minimum(coef_1, mx.array(objective.delta, mx.float32))
-    per_token = -mx.minimum(capped * advantages, coef_2 * advantages)
+    per_token = policy_term(objective, new, coef_1, token_log_ratio, advantages, mask)
     if objective.beta != 0.0:
         log_ratio = mx.clip(ref - new, -20.0, 20.0)
-        kl = mx.clip(mx.expm1(log_ratio) - log_ratio, -10.0, 10.0)
+        kl = clamp(mx.expm1(log_ratio) - log_ratio, -10.0, 10.0)
         per_token = per_token + objective.beta * kl
     else:
         kl = mx.zeros((new.shape[0], 1) if coef_1.shape[1] == 1 else new.shape, mx.float32)
+    if objective.sampler_kl_coef != 0.0:
+        # Not IS-weighted: the tokens were drawn from the sampler (pi_old, or the policy, without its log-probs).
+        per_token = per_token + objective.sampler_kl_coef * sampler_kl(
+            objective, new, old if sampling is None else sampling, mask,
+        )
     return per_token, kl, coef_1
 
 
 def _reduce(objective, per_token, mask, normalizers, weights=None):
     """k times Unsloth's micro-step loss, k the window's micro-step count (it cancels); the trainer averages micro-step
     gradients while TRL sums them; sample weights replace every loss type's normalizer, as Unsloth's do."""
-    steps_per_generation, generation_tokens = normalizers[0], normalizers[1]
     masked = per_token * mask
     if weights is not None:
-        return steps_per_generation * (masked * weights[:, None]).sum()
-    if objective.loss_type == "grpo":
-        return (masked.sum(-1) / mx.maximum(mask.sum(-1), mx.array(1.0))).mean()
-    if objective.loss_type == "dr_grpo":
-        return masked.sum() / (per_token.shape[0] * objective.max_completion_length)
-    if objective.loss_type == "bnpo":
-        return masked.sum() / mx.maximum(mask.sum(), mx.array(1.0))
-    return steps_per_generation * masked.sum() / mx.maximum(generation_tokens, mx.array(1.0))
+        return normalizers[0] * (masked * weights[:, None]).sum()
+    return reduce_policy_loss(objective, masked, mask, normalizers)
 
 
 def grpo_stats(objective, kl, coef_1, advantages, mask):
@@ -425,27 +436,26 @@ def grpo_stats(objective, kl, coef_1, advantages, mask):
     else:
         row_kl = (kl * mask).sum(-1) / mx.maximum(rows, mx.array(1.0))
         mean_kl = row_kl.sum() / mx.maximum((rows > 0).sum(), mx.array(1))
-    advantages = advantages[:, None]
-    low = mx.logical_and(coef_1 < 1 - objective.epsilon, advantages < 0).astype(mx.float32)
-    high = mx.logical_and(coef_1 > 1 + objective.epsilon_high, advantages > 0).astype(mx.float32)
-    region = mx.logical_or(low > 0, high > 0).astype(mx.float32)
     values = [
         mean_kl,
         rows.mean(),
-        _masked_mean(low, mask),
-        _masked_mean(high, mask),
-        _masked_mean(region, mask),
+        *loss_metric_values(objective, coef_1, advantages[:, None], mask, _masked_mean),
         mx.array(1.0, mx.float32),
     ]
     return mx.stop_gradient(mx.stack([value.astype(mx.float32) for value in values]))
 
 
-def grpo_metric_values(summed):
-    count = summed[len(GRPO_LOSS_METRICS)]
-    values = {name: summed[index] / count for index, name in enumerate(GRPO_LOSS_METRICS)}
-    # One process: TRL's min / max over gathered processes is the value itself.
-    values["clip_ratio/low_min"] = values["clip_ratio/low_mean"]
-    values["clip_ratio/high_max"] = values["clip_ratio/high_mean"]
+def grpo_metric_names(objective):
+    return (*GRPO_BASE_METRICS, *loss_metric_names(objective))
+
+
+def grpo_metric_values(summed, names=GRPO_LOSS_METRICS):
+    count = summed[len(names)]
+    values = {name: summed[index] / count for index, name in enumerate(names)}
+    if "clip_ratio/low_mean" in values:
+        # One process: TRL's min / max over gathered processes is the value itself.
+        values["clip_ratio/low_min"] = values["clip_ratio/low_mean"]
+        values["clip_ratio/high_max"] = values["clip_ratio/high_mean"]
     return values
 
 
@@ -464,10 +474,11 @@ def make_grpo_loss_fn(objective, *, scorer=None, report_logps=False, differentia
         stats = grpo_stats(objective, kl, coef_1, advantages, mask)
         return loss, mx.array(1, dtype=mx.int32), (stats, mx.stop_gradient(new)) if report_logps else stats
 
+    names = grpo_metric_names(objective)
     loss_fn._unsloth_supervised_tokens = _supervised_tokens
-    loss_fn._unsloth_preference_metrics = GRPO_LOSS_METRICS
-    loss_fn._unsloth_preference_stats_width = GRPO_STATS_WIDTH
-    loss_fn._unsloth_preference_report = grpo_metric_values
+    loss_fn._unsloth_preference_metrics = names
+    loss_fn._unsloth_preference_stats_width = len(names) + 1
+    loss_fn._unsloth_preference_report = lambda summed: grpo_metric_values(summed, names)
     loss_fn._unsloth_cce_compaction = bool(getattr(scorer, "compaction", False))
     loss_fn._unsloth_grpo_scorer = scorer
     if scorer is not None:
@@ -975,6 +986,7 @@ class GRPOBatchPlan:
         self._family_drift = None
         self._eager_generation = False
         self._metrics = {}
+        self._loss_metrics = GRPO_LOSS_METRICS
         self.completions = None
 
     @property
@@ -994,11 +1006,11 @@ class GRPOBatchPlan:
     def bind(
         self, model, reward_funcs, *, trainer_state, reward_weights=None,
         reference_policy=None, rollout_context=None, keep_completions=False, scorer=None,
-        step_compiled=None, vllm_params=None,
+        step_compiled=None, vllm_params=None, loss_metrics=None,
     ):
         """Attach the policy, rewards and reference; trainer_state reaches reward functions and counts prompt and
         completion tokens as TRL does; keep_completions holds the latest texts; scorer is the loss's runtime CCE, so
-        old and reference log-probs are scored as the loss scores."""
+        old and reference log-probs are scored as the loss scores; loss_metrics names the loss's stats."""
         if self.with_reference and reference_policy is None:
             raise ValueError("Unsloth MLX GRPO: this plan scores a reference policy.")
         if self._prefix and scorer is None:
@@ -1013,6 +1025,7 @@ class GRPOBatchPlan:
         self._trainer_state = trainer_state
         self._rollout_context = rollout_context or nullcontext
         self._vllm_params = vllm_params
+        self._loss_metrics = tuple(loss_metrics or GRPO_LOSS_METRICS)
         self._keep_completions = keep_completions
         self._logps = grpo_logps(self.score_temperature, scorer, differentiated=False)
         self._reference_logps = grpo_logps(self.score_temperature, _reference_scorer(
@@ -1444,7 +1457,7 @@ class GRPOBatchPlan:
         if self.skip_zero_advantage:
             # The loss's stats for such rows: no KL, no clipping, and their masked completion lengths.
             skipped = {
-                slot: np.array([0.0, (lengths * kept)[rows].mean(), 0.0, 0.0, 0.0, 1.0], dtype=np.float32)
+                slot: self._skipped_stats((lengths * kept)[rows].mean())
                 for slot, rows in enumerate(np.split(order, len(order) // self.batch_size)) if dead[rows].all()
             }
             self._record("frac_rows_skipped", len(skipped) * self.batch_size / len(order))
@@ -1491,6 +1504,11 @@ class GRPOBatchPlan:
             generation_tokens=int((lengths * kept).sum()), media=media, skipped=skipped,
             weights=None if weights is None else weights[order], eager=eager, features=self._features, vision_inputs=held,
         )
+
+    def _skipped_stats(self, completion_length):
+        stats = np.zeros(len(self._loss_metrics) + 1, dtype=np.float32)
+        stats[self._loss_metrics.index("completion_length")], stats[-1] = completion_length, 1.0
+        return stats
 
     def _rollout_logps(self, prompts, results, completion_ids):
         """Old log-probs as the rollout sampled each completion id, zero over the prompt, as scoring lays them out."""
@@ -1829,7 +1847,16 @@ def grpo_objective(config):
         epsilon_high=config.epsilon_high, delta=config.delta,
         importance_sampling_level=config.importance_sampling_level,
         temperature=config.temperature, max_completion_length=config.max_completion_length,
+        **{name: float(getattr(config, name)) for name in _SAPO_VESPO_FIELDS},
+        sampler_kl_coef=float(config.unsloth_sampler_kl_coef or 0.0),
+        sampler_kl_estimator=config.unsloth_sampler_kl_estimator or "k1",
     )
+
+
+_SAPO_VESPO_FIELDS = (
+    "sapo_temperature_pos", "sapo_temperature_neg",
+    "vespo_k_pos", "vespo_lambda_pos", "vespo_k_neg", "vespo_lambda_neg",
+)
 
 
 def grpo_layout_options(objective, *, distributed=False):
@@ -1838,7 +1865,7 @@ def grpo_layout_options(objective, *, distributed=False):
     return {
         "group_by_length": objective.loss_type != "bnpo",
         "skip_zero_advantage": (
-            not distributed and objective.beta == 0 and objective.loss_type in ("grpo", "dapo", "dr_grpo")
+            not distributed and objective.beta == 0 and objective.sampler_kl_coef == 0 and objective.loss_type != "bnpo"
         ),
     }
 
@@ -2013,7 +2040,7 @@ def grpo_reward_funcs(reward_funcs, reward_processing_classes=None):
     return funcs
 
 
-_SCALERL_LOSS_TYPES = ("bnpo", "dapo")  # token-normalized, so exclusion alone is defined
+_SCALERL_LOSS_TYPES = ("bnpo", *TOKEN_NORMALIZED_LOSS_TYPES)  # token-normalized, so exclusion alone is defined
 
 
 def grpo_sample_weighting(config):
@@ -2049,10 +2076,19 @@ def _resolve_scalerl_options(config):
         raise ValueError(
             f"Unsloth MLX GRPO: loss_aggregation must be 'token' or 'prompt', got {config.loss_aggregation!r}."
         )
+    if config.loss_aggregation == "prompt" and config.loss_type == "luspo":
+        # LUSPO scales each completion by its length; CUDA Unsloth then applies neither ScaleRL weighting.
+        warnings.warn(
+            "Unsloth MLX GRPO: loss_aggregation='prompt' does not support loss_type='luspo', so it and "
+            "zero_variance_exclude are ignored, as on CUDA Unsloth.",
+            stacklevel=4,
+        )
+        config.loss_aggregation, config.zero_variance_exclude = "token", False
     alone = config.zero_variance_exclude and config.loss_aggregation == "token"
     if alone and config.loss_type not in _SCALERL_LOSS_TYPES:
         warnings.warn(
-            "Unsloth MLX GRPO: zero_variance_exclude alone needs a token-normalized loss_type (bnpo, dapo), as on "
+            f"Unsloth MLX GRPO: zero_variance_exclude alone needs a token-normalized loss_type "
+            f"({', '.join(_SCALERL_LOSS_TYPES)}), as on "
             f"CUDA Unsloth; it is ignored for loss_type={config.loss_type!r}.",
             stacklevel=4,
         )
@@ -2088,7 +2124,7 @@ def resolve_grpo_config(config):
                 "CUDA Unsloth. Set loss_type='bnpo', beta=0.001 for the previous default.",
                 stacklevel=3,
             )
-    if isinstance(config.loss_type, str) and config.loss_type.lower() in ("dr_grpo", "dapo"):
+    if isinstance(config.loss_type, str) and config.loss_type.lower() in ("dr_grpo", "dapo", "cispo"):
         config.loss_type = config.loss_type.lower()
     if config.beta is None:
         config.beta = 0.0 if config.loss_type in ("dapo", "dr_grpo") else 0.001
@@ -2118,10 +2154,38 @@ def resolve_grpo_config(config):
                 f"beta={config.beta} keeps its KL term.",
                 stacklevel=3,
             )
+    elif config.loss_type == "cispo":
+        # CISPO caps the weight at epsilon_high itself, not 1 + epsilon_high.
+        if config.epsilon_high is None:
+            warnings.warn(
+                "Unsloth MLX GRPO: CISPO caps the importance sampling weight at epsilon_high; the ScaleRL paper "
+                "recommends epsilon_high=5.0, so it is set, as on CUDA Unsloth.",
+                stacklevel=3,
+            )
+            config.epsilon_high = 5.0
+        elif config.epsilon_high < 1.0:
+            warnings.warn(
+                f"Unsloth MLX GRPO: CISPO caps the importance sampling weight at epsilon_high itself, not "
+                f"1 + epsilon_high, so {config.epsilon_high} caps every weight below 1. The ScaleRL paper uses 4 to 8.",
+                stacklevel=3,
+            )
+    elif config.loss_type == "luspo" and config.importance_sampling_level != "sequence":
+        warnings.warn(
+            "Unsloth MLX GRPO: loss_type='luspo' is defined with importance_sampling_level='sequence', as TRL "
+            "warns; the token level keeps its per-token ratios.",
+            stacklevel=3,
+        )
     if config.mask_truncated_completions is None:
         config.mask_truncated_completions = False
     if getattr(config, "rollout_logprobs_as_old", None) is None:
         config.rollout_logprobs_as_old = os.environ.get("UNSLOTH_GRPO_ROLLOUT_LOGPROBS_AS_OLD", "0") == "1"
+    if config.rollout_logprobs_as_old and config.loss_type == "vespo":
+        warnings.warn(
+            "Unsloth MLX GRPO: rollout_logprobs_as_old is off for loss_type='vespo', whose gamma weights read pi_old, "
+            "as on CUDA Unsloth.",
+            stacklevel=3,
+        )
+        config.rollout_logprobs_as_old = False
     if not 0 < config.temperature < 10:
         raise ValueError(
             f"Unsloth MLX GRPO: temperature={config.temperature} must lie between 0 "

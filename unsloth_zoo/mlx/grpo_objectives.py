@@ -1,0 +1,121 @@
+# Unsloth Zoo - Utilities for Unsloth
+# Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+"""MLX GRPO per-token loss terms, their reductions and metrics for every loss type, as
+unsloth_zoo.rl_replacements.grpo_compute_loss computes them on CUDA."""
+
+import math
+
+import mlx.core as mx
+
+CLIPPED_LOSS_TYPES = ("grpo", "bnpo", "dr_grpo", "dapo", "luspo")
+GRPO_LOSS_TYPES = (*CLIPPED_LOSS_TYPES, "cispo", "sapo", "vespo", "reinforce")
+# Normalized like dapo: by the generation's completion tokens.
+TOKEN_NORMALIZED_LOSS_TYPES = ("dapo", "cispo", "vespo")
+CLIP_METRICS = ("clip_ratio/low_mean", "clip_ratio/high_mean", "clip_ratio/region_mean")
+
+
+def _scalar(value):
+    return mx.array(value, mx.float32)
+
+
+def clamp(values, low, high):
+    """mx.clip with torch.clamp's gradient, which passes through at the bounds too (mx.clip's is 0 there)."""
+    return mx.where((values >= low) & (values <= high), values, mx.clip(values, low, high))
+
+
+def vespo_gamma_weights(advantages, log_ratio, mask, objective):
+    """TRL's get_gamma_weights: phi(w) = exp(lambda + k log w - lambda w) of each row's ratio w = prod_t pi/pi_old,
+    k and lambda by the advantage's sign; no gradient."""
+    lower = math.log(1e-8)
+    log_w = mx.clip((mx.clip(log_ratio, -20.0, 20.0) * mask).sum(-1, keepdims=True), lower, 20.0)
+    nonneg = advantages >= 0
+    k = mx.where(nonneg, _scalar(objective.vespo_k_pos), _scalar(objective.vespo_k_neg))
+    lam = mx.maximum(mx.where(nonneg, _scalar(objective.vespo_lambda_pos), _scalar(objective.vespo_lambda_neg)),
+                     _scalar(1e-4))
+    phi = mx.exp(lam + k * log_w - lam * mx.exp(log_w))
+    return mx.stop_gradient(mx.where(mx.isnan(phi) | mx.isinf(phi), _scalar(0.0), phi))
+
+
+def policy_term(objective, new, coef_1, log_ratio, advantages, mask):
+    """Per-token policy loss of objective.loss_type; coef_1 is the (token or sequence) importance weight, log_ratio
+    its per-token log, advantages [rows, 1]."""
+    loss_type = objective.loss_type
+    if loss_type in CLIPPED_LOSS_TYPES:
+        coef_2 = clamp(coef_1, 1 - objective.epsilon, 1 + objective.epsilon_high)
+        capped = coef_1 if objective.delta is None else clamp(coef_1, -math.inf, objective.delta)
+        return -mx.minimum(capped * advantages, coef_2 * advantages)
+    if loss_type == "cispo":
+        return -mx.stop_gradient(mx.minimum(coef_1, _scalar(objective.epsilon_high))) * advantages * new
+    if loss_type == "sapo":
+        temperatures = mx.where(
+            advantages > 0, _scalar(objective.sapo_temperature_pos), _scalar(objective.sapo_temperature_neg),
+        )
+        return -mx.sigmoid(temperatures * (coef_1 - 1)) * 4 / temperatures * advantages
+    if loss_type == "vespo":
+        return -vespo_gamma_weights(advantages, log_ratio, mask, objective) * advantages * new * mask
+    if loss_type == "reinforce":
+        return -advantages * new
+    raise ValueError(f"Unsloth MLX GRPO: unknown loss_type {loss_type!r}.")
+
+
+def sampler_kl(objective, new, sampler, mask):
+    """StableReinforce's per-token KL(sampler || policy) on the sampled tokens, k1 or k3; sampler None is the policy
+    itself (on-policy), and tokens the sampler left unscored (NaN) or the mask drops add nothing."""
+    valid = mask > 0
+    if sampler is None:
+        sampler = mx.stop_gradient(new)
+    else:
+        valid = mx.logical_and(valid, mx.logical_not(mx.isnan(sampler)))
+    log_ratio = clamp(new - mx.where(valid, sampler, mx.stop_gradient(new)), -20.0, 20.0)
+    kl = mx.expm1(log_ratio) - log_ratio if objective.sampler_kl_estimator == "k3" else -log_ratio
+    return mx.where(valid, kl, _scalar(0.0))
+
+
+def reduce_policy_loss(objective, masked, mask, normalizers):
+    """k times CUDA Unsloth's micro-step loss of the masked per-token loss, k the window's micro-step count."""
+    loss_type = objective.loss_type
+    if loss_type in ("grpo", "sapo"):
+        return (masked.sum(-1) / mx.maximum(mask.sum(-1), _scalar(1.0))).mean()
+    if loss_type == "dr_grpo":
+        return masked.sum() / (masked.shape[0] * objective.max_completion_length)
+    if loss_type == "bnpo":
+        return masked.sum() / mx.maximum(mask.sum(), _scalar(1.0))
+    if loss_type in ("luspo", "reinforce"):
+        return masked.sum() / masked.shape[0]
+    steps_per_generation, generation_tokens = normalizers[0], normalizers[1]
+    return steps_per_generation * masked.sum() / mx.maximum(generation_tokens, _scalar(1.0))
+
+
+def loss_metric_names(objective):
+    """Metrics CUDA Unsloth logs for objective.loss_type besides kl and completion_length."""
+    if objective.loss_type in CLIPPED_LOSS_TYPES:
+        return CLIP_METRICS
+    if objective.loss_type == "cispo":
+        return ("cispo_clip_ratio",)
+    return ()
+
+
+def loss_metric_values(objective, coef_1, advantages, mask, masked_mean):
+    if objective.loss_type in CLIPPED_LOSS_TYPES:
+        low = mx.logical_and(coef_1 < 1 - objective.epsilon, advantages < 0).astype(mx.float32)
+        high = mx.logical_and(coef_1 > 1 + objective.epsilon_high, advantages > 0).astype(mx.float32)
+        region = mx.logical_or(low > 0, high > 0).astype(mx.float32)
+        return [masked_mean(low, mask), masked_mean(high, mask), masked_mean(region, mask)]
+    if objective.loss_type == "cispo":
+        clipped = mx.logical_and(coef_1 > objective.epsilon_high, advantages > 0).astype(mx.float32)
+        return [masked_mean(clipped, mask)]
+    return []

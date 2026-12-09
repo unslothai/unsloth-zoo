@@ -1767,6 +1767,14 @@ class MLXTrainingConfig:
             "loss_aggregation",
             "prefix_grouper",
             "rollout_logprobs_as_old",
+            "sapo_temperature_pos",
+            "sapo_temperature_neg",
+            "vespo_k_pos",
+            "vespo_lambda_pos",
+            "vespo_k_neg",
+            "vespo_lambda_neg",
+            "unsloth_sampler_kl_coef",
+            "unsloth_sampler_kl_estimator",
             "cpo_alpha",
             "simpo_gamma",
             "alpha",
@@ -1921,6 +1929,15 @@ class MLXGRPOConfig(MLXTrainingConfig):
     epsilon_high: float | None = field(default=None, kw_only=True)
     delta: float | None = field(default=None, kw_only=True)
     importance_sampling_level: str = field(default="token", kw_only=True)
+    sapo_temperature_pos: float = field(default=1.0, kw_only=True)
+    sapo_temperature_neg: float = field(default=1.05, kw_only=True)
+    vespo_k_pos: float = field(default=2.0, kw_only=True)
+    vespo_lambda_pos: float = field(default=3.0, kw_only=True)
+    vespo_k_neg: float = field(default=3.0, kw_only=True)
+    vespo_lambda_neg: float = field(default=2.0, kw_only=True)
+    # CUDA Unsloth's StableReinforce KL to the sampler: coef * KL(sampler || policy), k1 or k3; 0 is off.
+    unsloth_sampler_kl_coef: float = field(default=0.0, kw_only=True)
+    unsloth_sampler_kl_estimator: str = field(default="k1", kw_only=True)
     scale_rewards: str | bool | None = field(default="group", kw_only=True)
     reward_weights: list[float] | None = field(default=None, kw_only=True)
     mask_truncated_completions: bool | None = field(default=None, kw_only=True)
@@ -6480,6 +6497,7 @@ class MLXTrainer:
                 scorer=loss_fn._unsloth_grpo_scorer,
                 step_compiled=lambda: _use_compile,
                 vllm_params=self._grpo_vllm_params(batches),
+                loss_metrics=loss_fn._unsloth_preference_metrics,
             )
 
         _compiled_loss_fn = getattr(loss_fn, "_unsloth_compiled_loss_fn", None)
@@ -7264,6 +7282,7 @@ class MLXTrainer:
                             keep_completions=bool(args.log_completions),
                             scorer=loss_fn._unsloth_grpo_scorer,
                             vllm_params=self._grpo_vllm_params(plan),
+                            loss_metrics=loss_fn._unsloth_preference_metrics,
                         )
                         return plan
                     prompt_sink = (
@@ -10227,6 +10246,13 @@ class MLXGRPOTrainer(MLXTrainer):
                 "differs from the one being trained and GRPO samples on MLX."
             )
         self._grpo_vllm = engine is not None and adapted and shared
+        if self._grpo_vllm and args.unsloth_sampler_kl_coef:
+            import warnings
+            warnings.warn(
+                "Unsloth MLX GRPO: vLLM's sampling log-probs are not captured, so the sampler KL compares the policy "
+                "with pi_old, or with itself when no old log-probs are scored.",
+                stacklevel=2,
+            )
         max_tokens = grpo_sampling(args).max_tokens
         if max_tokens >= args.max_seq_length:
             raise ValueError(

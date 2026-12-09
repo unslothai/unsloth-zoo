@@ -335,3 +335,23 @@ def test_qwen35_image_features_match_the_tower_over_every_copy():
     cached = model.get_input_embeddings(ids, batch["pixel_values"], image_grid_thw=batch["image_grid_thw"], cached_image_features=features)
     assert mx.array_equal(features, expected).item() and mx.array_equal(fresh.inputs_embeds, cached.inputs_embeds).item()
     assert mx.array_equal(fresh.position_ids, cached.position_ids).item()
+
+
+def test_grpo_clamps_pass_the_gradient_at_their_bounds_as_torch_does():
+    from unsloth_zoo.mlx.grpo import GRPOObjective, _reduce, grpo_terms
+    from unsloth_zoo.mlx.grpo_objectives import clamp, policy_term
+
+    assert mx.grad(lambda x: clamp(x, -1.0, 1.0).sum())(mx.array([-1.0, 1.0, 2.0])).tolist() == [1.0, 1.0, 0.0]
+    one = mx.array([[1.0]])  # the delta cap at ratio = delta, as torch.clamp(max=delta)
+    capped = mx.grad(lambda c: policy_term(GRPOObjective("dapo", 0.0, delta=1.5), one, c, one, -one, one).sum())
+    assert capped(mx.array([[1.5]])).item() == 1.0
+    new, A, M, norm = mx.array([[-1.0, -2.0]]), mx.array([1.0]), mx.array([[1.0, 1.0]]), mx.array([1.0, 2.0])
+    def grad(objective, **kwargs):
+        loss = lambda values: _reduce(objective, grpo_terms(objective, values, A, M, **kwargs)[0], M, norm)  # noqa: E731
+        return mx.grad(loss)(new).tolist()
+    # On policy the ratio is 1, the upper clip bound when epsilon_high=0: inside the bounds' gradient, not 0.
+    luspo = dict(beta=0.0, importance_sampling_level="sequence")
+    assert grad(GRPOObjective("luspo", epsilon_high=0.0, **luspo)) == grad(GRPOObjective("luspo", epsilon_high=1e-3, **luspo))  # noqa: E501
+    # A sampler log ratio of exactly -20 and +20 keeps k1's gradient, -coef per token.
+    sampler = GRPOObjective("dapo", 0.0, sampler_kl_coef=0.1)
+    assert grad(sampler, sampling=mx.array([[19.0, -22.0]])) == grad(sampler, sampling=mx.array([[18.0, -21.0]]))
