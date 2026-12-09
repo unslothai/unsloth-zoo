@@ -45,8 +45,9 @@ from typing import Any, Callable, Iterable, Mapping
 
 _PATCHES_INSTALLED = False
 _PATCHED_ARCHES: set[str] = set()
-# Families whose installed embedder encodes images and videos of one batch (`_encode_media_streams`).
-_MIXED_MEDIA_ARCHES: set[str] = set()
+# Installed embedders that encode the images and videos of one batch (`_encode_media_streams`); families that
+# inherit one (Qwen4, Prism) encode both too.
+_MIXED_MEDIA_EMBEDDERS: set = set()
 _PATCHED_PATTERN_BUNDLES: set[str] = set()
 _PATCH_BINDINGS: set[tuple[str, str, str, str]] = set()
 
@@ -3318,7 +3319,7 @@ def _install_qwen2_5_compile_patches():
     _patch_method(vision_module.VisionModel, "__call__", patched_qwen2_vision_call)
     _patch_explicit_position_embeddings(module.Model, patched_qwen2_get_input_embeddings)
     _PATCHED_ARCHES.add("qwen2_5_vl")
-    _MIXED_MEDIA_ARCHES.add("qwen2_5_vl")
+    _MIXED_MEDIA_EMBEDDERS.add(module.Model.get_input_embeddings)
 
 
 def _install_qwen2_compile_patches():
@@ -3477,7 +3478,7 @@ def _install_qwen2_compile_patches():
     _patch_method(vision_module.VisionModel, "__call__", patched_qwen2_vision_call)
     _patch_explicit_position_embeddings(module.Model, patched_qwen2_get_input_embeddings)
     _PATCHED_ARCHES.add("qwen2_vl")
-    _MIXED_MEDIA_ARCHES.add("qwen2_vl")
+    _MIXED_MEDIA_EMBEDDERS.add(module.Model.get_input_embeddings)
 
 
 def _install_qwen3_family_compile_patches():
@@ -3935,7 +3936,7 @@ def _install_qwen3_family_compile_patches():
             ),
         )
         _PATCHED_ARCHES.add("qwen3_vl_moe")
-        _MIXED_MEDIA_ARCHES.add("qwen3_vl_moe")
+        _MIXED_MEDIA_EMBEDDERS.add(qwen3moe_module.Model.get_input_embeddings)
     if None not in (omni_module, omni_thinker_module, omni_vision_module, omni_language_module):
         _install_qwen3_omni_compile_patches(
             omni_module,
@@ -3951,7 +3952,7 @@ def _install_qwen3_family_compile_patches():
             ),
         )
     _PATCHED_ARCHES.update({"qwen3_vl", "qwen3_5", "qwen3_5_moe", "prism_hadamard_qwen35"})
-    _MIXED_MEDIA_ARCHES.update({"qwen3_vl", "qwen3_5", "qwen3_5_moe"})
+    _MIXED_MEDIA_EMBEDDERS.update({module.Model.get_input_embeddings, qwen35_module.Model.get_input_embeddings})
 
 
 def _install_qwen3_omni_compile_patches(
@@ -4035,7 +4036,9 @@ def _install_qwen3_omni_compile_patches(
 
     @wraps(original_backbone_call)
     def training_backbone_call(self, *args, **kwargs):
-        call = patched_backbone_call if getattr(self, "training", False) else original_backbone_call
+        # The replacement embedder's list-form deepstack (mixed batches in eval too) only reads here.
+        replaced = isinstance(kwargs.get("deepstack_visual_embeds"), list)
+        call = patched_backbone_call if getattr(self, "training", False) or replaced else original_backbone_call
         return call(self, *args, **kwargs)
 
     def patched_get_input_embeddings(self, input_ids=None, pixel_values=None, **kwargs):
@@ -4098,7 +4101,8 @@ def _install_qwen3_omni_compile_patches(
     ):
         # Upstream's body for explicit positions, minus its traced-illegal `mx.eval`.
         position_ids = kwargs.get("position_ids")
-        if not getattr(self, "training", False) or position_ids is None or cache is not None:
+        replaced = isinstance(deepstack_visual_embeds, list)
+        if not (getattr(self, "training", False) or replaced) or position_ids is None or cache is not None:
             return original_language_call(
                 self, inputs, inputs_embeds, mask, cache,
                 visual_pos_masks, deepstack_visual_embeds, **kwargs,
@@ -4158,6 +4162,7 @@ def _install_qwen3_omni_compile_patches(
     _patch_method(language_module.LanguageModel, "__call__", training_language_call)
     _patch_method(module.Model, "__call__", training_model_call)
     _PATCHED_ARCHES.add("qwen3_omni_moe")
+    _MIXED_MEDIA_EMBEDDERS.add(module.Model.get_input_embeddings)
 
 
 def _install_glm_ocr_compile_patches():

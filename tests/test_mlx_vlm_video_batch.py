@@ -434,6 +434,17 @@ def test_video_refused_for_families_whose_embedder_drops_videos(model_type):
         _processor_vlm_inputs(processor, ["t1"], [[]], 32, all_videos = [["clip-a"]])
 
 
+def test_unknown_clip_rate_is_omitted_not_passed_as_none():
+    class Processor(_FakeVideoProcessor):  # mlx-vlm Qwen3-Omni divides by a passed fps
+        def __call__(self, text = None, videos = None, **kwargs):
+            assert kwargs.get("fps", 1.0) is not None
+            return self._call(text = text, videos = videos, **{"padding": None, "return_tensors": None, "add_special_tokens": None, **kwargs})
+
+    processor = Processor()
+    _processor_vlm_inputs(processor, ["t1"], [[]], 32, all_videos = [["clip-a"]], all_video_kwargs = [{}])
+    assert processor.seen["videos"] == ["clip-a"]
+
+
 def test_video_accepted_for_qwen_vl_stamp():
     processor = _FakeVideoProcessor()
     processor._unsloth_model_type = "qwen2_5_vl"
@@ -446,7 +457,7 @@ def test_mixed_image_and_video_batch_is_refused_for_single_stream_embedders(mode
     import unsloth_zoo.mlx.compile as mc
 
     # An uninstalled Qwen replacement (patch_mode="unpatched") leaves upstream's one-stream embedder.
-    monkeypatch.setattr(mc, "_MIXED_MEDIA_ARCHES", set())
+    monkeypatch.setattr(mc, "_MIXED_MEDIA_EMBEDDERS", set())
     processor = _FakeVideoProcessor()
     processor._unsloth_model_type = model_type
     with pytest.raises(ValueError, match = "cannot mix images and videos"):
@@ -456,11 +467,20 @@ def test_mixed_image_and_video_batch_is_refused_for_single_stream_embedders(mode
         )
 
 
-@pytest.mark.parametrize("model_type", ["qwen2_5_vl", "qwen3_5", "gemma4"])
+@pytest.mark.parametrize("model_type", ["qwen3_5", "qwen4", "gemma4"])
 def test_mixed_image_and_video_batch_reaches_two_stream_embedders(model_type, monkeypatch):
+    import sys
+    import types
     import unsloth_zoo.mlx.compile as mc
 
-    monkeypatch.setattr(mc, "_MIXED_MEDIA_ARCHES", {"qwen2_5_vl", "qwen3_5"})
+    class Installed:  # zoo's two-stream embedder; Qwen4 inherits Qwen3.5's
+        def get_input_embeddings(self): ...
+
+    class Inheriting(Installed): ...
+
+    monkeypatch.setattr(mc, "_MIXED_MEDIA_EMBEDDERS", {Installed.get_input_embeddings})
+    for name, model in (("qwen3_5", Installed), ("qwen4", Inheriting)):
+        monkeypatch.setitem(sys.modules, f"mlx_vlm.models.{name}", types.SimpleNamespace(Model = model))
     processor = _FakeVideoProcessor()
     processor._unsloth_model_type = model_type
     _processor_vlm_inputs(processor, ["t1", "t2"], [["img"], []], 32, all_videos = [[], ["clip-a"]])

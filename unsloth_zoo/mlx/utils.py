@@ -3775,9 +3775,17 @@ _VLM_MIXED_MEDIA_MODEL_TYPES = {"gemma4"}
 
 def _vlm_encodes_both_media(model_type):
     # Zoo's Qwen replacements do too, but only once installed (patch_mode="unpatched" keeps upstream's one stream).
-    from unsloth_zoo.mlx.compile import _MIXED_MEDIA_ARCHES
+    from unsloth_zoo.mlx.compile import _MIXED_MEDIA_EMBEDDERS
 
-    return model_type in _VLM_MIXED_MEDIA_MODEL_TYPES or model_type in _MIXED_MEDIA_ARCHES
+    if model_type in _VLM_MIXED_MEDIA_MODEL_TYPES:
+        return True
+    if not _MIXED_MEDIA_EMBEDDERS:
+        return False
+    try:
+        model_cls = importlib.import_module(f"mlx_vlm.models.{model_type}").Model
+    except Exception:
+        return False
+    return getattr(model_cls, "get_input_embeddings", None) in _MIXED_MEDIA_EMBEDDERS
 
 
 # Towers that read these keys on the host (a tracer under mx.compile) get the processor's Python values, set per family
@@ -9432,6 +9440,8 @@ def _processor_vlm_inputs(
         videos, video_proc_kwargs = video_processor_kwargs(
             processor, nested, flat_fps if aligned else [],
         )
+        # mlx-vlm processors read a passed fps=None as the rate (Qwen3-Omni divides by it); omit it as unknown.
+        video_proc_kwargs = {k: v for k, v in video_proc_kwargs.items() if v is not None}
         # mlx-vlm treats each element of `videos` as one clip.
         videos = [video for row in videos for video in row]
         if any(all_images) and not _vlm_encodes_both_media(model_type):
