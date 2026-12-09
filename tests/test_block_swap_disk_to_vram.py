@@ -245,3 +245,17 @@ def test_promoted_mixed_dtype_layers_save(monkeypatch):
     for k, v in want.items():
         assert torch.equal(got[k].to(v.device), v), k
     sw.remove()
+
+
+@_gpu
+def test_host_auto_encode_skips_promoted_layers(monkeypatch):
+    # The stall-triggered host encoding pass must leave card-held layers raw: they have no host decoders.
+    base = _stack()
+    ref, _ = _train(copy.deepcopy(base), _NoSwap())
+    layers, sw = _disk_swap(base, monkeypatch)
+    assert sw.promote_disk_to_vram({"cuda": 100 * _per(base)})[0] == 6
+    sw._encode_host_blocks()
+    assert not any(b.compressed() for b in sw.blocks if b.in_vram())
+    got, _ = _train(layers, sw)
+    _equal(ref, got)
+    sw.remove()

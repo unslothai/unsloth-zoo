@@ -3341,7 +3341,7 @@ class BlockSwap:
         """Encode every raw single-card host RAM block in place in its pinned region (each encoding is shorter)
         and decode its fetches from now on. Returns how many were encoded (0: unchanged)."""
         codec = _codec()
-        host = [b for b in self.blocks if b.disk is None and b.compressible() and not b.compressed()
+        host = [b for b in self.blocks if b.disk is None and not b.in_vram() and b.compressible() and not b.compressed()
                 and len(b.sizes) == 1 and torch.device(next(iter(b.sizes))).type == "cuda" and b.host_buf]
         if codec is None or not host:
             return 0
