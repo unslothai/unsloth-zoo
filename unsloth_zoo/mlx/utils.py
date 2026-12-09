@@ -15793,6 +15793,8 @@ def _lora_module_types(model):
                 f" wrapping {type(_base).__name__}" if _base is not None else ""
             )
     in_stack = re.compile(r"^model\.layers\.\d+\.")
+    # mlx-vlm text decoder; the PEFT converter maps it to the transformers path of the model family or refuses it.
+    vlm_text_stack = re.compile(r"^language_model\.model\.layers\.\d+\.")
     unsupported = {
         n: t.split(":", 1)[1]
         for n, t in wrapped.items() if t.startswith("unsupported:")
@@ -15804,7 +15806,10 @@ def _lora_module_types(model):
         in_stack.match(name) or name == "lm_head" for name in supported
     )
     if not mirrored_layout:
-        supported = {n: t for n, t in supported.items() if in_stack.match(n)}
+        supported = {
+            n: t for n, t in supported.items()
+            if in_stack.match(n) or vlm_text_stack.match(n)
+        }
     return supported, unsupported
 
 
@@ -15882,7 +15887,13 @@ def save_lora_adapters(model, path, adapter_config=None, adapter_format="mlx"):
         _save_adapter_artifacts(
             model, scratch_dir, adapter_tensors, adapter_config=adapter_config
         )
-        convert_mlx_dir_to_peft(scratch_dir, path, module_types=module_types)
+        convert_mlx_dir_to_peft(
+            scratch_dir, path, module_types=module_types,
+            model_type=(
+                _config_get(getattr(model, "config", None), "model_type")
+                or getattr(model, "model_type", None)
+            ),
+        )
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
 

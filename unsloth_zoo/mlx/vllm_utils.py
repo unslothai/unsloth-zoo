@@ -375,13 +375,13 @@ def save_lora(model, save_directory):
     return target
 
 
-def _peft_dir(path):
+def _peft_dir(path, model_type=None):
     if not os.path.isdir(path):
         raise FileNotFoundError(f"Unsloth MLX: no LoRA adapter directory at {path!r}; save one with model.save_lora first.")
     if detect_adapter_format(path) == "peft":
         return path
     converted = os.path.join(_scratch_dir(), "peft")
-    convert_mlx_dir_to_peft(path, converted)
+    convert_mlx_dir_to_peft(path, converted, model_type=model_type)
     return converted
 
 
@@ -406,7 +406,9 @@ def load_lora(model, save_directory=None, load_tensors=False, lora_request_id=No
     else:
         if save_directory is None:
             raise ValueError("Unsloth MLX: load_lora needs save_directory unless load_tensors=True.")
-        path = _peft_dir(os.path.abspath(os.fspath(save_directory)))
+        config = getattr(model, "config", None)
+        model_type = config.get("model_type") if isinstance(config, dict) else getattr(config, "model_type", None)
+        path = _peft_dir(os.path.abspath(os.fspath(save_directory)), model_type or getattr(model, "model_type", None))
     # Every call advances the counter, explicit ids included, as on CUDA.
     request_id = next(_LORA_IDS)
     if lora_request_id is not None:
