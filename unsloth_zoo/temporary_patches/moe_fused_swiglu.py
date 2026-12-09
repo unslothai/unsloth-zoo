@@ -367,17 +367,15 @@ if triton is not None:
         tl.store(out_row + u_col[None, :], d_up, mask = mask)
 
 
-def _inverses(act, alpha, limit):
-    # ATen's scalar true-divide multiplies by opmath(1) / opmath(scalar), rounded to fp32 once.
+def _inverses(act, alpha, limit, device):
+    # ATen's x / scalar is x * inv; how inv is rounded varies by torch release, so read it off this device's own divide.
     if int(act) != ACT_INKLING_SOFTCAP:
         return 0.0, 0.0
-    key = ("inv", float(alpha), float(limit))
+    key = ("inv", str(device), float(alpha), float(limit))
     hit = _CACHE.get(key)
     if hit is None:
-        one = torch.ones((), dtype = torch.float32, device = "cpu")
-        hit = _CACHE[key] = tuple(
-            float(one / torch.tensor(float(c), dtype = torch.float32, device = "cpu")) for c in (alpha, limit)
-        )
+        one = torch.ones(1, dtype = torch.float32, device = device)
+        hit = _CACHE[key] = tuple(float(one / float(c)) for c in (alpha, limit))
     return hit
 
 
@@ -414,7 +412,7 @@ def _launch_fwd(gate_up, act, interleaved, alpha, limit, eager_rounding):
     grid = (triton.cdiv(M, block_m), triton.cdiv(N, block_n))
     with torch.cuda.device(gate_up.device):
         _swiglu_fwd_kernel[grid](
-            gu, o2, M, N, gu.stride(0), gu.stride(1), o2.stride(0), float(alpha), float(limit), *_inverses(act, alpha, limit),
+            gu, o2, M, N, gu.stride(0), gu.stride(1), o2.stride(0), float(alpha), float(limit), *_inverses(act, alpha, limit, gate_up.device),
             ACT = int(act), INTERLEAVED = bool(interleaved), ROUND = bool(eager_rounding) and gate_up.dtype != torch.float32,
             BLOCK_M = block_m, BLOCK_N = block_n, num_warps = 4, enable_fp_fusion = False,
         )
@@ -439,7 +437,7 @@ def _launch_bwd(grad, gate_up, act, interleaved, alpha, limit, eager_rounding):
     with torch.cuda.device(gate_up.device):
         _swiglu_bwd_kernel[grid](
             dy, gu, dgu, M, N, dy.stride(0), dy.stride(1), gu.stride(0), gu.stride(1), dgu.stride(0),
-            float(alpha), float(limit), *_inverses(act, alpha, limit),
+            float(alpha), float(limit), *_inverses(act, alpha, limit, gate_up.device),
             ACT = int(act), INTERLEAVED = bool(interleaved), ROUND = bool(eager_rounding) and gate_up.dtype != torch.float32,
             G_MAX_INC = g_max, U_MAX_INC = u_max, U_MIN_INC = u_min,
             BLOCK_M = block_m, BLOCK_N = block_n, num_warps = 4, enable_fp_fusion = False,
