@@ -147,6 +147,19 @@ def test_stream_kept_parameter_still_advances_keep_last(G, monkeypatch, keep_las
     assert kept == copied and len(kept) == keep_last // 2
 
 
+def test_parameter_only_checkpoints_keep_bounded_state(G):
+    """A checkpoint saving only a weight packs no record, so its forward never resets: the window stays bounded."""
+    offloader = _offloader(G, stream_mode = True)
+    weight = torch.nn.Parameter(torch.randn(8, 16))
+    for _ in range(1024):
+        ckpt_out = None
+        with offloader.hooks():
+            ckpt_out = ckpt.checkpoint(lambda w: w.square().sum(), weight, use_reentrant = False)
+        ckpt_out.backward()
+    assert len(offloader.order.keep_slots) <= offloader.keep_last + 1
+    assert offloader.stats["kept_param"] == 1024
+
+
 def test_kill_switch_offloads_parameters(G, monkeypatch):
     monkeypatch.setenv("UNSLOTH_GC_OFFLOAD_PARAMS", "1")
     reference, _, _ = _run(G, None, False)

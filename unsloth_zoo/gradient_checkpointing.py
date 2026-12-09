@@ -2999,9 +2999,12 @@ class NonReentrantActivationOffloader:
 
     def _evict_keep_last(self, order):
         """Copy the record keep_last slots before the newest one to the host if it is still on the device."""
-        slot = len(order.keep_slots) - 1 - self.keep_last
-        if slot < 0 or order.keep_slots[slot] is None: return
-        older = order[order.keep_slots[slot]]()
+        slots = order.keep_slots
+        # Only the last keep_last + 1 slots are ever read: a forward of parameter-only checkpoints never resets.
+        if len(slots) > self.keep_last + 1: del slots[: len(slots) - self.keep_last - 1]
+        slot = len(slots) - 1 - self.keep_last
+        if slot < 0 or slots[slot] is None: return
+        older = order[slots[slot]]()
         if older is not None and older.host is None and older.device_tensor is not None:
             # Copied now, not at its own pack: a change made in between is raised at unpack.
             older.version_error = _saved_version_error(older.device_tensor, older.version)
