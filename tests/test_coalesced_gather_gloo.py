@@ -251,6 +251,8 @@ def _run(tmp_path, worker, ranks, *args):
     script.write_text(textwrap.dedent(worker))
     env = dict(os.environ, CUDA_VISIBLE_DEVICES = "", UNSLOTH_ALLOW_CPU = "1", OMP_NUM_THREADS = "1",
                PYTHONPATH = os.pathsep.join([str(_ROOT), os.environ.get("PYTHONPATH", "")]))
+    if sys.platform == "win32":
+        env["USE_LIBUV"] = "0"  # Windows torch builds ship without libuv
     env.pop("UNSLOTH_COALESCED_GATHER", None)
     env.pop("UNSLOTH_COALESCED_GATHER_BUCKET_MB", None)
     cmd = [sys.executable, "-m", "torch.distributed.run", "--nnodes", "1", "--nproc-per-node", str(ranks),
