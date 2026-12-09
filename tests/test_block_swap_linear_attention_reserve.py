@@ -14,8 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""offload_layers = "auto" reserves room for gated delta rule linear attention; models without it keep their reserve."""
-
 from types import SimpleNamespace
 
 import unsloth_zoo.block_swap as bs
@@ -66,7 +64,6 @@ def test_linear_attention_layers_reserve_the_kernel_memory(monkeypatch):
 
 def test_the_chunked_states_grow_with_tokens(monkeypatch):
     cfg = _qwen4_like()
-    # fla keeps bf16 states plus its own kernel memory; the torch fallback fp32 states only.
     for fla, elem in ((True, 2), (False, 4)):
         monkeypatch.setattr(bs, "_fla_available", lambda fla = fla: fla)
         short = bs.linear_attention_reserve_bytes(cfg, 128)

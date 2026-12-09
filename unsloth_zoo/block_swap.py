@@ -3691,8 +3691,7 @@ def estimate_training_reserve_bytes(config, seq_len, batch_size = 1, extra_bytes
     return int(base + base * fragmentation + int(safety_bytes) + kernel)
 
 
-# fla's Triton kernels take card memory outside torch's allocator on their first step (spilled registers, autotune
-# trials) and keep it: Qwen4-35B-A3B on an L4 grew 748 MiB past torch's reserved peak, gemma-4-26B-A4B none.
+# fla's Triton kernels keep 1 GiB outside torch's allocator after their first step (Qwen4-35B-A3B on L4: +748 MiB).
 _LINEAR_ATTENTION_KERNEL_BYTES = 1 << 30
 _LINEAR_ATTENTION_CHUNK = 64
 
@@ -3706,9 +3705,7 @@ def _fla_available():
 
 
 def _linear_attention_bytes(text, seq_len, batch_size = 1):
-    """(kernel, states) bytes of a gated delta rule `linear_attention` layer beyond the activations: fla's own memory,
-    and one layer's per-sequence chunked [key, value] states plus their gradients (fla: bf16; transformers' torch
-    fallback: fp32). (0, 0) without `linear_attention` layers."""
+    """(kernel, states) bytes of linear_attention layers: fla's memory; [key, value] states + grads (bf16 under fla, else fp32)."""
     types = _config_get(text, "layer_types") or ()
     if isinstance(types, str) or not any(str(t) == "linear_attention" for t in types):
         return 0, 0
