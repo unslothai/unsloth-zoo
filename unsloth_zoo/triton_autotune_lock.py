@@ -13,26 +13,10 @@
 #
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""Make Triton's `Autotuner.run` / `Autotuner.warmup` safe to call from several threads.
-
-Triton's Autotuner keeps the current call's arguments on the instance: `run` sets `self.nargs`
-on entry, reads it while building the key, pruning and benchmarking, and sets it back to None on
-return. Two threads launching the same autotuned kernel at once (autograd runs the backward of
-each CUDA device on its own thread, so a model split over GPUs with `device_map` does exactly
-this; Studio also launches from worker threads) can see the other thread's arguments or None,
-which fails with `TypeError: 'NoneType' object is not a mapping`, mostly during the cold tuning
-pass where the window is seconds long. Triton 3.2 through 3.8 all have the pattern.
-
-A lock around every launch costs about 2 us per launch of a small kernel, so the lock is only
-taken on the cold path. A launch whose key is already tuned (and whose config has no pre_hook)
-builds the key exactly as Triton does, looks it up and launches the kernel directly, never
-touching `self.nargs`, so it cannot disturb a tuning pass running on another thread and does
-not wait for it. A miss, or a config with a pre_hook, takes the lock and calls Triton's own
-`run`, which checks the cache again and tunes only if no other thread has done it meanwhile.
-The lock is re-entrant so a hook or benchmark that launches another autotuned kernel on the
-same thread does not deadlock. If the installed Triton's `run` does not look like the one this
-mirrors, every call takes the lock instead. Kill switch: UNSLOTH_SERIALIZE_AUTOTUNE=0.
-"""
+"""Serialize Triton's Autotuner.run/warmup: Triton keeps each call's args in self.nargs, so concurrent
+launches of one kernel can raise TypeError. Cache hits without a pre_hook launch directly and never touch
+self.nargs, so they neither wait for nor disturb a tuning pass (locking every launch costs ~2 us).
+Misses and pre_hook configs take AUTOTUNE_LOCK, an RLock so nested launches on one thread cannot deadlock."""
 
 __all__ = [
     "AUTOTUNE_LOCK",
@@ -47,7 +31,7 @@ import threading
 AUTOTUNE_LOCK = threading.RLock()
 _ATTR = "_unsloth_autotune_locked"
 
-# The hot path below mirrors these lines of Triton's Autotuner.run (identical in 3.2 to 3.8).
+# Lines of Triton's Autotuner.run that _locked_cold_path mirrors (same in Triton 3.2-3.8).
 _HOT_PATH_SOURCE = (
     "self.nargs = dict(zip(self.arg_names, args))",
     "all_args = {**self.nargs, **kwargs}",
@@ -124,7 +108,6 @@ def _locked_cold_path(original_run):
 
 
 def install_autotune_lock():
-    """Make Autotuner.run and Autotuner.warmup thread safe. Idempotent; returns True if installed."""
     if os.environ.get("UNSLOTH_SERIALIZE_AUTOTUNE", "1") == "0":
         return False
     try:

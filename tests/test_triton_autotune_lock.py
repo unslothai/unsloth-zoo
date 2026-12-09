@@ -13,9 +13,7 @@
 #
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""Triton's Autotuner.run keeps the call's arguments in self.nargs and resets them to None on
-return, so two threads tuning the same kernel at once crash. CPU only: the kernel is a stub and
-the benchmark function is injected, the Autotuner itself is Triton's real class."""
+"""Thread-race tests on Triton's real Autotuner.run (self.nargs is shared across threads). CPU only, stub kernel."""
 
 import importlib.util
 import pathlib
@@ -41,8 +39,6 @@ def stub_kernel(x, n):
 
 
 class _StubKernel:
-    """Stands in for a JITFunction: Autotuner only needs .run and the wrapped .fn chain."""
-
     def __init__(self):
         self.fn = stub_kernel  # Autotuner walks .fn down to a plain function
         self.launches = 0
@@ -52,12 +48,7 @@ class _StubKernel:
 
 
 def _race(autotuner_cls):
-    """Thread A is mid-benchmark (self.nargs set) while thread B tunes and returns (nargs = None).
-
-    Returns the exceptions each thread raised. Without serialization A's next config benchmark
-    reads self.nargs == None and raises TypeError. With the lock B waits; A's wait for B times
-    out, A finishes, then B runs.
-    """
+    """Parks thread A inside its first benchmark while thread B tunes; returns (errors, tuner)."""
     a_benchmarking = threading.Event()
     b_finished = threading.Event()
     a_thread = {}
@@ -104,7 +95,6 @@ def _race(autotuner_cls):
 
 
 def test_unserialized_autotuner_races():
-    """Documents the defect on the installed Triton: the unlocked run loses nargs mid tuning."""
     original_run = getattr(Autotuner.run, "__wrapped__", Autotuner.run)
     original_warmup = getattr(Autotuner.warmup, "__wrapped__", Autotuner.warmup)
 
@@ -133,7 +123,6 @@ def test_autotune_lock_is_idempotent_and_reentrant():
     module = _load_lock_module()
     module.install_autotune_lock()
     run_once = Autotuner.run
-    # A second copy of the module (a reload) must not stack a second wrapper.
     assert _load_lock_module().install_autotune_lock() is True
     assert Autotuner.run is run_once
     assert not getattr(run_once.__wrapped__, "_unsloth_autotune_locked", False)
@@ -181,7 +170,6 @@ class _Tensorish:
 
 
 def test_hot_path_launches_like_triton_without_touching_nargs():
-    """A tuned key launches the same config with the same arguments as Triton's run, lock free."""
     _load_lock_module().install_autotune_lock()
     bench = lambda fn, quantiles=None, **_: (fn(), [1.0, 1.0, 1.0])[1]
     ref, new = _tuner(_original_autotuner(), bench), _tuner(Autotuner, bench)
@@ -190,11 +178,11 @@ def test_hot_path_launches_like_triton_without_touching_nargs():
     for name, tuner in (("ref", ref), ("new", new)):
         calls = []
         tuner.fn.run = lambda *a, **k: calls.append((a, k))
-        tuner.run(x, 64, grid=(1,), warmup=False)  # cold: tunes
+        tuner.run(x, 64, grid=(1,), warmup=False)
         calls.clear()
         tuner.nargs = "sentinel"
-        tuner.run(x, 64, grid=(1,), warmup=False)  # hot
-        tuner.run(x, n=64, grid=(1,), warmup=False)  # hot, key passed by keyword
+        tuner.run(x, 64, grid=(1,), warmup=False)
+        tuner.run(x, n=64, grid=(1,), warmup=False)
         launches[name] = calls
         assert list(tuner.cache) == [(64, "torch.float16")]
         if name == "new":
@@ -204,11 +192,7 @@ def test_hot_path_launches_like_triton_without_touching_nargs():
 
 
 def test_hot_launch_does_not_disturb_a_tuning_pass_on_another_thread():
-    """Thread B launches an already tuned key while thread A tunes a new key of the same kernel.
-
-    Triton's run sets self.nargs to B's arguments and then None under A's benchmark; the hot
-    path here never writes it, and B is not blocked behind A's tuning.
-    """
+    """Thread B hot-launches a tuned key during thread A's cold tuning; Triton's run clobbers the shared nargs."""
     _load_lock_module().install_autotune_lock()
     for autotuner_cls, expect_crash in ((_original_autotuner(), True), (Autotuner, False)):
         a_benchmarking, b_finished = threading.Event(), threading.Event()
@@ -223,19 +207,19 @@ def test_hot_launch_does_not_disturb_a_tuning_pass_on_another_thread():
             return [1.0, 1.0, 1.0]
 
         tuner = _tuner(autotuner_cls, do_bench)
-        tuner.run(object(), 32)  # key (32,) is tuned on the main thread
+        tuner.run(object(), 32)
         errors = []
 
         def run_a():
             try:
-                tuner.run(object(), 64)  # cold key
+                tuner.run(object(), 64)
             except Exception as exc:
                 errors.append(exc)
 
         def run_b():
             a_benchmarking.wait(timeout=5.0)
             try:
-                tuner.run(object(), 32)  # hot key
+                tuner.run(object(), 32)
             except Exception as exc:
                 errors.append(exc)
             finally:

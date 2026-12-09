@@ -579,7 +579,6 @@ if not _SKIP_GPU_INIT and not _IS_CPU_BACKEND:
     _keep_newest_blackwell_ptxas()
     del _keep_newest_blackwell_ptxas
 
-    # Triton's Autotuner keeps per-call state on the instance; serialize it across threads.
     try:
         from .triton_autotune_lock import install_autotune_lock as _install_autotune_lock
         _install_autotune_lock()
