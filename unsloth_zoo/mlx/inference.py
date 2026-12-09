@@ -10571,7 +10571,7 @@ class _TreePLE:
     """A qwen4_exp PLE layer whose rows hash and convolve their own paths; the cache keeps the chain's windows."""
 
     def __init__(self, module, tree):
-        self._module, self._tree = module, tree
+        self._module, self._tree, self._paths = module, tree, None
         self.ple_embedding = functools.partial(self._ngram, module.ple_embedding)
         for name in ("norm_key", "norm_query", "norm_conv"):
             if _qwen4_group_norm_fits(norm := getattr(module, name, None)):
@@ -10580,13 +10580,20 @@ class _TreePLE:
     def __getattr__(self, name):
         return getattr(self._module, name)
 
+    def _window(self, width):
+        # The n-gram and conv windows share their path rows: derive both from the wider one.
+        widest = max(self._module.short_conv_state_len, self._module.ple_embedding.context_len) + 1
+        if self._paths is None:
+            self._paths = _path_window(self._tree, widest)
+        return self._paths if width == widest else self._paths[:, widest - width :] - (widest - width)
+
     def _ngram(self, ngram, input_ids, cache):
         ids, context = input_ids.astype(mx.int64), cache[3]
         if context is None:
             context = mx.full((1, ngram.context_len), ngram.eos_token_id, mx.int64)
         history = mx.concatenate([context, ids], axis = 1)
         cache.update_window(3, history, ngram.context_len)
-        paths = mx.take(history[0], _path_window(self._tree, ngram.context_len + 1), axis = 0)
+        paths = mx.take(history[0], self._window(ngram.context_len + 1), axis = 0)
         hashed = _tree_ple_hashed(ngram, paths)
         if hashed is not None:
             return hashed
@@ -10600,7 +10607,7 @@ class _TreePLE:
             state = mx.zeros((1, width, x.shape[-1]), dtype = x.dtype)
         window = mx.concatenate([state, x], axis = 1)
         cache.update_window(2, window, width)
-        rows = nn.silu(module.conv1d(mx.take(window[0], _path_window(self._tree, width + 1), axis = 0)))
+        rows = nn.silu(module.conv1d(mx.take(window[0], self._window(width + 1), axis = 0)))
         return rows.reshape(1, *rows.shape[::2])
 
 
