@@ -19,6 +19,7 @@ patches it on CUDA (unsloth_zoo.rl_replacements.grpo_compute_loss)."""
 
 import copy
 import hashlib
+import json
 import math
 import os
 import sys
@@ -817,13 +818,74 @@ def _derived_seed(*parts):
                .generate_state(1, np.uint64)[0])
 
 
+_NPR_ENV = "UNSLOTH_GRPO_NO_POSITIVE_RESAMPLING"
+
+
+def _npr_settings():
+    """ScaleRL No-Positive-Resampling (arXiv 2510.13786) switches, as on CUDA: (pass_reward, pass_rate) or None."""
+    if os.environ.get(_NPR_ENV, "0").strip().lower() not in ("1", "true", "on", "yes"):
+        return None
+    pass_reward = float(os.environ.get("UNSLOTH_GRPO_NPR_PASS_REWARD", "1.0"))
+    pass_rate = float(os.environ.get("UNSLOTH_GRPO_NPR_PASS_RATE", "0.9"))
+    if not 0.0 < pass_rate <= 1.0:
+        raise ValueError(f"Unsloth: UNSLOTH_GRPO_NPR_PASS_RATE must be in (0, 1], got {pass_rate}.")
+    return pass_reward, pass_rate
+
+
+def _npr_row_key(row):
+    """CUDA's row identity: the prompt without media, the other scalar and structured columns, the media hashes."""
+    if not isinstance(row, Mapping):
+        return hashlib.sha1(repr(row).encode("utf-8", "surrogatepass")).hexdigest()
+    media = set()
+
+    def visit(value):
+        if isinstance(value, (list, tuple)):
+            for item in value:
+                visit(item)
+        elif isinstance(value, Mapping):
+            for item in value.values():
+                visit(item)
+        elif hasattr(value, "tobytes") and (hasattr(value, "size") or hasattr(value, "shape")):
+            if hasattr(value, "detach"):
+                value = value.detach().cpu().contiguous().numpy()
+            digest = hashlib.sha1(value.tobytes())
+            digest.update(repr((getattr(value, "mode", None), getattr(value, "size", None),
+                                getattr(value, "shape", None))).encode())
+            media.add(digest.hexdigest())
+
+    scalars = []
+    for name in sorted(row):
+        value = row[name]
+        if name != "prompt" and isinstance(value, (str, int, float, bool)):
+            scalars.append((name, value))
+        elif name not in ("prompt", "image", "images") and isinstance(value, (Mapping, list, tuple)):
+            try:
+                scalars.append((name, "json", json.dumps(value, sort_keys=True, separators=(",", ":"))))
+            except (TypeError, ValueError):
+                pass  # an opaque object has no stable text
+        visit(value)
+    text = repr((_npr_text(row.get("prompt")), scalars, sorted(media)))
+    return hashlib.sha1(text.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def _npr_text(value):
+    if isinstance(value, (list, tuple)):
+        return [_npr_text(item) for item in value]
+    if isinstance(value, Mapping):
+        return {name: _npr_text(item) for name, item in sorted(value.items())}
+    if hasattr(value, "tobytes") and (hasattr(value, "size") or hasattr(value, "shape")):
+        return "<media>"
+    return value
+
+
 class _RepeatSamplerOrder:
     """TRL's RepeatSampler order: one generator seeded once, one permutation per epoch."""
 
     def __init__(self, size, seed, shuffle):
         self._size = size
         self._orders = []
-        self._draw = None
+        self._permute = None
+        self._stream = (lambda: None), (lambda state: None)  # read and set the generator, as JSON values
         if not shuffle:
             return
         try:
@@ -836,17 +898,29 @@ class _RepeatSamplerOrder:
                 stacklevel=3,
             )
             rng = np.random.default_rng(seed)
-            self._draw = lambda: rng.permutation(size).tolist()
+            self._permute = lambda n: rng.permutation(n).tolist()
+            self._stream = (lambda: rng.bit_generator.state), (lambda state: setattr(rng.bit_generator, "state", state))
         else:
             generator = torch.Generator()
             generator.manual_seed(seed)
-            self._draw = lambda: torch.randperm(size, generator=generator).tolist()
+            self._permute = lambda n: torch.randperm(n, generator=generator).tolist()
+            self._stream = (lambda: generator.get_state().tolist()), (
+                lambda state: generator.set_state(torch.tensor(state, dtype=torch.uint8)))
+
+    def state(self):
+        return self._stream[0]()
+
+    def restore(self, epoch, state):
+        """Continue after ``epoch``, the last one drawn before state was read."""
+        self._orders = [None] * (epoch + 1)
+        self._stream[1](state)
+
+    def permutation(self, n):
+        return list(range(n)) if self._permute is None else self._permute(n)
 
     def __call__(self, epoch):
         while len(self._orders) <= epoch:
-            self._orders.append(
-                list(range(self._size)) if self._draw is None else self._draw()
-            )
+            self._orders.append(self.permutation(self._size))
         return self._orders[epoch]
 
 
@@ -928,9 +1002,14 @@ class GRPOBatchPlan:
         with_old_logps, with_reference, max_seq_length, seed, counts_tokens=True,
         processor=None, model_config=None, vision=False, rollout_old=False, group_by_length=False, layout_block=1,
         skip_zero_advantage=False, sample_weighting=None, media_signatures=None, prefix_grouping=False,
-        first_pass_slots=0,
+        first_pass_slots=0, no_positive_resampling=None,
     ):
         self._dataset = dataset
+        # (pass reward, pass rate, sampler order, prompts per generation)
+        self._npr = no_positive_resampling
+        self._npr_stats, self._npr_solved, self._npr_keys, self._npr_epochs = {}, set(), {}, {0}
+        if no_positive_resampling is not None:
+            schedule, self._npr_indexes = list(schedule), no_positive_resampling[2](0)
         self._first_pass_slots = first_pass_slots
         self._media_signatures = media_signatures
         self._tokenizer = tokenizer
@@ -1038,6 +1117,8 @@ class GRPOBatchPlan:
     def width_rungs(self, index):
         """Every padded width a micro-step of this entry's generation can take."""
         chunk = self._schedule[self._generation_start(index) % len(self._schedule)]
+        if self._npr is not None:
+            chunk = range(len(self._prompt_ids))
         low = self._width(min(len(self._prompt_ids[prompt]) for prompt in chunk) + 1)
         high = self._width(max(
             len(self._prompt_ids[prompt]) + self._max_tokens[prompt] for prompt in chunk
@@ -1077,7 +1158,8 @@ class GRPOBatchPlan:
         if self._families is not None:
             return True
         # An engaged shared prompt lays out whole groups per micro-step, which the surveyed families do not plan.
-        if self._processor is None or self._prefix:
+        # No-Positive-Resampling draws later epochs' prompts as training reaches them, after the survey.
+        if self._processor is None or self._prefix or self._npr is not None:
             return False
         surveyed, entries = {}, []
         with _preserved_preprocessing_rng():
@@ -1128,6 +1210,73 @@ class GRPOBatchPlan:
 
     def _record(self, name, value):
         self._metrics.setdefault(name, []).append(float(value))
+
+    def _npr_key(self, prompt):
+        if prompt not in self._npr_keys:
+            self._npr_keys[prompt] = _npr_row_key(self._dataset[prompt])
+        return self._npr_keys[prompt]
+
+    def _npr_record(self, prompts, rewards):
+        if self._npr is None:
+            return
+        pass_reward, pass_rate, *_ = self._npr
+        scored = ~np.isnan(rewards).all(axis=1)
+        total = np.nansum(rewards * np.asarray(self._reward_weights, dtype=np.float32)[None, :], axis=1)
+        passes = ((total >= pass_reward) & scored).reshape(-1, self.num_generations).sum(axis=1)
+        attempts = scored.reshape(-1, self.num_generations).sum(axis=1)
+        for group, (passed, tried) in enumerate(zip(passes.tolist(), attempts.tolist())):
+            key = self._npr_key(prompts[group * self.num_generations])
+            total_passed, total_tried = self._npr_stats.get(key, (0, 0))
+            self._npr_stats[key] = (total_passed + passed, total_tried + tried)
+            if total_tried + tried and (total_passed + passed) / (total_tried + tried) >= pass_rate:
+                self._npr_solved.add(key)
+        self._record("npr/solved_prompts", len(self._npr_solved))
+        self._record("npr/batch_pass_rate", passes.sum() / max(attempts.sum(), 1))
+
+    def _npr_draw_epoch(self, visit):
+        """Each later epoch is drawn when reached, as CUDA's sampler: TRL's permutation without solved prompts,
+        refilled to its length by further draws over the sorted unsolved ones."""
+        epoch = (visit % len(self._schedule)) // self._cycle_length
+        if self._npr is None or epoch in self._npr_epochs:
+            return
+        self._npr_epochs.add(epoch)
+        order = self._npr[2]
+        indexes = order(epoch)
+        if self._npr_solved:
+            kept = [index for index in indexes if self._npr_key(index) not in self._npr_solved]
+            if not kept:
+                warnings.warn("Unsloth: No-Positive-Resampling marked every prompt solved; sampling all of them again.",
+                              stacklevel=3)
+            else:
+                pool = sorted(kept)
+                while len(kept) < len(indexes):
+                    kept.extend(pool[j] for j in order.permutation(len(pool)))
+                indexes = kept[:len(indexes)]
+        self._npr_schedule(epoch, indexes)
+
+    def _npr_schedule(self, epoch, indexes):
+        self._npr_indexes, chunk = indexes, self._npr[3]
+        start = epoch * self._cycle_length
+        batches = [tuple(indexes[at:at + chunk]) for at in range(0, len(indexes) - chunk + 1, chunk)
+                   for _ in range(self._repeats)]
+        self._schedule[start:start + self._cycle_length] = batches[:max(len(self._schedule) - start, 0)]
+
+    def npr_state(self):
+        """What a run resumed between generations needs to sample as this one goes on: the pass history, the epoch
+        drawn last and the sampler stream after it. None when No-Positive-Resampling is off."""
+        return None if self._npr is None else {
+            "stats": self._npr_stats, "solved": sorted(self._npr_solved), "epoch": max(self._npr_epochs),
+            "indexes": self._npr_indexes, "stream": self._npr[2].state()}
+
+    def load_npr_state(self, state):
+        if self._npr is None or not state:
+            return
+        self._npr_stats = {key: tuple(counts) for key, counts in state["stats"].items()}
+        self._npr_solved = set(state["solved"])
+        self._npr_epochs.update(range(state["epoch"] + 1))
+        self._npr[2].restore(state["epoch"], state["stream"])
+        if len(state["indexes"]) == len(self._dataset):
+            self._npr_schedule(state["epoch"], state["indexes"])
 
     def _pack(self, sequences, prompt_lengths, width):
         batch = np.full((len(sequences), width), self.pad_id, dtype=np.int32)
@@ -1298,6 +1447,7 @@ class GRPOBatchPlan:
     def _generate(self, visit):
         if self._model is None:
             raise RuntimeError("Unsloth MLX GRPO: bind the plan before fetching batches.")
+        self._npr_draw_epoch(visit)
         prompts = self._generation_prompts(visit)
         read = {prompt: self._dataset[prompt] for prompt in dict.fromkeys(prompts)}
         # Read again each generation and held only for it: the plan keeps no pixels.
@@ -1396,6 +1546,7 @@ class GRPOBatchPlan:
             rewards, self._reward_weights, self.num_generations, self.scale_rewards,
         )
         self._record_generation(lengths, truncated, rewards, reward_stats)
+        self._npr_record(prompts, rewards)
         kept = ~truncated if self.mask_truncated_completions else np.ones_like(truncated)
         weights = None
         if self.sample_weighting is not None:
@@ -1722,9 +1873,10 @@ def create_grpo_batch_plan(
     # multiple of gcd(repeats, grad_accum) micro-steps into its window, and that many of its micro-steps precede an update.
     first_pass = math.gcd(repeats, grad_accum) if first_pass_old_logps and with_old_logps else 0
     order = _RepeatSamplerOrder(len(prompt_ids), _normalize_seed(seed), shuffle)
+    npr = _npr_settings()
 
     def batches_for_epoch(epoch):
-        prompts = order(epoch)
+        prompts = order(0 if npr else epoch)  # No-Positive-Resampling draws each later epoch as it starts
         return tuple(
             tuple(prompts[start:start + chunk])
             for start in range(0, len(prompts) - chunk + 1, chunk)
@@ -1764,6 +1916,7 @@ def create_grpo_batch_plan(
         group_by_length=group_by_length, layout_block=math.gcd(steps_per_generation, grad_accum),
         skip_zero_advantage=skip_zero_advantage, sample_weighting=sample_weighting, media_signatures=signatures,
         prefix_grouping=prefix_grouping, first_pass_slots=first_pass,
+        no_positive_resampling=None if npr is None else (*npr, order, chunk),
     )
 
 

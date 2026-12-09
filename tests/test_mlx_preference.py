@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import re
 import sys
@@ -4645,6 +4646,63 @@ def test_grpo_plan_order_follows_trl_repeat_sampler(bsz, spg, iterations, shuffl
     assert plan.with_old_logps == (2 % (spg * iterations) != 0)
 
 
+def test_grpo_no_positive_resampling_follows_unsloth_cuda(monkeypatch):
+    import torch
+    import mlx.core as mx
+    from unsloth_zoo.mlx import generate as generate_module
+    from unsloth_zoo.mlx.grpo import GRPOSampling, _npr_row_key, create_grpo_batch_plan
+
+    monkeypatch.setenv("UNSLOTH_GRPO_NO_POSITIVE_RESAMPLING", "1")
+    monkeypatch.setenv("UNSLOTH_GRPO_NPR_PASS_RATE", "0.5")
+    monkeypatch.setattr(generate_module, "generate_batch", lambda model, tokenizer, requests, defaults=None: [
+        types.SimpleNamespace(token_ids=[3], finish_reason="length") for _ in requests])
+    # Rows 0 and 5 share a prompt; the answer column tells them apart. Row 4 passes exactly the pass rate.
+    dataset = [{"prompt": "q" * (1 + 20 * (index % 5)), "answer": index, "passes": passes}
+               for index, passes in enumerate((0, 2, 0, 2, 1, 2))]
+    reward = lambda completion_ids, passes, **_: [float(row % 2 < count) for row, count in enumerate(passes)]  # noqa: E731
+
+    def build(state=None, **length):
+        plan = create_grpo_batch_plan(
+            dataset, DecodingTokenizer(), num_generations=2, batch_size=2, steps_per_generation=1, num_iterations=1,
+            grad_accum=1, sampling=GRPOSampling(max_tokens=2), max_seq_length=128, shuffle=True, seed=1, **length)
+        plan.load_npr_state(json.loads(json.dumps(state)))
+        plan.bind(lambda ids: mx.zeros((*ids.shape, 8)), [reward], trainer_state=types.SimpleNamespace(num_input_tokens_seen=0))
+        return plan
+
+    plan = build(num_epochs=3)
+    first = [prompt for entry in plan.schedule[:6] for prompt in entry]
+    for index in range(6):
+        plan[index]
+    assert plan.pop_metrics()["npr/batch_pass_rate"] == pytest.approx(3.5 / 6) and plan.schedule[6:12] == plan.schedule[:6]
+    plan[6]
+    generator = torch.Generator()
+    generator.manual_seed(1)
+    assert first == torch.randperm(6, generator=generator).tolist()
+    kept = [index for index in torch.randperm(6, generator=generator).tolist() if index not in (1, 3, 4, 5)]
+    pool = sorted(kept)
+    while len(kept) < 6:
+        kept.extend(pool[j] for j in torch.randperm(len(pool), generator=generator).tolist())
+    assert [entry[0] for entry in plan.schedule[6:12]] == kept[:6] and plan.schedule[12:] == plan.schedule[:6]
+    assert {plan.width_rungs(index) for index in range(len(plan.schedule))} == {(33, 65, 97)}  # any prompt may come later
+    # A checkpoint of a run cut inside its second epoch resumes as the longer run goes on, mid-epoch and at the epoch's end.
+    short = build(num_batches=8)
+    for index in range(7):
+        short[index]
+    resumed = build(short.npr_state(), num_epochs=3)
+    assert resumed.schedule[6:12] == plan.schedule[6:12] and resumed._npr_stats == plan._npr_stats
+    for index in range(7, 12):
+        plan[index], resumed[index]
+    at_end = build(plan.npr_state(), num_epochs=3)
+    for run in (plan, resumed, at_end):
+        run[12]
+    assert plan.schedule[12:] == resumed.schedule[12:] == at_end.schedule[12:] != plan.schedule[6:12]
+    assert plan.npr_state() == resumed.npr_state() == at_end.npr_state()
+    # Structured columns tell tasks sharing a prompt apart, whatever their key order, and never equal their own text.
+    keys = [_npr_row_key({"prompt": "q", "rubric": value}) for value in (
+        {"a": 1, "b": ["x"]}, {"b": ["x"], "a": 1}, {"a": 1, "b": ["y"]}, '{"a":1,"b":["x"]}')]
+    assert keys[0] == keys[1] and len(set(keys)) == 3
+
+
 def test_grpo_prompts_render_as_trl_and_unsloth_pass_them(monkeypatch):
     from unsloth_zoo.mlx.grpo import GRPOSampling, create_grpo_batch_plan, render_grpo_prompt
 
@@ -5358,6 +5416,10 @@ def test_a_grpo_run_resumes_by_generating_afresh_and_refuses_another_objective(t
     import json
     from unsloth_zoo.mlx.trainer import MLXGRPOTrainer
 
+    monkeypatch.setenv("UNSLOTH_GRPO_NO_POSITIVE_RESAMPLING", "1")
+    attempts = lambda step: sum(tried for _, tried in json.loads(  # noqa: E731
+        (tmp_path / f"checkpoint-{step}/trainer_state.json").read_text())["no_positive_resampling"]["stats"].values())
+
     def build(beta=0.0):
         args = _grpo_config(tmp_path, max_steps=3, save_steps=1, num_iterations=2, beta=beta)
         return MLXGRPOTrainer(_tiny_model(), DecodingTokenizer(), _grpo_rows(), args=args,
@@ -5374,6 +5436,7 @@ def test_a_grpo_run_resumes_by_generating_afresh_and_refuses_another_objective(t
     # Step 1 ends mid-generation; the resumed run samples again, at a new seed.
     assert len(fresh) == 2 and len(resumed) == 1 and trainer.state.num_input_tokens_seen == 32
     assert resumed[0]["requests"][0].sampling.seed != fresh[0]["requests"][0].sampling.seed
+    assert attempts(3) == 2 * attempts(1) > 0  # the pass history goes on from the checkpoint
     state_file = checkpoint / "trainer_state.json"
     state = json.loads(state_file.read_text())
     for provenance, match in (({"kind": "parameter_snapshot", "objective": "grpo"}, "reference mode"),

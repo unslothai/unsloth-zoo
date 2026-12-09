@@ -8140,6 +8140,10 @@ class MLXTrainer:
                                         {"loss_scale": _loss_scaler.state_dict()}
                                         if _loss_scaler is not None else {}
                                     ),
+                                    **(
+                                        {"no_positive_resampling": batches.npr_state()}
+                                        if isinstance(batches, GRPOBatchPlan) else {}
+                                    ),
                                     # Persist the callback-visible input-token
                                     # counter so a token-budget stopping callback
                                     # does not restart at 0 on resume (HF saves
@@ -10288,8 +10292,10 @@ class MLXGRPOTrainer(MLXTrainer):
         resume = getattr(self, "_resume_from_checkpoint", None)
         if resume:
             _require_complete_resume_checkpoint(resume)
+            saved = load_trainer_state(resume)
+            plan.load_npr_state(saved.get("no_positive_resampling"))
             plan.start_at(_mlx_resume_microstep(
-                int(load_trainer_state(resume).get("global_step", 0)),
+                int(saved.get("global_step", 0)),
                 _mlx_epoch_microbatches(
                     args, plan, includes_epochs=self._prepared_batches_include_epochs,
                 ),
