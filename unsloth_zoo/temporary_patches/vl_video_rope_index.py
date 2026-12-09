@@ -14,7 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-# transformers 5.3+ advance past a vision block by max(h, w) // merge, so text after a multi-frame video
+# transformers 5.3 - 5.26 advance past a vision block by max(h, w) // merge, so text after a multi-frame video
 # overlaps its positions. Restore the <= 5.0 advance (max position + 1), except in 5.3 - 5.5.4, where frames
 # share one temporal position and the stock advance must stay (Qwen2.5-VL images would move).
 
