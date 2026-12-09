@@ -343,9 +343,14 @@ def _is_chunked(chunk_size, sequence_length):
     return chunk_size is not None and 0 < chunk_size < sequence_length
 
 
+SKIP_TOKENIZER_CHECK = "UNSLOTH_DISTILLATION_SKIP_TOKENIZER_CHECK"
+
+
 def assert_tokenizers_compatible(student_tokenizer, teacher_tokenizer,
                                  student_vocab_size = None, teacher_vocab_size = None):
-    """Raise unless vocab widths match and both tokenizers encode the probes identically: equal widths alone still permit misaligned targets."""
+    """Raise unless logit widths and token ids match, as CUDA Unsloth checks; other differences warn. The skip env keeps widths."""
+    import warnings
+
     if (student_vocab_size is not None and teacher_vocab_size is not None
             and student_vocab_size != teacher_vocab_size):
         raise ValueError(
@@ -355,8 +360,9 @@ def assert_tokenizers_compatible(student_tokenizer, teacher_tokenizer,
             "remapping, which is not implemented. Pick a teacher from the "
             "student's family (e.g. Qwen2.5-3B for a Qwen2.5/Qwen3 student)."
         )
+    if os.environ.get(SKIP_TOKENIZER_CHECK, "0").strip().lower() in ("1", "true", "yes", "on"):
+        return True
     if student_tokenizer is None or teacher_tokenizer is None:
-        import warnings
         warnings.warn(
             "Unsloth: GKD could not compare the student and teacher tokenizers "
             "(no tokenizer given); only the logit widths were checked. Token ids "
@@ -366,32 +372,43 @@ def assert_tokenizers_compatible(student_tokenizer, teacher_tokenizer,
         )
         return True
 
-    _assert_vocab_mappings_match(student_tokenizer, teacher_tokenizer)
+    compared = _assert_vocab_mappings_match(student_tokenizer, teacher_tokenizer)
+    notes = list(compared or ())
+    for role in ("bos", "eos", "pad"):
+        student_id = getattr(student_tokenizer, f"{role}_token_id", None)
+        teacher_id = getattr(teacher_tokenizer, f"{role}_token_id", None)
+        if student_id is not None and teacher_id is not None and student_id != teacher_id:
+            notes.append(f"{role}_token_id student {student_id} vs teacher {teacher_id}")
     for probe in TOKENIZER_PROBES:
-        student_ids = student_tokenizer.encode(probe)
-        teacher_ids = teacher_tokenizer.encode(probe)
-        if list(student_ids) != list(teacher_ids):
-            raise ValueError(
-                "Unsloth: GKD needs the teacher and student to share a tokenizer. "
-                "Their logit widths match but they encode text differently, so the "
-                "teacher's distribution would not line up with the student's "
-                f"tokens. First disagreement on {probe!r}: student produced "
-                f"{len(student_ids)} ids, teacher produced {len(teacher_ids)}. "
-                "Training would silently optimise against misaligned targets."
-            )
+        if list(student_tokenizer.encode(probe)) != list(teacher_tokenizer.encode(probe)):
+            if compared is None:
+                raise ValueError(
+                    f"Unsloth: GKD needs the teacher and student to share a tokenizer, but {probe!r} encodes differently. "
+                    f"Set {SKIP_TOKENIZER_CHECK}=1 to skip this check.")
+            notes.append(f"{probe!r} encodes differently")
+            break
+    if notes:
+        warnings.warn(
+            "Unsloth: the distillation teacher's tokenizer shares the student's vocabulary but differs in "
+            f"{'; '.join(notes)}. Each token id still means the same token to both models.",
+            UserWarning,
+            stacklevel = 2,
+        )
     return True
 
 
 def _assert_vocab_mappings_match(student_tokenizer, teacher_tokenizer):
-    """Every token must map to the same id: the divergence compares every vocab column, so even an added token absent
-    from the data (Qwen3's <think> vs a Qwen2.5 teacher) moves targets; tokenizers without get_vocab skip this."""
+    """Every token but a student-only pad must map to the same id (Qwen3's <think> vs a Qwen2.5 teacher moves targets);
+    returns notes on added-token registrations that differ, None when a vocabulary cannot be read."""
     try:
         student_vocab = student_tokenizer.get_vocab()
         teacher_vocab = teacher_tokenizer.get_vocab()
-    except Exception:
-        return
+    except Exception:  # noqa: BLE001 - a tokenizer without a vocabulary: only its encodings can be compared
+        return None
+    pad = getattr(student_tokenizer, "pad_token", None)
+    ignore = {pad} if isinstance(pad, str) and pad not in teacher_vocab else set()
     differing = sorted(
-        token for token in student_vocab.keys() | teacher_vocab.keys()
+        token for token in (student_vocab.keys() | teacher_vocab.keys()) - ignore
         if student_vocab.get(token) != teacher_vocab.get(token)
     )
     if differing:
@@ -399,8 +416,15 @@ def _assert_vocab_mappings_match(student_tokenizer, teacher_tokenizer):
             "Unsloth: GKD needs the teacher and student to share a tokenizer, but "
             f"{len(differing)} tokens map to different ids (e.g. {differing[:5]!r}). "
             "The divergence compares every vocabulary column, so the student "
-            "would be trained toward the teacher's probability for other tokens."
+            f"would be trained toward the teacher's probability for other tokens. Set {SKIP_TOKENIZER_CHECK}=1 to skip "
+            "this check."
         )
+    added = [getattr(tokenizer, "added_tokens_decoder", None) for tokenizer in (student_tokenizer, teacher_tokenizer)]
+    added = [found if isinstance(found, dict) else {} for found in added]  # a method on Mistral's tokenizers
+    shown = lambda token: getattr(token, "content", token)  # noqa: E731
+    differ = sorted(i for i in added[0].keys() | added[1].keys()
+                    if shown(added[0].get(i)) != shown(added[1].get(i)) and shown(added[0].get(i)) not in ignore)
+    return [f"added tokens at ids {differ[:5]}"] if differ else []
 
 
 def estimate_distillation_peak_bytes(batch_size, sequence_length, vocab_size,
