@@ -2582,10 +2582,21 @@ pass
 
 def _is_parameter_backed(x):
     """x is a parameter or a view of one (weight.t(), a row slice): its owner keeps the bytes alive on the device,
-    so a host copy frees nothing. Under FSDP2 they are the unsharded storage reshard() frees and refills."""
+    so a host copy frees nothing."""
     if isinstance(x, torch.nn.Parameter): return True
     base = getattr(x, "_base", None)
     return base is not None and isinstance(base, torch.nn.Parameter)
+pass
+
+
+def _params_may_be_freed():
+    """FSDP2 reshard() and ZeRO-3 free a parameter's storage between forward and backward, so a saved reference
+    could reach the recompute empty: under torch.distributed parameters are copied as before."""
+    dist = getattr(torch, "distributed", None)
+    try:
+        return dist is not None and dist.is_available() and dist.is_initialized()
+    except Exception:
+        return True
 pass
 
 
@@ -2686,7 +2697,8 @@ class NonReentrantActivationOffloader:
     Saved tensors under UNSLOTH_GC_OFFLOAD_MIN_BYTES (default 0, off) and expanded views stay on
     the device. Prefetch and keep-last stay inside the forward a record belongs to. Parameters and views of them
     (a weight passed into a checkpointed loss chunk) stay too, since their module keeps them on the device anyway
-    (UNSLOTH_GC_OFFLOAD_PARAMS=1 copies them).
+    (UNSLOTH_GC_OFFLOAD_PARAMS=1 copies them; so does an initialized torch.distributed, where FSDP2 / ZeRO-3 may
+    free them before backward).
 
     A tensor several checkpoints of one forward save (cross-attention states, encoder outputs, a KV
     shared by later layers) is copied to the host once; the later records read that copy
@@ -2759,7 +2771,7 @@ class NonReentrantActivationOffloader:
             return "small"
         # A weight passed into a checkpoint (a chunked loss's lm_head weight): full finetuning only, as frozen
         # weights never reach here (requires_grad False).
-        if not self.offload_params and _is_parameter_backed(x):
+        if not self.offload_params and _is_parameter_backed(x) and not _params_may_be_freed():
             return "param"
         # Expanded views only: a host copy would materialise every repeat. Other views are offloaded, as
         # they may be the last owner of a larger allocation.

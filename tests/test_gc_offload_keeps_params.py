@@ -136,6 +136,18 @@ def test_kill_switch_offloads_parameters(G, monkeypatch):
         assert torch.equal(a, b)
 
 
+def test_distributed_offloads_parameters(G, monkeypatch):
+    """FSDP2 / ZeRO-3 can free a parameter's storage before backward: under torch.distributed it is copied."""
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    reference, _, _ = _run(G, None, False)
+    offloader = _offloader(G)
+    grads, storages, _ = _run(G, offloader, False)
+    assert sum(t.untyped_storage().data_ptr() in storages for t in offloader.copied) == 4
+    assert offloader.stats["kept_param"] == 0
+    for a, b in zip(grads, reference):
+        assert torch.equal(a, b)
+
+
 def test_layer_checkpoint_never_sees_weights(G):
     """The layer path (weights captured by the module, not passed in) saves only the layer input: unchanged."""
     offloader = _offloader(G)
