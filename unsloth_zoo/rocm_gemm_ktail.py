@@ -14,14 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""ROCm gfx12 (RDNA4: R9700, RX 9070 / 9060): LoRA weight gradients without a ragged token-count GEMM.
-
-There a bf16 GEMM whose inner dimension is not a multiple of the GEMM library's K tile can read past its operands at
-the K tail. A LoRA weight gradient contracts over tokens (any count) against a rank-r operand, the shape that hits it:
-garbage or inf LoRA gradients, then a GPU page fault a few steps later (unsloth#22051). Unsloth's fused LoRA kernels
-pad those GEMMs; this does the same for the compiled PEFT LoRA forward (`lora_forward` in compiler.py), which every
-model outside the fused kernels trains through. Same switch: UNSLOTH_ROCM_GEMM_KTAIL_PAD=0 off, =1 on any device.
-"""
+"""Pad the token-count K tail of LoRA weight-grad GEMMs on ROCm gfx12 (bf16 GEMM reads past K tail, unsloth#22051)."""
 
 __all__ = ["KTAIL_DEVICES", "ktail_pad", "lora_ktail_forward", "tokens_mm"]
 
@@ -36,7 +29,7 @@ KTAIL_OFF = _MODE in ("0", "false", "no", "off")
 
 
 def _gfx12_device_indices():
-    """Visible ROCm gfx12 device indices, read once at import: a lazy fill inside a compiled block is a graph break."""
+    """Read once at import: a lazy fill inside a compiled block is a graph break."""
     if KTAIL_OFF or torch.version.hip is None:
         return frozenset()
     try:
@@ -66,9 +59,7 @@ def ktail_pad(x):
 
 
 def tokens_mm(a, b, alpha = 1.0):
-    """alpha * a @ b for a [m, K], b [K, n] contracting over K = tokens: a zero-padded 64-deep tail GEMM plus the
-    64-aligned main GEMM. Branch free on K (traced backward adds no guard on the token count) and no addmm, which
-    torch 2.8 / 2.9 inductor miscompiles with alpha (unsloth#3271)."""
+    """alpha * a @ b over K = tokens; no addmm (torch 2.8/2.9 inductor miscompiles addmm with alpha, unsloth#3271)."""
     K = a.shape[1]
     K0 = K - K % _KTAIL
     tail_a = a.new_zeros((a.shape[0], _KTAIL))
@@ -80,8 +71,6 @@ def tokens_mm(a, b, alpha = 1.0):
 
 
 class _LoRAKTail(torch.autograd.Function):
-    """result + scaling * (x @ A.t()) @ B.t(), as lora_forward computes it, with the token-count GEMMs of the A / B
-    gradients padded. x [T, in], A [r, in], B [out, r], result [T, out]; all in one dtype."""
 
     @staticmethod
     def forward(ctx, result, x, A, B, scaling, no_addmm):
@@ -110,7 +99,6 @@ class _LoRAKTail(torch.autograd.Function):
 
 
 def lora_ktail_forward(result, xd, A, B, scaling, no_addmm = False):
-    """lora_forward's LoRA term with padded weight-gradient GEMMs; xd is dropout(x) in result's dtype."""
     shape = result.shape
     out = _LoRAKTail.apply(result.reshape(-1, shape[-1]), xd.reshape(-1, xd.shape[-1]), A, B, scaling, no_addmm)
     return out.view(shape)

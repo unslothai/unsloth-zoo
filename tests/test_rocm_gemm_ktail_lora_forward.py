@@ -14,11 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""ROCm gfx12: the compiled PEFT lora_forward computes the LoRA A / B weight gradients without a GEMM whose inner
-dimension is a token count that is not a multiple of 64 (unsloth#22051). On CPU with the padding forced through the
-module flag: same forward bits, fp32 gradient parity with the unpadded template and an fp64 oracle, no ragged
-token-count GEMM in the backward, and the gfx12 gate reads gcnArchName."""
-
 import types
 
 import pytest
@@ -29,10 +24,10 @@ from unsloth_zoo import compiler
 
 try:
     from unsloth_zoo import rocm_gemm_ktail as kt
-except ImportError:  # a tree without the padding: the tests below fail on behaviour, not on this import
+except ImportError:  # without the padding, tests fail on behaviour, not on this import
     kt = types.SimpleNamespace()
 
-TOKENS = 2 * 39  # 78: the token count of the faulting R9700 GEMM (16 x 5120, K = 78)
+TOKENS = 2 * 39  # 78: token count of the faulting R9700 GEMM
 IN, OUT, R = 96, 80, 16
 _GEMMS = {"mm", "addmm", "addmm_", "matmul", "bmm"}
 
@@ -59,7 +54,7 @@ def _lora_forward():
 @pytest.fixture
 def force(monkeypatch):
     def set_force(on):
-        # The template imports the flags at exec time: patch the module, then exec a fresh copy.
+        # Flags are read at exec time: patch the module, then exec again.
         monkeypatch.setattr(kt, "KTAIL_FORCE", on, raising = False)
         monkeypatch.setattr(kt, "KTAIL_OFF", not on, raising = False)
         return _lora_forward()
@@ -84,7 +79,7 @@ def _case(dtype, bias, seed = 0, shape = (2, 39)):
 
 def _run(fn, dtype, bias, record = False, **kw):
     lora_A, lora_B, x, W, cot = _case(dtype, bias, **kw)
-    result = x @ W.t()  # the base layer's output, as PEFT passes it
+    result = x @ W.t()
     out = fn(result, lora_A, lora_B, torch.nn.Identity(), x, 0.5)
     params = [x, lora_A.weight, lora_B.weight] + ([lora_B.bias] if bias else [])
     if record:
@@ -101,7 +96,7 @@ def _rel(a, b):
 @pytest.mark.parametrize("bias", [False, True])
 def test_no_token_count_gemm_when_padded(force, bias):
     _, _, plain = _run(force(False), torch.float32, bias, record = True)
-    assert TOKENS in plain, plain  # non-vacuous: unpadded, dA and dB contract over the raw token count
+    assert TOKENS in plain, plain
     _, _, padded = _run(force(True), torch.float32, bias, record = True)
     assert TOKENS not in padded, padded
 
@@ -136,7 +131,7 @@ def test_tokens_mm(K):
 
 
 def test_unpadded_template_unchanged_off_gfx12(force):
-    # Off gfx12 (no devices, not forced) the template takes its original two GEMMs: bit for bit the old result.
+    # Assumes no gfx12 device is visible: KTAIL_DEVICES is not patched here.
     fn = force(False)
     lora_A, lora_B, x, W, _ = _case(torch.float32, False)
     result = x @ W.t()
@@ -210,7 +205,6 @@ def test_padded_path_honours_no_compiled_addmm(force, no_compiled_addmm):
 
     torch._dynamo.reset()
     out = torch.compile(fn, backend = backend)(x @ W.t(), lora_A, lora_B, torch.nn.Identity(), x, 0.5)
-    # The autograd.Function forward is a nested subgraph of autograd_function_apply.
     subs = [m for gm in graphs for m in gm.modules() if isinstance(m, torch.fx.GraphModule)]
     ops = {str(n.target) for m in subs for n in m.graph.nodes if n.op in ("call_function", "call_method")}
     assert any("addmm" in o for o in ops) is (not no_compiled_addmm), ops
@@ -221,7 +215,6 @@ def test_padded_path_honours_no_compiled_addmm(force, no_compiled_addmm):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason = "needs a GPU (ROCm or CUDA)")
 @pytest.mark.parametrize("compiled", [False, True])
 def test_padded_on_gpu_bf16(force, compiled):
-    # Real device GEMMs at a LoRA-sized shape: the padded arm is no further from fp64 than the unpadded one.
     torch.manual_seed(0)
     T, D, r, N = 78, 1024, 16, 2048
     lora_A = torch.nn.Linear(D, r, bias = False, device = "cuda", dtype = torch.bfloat16)
@@ -249,7 +242,6 @@ def test_padded_on_gpu_bf16(force, compiled):
 
 
 def test_padded_backward_outside_autocast(force):
-    # fp32 result + params, forward under bf16 autocast, backward outside it: the padded arm trains like the template.
     torch.manual_seed(0)
     lora_A, lora_B, x, W, cot = _case(torch.float32, True)
     grads = {}
