@@ -500,16 +500,22 @@ def test_install_spills_host_layers_before_packing_them(monkeypatch):
     for name, p in layers.named_parameters():
         p.requires_grad_("lora_" in name)
     monkeypatch.setenv("UNSLOTH_OFFLOAD_HOST_LIMIT", str(_limit_for(base, 2)))
-    ring_at = []
-    real_tier = _disk.DiskTier
+    # The staging ring is allocated only once the pre-spilled originals are gone.
+    order = []
+    real_tier, real_prespill = _disk.DiskTier, BlockSwap._prespill
 
     def tier(*args, **kwargs):
-        ring_at.append(sum(1 for i in state.indices if getattr(layers[i].base.weight, "_unsloth_disk", None)))
+        order.append("ring")
         return real_tier(*args, **kwargs)
+
+    def prespill(self):
+        real_prespill(self)
+        order.append(("prespill", sorted(k for k in self._prespilled if self.blocks[k].disk is not None)))
     monkeypatch.setattr(_disk, "DiskTier", tier)
+    monkeypatch.setattr(BlockSwap, "_prespill", prespill)
     sw = BlockSwap(layers, state.indices, prefetch_depth = 1, placement = "spread")
     assert sw._spill_first and sw._prespilled and sw._prespilled == set(sw._to_spill)
-    assert ring_at == [len(sw._prespilled)]
+    assert order == [("prespill", sorted(sw._prespilled)), "ring"], order
     assert all(sw.blocks[k].disk is not None and sw.blocks[k].tier is sw._disk_tier for k in sw._prespilled)
     credit = sw._host_credit
     assert any(credit[k] for k in sw._prespilled)

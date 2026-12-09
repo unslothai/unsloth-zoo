@@ -1295,6 +1295,8 @@ def test_block_swap_refuses_host_loaded_layers_without_room_to_pack(monkeypatch)
     need = sum(p.numel() * p.element_size() for b in blocks[2:] for p in b.parameters())
     monkeypatch.setattr(_mod, "_host_reserve", lambda total: 0)
     monkeypatch.setitem(sys.modules, "psutil", _fake_psutil(need // 2))
+    # The disk tier would take the overflow instead (tests/test_block_swap_disk.py).
+    monkeypatch.setenv("UNSLOTH_OFFLOAD_DISK", "0")
     with pytest.raises(ValueError, match = "offload_layers asked for 6 layers"):
         BlockSwap(blocks, 6, device = "cuda")
 
