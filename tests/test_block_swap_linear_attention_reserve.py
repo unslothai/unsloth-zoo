@@ -1,5 +1,4 @@
-"""offload_layers = "auto" keeps room for gated delta rule linear attention: the fla kernels' own card memory and one
-layer's chunked states. Dense models and MoE models without linear attention get the reserve they always had."""
+"""offload_layers = "auto" reserves room for gated delta rule linear attention; models without it keep their reserve."""
 
 from types import SimpleNamespace
 
@@ -28,7 +27,6 @@ def _dense():
 
 
 def _moe_full_attention():
-    # gemma-4-26B-A4B-like: sliding + full attention layers, experts, no linear attention.
     return SimpleNamespace(
         hidden_size = 2816,
         vocab_size = 262144,
@@ -43,26 +41,30 @@ def _reserve(config, seq_len = 512, batch = 2, **kw):
     return bs.estimate_training_reserve_bytes(config, seq_len, batch, flash_attention = False, **kw)
 
 
-def test_linear_attention_layers_reserve_the_kernel_memory():
+def test_linear_attention_layers_reserve_the_kernel_memory(monkeypatch):
+    monkeypatch.setattr(bs, "_fla_available", lambda: True)
     with_linear = _reserve(_qwen4_like())
     without = _reserve(_qwen4_like(layer_types = ["full_attention"] * 40))
     assert with_linear - without >= GIB
 
 
-def test_the_chunked_states_grow_with_tokens():
+def test_the_chunked_states_grow_with_tokens(monkeypatch):
     cfg = _qwen4_like()
-    short = bs.linear_attention_reserve_bytes(cfg, 128)
-    long = bs.linear_attention_reserve_bytes(cfg, 128 * 1024)
-    # 2048 chunks x 32 heads x 128 x 128 x fp32, forward and backward.
-    assert long - short == (2048 - 2) * 32 * 128 * 128 * 4 * 2
+    # fla keeps bf16 states plus its own kernel memory; the torch fallback fp32 states only.
+    for fla, elem in ((True, 2), (False, 4)):
+        monkeypatch.setattr(bs, "_fla_available", lambda fla = fla: fla)
+        short = bs.linear_attention_reserve_bytes(cfg, 128)
+        long = bs.linear_attention_reserve_bytes(cfg, 128 * 1024)
+        assert long - short == (2048 - 2) * 32 * 128 * 128 * elem * 2
+        assert short == (GIB if fla else 0) + 2 * 32 * 128 * 128 * elem * 2
 
 
 def test_models_without_linear_attention_keep_their_reserve(monkeypatch):
     configs = [_dense(), _moe_full_attention(), _qwen4_like(linear_num_value_heads = 0)]
     for cfg in configs:
         assert bs.linear_attention_reserve_bytes(cfg, 4096) == 0
+    monkeypatch.setattr(bs, "_fla_available", lambda: True)
     new = [_reserve(cfg, extra_bytes = 123 << 20) for cfg in configs]
-    # The reserve before linear attention was counted: the same formula with the new term taken out.
     monkeypatch.setattr(bs, "linear_attention_reserve_bytes", lambda text, tokens: 0)
     old = [_reserve(cfg, extra_bytes = 123 << 20) for cfg in configs]
     assert new == old

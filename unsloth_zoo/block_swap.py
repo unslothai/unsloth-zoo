@@ -3689,20 +3689,24 @@ def estimate_training_reserve_bytes(config, seq_len, batch_size = 1, extra_bytes
     return int(base + base * fragmentation + int(safety_bytes))
 
 
-# Gated delta rule linear attention (Qwen3-Next / Qwen3.5 / Qwen4 `linear_attention` layers): the fla Triton kernels
-# take card memory outside torch's caching allocator on their first step (local memory for spilled registers and the
-# autotuner's trial launches) and keep it. Qwen4-35B-A3B on an L4 (UD-IQ1_S, LoRA on attention, batch 2): the card's
-# use grew 1002 MiB past torch's reserved peak during the first step against 254 MiB for CUDA's context before it, so
-# 748 MiB came from the kernels; gemma-4-26B-A4B (no linear attention) in the same job: none. Rounded up to 1 GiB.
+# fla's Triton kernels take card memory outside torch's allocator on their first step (spilled registers, autotune
+# trials) and keep it: Qwen4-35B-A3B on an L4 grew 748 MiB past torch's reserved peak, gemma-4-26B-A4B none.
 _LINEAR_ATTENTION_KERNEL_BYTES = 1 << 30
-# fla's chunk size: the forward keeps one fp32 [key, value] state per head per chunk, and backward its gradient.
 _LINEAR_ATTENTION_CHUNK = 64
 
 
+@functools.lru_cache(maxsize = None)
+def _fla_available():
+    try:
+        return importlib.util.find_spec("fla") is not None
+    except (ImportError, ValueError):
+        return False
+
+
 def linear_attention_reserve_bytes(text, tokens):
-    """Card bytes a gated delta rule linear attention layer takes beyond the activations: the kernels' own memory
-    plus one layer's chunked fp32 states and their gradients (checkpointing runs one layer at a time). 0 for a model
-    without `linear_attention` layers."""
+    """Card bytes a gated delta rule `linear_attention` layer needs beyond the activations: one layer's chunked
+    [key, value] states plus their gradients (fla: bf16 plus its kernel memory; transformers' torch fallback: fp32).
+    0 without `linear_attention` layers."""
     types = _config_get(text, "layer_types") or ()
     if isinstance(types, str) or not any(str(t) == "linear_attention" for t in types):
         return 0
@@ -3711,9 +3715,10 @@ def linear_attention_reserve_bytes(text, tokens):
     value_dim = _config_get(text, "linear_value_head_dim") or 0
     if not (heads and key_dim and value_dim):
         return 0
+    fla = _fla_available()
     chunks = -(-max(1, int(tokens)) // _LINEAR_ATTENTION_CHUNK)
-    states = chunks * int(heads) * int(key_dim) * int(value_dim) * 4 * 2
-    return _LINEAR_ATTENTION_KERNEL_BYTES + states
+    states = chunks * int(heads) * int(key_dim) * int(value_dim) * (2 if fla else 4) * 2
+    return (_LINEAR_ATTENTION_KERNEL_BYTES if fla else 0) + states
 
 
 def lora_param_count(layers, r = 16, expert_stacks = True):
