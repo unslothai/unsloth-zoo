@@ -1060,11 +1060,8 @@ def finalize_huggingface_model(
                         )
 
     def _build_rotary(rotary_class, rotary_config):
-        # transformers 5.20 dropped the device argument from the rotary classes, while
-        # 4.57 to 5.18 still take it. Passing it blindly raises a TypeError, the reinit
-        # is skipped and inv_freq stays in the bf16 / fp16 model dtype. Pass device only
-        # when the constructor names it, else build on CPU in fp32 and move. config
-        # stays a keyword: Unsloth's own LlamaRotaryEmbedding takes dim first.
+        # transformers 5.20 dropped device=; passing it raised, skipped the reinit and left
+        # inv_freq in the 16-bit dtype. config stays a keyword: Unsloth's rotary takes dim first.
         try:
             parameters = inspect.signature(rotary_class.__init__).parameters
         except (TypeError, ValueError):
@@ -1076,11 +1073,11 @@ def finalize_huggingface_model(
     def _is_vision_rotary(module_name, rotary):
         if vision_config is None:
             return False
-        # transformers 5.26 renamed the vision rotary_pos_emb to rotary_emb, so the
-        # vision rotary of Qwen2.5-VL / Qwen3-VL / GLM-4V now arrives here as well.
+        # transformers 5.26 renamed the vision rotary_pos_emb to rotary_emb.
         if any(key in module_name for key in ("visual", "vision_tower", "vision_model")):
             return True
-        if "Vision" in rotary.__class__.__name__:
+        # Not bare "Vision": Granite4VisionTextRotaryEmbedding is the text rotary.
+        if "VisionRotary" in rotary.__class__.__name__:
             return True
         current_rotary_config = getattr(rotary, "config", None)
         return current_rotary_config is not None and id(current_rotary_config) in vision_config_ids

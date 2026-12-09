@@ -98,7 +98,7 @@ def test_finalize_keeps_qwen2_5_vl_inv_freq_fp32():
     try:
         from transformers import Qwen2_5_VLConfig, Qwen2_5_VLForConditionalGeneration
     except ImportError:
-        pytest.skip("Qwen2.5-VL not in this transformers")
+        pytest.skip(reason = "Qwen2.5-VL is not in this transformers version")
     config = Qwen2_5_VLConfig(
         text_config = dict(
             hidden_size = 64, intermediate_size = 128, num_hidden_layers = 1,
@@ -146,3 +146,30 @@ def test_finalize_passes_config_by_keyword_to_dim_first_rotary():
     model = _finalize(_Model(), config)
     assert model.model.rotary_emb.inv_freq.dtype == torch.float32
     torch.testing.assert_close(model.model.rotary_emb.inv_freq, reference, rtol = 0, atol = 0)
+
+
+class Granite4VisionTextRotaryEmbedding(_ConfigOnlyRotary):
+    pass
+
+
+class _VisionConfig:
+    hidden_size = 32
+
+
+def test_finalize_keeps_text_rotary_with_vision_in_class_name():
+    # Granite 4 Vision names its text rotary Granite4VisionTextRotaryEmbedding: it
+    # must be rebuilt from the text config, not the vision config.
+    text_config = types.SimpleNamespace(model_type = "granite", head_dim = 16, rope_theta = 10000.0)
+    config = types.SimpleNamespace(text_config = text_config, vision_config = _VisionConfig())
+
+    class _Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = torch.nn.Module()
+            self.model.language_model = torch.nn.Module()
+            self.model.language_model.layers = torch.nn.ModuleList([torch.nn.Linear(4, 4)])
+            self.model.language_model.rotary_emb = Granite4VisionTextRotaryEmbedding(text_config)
+
+    reference = Granite4VisionTextRotaryEmbedding(text_config).inv_freq
+    model = _finalize(_Model(), config)
+    torch.testing.assert_close(model.model.language_model.rotary_emb.inv_freq, reference, rtol = 0, atol = 0)
