@@ -3911,17 +3911,17 @@ def test_cpo_trains_and_evaluates_text_rows_on_a_vision_language_model(monkeypat
 
 
 # Sampler KL: each estimator against the policy itself (no pi_old), pi_old, and rollout log-probs.
-@pytest.mark.parametrize("sampler_kl", [None, "k1", "k3"])
+@pytest.mark.parametrize("sampler_kl,entropy", [(kl, entropy) for kl in (None, "k1", "k3") for entropy in (None, (0.5, 0.05))])  # noqa: E501
 @pytest.mark.parametrize("loss_type", ["grpo", "bnpo", "dr_grpo", "dapo", "cispo", "sapo", "vespo", "luspo", "reinforce"])  # noqa: E501
 @pytest.mark.parametrize("level,beta,with_old,delta", [
     ("token", 0.0, False, None), ("token", 0.04, True, 1.3), ("sequence", 0.04, True, None),
 ])
-def test_grpo_loss_gradient_and_metrics_match_unsloth_cuda(loss_type, level, beta, with_old, delta, sampler_kl):
+def test_grpo_loss_gradient_and_metrics_match_unsloth_cuda(loss_type, level, beta, with_old, delta, sampler_kl, entropy):
     import numpy as np
     import torch
     import mlx.core as mx
-    from unsloth_zoo.rl_replacements import grpo_compute_loss
-    from unsloth_zoo.mlx.grpo import GRPOObjective, _reduce, grpo_metric_names, grpo_stats, grpo_terms
+    from unsloth_zoo.rl_replacements import grpo_compute_loss, grpo_entropy_bonus_weights
+    from unsloth_zoo.mlx.grpo import GRPOObjective, _reduce, entropy_terms, grpo_metric_names, grpo_stats, grpo_terms
 
     gamma_weights = None
     if loss_type == "vespo":  # CUDA Unsloth's VESPO calls TRL >= 1.0's weights
@@ -3949,34 +3949,50 @@ def test_grpo_loss_gradient_and_metrics_match_unsloth_cuda(loss_type, level, bet
     eps_high = 1.1 if loss_type == "cispo" else 0.28  # CISPO caps the ratio itself
     custom = dict(sapo_temperature_pos=0.9, sapo_temperature_neg=1.2, vespo_k_pos=1.5, vespo_lambda_pos=2.5, vespo_k_neg=2.5,  # noqa: E501
                   vespo_lambda_neg=1.5, **(dict(sampler_kl_coef=0.3, sampler_kl_estimator=sampler_kl) if sampler_kl else {}))  # noqa: E501
+    ent, (quantile, entropy_coef) = torch.rand(rows, width, generator=g).requires_grad_(), entropy or (1.0, 0.0)
+    entropy_mask = (ent * mask >= torch.quantile(ent[mask.bool()], 1 - quantile)) & mask.bool() if entropy else None
     leaf = new.clone().requires_grad_()
     loss, length, kl, _, _, cuda_coef, _ = grpo_compute_loss(
         ref, leaf, old if with_old else None, sampling, torch.zeros(rows, width, dtype=torch.long),
         mask, beta, adv, loss_type=loss_type, epsilon_low=0.2, epsilon_high=eps_high, delta=delta,
         importance_sampling_level=level, max_completion_length=8, num_items_in_batch=items,
-        current_gradient_accumulation_steps=k, steps_per_generation=spg, get_gamma_weights=gamma_weights, **custom,
+        current_gradient_accumulation_steps=k, steps_per_generation=spg, get_gamma_weights=gamma_weights, entropy_mask=entropy_mask, **custom,  # noqa: E501
     )
+    loss = loss + (ent * grpo_entropy_bonus_weights(mask, entropy_mask, entropy_coef, dict(loss_type=loss_type, current_gradient_accumulation_steps=k), trl_version="1.18.2")).sum()  # noqa: E501
     loss.backward()
-    objective = GRPOObjective(loss_type, beta, 0.2, eps_high, delta, level, max_completion_length=8, **custom)
+    objective = GRPOObjective(loss_type, beta, 0.2, eps_high, delta, level, max_completion_length=8, top_entropy_quantile=quantile, entropy_coef=entropy_coef, **custom)  # noqa: E501
     as_mx = lambda t: mx.array(t.detach().numpy())  # noqa: E731
     A, M, O, R = as_mx(adv), as_mx(mask), as_mx(old) if with_old else None, as_mx(ref)
-    S = None if sampling is None else as_mx(sampling)
+    S, E = None if sampling is None else as_mx(sampling), as_mx(ent)
+    bonus = lambda entropies: entropy_terms(objective, entropies, M) if entropy else (None, 0.0)  # noqa: E731
 
     def scaled(values):
-        per_token, _, _ = grpo_terms(objective, values, A, M, old=O, ref=R, sampling=S)
-        return _reduce(objective, per_token, M, mx.array([float(spg), items]))
+        per_token, _, _ = grpo_terms(objective, values, A, M, old=O, ref=R, sampling=S, entropy_mask=bonus(E)[0])
+        return _reduce(objective, per_token, M, mx.array([float(spg), items])) + bonus(E)[1]
 
     assert scaled(as_mx(new)).item() == pytest.approx(k * loss.item(), rel=1e-5, abs=1e-7)
     grad = np.array(mx.grad(scaled)(as_mx(new)))
     assert np.abs(leaf.grad.numpy()).max() > 0
     assert np.allclose(grad, k * leaf.grad.numpy(), rtol=1e-4, atol=1e-7)
+    assert not entropy or np.allclose(np.array(mx.grad(lambda e: bonus(e)[1])(E)), k * ent.grad.numpy(), rtol=1e-5, atol=1e-8)  # noqa: E501
     _, mx_kl, coef_1 = grpo_terms(objective, as_mx(new), A, M, old=O, ref=R)
-    stats = np.array(grpo_stats(objective, mx_kl, coef_1, A, M))
+    stats = np.array(grpo_stats(objective, mx_kl, coef_1, A, M, E if entropy else None))
     mean = lambda x: (x.float().mean() if level == "sequence" else (x * mask).sum() / mask.sum()).item()  # noqa: E731
     low, high = (cuda_coef < 0.8) & (adv[:, None] < 0), (cuda_coef > 1.28) & (adv[:, None] > 0)
     expected = {"cispo": [mean((cuda_coef > eps_high) & (adv[:, None] > 0))], "sapo": [], "vespo": [], "reinforce": []}
-    expected = expected.get(loss_type, [mean(low), mean(high), mean(low | high)])
+    expected = expected.get(loss_type, [mean(low), mean(high), mean(low | high)]) + ([(ent * mask).sum().item() / mask.sum().item()] if entropy else [])  # noqa: E501
     assert len(stats) == len(grpo_metric_names(objective)) + 1 and stats == pytest.approx([kl.item(), length.item(), *expected, 1.0], rel=1e-5, abs=1e-7)  # noqa: E501
+
+
+def test_grpo_entropy_mask_takes_torch_quantile():
+    import torch
+    import mlx.core as mx
+    from unsloth_zoo.mlx.grpo_objectives import high_entropy_mask
+    top = lambda e, m, q: ((e * m >= torch.quantile(e[m.bool()], 1 - q)) & m.bool() if m.any() else m.bool()).float().tolist()  # TRL's get_high_entropy_mask  # noqa: E501, E731
+    ent = (torch.rand(3, 4, generator=torch.Generator().manual_seed(0)) * 4).round() / 4  # ties, some at the threshold
+    for n, q in [(n, q) for n in range(13) for q in (0.0, 0.2, 0.5, 0.75, 1.0)]:
+        mask = (torch.arange(12) * 5 % 12 < n).float().reshape(3, 4)  # n tokens, scattered
+        assert high_entropy_mask(mx.array(ent.numpy()), mx.array(mask.numpy()), q).tolist() == top(ent, mask, q)
 
 
 def test_grpo_objective_and_metrics_follow_the_config_and_loss_type():
@@ -3986,10 +4002,10 @@ def test_grpo_objective_and_metrics_follow_the_config_and_loss_type():
     from unsloth_zoo.mlx.trainer import MLXGRPOConfig
 
     fields = dict(sapo_temperature_pos=0.9, sapo_temperature_neg=1.2, vespo_k_pos=1.5, vespo_lambda_pos=2.5,
-                  vespo_k_neg=2.5, vespo_lambda_neg=1.5, unsloth_sampler_kl_coef=0.2, unsloth_sampler_kl_estimator="k3")
+                  vespo_k_neg=2.5, vespo_lambda_neg=1.5, unsloth_sampler_kl_coef=0.2, unsloth_sampler_kl_estimator="k3", top_entropy_quantile=0.5, entropy_coef=0.1)  # noqa: E501
     objective = grpo_objective(MLXGRPOConfig(loss_type="vespo", **fields))
     assert {name: getattr(objective, name.replace("unsloth_", "")) for name in fields} == fields
-    assert grpo_metric_names(objective) == ("kl", "completion_length")
+    assert grpo_metric_names(objective) == ("kl", "completion_length", "entropy")
     cispo = grpo_objective(MLXGRPOConfig(loss_type="cispo"))
     assert grpo_metric_names(cispo) == ("kl", "completion_length", "cispo_clip_ratio")
     report = lambda objective, summed: make_grpo_loss_fn(objective)._unsloth_preference_report(summed)  # noqa: E731
@@ -4023,8 +4039,11 @@ def test_grpo_loss_and_metrics_leave_out_truncated_rows():
     assert loss_fn._unsloth_supervised_tokens((batch, lengths)).item() == 4
     logits = np.array(Model()(batch[:, :-1])) / 0.7
     expected = logits - np.log(np.exp(logits).sum(-1, keepdims=True))
+    assert np.allclose(np.array(completion_logps(Model(), batch, 0.7, True)[1]), -(np.exp(expected) * expected).sum(-1), atol=1e-5)  # noqa: E501
     expected = np.take_along_axis(expected, np.array(batch[:, 1:])[..., None], -1)[..., 0]
     assert np.allclose(np.array(completion_logps(Model(), batch, 0.7)), expected, atol=1e-5)
+    entropic = make_grpo_loss_fn(GRPOObjective("dapo", beta=0.0, temperature=0.7, entropy_coef=0.1))(Model(), batch, lengths, normalizers, advantages, mx.array([1, 1]))  # noqa: E501
+    assert entropic[0].item() == pytest.approx(both[0].item() - 0.1 * entropic[2][-2].item(), abs=1e-6)  # minus coef * metric
 
 
 def _dense_scorer(model, batch, supervised, indices=None, *, logit_sums, differentiated, hidden=None):
@@ -4112,6 +4131,7 @@ def test_grpo_skips_only_micro_steps_without_gradient(monkeypatch, loss_type, it
     assert options == [True, False, False, False, True, False]
     assert all(grpo_layout_options(GRPOObjective(name, 0.0))["skip_zero_advantage"] for name in ("cispo", "sapo", "vespo", "luspo", "reinforce"))  # noqa: E501
     assert not grpo_layout_options(GRPOObjective("dapo", 0.0, sampler_kl_coef=0.1))["skip_zero_advantage"]
+    assert not any(any(grpo_layout_options(GRPOObjective("dapo", 0.0, **entropy)).values()) for entropy in ({"entropy_coef": 0.1}, {"top_entropy_quantile": 0.5}))  # entropies normalize per micro-batch  # noqa: E501
 
 
 def test_grpo_first_passes_leave_old_log_probs_unknown_until_kept(monkeypatch):
@@ -4306,7 +4326,7 @@ def test_grpo_prefix_grouping_gates_layouts_and_models(monkeypatch, capsys):
     monkeypatch.delenv("UNSLOTH_GRPO_PREFIX_GROUPER", raising=False)
     config = lambda **kw: MLXGRPOConfig(**{"loss_type": "dapo", "num_generations": 2, "per_device_train_batch_size": 2, "gradient_accumulation_steps": 2, "prefix_grouper": True, **kw})  # noqa: E501, E731
     assert MLXGRPOConfig(loss_type="dapo").prefix_grouper is False and grpo_prefix_grouping(config()) and grpo_prefix_grouping(config(num_iterations=2))  # noqa: E501
-    refused = [config(loss_type="bnpo"), config(num_generations=4, steps_per_generation=2), config(steps_per_generation=4), config(neftune_noise_alpha=5.0)]  # noqa: E501
+    refused = [config(loss_type="bnpo"), config(num_generations=4, steps_per_generation=2), config(steps_per_generation=4), config(neftune_noise_alpha=5.0), config(entropy_coef=0.1), config(top_entropy_quantile=0.5)]  # noqa: E501
     with pytest.warns(UserWarning, match="prefix_grouper is off"):
         assert not any(grpo_prefix_grouping(c) for c in refused) and not grpo_prefix_grouping(config(), distributed=True)
     assert not grpo_prefix_grouping(config(prefix_grouper=False))
@@ -5143,7 +5163,7 @@ def test_grpo_vision_compile_plans_stable_families_for_verified_arches(monkeypat
     ({"loss_type": "luspo"}, dict(importance_sampling_level="token"), "defined with importance_sampling_level"),
     ({"loss_type": "luspo", "importance_sampling_level": "sequence"}, {}, None),
     ({"loss_type": "luspo", "importance_sampling_level": "sequence", "loss_aggregation": "prompt", "zero_variance_exclude": True}, dict(loss_aggregation="token", zero_variance_exclude=False), "does not support loss_type='luspo'"),  # noqa: E501
-    ({"top_entropy_quantile": 0.5}, {}, "top_entropy_quantile < 1 is ignored"),
+    ({"top_entropy_quantile": 0.5}, {}, None),
     ({"loss_type": "vespo", "rollout_logprobs_as_old": True}, dict(rollout_logprobs_as_old=False), "off for loss_type='vespo'"),  # noqa: E501
     ({"loss_type": "cispo", "epsilon_high": 5.0, "rollout_logprobs_as_old": True}, dict(rollout_logprobs_as_old=True), None),  # noqa: E501
 ])

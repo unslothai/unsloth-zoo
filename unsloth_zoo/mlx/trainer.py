@@ -1775,6 +1775,7 @@ class MLXTrainingConfig:
             "vespo_lambda_neg",
             "unsloth_sampler_kl_coef",
             "unsloth_sampler_kl_estimator",
+            "entropy_coef",
             "cpo_alpha",
             "simpo_gamma",
             "alpha",
@@ -1946,6 +1947,7 @@ class MLXGRPOConfig(MLXTrainingConfig):
     ref_model_sync_steps: int = field(default=512, kw_only=True)
     disable_dropout: bool = field(default=False, kw_only=True)
     top_entropy_quantile: float = field(default=1.0, kw_only=True)
+    entropy_coef: float = field(default=0.0, kw_only=True)
     log_completions: bool = field(default=False, kw_only=True)
     num_completions_to_print: int | None = field(default=None, kw_only=True)
     use_vllm: bool = field(default=False, kw_only=True)

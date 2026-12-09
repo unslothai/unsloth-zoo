@@ -26,6 +26,7 @@ GRPO_LOSS_TYPES = (*CLIPPED_LOSS_TYPES, "cispo", "sapo", "vespo", "reinforce")
 # Normalized like dapo: by the generation's completion tokens.
 TOKEN_NORMALIZED_LOSS_TYPES = ("dapo", "cispo", "vespo")
 CLIP_METRICS = ("clip_ratio/low_mean", "clip_ratio/high_mean", "clip_ratio/region_mean")
+_FP32_MIN = -3.4028234663852886e38
 
 
 def _scalar(value):
@@ -83,6 +84,39 @@ def sampler_kl(objective, new, sampler, mask):
     log_ratio = clamp(new - mx.where(valid, sampler, mx.stop_gradient(new)), -20.0, 20.0)
     kl = mx.expm1(log_ratio) - log_ratio if objective.sampler_kl_estimator == "k3" else -log_ratio
     return mx.where(valid, kl, _scalar(0.0))
+
+
+def token_entropies(logits):
+    """Entropy of softmax(logits) via torch's max-shifted log_softmax, log p clamped to the fp32 minimum as on CUDA."""
+    shifted = logits - mx.stop_gradient(mx.max(logits, axis=-1, keepdims=True))
+    log_p = mx.maximum(shifted - mx.log(mx.exp(shifted).sum(axis=-1, keepdims=True)), _scalar(_FP32_MIN))
+    return -(mx.exp(log_p) * log_p).sum(-1)
+
+
+def high_entropy_mask(entropies, mask, quantile):
+    """TRL's get_high_entropy_mask, with torch.quantile's linear interpolation, over the masked tokens sorted first."""
+    valid = mask.reshape(-1) > 0
+    ordered = mx.sort(mx.where(valid, entropies.reshape(-1), _scalar(math.inf)))
+    rank = _scalar(1.0 - quantile) * (valid.sum() - 1).astype(mx.float32)
+    below = mx.maximum(rank.astype(mx.int32), 0)
+    above = mx.clip(mx.ceil(rank).astype(mx.int32), 0, ordered.shape[0] - 1)
+    low, high, weight = ordered[below], ordered[above], rank - below.astype(mx.float32)
+    threshold = mx.where(weight < 0.5, low + weight * (high - low), high - (high - low) * (1 - weight))
+    return ((entropies * mask >= threshold) & (mask > 0)).astype(mx.float32)
+
+
+def entropy_terms(objective, entropies, mask, weights=None):
+    """(policy-term mask or None, bonus) over rows of nonzero sample weight; the bonus is TRL >= 1.10's -entropy_coef
+    times the mean entropy of the tokens the policy term acts on, k times CUDA Unsloth's micro-step bonus."""
+    if weights is not None:
+        mask = mask * (weights > 0)[:, None]
+    entropy_mask = None
+    if objective.top_entropy_quantile < 1.0:
+        entropy_mask = high_entropy_mask(mx.stop_gradient(entropies), mask, objective.top_entropy_quantile)
+        mask = mask * entropy_mask
+    if objective.entropy_coef == 0.0:
+        return entropy_mask, _scalar(0.0)
+    return entropy_mask, -objective.entropy_coef * (entropies * mask).sum() / mx.maximum(mask.sum(), _scalar(1.0))
 
 
 def reduce_policy_loss(objective, masked, mask, normalizers):

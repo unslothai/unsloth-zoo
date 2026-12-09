@@ -35,8 +35,8 @@ from mlx.utils import tree_flatten
 from . import generate as generate_module
 from .generate import GenerationDefaults, GenerationRequest, SamplingParams
 from .grpo_objectives import (
-    CLIP_METRICS, GRPO_LOSS_TYPES, TOKEN_NORMALIZED_LOSS_TYPES, clamp, loss_metric_names, loss_metric_values,
-    policy_term, reduce_policy_loss, sampler_kl,
+    CLIP_METRICS, GRPO_LOSS_TYPES, TOKEN_NORMALIZED_LOSS_TYPES, clamp, entropy_terms, loss_metric_names,
+    loss_metric_values, policy_term, reduce_policy_loss, sampler_kl, token_entropies,
 )
 from .preference import (
     PromptVideo, _VLM_TOKEN_SPAN_KEYS, _chat_template, _make_preference_cce_scorer, _media_inputs, _preference_ids,
@@ -103,6 +103,12 @@ class GRPOObjective:
     vespo_lambda_neg: float = 2.0
     sampler_kl_coef: float = 0.0
     sampler_kl_estimator: str = "k1"
+    top_entropy_quantile: float = 1.0
+    entropy_coef: float = 0.0
+
+    @property
+    def scores_entropy(self):
+        return self.top_entropy_quantile < 1.0 or self.entropy_coef != 0.0
 
     def __post_init__(self):
         if self.loss_type not in GRPO_LOSS_TYPES:
@@ -125,6 +131,10 @@ class GRPOObjective:
         if not 0.0 <= self.sampler_kl_coef < math.inf:
             raise ValueError(
                 f"Unsloth MLX GRPO: unsloth_sampler_kl_coef must be a finite float >= 0, not {self.sampler_kl_coef!r}."
+            )
+        if not 0.0 <= self.top_entropy_quantile <= 1.0:
+            raise ValueError(
+                f"Unsloth MLX GRPO: top_entropy_quantile must be in [0, 1], not {self.top_entropy_quantile!r}."
             )
 
 
@@ -280,15 +290,19 @@ def scalerl_sample_weights(rewards, num_generations, lengths, exclude, prompt_le
     return weights.astype(np.float32), float(1.0 - keep.mean())
 
 
-def completion_logps(model, batch, temperature):
-    """Per-token log probabilities of the batch's ids after the first, on logits divided by the sampling temperature as TRL scores them."""
+def completion_logps(model, batch, temperature, entropy=None):
+    """Per-token log probabilities of the batch's ids after the first, on logits divided by the sampling temperature as TRL scores them;
+    entropy True / False also returns the token entropies, with / without a gradient."""
     logits = _preference_logits(model, batch).astype(mx.float32)
     if temperature != 1.0:
         logits = logits / temperature
     targets = _preference_ids(batch)[:, 1:]
     # An image placeholder may lie outside the head (Mllama's) or be negative (Phi-3 Vision); none is scored.
     targets = mx.where((targets >= 0) & (targets < logits.shape[-1]), targets, 0)
-    return -nn.losses.cross_entropy(logits, targets, reduction="none").reshape(targets.shape)
+    logps = -nn.losses.cross_entropy(logits, targets, reduction="none").reshape(targets.shape)
+    if entropy is None:
+        return logps
+    return logps, token_entropies(logits if entropy else mx.stop_gradient(logits))
 
 
 def _shared_prefix_hidden(model, batch, prefix):
@@ -315,12 +329,14 @@ def _shared_prefix_hidden(model, batch, prefix):
     return mx.concatenate([mx.zeros((ids.shape[0], shared, hidden.shape[-1]), hidden.dtype), hidden], axis=1)
 
 
-def grpo_logps(temperature, scorer=None, *, differentiated):
+def grpo_logps(temperature, scorer=None, *, differentiated, entropy=None):
     """(model, batch, lengths, indices=None, prefix=None) -> log-probs: the logits path, or scorer's runtime CCE with its
     own temperature over the flat positions in indices, through the shared prompt prefix; zero outside the response;
     differentiated=False keeps the scorer on its loss-only kernel."""
     if scorer is None:
-        return lambda model, batch, _lengths, _indices=None, _prefix=None: completion_logps(model, batch, temperature)
+        return lambda model, batch, _lengths, _indices=None, _prefix=None: completion_logps(
+            model, batch, temperature, entropy,
+        )
 
     def logps(model, batch, lengths, indices=None, prefix=None):
         supervised = _response_mask(_preference_ids(batch)[:, 1:], lengths) > 0
@@ -389,7 +405,7 @@ def _masked_mean(values, mask):
     return (values * mask).sum() / mx.maximum(mask.sum(), mx.array(1.0))
 
 
-def grpo_terms(objective, new, advantages, mask, *, old=None, ref=None, sampling=None):
+def grpo_terms(objective, new, advantages, mask, *, old=None, ref=None, sampling=None, entropy_mask=None):
     """Unsloth's ``grpo_compute_loss`` per-token loss, KL and importance weight; sampling holds the sampler's own
     log-probs when the rollout engine reported them."""
     keep = mask > 0
@@ -405,6 +421,8 @@ def grpo_terms(objective, new, advantages, mask, *, old=None, ref=None, sampling
         log_ratio = ((log_ratio * mask).sum(-1) / mx.maximum(mask.sum(-1), mx.array(1.0)))[:, None]
     coef_1 = mx.exp(log_ratio)
     per_token = policy_term(objective, new, coef_1, token_log_ratio, advantages, mask)
+    if entropy_mask is not None:
+        per_token = per_token * entropy_mask
     if objective.beta != 0.0:
         log_ratio = mx.clip(ref - new, -20.0, 20.0)
         kl = clamp(mx.expm1(log_ratio) - log_ratio, -10.0, 10.0)
@@ -428,7 +446,7 @@ def _reduce(objective, per_token, mask, normalizers, weights=None):
     return reduce_policy_loss(objective, masked, mask, normalizers)
 
 
-def grpo_stats(objective, kl, coef_1, advantages, mask):
+def grpo_stats(objective, kl, coef_1, advantages, mask, entropies=None):
     """Metric values over the loss's own mask: a truncated row TRL masked counts no tokens."""
     rows = mask.sum(-1)
     if kl.shape[1] == 1:
@@ -440,13 +458,14 @@ def grpo_stats(objective, kl, coef_1, advantages, mask):
         mean_kl,
         rows.mean(),
         *loss_metric_values(objective, coef_1, advantages[:, None], mask, _masked_mean),
+        *(() if entropies is None else ((entropies * mask).sum() / mx.maximum(mask.sum(), mx.array(1.0)),)),
         mx.array(1.0, mx.float32),
     ]
     return mx.stop_gradient(mx.stack([value.astype(mx.float32) for value in values]))
 
 
 def grpo_metric_names(objective):
-    return (*GRPO_BASE_METRICS, *loss_metric_names(objective))
+    return (*GRPO_BASE_METRICS, *loss_metric_names(objective), *(("entropy",) if objective.scores_entropy else ()))
 
 
 def grpo_metric_values(summed, names=GRPO_LOSS_METRICS):
@@ -461,17 +480,24 @@ def grpo_metric_values(summed, names=GRPO_LOSS_METRICS):
 
 def make_grpo_loss_fn(objective, *, scorer=None, report_logps=False, differentiated=True):
     """GRPO loss over a micro-batch (tokens, lengths, normalizers, advantages, kept, old_logps or (them, whether they are known), ref_logps, cce_indices, sample weights, shared prompt ids); kept zeroes rows TRL masks as truncated; report_logps pairs the stats with the per-token log-probs."""
-    logps = grpo_logps(objective.temperature, scorer, differentiated=differentiated)
+    entropy = (objective.entropy_coef != 0.0) if objective.scores_entropy else None
+    scorer = None if entropy is not None else scorer  # entropies need the full logits
+    logps = grpo_logps(objective.temperature, scorer, differentiated=differentiated, entropy=entropy)
 
     def loss_fn(
         model, batch, lengths, normalizers, advantages, kept, old=None, ref=None, cce_indices=None, weights=None,
         prefix=None,
     ):
-        new = logps(model, batch, lengths, cce_indices, prefix)
+        new, entropies = logps(model, batch, lengths, cce_indices, prefix), None
+        if entropy is not None:
+            new, entropies = new
         mask = _response_mask(_preference_ids(batch)[:, 1:], lengths) * kept[:, None].astype(mx.float32)
-        per_token, kl, coef_1 = grpo_terms(objective, new, advantages, mask, old=old, ref=ref)
-        loss = _reduce(objective, per_token, mask, normalizers, weights)
-        stats = grpo_stats(objective, kl, coef_1, advantages, mask)
+        entropy_mask, bonus = (None, 0.0) if entropies is None else entropy_terms(objective, entropies, mask, weights)
+        per_token, kl, coef_1 = grpo_terms(
+            objective, new, advantages, mask, old=old, ref=ref, entropy_mask=entropy_mask,
+        )
+        loss = _reduce(objective, per_token, mask, normalizers, weights) + bonus
+        stats = grpo_stats(objective, kl, coef_1, advantages, mask, entropies)
         return loss, mx.array(1, dtype=mx.int32), (stats, mx.stop_gradient(new)) if report_logps else stats
 
     names = grpo_metric_names(objective)
@@ -1850,6 +1876,7 @@ def grpo_objective(config):
         **{name: float(getattr(config, name)) for name in _SAPO_VESPO_FIELDS},
         sampler_kl_coef=float(config.unsloth_sampler_kl_coef or 0.0),
         sampler_kl_estimator=config.unsloth_sampler_kl_estimator or "k1",
+        top_entropy_quantile=float(config.top_entropy_quantile), entropy_coef=float(config.entropy_coef or 0.0),
     )
 
 
@@ -1860,13 +1887,12 @@ _SAPO_VESPO_FIELDS = (
 
 
 def grpo_layout_options(objective, *, distributed=False):
-    """Layouts keeping the window gradient: bnpo normalizes per micro-batch, so it is not regrouped; a zero-advantage row
-    has no gradient only without a KL term, and a micro-step of such rows has loss 0 under every other normalizer."""
+    """Layouts keeping the window gradient: bnpo and entropies normalize per micro-batch, so are not regrouped; a
+    zero-advantage row has no gradient only without a KL term, and a micro-step of such rows has loss 0 otherwise."""
+    regroup = objective.loss_type != "bnpo" and not objective.scores_entropy
     return {
-        "group_by_length": objective.loss_type != "bnpo",
-        "skip_zero_advantage": (
-            not distributed and objective.beta == 0 and objective.sampler_kl_coef == 0 and objective.loss_type != "bnpo"
-        ),
+        "group_by_length": regroup,
+        "skip_zero_advantage": not distributed and objective.beta == 0 and objective.sampler_kl_coef == 0 and regroup,
     }
 
 
@@ -1879,6 +1905,7 @@ def grpo_prefix_grouping(config, *, distributed=False, model=None, announced=Non
     batch_size, size = config.per_device_train_batch_size, config.num_generations
     checks = (
         (config.loss_type == "bnpo", "loss_type='bnpo' normalizes each micro-batch by its own tokens"),
+        (config.top_entropy_quantile < 1 or config.entropy_coef, "entropies are scored on the full logits"),
         (batch_size % size, f"per_device_train_batch_size={batch_size} holds no whole groups of num_generations={size}"),
         (config.gradient_accumulation_steps % config.steps_per_generation,
          f"a generation's {config.steps_per_generation} micro-steps span several optimizer steps"),
@@ -2232,11 +2259,6 @@ def resolve_grpo_config(config):
         raise ValueError(
             "Unsloth MLX GRPO: num_generations must be at least 2, since advantages "
             "compare completions within a group."
-        )
-    if config.top_entropy_quantile < 1:
-        warnings.warn(
-            "Unsloth MLX GRPO: top_entropy_quantile < 1 is ignored, as on CUDA Unsloth.",
-            stacklevel=3,
         )
     _resolve_scalerl_options(config)
     _resolve_prefix_grouper(config)
