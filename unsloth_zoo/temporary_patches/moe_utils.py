@@ -3021,11 +3021,28 @@ def _moe_uses_new_packed_expert_weights(module) -> bool:
     return False
 
 
+def forward_moe_backend_post_expert_norm(self, backend, hidden_states, top_k_index, top_k_weights):
+    """Post-norm route: the expert-output norm precedes the routing weights, so the backend runs unit-weight rows."""
+    # This Unsloth Zoo code section is licensed under AGPL3
+    num_tokens, top_k = top_k_index.shape
+    rows = hidden_states.repeat_interleave(top_k, dim = 0) if top_k != 1 else hidden_states
+    expert_ids = top_k_index.reshape(-1)
+    unit_weights = torch.ones_like(top_k_weights).reshape(-1, 1)
+    proj_out = backend(self, rows, expert_ids.unsqueeze(-1), unit_weights, _expert_rows = True)
+    # transformers 5.26+ call the class's _apply_post_expert_norm; earlier releases call its post_expert_norm module.
+    apply_norm = getattr(self, "_apply_post_expert_norm", None)
+    proj_out = apply_norm(proj_out, expert_ids) if apply_norm is not None else self.post_expert_norm(proj_out)
+    # fp32 routing weights promote the product, as in transformers' own weighted sum.
+    weighted = proj_out.view(num_tokens, top_k, -1) * top_k_weights.unsqueeze(-1)
+    return weighted.sum(dim = 1).to(hidden_states.dtype)
+
+
 def forward_moe_backend(
     self,
     hidden_states: torch.Tensor,
     top_k_index: torch.Tensor,
     top_k_weights: torch.Tensor,
+    _expert_rows: bool = False,
 ) -> torch.Tensor:
     """Dispatch MoE forward to the selected backend (keeps model-specific patches minimal)."""
     # This Unsloth Zoo code section is licensed under AGPL3
@@ -3038,13 +3055,20 @@ def forward_moe_backend(
     # Under Unsloth gradient checkpointing the backward replay takes the routing the first
     # (no-grad) pass used: the two passes run differently compiled graphs that can round a
     # router input across a top-k boundary.
-    moe_checkpoint_routing = None
-    try:
-        from unsloth_zoo.gradient_checkpointing import moe_checkpoint_routing
-    except ImportError:
-        pass
-    if moe_checkpoint_routing is not None:
-        top_k_index, top_k_weights = moe_checkpoint_routing(self, top_k_index, top_k_weights)
+    # _expert_rows: the per-(token, expert) rows of forward_moe_backend_post_expert_norm, routed already.
+    if not _expert_rows:
+        moe_checkpoint_routing = None
+        try:
+            from unsloth_zoo.gradient_checkpointing import moe_checkpoint_routing
+        except ImportError:
+            pass
+        if moe_checkpoint_routing is not None:
+            top_k_index, top_k_weights = moe_checkpoint_routing(self, top_k_index, top_k_weights)
+        if getattr(self, "has_post_expert_norm", False):
+            from unsloth_zoo.temporary_patches.moe_utils import forward_moe_backend_post_expert_norm
+            return forward_moe_backend_post_expert_norm(
+                self, forward_moe_backend, hidden_states, top_k_index, top_k_weights
+            )
 
     # Absolute import as above: the copy in the compiled module has no module globals.
     from unsloth_zoo.temporary_patches.moe_utils import _moe_uses_new_packed_expert_weights
