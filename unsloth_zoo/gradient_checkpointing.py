@@ -2552,7 +2552,7 @@ def _new_offload_stats():
     stats = {"pinned": 0, "pageable": 0, "kept": 0, "prefetched": 0, "prefetch_hits": 0, "forwards": 0,
              "offloaded": 0, "offloaded_bytes": 0, "restored": 0, "restored_bytes": 0, "prefetched_bytes": 0,
              "shared": 0, "shared_bytes": 0}
-    for reason in ("small", "expanded", "unified"):
+    for reason in ("small", "expanded", "unified", "param"):
         stats["kept_" + reason] = 0
         stats["kept_" + reason + "_bytes"] = 0
     return stats
@@ -2571,6 +2571,32 @@ def _offload_share_enabled():
     """UNSLOTH_GC_OFFLOAD_SHARE=0: copy every saved tensor to the host, also one an earlier checkpoint of the same
     forward already copied."""
     return os.environ.get("UNSLOTH_GC_OFFLOAD_SHARE", "1").strip().lower() not in ("0", "false", "no", "off")
+pass
+
+
+def _offload_params_enabled():
+    """UNSLOTH_GC_OFFLOAD_PARAMS=1: also copy parameters (and views of them) a checkpoint saves to the host."""
+    return os.environ.get("UNSLOTH_GC_OFFLOAD_PARAMS", "0").strip().lower() in ("1", "true", "yes", "on")
+pass
+
+
+def _is_parameter_backed(x):
+    """x is a parameter or a view of one (weight.t(), a row slice): its owner keeps the bytes alive on the device,
+    so a host copy frees nothing."""
+    if isinstance(x, torch.nn.Parameter): return True
+    base = getattr(x, "_base", None)
+    return base is not None and isinstance(base, torch.nn.Parameter)
+pass
+
+
+def _params_may_be_freed():
+    """FSDP2 reshard() and ZeRO-3 free a parameter's storage between forward and backward, so a saved reference
+    could reach the recompute empty: under torch.distributed parameters are copied as before."""
+    dist = getattr(torch, "distributed", None)
+    try:
+        return dist is not None and dist.is_available() and dist.is_initialized()
+    except Exception:
+        return True
 pass
 
 
@@ -2623,7 +2649,7 @@ class _OffloadedActivation:
     """One saved activation: a host copy (`copied` marks the D2H), or still a device tensor."""
     __slots__ = ("device", "host", "copied", "device_tensor", "ready", "ready_stream", "index", "pinned_bytes",
                  "unpacked", "group", "keepalive", "order", "nbytes", "version", "version_error", "shares",
-                 "shareable", "__weakref__")
+                 "shareable", "resident", "visited", "__weakref__")
 
     def __init__(self, device, index, order = None):
         self.order         = order
@@ -2643,6 +2669,8 @@ class _OffloadedActivation:
         self.version_error = None  # set if it was modified in place before its deferred host copy
         self.shares        = None  # the record whose host copy this one reads (kept alive with its pinned block)
         self.shareable     = True  # False for a parameter: its host copy is never reused
+        self.resident      = False # a parameter kept on the device: ordered like the rest, never copied
+        self.visited       = False # resident: the prefetch a copied one would have had was already queued
 
     def __del__(self):
         try:
@@ -2669,7 +2697,10 @@ class NonReentrantActivationOffloader:
     recomputes. Costs up to one more layer's checkpoint inputs of VRAM each way.
 
     Saved tensors under UNSLOTH_GC_OFFLOAD_MIN_BYTES (default 0, off) and expanded views stay on
-    the device. Prefetch and keep-last stay inside the forward a record belongs to.
+    the device. Prefetch and keep-last stay inside the forward a record belongs to. Parameters and views of them
+    (a weight passed into a checkpointed loss chunk) stay too, since their module keeps them on the device anyway
+    (UNSLOTH_GC_OFFLOAD_PARAMS=1 copies them; so does an initialized torch.distributed, where FSDP2 / ZeRO-3 may
+    free them before backward).
 
     A tensor several checkpoints of one forward save (cross-attention states, encoder outputs, a KV
     shared by later layers) is copied to the host once; the later records read that copy
@@ -2693,6 +2724,7 @@ class NonReentrantActivationOffloader:
         except ValueError:
             self.max_inflight = default_inflight
         self.min_bytes = _env_nonnegative_int("UNSLOTH_GC_OFFLOAD_MIN_BYTES", GC_OFFLOAD_MIN_BYTES)
+        self.offload_params = _offload_params_enabled()
         # Device indices on unified memory: their saved inputs stay put (see _keep_on_device_indices).
         self.keep_on_device = _keep_on_device_indices()
         self.inflight = {}
@@ -2744,9 +2776,13 @@ class NonReentrantActivationOffloader:
         try:
             storage_bytes = x.untyped_storage().nbytes()
         except Exception:
-            return None
-        if storage_bytes < nbytes:
+            storage_bytes = None
+        if storage_bytes is not None and storage_bytes < nbytes:
             return "expanded"
+        # A weight passed into a checkpoint (a chunked loss's lm_head weight): full finetuning only, as frozen
+        # weights never reach here (requires_grad False).
+        if not self.offload_params and _is_parameter_backed(x) and not _params_may_be_freed():
+            return "param"
         return None
     pass
 
@@ -2928,12 +2964,15 @@ class NonReentrantActivationOffloader:
             return x.device, x.to("cpu", non_blocking = True)
         nbytes = x.numel() * x.element_size()
         reason = self._keep_reason(x, nbytes)
-        if reason is not None:
+        # A parameter kept on the device still gets the record a copied one did, so keep-last eviction, prefetch,
+        # and the end of a forward see the same order; the record just never goes to the host.
+        resident = reason == "param" and self._streamable(x)
+        if reason is not None and not resident:
             self._keep(reason, nbytes)
             # Detached: an op that saves its own output would otherwise hold itself through its grad_fn.
             x = x.detach()
             return None, x, _saved_version(x)
-        if not self._streamable(x):
+        if not resident and not self._streamable(x):
             self._count_offload(nbytes)
             # The third item marks an eager copy, so unpack counts its restore.
             return x.device, x.to("cpu", non_blocking = True), nbytes
@@ -2945,28 +2984,42 @@ class NonReentrantActivationOffloader:
         record.shareable = not isinstance(x, torch.nn.Parameter)
         order.append(weakref.ref(record))
         x = x.detach()
-        if self.stream_mode and self.keep_last > 0:
+        if resident:
+            self._keep("param", nbytes)
+            record.resident = True
+            record.device_tensor = x
+            record.version = _saved_version(x)
+            if self.stream_mode and self.keep_last > 0: self._evict_keep_last(order, record.index)
+        elif self.stream_mode and self.keep_last > 0:
             record.device_tensor = x
             record.version = _saved_version(x)
             self.stats["kept"] += 1
-            if record.index >= self.keep_last:
-                older = order[record.index - self.keep_last]()
-                if older is not None and older.host is None and older.device_tensor is not None:
-                    # Copied now, not at its own pack: a change made in between is raised at unpack.
-                    older.version_error = _saved_version_error(older.device_tensor, older.version)
-                    older.version = None
-                    self._to_host(older, older.device_tensor)
-                    older.device_tensor = None
-                    self.stats["kept"] -= 1
+            self._evict_keep_last(order, record.index)
         else:
             self._to_host(record, x)
         return record
+    pass
+
+    def _evict_keep_last(self, order, index):
+        """Copy the record keep_last places before `index` to the host if it is still on the device."""
+        if index < self.keep_last: return
+        older = order[index - self.keep_last]()
+        if older is not None and not older.resident and older.host is None and older.device_tensor is not None:
+            # Copied now, not at its own pack: a change made in between is raised at unpack.
+            older.version_error = _saved_version_error(older.device_tensor, older.version)
+            older.version = None
+            self._to_host(older, older.device_tensor)
+            older.device_tensor = None
+            self.stats["kept"] -= 1
     pass
 
     def _prefetch(self, index, order = None):
         if order is None: order = self.order
         if index < 0 or index >= len(order): return
         record = order[index]()
+        if record is not None and record.resident:
+            record.visited = True
+            return
         # A checkpoint with several saved inputs unpacks them in order, so index - 1 can be an
         # input of the same checkpoint that was already handed out: reloading it duplicates it.
         if record is None or record.unpacked or record.host is None or record.device_tensor is not None: return
@@ -2991,6 +3044,10 @@ class NonReentrantActivationOffloader:
         self.stats["prefetched_bytes"] += record.nbytes
     pass
 
+    def _in_keep_last(self, record, order):
+        return self.stream_mode and self.keep_last > 0 and record.index >= len(order) - self.keep_last
+    pass
+
     def _prefetch_target(self, index, group, order = None):
         """The newest record before `index` still to be reloaded. A checkpoint with several saved
         inputs unpacks them back to back: skipping its own handed out inputs and the ones already
@@ -3007,6 +3064,12 @@ class NonReentrantActivationOffloader:
                 record.group == group and not record.unpacked and index != start
             )):
                 return -1
+            # A resident parameter outside the keep-last window is where a copied one would wait on the host: the
+            # first walk reaching it stops there (its reload would have been the one queued), later ones go past.
+            if record is not None and record.resident and not (
+                record.unpacked or record.visited or self._in_keep_last(record, order)
+            ):
+                break
             if record is None or not (record.unpacked or record.device_tensor is not None): break
             index -= 1
         return index
@@ -3114,7 +3177,7 @@ def get_activation_offload_stats(reset = False):
     """
     All Unsloth Zoo code licensed under LGPLv3
     Counters summed over every live non-reentrant offloader: tensors and bytes offloaded / restored, prefetches
-    and their hits, and what stayed on the device and why (kept_small, kept_expanded).
+    and their hits, and what stayed on the device and why (kept_small, kept_expanded, kept_param).
     "forwards": owned = every model forward, unowned = once per inferred forward.
     `reset = True` zeroes them after reading.
     """
