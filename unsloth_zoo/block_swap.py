@@ -1849,7 +1849,11 @@ class BlockSwap:
                 # taken out of free RAM would be counted twice.
                 if not self._compress and self._disk_decoders and _host_codec_with_disk():
                     self._compress_beside_disk(fit_with)
+                # The recheck counted these blocks' originals as freed: free them before the ring takes its RAM.
+                self._prespill()
                 self._disk_tier = _disk().DiskTier(self._largest_disk_block(), slots = 2)
+                for k in self._prespilled:
+                    self.blocks[k].tier = self._disk_tier
             self._pack()
             # After packing freed the originals, so setup never holds both on the card.
             for b in self.blocks:
@@ -2243,17 +2247,6 @@ class BlockSwap:
             self._release(b)
             # Not published: the host walk counts VRAM-tier blocks as zero bytes and assumes every block through
             # the published index is packed, which host blocks before it are not yet.
-        if getattr(self, "_spill_first", False):
-            # Host RAM refused the install: the planned disk blocks free their host originals before packing.
-            self._prespilled = set()
-            for k in sorted(self._to_spill):
-                if self._to_disk(k, self.blocks[k], publish = False):
-                    self._prespilled.add(k)
-            # Published once spilled: per block, a later block's pending would hide the kept blocks still to come.
-            if any(self._host_credit[k] for k in self._prespilled if k < len(self._host_credit)):
-                _trim_host_heap()
-            if getattr(self, "_host_own", None) is not None and getattr(self, "_host_walk", None) is not None:
-                _publish_host_pending(self._host_walk.pending(-1))
         # Block by block, releasing each original as soon as it is packed: never two host copies of the tail.
         if self._pack_registered():
             return
@@ -2357,6 +2350,20 @@ class BlockSwap:
             except Exception:
                 _PINNED_MEMORY_AVAILABLE = False
         return True
+
+    def _prespill(self):
+        """Host RAM refused the install: the planned disk blocks free their host originals before anything else."""
+        self._prespilled = set()
+        if not getattr(self, "_spill_first", False):
+            return
+        for k in sorted(self._to_spill):
+            if self._to_disk(k, self.blocks[k], publish = False):
+                self._prespilled.add(k)
+        # Published once spilled: per block, a later block's pending would hide the kept blocks still to come.
+        if any(self._host_credit[k] for k in self._prespilled if k < len(self._host_credit)):
+            _trim_host_heap()
+        if getattr(self, "_host_own", None) is not None and getattr(self, "_host_walk", None) is not None:
+            _publish_host_pending(self._host_walk.pending(-1))
 
     def _to_disk(self, k, b, publish = True):
         """Packing step of a disk-tier block: spill it unless spilled at load, then release it."""
