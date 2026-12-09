@@ -14,6 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+import contextlib
 import importlib
 import importlib.util
 import os
@@ -271,18 +272,21 @@ def test_fusable_declines_under_modes_transforms_and_views():
     x = torch.randn(4, 64, device = "cuda")
     t = torch.randn(4, 64, device = "cuda")
     assert soft_ce._fusable(x, t)
+    seen = []
+    # Plain user modes keep the kernel, so forward and checkpoint recompute pick the same backend.
     with _PassDispatch():
-        assert not soft_ce._fusable(x, t)
+        assert soft_ce._fusable(x, t)
     with _PassFunction():
-        assert not soft_ce._fusable(x, t)
+        assert soft_ce._fusable(x, t)
+    from torch.fx.experimental.proxy_tensor import make_fx
+    make_fx(lambda a: seen.append(soft_ce._fusable(x, t)) or a * 1)(torch.zeros(2, device = "cuda"))
     assert not soft_ce._fusable(x.as_subclass(_Sub), t)
     assert not soft_ce._fusable(x, t.as_subclass(_Sub))
     assert not soft_ce._fusable(torch._neg_view(x), t)
     assert not soft_ce._fusable(x, torch._neg_view(t))
-    seen = []
     torch.func.vmap(lambda a: seen.append(soft_ce._fusable(x, t)) or a)(torch.zeros(2))
     torch.jit.trace(lambda a: seen.append(soft_ce._fusable(x, t)) or a * 1, torch.zeros(2), check_trace = False)
-    assert seen == [False, False]
+    assert seen == [False, False, False]
 
 
 def _ref64(student, teacher):
@@ -358,3 +362,22 @@ def test_student_masked_under_teacher_support_is_inf_not_nan(monkeypatch):
     ref = F.kl_div(F.log_softmax(x, -1), F.softmax(t, -1), reduction = "sum")
     loss, _ = _apply(monkeypatch, x.clone().requires_grad_(), t)
     assert torch.isposinf(ref) and torch.isposinf(loss)
+
+
+@cuda
+def test_forward_only_mode_keeps_one_backend_through_checkpoint():
+    from torch.utils.flop_counter import FlopCounterMode
+    g = torch.Generator(device = "cuda").manual_seed(7)
+    V, H, N = 3001, 64, 40
+    w = torch.randn(V, H, generator = g, device = "cuda") / 8
+    th = torch.randn(N, H, generator = g, device = "cuda")
+    labels = torch.randint(0, V, (N,), generator = g, device = "cuda")
+    h0 = torch.randn(N, H, generator = g, device = "cuda")
+    grads = []
+    for profile in (False, True):
+        h = h0.clone().requires_grad_()
+        with FlopCounterMode(display = False) if profile else contextlib.nullcontext():
+            loss, _, _ = losses.chunked_lm_loss(h, w, labels, "kl_div", teacher_hidden = th, chunk_size = 16)
+        loss.backward()
+        grads.append(h.grad)
+    torch.testing.assert_close(grads[1], grads[0], rtol = 1e-4, atol = 1e-6)

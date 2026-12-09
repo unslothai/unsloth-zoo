@@ -198,13 +198,10 @@ class _SoftKLSum(torch.autograd.Function):
 _DTYPES = (torch.float32, torch.bfloat16, torch.float16)
 
 
-# make_fx, export and FakeTensorMode use their own dispatch-mode slots; the stack length misses them.
+# make_fx, export and FakeTensorMode use their own dispatch-mode slots. Plain user modes (FlopCounterMode, loggers)
+# keep the kernel: a mode active in forward but not in checkpoint recompute would otherwise switch backends mid step.
 _MODE_KEYS = getattr(torch._C, "_TorchDispatchModeKey", None)
 _INFRA_MODES = tuple(_MODE_KEYS.__members__.values()) if _MODE_KEYS is not None else ()
-try:
-    from torch.utils._device import DeviceContext as _DeviceContext
-except Exception:
-    _DeviceContext = ()
 _increment_version = (
     getattr(torch.autograd.graph, "increment_version", None) or torch._C._autograd._unsafe_increment_version
 )
@@ -212,14 +209,10 @@ _is_compiling = getattr(torch.compiler, "is_compiling", None) or torch._dynamo.i
 
 
 def _traced():
-    """A tracer, mode or transform is recording this call: the raw Triton reads and writes would bypass it."""
+    """A tracer or transform is recording this call: the raw Triton reads and writes would bypass it."""
     if torch.jit.is_tracing():
         return True
-    if torch._C._len_torch_dispatch_stack() or any(torch._C._get_dispatch_mode(k) is not None for k in _INFRA_MODES):
-        return True
-    if torch._C._is_torch_function_mode_enabled() and any(
-        not isinstance(m, _DeviceContext) for m in torch.overrides._get_current_function_mode_stack()
-    ):
+    if any(torch._C._get_dispatch_mode(k) is not None for k in _INFRA_MODES):
         return True
     return torch._C._functorch.maybe_current_level() is not None
 
