@@ -1144,6 +1144,27 @@ def _packed_flex_causal_mask(signature, args, kwargs, masking_utils):
     return mask
 
 
+def _align_position_ids_to_embeds(args, kwargs, embeds_index, position_index):
+    # transformers moves attention_mask, not position_ids, to inputs_embeds.device; a device_map split with the
+    # embedding on another card then fails building the packed mask from position_ids.
+    input_embeds = kwargs.get("inputs_embeds", kwargs.get("input_embeds", None))
+    if input_embeds is None and embeds_index is not None and len(args) > embeds_index:
+        input_embeds = args[embeds_index]
+    in_args = "position_ids" not in kwargs and position_index is not None and len(args) > position_index
+    position_ids = args[position_index] if in_args else kwargs.get("position_ids", None)
+    if not (
+        isinstance(position_ids, torch.Tensor)
+        and isinstance(input_embeds, torch.Tensor)
+        and position_ids.device != input_embeds.device
+    ):
+        return args
+    position_ids = position_ids.to(input_embeds.device)
+    if in_args:
+        return args[:position_index] + (position_ids,) + args[position_index + 1:]
+    kwargs["position_ids"] = position_ids
+    return args
+
+
 def _warm_mask_device_cache(cache, mask, device):
     if device not in cache:
         cache[device] = mask.to(device, non_blocking = True)
@@ -1272,6 +1293,12 @@ def patch_transformers_masks():
         drop = () if takes_var_kwargs or not parameters else tuple(
             name for name in ("cache_position",) if name not in accepted
         )
+        positional = [
+            name for name, p in parameters.items()
+            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        ]
+        embeds_index = positional.index(embeds_name) if embeds_name in positional else None
+        position_index = positional.index("position_ids") if "position_ids" in positional else None
 
         def return_attention_mask(*args, **kwargs):
             if embeds_name is not None:
@@ -1293,6 +1320,7 @@ def patch_transformers_masks():
                     isinstance(attention_mask, torch.Tensor) and attention_mask.ndim == 4
                 ):
                     return attention_mask
+            args = _align_position_ids_to_embeds(args, kwargs, embeds_index, position_index)
             if maskless_causal and signature is not None:
                 arguments = _maskless_causal_arguments(signature, args, kwargs)
                 if arguments is not None:
@@ -1413,6 +1441,27 @@ def patch_transformers_masks():
             inner_mask._unsloth_mask_to_device = functools.partial(_warm_mask_device_cache, _cache, packed_sequence_mask)
             return inner_mask
         masking_utils.packed_sequence_mask_function = packed_sequence_mask_wrapper
+
+    # 5.2x indexes position_ids inside Flex's mask_mod: a BlockMask moved to the next card needs a copy there.
+    if hasattr(masking_utils, "remap_positions_for_packed_sequence"):
+        masking_utils._unsloth_original_remap_positions_for_packed_sequence = getattr(
+            masking_utils,
+            "_unsloth_original_remap_positions_for_packed_sequence",
+            masking_utils.remap_positions_for_packed_sequence,
+        )
+        def remap_positions_wrapper(mask_function, position_ids):
+            _cache = {position_ids.device: position_ids}
+            def inner_mask(batch_idx, head_idx, q_idx, kv_idx):
+                device = getattr(q_idx, "device", position_ids.device)
+                pi = _cache.get(device)
+                if pi is None:
+                    pi = position_ids.to(device, non_blocking=True)
+                    if not torch.compiler.is_compiling():
+                        _cache[device] = pi
+                return mask_function(batch_idx, head_idx, pi[batch_idx, q_idx], pi[batch_idx, kv_idx])
+            inner_mask._unsloth_mask_to_device = functools.partial(_warm_mask_device_cache, _cache, position_ids)
+            return inner_mask
+        masking_utils.remap_positions_for_packed_sequence = remap_positions_wrapper
 
     _patch_block_mask_to()
 
