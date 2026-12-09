@@ -13,7 +13,6 @@
 #
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""Thread-race tests on Triton's real Autotuner.run (self.nargs is shared across threads). CPU only, stub kernel."""
 
 import importlib.util
 import pathlib
@@ -48,7 +47,6 @@ class _StubKernel:
 
 
 def _race(autotuner_cls):
-    """Parks thread A inside its first benchmark while thread B tunes; returns (errors, tuner)."""
     a_benchmarking = threading.Event()
     b_finished = threading.Event()
     a_thread = {}
@@ -126,7 +124,6 @@ def test_autotune_lock_is_idempotent_and_reentrant():
     assert _load_lock_module().install_autotune_lock() is True
     assert Autotuner.run is run_once
     assert not getattr(run_once.__wrapped__, "_unsloth_autotune_locked", False)
-    # A hook that launches another autotuned kernel on the same thread must not deadlock.
     inner = Autotuner(_StubKernel(), ["x"], [triton.Config({"B": 1})], [], None, None,
                       do_bench=lambda fn, quantiles=None, **_: [1.0, 1.0, 1.0])
     outer_kernel = _StubKernel()
@@ -252,8 +249,7 @@ def test_pre_hook_config_and_unknown_triton_take_the_lock(monkeypatch):
     tuner = _tuner(Autotuner, bench, pre_hook=lambda nargs: seen.append(dict(nargs)))
     tuner.run(object(), 64)
     seen.clear()
-    tuner.run("x0", 64)  # hot key, but the hook needs self.nargs: Triton's run under the lock
+    tuner.run("x0", 64)
     assert seen and seen[-1]["x"] == "x0" and tuner.nargs is None
-    # A Triton whose run does not match the mirrored source gets the plain lock everywhere.
     assert module._hot_path_matches(getattr(Autotuner.run, "__wrapped__"))
     assert not module._hot_path_matches(lambda self, *a, **k: None)

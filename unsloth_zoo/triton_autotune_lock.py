@@ -13,10 +13,8 @@
 #
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""Serialize Triton's Autotuner.run/warmup: Triton keeps each call's args in self.nargs, so concurrent
-launches of one kernel can raise TypeError. Cache hits without a pre_hook launch directly and never touch
-self.nargs, so they neither wait for nor disturb a tuning pass (locking every launch costs ~2 us).
-Misses and pre_hook configs take AUTOTUNE_LOCK, an RLock so nested launches on one thread cannot deadlock."""
+"""Triton's Autotuner.run/warmup race on self.nargs; cache hits without a pre_hook skip AUTOTUNE_LOCK and never touch
+self.nargs (locking every launch costs ~2 us); misses take it, an RLock so nested launches cannot deadlock."""
 
 __all__ = [
     "AUTOTUNE_LOCK",
