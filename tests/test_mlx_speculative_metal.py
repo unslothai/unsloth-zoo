@@ -3215,6 +3215,36 @@ def test_a_qwen4_draft_tree_preps_its_queries_and_keys_in_one_kernel(qwen4, monk
     assert rows == [width] * 2 * sum(not layer.is_linear for layer in lm.layers)
 
 
+def test_a_qwen4_draft_trees_ple_norms_take_one_kernel_each_bit_for_bit(monkeypatch):
+    from mlx_vlm.models.cache import make_prompt_cache
+    from unsloth_zoo.mlx import inference, speculative as S
+    model, ids = _qwen4_model(hidden_size = 2048)   # the released width, where the norm kernel's reduction applies
+    lm, width = model.language_model, 5
+    monkeypatch.setattr(inference, "_VERIFY_GDN_VERDICTS", {})
+    monkeypatch.setattr(inference, "_QWEN4_PREFILL_VERDICTS", {})
+    ple = [layer.ple for layer in lm.layers if "ple" in layer]
+    weights, kernel, normed = {id(getattr(m, n).weight) for m in ple for n in ("norm_key", "norm_query", "norm_conv")}, inference._qwen4_hc_norm, []
+    monkeypatch.setattr(inference, "_qwen4_hc_norm", lambda x, w, *a: normed.append(id(w) in weights) or kernel(x, w, *a))
+    cache = make_prompt_cache(lm)
+    lm(mx.array([ids[0][:30]]), cache = cache)
+    with _tree_mode(model, monkeypatch, held = False):
+        engine = S.SpeculativeEngine(model, _rounds_only())
+        engine.add(S.EngineRow(cache = _clone(cache), pending = ids[0][30], prompt = ids[0][:30]))
+        assert inference.tree_verify_matches(engine, width)
+        (block, _), tokens = _tree_block(QWEN4_TREES[width]), ids[1][:width]
+        with monkeypatch.context() as patch:
+            patch.setattr(inference, "_qwen4_group_norm_fits", lambda norm: False)
+            stock, transaction = _qwen4_verified(lm, _clone(cache), tokens, block)
+        transaction.abort()
+        normed.clear()
+        for _ in range(2):   # the first use checks each norm against mlx-vlm's, the second serves it
+            logits, transaction = _qwen4_verified(lm, _clone(cache), tokens, block)
+            transaction.abort()
+            assert _bits(logits, stock)
+    assert normed.count(True) == 2 * 3 * len(ple) > 0
+    assert [v for k, v in inference._QWEN4_PREFILL_VERDICTS.items() if k[0] == "group norm"] == [True]
+
+
 def test_load_warms_a_qwen4_drafters_tree_widths_but_not_sized_trees(qwen4, monkeypatch):
     from unsloth_zoo.mlx import inference, speculative as S
     model = qwen4[0]

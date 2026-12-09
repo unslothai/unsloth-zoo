@@ -10552,12 +10552,30 @@ class _PathHistory:
         pass
 
 
+def _qwen4_group_norm_fits(norm):
+    language, bindings, group = sys.modules.get("mlx_vlm.models.qwen4_exp.language"), _QWEN4_PREFILL_BINDINGS[0], getattr(norm, "group_size", None)
+    return (language is not None and bindings is not None and type(norm).__call__ is language.Qwen4ExpRMSNorm.__call__
+            and not norm.training and group and 1024 < group <= 4096 and not group % 128 and norm.weight.ndim == 1
+            and not norm.weight.size % group and _verify_bindings_intact(bindings))
+
+
+def _qwen4_group_norm(norm, x):
+    """`norm(x)` in one launch, once that shape matched the native norm bit for bit (MLX's reduction varies with rows)."""
+    if x.dtype not in _HALF or x.shape[-1] != norm.weight.size:
+        return norm(x)
+    key = ("group norm", x.shape, x.dtype, norm.weight.dtype, norm.group_size)
+    return _qwen4_verified(key, lambda: _qwen4_hc_norm(x, norm.weight, norm.group_size, norm.eps), lambda: norm(x), "group norm")
+
+
 class _TreePLE:
     """A qwen4_exp PLE layer whose rows hash and convolve their own paths; the cache keeps the chain's windows."""
 
     def __init__(self, module, tree):
         self._module, self._tree = module, tree
         self.ple_embedding = functools.partial(self._ngram, module.ple_embedding)
+        for name in ("norm_key", "norm_query", "norm_conv"):
+            if _qwen4_group_norm_fits(norm := getattr(module, name, None)):
+                setattr(self, name, functools.partial(_qwen4_group_norm, norm))
 
     def __getattr__(self, name):
         return getattr(self._module, name)
