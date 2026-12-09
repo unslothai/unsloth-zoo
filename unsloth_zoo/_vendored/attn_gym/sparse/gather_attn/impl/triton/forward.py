@@ -547,8 +547,9 @@ _FWD_TMA = TritonTuner(
 # FP32 D=256 skips the middle tile: it fits shared memory but needs 576 tensor-memory columns.
 ROPE_REQUIREMENTS = (
     "Triton gather_attn supports key-only RoPE tensors only on the Blackwell shared-KV "
-    "schedule: BF16, shared KV, 1-128 heads, latent width <= 128 or 512, RoPE width 16, 32, "
-    "64, or 128, with sparse RoPE (and local RoPE under a window) broadcast across heads."
+    "schedule: BF16, shared KV, 1-128 heads (16-128 on SM12x), latent width <= 128 or 512, "
+    "RoPE width 16, 32, 64, or 128, with sparse RoPE (and local RoPE under a window) "
+    "broadcast across heads."
 )
 
 GENERIC_FORWARD_TILES = (

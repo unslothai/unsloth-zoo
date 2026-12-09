@@ -688,6 +688,15 @@ _BWD_DLOCAL_KV_TMA = TritonTuner(
 # Modified by Unsloth: byte budget for one chunk of per-head sparse-KV partial gradients.
 _PARTIALS_BUDGET = 1 << 30
 
+
+# Modified by Unsloth: heads per partials chunk. H is a constexpr and a tuning key of
+# _BWD_DSPARSE_KV, so a chunk taken straight from the budget would compile new kernels for
+# almost every sequence length. A power of two (rounded down, so still within the budget)
+# keeps H to O(log2 heads) values: the chunk and the last chunk's remainder.
+def _head_chunk(heads, row_bytes):
+    chunk = max(1, min(heads, _PARTIALS_BUDGET // max(row_bytes, 1)))
+    return heads if chunk == heads else 1 << (chunk.bit_length() - 1)
+
 _BWD_DSPARSE_KV = TritonTuner(
     _gather_attn_bwd_dsparse_kv,
     [
@@ -1304,13 +1313,14 @@ def _launch_backward(
             )
         else:
             # Modified by Unsloth: per-head partials (FP32 with RoPE, summed before rounding). Under
-            # shared KV they run in head chunks of at most _PARTIALS_BUDGET bytes, reduced in FP32,
-            # so long contexts at many heads do not allocate heads x sparse rows x width at once.
+            # shared KV they run in head chunks of at most _PARTIALS_BUDGET bytes (a power of two
+            # heads, see _head_chunk), reduced in FP32, so long contexts at many heads do not
+            # allocate heads x sparse rows x width at once.
             partial_dtype = torch.float32 if rope_dim else sparse_kv.dtype
             row_bytes = batch * sparse_seq_len * (
                 head_dim * torch.empty((), dtype=partial_dtype).element_size() + rope_dim * 4
             )
-            chunk = heads if not share_kv else max(1, min(heads, _PARTIALS_BUDGET // max(row_bytes, 1)))
+            chunk = heads if not share_kv else _head_chunk(heads, row_bytes)
 
             def partials(h0, h1):
                 kv = torch.empty(

@@ -38,9 +38,12 @@ import unsloth_zoo  # noqa: F401
 
 triton = pytest.importorskip("triton")
 # Version, not hasattr: unsloth_zoo's Triton stub (MLX / no-GPU hosts, reports 3.0.0) answers any attribute.
-# The Triton 3.5 / 3.6 interpreters cannot run these kernels (compiled on a B200 they run there too).
-if tuple(int(x) for x in triton.__version__.split(".")[:2]) < (3, 7):
-    pytest.skip("these vendored gather_attn checks need Triton >= 3.7", allow_module_level = True)
+# The Triton 3.5 / 3.6 interpreters cannot run these kernels (compiled on a B200 they run there too), so only
+# the interpreted numerics skip there; the compile-only and dispatch checks still run.
+TRITON_VERSION = tuple(int(x) for x in triton.__version__.split(".")[:2])
+if TRITON_VERSION < (3, 5):
+    pytest.skip("these vendored gather_attn checks need Triton >= 3.5", allow_module_level = True)
+INTERPRETER_TOO_OLD = TRITON_VERSION < (3, 7)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -50,6 +53,8 @@ import _attn_gym_compile_cases as compile_cases  # noqa: E402
 
 
 def _interpret(case):
+    if INTERPRETER_TOO_OLD:
+        pytest.skip("interpreted gather_attn numerics need Triton >= 3.7")
     env = dict(os.environ, TRITON_INTERPRET = "1", OMP_NUM_THREADS = "4")
     proc = subprocess.run(
         [sys.executable, os.path.join(HERE, "_attn_gym_interpret_worker.py"), json.dumps(case)],
@@ -295,6 +300,57 @@ def test_wide_selection_avoids_atomic_grid_z(monkeypatch):
     assert "_gather_attn_bwd_dsparse_kv_shared_atomic" not in names, names
     assert "_gather_attn_bwd_dsparse_kv_shared" in names, names
     assert not [(name, grid) for name, grid in grids if grid[1] > 65535 or grid[2] > 65535]
+
+
+def test_head_chunks_compile_few_specializations(monkeypatch):
+    """Past the partials budget the deterministic paired backward runs _gather_attn_bwd_dsparse_kv in head
+    chunks; H is a constexpr there, so the chunk is a power of two and sequence lengths share kernels."""
+    from unsloth_zoo._vendored.attn_gym.sparse.gather_attn.impl.triton import backward
+
+    heads, head_dim, rope = 16, 64, 32
+
+    def row_bytes(seq):   # FP32 partials, batch 1
+        return seq * (head_dim + rope) * 4
+
+    monkeypatch.setattr(backward, "_PARTIALS_BUDGET", 64 * 1024)
+    monkeypatch.setenv("UNSLOTH_ATTN_GYM_AUTOTUNE", "0")
+    seqs = list(range(12, 120, 3))
+    g = torch.Generator().manual_seed(0)
+    with address_width.compile_only() as compiled, compile_cases.cpu_ops(), compile_cases.preserved_determinism():
+        torch.use_deterministic_algorithms(True)
+        for seq in seqs:
+            query = torch.randn(1, heads, 4, head_dim, generator = g).bfloat16()
+            query_rope = torch.randn(1, heads, 4, rope, generator = g).bfloat16()
+            sparse = torch.randn(1, 1, seq, head_dim, generator = g).bfloat16().expand(1, heads, seq, head_dim)
+            sparse_rope = torch.randn(1, 1, seq, rope, generator = g).bfloat16().expand(1, heads, seq, rope)
+            indices = torch.randint(0, seq, (1, 4, 16), generator = g, dtype = torch.int32)
+            backward._launch_backward(
+                query, sparse, None, indices, None, None, torch.zeros(heads), None, None,
+                torch.randn_like(query), torch.zeros(1, heads, 4), torch.randn_like(query), 0, True, 0.125,
+                query_rope = query_rope, sparse_rope = sparse_rope, local_rope = None,
+            )
+    launches = [grid for name, grid in compiled["__grids__"] if name == "_gather_attn_bwd_dsparse_kv"]
+    head_counts = {grid[1] for grid in launches}   # grid (sparse rows, batch * H), batch 1
+    assert min(head_counts) < heads, head_counts   # the chunked path ran
+    assert head_counts <= {1, 2, 4, 8, 16}, sorted(head_counts)
+    for seq, h, _ in launches:
+        assert h == heads or h * row_bytes(seq) <= backward._PARTIALS_BUDGET, (seq, h)
+
+
+def test_head_chunk_is_a_power_of_two_within_budget():
+    from unsloth_zoo._vendored.attn_gym.sparse.gather_attn.impl.triton import backward
+
+    budget = backward._PARTIALS_BUDGET
+    seen = set()
+    for heads in (12, 64, 128):
+        for seq in range(1024, 65537, 256):
+            row_bytes = seq * (512 + 64) * 4   # DeepSeek-V4 width 512 + RoPE 64, FP32 partials
+            chunk = backward._head_chunk(heads, row_bytes)
+            assert 1 <= chunk <= heads
+            assert chunk == heads or (chunk & (chunk - 1) == 0 and chunk * row_bytes <= budget), (heads, seq, chunk)
+            if heads == 128:
+                seen.update({chunk, heads % chunk} - {0})
+    assert len(seen) <= 8, sorted(seen)   # 128 heads: 1, 2, 4, ..., 128
 
 
 @pytest.mark.parametrize("layout", ["single_head", "zero_width_rope", "expanded_kv"])
