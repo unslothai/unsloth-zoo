@@ -863,6 +863,8 @@ modifications =
       pass 65535 take the output-owned kernels instead.
     - triton/backward.py: shared-KV per-head sparse-KV partials run in head chunks
       of at most 1 GiB, reduced in FP32, when all heads would not fit that budget.
+      The chunk is a power of two heads (_head_chunk), so H (a constexpr) takes
+      few values instead of compiling new kernels per sequence length.
     - primitives.py can_use_shared_kv_schedule takes fewer than 16 heads only on
       capability 10.x / 11.x (SM12x shared memory fits no width-512 forward config).
     - triton/backward.py _index_query_map_keys puts query positions and selection

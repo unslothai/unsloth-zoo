@@ -362,7 +362,14 @@ def compile_only(capability = 100, shared_memory = 232448):
     # The private slot, not driver.active: a host without a usable CUDA driver cannot create one.
     real_driver = driver._active
 
+    # The fake target's binaries land in each kernel's device-0 cache (and the attn_gym tuners keep
+    # winners picked under it); both are restored on exit so later real launches compile for the real GPU.
+    device_caches = {}
+    winners = {}
+
     def run(self, *args, grid, warmup, **kwargs):
+        if self not in device_caches and hasattr(self, "device_caches"):
+            device_caches[self] = dict(self.device_caches)
         launch_grid = grid(dict(zip(self.arg_names, args), **kwargs)) if callable(grid) else grid
         grids.append((self.fn.__name__, tuple(launch_grid) + (1,) * (3 - len(launch_grid))))
         kernel = real_run(self, *args, grid = grid, warmup = True, **kwargs)
@@ -383,6 +390,19 @@ def compile_only(capability = 100, shared_memory = 232448):
         (torch.cuda, "get_device_capability", lambda *a, **k: (major, capability % 10)),
         (torch.cuda, "get_device_properties", lambda *a, **k: props),
     ]
+    try:
+        from unsloth_zoo._vendored.attn_gym._backends.triton.tune import TritonTuner
+    except Exception:
+        TritonTuner = None
+    if TritonTuner is not None:
+        real_tuner_run = TritonTuner._run
+
+        def tuner_run(self, grid, args):
+            if self not in winners:
+                winners[self] = dict(self._winners)
+            return real_tuner_run(self, grid, args)
+
+        patches.append((TritonTuner, "_run", tuner_run))
     saved = [(obj, attr, getattr(obj, attr)) for obj, attr, _ in patches]
     compiled["__grids__"] = grids
     driver.set_active(_FakeDriver(capability))
@@ -394,3 +414,9 @@ def compile_only(capability = 100, shared_memory = 232448):
         for obj, attr, value in saved:
             setattr(obj, attr, value)
         driver._active = real_driver
+        for kernel, cache in device_caches.items():
+            kernel.device_caches.clear()
+            kernel.device_caches.update(cache)
+        for tuner, picked in winners.items():
+            tuner._winners.clear()
+            tuner._winners.update(picked)
