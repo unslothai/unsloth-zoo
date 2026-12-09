@@ -185,12 +185,15 @@ def test_int_tensor_never_quantized(G, monkeypatch):
     assert off._fp8_eligible(torch.zeros(1 << 17, dtype = torch.bfloat16))
 
 
-def test_scales_recorded_on_unpack_stream(G, monkeypatch):
+def test_fp8_streams_recorded(G, monkeypatch):
     monkeypatch.setenv("UNSLOTH_ACTIVATION_FP8", "1")
     off = _fake_offloader(G)
     recorded = []
     off._record_stream = lambda x, stream: recorded.append(x)
-    record = off.pack(torch.randn(512, 256, dtype = torch.bfloat16, requires_grad = True) * 1)
+    activation = torch.randn(512, 256, dtype = torch.bfloat16, requires_grad = True) * 1
+    record = off.pack(activation)
+    # The source is recorded on the quantizing stream, the scales on the dequantizing one.
+    assert any(t.data_ptr() == activation.data_ptr() for t in recorded)
     scales = record.fp8[0]
     off.unpack(record)
     assert any(t is scales for t in recorded)

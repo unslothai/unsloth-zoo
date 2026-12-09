@@ -2940,7 +2940,9 @@ class NonReentrantActivationOffloader:
         key = self._host_copy_key(x) if record.shareable else None
         if key is not None and self._share_host_copy(record, key, nbytes): return
         if not record.param and self._fp8_eligible(x):
-            # Quantized on the compute stream; only the 1 byte per element codes are copied below.
+            # Quantized on the compute stream; only the 1 byte per element codes are copied below. Keep-last
+            # eviction can run on another stream than x's, so x's free must wait for the quantize.
+            self._record_stream(x, self._current_stream(x.device.index))
             shape, dtype = tuple(x.shape), x.dtype
             x, scales = quantize_fp8_blockwise(x)
             record.fp8 = (scales, shape, dtype)
