@@ -185,6 +185,17 @@ def test_int_tensor_never_quantized(G, monkeypatch):
     assert off._fp8_eligible(torch.zeros(1 << 17, dtype = torch.bfloat16))
 
 
+def test_scales_recorded_on_unpack_stream(G, monkeypatch):
+    monkeypatch.setenv("UNSLOTH_ACTIVATION_FP8", "1")
+    off = _fake_offloader(G)
+    recorded = []
+    off._record_stream = lambda x, stream: recorded.append(x)
+    record = off.pack(torch.randn(512, 256, dtype = torch.bfloat16, requires_grad = True) * 1)
+    scales = record.fp8[0]
+    off.unpack(record)
+    assert any(t is scales for t in recorded)
+
+
 def test_offloaded_parameters_never_quantized(G, monkeypatch):
     # UNSLOTH_GC_OFFLOAD_PARAMS=1 (or FSDP2 / ZeRO-3) copies saved weights to the host: they stay exact.
     monkeypatch.setenv("UNSLOTH_ACTIVATION_FP8", "1")

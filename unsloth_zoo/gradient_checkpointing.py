@@ -3219,14 +3219,20 @@ class NonReentrantActivationOffloader:
                 record.device_tensor, record.ready, record.ready_stream = None, None, None
                 self.stats["prefetch_hits"] += 1
                 self._count_restore(record.nbytes)
-                if record.fp8 is not None: x = dequantize_fp8_blockwise(x, *record.fp8)
+                if record.fp8 is not None: x = self._dequantize(record, x, compute)
         else:
             if record.copied is not None: compute.wait_event(record.copied)
             x = self._device_copy(record.host, record.device)
             self._count_restore(record.nbytes)
-            if record.fp8 is not None: x = dequantize_fp8_blockwise(x, *record.fp8)
+            if record.fp8 is not None: x = self._dequantize(record, x, compute)
         if self.stream_mode: self._prefetch(self._prefetch_target(record.index, record.group, order), order)
         return x
+    pass
+
+    def _dequantize(self, record, codes, compute):
+        # The scales were allocated on the packing stream; a no-op when that is `compute`.
+        self._record_stream(record.fp8[0], compute)
+        return dequantize_fp8_blockwise(codes, *record.fp8)
     pass
 
     def _count_restore(self, nbytes):
