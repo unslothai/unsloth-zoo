@@ -10269,7 +10269,7 @@ def _fused_decode_linears(linears, x, native_fn = None):
                and linear.scales.dtype == x.dtype and linear.biases.dtype == x.dtype
                and not linear.trainable_parameters() for linear in linears):
         return None
-    key = (len(linears), tuple(type(linear) for linear in linears), x.dtype, x.shape[-1],
+    key = (len(linears), tuple(type(linear) for linear in linears), nn.QuantizedLinear.__call__, x.dtype, x.shape[-1],
            tuple(linear.weight.shape[0] for linear in linears), first.bits, first.group_size, first.mode)
     verdict = _FUSED_LINEARS_VERDICTS.get(key)
     if verdict is False:
@@ -10390,7 +10390,7 @@ def _prep_qk_positions(cache, position_ids, B, L):
     return None
 
 
-def _prepare_qkv_fused(attention, q_proj_output, keys, values, cache, position_ids):
+def _prepare_qkv_fused(attention, q_proj_output, keys, values, cache, position_ids, bindings):
     B, L = q_proj_output.shape[:2]
     QH, KH, D = attention.num_attention_heads, attention.num_key_value_heads, attention.head_dim
     dtype, rotary = q_proj_output.dtype, attention.rotary_emb
@@ -10401,7 +10401,8 @@ def _prepare_qkv_fused(attention, q_proj_output, keys, values, cache, position_i
     if pos_info is None:
         return None
     pos_arr, pos3 = pos_info
-    key = (B, L, QH, KH, D, rotary.dim, dtype, attention.q_norm.weight.dtype, attention.q_norm.eps, pos3)
+    # `bindings` lives as long as its cached verifier class, so a rebound native gets a verdict of its own.
+    key = (id(bindings), B, L, QH, KH, D, rotary.dim, dtype, attention.q_norm.weight.dtype, attention.q_norm.eps, pos3)
     verdict = _PREP_QK_VERDICTS.get(key)
     if verdict is False:
         return None
@@ -11930,7 +11931,7 @@ def _build_exact_verify_class(base, name, *cache_key):
                 raise RuntimeError("a draft tree attends with one row's rotary positions")
             # Each row at its one-token decode's position: the block's first, any rope delta in it, plus its depth.
             position_ids = _tree_position_ids(tree.depth, cache.offset, position_ids)
-        prepared = _prepare_qkv_fused(attention, q_proj_output, keys, values, cache, position_ids) if prep_qk else None
+        prepared = _prepare_qkv_fused(attention, q_proj_output, keys, values, cache, position_ids, prep_qk_bindings) if prep_qk else None
         if prepared is not None:
             queries, keys, values, gate = prepared
         else:

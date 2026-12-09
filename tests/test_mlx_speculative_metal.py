@@ -2601,15 +2601,25 @@ def test_qwen4_attention_fuses_qkv_and_prep_qk_bit_for_bit(monkeypatch, caplog):
         assert _same(native, decoded())
     assert len(inference._FUSED_LINEARS_VERDICTS) == 4 and set(inference._FUSED_LINEARS_VERDICTS) > wrapped_keys
     attn = next(layer.self_attn for layer in lm.layers if not layer.is_linear)
+    import sys, mlx.nn as nn
+    language, warm_keys = sys.modules[type(attn.q_norm).__module__], set(inference._FUSED_LINEARS_VERDICTS)
+    with monkeypatch.context() as patch:  # a native rebound after a warm verdict is checked again
+        patch.setattr(language, "_qwen4_rms_norm", lambda *a, f = language._qwen4_rms_norm: f(*a))
+        patch.setattr(nn.QuantizedLinear, "__call__", lambda self, x, f = nn.QuantizedLinear.__call__: f(self, x))
+        with inference.exact_batch_invariant_decode(model):
+            assert _same(native, decoded())
+    assert len(inference._PREP_QK_VERDICTS) == 2 and all(inference._PREP_QK_VERDICTS.values())
+    assert {k[0] for k in set(inference._FUSED_LINEARS_VERDICTS) - warm_keys} == {2, 3} and all(inference._FUSED_LINEARS_VERDICTS.values())
+    bindings = inference._resolved_bindings(inference._PREP_QK_CONTRACT)
     x3d = mx.random.normal((2, 3, lm.args.hidden_size), key = mx.random.key(9)).astype(mx.bfloat16)
     pos3 = mx.array([[[10, 11, 12], [20, 21, 22]], [[30, 31, 32], [40, 41, 42]], [[50, 51, 52], [60, 61, 62]]], mx.int32)
     q_p, k_p, v_p = attn.q_proj(x3d), attn.k_proj(x3d), attn.v_proj(x3d)
     c_ref, c_fus = make_prompt_cache(lm)[-1], make_prompt_cache(lm)[-1]
     ref_out = attn._prepare_projected_qkv(q_p, k_p, v_p, c_ref, pos3, None, None)[:4]
-    fus_out = inference._prepare_qkv_fused(attn, q_p, k_p, v_p, c_fus, pos3)
+    fus_out = inference._prepare_qkv_fused(attn, q_p, k_p, v_p, c_fus, pos3, bindings)
     assert fus_out is not None and inference._PREP_QK_VERDICTS
     c_fus2 = make_prompt_cache(lm)[-1]
-    fus_out2 = inference._prepare_qkv_fused(attn, q_p, k_p, v_p, c_fus2, pos3)
+    fus_out2 = inference._prepare_qkv_fused(attn, q_p, k_p, v_p, c_fus2, pos3, bindings)
     assert all(mx.array_equal(a.view(mx.uint8), b.view(mx.uint8)).item() for a, b in zip(ref_out, fus_out2))
     qkv_calls.clear()
     qk_calls.clear()
