@@ -816,6 +816,10 @@ def _swappable(module):
 
 def _own_storage(t):
     """View of `t` on its own storage: torch.save would write the whole arena; safetensors would see the sharing."""
+    if t.device.type == "cuda":
+        # A layer held raw on its card (promote_disk_to_vram, the raw VRAM tier) views one region in mixed dtypes,
+        # which torch.save refuses: read it back to the host, as the disk tier does.
+        return t.cpu()
     if t.device.type != "cpu" or t.numel() == 0 or not t.is_contiguous():
         return t
     try:

@@ -19,6 +19,7 @@ bitwise equal to no swap and to an unpromoted swap, and disk reads drop."""
 
 import copy
 import importlib.util
+import io
 import os
 import sys
 
@@ -62,11 +63,11 @@ def _spill_dir(tmp_path, monkeypatch):
 
 
 class _Layer(nn.Module):
-    def __init__(self, w):
+    def __init__(self, w, norm_dtype = torch.bfloat16):
         super().__init__()
         self.base = nn.Linear(w, w, bias = False, dtype = torch.bfloat16)
         nn.init.normal_(self.base.weight, std = 0.02)
-        self.norm = nn.Parameter(torch.rand(w, dtype = torch.bfloat16) + 0.5, requires_grad = False)
+        self.norm = nn.Parameter(torch.rand(w, dtype = norm_dtype) + 0.5, requires_grad = False)
         self.lora_A = nn.Linear(w, 8, bias = False, dtype = torch.float32)
         self.lora_B = nn.Linear(8, w, bias = False, dtype = torch.float32)
         nn.init.normal_(self.lora_B.weight, std = 0.02)
@@ -77,9 +78,9 @@ class _Layer(nn.Module):
         return x + torch.tanh(self.base(h) + lora)
 
 
-def _stack(n = 12, w = 512, seed = 0):
+def _stack(n = 12, w = 512, seed = 0, norm_dtype = torch.bfloat16):
     torch.manual_seed(seed)
-    layers = nn.ModuleList([_Layer(w) for _ in range(n)])
+    layers = nn.ModuleList([_Layer(w, norm_dtype) for _ in range(n)])
     for name, p in layers.named_parameters():
         p.requires_grad_("lora_" in name)
     return layers.to("cuda")
@@ -227,4 +228,20 @@ def test_compressed_disk_layers_stay_on_disk(monkeypatch):
         pytest.skip(reason = "no Triton disk codec on this host, so every disk layer is raw and this case has nothing to check")
     assert sw.promote_disk_to_vram({"cuda": 100 * _per(base)}) == (sum(not b.compressed() for b in disk),
                                                                    sum(b.nbytes() for b in disk if not b.compressed()))
+    sw.remove()
+
+
+@_gpu
+def test_promoted_mixed_dtype_layers_save(monkeypatch):
+    # bf16 weights beside an fp32 norm in one card region: torch.save refuses views of one storage in two dtypes.
+    base = _stack(norm_dtype = torch.float32)
+    want = _frozen(base)
+    layers, sw = _disk_swap(base, monkeypatch)
+    assert sw.promote_disk_to_vram({"cuda": 100 * _per(base)})[0] == 6
+    buf = io.BytesIO()
+    torch.save(layers.state_dict(), buf)
+    buf.seek(0)
+    got = torch.load(buf)
+    for k, v in want.items():
+        assert torch.equal(got[k].to(v.device), v), k
     sw.remove()
