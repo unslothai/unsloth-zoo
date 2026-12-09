@@ -202,14 +202,22 @@ _DTYPES = (torch.float32, torch.bfloat16, torch.float16)
 # keep the kernel: a mode active in forward but not in checkpoint recompute would otherwise switch backends mid step.
 _MODE_KEYS = getattr(torch._C, "_TorchDispatchModeKey", None)
 _INFRA_MODES = tuple(_MODE_KEYS.__members__.values()) if _MODE_KEYS is not None else ()
-# make_fx(pre_dispatch=True) and export keep their proxy mode in a separate pre-dispatch slot.
+# make_fx(pre_dispatch=True) and export keep their proxy mode in a pre-dispatch slot shared by all threads; only
+# read it when this thread has the PreDispatch key on.
 _pre_dispatch_mode = getattr(torch._ops, "_get_dispatch_mode_pre_dispatch", None)
+_PRE_DISPATCH_KEY = getattr(torch._C.DispatchKey, "PreDispatch", None)
+if _PRE_DISPATCH_KEY is None:
+    _pre_dispatch_mode = None
 _PRE_DISPATCH_KEYS = tuple(getattr(_MODE_KEYS, k) for k in ("PROXY", "FUNCTIONAL") if hasattr(_MODE_KEYS, k)) \
     if _pre_dispatch_mode is not None else ()
 _increment_version = (
     getattr(torch.autograd.graph, "increment_version", None) or torch._C._autograd._unsafe_increment_version
 )
-_is_compiling = getattr(torch.compiler, "is_compiling", None) or torch._dynamo.is_compiling
+# is_compiling() is process wide on recent torch: a compile in another thread would flip this thread's backend.
+_is_compiling = (
+    getattr(torch.compiler, "is_dynamo_compiling", None) or getattr(torch.compiler, "is_compiling", None)
+    or torch._dynamo.is_compiling
+)
 
 
 def _traced():
@@ -218,7 +226,9 @@ def _traced():
         return True
     if any(torch._C._get_dispatch_mode(k) is not None for k in _INFRA_MODES):
         return True
-    if any(_pre_dispatch_mode(k) is not None for k in _PRE_DISPATCH_KEYS):
+    if _PRE_DISPATCH_KEYS and torch._C._dispatch_tls_is_dispatch_key_included(_PRE_DISPATCH_KEY) and any(
+        _pre_dispatch_mode(k) is not None for k in _PRE_DISPATCH_KEYS
+    ):
         return True
     return torch._C._functorch.maybe_current_level() is not None
 

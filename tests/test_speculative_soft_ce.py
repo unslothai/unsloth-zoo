@@ -399,3 +399,33 @@ def test_kill_switch_traces_under_fx_symbolic_trace(monkeypatch):
             return soft_ce.fused_soft_kl(x, t) is None
 
     torch.fx.symbolic_trace(M())
+
+
+def test_trace_or_compile_in_another_thread_does_not_flip_this_thread():
+    import threading
+    from torch.fx.experimental.proxy_tensor import make_fx
+    entered, release = threading.Event(), threading.Event()
+
+    def hold(*args):
+        entered.set()
+        release.wait(30)
+
+    def backend(gm, example_inputs):
+        hold()
+        return gm.forward
+
+    for start in (
+        lambda: make_fx(lambda a: hold() or a * 1, pre_dispatch = True)(torch.zeros(2)),
+        lambda: torch.compile(lambda a: a * 2, backend = backend)(torch.zeros(2)),
+    ):
+        entered.clear()
+        release.clear()
+        torch._dynamo.reset()
+        worker = threading.Thread(target = start)
+        worker.start()
+        assert entered.wait(60)
+        try:
+            assert soft_ce._traced() is False and soft_ce._is_compiling() is False
+        finally:
+            release.set()
+            worker.join()
