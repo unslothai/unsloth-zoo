@@ -131,27 +131,48 @@ def test_on_policy_gkd_regenerates_each_rows_last_completion(monkeypatch):
     import mlx.core as mx
     import numpy as np
     from unsloth_zoo.mlx import generate
+    from unsloth_zoo.mlx.grpo import GRPOSampling
 
-    prompts, generated, distill = [], [40, 0], _distill()
-    monkeypatch.setattr(generate, "generate_batch", lambda model, tokenizer, requests, defaults: [
-        prompts.append(r.prompt_token_ids) or types.SimpleNamespace(token_ids=generated, finish_reason="stop")
-        for r in requests] if defaults.prefill_batch_size <= defaults.completion_batch_size else None)  # as mlx-vlm
-    sampler = lambda lmbda, pad=0: distill.make_gkd_on_policy_sampler(None, types.SimpleNamespace(  # noqa: E731
-        eos_token_id=2, pad_token_id=pad), types.SimpleNamespace(gkd_lmbda=lmbda, gkd_temperature=1.0, seed=0))
+    prompts, generated, seen, finish, distill = [], [40, 0], {}, types.SimpleNamespace(reason="stop"), _distill()
+    def fake(model, tokenizer, requests, defaults):
+        seen.update(defaults=defaults, requests=requests)
+        assert defaults.prefill_batch_size <= defaults.completion_batch_size  # as mlx-vlm
+        return [prompts.append(r.prompt_token_ids) or types.SimpleNamespace(
+            token_ids=list(generated), finish_reason=finish.reason, stop_token_id=7 if finish.reason == "stop" else None)
+            for r in requests]
+
+    monkeypatch.setattr(generate, "generate_batch", fake)
+    tokenizer = types.SimpleNamespace(eos_token_id=2, pad_token_id=0, eos_token_ids=7)
+    sampler = lambda lmbda: distill.make_gkd_on_policy_sampler(  # noqa: E731
+        None, tokenizer, types.SimpleNamespace(gkd_lmbda=lmbda, gkd_temperature=1.0, seed=0))
     # Row 0's earlier turn stays in its prompt; row 1 is supervised from its offset; row 2 is padding.
     ids = mx.array([[1, 5, 6, 7, 8, 9, 10, 11], [1, 12, 13, 14, 15, 16, 0, 0], [0] * 8])
     labels = mx.array([[-100, -100, 6, -100, -100, 9, 10, 11], [-100, -100, -100, 14, 15, 16, -100, -100], [-100] * 8])
     batch, sampled = sampler(1.0)((ids, mx.array([[0, 8], [3, 6], [0, 0]]), labels), 7)
     new_ids, new_lengths, new_labels = (np.array(x).tolist() for x in batch)
     assert sampled and prompts == [[1, 5, 6, 7, 8], [1, 12, 13]] and new_lengths == [[0, 8], [0, 6], [0, 0]]
-    assert new_ids[1] == [1, 12, 13, 40, 0, 2, 0, 0]  # 40, a generated pad id, then EOS
-    assert new_labels[:2] == [[-100] * 5 + [40, -100, 2], [-100] * 3 + [40, -100, 2, -100, -100]]
+    # Stopped on the secondary EOS 7, which is kept and supervised; a generated pad id is supervised (TRL masks by EOS).
+    assert seen["defaults"].stop_token_ids == (2, 7) and new_ids[1] == [1, 12, 13, 40, 0, 7, 0, 0]
+    assert new_labels[:2] == [[-100] * 5 + [40, 0, 7], [-100] * 3 + [40, 0, 7, -100, -100]]
+    assert seen["defaults"].logits_warp is None and seen["requests"][0].logits_processors is None
     row = (ids[1:2], mx.array([[3, 6]]), labels[1:2])
     assert 70 < sum(sampler(0.5)(row, step)[1] for step in range(200)) < 130
-    # Without a pad id nothing generated is masked; an immediate stop on the pad id leaves the dataset row.
-    assert np.array(sampler(1.0, None)(row, 0)[0][2]).tolist() == [[-100] * 3 + [40, 0, 2]]
+    distill.make_gkd_on_policy_sampler(types.SimpleNamespace(config=types.SimpleNamespace(eos_token_id=[1, 106])), tokenizer, types.SimpleNamespace(gkd_lmbda=1.0, seed=0))(row, 0)
+    assert seen["defaults"].stop_token_ids == (2, 1, 7, 106)
+    nested = types.SimpleNamespace(_config={"text_config": {"eos_token_id": [9, None]}})
+    assert distill.gkd_stop_ids(tokenizer, nested) == (2, 7, 9)
+    processor = types.SimpleNamespace(**vars(tokenizer), stopping_criteria=types.SimpleNamespace(eos_token_ids=[2, 49]))
+    assert distill.gkd_stop_ids(processor) == distill.gkd_stop_ids(types.SimpleNamespace(tokenizer=processor, **vars(tokenizer))) == (2, 7, 49)
+    finish.reason = "length"  # a length cut keeps no stop token
+    assert np.array(sampler(1.0)(row, 0)[0][2]).tolist() == [[-100] * 3 + [40, 0]]
     generated.clear()
-    assert sampler(1.0, 2)(row, 0)[0] is row
+    assert sampler(1.0)(row, 0)[0] is row  # nothing sampled: the dataset row stays
+    spec = distill.GKDSpec(0.5, 1.0, 1.0, GRPOSampling(max_tokens=4, top_p=0.9, repetition_penalty=1.2))
+    distill.make_gkd_on_policy_sampler(None, tokenizer, spec)(row, 0)
+    assert seen["defaults"].max_tokens and len(seen["requests"][0].logits_processors) == 1
+    distill.make_gkd_on_policy_sampler(None, tokenizer, spec._replace(sampling=GRPOSampling(max_tokens=4, top_p=0.9)))(row, 0)
+    assert seen["requests"][0].logits_processors is None and seen["defaults"].logits_warp is not None and seen["requests"][0].max_tokens == 4
+    assert distill.gkd_spec(types.SimpleNamespace(gkd_lmbda=0.0, gkd_max_new_tokens=0)).lmbda == 0  # never samples
     for no_prompt in (None, ids[:1, :4]):  # trained on whole rows, by offset or by labels
         with pytest.raises(ValueError, match="no prompt"):
             sampler(1.0)((ids[:1, :4], mx.array([[0, 4]]), no_prompt), 0)

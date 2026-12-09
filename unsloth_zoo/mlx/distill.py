@@ -477,6 +477,24 @@ def preflight_memory(batch_size, sequence_length, vocab_size, resident_bytes,
     )
 
 
+def gkd_stop_ids(tokenizer, model = None):
+    """Every end id the tokenizer, processor or model declares, the tokenizer's default first."""
+    from .generate import _eos_stop_tokens
+    from .grpo import _eos_ids
+    from .utils import _config_get
+
+    eos_id = int(tokenizer.eos_token_id)
+    ids = {token for token, in _eos_stop_tokens(tokenizer)}
+    for config in (getattr(model, "config", None), getattr(model, "_config", None)):
+        ids.update(_eos_ids(_config_get(config, "eos_token_id")))
+    # Only as the checkpoint declares it: class defaults add EOS ids of their own.
+    ids.update(_eos_ids(_config_get(_config_get(getattr(model, "_config", None), "text_config"), "eos_token_id")))
+    # Some vision processors add their end-of-turn id only here.
+    criteria = getattr(getattr(tokenizer, "tokenizer", tokenizer), "stopping_criteria", None)
+    ids.update(_eos_ids(getattr(criteria, "eos_token_ids", None)))
+    return (eos_id, *sorted(ids - {eos_id, None}))
+
+
 def validate_gkd_config(gkd_beta, gkd_temperature, gkd_lmbda):
     if not (0.0 <= gkd_beta <= 1.0):
         raise ValueError(
@@ -495,6 +513,43 @@ def validate_gkd_config(gkd_beta, gkd_temperature, gkd_lmbda):
     return True
 
 
+class GKDSpec(NamedTuple):
+    """What a GKD-family run samples and minimizes, whichever config named it. ``sampling`` is a ``GRPOSampling``."""
+
+    beta: float
+    loss_temperature: float
+    lmbda: float
+    sampling: object
+    candidate_k: int | None = None
+    chunk_size: int = DEFAULT_CHUNK_SIZE
+    skip_memory_preflight: bool = False
+    max_seq_length: int = 512
+    seed: int = 0
+
+
+def gkd_spec(args):
+    """The spec an SFT config's gkd_* fields describe; gkd_temperature both samples and tempers the loss."""
+    if isinstance(args, GKDSpec):
+        return args
+    from .grpo import GRPOSampling
+
+    temperature = float(getattr(args, "gkd_temperature", 1.0))
+    max_new_tokens = getattr(args, "gkd_max_new_tokens", 128)
+    valid = not isinstance(max_new_tokens, bool) and isinstance(max_new_tokens, int) and max_new_tokens >= 1
+    if not valid and float(getattr(args, "gkd_lmbda", 0.0)) > 0:  # off-policy runs never sample
+        raise ValueError(f"Unsloth: gkd_max_new_tokens must be a positive integer, got {max_new_tokens}.")
+    validate_gkd_config(float(getattr(args, "gkd_beta", 0.5)), temperature, float(getattr(args, "gkd_lmbda", 0.0)))
+    return GKDSpec(
+        beta=float(getattr(args, "gkd_beta", 0.5)), loss_temperature=temperature,
+        lmbda=float(getattr(args, "gkd_lmbda", 0.0)),
+        sampling=GRPOSampling(max_tokens=max_new_tokens if valid else 1, temperature=temperature),
+        candidate_k=getattr(args, "gkd_candidate_k", None),
+        chunk_size=max(0, int(getattr(args, "gkd_chunk_size", DEFAULT_CHUNK_SIZE))),
+        skip_memory_preflight=bool(getattr(args, "gkd_skip_memory_preflight", False)),
+        max_seq_length=int(getattr(args, "max_seq_length", 512)), seed=int(getattr(args, "seed", 0) or 0),
+    )
+
+
 def _last_supervised_start(labels, start, end):
     """Start of the last run of supervised positions in [start, end): the completion TRL's GKD regenerates."""
     position = end
@@ -508,26 +563,22 @@ def _last_supervised_start(labels, start, end):
 
 
 def make_gkd_on_policy_sampler(model, tokenizer, args, rollout_context = nullcontext):
-    """TRL GKDTrainer.training_step's on-policy branch: with probability gkd_lmbda, a micro-batch's completions are
-    replaced by the student's own, sampled at gkd_temperature for up to gkd_max_new_tokens from each row's prompt (the
-    tokens before its last supervised span); the draw is seeded per micro-step. Returns (batch, whether it sampled)."""
+    """TRL GKDTrainer's on-policy branch: with probability lmbda, a micro-batch's completions are replaced by the
+    student's own, sampled from each row's prompt (the tokens before its last supervised span) as the spec's sampling
+    says, through the first of the tokenizer's EOS ids; the draw is seeded per micro-step. Returns (batch, sampled)."""
     import numpy as np
 
     from . import generate as generate_module
     from .generate import GenerationDefaults, GenerationRequest, SamplingParams
-    from .grpo import _derived_seed, cut_completion
+    from .grpo import _derived_seed, _rollout_sampling
 
-    lmbda = float(getattr(args, "gkd_lmbda", 0.0))
-    temperature = float(getattr(args, "gkd_temperature", 1.0))
-    max_new_tokens = int(getattr(args, "gkd_max_new_tokens", 128))
-    max_seq_length = int(getattr(args, "max_seq_length", 512))
-    seed = int(getattr(args, "seed", 0) or 0)
-    if max_new_tokens < 1:
-        raise ValueError(f"Unsloth: gkd_max_new_tokens must be a positive integer, got {max_new_tokens}.")
+    spec = gkd_spec(args)
+    lmbda, sampling, max_seq_length, seed = spec.lmbda, spec.sampling, spec.max_seq_length, spec.seed
+    max_new_tokens = sampling.max_tokens
     eos_id = int(tokenizer.eos_token_id)
+    stop_ids = gkd_stop_ids(tokenizer, model)
     pad_id = getattr(tokenizer, "pad_token_id", None)
-    pad_id = None if pad_id is None else int(pad_id)
-    fill_id = eos_id if pad_id is None else pad_id
+    fill_id = eos_id if pad_id is None else int(pad_id)
 
     def sample(batch, visit):
         if np.random.default_rng([seed, int(visit), 0x6B6B64]).random() >= lmbda:
@@ -558,7 +609,8 @@ def make_gkd_on_policy_sampler(model, tokenizer, args, rollout_context = nullcon
         requests = [
             GenerationRequest(
                 prompt_token_ids=prompts[row], max_tokens=min(max_new_tokens, max_seq_length - len(prompts[row])),
-                sampling=SamplingParams(temperature=temperature, seed=_derived_seed(seed, visit, row)),
+                sampling=SamplingParams(temperature=1.0, seed=_derived_seed(seed, visit, row)),
+                logits_processors=_rollout_sampling(sampling, prompts[row])[0],
             )
             for row in live
         ]
@@ -566,11 +618,13 @@ def make_gkd_on_policy_sampler(model, tokenizer, args, rollout_context = nullcon
         if requests:
             with rollout_context():
                 results = generate_module.generate_batch(model, tokenizer, requests, defaults=GenerationDefaults(
-                    stop_token_ids=(eos_id,), token_ids_only=True, completion_batch_size=len(requests),
+                    stop_token_ids=stop_ids, token_ids_only=True, completion_batch_size=len(requests),
+                    logits_warp=_rollout_sampling(sampling, ())[1],
                     prefill_batch_size=min(len(requests), GenerationDefaults.prefill_batch_size),  # mlx-vlm needs <=
                 ))
             for row, result in zip(live, results):
-                completions[row] = cut_completion(result.token_ids, result.finish_reason, eos_id=eos_id, pad_id=fill_id)[0]
+                stop = [] if result.finish_reason != "stop" else [eos_id if result.stop_token_id is None else result.stop_token_id]
+                completions[row] = list(result.token_ids) + stop
         rows = [
             [] if prompt is None else prompt + completions.get(row, [])
             for row, prompt in enumerate(prompts)
@@ -582,13 +636,9 @@ def make_gkd_on_policy_sampler(model, tokenizer, args, rollout_context = nullcon
         for row, (tokens, prompt) in enumerate(zip(rows, prompts)):
             new_ids[row, :len(tokens)] = tokens
             new_lengths[row, 1] = len(tokens)
-            if prompt is not None:
-                completion = np.array(tokens[len(prompt):], dtype=np.int32)
-                if pad_id is not None:  # TRL masks the generated pad ids, when the tokenizer has one
-                    completion = np.where(completion == pad_id, -100, completion)
-                new_labels[row, len(prompt):len(tokens)] = completion
-        if not (new_labels != -100).any():
-            # Nothing sampled is supervised (each row stopped at once on the pad id, or had no room): keep the dataset rows.
+            if prompt is not None:  # TRL supervises the completion through its first EOS
+                new_labels[row, len(prompt):len(tokens)] = tokens[len(prompt):]
+        if not (new_labels != -100).any():  # no row had room to sample: keep the dataset rows
             return batch, False
         return (mx.array(new_ids), mx.array(new_lengths), mx.array(new_labels)), True
 
@@ -661,14 +711,12 @@ def load_teacher(model_name_or_path):
 def build_gkd_loss_fn(teacher_model, args, vocab_size, batch_size,
                       resident_bytes, system_bytes, student_model = None, teacher_policy = None):
     """``teacher_policy`` scores the teacher as the student under it (adapters off); ``teacher_model`` is then unused."""
-    beta = float(getattr(args, "gkd_beta", 0.5))
-    temperature = float(getattr(args, "gkd_temperature", 1.0))
-    chunk_size = int(getattr(args, "gkd_chunk_size", DEFAULT_CHUNK_SIZE))
-    validate_gkd_config(beta, temperature, getattr(args, "gkd_lmbda", 0.0))
-    candidate_k = _candidate_k(getattr(args, "gkd_candidate_k", None), vocab_size)
+    spec = gkd_spec(args)
+    beta, temperature, chunk_size = spec.beta, spec.loss_temperature, spec.chunk_size
+    candidate_k = _candidate_k(spec.candidate_k, vocab_size)
 
     # <= max_seq_length - 1 positions; a one-chunk batch runs unchunked: budget the costlier.
-    sequence_length = max(1, int(getattr(args, "max_seq_length", 512)) - 1)
+    sequence_length = max(1, spec.max_seq_length - 1)
     chunked = _is_chunked(chunk_size, sequence_length)
     if chunked and NAIVE_ACTIVATION_MULTIPLIER * chunk_size > CHUNKED_ACTIVATION_MULTIPLIER * sequence_length:
         sequence_length, chunked = chunk_size, False
@@ -679,7 +727,7 @@ def build_gkd_loss_fn(teacher_model, args, vocab_size, batch_size,
         resident_bytes = resident_bytes,
         system_bytes = system_bytes,
         chunked = chunked,
-        skip = bool(getattr(args, "gkd_skip_memory_preflight", False)),
+        skip = spec.skip_memory_preflight,
     )
 
     hidden_route = None
