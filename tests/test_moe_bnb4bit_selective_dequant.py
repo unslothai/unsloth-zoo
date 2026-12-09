@@ -53,8 +53,9 @@ class _Experts(nn.Module):
 @pytest.fixture(autouse = True)
 def _env(monkeypatch):
     # These pin the dequant path they test: the fused NF4 GEMM (UNSLOTH_MOE_NF4_FUSED) dequantizes nothing.
-    for key in ("UNSLOTH_MOE_SELECTIVE_DEQUANT", "UNSLOTH_MOE_DEQUANT_CHUNK_EXPERTS", "UNSLOTH_MOE_RECOMPUTE", "UNSLOTH_MOE_NF4_FUSED"):
+    for key in ("UNSLOTH_MOE_SELECTIVE_DEQUANT", "UNSLOTH_MOE_DEQUANT_CHUNK_EXPERTS", "UNSLOTH_MOE_RECOMPUTE"):
         monkeypatch.delenv(key, raising = False)
+    monkeypatch.setenv("UNSLOTH_MOE_NF4_FUSED", "0")   # unset is fused auto on sm120
     if DEVICE == "cpu":
         monkeypatch.setattr(mu, "_check_torch_grouped_mm_supported", lambda: True)
         monkeypatch.setattr(mu, "_transposed_view_grouped_mm_is_safe", lambda: True)
@@ -258,8 +259,7 @@ def _routed_all(T, monkeypatch):
 
 
 def test_scratch_cap_chunks_the_whole_stack_bit_exactly(monkeypatch):
-    """UNSLOTH_MOE_DEQUANT_MAX_MB bounds one projection's dequantized stack: every expert is routed (the auto plan
-    declines), yet the stack is read in chunks and the result is the whole-stack one bit for bit."""
+    """Scratch cap (UNSLOTH_MOE_DEQUANT_MAX_MB) chunks a fully routed stack, bit-exactly."""
     monkeypatch.delenv("UNSLOTH_MOE_DEQUANT_MAX_MB", raising = False)
     experts = _Experts(True)
     hidden, top_k_index, top_k_weights, lora = _routed_all(64, monkeypatch)
@@ -308,8 +308,7 @@ def test_scratch_fraction_follows_the_experts_class_and_the_card(monkeypatch):
     assert mu._auto_dequant_chunk_experts(MINI, torch.float16, _Flagged(), torch.device("cpu")) == 0
     chunk = mu._auto_dequant_chunk_experts(MINI, torch.float16, _Flagged(), cuda0)
     assert chunk == int(cap // (2304 * 2304 * 2)) == 36   # 4 chunks
-    # Stacks up to twice the cap stay whole without reading free memory: Mini's down stack alone (0.63 GiB), or Mini
-    # on a 40 GB card.
+    # Stacks up to twice the cap stay whole with no free-memory read, e.g. Mini's down stack.
     calls = []
     _headroom(monkeypatch, 0.0, calls)
     assert mu._auto_dequant_chunk_experts(MINI[1:], torch.float16, _Flagged(), cuda0) == 0
@@ -328,9 +327,8 @@ def _checkpoint_frame():
 
 
 def test_auto_chunking_waits_for_memory_need(monkeypatch):
-    """A 24 GB card holds Mini's 1.27 GiB stack while memory is free: no chunking, so no host sync per MoE call. Once
-    the stack does not fit, that device chunks, and a checkpoint replay of that call chunks without a new reading (it
-    matches its first pass); other devices are unaffected."""
+    """A 24 GB card holds Mini's 1.27 GiB stack unchunked while memory is free (no host sync); a
+    device that cannot fit chunks, and checkpoint replays match their first pass."""
     monkeypatch.delenv("UNSLOTH_MOE_DEQUANT_MAX_MB", raising = False)
     for index in (0, 1):
         monkeypatch.setitem(mu._DEVICE_TOTAL_BYTES, index, int(21.96 * 2**30))   # L4
@@ -356,9 +354,7 @@ def test_auto_chunking_waits_for_memory_need(monkeypatch):
 
 
 def test_a_transient_shortfall_clears_once_memory_is_back(monkeypatch):
-    """One short reading (an eval spike, a fragmented moment) must not chunk the device for the rest of the process:
-    the next call reads the headroom again and goes back to the whole stack (no host sync, kept checkpoint base). A
-    checkpoint replay instead takes its own first pass's decision back, whichever way memory moved since."""
+    """A transient memory shortfall must not chunk a device for good; replays keep the first decision."""
     monkeypatch.delenv("UNSLOTH_MOE_DEQUANT_MAX_MB", raising = False)
     monkeypatch.setitem(mu._DEVICE_TOTAL_BYTES, 0, int(21.96 * 2**30))   # L4
     cuda0 = torch.device("cuda", 0)
@@ -377,9 +373,7 @@ def test_a_transient_shortfall_clears_once_memory_is_back(monkeypatch):
 
 
 def test_replay_keeps_its_own_layers_first_pass_decision(monkeypatch):
-    """Two checkpointed layers on one card: A decides 0 at 8 GiB free, B decides 55 at 2.5 GiB. Each replay (B first,
-    as backward runs) takes its own first pass's decision back, whatever the headroom reads then, and a retained
-    graph's second backward does again; a device-wide verdict would hand B's 55 to A's replay."""
+    """Checkpointed layers on one card each keep their own first-pass chunk decision, not device-wide."""
     monkeypatch.delenv("UNSLOTH_MOE_DEQUANT_MAX_MB", raising = False)
     monkeypatch.setitem(mu._DEVICE_TOTAL_BYTES, 0, int(21.96 * 2**30))   # L4
     cuda0 = torch.device("cuda", 0)
@@ -406,8 +400,7 @@ def test_replay_keeps_its_own_layers_first_pass_decision(monkeypatch):
 
 
 def test_capture_check_asks_the_counts_device(monkeypatch):
-    """A graph captured on cuda:1 while cuda:0 is current: the plan must see the capture on the counts' device and
-    not read the counts on the host (a copy during capture fails)."""
+    """Plan sees the capture on counts' device (cuda:1), never via a host read (copies fail in capture)."""
     import contextlib
 
     experts = _Experts(True)
@@ -459,8 +452,7 @@ def test_unflagged_models_skip_the_scratch_cap_prep(monkeypatch):
 
 
 def test_scratch_cap_keeps_a_sparse_plan_that_already_fits(monkeypatch):
-    """Two routed rows under a five-expert cap: the sync-free plan reads two experts, inside the cap, so it is kept
-    rather than replaced by a chunked whole-stack read (two chunks, six experts and a host sync)."""
+    """Sync-free plan under the cap is kept; chunking the whole stack would add a host sync."""
     experts = _Experts(True)
     sources = (experts.gate_up_proj, experts.down_proj)
     per_expert = 2 * I * H * 2
@@ -478,9 +470,7 @@ def test_scratch_cap_keeps_a_sparse_plan_that_already_fits(monkeypatch):
 
 
 def test_scratch_cap_chunks_only_the_routed_experts(monkeypatch):
-    """Over the cap the chunked plan already reads the counts on the host, so it reads the routed experts only (6 of
-    16 here, in chunks of 4), not every expert of each chunk a token reaches; values match the whole stack bit for
-    bit."""
+    """Over the cap, chunks dequantize only routed experts, read on the host; output matches bit for bit."""
     monkeypatch.delenv("UNSLOTH_MOE_DEQUANT_MAX_MB", raising = False)
     torch.manual_seed(0)
     experts = _Experts(True)
@@ -504,3 +494,30 @@ def test_scratch_cap_chunks_only_the_routed_experts(monkeypatch):
     stats = mu.SELECTIVE_DEQUANT_STATS
     assert stats["experts_dequantized"] == 4 * 6        # gate_up + down, forward + backward, 6 routed each
     assert stats["dequant_calls"] == 4 * 2              # chunks of 4 + 2
+
+
+def test_fused_gate_up_still_plans_the_down_stack(monkeypatch):
+    """gate_up on the fused NF4 kernel (sm120 default) builds no plan there: the down stack plans on its own, so it is
+    not read whole in forward and backward."""
+    torch.manual_seed(5)
+    experts = _Experts(False)
+    T = 3
+    hidden = torch.randn(T, H, dtype = torch.bfloat16, device = DEVICE)
+    pool = torch.tensor([2, 7, 11, 12, 15], device = DEVICE)
+    top_k_index = pool[torch.stack([torch.randperm(5, device = DEVICE)[:TOP_K] for _ in range(T)])]
+    top_k_weights = torch.rand(T, TOP_K, dtype = torch.bfloat16, device = DEVICE)
+    real = mu._nf4_fused_base_mm
+
+    def fused_gate_up(inputs, offsets, source, proj_type, *args):
+        if proj_type != "gate_up":
+            return None
+        w = mu.preprocess_weight(mu._get_base_weight(source, inputs.dtype), "gate_up", H, None, experts_module = experts)
+        return mu._grouped_mm_with_backward_fix(inputs, w, offsets)
+
+    monkeypatch.setattr(mu, "_nf4_fused_base_mm", fused_gate_up)
+    out, _ = _run(experts, hidden, top_k_index, top_k_weights, {}, monkeypatch)
+    stats = mu.SELECTIVE_DEQUANT_STATS
+    assert stats["plans"] == 1
+    # down only (gate_up fused), forward + backward, routed experts only
+    assert stats["experts_dequantized"] == 2 * T * TOP_K and stats["experts_total"] == 2 * E
+    monkeypatch.setattr(mu, "_nf4_fused_base_mm", real)

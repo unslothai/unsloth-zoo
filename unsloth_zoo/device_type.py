@@ -162,7 +162,6 @@ pass
 
 @functools.cache
 def _detect_amd_rocm_runtime():
-    # Fast path for Linux ROCm installs.
     if os.path.exists("/dev/kfd"):
         return True
     for env_key in ("ROCR_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES"):
@@ -454,9 +453,8 @@ def get_amd_flash_attn_func(device = None):
         import aiter as _aiter
         if hasattr(_aiter, "flash_attn_func"):
             return _aiter.flash_attn_func
-        # FlashAttnFunc.apply() needs 13+ positional args (ROCm/aiter:aiter/ops/mha.py), so it cannot be wrapped safely
-        # without the defaults for the installed aiter; return None to fall back to SDPA; aiter >= 0.7 should expose
-        # flash_attn_func.
+        # FlashAttnFunc.apply() needs 13+ positional args, so wrapping is unsafe without aiter's
+        # defaults; return None to fall back to SDPA; aiter >= 0.7 should expose flash_attn_func.
     except Exception:
         pass
     return None
@@ -503,7 +501,14 @@ def cpu_backend_allowed():
             not sys.platform.startswith("linux") and shutil.which("nvidia-smi") is not None
         )
     ):
-        return False
+        if not _windows_on_arm():
+            return False
+        # No CUDA PyTorch exists for Windows on Arm: no reinstall can drive this GPU.
+        warnings.warn(
+            "Unsloth: found an NVIDIA GPU, but PyTorch has no CUDA build for Windows on Arm, so training runs on "
+            "the CPU. Set UNSLOTH_DISABLE_CPU_FALLBACK=1 to raise instead.",
+            stacklevel = 2,
+        )
     # Ascend NPU driver without torch_npu: keep the install error too.
     if not _hidden_by("ASCEND_RT_VISIBLE_DEVICES") and (
         os.path.exists("/dev/davinci0") or shutil.which("npu-smi") is not None
@@ -518,6 +523,15 @@ def cpu_backend_allowed():
             stacklevel = 2,
         )
     return True
+
+
+def _windows_on_arm():
+    """An ARM64 Python on Windows. The build tag, not platform.machine(): that names the physical CPU (WMI, Python
+    3.12+), so an emulated x64 Python, which keeps the CUDA wheels, would read ARM64."""
+    if sys.platform != "win32":
+        return False
+    import sysconfig
+    return sysconfig.get_platform().strip().lower() == "win-arm64"
 
 
 def _intel_gpu_present():
@@ -546,8 +560,7 @@ def get_device_type():
     if _IS_MLX:
         return "mlx"
     if _GPU_INIT_SKIPPED:
-        # Checked before the hardware probes: __init__.py publishes cpu unconditionally, so checking only in the
-        # no-accelerator fallback left a CUDA host with both.
+        # Check before probes: __init__.py always publishes cpu, so a CUDA host reports both.
         return "cpu"
     if cpu_backend_forced():
         return "cpu"
@@ -581,8 +594,7 @@ def get_device_type():
     other = None
     if hasattr(torch, "accelerator") and torch.accelerator.is_available():
         other = str(torch.accelerator.current_accelerator())
-    # An active accelerator Unsloth does not drive (hpu, mtia, ...) keeps its error instead of training on CPU; a Mac
-    # without MLX (mps) is the exception, where CPU is supported.
+    # Other accelerators (hpu, mtia, ...) keep their error, not CPU; mps without MLX is exempt.
     if fallback == "cpu" and other not in (None, "mps"):
         fallback = None
     if fallback is not None:

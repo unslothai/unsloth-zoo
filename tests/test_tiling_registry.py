@@ -615,6 +615,48 @@ def test_tensor_parallel_modules_are_skipped(monkeypatch, tmp_path):
 
 
 @needs_registry
+def test_unsloth_tensor_parallel_regions_are_tiled(monkeypatch, tmp_path):
+    import torch.distributed as dist
+    if not dist.is_available() or not dist.is_gloo_available():
+        pytest.skip("needs gloo")
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.tensor import Replicate, distribute_tensor
+    dist.init_process_group("gloo", init_method = f"file://{tmp_path / 'store'}", rank = 0, world_size = 1)
+    def _region_pre_hook(module, args):
+        return None
+
+    def _region_post_hook(module, args, output):
+        return None
+
+    _region_pre_hook.__module__ = _region_post_hook.__module__ = "unsloth.models.tp_native"
+    try:
+        def region(foreign = False):
+            model = _Holder(lambda: type("FooMLP", (_TokenMLP,), {})(), n = 1)
+            mesh = init_device_mesh("cpu", (1,), mesh_dim_names = ("tp",))
+            mlp = model.layers[0].mlp
+            for lin in (mlp.up, mlp.down):
+                lin.weight = torch.nn.Parameter(distribute_tensor(lin.weight.data, mesh, [Replicate()]))
+            mlp._unsloth_tp_kind, mlp._unsloth_tp_group, mlp._unsloth_tp_local_width = "mlp", mesh.get_group(), 4
+            mlp.register_forward_pre_hook(_region_pre_hook)
+            mlp.register_forward_hook(_region_post_hook)
+            if foreign:
+                mlp.down.register_forward_hook(lambda m, a, o: o)
+            return model
+        model = region()
+        assert R.install(model, "rows:2", verbose = False).tiled
+        mlp = model.layers[0].mlp
+        assert R.is_tiled(mlp) and mlp._unsloth_tiling.intermediate == 4
+        assert mlp.__dict__["forward"].__func__._unsloth_tiled_forward and len(mlp._forward_pre_hooks) == 1
+        report = R.install(region(foreign = True), "rows:2", verbose = False)
+        assert not report.tiled and report.skipped[0][2].startswith("tensor parallel")
+        monkeypatch.setenv("UNSLOTH_TILED_MLP_TP", "0")
+        report = R.install(region(), "rows:2", verbose = False)
+        assert not report.tiled and report.skipped[0][2] == "tensor parallel (UNSLOTH_TILED_MLP_TP=0)"
+    finally:
+        dist.destroy_process_group()
+
+
+@needs_registry
 def test_two_identical_instances_run_their_own_inner_forward():
     a, b = (type("FooMLP", (_TokenMLP,), {})() for _ in range(2))
     b.load_state_dict(a.state_dict())

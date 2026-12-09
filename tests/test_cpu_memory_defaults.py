@@ -68,7 +68,6 @@ def test_auto_gradient_checkpointing(monkeypatch, choice, ram, env, expect_off):
     assert bool(result) is expect_off
     assert args.gradient_checkpointing is (not expect_off)
     assert model.is_gradient_checkpointing is (not expect_off)
-    # Idempotent: a second trainer on the same model / args changes nothing more.
     trainer._auto_cpu_gradient_checkpointing(model, args)
     assert args.gradient_checkpointing is (not expect_off)
 
@@ -216,8 +215,7 @@ def test_auto_gradient_checkpointing_counts_sdpa_dropout_scores(monkeypatch, dro
 
 
 def test_available_ram_honours_a_cgroup_v1_container_limit(monkeypatch, tmp_path):
-    """A cgroup v1 container (Docker on RHEL 8 / Amazon Linux 2) sees the host's MemAvailable in /proc/meminfo: the
-    16-bit and no-checkpointing decisions must use the container's own limit, or a model that fits the host OOMs."""
+    """cgroup v1 sees host MemAvailable: use the container limit, or a host-fitting model OOMs."""
     import types
     import psutil
     import unsloth_zoo.hf_xet_tuning as xet
@@ -265,9 +263,8 @@ def _stored_dtypes(model):
 
 
 def test_default_frozen_bf16_is_for_training_only():
-    """Frozen bf16 storage upcasts every projection per call, which made decode ~26% slower on CPUs without native
-    bf16. The default is kept for training only: generate() / for_inference upcast the frozen weights to fp32 once
-    (outputs unchanged), for_training / get_peft_model store them in bf16 again, bit for bit."""
+    """Frozen bf16 is train-only: upcasts slow decode without native bf16; generate()/for_inference
+    upcast once to fp32 (same outputs); for_training, get_peft_model restore bf16 exactly."""
     from unsloth_zoo.cpu import loader
     model, reference = _tiny_bf16_llama("training")
     original = {k: v.clone() for k, v in model.state_dict().items() if v.dtype == torch.bfloat16}
@@ -298,3 +295,36 @@ def test_frozen_bf16_get_peft_model_restores_bf16_and_forced_storage_stays():
     forced.generate(input_ids = torch.tensor([[1, 2]]), max_new_tokens = 2, do_sample = False, pad_token_id = 0)
     loader.FastCPUModel.for_inference(forced)
     assert _stored_dtypes(forced) == {torch.bfloat16}
+
+
+@pytest.mark.parametrize("chunked, ram_mib, trainable, expect_off", [
+    (False, 4180, False, True), (False, 4180, True, False),  # stock CE: full logits budgeted
+    (True, 430, False, True), (True, 430, True, False),      # chunked CE: one chunk of logits
+    (False, 430, False, False),                              # same RAM without the chunked CE keeps checkpointing
+    ("smoothed", 430, False, False),                         # label smoothing pops labels: full logits again
+    ("hooked_head", 430, False, False),                      # a hooked (e.g. adapted) head runs the stock forward
+])
+def test_auto_gradient_checkpointing_budget_leaves_room_for_optimizer_states(monkeypatch, chunked, ram_mib, trainable,
+                                                                              expect_off):
+    """2 x 2048 tokens of a 2 layer fp32 SDPA model with a 32k vocabulary budget ~78 MiB of activations plus ~1996 MiB
+    of stock CE logits (~124 MiB as one CE chunk). Full fine-tuning first reserves a gradient and two AdamW moments for
+    its ~4.2M weights (~64 MiB), which leaves too little at the same free RAM."""
+    from transformers import LlamaConfig, LlamaForCausalLM
+    from unsloth_zoo.cpu import trainer
+    monkeypatch.setattr(trainer, "available_ram", lambda: ram_mib << 20)
+    monkeypatch.delenv("UNSLOTH_CPU_AUTO_GC", raising = False)
+    monkeypatch.delenv("LOCAL_WORLD_SIZE", raising = False)
+    monkeypatch.delenv("UNSLOTH_CPU_CE_CHUNK_ELEMENTS", raising = False)
+    config = LlamaConfig(vocab_size = 32000, hidden_size = 64, intermediate_size = 128, num_hidden_layers = 2,
+                         num_attention_heads = 4, num_key_value_heads = 2, attn_implementation = "sdpa")
+    model = LlamaForCausalLM(config)
+    model.requires_grad_(trainable)
+    model._unsloth_cpu_chunked_ce = bool(chunked)
+    if chunked == "hooked_head":
+        model.lm_head.register_forward_hook(lambda module, args, output: output)
+    model._unsloth_cpu_gradient_checkpointing = "unsloth"
+    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs = {"use_reentrant": False})
+    args = _GcArgs(length = 2048, batch = 2)
+    args.label_smoothing_factor = 0.1 if chunked == "smoothed" else 0.0
+    assert bool(trainer._auto_cpu_gradient_checkpointing(model, args)) is expect_off
+    assert args.gradient_checkpointing is (not expect_off)

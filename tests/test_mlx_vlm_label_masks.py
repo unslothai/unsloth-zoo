@@ -806,6 +806,33 @@ def test_vlm_gemma4_images_reach_the_processor_unshrunk():
     assert _resolve_vlm_image_size(None, {"vision_config": {}}, sized) == 448
 
 
+def test_vlm_image_size_skips_encoder_tile_size():
+    from types import SimpleNamespace
+
+    from unsloth_zoo.mlx.utils import _resolve_vlm_image_size
+
+    inkling2_cfg = {"vision_config": {"native_patch_size": 20, "adapter_merge_size": 2}}
+    inkling2_proc = SimpleNamespace(image_processor=SimpleNamespace(size={"height": 40, "width": 40}))
+    assert _resolve_vlm_image_size(None, inkling2_cfg, inkling2_proc) == 512
+    sub_tile_proc = SimpleNamespace(image_processor=SimpleNamespace(size={"height": 20, "width": 20}))
+    assert _resolve_vlm_image_size(None, inkling2_cfg, sub_tile_proc) == 512
+
+    inkling1_cfg = SimpleNamespace(vision_config=SimpleNamespace(patch_size=40))
+    inkling1_proc = SimpleNamespace(
+        image_processor=SimpleNamespace(size={"height": 40, "width": 40}, patch_size=40)
+    )
+    assert _resolve_vlm_image_size(None, inkling1_cfg, inkling1_proc) == 512
+
+    ip_only_proc = SimpleNamespace(image_processor=SimpleNamespace(size=40, patch_size=40))
+    assert _resolve_vlm_image_size(None, {"vision_config": {}}, ip_only_proc) == 512
+
+    small_cfg = {"vision_config": {"patch_size": 14, "spatial_merge_size": 2}}
+    tile_merged_proc = SimpleNamespace(image_processor=SimpleNamespace(size={"height": 28, "width": 28}))
+    assert _resolve_vlm_image_size(None, small_cfg, tile_merged_proc) == 512
+    small_proc = SimpleNamespace(image_processor=SimpleNamespace(size={"height": 224, "width": 224}))
+    assert _resolve_vlm_image_size(None, small_cfg, small_proc) == 224
+
+
 def test_vlm_processor_inputs_retries_duplicate_add_special_tokens():
     from unsloth_zoo.mlx.utils import _processor_vlm_inputs
 
@@ -1534,6 +1561,35 @@ def test_detached_quantization_record_matches_a_kept_load(mode, override):
     assert kept_map
     assert dropped._unsloth_released_quantization_map == kept_map
 
+
+
+def test_detached_quantization_record_skips_a_weight_its_module_reads():
+    from unsloth_zoo.mlx import loader
+
+    class _Speech(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.proj, self.out = nn.Linear(64, 64), nn.Linear(64, 64)
+
+        def __call__(self, x):
+            return self.out(x)[: self.proj.weight.shape[0]]
+
+    def build():
+        model = _ToyVLM()
+        model.tts = _Speech()
+        return model
+
+    spec = loader._MLXQuantizationSpec(enabled=True, bits=4, group_size=64, mode="affine")
+    kept, dropped = build(), build()
+    kept, _ = loader._apply_mlx_quantization(kept, {}, spec, is_vlm=True)
+    kept_map = {
+        path: entry for path, entry in loader._effective_mlx_quantization_map(kept).items() if path.startswith("tts")
+    }
+    detached = loader._detach_vision_modules(dropped)
+    loader._record_detached_quantization(dropped, detached, spec, None)
+    assert loader._settle_detached_vision(dropped, detached) > 0
+    assert list(kept_map) == ["tts.out"]
+    assert dropped._unsloth_released_quantization_map == kept_map
 
 
 @pytest.mark.parametrize("mode", ["affine", "nf4_dense"])
@@ -4713,6 +4769,37 @@ def test_connectors_between_a_tower_and_the_decoder_are_not_quantized():
     # A text model's own layers of the same names are still quantized.
     text = mlx_loader._compose_mlx_quant_predicate(object(), mlx_loader._MLXQuantizationSpec(), is_vlm=False)
     assert all(text(path, object()) for path in kept)
+
+
+def test_a_linear_whose_weight_an_ancestor_reads_is_not_quantized():
+    import unsloth_zoo.mlx.loader as mlx_loader
+
+    class _Router(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.linear = nn.Linear(4, 2)
+
+        def __call__(self, x):
+            return x.astype(mx.float32) @ self.linear.weight.astype(mx.float32).T
+
+    class _Layer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.self_attn = _module_tree(q_proj=nn.Linear(4, 4), o_proj=nn.Linear(4, 4))
+            self.mlp = _module_tree(gate=_Router(), down_proj=nn.Linear(4, 4))
+
+        def __call__(self, x):
+            return x.astype(self.self_attn.o_proj.weight.dtype)
+
+    model = _module_tree(layers=[_Layer(), _Layer()])
+    for spec in (
+        mlx_loader._MLXQuantizationSpec(),
+        mlx_loader._MLXQuantizationSpec(quantize_embeddings=True),
+        mlx_loader._MLXQuantizationSpec(quantize_modules=("mlp", "self_attn")),
+    ):
+        predicate = mlx_loader._compose_mlx_quant_predicate(model, spec, is_vlm=False)
+        quantized = {path for path, module in model.named_modules() if isinstance(module, nn.Linear) and predicate(path, module)}
+        assert quantized == {f"layers.{i}.{leaf}" for i in (0, 1) for leaf in ("self_attn.q_proj", "mlp.down_proj")}, spec
 
 
 def _module_tree(base=nn.Module, **children):

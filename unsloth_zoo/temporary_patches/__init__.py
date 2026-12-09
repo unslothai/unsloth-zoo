@@ -34,6 +34,7 @@ from .qwen3_moe import *
 from .qwen3_moe_float32 import *
 from .qwen3_vl_moe import *
 from .qwen3_next_moe import *
+from .qwen2_moe import *
 from .qwen3_5_moe import *
 from .qwen4_exp import *
 from .glm4_moe import *
@@ -73,9 +74,10 @@ from .fp8_uncontained_weights import *
 from .fp8_partial_block_dequant import *
 from .flex_attention_bwd import *
 from .inductor_stride_guard import *
+from .grouped_mm_fallback_backward import *
+from .inductor_nonowning_inplace import *
 from .remote_code_vlm import *
-# Eager-fallback hook unsloth calls when backward dies inside activation checkpointing; imported by name since utils
-# exports names this package never re-exports.
+# Eager fallback for backward in checkpointing; imported by name as utils exports extra names.
 from .utils import (
     eager_fallback_state,
     force_eager_fallback,

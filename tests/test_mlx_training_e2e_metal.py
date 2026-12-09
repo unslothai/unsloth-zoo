@@ -460,6 +460,96 @@ def test_a_checkpointed_layer_hands_its_shared_dict_writes_to_later_layers():
 
 
 @metal_only
+@pytest.mark.parametrize("appends", ["input", "output"])
+@pytest.mark.parametrize("keyword", [False, True])
+def test_a_checkpointed_layer_hands_its_list_appends_to_later_layers(appends, keyword):
+    # Inkling 2's layers append to `blocks`, the residual history every later layer mixes.
+    class Layer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.proj = nn.Linear(8, 8)
+
+        def __call__(self, x, blocks):
+            if blocks:
+                blocks[-1] = blocks[-1] * 0.5  # replaced in place, not appended
+            blocks.append(mx.stop_gradient(x * 2))  # a write with no gradient must not shift the others' cotangents
+            if appends == "input":
+                blocks.append(x)
+            out = self.proj(mx.stack([*blocks, x]).sum(0))
+            if appends == "output":
+                blocks.append(out)  # also an output: its cotangent must not be dropped
+            return out
+
+    mx.random.seed(0)
+    layers, x = [Layer() for _ in range(3)], mx.random.normal((2, 3, 8))
+
+    def loss(params, x):
+        for layer, p in zip(layers, params):
+            layer.update(p)
+        blocks = []
+        for layer in layers:
+            x = layer(x, blocks=blocks) if keyword else layer(x, blocks)
+        return (x ** 2).sum() + mx.stack(blocks).sum()
+
+    params = [layer.trainable_parameters() for layer in layers]
+    expected = mx.value_and_grad(loss, argnums=(0, 1))(params, x)
+    mlx_utils._patch_layer_class_for_gc(Layer)
+    try:
+        got = mx.value_and_grad(loss, argnums=(0, 1))(params, x)
+    finally:
+        mlx_utils._unpatch_layer_class_gc(Layer)
+    (loss_got, (grads, dx)), (loss_ref, (ref_grads, ref_dx)) = got, expected
+    assert mx.allclose(loss_got, loss_ref).item() and mx.allclose(dx, ref_dx, atol=1e-4).item()
+    for layer_grads, layer_ref in zip(grads, ref_grads):
+        for key in ("weight", "bias"):
+            assert mx.allclose(layer_grads["proj"][key], layer_ref["proj"][key], atol=1e-4).item()
+
+
+@metal_only
+@pytest.mark.parametrize("shared", [list, dict])
+def test_a_compiled_step_with_checkpointed_shared_writes_frees_its_layers(shared):
+    import gc
+    import weakref
+
+    class Layer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.proj = nn.Linear(8, 8)
+
+        def __call__(self, x, state):
+            if isinstance(state, list):
+                state.append(x)
+            else:
+                state[len(state)] = x
+            return self.proj(mx.stack(list(state.values()) if isinstance(state, dict) else state).sum(0))
+
+    class Model(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layers = [Layer() for _ in range(2)]
+
+        def __call__(self, x):
+            state = shared()
+            for layer in self.layers:
+                x = layer(x, state)
+            return (x ** 2).sum()
+
+    def run():
+        model = Model()
+        step = mx.compile(nn.value_and_grad(model, model), inputs=model.state, outputs=model.state)
+        mx.eval(step(mx.random.normal((2, 3, 8))))
+        return weakref.ref(model.layers[0])
+
+    mlx_utils._patch_layer_class_for_gc(Layer)
+    try:
+        ref = run()
+    finally:
+        mlx_utils._unpatch_layer_class_gc(Layer)
+    gc.collect()
+    assert ref() is None
+
+
+@metal_only
 @pytest.mark.parametrize("heads, T, dim, pays", [
     (8, 1536, 256, False), (8, 2048, 256, True), (8, 2048, 512, False), (8, 4096, 512, True)])
 def test_windowing_pays_only_past_the_break_even(heads, T, dim, pays):
@@ -602,9 +692,6 @@ def test_training_attention_differentiates_short_queries_and_sinks(T, mask, sink
     assert mx.allclose(got, mx.grad(reference)(q), atol=1e-4)
 
 
-STAGED = ("staged", "staged_below_floor", "staged_reference", "staged_off")
-
-
 @metal_only
 @pytest.mark.parametrize("case,shape,N,bits,route,value", [
     ("8bit_batched", (2, 768, 256), 1024, 8, "dense", 1), ("bias", (1, 1536, 256), 1024, 4, "dense", 3),
@@ -612,33 +699,24 @@ STAGED = ("staged", "staged_below_floor", "staged_reference", "staged_off")
     ("2bit", (1, 1536, 256), 1024, 2, None, 0), ("eval_policy", (1, 1536, 256), 1024, 4, "dense", 1),
     ("eval_reference", (1, 1536, 256), 1024, 4, "dense", 1), ("trainable_scales", (1, 1536, 256), 1024, 4, None, 0),
     ("at_cap", (1, 1536, 256), 1024, 4, "dense", 1), ("over_cap", (1, 1536, 256), 1024, 4, None, 0),
-    ("other_context", (1, 1536, 256), 1024, 4, None, 0), ("dense_off", (1, 1536, 2048), 2048, 4, None, 0),
-    ("staged", (1, 1024, 2048), 2048, 4, "staged", 1), ("staged_below_floor", (1, 1023, 2048), 2048, 4, None, 0),
-    ("staged_reference", (1, 1024, 2048), 2048, 4, "staged", 1), ("staged_off", (1, 1024, 2048), 2048, 4, None, 0)])
+    ("other_context", (1, 1536, 256), 1024, 4, None, 0), ("dense_off", (1, 1536, 2048), 2048, 4, None, 0)])
 def test_training_route_takes_large_frozen_projections(monkeypatch, case, shape, N, bits, route, value):
     (*rows, K), calls, native, x = shape, [], nn.QuantizedLinear.__call__, mx.zeros(shape, mx.bfloat16)
     for target, name in ((matmul, "simd_qmm_available"), (matmul, "_train_dequantize_kernel"),
                          (matmul.nax, "kernel_probe_passed")):
         monkeypatch.setattr(target, name, lambda *args: True)
-    # "dense_off" is staged-eligible but has no staged route
-    monkeypatch.setattr(matmul, "staged_train_qmm_available", lambda: case in STAGED)
-    for name in ("UNSLOTH_MLX_DENSE_TRAIN_QMM", "UNSLOTH_MLX_STAGED_TRAIN_QMM"):   # the defaults must route
-        monkeypatch.delenv(name, raising = False)
-    if case == "dense_off" or case in STAGED:
+    monkeypatch.delenv("UNSLOTH_MLX_DENSE_TRAIN_QMM", raising = False)   # the default must route
+    if case == "dense_off":
         monkeypatch.setenv("UNSLOTH_MLX_DENSE_TRAIN_QMM", "0")
-    if case == "staged_off":
-        monkeypatch.setenv("UNSLOTH_MLX_STAGED_TRAIN_QMM", "0")
     monkeypatch.setattr(matmul, "_DENSE_TRAIN_QMM_MAX_WEIGHTS", K * N + {"at_cap": 0, "over_cap": -1}.get(case, 1))
-    for owner, attr, kind in ((matmul, "_dense_train_qmm", "dense"),
-                              (matmul, "differentiable_staged_train_qmm", "staged")):
-        monkeypatch.setattr(owner, attr, lambda group_size, bits, kind = kind: lambda x, w, s, b: (
-            calls.append((kind, x.shape, bits)) or mx.ones((x.shape[0], w.shape[0]), x.dtype)))
+    monkeypatch.setattr(matmul, "_dense_train_qmm", lambda group_size, bits: lambda x, w, s, b: (
+        calls.append(("dense", x.shape, bits)) or mx.ones((x.shape[0], w.shape[0]), x.dtype)))
     base = nn.QuantizedLinear(K, N, bias = case == "bias", bits = bits)
     base.set_dtype(mx.bfloat16)
     base.update({"bias": mx.full((N,), 2, mx.bfloat16)} if case == "bias" else {})
     base.unfreeze(keys = ["scales"] if case == "trainable_scales" else [])
-    layer = base if case in ("eval_reference", "staged_reference") else LoRALinear.from_base(base, r = 8)
-    layer.train(case not in ("eval_policy", "eval_reference", "staged_reference"))
+    layer = base if case == "eval_reference" else LoRALinear.from_base(base, r = 8)
+    layer.train(case not in ("eval_policy", "eval_reference"))
     mlx_utils.acquire_mlx_training_patches()
     try:   # inference contracts on the native call hold while the route is installed
         assert inference._resolved_bindings(inference._DENSE_QMM_CONTRACT) is not None
@@ -652,7 +730,7 @@ def test_training_route_takes_large_frozen_projections(monkeypatch, case, shape,
 
 @metal_only
 def test_training_route_keeps_a_rebound_quantized_linear_call(monkeypatch):
-    monkeypatch.setattr(matmul, "available_train_qmm_routes", lambda: ("dense",))
+    monkeypatch.setattr(matmul, "dense_train_qmm_available", lambda: True)
     native, custom = nn.QuantizedLinear.__call__, lambda self, x: native(self, x) * 2
     for call, routed in ((custom, False), (native, True)):
         monkeypatch.setattr(nn.QuantizedLinear, "__call__", call)
@@ -680,35 +758,6 @@ def test_output_and_input_gradient_are_no_further_from_fp32_than_stock(bits):
         gaps = [mx.abs(got.astype(mx.float32) - ref) for got, ref in zip((y, dx), (want[0][0], want[1][0]))]
         errors[name] = [value.item() for gap in gaps for value in (gap.max(), gap.mean())]
     assert all(d <= 1.1 * s for d, s in zip(errors["dense"], errors["stock"])), errors
-
-
-@metal_only
-@pytest.mark.parametrize("M,N,K,group_size,ok", [
-    (1024, 2048, 2048, 64, True), (1023, 2048, 2048, 64, False), (1024, 1984, 2048, 64, False),
-    (1024, 2048, 1984, 64, False), (1024, 32768, 2048, 64, True), (1024, 32832, 2048, 64, False),
-    (1024, 2048, 32768, 64, True), (1024, 2048, 32832, 64, False), (1024, 16384, 16384, 64, True),
-    (1024, 16384, 16448, 64, False), (1024, 2080, 2048, 64, False), (1024, 2048, 2080, 32, False),
-    (1024, 2048, 2112, 128, False)])
-def test_staged_route_shape_limits(M, N, K, group_size, ok):
-    assert matmul.staged_train_qmm_supported(M, N, K, group_size) is ok
-
-
-@metal_only
-def test_staged_route_is_available_only_on_nax():
-    assert bool(matmul.staged_train_qmm_available()) is (
-        matmul.nax.nax_available() and matmul.nax.gap_open("staged_train_qmm"))
-
-
-@pytest.mark.skipif(not (_METAL and matmul.nax.nax_available()), reason = "needs NAX")
-def test_staged_forward_and_dx_are_stock_bit_for_bit():
-    matmul.probe_staged_qmm()
-    w, scales, biases = mx.quantize((mx.random.normal((4096, 2048), key = mx.random.key(3)) * 0.02).astype(
-        mx.bfloat16), group_size = 64, bits = 4)
-    x, r = (mx.random.normal((1024, n), key = mx.random.key(k)).astype(mx.bfloat16) for k, n in ((1, 2048), (2, 4096)))
-    stock, staged = (mx.vjp(f, [x], [r]) for f in (
-        lambda x: mx.quantized_matmul(x, w, scales, biases, group_size = 64, bits = 4),
-        lambda x: matmul.differentiable_staged_train_qmm(64, 4)(x, w, scales, biases)))
-    assert all(mx.array_equal(a, b).item() for a, b in zip(stock[0] + stock[1], staged[0] + staged[1]))
 
 
 def _causal(T, S):
@@ -1011,6 +1060,32 @@ def test_gelu_approx_keeps_stock_forward_with_finite_half_gradient(dtype):
         for c in (1.0, 1000.0):
             g = grad(gelu, mx.array([1.0, 150.0, -150.0, 300.0, -60000.0], dtype=dt), c)
             assert g.tolist() == [grad(stock, mx.array([1.0], dtype=dt), c).item(), c, 0.0, c, 0.0]
+
+
+@metal_only
+@pytest.mark.parametrize("dtype", ["float32", "bfloat16"])
+def test_gelu_approx_keeps_shapes_when_first_traced_inside_a_gradient(dtype):
+    mlx_utils.apply_gelu_approx_finite_grad()
+    dt = getattr(mx, dtype)
+    geglu = mx.compile(lambda gate, x: nn.gelu_approx(gate) * x, shapeless=True)
+    for ndim, f in ((5, nn.gelu_approx), (3, lambda x: geglu(x, x))):
+        big, small = mx.ones((4,) + (2,) * (ndim - 1), dt), mx.ones((2,) * ndim, dt)
+        # A constant input: no tracer. The float16 branch keeps mlx's clipped body and with it this failure.
+        mx.grad(lambda w: (w * f(big).astype(mx.float32)).sum())(mx.array(1.0))
+        assert f(small).shape == small.shape
+
+
+@metal_only
+def test_trainer_installs_gelu_approx_for_a_caller_built_model(monkeypatch, tmp_path):
+    from unsloth_zoo.mlx.trainer import MLXTrainer, MLXTrainingConfig
+
+    activations = importlib.import_module("mlx.nn.layers.activations")
+    other = mx.compile(lambda x: x, shapeless=True)
+    monkeypatch.setattr(nn, "gelu_approx", other)
+    monkeypatch.setattr(activations, "gelu_approx", other)
+    MLXTrainer(nn.Linear(4, 4), None, [{"text": "a"}],
+               args=MLXTrainingConfig(output_dir=str(tmp_path), report_to="none", max_steps=1))
+    assert nn.gelu_approx is activations.gelu_approx is mlx_utils._MLX_GELU_APPROX_FINITE_GRAD
 
 
 @metal_only
@@ -1458,7 +1533,7 @@ def test_lora_sft_baseline_loss_value_clip(tmp_path):
 _NormTok = type("Tok", (), {"pad_token_id": 0, "eos_token_id": 0})
 
 
-def _cce_text_model(rows, dim, *, quantized, lora=False, calls=None, softcap=0.0):
+def _cce_text_model(rows, dim, *, quantized, lora=False, calls=None, softcap=0.0, kept=None):
     from types import SimpleNamespace
     from mlx_lm.tuner.lora import LoRALinear
     from unsloth_zoo.mlx.cce.runtime_cce import _apply_softcap
@@ -1498,11 +1573,12 @@ def _cce_text_model(rows, dim, *, quantized, lora=False, calls=None, softcap=0.0
             else:
                 self.lm_head = base
             self.args = SimpleNamespace(tie_word_embeddings=False, final_logit_softcapping=softcap)
+            self.config = SimpleNamespace(unpadded_vocab_size=kept)
 
         def __call__(self, ids):
             if calls is not None:
                 calls.append("model")
-            return _apply_softcap(self.lm_head(self.model(ids)), softcap)
+            return _apply_softcap(self.lm_head(self.model(ids)), softcap)[..., :kept]
 
     return Model()
 
@@ -1645,6 +1721,83 @@ def test_cce_rotates_hidden_states_into_a_hadamard_packed_head(monkeypatch, pack
     logits = model(ids[:, :-1]).astype(mx.float32)
     dense = nn.losses.cross_entropy(logits, ids[:, 1:], reduction="none")
     assert mx.allclose(ce, dense * supervised, atol=1e-4, rtol=1e-4).item()
+    model.get_input_embeddings = lambda *args, **kwargs: None
+    monkeypatch.setattr(mlx_utils, "_vlm_cce_forward", lambda m, b, **kwargs: (
+        m.model(b["input_ids"][:, :-1]), b["input_ids"][:, 1:], mx.array(b["input_ids"][:, 1:].size)))
+    vlm_loss = mlx_utils.make_vlm_cce_loss_fn(model)
+    assert vlm_loss._unsloth_cce_backend == "runtime-cce"
+    assert vlm_loss(model, {"input_ids": ids})[0].item() == pytest.approx(dense.mean().item(), rel=1e-4)
+
+
+@metal_only
+@pytest.mark.parametrize("vlm", [False, True])
+@pytest.mark.parametrize("own_knob", [False, True])
+def test_cce_reads_the_logit_softcap_from_the_text_config(monkeypatch, vlm, own_knob):
+    # Inkling 2 keeps final_logit_softcapping only on its text config; Gemma 4 turns its cap off by setting the knob
+    # on the model to None while its config keeps one.
+    from types import SimpleNamespace
+
+    mx.random.seed(0)
+    calls = []
+    model = _cce_text_model(2053, 64, quantized=False, softcap=0.0 if own_knob else 2.0, calls=calls)
+    model.args = SimpleNamespace(tie_word_embeddings=False)
+    model.config = SimpleNamespace(final_logit_softcapping=2.0)
+    if own_knob:
+        model.final_logit_softcapping = None
+    model.model.embed_tokens.weight *= 20  # logits well past the cap
+    ids = mx.random.randint(0, 2053, (1, 65))
+    logits = model(ids[:, :-1]).astype(mx.float32)
+    dense = nn.losses.cross_entropy(logits, ids[:, 1:], reduction="mean").item()
+    if vlm:
+        model.get_input_embeddings = lambda *args, **kwargs: None
+        monkeypatch.setattr(mlx_utils, "_vlm_cce_forward", lambda m, b, **kwargs: (
+            m.model(b["input_ids"][:, :-1]), b["input_ids"][:, 1:], mx.array(b["input_ids"][:, 1:].size)))
+        loss_fn = mlx_utils.make_vlm_cce_loss_fn(model)
+        run = lambda: loss_fn(model, {"input_ids": ids})[0]
+    else:
+        loss_fn = mlx_utils.make_cce_loss_fn(model)
+        run = lambda: loss_fn(model, ids, mx.array([[0, 65]], dtype=mx.int32))[0]
+    assert loss_fn._unsloth_cce_backend == "runtime-cce"
+    calls.clear()
+    assert run().item() == pytest.approx(dense, rel=1e-4)
+    assert "model" not in calls
+
+
+@metal_only
+@pytest.mark.parametrize("head", ["dense", "quantized", "lora"])
+def test_cce_scores_only_the_head_rows_the_forward_keeps(monkeypatch, head):
+    # Inkling 2 pads its head past the vocabulary and slices logits to unpadded_vocab_size.
+    from unsloth_zoo.mlx import preference
+
+    mx.random.seed(0)
+    lora = head == "lora"
+    calls = []
+    model = _cce_text_model(2049, 1024 if lora else 64, quantized=head == "quantized", lora=lora, calls=calls,
+                            kept=2049)
+    tokens = 2048 if lora else 64
+    # The last kept row is a target: scoring one row too few drops it.
+    ids = mx.concatenate([mx.random.randint(0, 2049, (1, tokens)), mx.array([[2048]])], axis=1)
+    lengths = mx.array([[0, tokens + 1]], dtype=mx.int32)
+    want = nn.value_and_grad(model, make_baseline_loss_fn())(model, ids, lengths)
+    loss_fn = mlx_utils.make_cce_loss_fn(model)
+    loss_fn = getattr(loss_fn, "_unsloth_compiled_loss_fn", loss_fn)
+    assert loss_fn._unsloth_cce_backend == ("runtime-cce-lora-head" if lora else "runtime-cce")
+    calls.clear()
+    got = nn.value_and_grad(model, loss_fn)(model, ids, lengths)
+    mx.eval(want, got)
+    assert "model" not in calls
+    assert got[0][0].item() == pytest.approx(want[0][0].item(), rel=1e-4)
+    for (_, expected), (_, actual) in zip(tree_flatten(want[1]), tree_flatten(got[1])):
+        assert mx.allclose(expected, actual, atol=1e-5, rtol=1e-3).item()
+    if lora:
+        return
+    logits = model(ids[:, :-1]).astype(mx.float32)
+    dense = nn.losses.cross_entropy(logits, ids[:, 1:], reduction="none")
+    score = preference._make_preference_cce_scorer(model)
+    ce, sums = score(model, ids, mx.ones(dense.shape, dtype=mx.bool_), differentiated=False)
+    assert score.vocab == 2049
+    assert mx.allclose(ce, dense, atol=1e-4, rtol=1e-4).item()
+    assert mx.allclose(sums, logits.sum(-1), atol=1e-2, rtol=1e-4).item()
     model.get_input_embeddings = lambda *args, **kwargs: None
     monkeypatch.setattr(mlx_utils, "_vlm_cce_forward", lambda m, b, **kwargs: (
         m.model(b["input_ids"][:, :-1]), b["input_ids"][:, 1:], mx.array(b["input_ids"][:, 1:].size)))
@@ -4226,6 +4379,7 @@ from mlx_vlm.models.gemma4.config import TextConfig
 from mlx_vlm.models.gemma4.language import DecoderLayer, Gemma4TextModel
 from unsloth_zoo.mlx import utils as mlx_utils
 
+mlx_utils.apply_gelu_approx_finite_grad()   # as from_pretrained does
 seq_len = 512
 mx.random.seed(0)
 ids = mx.random.randint(0, 64, (1, seq_len))
@@ -4297,8 +4451,9 @@ def test_checkpointed_kv_shared_layers_hold_what_unshared_layers_hold():
         return max(kept)
 
     shared_peak, unshared_peak = ceiling("shared"), ceiling("unshared")
-    assert shared_peak < 1.25 * unshared_peak, (
-        f"shared {shared_peak} >= 1.25 x unshared {unshared_peak}; per interpreter: {json.dumps(per_run)}"
+    # mlx 0.32.5 cuts the unshared peak more than the shared: tied reads 1.20-1.28 by chip; untied read 1.68 on 0.32.4.
+    assert shared_peak < 1.3 * unshared_peak, (
+        f"shared {shared_peak} >= 1.3 x unshared {unshared_peak}; per interpreter: {json.dumps(per_run)}"
     )
 
     # Checkpointing must not change what the shared model computes.
@@ -4508,9 +4663,8 @@ def test_encoder_decoder_cce_matches_full_forward_and_gradients(conditioning, re
 @pytest.mark.parametrize("B", [32, 1])
 @pytest.mark.parametrize("site", ["vlm_baseline", "preference", "grpo"])
 def test_sliced_vlm_logits_differentiate_like_contiguous_ones(site, B, head, monkeypatch):
-    """mlx 0.32.4's fused cross-entropy VJP races on non-row-contiguous logits (ml-explore/mlx#4686): looped to catch
-    it. A vocabulary-sliced head (Inkling's unpadded_vocab_size) is strided even at one row; a one-row sequence slice of
-    a full head is not, and must not pay a copy."""
+    """mlx before 0.32.5 raced in the fused cross-entropy VJP on non-row-contiguous logits (ml-explore/mlx#4686):
+    looped to catch it. A vocabulary-sliced head (Inkling's unpadded_vocab_size) is strided even at one row."""
     from unsloth_zoo.mlx import grpo, preference
     L, V = 129 if B > 1 else 4097, 8192  # as many rows at B=1 as at B=32: a short VJP finishes before the race window
     W = V - 64 if head == "vocab_sliced" else V
@@ -4540,20 +4694,6 @@ def test_sliced_vlm_logits_differentiate_like_contiguous_ones(site, B, head, mon
     assert mx.abs(expected).max().item() > 0
     for _ in range(400):
         assert mx.array_equal(grad(), expected).item()
-    if B == 1 and head == "full":
-        def peak():
-            mx.eval(grad())
-            mx.synchronize()
-            mx.reset_peak_memory()
-            mx.eval(grad())
-            mx.synchronize()
-            return mx.get_peak_memory()
-
-        with monkeypatch.context() as patch:
-            for module in (mlx_utils, preference, grpo):
-                patch.setattr(module, "_row_contiguous_cross_entropy", lambda x, t, **kw: stock(x, t, **kw))
-            uncopied = peak()
-        assert peak() - uncopied < (L - 1) * V * 4 // 2
 
 
 @metal_only

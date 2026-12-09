@@ -550,7 +550,8 @@ def layer_norm_gated_bwd(
         assert bias.shape == (D,)
     # allocate output
     dx = torch.empty_like(x) if x_dtype is None else torch.empty(T, D, dtype=x_dtype, device=x.device)
-    dg = torch.empty_like(g) if x_dtype is None else torch.empty(T, D, dtype=x_dtype, device=x.device)
+    # Unsloth: backported from fla PR #1930. dg follows g's dtype, so an fp32 gate's grad is not rounded to x_dtype.
+    dg = torch.empty_like(g)
     dresidual_in = torch.empty_like(x) if has_residual and dx.dtype != x.dtype else None
     y = torch.empty(T, D, dtype=dy.dtype, device=dy.device) if recompute_output else None
 

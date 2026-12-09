@@ -138,9 +138,9 @@
       "file": "unsloth_zoo/llama_cpp.py",
       "rule": "unpinned-code-fetch",
       "sink": "git-clone-unpinned",
-      "digest": "a5ae4361307c747b",
+      "digest": "d9a237f62382d340",
       "count": 1,
-      "reason": "Known residual: install_llama_cpp source-builds from upstream llama.cpp master, the same upstream trust as installing it; pinning is a separate change."
+      "reason": "Known residual: only when no unslothai/llama.cpp release resolves (the release path extracts a sha256-checked source tarball instead), install_llama_cpp clones the unslothai/llama.cpp fork's default branch; the same trust as installing its prebuilt, and pinning that fallback is a separate change."
     },
     {
       "file": "unsloth_zoo/mlx/compile.py",
@@ -218,6 +218,22 @@
       "file": "unsloth_zoo/mlx/loader.py",
       "rule": "dynamic-import",
       "sink": "import_module",
+      "digest": "61a17d41e0c9c013",
+      "count": 1,
+      "reason": "Bounded to the installed mlx_vlm package and a fixed set: base is a value of MLX_VLM_FAMILY_ALIASES (currently only qwen4_exp), so this imports mlx_vlm.speculative.drafters.qwen4_exp_mtp.qwen4_exp_mtp only."
+    },
+    {
+      "file": "unsloth_zoo/mlx/loader.py",
+      "rule": "dynamic-import",
+      "sink": "import_module",
+      "digest": "91d591a279572493",
+      "count": 1,
+      "reason": "Bounded to the installed mlx_vlm package and a fixed set: base is a value of MLX_VLM_FAMILY_ALIASES (unsloth_zoo/mlx/utils.py, currently only qwen4_exp), looked up from the checkpoint's model_type; a model_type outside that table returns before this import."
+    },
+    {
+      "file": "unsloth_zoo/mlx/loader.py",
+      "rule": "dynamic-import",
+      "sink": "import_module",
       "digest": "a0573ba00a682ea0",
       "count": 3,
       "reason": "Prefix-bounded to the installed mlx_lm / mlx_vlm package: a model's model_type can only select one of that package's own modules (#1083 removed the unbounded form)."
@@ -237,6 +253,14 @@
       "digest": "fea2047581ef8e72",
       "count": 1,
       "reason": "Module name comes from a fixed tuple or table in this file, not from a model, request or download."
+    },
+    {
+      "file": "unsloth_zoo/mlx/repack.py",
+      "rule": "dynamic-import",
+      "sink": "import_module",
+      "digest": "d747f1ae3c906d6d",
+      "count": 1,
+      "reason": "Module name comes from inference.SPECULATIVE_FAMILIES, a literal table of mlx_vlm model modules, not from a model, request or download."
     },
     {
       "file": "unsloth_zoo/mlx/runtime.py",
@@ -282,9 +306,9 @@
       "file": "unsloth_zoo/mlx/utils.py",
       "rule": "unpinned-code-fetch",
       "sink": "git-clone-unpinned",
-      "digest": "a565552d9206c779",
+      "digest": "03caac85fc21fa13",
       "count": 1,
-      "reason": "Known residual: the macOS source build clones llama.cpp master, the same upstream trust as installing it; pinning is a separate change."
+      "reason": "Known residual: only when no unslothai/llama.cpp release resolves (the release path extracts a sha256-checked source tarball instead), the macOS source build clones the unslothai/llama.cpp fork's default branch; the same trust as installing its prebuilt, and pinning that fallback is a separate change."
     },
     {
       "file": "unsloth_zoo/patching_utils.py",
@@ -309,6 +333,22 @@
       "digest": "ca551df69c498e93",
       "count": 1,
       "reason": "Only names in the _SAFE_IMPORT_MODULES allowlist reach here (checked first), always behind _SafeModule."
+    },
+    {
+      "file": "unsloth_zoo/rocm_blas.py",
+      "rule": "dynamic-import",
+      "sink": "spec_from_file_location",
+      "digest": "c15060a52ddd2abf",
+      "count": 1,
+      "reason": "Fallback when the module is loaded standalone by path (tests): loads Unsloth Zoo's own sibling rocm_build.py, path built from __file__."
+    },
+    {
+      "file": "unsloth_zoo/rocm_tunableop.py",
+      "rule": "dynamic-import",
+      "sink": "spec_from_file_location",
+      "digest": "c15060a52ddd2abf",
+      "count": 1,
+      "reason": "Fallback when the module is loaded standalone by path (tests): loads Unsloth Zoo's own sibling rocm_build.py, path built from __file__."
     },
     {
       "file": "unsloth_zoo/saving_utils.py",
@@ -343,12 +383,28 @@
       "reason": "Lazy re-export: the submodule name comes from this package's own fixed name -> submodule table, never from user input."
     },
     {
+      "file": "unsloth_zoo/speculative/losses.py",
+      "rule": "dynamic-import",
+      "sink": "spec_from_file_location",
+      "digest": "c4fdc697067fdff1",
+      "count": 1,
+      "reason": "Fallback when losses.py is loaded on its own (tests/test_speculative_losses.py): loads its sibling soft_ce.py by a fixed name resolved from __file__; no caller-controlled path."
+    },
+    {
       "file": "unsloth_zoo/speculative/nextn.py",
       "rule": "dynamic-import",
       "sink": "import_module",
       "digest": "09d04a1e91d8e06e",
       "count": 1,
       "reason": "Imports transformers.models.<m>.modeling_<m> where <m> is the MTPFamily.module literal from the in-repo registry (mtp_families.py), never from a checkpoint or user input."
+    },
+    {
+      "file": "unsloth_zoo/speculative/soft_ce.py",
+      "rule": "dynamic-import",
+      "sink": "spec_from_file_location",
+      "digest": "a129f641825f92ac",
+      "count": 1,
+      "reason": "Fallback when soft_ce.py is loaded on its own (tests/test_speculative_soft_ce.py, losses.py standalone): loads the package's rocm_build.py by a fixed name resolved from __file__; no caller-controlled path."
     },
     {
       "file": "unsloth_zoo/temporary_patches/ernie4_5_moe.py",
@@ -559,6 +615,22 @@
       "reason": "Submodule of the installed triton_kernels package (its own __name__ plus a fixed suffix)."
     },
     {
+      "file": "unsloth_zoo/vllm_qwen4_exp.py",
+      "rule": "dynamic-import",
+      "sink": "__import__",
+      "digest": "1dc350e70b1b2c25",
+      "count": 1,
+      "reason": "patch_vllm_qwen4_exp imports from a fixed tuple of vLLM's own qwen4_exp nvidia / amd module paths; nothing comes from config or user input."
+    },
+    {
+      "file": "unsloth_zoo/vllm_qwen4_exp.py",
+      "rule": "dynamic-import",
+      "sink": "__import__",
+      "digest": "22622b234fd10a80",
+      "count": 1,
+      "reason": "patch_vllm_qwen4_exp imports from a fixed tuple of vLLM's own qwen4_exp nvidia / amd module paths; nothing comes from config or user input."
+    },
+    {
       "file": "unsloth_zoo/vllm_utils.py",
       "rule": "dynamic-import",
       "sink": "__import__",
@@ -573,14 +645,6 @@
       "digest": "197b2447d30d6dfd",
       "count": 1,
       "reason": "Imports a vLLM model module named in the fixed _REPLAYSSM_MAMBA2_MODELS table."
-    },
-    {
-      "file": "unsloth_zoo/vllm_utils.py",
-      "rule": "dynamic-import",
-      "sink": "import_module",
-      "digest": "54cfcec6d18cb37d",
-      "count": 1,
-      "reason": "Fixed vLLM bitsandbytes module path held in a local."
     },
     {
       "file": "unsloth_zoo_downloads/hf_xet_fallback.py",

@@ -16,7 +16,6 @@
 
 import torch
 import torch.nn.functional as F
-from torch.utils.checkpoint import checkpoint
 
 __all__ = [
     "fastmtp_step_weights",
@@ -25,6 +24,24 @@ __all__ = [
 ]
 
 LOSS_TYPES = ("ce", "kl_div", "tv", "lk_hybrid")
+
+
+def _load_soft_ce():
+    """This module is also loaded on its own, without the package, by tests/test_speculative_losses.py."""
+    try:
+        from . import soft_ce
+    except ImportError:
+        import importlib.util
+        import os
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "soft_ce.py")
+        spec = importlib.util.spec_from_file_location("_speculative_soft_ce", path)
+        soft_ce = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(soft_ce)
+    return soft_ce
+
+
+_soft_ce = _load_soft_ce()
+fused_soft_kl = _soft_ce.fused_soft_kl
 
 
 def fastmtp_step_weights(beta = 0.6, num_steps = 3):
@@ -54,13 +71,18 @@ def _chunk_loss(hidden, labels, teacher_hidden, weight, teacher_weight, loss_typ
         return F.cross_entropy(logits, labels, reduction = "sum"), n_correct
     with torch.no_grad():
         teacher_logits = _logits(teacher_hidden, teacher_weight, logit_softcap).to(logits.dtype)
+    if loss_type == "kl_div":
+        fused = fused_soft_kl(logits, teacher_logits)
+        if fused is not None:
+            return fused[0], n_correct
+    with torch.no_grad():
         log_p = F.log_softmax(teacher_logits, dim = -1)
         p = log_p.exp()
     log_q = F.log_softmax(logits, dim = -1)
-    q = log_q.exp()
     kl = (p * (log_p - log_q)).sum(-1)
     if loss_type == "kl_div":
         return kl.sum(), n_correct
+    q = log_q.exp()
     tv = 0.5 * (p - q).abs().sum(-1)
     if loss_type == "tv":
         return tv.sum(), n_correct
@@ -70,6 +92,17 @@ def _chunk_loss(hidden, labels, teacher_hidden, weight, teacher_weight, loss_typ
 
 
 LOGITS_BUDGET_BYTES = 256 << 20
+
+
+def _checkpoint():
+    """torch's own checkpoint (gradient_checkpointing._torch_checkpoint); this module is also loaded on its own,
+    without the package, by tests/test_speculative_losses.py when unsloth is not installed."""
+    try:
+        from unsloth_zoo.gradient_checkpointing import _torch_checkpoint
+    except ImportError:
+        import torch.utils.checkpoint as ck
+        return getattr(ck, "_unsloth_pristine_checkpoint", None) or ck.checkpoint
+    return _torch_checkpoint()
 
 
 def chunked_lm_loss(
@@ -84,9 +117,8 @@ def chunked_lm_loss(
     lk_eta = 3.0,
     logit_softcap = None,
 ):
-    """Draft-head loss over the vocabulary in row chunks; returns (loss_sum, n_tokens, n_correct) over rows whose label
-    is not ignore_index, so callers can normalize across microbatches; chunk logits are recomputed in backward, so
-    peak memory follows chunk_size."""
+    """Returns (loss_sum, n_tokens, n_correct) over rows with label != ignore_index so callers
+    normalize across microbatches; logits recomputed in backward, so memory follows chunk_size."""
     if loss_type not in LOSS_TYPES:
         raise ValueError(f"Unsloth: loss_type must be one of {LOSS_TYPES}, got {loss_type!r}.")
     if loss_type != "ce" and teacher_hidden is None:
@@ -94,7 +126,12 @@ def chunked_lm_loss(
     if chunk_size < 1:
         raise ValueError(f"Unsloth: chunk_size must be >= 1, got {chunk_size}.")
     # A chunk holds ~2 (ce) or ~6 (teacher losses) fp32 [rows, V] tensors: keep that near the budget.
-    per_row = lm_head_weight.shape[0] * 4 * (2 if loss_type == "ce" else 6)
+    # The fused kl_div keeps only the fp32 logits plus the teacher logits.
+    fused_kl = (
+        loss_type == "kl_div" and hidden.is_cuda and lm_head_weight.dtype in _soft_ce._DTYPES
+        and _soft_ce.fused_soft_kl_enabled()
+    )
+    per_row = lm_head_weight.shape[0] * 4 * (2 if loss_type == "ce" else (3 if fused_kl else 6))
     chunk_size = max(1, min(chunk_size, LOGITS_BUDGET_BYTES // per_row))
     hidden = hidden.reshape(-1, hidden.shape[-1])
     labels = labels.reshape(-1).to(hidden.device)
@@ -133,7 +170,7 @@ def chunked_lm_loss(
             logit_softcap,
         )
         if needs_grad:
-            chunk_sum, chunk_correct = checkpoint(_chunk_loss, *args, use_reentrant = False)
+            chunk_sum, chunk_correct = _checkpoint()(_chunk_loss, *args, use_reentrant = False)
         else:
             chunk_sum, chunk_correct = _chunk_loss(*args)
         loss_sum = loss_sum + chunk_sum.to(loss_sum.dtype)

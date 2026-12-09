@@ -52,11 +52,9 @@ UNSLOTH_COMPILE_DISABLE_PARTIAL = os.environ.get("UNSLOTH_COMPILE_DISABLE", "0")
 # conversion_mapping_rescope.py and read by bitsandbytes.py before it blames the transformers version.
 RESCOPE_PATCH_FLAG = "_unsloth_zoo_patched_composite_prefix_renaming"
 
-# Links a wrapper to the callable it wraps; deliberately not __wrapped__, because rescope unwraps __wrapped__ to pick
-# its target and would replace a surviving wrapper, dropping its behaviour.
+# Not __wrapped__: rescope unwraps it to find its target and would replace a surviving wrapper.
 WRAPPER_INNER_ATTR = "_unsloth_wrapper_inner"
 
-# Get only allowed options
 import inspect
 import torch
 # torch 2.4 does not load torch._inductor.config on `import torch`.
@@ -125,6 +123,55 @@ def combo_kernels_supported():
 pass
 
 
+_COMBO_DYNAMIC_REDUCTION = "Dynamic shape on reduction dimension is not supported"
+def _wrap_speedup_by_combo_kernel(original):
+    """Skip a combo-kernel group instead of failing the compile: under determinism (the benchmark is banned), and on
+    torch 2.10 - 2.13 when a member is a persistent reduction over a dynamic size (benchmark codegen raises)."""
+    import torch._inductor.config as inductor_config
+    from torch._inductor.virtualized import V
+
+    @functools.wraps(original)
+    def speedup_by_combo_kernel(self, *args, **kwargs):
+        if getattr(inductor_config, "deterministic", False) and getattr(inductor_config, "benchmark_combo_kernel", False):
+            return False
+        try:
+            graph = V.graph
+            saved = (graph.removed_buffers, graph.inplaced_to_remove)
+        except Exception:
+            graph = None
+        try:
+            return original(self, *args, **kwargs)
+        except RuntimeError as error:
+            if _COMBO_DYNAMIC_REDUCTION not in str(error):
+                raise
+            # < 2.14 benchmark_combo_kernel swaps in copies of these and restores them only on success.
+            if graph is not None:
+                graph.removed_buffers, graph.inplaced_to_remove = saved
+            if UNSLOTH_ENABLE_LOGGING:
+                logger.info(f"Unsloth: Inductor combo kernel skipped (dynamic persistent reduction): {error}")
+            return False
+    speedup_by_combo_kernel._unsloth_deterministic_skip = True
+    speedup_by_combo_kernel._unsloth_dynamic_reduction_skip = True
+    return speedup_by_combo_kernel
+pass
+
+
+def patch_combo_kernel_benchmark_for_deterministic():
+    """Checked per group: determinism is often enabled after import."""
+    try:
+        from torch._inductor.scheduler import Scheduler
+    except Exception:
+        return False
+    original = getattr(Scheduler, "speedup_by_combo_kernel", None)
+    if original is None:
+        return False
+    if getattr(original, "_unsloth_dynamic_reduction_skip", False):
+        return True
+    Scheduler.speedup_by_combo_kernel = _wrap_speedup_by_combo_kernel(original)
+    return True
+pass
+
+
 INDUCTOR_CORRECTNESS_CACHE_TAG = "unsloth/inductor-rand4x-off"
 def apply_inductor_correctness_workarounds():
     """Returns the names of the active workarounds."""
@@ -132,7 +179,9 @@ def apply_inductor_correctness_workarounds():
     if _mix_order_reduction_is_buggy():
         try:
             import torch._inductor.config as inductor_config
-            inductor_config.triton.mix_order_reduction = False
+            from unsloth_zoo.torch_config import set_torch_config
+            # torch >= 2.12 config is per thread; checkpoint recompute compiles on autograd's thread.
+            set_torch_config(inductor_config, "triton.mix_order_reduction", False)
             active.append("mix_order_reduction")
         except Exception as error:
             if UNSLOTH_ENABLE_LOGGING:
@@ -158,6 +207,13 @@ def apply_inductor_correctness_workarounds():
         except Exception as error:
             if UNSLOTH_ENABLE_LOGGING:
                 logger.warning(f"Unsloth: Could not disable Inductor rand4x dropout: {error}")
+    if combo_kernels_supported():
+        try:
+            if patch_combo_kernel_benchmark_for_deterministic():
+                active.append("deterministic_combo_kernels")
+        except Exception as error:
+            if UNSLOTH_ENABLE_LOGGING:
+                logger.warning(f"Unsloth: Could not guard combo-kernel benchmarking under determinism: {error}")
     if active and UNSLOTH_ENABLE_LOGGING:
         logger.info(f"Unsloth: torch {torch.__version__} Inductor correctness workarounds: {', '.join(active)}")
     return active
@@ -186,6 +242,25 @@ def _triton_block_ptr_ok():
     return hasattr(tl, "make_block_ptr") and hasattr(tl, "advance")
 pass
 
+# Compile workers the user asked for, read once at import so patch_torch_compile and the options dict agree:
+# UNSLOTH_COMPILE_THREADS, else TORCHINDUCTOR_COMPILE_THREADS. The latter not once vLLM is imported:
+# vllm/env_override.py sets it to "1" unconditionally, which must not drop every vLLM user to one worker.
+_USER_COMPILE_THREADS = (
+    os.environ.get("UNSLOTH_COMPILE_THREADS"),
+    None if "vllm" in sys.modules else os.environ.get("TORCHINDUCTOR_COMPILE_THREADS"),
+)
+
+
+def requested_compile_threads():
+    for value in _USER_COMPILE_THREADS:
+        try:
+            if value is not None and int(value) >= 1:
+                return int(value)
+        except ValueError:
+            pass
+    return None
+pass
+
 @functools.lru_cache(1)
 def determine_compile_threads():
     # See https://github.com/pytorch/pytorch/blob/ab2294d8289a7757a2fc321cdefac88e2b378edf/torch/_inductor/config.py#L771
@@ -197,7 +272,12 @@ def determine_compile_threads():
     # unconditionally at import (vllm/env_override.py), which would drop every vLLM user to
     # a single compile worker.
     if os.environ.get("UNSLOTH_FORCE_SINGLE_COMPILE_WORKER", "0") == "1": return 1
-    cpu_count = os.cpu_count()
+    # A count the user set (a single worker to debug a stuck compile, fewer on a host short of RAM).
+    requested = requested_compile_threads()
+    if requested is not None: return requested
+    # Affinity, as Inductor counts: a taskset / cpuset limited process must not get the host total.
+    try:    cpu_count = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError): cpu_count = os.cpu_count() or 1
     return min(32, max(4, cpu_count))
 pass
 
@@ -233,8 +313,7 @@ def allow_inductor_pool_aliasing():
     custom op is still checked.
     """
     try:
-        # Import torch._dynamo first: importing runtime_wrappers alone is a circular import that leaves torch._dynamo
-        # half initialised, which breaks torch.compile for the whole process.
+        # Import torch._dynamo first; runtime_wrappers' circular import breaks torch.compile.
         import torch._dynamo
         import torch._functorch._aot_autograd.runtime_wrappers as runtime_wrappers
     except Exception:
@@ -274,7 +353,6 @@ def get_torch_compile_options(
     multi_kernel = 1 if multi_kernel else 0
     if memory_planning: allow_inductor_pool_aliasing()
 
-    # Relabel Inductor's compile progress bar
     try:
         import torch._inductor.async_compile
         from torch.hub import tqdm
@@ -298,7 +376,6 @@ def get_torch_compile_options(
         "coordinate_descent_tuning" : coordinate_descent_tuning or UNSLOTH_COMPILE_MAXIMUM,
         "trace.graph_diagram"       : UNSLOTH_COMPILE_DEBUG or debug,
         "compile_threads"           : determine_compile_threads(), # Auto detects via https://github.com/unslothai/unsloth-zoo/pull/187
-        "group_fusion"              : group_fusion, # [DEPRECATED]
         "disable_progress"          : not logging,
         "verbose_progress"          : logging,
 
@@ -308,8 +385,7 @@ def get_torch_compile_options(
         "triton.autotune_at_compile_time"     : False,
         "triton.cooperative_reductions"       : False,
         # "reorder_for_compute_comm_overlap"  : True, # Fails for single GPU
-        "cuda.compile_opt_level"              : "-O2",
-        "cuda.enable_cuda_lto"                : True,
+        # No cuda.* knobs: CUTLASS only (never selected), and deprecated cutlass.* aliases that warn on 2.16.
         # cuda.use_fast_math is left off: it causes incompatible gradient sizes on 2.6 and TypeError: bad operand type for unary -: 'SymbolicCallArg'.
         "combo_kernels"                       : combo_kernels,
         "benchmark_combo_kernel"              : True,
@@ -348,11 +424,9 @@ from typing import Any, Callable, TypeVar
 F = TypeVar("F", bound=Callable[..., Any])
 def noop(*args: Any, **kwargs: Any):
     """No-op decorator/adapter usable as @noop, @noop(...), or noop(func, ...)."""
-    # @noop / noop(func, ...): first positional arg is the function.
     if args and callable(args[0]):
         return torch.compiler.disable(args[0]) # type: ignore[return-value]
 
-    # @noop(...): return a decorator.
     def _decorator(func: F) -> F:
         return torch.compiler.disable(func)
     return _decorator
@@ -393,8 +467,7 @@ def unwrap_already_compiled(function):
     """
     seen = set()
     while callable(function) and hasattr(function, "get_compiler_config"):
-        # A bound method forwards attribute lookups, so __wrapped__ is the UNBOUND original and following it would drop
-        # the receiver; torch's innermost_fn stops on a bound method for that reason.
+        # Stop at bound methods: __wrapped__ is unbound, so following it drops the receiver.
         if getattr(function, "__self__", None) is not None: break
         inner = getattr(function, "__wrapped__", None)
         # No __wrapped__ (an OptimizedModule, say) or a cycle: leave it and let the caller's guard deal with whatever torch makes of it.
@@ -405,8 +478,7 @@ def unwrap_already_compiled(function):
 pass
 
 
-# Warn once per call site, not per compile attempt: temporary patches re-run at every phase and for every model, so
-# repeats would print the same line several times per load.
+# Warn once per call site, not per compile attempt; patches re-run for every phase and model.
 _UNCOMPILED_CALL_SITES: set = set()
 
 

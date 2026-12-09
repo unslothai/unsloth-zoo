@@ -46,6 +46,7 @@ from transformers import Trainer, TrainingArguments
 
 from .trainer import token_average_scale
 from .capture import effective_lm_head_weight, resolve_text_parts, run_frozen_target
+from .soft_ce import fused_soft_kl
 
 # Target text model_types where llama.cpp exposes layer inputs (t_layer_inp) and vLLM 0.31 implements SupportsEagle3;
 # Mistral converts to llama.cpp's llama arch.
@@ -203,7 +204,9 @@ class _Eagle3Layer(nn.Module):
         import inspect
 
         params = inspect.signature(self.self_attn.forward).parameters
-        self._cache_kw = "past_key_values" if "past_key_values" in params else "past_key_value"
+        self._cache_kw = next(
+            (name for name in ("cache", "past_key_values") if name in params), "past_key_value"
+        )
 
     def forward(self, embeds, hidden, attention_mask, position_embeddings, past_key_values):
         residual = hidden
@@ -545,16 +548,25 @@ def eagle3_chunked_loss(drafter, step_hidden, final_hidden, lm_head_weight, loss
     """eagle3_loss on supervised rows in checkpointed chunks so per-step [B, T, Vd] fp32 logits never exist for the
     whole batch (OOM on 24 GB cards); normalizer (supervised tokens in the accumulated batch) replaces the
     per-microbatch count so grad accumulation weights every token equally."""
-    from torch.utils.checkpoint import checkpoint
+    from unsloth_zoo.gradient_checkpointing import _torch_checkpoint
+    checkpoint = _torch_checkpoint()
 
     weight = lm_head_weight[drafter.t2d.to(lm_head_weight.device)] if drafter.uses_draft_vocab else lm_head_weight
     # A target sharded over GPUs keeps its lm_head on another device than the drafter.
     weight = weight.to(drafter.fc.weight.device)
 
     def chunk_kl(h, th):
-        logp = F.log_softmax(drafter.logits(h).float(), dim = -1)
+        logits = drafter.logits(h)
         with torch.no_grad():
-            teacher = F.linear(th.to(weight.dtype), weight).to(logp.dtype)
+            teacher = F.linear(th.to(weight.dtype), weight)
+        if teacher_logit_softcap is None:
+            fused = fused_soft_kl(logits, teacher)
+            if fused is not None:
+                return fused
+        logp = F.log_softmax(logits.float(), dim = -1)
+        del logits
+        with torch.no_grad():
+            teacher = teacher.to(logp.dtype)
             if teacher_logit_softcap is not None:
                 teacher = teacher_logit_softcap * torch.tanh(teacher / teacher_logit_softcap)
             p = F.softmax(teacher.float(), dim = -1)

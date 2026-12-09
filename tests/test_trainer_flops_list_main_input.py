@@ -109,3 +109,35 @@ def test_a_model_with_its_own_flop_count_is_never_cached(trainer):
     for tokens in (8, 24, 5):
         inputs = {"input_ids": torch.zeros(1, tokens, dtype = torch.long)}
         assert text.floating_point_ops(inputs) == unpatched(text, inputs)
+
+
+def test_delegation_is_read_from_the_class_not_trainer_source(monkeypatch):
+    # A reworded or unreadable Trainer.floating_point_ops must not change the decision: on transformers 4.x a model's
+    # own flop count is still used, on 5.x the stock count still works.
+    import inspect
+    from unsloth_zoo.temporary_patches import misc
+    from transformers.modeling_utils import ModuleUtilsMixin
+
+    class QuadraticFlops(LlamaForCausalLM):
+        def floating_point_ops(self, input_dict, exclude_embeddings = True):
+            return 6 * input_dict["input_ids"].numel() ** 2
+
+    stock = Trainer.__dict__["floating_point_ops"]
+    while getattr(stock, "_unsloth_list_main_input", False):
+        stock = stock.__wrapped__
+    for source in ("        return getattr(self.model, 'floating_point_ops')(inputs)\n", None):
+        def getsource(obj, _source = source):
+            if _source is None:
+                raise OSError("could not get source code")
+            return _source
+
+        monkeypatch.setattr(inspect, "getsource", getsource)
+        monkeypatch.setattr(Trainer, "floating_point_ops", stock)
+        misc.patch_trainer_flops_list_main_input()
+        text = _text_trainer()
+        inputs = {"input_ids": torch.zeros(1, 7, dtype = torch.long)}
+        if hasattr(ModuleUtilsMixin, "floating_point_ops"):
+            text.model = QuadraticFlops(text.model.config)
+            assert text.floating_point_ops(inputs) == 6 * 49
+        else:
+            assert text.floating_point_ops(inputs) == 6 * 7 * text.model.num_parameters(exclude_embeddings = True)

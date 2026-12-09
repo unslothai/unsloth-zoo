@@ -42,7 +42,8 @@ def test_every_long_indexing_launcher_uses_the_shared_threshold():
             if "LONG_INDEXING=" in line:
                 sites += 1
                 assert line.rstrip().endswith("> LONG_INDEXING_THRESHOLD,"), f"{path.name}: {line.strip()}"
-    assert sites >= 14, sites
+    # chunk_kda_bwd_intra indexes in int64 and takes no LONG_INDEXING since the fla 717820a sync.
+    assert sites >= 13, sites
 
 
 def _free_gib():

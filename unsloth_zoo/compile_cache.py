@@ -50,6 +50,7 @@ _STATE = {
     "loaded_key": None,
     "hit": False,
     "model_keys": [],
+    "loaded_model_keys": [],
     "atexit_registered": False,
 }
 
@@ -80,16 +81,14 @@ def _cache_root():
         if home == "~" or not os.path.isdir(home):
             return None
         root = os.path.join(home, ".cache", "unsloth", "mega_cache")
-    # Canonicalize with realpath so the validated path is the one later reads and writes use; abspath collapses .. only
-    # lexically, so a symlink followed by .. validates one directory while the kernel opens another.
+    # realpath, not abspath: a symlink followed by .. would validate one dir and open another.
     return os.path.realpath(root)
 pass
 
 
 def _is_trusted_directory(path, *, allow_missing = True):
-    """Whether an existing cache dir is safe to load: on POSIX reject symlinks, foreign-owned and group/other-writable
-    dirs (a checksum only detects corruption); missing dirs are allowed, to be created by _ensure_private_directory
-    on save; non-POSIX relies on the opt-in."""
+    """Safe to load: on POSIX, no symlinks, foreign-owned or group/other-writable dirs (checksums
+    only catch corruption); missing dirs are allowed; non-POSIX relies on opt-in."""
     if path is None:
         return True
     try:
@@ -100,8 +99,7 @@ def _is_trusted_directory(path, *, allow_missing = True):
                 return allow_missing
             return stat.S_ISDIR(directory_stat.st_mode)
 
-        # Validate every ancestor, not just the leaf: a 0700 cache under a non-sticky group/world-writable parent can be
-        # renamed and swapped before open(), defeating the leaf permission check.
+        # A non-sticky group/world-writable ancestor lets a 0700 leaf be swapped before open().
         target = os.path.abspath(os.fspath(path))
         current = target
         target_exists = False
@@ -115,8 +113,7 @@ def _is_trusted_directory(path, *, allow_missing = True):
                     if directory_stat.st_uid != os.geteuid():
                         return False
                 writable_by_others = directory_stat.st_mode & 0o022
-                # Sticky exception only for root- or self-owned parents such as /tmp: a sticky dir's owner can still
-                # rename its entries, so never trust an attacker-owned one.
+                # Sticky exemption only for root/self-owned dirs (owner can rename entries).
                 sticky_trusted = (directory_stat.st_mode & stat.S_ISVTX) and (
                     directory_stat.st_uid in (0, os.geteuid())
                 )
@@ -137,9 +134,8 @@ pass
 
 
 def _ensure_private_directory(path):
-    """Create missing components with an explicit 0700 that survives any umask (unlike makedirs, whose mode reaches only
-    the leaf); existing components are never re-permissioned, and a configured root is used only if
-    _is_trusted_directory accepts it; no process-wide umask change."""
+    """Missing dirs get explicit 0700 (umask-proof, unlike makedirs which sets only the leaf);
+    existing dirs untouched; a root must pass _is_trusted_directory; no umask change."""
     try:
         target = os.path.abspath(os.fspath(path))
         if os.name != "posix":
@@ -336,8 +332,7 @@ def _read_disk_bundle(directory, manifest_path):
 pass
 
 
-# Kinds torch stores as one file per key are merged by key so this run's copy wins; Inductor / AOTAutograd keep guarded
-# variants per key, so they stay by content.
+# Single-file kinds merge by key (this run wins); Inductor/AOTAutograd keep entries by content.
 _SINGLE_ENTRY_KINDS = frozenset((
     "AutotuneCacheArtifact", "PGOCacheArtifact", "PrecompileCacheArtifact",
     "AUTOTUNE", "PGO",  # torch 2.7: one CacheArtifact class with a type enum
@@ -485,8 +480,7 @@ pass
 
 
 def _probe_os_lock(path):
-    """Non-blocking flock probe before filelock's acquire: filelock retries every flock error but ENOSYS until the
-    timeout, so ENOLCK / EOPNOTSUPP (NFS without a lock manager) would stall exit for _LOCK_TIMEOUT."""
+    """Flock probe: filelock retries ENOLCK/EOPNOTSUPP (NFS) until timeout, stalling exit."""
     if os.name != "posix":
         return
     import fcntl
@@ -503,9 +497,8 @@ pass
 
 @contextlib.contextmanager
 def _key_lock(directory):
-    """Serialize savers of one key across processes, else one writer collects a bundle another's manifest names and
-    concurrent unions drop artifacts; yields whether to save (unlocked only where locking is unsupported; a timeout
-    or untrusted lock file skips)."""
+    """Serialize cross-process savers of one key (else concurrent unions drop artifacts); may_save
+    is False on timeout or untrusted lock file, True unlocked where locking unsupported."""
     lock = None
     may_save = True
     try:
@@ -538,18 +531,22 @@ pass
 
 
 def megacache_load(model_type, compile_kwargs = None, torch_compile_options = None):
-    """Pre-load artifacts for model_type before any @torch.compile region runs (via unsloth_compile_transformers in
-    from_pretrained); registers the exit save; never raises; a miss compiles locally."""
+    """Pre-load artifacts before @torch.compile runs; never raises, a miss compiles locally."""
     if not megacache_is_enabled():
         return False
     if not _mega_cache_supported():
         _log("unavailable (needs torch >= 2.7); skipping")
         return False
 
+    previous_key = _STATE["loaded_key"] if _STATE["armed"] else None
     _register_model_key(
         _model_key(model_type, compile_kwargs or {}, torch_compile_options or {})
     )
     key = _bundle_key()
+    # Publish under the pre-extension key first: a restart running model A before B registers looks up that key.
+    if previous_key is not None and previous_key != key and _recorded_identities():
+        _save_key(previous_key, _STATE["loaded_model_keys"])
+    _STATE["loaded_model_keys"] = list(_STATE["model_keys"])
     directory, manifest_path = _bundle_paths(key)
     if manifest_path is None:
         _log("no trusted cache root; skipping")
@@ -563,8 +560,7 @@ def megacache_load(model_type, compile_kwargs = None, torch_compile_options = No
         atexit.register(megacache_save)
         _STATE["atexit_registered"] = True
 
-    # Missing paths are safe to create but never to read from; revalidate the existing key dir right before opening the
-    # manifest (an attacker could win a create-after-check race under a sticky shared parent such as /tmp).
+    # Missing dirs are never read; revalidate before opening the manifest (sticky /tmp race).
     if not _is_trusted_directory(directory, allow_missing = False):
         _log(f"no trusted bundle for key {key} (will compile locally and save on exit)")
         return False
@@ -593,16 +589,26 @@ pass
 
 
 def megacache_save():
-    """Persist artifacts at exit (atexit) or on demand; the on-disk bundle is merged in first so the saved bundle is the
-    union; an unchanged run is skipped; never raises."""
+    """Save at exit/on demand: union with the on-disk bundle, skip if unchanged; never raises."""
     if not (_STATE["armed"] and megacache_is_enabled() and _mega_cache_supported()):
-        return False
-    # Only LOCAL_RANK (else RANK) 0 saves: one writer per node since roots default to node-local disks; shared roots
-    # rely on the pid-unique temp file and atomic replace.
-    if os.environ.get("LOCAL_RANK", os.environ.get("RANK", "0")) != "0":
         return False
     key = _STATE["loaded_key"]
     if key is None:
+        return False
+    return _save_key(key, _STATE["model_keys"])
+pass
+
+
+def _rank_may_save():
+    # Every rank saves: Inductor keys include the device index, so ranks != 0 would recompile on restart.
+    if os.environ.get("UNSLOTH_MEGA_CACHE_RANK0_ONLY", "0") == "1":
+        return os.environ.get("LOCAL_RANK", os.environ.get("RANK", "0")) == "0"
+    return True
+pass
+
+
+def _save_key(key, model_keys):
+    if not _rank_may_save():
         return False
     try:
         import torch
@@ -617,14 +623,14 @@ def megacache_save():
         with _key_lock(directory) as may_save:
             if not may_save:
                 return False
-            return _save_locked(torch, key, directory, manifest_path)
+            return _save_locked(torch, key, directory, manifest_path, model_keys)
     except Exception as error:
         _log(f"save failed ({error})")
         return False
 pass
 
 
-def _save_locked(torch, key, directory, manifest_path):
+def _save_locked(torch, key, directory, manifest_path, model_keys):
     """Body of ``megacache_save`` run under the per-key lock."""
     # Fold the on-disk bundle into the manager before serializing so a partial run cannot narrow it (union semantics; see _merge_recorded_artifacts).
     _, existing = _read_disk_bundle(directory, manifest_path)
@@ -667,7 +673,7 @@ def _save_locked(torch, key, directory, manifest_path):
         "sha256": new_sha,
         "bundle": bundle_name,
         "env": _environment_fingerprint(),
-        "models": _STATE["model_keys"],
+        "models": model_keys,
     }
     temporary_manifest = f"{manifest_path}.tmp.{os.getpid()}"
     with open(temporary_manifest, "w") as file:
@@ -676,8 +682,7 @@ def _save_locked(torch, key, directory, manifest_path):
         os.chmod(temporary_manifest, 0o600)
     os.replace(temporary_manifest, manifest_path)
     _log(f"saved bundle for key {key} ({len(data)} bytes)")
-    # Best-effort GC of superseded bundles (incl. legacy fixed-name one); a reader keeps its open handle and a later
-    # reader re-reads the manifest; per file, as Windows refuses to unlink a held bundle.
+    # Best-effort GC of old bundles; readers keep open handles; Windows won't unlink held ones.
     try:
         names = os.listdir(directory)
     except Exception:

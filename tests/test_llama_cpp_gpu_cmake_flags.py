@@ -119,7 +119,10 @@ def test_rocm_without_visible_device_still_builds_hip(monkeypatch, tmp_path):
 ])
 def test_non_rocm_or_cpu_builds_unchanged(monkeypatch, tmp_path, hip, gpu_support, expected):
     cmd = _source_build(monkeypatch, tmp_path, _fake_torch(hip = hip), gpu_support = gpu_support)
-    assert cmd.endswith(f"-DBUILD_SHARED_LIBS=OFF {expected}")
+    # The web UI flags trail the GPU flags; they are covered by test_llama_cpp_ui_asset_fallback.py.
+    no_ui = " " + " ".join(llama_cpp.LLAMA_CPP_NO_UI_CMAKE_FLAGS)
+    assert cmd.endswith(no_ui)
+    assert cmd[: -len(no_ui)].endswith(f"-DBUILD_SHARED_LIBS=OFF {expected}")
 
 
 def test_windows_keeps_single_cuda_argv_item(monkeypatch, tmp_path):

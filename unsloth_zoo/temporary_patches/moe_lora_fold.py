@@ -48,8 +48,7 @@ import os
 
 import torch
 
-# Eager calls only (traced ones show in moe_grouped_fp16.LORA_CALLS, counted inside the op): fold / accumulate:
-# forward launches; backward: folded dX launches; declined: eligibility misses (by reason in DECLINE_REASONS).
+# Eager-only (traced: moe_grouped_fp16.LORA_CALLS); declines by reason in DECLINE_REASONS.
 LORA_FOLD_STATS = {"fold": 0, "accumulate": 0, "backward": 0, "declined": 0}
 LAST_DECLINE = {"reason": None}
 DECLINE_REASONS = collections.Counter()
@@ -114,11 +113,14 @@ def lora_fold_decline_reason(inputs, first, second, source):
     # The fold replaces the base GEMM, so it engages only where that GEMM already takes the generic kernel.
     if not mu._triton_grouped_mm_rows_ok(inputs.device, inputs.shape[0], E, K, second.shape[2]):
         return "policy"
+    if mu._triton_grouped_mm_needs_k_major(inputs.device.index):
+        # Fold fwd and dX read both layouts (gfx1151: 2-7x slower on N-major); the separated path picks per GEMM.
+        return "layout"
     mg = _mg()
     if compiling:
         # Never run the self-check while tracing, and never key the graph on whether it has run yet (that recompiled
         # once it had): the op body checks at run time and falls back to the separated arithmetic.
-        if mg.triton is None or torch.version.hip is not None:
+        if mg.triton is None:
             return "unavailable"
     elif not mg.triton_grouped_available(inputs.device):
         return "unavailable"

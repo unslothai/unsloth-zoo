@@ -18,7 +18,7 @@
 # is a TypeError on the 3.9 floor pyproject declares.
 from __future__ import annotations
 
-__version__ = "2026.11.11"
+__version__ = "2026.12.4"
 
 import os
 import platform
@@ -43,8 +43,7 @@ def _detect_windows_on_arm() -> bool:
         return False
     if platform.machine().lower() in ("arm64", "aarch64"):
         return True
-    # Emulated x64 on ARM64 reports AMD64 on Python below 3.12, which reads only PROCESSOR_ARCHITECTURE/ARCHITEW6432;
-    # IsWow64Process2 pNativeMachine names the real host.
+    # Py<3.12 shows AMD64 under x64 emulation; IsWow64Process2 pNativeMachine names real host.
     try:
         import ctypes
 
@@ -75,7 +74,6 @@ def _hf_transfer_importable() -> bool:
 
 _hf_transfer_installed = _hf_transfer_importable()
 
-# Hugging Face Hub faster downloads (skipped when offline mode is requested).
 if (
     "HF_HUB_ENABLE_HF_TRANSFER" not in os.environ
     and not _offline_env
@@ -84,7 +82,6 @@ if (
 ):
     os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
 
-# More stable downloads
 if os.environ.get("UNSLOTH_STABLE_DOWNLOADS", "0") == "1":
     os.environ["HF_HUB_ETAG_TIMEOUT"] = "30" # Default is 10 seconds
     os.environ["HF_HUB_DOWNLOAD_TIMEOUT"] = "30" # Default is 10 seconds
@@ -109,8 +106,18 @@ def has_429_exact_full_read(log_dir: str | Path) -> bool:
     keep = len(marker) - 1
     manifest_path = log_dir / ".unsloth_429_scan.json"
     import json
+    import os
+    import stat
+    # Shared HF cache: another account can plant a FIFO or device link here, and open() / read() would hang every import.
+    def open_regular(path):
+        f = open(path, "rb", opener = lambda p, fl: os.open(p, fl | getattr(os, "O_NONBLOCK", 0)))
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            f.close()
+            raise OSError(f"{path} is not a regular file")
+        return f
     try:
-        previous = json.loads(manifest_path.read_text(encoding = "utf-8"))
+        with open_regular(manifest_path) as f:
+            previous = json.loads(f.read().decode("utf-8"))
         if not isinstance(previous, dict):
             previous = {}
     except Exception:
@@ -126,7 +133,7 @@ def has_429_exact_full_read(log_dir: str | Path) -> bool:
                 hit = bool(cached[3])
             else:
                 hit, dirty = False, True
-                with open(log_file, "rb") as f:
+                with open_regular(log_file) as f:
                     tail = b""
                     while block := f.read(1 << 20):
                         if marker in block or marker in tail + block[:keep]:
@@ -162,21 +169,28 @@ def has_429_exact_full_read(log_dir: str | Path) -> bool:
 from .hf_cache import redirect_hf_cache_if_readonly, _active_caches
 redirect_hf_cache_if_readonly()
 
-# Size hf_xet buffers from this machine's RAM and cores; HF_XET_HIGH_PERFORMANCE=1 (old default here) meant a 64GB
-# buffer cap and multi-GB RSS spikes, so it is turned off unless the user set it.
-# _active_caches mirrors Hub's env layering (XDG_CACHE_HOME included) and returns None entries
-# instead of raising when home is unresolvable.
+# HF_XET_HIGH_PERFORMANCE=1 stays opt-in (64GB buffer cap, multi-GB RSS spikes); _active_caches
+# mirrors Hub env layering (XDG_CACHE_HOME) and returns None entries rather than raising.
 from .hf_xet_tuning import apply_xet_env
 _, _, xet_cache = _active_caches()
 apply_xet_env(throttled = has_429_exact_full_read(xet_cache / "logs") if xet_cache is not None else False)
 del has_429_exact_full_read, xet_cache, redirect_hf_cache_if_readonly, _active_caches, apply_xet_env
 
+# NVRTC opens its nvrtc-builtins DLL by name through PATH, not torch's DLL directories, so a torch whose
+# torch\lib is not otherwise reachable fails every jiterator kernel (fused CE among them). Before torch loads,
+# and after hf_cache / hf_xet_tuning so those stay registered even if this import fails.
+from .windows_nvrtc import expose_torch_lib_to_nvrtc as _expose_torch_lib_to_nvrtc
+
+_expose_torch_lib_to_nvrtc()
+del _expose_torch_lib_to_nvrtc
+
 if os.environ.get("UNSLOTH_ENABLE_LOGGING", "0") == "1":
     os.environ["HF_HUB_VERBOSITY"] = "info"
 
 # More logging for Triton
-os.environ["TRITON_DISABLE_LINE_INFO"] = "1" # Reduces Triton binary size
-os.environ["TRITON_FRONT_END_DEBUGGING"] = "0" # Disables debugging
+# setdefault: a user's value wins.
+os.environ.setdefault("TRITON_DISABLE_LINE_INFO", "1") # Reduces Triton binary size
+os.environ.setdefault("TRITON_FRONT_END_DEBUGGING", "0") # Disables debugging
 
 if (os.environ.get("UNSLOTH_ENABLE_LOGGING", "0") == "1") or \
     (os.environ.get("UNSLOTH_COMPILE_DEBUG", "0") == "1"):
@@ -205,7 +219,6 @@ from .model_lists import FORCE_FLOAT32
 _is_mlx_only = is_mlx_available()
 
 if _is_mlx_only:
-    # MLX mode: skip all CUDA/torch-specific initialization.
     os.environ["UNSLOTH_ZOO_IS_PRESENT"] = "1"
     UNSLOTH_ZOO_IS_PRESENT = True
     DEVICE_TYPE = "mlx"
@@ -220,10 +233,9 @@ if _is_mlx_only:
     # Everything below this point is GPU-only. Use a flag to gate it.
     _SKIP_GPU_INIT = True
 else:
-    # Opt-in: a download-only helper child (e.g. hf_xet_fallback) sets
-    # UNSLOTH_ZOO_DISABLE_GPU_INIT=1 to skip the heavy torch/transformers/device
-    # init it never uses. Off by default, so normal CUDA/CPU runs are unchanged.
-    # The HF cache redirect above still runs, so the child shares the parent's cache.
+    # Opt-in via UNSLOTH_ZOO_DISABLE_GPU_INIT=1 (off by default) skips heavy
+    # torch/transformers/device init for download-only children like hf_xet_fallback; the HF cache
+    # redirect still runs so they share the parent's cache.
     _SKIP_GPU_INIT = os.environ.get("UNSLOTH_ZOO_DISABLE_GPU_INIT", "0") == "1"
     del _is_mlx_only, is_mlx_available
     if _SKIP_GPU_INIT:
@@ -235,8 +247,7 @@ else:
 
 _IS_CPU_BACKEND = False
 
-# Stub CUDA-only imports when GPU init is skipped (MLX host or download child) so they resolve to a loud no-op, not a
-# hard ImportError; CUDA/CPU keeps real modules.
+# Skipped GPU init stubs CUDA-only imports as loud no-ops, not ImportError; CUDA/CPU stay real.
 if _SKIP_GPU_INIT:
     from unsloth_zoo.stubs.triton_stub import inject_into_sys_modules as _inject_triton
     _inject_triton()
@@ -279,15 +290,13 @@ class _LazyMLXAlias(_types.ModuleType):
         return real
 
     def __getattr__(self, name):
-        # Dunder lookups raise AttributeError so torch walking sys.modules during init does not trigger an mlx import;
-        # real attributes such as FastMLXModel still resolve.
+        # Dunder lookups raise AttributeError so torch's sys.modules walk does not import mlx.
         if name.startswith("__") and name.endswith("__"):
             raise AttributeError(name)
         try:
             real = self._resolve()
         except ModuleNotFoundError:
-            # mlx is Apple-only; raising AttributeError instead of ModuleNotFoundError lets sys.modules walkers such as
-            # the torch._inductor FX hash pickler skip this stub.
+            # Raise AttributeError so torch._inductor FX hash pickler skips this stub.
             raise AttributeError(name)
         return getattr(real, name)
 
@@ -326,8 +335,7 @@ if not _SKIP_GPU_INIT:
     def _is_wsl():
         if os.environ.get("WSL_DISTRO_NAME") or os.environ.get("WSL_INTEROP"):
             return True
-        # Docker on WSL2 lacks WSL_* env vars but shares the *-microsoft-standard-WSL2 kernel, where expandable_segments
-        # dies with a CUDA driver error (unslothai/unsloth issue 3511).
+        # WSL2 Docker: no WSL_* vars; expandable_segments fails (unslothai/unsloth issue 3511)
         try:
             return "microsoft" in os.uname().release.lower()
         except Exception:
@@ -335,8 +343,7 @@ if not _SKIP_GPU_INIT:
     IS_WSL_OR_WINDOWS = os.name == "nt" or _is_wsl()
     del _is_wsl
 
-    # Also unsupported on NVIDIA Tegra boards, where the CUDA VMM calls fail even with memory free (unslothai/unsloth
-    # issue 2401); detection is filesystem-only since torch is not yet imported; see unsloth_zoo/integrated_device.py.
+    # Tegra also fails CUDA VMM (unslothai/unsloth issue 2401); filesystem check, no torch yet.
     from .integrated_device import expandable_segments_unsupported
     EXPANDABLE_SEGMENTS_UNSUPPORTED = expandable_segments_unsupported()
 
@@ -405,7 +412,6 @@ if not _SKIP_GPU_INIT:
         raise ImportError("Unsloth only supports Pytorch 2 for now. Please update your Pytorch to 2.1.\n"\
                           "We have some installation instructions on our Github page.")
     elif (major_torch == 2) and (minor_torch < 2):
-        # Disable expandable_segments
         delete_key("PYTORCH_CUDA_ALLOC_CONF")
         delete_key("PYTORCH_HIP_ALLOC_CONF")
         delete_key("PYTORCH_ALLOC_CONF")
@@ -415,8 +421,7 @@ if not _SKIP_GPU_INIT:
         remove_expandable_segments("PYTORCH_HIP_ALLOC_CONF")
         remove_expandable_segments("PYTORCH_ALLOC_CONF")
 
-    # Unified-memory boards get no roundup fallback, unlike WSL: there is no separate VRAM pool to defragment and
-    # rounding up wastes shared RAM. Same ordering rule as ROCm: runs before torch import.
+    # No roundup fallback on unified memory (wastes shared RAM); must run before torch import.
     if EXPANDABLE_SEGMENTS_UNSUPPORTED:
         remove_expandable_segments("PYTORCH_CUDA_ALLOC_CONF")
         remove_expandable_segments("PYTORCH_HIP_ALLOC_CONF")
@@ -442,7 +447,6 @@ if not _SKIP_GPU_INIT:
     torchao_logger.addFilter(HideLoggingMessage("Skipping import"))
     del logging, torchao_logger, HideLoggingMessage
 
-    # Get device types and other variables
     from .device_type import (
         is_hip,
         get_device_type,
@@ -457,16 +461,16 @@ if not _SKIP_GPU_INIT:
 
     # Torch >= 2.10 reads PYTORCH_ALLOC_CONF and treats legacy per-backend vars as deprecated.
     if IS_TORCH_2_10_OR_NEWER:
-        # Preserve explicit legacy allocator settings when user did not directly set PYTORCH_ALLOC_CONF.
         if not _HAS_ORIGINAL_PYTORCH_ALLOC_CONF:
             promoted = _ORIGINAL_PYTORCH_CUDA_ALLOC_CONF
             if promoted is None:
                 promoted = _ORIGINAL_PYTORCH_HIP_ALLOC_CONF
-            # Keep standby + ROCm + Tegra protections when promoting legacy values.
+            # WSL/Windows included: UNSLOTH_DISABLE_ALLOC_FALLBACK=1 skips the strip below.
             if (
                 os.environ.get("UNSLOTH_VLLM_STANDBY", "0") == "1"
                 or IS_TORCH_ROCM_BUILD
                 or EXPANDABLE_SEGMENTS_UNSUPPORTED
+                or IS_WSL_OR_WINDOWS
             ):
                 promoted = clean_expandable_segments_value(promoted)
             if promoted is not None:
@@ -474,7 +478,6 @@ if not _SKIP_GPU_INIT:
         delete_key("PYTORCH_CUDA_ALLOC_CONF")
         delete_key("PYTORCH_HIP_ALLOC_CONF")
 
-    # Specify PYTORCH_CUDA_ALLOC_CONF or PYTORCH_HIP_ALLOC_CONF
     if IS_HIP_RUNTIME:
         if IS_TORCH_2_10_OR_NEWER:
             # PyTorch >= 2.10 uses PYTORCH_ALLOC_CONF. expandable_segments is unsupported on HIP.
@@ -508,7 +511,6 @@ if not _SKIP_GPU_INIT:
     ):
         # torch <= 2.9.x reads the legacy var; >= 2.10 reads the unified one.
         _alloc_key = "PYTORCH_ALLOC_CONF" if IS_TORCH_2_10_OR_NEWER else "PYTORCH_CUDA_ALLOC_CONF"
-        # Promotion above can re-add expandable_segments (only cleaned for standby/ROCm); strip it.
         remove_expandable_segments(_alloc_key)
         # Only set when absent; an explicit empty value opts out, as gradient_checkpointing.py advises with PYTORCH_CUDA_ALLOC_CONF set to empty.
         if _alloc_key not in os.environ:
@@ -522,46 +524,39 @@ if not _SKIP_GPU_INIT:
         # CCE also fails in HIP / AMD
         os.environ["UNSLOTH_ENABLE_CCE"] = "0"
 
-    # ROCm RDNA2/3/3.5/4: prefer rocBLAS (hipBLASLt can lack fallback Tensile kernels, so odd GEMMs JIT on first step);
-    # DISABLE_ADDMM_HIP_LT set early since addmm reads it at dispatch and runtime setter is a no-op on Windows; NVIDIA,
-    # Intel, Mac, CDNA untouched; UNSLOTH_ROCM_PREFER_ROCBLAS=0 disables.
-    if IS_HIP_RUNTIME and os.environ.get(
-        "UNSLOTH_ROCM_PREFER_ROCBLAS", "1"
-    ).strip().lower() not in ("0", "off", "false", "no"):
+    # RDNA2-4: rocBLAS at import (hipBLASLt may lack Tensile kernels); rules in rocm_blas.py.
+    # DISABLE_ADDMM_HIP_LT is read at addmm dispatch, so it still acts where the setter is a no-op (Windows).
+    if IS_HIP_RUNTIME:
         import sys as _sys  # the MLX-alias _sys was del'd above; re-import locally
-        # Did the user pin a BLAS backend? If so, do not override it at runtime.
-        _user_blas = "TORCH_BLAS_PREFER_HIPBLASLT" in os.environ or "TORCH_BLAS_PREFER_CUBLASLT" in os.environ
-        # Did they pin it to the LT backend specifically? Then leave addmm on it too.
-        _user_wants_lt = any(
-            os.environ.get(_k, "").strip().lower() in ("1", "on", "true", "yes")
-            for _k in ("TORCH_BLAS_PREFER_HIPBLASLT", "TORCH_BLAS_PREFER_CUBLASLT")
-        )
+        from . import rocm_blas as _rocm_blas
         try:
             import torch as _torch
-            _rocm_arch = str(getattr(
-                _torch.cuda.get_device_properties(0), "gcnArchName", "") or ""
-            ).split(":")[0].strip()
         except Exception:
-            _torch, _rocm_arch = None, ""
-        # is_rdna set (RDNA2/3/3.5/4); CDNA (MI, gfx9xx) excluded on purpose.
-        if _rocm_arch in (
-            "gfx1030", "gfx1031", "gfx1032", "gfx1033", "gfx1034", "gfx1035", "gfx1036",
-            "gfx1100", "gfx1101", "gfx1102", "gfx1103",
-            "gfx1150", "gfx1151", "gfx1152", "gfx1200", "gfx1201",
+            _torch = None
+        _rocm_arch = _rocm_blas.rocm_arch(_torch) if _torch is not None else ""
+        _rocm_blas.ROCM_BLAS_STATE["arch"] = _rocm_arch
+        # Before the setdefaults below, which training must not read as a user pin.
+        _rocm_blas.ROCM_BLAS_STATE["user_pinned"] = _rocm_blas.user_pinned()
+        _backend = _rocm_blas.import_backend(_rocm_arch)
+        _rocm_blas.ROCM_BLAS_STATE["import"] = _backend
+        _user_wants_lt = any(
+            os.environ.get(_k, "").strip().lower() in ("1", "on", "true", "yes")
+            for _k in _rocm_blas.USER_PINS
+        )
+        if _backend == "rocblas" or (
+            _backend is None and _rocm_arch in _rocm_blas.RDNA_ARCHES and not _user_wants_lt
+            and _rocm_blas.prefer_rocblas_flag() is not False
         ):
             os.environ.setdefault("TORCH_BLAS_PREFER_HIPBLASLT", "0")
             os.environ.setdefault("TORCH_BLAS_PREFER_CUBLASLT", "0")
-            if not _user_wants_lt:
-                os.environ.setdefault("DISABLE_ADDMM_HIP_LT", "1")
-            # Non-Windows also flips the backend at runtime (a no-op on Windows); skipped when the user pinned a backend
-            # so an explicit hipBLASLt choice is honored.
-            if not _user_blas and _sys.platform != "win32" and _torch is not None:
-                _pref = getattr(getattr(_torch.backends, "cuda", None), "preferred_blas_library", None)
-                if callable(_pref):
-                    try: _pref("cublas")  # prefer rocBLAS on ROCm
-                    except Exception: pass  # best-effort; some builds lack the setter
-                del _pref
-        del _torch, _rocm_arch, _sys, _user_blas, _user_wants_lt
+            os.environ.setdefault("DISABLE_ADDMM_HIP_LT", "1")
+        if _backend == "rocblas" and _sys.platform != "win32" and _torch is not None:
+            _rocm_blas.set_blas_backend(_torch, "rocblas")
+        elif _backend == "hipblaslt" and _torch is not None:
+            _rocm_blas.ROCM_BLAS_STATE["applied"] = _rocm_blas.set_blas_backend(_torch, "hipblaslt")
+            if not _rocm_blas.ROCM_BLAS_STATE["applied"]:
+                _rocm_blas._warn_not_applied("hipblaslt")
+        del _torch, _rocm_arch, _sys, _rocm_blas, _backend, _user_wants_lt
     del remove_expandable_segments, delete_key, IS_HIP_RUNTIME, IS_TORCH_2_10_OR_NEWER, IS_WSL_OR_WINDOWS, IS_TORCH_ROCM_BUILD, major_torch, minor_torch, torch_version, torch_version_raw, importlib_version, find_spec
     del clean_expandable_segments_value
     del expandable_segments_unsupported, EXPANDABLE_SEGMENTS_UNSUPPORTED
@@ -576,10 +571,14 @@ if not _SKIP_GPU_INIT:
         except:
             print("Unsloth: Will patch your computer to enable 2x faster free finetuning.")
 
-    # Log Unsloth-Zoo Utilities
     os.environ["UNSLOTH_ZOO_IS_PRESENT"] = "1"
 
 if not _SKIP_GPU_INIT and not _IS_CPU_BACKEND:
+    # Before vLLM imports flashinfer, which can point Triton at an older system ptxas for sm_100+.
+    from .triton_ptxas import keep_newest_blackwell_ptxas as _keep_newest_blackwell_ptxas
+    _keep_newest_blackwell_ptxas()
+    del _keep_newest_blackwell_ptxas
+
     from unsloth_zoo.temporary_patches import (
         encode_conversations_with_harmony,
     )
@@ -601,7 +600,6 @@ if not _SKIP_GPU_INIT and not _IS_CPU_BACKEND:
         launch_openenv,
     )
 
-    # Top some pydantic warnings
     try:
         # Silences pydantic UnsupportedFieldAttributeWarning: frozen=True on Field() has no effect inside type-statement aliases or union members.
         from pydantic.warnings import UnsupportedFieldAttributeWarning

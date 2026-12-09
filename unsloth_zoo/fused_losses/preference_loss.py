@@ -33,6 +33,8 @@ from typing import Optional
 import torch
 import torch.nn.functional as F
 
+from unsloth_zoo.rocm_build import is_rocm_torch
+
 from unsloth_zoo.fused_losses.stable_softmax import target_grad, target_logprob_
 
 
@@ -78,7 +80,7 @@ def _linear_float32(hidden, weight, bias):
     # Half-precision head logits round to bf16 / fp16 before softmax and dominate the logp error; request float32 GEMM output (torch >= 2.8) where possible.
     key = (hidden.device.type, weight.dtype)
     # Not on ROCm: half-in / fp32-out GEMM is a slow fallback.
-    if torch.version.hip is None and weight.dtype in (torch.float16, torch.bfloat16) and _MM_OUT_DTYPE_OK.get(key, True):
+    if not is_rocm_torch(torch) and weight.dtype in (torch.float16, torch.bfloat16) and _MM_OUT_DTYPE_OK.get(key, True):
         try:
             logits = torch.mm(hidden, weight.t(), out_dtype = torch.float32)
             _MM_OUT_DTYPE_OK[key] = True
@@ -116,9 +118,7 @@ _HALF_DTYPES = (torch.float16, torch.bfloat16)
 
 @torch.no_grad()
 def _sliced_backward(ctx, hidden, weight, bias, labels, lse, logps, grad_logps):
-    # Trainable half head: float32 vocab x hidden accumulator plus per-chunk GEMM/cast copies cost ~10 x vocab x hidden
-    # bytes, and head-dtype chunk sums lose bits; loop over vocab slices, each summed over row chunks in a float32
-    # accumulator of about one chunk size, costing the same as autograd.
+    # Loop over vocab slices to avoid ~10 x vocab x hidden bytes of float32 head copies per chunk.
     need_hidden, need_weight, need_bias = ctx.needs_input_grad[:3]
     scale_multiply, scale_divide, softcapping = ctx.transforms
     scale = 1.0
@@ -137,7 +137,8 @@ def _sliced_backward(ctx, hidden, weight, bias, labels, lse, logps, grad_logps):
         torch.zeros((n_rows, hidden_size), dtype = acc_dtype, device = weight.device)
         if need_hidden else None
     )
-    grad_weight = torch.empty_like(weight)
+    # Contiguous like _chunked_backward and the fake kernel: empty_like would keep a transposed head's strides.
+    grad_weight = weight.new_empty(weight.shape)
     grad_bias = (
         torch.zeros(bias.shape, dtype = acc_dtype, device = bias.device)
         if (need_bias and bias is not None) else None
@@ -196,9 +197,7 @@ class _ChunkedLinearTokenLogps(torch.autograd.Function):
         # A trainable half precision head runs the vocab sliced backward, which needs each row's lse.
         sliced = ctx.needs_input_grad[1] and weight.dtype in _HALF_DTYPES
         if sliced and ctx.needs_input_grad[0]:
-            # Sliced backward holds a float32 rows x hidden gradient plus its cast (6 N H bytes for half hidden) and a
-            # head-dtype grad (2 V H); the per-chunk loop holds float32 head-sized copies (10 V H) and a hidden-dtype
-            # grad, favoured for long contexts.
+            # Sliced backward only if it beats the per-chunk loop's float32 copies (10 V H).
             vocab_size = weight.shape[0]
             hidden_bytes = hidden.element_size()
             cast_bytes = hidden_bytes if hidden.dtype != torch.float32 else 0
@@ -356,8 +355,7 @@ def _compact_forward(hidden, weight, bias, labels, mask, chunk_size, transforms,
     if sliced:
         saved_lse = expand(saved_lse)
     elif sliced_ok:
-        # The selected count switched to the per-chunk backward, which never reads lse; the fake kernel only sees
-        # sliced_ok, so the metadata keeps its n_all length.
+        # Fake kernel sees only sliced_ok, so lse keeps its n_all length even when unused.
         saved_lse = torch.zeros(n_all, dtype = dtype, device = device)
     return (
         expand(logps),
@@ -394,9 +392,8 @@ def _compact_backward(grad_logps, hidden, weight, bias, labels, mask, logps, sav
     return grad_hidden, grad_weight, grad_bias
 
 
-# Versioned name: a saved compile cache keys custom ops by name, so a schema change under the old name replays the old
-# calling convention (the backward gained `logps`); bump on every schema change.
-_OP_NAMESPACE = "unsloth_zoo_fused_preference_v2"
+# Bump this versioned op name on every schema or fake-stride change; a compile cache keys custom ops by name.
+_OP_NAMESPACE = "unsloth_zoo_fused_preference_v3"
 _HAS_CUSTOM_OP = hasattr(torch, "library") and hasattr(torch.library, "custom_op") \
     and hasattr(torch.library, "register_fake")
 
@@ -452,8 +449,9 @@ if _HAS_CUSTOM_OP:
                                    need_hidden, need_weight, need_bias):
         return (
             torch.empty_like(hidden) if need_hidden else hidden.new_empty(0),
-            torch.empty_like(weight) if need_weight else weight.new_empty(0),
-            torch.empty_like(bias) if (need_bias and bias is not None) else weight.new_empty(0),
+            # Both real backwards return contiguous head / bias gradients, whatever the input strides.
+            weight.new_empty(weight.shape) if need_weight else weight.new_empty(0),
+            bias.new_empty(bias.shape) if (need_bias and bias is not None) else weight.new_empty(0),
         )
 
     def _token_logps_setup_context(ctx, inputs, output):

@@ -40,6 +40,12 @@ _bs = _load("block_swap_compress_under_test", "block_swap.py")
 _bs._CODEC.append(C)
 
 
+@pytest.fixture(autouse = True)
+def _fixed_width_format(monkeypatch):
+    # This file covers the fixed-width format; tests/test_block_swap_codec_huff.py covers the Huffman one.
+    monkeypatch.setenv("UNSLOTH_BLOCK_SWAP_CODEC", "v1")
+
+
 def _cuda():
     if not torch.cuda.is_available():
         pytest.skip("needs CUDA")
@@ -256,13 +262,24 @@ def test_remove_releases_decoder_buffers_before_the_host_decode_retry(monkeypatc
         assert torch.equal(b.params[0].data.view(torch.uint8), raw)
 
 
-def test_compression_is_off_by_default(monkeypatch):
+def test_compression_is_auto_by_default(monkeypatch):
+    # Unset: auto (decided by the host copy rate), not an explicit request.
     monkeypatch.delenv("UNSLOTH_BLOCK_SWAP_COMPRESS", raising = False)
-    assert not _bs._compress_requested()
+    assert _bs._compress_mode() == "auto" and not _bs._compress_requested()
     monkeypatch.setenv("UNSLOTH_BLOCK_SWAP_COMPRESS", "1")
     assert _bs._compress_requested()
     monkeypatch.setenv("UNSLOTH_BLOCK_SWAP_COMPRESS", "0")
     assert not _bs._compress_requested()
+
+
+def test_compress_mode_reads_the_env(monkeypatch):
+    for v, want in ((None, "auto"), ("auto", "auto"), ("", "auto"), ("1", "on"), ("on", "on"), ("0", "off"),
+                    ("false", "off")):
+        if v is None:
+            monkeypatch.delenv("UNSLOTH_BLOCK_SWAP_COMPRESS", raising = False)
+        else:
+            monkeypatch.setenv("UNSLOTH_BLOCK_SWAP_COMPRESS", v)
+        assert _bs._compress_mode() == want, v
 
 
 # ----------------------------------------------------------------------------------------------------------- GPU
@@ -626,3 +643,159 @@ def test_compressed_swap_under_torch_compile_adds_no_graph_breaks(monkeypatch):
     assert f1 > 0 and f0 == 0, "the compiled call itself ran compressed fetches"
     assert n1 == n0, (n0, n1)
     assert torch.equal(o0, o1) and torch.equal(e0, e1)
+
+
+
+def _train_steps(layers, sw, steps, x):
+    import torch.utils.checkpoint as cp
+    outs, stats = [], []
+    for _ in range(steps):
+        for b in layers:
+            b.lora_A.grad = None
+        h = x.requires_grad_(True)
+        for b in layers:
+            h = cp.checkpoint(b, h, use_reentrant = False)
+        loss = h.float().square().mean()
+        loss.backward()
+        torch.cuda.synchronize()
+        outs.append([loss.detach().clone()] + [b.lora_A.grad.clone() for b in layers])
+        if sw is not None:
+            stats.append(sw.stats(reset = False)["compression"])
+        x = x.detach()
+    return outs, stats
+
+
+@pytest.mark.parametrize("env,stall,want,inference", [(None, "0", True, False), (None, "0", True, True),
+                                                      (None, "2", False, False), ("0", "0", False, False)])
+def test_auto_encodes_the_host_layers_once_copies_bound_the_step(monkeypatch, env, stall, want, inference):
+    """Unset (auto): raw at install; after the measured copy stall share passes the threshold (here forced by
+    UNSLOTH_BLOCK_SWAP_COMPRESS_AUTO_STALL) the host RAM layers are encoded in place and fetches decode. Every
+    step, before and after the switch, is bitwise the no-swap step; 0 never switches."""
+    _require_compression()
+    layers = _layers()
+    torch.manual_seed(0)
+    x = torch.randn(4, 64, layers[0].w.in_features, device = "cuda", dtype = torch.bfloat16)
+    ref, _ = _train_steps(layers, None, 6, x.clone())
+    if env is None:
+        monkeypatch.delenv("UNSLOTH_BLOCK_SWAP_COMPRESS", raising = False)
+    else:
+        monkeypatch.setenv("UNSLOTH_BLOCK_SWAP_COMPRESS", env)
+    monkeypatch.setenv("UNSLOTH_BLOCK_SWAP_COMPRESS_AUTO_STALL", stall)
+    # Installed under inference mode (a load inside an inference context): the arena holds inference tensors.
+    with torch.inference_mode(inference):
+        sw = _bs.BlockSwap(layers, [1, 3, 5], prefetch_depth = 1, device = "cuda")
+    first = sw.stats(reset = False)["compression"]
+    assert not first["enabled"] and first["layers"] == 0 and first["auto_pending"] is (env is None), first
+    got, stats = _train_steps(layers, sw, 6, x.clone())
+    for step, (a, b) in enumerate(zip(ref, got)):
+        assert all(torch.equal(u, v) for u, v in zip(a, b)), step
+    # Raw for the measured steps (baseline after step 2, decided after step 4), encoded from then on.
+    assert all(not s["enabled"] for s in stats[:3]), stats
+    last = stats[-1]
+    assert last["enabled"] is want and (last["layers"] == 3) is want and (last["fetches"] > 0) is want, last
+    assert not last["auto_pending"], last
+    assert (last["auto_stall_share"] is not None) is (env is None), last
+    if want:
+        assert last["stored_bytes"] < 0.8 * last["raw_bytes"], last
+    sw.remove()
+    for b in layers:
+        assert b.w.weight.device.type == "cuda" and b.w.weight.numel() > 0
+
+
+def test_auto_stays_raw_under_layer_major_accumulation(monkeypatch):
+    """One fetch serves every micro-batch there, so the decode would only add GPU time: auto never switches."""
+    _require_compression()
+    layers = _layers()
+    monkeypatch.delenv("UNSLOTH_BLOCK_SWAP_COMPRESS", raising = False)
+    monkeypatch.setenv("UNSLOTH_BLOCK_SWAP_COMPRESS_AUTO_STALL", "0")
+    sw = _bs.BlockSwap(layers, [1, 3, 5], prefetch_depth = 1, device = "cuda")
+    sw.hold(1)
+    sw.unhold(1)
+    torch.manual_seed(0)
+    x = torch.randn(4, 64, layers[0].w.in_features, device = "cuda", dtype = torch.bfloat16)
+    _, stats = _train_steps(layers, sw, 6, x)
+    assert not stats[-1]["enabled"] and not stats[-1]["auto_pending"], stats[-1]
+    sw.remove()
+
+
+@pytest.mark.parametrize("inference", [False, True])
+def test_auto_goes_back_to_raw_when_layer_major_accumulation_starts(monkeypatch, inference):
+    """Encoded by auto, then layer-major accumulation starts (its own probe runs plain steps first): the host
+    layers are decoded back to raw in place and fetched raw; every step stays bitwise the no-swap step."""
+    _require_compression()
+    layers = _layers()
+    want = [b.w.weight.detach().clone() for b in layers]
+    torch.manual_seed(0)
+    x = torch.randn(4, 64, layers[0].w.in_features, device = "cuda", dtype = torch.bfloat16)
+    ref, _ = _train_steps(layers, None, 8, x.clone())
+    monkeypatch.delenv("UNSLOTH_BLOCK_SWAP_COMPRESS", raising = False)
+    monkeypatch.setenv("UNSLOTH_BLOCK_SWAP_COMPRESS_AUTO_STALL", "0")
+    with torch.inference_mode(inference):
+        sw = _bs.BlockSwap(layers, [1, 3, 5], prefetch_depth = 1, device = "cuda")
+    got, stats = _train_steps(layers, sw, 6, x.clone())
+    assert stats[-1]["enabled"] and stats[-1]["layers"] == 3, stats[-1]
+    sw.hold(1)
+    sw.unhold(1)
+    after = sw.stats(reset = False)["compression"]
+    assert not after["enabled"] and after["layers"] == 0, after
+    for b in sw.blocks:
+        assert all(h is not None for h in b.host)
+    more, _ = _train_steps(layers, sw, 2, x.clone())
+    # The two extra steps start from x again: compare with the reference's first two.
+    for step, (a, b) in enumerate(zip(ref[:6] + ref[:2], got + more)):
+        assert all(torch.equal(u, v) for u, v in zip(a, b)), step
+    sw.remove()
+    for b, w in zip(layers, want):
+        assert torch.equal(b.w.weight, w)
+
+
+
+def test_auto_stays_raw_without_room_for_the_decoders_beside_the_step_peak(monkeypatch):
+    """The decoder buffers it would keep must fit beside the next step's peak (measured between steps, after
+    the activations are gone): with no such room auto leaves the host layers raw."""
+    _require_compression()
+    layers = _layers()
+    monkeypatch.delenv("UNSLOTH_BLOCK_SWAP_COMPRESS", raising = False)
+    monkeypatch.setenv("UNSLOTH_BLOCK_SWAP_COMPRESS_AUTO_STALL", "0")
+    sw = _bs.BlockSwap(layers, [1, 3, 5], prefetch_depth = 1, device = "cuda")
+    monkeypatch.setattr(_bs, "_free_device_bytes", lambda d: 0)
+    torch.manual_seed(0)
+    x = torch.randn(4, 64, layers[0].w.in_features, device = "cuda", dtype = torch.bfloat16)
+    _, stats = _train_steps(layers, sw, 6, x)
+    assert not stats[-1]["enabled"] and stats[-1]["layers"] == 0 and not stats[-1]["auto_pending"], stats[-1]
+    assert stats[-1]["auto_stall_share"] is not None
+    sw.remove()
+
+
+def test_auto_frees_a_refused_scratch_and_every_decoder_reference(monkeypatch):
+    """A region the codec refuses stays raw and its host scratch is gone before the next block's is made;
+    going back to raw then drops the decoders from every host block, the refused raw one included."""
+    _require_compression()
+    import weakref
+    layers = _layers()
+    torch.manual_seed(0)
+    x = torch.randn(4, 64, layers[0].w.in_features, device = "cuda", dtype = torch.bfloat16)
+    ref, _ = _train_steps(layers, None, 8, x.clone())
+    monkeypatch.delenv("UNSLOTH_BLOCK_SWAP_COMPRESS", raising = False)
+    monkeypatch.setenv("UNSLOTH_BLOCK_SWAP_COMPRESS_AUTO_STALL", "0")
+    sw = _bs.BlockSwap(layers, [1, 3, 5], prefetch_depth = 1, device = "cuda")
+    real = C.encode_region
+    seen = []
+
+    def encode(raw, *args, **kwargs):
+        if kwargs.get("out") is None or raw.device.type != "cpu":
+            return real(raw, *args, **kwargs)
+        assert all(r() is None for r in seen), "an earlier block's scratch is still alive"
+        seen.append(weakref.ref(raw))
+        return None if len(seen) == 1 else real(raw, *args, **kwargs)
+
+    monkeypatch.setattr(C, "encode_region", encode)
+    got, stats = _train_steps(layers, sw, 6, x.clone())
+    assert len(seen) == 3 and stats[-1]["enabled"] and stats[-1]["layers"] == 2, (len(seen), stats[-1])
+    sw.hold(1)
+    sw.unhold(1)
+    assert all(b.decoders is None for b in sw.blocks), [type(b.decoders) for b in sw.blocks]
+    more, _ = _train_steps(layers, sw, 2, x.clone())
+    for step, (a, b) in enumerate(zip(ref[:6] + ref[:2], got + more)):
+        assert all(torch.equal(u, v) for u, v in zip(a, b)), step
+    sw.remove()

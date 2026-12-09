@@ -25,6 +25,9 @@ def _log_prob_route(monkeypatch):
     monkeypatch.delenv("UNSLOTH_GRPO_SKIP_ZERO_ADVANTAGE", raising = False)
 
 
+_IS_LOG_RATIO_BOUND = 20.0
+
+
 def _trl_loss(new, old, sampling, adv, mask, loss_type, level, is_mode, ga = 1, max_len = 16, num_items = None,
               clip_min = None, clip_max = 3.0, beta = 0.0, ref = None, spg = 4):
     """TRL 1.18 _compute_loss (+ the IS ratio _generate_and_score_completions builds), float64, written out."""
@@ -42,7 +45,9 @@ def _trl_loss(new, old, sampling, adv, mask, loss_type, level, is_mode, ga = 1, 
         diff = torch.nan_to_num((old - sampling) * mask, nan = 0.0)
         if is_mode.startswith("sequence"):
             diff = diff.sum(-1, keepdim = True)
-        ratio = torch.exp(diff)
+        # grpo_compute_loss bounds the IS log ratio to +-20 like verl's SAFETY_BOUND (#2818); TRL does not. Only the lower
+        # bound changes a result here (d = +20 / +88): above +20 the clip_max = 3 truncation or mask already decides.
+        ratio = torch.exp(torch.clamp(diff, min = -_IS_LOG_RATIO_BOUND, max = _IS_LOG_RATIO_BOUND))
         if is_mode.endswith("truncate"):
             ratio = torch.clamp(ratio, min = clip_min, max = clip_max)
         else:
@@ -180,13 +185,14 @@ def test_keep_rows_helper():
     assert rr.grpo_zero_advantage_keep(adv, 6).tolist() == [1, 3]
     # Whole groups only (PrefixGrouper layout): group [0, 1] has a nonzero row, [4, 5] is all zero.
     assert rr.grpo_zero_advantage_keep(adv, 6, group_size = 2).tolist() == [0, 1, 2, 3]
-    # Every row zero: one row is still scored, so the forward / backward run.
-    assert rr.grpo_zero_advantage_keep(torch.zeros(4), 4).tolist() == [0]
+    assert rr.grpo_zero_advantage_keep(torch.zeros(4), 4).tolist() == [0, 1]
     # Nothing to drop, NaN is not zero, a near zero is not zero, token-level advantages need all zeros.
     assert rr.grpo_zero_advantage_keep(torch.ones(3), 3) is None
-    assert rr.grpo_zero_advantage_keep(torch.tensor([float("nan"), 0.0]), 2).tolist() == [0]
-    assert rr.grpo_zero_advantage_keep(torch.tensor([1e-30, 0.0]), 2).tolist() == [0]
-    assert rr.grpo_zero_advantage_keep(torch.tensor([[0.0, 0.0], [0.0, 1.0]]), 2).tolist() == [1]
+    assert rr.grpo_zero_advantage_keep(torch.tensor([float("nan"), 0.0, 0.0]), 3).tolist() == [0, 1]
+    assert rr.grpo_zero_advantage_keep(torch.tensor([1e-30, 0.0, 0.0]), 3).tolist() == [0, 1]
+    assert rr.grpo_zero_advantage_keep(torch.tensor([[0.0, 0.0], [0.0, 1.0], [0.0, 0.0]]), 3).tolist() == [0, 1]
+    # Two rows: a second row is always kept, so nothing is dropped.
+    assert rr.grpo_zero_advantage_keep(torch.tensor([1e-30, 0.0]), 2) is None
     assert rr.grpo_zero_advantage_keep(torch.zeros(3), 4) is None
     assert rr.grpo_zero_advantage_keep(None, 4) is None
 
@@ -306,15 +312,18 @@ def _score_old(model):
 
 
 def _run(monkeypatch, adv, loss_type = "dapo", skip = True, old = None, old_from_new = False, beta = 0.0, ref = None,
-         entropy_coef = 0.0, use_vllm = True, correction = True, is_mode = "token_truncate", prefix_grouper = "0"):
+         entropy_coef = 0.0, use_vllm = True, correction = True, is_mode = "token_truncate", prefix_grouper = "0",
+         model_fn = None, trainer_attrs = None):
     monkeypatch.setenv("UNSLOTH_GRPO_SEQ_PACKING", "0")
     monkeypatch.setenv("UNSLOTH_GRPO_PREFIX_GROUPER", prefix_grouper)
     monkeypatch.setenv("UNSLOTH_RETURN_HIDDEN_STATES", "0")
     monkeypatch.setenv("UNSLOTH_GRPO_SKIP_ZERO_ADVANTAGE", "1" if skip else "0")
-    model = _Model()
+    model = (model_fn or _Model)()
     model.train(True)
     trainer = _trainer(model, beta = beta, entropy_coef = entropy_coef, use_vllm = use_vllm, correction = correction,
                        is_mode = is_mode)
+    for key, value in (trainer_attrs or {}).items():
+        setattr(trainer, key, value)
     calls = []
 
     def spy(new, *args):
@@ -329,7 +338,7 @@ def _run(monkeypatch, adv, loss_type = "dapo", skip = True, old = None, old_from
         kwargs["old_logps_from_new"] = True
     out = rr.grpo_accumulated_loss(trainer, _IDS, (_IDS != 0).long(), _COMPLETION, mask, adv, old, ref, **kwargs)
     out[0].backward()
-    grads = {n: p.grad.detach().clone() for n, p in model.named_parameters()}
+    grads = {n: None if p.grad is None else p.grad.detach().clone() for n, p in model.named_parameters()}
     return out, grads, calls, trainer
 
 
@@ -361,17 +370,18 @@ def test_accumulated_loss_keeps_whole_groups_for_the_prefix_grouper(monkeypatch)
     adv = torch.tensor([0.0, 1.0, 0.0, 0.0, 0.0, 0.0])   # row 0 is zero inside a non-degenerate group
     _, _, calls, _ = _run(monkeypatch, adv, use_vllm = False, correction = False, prefix_grouper = "1")
     assert calls == [2]
+    # One scored row keeps a zero-advantage partner.
     _, _, calls, _ = _run(monkeypatch, adv, use_vllm = False, correction = False, prefix_grouper = "0")
-    assert calls == [1]
+    assert calls == [2]
 
 
-def test_all_rows_zero_still_runs_one_row(monkeypatch):
+def test_all_rows_zero_still_runs_two_rows(monkeypatch):
     out, grads, calls, _ = _run(monkeypatch, torch.zeros(6), old = _score_old(_Model()))
-    assert calls == [1]
+    assert calls == [2]
     assert float(out[0]) == 0.0 and all(float(g.abs().sum()) == 0.0 for g in grads.values())
 
 
-@pytest.mark.parametrize("case", ["beta", "entropy", "kill_switch", "sapo", "cispo"])
+@pytest.mark.parametrize("case", ["beta", "entropy", "kill_switch", "luspo", "reinforce"])
 def test_no_skip_outside_the_exact_cases(monkeypatch, case):
     ref = None
     kw = {}
@@ -382,7 +392,7 @@ def test_no_skip_outside_the_exact_cases(monkeypatch, case):
         kw = dict(entropy_coef = 0.01)
     elif case == "kill_switch":
         kw = dict(skip = False)
-    elif case in ("sapo", "cispo"):
+    elif case in ("luspo", "reinforce"):
         kw = dict(loss_type = case)
     _, _, calls, trainer = _run(monkeypatch, _ADV, old = _score_old(_Model()), **kw)
     assert calls == [6]
@@ -490,5 +500,297 @@ def test_no_skip_for_random_expert_or_sharded_policies(monkeypatch, case):
         return trainer
     monkeypatch.setitem(globals(), "_trainer", patched_trainer)
     _, _, calls, trainer = _run(monkeypatch, _ADV, old = old)
+    assert calls == [6]
+    assert not hasattr(trainer, "_unsloth_zero_advantage_rows_skipped")
+
+
+SKIP_NEW_LOSS_TYPES = ("cispo", "sapo", "vespo")
+CISPO_EPS_HIGH = 1.2
+
+
+@torch.no_grad()
+def _trl_gamma_weights(advantages, log_ratio_per_token, mask, importance_sampling_ratio,
+                       k_pos = 2.0, lambda_pos = 3.0, k_neg = 3.0, lambda_neg = 2.0):
+    """TRL 1.0-1.17 GRPOTrainer.get_gamma_weights, verbatim (1.18 also masks the log IS ratios)."""
+    lower_clamp = math.log(1e-8)
+    log_ratio_clamped = torch.clamp(log_ratio_per_token, -20.0, 20.0)
+    seq_log_ratio = torch.sum(log_ratio_clamped * mask, dim = -1, keepdim = True)
+    if importance_sampling_ratio is not None:
+        log_is_ratio = torch.clamp(torch.log(importance_sampling_ratio), lower_clamp, 20.0)
+        seq_log_ratio += torch.sum(log_is_ratio, dim = -1, keepdim = True)
+    log_w_seq = torch.clamp(seq_log_ratio, lower_clamp, 20.0)
+    w_seq = torch.exp(log_w_seq)
+    is_nonneg_adv = advantages >= 0
+    k_seq = torch.where(is_nonneg_adv, k_pos, k_neg)
+    lambda_seq = torch.where(is_nonneg_adv, lambda_pos, lambda_neg).clamp(min = 1e-4)
+    log_phi = lambda_seq + k_seq * log_w_seq - lambda_seq * w_seq
+    return torch.exp(log_phi).nan_to_num(nan = 0.0, posinf = 0.0, neginf = 0.0)
+
+
+def _trl_is_ratio(old, sampling, mask, is_mode, clip_min = None, clip_max = 3.0):
+    diff = torch.nan_to_num((old - sampling) * mask, nan = 0.0)
+    ratio = torch.exp(torch.clamp(diff, min = -_IS_LOG_RATIO_BOUND, max = _IS_LOG_RATIO_BOUND))
+    if is_mode.endswith("truncate"):
+        return torch.clamp(ratio, min = clip_min, max = clip_max)
+    lo = clip_min if clip_min is not None else -math.inf
+    hi = clip_max if clip_max is not None else math.inf
+    return ratio.masked_fill((ratio < lo) | (ratio > hi), 0.0)
+
+
+def _trl_loss_new(new, old, sampling, adv, mask, loss_type, is_mode, ga = 1, num_items = None, spg = 4):
+    a = adv.unsqueeze(1)
+    log_ratio = new - old
+    coef_1 = torch.exp(log_ratio)
+    ratio = _trl_is_ratio(old, sampling, mask, is_mode) if is_mode is not None else None
+    if loss_type == "cispo":
+        per_token = -torch.clamp(coef_1, max = CISPO_EPS_HIGH).detach() * a * new
+    elif loss_type == "sapo":
+        t = torch.where(a > 0, 1.0, 1.05)
+        per_token = -torch.sigmoid(t * (coef_1 - 1)) * 4 / t * a
+    else:
+        # TRL >= 1.18 vespo_mask = mask * (ratio > 0); a dropped token's IS factor is neutral for this gamma.
+        vm = mask if ratio is None else mask * (ratio > 0)
+        isr = None if ratio is None else torch.where(ratio > 0, ratio, 1.0)
+        phi = _trl_gamma_weights(a, log_ratio, vm, isr)
+        per_token = -phi * a * new * vm
+    if ratio is not None and loss_type != "vespo":
+        per_token = per_token * ratio
+    if loss_type == "sapo":
+        return ((per_token * mask).sum(-1) / mask.sum(-1).clamp(min = 1.0)).mean() / ga
+    return (per_token * mask).sum() / (max(float(num_items), 1.0) * ga / spg)
+
+
+def _zoo_kwargs_new(loss_type, is_mode, ga, num_items, **extra):
+    kw = _zoo_kwargs(loss_type, "token", is_mode, ga = ga, num_items = num_items, **extra)
+    if loss_type == "cispo":
+        kw["epsilon_high"] = CISPO_EPS_HIGH
+    if loss_type == "vespo":
+        kw["get_gamma_weights"] = _trl_gamma_weights
+    return kw
+
+
+@pytest.mark.parametrize("loss_type", SKIP_NEW_LOSS_TYPES)
+@pytest.mark.parametrize("is_mode", [None, "token_truncate", "token_mask"])
+@pytest.mark.parametrize("d", [0.0, 1e-8, -1e-8, 1e-4, -1e-4, 1.0, -1.0, 20.0, -20.0, 88.0, -88.0])
+def test_new_loss_types_scored_rows_match_the_whole_batch(loss_type, is_mode, d):
+    new, old, sampling, adv, mask, ids = _batch(d = 0.0)
+    old = new.detach() - d if d != 0.0 else old.detach()
+    num_items = mask.sum()
+    ga = 3
+    leaf = new.clone().requires_grad_(True)
+    want = _trl_loss_new(leaf, old, sampling, adv, mask, loss_type, is_mode, ga = ga, num_items = num_items)
+    (want_grad,) = torch.autograd.grad(want, leaf)
+    assert torch.isfinite(want)
+
+    leaf_f = new.clone().requires_grad_(True)
+    full = _zoo_loss(leaf_f, old, sampling, adv, mask, ids, _zoo_kwargs_new(loss_type, is_mode, ga, num_items))
+    (full_grad_zoo,) = torch.autograd.grad(full, leaf_f)
+    torch.testing.assert_close(full, want, rtol = 1e-12, atol = 1e-15)
+    torch.testing.assert_close(full_grad_zoo, want_grad, rtol = 1e-12, atol = 1e-15)
+
+    keep = rr.grpo_zero_advantage_keep(adv, adv.shape[0])
+    assert keep is not None and keep.tolist() == [0, 3, 4, 6, 7]
+    leaf_k = new[keep].clone().requires_grad_(True)
+    kw = _zoo_kwargs_new(
+        loss_type, is_mode, ga, num_items,
+        full_batch_rows = torch.tensor(float(adv.shape[0]), dtype = torch.float64), full_batch_tokens = mask.sum(),
+    )
+    got = _zoo_loss(leaf_k, old[keep], sampling[keep], adv[keep], mask[keep], ids[keep], kw)
+    (got_grad,) = torch.autograd.grad(got, leaf_k)
+    torch.testing.assert_close(got, want, rtol = 1e-12, atol = 1e-15)
+    full_grad = torch.zeros_like(want_grad)
+    full_grad[keep] = got_grad
+    torch.testing.assert_close(full_grad, want_grad, rtol = 1e-12, atol = 1e-15)
+    dropped = torch.ones(adv.shape[0], dtype = torch.bool)
+    dropped[keep] = False
+    assert torch.count_nonzero(want_grad[dropped]) == 0
+
+
+@pytest.mark.parametrize("loss_type", SKIP_NEW_LOSS_TYPES)
+@pytest.mark.parametrize("is_mode", ["token_truncate", "token_mask"])
+def test_accumulated_loss_skips_new_loss_types_with_identical_loss_and_grads(monkeypatch, loss_type, is_mode):
+    old = _score_old(_Model())
+    attrs = dict(get_gamma_weights = _trl_gamma_weights) if loss_type == "vespo" else None
+    base, base_grads, base_calls, _ = _run(monkeypatch, _ADV, loss_type, skip = False, old = old, is_mode = is_mode,
+                                           trainer_attrs = attrs)
+    head, head_grads, head_calls, trainer = _run(monkeypatch, _ADV, loss_type, skip = True, old = old,
+                                                 is_mode = is_mode, trainer_attrs = attrs)
+    assert base_calls == [6] and head_calls == [2]
+    assert trainer._unsloth_zero_advantage_rows_skipped == 4
+    torch.testing.assert_close(head[0], base[0], rtol = 1e-6, atol = 1e-9)
+    for name in base_grads:
+        torch.testing.assert_close(head_grads[name], base_grads[name], rtol = 1e-5, atol = 1e-9)
+    assert any(g.abs().sum() > 0 for g in head_grads.values())
+    for i in (1, 3, 4, 5, 6):
+        torch.testing.assert_close(head[i], base[i], rtol = 1e-5, atol = 1e-6)
+
+
+E_EXPERTS = 4
+# Expert 3 is reached only by tokens 8, 11 and 12, which occur only in dropped rows 1, 4 and 5.
+_EXPERT_OF = torch.tensor([3 if t in (8, 11, 12) else t % 3 for t in range(V)])
+
+
+class _StackedExperts(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.weight = torch.nn.Parameter(torch.randn(E_EXPERTS, H, H) * 0.3)
+
+    def forward(self, h, expert):
+        out = torch.zeros_like(h)
+        for e in expert.unique().tolist():
+            idx = (expert == e).nonzero().squeeze(1)
+            out = out.index_add(0, idx, h[idx] @ self.weight[e])
+        return out
+
+
+class _ListExperts(torch.nn.ModuleList):
+    def __init__(self):
+        super().__init__([torch.nn.Linear(H, H, bias = False) for _ in range(E_EXPERTS)])
+
+    def forward(self, h, expert):
+        out = torch.zeros_like(h)
+        for e in expert.unique().tolist():
+            idx = (expert == e).nonzero().squeeze(1)
+            out = out.index_add(0, idx, self[e](h[idx]))
+        return out
+
+
+class _MoEModel(torch.nn.Module):
+    layout = "stacked"
+
+    def __init__(self):
+        super().__init__()
+        torch.manual_seed(0)
+        self.emb = torch.nn.Embedding(V, H)
+        self.gate = torch.nn.Linear(H, E_EXPERTS, bias = False)
+        torch.manual_seed(1)
+        self.experts = _StackedExperts() if self.layout == "stacked" else _ListExperts()
+        self.head = torch.nn.Linear(H, V, bias = False)
+        self.device = torch.device("cpu")
+        self.config = types.SimpleNamespace(num_experts = E_EXPERTS, num_experts_per_tok = 1)
+
+    def get_output_embeddings(self):
+        return self.head
+
+    def forward(self, input_ids = None, attention_mask = None, logits_to_keep = None, **kwargs):
+        h = self.emb(input_ids)
+        flat = h.reshape(-1, H)
+        expert = _EXPERT_OF[input_ids.reshape(-1)]
+        # Top-1 routing fixed per token id; the router weight keeps the gate in the graph.
+        weight = torch.softmax(self.gate(flat), dim = -1).gather(1, expert[:, None])
+        hidden = torch.tanh(h + (weight * self.experts(flat, expert)).view_as(h))
+        if logits_to_keep:
+            hidden = hidden[:, -logits_to_keep:]
+        return types.SimpleNamespace(logits = hidden)
+
+
+class _ListMoEModel(_MoEModel):
+    layout = "list"
+
+
+def _adamw_after(model):
+    opt = torch.optim.AdamW(model.parameters(), lr = 1e-2, weight_decay = 0.1)
+    opt.step()
+    return {n: p.detach().clone() for n, p in model.named_parameters()}, opt
+
+
+@pytest.mark.parametrize("loss_type", ("grpo", "dapo", "cispo", "sapo"))
+def test_stacked_experts_skip_with_identical_grads_and_adamw_step(monkeypatch, loss_type):
+    old = _score_old(_MoEModel())
+    base, base_grads, base_calls, base_trainer = _run(monkeypatch, _ADV, loss_type, skip = False, old = old,
+                                                      model_fn = _MoEModel)
+    head, head_grads, head_calls, head_trainer = _run(monkeypatch, _ADV, loss_type, skip = True, old = old,
+                                                      model_fn = _MoEModel)
+    assert base_calls == [6] and head_calls == [2]
+    assert head_trainer._unsloth_zero_advantage_rows_skipped == 4
+    torch.testing.assert_close(head[0], base[0], rtol = 1e-6, atol = 1e-9)
+    for name in base_grads:
+        assert base_grads[name] is not None and head_grads[name] is not None, name
+        torch.testing.assert_close(head_grads[name], base_grads[name], rtol = 1e-5, atol = 1e-9)
+    w = "experts.weight"
+    assert float(base_grads[w][3].abs().sum()) == 0.0 and float(head_grads[w][3].abs().sum()) == 0.0
+    assert any(float(base_grads[w][e].abs().sum()) > 0 for e in range(3))
+
+    base_params, base_opt = _adamw_after(base_trainer.model)
+    head_params, head_opt = _adamw_after(head_trainer.model)
+    for (name, p_base), p_head in zip(base_trainer.model.named_parameters(), head_trainer.model.parameters()):
+        torch.testing.assert_close(head_params[name], base_params[name], rtol = 1e-5, atol = 1e-9)
+        s_base, s_head = base_opt.state[p_base], head_opt.state[p_head]
+        assert torch.equal(s_head["step"], s_base["step"]), name
+        torch.testing.assert_close(s_head["exp_avg"], s_base["exp_avg"], rtol = 1e-5, atol = 1e-12)
+        torch.testing.assert_close(s_head["exp_avg_sq"], s_base["exp_avg_sq"], rtol = 1e-5, atol = 1e-15)
+    assert torch.equal(head_params[w][3], base_params[w][3])
+
+
+def test_per_expert_modules_stay_refused(monkeypatch):
+    old = _score_old(_ListMoEModel())
+    base, base_grads, base_calls, base_trainer = _run(monkeypatch, _ADV, "dapo", skip = False, old = old,
+                                                      model_fn = _ListMoEModel)
+    _, _, calls, trainer = _run(monkeypatch, _ADV, "dapo", skip = True, old = old, model_fn = _ListMoEModel)
+    assert base_calls == [6] and calls == [6]
+    assert not hasattr(trainer, "_unsloth_zero_advantage_rows_skipped")
+
+    # Force past the gate: expert 3 (reached only by dropped rows) gets None instead of a zero grad.
+    monkeypatch.setattr(rr, "grpo_policy_rows_change_experts", lambda model, trainer = None: False)
+    _, forced_grads, forced_calls, forced_trainer = _run(monkeypatch, _ADV, "dapo", skip = True, old = old,
+                                                         model_fn = _ListMoEModel)
+    assert forced_calls == [2]
+    assert base_grads["experts.3.weight"] is not None and float(base_grads["experts.3.weight"].abs().sum()) == 0.0
+    assert forced_grads["experts.3.weight"] is None
+    base_params, _ = _adamw_after(base_trainer.model)
+    forced_params, _ = _adamw_after(forced_trainer.model)
+    # AdamW weight-decays a zero grad but skips a None one: the weights differ after one step.
+    assert not torch.equal(forced_params["experts.3.weight"], base_params["experts.3.weight"])
+
+
+def test_rows_change_experts_detector():
+    dense = torch.nn.Sequential(torch.nn.Linear(2, 2))
+    assert not rr.grpo_policy_rows_change_experts(dense)
+    assert not rr.grpo_policy_rows_change_experts(_MoEModel())
+    assert rr.grpo_policy_rows_change_experts(_ListMoEModel())
+    frozen = _ListMoEModel()
+    frozen.experts.requires_grad_(False)
+    assert rr.grpo_policy_rows_change_experts(frozen)
+    unknown = torch.nn.Sequential(torch.nn.Linear(2, 2))
+    unknown.config = types.SimpleNamespace(num_local_experts = 8)
+    assert rr.grpo_policy_rows_change_experts(unknown)
+    shared = torch.nn.Module()
+    shared.shared_expert = torch.nn.Linear(2, 2)
+    shared.config = types.SimpleNamespace(num_experts = 8)
+    assert rr.grpo_policy_rows_change_experts(shared)
+    switch = _MoEModel()
+    switch.experts = torch.nn.ModuleDict({f"expert_{i}": torch.nn.Linear(2, 2) for i in range(4)})
+    assert rr.grpo_policy_rows_change_experts(switch)
+    gpt_oss = _MoEModel()
+    gpt_oss.experts.gate_up_projs = torch.nn.ModuleList([torch.nn.Linear(2, 2) for _ in range(4)])
+    assert rr.grpo_policy_rows_change_experts(gpt_oss)
+    peft_like = _MoEModel()
+    peft_like.experts.lora_A = torch.nn.ModuleDict({"default": torch.nn.Linear(2, 8), "other": torch.nn.Linear(2, 8)})
+    assert not rr.grpo_policy_rows_change_experts(peft_like)
+    for config in (
+        types.SimpleNamespace(num_experts = 4, output_router_logits = True),
+        types.SimpleNamespace(num_experts = 4, expert_capacity = 64),
+        types.SimpleNamespace(num_experts = 4, text_config = None, capacity_factor = 1.25),
+    ):
+        model = _MoEModel()
+        model.config = config
+        assert rr.grpo_policy_rows_change_experts(model), config
+    assert rr.grpo_policy_rows_change_experts(_MoEModel(), types.SimpleNamespace(aux_loss_enabled = True))
+    assert not rr.grpo_policy_rows_change_experts(_MoEModel(), types.SimpleNamespace(aux_loss_enabled = False))
+
+
+@pytest.mark.parametrize("case", ["aux_loss", "output_router_logits"])
+def test_stacked_experts_refused_with_the_router_aux_loss(monkeypatch, case):
+    orig_trainer = _trainer
+
+    def patched_trainer(model, **kw):
+        trainer = orig_trainer(model, **kw)
+        if case == "aux_loss":
+            trainer.aux_loss_enabled = True
+        else:
+            model.config.output_router_logits = True
+        return trainer
+    monkeypatch.setitem(globals(), "_trainer", patched_trainer)
+    _, _, calls, trainer = _run(monkeypatch, _ADV, old = _score_old(_MoEModel()), model_fn = _MoEModel)
     assert calls == [6]
     assert not hasattr(trainer, "_unsloth_zero_advantage_rows_skipped")
