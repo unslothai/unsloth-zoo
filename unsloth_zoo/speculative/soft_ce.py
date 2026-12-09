@@ -202,6 +202,10 @@ _DTYPES = (torch.float32, torch.bfloat16, torch.float16)
 # keep the kernel: a mode active in forward but not in checkpoint recompute would otherwise switch backends mid step.
 _MODE_KEYS = getattr(torch._C, "_TorchDispatchModeKey", None)
 _INFRA_MODES = tuple(_MODE_KEYS.__members__.values()) if _MODE_KEYS is not None else ()
+# make_fx(pre_dispatch=True) and export keep their proxy mode in a separate pre-dispatch slot.
+_pre_dispatch_mode = getattr(torch._ops, "_get_dispatch_mode_pre_dispatch", None)
+_PRE_DISPATCH_KEYS = tuple(getattr(_MODE_KEYS, k) for k in ("PROXY", "FUNCTIONAL") if hasattr(_MODE_KEYS, k)) \
+    if _pre_dispatch_mode is not None else ()
 _increment_version = (
     getattr(torch.autograd.graph, "increment_version", None) or torch._C._autograd._unsafe_increment_version
 )
@@ -213,6 +217,8 @@ def _traced():
     if torch.jit.is_tracing():
         return True
     if any(torch._C._get_dispatch_mode(k) is not None for k in _INFRA_MODES):
+        return True
+    if any(_pre_dispatch_mode(k) is not None for k in _PRE_DISPATCH_KEYS):
         return True
     return torch._C._functorch.maybe_current_level() is not None
 
@@ -261,4 +267,4 @@ def fused_soft_kl(student, teacher):
 def fused_soft_kl_may_run(student):
     """False when fused_soft_kl will return None whatever the teacher. Decided before the dynamo-disabled call, so
     compiled callers, the kill switch and CPU / ROCm trace their torch path with no graph break."""
-    return not _is_compiling() and student.is_cuda and fused_soft_kl_enabled()
+    return not _is_compiling() and fused_soft_kl_enabled() and student.is_cuda

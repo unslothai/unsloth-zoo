@@ -381,3 +381,21 @@ def test_forward_only_mode_keeps_one_backend_through_checkpoint():
         loss.backward()
         grads.append(h.grad)
     torch.testing.assert_close(grads[1], grads[0], rtol = 1e-4, atol = 1e-6)
+
+
+def test_make_fx_tracers_count_as_traced():
+    from torch.fx.experimental.proxy_tensor import make_fx
+    seen = []
+    for pre_dispatch in (False, True):
+        make_fx(lambda a: seen.append(soft_ce._traced()) or a * 1, pre_dispatch = pre_dispatch)(torch.zeros(2))
+    assert seen == [True, True] and soft_ce._traced() is False
+
+
+def test_kill_switch_traces_under_fx_symbolic_trace(monkeypatch):
+    monkeypatch.setenv("UNSLOTH_FUSED_SOFT_KL", "0")
+
+    class M(torch.nn.Module):
+        def forward(self, x, t):
+            return soft_ce.fused_soft_kl(x, t) is None
+
+    torch.fx.symbolic_trace(M())
