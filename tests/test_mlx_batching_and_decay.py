@@ -2534,13 +2534,12 @@ _UPSTREAM_COPIES = {}
 
 
 def _upstream_member(module, owner_name, name):
-    """mlx-vlm's own definition of a member, read from a private copy of the module's source: installers keep no
-    original, and any earlier VLM load in the session (it installs every family's patches) has already replaced it."""
+    """mlx-vlm's own member from a private re-exec of the module: installers keep no original, and an earlier VLM
+    load in the session has already patched every family."""
     import importlib.util
 
     copy = _UPSTREAM_COPIES.get(module.__name__)
     if copy is None:
-        # A sibling name in the same package, so its relative imports resolve there; never put in sys.modules.
         package, _, leaf = module.__name__.rpartition(".")
         spec = importlib.util.spec_from_file_location(f"{package}._unsloth_upstream_{leaf}", module.__file__)
         copy = importlib.util.module_from_spec(spec)
@@ -2610,7 +2609,6 @@ def test_each_host_grid_family_is_qualified_and_really_patched(arch, bindings, m
 
         owners = [modules[binding[0]] if binding[1] is None
                   else getattr(modules[binding[0]], binding[1]) for binding in bindings]
-        # Start from upstream, as a fresh process would: an earlier VLM load already ran this installer.
         for owner, binding in zip(owners, bindings):
             setattr(owner, binding[2], _upstream_member(modules[binding[0]], binding[1], binding[2]))
         mc._PATCHED_ARCHES.discard(arch)
@@ -2950,7 +2948,6 @@ def test_gemma4_unified_call_hands_image_token_types_to_the_text_model(monkeypat
     import unsloth_zoo.mlx.compile as mc
 
     module = pytest.importorskip("mlx_vlm.models.gemma4_unified.gemma4_unified")
-    # Upstream's members, as a fresh process has them: an earlier VLM load already ran this installer.
     for name in ("__call__", "_update_chunked_prefill_mode"):
         monkeypatch.setattr(module.Model, name, _upstream_member(module, "Model", name))
     monkeypatch.setattr(module, "_compact_prefix_rows", getattr(module, "_compact_prefix_rows", None))
