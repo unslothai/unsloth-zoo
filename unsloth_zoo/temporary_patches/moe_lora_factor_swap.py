@@ -30,6 +30,9 @@ including trainer checkpoints) writes the vanilla factors; set_peft_model_state_
 pair back when its shapes only fit swapped. A square stack (d1 == d2) cannot be told apart by shape, so it is left
 as is on both sides: no real Llama-4 or Qwen3-VL-MoE checkpoint has one.
 
+fast_inference re-points stacks at vLLM's w13 [E, 2I, H] / w2 [E, H, I] whatever the class flag says, so a class
+recording NATIVE_INPUT_LAST_FLAG is decided per stack from its live shape.
+
 The legacy lora_B packing (UNSLOTH_MOE_LORA_B_LAYOUT=grouped_by_expert) has PEFT's [out, R*E] shape, so every PEFT
 reads it with experts mixed. It is saved as [out, E, R] so vanilla PEFT refuses it by size; Unsloth flattens it back
 on load and the adapter_config.json lora_B_layout marker records its packing. Repacking to PEFT's layout on save is
@@ -55,6 +58,9 @@ __all__ = [
 # True when stacks are stored transposed (any PEFT); is_transposed when only the class is_transposed
 # flag differs (a PEFT ignoring it, such as 0.18, factors it as vanilla does)
 SWAPPED_FACTORS_FLAG = "_unsloth_expert_lora_factors_swapped"
+# True / False when transformers' own class stores [E, out, in] / [E, in, out]; absent or None = unknown
+NATIVE_INPUT_LAST_FLAG = "_unsloth_native_stack_input_last"
+_STACK_INPUT_DIM = {"gate_up_proj": "hidden_dim", "down_proj": "intermediate_dim"}
 _PEFT_READS_IS_TRANSPOSED = []
 
 
@@ -74,6 +80,37 @@ def _factors_swapped(experts_class):
     if flag == "is_transposed":
         return _peft_reads_is_transposed()
     return bool(flag)
+
+
+def _stack_input_last(experts, parameter_name):
+    """True when this module holds the stack [E, out, in], False for [E, in, out], None when its shape cannot say."""
+    param = getattr(experts, parameter_name or "", None)
+    in_dim = getattr(experts, _STACK_INPUT_DIM.get(parameter_name, ""), None)
+    if not isinstance(param, torch.Tensor) or param.dim() != 3 or not isinstance(in_dim, int):
+        return None
+    d1, d2 = param.shape[1], param.shape[2]
+    if d1 == d2:
+        return None
+    if d2 == in_dim:
+        return True
+    if d1 == in_dim:
+        return False
+    return None
+
+
+def _stack_factors_swapped(experts, parameter_name):
+    """Whether PEFT factors this module's `parameter_name` stack over other dims than vanilla transformers does."""
+    native = getattr(type(experts), NATIVE_INPUT_LAST_FLAG, None)
+    if isinstance(native, bool):
+        live = _stack_input_last(experts, parameter_name)
+        if live is not None:
+            return live != native
+    return _factors_swapped(type(experts))
+
+
+def _may_swap(experts_class):
+    """A class whose saves may need the rewrite on some stack (the load side then decides by shape)."""
+    return isinstance(getattr(experts_class, NATIVE_INPUT_LAST_FLAG, None), bool) or _factors_swapped(experts_class)
 
 
 def swap_expert_lora_factors(lora_A: torch.Tensor, lora_B: torch.Tensor, num_experts: int):
@@ -116,14 +153,17 @@ def _num_experts(experts):
     return None
 
 
-def _swapped_wrappers(model):
-    """{module name: num_experts} for every PEFT ParamWrapper over a flagged experts class."""
+def _swapped_wrappers(model, candidates = False):
+    """{module name: num_experts} per ParamWrapper whose stack is swapped (candidates: whose class may be)."""
     out = {}
     for name, module in model.named_modules():
         if type(module).__name__ != "ParamWrapper":
             continue
         experts = _innermost(module)
-        if not _factors_swapped(type(experts)):
+        if candidates:
+            if not _may_swap(type(experts)):
+                continue
+        elif not _stack_factors_swapped(experts, getattr(module, "parameter_name", None)):
             continue
         num_experts = _num_experts(experts)
         if num_experts:
@@ -210,7 +250,7 @@ def _flatten_grouped_lora_B(model, state_dict, adapter_name, experts, modules):
 
 
 def _from_vanilla(model, state_dict, adapter_name):
-    wrappers = _swapped_wrappers(model)
+    wrappers = _swapped_wrappers(model, candidates = True)
     experts = _expert_wrappers(model)
     if not wrappers and not experts:
         return state_dict

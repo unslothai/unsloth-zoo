@@ -15,6 +15,7 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import os
+import threading
 import torch
 import torch.nn as nn
 import inspect
@@ -46,9 +47,8 @@ _QUANT_STATE_BROKEN_TRANSFORMERS = ("5.4.0.dev0", "5.6.0.dev0")
 
 
 def _transformers_drops_prequantized_quant_state():
-    """True in the transformers window from 5.4.0 (PR 44300) until 5.6.0 (PR 45567) fixed it, which drops bnb
-    quant_state sidecars; necessary, not sufficient, as a text submodel mapping must also strip the composite prefix
-    (qwen3_5_text, gemma3n_text)."""
+    """Holds for transformers 5.4.0 (PR 44300) until 5.6.0 (PR 45567), which drops bnb quant_state
+    sidecars; necessary, not sufficient: text submodel mapping must strip composite prefix."""
     installed = _installed_transformers_version()
     if installed == "unknown": return False
     try:
@@ -61,8 +61,7 @@ def _transformers_drops_prequantized_quant_state():
 
 
 def _installed_transformers_version():
-    """Installed transformers version, or unknown; falls back to the already-imported transformers.__version__ for
-    source or frozen builds, and never triggers an import."""
+    """Transformers version or 'unknown'; imported __version__ for source/frozen; won't import."""
     try:
         from importlib.metadata import version as _version
         return _version("transformers")
@@ -424,3 +423,103 @@ def patch_bitsandbytes_linear4bit_forward():
         pass
 pass
 TEMPORARY_PATCHES.append(patch_bitsandbytes_linear4bit_forward)
+
+
+_entered_checkpoint_hooks = threading.local()
+
+
+def _track_checkpoint_hooks():
+    """torch < 2.8 has no hook getter: record which checkpoint saved-tensor hooks each thread has entered."""
+    try:
+        import torch.utils.checkpoint as checkpoint_module
+    except Exception:
+        return
+    for name in ("_checkpoint_hook", "_recomputation_hook"):
+        cls = getattr(checkpoint_module, name, None)
+        if cls is None or cls.__dict__.get("_unsloth_tracked", False):
+            continue
+
+        def __enter__(self, _enter = cls.__enter__):
+            result = _enter(self)
+            # Exit may run on another thread (generator closed by gc): remember this thread's list.
+            self._unsloth_entered = _entered_checkpoint_hooks.__dict__.setdefault("hooks", [])
+            self._unsloth_entered.append(self)
+            return result
+
+        def __exit__(self, *args, _exit = cls.__exit__):
+            entered = self.__dict__.pop("_unsloth_entered", None)
+            if entered is not None:
+                for i in range(len(entered) - 1, -1, -1):
+                    if entered[i] is self:
+                        del entered[i]
+                        break
+            return _exit(self, *args)
+
+        cls.__enter__ = __enter__
+        cls.__exit__ = __exit__
+        cls._unsloth_tracked = True
+
+
+def _in_checkpoint_saved_tensors_hooks():
+    top = getattr(torch._C._autograd, "_top_saved_tensors_default_hooks", None)
+    if top is None:
+        return bool(getattr(_entered_checkpoint_hooks, "hooks", None))
+    try:
+        hooks = top(False)
+    except Exception:
+        return False
+    if not hooks:
+        return False
+    pack = hooks[0]
+    if getattr(pack, "_checkpoint_internal", False):
+        return True
+    return getattr(pack, "__qualname__", "").startswith(("_checkpoint_hook.", "_recomputation_hook."))
+
+
+_MATMUL4BIT_SAVED_B = object()
+
+
+def patch_bitsandbytes_matmul4bit_checkpoint_weight():
+    """Inside checkpoint, save the weight with save_for_backward: ctx attrs are never recomputed, so block swap/FSDP leaves dX stale."""
+    try:
+        from bitsandbytes.autograd import _functions as bnb_functions
+        MatMul4Bit = bnb_functions.MatMul4Bit
+    except Exception as e:
+        return raise_error("bitsandbytes.autograd._functions.MatMul4Bit", e)
+    if getattr(MatMul4Bit, "_unsloth_checkpoint_weight", False):
+        return
+    original_forward = MatMul4Bit.forward
+    original_backward = MatMul4Bit.backward
+
+    def forward(ctx, *args, **kwargs):
+        output = original_forward(ctx, *args, **kwargs)
+        tensors = getattr(ctx, "tensors", None)
+        if (
+            not torch.compiler.is_compiling()
+            and isinstance(tensors, tuple) and len(tensors) == 2
+            and tensors[0] is None and isinstance(tensors[1], torch.Tensor)
+            and _in_checkpoint_saved_tensors_hooks()
+        ):
+            ctx.save_for_backward(tensors[1])
+            ctx.tensors = (None, _MATMUL4BIT_SAVED_B)
+        return output
+
+    def backward(ctx, *grad_outputs):
+        tensors = getattr(ctx, "tensors", None)
+        if not (isinstance(tensors, tuple) and len(tensors) == 2 and tensors[1] is _MATMUL4BIT_SAVED_B):
+            return original_backward(ctx, *grad_outputs)
+        # A retained graph backpropagates again with its own recomputed weight: put the sentinel back each time.
+        (B,) = ctx.saved_tensors
+        ctx.tensors = (None, B)
+        try:
+            return original_backward(ctx, *grad_outputs)
+        finally:
+            ctx.tensors = tensors
+
+    MatMul4Bit.forward = staticmethod(forward)
+    MatMul4Bit.backward = staticmethod(backward)
+    MatMul4Bit._unsloth_checkpoint_weight = True
+    if not hasattr(torch._C._autograd, "_top_saved_tensors_default_hooks"):
+        _track_checkpoint_hooks()
+pass
+TEMPORARY_PATCHES.append(patch_bitsandbytes_matmul4bit_checkpoint_weight)

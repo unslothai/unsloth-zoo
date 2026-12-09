@@ -106,7 +106,6 @@ try:
 except:
     ScriptFunction = None
 
-# Compiled cache location
 global COMBINED_UNSLOTH_NAME
 COMBINED_UNSLOTH_NAME = "unsloth_compiled_module"
 
@@ -121,7 +120,6 @@ if "UNSLOTH_COMPILE_LOCATION" not in globals():
 global UNSLOTH_COMPILE_USE_TEMP
 UNSLOTH_COMPILE_USE_TEMP = False
 
-# Disable some compilations if old versions are seen
 OLD_TORCH_VERSION = Version(torch.__version__) < Version("2.5.0")
 
 # device capability
@@ -177,7 +175,6 @@ del _forward_adapter
 
 OLD_TRITON_VERSION = triton is None or Version(triton.__version__) < Version("3.0.0")
 
-# Check if Unsloth Studio is allowed
 import importlib.util
 
 if importlib.util.find_spec("unsloth_studio") is None:
@@ -187,7 +184,6 @@ else:
 pass
 
 
-# Ignore logging messages
 class HideLoggingMessage(logging.Filter):
     def __init__(self, text):
         self.text = text
@@ -249,9 +245,8 @@ DISABLE_COMPILE_FUNCTIONS = [
     "get_vision_interpolation_indices_and_weights",
     "get_vision_bilinear_indices_and_weights",
 
-    # Locally defined grid helpers get their own compile decorators unless listed (listing disables their compile and
-    # allows graph breaks in their callers); keep temporal_merge_index listed: it fails on supported torch 2.9.1 though
-    # it traces on 2.10.0 and 2.13.0.
+    # Local grid helpers get own compile decorators unless listed (listing allows caller graph
+    # breaks); keep temporal_merge_index listed: fails on torch 2.9.1, traces on 2.10.0/2.13.0.
     "get_vision_pixel_shuffle_index",   # muse_glimmer
     "get_vision_frame_index",           # kimi_k25
     "get_vision_temporal_merge_index",  # kimi_k25
@@ -328,9 +323,8 @@ MODULE_FORWARD_SOURCE_REWRITES = {
 }
 
 
-# {model_type: {class: ((old, new), ...)}}: forward rewrites applied whether or not the class compiles; the eager mixer
-# saves its FP32 upcast for backward, compiled blocks do not; the helper keeps stock math under torch.compile.
-# One (old, new) pair per transformers layout; the first that occurs exactly once is applied.
+# Rewrites hit uncompiled classes too; eager mixers save FP32 upcast for backward (compiled blocks
+# don't); helper keeps stock math under torch.compile; first occurring exactly once applies.
 MODULE_FORWARD_EAGER_REWRITES = {
     "deepseek_v4": {"DeepseekV4HyperConnection": MHC_PROJECTION_REWRITES},
     "deepseek_v41": {
@@ -341,8 +335,7 @@ MODULE_FORWARD_EAGER_REWRITES = {
 }
 
 
-# Modeling code that lives outside transformers, {model_type: module name}: Unsloth's own implementations
-# (unsloth/models/<model_type>/modeling.py by default) when the installed transformers lacks the model.
+# Modules for types missing from transformers; default unsloth/models/<model_type>/modeling.py.
 NATIVE_MODELING_MODULES = {}
 
 
@@ -431,8 +424,7 @@ def module_forward_source_rewrites(modeling_file, model_type):
         if source.count(old) == 1:
             applicable[name] = source if mode == "stock" else source.replace(old, new)
             if mode != "stock" and "unsloth_sinkhorn_knopp" in new:
-                # Block compile rebinds a layer's forward to its modeling module's globals, so the helper a rewritten
-                # forward calls must also resolve there, not only in the generated module.
+                # Rebound block forwards need their helpers in the modeling module's globals.
                 from unsloth_zoo.temporary_patches.mhc_sinkhorn import unsloth_sinkhorn_knopp
 
                 modeling_file.unsloth_sinkhorn_knopp = unsloth_sinkhorn_knopp
@@ -788,8 +780,8 @@ from unsloth_zoo.loss_utils import (
     fused_linear_cross_entropy,
     unsloth_fused_ce_loss,
 )
-from unsloth_zoo.fused_losses.forward_adapter import lm_head_fake_quantize, lm_head_needs_module_forward, unsloth_fused_lm_head_loss
-from unsloth_zoo.fused_losses.forward_install import _can_fuse_loss
+from unsloth_zoo.fused_losses.forward_adapter import lm_head_fake_quantize, lm_head_needs_module_forward, lm_head_weight_meta, unsloth_fused_lm_head_loss
+from unsloth_zoo.fused_losses.forward_install import _can_fuse_loss, _fuses_model
 from unsloth_zoo.compiler import lm_head_on_old_cuda_arch
 from unsloth_zoo.fused_losses.cross_entropy_loss import unsloth_count_aware_cross_entropy, unsloth_loss_count_kwargs, unsloth_fsdp_unshard
 from unsloth_zoo.fused_losses.aux_loss import unsloth_ga_scale_aux_loss
@@ -829,7 +821,6 @@ pass
 
 """
 
-# Patch Layernorm, Conv
 _patch_functions = [
     "Conv1d",
     "Conv2d",
@@ -869,7 +860,6 @@ def make_no_update_causal_mask(original):
     return _update_causal_mask
 
 
-# Patch SDPA
 _SYMBOOL_IS_CAUSAL = re.compile(
     r"^(?P<pad>[ \t]*)is_causal = (?P<b>bool\()?(?P<mask>[A-Za-z_][A-Za-z0-9_]*) is None and "
     r"(?P<len>[A-Za-z_][A-Za-z0-9_]*) > 1(?(b)\))[ \t]*$",
@@ -1051,8 +1041,7 @@ def _owns_its_lines(node, lines):
     return not after or after.startswith("#")
 
 
-# The AMD aiter marker is emitted into every rewritten block and checked before rewriting, so a second pass is a no-op;
-# without it the two emitted SDPA fallbacks would match and triple the block.
+# Marker makes a second pass a no-op; without it, SDPA fallbacks match and triple the block.
 _AITER_MARKER = "# AMD aiter Flash Attention"
 
 
@@ -1283,7 +1272,6 @@ def get_compile_folder(use_tempfile=False):
 pass
 
 
-# Mask creation functions
 @functools.lru_cache(1)
 def get_mask_functions():
     try:
@@ -1557,6 +1545,12 @@ def fix_attention_dtype_consistency(source):
 pass
 
 
+# `self.norm(hidden_states.to(dtype = self.norm.weight.dtype))`, not followed by a cast back.
+_ACTIVATION_FOLLOWS_NORM_DTYPE = re.compile(
+    r"self\.(\w*norm\w*)\(\s*\w+\.to\(\s*(?:dtype\s*=\s*)?self\.\1\.weight\.dtype\s*\)\s*\)(?!\s*\.to\()"
+)
+
+
 # Use float32 for layernorms if we find evidence for it
 def higher_precision_layernorms(modeling_file):
     norm_modules = list(
@@ -1573,9 +1567,7 @@ def higher_precision_layernorms(modeling_file):
         return modeling_file
     norm_module = norm_modules[0]
     start, end = norm_module.span(0)
-    # The match runs into the next class's name, so searching from its end lands one class too
-    # far and lets a neighbour's markers decide. The regex guarantees a later "\nclass", so -1
-    # is only future proofing.
+    # Search from start + 1: match runs into the next class; regex guarantees a later class.
     end = modeling_file.find("\nclass", start + 1)
     if end == -1: end = len(modeling_file)
     norm_module = modeling_file[start:end]
@@ -1591,6 +1583,14 @@ def higher_precision_layernorms(modeling_file):
     elif "return output * self.weight" in norm_module:
         dtype = torch.float16
     else:
+        dtype = torch.float16
+
+    # A block that feeds its norm `x.to(dtype = self.norm.weight.dtype)` and does not cast the result back
+    # (Nemotron-H on transformers >= 5.18, whose RMSNorm became `self.weight.to(torch.float32) * x`) takes
+    # the norm weight's dtype as its activation dtype: a float32 weight would turn the residual stream and
+    # every mixer input into float32 and the next 16-bit Linear raises a dtype mismatch. That norm already
+    # multiplies in float32, so the stored 16-bit weight loses nothing.
+    if dtype == torch.float32 and _ACTIVATION_FOLLOWS_NORM_DTYPE.search(modeling_file):
         dtype = torch.float16
 
     higher_precision = os.environ.get("UNSLOTH_HIGH_PRECISION_LAYERNORM", "0") == "1"
@@ -1868,16 +1868,14 @@ def _moe_utils_copy_is_importable(folder):
     """
     if not folder:
         return False
-    # A verbatim moe_utils.py does not settle it: `from moe_utils import` resolves by name, so a planted moe_utils/
-    # package or moe_utils.so in the same directory wins; same check as the generated module.
+    # Import resolves by name, so a planted moe_utils/ package or .so in the folder wins.
     try:
         _reject_shadowing_import_candidates(folder, "moe_utils")
     except Exception:
         return False
     try:
-        # Absolute import, not the relative .temporary_patches.moe_utils: transformers joins the raw dotted capture onto
-        # the directory, so custom_object_save fails on every remote-code save; see
-        # tests/test_relative_imports_resolve.py.
+        # Absolute import: transformers joins the raw dotted capture onto the directory, breaking
+        # custom_object_save on remote-code saves (tests/test_relative_imports_resolve.py).
         from unsloth_zoo.temporary_patches.moe_utils import cached_copy_is_importable
     except Exception:
         return False
@@ -1950,8 +1948,7 @@ def _verified_moe_utils_binding(folders):
                 continue
         except Exception:
             continue
-        # A verified copy is there. Bind ours, or block the name if ours will
-        # not import: what must not happen is the file being resolved again.
+        # Bind ours if it imports, else block the name: the file must not be resolved again.
         return _installed_moe_utils()
     return _NO_MOE_UTILS_BINDING
 
@@ -1978,9 +1975,8 @@ def _untrusted_cache_kept_out_of_imports(*folders):
         if binding is _NO_MOE_UTILS_BINDING:
             yield
             return
-    # Only the outermost guard touches sys.modules, or an inner one saves the outer entry and restores it permanently;
-    # mutations sit inside the try, depth is bumped before the name, since a signal lands between bytecodes, so an
-    # interrupt restores what was recorded.
+    # Only the outermost guard touches sys.modules (inner ones would save outer entry); mutations
+    # sit in the try, depth bumped before the name so an interrupt restores what was recorded.
     entered = False
     try:
         with _MOE_UTILS_BLOCK_LOCK:
@@ -2110,8 +2106,7 @@ def _replace_compiled_cache_file(function_location, new_write_bytes):
         dir = directory,
     )
     try:
-        # Write via the descriptor, not by reopening the name: mkstemp settles who created the file, and reopening would
-        # put the write and mode wherever the name resolves by then.
+        # Write via the mkstemp descriptor; reopening could misplace the write and mode.
         with os.fdopen(descriptor, "wb") as file:
             descriptor = None
             file.write(new_write_bytes)
@@ -3228,6 +3223,23 @@ def _unwrap_undecorated_method(func, owner_qualname):
 pass
 
 
+def _def_parameter_names(source, variadic = False):
+    """Parameter names of the first `def` header, parsed from the header alone so a cut-off body still parses."""
+    match = re.search(r"def\s+\w+\s*\([^)]*\)[^:]*:", source)
+    if match is None:
+        return None if variadic else ()
+    try:
+        node = ast.parse(textwrap.dedent(match.group(0)).strip() + " pass").body[0]
+    except SyntaxError:
+        return None if variadic else ()
+    args = node.args
+    names = tuple(a.arg for a in (*args.posonlyargs, *args.args, *args.kwonlyargs))
+    if variadic:
+        names += tuple(a.arg for a in (args.vararg, args.kwarg) if a is not None)
+    return names
+pass
+
+
 def create_standalone_class(
     module,
     model_location,
@@ -3256,6 +3268,18 @@ def create_standalone_class(
     # the undecorated function instead of off the class attribute.
     real_forward = _unwrap_undecorated_method(f.forward, f.__qualname__)
     old_source = inspect.getsource(real_forward)
+    # 5.24: the adapter shows `cache` but wraps past_key_values source; emit its names, re-apply the adapter.
+    # functools.wraps copies the marker onto outer wrappers: walk to the innermost carrier, the adapter itself.
+    cache_adapter, _adapted = None, f.forward
+    for _ in range(10):
+        _inner = getattr(_adapted, "__wrapped__", None)
+        _marker = getattr(_adapted, "_unsloth_cache_kwarg_adapter", None)
+        if _marker is not None and getattr(_inner, "_unsloth_cache_kwarg_adapter", None) is None:
+            cache_adapter = _marker
+            break
+        if _inner is None:
+            break
+        _adapted = _inner
     old_init = inspect.getsource(f.__init__)
     if forward_source is None:
         forward_source = old_source
@@ -3392,7 +3416,19 @@ def create_standalone_class(
         compile = ""
 
     # Create new forward calling optimized function
-    parameters = inspect.signature(real_forward).parameters
+    signature_source = real_forward
+    if cache_adapter is not None:
+        signature_source = getattr(_adapted, "__wrapped__", real_forward)
+    parameters = inspect.signature(signature_source).parameters
+    cache_value = {}
+    if cache_adapter is not None and patched_forward_info:
+        cache_value = {cache_adapter[0]: cache_adapter[1]}
+    if patched_forward_info:
+        # Direct-assigned replacement (Qwen4ExpTextPLELayer) keeps the old name; the emitted stock definition has `cache`.
+        defined = _def_parameter_names(patched_forward_info[1])
+        for old_name in ("past_key_values", "cache_params"):
+            if old_name in parameters and old_name not in defined and "cache" in defined:
+                cache_value.setdefault(old_name, "cache")
     # Build the forwarding call using keyword arguments (name=name) for regular
     # parameters so that decorators like @merge_with_config_defaults can find
     # them in **kwargs.  When args are passed positionally, the decorator's
@@ -3401,17 +3437,31 @@ def create_standalone_class(
     # again, causing "got multiple values for argument 'use_cache'".
     keys = list(parameters.keys())
     values = list(parameters.values())
+    # Skip *args/**kwargs and defaulted names the stock definition lacks (5.18's PLE forward has no **kwargs; forwarding raised NameError).
+    emitted = (
+        _def_parameter_names(patched_forward_info[1], variadic = True)
+        if patched_forward_info
+        else None
+    )
     forwarding_parts = []
     for j, (key, value) in enumerate(zip(keys, values)):
         value_str = str(value)
+        if value_str.startswith("*") and emitted is not None and key not in emitted:
+            continue
         if value_str.startswith("**"):
             forwarding_parts.append("**" + key)
         elif value_str.startswith("*"):
             forwarding_parts.append("*" + key)
         elif key == "self":
             forwarding_parts.append("self")
+        elif (
+            emitted is not None
+            and cache_value.get(key, key) not in emitted
+            and value.default is not inspect.Parameter.empty
+        ):
+            continue
         else:
-            forwarding_parts.append(f"{key}={key}")
+            forwarding_parts.append(f"{key}={cache_value.get(key, key)}")
     pass
     parameters = ", ".join(forwarding_parts)
 
@@ -3487,6 +3537,11 @@ def create_standalone_class(
 
     # Combine all into file
     source = source + full_class
+    if cache_adapter is not None and not patched_forward_info:
+        source += (
+            "\nfrom unsloth_zoo.temporary_patches.utils import ensure_cache_kwarg as _unsloth_ensure_cache_kwarg\n"
+            f"{module}.forward = _unsloth_ensure_cache_kwarg({module}.forward, {cache_adapter[0]!r}, {cache_adapter[1]!r})\n"
+        )
     if supports_return_hidden_states:
         source += f"\n{module}.__UNSLOTH_SUPPORTS_RETURN_HIDDEN_STATES__ = True\n"
 
@@ -3758,8 +3813,8 @@ if n_items is None:
 pass
 
 if labels is not None: unsloth_fsdp_unshard(self.lm_head)
-requires_grad_ = self.lm_head.weight.requires_grad
-requires_grad_ = requires_grad_ or self.lm_head.weight.dtype == torch.float32
+requires_grad_ = lm_head_weight_meta(self.lm_head).requires_grad
+requires_grad_ = requires_grad_ or lm_head_weight_meta(self.lm_head).dtype == torch.float32
 
 __UNSLOTH_TRAINING_STANCE_MARKER__
 if RETURN_HIDDEN_STATES:
@@ -3780,12 +3835,12 @@ elif labels is None:
         logits = logits / (\\4)
         logits = torch.tanh(logits)
         logits = logits * (\\4)
-elif ((\\2) == () and (\\3) == ()) and (UNSLOTH_ENABLE_CCE and HAS_CUT_CROSS_ENTROPY) and not lm_head_on_old_cuda_arch(self.lm_head.weight) and NOT_RETURN_LOGITS and _can_fuse_loss(self.loss_function) and labels is not None and not requires_grad_ and not lm_head_needs_module_forward(self.lm_head) and getattr(self.lm_head, "bias", None) is None:
+elif ((\\2) == () and (\\3) == ()) and (UNSLOTH_ENABLE_CCE and HAS_CUT_CROSS_ENTROPY) and not lm_head_on_old_cuda_arch(lm_head_weight_meta(self.lm_head)) and NOT_RETURN_LOGITS and _can_fuse_loss(self.loss_function) and labels is not None and not requires_grad_ and not lm_head_needs_module_forward(self.lm_head) and getattr(self.lm_head, "bias", None) is None:
     _hidden_states, lm_head_weight = lm_head_fake_quantize(self.lm_head, hidden_states\\1)
     loss = fused_linear_cross_entropy(
         hidden_states      = _hidden_states,
         lm_weight          = lm_head_weight,
-        labels             = labels.to(self.lm_head.weight.device),
+        labels             = labels.to(lm_head_weight_meta(self.lm_head).device),
         num_items_in_batch = n_items,
         logit_softcapping  = None if (\\4) == () else (\\4),
     )
@@ -3860,8 +3915,8 @@ if (\\9) != () and type(\\9) is dict:
     if not torch.is_tensor(explicit_shift_labels): explicit_shift_labels = None
 
 if labels is not None: unsloth_fsdp_unshard(self.lm_head)
-requires_grad_ = self.lm_head.weight.requires_grad
-requires_grad_ = requires_grad_ or self.lm_head.weight.dtype == torch.float32
+requires_grad_ = lm_head_weight_meta(self.lm_head).requires_grad
+requires_grad_ = requires_grad_ or lm_head_weight_meta(self.lm_head).dtype == torch.float32
 
 __UNSLOTH_TRAINING_STANCE_MARKER__
 if RETURN_HIDDEN_STATES:
@@ -3882,12 +3937,12 @@ elif labels is None:
         logits = logits / (\\4)
         logits = torch.tanh(logits)
         logits = logits * (\\4)
-elif ((\\2) == () and (\\3) == ()) and (UNSLOTH_ENABLE_CCE and HAS_CUT_CROSS_ENTROPY) and not lm_head_on_old_cuda_arch(self.lm_head.weight) and NOT_RETURN_LOGITS and _can_fuse_loss(self.loss_function) and labels is not None and not requires_grad_ and not lm_head_needs_module_forward(self.lm_head) and explicit_shift_labels is None and getattr(self.lm_head, "bias", None) is None:
+elif ((\\2) == () and (\\3) == ()) and (UNSLOTH_ENABLE_CCE and HAS_CUT_CROSS_ENTROPY) and not lm_head_on_old_cuda_arch(lm_head_weight_meta(self.lm_head)) and NOT_RETURN_LOGITS and _can_fuse_loss(self.loss_function) and labels is not None and not requires_grad_ and not lm_head_needs_module_forward(self.lm_head) and explicit_shift_labels is None and getattr(self.lm_head, "bias", None) is None:
     _hidden_states, lm_head_weight = lm_head_fake_quantize(self.lm_head, hidden_states\\1)
     loss = fused_linear_cross_entropy(
         hidden_states      = _hidden_states,
         lm_weight          = lm_head_weight,
-        labels             = labels.to(self.lm_head.weight.device),
+        labels             = labels.to(lm_head_weight_meta(self.lm_head).device),
         num_items_in_batch = n_items,
         logit_softcapping  = None if (\\4) == () else (\\4),
     )
@@ -3929,7 +3984,7 @@ elif _can_fuse_loss(self.loss_function) and labels is not None and not NOT_RETUR
         logits = logits / (\\4)
         logits = torch.tanh(logits)
         logits = logits * (\\4)
-    loss = self.loss_function(logits, labels.to(self.lm_head.weight.device), vocab_size=\\8, **\\9)
+    loss = self.loss_function(logits, labels.to(lm_head_weight_meta(self.lm_head).device), vocab_size=\\8, **\\9)
 else:
     logits = self.lm_head(hidden_states\\1)
     if (\\2) != ():
@@ -3940,7 +3995,7 @@ else:
         logits = logits / (\\4)
         logits = torch.tanh(logits)
         logits = logits * (\\4)
-    loss = self.loss_function(\\6, \\7.to(self.lm_head.weight.device), vocab_size=\\8, **\\9__UNSLOTH_NON_CAUSAL__)
+    loss = self.loss_function(\\6, \\7.to(lm_head_weight_meta(self.lm_head).device), vocab_size=\\8, **\\9__UNSLOTH_NON_CAUSAL__)
 """.replace("__DYNAMO__RECOMPILING__", __DYNAMO__RECOMPILING__)
 
 cross_entropy_find_3 = """
@@ -3988,8 +4043,8 @@ if n_items is None:
 pass
 
 if labels is not None: unsloth_fsdp_unshard(self.lm_head)
-requires_grad_ = self.lm_head.weight.requires_grad
-requires_grad_ = requires_grad_ or self.lm_head.weight.dtype == torch.float32
+requires_grad_ = lm_head_weight_meta(self.lm_head).requires_grad
+requires_grad_ = requires_grad_ or lm_head_weight_meta(self.lm_head).dtype == torch.float32
 
 __UNSLOTH_TRAINING_STANCE_MARKER__
 if RETURN_HIDDEN_STATES:
@@ -4753,9 +4808,8 @@ custom_gradient_checkpointing_replacements = [
         None,
         ("rotary_pos_emb",),
     ),
-    # transformers >= 5.0 spelling. `max_seqlen` leaves the positional argument
-    # list and comes back as a keyword bound into the checkpointed callable (the
-    # third element below). Must stay after the 4.x entries.
+    # transformers >= 5.0 spelling: max_seqlen leaves the positional args and returns as a keyword
+    # bound into the checkpointed callable; must stay after the 4.x entries.
     (
         """hidden_states = blk(
                 hidden_states,
@@ -5209,11 +5263,34 @@ torch_is_compiling = torch.compiler.is_compiling
 # torch 2.8 / 2.9 inductor miscompiles addmm(alpha = scaling, beta = 1) traced inside a
 # compiled block (e.g. the VLM decoder MLP), forward and backward; fixed in 2.10 (unsloth#3271).
 torch_lora_no_compiled_addmm = tuple(int(v) for v in torch.__version__.split(".")[:2]) < (2, 10)
+# ROCm gfx12: the A / B weight gradients contract over tokens; pad that GEMM's K tail (rocm_gemm_ktail.py).
+# Empty (and so never taken, with no guard on x) everywhere else.
+from unsloth_zoo.rocm_gemm_ktail import (
+    KTAIL_DEVICES as torch_lora_ktail_devices,
+    KTAIL_FORCE as torch_lora_ktail_force,
+    ktail_pad as torch_lora_ktail_pad,
+    lora_ktail_forward as torch_lora_ktail_forward,
+)
 # @torch.compile(fullgraph = False, dynamic = True, options = torch_compile_options)
 def lora_forward(result, lora_A, lora_B, dropout, x, scaling):
     # Use result.dtype (bfloat16 from base layer) since x may have been cast to float32
     # by _cast_input_dtype when autocast is disabled
     target_dtype = result.dtype
+    if (torch_lora_ktail_devices or torch_lora_ktail_force) and torch_lora_ktail_pad(x):
+        no_addmm = torch_lora_no_compiled_addmm and torch_is_compiling()
+        output = torch_lora_ktail_forward(
+            result,
+            dropout(x).to(target_dtype),
+            lora_A.weight.to(target_dtype),
+            lora_B.weight.to(target_dtype),
+            scaling,
+            no_addmm,
+        )
+        bias = lora_B.bias
+        if bias is not None:
+            bias = bias.to(target_dtype)
+            output = output + scaling * bias if no_addmm else torch_add(output, bias, alpha = scaling)
+        return output
     xA = dropout(x).to(target_dtype) @ lora_A.weight.to(target_dtype).t()
     if torch_lora_no_compiled_addmm and torch_is_compiling():
         output = result + scaling * (xA @ lora_B.weight.to(target_dtype).t())
@@ -5344,6 +5421,9 @@ pass
 
 def _patch_lora_base_layer_input_cast(source):
     # Outside autocast, match x to a float base weight (fp32 SigLIP under fp16); never to 4-bit / FP8 storage ("Promotion for Float8 Types is not supported").
+    # Packed bases (`_unsloth_mxfp4_packed_linear`: MXFP4, GGUF) decode a fresh 16-bit `weight` on every read, and
+    # outside autocast they compute in x's dtype: x goes to their `compute_dtype` (the decoded weight's dtype) instead,
+    # and the class check comes first so neither the call nor Dynamo's guards on it ever read `weight`.
     _base_layer_call = "result = self.base_layer(x, *args, **kwargs)"
     _m = re.search(r'^( *)' + re.escape(_base_layer_call), source, re.MULTILINE)
     if not _m:
@@ -5351,7 +5431,13 @@ def _patch_lora_base_layer_input_cast(source):
     _ind = _m.group(1)
     return source.replace(
         _base_layer_call,
-        f"if not torch.is_autocast_enabled() and hasattr(self.base_layer, 'weight') "
+        f"if not torch.is_autocast_enabled() "
+        f"and getattr(type(self.base_layer), '_unsloth_mxfp4_packed_linear', False):\n"
+        f"{_ind}    if getattr(self.base_layer, 'compute_dtype', None) in (torch.float16, torch.bfloat16, torch.float32) "
+        f"and x.dtype != self.base_layer.compute_dtype:\n"
+        f"{_ind}        x = x.to(self.base_layer.compute_dtype)\n"
+        f"{_ind}elif not torch.is_autocast_enabled() "
+        f"and hasattr(self.base_layer, 'weight') "
         f"and self.base_layer.weight is not None "
         f"and not hasattr(self.base_layer.weight, 'quant_state') "
         f"and self.base_layer.weight.is_floating_point() "
@@ -5389,6 +5475,32 @@ def _patch_lora_update(source):
         return source.replace(old1, f"return {update}")
     return looped
 pass
+
+
+# A frozen base on Unsloth's fp8 / int8 GEMMs (float8_training with LoRA, load_in_8bit = "int8") carries
+# `_unsloth_fused_lora_forward`: one autograd op running the base GEMM with the LoRA term in its epilogue and
+# a fused input gradient, as FastLanguageModel's projections do. It returns None when it cannot run (several
+# adapters, DoRA, mixed batches, ...) and PEFT's forward below runs unchanged.
+_LORA_FROZEN_BASE_FUSED = (
+    "_unsloth_fused = getattr(self.base_layer, '_unsloth_fused_lora_forward', None)\n"
+    "if _unsloth_fused is not None:\n"
+    "    _unsloth_out = _unsloth_fused(self, x, args, kwargs)\n"
+    "    if _unsloth_out is not None:\n"
+    "        return _unsloth_out\n"
+)
+
+
+def _patch_lora_frozen_base_fused(source):
+    # All Unsloth Zoo code licensed under LGPLv3
+    """Insert the frozen-base fused LoRA call as the first statement of the forward body."""
+    if "_unsloth_fused_lora_forward" in source:
+        return source
+    match = re.search(r"^def unsloth_forward\(self, x\b.*?\).*?:[ \t]*\n([ \t]+)", source, re.MULTILINE | re.DOTALL)
+    if match is None or "*args" not in match.group(0) or "**kwargs" not in match.group(0):
+        return source
+    indent = match.group(1)
+    hook = "".join(indent + line + "\n" for line in _LORA_FROZEN_BASE_FUSED.splitlines())
+    return source[: match.start(1)] + hook + source[match.start(1) :]
 
 
 def patch_lora_forwards(torch_compile_options):
@@ -5455,6 +5567,8 @@ def patch_lora_forwards(torch_compile_options):
             "if not x.is_floating_point(): x = _unsloth_lora_integer_input(self, x)"
             if integer_input_inline else "",
         )
+        if child == "Linear":
+            source = _patch_lora_frozen_base_fused(source)
 
         if hash(source) != old_hash:
             success += 1
@@ -5787,7 +5901,6 @@ def fixup_dropped_logit_scale(source, module = None):
     )
 
 
-# Pre fix up some modules like Gemma3n
 def fixup_fused_lm_head(source):
     # PaliGemma (transformers 5.23): the softcap is read through getattr, since PaliGemma 1's Gemma text config has
     # none. Keep the getattr (a plain attribute read raises there) in the space-free form the softcap pattern takes.
@@ -5980,8 +6093,7 @@ pass
 
 
 def compile_mamba_ssm(UNSLOTH_ENABLE_LOGGING=False):
-    # For Liquid, Falcon and other Mamba type models
-    # We disable compiling on them!
+    # Liquid, Falcon and other Mamba-type models: compiling is disabled on them.
     try:
         import mamba_ssm
 
@@ -6010,6 +6122,101 @@ def compile_mamba_ssm(UNSLOTH_ENABLE_LOGGING=False):
         if UNSLOTH_ENABLE_LOGGING:
             print(f"Unsloth: Failed compiling mamba_ssm")
         return False
+
+
+pass
+
+
+_MAMBA_SSM_KERNELS = frozenset((
+    "mamba_chunk_scan_combined",
+    "mamba_split_conv1d_scan_combined",
+    "selective_state_update",
+    "mamba_inner_fn",
+    "selective_scan_fn",
+))
+
+
+def _hub_wrapper_nonlocals(obj):
+    """Closure of transformers' `use_kernel_func_from_hub_with_fallback` wrapper behind a function or kernels Func."""
+    fn = obj
+    if isinstance(obj, torch.nn.Module):
+        forward = vars(type(obj)).get("forward")
+        try:
+            fn = inspect.getclosurevars(forward).nonlocals.get("func") if forward else None
+        except (TypeError, ValueError):
+            fn = None
+    for _ in range(4):
+        if not callable(fn):
+            return {}
+        try:
+            nonlocals = inspect.getclosurevars(fn).nonlocals
+        except (TypeError, ValueError):
+            return {}
+        if "implementation" in nonlocals and "func_name" in nonlocals:
+            return nonlocals
+        fn = getattr(fn, "__wrapped__", None)
+    return {}
+
+
+def _kernelized_now(func):
+    """Same test kernels' Func.forward makes: is this Func routed to a hub kernel for the active model?"""
+    try:
+        from kernels._internals.layer import layer as kernels_layer
+        active = kernels_layer._ACTIVE_KERNEL_FUNCS.get()
+    except Exception:
+        return False
+    entry = active.get(id(func)) if active else None
+    return entry is not None and entry[1] is not type(func).forward
+
+
+def _disabled_kernel_call(obj, package_kernel):
+    def run_kernel(*args, **kwargs):
+        return obj(*args, **kwargs)
+
+    # Plain disable, not _unless_decode: these kernels fail to trace in decode compile too.
+    disabled = torch.compiler.disable(run_kernel, recursive = True)
+
+    def call(*args, **kwargs):
+        if package_kernel or _kernelized_now(obj):
+            return disabled(*args, **kwargs)
+        return obj(*args, **kwargs)
+
+    call = functools.wraps(obj.forward if isinstance(obj, torch.nn.Module) else obj, updated = ())(call)
+    call._unsloth_mamba_ssm_disabled = True
+    call._unsloth_undisabled = obj
+    return call
+
+
+def disable_hub_mamba_ssm_kernels(modeling_file, UNSLOTH_ENABLE_LOGGING = False):
+    """transformers 5.x takes mamba_ssm kernels from the package root or the kernels hub, not the
+    ssd_combined attributes compile_mamba_ssm disables, so Dynamo traced them and failed on the backward.
+    Route those globals through a disabled call while a real kernel runs; the torch path stays compiled."""
+    if modeling_file is None:
+        return 0
+    wrapped = 0
+    for name, obj in list(vars(modeling_file).items()):
+        if getattr(obj, "_unsloth_mamba_ssm_disabled", False):
+            continue
+        nonlocals = _hub_wrapper_nonlocals(obj)
+        if nonlocals.get("func_name") not in _MAMBA_SSM_KERNELS:
+            continue
+        package_kernel = bool(nonlocals.get("is_new_implementation"))
+        is_module = isinstance(obj, torch.nn.Module)
+        if not package_kernel and not is_module:
+            continue  # torch reference only, nothing to keep out of the graph
+        setattr(modeling_file, name, _disabled_kernel_call(obj, package_kernel))
+        wrapped += 1
+    if wrapped and UNSLOTH_ENABLE_LOGGING:
+        print(f"Unsloth: Disabled compiling {wrapped} mamba_ssm kernel calls in {modeling_file.__name__}")
+    return wrapped
+
+
+def _try_disable_hub_mamba_ssm_kernels(module, UNSLOTH_ENABLE_LOGGING = False):
+    try:
+        disable_hub_mamba_ssm_kernels(module, UNSLOTH_ENABLE_LOGGING)
+    except Exception as e:
+        if UNSLOTH_ENABLE_LOGGING:
+            print(f"Unsloth: Could not disable compiling hub mamba_ssm kernels: {e}")
 
 
 pass
@@ -6127,8 +6334,7 @@ DISABLE_COMPILE_MODULES = [
     "Inkling2LoopBlockAttentionResidual",
 ]
 
-# Disabled modules that stay eager inside an enclosing compiled graph through an opaque custom op (eager forward and
-# backward) instead of a graph break, which fullgraph = True refuses.
+# Eager (fwd and bwd) via an opaque custom op, not a graph break (fullgraph=True refuses).
 DISABLE_COMPILE_EAGER_OP_MODULES = [
     "Inkling2BlockAttentionResidual",
     "Inkling2LoopBlockAttentionResidual",
@@ -6197,8 +6403,7 @@ def patch_output_capture_targets(modeling_file, replacement_classes=None):
 
 def calls_output_capture_target(init, source, target_names):
     """Detect direct calls to submodules targeted by Transformers output hooks."""
-    # A forward decorated with @capture_outputs installs the hooks itself, even
-    # when its captured submodules are built indirectly (e.g. via helpers).
+    # @capture_outputs installs the hooks itself, even if submodules are built indirectly.
     if re.search(r"^\s*@capture_outputs\b", source, flags=re.MULTILINE):
         return True
     for target_name in target_names:
@@ -6326,9 +6531,7 @@ def _dtype_safe_forward(original_forward, is_conv, disable, is_batchnorm = False
         return original_forward(self, tensor, *rest, **kwargs).to(original_dtype)
 
     forward.__unsloth_dtype_wrapped__ = True
-    # `disable` is baked into the closure above, so a later load in the same
-    # process with the other setting needs a new wrapper built from the same
-    # original rather than one stacked on this one.
+    # `disable` is baked into the closure; a same-process reload wraps the original, not this.
     forward.__unsloth_dtype_disable__ = disable
     forward.__unsloth_dtype_original__ = original_forward
     return forward
@@ -6571,8 +6774,7 @@ def _reconcile_lora_forwards():
 
 # model_location -> {(dict name or None, key): original}, recorded before the first replacement.
 _MODELING_FILE_ORIGINALS = {}
-# model_location -> _compiled_source_key() of its last pass. Not a module attribute:
-# dir(modeling_file) feeds an unstable argsort, so one more name reorders the imports.
+# model_location -> _compiled_source_key(); not an attribute: dir() argsort reorders imports.
 _MODELING_FILE_KEYS = {}
 
 
@@ -6805,6 +7007,7 @@ def unsloth_compile_transformers(
     # Disable compiling mamba type models
     has_causal_conv1d = compile_causal_conv1d(UNSLOTH_ENABLE_LOGGING)
     has_mamba_ssm = compile_mamba_ssm(UNSLOTH_ENABLE_LOGGING)
+    _try_disable_hub_mamba_ssm_kernels(modeling_file, UNSLOTH_ENABLE_LOGGING)
     has_fla_no_autotune = compile_fla_no_autotune(UNSLOTH_ENABLE_LOGGING)
 
     # Return logits
@@ -8082,6 +8285,9 @@ def unsloth_compile_transformers(
         disable,
         combined_module,
     )
+    # Regenerated source re-applies the hub decorator: rebind before copying back into the modeling file.
+    if combined_module is not None:
+        _try_disable_hub_mamba_ssm_kernels(combined_module, UNSLOTH_ENABLE_LOGGING)
     # Quick exit
     if combined_module is None or full_disable:
         print(

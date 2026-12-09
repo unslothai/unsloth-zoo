@@ -103,7 +103,10 @@ def linears(model):
 def test_auto_targets_cover_every_linear_but_indexer_and_head(cls, capsys):
     model = cls()
     got = selected(model)
-    expected = {n for n in linears(model) if ".indexer." not in n and n != "lm_head"}
+    expected = {
+        n for n in linears(model)
+        if ".indexer." not in n and n != "lm_head" and not n.endswith(".shared_expert_gate")
+    }
     assert got == expected, sorted(expected ^ got)
     assert "1 QSA indexer projection" in capsys.readouterr().out
 

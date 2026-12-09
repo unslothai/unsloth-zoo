@@ -18,21 +18,19 @@ import os
 import torch
 import torch.nn as nn
 from .common import TEMPORARY_PATCHES, UNSLOTH_ENABLE_LOGGING
-from .utils import patch_function, process_return, raise_error, logger
+from .utils import patch_function, process_return, raise_error, logger, cache_kwarg_name, output_cache
 from .moe_utils import (
     patch_param_wrapper_for_moe,
     get_forward_moe_backend,
     extract_moe_lora_weights_for_grouped_mm,
 )
-# Reuse the Qwen-MoE standard-layout LoRA extractor: Gemma4TextExperts shares the (E, out, in) layout and attribute
-# names, and Gemma4TextRouter.forward folds per_expert_scale into top_k_weights.
+# Reuse Qwen-MoE LoRA extractor: same (E, out, in) layout; router folds per_expert_scale.
 from .qwen3_moe import _make_qwen_moe_lora_extractor
 
 
 def _register_gemma4_lora_extractor(experts_cls):
-    """Attach _unsloth_lora_extractor_fn to a Gemma-4 experts class (idempotent; returns False for None); without it,
-    _extract_lora_from_wrapper falls to the canonical-permutation branch, which mismatches torch._grouped_mm dims on
-    PEFT 0.19+; the Qwen extractor handles PEFT 0.18 and 0.19."""
+    """Attaches _unsloth_lora_extractor_fn to Gemma-4 experts (idempotent; False for None); without
+    it PEFT 0.19+ mismatches torch._grouped_mm dims; Qwen extractor covers PEFT 0.18/0.19."""
     if experts_cls is None:
         return False
     if getattr(experts_cls, "_unsloth_lora_extractor_registered", False):
@@ -86,6 +84,8 @@ def patch_gemma4_grpo_hidden_states():
 
     _original_causal_lm_forward = Gemma4ForConditionalGeneration.forward
 
+    _cache_kwarg = cache_kwarg_name(_original_causal_lm_forward)
+
     def _patched_causal_lm_forward(
         self,
         input_ids=None,
@@ -105,6 +105,10 @@ def patch_gemma4_grpo_hidden_states():
         logits_to_keep=0,
         **kwargs,
     ):
+        # Fold 5.24's `cache=` from **kwargs, else stock sees both names and warns every call.
+        _cache = kwargs.pop("cache", None)
+        if past_key_values is None:
+            past_key_values = _cache
         # Inject mm_token_type_ids=0 for text-only SFT.
         if mm_token_type_ids is None and self.training:
             _ids = input_ids if input_ids is not None else inputs_embeds
@@ -132,7 +136,7 @@ def patch_gemma4_grpo_hidden_states():
                 position_ids=position_ids,
                 image_position_ids=image_position_ids,
                 video_position_ids=video_position_ids,
-                past_key_values=past_key_values,
+                **{_cache_kwarg: past_key_values},
                 mm_token_type_ids=mm_token_type_ids,
                 inputs_embeds=inputs_embeds,
                 labels=labels,
@@ -150,7 +154,7 @@ def patch_gemma4_grpo_hidden_states():
             attention_mask=attention_mask,
             input_features_mask=input_features_mask,
             position_ids=position_ids,
-            past_key_values=past_key_values,
+            **{_cache_kwarg: past_key_values},
             mm_token_type_ids=mm_token_type_ids,
             inputs_embeds=inputs_embeds,
             use_cache=use_cache,
@@ -176,7 +180,7 @@ def patch_gemma4_grpo_hidden_states():
             {
                 "loss": None,
                 "logits": sliced_hidden_states,
-                "past_key_values": outputs.past_key_values,
+                "past_key_values": output_cache(outputs),
                 "hidden_states": outputs.hidden_states,
                 "attentions": outputs.attentions,
                 "image_hidden_states": getattr(outputs, "image_hidden_states", None),
@@ -268,7 +272,6 @@ def _patch_gemma4_moe_legacy():
     _moe_backend = get_forward_moe_backend()
 
     def _gemma4_moe_forward(self, hidden_states, top_k_index, top_k_weights):
-        # Fold per_expert_scale into routing weights before grouped_mm.
         router_ref = getattr(self, "_router_ref", None)
         if router_ref is not None:
             pes = router_ref.per_expert_scale

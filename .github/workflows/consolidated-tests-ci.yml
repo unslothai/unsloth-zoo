@@ -48,7 +48,7 @@ jobs:
     timeout-minutes: 25
     steps:
       - name: Harden runner (audit)
-        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a  # v2.22.4
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c  # v2.23.0
         with:
           egress-policy: audit
 
@@ -214,10 +214,10 @@ jobs:
   repo-tests-cpu:
     name: Repo tests (CPU)
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - name: Harden runner (audit)
-        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a  # v2.22.4
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c  # v2.23.0
         with:
           egress-policy: audit
 
@@ -267,8 +267,8 @@ jobs:
 
       - name: pytest CPU gates (two process lanes)
         id: cpu-gates
-        # Under the job's 20: a hung test fails this step, and the next step still prints the lane logs.
-        timeout-minutes: 15
+        # Under the job's 25: a hung test fails this step, and the next step still prints the lane logs.
+        timeout-minutes: 20
         # Deterministic, CPU-pure, sub-second files executed as a gate.
         # test_mlx_finetune_last_n_layers was born broken in #669 and stayed
         # invisible until #739 because no job executed it (collect-only plus
@@ -438,6 +438,15 @@ jobs:
         # test_triton_constexpr_comments: every owned tl.constexpr has a comment and no per-call size is a constexpr.
         # test_triton_specialize_moe: MoE per-call counts keep no % 16 Triton class; routing scratch slices stay 16-byte aligned.
         # test_xpu_device_typed_autocast: nested bnb offset, Gemma3n fp32 regions and unsloth_train autocast follow the accelerator, not "cuda".
+        # test_cpu_rollout_threads: CPU generate decodes on the SMT siblings on AMD x86 without native bf16, restores the training count after (also on error); other hosts, user / launcher / quota counts and UNSLOTH_CPU_ROLLOUT_THREADS=0 keep it.
+        # test_cpu_fast_multinomial: CPU one-draw torch.multinomial without the serial exponential_ fill; same samples and RNG state, torch's errors and other calls unchanged.
+        # test_cpu_fp32_rollout_avx2: on AVX2-only x86 without native bf16, train-mode rollouts of 8+ rows x 32+ tokens decode through an fp32 copy of the frozen bf16 projections and store bf16 again, same tokens; narrower rollouts and other CPUs keep bf16.
+        # test_cpu_fp16_decode: on x86 without native bf16, train-mode rollouts decode the frozen projections and the LM head through FBGEMM fp16 packs (fp32 math), same greedy tokens, packs rebuilt when a weight changes, forwards restored; autograd, long prefills, eval generate and other CPUs keep the stock path.
+        # test_cpu_bf16_sdpa_fp32: bf16 CPU training on Arm runs attention calls that need a gradient through the fp32 SDPA kernel (same result as fp32 SDPA on the bf16 values); no-grad and fp32 calls, other CPUs and UNSLOTH_CPU_SDPA_FP32=0 keep the stock function.
+        # test_cpu_compile_default: CPU auto compile covers the checked dense families (Gemma 3 text included, its 4.x decoder found), stays eager on Windows, for dropout and MoE configs; compiled fp32 loss / grads equal eager.
+        # test_cpu_get_peft_model_lora_dtype: CPU get_peft_model(lora_dtype = torch.bfloat16) trains bf16 adapters with stochastically rounded AdamW updates; refused with rounding off, float32 adapters on a float32 model or under an optimizer that cannot round stochastically.
+        # test_cpu_rollout_bf16_weight_cache: CPU train-mode rollouts of float32 weights under bf16 autocast cast each projection to bf16 once, same tokens.
+        # test_cpu_growable_kv: CPU generate appends KV in place (no per-token torch.cat of the whole cache), same greedy / sampled tokens; sliding, hybrid and beam keep the stock cache.
         # test_xpu_empty_cache_arms: gradient checkpointing buffers and patch_model_and_tokenizer release cached memory through torch.xpu on XPU.
         # One pytest process per group: MLX export shims replace sys.modules globally,
         # and the security network blocker would break the advisory PyPI test.
@@ -507,6 +516,17 @@ jobs:
               tests/test_grpo_mask_truncated_rows.py \
               tests/test_grpo_autotune_units.py \
               tests/test_grpo_policy_token_caps.py \
+              tests/test_grpo_zero3_collective_forwards_gloo.py \
+              tests/test_cpu_growable_kv.py \
+              tests/test_cpu_rollout_threads.py \
+              tests/test_cpu_fast_multinomial.py \
+              tests/test_cpu_fp32_rollout_avx2.py \
+              tests/test_cpu_fp16_decode.py \
+              tests/test_cpu_bf16_sdpa_fp32.py \
+              tests/test_cpu_rollout_bf16_weight_cache.py \
+              tests/test_cpu_ce_bf16_head_grad.py \
+              tests/test_cpu_get_peft_model_lora_dtype.py \
+              tests/test_cpu_compile_default.py \
               tests/test_deepseek_v41_compile_entries.py \
               tests/test_moe_weight_preprocessor_registry_shared.py \
               tests/test_moe_triton_down_lora_roworder.py \
@@ -560,7 +580,12 @@ jobs:
               tests/test_mlx_gkd_guards.py \
               tests/test_output_collector_compile.py \
               tests/test_cpu_loader_prequantized_checkpoint.py \
+              tests/test_cpu_full_finetuning_precision.py \
               tests/test_fp8_partial_block_dequant.py \
+              tests/test_block_swap_layer_major.py \
+              tests/test_block_swap_layer_major_moe.py \
+              tests/test_block_swap_layer_major_structure.py \
+              tests/test_block_swap_layer_major_review.py \
               -v
           }
           other_gates() {
@@ -633,7 +658,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Harden runner (audit)
-        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a  # v2.22.4
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c  # v2.23.0
         with:
           egress-policy: audit
 
@@ -706,7 +731,7 @@ jobs:
               retry .lanes/venv-suites/bin/pip install --index-url https://download.pytorch.org/whl/cpu \
                 "torch>=2.4.0,<2.11.0" &&
               retry .lanes/venv-suites/bin/pip install -e .[core] \
-                "mlx>=0.22.0" mlx-cpu "mlx-lm>=0.31.3,<=0.32.2" "mlx-vlm>=0.6.4,<=0.8.1" &&
+                "mlx>=0.22.0" mlx-cpu "mlx-lm>=0.31.3,<=0.32.2" "mlx-vlm>=0.6.4,<=0.8.3" &&
               retry .lanes/venv-suites/bin/pip install --no-deps \
                 "unsloth @ git+https://github.com/unslothai/unsloth@main" &&
               retry .lanes/venv-suites/bin/pip install pytest==9.0.3
@@ -928,6 +953,18 @@ jobs:
       - name: tests/test_mlx_shape_guard.py
         run: .lanes/venv-suites/bin/python -m pytest tests/test_mlx_shape_guard.py -v -rs
 
+      - name: tests/test_mlx_gkd_hidden_route.py (HARD GATE)
+        run: >-
+          .lanes/venv-suites/bin/python -m pytest tests/test_mlx_gkd_hidden_route.py -v -rs
+          --junitxml="$RUNNER_TEMP/mlx-reports/gkd_hidden_route.xml"
+
+      - name: Fail if the GKD hidden route tests skipped
+        run: |
+          python3 scripts/pytest_junit_gate.py \
+            --report "$RUNNER_TEMP/mlx-reports/gkd_hidden_route.xml" \
+            --require no-skips \
+            --message "real mlx and mlx-lm are installed but the GKD hidden route tests skipped"
+
       - name: tests/test_mlx_decision.py
         # Decision request validation, prompts and answers; needs no weights.
         run: .lanes/venv-suites/bin/python -m pytest tests/test_mlx_decision.py -v -rs
@@ -1043,7 +1080,7 @@ jobs:
     steps:
       - name: Harden runner (audit)
         # audit (not block): the cells pull arbitrary transformers/TRL/peft pins.
-        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a  # v2.22.4
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c  # v2.23.0
         with:
           egress-policy: audit
 

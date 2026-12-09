@@ -135,8 +135,7 @@ def test_the_resolved_columns_survive_a_multiprocess_map(start_method):
         assert [m["role"] for m in out[0]["conversations"]] == ["user", "assistant"]
         assert out[0]["conversations"][0]["content"] == "Braund, Mr. Owen Harris"
     finally:
-        # previous is None in a fresh process, yet leaving the method pinned makes later tests order-dependent;
-        # set_start_method(None, force = True) clears _actual_context, it does not pick.
+        # Restore even a None start method, or later tests become order-dependent.
         multiprocess.set_start_method(previous, force = True)
 
 
@@ -194,6 +193,29 @@ def test_an_unknown_role_beyond_the_sampled_rows_still_raises():
         standardize_data_formats(Dataset.from_list(rows), num_proc = 1)
 
 
+def _rows_with_a_bad_turn(index, key, value):
+    rows = [{"conversations": [{"from": "human", "value": f"q{i}"},
+                               {"from": "gpt", "value": f"a{i}"}]} for i in range(11)]
+    rows[index]["conversations"][0][key] = value
+    return rows
+
+
+@pytest.mark.parametrize("index", [0, 10])
+def test_an_unknown_role_raises_the_same_error_in_any_row(index):
+    """Row 10 is the first row past the ten-row sample (unsloth-zoo#3037)."""
+    rows = _rows_with_a_bad_turn(index, "from", "bot")
+    with pytest.raises(TypeError, match = r"\['bot'\] are not in aliases"):
+        standardize_data_formats(Dataset.from_list(rows), num_proc = 1)
+
+
+@pytest.mark.parametrize("index", [0, 10])
+@pytest.mark.parametrize("key", ["from", "value"])
+def test_a_null_role_or_content_raises_the_same_error_in_any_row(index, key):
+    rows = _rows_with_a_bad_turn(index, key, None)
+    with pytest.raises(RuntimeError, match = "Cannot standardize non text datasets"):
+        standardize_data_formats(Dataset.from_list(rows), num_proc = 1)
+
+
 def test_aliases_that_normalize_into_each_other_are_refused():
     """Aliases "Human" and "human" were distinct keys that both worked; after normalization the later assignment would silently relabel every such message."""
     rows = [
@@ -238,8 +260,7 @@ def test_the_default_alias_lists_are_disjoint():
 
 
 def test_the_multiprocess_map_test_leaves_the_start_method_as_it_found_it():
-    """Restoring only a non-None previous leaves the parametrised method globally pinned, so
-    test_start_method_probe_matches_the_pool_multiprocess_would_build skips and loses its assertion."""
+    """Restoring only a non-None previous leaves the method pinned, so the probe test skips."""
     multiprocess = pytest.importorskip("multiprocess")
 
     before = multiprocess.get_start_method(allow_none = True)

@@ -380,9 +380,29 @@ def mxfp4_ogs_weight(blocks, scales):
         return weight, backend.precision(scale)
 
 
+# ROCm archs where MXFP4 matmul_ogs was measured correct and faster than dequant; others keep the dequant path.
+_ROCM_MATMUL_OGS_ARCHS = frozenset({"gfx1151"})
+
+
+def _rocm_arch(device):
+    try:
+        props = torch.cuda.get_device_properties(device)
+    except Exception:
+        return ""
+    return str(getattr(props, "gcnArchName", "") or "").split(":")[0].strip().lower()
+
+
+def _matmul_ogs_device_supported(device):
+    if device.type != "cuda":
+        return False
+    if torch.version.hip is None:
+        return True
+    return _rocm_arch(device) in _ROCM_MATMUL_OGS_ARCHS
+
+
 def _self_check(device):
     tk = get_triton_kernels()
-    if tk is None or device.type != "cuda" or torch.version.hip is not None:
+    if tk is None or not _matmul_ogs_device_supported(device):
         return False
     from unsloth_zoo.mxfp4_dequant import mxfp4_dequantize_torch
     backend = triton_kernels_backend_for(tk)
@@ -445,6 +465,8 @@ def matmul_ogs_available(device = None) -> bool:
         try:
             with torch.no_grad(), torch.autocast(device.type, enabled = False), on_cuda:
                 ok = bool(_self_check(device))
+        except torch.OutOfMemoryError:
+            return False  # transient: not served this call, probed again on the next one
         except Exception:
             ok = False
         _DEVICE_OK[key] = ok

@@ -428,7 +428,8 @@ def _interleaved_gate_up(weight):
     perm = torch.empty(two_i, dtype=torch.long, device=weight.device)
     perm[0::2] = torch.arange(0, half, device=weight.device)
     perm[1::2] = torch.arange(half, two_i, device=weight.device)
-    with torch.no_grad():
+    # Not an inference tensor: _SonicGatedGroupedMM saves it for backward.
+    with torch.inference_mode(False), torch.no_grad():
         interleaved = weight[:, :, perm].contiguous()
     _INTERLEAVE_CACHE[key] = (stamp[0], stamp[1], stamp[2], interleaved,
                               weakref.ref(owner, lambda ref, k = key: _drop_interleaved(k, ref)))
@@ -501,9 +502,11 @@ def _swiglu_backward_interleaved(preact, grad_post):
         n_pairs = grad_c.numel()
         if n_pairs:
             BLOCK = 1024
-            _swiglu_bwd_interleaved_kernel[(triton.cdiv(n_pairs, BLOCK),)](
-                preact_c, grad_c, out, n_pairs, BLOCK=BLOCK, enable_fp_fusion=True,
-            )
+            # Triton launches on the current device: with experts spread by device_map it may not be preact's.
+            with torch.cuda.device(preact_c.device):
+                _swiglu_bwd_interleaved_kernel[(triton.cdiv(n_pairs, BLOCK),)](
+                    preact_c, grad_c, out, n_pairs, BLOCK=BLOCK, enable_fp_fusion=True,
+                )
         return out
     gate = preact[..., 0::2].float()
     up = preact[..., 1::2].float()

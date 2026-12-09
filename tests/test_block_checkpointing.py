@@ -348,6 +348,41 @@ def test_an_argument_rewriting_pre_hook_is_applied_once(use_reentrant):
     _assert_same(_grads(ref, step), _grads(model, step))
 
 
+
+class _DropoutBlock(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.lin = nn.Linear(16, 16)
+
+    def forward(self, x):
+        return self.lin(nn.functional.dropout(x, p = 0.5, training = True))
+
+
+@pytest.mark.parametrize("use_reentrant", [False, True])
+def test_a_random_drawing_pre_hook_does_not_shift_the_replayed_dropout(use_reentrant):
+    def noisy(module, args):
+        torch.rand(1)
+
+    torch.manual_seed(0)
+    ref = nn.ModuleList([_DropoutBlock() for _ in range(2)])
+    model = nn.ModuleList([_DropoutBlock() for _ in range(2)])
+    model.load_state_dict(ref.state_dict())
+    for block in (*ref, *model):
+        block.register_forward_pre_hook(noisy)
+    bc.enable_block_gradient_checkpointing(model, use_reentrant = use_reentrant)
+    x = torch.randn(8, 16, requires_grad = True)
+
+    def run(m):
+        torch.manual_seed(808)
+        grads = _grads(m, lambda mm: torch.tanh(mm[1](mm[0](x))).pow(2).mean())
+        return grads, torch.rand(1)
+
+    ref_grads, ref_next = run(ref)
+    got_grads, got_next = run(model)
+    _assert_same(ref_grads, got_grads)
+    torch.testing.assert_close(got_next, ref_next)
+
+
 class _FakeDiffusers(nn.Module):
     def __init__(self, n = 4):
         super().__init__()

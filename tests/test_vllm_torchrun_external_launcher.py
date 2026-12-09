@@ -14,13 +14,10 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""fast_inference = True under torchrun (DDP): vLLM's private world_size = 1 tcp:// rendezvous hangs since
-TORCHELASTIC_USE_AGENT_STORE=True makes it a TCPStore client with no server; load_vllm uses external_launcher; CPU
-only, gloo."""
+"""TORCHELASTIC_USE_AGENT_STORE makes the tcp:// rendezvous hang, so load_vllm uses external_launcher."""
 
 import os
 import pathlib
-import socket
 import subprocess
 import sys
 import textwrap
@@ -106,9 +103,9 @@ def test_load_vllm_wires_the_helper_before_the_engine():
 
 
 def _free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    from _rendezvous_port import free_port
+
+    return free_port()
 
 
 def _torchrun(tmp_path, code, nproc = 2, timeout = 180):

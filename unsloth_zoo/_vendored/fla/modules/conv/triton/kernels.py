@@ -139,7 +139,9 @@ def causal_conv1d_fwd_kernel(
 
 
 @triton.heuristics({
-    'HAS_WEIGHT': lambda args: args['dw'] is not None,
+    # Unsloth: frozen filter skips dw but still applies weight to dx.
+    'HAS_WEIGHT': lambda args: args['weight'] is not None,
+    'NEED_DW': lambda args: args['dw'] is not None,
     'HAS_BIAS': lambda args: args['db'] is not None,
     'USE_INITIAL_STATE': lambda args: args['initial_state'] is not None,
     'USE_FINAL_STATE': lambda args: args['dht'] is not None,
@@ -185,7 +187,8 @@ def causal_conv1d_bwd_kernel(
     BW: tl.constexpr,  # block along conv width
     BD: tl.constexpr,  # block along D
     ACTIVATION: tl.constexpr,  # activation name
-    HAS_WEIGHT: tl.constexpr,  # norm weight given
+    HAS_WEIGHT: tl.constexpr,  # conv filter given
+    NEED_DW: tl.constexpr,  # filter gradient wanted
     HAS_BIAS: tl.constexpr,  # bias given
     USE_INITIAL_STATE: tl.constexpr,  # h0 given
     USE_FINAL_STATE: tl.constexpr,  # final state grad given
@@ -216,9 +219,10 @@ def causal_conv1d_bwd_kernel(
     m_w = o_w >= 0
     m_x = (o_t < T)[:, None] & m_d[None, :]
 
-    if HAS_WEIGHT:
+    if NEED_DW:
         p_x = p_x + o_t[:, None] * stride_x_t + o_d[None, :] * stride_x_d
         b_x = tl.load(p_x, mask=m_x, other=0.0)
+    if HAS_WEIGHT:
         # [BD, BW]
         b_w = tl.load(weight + o_d[:, None] * W + o_w, mask=m_d[:, None] & m_w, other=0)
 
@@ -241,6 +245,7 @@ def causal_conv1d_bwd_kernel(
             if HAS_WEIGHT:
                 # [BT, BD]
                 b_wdy = b_wdy * tl.sum(b_w * (o_w == (W - i_w - 1)), 1)
+            if NEED_DW:
                 # [BD]
                 b_dw = tl.sum(b_dy * b_x, 0)
                 tl.store(dw + i_tg * D*W + o_d * W + W - i_w - 1, b_dw.to(dw.dtype.element_ty), mask=m_d)
@@ -263,6 +268,7 @@ def causal_conv1d_bwd_kernel(
             if HAS_WEIGHT:
                 # [BT, BD]
                 b_wdy = b_wdy * tl.sum(b_w * (o_w == (W - i_w - 1)), 1)
+            if NEED_DW:
                 # [BD]
                 b_dw = tl.sum(b_dy * b_x, 0)
                 tl.store(dw + i_tg * D*W + o_d * W + W - i_w - 1, b_dw.to(dw.dtype.element_ty), mask=m_d)
@@ -281,7 +287,7 @@ def causal_conv1d_bwd_kernel(
                 b_y_shift = tl.load(p_y, mask=((o_dy < T)[:, None] & m_d[None, :]), other=0.0).to(tl.float32)
                 b_ys = tl.sigmoid(b_y_shift)
                 b_dy_shift = b_dy_shift * b_ys * (1 + b_y_shift * (1 - b_ys))
-            if HAS_WEIGHT:
+            if NEED_DW:
                 # gradient comes from x：sum_t dy[t+i_w] * x[t]
                 b_dw = tl.sum(b_dy_shift * b_x, 0)
                 # index of cache：c = W - i_w + t
@@ -316,11 +322,11 @@ def causal_conv1d_bwd_kernel(
 
     if USE_FINAL_STATE:
         if i_t * BT + BT >= T-W:
-            start_tok = max(0, T - (W - 1))
+            # fla c89ae76 (#1992): state slot w is token T - W + w, so token t takes dht[:, t + W - T], slot 0 included.
+            start_tok = max(0, T - W)
             offset = i_t * BT + tl.arange(0, BT)
-            tok_idx = offset - start_tok
             mask = (offset >= start_tok) & (offset < T)
-            w_idx = 1 + tok_idx
+            w_idx = offset + (W - T)
             dht_off = i_n * D * W + o_d[None, :] * W + w_idx[:, None]
             b_dht = tl.load(dht + dht_off, mask=mask[:, None] & m_d[None, :], other=0.).to(tl.float32)
             b_dx += b_dht
@@ -419,6 +425,7 @@ def causal_conv1d_update_kernel(
 
 @triton.heuristics({
     'USE_ACTIVATION': lambda args: args['y'] is not None,
+    'USE_FINAL_STATE': lambda args: args['dht'] is not None,
     'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
 })
 @triton.jit
@@ -427,69 +434,76 @@ def compute_dh0_kernel(
     y,
     weight,
     dh0,
+    dht,
     cu_seqlens,
     stride_dy_n,
     stride_dy_t,
+    stride_dy_d,
     T,
-    D: tl.constexpr,  # channels
-    W: tl.constexpr,  # conv width
-    BD: tl.constexpr,  # block along D
-    USE_ACTIVATION: tl.constexpr,  # activation applied
-    IS_VARLEN: tl.constexpr,  # cu_seqlens given
+    D: tl.constexpr,
+    W: tl.constexpr,
+    BD: tl.constexpr,
+    USE_ACTIVATION: tl.constexpr,
+    USE_FINAL_STATE: tl.constexpr,
+    IS_VARLEN: tl.constexpr,
 ):
     """
     Compute dh0 (gradient w.r.t. initial_state) in a separate kernel.
     This avoids Triton compiler bugs on some architectures (e.g., GB200).
 
-    Grid: (cdiv(D, BD), N)
+    Grid: (cdiv(D, BD) * N,)
     """
-    i_d, i_n = tl.program_id(0), tl.program_id(1)
+    pid = tl.program_id(0)
+    ND = tl.cdiv(D, BD)
+    i_d, i_n = pid % ND, (pid // ND).to(tl.int64)
 
-    # Get sequence boundaries
     if IS_VARLEN:
         bos = tl.load(cu_seqlens + i_n).to(tl.int64)
         eos = tl.load(cu_seqlens + i_n + 1).to(tl.int64)
         seq_len = eos - bos
-        # For varlen, dy is [1, total_T, D], offset by bos
+        # for varlen, dy is [1, total_T, D], offset by bos
         dy_base = dy + bos * stride_dy_t
     else:
         seq_len = T
-        # For non-varlen, dy is [B, T, D], offset by i_n * stride_dy_n
+        # for non-varlen, dy is [B, T, D], offset by i_n * stride_dy_n
         dy_base = dy + tl.cast(i_n, tl.int64) * stride_dy_n
 
     o_d = i_d * BD + tl.arange(0, BD)
     m_d = o_d < D
 
-    # For each i_w in [1, W), compute dh0[i_n, :, i_w]
     for i_w in tl.static_range(1, W):
         b_dh0 = tl.zeros([BD], dtype=tl.float32)
 
-        # Accumulate contributions from t = 0 to min(i_w, seq_len) - 1
+        if USE_FINAL_STATE:
+            # short sequences retain initial_state[:, i_w] in final_state[:, i_w - seq_len],
+            # so that slot's gradient passes straight through.
+            if i_w >= seq_len:
+                p_dht = dht + i_n * D * W + o_d * W + (i_w - seq_len)
+                b_dh0 += tl.load(p_dht, mask=m_d, other=0).to(tl.float32)
+
         for t in tl.static_range(0, W - 1):
             if t < i_w:
                 w_idx = i_w - 1 - t
 
-                # Load dy[t, :] relative to dy_base
-                p_dy = dy_base + t * stride_dy_t + o_d
-                m_t = (t < seq_len) & m_d
+                p_dy = dy_base + t * stride_dy_t + o_d.to(tl.int64) * stride_dy_d
+                # a [BD] compare, not a scalar one: Triton 3.9's interpreter rejects the scalar-broadcast mask
+                m_t = (tl.full([BD], t, tl.int64) < seq_len) & m_d
                 b_dy = tl.load(p_dy, mask=m_t, other=0).to(tl.float32)
 
                 if USE_ACTIVATION:
+                    # `y` is recomputed contiguous [*, T, D]; only `dy` may carry other strides
                     if IS_VARLEN:
-                        p_y = y + bos * stride_dy_t + t * stride_dy_t + o_d
+                        p_y = y + bos * D + t * D + o_d
                     else:
-                        p_y = y + tl.cast(i_n, tl.int64) * stride_dy_n + t * stride_dy_t + o_d
+                        p_y = y + tl.cast(i_n, tl.int64) * T * D + t * D + o_d
                     b_y = tl.load(p_y, mask=m_t, other=0).to(tl.float32)
                     b_ys = tl.sigmoid(b_y)
                     b_dy = b_dy * b_ys * (1 + b_y * (1 - b_ys))
 
-                # Get weight[:, w_idx]
                 b_w_col = tl.load(weight + o_d * W + w_idx, mask=m_d, other=0).to(tl.float32)
 
-                # Accumulate
                 b_dh0 += tl.where(m_t, b_dy * b_w_col, 0)
 
-        # Store dh0[i_n, :, i_w]
         p_dh0 = dh0 + i_n * D * W + o_d * W + i_w
         tl.store(p_dh0, b_dh0.to(dh0.dtype.element_ty), mask=m_d)
 
@@ -510,14 +524,16 @@ def causal_conv1d_states_fwd_kernel(
     stride_x_n,
     stride_x_t,
     stride_x_d,
-    BD: tl.constexpr,  # block along D
-    BW: tl.constexpr,  # block along conv width
-    USE_INITIAL_STATE: tl.constexpr,  # h0 given
-    IS_VARLEN: tl.constexpr,  # cu_seqlens given
+    BD: tl.constexpr,
+    BW: tl.constexpr,
+    USE_INITIAL_STATE: tl.constexpr,
+    IS_VARLEN: tl.constexpr,
 ):
-    i_d, i_n = tl.program_id(0), tl.program_id(1)
+    pid = tl.program_id(0)
+    ND = tl.cdiv(D, BD)
+    i_d, i_n = pid % ND, (pid // ND).to(tl.int64)
 
-    # o_d Shape: [BD]
+    # [BD]
     o_d = i_d * BD + tl.arange(0, BD)
     m_d = o_d < D
 
@@ -530,10 +546,10 @@ def causal_conv1d_states_fwd_kernel(
         seq_len = T
         p_x = x + tl.cast(i_n, tl.int64) * stride_x_n
 
-    o_x = seq_len - BW + tl.arange(0, BW)
-    p_x = p_x + o_x[:, None] * stride_x_t + o_d[None, :] * stride_x_d
+    o_x = tl.cast(seq_len, tl.int64) - BW + tl.arange(0, BW)
+    p_x = p_x + o_x[:, None] * stride_x_t + o_d[None, :].to(tl.int64) * stride_x_d
 
-    # b_x Shape: [BW, BD]
+    # [BW, BD]
     b_x = tl.load(p_x, mask=((o_x >= 0) & (o_x < seq_len))[:, None] & m_d[None, :], other=0.0).to(tl.float32)
 
     if USE_INITIAL_STATE:
@@ -547,16 +563,16 @@ def causal_conv1d_states_fwd_kernel(
             b_cache = tl.load(p_init, mask=mask_init, other=0)
             b_x += b_cache
 
-    # final_state: [N, D, W] (Channel Major inside sample)
-    # o_w Shape: [BW]
+    # final_state: [N, D, W]
+    # [BW]
     o_w = W - BW + tl.arange(0, BW)
 
     # o_d[:, None] -> [BD, 1]
     # o_w[None, :] -> [1, BW]
-    # p_final Shape -> [BD, BW]
+    # [BD, BW]
     p_final = final_state + tl.cast(i_n, tl.int64) * D*W + o_d[:, None] * W + o_w[None, :]
 
-    # m_final Shape -> [BD, BW]
+    # [BD, BW]
     m_final = m_d[:, None] & (o_w[None, :] >= 0)
 
     tl.store(p_final, tl.trans(b_x).to(final_state.dtype.element_ty), mask=m_final)
@@ -591,7 +607,7 @@ def causal_conv1d_update_states(
     BD = min(triton.next_power_of_2(D), 256)
     BW = triton.next_power_of_2(W)
 
-    grid = (triton.cdiv(D, BD), N)
+    grid = (triton.cdiv(D, BD) * N,)
 
     causal_conv1d_states_fwd_kernel[grid](
         x=x,

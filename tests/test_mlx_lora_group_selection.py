@@ -351,6 +351,26 @@ def test_a_linear_whose_owner_reads_its_weight_stays_unadapted(targets):
     assert _adapters(model, "model.layers.1") == ["self_attn.wgate", "self_attn.wkv"]
 
 
+def test_a_linear_whose_weight_an_ancestor_reads_stays_unadapted_and_only_that_one():
+    import mlx.nn as nn
+
+    class Layer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.self_attn = _build({"q_proj": (HIDDEN, HIDDEN), "o_proj": (HIDDEN, HIDDEN)})
+            self.cross_attn = _build({"q_proj": (HIDDEN, HIDDEN), "o_proj": (HIDDEN, HIDDEN)})
+            self.o_proj = nn.Linear(HIDDEN, HIDDEN)
+
+        def __call__(self, x):
+            return x.astype(self.self_attn.o_proj.weight.dtype)[:self.cross_attn.o_proj.weight.shape[0]] \
+                + self.o_proj.weight.shape[0]
+
+    for targets in (["q_proj", "o_proj"], None):
+        model = _text_model([Layer] * 2)
+        _peft(model, target_modules=targets)
+        assert _adapters(model, "model.layers.1") == ["cross_attn.o_proj", "cross_attn.q_proj", "self_attn.q_proj"]
+
+
 def test_a_fused_expert_stack_reports_output_width_not_expert_count():
     switch_layers = pytest.importorskip("mlx_lm.models.switch_layers")
     from unsloth_zoo.mlx.loader import _semantic_dims

@@ -444,8 +444,7 @@ def _count_input_ids(train_dataset, mapping):
         train_dataset.map(mapping, batched = True, desc = "Counting untrained tokens")
         return
     pass
-    # mapping flattens its batch into one array, so passing the whole dataset is an O(total tokens) transient; chunking
-    # is exactly equivalent since it accumulates into a counter and .map(batched=True) already calls it once per batch
+    # Chunking is exact (map(batched=True) already batches); avoids an O(total tokens) array.
     batch = []
     for row in train_dataset:
         if "input_ids" not in row: continue
@@ -596,8 +595,10 @@ def fix_untrained_tokens(model, tokenizer, train_dataset, IGNORED_TOKENIZER_NAME
     # for composite models (Qwen3-Omni), and remote code can declare a signature
     # that cannot be called (stepfun-ai/Step-3.7-Flash).
     embeddings, lm_head = _get_embedding_modules(model)
-    if embeddings is None or lm_head is None or \
-        getattr(embeddings, "weight", None) is None or getattr(lm_head, "weight", None) is None:
+    from unsloth_zoo.fused_losses.packed_head import lm_head_weight_meta, packed_lm_head
+    packed_head = packed_lm_head(lm_head) is not None
+    if embeddings is None or lm_head is None or getattr(embeddings, "weight", None) is None or \
+        (not packed_head and getattr(lm_head, "weight", None) is None):
         # Warning, not info: the logger sits at WARNING by default and this run
         # just lost the NaN guard.
         logger.warning(
@@ -617,7 +618,7 @@ def fix_untrained_tokens(model, tokenizer, train_dataset, IGNORED_TOKENIZER_NAME
     # DeepSpeed ZeRO-3 partitioned the weights to empty placeholders: gather them outside inference mode
     # (all-gather writes param.data) and let rank 0's reset reach every partition (unsloth#225).
     partitioned = []
-    for weight in (embeddings.weight, lm_head.weight):
+    for weight in (embeddings.weight, lm_head_weight_meta(lm_head)):
         status = getattr(getattr(weight, "ds_status", None), "name", None)
         if status == "NOT_AVAILABLE" and all(weight is not w for w in partitioned):
             partitioned.append(weight)
@@ -627,12 +628,18 @@ def fix_untrained_tokens(model, tokenizer, train_dataset, IGNORED_TOKENIZER_NAME
             deepspeed.zero.GatheredParameters(partitioned, modifier_rank = 0), torch.inference_mode():
             return fix_untrained_tokens(model, tokenizer, train_dataset, IGNORED_TOKENIZER_NAMES, eps)
     DTensor = _dtensor_type()
-    sharded = [w for w in (embeddings.weight, lm_head.weight) if DTensor is not None and isinstance(w, DTensor)]
+    sharded = [w for w in (embeddings.weight, lm_head_weight_meta(lm_head))
+               if DTensor is not None and isinstance(w, DTensor)]
     if sharded:
         with _gathered_dtensor_weights(model, sharded):
             return fix_untrained_tokens(model, tokenizer, train_dataset, IGNORED_TOKENIZER_NAMES, eps)
     embedding_matrix = embeddings.weight
-    lm_head_matrix   = lm_head.weight
+    if packed_head:
+        meta = lm_head.unsloth_weight_meta()
+        lm_head_matrix = torch.empty((), dtype = meta.dtype, device = meta.device).expand(
+            int(lm_head.out_features), int(lm_head.in_features))
+    else:
+        lm_head_matrix = lm_head.weight
     chat_template = getattr(tokenizer, "chat_template", None)
     tokenizer = tokenizer.tokenizer if hasattr(tokenizer, "tokenizer") else tokenizer
 
@@ -641,7 +648,13 @@ def fix_untrained_tokens(model, tokenizer, train_dataset, IGNORED_TOKENIZER_NAME
     min_size = min(embedding_matrix.shape[0], lm_head_matrix.shape[0])
     embedding_matrix = embedding_matrix[:min_size]
     lm_head_matrix   = lm_head_matrix  [:min_size]
-    embedding_free, lm_head_free = _storage_free(embedding_matrix), _storage_free(lm_head_matrix)
+    embedding_free = _storage_free(embedding_matrix)
+    if packed_head:
+        # lm_head_matrix is a zero-stride stand-in that _storage_free reports as free; check the packed storage.
+        packed_storage = getattr(lm_head, "_parameters", {}).get("weight_packed", None)
+        lm_head_free = packed_storage is not None and _storage_free(packed_storage)
+    else:
+        lm_head_free = _storage_free(lm_head_matrix)
     split = _per_stage_pipeline(model)
     if (embedding_free or lm_head_free) and not split:
         logger.warning(
@@ -659,6 +672,18 @@ def fix_untrained_tokens(model, tokenizer, train_dataset, IGNORED_TOKENIZER_NAME
 
     if lm_head_free:
         indicator_untrained2 = torch.ones(min_size, dtype = torch.bool, device = lm_head_matrix.device)
+    elif packed_head:
+        lm_head_where = torch.where(indicator_untrained1)[0]
+        rows = lm_head.unsloth_gather_rows(lm_head_where.to(meta.device)).float() if lm_head_where.numel() else \
+            torch.zeros((0, lm_head_matrix.shape[1]))
+        zero = ((torch.amax(rows, axis = 1) <= eps) & (torch.amin(rows, axis = 1) >= -eps)).cpu()
+        lm_head_bad = rows.cpu().numpy().round(3)
+        del rows
+        from collections import Counter
+        counter = Counter(hash(row.data.tobytes()) for row in lm_head_bad)
+        repeated = torch.tensor([counter[hash(row.data.tobytes())] >= 2 for row in lm_head_bad], dtype = torch.bool)
+        indicator_untrained2 = torch.zeros(min_size, dtype = torch.bool)
+        indicator_untrained2[lm_head_where.cpu()[zero | repeated]] = True
     else:
         # Does NOT work for Llama 3.1!!
         indicator_untrained2 = (torch.amax(lm_head_matrix, axis = 1) <= eps) & \

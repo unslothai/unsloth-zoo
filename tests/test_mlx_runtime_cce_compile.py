@@ -818,7 +818,8 @@ def test_vlm_cce_passes_a_frozen_dense_head_to_the_runtime_cce(monkeypatch, froz
     from unsloth_zoo.mlx import utils as U
 
     class _Backbone(U.nn.Module):
-        pass
+        def __call__(self, x):
+            return x
 
     class _LM(U.nn.Module):
         def __call__(self, x):

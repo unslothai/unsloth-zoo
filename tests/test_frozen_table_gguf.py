@@ -1,0 +1,262 @@
+# Unsloth Zoo - Utilities for Unsloth
+# Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as published
+# by the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+"""GGUF frozen tables: quantized rows read straight from a GGUF file decode bitwise like gguf-py."""
+
+import os
+
+import pytest
+import torch
+
+from unsloth_zoo import frozen_table_store as fts
+from unsloth_zoo.frozen_table_store import (
+    FROZEN_TABLE_STATS,
+    FrozenTableStore,
+    UnslothFrozenTableEmbedding,
+    gguf_row_range,
+    make_gguf_decode,
+    read_gguf_header,
+    reset_frozen_table_stats,
+    resolve_gguf_tensor_locations,
+)
+from unsloth_zoo.gguf_kernels import GGMLType as T
+from unsloth_zoo.gguf_kernels.testing import random_packed
+
+gguf = pytest.importorskip("gguf")
+np = pytest.importorskip("numpy")
+
+# The engram table type first; then K-quants, codebook quants and plain floats.
+TYPES = [T.IQ4_NL, T.Q4_K, T.Q6_K, T.Q8_0, T.IQ1_S, T.IQ2_XXS, T.IQ4_XS, T.BF16, T.F16, T.F32]
+COLS = 256
+
+
+def _bits_equal(a, b):
+    a, b = a.float().cpu(), b.float().cpu()
+    same = (a.view(torch.int32) == b.view(torch.int32)) | (torch.isnan(a) & torch.isnan(b))
+    return int((~same).sum())
+
+
+def _write_gguf(path, tensors, arch = "unsloth_test"):
+    """tensors: {name: (ggml type, uint8 rows (rows, row_bytes) or a float tensor)}. Returns {name: packed}."""
+    writer = gguf.GGUFWriter(str(path), arch)
+    writer.add_uint32("unsloth_test.marker", 7)
+    writer.add_array("unsloth_test.offsets", [0, 5, 11])
+    writer.add_string("general.name", "tiny")
+    packed = {}
+    for name, (ggml_type, data) in tensors.items():
+        qtype = gguf.GGMLQuantizationType(int(ggml_type))
+        raw = data.contiguous().numpy()
+        writer.add_tensor(name, raw, raw_dtype = qtype)
+        packed[name] = data
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+    return packed
+
+
+def _gguf_py_rows(path, name, rows, cols):
+    """gguf-py's own reader and dequantizer: the oracle."""
+    from gguf.quants import dequantize
+    reader = gguf.GGUFReader(str(path))
+    (t,) = [t for t in reader.tensors if t.name == name]
+    want = dequantize(np.asarray(t.data), t.tensor_type).reshape(rows, cols).astype(np.float32)
+    return torch.from_numpy(want)
+
+
+@pytest.fixture(scope = "module")
+def table_file(tmp_path_factory):
+    path = tmp_path_factory.mktemp("gguf") / "tables.gguf"
+    rows = 97
+    tensors = {
+        f"tbl_{int(t)}.weight": (t, random_packed(t, rows, COLS, seed = int(t))) for t in TYPES
+    }
+    # A small leading tensor so no table starts at the data section's first byte.
+    tensors = {"lead.weight": (T.F32, random_packed(T.F32, 3, 32, seed = 99)), **tensors}
+    packed = _write_gguf(path, tensors)
+    return path, rows, packed
+
+
+def test_header_matches_gguf_py(table_file):
+    path, rows, packed = table_file
+    metadata, infos, data_start = read_gguf_header(str(path), keep_keys = ["unsloth_test.offsets"])
+    assert metadata["general.architecture"] == "unsloth_test"
+    assert metadata["unsloth_test.marker"] == 7
+    assert metadata["unsloth_test.offsets"] == [0, 5, 11]
+    reader = gguf.GGUFReader(str(path))
+    by_name = {t.name: t for t in reader.tensors}
+    assert [i["name"] for i in infos] == [t.name for t in reader.tensors]
+    for info in infos:
+        t = by_name[info["name"]]
+        assert info["offset"] == int(t.data_offset)
+        assert info["ggml_type"] == int(t.tensor_type)
+        assert info["shape"] == tuple(int(x) for x in reversed(t.shape.tolist()))
+
+
+@pytest.mark.parametrize("ggml_type", TYPES, ids = lambda t: str(int(t)))
+def test_rows_bitwise_equal_gguf_py(table_file, ggml_type):
+    path, rows, packed = table_file
+    name = f"tbl_{int(ggml_type)}.weight"
+    want = _gguf_py_rows(path, name, rows, COLS)
+    store = FrozenTableStore.from_gguf(str(path), name, mode = "disk")
+    assert store.num_rows == rows and store.planes["weight"].row_bytes == packed[name].shape[1]
+    # Unsorted, repeated, first and last rows.
+    ids = torch.tensor([[5, 0, rows - 1, 5], [42, 42, 1, 96 % rows]])
+    got = store.gather(ids)
+    assert got.dtype == torch.float32 and got.shape == (*ids.shape, COLS)
+    assert _bits_equal(got.reshape(-1, COLS), want[ids.reshape(-1)]) == 0
+    # The whole table, in one gather.
+    assert _bits_equal(store.gather(torch.arange(rows)), want) == 0
+    store.close()
+
+
+@pytest.mark.parametrize("reader", ["mmap", "pread"])
+def test_row_range_and_readers(table_file, reader):
+    path, rows, packed = table_file
+    name = f"tbl_{int(T.IQ4_NL)}.weight"
+    want = _gguf_py_rows(path, name, rows, COLS)
+    start, count = 13, 40
+    store = FrozenTableStore.from_gguf(str(path), name, row_start = start, num_rows = count, mode = "disk",
+                                       reader = reader)
+    assert store.num_rows == count
+    ids = torch.tensor([0, count - 1, 7, 7, 20])
+    assert _bits_equal(store.gather(ids), want[start + ids]) == 0
+    with pytest.raises(IndexError):
+        store.gather(torch.tensor([count]))
+    store.close()
+
+
+def test_split_gguf(tmp_path):
+    """A table in the second shard of a split file is found by name across the shards."""
+    a, b = tmp_path / "m-00001-of-00002.gguf", tmp_path / "m-00002-of-00002.gguf"
+    _write_gguf(a, {"other.weight": (T.F32, random_packed(T.F32, 2, 32, seed = 1))})
+    table = random_packed(T.IQ4_NL, 31, COLS, seed = 5)
+    _write_gguf(b, {"per_layer_token_embd.weight": (T.IQ4_NL, table)})
+    want = _gguf_py_rows(b, "per_layer_token_embd.weight", 31, COLS)
+    store = FrozenTableStore.from_gguf([str(a), str(b)], "per_layer_token_embd.weight", row_start = 10,
+                                       num_rows = 21)
+    ids = torch.tensor([0, 20, 3])
+    assert _bits_equal(store.gather(ids), want[10 + ids]) == 0
+    with pytest.raises(KeyError):
+        resolve_gguf_tensor_locations([str(a)], ["per_layer_token_embd.weight"])
+    store.close()
+
+
+@pytest.mark.parametrize("mode", ["disk", "ram", "gpu"])
+def test_modes_and_dtype(table_file, mode):
+    path, rows, packed = table_file
+    name = f"tbl_{int(T.Q4_K)}.weight"
+    want = _gguf_py_rows(path, name, rows, COLS)
+    device = torch.device("cuda") if mode == "gpu" and torch.cuda.is_available() else torch.device("cpu")
+    store = FrozenTableStore.from_gguf(str(path), name, mode = mode, device = device)
+    ids = torch.tensor([3, 1, 90], device = device)
+    got = store.gather(ids, dtype = torch.bfloat16)
+    assert got.dtype == torch.bfloat16 and got.device.type == device.type
+    assert _bits_equal(got.float(), want[ids.cpu()].to(torch.bfloat16).float()) == 0
+    store.close()
+
+
+def test_frozen_embedding_module(table_file):
+    """The parameter-free module binds to a GGUF store, exports nothing in an adapter save, decoded rows in a full
+    save, and fingerprints the GGUF header."""
+    path, rows, packed = table_file
+    name = f"tbl_{int(T.IQ4_NL)}.weight"
+    want = _gguf_py_rows(path, name, rows, COLS)
+    store = FrozenTableStore.from_gguf(str(path), name, mode = "disk")
+    emb = UnslothFrozenTableEmbedding(rows, COLS, dtype = torch.float32, table_name = "engram")
+    emb.bind(store)
+    reset_frozen_table_stats()
+    ids = torch.tensor([[4, 9, 4]])
+    out = emb(ids)
+    assert _bits_equal(out.reshape(-1, COLS), want[ids.reshape(-1)]) == 0
+    assert FROZEN_TABLE_STATS["unique_rows"] == 2
+    assert FROZEN_TABLE_STATS["bytes_read_est"] == 2 * packed[name].shape[1]
+    assert list(emb.state_dict()) == []
+    with fts.full_table_export():
+        sd = emb.state_dict()
+    assert list(sd) == ["weight"] and _bits_equal(sd["weight"], want) == 0
+    prov = store.provenance()
+    assert prov["tensors"][0]["dtype"] == "GGUF_IQ4_NL"
+    assert prov["tensors"][0]["name"] == f"{name}[0:{rows}]"
+    assert len(prov["files"]["tables.gguf"]["header_sha256"]) == 64
+    store.close()
+
+
+def test_decode_shape_checks():
+    decode = make_gguf_decode("IQ4_NL", COLS)
+    assert decode({"weight": torch.zeros((0, 144), dtype = torch.uint8)}).shape == (0, COLS)
+    with pytest.raises(ValueError):
+        decode({"weight": torch.zeros((2, 143), dtype = torch.uint8)})
+    with pytest.raises(ValueError):
+        make_gguf_decode("IQ4_NL", 100)  # not whole 32-value blocks
+
+
+def test_flipped_byte_changes_only_its_row(tmp_path):
+    """The store reads the file's current bytes for exactly the gathered row: a byte flipped inside row r changes
+    row r's decode and no other row."""
+    path = tmp_path / "flip.gguf"
+    table = random_packed(T.IQ4_NL, 16, COLS, seed = 3, special = False)
+    _write_gguf(path, {"t.weight": (T.IQ4_NL, table)})
+    loc = resolve_gguf_tensor_locations(str(path), ["t.weight"])["t.weight"]
+    before = FrozenTableStore.from_gguf(str(path), "t.weight", mode = "disk").gather(torch.arange(16))
+    row, row_bytes = 9, loc.nbytes // 16
+    with open(path, "r+b") as f:
+        f.seek(loc.offset + row * row_bytes + 2 + 5)  # a nibble byte of the first block, past its fp16 scale
+        byte = f.read(1)[0]
+        f.seek(-1, os.SEEK_CUR)
+        f.write(bytes([byte ^ 0xFF]))
+    after = FrozenTableStore.from_gguf(str(path), "t.weight", mode = "disk").gather(torch.arange(16))
+    changed = [r for r in range(16) if not torch.equal(before[r], after[r])]
+    assert changed == [row]
+
+
+def test_row_range_bounds(table_file):
+    path, rows, _ = table_file
+    loc = resolve_gguf_tensor_locations(str(path), [f"tbl_{int(T.Q8_0)}.weight"])[f"tbl_{int(T.Q8_0)}.weight"]
+    assert loc.dtype == "GGUF_Q8_0" and loc.shape == (rows, COLS)
+    assert gguf_row_range(loc, 0, rows).offset == loc.offset
+    with pytest.raises(ValueError):
+        gguf_row_range(loc, 90, 8)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason = "needs a CUDA device")
+@pytest.mark.parametrize("ggml_type", TYPES, ids = lambda t: str(int(t)))
+def test_cuda_rows_decode_on_device_bitwise(table_file, ggml_type):
+    """Rows paged from disk, decoded on the GPU (the Triton dequantize kernel) where the ids live."""
+    path, rows, packed = table_file
+    name = f"tbl_{int(ggml_type)}.weight"
+    want = _gguf_py_rows(path, name, rows, COLS)
+    store = FrozenTableStore.from_gguf(str(path), name, mode = "disk")
+    ids = torch.tensor([[7, 0, rows - 1], [7, 50, 3]], device = "cuda")
+    got = store.gather(ids)
+    assert got.device.type == "cuda" and got.dtype == torch.float32
+    assert _bits_equal(got.reshape(-1, COLS), want[ids.reshape(-1).cpu()]) == 0
+    store.close()
+
+
+def test_full_save_preparation_includes_gguf_table(table_file):
+    """save_pretrained enters the decoded export for a GGUF-bound table and fills a pre-collected state_dict."""
+    path, rows, _ = table_file
+    name = f"tbl_{int(T.IQ4_NL)}.weight"
+    want = _gguf_py_rows(path, name, rows, COLS)
+    store = FrozenTableStore.from_gguf(str(path), name, mode = "disk")
+    model = torch.nn.Module()
+    model.engram = UnslothFrozenTableEmbedding(rows, COLS, dtype = torch.float32, table_name = "engram")
+    model.engram.bind(store)
+    supplied = {}
+    assert fts._prepare_full_table_save(model, (), {"state_dict": supplied})
+    assert list(supplied) == ["engram.weight"] and _bits_equal(supplied["engram.weight"], want) == 0
+    store.close()

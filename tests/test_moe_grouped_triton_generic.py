@@ -23,12 +23,16 @@ import torch
 
 from unsloth_zoo.temporary_patches import moe_grouped_fp16 as MG
 from unsloth_zoo.temporary_patches import moe_utils as MU
+from unsloth_zoo.rocm_build import is_rocm_torch
 
 CUDA = torch.cuda.is_available()
 needs_cuda = pytest.mark.skipif(not CUDA, reason = "needs CUDA")
 needs_kernel = pytest.mark.skipif(
-    not CUDA or MG.triton is None or torch.version.hip is not None or MU._GROUPED_MM_TRITON_OP is None,
+    not CUDA or MG.triton is None or MU._GROUPED_MM_TRITON_OP is None,
     reason = "needs CUDA, Triton and torch.library.custom_op",
+)
+nvidia_policy = pytest.mark.skipif(
+    is_rocm_torch(torch), reason = "asserts the NVIDIA arch tables, which ROCm does not read",
 )
 _ENV = ("UNSLOTH_MOE_GROUPED_TRITON", "UNSLOTH_DISABLE_MOE_TRITON", "UNSLOTH_MOE_GROUPED_TRITON_MAX_ROWS")
 
@@ -122,14 +126,15 @@ _AUTO = {
     (12, 1): {"lora": -1, "many": 2048, "few": 256, "dw": 64, "dw_few": 64},
     (8, 9): {"lora": -1, "many": 1024, "few": 32, "dw": 0, "dw_few": 0},
     (8, 6): {"lora": -1, "many": 32, "few": 32, "dw": 0, "dw_few": 0},
-    (7, 5): {"lora": 64, "many": 0, "few": 0, "dw": 0, "dw_few": 0},
+    (7, 5): {"lora": 128, "many": 0, "few": 0, "dw": 0, "dw_few": 0},
 }
 
 
 @pytest.mark.parametrize("cap", [(7, 5), (8, 0), (8, 6), (8, 7), (8, 9), (9, 0), (10, 0), (12, 0), (12, 1)])
 @pytest.mark.parametrize("kind", _KINDS)
 def test_gate_table(monkeypatch, cap, kind):
-    if MG.triton is None or MU._GROUPED_MM_TRITON_OP is None or torch.version.hip is not None:
+    # Use is_rocm_torch, not torch.version.hip: some ROCm wheels leave hip unset.
+    if MG.triton is None or MU._GROUPED_MM_TRITON_OP is None or is_rocm_torch(torch):
         pytest.skip("gate is off without Triton / custom_op / on HIP")
     _mock_cap(cap)
     auto = _AUTO.get(cap, {}).get(kind, 0)
@@ -161,6 +166,7 @@ def test_gate_kind():
 
 
 @needs_kernel
+@nvidia_policy
 @pytest.mark.parametrize("rows_per_expert, triton_dw", [(100, True), (200, False)])
 def test_base_dw_above_limit_uses_torch(rows_per_expert, triton_dw):
     """Base dW above the "dw" limit falls back to torch._grouped_mm; forward and dX stay on Triton."""
@@ -180,6 +186,7 @@ def test_base_dw_above_limit_uses_torch(rows_per_expert, triton_dw):
 
 
 @needs_kernel
+@nvidia_policy
 @pytest.mark.parametrize("cap, E, rows_per_expert, triton_dw", [
     ((12, 0), 64, 256, True), ((12, 0), 64, 257, False),       # RTX PRO 6000, >= 64 experts: "dw" 256
     ((12, 0), 4, 64, True), ((12, 0), 4, 65, False),           # < 64 experts: "dw_few" stays 64
@@ -204,14 +211,19 @@ def test_base_dw_limit_per_arch(cap, E, rows_per_expert, triton_dw):
 
 
 def test_gate_off_on_hip(monkeypatch):
+    """HIP outside the ROCm table: auto keeps the loop; an explicit UNSLOTH_MOE_GROUPED_TRITON=1 is honoured."""
+    if MG.triton is None or MU._GROUPED_MM_TRITON_OP is None:
+        pytest.skip("gate is off without Triton / custom_op")
     _mock_cap((8, 0))
     monkeypatch.setattr(torch.version, "hip", "6.4", raising = False)
     MU._TRITON_GROUPED_MM_POLICY.clear()
-    monkeypatch.setenv("UNSLOTH_MOE_GROUPED_TRITON", "1")
     assert MU._triton_grouped_mm_max_rows(0) == 0
+    monkeypatch.setenv("UNSLOTH_MOE_GROUPED_TRITON", "1")
+    assert MU._triton_grouped_mm_max_rows(0) == -1
 
 
 @needs_kernel
+@nvidia_policy
 def test_gate_rows_threshold_and_operands(monkeypatch):
     if MU._GROUPED_MM_TRITON_OP is None or MG.triton is None:
         pytest.skip("no custom_op / Triton")
@@ -236,13 +248,13 @@ def test_gate_rows_threshold_and_operands(monkeypatch):
     assert at(100000 * E, weight = lora)
     _mock_cap((7, 5), index)                                      # T4: LoRA only, rows counted at rank 16
     assert not at(1) and not at(1, weight = many)
-    assert at(64 * E, weight = lora) and not at(64 * E + 1, weight = lora)
+    assert at(128 * E, weight = lora) and not at(128 * E + 1, weight = lora)
     lora8 = torch.empty(E, 40, 8, device = "cuda", dtype = torch.bfloat16)
-    assert at(64 * E, weight = lora8) and not at(64 * E + 1, weight = lora8)
+    assert at(128 * E, weight = lora8) and not at(128 * E + 1, weight = lora8)
     lora32 = torch.empty(E, 40, 32, device = "cuda", dtype = torch.bfloat16)
-    assert at(32 * E, weight = lora32) and not at(32 * E + 1, weight = lora32)
+    assert at(64 * E, weight = lora32) and not at(64 * E + 1, weight = lora32)
     lora32_b = torch.empty(E, 32, 48, device = "cuda", dtype = torch.bfloat16)   # LoRA B: K is the rank
-    assert at(32 * E, weight = lora32_b) and not at(32 * E + 1, weight = lora32_b)
+    assert at(64 * E, weight = lora32_b) and not at(64 * E + 1, weight = lora32_b)
     _mock_cap((9, 0), index)
     assert not at(1)
     _mock_cap((8, 0), index)
@@ -261,6 +273,38 @@ def test_gate_rows_threshold_and_operands(monkeypatch):
     assert at(16 * E, weight = lora) and not at(16 * E + 1, weight = lora)
     monkeypatch.setenv("UNSLOTH_MOE_GROUPED_TRITON", "0")
     assert not at(1)
+
+
+
+@needs_kernel
+@nvidia_policy
+def test_t4_lora_on_triton_at_training_rows(monkeypatch):
+    if MU._GROUPED_MM_TRITON_OP is None or MG.triton is None:
+        pytest.skip("no custom_op / Triton")
+    index = torch.cuda.current_device()
+    E, rows = 64, 1024 * 8
+    lora_a = torch.empty(E, 2048, 16, device = "cuda", dtype = torch.float16)
+    lora_b = torch.empty(E, 16, 2048, device = "cuda", dtype = torch.float16)
+    base = torch.empty(E, 2048, 1024, device = "cuda", dtype = torch.float16)
+    at = lambda m, weight: MU._triton_grouped_mm_wanted(
+        torch.empty(m, weight.shape[1], device = "cuda", dtype = torch.float16), weight)
+    _mock_cap((7, 5), index)
+    assert at(rows, lora_a) and at(rows, lora_b) and not at(rows, base)
+    assert not at(2 * rows, lora_a) and not at(2 * rows, lora_b)
+    monkeypatch.setenv("UNSLOTH_MOE_GROUPED_TRITON", "0")
+    assert not at(rows, lora_a) and not at(rows, lora_b)
+    monkeypatch.delenv("UNSLOTH_MOE_GROUPED_TRITON")
+    for cap, base_rows in (((8, 0), 2048), ((8, 9), 1024)):
+        _mock_cap(cap, index)
+        assert at(rows, lora_a) and at(rows, lora_b)
+        assert at(base_rows * E, base) and not at(base_rows * E + 1, base)
+
+
+def test_t4_policy_table_raises_only_lora():
+    table = MU._TRITON_GROUPED_MM_AUTO_ROWS
+    assert table[(7, 5)] == {"lora": 128, "many": 0, "few": 0, "dw": 0, "dw_few": 0}
+    assert table[(8, 0)] == {"lora": -1, "many": 2048, "few": 512, "dw": 128, "dw_few": 128}
+    assert table[(8, 9)] == {"lora": -1, "many": 1024, "few": 32, "dw": 0, "dw_few": 0}
 
 
 
@@ -356,8 +400,8 @@ def test_engagement_counter_and_modulelist(monkeypatch):
     from unsloth_zoo.temporary_patches import moe_grouped_modulelist as ML
     # K, N > 32: a base-sized GEMM (min(K, N) <= 32 is the LoRA class, which forcing does take on sm75).
     x, param, dy, offs, _ = _problem([4, 9, 0, 3], 48, 64, torch.bfloat16)
-    # auto off here (sm90 / sm100 / sm75); the declined path is torch._grouped_mm itself (absent on torch 2.7)
-    if MU._triton_grouped_mm_max_rows(torch.cuda.current_device()) == 0 and hasattr(torch, "_grouped_mm"):
+    # Declined path is torch._grouped_mm: absent on torch 2.7, refuses or crashes on some ROCm cards, so gate it on the probe.
+    if MU._triton_grouped_mm_max_rows(torch.cuda.current_device()) == 0 and MU._check_torch_grouped_mm_supported():
         before = _calls()
         ML._grouped_mm_fix(x, param.transpose(-2, -1), offs)
         MU._grouped_mm_with_backward_fix(x, param.transpose(-2, -1), offs)
@@ -751,3 +795,46 @@ def test_lora_pad_checks_both_gemms(monkeypatch):
     A, B = torch.empty(4, 16, 20), torch.empty(4, 20, 32)
     assert not MU._lora_rank_pad_needed(x, A)
     assert MU._lora_rank_pad_needed(x, A, B)
+
+
+@pytest.mark.parametrize("platform", ["linux", "win32"])
+@pytest.mark.parametrize("cap", [(11, 5), (9, 4), (11, 0), (12, 0)])
+@pytest.mark.parametrize("kind", ["lora", "many", "few", "dw", "dw_few"])
+def test_gate_table_rocm(monkeypatch, platform, cap, kind):
+    """ROCm: auto routes only gfx1151 (11, 5) LoRA and many-expert base GEMMs (<= 64 rows/expert) on Linux to Triton;
+    forcing it on works on any arch and OS, and UNSLOTH_MOE_GROUPED_TRITON=0 / UNSLOTH_DISABLE_MOE_TRITON=1 keep every
+    GEMM on torch._grouped_mm."""
+    if MG.triton is None or MU._GROUPED_MM_TRITON_OP is None:
+        pytest.skip("gate is off without Triton / custom_op")
+    monkeypatch.setattr(MU, "is_rocm_torch", lambda *a, **k: True)
+    monkeypatch.setattr(MU.sys, "platform", platform)
+    _mock_cap(cap)
+    gfx1151_linux = cap == (11, 5) and platform == "linux"
+    auto = (-1 if kind == "lora" else 64 if kind == "many" else 0) if gfx1151_linux else 0
+    assert MU._triton_grouped_mm_max_rows(0, kind) == auto
+    monkeypatch.setenv("UNSLOTH_MOE_GROUPED_TRITON", "1")
+    assert MU._triton_grouped_mm_max_rows(0, kind) == -1
+    monkeypatch.setenv("UNSLOTH_MOE_GROUPED_TRITON", "0")
+    assert MU._triton_grouped_mm_max_rows(0, kind) == 0
+    monkeypatch.setenv("UNSLOTH_MOE_GROUPED_TRITON", "auto")
+    monkeypatch.setenv("UNSLOTH_DISABLE_MOE_TRITON", "1")
+    assert MU._triton_grouped_mm_max_rows(0, kind) == 0
+
+
+@pytest.mark.parametrize("mode, flash_next, e128", [("auto", True, False), ("1", True, True), ("0", False, False)])
+def test_gfx1151_many_row_cap(monkeypatch, mode, flash_next, e128):
+    """Linux gfx1151 auto: Qwen3.8-Flash-Next (E 512, 40 rows/expert) base GEMMs take Triton, E 128 at 256 rows/expert
+    (Triton fwd 0.66-0.75x the loop) stays on the loop; =1 routes both, =0 neither."""
+    if MG.triton is None or MU._GROUPED_MM_TRITON_OP is None:
+        pytest.skip("gate is off without Triton / custom_op")
+    monkeypatch.setattr(MU, "is_rocm_torch", lambda *a, **k: True)
+    monkeypatch.setattr(MU.sys, "platform", "linux")
+    monkeypatch.setenv("UNSLOTH_MOE_GROUPED_TRITON", mode)
+    monkeypatch.delenv("UNSLOTH_DISABLE_MOE_TRITON", raising = False)
+    monkeypatch.delenv("UNSLOTH_MOE_GROUPED_TRITON_MAX_ROWS", raising = False)
+    _mock_cap((11, 5))
+    device = torch.device("cuda", 0)
+    for M, E, K, N in ((20480, 512, 2560, 1280), (20480, 512, 1280, 2560)):
+        assert MU._triton_grouped_mm_rows_ok(device, M, E, K, N) is flash_next
+    for M, E, K, N in ((32768, 128, 2048, 1536), (32768, 128, 768, 2048)):
+        assert MU._triton_grouped_mm_rows_ok(device, M, E, K, N) is e128

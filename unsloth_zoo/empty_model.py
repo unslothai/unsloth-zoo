@@ -46,12 +46,16 @@ from copy import deepcopy
 from .utils import get_quant_type
 from .log import logger
 from .hf_utils import HAS_TORCH_DTYPE, dtype_from_config, set_dtype_in_config
+from .vllm_qwen4_exp import is_qwen4_exp_config, qwen4_exp_empty_config_attrs
 
 # get_model_type returns the vision name, which transformers 5 renamed to qwen3_vl_vision.
 _CLAMP_BOUND_SUFFIXES = (".input_min", ".input_max", ".output_min", ".output_max")
 QWEN_VL_MERGED_QKV_TYPES = (
     "qwen2_5_vl", "qwen3_vl", "qwen3_vl_vision",
     "qwen3_5", "qwen3_5_vision", "qwen3_5_moe", "qwen3_5_moe_vision",
+    # Qwen3.8-Flash-Next: the checkpoint's vision_config says qwen4_exp, transformers' default qwen4_exp_vision
+    "qwen4_exp", "qwen4_exp_vision",
+    "qwen4_moe", "qwen4_moe_vision",
 )
 
 
@@ -67,7 +71,6 @@ def _is_gemma4_config(config):
 pass
 
 def is_comparable(val):
-    # Only basic types, not tensors
     from enum import Enum
     return isinstance(val, (int, float, bool, str, list, tuple, type(None), torch.dtype, Enum))
 
@@ -109,19 +112,16 @@ def compare_attributes(original_model, new_model):
         buffer_names = {name for name,_ in original_module.named_buffers(recurse=False)}
 
 
-        # Missing: in original but not in new
         missing_in_new = orig_attrs - new_attrs
         missing_in_new = missing_in_new - {'hf_device_map', 'source_cls'}
         if missing_in_new:
             for attr in sorted(missing_in_new):
                 missing_attrs.append(f"{name}.{attr}")
 
-        # Extra: in new but not in original
         extra_in_new = new_attrs - orig_attrs
         if extra_in_new:
             print(f'Found some extra attributes like: {list(extra_in_new)[:5]}...')
 
-        # Compare common attributes and buffer names
         common_attrs = orig_attrs & new_attrs
         common_buffers = orig_attrs | buffer_names
         for attr in sorted(common_attrs):
@@ -220,8 +220,7 @@ def copy_attributes(original_model, new_model):
                 original_val = getattr(original_module, attr)
 
                 if attr in buffer_names and attr != "layer_scalar":
-                    # gemma3 etc. keep embed_scale and position_ids as buffers, so copy such buffers from the original,
-                    # moved to the new model's device, to avoid inconsistencies.
+                    # gemma3 buffers (embed_scale, position_ids) are copied to the new device.
                     setattr(module, attr, original_val.to(new_model.device))
                 elif is_comparable(original_val):
                     setattr(module, attr, original_val)
@@ -286,9 +285,8 @@ def create_empty_causal_lm(config, dtype = torch.float16):
     kwargs = {"torch_dtype" if HAS_TORCH_DTYPE else "dtype" : dtype}
     original_meta_model = None
     error = None
-    # include_buffers=False is required: buffers (e.g. Gemma 3's embed_scale,
-    # position_ids) need real values, not empty meta tensors, or attribute
-    # access fails during inference.
+    # include_buffers=False is required: buffers (e.g. Gemma 3's embed_scale, position_ids) need
+    # real values, not empty meta tensors, or attribute access fails during inference.
     with init_empty_weights(include_buffers = False):
         if model_name is not None and not using_text_subconfig:
             try:
@@ -327,15 +325,15 @@ def create_empty_causal_lm(config, dtype = torch.float16):
         "linear_value_head_dim": 1,
         "linear_conv_kernel_dim": 1,
     })
+    if is_qwen4_exp_config(causal_config):
+        _set_config_attrs(new_config, qwen4_exp_empty_config_attrs(new_config))
 
-    # Set attention module head_dim
     head_dim = _global_config_value(
         causal_config, "head_dim", causal_config.hidden_size // causal_config.num_attention_heads,
     )
     new_config.update({"head_dim" : head_dim})
 
-    # "eager" not "sdpa": from_config enforces _supports_sdpa and raises ValueError
-    # for the 43+ architectures that set it False (GptOss, Mamba, Bloom, GPT-J...).
+    # eager, not sdpa: from_config raises ValueError for 43+ archs with _supports_sdpa False.
     new_model = AutoModelForCausalLM.from_config(
         new_config,
         attn_implementation = "eager",
@@ -705,6 +703,9 @@ def create_empty_vision_model(config, dtype = torch.float16):
         "num_attention_heads": 1,
     })
 
+    if is_qwen4_exp_config(config):
+        _set_config_attrs(new_config.text_config, qwen4_exp_empty_config_attrs(new_config.text_config))
+
     text_layers = config.text_config.num_hidden_layers
     vision_layers = getattr(config.vision_config, "num_hidden_layers", None) or getattr(config.vision_config, "depth", 0)
 
@@ -781,8 +782,7 @@ def _is_known_architecture(architecture):
 pass
 
 
-# Matches `blocks[0]` or `blocks[0][1]`: a name without brackets (not limited to ASCII identifiers, since PyTorch allows
-# Unicode submodule names) plus digit-only subscripts; the name goes to getattr.
+# Matches blocks[0] or blocks[0][1]: a bracket-free name (any Unicode) plus digit subscripts.
 _INDEXED_COMPONENT = re.compile(r"([^\[\]]+)((?:\[\d+\])+)")
 _INDEX = re.compile(r"\[(\d+)\]")
 
@@ -884,12 +884,14 @@ def set_additional_modules(new_model, quant_state_dict, config):
         set_embedding(new_model.model.visual.pos_embed, 'model.visual.pos_embed.weight', None, requires_grad=False)
 
     # LFM2 calls its final norm embedding_norm, Nemotron-H norm_f
-    norm_name = next(x for x in ("norm", "embedding_norm", "norm_f") if hasattr(language_model, x))
+    # Qwen4Exp has no final norm (its hyper_connection_mixer is set below with the other non-layered keys)
+    norm_name = next((x for x in ("norm", "embedding_norm", "norm_f") if hasattr(language_model, x)), None)
     norm_key = f"{language_model_prefix}.{norm_name}.weight"
-    norm = quant_state_dict[norm_key]
-    norm = _unwrap_tensor(norm)
-    norm = torch.nn.Parameter(norm, requires_grad = False)
-    getattr(language_model, norm_name).weight = norm
+    if norm_name is not None or not is_qwen4_exp_config(config):
+        norm = quant_state_dict[norm_key]
+        norm = _unwrap_tensor(norm)
+        norm = torch.nn.Parameter(norm, requires_grad = False)
+        getattr(language_model, norm_name).weight = norm
 
     # LM Head. For some models (e.g. Mistral3ForConditionalGeneration)
     # tie_word_embeddings can differ between config and text_config; prefer
@@ -901,14 +903,18 @@ def set_additional_modules(new_model, quant_state_dict, config):
         lmhead_key = "lm_head.weight"
 
     if lmhead_key in quant_state_dict:
-        weight = _unwrap_tensor(quant_state_dict[lmhead_key])
+        tagged = quant_state_dict[lmhead_key]
+        weight = _unwrap_tensor(tagged)
         from torch.nn import Linear
 
+        tp_layout = getattr(tagged, "_unsloth_vllm_tp", None) or getattr(weight, "_unsloth_vllm_tp", None)
+        full_shape = tp_layout[1] if tp_layout is not None else weight.shape
         # Zero-dim Linear skips default weight allocation before we assign the real one.
         layer = Linear(0, 0, device=weight.device, bias=False)
-        layer.in_features = weight.shape[1]
-        layer.out_features = weight.shape[0]
+        layer.in_features = full_shape[1]
+        layer.out_features = full_shape[0]
         layer.weight = torch.nn.Parameter(weight, requires_grad=False)
+        if tp_layout is not None: layer.weight._unsloth_vllm_tp = tp_layout
 
         if hasattr(new_model, "lm_head"):
             new_model.lm_head = layer
@@ -1206,6 +1212,8 @@ def get_model_layer_config(return_non_layered=True):
             "model.language_model.layers.{kk}.linear_attn.in_proj_z",
             "model.language_model.layers.{kk}.linear_attn.in_proj_b",
             "model.language_model.layers.{kk}.linear_attn.in_proj_a",
+            "model.language_model.layers.{kk}.linear_attn.in_proj_qkvz", # Qwen3-Next keeps these fused
+            "model.language_model.layers.{kk}.linear_attn.in_proj_ba",
             "model.language_model.layers.{kk}.linear_attn.conv1d",
             "model.language_model.layers.{kk}.linear_attn.out_proj",
             "model.language_model.layers.{kk}.linear_attn.dt_bias",
@@ -1215,6 +1223,8 @@ def get_model_layer_config(return_non_layered=True):
             "model.layers.{kk}.linear_attn.in_proj_z",
             "model.layers.{kk}.linear_attn.in_proj_b",
             "model.layers.{kk}.linear_attn.in_proj_a",
+            "model.layers.{kk}.linear_attn.in_proj_qkvz", # Qwen3-Next keeps these fused
+            "model.layers.{kk}.linear_attn.in_proj_ba",
             "model.layers.{kk}.linear_attn.conv1d",
             "model.layers.{kk}.linear_attn.out_proj",
             "model.layers.{kk}.linear_attn.dt_bias",
@@ -1278,6 +1288,11 @@ def get_model_layer_config(return_non_layered=True):
             "model.layers.{kk}.mlp.experts.gate_up_proj_scale_inv", # FP8 experts (block dequant multipliers)
             "model.layers.{kk}.mlp.experts.down_proj_scale_inv",
 
+            # Mixtral, transformers < 5 only (mlp in 5.x)
+            "model.layers.{kk}.block_sparse_moe.gate.weight",
+            "model.layers.{kk}.block_sparse_moe.experts.gate_up_proj",
+            "model.layers.{kk}.block_sparse_moe.experts.down_proj",
+
             # Gemma-4: experts and router are siblings of mlp, else left as 1-wide placeholders.
             "model.language_model.layers.{kk}.experts.gate_up_proj",
             "model.language_model.layers.{kk}.experts.down_proj",
@@ -1294,6 +1309,24 @@ def get_model_layer_config(return_non_layered=True):
             "model.layers.{kk}.router.proj",
             "model.layers.{kk}.router.scale",
             "model.layers.{kk}.router.per_expert_scale",
+
+            # DeepSeek-V2 / V3 multi-head latent attention and MoE (vLLM fused_qkv_a_proj / gate_up_proj split back)
+            "model.layers.{kk}.self_attn.q_a_proj",
+            "model.layers.{kk}.self_attn.q_b_proj",
+            "model.layers.{kk}.self_attn.kv_a_proj_with_mqa",
+            "model.layers.{kk}.self_attn.kv_b_proj",
+            "model.layers.{kk}.mlp.gate.e_score_correction_bias",
+            "model.layers.{kk}.mlp.shared_experts.gate_proj",
+            "model.layers.{kk}.mlp.shared_experts.up_proj",
+            "model.layers.{kk}.mlp.shared_experts.down_proj",
+            "model.language_model.layers.{kk}.self_attn.q_a_proj",
+            "model.language_model.layers.{kk}.self_attn.q_b_proj",
+            "model.language_model.layers.{kk}.self_attn.kv_a_proj_with_mqa",
+            "model.language_model.layers.{kk}.self_attn.kv_b_proj",
+            "model.language_model.layers.{kk}.mlp.gate.e_score_correction_bias",
+            "model.language_model.layers.{kk}.mlp.shared_experts.gate_proj",
+            "model.language_model.layers.{kk}.mlp.shared_experts.up_proj",
+            "model.language_model.layers.{kk}.mlp.shared_experts.down_proj",
 
             # MuseGlimmer attention output gate (vLLM self_attn.output_gate_proj)
             "model.language_model.layers.{kk}.self_attn.gate_proj",
@@ -1366,6 +1399,12 @@ def get_model_layer_config(return_non_layered=True):
             "model.layers.{kk}.ffn_norm",
             "model.layers.{kk}.self_attn.q_layernorm",
             "model.layers.{kk}.self_attn.k_layernorm",
+
+            # DeepSeek-V2 / V3 MLA
+            "model.layers.{kk}.self_attn.q_a_layernorm",
+            "model.layers.{kk}.self_attn.kv_a_layernorm",
+            "model.language_model.layers.{kk}.self_attn.q_a_layernorm",
+            "model.language_model.layers.{kk}.self_attn.kv_a_layernorm",
 
             # Gemma4 per-layer input norm
             "model.language_model.layers.{kk}.post_per_layer_input_norm",
@@ -1554,6 +1593,11 @@ def get_model_layer_config(return_non_layered=True):
         }
     }
 
+    # Qwen3.8-Flash-Next (qwen4_exp): hyper-connections, PLE, QSA indexer
+    from .vllm_qwen4_exp import qwen4_exp_layer_templates
+    for key, value in qwen4_exp_layer_templates().items():
+        layer_templates[key] |= value
+
     # Convert sets to sorted lists for deterministic order
     return {key: sorted(list(value)) for key, value in layer_templates.items() if key!='non_layered_components' or return_non_layered}
 
@@ -1614,7 +1658,6 @@ def get_model_layer_counts(config):
             "vision_layers": getattr(vision_config, "num_hidden_layers", 12),
         }
     else:
-        # Standard causal LM
         return getattr(config, "num_hidden_layers", 32)
 
 
@@ -1895,6 +1938,36 @@ def _vllm_fp8_moe_contract(routed, w13, w2, where):
 pass
 
 
+def _vllm_moe_local_expert_count(routed, n_experts, where):
+    """Experts this engine holds: all, or under expert parallel this rank's contiguous block (the split Unsloth shares)."""
+    manager = getattr(routed, "expert_map_manager", None)
+    use_ep = bool(getattr(manager, "use_ep", False)) or bool(getattr(routed, "use_ep", False))
+    if not use_ep:
+        return n_experts
+    ep_size, ep_rank = getattr(manager, "ep_size", None), getattr(manager, "ep_rank", None)
+    local = getattr(routed, "local_num_experts", None)
+    expert_map = getattr(routed, "_expert_map", None)
+    ok = (
+        isinstance(ep_size, int) and isinstance(ep_rank, int) and isinstance(local, int)
+        and ep_size > 1 and n_experts % ep_size == 0 and local == n_experts // ep_size
+        and getattr(routed, "global_num_experts", n_experts) == n_experts
+        and str(getattr(routed, "expert_placement_strategy", "linear")) == "linear"
+        and isinstance(expert_map, torch.Tensor) and expert_map.numel() == n_experts
+    )
+    if ok:
+        want = torch.full((n_experts,), -1, dtype = torch.int64)
+        want[ep_rank * local : (ep_rank + 1) * local] = torch.arange(local)
+        ok = torch.equal(expert_map.detach().to("cpu", torch.int64), want)
+    if not ok:
+        raise NotImplementedError(
+            f"Unsloth: vLLM's expert parallel layout of {where} (ep size {ep_size}, rank {ep_rank}, {local} of "
+            f"{n_experts} experts, placement {getattr(routed, 'expert_placement_strategy', None)}) is not the "
+            "contiguous split Unsloth's expert parallel uses; set fast_inference = False."
+        )
+    return local
+pass
+
+
 def _vllm_moe_routed_weights(experts, where, config = None, gated = True):
     """Shape / backend checks shared by every scheme. Only TRITON / BATCHED_TRITON keep HF's layout for
     16-bit experts; some rewrites keep the shape (TRT-LLM padding, AITER)."""
@@ -1929,6 +2002,7 @@ def _vllm_moe_routed_weights(experts, where, config = None, gated = True):
         # Latent MoE (Nemotron-3 Super / Ultra) runs the experts at moe_latent_size
         hidden = getattr(config, "moe_latent_size", None) or getattr(config, "hidden_size", None)
         if isinstance(n_experts, int) and isinstance(inter, int) and isinstance(hidden, int):
+            n_experts = _vllm_moe_local_expert_count(routed, n_experts, where)
             expected = (n_experts, (2 if gated else 1) * inter, hidden)
     if backend not in (None, "TRITON", "BATCHED_TRITON") or w13.dim() != 3 or w2.dim() != 3 \
         or w13.shape[0] != w2.shape[0] \
@@ -2075,6 +2149,10 @@ def extract_moe_layers(
         gate_weight = getattr(getattr(gate, "base_layer", gate), "weight", None)
         if gate_weight is not None:
             store(f"{prefix}.gate.weight", gate_weight.data)
+        # DeepSeek-V3 noaux_tc router bias (an HF buffer, a float32 vLLM parameter)
+        bias = getattr(gate, "e_score_correction_bias", None)
+        if bias is not None:
+            store(f"{prefix}.gate.e_score_correction_bias", bias.data)
 
     shared_expert_gate = getattr(moe_block, "shared_expert_gate", None)
     if shared_expert_gate is not None:
@@ -2098,6 +2176,19 @@ def extract_moe_layers(
         get_state_dict(f"{prefix}.shared_expert.gate_proj", 0, state_dict, shared_expert.gate_up_proj)
         get_state_dict(f"{prefix}.shared_expert.up_proj",   1, state_dict, shared_expert.gate_up_proj)
         get_state_dict(f"{prefix}.shared_expert.down_proj", 0, state_dict, shared_expert.down_proj, slice_weights = False)
+
+    # DeepSeek-V2 / V3: shared_experts (plural) is a gated MLP with a fused gate_up_proj
+    shared_experts = getattr(moe_block, "shared_experts", None)
+    if shared_experts is not None and hasattr(shared_experts, "gate_up_proj"):
+        get_state_dict(f"{prefix}.shared_experts.gate_proj", 0, state_dict, shared_experts.gate_up_proj)
+        get_state_dict(f"{prefix}.shared_experts.up_proj",   1, state_dict, shared_experts.gate_up_proj)
+        get_state_dict(f"{prefix}.shared_experts.down_proj", 0, state_dict, shared_experts.down_proj, slice_weights = False)
+    elif getattr(moe_block, "is_fused_shared_expert_enabled", False):
+        raise NotImplementedError(
+            f"Unsloth: vLLM fused {prefix}'s shared experts into the routed experts (ROCm AITER), so "
+            "fast_inference cannot share them with training; "
+            "set fast_inference = False."
+        )
 
     experts = getattr(moe_block, "experts", None)
     if experts is None: return
@@ -2174,6 +2265,15 @@ def _dequantize_bnb_shards(raw_weight, weight, quant_states, total_rows):
     return full
 
 
+def _gdn_is_qwen3_next_layout(gdn):
+    """Qwen3-Next keeps in_proj_qkvz / in_proj_ba fused and interleaved per key head group, as HF does."""
+    interleaved = getattr(gdn, "gqa_interleaved_layout", None)  # vLLM >= 0.19
+    if interleaved is not None:
+        return bool(interleaved)
+    return type(gdn).__name__ == "Qwen3NextGatedDeltaNet"  # older vLLM: Qwen3.5 subclasses it under its own name
+pass
+
+
 def extract_gdn_layers(gdn_module, prefix, state_dict, quant_state_dict, get_state_dict):
     gdn = gdn_module
 
@@ -2193,6 +2293,33 @@ def extract_gdn_layers(gdn_module, prefix, state_dict, quant_state_dict, get_sta
                 state_dict[f"{name}.weight.{k}"] = v
         except Exception as e:
             logger.warning(f"Unsloth: could not expand quant_state for {name}: {e}")
+
+    if hasattr(gdn, "in_proj_qkvz") and _gdn_is_qwen3_next_layout(gdn):
+        # Alias whole: splitting breaks the per group interleave.
+        for name in ("in_proj_qkvz", "in_proj_ba"):
+            layer = getattr(gdn, name)
+            layer = getattr(layer, "base_layer", layer)
+            raw_weight = layer.weight
+            store(f"{prefix}.{name}.weight", _unwrap(raw_weight))
+            qs = getattr(raw_weight, "bnb_quant_state", None)
+            if isinstance(qs, dict):
+                if len(qs) != 1:
+                    raise NotImplementedError(
+                        f"Unsloth: fast_inference cannot rebuild {prefix}.{name} from {len(qs)} BnB shards; "
+                        "set fast_inference = False."
+                    )
+                _store_quant_state(f"{prefix}.{name}", next(iter(qs.values())))
+            for scale_attr in ("weight_scale", "weight_scale_inv"):
+                if _unwrap(raw_weight).dtype == torch.float8_e4m3fn and hasattr(layer, scale_attr):
+                    store(f"{prefix}.{name}.{scale_attr}", _unwrap(getattr(layer, scale_attr)))
+                    break
+        store(f"{prefix}.conv1d.weight", gdn.conv1d.weight.data)
+        store(f"{prefix}.dt_bias", gdn.dt_bias.data)
+        store(f"{prefix}.A_log", gdn.A_log.data)
+        if hasattr(gdn, "norm") and hasattr(gdn.norm, "weight"):
+            store(f"{prefix}.norm.weight", gdn.norm.weight.data)
+        get_state_dict(f"{prefix}.out_proj", 0, state_dict, gdn.out_proj)
+        return
 
     if hasattr(gdn, "in_proj_qkvz"):
         proj = getattr(gdn.in_proj_qkvz, "base_layer", gdn.in_proj_qkvz)

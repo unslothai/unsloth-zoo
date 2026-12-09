@@ -37,7 +37,10 @@ UNSLOTH_MOE_STACKED_LORA=0 keeps PEFT's per-expert LoRA Parameters (see _Stacked
 optimizer state saved before stacking does not load into a stacked model).
 """
 from __future__ import annotations
+
+from unsloth_zoo.utils import is_activation_checkpointing as _is_activation_checkpointing
 import collections
+import contextlib
 import os
 import types
 import torch
@@ -55,8 +58,7 @@ __all__ = [
 try:
     import bitsandbytes as bnb
     from bitsandbytes.nn import Params4bit
-    # The zoo injects a bitsandbytes stub where the package is absent (e.g. macOS arm64); its attributes are placeholder
-    # objects, so isinstance raises TypeError; a non-class Params4bit therefore counts as no bitsandbytes.
+    # isinstance on zoo's bnb stub placeholders raises TypeError, so non-class means no bnb.
     HAS_BNB = isinstance(Params4bit, type)
     if not HAS_BNB:
         Params4bit = None
@@ -73,14 +75,17 @@ LAST_DECLINE = {"reason": None}
 
 
 def _grouped_mm_supported() -> bool:
-    """Cached probe: reuse unsloth's check, else a local tiny torch._grouped_mm call."""
+    """Cached probe: reuse unsloth's check, else a local tiny torch._grouped_mm call. An out-of-memory probe is no
+    verdict: this call keeps the loop and the next one probes again."""
     global _GROUPED_MM_SUPPORTED
     if _GROUPED_MM_SUPPORTED is not None:
         return _GROUPED_MM_SUPPORTED
     ok = False
     try:
-        from .moe_utils import _check_torch_grouped_mm_supported
-        ok = bool(_check_torch_grouped_mm_supported())
+        from . import moe_utils
+        ok = bool(moe_utils._check_torch_grouped_mm_supported())
+        if not ok and moe_utils._TORCH_GROUPED_MM_SUPPORTED is None:
+            return False  # moe_utils recorded no verdict (out of memory): do not latch it here either
     except Exception:
         try:
             if torch.cuda.is_available():
@@ -94,7 +99,10 @@ def _grouped_mm_supported() -> bool:
                 w = torch.ones((1, 8, 8), device=dev, dtype=torch.bfloat16)
                 torch._grouped_mm(x, w, offs=torch.tensor([1], device=dev, dtype=torch.int32))
                 ok = True
-        except Exception:
+        except Exception as exc:
+            oom = getattr(torch, "OutOfMemoryError", None)
+            if (isinstance(oom, type) and isinstance(exc, oom)) or "out of memory" in str(exc).lower():
+                return False
             ok = False
     _GROUPED_MM_SUPPORTED = ok
     return ok
@@ -109,6 +117,12 @@ try:
     from .moe_utils import _triton_grouped_mm, _triton_grouped_mm_wanted
 except Exception:
     _triton_grouped_mm = _triton_grouped_mm_wanted = None
+
+try:
+    from .moe_utils import _count_grouped_mm_sync
+except Exception:
+    def _count_grouped_mm_sync(*args, **kwargs):
+        return None
 
 try:
     from .moe_router_triton import fused_route_or_none as _fused_route_or_none
@@ -164,6 +178,7 @@ def _grouped_mm_fix(x: torch.Tensor, w: torch.Tensor, offs: torch.Tensor) -> tor
     x = x.contiguous()
     if not _view_weight_ok(w):
         w = w.contiguous()
+    _count_grouped_mm_sync("torch_fallback", x, w, offs.shape[0])
     try:
         return torch._grouped_mm(x, w, offs=offs)
     except RuntimeError as e:
@@ -171,8 +186,7 @@ def _grouped_mm_fix(x: torch.Tensor, w: torch.Tensor, offs: torch.Tensor) -> tor
             raise
         if not w.is_contiguous():   # an unaligned view (e.g. storage offset): the copy may pass
             return _grouped_mm_fix(x, w.contiguous(), offs)
-        # Shared with moe_utils, not a Python loop: a loop tapes each per-group slice, whose router-decided shape makes
-        # non-reentrant checkpointing abort the backward; two callers tape it, so the hazard is reachable.
+        # Python loop tapes router-decided slices; non-reentrant checkpoint aborts backward.
         try:
             from .moe_utils import _manual_grouped_mm
         except Exception:
@@ -383,8 +397,7 @@ def _bnb_build_down_stack(experts, spec, dtype, projs = None):
     return torch.stack([_expert_weight(d, dtype) for d in projs.down], 0).transpose(1, 2)
 
 
-# Gate / up / down projection of every expert, plus the [g0, u0, g1, u1, ...] list the gate_up pointer table reads;
-# built once per readiness verdict (_block_projs), not per call.
+# Per-expert gate/up/down, interleaved gate_up; built once per readiness verdict, not per call.
 _ExpertProjs = collections.namedtuple("_ExpertProjs", ("gate", "up", "down", "gate_up"))
 
 
@@ -536,9 +549,8 @@ def _lora_delta(x, offsets, projs, lora, dtype):
     return gmm(h, B, offsets) * scaling
 
 
-# Stacked expert LoRA, since PEFT's per-expert tensors make optimizer, clip and autograd pay per tensor (36,864 on
-# Qwen3-30B-A3B): one [E, r, in] / [E, out, r] Parameter per projection as weight_stack on expert 0; each expert's
-# weight is a view of it, and per-expert weight keys save and load.
+# Per-expert LoRA tensors cost optimizer, clip and autograd per tensor (36,864 on Qwen3-30B-A3B);
+# one [E, r, in] / [E, out, r] weight_stack on expert 0 as views; per-expert keys save and load.
 _STACK_NAME = "weight_stack"
 
 
@@ -553,11 +565,39 @@ def _stacked_state_dict_pre_hook(module, prefix, keep_vars):
     module.__dict__["_unsloth_keep_vars"] = keep_vars
 
 
+_PACKED_CLONES = None  # id(stack) -> (stack, detached clone), only inside packed_stacked_state_dict()
+# Host stacks keep per-expert clones: a fresh multi-MB host allocation per stack measured 2.6x slower.
+_UNPACKED_DEVICE_TYPES = ("cpu",)
+
+
+@contextlib.contextmanager
+def packed_stacked_state_dict():
+    """Stacked expert weights come out as views of one detached clone per stack, not a clone per expert. The views
+    share storage, which safetensors refuses: only for the in-memory vLLM handoff."""
+    global _PACKED_CLONES
+    outer = _PACKED_CLONES
+    _PACKED_CLONES = {} if outer is None else outer
+    try:
+        yield
+    finally:
+        _PACKED_CLONES = outer
+
+
 def _stacked_state_dict_hook(module, destination, prefix, local_metadata):
     # Per-expert key and shape as PEFT saves them; the stack key never leaves the model.
     destination.pop(prefix + _STACK_NAME, None)
-    w = module.weight
-    destination[prefix + "weight"] = w if module.__dict__.pop("_unsloth_keep_vars", False) else w.detach().clone()
+    if module.__dict__.pop("_unsloth_keep_vars", False):
+        destination[prefix + "weight"] = module.weight
+        return
+    clones = _PACKED_CLONES
+    stack = getattr(module._unsloth_stack_owner, _STACK_NAME)
+    if clones is None or stack.device.type in _UNPACKED_DEVICE_TYPES:
+        destination[prefix + "weight"] = stack[module._unsloth_stack_index].detach().clone()
+        return
+    entry = clones.get(id(stack))
+    if entry is None or entry[0] is not stack:
+        entry = clones[id(stack)] = (stack, stack.detach().clone())
+    destination[prefix + "weight"] = entry[1][module._unsloth_stack_index]
 
 
 def _stacked_load_pre_hook(module, state_dict, prefix, local_metadata, strict,
@@ -622,8 +662,7 @@ def _stackable_lora(projs):
                 return None
         if getattr(p, "lora_variant", None) or getattr(p, "lora_bias", {}).get(name, False):
             return None
-        # Dropout > 0 runs the per-expert loop in train mode: a stack would turn an unrouted expert's None grad into
-        # zeros, which weight decay and momentum still move.
+        # Dropout > 0: stacking would zero unrouted grads, which decay and momentum still move.
         drop = p.lora_dropout[name] if name in p.lora_dropout else None
         if drop is not None and not isinstance(drop, torch.nn.Identity) and getattr(drop, "p", 0) > 0:
             return None
@@ -887,8 +926,7 @@ def _grouped_state(block, experts, spec, device, dtype):
 def grouped_moe_forward(self, hidden_states: torch.Tensor):
     spec = self._unsloth_moe_spec
     experts = self.experts
-    # Grouped path only on the frozen-base CUDA path in bf16 / fp16 with every expert grouped-ready; CPU/offload,
-    # unsupported LoRA, fp32 and dtype/device mismatch fall back.
+    # Frozen CUDA bf16/fp16 with all experts ready; CPU, offload, unsupported LoRA fall back.
     if hidden_states.device.type not in ("cuda", "xpu") \
             or hidden_states.dtype not in (torch.bfloat16, torch.float16):
         if not torch.compiler.is_compiling():
@@ -947,13 +985,11 @@ def grouped_moe_forward(self, hidden_states: torch.Tensor):
         cu = getattr(self, "_cached_gate_up", None)
         if cu is None or cu.device != dev or cu.dtype != dtype:
             with torch.no_grad():
-                # Resident stacks: one contiguous copy at build time.
                 self._cached_gate_up = _build_gate_up_stack(experts, spec, dtype, projs).contiguous()
                 self._cached_down = _build_down_stack(experts, spec, dtype, projs).contiguous()
         gate_up = _grouped_mm_fix(permuted, self._cached_gate_up, offsets)
     else:
         gate_up = _grouped_expert_gemm(permuted, offsets, lambda: _build_gate_up_stack(experts, spec, dtype, projs), recompute)
-    # Expert LoRA: each wrapped projection adds its grouped delta to its base output, as the loop does.
     gate, up = gate_up.chunk(2, dim=-1)
     if lora["gate"] is not None:
         gate = gate + _lora_delta(permuted, offsets, projs.gate, lora["gate"], dtype)
@@ -1019,7 +1055,7 @@ def _block_is_eligible(block):
 
 
 def _uses_grad_checkpointing(model) -> bool:
-    if getattr(model, "is_gradient_checkpointing", False):
+    if _is_activation_checkpointing(model):
         return True
     return any(getattr(m, "gradient_checkpointing", False) for m in model.modules())
 
@@ -1036,6 +1072,41 @@ def _restore_block(module):
     return True
 
 
+_MOE_CONFIG_KEYS = ("num_experts", "num_local_experts", "n_routed_experts", "moe_num_experts")
+
+
+def _config_has_experts(config, depth=0):
+    """True if this config or a nested sub-config (text_config, DBRX ffn_config, ...) sets an expert count."""
+    if config is None or depth > 3:
+        return False
+    if isinstance(config, dict):
+        attrs = config
+    else:
+        attrs = getattr(config, "__dict__", None)
+        if not isinstance(attrs, dict):
+            return False
+    if any(attrs.get(key) for key in _MOE_CONFIG_KEYS):
+        return True
+    for value in attrs.values():
+        if (isinstance(value, dict) or hasattr(value, "to_dict")) and _config_has_experts(value, depth + 1):
+            return True
+    return False
+
+
+def _may_have_moe(model) -> bool:
+    """False only if no config expert count, MoE block, experts submodule or prior grouped patch exists."""
+    try:
+        if _config_has_experts(getattr(model, "config", None)):
+            return True
+        for module in model.modules():
+            if (hasattr(module, "_orig_moe_forward") or type(module).__name__ in _BLOCK_SPECS
+                    or hasattr(module, "experts")):
+                return True
+        return False
+    except Exception:
+        return True   # unsure: probe as before
+
+
 def enable_grouped_moe(model, recompute=None, cache=None, verbose=True, stack_lora=False):
     """Patch eligible ModuleList MoE blocks (frozen experts, optionally with a supported expert
     LoRA) to the grouped forward; returns #patched. Re-entrant (a now-ineligible block is
@@ -1045,6 +1116,8 @@ def enable_grouped_moe(model, recompute=None, cache=None, verbose=True, stack_lo
     if os.environ.get("UNSLOTH_MOE_GROUPED", "1") == "0":
         for module in model.modules():
             _restore_block(module)
+        return 0
+    if not _may_have_moe(model):   # dense: skip the grouped_mm probe
         return 0
     if not _grouped_mm_supported():
         return 0

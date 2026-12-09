@@ -57,11 +57,38 @@ def test_cpu_backend_allowed(monkeypatch, env, rocm, nvidia, expected):
     nvidia = nvidia is True
     monkeypatch.setattr(dt, "_detect_amd_rocm_runtime", lambda: rocm)
     monkeypatch.setattr(dt, "_intel_gpu_present", lambda: False)
+    # An NVIDIA driver on a Windows on Arm runner is allowed the CPU backend (no CUDA PyTorch there): not this table.
+    monkeypatch.setattr(dt, "_windows_on_arm", lambda: False)
     real_exists = dt.os.path.exists
     monkeypatch.setattr(dt.os.path, "exists", lambda p: nvidia if p == "/proc/driver/nvidia/version"
                         else ascend if p == "/dev/davinci0" else real_exists(p))
     monkeypatch.setattr(dt.shutil, "which", lambda name: "/usr/bin/nvidia-smi" if nvidia and name == "nvidia-smi" else None)
     assert dt.cpu_backend_allowed() is expected
+
+
+@pytest.mark.parametrize("build, expected", [("win-arm64", True), ("win-amd64", False)])
+def test_windows_on_arm_nvidia_gpu_trains_on_cpu(monkeypatch, build, expected):
+    """No CUDA PyTorch for Windows on Arm (RTX Spark N1X): CPU backend with a warning. x64 Python, native or emulated
+    (platform.machine() reads the physical ARM64 CPU there), keeps the reinstall error."""
+    import platform
+    import sysconfig
+    dt = _device_type_module()
+    for key in ("UNSLOTH_DISABLE_CPU_FALLBACK", "CUDA_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES",
+                "ASCEND_RT_VISIBLE_DEVICES", "GPU_DEVICE_ORDINAL"):
+        monkeypatch.delenv(key, raising = False)
+    monkeypatch.setattr(dt.sys, "platform", "win32")
+    monkeypatch.setattr(platform, "machine", lambda: "ARM64")
+    monkeypatch.setattr(sysconfig, "get_platform", lambda: build)
+    monkeypatch.setattr(dt, "_detect_amd_rocm_runtime", lambda: False)
+    monkeypatch.setattr(dt, "_intel_gpu_present", lambda: False)
+    real_exists = dt.os.path.exists
+    monkeypatch.setattr(dt.os.path, "exists", lambda p: False if p.startswith(("/proc/driver/nvidia", "/usr/lib/wsl", "/dev/davinci")) else real_exists(p))
+    monkeypatch.setattr(dt.shutil, "which", lambda name: r"C:\Windows\System32\nvidia-smi.exe" if name == "nvidia-smi" else None)
+    if expected:
+        with pytest.warns(UserWarning, match = "no CUDA build for Windows on Arm"):
+            assert dt.cpu_backend_allowed() is True
+        monkeypatch.setenv("UNSLOTH_DISABLE_CPU_FALLBACK", "1")
+    assert dt.cpu_backend_allowed() is False
 
 
 def test_intel_gpu_without_xpu_torch_trains_on_cpu_with_a_hint(monkeypatch):
@@ -124,6 +151,38 @@ def test_chunked_ce_all_ignored_matches_mean_nan():
     loss.backward()
     assert torch.equal(hidden.grad, torch.zeros_like(hidden.grad))
     assert chunked_linear_cross_entropy(hidden, weight, labels, num_items_in_batch = 1).item() == 0.0
+
+
+@pytest.mark.parametrize("amp", [None, torch.bfloat16])
+def test_chunked_ce_casts_an_fp32_head_once_under_autocast(amp):
+    """The detached head misses autocast's cast cache: it is cast once per call, not twice per chunk."""
+    from torch.utils._python_dispatch import TorchDispatchMode
+    from unsloth_zoo.cpu.ops import chunked_linear_cross_entropy
+
+    class HeadCasts(TorchDispatchMode):
+        count = 0
+        def __torch_dispatch__(self, func, types, args = (), kwargs = None):
+            if func is torch.ops.aten._to_copy.default and tuple(args[0].shape) in ((97, 16), (16, 97)):
+                HeadCasts.count += 1
+            return func(*args, **(kwargs or {}))
+
+    torch.manual_seed(0)
+    hidden = torch.randn(3, 11, 16, requires_grad = True)
+    weight = (torch.randn(97, 16) * 0.2).requires_grad_()
+    labels = torch.randint(0, 97, (3, 11))
+    labels[0, :4] = -100
+    with HeadCasts(), torch.autocast("cpu", dtype = amp or torch.bfloat16, enabled = amp is not None):
+        loss = chunked_linear_cross_entropy(hidden, weight, labels, chunk_rows = 5)
+    assert HeadCasts.count == (0 if amp is None else 1)
+    loss.backward()
+    h = hidden.detach().clone().requires_grad_(); w = weight.detach().clone().requires_grad_()
+    with torch.autocast("cpu", dtype = amp or torch.bfloat16, enabled = amp is not None):
+        ref = _reference(h, w, labels, None)
+    ref.backward()
+    tol = dict(atol = 1e-5, rtol = 1e-5) if amp is None else dict(atol = 2e-2, rtol = 2e-2)
+    torch.testing.assert_close(loss.float(), ref.float(), **tol)
+    torch.testing.assert_close(hidden.grad, h.grad, **tol)
+    torch.testing.assert_close(weight.grad, w.grad, **tol)
 
 
 def test_bf16_policy_override(monkeypatch):
@@ -227,6 +286,40 @@ def test_fp16_trainer_gets_cpu_autocast_and_grad_scaler(monkeypatch, tmp_path, d
     assert seen == [torch.float16]
 
 
+@pytest.mark.parametrize("half", ["bf16", "fp16"])
+def test_cpu_autocast_does_not_hand_a_no_grad_cast_to_the_grad_pass(monkeypatch, tmp_path, dtype_policy, half):
+    """A no_grad forward before the grad forward in one loss (KTO's KL pass) must not leave the grad pass a detached
+    low-precision copy of a fp32 weight (a LoRA adapter): torch.autocast caches it for the whole region otherwise."""
+    from unsloth_zoo.cpu.trainer import _patch_cpu_autocast_cache, _patch_cpu_fp16_accelerator, _patch_post_init
+    from transformers import Trainer, TrainingArguments
+    dtype_policy(*(("1", "0") if half == "bf16" else ("0", "1")))
+    monkeypatch.setattr(Trainer, "create_accelerator_and_postprocess", Trainer.create_accelerator_and_postprocess)
+    monkeypatch.setattr(Trainer, "autocast_smart_context_manager", Trainer.autocast_smart_context_manager)
+    monkeypatch.setattr(TrainingArguments, "__post_init__", TrainingArguments.__post_init__)
+    _patch_cpu_fp16_accelerator(Trainer)
+    _patch_cpu_autocast_cache(Trainer)
+    _patch_post_init(TrainingArguments)
+    model = torch.nn.Sequential(torch.nn.Linear(8, 8))
+    seen = []
+    model[0].register_forward_hook(lambda m, i, o: seen.append(o.dtype))
+    args = TrainingArguments(output_dir = str(tmp_path), report_to = [], max_steps = 1, **{half: True})
+    trainer = Trainer(model = model, args = args)
+    assert trainer.accelerator.native_amp
+    prepared = trainer.accelerator.prepare(model)
+    x = torch.randn(2, 8)
+    # The trainer's loss context (transformers 4.x) and accelerate's own autocast (5.x, and every custom loop).
+    for context in (trainer.compute_loss_context_manager, trainer.accelerator.autocast):
+        model.zero_grad(set_to_none = True)
+        seen.clear()
+        with context():
+            with torch.no_grad():
+                prepared(x)
+            out = prepared(x)
+        assert seen == [{"bf16": torch.bfloat16, "fp16": torch.float16}[half]] * 2  # autocast really ran
+        out.float().sum().backward()
+        assert model[0].weight.grad is not None, context.__name__
+
+
 @pytest.mark.parametrize("packing_supported", [False, True])
 def test_cpu_training_arguments_turn_off_packing_and_gpu_optimizers(dtype_policy, monkeypatch, packing_supported):
     """Packing / padding_free stay on only where transformers keeps packed examples apart (masking_utils + torch 2.6);
@@ -257,6 +350,44 @@ def test_cpu_training_uses_the_fused_adamw_where_torch_has_it(monkeypatch, optim
         assert args.optim == "sgd"
     finally:
         trainer._cpu_adamw.cache_clear()
+
+
+@pytest.mark.parametrize("optim", ["adamw_8bit", "adamw_bnb_8bit"])
+def test_cpu_training_keeps_bnb_8bit_adamw_when_asked(monkeypatch, optim):
+    from types import SimpleNamespace
+    from unsloth_zoo.cpu import trainer
+
+    def make(name):
+        return SimpleNamespace(use_cpu = True, fp16 = False, bf16 = False, optim = name)
+
+    monkeypatch.setattr(trainer, "_cpu_8bit_adamw_works", lambda: True)
+    monkeypatch.delenv("UNSLOTH_CPU_8BIT_OPTIMIZER", raising = False)
+    assert trainer.normalize_cpu_training_arguments(make(optim)).optim == trainer._cpu_adamw()
+    monkeypatch.setenv("UNSLOTH_CPU_8BIT_OPTIMIZER", "1")
+    assert trainer.normalize_cpu_training_arguments(make(optim)).optim == optim
+    assert trainer.normalize_cpu_training_arguments(make("paged_adamw_8bit")).optim == trainer._cpu_adamw()
+    monkeypatch.setattr(trainer, "_cpu_8bit_adamw_works", lambda: False)
+    assert trainer.normalize_cpu_training_arguments(make(optim)).optim == trainer._cpu_adamw()
+
+
+def test_cpu_8bit_adamw_probe(monkeypatch):
+    import sys
+    from packaging.version import Version
+    from unsloth_zoo.cpu import trainer
+    trainer._cpu_8bit_adamw_works.cache_clear()
+    try:
+        try:
+            import bitsandbytes
+            expected = Version(bitsandbytes.__version__) >= Version("0.50.0")
+        except Exception:
+            expected = False
+        if expected:
+            assert trainer._cpu_8bit_adamw_works() is True
+        trainer._cpu_8bit_adamw_works.cache_clear()
+        monkeypatch.setitem(sys.modules, "bitsandbytes", None)
+        assert trainer._cpu_8bit_adamw_works() is False
+    finally:
+        trainer._cpu_8bit_adamw_works.cache_clear()
 
 
 def test_moe_models_keep_their_own_loss():
@@ -391,6 +522,26 @@ def test_chunked_sft_step_keeps_token_count():
     model = torch.nn.Linear(2, 2).train()
     _count_sft_tokens(trainer, model, {"attention_mask": torch.tensor([[1, 1, 0], [1, 1, 1]])})
     assert trainer._total_train_tokens == 10 and trainer._metrics["train"]["num_tokens"] == [10]
+
+
+def test_packed_sft_step_counts_every_ranks_tokens():
+    """Padding-free rows carry position_ids, no attention_mask: the count is gathered over ranks as TRL does it."""
+    from types import SimpleNamespace
+    from unsloth_zoo.cpu.trainer import _count_sft_tokens
+    gathered = []
+
+    def gather(tensor):  # two ranks with the same packed row length
+        gathered.append(tensor)
+        return torch.stack([tensor, tensor])
+
+    trainer = SimpleNamespace(_metrics = {"train": {}, "eval": {}}, _total_train_tokens = 0,
+                              accelerator = SimpleNamespace(gather_for_metrics = gather))
+    model = torch.nn.Linear(2, 2).train()
+    _count_sft_tokens(trainer, model, {"position_ids": torch.tensor([[0, 1, 2, 0, 1, 0, 1, 2, 3]])})
+    assert len(gathered) == 1
+    assert trainer._total_train_tokens == 18 and trainer._metrics["train"]["num_tokens"] == [18]
+    _count_sft_tokens(trainer, model, {"position_ids": torch.arange(9).expand(3, 1, 9)})  # mrope ids
+    assert trainer._total_train_tokens == 36
 
 
 def _sft_trainer_stub(model, loss_type = "nll", accepts = False, **extra):
@@ -1514,7 +1665,9 @@ def test_windows_compile_loads_the_msvc_environment(monkeypatch, tmp_path):
         return SimpleNamespace(returncode = 0, stdout = listing.encode("utf-16-le"))
 
     monkeypatch.setattr(subprocess, "run", fake_run)
-    monkeypatch.setattr(shutil, "which", lambda name: state["cl"] and name == "cl" and state["cl"] + "\\cl.exe")
+    monkeypatch.setattr(shutil, "which", lambda name, path = None: state["cl"] and name == "cl" and state["cl"] + "\\cl.exe")
+    from unsloth_zoo.cpu import runtime
+    monkeypatch.setattr(runtime, "cpu_machine", lambda: "amd64")
     assert loader._load_msvc_environment() is True
     assert os.environ["INCLUDE"] == "C:\\VC\\include" and os.environ["PATH"].startswith(cl_dir)
     assert os.environ.get("OTHER") != "x"

@@ -30,6 +30,8 @@ from .utils import (
     raise_error,
     logger,
     torch_compiler_disable_unless_decode,
+    cache_kwarg_name,
+    output_cache,
 )
 
 
@@ -39,11 +41,11 @@ except Exception:
     def _fused_route_or_none(*args, **kwargs):
         return None
 
-# Grouped GEMM kernel integration for MoE training acceleration
 from .moe_utils import (
     patch_param_wrapper_for_moe,
     get_forward_moe_backend,
     extract_moe_lora_weights_for_grouped_mm,
+    warm_moe_backend_selection,
 )
 
 
@@ -86,15 +88,10 @@ def _make_qwen_moe_experts_forward(module_name: Optional[str] = None):
 
 
 def _make_qwen_moe_sparse_moe_block_forward(use_shared_expert: bool, module_name: Optional[str] = None):
-    # Kept because compiling this block is still blocked (B200, torch 2.13.0,
-    # Qwen3.5-35B-A3B): fullgraph=True dies building guards on a stale global
-    # (Qwen3_5MoeMLP_forward), and fullgraph=False leaves 8 graph breaks, all
-    # torch._C.Generator, 6 of them present with no LoRA at all. The routing counter
-    # is not the blocker: breaks are identical with bincount and with the sync-free
-    # counter. Dropping the decorator did run 1.22-1.40x faster, but PR #608 measured
-    # only 1.03-1.04x end to end and found capture incompatible with gradient
-    # checkpointing, so do not remove it without an end-to-end measurement. A compiled
-    # decode step (inference only) still traces it; training keeps the recursive disable.
+    # On B200/torch 2.13.0: fullgraph=True fails on stale global; fullgraph=False leaves 8
+    # torch._C.Generator breaks, not the routing counter. PR 608 measured 1.03-1.04x end to end and
+    # capture clashes with grad checkpointing; do not remove without end-to-end data. Decode traces
+    # it; training disables it.
     @torch_compiler_disable_unless_decode(recursive = True)
     def sparse_moe_block_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         use_shared_expert = hasattr(self, "shared_expert") and hasattr(self, "shared_expert_gate")
@@ -155,6 +152,9 @@ def _patch_causal_lm_forward_for_hidden_states(
     if getattr(_original_causal_lm_forward, "_unsloth_hidden_states_wrapper", False):
         return
 
+    _cache_kwarg = cache_kwarg_name(_original_causal_lm_forward)
+    _output_cache_field = "cache" if "cache" in getattr(output_cls, "__dataclass_fields__", {}) else "past_key_values"
+
     def _patched_causal_lm_forward(
         self,
         input_ids=None,
@@ -169,6 +169,10 @@ def _patch_causal_lm_forward_for_hidden_states(
         logits_to_keep=0,
         **kwargs,
     ):
+        # Fold 5.24's `cache=` from **kwargs, else stock sees both names and warns every call.
+        _cache = kwargs.pop("cache", None)
+        if past_key_values is None:
+            past_key_values = _cache
         RETURN_HIDDEN_STATES = os.environ.get("UNSLOTH_RETURN_HIDDEN_STATES", "0") == "1"
 
         if not RETURN_HIDDEN_STATES:
@@ -177,7 +181,7 @@ def _patch_causal_lm_forward_for_hidden_states(
                 input_ids=input_ids,
                 attention_mask=attention_mask,
                 position_ids=position_ids,
-                past_key_values=past_key_values,
+                **{_cache_kwarg: past_key_values},
                 inputs_embeds=inputs_embeds,
                 labels=labels,
                 use_cache=use_cache,
@@ -191,7 +195,7 @@ def _patch_causal_lm_forward_for_hidden_states(
             input_ids=input_ids,
             attention_mask=attention_mask,
             position_ids=position_ids,
-            past_key_values=past_key_values,
+            **{_cache_kwarg: past_key_values},
             inputs_embeds=inputs_embeds,
             use_cache=use_cache,
             output_router_logits=output_router_logits,
@@ -211,7 +215,7 @@ def _patch_causal_lm_forward_for_hidden_states(
         return output_cls(
             loss=None,
             logits=hidden_states,
-            past_key_values=outputs.past_key_values,
+            **{_output_cache_field: output_cache(outputs)},
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
             **extra_output_kwargs,
@@ -391,3 +395,10 @@ def patch_qwen3_moe():
 
 pass
 TEMPORARY_PATCHES.append(patch_qwen3_moe)
+
+
+def patch_moe_backend_selection():
+    # Imports select nothing (moe_utils._select_moe_backend_eagerly): probe here, at model load, before a trace.
+    warm_moe_backend_selection()
+pass
+TEMPORARY_PATCHES.append(patch_moe_backend_selection)

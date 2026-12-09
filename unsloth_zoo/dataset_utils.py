@@ -54,13 +54,11 @@ def _longest_common_sublist(lists):
         """Return (exists, sublist) for a common sublist of `length`."""
         common = set()
         first = lists[0]
-        # All sublists of `length` from the first list
         for i in range(len(first) - length + 1):
             sub = tuple(first[i:i + length])
             common.add(sub)
         pass
 
-        # Keep only sublists also present in every remaining list
         for lst in lists[1:]:
             current = set()
             for i in range(len(lst) - length + 1):
@@ -144,17 +142,14 @@ def _find_common_token_ids(component, tokenizer, force_match = False):
 
     substring = _longest_common_sublist([x + [0] for x in all_input_ids])
 
-    # substring == [0] may just be the original single token.
-    # Fixes https://github.com/unslothai/unsloth/issues/1290
-    # Mistral [INST] [/INST] singular tokens break since we output [0] but need [3] [4].
+    # [0] may be a real token (Mistral); fixes https://github.com/unslothai/unsloth/issues/1290
     if substring == [0] and len(all_input_ids[0]) == 1:
         single_token = all_input_ids[0][0]
         if all(single_token in x for x in all_input_ids):
             substring = [single_token]
     pass
 
-    # If substring is original input_ids + [0], keep the original. Happens when
-    # the chat template uses no newlines/spaces (e.g. Phi-4).
+    # Keep original when substring is input_ids + [0]: no newlines/spaces in template (Phi-4).
     if (len(set(str(x) for x in all_input_ids)) == 1) and \
         (len(all_input_ids[0]) + 1 == len(substring)) and \
         (all_input_ids[0] == substring[:-1]):
@@ -162,10 +157,8 @@ def _find_common_token_ids(component, tokenizer, force_match = False):
         substring = all_input_ids[0]
     pass
 
-    # Recover optional left/right tokens around the matched core. `substring` carries
-    # an appended [0] sentinel, so it need not be a sublist of `original`; track the
-    # match index explicitly rather than letting the loop fall through (which sliced
-    # at the last index, or left `j` unbound on an empty tokenization).
+    # [0] sentinel: substring may not be a sublist, so track the match in where (loop j can be
+    # unbound).
     original = _without_dummy_prefix(tokenizer(component, add_special_tokens = False).input_ids, component, tokenizer)
     where = -1
     for j in range(len(original)):
@@ -173,20 +166,12 @@ def _find_common_token_ids(component, tokenizer, force_match = False):
             where = j
             break
     if where == -1:
-        # The core was never located in the component's own tokenization, so it was
-        # never verified against real tokenizer output. It can be the bare [0]
-        # sentinel, or a real token with that sentinel glued on (Phi-3 gives
-        # [32010, 0] for a marker that tokenizes to [32010]). Returning it either
-        # makes A_first == 0 and matches every <unk>/<pad>/"!" in the corpus, or
-        # matches nothing and masks the whole dataset. Report no core instead, which
-        # both empty-core guards downstream already handle. Only force_match = False
-        # gets here: with force_match = True the core is the component's own
-        # tokenization, so it is always located at index 0.
+        # A core not located in its own component tokenization is unverified (bare [0] or glued,
+        # e.g. Phi-3 [32010, 0]); it matches every <unk>/<pad>, so report no core.
         return [], [], []
     optional_left  = original[:where]
     optional_right = original[where+len(substring):]
-    # Plain-text marker edges can BPE-merge with the next message (aya-vision-32b: ">" + "\\sigma" -> ">\\"),
-    # so make them optional, but only while an added token anchors the core: "Q:" -> "Q" hits user text.
+    # Edges may BPE-merge (aya-vision-32b): optional only if an added token anchors the core.
     start, end = _stable_marker_edges(component, original, tokenizer)
     new_start, new_end = max(where, start), min(where + len(substring), end)
     if new_end > new_start and (new_start, new_end) != (where, where + len(substring)):
@@ -312,6 +297,12 @@ def get_chat_template_parts(tokenizer):
     tail = lambda s: s[s.rfind(U) + len(U):] if U in s else ""
     _gen_on, _gen_off = render(end_user, True), render(end_user, False)
     asst_header = "" if _gen_on == _gen_off else strip_shared(tail(_gen_on), tail(_gen_off))[0]
+    # The user turn's terminator can be plain text (Apriel "\n<|end|>\n", where <|end|> is not an
+    # added token), which strip_shared keeps, gluing it onto the header. When the generation prompt
+    # only appends to the terminator, the header is exactly what it appends.
+    if asst_header and tail(_gen_off) and tail(_gen_on).startswith(tail(_gen_off)) and \
+        tail(_gen_on)[len(tail(_gen_off)):].strip():
+        asst_header = tail(_gen_on)[len(tail(_gen_off)):]
     user_term = tail(_gen_off)
     _rest = user_term
     while _rest:
@@ -336,8 +327,60 @@ def get_chat_template_parts(tokenizer):
         # anchor (e.g. "\n### Human:") instead of being glued to eos and dropped, which
         # left a bare marker that could match inside message content. strip_lead skips
         # empty prefixes, so an unset eos never strips a bare "\n".
+        # Leading special tokens shared by both gaps are an end-of-message token closing both
+        # the user and the assistant turn (gpt-oss "<|end|>", Inkling-2 "<|end_message|>"): they
+        # belong to the previous turn, not to either role marker, so drop them. When the
+        # generation prompt exposes the assistant header, it marks where the role marker starts
+        # (gpt-oss "<|start|>assistant"). Otherwise peel shared special tokens one at a time,
+        # stopping at a token that opens the conversation (a role opener such as "<|start|>").
+        # Plain-text shared runs (a bare "\n") are kept as anchors.
+        # The header may also run past the gap (Olmo-3-Think "<|im_start|>assistant\n<think>").
+        _p = -1
+        if asst_header:
+            _q = 0
+            while _q < len(resp_gap):
+                _r = resp_gap[_q:]
+                if _q and (_r.startswith(asst_header) or asst_header.startswith(_r)) and \
+                    any(s in _r for s in specials):
+                    _p = _q; break
+                _t = next((s for s in specials if _r.startswith(s)), None) or \
+                     (re.match(r"\s+", _r) and re.match(r"\s+", _r).group())
+                if not _t: break
+                _q += len(_t)
+        _lead = resp_gap[:_p] if _p > 0 else ""
+        if _lead and instr_gap.startswith(_lead) and any(s in _lead for s in specials):
+            resp_gap, instr_gap = resp_gap[_p:], instr_gap[_p:]
+        elif not asst_header:
+            _open = strip_lead(full, bos).lstrip()
+            _open = next((s for s in specials if _open.startswith(s)), None)
+            while True:
+                _t = next((s for s in specials if resp_gap.startswith(s)), None)
+                if not _t or _t == _open or not instr_gap.startswith(_t): break
+                if len(_t) >= len(resp_gap) or len(_t) >= len(instr_gap): break
+                resp_gap, instr_gap = resp_gap[len(_t):], instr_gap[len(_t):]
         response_part    = strip_lead(resp_gap, " ", "\t", eos, bos)
         instruction_part = strip_lead(instr_gap, " ", "\t", eos, bos)
+        # bos can itself open every user turn (Hunyuan "<|eos|><|startoftext|>"): keep it then.
+        if not instruction_part.strip():
+            instruction_part = strip_lead(instr_gap, " ", "\t", eos)
+
+    # The instruction marker must start at the user role marker: any leading special tokens that
+    # do not open the first user turn close the previous assistant turn (an end-of-turn token
+    # that is not eos), and masking them means the model never learns to stop. Trim the longest
+    # such run whose remainder (still holding a special token) is how the first user turn opens.
+    # Whitespace is peeled only to reach a later special token.
+    _first_user = full[:full.find(U)]
+    _k = 0
+    while _k < len(instruction_part):
+        _rem = instruction_part[_k:]
+        if _first_user.endswith(_rem) and any(s in _rem for s in specials):
+            # Only drop runs holding an end token; a bare leading newline is an anchor.
+            if _k and any(s in instruction_part[:_k] for s in specials): instruction_part = _rem
+            break
+        _t = next((s for s in specials if _rem.startswith(s)), None) or \
+             (re.match(r"\s+", _rem) and re.match(r"\s+", _rem).group())
+        if not _t: break
+        _k += len(_t)
 
     # Command A Vision splits the terminator with an image: "<|END_TEXT|><|IMG_PATCH|><|END_OF_TURN_TOKEN|>".
     if user_term and response_part.startswith(user_term) and len(user_term) < len(response_part):
@@ -482,8 +525,7 @@ def _labels_are_token_level(dataset, sample):
     # No usable features: an in-memory dict-of-lists, or an IterableDataset.
     value = sample.get("labels") if isinstance(sample, dict) else None
     if value is None:
-        # Scan for the first non-null row, capped so a streaming or huge split
-        # is not walked end to end for a column verdict.
+        # Scan for a non-null row, capped so a streaming or huge split is not walked whole.
         try:
             for i, row in enumerate(dataset):
                 if i >= 100: break
@@ -492,8 +534,7 @@ def _labels_are_token_level(dataset, sample):
                 if value is not None: break
         except Exception: value = None
     if value is None: return None
-    # A string/bytes `labels` is a class NAME, not tokens; it can never be
-    # supervision, so it goes with the other raw columns.
+    # A string/bytes labels value is a class name, never supervision; treat it as a raw column.
     if isinstance(value, (str, bytes)): return False
     try:
         len(value)
@@ -588,9 +629,7 @@ def _keep_media_columns(trainer, keys):
         pass
 
 
-# Every suffix a missing entry costs is a VLM row silently trained as text,
-# so cover the modern web formats too (`.avif` is what most image CDNs serve
-# now) and the older spellings of the ones already here.
+# Missing suffixes train VLM rows as text silently; include modern (.avif) and older spellings.
 _MEDIA_SUFFIXES = (
     ".jpg", ".jpeg", ".jpe", ".jfif", ".png", ".apng", ".gif", ".bmp", ".dib",
     ".webp", ".avif", ".tif", ".tiff", ".svg", ".heic", ".heif", ".heics",
@@ -613,15 +652,12 @@ def _looks_like_media_value(value, _depth = 0):
     if not isinstance(value, str): return False
     text = value.strip().lower()
     if text.startswith(("data:image/", "data:video/", "data:audio/")): return True
-    # Drop a query string/fragment: `.../cat.jpg?width=64`.
     for sep in ("?", "#"):
         text = text.split(sep, 1)[0]
     return text.endswith(_MEDIA_SUFFIXES)
 
 
-# The prose that goes WITH the media. Tokenizer outputs live in `_TEXT_COLUMNS`;
-# these are the raw columns a vision collator still has to read, and a keep-list
-# that held the image but not its prompt left that collator nothing to tokenize.
+# Raw text companions the vision collator reads; an image alone leaves nothing to tokenize.
 _RAW_TEXT_COMPANION_COLUMNS = frozenset((
     "text", "texts", "prompt", "prompts", "question", "questions",
     "caption", "captions", "instruction", "instructions", "input", "inputs",
@@ -657,24 +693,17 @@ class _MediaAwareCollator:
                  companion_keys = ()):
         self.text = text
         self.media = media
-        # Kept so the media collator can read the prompt beside its image, and
-        # stripped again on the text path, which cannot tensorize a raw string.
-        # Lowercased: `_keep` below tests `key.lower()`, and unlike the other two
-        # sets this one carries the caller's own `dataset_text_field`. A
-        # mixed-case one (`Body`) never matched, so the raw string it names
-        # survived into a text batch and `DataCollatorForSeq2Seq` died on it.
+        # Kept for the media collator, stripped on the text path; lowercased because _keep tests
+        # key.lower(), and a mixed-case dataset_text_field (Body) never matched, so
+        # DataCollatorForSeq2Seq died on its raw string.
         self.companion_keys = frozenset(
             k.lower() if isinstance(k, str) else k for k in companion_keys)
-        # Split, not merged: an ambiguous name is decided by its value below,
-        # and folding the two would match `url` on the name alone.
+        # Split: ambiguous keys are judged by value, since folding matches url by name alone.
         self.ambiguous_keys = frozenset(ambiguous_keys)
         self.media_keys = frozenset(media_keys) - self.ambiguous_keys
 
-    # Raw conversational columns. Their images sit INSIDE the value, as
-    # `{"type": "image", ...}` parts, so no top-level key names them and a batch
-    # of them went to the text collator that cannot read the conversation at all,
-    # let alone its images. Routed to the media collator on the column's
-    # presence: that collator handles this TRL format, and the text one cannot.
+    # Images sit in typed content parts, so no top-level key names them; route on the column
+    # presence to the media collator, since the text collator cannot read conversations.
     _CONVERSATION_KEYS = frozenset((
         "messages", "conversations", "conversation", "chat",
     ))
@@ -685,10 +714,8 @@ class _MediaAwareCollator:
             for k in keys:
                 if not isinstance(k, str): continue
                 lowered = k.lower()
-                # An ambiguous name is weighed by its VALUE, the same trade the
-                # initial-split guard makes: `path`/`url` is a media reference
-                # or ordinary provenance, and matching the name alone would send
-                # every row carrying a plain URL to the vision collator.
+                # Ambiguous names (path/url) are judged by value: name alone would send every plain
+                # URL to vision.
                 if lowered in self.ambiguous_keys:
                     if _looks_like_media_value(feature.get(k)): return True
                     continue
@@ -700,21 +727,9 @@ class _MediaAwareCollator:
     def __call__(self, features):
         if self._has_media(features):
             return self.media(features)
-        # Strip what only the MEDIA path wanted kept. The signature whitelist is
-        # global, so a benign `url`/`path`/`prompt`/`content` column now survives
-        # unused-column removal for every split -- and the text collator
-        # tensorizes every key it is handed, so a retained string kills the
-        # batch. Removed here, not from the keep-list: the media path still
-        # needs those columns, and this is the only point that knows which path
-        # a batch took. Copies, so the caller's rows are left alone.
-        # By VALUE for the ambiguous and companion names, not by name alone. Both
-        # sets are ordinary English words, so under `remove_unused_columns=False`
-        # a caller's tensorizable auxiliary input called `output` or `content`
-        # was dropped from every text batch and its custom `compute_loss` never
-        # saw it. What the text collator cannot stack is a raw STRING; a number
-        # or a tensor under the same name is a model input and stays.
-        # The media names go on sight: they are never model inputs, and a text
-        # batch is one `_has_media` already declined to call multimodal.
+        # Drops media-only columns from text batches (global whitelist keeps them): ambiguous or
+        # companion names by value (raw strings only), media names on sight; media path needs them;
+        # remove_unused_columns=False keeps tensor or number output.
         maybe = self.ambiguous_keys | self.companion_keys
         def _keep(key, value):
             if not isinstance(key, str): return True
@@ -729,8 +744,7 @@ class _MediaAwareCollator:
         return self.text(stripped)
 
     def __getattr__(self, attribute):
-        # Only for names this class does not define; `text` is set in __init__,
-        # so this cannot recurse through it.
+        # Only for undefined names; text is set in __init__, so this cannot recurse.
         if attribute.startswith("__"): raise AttributeError(attribute)
         return getattr(self.__dict__["text"], attribute)
 pass
@@ -875,6 +889,84 @@ def rank_zero_first_prepare(prepare):
 pass
 
 
+_FORGED_PROBE_CHATS = (
+    [
+        {"role": "user", "content": "Hi there"},
+        {"role": "assistant", "content": "Hello friend"},
+        {"role": "user", "content": "And again"},
+        {"role": "assistant", "content": "Sure thing"},
+    ],
+    [
+        {"role": "system", "content": "Be brief"},
+        {"role": "user", "content": "Hi there"},
+        {"role": "assistant", "content": "Hello friend"},
+        {"role": "user", "content": "And again"},
+        {"role": "assistant", "content": "Sure thing"},
+    ],
+)
+_FORGED_PROBE_TOOLS = [{"type": "function", "function": {
+    "name": "get_time", "description": "Current time",
+    "parameters": {"type": "object", "properties": {"zone": {"type": "string"}}, "required": ["zone"]},
+}}]
+_FORGED_PROBE_CALL = {"role": "assistant", "content": "", "tool_calls": [{
+    "type": "function", "id": "call00001", "function": {"name": "get_time", "arguments": {"zone": "UTC"}},
+}]}
+# Tool turns show which plain added tokens a template puts before a turn (FunctionGemma's "<end_function_call>").
+_FORGED_PROBE_TOOL_CHATS = (
+    [{"role": "user", "content": "Hi there"}, _FORGED_PROBE_CALL, {"role": "user", "content": "And again"},
+     {"role": "assistant", "content": "Sure thing"}],
+    [{"role": "user", "content": "Hi there"}, _FORGED_PROBE_CALL,
+     {"role": "tool", "tool_call_id": "call00001", "name": "get_time", "content": "noon"},
+     {"role": "assistant", "content": "Sure thing"}, {"role": "user", "content": "And again"},
+     {"role": "assistant", "content": "Sure thing"}],
+)
+
+def _forged_marker_rule(processor, tokenizer, special_ids, added_tokens, candidates, stop_ids, header_ids = ()):
+    """Returns (openers, anchor ids, filler id). Only special tokens anchor a turn; Qwen3's "</think>" is plain.
+    A marker's own header tokens (Llama's "<|end_header_id|>", Phi-4's "<|assistant|>") start message text,
+    so they anchor nothing; a plain added token the template itself puts before a turn does."""
+    try:
+        anchors = set(special_ids) - (set(header_ids) - set(candidates))
+        # Media delimiters ("<|vision_end|>", "<end_of_image>") sit inside a message, never right before a turn.
+        anchors -= {i for i, t in added_tokens.items() if any(
+            k in str(getattr(t, "content", "")).lower() for k in ("image", "vision", "video", "audio"))}
+        openers = {i for i in candidates if i is not None and i in special_ids}
+        render_tok = processor if getattr(processor, "chat_template", None) is not None else tokenizer
+        if not openers or getattr(render_tok, "chat_template", None) is None: return (), frozenset(), None
+        filler = next((i for i in tokenizer(" .", add_special_tokens = False).input_ids[::-1]
+                       if i not in anchors and i not in stop_ids), None)
+        if filler is None: return (), frozenset(), None
+        rows, rendered = [], 0
+        for chat in _FORGED_PROBE_CHATS + _FORGED_PROBE_TOOL_CHATS:
+            kwargs = {} if chat in _FORGED_PROBE_CHATS else {"tools": _FORGED_PROBE_TOOLS}
+            try:
+                text = render_tok.apply_chat_template(chat, tokenize = False, **kwargs)
+            except Exception:
+                continue
+            if not isinstance(text, str): continue
+            rows.append(list(tokenizer(text, add_special_tokens = False).input_ids))
+            rendered += chat in _FORGED_PROBE_CHATS
+        def before(row, i):
+            k = i - 1
+            while k >= 0 and row[k] not in anchors and not tokenizer.decode([row[k]]).strip(): k -= 1
+            return k
+        for row in rows:
+            for i, token in enumerate(row):
+                if token in openers and (k := before(row, i)) >= 0 and \
+                    row[k] in added_tokens and row[k] not in openers:
+                    anchors.add(row[k])
+        for row in rows:
+            for i, token in enumerate(row):
+                if token in openers and (k := before(row, i)) >= 0 and row[k] not in anchors:
+                    openers.discard(token)
+        if not rendered or not openers: return (), frozenset(), None
+        # A checked opener never follows another; a rejected one (Mistral's "[/INST]") still opens a turn.
+        return tuple(sorted(openers)), frozenset(anchors - openers), filler
+    except Exception:
+        return (), frozenset(), None
+pass
+
+
 def train_on_responses_only(
     trainer,
     instruction_part  = None,
@@ -901,6 +993,7 @@ def train_on_responses_only(
     tokenization equals the standalone one.
     """
     # All Unsloth Zoo code licensed under LGPLv3
+    _auto_parts = False
     if trainer is not None:
         try:
             from unsloth_zoo.mlx.trainer import (
@@ -937,6 +1030,7 @@ def train_on_responses_only(
         if instruction_part is None and response_part is None:
             # Neither given: auto-detect both from the chat template
             instruction_part, response_part = get_chat_template_parts(processor)
+            _auto_parts = True
             print(f"Unsloth: Auto-detected instruction_part = {repr(instruction_part)} and response_part = {repr(response_part)}")
         elif instruction_part is None or response_part is None:
             raise ValueError("Unsloth: Give both instruction_part and response_part, or neither to auto-detect!")
@@ -1005,13 +1099,179 @@ def train_on_responses_only(
     bos_token_id = getattr(tokenizer, "bos_token_id", None)
     eos_token_id = getattr(tokenizer, "eos_token_id", None)
 
+    # The special tokens every rendered conversation opens with act like a bos: they start a new
+    # packed sample. GLM-4.x opens with "[gMASK]<sop>" (no bos_token, no assistant end token), so
+    # without this the last answer of a row ran into the next sample's system prompt.
+    sample_start = []
+    try:
+        _render_tok = processor if getattr(processor, "chat_template", None) is not None else tokenizer
+        if getattr(_render_tok, "chat_template", None) is not None:
+            _probe = "⁠SAMPLEPROBE⁠"
+            _text  = _render_tok.apply_chat_template([{"role": "user", "content": _probe}], tokenize = False)
+            _text  = _text[:_text.find(_probe)] if _probe in _text else ""
+            for i in (tokenizer(_text, add_special_tokens = False).input_ids if _text else []):
+                if i not in special_ids or not getattr(added_tokens.get(i), "content", "").strip(): break
+                # Stop at the first role marker: only what precedes every role opens a sample.
+                if i in (Q_first, A_first) or (message_start and i == message_start[0]): break
+                sample_start.append(i)
+    except Exception:
+        sample_start = []
+    # Only a prefix no marker already handles, and never one that begins a role marker.
+    if not sample_start or sample_start[0] in (A_first, Q_first, bos_token_id, eos_token_id) or \
+        (message_start and sample_start[0] == message_start[0]):
+        sample_start = []
+
     # Every boundary test below fires only on one of these ids: one set lookup per token
     # replaces four comparisons, over every token of every row.
     boundary_first = {A_first}
     if bos_token_id is not None: boundary_first.add(bos_token_id)
     if eos_token_id is not None: boundary_first.add(eos_token_id)
     if message_start: boundary_first.add(message_start[0])
+    if sample_start:  boundary_first.add(sample_start[0])
+    token_ids = {getattr(t, "content", None): i for i, t in added_tokens.items()}
+    # GLM-4.x opens a tool result with its own role token, which ends the assistant span like <|user|>.
+    role_stop_ids = {token_ids[t] for t in ("<|observation|>",) if t in token_ids} - boundary_first
+    boundary_first |= role_stop_ids
     inner_stop_ids = tuple(boundary_first | {Q_first})
+
+    # Mistral: the answer after a tool result follows [/TOOL_RESULTS] with no [/INST]; it runs to eos.
+    resume_id = token_ids.get("[/TOOL_RESULTS]")
+    resume_stop_ids = frozenset(inner_stop_ids) | {token_ids.get("[TOOL_RESULTS]")}
+    # Harmony (gpt-oss): the auto-detected marker is the final channel, but a tool call
+    # "<|start|>assistant to=functions.x ... <|call|>" is the model's output too.
+    harmony_call = None
+    if _auto_parts and "<|call|>" in token_ids and "<|start|>" in token_ids:
+        _assistant = tokenizer("<|start|>assistant", add_special_tokens = False).input_ids
+        if _assistant and _assistant[0] == token_ids["<|start|>"] and A_must[:len(_assistant)] == _assistant:
+            harmony_call = (token_ids["<|call|>"], token_ids["<|start|>"], _assistant)
+
+    # Gemma 4 and FunctionGemma render a tool result inside the model's own turn. Generation stops at the
+    # opening marker and the tool writes the rest, so a response span must not train past it.
+    tool_result_ids = [
+        (token_ids[opener], token_ids[closer], token_ids.get(turn))
+        for opener, closer, turn in (
+            ("<|tool_response>", "<tool_response|>", "<|turn>"),
+            ("<start_function_response>", "<end_function_response>", "<start_of_turn>"),
+        )
+        if opener in token_ids and closer in token_ids
+    ]
+
+    # Typed marker text tokenizes to the real special id and would end the reply early. A turn opens
+    # only at row start or after a special token (blanks ok), never after text or inside a closed tool result.
+    forged_openers, forged_anchor_ids, forged_filler = _forged_marker_rule(
+        processor, tokenizer, special_ids, added_tokens,
+        {A_first, Q_first} | ({message_start[0]} if message_start else set()),
+        boundary_first | {Q_first},
+        set(A_must) | set(Q_must) | set(message_start),
+    )
+    forged_tool_pairs = tuple((o, c) for o, c, _ in tool_result_ids)
+    # Gemma serializes tool strings between escape tokens: a closer inside one is quoted text.
+    tool_escape_id = token_ids.get('<|"|>', token_ids.get("<escape>"))
+    tool_call_closers = {token_ids[t] for t in ("<tool_call|>", "<end_function_call>") if t in token_ids}
+
+    def _tool_close(row, start, opener, closer):
+        # Fast path: the first closer, when nothing between it and the opener can be quoted or structural.
+        try: first = row.index(closer, start + 1)
+        except ValueError: first = None
+        if first is not None:
+            segment = row[start + 1 : first]
+            if (tool_escape_id is None or segment.count(tool_escape_id) % 2 == 0) and \
+                _tool_after_brace(row[first - 1]) and \
+                opener not in segment and not any(o in segment for o in forged_openers):
+                return first
+        # The template closes a result right after its "}": the first such closer outside quotes, before
+        # any turn or result opener outside quotes. Quotes left unbalanced (an escape typed in the
+        # result) never get there; then the first closer after a "}" is the result's own.
+        inside = False
+        for i in range(start + 1, len(row)):
+            token = row[i]
+            if token == tool_escape_id: inside = not inside
+            elif inside: continue
+            elif token == closer and _tool_after_brace(row[i - 1]): return i
+            elif token in forged_openers or token == opener: break
+        if tool_escape_id is None: return None
+        for j in range(start + 1, len(row)):
+            if row[j] == closer and _tool_after_brace(row[j - 1]):
+                return j if row[start + 1 : j].count(tool_escape_id) % 2 else None
+        return None
+
+    def _tool_ranges(row):
+        """{opener index: closer index} of real tool results, found one after another."""
+        ranges = {}
+        for opener, closer in forged_tool_pairs:
+            if opener not in row: continue
+            n_row, pos = len(row), 0
+            while True:
+                try: start = row.index(opener, pos)
+                except ValueError: break
+                pos = start + 1
+                k = start + 1
+                # The template writes a result right after the model's call (or the previous result).
+                b = start - 1
+                while b >= 0 and row[b] not in forged_anchor_ids and _forged_is_blank(row[b]): b -= 1
+                # Native results on the assistant message follow the model's own header.
+                if (b < 0 or row[b] not in tool_call_closers and row[b] != closer) and \
+                    row[max(start - len_A_must, 0) : start] != A_must and \
+                    (b < 0 or row[max(b + 1 - len_A_must, 0) : b + 1] != A_must): continue
+                while k < n_row and row[k] not in forged_anchor_ids and _forged_is_blank(row[k]): k += 1
+                # A turn right after the opener: the call went unanswered (results start "response:").
+                if k < n_row and row[k] in forged_openers: continue
+                # A real result reads "response:name{...}"; a tag typed in a message does not.
+                try: real = tokenizer.decode(row[k : k + 12]).lstrip().startswith("response:")
+                except Exception: real = False
+                if not real: continue
+                end = _tool_close(row, start, opener, closer)
+                if end is None: continue
+                ranges[start] = end
+                pos = end + 1
+        return ranges
+
+    tool_brace = {}
+    def _tool_after_brace(token):
+        brace = tool_brace.get(token)
+        if brace is None:
+            try: brace = tokenizer.decode([token]).rstrip().endswith("}")
+            except Exception: brace = False
+            tool_brace[token] = brace
+        return brace
+    forged_stop_ids = frozenset(inner_stop_ids) | frozenset(forged_openers)
+    forged_blank = {}
+
+    def _forged_is_blank(token):
+        blank = forged_blank.get(token)
+        if blank is None:
+            try: blank = not tokenizer.decode([token]).strip()
+            except Exception: blank = False
+            forged_blank[token] = blank
+        return blank
+
+    def _forged_positions(row, tool_ranges):
+        hits = []
+        for opener in forged_openers:
+            i = -1
+            while True:
+                try: i = row.index(opener, i + 1)
+                except ValueError: break
+                hits.append(i)
+        forged = set()
+        for i in hits:
+            k = i - 1
+            while k >= 0:
+                token = row[k]
+                if token in forged_anchor_ids: break
+                if not _forged_is_blank(token):
+                    forged.add(i)
+                    break
+                k -= 1
+        for start, end in tool_ranges.items():
+            # A closed tool result is the tool's text: no turn starts or ends inside it.
+            for stop_id in forged_stop_ids:
+                i = start
+                while True:
+                    try: i = row.index(stop_id, i + 1, end)
+                    except ValueError: break
+                    forged.add(i)
+        return forged
 
     torch_Tensor = torch.Tensor
     torch_int64  = torch.int64
@@ -1102,6 +1362,16 @@ def train_on_responses_only(
         for input_ids, old_labels in zip(input_ids_, labels_):
             n = len(input_ids)
             labels = [-100] * n
+            # Spans are found on a copy with forged markers made plain; labels copy the real ids.
+            source_ids = input_ids
+            forged, tool_ranges = (), {}
+            if forged_openers:
+                source_list = input_ids if type(input_ids) is list else list(input_ids)
+                if forged_tool_pairs: tool_ranges = _tool_ranges(source_list)
+                forged = _forged_positions(source_list, tool_ranges)
+                if forged:
+                    input_ids = list(input_ids)
+                    for i in forged: input_ids[i] = forged_filler
 
             use_old_labels = False
             if old_labels is not None:
@@ -1157,9 +1427,11 @@ def train_on_responses_only(
                             if token == eos_token_id:
                                 spans.append((assistant_k, j + 1))
                                 break
-                            if token == bos_token_id or \
+                            if token == bos_token_id or token in role_stop_ids or \
                                 (message_start and token == message_start[0] and \
                                  input_ids[j : j + len(message_start)] == message_start) or \
+                                (sample_start and token == sample_start[0] and \
+                                 input_ids[j : j + len(sample_start)] == sample_start) or \
                                 (token == A_first and input_ids[j : j + len_A_must] == A_must):
                                 spans.append((assistant_k, j))
                                 # Revisit the boundary so a following assistant is not skipped.
@@ -1200,16 +1472,59 @@ def train_on_responses_only(
                 j += 1
             pass
 
+            if resume_id is not None and resume_id in input_ids:
+                for c in [i for i, t in enumerate(input_ids) if t == resume_id]:
+                    j = c + 1
+                    while j < n and input_ids[j] not in resume_stop_ids: j += 1
+                    if j < n and input_ids[j] == eos_token_id: j += 1
+                    if j > c + 1: spans.append((c + 1, j))
+                spans.sort()
+            if harmony_call is not None and harmony_call[0] in input_ids:
+                call_id, start_id, assistant_ids = harmony_call
+                for c in [i for i, t in enumerate(input_ids) if t == call_id]:
+                    s = c - 1
+                    while s >= 0 and input_ids[s] != start_id: s -= 1
+                    k = s + len(assistant_ids)
+                    if s >= 0 and k < c and list(input_ids[s : k]) == assistant_ids:
+                        spans.append((k, c + 1))
+                spans.sort()
+
             # Apply labels (last assistant turn only when last_response_only).
             # spans[-1:] is [] when no assistant turn was found, so such samples
             # stay fully masked at -100.
             apply_spans = spans[-1:] if last_response_only else spans
             for assistant_k, user_j in apply_spans:
                 if not use_old_labels:
-                    labels[assistant_k : user_j] = input_ids [assistant_k : user_j]
+                    labels[assistant_k : user_j] = source_ids[assistant_k : user_j]
                 else:
                     labels[assistant_k : user_j] = old_labels[assistant_k : user_j]
 
+            # A result runs through its closing marker, or up to the next turn when the call was never
+            # answered. The model emits only the first opener: one directly after a result's closer is the
+            # tool's next result (several calls in one turn), so it is masked as well.
+            for opener, closer, turn in tool_result_ids:
+                if opener not in input_ids: continue
+                row = input_ids if is_list else list(input_ids)
+                # An opener quoted inside a real result is the tool's text, not another result.
+                starts = [i for i, t in enumerate(row) if t == opener]
+                if tool_ranges:
+                    range_starts = sorted(tool_ranges)
+                    def _quoted(i):
+                        r = _bisect_left(range_starts, i)
+                        return r > 0 and i <= tool_ranges[range_starts[r - 1]]
+                    starts = [i for i in starts if not _quoted(i)]
+                stop = -1
+                for start, limit in zip(starts, starts[1:] + [n]):
+                    first = start if start == stop else start + 1
+                    if start in tool_ranges: stop = tool_ranges[start] + 1
+                    else:
+                        try: stop = row.index(closer, start + 1, limit) + 1
+                        except ValueError:
+                            try: stop = row.index(turn, start + 1, limit)
+                            except ValueError: stop = limit
+                    labels[first : stop] = [-100] * (stop - first)
+
+            input_ids = source_ids
             # Outside kept spans labels are already -100, so masking everywhere is safe.
             if mask_out_lookup:
                 if mask_out_firsts is None:
@@ -2479,10 +2794,26 @@ def train_on_responses_only(
         # DataCollatorForTokenClassification carrying `padding = "max_length"` is
         # a separate class, not a subclass, so an isinstance check on that one
         # class dropped its settings and silently turned the run into a
-        # dynamically padded one. Ask whether the fields are there.
-        _padding_class = _processor_backed and not _same_class and any(
+        # dynamically padded one. Ask whether the fields are there. Not only on
+        # the processor repair: the plain swap of one built on a real tokenizer
+        # replaces it too.
+        _padding_class = not _same_class and isinstance(
+            _collator, _PAD_DELEGATING_COLLATORS
+        ) and any(
             hasattr(_collator, _n)
             for _n in ("padding", "max_length", "pad_to_multiple_of")
+        )
+        # TRL's text and vision collators do not pad through `tokenizer.pad`,
+        # but their `pad_to_multiple_of` is the same rounding of the batch width
+        # (what `SFTConfig.pad_to_multiple_of` sets). Only that field: their
+        # other same-named ones, such as the vision collator's truncating
+        # `max_length`, do not mean what DataCollatorForSeq2Seq reads.
+        _trl_rounding = not _same_class and not _padding_class and any(
+            _cls.__module__.startswith("trl.") and _cls.__name__ in (
+                "DataCollatorForLanguageModeling",
+                "DataCollatorForVisionLanguageModeling",
+            )
+            for _cls in type(_collator).__mro__
         )
         # `label_pad_token_id` means the same thing to DataCollatorForSeq2Seq as
         # it does to a DataCollatorForTokenClassification, so a caller who chose
@@ -2492,11 +2823,24 @@ def train_on_responses_only(
                   "label_pad_token_id", "return_tensors") if _same_class else \
                  ("padding", "max_length", "pad_to_multiple_of",
                   "label_pad_token_id", "return_tensors")
+        if _trl_rounding: _names = ("pad_to_multiple_of",)
         _kept = {
             name: getattr(_collator, name)
             for name in _names
-            if (_same_class or _padding_class) and hasattr(_collator, name)
+            if (_same_class or _padding_class or _trl_rounding)
+            and hasattr(_collator, name)
         }
+        # `padding = "max_length"` with no `max_length` makes `tokenizer.pad`
+        # pad the inputs to `model_max_length`, but DataCollatorForSeq2Seq pads
+        # the labels to the longest row, so the two widths differ. Pin the
+        # tokenizer's real maximum; with no real one (the int(1e30) sentinel)
+        # `tokenizer.pad` would not pad at all, so pad dynamically instead.
+        if _kept.get("padding") == "max_length" and _kept.get("max_length") is None:
+            _model_max = getattr(tokenizer, "model_max_length", None)
+            if isinstance(_model_max, int) and 0 < _model_max < int(1e20):
+                _kept["max_length"] = _model_max
+            else:
+                _kept["padding"] = True
         _text_collator = DataCollatorForSeq2Seq(tokenizer = tokenizer, **_kept)
         # Only when a media-capable collator was displaced. Everywhere else the
         # replacement is the whole point and there is nothing to fall back to.
@@ -2707,8 +3051,7 @@ def standardize_data_formats(
     import collections
     import itertools
 
-    # VLMs need list-valued content ([{"type": "text", "text": ...}]); text
-    # models use a plain string.
+    # VLMs need list-valued content parts; text models use a plain string.
     is_vlm = False
     if tokenizer is not None:
         if hasattr(tokenizer, "image_processor") or hasattr(tokenizer, "tokenizer"):
@@ -2736,15 +3079,13 @@ def standardize_data_formats(
         for alias in (aliases_for_system + aliases_for_user + aliases_for_assistant)
     )
 
-    # The cardinality heuristic below ties on small datasets, picks the content column, and
-    # the alias check then rejects the user's own text.
+    # Cardinality ties on small datasets pick content; the alias check then rejects user text.
     alias_keys = [
         key for key in keys
         if set(_normalize_role_alias(value) for value in uniques[key]) <= all_aliases
     ]
 
-    # Both columns alias-only is real: {"role": "user", "content": "assistant"} comes out
-    # swapped with no error anywhere. The key NAMES are the only tiebreak left.
+    # Alias-only in both columns swaps roles silently; key names are the only tiebreak left.
     named_role_keys = [key for key in keys if str(key).strip().lower() in _ROLE_KEY_NAMES]
 
     if len(alias_keys) == 1:
@@ -2774,8 +3115,7 @@ def standardize_data_formats(
         )
     pass
 
-    # Normalization can collapse two aliases the caller meant to keep apart ("Human" for
-    # user, "human" for assistant), silently relabelling every such message. Refuse instead.
+    # Normalizing can merge aliases kept apart (Human, human); refuse, don't silently relabel.
     aliases_mapping = {}
     for group, role in (
         (aliases_for_system, "system"),
@@ -2794,8 +3134,7 @@ def standardize_data_formats(
                 )
             aliases_mapping[key] = role
 
-    # Normalise only on a miss and memoise the spelling this dataset uses, capped so a
-    # pathological dataset cannot grow the dict without limit.
+    # Normalise only on a miss; memo capped at _ALIAS_MEMO_LIMIT so a dataset cannot grow it.
     _ALIAS_MEMO_LIMIT = 64
 
     def _standardize_dataset(examples):
@@ -2808,12 +3147,22 @@ def standardize_data_formats(
                 raw_role = message[role_key]
                 role = lookup(raw_role)
                 if role is None:
-                    role = aliases_mapping[_normalize_role_alias(raw_role)]
+                    # Rows past the ten-row sample get the same errors as the sampled rows.
+                    if type(raw_role) is not str:
+                        raise RuntimeError("Unsloth: Cannot standardize non text datasets!")
+                    normalized_role = _normalize_role_alias(raw_role)
+                    role = lookup(normalized_role)
+                    if role is None:
+                        raise TypeError(
+                            f"Unsloth: {[normalized_role]} are not in aliases. Please update aliases."
+                        )
                     if len(aliases_mapping) < _ALIAS_MEMO_LIMIT:
                         aliases_mapping[raw_role] = role
                     pass
                 pass
                 text = message[content_key]
+                if type(text) is not str:
+                    raise RuntimeError("Unsloth: Cannot standardize non text datasets!")
                 if is_vlm: text = [ {"type" : "text", "text" : text} ]
                 x = {"role" : role, "content" : text}
                 new_convo.append(x)
@@ -2829,10 +3178,9 @@ def standardize_data_formats(
     }
 
     if not isinstance(dataset, IterableDataset):
-        # One policy, one place. The copy that used to live here read stdlib
-        # multiprocessing's start method while datasets uses multiprocess, and it
-        # fell back to num_proc = 1 under memory pressure -- which is a Pool(1)
-        # on datasets >= 4.1, the pool this exists to avoid.
+        # One num_proc policy, in dataset_num_proc: datasets uses multiprocess, and falling back to
+        # num_proc=1 under memory pressure is a Pool(1) on datasets >= 4.1, which this exists to
+        # avoid.
         from .dataset_num_proc import environment_override, get_dataset_num_proc
         # Per-row work is tiny, so a pool mostly pickles shards: in-memory defaults stay in process (as Studio's copy does).
         if (
@@ -2967,8 +3315,7 @@ def _row_tools(example):
 
 # Faster SFTTrainer prepare_dataset
 _MAP_TO_DISK_DIR = None
-# Windows cannot delete a file that is still memory-mapped, and the tokenized dataset is usually still
-# alive when the atexit cleanup runs, so each run would leave its dir behind; the next run removes them.
+# Windows cannot delete memory-mapped files still alive at atexit; the next run sweeps them.
 _SWEEP_STALE_MAP_DIRS = __import__("os").name == "nt"
 
 
