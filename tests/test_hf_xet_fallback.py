@@ -5884,7 +5884,7 @@ def test_remote_entry_not_found_keeps_its_type_across_spawn():
     child it must still match ``except EntryNotFoundError``, which callers use to move on to the next filename."""
     errors = pytest.importorskip("huggingface_hub.errors")
     if not hasattr(errors, "RemoteEntryNotFoundError"):
-        pytest.skip("huggingface_hub < 1.0 raises EntryNotFoundError itself")
+        pytest.skip(reason = "huggingface_hub < 1.0 has no RemoteEntryNotFoundError; a remote 404 raises EntryNotFoundError")
     assert "RemoteEntryNotFoundError" in xf._DETERMINISTIC_ERROR_NAMES
     with pytest.raises(errors.EntryNotFoundError) as info:
         xf._raise_child_error(
