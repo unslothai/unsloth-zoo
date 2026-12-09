@@ -81,6 +81,16 @@ def test_models_without_linear_attention_keep_their_reserve(monkeypatch):
         assert bs.linear_attention_reserve_bytes(cfg, 4096) == 0
     monkeypatch.setattr(bs, "_fla_available", lambda: True)
     new = [_reserve(cfg, extra_bytes = 123 << 20) for cfg in configs]
-    monkeypatch.setattr(bs, "linear_attention_reserve_bytes", lambda text, tokens: 0)
+    monkeypatch.setattr(bs, "_linear_attention_bytes", lambda text, seq_len, batch_size: (0, 0))
     old = [_reserve(cfg, extra_bytes = 123 << 20) for cfg in configs]
     assert new == old
+
+
+def test_chunks_are_per_sequence_and_kernel_memory_skips_fragmentation(monkeypatch):
+    monkeypatch.setattr(bs, "_fla_available", lambda: True)
+    cfg = _qwen4_like()
+    state = 32 * 128 * 128 * 2 * 2
+    assert bs.linear_attention_reserve_bytes(cfg, 65, 4) == GIB + 4 * 2 * state
+    full = _reserve(_qwen4_like(layer_types = ["full_attention"] * 40), seq_len = 64, batch = 1, fragmentation = 1 / 16)
+    lin = _reserve(cfg, seq_len = 64, batch = 1, fragmentation = 1 / 16)
+    assert abs(lin - full - GIB - state * 17 / 16) <= 1

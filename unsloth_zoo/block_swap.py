@@ -3685,8 +3685,10 @@ def estimate_training_reserve_bytes(config, seq_len, batch_size = 1, extra_bytes
         head_dim = max(int(head_dim), int(_config_get(text, "global_head_dim") or 0))
         activations += tokens * int(heads) * int(head_dim) * _FLASH_BACKWARD_BYTES_PER_QUERY_CHANNEL
     logits = min(tokens, int(logit_rows)) * int(vocab) * 4
-    base = max(activations, logits) + int(extra_bytes) + linear_attention_reserve_bytes(text, tokens)
-    return int(base + base * fragmentation + int(safety_bytes))
+    # fla's kernel memory sits outside torch's allocator: no fragmentation on it.
+    kernel, states = _linear_attention_bytes(text, seq_len, batch_size)
+    base = max(activations, logits) + int(extra_bytes) + states
+    return int(base + base * fragmentation + int(safety_bytes) + kernel)
 
 
 # fla's Triton kernels take card memory outside torch's allocator on their first step (spilled registers, autotune
@@ -3703,22 +3705,26 @@ def _fla_available():
         return False
 
 
-def linear_attention_reserve_bytes(text, tokens):
-    """Card bytes a gated delta rule `linear_attention` layer needs beyond the activations: one layer's chunked
-    [key, value] states plus their gradients (fla: bf16 plus its kernel memory; transformers' torch fallback: fp32).
-    0 without `linear_attention` layers."""
+def _linear_attention_bytes(text, seq_len, batch_size = 1):
+    """(kernel, states) bytes of a gated delta rule `linear_attention` layer beyond the activations: fla's own memory,
+    and one layer's per-sequence chunked [key, value] states plus their gradients (fla: bf16; transformers' torch
+    fallback: fp32). (0, 0) without `linear_attention` layers."""
     types = _config_get(text, "layer_types") or ()
     if isinstance(types, str) or not any(str(t) == "linear_attention" for t in types):
-        return 0
+        return 0, 0
     heads = _config_get(text, "linear_num_value_heads") or 0
     key_dim = _config_get(text, "linear_key_head_dim") or 0
     value_dim = _config_get(text, "linear_value_head_dim") or 0
     if not (heads and key_dim and value_dim):
-        return 0
+        return 0, 0
     fla = _fla_available()
-    chunks = -(-max(1, int(tokens)) // _LINEAR_ATTENTION_CHUNK)
+    chunks = max(1, int(batch_size)) * -(-max(1, int(seq_len)) // _LINEAR_ATTENTION_CHUNK)
     states = chunks * int(heads) * int(key_dim) * int(value_dim) * (2 if fla else 4) * 2
-    return (_LINEAR_ATTENTION_KERNEL_BYTES if fla else 0) + states
+    return (_LINEAR_ATTENTION_KERNEL_BYTES if fla else 0), states
+
+
+def linear_attention_reserve_bytes(text, seq_len, batch_size = 1):
+    return sum(_linear_attention_bytes(text, seq_len, batch_size))
 
 
 def lora_param_count(layers, r = 16, expert_stacks = True):
