@@ -407,3 +407,31 @@ def test_small_head_shared_schedule_capabilities(major, heads, expected, monkeyp
     query = torch.zeros(1, heads, 2, 512, dtype = torch.bfloat16)
     sparse = torch.zeros(1, 1, 2, 512, dtype = torch.bfloat16)
     assert can_use_shared_kv_schedule(query, sparse, None, 0) is expected
+
+
+def test_compile_only_ignores_and_keeps_an_earlier_device_cache():
+    # On a CUDA host a real launch can fill a kernel's device-0 cache before compile_only runs (the
+    # int64_offsets tests sort first). compile_only must compile for its fake target anyway and
+    # hand the earlier cache back untouched. An sm80 compile_only stands in for the real launch.
+    import triton.language as tl
+
+    @triton.jit
+    def store_ones(x_ptr, BLOCK: tl.constexpr):
+        tl.store(x_ptr + tl.arange(0, BLOCK), 1.0)
+
+    x = torch.zeros(128)
+    with address_width.compile_only(capability = 80):
+        store_ones[(1,)](x, BLOCK = 128)
+        earlier = store_ones.device_caches[0]
+    assert earlier[2].arch == 80
+    kernels_before = dict(earlier[0])
+    store_ones.device_caches[0] = earlier
+
+    with address_width.compile_only(capability = 100) as compiled:
+        store_ones[(1,)](x, BLOCK = 64)
+        inside = store_ones.device_caches[0]
+        assert inside is not earlier
+        assert inside[2].arch == 100
+    assert compiled["store_ones"]
+    assert store_ones.device_caches[0] is earlier
+    assert dict(earlier[0]) == kernels_before

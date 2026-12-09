@@ -370,6 +370,10 @@ def compile_only(capability = 100, shared_memory = 232448):
     def run(self, *args, grid, warmup, **kwargs):
         if self not in device_caches and hasattr(self, "device_caches"):
             device_caches[self] = dict(self.device_caches)
+            # Start from an empty cache so the binder is rebuilt for the fake target: a device-0 entry
+            # left by an earlier real launch would compile for the real GPU and its kernel dicts would
+            # pick up this block's specializations.
+            self.device_caches.clear()
         launch_grid = grid(dict(zip(self.arg_names, args), **kwargs)) if callable(grid) else grid
         grids.append((self.fn.__name__, tuple(launch_grid) + (1,) * (3 - len(launch_grid))))
         kernel = real_run(self, *args, grid = grid, warmup = True, **kwargs)
@@ -400,6 +404,7 @@ def compile_only(capability = 100, shared_memory = 232448):
         def tuner_run(self, grid, args):
             if self not in winners:
                 winners[self] = dict(self._winners)
+                self._winners.clear()
             return real_tuner_run(self, grid, args)
 
         patches.append((TritonTuner, "_run", tuner_run))
