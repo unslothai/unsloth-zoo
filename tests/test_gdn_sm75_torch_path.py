@@ -166,6 +166,42 @@ def test_packed_rows_compile_fullgraph_across_document_counts():
     assert counters["stats"]["unique_graphs"] <= 2
 
 
+@pytest.mark.parametrize("packed", [False, True])
+def test_inductor_backward_column_slices_across_lengths(packed):
+    """float16 q / k / v as column slices of one fused [B, T, D] activation (the conv output, as transformers splits
+    it), compiled by Inductor with dynamic lengths. A preserve-format float32 copy of such a slice had a fake batch
+    stride the Inductor buffer did not, so the backward was compiled for the first dynamic length's strides and the
+    next length failed its input stride asserts."""
+    torch._dynamo.reset()
+    H, K, V = 2, 16, 16
+    D = 2 * H * K + H * V
+
+    def f(mixed, g, beta, cu):
+        B, T, _ = mixed.shape
+        q, k, v = torch.split(mixed.transpose(1, 2).contiguous().transpose(1, 2), [H * K, H * K, H * V], dim = -1)
+        q, k, v = q.reshape(B, T, H, K), k.reshape(B, T, H, K), v.reshape(B, T, H, V)
+        return G.torch_chunk_gated_delta_rule(q, k, v, g, beta, use_qk_l2norm_in_kernel = True, cu_seqlens = cu)[0]
+
+    cf = torch.compile(f, backend = "inductor", dynamic = True)
+    gen = torch.Generator().manual_seed(0)
+    for T in (128, 192):
+        ins = (
+            torch.randn(1, T, D, generator = gen).half(),
+            -torch.rand(1, T, H, generator = gen),
+            torch.rand(1, T, H, generator = gen).half(),
+        )
+        cu = torch.tensor([0, T // 3, T], dtype = torch.int32) if packed else None
+        a = [x.clone().requires_grad_() for x in ins]
+        b = [x.clone().requires_grad_() for x in ins]
+        o = cf(*a, cu)
+        grads = torch.autograd.grad(o.float().square().sum(), a)
+        o_ref = f(*b, cu)
+        refs = torch.autograd.grad(o_ref.float().square().sum(), b)
+        torch.testing.assert_close(o.float(), o_ref.float(), atol = 2e-3, rtol = 2e-3)
+        for x, y in zip(grads, refs):
+            torch.testing.assert_close(x.float(), y.float(), atol = 2e-3, rtol = 2e-3)
+
+
 def _fake_fla(monkeypatch):
     calls = []
 
