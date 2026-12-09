@@ -640,7 +640,7 @@ def test_non_reentrant_checkpoint_with_backward_only_mode(monkeypatch):
 def test_reciprocal_of_a_non_fp32_cap_matches_eager(up_cap):
     cfg = (sw.ACT_INKLING_SOFTCAP, False, GATE_CAP, up_cap, True)
     x = torch.tensor([[64.0, 2.0 ** -30]], device = "cuda")
-    x = torch.cat([x, _gate_up(torch.float32, rows = 8, inter = 1, device = "cuda")])
+    x = torch.cat([x, _gate_up(torch.float32, rows = 8, inter = 4, device = "cuda")[:, [0, 4]]])
     grad = torch.ones(x.shape[0], 1, device = "cuda")
     assert _bits_equal(sw._launch_fwd(x, *cfg), sw.moe_swiglu_reference(x, *cfg))
     assert _bits_equal(sw._launch_bwd(grad, x, *cfg), sw.moe_swiglu_backward_reference(grad, x, *cfg))
