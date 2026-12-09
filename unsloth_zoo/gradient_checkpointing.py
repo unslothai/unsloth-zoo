@@ -2649,7 +2649,7 @@ class _OffloadedActivation:
     """One saved activation: a host copy (`copied` marks the D2H), or still a device tensor."""
     __slots__ = ("device", "host", "copied", "device_tensor", "ready", "ready_stream", "index", "pinned_bytes",
                  "unpacked", "group", "keepalive", "order", "nbytes", "version", "version_error", "shares",
-                 "shareable", "resident", "__weakref__")
+                 "shareable", "resident", "visited", "__weakref__")
 
     def __init__(self, device, index, order = None):
         self.order         = order
@@ -2670,6 +2670,7 @@ class _OffloadedActivation:
         self.shares        = None  # the record whose host copy this one reads (kept alive with its pinned block)
         self.shareable     = True  # False for a parameter: its host copy is never reused
         self.resident      = False # a parameter kept on the device: ordered like the rest, never copied
+        self.visited       = False # resident: the prefetch a copied one would have had was already queued
 
     def __del__(self):
         try:
@@ -3016,6 +3017,9 @@ class NonReentrantActivationOffloader:
         if order is None: order = self.order
         if index < 0 or index >= len(order): return
         record = order[index]()
+        if record is not None and record.resident:
+            record.visited = True
+            return
         # A checkpoint with several saved inputs unpacks them in order, so index - 1 can be an
         # input of the same checkpoint that was already handed out: reloading it duplicates it.
         if record is None or record.unpacked or record.host is None or record.device_tensor is not None: return
@@ -3060,10 +3064,13 @@ class NonReentrantActivationOffloader:
                 record.group == group and not record.unpacked and index != start
             )):
                 return -1
+            # A resident parameter outside the keep-last window is where a copied one would wait on the host: the
+            # first walk reaching it stops there (its reload would have been the one queued), later ones go past.
+            if record is not None and record.resident and not (
+                record.unpacked or record.visited or self._in_keep_last(record, order)
+            ):
+                break
             if record is None or not (record.unpacked or record.device_tensor is not None): break
-            # A resident parameter is where a copied one would wait on the host (outside the keep-last window):
-            # nothing to reload, and nothing older either, as its reload would have been the one queued.
-            if record.resident and not record.unpacked and not self._in_keep_last(record, order): return -1
             index -= 1
         return index
     pass

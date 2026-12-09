@@ -202,7 +202,7 @@ def test_weight_only_checkpoint_still_prefetches(G):
     assert offloader.stats["prefetched"] == 1
 
 
-def _reload_trace(G, monkeypatch, copy_params):
+def _reload_trace(G, monkeypatch, copy_params, scenario = "weights_after_activation"):
     """Stream mode, keep_last 1, one hooks() context around (activation, weight, weight) checkpoints: when (in
     unpacks done) the activation comes back to the device during backward."""
     monkeypatch.setenv("UNSLOTH_GC_OFFLOAD_PARAMS", "1" if copy_params else "0")
@@ -223,20 +223,35 @@ def _reload_trace(G, monkeypatch, copy_params):
     offloader._device_copy = traced(device_copy, "reload")
     offloader._empty_on_device = traced(empty_on_device, "prefetch")
     offloader.unpack = traced_unpack
-    w1, w2 = torch.nn.Parameter(torch.randn(4, 16)), torch.nn.Parameter(torch.randn(4, 16))
-    x = torch.randn(8, 16, requires_grad = True)
-    with torch.autograd.graph.saved_tensors_hooks(offloader.pack, offloader.unpack):
-        h = ckpt.checkpoint(lambda a: a.sin() * 2, x, use_reentrant = False)
-        r1 = ckpt.checkpoint(lambda w: w.square().sum(), w1, use_reentrant = False)
-        r2 = ckpt.checkpoint(lambda w: w.cos().sum(), w2, use_reentrant = False)
-    (h.sum() + r1 + r2).backward()
+    if scenario == "weights_after_activation":
+        w1, w2 = torch.nn.Parameter(torch.randn(4, 16)), torch.nn.Parameter(torch.randn(4, 16))
+        x = torch.randn(8, 16, requires_grad = True)
+        with torch.autograd.graph.saved_tensors_hooks(offloader.pack, offloader.unpack):
+            h = ckpt.checkpoint(lambda a: a.sin() * 2, x, use_reentrant = False)
+            r1 = ckpt.checkpoint(lambda w: w.square().sum(), w1, use_reentrant = False)
+            r2 = ckpt.checkpoint(lambda w: w.cos().sum(), w2, use_reentrant = False)
+        (h.sum() + r1 + r2).backward()
+    else:
+        # A chunked loss: one hooks() per checkpoint (as vision.py wraps them), each saving (hidden chunk, weight).
+        head = torch.nn.Linear(16, 4, bias = False)
+        hidden = torch.randn(32, 16, requires_grad = True) * 2
+        loss = 0
+        for i in range(0, 32, 8):
+            with offloader.hooks():
+                loss = loss + ckpt.checkpoint(lambda h, w: (h @ w.t()).logsumexp(-1).sum(), hidden[i : i + 8],
+                                              head.weight, use_reentrant = False)
+        loss.backward()
     return events
 
 
-def test_activation_reload_timing_matches_copied_parameters(G, monkeypatch):
-    """A kept weight sits in the order where its copy did: prefetch never jumps over it to reload an activation
-    early (a reload ahead of a later checkpoint's recompute can push that recompute out of memory)."""
-    assert _reload_trace(G, monkeypatch, False) == _reload_trace(G, monkeypatch, True)
+@pytest.mark.parametrize("scenario", ["weights_after_activation", "chunked_loss"])
+def test_activation_reload_timing_matches_copied_parameters(G, monkeypatch, scenario):
+    """A kept weight sits in the order where its copy did, so activations reload when they did then: never early
+    (a reload ahead of a later checkpoint's recompute can push it out of memory), never late (a chunked loss's
+    chunks still prefetch instead of reloading on the compute stream right before use)."""
+    kept, copied = _reload_trace(G, monkeypatch, False, scenario), _reload_trace(G, monkeypatch, True, scenario)
+    assert kept == copied
+    if scenario == "chunked_loss": assert sum(kind == "prefetch" for kind, _ in kept) == 3
 
 
 def test_live_kept_parameter_keeps_its_forward(G):
