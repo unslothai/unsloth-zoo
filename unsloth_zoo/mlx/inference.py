@@ -15706,10 +15706,14 @@ def _tree_rows_exact(language_model):
 
 def tree_verify_matches(engine, width = 4) -> bool:
     """Whether, on `engine`'s live caches, a chain-shaped tree verifies as the chain does and a forked tree's rows as their
-    paths' chains do: bit for bit under `row_invariant_attention`, else by each row's argmax. Every verify here is undone."""
+    paths' chains do: bit for bit under `row_invariant_attention`, else by each row's argmax. Fast Verify's kernels may
+    round a row by its place in the block, so there a forked tree's rows are checked on the tree kernels alone, bit for
+    bit: its spine as a chain-shaped tree's, and each path's rows unchanged by new tokens off that path. Every verify here
+    is undone."""
     pending = engine._rows[0].pending
     tokens = [pending, *((pending + i) % 1000 for i in range(1, width))]
     exact = _tree_rows_exact(engine.lm)
+    lanes = not exact and bool(getattr(engine.lm, "_unsloth_lane_verify_scopes", 0)) and not engine.lm.training
 
     def verify(rows, block = None):
         with mx.stream(engine._stream), tree_verify(block) if block is not None else nullcontext():
@@ -15723,7 +15727,7 @@ def tree_verify_matches(engine, width = 4) -> bool:
     def same(x, y):
         if x.shape != y.shape or x.dtype != y.dtype:
             return False
-        if exact:
+        if exact or lanes:
             return mx.array_equal(x.view(mx.uint8), y.view(mx.uint8)).item()
         return mx.array_equal(mx.argmax(x, axis = -1), mx.argmax(y, axis = -1)).item()
     rows, path = _gdn_chain_path(width)
@@ -15734,6 +15738,20 @@ def tree_verify_matches(engine, width = 4) -> bool:
     forked = TreeBlock(mx.array([len(p) - 1 for p in paths], mx.int32), mx.array([p + [0] * (width - len(p)) for p in paths], mx.int32),
                        mx.where(rows == 0, 0, none), mx.where(rows == split, 0, none))
     try:
+        if lanes:
+            spine, branch = mx.array(paths[split - 1]), mx.array(paths[-1])
+            off = lambda kept: [t if i in kept else (t + 1) % 1000 for i, t in enumerate(tokens)]
+
+            def blocks():
+                return (verify(tokens, chain), verify(tokens, forked), verify(off(paths[split - 1]), forked),
+                        verify(off(paths[-1]), forked))
+            verify(tokens)   # settles the fused block a tree's rows take
+            work = first_use_work()
+            chained, tree, on_spine, on_branch = blocks()
+            if first_use_work() != work:
+                chained, tree, on_spine, on_branch = blocks()
+            return (same(tree[:split], chained[:split]) and same(tree[spine], on_spine[spine])
+                    and same(tree[branch], on_branch[branch]))
         work = first_use_work()
         straight = verify(tokens)
         if first_use_work() != work:

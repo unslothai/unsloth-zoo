@@ -3102,6 +3102,14 @@ def test_qwen4_tree_rows_verify_and_commit_as_their_paths_chains(qwen4, monkeypa
         engine = S.SpeculativeEngine(model, _rounds_only())
         engine.add(S.EngineRow(cache = _clone(cache), pending = ids[0][30], prompt = ids[0][:30]))
         monkeypatch.setattr(inference, "_PLE_HASH_VERDICTS", {})
+        # Fast Verify's admission compares trees with trees alone; without its lanes, straight chains are the reference.
+        with monkeypatch.context() as patch:
+            verify = engine._verify
+            patch.setattr(engine, "_verify", lambda inputs: (lambda out: out if getattr(inference._VERIFY_STATE, "tree", None) is not None
+                                                             else (-out[0], *out[1:]))(verify(inputs)))
+            assert not inference._tree_rows_exact(lm) and inference.tree_verify_matches(engine, 8)
+            patch.setattr(lm, "_unsloth_lane_verify_scopes", 0)
+            assert not inference.tree_verify_matches(engine, 8)
         for width, parents in QWEN4_TREES.items():
             assert inference.tree_verify_matches(engine, width), width
             (block, paths), tokens = _tree_block(parents), [*ids[1][:width]]
