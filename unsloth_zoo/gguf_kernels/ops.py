@@ -809,7 +809,7 @@ def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b):
         if e1 - e0 == len(chunk):
             blocks = packed[e0:e1]
         else:
-            blocks = packed.index_select(0, torch.tensor([e for e, _, _ in chunk], device = packed.device))
+            blocks = packed.index_select(0, _expert_index([e for e, _, _ in chunk], packed.device))
         w = _dequantize_impl(blocks, ggml_type, (len(chunk), N, K), x.dtype)
         if not _chunk_grouped_mm(x, w, chunk, trans_b, out) and not _chunk_expert_mm(x, w, chunk, trans_b, out):
             for i, (_, start, end) in enumerate(chunk):
@@ -822,6 +822,17 @@ def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b):
 
 
 _GROUPED_TORCH_MM_FAILED = set()
+
+
+def _expert_index(experts, device):
+    """Device index of a chunk's routed experts (a chunk skips the empty ones, so in training nearly every chunk needs
+    one). From pinned memory with a non-blocking copy, so the host does not wait for the stream to drain: a pageable
+    upload synchronizes, and at 4-5 chunks per grouped call that was about 4.3K stream syncs per Qwen4-35B-A3B T4
+    training step, each one stopping the host from queueing ahead of the GPU. The caching host allocator keeps the
+    pinned block until the copy has run. UNSLOTH_GGUF_GROUPED_ASYNC_INDEX=0 restores the pageable upload."""
+    if device.type == "cuda" and _env_on("UNSLOTH_GGUF_GROUPED_ASYNC_INDEX"):
+        return torch.tensor(experts, dtype = torch.int64, pin_memory = True).to(device, non_blocking = True)
+    return torch.tensor(experts, dtype = torch.int64, device = device)
 
 
 def _grouped_mm_out_on(device):
