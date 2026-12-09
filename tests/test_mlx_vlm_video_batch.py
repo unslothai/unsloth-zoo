@@ -121,6 +121,21 @@ def test_video_part_payload_decodes_through_fetch_video(monkeypatch):
     assert calls and calls[0][0] == {"type": "video", "video": "clips/a.mp4"}
 
 
+def test_a_missing_clip_file_names_its_path(monkeypatch, tmp_path):
+    import unsloth_zoo.vision_utils as vu
+
+    def unreadable(info, **kwargs):
+        raise ValueError("nframes should in interval [2, 0], but got 0.")
+
+    monkeypatch.setattr(vu, "fetch_video", unreadable)
+    with pytest.raises(FileNotFoundError, match = "video file not found: .*gone.mp4"):
+        _extract_vlm_media({}, _video_messages(f"file://{tmp_path}/gone.mp4"), None)
+    (tmp_path / "broken.mp4").write_bytes(b"")  # an existing file, or a refused source, keeps the reader's own error
+    for source in (str(tmp_path / "broken.mp4"), "concat:a.mp4|b.mp4", "file://host/share/gone.mp4"):
+        with pytest.raises(ValueError, match = "nframes"):
+            _extract_vlm_media({}, _video_messages(source), None)
+
+
 def test_top_level_videos_column_and_bare_placeholder(monkeypatch):
     import unsloth_zoo.vision_utils as vu
 

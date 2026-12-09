@@ -7385,6 +7385,20 @@ def _video_element_dict(video):
     return {"video": video}
 
 
+def _missing_local_video(element):
+    """The local path of a clip whose file does not exist, as CUDA's missing-video check resolves it."""
+    from unsloth_zoo.vision_utils import _ffmpeg_protocol, _is_network_share, resolve_file_uri_to_path
+
+    path = element.get("video")
+    if not isinstance(path, str) or _ffmpeg_protocol(path) not in ("", "file"):
+        return None
+    local = resolve_file_uri_to_path(path)
+    # A file: URL naming a host, or a share, keeps the reader's own refusal.
+    if not local or local.startswith("file:") or _is_network_share(local):
+        return None
+    return local if not os.path.isfile(local) else None
+
+
 def _vlm_size_factor(processor):
     """CUDA's frame resize factor, patch_size * 2; None keeps fetch_video's default."""
     for name in ("video_processor", "image_processor"):
@@ -7535,10 +7549,20 @@ def _extract_vlm_media(
                 if video.fps is not None:
                     sampled_fps.append(float(video.fps))
             elif isinstance(video, (str, bytes, dict)):
-                frames, fps = fetch_video(
-                    _video_element_dict(video), return_video_sample_fps=True,
-                    **({"image_factor": size_factor} if size_factor is not None else {}),
-                )
+                element = _video_element_dict(video)
+                try:
+                    frames, fps = fetch_video(
+                        element, return_video_sample_fps=True,
+                        **({"image_factor": size_factor} if size_factor is not None else {}),
+                    )
+                except Exception as error:
+                    # A missing file decodes as zero frames and fails with an unrelated frame-count error.
+                    missing = _missing_local_video(element)
+                    if missing is None:
+                        raise
+                    raise FileNotFoundError(
+                        f"Unsloth MLX: video file not found: {missing}. Check the video paths in your dataset."
+                    ) from error
                 decoded.append(frames)
                 sampled_fps.append(fps)
             else:
