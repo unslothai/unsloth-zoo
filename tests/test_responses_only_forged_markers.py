@@ -322,3 +322,20 @@ def test_lone_escape_typed_in_tool_result_keeps_answer():
         "<tool_response|>FINAL<turn|>\n"
     )
     assert _trained(GEMMA4_ESC, text) == "CALL<|tool_response>FINAL<turn|>"
+
+
+def test_lone_escape_does_not_pair_with_a_later_message():
+    text = (
+        "<|turn>user\nQ<turn|>\n<|turn>model\nCALL<|tool_response>response:f{value:<|\"|>a <|\"|> b<|\"|>}"
+        "<tool_response|>FIRST<turn|>\n<|turn>user\nsee <|\"|> and <tool_response|><turn|>\n"
+        "<|turn>model\nSECOND<turn|>\n"
+    )
+    assert _trained(GEMMA4_ESC, text) == "CALL<|tool_response>FIRST<turn|>SECOND<turn|>"
+
+
+def test_tool_opener_quoted_inside_a_result():
+    text = (
+        "<|turn>user\nQ<turn|>\n<|turn>model\nCALL<|tool_response>response:f{value:<|\"|>first <|tool_response> "
+        "X <turn|> Y<|\"|>}<tool_response|>FINAL<turn|>\n"
+    )
+    assert _trained(GEMMA4_ESC, text) == "CALL<|tool_response>FINAL<turn|>"

@@ -1168,12 +1168,22 @@ def train_on_responses_only(
     def _tool_close(row, start, limit, closer):
         if tool_escape_id is None or tool_escape_id not in row[start + 1 : limit]:
             return row.index(closer, start + 1, limit)
+        # The real closer follows the result's "}"; with unbalanced escapes (one typed in the result)
+        # that is what still finds it.
         inside = False
         for i in range(start + 1, limit):
             if row[i] == tool_escape_id: inside = not inside
-            elif row[i] == closer and not inside: return i
-        # Unbalanced escapes (one typed in the result): the first closer, as without escapes.
+            elif row[i] == closer and (not inside or _tool_after_brace(row[i - 1])): return i
         return row.index(closer, start + 1, limit)
+
+    tool_brace = {}
+    def _tool_after_brace(token):
+        brace = tool_brace.get(token)
+        if brace is None:
+            try: brace = tokenizer.decode([token]).rstrip().endswith("}")
+            except Exception: brace = False
+            tool_brace[token] = brace
+        return brace
     forged_stop_ids = frozenset(inner_stop_ids) | frozenset(forged_openers)
     forged_blank = {}
     forged_pad_id = getattr(tokenizer, "pad_token_id", None)
@@ -1213,8 +1223,12 @@ def train_on_responses_only(
                 k -= 1
         for opener, closer in forged_tool_pairs:
             if opener not in row: continue
-            starts = [i for i, t in enumerate(row) if t == opener]
-            for start, limit in zip(starts, starts[1:] + [len(row)]):
+            # One result after another: an opener quoted inside a result does not start a new one.
+            n_row, pos = len(row), 0
+            while True:
+                try: start = row.index(opener, pos)
+                except ValueError: break
+                pos, limit = start + 1, n_row
                 k = start + 1
                 while k < limit and row[k] not in forged_anchor_ids and _forged_is_blank(row[k]): k += 1
                 # A turn right after the opener: the call went unanswered (results start "response:").
@@ -1226,6 +1240,7 @@ def train_on_responses_only(
                 try: end = _tool_close(row, start, limit, closer)
                 except ValueError: continue
                 forged.update(i for i in range(start + 1, end) if row[i] in forged_stop_ids)
+                pos = end + 1
         return forged
 
     torch_Tensor = torch.Tensor
