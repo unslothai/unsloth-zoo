@@ -61,7 +61,7 @@ def _load(model_type):
         pytest.skip(reason = "transformers 5.3 - 5.5.4 give a video one temporal position; patch stays off")
     config = next(getattr(configuration, n) for n in config_names if hasattr(configuration, n))()
     stub = model_class.__new__(model_class)
-    object.__setattr__(stub, "config", config)  # no nn.Module init: get_rope_index only reads config
+    object.__setattr__(stub, "config", config)
     return model_class, stub, config
 
 
@@ -137,7 +137,6 @@ def test_text_after_video_starts_after_video(model_type, video):
     video = position_ids[:, types.index(2):first_text]
     assert int(position_ids[0, first_text]) == int(video.max()) + 1
     _assert_blocks_follow(position_ids, types)
-    # Generation continues from rope_deltas: the next token must follow the last prompt token.
     assert int(deltas[0, 0]) + len(types) == int(position_ids[:, -1].max()) + 1
 
 

@@ -14,9 +14,8 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-# transformers 5.3 - 5.26 advance past a vision block by max(h, w) // merge, so text after a multi-frame video
-# overlaps its positions. Restore the <= 5.0 advance (max position + 1), except in 5.3 - 5.5.4, where frames
-# share one temporal position and the stock advance must stay (Qwen2.5-VL images would move).
+# transformers 5.3 - 5.26 advance past a vision block by max(h, w) // merge, overlapping text after a multi-frame video.
+# Restore the <= 5.0 advance, except 5.3 - 5.5.4 (frames share one temporal position; Qwen2.5-VL images would move).
 
 import inspect
 import linecache
@@ -80,7 +79,6 @@ def _patch_class(module, class_name):
     model_class = getattr(module, class_name, None)
     if model_class is None:
         return
-    # Only the class that defines it; subclasses inherit the fixed function.
     original = model_class.__dict__.get("get_rope_index")
     if original is None:
         return
