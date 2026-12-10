@@ -259,3 +259,47 @@ def test_host_auto_encode_skips_promoted_layers(monkeypatch):
     got, _ = _train(layers, sw)
     _equal(ref, got)
     sw.remove()
+
+
+@_gpu
+def test_reversible_promotion_goes_back_to_disk_bitwise(monkeypatch):
+    """Generation borrows spare card memory for disk layers; demote_vram_promotions puts them back on the disk tier
+    (card memory freed, reads back to the unpromoted count), and training stays bitwise equal throughout."""
+    base = _stack()
+    want = _frozen(base)
+    ref, _ = _train(copy.deepcopy(base), _NoSwap())
+    layers, sw = _disk_swap(base, monkeypatch)
+    per = _per(base)
+    before = torch.cuda.memory_allocated()
+    assert sw.promote_disk_to_vram({"cuda": 3 * per + per // 2}, reversible = True) == (3, 3 * per)
+    assert sw.stats()["disk_layers"] == 3 and sum(b.in_vram() for b in sw.blocks) == 3
+    assert torch.cuda.memory_allocated() - before >= 3 * per
+    got, reads = _train(layers, sw)
+    _equal(ref, got)
+    assert sw.demote_vram_promotions() == (3, 3 * per)
+    assert sw.demote_vram_promotions() == (0, 0)
+    st = sw.stats()
+    assert st["disk_layers"] == 6 and st["disk_vram_promoted"] == 0 and not any(b.in_vram() for b in sw.blocks)
+    torch.cuda.synchronize()
+    assert torch.cuda.memory_allocated() - before < per
+    got2, reads2 = _train(layers, sw)
+    _equal(ref, got2)
+    # Back on disk: every layer is read again, as an unpromoted swap reads it.
+    layers3, sw3 = _disk_swap(base, monkeypatch)
+    _, reads3 = _train(layers3, sw3)
+    assert reads2[-1] == reads3[-1] and reads[-1] < reads2[-1], (reads, reads2, reads3)
+    sw3.remove()
+    _check_readback(base, layers, sw, want)
+
+
+@_gpu
+def test_a_permanent_promotion_is_not_demoted(monkeypatch):
+    """The trainer's own promotion (training-sized headroom) stays: only generation's reversible one goes back."""
+    base = _stack()
+    layers, sw = _disk_swap(base, monkeypatch)
+    per = _per(base)
+    assert sw.promote_disk_to_vram({"cuda": 2 * per + per // 2}) == (2, 2 * per)
+    assert sw.promote_disk_to_vram({"cuda": 2 * per + per // 2}, reversible = True) == (2, 2 * per)
+    assert sw.demote_vram_promotions() == (2, 2 * per)
+    assert sw.stats()["disk_layers"] == 4 and sum(b.in_vram() for b in sw.blocks) == 2
+    sw.remove()
