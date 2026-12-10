@@ -41,6 +41,13 @@ aten = torch.ops.aten
 
 # Engagement counters, for tests and A/B runs.
 FLASH_SINK_STATS = {"dense": 0, "varlen": 0, "fallback": 0}
+# Why a call stayed on flex (cheap: one dict increment per layer call that does not engage).
+FLASH_SINK_SKIPS = {}
+
+
+def _skip(reason):
+    FLASH_SINK_SKIPS[reason] = FLASH_SINK_SKIPS.get(reason, 0) + 1
+    return None
 
 
 def _flash_ops_have_window():
@@ -214,14 +221,16 @@ def flash_attention_with_sink_or_none(self_attn, query, key, value, attention_ma
     """Training sink attention for (B, H, S, D) query / key / value from a causal LM layer with `sinks`; returns
     (B, S, H, D) like flex_attention_with_sink, or None when the flex path must be used."""
     bsz, n_heads, q_len, head_dim = query.shape
-    if key.shape[-2] != q_len or not flash_sink_attention_available(query, head_dim, dropout):
-        return None
+    if key.shape[-2] != q_len:
+        return _skip("kv_len")
+    if not flash_sink_attention_available(query, head_dim, dropout):
+        return _skip(f"unavailable:{query.dtype}:{query.device.type}:{head_dim}:{dropout}")
     sinks = self_attn.sinks
     scale = getattr(self_attn, "scaling", None) or getattr(self_attn, "scale", None)
     sliding_window = getattr(self_attn, "sliding_window", None)
     if type(sliding_window) is int and 0 < sliding_window < q_len and _env_mode() == "auto" \
         and _auto_policy(query.device) == "full":
-        return None
+        return _skip("window")
     layout = None
     if attention_mask is not None:
         if not isinstance(attention_mask, torch.Tensor):
