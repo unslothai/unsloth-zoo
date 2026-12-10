@@ -2953,7 +2953,7 @@ class NonReentrantActivationOffloader:
             nbytes = x.numel()
         if PINNED_MEMORY_AVAILABLE and not _pinned_memory_disabled():
             with _PINNED_LOCK:  # held through allocation: no double-spent headroom
-                if _reserve_pinned(nbytes) and self._to_pinned(record, x, nbytes):
+                if _reserve_pinned(nbytes) and self._to_pinned(record, x, nbytes, fresh = record.fp8 is not None):
                     self._remember_host_copy(record, key, x)
                     return
         record.host = self._host_copy(x, non_blocking = False)
@@ -3006,8 +3006,9 @@ class NonReentrantActivationOffloader:
         stats["offloaded_bytes"] += nbytes
     pass
 
-    def _to_pinned(self, record, x, nbytes):
-        """Non_blocking D2H into a pinned block already reserved; False (released) if pinning failed."""
+    def _to_pinned(self, record, x, nbytes, fresh = False):
+        """Non_blocking D2H into a pinned block already reserved; False (released) if pinning failed. fresh: x is
+        a tensor only this record holds (fp8 codes), so no caller can write it and the snapshot is skipped."""
         device_index = x.device.index
         if self.max_inflight == 0:
             try:
@@ -3027,7 +3028,7 @@ class NonReentrantActivationOffloader:
         compute = self._current_stream(device_index)
         self._retire(inflight, compute, self.max_inflight - 1)
         side = self._stream(self.d2h_streams, device_index)
-        if self.snapshot:
+        if self.snapshot and not fresh:
             # The side-stream copy runs whenever the copy engine gets to it, while the compute stream goes on: a
             # write the caller makes to x's storage after this pack (a reused residual buffer) would reach the host
             # copy. Snapshot x on the compute stream, in stream order like the compute-stream copy.

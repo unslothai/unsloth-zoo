@@ -167,3 +167,14 @@ def test_cuda_side_stream_copy_with_busy_copy_engine(G, monkeypatch):
     base = run(0)
     for _ in range(3):
         assert all(torch.equal(a, b) for a, b in zip(base, run(2)))
+
+
+def test_fresh_source_is_not_snapshot(G):
+    # fp8 codes are a tensor only the record holds: no caller can write them, so they are copied as is.
+    off = _offloader(G, inflight = 2)
+    seen = []
+    off._host_copy = lambda x, non_blocking = True: seen.append(x) or torch.empty_like(x)
+    x = torch.arange(4.0)
+    for fresh in (True, False):
+        assert off._to_pinned(G._OffloadedActivation(x.device, 0), x, 16, fresh = fresh)
+    assert seen[0] is x and seen[1] is not x and torch.equal(seen[1], x)
