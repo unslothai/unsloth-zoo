@@ -286,7 +286,7 @@ def test_old_triton_blackwell_guard(cap, old_triton, want, fresh, monkeypatch):
 def test_shared_grouped_gemm_probe_old_triton_blackwell(cap, version, want_probe, monkeypatch):
     from unsloth_zoo.temporary_patches import moe_grouped_fp16 as mg
     if mg.triton is None:
-        pytest.skip(reason = "needs Triton")
+        pytest.skip(reason = "Triton is not installed, so there is no shared grouped GEMM to probe")
     monkeypatch.setattr(mg, "_GENERIC_SELF_CHECKED", {})
     monkeypatch.setattr(mg, "_GENERIC_DISABLED_REASON", None)
     monkeypatch.setattr(mg.triton, "__version__", version)
@@ -368,6 +368,12 @@ def test_device_chunks_sparse_routing_vs_fp64(transpose_b, counts_l, fresh, monk
     seen = []
     real = gguf_ops._grouped_device_chunks
     monkeypatch.setattr(gguf_ops, "_grouped_device_chunks", lambda *a, **k: seen.append(1) or real(*a, **k))
+    # NaN-poisoned windows: a grouped GEMM reading a skipped expert's slice would put NaN into the output.
+    window = gguf_ops._dequant_window
+    def poisoned(packed, ggml_type, shape, dtype, counts, e0, out = None):
+        out = torch.full(shape, float("nan"), dtype = dtype, device = packed.device)
+        return window(packed, ggml_type, shape, dtype, counts, e0, out = out)
+    monkeypatch.setattr(gguf_ops, "_dequant_window", poisoned)
     y = gguf_grouped_mm(x, packed, T.Q4_K, shape, counts, transpose_b = transpose_b)
     assert seen
     ref = _oracle(x, w, counts, transpose_b)
