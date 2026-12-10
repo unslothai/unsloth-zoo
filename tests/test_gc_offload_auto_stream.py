@@ -14,8 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""One CUDA GPU, no knob set: the offloader moves to side-stream copies with prefetched reloads at its first offload
-when free VRAM covers what they keep on the device, and copies on the compute stream otherwise."""
 import contextlib
 
 import pytest
@@ -89,7 +87,7 @@ def _restore_free(G):
 
 def test_ample_free_memory_moves_to_side_streams_with_prefetch(G):
     off = _offloader(G, free_bytes = 64 << 30)
-    assert off._auto_stream and not off.stream_mode and off.max_inflight == 0   # nothing decided before an offload
+    assert off._auto_stream and not off.stream_mode and off.max_inflight == 0
     grads = _train(off)
     assert off.stream_mode and off.max_inflight == G.GC_AUTO_STREAM_INFLIGHT
     assert off.stats["auto_stream"] == 1 and off.stats["prefetched"] > 0
@@ -98,7 +96,7 @@ def test_ample_free_memory_moves_to_side_streams_with_prefetch(G):
 
 
 def test_tight_free_memory_keeps_compute_stream_copies(G):
-    off = _offloader(G, free_bytes = 64 << 20)   # under GC_AUTO_STREAM_MIN_FREE
+    off = _offloader(G, free_bytes = 64 << 20)
     _train(off)
     assert not off.stream_mode and off.max_inflight == 0
     assert off.stats["auto_stream_declined"] == 1 and off.stats["prefetched"] == 0
@@ -124,7 +122,6 @@ def test_distributed_rocm_and_explicit_mode_are_not_auto(G, monkeypatch):
 
 
 def test_decided_on_the_first_offloaded_input_not_a_kept_one(G, monkeypatch):
-    # A small kept input first: its size must not size the decision for the large offloaded one after it.
     monkeypatch.setenv("UNSLOTH_GC_OFFLOAD_MIN_BYTES", "1024")
     off = _offloader(G, free_bytes = 2 << 30)   # over GC_AUTO_STREAM_MIN_FREE, under 4 x 4 x the large input
     small, large = torch.randn(4, requires_grad = True), torch.randn(1024, 1024, 64, requires_grad = True)

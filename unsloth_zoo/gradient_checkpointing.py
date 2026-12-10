@@ -102,8 +102,6 @@ def _keep_on_device_indices():
 
 _WARNED_KEEP_ON_DEVICE = False
 _WARNED_KEEP_LOW_MEMORY = False
-# One CUDA GPU by default: side-stream offload copies with prefetched reloads when free VRAM is at least
-# GC_AUTO_STREAM_FACTOR times what they keep on the device, and never under GC_AUTO_STREAM_MIN_FREE.
 GC_AUTO_STREAM_INFLIGHT = 2
 GC_AUTO_STREAM_FACTOR = 4
 GC_AUTO_STREAM_MIN_FREE = 1024 * 1024 * 1024
@@ -2858,8 +2856,6 @@ class NonReentrantActivationOffloader:
     """
     def __init__(self, stream_mode = None):
         backend = os.environ.get("UNSLOTH_GC_OFFLOAD_BACKEND", "").strip().lower()
-        # One CUDA GPU with neither knob set: side-stream copies plus prefetch, chosen at the first offload when free
-        # VRAM covers the few extra inputs they keep (_decide_auto_stream). Distributed keeps its own default below.
         self._auto_stream = (
             stream_mode is None and backend in ("", "auto") and "UNSLOTH_GC_MAX_INFLIGHT_COPIES" not in os.environ
             and DEVICE_TYPE == "cuda" and not is_hip() and not is_distributed()
@@ -3151,7 +3147,7 @@ class NonReentrantActivationOffloader:
             return x.device, x.to("cpu", non_blocking = True)
         nbytes = x.numel() * x.element_size()
         reason = self._keep_reason(x, nbytes)
-        # Sized on the first input that goes to the host: a kept one (small, expanded, a weight) says nothing about it.
+        # Sized on the first streamable offloaded input: a kept one (small, expanded, a weight) says nothing about it.
         if self._auto_stream and reason is None and self._streamable(x):
             self._decide_auto_stream(x.device.index, nbytes)
         # A parameter kept on the device still gets the record a copied one did, so keep-last eviction, prefetch,
@@ -3192,9 +3188,7 @@ class NonReentrantActivationOffloader:
     pass
 
     def _decide_auto_stream(self, device_index, nbytes):
-        """Once, at the first offloaded input: copy on side streams and prefetch the reloads (up to max_inflight snapshots,
-        one prefetched and keep_last kept inputs on the device) when free VRAM covers them with room to spare;
-        otherwise copy on the compute stream as before. UNSLOTH_GC_OFFLOAD_BACKEND=unsloth keeps the old default."""
+        """Side-stream copies with prefetch if free VRAM has headroom for what they keep, else compute-stream copies."""
         self._auto_stream = False
         try:
             free, _ = _device_free_bytes(device_index)
