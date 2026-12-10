@@ -3254,9 +3254,7 @@ def _try_grouped_bnb4bit(self, hidden_states, router_indices, routing_weights,
 
 
 def _bnb4bit_training_out(out, hidden_states):
-    """4-bit experts accumulate in float32. fp16 training keeps that float32 residual stream (overflow); a bf16 stream
-    takes the output back in bf16, as the bf16 and MXFP4 expert paths do, so attention / MLP stay in bf16.
-    UNSLOTH_GPT_OSS_BNB_FP32_RESIDUAL=1 keeps the float32 stream for bf16 too."""
+    """bf16 streams return bf16 so attention/MLP stay bf16; fp16 keeps float32 to avoid overflow."""
     if hidden_states.dtype == torch.bfloat16 and os.environ.get("UNSLOTH_GPT_OSS_BNB_FP32_RESIDUAL", "0") != "1":
         return out.to(torch.bfloat16)
     return out

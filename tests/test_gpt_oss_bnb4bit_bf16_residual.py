@@ -14,8 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""bnb 4-bit gpt-oss training: the experts' float32 output goes back to a bf16 residual stream (fp16 keeps float32)."""
-
 import inspect
 
 import torch
@@ -27,7 +25,6 @@ def test_training_output_dtype(monkeypatch):
     out = torch.randn(2, 3, 8, dtype = torch.float32)
     monkeypatch.delenv("UNSLOTH_GPT_OSS_BNB_FP32_RESIDUAL", raising = False)
     assert gpt_oss._bnb4bit_training_out(out, torch.zeros(1, dtype = torch.bfloat16)).dtype == torch.bfloat16
-    # fp16 training keeps the float32 stream (overflow); a float32 stream stays float32
     assert gpt_oss._bnb4bit_training_out(out, torch.zeros(1, dtype = torch.float16)).dtype == torch.float32
     assert gpt_oss._bnb4bit_training_out(out, torch.zeros(1, dtype = torch.float32)).dtype == torch.float32
     monkeypatch.setenv("UNSLOTH_GPT_OSS_BNB_FP32_RESIDUAL", "1")
