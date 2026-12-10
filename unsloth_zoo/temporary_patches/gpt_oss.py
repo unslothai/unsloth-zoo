@@ -3457,6 +3457,10 @@ def patch_GptOssAttention():
 
         assert flex_attention_with_sink is not None
         try:
+            from unsloth_zoo.flex_attention.flash_sink import flash_attention_with_sink_or_none
+        except Exception:
+            flash_attention_with_sink_or_none = None
+        try:
             from torch.nn.attention.flex_attention import BlockMask as _BlockMask
         except Exception:
             _BlockMask = None
@@ -3703,13 +3707,18 @@ def patch_GptOssAttention():
             value_states = value_states.to(query_states.dtype)
 
         if self.training:
-            attn_output = flex_attention_with_sink(
-                self,
-                query_states,
-                key_states,
-                value_states,
-                attention_mask = attention_mask,
-            )
+            # Plain flash kernel + exact logsumexp sink rescale where measured faster; flex otherwise.
+            attn_output = flash_attention_with_sink_or_none(
+                self, query_states, key_states, value_states, attention_mask, getattr(self, "attention_dropout", 0.0),
+            ) if flash_attention_with_sink_or_none is not None else None
+            if attn_output is None:
+                attn_output = flex_attention_with_sink(
+                    self,
+                    query_states,
+                    key_states,
+                    value_states,
+                    attention_mask = attention_mask,
+                )
             attn_weights = None
         elif _BlockMask is not None and isinstance(attention_mask, _BlockMask):
             if attention_mask.kv_num_blocks.device != query_states.device:

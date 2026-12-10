@@ -1,0 +1,166 @@
+# Unsloth Zoo - Utilities for Unsloth
+# Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as published
+# by the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+"""Sink attention on the plain flash kernel: O * sigmoid(lse - sink), exact forward and backward."""
+
+import inspect
+
+import pytest
+import torch
+
+
+def _fs():
+    from unsloth_zoo.flex_attention import flash_sink
+
+    return flash_sink
+
+
+def _cuda_sm8x():
+    return (
+        torch.cuda.is_available()
+        and torch.version.hip is None
+        and torch.cuda.get_device_capability()[0] >= 8
+    )
+
+
+def test_padding_layout_cpu():
+    fs = _fs()
+    ones = torch.ones(2, 8, dtype = torch.long)
+    assert fs._padding_layout(ones, 8) is None
+    left = ones.clone(); left[0, :3] = 0
+    keep, cu, max_len = fs._padding_layout(left, 8)
+    assert cu.tolist() == [0, 5, 13] and max_len == 8
+    assert keep.tolist() == [3, 4, 5, 6, 7] + list(range(8, 16))
+    right = ones.clone(); right[1, 6:] = 0
+    keep, cu, max_len = fs._padding_layout(right, 8)
+    assert cu.tolist() == [0, 8, 14] and keep.tolist() == list(range(14))
+    hole = ones.clone(); hole[0, 3] = 0
+    assert fs._padding_layout(hole, 8) is False
+    empty = ones.clone(); empty[1] = 0
+    assert fs._padding_layout(empty, 8) is False
+    # an in-place edit of the same mask is not served from the cache
+    ones[0, :2] = 0
+    assert fs._padding_layout(ones, 8) is not None
+
+
+def test_not_engaged_off_cuda_or_when_disabled(monkeypatch):
+    fs = _fs()
+    q = torch.randn(1, 4, 16, 64, dtype = torch.bfloat16)
+    assert fs.flash_sink_attention_available(q, 64) is False
+    monkeypatch.setenv("UNSLOTH_FLASH_SINK_ATTENTION", "0")
+    assert fs.flash_sink_attention_available(q, 64) is False
+
+
+def test_gpt_oss_training_tries_flash_before_flex():
+    from unsloth_zoo.temporary_patches import gpt_oss
+
+    src = inspect.getsource(gpt_oss.patch_GptOssAttention)
+    branch = src[src.index("if self.training:"):]
+    assert branch.index("flash_attention_with_sink_or_none(") < branch.index("flex_attention_with_sink(")
+
+
+class _Attn(torch.nn.Module):
+    def __init__(self, heads, groups, window):
+        super().__init__()
+        self.sinks = torch.nn.Parameter(torch.randn(heads, device = "cuda"))
+        self.scaling = 64 ** -0.5
+        self.sliding_window = window
+        self.num_key_value_groups = groups
+
+
+def _reference(q, k, v, sinks, scale, window, valid):
+    heads, seq = q.shape[1], q.shape[2]
+    k = k.repeat_interleave(heads // k.shape[1], 1)
+    v = v.repeat_interleave(heads // v.shape[1], 1)
+    logits = (q @ k.transpose(-1, -2)) * scale
+    i = torch.arange(seq, device = q.device)
+    keep = i[:, None] >= i[None, :]
+    if window:
+        keep = keep & (i[:, None] - i[None, :] < window)
+    keep = keep[None, None] & valid[:, None, None, :]
+    logits = logits.masked_fill(~keep, float("-inf"))
+    sink = sinks.view(1, -1, 1, 1).expand(q.shape[0], -1, seq, 1)
+    p = torch.softmax(torch.cat([logits, sink], -1), -1)[..., :-1]
+    return (p @ v).transpose(1, 2)
+
+
+@pytest.mark.skipif(not _cuda_sm8x(), reason = "torch's flash kernel needs CUDA sm80+")
+@pytest.mark.parametrize("window", [None, 48])
+@pytest.mark.parametrize("pad", [None, "left", "right"])
+def test_matches_fp64_reference(window, pad, monkeypatch):
+    monkeypatch.setenv("UNSLOTH_FLASH_SINK_ATTENTION", "1")
+    fs = _fs()
+    torch.manual_seed(0)
+    bsz, heads, kv, seq = 3, 8, 2, 200
+    attn = _Attn(heads, heads // kv, window)
+    q = torch.randn(bsz, heads, seq, 64, device = "cuda") * 1.5
+    k = torch.randn(bsz, kv, seq, 64, device = "cuda") * 1.5
+    v = torch.randn(bsz, kv, seq, 64, device = "cuda")
+    grad = torch.randn(bsz, seq, heads, 64, device = "cuda")
+    mask = torch.ones(bsz, seq, dtype = torch.long, device = "cuda")
+    if pad == "left":
+        mask[1, :37] = 0; mask[2, :90] = 0
+    elif pad == "right":
+        mask[1, seq - 53:] = 0; mask[2, seq - 7:] = 0
+    valid = mask.bool()
+    leaves = [t.double().requires_grad_() for t in (q, k, v, attn.sinks.detach())]
+    want = _reference(*leaves, attn.scaling, window, valid)
+    (want * grad.double() * valid[:, :, None, None]).sum().backward()
+
+    xs = [t.to(torch.bfloat16).requires_grad_() for t in (q, k, v)]
+    before = dict(fs.FLASH_SINK_STATS)
+    got = fs.flash_attention_with_sink_or_none(attn, *xs, mask if pad else None)
+    assert got is not None
+    assert fs.FLASH_SINK_STATS["varlen" if pad else "dense"] == before["varlen" if pad else "dense"] + 1
+    (got.float() * grad * valid[:, :, None, None]).sum().backward()
+
+    def close(a, b, sel = None):
+        a, b = a.float(), b.float()
+        if sel is not None:
+            a, b = a[sel], b[sel]
+        err = (a - b).abs().max().item() / b.abs().max().item()
+        assert err < 2e-2, err
+
+    close(got, want, valid)
+    close(xs[0].grad.transpose(1, 2), leaves[0].grad.transpose(1, 2), valid)
+    close(xs[1].grad, leaves[1].grad)
+    close(xs[2].grad, leaves[2].grad)
+    close(attn.sinks.grad, leaves[3].grad)
+
+
+@pytest.mark.skipif(not _cuda_sm8x(), reason = "torch's flash kernel needs CUDA sm80+")
+@pytest.mark.parametrize("packed", [False, True])
+def test_one_graph_under_compile(packed):
+    # cu_seqlens serves queries and keys; handing one tensor to the Function twice split the graph in two.
+    fs = _fs()
+    torch._dynamo.reset()
+    heads, kv, d = 8, 2, 64
+    sinks = torch.nn.Parameter(torch.randn(heads, device = "cuda"))
+    if packed:
+        q = torch.randn(96, heads, d, device = "cuda", dtype = torch.bfloat16, requires_grad = True)
+        k = torch.randn(96, kv, d, device = "cuda", dtype = torch.bfloat16, requires_grad = True)
+        cu = torch.tensor([0, 40, 96], dtype = torch.int32, device = "cuda")
+        call = lambda q, k, v: fs.flash_attention_with_sink(q, k, v, sinks, scale = 0.125, cu_seqlens = cu, max_seqlen = 56)
+    else:
+        q = torch.randn(2, 48, heads, d, device = "cuda", dtype = torch.bfloat16, requires_grad = True)
+        k = torch.randn(2, 48, kv, d, device = "cuda", dtype = torch.bfloat16, requires_grad = True)
+        call = lambda q, k, v: fs.flash_attention_with_sink(q, k, v, sinks, scale = 0.125)
+    v = torch.randn_like(k).requires_grad_()
+    explained = torch._dynamo.explain(lambda q, k, v: call(q, k, v).float().sum())(q, k, v)
+    assert explained.graph_count == 1 and explained.graph_break_count == 0, explained.break_reasons
+    want = call(q, k, v)
+    got = torch.compile(call, fullgraph = True)(q, k, v)
+    torch.testing.assert_close(got.float(), want.float(), atol = 1e-2, rtol = 1e-2)
