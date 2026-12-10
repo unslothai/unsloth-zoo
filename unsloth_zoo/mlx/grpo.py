@@ -119,6 +119,7 @@ class GRPOObjective:
     use_bias_correction_kl: bool = False
     off_policy_mask_threshold: float | None = None
     rollout_rs: tuple | None = None
+    truncated_support: "GRPOSampling | None" = None  # None scores the full vocabulary
 
     @property
     def scores_entropy(self):
@@ -323,22 +324,41 @@ def scalerl_sample_weights(rewards, num_generations, lengths, exclude, prompt_le
     return weights.astype(np.float32), float(1.0 - keep.mean())
 
 
-def completion_logps(model, batch, temperature, entropy=None, head=None):
+def completion_logps(model, batch, temperature, entropy=None, head=None, support=None):
     """Per-token log probabilities of the batch's ids after the first, on logits divided by the sampling temperature as TRL scores them;
     entropy True / False also returns the token entropies, with / without a gradient; head ids [rows, positions, k]
-    pair the result with the full-vocabulary log-probs at them."""
+    pair the result with the full-vocabulary log-probs at them; support scores over its kept set instead."""
     logits = _preference_logits(model, batch).astype(mx.float32)
     if temperature != 1.0:
         logits = logits / temperature
     targets = _preference_ids(batch)[:, 1:]
     # An image placeholder may lie outside the head (Mllama's) or be negative (Phi-3 Vision); none is scored.
     targets = mx.where((targets >= 0) & (targets < logits.shape[-1]), targets, 0)
-    logps = -nn.losses.cross_entropy(logits, targets, reduction="none").reshape(targets.shape)
+    if support is None:
+        logps = -nn.losses.cross_entropy(logits, targets, reduction="none").reshape(targets.shape)
+    else:
+        logps = kept_set_logps(logits, targets, support)
     scored = logps if entropy is None else (logps, token_entropies(logits if entropy else mx.stop_gradient(logits)))
     if head is None:
         return scored
     at_head = mx.take_along_axis(logits, mx.maximum(head, 0), axis=-1)
     return scored, at_head - mx.logsumexp(logits, axis=-1, keepdims=True)
+
+
+def kept_set_logps(logits, targets, support):
+    """Log-probs of targets renormalised over support's kept set of the detached logits, the target always kept; a tied
+    target top-p's sort dropped replaces a kept boundary token, so the set keeps its size (CUDA's _truncated_support_keep)."""
+    detached = mx.stop_gradient(logits)
+    keep = hf_logits_filter(support, detached) > -mx.inf
+    index = targets[..., None]
+    selected = mx.take_along_axis(detached, index, axis=-1)
+    smallest = mx.min(mx.where(keep, detached, mx.inf), axis=-1, keepdims=True)
+    tied = ~mx.take_along_axis(keep, index, axis=-1) & (selected == smallest)
+    vocab = mx.arange(logits.shape[-1])
+    boundary = vocab == mx.argmax((keep & (detached == smallest)).astype(mx.int32), axis=-1, keepdims=True)
+    keep = (keep & ~(boundary & tied)) | (vocab == index)
+    kept = mx.where(keep, logits, -mx.inf)
+    return mx.take_along_axis(logits, index, axis=-1)[..., 0] - mx.logsumexp(kept, axis=-1)
 
 
 def _shared_prefix_hidden(model, batch, prefix):
@@ -365,13 +385,13 @@ def _shared_prefix_hidden(model, batch, prefix):
     return mx.concatenate([mx.zeros((ids.shape[0], shared, hidden.shape[-1]), hidden.dtype), hidden], axis=1)
 
 
-def grpo_logps(temperature, scorer=None, *, differentiated, entropy=None):
+def grpo_logps(temperature, scorer=None, *, differentiated, entropy=None, support=None):
     """(model, batch, lengths, indices=None, prefix=None) -> log-probs: the logits path, or scorer's runtime CCE with its
     own temperature over the flat positions in indices, through the shared prompt prefix; zero outside the response;
-    differentiated=False keeps the scorer on its loss-only kernel."""
+    differentiated=False keeps the scorer on its loss-only kernel; support (logits path only) scores its kept set."""
     if scorer is None:
         return lambda model, batch, _lengths, _indices=None, _prefix=None, head=None: completion_logps(
-            model, batch, temperature, entropy, head,
+            model, batch, temperature, entropy, head, support,
         )
 
     def logps(model, batch, lengths, indices=None, prefix=None):
@@ -604,14 +624,17 @@ def grpo_metric_values(summed, names=GRPO_LOSS_METRICS):
 def make_grpo_loss_fn(objective, *, scorer=None, report_logps=False, differentiated=True):
     """GRPO loss over a micro-batch (tokens, lengths, normalizers, advantages, kept, old_logps or (them, whether they are known), ref_logps, cce_indices, sample weights, shared prompt ids, the sampler's own log-probs, the sampler's top-k (ids, log-probs)); kept zeroes rows TRL masks as truncated; report_logps pairs the stats with the per-token log-probs."""
     entropy = (objective.entropy_coef != 0.0) if objective.scores_entropy else None
-    scorer = None if entropy is not None or objective.score_centering else scorer  # these need the full logits
+    # These need the full logits.
+    scorer = None if entropy is not None or objective.score_centering or objective.truncated_support else scorer
     if differentiated and objective.rollout_rs and not (objective.rollout_logps_as_old or objective.importance_sampling_correction):  # noqa: E501
         warnings.warn(
             "Unsloth MLX GRPO: UNSLOTH_GRPO_ROLLOUT_RS needs rollout log-probs, as pi_old (rollout_logprobs_as_old) or "
             "for importance sampling correction, and these rollouts record neither; it is ignored, as on CUDA Unsloth.",
             stacklevel=2,
         )
-    logps = grpo_logps(objective.temperature, scorer, differentiated=differentiated, entropy=entropy)
+    logps = grpo_logps(
+        objective.temperature, scorer, differentiated=differentiated, entropy=entropy, support=objective.truncated_support,
+    )
 
     def loss_fn(
         model, batch, lengths, normalizers, advantages, kept, old=None, ref=None, cce_indices=None, weights=None,
@@ -1134,7 +1157,7 @@ class GRPOBatchPlan:
         processor=None, model_config=None, vision=False, rollout_old=False, group_by_length=False, layout_block=1,
         skip_zero_advantage=False, forward_zero_advantage=False, sample_weighting=None, media_signatures=None,
         prefix_grouping=False,
-        first_pass_slots=0, sampler_logps=False, sampler_head=0, untruncated_logps=False,
+        first_pass_slots=0, sampler_logps=False, sampler_head=0, untruncated_logps=False, truncated_support=None,
     ):
         self._dataset = dataset
         self._first_pass_slots = first_pass_slots
@@ -1160,6 +1183,7 @@ class GRPOBatchPlan:
         self.sampler_logps = sampler_logps
         self.sampler_head = sampler_head
         self.untruncated_logps = untruncated_logps
+        self.truncated_support = truncated_support
         self.with_reference = with_reference
         self.max_seq_length = max_seq_length
         self.seed = seed
@@ -1226,7 +1250,7 @@ class GRPOBatchPlan:
         self._vllm_params = vllm_params
         self._loss_metrics = tuple(loss_metrics or GRPO_LOSS_METRICS)
         self._keep_completions = keep_completions
-        self._logps = grpo_logps(self.score_temperature, scorer, differentiated=False)
+        self._logps = grpo_logps(self.score_temperature, scorer, differentiated=False, support=self.truncated_support)
         self._reference_logps = grpo_logps(self.score_temperature, _reference_scorer(
             reference_policy, scorer, temperature=self.score_temperature), differentiated=False)
         self._step_compiled = step_compiled or (lambda: False)
@@ -1954,7 +1978,7 @@ def create_grpo_batch_plan(
     prefix_grouping=False,
     first_pass_old_logps=False,
     rollout_logprobs_as_old=False, sampler_logprobs=False, score_old_logps=False, sampler_head=0,
-    untruncated_logprobs=False,
+    untruncated_logprobs=False, truncated_support=None,
 ):
     """Encode prompts once; TRL RepeatSampler schedule; batch_size counts completions;
     group_by_length sorts rows by length within each optimizer step; skip_zero_advantage puts
@@ -2023,6 +2047,7 @@ def create_grpo_batch_plan(
         sample_weighting=sample_weighting, media_signatures=signatures,
         prefix_grouping=prefix_grouping, first_pass_slots=first_pass,
         sampler_logps=sampler_logps, sampler_head=sampler_head, untruncated_logps=untruncated_logprobs,
+        truncated_support=truncated_support,
     )
 
 
@@ -2060,6 +2085,7 @@ def create_grpo_eval_plan(
     score_temperature=None, scale_rewards="group", mask_truncated_completions=False,
     with_reference=False, max_prompt_length=None, seed=None, processor=None, model_config=None,
     rollout_logprobs_as_old=False, sampler_logprobs=False, sampler_head=0, untruncated_logprobs=False,
+    truncated_support=None,
 ):
     """TRL's eval RepeatSampler order, one generation per batch_size completions (last batch may be short), on its own
     seed stream without advancing num_input_tokens_seen; no ScaleRL sample weights, as CUDA Unsloth weights training only."""
@@ -2086,6 +2112,7 @@ def create_grpo_eval_plan(
         processor=processor, model_config=model_config, vision=vision, rollout_old=rollout_old,
         sampler_logps=_sampler_logps(sampler_logprobs, rollout_old, processor, warn=False),
         sampler_head=_sampler_head(sampler_head, processor, warn=False), untruncated_logps=untruncated_logprobs,
+        truncated_support=truncated_support,
     )
 
 _GENERATION_KWARGS = (
@@ -2114,7 +2141,7 @@ def grpo_sampling(config):
     )
 
 
-def grpo_objective(config, *, rollout_logps_as_old=False, importance_sampling=False, score_centering=0):
+def grpo_objective(config, *, rollout_logps_as_old=False, importance_sampling=False, score_centering=0, truncated_support=None):
     """rollout_logps_as_old and importance_sampling are the batch plan's decisions, not the config's requests."""
     # TRL scores at the configured temperature whatever generation_kwargs sample at.
     objective = GRPOObjective(
@@ -2133,7 +2160,7 @@ def grpo_objective(config, *, rollout_logps_as_old=False, importance_sampling=Fa
             os.environ.get("UNSLOTH_GRPO_ROLLOUT_RS", ""), os.environ.get("UNSLOTH_GRPO_ROLLOUT_RS_THRESHOLD", ""),
         ),
         rollout_logps_as_old=rollout_logps_as_old, importance_sampling_correction=importance_sampling,
-        score_centering=score_centering,
+        score_centering=score_centering, truncated_support=truncated_support,
         # Requested only where they could be reported: a token-level bypass, or IS correction (never under the bypass).
         rollout_metrics=os.environ.get("UNSLOTH_GRPO_ROLLOUT_METRICS", "0") == "1" and bool(
             config.importance_sampling_level == "token" if getattr(config, "rollout_logprobs_as_old", None)
@@ -2177,7 +2204,13 @@ def grpo_importance_sampling(config):
     }
 
 
-def grpo_score_centering_k(config, *, vllm=False, processor=None, warn=True):
+def _replay_blockers(config, sampling):
+    return [f"repetition_penalty={sampling.repetition_penalty}"] * (sampling.repetition_penalty != 1.0) + [
+        f"rollout temperature={sampling.temperature} != trainer temperature={config.temperature}"
+    ] * (sampling.temperature != config.temperature)
+
+
+def grpo_score_centering_k(config, *, vllm=False, processor=None, kept_set=False, warn=True):
     """Head size k UNSLOTH_GRPO_SCORE_CENTERING asks for (0 / off, 1 / on = 32, an integer >= 2 = k), 0 where it cannot
     center the loss's own score, as CUDA Unsloth: REINFORCE only, on the MLX engine's rollouts of the sampler's own
     distribution (the processed rows, or unfiltered sampling), and with an IS weight only under the bypass, where the
@@ -2192,11 +2225,11 @@ def grpo_score_centering_k(config, *, vllm=False, processor=None, warn=True):
     if k < 2:
         raise ValueError(f"Unsloth MLX GRPO: UNSLOTH_GRPO_SCORE_CENTERING must be 0, 1 or a head size k >= 2, got {value!r}.")
     sampling = grpo_sampling(config)
-    blockers = [f"repetition_penalty={sampling.repetition_penalty}"] * (sampling.repetition_penalty != 1.0) + [
-        f"rollout temperature={sampling.temperature} != trainer temperature={config.temperature}"
-    ] * (sampling.temperature != config.temperature)
+    blockers = _replay_blockers(config, sampling)
     reason = (
         "needs loss_type='reinforce'" if config.loss_type != "reinforce"
+        else "needs full-vocabulary trainer log-probs, but kept-set scoring is on (set UNSLOTH_GRPO_TRUNCATED_SUPPORT=0, "
+             "or sample without top-k / top-p / min-p)" if kept_set
         else "needs the MLX engine's own log-probs, which vLLM rollouts do not return" if vllm
         else "with importance sampling correction needs rollout_logprobs_as_old, so the head and the sampled token "
              "share one weight" if config.vllm_importance_sampling_correction and not config.rollout_logprobs_as_old
@@ -2211,6 +2244,53 @@ def grpo_score_centering_k(config, *, vllm=False, processor=None, warn=True):
     if reason and warn:
         warnings.warn(f"Unsloth MLX GRPO: score centering {reason}; it is off.", stacklevel=2)
     return 0 if reason else k
+
+
+def _truncated_support_setting():
+    value = os.environ.get("UNSLOTH_GRPO_TRUNCATED_SUPPORT", "").strip().lower()
+    return "on" if value in ("1", "true", "yes", "on") else "off" if value in ("0", "false", "no", "off") else "default"
+
+
+def grpo_truncated_support(config, *, vllm=False, processor=None):
+    """The rollouts' filters UNSLOTH_GRPO_TRUNCATED_SUPPORT=1 scores the policy and pi_old over, else None (unset is off,
+    as CUDA Unsloth's off NVIDIA); where the trainer cannot rebuild the sampler's kept set, None with a warning."""
+    sampling = grpo_sampling(config)
+    if _truncated_support_setting() != "on" or not _filtered(sampling) or grpo_untruncated_logprobs(config):
+        return None
+    repeats = config.steps_per_generation * config.num_iterations
+    blockers = _replay_blockers(config, sampling) + [f"beta={config.beta} scores a reference model"] * (
+        float(config.beta) != 0.0
+    ) + [
+        f"num_iterations={config.num_iterations} / steps_per_generation={config.steps_per_generation} reuse rollouts "
+        "across optimizer steps"
+    ] * (config.gradient_accumulation_steps % repeats != 0) + [
+        "vLLM rollouts filter in vLLM's own order"
+    ] * bool(vllm) + ["vision rollouts filter in mlx-vlm's sampler order"] * (processor is not None)
+    if blockers:
+        warnings.warn(
+            f"Unsloth MLX GRPO: ignoring UNSLOTH_GRPO_TRUNCATED_SUPPORT=1 because {', '.join(blockers)}, so the trainer "
+            "cannot rebuild the rollouts' top-k / top-p / min-p kept set. Scoring over the full vocabulary instead.",
+            stacklevel=2,
+        )
+        return None
+    return GRPOSampling(top_k=sampling.top_k, top_p=sampling.top_p, min_p=sampling.min_p)
+
+
+def grpo_warn_full_vocabulary_scoring(config, plan):
+    """CUDA Unsloth's warning for unset UNSLOTH_GRPO_TRUNCATED_SUPPORT when the plan's kept-set rows reach the bypass's
+    ratio, the IS correction or the off-policy mask (CUDA's bypass always runs with IS)."""
+    sampling, mask = plan.sampling, _optional_float(getattr(config, "off_policy_mask_threshold", None)) is not None
+    reads = plan.rollout_old or plan.sampler_logps and (bool(config.vllm_importance_sampling_correction) or mask)
+    if _truncated_support_setting() != "default" or not reads or not _filtered(sampling) or plan.untruncated_logps:
+        return
+    warnings.warn(
+        f"Unsloth MLX GRPO: rollouts sample with top_k={sampling.top_k}, top_p={sampling.top_p}, min_p={sampling.min_p}, "
+        "so their log-probs are renormalised over the kept tokens while the trainer scores the full vocabulary: the "
+        "importance ratio / off-policy mask sees a systematic gap of log(kept probability mass) per token. Set "
+        "UNSLOTH_GRPO_TRUNCATED_SUPPORT=1 to score the trainer over the same kept set (this also trains the kept-set "
+        "renormalised policy, whose gradient is zero where one token is kept), or =0 to silence this.",
+        stacklevel=2,
+    )
 
 
 _SAPO_VESPO_FIELDS = (
@@ -2231,7 +2311,9 @@ def grpo_layout_options(objective, *, distributed=False):
     }
 
 
-def grpo_prefix_grouping(config, *, distributed=False, model=None, announced=None, hint=True, score_centering=0):
+def grpo_prefix_grouping(
+    config, *, distributed=False, model=None, announced=None, hint=True, score_centering=0, truncated_support=None,
+):
     """Whether whole groups per micro-batch keep every step's gradient, draw no per-row noise, and fit model. Warns, on
     every rank, why a requested prefix_grouper is refused, or, when off and given hint, prints that model and config
     would admit it; each message once per announced set (a trainer keeps one), every time without one."""
@@ -2242,6 +2324,7 @@ def grpo_prefix_grouping(config, *, distributed=False, model=None, announced=Non
         (config.loss_type == "bnpo", "loss_type='bnpo' normalizes each micro-batch by its own tokens"),
         (grpo_objective(config).scores_entropy, "entropies are scored on the full logits"),
         (score_centering, "score centering scores the full logits"),
+        (truncated_support, "kept-set scoring scores the full logits"),
         (batch_size % size, f"per_device_train_batch_size={batch_size} holds no whole groups of num_generations={size}"),
         (config.gradient_accumulation_steps % config.steps_per_generation,
          f"a generation's {config.steps_per_generation} micro-steps span several optimizer steps"),
@@ -2468,8 +2551,6 @@ def _resolve_scalerl_options(config):
             stacklevel=4,
         )
         config.zero_variance_exclude = False
-    if os.environ.get("UNSLOTH_GRPO_TRUNCATED_SUPPORT", "").strip() not in ("", "0"):
-        warnings.warn("Unsloth MLX GRPO: UNSLOTH_GRPO_TRUNCATED_SUPPORT is not supported on MLX and is ignored.", stacklevel=4)
 
 
 def _resolve_prefix_grouper(config):

@@ -1899,7 +1899,7 @@ def test_grpo_scores_a_reference_model_through_its_own_scorer(monkeypatch):
 
     policy, reference = TinyModel(), TinyModel()
     make = _owned_scorers(monkeypatch, lambda model: 1.0 if model is reference else 2.0)
-    plan = types.SimpleNamespace(with_reference=True, score_temperature=0.5, _prefix=False)
+    plan = types.SimpleNamespace(with_reference=True, score_temperature=0.5, _prefix=False, truncated_support=None)
     held = preference.ReferencePolicy(model=reference)
     grpo.GRPOBatchPlan.bind(plan, policy, [], trainer_state=None, reference_policy=held,
                             scorer=make(policy, temperature=0.5))
@@ -4220,7 +4220,7 @@ def test_grpo_objective_and_metrics_follow_the_config_and_loss_type():
 def test_grpo_loss_and_metrics_leave_out_truncated_rows():
     import numpy as np
     import mlx.core as mx
-    from unsloth_zoo.mlx.grpo import GRPOObjective, _response_mask, completion_logps, grpo_metric_values, grpo_score_centering, make_grpo_loss_fn  # noqa: E501
+    from unsloth_zoo.mlx.grpo import GRPOObjective, GRPOSampling, _response_mask, completion_logps, grpo_metric_values, grpo_score_centering, make_grpo_loss_fn  # noqa: E501
     from unsloth_zoo.mlx.grpo_objectives import score_centering_metrics
 
     class Model:
@@ -4244,6 +4244,8 @@ def test_grpo_loss_and_metrics_leave_out_truncated_rows():
     assert np.allclose(np.array(completion_logps(Model(), batch, 0.7, True, head)[1]), np.take_along_axis(expected, np.maximum(np.array(head), 0), -1), atol=1e-5)  # noqa: E501
     expected = np.take_along_axis(expected, np.array(batch[:, 1:])[..., None], -1)[..., 0]
     assert np.allclose(np.array(completion_logps(Model(), batch, 0.7)), expected, atol=1e-5)
+    kept = GRPOObjective("dapo", beta=0.0, temperature=0.7, truncated_support=GRPOSampling(top_k=1))  # the loss scores the kept set  # noqa: E501
+    assert np.allclose(np.array(make_grpo_loss_fn(kept, report_logps=True)(Model(), batch, lengths, normalizers, advantages, mx.array([1, 1]))[2][1]), np.array(completion_logps(Model(), batch, 0.7, support=kept.truncated_support))) and make_grpo_loss_fn(kept, scorer=object())._unsloth_grpo_scorer is None  # noqa: E501
     centered = GRPOObjective("reinforce", beta=0.0, temperature=0.7, score_centering=2)  # the head's term on the loss, its sums on the stats  # noqa: E501
     train_head = completion_logps(Model(), batch, 0.7, None, head)[1]
     term, sums = grpo_score_centering(centered, train_head, (head, train_head - 0.5), _response_mask(batch[:, 1:], lengths), bypass=False)  # noqa: E501
@@ -4500,11 +4502,10 @@ def test_grpo_scalerl_options_read_unsloth_cuda_environment(monkeypatch):
     from unsloth_zoo.mlx.grpo import grpo_sample_weighting
     from unsloth_zoo.mlx.trainer import MLXGRPOConfig
     monkeypatch.setenv("UNSLOTH_GRPO_ZERO_VARIANCE_EXCLUDE", "1")
-    monkeypatch.setenv("UNSLOTH_GRPO_TRUNCATED_SUPPORT", "1")
     with pytest.warns(UserWarning) as caught:
         weighting = grpo_sample_weighting(MLXGRPOConfig(loss_type="dapo"))
     messages = " ".join(str(warning.message) for warning in caught)
-    assert "UNSLOTH_GRPO_ZERO_VARIANCE_EXCLUDE=1 sets" in messages and "UNSLOTH_GRPO_TRUNCATED_SUPPORT is not supported" in messages
+    assert "UNSLOTH_GRPO_ZERO_VARIANCE_EXCLUDE=1 sets" in messages
     assert weighting == (True, False) and grpo_sample_weighting(MLXGRPOConfig(loss_type="dapo", zero_variance_exclude=False)) is None  # noqa: E501
     with pytest.warns(UserWarning, match="ignored for loss_type='grpo'"):
         assert grpo_sample_weighting(MLXGRPOConfig(loss_type="grpo")) is None
@@ -5184,6 +5185,44 @@ def test_grpo_old_logps_come_from_the_rollout_only_when_asked_and_tokenizer_only
         assert not _grpo_config(tmp_path, loss_type="vespo").rollout_logprobs_as_old
 
 
+def test_grpo_kept_set_scoring_follows_unsloth_cuda(monkeypatch, tmp_path):
+    import numpy as np
+    import torch
+    from unsloth_zoo.mlx import grpo
+    from unsloth_zoo.rl_replacements import _truncated_support_logps
+    # Row 0: top-p 0.5 keeps one of three equal logits, and a dropped one, scored, takes a kept one's place;
+    # row 1 keeps token 2 alone, and the scored token 4 joins it. Value and gradient as CUDA Unsloth's.
+    rows = [[2.0, 1.0, 1.0, 1.0, -1.0], [0.0, 0.0, 4.0, 0.0, 0.0]]
+    support, keep = grpo.GRPOSampling(top_p=0.5), np.array(grpo.hf_logits_filter(grpo.GRPOSampling(top_p=0.5), grpo.mx.array(rows))) > -np.inf  # noqa: E501
+    targets = [next(t for t in (1, 2, 3) if not keep[0, t]), 4]
+    mlx_value, mlx_grad = grpo.mx.value_and_grad(lambda z: grpo.kept_set_logps(z, grpo.mx.array(targets)[:, None], support).sum())(grpo.mx.array(rows)[:, None])  # noqa: E501
+    (torch_logits := torch.tensor(rows, requires_grad=True)), (cuda := _truncated_support_logps(torch_logits, torch.tensor(targets), 0, 0.5, 0.0)).sum().backward()  # noqa: E501
+    assert keep.sum(-1).tolist() == [2, 1] and np.allclose(float(mlx_value), float(cuda.sum()), atol=1e-6) and np.allclose(np.array(mlx_grad)[:, 0], torch_logits.grad.numpy(), atol=1e-6)  # noqa: E501
+    monkeypatch.delenv("UNSLOTH_VLLM_UNTRUNCATED_LOGPROBS", raising=False), monkeypatch.delenv("UNSLOTH_GRPO_SCORE_CENTERING", raising=False)  # noqa: E501
+    config = lambda **kw: _grpo_config(tmp_path, **{"beta": 0.0, "top_k": 5, **kw})  # noqa: E731
+    assert all(monkeypatch.setenv("UNSLOTH_GRPO_TRUNCATED_SUPPORT", value) or grpo.grpo_truncated_support(config()) is None for value in ("", "0"))  # noqa: E501
+    monkeypatch.setenv("UNSLOTH_GRPO_TRUNCATED_SUPPORT", "1")
+    assert grpo.grpo_truncated_support(config(top_p=0.9)) == grpo.GRPOSampling(top_k=5, top_p=0.9) and grpo.grpo_truncated_support(config(top_k=None)) is None  # noqa: E501
+    assert grpo.grpo_truncated_support(config(vllm_importance_sampling_correction=True)) is None  # rows from before the filters  # noqa: E501
+    for kw, extra in ((dict(repetition_penalty=1.1), {}), (dict(generation_kwargs={"temperature": 0.5}), {}), (dict(beta=0.1), {}), (dict(gradient_accumulation_steps=2, steps_per_generation=2, num_iterations=2), {}), ({}, dict(vllm=True)), ({}, dict(processor=object()))):  # noqa: E501
+        with pytest.warns(UserWarning, match="ignoring UNSLOTH_GRPO_TRUNCATED_SUPPORT=1"): assert grpo.grpo_truncated_support(config(**kw), **extra) is None  # noqa: E701, E501
+    with pytest.warns(UserWarning, match="kept-set scoring is on"): assert grpo.grpo_score_centering_k(monkeypatch.setenv("UNSLOTH_GRPO_SCORE_CENTERING", "4") or config(loss_type="reinforce"), kept_set=True) == 0  # noqa: E701, E501
+    with pytest.warns(UserWarning, match="kept-set scoring scores the full logits"): assert not grpo.grpo_prefix_grouping(config(prefix_grouper=True, loss_type="dapo", per_device_train_batch_size=8, num_generations=4, gradient_accumulation_steps=1, steps_per_generation=1), truncated_support=support)  # noqa: E701, E501
+    plan = lambda **kw: types.SimpleNamespace(**{"sampling": grpo.GRPOSampling(top_k=5), "sampler_logps": True, "rollout_old": False, "untruncated_logps": False, **kw})  # noqa: E501, E731
+    monkeypatch.setenv("UNSLOTH_GRPO_TRUNCATED_SUPPORT", "")
+    for kw, case in ((dict(vllm_importance_sampling_correction=True), plan()), (dict(off_policy_mask_threshold=0.5), plan()), ({}, plan(sampler_logps=False, rollout_old=True))):  # noqa: E501
+        with pytest.warns(UserWarning, match="systematic gap"): grpo.grpo_warn_full_vocabulary_scoring(config(**kw), case)  # noqa: E701
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        for case, setting in ((plan(untruncated_logps=True), ""), (plan(), "0"), (plan(), "1"), (plan(sampler_logps=False), "")):  # noqa: E501
+            grpo.grpo_warn_full_vocabulary_scoring(monkeypatch.setenv("UNSLOTH_GRPO_TRUNCATED_SUPPORT", setting) or config(vllm_importance_sampling_correction=True), case)  # noqa: E501
+    # pi_old is scored over the same kept set as the loss's policy.
+    plan = grpo.create_grpo_batch_plan([{"prompt": "a"}, {"prompt": "b"}], DecodingTokenizer(), num_generations=2, batch_size=2, steps_per_generation=1, num_iterations=1, grad_accum=1, sampling=grpo.GRPOSampling(max_tokens=3), max_seq_length=8, num_batches=1, truncated_support=support)  # noqa: E501
+    plan.bind(model := _tiny_model(), [lambda completions, **_: [0.0] * len(completions)], trainer_state=types.SimpleNamespace(num_input_tokens_seen=0))  # noqa: E501
+    tokens, scored = grpo.mx.array([[1, 2, 3, 4], [4, 3, 2, 1]]), lambda **kw: np.array(grpo.mx.stop_gradient(grpo.completion_logps(model, tokens, 1.0, **kw)))  # noqa: E731
+    assert np.allclose(old := np.array(grpo.mx.stop_gradient(plan._logps(model, tokens, None))), scored(support=support)) and not np.allclose(old, scored())  # noqa: E501
+
+
 def _grpo_vision_processor():
     processor = VisionProcessor()  # a string content renders apart from a text part, as real templates may
     processor.apply_chat_template = lambda messages, **kwargs: VisionProcessor.apply_chat_template(processor, [
@@ -5658,6 +5697,10 @@ def test_the_grpo_trainer_trains_logs_and_syncs_as_trl(tmp_path, monkeypatch, ca
     make = trainer_module.create_grpo_batch_plan
     monkeypatch.setattr(trainer_module, "create_grpo_batch_plan", lambda *a, **kw: plans.append(kw) or make(*a, **kw))
     monkeypatch.setattr(trainer_module, "grpo_untruncated_logprobs", lambda args: "the run's own")
+    from unsloth_zoo.mlx.grpo import GRPOSampling
+    make_objective, objectives, support = trainer_module.grpo_objective, [], GRPOSampling(top_k=7)
+    monkeypatch.setattr(trainer_module, "grpo_truncated_support", lambda args, **_: support)
+    monkeypatch.setattr(trainer_module, "grpo_objective", lambda *a, **kw: objectives.append(made := make_objective(*a, **kw)) or made)  # noqa: E501
 
     def length(prompts, completions, completion_ids, trainer_state, **kwargs):
         seen.append((trainer_state, trainer_state.global_step, trainer_state.num_input_tokens_seen, kwargs["answer"]))
@@ -5706,7 +5749,7 @@ def test_the_grpo_trainer_trains_logs_and_syncs_as_trl(tmp_path, monkeypatch, ca
     assert re.search(r"Step 1\nPrompt \| Completion \| length \| Advantage\n'[^\n]+' \| 'b' \| 1\.00 \| 0\.00\n  Step 2/", printed)
     report = trainer._compile_shape_guard_report
     assert report.action in ("exact", "bucket") and report.raw_widths == 2  # rungs 32 and 64
-    assert logged[0]["reward"] == 2.0 and plans[0]["sampling"].top_k == 7
+    assert logged[0]["reward"] == 2.0 and plans[0]["sampling"].top_k == 7 and plans[0]["truncated_support"] is support and any(o.truncated_support is support for o in objectives)  # noqa: E501
     # TRL samples at generation_kwargs' temperature but scores at args.temperature.
     assert (plans[0]["sampling"].temperature, plans[0]["score_temperature"], plans[0]["rollout_logprobs_as_old"], plans[0]["sampler_logprobs"], plans[0]["untruncated_logprobs"]) == (0.5, 1.0, False, False, "the run's own")  # noqa: E501
     assert (plans[0]["scale_rewards"], plans[0]["shuffle"], plans[0]["seed"], plans[0]["with_reference"], plans[0]["group_by_length"]) == (  # noqa: E501

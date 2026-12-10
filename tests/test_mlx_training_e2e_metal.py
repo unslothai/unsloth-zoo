@@ -3270,7 +3270,7 @@ def test_grpo_cce_scores_like_the_logits(monkeypatch, head):
     flat = lambda out: [*out[0], *(value for _, value in tree_flatten(out[1]))]
     assert all(mx.allclose(want, got, atol=1e-4, rtol=2e-4).item() for want, got in zip(flat(expected), flat(actual)))
     assert flags == [head == "quantized"] * (head != "softcap")
-    plan = SimpleNamespace(with_reference=False, score_temperature=0.7, _prefix=False)
+    plan = SimpleNamespace(with_reference=False, score_temperature=0.7, _prefix=False, truncated_support=None)
     g.GRPOBatchPlan.bind(plan, model, [], trainer_state=None, scorer=cce._unsloth_grpo_scorer)
     # Old-policy and evaluation scores, taken while the model trains, keep the loss-only kernel.
     mx.eval(plan._logps(model, tokens, batch[1]), g.make_grpo_eval_fn(objective, scorer=cce._unsloth_grpo_scorer)(model, *batch))

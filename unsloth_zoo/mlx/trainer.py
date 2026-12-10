@@ -663,7 +663,9 @@ from .grpo import (
     grpo_score_centering_k,
     grpo_scores_old_apart,
     grpo_stochastic_forward,
+    grpo_truncated_support,
     grpo_untruncated_logprobs,
+    grpo_warn_full_vocabulary_scoring,
     make_grpo_cce_loss_fn,
     make_grpo_eval_fn,
     make_grpo_loss_fn,
@@ -6417,7 +6419,7 @@ class MLXTrainer:
                 objective = grpo_objective(
                     args, rollout_logps_as_old=batches.rollout_old,
                     importance_sampling=bool(args.vllm_importance_sampling_correction) and batches.sampler_logps,
-                    score_centering=batches.sampler_head,
+                    score_centering=batches.sampler_head, truncated_support=batches.truncated_support,
                 )
                 if _reference is None:
                     _reference = self._build_reference(model, resume_provenance=None)
@@ -7311,7 +7313,7 @@ class MLXTrainer:
                             **self._grpo_vision_options(),
                             # Training's own rollout settings, as TRL fixes its generation settings when it starts.
                             **(getattr(self, "_grpo_rollout_settings", None)
-                               or self._grpo_rollout_options(args, objective.score_centering)),
+                               or self._grpo_rollout_options(args, objective.score_centering, objective.truncated_support)),
                         )
                         plan.bind(
                             model, self.reward_funcs, trainer_state=self.state,
@@ -10332,13 +10334,13 @@ class MLXGRPOTrainer(MLXTrainer):
         reads = reads or bool(centering) and objective.off_policy_mask_threshold is not None
         return reads and not self._grpo_vllm  # vLLM rollouts return no MLX log-prob arrays
 
-    def _grpo_rollout_options(self, args, centering):
+    def _grpo_rollout_options(self, args, centering, support):
         return dict(
             sampling=grpo_sampling(args), score_temperature=args.temperature,
             # vLLM rollouts return no MLX log-prob arrays.
             rollout_logprobs_as_old=args.rollout_logprobs_as_old and not self._grpo_vllm,
             sampler_logprobs=self._grpo_reads_sampler(args, centering), sampler_head=centering,
-            untruncated_logprobs=grpo_untruncated_logprobs(args),
+            untruncated_logprobs=grpo_untruncated_logprobs(args), truncated_support=support,
         )
 
     def _create_grpo_plan(self, dataset, num_batches, num_epochs):
@@ -10349,8 +10351,11 @@ class MLXGRPOTrainer(MLXTrainer):
                 "them; set shuffle_dataset=False for dataset order."
             )
         vision = self._grpo_vision_options()
-        centering = grpo_score_centering_k(args, vllm=self._grpo_vllm, processor=vision.get("processor"))
-        self._grpo_rollout_settings = self._grpo_rollout_options(args, centering)
+        support = grpo_truncated_support(args, vllm=self._grpo_vllm, processor=vision.get("processor"))
+        centering = grpo_score_centering_k(
+            args, vllm=self._grpo_vllm, processor=vision.get("processor"), kept_set=support is not None,
+        )
+        self._grpo_rollout_settings = self._grpo_rollout_options(args, centering, support)
         plan = create_grpo_batch_plan(
             dataset, self.tokenizer, num_generations=args.num_generations,
             batch_size=args.per_device_train_batch_size,
@@ -10373,11 +10378,12 @@ class MLXGRPOTrainer(MLXTrainer):
             prefix_grouping=grpo_prefix_grouping(
                 args, distributed=getattr(self, "distributed_world_size", 1) > 1, model=self.model,
                 announced=vars(self).setdefault("_grpo_prefix_announced", set()),
-                hint=self.is_main_process, score_centering=centering,
+                hint=self.is_main_process, score_centering=centering, truncated_support=support,
             ),
             # =1 scores every old log-prob in a forward of its own, whose dropout or NEFTune noise moves a first ratio off 1.
             first_pass_old_logps=not grpo_scores_old_apart(),
         )
+        grpo_warn_full_vocabulary_scoring(args, plan)
         # A resumed run generates at once, so its widths are planned from there.
         resume = getattr(self, "_resume_from_checkpoint", None)
         if resume:
