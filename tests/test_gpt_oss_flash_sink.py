@@ -65,6 +65,19 @@ def test_not_engaged_off_cuda_or_when_disabled(monkeypatch):
     assert fs.flash_sink_attention_available(q, 64) is False
 
 
+def test_padded_batch_stays_on_flex_without_packed_varlen_lse(monkeypatch):
+    fs = _fs()
+    monkeypatch.setattr(fs, "_VARLEN_LSE_PACKED", False)
+    monkeypatch.setattr(fs, "flash_sink_attention_available", lambda *a, **k: True)
+    attn = types.SimpleNamespace(sinks = torch.zeros(4), scaling = 0.125, sliding_window = None)
+    q = torch.randn(2, 4, 8, 64, dtype = torch.bfloat16)
+    mask = torch.ones(2, 8, dtype = torch.long)
+    mask[0, :3] = 0
+    before = fs.FLASH_SINK_STATS["fallback"]
+    assert fs.flash_attention_with_sink_or_none(attn, q, q, q, mask) is None
+    assert fs.FLASH_SINK_STATS["fallback"] == before + 1
+
+
 def test_auto_policy_by_capability(monkeypatch):
     fs = _fs()
     monkeypatch.setattr(fs, "_HAS_WINDOW", True)

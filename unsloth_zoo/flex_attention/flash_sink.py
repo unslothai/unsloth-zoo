@@ -2,16 +2,16 @@
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 #
 # This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Lesser General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
+# it under the terms of the GNU Affero General Public License as published
+# by the Free Software Foundation, either version 3 of the License, or
 # (at your option) any later version.
 #
 # This program is distributed in the hope that it will be useful,
 # but WITHOUT ANY WARRANTY; without even the implied warranty of
 # MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
+# GNU Affero General Public License for more details.
 #
-# You should have received a copy of the GNU Lesser General Public License
+# You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """Exact attention with one learnable sink logit per head on top of the plain flash kernel (no custom kernel).
@@ -36,6 +36,7 @@ __all__ = [
 import os
 import weakref
 import torch
+from packaging.version import Version
 
 aten = torch.ops.aten
 
@@ -60,6 +61,8 @@ def _flash_ops_have_window():
 
 
 _HAS_WINDOW = _flash_ops_have_window()
+# torch < 2.7 returns the varlen logsumexp padded as (B, H, max_seqlen), not (H, total): padded batches stay on flex.
+_VARLEN_LSE_PACKED = Version(torch.__version__).release[:2] >= (2, 7)
 
 
 def _sink_weight(lse, sinks, varlen):
@@ -95,10 +98,6 @@ else:
     }
 
 
-def _fused(name, fn = None):
-    return _FUSED[name]
-
-
 def _window_kwargs(window_left):
     if window_left is None:
         return {}
@@ -115,7 +114,7 @@ class _FlashSinkAttention(torch.autograd.Function):
             scale = scale, **_window_kwargs(window_left),
         )
         varlen = cu_seqlens is not None
-        out = _fused("fwd", _rescale_forward)(out, lse, sinks, varlen)
+        out = _FUSED["fwd"](out, lse, sinks, varlen)
         ctx.save_for_backward(q, k, v, out, lse, sinks, cu_seqlens, rng_state, unused)
         ctx.args = (max_q, max_k, scale, window_left, varlen)
         return out
@@ -124,7 +123,7 @@ class _FlashSinkAttention(torch.autograd.Function):
     def backward(ctx, grad_out):
         q, k, v, out, lse, sinks, cu_seqlens, rng_state, unused = ctx.saved_tensors
         max_q, max_k, scale, window_left, varlen = ctx.args
-        grad_scaled, dsinks = _fused("bwd", _rescale_backward)(grad_out, out, lse, sinks, varlen)
+        grad_scaled, dsinks = _FUSED["bwd"](grad_out, out, lse, sinks, varlen)
         dq, dk, dv = aten._flash_attention_backward(
             grad_scaled, q, k, v, out, lse, cu_seqlens, cu_seqlens, max_q, max_k, 0.0, True,
             rng_state, unused, scale = scale, **_window_kwargs(window_left),
@@ -240,6 +239,9 @@ def flash_attention_with_sink_or_none(self_attn, query, key, value, attention_ma
         if layout is False:
             FLASH_SINK_STATS["fallback"] += 1
             return None
+        if layout is not None and not _VARLEN_LSE_PACKED:
+            FLASH_SINK_STATS["fallback"] += 1
+            return _skip("varlen_lse_layout")
     q = query.transpose(1, 2)
     k = key.transpose(1, 2)
     v = value.transpose(1, 2)
