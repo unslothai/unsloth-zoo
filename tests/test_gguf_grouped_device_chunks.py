@@ -185,7 +185,7 @@ def test_oom_is_not_swallowed(fresh, monkeypatch):
     assert 0 not in gguf_ops._DEVICE_CHUNKS_FAILED
 
 
-@pytest.mark.parametrize("cap", [(8, 0), (8, 9), (8, 6), (12, 0), (9, 0), (7, 5)])
+@pytest.mark.parametrize("cap", [(8, 0), (8, 9), (8, 6), (12, 0), (12, 1), (9, 0), (7, 5)])
 def test_device_chunk_row_caps(cap, monkeypatch):
     monkeypatch.setattr(gguf_ops, "_DEVICE_CHUNK_ROW_CAPS", {})
     monkeypatch.setattr(gguf_ops, "_GROUPED_MAX_ROWS_ENV", None)
