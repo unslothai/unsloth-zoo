@@ -102,6 +102,11 @@ def _keep_on_device_indices():
 
 _WARNED_KEEP_ON_DEVICE = False
 _WARNED_KEEP_LOW_MEMORY = False
+# One CUDA GPU by default: side-stream offload copies with prefetched reloads when free VRAM is at least
+# GC_AUTO_STREAM_FACTOR times what they keep on the device, and never under GC_AUTO_STREAM_MIN_FREE.
+GC_AUTO_STREAM_INFLIGHT = 2
+GC_AUTO_STREAM_FACTOR = 4
+GC_AUTO_STREAM_MIN_FREE = 1024 * 1024 * 1024
 # Free memory below which unified devices offload again; their budget may be under host RAM.
 KEEP_ON_DEVICE_HEADROOM_MIN  = 2 * 1024 * 1024 * 1024
 KEEP_ON_DEVICE_HEADROOM_FRAC = 0.05
@@ -2693,7 +2698,8 @@ pass
 def _new_offload_stats():
     stats = {"pinned": 0, "pageable": 0, "kept": 0, "prefetched": 0, "prefetch_hits": 0, "forwards": 0,
              "offloaded": 0, "offloaded_bytes": 0, "restored": 0, "restored_bytes": 0, "prefetched_bytes": 0,
-             "shared": 0, "shared_bytes": 0, "fp8": 0, "fp8_saved_bytes": 0, "fp8_scale_bytes": 0}
+             "shared": 0, "shared_bytes": 0, "fp8": 0, "fp8_saved_bytes": 0, "fp8_scale_bytes": 0,
+             "auto_stream": 0, "auto_stream_declined": 0}
     for reason in ("small", "expanded", "unified", "param"):
         stats["kept_" + reason] = 0
         stats["kept_" + reason + "_bytes"] = 0
@@ -2851,8 +2857,15 @@ class NonReentrantActivationOffloader:
     (UNSLOTH_GC_OFFLOAD_SHARE=0 copies it for every checkpoint).
     """
     def __init__(self, stream_mode = None):
+        backend = os.environ.get("UNSLOTH_GC_OFFLOAD_BACKEND", "").strip().lower()
+        # One CUDA GPU with neither knob set: side-stream copies plus prefetch, chosen at the first offload when free
+        # VRAM covers the few extra inputs they keep (_decide_auto_stream). Distributed keeps its own default below.
+        self._auto_stream = (
+            stream_mode is None and backend in ("", "auto") and "UNSLOTH_GC_MAX_INFLIGHT_COPIES" not in os.environ
+            and DEVICE_TYPE == "cuda" and not is_hip() and not is_distributed()
+        )
         if stream_mode is None:
-            stream_mode = os.environ.get("UNSLOTH_GC_OFFLOAD_BACKEND", "").strip().lower() == "unsloth_stream"
+            stream_mode = backend == "unsloth_stream"
         self.stream_mode = bool(stream_mode)
         try:
             self.keep_last = max(0, int(os.environ.get("UNSLOTH_GC_STREAM_KEEP_LAST", "1")))
@@ -3137,6 +3150,8 @@ class NonReentrantActivationOffloader:
             # Traced: no size or storage checks, which would add guards on symbolic shapes.
             return x.device, x.to("cpu", non_blocking = True)
         nbytes = x.numel() * x.element_size()
+        if self._auto_stream and self._streamable(x):
+            self._decide_auto_stream(x.device.index, nbytes)
         reason = self._keep_reason(x, nbytes)
         # A parameter kept on the device still gets the record a copied one did, so keep-last eviction, prefetch,
         # and the end of a forward see the same order; the record just never goes to the host.
@@ -3173,6 +3188,23 @@ class NonReentrantActivationOffloader:
         else:
             self._to_host(record, x)
         return record
+    pass
+
+    def _decide_auto_stream(self, device_index, nbytes):
+        """Once, before any record exists: copy on side streams and prefetch the reloads (up to max_inflight snapshots,
+        one prefetched and keep_last kept inputs on the device) when free VRAM covers them with room to spare;
+        otherwise copy on the compute stream as before. UNSLOTH_GC_OFFLOAD_BACKEND=unsloth keeps the old default."""
+        self._auto_stream = False
+        try:
+            free, _ = _device_free_bytes(device_index)
+        except Exception:
+            return
+        need = (GC_AUTO_STREAM_INFLIGHT + self.keep_last + 1) * nbytes
+        if free >= max(GC_AUTO_STREAM_MIN_FREE, GC_AUTO_STREAM_FACTOR * need):
+            self.stream_mode, self.max_inflight = True, GC_AUTO_STREAM_INFLIGHT
+            self.stats["auto_stream"] += 1
+        else:
+            self.stats["auto_stream_declined"] += 1
     pass
 
     def _evict_keep_last(self, order, index):
