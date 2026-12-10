@@ -100,10 +100,10 @@ def test_warm_hit_skips_packing_and_matches(counted_pack, monkeypatch, tmp_path)
     monkeypatch.setenv("UNSLOTH_PACK_CACHE_DIR", str(tmp_path))
     cold = _prepare(_rows())
     warm = _prepare(_rows())
-    assert len(counted_pack) == 2  # uncached reference + one cold pack, none on the warm hit
+    assert len(counted_pack) == 2
     assert cold.to_dict() == reference and warm.to_dict() == reference
     assert set(warm.column_names) == set(reference)
-    assert warm.cache_files  # memory-mapped from the published entry
+    assert warm.cache_files
     assert sorted(p.name.startswith("packed_") for p in tmp_path.iterdir()) == [True]
 
     edited = _prepare(_rows(edit = 5))

@@ -3435,7 +3435,6 @@ def _pack_cache_key(dataset, seq_length, strategy, map_kwargs):
                 return None
     indices = getattr(dataset, "_indices", None)
     if indices is not None:
-        # Rows in index order: the indices plus the table they point into.
         digest.update(b"indices\0")
         for chunk in indices.column(0).chunks:
             digest.update(_struct.pack("<q", len(chunk)))
@@ -3448,8 +3447,7 @@ def _pack_cache_lookup(dataset, seq_length, strategy, map_kwargs):
     cache_dir = os.environ.get("UNSLOTH_PACK_CACHE_DIR", "")
     if not cache_dir or not isinstance(dataset, Dataset):
         return None, None
-    # Newer TRL restores the input's format (type, columns, transform) on the pack, which the key
-    # does not cover: cache only unformatted input, so every entry carries the unformatted result.
+    # Newer TRL restores the input's format on the pack, which the key does not cover; never cache formatted input.
     if (getattr(dataset, "_format_type", None) is not None or getattr(dataset, "_format_kwargs", None)
             or getattr(dataset, "_format_columns", None) is not None):
         return None, None
@@ -3470,7 +3468,7 @@ def _pack_cache_lookup(dataset, seq_length, strategy, map_kwargs):
 
 
 def _pack_cache_store(packed, key):
-    """Publish by atomic rename, so readers never see a partial entry; a racing loser loads the winner's copy. Returns the memory-mapped copy, or packed on failure."""
+    """Publish by atomic rename, so readers never see a partial entry; a racing loser loads the winner's copy."""
     import os
     import shutil
     import uuid
