@@ -337,3 +337,31 @@ def test_env_opt_in_through_grpo_accumulated_loss(monkeypatch, loss_type):
     torch.testing.assert_close(lr_[0], lo[0] * scale, rtol = 1e-5, atol = 1e-7)
     for name in go:
         torch.testing.assert_close(gr[name], go[name] * scale, rtol = 1e-4, atol = 1e-7, msg = name)
+
+
+@pytest.mark.parametrize("loss_type", ["dapo", "bnpo", "grpo"])
+def test_retained_is_inert_without_vllm_is_correction(monkeypatch, loss_type):
+    # rollout_rs rejects only alongside the vLLM IS correction; with it off nothing is rejected, so
+    # the retained normaliser must equal the original one (no kept-token count, no all-reduce).
+    route = _route()
+    ids, ltk = route.INPUT_IDS, route.LTK
+    old_w, _, sampling_w, adv = route._side_inputs(seed = 7)
+    mask = (ids[:, -ltk:] != 0).long()
+    pads = (ids[:, :-ltk] == 0).sum(dim = 1)
+    cols = (old_w.shape[1] - ltk - pads).unsqueeze(1) + torch.arange(ltk).unsqueeze(0)
+    sampling = sampling_w.gather(1, cols)
+    monkeypatch.setenv("UNSLOTH_GRPO_ROLLOUT_RS", "token_k3")
+    monkeypatch.setenv("UNSLOTH_GRPO_ROLLOUT_RS_THRESHOLD", "0.01")
+    out = {}
+    for normalize in ("original", "retained"):
+        monkeypatch.setenv("UNSLOTH_GRPO_ROLLOUT_RS_NORMALIZE", normalize)
+        buffered = [dict(old_per_token_logps = old_w, sampling_per_token_logps = sampling, completion_mask = mask,
+                         prompt_mask = (ids[:, :-ltk] != 0).long())]
+        out[normalize] = route._run(False, monkeypatch, loss_type = loss_type, old = old_w, sampling = sampling, adv = adv,
+                                    use_vllm = True, is_correction = False, _buffered_inputs = buffered,
+                                    completion_mask = mask, mini_batch = ids.shape[0])
+        assert rr._ROLLOUT_RS_RETAINED_KEY not in buffered[0]
+    (lo, go, _), (lr_, gr, _) = out["original"], out["retained"]
+    assert torch.equal(lo[0], lr_[0])
+    for name in go:
+        assert torch.equal(gr[name], go[name]), name

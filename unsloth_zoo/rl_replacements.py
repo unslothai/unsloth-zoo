@@ -4827,7 +4827,10 @@ def grpo_accumulated_loss(
         kwargs["rollout_rs"] = _rollout_rs
     # Opt-in retained-token normaliser for rollout_rs (default: every completion token, as before).
     _rs_retained = False
-    if _rollout_rs is not None:
+    # grpo_compute_loss rejects only with the vLLM IS correction on, or rollout logprobs as pi_old.
+    if _rollout_rs is not None and (
+        (kwargs["use_vllm"] and kwargs["vllm_importance_sampling_correction"]) or _rollout_logps_as_old
+    ):
         from unsloth_zoo.rl_replacements import grpo_parse_rollout_rs_normalize as _grpo_parse_rollout_rs_normalize
         _rs_retained = _grpo_parse_rollout_rs_normalize(os.environ.get("UNSLOTH_GRPO_ROLLOUT_RS_NORMALIZE", "")) == "retained"
     if _rs_retained:
