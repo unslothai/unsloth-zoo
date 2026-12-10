@@ -8,6 +8,7 @@ import json
 import math
 import os
 import textwrap
+from contextvars import ContextVar
 from types import FunctionType, SimpleNamespace
 
 import numpy as np
@@ -1342,6 +1343,79 @@ def test_qsa_trim_keeps_the_blocks_a_repool_rebuilds_bitwise(cache, args, scopes
             _equal(a, b)
 
 
+def _deferred_qsa_lm(seed, hidden_size = 512):
+    mx.random.seed(seed)
+    cfg = Qwen4TextConfig(
+        model_type = "qwen4_exp", hidden_size = hidden_size, num_hidden_layers = 1, num_attention_heads = 2, num_key_value_heads = 1,
+        linear_num_value_heads = 1, linear_num_key_heads = 1, linear_key_head_dim = 16, linear_value_head_dim = 16,
+        linear_conv_kernel_dim = 4, num_experts = 2, num_experts_per_tok = 1, shared_expert_intermediate_size = 16,
+        moe_intermediate_size = 16, rms_norm_eps = 1e-6, vocab_size = 64, max_position_embeddings = 4096, head_dim = 64,
+        full_attention_interval = 1, indexer_n_heads = 2, indexer_head_dim = 32, indexer_budget = 16, rope_parameters = {
+            "type": "default", "mrope_section": [3, 3, 2], "rope_theta": 10000, "partial_rotary_factor": 0.25})
+    lm = qwen4.LanguageModel(cfg)
+    lm.set_dtype(mx.bfloat16)
+    attn = lm.model.layers[0].self_attn
+    attn.indexer.index_qk_proj = nn.QuantizedLinear.from_linear(attn.indexer.index_qk_proj, group_size = 32, bits = 4)
+    lm.eval()
+    return lm, attn
+
+
+@pytest.mark.parametrize("cache_cls, args, batch", [("QSAKVCache", {}, 1), ("BatchQSAKVCache", {"left_padding": [0, 0]}, 2)])
+def test_deferred_qsa_indexer_matches_stock_bitwise_across_flush_and_boundary(monkeypatch, cache_cls, args, batch):
+    lm, attention = _deferred_qsa_lm(19)
+    monkeypatch.setattr(cls := getattr(qwen4, cache_cls), "update_indexer", lambda *a, u = cls.update_indexer, d = (devices := []): d.append(mx.default_device()) or u(*a))
+    indexer, forward = attention.indexer, qwen4._QWEN4_BATCH_INVARIANT_FORWARD
+    steps = indexer.compress_ratio * (indexer.block_topk + 1) + 2
+    xs = [mx.random.normal((batch, 1, 512)).astype(mx.bfloat16) for _ in range(steps)]
+    pos_list = [mx.arange(batch, dtype = mx.int64)[:, None] * 100 + i if i == 0
+                else (mx.arange(4, dtype = mx.int64)[:, None, None] * 1000 + mx.arange(batch, dtype = mx.int64)[None, :, None] * 100 + i)
+                for i in range(steps)]
+    stock_cache, fast_cache = getattr(qwen4, cache_cls)(**args), getattr(qwen4, cache_cls)(**args)
+    stock_outs = [forward._qsa_attention(attention, x, stock_cache, pos, None) for x, pos in zip(xs, pos_list)]
+    monkeypatch.setattr(decode._VERIFY_STATE, "serving", True, raising = False)
+    with decode.exact_batch_invariant_decode(lm):
+        fast_outs = [forward._qsa_attention(attention, x, fast_cache, pos, None) for x, pos in zip(xs[:3], pos_list[:3])]
+        with mx.stream(mx.cpu): assert "_unsloth_qsa_pending" in fast_cache.__dict__ and fast_cache.index_position_ids is not None and all(d == mx.gpu for d in devices)
+        assert "_unsloth_qsa_pending" not in fast_cache.__dict__ and type(fast_cache) is getattr(qwen4, cache_cls)
+        fast_outs += [forward._qsa_attention(attention, x, fast_cache, pos, None) for x, pos in zip(xs[3:], pos_list[3:])]
+    for a, b in zip(stock_outs + [stock_cache.index_keys, stock_cache.index_position_ids], fast_outs + [fast_cache.index_keys, fast_cache.index_position_ids]):
+        _equal(a, b)
+    g0 = mx.default_stream(mx.gpu)
+    with decode.exact_batch_invariant_decode(lm):  # each stream's steps flush on that stream, leaving the reader's defaults alone
+        with mx.stream(mx.new_stream(mx.gpu)): devices.clear(); forward._qsa_attention(attention, xs[0], c := getattr(qwen4, cache_cls)(**args), pos_list[0], None)
+        with mx.stream(mx.cpu):
+            assert forward._qsa_attention(attention, xs[1], c, pos_list[1], None) is not None and devices == [mx.gpu] and mx.default_stream(mx.gpu) == g0
+            assert c.index_keys is not None and devices == [mx.gpu, mx.cpu]
+
+
+def test_deferred_qsa_flushes_before_prepare_and_keeps_the_cache_layout(monkeypatch):
+    from unsloth_zoo.mlx.generate import _cache_layout
+    lm, attention, cache, fwd = *_deferred_qsa_lm(23), qwen4.BatchQSAKVCache([0]), qwen4._QWEN4_BATCH_INVARIANT_FORWARD
+    monkeypatch.setattr(decode._VERIFY_STATE, "serving", True, raising = False)
+    with decode.exact_batch_invariant_decode(lm):
+        fwd._qsa_attention(attention, mx.random.normal((1, 1, 512)).astype(mx.bfloat16), cache, None, None)
+        assert "_unsloth_qsa_pending" in cache.__dict__ and _cache_layout([cache]) == _cache_layout([qwen4.BatchQSAKVCache([0])])
+        cache.prepare(lengths = [1])
+        assert "_unsloth_qsa_pending" not in cache.__dict__
+        lm.set_dtype(mx.float32)
+        c32_s, c32_f, x32 = qwen4.BatchQSAKVCache([0, 0]), qwen4.BatchQSAKVCache([0, 0]), mx.random.normal((2, 1, 512)).astype(mx.float32)
+        fwd._qsa_attention(attention, x32, c32_f, None, None)
+        assert "_unsloth_qsa_pending" not in c32_f.__dict__
+        monkeypatch.setenv("UNSLOTH_MLX_DEFERRED_QSA_INDEXER", "0")
+        fwd._qsa_attention(attention, x32, c32_s, None, None)
+    _equal(c32_f.index_keys, c32_s.index_keys)
+    lm64, attn64, c64 = *_deferred_qsa_lm(29, hidden_size = 64), qwen4.BatchQSAKVCache([0, 0])
+    monkeypatch.delenv("UNSLOTH_MLX_DEFERRED_QSA_INDEXER", raising = False)
+    with decode.exact_batch_invariant_decode(lm64):
+        fwd._qsa_attention(attn64, mx.random.normal((2, 1, 64)).astype(mx.bfloat16), c64, None, None)
+        assert "_unsloth_qsa_pending" not in c64.__dict__
+    lm.set_dtype(mx.bfloat16)
+    monkeypatch.setattr(nn.QuantizedLinear, "__call__", lambda self, x, stock = nn.QuantizedLinear.__call__: stock(self, x))
+    with decode.exact_batch_invariant_decode(lm):  # a rebound QuantizedLinear call keeps the projection eager
+        fwd._qsa_attention(attention, mx.random.normal((1, 1, 512)).astype(mx.bfloat16), c := qwen4.BatchQSAKVCache([0]), None, None)
+        assert "_unsloth_qsa_pending" not in c.__dict__
+
+
 def test_qsa_trim_scope_leaves_other_models_drifted_bodies_and_foreign_bindings(monkeypatch):
     attention, stock = _qsa_attention(), qwen4.QSAKVCache.trim
     monkeypatch.setattr(qwen4.QSAKVCache, "trim", stock)
@@ -1711,13 +1785,17 @@ def _rounds_once(actual, exact, scale):
 @_needs_qwen4
 @_needs_stream
 # (8, 64) with lowrank 256 is a whole qmv_fast block for the up projection.
-@pytest.mark.parametrize("dtype, fold, rows, lowrank, quant", [
-    (mx.bfloat16, False, 3, 160, (4, 32)), (mx.bfloat16, True, 9, 160, (4, 32)), (mx.float16, False, 9, 160, (4, 32)),
-    (mx.float16, True, 3, 160, (4, 32)), (mx.bfloat16, False, 9, 256, (8, 64)), (mx.bfloat16, True, 33, 160, (4, 32)),
-    (mx.bfloat16, False, 33, 160, (4, 32))])
-def test_qwen4_stream_reads_keep_row_and_fold_arithmetic(dtype, fold, rows, lowrank, quant, monkeypatch):
+# norm32 keeps hc_norm.weight in fp32 beside half-precision projections.
+@pytest.mark.parametrize("dtype, fold, rows, lowrank, quant, norm32", [
+    (mx.bfloat16, False, 3, 160, (4, 32), False), (mx.bfloat16, True, 9, 160, (4, 32), False),
+    (mx.float16, False, 9, 160, (4, 32), False), (mx.float16, True, 3, 160, (4, 32), False),
+    (mx.bfloat16, False, 9, 256, (8, 64), False), (mx.bfloat16, True, 33, 160, (4, 32), False),
+    (mx.bfloat16, False, 33, 160, (4, 32), False), (mx.bfloat16, True, 3, 160, (4, 32), True)])
+def test_qwen4_stream_reads_keep_row_and_fold_arithmetic(dtype, fold, rows, lowrank, quant, norm32, monkeypatch):
     mx.random.seed(82)
     module = _stream_read(dtype, lowrank = lowrank, quant = quant); kernels = decode._qwen4_stream_kernels(); seen = []
+    if norm32:
+        module.hc_norm.weight = mx.random.normal(module.hc_norm.weight.shape) * 0.1
     monkeypatch.setattr(decode, "_QWEN4_STREAM_VERDICTS", {})
     def observed(**kw):
         out = kernels[0](**kw); seen.append(out); return out
@@ -1732,17 +1810,21 @@ def test_qwen4_stream_reads_keep_row_and_fold_arithmetic(dtype, fold, rows, lowr
         injected = forward._inject(branch, x, weights) if fold else x
         actual = forward._hyper_connection(module, injected)
     assert (actual[1] is not injected) == fold
-    normed, parts, hidden = seen[0]
+    inv_rms, parts, hidden = seen[0]
     expected_hidden = qwen4.Qwen4ExpBatchInvariantForward._inject(branch, x, weights) if fold else x
     _equal(actual[1], expected_hidden)
+    assert inv_rms.shape == (rows, 4) and inv_rms.dtype == mx.float32
+    normed = ((expected_hidden.reshape(rows, 4, 2560).astype(mx.float32) * inv_rms[..., None])
+              * (1.0 + module.hc_norm.weight.reshape(1, 4, 2560).astype(mx.float32))).reshape(x.shape)
     assert decode._qwen4_stream_matches(module, normed, parts)
     dense = lambda linear: np.array(mx.dequantize(
         linear.weight, linear.scales.astype(mx.float32), linear.biases.astype(mx.float32),
         group_size = linear.group_size, bits = linear.bits), np.float64).T
     h = np.array(expected_hidden.astype(mx.float32), np.float64).reshape(rows, 4, 2560)
     norm_weight = np.array(module.hc_norm.weight.astype(mx.float32), np.float64).reshape(4, 2560)
-    streams = h / np.sqrt((h * h).mean(-1, keepdims = True) + module.hc_norm.eps) * (1 + norm_weight)
-    np.testing.assert_allclose(np.array(normed, np.float64).reshape(streams.shape), streams, rtol = 1e-5, atol = 1e-30)
+    expected_inv = 1.0 / np.sqrt((h * h).mean(-1) + module.hc_norm.eps)
+    np.testing.assert_allclose(np.array(inv_rms, np.float64), expected_inv, rtol = 1e-5, atol = 1e-30)
+    streams = h * expected_inv[..., None] * (1 + norm_weight)
     flat = streams.reshape(rows, -1)
     down = flat @ dense(module.input_mix_weight_down) / 4
     up = (down / (1 + np.exp(-down))) @ dense(module.input_mix_weight_up)
@@ -1813,6 +1895,30 @@ def test_qwen4_stream_kernels_build_on_tensor_unit_gpus_without_fast_verify_hc(m
     finally:
         for fn in cached:
             fn.cache_clear()
+
+
+@_needs_qwen4
+@_needs_stream
+def test_qwen4_stream_down_picks_row_count_reuse_and_stays_batch_invariant(monkeypatch):
+    mx.random.seed(11)
+    module = _stream_read(mx.bfloat16, lowrank = 256, quant = (4, 64))
+    kernels = decode._qwen4_stream_kernels()
+    seen_rows = []
+    def observed(**kw):
+        seen_rows.append(dict(kw["template"])["ROWS"])
+        return kernels[0](**kw)
+    monkeypatch.setattr(decode, "_qwen4_stream_kernels", lambda: (observed, kernels[1]))
+    monkeypatch.setattr(decode, "_QWEN4_STREAM_VERDICTS", {})
+    plan = decode._qwen4_stream_plan(module, mx.zeros((8,), mx.bfloat16), True)
+    x = mx.random.normal((1, 5, 10240)).astype(mx.bfloat16)
+    branch = (mx.random.normal((1, 5, 2560)) * 8).astype(mx.bfloat16)
+    weights = (mx.random.normal((1, 5, 4)) * 2).astype(mx.bfloat16)
+    singles = [plan(module, x[:, i:i + 1], (branch[:, i:i + 1], weights[:, i:i + 1], x[:, i:i + 1])) for i in range(5)]
+    for rows, expected_reuse in ((1, 1), (2, 2), (3, 2), (4, 4), (5, 4)):
+        seen_rows.clear()
+        got = plan(module, x[:, :rows], (branch[:, :rows], weights[:, :rows], x[:, :rows]))
+        assert seen_rows == [expected_reuse]
+        _assert_same(got, tuple(mx.concatenate([s[j] for s in singles[:rows]], axis = 1) for j in range(3)))
 
 
 @_needs_qwen4
@@ -2198,6 +2304,7 @@ def test_fast_qwen4_hc_wide_rows_fold_and_reverse(spec, combine, fold, rows, mon
     branch, weights = [mx.random.normal((1, rows, w)).astype(x.dtype) for w in (hidden, 4)]
     monkeypatch.setattr(decode, "_QWEN4_FAST_HC_VERDICTS", {})
     monkeypatch.setattr(decode.nax, "_nax_gpu", lambda: rows < 10)
+    monkeypatch.setattr(decode, "_qwen4_tiled_hc_kernels", lambda: None)  # the stock wide kernel, which tiled rows replace on tensor units
     with decode.fused_qwen4_decode(module, _modules = [("mlp_hyper_connection", module)]):
         plan = decode._qwen4_fast_hc_plan(module); assert plan is not None
         folded = (branch, weights, x) if fold else None
@@ -2215,6 +2322,169 @@ def test_fast_qwen4_hc_wide_rows_fold_and_reverse(spec, combine, fold, rows, mon
             _equal(got[1], expected_hidden); _equal(rev[1][:, ::-1], got[1]); _equal(rev[2][:, ::-1], got[2])
             assert bool(mx.allclose(got[2].astype(mx.float32), 2 * mx.sigmoid(fp32(module.block_inject_weight, normed) / 4), atol = 0.008, rtol = 0.008).item())
             assert bool(mx.all((got[2] >= 0) & (got[2] <= 2)).item())
+
+
+@_needs_qwen4
+# Width 3072 gives each fused tile a 768-wide K slice, two passes of its normalize loop.
+@pytest.mark.parametrize("rows,combine,g", [(3, True, 2048), (3, False, 2048), (4, True, 2048), (8, True, 2048), (5, False, 2048), (6, True, 3072)])
+def test_fast_qwen4_hc_tiled_rows(rows, combine, g, monkeypatch):
+    if not decode.nax.nax_available():
+        pytest.skip("requires Metal tensor units")
+    assert decode._qwen4_tiled_hc_kernels() is not None
+    with monkeypatch.context() as disabled:
+        disabled.setenv("UNSLOTH_MLX_NAX", "0")
+        assert decode._qwen4_tiled_hc_kernels() is None
+    mx.random.seed(811)
+    module = _stream_read(combine = combine, hidden_size = g, lowrank = 256,
+                          down = (8, 64), up = (8, 64), inject = (8, 64))
+    x, branch, weights = [mx.random.normal((1, rows, w)).astype(mx.bfloat16) for w in (4 * g, g, 4)]
+    fired, outs = [], []
+    project = decode._qwen4_tiled_hc_fused_project
+    def counted_project(x, *args):
+        fired.append(x.size // x.shape[-1])
+        return project(x, *args)
+
+    monkeypatch.setattr(decode, "_qwen4_tiled_hc_fused_project", counted_project)
+    monkeypatch.setattr(decode, "_QWEN4_FAST_HC_VERDICTS", {})
+    with decode.fused_qwen4_decode(module, _modules = [("mlp_hyper_connection", module)]):
+        run = decode._qwen4_fast_hc_plan(module)
+        for block, residual, gates in ((x, branch, weights), (x[:, ::-1], branch[:, ::-1], weights[:, ::-1])):
+            # The folded residual comes from the tuple, not from the read's own input.
+            out = run(mx.zeros_like(block) if combine else block, (residual, gates, block) if combine else None)
+            outs.append(out if combine else (out,))
+            hidden = qwen4.Qwen4ExpBatchInvariantForward._inject(residual, block, gates) if combine else block
+            normed = decode._qwen4_hc_norm(hidden, module.hc_norm.weight, g, module.hc_norm.eps).astype(mx.float32)
+            def affine(p, value):
+                return mx.quantized_matmul(value, p.weight, p.scales.astype(mx.float32), p.biases.astype(mx.float32),
+                                           transpose = True, group_size = 64, bits = 8)
+            up = affine(module.input_mix_weight_up, nn.silu(affine(module.input_mix_weight_down, normed) / 4))
+            expected = (normed * mx.sigmoid(up)).reshape(1, rows, 4, g).mean(axis = 2)
+            mixed = out[0] if combine else out
+            assert mixed.shape == (1, rows, g)
+            assert mx.allclose(mixed.astype(mx.float32), expected, atol = 0.015, rtol = 0.02).item()
+            if combine:
+                _equal(out[1], hidden)
+                inject = 2 * mx.sigmoid(affine(module.block_inject_weight, normed) / 4)
+                assert out[2].shape == (1, rows, 4)
+                assert mx.allclose(out[2].astype(mx.float32), inject, atol = 0.008, rtol = 0.008).item()
+        if rows <= 4:
+            with monkeypatch.context() as original:
+                original.setattr(decode, "_qwen4_tiled_hc_padded_rows", lambda rows: 16)
+                original.setattr(decode, "_qwen4_tiled_hc_fused_project", project)
+                baseline = run(x, (branch, weights, x) if combine else None)
+            for got, expected in zip(outs[0], baseline if combine else (baseline,), strict = True):
+                _equal(got, expected)
+    assert fired == [rows, rows]
+    for got, rev in zip(*outs):
+        _equal(rev[:, ::-1], got)
+
+
+@_needs_qwen4
+def test_tiled_hc_down_weights_follow_source_replacement():
+    down = nn.QuantizedLinear(256, 32, bias = False, group_size = 64, bits = 8)
+    packed = decode._qwen4_tiled_hc_down_operands(down)
+    assert decode._qwen4_tiled_hc_down_operands(down) is packed
+    _equal(packed[0][1, 3, 3], down.weight[19, 48:64])
+    down.biases = down.biases + 1
+    refreshed = decode._qwen4_tiled_hc_down_operands(down)
+    assert refreshed is not packed
+    _equal(refreshed[2][1, 3, 3:4], down.biases[19:20, 3])
+
+
+@_needs_qwen4
+def test_fast_qwen4_hc_tiled_route_gates(monkeypatch):
+    with pytest.raises(ValueError, match = "at most 8 rows"):
+        decode._qwen4_tiled_hc_project(mx.zeros((1, 16, 8192), mx.bfloat16), None, None, None, True, None, 9)
+    with pytest.raises(ValueError, match = "at most 8 rows"):
+        decode._qwen4_tiled_hc_fused_project(mx.zeros((1, 9, 8192), mx.bfloat16), None, None, None, None, None, None, None)
+    if not decode.nax.nax_available():
+        pytest.skip("requires Metal tensor units")
+    mx.random.seed(812)
+    fired, fused, three = [], decode._qwen4_tiled_hc_fused_project, decode._qwen4_tiled_hc_project
+    monkeypatch.setattr(decode, "_qwen4_tiled_hc_fused_project", lambda x, *args: fired.append(("fused", x.shape[1])) or fused(x, *args))
+    monkeypatch.setattr(decode, "_qwen4_tiled_hc_project", lambda *args: fired.append(("three", args[-1])) or three(*args))
+    monkeypatch.setattr(decode, "_QWEN4_FAST_HC_VERDICTS", {})
+    cases = (
+        (dict(quant = (8, 64)), [(1, n) for n in (2, *range(4, 10))] + [(2, 4)], [("fused", n) for n in range(4, 9)]),
+        (dict(quant = (4, 64)), [(1, 6)], []),
+        (dict(down = (8, 64), up = (8, 64), inject = (4, 64)), [(1, 4)], [("three", 4)]),  # fused injection is 8-bit
+        (dict(quant = (8, 64), lowrank = 384), [(1, 4)], [("three", 4)]),  # 24 tiles split K across streams
+        (dict(quant = (8, 64), norm = mx.float32), [(1, 4)], [("three", 4)]),  # the fused tile reads a bf16 norm
+    )
+    for spec, shapes, routes in cases:
+        module = _stream_read(hidden_size = 2048, **{"lowrank": 256, **{k: v for k, v in spec.items() if k != "norm"}})
+        if "norm" in spec:
+            module.hc_norm.weight = module.hc_norm.weight.astype(spec["norm"])
+        fired.clear()
+        with decode.fused_qwen4_decode(module, _modules = [("mlp_hyper_connection", module)]):
+            run = decode._qwen4_fast_hc_plan(module)
+            for batch, rows in shapes:
+                entered = len(fired)
+                out = run(mx.random.normal((batch, rows, 8192)).astype(mx.bfloat16), None)
+                assert len(fired) == entered or out is not None
+        assert fired == routes
+    # A failed fused probe falls back to the three-launch route, also for the same shape.
+    monkeypatch.setattr(decode, "_QWEN4_FAST_HC_VERDICTS", {})
+    monkeypatch.setattr(decode, "_qwen4_tiled_hc_fused_project", lambda *args: tuple(v if v is None else v * mx.nan for v in fused(*args)))
+    module = _stream_read(hidden_size = 2048, lowrank = 256, quant = (8, 64))
+    with decode.fused_qwen4_decode(module, _modules = [("mlp_hyper_connection", module)]):
+        run = decode._qwen4_fast_hc_plan(module)
+        for norm in (mx.bfloat16, mx.bfloat16, mx.float32):  # the norm dtype is read at each launch
+            module.hc_norm.weight = module.hc_norm.weight.astype(norm)
+            fired.clear()
+            out = run(mx.random.normal((1, 4, 8192)).astype(mx.bfloat16), None)
+            assert out is not None and all(bool(mx.all(mx.isfinite(v)).item()) for v in (out if isinstance(out, tuple) else (out,)))
+            assert fired[-1] == ("three", 4)
+
+
+@pytest.mark.parametrize("failure", ["wrong_anchor", "launch", "eval", "stale"])
+def test_draft_chain_verdict_disables_after_a_failure(monkeypatch, failure):
+    monkeypatch.setattr(decode, "_DRAFT_CHAIN_VERDICTS", {})
+    monkeypatch.setattr(decode, "_DRAFT_CHAIN_OFF", False)
+    draft, target = mx.array([[3, 7, 5]]), mx.array([3, 7, 4, 8], mx.uint32)
+    accept = decode._draft_chain_accept
+    raw_eval = mx.eval
+    calls = []
+
+    def bad(drafts, chosen, length, nonce):
+        calls.append(length)
+        if failure == "launch":
+            raise RuntimeError("Metal library failed to build")
+        retained, anchor, echo = accept(drafts, chosen, length, nonce)
+        if failure == "eval":
+            def reject(*outputs):
+                if any(x is retained for x in outputs):
+                    raise RuntimeError(decode._FAILED_BUFFER)
+                return raw_eval(*outputs)
+            monkeypatch.setattr(mx, "eval", reject)
+        return retained, anchor + (failure == "wrong_anchor"), echo + (failure == "stale")
+
+    if failure in ("eval", "stale"):
+        retained, anchor = decode._checked_draft_chain_accept(draft, target, 3)
+        assert (retained.item(), anchor.item()) == (3, 4)
+    monkeypatch.setattr(decode, "_draft_chain_accept", bad)
+    if failure == "eval":
+        with pytest.raises(RuntimeError, match = "Command buffer"):
+            decode._checked_draft_chain_accept(draft, target, 3)
+        return
+    assert decode._checked_draft_chain_accept(draft, target, 3) is decode._checked_draft_chain_accept(draft[:, ::-1], target[::-1], 2) is None and calls == [3]
+
+
+def test_draft_chain_accept_matches_the_prefix_and_retained_position(monkeypatch):
+    monkeypatch.setattr(decode, "_DRAFT_CHAIN_VERDICTS", {})
+    draft = mx.array([[83, 19, 24, 24, 37, 5, 6, 7]], mx.int32)
+    for proposed, chosen, length, expected in (
+        (draft[:, :5], [2, 19, 24, 24, 37, 71], 5, (1, 2)),
+        (draft[:, :5], [83, 19, 72, 24, 37, 71], 5, (3, 72)),
+        (draft[:, 4::-1], [37, 24, 24, 19, 83, 41], 5, (6, 41)),
+        (draft[:, 4::-1], [37, 24, 24], 2, (3, 24)),
+        (draft[:, :7], [83, 19, 24, 24, 37, 5, 6, 9], 7, (8, 9)),
+        (draft, [83, 19, 24, 24, 37, 5, 6, 7, 9], 8, (9, 9)),
+    ):
+        retained, anchor = decode._checked_draft_chain_accept(proposed, mx.array(chosen, mx.uint32), length)
+        assert (retained.item(), anchor.item(), retained.dtype, anchor.dtype) == (*expected, mx.uint32, mx.uint32)
+    assert len(decode._DRAFT_CHAIN_VERDICTS) == 3
+    with mx.stream(mx.cpu): assert decode._checked_draft_chain_accept(draft[:, :5], mx.array([2, 19], mx.uint32), 1) is None and not decode._DRAFT_CHAIN_OFF
 
 
 @_needs_qwen4
@@ -2666,3 +2936,32 @@ def test_padded_row_decode_serves_flash_next_through_its_batch_invariant_forward
     with decode.exact_batch_invariant_decode(model), decode.exact_padded_row_decode(model):
         _equal(step(), stock)
         assert not gathers
+
+
+def test_checked_lane_operands_refuse_a_bad_specialization(monkeypatch):
+    m = decode.matmul
+    monkeypatch.setattr(m, "_LANE_FUSED_SUMS_VERDICTS", {})
+    launch, calls = m._lane_fused_sums_launch, []
+    bad = (7, 64)
+
+    def corrupt(rows, width, group, dtype):
+        kernel = launch(rows, width, group, dtype)
+        def run(**kwargs):
+            calls.append((rows, group))
+            *sums, xt = kernel(**kwargs)
+            return [*sums, xt[:, ::-1] if (rows, group) == bad else xt]
+        return run
+
+    monkeypatch.setattr(m, "_lane_fused_sums_launch", corrupt)
+    for rows, group in ((5, 32), (8, 64), (7, 128), (6, 64), bad):
+        values = mx.random.normal((rows, 1024), key = mx.random.key(753))
+        scale = mx.power(2.0, mx.random.randint(-18, 18, values.shape, key = mx.random.key(754)))
+        x = (values * scale).astype(mx.bfloat16)
+        stock, parts = m._lane_tensor_inputs(x, group, 8, "bias", None)
+        with monkeypatch.context() as patch:
+            patch.setattr(m, "qwen4_verify_operands", ContextVar("qwen4_operands", default = True))
+            for inputs, expected in ((x, (stock, *parts)), (x[::-1], (stock[:, ::-1], *(s[::-1] for s in parts)))):
+                xt, sums = m._lane_tensor_inputs(inputs, group, 8, "bias", None)
+                for a, b in zip((xt, *sums), expected, strict = True):
+                    _equal(a, b)
+        assert calls.count((rows, group)) == (1 if (rows, group) == bad else 2)

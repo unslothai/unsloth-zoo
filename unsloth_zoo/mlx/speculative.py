@@ -30,7 +30,7 @@ import re
 import sys
 import time
 import weakref
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from collections import deque
 from dataclasses import dataclass, field, replace
 from itertools import combinations, product
@@ -1709,10 +1709,48 @@ def _initial_tree_rows(model, controller, drafter, row):
     return rows
 
 
+# Wide verifies bind whole expert banks; mlx counts their full extent and would split each layer's command buffer.
+_VERIFY_BUFFER_MB = 256
+# Narrow Fast Verify rounds on SIMD-group GPUs are host-bound; fewer command buffers cut their encoding time.
+_SIMD_ROUND_ROWS, _SIMD_ROUND_BUFFER = 4, 400
+# mlx's own Metal defaults by architecture suffix; mx.config caches whatever default its first read passes.
+_MLX_BUFFER_DEFAULTS = {"MLX_MAX_OPS_PER_BUFFER": {"p": 20, "s": 50, "d": 50}, "MLX_MAX_MB_PER_BUFFER": {"s": 50, "d": 50}}
+
+
+def _mlx_buffer_setting(name):
+    from .attention import mlx_setting
+
+    architecture = str(mx.device_info(mx.gpu).get("architecture", ""))
+    return mlx_setting(name, _MLX_BUFFER_DEFAULTS[name].get(architecture[-1:], 40))
+
+
+def _buffer_budget(**floors):
+    if not (hasattr(getattr(mx, "config", None), "scoped_update") and mx.metal.is_available()):
+        return nullcontext()
+    try:
+        raised = {name: max(_mlx_buffer_setting(name), floor) for name, floor in floors.items()}
+    except (RuntimeError, ValueError):   # Metal built in but no reachable GPU
+        return nullcontext()
+    return mx.config.scoped_update(**raised)
+
+
+def _verify_buffer_budget():
+    return _buffer_budget(MLX_MAX_MB_PER_BUFFER = _VERIFY_BUFFER_MB)
+
+
+def _round_buffer_budget(fast_verify, rows):
+    from .inference import _simd_matrix_gpu
+
+    if not (fast_verify and rows <= _SIMD_ROUND_ROWS and _simd_matrix_gpu()):
+        return nullcontext()
+    return _buffer_budget(MLX_MAX_OPS_PER_BUFFER = _SIMD_ROUND_BUFFER, MLX_MAX_MB_PER_BUFFER = _SIMD_ROUND_BUFFER)
+
+
 class SpeculativeEngine:
     """Rows join and leave only between steps, each holding one pending token; caches hold the rest."""
 
     _taps: list[int] | None = None
+    _round_budget: ExitStack | None = None
 
     def __init__(self, model, controller: DraftController, drafter = None, logprobs: bool = False):
         from mlx_vlm.speculative.common import generation_stream, verify_forward
@@ -1851,7 +1889,12 @@ class SpeculativeEngine:
             self._extension_streak = False
             self._materialize_deferred()
         try:
-            emitted = self._round(plan, states) if plan.kind == "round" else None
+            with ExitStack() as budget:
+                self._round_budget = budget
+                try:
+                    emitted = self._round(plan, states) if plan.kind == "round" else None
+                finally:
+                    self._round_budget = None
             for taken in [emitted] if emitted is not None else self._plain(max(1, plan.length), states, waiting):
                 for row, tokens in zip(self._rows, taken):
                     if tokens or emitted is not None:
@@ -1901,6 +1944,14 @@ class SpeculativeEngine:
         if states[0].remaining is not None:
             depth = min(depth, states[0].remaining - 1)
         return (trained, depth) if depth > trained and self.drafter.extension_serves(self._rows[0].draft, depth) else None
+
+    def _size_round_budget(self, rows: int):
+        # Sized once the verify's rows are known: an adaptive round is planned wide and trimmed after drafting.
+        budget, self._round_budget = self._round_budget, None
+        if budget is not None:
+            # Fast Verify's routes run wherever its scope is installed, as `_verify` reads it; a failed probe installs none.
+            lane = getattr(self.lm, "_unsloth_lane_verify_scopes", 0) and not self.lm.training
+            budget.enter_context(_round_buffer_budget(lane, rows))
 
     def _verify_scope(self, plan: RoundPlan):
         from .inference import deeper_causal_verify
@@ -2024,15 +2075,16 @@ class SpeculativeEngine:
         return mx.concatenate([token for token, _ in drawn]), scores, self._hidden(out)
 
     def _verify(self, inputs: mx.array):
-        if getattr(self.lm, "_unsloth_lane_verify_scopes", 0) and inputs.size > 8 and not self.lm.training:
-            from .matmul import fast_lane_verify
+        with _verify_buffer_budget():
+            if getattr(self.lm, "_unsloth_lane_verify_scopes", 0) and inputs.size > 8 and not self.lm.training:
+                from .matmul import fast_lane_verify
 
-            scope = fast_lane_verify.set(True)
-            try:
-                return self._verify_block(inputs)
-            finally:
-                fast_lane_verify.reset(scope)
-        return self._verify_block(inputs)
+                scope = fast_lane_verify.set(True)
+                try:
+                    return self._verify_block(inputs)
+                finally:
+                    fast_lane_verify.reset(scope)
+            return self._verify_block(inputs)
 
     def _verify_block(self, inputs: mx.array):
         if self._exact:
@@ -2206,7 +2258,7 @@ class SpeculativeEngine:
         return [taken]
 
     def _round(self, plan: RoundPlan, states: list[RowState]) -> list[list[int]] | None:
-        from .inference import _defer_gdn_replay, first_use_work
+        from .inference import _checked_draft_chain_accept, _defer_gdn_replay, first_use_work
 
         if plan.tree:
             return self._tree_round(plan, states)
@@ -2227,7 +2279,7 @@ class SpeculativeEngine:
         draft_rows = [row.draft if spec.source == "draft" else None for row, spec in zip(rows, plan.rows)]
         cold = plan.trim and any(row is not None and (getattr(row, "prefetched", None) is None or getattr(row, "flushed", False))
                                  for row in draft_rows)
-        drafts, draft_seconds, catch_up_seconds, confidences = None, 0.0, 0.0, None
+        drafts, draft_seconds, catch_up_seconds, confidences, device_chain = None, 0.0, 0.0, None, False
         if depth:
             with mx.stream(self._stream):
                 # A round's few pairs replay as drafting; a plain window's backlog is replayed and timed apart.
@@ -2251,10 +2303,21 @@ class SpeculativeEngine:
                     width = plan.width
                     lengths = [spec.length if spec.source == "draft" else len(proposal) for spec, proposal in zip(plan.rows, proposals)]
                     inputs = inputs[:, :width]
-                columns = mx.arange(width - 1)[None]
-                drafting = mx.array([[spec.length if spec.source == "draft" else 0] for spec in plan.rows])
-                padded = mx.pad(drafts[:, : width - 1], [(0, 0), (0, max(width - 1 - draft_depth, 0))])
-                inputs = mx.concatenate([inputs[:, :1], mx.where(columns < drafting, padded, inputs[:, 1:])], axis = 1)
+                # A lone greedy row whose drafter drafts ahead: the GPU finds the accepted prefix and the next anchor, so
+                # the host never reads the drafts. Decided after the trim, which can leave the row no drafts to accept.
+                device_chain = (
+                    len(rows) == 1 and 0 < lengths[0] == width - 1 <= draft_depth and self._invariant
+                    and type(self.drafter) is ContextDrafter and self.drafter.confidences and self.drafter.predraft_rows
+                    and not rows[0].processors and rows[0].sample.temperature == 0
+                )
+                if device_chain:
+                    inputs = mx.concatenate([inputs[:, :1], drafts[:, :lengths[0]]], axis = 1)
+                else:
+                    columns = mx.arange(width - 1)[None]
+                    drafting = mx.array([[spec.length if spec.source == "draft" else 0] for spec in plan.rows])
+                    padded = mx.pad(drafts[:, : width - 1], [(0, 0), (0, max(width - 1 - draft_depth, 0))])
+                    inputs = mx.concatenate([inputs[:, :1], mx.where(columns < drafting, padded, inputs[:, 1:])], axis = 1)
+        self._size_round_budget(inputs.shape[0] * inputs.shape[1])
         entries = list(self._cache)
         with mx.stream(self._stream), _defer_gdn_replay(deferred), self._verify_scope(plan):
             logits, hidden, transaction = self._verify(inputs)
@@ -2266,7 +2329,8 @@ class SpeculativeEngine:
                 self.drafter.settle(self.draft_cache, draft_rows, depth - 1, [0] * len(rows))
             self.round_refusal = f"{type(self.lm).__name__} replaced its cache objects during a verify forward"
             return None
-        early = None
+        early = retained = None
+        device_chain = device_chain and hidden is not None
         try:
             with mx.stream(self._stream):
                 drawn = []
@@ -2280,7 +2344,20 @@ class SpeculativeEngine:
                 with mx.stream(self._stream):
                     early = prepare(draft_rows[0], hidden[0, : lengths[0] + 1], drawn[0][0], count)
             ahead = []
-            if depth and getattr(self.drafter, "predraft_rows", 0):
+            if device_chain:
+                target, score = drawn[0]
+                draft = draft_rows[0]
+                with mx.stream(self._stream):
+                    predraft = (functools.partial(self.drafter._predraft_retained, draft, hidden[0])
+                                if rows[0].remaining is None or rows[0].remaining > lengths[0] + 1 else None)
+                    result = _checked_draft_chain_accept(drafts, target, lengths[0], score, predraft)
+                device_chain = result is not None
+                if not device_chain and predraft is not None:
+                    draft.prefetched = draft.prefetched_confidence = draft.prefetched_tree = None
+                    self.drafter.discard(draft)
+            if device_chain:
+                retained, _ = result
+            elif depth and getattr(self.drafter, "predraft_rows", 0):
                 with mx.stream(self._stream):
                     for i, ((target, _), draft, length) in enumerate(zip(drawn, draft_rows, lengths)):
                         if draft is not None and (rows[i].remaining is None or rows[i].remaining > length + 1):
@@ -2290,22 +2367,27 @@ class SpeculativeEngine:
                 mx.async_eval([array for pair in drawn for array in pair if array is not None] + [count for _, count in ahead])
                 with mx.stream(self._stream):
                     ahead = [(i, count) for i, count in ahead if self.drafter.predraft(draft_rows[i], hidden[i], count, drawn[i][0][count])]
-            mx.eval([array for pair in drawn for array in pair if array is not None] + ([] if drafts is None else [drafts])
-                    + [count for _, count in ahead] + ([] if early is None else [early.count]))
+            if not device_chain or early is not None:
+                mx.eval([array for pair in drawn for array in pair if array is not None]
+                        + ([] if device_chain or drafts is None else [drafts])
+                        + [count for _, count in ahead] + ([] if early is None else [early.count]))
             targets = [target.tolist() for target, _ in drawn]
             scores = [None if score is None else score.tolist() for _, score in drawn]
-            if depth:
+            if depth and not device_chain:
                 drafted = drafts.tolist()
                 proposals = [
                     drafted[i][:length] if spec.source == "draft" else proposal
                     for i, (spec, length, proposal) in enumerate(zip(plan.rows, lengths, proposals))
                 ]
-            accepted = []
-            for proposal, target in zip(proposals, targets):
-                count = 0
-                while count < len(proposal) and proposal[count] == target[count]:
-                    count += 1
-                accepted.append(count)
+            if device_chain:
+                accepted = [retained.item() - 1]
+            else:
+                accepted = []
+                for proposal, target in zip(proposals, targets):
+                    count = 0
+                    while count < len(proposal) and proposal[count] == target[count]:
+                        count += 1
+                    accepted.append(count)
             for i, count in ahead:
                 if count.item() != accepted[i]:
                     self.drafter.discard(draft_rows[i])
@@ -2314,10 +2396,10 @@ class SpeculativeEngine:
                 accepted_drafts = [min(count, depth - 1) if spec.source == "draft" else 0 for spec, count in zip(plan.rows, accepted)]
                 kept = self.drafter.settle(self.draft_cache, draft_rows, depth - 1, accepted_drafts)
             emitted = []
-            for i, (row, proposal, target, count) in enumerate(zip(rows, proposals, targets, accepted)):
-                row.draft_n += len(proposal)
+            for i, (row, length, target, count) in enumerate(zip(rows, lengths, targets, accepted)):
+                row.draft_n += length
                 row.draft_n_accepted += count
-                taken = row.take(proposal[:count] + [target[count]], scores[i])
+                taken = row.take(target[:count + 1], scores[i])
                 if row.draft is not None and len(taken) > kept[i]:
                     # A head that kept its accepted draft entries already holds those pairs; record the rest.
                     with mx.stream(self._stream):
@@ -2330,18 +2412,21 @@ class SpeculativeEngine:
                     # The next round's drafts run on the GPU while the host commits this one; a copying row is likely to copy again.
                     self.drafter.prefetch([None if row.finished else draft for row, draft in zip(rows, draft_rows)])
             # On the verify's stream: on another, the next verify would wait on a fence for the commit's writes.
-            with mx.stream(self._stream), _defer_gdn_replay(deferred):
-                try:
-                    transaction.validate([count + 1 for count in accepted])
-                except RuntimeError:
-                    if len(rows) > 1:
-                        raise
-                    # State the transaction has no record of (Inkling's short convolutions): undo, forward the accepted prefix again.
-                    transaction.abort()
-                    self._materialize_deferred()
-                    self.lm(inputs[:, : accepted[0] + 1], cache = self._cache, **self._position_kwargs())
-                else:
-                    transaction.commit([count + 1 for count in accepted])
+            with mx.stream(self._stream), _defer_gdn_replay(deferred, retained):
+                prefix = [count + 1 for count in accepted]
+                fast_commit = getattr(transaction, "_unsloth_commit_single", None) if device_chain else None
+                if fast_commit is None or not fast_commit(prefix[0]):
+                    try:
+                        transaction.validate(prefix)
+                    except RuntimeError:
+                        if len(rows) > 1:
+                            raise
+                        # State the transaction has no record of (Inkling's short convolutions): undo, forward the accepted prefix again.
+                        transaction.abort()
+                        self._materialize_deferred()
+                        self.lm(inputs[:, : prefix[0]], cache = self._cache, **self._position_kwargs())
+                    else:
+                        transaction.commit(prefix)
                 if len(set(accepted)) > 1:
                     # A ragged commit grows BatchKVCache.left_padding in place, but qwen3_5 memoizes decode pads by that array's identity.
                     for entry in self._cache:
@@ -2377,7 +2462,7 @@ class SpeculativeEngine:
         """Wait out the round's committed state and prefetched block; after the bookkeeping, which their drafting hides."""
         # A stop token found at acceptance leaves a block drafted ahead that nothing reads; wait on live rows' blocks only.
         live = [row for row in self._rows if not row.finished]
-        if not self.controller.trims or not live:
+        if not (self.controller.trims and plan.trim) or not live:
             return
         mx.eval(committed,
                 *[row.draft.prefetched for row in live if getattr(row.draft, "prefetched", None) is not None],
@@ -2712,6 +2797,14 @@ class _ShortlistHead:
         best, exact = self._candidates(hidden)
         return mx.take_along_axis(best, mx.argmax(exact, axis = -1, keepdims = True), axis = -1).squeeze(-1)
 
+    def vocabulary_argmax(self, hidden: mx.array) -> mx.array:
+        """``argmax(self.logits(hidden))`` without the vocabulary-wide row: lowest id among ties, 0 for an all ``-inf`` row."""
+        best, exact = self._candidates(hidden)
+        ids = best.astype(mx.uint32)
+        top = mx.max(exact, axis = -1, keepdims = True)
+        lowest = mx.min(mx.where((exact == top) | mx.isnan(exact), ids, mx.array(0xFFFFFFFF, mx.uint32)), axis = -1)
+        return mx.where((top == -mx.inf).squeeze(-1), mx.zeros_like(lowest), lowest)
+
     def logits(self, hidden: mx.array) -> mx.array:
         """The table's logits at the candidates and -inf elsewhere, for a head that takes the argmax of its vocabulary head."""
         best, exact = self._candidates(hidden)
@@ -2959,6 +3052,66 @@ class HeadRow:
         return getattr(self.head, "_seed_token", None) is not None or bool(self.tokens)
 
 
+_SHORTLIST_HEAD_CONTRACT = {
+    "mlx_vlm.speculative.drafters.mtp_base": {
+        "AutoregressiveMTPDraftModel._set_seed_from_hidden": "910fcc24485f4661",
+        "AutoregressiveMTPDraftModel.draft_block": "3e8498155f0e7edd",
+    },
+}
+
+
+def _greedy_shortlist(head: nn.Module) -> _ShortlistHead | None:
+    fn = getattr(head, "_lm_head_fn", None)
+    owner = getattr(fn, "__self__", None)
+    return owner if isinstance(owner, _ShortlistHead) and getattr(fn, "__func__", None) is _ShortlistHead.logits else None
+
+
+@functools.cache
+def _shortlist_head_class(cls: type) -> type:
+    pinned = (cls._set_seed_from_hidden, cls.draft_block)
+
+    class _DirectGreedyShortlistHead(cls):
+        def _set_seed_from_hidden(self, hidden: mx.array, sampler, greedy: bool) -> None:
+            if greedy and (cls._set_seed_from_hidden, cls.draft_block) == pinned and (shortlist := _greedy_shortlist(self)) is not None:
+                self._seed_token = shortlist.vocabulary_argmax(hidden)
+                self._seed_hidden = hidden
+                return
+            super()._set_seed_from_hidden(hidden, sampler, greedy)
+
+        def draft_block(self, last_bonus, hidden: mx.array, cache, block_size: int, sampler,
+                        token_dtype: mx.Dtype = mx.int32, greedy: bool = False) -> mx.array:
+            if not greedy or (cls._set_seed_from_hidden, cls.draft_block) != pinned or (shortlist := _greedy_shortlist(self)) is None:
+                return super().draft_block(last_bonus, hidden, cache, block_size, sampler, token_dtype = token_dtype, greedy = greedy)
+            if self._input_embed is None:
+                raise RuntimeError("bind(target_model) must be called before draft_block() so the drafter can use the target embeddings and LM head.")
+            tok = mx.array([[last_bonus]], dtype = token_dtype) if isinstance(last_bonus, int) else last_bonus[:, None].astype(token_dtype)
+            h_prev, tokens, self._round_appended = hidden, [], 0
+            if self._seed_token is not None and self._seed_hidden is not None:
+                tok, h_prev = self._seed_token.astype(token_dtype), self._seed_hidden
+                tokens.append(tok)
+                self._seed_token = self._seed_hidden = None
+            while len(tokens) < block_size - 1:
+                logits_hidden, h_prev = self._forward_tokens(tok, h_prev, token_dtype)
+                self._round_appended += 1
+                tok = shortlist.vocabulary_argmax(logits_hidden)
+                tokens.append(tok)
+            self._draft_round += 1
+            return mx.concatenate(tokens, axis = 1)
+    return _DirectGreedyShortlistHead
+
+
+def _enable_direct_shortlist(head: nn.Module) -> None:
+    from .inference import _resolved_bindings
+
+    # mlx-vlm < 0.8 has no mtp_base, and an unimported module resolves as intact.
+    base = getattr(sys.modules.get("mlx_vlm.speculative.drafters.mtp_base"), "AutoregressiveMTPDraftModel", None)
+    if base is None or _resolved_bindings(_SHORTLIST_HEAD_CONTRACT) is None:
+        return
+    cls = type(head)
+    if isinstance(head, base) and cls._set_seed_from_hidden is base._set_seed_from_hidden and cls.draft_block is base.draft_block:
+        head.__class__ = _shortlist_head_class(cls)
+
+
 class HeadDrafter:
     """Heads keep draft state on the module, so each reply drafts with its own shallow copy."""
 
@@ -2979,6 +3132,7 @@ class HeadDrafter:
         if self._shortlist is not None:
             self._shortlist.prepare()
             head._lm_head_fn = self._shortlist.logits
+            _enable_direct_shortlist(head)
 
     def start(self, prompt: Sequence[int], hidden: mx.array | None, pending: int) -> tuple[HeadRow, list]:
         head = copy.copy(self.model)
@@ -3421,12 +3575,16 @@ class ContextDrafter:
     def predraft(self, row: ContextRow, hidden: mx.array, accepted: mx.array, anchor: mx.array) -> bool:
         """Prepares the next block before acceptance reaches the host, from the first ``accepted +
         1`` (device scalar) rows; ``push`` appends their context, ``discard`` drops it."""
+        return self._predraft_retained(row, hidden, accepted + 1, anchor)
+
+    def _predraft_retained(self, row: ContextRow, hidden: mx.array, retained: mx.array, anchor: mx.array) -> bool:
         if row.features or row.prefetched is not None or row.prefetched_tree is not None or not 0 < hidden.shape[0] <= self.predraft_rows:
             return False
         from .inference import PredraftCache
 
-        valid = mx.arange(hidden.shape[0]) <= accepted
-        row.predrafted = [PredraftCache(entry, valid, accepted + 1 + entry.offset) for entry in row.cache]
+        valid = mx.arange(hidden.shape[0]) < retained
+        positions = {offset: retained + offset for offset in {entry.offset for entry in row.cache}}
+        row.predrafted = [PredraftCache(entry, valid, positions[entry.offset]) for entry in row.cache]
         depth = self._prepared_depth(row)
         row.empty_context = mx.zeros((1, 0, hidden.shape[-1]), hidden.dtype)
         if row.tree_rows:
@@ -3513,7 +3671,7 @@ def _built(wrapper, model: nn.Module, target: nn.Module, *, lazy: bool = False, 
 
 def _build_pinned(wrapper, model, target, lazy, quantize, kwargs):
     quantized = any(key.endswith(".scales") for key, _ in tree_flatten(model.parameters()))
-    if quantize and wrapper in (MTPDrafter, ContextDrafter) and not quantized and (bits := int(os.environ.get("UNSLOTH_MLX_DRAFTER_BITS", "4"))):
+    if quantize and wrapper in (MTPDrafter, _Qwen4HeadDrafter, ContextDrafter) and not quantized and (bits := int(os.environ.get("UNSLOTH_MLX_DRAFTER_BITS", "4"))):
         # At 4 bits these drafters accept within ~2% of bf16 at under a third of the memory, and verification keeps
         # the output exact either way. A checkpoint that quantized its drafter chose what to leave in full precision.
         nn.quantize(model, group_size = 64, bits = bits, class_predicate = lambda name, layer: (
@@ -4032,4 +4190,7 @@ def native_mtp_drafter(model_path: str | Path, target: nn.Module, *, lazy: bool 
 
     if DRAFTER_KIND_BY_MODEL_TYPE.get(splitter.output_model_type) == "dflash":
         return _built(ContextDrafter, model, target, lazy = lazy, fast_verify = fast_verify, **kwargs)
+    if (quantization is None and splitter.output_model_type == "qwen4_exp_mtp" and target is not None
+            and any(key.endswith(".scales") for key, _ in tree_flatten(target.parameters()))):
+        kwargs.setdefault("quantize", True)
     return _head_drafter(model, target, lazy = lazy, fast_verify = fast_verify, **kwargs)

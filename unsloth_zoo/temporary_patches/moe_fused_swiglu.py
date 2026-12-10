@@ -13,7 +13,8 @@
 #
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""Fused MoE SwiGLU / gpt-oss clamped SwiGLU over gate_up that saves only gate_up for backward.
+"""Fused MoE SwiGLU / gpt-oss clamped SwiGLU / Inkling 2 softcapped SwiGLU over gate_up that saves only gate_up for
+backward.
 
 eager_rounding=True replays the eager ATen op chain (bit-identical fwd + bwd); False rounds once.
 UNSLOTH_MOE_FUSED_SWIGLU: 0 off, 1 eager frames only (default), 2 also compiled frames. CUDA only
@@ -22,6 +23,7 @@ UNSLOTH_MOE_FUSED_SWIGLU: 0 off, 1 eager frames only (default), 2 also compiled 
 __all__ = [
     "ACT_SILU",
     "ACT_GPTOSS",
+    "ACT_INKLING_SOFTCAP",
     "moe_fused_swiglu",
     "moe_swiglu_reference",
     "moe_swiglu_backward_reference",
@@ -49,6 +51,9 @@ except Exception:  # pragma: no cover - no Triton / libdevice, no fused kernel
 
 ACT_SILU = 0
 ACT_GPTOSS = 1
+# Inkling 2: tanh(g / cg) * cg * sigmoid(g) * (tanh(u / cu) * cu), all in fp32 from 16-bit gate_up, one rounding at the
+# end. The kernels take cg as alpha and cu as limit.
+ACT_INKLING_SOFTCAP = 2
 
 # [forward, backward] launches, for engagement tests.
 FUSED_SWIGLU_CALLS = [0, 0]
@@ -130,8 +135,17 @@ def _split(gate_up, interleaved):
     return gate_up.chunk(2, dim = -1)
 
 
+def _inkling_softcap(x, cap):
+    return torch.tanh(x / cap) * cap
+
+
 def moe_swiglu_reference(gate_up, act = ACT_SILU, interleaved = False, alpha = 1.702, limit = 7.0, eager_rounding = True):
     dtype = gate_up.dtype
+    if act == ACT_INKLING_SOFTCAP:
+        # transformers' Inkling2(Loop)SoftcappedSwiGLU: fp32 throughout either way.
+        gate, up = _split(gate_up, interleaved)
+        gate, up = gate.float(), up.float()
+        return (_inkling_softcap(gate, alpha) * torch.sigmoid(gate) * _inkling_softcap(up, limit)).to(dtype)
     if not eager_rounding:
         gate_up = gate_up.float()
     gate, up = _split(gate_up, interleaved)
@@ -145,8 +159,33 @@ def moe_swiglu_reference(gate_up, act = ACT_SILU, interleaved = False, alpha = 1
     return out.to(dtype)
 
 
+def _inkling_softcap_backward_reference(grad, gate_up, interleaved, gate_cap, up_cap):
+    # Eager autograd's op chain (tanh_backward / sigmoid_backward are differentiable for create_graph).
+    gate, up = _split(gate_up, interleaved)
+    gate, up, grad = gate.float(), up.float(), grad.float()
+    tg = torch.tanh(gate / gate_cap)
+    sg = torch.sigmoid(gate)
+    tu = torch.tanh(up / up_cap)
+    a = tg * gate_cap
+    p = a * sg
+    d_p = grad * (tu * up_cap)
+    d_b = grad * p
+    d_a = d_p * sg
+    d_sg = d_p * a
+    d_gate = torch.ops.aten.tanh_backward(d_a * gate_cap, tg) / gate_cap + torch.ops.aten.sigmoid_backward(d_sg, sg)
+    d_up = torch.ops.aten.tanh_backward(d_b * up_cap, tu) / up_cap
+    dtype = gate_up.dtype
+    if interleaved:
+        # Eager casts each slice's grad, then sums the two strided scatters: -0.0 + 0.0 is +0.0.
+        d = torch.stack((d_gate.to(dtype), d_up.to(dtype)), dim = -1).flatten(-2)
+        return d + torch.zeros((), dtype = dtype, device = d.device)
+    return torch.cat((d_gate, d_up), dim = -1).to(dtype)
+
+
 def moe_swiglu_backward_reference(grad, gate_up, act = ACT_SILU, interleaved = False, alpha = 1.702, limit = 7.0, eager_rounding = True):
     dtype = gate_up.dtype
+    if act == ACT_INKLING_SOFTCAP:
+        return _inkling_softcap_backward_reference(grad, gate_up, interleaved, alpha, limit)
     if not eager_rounding:
         gate_up, grad = gate_up.float(), grad.float()
     gate, up = _split(gate_up, interleaved)
@@ -225,10 +264,15 @@ if triton is not None:
     def _sigmoid(x):
         return _rcp_rn(1.0 + libdevice.exp(-x))
 
+    @triton.jit
+    def _tanh_backward(d, t):
+        # ATen's a * (1 - b * b), with the fma nvcc contracts 1 - b * b to.
+        return d * tl.fma(-t, t, 1.0)
+
     # M (routed rows) runtime: BLOCK_M already buckets it; no extra %16 / == 1 variant per token count.
     @triton.jit(do_not_specialize = ["M"])
     def _swiglu_fwd_kernel(
-        GU, OUT, M, N, s_gm, s_gc, s_om, ALPHA, LIMIT,
+        GU, OUT, M, N, s_gm, s_gc, s_om, ALPHA, LIMIT, INV_ALPHA, INV_LIMIT,
         ACT: tl.constexpr, INTERLEAVED: tl.constexpr, ROUND: tl.constexpr,  # 1 gpt-oss clamp, else silu / interleaved / eager rounding
         BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,  # tile rows / tile intermediate cols
     ):
@@ -237,7 +281,12 @@ if triton is not None:
         mask = (rows[:, None] < M) & (cols[None, :] < N)
         DT: tl.constexpr = OUT.dtype.element_ty
         g, u, g_col, u_col = _load_gate_up(GU, rows, cols, mask, s_gm, s_gc, N, INTERLEAVED)
-        if ACT == 1:
+        if ACT == 2:
+            # ATen divides by a scalar as a multiply by its fp32 reciprocal (INV_*).
+            a = libdevice.tanh(g * INV_ALPHA) * ALPHA
+            b = libdevice.tanh(u * INV_LIMIT) * LIMIT
+            y = (a * _sigmoid(g)) * b
+        elif ACT == 1:
             gc, uc = _clamp_gptoss(g, u, LIMIT, ROUND, DT)
             t = _rnd(gc * ALPHA, ROUND, DT)
             sg = _rnd(_sigmoid(t), ROUND, DT)
@@ -251,7 +300,7 @@ if triton is not None:
 
     @triton.jit(do_not_specialize = ["M"])
     def _swiglu_bwd_kernel(
-        DY, GU, DGU, M, N, s_dm, s_dc, s_gm, s_gc, s_om, ALPHA, LIMIT,
+        DY, GU, DGU, M, N, s_dm, s_dc, s_gm, s_gc, s_om, ALPHA, LIMIT, INV_ALPHA, INV_LIMIT,
         ACT: tl.constexpr, INTERLEAVED: tl.constexpr, ROUND: tl.constexpr,  # 1 gpt-oss clamp, else silu / interleaved / eager rounding
         G_MAX_INC: tl.constexpr, U_MAX_INC: tl.constexpr, U_MIN_INC: tl.constexpr,  # clamp bounds inclusive: gate max / up max / up min
         BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,  # tile rows / tile intermediate cols
@@ -262,7 +311,18 @@ if triton is not None:
         DT: tl.constexpr = DGU.dtype.element_ty
         g, u, g_col, u_col = _load_gate_up(GU, rows, cols, mask, s_gm, s_gc, N, INTERLEAVED)
         dy = tl.load(DY + rows[:, None] * s_dm + cols[None, :].to(tl.int64) * s_dc, mask = mask, other = 0.0).to(tl.float32)
-        if ACT == 1:
+        if ACT == 2:
+            tg = libdevice.tanh(g * INV_ALPHA)
+            sg = _sigmoid(g)
+            tu = libdevice.tanh(u * INV_LIMIT)
+            a = tg * ALPHA
+            d_p = dy * (tu * LIMIT)
+            d_b = dy * (a * sg)
+            d_a = d_p * sg
+            d_sg = d_p * a
+            d_gate = _tanh_backward(d_a * ALPHA, tg) * INV_ALPHA + (d_sg * (1.0 - sg)) * sg
+            d_up = _tanh_backward(d_b * LIMIT, tu) * INV_LIMIT
+        elif ACT == 1:
             gc, uc = _clamp_gptoss(g, u, LIMIT, ROUND, DT)
             t = _rnd(gc * ALPHA, ROUND, DT)
             sg = _rnd(_sigmoid(t), ROUND, DT)
@@ -307,6 +367,18 @@ if triton is not None:
         tl.store(out_row + u_col[None, :], d_up, mask = mask)
 
 
+def _inverses(act, alpha, limit, device):
+    # ATen's x / scalar is x * inv; how inv is rounded varies by torch release, so read it off this device's own divide.
+    if int(act) != ACT_INKLING_SOFTCAP:
+        return 0.0, 0.0
+    key = ("inv", str(device), float(alpha), float(limit))
+    hit = _CACHE.get(key)
+    if hit is None:
+        one = torch.ones(1, dtype = torch.float32, device = device)
+        hit = _CACHE[key] = tuple(float(one / float(c)) for c in (alpha, limit))
+    return hit
+
+
 def _blocks(N):
     # Least-padding column tile (>= 128, must save > N/8), ~2048 elements per program.
     N = max(int(N), 1)
@@ -327,6 +399,7 @@ def _as_2d(t, width):
 
 
 def _launch_fwd(gate_up, act, interleaved, alpha, limit, eager_rounding):
+    gate_up = gate_up.resolve_neg()  # Triton reads raw memory: a neg bit would be lost
     two_i = gate_up.shape[-1]
     N = two_i // 2
     out = torch.empty((*gate_up.shape[:-1], N), dtype = gate_up.dtype, device = gate_up.device)
@@ -339,7 +412,7 @@ def _launch_fwd(gate_up, act, interleaved, alpha, limit, eager_rounding):
     grid = (triton.cdiv(M, block_m), triton.cdiv(N, block_n))
     with torch.cuda.device(gate_up.device):
         _swiglu_fwd_kernel[grid](
-            gu, o2, M, N, gu.stride(0), gu.stride(1), o2.stride(0), float(alpha), float(limit),
+            gu, o2, M, N, gu.stride(0), gu.stride(1), o2.stride(0), float(alpha), float(limit), *_inverses(act, alpha, limit, gate_up.device),
             ACT = int(act), INTERLEAVED = bool(interleaved), ROUND = bool(eager_rounding) and gate_up.dtype != torch.float32,
             BLOCK_M = block_m, BLOCK_N = block_n, num_warps = 4, enable_fp_fusion = False,
         )
@@ -347,6 +420,7 @@ def _launch_fwd(gate_up, act, interleaved, alpha, limit, eager_rounding):
 
 
 def _launch_bwd(grad, gate_up, act, interleaved, alpha, limit, eager_rounding):
+    gate_up = gate_up.resolve_neg()
     two_i = gate_up.shape[-1]
     N = two_i // 2
     d_gate_up = torch.empty(gate_up.shape, dtype = gate_up.dtype, device = gate_up.device)
@@ -354,8 +428,7 @@ def _launch_bwd(grad, gate_up, act, interleaved, alpha, limit, eager_rounding):
     M = gu.shape[0]
     if M == 0 or N == 0:
         return d_gate_up
-    if grad.dtype != gate_up.dtype:
-        grad = grad.to(gate_up.dtype)
+    grad = grad.to(gate_up.dtype).resolve_neg()
     dy = _as_2d(grad, N)
     dgu = d_gate_up.view(M, two_i)
     g_max, u_max, u_min = _clamp_grad_boundaries()
@@ -364,7 +437,7 @@ def _launch_bwd(grad, gate_up, act, interleaved, alpha, limit, eager_rounding):
     with torch.cuda.device(gate_up.device):
         _swiglu_bwd_kernel[grid](
             dy, gu, dgu, M, N, dy.stride(0), dy.stride(1), gu.stride(0), gu.stride(1), dgu.stride(0),
-            float(alpha), float(limit),
+            float(alpha), float(limit), *_inverses(act, alpha, limit, gate_up.device),
             ACT = int(act), INTERLEAVED = bool(interleaved), ROUND = bool(eager_rounding) and gate_up.dtype != torch.float32,
             G_MAX_INC = g_max, U_MAX_INC = u_max, U_MIN_INC = u_min,
             BLOCK_M = block_m, BLOCK_N = block_n, num_warps = 4, enable_fp_fusion = False,
@@ -418,7 +491,11 @@ class _FusedSwiGLU(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad):
         (gate_up,) = ctx.saved_tensors
-        if torch.is_grad_enabled():  # create_graph=True: differentiable replay
+        # create_graph; for Inkling also batched grads (a pointerless BatchedTensor) and torch modes (make_fx would
+        # record the empty output, not the raw Triton write): PyTorch replay.
+        if torch.is_grad_enabled() or (
+            ctx.cfg[0] == ACT_INKLING_SOFTCAP and (_functorch_active(grad) or torch_mode_active())
+        ):
             d = moe_swiglu_backward_reference(grad, gate_up, *ctx.cfg)
         else:
             d = _bwd_impl(grad, gate_up, *ctx.cfg)
@@ -474,6 +551,26 @@ def _register_ops():
 
 
 _FUSED_SWIGLU_OP = _register_ops() if triton is not None else None
+
+
+def _functorch_active(grad = None):
+    # torch.func transforms, or is_grads_batched's legacy BatchedTensor: Triton cannot take its pointer.
+    active = getattr(torch._C, "_are_functorch_transforms_active", None)
+    if active is not None and active():
+        return True
+    legacy = getattr(torch._C._functorch, "is_legacy_batchedtensor", None)
+    return grad is not None and legacy is not None and legacy(grad)
+
+
+def torch_mode_active() -> bool:
+    # Dispatch modes (make_fx, FakeTensor, selective checkpoint) and function modes (pre-dispatch make_fx, op overrides,
+    # torch.device): they see neither the raw Triton write nor its fp32 math.
+    pre_dispatch = getattr(torch._ops, "_len_torch_dispatch_stack_pre_dispatch", None)
+    return (
+        torch._C._len_torch_dispatch_stack() > 0
+        or torch._C._len_torch_function_stack() > 0
+        or (pre_dispatch is not None and pre_dispatch() > 0)
+    )
 
 
 def _bits_equal(a, b):

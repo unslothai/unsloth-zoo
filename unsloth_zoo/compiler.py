@@ -2550,6 +2550,7 @@ def create_new_function(
             "try:\n"
             "    from moe_utils import (\n"
             "        forward_moe_backend,\n"
+            "        forward_moe_backend_rows,\n"
             "        select_moe_backend,\n"
             "        forward_native_grouped_mm,\n"
             "        forward_triton_grouped_gemm,\n"
@@ -5263,11 +5264,34 @@ torch_is_compiling = torch.compiler.is_compiling
 # torch 2.8 / 2.9 inductor miscompiles addmm(alpha = scaling, beta = 1) traced inside a
 # compiled block (e.g. the VLM decoder MLP), forward and backward; fixed in 2.10 (unsloth#3271).
 torch_lora_no_compiled_addmm = tuple(int(v) for v in torch.__version__.split(".")[:2]) < (2, 10)
+# ROCm gfx12: the A / B weight gradients contract over tokens; pad that GEMM's K tail (rocm_gemm_ktail.py).
+# Empty (and so never taken, with no guard on x) everywhere else.
+from unsloth_zoo.rocm_gemm_ktail import (
+    KTAIL_DEVICES as torch_lora_ktail_devices,
+    KTAIL_FORCE as torch_lora_ktail_force,
+    ktail_pad as torch_lora_ktail_pad,
+    lora_ktail_forward as torch_lora_ktail_forward,
+)
 # @torch.compile(fullgraph = False, dynamic = True, options = torch_compile_options)
 def lora_forward(result, lora_A, lora_B, dropout, x, scaling):
     # Use result.dtype (bfloat16 from base layer) since x may have been cast to float32
     # by _cast_input_dtype when autocast is disabled
     target_dtype = result.dtype
+    if (torch_lora_ktail_devices or torch_lora_ktail_force) and torch_lora_ktail_pad(x):
+        no_addmm = torch_lora_no_compiled_addmm and torch_is_compiling()
+        output = torch_lora_ktail_forward(
+            result,
+            dropout(x).to(target_dtype),
+            lora_A.weight.to(target_dtype),
+            lora_B.weight.to(target_dtype),
+            scaling,
+            no_addmm,
+        )
+        bias = lora_B.bias
+        if bias is not None:
+            bias = bias.to(target_dtype)
+            output = output + scaling * bias if no_addmm else torch_add(output, bias, alpha = scaling)
+        return output
     xA = dropout(x).to(target_dtype) @ lora_A.weight.to(target_dtype).t()
     if torch_lora_no_compiled_addmm and torch_is_compiling():
         output = result + scaling * (xA @ lora_B.weight.to(target_dtype).t())

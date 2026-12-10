@@ -20,7 +20,9 @@ the per-query loop; ~102 GB PLE table streamed unless UNSLOTH_FROZEN_TABLE=gpu""
 
 __all__ = ["patch_qwen4_exp", "patch_qwen4_exp_frozen_table"]
 
+import inspect
 import os
+import sys
 import weakref
 
 import torch
@@ -573,7 +575,7 @@ def _is_transformers_indexer_forward(function):
         pass
     code = getattr(function, "__code__", None)
     filename = str(getattr(code, "co_filename", "")).replace("\\", "/")
-    return "/transformers/models/qwen4_exp/" in filename or "/transformers/models/qwen4_moe/" in filename
+    return any(f"/transformers/models/{family}/" in filename for family in ("qwen4_exp", "qwen4_moe", "qwen4"))
 
 
 def _reference_returns_float_mask(function):
@@ -721,8 +723,8 @@ def patch_qwen4_exp_frozen_table(modeling=None, prefix="Qwen4Exp"):
 
 
 def patch_qwen4_exp():
-    # qwen4_moe (Qwen4-35B-A3B) is a copy of qwen4_exp under Qwen4Moe* names, not a subclass.
-    for load, prefix in ((_qwen4_exp_modeling, "Qwen4Exp"), (_qwen4_moe_modeling, "Qwen4Moe")):
+    # qwen4_moe and dense qwen4 copy qwen4_exp's top-k QSA attention under their own names, not as subclasses.
+    for load, prefix in ((_qwen4_exp_modeling, "Qwen4Exp"), (_qwen4_moe_modeling, "Qwen4Moe"), (_qwen4_modeling, "Qwen4")):
         try:
             modeling = load()
         except Exception:
@@ -737,6 +739,11 @@ def _qwen4_exp_modeling():
 
 def _qwen4_moe_modeling():
     import transformers.models.qwen4_moe.modeling_qwen4_moe as modeling
+    return modeling
+
+
+def _qwen4_modeling():
+    import transformers.models.qwen4.modeling_qwen4 as modeling
     return modeling
 
 
@@ -1057,11 +1064,56 @@ def _qsa_topk_select_rows(q, k, attention_mask, budget, group_size, head_dim, ro
     return torch.cat(out, dim=1)
 
 
+_TOPK_COMPILED_INDEXER = {}
+QWEN4_QSA_INDEXER_COMPILE_STATS = {"compiled": 0, "eager": 0}
+
+
+def _topk_compiled_indexer(module, reference):
+    """Stock indexer forward compiled with the options of the family's Unsloth compiled module, if one exists.
+
+    The compiler emits the patched forward uncompiled, so calls handed back to the stock forward ran eagerly.
+    UNSLOTH_QWEN4_QSA_COMPILED_INDEXER=0 or UNSLOTH_COMPILE_DISABLE disables."""
+    # An outer compile already traces the stock forward.
+    if torch.compiler.is_compiling():
+        return reference
+    # Named from the reference, not the instance: block compile can leave the stock class in place.
+    family = str(getattr(reference, "__module__", "")).split(".")
+    owner = f"unsloth_compiled_module_{family[-2]}" if len(family) >= 2 else ""
+    compiled_module = sys.modules.get(owner)
+    options = getattr(compiled_module, "torch_compile_options", None)
+    off = ("0", "false", "off", "no")
+    if (
+        not isinstance(options, dict)
+        or os.environ.get("UNSLOTH_QWEN4_QSA_COMPILED_INDEXER", "1").strip().lower() in off
+        or os.environ.get("UNSLOTH_COMPILE_DISABLE", "0") in ("1", "partial")
+    ):
+        QWEN4_QSA_INDEXER_COMPILE_STATS["eager"] += 1
+        return reference
+    key = (reference, compiled_module)
+    compiled = _TOPK_COMPILED_INDEXER.get(key)
+    if compiled is None:
+        # unsloth_compile_transformers(disable=True) still builds the module but rebinds no forward from it.
+        modeling = sys.modules.get(reference.__module__)
+        cache_file = getattr(compiled_module, "__file__", None)
+        installed = modeling is not None and cache_file is not None and any(
+            getattr(getattr(inspect.unwrap(vars(value)["forward"]), "__code__", None), "co_filename", None) == cache_file
+            for value in list(vars(modeling).values())
+            if isinstance(value, type) and callable(vars(value).get("forward"))
+        )
+        compiled = reference
+        if installed:
+            from .utils import torch_compile_with_fallback
+            compiled = torch_compile_with_fallback(fullgraph = False, dynamic = True, options = options)(reference)
+        _TOPK_COMPILED_INDEXER[key] = compiled
+    QWEN4_QSA_INDEXER_COMPILE_STATS["eager" if compiled is reference else "compiled"] += 1
+    return compiled
+
+
 def qwen4_topk_indexer_forward(self, hidden_states, position_embeddings, attention_mask, cache=None, **kwargs):
     # Compiler copies this source into its cache: use only `torch`, `self`, the arguments, the lazy imports.
     import sys
     from unsloth_zoo.temporary_patches.qwen4_exp import (
-        _topk_reference, _qsa_topk_rows, _qsa_topk_select_rows, QWEN4_QSA_TOPK_STATS,
+        _topk_reference, _qsa_topk_rows, _qsa_topk_select_rows, QWEN4_QSA_TOPK_STATS, _topk_compiled_indexer,
     )
     reference = _topk_reference(self, "indexer")
     batch_size, seq_length, _ = hidden_states.shape
@@ -1069,6 +1121,7 @@ def qwen4_topk_indexer_forward(self, hidden_states, position_embeddings, attenti
     rows = 0 if cache is not None else _qsa_topk_rows(batch_size, seq_length, self.index_n_heads, groups_total)
     modeling = sys.modules.get(reference.__module__)
     if rows == 0 or modeling is None or not hasattr(modeling, "prepare_compression_groups"):
+        reference = _topk_compiled_indexer(self, reference)
         return reference(self, hidden_states, position_embeddings, attention_mask, cache=cache, **kwargs)
     if not torch.compiler.is_compiling():
         QWEN4_QSA_TOPK_STATS["chunked"] += 1

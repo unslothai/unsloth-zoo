@@ -85,6 +85,9 @@ def gc_module(monkeypatch):
     monkeypatch.setattr(gc_module, "_HOST_HELD_BASELINE", None, raising = False)
     monkeypatch.setattr(gc_module, "DEVICE_TYPE", "cuda", raising = False)
     monkeypatch.delenv("UNSLOTH_GC_PINNED_MAX_GB", raising = False)
+    # A host's own pinned knob would seed the policy these tests set through `allocator`.
+    for var in ("PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_HIP_ALLOC_CONF", "PYTORCH_ALLOC_CONF"):
+        monkeypatch.delenv(var, raising = False)
     return gc_module
 
 

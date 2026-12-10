@@ -503,3 +503,63 @@ def test_concurrent_direct_refusals_fall_back_without_closing_under_other_reader
     f.close()
     with pytest.raises(OSError):
         os.fstat(dfd)
+
+
+def _experts(n_experts = 4, rows = 32, cols = 512, seed = 0):
+    return {name: _q4k(n_experts * rows, cols, seed + k).view(n_experts, rows, -1)
+            for k, name in enumerate(("gate", "up", "down"))}
+
+
+def _expert_tensors(experts):
+    E, rows, _ = experts["gate"].shape
+    return {f"blk.0.ffn_{name}_exps.weight": (Q4_K, (E, rows, 512), experts[name])
+            for name in ("gate", "up", "down")}
+
+
+@_tier
+def test_expert_stacks_fused_by_rows_are_read_in_place(tmp_path):
+    experts = _experts()
+    _write_gguf(str(tmp_path / "m.gguf"), _expert_tensors(experts))
+    index = _disk.checkpoint_index(_Named(str(tmp_path), "m.gguf"))
+    fused = torch.cat([experts["gate"], experts["up"]], dim = 1).contiguous()
+    params = [nn.Parameter(fused, requires_grad = False), nn.Parameter(experts["down"].clone(), requires_grad = False)]
+    assert index.match(fused.reshape(-1)) is None
+    pieces = index.match_rows(fused.reshape(-1), fused.shape[-1])
+    assert pieces is not None and len(pieces) == 2 * fused.shape[0]
+    assert sum(n for _, _, n, _ in pieces) == fused.numel()
+    layout, size = _layout(params)
+    region = _disk.inplace_region(index, params, layout, size)
+    assert isinstance(region, _disk.CheckpointRegion)
+    assert region.ckpt_bytes == sum(p.data.nbytes for p in params) and region.written == 0
+    assert _disk.live_spill() is None
+    _check_region(region, params, layout)
+    # A staged fetch reads the gate and up stacks as two spans, not one read per expert.
+    plan = region.stage_plan(0, size)
+    assert plan is not None and len(plan[0]) <= 3
+    stage = torch.zeros(plan[2], dtype = torch.uint8)
+    for read, off, length, at in plan[0]:
+        (read or region.read)(off, stage[at:at + length])
+    whole = torch.full((size,), 7, dtype = torch.uint8)
+    for s, r, m in plan[1]:
+        whole[r:r + m] = stage[s:s + m]
+    for p, off in zip(params, layout):
+        assert torch.equal(whole[off:off + p.data.nbytes], p.data.reshape(-1))
+
+
+@_tier
+def test_rows_the_file_does_not_hold_fall_back_to_the_spill(tmp_path):
+    experts = _experts()
+    _write_gguf(str(tmp_path / "m.gguf"), _expert_tensors(experts))
+    index = _disk.checkpoint_index(_Named(str(tmp_path), "m.gguf"))
+    fused = torch.cat([experts["gate"], experts["up"]], dim = 1).contiguous()
+    permuted = torch.cat([experts["up"], experts["gate"].flip(1)], dim = 1).contiguous()
+    changed = fused.clone()
+    changed[2, 40, 7] ^= 1
+    for bad in (permuted, changed):
+        assert index.match_rows(bad.reshape(-1), bad.shape[-1]) is None
+        params = [nn.Parameter(experts["down"].clone(), requires_grad = False), nn.Parameter(bad, requires_grad = False)]
+        layout, size = _layout(params)
+        region = _disk.inplace_region(index, params, layout, size)
+        assert region.ckpt_bytes == params[0].data.nbytes
+        assert region.written == _disk._round_up(params[1].data.nbytes)
+        _check_region(region, params, layout)

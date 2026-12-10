@@ -3021,6 +3021,22 @@ def _moe_uses_new_packed_expert_weights(module) -> bool:
     return False
 
 
+def forward_moe_backend_post_expert_norm(self, backend, hidden_states, top_k_index, top_k_weights):
+    """Post-norm route: the expert-output norm precedes the routing weights, so the backend runs unit-weight rows."""
+    # This Unsloth Zoo code section is licensed under AGPL3
+    num_tokens, top_k = top_k_index.shape
+    rows = hidden_states.repeat_interleave(top_k, dim = 0) if top_k != 1 else hidden_states
+    expert_ids = top_k_index.reshape(-1)
+    unit_weights = torch.ones_like(top_k_weights).reshape(-1, 1)
+    proj_out = backend(self, rows, expert_ids.unsqueeze(-1), unit_weights)
+    # transformers 5.26+ call the class's _apply_post_expert_norm; earlier releases call its post_expert_norm module.
+    apply_norm = getattr(self, "_apply_post_expert_norm", None)
+    proj_out = apply_norm(proj_out, expert_ids) if apply_norm is not None else self.post_expert_norm(proj_out)
+    # fp32 routing weights promote the product, as in transformers' own weighted sum.
+    weighted = proj_out.view(num_tokens, top_k, -1) * top_k_weights.unsqueeze(-1)
+    return weighted.sum(dim = 1).to(hidden_states.dtype)
+
+
 def forward_moe_backend(
     self,
     hidden_states: torch.Tensor,
@@ -3030,11 +3046,10 @@ def forward_moe_backend(
     """Dispatch MoE forward to the selected backend (keeps model-specific patches minimal)."""
     # This Unsloth Zoo code section is licensed under AGPL3
 
+    # Same parameters as the experts forward it replaces: patch_function refuses a count mismatch.
     # Absolute imports: this function is also copied into
     # unsloth_compiled_cache/moe_utils.py where relative imports of sibling
     # helpers don't resolve (only the dispatcher is copied).
-    # Keep `except ImportError` around ONLY the import; runtime errors in the
-    # bnb4bit/fp8 path must propagate, not fall through to a crashing backend.
     # Under Unsloth gradient checkpointing the backward replay takes the routing the first
     # (no-grad) pass used: the two passes run differently compiled graphs that can round a
     # router input across a top-k boundary.
@@ -3045,6 +3060,25 @@ def forward_moe_backend(
         pass
     if moe_checkpoint_routing is not None:
         top_k_index, top_k_weights = moe_checkpoint_routing(self, top_k_index, top_k_weights)
+    if getattr(self, "has_post_expert_norm", False):
+        from unsloth_zoo.temporary_patches.moe_utils import forward_moe_backend_post_expert_norm
+        return forward_moe_backend_post_expert_norm(
+            self, forward_moe_backend_rows, hidden_states, top_k_index, top_k_weights
+        )
+    return forward_moe_backend_rows(self, hidden_states, top_k_index, top_k_weights)
+
+
+def forward_moe_backend_rows(
+    self,
+    hidden_states: torch.Tensor,
+    top_k_index: torch.Tensor,
+    top_k_weights: torch.Tensor,
+) -> torch.Tensor:
+    """forward_moe_backend after routing: also the per-(token, expert) rows of forward_moe_backend_post_expert_norm."""
+    # This Unsloth Zoo code section is licensed under AGPL3
+
+    # Keep `except ImportError` around ONLY the import; runtime errors in the
+    # bnb4bit/fp8 path must propagate, not fall through to a crashing backend.
 
     # Absolute import as above: the copy in the compiled module has no module globals.
     from unsloth_zoo.temporary_patches.moe_utils import _moe_uses_new_packed_expert_weights
@@ -6172,8 +6206,251 @@ def _moe_fp32_reference(module) -> bool:
     return bool(_module_flag(module, "_unsloth_moe_fp32_reference", False))
 
 
+_INKLING2_SOFTCAP_EXPERTS = ("Inkling2Experts", "Inkling2LoopExperts")
+_INKLING2_STOCK_SOURCE = {}
+
+
+def _normalized_function_source(func):
+    """func's source without decorators, the def's name, indentation or blank lines; None if unreadable."""
+    import inspect
+    import re
+    import textwrap
+
+    for _ in range(10):
+        inner = getattr(func, "_unsloth_undisabled", None) or getattr(func, "__wrapped__", None)
+        if inner is None or inner is func:
+            break
+        func = inner
+    try:
+        lines = textwrap.dedent(inspect.getsource(func)).splitlines()
+    except Exception:
+        return None
+    while lines and lines[0].lstrip().startswith("@"):
+        lines.pop(0)
+    if not lines:
+        return None
+    lines[0] = re.sub(r"^def\s+\w+\s*\(", "def f(", lines[0])
+    return "\n".join(line.rstrip() for line in lines if line.strip())
+
+
+def _transformers_inkling2_class(class_name):
+    try:
+        if class_name.startswith("Inkling2Loop"):
+            from transformers.models.inkling2_loop import modeling_inkling2_loop as module
+        else:
+            from transformers.models.inkling2 import modeling_inkling2 as module
+    except Exception:
+        return None
+    return getattr(module, class_name, None)
+
+
+def _defined_in_class_module(klass, func) -> bool:
+    """func (and every wrapper layer around it) comes from klass's own file, or from torch.compile / unsloth_zoo."""
+    module_file = getattr(sys.modules.get(klass.__module__), "__file__", None)
+    if not module_file:
+        return False
+    module_file = os.path.realpath(module_file)
+    # Only torch.compile's frame wrapper and Unsloth's decorators: a grad-mode decorator would change gradients.
+    trusted = (
+        os.path.join(os.path.dirname(os.path.realpath(torch.__file__)), "_dynamo") + os.sep,
+        os.path.dirname(os.path.realpath(sys.modules["unsloth_zoo"].__file__)) + os.sep,
+    )
+    for _ in range(10):
+        code = getattr(func, "__code__", None)
+        if code is None:
+            return False
+        path = os.path.realpath(code.co_filename)
+        if path == module_file:
+            return True
+        if not path.startswith(trusted):
+            return False
+        inner = getattr(func, "_unsloth_undisabled", None) or getattr(func, "__wrapped__", None)
+        if inner is None or inner is func:
+            return False
+        func = inner
+    return False
+
+
+def _matches_transformers_inkling2(klass, attr) -> bool:
+    """klass.attr runs transformers' own Inkling 2 code: the stock class, or a copy of it (Unsloth's compiled module
+    cache re-emits the class with forward delegating to a module level `<Class>_forward` of the same source)."""
+    mine = getattr(klass, attr, None)
+    delegate = _cache_delegate(klass) if attr == "forward" else None
+    if not inspect.isfunction(mine) or not (delegate is None or inspect.isfunction(delegate)):
+        return False  # also keeps unhashable callables out of the cache key
+    key = (klass, attr, mine, delegate)  # live functions too: a patch after warmup re-checks
+    hit = _INKLING2_STOCK_SOURCE.get(key)
+    if hit is not None:
+        return hit
+    if torch.compiler.is_compiling():
+        return False  # inspect / importlib are untraceable; the first eager call fills the cache
+    ok = False
+    try:
+        stock_class = _transformers_inkling2_class(klass.__name__)
+        stock = getattr(stock_class, attr, None) if stock_class is not None else None
+        if stock is not None and mine is not None:
+            # Every wrapper layer from the class's file / torch.compile / Unsloth: a grad-mode or user wrapper fails.
+            ok = _defined_in_class_module(klass, mine) and (delegate is None or _defined_in_class_module(klass, delegate))
+            if ok and mine is not stock:
+                expected = _normalized_function_source(stock)
+                got = _normalized_function_source(mine)
+                if attr == "forward" and got is not None and f"{klass.__name__}_forward(" in got:
+                    body = [line.strip() for line in got.splitlines()[1:]]
+                    target = getattr(sys.modules.get(getattr(mine, "__module__", None)), f"{klass.__name__}_forward", None)
+                    if len(body) == 1 and body[0].startswith("return ") and target is not None:
+                        got = _normalized_function_source(target)
+                ok = expected is not None and got == expected
+    except Exception:
+        ok = False
+    _INKLING2_STOCK_SOURCE[key] = ok
+    return ok
+
+
+def _unhooked(module) -> bool:
+    return (
+        "forward" not in module.__dict__
+        and getattr(module, "_compiled_call_impl", None) is None  # Module.compile()
+        and not module._forward_hooks
+        and not module._forward_pre_hooks
+        and not module._backward_hooks
+        and not module._backward_pre_hooks
+    )
+
+
+def _global_module_hooks() -> bool:
+    m = torch.nn.modules.module
+    return bool(
+        m._global_forward_hooks or m._global_forward_pre_hooks or m._global_backward_hooks
+        or m._global_backward_pre_hooks
+    )
+
+
+def _inkling2_softcap_caps(module):
+    """(gate cap, up cap) when module._apply_gate is transformers' Inkling 2 chunk + softcapped SwiGLU, untouched;
+    else None. Hot path: the source checks are cached per class, the rest are plain dict reads."""
+    klass = type(module)
+    if klass.__name__ not in _INKLING2_SOFTCAP_EXPERTS or "_apply_gate" in module.__dict__:
+        return None
+    if not _matches_transformers_inkling2(klass, "_apply_gate"):
+        return None
+    act_fn = module._modules.get("act_fn")
+    if (
+        act_fn is None
+        or not type(act_fn).__name__.endswith("SoftcappedSwiGLU")
+        or not _unhooked(act_fn)
+        or not _matches_transformers_inkling2(type(act_fn), "forward")
+    ):
+        return None
+    caps = []
+    for name in ("gate_softcap", "up_softcap"):
+        cap = act_fn._modules.get(name)
+        if (
+            cap is None
+            or not type(cap).__name__.endswith("Softcap")
+            or not _unhooked(cap)
+            or not _matches_transformers_inkling2(type(cap), "forward")
+        ):
+            return None
+        value = cap.__dict__.get("softcap")
+        if type(value) not in (int, float) or not value or not math.isfinite(value):
+            return None
+        caps.append(float(value))
+    if _global_module_hooks():
+        return None
+    return caps[0], caps[1]
+
+
+_INKLING2_PROBE = {}
+
+
+def _cache_delegate(cls):
+    # Compiled-cache classes forward to a module level `<Class>_forward`; replacing it must re-probe.
+    return getattr(sys.modules.get(cls.__module__), f"{cls.__name__}_forward", None)
+
+
+def _autodiff_transform_active() -> bool:
+    # The fused autograd Function has no setup_context / jvp: torch.func and forward-mode AD stay eager.
+    active = getattr(torch._C, "_are_functorch_transforms_active", None)
+    if active is not None and active():
+        return True
+    return getattr(torch.autograd.forward_ad, "_current_level", -1) >= 0
+
+
+def _inkling2_gate_probe(module, gate_up, caps) -> bool:
+    """module._apply_gate equals the fused kernel's eager reference bit for bit on this device / dtype, so a class
+    level patch or a changed upstream formula keeps the eager path. Cached per class set and caps."""
+    act_fn = module._modules["act_fn"]
+    act_cls = type(act_fn)
+    gate_cap, up_cap = type(act_fn._modules["gate_softcap"]), type(act_fn._modules["up_softcap"])
+    key = (
+        type(module), act_cls, gate_cap, up_cap, caps, gate_up.dtype, str(gate_up.device),
+        type(module)._apply_gate, act_cls.forward, gate_cap.forward, up_cap.forward,
+        _cache_delegate(act_cls), _cache_delegate(gate_cap), _cache_delegate(up_cap),
+    )
+    hit = _INKLING2_PROBE.get(key)
+    if hit is not None:
+        return hit
+    if torch.compiler.is_compiling():
+        return False
+    device_ctx = torch.cuda.device(gate_up.device) if gate_up.is_cuda else contextlib.nullcontext()
+    with device_ctx:
+        if gate_up.is_cuda and torch.cuda.is_current_stream_capturing():
+            return False
+    from unsloth_zoo.temporary_patches.utils import unsloth_eager_decode
+
+    ok = False
+    try:
+        # Eager decode: a compiled-cache act_fn runs its eager body, so Inductor's rounding cannot fail the probe.
+        with torch.inference_mode(False), torch.no_grad(), device_ctx, unsloth_eager_decode():
+            gen = torch.Generator(device = gate_up.device).manual_seed(1234)
+            x = torch.randn(4, 64, device = gate_up.device, generator = gen, dtype = torch.float32) * 8
+            special = torch.tensor([caps[0], -caps[0], caps[1], -caps[1], 0.0, -0.0, 60.0, -60.0], device = x.device)
+            x[0, : special.numel()] = special
+            x[1, -special.numel():] = special
+            x = x.to(gate_up.dtype)
+            got = module._apply_gate(x)
+            want = _MOE_FUSED_SWIGLU.moe_swiglu_reference(x, _MOE_FUSED_SWIGLU.ACT_INKLING_SOFTCAP, False, *caps)
+            ok = _MOE_FUSED_SWIGLU._bits_equal(got, want)
+    except torch.cuda.OutOfMemoryError:
+        raise
+    except Exception:
+        ok = False
+    _INKLING2_PROBE[key] = ok
+    return ok
+
+
+def _fused_inkling2_softcap_gate(module, gate_up):
+    """Inkling 2's softcapped SwiGLU as one Triton kernel each way (bit-identical to its fp32 eager chain), or None."""
+    _sw = _MOE_FUSED_SWIGLU
+    if type(module).__name__ not in _INKLING2_SOFTCAP_EXPERTS:
+        return None
+    if type(gate_up) is not torch.Tensor or _sw is None or not _sw.fused_swiglu_supported(gate_up):  # FX Proxy too
+        return None
+    # Eager frames only: compiled frames, JIT tracing, torch modes and torch.func / forward AD keep the stock activation.
+    if torch.compiler.is_compiling() or torch.jit.is_tracing() or _autodiff_transform_active() or _sw.torch_mode_active():
+        return None
+    from unsloth_zoo.temporary_patches.utils import _in_non_reentrant_checkpoint
+
+    # A mode active only around backward would send the recompute eager, mismatching the fused forward's saved tensors.
+    if _in_non_reentrant_checkpoint() is True:
+        return None
+    caps = _inkling2_softcap_caps(module)
+    if caps is None:
+        return None
+    if not _inkling2_gate_probe(module, gate_up, caps):
+        return None
+    act = _sw.ACT_INKLING_SOFTCAP
+    if not _sw.fused_swiglu_self_check(gate_up.device, gate_up.dtype, act, False, caps[0], caps[1]):
+        return None
+    return _sw.moe_fused_swiglu(gate_up, act, False, caps[0], caps[1], True)
+
+
 def _apply_own_gate(module, gate_up):
     """module._apply_gate, in fp32 for fp32-reference experts (one rounding back to the activation dtype)."""
+    # Inkling 2 already computes in fp32 and rounds once, so the fused kernel also serves fp32-reference experts.
+    fused = _fused_inkling2_softcap_gate(module, gate_up)
+    if fused is not None:
+        return fused
     if _moe_fp32_reference(module):
         return module._apply_gate(gate_up.float()).to(gate_up.dtype)
     return module._apply_gate(gate_up)

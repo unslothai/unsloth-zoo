@@ -266,6 +266,10 @@ jobs:
       - name: tests/test_mlx_vlm_video_batch.py
         run: python -m pytest tests/test_mlx_vlm_video_batch.py -v -rs
 
+      - name: tests/test_mlx_vlm_mixed_media_metal.py
+        # Own process: test_mlx_preference.py's torch shim leaves stub-bound mlx helpers behind.
+        run: python -m pytest tests/test_mlx_vlm_mixed_media_metal.py -v -rs
+
       - name: tests/test_video_reader_backends.py
         # No torchvision or PyAV here: mlx-vlm's opencv-python is the decoder Apple Silicon users get.
         run: python -m pytest tests/test_video_reader_backends.py -v -rs

@@ -1424,7 +1424,9 @@ def _experts_are_expert_parallel(module) -> bool:
 
 
 # FP8Experts keeps the config's key, so the default "unsloth" must resolve here too.
-_UNSLOTH_FP8_EXPERTS_KEYS = ("grouped_mm", "batched_mm", "deepgemm", "unsloth")
+_UNSLOTH_FP8_EXPERTS_KEYS = ("grouped_mm", "batched_mm", "deepgemm", "unsloth", "auto")
+# Wrapped only where transformers registers them: adding "auto" to an older registry would make it a valid name.
+_FP8_EXPERTS_KEYS_IF_REGISTERED = ("auto",)
 
 
 def patch_fp8_experts_interface():
@@ -1458,6 +1460,8 @@ def patch_fp8_experts_interface():
             original = ALL_FP8_EXPERTS_FUNCTIONS[key] if key in ALL_FP8_EXPERTS_FUNCTIONS else None
         except Exception:
             original = None
+        if original is None and key in _FP8_EXPERTS_KEYS_IF_REGISTERED:
+            continue
         try:
             ALL_FP8_EXPERTS_FUNCTIONS[key] = _dispatch_for(original)
         except Exception:
@@ -1565,7 +1569,7 @@ def patch_peft_param_wrapper_fp4_expert_shape():
             raise NotImplementedError(
                 "Unsloth: LoRA on FP4 experts is not supported with experts_implementation = "
                 f"{experts_impl!r}, whose forward would skip the adapter. Load with "
-                "experts_implementation = 'grouped_mm' or 'batched_mm' to train them."
+                "experts_implementation = 'grouped_mm', 'batched_mm' or 'auto' to train them."
             )
         try:
             shape = fp4_packed_expert_logical_shape(base_layer, self.parameter_name, param)

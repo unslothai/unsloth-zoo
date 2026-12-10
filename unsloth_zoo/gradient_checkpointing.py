@@ -462,6 +462,51 @@ def _compute_pinned_cap(held = None):
     return max(0, available - reserve) // _local_world_size() + (GC_PINNED_BYTES if held is None else held)
 
 
+# Free cached pinned blocks once host RAM gets this tight: max(2 GiB, 20% of RAM) left after the new block. Offload
+# buffers of every size a run has used stay pinned in torch's host cache after release (measured: 4.6 GiB of idle
+# pinned blocks after 3 steps of Qwen4-35B-A3B on a 12.7 GiB Colab host), which a low-RAM run cannot afford.
+_PIN_TRIM_MIN_BYTES = 2 << 30
+_PIN_TRIM_FRACTION = 0.20
+
+
+def _host_tight(block):
+    """True when pinning `block` would leave less than max(2 GiB, 20% of RAM) available."""
+    try:
+        from .memory_budget import host_memory_bytes
+        total, available = host_memory_bytes()
+    except Exception:
+        return False
+    return available - block < max(_PIN_TRIM_MIN_BYTES, int(total * _PIN_TRIM_FRACTION))
+
+
+def _drain_host_events():
+    # A tiny pinned allocation processes completed copy events (host_memory_stats does not).
+    try: drain = torch.empty(1, dtype = torch.uint8, device = "cpu", pin_memory = True)
+    except Exception as exception:
+        if not _is_host_alloc_oom(exception): raise
+    else: del drain
+
+
+def _counted_free_bytes(block):
+    """Cached free pinned bytes, counting released blocks whose copies have completed."""
+    free = _host_allocator_free_bytes() or 0
+    if free < block and _PINNED_RELEASED:
+        _drain_host_events()
+        free = _host_allocator_free_bytes() or 0
+    return free
+
+
+def _trim_idle_pinned(block, counted = False):
+    """A new block while host RAM is short: give back the idle cached pinned blocks first. Counted mode sees
+    every request, so a block torch's cache can hand back keeps the cache (else every step would re-pin)."""
+    if not _host_tight(block): return
+    if counted and _counted_free_bytes(block) >= block:
+        # The probe pins a fresh block when none is cached: only where one fits (else the caller flushes).
+        if _block_fits_host_ram(block): _host_cache_reuses_block(block)
+        return
+    _empty_host_cache()
+
+
 def _block_fits_host_ram(block):
     """One local rank: pin unless the block would leave under min(1 GiB, 10% of RAM) available."""
     try:
@@ -534,6 +579,10 @@ def _reserve_pinned_unlocked(nbytes):
     if _PINNED_CACHED.get(block, 0) > 0:
         _PINNED_CACHED[block] -= 1
         free = _host_allocator_free_bytes()
+        if free is not None and free < block and _host_tight(block):
+            # Before the low-RAM trim can flush it: a block whose copy finished still reads as in use.
+            _drain_host_events()
+            free = _host_allocator_free_bytes()
         # Fixed cap: refusal is sticky, so check the event queue; per-block re-checks host RAM.
         if free is None or free >= block or (
             GC_PINNED_CAP is not None and GC_PINNED_CAP >= 0 and _host_cache_reuses_block(block)
@@ -560,6 +609,7 @@ def _reserve_pinned_unlocked(nbytes):
             # A cached block taken by another pinned user makes our next request a new one.
             used = max(used, held - _HOST_HELD_BASELINE)
     if GC_PINNED_CAP == _PIN_PER_BLOCK:
+        _trim_idle_pinned(block)
         if not _block_fits_host_ram(block) and not (_empty_host_cache() and _block_fits_host_ram(block)):
             _warn_host_ram_full()
             return False
@@ -612,6 +662,7 @@ def _reserve_pinned_counted(nbytes, block):
     if GC_PINNED_CAP is None:
         GC_PINNED_CAP = _compute_pinned_cap(held)
     if GC_PINNED_CAP == _PIN_PER_BLOCK:
+        _trim_idle_pinned(block, counted = True)
         if not _block_fits_host_ram(block) and not (_empty_host_cache() and _block_fits_host_ram(block)):
             _warn_host_ram_full()
             return False
@@ -630,11 +681,7 @@ def _counted_slow_path_fits(block):
     free = _host_allocator_free_bytes() or 0
     if not (_PINNED_RELEASED or free > 0):
         return False
-    # A tiny pinned allocation processes completed copy events (host_memory_stats does not).
-    try: drain = torch.empty(1, dtype = torch.uint8, device = "cpu", pin_memory = True)
-    except Exception as exception:
-        if not _is_host_alloc_oom(exception): raise
-    else: del drain
+    _drain_host_events()
     held = _host_allocator_held_bytes()
     if held is not None and held + block <= GC_PINNED_CAP: return True
     if not _empty_host_cache(): return False
@@ -2548,11 +2595,106 @@ def _env_nonnegative_int(name, default):
 pass
 
 
+# UNSLOTH_ACTIVATION_FP8=1 (lossy, off by default): offloaded bf16 / fp16 activations go to the host as e4m3 codes;
+# the fp32 block scales stay on the device so the host copy is exactly half and pinned blocks halve too.
+_FP8_BLOCK = 128
+_FP8_MAX = 448.0
+_FP8_SOURCE_DTYPES = (torch.bfloat16, torch.float16)
+_FP8_MIN_NUMEL = 1 << 16
+_FP8_CHUNK_BLOCKS = 1 << 15  # 4M elements per pass bounds the fp32 temporaries
+_FP8_POS_INF = 0x7F  # float8_e4m3fn has no infinity: its two NaN codes carry +Inf / -Inf
+_FP8_NEG_INF = 0xFF
+_FP8_CAPABLE = {}
+
+
+def _activation_fp8_enabled():
+    return os.environ.get("UNSLOTH_ACTIVATION_FP8", "0").strip().lower() in ("1", "true", "yes", "on")
+pass
+
+
+def _fp8_device_capable(device):
+    """CUDA sm89+ (Ada, Hopper, Blackwell) on the operand's own device; never ROCm (its fp8 is fnuz)."""
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    capable = _FP8_CAPABLE.get(index)
+    if capable is None:
+        try:
+            capable = hasattr(torch, "float8_e4m3fn") and torch.version.hip is None and \
+                torch.cuda.get_device_capability(index) >= (8, 9)
+        except Exception:
+            capable = False
+        _FP8_CAPABLE[index] = capable
+    return capable
+pass
+
+
+def _fp8_blocks(numel):
+    return -(-numel // _FP8_BLOCK)
+pass
+
+
+def quantize_fp8_blockwise(x):
+    """
+    All Unsloth Zoo code licensed under LGPLv3
+    bf16 / fp16 tensor -> (codes, scales): ceil(n / 128) * 128 float8_e4m3fn codes as uint8 and one fp32
+    scale (block amax / 448) per 128 elements. +Inf / -Inf are kept exactly (codes 0x7F / 0xFF, left out of
+    the amax); a block holding a NaN gets a NaN scale, so it decodes to NaN.
+    """
+    flat = x.detach().reshape(-1)
+    numel = flat.numel()
+    blocks = _fp8_blocks(numel)
+    padded = blocks * _FP8_BLOCK
+    out = torch.empty(padded, dtype = torch.uint8, device = x.device)
+    codes = out.view(blocks, _FP8_BLOCK)
+    scales = torch.empty(blocks, dtype = torch.float32, device = x.device)
+    tiny = torch.finfo(torch.float32).tiny
+    for start in range(0, blocks, _FP8_CHUNK_BLOCKS):
+        end = min(start + _FP8_CHUNK_BLOCKS, blocks)
+        values = flat[start * _FP8_BLOCK : end * _FP8_BLOCK].float()
+        if values.numel() != (end - start) * _FP8_BLOCK:
+            values = torch.nn.functional.pad(values, (0, (end - start) * _FP8_BLOCK - values.numel()))
+        values = values.view(end - start, _FP8_BLOCK)
+        amax = values.abs().nan_to_num_(nan = float("nan"), posinf = 0.0).amax(1)  # NaN propagates into amax
+        scale = (amax / _FP8_MAX).clamp_min_(tiny)
+        scales[start:end] = scale
+        q = (values / scale.unsqueeze(1)).clamp_(-_FP8_MAX, _FP8_MAX).to(torch.float8_e4m3fn).view(torch.uint8)
+        q = torch.where(values == float("inf"), _FP8_POS_INF, q)
+        q = torch.where(values == float("-inf"), _FP8_NEG_INF, q)
+        codes[start:end] = q
+    return out, scales
+pass
+
+
+def dequantize_fp8_blockwise(codes, scales, shape, dtype):
+    """
+    All Unsloth Zoo code licensed under LGPLv3
+    Inverse of quantize_fp8_blockwise: a contiguous `dtype` tensor of `shape` on the codes' device.
+    """
+    numel = 1
+    for size in shape: numel *= size
+    blocks = _fp8_blocks(numel)
+    padded = blocks * _FP8_BLOCK
+    codes = codes.view(blocks, _FP8_BLOCK)
+    scales = scales.to(codes.device, non_blocking = True)
+    out = torch.empty(padded, dtype = dtype, device = codes.device)
+    out_blocks = out.view(blocks, _FP8_BLOCK)
+    for start in range(0, blocks, _FP8_CHUNK_BLOCKS):
+        end = min(start + _FP8_CHUNK_BLOCKS, blocks)
+        raw = codes[start:end]
+        values = raw.view(torch.float8_e4m3fn).float() * scales[start:end].unsqueeze(1)
+        values = torch.where(raw == _FP8_POS_INF, float("inf"), values)
+        values = torch.where(raw == _FP8_NEG_INF, float("-inf"), values)
+        # A NaN block's codes are all NaN codes, which would otherwise read back as infinities.
+        values = torch.where(scales[start:end].isnan().unsqueeze(1), float("nan"), values)
+        out_blocks[start:end] = values
+    return out[:numel].view(shape)
+pass
+
+
 def _new_offload_stats():
     stats = {"pinned": 0, "pageable": 0, "kept": 0, "prefetched": 0, "prefetch_hits": 0, "forwards": 0,
              "offloaded": 0, "offloaded_bytes": 0, "restored": 0, "restored_bytes": 0, "prefetched_bytes": 0,
-             "shared": 0, "shared_bytes": 0}
-    for reason in ("small", "expanded", "unified"):
+             "shared": 0, "shared_bytes": 0, "fp8": 0, "fp8_saved_bytes": 0, "fp8_scale_bytes": 0}
+    for reason in ("small", "expanded", "unified", "param"):
         stats["kept_" + reason] = 0
         stats["kept_" + reason + "_bytes"] = 0
     return stats
@@ -2571,6 +2713,32 @@ def _offload_share_enabled():
     """UNSLOTH_GC_OFFLOAD_SHARE=0: copy every saved tensor to the host, also one an earlier checkpoint of the same
     forward already copied."""
     return os.environ.get("UNSLOTH_GC_OFFLOAD_SHARE", "1").strip().lower() not in ("0", "false", "no", "off")
+pass
+
+
+def _offload_params_enabled():
+    """UNSLOTH_GC_OFFLOAD_PARAMS=1: also copy parameters (and views of them) a checkpoint saves to the host."""
+    return os.environ.get("UNSLOTH_GC_OFFLOAD_PARAMS", "0").strip().lower() in ("1", "true", "yes", "on")
+pass
+
+
+def _is_parameter_backed(x):
+    """x is a parameter or a view of one (weight.t(), a row slice): its owner keeps the bytes alive on the device,
+    so a host copy frees nothing."""
+    if isinstance(x, torch.nn.Parameter): return True
+    base = getattr(x, "_base", None)
+    return base is not None and isinstance(base, torch.nn.Parameter)
+pass
+
+
+def _params_may_be_freed():
+    """FSDP2 reshard() and ZeRO-3 free a parameter's storage between forward and backward, so a saved reference
+    could reach the recompute empty: under torch.distributed parameters are copied as before."""
+    dist = getattr(torch, "distributed", None)
+    try:
+        return dist is not None and dist.is_available() and dist.is_initialized()
+    except Exception:
+        return True
 pass
 
 
@@ -2623,7 +2791,7 @@ class _OffloadedActivation:
     """One saved activation: a host copy (`copied` marks the D2H), or still a device tensor."""
     __slots__ = ("device", "host", "copied", "device_tensor", "ready", "ready_stream", "index", "pinned_bytes",
                  "unpacked", "group", "keepalive", "order", "nbytes", "version", "version_error", "shares",
-                 "shareable", "__weakref__")
+                 "shareable", "resident", "visited", "fp8", "param", "__weakref__")
 
     def __init__(self, device, index, order = None):
         self.order         = order
@@ -2643,6 +2811,10 @@ class _OffloadedActivation:
         self.version_error = None  # set if it was modified in place before its deferred host copy
         self.shares        = None  # the record whose host copy this one reads (kept alive with its pinned block)
         self.shareable     = True  # False for a parameter: its host copy is never reused
+        self.resident      = False # a parameter kept on the device: ordered like the rest, never copied
+        self.visited       = False # resident: the prefetch a copied one would have had was already queued
+        self.fp8           = None  # (device scales, shape, dtype) when the host copy holds fp8 codes
+        self.param         = False # a parameter or a view of one: its host copy is never quantized
 
     def __del__(self):
         try:
@@ -2669,7 +2841,10 @@ class NonReentrantActivationOffloader:
     recomputes. Costs up to one more layer's checkpoint inputs of VRAM each way.
 
     Saved tensors under UNSLOTH_GC_OFFLOAD_MIN_BYTES (default 0, off) and expanded views stay on
-    the device. Prefetch and keep-last stay inside the forward a record belongs to.
+    the device. Prefetch and keep-last stay inside the forward a record belongs to. Parameters and views of them
+    (a weight passed into a checkpointed loss chunk) stay too, since their module keeps them on the device anyway
+    (UNSLOTH_GC_OFFLOAD_PARAMS=1 copies them; so does an initialized torch.distributed, where FSDP2 / ZeRO-3 may
+    free them before backward).
 
     A tensor several checkpoints of one forward save (cross-attention states, encoder outputs, a KV
     shared by later layers) is copied to the host once; the later records read that copy
@@ -2692,7 +2867,10 @@ class NonReentrantActivationOffloader:
             self.max_inflight = max(0, int(os.environ.get("UNSLOTH_GC_MAX_INFLIGHT_COPIES", default_inflight)))
         except ValueError:
             self.max_inflight = default_inflight
+        self.snapshot = os.environ.get("UNSLOTH_GC_OFFLOAD_SNAPSHOT", "1").strip().lower() not in ("0", "false", "no", "off")
         self.min_bytes = _env_nonnegative_int("UNSLOTH_GC_OFFLOAD_MIN_BYTES", GC_OFFLOAD_MIN_BYTES)
+        self.offload_params = _offload_params_enabled()
+        self.fp8 = _activation_fp8_enabled()
         # Device indices on unified memory: their saved inputs stay put (see _keep_on_device_indices).
         self.keep_on_device = _keep_on_device_indices()
         self.inflight = {}
@@ -2744,9 +2922,13 @@ class NonReentrantActivationOffloader:
         try:
             storage_bytes = x.untyped_storage().nbytes()
         except Exception:
-            return None
-        if storage_bytes < nbytes:
+            storage_bytes = None
+        if storage_bytes is not None and storage_bytes < nbytes:
             return "expanded"
+        # A weight passed into a checkpoint (a chunked loss's lm_head weight): full finetuning only, as frozen
+        # weights never reach here (requires_grad False).
+        if not self.offload_params and _is_parameter_backed(x) and not _params_may_be_freed():
+            return "param"
         return None
     pass
 
@@ -2794,13 +2976,31 @@ class NonReentrantActivationOffloader:
     def _empty_on_device(self, host, device):
         return torch.empty_like(host, device = device)
 
+    def _fp8_capable(self, x):
+        return _fp8_device_capable(x.device)
+
+    def _fp8_eligible(self, x):
+        return self.fp8 and x.dtype in _FP8_SOURCE_DTYPES and x.numel() >= _FP8_MIN_NUMEL and \
+            x.is_contiguous() and self._fp8_capable(x)
+
     def _to_host(self, record, x):
         nbytes = x.numel() * x.element_size()
         key = self._host_copy_key(x) if record.shareable else None
         if key is not None and self._share_host_copy(record, key, nbytes): return
+        if not record.param and self._fp8_eligible(x):
+            # Quantized on the compute stream; only the 1 byte per element codes are copied below. Keep-last
+            # eviction can run on another stream than x's, so x's free must wait for the quantize.
+            self._record_stream(x, self._current_stream(x.device.index))
+            shape, dtype = tuple(x.shape), x.dtype
+            x, scales = quantize_fp8_blockwise(x)
+            record.fp8 = (scales, shape, dtype)
+            self.stats["fp8"] += 1
+            self.stats["fp8_saved_bytes"] += nbytes - x.numel()
+            self.stats["fp8_scale_bytes"] += scales.numel() * 4
+            nbytes = x.numel()
         if PINNED_MEMORY_AVAILABLE and not _pinned_memory_disabled():
             with _PINNED_LOCK:  # held through allocation: no double-spent headroom
-                if _reserve_pinned(nbytes) and self._to_pinned(record, x, nbytes):
+                if _reserve_pinned(nbytes) and self._to_pinned(record, x, nbytes, fresh = record.fp8 is not None):
                     self._remember_host_copy(record, key, x)
                     return
         record.host = self._host_copy(x, non_blocking = False)
@@ -2834,7 +3034,7 @@ class NonReentrantActivationOffloader:
         if holder is None or holder.host is None or ref.expired() or holder.device != record.device:
             order.host_copies.pop(key, None)
             return False
-        record.host, record.copied, record.shares = holder.host, holder.copied, holder
+        record.host, record.copied, record.shares, record.fp8 = holder.host, holder.copied, holder, holder.fp8
         self.stats["shared"] += 1
         self.stats["shared_bytes"] += nbytes
         return True
@@ -2853,8 +3053,8 @@ class NonReentrantActivationOffloader:
         stats["offloaded_bytes"] += nbytes
     pass
 
-    def _to_pinned(self, record, x, nbytes):
-        """Non_blocking D2H into a pinned block already reserved; False (released) if pinning failed."""
+    def _to_pinned(self, record, x, nbytes, fresh = False):
+        """Non_blocking D2H into a pinned block; False (released) if pinning failed. fresh: x is held only by this record."""
         device_index = x.device.index
         if self.max_inflight == 0:
             try:
@@ -2874,6 +3074,16 @@ class NonReentrantActivationOffloader:
         compute = self._current_stream(device_index)
         self._retire(inflight, compute, self.max_inflight - 1)
         side = self._stream(self.d2h_streams, device_index)
+        if self.snapshot and not fresh:
+            # The side-stream copy may run after the caller reuses x's storage: snapshot x on the compute stream, in
+            # stream order. The clone reads x on `compute`, so x's block must not be reused before it.
+            self._record_stream(x, compute)
+            try:
+                x = x.clone()
+            except BaseException:
+                # An OOM here is the caller's to handle; we only return the pinned reservation.
+                _release_pinned(nbytes)
+                raise
         side.wait_stream(compute)
         try:
             with self._stream_ctx(side):
@@ -2928,12 +3138,15 @@ class NonReentrantActivationOffloader:
             return x.device, x.to("cpu", non_blocking = True)
         nbytes = x.numel() * x.element_size()
         reason = self._keep_reason(x, nbytes)
-        if reason is not None:
+        # A parameter kept on the device still gets the record a copied one did, so keep-last eviction, prefetch,
+        # and the end of a forward see the same order; the record just never goes to the host.
+        resident = reason == "param" and self._streamable(x)
+        if reason is not None and not resident:
             self._keep(reason, nbytes)
             # Detached: an op that saves its own output would otherwise hold itself through its grad_fn.
             x = x.detach()
             return None, x, _saved_version(x)
-        if not self._streamable(x):
+        if not resident and not self._streamable(x):
             self._count_offload(nbytes)
             # The third item marks an eager copy, so unpack counts its restore.
             return x.device, x.to("cpu", non_blocking = True), nbytes
@@ -2943,30 +3156,45 @@ class NonReentrantActivationOffloader:
         record.nbytes = nbytes
         # Read before the detach below: FSDP2 frees and refills a parameter's storage without a version bump.
         record.shareable = not isinstance(x, torch.nn.Parameter)
+        record.param = _is_parameter_backed(x)
         order.append(weakref.ref(record))
         x = x.detach()
-        if self.stream_mode and self.keep_last > 0:
+        if resident:
+            self._keep("param", nbytes)
+            record.resident = True
+            record.device_tensor = x
+            record.version = _saved_version(x)
+            if self.stream_mode and self.keep_last > 0: self._evict_keep_last(order, record.index)
+        elif self.stream_mode and self.keep_last > 0:
             record.device_tensor = x
             record.version = _saved_version(x)
             self.stats["kept"] += 1
-            if record.index >= self.keep_last:
-                older = order[record.index - self.keep_last]()
-                if older is not None and older.host is None and older.device_tensor is not None:
-                    # Copied now, not at its own pack: a change made in between is raised at unpack.
-                    older.version_error = _saved_version_error(older.device_tensor, older.version)
-                    older.version = None
-                    self._to_host(older, older.device_tensor)
-                    older.device_tensor = None
-                    self.stats["kept"] -= 1
+            self._evict_keep_last(order, record.index)
         else:
             self._to_host(record, x)
         return record
+    pass
+
+    def _evict_keep_last(self, order, index):
+        """Copy the record keep_last places before `index` to the host if it is still on the device."""
+        if index < self.keep_last: return
+        older = order[index - self.keep_last]()
+        if older is not None and not older.resident and older.host is None and older.device_tensor is not None:
+            # Copied now, not at its own pack: a change made in between is raised at unpack.
+            older.version_error = _saved_version_error(older.device_tensor, older.version)
+            older.version = None
+            self._to_host(older, older.device_tensor)
+            older.device_tensor = None
+            self.stats["kept"] -= 1
     pass
 
     def _prefetch(self, index, order = None):
         if order is None: order = self.order
         if index < 0 or index >= len(order): return
         record = order[index]()
+        if record is not None and record.resident:
+            record.visited = True
+            return
         # A checkpoint with several saved inputs unpacks them in order, so index - 1 can be an
         # input of the same checkpoint that was already handed out: reloading it duplicates it.
         if record is None or record.unpacked or record.host is None or record.device_tensor is not None: return
@@ -2991,6 +3219,10 @@ class NonReentrantActivationOffloader:
         self.stats["prefetched_bytes"] += record.nbytes
     pass
 
+    def _in_keep_last(self, record, order):
+        return self.stream_mode and self.keep_last > 0 and record.index >= len(order) - self.keep_last
+    pass
+
     def _prefetch_target(self, index, group, order = None):
         """The newest record before `index` still to be reloaded. A checkpoint with several saved
         inputs unpacks them back to back: skipping its own handed out inputs and the ones already
@@ -3007,6 +3239,12 @@ class NonReentrantActivationOffloader:
                 record.group == group and not record.unpacked and index != start
             )):
                 return -1
+            # A resident parameter outside the keep-last window is where a copied one would wait on the host: the
+            # first walk reaching it stops there (its reload would have been the one queued), later ones go past.
+            if record is not None and record.resident and not (
+                record.unpacked or record.visited or self._in_keep_last(record, order)
+            ):
+                break
             if record is None or not (record.unpacked or record.device_tensor is not None): break
             index -= 1
         return index
@@ -3041,12 +3279,20 @@ class NonReentrantActivationOffloader:
                 record.device_tensor, record.ready, record.ready_stream = None, None, None
                 self.stats["prefetch_hits"] += 1
                 self._count_restore(record.nbytes)
+                if record.fp8 is not None: x = self._dequantize(record, x, compute)
         else:
             if record.copied is not None: compute.wait_event(record.copied)
             x = self._device_copy(record.host, record.device)
             self._count_restore(record.nbytes)
+            if record.fp8 is not None: x = self._dequantize(record, x, compute)
         if self.stream_mode: self._prefetch(self._prefetch_target(record.index, record.group, order), order)
         return x
+    pass
+
+    def _dequantize(self, record, codes, compute):
+        # The scales were allocated on the packing stream; a no-op when that is `compute`.
+        self._record_stream(record.fp8[0], compute)
+        return dequantize_fp8_blockwise(codes, *record.fp8)
     pass
 
     def _count_restore(self, nbytes):
@@ -3114,7 +3360,7 @@ def get_activation_offload_stats(reset = False):
     """
     All Unsloth Zoo code licensed under LGPLv3
     Counters summed over every live non-reentrant offloader: tensors and bytes offloaded / restored, prefetches
-    and their hits, and what stayed on the device and why (kept_small, kept_expanded).
+    and their hits, and what stayed on the device and why (kept_small, kept_expanded, kept_param).
     "forwards": owned = every model forward, unowned = once per inferred forward.
     `reset = True` zeroes them after reading.
     """

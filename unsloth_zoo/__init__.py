@@ -18,7 +18,7 @@
 # is a TypeError on the 3.9 floor pyproject declares.
 from __future__ import annotations
 
-__version__ = "2026.12.4"
+__version__ = "2026.12.5"
 
 import os
 import platform
@@ -74,11 +74,24 @@ def _hf_transfer_importable() -> bool:
 
 _hf_transfer_installed = _hf_transfer_importable()
 
+
+def _hub_supports_hf_transfer() -> bool:
+    # Hub 1.0 dropped hf_transfer and warns on the flag; read metadata, since importing Hub freezes its env settings.
+    from importlib.metadata import PackageNotFoundError, version
+    from packaging.version import InvalidVersion, Version
+
+    try:
+        return Version(version("huggingface_hub")).major == 0
+    except (PackageNotFoundError, InvalidVersion):
+        return False
+
+
 if (
     "HF_HUB_ENABLE_HF_TRANSFER" not in os.environ
     and not _offline_env
     and not _windows_on_arm
     and _hf_transfer_installed
+    and _hub_supports_hf_transfer()
 ):
     os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
 
@@ -578,6 +591,13 @@ if not _SKIP_GPU_INIT and not _IS_CPU_BACKEND:
     from .triton_ptxas import keep_newest_blackwell_ptxas as _keep_newest_blackwell_ptxas
     _keep_newest_blackwell_ptxas()
     del _keep_newest_blackwell_ptxas
+
+    try:
+        from .triton_autotune_lock import install_autotune_lock as _install_autotune_lock
+        _install_autotune_lock()
+        del _install_autotune_lock
+    except Exception:
+        pass
 
     from unsloth_zoo.temporary_patches import (
         encode_conversations_with_harmony,

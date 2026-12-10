@@ -858,22 +858,37 @@ _DECODE_STEP_SOURCE = """
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // mx.fast.rms_norm without a weight (rms_single_row), then the scalar head scale.
+    // Q/K head norm: L2 norm (qwen4_exp) or mx.fast.rms_norm without a weight, then the scalar head scale.
     if (sg < 2) {
         threadgroup T* x = sg == 0 ? qs : ks;
-        T scale = sg == 0 ? q_scale[0] : k_scale[0];
-        float thread_x[4];
-        float acc = 0;
-        for (int i = 0; i < 4; i++) {
-            thread_x[i] = x[lane * 4 + i];
-            acc += thread_x[i] * thread_x[i];
-        }
-        acc = simd_sum(acc);
-        acc = simd_sum(lane == 0 ? acc : 0.0f);
-        float inv = metal::precise::rsqrt(acc / Dk + qk_eps[0]);
-        for (int i = 0; i < 4; i++) {
-            T normed = static_cast<T>(1) * static_cast<T>(thread_x[i] * inv);
-            x[lane * 4 + i] = Multiply()(scale, normed);
+        if (QK_L2) {
+            T vals[4];
+            T total = static_cast<T>(0);
+            for (int i = 0; i < 4; i++) {
+                vals[i] = x[lane * 4 + i];
+                total = Add()(Square()(vals[i]), total);
+            }
+            total = simd_sum(total);
+            T inv = Rsqrt()(Add()(total, static_cast<T>(qk_eps[0])));
+            for (int i = 0; i < 4; i++) {
+                T normed = Multiply()(vals[i], inv);
+                x[lane * 4 + i] = sg == 0 ? Multiply()(normed, q_scale[0]) : normed;
+            }
+        } else {
+            T scale = sg == 0 ? q_scale[0] : k_scale[0];
+            float thread_x[4];
+            float acc = 0;
+            for (int i = 0; i < 4; i++) {
+                thread_x[i] = x[lane * 4 + i];
+                acc += thread_x[i] * thread_x[i];
+            }
+            acc = simd_sum(acc);
+            acc = simd_sum(lane == 0 ? acc : 0.0f);
+            float inv = metal::precise::rsqrt(acc / Dk + qk_eps[0]);
+            for (int i = 0; i < 4; i++) {
+                T normed = static_cast<T>(1) * static_cast<T>(thread_x[i] * inv);
+                x[lane * 4 + i] = Multiply()(scale, normed);
+            }
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -931,8 +946,8 @@ _DECODE_STEP_SOURCE = """
     for (uint d = tid; d < Dv; d += NT) {
         T normed = norm_weight[d] * static_cast<T>(static_cast<float>(ys[d]) * inv_norm[0]);
         float zf = static_cast<float>(z[n * Dv + d]);
-        float silu = Multiply()(zf, Sigmoid()(zf));
-        y[n * Dv + d] = static_cast<T>(Multiply()(silu, static_cast<float>(normed)));
+        float gate = SIGMOID_GATE ? Sigmoid()(zf) : Multiply()(zf, Sigmoid()(zf));
+        y[n * Dv + d] = static_cast<T>(Multiply()(gate, static_cast<float>(normed)));
     }
 """
 # Simdgroups per value head; each carries Dv / 16 state rows. Layers run one after another in a decode step, so
@@ -965,15 +980,19 @@ def _decode_step_scalars(head_dim, dtype, qk_eps, eps):
     return scalars
 
 
-def _decode_step(conv_state, qkv, weight, a, b, A_log, dt_bias, z, norm_weight, qk_eps, eps, state, key_heads):
+def _decode_step(conv_state, qkv, weight, a, b, A_log, dt_bias, z, norm_weight, qk_eps, eps, state, key_heads,
+                 l2 = False, sigmoid = False):
     B, value_heads, Dv, Dk = state.shape
     dtype = qkv.dtype
     q_scale, k_scale, qk_norm_eps, norm_eps = _decode_step_scalars(Dk, dtype, qk_eps, eps)
+    if l2:
+        q_scale = k_scale
     return _decode_step_kernel()(
         inputs = [conv_state, qkv, weight, a, b, A_log, dt_bias, z, norm_weight, q_scale, k_scale, qk_norm_eps,
                   norm_eps, state],
         template = [("T", dtype), ("PT", a.dtype if a.dtype == dt_bias.dtype else mx.float32), ("K", weight.shape[0]),
-                    ("Hk", key_heads), ("Hv", value_heads), ("Dk", Dk), ("Dv", Dv), ("TY", _DECODE_STEP_ROWS)],
+                    ("Hk", key_heads), ("Hv", value_heads), ("Dk", Dk), ("Dv", Dv), ("TY", _DECODE_STEP_ROWS),
+                    ("QK_L2", l2), ("SIGMOID_GATE", sigmoid)],
         grid = (32, _DECODE_STEP_ROWS, B * value_heads), threadgroup = (32, _DECODE_STEP_ROWS, 1),
         output_shapes = [(B, weight.shape[0], qkv.shape[-1]), (B, 1, value_heads, Dv), state.shape],
         output_dtypes = [dtype, dtype, state.dtype],
@@ -1679,6 +1698,7 @@ _QWEN4_DECODE_CONTRACT = {
         "Qwen4ExpRMSNorm": None,
         "Qwen4ExpBatchInvariantForward._hyper_connection": "0b22ede797c90e60",
         "Qwen4ExpBatchInvariantForward._inject": "e05cbb2d38af4834",
+        "_qwen4_inject": "c10145b754c19ce1",
         "Qwen4ExpRMSNorm.__call__": "b47a270c1b0eade5",
     },
     "mlx_vlm.models.qwen3_5.speculative_verifier": {
@@ -2050,37 +2070,52 @@ def _qwen4_stream_header():
     return header
 
 
-def _qwen4_stream_down_source(reuse = 1):
+def _qwen4_stream_down_source(reuse = 1, store_normed = True):
     source = """
     const uint row = threadgroup_position_in_grid.z;
     const uint stream = threadgroup_position_in_grid.y % STREAMS;
     const uint tile = threadgroup_position_in_grid.y / STREAMS;
     const uint t = thread_index_in_threadgroup, lane = thread_index_in_simdgroup;
     const uint sg = simdgroup_index_in_threadgroup;
-    constexpr int K = STREAMS * G, PR = LR + STREAMS;
+    constexpr int K = STREAMS * G, PR = LR + STREAMS, PER = G / 256, NTILES = LR / 8 + INJECT;
     threadgroup N xs[G];
-    threadgroup float part[32];
-    x += row * K + stream * G;
-    w += stream * G;
-    for (uint i = t; i < 32; i += 256) part[i] = 0.0f;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint c = sg; c < G / 128; c += 8) {
-        float s = 0.0f;
-        for (uint i = 0; i < 4; ++i) {
-            const uint k = (c * 32 + lane) * 4 + i;
-            const T h = FOLD ? T(x[k] + T(branch[row * G + k] * weights[row * STREAMS + stream])) : x[k];
-            const float v = float(h);
-            s = v * v + s;
+    threadgroup float part[8];
+    const size_t base = (size_t)row * K + (size_t)stream * G;
+    const device T* xp = x + base;
+    const auto wp = w + (size_t)stream * G;
+    float wv[PER], v[PER];
+    for (int i = 0; i < PER; ++i) wv[i] = float(wp[t + i * 256]);
+    float ss = 0.0f;
+    if (FOLD) {
+        const device T* bp = branch + (size_t)row * G;
+        const T gw = weights[row * STREAMS + stream];
+        for (int i = 0; i < PER; ++i) {
+            const uint k = t + i * 256;
+            const T h = T(xp[k] + T(bp[k] * gw));
+            if (uint(i) % NTILES == tile) hidden[base + k] = h;
+            v[i] = float(h);
+            ss += v[i] * v[i];
         }
-        s = simd_sum(s);
-        if (lane == 0) part[c] = s;
+    } else {
+        for (int i = 0; i < PER; ++i) {
+            v[i] = float(xp[t + i * 256]);
+            ss += v[i] * v[i];
+        }
     }
+    ss = simd_sum(ss);
+    if (lane == 0) part[sg] = ss;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float total = simd_sum(part[lane]);
+    float total = 0.0f;
+    for (int i = 0; i < 8; ++i) total += part[i];
     const float inv = metal::precise::rsqrt(total * inv_n + eps);
-    for (uint k = t; k < G; k += 256) {
-        const T h = FOLD ? T(x[k] + T(branch[row * G + k] * weights[row * STREAMS + stream])) : x[k];
-        xs[k] = N((float(h) * inv) * (1.0f + float(w[k])));
+    if (STORE_INV) {
+        if (tile == 0 && t == 0) inv_rms[row * STREAMS + stream] = inv;
+    }
+    for (int i = 0; i < PER; ++i) {
+        const uint k = t + i * 256;
+        const N y = N((v[i] * inv) * (1.0f + wv[i]));
+        xs[k] = y;
+        if (STORE_NORMED && uint(i) % NTILES == tile) normed[base + k] = y;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tile < LR / 8) {
@@ -2090,9 +2125,9 @@ def _qwen4_stream_down_source(reuse = 1):
         const int n = tile * 8 + sg;
         float result = 0.0f;
         thread float xt[VPT];
-        for (int base = 0; base < G; base += BLOCK) {
-            const float sum = load_vector_tg<N, float, VPT, BITS>(xs + base + lane * VPT, xt);
-            const int e = stream * G + base;
+        for (int b0 = 0; b0 < G; b0 += BLOCK) {
+            const float sum = load_vector_tg<N, float, VPT, BITS>(xs + b0 + lane * VPT, xt);
+            const int e = stream * G + b0;
             const device uint8_t* wp = (const device uint8_t*)wd + n * K * BP / PF + (e + lane * VPT) * BP / PF;
             const int qi = n * (K / GS) + e / GS + lane / (GS / VPT);
             result += qdot<float, VPT, BITS>(wp, xt, float(sd[qi]), float(bd[qi]), sum);
@@ -2105,9 +2140,9 @@ def _qwen4_stream_down_source(reuse = 1):
         constexpr int VPT = PF * (IBITS == 2 ? 1 : 2), BLOCK = VPT * 32;
         float result = 0.0f;
         thread float xt[VPT];
-        for (int base = 0; base < G; base += BLOCK) {
-            const float sum = load_vector_tg<N, float, VPT, IBITS>(xs + base + lane * VPT, xt);
-            const int e = stream * G + base;
+        for (int b0 = 0; b0 < G; b0 += BLOCK) {
+            const float sum = load_vector_tg<N, float, VPT, IBITS>(xs + b0 + lane * VPT, xt);
+            const int e = stream * G + b0;
             const device uint8_t* wp = (const device uint8_t*)wi + sg * K * BP / PF + (e + lane * VPT) * BP / PF;
             const int qi = sg * (K / IGS) + e / IGS + lane / (IGS / VPT);
             result += qdot<float, VPT, IBITS>(wp, xt, float(si[qi]), float(bi[qi]), sum);
@@ -2115,17 +2150,20 @@ def _qwen4_stream_down_source(reuse = 1):
         result = simd_sum(result);
         if (lane == 0) parts[(row * STREAMS + stream) * PR + LR + sg] = result;
     }
-    const uint k = tile * 256 + t;
-    if (k < G) {
-        normed[row * K + stream * G + k] = xs[k];
-        if (FOLD) hidden[row * K + stream * G + k] = T(x[k] + T(branch[row * G + k] * weights[row * STREAMS + stream]));
-    }
 """
+    if store_normed:
+        source = (source.replace("    if (STORE_INV) {\n        if (tile == 0 && t == 0) inv_rms[row * STREAMS + stream] = inv;\n    }\n", "")
+                  .replace("STORE_NORMED && ", ""))
+    else:
+        source = (source.replace("    if (STORE_INV) {\n        if (tile == 0 && t == 0) inv_rms[row * STREAMS + stream] = inv;\n    }\n",
+                                 "    if (tile == 0 && t == 0) inv_rms[row * STREAMS + stream] = inv;\n")
+                  .replace("        if (STORE_NORMED && uint(i) % NTILES == tile) normed[base + k] = y;\n", ""))
     if reuse == 1:
         return source
-    source = source.replace("i += 256", "i += THREADS").replace("c += 8", "c += NSG").replace("k += 256", "k += THREADS")
-    source = source.replace("const int n = tile * 8 + sg;", "const int n = tile * (NSG * ROWS) + sg * ROWS;")
-    source = source.replace("tile < LR / 8", "tile < LR / (NSG * ROWS)")
+    source = (source.replace("G / 256", "G / THREADS").replace("i * 256", "i * THREADS")
+              .replace("part[8]", "part[NSG]").replace("i < 8", "i < NSG")
+              .replace("LR / 8", "LR / (NSG * ROWS)")
+              .replace("const int n = tile * 8 + sg;", "const int n = tile * (NSG * ROWS) + sg * ROWS;"))
     start = source.index("        float result = 0.0f;")
     end = source.index("    } else if (INJECT", start)
     projection = source[start:end].replace("float result = 0.0f;", "float result[ROWS] = {0};")
@@ -2137,9 +2175,7 @@ def _qwen4_stream_down_source(reuse = 1):
     projection = projection.replace("        result = simd_sum(result);\n        if (lane == 0) parts[(row * STREAMS + stream) * PR + n] = result;",
                                     "        for (int r = 0; r < ROWS; ++r) {\n            result[r] = simd_sum(result[r]);\n"
                                     "            if (lane == 0) parts[(row * STREAMS + stream) * PR + n + r] = result[r];\n        }")
-    source = source[:start] + projection + source[end:]
-    return source.replace("    const uint k = tile * 256 + t;\n    if (k < G) {",
-                          "    for (uint k = tile * THREADS + t; k < G; k += (LR / (NSG * ROWS) + INJECT) * THREADS) {")
+    return source[:start] + projection + source[end:]
 
 
 # Outputs per simdgroup (down, up) and up column groups per threadgroup. Each output keeps its lanes and reduction
@@ -2158,13 +2194,13 @@ def _qwen4_stream_kernels():
         down = mx.fast.metal_kernel(
             name = "unsloth_qwen4_stream_norm_down",
             input_names = ["x", "branch", "weights", "w", "inv_n", "eps", "wd", "sd", "bd", "wi", "si", "bi"],
-            output_names = ["normed", "parts", "hidden"], header = header, compile_options = _QWEN4_SAFE_MATH,
-            source = pragma + _qwen4_stream_down_source(reuse = _QWEN4_STREAM_DOWN_ROWS))
+            output_names = ["inv_rms", "parts", "hidden"], header = header, compile_options = _QWEN4_SAFE_MATH,
+            source = pragma + _qwen4_stream_down_source(reuse = _QWEN4_STREAM_DOWN_ROWS, store_normed = False))
         up = mx.fast.metal_kernel(
             name = "unsloth_qwen4_stream_up_mix",
-            input_names = ["parts", "normed", "wu", "su", "bu"],
+            input_names = ["parts", "hidden", "w", "inv_rms", "wu", "su", "bu"],
             output_names = ["out", "inj"], header = header, compile_options = _QWEN4_SAFE_MATH,
-            # Normalized streams, activation, up projection, gates and mix stay fp32; each output rounds once.
+            # Stream norm, activation, up projection, gates and mix stay fp32; each output rounds once.
             source = pragma + """
             const uint token = threadgroup_position_in_grid.y;
 
@@ -2185,7 +2221,8 @@ def _qwen4_stream_kernels():
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            normed += token * STREAMS * G;
+            hidden += token * STREAMS * G;
+            inv_rms += token * STREAMS;
             out += token * G;
             const uint lane = thread_index_in_simdgroup;
             const uint h = simdgroup_index_in_threadgroup % STREAMS;
@@ -2237,8 +2274,11 @@ def _qwen4_stream_kernels():
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (h == 0 && lane < R) {
                 float total = 0.0f;
-                for (uint s = 0; s < STREAMS; ++s)
-                    total += float(normed[s * G + i0 + lane]) / (1.0f + metal::precise::exp(-up[m][s][lane]));
+                for (uint s = 0; s < STREAMS; ++s) {
+                    const uint idx = s * G + i0 + lane;
+                    const float n = (float(hidden[idx]) * inv_rms[s]) * (1.0f + float(w[idx]));
+                    total += n / (1.0f + metal::precise::exp(-up[m][s][lane]));
+                }
                 out[i0 + lane] = T(total / float(STREAMS));
             }
             """)
@@ -2273,7 +2313,8 @@ def _qwen4_stream_plan(module, unused, inject):
     results, groups = _QWEN4_STREAM_UP_RESULTS, _QWEN4_STREAM_UP_GROUPS
     # The mixer's fp32 activations and up partials share 32 KB of threadgroup memory.
     reuse = _QWEN4_STREAM_DOWN_ROWS
-    if (streams != 4 or g % 512 or lr % (8 * reuse) or g // 256 > lr // 8 + inject
+    narrow = min(2, reuse)
+    if (streams != 4 or g % 512 or lr % (8 * reuse) or lr % (8 * narrow) or g // 256 > lr // 8 + inject
             or lr * 4 + groups * streams * results * 4 > 32768
             or inject != ("block_inject_weight" in module) or _qwen4_stream_kernels() is None):
         return None
@@ -2288,25 +2329,39 @@ def _qwen4_stream_plan(module, unused, inject):
     up_template = [("T", dtype), ("G", g), ("STREAMS", streams), ("K", lr), ("GS", u.group_size),
                    ("BITS", u.bits), ("INJECT", inject), ("FAST", _qwen4_qmv(u, True)), ("R", results), ("M", groups)]
 
+    down_tail = (norm.weight, inv_n, epsilon, d.weight, d.scales, d.biases,
+                 *((ip.weight, ip.scales, ip.biases) if inject else (unused,) * 3))
+    up_tail = (u.weight, u.scales, u.biases)
+    # N stores the normalized streams: fp32 here, the input dtype for Fast Verify's reads.
+    down_cfg = {
+        (fold_flag, dr): ([*template, ("FOLD", fold_flag), ("N", mx.float32), ("NSG", 8), ("THREADS", 256), ("ROWS", dr)],
+                          streams * (lr // (8 * dr) + inject))
+        for dr in {1, narrow, reuse} for fold_flag in (False, True)
+    }
+    down_dtypes, up_dtypes = [mx.float32, mx.float32, dtype], [dtype, dtype]
+    up_gx, up_tg = 32 * streams * g // results, (32 * streams * groups, 1, 1)
+
     def launch(module, x, folded):
         rows = x.size // x.shape[-1]
         if not rows or _QWEN4_STREAM_VERDICTS.get(key) is False:
             return None
-        n, d, u = module.hc_norm, module.input_mix_weight_down, module.input_mix_weight_up
         branch, weights, h = folded or (unused, unused, x)
-        p = module.block_inject_weight if inject else None
-        normed, parts, hidden = kernels[0](
-            inputs = [h, branch, weights, n.weight, inv_n, epsilon, d.weight, d.scales, d.biases,
-                      *((p.weight, p.scales, p.biases) if inject else (unused,) * 3)],
-            # N stores the normalized streams: fp32 here, the input dtype for Fast Verify's reads.
-            template = [*template, ("FOLD", folded is not None), ("N", mx.float32), ("NSG", 8), ("THREADS", 256),
-                        ("ROWS", reuse)],
-            grid = (256, streams * (lr // (8 * reuse) + inject), rows), threadgroup = (256, 1, 1),
-            output_shapes = [x.shape, (rows, streams, lr + streams), x.shape if folded else (1,)],
-            output_dtypes = [mx.float32, mx.float32, dtype])
+        is_folded = folded is not None
+        # Fewer outputs per simdgroup keeps threadgroups busy at 1-3 rows; 4+ rows amortize norm work.
+        down_rows = 1 if rows == 1 else (narrow if rows <= 3 else reuse)
+        down_tmpl, grid_y = down_cfg[(is_folded, down_rows)]
+        inv_rms, parts, hidden = kernels[0](
+            inputs = [h, branch, weights, *down_tail],
+            template = down_tmpl,
+            grid = (256, grid_y, rows), threadgroup = (256, 1, 1),
+            output_shapes = [(rows, streams), (rows, streams, lr + streams), x.shape if is_folded else (1,)],
+            output_dtypes = down_dtypes)
+        stream_in = hidden if is_folded else x
         if key not in _QWEN4_STREAM_VERDICTS:
             _staged_ready()
             try:
+                normed = ((stream_in.reshape(rows, streams, g).astype(mx.float32) * inv_rms[..., None])
+                          * (1.0 + norm.weight.reshape(1, streams, g).astype(mx.float32))).reshape(x.shape)
                 good = _settled(_qwen4_stream_matches(module, normed, parts))
             except (RuntimeError, ValueError) as error:
                 _unless_failed_buffer(error)
@@ -2315,11 +2370,11 @@ def _qwen4_stream_plan(module, unused, inject):
             if not good:
                 return None
         mixed, injection = kernels[1](
-            inputs = [parts, normed, u.weight, u.scales, u.biases], template = up_template,
-            grid = (32 * streams * g // results, rows, 1), threadgroup = (32 * streams * groups, 1, 1),
+            inputs = [parts, stream_in, norm.weight, inv_rms, *up_tail], template = up_template,
+            grid = (up_gx, rows, 1), threadgroup = up_tg,
             output_shapes = [(*x.shape[:-1], g), (*x.shape[:-1], streams) if inject else (1,)],
-            output_dtypes = [dtype] * 2)
-        return (mixed, hidden if folded else x, injection) if inject else mixed
+            output_dtypes = up_dtypes)
+        return (mixed, stream_in, injection) if inject else mixed
 
     return launch
 
@@ -2419,8 +2474,38 @@ def _qwen4_decode_plan(language, module, fold = False):
 _QWEN4_LAST_INJECT = local()
 
 
+@functools.cache
+def _qwen4_inject_kernel():
+    return mx.fast.metal_kernel(
+        name = "unsloth_qwen4_residual_inject", input_names = ["branch", "hyper", "weights"], output_names = ["out"],
+        compile_options = {"math_mode": "safe"}, source = """
+        #pragma clang fp contract(off) reassociate(off)
+        const uint col = thread_position_in_grid.x;
+        const uint stream = thread_position_in_grid.y;
+        const uint row = thread_position_in_grid.z;
+        const uint idx = (row * STREAMS + stream) * D + col;
+        const T scaled = T(branch[row * D + col] * weights[row * STREAMS + stream]);
+        out[idx] = T(hyper[idx] + scaled);
+    """)
+
+
 def _qwen4_decode_inject(forward, branch, hyper_input, injection_weights):
-    out = type(forward)._inject(branch, hyper_input, injection_weights)
+    if (getattr(_VERIFY_STATE, "lane", False) and branch.ndim == hyper_input.ndim == injection_weights.ndim == 3
+            and branch.shape[0] == 1 and 2 <= branch.shape[1] <= _VERIFY_FUSED_ROWS
+            and branch.shape[-1] > 0 and injection_weights.shape[-1] > 0
+            and branch.dtype == hyper_input.dtype == injection_weights.dtype == mx.bfloat16
+            and branch.shape[:2] == hyper_input.shape[:2] == injection_weights.shape[:2]
+            and branch.shape[-1] * injection_weights.shape[-1] == hyper_input.shape[-1]
+            and mx.default_device() == mx.gpu):
+        _, rows, width = branch.shape
+        streams = injection_weights.shape[-1]
+        out = _qwen4_inject_kernel()(
+            inputs = [branch, hyper_input, injection_weights],
+            template = [("T", branch.dtype), ("D", width), ("STREAMS", streams)],
+            grid = (width, streams, rows), threadgroup = (min(128, width), 1, 1),
+            output_shapes = [hyper_input.shape], output_dtypes = [hyper_input.dtype])[0]
+    else:
+        out = type(forward)._inject(branch, hyper_input, injection_weights)
     _QWEN4_LAST_INJECT.slot = (out, branch, hyper_input, injection_weights)
     return out
 
@@ -2456,9 +2541,6 @@ def _qwen4_decode_read(forward, module, x):
     rows = x.size // x.shape[-1] if x.ndim == 3 and x.shape[-1] else 0
     if plan is None or not rows or x.dtype != plan.dtype or x.shape[-1] != plan.width:
         return native(forward, module, x)
-    down = module.input_mix_weight_down
-    # Projections Fast Verify holds keep its arithmetic, except in the stream read, which never calls them.
-    lane = down.__dict__.get("_unsloth_lane_qmm") and not _lane_low(down, rows)
     fold = plan.fold or (getattr(offload.STAGED_FILLS, "plain_step", True)
                          and getattr(offload.STAGED_FILLS, "submit_after", 0) and "block_inject_weight" in module)
     pending = _qwen4_pending_inject(x) if fold else None
@@ -2469,12 +2551,16 @@ def _qwen4_decode_read(forward, module, x):
         # The stream read rounds unlike mlx-vlm's, so it serves every width or a wide verify drifts from decode.
         output = plan.bounded(module, x, folded)
         if output is not None:
-            return output
+            return _record_layer_tap(module, output)
+    down = module.input_mix_weight_down
+    # Projections Fast Verify holds keep its arithmetic, except in the stream read, which never calls them.
+    lane = down.__dict__.get("_unsloth_lane_qmm") and not _lane_low(down, rows)
     if lane or rows >= _QWEN4_PREFILL_MIN_ROWS:
         return native(forward, module, x)
-    return _qwen4_verified((*plan.key, folded is not None, rows), lambda: plan.launch(module, x, folded),
-                           lambda: _qwen4_row_reads(lambda row: native(forward, module, row), x),
-                           "decode hyper-connection read")
+    output = _qwen4_verified((*plan.key, folded is not None, rows), lambda: plan.launch(module, x, folded),
+                             lambda: _qwen4_row_reads(lambda row: native(forward, module, row), x),
+                             "decode hyper-connection read")
+    return _record_layer_tap(module, output)
 
 
 def _qwen4_row_reads(read, x):
@@ -2520,17 +2606,18 @@ def fused_qwen4_decode(model, *, _modules = None):
                     and mx.default_device() == mx.gpu and _qwen4_decode_kernels() is not None):
                 if _QWEN4_DECODE_BINDINGS[0] is None or not _bindings_intact(_QWEN4_DECODE_BINDINGS[0]):
                     _QWEN4_DECODE_BINDINGS[0] = _qwen4_bindings(_QWEN4_DECODE_CONTRACT)
-                # exact_batch_invariant_decode's sliced `_linear` matched by code object (functools.wraps copies names).
+                # Match the scoped verifier's own wrappers by code identity.
                 native_class = getattr(type(target), "_unsloth_verify_native", type(target))
                 linear = getattr(getattr(target, "_linear", None), "__func__", None)
-                sliced = next(c for c in _exact_verify_class.__wrapped__.__code__.co_consts
-                              if getattr(c, "co_name", None) == "sliced_linear")
+                read = getattr(type(target), "_hyper_connection", None)
+                wrappers = {getattr(code, "co_name", None): code for code in _exact_verify_class.__wrapped__.__code__.co_consts}
+                native_read = language.Qwen4ExpBatchInvariantForward._hyper_connection
                 stock = (_QWEN4_DECODE_BINDINGS[0] is not None and linear is not None
-                         and getattr(type(target), "_hyper_connection", None)
-                         is language.Qwen4ExpBatchInvariantForward._hyper_connection
+                         and getattr(native_class, "_hyper_connection", None) is native_read
+                         and (read is native_read or getattr(read, "__code__", None) is wrappers["tapped_hyper_connection"])
                          and getattr(type(target), "_inject", None) is language.Qwen4ExpBatchInvariantForward._inject
                          and getattr(native_class, "_linear", None) is language.Qwen3_5BatchInvariantForward._linear
-                         and (linear is native_class._linear or getattr(linear, "__code__", None) is sliced))
+                         and (linear is native_class._linear or getattr(linear, "__code__", None) is wrappers["sliced_linear"]))
                 seen = set()
                 for name, module in _fusion_modules(model, _modules) if stock else ():
                     if id(module) in seen or not isinstance(module, language.Qwen4ExpGatedResidual):
@@ -2585,6 +2672,7 @@ _QWEN4_FAST_HC_VERDICTS = {}
 _QWEN4_FAST_HC_MAX_ROWS = 16
 _QWEN4_FAST_HC_WIDE_MIN_NAX = 6
 _QWEN4_FAST_HC_WIDE_MIN_SIMD = 10
+_QWEN4_TILED_HC_ROWS = (3, 4, 5, 6, 7, 8)
 
 
 @functools.cache
@@ -2630,6 +2718,9 @@ def _qwen4_wide_hc_kernels():
         const T nv = T((float(h) * inv) * (1.0f + float(w[k])));
         xs[k] = nv;
         normed[row * K + stream * G + k] = nv;
+        if (TILE_ROWS)
+            for (uint pad = row + PAD_ROWS; pad < TILE_ROWS; pad += PAD_ROWS)
+                normed[pad * K + stream * G + k] = T(0);
         if (FOLD) hidden[row * K + stream * G + k] = h;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2812,6 +2903,403 @@ def _qwen4_fast_hc_kernel():
         return None
 
 
+_QWEN4_TILED_HC_DOWN_COLUMNS = 16
+
+
+def _qwen4_tiled_hc_padded_rows(rows):
+    if rows <= 4:
+        return 8
+    return 16
+
+
+_QWEN4_TILED_HC_SOURCE = """
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint row_in_lane = (lane >> 2 & 4) | (lane >> 1 & 3);
+    const uint col_in_lane = ((lane >> 2 & 2) | (lane & 1)) * 4;
+    const uint rows = active_rows;
+    const uint tile = threadgroup_position_in_grid.x;
+    const uint first_col = DOWN ? tile * COLUMNS : tile * 32 + sg * WIDTH;
+    constexpr uint groups = K / 64, splits = DOWN ? 8 : 1;
+    const auto metadata_at = [&](uint j, uint g) {
+        const uint col = row_in_lane + j * 8;
+        return DOWN ? (tile * groups + g) * COLUMNS + col : (first_col + col) * groups + g;
+    };
+    const uint first_group = DOWN ? sg : 0;
+
+    constexpr uint fragment_cols = DOWN && TILE_ROWS == 8 ? COLUMNS : 32;
+    constexpr auto descriptor = matmul2d_descriptor(
+        TILE_ROWS, fragment_cols, 16, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<descriptor, execution_simdgroup> mm;
+    auto rhs = mm.template get_right_input_cooperative_tensor<bfloat, half, float>();
+    // Not decltype(rhs): macOS 27 adds `thread` to it, which MPP's operand traits reject.
+    using rhs_t = decltype(mm.template get_right_input_cooperative_tensor<bfloat, half, float>());
+    auto lhs = [&](uint offset) {
+        return tensor((device bfloat*)x + offset, extents<int, 16, TILE_ROWS>{}, array<int, 2>{1, K});
+    };
+    auto result = mm.template get_destination_cooperative_tensor<decltype(lhs(0)), rhs_t, float>();
+    #pragma unroll
+    for (uint i = 0; i < fragment_cols / 2; ++i) result[i] = 0.0f;
+
+    #pragma clang loop unroll(disable)
+    for (uint g = first_group; g < groups; g += splits) {
+        float scale[4], bias[4];
+        #pragma unroll
+        for (uint j = 0; j < fragment_cols / 8; ++j) {
+            const uint offset = metadata_at(j, g);
+            scale[j] = j * 8 < COLUMNS ? float(scales[offset]) : 0;
+            bias[j] = j * 8 < COLUMNS ? float(biases[offset]) : 0;
+        }
+        #pragma unroll
+        for (uint k = 0; k < 64; k += 16) {
+            #pragma unroll
+            for (uint j = 0; j < fragment_cols / 8; ++j) {
+                const uint word = j * 8 < COLUMNS ? codes[metadata_at(j, g) * 16 + (k + col_in_lane) / 4] : 0;
+                const uchar4 q = as_type<uchar4>(word);
+                #pragma unroll
+                for (uint i = 0; i < 4; ++i) rhs[4 * j + i] = half(fma(float(q[i]), scale[j], bias[j]));
+            }
+            auto a = lhs(g * 64 + k);
+            mm.run(a, rhs, result);
+        }
+    }
+    threadgroup float tile_out[(DOWN ? 8 * COLUMNS : 4 * 32) * 8];
+    const uint row_stride = COLUMNS;
+    #pragma unroll
+    for (uint i = 0; i < TILE_ROWS * fragment_cols / 32; ++i) {
+        // The 8-row fragment keeps the column blocks at their 16-row offsets.
+        const uint e = TILE_ROWS == 8 ? (i / 4) * 8 + i % 4 : i;
+        const uint row = row_in_lane + 8 * (e >> 2 & 1);
+        const uint col = col_in_lane + 16 * (e >> 3) + (e & 3);
+        if (row < rows && col < COLUMNS) tile_out[(sg * 8 + row) * row_stride + col] = result[e];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+"""
+
+_QWEN4_TILED_HC_DOWN_SOURCE = _QWEN4_TILED_HC_SOURCE + """
+    for (uint i = thread_index_in_threadgroup; i < rows * COLUMNS; i += 256) {
+        float sum = 0.0f;
+        #pragma unroll
+        for (uint part = 0; part < 8; ++part) sum += tile_out[part * 8 * COLUMNS + i];
+        const float low = float(bfloat(sum)) * 0.25f;
+        activated[i / COLUMNS * WIDTH + first_col + i % COLUMNS] = bfloat(low / (1.0f + fast::exp(-low)));
+    }
+    for (uint i = rows * COLUMNS + thread_index_in_threadgroup; i < TILE_ROWS * COLUMNS; i += 256)
+        activated[i / COLUMNS * WIDTH + first_col + i % COLUMNS] = bfloat(0);
+"""
+
+_QWEN4_TILED_HC_UP_SOURCE = _QWEN4_TILED_HC_SOURCE + """
+    const uint tid = thread_index_in_threadgroup;
+    for (uint i = tid; i < rows * 32; i += 128) {
+        const uint row = i / 32, feature = tile * 32 + i % 32;
+        float sum = 0.0f;
+        #pragma unroll
+        for (uint stream = 0; stream < 4; ++stream) {
+            const float gate = tile_out[(stream * 8 + row) * 32 + i % 32];
+            const float norm = float(normed[(row * 4 + stream) * WIDTH + feature]);
+            sum += norm / (1.0f + fast::exp(-gate));
+        }
+        mixed[row * WIDTH + feature] = bfloat(sum * 0.25f);
+    }
+    if (INJECT && tile == 0 && tid < rows * 4) {
+        const uint row = tid / 4, stream = tid % 4;
+        float sum = 0.0f;
+        #pragma unroll
+        for (uint h = 0; h < PARTS; ++h) sum += inj_parts[(row * PARTS + h) * 4 + stream];
+        inject[tid] = bfloat(2.0f / (1.0f + fast::exp(-sum * 0.25f)));
+    }
+"""
+
+
+# The down tile with the RMS norm, residual fold and injection folded in. Each group of DOWN_SPLITS / 4 simdgroups
+# reads one stream of the folded bf16 residual h: it accumulates sum(h^2) and stages bf16(h * (1 + w)) as the matrix
+# input, so each stream's FP32 partial is scaled by its 1 / rms after the K loop (the matrix input is rounded before
+# that scale; `normed` keeps bf16(h * inv * (1 + w))). Tile t then writes normed, hidden and injection partials for
+# its own K / tiles slice.
+_QWEN4_TILED_HC_NORM_DOWN_SOURCE = """
+    #pragma clang fp contract(off) reassociate(off)
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint tid = thread_index_in_threadgroup;
+    const uint row_in_lane = (lane >> 2 & 4) | (lane >> 1 & 3);
+    const uint col_in_lane = ((lane >> 2 & 2) | (lane & 1)) * 4;
+    const uint rows = active_rows;
+    const uint tile = threadgroup_position_in_grid.x;
+    constexpr uint THREADS = 32 * DOWN_SPLITS, SPS = DOWN_SPLITS / 4, TILES = WIDTH / COLUMNS, SLICE = K / TILES;
+    constexpr uint groups = K / 64, stream_groups = G / 64;
+    const uint stream = sg / SPS;
+    const auto metadata_at = [&](uint j, uint g) { return (tile * groups + g) * COLUMNS + row_in_lane + j * 8; };
+    const auto fold = [&](uint r, uint k) {
+        return FOLD ? bfloat(x[r * K + k] + bfloat(branch[r * G + k % G] * weights[r * 4 + k / G])) : x[r * K + k];
+    };
+
+    // An 8-row fragment holds every active row; the activations are still padded to TILE_ROWS for the up tile.
+    constexpr uint fragment_cols = COLUMNS;
+    constexpr auto descriptor = matmul2d_descriptor(
+        8, fragment_cols, 16, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<descriptor, execution_simdgroup> mm;
+    auto rhs = mm.template get_right_input_cooperative_tensor<bfloat, half, float>();
+    // Not decltype(rhs): macOS 27 adds `thread` to it, which MPP's operand traits reject.
+    using rhs_t = decltype(mm.template get_right_input_cooperative_tensor<bfloat, half, float>());
+    threadgroup bfloat staged[DOWN_SPLITS][8 * 64];
+    threadgroup bfloat* buf = staged[sg];
+    auto lhs = [&](uint k) {
+        return tensor(buf + k, extents<int, 16, 8>{}, array<int, 2>{1, 64});
+    };
+    auto result = mm.template get_destination_cooperative_tensor<decltype(lhs(0)), rhs_t, float>();
+    #pragma unroll
+    for (uint i = 0; i < fragment_cols / 2; ++i) result[i] = 0.0f;
+
+    // Lane l stages row l / 8 (+ 4) and K offsets (l % 8) * 8 .. + 8 of each 64-wide group.
+    const uint row_sub = lane / 8, kq = (lane % 8) * 8;
+    bfloat4 xr[2][2], br[2][2], wr[2];
+    float gate[2], squares[2] = {};
+    #pragma unroll
+    for (uint p = 0; p < 2; ++p) {
+        const uint r = row_sub + 4 * p;
+        gate[p] = FOLD && r < rows ? float(weights[r * 4 + stream]) : 0.0f;
+    }
+    const auto load = [&](uint g) {
+        const uint k0 = g * 64 + kq;
+        wr[0] = *(const device bfloat4*)(w + k0);
+        wr[1] = *(const device bfloat4*)(w + k0 + 4);
+        #pragma unroll
+        for (uint p = 0; p < 2; ++p) {
+            const uint r = row_sub + 4 * p;
+            if (r < rows) {
+                xr[p][0] = *(const device bfloat4*)(x + r * K + k0);
+                xr[p][1] = *(const device bfloat4*)(x + r * K + k0 + 4);
+                if (FOLD) {
+                    br[p][0] = *(const device bfloat4*)(branch + r * G + k0 % G);
+                    br[p][1] = *(const device bfloat4*)(branch + r * G + k0 % G + 4);
+                }
+            }
+        }
+    };
+    const uint first_group = stream * stream_groups + sg % SPS;
+    load(first_group);
+    #pragma clang loop unroll(disable)
+    for (uint g = first_group; g < (stream + 1) * stream_groups; g += SPS) {
+        float scale[4], bias[4];
+        #pragma unroll
+        for (uint j = 0; j < fragment_cols / 8; ++j) {
+            const uint offset = metadata_at(j, g);
+            scale[j] = float(scales[offset]);
+            bias[j] = float(biases[offset]);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (uint p = 0; p < 2; ++p) {
+            const uint r = row_sub + 4 * p;
+            bfloat4 out[2] = {bfloat4(0), bfloat4(0)};
+            if (r < rows) {
+                #pragma unroll
+                for (uint h = 0; h < 2; ++h) {
+                    #pragma unroll
+                    for (uint i = 0; i < 4; ++i) {
+                        const float v = float(FOLD ? bfloat(xr[p][h][i] + bfloat(br[p][h][i] * bfloat(gate[p]))) : xr[p][h][i]);
+                        squares[p] = v * v + squares[p];
+                        out[h][i] = bfloat(v * (1.0f + float(wr[h][i])));
+                    }
+                }
+            }
+            *(threadgroup bfloat4*)(buf + r * 64 + kq) = out[0];
+            *(threadgroup bfloat4*)(buf + r * 64 + kq + 4) = out[1];
+        }
+        if (g + SPS < (stream + 1) * stream_groups) load(g + SPS);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (uint k = 0; k < 64; k += 16) {
+            #pragma unroll
+            for (uint j = 0; j < fragment_cols / 8; ++j) {
+                const uchar4 q = as_type<uchar4>(codes[metadata_at(j, g) * 16 + (k + col_in_lane) / 4]);
+                #pragma unroll
+                for (uint i = 0; i < 4; ++i) rhs[4 * j + i] = half(fma(float(q[i]), scale[j], bias[j]));
+            }
+            auto a = lhs(k);
+            mm.run(a, rhs, result);
+        }
+    }
+
+    threadgroup float tile_out[DOWN_SPLITS * COLUMNS * 8];
+    threadgroup float square_parts[DOWN_SPLITS][8];
+    threadgroup float inv[4][8];
+    #pragma unroll
+    for (uint i = 0; i < 8 * fragment_cols / 32; ++i) {
+        const uint e = (i / 4) * 8 + i % 4;
+        const uint row = row_in_lane + 8 * (e >> 2 & 1);
+        const uint col = col_in_lane + 16 * (e >> 3) + (e & 3);
+        if (row < rows && col < COLUMNS) tile_out[(sg * 8 + row) * COLUMNS + col] = result[e];
+    }
+    #pragma unroll
+    for (uint p = 0; p < 2; ++p) {
+        float s = squares[p];
+        #pragma unroll
+        for (ushort d = 1; d < 8; d <<= 1) s += simd_shuffle_xor(s, d);
+        if (lane % 8 == 0) square_parts[sg][row_sub + 4 * p] = s;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 32) {
+        float total = 0.0f;
+        for (uint part = 0; part < SPS; ++part) total += square_parts[tid / 8 * SPS + part][tid % 8];
+        inv[tid / 8][tid % 8] = metal::precise::rsqrt(total * inv_n + eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint i = tid; i < rows * COLUMNS; i += THREADS) {
+        float sum = 0.0f;
+        #pragma unroll
+        for (uint part = 0; part < DOWN_SPLITS; ++part)
+            sum += tile_out[part * 8 * COLUMNS + i] * inv[part / SPS][i / COLUMNS];
+        const float low = float(bfloat(sum)) * 0.25f;
+        activated[i / COLUMNS * WIDTH + tile * COLUMNS + i % COLUMNS] = bfloat(low / (1.0f + fast::exp(-low)));
+    }
+    for (uint i = rows * COLUMNS + tid; i < TILE_ROWS * COLUMNS; i += THREADS)
+        activated[i / COLUMNS * WIDTH + tile * COLUMNS + i % COLUMNS] = bfloat(0);
+
+    threadgroup float dots[DOWN_SPLITS][8 * 4];
+    const uint first = tile * SLICE;
+    for (uint r = 0; r < rows; ++r) {
+        float dot[4] = {};
+        for (uint k = first + tid; k < first + SLICE; k += THREADS) {
+            const bfloat h = fold(r, k);
+            const bfloat nv = bfloat((float(h) * inv[first / G][r]) * (1.0f + float(w[k])));
+            normed[r * K + k] = nv;
+            if (FOLD) hidden[r * K + k] = h;
+            if (INJECT) {
+                const float v = float(nv);
+                #pragma unroll
+                for (uint j = 0; j < 4; ++j) {
+                    const uint g = j * (K / IGS) + k / IGS;
+                    dot[j] += v * fma(float(((const device uint8_t*)wi)[j * K + k]), float(si[g]), float(bi[g]));
+                }
+            }
+        }
+        if (INJECT) {
+            #pragma unroll
+            for (uint j = 0; j < 4; ++j) {
+                const float d = simd_sum(dot[j]);
+                if (lane == 0) dots[sg][r * 4 + j] = d;
+            }
+        }
+    }
+    if (INJECT) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < rows * 4) {
+            float total = 0.0f;
+            for (uint part = 0; part < DOWN_SPLITS; ++part) total += dots[part][tid];
+            inj_parts[(tid / 4 * TILES + tile) * 4 + tid % 4] = total;
+        }
+    }
+"""
+_QWEN4_TILED_HC_FUSED_SPLITS = 16
+
+
+def _qwen4_tiled_hc_kernels():
+    return _qwen4_tiled_hc_build_kernels() if nax.nax_available() else None
+
+
+@functools.cache
+def _qwen4_tiled_hc_build_kernels():
+    header = "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\nusing namespace mpp::tensor_ops;"
+    inputs = ["x", "codes", "scales", "biases", "active_rows"]
+    down = mx.fast.metal_kernel(
+        name = "unsloth_qwen4_hc_tiled_down", header = header, source = _QWEN4_TILED_HC_DOWN_SOURCE,
+        input_names = inputs, output_names = ["activated"],
+    )
+    up = mx.fast.metal_kernel(
+        name = "unsloth_qwen4_hc_tiled_up", header = header, source = _QWEN4_TILED_HC_UP_SOURCE,
+        input_names = [*inputs, "normed", "inj_parts"], output_names = ["mixed", "inject"],
+    )
+    fused = mx.fast.metal_kernel(
+        name = "unsloth_qwen4_hc_tiled_norm_down", header = header, source = _QWEN4_TILED_HC_NORM_DOWN_SOURCE,
+        input_names = ["x", "branch", "weights", "w", "inv_n", "eps", "codes", "scales", "biases",
+                       "wi", "si", "bi", "active_rows"],
+        output_names = ["activated", "normed", "inj_parts", "hidden"],
+    )
+    return down, up, fused
+
+
+def _qwen4_tiled_hc_down_operands(down):
+    operands = down.weight, down.scales, down.biases
+    held = vars(down).get("_unsloth_hc_down_operands")
+    if held is not None and all(a is b for a, b in zip(operands, held[0])):
+        return held[1]
+    weight, scales, biases = operands
+    groups = scales.shape[-1]
+    packed = (
+        mx.contiguous(weight.reshape(-1, _QWEN4_TILED_HC_DOWN_COLUMNS, groups, 16).transpose(0, 2, 1, 3)),
+        mx.contiguous(scales.reshape(-1, _QWEN4_TILED_HC_DOWN_COLUMNS, groups).transpose(0, 2, 1)),
+        mx.contiguous(biases.reshape(-1, _QWEN4_TILED_HC_DOWN_COLUMNS, groups).transpose(0, 2, 1)),
+    )
+    vars(down)["_unsloth_hc_down_operands"] = operands, packed
+    return packed
+
+
+def _qwen4_tiled_hc_up(low_rows, normed, inj_parts, up, inject, kernels, rows, padded_rows, parts):
+    rank, width = low_rows.shape[-1], normed.shape[-1] // 4
+    return kernels[1](
+        inputs = [low_rows, up.weight, up.scales, up.biases, rows, normed, inj_parts],
+        template = [("K", rank), ("WIDTH", width), ("COLUMNS", 32), ("DOWN", False), ("TILE_ROWS", padded_rows),
+                    ("INJECT", inject), ("PARTS", parts)],
+        grid = (128 * (width // 32), 1, 1), threadgroup = (128, 1, 1),
+        output_shapes = [(1, rows, width), (1, rows, 4) if inject else (1,)],
+        output_dtypes = [mx.bfloat16, mx.bfloat16],
+    )
+
+
+def _qwen4_tiled_hc_project(normed, inj_parts, down, up, inject, kernels, rows):
+    if rows > 8:  # `tile_out`, its `sg * 8 + row` store and the `_QWEN4_TILED_HC_DOWN_SOURCE` reduction hold eight rows
+        raise ValueError(f"the tiled Qwen4 HC projection takes at most 8 rows, got {rows}")
+    rank, width = down.weight.shape[0], normed.shape[-1] // 4
+    padded_rows = normed.shape[1]
+    low_rows = kernels[0](
+        inputs = [normed.reshape(padded_rows, 4 * width), *_qwen4_tiled_hc_down_operands(down), rows],
+        template = [("K", 4 * width), ("WIDTH", rank), ("COLUMNS", _QWEN4_TILED_HC_DOWN_COLUMNS), ("DOWN", True),
+                    ("TILE_ROWS", padded_rows)],
+        grid = (256 * (rank // _QWEN4_TILED_HC_DOWN_COLUMNS), 1, 1), threadgroup = (256, 1, 1),
+        output_shapes = [(padded_rows, rank)], output_dtypes = [mx.bfloat16],
+    )[0]
+    return _qwen4_tiled_hc_up(low_rows, normed, inj_parts, up, inject, kernels, rows, padded_rows, 4)
+
+
+def _qwen4_tiled_hc_fused_fits(width, rank):
+    """Whether `_qwen4_tiled_hc_fused_project` takes a hidden width and low rank: each tile's K slice must stay inside one stream."""
+    tiles, k = rank // _QWEN4_TILED_HC_DOWN_COLUMNS, 4 * width
+    return rank % _QWEN4_TILED_HC_DOWN_COLUMNS == 0 and k % tiles == 0 and width % (k // tiles) == 0 and width % 256 == 0
+
+
+def _qwen4_tiled_hc_fused_project(x, folded, norm, constants, down, up, injection, kernels):
+    """Norm, residual fold, down projection, up projection and mix for up to 8 tiled rows in two launches.
+
+    `folded` is (branch, weights) or None; `injection` the 8-bit block injection projection or None. Returns the
+    mixed rows, the folded hidden rows (None without `folded`) and the injection gates (None without `injection`).
+    """
+    rows, k = x.size // x.shape[-1], x.shape[-1]
+    if rows > 8:  # the fused tile stages one 8-row fragment
+        raise ValueError(f"the tiled Qwen4 HC projection takes at most 8 rows, got {rows}")
+    rank, width = down.weight.shape[0], k // 4
+    padded_rows, tiles = _qwen4_tiled_hc_padded_rows(rows), rank // _QWEN4_TILED_HC_DOWN_COLUMNS
+    if not _qwen4_tiled_hc_fused_fits(width, rank):
+        raise ValueError(f"a tile's K slice must stay inside one stream, got width {width} and rank {rank}")
+    unused = mx.zeros((8,), mx.bfloat16)
+    branch, weights = folded or (unused, unused)
+    inject = injection is not None
+    wi, si, bi = (injection.weight, injection.scales, injection.biases) if inject else (unused,) * 3
+    low_rows, normed, inj_parts, hidden = kernels[2](
+        inputs = [x, branch, weights, norm, *constants, *_qwen4_tiled_hc_down_operands(down), wi, si, bi, rows],
+        template = [("G", width), ("K", k), ("WIDTH", rank), ("COLUMNS", _QWEN4_TILED_HC_DOWN_COLUMNS), ("TILE_ROWS", padded_rows),
+                    ("DOWN_SPLITS", _QWEN4_TILED_HC_FUSED_SPLITS), ("FOLD", folded is not None), ("INJECT", inject),
+                    ("IGS", injection.group_size if inject else 64)],
+        grid = (32 * _QWEN4_TILED_HC_FUSED_SPLITS * tiles, 1, 1), threadgroup = (32 * _QWEN4_TILED_HC_FUSED_SPLITS, 1, 1),
+        output_shapes = [(padded_rows, rank), (1, rows, k), (rows, tiles, 4) if inject else (1,),
+                         (1, rows, k) if folded is not None else (1,)],
+        output_dtypes = [mx.bfloat16, mx.bfloat16, mx.float32, mx.bfloat16],
+    )
+    mixed, gates = _qwen4_tiled_hc_up(low_rows, normed, inj_parts, up, inject, kernels, rows, padded_rows, tiles)
+    return mixed, hidden if folded is not None else None, gates if inject else None
+
+
 def _qwen4_fast_hc_plan(module):
     exact = vars(module).get("_unsloth_qwen4_decode_plan")
     down, up = module.input_mix_weight_down, module.input_mix_weight_up
@@ -2844,6 +3332,9 @@ def _qwen4_fast_hc_plan(module):
               and not (lr % step or up.group_size % step or (g * streams) % out or g > 256 * (lr // 32 + inject))
               and pieces * (out + 1) * 4 + lr * 2 + out * 4 <= 32768)
     wide = (_qwen4_wide_hc_kernels() if lr % 32 == 0 and 32 * lr + 6144 <= 32768 else None)
+    tiled = (_qwen4_tiled_hc_kernels() if wide is not None
+             and (down.bits, down.group_size, up.bits, up.group_size) == (8, 64, 8, 64) else None)
+    fused = tiled is not None and _qwen4_tiled_hc_fused_fits(g, lr) and (not inject or projection.bits == 8)
     if not narrow and wide is None:
         return None
     wide_min = _QWEN4_FAST_HC_WIDE_MIN_NAX if nax._nax_gpu() else _QWEN4_FAST_HC_WIDE_MIN_SIMD
@@ -2867,32 +3358,53 @@ def _qwen4_fast_hc_plan(module):
 
     def launch(x, folded):
         rows = x.size // x.shape[-1]
+        use_tiled = tiled is not None and x.shape[0] == 1 and rows in _QWEN4_TILED_HC_ROWS
         use_wide = wide is not None and wide_min <= rows <= _QWEN4_FAST_HC_MAX_ROWS
-        if not use_wide and (not narrow or rows > 9):
-            return None
-        verdict_key = (*key, rows, folded is not None, use_wide)
-        if _QWEN4_FAST_HC_VERDICTS.get(verdict_key) is False:
+        if not (use_tiled or use_wide) and (not narrow or rows > 9):
             return None
         n, d, u = module.hc_norm, module.input_mix_weight_down, module.input_mix_weight_up
+        # The fused tile reads the norm weight and folded branch as bf16 vectors.
+        use_fused = (use_tiled and fused and n.weight.dtype == mx.bfloat16
+                     and (folded is None or folded[0].dtype == mx.bfloat16))
+        verdict_key = (*key, rows, folded is not None, use_wide, use_tiled, use_fused)
+        # A fused tile that failed to build or verify keeps the three-launch tile.
+        if use_fused and _QWEN4_FAST_HC_VERDICTS.get(verdict_key) is False:
+            use_fused = False
+            verdict_key = verdict_key[:-1] + (False,)
+        if _QWEN4_FAST_HC_VERDICTS.get(verdict_key) is False:
+            return None
         branch, weights, hidden = folded or (unused, unused, x)
-        if use_wide:
+        if use_fused:
+            try:
+                mixed, h, injection = _qwen4_tiled_hc_fused_project(
+                    hidden, folded[:2] if folded else None, n.weight, constants, d, u, projection if inject else None, tiled)
+            except (RuntimeError, ValueError) as error:
+                _unless_failed_buffer(error)
+                _QWEN4_FAST_HC_VERDICTS[verdict_key] = False
+                return launch(x, folded)
+        elif use_tiled or use_wide:
             norm_inj, up_mat = wide
+            padded_rows = _qwen4_tiled_hc_padded_rows(rows) if use_tiled else 0
             bm = 2 if rows > 8 else 1
             normed, inj_parts, h = norm_inj(
                 inputs = [hidden, branch, weights, n.weight, *constants,
                           *((projection.weight, projection.scales, projection.biases) if inject else (unused,) * 3)],
-                template = [*wide_norm_template, ("FOLD", folded is not None)],
+                template = [*wide_norm_template, ("FOLD", folded is not None), ("PAD_ROWS", rows if use_tiled else 1), ("TILE_ROWS", padded_rows)],
                 grid = (256, streams, rows), threadgroup = (256, 1, 1),
-                output_shapes = [x.shape, (rows, streams, streams) if inject else (1,), x.shape if folded else (1,)],
+                output_shapes = [(1, padded_rows, x.shape[-1]) if use_tiled else x.shape,
+                                 (rows, streams, streams) if inject else (1,), x.shape if folded else (1,)],
                 output_dtypes = [x.dtype, mx.float32, x.dtype])
-            down_out = mx.quantized_matmul(
-                normed, d.weight, d.scales, d.biases, transpose = True, group_size = d.group_size, bits = d.bits)
-            mixed, injection = up_mat(
-                inputs = [down_out, inj_parts if inject else unused_f32, normed, u.weight, u.scales, u.biases],
-                template = [*wide_up_template, ("BM", bm), ("ROWS_TOTAL", rows)],
-                grid = (256 * (g // 16), 1, 1), threadgroup = (256, 1, 1),
-                output_shapes = [(*x.shape[:-1], g), (*x.shape[:-1], streams) if inject else (1,)],
-                output_dtypes = [x.dtype] * 2)
+            if use_tiled:
+                mixed, injection = _qwen4_tiled_hc_project(normed, inj_parts, d, u, inject, tiled, rows)
+            else:
+                down_out = mx.quantized_matmul(
+                    normed, d.weight, d.scales, d.biases, transpose = True, group_size = d.group_size, bits = d.bits)
+                mixed, injection = up_mat(
+                    inputs = [down_out, inj_parts if inject else unused_f32, normed, u.weight, u.scales, u.biases],
+                    template = [*wide_up_template, ("BM", bm), ("ROWS_TOTAL", rows)],
+                    grid = (256 * (g // 16), 1, 1), threadgroup = (256, 1, 1),
+                    output_shapes = [(*x.shape[:-1], g), (*x.shape[:-1], streams) if inject else (1,)],
+                    output_dtypes = [x.dtype] * 2)
         else:
             reuse = 4 if rows > 4 else 2 if rows >= 3 else 1
             row_template = [] if reuse == 1 else [("NSG", 8), ("THREADS", 256), ("ROWS", reuse)]
@@ -2920,13 +3432,13 @@ def _qwen4_fast_hc_plan(module):
                 )
             except (RuntimeError, ValueError) as error:
                 _unless_failed_buffer(error)
-                return None
+                good = False
             _QWEN4_FAST_HC_VERDICTS[verdict_key] = good
             if not good:
-                return None
+                return launch(x, folded) if use_fused else None
         return output
 
-    launch._min_rows = 1 if narrow else wide_min
+    launch._min_rows = 1 if narrow else (min((wide_min, *_QWEN4_TILED_HC_ROWS)) if tiled is not None else wide_min)
     launch._max_rows = _QWEN4_FAST_HC_MAX_ROWS if wide is not None else 9
     return launch
 
@@ -2951,7 +3463,7 @@ def _qwen4_fast_hc_read(forward, module, x):
     if output is None:
         return fallback(module, x)
     _QWEN4_LAST_INJECT.slot = None
-    return output
+    return _record_layer_tap(module, output)
 
 
 @contextmanager
@@ -8711,19 +9223,42 @@ def _lazy_replay_verifier(verify, body):
     return routed, bindings
 
 
+def _promote_qwen4_tapes(transaction):
+    transaction_cls = getattr(sys.modules.get("mlx_vlm.speculative.cache_state"), "SpeculativeCacheTransaction", None)
+    if type(transaction) is not transaction_cls or not transaction._active or not transaction._entries:
+        return
+    entries, tapes = [], []
+    for entry, generation in transaction._entries:
+        native = getattr(type(entry), "_unsloth_tape_native", None)
+        active, recorded = vars(entry).get("_unsloth_tapes", (None, ()))
+        if (native is None or len(recorded) != 1 or active is None or active is not entry._speculation
+                or active["generation"] != generation):
+            return
+        entries.append((entry, native))
+        tapes.extend(recorded)
+    for entry, native in entries:
+        entry.__class__ = native
+        del entry._unsloth_tapes
+    transaction.__class__ = _taped_transaction_class(type(transaction))
+    transaction._unsloth_tapes = tapes
+
+
 def _verify_with_lazy_replay(model, inputs, cache, sampler):
     verify = model.speculative_verify_logits
-    if not any("_unsloth_pending" in vars(entry) for entry in cache):
-        return verify(inputs, cache, sampler)
-    body = getattr(model, "_speculative_verify", None)
-    bound = getattr(verify, "__self__", None) is model and getattr(body, "__self__", None) is model
-    plan = (_lazy_replay_verifier(getattr(verify, "__func__", None), getattr(body, "__func__", None))
-            if bound else None)
-    if (plan is not None and not model.training and getattr(model, "_unsloth_verify_scopes", 0)
-            and _bindings_intact(plan[1])):
-        # The next fused block consumes the replay inputs instead of its materialized state.
-        return plan[0](model, inputs, cache, sampler)
-    return verify(inputs, cache, sampler)
+    if any("_unsloth_pending" in vars(entry) for entry in cache):
+        body = getattr(model, "_speculative_verify", None)
+        bound = getattr(verify, "__self__", None) is model and getattr(body, "__self__", None) is model
+        plan = (_lazy_replay_verifier(getattr(verify, "__func__", None), getattr(body, "__func__", None))
+                if bound else None)
+        if (plan is not None and not model.training and getattr(model, "_unsloth_verify_scopes", 0)
+                and _bindings_intact(plan[1])):
+            verify = functools.partial(plan[0], model)
+    result = verify(inputs, cache, sampler)
+    # Inside an engine round (it set `deferred`), a lone chain moves its per-cache tapes onto the transaction.
+    if (inputs.shape[0] == 1 and getattr(_VERIFY_STATE, "deferred", None) is not None
+            and getattr(_VERIFY_STATE, "tree", None) is None):
+        _promote_qwen4_tapes(result[2])
+    return result
 
 
 class SpeculativeFamily(NamedTuple):
@@ -8785,6 +9320,14 @@ class _LayerTaps(NamedTuple):
     slots: dict
     reads: list
     hidden: list
+    ordinary: dict
+
+
+def _record_layer_tap(module, output):
+    taps = getattr(_VERIFY_STATE, "layer_taps", None)
+    if taps is not None and (slot := taps.ordinary.get(id(module))) is not None:
+        taps.hidden[slot] = output[0] if isinstance(output, tuple) else output
+    return output
 
 
 @dataclass(slots = True)
@@ -8920,7 +9463,14 @@ def layer_taps(language_model, layer_ids, read = "mixer"):
     """Yields one entry per `layer_ids` layer, in layer order (as mlx-vlm captures), filled with its `read` tap by a
     batch-invariant forward run inside the verify scopes; entries of layers no such forward ran stay None."""
     layers, reads = language_model.model.layers, _tap_reads(language_model, layer_ids, read)
-    taps = _LayerTaps({id(layers[i]): n for n, (i, _) in enumerate(reads)}, [module for _, module in reads], [None] * len(reads))
+    slots, ordinary = {}, {}
+    for n, (i, module) in enumerate(reads):
+        # PLE changes the next layer's input before its attention read.
+        if i + 1 == len(layers) or read == "next" and "ple" not in layers[i + 1]:
+            ordinary[id(module)] = n
+        else:
+            slots[id(layers[i])] = n
+    taps = _LayerTaps(slots, [module for _, module in reads], [None] * len(reads), ordinary)
     outer = getattr(_VERIFY_STATE, "layer_taps", None)
     _VERIFY_STATE.layer_taps = taps
     try:
@@ -9005,6 +9555,15 @@ def _code_shape(p):
     )
 
 
+def _verify_row_weight_views(operands, rows, dtype):
+    weight, scales, biases = operands
+    if weight.shape[-2] != 1 or scales.dtype != dtype or biases is not None and biases.dtype != dtype:
+        return operands
+    # MLX's broadcast zeroes the singleton matrix-row stride, so qmv copies each operand.
+    return tuple(None if a is None else mx.as_strided(a, (rows, *a.shape[-2:]), (0, a.shape[-1], 1))
+                 for a in operands)
+
+
 def _verify_rows_alone(linear, x):
     K = x.shape[-1]
 
@@ -9016,7 +9575,7 @@ def _verify_rows_alone(linear, x):
             if p is not None and p._direct(x) and mx.quantized_matmul is repack._native_qmm:
                 y = p._qmv(x)
                 return y + p["bias"] if "bias" in p else y
-        weight, scales, biases = _batched_weights(linear)
+        weight, scales, biases = _verify_row_weight_views(_batched_weights(linear), x.size // K, x.dtype)
         y = mx.quantized_matmul(x.reshape(-1, 1, K), weight, scales = scales, biases = biases, transpose = True,
                                 group_size = linear.group_size, bits = linear.bits, mode = linear.mode)
         y = y.reshape(*x.shape[:-1], -1)
@@ -9142,13 +9701,16 @@ def _committed_lengths(lengths):
 
 
 @contextmanager
-def _defer_gdn_replay(store):
+def _defer_gdn_replay(store, retained = None):
     outer = getattr(_VERIFY_STATE, "deferred", None)
+    outer_retained = getattr(_VERIFY_STATE, "retained", None)
     _VERIFY_STATE.deferred = store
+    _VERIFY_STATE.retained = retained
     try:
         yield
     finally:
         _VERIFY_STATE.deferred = outer
+        _VERIFY_STATE.retained = outer_retained
 
 
 def _materialize_deferred(cache, store = None):
@@ -9238,36 +9800,42 @@ def _fast_commit_taped_single(transaction, tapes, keep):
         if tape[0] is not entry or tape[1] != 1 or type(entry) is not arrays_cls or entry.batch_size != 1:
             return False
         spec = entry._speculation
-        if spec is None or spec["generation"] != gen or len(entry.cache) != 2 or len(spec["initial_state"]) != 2:
+        if spec is None or spec["generation"] != gen or len(entry.cache) != len(spec["initial_state"]):
             return False
         total = spec["length"]
         if keep > total:
             return False
         records = spec["records"]
-        if len(records) != 2 or 0 not in records or 1 not in records:
+        # Slot 1 is the recurrent state; every other recorded slot is a window, and unrecorded slots must be untouched.
+        st = records.get(1)
+        if st is None or st[0] != "states" or (1 if st[1] is None else st[1].shape[1] + 1) != total:
             return False
-        win, st = records[0], records[1]
-        if win[0] != "window" or st[0] != "states":
+        if any(before is not after and slot not in records
+               for slot, (before, after) in enumerate(zip(spec["initial_state"], entry.cache))):
             return False
-        if win[1].shape[1] - win[2] != total or (1 if st[1] is None else st[1].shape[1] + 1) != total:
+        windows = [(slot, record) for slot, record in records.items() if slot != 1]
+        if any(not 0 <= slot < len(entry.cache) or record[0] != "window" or record[1].shape[1] - record[2] != total
+               for slot, record in windows):
             return False
-        plans.append((entry, spec, total, win, st, tape))
+        plans.append((entry, spec, total, windows, st, tape))
     for cache, read_pos, initial in positions.values():
         adv = read_pos() - initial
         if adv > keep:
             cache.trim(adv - keep)
     store = getattr(_VERIFY_STATE, "deferred", None)
-    retained = mx.array([keep], mx.uint32) if keep > 0 else None
+    retained = getattr(_VERIFY_STATE, "retained", None)
+    if retained is None and keep > 0:
+        retained = mx.array([keep], mx.uint32)
     rows = [keep]
-    for entry, spec, total, (_, source, width), (_, _, final), (_, index, replay, mask, folds, has_final) in plans:
+    for entry, spec, total, windows, (_, _, final), (_, index, replay, mask, folds, has_final) in plans:
         initial_state = spec["initial_state"]
         lp, lpa, vl, vla = spec["initial_metadata"]
+        for slot, (_, source, width) in windows:
+            if keep < total or vl is not None:
+                entry.cache[slot] = mx.contiguous(source[:, keep : keep + width])
         if keep == 0:
-            entry.cache[0] = mx.contiguous(source[:, : width])
             entry.cache[1] = initial_state[1]
         else:
-            if keep < total or vl is not None:
-                entry.cache[0] = mx.contiguous(source[:, keep : keep + width])
             if has_final and keep == total:
                 entry.cache[1] = final
                 if store is not None:
@@ -9294,12 +9862,16 @@ def _fast_commit_taped_single(transaction, tapes, keep):
 
 @functools.cache
 def _taped_transaction_class(base):
+    def commit_single(self, keep):
+        tapes = self.__dict__.get("_unsloth_tapes")
+        if tapes and _fast_commit_taped_single(self, tapes, keep):
+            self.__dict__.pop("_unsloth_tapes")
+            return True
+        return False
+
     def commit(self, lengths):
         lengths = _committed_lengths(lengths)
-        tapes = self.__dict__.get("_unsloth_tapes")
-        if (tapes and isinstance(lengths, list) and len(lengths) == 1
-                and _fast_commit_taped_single(self, tapes, lengths[0])):
-            self.__dict__.pop("_unsloth_tapes", None)
+        if isinstance(lengths, list) and len(lengths) == 1 and commit_single(self, lengths[0]):
             return
         base.commit(self, lengths)
         _replay_tapes(self.__dict__.pop("_unsloth_tapes", ()), lengths)
@@ -9308,7 +9880,7 @@ def _taped_transaction_class(base):
         self.__dict__.pop("_unsloth_tapes", None)
         base.abort(self)
 
-    return type(f"_Taped{base.__name__}", (base,), {"commit": commit, "abort": abort})
+    return type(f"_Taped{base.__name__}", (base,), {"commit": commit, "abort": abort, "_unsloth_commit_single": commit_single})
 
 
 # A forward entered at `__call__` never sees the transaction, so its taped caches replay on their own commit.
@@ -9672,19 +10244,43 @@ _VERIFY_GDN_VERDICTS = {}
 _VERIFY_GDN_FOLDS = {}
 
 
+class _GDNConvWindow:
+    # ArraysCache retains a slice of the concatenated inputs when a token prefix commits.
+    def __init__(self, prefix, current):
+        self.prefix, self.current = prefix, current
+        self.shape = (prefix.shape[0], prefix.shape[1] + current.shape[1], prefix.shape[2])
+        self.dtype = current.dtype
+
+    def __getitem__(self, indices):
+        batch, steps = indices
+        start, stop, _ = steps.indices(self.shape[1])
+        width = self.prefix.shape[1]
+        if start >= width:
+            return self.current[batch, start - width : stop - width]
+        if stop <= width:
+            return self.prefix[batch, start : stop]
+        return mx.concatenate([self.prefix[batch, start:], self.current[batch, : stop - width]], axis = 1)
+
+
 @functools.cache
-def _verify_gdn_kernel(fold = False):
+def _verify_gdn_kernel(fold = False, split = False):
     try:
         header = mx.metal.is_available() and nax._mlx_kernel_header("unary_ops.h")
         binary = header and nax._mlx_kernel_header("binary_ops.h")
+        source = _VERIFY_GDN_FOLD_SOURCE if fold else _VERIFY_GDN_SOURCE
+        if split:
+            address = "conv_input[(row * (K - 1 + L) + t + tap) * C + c]"
+            assert source.count(address) == 1
+            source = source.replace(address, "(t + tap < K - 1 ? prefix[(row * (K - 1) + t + tap) * C + c]"
+                                             " : conv_input[(row * L + t + tap - (K - 1)) * C + c])")
         return binary and mx.fast.metal_kernel(
-            name = "unsloth_gated_delta_verify_block" + "_folded" * fold,
-            input_names = ["conv_input", "conv_weight", "a", "b", "A_log", "dt_bias", "z", "norm_weight", "q_scale",
+            name = "unsloth_gated_delta_verify_block" + "_folded" * fold + "_split" * split,
+            input_names = ["conv_input", *(["prefix"] if split else []), "conv_weight", "a", "b", "A_log", "dt_bias", "z", "norm_weight", "q_scale",
                            "k_scale", "qk_eps", "norm_eps", "state_in", "length",
                            *(("pending_k", "pending_v", "pending_a", "pending_b", "retained", "pending_length") if fold else ())],
             output_names = ["y", "state_out", "q_out", "k_out", "v_out", *(("advanced",) if fold else ())],
             header = header + binary,
-            compile_options = {"math_mode": "safe"}, source = _VERIFY_GDN_FOLD_SOURCE if fold else _VERIFY_GDN_SOURCE,
+            compile_options = {"math_mode": "safe"}, source = source,
         ) or None
     except (AttributeError, TypeError):
         return None
@@ -9724,11 +10320,14 @@ def _verify_gdn_launch(conv_input, weight, a, b, A_log, dt_bias, z, norm_weight,
         kernel = _verify_gdn_tree_kernel(bool(pending), True)
         rows = _gdn_chain_path(L) if tree is None else (tree.depth, tree.path)
     else:
-        kernel = _verify_gdn_kernel(bool(pending)) if tree is None else _verify_gdn_tree_kernel(bool(pending))
+        kernel = (_verify_gdn_kernel(bool(pending), isinstance(conv_input, _GDNConvWindow))
+                  if tree is None else _verify_gdn_tree_kernel(bool(pending)))
         rows = () if tree is None else tree
     final_shape = [] if pathsum else [state.shape]
+    conv_operands = ((conv_input.current, conv_input.prefix) if isinstance(conv_input, _GDNConvWindow)
+                     else (conv_input,))
     outputs = kernel(
-        inputs = [conv_input, weight, a, b, A_log, dt_bias, z, norm_weight, q_scale, k_scale, qk_norm_eps, norm_eps,
+        inputs = [*conv_operands, weight, a, b, A_log, dt_bias, z, norm_weight, q_scale, k_scale, qk_norm_eps, norm_eps,
                   state, L, *rows, *pending],
         template = [("T", dtype), ("PT", a.dtype if a.dtype == dt_bias.dtype else mx.float32), ("K", weight.shape[1]),
                     ("LMAX", _VERIFY_GDN_MAX_ROWS), ("Hk", key_heads), ("Hv", value_heads), ("Dk", Dk), ("Dv", Dv),
@@ -9973,7 +10572,7 @@ def _verify_gdn_folded(key, folded, fused, entry):
     return reference
 
 
-def _verify_gdn(self, layer, inputs, cache, route, with_states, qk_eps, l2 = False):
+def _verify_gdn(self, layer, inputs, cache, route, with_states, qk_eps, l2 = False, split_window = False):
     """The verifier's `_gated_delta` for a block `_verify_gdn_fits` took, its convolution through gated norm fused
     once a first block matched the stock ops bit for bit; the commit replays the kernel's q/k/v like a taped block's.
     A block on a partly retained one's unevaluated replay starts from that block's entry state instead, once a first
@@ -9985,21 +10584,30 @@ def _verify_gdn(self, layer, inputs, cache, route, with_states, qk_eps, l2 = Fal
     conv_state = cache[0]
     if conv_state is None or conv_state.shape[0] != batch:
         conv_state = mx.zeros((batch, K - 1, layer.conv_dim), dtype = inputs.dtype)
-    conv_input = mx.concatenate([conv_state, mixed_qkv], axis = 1)
-    cache.update_window(0, conv_input, K - 1, lengths = cache.lengths)
-    dtype = conv_input.dtype
+    dtype = mixed_qkv.dtype
+    if conv_state.dtype != dtype:
+        dtype = mx.result_type(conv_state, mixed_qkv)
     tree = getattr(_VERIFY_STATE, "tree", None)
     sigmoid = getattr(layer.norm, "activation", None) == "sigmoid"
     fits = all(t.dtype == dtype for t in (z, a, b)) and a.shape == b.shape == (batch, length, layer.num_v_heads)
     pathsum = (_pathsum_rows(length) and K == 4 and _pathsum_head_layout(Hk, layer.num_v_heads)
                and layer.A_log.dtype == layer.dt_bias.dtype == dtype == inputs.dtype and not l2 and not sigmoid)
+    lengths = cache.lengths
+    channels = 2 * Hk * layer.head_k_dim + layer.num_v_heads * Dv
+    split = (split_window and batch == 1 and length >= K - 1 and tree is None and not pathsum
+             and lengths is None and conv_state.shape == (batch, K - 1, channels)
+             and mixed_qkv.shape == (batch, length, channels) and conv_state.dtype == mixed_qkv.dtype)
+    conv_input = (_GDNConvWindow(conv_state, mixed_qkv) if split
+                  else mx.concatenate([conv_state, mixed_qkv], axis=1))
+    cache.update_window(0, conv_input, K - 1, lengths = lengths)
     deferred_store = getattr(_VERIFY_STATE, "deferred", None)
     deferred = None if deferred_store is None else deferred_store.get(id(cache))
+    geometry = (length, Hk, layer.num_v_heads, K, dtype, a.dtype, b.dtype, layer.A_log.dtype, layer.dt_bias.dtype,
+                qk_eps, layer.norm.eps, split)
     if deferred is not None:
         _, _, d_replay, d_rows, _, _, d_path = deferred
         initial = cache.cache[1]
-        key = (length, Hk, layer.num_v_heads, K, dtype, a.dtype, b.dtype, layer.A_log.dtype, layer.dt_bias.dtype,
-               getattr(initial, "dtype", None), qk_eps, layer.norm.eps, l2, sigmoid)
+        key = (*geometry, getattr(initial, "dtype", None), l2, sigmoid)
         verdict = _VERIFY_GDN_VERDICTS.get(key)
         _, pending_k, pending_v, pending_a, pending_b, A_log, dt_bias, pending_entry = d_replay.args
         can_defer = (fits and verdict and _TAPE_VERDICTS.get(verdict)
@@ -10037,8 +10645,7 @@ def _verify_gdn(self, layer, inputs, cache, route, with_states, qk_eps, l2 = Fal
     initial = cache[1]
     pending = cache.__dict__.pop("_unsloth_pending", None)
     retained_path = cache.__dict__.pop("_unsloth_pending_path", None)
-    key = (length, Hk, layer.num_v_heads, K, dtype, a.dtype, b.dtype, layer.A_log.dtype, layer.dt_bias.dtype,
-           getattr(initial, "dtype", None), qk_eps, layer.norm.eps, l2, sigmoid)
+    key = (*geometry, getattr(initial, "dtype", None), l2, sigmoid)
     verdict = _VERIFY_GDN_VERDICTS.get(key)
     block = lambda state: (
         conv_input, layer.conv1d.weight.reshape(layer.conv_dim, K), a, b, layer.A_log, layer.dt_bias, z,
@@ -10074,7 +10681,7 @@ def _verify_gdn(self, layer, inputs, cache, route, with_states, qk_eps, l2 = Fal
     elif tree is not None:
         raise RuntimeError("a draft tree's block needs its width's fused verify block")
     else:
-        conv_output = nn.silu(layer.conv1d(conv_input))
+        conv_output = nn.silu(layer.conv1d(conv_input[:, :] if split else conv_input))
         q, k, v = [value.reshape(batch, length, heads, width) for value, heads, width in zip(
             mx.split(conv_output, [layer.key_dim, 2 * layer.key_dim], -1), [Hk, Hk, layer.num_v_heads],
             [layer.head_k_dim, layer.head_k_dim, Dv])]
@@ -10108,6 +10715,16 @@ def _verify_gdn(self, layer, inputs, cache, route, with_states, qk_eps, l2 = Fal
 
 _DECODE_GDN_VERDICTS = {}
 _DECODE_GDN_CONTRACT = {"mlx_vlm.models.cache": {"ArraysCache.update_window": "5580299b90d3a0b1"}}
+_GDN_WINDOW_METHODS = {
+    "update_window": "5580299b90d3a0b1",
+    "record_speculative_window": "5d1e2ca5ac5b2419",
+    "_select_speculative_window": "d12ec2f580643a63",
+    "commit_speculation": "a36c75395d84c19f",
+}
+_GDN_WINDOW_NAMES = frozenset(_GDN_WINDOW_METHODS)
+_GDN_WINDOW_CONTRACT = {"mlx_vlm.models.cache": {
+    f"ArraysCache.{name}": fingerprint for name, fingerprint in _GDN_WINDOW_METHODS.items()
+}}
 # The qwen4_exp forward body that submits each layer as it builds it, rebound to hold those submissions back.
 _STAGED_ROWS_CONTRACT = {"mlx_vlm.models.qwen4_exp.language": {"Qwen4ExpBatchInvariantForward._model": "5148d15462bdbae0"}}
 _STAGED_ROWS_OFF = []
@@ -10115,36 +10732,51 @@ _STAGED_ROWS_OFF = []
 
 def _decode_gdn(self, base, layer, inputs, mask, cache, qk_eps, l2):
     """The forward's `_gated_delta` for a one-row decode step `_decode_gdn_fits` took: its convolution through gated
-    norm on the fused block kernel, once the first step of its layout matched the native method's output and state
-    bit for bit. Writes the cache as the native method does."""
+    norm on the lean single-row decode kernel, once the first step of its layout matched the native method's window,
+    output and state bit for bit. Writes the cache as the native method does."""
     batch, K, Dv = inputs.shape[0], layer.conv_kernel_size, layer.head_v_dim
     sigmoid = getattr(layer.norm, "activation", None) == "sigmoid"
     key = (batch, layer.num_k_heads, layer.num_v_heads, K, inputs.dtype, layer.A_log.dtype, layer.dt_bias.dtype,
            qk_eps, layer.norm.eps, l2, sigmoid)
     verdict = _DECODE_GDN_VERDICTS.get(key)
-    if verdict is False:
+    if verdict is False or _decode_step_kernel() is None:
         return base._gated_delta(self, layer, inputs, mask, cache)
-    initial = cache[1]
+    conv_state, initial = cache[0], cache[1]
     mixed_qkv, z, b, a = self._linears((layer.in_proj_qkv, layer.in_proj_z, layer.in_proj_b, layer.in_proj_a), inputs)
-    conv_input = mx.concatenate([cache[0], mixed_qkv], axis = 1)
 
     def fused():
-        if not all(t.dtype == inputs.dtype for t in (z, a, b)):
+        if not all(t.dtype == inputs.dtype for t in (mixed_qkv, z, a, b)):
             return None
-        return _verify_gdn_block(
-            conv_input, layer.conv1d.weight.reshape(layer.conv_dim, K), a, b, layer.A_log, layer.dt_bias,
-            z.reshape(batch, 1, -1, Dv), layer.norm.weight, qk_eps, layer.norm.eps, initial, layer.num_k_heads,
-            l2 = l2, sigmoid = sigmoid)[:2]
+        raw_w = layer.conv1d.weight
+        cached = layer.__dict__.get("_unsloth_decode_gdn_weight")
+        if cached is None or cached[0] is not raw_w:
+            cached = (raw_w, mx.contiguous(raw_w.reshape(layer.conv_dim, K).T))
+            layer.__dict__["_unsloth_decode_gdn_weight"] = cached
+        return _decode_step(
+            conv_state, mixed_qkv, cached[1], a, b, layer.A_log, layer.dt_bias, z.reshape(batch, 1, -1, Dv),
+            layer.norm.weight, qk_eps, layer.norm.eps, initial, layer.num_k_heads, l2 = l2, sigmoid = sigmoid)
 
     if verdict is None:
-        output = base._gated_delta(self, layer, inputs, mask, cache)
+        raw_ref, owner = [], self
+
+        class _Tap:
+            def __getattr__(_, attr):
+                return getattr(owner, attr)
+
+            def _linear(_, linear, x):
+                if linear is layer.out_proj:
+                    raw_ref.append(x)
+                return owner._linear(linear, x)
+
+        output = base._gated_delta(_Tap(), layer, inputs, mask, cache)
         candidate = fused()
         _staged_ready()
         try:
-            verdict = _settled(candidate is not None and all(
+            window_ref = mx.concatenate([conv_state, mixed_qkv], axis = 1)
+            verdict = _settled(candidate is not None and len(raw_ref) == 1 and all(
                 x.dtype == y.dtype and x.shape == y.shape and mx.array_equal(x.view(mx.uint8), y.view(mx.uint8)).item()
-                for x, y in zip((self._linear(layer.out_proj, candidate[0].reshape(batch, 1, -1)), candidate[1]),
-                                (output, cache[1]))))
+                for x, y in zip((candidate[0], candidate[1].reshape(batch, 1, -1), candidate[2]),
+                                (window_ref, raw_ref[0], cache[1]))))
         except (RuntimeError, ValueError) as error:
             _unless_failed_buffer(error)
             return output  # inside a function transformation, which cannot evaluate; checked later
@@ -10156,13 +10788,295 @@ def _decode_gdn(self, base, layer, inputs, mask, cache, qk_eps, l2):
     served = fused()
     if served is None:
         return base._gated_delta(self, layer, inputs, mask, cache)
-    y, state = served
-    cache.update_window(0, conv_input, K - 1, lengths = cache.lengths)
+    window, y, state = served
+    cache.update_window(0, window, K - 1, lengths = cache.lengths)
     cache.update_recurrent(1, 1, lambda entry, steps: (y, state))
     if hasattr(cache, "advance"):
         cache.advance(1)
         self._helpers()._qwen3_5_advance_lengths_info(cache, 1)
     return self._linear(layer.out_proj, y.reshape(batch, 1, -1))
+
+
+_PREP_QK_SOURCE = """
+    const uint lane = thread_index_in_simdgroup;
+    const int h = threadgroup_position_in_grid.x;
+    const int bl = threadgroup_position_in_grid.y;
+    const int b = bl / L;
+    const int t = bl % L;
+    const bool is_q = h < QH;
+    const device T* x = is_q ? q_proj + ((bl * QH + h) * 2) * D : k_proj + (bl * KH + (h - QH)) * D;
+    const device WT* w = is_q ? q_w : k_w;
+    constexpr int BLOCKS = D / 128;
+    float vals[BLOCKS * 4];
+    float total = 0.0f;
+    for (int bi = 0; bi < BLOCKS; ++bi) {
+        int base = bi * 128 + int(lane) * 4;
+        for (int i = 0; i < 4; ++i) {
+            float v = float(x[base + i]);
+            vals[bi * 4 + i] = v;
+            total = (v * v) + total;
+        }
+    }
+    total = simd_sum(total);
+    const float inv = metal::precise::rsqrt(total * (1.0f / float(D)) + eps[0]);
+
+    constexpr int HALF = ROT / 2;
+    threadgroup T rot_buf[ROT];
+    device T* out = is_q ? q_out + ((b * QH + h) * L + t) * D : k_out + ((b * KH + (h - QH)) * L + t) * D;
+    for (int bi = 0; bi < BLOCKS; ++bi) {
+        int base = bi * 128 + int(lane) * 4;
+        for (int i = 0; i < 4; ++i) {
+            int d = base + i;
+            T n = T((vals[bi * 4 + i] * inv) * (1.0f + float(w[d])));
+            if (d < ROT) {
+                rot_buf[d] = n;
+            } else {
+                out[d] = n;
+            }
+        }
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (int slot = int(lane); slot < HALF; slot += 32) {
+        int axis = POS3 ? int(selector[slot]) : 0;
+        float p = float(POS3 ? pos[(axis * B + b) * L + t] : pos[b * L + t]);
+        float theta = p * float(inv_freq[slot]);
+        float c = metal::cos(theta);
+        float s = metal::sin(theta);
+        float x0 = float(rot_buf[slot]);
+        float x1 = float(rot_buf[slot + HALF]);
+        out[slot] = T(x0 * c - x1 * s);
+        out[slot + HALF] = T(x1 * c + x0 * s);
+    }
+"""
+
+_PREP_QK_CONTRACT = {
+    "mlx_vlm.models.qwen4_exp.language": {
+        "Qwen4ExpRMSNorm": None,
+        "Qwen4ExpRMSNorm.__call__": "b47a270c1b0eade5",
+        "_qwen4_rms_norm": None,
+    },
+    "mlx_vlm.models.qwen3_5.language": {
+        "Qwen3_5Attention._prepare_projected_qkv": "19c238671719839f",
+    },
+    "mlx_vlm.models.rope_utils": {
+        "MRoPERotaryEmbedding.apply_rotary": "490e8870541d8cab",
+        "_mrope_apply_kernel": None,
+    },
+}
+_PREP_QK_VERDICTS = {}
+_FUSED_LINEARS_CACHE = "_unsloth_fused_decode_linears"
+_FUSED_LINEARS_VERDICTS = {}
+
+
+@functools.cache
+def _prep_qk_kernel():
+    try:
+        return mx.metal.is_available() and mx.fast.metal_kernel(
+            name = "unsloth_qwen4_prep_qk",
+            input_names = ["q_proj", "k_proj", "q_w", "k_w", "eps", "pos", "inv_freq", "selector"],
+            output_names = ["q_out", "k_out"],
+            compile_options = {"math_mode": "safe"},
+            source = _PREP_QK_SOURCE,
+        ) or None
+    except (AttributeError, TypeError):
+        return None
+
+
+@functools.lru_cache(maxsize = 32)
+def _prep_qk_eps(eps):
+    arr = mx.array([eps], mx.float32)
+    mx.eval(arr)
+    return arr
+
+
+def _fused_decode_linears(linears, x, native_fn = None):
+    if (not getattr(_VERIFY_STATE, "serving", False) or x.ndim != 3 or x.shape[:2] != (1, 1)
+            or not 2 <= len(linears) <= 3 or os.environ.get("UNSLOTH_MLX_FUSED_QWEN4_ATTN", "1") == "0"):
+        return None
+    first = linears[0]
+    if not all(isinstance(linear, nn.QuantizedLinear)
+               and (type(linear).__call__ is nn.QuantizedLinear.__call__ or type(linear).__call__ in _ONE_ROW_STOCK_CALLS)
+               and "bias" not in linear and linear.biases is not None
+               and linear.bits == first.bits and linear.group_size == first.group_size and linear.mode == first.mode
+               and linear.weight.shape[1] == first.weight.shape[1] and linear.weight.shape[0] % 8 == 0
+               and linear.scales.dtype == x.dtype and linear.biases.dtype == x.dtype
+               and not linear.trainable_parameters() for linear in linears):
+        return None
+    key = (len(linears), tuple(type(linear) for linear in linears), nn.QuantizedLinear.__call__, x.dtype, x.shape[-1],
+           tuple(linear.weight.shape[0] for linear in linears), first.bits, first.group_size, first.mode)
+    verdict = _FUSED_LINEARS_VERDICTS.get(key)
+    if verdict is False:
+        return None
+
+    def run_fused():
+        cache_key = tuple((id(linear.weight), id(linear.scales), id(linear.biases)) for linear in linears)
+        cached = first.__dict__.get(_FUSED_LINEARS_CACHE)
+        if cached is None or cached[0] != cache_key:
+            weights = mx.concatenate([linear.weight for linear in linears], axis = 0)
+            scales = mx.concatenate([linear.scales for linear in linears], axis = 0)
+            biases = mx.concatenate([linear.biases for linear in linears], axis = 0)
+            splits, offset = [], 0
+            for linear in linears[:-1]:
+                offset += linear.weight.shape[0]
+                splits.append(offset)
+            mx.eval(weights, scales, biases)  # an allocation failure lands here, where the stock projections take over
+            cached = (cache_key, weights, scales, biases, splits)
+            first.__dict__[_FUSED_LINEARS_CACHE] = cached
+        _, weights, scales, biases, splits = cached
+        output = mx.quantized_matmul(
+            x, weights, scales = scales, biases = biases, transpose = True,
+            group_size = first.group_size, bits = first.bits, mode = first.mode)
+        return tuple(mx.split(output, splits, axis = -1))
+
+    if verdict is None:
+        reference = tuple(linear(x) for linear in linears) if native_fn is None else native_fn()
+        try:
+            candidate = run_fused()
+        except (RuntimeError, ValueError, TypeError) as error:
+            _unless_failed_buffer(error)
+            _FUSED_LINEARS_VERDICTS[key] = False
+            logger.warning("fused decode linears failed for %s (%s); stock projections stay in use", key, error)
+            return reference
+        _staged_ready()
+        try:
+            verdict = _settled(
+                len(candidate) == len(reference)
+                and all(a.dtype == b.dtype and a.shape == b.shape
+                        and mx.array_equal(a.view(mx.uint8), b.view(mx.uint8)).item()
+                        for a, b in zip(candidate, reference)))
+        except (RuntimeError, ValueError) as error:
+            _unless_failed_buffer(error)
+            return reference
+        _FUSED_LINEARS_VERDICTS[key] = verdict
+        if not verdict:
+            logger.warning("fused decode linears differ from stock projections for %s; stock projections stay in use", key)
+        return reference
+    try:
+        return run_fused()
+    except (RuntimeError, ValueError, TypeError) as error:
+        _unless_failed_buffer(error)
+        _FUSED_LINEARS_VERDICTS[key] = False
+        logger.warning("fused decode linears failed for %s (%s); stock projections stay in use", key, error)
+        return None
+
+
+@functools.cache
+def _class_methods(cls):
+    return frozenset(name for klass in cls.__mro__ for name, value in vars(klass).items() if callable(value))
+
+
+def _prep_qk_fits(attention, rms_norm_cls, x, mask, cache, position_ids, position_embeddings):
+    if (rms_norm_cls is None or position_embeddings is not None or cache is None or attention.training
+            or not (mask is None or isinstance(mask, str)) or x.ndim != 3 or x.dtype not in (mx.bfloat16, mx.float16)
+            or os.environ.get("UNSLOTH_MLX_FUSED_QWEN4_ATTN", "1") == "0" or _prep_qk_kernel() is None
+            or "_prepare_projected_qkv" in vars(attention)
+            or getattr(type(attention), "_prepare_projected_qkv", None) is not getattr(
+                getattr(sys.modules.get("mlx_vlm.models.qwen3_5.language"), "Qwen3_5Attention", None), "_prepare_projected_qkv", None)):
+        return False
+    checks = getattr(_VERIFY_STATE, "verify_checks", None)
+    if checks is not None:
+        is_gpu = checks.get("is_gpu")
+        if is_gpu is None:
+            is_gpu = checks["is_gpu"] = (mx.default_device() == mx.gpu)
+        if not is_gpu:
+            return False
+    elif mx.default_device() != mx.gpu:
+        return False
+    B, L, _ = x.shape
+    D = attention.head_dim
+    if not (128 <= D <= 512 and D % 128 == 0):
+        return False
+    q_norm, k_norm, rotary = attention.q_norm, attention.k_norm, attention.rotary_emb
+    if (type(q_norm) is not rms_norm_cls or type(k_norm) is not rms_norm_cls
+            or q_norm.group_size is not None or k_norm.group_size is not None or q_norm.eps != k_norm.eps
+            or q_norm.weight.shape != (D,) or k_norm.weight.shape != (D,)
+            or q_norm.weight.dtype != k_norm.weight.dtype or q_norm.weight.dtype not in _GDN_PARAM_DTYPES):
+        return False
+    if (type(rotary) is not getattr(sys.modules.get("mlx_vlm.models.qwen3_5.language"), "Qwen3_5RotaryEmbedding", None)
+            or not _class_methods(type(rotary)).isdisjoint(vars(rotary))
+            or type(rotary).apply_rotary is not getattr(getattr(sys.modules.get("mlx_vlm.models.rope_utils"), "MRoPERotaryEmbedding", None), "apply_rotary", None)
+            or not getattr(rotary, "fused_apply", False) or getattr(rotary, "pairing", None) != "half_split"
+            or getattr(rotary, "attention_scaling", 1.0) != 1.0 or rotary.position_selector is None
+            or not (0 < rotary.dim <= D and rotary.dim % 2 == 0) or rotary.inv_freq.shape != (rotary.dim // 2,)):
+        return False
+    if position_ids is None:
+        return isinstance(cache.offset, (int, mx.array))
+    return isinstance(position_ids, mx.array) and position_ids.shape in ((B, L), (3, B, L))
+
+
+def _prep_qk_positions(cache, position_ids, B, L):
+    if position_ids is None:
+        cache_offset = cache.offset
+        if isinstance(cache_offset, mx.array) and cache_offset.ndim > 0:
+            offsets = mx.maximum(cache_offset[:B], 0)
+            return offsets[:, None] + mx.arange(L, dtype = offsets.dtype)[None, :], False
+        off = int(cache_offset.item()) if isinstance(cache_offset, mx.array) else cache_offset
+        if not isinstance(off, int):
+            return None
+        if B == 1 and L == 1:
+            return mx.array([[off]], mx.int32), False
+        return mx.broadcast_to(mx.arange(off, off + L, dtype = mx.int32)[None, :], (B, L)), False
+    if position_ids.shape == (B, L):
+        return position_ids, False
+    if position_ids.shape == (3, B, L):
+        return position_ids, True
+    return None
+
+
+def _prepare_qkv_fused(attention, q_proj_output, keys, values, cache, position_ids, bindings):
+    B, L = q_proj_output.shape[:2]
+    QH, KH, D = attention.num_attention_heads, attention.num_key_value_heads, attention.head_dim
+    dtype, rotary = q_proj_output.dtype, attention.rotary_emb
+    if (q_proj_output.shape != (B, L, QH * 2 * D) or keys.shape != (B, L, KH * D)
+            or keys.dtype != dtype or values.shape != (B, L, KH * D)):
+        return None
+    pos_info = _prep_qk_positions(cache, position_ids, B, L)
+    if pos_info is None:
+        return None
+    pos_arr, pos3 = pos_info
+    # `bindings` lives as long as its cached verifier class, so a rebound native gets a verdict of its own.
+    key = (id(bindings), B, L, QH, KH, D, rotary.dim, dtype, attention.q_norm.weight.dtype, attention.q_norm.eps, pos3)
+    verdict = _PREP_QK_VERDICTS.get(key)
+    if verdict is False:
+        return None
+
+    def run():
+        return _prep_qk_kernel()(
+            inputs = [q_proj_output, keys, attention.q_norm.weight, attention.k_norm.weight,
+                      _prep_qk_eps(attention.q_norm.eps), pos_arr, rotary.inv_freq, rotary.position_selector],
+            template = [("T", dtype), ("WT", attention.q_norm.weight.dtype), ("B", B), ("L", L),
+                        ("QH", QH), ("KH", KH), ("D", D), ("ROT", rotary.dim), ("POS3", pos3)],
+            grid = (32 * (QH + KH), B * L, 1), threadgroup = (32, 1, 1),
+            output_shapes = [(B, QH, L, D), (B, KH, L, D)], output_dtypes = [dtype, dtype])
+
+    values_t = values.reshape(B, L, KH, D).transpose(0, 2, 1, 3)
+    if verdict is None:
+        q_ref, gate = mx.split(q_proj_output.reshape(B, L, QH, -1), 2, axis = -1)
+        gate = gate.reshape(B, L, -1)
+        q_ref = attention.q_norm(q_ref).transpose(0, 2, 1, 3)
+        k_ref = attention.k_norm(keys.reshape(B, L, KH, -1)).transpose(0, 2, 1, 3)
+        pids_ref = position_ids if position_ids is not None else mx.tile(mx.expand_dims(pos_arr, axis = 0), (3, 1, 1))
+        q_ref, k_ref = rotary.apply_rotary(q_ref, k_ref, pids_ref, unsqueeze_dim = 1)
+        cand_q, cand_k = run()
+        _staged_ready()
+        try:
+            verdict = _settled(all(
+                a.dtype == b.dtype and a.shape == b.shape and mx.array_equal(a.view(mx.uint8), b.view(mx.uint8)).item()
+                for a, b in ((cand_q, q_ref), (cand_k, k_ref))))
+        except (RuntimeError, ValueError) as error:
+            _unless_failed_buffer(error)
+            k_out, v_out = cache.update_and_fetch(k_ref, values_t)
+            return q_ref, k_out, v_out, gate
+        _PREP_QK_VERDICTS[key] = verdict
+        if not verdict:
+            logger.warning("the fused Qwen4 QK prep kernel differs from native for %s; native ops stay in use", key)
+        k_out, v_out = cache.update_and_fetch(k_ref, values_t)
+        return q_ref, k_out, v_out, gate
+
+    queries, keys_rot = run()
+    gate = q_proj_output.reshape(B, L, QH, 2, D)[:, :, :, 1, :].reshape(B, L, -1)
+    keys_out, values_out = cache.update_and_fetch(keys_rot, values_t)
+    return queries, keys_out, values_out, gate
 # MLX 0.32.3's sdpa_vector_2pass_1 and _2 over a causal block of rows, each row's arithmetic and
 # order the one-row call's: key i goes to block i % BLOCKS, and a row skips the keys past its own.
 # Each simdgroup carries two rows, so a K/V load serves both; the row pairs of a threadgroup share it through L1.
@@ -10397,9 +11311,12 @@ def _verify_qmv_rows(native, linears, x):
         weight = source[0]
         if kernel not in launches:
             most, kind = matmul.qmv_rows_plan(rows.shape[0], bits, _verify_nax_gpu())
-            stops = list(itertools.accumulate(matmul.qmv_rows_sizes(rows.shape[0], most)))
-            launches[kernel] = [(part, matmul.qmv_rows_args(part, bits, kind))
-                                for part in (rows[a:b] for a, b in zip([0, *stops], stops))]
+            if rows.shape[0] <= most:
+                launches[kernel] = ((rows, matmul.qmv_rows_args(rows, bits, kind)),)
+            else:
+                stops = list(itertools.accumulate(matmul.qmv_rows_sizes(rows.shape[0], most)))
+                launches[kernel] = [(part, matmul.qmv_rows_args(part, bits, kind))
+                                    for part in (rows[a:b] for a, b in zip([0, *stops], stops))]
         if len(weight) == 1:
             tile, = weight
             weight = tile.reshape(tile.shape[0], -1), None, None
@@ -11209,8 +12126,251 @@ def _dense_simd_fits(layer, x):
     return None
 
 
+class _SameBinding:
+    """Compares by identity and holds its value, so an equal stand-in or a reused id never matches."""
+    __slots__ = ("value",)
+
+    def __init__(self, value):
+        self.value = value
+
+    def __eq__(self, other):
+        return type(other) is _SameBinding and other.value is self.value
+
+    def __hash__(self):
+        return id(self.value)
+
+
+def _global_reads(function):
+    """The globals `function` reads, which a copy made from its globals keeps."""
+    names = getattr(getattr(function, "__code__", None), "co_names", ())
+    return tuple((name, _SameBinding(function.__globals__.get(name))) for name in names)
+
+
+def _exact_verify_state_key(base, name):
+    family = SPECULATIVE_FAMILIES[name]
+    contracts = [
+        family.contract,
+        _VERIFY_TAPE_CONTRACT if family.entry == "verify" else _CACHE_TAPE_CONTRACT,
+        family.gdn_contract,
+        family.capabilities.get("verify_norm"),
+        family.capabilities.get("verify_ffn"),
+        family.capabilities.get("layer_taps"),
+        family.capabilities.get("attention"),
+        _QWEN4_FORWARD_CONTRACT,
+    ]
+    if family.entry == "__call__":
+        contracts.extend((_DECODE_GDN_CONTRACT, _STAGED_ROWS_CONTRACT))
+    if family.language == "mlx_vlm.models.qwen4_exp.language":
+        contracts.append(_GDN_WINDOW_CONTRACT)
+    if family.capabilities.get("verify_ffn") is not None:
+        contracts.extend((_CONV_SILU_CONTRACT, _NAX_QMM_CONTRACT))
+    if family.capabilities.get("attention") is not None:
+        contracts.append(_PREP_QK_CONTRACT)
+    verifier = sys.modules.get("mlx_vlm.models.quantized_verifier")
+    sv = sys.modules.get("mlx_vlm.models.qwen3_5.speculative_verifier")
+    forward = getattr(sv, "Qwen3_5BatchInvariantForward", None)
+    kernels = sys.modules.get("mlx_vlm.models.qwen3_5.gated_delta")
+    gated_delta = getattr(base, "_gated_delta", None)
+    model_body = getattr(base, "_model", None)
+    language = sys.modules.get(family.language)
+    state = [
+        os.environ.get("UNSLOTH_MLX_FUSED_GDN_VERIFY") != "0",
+        os.environ.get("UNSLOTH_MLX_STAGED_PLE_ROWS") != "0",
+        verifier,
+        _SameBinding(getattr(verifier, "_can_optimized_affine_linear", None)),
+        sv,
+        _SameBinding(forward),
+        _SameBinding(getattr(forward, "_layer", None)),
+        _SameBinding(getattr(forward, "_gated_delta", None)),
+        kernels,
+        _SameBinding(getattr(kernels, "gated_delta_update", None)),
+        _SameBinding(getattr(kernels, "gated_delta_update_with_states", None)),
+        _SameBinding(gated_delta),
+        _global_reads(gated_delta),
+        _SameBinding(getattr(base, "_normalize_gated_delta_qk", None)),
+        _SameBinding(model_body),
+        _global_reads(model_body),
+        getattr(base, "_ple", None) is not None,
+        language,
+        _SameBinding(getattr(language, "Qwen4ExpBatchInvariantForward", None)),
+        _SameBinding(getattr(language, "Qwen4ExpRMSNorm", None)),
+    ]
+    if family.language == "mlx_vlm.models.qwen4_exp.language":
+        state.append(_resolve_dotted(sys.modules.get("mlx_vlm.models.cache"), "ArraysCache"))
+    seen = set()
+    for contract in contracts:
+        if not contract:
+            continue
+        for mod_name, names in contract.items():
+            mod = sys.modules.get(mod_name)
+            for path in names:
+                key = (mod_name, path)
+                if key in seen:
+                    continue
+                seen.add(key)
+                if mod is None:
+                    state.append(None)
+                    continue
+                owner, _, attr = path.rpartition(".")
+                holder = _resolve_dotted(mod, owner) if owner else mod
+                ns = _class_namespace(holder) if isinstance(holder, type) else getattr(holder, "__dict__", None)
+                raw = None if ns is None else ns.get(attr)
+                # A scope route is rebuilt on each entry, so key on the native it stands for.
+                target = raw if isinstance(raw, staticmethod) else _binding_target(ns, attr, getattr(holder, attr, None))
+                state.append((mod, _SameBinding(target)))
+    return tuple(state)
+
+
+_QSA_PENDING_MATERIALIZE_LIMIT = 1024
+
+
+class _PendingQSA(NamedTuple):
+    indexer: object
+    xs: list
+    positions: list
+    forward_linear: Callable
+    base_len: int
+    stream: object
+
+
+def _qsa_defer_eligible(indexer, x):
+    proj = indexer.index_qk_proj
+    key_start = indexer.n_heads * indexer.head_dim
+    key_width = indexer.kv_heads * indexer.head_dim
+    return (x.dtype in (mx.bfloat16, mx.float16)
+            and x.shape[-1] % 512 == 0 and key_start % 8 == 0 and key_width % 8 == 0
+            and isinstance(proj, nn.QuantizedLinear)
+            and (type(proj).__call__ is nn.QuantizedLinear.__call__ or type(proj).__call__ in _ONE_ROW_STOCK_CALLS)
+            and not proj.training and not proj.trainable_parameters()
+            and "bias" not in proj and "biases" in proj and proj.mode == "affine"
+            and proj.bits in (4, 8) and proj.group_size in (32, 64)
+            and proj.scales.dtype == x.dtype and proj.biases.dtype == x.dtype
+            and "_unsloth_lane_qmm" not in proj.__dict__ and indexer.kv_heads == 1
+            and proj.weight.shape[0] == key_start + key_width)
+
+
+@contextmanager
+def _on_stream(stream):
+    # mx.stream restores only the entering device's default stream, so a CPU reader would keep the GPU default replaced.
+    previous = mx.default_stream(stream.device)
+    try:
+        with mx.stream(stream):
+            yield
+    finally:
+        mx.set_default_stream(previous)
+
+
+def _flush_qsa_pending(cache):
+    pending = cache.__dict__.pop("_unsloth_qsa_pending", None)
+    base = getattr(type(cache), "_unsloth_deferred_qsa_native", None)
+    if base is not None:
+        cache.__class__ = base
+    if not pending:
+        return
+    indexer, xs, ps, forward_linear, base_len, stream = pending
+    # Project on the deferring decode step's stream, whichever stream reads the state.
+    with _on_stream(stream):
+        key_start = indexer.n_heads * indexer.head_dim
+        key_width = indexer.kv_heads * indexer.head_dim
+        proj = indexer.index_qk_proj
+        xcat = xs[0] if len(xs) == 1 else mx.concatenate(xs, axis = 1)
+        if _qsa_defer_eligible(indexer, xcat):
+            k_end = key_start + key_width
+            # Reshape to (-1, 1, D) so each row runs the same 1-row qmv kernel as eager decode for bitwise parity.
+            raw_keys = mx.quantized_matmul(
+                xcat.reshape(-1, 1, xcat.shape[-1]),
+                proj.weight[key_start:k_end][None],
+                proj.scales[key_start:k_end][None],
+                proj.biases[key_start:k_end][None],
+                transpose = True,
+                group_size = proj.group_size,
+                bits = proj.bits,
+                mode = proj.mode,
+            ).reshape(*xcat.shape[:2], key_width)
+        else:
+            raw_keys = mx.concatenate([forward_linear(proj, xi)[..., key_start:key_start + key_width] for xi in xs], axis = 1)
+        if len(ps) == 1:
+            pos = ps[0]
+        else:
+            max_ndim = max(p.ndim for p in ps)
+            if any(p.ndim != max_ndim for p in ps):
+                planes = next(p.shape[0] for p in ps if p.ndim == max_ndim)
+                ps = [mx.broadcast_to(p[None], (planes, *p.shape)) if p.ndim == 2 else p for p in ps]
+            pos = mx.concatenate(ps, axis = -1)
+        if "index_offset" in cache.__dict__:
+            cache.__dict__["index_offset"] = base_len
+        cache.update_indexer(raw_keys, pos)
+
+
 @functools.cache
-def _exact_verify_class(base, name, *cache_key):
+def _deferred_qsa_cache_class(base):
+    def _attr_prop(name):
+        def fget(self):
+            _flush_qsa_pending(self)
+            return getattr(self, name)
+
+        def fset(self, value):
+            _flush_qsa_pending(self)
+            setattr(self, name, value)
+
+        return property(fget, fset)
+
+    def _method(name):
+        def wrapped(self, *args, **kwargs):
+            _flush_qsa_pending(self)
+            return getattr(self, name)(*args, **kwargs)
+
+        return wrapped
+
+    def __copy__(self):
+        _flush_qsa_pending(self)
+        return copy.copy(self)
+
+    def __deepcopy__(self, memo):
+        _flush_qsa_pending(self)
+        return copy.deepcopy(self, memo)
+
+    ns = {
+        "_unsloth_deferred_qsa_native": base,
+        "index_keys": _attr_prop("index_keys"),
+        "index_position_ids": _attr_prop("index_position_ids"),
+        "__copy__": __copy__,
+        "__deepcopy__": __deepcopy__,
+    }
+    for name in ("update_indexer", "trim", "extract", "filter", "to_batch", "finalize",
+                 "prepare", "prefix_cache_restore", "clear_index_blocks"):
+        if hasattr(base, name):
+            ns[name] = _method(name)
+    if isinstance(getattr(base, "state", None), property):
+        def state_get(self):
+            _flush_qsa_pending(self)
+            return getattr(self, "state")
+
+        def state_set(self, value):
+            # Replacing cache state supersedes any unprojected dense-regime inputs.
+            self.__dict__.pop("_unsloth_qsa_pending", None)
+            self.__class__ = base
+            setattr(self, "state", value)
+
+        def materializer_state(self):
+            pending = self.__dict__.get("_unsloth_qsa_pending")
+            if pending is None or len(pending.xs) >= _QSA_PENDING_MATERIALIZE_LIMIT:
+                return self.state
+            # Swap to base so base.state bypasses the flushing index_* properties; safe on the generator thread between steps.
+            deferred = self.__class__
+            self.__class__ = base
+            try:
+                return self.state
+            finally:
+                self.__class__ = deferred
+
+        ns["state"] = property(state_get, state_set)
+        ns["_unsloth_materializer_state"] = materializer_state
+    return type(f"_DeferredQSA{base.__name__}", (base,), ns)
+
+
+@functools.cache
+def _build_exact_verify_class(base, name, *cache_key):
     family = SPECULATIVE_FAMILIES[name]
     entry = family.entry
     bindings = _resolved_bindings(family.contract)
@@ -11248,6 +12408,9 @@ def _exact_verify_class(base, name, *cache_key):
     # One-row steps only on a forward that also decodes (qwen4_exp); the tape contract pins the `_gated_delta` they mirror.
     decode_bindings = (_resolved_bindings(_DECODE_GDN_CONTRACT)
                        if fused_bindings is not None and entry == "__call__" and tape_bindings is not None else None)
+    split_window_bindings = (_resolved_bindings(_GDN_WINDOW_CONTRACT, report = False)
+                             if fused_bindings is not None and family.language == "mlx_vlm.models.qwen4_exp.language" else None)
+    arrays_cache = _resolve_dotted(sys.modules.get("mlx_vlm.models.cache"), "ArraysCache")
     # A forward reads its disk PLE rows after its prefix is built, so the build overlaps the previous step's GPU
     # work. Only after a step that ran no first-use check: a check evaluates arrays that would read the rows unfilled.
     staged_bindings = (_resolved_bindings(_STAGED_ROWS_CONTRACT)
@@ -11372,7 +12535,11 @@ def _exact_verify_class(base, name, *cache_key):
         if fused_bindings is not None and _verify_gdn_fits(layer, inputs, mask, cache) and _verify_bindings_intact(fused_bindings):
             qk_eps = qk_eps_of(layer)
             if qk_eps is not None:
-                return _verify_gdn(self, layer, inputs, cache, route, kernels.gated_delta_update_with_states, qk_eps, l2)
+                split_window = (split_window_bindings is not None and type(cache) is arrays_cache
+                                and _GDN_WINDOW_NAMES.isdisjoint(vars(cache))
+                                and _verify_bindings_intact(split_window_bindings))
+                return _verify_gdn(self, layer, inputs, cache, route, kernels.gated_delta_update_with_states,
+                                   qk_eps, l2, split_window)
         if (store := getattr(_VERIFY_STATE, "deferred", None)) is not None and id(cache) in store:
             _materialize_deferred(cache, store)
         if getattr(_VERIFY_STATE, "tree", None) is not None:
@@ -11391,6 +12558,9 @@ def _exact_verify_class(base, name, *cache_key):
 
     def sliced_linears(self, linears, x):
         if x.size == x.shape[-1]:
+            fused = _fused_decode_linears(linears, x, lambda: base._linears(self, linears, x))
+            if fused is not None:
+                return fused
             return base._linears(self, linears, x)
         if (all(isinstance(p, (nn.Linear, nn.QuantizedLinear)) and not isinstance(p, repack.RepackedRecordLinear)
                 for p in linears) and any(_verify_gathers(p, x, eligible) for p in linears)):
@@ -11504,7 +12674,11 @@ def _exact_verify_class(base, name, *cache_key):
                 taps.hidden[slot] = read[0] if isinstance(read, tuple) else read
             return hidden
 
+        def tapped_hyper_connection(self, module, hidden):
+            return _record_layer_tap(module, base._hyper_connection(self, module, hidden))
+
         methods["_layer"] = tapped_layer
+        methods["_hyper_connection"] = tapped_hyper_connection
         if entry == "__call__":
             entry_body = methods[entry]
 
@@ -11532,12 +12706,20 @@ def _exact_verify_class(base, name, *cache_key):
     if attention_bindings is None or module is None:
         return _moe_verifier_class(type(f"_ScopedVerify{base.__name__}", (base,), methods))
 
+    language = sys.modules.get(family.language)
+    qwen4_rms_norm = getattr(language, "Qwen4ExpRMSNorm", None)
+    prep_qk_bindings = _resolved_bindings(_PREP_QK_CONTRACT) if qwen4_rms_norm is not None else None
+
     def block_attention(self, attention, x, mask, cache, position_ids, position_embeddings):
         # The native two-row call launches for both rows' keys, so pairs the rows below can mask come here.
         pair = isinstance(mask, str) and mask == "causal" or isinstance(mask, mx.array) and mask.ndim >= 4
         # A layer `row_invariant_attention` holds attends one-row blocks as its decode steps do.
         invariant, tree = _invariant_attention_held(attention), getattr(_VERIFY_STATE, "tree", None)
-        if (not getattr(_VERIFY_STATE, "serving", False) or x.ndim != 3 or x.shape[1] < 2 and not invariant
+        prep_qk = (tree is None and prep_qk_bindings is not None
+                   and _prep_qk_fits(attention, qwen4_rms_norm, x, mask, cache, position_ids, position_embeddings)
+                   and _verify_bindings_intact(prep_qk_bindings))
+        if (not getattr(_VERIFY_STATE, "serving", False) or x.ndim != 3
+                or x.shape[1] < 2 and not invariant and not prep_qk
                 or x.shape[1] == 2 and not pair or not _verify_bindings_intact(attention_bindings)):
             return base._attention(self, attention, x, mask, cache, position_ids, position_embeddings)
         batch, length, _ = x.shape
@@ -11548,8 +12730,12 @@ def _exact_verify_class(base, name, *cache_key):
                 raise RuntimeError("a draft tree attends with one row's rotary positions")
             # Each row at its one-token decode's position: the block's first, any rope delta in it, plus its depth.
             position_ids = _tree_position_ids(tree.depth, cache.offset, position_ids)
-        queries, keys, values, gate, mask = attention._prepare_projected_qkv(
-            q_proj_output, keys, values, cache if tree is None else _TreeRows(cache), position_ids, position_embeddings, mask)
+        prepared = _prepare_qkv_fused(attention, q_proj_output, keys, values, cache, position_ids, prep_qk_bindings) if prep_qk else None
+        if prepared is not None:
+            queries, keys, values, gate = prepared
+        else:
+            queries, keys, values, gate, mask = attention._prepare_projected_qkv(
+                q_proj_output, keys, values, cache if tree is None else _TreeRows(cache), position_ids, position_embeddings, mask)
         padded = isinstance(mask, str) and mask == "left_padded_decode"
         if padded:
             mask = None
@@ -11577,7 +12763,6 @@ def _exact_verify_class(base, name, *cache_key):
         output = output.transpose(0, 2, 1, 3).reshape(batch, length, -1)
         return self._linear(attention.o_proj, output * mx.sigmoid(gate))
 
-    language = sys.modules.get(family.language)
     if f"{family.forward}._qsa_attention" not in pins.get(family.language, {}) or language is None:
         return type(f"_ScopedVerify{base.__name__}", (base,), {**methods, "_attention": block_attention})
 
@@ -11585,6 +12770,40 @@ def _exact_verify_class(base, name, *cache_key):
         # mlx-vlm verifies a sparse-regime block wider than two rows as ordered pairs. Its own selection branch takes the
         # whole block, each row scored, selected and attended as its decode step (one geometry for any row count).
         indexer, length = attention.indexer, x.shape[1] if x.ndim == 3 else 0
+        cache_base = getattr(type(cache), "_unsloth_deferred_qsa_native", type(cache))
+        if (length == 1 and getattr(_VERIFY_STATE, "serving", False)
+                and cache_base in (language.QSAKVCache, language.QSAQuantizedKVCache, language.BatchQSAKVCache)
+                and not (isinstance(mask, str) and mask == "left_padded_decode")
+                and not indexer.training and _verify_bindings_intact(attention_bindings)
+                and _qsa_defer_eligible(indexer, x)
+                and _stock_linear_pinned(nn.QuantizedLinear.__call__)
+                and os.environ.get("UNSLOTH_MLX_DEFERRED_QSA_INDEXER", "1") != "0"):
+            pending = cache.__dict__.get("_unsloth_qsa_pending")
+            stream = mx.default_stream(mx.default_device())
+            if pending is not None and (pending.indexer is not indexer or pending.stream != stream):
+                _flush_qsa_pending(cache)
+                pending = None
+            if pending is None:
+                cur_k = cache.__dict__.get("index_keys")
+                base_len = (int(cache.__dict__["index_offset"]) if "index_offset" in cache.__dict__
+                            else (0 if cur_k is None else int(cur_k.shape[1])))
+                cur_len = base_len
+            else:
+                base_len, cur_len = pending.base_len, pending.base_len + len(pending.xs)
+            if (cur_len + 1) // indexer.compress_ratio <= indexer.block_topk:
+                pos = position_ids if position_ids is not None else indexer._default_position_ids(x.shape[0], cache.offset, 1)
+                if pending is None:
+                    cache.__dict__["_unsloth_qsa_pending"] = _PendingQSA(indexer, [x], [pos], self._linear, base_len, stream)
+                    cache.__class__ = _deferred_qsa_cache_class(cache_base)
+                else:
+                    pending.xs.append(x)
+                    pending.positions.append(pos)
+                # Advance index_offset eagerly for length queries; _flush_qsa_pending rewinds to base_len before update_indexer.
+                if "index_offset" in cache.__dict__:
+                    cache.__dict__["index_offset"] = cur_len + 1
+                return self._attention(attention, x, mask, cache, position_ids, None)
+        if "_unsloth_qsa_pending" in getattr(cache, "__dict__", ()):
+            _flush_qsa_pending(cache)
         past = getattr(cache, "index_offset", getattr(cache, "offset", 0))
         native = lambda c: base._qsa_attention(self, attention, x, c, position_ids, mask)
         # A single unquantized cache only: the twin below copies its own state, and a quantized one attends densely.
@@ -11636,6 +12855,15 @@ def _exact_verify_class(base, name, *cache_key):
 
     return _moe_verifier_class(type(f"_ScopedVerify{base.__name__}", (base,),
                 {**methods, "_attention": block_attention, "_qsa_attention": block_qsa_attention}))
+
+
+def _exact_verify_class(base, name, *cache_key):
+    return _build_exact_verify_class(base, name, *cache_key, *_exact_verify_state_key(base, name))
+
+
+_exact_verify_class.__wrapped__ = _build_exact_verify_class.__wrapped__
+_exact_verify_class.cache_info = _build_exact_verify_class.cache_info
+_exact_verify_class.cache_clear = _build_exact_verify_class.cache_clear
 
 
 @contextmanager
@@ -12208,6 +13436,71 @@ def draft_tree_accept(tree, target):
         output_shapes = [tree.tokens.shape, (2,)], output_dtypes = [mx.int32, mx.int32]))
 
 
+@functools.cache
+def _draft_chain_accept_kernel():
+    return mx.fast.metal_kernel(
+        name = "unsloth_draft_chain_accept",
+        input_names = ["drafts", "target", "length", "nonce"],
+        output_names = ["retained", "anchor", "echo"],
+        source = """
+            uint n = 0;
+            while (n < length && uint(drafts[n]) == target[n]) ++n;
+            retained[0] = n + 1;
+            anchor[0] = target[n];
+            threadgroup_barrier(mem_flags::mem_device);
+            echo[0] = nonce;
+        """)
+
+
+def _draft_chain_accept(drafts, target, length, nonce = 0):
+    return _draft_chain_accept_kernel()(
+        inputs = [drafts, target, length, mx.array(nonce, mx.uint32)], grid = (1, 1, 1), threadgroup = (1, 1, 1),
+        output_shapes = [(1,), (1,), (1,)], output_dtypes = [mx.uint32, target.dtype, mx.uint32])
+
+
+_DRAFT_CHAIN_VERDICTS = {}
+_DRAFT_CHAIN_OFF = False
+
+
+def _checked_draft_chain_accept(drafts, target, length, score = None, predraft = None):
+    global _DRAFT_CHAIN_OFF
+    if _DRAFT_CHAIN_OFF or mx.default_device() != mx.gpu:
+        return None
+    # MLX binds kernel inputs under eight elements as `constant`, which compiles a separate kernel
+    key = drafts.dtype, target.dtype, drafts.size < 8, target.size < 8
+    first = key not in _DRAFT_CHAIN_VERDICTS
+    if first:
+        mx.eval(drafts, target, *([] if score is None else [score]))
+        chosen = target.tolist()
+        count = next((i for i, (a, b) in enumerate(zip(drafts.tolist()[0][:length], chosen)) if a != b), length)
+    else:
+        mx.async_eval(target, *([] if score is None else [score]))
+    try:
+        nonce = int.from_bytes(os.urandom(4), "little")
+        retained, anchor, echo = _draft_chain_accept(drafts, target, length, nonce)
+        if first:
+            mx.eval(retained, anchor, echo)
+            if not _settled((retained.item(), anchor.item()) == (count + 1, chosen[count])):
+                raise ValueError("accepted prefix or anchor differs from the host result")
+        if predraft is not None:
+            mx.async_eval(retained, anchor)
+            predraft(retained, anchor)
+        if not first:
+            mx.eval(retained, anchor, echo)
+        # MLX can report a failed buffer's outputs as available; a stale echo exposes it and synchronize raises its error
+        if echo.item() != nonce:
+            mx.synchronize()
+            raise ValueError("the acceptance kernel did not complete")
+    except (RuntimeError, ValueError) as error:
+        _unless_failed_buffer(error)
+        _DRAFT_CHAIN_OFF = True
+        logger.warning("the device draft-chain acceptance failed (%s); using host acceptance", error)
+        return None
+    if first:
+        _DRAFT_CHAIN_VERDICTS[key] = True
+    return retained, anchor
+
+
 # mlx-vlm 0.8.0 moved the layer body into `_forward` and skips rotary on `no_rope_layers`.
 _DRAFT_LAYER_CONTRACTS = (
     {_DFLASH2: {"DFlash2DecoderLayer.__call__": "c1adba4d305aaa16"}},
@@ -12573,6 +13866,7 @@ def _lane_module_class(base):
 @functools.cache
 def _lane_verify_class(base):
     native = _verifier_native(base)
+    qwen4 = native.__module__ == "mlx_vlm.models.qwen4_exp.language"
     entry = next(family.entry for family in SPECULATIVE_FAMILIES.values()
                  if getattr(sys.modules.get(family.module), family.forward, None) is native)
 
@@ -12582,9 +13876,13 @@ def _lane_verify_class(base):
         _VERIFY_STATE.lane = bool(getattr(language_model, "_unsloth_lane_verify_scopes", 0)) and not language_model.training
         _VERIFY_STATE.lane_low = (_VERIFY_STATE.lane and isinstance(inputs, mx.array) and inputs.ndim == 2
                                   and _lane_low(language_model, inputs.size))
+        operands = matmul.qwen4_verify_operands.set(
+            qwen4 and _VERIFY_STATE.lane and isinstance(inputs, mx.array) and inputs.ndim == 2
+            and inputs.shape[0] == 1 and 5 <= inputs.shape[1] <= 8)
         try:
             return getattr(base, entry)(self, language_model, *args, **kwargs)
         finally:
+            matmul.qwen4_verify_operands.reset(operands)
             _VERIFY_STATE.lane, _VERIFY_STATE.lane_low = outer, outer_low
 
     def linear(self, p, x):
@@ -14893,6 +16191,11 @@ _PLE_LANGUAGE = "mlx_vlm.models.qwen4_exp.language"
 _PLE_LOOKUP_CONTRACT = {_PLE_LANGUAGE: {"ShardedEmbedding.__call__": "da51d8f347b76e88",
                                         # Each head's ids are its offset plus a remainder of its size.
                                         "Qwen4ExpNGramEmbedding.__call__": "9abc42a47687e91f"}}
+_PLE_LOOKUP_TRAINING_CONTRACT = {_PLE_LANGUAGE: {
+    **_PLE_LOOKUP_CONTRACT[_PLE_LANGUAGE],
+    "ShardedEmbedding.__call__": "c8c9453d1604423c",
+    "ShardedEmbedding.__call__._unsloth_native": _PLE_LOOKUP_CONTRACT[_PLE_LANGUAGE]["ShardedEmbedding.__call__"],
+}}
 _PLE_WINDOW = (31 - 4) // 3  # Metal's 31 buffer slots: three per shard, the ids and the three outputs
 _PLE_LOOKUP_LOCK = RLock()
 _PLE_LOOKUP_CLASSES = {}
@@ -14901,26 +16204,43 @@ _PLE_FIELDS = ("weight", "scales", "biases")
 
 
 @functools.cache
-def _ple_lookup_kernel(window):
+def _ple_lookup_kernel(window, strided = False, decoded = False):
+    index = "n * HEADS + HEAD" if strided else "n"
     pick = "\n".join(f"else if (row < O{k + 1}) {{ w = w{k}; s = s{k}; b = b{k}; local = row - O{k}; }}"
                      for k in range(window - 1))
     last = window - 1
+    row_axis = "y" if decoded else "x"
+    if decoded:
+        outputs = ["values"]
+        store = """
+            const uint col = thread_position_in_grid.x;
+            const uint word = w[local * WORDS + col * BITS / 32];
+            const uint q = (word >> ((col * BITS) % 32)) & ((1u << BITS) - 1);
+            const int64_t group = local * GROUPS + col / GS;
+            const T v = q * s[group] + b[group];
+            values[n * DIMS + col] = T(0) + v;
+        """
+    else:
+        outputs = ["packed", "scales", "biases"]
+        store = """
+            for (int j = 0; j < WORDS; ++j) packed[n * WORDS + j] = w[local * WORDS + j];
+            for (int g = 0; g < GROUPS; ++g) {
+                scales[n * GROUPS + g] = s[local * GROUPS + g];
+                biases[n * GROUPS + g] = b[local * GROUPS + g];
+            }
+        """
     return mx.fast.metal_kernel(
-        name = f"unsloth_ple_lookup_{window}",
+        name = f"unsloth_ple_lookup_{window}{'_decoded' if decoded else ''}",
         input_names = ["idx", *(f"{name[0]}{k}" for name in _PLE_FIELDS for k in range(window))],
-        output_names = ["packed", "scales", "biases"],
+        output_names = outputs,
         source = f"""
-            uint n = thread_position_in_grid.x;
-            int64_t row = idx[n];
+            uint n = thread_position_in_grid.{row_axis};
+            int64_t row = idx[{index}];
             const device uint32_t* w = w{last}; const device T* s = s{last}; const device T* b = b{last};
             int64_t local = row - O{last};
             if (false) {{}}
             {pick}
-            for (int j = 0; j < WORDS; ++j) packed[n * WORDS + j] = w[local * WORDS + j];
-            for (int g = 0; g < GROUPS; ++g) {{
-                scales[n * GROUPS + g] = s[local * GROUPS + g];
-                biases[n * GROUPS + g] = b[local * GROUPS + g];
-            }}
+            {store}
         """)
 
 
@@ -14960,11 +16280,27 @@ def _ple_lookup_plan(ngram, table, bindings):
     return plan
 
 
-def _ple_lookup(table, heads, indices):
+def _ple_lookup_decoded(table, heads, indices, strided):
+    shard, flat = table.shards[0], indices.reshape(-1, indices.shape[-1])
+    words, groups, dtype = shard.weight.shape[-1], shard.scales.shape[-1], shard.scales.dtype
+    n, h = flat.shape
+    dims = table.dims
+    rows = [_ple_lookup_kernel(len(views) // 3, True, True)(
+        inputs = [flat, *views], template = [("T", dtype), ("WORDS", words), ("GROUPS", groups), ("BITS", shard.bits),
+                    ("GS", shard.group_size), ("DIMS", dims), ("HEADS", h), ("HEAD", head), *offsets],
+        grid = (dims, n, 1), threadgroup = (min(128, dims), 1, 1),
+        output_shapes = [(n, dims)], output_dtypes = [dtype])[0]
+        for head, (offsets, views) in enumerate(heads)]
+    return mx.stack(rows, axis = 1).reshape(*indices.shape, dims)
+
+
+def _ple_lookup(table, heads, indices, strided):
     shard, flat = table.shards[0], indices.reshape(-1, indices.shape[-1])
     words, groups, dtype, n = shard["weight"].shape[-1], shard["scales"].shape[-1], shard["scales"].dtype, flat.shape[0]
-    rows = [_ple_lookup_kernel(len(views) // 3)(
-        inputs = [flat[:, head], *views], template = [("T", dtype), ("WORDS", words), ("GROUPS", groups), *offsets],
+    rows = [_ple_lookup_kernel(len(views) // 3, strided)(
+        inputs = [flat if strided else flat[:, head], *views],
+        template = [("T", dtype), ("WORDS", words), ("GROUPS", groups), *offsets,
+                    *([("HEAD", head), ("HEADS", flat.shape[1])] if strided else [])],
         grid = (n, 1, 1), threadgroup = (min(n, 32), 1, 1),
         output_shapes = [(n, words), (n, groups), (n, groups)], output_dtypes = [mx.uint32, dtype, dtype])
         for head, (offsets, views) in enumerate(heads)]
@@ -14975,23 +16311,39 @@ def _ple_lookup(table, heads, indices):
 
 
 def _ple_lookup_class(base):
+    from .utils import mlx_training_patches_active
+
     if base not in _PLE_LOOKUP_CLASSES:
 
         def __call__(self, indices):
-            heads, bindings, key = self.__dict__["_unsloth_ple_lookup"]
-            verdict = _PLE_LOOKUP_VERDICTS.get(key)
+            heads, bindings, layout = self.__dict__["_unsloth_ple_lookup"]
             # The lookup is a Metal kernel; a CPU stream keeps the stock gather and leaves the verdict open.
-            if (verdict is False or not indices.size or indices.shape[-1] != len(heads) or mx.default_device() != mx.gpu
+            if (self.training or mlx_training_patches_active() or getattr(self, "fused", None) is not None
+                    or not indices.size or indices.shape[-1] != len(heads) or mx.default_device() != mx.gpu
                     or not _bindings_intact(bindings)):
                 return base.__call__(self, indices)
+            strided = (indices.ndim == 3 and indices.shape[0] == 1 and 4 <= indices.shape[1] <= 8
+                       and getattr(_VERIFY_STATE, "serving", False))
+            shard = self.shards[0]
+            decoded = (getattr(_VERIFY_STATE, "lane", False) and indices.ndim == 3 and indices.shape[0] == 1
+                       and 2 <= indices.shape[1] <= _VERIFY_FUSED_ROWS and shard.bits in (4, 8)
+                       and shard.scales.dtype == shard.biases.dtype == mx.bfloat16)
+            key = (layout, "decoded") if decoded else (layout, strided)
+            verdict = _PLE_LOOKUP_VERDICTS.get(key)
+            if decoded and verdict is False:
+                decoded, key = False, (layout, strided)
+                verdict = _PLE_LOOKUP_VERDICTS.get(key)
+            lookup = _ple_lookup_decoded if decoded else _ple_lookup
+            if verdict is False:
+                return base.__call__(self, indices)
             if verdict:
-                return _ple_lookup(self, heads, indices)
-            # A layout's first lookup: its rows against the stock lookup's, bit for bit.
+                return lookup(self, heads, indices, strided)
+            # A specialization's first lookup checks the stock rows bit for bit.
             reference = base.__call__(self, indices)
             _staged_ready()
             mx.eval(reference)
             try:
-                candidate = _ple_lookup(self, heads, indices)
+                candidate = lookup(self, heads, indices, strided)
                 verdict = _settled(candidate.dtype == reference.dtype and candidate.shape == reference.shape
                                    and mx.array_equal(candidate.view(mx.uint8), reference.view(mx.uint8)).item())
             except Exception as error:  # a layout the kernel cannot compile for
@@ -14999,11 +16351,134 @@ def _ple_lookup_class(base):
                 verdict = False
             _PLE_LOOKUP_VERDICTS[key] = verdict
             if not verdict:
-                logger.warning("the GPU n-gram row lookup fails or differs from mlx-vlm's for a %s table; the stock lookup stays in use", key[0])
+                logger.warning("the GPU n-gram row lookup fails or differs from mlx-vlm's for a %s table", layout[0])
             return reference
 
         _PLE_LOOKUP_CLASSES[base] = type(f"_GpuLookup{base.__name__}", (base,), {"__call__": __call__})
     return _PLE_LOOKUP_CLASSES[base]
+
+
+_PLE_HASH_CONTRACT = {_PLE_LANGUAGE: {
+    "Qwen4ExpNGramEmbedding.__call__": _PLE_LOOKUP_CONTRACT[_PLE_LANGUAGE]["Qwen4ExpNGramEmbedding.__call__"],
+    "Qwen4ExpNGramEmbedding._shift_right_ignore_eos": "a2b28afa27124109",
+}}
+_PLE_HASH_VERDICTS = {}
+_PLE_HASH_SOURCE = """
+    const uint i = thread_position_in_grid.x;
+    const uint batch = thread_position_in_grid.y;
+    auto token = [&](uint pos) -> long {
+        return pos < CTX ? prefix[batch * CTX + pos] : long(ids[batch * ROWS + pos - CTX]);
+    };
+    if (i < CTX + ROWS)
+        history[batch * (CTX + ROWS) + i] = token(i);
+    constexpr uint HEADS = CTX * PER;
+    if (i >= ROWS * HEADS) return;
+    const uint head = i % HEADS;
+    const uint at = CTX + i / HEADS;
+    ulong hash = ulong(token(at)) * ulong(multipliers[0]);
+    bool legal = true;
+    for (uint shift = 1; shift <= head / PER + 1; ++shift) {
+        const long previous = token(at - shift);
+        legal = legal && previous != EOS;
+        hash ^= ulong(legal ? previous : EOS) * ulong(multipliers[shift]);
+    }
+    const long size = sizes[head];
+    const long mod = as_type<long>(hash) % size;
+    indices[batch * ROWS * HEADS + i] = offsets[head] + mod + (mod < 0 ? size : 0);
+"""
+
+
+@functools.cache
+def _ple_hash_kernel():
+    return mx.fast.metal_kernel(
+        name = "unsloth_ple_history_hash", input_names = ["ids", "prefix", "multipliers", "sizes", "offsets"],
+        output_names = ["history", "indices"], source = _PLE_HASH_SOURCE)
+
+
+def _ple_hash_rows(module, ids, prefix):
+    batch, rows = ids.shape
+    ctx, per = module.context_len, module.heads_per_ngram
+    slots = max(rows * ctx * per, rows + ctx)
+    return _ple_hash_kernel()(
+        inputs = [ids, prefix, module.layer_multipliers, module.ngram_heads_vocab_sizes, module.ngram_heads_offsets],
+        template = [("CTX", ctx), ("PER", per), ("ROWS", rows), ("EOS", module.eos_token_id)],
+        grid = (-(-slots // 32) * 32, batch, 1), threadgroup = (32, 1, 1),
+        output_shapes = [(batch, rows + ctx), (batch, rows, ctx * per)],
+        output_dtypes = [mx.int64, mx.int64])
+
+
+class _PLEHashProbe:
+    def __init__(self, module, prefix):
+        self.module, self.prefix = module, prefix
+
+    def __getattr__(self, name):
+        return getattr(self.module, name)
+
+    def __getitem__(self, index):
+        return self.prefix
+
+    def update_window(self, index, history, width):
+        self.history = history
+
+    def ngram_embedding(self, indices):
+        self.indices = indices
+        return indices
+
+
+def _checked_ple_hash(base, module, ids, prefix):
+    key = (ids.shape, ids.dtype, module.context_len, module.heads_per_ngram, module.eos_token_id,
+           module.layer_multipliers.dtype, module.ngram_heads_vocab_sizes.dtype, module.ngram_heads_offsets.dtype)
+    verdict = _PLE_HASH_VERDICTS.get(key)
+    if verdict is False:
+        return None
+    first = verdict is None
+    if first:
+        if _SCOPED_MOE_TRACE.get():
+            return None
+        probe = _PLEHashProbe(module, prefix)
+        base.__call__(probe, ids, probe)
+        _staged_ready()
+        mx.eval(probe.history, probe.indices)
+    try:
+        history, indices = _ple_hash_rows(module, ids, prefix)
+        if not first or _settled(mx.array_equal(history, probe.history).item()
+                                 and mx.array_equal(indices, probe.indices).item()):
+            if first:
+                _PLE_HASH_VERDICTS[key] = True
+            return history, indices
+    except (RuntimeError, ValueError) as error:
+        _unless_failed_buffer(error)
+    _PLE_HASH_VERDICTS[key] = False
+    logger.warning("the GPU PLE history or hash does not match the stock n-gram path; using the stock path")
+    return None
+
+
+@functools.cache
+def _ple_hash_class(base):
+    from .utils import mlx_training_patches_active
+
+    def __call__(self, input_ids, cache):
+        active = vars(self).get("_unsloth_ple_hash")
+        if (active is None or self.training or mlx_training_patches_active() or self.ngram_embedding is not active[0]
+                or cache is None or input_ids.ndim != 2 or input_ids.shape[0] != 1 or not 4 <= input_ids.shape[1] <= 8
+                or not getattr(_VERIFY_STATE, "serving", False) or mx.default_device() != mx.gpu
+                or not _bindings_intact(active[1])):
+            return base.__call__(self, input_ids, cache)
+        ctx = self.context_len
+        prefix = cache[3]
+        if prefix is None:
+            prefix = mx.full((1, ctx), self.eos_token_id, mx.int64)
+        if prefix.shape != (1, ctx) or prefix.dtype != mx.int64:
+            return base.__call__(self, input_ids, cache)
+        result = _checked_ple_hash(base, self, input_ids, prefix)
+        if result is None:
+            return base.__call__(self, input_ids, cache)
+        history, indices = result
+        cache.update_window(3, history, ctx)
+        embeddings = self.ngram_embedding(indices)
+        return embeddings.reshape(*embeddings.shape[:-2], -1)
+
+    return type(f"_GpuHash{base.__name__}", (base,), {"__call__": __call__})
 
 
 @contextmanager
@@ -15015,7 +16490,7 @@ def resident_ple_lookup(model, *, _modules = None):
         with _PLE_LOOKUP_LOCK:
             language = sys.modules.get(_PLE_LANGUAGE)
             base, ngram_type = getattr(language, "ShardedEmbedding", None), getattr(language, "Qwen4ExpNGramEmbedding", None)
-            bindings = None
+            bindings, hashes = None, ()
             for _, ngram in _fusion_modules(model, _modules) if base is not None and mx.metal.is_available() else ():
                 table = getattr(ngram, "ngram_embedding", None) if isinstance(ngram, ngram_type) else None
                 if not isinstance(table, base):
@@ -15027,7 +16502,8 @@ def resident_ple_lookup(model, *, _modules = None):
                 if type(table) is not base:
                     continue
                 if bindings is None:
-                    bindings = _resolved_bindings(_PLE_LOOKUP_CONTRACT) or ()
+                    bindings = _first_resolved((_PLE_LOOKUP_CONTRACT, _PLE_LOOKUP_TRAINING_CONTRACT)) or ()
+                    hashes = _resolved_bindings(_PLE_HASH_CONTRACT) or ()
                 try:
                     plan = bindings and _ple_lookup_plan(ngram, table, bindings)
                 except Exception as error:  # a layout the plan cannot bind, such as row-strided shards
@@ -15042,12 +16518,24 @@ def resident_ple_lookup(model, *, _modules = None):
                 table.__class__ = _ple_lookup_class(base)
                 table._unsloth_ple_lookups = 1
                 changed.append(table)
+                if (hashes and type(ngram) is ngram_type and "_shift_right_ignore_eos" not in vars(ngram)
+                        and ngram.context_len > 0 and ngram.ngram_size == ngram.context_len + 1
+                        and ngram.heads_per_ngram > 0):
+                    cls = _ple_hash_class(ngram_type)
+                    vars(table)["_unsloth_ple_hash_owner"] = ngram, cls
+                    vars(ngram)["_unsloth_ple_hash"] = table, hashes
+                    ngram.__class__ = cls
         yield model
     finally:
         with _PLE_LOOKUP_LOCK:
             for table in reversed(changed):
                 table._unsloth_ple_lookups -= 1
                 if not table._unsloth_ple_lookups:
+                    if (owner := vars(table).pop("_unsloth_ple_hash_owner", None)) is not None:
+                        ngram, cls = owner
+                        if type(ngram) is cls:
+                            ngram.__class__ = cls.__base__
+                        vars(ngram).pop("_unsloth_ple_hash", None)
                     del table._unsloth_ple_lookups, table.__dict__["_unsloth_ple_lookup"]
                     table.__class__ = type(table).__base__
 

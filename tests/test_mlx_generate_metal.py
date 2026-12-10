@@ -3,7 +3,7 @@ from contextvars import ContextVar
 import re
 import sys
 import types
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 try:
@@ -3175,6 +3175,54 @@ def test_vlm_cache_materialization_reuses_cache_buffers(monkeypatch):
         materializer.close()
 
 
+@metal_only
+def test_vlm_cache_materialization_leaves_deferred_qsa_projections_pending(monkeypatch):
+    from mlx_vlm.models.qwen4_exp.language import BatchQSAKVCache
+    from unsloth_zoo.mlx.generate import _VLMCacheMaterializer
+    from unsloth_zoo.mlx.inference import _PendingQSA, _deferred_qsa_cache_class
+    cache = BatchQSAKVCache([0, 0])
+    cache.update_and_fetch(mx.ones((2, 1, 4, 64)), mx.ones((2, 1, 4, 64)))
+    cache.__class__ = _deferred_qsa_cache_class(BatchQSAKVCache)
+    cache._unsloth_qsa_pending = _PendingQSA(None, [None], [None], None, 0, None)
+    generator = types.SimpleNamespace(_cache_eval_interval = 256, _steps_counter = 0, stream = mx.new_stream(mx.gpu),
+                                      _generation_batch = types.SimpleNamespace(prompt_cache = [cache]))
+    generator.next = lambda: generator.__dict__.update(_steps_counter = 256)
+    clears = []
+    monkeypatch.setattr(mx, "clear_cache", lambda: clears.append(1))
+    mat = _VLMCacheMaterializer(generator)
+    mat.next()
+    assert "_unsloth_qsa_pending" in cache.__dict__ and len(mat.pending) == 4
+    mat.pending = []
+    with mx.stream(mx.cpu):  # a CPU caller keeps its GPU default
+        g0 = mx.default_stream(mx.gpu); mat.close(); assert len(clears) == 1 and mx.default_stream(mx.gpu) == g0
+
+
+@metal_only
+def test_terminal_vlm_batch_skips_discarded_forward_and_preserves_multistep_rows():
+    import mlx_vlm
+    from packaging.version import Version
+    from mlx_vlm.generate.ar import GenerationBatch
+    from unsloth_zoo.mlx.generate import _is_terminal_vlm_batch, _next_vlm_batch
+    lm = Mock(side_effect = lambda x, **kw: mx.zeros((x.shape[0], 1, 8)))
+    b = GenerationBatch(types.SimpleNamespace(language_model = lm), [0, 1], mx.array([3, 5], mx.int32), [],
+                        lambda lp: mx.argmax(lp, axis = -1), lambda tok: False, [1, 2])
+    b._next_lps = mx.array([-0.5, -0.25])
+    gen = types.SimpleNamespace(_generation_batch = b, _prompt_batch = None, _unprocessed_sequences = (),
+                                apc = None, next = lambda: ([], b.next()))
+    _, r1 = _next_vlm_batch(gen)
+    assert lm.call_count == 1 and [r.token for r in r1] == [3, 5] and [r.finish_reason for r in r1] == ["length", None]
+    b._unsloth_retiring = {1: None}
+    assert not _is_terminal_vlm_batch(gen, b)
+    del b._unsloth_retiring
+    gen.apc = object()  # BatchGenerator keeps its prefix cache manager as `apc`
+    assert not _is_terminal_vlm_batch(gen, b)
+    gen.apc = None
+    pinned = Version("0.7.12") <= Version(mlx_vlm.__version__) <= Version("0.8.3")
+    _, r2 = _next_vlm_batch(gen)
+    assert lm.call_count == (1 if pinned else 2) and len(r2) == 1 and r2[0].finish_reason == "length" and len(b) == 0
+    assert "_step" not in b.__dict__ and "filter" not in b.__dict__
+
+
 @real_mlx_only
 @pytest.mark.parametrize("vlm", [False, True], ids = ["text", "vlm"])
 @pytest.mark.parametrize("scope_name", ["nax_quantized_linear", "dense_prefill_linear", "ane_prefill_mlp"])
@@ -3788,6 +3836,9 @@ def test_qmv_rows_gives_each_row_its_one_row_stock_bits(bits, group_size, dtype)
             for kind in (kind for kind in matmul.QMV_ROWS_KINDS if M <= matmul.qmv_rows_most(kind)):
                 y = matmul.qmv_rows(x, w, scales, biases, group_size, bits, *matmul.qmv_rows_args(x, bits, kind))
                 assert mx.array_equal(mx.view(y, mx.uint16), mx.view(alone, mx.uint16)).item(), (N, M, kind)
+    hits = matmul._qmv_rows_launch.cache_info().hits
+    matmul.qmv_rows(x[:1], w, scales, biases, group_size, bits)
+    assert matmul._qmv_rows_launch.cache_info().hits == hits + 1  # launch geometry is worked out once per shape
     for args in ((520, 768, 64, 6, "affine"), (8, 256, 32, 8, "affine"), (520, 1024, 32, 4, "affine"),
                  (520, 512, 128, 5, "affine"), (520, 1024, 64, 3, "affine")):
         assert matmul.qmv_rows_supported(*args)
@@ -5192,6 +5243,7 @@ def test_repacked_qmv_rows_keeps_checked_snapshot(monkeypatch, group_size):
         p.set_dtype(mx.float16)
         return kernel
     monkeypatch.setattr(inference, "_qmv_rows_kernel", check_then_cast)
+    monkeypatch.setattr(inference.matmul, "qmv_rows_sizes", lambda *a: pytest.fail("rows that fit one launch are not split"))
     actual = inference._verify_qmv_rows(lambda: pytest.fail("expected the packed kernel"), (tile,), x)
     assert tile.dtype == mx.float16 and _same_bits([actual], [expected])
 
