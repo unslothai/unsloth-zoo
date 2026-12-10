@@ -464,3 +464,20 @@ def test_retained_count_uses_the_loss_mask_when_pad_is_eos(cover):
     b2 = {k: v for k, v in b.items() if k != rr._ROLLOUT_RS_RETAINED_KEY}
     b2["completion_ids"] = torch.tensor([[5, 6, 1, P], [5, 6, 7, 8]])
     assert rr.grpo_rollout_rs_retained_items(_PadEosTrainer([b2], P, 1, cover), parsed).item() == mask.sum().item()
+
+
+@pytest.mark.parametrize("key", ["pixel_values", "pixel_values_videos"])
+def test_retained_count_keeps_trl_mask_on_vision_rows(key):
+    # Image or video rows take the loss's vision path, which scores TRL's completion_mask as is: the
+    # pad == eos EOS stays counted even without the text scorer's EOS-coverage marker.
+    P = 0
+    ids = torch.tensor([[5, 6, P], [5, 6, 7]])
+    mask = torch.ones(2, 3, dtype = torch.long)
+    logps = torch.zeros(2, 3, dtype = torch.float64)
+    b = {"prompt_ids": torch.tensor([[3, 4], [7, 8]]), "prompt_mask": torch.ones(2, 2, dtype = torch.long),
+         "completion_ids": ids, "completion_mask": mask, "old_per_token_logps": logps,
+         "sampling_per_token_logps": logps, key: torch.zeros(4, 3)}
+    parsed = rr.grpo_parse_rollout_rs("token_k3", "1e9")
+    assert rr.grpo_rollout_rs_retained_items(_PadEosTrainer([b], P, P), parsed).item() == 6
+    text = {k: v for k, v in b.items() if k not in (key, rr._ROLLOUT_RS_RETAINED_KEY)}
+    assert rr.grpo_rollout_rs_retained_items(_PadEosTrainer([text], P, P), parsed).item() == 5

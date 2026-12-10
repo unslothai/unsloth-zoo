@@ -3764,7 +3764,10 @@ def grpo_rollout_rs_retained_items(trainer, rollout_rs):
         mask = b["completion_mask"]
         ltk = mask.shape[1]
         window = None
-        if old.shape[1] != ltk or (b.get("pixel_values", None) is None and b.get("prompt_ids", None) is not None):
+        # The loss's vision sentinel: pixel_values, else pixel_values_videos; vision rows keep TRL's mask.
+        vision = grpo_shared_vision_inputs(b)
+        is_vision = vision.get("pixel_values", None) is not None or vision.get("pixel_values_videos", None) is not None
+        if not is_vision and (old.shape[1] != ltk or b.get("prompt_ids", None) is not None):
             # Text path: the loss scores the left-packed window (pi_old's width); replay its mask there.
             window = _grpo_rollout_rs_loss_window(trainer, b, old, ltk)
         if window is not None:
