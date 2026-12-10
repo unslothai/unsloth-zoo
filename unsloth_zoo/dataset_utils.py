@@ -3396,8 +3396,6 @@ _PACK_CACHE_FORMAT = 1
 
 
 def _pack_cache_key(dataset, seq_length, strategy, map_kwargs):
-    """Content key for a packed in-memory Dataset: every selected token and label in row order, plus
-    the packing settings and versions. None when the columns are not plain lists of integers."""
     import pyarrow as pa
     import pyarrow.compute as pc
     import xxhash
@@ -3441,8 +3439,6 @@ def _pack_cache_key(dataset, seq_length, strategy, map_kwargs):
 
 
 def _pack_cache_lookup(dataset, seq_length, strategy, map_kwargs):
-    """(packed Dataset or None, key or None). Opt-in with UNSLOTH_PACK_CACHE_DIR: a hit memory-maps a
-    pack published earlier for the same content and settings, and the caller skips packing."""
     import os
     cache_dir = os.environ.get("UNSLOTH_PACK_CACHE_DIR", "")
     if not cache_dir or not isinstance(dataset, Dataset):
@@ -3464,8 +3460,7 @@ def _pack_cache_lookup(dataset, seq_length, strategy, map_kwargs):
 
 
 def _pack_cache_store(packed, key):
-    """Publish a pack by atomic rename, so readers see a complete entry or none; returns the
-    memory-mapped copy. Racing builders of one key each publish an identical pack, first one wins."""
+    """Publish by atomic rename, so readers never see a partial entry; a racing loser loads the winner's copy. Returns the memory-mapped copy, or packed on failure."""
     import os
     import shutil
     import uuid
@@ -4098,7 +4093,6 @@ def sft_prepare_dataset(
             raise ValueError("When packing is enabled, `max_seq_length` can't be `None`.")
 
         if use_desc: map_kwargs["desc"] = f"Unsloth: Packing {dataset_name} dataset"
-        # Opt-in (UNSLOTH_PACK_CACHE_DIR): reuse a pack of identical content instead of packing again.
         from unsloth_zoo.dataset_utils import _pack_cache_lookup, _pack_cache_store
         _unsloth_packed, _unsloth_pack_key = _pack_cache_lookup(
             dataset.select_columns(used_column_names), max_seq_length,

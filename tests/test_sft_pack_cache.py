@@ -14,8 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""UNSLOTH_PACK_CACHE_DIR: one pack per content key, identical columns, label edits miss; CPU-only."""
-
 import json
 import os
 import subprocess
@@ -98,10 +96,8 @@ def test_warm_hit_skips_packing_and_matches(counted_pack, monkeypatch, tmp_path)
     assert warm.cache_files  # memory-mapped from the published entry
     assert sorted(p.name.startswith("packed_") for p in tmp_path.iterdir()) == [True]
 
-    # One flipped label is a different key: packed again, and the result follows the edit.
     edited = _prepare(_rows(edit = 5))
     assert len(counted_pack) == 3
-    # Labels, or the completion mask a TRL collator turns into labels.
     target = "labels" if "labels" in reference else "completion_mask"
     assert edited.to_dict()[target] != reference[target]
     assert edited.to_dict()["input_ids"] == reference["input_ids"]
@@ -155,11 +151,9 @@ def _spawn(n, cache):
 def test_concurrent_processes_share_one_entry(counted_pack, monkeypatch, tmp_path):
     monkeypatch.delenv("UNSLOTH_PACK_CACHE_DIR", raising = False)
     reference = _prepare(_rows()).to_dict()
-    # Cold race: each process gets a complete, identical pack; one entry is published, no temp left.
     cold = _spawn(2, tmp_path)
     assert all(r["data"] == reference for r in cold)
     assert [p.name.startswith("packed_") for p in tmp_path.iterdir()] == [True]
-    # Warm readers: no pack calls anywhere.
     warm = _spawn(3, tmp_path)
     assert [r["calls"] for r in warm] == [0, 0, 0]
     assert all(r["data"] == reference for r in warm)
