@@ -24,10 +24,18 @@ def gc_module(monkeypatch):
     monkeypatch.setattr(gc_module, "_PINNED_CACHED", {}, raising = False)
     monkeypatch.setattr(gc_module, "_PINNED_LIVE", {}, raising = False)
     monkeypatch.setattr(gc_module, "_HOST_HELD_BASELINE", None, raising = False)
+    # On torch 2.14+ CUDA, import sets pinned_max_round_threshold_mb, routing these through the counted path.
+    monkeypatch.setattr(gc_module, "_HOST_ALLOC_KNOBS", False, raising = False)
+    monkeypatch.setattr(gc_module, "_PINNED_RELEASED", 0, raising = False)
+    from unsloth_zoo import memory_budget
+    monkeypatch.setattr(memory_budget, "_cgroup_memory_bounds", lambda: (None, None))
+    monkeypatch.setattr(memory_budget, "_windows_commit_headroom", lambda: None)
     monkeypatch.setattr(gc_module, "_host_allocator_held_bytes", lambda: None, raising = False)
     monkeypatch.setattr(gc_module, "_host_allocator_free_bytes", lambda: None, raising = False)
     monkeypatch.delenv("UNSLOTH_DISABLE_PINNED_MEMORY", raising = False)
     monkeypatch.delenv("UNSLOTH_GC_PINNED_MAX_GB", raising = False)
+    for var in ("PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_HIP_ALLOC_CONF", "PYTORCH_ALLOC_CONF"):
+        monkeypatch.delenv(var, raising = False)
     return gc_module
 
 
