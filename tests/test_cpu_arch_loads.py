@@ -82,6 +82,13 @@ def test_adapter_vocab_rows_reads_the_saved_tables(tmp_path):
     assert _adapter_vocab_rows(str(grown)) == 70
     assert _adapter_vocab_rows(str(lora_embed)) == 72
     assert _adapter_vocab_rows(str(tmp_path / "missing")) is None
+    # The model's own table names (Mamba's backbone.embeddings) count too.
+    mamba = tmp_path / "mamba"
+    mamba.mkdir()
+    save_file({"base_model.model.backbone.embeddings.weight": torch.zeros(80, 32)},
+              str(mamba / "adapter_model.safetensors"))
+    assert _adapter_vocab_rows(str(mamba)) == 0
+    assert _adapter_vocab_rows(str(mamba), table_suffixes = ("embeddings.weight",)) == 80
 
 
 def test_cpu_models_carry_trl_warnings_issued(monkeypatch, tmp_path):

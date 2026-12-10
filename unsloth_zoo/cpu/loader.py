@@ -1536,7 +1536,10 @@ class FastCPUModel:
             embeddings = model.get_input_embeddings()
             if embeddings is not None:
                 # Size from the adapter, as on GPU, not the tokenizer: a base table smaller than its tokenizer is kept.
-                rows = _adapter_vocab_rows(adapter_name, token = token, revision = adapter_revision, **adapter_kwargs)
+                tables = tuple(name.rsplit(".", 1)[-1] + ".weight" for name, module in model.named_modules()
+                               if name and module in (embeddings, model.get_output_embeddings()))
+                rows = _adapter_vocab_rows(adapter_name, token = token, revision = adapter_revision,
+                                           table_suffixes = tables, **adapter_kwargs)
                 if rows is None:
                     rows = len(tokenizer)
                 if rows > embeddings.num_embeddings:
@@ -1858,7 +1861,8 @@ _ADAPTER_VOCAB_SUFFIXES = (
 )
 
 
-def _adapter_vocab_rows(adapter_name, token = None, revision = None, subfolder = None, **hub_kwargs):
+def _adapter_vocab_rows(adapter_name, token = None, revision = None, subfolder = None, table_suffixes = (),
+                        **hub_kwargs):
     """Vocab rows the adapter's embedding/lm_head tensors need, from the safetensors header; None if unreadable."""
     try:
         from safetensors import safe_open
@@ -1879,7 +1883,7 @@ def _adapter_vocab_rows(adapter_name, token = None, revision = None, subfolder =
                 if len(shape) != 2:
                     continue
                 name = key.replace(".base_layer.", ".").replace(".token_adapter.", ".").replace(".lora_B.", ".")
-                if name.endswith(_ADAPTER_VOCAB_SUFFIXES):
+                if name.endswith(_ADAPTER_VOCAB_SUFFIXES + tuple(table_suffixes)):
                     rows = max(rows, shape[0])
                 elif name.endswith("lora_embedding_A") or ".lora_embedding_A." in name:
                     rows = max(rows, shape[1])
