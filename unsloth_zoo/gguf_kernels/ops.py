@@ -809,9 +809,9 @@ def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b):
         if e1 - e0 == len(chunk):
             blocks = packed[e0:e1]
         else:
-            blocks = packed.index_select(0, torch.tensor([e for e, _, _ in chunk], device = packed.device))
+            blocks = packed.index_select(0, _expert_index([e for e, _, _ in chunk], packed.device))
         w = _dequantize_impl(blocks, ggml_type, (len(chunk), N, K), x.dtype)
-        if not _chunk_grouped_mm(x, w, chunk, trans_b, out):
+        if not _chunk_grouped_mm(x, w, chunk, trans_b, out) and not _chunk_expert_mm(x, w, chunk, trans_b, out):
             for i, (_, start, end) in enumerate(chunk):
                 we = w[i]
                 out[start:end] = x[start:end] @ (we.t() if trans_b else we)
@@ -822,6 +822,37 @@ def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b):
 
 
 _GROUPED_TORCH_MM_FAILED = set()
+
+
+def _expert_index(experts, device):
+    """Pinned, non-blocking upload (no per-chunk stream sync); the caching host allocator holds the block until the copy runs."""
+    if device.type == "cuda" and _env_on("UNSLOTH_GGUF_GROUPED_ASYNC_INDEX"):
+        return torch.tensor(experts, dtype = torch.int64, pin_memory = True).to(device, non_blocking = True)
+    return torch.tensor(experts, dtype = torch.int64, device = device)
+
+
+def _grouped_mm_out_on(device):
+    mode = os.environ.get("UNSLOTH_GGUF_GROUPED_MM_OUT", "auto").strip().lower()
+    if mode in ("0", "false", "no", "off"):
+        return False
+    if mode in ("1", "true", "yes", "on"):
+        return True
+    return device.type == "cuda" and not _tensor_core_dot(device.index if device.index is not None else torch.cuda.current_device())
+
+
+def _chunk_expert_mm(x, w, chunk, trans_b, out):
+    """Write each expert's product into its rows of ``out`` (mm out=), bit-identical to the indexed loop. Returns False to decline
+    (autograd-tracked inputs: out= is not differentiable). On by default only on CUDA below sm80 (1.1-2.0x on T4, a tie on L4)."""
+    if not _grouped_mm_out_on(x.device):
+        return False
+    if torch.is_grad_enabled() and (x.requires_grad or w.requires_grad):
+        return False
+    s0, s1 = chunk[0][1], chunk[-1][2]
+    sizes = [end - start for _, start, end in chunk]
+    weights = (w.transpose(-2, -1) if trans_b else w).unbind(0)
+    for xe, we, oe in zip(x[s0:s1].split(sizes), weights, out[s0:s1].split(sizes)):
+        torch.mm(xe, we, out = oe)
+    return True
 
 
 def _chunk_grouped_mm(x, w, chunk, trans_b, out):

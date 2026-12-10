@@ -2530,6 +2530,24 @@ HOST_GRID_FAMILIES = [
 ]
 
 
+_UPSTREAM_COPIES = {}
+
+
+def _upstream_member(module, owner_name, name):
+    """mlx-vlm's own member from a private re-exec of the module: installers keep no original, and an earlier VLM
+    load in the session has already patched every family."""
+    import importlib.util
+
+    copy = _UPSTREAM_COPIES.get(module.__name__)
+    if copy is None:
+        package, _, leaf = module.__name__.rpartition(".")
+        spec = importlib.util.spec_from_file_location(f"{package}._unsloth_upstream_{leaf}", module.__file__)
+        copy = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(copy)
+        _UPSTREAM_COPIES[module.__name__] = copy
+    return vars(copy if owner_name is None else getattr(copy, owner_name))[name]
+
+
 @contextlib.contextmanager
 def _installer_patches_restored(arch):
     """Runs an installer and restores both modules afterwards, since installers rebind methods and module names that later tests would otherwise see."""
@@ -2591,6 +2609,9 @@ def test_each_host_grid_family_is_qualified_and_really_patched(arch, bindings, m
 
         owners = [modules[binding[0]] if binding[1] is None
                   else getattr(modules[binding[0]], binding[1]) for binding in bindings]
+        for owner, binding in zip(owners, bindings):
+            setattr(owner, binding[2], _upstream_member(modules[binding[0]], binding[1], binding[2]))
+        mc._PATCHED_ARCHES.discard(arch)
         originals = [getattr(owner, b[2]) for owner, b in zip(owners, bindings)]
 
         mc._runtime_patch_primitive_installers()[installer]()
@@ -2928,7 +2949,7 @@ def test_gemma4_unified_call_hands_image_token_types_to_the_text_model(monkeypat
 
     module = pytest.importorskip("mlx_vlm.models.gemma4_unified.gemma4_unified")
     for name in ("__call__", "_update_chunked_prefill_mode"):
-        monkeypatch.setattr(module.Model, name, getattr(module.Model, name))
+        monkeypatch.setattr(module.Model, name, _upstream_member(module, "Model", name))
     monkeypatch.setattr(module, "_compact_prefix_rows", getattr(module, "_compact_prefix_rows", None))
     monkeypatch.setattr(mc, "_PATCHED_ARCHES", set())
     monkeypatch.setattr(mc, "_PATCH_BINDINGS", set())
