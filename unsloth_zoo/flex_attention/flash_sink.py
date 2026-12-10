@@ -27,6 +27,7 @@ import os
 import weakref
 import torch
 from packaging.version import Version
+from unsloth_zoo.rocm_build import is_rocm_torch
 
 aten = torch.ops.aten
 
@@ -55,6 +56,20 @@ def _flash_ops_have_window():
 
 
 _HAS_WINDOW = _flash_ops_have_window()
+
+
+def _flash_attention_built():
+    # SDPA's flash gate first checks the build (USE_FLASH_ATTENTION); without it the native op throws (e.g. MSVC wheels).
+    try:
+        return bool(torch.backends.cuda.is_flash_attention_available())
+    except Exception:
+        return False
+
+
+# Build properties: computed once at import, so the gate stays a constant under torch.compile.
+_FLASH_BUILT = _flash_attention_built()
+# hip may be unset on a +rocm tagged build.
+_IS_ROCM = is_rocm_torch(torch)
 # torch < 2.7 pads varlen lse to (B, H, max_seqlen): padded batches stay on flex.
 _VARLEN_LSE_PACKED = Version(torch.__version__).release[:2] >= (2, 7)
 
@@ -148,7 +163,7 @@ def flash_sink_attention_available(q, head_dim, dropout = 0.0):
     mode = _env_mode()
     if mode in ("0", "off", "false", "no"):
         return False
-    if not _HAS_WINDOW or not q.is_cuda or torch.version.hip is not None:
+    if not _HAS_WINDOW or not _FLASH_BUILT or _IS_ROCM or not q.is_cuda:
         return False
     if q.dtype not in (torch.float16, torch.bfloat16) or dropout:
         return False
@@ -161,15 +176,18 @@ def flash_sink_attention_available(q, head_dim, dropout = 0.0):
     return _auto_policy(q.device) is not False
 
 
-_MASK_CACHE = [None, -1, None]
+_MASK_CACHE = [None, -1, -1, None]
 
 
 @torch.compiler.disable
 def _padding_layout(attention_mask, q_len):
     """Returns None (no padding), False (stay on flex: gaps or empty rows), or (keep, cu_seqlens, max_seqlen) for the packed path."""
-    ref, version, result = _MASK_CACHE
-    if ref is not None and ref() is attention_mask and version == attention_mask._version:
-        return result
+    # Inference tensors have no version counter; layouts built under inference_mode cannot be saved for backward.
+    cacheable = not attention_mask.is_inference() and not torch.is_inference_mode_enabled()
+    if cacheable:
+        ref, version, cached_len, result = _MASK_CACHE
+        if ref is not None and cached_len == q_len and ref() is attention_mask and version == attention_mask._version:
+            return result
     mask = attention_mask
     if mask.dim() != 2 or mask.shape[-1] != q_len:
         result = False
@@ -189,10 +207,11 @@ def _padding_layout(attention_mask, q_len):
             cu = torch.zeros(bsz + 1, dtype = torch.int32, device = mask.device)
             torch.cumsum(lengths, 0, out = cu[1:])
             result = (keep, cu, int(max_len))
-    try:
-        _MASK_CACHE[:] = [weakref.ref(attention_mask), attention_mask._version, result]
-    except TypeError:
-        _MASK_CACHE[:] = [None, -1, None]
+    if cacheable:
+        try:
+            _MASK_CACHE[:] = [weakref.ref(attention_mask), attention_mask._version, q_len, result]
+        except TypeError:
+            _MASK_CACHE[:] = [None, -1, -1, None]
     return result
 
 
@@ -212,6 +231,10 @@ def flash_attention_with_sink_or_none(self_attn, query, key, value, attention_ma
     if attention_mask is not None:
         if not isinstance(attention_mask, torch.Tensor):
             _count(FLASH_SINK_STATS, "fallback")
+            return None
+        # The layout is read on the host from the mask's values: a graph break under torch.compile, and stale on a
+        # CUDA graph replay after the mask changes. Both keep flex, which reads the mask on device.
+        if torch.compiler.is_compiling() or (query.is_cuda and torch.cuda.is_current_stream_capturing()):
             return None
         layout = _padding_layout(attention_mask, q_len)
         if layout is False:
