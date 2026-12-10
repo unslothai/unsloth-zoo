@@ -218,7 +218,7 @@ def test_one_expert_lora_b_moves_output(monkeypatch):
 
 
 @needs_grouped_mm
-@pytest.mark.parametrize("case", ["dropout", "dora", "lora_bias", "two_active", "disabled", "fp16_input",
+@pytest.mark.parametrize("case", ["dropout", "dora", "lora_bias", "two_active", "partly_disabled", "fp16_input",
                                   "fp32_compute", "forced_fp32_rule"])
 def test_unsupported_lora_keeps_loop(case, monkeypatch):
     kwargs = {}
@@ -234,9 +234,8 @@ def test_unsupported_lora_keeps_loop(case, monkeypatch):
         peft.inject_adapter_in_model(cfg, ex, adapter_name = "other")
         for m in list(ex.gate_up_projs) + list(ex.down_projs):
             m.set_adapter(["default", "other"])
-    elif case == "disabled":
-        for m in list(ex.gate_up_projs) + list(ex.down_projs):
-            m.enable_adapters(False)
+    elif case == "partly_disabled":
+        ex.down_projs[E // 2].enable_adapters(False)
     elif case == "fp32_compute":
         for m in list(ex.gate_up_projs) + list(ex.down_projs):
             m.base_layer.compute_dtype = torch.float32
@@ -249,6 +248,27 @@ def test_unsupported_lora_keeps_loop(case, monkeypatch):
     idx, w = _routing(T)
     _, _, calls = _run(ex, x, idx, w.to(dtype), True, monkeypatch)
     assert calls["forward"] == 0, case
+
+
+@needs_grouped_mm
+def test_disabled_adapters_run_grouped_on_the_base(monkeypatch):
+    # The reference forward of DPO / KTO / GRPO disables every adapter: PEFT then runs base_layer alone.
+    ex = _lora_wrap(_Experts(True)).train()
+    with torch.no_grad():
+        for m in list(ex.gate_up_projs) + list(ex.down_projs):
+            m.lora_B["default"].weight.normal_(0, 0.5)
+    T = 64
+    x = torch.randn(1, T, H, device = "cuda", dtype = DT)
+    idx, w = _routing(T)
+    with_lora, _, _ = _run(ex, x, idx, w, False, monkeypatch)
+    for m in list(ex.gate_up_projs) + list(ex.down_projs):
+        m.enable_adapters(False)
+    ref_out, _, ref_calls = _run(ex, x, idx, w, False, monkeypatch)
+    out, _, calls = _run(ex, x, idx, w, True, monkeypatch)
+    assert ref_calls["forward"] == 0
+    assert calls["forward"] == 1 and calls["forward_lora"] == 0
+    assert _rel(out, ref_out) < 2e-2
+    assert _rel(with_lora, ref_out) > 5e-2   # the adapter is really applied when enabled
 
 
 @needs_grouped_mm
@@ -302,8 +322,11 @@ def test_ready_cache_follows_adapter_changes(monkeypatch):
         m.set_adapter("other")
     assert ex._grouped_bnb4bit_ready() is True and ex._unsloth_grouped_lora["gate_up"][0] == "other"
     for m in projs:
-        m.enable_adapters(False)
-    assert ex._grouped_bnb4bit_ready() is False
+        m.enable_adapters(False)   # every expert disabled: grouped on the base, no LoRA
+    assert ex._grouped_bnb4bit_ready() is True and ex._unsloth_grouped_lora is None
+    for m in projs:
+        m.enable_adapters(True)
+    assert ex._grouped_bnb4bit_ready() is True and ex._unsloth_grouped_lora["gate_up"][0] == "other"
 
 
 @needs_grouped_mm
