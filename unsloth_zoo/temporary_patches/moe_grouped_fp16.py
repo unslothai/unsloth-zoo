@@ -892,6 +892,19 @@ def _self_check_generic(device):
         raise RuntimeError("generic grouped GEMM self-check: dW of an empty expert is not zero")
 
 
+def _old_triton_blackwell(device):
+    if torch.version.hip:
+        return False
+    try:
+        major, minor = (int(v) for v in triton.__version__.split(".")[:2])
+    except Exception:
+        return False
+    if (major, minor) >= (3, 3):
+        return False
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    return torch.cuda.get_device_capability(index)[0] >= 10
+
+
 def triton_grouped_available(device) -> bool:
     """Self-check once per device; a failure disables the generic path for the process (OOM propagates). ROCm is
     admitted here; moe_utils' policy decides which archs route to it."""
@@ -905,6 +918,10 @@ def triton_grouped_available(device) -> bool:
         return False
     key = device.index
     ok = _GENERIC_SELF_CHECKED.get(key)
+    if ok is None and _old_triton_blackwell(device):
+        # Triton < 3.3 aborts the process (an assert, not an exception) lowering tl.dot on sm_100 / sm_120, so the
+        # self-check below cannot catch it: decline this device without compiling anything.
+        ok = _GENERIC_SELF_CHECKED[key] = False
     if ok is None:
         saved = dict(CALLS), dict(GENERIC_CALLS), dict(LORA_CALLS)
         try:

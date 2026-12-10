@@ -25,7 +25,7 @@ import triton.language as tl
 
 from .formats import GGMLType as _T, TABLE_OFFSETS as _OFF
 
-__all__ = ["dequantize_kernel", "gemv_grouped_kernel", "gemv_kernel", "gemv_rows_kernel", "mm_kernel"]
+__all__ = ["dequantize_experts_kernel", "dequantize_kernel", "gemv_grouped_kernel", "gemv_kernel", "gemv_rows_kernel", "mm_kernel"]
 
 _Q4_0 = tl.constexpr(_T.Q4_0)
 _Q4_1 = tl.constexpr(_T.Q4_1)
@@ -357,6 +357,30 @@ def dequantize_kernel(
     blk0 = tl.program_id(1) * NB
     nblk = K // QK
     rmask = rows < ROWS
+    w = _tile3(P, rows, blk0, rmask, row_bytes, nblk, tab, TYPE, QK, BS, NB, SPLIT)
+    cols = _cols(blk0, QK, NB, SPLIT)
+    out = OUT + rows[:, None, None, None] * K + cols
+    tl.store(out, w.to(OUT.dtype.element_ty), mask = rmask[:, None, None, None] & (cols < K))
+
+
+@triton.jit
+def dequantize_experts_kernel(
+    P, OUT, tab, COUNTS, ROWS, K, row_bytes, ROWS_PER_E, E_OFF,
+    TYPE: tl.constexpr,  # ggml type id (GGMLType), selects the block decoder
+    QK: tl.constexpr,  # values per ggml block
+    BS: tl.constexpr,  # bytes per ggml block
+    BLOCK_R: tl.constexpr,  # packed rows per program
+    NB: tl.constexpr,  # ggml blocks per tile along the value axis
+    SPLIT: tl.constexpr,  # decode in 8-value groups (group fields load once per 8 values), else one group per block
+):
+    """dequantize_kernel over a window of experts (ROWS_PER_E packed rows each, the first being expert E_OFF) that
+    skips the rows of experts with COUNTS[e] == 0: nothing reads them, so they are neither loaded nor written."""
+    rows = tl.program_id(0).to(tl.int64) * BLOCK_R + tl.arange(0, BLOCK_R)
+    blk0 = tl.program_id(1) * NB
+    nblk = K // QK
+    rmask = rows < ROWS
+    rows_e = tl.load(COUNTS + E_OFF + rows // ROWS_PER_E, mask = rmask, other = 0)
+    rmask = rmask & (rows_e > 0)
     w = _tile3(P, rows, blk0, rmask, row_bytes, nblk, tab, TYPE, QK, BS, NB, SPLIT)
     cols = _cols(blk0, QK, NB, SPLIT)
     out = OUT + rows[:, None, None, None] * K + cols
