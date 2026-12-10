@@ -54,7 +54,7 @@ def test_padding_layout_cpu():
     assert fs._padding_layout(hole, 8) is False
     empty = ones.clone(); empty[1] = 0
     assert fs._padding_layout(empty, 8) is False
-    # an in-place edit of the same mask is not served from the cache
+    # in-place edits must not hit the cache
     ones[0, :2] = 0
     assert fs._padding_layout(ones, 8) is not None
 
@@ -105,7 +105,7 @@ def test_auto_policy_by_capability(monkeypatch):
         assert fs._auto_policy("cuda") == layers
         assert fs.flash_sink_attention_available(fake, 64) is (layers is not False)
     monkeypatch.setenv("UNSLOTH_FLASH_SINK_ATTENTION", "1")
-    assert fs.flash_sink_attention_available(fake, 64) is False  # still needs sm80+
+    assert fs.flash_sink_attention_available(fake, 64) is False
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device = None: (9, 0))
     assert fs.flash_sink_attention_available(fake, 64) is True
 
@@ -233,7 +233,7 @@ def _graph_check(packed):
 def test_one_graph_under_compile(packed):
     if packed and not _VARLEN_OK():
         pytest.skip("packed flash sink needs the torch 2.7+ varlen logsumexp layout")
-    # Fresh process, so nothing is compiled or cached beforehand.
+    # fresh process: no prior compile or cache state
     import os, subprocess, sys
 
     code = (
