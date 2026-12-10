@@ -1474,13 +1474,14 @@ def test_host_fit_counts_the_most_layers_that_fit(monkeypatch):
 def test_host_fit_uses_the_cgroup_capped_host_memory(monkeypatch):
     import pytest
     # memory_budget.host_memory_bytes caps psutil by an enforcing cgroup: a container on a big host reports its
-    # own 16 GiB limit and 8 GiB headroom. Reserve max(4 GiB, 15% of 16 GiB) = 4 GiB leaves 4 GiB for layers.
+    # own 16 GiB limit and 8 GiB headroom. Reserve max(4 GiB, 15% of 16 GiB) = 4 GiB plus the 2.5 GiB training
+    # headroom of a host under 24 GiB leaves 1.5 GiB for layers.
     monkeypatch.setattr(_mod, "_host_memory", lambda: (16 * _GiB, 8 * _GiB))
     monkeypatch.delenv("LOCAL_WORLD_SIZE", raising = False)
-    with pytest.raises(ValueError, match = "At most 8 layers"):
+    with pytest.raises(ValueError, match = "At most 3 layers"):
         _mod._check_host_fit([_GiB // 2] * 20)
-    assert _mod._pin_budget() == 4 * _GiB
-    _mod._check_host_fit([_GiB // 2] * 8)
+    assert _mod._pin_budget() == 3 * _GiB // 2
+    _mod._check_host_fit([_GiB // 2] * 3)
 
 
 def test_host_fit_is_skipped_without_psutil(monkeypatch):
@@ -2105,7 +2106,8 @@ def test_pool_bytes_accepts_auto_like_the_constructor(monkeypatch):
 def test_host_reserve_is_at_most_a_quarter_of_a_small_host():
     assert _mod._host_reserve(2 * _GiB) == _GiB // 2
     assert _mod._host_reserve(32 * _GiB) == int(32 * _GiB * 0.15)
-    assert _mod._host_reserve(16 * _GiB) == 4 * _GiB
+    # Under 24 GiB: plus 2.5 GiB of training headroom.
+    assert _mod._host_reserve(16 * _GiB) == 4 * _GiB + 5 * _GiB // 2
 
 
 def test_host_load_skips_host_kept_tables_and_tables_inside_selected_layers():
@@ -3082,3 +3084,15 @@ def test_reserve_reads_a_per_layer_head_dim():
     no_flash = estimate_training_reserve_bytes(text, 128, flash_attention = False, **kwargs)
     assert flash - no_flash == 128 * 8 * 512 * _mod._FLASH_BACKWARD_BYTES_PER_QUERY_CHANNEL
 
+
+
+def test_host_reserve_keeps_training_headroom_only_on_small_hosts():
+    """A 12.7 GiB host (standard Colab) keeps 2.5 GiB more than max(min(4 GiB, total / 4), 15%) for what training
+    adds after the load; tiny containers and hosts of 24 GiB or more keep exactly the reserve they had."""
+    GiB = 1 << 30
+    old = lambda total: max(min(4 * GiB, total // 4), int(total * 0.15))
+    colab = int(12.67 * GiB)
+    assert _mod._host_reserve(colab) == old(colab) + int(2.5 * GiB)
+    assert _mod._host_reserve(16 * GiB) == old(16 * GiB) + int(2.5 * GiB)
+    for total in (2 * GiB, 4 * GiB, 7 * GiB, 24 * GiB, int(31.4 * GiB), 51 * GiB, 83 * GiB, 167 * GiB):
+        assert _mod._host_reserve(total) == old(total), total

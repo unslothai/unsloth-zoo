@@ -462,6 +462,51 @@ def _compute_pinned_cap(held = None):
     return max(0, available - reserve) // _local_world_size() + (GC_PINNED_BYTES if held is None else held)
 
 
+# Free cached pinned blocks once host RAM gets this tight: max(2 GiB, 20% of RAM) left after the new block. Offload
+# buffers of every size a run has used stay pinned in torch's host cache after release (measured: 4.6 GiB of idle
+# pinned blocks after 3 steps of Qwen4-35B-A3B on a 12.7 GiB Colab host), which a low-RAM run cannot afford.
+_PIN_TRIM_MIN_BYTES = 2 << 30
+_PIN_TRIM_FRACTION = 0.20
+
+
+def _host_tight(block):
+    """True when pinning `block` would leave less than max(2 GiB, 20% of RAM) available."""
+    try:
+        from .memory_budget import host_memory_bytes
+        total, available = host_memory_bytes()
+    except Exception:
+        return False
+    return available - block < max(_PIN_TRIM_MIN_BYTES, int(total * _PIN_TRIM_FRACTION))
+
+
+def _drain_host_events():
+    # A tiny pinned allocation processes completed copy events (host_memory_stats does not).
+    try: drain = torch.empty(1, dtype = torch.uint8, device = "cpu", pin_memory = True)
+    except Exception as exception:
+        if not _is_host_alloc_oom(exception): raise
+    else: del drain
+
+
+def _counted_free_bytes(block):
+    """Cached free pinned bytes, counting released blocks whose copies have completed."""
+    free = _host_allocator_free_bytes() or 0
+    if free < block and _PINNED_RELEASED:
+        _drain_host_events()
+        free = _host_allocator_free_bytes() or 0
+    return free
+
+
+def _trim_idle_pinned(block, counted = False):
+    """A new block while host RAM is short: give back the idle cached pinned blocks first. Counted mode sees
+    every request, so a block torch's cache can hand back keeps the cache (else every step would re-pin)."""
+    if not _host_tight(block): return
+    if counted and _counted_free_bytes(block) >= block:
+        # The probe pins a fresh block when none is cached: only where one fits (else the caller flushes).
+        if _block_fits_host_ram(block): _host_cache_reuses_block(block)
+        return
+    _empty_host_cache()
+
+
 def _block_fits_host_ram(block):
     """One local rank: pin unless the block would leave under min(1 GiB, 10% of RAM) available."""
     try:
@@ -534,6 +579,10 @@ def _reserve_pinned_unlocked(nbytes):
     if _PINNED_CACHED.get(block, 0) > 0:
         _PINNED_CACHED[block] -= 1
         free = _host_allocator_free_bytes()
+        if free is not None and free < block and _host_tight(block):
+            # Before the low-RAM trim can flush it: a block whose copy finished still reads as in use.
+            _drain_host_events()
+            free = _host_allocator_free_bytes()
         # Fixed cap: refusal is sticky, so check the event queue; per-block re-checks host RAM.
         if free is None or free >= block or (
             GC_PINNED_CAP is not None and GC_PINNED_CAP >= 0 and _host_cache_reuses_block(block)
@@ -560,6 +609,7 @@ def _reserve_pinned_unlocked(nbytes):
             # A cached block taken by another pinned user makes our next request a new one.
             used = max(used, held - _HOST_HELD_BASELINE)
     if GC_PINNED_CAP == _PIN_PER_BLOCK:
+        _trim_idle_pinned(block)
         if not _block_fits_host_ram(block) and not (_empty_host_cache() and _block_fits_host_ram(block)):
             _warn_host_ram_full()
             return False
@@ -612,6 +662,7 @@ def _reserve_pinned_counted(nbytes, block):
     if GC_PINNED_CAP is None:
         GC_PINNED_CAP = _compute_pinned_cap(held)
     if GC_PINNED_CAP == _PIN_PER_BLOCK:
+        _trim_idle_pinned(block, counted = True)
         if not _block_fits_host_ram(block) and not (_empty_host_cache() and _block_fits_host_ram(block)):
             _warn_host_ram_full()
             return False
@@ -630,11 +681,7 @@ def _counted_slow_path_fits(block):
     free = _host_allocator_free_bytes() or 0
     if not (_PINNED_RELEASED or free > 0):
         return False
-    # A tiny pinned allocation processes completed copy events (host_memory_stats does not).
-    try: drain = torch.empty(1, dtype = torch.uint8, device = "cpu", pin_memory = True)
-    except Exception as exception:
-        if not _is_host_alloc_oom(exception): raise
-    else: del drain
+    _drain_host_events()
     held = _host_allocator_held_bytes()
     if held is not None and held + block <= GC_PINNED_CAP: return True
     if not _empty_host_cache(): return False
