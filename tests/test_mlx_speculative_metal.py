@@ -2252,6 +2252,9 @@ def _decoded(lm, prompt, steps, block):
 def test_only_a_speculative_qwen4_batch_runs_narrow_projections_row_by_row(qwen4, monkeypatch):
     from mlx_vlm.models.cache import make_prompt_cache
     from unsloth_zoo.mlx import inference
+    operands = tuple(mx.zeros((1, 1, n), dtype) for n, dtype in ((4, mx.uint32), (1, mx.bfloat16), (1, mx.bfloat16)))
+    assert all(a.shape[0] == 8 for a in inference._verify_row_weight_views(operands, 8, mx.bfloat16))
+    assert inference._verify_row_weight_views(operands, 8, mx.float32) is operands
     (model, ids), rows, kernel = qwen4, [], inference._verify_rows_alone
     lm = model.language_model
     monkeypatch.setattr(inference, "_verify_rows_alone", lambda *a: rows.append(a) or kernel(*a))
@@ -2792,6 +2795,73 @@ def test_resident_ple_lookup_reads_the_stock_rows_on_the_gpu_bit_for_bit(qwen4, 
         assert _bits(table(mx.array(rows)), native[0]) and lookups.call_count == 13 * fits
         raise KeyError
     assert type(table) is language.ShardedEmbedding
+
+
+@pytest.mark.parametrize("fault", [None, "history", "indices", "launch", pytest.param("failed_buffer", marks = pytest.mark.xfail(raises = RuntimeError, strict = True))])
+def test_ple_verify_hash_and_strided_lookup_match_causal_history(qwen4, monkeypatch, fault):
+    from mlx_vlm.models.cache import ArraysCache
+    from mlx_vlm.models.qwen4_exp.language import Qwen4ExpNGramEmbedding
+    from unsloth_zoo.mlx import inference
+
+    model, ids = qwen4
+    ngram = next(m for _, m in model.named_modules() if type(m) is Qwen4ExpNGramEmbedding)
+    raw = inference._ple_hash_rows
+
+    def hash_with_fault(module, block, prefix):
+        if block.shape[1] != 5:
+            return raw(module, block, prefix)
+        if fault in ("launch", "failed_buffer"):
+            raise RuntimeError("invalid launch" if fault == "launch" else inference._FAILED_BUFFER)
+        history, indices = raw(module, block, prefix)
+        if fault == "history":
+            return history + (mx.arange(history.shape[-1]) == history.shape[-1] - 1), indices
+        return history, indices[:, ::-1]
+
+    hash_rows = Mock(side_effect = hash_with_fault)
+    lookup = Mock(wraps = inference._ple_lookup_kernel)
+    monkeypatch.setattr(inference, "_ple_hash_rows", hash_rows)
+    monkeypatch.setattr(inference, "_ple_lookup_kernel", lookup)
+    monkeypatch.setattr(inference, "_PLE_HASH_VERDICTS", {})
+    monkeypatch.setattr(inference, "_PLE_LOOKUP_VERDICTS", {})
+    monkeypatch.setattr(inference._VERIFY_STATE, "serving", True, raising = False)
+    known = mx.full((1, ngram.context_len), 19, mx.int64)
+    cases = ((4, None, False), (8, known, False)) if fault is None else ((4, None, False), (5, None, False), (5, None, True))
+    for width, prefix, reverse in cases:
+        block = mx.array([ids[0][:width]])
+        native, fused = ArraysCache(4), ArraysCache(4)
+        native[3] = fused[3] = prefix
+        if fault is None:
+            block[0, 1] = ngram.eos_token_id
+            for cache in (native, fused):
+                cache.start_speculation(width)
+        block = block[:, ::-1] if reverse else block
+        expected = ngram(block, native)
+        with inference.resident_ple_lookup(model):
+            with inference.resident_ple_lookup(model):
+                assert _bits(ngram(input_ids = block, cache = fused), expected)
+            assert _bits(fused[3], native[3])
+        if fault is None:
+            for cache in (native, fused):
+                cache.commit_speculation([1])
+            assert _bits(fused[3], native[3])
+        assert type(ngram) is Qwen4ExpNGramEmbedding
+    assert [call.args[1].shape[1] for call in hash_rows.call_args_list] == ([4, 8] if fault is None else [4, 5])
+    assert list(inference._PLE_HASH_VERDICTS.values()) == ([True, True] if fault is None else [True, False])
+    if fault is not None:
+        return
+    assert lookup.call_count == 2 * ngram.ngram_heads and all(call.args[1] for call in lookup.call_args_list)
+    table, gpu = ngram.ngram_embedding, inference._ple_lookup
+    rows = (ngram.ngram_heads_offsets + mx.arange(5)[:, None])[None]
+    stock = table(rows)
+    inference._PLE_LOOKUP_VERDICTS.clear()
+    kernel = Mock(side_effect = lambda *args: gpu(*args) + int(args[-1]))
+    monkeypatch.setattr(inference, "_ple_lookup", kernel)
+    with inference.resident_ple_lookup(model):
+        assert _bits(table(rows[:, :1]), stock[:, :1])
+        assert _bits(table(rows), stock)
+        assert _bits(table(rows[:, ::-1]), stock[:, ::-1])
+        assert _bits(table(rows[:, -1:]), stock[:, -1:])
+    assert [call.args[-1] for call in kernel.call_args_list] == [False, True, False]
 
 
 def test_resident_ple_lookup_accepts_the_training_wrapper_in_eval(qwen4, monkeypatch):
@@ -5025,3 +5095,37 @@ def test_fused_gdn_reads_split_windows():
         reference = inference._verify_gdn_block(joined, *args)
         split = inference._verify_gdn_block(window, *args)
         assert all(mx.array_equal(x, y).item() for x, y in zip(reference, split, strict = True))
+
+
+def test_fast_verify_resident_ple_dequantizes_the_selected_shard_rows(qwen4, monkeypatch):
+    from unsloth_zoo.mlx import inference as I
+
+    model, _ = qwen4
+    ngram = next(m for _, m in model.named_modules() if type(m).__name__ == "Qwen4ExpNGramEmbedding")
+    table, start, size = ngram.ngram_embedding, ngram.ngram_heads_offsets, ngram.ngram_heads_vocab_sizes
+    assert start[0].item() == 0
+    shard = table.shards[0]
+    for name in ("scales", "biases"):
+        monkeypatch.setitem(shard, name, mx.where(mx.arange(shard[name].shape[0])[:, None] == 0, -0.0, shard[name]))
+    rows = mx.stack([start, start + size - 1, start + size // 3, start + size // 2])[None]
+    expected = table(rows)
+    monkeypatch.setattr(I, "_PLE_LOOKUP_VERDICTS", {})
+    monkeypatch.setattr(I, "_ple_lookup_decoded", compiled := Mock(wraps = I._ple_lookup_decoded))
+    with I.resident_ple_lookup(model):
+        assert _bits(table(rows), expected) and compiled.call_count == 0
+        monkeypatch.setattr(I._VERIFY_STATE, "lane", True, raising = False)
+        assert _bits(table(rows), expected) and _bits(table(rows[:, ::-1]), expected[:, ::-1])
+        assert compiled.call_count == 2
+
+
+def test_fast_verify_residual_inject_keeps_the_rounded_product_and_pending_inputs(monkeypatch):
+    import mlx_vlm.models.qwen4_exp.language as language
+    from unsloth_zoo.mlx import inference as I
+    branch, hidden, weights = (mx.random.normal(shape, key = mx.random.key(seed)).astype(mx.bfloat16) for seed, shape in enumerate(((1, 4, 32), (1, 4, 128), (1, 4, 4))))
+    monkeypatch.setattr(I, "_qwen4_inject_kernel", fused := Mock(wraps = I._qwen4_inject_kernel))
+    monkeypatch.setattr(I._QWEN4_LAST_INJECT, "slot", None, raising = False)
+    monkeypatch.setattr(I._VERIFY_STATE, "lane", True, raising = False)
+    assert _bits(output := I._qwen4_decode_inject(language._QWEN4_BATCH_INVARIANT_FORWARD, branch, hidden, weights), language._qwen4_inject(branch, hidden, weights)) and fused.call_count == 1
+    assert all(a is b for a, b in zip(I._qwen4_pending_inject(output), (branch, hidden, weights))) and I._resolved_bindings(I._QWEN4_DECODE_CONTRACT, report = False) is not None
+    monkeypatch.setattr(language, "_qwen4_inject", lambda *args: args[1])
+    assert I._resolved_bindings(I._QWEN4_DECODE_CONTRACT, report = False) is None
