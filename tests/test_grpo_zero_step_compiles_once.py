@@ -66,7 +66,7 @@ def _skip(advantages, loss_type, seed):
         "os": rr.os, "torch": torch, "trainer": _trainer(), "_training": True,
         "pixel_values": None, "token_type_ids": None, "mm_token_type_ids": None,
         "_sampler_kl_coef": 0.0, "_need_entropy": False, "_rollout_logps_as_old": False,
-        "_rollout_metrics_on": False, "_collective_forwards": False,
+        "_rollout_metrics_on": False, "_collective_forwards": False, "_rs_retained": False,
         "kwargs": dict(loss_type = loss_type), "advantages": advantages.clone(), "total_rows": ROWS,
         "input_ids": torch.randint(1, 50, (ROWS, COLS + 3), generator = g),
         "attention_mask": torch.ones(ROWS, COLS + 3, dtype = torch.long),
