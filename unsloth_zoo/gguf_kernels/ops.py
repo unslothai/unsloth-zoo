@@ -836,28 +836,17 @@ def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b):
 
 
 _GROUPED_TORCH_MM_FAILED = set()
-# Above the fused row cap: decode fixed expert chunks and run Unsloth's Triton grouped GEMM over each chunk's expert window,
-# the rows found on the device from counts: no counts.tolist() host sync, no per-chunk index upload, no torch._grouped_mm
-# (on sm_120 a bf16 per-expert mm loop that syncs on the offsets). UNSLOTH_GGUF_GROUPED_DEVICE: auto = the archs below,
-# 1 = any CUDA device with tensor-core tl.dot whose Triton grouped GEMM self-checks, 0 = the host-counts chunk loop.
-# Qwen4-35B-A3B expert shapes (E 256), 8 to 1024 rows per expert, device / host-counts time per call: A100 0.43-0.72,
-# L4 0.68-0.97 (A/A 0.89-1.10). sm86 / sm87 are unmeasured; sm90 / sm100 keep torch's native grouped GEMM, below sm80
-# the mm loop (Triton has no MMA there), ROCm the fused kernel.
+# Above the fused row cap: decode fixed expert chunks, one Triton grouped GEMM per chunk window, rows found on the device
+# (no counts.tolist(), no per-chunk upload, no torch._grouped_mm, which is a syncing per-expert mm loop on sm_120).
+# UNSLOTH_GGUF_GROUPED_DEVICE: auto = sm80 / sm89 / sm_12x, 1 = any sm80+ device whose Triton grouped GEMM self-checks,
+# 0 = the host-counts loop. sm86 / sm87 unmeasured; sm90 / sm100 keep torch's native grouped GEMM, ROCm the fused kernel.
 _DEVICE_CHUNK_ARCHS = frozenset(((8, 0), (8, 9)))
 _DEVICE_CHUNKS_FAILED = set()
 _DEVICE_CHUNKS_DEFAULT = {}
 GROUPED_DEVICE_CHUNK_STATS = {"calls": 0, "chunks": 0}
-# Fused row caps while the device-side chunks take the calls above them: they beat the host-counts loop, so the crossover
-# against the fused tile kernel moves, and it differs by layout (the fused kernel is relatively faster on x @ W than on
-# x @ W^T). Per arch: {trans_b: (other 256-value blocks, Q6_K, smaller blocks, 256-value i-quants)}. From fused vs device
-# time per call at Qwen3-30B-A3B and Qwen4-35B-A3B expert shapes (gate_up and down summed), 16 to 1024 rows per expert:
-# A100 x @ W^T crosses at Q4_K 48, Q5_K 40, Q6_K / IQ2_XXS under 16, IQ4_XS 32, Q8_0 56; x @ W at Q4_K / Q5_K 96, Q6_K /
-# IQ2_XXS 32, IQ4_XS 48, Q8_0 56. L4 x @ W^T at Q4_K 112, Q5_K / IQ2_XXS / IQ4_XS 96, Q6_K 80, Q8_0 144; x @ W at Q4_K
-# 384, Q5_K / IQ2_XXS / IQ4_XS 256-384, Q6_K 192, Q8_0 128. RTX 5090 x @ W^T at Q4_K / Q5_K 112, Q6_K 80, Q8_0 112-192,
-# IQ2_XXS 56, IQ4_XS 80-96; x @ W at Q4_K / Q5_K 320, IQ2_XXS / IQ4_XS 256, Q6_K / Q8_0 112. Its x @ W cap for the
-# 256-value blocks stays at the default 224: at 256 rows (batch 4 on Qwen4-35B-A3B) fused saves under 1% of the step,
-# and the device path there has the multi-seed loss parity runs. An arch without an entry (sm121 included, or
-# UNSLOTH_GGUF_GROUPED_MAX_ROWS) keeps the caps above.
+# Fused row caps while the device path takes the calls above them (crossover of fused vs device time per call; the fused
+# kernel is relatively faster on x @ W). {trans_b: (other 256-value blocks, Q6_K, smaller blocks, 256-value i-quants)}.
+# sm120 x @ W 256-value blocks stays at 224 (batch-4 loss parity was measured there). No entry = the caps above.
 _GROUPED_CAP_DEVICE = {
     (8, 0): {True: (40, 8, 48, 16), False: (80, 24, 48, 40)},
     (8, 9): {True: (96, 64, 128, 80), False: (320, 160, 112, 256)},
