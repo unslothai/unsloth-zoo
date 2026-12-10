@@ -1231,7 +1231,6 @@ def test_gpu_unsloth_smart_gradient_checkpointing_engages_bitwise(monkeypatch, c
 
 
 def _sdpa_runs_a_kernel(sa, dtype):
-    """True if SDPA here dispatches an attention kernel saved attention can keep (not the math fallback)."""
     from torch.utils._python_dispatch import TorchDispatchMode
     seen = []
 

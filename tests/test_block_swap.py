@@ -1814,8 +1814,6 @@ def test_auto_depth_peak_with_a_layer_list_passed_directly():
     model = _HeadModel(256, 4, 1 << 12).cuda()
     layers = nn.ModuleList(list(model.model.layers))  # not from find_decoder_layers
     without = BlockSwap(layers, [0], prefetch_depth = "auto", device = "cuda")
-    # No owner found: no output-peak hook on the model. Count relative to that, since handles also
-    # holds the per-layer state_dict hooks.
     assert not model._forward_hooks
     n = len(without.handles)
     without.remove()
