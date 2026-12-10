@@ -131,8 +131,21 @@ def test_without_snapshot_a_late_side_copy_reads_the_write(G):
     assert not torch.equal(base[1], racy[1])
 
 
+@pytest.fixture
+def clean_host_allocator():
+    yield
+    # Pinned blocks this test freed stay counted until their events are processed: hand them back so later tests
+    # that measure the host allocator start clean.
+    import gc
+    torch.cuda.synchronize()
+    gc.collect()
+    empty = getattr(torch._C, "_host_emptyCache", None)
+    if empty is not None:
+        empty()
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason = "needs CUDA streams")
-def test_cuda_side_stream_copy_with_busy_copy_engine(G, monkeypatch):
+def test_cuda_side_stream_copy_with_busy_copy_engine(G, monkeypatch, clean_host_allocator):
     monkeypatch.setattr(G, "PINNED_MEMORY_AVAILABLE", True)
     dev = torch.device("cuda")
     torch.manual_seed(0)
