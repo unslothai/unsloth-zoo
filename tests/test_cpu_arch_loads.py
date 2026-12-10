@@ -81,6 +81,12 @@ def test_adapter_vocab_rows_reads_the_saved_tables(tmp_path):
     assert _adapter_vocab_rows(str(plain)) == 0
     assert _adapter_vocab_rows(str(grown)) == 70
     assert _adapter_vocab_rows(str(lora_embed)) == 72
+    positions = tmp_path / "positions"
+    positions.mkdir()
+    save_file({"base_model.model.transformer.wpe.lora_embedding_A": torch.zeros(4, 128),
+               "base_model.model.transformer.wte.lora_embedding_A": torch.zeros(4, 64)},
+              str(positions / "adapter_model.safetensors"))
+    assert _adapter_vocab_rows(str(positions)) == 64  # a position table's LoRA is not the vocabulary
     assert _adapter_vocab_rows(str(tmp_path / "missing")) is None
     # The model's own table names (Mamba's backbone.embeddings) count too.
     mamba = tmp_path / "mamba"

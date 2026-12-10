@@ -1888,10 +1888,13 @@ def _adapter_vocab_rows(adapter_name, token = None, revision = None, subfolder =
                 if len(shape) != 2:
                     continue
                 name = key.replace(".base_layer.", ".").replace(".token_adapter.", ".").replace(".lora_B.", ".")
-                if name.endswith(_ADAPTER_VOCAB_SUFFIXES + tuple(table_suffixes)):
+                tables = _ADAPTER_VOCAB_SUFFIXES + tuple(table_suffixes)
+                if name.endswith(tables):
                     rows = max(rows, shape[0])
-                elif name.endswith("lora_embedding_A") or ".lora_embedding_A." in name:
-                    rows = max(rows, shape[1])
+                elif ".lora_embedding_A" in name:
+                    # Only a vocabulary table's LoRA: GPT-2's wpe (positions) would read as the vocabulary size.
+                    if (name.split(".lora_embedding_A", 1)[0] + ".weight").endswith(tables):
+                        rows = max(rows, shape[1])
         if trainable_tokens:
             # Added tokens trained as trainable_token_indices deltas: the table must reach the highest index.
             if os.path.isdir(local):
