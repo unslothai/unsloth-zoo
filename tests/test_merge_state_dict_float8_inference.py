@@ -60,3 +60,34 @@ def test_plain_modules_keep_the_plain_state_dict():
     plain = model.state_dict()
     assert list(state) == list(plain)
     assert all(torch.equal(state[k], plain[k]) for k in plain)
+
+
+# The 16-bit merge after load_in_fp8 reads the 16-bit source, never the torchao FP8 copy it trained on.
+import json
+
+
+def test_fp8_artifact_merges_onto_its_recorded_source(tmp_path, capsys):
+    (tmp_path / "config.json").write_text(json.dumps({"quantization_config": {"quant_method": "torchao"}}))
+    (tmp_path / "unsloth_fp8_source.json").write_text(json.dumps({"model_name": "org/model", "revision": None}))
+    assert saving_utils._fp8_artifact_source(str(tmp_path)) == "org/model"
+    assert "org/model" in capsys.readouterr().out
+
+
+def test_fp8_artifact_at_a_pinned_revision_refuses(tmp_path):
+    (tmp_path / "unsloth_fp8_source.json").write_text(json.dumps({"model_name": "org/model", "revision": "v1"}))
+    with pytest.raises(RuntimeError, match = "revision"):
+        saving_utils._fp8_artifact_source(str(tmp_path))
+
+
+def test_unrecorded_torchao_copy_refuses_instead_of_writing_garbage(tmp_path):
+    (tmp_path / "config.json").write_text(json.dumps({"quantization_config": {"quant_method": "torchao"}}))
+    with pytest.raises(RuntimeError, match = "torchao"):
+        saving_utils._fp8_artifact_source(str(tmp_path))
+
+
+@pytest.mark.parametrize("config", [{}, {"quantization_config": {"quant_method": "fp8"}}, None])
+def test_other_checkpoints_and_hub_names_are_unchanged(tmp_path, config):
+    if config is not None:
+        (tmp_path / "config.json").write_text(json.dumps(config))
+    assert saving_utils._fp8_artifact_source(str(tmp_path)) == str(tmp_path)
+    assert saving_utils._fp8_artifact_source("org/model") == "org/model"

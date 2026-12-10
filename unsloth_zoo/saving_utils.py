@@ -5753,6 +5753,45 @@ def _mark_config_float32(config_path):
 pass
 
 
+_FP8_SOURCE_FILE = "unsloth_fp8_source.json"
+
+
+def _fp8_artifact_source(model_name):
+    """load_in_fp8 loads a torchao FP8 copy of a 16-bit checkpoint; a 16-bit merge must read the 16-bit source, which
+    Unsloth records next to the copy. A torchao-quantized local checkpoint without that record cannot be merged: its
+    weights are FP8 tensor subclasses, and reading them as 16-bit weights writes garbage."""
+    name = str(model_name)
+    if not os.path.isdir(name):
+        return model_name
+    record = os.path.join(name, _FP8_SOURCE_FILE)
+    if os.path.isfile(record):
+        with open(record, "r", encoding = "utf-8") as f:
+            source = json.load(f)
+        revision = source.get("revision")
+        if revision is not None:
+            raise RuntimeError(
+                f"Unsloth: this model was loaded with load_in_fp8 from `{source.get('model_name')}` at revision "
+                f"`{revision}`, and a 16-bit merge reads the latest weights only. Nothing was written. Load that "
+                f"revision in 16 bit (load_in_fp8 = False) to merge, or save the LoRA adapter on its own."
+            )
+        print(f"Unsloth: merging onto `{source['model_name']}`, the 16-bit checkpoint load_in_fp8 converted.")
+        return source["model_name"]
+    config = os.path.join(name, "config.json")
+    try:
+        with open(config, "r", encoding = "utf-8") as f:
+            quant = (json.load(f) or {}).get("quantization_config") or {}
+    except Exception:
+        return model_name
+    if str(quant.get("quant_method", "")).lower() == "torchao":
+        raise RuntimeError(
+            f"Unsloth: `{name}` is a torchao quantized copy, and a 16-bit merge cannot read its weights. Nothing was "
+            f"written. If it is an Unsloth load_in_fp8 cache, delete it and load again so the 16-bit source is "
+            f"recorded, or save the LoRA adapter on its own."
+        )
+    return model_name
+pass
+
+
 @torch.inference_mode
 def merge_and_overwrite_lora(
     get_model_name,
@@ -5811,6 +5850,7 @@ def merge_and_overwrite_lora(
             except:
                 model_name = model.config._name_or_path
             pass
+            model_name = _fp8_artifact_source(model_name)
         pass
 
         # `save_method` goes in so an unreachable Hub cannot veto a merge that never
