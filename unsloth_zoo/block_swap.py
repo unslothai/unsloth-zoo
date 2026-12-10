@@ -940,6 +940,7 @@ class _Block:
                     and self.nbytes() <= region and all(r.dtype.itemsize == p.dtype.itemsize for p, r in recast):
                 at = next(iter(bases))
         rewrite = rewrite or bool(recast)
+        old = refs
         if not rewrite and any(r is None for r in refs):
             refs = self._fill_tail(refs, store, next(iter(bases)))
             rewrite = any(r is None for r in refs)
@@ -961,6 +962,12 @@ class _Block:
             base = store.write_region(pieces, self.nbytes(), at = at)
             refs = [mod.DiskRef(store, base + off, p.data.nbytes, tuple(p.shape), p.dtype)
                     for p, off in zip(self.params, self.layout)]
+            if at is not None:
+                # The load-time bytes are gone: a retry after a failed install must read the new ones.
+                for p, r, off in zip(self.params, old, self.layout):
+                    if r is not None:
+                        p._unsloth_disk = mod.DiskRef(store, base + off, p.data.nbytes, tuple(p.shape), p.dtype,
+                                                      placeholder = p.data, region = r.region)
             del hold, pieces
         else:
             base = next(iter(bases))
@@ -985,6 +992,9 @@ class _Block:
             del buf, owner
             r.store.write_region([(data, 0)], data.nbytes, at = r.offset)
             out[k] = mod.DiskRef(r.store, r.offset, data.nbytes, tuple(p.shape), p.dtype, region = r.region)
+            # The bfloat16 bytes are gone: a retry after a failed install must read the new ones.
+            p._unsloth_disk = mod.DiskRef(r.store, r.offset, data.nbytes, tuple(p.shape), p.dtype,
+                                          placeholder = p.data, region = r.region)
         return out
 
     def _fill_tail(self, refs, store, base):

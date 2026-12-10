@@ -541,6 +541,11 @@ def test_load_time_spill_then_float16_pass_trains_like_the_cast_in_ram(monkeypat
         p.requires_grad_("lora_" in name)
     spill = _disk.live_spill()
     size = spill.size if spill is not None else None
+    # An install refused after the recast wrote the new bytes: the retry must read those, not the bfloat16 ones.
+    monkeypatch.setenv("UNSLOTH_OFFLOAD_HOST_LIMIT", "4096")
+    with pytest.raises(Exception):
+        BlockSwap(layers, state.indices, prefetch_depth = 1, placement = "tail")
+    monkeypatch.setenv("UNSLOTH_OFFLOAD_HOST_LIMIT", str(limit))
     sw = BlockSwap(layers, state.indices, prefetch_depth = 1, placement = "tail")
     st = sw.stats()
     assert st["disk_layers"] >= len(state.disk)
@@ -548,9 +553,10 @@ def test_load_time_spill_then_float16_pass_trains_like_the_cast_in_ram(monkeypat
         # Recast where it was spilled: the spill file does not grow by a second copy of the layers.
         assert spill is not None and _disk.live_spill() is spill and spill.size == size, (size, spill and spill.size)
     if inplace == "1":
-        # The float16 linears stay read in place; only the recast conv weights and the norm tails were written.
+        # The float16 linears stay read in place; only the recast conv weights (once) and the norm tails (once per
+        # install attempt) were written.
         assert st["disk_inplace_bytes"] >= len(state.disk) * w * w * 2, st
-        assert st["disk_spill_written"] <= len(state.disk) * 2 * 4096, st
+        assert st["disk_spill_written"] <= len(state.disk) * 3 * 4096, st
     _equal(ref, _train(layers))
     sw.remove()
 
@@ -564,6 +570,9 @@ def test_disk_ref_accepts_a_recast_placeholder_and_refuses_a_rewritten_weight():
     p.data = p.data.as_strided((), (), p.data.storage_offset()).to(torch.float16).expand(p.shape)
     assert _disk.disk_ref(p) is ref and ref.dtype == torch.bfloat16
     # Real data written over the placeholder is still refused: the spill no longer describes the weight.
+    p.data = torch.tensor(2.0, dtype = torch.float16).expand(64, 1, 4)
+    with pytest.raises(RuntimeError, match = "was rewritten"):
+        _disk.disk_ref(p)
     p.data = torch.zeros(64, 1, 4, dtype = torch.float16)
     with pytest.raises(RuntimeError, match = "was rewritten"):
         _disk.disk_ref(p)
