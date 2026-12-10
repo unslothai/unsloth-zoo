@@ -496,8 +496,7 @@ def _projs_lora(projs):
             return "adapter merged into the base weight"
         disabled += bool(getattr(proj, "disable_adapters", False))
     if disabled == len(projs):
-        # Adapters off on every expert (the reference forward of DPO / KTO / GRPO): PEFT's forward is
-        # then exactly base_layer, which is what the grouped path runs with no LoRA.
+        # Every adapter disabled: PEFT's forward is exactly base_layer, which the grouped path runs with no LoRA.
         return None
     if disabled:
         return "adapters disabled"

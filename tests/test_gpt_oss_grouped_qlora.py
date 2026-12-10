@@ -252,7 +252,6 @@ def test_unsupported_lora_keeps_loop(case, monkeypatch):
 
 @needs_grouped_mm
 def test_disabled_adapters_run_grouped_on_the_base(monkeypatch):
-    # The reference forward of DPO / KTO / GRPO disables every adapter: PEFT then runs base_layer alone.
     ex = _lora_wrap(_Experts(True)).train()
     with torch.no_grad():
         for m in list(ex.gate_up_projs) + list(ex.down_projs):
@@ -268,7 +267,7 @@ def test_disabled_adapters_run_grouped_on_the_base(monkeypatch):
     assert ref_calls["forward"] == 0
     assert calls["forward"] == 1 and calls["forward_lora"] == 0
     assert _rel(out, ref_out) < 2e-2
-    assert _rel(with_lora, ref_out) > 5e-2   # the adapter is really applied when enabled
+    assert _rel(with_lora, ref_out) > 5e-2
 
 
 @needs_grouped_mm
@@ -322,7 +321,7 @@ def test_ready_cache_follows_adapter_changes(monkeypatch):
         m.set_adapter("other")
     assert ex._grouped_bnb4bit_ready() is True and ex._unsloth_grouped_lora["gate_up"][0] == "other"
     for m in projs:
-        m.enable_adapters(False)   # every expert disabled: grouped on the base, no LoRA
+        m.enable_adapters(False)
     assert ex._grouped_bnb4bit_ready() is True and ex._unsloth_grouped_lora is None
     for m in projs:
         m.enable_adapters(True)

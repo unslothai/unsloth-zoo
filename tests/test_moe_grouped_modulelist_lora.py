@@ -726,7 +726,7 @@ def test_adapter_disable_enable_merge_unmerge_and_train_eval():
     ok, out = _engages(blk, x)
     assert ok and rel(out, want) < 1e-2
 
-    with model.disable_adapter():                # disabled -> grouped on the base only, no LoRA delta
+    with model.disable_adapter():
         with torch.no_grad():
             want_base = loop(blk, x)[0]
         before = ML.CALLS["grouped"]
@@ -820,7 +820,6 @@ if __name__ == "__main__":
 
 
 def test_disabled_adapters_run_grouped_on_the_base():
-    """A reference forward (every expert's adapters disabled) is the frozen base: grouped, no LoRA."""
     model, blk = build("qwen3", base = "nf4")
     enable(model, blk)
     torch.manual_seed(5)
@@ -835,5 +834,5 @@ def test_disabled_adapters_run_grouped_on_the_base():
             got = blk.forward(x)[0]
         assert ML.CALLS["grouped"] == before + 1 and ML.CALLS["grouped_lora"] == before_lora
     assert rel(got, want) < 1e-2
-    assert rel(with_lora, want) > 1e-2  # the adapter is really applied when enabled
+    assert rel(with_lora, want) > 1e-2
 
