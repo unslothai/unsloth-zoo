@@ -158,6 +158,65 @@ def test_plain_moe_qwen4_reuses_a_settled_check_in_a_later_scope(rows, matches, 
         assert checks == [matches, matches]
 
 
+@pytest.mark.parametrize("rows", [1, 3])
+@pytest.mark.parametrize("change", [None, "replaced", "in_place", "projection", "projection_class", "shared", "training", "contract", "plain_off", "copy"])
+def test_plain_moe_qwen4_keeps_its_plans_across_scopes_until_they_change(change, rows, monkeypatch):
+    import copy as copies
+    block, x = _plain_qwen4(256), mx.random.normal((1, rows, 512)).astype(mx.bfloat16)
+    native = lambda b, x = x: mx.concatenate([b(x[:, i:i + 1]) for i in range(x.shape[1])], axis = 1)
+    routed = lambda b: vars(b).get("_unsloth_moe_routed")
+    run = lambda b, reference: (routed(b).verify if rows > 1 else routed(b).plain)(b, x, lambda: reference) if routed(b) else b(x)
+    scopes = fusion.fused_moe_routed_experts if change == "training" else fusion.inference_scopes   # alone: its own `_training` binding turns it away
+    if change == "shared": block.shared_expert.down_proj.__class__ = type("Sub", (nn.QuantizedLinear,), {})
+    plan_of = lambda b: routed(b) and (routed(b).verify_plans.get(rows) if rows > 1 else routed(b).plain_plan)
+    reference = native(block)
+    with scopes(block):
+        _equal(run(block, reference), reference)
+        first = plan_of(block)
+        assert first is not None and first.verdict is True
+    assert vars(copies.deepcopy(block)).get("_unsloth_moe_routed_kept") is None   # scope state stays with its block
+    built, factory = [], fusion._plain_moe_plan
+    monkeypatch.setattr(fusion, "_plain_moe_plan", lambda *a, **k: built.append(1) or factory(*a, **k))
+    target, common, down = block, block.shared_expert, block.switch_mlp.down_proj
+    old, old_projection = down.weight, common.down_proj
+    if change == "replaced": down.weight = mx.zeros_like(down.weight)
+    elif change == "in_place": down.weight[0] = 0
+    elif change == "projection": common.down_proj = copies.copy(common.down_proj)   # the same arrays, another module
+    elif change == "projection_class": common.down_proj.__class__ = type("Other", (type(common.down_proj),), {})
+    elif change == "shared": type(common.down_proj).__contains__ = lambda self, key: dict.__contains__(self, key)
+    elif change == "training": common.down_proj.train()
+    elif change == "plain_off": monkeypatch.setenv("UNSLOTH_MLX_PLAIN_MOE", "0")
+    elif change == "contract":
+        call = type(block.switch_mlp).__call__
+        monkeypatch.setattr(type(block.switch_mlp), "__call__", lambda self, *a, **kw: call(self, *a, **kw))
+    elif change == "copy": target = copies.copy(block)
+    mx.eval(down.weight)
+    reference, narrow = native(target), rows > 1 and native(target, x[:, 1:])
+    with scopes(target):
+        assert change != "replaced" or not any(t is old for plan in routed(target).plans() for group in plan.weights for t in group)
+        assert change != "projection" or not any(p is old_projection for plan in routed(target).plans() for p in plan.projections)
+        out = run(target, reference)
+        _equal(reference if out is None else out, reference)
+        plan = plan_of(target)
+        assert (plan is first) == (change is None) and (change is not None or built == [])   # kept: nothing built
+        assert (plan is None) == (change in ("training", "contract", "plain_off"))
+        assert plan is None or plan.verdict is True
+        if change is None and rows > 1:   # a new width beside a kept one serves as in a fresh scope
+            _equal(routed(target).verify(target, x[:, 1:], lambda: narrow), narrow)
+            assert routed(target).verify_plans[rows - 1].verdict is True
+    if change == "copy":   # the copy took nothing from the block it was copied from
+        with scopes(block):
+            _equal(run(block, reference), reference)
+            assert plan_of(block) is first
+    assert (vars(block).get("_unsloth_moe_routed_kept") is None) == (change in ("training", "contract", "plain_off"))   # a table without plans is not kept
+    held = sys.getrefcount(weight := block.shared_expert.down_proj.weight)
+    from unsloth_zoo.mlx import repack
+    monkeypatch.setattr(repack, "_target_repackable", lambda model: True)
+    monkeypatch.setattr(fusion, "_lane_coverage", lambda *a: (None, None, [], ()))   # nothing to pack past the release
+    repack.repack_target(block)   # whose ownership checks the kept references would fail
+    assert sys.getrefcount(weight) < held or change in ("training", "contract", "plain_off")
+
+
 def test_plain_moe_qwen4_checks_batched_rows_apart_from_a_settled_verify_width():
     block, x = _plain_qwen4(256), mx.random.normal((3, 1, 512)).astype(mx.bfloat16)
     reference = mx.concatenate([block(x[i:i + 1]) for i in range(3)])

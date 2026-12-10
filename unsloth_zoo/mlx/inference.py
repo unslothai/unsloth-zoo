@@ -417,6 +417,13 @@ def _moe_view_storage(array):
     return view.ctypes.data, view.shape, view.strides
 
 
+def _moe_view_storages(arrays):
+    # One evaluation for every bf16 view: one each would wait on the GPU once per array.
+    views = [array.view(mx.uint16) if array.dtype == mx.bfloat16 else array for array in arrays]
+    mx.eval(views)
+    return [_moe_view_storage(view) for view in views]
+
+
 class _PackedMoEGateUp:
     def __init__(self, module):
         gate, up = module.gate_proj, module.up_proj
@@ -483,7 +490,8 @@ class _PackedMoEGateUp:
             arrays.clear()
 
         self.gate, self.up = ref(self.gate, release), ref(self.up, release)
-        self.views = {name: (ref(gate, release), ref(up, release)) for name, (gate, up) in self.views.items()}
+        # In place: plans kept across scopes bind this table.
+        self.views.update({name: (ref(gate, release), ref(up, release)) for name, (gate, up) in self.views.items()})
 
     def reopen(self, module):
         if self.owner() is not module or not self.arrays:
@@ -494,7 +502,8 @@ class _PackedMoEGateUp:
         views = {name: (g(), u()) for name, (g, u) in self.views.items()}
         if not self._matches_views(gate, up, views) or not self._matches_storage(views):
             return False
-        self.gate, self.up, self.views = gate, up, views
+        self.gate, self.up = gate, up
+        self.views.update(views)
         return True
 
     def project(self, x, indices, sorted_indices, token_rows = None):
@@ -6677,7 +6686,7 @@ def _moe_verifier_matches(verifier, experts = None):
             and _bindings_intact(context[2]))
 
 
-# Plan verdicts by (geometry, width) and device: plans end with their scope, verdicts outlive it.
+# Plan verdicts by (geometry, width) and device: a block's plans are rechecked in each scope, verdicts outlive them.
 _PLAIN_MOE_VERDICTS = {}
 
 
@@ -6746,6 +6755,7 @@ class _PlainMoE:
         self.hidden = self.mlp.down_proj.weight.shape[1]
         self.width = self.mlp.gate_proj.weight.shape[1]
         self.top_k = block.top_k
+        self.stale = False
         slots = self.top_k + 1   # the routed experts, then the shared one
         r_gate, _, r_down, c_gate, _, c_down, shared_gate = self.projections
         is_fast = lambda p, k: k % (_values_per_thread("affine", p.bits) * 32) == 0
@@ -6779,7 +6789,7 @@ class _PlainMoE:
         # Constants and bindings are shared; launch dictionaries and real-input verdicts belong to each width.
         plan = copy.copy(self)
         plan.first, plan.last = dict(self.first), dict(self.last)
-        plan.verdict = None
+        plan.verdict, plan.stale = None, False
         plan.configure_rows(rows)
         return plan
 
@@ -6821,6 +6831,25 @@ class _PlainMoE:
     def share(self, shared):
         self.shared = shared
         shared.add(self.shared_bindings, (*self.classes, self.router_class))
+
+    def current(self, block):
+        mlp, common = getattr(block, "switch_mlp", None), getattr(block, "shared_expert", None)
+        now = (*(getattr(mlp, name, None) for name in ("gate_proj", "up_proj", "down_proj")),
+               *(getattr(common, name, None) for name in ("gate_proj", "up_proj", "down_proj")),
+               getattr(block, "shared_expert_gate", None), getattr(block, "gate", None))
+        held = (*self.projections, self.router)
+        return (block is self.block and all(a is b for a, b in zip(now, held))
+                and all(tuple(map(id, _projection_tensors(p))) == tuple(map(id, w))
+                        for p, w in zip(held, (*self.weights, self.weights_router))))
+
+    def intact(self, block):
+        """Whether a plan kept from an earlier scope passes what its build checked, so serves where a fresh build would."""
+        stock = (nn.QuantizedLinear.__call__, nn.Linear.__call__, *_ONE_ROW_STOCK_CALLS)
+        return (self.current(block) and tuple(map(id, map(type, self.objects))) == self.class_ids
+                and all(cls.__mro__ == mro for cls, mro in (*self.classes, self.router_class))
+                and all(_stock_call(p, self.shape[1]) in stock for p in (*self.projections[3:], self.router))
+                and _bindings_intact(self.bindings) and _bindings_intact(self.shared_bindings)
+                and all(all(map(disjoint, spaces)) or _bindings_intact(bindings) for disjoint, spaces, bindings in self.absent))
 
     def run(self, x):
         x = mx.contiguous(x)
@@ -7015,11 +7044,66 @@ class _RoutedExperts:
         self.verify_context = None
         self.shared = None
         self.walks = None
+        self.storage, self.owner = (), None
+
+    def _plan_tables(self):
+        yield from (self.verify_plans, self.batch_plans)
+        for tables in list(self.plan_sets.values()):
+            yield from tables
+
+    def plans(self):
+        if self.plain_plan is not None:
+            yield self.plain_plan
+        for plans in self._plan_tables():
+            yield from [plan for plan in plans.values() if plan is not None]
+
+    def __deepcopy__(self, memo):
+        return None   # scope state: a deep-copied block builds its own
+
+    def park(self, block):
+        self.owner = ref(block)   # a shallow copy of the block carries this table but not its plans
+        # In-place writes can swap an array's storage under the same Python object, which the bindings cannot see.
+        arrays = {id(t): t for plan in self.plans() for group in (*plan.weights, plan.weights_router) for t in group}
+        self.storage = tuple(zip(arrays.values(), _moe_view_storages(arrays.values())))
+
+    def adopt(self, fresh, block):
+        """Whether this parked table, its plans rechecked, stands in for `fresh` in a new scope."""
+        if (self.owner is None or self.owner() is not block or os.environ.get("UNSLOTH_MLX_PLAIN_MOE", "1") == "0"
+                or self.mlp is not fresh.mlp or self.base is not fresh.base or self.bindings is not fresh.bindings
+                or (self.projection_type, self.activation_type, self.decode_block, self.plain_enabled, self.verify_enabled)
+                != (fresh.projection_type, fresh.activation_type, fresh.decode_block, fresh.plain_enabled, fresh.verify_enabled)
+                or _moe_view_storages([t for t, _ in self.storage]) != [storage for _, storage in self.storage]):
+            return False
+        # Plans off the block's current projections and arrays go now; the rest is rechecked at first use, once every
+        # scope has swapped its classes in. Failed builds are retried, as a fresh scope would.
+        if self.plain_plan is None or not self.plain_plan.current(block):
+            self.plain_plan, self.plain_built = None, False
+        for plans in self._plan_tables():
+            for rows in [rows for rows, plan in plans.items() if plan is None or not plan.current(block)]:
+                del plans[rows]
+        self.plan_sets = {classes: tables for classes, tables in self.plan_sets.items() if any(tables)}
+        for plan in self.plans():
+            plan.stale = True
+        self.verdicts, self.layout = {}, (None, False)
+        self.verify_context = self.shared = None
+        self.storage, self.owner = (), None
+        return True
+
+    def _checked(self, plan, block):
+        if plan.stale:
+            if not plan.intact(block):
+                return None
+            plan.verdict = None   # verdicts are per device, which may differ in this scope
+            plan.share(self.shared or _PlainMoEShared())
+            plan.stale = False
+        return plan
 
     def plain(self, block, x, native):
         if (x.ndim != 3 or x.shape[:2] != (1, 1) or block.training
                 or "_unsloth_speculative_call" in block.__dict__):
             return None
+        if self.plain_plan is not None and self._checked(self.plain_plan, block) is None:
+            self.plain_plan, self.plain_built = None, False
         if not self.plain_built:
             self.plain_built = True
             try:
@@ -7067,10 +7151,12 @@ class _RoutedExperts:
             self.verify_plans, self.batch_plans = self.plan_sets.pop(classes, ({}, {}))
             self.plan_classes = classes
         plans = self.batch_plans if batched else self.verify_plans
+        if plans.get(rows) is not None and self._checked(plans[rows], block) is None:
+            plans.pop(rows, None)
         if rows not in plans:
             try:
                 existing = next((plan for plan in (*self.verify_plans.values(), *self.batch_plans.values())
-                                 if plan is not None), None)
+                                 if plan is not None and not plan.stale), None)
                 # As a fresh build would: Fast Verify's lane kernel may hold this width's projections.
                 stock = (nn.QuantizedLinear.__call__, nn.Linear.__call__, *_ONE_ROW_STOCK_CALLS)
                 if existing is not None and any(_stock_call(p, rows) not in stock
@@ -7574,33 +7660,42 @@ def fused_moe_routed_experts(model, *, _modules = None):
     sigmoid. The kernels run from `fused_moe_router`'s fused call and from `exact_speculative_verify`'s
     verify blocks, so without either scope the blocks stay native. Training and distributed models keep the native experts, and so does
     every model while UNSLOTH_MLX_ROUTED_EXPERTS=0.
+
+    A block keeps its row plans after the outermost scope exits, holding the weights they were built on; the next outermost
+    entry takes them back only where its own contract resolution, bindings and weight storage match, and builds afresh otherwise.
     """
     changed, walks = [], {}   # this scope's binding walks, shared by structurally identical layers
     try:
         with _MOE_ROUTER_LOCK:
             modules = _fusion_modules(model, _modules)
-            if (os.environ.get("UNSLOTH_MLX_ROUTED_EXPERTS", "1") != "0"
-                    and not getattr(model, "_unsloth_mlx_distributed_parallel_mode", None)
-                    and _moe_router_kernel() is not None):
-                for _, module in modules:
-                    # Type before `training`: named_modules() may yield plain stand-ins.
-                    if not isinstance(module, dict) or module.training or "__call__" in module:
-                        continue
-                    if getattr(module, "_unsloth_moe_routed_scopes", 0):
-                        module._unsloth_moe_routed_scopes += 1
-                        changed.append(module)
-                        continue
-                    base = getattr(type(module), "_unsloth_router_native", None) or type(module)
-                    spec = _moe_router_class(base)
-                    if spec is None or spec[1] != _QWEN_ROUTING:
-                        continue
-                    experts = _moe_routed_experts(module)
-                    if experts is None:
-                        continue
-                    experts.walks = walks
-                    module._unsloth_moe_routed = experts
-                    module._unsloth_moe_routed_scopes = 1
+            enabled = (os.environ.get("UNSLOTH_MLX_ROUTED_EXPERTS", "1") != "0"
+                       and not getattr(model, "_unsloth_mlx_distributed_parallel_mode", None)
+                       and _moe_router_kernel() is not None)
+            for _, module in modules:
+                # Type before `training`: named_modules() may yield plain stand-ins.
+                if not isinstance(module, dict):
+                    continue
+                # Taken off every block, served or not, so a kept table holds its weights until the next entry at most.
+                kept = module.__dict__.pop("_unsloth_moe_routed_kept", None)
+                if not enabled or module.training or "__call__" in module:
+                    continue
+                if getattr(module, "_unsloth_moe_routed_scopes", 0):
+                    module._unsloth_moe_routed_scopes += 1
                     changed.append(module)
+                    continue
+                base = getattr(type(module), "_unsloth_router_native", None) or type(module)
+                spec = _moe_router_class(base)
+                if spec is None or spec[1] != _QWEN_ROUTING:
+                    continue
+                experts = _moe_routed_experts(module)
+                if experts is None:
+                    continue
+                if kept is not None and kept.adopt(experts, module):
+                    experts = kept
+                experts.walks = walks
+                module._unsloth_moe_routed = experts
+                module._unsloth_moe_routed_scopes = 1
+                changed.append(module)
         yield model
     finally:
         with _MOE_ROUTER_LOCK:
@@ -7609,8 +7704,22 @@ def fused_moe_routed_experts(model, *, _modules = None):
                 if scopes > 1:
                     module._unsloth_moe_routed_scopes = scopes - 1
                     continue
-                for name in ("_unsloth_moe_routed_scopes", "_unsloth_moe_routed"):
-                    module.__dict__.pop(name, None)
+                module.__dict__.pop("_unsloth_moe_routed_scopes", None)
+                experts = module.__dict__.pop("_unsloth_moe_routed", None)
+                if experts is not None and any(experts.plans()):
+                    experts.walks = experts.verify_context = experts.shared = None
+                    try:
+                        experts.park(module)
+                    except Exception:   # a plan whose arrays cannot be read is never kept
+                        continue
+                    module.__dict__["_unsloth_moe_routed_kept"] = experts
+
+
+def _release_kept_moe_plans(model):
+    with _MOE_ROUTER_LOCK:
+        for _, module in _fusion_modules(model, None):
+            if isinstance(module, dict):
+                module.__dict__.pop("_unsloth_moe_routed_kept", None)
 
 
 # Bodies the NAX small-M routes stand in for: each falls back to exactly this call.
@@ -12899,8 +13008,9 @@ def _exact_forwards(model, forwards, modules):
                                 experts = vars(child).get("_unsloth_moe_routed")
                                 if experts is not None:
                                     experts.shared = shared
-                                    if experts.plain_plan is not None:
-                                        experts.plain_plan.share(shared)
+                                    for plan in experts.plans():
+                                        if not plan.stale:   # kept plans join when rechecked
+                                            plan.share(shared)
                         owners.append(module)
         # The scopes bound a generation: a prefill that raised before its finish leaves no tap request past them.
         with layer_tap_requests():
