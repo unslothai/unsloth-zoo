@@ -267,7 +267,6 @@ def test_an_expanded_view_of_a_larger_storage_is_snapshot(G, evict):
 
 
 def _span_oom_run(G, monkeypatch, evict, failures):
-    # x spans 4097 elements for 2 live ones; a block that branches on the layout must see it on recompute too.
     backing = torch.ones(4097)
     x = backing[::4096].requires_grad_()
     new_empty, requests, emptied, seen = torch.Tensor.new_empty, [], [], []
@@ -303,7 +302,6 @@ def test_a_layout_rebuild_without_room_retries_after_freeing_the_cache(G, monkey
 
 @pytest.mark.parametrize("evict", [False, True])
 def test_a_layout_rebuild_without_room_raises_not_a_dense_layout(G, monkeypatch, evict):
-    # A dense stand-in would pass the shape check and take the contiguous branch: grads [4, 4], not [2, 2].
     off, x, loss, seen, requests, emptied = _span_oom_run(G, monkeypatch, evict, failures = 2)
     with pytest.raises(torch.cuda.OutOfMemoryError):
         loss.backward()

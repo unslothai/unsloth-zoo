@@ -2963,8 +2963,7 @@ class NonReentrantActivationOffloader:
         try:
             buffer = x.new_empty(span)
         except torch.cuda.OutOfMemoryError:
-            # A dense stand-in would change the layout the recompute sees (and a block branching on it would compute
-            # other gradients): release cached blocks and retry once, else raise the OOM.
+            # A dense stand-in would change the layout the recompute sees; a block branching on it computes other grads.
             self.stats["layout_oom"] += 1
             _empty_device_cache(x.device)
             buffer = x.new_empty(span)
