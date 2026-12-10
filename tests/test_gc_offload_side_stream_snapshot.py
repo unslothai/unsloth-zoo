@@ -178,3 +178,17 @@ def test_fresh_source_is_not_snapshot(G):
     for fresh in (True, False):
         assert off._to_pinned(G._OffloadedActivation(x.device, 0), x, 16, fresh = fresh)
     assert seen[0] is x and seen[1] is not x and torch.equal(seen[1], x)
+
+
+def test_a_failed_snapshot_returns_its_pinned_reservation(G, monkeypatch):
+    released = []
+    monkeypatch.setattr(G, "_release_pinned", released.append)
+
+    class Source(torch.Tensor):
+        def clone(self, *args, **kwargs):
+            raise torch.OutOfMemoryError("CUDA out of memory. Tried to allocate 2.00 MiB")
+
+    x = torch.arange(4.0).as_subclass(Source)
+    with pytest.raises(torch.OutOfMemoryError):
+        _offloader(G, inflight = 2)._to_pinned(G._OffloadedActivation(x.device, 0), x, 16)
+    assert released == [16] and G.PINNED_MEMORY_AVAILABLE

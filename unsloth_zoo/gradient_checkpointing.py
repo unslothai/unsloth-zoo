@@ -3034,7 +3034,12 @@ class NonReentrantActivationOffloader:
             # copy. Snapshot x on the compute stream, in stream order like the compute-stream copy. The clone reads
             # x on `compute`, so x's block (maybe from another stream) must not be reused before it.
             self._record_stream(x, compute)
-            x = x.clone()
+            try:
+                x = x.clone()
+            except BaseException:
+                # A device OOM here is the caller's to handle; only the pinned reservation is ours to return.
+                _release_pinned(nbytes)
+                raise
         side.wait_stream(compute)
         try:
             with self._stream_ctx(side):
