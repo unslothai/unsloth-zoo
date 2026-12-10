@@ -1364,6 +1364,7 @@ def patch_gpt_oss_compiler_exports():
     m.Version = Version
     m._IS_TRANSFORMERS_V5 = _IS_TRANSFORMERS_V5
     m._checkpoint_routing = _checkpoint_routing
+    m._bnb4bit_training_out = _bnb4bit_training_out
 TEMPORARY_PATCHES.append(patch_gpt_oss_compiler_exports)
 
 
@@ -1698,7 +1699,7 @@ class GptOssExpertsBnb4bit(nn.Module):
                     batch_size, num_tokens, num_experts, top_k,
                 )
                 if grouped is not None:
-                    return grouped if self.training else grouped.to(hidden_states.dtype)
+                    return _bnb4bit_training_out(grouped, hidden_states) if self.training else grouped.to(hidden_states.dtype)
             except Exception as exc:
                 # Checkpoint early-stop is control flow; an OOM should surface, not retry the loop.
                 from torch.utils import checkpoint as _ckpt
@@ -3252,6 +3253,15 @@ def _try_grouped_bnb4bit(self, hidden_states, router_indices, routing_weights,
         return None  # fall through to the per-expert loop
 
 
+def _bnb4bit_training_out(out, hidden_states):
+    """4-bit experts accumulate in float32. fp16 training keeps that float32 residual stream (overflow); a bf16 stream
+    takes the output back in bf16, as the bf16 and MXFP4 expert paths do, so attention / MLP stay in bf16.
+    UNSLOTH_GPT_OSS_BNB_FP32_RESIDUAL=1 keeps the float32 stream for bf16 too."""
+    if hidden_states.dtype == torch.bfloat16 and os.environ.get("UNSLOTH_GPT_OSS_BNB_FP32_RESIDUAL", "0") != "1":
+        return out.to(torch.bfloat16)
+    return out
+
+
 def torch_native_forward(
     self,
     hidden_states: torch.Tensor,
@@ -3278,7 +3288,7 @@ def torch_native_forward(
             batch_size, num_tokens, num_experts, top_k,
         )
         if grouped is not None:
-            return grouped
+            return _bnb4bit_training_out(grouped, hidden_states)
 
     # Dense eval is experts x tokens (unsloth issue 3411); keep in step with the class-body forward, which the compiled cache emits standalone.
     eval_routed = (
@@ -3343,7 +3353,7 @@ def torch_native_forward(
             
             offset += count
         next_states = next_states.view(batch_size, -1, self.hidden_size)
-        return next_states.to(torch.float32 if self.training else hidden_states.dtype)
+        return _bnb4bit_training_out(next_states, hidden_states) if self.training else next_states.to(hidden_states.dtype)
     elif (
         num_tokens * top_k <= ROUTED_MAX_SLOTS
         and (routed := routed_experts_forward(self, hidden_states, router_indices, routing_weights)) is not None
