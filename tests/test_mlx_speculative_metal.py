@@ -2316,6 +2316,21 @@ def test_batched_qwen4_decode_rows_run_the_plain_moe_bit_for_bit(monkeypatch):
     assert mx.array_equal(mx.concatenate(alone).view(mx.uint16), batched.view(mx.uint16))
 
 
+@pytest.mark.parametrize("width, seqs, tree, trim, simd, scopes, training, outer, mode, raised", [(4, 1, 0, 0, 1, 1, 0, 0, 2, 1), (5, 1, 0, 0, 1, 1, 0, 0, 0, 0), (2, 2, 0, 0, 1, 1, 0, 0, 2, 1), (3, 2, 0, 0, 1, 1, 0, 0, 0, 0), (2, 1, 2, 0, 1, 1, 0, 0, 0, 0), (3, 1, 0, 1, 1, 1, 0, 0, 0, 1), (4, 1, 0, 0, 0, 1, 0, 0, 0, 0),
+                                                                                                     (4, 1, 0, 0, 1, 0, 0, 0, 0, 0), (4, 1, 0, 0, 1, 2, 0, 0, 0, 1), (4, 1, 0, 0, 1, 3, 0, 0, 0, 0), (4, 1, 0, 0, 1, 1, 1, 0, 0, 0), (4, 1, 0, 0, 1, 1, 0, 1000, 0, 1), (4, 1, 0, 0, 1, 1, 0, 0, 1, 1)])
+def test_narrow_fast_verify_rounds_take_larger_command_buffers_on_simd_matrix_gpus(width, seqs, tree, trim, simd, scopes, training, outer, mode, raised):
+    # Fast Verify is asked for and covering, but runs only under the lane scope as installed (scopes 1, 2) at step time, whatever the drafter's flag (set only without it); an adaptive round drafts 8 wide and is trimmed to `width`; mode 0 swaps a cache entry in the verify, 1 raises in it, 2 accepts and fails in the commit.
+    I, S, seen = importlib.import_module("unsloth_zoo.mlx.inference"), importlib.import_module("unsloth_zoo.mlx.speculative"), []
+    limits, plan = lambda: tuple(map(S._mlx_buffer_setting, ("MLX_MAX_OPS_PER_BUFFER", "MLX_MAX_MB_PER_BUFFER"))), S.RoundPlan("round", rows = (S.RowPlan("draft", 7),), trim = True) if trim else S.RoundPlan("round", rows = (S.RowPlan("copy", width - 1),) * seqs, tree = tree)
+    controller, drafter = type("C", (S.DraftController,), {"plan": lambda self, *a: plan, "trim": lambda self, *a: S.RoundPlan("round", rows = (S.RowPlan("draft", width - 1),))})(max_depth = 7), SimpleNamespace(catch_up = lambda *a: None, draft = lambda *a: mx.zeros((1, 7), mx.int32), settle = lambda *a: None, fast_verify = scopes in (0, 3))
+    with patch.object(I, "fast_verify_requested", lambda m: True), patch.object(I, "fast_verify_covers", lambda m: True): engine = S.SpeculativeEngine(SimpleNamespace(training = training, _unsloth_lane_verify_scopes = int(scopes in (1, 3))), controller, drafter); engine.lm._unsloth_lane_verify_scopes = int(scopes in (1, 2))
+    engine.__dict__.update(_cache = [None], _batch_rounds = True, _rows = [SimpleNamespace(uid = i, finished = False, pending = 1, tokens = [1], draft = SimpleNamespace(prefetched = 1), proposer = SimpleNamespace(propose = lambda t, n: [2] * n), emitted = 0, draft_n = 0, draft_n_accepted = 0, logprobs = lambda *a: None, draw = lambda *a: (mx.full((8,), 2), None), take = lambda *a: []) for i in range(seqs)],
+                           _states = lambda **k: [], _extend = lambda p, s: p, _tree_plan = lambda p, s: p, _tree_round = lambda p, s: None, _plain = lambda *a: iter(()), _verify = lambda inputs: seen.append((inputs.size, limits())) or (1 / 0 if mode == 1 else mode == 0 and engine._cache.__setitem__(0, object())) or
+                           (mx.zeros(inputs.shape + (1,)), None, SimpleNamespace(abort = lambda: mode or seen.append(limits()), validate = lambda p: None, commit = lambda p: seen.append(limits()) or 1 / 0)))
+    with patch.object(I, "_simd_matrix_gpu", lambda: simd), mx.config.scoped_update(MLX_MAX_OPS_PER_BUFFER = outer, MLX_MAX_MB_PER_BUFFER = outer) if outer else contextlib.nullcontext(): before = (limits(), pytest.raises(ZeroDivisionError, list, engine.step()) if mode else list(engine.step()), limits())
+    assert before[0] == before[2] and engine._round_budget is None and seen == [(width * seqs, limit := tuple(max(x, 400) for x in before[0]) if raised else before[0]), limit][: 0 if tree else 2 - (mode == 1)]
+
+
 @pytest.mark.parametrize("simd_matrix", [True, False])
 def test_fast_verify_lanes_leave_verify_widths_to_the_plain_moe_plan_on_simd_matrix_gpus(simd_matrix, monkeypatch):
     from unsloth_zoo.mlx import inference, matmul
@@ -2458,6 +2473,35 @@ def test_a_qwen4_verify_block_taped_and_fused_commits_what_stock_commits(qwen4, 
         monkeypatch.setattr(inference, "_verify_gdn_fits", lambda *args: fits.append(args) or fit(*args))
         lm(mx.array([[ids[0][24]]]), cache = _clone(cache))
         assert not fits and verify() and len(fits) == linear
+        # The fast single commit defers each replay with the caller's count; the next block folds it in.
+        next_block = mx.array([ids[0][26:31]])
+        warm, predecessor, _ = verify()
+        predecessor.commit([2])
+        next_logits = lm.speculative_verify_logits(next_block, warm, lambda x: x)[3]
+        folds, fold = [], inference._verify_gdn_folded_block
+        monkeypatch.setattr(inference, "_verify_gdn_folded_block", lambda *args, **kwargs: folds.append(args) or fold(*args, **kwargs))
+        for keep, expected in zip(keeps, native):
+            copied = _clone(cache)
+            deferred = {}
+            retained = mx.array([keep], mx.uint32)
+            with inference._defer_gdn_replay(deferred, retained):
+                hidden, _, tx, logits = inference._verify_with_lazy_replay(lm, block, copied, lambda x: x)
+                assert tx._unsloth_tapes and not any("_unsloth_tapes" in vars(entry) for entry in copied)
+                if keep:
+                    assert tx._unsloth_commit_single(keep)
+                else:
+                    tx.abort()
+            if keep == 2:
+                with inference._defer_gdn_replay(deferred):
+                    _, _, next_tx, folded = inference._verify_with_lazy_replay(lm, next_block, copied, lambda x: x)
+                    assert len(folds) == linear
+                    assert _bits(folded, next_logits)
+                    next_tx.abort()
+            if 0 < keep < width:
+                assert deferred and all(tape[3] is retained for tape in deferred.values())
+            inference._materialize_all_deferred(deferred)
+            assert not deferred and not tx.active
+            assert _same(expected, _state(SimpleNamespace(logits = logits, hidden_states = [hidden]), copied))
 
 
 def test_qwen4_decode_steps_run_gated_delta_on_the_fused_block_bit_for_bit(qwen4, monkeypatch, caplog):

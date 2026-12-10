@@ -8765,19 +8765,42 @@ def _lazy_replay_verifier(verify, body):
     return routed, bindings
 
 
+def _promote_qwen4_tapes(transaction):
+    transaction_cls = getattr(sys.modules.get("mlx_vlm.speculative.cache_state"), "SpeculativeCacheTransaction", None)
+    if type(transaction) is not transaction_cls or not transaction._active or not transaction._entries:
+        return
+    entries, tapes = [], []
+    for entry, generation in transaction._entries:
+        native = getattr(type(entry), "_unsloth_tape_native", None)
+        active, recorded = vars(entry).get("_unsloth_tapes", (None, ()))
+        if (native is None or len(recorded) != 1 or active is None or active is not entry._speculation
+                or active["generation"] != generation):
+            return
+        entries.append((entry, native))
+        tapes.extend(recorded)
+    for entry, native in entries:
+        entry.__class__ = native
+        del entry._unsloth_tapes
+    transaction.__class__ = _taped_transaction_class(type(transaction))
+    transaction._unsloth_tapes = tapes
+
+
 def _verify_with_lazy_replay(model, inputs, cache, sampler):
     verify = model.speculative_verify_logits
-    if not any("_unsloth_pending" in vars(entry) for entry in cache):
-        return verify(inputs, cache, sampler)
-    body = getattr(model, "_speculative_verify", None)
-    bound = getattr(verify, "__self__", None) is model and getattr(body, "__self__", None) is model
-    plan = (_lazy_replay_verifier(getattr(verify, "__func__", None), getattr(body, "__func__", None))
-            if bound else None)
-    if (plan is not None and not model.training and getattr(model, "_unsloth_verify_scopes", 0)
-            and _bindings_intact(plan[1])):
-        # The next fused block consumes the replay inputs instead of its materialized state.
-        return plan[0](model, inputs, cache, sampler)
-    return verify(inputs, cache, sampler)
+    if any("_unsloth_pending" in vars(entry) for entry in cache):
+        body = getattr(model, "_speculative_verify", None)
+        bound = getattr(verify, "__self__", None) is model and getattr(body, "__self__", None) is model
+        plan = (_lazy_replay_verifier(getattr(verify, "__func__", None), getattr(body, "__func__", None))
+                if bound else None)
+        if (plan is not None and not model.training and getattr(model, "_unsloth_verify_scopes", 0)
+                and _bindings_intact(plan[1])):
+            verify = functools.partial(plan[0], model)
+    result = verify(inputs, cache, sampler)
+    # Inside an engine round (it set `deferred`), a lone chain moves its per-cache tapes onto the transaction.
+    if (inputs.shape[0] == 1 and getattr(_VERIFY_STATE, "deferred", None) is not None
+            and getattr(_VERIFY_STATE, "tree", None) is None):
+        _promote_qwen4_tapes(result[2])
+    return result
 
 
 class SpeculativeFamily(NamedTuple):
@@ -9196,13 +9219,16 @@ def _committed_lengths(lengths):
 
 
 @contextmanager
-def _defer_gdn_replay(store):
+def _defer_gdn_replay(store, retained = None):
     outer = getattr(_VERIFY_STATE, "deferred", None)
+    outer_retained = getattr(_VERIFY_STATE, "retained", None)
     _VERIFY_STATE.deferred = store
+    _VERIFY_STATE.retained = retained
     try:
         yield
     finally:
         _VERIFY_STATE.deferred = outer
+        _VERIFY_STATE.retained = outer_retained
 
 
 def _materialize_deferred(cache, store = None):
@@ -9292,36 +9318,42 @@ def _fast_commit_taped_single(transaction, tapes, keep):
         if tape[0] is not entry or tape[1] != 1 or type(entry) is not arrays_cls or entry.batch_size != 1:
             return False
         spec = entry._speculation
-        if spec is None or spec["generation"] != gen or len(entry.cache) != 2 or len(spec["initial_state"]) != 2:
+        if spec is None or spec["generation"] != gen or len(entry.cache) != len(spec["initial_state"]):
             return False
         total = spec["length"]
         if keep > total:
             return False
         records = spec["records"]
-        if len(records) != 2 or 0 not in records or 1 not in records:
+        # Slot 1 is the recurrent state; every other recorded slot is a window, and unrecorded slots must be untouched.
+        st = records.get(1)
+        if st is None or st[0] != "states" or (1 if st[1] is None else st[1].shape[1] + 1) != total:
             return False
-        win, st = records[0], records[1]
-        if win[0] != "window" or st[0] != "states":
+        if any(before is not after and slot not in records
+               for slot, (before, after) in enumerate(zip(spec["initial_state"], entry.cache))):
             return False
-        if win[1].shape[1] - win[2] != total or (1 if st[1] is None else st[1].shape[1] + 1) != total:
+        windows = [(slot, record) for slot, record in records.items() if slot != 1]
+        if any(not 0 <= slot < len(entry.cache) or record[0] != "window" or record[1].shape[1] - record[2] != total
+               for slot, record in windows):
             return False
-        plans.append((entry, spec, total, win, st, tape))
+        plans.append((entry, spec, total, windows, st, tape))
     for cache, read_pos, initial in positions.values():
         adv = read_pos() - initial
         if adv > keep:
             cache.trim(adv - keep)
     store = getattr(_VERIFY_STATE, "deferred", None)
-    retained = mx.array([keep], mx.uint32) if keep > 0 else None
+    retained = getattr(_VERIFY_STATE, "retained", None)
+    if retained is None and keep > 0:
+        retained = mx.array([keep], mx.uint32)
     rows = [keep]
-    for entry, spec, total, (_, source, width), (_, _, final), (_, index, replay, mask, folds, has_final) in plans:
+    for entry, spec, total, windows, (_, _, final), (_, index, replay, mask, folds, has_final) in plans:
         initial_state = spec["initial_state"]
         lp, lpa, vl, vla = spec["initial_metadata"]
+        for slot, (_, source, width) in windows:
+            if keep < total or vl is not None:
+                entry.cache[slot] = mx.contiguous(source[:, keep : keep + width])
         if keep == 0:
-            entry.cache[0] = mx.contiguous(source[:, : width])
             entry.cache[1] = initial_state[1]
         else:
-            if keep < total or vl is not None:
-                entry.cache[0] = mx.contiguous(source[:, keep : keep + width])
             if has_final and keep == total:
                 entry.cache[1] = final
                 if store is not None:
@@ -9348,12 +9380,16 @@ def _fast_commit_taped_single(transaction, tapes, keep):
 
 @functools.cache
 def _taped_transaction_class(base):
+    def commit_single(self, keep):
+        tapes = self.__dict__.get("_unsloth_tapes")
+        if tapes and _fast_commit_taped_single(self, tapes, keep):
+            self.__dict__.pop("_unsloth_tapes")
+            return True
+        return False
+
     def commit(self, lengths):
         lengths = _committed_lengths(lengths)
-        tapes = self.__dict__.get("_unsloth_tapes")
-        if (tapes and isinstance(lengths, list) and len(lengths) == 1
-                and _fast_commit_taped_single(self, tapes, lengths[0])):
-            self.__dict__.pop("_unsloth_tapes", None)
+        if isinstance(lengths, list) and len(lengths) == 1 and commit_single(self, lengths[0]):
             return
         base.commit(self, lengths)
         _replay_tapes(self.__dict__.pop("_unsloth_tapes", ()), lengths)
@@ -9362,7 +9398,7 @@ def _taped_transaction_class(base):
         self.__dict__.pop("_unsloth_tapes", None)
         base.abort(self)
 
-    return type(f"_Taped{base.__name__}", (base,), {"commit": commit, "abort": abort})
+    return type(f"_Taped{base.__name__}", (base,), {"commit": commit, "abort": abort, "_unsloth_commit_single": commit_single})
 
 
 # A forward entered at `__call__` never sees the transaction, so its taped caches replay on their own commit.
@@ -10511,9 +10547,12 @@ def _verify_qmv_rows(native, linears, x):
         weight = source[0]
         if kernel not in launches:
             most, kind = matmul.qmv_rows_plan(rows.shape[0], bits, _verify_nax_gpu())
-            stops = list(itertools.accumulate(matmul.qmv_rows_sizes(rows.shape[0], most)))
-            launches[kernel] = [(part, matmul.qmv_rows_args(part, bits, kind))
-                                for part in (rows[a:b] for a, b in zip([0, *stops], stops))]
+            if rows.shape[0] <= most:
+                launches[kernel] = ((rows, matmul.qmv_rows_args(rows, bits, kind)),)
+            else:
+                stops = list(itertools.accumulate(matmul.qmv_rows_sizes(rows.shape[0], most)))
+                launches[kernel] = [(part, matmul.qmv_rows_args(part, bits, kind))
+                                    for part in (rows[a:b] for a, b in zip([0, *stops], stops))]
         if len(weight) == 1:
             tile, = weight
             weight = tile.reshape(tile.shape[0], -1), None, None
@@ -12610,6 +12649,71 @@ def draft_tree_accept(tree, target):
     return tuple(_draft_tree_kernels()[1](
         inputs = [tree.tokens, tree.parent, target.astype(mx.int32), tree.tokens.size], grid = (1, 1, 1), threadgroup = (1, 1, 1),
         output_shapes = [tree.tokens.shape, (2,)], output_dtypes = [mx.int32, mx.int32]))
+
+
+@functools.cache
+def _draft_chain_accept_kernel():
+    return mx.fast.metal_kernel(
+        name = "unsloth_draft_chain_accept",
+        input_names = ["drafts", "target", "length", "nonce"],
+        output_names = ["retained", "anchor", "echo"],
+        source = """
+            uint n = 0;
+            while (n < length && uint(drafts[n]) == target[n]) ++n;
+            retained[0] = n + 1;
+            anchor[0] = target[n];
+            threadgroup_barrier(mem_flags::mem_device);
+            echo[0] = nonce;
+        """)
+
+
+def _draft_chain_accept(drafts, target, length, nonce = 0):
+    return _draft_chain_accept_kernel()(
+        inputs = [drafts, target, length, mx.array(nonce, mx.uint32)], grid = (1, 1, 1), threadgroup = (1, 1, 1),
+        output_shapes = [(1,), (1,), (1,)], output_dtypes = [mx.uint32, target.dtype, mx.uint32])
+
+
+_DRAFT_CHAIN_VERDICTS = {}
+_DRAFT_CHAIN_OFF = False
+
+
+def _checked_draft_chain_accept(drafts, target, length, score = None, predraft = None):
+    global _DRAFT_CHAIN_OFF
+    if _DRAFT_CHAIN_OFF or mx.default_device() != mx.gpu:
+        return None
+    # MLX binds kernel inputs under eight elements as `constant`, which compiles a separate kernel
+    key = drafts.dtype, target.dtype, drafts.size < 8, target.size < 8
+    first = key not in _DRAFT_CHAIN_VERDICTS
+    if first:
+        mx.eval(drafts, target, *([] if score is None else [score]))
+        chosen = target.tolist()
+        count = next((i for i, (a, b) in enumerate(zip(drafts.tolist()[0][:length], chosen)) if a != b), length)
+    else:
+        mx.async_eval(target, *([] if score is None else [score]))
+    try:
+        nonce = int.from_bytes(os.urandom(4), "little")
+        retained, anchor, echo = _draft_chain_accept(drafts, target, length, nonce)
+        if first:
+            mx.eval(retained, anchor, echo)
+            if not _settled((retained.item(), anchor.item()) == (count + 1, chosen[count])):
+                raise ValueError("accepted prefix or anchor differs from the host result")
+        if predraft is not None:
+            mx.async_eval(retained, anchor)
+            predraft(retained, anchor)
+        if not first:
+            mx.eval(retained, anchor, echo)
+        # MLX can report a failed buffer's outputs as available; a stale echo exposes it and synchronize raises its error
+        if echo.item() != nonce:
+            mx.synchronize()
+            raise ValueError("the acceptance kernel did not complete")
+    except (RuntimeError, ValueError) as error:
+        _unless_failed_buffer(error)
+        _DRAFT_CHAIN_OFF = True
+        logger.warning("the device draft-chain acceptance failed (%s); using host acceptance", error)
+        return None
+    if first:
+        _DRAFT_CHAIN_VERDICTS[key] = True
+    return retained, anchor
 
 
 # mlx-vlm 0.8.0 moved the layer body into `_forward` and skips rotary on `no_rope_layers`.
