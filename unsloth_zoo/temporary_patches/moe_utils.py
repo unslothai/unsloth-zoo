@@ -694,14 +694,17 @@ _GROUPED_MM_FP16_OP = _register_grouped_mm_fp16_op()
 # table (moe_grouped_fp16._generic_family) with 32-row limits until timed. sm75 has no Triton MMA, so only LoRA
 # GEMMs go there (one launch instead of one per expert); a LoRA limit counts rows at rank 16, a wider rank r as r / 16.
 # sm75 LoRA up to 128 rows/expert: -17%/step on OLMoE-1B-7B QLoRA r16 (1024 tokens, T4); 256 a tie (+1.5%).
+# Mid: Triton vs the per-expert loop, timed on A100, L4 and sm120 (gpt-oss-20b, Qwen1.5-MoE, granite).
+# Few: Mixtral and Phi-3.5-MoE tie on A100 above 512 rows, lose on L4 and sm120. sm86/sm121 unmeasured (mid = few).
 _TRITON_GROUPED_MM_AUTO_ROWS = {
-    (8, 0):  {"lora": -1, "many": 2048, "few": 512, "dw": 128, "dw_few": 128},
-    (12, 0): {"lora": -1, "many": 2048, "few": 256, "dw": 256, "dw_few": 64},
-    (12, 1): {"lora": -1, "many": 2048, "few": 256, "dw": 64,  "dw_few": 64},
-    (8, 9):  {"lora": -1, "many": 1024, "few": 32,  "dw": 0,   "dw_few": 0},
-    (8, 6):  {"lora": -1, "many": 32,   "few": 32,  "dw": 0,   "dw_few": 0},
-    (7, 5):  {"lora": 128, "many": 0,    "few": 0,   "dw": 0,   "dw_few": 0},
+    (8, 0):  {"lora": -1, "many": 2048, "mid": 4096, "few": 512, "dw": 128, "dw_few": 128},
+    (12, 0): {"lora": -1, "many": 2048, "mid": 1024, "few": 256, "dw": 256, "dw_few": 64},
+    (12, 1): {"lora": -1, "many": 2048, "mid": 256,  "few": 256, "dw": 64,  "dw_few": 64},
+    (8, 9):  {"lora": -1, "many": 1024, "mid": 2048, "few": 32,  "dw": 0,   "dw_few": 0},
+    (8, 6):  {"lora": -1, "many": 32,   "mid": 32,   "few": 32,  "dw": 0,   "dw_few": 0},
+    (7, 5):  {"lora": 128, "many": 0,   "mid": 0,    "few": 0,   "dw": 0,   "dw_few": 0},
 }
+_TRITON_GROUPED_MM_LARGE_EXPERT = 24 << 20
 # ROCm, keyed by the gcnArch capability torch reports. There torch._grouped_mm is a per-expert mm loop, and on gfx1151
 # ROCm 7.13 / 7.14 it fails the training-shaped probe, so the LoRA GEMMs ran as about 3.8k per-expert mm per step.
 # gfx1151 (Strix Halo) LoRA GEMMs on Triton, Qwen3-30B-A3B layer shape (E 128, top-8), r16, bf16: 1.26x step speed on
@@ -712,7 +715,7 @@ _TRITON_GROUPED_MM_AUTO_ROWS = {
 # ROCm auto also needs a K-major base weight (HF's [E, out, in] stack seen as [E, K, N]): gfx1151 bf16 Triton over the
 # loop was 0.83-2.5x there, 0.11-0.58x on an N-major stack, which a backward dX reads, so the op itself checks too.
 _TRITON_GROUPED_MM_AUTO_ROWS_ROCM = {
-    (11, 5): {"lora": -1, "many": 64, "few": 0, "dw": 0, "dw_few": 0},
+    (11, 5): {"lora": -1, "many": 64, "mid": 0, "few": 0, "dw": 0, "dw_few": 0},
 }
 _TRITON_GROUPED_MM_CAPABILITY = {}
 _TRITON_GROUPED_MM_POLICY = {}
@@ -782,7 +785,11 @@ def _triton_grouped_mm_policy(index, kind, mode, disabled, override, standin = F
 
 
 def _triton_grouped_mm_kind(K, N, E):
-    return "lora" if min(K, N) <= 32 else ("many" if E >= 64 else "few")
+    if min(K, N) <= 32:
+        return "lora"
+    if E >= 64:
+        return "many"
+    return "few" if K * N >= _TRITON_GROUPED_MM_LARGE_EXPERT else "mid"
 
 
 def _rows_within(limit, M, E):

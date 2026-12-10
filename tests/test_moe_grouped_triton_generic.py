@@ -119,14 +119,14 @@ def _calls():
 
 
 
-_KINDS = ("lora", "many", "few", "dw", "dw_few")
+_KINDS = ("lora", "many", "mid", "few", "dw", "dw_few")
 _AUTO = {
-    (8, 0): {"lora": -1, "many": 2048, "few": 512, "dw": 128, "dw_few": 128},
-    (12, 0): {"lora": -1, "many": 2048, "few": 256, "dw": 256, "dw_few": 64},
-    (12, 1): {"lora": -1, "many": 2048, "few": 256, "dw": 64, "dw_few": 64},
-    (8, 9): {"lora": -1, "many": 1024, "few": 32, "dw": 0, "dw_few": 0},
-    (8, 6): {"lora": -1, "many": 32, "few": 32, "dw": 0, "dw_few": 0},
-    (7, 5): {"lora": 128, "many": 0, "few": 0, "dw": 0, "dw_few": 0},
+    (8, 0): {"lora": -1, "many": 2048, "mid": 4096, "few": 512, "dw": 128, "dw_few": 128},
+    (12, 0): {"lora": -1, "many": 2048, "mid": 1024, "few": 256, "dw": 256, "dw_few": 64},
+    (12, 1): {"lora": -1, "many": 2048, "mid": 256, "few": 256, "dw": 64, "dw_few": 64},
+    (8, 9): {"lora": -1, "many": 1024, "mid": 2048, "few": 32, "dw": 0, "dw_few": 0},
+    (8, 6): {"lora": -1, "many": 32, "mid": 32, "few": 32, "dw": 0, "dw_few": 0},
+    (7, 5): {"lora": 128, "many": 0, "mid": 0, "few": 0, "dw": 0, "dw_few": 0},
 }
 
 
@@ -160,8 +160,16 @@ def test_gate_kind():
     assert MU._triton_grouped_mm_kind(16, 1536, 128) == "lora"     # LoRA B
     assert MU._triton_grouped_mm_kind(2048, 1536, 128) == "many"   # Qwen3 gate_up
     assert MU._triton_grouped_mm_kind(2048, 1536, 64) == "many"
-    assert MU._triton_grouped_mm_kind(4096, 28672, 8) == "few"     # Mixtral
-    assert MU._triton_grouped_mm_kind(2880, 5760, 32) == "few"     # gpt-oss
+    assert MU._triton_grouped_mm_kind(4096, 28672, 8) == "few"
+    assert MU._triton_grouped_mm_kind(5120, 16384, 16) == "few"
+    assert MU._triton_grouped_mm_kind(14336, 4096, 8) == "few"
+    assert MU._triton_grouped_mm_kind(4096, 12800, 16) == "few"
+    assert MU._triton_grouped_mm_kind(6400, 4096, 16) == "few"
+    assert MU._triton_grouped_mm_kind(4096, 6144, 32) == "few"     # exactly 24 << 20
+    assert MU._triton_grouped_mm_kind(4096, 6143, 32) == "mid"
+    assert MU._triton_grouped_mm_kind(1536, 1024, 40) == "mid"
+    assert MU._triton_grouped_mm_kind(2880, 5760, 32) == "mid"
+    assert MU._triton_grouped_mm_kind(2048, 2816, 60) == "mid"
     assert MU._triton_grouped_mm_kind(64, 2048, 128) == "many"     # LoRA r=64: base limits
 
 
@@ -229,17 +237,21 @@ def test_gate_rows_threshold_and_operands(monkeypatch):
         pytest.skip("no custom_op / Triton")
     index = torch.cuda.current_device()
     _mock_cap((8, 0), index)
-    E, K, N = 4, 40, 48                                          # "few" (< 64 experts, both dims > 32)
+    E, K, N = 4, 40, 48                                          # "mid": min(K, N) > 32 (not LoRA), E < 64 (not many)
     w = torch.empty(E, N, K, device = "cuda", dtype = torch.bfloat16).transpose(-2, -1)
     at = lambda m, dtype = torch.bfloat16, weight = w: MU._triton_grouped_mm_wanted(
         torch.empty(m, weight.shape[1], device = "cuda", dtype = dtype), weight)
-    assert at(512 * E) and not at(512 * E + 1)
+    assert at(4096 * E) and not at(4096 * E + 1)
+    # stride-0 expand: one 6144 x 4096 slice backs all E experts.
+    big = torch.empty(1, 6144, 4096, device = "cuda", dtype = torch.bfloat16).expand(E, 6144, 4096).transpose(-2, -1)
+    assert at(512 * E, weight = big) and not at(512 * E + 1, weight = big)
     many = torch.empty(64, 40, 48, device = "cuda", dtype = torch.bfloat16)
     assert at(2048 * 64, weight = many) and not at(2048 * 64 + 1, weight = many)
     lora = torch.empty(E, 40, 16, device = "cuda", dtype = torch.bfloat16)
     assert at(100000 * E, weight = lora)                          # LoRA class: no row limit
     _mock_cap((8, 9), index)
-    assert at(32 * E) and not at(32 * E + 1)                     # "few"
+    assert at(2048 * E) and not at(2048 * E + 1)
+    assert at(32 * E, weight = big) and not at(32 * E + 1, weight = big)
     assert at(1024 * 64, weight = many) and not at(1024 * 64 + 1, weight = many)
     assert at(100000 * E, weight = lora)
     _mock_cap((8, 6), index)                                      # unmeasured: sm89's former 32-row limits
@@ -302,9 +314,9 @@ def test_t4_lora_on_triton_at_training_rows(monkeypatch):
 
 def test_t4_policy_table_raises_only_lora():
     table = MU._TRITON_GROUPED_MM_AUTO_ROWS
-    assert table[(7, 5)] == {"lora": 128, "many": 0, "few": 0, "dw": 0, "dw_few": 0}
-    assert table[(8, 0)] == {"lora": -1, "many": 2048, "few": 512, "dw": 128, "dw_few": 128}
-    assert table[(8, 9)] == {"lora": -1, "many": 1024, "few": 32, "dw": 0, "dw_few": 0}
+    assert table[(7, 5)] == {"lora": 128, "many": 0, "mid": 0, "few": 0, "dw": 0, "dw_few": 0}
+    assert table[(8, 0)] == {"lora": -1, "many": 2048, "mid": 4096, "few": 512, "dw": 128, "dw_few": 128}
+    assert table[(8, 9)] == {"lora": -1, "many": 1024, "mid": 2048, "few": 32, "dw": 0, "dw_few": 0}
 
 
 
@@ -768,7 +780,7 @@ def test_gate_lora_rank_scaling(monkeypatch):
     dev = torch.device("cuda", 0)
     limits = {}
     monkeypatch.setattr(MU, "_triton_grouped_mm_max_rows", lambda index, kind = "lora": limits[kind])
-    limits.update(lora = 64, many = 0, few = 0)
+    limits.update(lora = 64, many = 0, mid = 0, few = 0)
     E = 8
     assert MU._triton_grouped_mm_rows_ok(dev, 64 * E, E, 2048, 16)
     assert not MU._triton_grouped_mm_rows_ok(dev, 64 * E + 1, E, 2048, 16)
@@ -799,7 +811,7 @@ def test_lora_pad_checks_both_gemms(monkeypatch):
 
 @pytest.mark.parametrize("platform", ["linux", "win32"])
 @pytest.mark.parametrize("cap", [(11, 5), (9, 4), (11, 0), (12, 0)])
-@pytest.mark.parametrize("kind", ["lora", "many", "few", "dw", "dw_few"])
+@pytest.mark.parametrize("kind", ["lora", "many", "mid", "few", "dw", "dw_few"])
 def test_gate_table_rocm(monkeypatch, platform, cap, kind):
     """ROCm: auto routes only gfx1151 (11, 5) LoRA and many-expert base GEMMs (<= 64 rows/expert) on Linux to Triton;
     forcing it on works on any arch and OS, and UNSLOTH_MOE_GROUPED_TRITON=0 / UNSLOTH_DISABLE_MOE_TRITON=1 keep every
