@@ -266,23 +266,49 @@ def test_an_expanded_view_of_a_larger_storage_is_snapshot(G, evict):
     assert torch.equal(x.grad, torch.full((4,), 4.)), x.grad
 
 
-def test_a_layout_rebuild_without_room_falls_back_to_dense(G, monkeypatch):
+def _span_oom_run(G, monkeypatch, evict, failures):
+    # x spans 4097 elements for 2 live ones; a block that branches on the layout must see it on recompute too.
     backing = torch.ones(4097)
     x = backing[::4096].requires_grad_()
-    new_empty, requests = torch.Tensor.new_empty, []
+    new_empty, requests, emptied, seen = torch.Tensor.new_empty, [], [], []
 
     def limited(t, size, *args, **kwargs):
-        requests.append(size)
         if size == 4097:
-            raise torch.cuda.OutOfMemoryError("CUDA out of memory. Tried to allocate 16.00 KiB")
+            requests.append(size)
+            if len(requests) <= failures:
+                raise torch.cuda.OutOfMemoryError("CUDA out of memory. Tried to allocate 16.00 KiB")
         return new_empty(t, size, *args, **kwargs)
 
+    def block(t):
+        seen.append((t.is_contiguous(), t.stride()))
+        return (t * (2 if t.is_contiguous() else 1)).square()
+
     off = _offloader(G)
-    out = _checkpoint(off, torch.square, x)
+    loss = _checkpoint(off, block, x).sum()
+    if evict:
+        loss = loss + _checkpoint(off, torch.square, torch.ones(4, requires_grad = True)).sum()
+    monkeypatch.setattr(G, "_empty_device_cache", lambda device: emptied.append(device), raising = False)
     monkeypatch.setattr(torch.Tensor, "new_empty", limited)
-    out.sum().backward()
-    assert requests == [4097] and off.stats["layout_oom"] == 1, (requests, off.stats)
-    assert torch.equal(x.grad, torch.full((2,), 2.))
+    return off, x, loss, seen, requests, emptied
+
+
+@pytest.mark.parametrize("evict", [False, True])
+def test_a_layout_rebuild_without_room_retries_after_freeing_the_cache(G, monkeypatch, evict):
+    off, x, loss, seen, requests, emptied = _span_oom_run(G, monkeypatch, evict, failures = 1)
+    loss.backward()
+    assert requests == [4097, 4097] and len(emptied) == 1 and off.stats["layout_oom"] == 1, (requests, off.stats)
+    assert seen[0] == seen[1] == (False, (4096,)), seen
+    assert torch.equal(x.grad, torch.full((2,), 2.)), x.grad
+
+
+@pytest.mark.parametrize("evict", [False, True])
+def test_a_layout_rebuild_without_room_raises_not_a_dense_layout(G, monkeypatch, evict):
+    # A dense stand-in would pass the shape check and take the contiguous branch: grads [4, 4], not [2, 2].
+    off, x, loss, seen, requests, emptied = _span_oom_run(G, monkeypatch, evict, failures = 2)
+    with pytest.raises(torch.cuda.OutOfMemoryError):
+        loss.backward()
+    assert requests == [4097, 4097] and len(emptied) == 1, (requests, emptied)
+    assert len(seen) == 1 and x.grad is None, (seen, x.grad)
 
 
 def test_an_in_order_copy_after_a_failed_snapshot_is_waited_on(G, monkeypatch):
