@@ -1921,6 +1921,9 @@ class BlockSwap:
             self._decoders = {}
             _end_host_session()
             raise
+        finally:
+            # Drop the saved decoders: when compression ended up off, their GPU buffers are free for the slot pool.
+            decoders0 = None
 
         def fit_with(extra):
             # The host check above with `extra` bytes of scratch on top (late bound: sizes follow the disk plan).
