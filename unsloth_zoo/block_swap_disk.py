@@ -469,6 +469,12 @@ def disk_ref(p):
     if data.data_ptr() == ref.placeholder.data_ptr() and tuple(data.shape) == ref.shape and data.dtype == ref.dtype \
             and all(st == 0 for st in data.stride()):
         return ref
+    # The placeholder itself cast to another float dtype (the float16 pass of a load on a GPU without bfloat16 recasts
+    # storage-free stand-ins in place): still a placeholder, so the spilled bytes still hold the weight. BlockSwap
+    # converts them to the new dtype when it takes the layer over.
+    if tuple(data.shape) == ref.shape and data.dtype != ref.dtype and data.is_floating_point() \
+            and ref.dtype.is_floating_point and data.numel() > 1 and all(st == 0 for st in data.stride()):
+        return ref
     raise RuntimeError(
         f"Unsloth: a weight offload_layers spilled to disk at load ({ref.dtype} {list(ref.shape)}) was rewritten "
         f"before training started (now {data.dtype} {list(data.shape)}); load without offload_layers, or with "

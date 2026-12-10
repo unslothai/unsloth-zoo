@@ -469,3 +469,96 @@ def test_default_spills_where_the_disk_has_room_and_reads_in_place_when_it_is_sh
     _disk._SPILL[:] = []
     with pytest.raises(ValueError, match = "more disk"):
         BlockSwap(copy.deepcopy(base), 9, prefetch_depth = 1, placement = "tail")
+
+
+class _ConvLayer(nn.Module):
+    """A float16 linear plus a bfloat16 [w, 1, 4] depthwise-conv-like weight (a hybrid model's short conv) that the
+    float16 pass of a load on a GPU without bfloat16 casts after the load-time spill."""
+
+    def __init__(self, w):
+        super().__init__()
+        self.base = nn.Linear(w, w, bias = False, dtype = torch.float16)
+        self.conv = nn.Parameter(torch.randn(w, 1, 4, dtype = torch.bfloat16) * 0.5, requires_grad = False)
+        self.norm = nn.Parameter(torch.rand(w, dtype = torch.bfloat16) + 0.5, requires_grad = False)
+        self.lora_A = nn.Linear(w, 8, bias = False, dtype = torch.float32)
+        self.lora_B = nn.Linear(8, w, bias = False, dtype = torch.float32)
+        nn.init.normal_(self.lora_B.weight, std = 0.02)
+
+    def forward(self, x):
+        dtype = self.base.weight.dtype
+        h = (x.to(self.norm.dtype) * self.norm * self.conv.sum((1, 2))).to(dtype)
+        lora = self.lora_B(self.lora_A(x.float())).to(dtype)
+        return x + torch.tanh(self.base(h) + lora).to(x.dtype)
+
+
+def _float16_pass(layers):
+    """What patch_model_and_tokenizer does to a float16 load's leftover bfloat16 parameters (patching_utils._cast_data):
+    a storage-free stand-in is recast as a new expanded scalar, anything else converted."""
+    for p in layers.parameters():
+        if p.dtype != torch.bfloat16:
+            continue
+        if p.dim() > 0 and p.numel() > 1 and not any(p.stride()):
+            p.data = p.data.as_strided((), (), p.data.storage_offset()).to(torch.float16).expand(p.shape)
+        else:
+            p.data = p.data.to(torch.float16)
+
+
+@_cuda
+@pytest.mark.parametrize("inplace", ["0", "1"])
+def test_load_time_spill_then_float16_pass_trains_like_the_cast_in_ram(monkeypatch, tmp_path, inplace):
+    """A load on a GPU without bfloat16 casts the leftover bfloat16 weights to float16 after offload_layers spilled
+    some layers at load. Those weights are placeholders by then: BlockSwap must serve the spilled bytes in the new
+    dtype (not refuse the load), and on a region read in place only the recast weights go to the spill file."""
+    monkeypatch.setenv("UNSLOTH_OFFLOAD_DISK_COMPRESS", "0")
+    torch.manual_seed(0)
+    w = 256
+    base = nn.ModuleList([_ConvLayer(w) for _ in range(10)]).to("cuda")
+    for name, p in base.named_parameters():
+        p.requires_grad_("lora_" in name)
+    want = copy.deepcopy(base)
+    _float16_pass(want)
+    ref = _train(want)
+    folder = str(tmp_path / "ck")
+    _checkpoint(base, folder)
+    limit, per = _limit_for(base, 2)
+    monkeypatch.setenv("UNSLOTH_OFFLOAD_DISK_INPLACE", inplace)
+    layers = copy.deepcopy(base)
+    for p in layers.parameters():
+        p.requires_grad_(False)
+    state = _mod._HostLoad(9, "tail")
+    state.layers, state.indices = layers, _mod.swap_indices(len(layers), 9, "tail")
+    state.model_ref = (lambda m: (lambda: m))(_Named(layers, folder))
+    monkeypatch.setenv("UNSLOTH_OFFLOAD_HOST_LIMIT", str(limit))
+    for i in state.indices:
+        state.evict(i)
+    assert state.disk
+    for i in state.disk:
+        assert getattr(layers[i].conv, "_unsloth_disk", None) is not None
+    _float16_pass(layers)
+    for i in state.disk:
+        assert layers[i].conv.dtype == torch.float16 and _disk.disk_ref(layers[i].conv) is not None
+    for name, p in layers.named_parameters():
+        p.requires_grad_("lora_" in name)
+    sw = BlockSwap(layers, state.indices, prefetch_depth = 1, placement = "tail")
+    st = sw.stats()
+    assert st["disk_layers"] >= len(state.disk)
+    if inplace == "1":
+        # The float16 linears stay read in place; only the recast conv weights and the norm tails were written.
+        assert st["disk_inplace_bytes"] >= len(state.disk) * w * w * 2, st
+        assert st["disk_spill_written"] <= len(state.disk) * 2 * 4096, st
+    _equal(ref, _train(layers))
+    sw.remove()
+
+
+@_linux
+def test_disk_ref_accepts_a_recast_placeholder_and_refuses_a_rewritten_weight():
+    p = nn.Parameter(torch.randn(64, 1, 4, dtype = torch.bfloat16), requires_grad = False)
+    _disk.spill_params([p], [0], p.data.nbytes, need_bytes = p.data.nbytes)
+    ref = p._unsloth_disk
+    assert _disk.disk_ref(p) is ref
+    p.data = p.data.as_strided((), (), p.data.storage_offset()).to(torch.float16).expand(p.shape)
+    assert _disk.disk_ref(p) is ref and ref.dtype == torch.bfloat16
+    # Real data written over the placeholder is still refused: the spill no longer describes the weight.
+    p.data = torch.zeros(64, 1, 4, dtype = torch.float16)
+    with pytest.raises(RuntimeError, match = "was rewritten"):
+        _disk.disk_ref(p)
