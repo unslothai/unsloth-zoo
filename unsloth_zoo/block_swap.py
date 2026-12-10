@@ -245,9 +245,21 @@ def _pow2_ceil(n):
     return 1 << max(0, (int(n) - 1).bit_length())
 
 
+# Hosts in [8, 24) GiB (a standard Colab VM has 12.7) also keep room for what training adds after the load: the
+# trainer and dataset, torch.compile's host heap and the pinned gradient-checkpoint offload pool. Measured on
+# Qwen4-35B-A3B GGUF on a standard Colab T4 at about 2.6 GiB; without it host RAM fell under 1 GiB and the run froze
+# in page cache thrash. Hosts of 24 GiB and more keep the reserve they had (it already covers this).
+_SMALL_HOST_MIN_BYTES = 8 << 30
+_SMALL_HOST_MAX_BYTES = 24 << 30
+_SMALL_HOST_HEADROOM = 5 << 29
+
+
 def _host_reserve(total):
     # max(4 GiB, 15%), but never more than a quarter of a small host or container (a 2 GiB one keeps 0.5 GiB).
-    return max(min(_PIN_RESERVE_MIN_BYTES, total // 4), int(total * _PIN_RESERVE_FRACTION))
+    reserve = max(min(_PIN_RESERVE_MIN_BYTES, total // 4), int(total * _PIN_RESERVE_FRACTION))
+    if _SMALL_HOST_MIN_BYTES <= total < _SMALL_HOST_MAX_BYTES:
+        reserve += _SMALL_HOST_HEADROOM
+    return reserve
 
 
 def _host_free():
