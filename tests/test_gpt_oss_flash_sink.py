@@ -35,6 +35,10 @@ def _cuda_sm8x():
     )
 
 
+def _VARLEN_OK():
+    return _fs()._VARLEN_LSE_PACKED
+
+
 def test_padding_layout_cpu():
     fs = _fs()
     ones = torch.ones(2, 8, dtype = torch.long)
@@ -186,10 +190,6 @@ def test_padding_mask_on_another_device(monkeypatch):
     assert got is not None and got.device == q.device
     torch.testing.assert_close(got, want)
     got.float().sum().backward()
-
-
-def _VARLEN_OK():
-    return _fs()._VARLEN_LSE_PACKED
 
 
 def _graph_check(packed):
