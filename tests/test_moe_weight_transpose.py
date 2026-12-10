@@ -159,6 +159,7 @@ def test_make_fx_records_the_torch_copy(monkeypatch):
     _reset()
 
 
+@pytest.mark.skipif(not hasattr(torch.jit, "trace"), reason = "torch 2.16 removed torch.jit.trace")
 def test_jit_trace_records_the_torch_copy(monkeypatch):
     calls = _spy_launch(monkeypatch)
     traced = torch.jit.trace(mwt.transpose_expert_bank, (torch.randn(2, 3, 5),), check_trace = False)

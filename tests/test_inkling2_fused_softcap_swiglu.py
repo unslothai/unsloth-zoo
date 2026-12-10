@@ -475,6 +475,7 @@ def test_grad_mode_wrapped_cache_delegate_is_declined(tmp_path, monkeypatch):
     assert moe_utils._inkling2_softcap_caps(experts) is None
 
 
+@pytest.mark.skipif(not hasattr(torch.jit, "trace"), reason = "torch 2.16 removed torch.jit.trace")
 def test_jit_tracing_keeps_the_eager_activation(monkeypatch):
     patch_inkling2_moe_experts()
     experts = _experts(True)
