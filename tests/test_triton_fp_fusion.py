@@ -68,6 +68,7 @@ _DELIBERATE_FALSE = {
     "gpt_oss_decode_fused.py:_rope_decode_kernel",
     # Mirrors gguf_kernels/reference.py op for op and is checked against it bitwise.
     "gguf_kernels/ops.py:_tk.dequantize_kernel",
+    # dequantize_kernel over a window of experts: the same _tile3 decode, so the same reason.
     "gguf_kernels/ops.py:_tk.dequantize_experts_kernel",
 }
 
