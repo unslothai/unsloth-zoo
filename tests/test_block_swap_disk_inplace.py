@@ -539,9 +539,14 @@ def test_load_time_spill_then_float16_pass_trains_like_the_cast_in_ram(monkeypat
         assert layers[i].conv.dtype == torch.float16 and _disk.disk_ref(layers[i].conv) is not None
     for name, p in layers.named_parameters():
         p.requires_grad_("lora_" in name)
+    spill = _disk.live_spill()
+    size = spill.size if spill is not None else None
     sw = BlockSwap(layers, state.indices, prefetch_depth = 1, placement = "tail")
     st = sw.stats()
     assert st["disk_layers"] >= len(state.disk)
+    if inplace == "0":
+        # Recast where it was spilled: the spill file does not grow by a second copy of the layers.
+        assert spill is not None and _disk.live_spill() is spill and spill.size == size, (size, spill and spill.size)
     if inplace == "1":
         # The float16 linears stay read in place; only the recast conv weights and the norm tails were written.
         assert st["disk_inplace_bytes"] >= len(state.disk) * w * w * 2, st

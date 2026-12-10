@@ -929,7 +929,17 @@ class _Block:
         refs = self._recast_refs(refs)
         bases = {r.offset - off for r, off in zip(refs, self.layout) if r is not None}
         rewrite = any(r is not None and r.store is not store for r in refs) or len(bases) != 1 \
-            or next(iter(bases)) % mod.ALIGN or any(r is not None and r.dtype != p.dtype for p, r in zip(self.params, refs))
+            or next(iter(bases)) % mod.ALIGN
+        at = None
+        recast = [(p, r) for p, r in zip(self.params, refs) if r is not None and r.dtype != p.dtype]
+        if recast and not rewrite:
+            region = min((r.region for r in refs if r is not None and r.region is not None), default = None)
+            # Same layout and the region it was spilled in holds it: rewritten where it is, not appended (the disk
+            # was sized for one copy).
+            if not isinstance(store, getattr(mod, "CheckpointRegion", ())) and region is not None \
+                    and self.nbytes() <= region and all(r.dtype.itemsize == p.dtype.itemsize for p, r in recast):
+                at = next(iter(bases))
+        rewrite = rewrite or bool(recast)
         if not rewrite and any(r is None for r in refs):
             refs = self._fill_tail(refs, store, next(iter(bases)))
             rewrite = any(r is None for r in refs)
@@ -948,7 +958,7 @@ class _Block:
                     piece = piece.to(p.dtype)
                     hold.append(piece)
                 pieces.append((piece, off))
-            base = store.write_region(pieces, self.nbytes())
+            base = store.write_region(pieces, self.nbytes(), at = at)
             refs = [mod.DiskRef(store, base + off, p.data.nbytes, tuple(p.shape), p.dtype)
                     for p, off in zip(self.params, self.layout)]
             del hold, pieces
