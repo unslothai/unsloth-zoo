@@ -802,8 +802,7 @@ def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b):
                 raise
             _DEVICE_CHUNKS_FAILED.add(_device_index(x.device))
             _warn_fallback("grouped GEMM over device-side chunks", err)
-        # Retry via the default caps (fused, else host-counts loop), after the handler frees the failed window's decode;
-        # `del out` frees this call's output before the retry allocates, so recovery peaks at one output, not two.
+        # Retry after the handler frees the failed window's decode; `del out` first so recovery peaks at one output, not two.
         del out
         return _grouped_impl(x, packed_in, ggml_type, shape, counts, trans_b)
     if _no_host_sync(x.device):

@@ -87,7 +87,7 @@ def _oracle(x, w, counts, transpose_b):
 
 
 def _count_completed(monkeypatch, seen, record = lambda a: 1):
-    """Count _grouped_device_chunks calls that returned: a swallowed launch error must not count as engagement."""
+    """A launch error the caller swallows must not count as engagement."""
     real = gguf_ops._grouped_device_chunks
 
     def counted(*a, **k):

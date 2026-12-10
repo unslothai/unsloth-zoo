@@ -918,7 +918,6 @@ def triton_grouped_available(device) -> bool:
         return False
     key = device.index
     if key is None:
-        # Unindexed torch.device("cuda") is the current device: key and probe that one, not the first cached verdict.
         key = torch.cuda.current_device()
         device = torch.device("cuda", key)
     ok = _GENERIC_SELF_CHECKED.get(key)
