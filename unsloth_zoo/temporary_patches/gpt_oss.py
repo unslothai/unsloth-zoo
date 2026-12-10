@@ -3254,7 +3254,7 @@ def _try_grouped_bnb4bit(self, hidden_states, router_indices, routing_weights,
 
 
 def _bnb4bit_training_out(out, hidden_states):
-    """bf16 streams return bf16 so attention/MLP stay bf16; fp16 keeps float32 to avoid overflow."""
+    """bf16 streams return bf16 unless UNSLOTH_GPT_OSS_BNB_FP32_RESIDUAL=1; fp16 keeps float32 to avoid overflow."""
     if hidden_states.dtype == torch.bfloat16 and os.environ.get("UNSLOTH_GPT_OSS_BNB_FP32_RESIDUAL", "0") != "1":
         return out.to(torch.bfloat16)
     return out
