@@ -216,6 +216,8 @@ def _graph_check(packed):
 @pytest.mark.skipif(not _cuda_sm8x(), reason = "torch's flash kernel needs CUDA sm80+")
 @pytest.mark.parametrize("packed", [False, True])
 def test_one_graph_under_compile(packed):
+    if packed and not _VARLEN_OK():
+        pytest.skip("packed flash sink needs the torch 2.7+ varlen logsumexp layout")
     # Fresh process, so nothing is compiled or cached beforehand.
     import os, subprocess, sys
 
