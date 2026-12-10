@@ -14,10 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""CPU backend loads across architectures: an adapter reload keeps the base vocabulary, TRL's warnings_issued
-exists, Gemma 4's clippable linears take LoRA, and a composite config with no causal LM class (Inkling 2) loads its
-text model."""
-
 import pytest
 import torch
 
@@ -45,8 +41,7 @@ def _tiny_llama(vocab = 64):
 
 
 def test_reloaded_lora_keeps_a_base_table_smaller_than_its_tokenizer(monkeypatch, tmp_path):
-    """No tokens were added (the adapter saved no embedding), so the reload must not grow the table to the
-    tokenizer's size: that appended random lm_head rows and changed every loss."""
+    """No tokens were added, so don't grow the table to the tokenizer's size: that appends random lm_head rows."""
     import transformers
     from peft import LoraConfig, PeftModel, get_peft_model
     from unsloth_zoo.cpu.loader import FastCPUModel
@@ -90,8 +85,6 @@ def test_adapter_vocab_rows_reads_the_saved_tables(tmp_path):
 
 
 def test_cpu_models_carry_trl_warnings_issued(monkeypatch, tmp_path):
-    """transformers >= 5.1 dropped PreTrainedModel.warnings_issued; TRL's DPO / KTO / ORPO / CPO / GRPO __init__
-    still writes model.warnings_issued["estimate_tokens"]."""
     import transformers
     from unsloth_zoo.cpu.loader import FastCPUModel
     _tiny_llama().save_pretrained(tmp_path / "base")
@@ -144,8 +137,7 @@ print("PROBE " + json.dumps(out))
 
 
 def test_gemma4_clippable_linear_takes_lora_on_its_inner_linear():
-    """Run in a fresh interpreter: the CPU backend never imports the GPU temporary patches, but this suite's conftest
-    imports unsloth, whose GPU init installs the same redirect and would hide the CPU gap."""
+    """Fresh interpreter: conftest's unsloth import installs the GPU redirect, which would hide the CPU gap."""
     import json
     import os
     import subprocess
@@ -169,7 +161,7 @@ def test_gemma4_clippable_linear_takes_lora_on_its_inner_linear():
 def _tiny_inkling2_loop(path):
     configuration = pytest.importorskip("transformers.models.inkling2_loop.configuration_inkling2_loop")
     from transformers import AutoModelForImageTextToText
-    # Two layers sit before the default loop (layers 6-18), so the loop stays off.
+    # The loop covers layers 6-18; with two layers it stays off.
     text = dict(hidden_size = 64, num_hidden_layers = 2, layer_types = ["hybrid_sliding", "hybrid"],
                 num_attention_heads = 4, num_key_value_heads = 2, head_dim = 16, swa_head_dim = 16,
                 swa_num_attention_heads = 4, swa_num_key_value_heads = 2, moe_intermediate_size = 32,
@@ -193,7 +185,7 @@ def test_composite_config_without_a_causal_lm_class_loads_its_text_model(monkeyp
     monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda *a, **k: _StubTokenizer(256))
     model, _ = FastCPUModel.from_pretrained(str(tmp_path / "ink"), load_in_4bit = False, dtype = torch.float32)
     assert type(model).__name__ == "Inkling2LoopForCausalLM"
-    # The text model took the checkpoint's weights (a missed key would load random and only warn).
+    # Missed keys only warn (random weights): the logits must match the full model.
     full = transformers.AutoModelForImageTextToText.from_pretrained(tmp_path / "ink", dtype = torch.float32)
     ids = torch.tensor([[1, 5, 9, 13]])
     with torch.no_grad():

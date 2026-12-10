@@ -1534,11 +1534,10 @@ class FastCPUModel:
                 model.enable_input_require_grads()
             embeddings = model.get_input_embeddings()
             if embeddings is not None:
-                # Tokens added during finetuning: the saved embed_tokens / lm_head are that size. Sized from the
-                # adapter itself, as on GPU: a base whose table is smaller than its tokenizer (no tokens added) keeps it.
+                # Size from the adapter, as on GPU, not the tokenizer: a base table smaller than its tokenizer is kept.
                 rows = _adapter_vocab_rows(adapter_name, token = token, revision = adapter_revision, **adapter_kwargs)
                 if rows is None:
-                    rows = len(tokenizer)  # unreadable adapter (.bin or no access): the tokenizer's size, as before
+                    rows = len(tokenizer)
                 if rows > embeddings.num_embeddings:
                     model.resize_token_embeddings(rows)
             _install_wrapped_linear_lora(model)
@@ -1719,7 +1718,7 @@ class FastCPUModel:
         from .sampling import install as _install_fast_multinomial
         _install_fast_multinomial()
         if not isinstance(getattr(model, "warnings_issued", None), dict):
-            # transformers >= 5.1 dropped it; TRL's DPO / KTO / ORPO / CPO / GRPO __init__ still writes into it.
+            # transformers >= 5.1 dropped it, but TRL's trainers still write to it.
             model.warnings_issued = {}
         model.for_training = types.MethodType(lambda self, *a, **k: FastCPUModel.for_training(self, *a, **k), model)
         model.for_inference = types.MethodType(lambda self: FastCPUModel.for_inference(self), model)
@@ -1744,8 +1743,7 @@ def _with_fused_projections(target_modules, leaf_names):
 
 
 def _install_wrapped_linear_lora(model):
-    """Gemma 4's Gemma4ClippableLinear wraps an nn.Linear PEFT cannot target: LoRA goes on its inner .linear, as the
-    GPU path's temporary patch does (same marker, so neither installs twice). Only for a model that has one."""
+    """LoRA on the inner .linear of Gemma4ClippableLinear (PEFT cannot target it); shares the GPU patch's marker."""
     if not any(type(m).__name__ == "Gemma4ClippableLinear" for m in model.modules()):
         return
     from peft.tuners.lora.model import LoraModel
@@ -1766,8 +1764,7 @@ def _install_wrapped_linear_lora(model):
 
 
 def _portable_wrapped_linear_targets(peft_model):
-    """Saved target_modules name the inner .linear of each Gemma4ClippableLinear, so plain PEFT (which would pick the
-    unsupported wrapper) reloads the adapter: a fullmatch regex of exactly the wrapped modules, as the GPU save does."""
+    """Regex of the LoRA-wrapped modules as target_modules, so plain PEFT (not the Gemma4 wrapper) can reload it."""
     import re
     if not hasattr(peft_model, "get_base_model") or not isinstance(getattr(peft_model, "peft_config", None), dict):
         return
@@ -1793,8 +1790,7 @@ def _portable_wrapped_linear_targets(peft_model):
 
 
 def _causal_lm_from_pretrained(model_name, load_kwargs, kwargs):
-    """AutoModelForCausalLM.from_pretrained; a composite (vision-language) config transformers maps only through its
-    text config (Inkling 2) loads that text model, as transformers itself does for Qwen3.5 / Qwen4."""
+    """Configs with no causal LM class (Inkling 2) load their text model, as transformers does for Qwen3.5/Qwen4."""
     from transformers import AutoConfig, AutoModelForCausalLM
     try:
         return AutoModelForCausalLM.from_pretrained(model_name, **load_kwargs, **kwargs)
@@ -1848,8 +1844,7 @@ _ADAPTER_VOCAB_SUFFIXES = (
 
 
 def _adapter_vocab_rows(adapter_name, token = None, revision = None, subfolder = None, **hub_kwargs):
-    """Vocabulary rows the saved adapter's embedding / lm_head tensors need (0 when it saved none), read from the
-    safetensors header without loading weights; None when that file cannot be read."""
+    """Vocab rows the adapter's embedding/lm_head tensors need, from the safetensors header; None if unreadable."""
     try:
         from safetensors import safe_open
         local = os.path.join(adapter_name, subfolder or "")
