@@ -109,7 +109,8 @@ model = LlamaForCausalLM(LlamaConfig(vocab_size = 64, hidden_size = 32, intermed
 attn = model.model.layers[0].self_attn
 attn.q_proj = Gemma4ClippableLinear(SimpleNamespace(use_clipped_linears = True), 32, 32)
 try:
-    peft_model = FastCPUModel.get_peft_model(model, r = 4, target_modules = ["q_proj", "v_proj"])
+    peft_model = FastCPUModel.get_peft_model(model, r = 4, target_modules = ["q_proj", "v_proj"],
+                                             rank_pattern = {"q_proj": 8}, layers_to_transform = [0])
     ids = torch.tensor([[1, 2, 3, 4]])
     peft_model(input_ids = ids, labels = ids).loss.backward()
     out = {"ok": True, "lora": [n for n, _ in peft_model.named_parameters() if "lora_A" in n]}
@@ -130,6 +131,7 @@ try:
     with torch.no_grad():
         out["plain_peft_max_diff"] = (reloaded(input_ids = ids).logits - expected).abs().max().item()
     out["plain_peft_lora"] = [n for n, _ in reloaded.named_parameters() if "lora_A" in n]
+    out["q_rank"] = [p.shape[0] for n, p in reloaded.named_parameters() if "q_proj.linear.lora_A" in n]
 except Exception as error:
     out = {"ok": False, "error": f"{type(error).__name__}: {error}"[:400]}
 print("PROBE " + json.dumps(out))
@@ -156,6 +158,7 @@ def test_gemma4_clippable_linear_takes_lora_on_its_inner_linear():
     assert any("v_proj.lora_A" in n for n in out["lora"]), out
     assert sorted(out["plain_peft_lora"]) == sorted(out["lora"]), out
     assert out["plain_peft_max_diff"] < 1e-5, out
+    assert out["q_rank"] == [8], out  # rank_pattern follows the redirect into the saved config
 
 
 def _tiny_inkling2_loop(path):

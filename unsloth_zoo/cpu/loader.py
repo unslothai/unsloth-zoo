@@ -1787,6 +1787,20 @@ def _portable_wrapped_linear_targets(peft_model):
         if {n for n in all_names if re.fullmatch(regex, n)} != set(wrapped):
             regex = "(?:" + "|".join(re.escape(n) for n in sorted(wrapped)) + ")"
         config.target_modules = regex
+        # Rank / alpha keys fullmatch the inner .linear on reload, so each one matching a wrapper gets a .linear twin.
+        inner = [n[: -len(".linear")] for n in wrapped if n.endswith(".linear")]
+        for field in ("rank_pattern", "alpha_pattern"):
+            patterns = getattr(config, field, None)
+            if isinstance(patterns, dict) and patterns:
+                out = dict(patterns)
+                for key, value in patterns.items():
+                    twin = f"(?:{key})\\.linear"
+                    if twin not in out and any(re.match(rf"(.*\.)?({key})$", n) for n in inner):
+                        out[twin] = value
+                setattr(config, field, out)
+        # PEFT rejects layer selectors beside a str target; the regex already names only those layers.
+        config.layers_to_transform = None
+        config.layers_pattern = None
 
 
 def _causal_lm_from_pretrained(model_name, load_kwargs, kwargs):
