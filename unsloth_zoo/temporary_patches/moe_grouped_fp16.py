@@ -917,6 +917,9 @@ def triton_grouped_available(device) -> bool:
     ):
         return False
     key = device.index
+    if key is None:
+        key = torch.cuda.current_device()
+        device = torch.device("cuda", key)
     ok = _GENERIC_SELF_CHECKED.get(key)
     if ok is None and _old_triton_blackwell(device):
         # Triton < 3.3 aborts the process (an assert, not an exception) lowering tl.dot on sm_100 / sm_120, so the

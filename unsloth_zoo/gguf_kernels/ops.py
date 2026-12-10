@@ -802,9 +802,9 @@ def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b):
                 raise
             _DEVICE_CHUNKS_FAILED.add(_device_index(x.device))
             _warn_fallback("grouped GEMM over device-side chunks", err)
-            # With the device path latched off, route this call as the default caps would (fused where their cap
-            # allows, else the host-counts loop), not straight to the host loop.
-            return _grouped_impl(x, packed_in, ggml_type, shape, counts, trans_b)
+        # Retry after the handler frees the failed window's decode; `del out` first so recovery peaks at one output, not two.
+        del out
+        return _grouped_impl(x, packed_in, ggml_type, shape, counts, trans_b)
     if _no_host_sync(x.device):
         # Inside a CUDA graph capture (or a decode step planned for one) the expert bounds stay on the device.
         ends = torch.cumsum(counts.to(torch.int64), 0)
