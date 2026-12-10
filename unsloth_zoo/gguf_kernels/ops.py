@@ -774,8 +774,12 @@ def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b):
     fused = _fused_ok(x, ggml_type) and x.dtype != torch.float32
     if fused and _fma_dot(x.device):
         fused = _no_host_sync(x.device)
-    elif fused and M > _grouped_row_cap(x.device, ggml_type) * E and not _no_host_sync(x.device):
-        fused = False
+    elif fused and not _no_host_sync(x.device):
+        cap = _grouped_row_cap(x.device, ggml_type)
+        device_cap = _device_chunk_row_cap(x.device, ggml_type)
+        if device_cap is not None and min(cap, device_cap) * E < M <= max(cap, device_cap) * E and _device_chunks_ok(x):
+            cap = device_cap
+        fused = M <= cap * E
     if fused:
         try:
             with torch.cuda.device(x.device):
@@ -843,6 +847,27 @@ _DEVICE_CHUNK_ARCHS = frozenset(((8, 0), (8, 9)))
 _DEVICE_CHUNKS_FAILED = set()
 _DEVICE_CHUNKS_DEFAULT = {}
 GROUPED_DEVICE_CHUNK_STATS = {"calls": 0, "chunks": 0}
+# Fused row caps (other 256-value blocks, Q6_K, smaller blocks, 256-value i-quants) while the device-side chunks take the
+# calls above them: they beat the host-counts loop, so the crossover against the fused tile kernel moves. Training-weighted
+# (2 x fwd + dX) crossovers at Qwen3-30B-A3B and Qwen4-35B-A3B expert shapes, 16 to 256 rows per expert: A100 Q4_K 48-56,
+# Q5_K 40-48, Q8_0 56, IQ4_XS 24-40, IQ2_XXS and Q6_K under 16; L4 Q4_K / Q5_K / IQ4_XS / IQ2_XXS 96-112, Q6_K 80-96,
+# Q8_0 128, IQ4_XS / IQ2_XXS (i-quant class) 96-112. An arch without an entry (or UNSLOTH_GGUF_GROUPED_MAX_ROWS) keeps the caps above.
+_GROUPED_CAP_DEVICE = {(8, 0): (48, 8, 48, 24), (8, 9): (112, 80, 128, 96)}
+_I_QUANTS_256 = frozenset((T.IQ1_S, T.IQ1_M, T.IQ2_XXS, T.IQ2_XS, T.IQ2_S, T.IQ3_XXS, T.IQ3_S, T.IQ4_XS))
+_DEVICE_CHUNK_ROW_CAPS = {}
+
+
+def _device_chunk_row_cap(device, ggml_type):
+    if _GROUPED_MAX_ROWS_ENV or is_rocm_torch():
+        return None
+    key = (device.index or 0, ggml_type)
+    if key not in _DEVICE_CHUNK_ROW_CAPS:
+        caps = _GROUPED_CAP_DEVICE.get(tuple(torch.cuda.get_device_capability(key[0])))
+        if caps is not None:
+            caps = (caps[1] if ggml_type == T.Q6_K else caps[3] if ggml_type in _I_QUANTS_256 else
+                    caps[0] if GGML_BLOCK[ggml_type][0] >= 256 else caps[2])
+        _DEVICE_CHUNK_ROW_CAPS[key] = caps
+    return _DEVICE_CHUNK_ROW_CAPS[key]
 
 
 def _device_chunks_ok(x):

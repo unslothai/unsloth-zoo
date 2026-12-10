@@ -183,3 +183,49 @@ def test_oom_is_not_swallowed(fresh, monkeypatch):
     with pytest.raises(torch.OutOfMemoryError):
         gguf_grouped_mm(x, packed, T.Q4_K, shape, counts)
     assert 0 not in gguf_ops._DEVICE_CHUNKS_FAILED
+
+
+@pytest.mark.parametrize("cap, want", [((8, 0), (48, 8, 48, 24)), ((8, 9), (112, 80, 128, 96)), ((8, 6), None), ((12, 0), None),
+                                       ((9, 0), None), ((7, 5), None)])
+def test_device_chunk_row_caps(cap, want, monkeypatch):
+    monkeypatch.setattr(gguf_ops, "_DEVICE_CHUNK_ROW_CAPS", {})
+    monkeypatch.setattr(gguf_ops, "_GROUPED_MAX_ROWS_ENV", None)
+    monkeypatch.setattr(gguf_ops, "is_rocm_torch", lambda *a: False)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda index = None: cap)
+    types = (T.Q4_K, T.Q2_K, T.Q6_K, T.Q8_0, T.Q5_1, T.IQ4_NL, T.IQ2_XXS, T.IQ4_XS, T.IQ1_M)
+    got = [gguf_ops._device_chunk_row_cap(torch.device("cuda", 0), t) for t in types]
+    assert got == ([None] * 9 if want is None else [want[0], want[0], want[1], want[2], want[2], want[2], want[3], want[3], want[3]])
+    # UNSLOTH_GGUF_GROUPED_MAX_ROWS and ROCm keep their own caps.
+    monkeypatch.setattr(gguf_ops, "_DEVICE_CHUNK_ROW_CAPS", {})
+    monkeypatch.setattr(gguf_ops, "_GROUPED_MAX_ROWS_ENV", "512")
+    assert gguf_ops._device_chunk_row_cap(torch.device("cuda", 0), T.Q4_K) is None
+    monkeypatch.setattr(gguf_ops, "_GROUPED_MAX_ROWS_ENV", None)
+    monkeypatch.setattr(gguf_ops, "is_rocm_torch", lambda *a: True)
+    assert gguf_ops._device_chunk_row_cap(torch.device("cuda", 0), T.Q4_K) is None
+
+
+@cuda
+@pytest.mark.parametrize("cap, device_cap", [(6, 2), (2, 6)], ids = ["device_cap_lower", "device_cap_higher"])
+def test_device_chunk_row_cap_routing(cap, device_cap, fresh, monkeypatch):
+    if not gguf_ops._fused_ok(torch.empty(1, device = "cuda", dtype = torch.bfloat16), T.Q4_K) or gguf_ops._fma_dot(torch.device("cuda")):
+        pytest.skip(reason = "no fused tile kernel cutoff on this device")
+    monkeypatch.setenv("UNSLOTH_GGUF_GROUPED_DEVICE", "1")
+    if not gguf_ops._device_chunks_ok(torch.empty(1, device = "cuda", dtype = torch.bfloat16)):
+        pytest.skip(reason = "device-side chunks unavailable here")
+    monkeypatch.setattr(gguf_ops, "_grouped_row_cap", lambda device, ggml_type: cap)
+    monkeypatch.setattr(gguf_ops, "_device_chunk_row_cap", lambda device, ggml_type: device_cap)
+    paths = []
+    real_mm, real_dev = gguf_ops._mm_launch, gguf_ops._grouped_device_chunks
+    monkeypatch.setattr(gguf_ops, "_mm_launch", lambda *a, **k: paths.append("fused") or real_mm(*a, **k))
+    monkeypatch.setattr(gguf_ops, "_grouped_device_chunks", lambda *a, **k: paths.append("device") or real_dev(*a, **k))
+    E, N, K = 4, 64, 256
+    packed = random_packed(T.Q4_K, E * N, K, seed = 5, special = False).reshape(E, N, -1).cuda()
+    counts = torch.tensor([4, 3, 5, 4], dtype = torch.int32, device = "cuda")
+    x = (torch.randn(16, K, device = "cuda") * 0.1).bfloat16()
+    # 4 rows per expert, between the two caps: the device cap decides while the device path is on, the fused cap when off.
+    gguf_grouped_mm(x, packed, T.Q4_K, (E, N, K), counts, transpose_b = True)
+    assert paths == (["device"] if device_cap < cap else ["fused"])
+    paths.clear()
+    monkeypatch.setenv("UNSLOTH_GGUF_GROUPED_DEVICE", "0")
+    gguf_grouped_mm(x, packed, T.Q4_K, (E, N, K), counts, transpose_b = True)
+    assert paths == (["fused"] if cap > 4 else [])
