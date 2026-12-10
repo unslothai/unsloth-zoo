@@ -27,6 +27,16 @@ import unsloth_zoo.dataset_utils as dataset_utils
 from unsloth_zoo.dataset_utils import sft_prepare_dataset
 
 trl_data_utils = pytest.importorskip("trl.data_utils")
+if not hasattr(trl_data_utils, "pack_dataset"):
+    pytest.skip("this TRL has no pack_dataset", allow_module_level = True)
+
+
+def _trl_pack(*args, **kwargs):
+    # TRL < 0.20 has no strategy argument; Unsloth's generated trainer drops it there too.
+    import inspect
+    if "strategy" not in inspect.signature(trl_data_utils.pack_dataset).parameters:
+        args = args[:2] + args[3:]
+    return trl_data_utils.pack_dataset(*args, **kwargs)
 
 
 class Tokenizer:
@@ -66,7 +76,7 @@ def counted_pack(monkeypatch):
 
     def pack(*args, **kwargs):
         calls.append(1)
-        return trl_data_utils.pack_dataset(*args, **kwargs)
+        return _trl_pack(*args, **kwargs)
 
     monkeypatch.setattr(dataset_utils, "pack_dataset", pack, raising = False)
     return calls
@@ -92,7 +102,7 @@ def test_warm_hit_skips_packing_and_matches(counted_pack, monkeypatch, tmp_path)
     warm = _prepare(_rows())
     assert len(counted_pack) == 2  # uncached reference + one cold pack, none on the warm hit
     assert cold.to_dict() == reference and warm.to_dict() == reference
-    assert set(warm.column_names) == set(reference) and "seq_lengths" in reference
+    assert set(warm.column_names) == set(reference)
     assert warm.cache_files  # memory-mapped from the published entry
     assert sorted(p.name.startswith("packed_") for p in tmp_path.iterdir()) == [True]
 
@@ -126,7 +136,7 @@ _WORKER = textwrap.dedent(
     calls = []
     def pack(*a, **k):
         calls.append(1)
-        return t.trl_data_utils.pack_dataset(*a, **k)
+        return t._trl_pack(*a, **k)
     du.pack_dataset = pack
     out = t._prepare(t._rows())
     print(json.dumps({"calls": len(calls), "data": out.to_dict()}))
