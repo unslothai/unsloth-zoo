@@ -1814,11 +1814,15 @@ def test_auto_depth_peak_with_a_layer_list_passed_directly():
     model = _HeadModel(256, 4, 1 << 12).cuda()
     layers = nn.ModuleList(list(model.model.layers))  # not from find_decoder_layers
     without = BlockSwap(layers, [0], prefetch_depth = "auto", device = "cuda")
-    assert len(without.handles) == 3
+    # No owner found: no output-peak hook on the model. Count relative to that, since handles also
+    # holds the per-layer state_dict hooks.
+    assert not model._forward_hooks
+    n = len(without.handles)
     without.remove()
     sw = BlockSwap(layers, [0], prefetch_depth = "auto", device = "cuda", model = model)
-    assert len(sw.handles) == 4
+    assert len(model._forward_hooks) == 1 and len(sw.handles) == n + 1
     sw.remove()
+    assert not model._forward_hooks
 
 
 def test_host_load_embedding_check_counts_the_other_tables_to_come(monkeypatch):

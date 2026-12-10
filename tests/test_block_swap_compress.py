@@ -611,6 +611,8 @@ def test_compression_without_triton_stays_raw_and_exact(monkeypatch):
 
 def test_compressed_swap_under_torch_compile_adds_no_graph_breaks(monkeypatch):
     _require_compression()
+    if not torch.cuda.is_bf16_supported(including_emulation = False):
+        pytest.skip("Inductor does not compile bf16 without native bf16 (e.g. T4)")
     import torch._dynamo as dynamo
     from torch._dynamo.utils import counters
 

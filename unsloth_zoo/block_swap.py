@@ -3012,14 +3012,16 @@ class BlockSwap:
                 if use_placeholders:
                     left.add(id(b.empties[idx]))
                     return b.empties[idx]
-                if host is None:
-                    host = b.host_views()
-                if not packed:
-                    return _own_storage(host[idx])
-                value = own.get(idx)
-                if value is None:
-                    value = own[idx] = _packed_value(p, _own_storage(host[idx]))
-                return value
+                # state_dict() under inference_mode must still hand back normal tensors (from_numpy, .cpu()).
+                with _no_inference_mode():
+                    if host is None:
+                        host = b.host_views()
+                    if not packed:
+                        return _own_storage(host[idx])
+                    value = own.get(idx)
+                    if value is None:
+                        value = own[idx] = _packed_value(p, _own_storage(host[idx]))
+                    return value
 
             for name, p in module.named_parameters(remove_duplicate = False):
                 idx = b.index.get(id(p))

@@ -24,6 +24,14 @@ def gc_module(monkeypatch):
     monkeypatch.setattr(gc_module, "_PINNED_CACHED", {}, raising = False)
     monkeypatch.setattr(gc_module, "_PINNED_LIVE", {}, raising = False)
     monkeypatch.setattr(gc_module, "_HOST_HELD_BASELINE", None, raising = False)
+    # The simulated path: on torch 2.14+ CUDA the import sets pinned_max_round_threshold_mb, which
+    # would route these through the counted path; host_alloc_conf turns the knobs back on.
+    monkeypatch.setattr(gc_module, "_HOST_ALLOC_KNOBS", False, raising = False)
+    monkeypatch.setattr(gc_module, "_PINNED_RELEASED", 0, raising = False)
+    # Faked psutil numbers only: a container's cgroup limit (Colab) would cap them.
+    from unsloth_zoo import memory_budget
+    monkeypatch.setattr(memory_budget, "_cgroup_memory_bounds", lambda: (None, None))
+    monkeypatch.setattr(memory_budget, "_windows_commit_headroom", lambda: None)
     monkeypatch.setattr(gc_module, "_host_allocator_held_bytes", lambda: None, raising = False)
     monkeypatch.setattr(gc_module, "_host_allocator_free_bytes", lambda: None, raising = False)
     monkeypatch.delenv("UNSLOTH_DISABLE_PINNED_MEMORY", raising = False)

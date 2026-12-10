@@ -1230,6 +1230,21 @@ def test_gpu_unsloth_smart_gradient_checkpointing_engages_bitwise(monkeypatch, c
     _unsloth_ckpt_case(model, gc, ckpt)
 
 
+def _sdpa_runs_a_kernel(sa, dtype):
+    """True if SDPA here dispatches an attention kernel saved attention can keep (not the math fallback)."""
+    from torch.utils._python_dispatch import TorchDispatchMode
+    seen = []
+
+    class Spy(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args = (), kwargs = None):
+            seen.append(sa._is_attention_forward(func))
+            return func(*args, **(kwargs or {}))
+    q = torch.randn(1, 2, 8, 64, device = "cuda", dtype = dtype, requires_grad = True)
+    with torch.enable_grad(), Spy():
+        torch.nn.functional.scaled_dot_product_attention(q, q, q, is_causal = True)
+    return any(seen)
+
+
 @_cuda
 @pytest.mark.parametrize("ckpt", ["unsloth_checkpoint", "torch"])
 def test_gpu_saved_attention_frames_are_replayed(monkeypatch, ckpt):
@@ -1242,6 +1257,8 @@ def test_gpu_saved_attention_frames_are_replayed(monkeypatch, ckpt):
             monkeypatch.setitem(ALL_ATTENTION_FUNCTIONS, name, ALL_ATTENTION_FUNCTIONS[name])
     gc = _smart_gradient_checkpointing(monkeypatch)
     sa = sys.modules["unsloth_zoo.saved_attention"]
+    if not _sdpa_runs_a_kernel(sa, torch.bfloat16):
+        pytest.skip("bf16 SDPA runs the math fallback here (no fused kernel to keep), e.g. a pre-Ampere GPU")
     model = _model(True, dtype = torch.bfloat16, device = "cuda", attn = "sdpa")
     for p in model.parameters():
         if p.requires_grad:
