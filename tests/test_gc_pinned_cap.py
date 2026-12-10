@@ -509,3 +509,19 @@ def test_concurrent_reservations_cannot_spend_the_same_headroom(monkeypatch, gc_
     b.join(10)
     assert "a" in out and "b" in out and live is not None
     assert fake.peak <= 11 * MIB
+
+
+@pytest.mark.parametrize("available_gib, flushes_expected", [(2, 1), (8, 0)])
+def test_a_new_block_size_on_a_tight_host_frees_the_idle_cached_blocks_first(
+    monkeypatch, gc_module, pin_requests, available_gib, flushes_expected
+):
+    """Offload buffers of every size a run used stay pinned in torch's host cache after release. When a new block
+    size comes while host RAM is short (under max(2 GiB, 20%) left), the idle cached blocks go back first; with room
+    to spare nothing is flushed, so runs with enough RAM keep their cache."""
+    monkeypatch.delenv("LOCAL_WORLD_SIZE", raising = False)
+    _fake_host(monkeypatch, total_gib = 12, available_gib = available_gib)
+    flushes = []
+    monkeypatch.setattr(gc_module, "_empty_host_cache", lambda: flushes.append(1) or False)
+    a = gc_module._new_host_buffer(1000, torch.float16)
+    assert getattr(a, gc_module.HOST_PINNED_ATTR)
+    assert len(flushes) == flushes_expected

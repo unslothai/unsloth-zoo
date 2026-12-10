@@ -462,6 +462,23 @@ def _compute_pinned_cap(held = None):
     return max(0, available - reserve) // _local_world_size() + (GC_PINNED_BYTES if held is None else held)
 
 
+# Free cached pinned blocks once host RAM gets this tight: max(2 GiB, 20% of RAM) left after the new block. Offload
+# buffers of every size a run has used stay pinned in torch's host cache after release (measured: 4.6 GiB of idle
+# pinned blocks after 3 steps of Qwen4-35B-A3B on a 12.7 GiB Colab host), which a low-RAM run cannot afford.
+_PIN_TRIM_MIN_BYTES = 2 << 30
+_PIN_TRIM_FRACTION = 0.20
+
+
+def _host_tight(block):
+    """True when pinning `block` would leave less than max(2 GiB, 20% of RAM) available."""
+    try:
+        from .memory_budget import host_memory_bytes
+        total, available = host_memory_bytes()
+    except Exception:
+        return False
+    return available - block < max(_PIN_TRIM_MIN_BYTES, int(total * _PIN_TRIM_FRACTION))
+
+
 def _block_fits_host_ram(block):
     """One local rank: pin unless the block would leave under min(1 GiB, 10% of RAM) available."""
     try:
@@ -560,6 +577,9 @@ def _reserve_pinned_unlocked(nbytes):
             # A cached block taken by another pinned user makes our next request a new one.
             used = max(used, held - _HOST_HELD_BASELINE)
     if GC_PINNED_CAP == _PIN_PER_BLOCK:
+        if _host_tight(block):
+            # A new block size while host RAM is short: give back the idle cached blocks of other sizes first.
+            _empty_host_cache()
         if not _block_fits_host_ram(block) and not (_empty_host_cache() and _block_fits_host_ram(block)):
             _warn_host_ram_full()
             return False
@@ -612,6 +632,9 @@ def _reserve_pinned_counted(nbytes, block):
     if GC_PINNED_CAP is None:
         GC_PINNED_CAP = _compute_pinned_cap(held)
     if GC_PINNED_CAP == _PIN_PER_BLOCK:
+        if _host_tight(block):
+            # A new block size while host RAM is short: give back the idle cached blocks of other sizes first.
+            _empty_host_cache()
         if not _block_fits_host_ram(block) and not (_empty_host_cache() and _block_fits_host_ram(block)):
             _warn_host_ram_full()
             return False
