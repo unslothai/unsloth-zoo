@@ -1383,6 +1383,7 @@ def grpo_prompt_real_mask(
     logits_to_keep: int,
     pad_token_id: int,
     eos_token_ids = None,
+    host_read: bool = True,
 ) -> Optional[torch.Tensor]:
     """Real-token mask for [left-padded prompt | right-padded completion] rows, or None when the id rule already gives it.
 
@@ -1394,6 +1395,9 @@ def grpo_prompt_real_mask(
     None, and so changes nothing, unless some token has the pad id and attention mask 1, and (when
     eos_token_ids is given) the pad id is an EOS id. Unsloth's old / ref scorer uses the same mask
     (it imports this as grpo_real_token_mask), so both lay rows out alike.
+    host_read = False skips the "some token has the pad id and attention mask 1" read and returns the
+    mask anyway: with no such token it is input_ids != pad_token_id, which packs, counts prompt padding
+    and masks completions exactly as the id rule does (no completion then ends on a pad-id EOS TRL kept).
     """
     if (
         pad_token_id is None
@@ -1405,7 +1409,7 @@ def grpo_prompt_real_mask(
         return None
     real = input_ids != pad_token_id
     pad_kept = (~real) & attention_mask.to(device = input_ids.device, dtype = torch.bool)
-    if not bool(pad_kept.any()):
+    if host_read and not bool(pad_kept.any()):
         return None
     return real | pad_kept
 pass
@@ -3700,7 +3704,10 @@ def _grpo_rollout_rs_loss_window(trainer, b, old, ltk):
     input_ids = torch.cat([prompt_ids, ids], dim = 1)
     attention_mask = torch.cat([prompt_mask, mask.to(prompt_mask.dtype)], dim = 1)
     ref = b.get("ref_per_token_logps", None)
-    real = grpo_prompt_real_mask(input_ids, attention_mask, ltk, pad_token_id, eos_token_ids = grpo_trainer_eos_token_ids(trainer))
+    # No host read: without a kept pad-id token the mask is the id rule (see grpo_prompt_real_mask).
+    real = grpo_prompt_real_mask(
+        input_ids, attention_mask, ltk, pad_token_id, eos_token_ids = grpo_trainer_eos_token_ids(trainer), host_read = False,
+    )
     from_mask = getattr(trainer, "_unsloth_grpo_logps_prompt_from_mask", False)
     if real is not None and not (
         (from_mask or getattr(old, "_unsloth_grpo_prompt_from_mask", False)) and (ref is None or from_mask)
@@ -3770,18 +3777,15 @@ def grpo_rollout_rs_retained_items(trainer, rollout_rs):
         if not is_vision and (old.shape[1] != ltk or b.get("prompt_ids", None) is not None):
             # Text path: the loss scores the left-packed window (pi_old's width); replay its mask there.
             window = _grpo_rollout_rs_loss_window(trainer, b, old, ltk)
-        tool_mask = b.get("tool_mask", None)
-        if tool_mask is not None:
-            mask = mask * tool_mask
         if window is not None:
-            window_mask, window_sampling, window_narrow = window
-            if old.shape[1] == ltk:
-                # No pad columns in pi_old: a padded prompt is then the completion layout, not the packed scorer, so TRL's mask.
-                mask = torch.where(window_narrow, mask.to(window_mask.dtype), window_mask)
-                sampling = torch.where(window_narrow, sampling, window_sampling)
-            else:
+            # The text loss scores this window in every layout (pi_old's width fixes its pad columns, none for a
+            # completion-width pi_old), with the tool mask aligned onto it: count exactly those tokens.
+            mask, sampling, window_narrow = window
+            if old.shape[1] != ltk:
                 narrow.append(window_narrow)
-                mask, sampling = window_mask, window_sampling
+        else:
+            # Vision rows: the loss scores TRL's mask times the tool mask (raw or already aligned), as here.
+            mask = align_completion_tool_mask(b.get("tool_mask", None), mask)
         keep = grpo_rollout_rs_keep(old - sampling, mask, rollout_rs) & mask.to(torch.bool)
         old._unsloth_rollout_rs_keep = keep
         count = keep.sum().to(torch.float32)

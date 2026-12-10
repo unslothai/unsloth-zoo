@@ -553,14 +553,102 @@ def test_retained_count_reads_the_host_once_per_generation_batch():
         assert b["old_per_token_logps"]._unsloth_rollout_rs_keep.sum().item() == one.item()
 
 
-def test_retained_completion_layout_old_logps_keep_trl_mask_without_host_read():
+def test_retained_completion_layout_old_logps_count_the_loss_window_without_host_read():
+    # pi_old with no pad columns: the text loss crops the left-packed rows to the last ltk columns, so the
+    # count is the keep on that window, not on TRL's completion mask.
     b, old = _packed_batch(4)
     b = dict(b, old_per_token_logps = old)
-    parsed = rr.grpo_parse_rollout_rs(*RS)
+    ltk = old.shape[1]
+    parsed = rr.grpo_parse_rollout_rs("token_k3", "1e9")
     with torch.profiler.profile(activities = [torch.profiler.ProfilerActivity.CPU]) as prof:
         got = rr.grpo_rollout_rs_retained_items(_PadEosTrainer([b], 0, 1), parsed)
     assert sum(e.count for e in prof.key_averages() if e.key == "aten::_local_scalar_dense") == 0
-    assert got.item() == _oracle_kept(old, b)
+    packed = rr.left_pack_padding(torch.cat([b["prompt_ids"], b["completion_ids"]], dim = 1), 0)
+    pads = (b["prompt_mask"] == 0).sum(dim = 1)
+    want = rr.create_completion_attention_mask(packed[:, -ltk:], pads, 0, 0).sum().item()
+    assert got.item() == want < b["completion_mask"].sum().item()
+
+
+def _layout_case(layout):
+    """Buffered micro-batch and loss inputs for one old-logprob / mask layout of the route fixture."""
+    route, ids, ltk, old_w, sampling, adv, mask = _route_inputs()
+    pads = (ids[:, :-ltk] == 0).sum(dim = 1, keepdim = True)
+    width = old_w.shape[1]
+    extra, loss_kwargs = {}, {}
+    old = old_w if "packed" in layout else old_w[:, -ltk:].clone()
+    if "pad_eos" in layout:
+        # Rows 0 and 2 end on an EOS that shares the pad id: TRL keeps it, the scorers cover it.
+        mask = mask.clone()
+        for r in range(mask.shape[0]):
+            n = int(mask[r].sum())
+            if n < ltk:
+                mask[r, n] = 1
+        extra = dict(eos_token_id = 0, _unsloth_grpo_logps_cover_eos = True)
+    if "tool" in layout:
+        raw = torch.ones_like(mask)
+        raw[:, 1] = 0
+        tool = raw
+        if "aligned" in layout:
+            cols = torch.arange(width).unsqueeze(0) - ((width - ltk) - pads)
+            tool = raw.gather(1, cols.clamp(0, ltk - 1)) * ((cols >= 0) & (cols < ltk))
+        loss_kwargs["tool_mask"] = tool
+    buf = _route_buffer(ids, ltk, old.clone(), sampling, mask)
+    if "tool_mask" in loss_kwargs:
+        buf["tool_mask"] = loss_kwargs["tool_mask"]
+    return route, ids, buf, old, sampling, adv, mask, extra, loss_kwargs
+
+
+LAYOUTS = ["packed", "completion_width", "packed_tool_raw", "packed_tool_aligned", "completion_width_tool_raw",
+           "packed_pad_eos", "completion_width_pad_eos"]
+
+
+@pytest.mark.parametrize("threshold", ["1e9", "0.01"])
+@pytest.mark.parametrize("layout", LAYOUTS)
+def test_retained_count_equals_the_scored_set_fp64(monkeypatch, layout, threshold):
+    # Every layout: the compiled loss scores exactly the counted tokens, and its value is the fp64 dapo
+    # objective over them divided by their count.
+    torch._dynamo.reset()
+    route, ids, buf, old, sampling, adv, mask, extra, loss_kwargs = _layout_case(layout)
+    monkeypatch.setenv("UNSLOTH_GRPO_ROLLOUT_RS", "token_k3")
+    monkeypatch.setenv("UNSLOTH_GRPO_ROLLOUT_RS_THRESHOLD", threshold)
+    monkeypatch.setenv("UNSLOTH_GRPO_ROLLOUT_RS_NORMALIZE", "retained")
+    buffered = [buf]
+    out, grads, _ = route._run(False, monkeypatch, loss_type = "dapo", old = buf["old_per_token_logps"], sampling = sampling,
+                               adv = adv, use_vllm = True, is_correction = True, _buffered_inputs = buffered,
+                               completion_mask = mask, mini_batch = ids.shape[0], loss_kwargs = loss_kwargs, **extra)
+    n = int(buffered[0][rr._ROLLOUT_RS_RETAINED_KEY].item())
+    loss_mask = out[6].to(torch.bool)
+    keep = buf["old_per_token_logps"]._unsloth_rollout_rs_keep
+    scored = (out[4].detach().reshape(loss_mask.shape) > 0) & loss_mask
+    assert int(scored.sum()) == n == int(keep.sum()) > 0, (int(scored.sum()), n)
+    assert torch.equal(scored, keep)
+    if threshold == "1e9":
+        assert n == int(loss_mask.sum())
+    coef = out[5].detach().double().reshape(loss_mask.shape)
+    aligned = rr.align_logprobs_with_mask(sampling.double(), out[6].long())
+    w = torch.exp(old.double() - aligned).clamp(max = 3.0)
+    a = adv.double().unsqueeze(1)
+    pol = -torch.min(coef * a, coef.clamp(0.8, 1.28) * a) * w
+    want = torch.where(scored, pol, torch.zeros_like(pol)).sum() / n
+    torch.testing.assert_close(out[0].detach().double(), want, rtol = 1e-5, atol = 1e-7)
+    assert all(torch.isfinite(g).all() for g in grads.values())
+
+
+@pytest.mark.parametrize("packed", [True, False], ids = ["packed", "completion_width"])
+def test_retained_count_pad_is_eos_reads_the_host_at_most_once(packed):
+    # pad == eos with no kept pad-id token: the real-token mask is the id rule, so no per-buffer read for it.
+    bufs = []
+    for seed in range(4):
+        b, completion_old = _packed_batch(seed)
+        if not packed:
+            b["old_per_token_logps"] = completion_old
+        bufs.append(b)
+    trainer = _PadEosTrainer(bufs, 0, 0, cover = True)
+    trainer._unsloth_grpo_logps_prompt_from_mask = True
+    with torch.profiler.profile(activities = [torch.profiler.ProfilerActivity.CPU]) as prof:
+        rr.grpo_rollout_rs_retained_items(trainer, rr.grpo_parse_rollout_rs(*RS))
+    reads = sum(e.count for e in prof.key_averages() if e.key == "aten::_local_scalar_dense")
+    assert reads == (1 if packed else 0), reads
 
 
 @pytest.mark.parametrize("loss_type", ["bnpo", "grpo"])
