@@ -2630,6 +2630,116 @@ def test_exact_verify_class_cache_tracks_late_imports_and_contract_patches(qwen4
         assert type(q4_lang._QWEN4_BATCH_INVARIANT_FORWARD) is not patched
 
 
+def test_qwen4_attention_fuses_qkv_and_prep_qk_bit_for_bit(monkeypatch, caplog):
+    from mlx_vlm.models.cache import make_prompt_cache
+    from unsloth_zoo.mlx import inference
+    model, ids = _qwen4_model(head_dim = 256)
+    lm = model.language_model
+    full_attn = sum(not layer.is_linear for layer in lm.layers)
+    cache = make_prompt_cache(lm)
+    lm(mx.array([ids[0][:24]]), cache = cache)
+
+    def decoded():
+        run = _clone(cache)
+        logits = [lm(mx.array([[token]]), cache = run).logits for token in ids[0][24:28]]
+        return _state(SimpleNamespace(logits = logits, hidden_states = None), run)
+
+    native, qkv_fn, qk_kernel = decoded(), inference._fused_decode_linears, inference._prep_qk_kernel()
+    qkv_calls, qk_calls = [], []
+    monkeypatch.setattr(inference, "_PREP_QK_VERDICTS", {})
+    monkeypatch.setattr(inference, "_FUSED_LINEARS_VERDICTS", {})
+    monkeypatch.setattr(inference, "_fused_decode_linears", lambda linears, x, *a, **kw: (
+        out := qkv_fn(linears, x, *a, **kw), out is not None and qkv_calls.append(len(linears)))[0])
+    monkeypatch.setattr(inference, "_prep_qk_kernel", lambda: (lambda **kw: (qk_calls.append(kw["output_shapes"]), qk_kernel(**kw))[1]))
+    with inference.dense_prefill_linear(model), inference.exact_batch_invariant_decode(model):
+        assert _same(native, decoded())
+    assert list(inference._PREP_QK_VERDICTS.values()) == [True]
+    assert {k[0] for k in inference._FUSED_LINEARS_VERDICTS} == {2, 3} and all(inference._FUSED_LINEARS_VERDICTS.values())
+    assert qkv_calls.count(3) == 4 * full_attn and len(qk_calls) == 4 * full_attn
+    wrapped_keys = set(inference._FUSED_LINEARS_VERDICTS)
+    warm, warm_qk = dict(inference._FUSED_LINEARS_VERDICTS), dict(inference._PREP_QK_VERDICTS)
+    with inference.exact_batch_invariant_decode(model):
+        assert _same(native, decoded())
+    assert len(inference._FUSED_LINEARS_VERDICTS) == 4 and set(inference._FUSED_LINEARS_VERDICTS) > wrapped_keys
+    attn = next(layer.self_attn for layer in lm.layers if not layer.is_linear)
+    import sys, mlx.nn as nn
+    language, warm_keys = sys.modules[type(attn.q_norm).__module__], set(inference._FUSED_LINEARS_VERDICTS)
+    with monkeypatch.context() as patch:  # a native rebound after a warm verdict is checked again
+        patch.setattr(language, "_qwen4_rms_norm", lambda *a, f = language._qwen4_rms_norm: f(*a))
+        patch.setattr(nn.QuantizedLinear, "__call__", lambda self, x, f = nn.QuantizedLinear.__call__: f(self, x))
+        with inference.exact_batch_invariant_decode(model):
+            assert _same(native, decoded())
+    assert len(inference._PREP_QK_VERDICTS) == 2 and all(inference._PREP_QK_VERDICTS.values())
+    assert {k[0] for k in set(inference._FUSED_LINEARS_VERDICTS) - warm_keys} == {2, 3} and all(inference._FUSED_LINEARS_VERDICTS.values())
+    bindings = inference._resolved_bindings(inference._PREP_QK_CONTRACT)
+    x3d = mx.random.normal((2, 3, lm.args.hidden_size), key = mx.random.key(9)).astype(mx.bfloat16)
+    pos3 = mx.array([[[10, 11, 12], [20, 21, 22]], [[30, 31, 32], [40, 41, 42]], [[50, 51, 52], [60, 61, 62]]], mx.int32)
+    q_p, k_p, v_p = attn.q_proj(x3d), attn.k_proj(x3d), attn.v_proj(x3d)
+    c_ref, c_fus = make_prompt_cache(lm)[-1], make_prompt_cache(lm)[-1]
+    ref_out = attn._prepare_projected_qkv(q_p, k_p, v_p, c_ref, pos3, None, None)[:4]
+    fus_out = inference._prepare_qkv_fused(attn, q_p, k_p, v_p, c_fus, pos3, bindings)
+    assert fus_out is not None and inference._PREP_QK_VERDICTS
+    c_fus2 = make_prompt_cache(lm)[-1]
+    fus_out2 = inference._prepare_qkv_fused(attn, q_p, k_p, v_p, c_fus2, pos3, bindings)
+    assert all(mx.array_equal(a.view(mx.uint8), b.view(mx.uint8)).item() for a, b in zip(ref_out, fus_out2))
+    qkv_calls.clear()
+    qk_calls.clear()
+    monkeypatch.setenv("UNSLOTH_MLX_FUSED_QWEN4_ATTN", "0")
+    with inference.dense_prefill_linear(model), inference.exact_batch_invariant_decode(model):
+        assert _same(native, decoded())
+    assert not qkv_calls and not qk_calls
+    monkeypatch.delenv("UNSLOTH_MLX_FUSED_QWEN4_ATTN")
+    monkeypatch.setattr(inference, "_PREP_QK_VERDICTS", {})
+    monkeypatch.setattr(inference, "_prep_qk_kernel", lambda: (lambda **kw: (lambda q, k: (q + 1, k))(*qk_kernel(**kw))))
+    with caplog.at_level("WARNING"), inference.exact_batch_invariant_decode(model):
+        assert _same(native, decoded())
+    assert list(inference._PREP_QK_VERDICTS.values()) == [False] and "fused Qwen4 QK prep kernel differs" in caplog.text
+    orig_qmm, fused_h = mx.quantized_matmul, sum(p.weight.shape[0] for p in (attn.q_proj, attn.k_proj, attn.v_proj))
+    for mode in ("mismatch", "error"):
+        monkeypatch.setattr(inference, "_FUSED_LINEARS_VERDICTS", {})
+        with monkeypatch.context() as patch:
+            patch.setattr(mx, "quantized_matmul", lambda x, w, *a, **kw: (
+                (_ for _ in ()).throw(RuntimeError("boom")) if mode == "error" else orig_qmm(x, w, *a, **kw) + 1
+            ) if w.shape[0] == fused_h else orig_qmm(x, w, *a, **kw))
+            with caplog.at_level("WARNING"), inference.exact_batch_invariant_decode(model):
+                assert _same(native, decoded())
+        assert [v for k, v in inference._FUSED_LINEARS_VERDICTS.items() if k[0] == 3] == [False]
+    monkeypatch.setattr(inference, "_FUSED_LINEARS_VERDICTS", warm)
+    for proj in (layer.self_attn.q_proj for layer in lm.layers if not layer.is_linear):
+        vars(proj).pop("_unsloth_fused_decode_linears", None)
+    eval_ = mx.eval
+    with monkeypatch.context() as patch:  # a warm layer whose fused weights fail only once evaluated
+        patch.setattr(mx, "eval", lambda *a: (_ for _ in ()).throw(RuntimeError("[metal::malloc] boom"))
+                      if any(getattr(x, "dtype", None) == mx.uint32 and x.shape[0] == fused_h for x in a) else eval_(*a))
+        with inference.exact_batch_invariant_decode(model):
+            assert _same(native, decoded())
+    assert False in [v for k, v in inference._FUSED_LINEARS_VERDICTS.items() if k[0] == 3]
+    qk_calls.clear()
+    monkeypatch.setattr(inference, "_PREP_QK_VERDICTS", dict(warm_qk))  # overrides must not reuse a warm verdict
+    stock_prep = type(attn)._prepare_projected_qkv
+    overridden = type("Overridden", (type(attn),), {"_prepare_projected_qkv": lambda self, *a, **kw: stock_prep(self, *a, **kw)})
+    for layer in (layer for layer in lm.layers if not layer.is_linear):
+        monkeypatch.setattr(layer.self_attn, "__class__", overridden)
+    with inference.exact_batch_invariant_decode(model):
+        assert _same(native, decoded())
+    assert inference._PREP_QK_VERDICTS == warm_qk
+    monkeypatch.setattr(attn, "__class__", type(attn).__mro__[1])  # back to stock preparation, with a custom rotary
+    monkeypatch.setattr(attn.rotary_emb, "__class__", type("Shifted", (type(attn.rotary_emb),), {}))
+    with inference.exact_batch_invariant_decode(model):
+        assert _same(native, decoded())
+    assert inference._PREP_QK_VERDICTS == warm_qk
+    monkeypatch.setattr(attn.rotary_emb, "__class__", type(attn.rotary_emb).__mro__[1])
+    monkeypatch.setattr(attn.rotary_emb, "apply_rotary", lambda *a, f = attn.rotary_emb.apply_rotary, **kw: f(*a, **kw))
+    with inference.exact_batch_invariant_decode(model):
+        assert _same(native, decoded())
+    assert inference._PREP_QK_VERDICTS == warm_qk
+    monkeypatch.delattr(attn.rotary_emb, "apply_rotary")
+    monkeypatch.setattr(type(attn.rotary_emb), "apply_rotary", lambda self, *a, f = type(attn.rotary_emb).apply_rotary, **kw: f(self, *a, **kw))
+    with inference.exact_batch_invariant_decode(model):
+        assert _same(native, decoded())
+    assert inference._PREP_QK_VERDICTS == warm_qk
+
+
 @pytest.mark.parametrize("parts", [4, 128, 129])  # releases split in 128, where most heads span the nine shards that fit
 def test_resident_ple_lookup_reads_the_stock_rows_on_the_gpu_bit_for_bit(qwen4, monkeypatch, parts):
     import numpy as np
