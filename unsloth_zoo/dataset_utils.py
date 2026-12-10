@@ -3448,6 +3448,11 @@ def _pack_cache_lookup(dataset, seq_length, strategy, map_kwargs):
     cache_dir = os.environ.get("UNSLOTH_PACK_CACHE_DIR", "")
     if not cache_dir or not isinstance(dataset, Dataset):
         return None, None
+    # Newer TRL restores the input's format (type, columns, transform) on the pack, which the key
+    # does not cover: cache only unformatted input, so every entry carries the unformatted result.
+    if (getattr(dataset, "_format_type", None) is not None or getattr(dataset, "_format_kwargs", None)
+            or getattr(dataset, "_format_columns", None) is not None):
+        return None, None
     try:
         key = _pack_cache_key(dataset, seq_length, strategy, map_kwargs)
     except Exception:

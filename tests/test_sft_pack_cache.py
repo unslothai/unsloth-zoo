@@ -114,6 +114,24 @@ def test_warm_hit_skips_packing_and_matches(counted_pack, monkeypatch, tmp_path)
     assert len(list(tmp_path.iterdir())) == 2
 
 
+def test_formatted_input_bypasses_cache(counted_pack, monkeypatch, tmp_path):
+    monkeypatch.setenv("UNSLOTH_PACK_CACHE_DIR", str(tmp_path))
+    _prepare(_rows())
+    assert len(counted_pack) == 1 and len(list(tmp_path.iterdir())) == 1
+
+    def mask(batch):
+        batch["completion_mask"] = [[0] * len(x) for x in batch["completion_mask"]]
+        return batch
+
+    for formatted in (_rows().with_transform(mask), _rows().with_format("numpy")):
+        n = len(counted_pack)
+        lookup = dataset_utils._pack_cache_lookup(formatted, 32, "bfd", {"num_proc": 1})
+        assert lookup == (None, None)
+        _prepare(formatted)
+        assert len(counted_pack) == n + 1
+    assert len(list(tmp_path.iterdir())) == 1
+
+
 def test_key_covers_settings_and_row_order(tmp_path):
     rows = _rows().select_columns(["input_ids"])
     key = dataset_utils._pack_cache_key
