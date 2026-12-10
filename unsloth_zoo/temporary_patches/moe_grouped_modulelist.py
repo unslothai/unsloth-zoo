@@ -490,11 +490,16 @@ def _projs_lora(projs):
     for h in getattr(first, "_forward_pre_hooks", {}).values():
         if "adapter_names" in getattr(h, "keywords", ()):
             return "mixed-adapter batch"
+    disabled = 0
     for proj in projs:
-        if getattr(proj, "disable_adapters", False):
-            return "adapters disabled"
         if getattr(proj, "merged", False):
             return "adapter merged into the base weight"
+        disabled += bool(getattr(proj, "disable_adapters", False))
+    if disabled == len(projs):
+        # Every adapter disabled: PEFT's forward is exactly base_layer, which the grouped path runs with no LoRA.
+        return None
+    if disabled:
+        return "adapters disabled"
     active = list(first.active_adapters)
     if len(active) != 1:
         return f"{len(active)} active adapters"

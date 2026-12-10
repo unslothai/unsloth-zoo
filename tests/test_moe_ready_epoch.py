@@ -354,8 +354,12 @@ def test_disable_merge_unmerge_train_eval_and_grad_toggle():
     model, blk = _ml("nf4", False, lora_dropout = 0.1)
     x = _x()
     _warm(blk, x)
-    with model.disable_adapter():
-        _agree(blk, x, False)
+    with model.disable_adapter():   # every adapter off: grouped on the base
+        _agree(blk, x, True)
+    _agree(blk, x, True)
+    blk.experts[MID].up_proj.enable_adapters(False)   # one expert off: the loop
+    _agree(blk, x, False)
+    blk.experts[MID].up_proj.enable_adapters(True)
     _agree(blk, x, True)
     blk.train()   # dropout 0.1 while training: the loop
     _agree(blk, x, False)
