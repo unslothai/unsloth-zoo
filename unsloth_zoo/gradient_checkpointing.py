@@ -2793,6 +2793,14 @@ def _check_saved_version(x, version):
 pass
 
 
+def _empty_device_cache(device):
+    if device.type == "cpu": return
+    if DEVICE_TYPE == "npu": torch.npu.empty_cache()
+    elif DEVICE_TYPE == "xpu": torch.xpu.empty_cache()
+    else: torch.cuda.empty_cache()
+pass
+
+
 def _gapped_layout(x):
     """(shape, stride, span, compact) if a clone changes the layout, else None. span None: overlap unproven, stays dense."""
     if x.is_contiguous() or x.numel() == 0:
@@ -2955,8 +2963,10 @@ class NonReentrantActivationOffloader:
         try:
             buffer = x.new_empty(span)
         except torch.cuda.OutOfMemoryError:
+            # A dense stand-in would change the layout the recompute sees; a block branching on it computes other grads.
             self.stats["layout_oom"] += 1
-            return x.expand(shape)
+            _empty_device_cache(x.device)
+            buffer = x.new_empty(span)
         x = buffer.as_strided(compact, stride).copy_(x)
         return x if compact == shape else x.as_strided(shape, stride)
     pass
