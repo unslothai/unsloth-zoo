@@ -854,12 +854,14 @@ GROUPED_DEVICE_CHUNK_STATS = {"calls": 0, "chunks": 0}
 # A100 x @ W^T crosses at Q4_K 48, Q5_K 40, Q6_K / IQ2_XXS under 16, IQ4_XS 32, Q8_0 56; x @ W at Q4_K / Q5_K 96, Q6_K /
 # IQ2_XXS 32, IQ4_XS 48, Q8_0 56. L4 x @ W^T at Q4_K 112, Q5_K / IQ2_XXS / IQ4_XS 96, Q6_K 80, Q8_0 144; x @ W at Q4_K
 # 384, Q5_K / IQ2_XXS / IQ4_XS 256-384, Q6_K 192, Q8_0 128. RTX 5090 x @ W^T at Q4_K / Q5_K 112, Q6_K 80, Q8_0 112-192,
-# IQ2_XXS 56, IQ4_XS 80-96; x @ W at Q4_K / Q5_K 320, IQ2_XXS / IQ4_XS 256, Q6_K / Q8_0 112. An arch without an entry
-# (sm121 included, or UNSLOTH_GGUF_GROUPED_MAX_ROWS) keeps the caps above.
+# IQ2_XXS 56, IQ4_XS 80-96; x @ W at Q4_K / Q5_K 320, IQ2_XXS / IQ4_XS 256, Q6_K / Q8_0 112. Its x @ W cap for the
+# 256-value blocks stays at the default 224: at 256 rows (batch 4 on Qwen4-35B-A3B) fused saves under 1% of the step,
+# and the device path there has the multi-seed loss parity runs. An arch without an entry (sm121 included, or
+# UNSLOTH_GGUF_GROUPED_MAX_ROWS) keeps the caps above.
 _GROUPED_CAP_DEVICE = {
     (8, 0): {True: (40, 8, 48, 16), False: (80, 24, 48, 40)},
     (8, 9): {True: (96, 64, 128, 80), False: (320, 160, 112, 256)},
-    (12, 0): {True: (96, 64, 96, 64), False: (256, 96, 96, 224)},
+    (12, 0): {True: (96, 64, 96, 64), False: (224, 96, 96, 224)},
 }
 _I_QUANTS_256 = frozenset((T.IQ1_S, T.IQ1_M, T.IQ2_XXS, T.IQ2_XS, T.IQ2_S, T.IQ3_XXS, T.IQ3_S, T.IQ4_XS))
 _DEVICE_CHUNK_ROW_CAPS = {}
