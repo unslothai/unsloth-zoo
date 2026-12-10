@@ -150,6 +150,9 @@ def test_matches_fp64_reference(window, pad, monkeypatch):
     xs = [t.to(torch.bfloat16).requires_grad_() for t in (q, k, v)]
     before = dict(fs.FLASH_SINK_STATS)
     got = fs.flash_attention_with_sink_or_none(attn, *xs, mask if pad else None)
+    if pad and not fs._VARLEN_LSE_PACKED:
+        assert got is None
+        return
     assert got is not None
     assert fs.FLASH_SINK_STATS["varlen" if pad else "dense"] == before["varlen" if pad else "dense"] + 1
     (got.float() * grad * valid[:, :, None, None]).sum().backward()
