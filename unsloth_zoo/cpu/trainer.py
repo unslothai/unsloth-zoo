@@ -148,8 +148,13 @@ def cpu_packing_supported():
         return False
     try:
         from transformers import masking_utils
-        if not hasattr(masking_utils, "find_packed_sequence_indices") or \
-                not getattr(masking_utils, "_is_torch_greater_or_equal_than_2_6", False):
+        if not hasattr(masking_utils, "find_packed_sequence_indices"):
+            return False
+        torch_2_6 = getattr(masking_utils, "_is_torch_greater_or_equal_than_2_6", None)
+        if torch_2_6 is None:
+            from packaging.version import Version
+            torch_2_6 = Version(torch.__version__.split("+")[0]) >= Version("2.6.0")
+        if not torch_2_6:
             return False
         from trl.trainer.sft_trainer import DataCollatorForLanguageModeling
         batch = DataCollatorForLanguageModeling(pad_token_id = 0, padding_free = True)(
@@ -1570,9 +1575,10 @@ def install_cpu_training_defaults():
     if os.environ.get("UNSLOTH_CPU_SDPA_GQA", "1") != "0":
         from .ops import patch_cpu_sdpa_gqa
         patch_cpu_sdpa_gqa()
-    from .ops import patch_cpu_bf16_sdpa_fp32, patch_cpu_sdpa_causal_right_pad
+    from .ops import patch_cpu_bf16_sdpa_fp32, patch_cpu_sdpa_causal_right_pad, patch_cpu_sdpa_packed_documents
     patch_cpu_bf16_sdpa_fp32()
-    patch_cpu_sdpa_causal_right_pad()  # outermost: drops the mask before the fp32 wrapper upcasts the call
+    patch_cpu_sdpa_causal_right_pad()  # drops the mask before the fp32 wrapper upcasts the call
+    patch_cpu_sdpa_packed_documents()  # outermost: splits a packed row into per-document causal calls
     if os.environ.get("UNSLOTH_CPU_GRAD_NORM", "1") != "0":
         from .ops import patch_cpu_grad_total_norm
         patch_cpu_grad_total_norm()

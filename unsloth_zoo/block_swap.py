@@ -816,6 +816,10 @@ def _swappable(module):
 
 def _own_storage(t):
     """View of `t` on its own storage: torch.save would write the whole arena; safetensors would see the sharing."""
+    if t.device.type == "cuda":
+        # A layer held raw on its card (promote_disk_to_vram, the raw VRAM tier) views one region in mixed dtypes,
+        # which torch.save refuses: read it back to the host, as the disk tier does.
+        return t.cpu()
     if t.device.type != "cpu" or t.numel() == 0 or not t.is_contiguous():
         return t
     try:
@@ -922,9 +926,21 @@ class _Block:
         store = next(r.store for r in refs if r is not None)
         if len(self.sizes) != 1:
             raise RuntimeError("Unsloth: offload_layers serves a layer from disk only when it fetches onto one card.")
+        refs = self._recast_refs(refs)
         bases = {r.offset - off for r, off in zip(refs, self.layout) if r is not None}
         rewrite = any(r is not None and r.store is not store for r in refs) or len(bases) != 1 \
             or next(iter(bases)) % mod.ALIGN
+        at = None
+        recast = [(p, r) for p, r in zip(self.params, refs) if r is not None and r.dtype != p.dtype]
+        if recast and not rewrite:
+            region = min((r.region for r in refs if r is not None and r.region is not None), default = None)
+            # Same layout and the region it was spilled in holds it: rewritten where it is, not appended (the disk
+            # was sized for one copy).
+            if not isinstance(store, getattr(mod, "CheckpointRegion", ())) and region is not None \
+                    and self.nbytes() <= region and all(r.dtype.itemsize == p.dtype.itemsize for p, r in recast):
+                at = next(iter(bases))
+        rewrite = rewrite or bool(recast)
+        old = refs
         if not rewrite and any(r is None for r in refs):
             refs = self._fill_tail(refs, store, next(iter(bases)))
             rewrite = any(r is None for r in refs)
@@ -935,18 +951,53 @@ class _Block:
                 if r is None:
                     pieces.append((p.data, off))
                     continue
+                if not r.nbytes:
+                    continue
                 buf, owner = mod.read_bytes(r.store, r.offset, r.nbytes)
                 hold.append(owner)
-                pieces.append((buf.view(r.dtype).view(r.shape) if r.nbytes else buf, off))
-            base = store.write_region(pieces, self.nbytes())
+                piece = buf.view(r.dtype).view(r.shape)
+                if r.dtype != p.dtype:
+                    # Spilled before a dtype cast of its placeholder: written in the dtype the layer now has.
+                    piece = piece.to(p.dtype)
+                    hold.append(piece)
+                pieces.append((piece, off))
+            base = store.write_region(pieces, self.nbytes(), at = at)
             refs = [mod.DiskRef(store, base + off, p.data.nbytes, tuple(p.shape), p.dtype)
                     for p, off in zip(self.params, self.layout)]
+            if at is not None:
+                # The load-time bytes are gone: a retry after a failed install must read the new ones.
+                for p, r, off in zip(self.params, old, self.layout):
+                    if r is not None:
+                        p._unsloth_disk = mod.DiskRef(store, base + off, p.data.nbytes, tuple(p.shape), p.dtype,
+                                                      placeholder = p.data, region = r.region)
             del hold, pieces
         else:
             base = next(iter(bases))
         self.disk = {"refs": refs, "base": base}
         self.disk_store = store
         self.disk_runs = ((base, mod._round_up(self.nbytes()), 0),)
+
+    def _recast_refs(self, refs):
+        """Refs of weights whose placeholder was cast to another dtype after the load-time spill (same element size,
+        so the layout is unchanged) rewritten in the new dtype: on a region read in place, only those weights go to
+        the spill file, mapped over the region; anything else is converted by set_disk's region rewrite."""
+        mod = _disk()
+        region = getattr(mod, "CheckpointRegion", None)
+        out = list(refs)
+        for k, (p, r) in enumerate(zip(self.params, refs)):
+            if r is None or r.dtype == p.dtype or not r.nbytes:
+                continue
+            if region is None or not isinstance(r.store, region) or r.dtype.itemsize != p.dtype.itemsize:
+                continue
+            buf, owner = mod.read_bytes(r.store, r.offset, r.nbytes)
+            data = buf.view(r.dtype).view(r.shape).to(p.dtype)
+            del buf, owner
+            r.store.write_region([(data, 0)], data.nbytes, at = r.offset)
+            out[k] = mod.DiskRef(r.store, r.offset, data.nbytes, tuple(p.shape), p.dtype, region = r.region)
+            # The bfloat16 bytes are gone: a retry after a failed install must read the new ones.
+            p._unsloth_disk = mod.DiskRef(r.store, r.offset, data.nbytes, tuple(p.shape), p.dtype,
+                                          placeholder = p.data, region = r.region)
+        return out
 
     def _fill_tail(self, refs, store, base):
         """Write the in-memory weights (None refs) into the tail their load-time spill reserved, in place.
@@ -2206,6 +2257,56 @@ class BlockSwap:
             ends.append(used)
         return used
 
+    def promote_disk_to_vram(self, budgets):
+        """Serve raw disk-tier layers from spare card memory (`budgets`: card -> bytes it may give); encoded ones keep
+        the disk tier's decoders. Returns (layers, bytes) moved."""
+        tier = getattr(self, "_disk_tier", None)
+        if tier is None or not budgets:
+            return 0, 0
+
+        def card(d):
+            d = torch.device(d)
+            return torch.device(d.type, torch.cuda.current_device()) if d.type == "cuda" and d.index is None else d
+
+        left = {}
+        for d, n in budgets.items():
+            left[card(d)] = left.get(card(d), 0) + max(0, int(n))
+        if not any(getattr(b, "disk", None) is not None for b in self.blocks):
+            return 0, 0
+        # Every read lands (its card copy enqueued) first: a block already fetched into its slot keeps it, and only
+        # its next fetch comes from the card copy.
+        tier.drain()
+        disk = [k for k, b in enumerate(self.blocks)
+                if getattr(b, "disk", None) is not None and len(b.sizes) == 1 and not b.disk_state
+                and not b.compressed() and card(next(iter(b.sizes))).type == "cuda"]
+        if not disk:
+            return 0, 0
+        moved, nbytes = 0, 0
+        for k in _promotion_order(disk, len(self.blocks), self.depth):
+            b = self.blocks[k]
+            d = card(next(iter(b.sizes)))
+            need = b.stored_bytes()
+            if need > left.get(d, 0):
+                continue
+            try:
+                with _no_inference_mode():
+                    region = torch.empty(need, dtype = torch.uint8, device = d)
+            except torch.cuda.OutOfMemoryError:
+                break
+            b.promote(region)
+            if isinstance(self._to_spill, set):
+                self._to_spill.discard(k)
+            left[d] -= need
+            moved += 1
+            nbytes += need
+        if moved:
+            self._vram_promoted = getattr(self, "_vram_promoted", 0) + moved
+            self._vram_promoted_bytes = getattr(self, "_vram_promoted_bytes", 0) + nbytes
+            still = sum(getattr(b, "disk", None) is not None for b in self.blocks)
+            print(f"Unsloth: offload_layers moved {moved} disk layers ({nbytes / 2**30:.2f} GiB) into GPU memory the "
+                  f"training step does not need, so they are no longer read from the drive ({still} stay on disk).")
+        return moved, nbytes
+
     def _decodes_here(self, b):
         """A raw block, or an encoded one the host-tier decoders have buffers for."""
         c = next((c for c in b.codec.values() if c is not None), None) if b.codec else None
@@ -3287,7 +3388,7 @@ class BlockSwap:
         """Encode every raw single-card host RAM block in place in its pinned region (each encoding is shorter)
         and decode its fetches from now on. Returns how many were encoded (0: unchanged)."""
         codec = _codec()
-        host = [b for b in self.blocks if b.disk is None and b.compressible() and not b.compressed()
+        host = [b for b in self.blocks if b.disk is None and not b.in_vram() and b.compressible() and not b.compressed()
                 and len(b.sizes) == 1 and torch.device(next(iter(b.sizes))).type == "cuda" and b.host_buf]
         if codec is None or not host:
             return 0
@@ -3612,7 +3713,10 @@ class BlockSwap:
                "disk_inplace_bytes": sum(getattr(b.disk_store, "ckpt_bytes", 0) for b in disk),
                "disk_spill_written": getattr(getattr(_disk(), "live_spill", lambda: None)(), "written", 0),
                # Planned for disk but held in the host RAM the encoded host blocks freed.
-               "disk_promoted": getattr(self, "_promoted", 0)}
+               "disk_promoted": getattr(self, "_promoted", 0),
+               # Disk layers moved into spare card memory after the adapters were attached.
+               "disk_vram_promoted": getattr(self, "_vram_promoted", 0),
+               "disk_vram_promoted_bytes": getattr(self, "_vram_promoted_bytes", 0)}
         now = tier.stats() if tier is not None else {}
         seen = getattr(self, "_disk_seen", None) or {}
         for k in ("disk_reads", "disk_staged_reads", "disk_read_bytes", "disk_read_ms", "disk_wait_ms"):
@@ -4092,7 +4196,8 @@ _TAIL_ALIGN = 4096
 
 
 def _stays_in_ram(p):
-    return p.dim() <= 1 and p.numel() <= _RAM_1D_MAX_NUMEL
+    # One element in any rank too: a float16 pass recasts it by value, which a spilled placeholder cannot follow.
+    return p.numel() <= 1 or (p.dim() <= 1 and p.numel() <= _RAM_1D_MAX_NUMEL)
 
 
 def _slot_layout(params, devices, tail = ()):

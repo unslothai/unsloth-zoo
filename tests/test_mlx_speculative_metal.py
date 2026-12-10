@@ -8,7 +8,7 @@ import itertools
 import json
 import threading
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -2473,19 +2473,110 @@ def test_qwen4_decode_steps_run_gated_delta_on_the_fused_block_bit_for_bit(qwen4
         run = _clone(cache)
         logits = [lm(mx.array([[token]]), cache = run).logits for token in ids[0][24:28]]
         return _state(SimpleNamespace(logits = logits, hidden_states = None), run)
-    native, block_fn, steps = decoded(), inference._verify_gdn_block, []
+    native, step_fn, steps = decoded(), inference._decode_step, []
     monkeypatch.setattr(inference, "_DECODE_GDN_VERDICTS", {})
-    monkeypatch.setattr(inference, "_verify_gdn_block", lambda *args, **variant: steps.append(args[0].shape) or block_fn(*args, **variant))
+    monkeypatch.setattr(inference, "_decode_step", lambda *args, **variant: steps.append((args[0].shape, variant)) or step_fn(*args, **variant))
     with inference.exact_batch_invariant_decode(model):
         assert _same(native, decoded())
-    # The first layer checks the fused step against the native one, then every layer of every step runs it.
-    assert list(inference._DECODE_GDN_VERDICTS.values()) == [True] and len(steps) == 4 * linear and steps[0][1] == 4
-    # A fused step that differs keeps the native one for good.
+    assert list(inference._DECODE_GDN_VERDICTS.values()) == [True] and len(steps) == 4 * linear
+    assert steps[0] == ((1, 3, steps[0][0][2]), {"l2": True, "sigmoid": True})
+    bcache, n = make_prompt_cache(model.language_model), min(len(ids[0]), len(ids[1])) - 2
+    lm(mx.array([ids[0][:n], ids[1][:n]]), cache = bcache)
+    bstep = lambda: (lambda r: _state(SimpleNamespace(logits = [lm(mx.array([[ids[0][n]], [ids[1][n]]]), cache = r).logits], hidden_states = None), r))(_clone(bcache))
+    bnative = bstep()
+    with inference.exact_batch_invariant_decode(model):
+        assert _same(bnative, bstep()) and steps[-1][0][0] == 2
+    first_lin = next(layer.linear_attn for layer in lm.layers if layer.is_linear)
     monkeypatch.setattr(inference, "_DECODE_GDN_VERDICTS", {})
-    monkeypatch.setattr(inference, "_verify_gdn_block", lambda *args, **variant: (lambda y, *rest: (y + 1, *rest))(*block_fn(*args, **variant)))
-    with caplog.at_level("WARNING"), inference.exact_batch_invariant_decode(model):
-        assert _same(native, decoded())
+    monkeypatch.setattr(inference, "_decode_step", lambda *args, **variant: (lambda w, y, s: (w, y + 1, s))(*step_fn(*args, **variant)))
+    with monkeypatch.context() as zero_out:
+        zero_out.setattr(first_lin, "out_proj", lambda x: mx.zeros((*x.shape[:-1], lm.args.hidden_size), x.dtype))
+        with caplog.at_level("WARNING"), inference.exact_batch_invariant_decode(model):
+            lm(mx.array([[ids[0][24]]]), cache = _clone(cache))
     assert list(inference._DECODE_GDN_VERDICTS.values()) == [False] and "fused gated-delta decode step differs" in caplog.text
+    with inference.exact_batch_invariant_decode(model):
+        assert _same(native, decoded())
+
+
+def test_exact_verify_class_cache_tracks_late_imports_and_contract_patches(qwen4, monkeypatch):
+    import sys
+    from mlx_vlm.models.cache import make_prompt_cache
+    from mlx_vlm.models.qwen3_5 import speculative_verifier as q35_verifier
+    from mlx_vlm.models.qwen4_exp import language as q4_lang
+    from unsloth_zoo.mlx import inference
+    model, ids = qwen4
+    lm = model.language_model
+    cache = make_prompt_cache(lm)
+    lm(mx.array([ids[0][:24]]), cache = cache)
+
+    saved_cs = sys.modules.get("mlx_vlm.speculative.cache_state")
+    saved_gd = sys.modules.get("mlx_vlm.models.qwen3_5.gated_delta")
+    with monkeypatch.context() as patch:
+        patch.delitem(sys.modules, "mlx_vlm.speculative.cache_state", raising = False)
+        with inference.exact_batch_invariant_decode(model):
+            cls_no_cs = type(q4_lang._QWEN4_BATCH_INVARIANT_FORWARD)
+            assert "mlx_vlm.speculative.cache_state" not in sys.modules
+        patch.delitem(sys.modules, "mlx_vlm.models.qwen3_5.gated_delta", raising = False)
+        with inference.exact_batch_invariant_decode(model):
+            cls_missing = type(q4_lang._QWEN4_BATCH_INVARIANT_FORWARD)
+            assert "_gated_delta" not in vars(cls_missing)
+    assert sys.modules.get("mlx_vlm.speculative.cache_state") is saved_cs
+    assert sys.modules.get("mlx_vlm.models.qwen3_5.gated_delta") is saved_gd
+    with inference.exact_batch_invariant_decode(model):
+        assert type(q4_lang._QWEN4_BATCH_INVARIANT_FORWARD) not in (cls_no_cs, cls_missing)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(q35_verifier, "gated_delta_update", lambda *a, **kw: None)
+        with inference.exact_batch_invariant_decode(model):
+            cls_alias = type(q4_lang._QWEN4_BATCH_INVARIANT_FORWARD)
+            assert "_gated_delta" not in vars(cls_alias)
+    with inference.exact_batch_invariant_decode(model):
+        cls_restored = type(q4_lang._QWEN4_BATCH_INVARIANT_FORWARD)
+        assert cls_restored is not cls_alias and "_gated_delta" in vars(cls_restored)
+
+    orig_norm = q35_verifier.Qwen3_5BatchInvariantForward.__dict__["_normalize_gated_delta_qk"]
+    raw_fn = orig_norm.__func__
+    alt_norm = staticmethod(type(raw_fn)(raw_fn.__code__, raw_fn.__globals__, raw_fn.__name__, raw_fn.__defaults__, raw_fn.__closure__))
+    with monkeypatch.context() as patch:
+        patch.setattr(q35_verifier.Qwen3_5BatchInvariantForward, "_normalize_gated_delta_qk", alt_norm)
+        with inference.exact_batch_invariant_decode(model):
+            cls_before = type(q4_lang._QWEN4_BATCH_INVARIANT_FORWARD)
+    monkeypatch.setattr(inference, "_DECODE_GDN_VERDICTS", {})
+    monkeypatch.setattr(inference, "_VERIFY_GDN_VERDICTS", {})
+    monkeypatch.setattr(inference, "_TAPE_VERDICTS", {})
+    with inference.exact_batch_invariant_decode(model):
+        cls_after = type(q4_lang._QWEN4_BATCH_INVARIANT_FORWARD)
+        assert cls_after is not cls_before and "_gated_delta" in vars(cls_after)
+        run = _clone(cache)
+        lm(mx.array([[ids[0][24]]]), cache = run)
+        assert list(inference._DECODE_GDN_VERDICTS.values()) == [True]
+        _, _, tx, _ = lm.speculative_verify_logits(mx.array([ids[0][25:29]]), run, lambda lg: lg)
+        tx.abort()
+        assert len(inference._VERIFY_GDN_VERDICTS) == 1 and all(inference._VERIFY_GDN_VERDICTS.values())
+    info = inference._exact_verify_class.cache_info()
+    for _ in range(2):  # each QSA scope entry installs a new selection route
+        with inference.fused_qsa_attention(model), inference.exact_batch_invariant_decode(model):
+            assert inference._exact_route_native(q4_lang.Qwen4ExpQSAIndexer.select_from_projected) is not None
+    after = inference._exact_verify_class.cache_info()
+    assert after.misses == info.misses and after.hits >= info.hits + 2
+
+    mask = q4_lang._create_qwen3_5_attention_mask
+
+    class Adapter:  # equal stand-ins still have to reach the held copy
+        __eq__, __hash__ = lambda self, other: True, lambda self: 0
+        __call__ = lambda self, *args: mask(*args)
+    with monkeypatch.context() as patch:
+        for _ in range(2):
+            patch.setattr(q4_lang, "_create_qwen3_5_attention_mask", Adapter())
+            with inference.exact_batch_invariant_decode(model):
+                held = vars(type(q4_lang._QWEN4_BATCH_INVARIANT_FORWARD))["_model"]
+                assert held.__globals__["_create_qwen3_5_attention_mask"] is q4_lang._create_qwen3_5_attention_mask
+    with inference.exact_batch_invariant_decode(model):
+        plain = type(q4_lang._QWEN4_BATCH_INVARIANT_FORWARD)
+    with monkeypatch.context() as patch:
+        patch.setattr(q35_verifier, "hasattr", hasattr, raising = False)  # a global the taped gated delta reads
+        with inference.exact_batch_invariant_decode(model):
+            assert type(q4_lang._QWEN4_BATCH_INVARIANT_FORWARD) is not plain
 
 
 @pytest.mark.parametrize("parts", [4, 128, 129])  # releases split in 128, where most heads span the nine shards that fit
@@ -2540,6 +2631,32 @@ def test_resident_ple_lookup_reads_the_stock_rows_on_the_gpu_bit_for_bit(qwen4, 
         assert _bits(table(mx.array(rows)), native[0]) and lookups.call_count == 13 * fits
         raise KeyError
     assert type(table) is language.ShardedEmbedding
+
+
+def test_resident_ple_lookup_accepts_the_training_wrapper_in_eval(qwen4, monkeypatch):
+    from mlx_vlm.models.qwen4_exp import language
+    from unsloth_zoo.mlx import compile as mc, inference, utils
+
+    model, _ = qwen4
+    ngram = next(module for _, module in model.named_modules() if isinstance(module, language.Qwen4ExpNGramEmbedding))
+    table = ngram.ngram_embedding
+    rows = mx.stack((ngram.ngram_heads_offsets, ngram.ngram_heads_offsets + ngram.ngram_heads_vocab_sizes - 1))
+    expected = table(rows)
+    monkeypatch.setattr(language.ShardedEmbedding, "__call__", language.ShardedEmbedding.__call__)
+    monkeypatch.setattr(mc, "_PATCHED_ARCHES", mc._PATCHED_ARCHES.copy())
+    monkeypatch.setattr(mc, "_PATCH_BINDINGS", mc._PATCH_BINDINGS.copy())
+    mc._install_qwen4_exp_compile_patches()
+    monkeypatch.setattr(inference, "_ple_lookup", gpu := Mock(wraps = inference._ple_lookup))
+    monkeypatch.setattr(mc, "_device_sharded_gather", train := Mock(wraps = mc._device_sharded_gather))
+    with inference.resident_ple_lookup(model):
+        assert _bits(table(rows), expected) and gpu.call_count == 1
+        active = utils._MLX_TRAINING_ACTIVE_DEPTH.set(1)
+        try:
+            assert _bits(table(rows), expected) and train.call_count == 1 and gpu.call_count == 1
+        finally:
+            utils._MLX_TRAINING_ACTIVE_DEPTH.reset(active)
+        with patch.object(language.ShardedEmbedding.__call__, "_unsloth_native", lambda *_: expected):
+            assert _bits(table(rows), expected) and gpu.call_count == 1
 
 
 @pytest.mark.parametrize("layout", ["strided", "dtypes", "tiny", "rows"])  # fail at binding, compiling (one-row shards bind constant scales), comparing
@@ -2986,6 +3103,11 @@ def test_the_shortlist_head_takes_the_tables_own_best_of_its_coarse_copys_few(mo
     (head := speculative._ShortlistHead.of(lm(mixed, False))).prepare()
     assert head.nbytes == sum(a.nbytes for a in head._scan)
     assert all(speculative._ShortlistHead.of(lm(uncovered, False)) is None for uncovered in (nn.QuantizedLinear(64, 512, bias = False, bits = 4), nn.Linear(192, 512), narrow, packed(narrow), nn.Linear(192, 8, bias = False), nn.QuantizedLinear(192, 512, bias = False, bits = 2)))
+    for ids, vals in (([99, 7, 42], [3.0, 3.0, 2.0]), ([50, 10, 30], [float("-inf")] * 3), ([50, 10, 30], [1.0, float("nan"), 5.0])):
+        tied_head = speculative._ShortlistHead(dense, 128, 0)
+        tied_head._candidates = lambda h, b = mx.array([ids], mx.uint32), e = mx.array([vals], mx.bfloat16): (b, e)
+        assert mx.array_equal(tied_head.vocabulary_argmax(hidden[:1]), mx.argmax(tied_head.logits(hidden[:1]), axis = -1)).item()
+    assert speculative._ShortlistHead.__call__(SimpleNamespace(_candidates = lambda h: (mx.array([[99, 7, 42]]), mx.array([[3.0, 3.0, 2.0]]))), hidden[:1]).item() == 99
 
 
 @pytest.mark.parametrize("max_lag", [128, 4])
@@ -3098,6 +3220,31 @@ def test_a_head_whose_overrides_name_its_checkpoint_paths_is_built_at_its_stored
     assert built.keys() == {key.removeprefix("mtp.") for key in tensors}
     assert all(mx.array_equal(built[key.removeprefix("mtp.")], value) for key, value in tensors.items())
 
+
+
+@pytest.mark.parametrize("bits", [None, "0"])
+def test_a_bf16_qwen4_head_on_a_quantized_target_is_quantized(qwen4, tmp_path, monkeypatch, bits):
+    import mlx.nn as nn
+    from mlx.utils import tree_flatten
+    from mlx_vlm.speculative.drafters import qwen4_exp_mtp
+    from unsloth_zoo.mlx.speculative import native_mtp_drafter
+    monkeypatch.delenv("UNSLOTH_MLX_DRAFTER_BITS", raising = False) if bits is None else monkeypatch.setenv("UNSLOTH_MLX_DRAFTER_BITS", bits)
+    head = qwen4_exp_mtp.Model(qwen4_exp_mtp.ModelConfig.from_dict({"text_config": QWEN4_TEXT}))
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), {f"mtp.{k}": v for k, v in tree_flatten(head.parameters())}, metadata = {"format": "mlx"})
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "qwen4_exp", "text_config": QWEN4_TEXT}))
+    model = native_mtp_drafter(tmp_path, qwen4[0]).model
+    layer = model.layers[0]
+    assert isinstance(model.fc_hidden, nn.QuantizedLinear) is (bits is None) and type(layer.mlp.gate) is nn.Linear
+    assert bits is not None or (model.fc_hidden.bits, model.fc_hidden.group_size) == (4, 64)
+
+
+def test_a_head_without_mlx_vlm_mtp_base_keeps_its_class(monkeypatch):
+    import sys
+    from unsloth_zoo.mlx import speculative
+    head = SimpleNamespace()
+    monkeypatch.delitem(sys.modules, "mlx_vlm.speculative.drafters.mtp_base", raising = False)
+    speculative._enable_direct_shortlist(head)
+    assert type(head) is SimpleNamespace
 
 def _qwen4_moe_config(model):
     args = model.language_model.args
@@ -3568,18 +3715,34 @@ def test_a_qwen4_head_drafts_from_the_target_tables_shortlist(qwen4, monkeypatch
     assert S.HeadDrafter(head, model)._shortlist is None and drafter._shortlist.table is table
     (full_head := S._head_drafter(head, model, max_lag = 4))._shortlist = None
     native = _run(model, ids, 48, _script(("draft", 3), ("copy", 4)), SamplingParams(), drafter = full_head)
-    calls, logits = [], S._ShortlistHead.logits
-    monkeypatch.setattr(S._ShortlistHead, "logits", lambda self, hidden: calls.append((hidden, logits(self, hidden))) or calls[-1][1])
+    calls, logits_calls, call = [], [], S._ShortlistHead.vocabulary_argmax
+    logits = S._ShortlistHead.logits
+    monkeypatch.setattr(S._ShortlistHead, "vocabulary_argmax", lambda self, hidden: calls.append((hidden, call(self, hidden))) or calls[-1][1])
+    monkeypatch.setattr(S._ShortlistHead, "logits", lambda self, hidden: logits_calls.append(hidden) or logits(self, hidden))
+    monkeypatch.setattr(S._ShortlistHead, "__call__", lambda self, hidden: pytest.fail("candidate-order pick"))
     out, drafted, _ = _run(model, ids, 48, _script(("draft", 3), ("copy", 4)), SamplingParams(), drafter = drafter)
-    # Verification alone decides the output; only the proposals differ.
-    assert out == native[0] and all(n for n, _ in drafted.values())
-    hidden, sparse = (mx.concatenate([c[i].reshape(-1, c[i].shape[-1]) for c in calls]) for i in (0, 1))
+    assert out == native[0] and all(n for n, _ in drafted.values()) and calls and not logits_calls
+    hidden = mx.concatenate([c[0].reshape(-1, c[0].shape[-1]) for c in calls])
+    chosen = mx.concatenate([c[1].reshape(-1) for c in calls])
+    sparse = logits(drafter._shortlist, hidden)
     full, kept = table(hidden), mx.isfinite(sparse)
     assert (kept.sum(-1) == 2).all().item() and mx.allclose(mx.where(kept, sparse, 0), mx.where(kept, full, 0), atol = 0.05).item()
-    # Tied candidates may resolve to either token, so compare the score each pick reaches rather than its index.
-    chosen = mx.concatenate([drafter._shortlist(c[0]).reshape(-1) for c in calls])
-    assert (mx.take_along_axis(sparse, chosen[:, None], axis = -1).squeeze(-1) == sparse.max(axis = -1)).all().item()
+    assert mx.array_equal(chosen, mx.argmax(sparse, axis = -1)).item()
     assert not mx.array_equal(mx.argmax(sparse, axis = -1), mx.argmax(full, axis = -1)).item()
+    row, _ = drafter.start(ids[0][:8], mx.zeros((1, 8, head.args.hidden_size * head.args.hc_count), mx.bfloat16), ids[0][8])
+    pre_hc = row.head._seed_hidden
+    logits_calls.clear()
+    fixed = lambda x: mx.full(x.shape[:-1], 5, mx.int32)
+    row.head._set_seed_from_hidden(calls[0][0], fixed, False)
+    row.head._seed_hidden = pre_hc
+    assert len(logits_calls) == 1 and (row.head.draft_block(0, None, None, 3, fixed, greedy = False) == 5).all().item() and len(logits_calls) == 2
+    base, rebound, seed = type(row.head).__mro__[1], [], type(row.head).__mro__[1]._set_seed_from_hidden
+    monkeypatch.setattr(base, "_set_seed_from_hidden", lambda self, *a: rebound.append(a))
+    row.head._set_seed_from_hidden(calls[0][0], None, True)
+    monkeypatch.setattr(base, "_set_seed_from_hidden", seed)
+    monkeypatch.setattr(base, "draft_block", lambda self, *a, **k: rebound.append(a))
+    row.head.draft_block(0, None, None, 3, None, greedy = True)
+    assert len(rebound) == 2
 
 
 def _assert_head_early_replay(drafter, ids, cancel):

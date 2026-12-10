@@ -2550,6 +2550,7 @@ def create_new_function(
             "try:\n"
             "    from moe_utils import (\n"
             "        forward_moe_backend,\n"
+            "        forward_moe_backend_rows,\n"
             "        select_moe_backend,\n"
             "        forward_native_grouped_mm,\n"
             "        forward_triton_grouped_gemm,\n"
