@@ -1314,6 +1314,82 @@ def test_block_swap_credits_host_loaded_layers_when_the_arena_registers_in_place
     BlockSwap(blocks, 6, device = "cuda").remove()
 
 
+def _pretend_windows(monkeypatch):
+    """Make the install take its Windows branch (the arena is committed in full up front) on any OS."""
+    import os, types
+    fake_os = types.ModuleType("os")
+    fake_os.__dict__.update(os.__dict__)
+    fake_os.name = "nt"
+    monkeypatch.setattr(_mod, "os", fake_os)
+    monkeypatch.setattr(_mod, "_arena_commits_up_front", lambda: True, raising = False)
+
+
+def test_block_swap_packs_host_loaded_layers_per_block_when_the_arena_commits_up_front(monkeypatch):
+    import sys, os, copy
+    if not torch.cuda.is_available() or os.name == "nt" or not _mod._can_register():
+        __import__("pytest").skip("needs CUDA")
+    # Windows commits one arena for every swapped layer before any original is released, so layers the load
+    # already put in host RAM would be held twice. Free RAM for only half of them used to refuse the install;
+    # one buffer per block, each original released right after it is packed, holds them once.
+    torch.manual_seed(0)
+    blocks = nn.ModuleList([_XBlock(256) for _ in range(8)])
+    ref = copy.deepcopy(blocks).cuda()
+    blocks[:2].cuda(); blocks[2:].cpu()
+    need = sum(p.numel() * p.element_size() for b in blocks[2:] for p in b.parameters())
+    _pretend_windows(monkeypatch)
+    monkeypatch.setattr(_mod, "_host_reserve", lambda total: 0)
+    monkeypatch.setitem(sys.modules, "psutil", _fake_psutil(need // 2))
+    monkeypatch.setenv("UNSLOTH_OFFLOAD_DISK", "0")
+    x = torch.randn(4, 256, device = "cuda")
+    enc = torch.randn(4, 256, device = "cuda")
+    with torch.no_grad():
+        want = x
+        for b in ref:
+            want = b(want, enc)
+    sw = BlockSwap(blocks, 6, prefetch_depth = 1, device = "cuda")
+    try:
+        assert sw._per_block_pack
+        with torch.no_grad():
+            got = x
+            for b in blocks:
+                got = b(got, enc)
+        torch.cuda.synchronize()
+        assert torch.equal(got, want)
+    finally:
+        sw.remove()
+
+
+def test_block_swap_keeps_one_arena_when_it_fits_even_if_it_commits_up_front(monkeypatch):
+    import sys, os
+    if not torch.cuda.is_available() or os.name == "nt" or not _mod._can_register():
+        __import__("pytest").skip("needs CUDA")
+    # Room for the whole arena beside the originals: the install path is unchanged.
+    blocks = nn.ModuleList([_XBlock(256) for _ in range(8)])
+    blocks[:2].cuda(); blocks[2:].cpu()
+    need = sum(p.numel() * p.element_size() for b in blocks[2:] for p in b.parameters())
+    _pretend_windows(monkeypatch)
+    monkeypatch.setattr(_mod, "_host_reserve", lambda total: 0)
+    monkeypatch.setitem(sys.modules, "psutil", _fake_psutil(4 * need))
+    sw = BlockSwap(blocks, 6, device = "cuda")
+    assert not getattr(sw, "_per_block_pack", False)
+    sw.remove()
+
+
+def test_block_swap_still_refuses_when_even_per_block_packing_does_not_fit(monkeypatch):
+    import sys, os, pytest
+    if not torch.cuda.is_available() or os.name == "nt" or not _mod._can_register():
+        __import__("pytest").skip("needs CUDA")
+    blocks = nn.ModuleList([_XBlock(256) for _ in range(8)])
+    blocks[:2].cuda(); blocks[2:].cpu()
+    one = sum(p.numel() * p.element_size() for p in blocks[2].parameters())
+    _pretend_windows(monkeypatch)
+    monkeypatch.setattr(_mod, "_host_reserve", lambda total: 0)
+    monkeypatch.setitem(sys.modules, "psutil", _fake_psutil(one // 4))
+    monkeypatch.setenv("UNSLOTH_OFFLOAD_DISK", "0")
+    with pytest.raises(ValueError, match = "offload_layers asked for 6 layers"):
+        BlockSwap(blocks, 6, device = "cuda")
+
+
 def test_host_fit_splits_free_ram_between_local_ranks(monkeypatch):
     import sys, pytest
     # 20 GiB free less a 4.8 GiB reserve is 15.2 GiB: 10 GiB fits one rank, not each of two.

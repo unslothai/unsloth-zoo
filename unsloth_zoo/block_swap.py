@@ -551,6 +551,11 @@ def _host_chunk(nbytes, budget):
     return torch.empty(nbytes, dtype = torch.uint8), 0
 
 
+def _arena_commits_up_front():
+    """Windows commits a host allocation in full when it is made, so the registered arena is charged at once."""
+    return os.name == "nt"
+
+
 def _can_register():
     return (_PINNED_MEMORY_AVAILABLE and os.environ.get("UNSLOTH_DISABLE_PINNED_MEMORY", "0") != "1"
             and torch.cuda.is_available() and hasattr(torch.cuda.cudart(), "cudaHostRegister"))
@@ -1738,11 +1743,12 @@ class BlockSwap:
             if not _can_register():
                 # The chunked fallback commits whole chunks, rounded up to powers of two (padding included).
                 commits = _chunked_commits([{} if d else b.sizes for b, d in zip(self.blocks, on_disk)])
-            elif os.name == "nt":
+            elif _arena_commits_up_front() and not self._per_block_pack:
                 # Windows commits the whole registered arena up front.
                 commits = [sum(sizes)] * len(sizes)
             else:
-                # The Linux registered arena is pageable and fills block by block as it is written.
+                # The Linux registered arena is pageable and fills block by block as it is written; the per-block
+                # buffers (_pack_per_block) are committed one block at a time.
                 commits = list(itertools.accumulate(sizes))
             credits = self._host_credit
             if getattr(self, "_spill_first", False):
@@ -1753,6 +1759,7 @@ class BlockSwap:
             need = commits[-1] if commits else 0
             return sizes, walk, need, walk.pending(-1), need - sum(sizes)
 
+        self._per_block_pack = False
         sizes, self._host_walk, need, peak, slack = host_walk()
         try:
             # Before the host check: compressing packs through one raw region of scratch at a time.
@@ -1780,23 +1787,39 @@ class BlockSwap:
                     self._host_own = _check_host_fit(sizes + ([staging] if staging else []), on_host = need - peak,
                                                      slack = slack)
             except ValueError as e:
-                if not self._plan_disk(e):
-                    raise
-                self._compress, self._decoders, self._encode_scratch = False, {}, 0
-                self._spill_first = True
-                while True:
+                fitted = False
+                if _arena_commits_up_front() and _can_register() and any(self._host_credit):
+                    # The whole arena is committed before any original is released, so layers the load already
+                    # put in host RAM would be held twice. One exact-size buffer per block, each original released
+                    # right after its block is packed, holds them once: try that before refusing or spilling.
+                    self._per_block_pack = True
                     sizes, self._host_walk, need, peak, slack = host_walk()
-                    freed = sum(self._host_credit[k] for k in self._to_spill if k < len(self._host_credit))
                     try:
-                        self._host_own = _check_host_fit(sizes + [self._staging_bytes()],
-                                                         on_host = need - peak + freed, slack = slack)
-                        break
+                        self._host_own = _check_host_fit(sizes + ([staging] if staging else []),
+                                                         on_host = need - peak, slack = slack)
+                        fitted = True
+                        self._compress, self._decoders, self._encode_scratch = False, {}, 0
                     except ValueError:
-                        more = [k for k, b in enumerate(self.blocks) if b.disk is None and k not in self._to_spill
-                                and k not in self._vram and len(b.sizes) == 1 and b.params]
-                        if not more:
-                            raise
-                        self._to_spill = set(self._to_spill) | {more[-1]}
+                        self._per_block_pack = False
+                        sizes, self._host_walk, need, peak, slack = host_walk()
+                if not fitted:
+                    if not self._plan_disk(e):
+                        raise
+                    self._compress, self._decoders, self._encode_scratch = False, {}, 0
+                    self._spill_first = True
+                    while True:
+                        sizes, self._host_walk, need, peak, slack = host_walk()
+                        freed = sum(self._host_credit[k] for k in self._to_spill if k < len(self._host_credit))
+                        try:
+                            self._host_own = _check_host_fit(sizes + [self._staging_bytes()],
+                                                             on_host = need - peak + freed, slack = slack)
+                            break
+                        except ValueError:
+                            more = [k for k, b in enumerate(self.blocks) if b.disk is None and k not in self._to_spill
+                                    and k not in self._vram and len(b.sizes) == 1 and b.params]
+                            if not more:
+                                raise
+                            self._to_spill = set(self._to_spill) | {more[-1]}
         except Exception:
             self._decoders = {}
             _end_host_session()
@@ -2301,6 +2324,8 @@ class BlockSwap:
             # Not published: the host walk counts VRAM-tier blocks as zero bytes and assumes every block through
             # the published index is packed, which host blocks before it are not yet.
         # Block by block, releasing each original as soon as it is packed: never two host copies of the tail.
+        if getattr(self, "_per_block_pack", False):
+            return self._pack_per_block()
         if self._pack_registered():
             return
         left = sum(b.nbytes() for k, b in enumerate(self.blocks) if not self._off_host(k))
@@ -2341,6 +2366,41 @@ class BlockSwap:
             if scratch and not any(b.compressible() for b in self.blocks[k + 1:]):
                 scratch = 0
             _publish_host_pending(walk.pending(k) + scratch)
+
+    def _pack_per_block(self):
+        """One exact-size pageable buffer per block, page-locked in place up to the budget. Used where one arena
+        is committed in full up front (Windows) and would hold every host-loaded original twice: here only the
+        block being packed is held twice, as on Linux."""
+        global _PINNED_MEMORY_AVAILABLE
+        bufs = []
+        for k, b in enumerate(self.blocks):
+            if k in self._vram or self._to_disk(k, b):
+                continue
+            buf = _lazy_host_empty(b.nbytes())
+            regions, used = {}, 0
+            for d, need in b.sizes.items():
+                regions[d] = buf[used:used + need]
+                used += need
+            b.pack(regions)
+            self._release(b)
+            self._chunks.append(buf)
+            bufs.append(buf)
+            self._publish_packed(k)
+        # Pin whole blocks only, in block order, as the single arena does.
+        budget = _pin_budget()
+        if not _host_swaps():
+            budget += sum(buf.numel() for buf in bufs)
+        for buf in bufs:
+            if buf.numel() == 0:
+                continue
+            if self.pinned_bytes + buf.numel() > budget:
+                break
+            try:
+                self._chunks.append(_Registered(buf, buf.numel()))
+            except Exception:
+                _PINNED_MEMORY_AVAILABLE = False
+                break
+            self.pinned_bytes += buf.numel()
 
     def _pack_registered(self):
         # One exact-size pageable arena, page-locked in place up to the budget (cudaHostRegister).
