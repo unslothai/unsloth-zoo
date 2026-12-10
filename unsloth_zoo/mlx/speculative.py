@@ -3018,11 +3018,12 @@ def _shortlist_head_class(cls: type) -> type:
 def _enable_direct_shortlist(head: nn.Module) -> None:
     from .inference import _resolved_bindings
 
-    if _resolved_bindings(_SHORTLIST_HEAD_CONTRACT) is None:
+    # mlx-vlm < 0.8 has no mtp_base, and an unimported module resolves as intact.
+    base = getattr(sys.modules.get("mlx_vlm.speculative.drafters.mtp_base"), "AutoregressiveMTPDraftModel", None)
+    if base is None or _resolved_bindings(_SHORTLIST_HEAD_CONTRACT) is None:
         return
-    base = sys.modules["mlx_vlm.speculative.drafters.mtp_base"].AutoregressiveMTPDraftModel
     cls = type(head)
-    if cls._set_seed_from_hidden is base._set_seed_from_hidden and cls.draft_block is base.draft_block:
+    if isinstance(head, base) and cls._set_seed_from_hidden is base._set_seed_from_hidden and cls.draft_block is base.draft_block:
         head.__class__ = _shortlist_head_class(cls)
 
 

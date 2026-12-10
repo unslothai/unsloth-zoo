@@ -3104,6 +3104,31 @@ def test_a_head_whose_overrides_name_its_checkpoint_paths_is_built_at_its_stored
     assert all(mx.array_equal(built[key.removeprefix("mtp.")], value) for key, value in tensors.items())
 
 
+
+@pytest.mark.parametrize("bits", [None, "0"])
+def test_a_bf16_qwen4_head_on_a_quantized_target_is_quantized(qwen4, tmp_path, monkeypatch, bits):
+    import mlx.nn as nn
+    from mlx.utils import tree_flatten
+    from mlx_vlm.speculative.drafters import qwen4_exp_mtp
+    from unsloth_zoo.mlx.speculative import native_mtp_drafter
+    monkeypatch.delenv("UNSLOTH_MLX_DRAFTER_BITS", raising = False) if bits is None else monkeypatch.setenv("UNSLOTH_MLX_DRAFTER_BITS", bits)
+    head = qwen4_exp_mtp.Model(qwen4_exp_mtp.ModelConfig.from_dict({"text_config": QWEN4_TEXT}))
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), {f"mtp.{k}": v for k, v in tree_flatten(head.parameters())}, metadata = {"format": "mlx"})
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "qwen4_exp", "text_config": QWEN4_TEXT}))
+    model = native_mtp_drafter(tmp_path, qwen4[0]).model
+    layer = model.layers[0]
+    assert isinstance(model.fc_hidden, nn.QuantizedLinear) is (bits is None) and type(layer.mlp.gate) is nn.Linear
+    assert bits is not None or (model.fc_hidden.bits, model.fc_hidden.group_size) == (4, 64)
+
+
+def test_a_head_without_mlx_vlm_mtp_base_keeps_its_class(monkeypatch):
+    import sys
+    from unsloth_zoo.mlx import speculative
+    head = SimpleNamespace()
+    monkeypatch.delitem(sys.modules, "mlx_vlm.speculative.drafters.mtp_base", raising = False)
+    speculative._enable_direct_shortlist(head)
+    assert type(head) is SimpleNamespace
+
 def _qwen4_moe_config(model):
     args = model.language_model.args
     pinned = {k: getattr(args, k) for k in ("indexer_head_dim", "split_ngram_parts", "output_gate_type", "rope_parameters")}
