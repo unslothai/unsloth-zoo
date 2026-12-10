@@ -9726,19 +9726,43 @@ _VERIFY_GDN_VERDICTS = {}
 _VERIFY_GDN_FOLDS = {}
 
 
+class _GDNConvWindow:
+    # ArraysCache retains a slice of the concatenated inputs when a token prefix commits.
+    def __init__(self, prefix, current):
+        self.prefix, self.current = prefix, current
+        self.shape = (prefix.shape[0], prefix.shape[1] + current.shape[1], prefix.shape[2])
+        self.dtype = current.dtype
+
+    def __getitem__(self, indices):
+        batch, steps = indices
+        start, stop, _ = steps.indices(self.shape[1])
+        width = self.prefix.shape[1]
+        if start >= width:
+            return self.current[batch, start - width : stop - width]
+        if stop <= width:
+            return self.prefix[batch, start : stop]
+        return mx.concatenate([self.prefix[batch, start:], self.current[batch, : stop - width]], axis = 1)
+
+
 @functools.cache
-def _verify_gdn_kernel(fold = False):
+def _verify_gdn_kernel(fold = False, split = False):
     try:
         header = mx.metal.is_available() and nax._mlx_kernel_header("unary_ops.h")
         binary = header and nax._mlx_kernel_header("binary_ops.h")
+        source = _VERIFY_GDN_FOLD_SOURCE if fold else _VERIFY_GDN_SOURCE
+        if split:
+            address = "conv_input[(row * (K - 1 + L) + t + tap) * C + c]"
+            assert source.count(address) == 1
+            source = source.replace(address, "(t + tap < K - 1 ? prefix[(row * (K - 1) + t + tap) * C + c]"
+                                             " : conv_input[(row * L + t + tap - (K - 1)) * C + c])")
         return binary and mx.fast.metal_kernel(
-            name = "unsloth_gated_delta_verify_block" + "_folded" * fold,
-            input_names = ["conv_input", "conv_weight", "a", "b", "A_log", "dt_bias", "z", "norm_weight", "q_scale",
+            name = "unsloth_gated_delta_verify_block" + "_folded" * fold + "_split" * split,
+            input_names = ["conv_input", *(["prefix"] if split else []), "conv_weight", "a", "b", "A_log", "dt_bias", "z", "norm_weight", "q_scale",
                            "k_scale", "qk_eps", "norm_eps", "state_in", "length",
                            *(("pending_k", "pending_v", "pending_a", "pending_b", "retained", "pending_length") if fold else ())],
             output_names = ["y", "state_out", "q_out", "k_out", "v_out", *(("advanced",) if fold else ())],
             header = header + binary,
-            compile_options = {"math_mode": "safe"}, source = _VERIFY_GDN_FOLD_SOURCE if fold else _VERIFY_GDN_SOURCE,
+            compile_options = {"math_mode": "safe"}, source = source,
         ) or None
     except (AttributeError, TypeError):
         return None
@@ -9778,11 +9802,14 @@ def _verify_gdn_launch(conv_input, weight, a, b, A_log, dt_bias, z, norm_weight,
         kernel = _verify_gdn_tree_kernel(bool(pending), True)
         rows = _gdn_chain_path(L) if tree is None else (tree.depth, tree.path)
     else:
-        kernel = _verify_gdn_kernel(bool(pending)) if tree is None else _verify_gdn_tree_kernel(bool(pending))
+        kernel = (_verify_gdn_kernel(bool(pending), isinstance(conv_input, _GDNConvWindow))
+                  if tree is None else _verify_gdn_tree_kernel(bool(pending)))
         rows = () if tree is None else tree
     final_shape = [] if pathsum else [state.shape]
+    conv_operands = ((conv_input.current, conv_input.prefix) if isinstance(conv_input, _GDNConvWindow)
+                     else (conv_input,))
     outputs = kernel(
-        inputs = [conv_input, weight, a, b, A_log, dt_bias, z, norm_weight, q_scale, k_scale, qk_norm_eps, norm_eps,
+        inputs = [*conv_operands, weight, a, b, A_log, dt_bias, z, norm_weight, q_scale, k_scale, qk_norm_eps, norm_eps,
                   state, L, *rows, *pending],
         template = [("T", dtype), ("PT", a.dtype if a.dtype == dt_bias.dtype else mx.float32), ("K", weight.shape[1]),
                     ("LMAX", _VERIFY_GDN_MAX_ROWS), ("Hk", key_heads), ("Hv", value_heads), ("Dk", Dk), ("Dv", Dv),
@@ -10027,7 +10054,7 @@ def _verify_gdn_folded(key, folded, fused, entry):
     return reference
 
 
-def _verify_gdn(self, layer, inputs, cache, route, with_states, qk_eps, l2 = False):
+def _verify_gdn(self, layer, inputs, cache, route, with_states, qk_eps, l2 = False, split_window = False):
     """The verifier's `_gated_delta` for a block `_verify_gdn_fits` took, its convolution through gated norm fused
     once a first block matched the stock ops bit for bit; the commit replays the kernel's q/k/v like a taped block's.
     A block on a partly retained one's unevaluated replay starts from that block's entry state instead, once a first
@@ -10039,21 +10066,30 @@ def _verify_gdn(self, layer, inputs, cache, route, with_states, qk_eps, l2 = Fal
     conv_state = cache[0]
     if conv_state is None or conv_state.shape[0] != batch:
         conv_state = mx.zeros((batch, K - 1, layer.conv_dim), dtype = inputs.dtype)
-    conv_input = mx.concatenate([conv_state, mixed_qkv], axis = 1)
-    cache.update_window(0, conv_input, K - 1, lengths = cache.lengths)
-    dtype = conv_input.dtype
+    dtype = mixed_qkv.dtype
+    if conv_state.dtype != dtype:
+        dtype = mx.result_type(conv_state, mixed_qkv)
     tree = getattr(_VERIFY_STATE, "tree", None)
     sigmoid = getattr(layer.norm, "activation", None) == "sigmoid"
     fits = all(t.dtype == dtype for t in (z, a, b)) and a.shape == b.shape == (batch, length, layer.num_v_heads)
     pathsum = (_pathsum_rows(length) and K == 4 and _pathsum_head_layout(Hk, layer.num_v_heads)
                and layer.A_log.dtype == layer.dt_bias.dtype == dtype == inputs.dtype and not l2 and not sigmoid)
+    lengths = cache.lengths
+    channels = 2 * Hk * layer.head_k_dim + layer.num_v_heads * Dv
+    split = (split_window and batch == 1 and length >= K - 1 and tree is None and not pathsum
+             and lengths is None and conv_state.shape == (batch, K - 1, channels)
+             and mixed_qkv.shape == (batch, length, channels) and conv_state.dtype == mixed_qkv.dtype)
+    conv_input = (_GDNConvWindow(conv_state, mixed_qkv) if split
+                  else mx.concatenate([conv_state, mixed_qkv], axis=1))
+    cache.update_window(0, conv_input, K - 1, lengths = lengths)
     deferred_store = getattr(_VERIFY_STATE, "deferred", None)
     deferred = None if deferred_store is None else deferred_store.get(id(cache))
+    geometry = (length, Hk, layer.num_v_heads, K, dtype, a.dtype, b.dtype, layer.A_log.dtype, layer.dt_bias.dtype,
+                qk_eps, layer.norm.eps, split)
     if deferred is not None:
         _, _, d_replay, d_rows, _, _, d_path = deferred
         initial = cache.cache[1]
-        key = (length, Hk, layer.num_v_heads, K, dtype, a.dtype, b.dtype, layer.A_log.dtype, layer.dt_bias.dtype,
-               getattr(initial, "dtype", None), qk_eps, layer.norm.eps, l2, sigmoid)
+        key = (*geometry, getattr(initial, "dtype", None), l2, sigmoid)
         verdict = _VERIFY_GDN_VERDICTS.get(key)
         _, pending_k, pending_v, pending_a, pending_b, A_log, dt_bias, pending_entry = d_replay.args
         can_defer = (fits and verdict and _TAPE_VERDICTS.get(verdict)
@@ -10091,8 +10127,7 @@ def _verify_gdn(self, layer, inputs, cache, route, with_states, qk_eps, l2 = Fal
     initial = cache[1]
     pending = cache.__dict__.pop("_unsloth_pending", None)
     retained_path = cache.__dict__.pop("_unsloth_pending_path", None)
-    key = (length, Hk, layer.num_v_heads, K, dtype, a.dtype, b.dtype, layer.A_log.dtype, layer.dt_bias.dtype,
-           getattr(initial, "dtype", None), qk_eps, layer.norm.eps, l2, sigmoid)
+    key = (*geometry, getattr(initial, "dtype", None), l2, sigmoid)
     verdict = _VERIFY_GDN_VERDICTS.get(key)
     block = lambda state: (
         conv_input, layer.conv1d.weight.reshape(layer.conv_dim, K), a, b, layer.A_log, layer.dt_bias, z,
@@ -10128,7 +10163,7 @@ def _verify_gdn(self, layer, inputs, cache, route, with_states, qk_eps, l2 = Fal
     elif tree is not None:
         raise RuntimeError("a draft tree's block needs its width's fused verify block")
     else:
-        conv_output = nn.silu(layer.conv1d(conv_input))
+        conv_output = nn.silu(layer.conv1d(conv_input[:, :] if split else conv_input))
         q, k, v = [value.reshape(batch, length, heads, width) for value, heads, width in zip(
             mx.split(conv_output, [layer.key_dim, 2 * layer.key_dim], -1), [Hk, Hk, layer.num_v_heads],
             [layer.head_k_dim, layer.head_k_dim, Dv])]
@@ -10162,6 +10197,16 @@ def _verify_gdn(self, layer, inputs, cache, route, with_states, qk_eps, l2 = Fal
 
 _DECODE_GDN_VERDICTS = {}
 _DECODE_GDN_CONTRACT = {"mlx_vlm.models.cache": {"ArraysCache.update_window": "5580299b90d3a0b1"}}
+_GDN_WINDOW_METHODS = {
+    "update_window": "5580299b90d3a0b1",
+    "record_speculative_window": "5d1e2ca5ac5b2419",
+    "_select_speculative_window": "d12ec2f580643a63",
+    "commit_speculation": "a36c75395d84c19f",
+}
+_GDN_WINDOW_NAMES = frozenset(_GDN_WINDOW_METHODS)
+_GDN_WINDOW_CONTRACT = {"mlx_vlm.models.cache": {
+    f"ArraysCache.{name}": fingerprint for name, fingerprint in _GDN_WINDOW_METHODS.items()
+}}
 # The qwen4_exp forward body that submits each layer as it builds it, rebound to hold those submissions back.
 _STAGED_ROWS_CONTRACT = {"mlx_vlm.models.qwen4_exp.language": {"Qwen4ExpBatchInvariantForward._model": "5148d15462bdbae0"}}
 _STAGED_ROWS_OFF = []
@@ -11594,6 +11639,8 @@ def _exact_verify_state_key(base, name):
     ]
     if family.entry == "__call__":
         contracts.extend((_DECODE_GDN_CONTRACT, _STAGED_ROWS_CONTRACT))
+    if family.language == "mlx_vlm.models.qwen4_exp.language":
+        contracts.append(_GDN_WINDOW_CONTRACT)
     if family.capabilities.get("verify_ffn") is not None:
         contracts.extend((_CONV_SILU_CONTRACT, _NAX_QMM_CONTRACT))
     if family.capabilities.get("attention") is not None:
@@ -11627,6 +11674,8 @@ def _exact_verify_state_key(base, name):
         _SameBinding(getattr(language, "Qwen4ExpBatchInvariantForward", None)),
         _SameBinding(getattr(language, "Qwen4ExpRMSNorm", None)),
     ]
+    if family.language == "mlx_vlm.models.qwen4_exp.language":
+        state.append(_resolve_dotted(sys.modules.get("mlx_vlm.models.cache"), "ArraysCache"))
     seen = set()
     for contract in contracts:
         if not contract:
@@ -11649,6 +11698,154 @@ def _exact_verify_state_key(base, name):
                 target = raw if isinstance(raw, staticmethod) else _binding_target(ns, attr, getattr(holder, attr, None))
                 state.append((mod, _SameBinding(target)))
     return tuple(state)
+
+
+_QSA_PENDING_MATERIALIZE_LIMIT = 1024
+
+
+class _PendingQSA(NamedTuple):
+    indexer: object
+    xs: list
+    positions: list
+    forward_linear: Callable
+    base_len: int
+    stream: object
+
+
+def _qsa_defer_eligible(indexer, x):
+    proj = indexer.index_qk_proj
+    key_start = indexer.n_heads * indexer.head_dim
+    key_width = indexer.kv_heads * indexer.head_dim
+    return (x.dtype in (mx.bfloat16, mx.float16)
+            and x.shape[-1] % 512 == 0 and key_start % 8 == 0 and key_width % 8 == 0
+            and isinstance(proj, nn.QuantizedLinear)
+            and (type(proj).__call__ is nn.QuantizedLinear.__call__ or type(proj).__call__ in _ONE_ROW_STOCK_CALLS)
+            and not proj.training and not proj.trainable_parameters()
+            and "bias" not in proj and "biases" in proj and proj.mode == "affine"
+            and proj.bits in (4, 8) and proj.group_size in (32, 64)
+            and proj.scales.dtype == x.dtype and proj.biases.dtype == x.dtype
+            and "_unsloth_lane_qmm" not in proj.__dict__ and indexer.kv_heads == 1
+            and proj.weight.shape[0] == key_start + key_width)
+
+
+@contextmanager
+def _on_stream(stream):
+    # mx.stream restores only the entering device's default stream, so a CPU reader would keep the GPU default replaced.
+    previous = mx.default_stream(stream.device)
+    try:
+        with mx.stream(stream):
+            yield
+    finally:
+        mx.set_default_stream(previous)
+
+
+def _flush_qsa_pending(cache):
+    pending = cache.__dict__.pop("_unsloth_qsa_pending", None)
+    base = getattr(type(cache), "_unsloth_deferred_qsa_native", None)
+    if base is not None:
+        cache.__class__ = base
+    if not pending:
+        return
+    indexer, xs, ps, forward_linear, base_len, stream = pending
+    # Project on the deferring decode step's stream, whichever stream reads the state.
+    with _on_stream(stream):
+        key_start = indexer.n_heads * indexer.head_dim
+        key_width = indexer.kv_heads * indexer.head_dim
+        proj = indexer.index_qk_proj
+        xcat = xs[0] if len(xs) == 1 else mx.concatenate(xs, axis = 1)
+        if _qsa_defer_eligible(indexer, xcat):
+            k_end = key_start + key_width
+            # Reshape to (-1, 1, D) so each row runs the same 1-row qmv kernel as eager decode for bitwise parity.
+            raw_keys = mx.quantized_matmul(
+                xcat.reshape(-1, 1, xcat.shape[-1]),
+                proj.weight[key_start:k_end][None],
+                proj.scales[key_start:k_end][None],
+                proj.biases[key_start:k_end][None],
+                transpose = True,
+                group_size = proj.group_size,
+                bits = proj.bits,
+                mode = proj.mode,
+            ).reshape(*xcat.shape[:2], key_width)
+        else:
+            raw_keys = mx.concatenate([forward_linear(proj, xi)[..., key_start:key_start + key_width] for xi in xs], axis = 1)
+        if len(ps) == 1:
+            pos = ps[0]
+        else:
+            max_ndim = max(p.ndim for p in ps)
+            if any(p.ndim != max_ndim for p in ps):
+                planes = next(p.shape[0] for p in ps if p.ndim == max_ndim)
+                ps = [mx.broadcast_to(p[None], (planes, *p.shape)) if p.ndim == 2 else p for p in ps]
+            pos = mx.concatenate(ps, axis = -1)
+        if "index_offset" in cache.__dict__:
+            cache.__dict__["index_offset"] = base_len
+        cache.update_indexer(raw_keys, pos)
+
+
+@functools.cache
+def _deferred_qsa_cache_class(base):
+    def _attr_prop(name):
+        def fget(self):
+            _flush_qsa_pending(self)
+            return getattr(self, name)
+
+        def fset(self, value):
+            _flush_qsa_pending(self)
+            setattr(self, name, value)
+
+        return property(fget, fset)
+
+    def _method(name):
+        def wrapped(self, *args, **kwargs):
+            _flush_qsa_pending(self)
+            return getattr(self, name)(*args, **kwargs)
+
+        return wrapped
+
+    def __copy__(self):
+        _flush_qsa_pending(self)
+        return copy.copy(self)
+
+    def __deepcopy__(self, memo):
+        _flush_qsa_pending(self)
+        return copy.deepcopy(self, memo)
+
+    ns = {
+        "_unsloth_deferred_qsa_native": base,
+        "index_keys": _attr_prop("index_keys"),
+        "index_position_ids": _attr_prop("index_position_ids"),
+        "__copy__": __copy__,
+        "__deepcopy__": __deepcopy__,
+    }
+    for name in ("update_indexer", "trim", "extract", "filter", "to_batch", "finalize",
+                 "prepare", "prefix_cache_restore", "clear_index_blocks"):
+        if hasattr(base, name):
+            ns[name] = _method(name)
+    if isinstance(getattr(base, "state", None), property):
+        def state_get(self):
+            _flush_qsa_pending(self)
+            return getattr(self, "state")
+
+        def state_set(self, value):
+            # Replacing cache state supersedes any unprojected dense-regime inputs.
+            self.__dict__.pop("_unsloth_qsa_pending", None)
+            self.__class__ = base
+            setattr(self, "state", value)
+
+        def materializer_state(self):
+            pending = self.__dict__.get("_unsloth_qsa_pending")
+            if pending is None or len(pending.xs) >= _QSA_PENDING_MATERIALIZE_LIMIT:
+                return self.state
+            # Swap to base so base.state bypasses the flushing index_* properties; safe on the generator thread between steps.
+            deferred = self.__class__
+            self.__class__ = base
+            try:
+                return self.state
+            finally:
+                self.__class__ = deferred
+
+        ns["state"] = property(state_get, state_set)
+        ns["_unsloth_materializer_state"] = materializer_state
+    return type(f"_DeferredQSA{base.__name__}", (base,), ns)
 
 
 @functools.cache
@@ -11690,6 +11887,9 @@ def _build_exact_verify_class(base, name, *cache_key):
     # One-row steps only on a forward that also decodes (qwen4_exp); the tape contract pins the `_gated_delta` they mirror.
     decode_bindings = (_resolved_bindings(_DECODE_GDN_CONTRACT)
                        if fused_bindings is not None and entry == "__call__" and tape_bindings is not None else None)
+    split_window_bindings = (_resolved_bindings(_GDN_WINDOW_CONTRACT, report = False)
+                             if fused_bindings is not None and family.language == "mlx_vlm.models.qwen4_exp.language" else None)
+    arrays_cache = _resolve_dotted(sys.modules.get("mlx_vlm.models.cache"), "ArraysCache")
     # A forward reads its disk PLE rows after its prefix is built, so the build overlaps the previous step's GPU
     # work. Only after a step that ran no first-use check: a check evaluates arrays that would read the rows unfilled.
     staged_bindings = (_resolved_bindings(_STAGED_ROWS_CONTRACT)
@@ -11814,7 +12014,11 @@ def _build_exact_verify_class(base, name, *cache_key):
         if fused_bindings is not None and _verify_gdn_fits(layer, inputs, mask, cache) and _verify_bindings_intact(fused_bindings):
             qk_eps = qk_eps_of(layer)
             if qk_eps is not None:
-                return _verify_gdn(self, layer, inputs, cache, route, kernels.gated_delta_update_with_states, qk_eps, l2)
+                split_window = (split_window_bindings is not None and type(cache) is arrays_cache
+                                and _GDN_WINDOW_NAMES.isdisjoint(vars(cache))
+                                and _verify_bindings_intact(split_window_bindings))
+                return _verify_gdn(self, layer, inputs, cache, route, kernels.gated_delta_update_with_states,
+                                   qk_eps, l2, split_window)
         if (store := getattr(_VERIFY_STATE, "deferred", None)) is not None and id(cache) in store:
             _materialize_deferred(cache, store)
         if getattr(_VERIFY_STATE, "tree", None) is not None:
@@ -12041,6 +12245,40 @@ def _build_exact_verify_class(base, name, *cache_key):
         # mlx-vlm verifies a sparse-regime block wider than two rows as ordered pairs. Its own selection branch takes the
         # whole block, each row scored, selected and attended as its decode step (one geometry for any row count).
         indexer, length = attention.indexer, x.shape[1] if x.ndim == 3 else 0
+        cache_base = getattr(type(cache), "_unsloth_deferred_qsa_native", type(cache))
+        if (length == 1 and getattr(_VERIFY_STATE, "serving", False)
+                and cache_base in (language.QSAKVCache, language.QSAQuantizedKVCache, language.BatchQSAKVCache)
+                and not (isinstance(mask, str) and mask == "left_padded_decode")
+                and not indexer.training and _verify_bindings_intact(attention_bindings)
+                and _qsa_defer_eligible(indexer, x)
+                and _stock_linear_pinned(nn.QuantizedLinear.__call__)
+                and os.environ.get("UNSLOTH_MLX_DEFERRED_QSA_INDEXER", "1") != "0"):
+            pending = cache.__dict__.get("_unsloth_qsa_pending")
+            stream = mx.default_stream(mx.default_device())
+            if pending is not None and (pending.indexer is not indexer or pending.stream != stream):
+                _flush_qsa_pending(cache)
+                pending = None
+            if pending is None:
+                cur_k = cache.__dict__.get("index_keys")
+                base_len = (int(cache.__dict__["index_offset"]) if "index_offset" in cache.__dict__
+                            else (0 if cur_k is None else int(cur_k.shape[1])))
+                cur_len = base_len
+            else:
+                base_len, cur_len = pending.base_len, pending.base_len + len(pending.xs)
+            if (cur_len + 1) // indexer.compress_ratio <= indexer.block_topk:
+                pos = position_ids if position_ids is not None else indexer._default_position_ids(x.shape[0], cache.offset, 1)
+                if pending is None:
+                    cache.__dict__["_unsloth_qsa_pending"] = _PendingQSA(indexer, [x], [pos], self._linear, base_len, stream)
+                    cache.__class__ = _deferred_qsa_cache_class(cache_base)
+                else:
+                    pending.xs.append(x)
+                    pending.positions.append(pos)
+                # Advance index_offset eagerly for length queries; _flush_qsa_pending rewinds to base_len before update_indexer.
+                if "index_offset" in cache.__dict__:
+                    cache.__dict__["index_offset"] = cur_len + 1
+                return self._attention(attention, x, mask, cache, position_ids, None)
+        if "_unsloth_qsa_pending" in getattr(cache, "__dict__", ()):
+            _flush_qsa_pending(cache)
         past = getattr(cache, "index_offset", getattr(cache, "offset", 0))
         native = lambda c: base._qsa_attention(self, attention, x, c, position_ids, mask)
         # A single unquantized cache only: the twin below copies its own state, and a quantized one attends densely.
