@@ -1321,14 +1321,16 @@ def _tree_engine(model, monkeypatch, rows = 6):
     return engine, reference, commits
 
 
-def _scored_reply(model, ids, engine, n, join = (0, 0), sampling = None):
+def _scored_reply(model, ids, engine, n, join = (0, 0), sampling = None, processors = ()):
     from unsloth_zoo.mlx.generate import SamplingParams
     from unsloth_zoo.mlx.speculative import EngineRow
     tokens, scores, steps, sampling = {}, {}, 0, sampling or SamplingParams()
 
     def add(uid, max_tokens):
-        cache, first, hidden = _prefill(model.language_model, ids[uid], sampling, (), engine.drafter)
-        engine.add(EngineRow(cache = cache, pending = first, prompt = ids[uid], max_tokens = max_tokens, hidden = hidden, uid = uid, sampling = sampling))
+        shown = processors if uid == 0 else ()
+        cache, first, hidden = _prefill(model.language_model, ids[uid], sampling, shown, engine.drafter)
+        engine.add(EngineRow(cache = cache, pending = first, prompt = ids[uid], max_tokens = max_tokens, hidden = hidden, uid = uid,
+                             sampling = sampling, processors = shown))
         tokens[uid], scores[uid] = [first], []
     add(0, n)
     while 0 in engine.rows:
@@ -1344,18 +1346,19 @@ def _scored_reply(model, ids, engine, n, join = (0, 0), sampling = None):
 
 
 def test_a_lone_greedy_row_verifies_draft_trees_and_keeps_its_tokens_and_scores(qwen_4bit, monkeypatch):
+    from unsloth_zoo.mlx import speculative as S
     from unsloth_zoo.mlx.generate import SamplingParams
     model, ids, _ = qwen_4bit
     with _tree_mode(model, monkeypatch):
         _warm_tree_widths(model.language_model, _prefill(model.language_model, ids[0], SamplingParams())[0], ids[1][:6])
-        expected = _solo(model, ids[0], 72, SamplingParams())
+        expected = _solo(model, ids[0], 72, SamplingParams(), [_presence()])   # history-only: each node sees its own path
         chain, _, _ = _tree_engine(model, monkeypatch)
         chain.drafter.tree_budget = None
         engine, reference, commits = _tree_engine(model, monkeypatch)
         reference += expected
         drafts, draft = [], engine.drafter.draft
         engine.drafter.draft = lambda cache, rows, *args: drafts.append([row.tree_rows for row in rows if row]) or draft(cache, rows, *args)
-        replies = [_scored_reply(model, ids, run, 72, join = (6, 12)) for run in (chain, engine)]
+        replies = [_scored_reply(model, ids, run, 72, join = (6, 12), processors = [_presence()]) for run in (chain, engine)]
     # With a second row in, a row stops drafting trees ahead.
     assert any(len(rows) == 2 for rows in drafts) and not any(sum(rows) for rows in drafts if len(rows) == 2)
     # The tree rounds' tokens and scores are the chain rounds' (and decoding's), across plain windows, copies and a second
@@ -1368,6 +1371,14 @@ def test_a_lone_greedy_row_verifies_draft_trees_and_keeps_its_tokens_and_scores(
         reference += expected
         _scored_reply(model, ids, sampled, 16, sampling = SamplingParams(temperature = 0.5, seed = 3))
     assert not commits
+    with _tree_mode(model, monkeypatch):   # so does one with a processor that is not history-only
+        mixed, _, commits = _tree_engine(model, monkeypatch)
+        _scored_reply(model, ids, mixed, 16, processors = [_presence(), _parity()])
+    assert not commits
+    with _tree_mode(model, monkeypatch):   # and its first round, sized at admission
+        first = lambda *shown: S._initial_tree_rows(model, S.DraftController(max_depth = engine.drafter.trained_depth), engine.drafter,
+                                                    S.EngineRow(*_prefill(model.language_model, ids[0], SamplingParams())[:2], ids[0], processors = shown))
+        assert first(_presence()) > 0 == first(_presence(), _parity())
 
 
 def test_dspark_drafts_trees_over_its_markov_lattice_and_keeps_its_replies(qwen_4bit, monkeypatch):
@@ -1475,14 +1486,16 @@ def test_a_quantized_row_keeps_its_chain_rounds(qwen_4bit, monkeypatch):
     assert widths[0] and not widths[1]
 
 
-def test_a_tree_round_verifies_the_width_its_budget_sizes_from_its_lattice_and_keeps_the_tokens(qwen_4bit, monkeypatch):
+@pytest.mark.parametrize("processors", [(), "presence"])
+def test_a_tree_round_verifies_the_width_its_budget_sizes_from_its_lattice_and_keeps_the_tokens(qwen_4bit, monkeypatch, processors):
     import math
     from unsloth_zoo.mlx.generate import SamplingParams
     from unsloth_zoo.mlx import speculative as S
     model, ids, _ = qwen_4bit
     with _tree_mode(model, monkeypatch):
         _warm_tree_widths(model.language_model, _prefill(model.language_model, ids[0], SamplingParams())[0], ids[1][:6])
-        expected = _solo(model, ids[0], 72, SamplingParams())
+        processors = [_presence()] if processors else []   # a sized tree runs in taking order, parents still first
+        expected = _solo(model, ids[0], 72, SamplingParams(), processors)
         engine, reference, commits = _tree_engine(model, monkeypatch)
         reference += expected
         budget = S.SizedTreeBudget({3: 1.0, 4: 1.0, 5: 1.0, 6: 1.0})
@@ -1509,7 +1522,7 @@ def test_a_tree_round_verifies_the_width_its_budget_sizes_from_its_lattice_and_k
         budget.yields_to_controller = lambda *args: False   # the script's stats stop short of the raised depth
         engine.drafter.tree_budget, engine.drafter.sized_trees, fits = budget, True, []
         engine.drafter.tree_calibration = SimpleNamespace(observe = lambda *args: fits.append(args))
-        reply, _ = _scored_reply(model, ids, engine, 72)
+        reply, _ = _scored_reply(model, ids, engine, 72, processors = processors)
     assert reply == expected and len(commits) >= 4 and {3, 4, 5, 6} <= set(chosen)
     assert len(replies) == len(observed) and all(reply is replies[0] for reply in replies)
     # Each lattice offers the drafted width's nodes, best first, as probabilities, and each verify carries the width chosen from it.

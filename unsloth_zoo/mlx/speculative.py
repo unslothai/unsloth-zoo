@@ -1509,6 +1509,10 @@ def _packed_kv(cache: list) -> bool:
     return any(_packed_kv(entry.caches) if hasattr(entry, "caches") else isinstance(getattr(entry, "keys", None), (tuple, list)) for entry in cache)
 
 
+def _history_only(processors) -> bool:
+    return all(getattr(processor, "history_only", False) for processor in processors)
+
+
 class _Row:
     def __init__(self, row: EngineRow, controller: DraftController, scored: bool = False):
         self.uid = row.uid
@@ -1518,7 +1522,7 @@ class _Row:
         self.max_tokens = row.max_tokens
         self.stop_tokens = frozenset(row.stop_tokens)
         self.processors = list(row.processors)
-        self.history_only = all(getattr(processor, "history_only", False) for processor in self.processors)
+        self.history_only = _history_only(self.processors)
         self.settles = [processor.settle for processor in self.processors if hasattr(processor, "settle")]
         self.speculates = row.drafts and all(getattr(processor, "history_only", False) or hasattr(processor, "settle") for processor in self.processors)
         self.history = mx.array(self.tokens) if self.processors else None
@@ -1542,15 +1546,29 @@ class _Row:
         """``logits [n, vocab]`` for the next n positions, through this row's processors: position j
         is shown the history and then ``unseen[: ahead + j]``, the tokens proposed before it."""
         if self.processors:
-            shown = []
-            for j in range(ahead, ahead + logits.shape[0]):
-                history = mx.concatenate([self.history, unseen[:j].astype(self.history.dtype)]) if j else self.history
-                position = logits[j - ahead : j - ahead + 1]
-                for processor in self.processors:
-                    position = processor(history, position)
-                shown.append(position)
-            logits = mx.concatenate(shown)
+            unseen = self.history[:0] if unseen is None else unseen
+            logits = self._shown(logits, (unseen[:j] for j in range(ahead, ahead + logits.shape[0])))
         return self.normalize(logits)
+
+    def tree_logprobs(self, logits: mx.array, tokens: Sequence[int], parents: Sequence[int]) -> mx.array:
+        """``logits [n, vocab]`` for a draft tree's nodes, each parent before its children, through this row's processors:
+        node j is shown the history and then the tokens on its path below the root, its own last."""
+        if self.processors:
+            paths = [[]]
+            for j in range(1, logits.shape[0]):
+                paths.append(paths[parents[j]] + [tokens[j]])
+            logits = self._shown(logits, (mx.array(path, self.history.dtype) for path in paths))
+        return self.normalize(logits)
+
+    def _shown(self, logits: mx.array, unseen) -> mx.array:
+        shown = []
+        for i, tokens in enumerate(unseen):
+            history = mx.concatenate([self.history, tokens.astype(self.history.dtype)]) if tokens.size else self.history
+            position = logits[i : i + 1]
+            for processor in self.processors:
+                position = processor(history, position)
+            shown.append(position)
+        return mx.concatenate(shown)
 
     def normalize(self, logits: mx.array) -> mx.array:
         # A greedy draw is the argmax, which normalizing leaves unchanged.
@@ -1690,7 +1708,8 @@ def _committed_eval_state(cache, deferred = None):
 
 def _initial_tree_rows(model, controller, drafter, row):
     if (not isinstance(drafter, ContextDrafter) or (budget := getattr(drafter, "tree_budget", None)) is None
-            or not row.drafts or row.sampling.temperature != 0 or row.processors
+            or not row.drafts or row.sampling.temperature != 0
+            or not _history_only(row.processors)
             or type(controller).plan is not DraftController.plan or "plan" in vars(controller)
             or type(controller).new_reply is not DraftController.new_reply or "new_reply" in vars(controller)
             or controller.fixed_depth or controller.max_depth < drafter.trained_depth
@@ -1991,7 +2010,7 @@ class SpeculativeEngine:
                 or (yields is not None and yields(states[0], self.drafter.trained_depth))
                 or not self.lm.__dict__.get("_unsloth_tree_verify") or plan.kind != "round" or len(plan.rows) != 1
                 or plan.rows[0].source != "draft" or (plan.split and not plan.trim) or self.controller._reference is not None
-                or self._rows[0].sample.temperature != 0 or self._rows[0].processors or _packed_kv(self._cache)):
+                or self._rows[0].sample.temperature != 0 or not self._rows[0].history_only or _packed_kv(self._cache)):
             for row in self._rows:
                 if row.draft is not None:
                     row.draft.tree_rows = 0
@@ -2202,7 +2221,14 @@ class SpeculativeEngine:
             plan = replace(plan, tree = logits.shape[1])
         try:
             with mx.stream(self._stream):
-                target, scores = row.draw(row.logprobs(logits[0]), row.emitted)
+                if row.processors:
+                    # Off the drafted arrays, which the verify already waits on: a slice would be a new op behind it.
+                    mx.eval(drafted.tokens, drafted.parent)
+                    n = tree.tokens.size
+                    logprobs = row.tree_logprobs(logits[0], drafted.tokens.tolist()[:n], drafted.parent.tolist()[:n])
+                else:
+                    logprobs = row.logprobs(logits[0])
+                target, scores = row.draw(logprobs, row.emitted)
                 path, walked = draft_tree_accept(tree, target)
             mx.async_eval(target, path, walked, *([] if scores is None else [scores]))
             with mx.stream(self._stream):
