@@ -316,6 +316,9 @@ def _st_load(path):
 PLAIN_SCRIPT = textwrap.dedent(r"""
 import json, sys
 import torch
+# peft 0.19 - 0.21 raise on any LoRA when an older torchao (< 0.16) is installed, as on Colab; the plain experts here
+# are nn.Linear, so torchao is hidden (later peft releases only warn and disable torchao support).
+sys.modules["torchao"] = None
 from peft import PeftModel
 base_path, out_path, *dirs = sys.argv[1:]
 sd = torch.load(base_path)
