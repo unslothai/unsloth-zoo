@@ -261,3 +261,116 @@ def test_device_chunk_row_cap_per_layout(fresh, monkeypatch):
         x = (torch.randn(16, K if transpose_b else N, device = "cuda") * 0.1).bfloat16()
         gguf_grouped_mm(x, packed, T.Q4_K, (E, N, K), counts, transpose_b = transpose_b)
         assert paths == [want]
+
+
+@pytest.mark.parametrize("cap, old_triton, want", [((12, 0), True, False), ((10, 0), True, False), ((8, 0), True, True),
+                                                   ((12, 0), False, True), ((8, 9), False, True)])
+def test_old_triton_blackwell_guard(cap, old_triton, want, fresh, monkeypatch):
+    # Triton < 3.3 aborts the process (an assert, not an exception) lowering tl.dot on sm_100 / sm_120: the device route
+    # must decline before the shared grouped GEMM self-check compiles anything, as the fused kernel does.
+    x = _fake_cuda_x(monkeypatch, cap)
+    # _dot_lowers reads ROCm from unsloth_zoo.rocm_build: fake CUDA there too (ROCm hosts run this test).
+    import unsloth_zoo.rocm_build as rocm_build
+    monkeypatch.setattr(rocm_build, "is_rocm_torch", lambda *a, **k: False)
+    monkeypatch.setattr(gguf_ops, "_OLD_TRITON", old_triton)
+    monkeypatch.setattr(gguf_ops, "_DOT_LOWERS", {})
+    from unsloth_zoo.temporary_patches import moe_grouped_fp16 as mg
+    probed = []
+    monkeypatch.setattr(mg, "triton_grouped_available", lambda device: probed.append(device) or True)
+    assert gguf_ops._device_chunks_ok(x) is want
+    assert bool(probed) is want
+
+
+@pytest.mark.parametrize("cap, version, want_probe", [((12, 0), "3.2.0", False), ((10, 0), "3.1.0", False),
+                                                      ((8, 0), "3.2.0", True), ((12, 0), "3.3.1", True)])
+def test_shared_grouped_gemm_probe_old_triton_blackwell(cap, version, want_probe, monkeypatch):
+    from unsloth_zoo.temporary_patches import moe_grouped_fp16 as mg
+    if mg.triton is None:
+        pytest.skip(reason = "needs Triton")
+    monkeypatch.setattr(mg, "_GENERIC_SELF_CHECKED", {})
+    monkeypatch.setattr(mg, "_GENERIC_DISABLED_REASON", None)
+    monkeypatch.setattr(mg.triton, "__version__", version)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda index = None: cap)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.version, "hip", None)
+    checked = []
+    monkeypatch.setattr(mg, "_self_check_generic", lambda device: checked.append(device))
+
+    class _Ctx:
+        def __init__(self, *a): pass
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+    monkeypatch.setattr(torch.cuda, "device", _Ctx)
+    assert mg.triton_grouped_available(torch.device("cuda", 0)) is want_probe
+    assert bool(checked) is want_probe
+    # The decline is per device, not a process-wide disable.
+    assert mg._GENERIC_DISABLED_REASON is None
+
+
+@cuda
+@pytest.mark.parametrize("transpose_b", [True, False], ids = ["fwd", "dx"])
+def test_failed_device_launch_reroutes_through_the_default_caps(transpose_b, fresh, monkeypatch):
+    # Between the device-path cap and the default fused cap: the first call tries the device path, its launch fails,
+    # and that same call must then take the fused kernel (as the default caps route it), as must every later call.
+    dtype = torch.bfloat16
+    x, packed, w, counts, shape = _device_case(monkeypatch, T.Q6_K, transpose_b, [4, 3, 5, 4, 0, 6, 2, 4, 8], dtype)
+    if not gguf_ops._fused_ok(x, T.Q6_K):
+        pytest.skip(reason = "no fused tile kernel here")
+    monkeypatch.setattr(gguf_ops, "_GROUPED_MAX_ROWS_ENV", None)
+    monkeypatch.setattr(gguf_ops, "_grouped_row_cap", lambda device, ggml_type: 16)
+    monkeypatch.setattr(gguf_ops, "_device_chunk_row_cap", lambda device, ggml_type, trans_b: 2)
+    from unsloth_zoo.temporary_patches import moe_grouped_fp16 as mg
+
+    def boom(*a, **k):
+        raise RuntimeError("synthetic launch failure")
+    monkeypatch.setattr(mg, "grouped_gemm", boom)
+    monkeypatch.setattr(gguf_ops, "_WARNED", set())
+    paths = []
+    real_mm, real_chunk = gguf_ops._mm_launch, gguf_ops._chunk_grouped_mm
+    monkeypatch.setattr(gguf_ops, "_mm_launch", lambda *a, **k: paths.append("fused") or real_mm(*a, **k))
+    monkeypatch.setattr(gguf_ops, "_chunk_grouped_mm", lambda *a, **k: paths.append("host") or real_chunk(*a, **k))
+    ys = []
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        for _ in range(3):
+            ys.append(gguf_grouped_mm(x, packed, T.Q6_K, shape, counts, transpose_b = transpose_b))
+    assert paths == ["fused", "fused", "fused"]
+    assert 0 in gguf_ops._DEVICE_CHUNKS_FAILED
+    assert torch.equal(ys[0], ys[1]) and torch.equal(ys[1], ys[2])
+
+
+@cuda
+@pytest.mark.parametrize("ggml_type", [T.Q4_K, T.Q6_K, T.Q8_0, T.IQ2_XXS], ids = lambda t: GGML_TYPE_NAMES[t])
+def test_window_decode_skips_experts_without_rows(ggml_type, fresh, monkeypatch):
+    if gguf_ops.is_rocm_torch() or not gguf_ops._tensor_core_dot(0):
+        pytest.skip(reason = "device-window chunks are CUDA sm80+ only")
+    E, N, K = 6, 48, 256
+    packed = random_packed(ggml_type, E * N, K, seed = 7, special = False).reshape(E, N, -1).cuda()
+    counts = torch.tensor([0, 0, 0, 3, 0, 1, 0, 0, 2], dtype = torch.int32, device = "cuda")
+    e0 = 2
+    out = torch.full((E, N, K), float("nan"), dtype = torch.bfloat16, device = "cuda")
+    gguf_ops._dequant_window(packed, ggml_type, (E, N, K), torch.bfloat16, counts, e0, out = out)
+    full = gguf_ops._dequantize_impl(packed, ggml_type, (E, N, K), torch.bfloat16)
+    for e in range(E):
+        if int(counts[e0 + e]) > 0:
+            assert torch.equal(out[e], full[e]), e
+        else:
+            assert torch.isnan(out[e]).all(), e
+
+
+@cuda
+@pytest.mark.parametrize("transpose_b", [True, False], ids = ["fwd", "dx"])
+@pytest.mark.parametrize("counts_l", [[0, 0, 0, 0, 57, 0, 0, 0, 0], [0, 40, 0, 0, 0, 0, 0, 13, 0]], ids = ["one", "two"])
+def test_device_chunks_sparse_routing_vs_fp64(transpose_b, counts_l, fresh, monkeypatch):
+    dtype = torch.bfloat16
+    x, packed, w, counts, shape = _device_case(monkeypatch, T.Q4_K, transpose_b, counts_l, dtype)
+    monkeypatch.setattr(gguf_ops, "_GROUPED_CHUNK_ELEMS", 2 * shape[1] * shape[2])
+    seen = []
+    real = gguf_ops._grouped_device_chunks
+    monkeypatch.setattr(gguf_ops, "_grouped_device_chunks", lambda *a, **k: seen.append(1) or real(*a, **k))
+    y = gguf_grouped_mm(x, packed, T.Q4_K, shape, counts, transpose_b = transpose_b)
+    assert seen
+    ref = _oracle(x, w, counts, transpose_b)
+    stock = _oracle(x.float(), w.to(dtype).float(), counts, transpose_b).to(dtype)
+    assert torch.isfinite(y).all()
+    assert (y.double() - ref).abs().mean() <= 1.5 * (stock.double() - ref).abs().mean() + 1e-6
