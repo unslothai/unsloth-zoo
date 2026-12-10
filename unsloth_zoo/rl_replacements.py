@@ -3683,6 +3683,39 @@ pass
 RL_REPLACEMENTS["grpo_parse_rollout_rs_normalize"] = grpo_parse_rollout_rs_normalize
 
 
+def _grpo_rollout_rs_loss_mask(trainer, b, mask):
+    """TRL's completion_mask narrowed to the tokens grpo_accumulated_loss's text path scores. With the
+    pad id also a real token (pad == eos) the loss rebuilds its mask by id: pad-id tokens drop out,
+    except the EOS when the old / ref logps cover it, or every real token on the real-mask layout."""
+    ids = b.get("completion_ids", None)
+    pad_token_id = getattr(getattr(trainer, "processing_class", None), "pad_token_id", None)
+    if ids is None or pad_token_id is None or b.get("pixel_values", None) is not None or ids.shape != mask.shape:
+        return mask
+    pad_hits = (ids == pad_token_id) & mask.to(torch.bool)
+    if not bool(pad_hits.any()):
+        return mask
+    old, ref = b.get("old_per_token_logps", None), b.get("ref_per_token_logps", None)
+    from_mask = getattr(trainer, "_unsloth_grpo_logps_prompt_from_mask", False)
+    prompt_ids, prompt_mask = b.get("prompt_ids", None), b.get("prompt_mask", None)
+    if (old is None or from_mask or getattr(old, "_unsloth_grpo_prompt_from_mask", False)) \
+            and (ref is None or from_mask) and prompt_ids is not None and prompt_mask is not None:
+        real = grpo_prompt_real_mask(
+            torch.cat([prompt_ids, ids], dim = 1), torch.cat([prompt_mask, mask.to(prompt_mask.dtype)], dim = 1),
+            ids.shape[1], pad_token_id, eos_token_ids = grpo_trainer_eos_token_ids(trainer),
+        )
+        if real is not None:
+            return mask
+    keep = mask.to(torch.bool) & ~pad_hits
+    eos_rows = grpo_pad_is_eos_rows(trainer, ids, completion_mask = mask)
+    cover = getattr(trainer, "_unsloth_grpo_logps_cover_eos", False)
+    if eos_rows is not None and (old is None or cover or getattr(old, "_unsloth_grpo_covers_eos", False)) \
+            and (ref is None or cover):
+        first = torch.zeros_like(keep).scatter(1, pad_hits.int().argmax(dim = 1, keepdim = True), True)
+        keep = keep | (first & pad_hits & eos_rows.to(device = keep.device, dtype = torch.bool).reshape(-1, 1))
+    return keep.to(mask.dtype)
+pass
+
+
 _ROLLOUT_RS_RETAINED_KEY = "unsloth_rollout_rs_retained_items"
 def grpo_rollout_rs_retained_items(trainer, rollout_rs):
     """Retained-token count of the buffered generation batch summed over every process: the
@@ -3708,7 +3741,7 @@ def grpo_rollout_rs_retained_items(trainer, rollout_rs):
                 "logprobs scored at generation (set UNSLOTH_GRPO_OLD_LOGPS_FROM_POLICY=0), not rollout logprobs as "
                 "pi_old. grpo / bnpo / sapo count retained tokens per micro-batch and need neither."
             )
-        mask = b["completion_mask"]
+        mask = _grpo_rollout_rs_loss_mask(trainer, b, b["completion_mask"])
         tool_mask = b.get("tool_mask", None)
         if tool_mask is not None:
             mask = mask * tool_mask

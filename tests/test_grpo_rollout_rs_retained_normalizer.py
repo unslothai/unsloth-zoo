@@ -377,3 +377,42 @@ def test_retained_is_inert_without_vllm_is_correction(monkeypatch, loss_type):
     torch.testing.assert_close(lr_[0], lo[0], rtol = 1e-6, atol = 1e-8)
     for name in go:
         torch.testing.assert_close(gr[name], go[name], rtol = 1e-6, atol = 1e-8, msg = name)
+
+
+class _Tok:
+    def __init__(self, pad, eos):
+        self.pad_token_id, self.eos_token_id = pad, eos
+
+
+class _PadEosTrainer(_Trainer):
+    def __init__(self, buffers, pad, eos, cover = False):
+        super().__init__(buffers)
+        self.processing_class = _Tok(pad, eos)
+        if cover:
+            self._unsloth_grpo_logps_cover_eos = True
+
+
+@pytest.mark.parametrize("cover", [False, True])
+def test_retained_count_uses_the_loss_mask_when_pad_is_eos(cover):
+    # pad == eos: the loss's id rule drops the pad-id EOS unless old / ref logps cover it; the count follows.
+    P = 0
+    parsed = rr.grpo_parse_rollout_rs("token_k3", "1e9")  # keep every token: the count is the mask size
+    prompt_ids = torch.tensor([[P, 3, 4], [7, 8, 9]])
+    prompt_mask = (torch.arange(3).unsqueeze(0) >= torch.tensor([[1], [0]])).long()
+    ids = torch.tensor([[5, 6, P, P], [5, 6, 7, 8]])
+    mask = torch.tensor([[1, 1, 1, 0], [1, 1, 1, 1]])
+    logps = torch.zeros(2, 4, dtype = torch.float64)
+    b = dict(prompt_ids = prompt_ids, prompt_mask = prompt_mask, completion_ids = ids, completion_mask = mask,
+             old_per_token_logps = logps, sampling_per_token_logps = logps)
+    got = rr.grpo_rollout_rs_retained_items(_PadEosTrainer([b], P, P, cover), parsed).item()
+    # The loss's own mask over the left-packed window, as grpo_accumulated_loss builds it.
+    full = rr.left_pack_padding(torch.cat([prompt_ids, ids], dim = 1), P)
+    pads = (prompt_mask == 0).sum(dim = 1)
+    trainer = _PadEosTrainer([], P, P, cover)
+    eos_rows = rr.grpo_pad_is_eos_rows(trainer, ids, completion_mask = mask) if cover else None
+    loss_mask = rr.create_completion_attention_mask(full[:, -(4 + int(pads.max())):], pads, int(pads.max()), P, eos_rows = eos_rows)
+    assert got == loss_mask.sum().item() == (7 if cover else 6)
+    # pad != eos: the TRL mask is the loss's mask, unchanged.
+    b2 = {k: v for k, v in b.items() if k != rr._ROLLOUT_RS_RETAINED_KEY}
+    b2["completion_ids"] = torch.tensor([[5, 6, 1, P], [5, 6, 7, 8]])
+    assert rr.grpo_rollout_rs_retained_items(_PadEosTrainer([b2], P, 1, cover), parsed).item() == mask.sum().item()
