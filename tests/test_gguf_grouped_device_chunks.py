@@ -36,7 +36,6 @@ cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason = "needs CUDA")
 def fresh(monkeypatch):
     monkeypatch.setattr(gguf_ops, "_DEVICE_CHUNKS_DEFAULT", {})
     monkeypatch.setattr(gguf_ops, "_DEVICE_CHUNKS_FAILED", set())
-    # Per-index verdicts: a simulated device must not inherit the previous case's (every fake device is index 0).
     monkeypatch.setattr(gguf_ops, "_DOT_LOWERS", {})
     monkeypatch.delenv("UNSLOTH_GGUF_GROUPED_DEVICE", raising = False)
 
@@ -48,7 +47,6 @@ def _fake_cuda_x(monkeypatch, cap, rocm = False, dtype = torch.bfloat16):
     X.dtype = dtype
     monkeypatch.setattr(gguf_ops, "is_rocm_torch", lambda *a: rocm)
     monkeypatch.setattr(gguf_ops, "_TENSOR_CORE_DOT", {})
-    # A Triton that lowers tl.dot on every arch, whatever is installed: the old-Triton cases set their own.
     monkeypatch.setattr(gguf_ops, "_OLD_TRITON", False)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda index = None: cap)
     from unsloth_zoo.temporary_patches import moe_grouped_fp16 as mg
@@ -89,8 +87,7 @@ def _oracle(x, w, counts, transpose_b):
 
 
 def _count_completed(monkeypatch, seen, record = lambda a: 1):
-    """Count _grouped_device_chunks calls that returned: a launch error the caller swallows (then a numerically correct
-    fallback) must not count as engagement."""
+    """Count _grouped_device_chunks calls that returned: a swallowed launch error must not count as engagement."""
     real = gguf_ops._grouped_device_chunks
 
     def counted(*a, **k):
@@ -400,8 +397,7 @@ def test_device_chunks_sparse_routing_vs_fp64(transpose_b, counts_l, fresh, monk
 
 
 def test_old_triton_guard_uses_the_rocm_detector(monkeypatch):
-    # An AMD SDK wheel can leave torch.version.hip unset and carry only a +rocm version tag: the guard must ask
-    # unsloth_zoo's ROCm detector, else a gfx11 capability (11, x) under Triton 3.2 reads as Blackwell and declines.
+    # AMD wheels can leave torch.version.hip unset: the guard must use the ROCm detector, else gfx11 reads as Blackwell.
     from unsloth_zoo.temporary_patches import moe_grouped_fp16 as mg
     monkeypatch.setattr(mg, "triton", SimpleNamespace(__version__ = "3.2.0"))
     monkeypatch.setattr(torch.version, "hip", None)
@@ -415,7 +411,6 @@ def test_old_triton_guard_uses_the_rocm_detector(monkeypatch):
     checked = []
     monkeypatch.setattr(mg, "_self_check_generic", lambda device: checked.append(device))
     assert mg.triton_grouped_available(torch.device("cuda", 0)) is True and len(checked) == 1
-    # Control: the same Triton on a CUDA Blackwell build still declines without compiling.
     monkeypatch.setattr(torch, "__version__", "2.11.0+cu130")
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda index = None: (12, 0))
     assert mg._old_triton_blackwell(torch.device("cuda", 0)) is True
@@ -423,7 +418,6 @@ def test_old_triton_guard_uses_the_rocm_detector(monkeypatch):
 
 @pytest.mark.parametrize("order", [(0, 1), (1, 0)], ids = ["blackwell_first", "ampere_first"])
 def test_unindexed_device_is_keyed_by_the_current_device(order, monkeypatch):
-    # torch.device("cuda") is whichever device is current: its verdict must be that device's, not the first one cached.
     from unsloth_zoo.temporary_patches import moe_grouped_fp16 as mg
     import unsloth_zoo.rocm_build as rocm_build
     caps = {0: (12, 0), 1: (8, 0)}
@@ -443,15 +437,12 @@ def test_unindexed_device_is_keyed_by_the_current_device(order, monkeypatch):
     for index in order:
         current[0] = index
         got[index] = mg.triton_grouped_available(torch.device("cuda"))
-    # sm120 under Triton 3.2 declines, sm80 probes (on its own index).
     assert got == {0: False, 1: True}
     assert checked == [torch.device("cuda", 1)]
     assert mg._GENERIC_SELF_CHECKED == {0: False, 1: True}
 
 
 def test_failed_device_launch_retries_with_one_output_alive(fresh, monkeypatch):
-    # The reroute after a failed device-window launch must not hold this call's first output (or the failed window's
-    # decode) while the retry allocates and runs: else recovery needs two outputs and can turn into an OOM.
     from unsloth_zoo.temporary_patches import moe_grouped_fp16 as mg
     shape = (2, 32, 256)
     E, N, K = shape
@@ -482,14 +473,11 @@ def test_failed_device_launch_retries_with_one_output_alive(fresh, monkeypatch):
         warnings.simplefilter("ignore")
         y = gguf_grouped_mm(x, packed, T.Q4_K, shape, counts)
     assert gguf_ops._DEVICE_CHUNKS_FAILED
-    # The retry ran (fused, as the default caps route it) with the first output and the failed window already freed.
     assert events == [("fused", True, True)]
     assert torch.equal(y, torch.full_like(y, 3))
 
 
 def test_window_offset_is_not_specialised():
-    # E_OFF (a window's first expert) is 0, 1 or another multiple of 16 from window to window: specialised, the window
-    # decoder would compile up to three variants of the same kernel.
     triton = pytest.importorskip("triton")
     from unsloth_zoo.gguf_kernels import triton_kernels as tk
     kernel = getattr(tk, "dequantize_experts_kernel", None)
@@ -497,5 +485,4 @@ def test_window_offset_is_not_specialised():
         pytest.skip(reason = "no Triton JIT window decoder here")
     params = {p.name: p for p in kernel.params}
     assert params["E_OFF"].do_not_specialize
-    # Control: the other runtime sizes keep Triton's default specialisation.
     assert not params["ROWS"].do_not_specialize
