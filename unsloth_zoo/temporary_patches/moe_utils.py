@@ -610,7 +610,7 @@ def _grouped_mm_fp16_wgrad_eager(inputs, grad_output, offsets):
         if _grouped_mm_supported_on(inputs.device):
             _count_grouped_mm_sync("torch_fallback", inputs, grad_output, offsets.shape[0])
             return torch._grouped_mm(inputs.transpose(-2, -1), grad_output, offs = offsets).contiguous()
-    except torch.OutOfMemoryError:
+    except torch.cuda.OutOfMemoryError:   # torch.OutOfMemoryError is torch >= 2.5; this alias names the same class
         raise   # the dense loop below needs as much memory again, and its offsets read syncs
     except RuntimeError:
         pass
