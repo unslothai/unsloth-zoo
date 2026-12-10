@@ -123,8 +123,9 @@ def test_mm_out_default_is_pre_sm80_cuda_only(setting, cap, want, monkeypatch):
 @pytest.mark.parametrize("ggml_type", [T.Q4_K, T.IQ1_S, T.Q3_K, T.Q8_0], ids = lambda t: GGML_TYPE_NAMES[int(t)])
 @pytest.mark.parametrize("transpose_b", [True, False], ids = ["fwd", "dx"])
 def test_mm_out_cuda_bitwise_vs_indexed_loop(ggml_type, transpose_b, monkeypatch):
-    # Force the host-counts fallback on every GPU; sm80+ would otherwise take the fused / torch kernels.
+    # Force the host-counts fallback on every GPU; sm80+ would otherwise take the fused / torch / device-window kernels.
     monkeypatch.setattr(gguf_ops, "_fused_ok", lambda *a, **k: False)
+    monkeypatch.setenv("UNSLOTH_GGUF_GROUPED_DEVICE", "0")
     monkeypatch.setattr(gguf_ops, "_native_grouped_gemm", lambda index: False)
     dtype = torch.bfloat16 if torch.cuda.get_device_capability()[0] >= 8 else torch.float16
     E, N, K = 16, 64, 512

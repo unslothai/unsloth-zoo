@@ -94,8 +94,9 @@ def test_expert_index_cuda_does_not_sync(monkeypatch):
 @pytest.mark.parametrize("ggml_type", [T.Q4_K, T.IQ1_S, T.Q3_K], ids = lambda t: GGML_TYPE_NAMES[int(t)])
 @pytest.mark.parametrize("transpose_b", [True, False], ids = ["fwd", "dx"])
 def test_grouped_fallback_bitwise_and_one_sync_per_call(ggml_type, transpose_b, monkeypatch):
-    # Pin the host-counts chunked fallback: fused and native grouped kernels are disabled.
+    # Pin the host-counts chunked fallback: fused, device-window and native grouped kernels are disabled.
     monkeypatch.setattr(gguf_ops, "_fused_ok", lambda *a, **k: False)
+    monkeypatch.setenv("UNSLOTH_GGUF_GROUPED_DEVICE", "0")
     monkeypatch.setattr(gguf_ops, "_native_grouped_gemm", lambda index: False)
     dtype = torch.bfloat16 if torch.cuda.get_device_capability()[0] >= 8 else torch.float16
     E, N, K = 16, 64, 512

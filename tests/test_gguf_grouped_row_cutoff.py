@@ -81,6 +81,8 @@ def test_routing_above_and_below_the_cap(ggml_type, transpose_b, fresh_caps, mon
     if gguf_ops._fma_dot(torch.device("cuda")) or not gguf_ops._fused_ok(torch.empty(1, device = "cuda", dtype = torch.bfloat16), ggml_type):
         pytest.skip(reason = "below sm80 grouped calls take the fused kernel only under graph capture, so no cutoff to route")
     monkeypatch.setattr(gguf_ops, "_GROUPED_MAX_ROWS_ENV", "4")
+    # The host-counts chunks (sm120 would take the device-window chunks, covered in test_gguf_grouped_device_chunks).
+    monkeypatch.setenv("UNSLOTH_GGUF_GROUPED_DEVICE", "0")
     launches, chunks = [], []
     real_mm, real_chunk = gguf_ops._mm_launch, gguf_ops._chunk_grouped_mm
     monkeypatch.setattr(gguf_ops, "_mm_launch", lambda *a, **k: launches.append(a[12]) or real_mm(*a, **k))
