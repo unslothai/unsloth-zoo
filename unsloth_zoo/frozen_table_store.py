@@ -91,6 +91,7 @@ FROZEN_TABLE_STATS = {
     "memo_misses": 0,
     "bytes_read_est": 0,
     "resident_gathers": 0,
+    "promoted_to_ram": 0,
 }
 _STATS_LOCK = threading.Lock()
 _STEP = [0]
@@ -722,6 +723,7 @@ def _read_pool(threads: int) -> ThreadPoolExecutor:
         return _READ_POOL[0]
 # Stores resolved to "ram": their prefetched pages are reclaimable page cache, which free RAM does not subtract.
 _RAM_STORES = weakref.WeakSet()
+_PROMOTE_LOCK = threading.Lock()
 
 
 def _host_claims() -> Optional[int]:
@@ -838,6 +840,12 @@ class FrozenTableStore:
                 decode = make_view_decode(only.st_dtype)
         self.decode = decode
         self.mode = resolve_frozen_table_mode(self.nbytes, device, mode)
+        # Auto mode put the table on disk only because an offload_layers load had not sized itself yet: the first
+        # gather (after the load) decides again, so a table host RAM can hold is not read from disk for good.
+        self._deferred = (
+            self.mode == "disk" and (mode or os.environ.get("UNSLOTH_FROZEN_TABLE", "auto")).strip().lower() == "auto"
+            and _host_claims() is None
+        )
         if self.mode == "ram":
             _RAM_STORES.add(self)
         self.reader = (reader or os.environ.get("UNSLOTH_FROZEN_TABLE_READER", "mmap")).strip().lower()
@@ -969,6 +977,21 @@ class FrozenTableStore:
     def __repr__(self):
         planes = ", ".join(f"{k}:{p.st_dtype}x{p.row_bytes}B/{len(p.shards)} shards" for k, p in self.planes.items())
         return f"FrozenTableStore({self.name}, rows={self.num_rows}, {planes}, mode={self.mode}, reader={self.reader})"
+
+    def _promote_deferred(self):
+        """Re-run the auto RAM check deferred at construction, once the offload load's host bytes are known."""
+        with _PROMOTE_LOCK:
+            if not self._deferred:
+                return
+            claimed = _host_claims()
+            if claimed is None:
+                return  # still loading: ask again at the next gather
+            self._deferred = False
+            if self.mode == "disk" and self.nbytes + claimed < 0.5 * _available_host_bytes():
+                self.mode = "ram"
+                _RAM_STORES.add(self)
+                _bump(promoted_to_ram=1)
+                self._advise()
 
     # -- paging advice -------------------------------------------------------------------------
     def _advise(self):
@@ -1295,6 +1318,8 @@ class FrozenTableStore:
             return dec.reshape(*ids.shape, *dec.shape[1:])
         if self.resident_on(device):
             return self._gather_resident(ids, flat.long(), dtype)
+        if getattr(self, "_deferred", False):
+            self._promote_deferred()
         # One device-to-host copy; unique and the range check then run on the CPU (a device unique syncs twice).
         if host_ids is not None:
             if (
