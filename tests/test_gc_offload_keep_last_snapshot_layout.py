@@ -181,3 +181,28 @@ def test_a_snapshot_without_room_is_tried_once(G, monkeypatch):
     assert len(attempts) == 1 and off.stats["snapshot_oom"] == 1
     assert packed.host is not None and packed.device_tensor is None
     assert torch.equal(off.unpack(packed), torch.arange(1., 5.))
+
+
+@pytest.mark.parametrize("view", [
+    lambda t: t.as_strided((2, 3), (3, 2)),  # interleaved, no overlap
+    lambda t: t[:8].unfold(0, 3, 1),  # overlapping windows of a larger storage
+])
+def test_an_unproven_layout_is_still_snapshot(G, view):
+    # Overlap the span check cannot rule out still gets a (dense) snapshot, so a .data write misses recompute.
+    ref = torch.arange(1., 33.).requires_grad_()
+    view(ref).square().sum().backward()
+    off = _offloader(G)
+    base = torch.arange(1., 33.).requires_grad_()
+    out = _checkpoint(off, torch.square, view(base))
+    base.data.mul_(10)
+    out.sum().backward()
+    assert off.stats["kept_snapshots"] == 1
+    assert torch.equal(base.grad, ref.grad), (base.grad, ref.grad)
+
+
+def test_an_expanded_input_is_kept_not_materialized(G):
+    off = _offloader(G)
+    x = torch.arange(1., 5.).requires_grad_()
+    _checkpoint(off, torch.square, x.expand(1000, 4)).sum().backward()
+    assert off.stats["kept_snapshots"] == 0
+    assert torch.equal(x.grad, 2000 * x.detach())

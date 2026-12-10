@@ -2793,13 +2793,17 @@ pass
 
 
 def _gapped_layout(x):
-    """(shape, stride, span) of a gapped view, whose clone is dense; None if a clone keeps the layout, False if overlapping."""
+    """(shape, stride, span) of a gapped view, whose clone is dense; None if a clone keeps the layout, False if
+    expanded (a stride 0 dim). span is None when overlap is unproven (interleaved strides): the clone stays dense."""
     if x.is_contiguous() or x.numel() == 0:
         return None
+    dims = sorted((st, sz) for sz, st in zip(x.shape, x.stride()) if sz != 1)
+    if any(stride == 0 for stride, _ in dims):
+        return False
     span, dense = 1, True
-    for stride, size in sorted((st, sz) for sz, st in zip(x.shape, x.stride()) if sz != 1):
+    for stride, size in dims:
         if stride < span:
-            return False
+            return (tuple(x.shape), tuple(x.stride()), None)
         dense = dense and stride == span
         span += stride * (size - 1)
     return None if dense else (tuple(x.shape), tuple(x.stride()), span)
@@ -3229,7 +3233,7 @@ class NonReentrantActivationOffloader:
         """Snapshot x now: keep-last reads it at backward, and .data writes skip the version counter."""
         layout = _gapped_layout(x)
         if layout is False:
-            return True  # overlapping view: no copy keeps its layout, keep x
+            return True  # expanded: a clone would materialize it, keep x
         key = self._host_copy_key(x) if record.shareable else None
         if key is not None:
             entry = order.snapshots.get(key[0])
@@ -3377,7 +3381,7 @@ class NonReentrantActivationOffloader:
             if record.ready is None: _check_saved_version(x, record.version)
             if record.ready is None and record.snapshot:
                 self._after_snapshot(record)
-                if record.layout is not None:
+                if record.layout is not None and record.layout[2] is not None:
                     shape, stride, span = record.layout
                     x = x.new_empty(span).as_strided(shape, stride).copy_(x)
             if record.ready is not None:
