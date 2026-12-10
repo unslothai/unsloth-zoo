@@ -488,6 +488,48 @@ def _checkpoint_quant_method(model_name, config = None, **kwargs):
     return _quant_method_of(config_dict) if isinstance(config_dict, dict) else None
 
 
+def _checkpoint_model_types(model_name, config = None, **kwargs):
+    """All model_types in the checkpoint (sub-configs included), read without remote code; an explicit config wins."""
+    try:
+        if config is not None and not isinstance(config, (str, os.PathLike)):
+            config_dict = config if isinstance(config, dict) else config.to_dict()
+        else:
+            from transformers import PretrainedConfig
+            config_dict, _ = PretrainedConfig.get_config_dict(config or model_name, **kwargs)
+    except Exception:
+        return []
+    found, stack = [], [config_dict]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, dict):
+            value = item.get("model_type")
+            if isinstance(value, str) and value not in found:
+                found.append(value)
+            stack.extend(item.values())
+        elif isinstance(item, (list, tuple)):
+            stack.extend(item)
+    return found
+
+
+def _with_extra_skip_modules(quantization_config, extra):
+    """Returns the config with ``extra`` added to llm_int8_skip_modules; the caller's object is never mutated."""
+    if not extra:
+        return quantization_config
+    current = getattr(quantization_config, "llm_int8_skip_modules", None)
+    if current is None:
+        from unsloth_zoo.peft_utils import SKIP_QUANTIZATION_MODULES
+        merged = list(SKIP_QUANTIZATION_MODULES)
+    else:
+        merged = list(current)
+    missing = [m for m in extra if m not in merged]
+    if current is not None and not missing:
+        return quantization_config
+    import copy
+    config = copy.deepcopy(quantization_config)
+    config.llm_int8_skip_modules = merged + missing
+    return config
+
+
 def _is_fp8_dequantize(op):
     # By type name: transformers.integrations.finegrained_fp8.Fp8Dequantize, without importing that module.
     return type(op).__name__ == "Fp8Dequantize"
@@ -1169,6 +1211,8 @@ class FastCPUModel:
         fast_inference = False,
         use_gradient_checkpointing = "unsloth",
         attn_implementation = None,
+        # model_types -> module names kept 16-bit, the list the GPU loaders add to SKIP_QUANTIZATION_MODULES.
+        architecture_skip_modules = None,
         **kwargs,
     ):
         from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
@@ -1321,17 +1365,24 @@ class FastCPUModel:
                        "and can be 100x slower. LoRA (get_peft_model) or a smaller model fits.")
 
         quantization_config = None
+        extra_skip = []
+        if use_4bit and callable(architecture_skip_modules) and not _PREQUANTIZED_SUFFIX.search(model_name):
+            model_types = _checkpoint_model_types(
+                model_name, config = kwargs.get("config"), token = token, revision = revision, **probe_kwargs,
+            )
+            extra_skip = list(dict.fromkeys(architecture_skip_modules(model_types) or ()))
         if use_4bit and caller_bnb_4bit is not None and not _PREQUANTIZED_SUFFIX.search(model_name):
-            quantization_config = caller_bnb_4bit
+            quantization_config = _with_extra_skip_modules(caller_bnb_4bit, extra_skip)
         elif use_4bit and not _PREQUANTIZED_SUFFIX.search(model_name):
             from unsloth_zoo.peft_utils import SKIP_QUANTIZATION_MODULES
+            skip_modules = list(SKIP_QUANTIZATION_MODULES)
+            skip_modules += [m for m in extra_skip if m not in skip_modules]
             quantization_config = BitsAndBytesConfig(
                 load_in_4bit = True,
                 bnb_4bit_quant_type = "nf4",
                 bnb_4bit_use_double_quant = True,
                 bnb_4bit_compute_dtype = dtype,
-                # As the GPU loaders: lm_head, MoE routers, Mamba and vision / audio towers stay 16-bit.
-                llm_int8_skip_modules = list(SKIP_QUANTIZATION_MODULES),
+                llm_int8_skip_modules = skip_modules,
             )
 
         if quantization_config is None and kwargs.get("gguf_file"):
