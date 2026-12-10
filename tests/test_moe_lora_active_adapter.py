@@ -23,6 +23,7 @@ import sys
 import textwrap
 
 import pytest
+from _stale_torchao import with_prelude
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -133,25 +134,12 @@ def _multi_target_parameter_adapters_supported():
     return "already other LoRA adapters" not in Path(lora_model.__file__).read_text(encoding = "utf-8")
 
 
-# peft 0.19 - 0.21 raise on any LoRA when a torchao older than 0.16 is installed (Colab ships 0.10); nothing here is
-# torchao-quantized, so the subprocesses hide such a torchao as later peft releases do (Unsloth patches this itself).
-_HIDE_STALE_TORCHAO = """
-import importlib.metadata, sys
-try:
-    from packaging.version import Version
-    if Version(importlib.metadata.version("torchao")) < Version("0.16"):
-        sys.modules["torchao"] = None
-except Exception:
-    pass
-"""
-
-
 def _run(family, work, compiled):
     env = {k: v for k, v in os.environ.items() if not k.startswith("UNSLOTH_")}
     env.update(HF_HUB_OFFLINE = "1", OMP_NUM_THREADS = "4", REPO = REPO, PYTHONPATH = REPO,
                UNSLOTH_IS_PRESENT = "1", UNSLOTH_COMPILE_LOCATION = os.path.join(work, "ucc"),
                CUDA_VISIBLE_DEVICES = "")
-    code = _HIDE_STALE_TORCHAO + textwrap.dedent(CODE)
+    code = with_prelude(textwrap.dedent(CODE))
     proc = subprocess.run([sys.executable, "-c", code, family, work, "1" if compiled else "0"],
                           env = env, cwd = work, capture_output = True, text = True, timeout = 1800)
     assert proc.returncode == 0, proc.stdout[-2000:] + proc.stderr[-4000:]
