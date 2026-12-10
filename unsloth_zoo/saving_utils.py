@@ -703,9 +703,25 @@ def check_if_quantized(module: torch.nn.Module) -> bool:
 pass
 
 
+def _state_dict_tensors(module):
+    """``module.state_dict()``, which in inference mode raises "Cannot set version_counter for inference tensor" for
+    torchao's Float8Tensor weights (load_in_fp8) as it detaches them. Then: the same keys and storage, parameters as
+    ``.data`` (what detach gives). Every other model keeps the plain state_dict."""
+    try:
+        return module.state_dict()
+    except RuntimeError as error:
+        if "inference tensor" not in str(error):
+            raise
+    return collections.OrderedDict(
+        (key, value.data if isinstance(value, torch.nn.Parameter) else value)
+        for key, value in module.state_dict(keep_vars = True).items()
+    )
+pass
+
+
 def expand_module_keys(name, module, original_keys):
     # All Unsloth Zoo code licensed under LGPLv3
-    keys = module.state_dict().keys()
+    keys = module.state_dict(keep_vars = True).keys()
     for key in keys: original_keys.add(name + "." + key)
     return original_keys
 pass
@@ -783,7 +799,7 @@ def assert_same_keys(model, new_state_dict):
 
     original_keys = {
         k
-        for k in (_normalize(x) for x in inner_model.state_dict().keys())
+        for k in (_normalize(x) for x in inner_model.state_dict(keep_vars = True).keys())
         if k and not _should_ignore(k)
     }
     new_keys = {
@@ -996,7 +1012,7 @@ def create_lora_statistics(model, merge_into_original = False, return_state_dict
 
     # Also return state_dict if needed
     if return_state_dict:
-        old_state_dict = inner_model.state_dict()
+        old_state_dict = _state_dict_tensors(inner_model)
         state_dict     = collections.OrderedDict()
         for name, param in old_state_dict.items():
 
