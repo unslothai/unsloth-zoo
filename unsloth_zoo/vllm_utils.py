@@ -6735,8 +6735,34 @@ def _kv_sized_max_num_seqs(table_max_num_seqs, kv_max_num_seqs, config):
         return table_max_num_seqs
     if sliding or full <= 0 or any(t != "full_attention" for t in layer_types):
         return table_max_num_seqs
+    if _wide_cudagraph_default_device():
+        # vLLM widens its default CUDA graph grids on SM100 unless the capture range is pinned, which this rule needs.
+        return table_max_num_seqs
     kv_max_num_seqs = int(kv_max_num_seqs * _KV_SIZED_MAX_NUM_SEQS_MARGIN)
-    return max(table_max_num_seqs, min(kv_max_num_seqs, _KV_SIZED_MAX_NUM_SEQS_CEILING))
+    # At most the decode batches the table's CUDA graphs already cover (2 x table), so no decode step runs eager.
+    ceiling = min(_KV_SIZED_MAX_NUM_SEQS_CEILING, _table_cudagraph_capture_size(table_max_num_seqs))
+    return max(table_max_num_seqs, min(kv_max_num_seqs, ceiling))
+
+
+def _wide_cudagraph_default_device():
+    try:
+        return torch.cuda.is_available() and torch.version.cuda is not None and torch.cuda.get_device_capability()[0] == 10
+    except Exception:
+        return False
+
+
+def _table_cudagraph_capture_size(table_max_num_seqs):
+    # vLLM's default capture ceiling for max_num_seqs = table (min(2 x max_num_seqs, 512) without speculation).
+    return min(2 * max(int(table_max_num_seqs), 1), 512)
+
+
+def _cudagraph_capture_pinned(compilation_config, table_max_num_seqs):
+    """True when compilation_config caps CUDA graph capture at the table's size (or captures none)."""
+    if compilation_config is None or isinstance(compilation_config, int):
+        # 0 / 1 / 2: no CUDA graphs. 3 means building the CompilationConfig failed and vLLM's default applies.
+        return compilation_config is not None and compilation_config < 3
+    size = getattr(compilation_config, "max_cudagraph_capture_size", None)
+    return size is not None and int(size) <= _table_cudagraph_capture_size(table_max_num_seqs)
 
 
 def _fit_max_num_seqs_to_speculation(max_num_seqs, max_num_batched_tokens, speculative_config):
@@ -8054,8 +8080,6 @@ def load_vllm(
         # 256 is the signature default, so only another value is an explicit request (as for vision).
         explicit_max_num_seqs = max_num_seqs not in (None, 256)
         if explicit_max_num_seqs: approx_max_num_seqs = max(int(max_num_seqs), 1)
-        elif not is_vision_model:
-            approx_max_num_seqs = _kv_sized_max_num_seqs(approx_max_num_seqs, kv_max_num_seqs, mem_config)
 
         if requested_max_num_batched_tokens is not None:
             max_num_batched_tokens = max(int(requested_max_num_batched_tokens), 1)
@@ -8097,6 +8121,14 @@ def load_vllm(
                 max_num_batched_tokens = approx_max_num_seqs
             elif not explicit_max_num_seqs:
                 approx_max_num_seqs = max_num_batched_tokens
+
+        # Everything above sized from the table value; only max_num_seqs itself is raised to what the KV cache holds.
+        table_max_num_seqs = approx_max_num_seqs
+        if not explicit_max_num_seqs and not is_vision_model:
+            approx_max_num_seqs = min(
+                _kv_sized_max_num_seqs(approx_max_num_seqs, kv_max_num_seqs, mem_config),
+                max(int(max_num_batched_tokens), table_max_num_seqs),
+            )
 
         # Check max RAM usage for vLLM (swap space) default is 4GB
         memory = psutil.virtual_memory()
@@ -8240,6 +8272,10 @@ def load_vllm(
                         print("Unsloth: Failed getting `from vllm.config import CUDAGraphMode` and `CUDAGraphMode.FULL_AND_PIECEWISE`")
                 else:
                     print("Unsloth: `cudagraph_mode` is not in `from vllm.config import CompilationConfig`")
+                # A KV-sized max_num_seqs keeps the CUDA graphs the table value would capture (vLLM's default is
+                # 2 x max_num_seqs): wider capture costs engine init time and KV memory on every run.
+                if approx_max_num_seqs > table_max_num_seqs and "max_cudagraph_capture_size" in good_keys:
+                    compile_flags["max_cudagraph_capture_size"] = _table_cudagraph_capture_size(table_max_num_seqs)
                 old_keys = list(compile_flags.keys())
                 for key in old_keys:
                     if key not in good_keys:
@@ -8252,6 +8288,9 @@ def load_vllm(
                 print(f"Unsloth: FAILED getting compilation_config with error = {str(e)}")
         pass
 
+        # The KV-sized max_num_seqs only stands when the CUDA graph capture range is pinned to the table's.
+        if approx_max_num_seqs > table_max_num_seqs and not _cudagraph_capture_pinned(compilation_config, table_max_num_seqs):
+            approx_max_num_seqs = table_max_num_seqs
         engine_args = dict(
             model                  = model_name,
             gpu_memory_utilization = actual_gpu_memory_utilization,
