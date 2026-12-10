@@ -23,6 +23,7 @@ import subprocess
 import sys
 
 import pytest
+from _stale_torchao import with_prelude
 
 
 _RUNTIME = r"""
@@ -136,7 +137,7 @@ def test_bnb4bit_router_swap_keeps_router_logits_without_compile():
     env.pop("PYTORCH_NVML_BASED_CUDA_CHECK", None)
     env.pop("UNSLOTH_RETURN_HIDDEN_STATES", None)
     proc = subprocess.run(
-        [sys.executable, "-c", _RUNTIME],
+        [sys.executable, "-c", with_prelude(_RUNTIME)],
         capture_output = True, text = True, timeout = 600, env = env,
     )
     lines = [line for line in proc.stdout.splitlines() if line.startswith("RESULT ")]
