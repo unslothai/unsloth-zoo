@@ -92,16 +92,20 @@ def _sdpa_flash_gate(device):
 
 
 @torch.compiler.disable
+def _probe_flash_runs_on(index):
+    try:
+        ok = _sdpa_flash_gate(torch.device("cuda", index))
+    except Exception:
+        ok = False
+    _FLASH_RUNS_ON[index] = ok
+    return ok
+
+
 def _flash_runs_on(device):
+    # The cached read stays traceable (fullgraph compiles after a warm-up); only the uncached probe leaves the graph.
     index = device.index if device.index is not None else torch.cuda.current_device()
     ok = _FLASH_RUNS_ON.get(index)
-    if ok is None:
-        try:
-            ok = _sdpa_flash_gate(torch.device("cuda", index))
-        except Exception:
-            ok = False
-        _FLASH_RUNS_ON[index] = ok
-    return ok
+    return _probe_flash_runs_on(index) if ok is None else ok
 # hip may be unset on a +rocm tagged build.
 _IS_ROCM = is_rocm_torch(torch)
 # torch < 2.7 pads varlen lse to (B, H, max_seqlen): padded batches stay on flex.

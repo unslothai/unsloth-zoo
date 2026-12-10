@@ -830,3 +830,21 @@ def test_captured_block_mask_outlives_cache_eviction(monkeypatch):
     assert all(m is not captured for m in utils._BLOCK_MASK_CACHE.values())
     pinned = build.__globals__["_CAPTURED_BLOCK_MASKS"]
     assert sum(m is captured for m in pinned) == 1 and all(m is not other for m in pinned)
+
+
+def test_cached_flash_probe_stays_in_a_fullgraph_compile(monkeypatch):
+    # torch < 2.5: once a device is probed, the gate's cached answer must trace, so fullgraph compiles keep working.
+    fs = _fs()
+    monkeypatch.setattr(fs, "_FLASH_RUNS_ON", {0: True})
+    monkeypatch.setattr(fs, "_sdpa_flash_gate", lambda device: 1 / 0)
+
+    def step(x):
+        return x + 1 if fs._flash_runs_on(torch.device("cuda", 0)) else x
+
+    torch._dynamo.reset()
+    assert torch.compile(step, backend = "eager", fullgraph = True)(torch.zeros(2)).tolist() == [1.0, 1.0]
+    asked = []
+    monkeypatch.setattr(fs, "_FLASH_RUNS_ON", {})
+    monkeypatch.setattr(fs, "_sdpa_flash_gate", lambda device: asked.append(device) or False)
+    assert fs._flash_runs_on(torch.device("cuda", 1)) is False and fs._flash_runs_on(torch.device("cuda", 1)) is False
+    assert asked == [torch.device("cuda", 1)]
