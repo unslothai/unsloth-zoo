@@ -232,9 +232,10 @@ def flash_attention_with_sink_or_none(self_attn, query, key, value, attention_ma
         if not isinstance(attention_mask, torch.Tensor):
             _count(FLASH_SINK_STATS, "fallback")
             return None
-        # The layout is read on the host from the mask's values: a graph break under torch.compile, and stale on a
-        # CUDA graph replay after the mask changes. Both keep flex, which reads the mask on device.
-        if torch.compiler.is_compiling() or (query.is_cuda and torch.cuda.is_current_stream_capturing()):
+        # The packed layout is read on the host from the mask's values, so a captured CUDA graph would replay a stale
+        # one after the mask changes: keep flex, which reads the mask on device. (Under torch.compile the eager
+        # _padding_layout runs outside the captured segments.)
+        if not torch.compiler.is_compiling() and query.is_cuda and torch.cuda.is_current_stream_capturing():
             return None
         layout = _padding_layout(attention_mask, q_len)
         if layout is False:

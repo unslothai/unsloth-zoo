@@ -206,16 +206,9 @@ def test_mask_cache_is_keyed_on_q_len():
     assert fs._padding_layout(mask, 7) is False
 
 
-def _flex_stub(query, attention_mask):
-    if attention_mask is not None:
-        start = attention_mask.to(torch.int64).argmax(1)
-        keep = torch.arange(query.shape[-2]) >= start[:, None]
-        query = query * keep[:, None, :, None]
-    return query.transpose(1, 2)
-
-
 @pytest.mark.parametrize("padded", [False, True])
-def test_tensor_mask_keeps_fullgraph_and_compiled_backward(monkeypatch, padded):
+def test_tensor_mask_compiled_backward_through_dispatcher(monkeypatch, padded):
+    # An enclosing torch.compile keeps the flash route for tensor masks (layout read eagerly at one graph break).
     fs = _fs()
     from torch._dynamo.utils import counters
 
@@ -225,28 +218,22 @@ def test_tensor_mask_keeps_fullgraph_and_compiled_backward(monkeypatch, padded):
 
     def step(q, mask):
         out = fs.flash_attention_with_sink_or_none(attn, q, q, q, mask)
-        if out is None:
-            out = _flex_stub(q, mask)
         return out.float().square().mean()
 
     torch._dynamo.reset()
     counters.clear()
-    compiled = torch.compile(step, backend = "aot_eager", fullgraph = True, dynamic = True)
+    compiled = torch.compile(step, backend = "aot_eager", dynamic = True)
+    graphs = []
     for length in (16, 24, 32, 24):
         q = torch.randn(2, 4, length, 64, requires_grad = True)
         mask = _padded_mask(length) if padded else torch.ones(2, length, dtype = torch.long)
         compiled(q, mask).backward()
-        # Compiled: the mask is left to flex (read on device), with its gradients.
         q2 = q.detach().requires_grad_()
-        _flex_stub(q2, mask).float().square().mean().backward()
+        step(q2, mask).backward()
         torch.testing.assert_close(q.grad, q2.grad)
-    assert counters["stats"]["unique_graphs"] == 1, dict(counters["stats"])
-    assert sum(counters["graph_break"].values()) == 0, dict(counters["graph_break"])
-    # Eager still takes the flash path.
-    before = dict(fs.FLASH_SINK_STATS)
-    assert fs.flash_attention_with_sink_or_none(attn, q, q, q, mask) is not None
-    key = "varlen" if padded else "dense"
-    assert fs.FLASH_SINK_STATS[key] == before[key] + 1
+        graphs.append(counters["stats"]["unique_graphs"])
+    # dynamic shapes: no recompiles after the first length
+    assert graphs[0] == graphs[-1], graphs
 
 
 def test_gpt_oss_training_tries_flash_before_flex():
@@ -409,30 +396,41 @@ def _compiled_dispatch_check():
     fs = _fs()
     from torch._dynamo.utils import counters
 
-    torch.manual_seed(0)
-    attn = _Attn(8, 4, None)
-    torch._dynamo.reset()
-    counters.clear()
-    step = lambda q, k, v: fs.flash_attention_with_sink_or_none(attn, q, k, v, None).float().square().mean()
-    compiled = torch.compile(step, fullgraph = True, dynamic = True)
-    with torch.profiler.profile(activities = [torch.profiler.ProfilerActivity.CPU]) as prof:
-        for seq in (48, 80, 112):
-            q = torch.randn(2, 8, seq, 64, device = "cuda", dtype = torch.bfloat16, requires_grad = True)
-            k = torch.randn(2, 2, seq, 64, device = "cuda", dtype = torch.bfloat16, requires_grad = True)
-            v = torch.randn_like(k).requires_grad_()
-            compiled(q, k, v).backward()
-            got = [t.grad.clone() for t in (q, k, v)] + [attn.sinks.grad.clone()]
-            for t in (q, k, v, attn.sinks):
-                t.grad = None
-            step(q, k, v).backward()
-            want = [t.grad for t in (q, k, v)] + [attn.sinks.grad]
-            attn.sinks.grad = None
-            for a, b in zip(got, want):
-                torch.testing.assert_close(a.float(), b.float(), atol = 2e-2, rtol = 2e-2)
-    ops = {e.key: e.count for e in prof.key_averages() if "flash_attention" in e.key}
-    print("compiled dispatch:", dict(counters["stats"]), ops)
-    assert ops.get("aten::_flash_attention_backward", 0) >= 3, ops
-    assert sum(counters["graph_break"].values()) == 0, dict(counters["graph_break"])
+    for padded in (False, True):
+        if padded and not fs._VARLEN_LSE_PACKED:
+            continue
+        torch.manual_seed(0)
+        attn = _Attn(8, 4, None)
+        torch._dynamo.reset()
+        counters.clear()
+        step = lambda q, k, v, mask: fs.flash_attention_with_sink_or_none(attn, q, k, v, mask).float().square().mean()
+        # No mask: one fullgraph graph. Padding mask: the layout is read eagerly at one graph break.
+        compiled = torch.compile(step, fullgraph = not padded, dynamic = True)
+        with torch.profiler.profile(activities = [torch.profiler.ProfilerActivity.CPU]) as prof:
+            for seq in (48, 80, 112):
+                q = torch.randn(2, 8, seq, 64, device = "cuda", dtype = torch.bfloat16, requires_grad = True)
+                k = torch.randn(2, 2, seq, 64, device = "cuda", dtype = torch.bfloat16, requires_grad = True)
+                v = torch.randn_like(k).requires_grad_()
+                mask = None
+                if padded:
+                    mask = torch.ones(2, seq, dtype = torch.long, device = "cuda")
+                    mask[1, :seq // 3] = 0
+                compiled(q, k, v, mask).backward()
+                got = [t.grad.clone() for t in (q, k, v)] + [attn.sinks.grad.clone()]
+                for t in (q, k, v, attn.sinks):
+                    t.grad = None
+                step(q, k, v, mask).backward()
+                want = [t.grad for t in (q, k, v)] + [attn.sinks.grad]
+                attn.sinks.grad = None
+                for a, b in zip(got, want):
+                    torch.testing.assert_close(a.float(), b.float(), atol = 2e-2, rtol = 2e-2)
+        ops = {e.key: e.count for e in prof.key_averages() if "flash_attention" in e.key}
+        print("compiled dispatch padded=%s:" % padded, dict(counters["stats"]), dict(counters["graph_break"]), ops)
+        assert ops.get("aten::_flash_attention_backward", 0) >= 3, ops
+        if padded:
+            assert all("disable" in reason for reason in counters["graph_break"]), dict(counters["graph_break"])
+        else:
+            assert sum(counters["graph_break"].values()) == 0, dict(counters["graph_break"])
 
 
 @pytest.mark.skipif(not _cuda_sm8x(), reason = "torch's flash kernel needs CUDA sm80+")
