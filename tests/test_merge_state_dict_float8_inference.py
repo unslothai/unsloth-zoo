@@ -91,3 +91,11 @@ def test_other_checkpoints_and_hub_names_are_unchanged(tmp_path, config):
         (tmp_path / "config.json").write_text(json.dumps(config))
     assert saving_utils._fp8_artifact_source(str(tmp_path)) == str(tmp_path)
     assert saving_utils._fp8_artifact_source("org/model") == "org/model"
+
+
+@pytest.mark.parametrize("save_method", ["merged_4bit", "forced_merged_4bit"])
+def test_in_place_4bit_merges_keep_the_loaded_name(tmp_path, save_method):
+    (tmp_path / "config.json").write_text(json.dumps({"quantization_config": {"quant_method": "torchao"}}))
+    assert saving_utils._merge_source_name(str(tmp_path), save_method) == str(tmp_path)
+    with pytest.raises(RuntimeError, match = "torchao"):
+        saving_utils._merge_source_name(str(tmp_path), "merged_16bit")

@@ -5792,6 +5792,14 @@ def _fp8_artifact_source(model_name):
 pass
 
 
+def _merge_source_name(model_name, save_method):
+    # The 4bit merges fold LoRA into the loaded weights and never read the source shards.
+    if save_method in _MERGES_FROM_LOADED_WEIGHTS:
+        return model_name
+    return _fp8_artifact_source(model_name)
+pass
+
+
 @torch.inference_mode
 def merge_and_overwrite_lora(
     get_model_name,
@@ -5850,7 +5858,7 @@ def merge_and_overwrite_lora(
             except:
                 model_name = model.config._name_or_path
             pass
-            model_name = _fp8_artifact_source(model_name)
+            model_name = _merge_source_name(model_name, save_method)
         pass
 
         # `save_method` goes in so an unreachable Hub cannot veto a merge that never
