@@ -39,7 +39,15 @@ class _Stream:
         self.waited.append(other.name)
 
     def wait_event(self, event):
-        pass
+        self.waited.append(event)
+
+
+class _Event:
+    def __init__(self):
+        self.stream = None
+
+    def record(self, stream = None):
+        self.stream = stream
 
 
 def _offloader(G, stream_mode = True, keep_last = 1, snapshot = True):
@@ -54,6 +62,7 @@ def _offloader(G, stream_mode = True, keep_last = 1, snapshot = True):
         def _device_copy(self, host, device): return host.clone()
         def _prefetch(self, index, order = None): pass
         def _fp8_capable(self, x): return True
+        def _new_event(self): return _Event()
 
     off = CpuDeviceOffloader(stream_mode = stream_mode)
     off.keep_last, off.max_inflight, off.snapshot, off.fp8 = keep_last, 0, snapshot, False
@@ -206,3 +215,100 @@ def test_an_expanded_input_is_kept_not_materialized(G):
     _checkpoint(off, torch.square, x.expand(1000, 4)).sum().backward()
     assert off.stats["kept_snapshots"] == 0
     assert torch.equal(x.grad, 2000 * x.detach())
+
+
+def _layout_run(G, x, evict):
+    # Two checkpoints with keep_last 1: evict sends the first one's snapshot to the host before backward.
+    off = _offloader(G)
+    seen = []
+
+    def block(t):
+        seen.append((tuple(t.shape), t.stride()))
+        return (t * (2 if t.is_contiguous() else 1)).square()
+
+    loss = _checkpoint(off, block, x).sum()
+    if evict:
+        loss = loss + _checkpoint(off, torch.square, torch.ones(4, requires_grad = True)).sum()
+    return off, seen, loss
+
+
+@pytest.mark.parametrize("evict", [False, True])
+@pytest.mark.parametrize("view", ["gapped", "expanded", "expanded_gapped", "transposed"])
+def test_a_snapshot_keeps_the_input_layout_after_eviction(G, view, evict):
+    def make():
+        base = torch.arange(1., 33.)
+        if view == "gapped": return base[::2].requires_grad_()
+        if view == "expanded": return base[1:2].expand(4).requires_grad_()
+        if view == "expanded_gapped": return base[:8:2].expand(3, 4).requires_grad_()
+        return base[:16].view(4, 4).t().requires_grad_()
+
+    x = make()
+    off, seen, loss = _layout_run(G, x, evict)
+    loss.backward()
+    # Reference: no checkpoint, so backward reads the forward's own tensor.
+    ref = make()
+    (ref * (2 if ref.is_contiguous() else 1)).square().sum().backward()
+    assert seen[0] == seen[1], seen
+    assert torch.equal(x.grad, ref.grad), (x.grad, ref.grad)
+    assert off.stats["kept_snapshots"] == 1 + evict and off.stats["offloaded"] == evict
+
+
+@pytest.mark.parametrize("evict", [False, True])
+def test_an_expanded_view_of_a_larger_storage_is_snapshot(G, evict):
+    # The storage outlives the expansion, so it is not kept as an expanded input: a .data write to it after
+    # forward must not reach recompute. The snapshot holds one repeat, not the expansion.
+    backing = torch.arange(1., 33.)
+    x = backing[1:2].expand(4).requires_grad_()
+    off, seen, loss = _layout_run(G, x, evict)
+    record = off.order[0]()
+    snap = record.device_tensor if not evict else record.host
+    assert snap.numel() == 1, snap.shape
+    backing.data.mul_(10)
+    loss.backward()
+    assert seen[0] == seen[1] == ((4,), (0,)), seen
+    assert torch.equal(x.grad, torch.full((4,), 4.)), x.grad
+
+
+def test_a_layout_rebuild_without_room_falls_back_to_dense(G, monkeypatch):
+    # A gapped snapshot is rebuilt in a buffer of its span at unpack; no room for it must not fail backward.
+    backing = torch.ones(4097)
+    x = backing[::4096].requires_grad_()
+    new_empty, requests = torch.Tensor.new_empty, []
+
+    def limited(t, size, *args, **kwargs):
+        requests.append(size)
+        if size == 4097:
+            raise torch.cuda.OutOfMemoryError("CUDA out of memory. Tried to allocate 16.00 KiB")
+        return new_empty(t, size, *args, **kwargs)
+
+    off = _offloader(G)
+    out = _checkpoint(off, torch.square, x)
+    monkeypatch.setattr(torch.Tensor, "new_empty", limited)
+    out.sum().backward()
+    assert requests == [4097] and off.stats["layout_oom"] == 1, (requests, off.stats)
+    assert torch.equal(x.grad, torch.full((2,), 2.))
+
+
+def test_an_in_order_copy_after_a_failed_snapshot_is_waited_on(G, monkeypatch):
+    # The snapshot ran out of memory, so x went to the host on the packing stream: a read on another stream
+    # must wait for that copy.
+    class Source(torch.Tensor):
+        def clone(self, *args, **kwargs):
+            raise torch.cuda.OutOfMemoryError("CUDA out of memory. Tried to allocate 2.00 MiB")
+
+    monkeypatch.setattr(G, "PINNED_MEMORY_AVAILABLE", True)
+    monkeypatch.setattr(G, "_pinned_memory_disabled", lambda: False)
+    monkeypatch.setattr(G, "_reserve_pinned", lambda nbytes: True)
+    monkeypatch.setattr(G, "_release_pinned", lambda nbytes: None)
+    off = _offloader(G)
+    off.max_inflight = 2
+    off._new_stream = lambda index: _Stream("side")
+    off._host_copy = lambda t, non_blocking = True: t.as_subclass(torch.Tensor).clone()
+    pack_stream, read_stream = _Stream("pack"), _Stream("read")
+    off.current = pack_stream
+    packed = off.pack(torch.arange(1., 5.).as_subclass(Source).requires_grad_())
+    assert off.stats["snapshot_oom"] == 1 and packed.host is not None
+    assert packed.copied is not None and packed.copied.stream is pack_stream
+    off.current = read_stream
+    assert torch.equal(off.unpack(packed), torch.arange(1., 5.))
+    assert read_stream.waited == [packed.copied]
