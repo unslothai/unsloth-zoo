@@ -84,7 +84,7 @@ def test_caller_bnb_config_keeps_its_skip_list_and_gets_the_architecture_one(tmp
 def _tiny_qwen4(path):
     transformers = pytest.importorskip("transformers")
     if not hasattr(transformers, "Qwen4ExpForCausalLM"):
-        pytest.skip("transformers without Qwen4-Exp")
+        pytest.skip(reason = "this transformers has no Qwen4-Exp model class to build the tiny checkpoint")
     from transformers import AutoConfig, AutoModelForCausalLM
 
     cfg = AutoConfig.for_model(
@@ -110,7 +110,7 @@ def test_real_cpu_nf4_load_keeps_hyper_connections_bf16(tmp_path, monkeypatch):
     from unsloth_zoo.cpu import loader
 
     if not loader.cpu_bnb_4bit_supported():
-        pytest.skip("bitsandbytes 4-bit does not run on this CPU")
+        pytest.skip(reason = "this bitsandbytes build cannot run 4-bit layers on CPU")
     path = _tiny_qwen4(tmp_path / "qwen4")
     monkeypatch.setenv("UNSLOTH_CPU_LOAD_IN_4BIT", "1")
     model, _ = loader.FastCPUModel.from_pretrained(
