@@ -490,7 +490,6 @@ def test_window_offset_is_not_specialised():
 
 
 def test_triton_grouped_available_bare_cuda_device_without_gpu():
-    # A bare "cuda" device on a host with no usable GPU declines instead of raising from current_device().
     import subprocess
     import sys
     code = (
