@@ -17,6 +17,7 @@
 """Sink attention on the plain flash kernel: O * sigmoid(lse - sink), exact forward and backward."""
 
 import inspect
+import types
 
 import pytest
 import torch
@@ -62,6 +63,21 @@ def test_not_engaged_off_cuda_or_when_disabled(monkeypatch):
     assert fs.flash_sink_attention_available(q, 64) is False
     monkeypatch.setenv("UNSLOTH_FLASH_SINK_ATTENTION", "0")
     assert fs.flash_sink_attention_available(q, 64) is False
+
+
+def test_auto_policy_by_capability(monkeypatch):
+    fs = _fs()
+    monkeypatch.setattr(fs, "_HAS_WINDOW", True)
+    monkeypatch.delenv("UNSLOTH_FLASH_SINK_ATTENTION", raising = False)
+    fake = types.SimpleNamespace(is_cuda = True, dtype = torch.bfloat16, device = "cuda")
+    for cap, layers in (((8, 0), True), ((8, 9), "full"), ((8, 6), False), ((9, 0), False), ((10, 0), False), ((7, 5), False)):
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device = None, cap = cap: cap)
+        assert fs._auto_policy("cuda") == layers
+        assert fs.flash_sink_attention_available(fake, 64) is (layers is not False)
+    monkeypatch.setenv("UNSLOTH_FLASH_SINK_ATTENTION", "1")
+    assert fs.flash_sink_attention_available(fake, 64) is False  # still needs sm80+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device = None: (9, 0))
+    assert fs.flash_sink_attention_available(fake, 64) is True
 
 
 def test_gpt_oss_training_tries_flash_before_flex():
@@ -141,12 +157,8 @@ def test_matches_fp64_reference(window, pad, monkeypatch):
     close(attn.sinks.grad, leaves[3].grad)
 
 
-@pytest.mark.skipif(not _cuda_sm8x(), reason = "torch's flash kernel needs CUDA sm80+")
-@pytest.mark.parametrize("packed", [False, True])
-def test_one_graph_under_compile(packed):
-    # cu_seqlens serves queries and keys; handing one tensor to the Function twice split the graph in two.
+def _graph_check(packed):
     fs = _fs()
-    torch._dynamo.reset()
     heads, kv, d = 8, 2, 64
     sinks = torch.nn.Parameter(torch.randn(heads, device = "cuda"))
     if packed:
@@ -164,3 +176,20 @@ def test_one_graph_under_compile(packed):
     want = call(q, k, v)
     got = torch.compile(call, fullgraph = True)(q, k, v)
     torch.testing.assert_close(got.float(), want.float(), atol = 1e-2, rtol = 1e-2)
+
+
+@pytest.mark.skipif(not _cuda_sm8x(), reason = "torch's flash kernel needs CUDA sm80+")
+@pytest.mark.parametrize("packed", [False, True])
+def test_one_graph_under_compile(packed):
+    # cu_seqlens serves queries and keys: one tensor handed to the Function twice split the graph, as did a kernel
+    # cache filled inside the Function on first use. A fresh process, so nothing is compiled or cached beforehand.
+    import os, subprocess, sys
+
+    code = (
+        "import importlib.util, sys; "
+        f"spec = importlib.util.spec_from_file_location('t', {__file__!r}); "
+        "t = importlib.util.module_from_spec(spec); spec.loader.exec_module(t); "
+        f"t._graph_check({packed})"
+    )
+    out = subprocess.run([sys.executable, "-c", code], capture_output = True, text = True, env = dict(os.environ))
+    assert out.returncode == 0, out.stdout[-3000:] + out.stderr[-3000:]

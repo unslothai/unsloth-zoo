@@ -77,18 +77,19 @@ def _rescale_backward(grad_out, out, lse, sinks, varlen: bool):
 
 
 # Fused (one kernel each way): eager elementwise passes cost more than the attention kernel at short windows.
-_compiled = {}
+# Built at import (torch.compile is lazy): filling a cache inside the Function's forward is a side effect that
+# splits the graph under torch.compile.
+if os.environ.get("UNSLOTH_FLASH_SINK_EAGER", "0") == "1":
+    _FUSED = {"fwd": _rescale_forward, "bwd": _rescale_backward}
+else:
+    _FUSED = {
+        "fwd": torch.compile(_rescale_forward, dynamic = True, fullgraph = True),
+        "bwd": torch.compile(_rescale_backward, dynamic = True, fullgraph = True),
+    }
 
 
-def _fused(name, fn):
-    f = _compiled.get(name)
-    if f is None:
-        if os.environ.get("UNSLOTH_FLASH_SINK_EAGER", "0") == "1":
-            f = fn
-        else:
-            f = torch.compile(fn, dynamic = True, fullgraph = True)
-        _compiled[name] = f
-    return f
+def _fused(name, fn = None):
+    return _FUSED[name]
 
 
 def _window_kwargs(window_left):
@@ -142,9 +143,18 @@ def _env_mode():
     return os.environ.get("UNSLOTH_FLASH_SINK_ATTENTION", "auto").strip().lower()
 
 
+# auto mode: compute capabilities where fwd + bwd was measured no slower than flex (gpt-oss shapes, 512 to 16k).
+# True: every layer. "full": full-attention layers only (L4: windows of 128 were 3-4% slower, flex skips whole blocks).
+_AUTO_CAPABILITIES = {(8, 0): True, (8, 9): "full"}
+
+
+def _auto_policy(device):
+    return _AUTO_CAPABILITIES.get(tuple(torch.cuda.get_device_capability(device)), False)
+
+
 def flash_sink_attention_available(q, head_dim, dropout = 0.0):
-    """auto: CUDA (not ROCm) compute capability 8.x and full-attention layers, where it was measured faster than flex;
-    1 / on: also sliding-window layers and any CUDA device torch's flash kernel runs on; 0 / off: never."""
+    """auto: CUDA (not ROCm) devices in _AUTO_CAPABILITIES; 1 / on: any CUDA sm80+ device and every layer;
+    0 / off: never."""
     mode = _env_mode()
     if mode in ("0", "off", "false", "no"):
         return False
@@ -156,10 +166,9 @@ def flash_sink_attention_available(q, head_dim, dropout = 0.0):
         return False
     if torch.are_deterministic_algorithms_enabled():
         return False
-    major, _ = torch.cuda.get_device_capability(q.device)
     if mode in ("1", "on", "true", "yes", "force"):
-        return major >= 8
-    return major == 8
+        return torch.cuda.get_device_capability(q.device)[0] >= 8
+    return _auto_policy(q.device) is not False
 
 
 # Per padding mask: (weakref to the mask, its _version, result). One host sync per new mask, not per layer.
@@ -210,8 +219,8 @@ def flash_attention_with_sink_or_none(self_attn, query, key, value, attention_ma
     sinks = self_attn.sinks
     scale = getattr(self_attn, "scaling", None) or getattr(self_attn, "scale", None)
     sliding_window = getattr(self_attn, "sliding_window", None)
-    if type(sliding_window) is int and 0 < sliding_window < q_len and _env_mode() == "auto":
-        # Short windows (gpt-oss 128): flex skips whole blocks and was 3-4% faster on L4, so it keeps them.
+    if type(sliding_window) is int and 0 < sliding_window < q_len and _env_mode() == "auto" \
+        and _auto_policy(query.device) == "full":
         return None
     layout = None
     if attention_mask is not None:
