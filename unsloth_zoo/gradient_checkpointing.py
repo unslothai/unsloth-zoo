@@ -2867,6 +2867,7 @@ class NonReentrantActivationOffloader:
             self.max_inflight = max(0, int(os.environ.get("UNSLOTH_GC_MAX_INFLIGHT_COPIES", default_inflight)))
         except ValueError:
             self.max_inflight = default_inflight
+        self.snapshot = os.environ.get("UNSLOTH_GC_OFFLOAD_SNAPSHOT", "1").strip().lower() not in ("0", "false", "no", "off")
         self.min_bytes = _env_nonnegative_int("UNSLOTH_GC_OFFLOAD_MIN_BYTES", GC_OFFLOAD_MIN_BYTES)
         self.offload_params = _offload_params_enabled()
         self.fp8 = _activation_fp8_enabled()
@@ -2999,7 +3000,7 @@ class NonReentrantActivationOffloader:
             nbytes = x.numel()
         if PINNED_MEMORY_AVAILABLE and not _pinned_memory_disabled():
             with _PINNED_LOCK:  # held through allocation: no double-spent headroom
-                if _reserve_pinned(nbytes) and self._to_pinned(record, x, nbytes):
+                if _reserve_pinned(nbytes) and self._to_pinned(record, x, nbytes, fresh = record.fp8 is not None):
                     self._remember_host_copy(record, key, x)
                     return
         record.host = self._host_copy(x, non_blocking = False)
@@ -3052,8 +3053,8 @@ class NonReentrantActivationOffloader:
         stats["offloaded_bytes"] += nbytes
     pass
 
-    def _to_pinned(self, record, x, nbytes):
-        """Non_blocking D2H into a pinned block already reserved; False (released) if pinning failed."""
+    def _to_pinned(self, record, x, nbytes, fresh = False):
+        """Non_blocking D2H into a pinned block; False (released) if pinning failed. fresh: x is held only by this record."""
         device_index = x.device.index
         if self.max_inflight == 0:
             try:
@@ -3073,6 +3074,16 @@ class NonReentrantActivationOffloader:
         compute = self._current_stream(device_index)
         self._retire(inflight, compute, self.max_inflight - 1)
         side = self._stream(self.d2h_streams, device_index)
+        if self.snapshot and not fresh:
+            # The side-stream copy may run after the caller reuses x's storage: snapshot x on the compute stream, in
+            # stream order. The clone reads x on `compute`, so x's block must not be reused before it.
+            self._record_stream(x, compute)
+            try:
+                x = x.clone()
+            except BaseException:
+                # An OOM here is the caller's to handle; we only return the pinned reservation.
+                _release_pinned(nbytes)
+                raise
         side.wait_stream(compute)
         try:
             with self._stream_ctx(side):
