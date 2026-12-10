@@ -151,8 +151,8 @@ def _env_mode():
 
 
 # auto mode: compute capabilities where fwd + bwd was measured no slower than flex (gpt-oss shapes, 512 to 16k).
-# True: every layer. "full": full-attention layers only (L4: windows of 128 were 3-4% slower, flex skips whole blocks).
-_AUTO_CAPABILITIES = {(8, 0): True, (8, 9): "full"}
+# True: every layer. "full": full-attention layers only (L4, RTX 5090: windows of 128 were 2-8% slower; flex skips whole blocks).
+_AUTO_CAPABILITIES = {(8, 0): True, (8, 9): "full", (12, 0): "full"}
 
 
 def _auto_policy(device):

@@ -70,7 +70,7 @@ def test_auto_policy_by_capability(monkeypatch):
     monkeypatch.setattr(fs, "_HAS_WINDOW", True)
     monkeypatch.delenv("UNSLOTH_FLASH_SINK_ATTENTION", raising = False)
     fake = types.SimpleNamespace(is_cuda = True, dtype = torch.bfloat16, device = "cuda")
-    for cap, layers in (((8, 0), True), ((8, 9), "full"), ((8, 6), False), ((9, 0), False), ((10, 0), False), ((7, 5), False)):
+    for cap, layers in (((8, 0), True), ((8, 9), "full"), ((12, 0), "full"), ((8, 6), False), ((9, 0), False), ((10, 0), False), ((7, 5), False)):
         monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device = None, cap = cap: cap)
         assert fs._auto_policy("cuda") == layers
         assert fs.flash_sink_attention_available(fake, 64) is (layers is not False)
