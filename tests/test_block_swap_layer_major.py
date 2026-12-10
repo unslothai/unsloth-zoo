@@ -2508,11 +2508,8 @@ def test_per_call_caches_of_different_lengths_bitwise(reentrant):
 
 
 def test_decoder_recompute_runs_under_the_checkpoint_recompute_marker(monkeypatch):
-    """The window's decoder backward re-runs each layer (not through a checkpoint) as standard accumulation's
-    checkpoint backward does, so it enters the same recompute marker: compiled layers guard on state the marker sets
-    (Unsloth's GGUF packed Linear), and without it every window missed the graphs standard steps built and rolled
-    back. The marker is looked up at call time, so a wrapper installed on it later applies; the no-grad forward
-    stays outside it."""
+    """Each window decoder recompute runs under the recompute marker (as a checkpoint backward does); the no-grad
+    forward stays outside it."""
     import types
     seen = []
 

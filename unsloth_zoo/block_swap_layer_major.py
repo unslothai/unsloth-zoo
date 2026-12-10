@@ -810,11 +810,8 @@ def _replay_rng(state):
 
 
 def _recompute_marker():
-    """The gradient-checkpoint recompute marker standard accumulation's backward re-runs a layer under. The window's
-    recompute is that same call (its backward follows at once), and compiled layers guard on state the marker sets
-    (a GGUF packed Linear keeps its decoded weight for dX only inside a recompute): without it the recompute misses
-    every graph standard steps built and the window rolls back on every step. Looked up at call time, so wrappers
-    installed on it later (Unsloth mirrors it into its own flag) apply."""
+    """The checkpoint recompute marker: compiled layers guard on state it sets, so without it the window's recompute
+    misses every graph standard steps built. Looked up at call time so later wrappers on it apply."""
     gc = sys.modules.get("unsloth_zoo.gradient_checkpointing")
     marker = getattr(gc, "_gradient_checkpoint_recompute_marker", None)
     return marker(None) if marker is not None else nullcontext()
