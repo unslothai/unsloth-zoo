@@ -252,36 +252,84 @@ def test_retained_items_cached_per_generation_batch_and_needs_old_logps():
         rr.grpo_rollout_rs_retained_items(_Trainer(missing), parsed)
 
 
-def test_retained_items_line_up_left_packed_old_logps():
-    # pi_old on the left-packed window (ltk + max pad columns), rollout logps in the completion layout.
-    parsed = rr.grpo_parse_rollout_rs(*RS)
-    b = _buffers(4, 0.3)
-    old, mask = b["old_per_token_logps"], b["completion_mask"]
-    pads = torch.tensor([2, 0, 1, 2])
-    rows, ltk = mask.shape
-    wide = torch.full((rows, ltk + 2), -7.0, dtype = old.dtype)
+def _packed_batch(seed, pads = (2, 0, 1, 2), lengths = (7, 5, 6, 3), P = 0):
+    """A left-padded prompt / right-padded completion batch, pi_old on Unsloth's left-packed window
+    (ltk + max pad columns, row b's completion from column max_pad - pad_b), rollout logps per completion."""
+    g = torch.Generator().manual_seed(seed)
+    rows, ltk, plen, max_pad = len(pads), max(lengths), 4, max(pads)
+    pads, lengths = torch.tensor(pads), torch.tensor(lengths)
+    prompt_mask = (torch.arange(plen).unsqueeze(0) >= pads.unsqueeze(1)).long()
+    prompt_ids = torch.randint(3, 50, (rows, plen), generator = g) * prompt_mask + P * (1 - prompt_mask)
+    mask = (torch.arange(ltk).unsqueeze(0) < lengths.unsqueeze(1)).long()
+    completion_ids = torch.randint(3, 50, (rows, ltk), generator = g) * mask + P * (1 - mask)
+    old = -torch.rand(rows, ltk, generator = g, dtype = torch.float64) * 3
+    sampling = old + torch.randn(rows, ltk, generator = g, dtype = torch.float64) * 0.3
+    wide = torch.full((rows, ltk + max_pad), -7.0, dtype = old.dtype)
     for r in range(rows):
-        wide[r, 2 - pads[r]: 2 - pads[r] + ltk] = old[r]
-    prompt_mask = (torch.arange(3).unsqueeze(0) >= pads.unsqueeze(1)).long()
-    packed = lambda **kw: dict(b, old_per_token_logps = wide, prompt_mask = prompt_mask, **kw)  # noqa: E731
-    want = rr.grpo_rollout_rs_retained_items(_Trainer([dict(b)]), parsed)
-    assert 0 < want.item() < mask.sum().item()
-    assert rr.grpo_rollout_rs_retained_items(_Trainer([packed()]), parsed).item() == want.item()
+        wide[r, max_pad - pads[r]: max_pad - pads[r] + ltk] = old[r]
+    return dict(prompt_ids = prompt_ids, prompt_mask = prompt_mask, completion_ids = completion_ids, completion_mask = mask,
+                old_per_token_logps = wide, sampling_per_token_logps = sampling * mask), old
+
+
+def _oracle_kept(old, b):
+    m = b["completion_mask"].double()
+    lr = (old - b["sampling_per_token_logps"]) * m
+    return int((((lr.expm1() - lr) * m <= float(RS[1])) & (m > 0)).sum())
+
+
+def test_retained_items_line_up_left_packed_old_logps():
+    # pi_old on the left-packed window, rollout logps in the completion layout.
+    parsed = rr.grpo_parse_rollout_rs(*RS)
+    b, old = _packed_batch(4)
+    want = _oracle_kept(old, b)
+    assert 0 < want < int(b["completion_mask"].sum())
+    trainer = lambda bufs: _PadEosTrainer(bufs, 0, 1)  # noqa: E731
+    assert rr.grpo_rollout_rs_retained_items(trainer([dict(b)]), parsed).item() == want
     with pytest.raises(ValueError, match = "line up"):
-        rr.grpo_rollout_rs_retained_items(_Trainer([dict(packed(), prompt_mask = None)]), parsed)
+        rr.grpo_rollout_rs_retained_items(_Trainer([dict(b, prompt_mask = None)]), parsed)
     # Micro-batch slices keep the generation batch's window width (offset 2) without its max-padded rows.
     slices = [[0, 3], [1, 2]]
-    sliced = [dict(old_per_token_logps = wide[s], sampling_per_token_logps = b["sampling_per_token_logps"][s],
-                   completion_mask = mask[s], prompt_mask = prompt_mask[s]) for s in slices]
-    unpacked = [dict(old_per_token_logps = old[s], sampling_per_token_logps = b["sampling_per_token_logps"][s],
-                     completion_mask = mask[s]) for s in slices]
-    assert int(prompt_mask[slices[1]].eq(0).sum(1).max()) < 2
-    assert rr.grpo_rollout_rs_retained_items(_Trainer(sliced), parsed).item() == \
-        rr.grpo_rollout_rs_retained_items(_Trainer(unpacked), parsed).item() == want.item()
+    sliced = [{k: v[s] for k, v in b.items()} for s in slices]
+    assert int(sliced[1]["prompt_mask"].eq(0).sum(1).max()) < 2
+    assert rr.grpo_rollout_rs_retained_items(trainer(sliced), parsed).item() == want
     # A window narrower than a row's padding cannot be lined up.
-    narrow = dict(packed(), old_per_token_logps = wide[:, 1:])
     with pytest.raises(ValueError, match = "line up"):
-        rr.grpo_rollout_rs_retained_items(_Trainer([narrow]), parsed)
+        rr.grpo_rollout_rs_retained_items(trainer([dict(b, old_per_token_logps = b["old_per_token_logps"][:, 1:])]), parsed)
+
+
+@pytest.mark.parametrize("from_mask", [False, True])
+def test_retained_count_follows_the_loss_prompt_padding_rule(from_mask):
+    # pad == eos with a real pad-id turn end inside a prompt: the loss counts prompt padding by id unless the
+    # buffered logps use the real-token layout; the count lines pi_old up the same way the loss does.
+    P = 0
+    b, _ = _packed_batch(5, P = P)
+    b["prompt_ids"][1, 2] = P  # real turn end: prompt_mask keeps it
+    trainer = _PadEosTrainer([b], P, P)
+    if from_mask:
+        trainer._unsloth_grpo_logps_prompt_from_mask = True
+    loss_mask, sampling = rr._grpo_rollout_rs_loss_window(trainer, b, b["old_per_token_logps"], b["completion_mask"].shape[1])
+    input_ids = torch.cat([b["prompt_ids"], b["completion_ids"]], dim = 1)
+    attn = torch.cat([b["prompt_mask"], b["completion_mask"]], dim = 1)
+    real = rr.grpo_prompt_real_mask(input_ids, attn, b["completion_mask"].shape[1], P, eos_token_ids = {P})
+    ltk = b["completion_mask"].shape[1]
+    pads = (~real[:, :-ltk]).sum(1) if from_mask else rr.calculate_pad_tokens_in_prompt(input_ids, ltk, P)
+    max_pad = b["old_per_token_logps"].shape[1] - ltk
+    if from_mask:
+        order = torch.argsort(real, dim = 1, descending = True, stable = True)
+        packed, real = input_ids.gather(1, order), real.gather(1, order)
+        want = rr.create_completion_attention_mask(packed[:, -(ltk + max_pad):], pads, max_pad, P, real_mask = real[:, -(ltk + max_pad):])
+    else:
+        packed = rr.left_pack_padding(input_ids, P)
+        want = rr.create_completion_attention_mask(packed[:, -(ltk + max_pad):], pads, max_pad, P)
+    want = want.long()
+    assert int(pads[1]) == (0 if from_mask else 1)
+    assert torch.equal(loss_mask.bool(), want.bool())
+    assert torch.equal(sampling, rr.align_logprobs_with_mask(b["sampling_per_token_logps"], want))
+    # The count is the loss's keep on that window: rejection on pi_old lined up as the loss lines it up.
+    rs = rr.grpo_parse_rollout_rs(*RS)
+    keep = rr.grpo_rollout_rs_keep(b["old_per_token_logps"] - sampling, want, rs) & want.bool()
+    assert 0 < int(keep.sum()) < int(want.sum())
+    assert rr.grpo_rollout_rs_retained_items(trainer, rs).item() == int(keep.sum())
 
 
 def test_normalize_env_parse():
@@ -333,7 +381,7 @@ def test_env_opt_in_through_grpo_accumulated_loss(monkeypatch, loss_type):
     for normalize in ("original", "retained"):
         monkeypatch.setenv("UNSLOTH_GRPO_ROLLOUT_RS_NORMALIZE", normalize)
         buffered = [dict(old_per_token_logps = old_w, sampling_per_token_logps = sampling, completion_mask = mask,
-                         prompt_mask = (ids[:, :-ltk] != 0).long())]
+                         prompt_mask = (ids[:, :-ltk] != 0).long(), prompt_ids = ids[:, :-ltk], completion_ids = ids[:, -ltk:])]
         out[normalize] = route._run(False, monkeypatch, loss_type = loss_type, old = old_w, sampling = sampling, adv = adv,
                                     use_vllm = True, is_correction = True, _buffered_inputs = buffered,
                                     completion_mask = mask, mini_batch = ids.shape[0])
@@ -401,9 +449,9 @@ def test_retained_count_uses_the_loss_mask_when_pad_is_eos(cover):
     prompt_mask = (torch.arange(3).unsqueeze(0) >= torch.tensor([[1], [0]])).long()
     ids = torch.tensor([[5, 6, P, P], [5, 6, 7, 8]])
     mask = torch.tensor([[1, 1, 1, 0], [1, 1, 1, 1]])
-    logps = torch.zeros(2, 4, dtype = torch.float64)
     b = dict(prompt_ids = prompt_ids, prompt_mask = prompt_mask, completion_ids = ids, completion_mask = mask,
-             old_per_token_logps = logps, sampling_per_token_logps = logps)
+             old_per_token_logps = torch.zeros(2, 5, dtype = torch.float64),  # Unsloth's packed window: ltk + 1
+             sampling_per_token_logps = torch.zeros(2, 4, dtype = torch.float64))
     got = rr.grpo_rollout_rs_retained_items(_PadEosTrainer([b], P, P, cover), parsed).item()
     # The loss's own mask over the left-packed window, as grpo_accumulated_loss builds it.
     full = rr.left_pack_padding(torch.cat([prompt_ids, ids], dim = 1), P)

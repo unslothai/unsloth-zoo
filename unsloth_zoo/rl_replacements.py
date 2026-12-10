@@ -3683,36 +3683,56 @@ pass
 RL_REPLACEMENTS["grpo_parse_rollout_rs_normalize"] = grpo_parse_rollout_rs_normalize
 
 
-def _grpo_rollout_rs_loss_mask(trainer, b, mask):
-    """TRL's completion_mask narrowed to the tokens grpo_accumulated_loss's text path scores. With the
-    pad id also a real token (pad == eos) the loss rebuilds its mask by id: pad-id tokens drop out,
-    except the EOS when the old / ref logps cover it, or every real token on the real-mask layout."""
-    ids = b.get("completion_ids", None)
+def _grpo_rollout_rs_loss_window(trainer, b, old, ltk):
+    """(loss mask, rollout logps) on grpo_accumulated_loss's left-packed text window, built by the loss's
+    own steps: prompt padding by pad id or by TRL's real-token mask (whichever layout the buffered logps
+    use), the pad == eos EOS rule, left packing, then the rollout logps and tool mask aligned onto it."""
+    lineup = "Unsloth: UNSLOTH_GRPO_ROLLOUT_RS_NORMALIZE=retained cannot line up the buffered old-policy logprobs with the completion mask."
+    mask = b["completion_mask"]
+    prompt_ids, prompt_mask, ids = b.get("prompt_ids", None), b.get("prompt_mask", None), b.get("completion_ids", None)
     pad_token_id = getattr(getattr(trainer, "processing_class", None), "pad_token_id", None)
-    if ids is None or pad_token_id is None or b.get("pixel_values", None) is not None or ids.shape != mask.shape:
-        return mask
-    pad_hits = (ids == pad_token_id) & mask.to(torch.bool)
-    if not bool(pad_hits.any()):
-        return mask
-    old, ref = b.get("old_per_token_logps", None), b.get("ref_per_token_logps", None)
+    if prompt_ids is None or prompt_mask is None or ids is None or pad_token_id is None:
+        raise ValueError(lineup)
+    input_ids = torch.cat([prompt_ids, ids], dim = 1)
+    attention_mask = torch.cat([prompt_mask, mask.to(prompt_mask.dtype)], dim = 1)
+    ref = b.get("ref_per_token_logps", None)
+    real = grpo_prompt_real_mask(input_ids, attention_mask, ltk, pad_token_id, eos_token_ids = grpo_trainer_eos_token_ids(trainer))
     from_mask = getattr(trainer, "_unsloth_grpo_logps_prompt_from_mask", False)
-    prompt_ids, prompt_mask = b.get("prompt_ids", None), b.get("prompt_mask", None)
-    if (old is None or from_mask or getattr(old, "_unsloth_grpo_prompt_from_mask", False)) \
-            and (ref is None or from_mask) and prompt_ids is not None and prompt_mask is not None:
-        real = grpo_prompt_real_mask(
-            torch.cat([prompt_ids, ids], dim = 1), torch.cat([prompt_mask, mask.to(prompt_mask.dtype)], dim = 1),
-            ids.shape[1], pad_token_id, eos_token_ids = grpo_trainer_eos_token_ids(trainer),
-        )
-        if real is not None:
-            return mask
-    keep = mask.to(torch.bool) & ~pad_hits
-    eos_rows = grpo_pad_is_eos_rows(trainer, ids, completion_mask = mask)
+    if real is not None and not (
+        (from_mask or getattr(old, "_unsloth_grpo_prompt_from_mask", False)) and (ref is None or from_mask)
+    ):
+        real = None
+    if real is not None:
+        left_pad = (~real[:, :-ltk]).sum(dim = 1)
+    else:
+        left_pad = calculate_pad_tokens_in_prompt(input_ids, ltk, pad_token_id)
+    eos_rows = grpo_pad_is_eos_rows(trainer, input_ids[:, -ltk:], completion_mask = mask)
     cover = getattr(trainer, "_unsloth_grpo_logps_cover_eos", False)
-    if eos_rows is not None and (old is None or cover or getattr(old, "_unsloth_grpo_covers_eos", False)) \
-            and (ref is None or cover):
-        first = torch.zeros_like(keep).scatter(1, pad_hits.int().argmax(dim = 1, keepdim = True), True)
-        keep = keep | (first & pad_hits & eos_rows.to(device = keep.device, dtype = torch.bool).reshape(-1, 1))
-    return keep.to(mask.dtype)
+    if real is not None or (eos_rows is not None and not (
+        (cover or getattr(old, "_unsloth_grpo_covers_eos", False)) and (ref is None or cover)
+    )):
+        eos_rows = None
+    # max_left_pad is the generation batch's, so a micro-batch slice can pad less than the window allows.
+    max_left_pad = old.shape[1] - ltk
+    if max_left_pad < int(left_pad.max()):
+        if max_left_pad == 0:
+            return None  # pi_old in the completion layout (not Unsloth's packed scorer)
+        raise ValueError(lineup)
+    if real is None:
+        packed = left_pack_padding(input_ids, pad_token_id)
+    else:
+        order = torch.argsort(real, dim = 1, descending = True, stable = True)
+        packed, real = torch.gather(input_ids, 1, order), torch.gather(real, 1, order)
+    window = packed[:, -(ltk + max_left_pad):]
+    loss_mask = create_completion_attention_mask(
+        window, left_pad, max_left_pad, pad_token_id, eos_rows = eos_rows,
+        real_mask = None if real is None else real[:, -window.shape[1]:],
+    ).to(mask.dtype)
+    sampling = align_logprobs_with_mask(b["sampling_per_token_logps"], loss_mask)
+    loss_mask = align_completion_tool_mask(b.get("tool_mask", None), loss_mask)
+    if getattr(trainer, "mask_truncated_completions", False):
+        loss_mask = loss_mask * (mask.sum(dim = 1, keepdim = True) > 0).to(loss_mask.dtype)
+    return loss_mask, sampling
 pass
 
 
@@ -3741,21 +3761,18 @@ def grpo_rollout_rs_retained_items(trainer, rollout_rs):
                 "logprobs scored at generation (set UNSLOTH_GRPO_OLD_LOGPS_FROM_POLICY=0), not rollout logprobs as "
                 "pi_old. grpo / bnpo / sapo count retained tokens per micro-batch and need neither."
             )
-        mask = _grpo_rollout_rs_loss_mask(trainer, b, b["completion_mask"])
-        tool_mask = b.get("tool_mask", None)
-        if tool_mask is not None:
-            mask = mask * tool_mask
+        mask = b["completion_mask"]
         ltk = mask.shape[1]
-        if old.shape[1] != ltk:
-            # Unsloth's scorer returns pi_old on the left-packed window: ltk + max left pad columns, row b's
-            # completion starting at max_pad - pad_b. Move it back to the completion layout of the rollout logps.
-            # max_pad is the generation batch's, so a micro-batch slice can pad less than the window allows.
-            prompt_mask = b.get("prompt_mask", None)
-            pads = None if prompt_mask is None else (prompt_mask == 0).sum(dim = 1)
-            if pads is None or old.shape[1] - ltk < int(pads.max()):
-                raise ValueError("Unsloth: UNSLOTH_GRPO_ROLLOUT_RS_NORMALIZE=retained cannot line up the buffered old-policy logprobs with the completion mask.")
-            cols = (old.shape[1] - ltk - pads).unsqueeze(1) + torch.arange(ltk, device = old.device).unsqueeze(0)
-            old = old.gather(1, cols)
+        window = None
+        if old.shape[1] != ltk or (b.get("pixel_values", None) is None and b.get("prompt_ids", None) is not None):
+            # Text path: the loss scores the left-packed window (pi_old's width); replay its mask there.
+            window = _grpo_rollout_rs_loss_window(trainer, b, old, ltk)
+        if window is not None:
+            mask, sampling = window
+        else:
+            tool_mask = b.get("tool_mask", None)
+            if tool_mask is not None:
+                mask = mask * tool_mask
         keep = grpo_rollout_rs_keep(old - sampling, mask, rollout_rs)
         count = (keep & mask.to(torch.bool)).sum().to(torch.float32)
         total = count if total is None else total + count
