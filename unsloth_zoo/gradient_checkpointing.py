@@ -3031,7 +3031,9 @@ class NonReentrantActivationOffloader:
         if self.snapshot and not fresh:
             # The side-stream copy runs whenever the copy engine gets to it, while the compute stream goes on: a
             # write the caller makes to x's storage after this pack (a reused residual buffer) would reach the host
-            # copy. Snapshot x on the compute stream, in stream order like the compute-stream copy.
+            # copy. Snapshot x on the compute stream, in stream order like the compute-stream copy. The clone reads
+            # x on `compute`, so x's block (maybe from another stream) must not be reused before it.
+            self._record_stream(x, compute)
             x = x.clone()
         side.wait_stream(compute)
         try:
