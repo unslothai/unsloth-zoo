@@ -525,3 +525,25 @@ def test_a_new_block_size_on_a_tight_host_frees_the_idle_cached_blocks_first(
     a = gc_module._new_host_buffer(1000, torch.float16)
     assert getattr(a, gc_module.HOST_PINNED_ATTR)
     assert len(flushes) == flushes_expected
+
+
+def test_counted_tight_host_keeps_reusing_cached_blocks_of_the_same_size(monkeypatch, gc_module, counted):
+    """torch 2.14+ routes every request through the counted path. On a tight host the next step's blocks of the same
+    size must come back from torch's cache, not be flushed and pinned again every step."""
+    monkeypatch.delenv("LOCAL_WORLD_SIZE", raising = False)
+    _fake_host(monkeypatch, total_gib = 12, available_gib = 2)
+    fake = counted("pinned_max_round_threshold_mb:1")
+    step = [pin(gc_module, fake, 3 * MIB) for _ in range(4)]
+    assert all(step)
+    for block in step: unpin(gc_module, fake, 3 * MIB, block)
+    assert sorted(pin(gc_module, fake, 3 * MIB) for _ in range(4)) == sorted(step)
+
+
+def test_counted_tight_host_frees_idle_cached_blocks_for_a_new_size(monkeypatch, gc_module, counted):
+    monkeypatch.delenv("LOCAL_WORLD_SIZE", raising = False)
+    _fake_host(monkeypatch, total_gib = 12, available_gib = 2)
+    fake = counted("pinned_max_round_threshold_mb:1")
+    step = [pin(gc_module, fake, 3 * MIB) for _ in range(4)]
+    for block in step: unpin(gc_module, fake, 3 * MIB, block)
+    assert fake.held() == 12 * MIB
+    assert pin(gc_module, fake, 6 * MIB) and fake.held() == 6 * MIB

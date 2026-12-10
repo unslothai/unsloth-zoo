@@ -479,6 +479,16 @@ def _host_tight(block):
     return available - block < max(_PIN_TRIM_MIN_BYTES, int(total * _PIN_TRIM_FRACTION))
 
 
+def _trim_idle_pinned(block, counted = False):
+    """A new block while host RAM is short: give back the idle cached pinned blocks first. Counted mode sees
+    every request, so a block torch's cache can hand back keeps the cache (else every step would re-pin)."""
+    if not _host_tight(block): return
+    if counted and (_host_allocator_free_bytes() or 0) >= block:
+        _host_cache_reuses_block(block)  # flushes the cache itself when no cached block fits
+        return
+    _empty_host_cache()
+
+
 def _block_fits_host_ram(block):
     """One local rank: pin unless the block would leave under min(1 GiB, 10% of RAM) available."""
     try:
@@ -577,9 +587,7 @@ def _reserve_pinned_unlocked(nbytes):
             # A cached block taken by another pinned user makes our next request a new one.
             used = max(used, held - _HOST_HELD_BASELINE)
     if GC_PINNED_CAP == _PIN_PER_BLOCK:
-        if _host_tight(block):
-            # A new block size while host RAM is short: give back the idle cached blocks of other sizes first.
-            _empty_host_cache()
+        _trim_idle_pinned(block)
         if not _block_fits_host_ram(block) and not (_empty_host_cache() and _block_fits_host_ram(block)):
             _warn_host_ram_full()
             return False
@@ -632,9 +640,7 @@ def _reserve_pinned_counted(nbytes, block):
     if GC_PINNED_CAP is None:
         GC_PINNED_CAP = _compute_pinned_cap(held)
     if GC_PINNED_CAP == _PIN_PER_BLOCK:
-        if _host_tight(block):
-            # A new block size while host RAM is short: give back the idle cached blocks of other sizes first.
-            _empty_host_cache()
+        _trim_idle_pinned(block, counted = True)
         if not _block_fits_host_ram(block) and not (_empty_host_cache() and _block_fits_host_ram(block)):
             _warn_host_ram_full()
             return False
