@@ -117,7 +117,8 @@ attn = model.model.layers[0].self_attn
 attn.q_proj = Gemma4ClippableLinear(SimpleNamespace(use_clipped_linears = True), 32, 32)
 try:
     peft_model = FastCPUModel.get_peft_model(model, r = 4, target_modules = ["q_proj", "v_proj"],
-                                             rank_pattern = {"q_proj": 8}, layers_to_transform = [0])
+                                             rank_pattern = {"q_proj": 8, ".*": 4}, layers_to_transform = [0],
+                                             exclude_modules = ["o_proj"])
     ids = torch.tensor([[1, 2, 3, 4]])
     peft_model(input_ids = ids, labels = ids).loss.backward()
     out = {"ok": True, "lora": [n for n, _ in peft_model.named_parameters() if "lora_A" in n]}
