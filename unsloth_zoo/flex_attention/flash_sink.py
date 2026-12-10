@@ -34,8 +34,14 @@ FLASH_SINK_STATS = {"dense": 0, "varlen": 0, "fallback": 0}
 FLASH_SINK_SKIPS = {}
 
 
+def _count(table, key):
+    # Eager only: under torch.compile Dynamo guards on the counter value, recompiling on every call.
+    if not torch.compiler.is_compiling():
+        table[key] = table.get(key, 0) + 1
+
+
 def _skip(reason):
-    FLASH_SINK_SKIPS[reason] = FLASH_SINK_SKIPS.get(reason, 0) + 1
+    _count(FLASH_SINK_SKIPS, reason)
     return None
 
 
@@ -206,26 +212,26 @@ def flash_attention_with_sink_or_none(self_attn, query, key, value, attention_ma
     layout = None
     if attention_mask is not None:
         if not isinstance(attention_mask, torch.Tensor):
-            FLASH_SINK_STATS["fallback"] += 1
+            _count(FLASH_SINK_STATS, "fallback")
             return None
         layout = _padding_layout(attention_mask, q_len)
         if layout is False:
-            FLASH_SINK_STATS["fallback"] += 1
+            _count(FLASH_SINK_STATS, "fallback")
             return None
         if layout is not None and not _VARLEN_LSE_PACKED:
-            FLASH_SINK_STATS["fallback"] += 1
+            _count(FLASH_SINK_STATS, "fallback")
             return _skip("varlen_lse_layout")
     q = query.transpose(1, 2)
     k = key.transpose(1, 2)
     v = value.transpose(1, 2)
     if layout is None:
-        FLASH_SINK_STATS["dense"] += 1
+        _count(FLASH_SINK_STATS, "dense")
         return flash_attention_with_sink(q, k, v, sinks, scale = scale, sliding_window = sliding_window)
     keep, cu_seqlens, max_seqlen = layout
     # The mask can sit on another device than this layer (device_map splits, CPU masks), as the flex path allows.
     if keep.device != query.device:
         keep, cu_seqlens = keep.to(query.device), cu_seqlens.to(query.device)
-    FLASH_SINK_STATS["varlen"] += 1
+    _count(FLASH_SINK_STATS, "varlen")
     n_kv = k.shape[2]
     q = q.reshape(bsz * q_len, n_heads, head_dim).index_select(0, keep)
     k = k.reshape(bsz * q_len, n_kv, head_dim).index_select(0, keep)

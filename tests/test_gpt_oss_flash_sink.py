@@ -80,6 +80,21 @@ def test_padded_batch_stays_on_flex_without_packed_varlen_lse(monkeypatch):
     assert fs.FLASH_SINK_STATS["fallback"] == before + 1
 
 
+def test_counters_do_not_recompile(monkeypatch):
+    fs = _fs()
+    from torch._dynamo.utils import counters
+
+    monkeypatch.setattr(fs, "flash_sink_attention_available", lambda *a, **k: True)
+    monkeypatch.setattr(fs, "flash_attention_with_sink", lambda q, k, v, sinks, **kw: q * 2)
+    attn = types.SimpleNamespace(sinks = torch.zeros(4), scaling = 0.125, sliding_window = None)
+    torch._dynamo.reset()
+    counters.clear()
+    f = torch.compile(lambda q: fs.flash_attention_with_sink_or_none(attn, q, q, q, None), backend = "eager")
+    q = torch.randn(1, 4, 8, 16)
+    for _ in range(4):
+        f(q)
+    assert counters["stats"]["unique_graphs"] == 1
+
 def test_auto_policy_by_capability(monkeypatch):
     fs = _fs()
     monkeypatch.setattr(fs, "_HAS_WINDOW", True)
