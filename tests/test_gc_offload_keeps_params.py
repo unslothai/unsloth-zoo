@@ -76,7 +76,9 @@ def _offloader(G, stream_mode = False):
         def _device_copy(self, host, device): return host.clone()
         def _empty_on_device(self, host, device): return torch.empty_like(host)
 
-    return Fake(stream_mode = stream_mode)
+    off = Fake(stream_mode = stream_mode)
+    off.snapshot = False  # `copied` records which tensors were offloaded, not their side-stream snapshots
+    return off
 
 
 def _param_storages(module):

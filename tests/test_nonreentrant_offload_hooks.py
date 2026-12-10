@@ -466,6 +466,7 @@ def fake_cuda(gc_module, monkeypatch):
 
 def _pack_on_side_stream(gc_module, alloc_stream):
     offloader = gc_module.NonReentrantActivationOffloader(stream_mode = False)
+    offloader.snapshot = False  # these follow the copy source's own lifetime (the snapshot would stand in for it)
     record = gc_module._OffloadedActivation(None, 0)
     guards = []
     x = _Source(alloc_stream, guards)

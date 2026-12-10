@@ -2820,6 +2820,7 @@ class NonReentrantActivationOffloader:
             self.max_inflight = max(0, int(os.environ.get("UNSLOTH_GC_MAX_INFLIGHT_COPIES", default_inflight)))
         except ValueError:
             self.max_inflight = default_inflight
+        self.snapshot = os.environ.get("UNSLOTH_GC_OFFLOAD_SNAPSHOT", "1").strip().lower() not in ("0", "false", "no", "off")
         self.min_bytes = _env_nonnegative_int("UNSLOTH_GC_OFFLOAD_MIN_BYTES", GC_OFFLOAD_MIN_BYTES)
         self.offload_params = _offload_params_enabled()
         self.fp8 = _activation_fp8_enabled()
@@ -3026,6 +3027,11 @@ class NonReentrantActivationOffloader:
         compute = self._current_stream(device_index)
         self._retire(inflight, compute, self.max_inflight - 1)
         side = self._stream(self.d2h_streams, device_index)
+        if self.snapshot:
+            # The side-stream copy runs whenever the copy engine gets to it, while the compute stream goes on: a
+            # write the caller makes to x's storage after this pack (a reused residual buffer) would reach the host
+            # copy. Snapshot x on the compute stream, in stream order like the compute-stream copy.
+            x = x.clone()
         side.wait_stream(compute)
         try:
             with self._stream_ctx(side):
