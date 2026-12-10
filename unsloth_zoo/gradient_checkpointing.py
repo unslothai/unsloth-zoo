@@ -3150,9 +3150,10 @@ class NonReentrantActivationOffloader:
             # Traced: no size or storage checks, which would add guards on symbolic shapes.
             return x.device, x.to("cpu", non_blocking = True)
         nbytes = x.numel() * x.element_size()
-        if self._auto_stream and self._streamable(x):
-            self._decide_auto_stream(x.device.index, nbytes)
         reason = self._keep_reason(x, nbytes)
+        # Sized on the first input that goes to the host: a kept one (small, expanded, a weight) says nothing about it.
+        if self._auto_stream and reason is None and self._streamable(x):
+            self._decide_auto_stream(x.device.index, nbytes)
         # A parameter kept on the device still gets the record a copied one did, so keep-last eviction, prefetch,
         # and the end of a forward see the same order; the record just never goes to the host.
         resident = reason == "param" and self._streamable(x)
@@ -3191,7 +3192,7 @@ class NonReentrantActivationOffloader:
     pass
 
     def _decide_auto_stream(self, device_index, nbytes):
-        """Once, before any record exists: copy on side streams and prefetch the reloads (up to max_inflight snapshots,
+        """Once, at the first offloaded input: copy on side streams and prefetch the reloads (up to max_inflight snapshots,
         one prefetched and keep_last kept inputs on the device) when free VRAM covers them with room to spare;
         otherwise copy on the compute stream as before. UNSLOTH_GC_OFFLOAD_BACKEND=unsloth keeps the old default."""
         self._auto_stream = False

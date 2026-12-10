@@ -121,3 +121,15 @@ def test_distributed_rocm_and_explicit_mode_are_not_auto(G, monkeypatch):
     monkeypatch.setattr(G, "is_distributed", lambda: False)
     monkeypatch.setattr(G, "is_hip", lambda: True)
     assert not _offloader(G, free_bytes = 64 << 30)._auto_stream
+
+
+def test_decided_on_the_first_offloaded_input_not_a_kept_one(G, monkeypatch):
+    # A small kept input first: its size must not size the decision for the large offloaded one after it.
+    monkeypatch.setenv("UNSLOTH_GC_OFFLOAD_MIN_BYTES", "1024")
+    off = _offloader(G, free_bytes = 2 << 30)   # over GC_AUTO_STREAM_MIN_FREE, under 4 x 4 x the large input
+    small, large = torch.randn(4, requires_grad = True), torch.randn(1024, 1024, 64, requires_grad = True)
+    with off.hooks():
+        y = ckpt.checkpoint(lambda a, b: (a.sum() * b).sum(), small, large, use_reentrant = False)
+    assert off.stats["kept_small"] >= 1
+    assert off.stats["auto_stream_declined"] == 1 and not off.stream_mode and off.max_inflight == 0
+    y.backward()
