@@ -2794,10 +2794,7 @@ pass
 
 
 def _gapped_layout(x):
-    """(shape, stride, span, compact) of a view whose clone has other strides; None if a clone keeps the layout.
-    compact is shape with expanded (stride 0) dims at 1: the part a snapshot copies, expanded again at unpack.
-    span is the buffer a gapped layout is rebuilt in, 0 if not gapped, None if overlap is unproven (interleaved
-    strides): that snapshot stays dense."""
+    """(shape, stride, span, compact) if a clone changes the layout, else None. span None: overlap unproven, stays dense."""
     if x.is_contiguous() or x.numel() == 0:
         return None
     shape, stride = tuple(x.shape), tuple(x.stride())
@@ -2953,13 +2950,11 @@ class NonReentrantActivationOffloader:
     pass
 
     def _restore_layout(self, x, layout):
-        """x (a snapshot, or its reload) in the layout it was packed with."""
         shape, stride, span, compact = layout
         if not span: return x.expand(shape)
         try:
             buffer = x.new_empty(span)
         except torch.cuda.OutOfMemoryError:
-            # No room to rebuild the gaps: same values, dense strides.
             self.stats["layout_oom"] += 1
             return x.expand(shape)
         x = buffer.as_strided(compact, stride).copy_(x)
@@ -3423,7 +3418,6 @@ class NonReentrantActivationOffloader:
             x = self._device_copy(record.host, record.device)
             self._count_restore(record.nbytes)
             if record.fp8 is not None: x = self._dequantize(record, x, compute)
-            # An evicted snapshot comes back compact or dense.
             if record.layout is not None: x = self._restore_layout(x, record.layout)
         if self.stream_mode: self._prefetch(self._prefetch_target(record.index, record.group, order), order)
         return x

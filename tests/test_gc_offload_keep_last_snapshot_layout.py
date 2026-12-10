@@ -218,7 +218,6 @@ def test_an_expanded_input_is_kept_not_materialized(G):
 
 
 def _layout_run(G, x, evict):
-    # Two checkpoints with keep_last 1: evict sends the first one's snapshot to the host before backward.
     off = _offloader(G)
     seen = []
 
@@ -245,7 +244,6 @@ def test_a_snapshot_keeps_the_input_layout_after_eviction(G, view, evict):
     x = make()
     off, seen, loss = _layout_run(G, x, evict)
     loss.backward()
-    # Reference: no checkpoint, so backward reads the forward's own tensor.
     ref = make()
     (ref * (2 if ref.is_contiguous() else 1)).square().sum().backward()
     assert seen[0] == seen[1], seen
@@ -255,8 +253,7 @@ def test_a_snapshot_keeps_the_input_layout_after_eviction(G, view, evict):
 
 @pytest.mark.parametrize("evict", [False, True])
 def test_an_expanded_view_of_a_larger_storage_is_snapshot(G, evict):
-    # The storage outlives the expansion, so it is not kept as an expanded input: a .data write to it after
-    # forward must not reach recompute. The snapshot holds one repeat, not the expansion.
+    # Backing storage outlives the expansion: x is snapshotted as one repeat, so a .data write cannot reach recompute.
     backing = torch.arange(1., 33.)
     x = backing[1:2].expand(4).requires_grad_()
     off, seen, loss = _layout_run(G, x, evict)
@@ -270,7 +267,6 @@ def test_an_expanded_view_of_a_larger_storage_is_snapshot(G, evict):
 
 
 def test_a_layout_rebuild_without_room_falls_back_to_dense(G, monkeypatch):
-    # A gapped snapshot is rebuilt in a buffer of its span at unpack; no room for it must not fail backward.
     backing = torch.ones(4097)
     x = backing[::4096].requires_grad_()
     new_empty, requests = torch.Tensor.new_empty, []
@@ -290,8 +286,6 @@ def test_a_layout_rebuild_without_room_falls_back_to_dense(G, monkeypatch):
 
 
 def test_an_in_order_copy_after_a_failed_snapshot_is_waited_on(G, monkeypatch):
-    # The snapshot ran out of memory, so x went to the host on the packing stream: a read on another stream
-    # must wait for that copy.
     class Source(torch.Tensor):
         def clone(self, *args, **kwargs):
             raise torch.cuda.OutOfMemoryError("CUDA out of memory. Tried to allocate 2.00 MiB")
