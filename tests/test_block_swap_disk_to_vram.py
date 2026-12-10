@@ -276,12 +276,15 @@ def test_reversible_promotion_goes_back_to_disk_bitwise(monkeypatch):
     assert torch.cuda.memory_allocated() - before >= 3 * per
     got, reads = _train(layers, sw)
     _equal(ref, got)
+    # Training keeps its own state (grads, optimizer): measure what the demotion itself gives back.
+    torch.cuda.synchronize()
+    held = torch.cuda.memory_allocated()
     assert sw.demote_vram_promotions() == (3, 3 * per)
     assert sw.demote_vram_promotions() == (0, 0)
     st = sw.stats()
     assert st["disk_layers"] == 6 and st["disk_vram_promoted"] == 0 and not any(b.in_vram() for b in sw.blocks)
     torch.cuda.synchronize()
-    assert torch.cuda.memory_allocated() - before < per
+    assert held - torch.cuda.memory_allocated() >= 3 * per
     got2, reads2 = _train(layers, sw)
     _equal(ref, got2)
     # Back on disk: every layer is read again, as an unpromoted swap reads it.
