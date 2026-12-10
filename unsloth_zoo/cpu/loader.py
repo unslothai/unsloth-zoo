@@ -1545,6 +1545,7 @@ class FastCPUModel:
             model = PeftModel.from_pretrained(
                 model, adapter_name, is_trainable = True, token = token, revision = adapter_revision, **adapter_kwargs,
             )
+            _portable_wrapped_linear_targets(model)
             model.max_seq_length = max_seq_length
             FastCPUModel._attach(model)
         return model, tokenizer
@@ -1663,6 +1664,7 @@ class FastCPUModel:
             model.enable_input_require_grads()
         _install_wrapped_linear_lora(model)
         peft_model = get_peft_model(model, config)
+        _portable_wrapped_linear_targets(peft_model)
         _frozen_bf16_for(peft_model, training = True)  # after PEFT froze the base weights
         if lora_dtype is not None:
             model_dtype = _model_dtype(model)
@@ -1761,6 +1763,33 @@ def _install_wrapped_linear_lora(model):
     create_and_replace._unsloth_gemma4_clippable_linear_patched = True
     create_and_replace._unsloth_original_create_and_replace = original
     LoraModel._create_and_replace = create_and_replace
+
+
+def _portable_wrapped_linear_targets(peft_model):
+    """Saved target_modules name the inner .linear of each Gemma4ClippableLinear, so plain PEFT (which would pick the
+    unsupported wrapper) reloads the adapter: a fullmatch regex of exactly the wrapped modules, as the GPU save does."""
+    import re
+    if not hasattr(peft_model, "get_base_model") or not isinstance(getattr(peft_model, "peft_config", None), dict):
+        return
+    base_model = peft_model.get_base_model()
+    for adapter_name, config in peft_model.peft_config.items():
+        wrapped, redirected = [], False
+        for name, module in base_model.named_modules():
+            lora = getattr(module, "lora_A", None), getattr(module, "lora_embedding_A", None)
+            if not hasattr(module, "base_layer") or not any(hasattr(d, "keys") and adapter_name in d for d in lora):
+                continue
+            wrapped.append(name)
+            if name.endswith(".linear"):
+                parent = base_model.get_submodule(name[: -len(".linear")])
+                redirected = redirected or type(parent).__name__ == "Gemma4ClippableLinear"
+        if not redirected:
+            continue
+        all_names = [n for n, _ in base_model.named_modules() if n and ".lora_" not in n and ".base_layer" not in n]
+        collapsed = sorted({re.sub(r"\\\.\d+(?=\\\.|$)", r"\\.\\d+", re.escape(n)) for n in wrapped})
+        regex = "(?:" + "|".join(collapsed) + ")"
+        if {n for n in all_names if re.fullmatch(regex, n)} != set(wrapped):
+            regex = "(?:" + "|".join(re.escape(n) for n in sorted(wrapped)) + ")"
+        config.target_modules = regex
 
 
 def _causal_lm_from_pretrained(model_name, load_kwargs, kwargs):

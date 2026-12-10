@@ -120,6 +120,23 @@ try:
     ids = torch.tensor([[1, 2, 3, 4]])
     peft_model(input_ids = ids, labels = ids).loss.backward()
     out = {"ok": True, "lora": [n for n, _ in peft_model.named_parameters() if "lora_A" in n]}
+    # Plain PEFT (the redirect undone) reloads the saved adapter onto the inner .linear.
+    import tempfile
+    from peft import PeftModel
+    from peft.tuners.lora.model import LoraModel
+    with torch.no_grad():
+        for name, p in peft_model.named_parameters():
+            if "lora_B" in name:
+                p.normal_(0, 0.05)
+        expected = peft_model(input_ids = ids).logits
+    save_dir = tempfile.mkdtemp()
+    peft_model.save_pretrained(save_dir)
+    LoraModel._create_and_replace = LoraModel._create_and_replace._unsloth_original_create_and_replace
+    base = peft_model.unload()
+    reloaded = PeftModel.from_pretrained(base, save_dir)
+    with torch.no_grad():
+        out["plain_peft_max_diff"] = (reloaded(input_ids = ids).logits - expected).abs().max().item()
+    out["plain_peft_lora"] = [n for n, _ in reloaded.named_parameters() if "lora_A" in n]
 except Exception as error:
     out = {"ok": False, "error": f"{type(error).__name__}: {error}"[:400]}
 print("PROBE " + json.dumps(out))
@@ -139,12 +156,14 @@ def test_gemma4_clippable_linear_takes_lora_on_its_inner_linear():
     env["PYTHONPATH"] = os.pathsep.join([root] + [p for p in env.get("PYTHONPATH", "").split(os.pathsep) if p])
     proc = subprocess.run([sys.executable, "-c", _GEMMA4_PROBE], env = env, capture_output = True, text = True,
                           timeout = 600)
-    line = [l for l in proc.stdout.splitlines() if l.startswith("PROBE ")]
+    line = [ln for ln in proc.stdout.splitlines() if ln.startswith("PROBE ")]
     assert line, proc.stderr[-3000:]
     out = json.loads(line[-1][6:])
     assert out["ok"], out
     assert any("q_proj.linear.lora_A" in n for n in out["lora"]), out
     assert any("v_proj.lora_A" in n for n in out["lora"]), out
+    assert sorted(out["plain_peft_lora"]) == sorted(out["lora"]), out
+    assert out["plain_peft_max_diff"] < 1e-5, out
 
 
 def _tiny_inkling2_loop(path):
@@ -169,11 +188,13 @@ def test_composite_config_without_a_causal_lm_class_loads_its_text_model(monkeyp
     from unsloth_zoo.cpu.loader import FastCPUModel
     try:
         _tiny_inkling2_loop(tmp_path / "ink")
-    except Exception as error:  # an Inkling 2 transformers without these config fields
-        pytest.skip(f"tiny Inkling 2 not buildable here: {error}")
+    except Exception as error:
+        pytest.skip(f"tiny Inkling 2 not buildable here (a transformers without these config fields): {error}")
     monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda *a, **k: _StubTokenizer(256))
     model, _ = FastCPUModel.from_pretrained(str(tmp_path / "ink"), load_in_4bit = False, dtype = torch.float32)
     assert type(model).__name__ == "Inkling2LoopForCausalLM"
+    # The text model took the checkpoint's weights (a missed key would load random and only warn).
+    full = transformers.AutoModelForImageTextToText.from_pretrained(tmp_path / "ink", dtype = torch.float32)
     ids = torch.tensor([[1, 5, 9, 13]])
     with torch.no_grad():
-        assert torch.isfinite(model(input_ids = ids, labels = ids).loss)
+        assert torch.equal(model(input_ids = ids).logits, full(input_ids = ids).logits)
