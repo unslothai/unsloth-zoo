@@ -1702,6 +1702,7 @@ def grpo_compute_loss(
         # response_mask with response_mask * keep, so a rejected token leaves the policy term
         # and the KL loss (both selected out below). It stays in the loss normaliser like
         # TRL's *_mask modes, since num_items_in_batch is counted before the loss.
+        # UNSLOTH_GRPO_ROLLOUT_RS_NORMALIZE=retained divides by the kept tokens instead (rollout_rs_retained).
         # Log ratio is pi_old / pi_rollout; with rollout logps as pi_old (verl bypass mode) it is
         # pi_theta / pi_rollout, verl compute_policy_loss_bypass_mode passing old_log_prob=log_prob.
         rs_log_ratio = None
@@ -1915,6 +1916,11 @@ def grpo_compute_loss(
 
     mask = mask.to(torch.float32)
     n_mask_per_reward = mask.sum(1)
+    # UNSLOTH_GRPO_ROLLOUT_RS_NORMALIZE=retained: grpo / sapo / bnpo divide by the kept tokens only
+    # (cispo / dapo / vespo get a retained num_items_in_batch). Off: the same tensor as before.
+    norm_mask = mask
+    if kwargs.get("rollout_rs_retained", False) and rs_keep is not None:
+        norm_mask = mask * rs_keep.to(mask.dtype)
 
     # https://github.com/huggingface/trl/blob/e8b8499f1f8d76838155b515e414ee98f757d6d5/trl/trainer/grpo_trainer.py#L1624
     if sample_weight is not None:
@@ -1924,12 +1930,12 @@ def grpo_compute_loss(
             normalizer = normalizer * current_gradient_accumulation_steps / steps_per_generation
         loss = (loss_i * mask * sample_weight.to(loss_i.dtype).unsqueeze(-1)).sum() / normalizer
     elif loss_type in ["grpo", "sapo"]:
-        loss = (loss_i * mask).sum(-1) / mask.sum(-1).clamp(min=1.0)
+        loss = (loss_i * mask).sum(-1) / norm_mask.sum(-1).clamp(min=1.0)
         loss = loss.mean() if full_batch_rows is None else loss.sum() / full_batch_rows
         loss = loss / current_gradient_accumulation_steps
     elif loss_type == "bnpo":
         # BNPO uses the local micro-batch token count even when TRL supplies a global count.
-        n_tokens = mask.sum() if full_batch_tokens is None else full_batch_tokens
+        n_tokens = norm_mask.sum() if full_batch_tokens is None else full_batch_tokens
         loss = (loss_i * mask).sum() / n_tokens.clamp(min=1.0)
         loss = loss / current_gradient_accumulation_steps
     elif loss_type == "dr_grpo":
@@ -3666,6 +3672,68 @@ pass
 RL_REPLACEMENTS["grpo_rollout_rs_keep"] = grpo_rollout_rs_keep
 
 
+def grpo_parse_rollout_rs_normalize(value):
+    """UNSLOTH_GRPO_ROLLOUT_RS_NORMALIZE: "original" (default) keeps every completion token in the
+    token-mean normaliser; "retained" counts only the tokens rollout_rs keeps."""
+    value = str(value or "original").strip().lower()
+    if value not in ("original", "retained"):
+        raise ValueError(f"Unsloth: UNSLOTH_GRPO_ROLLOUT_RS_NORMALIZE must be 'original' or 'retained', got {value!r}.")
+    return value
+pass
+RL_REPLACEMENTS["grpo_parse_rollout_rs_normalize"] = grpo_parse_rollout_rs_normalize
+
+
+_ROLLOUT_RS_RETAINED_KEY = "unsloth_rollout_rs_retained_items"
+def grpo_rollout_rs_retained_items(trainer, rollout_rs):
+    """Retained-token count of the buffered generation batch summed over every process: the
+    num_items_in_batch of cispo / dapo / vespo once rejected tokens leave the normaliser.
+
+    The keep mask is fixed by the buffered old-policy and rollout logprobs, so it is counted once per
+    generation batch (one all-reduce) and cached on the buffered micro-batches. Needs pi_old in the
+    buffer: with pi_old taken from the loss forward, or rollout logprobs as pi_old, the keep mask of a
+    later micro-batch is unknown before the first backward."""
+    buffers = getattr(trainer, "_buffered_inputs", None)
+    if not buffers or not all(isinstance(b, dict) for b in buffers):
+        raise ValueError("Unsloth: UNSLOTH_GRPO_ROLLOUT_RS_NORMALIZE=retained with cispo / dapo / vespo needs the buffered generation batch.")
+    cached = buffers[0].get(_ROLLOUT_RS_RETAINED_KEY, None)
+    if cached is not None:
+        return cached
+    total = None
+    for b in buffers:
+        old = b.get("old_per_token_logps", None)
+        sampling = b.get("sampling_per_token_logps", None)
+        if old is None or sampling is None:
+            raise ValueError(
+                "Unsloth: UNSLOTH_GRPO_ROLLOUT_RS_NORMALIZE=retained with cispo / dapo / vespo needs old-policy "
+                "logprobs scored at generation (set UNSLOTH_GRPO_OLD_LOGPS_FROM_POLICY=0), not rollout logprobs as "
+                "pi_old. grpo / bnpo / sapo count retained tokens per micro-batch and need neither."
+            )
+        mask = b["completion_mask"]
+        tool_mask = b.get("tool_mask", None)
+        if tool_mask is not None:
+            mask = mask * tool_mask
+        ltk = mask.shape[1]
+        if old.shape[1] != ltk:
+            # Unsloth's scorer returns pi_old on the left-packed window: ltk + max left pad columns, row b's
+            # completion starting at max_pad - pad_b. Move it back to the completion layout of the rollout logps.
+            prompt_mask = b.get("prompt_mask", None)
+            pads = None if prompt_mask is None else (prompt_mask == 0).sum(dim = 1)
+            if pads is None or old.shape[1] - ltk != int(pads.max()):
+                raise ValueError("Unsloth: UNSLOTH_GRPO_ROLLOUT_RS_NORMALIZE=retained cannot line up the buffered old-policy logprobs with the completion mask.")
+            cols = (old.shape[1] - ltk - pads).unsqueeze(1) + torch.arange(ltk, device = old.device).unsqueeze(0)
+            old = old.gather(1, cols)
+        keep = grpo_rollout_rs_keep(old - sampling, mask, rollout_rs)
+        count = (keep & mask.to(torch.bool)).sum().to(torch.float32)
+        total = count if total is None else total + count
+    if torch.distributed.is_available() and torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:
+        torch.distributed.all_reduce(total, op = torch.distributed.ReduceOp.SUM)
+    for b in buffers:
+        b[_ROLLOUT_RS_RETAINED_KEY] = total
+    return total
+pass
+RL_REPLACEMENTS["grpo_rollout_rs_retained_items"] = grpo_rollout_rs_retained_items
+
+
 # Bound on log ratios before exp in the chi2 metrics and the IS ratio (verl SAFETY_BOUND).
 _ROLLOUT_LOG_RATIO_BOUND = 20.0
 # Fields of grpo_rollout_mismatch_stats pooled by max (a min is stored negated); every other field is a sum.
@@ -4757,6 +4825,20 @@ def grpo_accumulated_loss(
     )
     if _rollout_rs is not None:
         kwargs["rollout_rs"] = _rollout_rs
+    # Opt-in retained-token normaliser for rollout_rs (default: every completion token, as before).
+    _rs_retained = False
+    if _rollout_rs is not None:
+        from unsloth_zoo.rl_replacements import grpo_parse_rollout_rs_normalize as _grpo_parse_rollout_rs_normalize
+        _rs_retained = _grpo_parse_rollout_rs_normalize(os.environ.get("UNSLOTH_GRPO_ROLLOUT_RS_NORMALIZE", "")) == "retained"
+    if _rs_retained:
+        if kwargs.get("sample_weight", None) is not None:
+            raise ValueError("Unsloth: UNSLOTH_GRPO_ROLLOUT_RS_NORMALIZE=retained cannot combine with GRPO sample weights, which fix the normaliser at generation.")
+        # grpo / sapo / bnpo: counted per row or micro-batch inside grpo_compute_loss.
+        kwargs["rollout_rs_retained"] = True
+        if _training and kwargs.get("loss_type", "grpo") in ("cispo", "dapo", "vespo"):
+            # The generation batch's retained count over every process, in place of num_items_in_batch.
+            from unsloth_zoo.rl_replacements import grpo_rollout_rs_retained_items as _grpo_rollout_rs_retained_items
+            kwargs["num_items_in_batch"] = _grpo_rollout_rs_retained_items(trainer, _rollout_rs)
     _rollout_metrics_on = os.environ.get("UNSLOTH_GRPO_ROLLOUT_METRICS", "0") == "1"
 
     if not hasattr(trainer, '_autocast_dtype'):
@@ -5084,6 +5166,8 @@ def grpo_accumulated_loss(
             and not _need_entropy
             and not _rollout_logps_as_old
             and not _rollout_metrics_on
+            # Retained bnpo counts the skipped rows' kept tokens, which needs their forward.
+            and not (_rs_retained and kwargs.get("loss_type", "grpo") == "bnpo")
             and not _collective_forwards
             and not getattr(trainer, "is_deepspeed_enabled", False)
             and not getattr(trainer, "is_fsdp_enabled", False)
