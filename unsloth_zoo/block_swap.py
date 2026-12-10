@@ -1841,7 +1841,8 @@ class BlockSwap:
             self._compress = False
         if not self._compress:
             self._decoders = {}
-        compress0 = self._compress
+        # The first fit can turn compression off (and drop its decoders): the one-slot retry starts from here again.
+        compress0, decoders0, note0 = self._compress, self._decoders, getattr(self, "_compress_note", None)
 
         def fit():
             nonlocal sizes, need, peak, slack
@@ -1908,8 +1909,7 @@ class BlockSwap:
                     raise
                 self._staging_slots = 1
                 self._to_spill, self._spill_first, self._per_block_pack = set(), False, False
-                self._compress = compress0
-                self._decoders = {} if not compress0 else self._decoders
+                self._compress, self._decoders, self._compress_note = compress0, decoders0, note0
                 sizes, self._host_walk, need, peak, slack = host_walk()
                 fit()
                 one = self._staging_bytes()
