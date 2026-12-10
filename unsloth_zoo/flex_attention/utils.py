@@ -277,10 +277,18 @@ try:
         sliding_window.__name__ = sliding_window.__doc__ = f"sliding_window_with_left_padding_{window_size}"
         return sliding_window
 
+    def _pad_valid_to_blocks(valid):
+        # torch 2.5 evaluates mask_mod at block-rounded q / kv positions: pad with False so those reads stay in bounds.
+        extra = -valid.shape[1] % FLEX_ATTENTION_BLOCK_SIZE
+        if extra == 0:
+            return valid
+        return torch.cat([valid, valid.new_zeros(valid.shape[0], extra)], dim = 1)
+
     def generate_causal_mask_with_valid_tokens(valid):
         """Causal mask from a (bsz, seq) bool mask: left or right padding, gaps and empty rows. Padded queries attend
         to nothing, so their output is 0, as on the packed flash path."""
         assert type(valid) is torch.Tensor and valid.dim() == 2 and valid.dtype == torch.bool
+        valid = _pad_valid_to_blocks(valid)
         def causal_mask(batch_idx, head_idx, q_idx, kv_idx):
             return valid[batch_idx, q_idx] & valid[batch_idx, kv_idx] & (q_idx >= kv_idx)
         causal_mask.__name__ = causal_mask.__doc__ = "causal_mask_with_valid_tokens"
@@ -289,6 +297,7 @@ try:
     def generate_sliding_window_mask_with_valid_tokens(window_size: int, valid):
         """generate_causal_mask_with_valid_tokens plus q_idx - kv_idx < window_size on positions."""
         assert type(valid) is torch.Tensor and valid.dim() == 2 and valid.dtype == torch.bool
+        valid = _pad_valid_to_blocks(valid)
         def sliding_window(batch_idx, head_idx, q_idx, kv_idx):
             keep = valid[batch_idx, q_idx] & valid[batch_idx, kv_idx]
             return keep & (q_idx >= kv_idx) & (q_idx - kv_idx < window_size)

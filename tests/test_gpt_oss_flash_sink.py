@@ -391,6 +391,27 @@ def test_flex_fallback_honours_the_mask(monkeypatch, kind, window):
         _flex_fallback_check(asink, kind, window, "cpu", torch.float32, 1e-4, compile = False)
 
 
+@pytest.mark.parametrize("window", [None, 8])
+def test_valid_token_masks_stay_in_bounds_past_the_sequence(monkeypatch, window):
+    # torch 2.5 builds block masks at block-rounded q / kv positions; an unpadded valid mask raised IndexError there.
+    utils = _flex_modules_on_cpu(monkeypatch)
+    from torch.nn.attention.flex_attention import _DEFAULT_SPARSE_BLOCK_SIZE as block
+
+    length = 100
+    valid = torch.ones(2, length, dtype = torch.bool)
+    valid[1, :30] = False
+    mask_mod = (
+        utils.generate_causal_mask_with_valid_tokens(valid) if window is None
+        else utils.generate_sliding_window_mask_with_valid_tokens(window, valid)
+    )
+    last = -(-length // block) * block - 1
+    b, h = torch.tensor(1), torch.tensor(0)
+    assert not mask_mod(b, h, torch.tensor(last), torch.tensor(last)).item()
+    assert not mask_mod(b, h, torch.tensor(last), torch.tensor(length - 1)).item()
+    assert mask_mod(b, h, torch.tensor(length - 1), torch.tensor(length - 1)).item()
+    assert not mask_mod(b, h, torch.tensor(length - 1), torch.tensor(0)).item()
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason = "needs CUDA")
 @pytest.mark.parametrize("window", [None, 128])
 @pytest.mark.parametrize("kind", ["left", "right", "gap", "empty"])
