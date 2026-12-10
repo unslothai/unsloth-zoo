@@ -809,7 +809,7 @@ def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b):
         if e1 - e0 == len(chunk):
             blocks = packed[e0:e1]
         else:
-            blocks = packed.index_select(0, torch.tensor([e for e, _, _ in chunk], device = packed.device))
+            blocks = packed.index_select(0, _expert_index([e for e, _, _ in chunk], packed.device))
         w = _dequantize_impl(blocks, ggml_type, (len(chunk), N, K), x.dtype)
         if not _chunk_grouped_mm(x, w, chunk, trans_b, out) and not _chunk_expert_mm(x, w, chunk, trans_b, out):
             for i, (_, start, end) in enumerate(chunk):
@@ -822,6 +822,13 @@ def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b):
 
 
 _GROUPED_TORCH_MM_FAILED = set()
+
+
+def _expert_index(experts, device):
+    """Pinned, non-blocking upload (no per-chunk stream sync); the caching host allocator holds the block until the copy runs."""
+    if device.type == "cuda" and _env_on("UNSLOTH_GGUF_GROUPED_ASYNC_INDEX"):
+        return torch.tensor(experts, dtype = torch.int64, pin_memory = True).to(device, non_blocking = True)
+    return torch.tensor(experts, dtype = torch.int64, device = device)
 
 
 def _grouped_mm_out_on(device):
