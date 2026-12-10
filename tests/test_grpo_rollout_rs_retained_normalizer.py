@@ -18,7 +18,6 @@
 (per row for grpo / sapo, per micro-batch for bnpo, over the generation batch and every process for
 cispo / dapo / vespo). The default keeps every completion token in the normaliser, unchanged."""
 import os
-import socket
 import sys
 
 import pytest
@@ -191,9 +190,9 @@ def _worker(rank, world, port, case, loss_type, out):
 
 
 def _free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    from _rendezvous_port import free_port
+
+    return free_port()
 
 
 @pytest.mark.skipif(not dist.is_available() or sys.platform == "win32", reason = "needs torch.distributed gloo")
