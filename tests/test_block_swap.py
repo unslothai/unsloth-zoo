@@ -3096,3 +3096,15 @@ def test_host_reserve_keeps_training_headroom_only_on_small_hosts():
     assert _mod._host_reserve(16 * GiB) == old(16 * GiB) + int(2.5 * GiB)
     for total in (2 * GiB, 4 * GiB, 7 * GiB, 24 * GiB, int(31.4 * GiB), 51 * GiB, 83 * GiB, 167 * GiB):
         assert _mod._host_reserve(total) == old(total), total
+
+
+def test_host_fit_refusal_on_a_small_host_names_the_training_headroom_and_auto(monkeypatch):
+    import pytest
+    # 16 GiB host, 8 GiB available: 4 GiB reserve plus 2.5 GiB training headroom leave 1.5 GiB (3 layers).
+    monkeypatch.setattr(_mod, "_host_memory", lambda: (16 * _GiB, 8 * _GiB))
+    monkeypatch.delenv("LOCAL_WORLD_SIZE", raising = False)
+    with pytest.raises(ValueError) as e:
+        _mod._check_host_fit([_GiB // 2] * 20)
+    text = str(e.value)
+    assert "At most 3 layers" in text and "for what training adds after the load" in text
+    assert 'offload_layers = "auto"' in text
