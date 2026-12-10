@@ -102,6 +102,24 @@ def _source(function):
         return ""
 
 
+def _flat(text):
+    """Whitespace-collapsed text without `**kwargs` pass-through (5.27 threads kwargs into unused helper parameters)."""
+    text = re.sub(r"\s+", " ", text)
+    text = re.sub(r",? \*\*kwargs(: Unpack\[TransformersKwargs\])?,?", "", text)
+    return text.replace("( ", "(").replace(" )", ")").replace(", )", ")")
+
+
+def _has_lines(function, lines):
+    source = _flat(_source(function))
+    return bool(source) and all(_flat(line) in source for line in lines)
+
+
+def _ignores_kwargs(function):
+    """Mirrored helpers must not read their `**kwargs` (the skip calls them without)."""
+    source = _source(function)
+    return bool(source) and "kwargs" not in re.sub(r"\*\*kwargs: Unpack\[TransformersKwargs\],?", "", source)
+
+
 # DeepSeek-V3.2 / GLM-MoE-DSA token indexer
 _DSA_TOPK_SOURCE = "topk = min(self.index_topk, index_scores.shape[-1])"
 _DSA_KEY_SOURCE = (
@@ -163,17 +181,179 @@ def glm_moe_dsa_indexer_forward(self, hidden_states, q_resid, position_embedding
         )
 
 
-def _patch_dsa(model_type, indexer_name, rope_name, patched_forward):
+# transformers 5.26 restructured the DSA indexer: keys are compacted to valid-token ranks
+# (prepare_indexer_keys), stored through update_compressed_states, scored, then mapped back to
+# physical KV indices (select_indexer_tokens). Causality and padding now live in those indices.
+_DSA_COMPRESSED_SOURCE = (
+    "k = prepare_indexer_keys(k, attention_mask)",
+    "k = past_key_values.update_compressed_states(k, self.layer_idx, attention_mask, seq_len)",
+    "return select_indexer_tokens(scores, attention_mask, self.index_topk)",
+)
+# select_indexer_tokens / select_topk_indices lines mirrored by _dsa_select_all_visible.
+_DSA_SELECT_SOURCE = (
+    "attention_mask = torch.atleast_2d(attention_mask)",
+    "counts = attention_mask[:, -(scores.shape[-2] + 1) :, None]",
+    "increments = counts.diff(dim=1)",
+    "query_counts = counts[:, 1:].masked_fill(increments == 0, 0)",
+    "first_token = torch.where(increments > 1, query_counts - 1, 0).cummax(dim=1)[0]",
+    "candidates = torch.arange(scores.shape[-1], device=scores.device)",
+    "invalid = (candidates < first_token) | (candidates >= query_counts)",
+    "scores = scores.masked_fill(invalid, float(\"-inf\"))",
+    "indices = F.pad(indices, (0, budget - indices.shape[-1]), value=-1)",
+    "torch.searchsorted(attention_mask, indices.flatten(1), right=True, out_int32=True).reshape_as(indices)",
+    "+ attention_mask[0, 0]",
+)
+_DSA_TOPK_INDICES_SOURCE = (
+    "k = min(budget, scores.shape[-1])",
+    "return indices.masked_fill(top_scores == float(\"-inf\"), -1)",
+)
+_DSA_PREPARE_SOURCE = "capacity = attention_mask.shape[-1] - 1 if attention_mask.ndim == 1 else seq_length"
+# DynamicCompressedLayer.update_compressed_states: first call stores the keys, later calls grow to capacity.
+_DSA_DYNAMIC_SOURCE = (
+    "compressed = self.compressed_states.get(name)",
+    "self.compressed_states[name] = states.contiguous()",
+    "capacity = (attention_mask.shape[1] + group_size - 2) // group_size",
+    "if capacity > compressed.shape[1]:",
+)
+_DSA_MODELING = {}
+
+
+def _dsa_select_all_visible(attention_mask, batch_size, seq_len, key_len, budget, device):
+    """select_indexer_tokens when top-k keeps every visible key: the same KV indices, in rank order."""
+    attention_mask = torch.atleast_2d(attention_mask)
+    counts = attention_mask[:, -(seq_len + 1) :, None]
+    increments = counts.diff(dim=1)
+    query_counts = counts[:, 1:].masked_fill(increments == 0, 0)
+    first_token = torch.where(increments > 1, query_counts - 1, 0).cummax(dim=1)[0]
+    candidates = torch.arange(key_len, device=device)
+    invalid = (candidates < first_token) | (candidates >= query_counts)
+    indices = candidates.masked_fill(invalid, -1).expand(batch_size, seq_len, key_len)
+    if key_len < budget:
+        indices = torch.nn.functional.pad(indices, (0, budget - key_len), value=-1)
+    return (
+        torch.searchsorted(attention_mask, indices.flatten(1), right=True, out_int32=True).reshape_as(indices)
+        - 1
+        + attention_mask[0, 0]
+    )
+
+
+def _dsa_compressed_key_len(self, seq_len, attention_mask, cache):
+    """Indexer key count after this step's store, or None when it cannot be known before the store."""
+    if cache is None:
+        return attention_mask.shape[-1] - 1 if attention_mask.ndim == 1 else seq_len
+    layers = getattr(cache, "layers", None)
+    if layers is None or self.layer_idx >= len(layers) or type(layers[self.layer_idx]).__name__ != "DynamicCompressedLayer":
+        return None
+    if not _DSA_CACHE_OK.get("dynamic_compressed", False):
+        return None
+    stored = layers[self.layer_idx].compressed_states.get("indexer")
+    if stored is None:
+        return attention_mask.shape[-1] - 1 if attention_mask.ndim == 1 else seq_len
+    if attention_mask.ndim != 2:
+        return None
+    return max(stored.shape[1], attention_mask.shape[1] - 1)
+
+
+def _dsa_compressed_indexer_forward(self, model_type, hidden_states, q_resid, position_embeddings, attention_mask,
+                                    cache, kwargs):
+    from unsloth_zoo.flex_attention.sparse import record_sparse_attn, sparse_skip_full_enabled
+
+    batch_size, seq_len = hidden_states.shape[:2]
+    if sparse_skip_full_enabled() and (cache is None or _DSA_CACHE_OK.get(model_type, False)):
+        key_len = _dsa_compressed_key_len(self, seq_len, attention_mask, cache)
+        if key_len is not None and 0 < key_len <= self.index_topk:
+            if cache is not None:
+                # Later steps past the budget score against this cache.
+                modeling = _DSA_MODELING[model_type]
+                cos, sin = position_embeddings
+                k = self.k_norm(self.wk(hidden_states)).unsqueeze(2)
+                k_rot, k_pass = torch.split(
+                    k, [self.qk_rope_head_dim, self.head_dim - self.qk_rope_head_dim], dim=-1
+                )
+                _, k_rot = _DSA_KEY_ROPE[model_type](k_rot, k_rot, cos, sin, unsqueeze_dim=2)
+                k = torch.cat([k_rot, k_pass], dim=-1).squeeze(2)
+                k = modeling.prepare_indexer_keys(k, attention_mask)
+                key_len = cache.update_compressed_states(k, self.layer_idx, attention_mask, seq_len).shape[1]
+            record_sparse_attn("skip_full", model_type)
+            return _dsa_select_all_visible(
+                attention_mask, batch_size, seq_len, key_len, self.index_topk, hidden_states.device
+            )
+    return _REFERENCE[f"{model_type}.indexer"](
+        self, hidden_states, q_resid, position_embeddings, attention_mask, cache=cache, **kwargs
+    )
+
+
+def deepseek_v32_compressed_indexer_forward(self, hidden_states, q_resid, position_embeddings, attention_mask,
+                                            cache=None, past_key_values=None, **kwargs):
+    from unsloth_zoo.temporary_patches.sparse_attention import _dsa_compressed_indexer_forward
+    with torch.no_grad():
+        return _dsa_compressed_indexer_forward(
+            self, "deepseek_v32", hidden_states, q_resid, position_embeddings, attention_mask,
+            past_key_values if cache is None else cache, kwargs,
+        )
+
+
+def glm_moe_dsa_compressed_indexer_forward(self, hidden_states, q_resid, position_embeddings, attention_mask,
+                                           cache=None, past_key_values=None, **kwargs):
+    from unsloth_zoo.temporary_patches.sparse_attention import _dsa_compressed_indexer_forward
+    with torch.no_grad():
+        return _dsa_compressed_indexer_forward(
+            self, "glm_moe_dsa", hidden_states, q_resid, position_embeddings, attention_mask,
+            past_key_values if cache is None else cache, kwargs,
+        )
+
+
+def _dsa_compressed_layout_ok(modeling, forward):
+    if not _has_lines(forward, _DSA_COMPRESSED_SOURCE):
+        return False
+    prepare = getattr(modeling, "prepare_indexer_keys", None)
+    select = getattr(modeling, "select_indexer_tokens", None)
+    topk = getattr(modeling, "select_topk_indices", None)
+    if prepare is None or select is None or topk is None:
+        return False
+    return (
+        _has_lines(prepare, (_DSA_PREPARE_SOURCE,))
+        and _has_lines(select, _DSA_SELECT_SOURCE)
+        and _has_lines(topk, _DSA_TOPK_INDICES_SOURCE)
+        and all(_ignores_kwargs(f) for f in (prepare, select, topk))
+    )
+
+
+def _dynamic_compressed_cache_ok():
+    try:
+        from transformers.cache_utils import DynamicCompressedLayer
+    except Exception:
+        return False
+    return _has_lines(DynamicCompressedLayer.update_compressed_states, _DSA_DYNAMIC_SOURCE)
+
+
+def _patch_dsa(model_type, indexer_name, rope_name, patched_forward, compressed_forward=None):
+
     modeling = _modeling_module(model_type)
     if modeling is None:
         return
     indexer_cls = getattr(modeling, indexer_name, None)
-    if indexer_cls is None or indexer_cls.forward is patched_forward:
+    if indexer_cls is None or indexer_cls.forward in (patched_forward, compressed_forward):
         return
     original = indexer_cls.forward
     if not _is_transformers_function(original, model_type):
         return
     source = _source(original)
+    if compressed_forward is not None and _dsa_compressed_layout_ok(modeling, original):
+        rope = getattr(modeling, rope_name, None)
+        _DSA_CACHE_OK["dynamic_compressed"] = _dynamic_compressed_cache_ok()
+        _DSA_CACHE_OK[model_type] = rope is not None and _has_lines(
+            original,
+            _DSA_KEY_SOURCE[:3] + (f"q_rot, k_rot = {rope_name}(q_rot, k_rot, cos, sin, unsqueeze_dim=2)",),
+        )
+        if rope is not None:
+            _DSA_KEY_ROPE[model_type] = rope
+        _DSA_MODELING[model_type] = modeling
+        _REFERENCE[f"{model_type}.indexer"] = original
+        indexer_cls.forward = compressed_forward
+        if UNSLOTH_ENABLE_LOGGING:
+            logger.info(f"Unsloth: {indexer_name} skips scoring when top-k keeps every key.")
+        return
     if _DSA_TOPK_SOURCE not in source or ".indices.to(torch.int32)" not in source:
         if UNSLOTH_ENABLE_LOGGING:
             logger.info(f"Unsloth: {indexer_name}.forward changed upstream; sparse skip not applied.")
@@ -193,12 +373,16 @@ def _patch_dsa(model_type, indexer_name, rope_name, patched_forward):
 
 
 def patch_deepseek_v32_sparse_skip():
-    _patch_dsa("deepseek_v32", "DeepseekV32Indexer", "apply_rotary_pos_emb", deepseek_v32_indexer_forward)
+    _patch_dsa(
+        "deepseek_v32", "DeepseekV32Indexer", "apply_rotary_pos_emb", deepseek_v32_indexer_forward,
+        deepseek_v32_compressed_indexer_forward,
+    )
 
 
 def patch_glm_moe_dsa_sparse_skip():
     _patch_dsa(
-        "glm_moe_dsa", "GlmMoeDsaIndexer", "apply_rotary_pos_emb_interleave", glm_moe_dsa_indexer_forward
+        "glm_moe_dsa", "GlmMoeDsaIndexer", "apply_rotary_pos_emb_interleave", glm_moe_dsa_indexer_forward,
+        glm_moe_dsa_compressed_indexer_forward,
     )
 
 
@@ -267,16 +451,122 @@ def minimax_m3_indexer_forward(self, hidden_states, position_embeddings, past_ke
         return _minimax_indexer_forward(self, hidden_states, position_embeddings, past_key_values, position_ids)
 
 
+# transformers 5.26: forward takes the cumulative-count mask, stores keys through update_compressed_states and
+# returns (block_indices, token indices); build_block_mask is gone. Lines mirrored by the skip below:
+_MINIMAX_COMPRESSED_SOURCE = (
+    "idx_k = self.k_norm(self.k_proj(hidden_states).view(batch, q_len, 1, self.head_dim)).transpose(1, 2)",
+    "idx_q, idx_k = apply_rotary_pos_emb(idx_q, idx_k, cos[..., : self.head_dim], sin[..., : self.head_dim])",
+    "physical_counts = torch.arange(attention_mask.shape[-1], device=attention_mask.device) + attention_mask[:, :1]",
+    "query_positions = physical_counts[:, -q_len:] - 1",
+    "idx_k = past_key_values.update_compressed_states(idx_k.squeeze(1), self.layer_idx, physical_counts, q_len).unsqueeze(",
+    "k_len = idx_k.shape[2]",
+    "key_positions = torch.arange(k_len, device=idx_k.device)",
+    "mask_positions = (key_positions - attention_mask[:, :1]).clamp_max(attention_mask.shape[-1] - 2)",
+    "key_valid = attention_mask.diff(dim=-1).gather(1, mask_positions) > 0",
+    "visible = (key_positions <= query_positions[..., None]) & key_valid[:, None, :]",
+    "scores = scores.masked_fill(~visible[:, None], float(\"-inf\"))",
+    "num_blocks = -(-k_len // self.block_size)",
+    "block_indices = select_topk_indices(block_scores, self.topk_blocks)",
+    "if self.config._attn_implementation not in (\"eager\", \"sdpa\"):",
+    "offsets = torch.arange(self.block_size, device=idx_k.device)",
+    "indices = (block_indices[..., None] * self.block_size + offsets).flatten(-2).clamp_min(-1)",
+    "visible = visible[:, None].expand(-1, self.num_heads, -1, -1)",
+    "valid = visible.gather(-1, indices.clamp(0, k_len - 1)) & (indices < k_len)",
+    "return block_indices, indices.masked_fill(~valid, -1)",
+)
+
+
+def _minimax_compressed_key_len(self, q_len, attention_mask, cache):
+    if cache is None:
+        return q_len
+    layers = getattr(cache, "layers", None)
+    if layers is None or self.layer_idx >= len(layers) or type(layers[self.layer_idx]).__name__ != "DynamicCompressedLayer":
+        return None
+    if not _DSA_CACHE_OK.get("dynamic_compressed", False) or attention_mask.ndim != 2:
+        return None
+    stored = layers[self.layer_idx].compressed_states.get("indexer")
+    return q_len if stored is None else max(stored.shape[1], attention_mask.shape[-1] - 1)
+
+
+def _minimax_compressed_indexer_forward(self, hidden_states, position_embeddings, attention_mask, cache, kwargs):
+    from unsloth_zoo.flex_attention.sparse import record_sparse_attn, sparse_skip_full_enabled
+
+    batch, q_len, _ = hidden_states.shape
+    if (
+        self.topk_blocks > 0
+        and self.config._attn_implementation in ("eager", "sdpa")
+        and sparse_skip_full_enabled()
+    ):
+        # Decided before any cache mutation, so the reference can still run unchanged.
+        k_len = _minimax_compressed_key_len(self, q_len, attention_mask, cache)
+        if k_len is not None and 0 < k_len and -(-k_len // self.block_size) <= self.topk_blocks:
+            physical_counts = (
+                torch.arange(attention_mask.shape[-1], device=attention_mask.device) + attention_mask[:, :1]
+            )
+            query_positions = physical_counts[:, -q_len:] - 1
+            if cache is not None:
+                idx_k = self.k_norm(self.k_proj(hidden_states).view(batch, q_len, 1, self.head_dim)).transpose(1, 2)
+                cos, sin = position_embeddings
+                _, idx_k = _MINIMAX_ROPE["rope"](
+                    idx_k, idx_k, cos[..., : self.head_dim], sin[..., : self.head_dim]
+                )
+                k_len = cache.update_compressed_states(idx_k.squeeze(1), self.layer_idx, physical_counts, q_len).shape[1]
+            record_sparse_attn("skip_full", "minimax_m3_vl")
+            device = hidden_states.device
+            key_positions = torch.arange(k_len, device=device)
+            mask_positions = (key_positions - attention_mask[:, :1]).clamp_max(attention_mask.shape[-1] - 2)
+            key_valid = attention_mask.diff(dim=-1).gather(1, mask_positions) > 0
+            visible = (key_positions <= query_positions[..., None]) & key_valid[:, None, :]
+            # Every block with a visible key is selected; the others are -1, as top-k marks -inf blocks.
+            num_blocks = -(-k_len // self.block_size)
+            block_visible = torch.nn.functional.pad(visible, (0, num_blocks * self.block_size - k_len))
+            block_visible = block_visible.unflatten(-1, (num_blocks, self.block_size)).any(dim=-1)
+            block_indices = torch.arange(num_blocks, device=device).masked_fill(~block_visible, -1)
+            block_indices = block_indices[:, None].expand(batch, self.num_heads, q_len, num_blocks)
+            offsets = torch.arange(self.block_size, device=device)
+            indices = (block_indices[..., None] * self.block_size + offsets).flatten(-2).clamp_min(-1)
+            visible = visible[:, None].expand(-1, self.num_heads, -1, -1)
+            valid = visible.gather(-1, indices.clamp(0, k_len - 1)) & (indices < k_len)
+            return block_indices, indices.masked_fill(~valid, -1)
+    return _REFERENCE["minimax_m3_vl.indexer"](
+        self, hidden_states, position_embeddings, attention_mask, cache=cache, **kwargs
+    )
+
+
+def minimax_m3_compressed_indexer_forward(self, hidden_states, position_embeddings, attention_mask, cache=None,
+                                          past_key_values=None, **kwargs):
+    from unsloth_zoo.temporary_patches.sparse_attention import _minimax_compressed_indexer_forward
+    with torch.no_grad():
+        return _minimax_compressed_indexer_forward(
+            self, hidden_states, position_embeddings, attention_mask,
+            past_key_values if cache is None else cache, kwargs,
+        )
+
+
 def patch_minimax_m3_sparse_skip():
     modeling = _modeling_module("minimax_m3_vl")
     if modeling is None:
         return
     indexer_cls = getattr(modeling, "MiniMaxM3VLIndexer", None)
     rope = getattr(modeling, "apply_rotary_pos_emb", None)
-    if indexer_cls is None or rope is None or indexer_cls.forward is minimax_m3_indexer_forward:
+    if indexer_cls is None or rope is None or indexer_cls.forward in (
+        minimax_m3_indexer_forward, minimax_m3_compressed_indexer_forward
+    ):
         return
     # Only `forward` is replaced: the compiler copies every other method from upstream's source.
     forward, build = indexer_cls.forward, getattr(indexer_cls, "build_block_mask", None)
+    if (
+        build is None
+        and _is_transformers_function(forward, "minimax_m3_vl")
+        and _has_lines(forward, _MINIMAX_COMPRESSED_SOURCE)
+    ):
+        _DSA_CACHE_OK["dynamic_compressed"] = _dynamic_compressed_cache_ok()
+        _MINIMAX_ROPE["rope"] = rope
+        _REFERENCE["minimax_m3_vl.indexer"] = forward
+        indexer_cls.forward = minimax_m3_compressed_indexer_forward
+        if UNSLOTH_ENABLE_LOGGING:
+            logger.info("Unsloth: MiniMaxM3VLIndexer skips scoring when top-k keeps every block.")
+        return
     if build is None or not _is_transformers_function(forward, "minimax_m3_vl"):
         return
     if not (
@@ -331,16 +621,64 @@ def deepseek_v4_indexer_scorer_forward(self, q, compressed_kv, hidden_states):
     return _deepseek_v4_scorer_forward(self, q, compressed_kv, hidden_states)
 
 
+# transformers 5.26: the indexer takes the cumulative-count mask and selects through select_compression_indices,
+# which masks incomplete groups to -inf before top-k (so constant scores keep every visible entry).
+_V4_COMPRESSED_SOURCE = (
+    "scores = self.scorer(q, kv, hidden_states)",
+    "return select_compression_indices(scores, attention_mask, self.index_topk, group_size=self.compress_rate)",
+)
+_V4_SELECT_SOURCE = (
+    "scores = scores.masked_fill(candidates >= complete_groups, float(\"-inf\"))",
+    "return select_topk_indices(scores, budget)",
+)
+
+
+def deepseek_v4_compressed_indexer_forward(self, hidden_states, q_residual, position_ids, attention_mask,
+                                           cache=None, past_key_values=None, **kwargs):
+    if getattr(self.scorer, "_unsloth_index_topk", None) != self.index_topk:
+        self.scorer._unsloth_index_topk = self.index_topk
+    from unsloth_zoo.temporary_patches.sparse_attention import _REFERENCE
+    with torch.no_grad():
+        return _REFERENCE["deepseek_v4.indexer"](
+            self, hidden_states, q_residual, position_ids, attention_mask,
+            cache=past_key_values if cache is None else cache, **kwargs,
+        )
+
+
+def _v4_compressed_layout_ok(modeling, forward):
+    select = getattr(modeling, "select_compression_indices", None)
+    topk = getattr(modeling, "select_topk_indices", None)
+    return (
+        select is not None
+        and topk is not None
+        and _has_lines(forward, _V4_COMPRESSED_SOURCE)
+        and _has_lines(select, _V4_SELECT_SOURCE)
+        and _has_lines(topk, _DSA_TOPK_INDICES_SOURCE)
+        and _ignores_kwargs(select)
+        and _ignores_kwargs(topk)
+    )
+
+
 def patch_deepseek_v4_sparse_skip():
     modeling = _modeling_module("deepseek_v4")
     if modeling is None:
         return
     indexer_cls = getattr(modeling, "DeepseekV4Indexer", None)
     scorer_cls = getattr(modeling, "DeepseekV4IndexerScorer", None)
-    if indexer_cls is None or scorer_cls is None or indexer_cls.forward is deepseek_v4_indexer_forward:
+    if indexer_cls is None or scorer_cls is None or indexer_cls.forward in (
+        deepseek_v4_indexer_forward, deepseek_v4_compressed_indexer_forward
+    ):
         return
     forward, scorer = indexer_cls.forward, scorer_cls.forward
     if not (_is_transformers_function(forward, "deepseek_v4") and _is_transformers_function(scorer, "deepseek_v4")):
+        return
+    if _v4_compressed_layout_ok(modeling, forward):
+        _REFERENCE["deepseek_v4.indexer"] = forward
+        _REFERENCE["deepseek_v4.scorer"] = scorer
+        indexer_cls.forward = deepseek_v4_compressed_indexer_forward
+        scorer_cls.forward = deepseek_v4_indexer_scorer_forward
+        if UNSLOTH_ENABLE_LOGGING:
+            logger.info("Unsloth: DeepseekV4Indexer skips scoring when top-k keeps every compressed entry.")
         return
     if not all(line in _source(forward) for line in _V4_SOURCE):
         if UNSLOTH_ENABLE_LOGGING:

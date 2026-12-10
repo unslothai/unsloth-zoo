@@ -16,6 +16,7 @@
 
 """Sparse indexer skip: bit-exact vs upstream below budget; reference runs above; decode tokens match."""
 
+import importlib
 import importlib.util
 
 import pytest
@@ -106,7 +107,8 @@ FAMILIES = {
     "deepseek_v32": (_deepseek_v32, 8, 13),
     "glm_moe_dsa": (_glm_moe_dsa, 8, 13),
     "minimax_m3_vl": (_minimax_m3, 12, 19),
-    "deepseek_v4": (_deepseek_v4, 15, 23),
+    # transformers 5.26 keeps the incomplete CSA group: ceil(15 / 4) = 4 entries would exceed index_topk = 3.
+    "deepseek_v4": (_deepseek_v4, 12, 23),
 }
 
 
@@ -292,9 +294,31 @@ def test_patch_is_idempotent_and_keeps_the_reference():
     forward = DeepseekV32Indexer.forward
     if getattr(forward, "_unsloth_sparse_flex", False):
         forward = DeepseekV32Indexer._unsloth_inner_forward
-    assert forward is sparse_attention.deepseek_v32_indexer_forward
+    assert forward in (
+        sparse_attention.deepseek_v32_indexer_forward,  # transformers 5.17 - 5.25
+        sparse_attention.deepseek_v32_compressed_indexer_forward,  # transformers 5.26+
+    )
     assert sparse_attention._REFERENCE["deepseek_v32.indexer"] is reference
     assert sparse_attention._is_transformers_function(reference, "deepseek_v32")
+
+
+@pytest.mark.parametrize("family", list(FAMILIES))
+def test_patch_installs_on_this_transformers(family):
+    """A changed upstream layout skips the patch silently: catch that here, per family."""
+    if not _has(family):
+        pytest.skip(reason=f"transformers without {family}, or older than 5.17")
+    modeling = importlib.import_module(f"transformers.models.{family}.modeling_{family}")
+    classes = {
+        "deepseek_v32": ("DeepseekV32Indexer",),
+        "glm_moe_dsa": ("GlmMoeDsaIndexer",),
+        "minimax_m3_vl": ("MiniMaxM3VLIndexer",),
+        "deepseek_v4": ("DeepseekV4Indexer", "DeepseekV4IndexerScorer"),
+    }[family]
+    for name in classes:
+        forward = getattr(modeling, name).forward
+        if getattr(forward, "_unsloth_sparse_flex", False):
+            forward = getattr(modeling, name)._unsloth_inner_forward
+        assert forward.__module__ == sparse_attention.__name__, (name, forward)
 
 
 def test_missing_model_is_a_no_op(monkeypatch):
