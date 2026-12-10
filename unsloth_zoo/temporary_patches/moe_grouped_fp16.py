@@ -893,7 +893,7 @@ def _self_check_generic(device):
 
 
 def _old_triton_blackwell(device):
-    if torch.version.hip:
+    if is_rocm_torch(torch):
         return False
     try:
         major, minor = (int(v) for v in triton.__version__.split(".")[:2])
