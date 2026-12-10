@@ -3392,6 +3392,106 @@ def _map_to_disk_kwargs(dataset):
         return {}
 
 
+_PACK_CACHE_FORMAT = 1
+
+
+def _pack_cache_key(dataset, seq_length, strategy, map_kwargs):
+    """Content key for a packed in-memory Dataset: every selected token and label in row order, plus
+    the packing settings and versions. None when the columns are not plain lists of integers."""
+    import pyarrow as pa
+    import pyarrow.compute as pc
+    import xxhash
+
+    table = dataset.data.table if hasattr(dataset.data, "table") else dataset.data
+    digest = xxhash.xxh3_128()
+    import datasets as _datasets, trl as _trl
+    # num_proc and batch_size set the map batch boundaries that packing fills within.
+    settings = {k: v for k, v in sorted((map_kwargs or {}).items()) if k in ("num_proc", "batch_size")}
+    digest.update(_json.dumps([
+        _PACK_CACHE_FORMAT, int(seq_length), str(strategy), settings, table.num_rows,
+        [(f.name, str(f.type)) for f in table.schema],
+        getattr(_trl, "__version__", ""), getattr(_datasets, "__version__", ""),
+    ], default = str).encode())
+    def _feed(array):
+        if array.null_count:
+            return False
+        if pa.types.is_list(array.type) or pa.types.is_large_list(array.type):
+            values = array.flatten()
+            if not pa.types.is_integer(values.type) or values.null_count:
+                return False
+            digest.update(pc.list_value_length(array).to_numpy(zero_copy_only = False).tobytes())
+            digest.update(values.to_numpy(zero_copy_only = False).tobytes())
+            return True
+        if pa.types.is_integer(array.type):
+            digest.update(array.to_numpy(zero_copy_only = False).tobytes())
+            return True
+        return False
+    for name in table.column_names:
+        digest.update(name.encode() + b"\0")
+        for chunk in table.column(name).chunks:
+            if not _feed(chunk):
+                return None
+    indices = getattr(dataset, "_indices", None)
+    if indices is not None:
+        # Rows in index order: the indices plus the table they point into.
+        digest.update(b"indices\0")
+        for chunk in indices.column(0).chunks:
+            digest.update(chunk.to_numpy(zero_copy_only = False).tobytes())
+    return digest.hexdigest()
+
+
+def _pack_cache_lookup(dataset, seq_length, strategy, map_kwargs):
+    """(packed Dataset or None, key or None). Opt-in with UNSLOTH_PACK_CACHE_DIR: a hit memory-maps a
+    pack published earlier for the same content and settings, and the caller skips packing."""
+    import os
+    cache_dir = os.environ.get("UNSLOTH_PACK_CACHE_DIR", "")
+    if not cache_dir or not isinstance(dataset, Dataset):
+        return None, None
+    try:
+        key = _pack_cache_key(dataset, seq_length, strategy, map_kwargs)
+    except Exception:
+        return None, None
+    if key is None:
+        return None, None
+    path = os.path.join(cache_dir, f"packed_{key}")
+    if os.path.isdir(path):
+        try:
+            from datasets import load_from_disk
+            return load_from_disk(path), key
+        except Exception:
+            pass
+    return None, key
+
+
+def _pack_cache_store(packed, key):
+    """Publish a pack by atomic rename, so readers see a complete entry or none; returns the
+    memory-mapped copy. Racing builders of one key each publish an identical pack, first one wins."""
+    import os
+    import shutil
+    import uuid
+    from datasets import load_from_disk
+
+    cache_dir = os.environ.get("UNSLOTH_PACK_CACHE_DIR", "")
+    if not cache_dir or key is None or not isinstance(packed, Dataset):
+        return packed
+    path = os.path.join(cache_dir, f"packed_{key}")
+    temp = os.path.join(cache_dir, f".tmp_packed_{key}_{os.getpid()}_{uuid.uuid4().hex}")
+    try:
+        os.makedirs(cache_dir, exist_ok = True)
+        if not os.path.isdir(path):
+            packed.save_to_disk(temp)
+            try:
+                os.rename(temp, path)
+            except OSError:
+                if not os.path.isdir(path):
+                    raise
+        return load_from_disk(path)
+    except Exception:
+        return packed
+    finally:
+        shutil.rmtree(temp, ignore_errors = True)
+
+
 def sft_prepare_dataset(
     self,
     dataset: Union[Dataset, IterableDataset],
@@ -3998,12 +4098,20 @@ def sft_prepare_dataset(
             raise ValueError("When packing is enabled, `max_seq_length` can't be `None`.")
 
         if use_desc: map_kwargs["desc"] = f"Unsloth: Packing {dataset_name} dataset"
+        # Opt-in (UNSLOTH_PACK_CACHE_DIR): reuse a pack of identical content instead of packing again.
+        from unsloth_zoo.dataset_utils import _pack_cache_lookup, _pack_cache_store
+        _unsloth_packed, _unsloth_pack_key = _pack_cache_lookup(
+            dataset.select_columns(used_column_names), max_seq_length,
+            getattr(args, "packing_strategy", "bfd"), map_kwargs,
+        )
+        if _unsloth_packed is not None: return _unsloth_packed
         dataset = pack_dataset(  # noqa: F821 -- reached only past the probe above.
             dataset.select_columns(used_column_names),
             max_seq_length,
             getattr(args, "packing_strategy", "bfd"),
             map_kwargs,
         )
+        if _unsloth_pack_key is not None: dataset = _pack_cache_store(dataset, _unsloth_pack_key)
     pass
     return dataset
 pass
