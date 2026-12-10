@@ -193,3 +193,34 @@ def test_composite_config_without_a_causal_lm_class_loads_its_text_model(monkeyp
     ids = torch.tensor([[1, 5, 9, 13]])
     with torch.no_grad():
         assert torch.equal(model(input_ids = ids).logits, full(input_ids = ids).logits)
+
+
+def test_reloaded_trainable_token_deltas_keep_the_added_rows(monkeypatch, tmp_path):
+    """Added tokens trained as trainable_token_indices deltas, saved without the full table: the reload grows the
+    table to the highest trained index, as the tokenizer-size resize did before."""
+    import transformers
+    from peft import LoraConfig, get_peft_model
+    from unsloth_zoo.cpu.loader import FastCPUModel, _adapter_vocab_rows
+    base_dir, adapter_dir = tmp_path / "base", tmp_path / "lora"
+    _tiny_llama().save_pretrained(base_dir)
+    model = transformers.AutoModelForCausalLM.from_pretrained(base_dir)
+    model.resize_token_embeddings(70)
+    trained = get_peft_model(model, LoraConfig(r = 4, target_modules = ["q_proj"], task_type = "CAUSAL_LM",
+                                               trainable_token_indices = {"embed_tokens": [66, 69]}))
+    with torch.no_grad():
+        for name, p in trained.named_parameters():
+            if "lora_B" in name or "trainable_tokens_delta" in name:
+                p.normal_(0, 0.05)
+    trained.save_pretrained(adapter_dir, save_embedding_layers = False)  # a base config PEFT could not compare
+    assert _adapter_vocab_rows(str(adapter_dir)) == 70
+    ids = torch.tensor([[1, 5, 66, 13, 69, 21]])
+    trained.eval()
+    with torch.no_grad():
+        expected = trained(input_ids = ids).logits[..., :64]
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda *a, **k: _StubTokenizer(70))
+    model, _ = FastCPUModel.from_pretrained(str(adapter_dir), load_in_4bit = False, dtype = torch.float32)
+    assert model.get_output_embeddings().out_features == 70
+    model.eval()
+    with torch.no_grad():
+        # The added lm_head rows were never saved (random on both sides); the base rows must match exactly.
+        assert torch.allclose(model(input_ids = ids).logits[..., :64], expected, atol = 1e-5)

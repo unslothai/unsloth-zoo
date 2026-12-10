@@ -21,6 +21,7 @@ import gc
 import functools
 import inspect
 import itertools
+import json
 import os
 import re
 import sys
@@ -1870,10 +1871,11 @@ def _adapter_vocab_rows(adapter_name, token = None, revision = None, subfolder =
             from huggingface_hub import hf_hub_download
             path = hf_hub_download(adapter_name, "adapter_model.safetensors", subfolder = subfolder,
                                    revision = revision, token = token, **hub_kwargs)
-        rows = 0
+        rows, trainable_tokens = 0, False
         with safe_open(path, framework = "pt") as f:
             for key in f.keys():
                 shape = f.get_slice(key).get_shape()
+                trainable_tokens = trainable_tokens or "trainable_tokens_delta" in key
                 if len(shape) != 2:
                     continue
                 name = key.replace(".base_layer.", ".").replace(".token_adapter.", ".").replace(".lora_B.", ".")
@@ -1881,6 +1883,20 @@ def _adapter_vocab_rows(adapter_name, token = None, revision = None, subfolder =
                     rows = max(rows, shape[0])
                 elif name.endswith("lora_embedding_A") or ".lora_embedding_A." in name:
                     rows = max(rows, shape[1])
+        if trainable_tokens:
+            # Added tokens trained as trainable_token_indices deltas: the table must reach the highest index.
+            if os.path.isdir(local):
+                config_path = os.path.join(local, "adapter_config.json")
+            else:
+                config_path = hf_hub_download(adapter_name, "adapter_config.json", subfolder = subfolder,
+                                              revision = revision, token = token, **hub_kwargs)
+            with open(config_path, "r", encoding = "utf-8") as f:
+                indices = json.load(f).get("trainable_token_indices")
+            groups = indices.values() if isinstance(indices, dict) else [indices]
+            flat = [int(i) for group in groups for i in (group or [])]
+            if not flat:
+                return None
+            rows = max(rows, max(flat) + 1)
         return rows
     except Exception:
         return None
