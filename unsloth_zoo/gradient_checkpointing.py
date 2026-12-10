@@ -2697,7 +2697,8 @@ def _new_offload_stats():
     stats = {"pinned": 0, "pageable": 0, "kept": 0, "prefetched": 0, "prefetch_hits": 0, "forwards": 0,
              "offloaded": 0, "offloaded_bytes": 0, "restored": 0, "restored_bytes": 0, "prefetched_bytes": 0,
              "shared": 0, "shared_bytes": 0, "fp8": 0, "fp8_saved_bytes": 0, "fp8_scale_bytes": 0,
-             "auto_stream": 0, "auto_stream_declined": 0, "kept_snapshots": 0, "snapshot_oom": 0}
+             "auto_stream": 0, "auto_stream_declined": 0, "kept_snapshots": 0, "snapshot_oom": 0,
+             "layout_oom": 0}
     for reason in ("small", "expanded", "unified", "param"):
         stats["kept_" + reason] = 0
         stats["kept_" + reason + "_bytes"] = 0
@@ -2793,20 +2794,21 @@ pass
 
 
 def _gapped_layout(x):
-    """(shape, stride, span) of a gapped view, whose clone is dense; None if a clone keeps the layout, False if
-    expanded (a stride 0 dim). span is None when overlap is unproven (interleaved strides): the clone stays dense."""
+    """(shape, stride, span, compact) if a clone changes the layout, else None. span None: overlap unproven, stays dense."""
     if x.is_contiguous() or x.numel() == 0:
         return None
-    dims = sorted((st, sz) for sz, st in zip(x.shape, x.stride()) if sz != 1)
-    if any(stride == 0 for stride, _ in dims):
-        return False
+    shape, stride = tuple(x.shape), tuple(x.stride())
+    compact = tuple(1 if st == 0 else sz for sz, st in zip(shape, stride))
+    dims = sorted((st, sz) for sz, st in zip(compact, stride) if sz != 1)
     span, dense = 1, True
-    for stride, size in dims:
-        if stride < span:
-            return (tuple(x.shape), tuple(x.stride()), None)
-        dense = dense and stride == span
-        span += stride * (size - 1)
-    return None if dense else (tuple(x.shape), tuple(x.stride()), span)
+    for st, sz in dims:
+        if st < span:
+            return (shape, stride, None, compact)
+        dense = dense and st == span
+        span += st * (sz - 1)
+    if dense:
+        return None if compact == shape else (shape, stride, 0, compact)
+    return (shape, stride, span, compact)
 pass
 
 
@@ -2947,6 +2949,18 @@ class NonReentrantActivationOffloader:
         return order
     pass
 
+    def _restore_layout(self, x, layout):
+        shape, stride, span, compact = layout
+        if not span: return x.expand(shape)
+        try:
+            buffer = x.new_empty(span)
+        except torch.cuda.OutOfMemoryError:
+            self.stats["layout_oom"] += 1
+            return x.expand(shape)
+        x = buffer.as_strided(compact, stride).copy_(x)
+        return x if compact == shape else x.as_strided(shape, stride)
+    pass
+
     def _keep_reason(self, x, nbytes):
         if nbytes < self.min_bytes:
             return "small"
@@ -3073,6 +3087,8 @@ class NonReentrantActivationOffloader:
         if holder is None or holder.host is None or ref.expired() or holder.device != record.device:
             order.host_copies.pop(key, None)
             return False
+        # A snapshot's host copy is its compact or dense form: only a record restoring the same layout reads it.
+        if holder.layout != record.layout: return False
         record.host, record.copied, record.shares, record.fp8 = holder.host, holder.copied, holder, holder.fp8
         self.stats["shared"] += 1
         self.stats["shared_bytes"] += nbytes
@@ -3146,7 +3162,12 @@ class NonReentrantActivationOffloader:
                 raise
             _warn_pinned_unavailable(e)
             return False
-        record.host, record.pinned_bytes = host, nbytes
+        # Another stream's prefetch or unpack waits for the copy on this one.
+        stream, copied = self._current_stream(x.device.index), None
+        if stream is not None:
+            copied = self._new_event()
+            copied.record(stream)
+        record.host, record.copied, record.pinned_bytes = host, copied, nbytes
         self.stats["pinned"] += 1
         self._count_offload(nbytes)
         return True
@@ -3232,8 +3253,6 @@ class NonReentrantActivationOffloader:
     def _snapshot_kept(self, record, x, order):
         """Snapshot x now: keep-last reads it at backward, and .data writes skip the version counter."""
         layout = _gapped_layout(x)
-        if layout is False:
-            return True  # expanded: a clone would materialize it, keep x
         key = self._host_copy_key(x) if record.shareable else None
         if key is not None:
             entry = order.snapshots.get(key[0])
@@ -3245,7 +3264,9 @@ class NonReentrantActivationOffloader:
             if entry is not None:
                 order.snapshots.pop(key[0], None)
         try:
-            snap = x.clone()
+            # An expanded input copies one repeat; unpack expands it again.
+            snap = (x if layout is None or layout[3] == layout[0] else
+                    x.as_strided(layout[3], layout[1], x.storage_offset())).clone()
         except torch.cuda.OutOfMemoryError:
             self.stats["snapshot_oom"] += 1
             return False
@@ -3381,9 +3402,7 @@ class NonReentrantActivationOffloader:
             if record.ready is None: _check_saved_version(x, record.version)
             if record.ready is None and record.snapshot:
                 self._after_snapshot(record)
-                if record.layout is not None and record.layout[2] is not None:
-                    shape, stride, span = record.layout
-                    x = x.new_empty(span).as_strided(shape, stride).copy_(x)
+                if record.layout is not None: x = self._restore_layout(x, record.layout)
             if record.ready is not None:
                 compute.wait_event(record.ready)
                 # Consumed on another stream than it was allocated on: its free must wait for this one.
@@ -3393,11 +3412,13 @@ class NonReentrantActivationOffloader:
                 self.stats["prefetch_hits"] += 1
                 self._count_restore(record.nbytes)
                 if record.fp8 is not None: x = self._dequantize(record, x, compute)
+                if record.layout is not None: x = self._restore_layout(x, record.layout)
         else:
             if record.copied is not None: compute.wait_event(record.copied)
             x = self._device_copy(record.host, record.device)
             self._count_restore(record.nbytes)
             if record.fp8 is not None: x = self._dequantize(record, x, compute)
+            if record.layout is not None: x = self._restore_layout(x, record.layout)
         if self.stream_mode: self._prefetch(self._prefetch_target(record.index, record.group, order), order)
         return x
     pass

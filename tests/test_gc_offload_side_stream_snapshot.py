@@ -203,7 +203,7 @@ def test_a_snapshot_without_room_copies_in_stream_order(G, monkeypatch):
     off._host_copy = lambda t, non_blocking = True: copies.append(t) or t.as_subclass(torch.Tensor).clone()
     record = G._OffloadedActivation(x.device, 0)
     assert off._to_pinned(record, x, 16)
-    assert len(copies) == 1 and copies[0] is x and record.keepalive is None and record.copied is None
+    assert len(copies) == 1 and copies[0] is x and record.keepalive is None and record.copied is not None
     assert record.pinned_bytes == 16 and not released and off.stats["snapshot_oom"] == 1
     assert G.PINNED_MEMORY_AVAILABLE
 
