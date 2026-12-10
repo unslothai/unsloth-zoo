@@ -363,7 +363,8 @@ def dequantize_kernel(
     tl.store(out, w.to(OUT.dtype.element_ty), mask = rmask[:, None, None, None] & (cols < K))
 
 
-@triton.jit
+# E_OFF (the window's first expert) changes per window: unspecialised it compiles once, not per 1 / multiple-of-16 value.
+@triton.jit(do_not_specialize = ["E_OFF"])
 def dequantize_experts_kernel(
     P, OUT, tab, COUNTS, ROWS, K, row_bytes, ROWS_PER_E, E_OFF,
     TYPE: tl.constexpr,  # ggml type id (GGMLType), selects the block decoder
