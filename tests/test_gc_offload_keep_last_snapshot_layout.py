@@ -44,7 +44,6 @@ class _Stream:
 
 def _offloader(G, stream_mode = True, keep_last = 1, snapshot = True):
     class CpuDeviceOffloader(G.NonReentrantActivationOffloader):
-        # CPU tensors play the device; host copies are synchronous.
         current = _Stream("compute")
         recorded = []
         def _on_host(self, x): return x.numel() == 0
@@ -95,7 +94,6 @@ def test_kept_snapshot_keeps_the_input_layout(G, view):
 
 
 def test_fp8_eligibility_follows_the_packed_input(G):
-    # A gapped bf16 input is not FP8 packed at its pack; its dense snapshot must not be at eviction either.
     n = G._FP8_MIN_NUMEL
     x = torch.linspace(0.1, 2, 2 * n).to(torch.bfloat16)[::2].requires_grad_()
     off = _offloader(G)

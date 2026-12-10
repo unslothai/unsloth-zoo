@@ -2793,8 +2793,7 @@ pass
 
 
 def _gapped_layout(x):
-    """(shape, stride, span) of a view skipping elements, whose clone() comes out dense; None if clone() keeps the
-    layout, False if elements overlap."""
+    """(shape, stride, span) of a gapped view, whose clone is dense; None if a clone keeps the layout, False if overlapping."""
     if x.is_contiguous() or x.numel() == 0:
         return None
     span, dense = 1, True
@@ -2838,8 +2837,8 @@ class _OffloadedActivation:
         self.param         = False # a parameter or a view of one: its host copy is never quantized
         self.snapshot      = False
         self.share_key     = None  # with snapshot: the packed tensor's _host_copy_key, taken before the copy
-        self.layout        = None  # with snapshot: (shape, stride, span) of a gapped input its dense copy lost
-        self.snap_stream   = None  # with snapshot: the stream that wrote it
+        self.layout        = None
+        self.snap_stream   = None
 
     def __del__(self):
         try:
@@ -3227,7 +3226,7 @@ class NonReentrantActivationOffloader:
     pass
 
     def _snapshot_kept(self, record, x, order):
-        """Keep-last reads x at backward: snapshot it now (.data writes skip the version counter). False if no room."""
+        """Snapshot x now: keep-last reads it at backward, and .data writes skip the version counter."""
         layout = _gapped_layout(x)
         if layout is False:
             return True  # overlapping view: no copy keeps its layout, keep x
@@ -3256,7 +3255,6 @@ class NonReentrantActivationOffloader:
     pass
 
     def _after_snapshot(self, record):
-        """Order the current stream after the snapshot's clone."""
         stream = self._current_stream(record.device.index)
         if record.snap_stream is not None and stream is not None and stream != record.snap_stream:
             stream.wait_stream(record.snap_stream)
