@@ -1215,7 +1215,7 @@ class FastCPUModel:
         architecture_skip_modules = None,
         **kwargs,
     ):
-        from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
+        from transformers import AutoTokenizer, BitsAndBytesConfig
 
         if fast_inference:
             raise NotImplementedError("Unsloth (CPU): fast_inference (vLLM) needs a GPU.")
@@ -1428,7 +1428,7 @@ class FastCPUModel:
             warnings.simplefilter("ignore")
             model = None
             try:
-                model = AutoModelForCausalLM.from_pretrained(model_name, **load_kwargs, **kwargs)
+                model = _causal_lm_from_pretrained(model_name, load_kwargs, kwargs)
             except RuntimeError as error:
                 # bitsandbytes' CPU packing rejects very narrow layers (hidden size < 64).
                 if quantization_config is None or not use_4bit:
@@ -1440,7 +1440,7 @@ class FastCPUModel:
                 gc.collect()
                 kwargs.pop("quantization_config", None)
                 use_4bit, skipped_4bit = False, "bnb_load_failed"
-                model = AutoModelForCausalLM.from_pretrained(model_name, **load_kwargs, **kwargs)
+                model = _causal_lm_from_pretrained(model_name, load_kwargs, kwargs)
         _drop_reverse_fp8_conversions(model)
         # The load may import a modeling module for the first time (Unsloth's native DeepSeek-V4.1 is imported
         # lazily): its device-independent patches (checkpoint replay, config aliases) apply only once it exists.
@@ -1533,9 +1533,15 @@ class FastCPUModel:
             if use_gradient_checkpointing in (True, "unsloth") and hasattr(model, "enable_input_require_grads"):
                 model.enable_input_require_grads()
             embeddings = model.get_input_embeddings()
-            if embeddings is not None and len(tokenizer) > embeddings.num_embeddings:
-                # Tokens added during finetuning: the saved embed_tokens / lm_head are that size.
-                model.resize_token_embeddings(len(tokenizer))
+            if embeddings is not None:
+                # Tokens added during finetuning: the saved embed_tokens / lm_head are that size. Sized from the
+                # adapter itself, as on GPU: a base whose table is smaller than its tokenizer (no tokens added) keeps it.
+                rows = _adapter_vocab_rows(adapter_name, token = token, revision = adapter_revision, **adapter_kwargs)
+                if rows is None:
+                    rows = len(tokenizer)  # unreadable adapter (.bin or no access): the tokenizer's size, as before
+                if rows > embeddings.num_embeddings:
+                    model.resize_token_embeddings(rows)
+            _install_wrapped_linear_lora(model)
             model = PeftModel.from_pretrained(
                 model, adapter_name, is_trainable = True, token = token, revision = adapter_revision, **adapter_kwargs,
             )
@@ -1655,6 +1661,7 @@ class FastCPUModel:
         FastCPUModel._prepare(model, use_gradient_checkpointing)
         if use_gradient_checkpointing in (True, "unsloth") and hasattr(model, "enable_input_require_grads"):
             model.enable_input_require_grads()
+        _install_wrapped_linear_lora(model)
         peft_model = get_peft_model(model, config)
         _frozen_bf16_for(peft_model, training = True)  # after PEFT froze the base weights
         if lora_dtype is not None:
@@ -1709,6 +1716,9 @@ class FastCPUModel:
         # do_sample on CPU: torch.multinomial's one draw without the serial exponential_ fill (same samples).
         from .sampling import install as _install_fast_multinomial
         _install_fast_multinomial()
+        if not isinstance(getattr(model, "warnings_issued", None), dict):
+            # transformers >= 5.1 dropped it; TRL's DPO / KTO / ORPO / CPO / GRPO __init__ still writes into it.
+            model.warnings_issued = {}
         model.for_training = types.MethodType(lambda self, *a, **k: FastCPUModel.for_training(self, *a, **k), model)
         model.for_inference = types.MethodType(lambda self: FastCPUModel.for_inference(self), model)
         model.save_pretrained_merged = types.MethodType(save_pretrained_merged, model)
@@ -1729,6 +1739,52 @@ def _with_fused_projections(target_modules, leaf_names):
         if fused and fused in leaf_names and name not in leaf_names and fused not in out:
             out.append(fused)
     return out
+
+
+def _install_wrapped_linear_lora(model):
+    """Gemma 4's Gemma4ClippableLinear wraps an nn.Linear PEFT cannot target: LoRA goes on its inner .linear, as the
+    GPU path's temporary patch does (same marker, so neither installs twice). Only for a model that has one."""
+    if not any(type(m).__name__ == "Gemma4ClippableLinear" for m in model.modules()):
+        return
+    from peft.tuners.lora.model import LoraModel
+    original = LoraModel._create_and_replace
+    if getattr(original, "_unsloth_gemma4_clippable_linear_patched", False):
+        return
+
+    def create_and_replace(self, peft_config, adapter_name, target, target_name, parent, current_key = None, **kwargs):
+        if type(target).__name__ == "Gemma4ClippableLinear" and hasattr(target, "linear"):
+            return original(self, peft_config, adapter_name, target.linear, "linear", target,
+                            current_key = current_key, **kwargs)
+        return original(self, peft_config, adapter_name, target, target_name, parent,
+                        current_key = current_key, **kwargs)
+
+    create_and_replace._unsloth_gemma4_clippable_linear_patched = True
+    create_and_replace._unsloth_original_create_and_replace = original
+    LoraModel._create_and_replace = create_and_replace
+
+
+def _causal_lm_from_pretrained(model_name, load_kwargs, kwargs):
+    """AutoModelForCausalLM.from_pretrained; a composite (vision-language) config transformers maps only through its
+    text config (Inkling 2) loads that text model, as transformers itself does for Qwen3.5 / Qwen4."""
+    from transformers import AutoConfig, AutoModelForCausalLM
+    try:
+        return AutoModelForCausalLM.from_pretrained(model_name, **load_kwargs, **kwargs)
+    except ValueError as error:
+        if kwargs.get("config") is not None or "Unrecognized configuration class" not in str(error):
+            raise
+        config_kwargs = {k: v for k, v in kwargs.items() if k in ("cache_dir", "local_files_only", "subfolder")}
+        config = AutoConfig.from_pretrained(
+            model_name, token = load_kwargs.get("token"), revision = load_kwargs.get("revision"),
+            trust_remote_code = load_kwargs.get("trust_remote_code", False), **config_kwargs,
+        )
+        text = config.get_text_config() if hasattr(config, "get_text_config") else None
+        if text is None or text is config or type(text) not in AutoModelForCausalLM._model_mapping:
+            raise
+        quantization_config = getattr(config, "quantization_config", None)
+        if quantization_config is not None and getattr(text, "quantization_config", None) is None:
+            text.quantization_config = quantization_config
+        _print(f"{type(config).__name__} has no causal LM class; loading its text model ({type(text).__name__}).")
+        return AutoModelForCausalLM.from_pretrained(model_name, **load_kwargs, config = text, **kwargs)
 
 
 def _adapter_base_model(model_name, token, revision, **hub_kwargs):
@@ -1754,6 +1810,42 @@ def _adapter_base_model(model_name, token, revision, **hub_kwargs):
                 "Refusing to load it: download the base model and load the adapter from a local folder instead."
             )
     return base
+
+
+_ADAPTER_VOCAB_SUFFIXES = (
+    "embed_tokens.weight", "lm_head.weight", "wte.weight", "word_embeddings.weight", "embed_in.weight",
+    "embed_out.weight",
+)
+
+
+def _adapter_vocab_rows(adapter_name, token = None, revision = None, subfolder = None, **hub_kwargs):
+    """Vocabulary rows the saved adapter's embedding / lm_head tensors need (0 when it saved none), read from the
+    safetensors header without loading weights; None when that file cannot be read."""
+    try:
+        from safetensors import safe_open
+        local = os.path.join(adapter_name, subfolder or "")
+        if os.path.isdir(local):
+            path = os.path.join(local, "adapter_model.safetensors")
+            if not os.path.isfile(path):
+                return None
+        else:
+            from huggingface_hub import hf_hub_download
+            path = hf_hub_download(adapter_name, "adapter_model.safetensors", subfolder = subfolder,
+                                   revision = revision, token = token, **hub_kwargs)
+        rows = 0
+        with safe_open(path, framework = "pt") as f:
+            for key in f.keys():
+                shape = f.get_slice(key).get_shape()
+                if len(shape) != 2:
+                    continue
+                name = key.replace(".base_layer.", ".").replace(".token_adapter.", ".").replace(".lora_B.", ".")
+                if name.endswith(_ADAPTER_VOCAB_SUFFIXES):
+                    rows = max(rows, shape[0])
+                elif name.endswith("lora_embedding_A") or ".lora_embedding_A." in name:
+                    rows = max(rows, shape[1])
+        return rows
+    except Exception:
+        return None
 
 
 def _clamp_to_learned_positions(model, max_seq_length):
