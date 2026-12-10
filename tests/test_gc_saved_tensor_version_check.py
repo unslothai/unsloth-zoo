@@ -98,7 +98,6 @@ def test_offload_hooks_raise_on_mutated_input(G):
 
 @pytest.mark.parametrize("mode", ["small", "stream_keep_last"])
 def test_record_and_keep_paths_raise_on_mutated_input(G, mode):
-    # Keep-last by reference (UNSLOTH_GC_OFFLOAD_SNAPSHOT=0); its default snapshot is covered below.
     off = _fake_device(G, stream_mode = mode == "stream_keep_last", min_bytes = 1 << 20 if mode == "small" else 0,
                        snapshot = False)
     w = torch.tensor([1., 0.], requires_grad = True)
@@ -111,7 +110,6 @@ def test_record_and_keep_paths_raise_on_mutated_input(G, mode):
 
 
 def test_stream_mode_deferred_host_copy_raises(G):
-    # keep_last=1 by reference: the first input is copied to the host only when the second packs, after the change.
     off = _fake_device(G, stream_mode = True, keep_last = "1", snapshot = False)
     w = torch.tensor([1., 0.], requires_grad = True)
     x = torch.tensor([1., 2.], requires_grad = True)
@@ -161,8 +159,6 @@ def test_tensor_without_version_counter_is_not_checked(G):
 
 @pytest.mark.parametrize("keep_last", ["1", "2"])
 def test_stream_keep_last_snapshot_reads_the_inputs_as_packed(G, keep_last):
-    # With the snapshot (the default), keep-last reads what the checkpoints saw, as the copy at pack does: a later
-    # in-place change, recorded or not, reaches neither the deferred host copy nor the record kept for backward.
     def grads(off):
         w = torch.tensor([1., 0.], requires_grad = True)
         x = torch.tensor([1., 2.], requires_grad = True)

@@ -203,7 +203,6 @@ def test_a_snapshot_without_room_copies_in_stream_order(G, monkeypatch):
     off._host_copy = lambda t, non_blocking = True: copies.append(t) or t.as_subclass(torch.Tensor).clone()
     record = G._OffloadedActivation(x.device, 0)
     assert off._to_pinned(record, x, 16)
-    # The compute-stream copy, from x itself, with no keepalive: the side stream never reads it.
     assert len(copies) == 1 and copies[0] is x and record.keepalive is None and record.copied is None
     assert record.pinned_bytes == 16 and not released and off.stats["snapshot_oom"] == 1
     assert G.PINNED_MEMORY_AVAILABLE
@@ -232,18 +231,16 @@ def _stream_offloader(G, keep_last):
 @pytest.mark.parametrize("keep_last", [1, 2])
 @pytest.mark.parametrize("write_after_pack", [False, True])
 def test_keep_last_reads_the_input_as_packed(G, keep_last, write_after_pack):
-    # Keep-last (the auto default on one CUDA GPU) defers an input's host copy to a later pack and hands the newest
-    # inputs to backward from the device: a write after the pack the version counter misses must reach neither.
     def grads(off):
         w = torch.tensor([1.5, -2.0, 0.5, 3.0], requires_grad = True)
         x = torch.tensor([1.0, 2.0, 3.0, 4.0], requires_grad = True)
         h = x * 1.0
         hs, outs = [], []
         for i in range(3):
-            with off.hooks():  # one saved input per checkpoint: each is kept until the next one packs
+            with off.hooks():
                 out = ckpt.checkpoint(lambda t: _block(t, w), h, use_reentrant = False)
             if write_after_pack:
-                h.data.mul_(10.0)  # the caller reuses the input's storage (no autograd record)
+                h.data.mul_(10.0)
             hs.append(h)
             outs.append(out)
             h = out * 0.1
@@ -260,7 +257,6 @@ def test_keep_last_reads_the_input_as_packed(G, keep_last, write_after_pack):
 
 
 def test_keep_last_snapshot_is_taken_once_per_shared_input(G):
-    # A tensor several checkpoints save (encoder states, a shared KV) gets one snapshot and one host copy.
     off = _stream_offloader(G, keep_last = 1)
     w = torch.tensor([1.5, -2.0, 0.5, 3.0], requires_grad = True)
     shared = torch.tensor([1.0, 2.0, 3.0, 4.0], requires_grad = True) * 1.0

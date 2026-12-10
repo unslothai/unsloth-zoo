@@ -2757,7 +2757,7 @@ class _ForwardOrder(list):
         self.backward_started = False
         self.counted = False
         self.host_copies = {}  # _host_copy_key -> (StorageWeakRef, weakref to the record holding the host copy)
-        self.snapshots = {}    # _host_copy_key -> (StorageWeakRef, weakref to a kept record's device snapshot)
+        self.snapshots = {}
 pass
 
 
@@ -2820,7 +2820,7 @@ class _OffloadedActivation:
         self.visited       = False # resident: the prefetch a copied one would have had was already queued
         self.fp8           = None  # (device scales, shape, dtype) when the host copy holds fp8 codes
         self.param         = False # a parameter or a view of one: its host copy is never quantized
-        self.snapshot      = False # device_tensor is a private copy taken at pack (keep-last), not the caller's tensor
+        self.snapshot      = False
         self.share_key     = None  # with snapshot: the packed tensor's _host_copy_key, taken before the copy
 
     def __del__(self):
@@ -2845,8 +2845,7 @@ class NonReentrantActivationOffloader:
     UNSLOTH_GC_OFFLOAD_BACKEND=unsloth_stream (from the datta0/unsloth-zoo FSDP2 prototype)
     also keeps the last UNSLOTH_GC_STREAM_KEEP_LAST (default 1) activations on the device,
     whose backward comes first, and reloads layer i-1 on a second side stream while layer i
-    recomputes. Costs up to one more layer's checkpoint inputs of VRAM each way. A kept input is a copy taken
-    at its pack, as the host copy is (UNSLOTH_GC_OFFLOAD_SNAPSHOT=0 keeps the caller's tensor instead).
+    recomputes. A kept input is copied at its pack (UNSLOTH_GC_OFFLOAD_SNAPSHOT=0 keeps the caller's tensor).
 
     Saved tensors under UNSLOTH_GC_OFFLOAD_MIN_BYTES (default 0, off) and expanded views stay on
     the device. Prefetch and keep-last stay inside the forward a record belongs to. Parameters and views of them
@@ -3088,7 +3087,6 @@ class NonReentrantActivationOffloader:
             try:
                 x = x.clone()
             except torch.cuda.OutOfMemoryError:
-                # No room for the snapshot: copy on the compute stream, in stream order, which needs none.
                 self.stats["snapshot_oom"] += 1
                 return self._to_pinned_in_order(record, x, nbytes)
             except BaseException:
@@ -3117,7 +3115,6 @@ class NonReentrantActivationOffloader:
     pass
 
     def _to_pinned_in_order(self, record, x, nbytes):
-        """Non_blocking D2H into a pinned block on the compute stream; False (released) if pinning failed."""
         try:
             host = self._host_copy(x)
         except RuntimeError as e:
@@ -3208,10 +3205,7 @@ class NonReentrantActivationOffloader:
     pass
 
     def _snapshot_kept(self, record, x, order):
-        """Keep-last copies x to the host only when a later input packs, and backward reads the newest records on
-        the device: a write the version counter misses (through .data, a kernel's output pointer) would reach both.
-        Hold a copy taken now instead, as the compute-stream path does, and copy that one to the host later. One per
-        bytes: records of a tensor several checkpoints save share it. False if it does not fit (copy x now)."""
+        """Keep-last reads x at backward: snapshot it now (.data writes skip the version counter). False if no room."""
         key = self._host_copy_key(x) if record.shareable else None
         if key is not None:
             entry = order.snapshots.get(key[0])
@@ -3222,7 +3216,7 @@ class NonReentrantActivationOffloader:
                 entry = order.host_copies.get(key[0])
                 holder = entry[1]() if entry is not None and not entry[0].expired() else None
                 if holder is not None and holder.host is not None and holder.device == record.device:
-                    # Its host copy is already taken: eviction shares it, so only the never evicted records read x.
+                    # Host copy already taken: eviction shares it, so only never-evicted records read x.
                     return True
             if snap is not None:
                 record.device_tensor, record.snapshot, record.share_key = snap, True, key
