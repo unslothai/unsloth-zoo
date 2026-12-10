@@ -85,8 +85,10 @@ def _qwen4_exp_vectorised_indexer_mask(indexer, hidden_states, position_embeddin
         from transformers.models.qwen4_exp import modeling_qwen4_exp
         rope = modeling_qwen4_exp.apply_rotary_pos_emb
     with torch.no_grad():
+        # Left-padded rows see no key: the reference loop selects nothing for them, so take them here too.
         selected = qsa_select_tokens(indexer, hidden_states, tuple(position_embeddings), attention_mask, rope,
-                                     exact_ties=os.environ.get("UNSLOTH_QWEN4_EXP_EXACT_TIES", "1") != "0")
+                                     exact_ties=os.environ.get("UNSLOTH_QWEN4_EXP_EXACT_TIES", "1") != "0",
+                                     allow_empty_rows=True)
     if selected is None:
         return None
     kv_length = attention_mask.shape[-1]
