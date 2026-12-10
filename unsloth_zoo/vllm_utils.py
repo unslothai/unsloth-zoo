@@ -6734,7 +6734,7 @@ def _kv_sized_max_num_seqs(table_max_num_seqs, kv_max_num_seqs, config):
         layer_types = list(getattr(config, "layer_types", None) or [])
     except Exception:
         return table_max_num_seqs
-    if sliding or full <= 0 or any(t != "full_attention" for t in layer_types):
+    if sliding or full <= 0 or any(t != "full_attention" for t in layer_types) or _config_has_state_layers(config):
         return table_max_num_seqs
     if _wide_cudagraph_default_device():
         # vLLM widens its default CUDA graph grids on SM100 unless the capture range is pinned, which this rule needs.
@@ -6743,6 +6743,22 @@ def _kv_sized_max_num_seqs(table_max_num_seqs, kv_max_num_seqs, config):
     # At most the decode batches the table's CUDA graphs already cover (2 x table), so no decode step runs eager.
     ceiling = min(_KV_SIZED_MAX_NUM_SEQS_CEILING, _table_cudagraph_capture_size(table_max_num_seqs))
     return max(table_max_num_seqs, min(kv_max_num_seqs, ceiling))
+
+
+def _config_has_state_layers(config):
+    # Mamba / SSM hybrids (Nemotron-H, Jamba, Falcon-H1) describe layers outside layer_types; their per-sequence
+    # state is not in the KV estimate, so more sequences can cost memory the estimate never saw.
+    from .routing_replay import _config_is_hybrid_attention
+    if _config_is_hybrid_attention(config):
+        return True
+    for sub in (config, getattr(config, "text_config", None)):
+        if sub is None:
+            continue
+        for name in ("layers_block_type", "hybrid_override_pattern", "attn_layer_period", "ssm_state_size",
+                     "mamba_d_state", "mamba_expand", "ssm_cfg"):
+            if getattr(sub, name, None) not in (None, "", [], ()):
+                return True
+    return False
 
 
 def _wide_cudagraph_default_device():

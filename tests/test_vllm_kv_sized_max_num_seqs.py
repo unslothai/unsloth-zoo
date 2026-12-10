@@ -91,8 +91,13 @@ def test_l4_short_context_runs_a_64_row_call_wider():
 def test_hybrid_and_sliding_models_keep_the_table():
     sliding = _qwen3_4b(layer_types = ["sliding_attention", "full_attention"] * 18, sliding_window = 512)
     linear = _qwen3_4b(layer_types = ["linear_attention", "full_attention"] * 18)
-    for config in (sliding, linear):
+    nemotron_h = _qwen3_4b(hybrid_override_pattern = "M-M*")
+    jamba = _qwen3_4b(layers_block_type = ["mamba"] * 7 + ["attention"], attn_layer_period = 8)
+    falcon_h1 = _qwen3_4b(mamba_d_state = 256, mamba_expand = 2)
+    nested = _qwen3_4b(text_config = types.SimpleNamespace(hybrid_override_pattern = "M*"))
+    for config in (sliding, linear, nemotron_h, jamba, falcon_h1, nested):
         assert vllm_utils._kv_sized_max_num_seqs(32, 200, config) == 32
+    assert vllm_utils._kv_sized_max_num_seqs(32, 200, _qwen3_4b()) == 64
 
 
 def test_kill_switch_and_bad_inputs_keep_the_table(monkeypatch):
