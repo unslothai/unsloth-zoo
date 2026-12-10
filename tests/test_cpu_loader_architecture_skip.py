@@ -14,9 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""The CPU NF4 load applies the architecture skip list the GPU loaders use (Qwen4 hyper-connections stay 16-bit),
-on its default config and on a caller's BitsAndBytesConfig, whose own llm_int8_skip_modules is kept."""
-
 import json
 import os
 
@@ -80,7 +77,6 @@ def test_caller_bnb_config_keeps_its_skip_list_and_gets_the_architecture_one(tmp
     qc = _captured_config(monkeypatch, path, quantization_config = user)
     assert qc.llm_int8_skip_modules == ["lm_head", "down_proj", *HYPER]
     assert user.llm_int8_skip_modules == ["lm_head", "down_proj"], "the caller's object must not be mutated"
-    # As a dict, and with no list of its own (transformers' default): Unsloth's list plus the architecture's.
     qc = _captured_config(monkeypatch, path, quantization_config = {"load_in_4bit": True, "bnb_4bit_quant_type": "nf4"})
     assert qc.llm_int8_skip_modules == list(SKIP_QUANTIZATION_MODULES) + list(HYPER)
 
@@ -125,5 +121,4 @@ def test_real_cpu_nf4_load_keeps_hyper_connections_bf16(tmp_path, monkeypatch):
     hyper = [n for n in dense if n.rsplit(".", 1)[-1] in HYPER]
     assert hyper and all(dense[n] == torch.bfloat16 for n in hyper), dense
     assert not any(n.rsplit(".", 1)[-1] in HYPER for n in nf4), nf4
-    # Every other projection is still NF4.
     assert {"model.layers.0.linear_attn.in_proj_qkv", "model.layers.0.mlp.shared_expert.down_proj"} <= nf4, nf4

@@ -489,8 +489,7 @@ def _checkpoint_quant_method(model_name, config = None, **kwargs):
 
 
 def _checkpoint_model_types(model_name, config = None, **kwargs):
-    """Every model_type in the checkpoint's config (sub-configs included), read from config.json without running
-    remote code. An explicit ``config`` is what the model load uses, so it decides; [] when unreadable."""
+    """All model_types in the checkpoint (sub-configs included), read without remote code; an explicit config wins."""
     try:
         if config is not None and not isinstance(config, (str, os.PathLike)):
             config_dict = config if isinstance(config, dict) else config.to_dict()
@@ -513,9 +512,7 @@ def _checkpoint_model_types(model_name, config = None, **kwargs):
 
 
 def _with_extra_skip_modules(quantization_config, extra):
-    """A bitsandbytes config whose llm_int8_skip_modules also holds ``extra``, as the GPU loaders merge their
-    architecture list into a caller's config: an explicit list is kept and extended, None (transformers' default)
-    starts from SKIP_QUANTIZATION_MODULES. The caller's object is never mutated."""
+    """Returns the config with ``extra`` added to llm_int8_skip_modules; the caller's object is never mutated."""
     if not extra:
         return quantization_config
     current = getattr(quantization_config, "llm_int8_skip_modules", None)
@@ -1214,8 +1211,7 @@ class FastCPUModel:
         fast_inference = False,
         use_gradient_checkpointing = "unsloth",
         attn_implementation = None,
-        # Unsloth's per-architecture skip list, model_types -> module names kept 16-bit: the one its GPU loaders add
-        # to SKIP_QUANTIZATION_MODULES (Qwen4 hyper-connections, Mamba projections, Gemma 3n AltUp, ...).
+        # model_types -> module names kept 16-bit, the list the GPU loaders add to SKIP_QUANTIZATION_MODULES.
         architecture_skip_modules = None,
         **kwargs,
     ):
@@ -1376,7 +1372,6 @@ class FastCPUModel:
             )
             extra_skip = list(dict.fromkeys(architecture_skip_modules(model_types) or ()))
         if use_4bit and caller_bnb_4bit is not None and not _PREQUANTIZED_SUFFIX.search(model_name):
-            # The caller's own skip list stays; the architecture's modules are added, as on GPU.
             quantization_config = _with_extra_skip_modules(caller_bnb_4bit, extra_skip)
         elif use_4bit and not _PREQUANTIZED_SUFFIX.search(model_name):
             from unsloth_zoo.peft_utils import SKIP_QUANTIZATION_MODULES
@@ -1387,7 +1382,6 @@ class FastCPUModel:
                 bnb_4bit_quant_type = "nf4",
                 bnb_4bit_use_double_quant = True,
                 bnb_4bit_compute_dtype = dtype,
-                # As the GPU loaders: lm_head, MoE routers, Mamba and vision / audio towers stay 16-bit.
                 llm_int8_skip_modules = skip_modules,
             )
 
