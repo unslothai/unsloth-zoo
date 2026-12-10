@@ -479,11 +479,28 @@ def _host_tight(block):
     return available - block < max(_PIN_TRIM_MIN_BYTES, int(total * _PIN_TRIM_FRACTION))
 
 
+def _drain_host_events():
+    # A tiny pinned allocation processes completed copy events (host_memory_stats does not).
+    try: drain = torch.empty(1, dtype = torch.uint8, device = "cpu", pin_memory = True)
+    except Exception as exception:
+        if not _is_host_alloc_oom(exception): raise
+    else: del drain
+
+
+def _counted_free_bytes(block):
+    """Cached free pinned bytes, counting released blocks whose copies have completed."""
+    free = _host_allocator_free_bytes() or 0
+    if free < block and _PINNED_RELEASED:
+        _drain_host_events()
+        free = _host_allocator_free_bytes() or 0
+    return free
+
+
 def _trim_idle_pinned(block, counted = False):
     """A new block while host RAM is short: give back the idle cached pinned blocks first. Counted mode sees
     every request, so a block torch's cache can hand back keeps the cache (else every step would re-pin)."""
     if not _host_tight(block): return
-    if counted and (_host_allocator_free_bytes() or 0) >= block:
+    if counted and _counted_free_bytes(block) >= block:
         # The probe pins a fresh block when none is cached: only where one fits (else the caller flushes).
         if _block_fits_host_ram(block): _host_cache_reuses_block(block)
         return
@@ -660,11 +677,7 @@ def _counted_slow_path_fits(block):
     free = _host_allocator_free_bytes() or 0
     if not (_PINNED_RELEASED or free > 0):
         return False
-    # A tiny pinned allocation processes completed copy events (host_memory_stats does not).
-    try: drain = torch.empty(1, dtype = torch.uint8, device = "cpu", pin_memory = True)
-    except Exception as exception:
-        if not _is_host_alloc_oom(exception): raise
-    else: del drain
+    _drain_host_events()
     held = _host_allocator_held_bytes()
     if held is not None and held + block <= GC_PINNED_CAP: return True
     if not _empty_host_cache(): return False
