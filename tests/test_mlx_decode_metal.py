@@ -2350,15 +2350,18 @@ def test_fast_qwen4_hc_tiled_route_gates(monkeypatch):
                 out = run(mx.random.normal((batch, rows, 8192)).astype(mx.bfloat16), None)
                 assert len(fired) == entered or out is not None
         assert fired == routes
-    # A failed fused probe must not disable the three-launch route for the same shape.
+    # A failed fused probe falls back to the three-launch route, also for the same shape.
     monkeypatch.setattr(decode, "_QWEN4_FAST_HC_VERDICTS", {})
     monkeypatch.setattr(decode, "_qwen4_tiled_hc_fused_project", lambda *args: tuple(v if v is None else v * mx.nan for v in fused(*args)))
     module = _stream_read(hidden_size = 2048, lowrank = 256, quant = (8, 64))
     with decode.fused_qwen4_decode(module, _modules = [("mlp_hyper_connection", module)]):
         run = decode._qwen4_fast_hc_plan(module)
-        for norm, failed in ((mx.bfloat16, True), (mx.float32, False)):  # the norm dtype is read at each launch
+        for norm in (mx.bfloat16, mx.bfloat16, mx.float32):  # the norm dtype is read at each launch
             module.hc_norm.weight = module.hc_norm.weight.astype(norm)
-            assert (run(mx.random.normal((1, 4, 8192)).astype(mx.bfloat16), None) is None) == failed
+            fired.clear()
+            out = run(mx.random.normal((1, 4, 8192)).astype(mx.bfloat16), None)
+            assert out is not None and all(bool(mx.all(mx.isfinite(v)).item()) for v in (out if isinstance(out, tuple) else (out,)))
+            assert fired[-1] == ("three", 4)
 
 
 @pytest.mark.parametrize("failure", ["wrong_anchor", "launch", "eval", "stale"])

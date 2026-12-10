@@ -2882,10 +2882,12 @@ _QWEN4_TILED_HC_SOURCE = """
         TILE_ROWS, fragment_cols, 16, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<descriptor, execution_simdgroup> mm;
     auto rhs = mm.template get_right_input_cooperative_tensor<bfloat, half, float>();
+    // Not decltype(rhs): macOS 27 adds `thread` to it, which MPP's operand traits reject.
+    using rhs_t = decltype(mm.template get_right_input_cooperative_tensor<bfloat, half, float>());
     auto lhs = [&](uint offset) {
         return tensor((device bfloat*)x + offset, extents<int, 16, TILE_ROWS>{}, array<int, 2>{1, K});
     };
-    auto result = mm.template get_destination_cooperative_tensor<decltype(lhs(0)), decltype(rhs), float>();
+    auto result = mm.template get_destination_cooperative_tensor<decltype(lhs(0)), rhs_t, float>();
     #pragma unroll
     for (uint i = 0; i < fragment_cols / 2; ++i) result[i] = 0.0f;
 
@@ -2987,12 +2989,14 @@ _QWEN4_TILED_HC_NORM_DOWN_SOURCE = """
         8, fragment_cols, 16, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<descriptor, execution_simdgroup> mm;
     auto rhs = mm.template get_right_input_cooperative_tensor<bfloat, half, float>();
+    // Not decltype(rhs): macOS 27 adds `thread` to it, which MPP's operand traits reject.
+    using rhs_t = decltype(mm.template get_right_input_cooperative_tensor<bfloat, half, float>());
     threadgroup bfloat staged[DOWN_SPLITS][8 * 64];
     threadgroup bfloat* buf = staged[sg];
     auto lhs = [&](uint k) {
         return tensor(buf + k, extents<int, 16, 8>{}, array<int, 2>{1, 64});
     };
-    auto result = mm.template get_destination_cooperative_tensor<decltype(lhs(0)), decltype(rhs), float>();
+    auto result = mm.template get_destination_cooperative_tensor<decltype(lhs(0)), rhs_t, float>();
     #pragma unroll
     for (uint i = 0; i < fragment_cols / 2; ++i) result[i] = 0.0f;
 
@@ -3313,12 +3317,21 @@ def _qwen4_fast_hc_plan(module):
         use_fused = (use_tiled and fused and n.weight.dtype == mx.bfloat16
                      and (folded is None or folded[0].dtype == mx.bfloat16))
         verdict_key = (*key, rows, folded is not None, use_wide, use_tiled, use_fused)
+        # A fused tile that failed to build or verify keeps the three-launch tile.
+        if use_fused and _QWEN4_FAST_HC_VERDICTS.get(verdict_key) is False:
+            use_fused = False
+            verdict_key = verdict_key[:-1] + (False,)
         if _QWEN4_FAST_HC_VERDICTS.get(verdict_key) is False:
             return None
         branch, weights, hidden = folded or (unused, unused, x)
         if use_fused:
-            mixed, h, injection = _qwen4_tiled_hc_fused_project(
-                hidden, folded[:2] if folded else None, n.weight, constants, d, u, projection if inject else None, tiled)
+            try:
+                mixed, h, injection = _qwen4_tiled_hc_fused_project(
+                    hidden, folded[:2] if folded else None, n.weight, constants, d, u, projection if inject else None, tiled)
+            except (RuntimeError, ValueError) as error:
+                _unless_failed_buffer(error)
+                _QWEN4_FAST_HC_VERDICTS[verdict_key] = False
+                return launch(x, folded)
         elif use_tiled or use_wide:
             norm_inj, up_mat = wide
             padded_rows = _qwen4_tiled_hc_padded_rows(rows) if use_tiled else 0
@@ -3369,10 +3382,10 @@ def _qwen4_fast_hc_plan(module):
                 )
             except (RuntimeError, ValueError) as error:
                 _unless_failed_buffer(error)
-                return None
+                good = False
             _QWEN4_FAST_HC_VERDICTS[verdict_key] = good
             if not good:
-                return None
+                return launch(x, folded) if use_fused else None
         return output
 
     launch._min_rows = 1 if narrow else (min((wide_min, *_QWEN4_TILED_HC_ROWS)) if tiled is not None else wide_min)
