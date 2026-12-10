@@ -576,3 +576,10 @@ def test_disk_ref_accepts_a_recast_placeholder_and_refuses_a_rewritten_weight():
     p.data = torch.zeros(64, 1, 4, dtype = torch.float16)
     with pytest.raises(RuntimeError, match = "was rewritten"):
         _disk.disk_ref(p)
+
+
+def test_a_one_element_weight_of_any_rank_stays_in_ram():
+    # A float16 pass casts it by value (not as a storage-free stand-in): a spilled placeholder could not follow.
+    assert _mod._stays_in_ram(torch.empty(1, 1, dtype = torch.bfloat16))
+    assert _mod._stays_in_ram(torch.empty(1, 1, 1, dtype = torch.bfloat16))
+    assert not _mod._stays_in_ram(torch.empty(2, 2, dtype = torch.bfloat16))

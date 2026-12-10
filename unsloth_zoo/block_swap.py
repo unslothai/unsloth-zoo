@@ -951,10 +951,12 @@ class _Block:
                 if r is None:
                     pieces.append((p.data, off))
                     continue
+                if not r.nbytes:
+                    continue
                 buf, owner = mod.read_bytes(r.store, r.offset, r.nbytes)
                 hold.append(owner)
-                piece = buf.view(r.dtype).view(r.shape) if r.nbytes else buf
-                if r.nbytes and r.dtype != p.dtype:
+                piece = buf.view(r.dtype).view(r.shape)
+                if r.dtype != p.dtype:
                     # Spilled before a dtype cast of its placeholder: written in the dtype the layer now has.
                     piece = piece.to(p.dtype)
                     hold.append(piece)
@@ -4194,7 +4196,8 @@ _TAIL_ALIGN = 4096
 
 
 def _stays_in_ram(p):
-    return p.dim() <= 1 and p.numel() <= _RAM_1D_MAX_NUMEL
+    # One element in any rank too: a float16 pass recasts it by value, which a spilled placeholder cannot follow.
+    return p.numel() <= 1 or (p.dim() <= 1 and p.numel() <= _RAM_1D_MAX_NUMEL)
 
 
 def _slot_layout(params, devices, tail = ()):
