@@ -926,9 +926,21 @@ class _Block:
         store = next(r.store for r in refs if r is not None)
         if len(self.sizes) != 1:
             raise RuntimeError("Unsloth: offload_layers serves a layer from disk only when it fetches onto one card.")
+        refs = self._recast_refs(refs)
         bases = {r.offset - off for r, off in zip(refs, self.layout) if r is not None}
         rewrite = any(r is not None and r.store is not store for r in refs) or len(bases) != 1 \
             or next(iter(bases)) % mod.ALIGN
+        at = None
+        recast = [(p, r) for p, r in zip(self.params, refs) if r is not None and r.dtype != p.dtype]
+        if recast and not rewrite:
+            region = min((r.region for r in refs if r is not None and r.region is not None), default = None)
+            # Same layout and the region it was spilled in holds it: rewritten where it is, not appended (the disk
+            # was sized for one copy).
+            if not isinstance(store, getattr(mod, "CheckpointRegion", ())) and region is not None \
+                    and self.nbytes() <= region and all(r.dtype.itemsize == p.dtype.itemsize for p, r in recast):
+                at = next(iter(bases))
+        rewrite = rewrite or bool(recast)
+        old = refs
         if not rewrite and any(r is None for r in refs):
             refs = self._fill_tail(refs, store, next(iter(bases)))
             rewrite = any(r is None for r in refs)
@@ -939,18 +951,53 @@ class _Block:
                 if r is None:
                     pieces.append((p.data, off))
                     continue
+                if not r.nbytes:
+                    continue
                 buf, owner = mod.read_bytes(r.store, r.offset, r.nbytes)
                 hold.append(owner)
-                pieces.append((buf.view(r.dtype).view(r.shape) if r.nbytes else buf, off))
-            base = store.write_region(pieces, self.nbytes())
+                piece = buf.view(r.dtype).view(r.shape)
+                if r.dtype != p.dtype:
+                    # Spilled before a dtype cast of its placeholder: written in the dtype the layer now has.
+                    piece = piece.to(p.dtype)
+                    hold.append(piece)
+                pieces.append((piece, off))
+            base = store.write_region(pieces, self.nbytes(), at = at)
             refs = [mod.DiskRef(store, base + off, p.data.nbytes, tuple(p.shape), p.dtype)
                     for p, off in zip(self.params, self.layout)]
+            if at is not None:
+                # The load-time bytes are gone: a retry after a failed install must read the new ones.
+                for p, r, off in zip(self.params, old, self.layout):
+                    if r is not None:
+                        p._unsloth_disk = mod.DiskRef(store, base + off, p.data.nbytes, tuple(p.shape), p.dtype,
+                                                      placeholder = p.data, region = r.region)
             del hold, pieces
         else:
             base = next(iter(bases))
         self.disk = {"refs": refs, "base": base}
         self.disk_store = store
         self.disk_runs = ((base, mod._round_up(self.nbytes()), 0),)
+
+    def _recast_refs(self, refs):
+        """Refs of weights whose placeholder was cast to another dtype after the load-time spill (same element size,
+        so the layout is unchanged) rewritten in the new dtype: on a region read in place, only those weights go to
+        the spill file, mapped over the region; anything else is converted by set_disk's region rewrite."""
+        mod = _disk()
+        region = getattr(mod, "CheckpointRegion", None)
+        out = list(refs)
+        for k, (p, r) in enumerate(zip(self.params, refs)):
+            if r is None or r.dtype == p.dtype or not r.nbytes:
+                continue
+            if region is None or not isinstance(r.store, region) or r.dtype.itemsize != p.dtype.itemsize:
+                continue
+            buf, owner = mod.read_bytes(r.store, r.offset, r.nbytes)
+            data = buf.view(r.dtype).view(r.shape).to(p.dtype)
+            del buf, owner
+            r.store.write_region([(data, 0)], data.nbytes, at = r.offset)
+            out[k] = mod.DiskRef(r.store, r.offset, data.nbytes, tuple(p.shape), p.dtype, region = r.region)
+            # The bfloat16 bytes are gone: a retry after a failed install must read the new ones.
+            p._unsloth_disk = mod.DiskRef(r.store, r.offset, data.nbytes, tuple(p.shape), p.dtype,
+                                          placeholder = p.data, region = r.region)
+        return out
 
     def _fill_tail(self, refs, store, base):
         """Write the in-memory weights (None refs) into the tail their load-time spill reserved, in place.
@@ -4149,7 +4196,8 @@ _TAIL_ALIGN = 4096
 
 
 def _stays_in_ram(p):
-    return p.dim() <= 1 and p.numel() <= _RAM_1D_MAX_NUMEL
+    # One element in any rank too: a float16 pass recasts it by value, which a spilled placeholder cannot follow.
+    return p.numel() <= 1 or (p.dim() <= 1 and p.numel() <= _RAM_1D_MAX_NUMEL)
 
 
 def _slot_layout(params, devices, tail = ()):
