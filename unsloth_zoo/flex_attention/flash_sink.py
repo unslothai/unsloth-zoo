@@ -14,17 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Exact attention with one learnable sink logit per head on top of the plain flash kernel (no custom kernel).
-
-With Z = sum_k exp(s_qk) and L = log Z the kernel's logsumexp, the sink softmax is
-    softmax([s_q, sink])[:-1] = softmax(s_q) * Z / (Z + exp(sink)) = softmax(s_q) * sigmoid(L - sink),
-so O_sink = O * w with w = sigmoid(L - sink), one scalar per (row, head).
-
-Backward, with g = dO_sink and r = rowsum(g * O_sink):
-- the kernel's backward gets dO = g * w and out = O_sink. It forms D = rowsum(dO * out) = w * r, while the exact
-  D for O plus the logsumexp term is rowsum(dO * O) - dL = r - r * (1 - w) = w * r, so dq, dk, dv are exact;
-- d sink = -sum over rows of r * (1 - w).
-"""
+"""Sink attention on the plain flash kernel: O * sigmoid(lse - sink). Backward passes the kernel grad_out * w and out = O_sink, which keeps dq, dk, dv exact."""
 
 __all__ = [
     "flash_attention_with_sink",
@@ -40,9 +30,7 @@ from packaging.version import Version
 
 aten = torch.ops.aten
 
-# Engagement counters, for tests and A/B runs.
 FLASH_SINK_STATS = {"dense": 0, "varlen": 0, "fallback": 0}
-# Why a call stayed on flex (cheap: one dict increment per layer call that does not engage).
 FLASH_SINK_SKIPS = {}
 
 
@@ -61,12 +49,11 @@ def _flash_ops_have_window():
 
 
 _HAS_WINDOW = _flash_ops_have_window()
-# torch < 2.7 returns the varlen logsumexp padded as (B, H, max_seqlen), not (H, total): padded batches stay on flex.
+# torch < 2.7 pads the varlen lse to (B, H, max_seqlen), not (H, total): padded batches stay on flex.
 _VARLEN_LSE_PACKED = Version(torch.__version__).release[:2] >= (2, 7)
 
 
 def _sink_weight(lse, sinks, varlen):
-    # lse: dense (B, H, S), varlen (H, T); returns fp32 w shaped like the output's (..., H, 1).
     s = sinks.float()
     if varlen:
         return torch.sigmoid(lse - s.unsqueeze(-1)).transpose(0, 1).unsqueeze(-1)
@@ -78,7 +65,6 @@ def _rescale_forward(out, lse, sinks, varlen: bool):
 
 
 def _rescale_backward(grad_out, out, lse, sinks, varlen: bool):
-    # One pass over grad_out / out: the kernel's dO = g * w and d sink = -sum_rows rowsum(g * O_sink) * (1 - w).
     w = _sink_weight(lse, sinks, varlen)
     g = grad_out.float()
     r = (g * out.float()).sum(-1, keepdim = True)
@@ -86,9 +72,7 @@ def _rescale_backward(grad_out, out, lse, sinks, varlen: bool):
     return (g * w).to(out.dtype), dsinks
 
 
-# Fused (one kernel each way): eager elementwise passes cost more than the attention kernel at short windows.
-# Built at import (torch.compile is lazy): filling a cache inside the Function's forward is a side effect that
-# splits the graph under torch.compile.
+# Fused: eager elementwise passes cost more than the kernel at short windows. Built at import: a cache filled inside the Function's forward splits the torch.compile graph.
 if os.environ.get("UNSLOTH_FLASH_SINK_EAGER", "0") == "1":
     _FUSED = {"fwd": _rescale_forward, "bwd": _rescale_backward}
 else:
@@ -107,8 +91,7 @@ def _window_kwargs(window_left):
 class _FlashSinkAttention(torch.autograd.Function):
     @staticmethod
     def forward(ctx, q, k, v, sinks, cu_seqlens, max_q, max_k, scale, window_left):
-        # One cu_seqlens for queries and keys (self attention). Passed and saved once: the same tensor given twice to a
-        # Function splits the graph under torch.compile.
+        # One cu_seqlens serves q and k (self attention): pass it to the Function once; the same tensor twice splits the compile graph.
         out, lse, rng_state, unused, _ = aten._flash_attention_forward(
             q, k, v, cu_seqlens, cu_seqlens, max_q, max_k, 0.0, True, False,
             scale = scale, **_window_kwargs(window_left),
@@ -134,9 +117,7 @@ class _FlashSinkAttention(torch.autograd.Function):
 
 def flash_attention_with_sink(q, k, v, sinks, scale = None, sliding_window = None,
                               cu_seqlens = None, max_seqlen = None):
-    """Causal sink attention. Dense: q (B, S, H, D), k / v (B, S, H_kv, D). Packed: (T, H, D) with cu_seqlens (int32,
-    [n + 1]) and max_seqlen (int). sliding_window W keeps keys with q - k < W (as transformers and the flex path).
-    Returns the output in the layout of q."""
+    """Causal sink attention: dense (B, S, H, D) or packed (T, H, D) with cu_seqlens / max_seqlen; keeps keys with q - k < sliding_window, as the flex path does."""
     window_left = None
     if type(sliding_window) is int and sliding_window > 0:
         window_left = sliding_window - 1
@@ -149,8 +130,7 @@ def _env_mode():
     return os.environ.get("UNSLOTH_FLASH_SINK_ATTENTION", "auto").strip().lower()
 
 
-# auto mode: compute capabilities where fwd + bwd was measured no slower than flex (gpt-oss shapes, 512 to 16k).
-# True: every layer. "full": full-attention layers only (L4, RTX 5090: windows of 128 were 2-8% slower; flex skips whole blocks).
+# Capabilities measured no slower than flex. "full": full-attention layers only; windows of 128 were 2-8% slower on L4 and RTX 5090.
 _AUTO_CAPABILITIES = {(8, 0): True, (8, 9): "full", (12, 0): "full"}
 
 
@@ -159,8 +139,6 @@ def _auto_policy(device):
 
 
 def flash_sink_attention_available(q, head_dim, dropout = 0.0):
-    """auto: CUDA (not ROCm) devices in _AUTO_CAPABILITIES; 1 / on: any CUDA sm80+ device and every layer;
-    0 / off: never."""
     mode = _env_mode()
     if mode in ("0", "off", "false", "no"):
         return False
@@ -177,15 +155,12 @@ def flash_sink_attention_available(q, head_dim, dropout = 0.0):
     return _auto_policy(q.device) is not False
 
 
-# Per padding mask: (weakref to the mask, its _version, result). One host sync per new mask, not per layer.
 _MASK_CACHE = [None, -1, None]
 
 
 @torch.compiler.disable
 def _padding_layout(attention_mask, q_len):
-    """None: no padding (dense path). False: padding the flex path treats differently (fallback).
-    Else (keep, cu_seqlens, max_seqlen) for the packed path. Left or right padding only: a row of
-    zeros then ones then zeros keeps identical outputs for every real token."""
+    """None: no padding. False: stay on flex (a gap between real tokens, or a row with none). Else (keep, cu_seqlens, max_seqlen) for the packed path, valid only for one contiguous run of real tokens per row."""
     ref, version, result = _MASK_CACHE
     if ref is not None and ref() is attention_mask and version == attention_mask._version:
         return result
@@ -196,7 +171,6 @@ def _padding_layout(attention_mask, q_len):
         mask = mask.to(torch.bool)
         lengths = mask.sum(1, dtype = torch.int32)
         bsz = mask.shape[0]
-        # Contiguous ones per row: starts (0 -> 1 edges) at most one.
         edges = (mask[:, 1:] & ~mask[:, :-1]).sum(1) + mask[:, 0].to(torch.int64)
         stats = torch.stack([lengths.min().to(torch.int64), lengths.max().to(torch.int64), edges.max()]).tolist()
         min_len, max_len, max_runs = stats
@@ -217,8 +191,7 @@ def _padding_layout(attention_mask, q_len):
 
 
 def flash_attention_with_sink_or_none(self_attn, query, key, value, attention_mask = None, dropout = 0.0):
-    """Training sink attention for (B, H, S, D) query / key / value from a causal LM layer with `sinks`; returns
-    (B, S, H, D) like flex_attention_with_sink, or None when the flex path must be used."""
+    """Training sink attention for (B, H, S, D) q/k/v; returns (B, S, H, D) like flex_attention_with_sink, or None to use flex."""
     bsz, n_heads, q_len, head_dim = query.shape
     if key.shape[-2] != q_len:
         return _skip("kv_len")

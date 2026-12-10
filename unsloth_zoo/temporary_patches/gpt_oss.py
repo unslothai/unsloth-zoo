@@ -3707,7 +3707,6 @@ def patch_GptOssAttention():
             value_states = value_states.to(query_states.dtype)
 
         if self.training:
-            # Plain flash kernel + exact logsumexp sink rescale where measured faster; flex otherwise.
             attn_output = flash_attention_with_sink_or_none(
                 self, query_states, key_states, value_states, attention_mask, getattr(self, "attention_dropout", 0.0),
             ) if flash_attention_with_sink_or_none is not None else None

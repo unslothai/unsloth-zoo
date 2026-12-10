@@ -14,8 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Sink attention on the plain flash kernel: O * sigmoid(lse - sink), exact forward and backward."""
-
 import inspect
 import types
 
@@ -194,8 +192,7 @@ def _graph_check(packed):
 @pytest.mark.skipif(not _cuda_sm8x(), reason = "torch's flash kernel needs CUDA sm80+")
 @pytest.mark.parametrize("packed", [False, True])
 def test_one_graph_under_compile(packed):
-    # cu_seqlens serves queries and keys: one tensor handed to the Function twice split the graph, as did a kernel
-    # cache filled inside the Function on first use. A fresh process, so nothing is compiled or cached beforehand.
+    # Fresh process, so nothing is compiled or cached beforehand.
     import os, subprocess, sys
 
     code = (
