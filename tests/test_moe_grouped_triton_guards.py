@@ -167,14 +167,20 @@ def test_backward_under_a_dispatch_mode_keeps_the_dispatched_op(sim):
 # Finding: a zero-scale adapter entered the fold. Extreme or non-finite scales decline too: the kernel divides its
 # accumulator by the scale around the rank dot.
 
-@pytest.mark.parametrize("scale, folds", [
-    (2.0, True), (-0.5, True), (0.0, False), (0, False), (1e-30, False), (1e30, False),
-    (float("inf"), False), (float("nan"), False),
+@pytest.mark.parametrize("scale, folds, dtype", [
+    (2.0, True, torch.float16), (-1.0, True, torch.float16), (-0.5, True, torch.bfloat16),
+    (-0.5, False, torch.float16), (2.0 ** -6, False, torch.float16),
+    (0.0, False, torch.float16), (0, False, torch.float16), (1e-30, False, torch.float16),
+    (1e30, False, torch.float16), (float("inf"), False, torch.float16), (float("nan"), False, torch.float16),
 ])
-def test_fold_scale_gate(sim, monkeypatch, scale, folds):
+def test_fold_scale_gate(sim, monkeypatch, scale, folds, dtype):
+    # fp16 with |scale| < 1 stays separated: the fold backward would round s * B to fp16 (B 2**-20 at s 2**-6 -> 0).
     make, _ = sim
-    x, w, offsets = _problem(make)
-    first, second = make(E, K, R), make(E, R, N)
+    rows = E * 513
+    x, w = make(rows, K, dtype = dtype), make(E, K, N, dtype = dtype)
+    offsets = make(E, dtype = torch.int32)
+    offsets.copy_(torch.arange(1, E + 1, dtype = torch.int32) * 513)
+    first, second = make(E, K, R, dtype = dtype), make(E, R, N, dtype = dtype)
     applied = []
     monkeypatch.setattr(LF._GroupedLoraFold, "apply", lambda *args: applied.append(args) or x)
     out = LF.lora_fold_base_mm(x, offsets, lambda: w, False, (first, second, scale), w)

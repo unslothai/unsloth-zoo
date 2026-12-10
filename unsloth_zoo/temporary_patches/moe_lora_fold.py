@@ -302,6 +302,10 @@ def _prepare_lora(inputs, lora):
         return None   # a tensor scaling would need a host read
     if not _SCALE_MIN <= abs(scaling) <= _SCALE_MAX:   # also NaN
         return None
+    if inputs.dtype == torch.float16 and abs(scaling) < 1.0:
+        # The fold backward rounds s * B and s * T to fp16 before the rank GEMMs (unscaled, they could overflow), which
+        # can underflow small entries; the separated path scales dY instead.
+        return None
     first = first.to(inputs.dtype).contiguous()
     second = second.to(inputs.dtype).contiguous()
     first, second = _mu()._pad_lora_rank_for_grouped_mm(first, second, inputs)
