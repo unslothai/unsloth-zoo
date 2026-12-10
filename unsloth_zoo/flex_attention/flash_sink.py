@@ -222,6 +222,9 @@ def flash_attention_with_sink_or_none(self_attn, query, key, value, attention_ma
         FLASH_SINK_STATS["dense"] += 1
         return flash_attention_with_sink(q, k, v, sinks, scale = scale, sliding_window = sliding_window)
     keep, cu_seqlens, max_seqlen = layout
+    # The mask can sit on another device than this layer (device_map splits, CPU masks), as the flex path allows.
+    if keep.device != query.device:
+        keep, cu_seqlens = keep.to(query.device), cu_seqlens.to(query.device)
     FLASH_SINK_STATS["varlen"] += 1
     n_kv = k.shape[2]
     q = q.reshape(bsz * q_len, n_heads, head_dim).index_select(0, keep)

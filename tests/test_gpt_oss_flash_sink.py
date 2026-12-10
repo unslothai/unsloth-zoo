@@ -171,6 +171,27 @@ def test_matches_fp64_reference(window, pad, monkeypatch):
     close(attn.sinks.grad, leaves[3].grad)
 
 
+@pytest.mark.skipif(not _cuda_sm8x() or not _VARLEN_OK(), reason = "torch's flash kernel needs CUDA sm80+, varlen needs torch 2.7+")
+def test_padding_mask_on_another_device(monkeypatch):
+    monkeypatch.setenv("UNSLOTH_FLASH_SINK_ATTENTION", "1")
+    fs = _fs()
+    attn = _Attn(8, 4, None)
+    q = torch.randn(2, 8, 64, 64, device = "cuda", dtype = torch.bfloat16, requires_grad = True)
+    k = torch.randn(2, 2, 64, 64, device = "cuda", dtype = torch.bfloat16, requires_grad = True)
+    v = torch.randn_like(k).requires_grad_()
+    mask = torch.ones(2, 64, dtype = torch.long)
+    mask[1, :20] = 0
+    got = fs.flash_attention_with_sink_or_none(attn, q, k, v, mask)
+    want = fs.flash_attention_with_sink_or_none(attn, q, k, v, mask.cuda())
+    assert got is not None and got.device == q.device
+    torch.testing.assert_close(got, want)
+    got.float().sum().backward()
+
+
+def _VARLEN_OK():
+    return _fs()._VARLEN_LSE_PACKED
+
+
 def _graph_check(packed):
     fs = _fs()
     heads, kv, d = 8, 2, 64
