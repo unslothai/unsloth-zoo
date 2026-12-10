@@ -1315,7 +1315,6 @@ def test_block_swap_credits_host_loaded_layers_when_the_arena_registers_in_place
 
 
 def _pretend_windows(monkeypatch):
-    """Make the install take its Windows branch (the arena is committed in full up front) on any OS."""
     import os, types
     fake_os = types.ModuleType("os")
     fake_os.__dict__.update(os.__dict__)
@@ -1328,9 +1327,7 @@ def test_block_swap_packs_host_loaded_layers_per_block_when_the_arena_commits_up
     import sys, os, copy
     if not torch.cuda.is_available() or os.name == "nt" or not _mod._can_register():
         __import__("pytest").skip("needs CUDA")
-    # Windows commits one arena for every swapped layer before any original is released, so layers the load
-    # already put in host RAM would be held twice. Free RAM for only half of them used to refuse the install;
-    # one buffer per block, each original released right after it is packed, holds them once.
+    # Free RAM is half the host-loaded layers: one arena would refuse, per-block packing must not.
     torch.manual_seed(0)
     blocks = nn.ModuleList([_XBlock(256) for _ in range(8)])
     ref = copy.deepcopy(blocks).cuda()
@@ -1351,7 +1348,6 @@ def test_block_swap_packs_host_loaded_layers_per_block_when_the_arena_commits_up
     sw = BlockSwap(blocks, 6, prefetch_depth = 1, device = "cuda", model = owner)
     try:
         assert sw._per_block_pack
-        # Unsloth's automatic int8 LoRA base reads this and stays off for a model packed per block.
         assert owner._unsloth_block_swap_per_block is True
         with torch.no_grad():
             got = x
@@ -1368,7 +1364,6 @@ def test_block_swap_keeps_one_arena_when_it_fits_even_if_it_commits_up_front(mon
     import sys, os
     if not torch.cuda.is_available() or os.name == "nt" or not _mod._can_register():
         __import__("pytest").skip("needs CUDA")
-    # Room for the whole arena beside the originals: the install path is unchanged.
     blocks = nn.ModuleList([_XBlock(256) for _ in range(8)])
     blocks[:2].cuda(); blocks[2:].cpu()
     need = sum(p.numel() * p.element_size() for b in blocks[2:] for p in b.parameters())
@@ -1378,7 +1373,6 @@ def test_block_swap_keeps_one_arena_when_it_fits_even_if_it_commits_up_front(mon
     owner = nn.Module()
     owner.layers = blocks
     sw = BlockSwap(blocks, 6, device = "cuda", model = owner)
-    # Single buffer, and no mark: the int8 LoRA base decides exactly as before.
     assert not getattr(sw, "_per_block_pack", False)
     assert "_unsloth_block_swap_per_block" not in owner.__dict__
     sw.remove()

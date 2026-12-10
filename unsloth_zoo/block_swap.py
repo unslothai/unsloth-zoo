@@ -1747,8 +1747,7 @@ class BlockSwap:
                 # Windows commits the whole registered arena up front.
                 commits = [sum(sizes)] * len(sizes)
             else:
-                # The Linux registered arena is pageable and fills block by block as it is written; the per-block
-                # buffers (_pack_per_block) are committed one block at a time.
+                # Linux's arena and the per-block buffers commit as they fill, so their commits accumulate.
                 commits = list(itertools.accumulate(sizes))
             credits = self._host_credit
             if getattr(self, "_spill_first", False):
@@ -1789,9 +1788,7 @@ class BlockSwap:
             except ValueError as e:
                 fitted = False
                 if _arena_commits_up_front() and _can_register() and any(self._host_credit):
-                    # The whole arena is committed before any original is released, so layers the load already
-                    # put in host RAM would be held twice. One exact-size buffer per block, each original released
-                    # right after its block is packed, holds them once: try that before refusing or spilling.
+                    # Try per-block packing before refusing or spilling: one arena would hold host-loaded layers twice.
                     self._per_block_pack = True
                     sizes, self._host_walk, need, peak, slack = host_walk()
                     try:
@@ -2370,9 +2367,6 @@ class BlockSwap:
             _publish_host_pending(walk.pending(k) + scratch)
 
     def _pack_per_block(self):
-        """One exact-size pageable buffer per block, page-locked in place up to the budget. Used where one arena
-        is committed in full up front (Windows) and would hold every host-loaded original twice: here only the
-        block being packed is held twice, as on Linux."""
         global _PINNED_MEMORY_AVAILABLE
         bufs = []
         for k, b in enumerate(self.blocks):
@@ -2388,7 +2382,6 @@ class BlockSwap:
             self._chunks.append(buf)
             bufs.append(buf)
             self._publish_packed(k)
-        # Pin whole blocks only, in block order, as the single arena does.
         budget = _pin_budget()
         if not _host_swaps():
             budget += sum(buf.numel() for buf in bufs)
