@@ -6710,6 +6710,35 @@ def _speculation_lookahead(speculative_config):
     return k if k >= 0 else None
 
 
+# Most sequences the KV-sized rule picks; the memory table above it (up to 256 on 80 GB+) still wins when larger.
+_KV_SIZED_MAX_NUM_SEQS_CEILING = 128
+# The estimate ran 3.9% over vLLM's profiled cache on an L4 (52,736 vs 50,752 tokens): keep a margin under it.
+_KV_SIZED_MAX_NUM_SEQS_MARGIN = 0.95
+
+
+def _kv_sized_max_num_seqs(table_max_num_seqs, kv_max_num_seqs, config):
+    """max_num_seqs from the memory table, raised to the full-length sequences the KV cache holds.
+
+    The table keys on KV gigabytes only, so a short max_seq_length leaves most of the cache idle: 7.5 GB of
+    Qwen3-4B KV holds 49 sequences of 1024 tokens but the table runs 32, and a 64-row GRPO generate call then
+    decodes in two waves. With a 5% margin under the estimate every admitted sequence fits at max_seq_length, so
+    the rule does not over-commit the cache (vLLM would preempt and recompute, not run out of memory). Only for caches that grow per token on every attention layer: sliding-window and linear-attention layers
+    size their cache differently, so those models keep the table. UNSLOTH_VLLM_KV_SIZED_MAX_NUM_SEQS=0 turns it off."""
+    table_max_num_seqs = max(int(table_max_num_seqs), 1)
+    if os.environ.get("UNSLOTH_VLLM_KV_SIZED_MAX_NUM_SEQS", "1").strip().lower() in ("0", "false", "no", "off"):
+        return table_max_num_seqs
+    try:
+        kv_max_num_seqs = int(kv_max_num_seqs)
+        full, sliding = _kv_cache_elements_per_token(config)
+        layer_types = list(getattr(config, "layer_types", None) or [])
+    except Exception:
+        return table_max_num_seqs
+    if sliding or full <= 0 or any(t != "full_attention" for t in layer_types):
+        return table_max_num_seqs
+    kv_max_num_seqs = int(kv_max_num_seqs * _KV_SIZED_MAX_NUM_SEQS_MARGIN)
+    return max(table_max_num_seqs, min(kv_max_num_seqs, _KV_SIZED_MAX_NUM_SEQS_CEILING))
+
+
 def _fit_max_num_seqs_to_speculation(max_num_seqs, max_num_batched_tokens, speculative_config):
     # vLLM with LoRA and speculation refuses max_num_batched_tokens < max_num_seqs * (k + 1) (EngineArgs.create_engine_config).
     k = _speculation_lookahead(speculative_config)
@@ -8007,6 +8036,8 @@ def load_vllm(
         | 16384         | 16384              | 8            | 11.21s         | 8.89GiB       | 1.20GiB    | 0.13GiB           | 7.56GiB |
         | 32768         | 32768              | 8            | 11.27s         | 10.07GiB      | 2.38GiB    | 0.13GiB           | 7.56GiB |
         """
+        # Full-length sequences the estimated KV cache holds (KV tokens / max_seq_length), from the estimate above.
+        kv_max_num_seqs = approx_max_num_seqs
         approx_max_num_seqs = max_num_seqs # vLLM default is 256
         max_num_batched_tokens = 2048 # vLLM default
         if   memory_left_for_kv_cache_gb <=  2: max_num_batched_tokens, approx_max_num_seqs = 2048, 8   # - 8
@@ -8023,6 +8054,8 @@ def load_vllm(
         # 256 is the signature default, so only another value is an explicit request (as for vision).
         explicit_max_num_seqs = max_num_seqs not in (None, 256)
         if explicit_max_num_seqs: approx_max_num_seqs = max(int(max_num_seqs), 1)
+        elif not is_vision_model:
+            approx_max_num_seqs = _kv_sized_max_num_seqs(approx_max_num_seqs, kv_max_num_seqs, mem_config)
 
         if requested_max_num_batched_tokens is not None:
             max_num_batched_tokens = max(int(requested_max_num_batched_tokens), 1)
