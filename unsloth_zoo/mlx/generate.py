@@ -3966,7 +3966,7 @@ def _terminal_vlm_batch_supported(batch_cls) -> bool:
 
 def _is_terminal_vlm_batch(generator, batch) -> bool:
     if (batch is None or not _terminal_vlm_batch_supported(type(batch))
-            or getattr(batch, "is_speculative", False) or getattr(generator, "apc_manager", None) is not None
+            or getattr(batch, "is_speculative", False) or getattr(generator, "apc", None) is not None
             or getattr(batch, "_unsloth_retiring", None)):
         return False
     uids = getattr(batch, "uids", ())
