@@ -14,8 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Side-stream offload copies (UNSLOTH_GC_MAX_INFLIGHT_COPIES > 0) must read a checkpoint input as it was at its
-pack, like the compute-stream copy does, even when the caller writes its storage right after the pack."""
+"""Side-stream offload copies (UNSLOTH_GC_MAX_INFLIGHT_COPIES > 0) read a checkpoint input as of its pack, even if the caller writes it after."""
 import contextlib
 
 import pytest
@@ -67,8 +66,7 @@ def _offloader(G, inflight, snapshot = None):
     pending = []
 
     class LateSideStreamOffloader(G.NonReentrantActivationOffloader):
-        # CPU tensors play the device (seams of test_gc_offload_lifecycle); the host copy is deferred to the
-        # moment a stream waits on its event, the worst case of an asynchronous side-stream copy.
+        # CPU tensors play the device (seams of test_gc_offload_lifecycle).
         def _on_host(self, x): return x.numel() == 0
         def _streamable(self, x): return True
         def _new_stream(self, device_index): return _Stream()
@@ -128,7 +126,6 @@ def test_side_stream_copy_matches_compute_stream_copy(G, write_after_pack):
 
 
 def test_without_snapshot_a_late_side_copy_reads_the_write(G):
-    # Documents the hazard the snapshot closes: unpatched, the deferred copy saw the 10x input.
     base = _grads(_offloader(G, inflight = 0), True)
     racy = _grads(_offloader(G, inflight = 2, snapshot = False), True)
     assert not torch.equal(base[1], racy[1])
@@ -154,7 +151,7 @@ def test_cuda_side_stream_copy_with_busy_copy_engine(G, monkeypatch):
         for i, w in enumerate(W):
             jam.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(jam):
-                big_host.copy_(big, non_blocking = True)  # occupies the copy engine ahead of the offload copy
+                big_host.copy_(big, non_blocking = True)
             with off.hooks():
                 out = ckpt.checkpoint(lambda a, b: a + torch.tanh(a @ b), h, w, use_reentrant = False)
             if i:
@@ -170,7 +167,6 @@ def test_cuda_side_stream_copy_with_busy_copy_engine(G, monkeypatch):
 
 
 def test_fresh_source_is_not_snapshot(G):
-    # fp8 codes are a tensor only the record holds: no caller can write them, so they are copied as is.
     off = _offloader(G, inflight = 2)
     seen = []
     off._host_copy = lambda x, non_blocking = True: seen.append(x) or torch.empty_like(x)

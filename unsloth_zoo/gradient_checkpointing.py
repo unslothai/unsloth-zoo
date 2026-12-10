@@ -3007,8 +3007,7 @@ class NonReentrantActivationOffloader:
     pass
 
     def _to_pinned(self, record, x, nbytes, fresh = False):
-        """Non_blocking D2H into a pinned block already reserved; False (released) if pinning failed. fresh: x is
-        a tensor only this record holds (fp8 codes), so no caller can write it and the snapshot is skipped."""
+        """Non_blocking D2H into a pinned block; False (released) if pinning failed. fresh: x is held only by this record."""
         device_index = x.device.index
         if self.max_inflight == 0:
             try:
@@ -3029,15 +3028,13 @@ class NonReentrantActivationOffloader:
         self._retire(inflight, compute, self.max_inflight - 1)
         side = self._stream(self.d2h_streams, device_index)
         if self.snapshot and not fresh:
-            # The side-stream copy runs whenever the copy engine gets to it, while the compute stream goes on: a
-            # write the caller makes to x's storage after this pack (a reused residual buffer) would reach the host
-            # copy. Snapshot x on the compute stream, in stream order like the compute-stream copy. The clone reads
-            # x on `compute`, so x's block (maybe from another stream) must not be reused before it.
+            # The side-stream copy may run after the caller reuses x's storage: snapshot x on the compute stream, in
+            # stream order. The clone reads x on `compute`, so x's block must not be reused before it.
             self._record_stream(x, compute)
             try:
                 x = x.clone()
             except BaseException:
-                # A device OOM here is the caller's to handle; only the pinned reservation is ours to return.
+                # An OOM here is the caller's to handle; we only return the pinned reservation.
                 _release_pinned(nbytes)
                 raise
         side.wait_stream(compute)
