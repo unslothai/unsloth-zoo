@@ -1147,7 +1147,7 @@ def _run_in_subprocess(func, seconds, args, kwargs, *, start_method="spawn", kil
             except Exception:
                 pass
 
-    generated = any(_is_generated_code(v) for v in (*args, *(kwargs or {}).values()))
+    generated = any(_is_generated_code(v) for v in (func, *args, *(kwargs or {}).values()))
     proc = ctx.Process(target=_child, args=(child_conn, func, args, kwargs))
     proc.daemon = False
     proc.start()
