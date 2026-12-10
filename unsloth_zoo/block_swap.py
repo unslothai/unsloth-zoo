@@ -472,10 +472,14 @@ def _check_host_fit(sizes, on_host = 0, slack = 0):
             f"At most {fit} layers would fit; raise UNSLOTH_OFFLOAD_HOST_LIMIT, lower offload_layers, "
             "or enable the disk tier."
         )
+    headroom = (
+        f" (including {_SMALL_HOST_HEADROOM / 2**30:.1f} GiB for what training adds after the load)"
+        if _SMALL_HOST_MIN_BYTES <= total < _SMALL_HOST_MAX_BYTES else ""
+    )
     raise ValueError(
         asked + f"only {max(avail, 0) / 2**30:.1f} GiB is available after keeping "
-        f"{_host_reserve(total) / 2**30:.1f} GiB free for the system. At most {fit} layers would fit; "
-        "lower offload_layers or free host RAM."
+        f"{_host_reserve(total) / 2**30:.1f} GiB free for the system{headroom}. At most {fit} layers would fit; "
+        "lower offload_layers, use offload_layers = \"auto\", or free host RAM."
     )
 
 
