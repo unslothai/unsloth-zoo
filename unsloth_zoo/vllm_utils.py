@@ -6722,7 +6722,8 @@ def _kv_sized_max_num_seqs(table_max_num_seqs, kv_max_num_seqs, config):
     The table keys on KV gigabytes only, so a short max_seq_length leaves most of the cache idle: 7.5 GB of
     Qwen3-4B KV holds 49 sequences of 1024 tokens but the table runs 32, and a 64-row GRPO generate call then
     decodes in two waves. With a 5% margin under the estimate every admitted sequence fits at max_seq_length, so
-    the rule does not over-commit the cache (vLLM would preempt and recompute, not run out of memory). Only for caches that grow per token on every attention layer: sliding-window and linear-attention layers
+    the rule does not over-commit the cache (vLLM would preempt and recompute, not run out of memory).
+    Only for caches that grow per token on every attention layer: sliding-window and linear-attention layers
     size their cache differently, so those models keep the table. UNSLOTH_VLLM_KV_SIZED_MAX_NUM_SEQS=0 turns it off."""
     table_max_num_seqs = max(int(table_max_num_seqs), 1)
     if os.environ.get("UNSLOTH_VLLM_KV_SIZED_MAX_NUM_SEQS", "1").strip().lower() in ("0", "false", "no", "off"):
@@ -6756,11 +6757,13 @@ def _table_cudagraph_capture_size(table_max_num_seqs):
     return min(2 * max(int(table_max_num_seqs), 1), 512)
 
 
-def _cudagraph_capture_pinned(compilation_config, table_max_num_seqs):
-    """True when compilation_config caps CUDA graph capture at the table's size (or captures none)."""
+def _cudagraph_capture_pinned(compilation_config, table_max_num_seqs, enforce_eager = False):
+    """True when compilation_config caps CUDA graph capture at the table's size (or enforce_eager captures none)."""
+    if enforce_eager:
+        return True
     if compilation_config is None or isinstance(compilation_config, int):
-        # 0 / 1 / 2: no CUDA graphs. 3 means building the CompilationConfig failed and vLLM's default applies.
-        return compilation_config is not None and compilation_config < 3
+        # An int sets only the compile mode: vLLM V1 still captures FULL_DECODE_ONLY graphs over its default range.
+        return False
     size = getattr(compilation_config, "max_cudagraph_capture_size", None)
     return size is not None and int(size) <= _table_cudagraph_capture_size(table_max_num_seqs)
 
@@ -8124,7 +8127,8 @@ def load_vllm(
 
         # Everything above sized from the table value; only max_num_seqs itself is raised to what the KV cache holds.
         table_max_num_seqs = approx_max_num_seqs
-        if not explicit_max_num_seqs and not is_vision_model:
+        # Speculation sizes its own decode graphs from max_num_seqs x (k + 1), which a table-sized pin would cut.
+        if not explicit_max_num_seqs and not is_vision_model and user_speculative_config is None:
             approx_max_num_seqs = min(
                 _kv_sized_max_num_seqs(approx_max_num_seqs, kv_max_num_seqs, mem_config),
                 max(int(max_num_batched_tokens), table_max_num_seqs),
@@ -8289,7 +8293,8 @@ def load_vllm(
         pass
 
         # The KV-sized max_num_seqs only stands when the CUDA graph capture range is pinned to the table's.
-        if approx_max_num_seqs > table_max_num_seqs and not _cudagraph_capture_pinned(compilation_config, table_max_num_seqs):
+        if approx_max_num_seqs > table_max_num_seqs and not _cudagraph_capture_pinned(
+            compilation_config, table_max_num_seqs, enforce_eager):
             approx_max_num_seqs = table_max_num_seqs
         engine_args = dict(
             model                  = model_name,

@@ -121,7 +121,12 @@ def test_cudagraph_capture_pinned():
     assert not vllm_utils._cudagraph_capture_pinned(default, 32)
     assert not vllm_utils._cudagraph_capture_pinned(3, 32)   # CompilationConfig build failed: vLLM default range
     assert not vllm_utils._cudagraph_capture_pinned(None, 32)
-    assert vllm_utils._cudagraph_capture_pinned(2, 32)       # no CUDA graphs captured at all
+    # An int only sets the compile mode; vLLM V1 still captures FULL_DECODE_ONLY graphs at 2 x max_num_seqs.
+    for mode in (0, 1, 2):
+        assert not vllm_utils._cudagraph_capture_pinned(mode, 32)
+    # enforce_eager captures no graphs, so nothing widens.
+    assert vllm_utils._cudagraph_capture_pinned(2, 32, enforce_eager = True)
+    assert vllm_utils._cudagraph_capture_pinned(wide, 32, enforce_eager = True)
 
 
 def test_load_vllm_wiring():
@@ -133,13 +138,13 @@ def test_load_vllm_wiring():
     r = src.index("table_max_num_seqs = approx_max_num_seqs")
     assert j < t < src.index("approx_max_num_seqs = int(approx_max_num_seqs * conservativeness)") < r
     block = src[r:r + 500]
-    assert "if not explicit_max_num_seqs and not is_vision_model:" in block
+    assert "if not explicit_max_num_seqs and not is_vision_model and user_speculative_config is None:" in block
     assert "_kv_sized_max_num_seqs(approx_max_num_seqs, kv_max_num_seqs, mem_config)" in block
     # Graph capture pinned to the table's range, else the raise is dropped before the engine is built.
     assert 'compile_flags["max_cudagraph_capture_size"] = _table_cudagraph_capture_size(table_max_num_seqs)' in src
     e = src.index("engine_args = dict(\n            model                  = model_name,")
     guard = src[e - 400:e]
-    assert "_cudagraph_capture_pinned(compilation_config, table_max_num_seqs)" in guard
+    assert "compilation_config, table_max_num_seqs, enforce_eager)" in guard
     assert "approx_max_num_seqs = table_max_num_seqs" in guard
 
 
