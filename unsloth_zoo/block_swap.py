@@ -2342,7 +2342,7 @@ class BlockSwap:
     def promote_disk_to_vram(self, budgets, reversible = False):
         """Serve raw disk-tier layers from spare card memory (`budgets`: card -> bytes it may give); encoded ones keep
         the disk tier's decoders. Returns (layers, bytes) moved. `reversible`: for generation, demote_vram_promotions
-        puts them back on disk (only layers whose disk bytes stay: read in place, or a spill already written)."""
+        puts them back on disk (a disk-tier layer's bytes are written before it joins the tier, and stay)."""
         tier = getattr(self, "_disk_tier", None)
         if tier is None or not budgets:
             return 0, 0
@@ -2361,8 +2361,7 @@ class BlockSwap:
         tier.drain()
         disk = [k for k, b in enumerate(self.blocks)
                 if getattr(b, "disk", None) is not None and len(b.sizes) == 1 and not b.disk_state
-                and not b.compressed() and card(next(iter(b.sizes))).type == "cuda"
-                and not (reversible and isinstance(self._to_spill, set) and k in self._to_spill)]
+                and not b.compressed() and card(next(iter(b.sizes))).type == "cuda"]
         if not disk:
             return 0, 0
         moved, nbytes = 0, 0
