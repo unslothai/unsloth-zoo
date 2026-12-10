@@ -36,6 +36,9 @@ __all__ = [
     "generate_sliding_window_mask",
     "generate_sliding_window_mask_with_padding",
     "generate_decoding_sliding_window_mask_with_padding",
+
+    "generate_causal_mask_with_valid_tokens",
+    "generate_sliding_window_mask_with_valid_tokens",
 ]
 
 import os
@@ -274,6 +277,24 @@ try:
         sliding_window.__name__ = sliding_window.__doc__ = f"sliding_window_with_left_padding_{window_size}"
         return sliding_window
 
+    def generate_causal_mask_with_valid_tokens(valid):
+        """Causal mask from a (bsz, seq) bool mask: left or right padding, gaps and empty rows. Padded queries attend
+        to nothing, so their output is 0, as on the packed flash path."""
+        assert type(valid) is torch.Tensor and valid.dim() == 2 and valid.dtype == torch.bool
+        def causal_mask(batch_idx, head_idx, q_idx, kv_idx):
+            return valid[batch_idx, q_idx] & valid[batch_idx, kv_idx] & (q_idx >= kv_idx)
+        causal_mask.__name__ = causal_mask.__doc__ = "causal_mask_with_valid_tokens"
+        return causal_mask
+
+    def generate_sliding_window_mask_with_valid_tokens(window_size: int, valid):
+        """generate_causal_mask_with_valid_tokens plus q_idx - kv_idx < window_size on positions."""
+        assert type(valid) is torch.Tensor and valid.dim() == 2 and valid.dtype == torch.bool
+        def sliding_window(batch_idx, head_idx, q_idx, kv_idx):
+            keep = valid[batch_idx, q_idx] & valid[batch_idx, kv_idx]
+            return keep & (q_idx >= kv_idx) & (q_idx - kv_idx < window_size)
+        sliding_window.__name__ = sliding_window.__doc__ = f"sliding_window_with_valid_tokens_{window_size}"
+        return sliding_window
+
     def generate_decoding_sliding_window_mask_with_padding(window_size: int, padding_start_idx = None):
         """SWA decoding ignores padding_start_idx: with KV size equal to the window, a start like 3406 would mask every
         key; padded tokens are always 0, so the generic SWA is returned."""
@@ -423,6 +444,8 @@ except:
     clear_block_mask_cache = None
     FLEX_LSE_KWARGS = {"return_lse": True}
     flex_output_and_lse = None
+    generate_causal_mask_with_valid_tokens = None
+    generate_sliding_window_mask_with_valid_tokens = None
 pass
 
 

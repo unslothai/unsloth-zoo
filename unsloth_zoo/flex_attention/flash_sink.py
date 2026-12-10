@@ -60,8 +60,12 @@ _HAS_WINDOW = _flash_ops_have_window()
 
 def _flash_attention_built():
     # SDPA's flash gate first checks the build (USE_FLASH_ATTENTION); without it the native op throws (e.g. MSVC wheels).
+    probe = getattr(torch.backends.cuda, "is_flash_attention_available", None)
+    if probe is None:
+        # torch < 2.5 has no build probe: Linux CUDA wheels build FlashAttention, Windows wheels may not.
+        return os.name != "nt"
     try:
-        return bool(torch.backends.cuda.is_flash_attention_available())
+        return bool(probe())
     except Exception:
         return False
 
@@ -179,9 +183,32 @@ def flash_sink_attention_available(q, head_dim, dropout = 0.0):
 _MASK_CACHE = [None, -1, -1, None]
 
 
+# Stream ids without building torch.cuda.Stream objects (about 10 us per call through the public API).
+_CURRENT_STREAM = getattr(torch._C, "_cuda_getCurrentStream", None)
+_DEFAULT_STREAM = getattr(torch._C, "_cuda_getDefaultStream", None)
+
+
+def _off_default_stream(device):
+    # CUDA graph capture always runs on a side stream, and torch.cuda.graph / make_graphed_callables warm up on one.
+    if device.type != "cuda":
+        return False
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    try:
+        return _CURRENT_STREAM(index)[0] != _DEFAULT_STREAM(index)[0]
+    except Exception:
+        return torch.cuda.current_stream(index) != torch.cuda.default_stream(index)
+
+
 @torch.compiler.disable
-def _padding_layout(attention_mask, q_len):
-    """Returns None (no padding), False (stay on flex: gaps or empty rows), or (keep, cu_seqlens, max_seqlen) for the packed path."""
+def _padding_layout(attention_mask, q_len, device = None):
+    """Returns None (no padding), False (stay on flex: gaps, empty rows, side stream), or (keep, cu_seqlens, max_seqlen)
+    for the packed path."""
+    # The packed layout is read on the host from the mask's values, so a captured graph would replay it stale after the
+    # mask changes (and could keep cached buffers this cache later frees): on a side stream keep flex, which reads the
+    # mask on device. Side streams, not only an active capture, so the warm-up compiles the same flex path the capture
+    # replays. Checked here, in eager, because Dynamo has no capture query: it holds under an enclosing torch.compile.
+    if device is not None and _off_default_stream(device):
+        return False
     # Inference tensors have no version counter; layouts built under inference_mode cannot be saved for backward.
     cacheable = not attention_mask.is_inference() and not torch.is_inference_mode_enabled()
     if cacheable:
@@ -232,12 +259,7 @@ def flash_attention_with_sink_or_none(self_attn, query, key, value, attention_ma
         if not isinstance(attention_mask, torch.Tensor):
             _count(FLASH_SINK_STATS, "fallback")
             return None
-        # The packed layout is read on the host from the mask's values, so a captured CUDA graph would replay a stale
-        # one after the mask changes: keep flex, which reads the mask on device. (Under torch.compile the eager
-        # _padding_layout runs outside the captured segments.)
-        if not torch.compiler.is_compiling() and query.is_cuda and torch.cuda.is_current_stream_capturing():
-            return None
-        layout = _padding_layout(attention_mask, q_len)
+        layout = _padding_layout(attention_mask, q_len, query.device)
         if layout is False:
             _count(FLASH_SINK_STATS, "fallback")
             return None

@@ -49,6 +49,9 @@ from .utils import (
     generate_sliding_window_mask,
     generate_sliding_window_mask_with_padding,
     generate_decoding_sliding_window_mask_with_padding,
+
+    generate_causal_mask_with_valid_tokens,
+    generate_sliding_window_mask_with_valid_tokens,
 )
 
 try:
@@ -191,12 +194,21 @@ def flex_attention_with_sink(
             not is_training and (not has_flex_cache or qlen_Q != 1)
         ):
             assert attention_mask.dim() == 2, f"Unsloth: Attention_mask has dim = {attention_mask.dim()}"
-            # Left padding; int64 since argmax rejects bool masks (TRL PPO).
-            padding_start_idx = attention_mask.to(torch.int64).argmax(1).to(query.device)
-            mask_mod = \
-                generate_sliding_window_mask_with_padding(sliding_window, padding_start_idx) \
-                if type(sliding_window) is int and sliding_window != 0 else \
-                generate_causal_mask_with_padding(padding_start_idx)
+            if is_training and attention_mask.shape[-1] == qlen_KV == qlen_Q:
+                # Training reads the mask itself, not just its first valid index: right padding, gaps and empty rows
+                # are exact, and the mask stays a device input (CUDA graph replay sees a changed mask).
+                valid = attention_mask.to(device = query.device, dtype = torch.bool)
+                mask_mod = \
+                    generate_sliding_window_mask_with_valid_tokens(sliding_window, valid) \
+                    if type(sliding_window) is int and sliding_window != 0 else \
+                    generate_causal_mask_with_valid_tokens(valid)
+            else:
+                # Left padding (generation); int64 since argmax rejects bool masks (TRL PPO).
+                padding_start_idx = attention_mask.to(torch.int64).argmax(1).to(query.device)
+                mask_mod = \
+                    generate_sliding_window_mask_with_padding(sliding_window, padding_start_idx) \
+                    if type(sliding_window) is int and sliding_window != 0 else \
+                    generate_causal_mask_with_padding(padding_start_idx)
             if is_training:
                 if has_flex_cache:
                     del self_attn._flex_attention_cache
