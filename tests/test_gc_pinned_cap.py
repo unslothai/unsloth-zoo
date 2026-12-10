@@ -547,3 +547,15 @@ def test_counted_tight_host_frees_idle_cached_blocks_for_a_new_size(monkeypatch,
     for block in step: unpin(gc_module, fake, 3 * MIB, block)
     assert fake.held() == 12 * MIB
     assert pin(gc_module, fake, 6 * MIB) and fake.held() == 6 * MIB
+
+
+def test_counted_tight_host_never_trial_pins_a_block_that_does_not_fit(monkeypatch, gc_module, counted):
+    # Two cached 32 MiB blocks cannot serve a 64 MiB request, and a fresh 64 MiB pin would not fit: no probe pin.
+    monkeypatch.delenv("LOCAL_WORLD_SIZE", raising = False)
+    host = _fake_host(monkeypatch, total_gib = 12, available_gib = 2)
+    fake = counted("pinned_max_round_threshold_mb:1")
+    step = [pin(gc_module, fake, 32 * MIB) for _ in range(2)]
+    for block in step: unpin(gc_module, fake, 32 * MIB, block)
+    host.available = (1 << 30) + 48 * MIB
+    assert pin(gc_module, fake, 64 * MIB) is None
+    assert fake.peak == 64 * MIB and fake.held() == 0

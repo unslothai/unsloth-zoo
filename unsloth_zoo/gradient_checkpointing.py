@@ -484,7 +484,8 @@ def _trim_idle_pinned(block, counted = False):
     every request, so a block torch's cache can hand back keeps the cache (else every step would re-pin)."""
     if not _host_tight(block): return
     if counted and (_host_allocator_free_bytes() or 0) >= block:
-        _host_cache_reuses_block(block)  # flushes the cache itself when no cached block fits
+        # The probe pins a fresh block when none is cached: only where one fits (else the caller flushes).
+        if _block_fits_host_ram(block): _host_cache_reuses_block(block)
         return
     _empty_host_cache()
 
