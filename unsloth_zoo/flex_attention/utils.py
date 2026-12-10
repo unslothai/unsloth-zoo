@@ -157,8 +157,17 @@ try:
     _BLOCK_MASK_CACHE = {}
     _BLOCK_MASK_CACHE_SIZE = 32
 
+    # Block masks a CUDA graph captured: a replay reads their buffers, so the cache's shape eviction must not free them.
+    _CAPTURED_BLOCK_MASKS = []
+
     def clear_block_mask_cache():
         _BLOCK_MASK_CACHE.clear()
+
+    def _pin_if_capturing(block_mask, dev):
+        if dev.type == "cuda" and not torch.compiler.is_compiling() and torch.cuda.is_current_stream_capturing():
+            if not any(m is block_mask for m in _CAPTURED_BLOCK_MASKS):
+                _CAPTURED_BLOCK_MASKS.append(block_mask)
+        return block_mask
 
     def reused_compiled_create_block_mask(mask_mod, bsz, head, M, N, device = "cuda"):
         """compiled_create_block_mask cached for stateless mask_mods. UNSLOTH_FLEX_MASK_REUSE=0 disables"""
@@ -179,7 +188,7 @@ try:
                 _BLOCK_MASK_CACHE.pop(next(iter(_BLOCK_MASK_CACHE)))
             block_mask = compiled_create_block_mask(mask_mod, bsz, head, M, N, device = dev)
             _BLOCK_MASK_CACHE[key] = block_mask
-        return block_mask
+        return _pin_if_capturing(block_mask, dev)
 
     def causal_mask(batch_idx, head_idx, q_idx, kv_idx):
         """Causal mask for Flex Attention"""
@@ -279,10 +288,9 @@ try:
 
     def _pad_valid_to_blocks(valid):
         # torch 2.5 evaluates mask_mod at block-rounded q / kv positions: pad with False so those reads stay in bounds.
-        extra = -valid.shape[1] % FLEX_ATTENTION_BLOCK_SIZE
-        if extra == 0:
-            return valid
-        return torch.cat([valid, valid.new_zeros(valid.shape[0], extra)], dim = 1)
+        # Always a new tensor, also at whole-block lengths: no length branch for torch.compile to guard on, and a mask
+        # made under inference_mode becomes a normal tensor that FlexAttention can save for backward.
+        return torch.nn.functional.pad(valid, (0, -valid.shape[1] % FLEX_ATTENTION_BLOCK_SIZE))
 
     def generate_causal_mask_with_valid_tokens(valid):
         """Causal mask from a (bsz, seq) bool mask: left or right padding, gaps and empty rows. Padded queries attend

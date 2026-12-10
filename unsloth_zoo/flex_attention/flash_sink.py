@@ -62,8 +62,8 @@ def _flash_attention_built():
     # SDPA's flash gate first checks the build (USE_FLASH_ATTENTION); without it the native op throws (e.g. MSVC wheels).
     probe = getattr(torch.backends.cuda, "is_flash_attention_available", None)
     if probe is None:
-        # torch < 2.5 has no build probe: Linux CUDA wheels build FlashAttention, Windows wheels may not.
-        return os.name != "nt"
+        # torch < 2.5 has no build probe: None defers to SDPA's own flash gate on the first CUDA query.
+        return None
     try:
         return bool(probe())
     except Exception:
@@ -72,6 +72,36 @@ def _flash_attention_built():
 
 # Build properties: computed once at import, so the gate stays a constant under torch.compile.
 _FLASH_BUILT = _flash_attention_built()
+# torch < 2.5 only: per device, whether SDPA's flash gate accepts a plain causal fp16 call. It is False when the build
+# lacks FlashAttention (any OS) and on GPUs that release's kernel does not support.
+_FLASH_RUNS_ON = {}
+
+
+def _sdpa_flash_gate(device):
+    q = torch.zeros(1, 1, 8, 64, device = device, dtype = torch.float16)
+    try:
+        params = torch.backends.cuda.SDPAParams(q, q, q, None, 0.0, True)
+    except TypeError:
+        params = torch.backends.cuda.SDPAParams(q, q, q, None, 0.0, True, False)
+    enabled = torch.backends.cuda.flash_sdp_enabled()
+    torch.backends.cuda.enable_flash_sdp(True)
+    try:
+        return bool(torch.backends.cuda.can_use_flash_attention(params, False))
+    finally:
+        torch.backends.cuda.enable_flash_sdp(enabled)
+
+
+@torch.compiler.disable
+def _flash_runs_on(device):
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    ok = _FLASH_RUNS_ON.get(index)
+    if ok is None:
+        try:
+            ok = _sdpa_flash_gate(torch.device("cuda", index))
+        except Exception:
+            ok = False
+        _FLASH_RUNS_ON[index] = ok
+    return ok
 # hip may be unset on a +rocm tagged build.
 _IS_ROCM = is_rocm_torch(torch)
 # torch < 2.7 pads varlen lse to (B, H, max_seqlen): padded batches stay on flex.
@@ -167,7 +197,9 @@ def flash_sink_attention_available(q, head_dim, dropout = 0.0):
     mode = _env_mode()
     if mode in ("0", "off", "false", "no"):
         return False
-    if not _HAS_WINDOW or not _FLASH_BUILT or _IS_ROCM or not q.is_cuda:
+    if not _HAS_WINDOW or _FLASH_BUILT is False or _IS_ROCM or not q.is_cuda:
+        return False
+    if _FLASH_BUILT is None and not _flash_runs_on(q.device):
         return False
     if q.dtype not in (torch.float16, torch.bfloat16) or dropout:
         return False
