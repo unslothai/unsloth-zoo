@@ -17,7 +17,6 @@
 """UNSLOTH_GRPO_ROLLOUT_RS_NORMALIZE=retained: token-mean losses divide by the tokens rollout_rs keeps
 (per row for grpo / sapo, per micro-batch for bnpo, over the generation batch and every process for
 cispo / dapo / vespo). The default keeps every completion token in the normaliser, unchanged."""
-import math
 import os
 import socket
 import sys
@@ -227,7 +226,6 @@ def test_two_ranks_two_micro_batches_match_unsplit_retained_mean(tmp_path, case,
         assert torch.isfinite(row).all()
         if loss_type != "grpo":
             assert row[-1].item() == kept.item()  # the all-reduced retained count
-        losses = row[:2]
         grads = row[2:2 + 2 * n_rows * n_cols].reshape(2, n_rows, n_cols)
         for m in range(2):
             # DDP averages each parameter gradient over the processes: d(objective) / d(new) = grad / world.
