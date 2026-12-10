@@ -14,8 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Keep-last snapshots hand backward the input as packed: its layout, its own bytes when packed again, its stream order,
-and the FP8 eligibility of the input itself."""
 import pytest
 import torch
 import torch.utils.checkpoint as ckpt
@@ -76,7 +74,6 @@ def test_imports_own_tree(G):
 
 @pytest.mark.parametrize("view", ["gapped", "transposed"])
 def test_kept_snapshot_keeps_the_input_layout(G, view):
-    # Recompute must see the strides forward saw: a function may branch on them.
     def run(snapshot):
         off = _offloader(G, snapshot = snapshot)
         base = torch.arange(1., 17.)
@@ -111,8 +108,7 @@ def test_fp8_eligibility_follows_the_packed_input(G):
 
 
 def test_a_repacked_shared_input_reads_its_own_pack(G):
-    # x is packed, copied to the host by a later pack, then packed again and written (.data) before backward: the
-    # second record must read its pack, as the compute-stream copy does, not the caller's tensor.
+    # Packed, evicted, packed again, then .data written: the second record reads its own pack.
     def run(stream_mode):
         off = _offloader(G, stream_mode = stream_mode)
         x = torch.arange(1., 5.).requires_grad_()
@@ -128,7 +124,6 @@ def test_a_repacked_shared_input_reads_its_own_pack(G):
 
 
 def test_keep_last_follows_the_sharing_contract(G, monkeypatch):
-    # A tensor packed again at the same version shares the earlier copy, on both paths; sharing off copies each pack.
     def run(stream_mode):
         off = _offloader(G, stream_mode = stream_mode, keep_last = 2)
         x = torch.arange(1., 5.).requires_grad_()

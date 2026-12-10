@@ -2793,8 +2793,8 @@ pass
 
 
 def _gapped_layout(x):
-    """(shape, stride, span) of a view that skips elements (x[::2], a column slice), whose copy comes out dense.
-    None when a copy keeps the layout (contiguous, or dense in another order), False when elements overlap."""
+    """(shape, stride, span) of a view skipping elements, whose clone() comes out dense; None if clone() keeps the
+    layout, False if elements overlap."""
     if x.is_contiguous() or x.numel() == 0:
         return None
     span, dense = 1, True
@@ -3218,7 +3218,7 @@ class NonReentrantActivationOffloader:
             self.stats["kept"] += 1
             self._evict_keep_last(order, record.index)
         else:
-            # Keep-last without room for a snapshot: an in-order copy, which needs none (not a second clone).
+            # Snapshot OOM: copy in stream order instead of cloning again.
             kept = self.stream_mode and self.keep_last > 0
             self._to_host(record, x, in_order = kept)
             if kept:
@@ -3227,8 +3227,7 @@ class NonReentrantActivationOffloader:
     pass
 
     def _snapshot_kept(self, record, x, order):
-        """Keep-last reads x at backward: snapshot it now (.data writes skip the version counter). False if no room.
-        One snapshot per bytes within the keep-last window; a gapped view's is dense and rebuilt at unpack."""
+        """Keep-last reads x at backward: snapshot it now (.data writes skip the version counter). False if no room."""
         layout = _gapped_layout(x)
         if layout is False:
             return True  # overlapping view: no copy keeps its layout, keep x
@@ -3257,7 +3256,7 @@ class NonReentrantActivationOffloader:
     pass
 
     def _after_snapshot(self, record):
-        """Order the current stream after the snapshot's clone when they differ; returns the current stream."""
+        """Order the current stream after the snapshot's clone."""
         stream = self._current_stream(record.device.index)
         if record.snap_stream is not None and stream is not None and stream != record.snap_stream:
             stream.wait_stream(record.snap_stream)
