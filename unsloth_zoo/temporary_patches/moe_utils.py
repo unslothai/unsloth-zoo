@@ -694,14 +694,8 @@ _GROUPED_MM_FP16_OP = _register_grouped_mm_fp16_op()
 # table (moe_grouped_fp16._generic_family) with 32-row limits until timed. sm75 has no Triton MMA, so only LoRA
 # GEMMs go there (one launch instead of one per expert); a LoRA limit counts rows at rank 16, a wider rank r as r / 16.
 # sm75 LoRA up to 128 rows/expert: -17%/step on OLMoE-1B-7B QLoRA r16 (1024 tokens, T4); 256 a tie (+1.5%).
-# "mid": under 64 experts with per-expert GEMMs below _TRITON_GROUPED_MM_LARGE_EXPERT (gpt-oss, Qwen1.5-MoE, granite);
-# "few" keeps the larger ones (Mixtral, Phi-3.5-MoE, Llama 4). Per call, Triton over the per-expert loop (which also
-# syncs on the offsets) at 768-4096 rows/expert: A100 0.73-0.98x on gpt-oss-20b, 0.57-0.92x on Qwen1.5-MoE, 0.37-0.85x
-# on granite; L4 at 64-2048 rows 0.88-1.03x on gpt-oss-20b, 0.75-0.99x on Qwen1.5-MoE, 0.35-0.93x on granite; RTX
-# PRO 6000 (sm120) at 512-1024 rows 0.72-1.00x on gpt-oss-20b, 0.65-0.95x on Qwen1.5-MoE, 0.20-0.70x on granite, a tie
-# at 2048 and 1.02-1.08x at 4096 on gpt-oss-20b, hence 1024. Mixtral and Phi-3.5-MoE tie on A100 above 512 rows and
-# lose on L4 and sm120 (up to 1.2x), so "few" keeps 512 / 32 / 256. sm86 and sm121 are not remeasured: "mid" equals
-# their "few".
+# Mid: Triton vs the per-expert loop, timed on A100, L4 and sm120 (gpt-oss-20b, Qwen1.5-MoE, granite).
+# Few: Mixtral and Phi-3.5-MoE tie on A100 above 512 rows, lose on L4 and sm120. sm86/sm121 unmeasured (mid = few).
 _TRITON_GROUPED_MM_AUTO_ROWS = {
     (8, 0):  {"lora": -1, "many": 2048, "mid": 4096, "few": 512, "dw": 128, "dw_few": 128},
     (12, 0): {"lora": -1, "many": 2048, "mid": 1024, "few": 256, "dw": 256, "dw_few": 64},
@@ -710,8 +704,6 @@ _TRITON_GROUPED_MM_AUTO_ROWS = {
     (8, 6):  {"lora": -1, "many": 32,   "mid": 32,   "few": 32,  "dw": 0,   "dw_few": 0},
     (7, 5):  {"lora": 128, "many": 0,   "mid": 0,    "few": 0,   "dw": 0,   "dw_few": 0},
 }
-# K * N of one expert's GEMM at or above which an under-64-expert GEMM is "few" rather than "mid": gpt-oss (2880 x
-# 5760, 16.6M) and Qwen1.5-MoE are below; Phi-3.5-MoE down (6400 x 4096, 26.2M) and Mixtral are above.
 _TRITON_GROUPED_MM_LARGE_EXPERT = 24 << 20
 # ROCm, keyed by the gcnArch capability torch reports. There torch._grouped_mm is a per-expert mm loop, and on gfx1151
 # ROCm 7.13 / 7.14 it fails the training-shaped probe, so the LoRA GEMMs ran as about 3.8k per-expert mm per step.

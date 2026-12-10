@@ -160,16 +160,16 @@ def test_gate_kind():
     assert MU._triton_grouped_mm_kind(16, 1536, 128) == "lora"     # LoRA B
     assert MU._triton_grouped_mm_kind(2048, 1536, 128) == "many"   # Qwen3 gate_up
     assert MU._triton_grouped_mm_kind(2048, 1536, 64) == "many"
-    assert MU._triton_grouped_mm_kind(4096, 28672, 8) == "few"     # Mixtral gate_up
-    assert MU._triton_grouped_mm_kind(5120, 16384, 16) == "few"    # Llama 4 Scout gate_up
-    assert MU._triton_grouped_mm_kind(14336, 4096, 8) == "few"     # Mixtral down
-    assert MU._triton_grouped_mm_kind(4096, 12800, 16) == "few"    # Phi-3.5-MoE gate_up
-    assert MU._triton_grouped_mm_kind(6400, 4096, 16) == "few"     # Phi-3.5-MoE down
+    assert MU._triton_grouped_mm_kind(4096, 28672, 8) == "few"
+    assert MU._triton_grouped_mm_kind(5120, 16384, 16) == "few"
+    assert MU._triton_grouped_mm_kind(14336, 4096, 8) == "few"
+    assert MU._triton_grouped_mm_kind(4096, 12800, 16) == "few"
+    assert MU._triton_grouped_mm_kind(6400, 4096, 16) == "few"
     assert MU._triton_grouped_mm_kind(4096, 6144, 32) == "few"     # exactly 24 << 20
     assert MU._triton_grouped_mm_kind(4096, 6143, 32) == "mid"
-    assert MU._triton_grouped_mm_kind(1536, 1024, 40) == "mid"     # granite gate_up
-    assert MU._triton_grouped_mm_kind(2880, 5760, 32) == "mid"     # gpt-oss gate_up
-    assert MU._triton_grouped_mm_kind(2048, 2816, 60) == "mid"     # Qwen1.5-MoE gate_up
+    assert MU._triton_grouped_mm_kind(1536, 1024, 40) == "mid"
+    assert MU._triton_grouped_mm_kind(2880, 5760, 32) == "mid"
+    assert MU._triton_grouped_mm_kind(2048, 2816, 60) == "mid"
     assert MU._triton_grouped_mm_kind(64, 2048, 128) == "many"     # LoRA r=64: base limits
 
 
@@ -237,12 +237,12 @@ def test_gate_rows_threshold_and_operands(monkeypatch):
         pytest.skip("no custom_op / Triton")
     index = torch.cuda.current_device()
     _mock_cap((8, 0), index)
-    E, K, N = 4, 40, 48                                          # "mid" (< 64 experts, both dims > 32, small)
+    E, K, N = 4, 40, 48                                          # "mid": min(K, N) > 32 (not LoRA), E < 64 (not many)
     w = torch.empty(E, N, K, device = "cuda", dtype = torch.bfloat16).transpose(-2, -1)
     at = lambda m, dtype = torch.bfloat16, weight = w: MU._triton_grouped_mm_wanted(
         torch.empty(m, weight.shape[1], device = "cuda", dtype = dtype), weight)
     assert at(4096 * E) and not at(4096 * E + 1)
-    # "few": K * N at 24 << 20; an expanded stack (stride 0) keeps the probe small, the gate reads shapes only.
+    # stride-0 expand: one 6144 x 4096 slice backs all E experts.
     big = torch.empty(1, 6144, 4096, device = "cuda", dtype = torch.bfloat16).expand(E, 6144, 4096).transpose(-2, -1)
     assert at(512 * E, weight = big) and not at(512 * E + 1, weight = big)
     many = torch.empty(64, 40, 48, device = "cuda", dtype = torch.bfloat16)
@@ -250,8 +250,8 @@ def test_gate_rows_threshold_and_operands(monkeypatch):
     lora = torch.empty(E, 40, 16, device = "cuda", dtype = torch.bfloat16)
     assert at(100000 * E, weight = lora)                          # LoRA class: no row limit
     _mock_cap((8, 9), index)
-    assert at(2048 * E) and not at(2048 * E + 1)                 # "mid"
-    assert at(32 * E, weight = big) and not at(32 * E + 1, weight = big)   # "few"
+    assert at(2048 * E) and not at(2048 * E + 1)
+    assert at(32 * E, weight = big) and not at(32 * E + 1, weight = big)
     assert at(1024 * 64, weight = many) and not at(1024 * 64 + 1, weight = many)
     assert at(100000 * E, weight = lora)
     _mock_cap((8, 6), index)                                      # unmeasured: sm89's former 32-row limits
