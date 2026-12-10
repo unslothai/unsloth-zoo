@@ -315,3 +315,82 @@ def test_remove_drops_reversible_promotion_snapshots(monkeypatch):
     assert sw.__dict__.get("_vram_demotable")
     sw.remove()
     assert "_vram_demotable" not in sw.__dict__ and sw.demote_vram_promotions() == (0, 0)
+
+
+def _ram_swap(base, monkeypatch):
+    # Raw host RAM swap of 11 layers, nothing on disk.
+    monkeypatch.setenv("UNSLOTH_BLOCK_SWAP_COMPRESS", "0")
+    monkeypatch.setenv("UNSLOTH_OFFLOAD_DISK", "0")
+    layers = copy.deepcopy(base)
+    sw = BlockSwap(layers, 11, prefetch_depth = 2, placement = "spread")
+    assert not any(b.disk is not None or b.compressed() or b.in_vram() for b in sw.blocks)
+    return layers, sw
+
+
+@_gpu
+@pytest.mark.parametrize("reentrant", [False, True])
+def test_spare_vram_takes_host_ram_layers_bitwise(monkeypatch, reentrant):
+    base = _stack()
+    want = _frozen(base)
+    ref, _ = _train(copy.deepcopy(base), _NoSwap(), reentrant = reentrant)
+    layers, sw = _ram_swap(base, monkeypatch)
+    per = _per(base)
+    ram_before = sw.ram_bytes()
+    moved, nbytes = sw.promote_host_to_vram({"cuda": 4 * per + per // 2})
+    assert (moved, nbytes) == (4, 4 * per)
+    assert sum(b.in_vram() for b in sw.blocks) == 4 and sw.ram_bytes() == ram_before - 4 * per
+    # Fetches of the promoted layers read the card copy: no host pointer left in them.
+    for b in sw.blocks:
+        if b.in_vram():
+            assert all(t.device.type == "cuda" for t in b.host_buf.values())
+            assert all(h.device.type == "cuda" for h in b.host)
+    got, _ = _train(layers, sw, reentrant = reentrant)
+    _equal(ref, got)
+    _check_readback(base, layers, sw, want)
+
+
+@_gpu
+def test_host_to_vram_budget_kill_switch_and_disk_layers(monkeypatch):
+    base = _stack()
+    layers, sw = _ram_swap(base, monkeypatch)
+    assert sw.promote_host_to_vram({}) == (0, 0)
+    assert sw.promote_host_to_vram({"cuda": _per(base) - 1}) == (0, 0)
+    monkeypatch.setenv("UNSLOTH_OFFLOAD_HOST_TO_VRAM", "0")
+    assert sw.promote_host_to_vram({"cuda": 100 * _per(base)}) == (0, 0)
+    monkeypatch.delenv("UNSLOTH_OFFLOAD_HOST_TO_VRAM")
+    assert sw.promote_host_to_vram({"cuda": 100 * _per(base)})[0] == 11
+    # Promoting twice moves nothing more.
+    assert sw.promote_host_to_vram({"cuda": 100 * _per(base)}) == (0, 0)
+    sw.remove()
+    # Disk-tier layers are promote_disk_to_vram's: only the 5 RAM layers move here.
+    monkeypatch.delenv("UNSLOTH_OFFLOAD_DISK")
+    layers2, sw2 = _disk_swap(base, monkeypatch)
+    assert sw2.promote_host_to_vram({"cuda": 100 * _per(base)})[0] == 5
+    assert sum(b.disk is not None for b in sw2.blocks) == 6
+    sw2.remove()
+
+
+@_gpu
+def test_host_and_reversible_disk_promotions_compose(monkeypatch):
+    """A host RAM promotion and generate's reversible disk promotion share one budget only through the memory each
+    allocates: neither moves the other's layers, and the demotion before training returns exactly the disk layers it
+    promoted while the host RAM layers stay on the card."""
+    base = _stack()
+    ref, _ = _train(copy.deepcopy(base), _NoSwap())
+    layers, sw = _disk_swap(base, monkeypatch)
+    per = _per(base)
+    assert sw.promote_host_to_vram({"cuda": 2 * per + per // 2}) == (2, 2 * per)
+    assert sw.promote_disk_to_vram({"cuda": 3 * per + per // 2}, reversible = True) == (3, 3 * per)
+    # Neither call takes the other's layers again.
+    assert sw.promote_host_to_vram({"cuda": 100 * per})[0] == 3
+    assert sum(b.in_vram() for b in sw.blocks) == 8 and sw.stats()["disk_layers"] == 3
+    torch.cuda.synchronize()
+    held = torch.cuda.memory_allocated()
+    assert sw.demote_vram_promotions() == (3, 3 * per)
+    torch.cuda.synchronize()
+    assert held - torch.cuda.memory_allocated() >= 3 * per
+    assert sw.stats()["disk_layers"] == 6 and sum(b.in_vram() for b in sw.blocks) == 5
+    assert all(b.disk is None for b in sw.blocks if b.in_vram())
+    got, _ = _train(layers, sw)
+    _equal(ref, got)
+    sw.remove()
