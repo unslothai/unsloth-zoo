@@ -5206,10 +5206,11 @@ def repack_target(model):
                 batch.flush()
         finally:
             served_widths.reset(served)
-            # mlx-vlm's one-row decode caches its projections' stock arrays concatenated on the first.
+            # mlx-vlm's one-row decode and zoo's fused decode linears cache their projections' stock arrays concatenated on the first.
             for language in languages:
                 for _, module in language.named_modules():
                     dict.pop(module, ONE_ROW_CACHE, None)
+                    module.__dict__.pop(inference._FUSED_LINEARS_CACHE, None)
 
 
 def _served_widths(model):

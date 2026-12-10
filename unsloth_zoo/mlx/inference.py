@@ -10301,6 +10301,7 @@ _PREP_QK_CONTRACT = {
     },
 }
 _PREP_QK_VERDICTS = {}
+_FUSED_LINEARS_CACHE = "_unsloth_fused_decode_linears"
 _FUSED_LINEARS_VERDICTS = {}
 
 
@@ -10346,7 +10347,7 @@ def _fused_decode_linears(linears, x, native_fn = None):
 
     def run_fused():
         cache_key = tuple((id(linear.weight), id(linear.scales), id(linear.biases)) for linear in linears)
-        cached = first.__dict__.get("_unsloth_fused_decode_linears")
+        cached = first.__dict__.get(_FUSED_LINEARS_CACHE)
         if cached is None or cached[0] != cache_key:
             weights = mx.concatenate([linear.weight for linear in linears], axis = 0)
             scales = mx.concatenate([linear.scales for linear in linears], axis = 0)
@@ -10357,7 +10358,7 @@ def _fused_decode_linears(linears, x, native_fn = None):
                 splits.append(offset)
             mx.eval(weights, scales, biases)  # an allocation failure lands here, where the stock projections take over
             cached = (cache_key, weights, scales, biases, splits)
-            first.__dict__["_unsloth_fused_decode_linears"] = cached
+            first.__dict__[_FUSED_LINEARS_CACHE] = cached
         _, weights, scales, biases, splits = cached
         output = mx.quantized_matmul(
             x, weights, scales = scales, biases = biases, transpose = True,
