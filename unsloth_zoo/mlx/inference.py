@@ -858,22 +858,37 @@ _DECODE_STEP_SOURCE = """
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // mx.fast.rms_norm without a weight (rms_single_row), then the scalar head scale.
+    // Q/K head norm: L2 norm (qwen4_exp) or mx.fast.rms_norm without a weight, then the scalar head scale.
     if (sg < 2) {
         threadgroup T* x = sg == 0 ? qs : ks;
-        T scale = sg == 0 ? q_scale[0] : k_scale[0];
-        float thread_x[4];
-        float acc = 0;
-        for (int i = 0; i < 4; i++) {
-            thread_x[i] = x[lane * 4 + i];
-            acc += thread_x[i] * thread_x[i];
-        }
-        acc = simd_sum(acc);
-        acc = simd_sum(lane == 0 ? acc : 0.0f);
-        float inv = metal::precise::rsqrt(acc / Dk + qk_eps[0]);
-        for (int i = 0; i < 4; i++) {
-            T normed = static_cast<T>(1) * static_cast<T>(thread_x[i] * inv);
-            x[lane * 4 + i] = Multiply()(scale, normed);
+        if (QK_L2) {
+            T vals[4];
+            T total = static_cast<T>(0);
+            for (int i = 0; i < 4; i++) {
+                vals[i] = x[lane * 4 + i];
+                total = Add()(Square()(vals[i]), total);
+            }
+            total = simd_sum(total);
+            T inv = Rsqrt()(Add()(total, static_cast<T>(qk_eps[0])));
+            for (int i = 0; i < 4; i++) {
+                T normed = Multiply()(vals[i], inv);
+                x[lane * 4 + i] = sg == 0 ? Multiply()(normed, q_scale[0]) : normed;
+            }
+        } else {
+            T scale = sg == 0 ? q_scale[0] : k_scale[0];
+            float thread_x[4];
+            float acc = 0;
+            for (int i = 0; i < 4; i++) {
+                thread_x[i] = x[lane * 4 + i];
+                acc += thread_x[i] * thread_x[i];
+            }
+            acc = simd_sum(acc);
+            acc = simd_sum(lane == 0 ? acc : 0.0f);
+            float inv = metal::precise::rsqrt(acc / Dk + qk_eps[0]);
+            for (int i = 0; i < 4; i++) {
+                T normed = static_cast<T>(1) * static_cast<T>(thread_x[i] * inv);
+                x[lane * 4 + i] = Multiply()(scale, normed);
+            }
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -931,8 +946,8 @@ _DECODE_STEP_SOURCE = """
     for (uint d = tid; d < Dv; d += NT) {
         T normed = norm_weight[d] * static_cast<T>(static_cast<float>(ys[d]) * inv_norm[0]);
         float zf = static_cast<float>(z[n * Dv + d]);
-        float silu = Multiply()(zf, Sigmoid()(zf));
-        y[n * Dv + d] = static_cast<T>(Multiply()(silu, static_cast<float>(normed)));
+        float gate = SIGMOID_GATE ? Sigmoid()(zf) : Multiply()(zf, Sigmoid()(zf));
+        y[n * Dv + d] = static_cast<T>(Multiply()(gate, static_cast<float>(normed)));
     }
 """
 # Simdgroups per value head; each carries Dv / 16 state rows. Layers run one after another in a decode step, so
@@ -965,15 +980,19 @@ def _decode_step_scalars(head_dim, dtype, qk_eps, eps):
     return scalars
 
 
-def _decode_step(conv_state, qkv, weight, a, b, A_log, dt_bias, z, norm_weight, qk_eps, eps, state, key_heads):
+def _decode_step(conv_state, qkv, weight, a, b, A_log, dt_bias, z, norm_weight, qk_eps, eps, state, key_heads,
+                 l2 = False, sigmoid = False):
     B, value_heads, Dv, Dk = state.shape
     dtype = qkv.dtype
     q_scale, k_scale, qk_norm_eps, norm_eps = _decode_step_scalars(Dk, dtype, qk_eps, eps)
+    if l2:
+        q_scale = k_scale
     return _decode_step_kernel()(
         inputs = [conv_state, qkv, weight, a, b, A_log, dt_bias, z, norm_weight, q_scale, k_scale, qk_norm_eps,
                   norm_eps, state],
         template = [("T", dtype), ("PT", a.dtype if a.dtype == dt_bias.dtype else mx.float32), ("K", weight.shape[0]),
-                    ("Hk", key_heads), ("Hv", value_heads), ("Dk", Dk), ("Dv", Dv), ("TY", _DECODE_STEP_ROWS)],
+                    ("Hk", key_heads), ("Hv", value_heads), ("Dk", Dk), ("Dv", Dv), ("TY", _DECODE_STEP_ROWS),
+                    ("QK_L2", l2), ("SIGMOID_GATE", sigmoid)],
         grid = (32, _DECODE_STEP_ROWS, B * value_heads), threadgroup = (32, _DECODE_STEP_ROWS, 1),
         output_shapes = [(B, weight.shape[0], qkv.shape[-1]), (B, 1, value_heads, Dv), state.shape],
         output_dtypes = [dtype, dtype, state.dtype],
@@ -10185,19 +10204,43 @@ _VERIFY_GDN_VERDICTS = {}
 _VERIFY_GDN_FOLDS = {}
 
 
+class _GDNConvWindow:
+    # ArraysCache retains a slice of the concatenated inputs when a token prefix commits.
+    def __init__(self, prefix, current):
+        self.prefix, self.current = prefix, current
+        self.shape = (prefix.shape[0], prefix.shape[1] + current.shape[1], prefix.shape[2])
+        self.dtype = current.dtype
+
+    def __getitem__(self, indices):
+        batch, steps = indices
+        start, stop, _ = steps.indices(self.shape[1])
+        width = self.prefix.shape[1]
+        if start >= width:
+            return self.current[batch, start - width : stop - width]
+        if stop <= width:
+            return self.prefix[batch, start : stop]
+        return mx.concatenate([self.prefix[batch, start:], self.current[batch, : stop - width]], axis = 1)
+
+
 @functools.cache
-def _verify_gdn_kernel(fold = False):
+def _verify_gdn_kernel(fold = False, split = False):
     try:
         header = mx.metal.is_available() and nax._mlx_kernel_header("unary_ops.h")
         binary = header and nax._mlx_kernel_header("binary_ops.h")
+        source = _VERIFY_GDN_FOLD_SOURCE if fold else _VERIFY_GDN_SOURCE
+        if split:
+            address = "conv_input[(row * (K - 1 + L) + t + tap) * C + c]"
+            assert source.count(address) == 1
+            source = source.replace(address, "(t + tap < K - 1 ? prefix[(row * (K - 1) + t + tap) * C + c]"
+                                             " : conv_input[(row * L + t + tap - (K - 1)) * C + c])")
         return binary and mx.fast.metal_kernel(
-            name = "unsloth_gated_delta_verify_block" + "_folded" * fold,
-            input_names = ["conv_input", "conv_weight", "a", "b", "A_log", "dt_bias", "z", "norm_weight", "q_scale",
+            name = "unsloth_gated_delta_verify_block" + "_folded" * fold + "_split" * split,
+            input_names = ["conv_input", *(["prefix"] if split else []), "conv_weight", "a", "b", "A_log", "dt_bias", "z", "norm_weight", "q_scale",
                            "k_scale", "qk_eps", "norm_eps", "state_in", "length",
                            *(("pending_k", "pending_v", "pending_a", "pending_b", "retained", "pending_length") if fold else ())],
             output_names = ["y", "state_out", "q_out", "k_out", "v_out", *(("advanced",) if fold else ())],
             header = header + binary,
-            compile_options = {"math_mode": "safe"}, source = _VERIFY_GDN_FOLD_SOURCE if fold else _VERIFY_GDN_SOURCE,
+            compile_options = {"math_mode": "safe"}, source = source,
         ) or None
     except (AttributeError, TypeError):
         return None
@@ -10237,11 +10280,14 @@ def _verify_gdn_launch(conv_input, weight, a, b, A_log, dt_bias, z, norm_weight,
         kernel = _verify_gdn_tree_kernel(bool(pending), True)
         rows = _gdn_chain_path(L) if tree is None else (tree.depth, tree.path)
     else:
-        kernel = _verify_gdn_kernel(bool(pending)) if tree is None else _verify_gdn_tree_kernel(bool(pending))
+        kernel = (_verify_gdn_kernel(bool(pending), isinstance(conv_input, _GDNConvWindow))
+                  if tree is None else _verify_gdn_tree_kernel(bool(pending)))
         rows = () if tree is None else tree
     final_shape = [] if pathsum else [state.shape]
+    conv_operands = ((conv_input.current, conv_input.prefix) if isinstance(conv_input, _GDNConvWindow)
+                     else (conv_input,))
     outputs = kernel(
-        inputs = [conv_input, weight, a, b, A_log, dt_bias, z, norm_weight, q_scale, k_scale, qk_norm_eps, norm_eps,
+        inputs = [*conv_operands, weight, a, b, A_log, dt_bias, z, norm_weight, q_scale, k_scale, qk_norm_eps, norm_eps,
                   state, L, *rows, *pending],
         template = [("T", dtype), ("PT", a.dtype if a.dtype == dt_bias.dtype else mx.float32), ("K", weight.shape[1]),
                     ("LMAX", _VERIFY_GDN_MAX_ROWS), ("Hk", key_heads), ("Hv", value_heads), ("Dk", Dk), ("Dv", Dv),
@@ -10486,7 +10532,7 @@ def _verify_gdn_folded(key, folded, fused, entry):
     return reference
 
 
-def _verify_gdn(self, layer, inputs, cache, route, with_states, qk_eps, l2 = False):
+def _verify_gdn(self, layer, inputs, cache, route, with_states, qk_eps, l2 = False, split_window = False):
     """The verifier's `_gated_delta` for a block `_verify_gdn_fits` took, its convolution through gated norm fused
     once a first block matched the stock ops bit for bit; the commit replays the kernel's q/k/v like a taped block's.
     A block on a partly retained one's unevaluated replay starts from that block's entry state instead, once a first
@@ -10498,21 +10544,30 @@ def _verify_gdn(self, layer, inputs, cache, route, with_states, qk_eps, l2 = Fal
     conv_state = cache[0]
     if conv_state is None or conv_state.shape[0] != batch:
         conv_state = mx.zeros((batch, K - 1, layer.conv_dim), dtype = inputs.dtype)
-    conv_input = mx.concatenate([conv_state, mixed_qkv], axis = 1)
-    cache.update_window(0, conv_input, K - 1, lengths = cache.lengths)
-    dtype = conv_input.dtype
+    dtype = mixed_qkv.dtype
+    if conv_state.dtype != dtype:
+        dtype = mx.result_type(conv_state, mixed_qkv)
     tree = getattr(_VERIFY_STATE, "tree", None)
     sigmoid = getattr(layer.norm, "activation", None) == "sigmoid"
     fits = all(t.dtype == dtype for t in (z, a, b)) and a.shape == b.shape == (batch, length, layer.num_v_heads)
     pathsum = (_pathsum_rows(length) and K == 4 and _pathsum_head_layout(Hk, layer.num_v_heads)
                and layer.A_log.dtype == layer.dt_bias.dtype == dtype == inputs.dtype and not l2 and not sigmoid)
+    lengths = cache.lengths
+    channels = 2 * Hk * layer.head_k_dim + layer.num_v_heads * Dv
+    split = (split_window and batch == 1 and length >= K - 1 and tree is None and not pathsum
+             and lengths is None and conv_state.shape == (batch, K - 1, channels)
+             and mixed_qkv.shape == (batch, length, channels) and conv_state.dtype == mixed_qkv.dtype)
+    conv_input = (_GDNConvWindow(conv_state, mixed_qkv) if split
+                  else mx.concatenate([conv_state, mixed_qkv], axis=1))
+    cache.update_window(0, conv_input, K - 1, lengths = lengths)
     deferred_store = getattr(_VERIFY_STATE, "deferred", None)
     deferred = None if deferred_store is None else deferred_store.get(id(cache))
+    geometry = (length, Hk, layer.num_v_heads, K, dtype, a.dtype, b.dtype, layer.A_log.dtype, layer.dt_bias.dtype,
+                qk_eps, layer.norm.eps, split)
     if deferred is not None:
         _, _, d_replay, d_rows, _, _, d_path = deferred
         initial = cache.cache[1]
-        key = (length, Hk, layer.num_v_heads, K, dtype, a.dtype, b.dtype, layer.A_log.dtype, layer.dt_bias.dtype,
-               getattr(initial, "dtype", None), qk_eps, layer.norm.eps, l2, sigmoid)
+        key = (*geometry, getattr(initial, "dtype", None), l2, sigmoid)
         verdict = _VERIFY_GDN_VERDICTS.get(key)
         _, pending_k, pending_v, pending_a, pending_b, A_log, dt_bias, pending_entry = d_replay.args
         can_defer = (fits and verdict and _TAPE_VERDICTS.get(verdict)
@@ -10550,8 +10605,7 @@ def _verify_gdn(self, layer, inputs, cache, route, with_states, qk_eps, l2 = Fal
     initial = cache[1]
     pending = cache.__dict__.pop("_unsloth_pending", None)
     retained_path = cache.__dict__.pop("_unsloth_pending_path", None)
-    key = (length, Hk, layer.num_v_heads, K, dtype, a.dtype, b.dtype, layer.A_log.dtype, layer.dt_bias.dtype,
-           getattr(initial, "dtype", None), qk_eps, layer.norm.eps, l2, sigmoid)
+    key = (*geometry, getattr(initial, "dtype", None), l2, sigmoid)
     verdict = _VERIFY_GDN_VERDICTS.get(key)
     block = lambda state: (
         conv_input, layer.conv1d.weight.reshape(layer.conv_dim, K), a, b, layer.A_log, layer.dt_bias, z,
@@ -10587,7 +10641,7 @@ def _verify_gdn(self, layer, inputs, cache, route, with_states, qk_eps, l2 = Fal
     elif tree is not None:
         raise RuntimeError("a draft tree's block needs its width's fused verify block")
     else:
-        conv_output = nn.silu(layer.conv1d(conv_input))
+        conv_output = nn.silu(layer.conv1d(conv_input[:, :] if split else conv_input))
         q, k, v = [value.reshape(batch, length, heads, width) for value, heads, width in zip(
             mx.split(conv_output, [layer.key_dim, 2 * layer.key_dim], -1), [Hk, Hk, layer.num_v_heads],
             [layer.head_k_dim, layer.head_k_dim, Dv])]
@@ -10621,6 +10675,16 @@ def _verify_gdn(self, layer, inputs, cache, route, with_states, qk_eps, l2 = Fal
 
 _DECODE_GDN_VERDICTS = {}
 _DECODE_GDN_CONTRACT = {"mlx_vlm.models.cache": {"ArraysCache.update_window": "5580299b90d3a0b1"}}
+_GDN_WINDOW_METHODS = {
+    "update_window": "5580299b90d3a0b1",
+    "record_speculative_window": "5d1e2ca5ac5b2419",
+    "_select_speculative_window": "d12ec2f580643a63",
+    "commit_speculation": "a36c75395d84c19f",
+}
+_GDN_WINDOW_NAMES = frozenset(_GDN_WINDOW_METHODS)
+_GDN_WINDOW_CONTRACT = {"mlx_vlm.models.cache": {
+    f"ArraysCache.{name}": fingerprint for name, fingerprint in _GDN_WINDOW_METHODS.items()
+}}
 # The qwen4_exp forward body that submits each layer as it builds it, rebound to hold those submissions back.
 _STAGED_ROWS_CONTRACT = {"mlx_vlm.models.qwen4_exp.language": {"Qwen4ExpBatchInvariantForward._model": "5148d15462bdbae0"}}
 _STAGED_ROWS_OFF = []
@@ -10628,36 +10692,51 @@ _STAGED_ROWS_OFF = []
 
 def _decode_gdn(self, base, layer, inputs, mask, cache, qk_eps, l2):
     """The forward's `_gated_delta` for a one-row decode step `_decode_gdn_fits` took: its convolution through gated
-    norm on the fused block kernel, once the first step of its layout matched the native method's output and state
-    bit for bit. Writes the cache as the native method does."""
+    norm on the lean single-row decode kernel, once the first step of its layout matched the native method's window,
+    output and state bit for bit. Writes the cache as the native method does."""
     batch, K, Dv = inputs.shape[0], layer.conv_kernel_size, layer.head_v_dim
     sigmoid = getattr(layer.norm, "activation", None) == "sigmoid"
     key = (batch, layer.num_k_heads, layer.num_v_heads, K, inputs.dtype, layer.A_log.dtype, layer.dt_bias.dtype,
            qk_eps, layer.norm.eps, l2, sigmoid)
     verdict = _DECODE_GDN_VERDICTS.get(key)
-    if verdict is False:
+    if verdict is False or _decode_step_kernel() is None:
         return base._gated_delta(self, layer, inputs, mask, cache)
-    initial = cache[1]
+    conv_state, initial = cache[0], cache[1]
     mixed_qkv, z, b, a = self._linears((layer.in_proj_qkv, layer.in_proj_z, layer.in_proj_b, layer.in_proj_a), inputs)
-    conv_input = mx.concatenate([cache[0], mixed_qkv], axis = 1)
 
     def fused():
-        if not all(t.dtype == inputs.dtype for t in (z, a, b)):
+        if not all(t.dtype == inputs.dtype for t in (mixed_qkv, z, a, b)):
             return None
-        return _verify_gdn_block(
-            conv_input, layer.conv1d.weight.reshape(layer.conv_dim, K), a, b, layer.A_log, layer.dt_bias,
-            z.reshape(batch, 1, -1, Dv), layer.norm.weight, qk_eps, layer.norm.eps, initial, layer.num_k_heads,
-            l2 = l2, sigmoid = sigmoid)[:2]
+        raw_w = layer.conv1d.weight
+        cached = layer.__dict__.get("_unsloth_decode_gdn_weight")
+        if cached is None or cached[0] is not raw_w:
+            cached = (raw_w, mx.contiguous(raw_w.reshape(layer.conv_dim, K).T))
+            layer.__dict__["_unsloth_decode_gdn_weight"] = cached
+        return _decode_step(
+            conv_state, mixed_qkv, cached[1], a, b, layer.A_log, layer.dt_bias, z.reshape(batch, 1, -1, Dv),
+            layer.norm.weight, qk_eps, layer.norm.eps, initial, layer.num_k_heads, l2 = l2, sigmoid = sigmoid)
 
     if verdict is None:
-        output = base._gated_delta(self, layer, inputs, mask, cache)
+        raw_ref, owner = [], self
+
+        class _Tap:
+            def __getattr__(_, attr):
+                return getattr(owner, attr)
+
+            def _linear(_, linear, x):
+                if linear is layer.out_proj:
+                    raw_ref.append(x)
+                return owner._linear(linear, x)
+
+        output = base._gated_delta(_Tap(), layer, inputs, mask, cache)
         candidate = fused()
         _staged_ready()
         try:
-            verdict = _settled(candidate is not None and all(
+            window_ref = mx.concatenate([conv_state, mixed_qkv], axis = 1)
+            verdict = _settled(candidate is not None and len(raw_ref) == 1 and all(
                 x.dtype == y.dtype and x.shape == y.shape and mx.array_equal(x.view(mx.uint8), y.view(mx.uint8)).item()
-                for x, y in zip((self._linear(layer.out_proj, candidate[0].reshape(batch, 1, -1)), candidate[1]),
-                                (output, cache[1]))))
+                for x, y in zip((candidate[0], candidate[1].reshape(batch, 1, -1), candidate[2]),
+                                (window_ref, raw_ref[0], cache[1]))))
         except (RuntimeError, ValueError) as error:
             _unless_failed_buffer(error)
             return output  # inside a function transformation, which cannot evaluate; checked later
@@ -10669,8 +10748,8 @@ def _decode_gdn(self, base, layer, inputs, mask, cache, qk_eps, l2):
     served = fused()
     if served is None:
         return base._gated_delta(self, layer, inputs, mask, cache)
-    y, state = served
-    cache.update_window(0, conv_input, K - 1, lengths = cache.lengths)
+    window, y, state = served
+    cache.update_window(0, window, K - 1, lengths = cache.lengths)
     cache.update_recurrent(1, 1, lambda entry, steps: (y, state))
     if hasattr(cache, "advance"):
         cache.advance(1)
@@ -11725,8 +11804,248 @@ def _dense_simd_fits(layer, x):
     return None
 
 
+class _SameBinding:
+    """Compares by identity and holds its value, so an equal stand-in or a reused id never matches."""
+    __slots__ = ("value",)
+
+    def __init__(self, value):
+        self.value = value
+
+    def __eq__(self, other):
+        return type(other) is _SameBinding and other.value is self.value
+
+    def __hash__(self):
+        return id(self.value)
+
+
+def _global_reads(function):
+    """The globals `function` reads, which a copy made from its globals keeps."""
+    names = getattr(getattr(function, "__code__", None), "co_names", ())
+    return tuple((name, _SameBinding(function.__globals__.get(name))) for name in names)
+
+
+def _exact_verify_state_key(base, name):
+    family = SPECULATIVE_FAMILIES[name]
+    contracts = [
+        family.contract,
+        _VERIFY_TAPE_CONTRACT if family.entry == "verify" else _CACHE_TAPE_CONTRACT,
+        family.gdn_contract,
+        family.capabilities.get("verify_norm"),
+        family.capabilities.get("verify_ffn"),
+        family.capabilities.get("layer_taps"),
+        family.capabilities.get("attention"),
+        _QWEN4_FORWARD_CONTRACT,
+    ]
+    if family.entry == "__call__":
+        contracts.extend((_DECODE_GDN_CONTRACT, _STAGED_ROWS_CONTRACT))
+    if family.language == "mlx_vlm.models.qwen4_exp.language":
+        contracts.append(_GDN_WINDOW_CONTRACT)
+    if family.capabilities.get("verify_ffn") is not None:
+        contracts.extend((_CONV_SILU_CONTRACT, _NAX_QMM_CONTRACT))
+    verifier = sys.modules.get("mlx_vlm.models.quantized_verifier")
+    sv = sys.modules.get("mlx_vlm.models.qwen3_5.speculative_verifier")
+    forward = getattr(sv, "Qwen3_5BatchInvariantForward", None)
+    kernels = sys.modules.get("mlx_vlm.models.qwen3_5.gated_delta")
+    gated_delta = getattr(base, "_gated_delta", None)
+    model_body = getattr(base, "_model", None)
+    language = sys.modules.get(family.language)
+    state = [
+        os.environ.get("UNSLOTH_MLX_FUSED_GDN_VERIFY") != "0",
+        os.environ.get("UNSLOTH_MLX_STAGED_PLE_ROWS") != "0",
+        verifier,
+        _SameBinding(getattr(verifier, "_can_optimized_affine_linear", None)),
+        sv,
+        _SameBinding(forward),
+        _SameBinding(getattr(forward, "_layer", None)),
+        _SameBinding(getattr(forward, "_gated_delta", None)),
+        kernels,
+        _SameBinding(getattr(kernels, "gated_delta_update", None)),
+        _SameBinding(getattr(kernels, "gated_delta_update_with_states", None)),
+        _SameBinding(gated_delta),
+        _global_reads(gated_delta),
+        _SameBinding(getattr(base, "_normalize_gated_delta_qk", None)),
+        _SameBinding(model_body),
+        _global_reads(model_body),
+        getattr(base, "_ple", None) is not None,
+        language,
+        _SameBinding(getattr(language, "Qwen4ExpBatchInvariantForward", None)),
+    ]
+    if family.language == "mlx_vlm.models.qwen4_exp.language":
+        state.append(_resolve_dotted(sys.modules.get("mlx_vlm.models.cache"), "ArraysCache"))
+    seen = set()
+    for contract in contracts:
+        if not contract:
+            continue
+        for mod_name, names in contract.items():
+            mod = sys.modules.get(mod_name)
+            for path in names:
+                key = (mod_name, path)
+                if key in seen:
+                    continue
+                seen.add(key)
+                if mod is None:
+                    state.append(None)
+                    continue
+                owner, _, attr = path.rpartition(".")
+                holder = _resolve_dotted(mod, owner) if owner else mod
+                ns = _class_namespace(holder) if isinstance(holder, type) else getattr(holder, "__dict__", None)
+                raw = None if ns is None else ns.get(attr)
+                # A scope route is rebuilt on each entry, so key on the native it stands for.
+                target = raw if isinstance(raw, staticmethod) else _binding_target(ns, attr, getattr(holder, attr, None))
+                state.append((mod, _SameBinding(target)))
+    return tuple(state)
+
+
+_QSA_PENDING_MATERIALIZE_LIMIT = 1024
+
+
+class _PendingQSA(NamedTuple):
+    indexer: object
+    xs: list
+    positions: list
+    forward_linear: Callable
+    base_len: int
+    stream: object
+
+
+def _qsa_defer_eligible(indexer, x):
+    proj = indexer.index_qk_proj
+    key_start = indexer.n_heads * indexer.head_dim
+    key_width = indexer.kv_heads * indexer.head_dim
+    return (x.dtype in (mx.bfloat16, mx.float16)
+            and x.shape[-1] % 512 == 0 and key_start % 8 == 0 and key_width % 8 == 0
+            and isinstance(proj, nn.QuantizedLinear)
+            and (type(proj).__call__ is nn.QuantizedLinear.__call__ or type(proj).__call__ in _ONE_ROW_STOCK_CALLS)
+            and not proj.training and not proj.trainable_parameters()
+            and "bias" not in proj and "biases" in proj and proj.mode == "affine"
+            and proj.bits in (4, 8) and proj.group_size in (32, 64)
+            and proj.scales.dtype == x.dtype and proj.biases.dtype == x.dtype
+            and "_unsloth_lane_qmm" not in proj.__dict__ and indexer.kv_heads == 1
+            and proj.weight.shape[0] == key_start + key_width)
+
+
+@contextmanager
+def _on_stream(stream):
+    # mx.stream restores only the entering device's default stream, so a CPU reader would keep the GPU default replaced.
+    previous = mx.default_stream(stream.device)
+    try:
+        with mx.stream(stream):
+            yield
+    finally:
+        mx.set_default_stream(previous)
+
+
+def _flush_qsa_pending(cache):
+    pending = cache.__dict__.pop("_unsloth_qsa_pending", None)
+    base = getattr(type(cache), "_unsloth_deferred_qsa_native", None)
+    if base is not None:
+        cache.__class__ = base
+    if not pending:
+        return
+    indexer, xs, ps, forward_linear, base_len, stream = pending
+    # Project on the deferring decode step's stream, whichever stream reads the state.
+    with _on_stream(stream):
+        key_start = indexer.n_heads * indexer.head_dim
+        key_width = indexer.kv_heads * indexer.head_dim
+        proj = indexer.index_qk_proj
+        xcat = xs[0] if len(xs) == 1 else mx.concatenate(xs, axis = 1)
+        if _qsa_defer_eligible(indexer, xcat):
+            k_end = key_start + key_width
+            # Reshape to (-1, 1, D) so each row runs the same 1-row qmv kernel as eager decode for bitwise parity.
+            raw_keys = mx.quantized_matmul(
+                xcat.reshape(-1, 1, xcat.shape[-1]),
+                proj.weight[key_start:k_end][None],
+                proj.scales[key_start:k_end][None],
+                proj.biases[key_start:k_end][None],
+                transpose = True,
+                group_size = proj.group_size,
+                bits = proj.bits,
+                mode = proj.mode,
+            ).reshape(*xcat.shape[:2], key_width)
+        else:
+            raw_keys = mx.concatenate([forward_linear(proj, xi)[..., key_start:key_start + key_width] for xi in xs], axis = 1)
+        if len(ps) == 1:
+            pos = ps[0]
+        else:
+            max_ndim = max(p.ndim for p in ps)
+            if any(p.ndim != max_ndim for p in ps):
+                planes = next(p.shape[0] for p in ps if p.ndim == max_ndim)
+                ps = [mx.broadcast_to(p[None], (planes, *p.shape)) if p.ndim == 2 else p for p in ps]
+            pos = mx.concatenate(ps, axis = -1)
+        if "index_offset" in cache.__dict__:
+            cache.__dict__["index_offset"] = base_len
+        cache.update_indexer(raw_keys, pos)
+
+
 @functools.cache
-def _exact_verify_class(base, name, *cache_key):
+def _deferred_qsa_cache_class(base):
+    def _attr_prop(name):
+        def fget(self):
+            _flush_qsa_pending(self)
+            return getattr(self, name)
+
+        def fset(self, value):
+            _flush_qsa_pending(self)
+            setattr(self, name, value)
+
+        return property(fget, fset)
+
+    def _method(name):
+        def wrapped(self, *args, **kwargs):
+            _flush_qsa_pending(self)
+            return getattr(self, name)(*args, **kwargs)
+
+        return wrapped
+
+    def __copy__(self):
+        _flush_qsa_pending(self)
+        return copy.copy(self)
+
+    def __deepcopy__(self, memo):
+        _flush_qsa_pending(self)
+        return copy.deepcopy(self, memo)
+
+    ns = {
+        "_unsloth_deferred_qsa_native": base,
+        "index_keys": _attr_prop("index_keys"),
+        "index_position_ids": _attr_prop("index_position_ids"),
+        "__copy__": __copy__,
+        "__deepcopy__": __deepcopy__,
+    }
+    for name in ("update_indexer", "trim", "extract", "filter", "to_batch", "finalize",
+                 "prepare", "prefix_cache_restore", "clear_index_blocks"):
+        if hasattr(base, name):
+            ns[name] = _method(name)
+    if isinstance(getattr(base, "state", None), property):
+        def state_get(self):
+            _flush_qsa_pending(self)
+            return getattr(self, "state")
+
+        def state_set(self, value):
+            # Replacing cache state supersedes any unprojected dense-regime inputs.
+            self.__dict__.pop("_unsloth_qsa_pending", None)
+            self.__class__ = base
+            setattr(self, "state", value)
+
+        def materializer_state(self):
+            pending = self.__dict__.get("_unsloth_qsa_pending")
+            if pending is None or len(pending.xs) >= _QSA_PENDING_MATERIALIZE_LIMIT:
+                return self.state
+            # Swap to base so base.state bypasses the flushing index_* properties; safe on the generator thread between steps.
+            deferred = self.__class__
+            self.__class__ = base
+            try:
+                return self.state
+            finally:
+                self.__class__ = deferred
+
+        ns["state"] = property(state_get, state_set)
+        ns["_unsloth_materializer_state"] = materializer_state
+    return type(f"_DeferredQSA{base.__name__}", (base,), ns)
+
+
+@functools.cache
+def _build_exact_verify_class(base, name, *cache_key):
     family = SPECULATIVE_FAMILIES[name]
     entry = family.entry
     bindings = _resolved_bindings(family.contract)
@@ -11764,6 +12083,9 @@ def _exact_verify_class(base, name, *cache_key):
     # One-row steps only on a forward that also decodes (qwen4_exp); the tape contract pins the `_gated_delta` they mirror.
     decode_bindings = (_resolved_bindings(_DECODE_GDN_CONTRACT)
                        if fused_bindings is not None and entry == "__call__" and tape_bindings is not None else None)
+    split_window_bindings = (_resolved_bindings(_GDN_WINDOW_CONTRACT, report = False)
+                             if fused_bindings is not None and family.language == "mlx_vlm.models.qwen4_exp.language" else None)
+    arrays_cache = _resolve_dotted(sys.modules.get("mlx_vlm.models.cache"), "ArraysCache")
     # A forward reads its disk PLE rows after its prefix is built, so the build overlaps the previous step's GPU
     # work. Only after a step that ran no first-use check: a check evaluates arrays that would read the rows unfilled.
     staged_bindings = (_resolved_bindings(_STAGED_ROWS_CONTRACT)
@@ -11888,7 +12210,11 @@ def _exact_verify_class(base, name, *cache_key):
         if fused_bindings is not None and _verify_gdn_fits(layer, inputs, mask, cache) and _verify_bindings_intact(fused_bindings):
             qk_eps = qk_eps_of(layer)
             if qk_eps is not None:
-                return _verify_gdn(self, layer, inputs, cache, route, kernels.gated_delta_update_with_states, qk_eps, l2)
+                split_window = (split_window_bindings is not None and type(cache) is arrays_cache
+                                and _GDN_WINDOW_NAMES.isdisjoint(vars(cache))
+                                and _verify_bindings_intact(split_window_bindings))
+                return _verify_gdn(self, layer, inputs, cache, route, kernels.gated_delta_update_with_states,
+                                   qk_eps, l2, split_window)
         if (store := getattr(_VERIFY_STATE, "deferred", None)) is not None and id(cache) in store:
             _materialize_deferred(cache, store)
         if getattr(_VERIFY_STATE, "tree", None) is not None:
@@ -12105,6 +12431,40 @@ def _exact_verify_class(base, name, *cache_key):
         # mlx-vlm verifies a sparse-regime block wider than two rows as ordered pairs. Its own selection branch takes the
         # whole block, each row scored, selected and attended as its decode step (one geometry for any row count).
         indexer, length = attention.indexer, x.shape[1] if x.ndim == 3 else 0
+        cache_base = getattr(type(cache), "_unsloth_deferred_qsa_native", type(cache))
+        if (length == 1 and getattr(_VERIFY_STATE, "serving", False)
+                and cache_base in (language.QSAKVCache, language.QSAQuantizedKVCache, language.BatchQSAKVCache)
+                and not (isinstance(mask, str) and mask == "left_padded_decode")
+                and not indexer.training and _verify_bindings_intact(attention_bindings)
+                and _qsa_defer_eligible(indexer, x)
+                and _stock_linear_pinned(nn.QuantizedLinear.__call__)
+                and os.environ.get("UNSLOTH_MLX_DEFERRED_QSA_INDEXER", "1") != "0"):
+            pending = cache.__dict__.get("_unsloth_qsa_pending")
+            stream = mx.default_stream(mx.default_device())
+            if pending is not None and (pending.indexer is not indexer or pending.stream != stream):
+                _flush_qsa_pending(cache)
+                pending = None
+            if pending is None:
+                cur_k = cache.__dict__.get("index_keys")
+                base_len = (int(cache.__dict__["index_offset"]) if "index_offset" in cache.__dict__
+                            else (0 if cur_k is None else int(cur_k.shape[1])))
+                cur_len = base_len
+            else:
+                base_len, cur_len = pending.base_len, pending.base_len + len(pending.xs)
+            if (cur_len + 1) // indexer.compress_ratio <= indexer.block_topk:
+                pos = position_ids if position_ids is not None else indexer._default_position_ids(x.shape[0], cache.offset, 1)
+                if pending is None:
+                    cache.__dict__["_unsloth_qsa_pending"] = _PendingQSA(indexer, [x], [pos], self._linear, base_len, stream)
+                    cache.__class__ = _deferred_qsa_cache_class(cache_base)
+                else:
+                    pending.xs.append(x)
+                    pending.positions.append(pos)
+                # Advance index_offset eagerly for length queries; _flush_qsa_pending rewinds to base_len before update_indexer.
+                if "index_offset" in cache.__dict__:
+                    cache.__dict__["index_offset"] = cur_len + 1
+                return self._attention(attention, x, mask, cache, position_ids, None)
+        if "_unsloth_qsa_pending" in getattr(cache, "__dict__", ()):
+            _flush_qsa_pending(cache)
         past = getattr(cache, "index_offset", getattr(cache, "offset", 0))
         native = lambda c: base._qsa_attention(self, attention, x, c, position_ids, mask)
         # A single unquantized cache only: the twin below copies its own state, and a quantized one attends densely.
@@ -12156,6 +12516,15 @@ def _exact_verify_class(base, name, *cache_key):
 
     return _moe_verifier_class(type(f"_ScopedVerify{base.__name__}", (base,),
                 {**methods, "_attention": block_attention, "_qsa_attention": block_qsa_attention}))
+
+
+def _exact_verify_class(base, name, *cache_key):
+    return _build_exact_verify_class(base, name, *cache_key, *_exact_verify_state_key(base, name))
+
+
+_exact_verify_class.__wrapped__ = _build_exact_verify_class.__wrapped__
+_exact_verify_class.cache_info = _build_exact_verify_class.cache_info
+_exact_verify_class.cache_clear = _build_exact_verify_class.cache_clear
 
 
 @contextmanager
@@ -15483,6 +15852,11 @@ _PLE_LANGUAGE = "mlx_vlm.models.qwen4_exp.language"
 _PLE_LOOKUP_CONTRACT = {_PLE_LANGUAGE: {"ShardedEmbedding.__call__": "da51d8f347b76e88",
                                         # Each head's ids are its offset plus a remainder of its size.
                                         "Qwen4ExpNGramEmbedding.__call__": "9abc42a47687e91f"}}
+_PLE_LOOKUP_TRAINING_CONTRACT = {_PLE_LANGUAGE: {
+    **_PLE_LOOKUP_CONTRACT[_PLE_LANGUAGE],
+    "ShardedEmbedding.__call__": "c8c9453d1604423c",
+    "ShardedEmbedding.__call__._unsloth_native": _PLE_LOOKUP_CONTRACT[_PLE_LANGUAGE]["ShardedEmbedding.__call__"],
+}}
 _PLE_WINDOW = (31 - 4) // 3  # Metal's 31 buffer slots: three per shard, the ids and the three outputs
 _PLE_LOOKUP_LOCK = RLock()
 _PLE_LOOKUP_CLASSES = {}
@@ -15565,13 +15939,16 @@ def _ple_lookup(table, heads, indices):
 
 
 def _ple_lookup_class(base):
+    from .utils import mlx_training_patches_active
+
     if base not in _PLE_LOOKUP_CLASSES:
 
         def __call__(self, indices):
             heads, bindings, key = self.__dict__["_unsloth_ple_lookup"]
             verdict = _PLE_LOOKUP_VERDICTS.get(key)
             # The lookup is a Metal kernel; a CPU stream keeps the stock gather and leaves the verdict open.
-            if (verdict is False or not indices.size or indices.shape[-1] != len(heads) or mx.default_device() != mx.gpu
+            if (verdict is False or self.training or mlx_training_patches_active() or getattr(self, "fused", None) is not None
+                    or not indices.size or indices.shape[-1] != len(heads) or mx.default_device() != mx.gpu
                     or not _bindings_intact(bindings)):
                 return base.__call__(self, indices)
             if verdict:
@@ -15617,7 +15994,7 @@ def resident_ple_lookup(model, *, _modules = None):
                 if type(table) is not base:
                     continue
                 if bindings is None:
-                    bindings = _resolved_bindings(_PLE_LOOKUP_CONTRACT) or ()
+                    bindings = _first_resolved((_PLE_LOOKUP_CONTRACT, _PLE_LOOKUP_TRAINING_CONTRACT)) or ()
                 try:
                     plan = bindings and _ple_lookup_plan(ngram, table, bindings)
                 except Exception as error:  # a layout the plan cannot bind, such as row-strided shards
