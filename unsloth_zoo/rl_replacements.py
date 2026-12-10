@@ -1711,7 +1711,13 @@ def grpo_compute_loss(
                 rs_log_ratio = old - sampling_per_token_logps
             elif kwargs.get("rollout_logps_as_old", False) and old is not None:
                 rs_log_ratio = new.detach() - old
-        if rs_log_ratio is not None:
+        rs_fixed_keep = kwargs.get("rollout_rs_keep", None)
+        if rs_log_ratio is not None and rs_fixed_keep is not None:
+            # Apply the caller's keep mask, not a second threshold decision that float rounding can flip.
+            rs_keep = rs_fixed_keep.to(device = rs_log_ratio.device, dtype = torch.bool)
+            if importance_sampling_ratio is not None:
+                importance_sampling_ratio = torch.where(rs_keep, importance_sampling_ratio, 0.0)
+        elif rs_log_ratio is not None:
             rs_log_ratio = torch.clamp(torch.nan_to_num(rs_log_ratio * mask, nan = 0.0), min = -20.0, max = 20.0)
             rs_mask = mask.to(rs_log_ratio.dtype)
             rs_count = rs_mask.sum(dim=-1, keepdim=True).clamp(min=1.0)
@@ -3684,9 +3690,7 @@ RL_REPLACEMENTS["grpo_parse_rollout_rs_normalize"] = grpo_parse_rollout_rs_norma
 
 
 def _grpo_rollout_rs_loss_window(trainer, b, old, ltk):
-    """(loss mask, rollout logps) on grpo_accumulated_loss's left-packed text window, built by the loss's
-    own steps: prompt padding by pad id or by TRL's real-token mask (whichever layout the buffered logps
-    use), the pad == eos EOS rule, left packing, then the rollout logps and tool mask aligned onto it."""
+    """(loss mask, rollout logps, narrow) on grpo_accumulated_loss's left-packed text window. narrow is a device bool: some row pads its prompt more than pi_old's window holds. No host read."""
     lineup = "Unsloth: UNSLOTH_GRPO_ROLLOUT_RS_NORMALIZE=retained cannot line up the buffered old-policy logprobs with the completion mask."
     mask = b["completion_mask"]
     prompt_ids, prompt_mask, ids = b.get("prompt_ids", None), b.get("prompt_mask", None), b.get("completion_ids", None)
@@ -3714,10 +3718,7 @@ def _grpo_rollout_rs_loss_window(trainer, b, old, ltk):
         eos_rows = None
     # max_left_pad is the generation batch's, so a micro-batch slice can pad less than the window allows.
     max_left_pad = old.shape[1] - ltk
-    if max_left_pad < int(left_pad.max()):
-        if max_left_pad == 0:
-            return None  # pi_old in the completion layout (not Unsloth's packed scorer)
-        raise ValueError(lineup)
+    narrow = left_pad.max() > max_left_pad
     if real is None:
         packed = left_pack_padding(input_ids, pad_token_id)
     else:
@@ -3732,7 +3733,7 @@ def _grpo_rollout_rs_loss_window(trainer, b, old, ltk):
     loss_mask = align_completion_tool_mask(b.get("tool_mask", None), loss_mask)
     if getattr(trainer, "mask_truncated_completions", False):
         loss_mask = loss_mask * (mask.sum(dim = 1, keepdim = True) > 0).to(loss_mask.dtype)
-    return loss_mask, sampling
+    return loss_mask, sampling, narrow
 pass
 
 
@@ -3742,9 +3743,7 @@ def grpo_rollout_rs_retained_items(trainer, rollout_rs):
     num_items_in_batch of cispo / dapo / vespo once rejected tokens leave the normaliser.
 
     The keep mask is fixed by the buffered old-policy and rollout logprobs, so it is counted once per
-    generation batch (one all-reduce) and cached on the buffered micro-batches. Needs pi_old in the
-    buffer: with pi_old taken from the loss forward, or rollout logprobs as pi_old, the keep mask of a
-    later micro-batch is unknown before the first backward."""
+    generation batch and cached on the buffered micro-batches; the loss applies each one's keep mask (on its pi_old), so it scores exactly the counted tokens."""
     buffers = getattr(trainer, "_buffered_inputs", None)
     if not buffers or not all(isinstance(b, dict) for b in buffers):
         raise ValueError("Unsloth: UNSLOTH_GRPO_ROLLOUT_RS_NORMALIZE=retained with cispo / dapo / vespo needs the buffered generation batch.")
@@ -3752,6 +3751,7 @@ def grpo_rollout_rs_retained_items(trainer, rollout_rs):
     if cached is not None:
         return cached
     total = None
+    narrow = []
     for b in buffers:
         old = b.get("old_per_token_logps", None)
         sampling = b.get("sampling_per_token_logps", None)
@@ -3770,15 +3770,24 @@ def grpo_rollout_rs_retained_items(trainer, rollout_rs):
         if not is_vision and (old.shape[1] != ltk or b.get("prompt_ids", None) is not None):
             # Text path: the loss scores the left-packed window (pi_old's width); replay its mask there.
             window = _grpo_rollout_rs_loss_window(trainer, b, old, ltk)
+        tool_mask = b.get("tool_mask", None)
+        if tool_mask is not None:
+            mask = mask * tool_mask
         if window is not None:
-            mask, sampling = window
-        else:
-            tool_mask = b.get("tool_mask", None)
-            if tool_mask is not None:
-                mask = mask * tool_mask
-        keep = grpo_rollout_rs_keep(old - sampling, mask, rollout_rs)
-        count = (keep & mask.to(torch.bool)).sum().to(torch.float32)
+            window_mask, window_sampling, window_narrow = window
+            if old.shape[1] == ltk:
+                # No pad columns in pi_old: a padded prompt is then the completion layout, not the packed scorer, so TRL's mask.
+                mask = torch.where(window_narrow, mask.to(window_mask.dtype), window_mask)
+                sampling = torch.where(window_narrow, sampling, window_sampling)
+            else:
+                narrow.append(window_narrow)
+                mask, sampling = window_mask, window_sampling
+        keep = grpo_rollout_rs_keep(old - sampling, mask, rollout_rs) & mask.to(torch.bool)
+        old._unsloth_rollout_rs_keep = keep
+        count = keep.sum().to(torch.float32)
         total = count if total is None else total + count
+    if narrow and bool(torch.stack(narrow).any()):
+        raise ValueError("Unsloth: UNSLOTH_GRPO_ROLLOUT_RS_NORMALIZE=retained cannot line up the buffered old-policy logprobs with the completion mask.")
     if torch.distributed.is_available() and torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:
         torch.distributed.all_reduce(total, op = torch.distributed.ReduceOp.SUM)
     for b in buffers:
@@ -4881,6 +4890,7 @@ def grpo_accumulated_loss(
         kwargs["rollout_rs"] = _rollout_rs
     # Opt-in retained-token normaliser for rollout_rs (default: every completion token, as before).
     _rs_retained = False
+    _rs_fixed_keep = None
     # grpo_compute_loss rejects only with the vLLM IS correction on, or rollout logprobs as pi_old.
     if _rollout_rs is not None and (
         (kwargs["use_vllm"] and kwargs["vllm_importance_sampling_correction"]) or _rollout_logps_as_old
@@ -4896,6 +4906,9 @@ def grpo_accumulated_loss(
             # The generation batch's retained count over every process, in place of num_items_in_batch.
             from unsloth_zoo.rl_replacements import grpo_rollout_rs_retained_items as _grpo_rollout_rs_retained_items
             kwargs["num_items_in_batch"] = _grpo_rollout_rs_retained_items(trainer, _rollout_rs)
+            _rs_fixed_keep = getattr(old_logps, "_unsloth_rollout_rs_keep", None)
+            if _rs_fixed_keep is None:
+                raise ValueError("Unsloth: UNSLOTH_GRPO_ROLLOUT_RS_NORMALIZE=retained cannot find this micro-batch among the buffered generation batch.")
     _rollout_metrics_on = os.environ.get("UNSLOTH_GRPO_ROLLOUT_METRICS", "0") == "1"
 
     if not hasattr(trainer, '_autocast_dtype'):
@@ -6438,7 +6451,13 @@ def grpo_accumulated_loss(
             kwargs["rollout_logps_as_old"] = True
         # The rollout_rs keep mask grpo_compute_loss applies, for the IS metric weights and the entropy bonus.
         _rs_keep = None
-        if kwargs.get("rollout_rs", None) is not None and old_logps is not None and old_logps.shape == completion_mask.shape:
+        _rs_fixed_full = None
+        if _rs_fixed_keep is not None:
+            _rs_fixed_full = _rs_fixed_keep.to(completion_mask.device)
+            _rs_keep = _rs_fixed_full if _row_keep is None else _rs_fixed_full.index_select(0, _row_keep.to(completion_mask.device))
+            if _rs_keep.shape != completion_mask.shape:
+                raise ValueError("Unsloth: UNSLOTH_GRPO_ROLLOUT_RS_NORMALIZE=retained cannot line up the buffered old-policy logprobs with the completion mask.")
+        elif kwargs.get("rollout_rs", None) is not None and old_logps is not None and old_logps.shape == completion_mask.shape:
             _rs_log_ratio = None
             if _rollout_logps_as_old:
                 _rs_log_ratio = new_logprobs.detach() - old_logps
@@ -6447,6 +6466,9 @@ def grpo_accumulated_loss(
             if _rs_log_ratio is not None:
                 from unsloth_zoo.rl_replacements import grpo_rollout_rs_keep as _grpo_rollout_rs_keep
                 _rs_keep = _grpo_rollout_rs_keep(_rs_log_ratio, completion_mask, kwargs["rollout_rs"])
+        if _rs_retained and _rs_keep is not None:
+            # One keep decision for the loss, its retained normaliser, the IS metrics and the entropy bonus.
+            kwargs["rollout_rs_keep"] = _rs_keep
         _fused_done = False
         if _fused_items:
             from unsloth_zoo.rl_replacements import grpo_fused_policy_loss as _grpo_fused_policy_loss
@@ -6594,11 +6616,12 @@ def grpo_accumulated_loss(
         if _entropy_bonus_on and not _fused_done:
             # (the fused loss already carries the entropy bonus)
             _entropy_weights = _grpo_entropy_bonus_weights(
-                completion_mask, entropy_mask, _entropy_coef, kwargs, training = _training,
+                completion_mask * _rs_keep.to(completion_mask.dtype) if (_rs_retained and _rs_keep is not None) else completion_mask,
+                entropy_mask, _entropy_coef, kwargs, training = _training,
             )
             if _rs_keep is not None:
                 # Rejected tokens leave the entropy bonus too (verl drops them from response_mask);
-                # its normaliser keeps them, like the policy term's.
+                # by default its normaliser keeps them, like the policy term's.
                 _entropy_weights = torch.where(_rs_keep.to(_entropy_weights.device), _entropy_weights, 0.0)
             _scaler = trainer.accelerator.scaler
             loss = loss + _UnslothGRPOEntropyBonus.apply(
@@ -6630,7 +6653,9 @@ def grpo_accumulated_loss(
             if _full["old"] is not None and _full["sampling"] is not None:
                 from unsloth_zoo.rl_replacements import grpo_compute_loss as _grpo_compute_loss_eager
                 _pick = lambda x: x.index_select(0, _dropped.to(x.device))
-                _kw = {k: v for k, v in kwargs.items() if k not in ("full_batch_rows", "full_batch_tokens", "sample_weight")}
+                _kw = {k: v for k, v in kwargs.items() if k not in ("full_batch_rows", "full_batch_tokens", "sample_weight", "rollout_rs_keep")}
+                if _rs_fixed_full is not None:
+                    _kw["rollout_rs_keep"] = _pick(_rs_fixed_full)
                 with torch.no_grad():
                     _out = _grpo_compute_loss_eager(
                         None, _pick(_full["old"]), _pick(_full["old"]), _pick(_full["sampling"]),
