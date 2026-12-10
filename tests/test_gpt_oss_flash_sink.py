@@ -110,6 +110,132 @@ def test_auto_policy_by_capability(monkeypatch):
     assert fs.flash_sink_attention_available(fake, 64) is True
 
 
+def _fresh_flash_sink():
+    # A separate copy: the build gates are read once at import.
+    import importlib.util, os, sys
+    import unsloth_zoo.flex_attention as FA
+
+    name = "unsloth_zoo.flex_attention._flash_sink_probe"
+    spec = importlib.util.spec_from_file_location(name, os.path.join(os.path.dirname(FA.__file__), "flash_sink.py"))
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.modules.pop(name, None)
+    return module
+
+
+def _fake_cuda_query():
+    return types.SimpleNamespace(is_cuda = True, dtype = torch.bfloat16, device = torch.device("cuda:0"))
+
+
+def test_gate_needs_a_flash_attention_build(monkeypatch):
+    monkeypatch.delenv("UNSLOTH_FLASH_SINK_ATTENTION", raising = False)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device = None: (8, 9))
+    monkeypatch.setattr(torch.version, "hip", None)
+    monkeypatch.setattr(torch.backends.cuda, "is_flash_attention_available", lambda: True)
+    fs = _fresh_flash_sink()
+    monkeypatch.setattr(fs, "_HAS_WINDOW", True)
+    assert fs.flash_sink_attention_available(_fake_cuda_query(), 64) is True
+    # CUDA wheels built without FlashAttention (MSVC): the native op throws, so stay on flex.
+    monkeypatch.setattr(torch.backends.cuda, "is_flash_attention_available", lambda: False)
+    fs = _fresh_flash_sink()
+    monkeypatch.setattr(fs, "_HAS_WINDOW", True)
+    assert fs.flash_sink_attention_available(_fake_cuda_query(), 64) is False
+    monkeypatch.setenv("UNSLOTH_FLASH_SINK_ATTENTION", "1")
+    assert fs.flash_sink_attention_available(_fake_cuda_query(), 64) is False
+
+
+def test_gate_rejects_rocm_version_tag_without_hip(monkeypatch):
+    monkeypatch.setattr(torch.version, "hip", None)
+    monkeypatch.setattr(torch.backends.cuda, "is_flash_attention_available", lambda: True)
+    monkeypatch.setattr(torch, "__version__", "2.14.0+rocm7.14.0")
+    fs = _fresh_flash_sink()
+    monkeypatch.setattr(fs, "_HAS_WINDOW", True)
+    for mode, cap in (("auto", (12, 0)), ("auto", (8, 0)), ("1", (11, 5))):
+        monkeypatch.setenv("UNSLOTH_FLASH_SINK_ATTENTION", mode)
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device = None, cap = cap: cap)
+        assert fs.flash_sink_attention_available(_fake_cuda_query(), 64) is False
+
+
+def _padded_mask(length):
+    mask = torch.ones(2, length, dtype = torch.long)
+    mask[1, :3] = 0
+    return mask
+
+
+def _attn_stub():
+    return types.SimpleNamespace(sinks = torch.zeros(4), scaling = 0.125, sliding_window = None, training = True)
+
+
+def test_inference_mode_masks_do_not_break_training(monkeypatch):
+    fs = _fs()
+    monkeypatch.setattr(fs, "flash_sink_attention_available", lambda *a, **k: True)
+    monkeypatch.setattr(fs, "flash_attention_with_sink", lambda q, k, v, sinks, **kw: q * 2)
+    attn = _attn_stub()
+    q = torch.randn(2, 4, 8, 64, requires_grad = True)
+    # Mask created under inference_mode (no version counter), used with gradients.
+    with torch.inference_mode():
+        inference_mask = _padded_mask(8)
+    before = fs.FLASH_SINK_STATS["varlen"]
+    out = fs.flash_attention_with_sink_or_none(attn, q, q, q, inference_mask)
+    assert out is not None and fs.FLASH_SINK_STATS["varlen"] == before + 1
+    out.sum().backward()
+
+
+def test_mask_seen_under_inference_mode_then_reused_with_gradients(monkeypatch):
+    fs = _fs()
+    monkeypatch.setattr(fs, "flash_sink_attention_available", lambda *a, **k: True)
+    monkeypatch.setattr(fs, "flash_attention_with_sink", lambda q, k, v, sinks, **kw: q * 2)
+    attn = _attn_stub()
+    q = torch.randn(2, 4, 8, 64, requires_grad = True)
+    mask = _padded_mask(8)
+    with torch.inference_mode():
+        fs.flash_attention_with_sink_or_none(attn, q.detach(), q.detach(), q.detach(), mask)
+    fs.flash_attention_with_sink_or_none(attn, q, q, q, mask).sum().backward()
+    assert q.grad is not None
+
+
+def test_mask_cache_is_keyed_on_q_len():
+    fs = _fs()
+    mask = _padded_mask(8)
+    assert fs._padding_layout(mask, 7) is False
+    keep, cu, max_len = fs._padding_layout(mask, 8)
+    assert cu.tolist() == [0, 8, 13] and max_len == 8
+    assert fs._padding_layout(mask, 7) is False
+
+
+@pytest.mark.parametrize("padded", [False, True])
+def test_tensor_mask_compiled_backward_through_dispatcher(monkeypatch, padded):
+    # An enclosing torch.compile keeps the flash route for tensor masks (layout read eagerly at one graph break).
+    fs = _fs()
+    from torch._dynamo.utils import counters
+
+    monkeypatch.setattr(fs, "flash_sink_attention_available", lambda *a, **k: True)
+    monkeypatch.setattr(fs, "flash_attention_with_sink", lambda q, k, v, sinks, **kw: q * 2)
+    attn = _attn_stub()
+
+    def step(q, mask):
+        out = fs.flash_attention_with_sink_or_none(attn, q, q, q, mask)
+        return out.float().square().mean()
+
+    torch._dynamo.reset()
+    counters.clear()
+    compiled = torch.compile(step, backend = "aot_eager", dynamic = True)
+    graphs = []
+    for length in (16, 24, 32, 24):
+        q = torch.randn(2, 4, length, 64, requires_grad = True)
+        mask = _padded_mask(length) if padded else torch.ones(2, length, dtype = torch.long)
+        compiled(q, mask).backward()
+        q2 = q.detach().requires_grad_()
+        step(q2, mask).backward()
+        torch.testing.assert_close(q.grad, q2.grad)
+        graphs.append(counters["stats"]["unique_graphs"])
+    # dynamic shapes: no recompiles after the first length
+    assert graphs[0] == graphs[-1], graphs
+
+
 def test_gpt_oss_training_tries_flash_before_flex():
     from unsloth_zoo.temporary_patches import gpt_oss
 
@@ -241,6 +367,81 @@ def test_one_graph_under_compile(packed):
         f"spec = importlib.util.spec_from_file_location('t', {__file__!r}); "
         "t = importlib.util.module_from_spec(spec); spec.loader.exec_module(t); "
         f"t._graph_check({packed})"
+    )
+    out = subprocess.run([sys.executable, "-c", code], capture_output = True, text = True, env = dict(os.environ))
+    assert out.returncode == 0, out.stdout[-3000:] + out.stderr[-3000:]
+
+
+@pytest.mark.skipif(not _cuda_sm8x() or not _VARLEN_OK(), reason = "torch's flash kernel needs CUDA sm80+, varlen needs torch 2.7+")
+def test_cuda_graph_capture_keeps_mask_on_device(monkeypatch):
+    # The packed layout is read on the host: a captured graph would replay a stale layout after the mask changes.
+    monkeypatch.setenv("UNSLOTH_FLASH_SINK_ATTENTION", "1")
+    fs = _fs()
+    attn = _Attn(8, 4, None)
+    q = torch.randn(2, 8, 64, 64, device = "cuda", dtype = torch.bfloat16)
+    k = torch.randn(2, 2, 64, 64, device = "cuda", dtype = torch.bfloat16)
+    mask = torch.ones(2, 64, dtype = torch.long, device = "cuda")
+    mask[1, :20] = 0
+    with torch.no_grad():
+        assert fs.flash_attention_with_sink_or_none(attn, q, k, k, mask) is not None
+        graph = torch.cuda.CUDAGraph()
+        results = []
+        with torch.cuda.graph(graph):
+            results.append(fs.flash_attention_with_sink_or_none(attn, q, k, k, mask))
+            results.append(fs.flash_attention_with_sink_or_none(attn, q, k, k, None))
+    assert results[0] is None and results[1] is not None
+
+
+def _compiled_dispatch_check():
+    fs = _fs()
+    from torch._dynamo.utils import counters
+
+    for padded in (False, True):
+        if padded and not fs._VARLEN_LSE_PACKED:
+            continue
+        torch.manual_seed(0)
+        attn = _Attn(8, 4, None)
+        torch._dynamo.reset()
+        counters.clear()
+        step = lambda q, k, v, mask: fs.flash_attention_with_sink_or_none(attn, q, k, v, mask).float().square().mean()
+        # No mask: one fullgraph graph. Padding mask: the layout is read eagerly at one graph break.
+        compiled = torch.compile(step, fullgraph = not padded, dynamic = True)
+        with torch.profiler.profile(activities = [torch.profiler.ProfilerActivity.CPU]) as prof:
+            for seq in (48, 80, 112):
+                q = torch.randn(2, 8, seq, 64, device = "cuda", dtype = torch.bfloat16, requires_grad = True)
+                k = torch.randn(2, 2, seq, 64, device = "cuda", dtype = torch.bfloat16, requires_grad = True)
+                v = torch.randn_like(k).requires_grad_()
+                mask = None
+                if padded:
+                    mask = torch.ones(2, seq, dtype = torch.long, device = "cuda")
+                    mask[1, :seq // 3] = 0
+                compiled(q, k, v, mask).backward()
+                got = [t.grad.clone() for t in (q, k, v)] + [attn.sinks.grad.clone()]
+                for t in (q, k, v, attn.sinks):
+                    t.grad = None
+                step(q, k, v, mask).backward()
+                want = [t.grad for t in (q, k, v)] + [attn.sinks.grad]
+                attn.sinks.grad = None
+                for a, b in zip(got, want):
+                    torch.testing.assert_close(a.float(), b.float(), atol = 2e-2, rtol = 2e-2)
+        ops = {e.key: e.count for e in prof.key_averages() if "flash_attention" in e.key}
+        print("compiled dispatch padded=%s:" % padded, dict(counters["stats"]), dict(counters["graph_break"]), ops)
+        assert ops.get("aten::_flash_attention_backward", 0) >= 3, ops
+        if padded:
+            assert all("disable" in reason for reason in counters["graph_break"]), dict(counters["graph_break"])
+        else:
+            assert sum(counters["graph_break"].values()) == 0, dict(counters["graph_break"])
+
+
+@pytest.mark.skipif(not _cuda_sm8x(), reason = "torch's flash kernel needs CUDA sm80+")
+def test_compiled_backward_through_dispatcher():
+    import os, subprocess, sys
+
+    code = (
+        "import importlib.util, sys; "
+        f"spec = importlib.util.spec_from_file_location('t', {__file__!r}); "
+        "t = importlib.util.module_from_spec(spec); spec.loader.exec_module(t); "
+        "t._compiled_dispatch_check()"
     )
     out = subprocess.run([sys.executable, "-c", code], capture_output = True, text = True, env = dict(os.environ))
     assert out.returncode == 0, out.stdout[-3000:] + out.stderr[-3000:]
