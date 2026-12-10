@@ -610,6 +610,8 @@ def _grouped_mm_fp16_wgrad_eager(inputs, grad_output, offsets):
         if _grouped_mm_supported_on(inputs.device):
             _count_grouped_mm_sync("torch_fallback", inputs, grad_output, offsets.shape[0])
             return torch._grouped_mm(inputs.transpose(-2, -1), grad_output, offs = offsets).contiguous()
+    except torch.OutOfMemoryError:
+        raise   # the dense loop below needs as much memory again, and its offsets read syncs
     except RuntimeError:
         pass
     _count_grouped_mm_sync("loop")
@@ -797,6 +799,35 @@ def _rows_within(limit, M, E):
 
 
 _PLAIN_TENSOR_TYPES = (torch.Tensor, torch.nn.Parameter)
+_FUNCTION_STACK_LEN = getattr(torch._C, "_len_torch_function_stack", None)
+_FUNCTION_STACK_AT = getattr(torch._C, "_get_function_stack_at", None)
+_DISPATCH_STACK_LENS = tuple(probe for probe in (
+    getattr(torch._C, "_len_torch_dispatch_stack", None),
+    getattr(getattr(torch, "_ops", None), "_len_torch_dispatch_stack_pre_dispatch", None),
+) if probe is not None)
+
+
+_DeviceContext = None
+
+
+def _raw_triton_launch_traced():
+    """An eager call a raw Triton launch must not take: a JIT trace, a TorchDispatchMode (make_fx, fake tensors) or a
+    TorchFunctionMode other than `with torch.device(...)`. The kernels write their output outside the dispatcher, so
+    a trace would record an empty tensor; torch._grouped_mm stays a dispatched op. torch.compile takes the custom op."""
+    if torch.jit.is_tracing():
+        return True
+    for probe in _DISPATCH_STACK_LENS:
+        if probe():
+            return True
+    n = _FUNCTION_STACK_LEN() if _FUNCTION_STACK_LEN is not None else 0
+    if not n:
+        return False
+    if _FUNCTION_STACK_AT is None:
+        return True
+    global _DeviceContext
+    if _DeviceContext is None:
+        from torch.utils._device import DeviceContext as _DeviceContext
+    return any(not isinstance(_FUNCTION_STACK_AT(i), _DeviceContext) for i in range(n))
 
 
 def _triton_grouped_mm_wanted(inputs, weight) -> bool:
@@ -818,7 +849,9 @@ def _triton_grouped_mm_wanted(inputs, weight) -> bool:
         return False
     if _triton_grouped_mm_layout_declines(device, weight):
         return False
-    return _triton_grouped_mm_rows_ok(device, inputs.shape[0], E, K, N)
+    if not _triton_grouped_mm_rows_ok(device, inputs.shape[0], E, K, N):
+        return False
+    return torch.compiler.is_compiling() or not _raw_triton_launch_traced()
 
 
 @_assume_constant_result
@@ -839,12 +872,49 @@ def _triton_grouped_mm_layout_declines(device, weight):
 
 
 def _triton_grouped_mm_rows_ok(device, M, E, K, N):
+    if torch.compiler.is_compiling() or not isinstance(M, int):   # a SymInt: AOT / make_fx tracing too
+        # No guard on the row count: one graph across the cutoff and mark_dynamic ranges, the op bodies check M at run
+        # time (_triton_grouped_mm_rows_ok_at_run) and run the eager path above it.
+        return _triton_grouped_mm_class_on(device.index, K, N, E)
     kind = _triton_grouped_mm_kind(K, N, E)
     limit = _triton_grouped_mm_max_rows(device.index, kind)
     if kind == "lora" and limit > 0 and _triton_grouped_mm_lora_rank_scaled():
         # Triton's LoRA cost grows with the rank, the per-expert loop's does not; ceil so no row is over budget.
         M = (M * max(min(K, N), 16) + 15) // 16
     return _rows_within(limit, M, E)
+
+
+def _triton_grouped_mm_class_on(index, K, N, E):
+    """Whether the GEMM's class takes Triton at some row count; K * N is read only when mid and few disagree."""
+    if min(K, N) <= 32:
+        return _triton_grouped_mm_max_rows(index, "lora") != 0
+    if E >= 64:
+        return _triton_grouped_mm_max_rows(index, "many") != 0
+    mid = _triton_grouped_mm_max_rows(index, "mid") != 0
+    if mid == (_triton_grouped_mm_max_rows(index, "few") != 0):
+        return mid
+    return _triton_grouped_mm_max_rows(index, _triton_grouped_mm_kind(K, N, E)) != 0
+
+
+def _triton_grouped_mm_rows_ok_at_run(inputs, E, K, N, rows = None):
+    """The row cutoff inside a traced op's body, which sees concrete shapes. Only the cutoff: a class the policy keeps
+    off never reaches a traced op (the traced gate checks it), and a direct call stays the eager twin's result."""
+    if _triton_grouped_mm_max_rows(inputs.device.index, _triton_grouped_mm_kind(K, N, E)) == 0:
+        return True
+    return _triton_grouped_mm_rows_ok(inputs.device, inputs.shape[0] if rows is None else rows, E, K, N)
+
+
+def _grouped_mm_triton_op_impl(inputs, weight, offsets):
+    E, K, N = weight.shape
+    if not _triton_grouped_mm_rows_ok_at_run(inputs, E, K, N):
+        return _grouped_mm_eager_all_rows(inputs, weight, offsets)
+    return _grouped_mm_triton_impl(inputs, weight, offsets)
+
+
+def _grouped_mm_triton_wgrad_op_impl(inputs, grad, offsets):
+    if not _triton_grouped_mm_rows_ok_at_run(inputs, offsets.shape[0], inputs.shape[1], grad.shape[1]):
+        return _grouped_mm_fp16_wgrad_eager(inputs, grad, offsets).contiguous()
+    return _grouped_mm_triton_wgrad_impl(inputs, grad, offsets)
 
 
 def _grouped_mm_triton_impl(inputs, weight, offsets):
@@ -895,7 +965,8 @@ class _GroupedMMTriton(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad):
         x, w, offs = ctx.saved_tensors
-        if torch.is_grad_enabled():
+        if torch.is_grad_enabled() or _raw_triton_launch_traced():
+            # A mode entered for backward only (make_fx of the backward, a dispatch-mode observer) sees ATen ops.
             return _grouped_mm_differentiable_backward(ctx, x, w, offs, grad)
         gx = gw = None
         if ctx.needs_input_grad[0]:
@@ -932,7 +1003,7 @@ def _register_grouped_mm_triton_op():
     try:
         @torch.library.custom_op("unsloth_zoo::grouped_mm_triton", mutates_args = ())
         def grouped_mm_triton(inputs: torch.Tensor, weight: torch.Tensor, offsets: torch.Tensor) -> torch.Tensor:
-            return _grouped_mm_triton_impl(inputs, weight, offsets)
+            return _grouped_mm_triton_op_impl(inputs, weight, offsets)
 
         @grouped_mm_triton.register_fake
         def _(inputs, weight, offsets):
@@ -940,7 +1011,7 @@ def _register_grouped_mm_triton_op():
 
         @torch.library.custom_op("unsloth_zoo::grouped_mm_triton_wgrad", mutates_args = ())
         def grouped_mm_triton_wgrad(inputs: torch.Tensor, grad: torch.Tensor, offsets: torch.Tensor) -> torch.Tensor:
-            return _grouped_mm_triton_wgrad_impl(inputs, grad, offsets)
+            return _grouped_mm_triton_wgrad_op_impl(inputs, grad, offsets)
 
         @grouped_mm_triton_wgrad.register_fake
         def _(inputs, grad, offsets):
@@ -1950,6 +2021,8 @@ def _slice_takes_triton(inputs, weight, plan):
         and _triton_grouped_mm_rows_ok(inputs.device, plan.num_rows, plan.num_experts, K, N)
     ):
         return False
+    if not torch.compiler.is_compiling() and _raw_triton_launch_traced():
+        return False
     # Same ROCm layout rule as _grouped_mm_triton_impl; when traced, the slice op's body applies it.
     if _triton_grouped_mm_layout_declines(inputs.device, weight) and not torch.compiler.is_compiling() \
             and not _cuda_capturing(inputs.device):
@@ -1975,6 +2048,8 @@ def _grouped_mm_slice(inputs, weight, offsets, plan):
 
 def _grouped_mm_slice_triton_impl(inputs, weight, offsets, num_rows, num_experts):
     if _triton_grouped_mm_layout_declines(inputs.device, weight) and not _cuda_capturing(inputs.device):
+        return _grouped_mm_eager_all_rows(inputs, weight, offsets)
+    if not _triton_grouped_mm_rows_ok_at_run(inputs, num_experts, weight.shape[1], weight.shape[2], rows = num_rows):
         return _grouped_mm_eager_all_rows(inputs, weight, offsets)
     from unsloth_zoo.temporary_patches import moe_grouped_fp16 as mg
     return mg.generic_grouped_mm(inputs.contiguous(), weight, offsets, config_rows = (num_rows, num_experts))
@@ -4103,7 +4178,14 @@ def _lora_rank_pad_needed(inputs, first_weight, second_weight = None) -> bool:
             return True
     # A failed self-check falls back to torch._grouped_mm, which needs the pad.
     if torch.compiler.is_compiling():
-        return not _triton_grouped_self_check_passed(inputs.device.type, inputs.device.index)
+        # Traced, a finite row limit is applied at run time inside the op, whose fallback is torch._grouped_mm.
+        index = inputs.device.index
+        if _triton_grouped_mm_max_rows(index, _triton_grouped_mm_kind(*first_weight.shape[1:], first_weight.shape[0])) > 0:
+            return True
+        if second_weight is not None and second_weight.dim() == 3 and \
+                _triton_grouped_mm_max_rows(index, _triton_grouped_mm_kind(*second_weight.shape[1:], second_weight.shape[0])) > 0:
+            return True
+        return not _triton_grouped_self_check_passed(inputs.device.type, index)
     from unsloth_zoo.temporary_patches import moe_grouped_fp16 as mg
     return not mg.triton_grouped_available(inputs.device)
 
