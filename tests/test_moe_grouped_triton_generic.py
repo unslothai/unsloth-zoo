@@ -122,7 +122,7 @@ def _calls():
 _KINDS = ("lora", "many", "mid", "few", "dw", "dw_few")
 _AUTO = {
     (8, 0): {"lora": -1, "many": 2048, "mid": 4096, "few": 512, "dw": 128, "dw_few": 128},
-    (12, 0): {"lora": -1, "many": 2048, "mid": 256, "few": 256, "dw": 256, "dw_few": 64},
+    (12, 0): {"lora": -1, "many": 2048, "mid": 1024, "few": 256, "dw": 256, "dw_few": 64},
     (12, 1): {"lora": -1, "many": 2048, "mid": 256, "few": 256, "dw": 64, "dw_few": 64},
     (8, 9): {"lora": -1, "many": 1024, "mid": 2048, "few": 32, "dw": 0, "dw_few": 0},
     (8, 6): {"lora": -1, "many": 32, "mid": 32, "few": 32, "dw": 0, "dw_few": 0},

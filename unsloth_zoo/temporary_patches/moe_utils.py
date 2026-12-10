@@ -697,12 +697,14 @@ _GROUPED_MM_FP16_OP = _register_grouped_mm_fp16_op()
 # "mid": under 64 experts with per-expert GEMMs below _TRITON_GROUPED_MM_LARGE_EXPERT (gpt-oss, Qwen1.5-MoE, granite);
 # "few" keeps the larger ones (Mixtral, Phi-3.5-MoE, Llama 4). Per call, Triton over the per-expert loop (which also
 # syncs on the offsets) at 768-4096 rows/expert: A100 0.73-0.98x on gpt-oss-20b, 0.57-0.92x on Qwen1.5-MoE, 0.37-0.85x
-# on granite; L4 at 64-2048 rows 0.88-1.03x on gpt-oss-20b, 0.75-0.99x on Qwen1.5-MoE, 0.35-0.93x on granite. Mixtral
-# and Phi-3.5-MoE tie on A100 above 512 rows and lose on L4 (up to 1.2x), so "few" keeps 512 / 32. sm86 and sm12x are
-# not remeasured: "mid" equals their "few".
+# on granite; L4 at 64-2048 rows 0.88-1.03x on gpt-oss-20b, 0.75-0.99x on Qwen1.5-MoE, 0.35-0.93x on granite; RTX
+# PRO 6000 (sm120) at 512-1024 rows 0.72-1.00x on gpt-oss-20b, 0.65-0.95x on Qwen1.5-MoE, 0.20-0.70x on granite, a tie
+# at 2048 and 1.02-1.08x at 4096 on gpt-oss-20b, hence 1024. Mixtral and Phi-3.5-MoE tie on A100 above 512 rows and
+# lose on L4 and sm120 (up to 1.2x), so "few" keeps 512 / 32 / 256. sm86 and sm121 are not remeasured: "mid" equals
+# their "few".
 _TRITON_GROUPED_MM_AUTO_ROWS = {
     (8, 0):  {"lora": -1, "many": 2048, "mid": 4096, "few": 512, "dw": 128, "dw_few": 128},
-    (12, 0): {"lora": -1, "many": 2048, "mid": 256,  "few": 256, "dw": 256, "dw_few": 64},
+    (12, 0): {"lora": -1, "many": 2048, "mid": 1024, "few": 256, "dw": 256, "dw_few": 64},
     (12, 1): {"lora": -1, "many": 2048, "mid": 256,  "few": 256, "dw": 64,  "dw_few": 64},
     (8, 9):  {"lora": -1, "many": 1024, "mid": 2048, "few": 32,  "dw": 0,   "dw_few": 0},
     (8, 6):  {"lora": -1, "many": 32,   "mid": 32,   "few": 32,  "dw": 0,   "dw_few": 0},
