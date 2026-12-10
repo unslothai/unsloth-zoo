@@ -918,7 +918,11 @@ def triton_grouped_available(device) -> bool:
         return False
     key = device.index
     if key is None:
-        key = torch.cuda.current_device()
+        # Bare "cuda" (trace-time callers) with no GPU: current_device() raises, so decline.
+        try:
+            key = torch.cuda.current_device()
+        except (RuntimeError, AssertionError):
+            return False
         device = torch.device("cuda", key)
     ok = _GENERIC_SELF_CHECKED.get(key)
     if ok is None and _old_triton_blackwell(device):

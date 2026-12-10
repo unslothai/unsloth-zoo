@@ -17,6 +17,7 @@
 """Grouped GGUF fallback on device-side expert windows: above the fused row cap each chunk of experts decodes and one
 Triton grouped GEMM writes that chunk's rows, found on the device (no counts.tolist(), no per-chunk upload)."""
 
+import os
 import warnings
 import weakref
 from contextlib import nullcontext
@@ -478,7 +479,7 @@ def test_failed_device_launch_retries_with_one_output_alive(fresh, monkeypatch):
 
 
 def test_window_offset_is_not_specialised():
-    triton = pytest.importorskip("triton")
+    pytest.importorskip("triton")
     from unsloth_zoo.gguf_kernels import triton_kernels as tk
     kernel = getattr(tk, "dequantize_experts_kernel", None)
     if kernel is None or not hasattr(kernel, "params"):
@@ -486,3 +487,18 @@ def test_window_offset_is_not_specialised():
     params = {p.name: p for p in kernel.params}
     assert params["E_OFF"].do_not_specialize
     assert not params["ROWS"].do_not_specialize
+
+
+def test_triton_grouped_available_bare_cuda_device_without_gpu():
+    import subprocess
+    import sys
+    code = (
+        "import torch\n"
+        "from unsloth_zoo.temporary_patches import moe_grouped_fp16 as mg\n"
+        "assert not torch.cuda.is_available()\n"
+        "print(mg.triton_grouped_available(torch.device('cuda')))\n"
+    )
+    env = dict(os.environ, CUDA_VISIBLE_DEVICES = "", UNSLOTH_IS_PRESENT = "1")
+    out = subprocess.run([sys.executable, "-c", code], env = env, capture_output = True, text = True, timeout = 600)
+    assert out.returncode == 0, out.stderr[-2000:]
+    assert out.stdout.strip().splitlines()[-1] == "False"
