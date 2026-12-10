@@ -267,7 +267,10 @@ def test_reversible_promotion_goes_back_to_disk_bitwise(monkeypatch):
     (card memory freed, reads back to the unpromoted count), and training stays bitwise equal throughout."""
     base = _stack()
     want = _frozen(base)
-    ref, _ = _train(copy.deepcopy(base), _NoSwap())
+    # Two training runs in a row on one copy: the second starts from the adapters the first trained.
+    plain = copy.deepcopy(base)
+    ref, _ = _train(plain, _NoSwap())
+    ref2, _ = _train(plain, _NoSwap())
     layers, sw = _disk_swap(base, monkeypatch)
     per = _per(base)
     before = torch.cuda.memory_allocated()
@@ -286,7 +289,7 @@ def test_reversible_promotion_goes_back_to_disk_bitwise(monkeypatch):
     torch.cuda.synchronize()
     assert held - torch.cuda.memory_allocated() >= 3 * per
     got2, reads2 = _train(layers, sw)
-    _equal(ref, got2)
+    _equal(ref2, got2)
     # Back on disk: every layer is read again, as an unpromoted swap reads it.
     layers3, sw3 = _disk_swap(base, monkeypatch)
     _, reads3 = _train(layers3, sw3)
