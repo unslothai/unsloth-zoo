@@ -1799,6 +1799,8 @@ class BlockSwap:
                                                          on_host = need - peak, slack = slack)
                         fitted = True
                         self._compress, self._decoders, self._encode_scratch = False, {}, 0
+                        print("Unsloth: offload_layers packs the layers already in host RAM one block at a time: "
+                              "a single buffer for all of them would hold them twice while packing.")
                     except ValueError:
                         self._per_block_pack = False
                         sizes, self._host_walk, need, peak, slack = host_walk()
