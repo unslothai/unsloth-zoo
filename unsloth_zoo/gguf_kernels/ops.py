@@ -776,7 +776,7 @@ def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b):
         fused = _no_host_sync(x.device)
     elif fused and not _no_host_sync(x.device):
         cap = _grouped_row_cap(x.device, ggml_type)
-        device_cap = _device_chunk_row_cap(x.device, ggml_type)
+        device_cap = _device_chunk_row_cap(x.device, ggml_type, trans_b)
         if device_cap is not None and min(cap, device_cap) * E < M <= max(cap, device_cap) * E and _device_chunks_ok(x):
             cap = device_cap
         fused = M <= cap * E
@@ -847,23 +847,30 @@ _DEVICE_CHUNK_ARCHS = frozenset(((8, 0), (8, 9)))
 _DEVICE_CHUNKS_FAILED = set()
 _DEVICE_CHUNKS_DEFAULT = {}
 GROUPED_DEVICE_CHUNK_STATS = {"calls": 0, "chunks": 0}
-# Fused row caps (other 256-value blocks, Q6_K, smaller blocks, 256-value i-quants) while the device-side chunks take the
-# calls above them: they beat the host-counts loop, so the crossover against the fused tile kernel moves. Training-weighted
-# (2 x fwd + dX) crossovers at Qwen3-30B-A3B and Qwen4-35B-A3B expert shapes, 16 to 256 rows per expert: A100 Q4_K 48-56,
-# Q5_K 40-48, Q8_0 56, IQ4_XS 24-40, IQ2_XXS and Q6_K under 16; L4 Q4_K / Q5_K / IQ4_XS / IQ2_XXS 96-112, Q6_K 80-96,
-# Q8_0 128, IQ4_XS / IQ2_XXS (i-quant class) 96-112. An arch without an entry (or UNSLOTH_GGUF_GROUPED_MAX_ROWS) keeps the caps above.
-_GROUPED_CAP_DEVICE = {(8, 0): (48, 8, 48, 24), (8, 9): (112, 80, 128, 96)}
+# Fused row caps while the device-side chunks take the calls above them: they beat the host-counts loop, so the crossover
+# against the fused tile kernel moves, and it differs by layout (the fused kernel is relatively faster on x @ W than on
+# x @ W^T). Per arch: {trans_b: (other 256-value blocks, Q6_K, smaller blocks, 256-value i-quants)}. From fused vs device
+# time per call at Qwen3-30B-A3B and Qwen4-35B-A3B expert shapes (gate_up and down summed), 16 to 1024 rows per expert:
+# A100 x @ W^T crosses at Q4_K 48, Q5_K 40, Q6_K / IQ2_XXS under 16, IQ4_XS 32, Q8_0 56; x @ W at Q4_K / Q5_K 96, Q6_K /
+# IQ2_XXS 32, IQ4_XS 48, Q8_0 56. L4 x @ W^T at Q4_K 112, Q5_K / IQ2_XXS / IQ4_XS 96, Q6_K 80, Q8_0 144; x @ W at Q4_K
+# 384, Q5_K / IQ2_XXS / IQ4_XS 256-384, Q6_K 192, Q8_0 128. An arch without an entry (or UNSLOTH_GGUF_GROUPED_MAX_ROWS)
+# keeps the caps above.
+_GROUPED_CAP_DEVICE = {
+    (8, 0): {True: (40, 8, 48, 16), False: (80, 24, 48, 40)},
+    (8, 9): {True: (96, 64, 128, 80), False: (320, 160, 112, 256)},
+}
 _I_QUANTS_256 = frozenset((T.IQ1_S, T.IQ1_M, T.IQ2_XXS, T.IQ2_XS, T.IQ2_S, T.IQ3_XXS, T.IQ3_S, T.IQ4_XS))
 _DEVICE_CHUNK_ROW_CAPS = {}
 
 
-def _device_chunk_row_cap(device, ggml_type):
+def _device_chunk_row_cap(device, ggml_type, trans_b):
     if _GROUPED_MAX_ROWS_ENV or is_rocm_torch():
         return None
-    key = (device.index or 0, ggml_type)
+    key = (device.index or 0, ggml_type, bool(trans_b))
     if key not in _DEVICE_CHUNK_ROW_CAPS:
         caps = _GROUPED_CAP_DEVICE.get(tuple(torch.cuda.get_device_capability(key[0])))
         if caps is not None:
+            caps = caps[key[2]]
             caps = (caps[1] if ggml_type == T.Q6_K else caps[3] if ggml_type in _I_QUANTS_256 else
                     caps[0] if GGML_BLOCK[ggml_type][0] >= 256 else caps[2])
         _DEVICE_CHUNK_ROW_CAPS[key] = caps
