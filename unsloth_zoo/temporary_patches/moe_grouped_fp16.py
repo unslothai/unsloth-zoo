@@ -170,13 +170,10 @@ if triton is not None:
             b2 = tl.load(B2 + (e - E_LO).to(tl.int64) * stride_b2e + offs_k2[:, None] * stride_b2k
                          + offs_n[None, :] * stride_b2n, mask = mask_k2[:, None] & mask_n[None, :], other = 0.0)
             if SCALE_B2:
-                # fp16 with |scale| > 1: the rank activation times scale can overflow fp16 (40000 * 2), the LoRA B
-                # tile times scale does not in practice (its entries stay far below 65504 / scale). Same work as
-                # scaling a2: one multiply and one rounding of a small tile, exact for a power of two.
+                # fp16, |scale| > 1: scale * a2 can overflow (40000 * 2); B entries stay far below 65504 / scale.
                 b2 = (b2.to(tl.float32) * a2_scale).to(b2.dtype)
                 acc = tl.dot(a2.to(b2.dtype), b2, acc)
             else:
-                # bf16 has fp32's range, and |scale| <= 1 cannot overflow fp16: the cheaper rounding of a2 * scale.
                 a2 = (a2.to(tl.float32) * a2_scale).to(b2.dtype)
                 acc = tl.dot(a2, b2, acc)
         if HAS_BIAS:

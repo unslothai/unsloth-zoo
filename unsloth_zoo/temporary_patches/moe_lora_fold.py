@@ -137,7 +137,7 @@ def _fold_mm_impl(inputs, weight, offsets, lora_in, lora_w, scale):
         if mg.triton_grouped_available(inputs.device):
             return mg.generic_grouped_mm_lora(inputs, weight, offsets, lora_in, lora_w, scale)
         mg.GENERIC_CALLS["fallback"] += 1
-    # The separated arithmetic, in the inputs' dtype as the op promises (autocast off).
+    # Autocast off: the op returns the inputs' dtype.
     with torch.autocast(device_type = inputs.device.type, enabled = False):
         out = mu._grouped_mm_eager(inputs, weight, offsets) + mu._grouped_mm_eager(lora_in, lora_w, offsets) * scale
     return out.contiguous()

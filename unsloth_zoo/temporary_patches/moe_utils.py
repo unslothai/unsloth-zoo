@@ -610,8 +610,8 @@ def _grouped_mm_fp16_wgrad_eager(inputs, grad_output, offsets):
         if _grouped_mm_supported_on(inputs.device):
             _count_grouped_mm_sync("torch_fallback", inputs, grad_output, offsets.shape[0])
             return torch._grouped_mm(inputs.transpose(-2, -1), grad_output, offs = offsets).contiguous()
-    except torch.cuda.OutOfMemoryError:   # torch.OutOfMemoryError is torch >= 2.5; this alias names the same class
-        raise   # the dense loop below needs as much memory again, and its offsets read syncs
+    except torch.cuda.OutOfMemoryError:   # not torch.OutOfMemoryError: torch >= 2.5 only
+        raise   # the dense loop below needs as much memory again
     except RuntimeError:
         pass
     _count_grouped_mm_sync("loop")
@@ -873,8 +873,7 @@ def _triton_grouped_mm_layout_declines(device, weight):
 
 def _triton_grouped_mm_rows_ok(device, M, E, K, N):
     if torch.compiler.is_compiling() or not isinstance(M, int):   # a SymInt: AOT / make_fx tracing too
-        # No guard on the row count: one graph across the cutoff and mark_dynamic ranges, the op bodies check M at run
-        # time (_triton_grouped_mm_rows_ok_at_run) and run the eager path above it.
+        # No row guard (one graph across the cutoff); the op bodies check M at run time.
         return _triton_grouped_mm_class_on(device.index, K, N, E)
     kind = _triton_grouped_mm_kind(K, N, E)
     limit = _triton_grouped_mm_max_rows(device.index, kind)
@@ -966,7 +965,6 @@ class _GroupedMMTriton(torch.autograd.Function):
     def backward(ctx, grad):
         x, w, offs = ctx.saved_tensors
         if torch.is_grad_enabled() or _raw_triton_launch_traced():
-            # A mode entered for backward only (make_fx of the backward, a dispatch-mode observer) sees ATen ops.
             return _grouped_mm_differentiable_backward(ctx, x, w, offs, grad)
         gx = gw = None
         if ctx.needs_input_grad[0]:
