@@ -2505,3 +2505,35 @@ def test_per_call_caches_of_different_lengths_bitwise(reentrant):
     assert all(torch.equal(a, b) for a, b in zip(base, losses))
     assert all(torch.equal(a, p.grad) for a, p in zip(base_grads, layers.parameters()))
     assert all(layer.mix._cache.shape[-1] == 8 for layer in layers)
+
+
+def test_decoder_recompute_runs_under_the_checkpoint_recompute_marker(monkeypatch):
+    """The window's decoder backward re-runs each layer (not through a checkpoint) as standard accumulation's
+    checkpoint backward does, so it enters the same recompute marker: compiled layers guard on state the marker sets
+    (Unsloth's GGUF packed Linear), and without it every window missed the graphs standard steps built and rolled
+    back. The marker is looked up at call time, so a wrapper installed on it later applies; the no-grad forward
+    stays outside it."""
+    import types
+    seen = []
+
+    @contextlib.contextmanager
+    def marker(function = None):
+        seen.append(torch.is_grad_enabled())
+        yield
+
+    monkeypatch.setitem(sys.modules, "unsloth_zoo.gradient_checkpointing",
+                        types.SimpleNamespace(_gradient_checkpoint_recompute_marker = marker))
+    model = _model(reentrant = False)
+    for layer in _layers(model):
+        layer.gradient_checkpointing = False
+    batches, items = _batches(3)
+    base_losses, base_grads = _standard(model, batches, items)
+    assert seen == []
+    lm.layer_major_stats(reset = True)
+    losses, grads = _layer_major(model, batches, items)
+    for a, b in zip(base_losses, losses):
+        assert torch.equal(a, b)
+    _assert_same(base_grads, grads)
+    # One recompute per layer per micro-batch, each under the marker with gradients on.
+    assert seen == [True] * 12, seen
+    assert lm.layer_major_stats()["recomputes"] == 12

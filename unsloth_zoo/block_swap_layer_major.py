@@ -809,6 +809,17 @@ def _replay_rng(state):
         yield
 
 
+def _recompute_marker():
+    """The gradient-checkpoint recompute marker standard accumulation's backward re-runs a layer under. The window's
+    recompute is that same call (its backward follows at once), and compiled layers guard on state the marker sets
+    (a GGUF packed Linear keeps its decoded weight for dX only inside a recompute): without it the recompute misses
+    every graph standard steps built and the window rolls back on every step. Looked up at call time, so wrappers
+    installed on it later (Unsloth mirrors it into its own flag) apply."""
+    gc = sys.modules.get("unsloth_zoo.gradient_checkpointing")
+    marker = getattr(gc, "_gradient_checkpoint_recompute_marker", None)
+    return marker(None) if marker is not None else nullcontext()
+
+
 @contextmanager
 def _checkpointing_off(layer):
     """The window is the checkpoint: the layer's own checkpoint wrapper must pass the call straight through."""
@@ -1965,6 +1976,7 @@ class _Window:
                         _set_state(obj, items)
                     with torch.enable_grad(), _autocast(ac), \
                             (nullcontext() if self.through_checkpoint[l] else _checkpointing_off(layer)), _replay_rng(rng), \
+                            (nullcontext() if self.through_checkpoint[l] else _recompute_marker()), \
                             (attention[0](attention[1], True) if attention is not None else nullcontext()), \
                             _routing_replay(routing), self._capture(aux) as sinks:
                         out = orig_call(layer, *args2, **kwargs2)
