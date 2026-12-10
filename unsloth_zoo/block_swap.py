@@ -416,15 +416,15 @@ def _size_text(nbytes):
     return f"{nbytes / 2**10:.1f} KiB"
 
 
-def _check_host_fit(sizes, on_host = 0, slack = 0):
+def _check_host_fit(sizes, on_host = 0, slack = 0, staging = 0):
     """Refuse an offload whose layers (`sizes`, bytes each) would not fit in free host RAM: running it out
     freezes the machine. `on_host` bytes of them already sit in host RAM and are counted as available;
-    `slack` is allocator rounding on top of the packed bytes."""
+    `slack` is allocator rounding on top of the packed bytes; `staging` is the disk tier's staging ring."""
     try:
         total, free = _host_free()
     except Exception:
         return
-    need = sum(sizes) + slack
+    need = sum(sizes) + slack + staging
     own = max(0, need - on_host)
     others = _others_host_pending(own)
     if others is None:
@@ -455,22 +455,32 @@ def _check_host_fit(sizes, on_host = 0, slack = 0):
     if need <= avail:
         _publish_host_pending(own)
         return own
-    fit, used = 0, slack
-    # Smallest first: the most layers that could fit.
-    for size in sorted(sizes):
+    fit, used = 0, slack + staging
+    # Smallest first: the most layers that could fit. Disk-tier layers hold no host RAM (size 0): not counted.
+    held = [size for size in sizes if size] if staging else list(sizes)
+    for size in sorted(held):
         if used + size > avail:
             break
         used, fit = used + size, fit + 1
     asked = (
-        f"Unsloth: offload_layers asked for {len(sizes)} layers in host RAM, which needs "
-        f"{_size_text(need)}, but "
+        f"Unsloth: offload_layers asked for {len(held)} layers in host RAM"
+        + (f" plus {_size_text(staging)} of disk tier staging" if staging else "")
+        + f", which needs {_size_text(need)}, but "
     )
     if capped:
         # The cap, not free RAM, is what ran out: naming the system reserve would send the user after the wrong knob.
+        if staging and slack + staging > avail:
+            # Not even the staging ring fits: more layers on disk cannot help, and the disk tier is already on.
+            raise ValueError(
+                asked + f"UNSLOTH_OFFLOAD_HOST_LIMIT caps the offloaded layers at {_size_text(avail)}, below the "
+                f"disk tier's staging alone. Raise UNSLOTH_OFFLOAD_HOST_LIMIT to at least "
+                f"{_size_text(slack + staging)}."
+            )
+        tier_off = _disk().disk_tier_reason() is not None
         raise ValueError(
             asked + f"UNSLOTH_OFFLOAD_HOST_LIMIT caps the offloaded layers at {_size_text(avail)}. "
-            f"At most {fit} layers would fit; raise UNSLOTH_OFFLOAD_HOST_LIMIT, lower offload_layers, "
-            "or enable the disk tier."
+            f"At most {fit} layers would fit; raise UNSLOTH_OFFLOAD_HOST_LIMIT"
+            + (", lower offload_layers, or enable the disk tier." if tier_off else " or lower offload_layers.")
         )
     headroom = (
         f" (including {_SMALL_HOST_HEADROOM / 2**30:.1f} GiB for what training adds after the load)"
@@ -1822,6 +1832,7 @@ class BlockSwap:
             return sizes, walk, need, walk.pending(-1), need - sum(sizes)
 
         self._per_block_pack = False
+        self._staging_slots = 2
         sizes, self._host_walk, need, peak, slack = host_walk()
         try:
             # Before the host check: compressing packs through one raw region of scratch at a time.
@@ -1830,24 +1841,27 @@ class BlockSwap:
             self._compress = False
         if not self._compress:
             self._decoders = {}
-        self._encode_scratch = 0
-        if self._compress:
-            self._encode_scratch = max((b.nbytes() for k, b in enumerate(self.blocks)
-                                        if b.compressible() and k not in self._vram), default = 0)
-        staging = self._staging_bytes()
-        try:
+        # The first fit can turn compression off (and drop its decoders): the one-slot retry starts from here again.
+        compress0, decoders0, note0 = self._compress, self._decoders, getattr(self, "_compress_note", None)
+
+        def fit():
+            nonlocal sizes, need, peak, slack
+            self._encode_scratch = 0
+            if self._compress:
+                self._encode_scratch = max((b.nbytes() for k, b in enumerate(self.blocks)
+                                            if b.compressible() and k not in self._vram), default = 0)
+            staging = self._staging_bytes()
             try:
                 try:
-                    self._host_own = _check_host_fit(sizes + ([staging] if staging else []), on_host = need - peak,
-                                                     slack = slack + self._encode_scratch)
+                    self._host_own = _check_host_fit(sizes, on_host = need - peak,
+                                                     slack = slack + self._encode_scratch, staging = staging)
                 except ValueError:
                     if not self._compress:
                         raise
                     # Fits raw but not with the encoder's scratch: swap raw rather than refuse.
                     self._compress, self._decoders, self._encode_scratch = False, {}, 0
                     self._compress_note = "no host room for the encoder's scratch"
-                    self._host_own = _check_host_fit(sizes + ([staging] if staging else []), on_host = need - peak,
-                                                     slack = slack)
+                    self._host_own = _check_host_fit(sizes, on_host = need - peak, slack = slack, staging = staging)
             except ValueError as e:
                 fitted = False
                 if _arena_commits_up_front() and _can_register() and any(self._host_credit):
@@ -1855,8 +1869,8 @@ class BlockSwap:
                     self._per_block_pack = True
                     sizes, self._host_walk, need, peak, slack = host_walk()
                     try:
-                        self._host_own = _check_host_fit(sizes + ([staging] if staging else []),
-                                                         on_host = need - peak, slack = slack)
+                        self._host_own = _check_host_fit(sizes, on_host = need - peak, slack = slack,
+                                                         staging = staging)
                         fitted = True
                         self._compress, self._decoders, self._encode_scratch = False, {}, 0
                         print("Unsloth: offload_layers packs the layers already in host RAM one block at a time: "
@@ -1873,8 +1887,8 @@ class BlockSwap:
                         sizes, self._host_walk, need, peak, slack = host_walk()
                         freed = sum(self._host_credit[k] for k in self._to_spill if k < len(self._host_credit))
                         try:
-                            self._host_own = _check_host_fit(sizes + [self._staging_bytes()],
-                                                             on_host = need - peak + freed, slack = slack)
+                            self._host_own = _check_host_fit(sizes, on_host = need - peak + freed, slack = slack,
+                                                             staging = self._staging_bytes())
                             break
                         except ValueError:
                             more = [k for k, b in enumerate(self.blocks) if b.disk is None and k not in self._to_spill
@@ -1882,14 +1896,38 @@ class BlockSwap:
                             if not more:
                                 raise
                             self._to_spill = set(self._to_spill) | {more[-1]}
+
+        try:
+            try:
+                fit()
+            except ValueError:
+                # Not even with every movable layer on disk: the two-slot staging ring itself is over the host
+                # budget (a tight UNSLOTH_OFFLOAD_HOST_LIMIT). One slot still serves every disk layer, only without
+                # overlapping a read with the previous layer's copy to the card.
+                # Also when the plan refused before marking any block for disk (the ring was then its first miss).
+                if _disk().disk_tier_reason() is not None:
+                    raise
+                self._staging_slots = 1
+                self._to_spill, self._spill_first, self._per_block_pack = set(), False, False
+                self._compress, self._decoders, self._compress_note = compress0, decoders0, note0
+                sizes, self._host_walk, need, peak, slack = host_walk()
+                fit()
+                one = self._staging_bytes()
+                if one:
+                    print(f"Unsloth: offload_layers stages disk reads through one buffer ({_size_text(one)}) instead "
+                          f"of two ({_size_text(2 * one)}): host RAM has no room for the second, so a layer's read "
+                          "waits for the previous layer's copy to the card.")
         except Exception:
             self._decoders = {}
             _end_host_session()
             raise
+        finally:
+            # Drop the saved decoders: when compression ended up off, their GPU buffers are free for the slot pool.
+            decoders0 = None
 
         def fit_with(extra):
             # The host check above with `extra` bytes of scratch on top (late bound: sizes follow the disk plan).
-            return _check_host_fit(sizes + [self._staging_bytes()], on_host = need - peak, slack = slack + extra)
+            return _check_host_fit(sizes, on_host = need - peak, slack = slack + extra, staging = self._staging_bytes())
         homes = {b.home for b in self.blocks if b.home is not None}
         for li, layer in enumerate(layers):
             if li not in self.pos:
@@ -1937,7 +1975,7 @@ class BlockSwap:
                     self._compress_beside_disk(fit_with)
                 # The recheck counted these blocks' originals as freed: free them before the ring takes its RAM.
                 self._prespill()
-                self._disk_tier = _disk().DiskTier(self._largest_disk_block(), slots = 2)
+                self._disk_tier = _disk().DiskTier(self._largest_disk_block(), slots = self._staging_slots)
                 for k in self._prespilled:
                     self.blocks[k].tier = self._disk_tier
                 if self._prespilled and getattr(self, "_host_own", None) is not None:
@@ -2045,9 +2083,10 @@ class BlockSwap:
         return max((b.nbytes() for k, b in enumerate(self.blocks) if self._on_disk(k)), default = 0)
 
     def _staging_bytes(self):
-        """Pinned staging the disk tier needs: two slots of its largest block (a read lands while one copies out)."""
+        """Pinned staging the disk tier needs: two slots of its largest block (a read lands while one copies out), or
+        one when host RAM has no room for the second."""
         largest = self._largest_disk_block()
-        return 2 * _disk().staging_slot_bytes(largest) if largest else 0
+        return getattr(self, "_staging_slots", 2) * _disk().staging_slot_bytes(largest) if largest else 0
 
     def _plan_disk(self, error):
         """Host RAM refused: keep the blocks that fit (sweep order), mark the rest for disk. False = re-raise."""
@@ -2066,15 +2105,20 @@ class BlockSwap:
             return False
         budget = _host_share(free) + sum(self._host_credit)
         limit = mod.host_limit_bytes()
+        capped = limit is not None and limit < budget
         if limit is not None:
             budget = min(budget, limit)
         largest = max(b.nbytes() for k, b in enumerate(self.blocks) if k in movable or b.disk is not None)
         # Staging ring, plus a block of release lag.
-        ring = 2 * mod.staging_slot_bytes(largest)
+        ring = getattr(self, "_staging_slots", 2) * mod.staging_slot_bytes(largest)
         if budget < ring:
+            slots = getattr(self, "_staging_slots", 2)
             raise ValueError(
-                f"Unsloth: offload_layers cannot fit even the disk tier's staging ring ({ring / 2**30:.2f} GiB, two "
-                f"of the largest swapped layer) in host RAM ({max(budget, 0) / 2**30:.2f} GiB usable). {error}")
+                f"Unsloth: offload_layers cannot fit even the disk tier's staging ring ({ring / 2**30:.2f} GiB, "
+                f"{'one slot' if slots == 1 else f'{slots} slots'} of the largest swapped layer) in host RAM "
+                f"({max(budget, 0) / 2**30:.2f} GiB usable"
+                + (f" under UNSLOTH_OFFLOAD_HOST_LIMIT; raise it to at least {_size_text(ring)}" if capped else "")
+                + f"). {error}")
         budget -= ring + largest
         registered = _can_register()
 
