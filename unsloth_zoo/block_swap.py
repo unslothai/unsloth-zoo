@@ -1903,18 +1903,20 @@ class BlockSwap:
                 # Not even with every movable layer on disk: the two-slot staging ring itself is over the host
                 # budget (a tight UNSLOTH_OFFLOAD_HOST_LIMIT). One slot still serves every disk layer, only without
                 # overlapping a read with the previous layer's copy to the card.
-                if not self._staging_bytes() or _disk().disk_tier_reason() is not None:
+                # Also when the plan refused before marking any block for disk (the ring was then its first miss).
+                if _disk().disk_tier_reason() is not None:
                     raise
-                two = self._staging_bytes()
                 self._staging_slots = 1
                 self._to_spill, self._spill_first, self._per_block_pack = set(), False, False
                 self._compress = compress0
                 self._decoders = {} if not compress0 else self._decoders
                 sizes, self._host_walk, need, peak, slack = host_walk()
                 fit()
-                print(f"Unsloth: offload_layers stages disk reads through one buffer ({_size_text(self._staging_bytes())}) "
-                      f"instead of two ({_size_text(two)}): host RAM has no room for the second, so a layer's read "
-                      "waits for the previous layer's copy to the card.")
+                one = self._staging_bytes()
+                if one:
+                    print(f"Unsloth: offload_layers stages disk reads through one buffer ({_size_text(one)}) instead "
+                          f"of two ({_size_text(2 * one)}): host RAM has no room for the second, so a layer's read "
+                          "waits for the previous layer's copy to the card.")
         except Exception:
             self._decoders = {}
             _end_host_session()
