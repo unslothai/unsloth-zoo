@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
+import inspect
 import os
 
 import pytest
@@ -25,8 +26,16 @@ def _config():
     )
 
 
+def _make_experts(config, limit):
+    # transformers < 5.26 take the clamp as `swiglu_limit`; 5.26+ read config.swiglu_limits[layer_idx] (0 disables it).
+    if "swiglu_limit" in inspect.signature(modeling.Step3p7Experts.__init__).parameters:
+        return modeling.Step3p7Experts(config, swiglu_limit = limit)
+    config.swiglu_limits = [0.0 if limit is None else limit] * config.num_hidden_layers
+    return modeling.Step3p7Experts(config, 0)
+
+
 def _experts(limit, seed = 0, scale = 1.5):
-    module = modeling.Step3p7Experts(_config(), swiglu_limit = limit)
+    module = _make_experts(_config(), limit)
     g = torch.Generator().manual_seed(seed)
     with torch.no_grad():
         module.gate_up_proj.copy_(torch.randn(E, 2 * I, H, generator = g) * scale)
@@ -193,9 +202,9 @@ def test_fp8_swap_keeps_the_layer_clamp_and_the_lora_aware_dispatch():
     assert not getattr(free, "_unsloth_own_apply_gate", False)
     assert config._experts_implementation == "grouped_mm"
 
-    native = modeling.Step3p7Experts(Step3p7TextConfig(
+    native = _make_experts(Step3p7TextConfig(
         hidden_size = FB, moe_intermediate_size = FB, n_routed_experts = E, num_attention_heads = 2,
-    ), swiglu_limit = 1.0)
+    ), 1.0)
     gate_up = torch.randn(16, 2 * FB) * 3
     torch.testing.assert_close(clamped._apply_gate(gate_up), native._apply_gate(gate_up))
     assert (free._apply_gate(gate_up) - native._apply_gate(gate_up)).abs().max() > 0.5
@@ -237,9 +246,9 @@ def test_fp8_experts_run_the_clamped_gate_through_the_unsloth_backend():
                 final[t] += F.linear(h, dense["down_proj"][e]) * top_k_weights[t, j].float()
         return final
 
-    native = modeling.Step3p7Experts(Step3p7TextConfig(
+    native = _make_experts(Step3p7TextConfig(
         hidden_size = FB, moe_intermediate_size = FB, n_routed_experts = E, num_attention_heads = 2,
-    ), swiglu_limit = 1.0)
+    ), 1.0)
     expected = reference(native._apply_gate)
     unclamped = reference(lambda x: F.silu(x.chunk(2, -1)[0]) * x.chunk(2, -1)[1])
     out = experts(hidden, top_k_index, top_k_weights).float()

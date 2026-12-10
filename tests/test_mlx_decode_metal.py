@@ -1711,13 +1711,17 @@ def _rounds_once(actual, exact, scale):
 @_needs_qwen4
 @_needs_stream
 # (8, 64) with lowrank 256 is a whole qmv_fast block for the up projection.
-@pytest.mark.parametrize("dtype, fold, rows, lowrank, quant", [
-    (mx.bfloat16, False, 3, 160, (4, 32)), (mx.bfloat16, True, 9, 160, (4, 32)), (mx.float16, False, 9, 160, (4, 32)),
-    (mx.float16, True, 3, 160, (4, 32)), (mx.bfloat16, False, 9, 256, (8, 64)), (mx.bfloat16, True, 33, 160, (4, 32)),
-    (mx.bfloat16, False, 33, 160, (4, 32))])
-def test_qwen4_stream_reads_keep_row_and_fold_arithmetic(dtype, fold, rows, lowrank, quant, monkeypatch):
+# norm32 keeps hc_norm.weight in fp32 beside half-precision projections.
+@pytest.mark.parametrize("dtype, fold, rows, lowrank, quant, norm32", [
+    (mx.bfloat16, False, 3, 160, (4, 32), False), (mx.bfloat16, True, 9, 160, (4, 32), False),
+    (mx.float16, False, 9, 160, (4, 32), False), (mx.float16, True, 3, 160, (4, 32), False),
+    (mx.bfloat16, False, 9, 256, (8, 64), False), (mx.bfloat16, True, 33, 160, (4, 32), False),
+    (mx.bfloat16, False, 33, 160, (4, 32), False), (mx.bfloat16, True, 3, 160, (4, 32), True)])
+def test_qwen4_stream_reads_keep_row_and_fold_arithmetic(dtype, fold, rows, lowrank, quant, norm32, monkeypatch):
     mx.random.seed(82)
     module = _stream_read(dtype, lowrank = lowrank, quant = quant); kernels = decode._qwen4_stream_kernels(); seen = []
+    if norm32:
+        module.hc_norm.weight = mx.random.normal(module.hc_norm.weight.shape) * 0.1
     monkeypatch.setattr(decode, "_QWEN4_STREAM_VERDICTS", {})
     def observed(**kw):
         out = kernels[0](**kw); seen.append(out); return out
@@ -1732,17 +1736,21 @@ def test_qwen4_stream_reads_keep_row_and_fold_arithmetic(dtype, fold, rows, lowr
         injected = forward._inject(branch, x, weights) if fold else x
         actual = forward._hyper_connection(module, injected)
     assert (actual[1] is not injected) == fold
-    normed, parts, hidden = seen[0]
+    inv_rms, parts, hidden = seen[0]
     expected_hidden = qwen4.Qwen4ExpBatchInvariantForward._inject(branch, x, weights) if fold else x
     _equal(actual[1], expected_hidden)
+    assert inv_rms.shape == (rows, 4) and inv_rms.dtype == mx.float32
+    normed = ((expected_hidden.reshape(rows, 4, 2560).astype(mx.float32) * inv_rms[..., None])
+              * (1.0 + module.hc_norm.weight.reshape(1, 4, 2560).astype(mx.float32))).reshape(x.shape)
     assert decode._qwen4_stream_matches(module, normed, parts)
     dense = lambda linear: np.array(mx.dequantize(
         linear.weight, linear.scales.astype(mx.float32), linear.biases.astype(mx.float32),
         group_size = linear.group_size, bits = linear.bits), np.float64).T
     h = np.array(expected_hidden.astype(mx.float32), np.float64).reshape(rows, 4, 2560)
     norm_weight = np.array(module.hc_norm.weight.astype(mx.float32), np.float64).reshape(4, 2560)
-    streams = h / np.sqrt((h * h).mean(-1, keepdims = True) + module.hc_norm.eps) * (1 + norm_weight)
-    np.testing.assert_allclose(np.array(normed, np.float64).reshape(streams.shape), streams, rtol = 1e-5, atol = 1e-30)
+    expected_inv = 1.0 / np.sqrt((h * h).mean(-1) + module.hc_norm.eps)
+    np.testing.assert_allclose(np.array(inv_rms, np.float64), expected_inv, rtol = 1e-5, atol = 1e-30)
+    streams = h * expected_inv[..., None] * (1 + norm_weight)
     flat = streams.reshape(rows, -1)
     down = flat @ dense(module.input_mix_weight_down) / 4
     up = (down / (1 + np.exp(-down))) @ dense(module.input_mix_weight_up)
@@ -1813,6 +1821,30 @@ def test_qwen4_stream_kernels_build_on_tensor_unit_gpus_without_fast_verify_hc(m
     finally:
         for fn in cached:
             fn.cache_clear()
+
+
+@_needs_qwen4
+@_needs_stream
+def test_qwen4_stream_down_picks_row_count_reuse_and_stays_batch_invariant(monkeypatch):
+    mx.random.seed(11)
+    module = _stream_read(mx.bfloat16, lowrank = 256, quant = (4, 64))
+    kernels = decode._qwen4_stream_kernels()
+    seen_rows = []
+    def observed(**kw):
+        seen_rows.append(dict(kw["template"])["ROWS"])
+        return kernels[0](**kw)
+    monkeypatch.setattr(decode, "_qwen4_stream_kernels", lambda: (observed, kernels[1]))
+    monkeypatch.setattr(decode, "_QWEN4_STREAM_VERDICTS", {})
+    plan = decode._qwen4_stream_plan(module, mx.zeros((8,), mx.bfloat16), True)
+    x = mx.random.normal((1, 5, 10240)).astype(mx.bfloat16)
+    branch = (mx.random.normal((1, 5, 2560)) * 8).astype(mx.bfloat16)
+    weights = (mx.random.normal((1, 5, 4)) * 2).astype(mx.bfloat16)
+    singles = [plan(module, x[:, i:i + 1], (branch[:, i:i + 1], weights[:, i:i + 1], x[:, i:i + 1])) for i in range(5)]
+    for rows, expected_reuse in ((1, 1), (2, 2), (3, 2), (4, 4), (5, 4)):
+        seen_rows.clear()
+        got = plan(module, x[:, :rows], (branch[:, :rows], weights[:, :rows], x[:, :rows]))
+        assert seen_rows == [expected_reuse]
+        _assert_same(got, tuple(mx.concatenate([s[j] for s in singles[:rows]], axis = 1) for j in range(3)))
 
 
 @_needs_qwen4

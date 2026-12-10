@@ -144,8 +144,9 @@ def _chunked(q, k, v, g, beta, scale, initial_state, output_final_state, mm_dtyp
     pad = N * C - T
     # float32 math (float64 inputs keep float64: the oracle tests run the same code exactly).
     acc = torch.float64 if q.dtype == torch.float64 else torch.float32
-    q, k, v = (x.transpose(1, 2).to(acc) for x in (q, k, v))
-    beta, g = beta.transpose(1, 2).to(acc), g.transpose(1, 2).to(acc)
+    # Dense copies: a preserve-format copy of a fused-conv column slice pins the compiled backward to one length's strides.
+    q, k, v = (x.transpose(1, 2).to(acc, memory_format = torch.contiguous_format) for x in (q, k, v))
+    beta, g = (x.transpose(1, 2).to(acc, memory_format = torch.contiguous_format) for x in (beta, g))
     if pad:
         # Zeros concatenated and the pad as N * C - T, not F.pad / (-T) % C: torch 2.4's dynamic shapes fail on the modulo.
         q, k, v = (torch.cat([x, x.new_zeros(B, H, pad, x.shape[-1])], dim = 2) for x in (q, k, v))
