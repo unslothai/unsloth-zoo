@@ -1,7 +1,11 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""patch_processor_call keeps each processor's positional order (Qwen2.5/3-Omni take text first)."""
+"""patch_processor_call keeps each processor's positional order (Qwen2.5/3-Omni take text first), and lets the
+tokenizer call `tokenizer("prompt")` reach an images-first processor (Gemma 4, Qwen3.5) as text."""
+
+import base64
+import io
 
 import pytest
 
@@ -41,3 +45,71 @@ def test_conversation_is_templated_positional_and_keyword(cls):
     positional = (CONVERSATION,) if cls is _TextFirst else (None, CONVERSATION)
     assert processor(*positional)["text"] == "hi<gen>"
     assert processor(text = CONVERSATION, add_generation_prompt = False)["text"] == "hi"
+
+
+
+PROMPT = "Below is an instruction that describes a task.\n\n### Instruction:\nContinue the sequence.\n\n### Response:\n"
+
+
+def _as_text(text):
+    return {"text": text, "images": None, "videos": None, "audio": None}
+
+
+def _as_images(images):
+    return {"text": None, "images": images, "videos": None, "audio": None}
+
+
+@pytest.mark.parametrize("text", [[PROMPT], [PROMPT, "Hi"], (PROMPT,), PROMPT, "Hello", [""], ""])
+def test_plain_text_in_the_images_slot_is_the_text_when_tensors_are_asked_for(text):
+    # The classic inference cell: tokenizer([prompt], return_tensors = "pt").
+    processor = patch_processor_call(_ImagesFirst())
+    assert processor(text, return_tensors = "pt") == _as_text(text)
+    assert processor(text, None, return_tensors = "np") == _as_text(text)
+    assert processor(text, text = None, return_tensors = "pt", padding = True) == _as_text(text)
+    # As lists a processor differs from a tokenizer ([[ids]] for one string, Gemma 4 pads a batch): left as it was.
+    assert processor(text) == _as_images(text)
+    assert processor(text, add_special_tokens = False, return_tensors = None) == _as_images(text)
+
+
+def _png_base64():
+    Image = pytest.importorskip("PIL.Image")
+    buffer = io.BytesIO()
+    Image.new("RGB", (2, 2)).save(buffer, format = "PNG")
+    return buffer.getvalue(), base64.b64encode(buffer.getvalue()).decode()
+
+
+def test_image_sources_stay_images(tmp_path):
+    processor = patch_processor_call(_ImagesFirst())
+    png, encoded = _png_base64()
+    (tmp_path / "picture").write_bytes(png)
+    sources = [
+        "https://example.com/cat.png",
+        "http://example.com/cat",
+        str(tmp_path / "picture"),  # an existing file, whatever its name
+        "missing_cat.PNG",  # a mistyped path keeps the image loader's error
+        "data:image/png;base64," + encoded,
+        encoded,
+        base64.encodebytes(png).decode(),  # MIME base64, with newlines
+        object(),
+    ]
+    for source in sources:
+        assert processor(source, return_tensors = "pt") == _as_images(source)
+        assert processor([source], return_tensors = "pt") == _as_images([source])
+    for batch in ([], ["https://example.com/cat.png", "a caption"], ["a caption", object()]):
+        assert processor(batch, return_tensors = "pt") == _as_images(batch)
+
+
+def test_plain_text_moves_only_without_text():
+    processor = patch_processor_call(_ImagesFirst())
+    # Text given: the first argument is the caller's image, as before.
+    assert processor(["not an image"], "hello", return_tensors = "pt")["images"] == ["not an image"]
+    assert processor(["not an image"], text = "hello", return_tensors = "pt")["images"] == ["not an image"]
+    assert processor(["a", "b"], text = CONVERSATION, return_tensors = "pt")["images"] == ["a", "b"]
+    # Named as images: no guess.
+    assert processor(images = ["not an image"], return_tensors = "pt") == _as_images(["not an image"])
+
+
+def test_text_first_processors_are_untouched():
+    processor = patch_processor_call(_TextFirst())
+    assert processor(["hello"], return_tensors = "pt") == _as_text(["hello"])
+    assert processor(None, ["not an image"], return_tensors = "pt")["images"] == ["not an image"]
