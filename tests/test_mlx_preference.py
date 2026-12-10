@@ -4489,7 +4489,7 @@ def test_the_grpo_trainer_counts_a_skipped_micro_step_as_a_trained_one(tmp_path,
     skipping = run()
     assert skipping[2] == ([0.5] if opening else [0.5, 1.0]) and skipping[3] == (2 if opening else 1)
     assert plans[0].sample_weighting[1] and len(plans) == 1 + (not opening) and all(plan._cce_bounds for plan in plans) and all(_dense_scorer.calls)  # noqa: E501
-    assert all(plan.sample_weighting is None for plan in plans[1:])  # ScaleRL weights training only, as CUDA Unsloth
+    assert all(plan.sample_weighting is None and plan.sampling is plans[0].sampling for plan in plans[1:])  # ScaleRL weights training only, as CUDA Unsloth; eval samples as training  # noqa: E501
     monkeypatch.setattr(GRPOBatchPlan, "skipped_stats", lambda self, index: None)
     full = run()
     assert full[3] == 4 and len(skipping[0]) == len(full[0]) == 2 - opening and np.abs(full[0][0]).max() > 0 and bool(full[0][-1].any()) == opening  # noqa: E501
@@ -5112,7 +5112,7 @@ def test_grpo_plan_drops_the_previous_generation_before_generating_the_next(monk
     assert len(held) == 2 and held == [None, None]
 
 
-def test_grpo_old_logps_come_from_the_rollout_only_when_asked_and_sampled_unfiltered_as_scored(monkeypatch, tmp_path):
+def test_grpo_old_logps_come_from_the_rollout_only_when_asked_and_tokenizer_only(monkeypatch, tmp_path):
     import numpy as np
     from unsloth_zoo.mlx import generate as generate_module, grpo
     seen, sampled = [], [-0.5, -0.25, -0.125]  # a stopped row also scores its EOS
@@ -5124,8 +5124,9 @@ def test_grpo_old_logps_come_from_the_rollout_only_when_asked_and_sampled_unfilt
         [{"prompt": "a" * (index + 1)} for index in range(2)], DecodingTokenizer(), num_generations=2, batch_size=2,
         steps_per_generation=2, num_iterations=2, sampling=grpo.GRPOSampling(max_tokens=3, **sampling), max_seq_length=8,
         shuffle=False, num_batches=4, **{"grad_accum": 1, "rollout_logprobs_as_old": True, **kwargs})
-    for case in ({"score_temperature": 0.7}, {"processor": _grpo_vision_processor()}, *({"sampling": dict([filter])} for filter in (("top_k", 1), ("top_p", 0.9), ("min_p", 0.1), ("repetition_penalty", 1.1)))):
-        with pytest.warns(UserWarning, match="scoring temperature"): assert build(**case).rollout_old is False  # noqa: E701
+    with pytest.warns(UserWarning, match="tokenizer-only"): assert build(processor=_grpo_vision_processor()).rollout_old is False  # noqa: E501, E701
+    for case in ({"score_temperature": 0.7}, *({"sampling": dict([filter])} for filter in (("top_k", 1), ("top_p", 0.9), ("min_p", 0.1), ("repetition_penalty", 1.1)))):  # as CUDA  # noqa: E501
+        assert build(**case).rollout_old is True
     (plan := build()).bind(lambda ids: pytest.fail("scored by a forward"), [lambda completions, **_: [0.0] * len(completions)], trainer_state=types.SimpleNamespace(num_input_tokens_seen=0))  # noqa: E501
     for tokens, lengths, *_, old, _ in (plan[0], plan[1]):
         for row, (start, end) in zip(old.tolist(), lengths.tolist()):
@@ -5135,36 +5136,46 @@ def test_grpo_old_logps_come_from_the_rollout_only_when_asked_and_sampled_unfilt
     assert aligned.rollout_old and aligned.with_old_logps and not build(first_pass_old_logps=True)._first_pass_slots
     noisy = lambda **kwargs: build(grad_accum=4, rollout_logprobs_as_old=False, sampler_logprobs=True, score_old_logps=True, first_pass_old_logps=True, **kwargs)  # noqa: E501, E731
     assert noisy().with_old_logps and not noisy()._first_pass_slots and not build(grad_accum=4, rollout_logprobs_as_old=False).with_old_logps  # noqa: E501
-    with pytest.warns(UserWarning, match="correction is off"): assert not noisy(sampling={"top_p": 0.9}).with_old_logps  # nothing to correct  # noqa: E501, E701
+    with pytest.warns(UserWarning, match="correction is off"): assert not noisy(processor=_grpo_vision_processor()).with_old_logps  # nothing to correct  # noqa: E501, E701
     assert grpo.grpo_stochastic_forward(None, types.SimpleNamespace(neftune_noise_alpha=5.0)) and not grpo.grpo_stochastic_forward(_tiny_model(lora=True), types.SimpleNamespace())  # noqa: E501
     from unsloth_zoo.mlx.utils import iter_mlx_lora_modules
     assert (lora := _tiny_model(lora=True)) and [setattr(module, "dropout", types.SimpleNamespace(_p_1=0.9)) for _, module in iter_mlx_lora_modules(lora)] and grpo.grpo_stochastic_forward(lora, types.SimpleNamespace()) and not grpo.grpo_stochastic_forward(lora, types.SimpleNamespace(disable_dropout=True))  # noqa: E501
     evaluate = lambda **kwargs: grpo.create_grpo_eval_plan([{"prompt": "a"}] * 2, DecodingTokenizer(), num_generations=2, batch_size=2, max_seq_length=8, **{"rollout_logprobs_as_old": True, **kwargs})  # noqa: E501, E731
-    assert (eligible := evaluate(sampling=grpo.GRPOSampling(max_tokens=3))).rollout_old and eligible.with_old_logps and evaluate(sampling=grpo.GRPOSampling(max_tokens=3, top_p=0.9)).with_old_logps is False  # noqa: E501
+    assert (eligible := evaluate(sampling=grpo.GRPOSampling(max_tokens=3))).rollout_old and eligible.with_old_logps and evaluate(sampling=grpo.GRPOSampling(max_tokens=3), processor=_grpo_vision_processor()).with_old_logps is False  # noqa: E501
     # A sampler KL without the bypass carries the sampler's log-probs in a trailing slot instead.
     (plan := build(grad_accum=4, rollout_logprobs_as_old=False, sampler_logprobs=True)).bind(lambda ids: pytest.fail("scored by a forward"), [lambda completions, **_: [0.0] * len(completions)], trainer_state=types.SimpleNamespace(num_input_tokens_seen=0))  # noqa: E501
     (_, lengths, *_, old, _, _, _, _, sampling), family = plan[0], plan.batch_family(0)
     assert old is None and family[-1] == ((2, "sequence-1"), "float32") and seen[-1].logprob_arrays and seen[-1].logits_warp is not None  # noqa: E501
     assert all(row[start - 1:end - 1] == sampled[:end - start] for row, (start, end) in zip(sampling.tolist(), lengths.tolist()))
     assert not build(sampler_logprobs=True).sampler_logps and evaluate(rollout_logprobs_as_old=False, sampler_logprobs=True, sampling=grpo.GRPOSampling(max_tokens=3)).sampler_logps  # noqa: E501
-    with pytest.warns(UserWarning, match="sampler KL compares"): assert not build(rollout_logprobs_as_old=False, sampler_logprobs=True, sampling={"top_p": 0.9}).sampler_logps  # noqa: E501, E701
+    with pytest.warns(UserWarning, match="sampler KL compares"): assert not build(rollout_logprobs_as_old=False, sampler_logprobs=True, processor=_grpo_vision_processor()).sampler_logps  # noqa: E501, E701
+    for untruncated in (False, True):  # under top-p, the processed rows, or (IS) rows from before the filters the draw applies  # noqa: E501
+        (plan := build(grad_accum=4, rollout_logprobs_as_old=False, sampler_logprobs=True, sampling={"top_p": 0.6, "temperature": 0.5}, untruncated_logprobs=untruncated)).bind(lambda ids: pytest.fail("scored by a forward"), [lambda completions, **_: [0.0] * len(completions)], trainer_state=types.SimpleNamespace(num_input_tokens_seen=0))  # noqa: E501
+        recorded = (plan[0], np.array(seen[-1].logits_warp(grpo.mx.array([[1.0, 0.0, -3.0]]))))[1]
+        assert np.allclose(recorded, [[2.0, 0.0, -6.0]] if untruncated else [[2.0, -np.inf, -np.inf]]) and (seen[-1].draw_filter is None) != untruncated  # noqa: E501
+        assert not untruncated or np.array_equal(np.array(seen[-1].draw_filter(grpo.mx.array(recorded))), [[2.0, -np.inf, -np.inf]])  # noqa: E501
     # Score centering carries each row's sampler head, laid out as its log-probs, and forwards every micro-step.
     (plan := build(grad_accum=4, rollout_logprobs_as_old=False, sampler_head=2)).bind(lambda ids: pytest.fail("scored by a forward"), [lambda completions, **_: [0.0] * len(completions)], trainer_state=types.SimpleNamespace(num_input_tokens_seen=0))  # noqa: E501
     (_, lengths, *_, sampling, (ids, logps)), family = plan[1], plan.batch_family(1)  # past the generation's first micro-batch
     assert sampling is None and family[-2:] == (None, (((2, "sequence-1", 2), "int32"), ((2, "sequence-1", 2), "float32"))) and seen[-1].logprob_top_k == 2 and seen[-1].logits_warp is not None and plan.forward_zero_advantage  # noqa: E501
     assert all(row[start - 1:end - 1] == head(end - start, start) and row[:start - 1] == [[-1, -1]] * (start - 1) and np.allclose(values[start - 1:end - 1], np.array(head(end - start, start)) * -0.5) for row, values, (start, end) in zip(ids.tolist(), np.array(logps), lengths.tolist()))  # noqa: E501
-    with pytest.warns(UserWarning, match="score centering needs"): assert not build(rollout_logprobs_as_old=False, sampler_head=2, sampling={"top_p": 0.9}).sampler_head  # noqa: E501, E701
+    with pytest.warns(UserWarning, match="score centering needs"): assert not build(rollout_logprobs_as_old=False, sampler_head=2, processor=_grpo_vision_processor()).sampler_head  # noqa: E501, E701
     assert evaluate(rollout_logprobs_as_old=False, sampler_head=2, sampling=grpo.GRPOSampling(max_tokens=3)).sampler_head == 2 and build().sampler_head == 0 and not build().forward_zero_advantage  # noqa: E501
     reinforce = lambda **kw: _grpo_config(tmp_path, loss_type="reinforce", **kw)  # noqa: E731
-    monkeypatch.delenv("UNSLOTH_GRPO_ROLLOUT_LOGPROBS_AS_OLD", raising=False)
+    monkeypatch.delenv("UNSLOTH_GRPO_ROLLOUT_LOGPROBS_AS_OLD", raising=False), monkeypatch.delenv("UNSLOTH_VLLM_UNTRUNCATED_LOGPROBS", raising=False)  # noqa: E501
     for value, k in (("0", 0), ("on", 32), ("+7", 7)):
         monkeypatch.setenv("UNSLOTH_GRPO_SCORE_CENTERING", value)
         assert grpo.grpo_score_centering_k(reinforce()) == k and grpo.grpo_score_centering_k(reinforce(vllm_importance_sampling_correction=True, rollout_logprobs_as_old=True)) == k  # noqa: E501
     with pytest.warns(UserWarning, match="score centering scores the full logits"): assert not grpo.grpo_prefix_grouping(reinforce(prefix_grouper=True), score_centering=k)  # noqa: E501, E701
-    refused = reinforce(prefix_grouper=True, per_device_train_batch_size=8, num_generations=4, gradient_accumulation_steps=1, steps_per_generation=1, top_p=0.9)  # noqa: E501
+    refused = reinforce(prefix_grouper=True, per_device_train_batch_size=8, num_generations=4, gradient_accumulation_steps=1, steps_per_generation=1, repetition_penalty=1.1)  # noqa: E501
     assert grpo.grpo_prefix_grouping(refused, score_centering=grpo.grpo_score_centering_k(refused, warn=False))  # a refused request decides nothing  # noqa: E501
-    for config, kw in ((_grpo_config(tmp_path), {}), (reinforce(), dict(vllm=True)), (reinforce(vllm_importance_sampling_correction=True), {}), (reinforce(top_p=0.9), {}), (reinforce(), dict(processor=object()))):  # noqa: E501
+    for config, kw in ((_grpo_config(tmp_path), {}), (reinforce(), dict(vllm=True)), (reinforce(vllm_importance_sampling_correction=True), {}), (reinforce(repetition_penalty=1.1), {}), (reinforce(generation_kwargs={"temperature": 0.5}), {}), (reinforce(vllm_importance_sampling_correction=True, rollout_logprobs_as_old=True, top_p=0.9), {}), (reinforce(), dict(processor=object()))):  # noqa: E501
         with pytest.warns(UserWarning, match="score centering"): assert grpo.grpo_score_centering_k(config, **kw) == 0  # noqa: E701
+    assert grpo.grpo_score_centering_k(reinforce(top_k=5, min_p=0.1)) == k  # the processed rows: the sampler's own q, as CUDA
+    monkeypatch.setenv("UNSLOTH_VLLM_UNTRUNCATED_LOGPROBS", "0")
+    assert grpo.grpo_score_centering_k(reinforce(vllm_importance_sampling_correction=True, rollout_logprobs_as_old=True, top_p=0.9)) == k  # noqa: E501
+    assert not grpo.grpo_untruncated_logprobs(reinforce(vllm_importance_sampling_correction=True)) and monkeypatch.delenv("UNSLOTH_VLLM_UNTRUNCATED_LOGPROBS") is None and grpo.grpo_untruncated_logprobs(reinforce(vllm_importance_sampling_correction=True))  # noqa: E501
+    with pytest.warns(UserWarning, match="corrects for the penalty"): reinforce(vllm_importance_sampling_correction=True, repetition_penalty=1.2)  # noqa: E701
     with pytest.raises(ValueError, match="head size k >= 2"): grpo.grpo_score_centering_k(monkeypatch.setenv("UNSLOTH_GRPO_SCORE_CENTERING", "-3") or reinforce())  # noqa: E501, E701
     monkeypatch.delenv("UNSLOTH_GRPO_SCORE_CENTERING")
     monkeypatch.setenv("UNSLOTH_GRPO_ROLLOUT_LOGPROBS_AS_OLD", "1")
@@ -5646,6 +5657,7 @@ def test_the_grpo_trainer_trains_logs_and_syncs_as_trl(tmp_path, monkeypatch, ca
     seen, active, syncs, plans = [], [], [], []
     make = trainer_module.create_grpo_batch_plan
     monkeypatch.setattr(trainer_module, "create_grpo_batch_plan", lambda *a, **kw: plans.append(kw) or make(*a, **kw))
+    monkeypatch.setattr(trainer_module, "grpo_untruncated_logprobs", lambda args: "the run's own")
 
     def length(prompts, completions, completion_ids, trainer_state, **kwargs):
         seen.append((trainer_state, trainer_state.global_step, trainer_state.num_input_tokens_seen, kwargs["answer"]))
@@ -5696,7 +5708,7 @@ def test_the_grpo_trainer_trains_logs_and_syncs_as_trl(tmp_path, monkeypatch, ca
     assert report.action in ("exact", "bucket") and report.raw_widths == 2  # rungs 32 and 64
     assert logged[0]["reward"] == 2.0 and plans[0]["sampling"].top_k == 7
     # TRL samples at generation_kwargs' temperature but scores at args.temperature.
-    assert (plans[0]["sampling"].temperature, plans[0]["score_temperature"], plans[0]["rollout_logprobs_as_old"], plans[0]["sampler_logprobs"]) == (0.5, 1.0, False, False)  # noqa: E501
+    assert (plans[0]["sampling"].temperature, plans[0]["score_temperature"], plans[0]["rollout_logprobs_as_old"], plans[0]["sampler_logprobs"], plans[0]["untruncated_logprobs"]) == (0.5, 1.0, False, False, "the run's own")  # noqa: E501
     assert (plans[0]["scale_rewards"], plans[0]["shuffle"], plans[0]["seed"], plans[0]["with_reference"], plans[0]["group_by_length"]) == (  # noqa: E501
         "batch", False, 5, beta != 0, False)  # bnpo keeps its random grouping
 

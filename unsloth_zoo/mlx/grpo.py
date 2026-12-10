@@ -944,6 +944,25 @@ def _rollout_sampling(sampling, prompt_ids, always_float32=False):
     return (hf_logits_warper(sampling, prompt_ids),), None
 
 
+def grpo_untruncated_logprobs(config):
+    """CUDA Unsloth's capture rule: rollout log-prob rows stop before top-k / top-p / min-p when importance sampling
+    correction is requested, unless UNSLOTH_VLLM_UNTRUNCATED_LOGPROBS=0; otherwise the processed (renormalised) rows."""
+    return bool(config.vllm_importance_sampling_correction) and os.environ.get("UNSLOTH_VLLM_UNTRUNCATED_LOGPROBS", "1") != "0"
+
+
+def _rollout_draw(sampling, untruncated):
+    """(the sampling recorded rows follow, a draw filter): untruncated rows leave top-k / top-p / min-p to the draw."""
+    if not untruncated or not _filtered(sampling):
+        return sampling, None
+    kept = dataclasses.replace(sampling, temperature=1.0)
+    return (dataclasses.replace(sampling, top_k=None, top_p=1.0, min_p=None),
+            lambda logprobs: hf_logits_filter(kept, logprobs.astype(mx.float32)))
+
+
+def _filtered(sampling):
+    return sampling.top_p < 1.0 or bool(sampling.top_k) or bool(sampling.min_p)
+
+
 def _kv_element_bytes(model):
     """Bytes of a cached K or V element: the embedding's output dtype, which attention keeps; bf16's when unknown."""
     named = getattr(model, "named_modules", None)
@@ -1115,7 +1134,7 @@ class GRPOBatchPlan:
         processor=None, model_config=None, vision=False, rollout_old=False, group_by_length=False, layout_block=1,
         skip_zero_advantage=False, forward_zero_advantage=False, sample_weighting=None, media_signatures=None,
         prefix_grouping=False,
-        first_pass_slots=0, sampler_logps=False, sampler_head=0,
+        first_pass_slots=0, sampler_logps=False, sampler_head=0, untruncated_logps=False,
     ):
         self._dataset = dataset
         self._first_pass_slots = first_pass_slots
@@ -1140,6 +1159,7 @@ class GRPOBatchPlan:
         self.rollout_old = rollout_old
         self.sampler_logps = sampler_logps
         self.sampler_head = sampler_head
+        self.untruncated_logps = untruncated_logps
         self.with_reference = with_reference
         self.max_seq_length = max_seq_length
         self.seed = seed
@@ -1499,13 +1519,14 @@ class GRPOBatchPlan:
             return self._finish_generation(visit, prompts, read, encoded, self._generate_vllm(visit, prompts))
         engine = None if images else generate_module.text_engine_model(self._model)
         text = engine is not None
+        recorded, draw = _rollout_draw(self.sampling, self.untruncated_logps and self._captures)
         requests = [
             GenerationRequest(
                 prompt_token_ids=self._prompt_ids[prompt],
                 vision_inputs=encoded[prompt][3] if encoded else None,
                 max_tokens=self._max_tokens[prompt],
                 sampling=SamplingParams(temperature=1.0, seed=_derived_seed(self.seed, visit, 0, row)),
-                logits_processors=_rollout_sampling(self.sampling, self._prompt_ids[prompt])[0],
+                logits_processors=_rollout_sampling(recorded, self._prompt_ids[prompt])[0],
             )
             for row, prompt in enumerate(prompts)
         ]
@@ -1517,8 +1538,8 @@ class GRPOBatchPlan:
         share = rows >= len(requests) and not (native and _length_dependent_ropes(self._model))
         defaults = GenerationDefaults(
             max_tokens=self.sampling.max_tokens, stop_token_ids=(self.eos_id,),
-            logits_warp=_rollout_sampling(self.sampling, (), self._captures)[1], batched_draws=True,
-            logprob_arrays=self._captures, logprob_top_k=self.sampler_head,
+            logits_warp=_rollout_sampling(recorded, (), self._captures)[1], batched_draws=True,
+            logprob_arrays=self._captures, logprob_top_k=self.sampler_head, draw_filter=draw,
             token_ids_only=True,  # completions are decoded once, after the cut
             completion_batch_size=rows, share_prompt_prefill=share,
             # Rows prefilled already start decoding at once; full prompts keep the ordinary prefill width.
@@ -1933,6 +1954,7 @@ def create_grpo_batch_plan(
     prefix_grouping=False,
     first_pass_old_logps=False,
     rollout_logprobs_as_old=False, sampler_logprobs=False, score_old_logps=False, sampler_head=0,
+    untruncated_logprobs=False,
 ):
     """Encode prompts once; TRL RepeatSampler schedule; batch_size counts completions;
     group_by_length sorts rows by length within each optimizer step; skip_zero_advantage puts
@@ -1950,16 +1972,16 @@ def create_grpo_batch_plan(
     chunk = batch_size * steps_per_generation // num_generations
     repeats = steps_per_generation * num_iterations
     score_temperature = sampling.temperature if score_temperature is None else score_temperature
-    rollout_old = bool(rollout_logprobs_as_old) and _rollout_logps_untruncated(sampling, score_temperature, processor)
+    rollout_old = bool(rollout_logprobs_as_old) and processor is None
     if rollout_logprobs_as_old and not rollout_old:
         warnings.warn(
-            "Unsloth MLX GRPO: rollout_logprobs_as_old needs tokenizer-only rollouts sampled at the scoring temperature "
-            "with no top-k, top-p, min-p or repetition penalty; pi_old is the trainer's own instead.",
+            "Unsloth MLX GRPO: rollout_logprobs_as_old needs tokenizer-only rollouts; pi_old is the trainer's own "
+            "instead.",
             stacklevel=2,
         )
-    sampler_logps = _sampler_logps(sampler_logprobs, rollout_old, sampling, score_temperature, processor)
+    sampler_logps = _sampler_logps(sampler_logprobs, rollout_old, processor)
     score_old_logps = score_old_logps and sampler_logps  # only where the correction it serves is on
-    sampler_head = _sampler_head(sampler_head, sampling, score_temperature, processor)
+    sampler_head = _sampler_head(sampler_head, processor)
     # Score centering's metrics are taken over every micro-step, as CUDA Unsloth's.
     forward_zero_advantage = forward_zero_advantage or bool(sampler_head)
     # Bypass batches take pi_old from the rollout whatever the schedule, as CUDA Unsloth; score_old_logps scores it apart.
@@ -2000,51 +2022,44 @@ def create_grpo_batch_plan(
         skip_zero_advantage=skip_zero_advantage, forward_zero_advantage=forward_zero_advantage,
         sample_weighting=sample_weighting, media_signatures=signatures,
         prefix_grouping=prefix_grouping, first_pass_slots=first_pass,
-        sampler_logps=sampler_logps, sampler_head=sampler_head,
+        sampler_logps=sampler_logps, sampler_head=sampler_head, untruncated_logps=untruncated_logprobs,
     )
 
 
 
-def _sampler_logps(requested, rollout_old, sampling, score_temperature, processor, warn=True):
+def _sampler_logps(requested, rollout_old, processor, warn=True):
     """Whether rollouts record the sampler's log-probs apart from pi_old: requested, eligible, and not the bypass's."""
     if not requested or rollout_old:
         return False
-    if _rollout_logps_untruncated(sampling, score_temperature, processor):
+    if processor is None:
         return True
     if warn:
         warnings.warn(
-            "Unsloth MLX GRPO: the sampler's own log-probs need tokenizer-only rollouts sampled at the scoring "
-            "temperature with no top-k, top-p, min-p or repetition penalty; importance sampling correction is off, "
-            "and the sampler KL compares the policy with pi_old, or with itself where no old log-probs are scored.",
+            "Unsloth MLX GRPO: the sampler's own log-probs need tokenizer-only rollouts; importance sampling correction "
+            "is off, and the sampler KL compares the policy with pi_old, or with itself where no old log-probs are scored.",
             stacklevel=3,
         )
     return False
 
 
-def _sampler_head(k, sampling, score_temperature, processor, warn=True):
-    """k where the rollouts' top-k log-probs are the sampler's own (untruncated) distribution, else 0."""
-    if not k or _rollout_logps_untruncated(sampling, score_temperature, processor):
+def _sampler_head(k, processor, warn=True):
+    """k where the rollouts record the sampler's top-k log-probs, else 0."""
+    if not k or processor is None:
         return k
     if warn:
         warnings.warn(
-            "Unsloth MLX GRPO: score centering needs the sampler's own log-probs: tokenizer-only rollouts sampled at "
-            "the scoring temperature with no top-k, top-p, min-p or repetition penalty; score centering is off.",
+            "Unsloth MLX GRPO: score centering needs the sampler's own log-probs from tokenizer-only rollouts; score "
+            "centering is off.",
             stacklevel=3,
         )
     return 0
-
-
-def _rollout_logps_untruncated(sampling, score_temperature, processor):
-    """Whether the MLX engine's rollout log-probs are the sampler's untruncated log_softmax(logits / T)."""
-    filtered = sampling.top_p < 1.0 or bool(sampling.top_k) or bool(sampling.min_p) or sampling.repetition_penalty != 1.0
-    return processor is None and not filtered and sampling.temperature == score_temperature
 
 
 def create_grpo_eval_plan(
     dataset, tokenizer, *, num_generations, batch_size, sampling, max_seq_length,
     score_temperature=None, scale_rewards="group", mask_truncated_completions=False,
     with_reference=False, max_prompt_length=None, seed=None, processor=None, model_config=None,
-    rollout_logprobs_as_old=False, sampler_logprobs=False, sampler_head=0,
+    rollout_logprobs_as_old=False, sampler_logprobs=False, sampler_head=0, untruncated_logprobs=False,
 ):
     """TRL's eval RepeatSampler order, one generation per batch_size completions (last batch may be short), on its own
     seed stream without advancing num_input_tokens_seen; no ScaleRL sample weights, as CUDA Unsloth weights training only."""
@@ -2059,7 +2074,7 @@ def create_grpo_eval_plan(
     schedule = tuple(tuple(order[start:start + chunk]) for start in range(0, len(order), chunk))
     score_temperature = sampling.temperature if score_temperature is None else score_temperature
     # Training's own decision on the same sampling: eval scores the loss training optimizes.
-    rollout_old = bool(rollout_logprobs_as_old) and _rollout_logps_untruncated(sampling, score_temperature, processor)
+    rollout_old = bool(rollout_logprobs_as_old) and processor is None
     return GRPOBatchPlan(
         dataset, tokenizer, prompt_ids, max_tokens, schedule,
         cycle_length=len(schedule), num_generations=num_generations,
@@ -2069,8 +2084,8 @@ def create_grpo_eval_plan(
         with_old_logps=rollout_old, with_reference=with_reference, max_seq_length=max_seq_length,
         seed=_derived_seed(seed, 1), counts_tokens=False,
         processor=processor, model_config=model_config, vision=vision, rollout_old=rollout_old,
-        sampler_logps=_sampler_logps(sampler_logprobs, rollout_old, sampling, score_temperature, processor, warn=False),
-        sampler_head=_sampler_head(sampler_head, sampling, score_temperature, processor, warn=False),
+        sampler_logps=_sampler_logps(sampler_logprobs, rollout_old, processor, warn=False),
+        sampler_head=_sampler_head(sampler_head, processor, warn=False), untruncated_logps=untruncated_logprobs,
     )
 
 _GENERATION_KWARGS = (
@@ -2165,7 +2180,8 @@ def grpo_importance_sampling(config):
 def grpo_score_centering_k(config, *, vllm=False, processor=None, warn=True):
     """Head size k UNSLOTH_GRPO_SCORE_CENTERING asks for (0 / off, 1 / on = 32, an integer >= 2 = k), 0 where it cannot
     center the loss's own score, as CUDA Unsloth: REINFORCE only, on the MLX engine's rollouts of the sampler's own
-    distribution, and with an IS weight only under the bypass, where the head and the sampled token share one weight."""
+    distribution (the processed rows, or unfiltered sampling), and with an IS weight only under the bypass, where the
+    head and the sampled token share one weight."""
     value = os.environ.get("UNSLOTH_GRPO_SCORE_CENTERING", "0").strip().lower()
     if value in ("", "0", "false", "off", "no"):
         return 0
@@ -2175,14 +2191,21 @@ def grpo_score_centering_k(config, *, vllm=False, processor=None, warn=True):
         k = 0
     if k < 2:
         raise ValueError(f"Unsloth MLX GRPO: UNSLOTH_GRPO_SCORE_CENTERING must be 0, 1 or a head size k >= 2, got {value!r}.")
+    sampling = grpo_sampling(config)
+    blockers = [f"repetition_penalty={sampling.repetition_penalty}"] * (sampling.repetition_penalty != 1.0) + [
+        f"rollout temperature={sampling.temperature} != trainer temperature={config.temperature}"
+    ] * (sampling.temperature != config.temperature)
     reason = (
         "needs loss_type='reinforce'" if config.loss_type != "reinforce"
         else "needs the MLX engine's own log-probs, which vLLM rollouts do not return" if vllm
         else "with importance sampling correction needs rollout_logprobs_as_old, so the head and the sampled token "
              "share one weight" if config.vllm_importance_sampling_correction and not config.rollout_logprobs_as_old
-        else "needs the sampler's own log-probs: tokenizer-only rollouts sampled at the scoring temperature with no "
-             "top-k, top-p, min-p or repetition penalty"
-        if not _rollout_logps_untruncated(grpo_sampling(config), config.temperature, processor)
+        else "needs the sampler's own log-probs from tokenizer-only rollouts" if processor is not None
+        else "needs the sampler's own log-probs, but the rollouts record them from before top-k / top-p / min-p (set "
+             "UNSLOTH_VLLM_UNTRUNCATED_LOGPROBS=0, or sample without those filters)"
+        if grpo_untruncated_logprobs(config) and _filtered(sampling)
+        else "needs the sampler's q to be the policy's own distribution, but the rollouts use " + ", ".join(blockers)
+        if blockers
         else None
     )
     if reason and warn:
@@ -2606,7 +2629,14 @@ def resolve_grpo_config(config):
     _resolve_scalerl_options(config)
     _resolve_prefix_grouper(config)
     grpo_objective(config)
-    grpo_sampling(config)
+    penalty = grpo_sampling(config).repetition_penalty
+    if config.vllm_importance_sampling_correction and penalty != 1.0:
+        warnings.warn(
+            f"Unsloth MLX GRPO: rollouts use repetition_penalty={penalty} with importance sampling correction "
+            "requested. The sampler applies it before it records its log-probs and the trainer does not replay it, so "
+            "wherever the correction runs, the importance ratio also corrects for the penalty itself, as on CUDA Unsloth.",
+            stacklevel=3,
+        )
 
 
 def format_completions(sample, step, limit=None):

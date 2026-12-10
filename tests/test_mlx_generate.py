@@ -460,6 +460,20 @@ def test_metal_limit_snapshots_leave_a_held_wired_limit_alone(monkeypatch):
     assert sets == [("memory", 7), ("cache", 6), ("wired", 3)]
 
 
+def test_draw_filter_draws_from_the_filtered_row_on_every_sampler_route(monkeypatch):
+    import mlx.core as mx, unsloth_zoo.mlx.generate as engine  # noqa: E401
+    drawn, argmax = [], lambda logprobs: mx.argmax(logprobs, axis=-1)
+    Generator = type("Generator", (_OpenBatchGenerator,), {"insert": lambda self, prompts, max_tokens=None, samplers=None, logits_processors=None: drawn.extend(samplers) or _OpenBatchGenerator.insert(self, prompts, max_tokens),
+                                                     "next_generated": lambda self: [setattr(event, "logprobs", mx.array(event.logprobs)) or event for event in _OpenBatchGenerator.next_generated(self)]})  # noqa: E501
+    monkeypatch.setattr(engine, "_BatchedDraws", type("Shared", (), {"serves": staticmethod(lambda _: True), "__init__": lambda self, _: None, "register": lambda *_: None, "release": lambda *_: None, "__call__": lambda self, logprobs: argmax(logprobs)}))  # noqa: E501
+    for batched, params in ((True, SamplingParams(temperature=1.0, seed=1)), (False, SamplingParams(temperature=0.0, seed=1)), (False, SamplingParams())):  # shared, seeded, make_sampler  # noqa: E501
+        adapter = object.__new__(_TextBatchAdapter)
+        adapter.model, adapter.tokenizer, adapter.batch_generator_type, adapter.make_sampler, adapter.sample_utils = object(), _CharTokenizer(), Generator, lambda **_: argmax, None  # noqa: E501
+        adapter.defaults = GenerationDefaults(token_ids_only=True, logprob_arrays=True, batched_draws=batched, draw_filter=lambda logprobs: mx.where(mx.arange(4) == 0, -mx.inf, logprobs))  # noqa: E501
+        _results(adapter.stream([GenerationRequest(prompt_token_ids=[9], sampling=params)] * (1 + batched)))
+    assert drawn[0] is drawn[1] and [sampler(mx.array([[0.0, -1.0, -2.0, -3.0]])).item() for sampler in drawn] == [1] * 4 and pytest.raises(ValueError, GenerationDefaults, draw_filter=argmax) and pytest.raises(TypeError, GenerationDefaults, logprob_arrays=True, draw_filter=1)  # noqa: E501
+
+
 def test_generation_mode_releases_lock_when_limit_restore_raises(monkeypatch):
     model = types.SimpleNamespace(training=True)
     model.named_modules = lambda: [("", model)]

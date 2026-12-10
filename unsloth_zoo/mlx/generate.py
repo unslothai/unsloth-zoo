@@ -170,7 +170,8 @@ class SamplingParams:
 class GenerationDefaults:
     """stop_token_ids replaces the EOS set; token_ids_only skips detokenizing and log-prob reads;
     logits_warp applies to rows without logits processors; batched_draws needs one shared
-    temperature and no other filter; share_prompt_prefill prefills shared prompts once."""
+    temperature and no other filter; share_prompt_prefill prefills shared prompts once; draw_filter maps each step's
+    log-prob rows for the draw only (leaving its input unchanged), so logprob_arrays record the rows before it."""
 
     max_tokens: int = 256
     sampling: SamplingParams = field(default_factory=SamplingParams)
@@ -191,11 +192,15 @@ class GenerationDefaults:
     share_prompt_prefill: bool = False
     # With logprob_arrays, each recorded log-prob's row's k best entries (GenerationResult.logprob_head).
     logprob_top_k: int = 0
+    draw_filter: Callable[[Any], Any] | None = None
 
     def __post_init__(self):
         _validate_positive_int(self.max_tokens, "defaults.max_tokens")
-        if self.logits_warp is not None and not callable(self.logits_warp):
-            raise TypeError("defaults.logits_warp must be callable.")
+        for name in ("logits_warp", "draw_filter"):
+            if getattr(self, name) is not None and not callable(getattr(self, name)):
+                raise TypeError(f"defaults.{name} must be callable.")
+        if self.draw_filter is not None and not self.logprob_arrays:
+            raise ValueError("defaults.draw_filter needs logprob_arrays.")
         for name in ("token_ids_only", "logprob_arrays", "batched_draws", "share_prompt_prefill"):
             if not isinstance(getattr(self, name), bool):
                 raise TypeError(f"defaults.{name} must be a bool.")
@@ -1127,6 +1132,10 @@ class _BatchedDraws(_RowKeys):
     def __call__(self, logprobs):
         uids, self._admitted = self._admitted or list(self._generator._generation_batch.uids), None
         return self.draw(uids, logprobs)
+
+
+def _filtered_draw(sampler, draw_filter):
+    return sampler if draw_filter is None else lambda logprobs: sampler(draw_filter(logprobs))
 
 
 def _require_batched_draw(params: SamplingParams) -> None:
@@ -2197,6 +2206,7 @@ class _TextBatchSession:
             _BatchedDraws(self.generator)
             if defaults.batched_draws and _BatchedDraws.serves(self.generator) else None
         )
+        self._shared_draw = None if self._draws is None else _filtered_draw(self._draws, defaults.draw_filter)
         self._row_signature = None
         self._pending: dict[int, _PendingResult] = {}
         self._row_of: dict[int, int] = {}
@@ -2225,15 +2235,15 @@ class _TextBatchSession:
         if defaults.batched_draws:
             _require_batched_draw(params)
         sampler = (
-            self._draws if self._draws is not None
-            else _seeded_sampler(adapter.sample_utils, params)
+            self._shared_draw if self._draws is not None
+            else _filtered_draw(_seeded_sampler(adapter.sample_utils, params), defaults.draw_filter)
             if params.seed is not None
-            else adapter.make_sampler(
+            else _filtered_draw(adapter.make_sampler(
                 temp=params.temperature,
                 top_p=params.top_p,
                 top_k=params.top_k,
                 min_p=params.min_p,
-            )
+            ), defaults.draw_filter)
         )
         try:
             uids = self.generator.insert(
