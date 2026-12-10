@@ -500,9 +500,7 @@ def _route_buffer(ids, ltk, old_w, sampling, mask):
 
 @pytest.mark.parametrize("loss_type", ["dapo", "cispo"])
 def test_retained_loss_scores_exactly_the_counted_tokens(monkeypatch, loss_type):
-    # The retained count is taken eagerly before the loss; the compiled loss must not decide rejection again
-    # (float32 rounding at a threshold can flip a whole sequence). A count-side keep mask that differs from
-    # the loss's own threshold decision stands in for such a flip: the loss must score the counted tokens.
+    # Stands in for a float32 threshold flip between count and loss: the loss must score the counted tokens.
     torch._dynamo.reset()
     route, ids, ltk, old_w, sampling, adv, mask = _route_inputs()
     monkeypatch.setenv("UNSLOTH_GRPO_ROLLOUT_RS", "token_k3")
@@ -513,7 +511,7 @@ def test_retained_loss_scores_exactly_the_counted_tokens(monkeypatch, loss_type)
 
     def flipped_keep(log_ratio, m, rs):
         keep = real_keep(log_ratio, m, rs).clone()
-        keep[0] = ~keep[0]  # row 0 decided the other way at the count
+        keep[0] = ~keep[0]
         counted["keep"] = keep & m.to(torch.bool)
         return keep
 
@@ -526,13 +524,12 @@ def test_retained_loss_scores_exactly_the_counted_tokens(monkeypatch, loss_type)
     n = int(keep.sum())
     assert buffered[0][rr._ROLLOUT_RS_RETAINED_KEY].item() == n
     loss_mask = out[6].to(torch.bool)
-    assert torch.equal(keep & loss_mask, keep)  # counted tokens are loss tokens
+    assert torch.equal(keep & loss_mask, keep)
     is_ratio = out[4].detach().reshape(loss_mask.shape)
     scored = (is_ratio > 0) & loss_mask
     assert torch.equal(scored, keep), (int(scored.sum()), n)
     assert torch.isfinite(out[0]) and all(torch.isfinite(g).all() for g in grads.values())
     if loss_type == "dapo":
-        # fp64 oracle: token-mean policy term over the counted tokens (truncated IS ratio at cap 3).
         coef = out[5].detach().double().reshape(loss_mask.shape)
         aligned = rr.align_logprobs_with_mask(sampling.double(), loss_mask.long())
         w = torch.exp(old_w.double() - aligned).clamp(max = 3.0)
@@ -543,8 +540,6 @@ def test_retained_loss_scores_exactly_the_counted_tokens(monkeypatch, loss_type)
 
 
 def test_retained_count_reads_the_host_once_per_generation_batch():
-    # The count replays each micro-batch's window; checking that window used to read the host once per
-    # micro-batch (a CUDA sync each). One read for the whole generation batch now.
     _, ids, ltk, old_w, sampling, _, mask = _route_inputs()
     bufs = [_route_buffer(ids, ltk, old_w.clone(), sampling, mask) for _ in range(4)]
     trainer = _PadEosTrainer(bufs, 0, 99)
@@ -560,7 +555,6 @@ def test_retained_count_reads_the_host_once_per_generation_batch():
 
 
 def test_retained_completion_layout_old_logps_keep_trl_mask_without_host_read():
-    # pi_old without pad columns while a prompt is padded: the completion layout, so TRL's mask (selected on device).
     b, old = _packed_batch(4)
     b = dict(b, old_per_token_logps = old)
     parsed = rr.grpo_parse_rollout_rs(*RS)
@@ -572,7 +566,6 @@ def test_retained_completion_layout_old_logps_keep_trl_mask_without_host_read():
 
 @pytest.mark.parametrize("loss_type", ["bnpo", "grpo"])
 def test_retained_entropy_bonus_averages_the_kept_tokens(monkeypatch, loss_type):
-    # TRL's bonus is the mean entropy over the tokens the policy term acts on: retained, the kept ones.
     torch._dynamo.reset()
     route, ids, ltk, old_w, sampling, adv, mask = _route_inputs()
     monkeypatch.setenv("UNSLOTH_GRPO_ROLLOUT_RS", "token_k3")

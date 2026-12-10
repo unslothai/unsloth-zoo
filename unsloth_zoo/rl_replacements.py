@@ -1713,8 +1713,7 @@ def grpo_compute_loss(
                 rs_log_ratio = new.detach() - old
         rs_fixed_keep = kwargs.get("rollout_rs_keep", None)
         if rs_log_ratio is not None and rs_fixed_keep is not None:
-            # The caller's keep mask (retained normaliser only): the tokens kept here are the tokens its
-            # count holds, not a second threshold decision that float rounding can flip.
+            # Apply the caller's keep mask, not a second threshold decision that float rounding can flip.
             rs_keep = rs_fixed_keep.to(device = rs_log_ratio.device, dtype = torch.bool)
             if importance_sampling_ratio is not None:
                 importance_sampling_ratio = torch.where(rs_keep, importance_sampling_ratio, 0.0)
@@ -3691,10 +3690,7 @@ RL_REPLACEMENTS["grpo_parse_rollout_rs_normalize"] = grpo_parse_rollout_rs_norma
 
 
 def _grpo_rollout_rs_loss_window(trainer, b, old, ltk):
-    """(loss mask, rollout logps, narrow) on grpo_accumulated_loss's left-packed text window, built by the
-    loss's own steps: prompt padding by pad id or by TRL's real-token mask (whichever layout the buffered
-    logps use), the pad == eos EOS rule, left packing, then the rollout logps and tool mask aligned onto it.
-    narrow is a device bool: some row pads its prompt more than pi_old's window holds. No host read."""
+    """(loss mask, rollout logps, narrow) on grpo_accumulated_loss's left-packed text window. narrow is a device bool: some row pads its prompt more than pi_old's window holds. No host read."""
     lineup = "Unsloth: UNSLOTH_GRPO_ROLLOUT_RS_NORMALIZE=retained cannot line up the buffered old-policy logprobs with the completion mask."
     mask = b["completion_mask"]
     prompt_ids, prompt_mask, ids = b.get("prompt_ids", None), b.get("prompt_mask", None), b.get("completion_ids", None)
@@ -3721,7 +3717,6 @@ def _grpo_rollout_rs_loss_window(trainer, b, old, ltk):
     )):
         eos_rows = None
     # max_left_pad is the generation batch's, so a micro-batch slice can pad less than the window allows.
-    # The caller resolves a row padding more than that without a host read per micro-batch.
     max_left_pad = old.shape[1] - ltk
     narrow = left_pad.max() > max_left_pad
     if real is None:
@@ -3748,11 +3743,7 @@ def grpo_rollout_rs_retained_items(trainer, rollout_rs):
     num_items_in_batch of cispo / dapo / vespo once rejected tokens leave the normaliser.
 
     The keep mask is fixed by the buffered old-policy and rollout logprobs, so it is counted once per
-    generation batch (one all-reduce, one host read) and cached on the buffered micro-batches. Each
-    micro-batch's keep mask rides on its pi_old tensor (_unsloth_rollout_rs_keep) and grpo_compute_loss
-    applies that mask instead of deciding again, so the loss scores exactly the tokens counted here.
-    Needs pi_old in the buffer: with pi_old taken from the loss forward, or rollout logprobs as pi_old,
-    the keep mask of a later micro-batch is unknown before the first backward."""
+    generation batch and cached on the buffered micro-batches; the loss applies each one's keep mask (on its pi_old), so it scores exactly the counted tokens."""
     buffers = getattr(trainer, "_buffered_inputs", None)
     if not buffers or not all(isinstance(b, dict) for b in buffers):
         raise ValueError("Unsloth: UNSLOTH_GRPO_ROLLOUT_RS_NORMALIZE=retained with cispo / dapo / vespo needs the buffered generation batch.")
@@ -3785,8 +3776,7 @@ def grpo_rollout_rs_retained_items(trainer, rollout_rs):
         if window is not None:
             window_mask, window_sampling, window_narrow = window
             if old.shape[1] == ltk:
-                # No pad columns in pi_old: with a padded prompt it is the completion layout (not
-                # Unsloth's packed scorer), so TRL's mask; selected on device, no host read.
+                # No pad columns in pi_old: a padded prompt is then the completion layout, not the packed scorer, so TRL's mask.
                 mask = torch.where(window_narrow, mask.to(window_mask.dtype), window_mask)
                 sampling = torch.where(window_narrow, sampling, window_sampling)
             else:
@@ -3796,7 +3786,6 @@ def grpo_rollout_rs_retained_items(trainer, rollout_rs):
         old._unsloth_rollout_rs_keep = keep
         count = keep.sum().to(torch.float32)
         total = count if total is None else total + count
-    # One host read per generation batch, not one per micro-batch.
     if narrow and bool(torch.stack(narrow).any()):
         raise ValueError("Unsloth: UNSLOTH_GRPO_ROLLOUT_RS_NORMALIZE=retained cannot line up the buffered old-policy logprobs with the completion mask.")
     if torch.distributed.is_available() and torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:
@@ -4901,7 +4890,6 @@ def grpo_accumulated_loss(
         kwargs["rollout_rs"] = _rollout_rs
     # Opt-in retained-token normaliser for rollout_rs (default: every completion token, as before).
     _rs_retained = False
-    # cispo / dapo / vespo: the keep mask behind the retained count, applied by the loss as is.
     _rs_fixed_keep = None
     # grpo_compute_loss rejects only with the vLLM IS correction on, or rollout logprobs as pi_old.
     if _rollout_rs is not None and (
@@ -6465,7 +6453,6 @@ def grpo_accumulated_loss(
         _rs_keep = None
         _rs_fixed_full = None
         if _rs_fixed_keep is not None:
-            # The mask the retained count was taken from: the loss applies it instead of deciding again.
             _rs_fixed_full = _rs_fixed_keep.to(completion_mask.device)
             _rs_keep = _rs_fixed_full if _row_keep is None else _rs_fixed_full.index_select(0, _row_keep.to(completion_mask.device))
             if _rs_keep.shape != completion_mask.shape:
@@ -6629,7 +6616,6 @@ def grpo_accumulated_loss(
         if _entropy_bonus_on and not _fused_done:
             # (the fused loss already carries the entropy bonus)
             _entropy_weights = _grpo_entropy_bonus_weights(
-                # Retained: the bonus averages over the kept tokens, the ones the policy term acts on.
                 completion_mask * _rs_keep.to(completion_mask.dtype) if (_rs_retained and _rs_keep is not None) else completion_mask,
                 entropy_mask, _entropy_coef, kwargs, training = _training,
             )
