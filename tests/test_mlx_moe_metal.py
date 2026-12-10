@@ -458,23 +458,27 @@ def test_plain_moe_qwen4_mixed_precision_and_linear_router(spec, rows, monkeypat
             with fusion.inference_scopes(off): assert "_unsloth_moe_routed" not in vars(off)
 
 
+@pytest.mark.parametrize("nested", [False, True])
 @pytest.mark.parametrize("rows", [1, 3])
 @pytest.mark.parametrize("change", ["class", "global", "instance"])
-def test_plain_moe_qwen4_rechecks_shared_bindings_between_steps(change, rows, monkeypatch):
+def test_plain_moe_qwen4_rechecks_shared_bindings_between_steps(change, rows, nested, monkeypatch):
     from mlx_vlm.models.qwen4_exp.language import LanguageModel, Qwen4ExpBatchInvariantForward
     owner = LanguageModel.__new__(LanguageModel)
     nn.Module.__init__(owner)
     owner.blocks = [_plain_qwen4(256) for _ in range(2)]
     owner.eval()
+    root = nn.Module() if nested else owner   # nested: the language model below the root, as in a VLM, beside a block of its own
+    if nested: root.language_model, root.other = owner, _plain_qwen4(256)
     x, ids = mx.ones((1, rows, 512), mx.bfloat16), mx.ones((1, rows), mx.int32)
     if rows > 1:
         monkeypatch.setenv("UNSLOTH_MLX_VERIFY_MOE", "1")
         owner._unsloth_speculative_call = True
     entered = fusion._exact_verify_class(type("Steps", (Qwen4ExpBatchInvariantForward,), {"__call__": lambda self, lm, inputs: tuple(self._feed_forward(block, x) for block in lm.blocks)}), "qwen4_exp")()
-    with fusion.inference_scopes(owner):
+    with fusion.inference_scopes(root):
         mx.eval(entered(owner, ids))
         plans = [block._unsloth_moe_routed.plain_plan if rows == 1 else block._unsloth_moe_routed.verify_plans[rows] for block in owner.blocks]
         shared = plans[0].shared
+        assert not nested or vars(root.other)["_unsloth_moe_routed"].shared is None
         assert all(plan.verdict is True for plan in plans) and shared is plans[1].shared is owner._unsloth_plain_moe_shared and all(a[0] is b[0] for a, b in zip(plans[0].shared_bindings, plans[1].shared_bindings))
         checks, check = [], fusion._PlainMoEShared.check
         guards = [entered._unsloth_moe_verify_context[1].shared, shared] if rows > 1 else [shared]

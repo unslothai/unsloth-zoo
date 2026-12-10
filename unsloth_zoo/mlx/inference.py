@@ -472,7 +472,7 @@ class _PackedMoEGateUp:
 
     def _matches_storage(self, views):
         # MLX indexed assignment can replace a view's storage without changing its Python identity.
-        return self.storage == tuple(_moe_view_storage(view) for pair in views.values() for view in pair)
+        return self.storage == tuple(_moe_view_storages([view for pair in views.values() for view in pair]))
 
     def close(self, reuse):
         # Verifier plans own the projection views and must expire with the scope.
@@ -12991,7 +12991,8 @@ def _exact_forwards(model, forwards, modules):
                 if call is None or native is None or _verifier_native(type(target)) is not native:
                     continue
                 # qwen3_5_moe inherits the call; a shared module is yielded once per path.
-                found = {id(module): module for _, module in _fusion_modules(model, modules)
+                walked = tuple(_fusion_modules(model, modules))
+                found = {id(module): (path, module) for path, module in walked
                          if getattr(type(module), "__call__", None) is call}
                 methods = [getattr(native, method, None) for method in _VERIFY_METHODS]
                 patched = _exact_verify_class(native, name, *methods) if found else None
@@ -13000,11 +13001,14 @@ def _exact_forwards(model, forwards, modules):
                     target.__dict__.setdefault("_unsloth_verify_layer", patched)
                     _layer_verifier(target, native)
                     verifiers.append(target)
-                    for module in found.values():
+                    for path, module in found.values():
                         module._unsloth_verify_scopes = getattr(module, "_unsloth_verify_scopes", 0) + 1
                         if family.entry == "__call__":
                             shared = vars(module).setdefault("_unsloth_plain_moe_shared", _PlainMoEShared())
-                            for _, child in module.named_modules():
+                            # Its subtree, off the walk this scope was given rather than another one.
+                            for child_path, child in walked:
+                                if path and child_path != path and not child_path.startswith(path + "."):
+                                    continue
                                 experts = vars(child).get("_unsloth_moe_routed")
                                 if experts is not None:
                                     experts.shared = shared
@@ -15897,15 +15901,20 @@ def _qsa_decode_kernel(source):
         return None
 
 
-def _qsa_decode_route(native, bindings, kernel):
+@functools.cache
+def _qsa_decode_compiled(native):
     tree = copy.deepcopy(_function_ast(native))
     tree.body = [statement for statement in tree.body if not (
         isinstance(statement, ast.Assign) and len(statement.targets) == 1
         and isinstance(statement.targets[0], ast.Name) and statement.targets[0].id in ("keys", "values")
         and _source_expression(statement.value) == f"mx.contiguous({statement.targets[0].id})")]
-    fused = _function_from_ast(native, tree)
-    fused = FunctionType(fused.__code__, {**fused.__globals__, "_qsa_sparse_attention_kernel": lambda *args: kernel},
-                         fused.__name__, fused.__defaults__)
+    return _function_from_ast(native, tree)
+
+
+def _qsa_decode_route(native, bindings, kernel):
+    fused = _qsa_decode_compiled(native)   # once: a scope reopens per reply; globals are read at each entry
+    fused = FunctionType(fused.__code__, {**native.__globals__, "_qsa_sparse_attention_kernel": lambda *args: kernel},
+                         fused.__name__, native.__defaults__)
     fused.__kwdefaults__ = native.__kwdefaults__
 
     def qsa_sparse_attention(queries, keys, values, block_indices, query_ends, *, scale, block_size,
