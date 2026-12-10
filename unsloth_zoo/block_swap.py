@@ -2403,6 +2403,10 @@ class BlockSwap:
                 _PINNED_MEMORY_AVAILABLE = False
                 break
             self.pinned_bytes += buf.numel()
+        owner = self._owner() if getattr(self, "_owner", None) is not None else None
+        if owner is not None:
+            # Read by Unsloth's automatic int8 LoRA base, which stays off for a model packed this way.
+            owner.__dict__["_unsloth_block_swap_per_block"] = True
 
     def _pack_registered(self):
         # One exact-size pageable arena, page-locked in place up to the budget (cudaHostRegister).
@@ -3138,6 +3142,9 @@ class BlockSwap:
         self._arm(forward = True)
 
     def remove(self):
+        owner = self._owner() if getattr(self, "_owner", None) is not None else None
+        if owner is not None and getattr(self, "_per_block_pack", False):
+            owner.__dict__.pop("_unsloth_block_swap_per_block", None)
         try:
             _LIVE_SWAPS.discard(self)
         except TypeError:   # not weak-referenceable (a stand-in object), so never registered

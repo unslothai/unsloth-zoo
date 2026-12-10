@@ -1346,9 +1346,13 @@ def test_block_swap_packs_host_loaded_layers_per_block_when_the_arena_commits_up
         want = x
         for b in ref:
             want = b(want, enc)
-    sw = BlockSwap(blocks, 6, prefetch_depth = 1, device = "cuda")
+    owner = nn.Module()
+    owner.layers = blocks
+    sw = BlockSwap(blocks, 6, prefetch_depth = 1, device = "cuda", model = owner)
     try:
         assert sw._per_block_pack
+        # Unsloth's automatic int8 LoRA base reads this and stays off for a model packed per block.
+        assert owner._unsloth_block_swap_per_block is True
         with torch.no_grad():
             got = x
             for b in blocks:
@@ -1357,6 +1361,7 @@ def test_block_swap_packs_host_loaded_layers_per_block_when_the_arena_commits_up
         assert torch.equal(got, want)
     finally:
         sw.remove()
+    assert "_unsloth_block_swap_per_block" not in owner.__dict__
 
 
 def test_block_swap_keeps_one_arena_when_it_fits_even_if_it_commits_up_front(monkeypatch):
@@ -1370,8 +1375,12 @@ def test_block_swap_keeps_one_arena_when_it_fits_even_if_it_commits_up_front(mon
     _pretend_windows(monkeypatch)
     monkeypatch.setattr(_mod, "_host_reserve", lambda total: 0)
     monkeypatch.setitem(sys.modules, "psutil", _fake_psutil(4 * need))
-    sw = BlockSwap(blocks, 6, device = "cuda")
+    owner = nn.Module()
+    owner.layers = blocks
+    sw = BlockSwap(blocks, 6, device = "cuda", model = owner)
+    # Single buffer, and no mark: the int8 LoRA base decides exactly as before.
     assert not getattr(sw, "_per_block_pack", False)
+    assert "_unsloth_block_swap_per_block" not in owner.__dict__
     sw.remove()
 
 
