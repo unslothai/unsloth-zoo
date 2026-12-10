@@ -341,6 +341,7 @@ def test_env_opt_in_through_grpo_accumulated_loss(monkeypatch, loss_type):
 def test_retained_is_inert_without_vllm_is_correction(monkeypatch, loss_type):
     # rollout_rs rejects only alongside the vLLM IS correction; with it off nothing is rejected, so
     # the retained normaliser must equal the original one (no kept-token count, no all-reduce).
+    torch._dynamo.reset()  # earlier tests can exhaust the recompile limit, leaving one arm eager
     route = _route()
     ids, ltk = route.INPUT_IDS, route.LTK
     old_w, _, sampling_w, adv = route._side_inputs(seed = 7)
@@ -360,6 +361,6 @@ def test_retained_is_inert_without_vllm_is_correction(monkeypatch, loss_type):
                                     completion_mask = mask, mini_batch = ids.shape[0])
         assert rr._ROLLOUT_RS_RETAINED_KEY not in buffered[0]
     (lo, go, _), (lr_, gr, _) = out["original"], out["retained"]
-    assert torch.equal(lo[0], lr_[0])
+    torch.testing.assert_close(lr_[0], lo[0], rtol = 1e-6, atol = 1e-8)
     for name in go:
-        assert torch.equal(gr[name], go[name]), name
+        torch.testing.assert_close(gr[name], go[name], rtol = 1e-6, atol = 1e-8, msg = name)
