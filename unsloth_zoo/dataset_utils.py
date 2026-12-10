@@ -3392,12 +3392,13 @@ def _map_to_disk_kwargs(dataset):
         return {}
 
 
-_PACK_CACHE_FORMAT = 1
+_PACK_CACHE_FORMAT = 2
 
 
 def _pack_cache_key(dataset, seq_length, strategy, map_kwargs):
     import pyarrow as pa
     import pyarrow.compute as pc
+    import struct as _struct
     import xxhash
 
     table = dataset.data.table if hasattr(dataset.data, "table") else dataset.data
@@ -3417,10 +3418,13 @@ def _pack_cache_key(dataset, seq_length, strategy, map_kwargs):
             values = array.flatten()
             if not pa.types.is_integer(values.type) or values.null_count:
                 return False
+            # Chunk framing: unframed, [[7, 1], [9]] and chunks [[1, 7]] + [[9]] hash the same stream.
+            digest.update(_struct.pack("<qq", len(array), len(values)))
             digest.update(pc.list_value_length(array).to_numpy(zero_copy_only = False).tobytes())
             digest.update(values.to_numpy(zero_copy_only = False).tobytes())
             return True
         if pa.types.is_integer(array.type):
+            digest.update(_struct.pack("<q", len(array)))
             digest.update(array.to_numpy(zero_copy_only = False).tobytes())
             return True
         return False
@@ -3434,6 +3438,7 @@ def _pack_cache_key(dataset, seq_length, strategy, map_kwargs):
         # Rows in index order: the indices plus the table they point into.
         digest.update(b"indices\0")
         for chunk in indices.column(0).chunks:
+            digest.update(_struct.pack("<q", len(chunk)))
             digest.update(chunk.to_numpy(zero_copy_only = False).tobytes())
     return digest.hexdigest()
 

@@ -127,6 +127,18 @@ def test_key_covers_settings_and_row_order(tmp_path):
     assert key(Dataset.from_dict({"text": ["a"]}), 32, "bfd", {}) is None
 
 
+def test_key_frames_chunks():
+    from datasets import Features, Sequence, Value, concatenate_datasets
+    features = Features({"input_ids": Sequence(Value("int32"))})
+    one = Dataset.from_dict({"input_ids": [[7, 1], [9]]}, features = features)
+    split = concatenate_datasets([
+        Dataset.from_dict({"input_ids": [[1, 7]]}, features = features),
+        Dataset.from_dict({"input_ids": [[9]]}, features = features),
+    ])
+    key = dataset_utils._pack_cache_key
+    assert key(one, 32, "bfd", {}) != key(split, 32, "bfd", {})
+
+
 _WORKER = textwrap.dedent(
     """
     import json, sys
