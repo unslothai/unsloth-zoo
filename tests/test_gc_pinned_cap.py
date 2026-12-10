@@ -570,3 +570,15 @@ def test_counted_tight_host_reuses_blocks_released_after_completed_copies(monkey
     for block in step: unpin(gc_module, fake, 3 * MIB, block, copy_event = True)
     fake.events_done = True
     assert sorted(pin(gc_module, fake, 3 * MIB) for _ in range(4)) == sorted(step)
+
+
+def test_tight_host_reuses_a_block_released_after_a_completed_copy_without_counting(monkeypatch, gc_module, counted):
+    # Before torch 2.13 (no allocator knobs) the cached-block path must also drain completed events before trimming.
+    monkeypatch.delenv("LOCAL_WORLD_SIZE", raising = False)
+    _fake_host(monkeypatch, total_gib = 12, available_gib = 2)
+    fake = counted("")
+    assert not gc_module._host_alloc_settings_active()
+    step = [pin(gc_module, fake, 4 * MIB) for _ in range(4)]
+    for block in step: unpin(gc_module, fake, 4 * MIB, block, copy_event = True)
+    fake.events_done = True
+    assert sorted(pin(gc_module, fake, 4 * MIB) for _ in range(4)) == sorted(step)

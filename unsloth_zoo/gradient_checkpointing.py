@@ -579,6 +579,10 @@ def _reserve_pinned_unlocked(nbytes):
     if _PINNED_CACHED.get(block, 0) > 0:
         _PINNED_CACHED[block] -= 1
         free = _host_allocator_free_bytes()
+        if free is not None and free < block and _host_tight(block):
+            # Before the low-RAM trim can flush it: a block whose copy finished still reads as in use.
+            _drain_host_events()
+            free = _host_allocator_free_bytes()
         # Fixed cap: refusal is sticky, so check the event queue; per-block re-checks host RAM.
         if free is None or free >= block or (
             GC_PINNED_CAP is not None and GC_PINNED_CAP >= 0 and _host_cache_reuses_block(block)
