@@ -3716,9 +3716,10 @@ def grpo_rollout_rs_retained_items(trainer, rollout_rs):
         if old.shape[1] != ltk:
             # Unsloth's scorer returns pi_old on the left-packed window: ltk + max left pad columns, row b's
             # completion starting at max_pad - pad_b. Move it back to the completion layout of the rollout logps.
+            # max_pad is the generation batch's, so a micro-batch slice can pad less than the window allows.
             prompt_mask = b.get("prompt_mask", None)
             pads = None if prompt_mask is None else (prompt_mask == 0).sum(dim = 1)
-            if pads is None or old.shape[1] - ltk != int(pads.max()):
+            if pads is None or old.shape[1] - ltk < int(pads.max()):
                 raise ValueError("Unsloth: UNSLOTH_GRPO_ROLLOUT_RS_NORMALIZE=retained cannot line up the buffered old-policy logprobs with the completion mask.")
             cols = (old.shape[1] - ltk - pads).unsqueeze(1) + torch.arange(ltk, device = old.device).unsqueeze(0)
             old = old.gather(1, cols)

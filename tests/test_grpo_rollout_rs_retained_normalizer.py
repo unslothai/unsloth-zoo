@@ -269,6 +269,19 @@ def test_retained_items_line_up_left_packed_old_logps():
     assert rr.grpo_rollout_rs_retained_items(_Trainer([packed()]), parsed).item() == want.item()
     with pytest.raises(ValueError, match = "line up"):
         rr.grpo_rollout_rs_retained_items(_Trainer([dict(packed(), prompt_mask = None)]), parsed)
+    # Micro-batch slices keep the generation batch's window width (offset 2) without its max-padded rows.
+    slices = [[0, 3], [1, 2]]
+    sliced = [dict(old_per_token_logps = wide[s], sampling_per_token_logps = b["sampling_per_token_logps"][s],
+                   completion_mask = mask[s], prompt_mask = prompt_mask[s]) for s in slices]
+    unpacked = [dict(old_per_token_logps = old[s], sampling_per_token_logps = b["sampling_per_token_logps"][s],
+                     completion_mask = mask[s]) for s in slices]
+    assert int(prompt_mask[slices[1]].eq(0).sum(1).max()) < 2
+    assert rr.grpo_rollout_rs_retained_items(_Trainer(sliced), parsed).item() == \
+        rr.grpo_rollout_rs_retained_items(_Trainer(unpacked), parsed).item() == want.item()
+    # A window narrower than a row's padding cannot be lined up.
+    narrow = dict(packed(), old_per_token_logps = wide[:, 1:])
+    with pytest.raises(ValueError, match = "line up"):
+        rr.grpo_rollout_rs_retained_items(_Trainer([narrow]), parsed)
 
 
 def test_normalize_env_parse():
