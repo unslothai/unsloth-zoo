@@ -144,7 +144,10 @@ def _fold_mm_impl(inputs, weight, offsets, lora_in, lora_w, scale):
             delta = mu._grouped_mm_triton_op_impl(lora_in, lora_w, offsets)
         else:
             delta = mu._grouped_mm_eager_all_rows(lora_in, lora_w, offsets)
-        out = base + delta * scale
+        # In place on the fresh base, one pass: base + scale * delta rounds once.
+        out = base.add_(delta, alpha = scale)
+        # The rank kernel and torch._grouped_mm leave rows past offsets[-1] unwritten: zero them (no host read).
+        out.masked_fill_((offsets.new_ones(out.shape[0]).cumsum(0) > offsets[-1]).unsqueeze(-1), 0)
     return out.contiguous()
 
 

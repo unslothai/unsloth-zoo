@@ -614,7 +614,7 @@ def _grouped_mm_fp16_wgrad_eager(inputs, grad_output, offsets):
         raise   # the dense loop below needs as much memory again
     except RuntimeError:
         pass
-    if not torch.compiler.is_compiling() and _offsets_read_is_traced():
+    if _offsets_traced_here():
         return _grouped_wgrad_traced(inputs, grad_output, offsets)
     _count_grouped_mm_sync("loop")
     out = inputs.new_zeros((offsets.shape[0], inputs.shape[1], grad_output.shape[1]))
@@ -943,7 +943,8 @@ def _grouped_mm_triton_wgrad_impl(inputs, grad, offsets):
         return _grouped_mm_fp16_wgrad_eager(inputs, grad, offsets).contiguous()
     E, K, N = offsets.shape[0], inputs.shape[1], grad.shape[1]
     dw_kind = "dw" if E >= 64 else "dw_few"
-    if min(K, N) > 32 and not _rows_within(_triton_grouped_mm_max_rows(inputs.device.index, dw_kind), inputs.shape[0], E):
+    if min(K, N) > 32 and not _rows_within(_triton_grouped_mm_max_rows(inputs.device.index, dw_kind), inputs.shape[0], E) \
+            and not _cuda_capturing(inputs.device):   # a capture keeps the kernel: the eager dW can read offsets
         # A trainable base stack's dW (full finetuning): cuBLAS beats the Triton reduction at these sizes.
         return _grouped_mm_fp16_wgrad_eager(inputs, grad, offsets).contiguous()
     return mg.generic_grouped_wgrad(inputs, grad, offsets, E)
@@ -1284,15 +1285,30 @@ def _offsets_read_is_traced():
     return False
 
 
+def _exporting():
+    # The flag, not is_exporting(): Dynamo on torch < 2.12 folds is_exporting() to True inside torch.compile.
+    flag = getattr(torch.compiler, "_is_exporting_flag", None)
+    return flag if isinstance(flag, bool) else False
+
+
+def _offsets_traced_here():
+    if _exporting():
+        return True
+    return not torch.compiler.is_compiling() and _offsets_read_is_traced()
+
+
 def _grouped_mm_traced(inputs, weight, offsets):
     if not (torch.is_grad_enabled() and (inputs.requires_grad or weight.requires_grad)):
         if _MANUAL_GROUPED_MM_OP is not None:
             return _MANUAL_GROUPED_MM_OP(inputs, weight, offsets, _autocast_dtype(inputs.device.type))
     expert = _row_experts(inputs, offsets)
     out = None
+    zero = inputs.new_zeros(())
     for e in range(weight.shape[0]):
-        y = torch.matmul(inputs, weight[e])
-        y = torch.where((expert == e).unsqueeze(-1), y, torch.zeros_like(y))
+        # where on both sides (not a 0 * y product): another expert's nonfinite rows, weights or grads stay out.
+        mask = (expert == e).unsqueeze(-1)
+        y = torch.matmul(torch.where(mask, inputs, zero), weight[e])
+        y = torch.where(mask, y, y.new_zeros(()))
         out = y if out is None else out + y
     return out if out is not None else inputs.new_zeros((inputs.shape[0], weight.shape[-1]))
 
@@ -1305,16 +1321,18 @@ def _row_experts(inputs, offsets):
 
 def _grouped_wgrad_traced(inputs, grad_output, offsets):
     expert = _row_experts(inputs, offsets)
+    zero_x, zero_g = inputs.new_zeros(()), grad_output.new_zeros(())
+    masks = [(expert == e).unsqueeze(-1) for e in range(offsets.shape[0])]
     return torch.stack([
-        torch.where((expert == e).unsqueeze(-1), inputs, torch.zeros_like(inputs)).transpose(0, 1) @ grad_output
-        for e in range(offsets.shape[0])
-    ]) if offsets.shape[0] else inputs.new_zeros((0, inputs.shape[1], grad_output.shape[1]))
+        (torch.where(m, inputs, zero_x).transpose(0, 1) @ torch.where(m, grad_output, zero_g)).to(inputs.dtype)
+        for m in masks
+    ]) if masks else inputs.new_zeros((0, inputs.shape[1], grad_output.shape[1]))
 
 
 def _manual_grouped_mm(inputs: torch.Tensor, weight: torch.Tensor, offsets: torch.Tensor) -> torch.Tensor:
     """Compiled no-grad calls use the opaque op; others use the eager loop, whose ctx-held routing list (not a tensor)
     survives non-reentrant checkpoint replay, so rerouting still raises."""
-    if not torch.compiler.is_compiling() and _offsets_read_is_traced():
+    if _offsets_traced_here():
         return _grouped_mm_traced(inputs, weight, offsets)
     if (
         _MANUAL_GROUPED_MM_OP is not None
