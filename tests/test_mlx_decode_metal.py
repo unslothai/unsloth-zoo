@@ -2384,6 +2384,43 @@ def test_fast_qwen4_hc_tiled_rows(rows, combine, g, monkeypatch):
 
 
 @_needs_qwen4
+@pytest.mark.parametrize("combine", [True, False])
+def test_fast_qwen4_hc_simdgroup_tile_rows(combine, monkeypatch):
+    if decode._qwen4_sg_hc_kernels() is None:
+        pytest.skip("requires a SIMD-group GPU without tensor units")
+    mx.random.seed(911)
+    project, fired = decode._qwen4_sg_hc_project, []
+    monkeypatch.setattr(decode, "_qwen4_sg_hc_project", lambda x, *args: fired.append(x.shape[1]) or project(x, *args))
+    monkeypatch.setattr(decode, "_QWEN4_FAST_HC_VERDICTS", {})
+    module = _stream_read(combine = combine, hidden_size = 2048, lowrank = 256, quant = (8, 64))
+    affine = lambda p, v: mx.quantized_matmul(v, p.weight, p.scales.astype(mx.float32), p.biases.astype(mx.float32),
+                                              transpose = True, group_size = 64, bits = 8)
+    with decode.fused_qwen4_decode(module, _modules = [("mlp_hyper_connection", module)]):
+        run = decode._qwen4_fast_hc_plan(module)
+        for rows in (5, 6, 8, 9):
+            x, branch, weights = [mx.random.normal((1, rows, w)).astype(mx.bfloat16) for w in (8192, 2048, 4)]
+            folded = lambda s: (branch[:, s], weights[:, s], x[:, s]) if combine else None
+            got, rev = run(x, folded(slice(None))), run(x[:, ::-1], folded(slice(None, None, -1)))
+            hidden = qwen4.Qwen4ExpBatchInvariantForward._inject(branch, x, weights) if combine else x
+            normed = decode._qwen4_hc_norm(hidden, module.hc_norm.weight, 2048, module.hc_norm.eps).astype(mx.float32)
+            up = affine(module.input_mix_weight_up, nn.silu(affine(module.input_mix_weight_down, normed) / 4))
+            expected = (normed * mx.sigmoid(up)).reshape(1, rows, 4, 2048).mean(axis = 2)
+            mixed = got[0] if combine else got
+            assert mx.allclose(mixed.astype(mx.float32), expected, atol = 0.015, rtol = 0.02).item()
+            for part, back in zip(got if combine else (got,), rev if combine else (rev,)):
+                _equal(back[:, ::-1], part)
+            if combine:
+                _equal(got[1], hidden)
+                inject = 2 * mx.sigmoid(affine(module.block_inject_weight, normed) / 4)
+                assert mx.allclose(got[2].astype(mx.float32), inject, atol = 0.008, rtol = 0.008).item()
+        assert fired == [6, 6, 8, 8]
+        fired.clear()
+        monkeypatch.setattr(decode, "_QWEN4_SG_HC_ROWS", (8,))
+        run(mx.random.normal((1, 6, 8192)).astype(mx.bfloat16), None)
+        assert fired == []
+
+
+@_needs_qwen4
 def test_tiled_hc_down_weights_follow_source_replacement():
     down = nn.QuantizedLinear(256, 32, bias = False, group_size = 64, bits = 8)
     packed = decode._qwen4_tiled_hc_down_operands(down)
