@@ -177,13 +177,18 @@ def test_vocab_size_none_on_cpu_keeps_the_torch_path(monkeypatch):
 
 
 @pytest.mark.parametrize("as_kwarg", [False, True])
-def test_vocab_size_bound_goes_to_trl_kernel(monkeypatch, as_kwarg):
+def test_vocab_size_bound_on_cpu_stays_on_the_torch_path(monkeypatch, as_kwarg):
     _KernelVocab.seen.clear()
     dispatch = _install(monkeypatch, _KernelVocab)
     hidden, weight, targets = _inputs()
+    targets = targets % 30
     args = (hidden, weight, None, targets, 1.0, 4096, None, 1.0, ("log_probs",), None, None)
     out = dispatch.apply(*args, vocab_size = 30) if as_kwarg else dispatch.apply(*args, 30)
-    assert len(out) == 6 and _KernelVocab.seen == [30]
+    assert len(out) == 6 and _KernelVocab.seen == []
+    torch.testing.assert_close(out[0], _sliced_oracle(hidden, weight, None, targets, 30), rtol = 1e-5, atol = 1e-5)
+    # An id set still needs TRL's kernel, which then takes the bound too.
+    dispatch.apply(*args[:9], torch.zeros(6, 2, dtype = torch.long), None, 30)
+    assert _KernelVocab.seen == [30]
 
 
 @pytest.mark.parametrize("with_bias", [False, True])
@@ -215,7 +220,7 @@ def test_trl_fused_head_with_vocab_size_on_cpu(monkeypatch, unpadded):
         kernel = getattr(kernel, "_kernel", None)
     import inspect
     if kernel is None or "vocab_size" not in inspect.signature(kernel.forward).parameters:
-        pytest.skip("this TRL's kernel takes no vocab_size")
+        pytest.skip(reason = "TRL kernel predates the vocab_size argument")
     from transformers import LlamaConfig, LlamaForCausalLM
     from unsloth_zoo.cpu import ops
     torch.manual_seed(0)
@@ -236,5 +241,35 @@ def test_trl_fused_head_with_vocab_size_on_cpu(monkeypatch, unpadded):
     trl_utils.add_fused_lm_head(model, outputs = ("log_probs",))
     out = model(input_ids = ids, labels = ids, fused_lm_head = True)
     torch.testing.assert_close(out.log_probs, want, rtol = 1e-5, atol = 1e-5)
-    # Ordinary heads stay on the zoo torch path; a padded head's bound is served by TRL's kernel.
-    assert bool(torch_calls) == (unpadded is None)
+    assert torch_calls  # padded or not, the zoo torch path serves CPU
+
+
+@pytest.mark.parametrize("outputs", [("log_probs",), ("log_probs", "entropy", "mean_logits", "is_top1")])
+def test_vocab_size_torch_path_matches_trl_kernel(monkeypatch, outputs):
+    trl_utils = pytest.importorskip("trl.trainer.utils")
+    kernel = getattr(trl_utils, "_ChunkedLogProbFunction", None)
+    if kernel is None or getattr(kernel, "_unsloth_cpu_dispatch", False):
+        kernel = getattr(kernel, "_kernel", None)
+    import inspect
+    if kernel is None or "vocab_size" not in inspect.signature(kernel.forward).parameters:
+        pytest.skip(reason = "TRL kernel predates the vocab_size argument")
+    dispatch = _install(monkeypatch, kernel)
+    torch.manual_seed(0)
+    hidden = torch.randn(12, 16, requires_grad = True)
+    weight = torch.randn(50, 16, requires_grad = True)
+    bias = torch.randn(50, requires_grad = True)
+    targets = torch.randint(0, 30, (12,))
+    grads = []
+    for fn in (kernel, dispatch):
+        out = fn.apply(hidden, weight, bias, targets, 0.7, 4096, None, 1.0, outputs, None, None, 30)
+        loss = out[0].sum() + (out[1].sum() if out[1] is not None else 0)
+        params = (hidden, weight, bias)
+        grads.append((out, torch.autograd.grad(loss, params)))
+    (want, want_g), (got, got_g) = grads
+    for a, b in zip(got[:5], want[:5]):
+        assert (a is None) == (b is None)
+        if a is not None:
+            torch.testing.assert_close(a.float(), b.float(), rtol = 1e-4, atol = 1e-4)
+    for a, b in zip(got_g, want_g):
+        torch.testing.assert_close(a, b, rtol = 1e-4, atol = 1e-4)
+    assert not got_g[1][30:].any() and not got_g[2][30:].any()
